@@ -27,6 +27,8 @@ class NeuralMemoryState:
     levels: tuple[Tensor, ...] = ()
     # Por capa: media de gradiente [B,D,D], energía y elegibilidad [B,D,1].
     modulation: tuple[Tensor, ...] = ()
+    # Solo con lagged_key_predictive_v1: clave proyectada del paso anterior, [lote, dim].
+    prev_key: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +213,7 @@ def copy_state(state: NeuralMemoryState, *, differentiable: bool) -> NeuralMemor
         tuple(copy(c) for c in state.convolution),
         tuple(copy(level) for level in state.levels),
         tuple(copy(value) for value in state.modulation),
+        None if state.prev_key is None else copy(state.prev_key),
     )
 
 
@@ -226,6 +229,7 @@ def map_memory_rows(
         convolution=tuple(transform(value) for value in state.convolution),
         levels=tuple(transform(value) for value in state.levels),
         modulation=tuple(transform(value) for value in state.modulation),
+        prev_key=None if state.prev_key is None else transform(state.prev_key),
     )
 
 
@@ -241,6 +245,7 @@ def mac_tensors(state: MACState) -> tuple[Tensor, ...]:
     """Tensores por flujo en orden fijo: pesos, momentum, pasos, ventanas de k, v y q y,
     con PT5, los niveles ocultos al final."""
     memory = state.memory
+    extra = () if memory.prev_key is None else (memory.prev_key,)
     return (
         *memory.weights,
         *memory.momentum,
@@ -249,6 +254,7 @@ def mac_tensors(state: MACState) -> tuple[Tensor, ...]:
         *state.convolution,
         *memory.levels,
         *memory.modulation,
+        *extra,
     )
 
 
@@ -280,6 +286,7 @@ def join_mac_rows(states: Sequence[MACState]) -> MACState:
             tuple(
                 join(lambda s, i=i: s.memory.modulation[i]) for i in range(len(memory.modulation))
             ),
+            None if memory.prev_key is None else join(lambda s: s.memory.prev_key),
         ),
         first.config_id,
         tuple(join(lambda s, i=i: s.convolution[i]) for i in range(len(first.convolution))),

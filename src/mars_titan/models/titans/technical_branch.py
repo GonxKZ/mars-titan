@@ -67,6 +67,27 @@ from .state import check_finite
 
 TECHNICAL_BRANCH = "technical_branch_v1"
 TECHNICAL_DENSE = "technical_branch_v2"
+POST_CROSS_ASSET = "post_cross_asset"
+PRE_CROSS_ASSET = "pre_cross_asset"
+PRE_MAC = "pre_mac"
+PRE_HOLOGRAPHIC = "pre_holographic"
+PLACEMENTS = (POST_CROSS_ASSET, PRE_CROSS_ASSET, PRE_MAC, PRE_HOLOGRAPHIC)
+_PLACEMENT_POSITIONS = {
+    POST_CROSS_ASSET: "after_mac_and_session_mixers_before_head",
+    PRE_CROSS_ASSET: "after_mac_before_session_mixers",
+    PRE_MAC: "after_fusion_before_mac",
+    PRE_HOLOGRAPHIC: "into_holographic_network_before_mixing",
+}
+
+
+def _check_branch_options(placement, macro_modulation):
+    if type(placement) is not str or placement not in PLACEMENTS:
+        raise ValueError(
+            "placement de la rama técnica debe ser post_cross_asset, pre_cross_asset, "
+            "pre_mac o pre_holographic"
+        )
+    if type(macro_modulation) is not bool:
+        raise ValueError("macro_modulation de la rama técnica debe ser un booleano")
 
 
 @dataclass(frozen=True)
@@ -77,15 +98,18 @@ class TechnicalBranchConfig:
     bins: int = 16
     embedding: int = 8
     hidden: int = 128
+    placement: str = POST_CROSS_ASSET
+    macro_modulation: bool = False
 
     def __post_init__(self):
         bounded_integer(self.columns, "columnas de la rama técnica", 1, 512)
         bounded_integer(self.bins, "tramos de la rama técnica", 2, 64)
         bounded_integer(self.embedding, "incrustación de la rama técnica", 1, 64)
         bounded_integer(self.hidden, "capa oculta de la rama técnica", 1, 1024)
+        _check_branch_options(self.placement, self.macro_modulation)
 
     def identity(self):
-        return dict(
+        result = dict(
             schema_version=1,
             kind=TECHNICAL_BRANCH,
             columns=self.columns,
@@ -95,11 +119,16 @@ class TechnicalBranchConfig:
             source="last_columns_of_the_chart_block_after_learning_scale",
             edges="standard_normal_quantiles_at_equal_probabilities_with_ends_at_the_clip",
             encoding="piecewise_linear_per_feature",
-            position="after_mac_and_session_mixers_before_head",
+            position=_PLACEMENT_POSITIONS[self.placement],
             output="residual_with_zero_initialized_gate",
             state="none",
             parameter_updates="none_in_forward",
         )
+        if self.placement != POST_CROSS_ASSET:
+            result["placement"] = self.placement
+        if self.macro_modulation:
+            result["macro_modulation"] = "zero_init_film_after_layer_1_v1"
+        return result
 
 
 @dataclass(frozen=True)
@@ -111,6 +140,8 @@ class TechnicalDenseConfig:
     depth: int = 2
     # Añadir a cada rasgo la puntuación normal de su rango entre las filas de su sesión.
     session_ranks: bool = False
+    placement: str = POST_CROSS_ASSET
+    macro_modulation: bool = False
 
     def __post_init__(self):
         bounded_integer(self.columns, "columnas de la rama técnica", 1, 512)
@@ -118,6 +149,7 @@ class TechnicalDenseConfig:
         bounded_integer(self.depth, "capas ocultas de la rama técnica", 1, 8)
         if type(self.session_ranks) is not bool:
             raise ValueError("session_ranks de la rama técnica debe ser un booleano")
+        _check_branch_options(self.placement, self.macro_modulation)
 
     def identity(self):
         result = dict(
@@ -129,7 +161,7 @@ class TechnicalDenseConfig:
             source="last_columns_of_the_chart_block_after_learning_scale",
             encoding="none_normalized_features",
             activation="silu_after_each_hidden_layer",
-            position="after_mac_and_session_mixers_before_head",
+            position=_PLACEMENT_POSITIONS[self.placement],
             output="residual_with_zero_initialized_output_layer",
             state="none",
             parameter_updates="none_in_forward",
@@ -141,6 +173,10 @@ class TechnicalDenseConfig:
                 session="rows_of_one_market_and_decision_instant_in_one_complete_block",
                 normal_scores="inverse_normal_of_average_rank_minus_half_over_the_rows",
             )
+        if self.placement != POST_CROSS_ASSET:
+            result["placement"] = self.placement
+        if self.macro_modulation:
+            result["macro_modulation"] = "zero_init_film_after_layer_1_v1"
         return result
 
 
@@ -151,13 +187,16 @@ def parse_technical_branch(raw):
     if type(raw) in (TechnicalBranchConfig, TechnicalDenseConfig):
         raw.__post_init__()
         return raw
-    if isinstance(raw, dict) and set(raw) == {"columns", "bins", "embedding", "hidden"}:
-        return TechnicalBranchConfig(**raw)
-    if isinstance(raw, dict) and set(raw) in (
-        {"columns", "hidden", "depth"},
-        {"columns", "hidden", "depth", "session_ranks"},
-    ):
-        return TechnicalDenseConfig(**raw)
+    if isinstance(raw, dict):
+        keys = set(raw)
+        branch_required = {"columns", "bins", "embedding", "hidden"}
+        branch_optional = {"placement", "macro_modulation"}
+        if branch_required <= keys <= branch_required | branch_optional:
+            return TechnicalBranchConfig(**raw)
+        dense_required = {"columns", "hidden", "depth"}
+        dense_optional = {"session_ranks", "placement", "macro_modulation"}
+        if dense_required <= keys <= dense_required | dense_optional:
+            return TechnicalDenseConfig(**raw)
     raise ValueError(
         "technical_branch debe declarar columns, bins, embedding y hidden, o columns, hidden y "
         "depth (y session_ranks), o ser None"
@@ -182,13 +221,25 @@ def normal_edges(bins, clip, dtype=torch.float32):
     return edges
 
 
+def _validate_macro(macro, rows, macro_dim, dtype, device):
+    if (
+        not isinstance(macro, torch.Tensor)
+        or macro.ndim != 2
+        or macro.shape != (rows, macro_dim)
+        or macro.dtype != dtype
+        or macro.device != device
+    ):
+        raise ValueError("La modulación macro necesita [filas, macro_dim] del mismo tipo y origen")
+    check_finite(macro, "La entrada macro de la rama técnica")
+
+
 class TechnicalBranch(nn.Module):
     """Residuo de la representación de cada flujo calculado con sus rasgos técnicos."""
 
     # No mezcla filas: no necesita la sesión completa en un bloque.
     session_level = False
 
-    def __init__(self, hidden_size, config, *, clip, seed, dtype=torch.float32):
+    def __init__(self, hidden_size, config, *, clip, seed, dtype=torch.float32, macro_dim=None):
         super().__init__()
         bounded_integer(hidden_size, "dimensión de la rama técnica", 1, 4096)
         bounded_integer(seed, "semilla de la rama técnica", 0, 2**32 - 1)
@@ -199,7 +250,10 @@ class TechnicalBranch(nn.Module):
             raise ValueError("La rama técnica necesita precisión FP32 o FP64")
         if isinstance(clip, bool) or not isinstance(clip, (int, float)) or not 1 <= clip <= 100:
             raise ValueError("La rama técnica necesita el recorte de learning_scale")
+        if config.macro_modulation:
+            bounded_integer(macro_dim, "dimensión macro de la rama técnica", 1, 4096)
         self.config, self.hidden_size, self.clip = config, hidden_size, float(clip)
+        self.macro_dim = macro_dim if config.macro_modulation else None
         self.register_buffer("edges", normal_edges(config.bins, self.clip, dtype))
         derived = hashlib.sha256(f"{TECHNICAL_BRANCH}/{seed}".encode()).digest()
         with torch.device("cpu"), torch.random.fork_rng(devices=[]):
@@ -216,12 +270,23 @@ class TechnicalBranch(nn.Module):
             self.inner = nn.Linear(config.columns * config.embedding, config.hidden, dtype=dtype)
             self.norm = nn.LayerNorm(config.hidden, dtype=dtype)
             self.outer = nn.Linear(config.hidden, hidden_size, dtype=dtype)
+            if config.macro_modulation:
+                self.macro_film = nn.Linear(macro_dim, 2 * config.hidden, dtype=dtype)
+            else:
+                self.macro_film = None
+        if self.macro_film is not None:
+            with torch.no_grad():
+                self.macro_film.weight.zero_()
+                self.macro_film.bias.zero_()
         self.gate = nn.Parameter(torch.zeros((), dtype=dtype))
 
     def get_extra_state(self):
-        return dict(
+        state = dict(
             configuration=self.config.identity(), hidden_size=self.hidden_size, clip=self.clip
         )
+        if self.macro_dim is not None:
+            state["macro_dim"] = self.macro_dim
+        return state
 
     def set_extra_state(self, state):
         require_identity(state, self.get_extra_state())
@@ -232,7 +297,7 @@ class TechnicalBranch(nn.Module):
         position = features.unsqueeze(-1).clamp(min=left, max=right)
         return ((position - left) / (right - left)).clamp(0.0, 1.0)
 
-    def forward(self, charts):
+    def forward(self, charts, markets=None, *, macro=None):
         """Residuo [filas, dimensión] a partir del bloque del gráfico ya normalizado."""
         config = self.config
         if (
@@ -246,6 +311,10 @@ class TechnicalBranch(nn.Module):
         embedded = torch.einsum("rfb,fbe->rfe", encoded, self.embedding_weight)
         embedded = embedded + self.embedding_bias
         hidden = nn.functional.silu(self.norm(self.inner(embedded.flatten(1))))
+        if self.macro_film is not None:
+            _validate_macro(macro, len(charts), self.macro_dim, self.gate.dtype, charts.device)
+            gamma, beta = self.macro_film(macro).chunk(2, dim=-1)
+            hidden = hidden * (1.0 + torch.tanh(gamma)) + beta
         residual = self.gate * self.outer(hidden)
         check_finite(residual, "El residuo de la rama técnica")
         return residual
@@ -254,7 +323,7 @@ class TechnicalBranch(nn.Module):
 class TechnicalDense(nn.Module):
     """Residuo de la representación de cada flujo: red densa sobre sus rasgos técnicos."""
 
-    def __init__(self, hidden_size, config, *, clip, seed, dtype=torch.float32):
+    def __init__(self, hidden_size, config, *, clip, seed, dtype=torch.float32, macro_dim=None):
         super().__init__()
         bounded_integer(hidden_size, "dimensión de la rama técnica", 1, 4096)
         bounded_integer(seed, "semilla de la rama técnica", 0, 2**32 - 1)
@@ -265,7 +334,10 @@ class TechnicalDense(nn.Module):
             raise ValueError("La rama técnica necesita precisión FP32 o FP64")
         if isinstance(clip, bool) or not isinstance(clip, (int, float)) or not 1 <= clip <= 100:
             raise ValueError("La rama técnica necesita el recorte de learning_scale")
+        if config.macro_modulation:
+            bounded_integer(macro_dim, "dimensión macro de la rama técnica", 1, 4096)
         self.config, self.hidden_size, self.clip = config, hidden_size, float(clip)
+        self.macro_dim = macro_dim if config.macro_modulation else None
         derived = hashlib.sha256(f"{TECHNICAL_DENSE}/{seed}".encode()).digest()
         first = config.columns * (2 if config.session_ranks else 1)
         widths = [first, *([config.hidden] * config.depth)]
@@ -277,15 +349,25 @@ class TechnicalDense(nn.Module):
             )
             # Se crea con el generador derivado para no consumir el global.
             self.outer = nn.Linear(config.hidden, hidden_size, dtype=dtype)
+            if config.macro_modulation:
+                self.macro_film = nn.Linear(macro_dim, 2 * config.hidden, dtype=dtype)
+            else:
+                self.macro_film = None
         # La salida empieza en cero: el predictor emite lo mismo que sin la rama.
         with torch.no_grad():
             self.outer.weight.zero_()
             self.outer.bias.zero_()
+            if self.macro_film is not None:
+                self.macro_film.weight.zero_()
+                self.macro_film.bias.zero_()
 
     def get_extra_state(self):
-        return dict(
+        state = dict(
             configuration=self.config.identity(), hidden_size=self.hidden_size, clip=self.clip
         )
+        if self.macro_dim is not None:
+            state["macro_dim"] = self.macro_dim
+        return state
 
     def set_extra_state(self, state):
         require_identity(state, self.get_extra_state())
@@ -311,10 +393,11 @@ class TechnicalDense(nn.Module):
             result = result.index_copy(0, rows, gaussian_ranks(values, present))
         return result
 
-    def forward(self, charts, markets=None):
+    def forward(self, charts, markets=None, *, macro=None):
         """Residuo [filas, dimensión] a partir del bloque del gráfico ya normalizado.
 
         `markets` es el mercado de cada fila del bloque y solo se usa con `session_ranks`.
+        `macro` se usa solo cuando `macro_modulation=True`.
         """
         config = self.config
         if (
@@ -328,14 +411,21 @@ class TechnicalDense(nn.Module):
         if config.session_ranks:
             # Los rangos no llevan gradiente hacia las entradas: son una función a trozos constante.
             hidden = torch.cat((hidden, self.ranks(hidden.detach(), markets)), dim=1)
-        for layer in self.layers:
+        if self.macro_film is not None:
+            _validate_macro(
+                macro, len(charts), self.macro_dim, self.outer.weight.dtype, charts.device
+            )
+        for index, layer in enumerate(self.layers):
             hidden = nn.functional.silu(layer(hidden))
+            if index == 0 and self.macro_film is not None:
+                gamma, beta = self.macro_film(macro).chunk(2, dim=-1)
+                hidden = hidden * (1.0 + torch.tanh(gamma)) + beta
         residual = self.outer(hidden)
         check_finite(residual, "El residuo de la rama técnica")
         return residual
 
 
-def build_technical_branch(hidden_size, config, *, clip, seed, dtype=torch.float32):
+def build_technical_branch(hidden_size, config, *, clip, seed, dtype=torch.float32, macro_dim=None):
     """El módulo de la rama que declara la configuración."""
     kind = TechnicalDense if type(config) is TechnicalDenseConfig else TechnicalBranch
-    return kind(hidden_size, config, clip=clip, seed=seed, dtype=dtype)
+    return kind(hidden_size, config, clip=clip, seed=seed, dtype=dtype, macro_dim=macro_dim)

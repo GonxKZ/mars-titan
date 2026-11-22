@@ -41,6 +41,14 @@ from mars_titan.evaluation.forecast_panel import ForecastPanel, central_interval
 IDENTITY = "regime_weighted_conformal_v1"
 SCHEMA_VERSION = 1
 WEIGHTINGS = ("context", "uniform", "shuffled")
+CONTEXT_MODES = ("legacy_2d_v1", "rich_5d_v1")
+RICH_5D_FEATURES = (
+    "log_width_80",
+    "log_market_rms_30d",
+    "unadj_liquidity_rank",
+    "modality_completeness",
+    "ensemble_epistemic_std",
+)
 DAY_US = 86_400_000_000
 # Intervalo cuya anchura entra en el contexto: el central más estrecho, [q0,1, q0,9].
 CONTEXT_NOMINAL = 0.8
@@ -69,10 +77,17 @@ def _require(condition, message):
 
 def checked_config(config):
     """Validar la configuración declarada y devolver una copia."""
+    _require(isinstance(config, dict), "La configuración debe ser un diccionario")
+    allowed = set(DEFAULT) | {"context_mode"}
     _require(
-        isinstance(config, dict) and set(config) == set(DEFAULT),
+        set(DEFAULT).issubset(config) and set(config).issubset(allowed),
         f"El conformal ponderado declara exactamente {sorted(DEFAULT)}",
     )
+    if "context_mode" in config:
+        _require(
+            config["context_mode"] in CONTEXT_MODES,
+            f"context_mode debe ser uno de {CONTEXT_MODES}",
+        )
     _require(
         type(config["bandwidth"]) is float and 0 < config["bandwidth"] <= 100,
         "La anchura de banda debe ser un decimal positivo",
@@ -142,23 +157,85 @@ def market_regime(markets, prediction_at, history, *, days):
     return result
 
 
-def contexts(panel, history, *, days):
-    """Contexto de cada fila en su emisión: log de la anchura y log del régimen del mercado."""
+def _within_session_rank(panel, values):
+    """Rango relativo [0, 1] dentro de cada sesión para un vector alineado con el panel."""
+    arr = np.asarray(values, dtype=np.float64)
+    _require(arr.shape == (panel.rows,), "El vector auxiliar debe tener una fila por predicción")
+    out = np.full(panel.rows, np.nan, dtype=np.float64)
+    for start, count in zip(panel.session_starts, panel.session_samples, strict=True):
+        seg = arr[start : start + count]
+        if np.isnan(seg).any():
+            continue
+        if count <= 1:
+            out[start : start + count] = 0.5
+        else:
+            order = np.argsort(seg, kind="mergesort")
+            ranks = np.empty(count, dtype=np.float64)
+            ranks[order] = np.linspace(0.0, 1.0, count)
+            out[start : start + count] = ranks
+    return out
+
+
+def _extract_rich_feature(panel, history, key, label=None):
+    """Extrae un rasgo auxiliar de `history` para el panel actual (por etiqueta o directo)."""
+    container = history.get("extra_features", history)
+    if label is not None and isinstance(container.get(label), dict) and key in container[label]:
+        raw = container[label][key]
+    elif key in container:
+        raw = container[key]
+        if isinstance(raw, dict) and label in raw:
+            raw = raw[label]
+    else:
+        raw = None
+    if raw is None:
+        raise ValueError(f"El modo rich_5d_v1 requiere el rasgo '{key}' en history")
+    arr = np.asarray(raw, dtype=np.float64)
+    _require(arr.shape == (panel.rows,), f"El rasgo '{key}' debe tener longitud {panel.rows}")
+    return arr
+
+
+def contexts(panel, history, *, days, context_mode="legacy_2d_v1", label=None):
+    """Contexto de cada fila en su emisión: 2D legado o 5D enriquecido (`rich_5d_v1`)."""
     _require(
         isinstance(panel, ForecastPanel) and panel.levels is not None,
         "El contexto necesita un panel con cuantiles",
     )
+    _require(context_mode in CONTEXT_MODES, f"context_mode debe ser uno de {CONTEXT_MODES}")
     lower, upper = panel.interval(CONTEXT_NOMINAL)
     width = panel.quantiles[:, upper] - panel.quantiles[:, lower]
     regime = market_regime(
         np.asarray(panel.markets)[panel.market], panel.prediction_at, history, days=days
     )
-    return np.column_stack(
-        [
-            np.log(np.maximum(width, FLOOR)),
-            np.log(np.where(np.isnan(regime), np.nan, np.maximum(regime, FLOOR))),
-        ]
-    )
+    base_2d = [
+        np.log(np.maximum(width, FLOOR)),
+        np.log(np.where(np.isnan(regime), np.nan, np.maximum(regime, FLOOR))),
+    ]
+    if context_mode == "legacy_2d_v1":
+        return np.column_stack(base_2d)
+
+    # Modo rich_5d_v1: [log_width_80, log_market_rms_30d, unadj_liquidity_rank,
+    # modality_completeness, ensemble_epistemic_std].
+    container = history.get("extra_features", history)
+    if "unadj_liquidity_rank" in container or (
+        label is not None
+        and isinstance(container.get(label), dict)
+        and "unadj_liquidity_rank" in container[label]
+    ):
+        liq_rank = _extract_rich_feature(panel, history, "unadj_liquidity_rank", label=label)
+    elif "unadj_liquidity" in container or (
+        label is not None
+        and isinstance(container.get(label), dict)
+        and "unadj_liquidity" in container[label]
+    ):
+        liq_raw = _extract_rich_feature(panel, history, "unadj_liquidity", label=label)
+        liq_rank = _within_session_rank(panel, liq_raw)
+    else:
+        raise ValueError(
+            "El modo rich_5d_v1 requiere 'unadj_liquidity_rank' o 'unadj_liquidity' en history"
+        )
+    mod_comp = _extract_rich_feature(panel, history, "modality_completeness", label=label)
+    epistemic_std = _extract_rich_feature(panel, history, "ensemble_epistemic_std", label=label)
+    return np.column_stack([*base_2d, liq_rank, mod_comp, epistemic_std])
 
 
 def weighted_quantile(scores, weights, level):
@@ -189,7 +266,14 @@ def fit(calibration, matures_at, history, config=None):
         "Cada etiqueta debe madurar después de su predicción",
     )
     levels, pairs, _ = cqr.interval_pairs(calibration.levels, _nominals(calibration.levels))
-    features = contexts(calibration, history, days=config["regime_days"])
+    context_mode = config.get("context_mode", "legacy_2d_v1")
+    features = contexts(
+        calibration,
+        history,
+        days=config["regime_days"],
+        context_mode=context_mode,
+        label="calibration",
+    )
     defined = ~np.isnan(features).any(axis=1)
     _require(defined.sum() >= 2, "La calibración no tiene contextos definidos suficientes")
     mean = features[defined].mean(axis=0)
@@ -225,10 +309,11 @@ def checked_record(record):
     )
     checked_config(record["config"])
     scale = record["scale"]
+    expected_dim = 5 if record["config"].get("context_mode") == "rich_5d_v1" else 2
     _require(
         isinstance(scale, dict)
         and set(scale) == {"mean", "deviation"}
-        and len(scale["mean"]) == len(scale["deviation"]) == 2
+        and len(scale["mean"]) == len(scale["deviation"]) == expected_dim
         and all(math.isfinite(value) for value in scale["mean"])
         and all(math.isfinite(value) and value >= MIN_DEVIATION for value in scale["deviation"]),
         "La escala del contexto no es válida",
@@ -255,7 +340,15 @@ def _rows(record, panel, matures_at, history, label):
         f"Cada etiqueta de {label} debe madurar después de su predicción",
     )
     _, pairs, _ = cqr.interval_pairs(record["levels"], record["nominals"])
-    features = contexts(panel, history, days=record["config"]["regime_days"])
+    context_mode = record["config"].get("context_mode", "legacy_2d_v1")
+    slot = "calibration" if label == "calibración" else "evaluation"
+    features = contexts(
+        panel,
+        history,
+        days=record["config"]["regime_days"],
+        context_mode=context_mode,
+        label=slot,
+    )
     scale = record["scale"]
     standardized = (features - np.asarray(scale["mean"])) / np.asarray(scale["deviation"])
     scores = np.column_stack(

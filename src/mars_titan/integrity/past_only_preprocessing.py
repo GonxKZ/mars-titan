@@ -229,8 +229,178 @@ def audit_regimes(routes, *, history=None):
     return past_only(compute, closes, _shocked, cuts, groups)
 
 
+def technical_history():
+    """Serie determinista de precios OHLCV, cierre sin ajustar y factor de mercado."""
+    clock = MarketClock("US", "2021-01-01", "2023-12-31")
+    rng = np.random.default_rng(444)
+    count = len(clock.days)
+    sessions = np.array([day.isoformat() for day in clock.days], dtype="datetime64[D]")
+    market = rng.normal(0.0002, 0.01, count)
+    intraday = 0.0008 + 1.15 * market + rng.normal(0.0, 0.011, count)
+    close = 50.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.016, count)))
+    opened = close / (1.0 + intraday)
+    high = np.maximum(opened, close) * (1.0 + rng.uniform(0.001, 0.015, count))
+    low = np.minimum(opened, close) * (1.0 - rng.uniform(0.001, 0.015, count))
+    volume = rng.uniform(2e5, 4e6, count)
+    prices = np.column_stack([opened, high, low, close, volume])
+    # Factor de dividendos sintético causal (escalón que solo afecta a precios ajustados).
+    unadjusted_close = close * np.linspace(1.25, 1.0, count)
+    return sessions, prices, unadjusted_close, market
+
+
+def audit_technical_features(implementation=None, *, version="long_horizon_v2", history=None):
+    """Todos los rasgos técnicos (`v2`/`v3`) hasta cada corte quedan fijos ante choques futuros."""
+    from mars_titan.data import technical_features as technical
+
+    if version not in technical.VERSIONS:
+        raise ValueError("La versión auditada de rasgos técnicos no está declarada")
+    names = technical.VERSIONS[version]
+    sessions, prices, unadjusted_close, market = history or technical_history()
+    cuts = [int(len(sessions) * fraction) for fraction in AUDIT_CUTS]
+    fn = implementation or technical.technical_features
+
+    def compute(data):
+        ohlcv, raw_close, factor = data
+        kwargs = dict(version=version)
+        if version == technical.NAME_V3:
+            kwargs["unadjusted_close"] = raw_close
+        matrix = fn(ohlcv, sessions, sessions, factor, **kwargs)
+        frame = pd.DataFrame(matrix, columns=list(names))
+        frame["_row"] = np.arange(len(sessions))
+        return frame
+
+    def perturb(data, cut):
+        ohlcv, raw_close, factor = data
+        shocked_ohlcv = ohlcv.copy()
+        factors = np.resize(np.asarray(AUDIT_SHOCK), len(sessions) - cut - 1)
+        shocked_ohlcv[cut + 1 :] *= factors[:, None]
+        shocked_raw = _shocked(raw_close, cut)
+        shocked_factor = factor.copy()
+        shocked_factor[cut + 1 :] = -shocked_factor[cut + 1 :] + 0.025
+        return shocked_ohlcv, shocked_raw, shocked_factor
+
+    def groups(table, cut):
+        return [(names, table["_row"] <= cut)]
+
+    return past_only(compute, (prices, unadjusted_close, market), perturb, cuts, groups)
+
+
+def session_rank_history():
+    """Panel sintético multiactivo y multimercado para auditar `session_rank_inputs_v1`."""
+    rng = np.random.default_rng(445)
+    sessions = 96
+    assets_per_market = 6
+    markets = ("US",) * assets_per_market + ("CN",) * assets_per_market
+    total_assets = len(markets)
+    # Precios OHLCV por activo y sesión, más fundamentales por activo y sesión.
+    closes = 50.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, (total_assets, sessions)), axis=1))
+    opens = closes * np.exp(rng.normal(0.0, 0.008, (total_assets, sessions)))
+    highs = np.maximum(opens, closes) * 1.01
+    lows = np.minimum(opens, closes) * 0.99
+    volumes = rng.uniform(1e5, 5e6, (total_assets, sessions))
+    prices = np.stack([opens, highs, lows, closes, volumes], axis=-1)
+    # Fundamentales: 2 valores, 2 máscaras (observado), 2 edades.
+    fund_values = rng.normal(0.0, 1.0, (total_assets, sessions, 2))
+    fund_masks = (rng.uniform(0.0, 1.0, (total_assets, sessions, 2)) > 0.2).astype(np.float32)
+    fund_values *= fund_masks
+    fund_ages = np.where(fund_masks > 0, rng.uniform(0.0, 4.0, (total_assets, sessions, 2)), 0.0)
+    fundamentals = np.concatenate([fund_values, fund_masks, fund_ages], axis=-1).astype(np.float32)
+    return markets, prices, fundamentals
+
+
+def audit_session_ranks(implementation=None, *, history=None):
+    """`session_rank_inputs_v1` hasta cada corte no cambia al alterar precios o datos futuros."""
+    import torch
+
+    from mars_titan.models.titans.session_ranks import rank_session_inputs
+
+    markets, prices, fundamentals = history or session_rank_history()
+    total_assets, sessions, _ = prices.shape
+    context = 64
+    valid_starts = list(range(context - 1, sessions))
+    cuts = [valid_starts[int(len(valid_starts) * fraction)] for fraction in AUDIT_CUTS]
+    fn = implementation or rank_session_inputs
+
+    def compute(data):
+        asset_prices, asset_funds = data
+        records = []
+        for session_idx in valid_starts:
+            # Ventanas causales [total_assets, 64, 5] ancladas al primer cierre de la ventana.
+            window = asset_prices[:, session_idx - context + 1 : session_idx + 1, :]
+            anchor = window[:, 0:1, 3:4]
+            volume = window[:, :, 4]
+            mean_vol = volume.mean(axis=1, keepdims=True)
+            rel_vol = np.log1p(
+                np.divide(volume, mean_vol, out=np.zeros_like(volume), where=mean_vol > 0)
+            )
+            feats = np.empty_like(window, dtype=np.float32)
+            feats[:, :, :4] = np.log(window[:, :, :4] / anchor)
+            feats[:, :, 4] = rel_vol
+            batch_inputs = {
+                "prices": torch.from_numpy(feats),
+                "fundamentals": torch.from_numpy(asset_funds[:, session_idx, :].copy()),
+            }
+            ranked = fn(batch_inputs, markets)
+            # Guardar últimos pasos de precio + todos los fundamentales ranqueados de cada activo.
+            last_prices = ranked["prices"][:, -1, :5].numpy()
+            last_funds = ranked["fundamentals"][:, :2].numpy()
+            for asset_idx in range(total_assets):
+                records.append(
+                    (
+                        session_idx,
+                        asset_idx,
+                        float(last_prices[asset_idx, 0]),
+                        float(last_prices[asset_idx, 1]),
+                        float(last_prices[asset_idx, 2]),
+                        float(last_prices[asset_idx, 3]),
+                        float(last_prices[asset_idx, 4]),
+                        float(last_funds[asset_idx, 0]),
+                        float(last_funds[asset_idx, 1]),
+                    )
+                )
+        return pd.DataFrame(
+            records,
+            columns=[
+                "session",
+                "asset",
+                "rank_open",
+                "rank_high",
+                "rank_low",
+                "rank_close",
+                "rank_volume",
+                "rank_fund_0",
+                "rank_fund_1",
+            ],
+        )
+
+    def perturb(data, cut):
+        asset_prices, asset_funds = data
+        shocked_prices = asset_prices.copy()
+        factors = np.resize(np.asarray(AUDIT_SHOCK), sessions - cut - 1)
+        shocked_prices[:, cut + 1 :, :] *= factors[None, :, None]
+        shocked_funds = asset_funds.copy()
+        shocked_funds[:, cut + 1 :, :2] *= factors[None, :, None]
+        return shocked_prices, shocked_funds
+
+    columns = (
+        "rank_open",
+        "rank_high",
+        "rank_low",
+        "rank_close",
+        "rank_volume",
+        "rank_fund_0",
+        "rank_fund_1",
+    )
+
+    def groups(table, cut):
+        return [(columns, table["session"] <= cut)]
+
+    return past_only(compute, (prices, fundamentals), perturb, cuts, groups)
+
+
 def audit_code():
-    """Las implementaciones de las etiquetas y del régimen solo miran al pasado."""
+    """Las implementaciones de etiquetas, régimen, rasgos técnicos y rangos solo miran al pasado."""
+    from mars_titan.data import technical_features as technical
     from mars_titan.data.budget_targets import residual_targets
     from mars_titan.data.residual_arrays import residual_targets_array
 
@@ -238,6 +408,9 @@ def audit_code():
         residual_reference=audit_residualizer(residual_targets),
         residual_arrays=audit_residualizer(residual_targets_array),
         regimes=audit_regimes(regime_calendar.market_routes),
+        technical_features_v2=audit_technical_features(version=technical.NAME_V2),
+        technical_features_v3=audit_technical_features(version=technical.NAME_V3),
+        session_rank_inputs=audit_session_ranks(),
     )
     return dict(result, passed=all(entry["passed"] for entry in result.values()))
 

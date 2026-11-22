@@ -517,11 +517,12 @@ def test_the_sources_enter_the_trainer_identity_only_when_active():
         assert all((name in code) is present for name in names)
 
 
-def test_the_frozen_consumer_rejects_h4_until_it_registers_it():
+def test_the_frozen_consumer_registers_h4_and_requires_session_complete():
     from mars_titan.models.titans.frozen_financial import FrozenFinancialConsumer
 
-    with pytest.raises(ValueError, match="grupos de activos"):
-        FrozenFinancialConsumer(model(asset_groups=SMALL))
+    predictor = model(asset_groups=SMALL).eval().requires_grad_(False)
+    consumer = FrozenFinancialConsumer(predictor)
+    assert "mars_titan.models.titans.asset_groups" in consumer.identity()["implementation"]
 
 
 def test_dust_refuses_h4():

@@ -76,6 +76,7 @@ from mars_titan.evaluation.arbiter_analysis import IC_METRICS, joined, stage_met
 from mars_titan.evaluation.forecast_panel import DAY_MICROSECONDS, ForecastPanel
 
 KIND = "cognitive_agent_v1"
+ARBITERS = ("ada_normal_hedge_v1", "epistemic_stack_v2")
 PARTITIONS = ("calibration", "evaluation")
 CORE = "core"
 AGENT = "agent"
@@ -230,6 +231,11 @@ def checked_declaration(document):
         f"modalities declara entre 1 y {MAX_MODALITY_MODELS} modelos distintos, o no se declara",
     )
     document = dict(document, modalities=modalities)
+    if "arbiter" in document:
+        _require(
+            document["arbiter"] in ARBITERS,
+            f"El árbitro debe ser uno de {ARBITERS}",
+        )
     if feedback["margin"] is not None:
         document = dict(document, feedback=dict(feedback, margin=float(feedback["margin"])))
     return document
@@ -633,6 +639,198 @@ def subset_name(tools):
     return SUBSET + "+".join(sorted(tools))
 
 
+def project_simplex(v):
+    """Proyección euclídea exacta sobre el símplex de probabilidad {w >= 0, sum(w) == 1}."""
+    arr = np.asarray(v, dtype=np.float64)
+    n = arr.size
+    if n == 1:
+        return np.ones(1, dtype=np.float64)
+    u = np.sort(arr)[::-1]
+    cssv = np.cumsum(u) - 1.0
+    ind = np.arange(1, n + 1, dtype=np.float64)
+    cond = u - cssv / ind > 0.0
+    if not np.any(cond):
+        return np.full(n, 1.0 / n, dtype=np.float64)
+    rho = int(np.flatnonzero(cond)[-1])
+    theta = float(cssv[rho] / (rho + 1.0))
+    w = np.maximum(arr - theta, 0.0)
+    total = float(np.sum(w))
+    return w / total if total > 0.0 else np.full(n, 1.0 / n, dtype=np.float64)
+
+
+def _lad_scale_1d(prediction, target):
+    """Factor de escala L1 por el origen (k >= 0) ajustado estrictamente en calibración."""
+    pred = np.asarray(prediction, dtype=np.float64)
+    targ = np.asarray(target, dtype=np.float64)
+    nz = pred != 0.0
+    if not np.any(nz):
+        return 0.0
+    ratios = targ[nz] / pred[nz]
+    weights = np.abs(pred[nz])
+    order = np.argsort(ratios, kind="mergesort")
+    cum_w = np.cumsum(weights[order])
+    idx = min(int(np.searchsorted(cum_w, 0.5 * cum_w[-1], side="left")), ratios.size - 1)
+    val = float(ratios[order[idx]])
+    return max(0.0, val) if math.isfinite(val) else 0.0
+
+
+def mature_ic_stacking_weights(
+    ic_matrix,
+    scored,
+    session_time,
+    session_matures,
+    window,
+    *,
+    ridge_lambda=0.15,
+):
+    """Pesos en línea conscientes de la correlación que maximizan el IC en sesiones maduras.
+
+    En cada sesión ``t``, toma únicamente las sesiones ``u`` ya puntuadas cuyas etiquetas
+    maduraron (``session_matures[u] <= session_time[t]``), hasta las ``window`` más recientes.
+    Estima la media ``mu_t`` y la matriz de covarianza ``Sigma_t`` de los IC realizados entre
+    modelos y proyecta la solución Ridge ``(Sigma_t + lambda * I)^(-1) max(mu_t, 0)`` sobre el
+    símplex. Así dos variantes colineales reparten su peso en lugar de duplicarse frente a una
+    familia ortogonal.
+    """
+    ic_arr = np.asarray(ic_matrix, dtype=np.float64)
+    scored_arr = np.asarray(scored, dtype=bool)
+    times = np.asarray(session_time, dtype=np.int64)
+    matures = np.asarray(session_matures, dtype=np.int64)
+    n_sessions, n_models = ic_arr.shape
+    weights = np.full((n_sessions, n_models), 1.0 / n_models, dtype=np.float64)
+    reliability = np.zeros((n_sessions, n_models), dtype=np.float64)
+
+    scored_indices = np.flatnonzero(scored_arr)
+    if scored_indices.size == 0:
+        return weights, reliability
+    by_maturity = scored_indices[np.argsort(matures[scored_indices], kind="stable")]
+    matured_times = matures[by_maturity]
+
+    reg_eye = float(ridge_lambda) * np.eye(n_models, dtype=np.float64)
+    for s_idx in range(n_sessions):
+        cutoff = int(np.searchsorted(matured_times, times[s_idx], side="right"))
+        if cutoff == 0:
+            continue
+        known = by_maturity[:cutoff]
+        recent = known[np.argsort(times[known], kind="stable")][-window:]
+        hist_ic = ic_arr[recent]
+        mu = np.mean(hist_ic, axis=0)
+        reliability[s_idx] = mu
+        pos_mu = np.maximum(mu, 0.0)
+        if not np.any(pos_mu > 0.0):
+            continue
+        if recent.size >= 3 and n_models > 1:
+            centered = hist_ic - mu[None, :]
+            cov = (centered.T @ centered) / float(recent.size - 1)
+            scale_trace = float(np.trace(cov)) / n_models
+            eff_reg = max(scale_trace, 1e-4) * reg_eye
+            raw_w = np.linalg.solve(cov + eff_reg, pos_mu)
+            weights[s_idx] = project_simplex(raw_w)
+        else:
+            weights[s_idx] = project_simplex(pos_mu / max(float(np.sum(pos_mu)), 1e-12))
+    return weights, reliability
+
+
+def epistemic_stack_mixture(
+    options,
+    names,
+    feedback,
+    *,
+    ridge_lambda=0.15,
+    crc_risk_level=0.25,
+):
+    """Mezcla `epistemic_stack_v2`: stacking correlacionado, escala LAD y abstención CRC.
+
+    1. Calcula pesos en línea conscientes de la correlación entre modelos sobre sesiones maduras.
+    2. Ajusta `lad_scale` por opción estrictamente en calibración para preservar la escala real
+       de retorno, combinando predicciones y cuantiles calibrados sin explosión de varianza.
+    3. Calcula la desviación epistémica entre modelos por fila ``sigma_ep_i`` y aplica abstención
+       selectiva por activo mediante Conformal Risk Control (CRC) calibrado en `calibration`,
+       más cortacircuitos por régimen de sesión cuando ninguna herramienta supera `margin`.
+    """
+    columns = [options.index[name] for name in names]
+    _require(1 <= len(columns) <= arbiters.MAX_OPTIONS, "Entre una y 128 opciones por mezcla")
+    calibration, evaluation, panel = options.calibration, options.evaluation, options.panel
+    if len(columns) == 1:
+        own = options.emissions[names[0]]
+        return (
+            analysis.Emission(evaluation, own.prediction, calibration),
+            np.zeros(evaluation.sessions, dtype=bool),
+            np.ones((evaluation.sessions, 1)),
+        )
+
+    n_models = len(columns)
+    ic_sub = options.ic[:, columns]
+    weights = np.full((panel.sessions, n_models), 1.0 / n_models, dtype=np.float64)
+    reliability = np.zeros((panel.sessions, n_models), dtype=np.float64)
+    for sessions in options.markets:
+        w_mkt, rel_mkt = mature_ic_stacking_weights(
+            ic_sub[sessions],
+            options.scored[sessions],
+            panel.session_time[sessions],
+            options.session_matures[sessions],
+            feedback["window"],
+            ridge_lambda=ridge_lambda,
+        )
+        weights[sessions] = w_mkt
+        reliability[sessions] = rel_mkt
+
+    abstained_sessions = (
+        np.zeros(panel.sessions, dtype=bool)
+        if feedback["margin"] is None
+        else ~np.any(reliability > feedback["margin"], axis=1)
+    )
+
+    # Escala LAD de cada opción ajustada exclusivamente en calibración.
+    scaled_cols = []
+    for name in names:
+        em = options.emissions[name]
+        k_lad = _lad_scale_1d(em.calibration.prediction, em.calibration.target)
+        if k_lad <= 0.0:
+            k_lad = 1.0
+        joint_pred = np.concatenate([em.calibration.prediction, em.prediction])[options.positions]
+        scaled_cols.append(k_lad * joint_pred)
+    scaled_matrix = np.column_stack(scaled_cols)
+
+    # Combinación por sesión preservando escala y cálculo de incertidumbre epistémica fila a fila.
+    row_weights = weights[panel.session]
+    combined_scaled = np.sum(scaled_matrix * row_weights, axis=1)
+    diff_sq = np.square(scaled_matrix - combined_scaled[:, None])
+    epistemic_std = np.sqrt(np.maximum(np.sum(row_weights * diff_sq, axis=1), 0.0))
+
+    # Calibración CRC en el tramo de calibración (primeras calibration.rows en orden de emisión).
+    is_cal_row = np.zeros(panel.rows, dtype=bool)
+    is_cal_row[options.positions[: calibration.rows]] = True
+    cal_pred = combined_scaled[is_cal_row]
+    cal_targ = panel.target[is_cal_row]
+    cal_ep = epistemic_std[is_cal_row]
+    cal_disp = max(float(np.std(cal_targ)), 1e-4)
+    conf_all = np.abs(combined_scaled) / (cal_disp + epistemic_std + 1e-6)
+    conf_cal = np.abs(cal_pred) / (cal_disp + cal_ep + 1e-6)
+
+    # Umbral CRC de riesgo direccional sobre el cuartil de menor confianza si margin está activo.
+    if feedback["margin"] is not None and cal_pred.size >= 10:
+        err_cal = (np.sign(cal_pred) != np.sign(cal_targ)).astype(np.float64)
+        order_c = np.argsort(-conf_cal, kind="mergesort")
+        c_sorted = conf_cal[order_c]
+        cum_err = np.cumsum(err_cal[order_c])
+        counts = np.arange(1, c_sorted.size + 1, dtype=np.float64)
+        risks = (cum_err + 1.0) / (counts + 1.0)
+        valid_pos = np.flatnonzero(risks <= float(crc_risk_level))
+        tau_crc = (
+            float(c_sorted[valid_pos[-1]])
+            if valid_pos.size > 0
+            else float(np.quantile(conf_cal, 0.25))
+        )
+        asset_commit = conf_all >= tau_crc
+    else:
+        asset_commit = np.ones(panel.rows, dtype=bool)
+
+    output = np.where(asset_commit & (~abstained_sessions[panel.session]), combined_scaled, 0.0)
+    emission, own = _emitted(panel, options.positions, output, calibration, evaluation)
+    return emission, abstained_sessions[own], weights[own]
+
+
 def variants(declaration, emissions, maturity):
     """Todas las variantes del agente en un origen y una semilla.
 
@@ -653,13 +851,16 @@ def variants(declaration, emissions, maturity):
         return [core] + [m for tool in tools if tool in selected for m in tools[tool]] + list(extra)
 
     def run(names, mode="online", margin=feedback["margin"]):
-        key = (tuple(names), mode, margin)
+        arbiter_kind = declaration.get("arbiter", "ada_normal_hedge_v1")
+        key = (tuple(names), mode, margin, arbiter_kind)
         if key not in cache:
             settings, regime = dict(feedback, margin=margin), None
             if mode == "contextual":
                 emission, abstained, weights, regime = contextual_mixture(
                     options, names, settings, declaration["context"]["window"]
                 )
+            elif arbiter_kind == "epistemic_stack_v2" and mode == "online":
+                emission, abstained, weights = epistemic_stack_mixture(options, names, settings)
             else:
                 emission, abstained, weights = mixture(options, names, settings, mode)
             cache[key] = dict(

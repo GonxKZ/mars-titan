@@ -14,6 +14,19 @@ from .plasticity_config import MemoryPlasticity
 from .scale_invariant_time import ScaleInvariantTime
 
 ATTENTION_LAYOUTS = ("batch_first_v1", "sequence_contiguous_v1")
+# Puertas de salida de MAC (Spec 3D). raw_hadamard_v1 conserva el comportamiento e identidad v8/v9.
+RAW_HADAMARD_GATE = "raw_hadamard_v1"
+PROJECTED_NORM_HADAMARD_GATE = "projected_norm_hadamard_v1"
+PROJECTED_NORM_GATED_RESIDUAL_GATE = "projected_norm_gated_residual_v1"
+MAC_OUTPUT_GATES = (
+    RAW_HADAMARD_GATE,
+    PROJECTED_NORM_HADAMARD_GATE,
+    PROJECTED_NORM_GATED_RESIDUAL_GATE,
+)
+# Alineación de escritura de NeuralMemory (Spec 3D). same_step_v1 conserva v8/v9.
+SAME_STEP_WRITE_ALIGNMENT = "same_step_v1"
+LAGGED_KEY_PREDICTIVE_ALIGNMENT = "lagged_key_predictive_v1"
+WRITE_ALIGNMENTS = (SAME_STEP_WRITE_ALIGNMENT, LAGGED_KEY_PREDICTIVE_ALIGNMENT)
 
 
 def bounded_integer(value: int, name: str, minimum: int, maximum: int) -> None:
@@ -365,11 +378,15 @@ class MemoryConfig(FingerprintOnce):
     huber: HuberMemory | None = None
     time_scales: ScaleInvariantTime | None = None
     inner_gradient: str = AUTOGRAD_INNER_GRADIENT
+    # Alineación de escritura de Spec 3D. same_step_v1 conserva v8/v9.
+    write_alignment: str = SAME_STEP_WRITE_ALIGNMENT
 
     def __post_init__(self) -> None:
         bounded_integer(self.dim, "dim", 1, 512)
         if self.inner_gradient not in INNER_GRADIENTS:
             raise ValueError("inner_gradient debe ser autograd_v1, analytic_v1 o fused_v1")
+        if type(self.write_alignment) is not str or self.write_alignment not in WRITE_ALIGNMENTS:
+            raise ValueError("write_alignment debe ser same_step_v1 o lagged_key_predictive_v1")
         if self.inner_gradient != AUTOGRAD_INNER_GRADIENT and (
             self.bank_readout is not None or self.multiscale is not None or self.huber is not None
         ):
@@ -482,6 +499,11 @@ class MemoryConfig(FingerprintOnce):
         return (1 + self.momentum_copies + self.hidden_levels) * self.depth * self.dim**2
 
     @property
+    def has_prev_key(self) -> bool:
+        """Si el estado guarda la clave proyectada del paso anterior (Spec 3D)."""
+        return self.write_alignment == LAGGED_KEY_PREDICTIVE_ALIGNMENT
+
+    @property
     def window(self) -> int:
         """Entradas anteriores que guarda cada ventana causal, K − 1, o 0 sin convolución."""
         return max(self.qkv_convolution - 1, 0)
@@ -500,6 +522,7 @@ class MemoryConfig(FingerprintOnce):
         fields.pop("huber")
         fields.pop("time_scales")
         inner_gradient = fields.pop("inner_gradient")
+        write_alignment = fields.pop("write_alignment")
         # Sin bias ni residual se conserva literalmente la identidad v1 y su huella.
         extension = (
             {}
@@ -566,6 +589,12 @@ class MemoryConfig(FingerprintOnce):
                 "outer_gradient": "closed_form_vjp_recomputed_per_flow",
                 "kernel": "triton_one_program_per_flow_no_atomics",
             }
+        if write_alignment == LAGGED_KEY_PREDICTIVE_ALIGNMENT:
+            extension["write_alignment"] = {
+                "form": LAGGED_KEY_PREDICTIVE_ALIGNMENT,
+                "pair": "previous_step_key_to_current_value_when_steps_gt_zero",
+                "first_step": "store_key_only_skip_weight_and_momentum_write",
+            }
         return {
             **fields,
             **extension,
@@ -597,6 +626,8 @@ class MACConfig(FingerprintOnce):
     attention_layout: str = "batch_first_v1"
     # U1 de #786. Sin declararla, la identidad y el cálculo no cambian.
     differential_attention: str | None = None
+    # Puerta de salida de Spec 3D. raw_hadamard_v1 conserva v8/v9.
+    output_gate: str = RAW_HADAMARD_GATE
 
     def __post_init__(self) -> None:
         if not isinstance(self.memory, MemoryConfig):
@@ -614,6 +645,13 @@ class MACConfig(FingerprintOnce):
             raise ValueError("attention_layout no pertenece a las disposiciones admitidas")
         if self.differential_attention not in (None, DIFFERENTIAL_ATTENTION):
             raise ValueError(f"differential_attention admite {DIFFERENTIAL_ATTENTION} o None")
+        if type(self.output_gate) is not str or self.output_gate not in MAC_OUTPUT_GATES:
+            raise ValueError(
+                "output_gate debe ser raw_hadamard_v1, projected_norm_hadamard_v1 o "
+                "projected_norm_gated_residual_v1"
+            )
+        if self.output_gate == PROJECTED_NORM_GATED_RESIDUAL_GATE and self.memory.dim < 2:
+            raise ValueError("LayerNorm en la puerta residual de MAC necesita dim >= 2")
 
     def identity(self) -> dict:
         result = {
@@ -621,7 +659,9 @@ class MACConfig(FingerprintOnce):
             "memory": self.memory.identity(),
             "schema_version": 1,
             "layout": "persistent_memory_segment",
-            "output_gate": "hadamard",
+            "output_gate": (
+                "hadamard" if self.output_gate == RAW_HADAMARD_GATE else self.output_gate
+            ),
             "output_granularity": "segment_close",
             "write_positions": "segment_only",
             "attention_mask": "triangular_on_packed_sequence",

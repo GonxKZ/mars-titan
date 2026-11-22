@@ -41,6 +41,9 @@ from .modality_ablation import (
 
 BURST = "burst_absence"
 NOISE = "multiplicative_noise"
+PRICE_BAD_TICK = "price_bad_tick_outliers"
+TECHNICAL_STALE = "technical_stale_lag"
+MARKET_BLACKOUT = "technical_market_blackout"
 REASON = "input_perturbation"
 SEED = 20261013
 RANDOM = "splitmix64_box_muller"
@@ -59,6 +62,17 @@ PERTURBATIONS = {
     "noise_50pct": dict(
         kind=NOISE, modalities=("news", "charts", "fundamentals", "macro"), scale=0.5
     ),
+}
+# Perturbaciones adversarias opt-in sobre precios y rasgos técnicos (#9 Bug #8).
+# Permanecen fuera de `PERTURBATIONS` para no alterar el contrato previo de robustez.
+ADVERSARIAL_PERTURBATIONS = {
+    "price_bad_tick_5pct_5sigma": dict(kind=PRICE_BAD_TICK, target="prices", rate=0.05, sigma=5.0),
+    "technical_stale_1d": dict(kind=TECHNICAL_STALE, target="technical_features", lag_days=1),
+    "technical_stale_5d": dict(kind=TECHNICAL_STALE, target="technical_features", lag_days=5),
+    "technical_stale_1_to_5d": dict(
+        kind=TECHNICAL_STALE, target="technical_features", min_lag_days=1, max_lag_days=5
+    ),
+    "technical_market_blackout": dict(kind=MARKET_BLACKOUT, target="technical_features"),
 }
 _DAY_US = 86_400_000_000
 _ORIGIN_US = 946_684_800_000_000  # 2000-01-01 00:00 UTC
@@ -256,3 +270,183 @@ def read_variant(table, variant, asset):
         return perturb_samples(table, PERTURBATIONS[variant], asset)
     _require(variant in VARIANTS, "La variante de lectura no está declarada")
     return ablate_samples(table, variant)
+
+
+def check_adversarial_spec(spec):
+    """Validar una perturbación adversaria opt-in sobre precios o rasgos técnicos."""
+    _require(isinstance(spec, dict), "La perturbación adversaria debe ser un objeto")
+    kind = spec.get("kind")
+    target = spec.get("target")
+    if kind == PRICE_BAD_TICK:
+        _require(
+            target == "prices"
+            and set(spec) == {"kind", "target", "rate", "sigma"}
+            and isinstance(spec["rate"], float)
+            and math.isfinite(spec["rate"])
+            and 0.0 <= spec["rate"] <= 1.0
+            and isinstance(spec["sigma"], float)
+            and math.isfinite(spec["sigma"])
+            and 0.0 <= spec["sigma"] <= 20.0,
+            "La perturbación de ticks anómalos necesita rate en [0, 1] y sigma en [0, 20]",
+        )
+    elif kind == TECHNICAL_STALE:
+        if "lag_days" in spec:
+            _require(
+                target == "technical_features"
+                and set(spec) == {"kind", "target", "lag_days"}
+                and type(spec["lag_days"]) is int
+                and 1 <= spec["lag_days"] <= 21,
+                "El retardo técnico fijo necesita lag_days entero entre 1 y 21",
+            )
+        else:
+            _require(
+                target == "technical_features"
+                and set(spec) == {"kind", "target", "min_lag_days", "max_lag_days"}
+                and type(spec["min_lag_days"]) is int
+                and type(spec["max_lag_days"]) is int
+                and 1 <= spec["min_lag_days"] <= spec["max_lag_days"] <= 21,
+                "El retardo técnico variable necesita min_lag_days <= max_lag_days en [1, 21]",
+            )
+    elif kind == MARKET_BLACKOUT:
+        _require(
+            target == "technical_features" and set(spec) == {"kind", "target"},
+            "El apagón del factor de mercado solo declara kind y target",
+        )
+    else:
+        raise ValueError("La perturbación adversaria declarada no existe")
+    return spec
+
+
+def adversarial_identity(variant):
+    """Campos que identifican una perturbación adversaria opt-in."""
+    _require(
+        variant in ADVERSARIAL_PERTURBATIONS,
+        "La perturbación adversaria de entradas no está declarada",
+    )
+    spec = check_adversarial_spec(ADVERSARIAL_PERTURBATIONS[variant])
+    return dict(variant=variant, **spec, seed=SEED, random=RANDOM)
+
+
+def perturb_prices(prices, moments, spec, asset):
+    """Inyectar ticks anómalos ±sigma·σ_local en un porcentaje de filas de precios.
+
+    Admite tanto tablas OHLCV `[filas, 5]` como ventanas log-relativas `[filas, contexto, 5|6]`.
+    Cada fila se decide de forma determinista con SplitMix64 a partir de `(asset, moment)`,
+    preservando valores finitos, precios positivos y `high >= max(open, close) >= low`.
+    """
+    check_adversarial_spec(spec)
+    _require(spec["kind"] == PRICE_BAD_TICK, "perturb_prices solo aplica price_bad_tick_outliers")
+    _require(isinstance(asset, str) and "/" in asset, "La perturbación necesita el activo")
+    array = np.array(prices, copy=True)
+    moments = np.asarray(moments, dtype=np.int64)
+    _require(
+        array.ndim in (2, 3) and len(moments) == len(array),
+        "Los precios y sus instantes deben compartir longitud",
+    )
+    if not len(array) or spec["rate"] == 0.0 or spec["sigma"] == 0.0:
+        return array
+    mask = _uniform(_key(PRICE_BAD_TICK, asset, "mask"), moments, 1)[:, 0] < spec["rate"]
+    if not mask.any():
+        return array
+    signs = np.where(
+        _uniform(_key(PRICE_BAD_TICK, asset, "sign"), moments, 1)[:, 0] < 0.5, 1.0, -1.0
+    )
+    if array.ndim == 2:
+        _require(array.shape[1] == 5, "La tabla OHLCV necesita cinco columnas")
+        closes = array[:, 3].astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_ret = np.diff(
+                np.log(np.maximum(closes, 1e-12)), prepend=np.log(max(closes[0], 1e-12))
+            )
+        # Escala local causal: desviación media absoluta móvil sobre las 21 sesiones anteriores.
+        local_sigma = np.full(len(array), 0.02, dtype=np.float64)
+        for row in np.flatnonzero(mask):
+            start = max(1, int(row) - 21)
+            window = log_ret[start : row + 1]
+            if len(window) >= 3:
+                mad = float(np.median(np.abs(window - np.median(window))))
+                local_sigma[row] = max(1.4826 * mad, 0.01)
+        shocks = np.clip(signs * spec["sigma"] * local_sigma, -3.0, 3.0)
+        factors = np.exp(shocks[mask])[:, None]
+        updated = array[mask, :4].astype(np.float64) * factors
+        # Conservar el orden OHLC y la positividad en el tipo de salida.
+        opened, high, low, close = updated.T
+        high = np.maximum(high, np.maximum(opened, close))
+        low = np.minimum(low, np.minimum(opened, close))
+        array[mask, 0] = opened.astype(array.dtype)
+        array[mask, 1] = high.astype(array.dtype)
+        array[mask, 2] = low.astype(array.dtype)
+        array[mask, 3] = close.astype(array.dtype)
+        return array
+    _require(array.shape[2] in (5, 6), "La ventana de precios necesita cinco o seis canales")
+    for row in np.flatnonzero(mask):
+        window = array[row]
+        present = window[:, 5] > 0 if array.shape[2] == 6 else np.ones(array.shape[1], dtype=bool)
+        observed = np.flatnonzero(present)
+        if not len(observed):
+            continue
+        last = int(observed[-1])
+        closes = window[observed, 3].astype(np.float64)
+        if len(closes) >= 4:
+            diffs = np.diff(closes)
+            mad = float(np.median(np.abs(diffs - np.median(diffs))))
+            sigma_local = max(1.4826 * mad, 0.01)
+        else:
+            sigma_local = 0.02
+        delta = float(np.clip(signs[row] * spec["sigma"] * sigma_local, -3.0, 3.0))
+        shifted = window[last, :4].astype(np.float64) + delta
+        o_val, h_val, l_val, c_val = shifted
+        h_val = max(h_val, o_val, c_val)
+        l_val = min(l_val, o_val, c_val)
+        array[row, last, :4] = np.array([o_val, h_val, l_val, c_val], dtype=array.dtype)
+    return array
+
+
+def perturb_technical_features(features, version, spec, *, asset=None, moments=None):
+    """Perturbar la matriz de rasgos técnicos (`stale_lag` o `market_blackout`).
+
+    - `technical_stale_lag`: sustituye cada fila `t` por una fila pasada `max(0, t - lag)`
+      estrictamente causal (con retardo fijo `lag_days` o aleatorio determinista por fila en
+      `[min_lag_days, max_lag_days]`).
+    - `technical_market_blackout`: apaga el factor de mercado poniendo a cero todas las
+      columnas del modelo de mercado (`has_market_model = 0` y sus 4 o 9 rasgos derivados).
+    """
+    from . import technical_features
+
+    check_adversarial_spec(spec)
+    _require(version in technical_features.VERSIONS, "La versión de rasgos técnicos no existe")
+    names = technical_features.VERSIONS[version]
+    array = np.array(features, copy=True)
+    _require(
+        array.ndim == 2 and array.shape[1] == len(names),
+        "La matriz técnica no coincide con las columnas de su versión",
+    )
+    if not len(array):
+        return array
+    if spec["kind"] == TECHNICAL_STALE:
+        rows = len(array)
+        if "lag_days" in spec:
+            lags = np.full(rows, spec["lag_days"], dtype=np.int64)
+        else:
+            _require(
+                isinstance(asset, str) and "/" in asset and moments is not None,
+                "El retardo técnico variable necesita activo e instantes",
+            )
+            moments = np.asarray(moments, dtype=np.int64)
+            _require(len(moments) == rows, "Los instantes deben alinear con las filas técnicas")
+            low, high = spec["min_lag_days"], spec["max_lag_days"]
+            draws = _uniform(_key(TECHNICAL_STALE, asset, low, high), moments, 1)[:, 0]
+            lags = low + np.floor(draws * (high - low + 1)).astype(np.int64)
+            lags = np.clip(lags, low, high)
+        source_rows = np.maximum(np.arange(rows, dtype=np.int64) - lags, 0)
+        return array[source_rows].copy()
+    if spec["kind"] == MARKET_BLACKOUT:
+        blackout = (
+            technical_features.MARKET_MODEL_COLUMNS_V1
+            if version == technical_features.NAME
+            else technical_features.MARKET_MODEL_COLUMNS_V2
+        )
+        for column in blackout:
+            array[:, names.index(column)] = 0.0
+        return array
+    raise ValueError("perturb_technical_features solo admite retardos o apagón de mercado")

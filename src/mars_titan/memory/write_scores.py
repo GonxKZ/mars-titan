@@ -26,6 +26,10 @@ SAMPLE_CAPACITY = 65_536
 SCALER_SEED = 19
 _NEWS, _FUNDAMENTALS = 1, 3
 _HEX = frozenset("0123456789abcdef")
+# Constantes opt-in de `m3_liquid_zsurprise_v2` (Spec 3E).
+LIQUIDITY_GATE_QUANTILE = 0.33
+SURPRISE_CLIP = 10.0
+WIDTH_FLOOR = 1e-4
 
 
 def _canonical(value):
@@ -325,3 +329,94 @@ def fit_write_scalers(source, *, block_rows=128, capacity=SAMPLE_CAPACITY, seed=
         sample_capacity=capacity,
         seed=seed,
     )
+
+
+@dataclass(frozen=True)
+class LiquidZSurpriseDecision:
+    """Metadatos causales de una decisión para `m3_liquid_zsurprise_v2` (Spec 3E)."""
+
+    liquidity_quantile: float
+    width_80: float
+
+    def __post_init__(self):
+        if (
+            type(self.liquidity_quantile) is not float
+            or not math.isfinite(self.liquidity_quantile)
+            or not 0.0 <= self.liquidity_quantile <= 1.0
+            or type(self.width_80) is not float
+            or not math.isfinite(self.width_80)
+            or self.width_80 < 0.0
+        ):
+            raise ValueError(
+                "m3_liquid_zsurprise_v2 necesita cuantil de liquidez en [0, 1] y ancho >= 0"
+            )
+
+
+def batch_liquidity_values(batch, *, liquidity_column=None):
+    """Extraer la medida causal de liquidez de cada fila de un `CPUDecisionBatch`."""
+    if liquidity_column is not None:
+        if type(liquidity_column) is not int or not -4096 <= liquidity_column < 0:
+            raise ValueError("liquidity_column debe ser un índice negativo válido")
+        charts = np.asarray(batch.inputs["charts"], dtype=np.float64)
+        if abs(liquidity_column) > charts.shape[1]:
+            raise ValueError("liquidity_column queda fuera del bloque del gráfico")
+        values = charts[:, liquidity_column]
+        if not np.isfinite(values).all():
+            raise ValueError("Los valores de liquidez deben ser finitos")
+        return values.copy()
+    # Sin columna técnica explícita, usar el volumen relativo medio observado de la ventana.
+    prices = np.asarray(batch.inputs["prices"], dtype=np.float64)
+    volume = prices[:, :, 4]
+    if prices.shape[2] == 6:
+        observed = prices[:, :, 5] > 0
+        counts = np.maximum(observed.sum(axis=1), 1)
+        return np.where(observed, volume, 0.0).sum(axis=1) / counts
+    return volume.mean(axis=1)
+
+
+def session_liquidity_quantiles(values, markets=None):
+    """Cuantil de liquidez en sección cruzada en (0, 1) por mercado dentro de la sesión."""
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1 or not np.isfinite(array).all():
+        raise ValueError("Los valores de liquidez deben ser un vector 1D finito")
+    n = len(array)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if markets is None:
+        groups = [np.arange(n, dtype=np.int64)]
+    else:
+        if len(markets) != n:
+            raise ValueError("Los mercados deben alinear con los valores de liquidez")
+        by_market = {}
+        for idx, m in enumerate(markets):
+            by_market.setdefault(m, []).append(idx)
+        groups = [np.asarray(rows, dtype=np.int64) for rows in by_market.values()]
+    quantiles = np.empty(n, dtype=np.float64)
+    for rows in groups:
+        sub = array[rows]
+        if len(sub) == 1:
+            quantiles[rows] = 1.0
+            continue
+        ordered = np.sort(sub)
+        lower = np.searchsorted(ordered, sub, side="left")
+        upper = np.searchsorted(ordered, sub, side="right")
+        midrank = (lower + upper + 1.0) / 2.0
+        quantiles[rows] = (midrank - 0.5) / len(sub)
+    return quantiles
+
+
+def vol_normalized_surprise(label, issued, width_80, *, floor=WIDTH_FLOOR, clip=SURPRISE_CLIP):
+    """Prioridad `clip(|label - issued| / (width_80 + floor), 0, clip)` en FP64."""
+    if not (
+        math.isfinite(label)
+        and math.isfinite(issued)
+        and math.isfinite(width_80)
+        and width_80 >= 0.0
+        and math.isfinite(floor)
+        and floor > 0.0
+        and math.isfinite(clip)
+        and clip > 0.0
+    ):
+        raise ValueError("La sorpresa normalizada necesita entradas finitas y piso/cota positivos")
+    raw = abs(float(label) - float(issued)) / (float(width_80) + float(floor))
+    return float(min(max(raw, 0.0), float(clip)))

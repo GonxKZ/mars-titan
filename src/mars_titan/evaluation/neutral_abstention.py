@@ -30,6 +30,7 @@ calibrado no decide mejor que una regla trivial dónde abstenerse y la variante 
 
 import hashlib
 import json
+import math
 
 import numpy as np
 
@@ -41,6 +42,8 @@ from mars_titan.evaluation.forecast_panel import ForecastPanel, central_interval
 IDENTITY = "neutral_abstention_v1"
 SCHEMA_VERSION = 1
 CONTROLS = ("random", "small_prediction", "past_volatility", "seed_disagreement")
+POLICIES = ("interval_zero_v1", "crc_dual_sign_v1")
+DEFAULT_RISK_LEVELS = (0.15, 0.20, 0.25)
 # Configuración declarada por defecto. El mínimo de filas es el de las comparaciones
 # walk-forward y la ventana de volatilidad la de la mediana pasada de la fase 0.
 DEFAULT = dict(
@@ -50,6 +53,13 @@ DEFAULT = dict(
     volatility_window=60,
     volatility_min_labels=20,
 )
+_OPTIONAL_CRC_KEYS = {
+    "policy",
+    "risk_levels",
+    "active_risk",
+    "epistemic_lambda",
+    "require_dual_sign",
+}
 _RECORD = {
     "schema_version",
     "identity",
@@ -71,10 +81,40 @@ def _canonical(value):
 
 def checked_config(config):
     """Validar la configuración declarada de la etapa y devolver una copia."""
+    _require(isinstance(config, dict), "La configuración debe ser un diccionario")
     _require(
-        isinstance(config, dict) and set(config) == set(DEFAULT),
+        set(DEFAULT).issubset(config) and set(config).issubset(set(DEFAULT) | _OPTIONAL_CRC_KEYS),
         f"La abstención neutral declara exactamente {sorted(DEFAULT)}",
     )
+    if "policy" in config:
+        _require(config["policy"] in POLICIES, f"policy debe ser una de {POLICIES}")
+    if "risk_levels" in config:
+        levels = config["risk_levels"]
+        _require(
+            isinstance(levels, (list, tuple))
+            and len(levels) >= 1
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1
+                for v in levels
+            ),
+            "risk_levels debe ser una secuencia no vacía de niveles en (0, 1)",
+        )
+    if "active_risk" in config:
+        _require(
+            isinstance(config["active_risk"], (int, float))
+            and not isinstance(config["active_risk"], bool)
+            and 0 < float(config["active_risk"]) < 1,
+            "active_risk debe estar en (0, 1)",
+        )
+    if "epistemic_lambda" in config:
+        _require(
+            isinstance(config["epistemic_lambda"], (int, float))
+            and not isinstance(config["epistemic_lambda"], bool)
+            and float(config["epistemic_lambda"]) >= 0.0,
+            "epistemic_lambda debe ser >= 0",
+        )
+    if "require_dual_sign" in config:
+        _require(type(config["require_dual_sign"]) is bool, "require_dual_sign debe ser booleano")
     window = config["volatility_window"]
     _require(
         type(config["nominal"]) is float and 0 < config["nominal"] < 1,
@@ -95,7 +135,10 @@ def checked_config(config):
         and 1 <= config["volatility_min_labels"] <= window,
         "La ventana de volatilidad y su mínimo de etiquetas no son válidos",
     )
-    return dict(config)
+    out = dict(config)
+    if "risk_levels" in out:
+        out["risk_levels"] = [float(v) for v in out["risk_levels"]]
+    return out
 
 
 def _instants(values, rows, name):
@@ -401,3 +444,296 @@ def emit(record, panel, *, stream, volatility, disagreement):
         call_coverage=coverage,
     )
     return outputs, summary
+
+
+def shift_to_tradable_z(
+    prediction_y,
+    lower_y,
+    upper_y,
+    alpha,
+    *,
+    has_market_model=None,
+):
+    """Desplaza causalmente predicciones e intervalos de ``y`` al espacio operable ``z = y + alpha``.
+
+    Como ``alpha_i`` pertenece a ``F_t`` en ``prediction_at``, la cobertura conformal en muestra
+    finita de ``[L^y_i, U^y_i]`` para ``y_i`` se transfiere exactamente a
+    ``[L^z_i, U^z_i] = [L^y_i + alpha_i, U^y_i + alpha_i]`` para ``z_i = y_i + alpha_i``.
+    Las filas con ``has_market_model == 0`` o ``alpha`` no finito quedan marcadas como no válidas.
+    """
+    pred_y = np.asarray(prediction_y, dtype=np.float64)
+    low_y = np.asarray(lower_y, dtype=np.float64)
+    high_y = np.asarray(upper_y, dtype=np.float64)
+    alp = np.asarray(alpha, dtype=np.float64)
+    _require(
+        pred_y.ndim == 1 and pred_y.shape == low_y.shape == high_y.shape == alp.shape,
+        "prediction_y, lower_y, upper_y y alpha deben ser vectores 1D de igual longitud",
+    )
+    valid = np.isfinite(pred_y) & np.isfinite(low_y) & np.isfinite(high_y) & np.isfinite(alp)
+    if has_market_model is not None:
+        mm = np.asarray(has_market_model)
+        _require(mm.shape == pred_y.shape, "has_market_model debe tener la misma longitud")
+        valid = valid & (mm > 0)
+    safe_alpha = np.where(valid, alp, 0.0)
+    pred_z = np.where(valid, pred_y + safe_alpha, 0.0)
+    low_z = np.where(valid, low_y + safe_alpha, 0.0)
+    high_z = np.where(valid, high_y + safe_alpha, 0.0)
+    return dict(
+        prediction_z=pred_z,
+        lower_z=low_z,
+        upper_z=high_z,
+        valid_market_model=valid,
+    )
+
+
+def crc_confidence_score(
+    prediction_z,
+    lower_z,
+    upper_z,
+    *,
+    epistemic_std=None,
+    epistemic_lambda=1.0,
+    eps=1e-6,
+):
+    """Puntuación de confianza combinando incertidumbre aleatórica (anchura) y epistémica.
+
+    ``m^z_i = (|z_hat_i| / max(U^z_i - L^z_i, eps)) * (1 + lambda_ep * sigma_ep_i / d_i)**(-1)``.
+    """
+    pred_z = np.asarray(prediction_z, dtype=np.float64)
+    low_z = np.asarray(lower_z, dtype=np.float64)
+    high_z = np.asarray(upper_z, dtype=np.float64)
+    _require(
+        pred_z.ndim == 1 and pred_z.shape == low_z.shape == high_z.shape,
+        "prediction_z, lower_z y upper_z deben tener la misma forma 1D",
+    )
+    width = np.maximum(high_z - low_z, float(eps))
+    aleatoric_ratio = np.abs(pred_z) / width
+    if epistemic_std is None:
+        penalty = np.ones_like(pred_z)
+    else:
+        ep = np.asarray(epistemic_std, dtype=np.float64)
+        _require(ep.shape == pred_z.shape, "epistemic_std debe coincidir con prediction_z")
+        ep_clean = np.where(np.isfinite(ep), np.maximum(ep, 0.0), np.inf)
+        penalty = 1.0 / (1.0 + float(epistemic_lambda) * (ep_clean / width))
+    score = np.where(
+        np.isfinite(aleatoric_ratio) & np.isfinite(penalty), aleatoric_ratio * penalty, 0.0
+    )
+    return score
+
+
+def _hard_abstention_gate(
+    prediction_y,
+    lower_y,
+    upper_y,
+    prediction_z,
+    lower_z,
+    upper_z,
+    *,
+    valid_market_model,
+    family_predictions=None,
+    require_dual_sign=True,
+):
+    """Máscara fail-closed: exige exclusión de cero, acuerdo de familias y modelo de mercado."""
+    z_excludes_zero = (lower_z > 0.0) | (upper_z < 0.0)
+    z_nonzero = prediction_z != 0.0
+    eligible = valid_market_model & z_excludes_zero & z_nonzero
+    if require_dual_sign:
+        y_excludes_zero = (lower_y > 0.0) | (upper_y < 0.0)
+        same_sign_yz = np.sign(prediction_y) == np.sign(prediction_z)
+        eligible = eligible & y_excludes_zero & same_sign_yz
+    if family_predictions is not None:
+        fam = np.asarray(family_predictions, dtype=np.float64)
+        _require(
+            fam.ndim == 2 and fam.shape[0] == prediction_z.shape[0],
+            "family_predictions debe tener forma [filas, familias]",
+        )
+        finite_fam = np.isfinite(fam).all(axis=1)
+        signs = np.sign(fam)
+        all_pos = np.all(signs > 0, axis=1)
+        all_neg = np.all(signs < 0, axis=1)
+        family_agrees = finite_fam & (all_pos | all_neg) & (signs[:, 0] == np.sign(prediction_z))
+        eligible = eligible & family_agrees
+    return eligible
+
+
+def calibrate_crc_threshold(
+    confidence,
+    prediction_z,
+    target_z,
+    eligible,
+    alpha_risk,
+):
+    """Selecciona el menor umbral ``tau*`` en calibración con control de riesgo conformal.
+
+    Garantiza ``(sum_{m_i >= tau} 1{sign(z_hat_i) != sign(z_i)} + 1) / (N_tau + 1) <= alpha_risk``.
+    Si ningún umbral lo cumple, devuelve ``inf`` (abstención fail-closed total).
+    """
+    conf = np.asarray(confidence, dtype=np.float64)
+    pred_z = np.asarray(prediction_z, dtype=np.float64)
+    targ_z = np.asarray(target_z, dtype=np.float64)
+    elig = np.asarray(eligible, dtype=bool)
+    risk = float(alpha_risk)
+    _require(0.0 < risk < 1.0, "alpha_risk debe estar en (0, 1)")
+
+    active_idx = np.flatnonzero(elig & np.isfinite(conf))
+    if active_idx.size == 0:
+        return float("inf")
+
+    c_act = conf[active_idx]
+    err_act = (np.sign(pred_z[active_idx]) != np.sign(targ_z[active_idx])).astype(np.float64)
+
+    # Ordenar de mayor a menor confianza para evaluar todos los umbrales candidatos en O(N log N).
+    desc_order = np.argsort(-c_act, kind="mergesort")
+    c_desc = c_act[desc_order]
+    err_desc = err_act[desc_order]
+    cum_errors = np.cumsum(err_desc)
+    counts = np.arange(1, c_desc.size + 1, dtype=np.float64)
+    crc_risks = (cum_errors + 1.0) / (counts + 1.0)
+
+    # Localizar los puntos donde cambia el valor de umbral (empates se incluyen juntos).
+    is_last_of_tie = np.r_[c_desc[:-1] != c_desc[1:], True]
+    valid_positions = np.flatnonzero(is_last_of_tie & (crc_risks <= risk))
+    if valid_positions.size == 0:
+        return float("inf")
+    # El mayor índice en orden decreciente corresponde al menor umbral tau* que cumple la cota.
+    best_pos = int(valid_positions[-1])
+    return float(c_desc[best_pos])
+
+
+def fit_crc_dual_sign(
+    calibration_panel,
+    matures_at,
+    alpha_cal,
+    *,
+    has_market_model_cal=None,
+    epistemic_std_cal=None,
+    family_predictions_cal=None,
+    risk_levels=DEFAULT_RISK_LEVELS,
+    active_risk=0.20,
+    epistemic_lambda=1.0,
+    require_dual_sign=True,
+    config=None,
+):
+    """Ajusta CQR + Conformal Risk Control (CRC) dual `y`/`z` estrictamente en `calibration`."""
+    base_cfg = dict(DEFAULT if config is None else config)
+    base_cfg.update(
+        policy="crc_dual_sign_v1",
+        risk_levels=list(risk_levels),
+        active_risk=float(active_risk),
+        epistemic_lambda=float(epistemic_lambda),
+        require_dual_sign=bool(require_dual_sign),
+    )
+    record = fit(calibration_panel, matures_at, base_cfg)
+    calibrated_q, _ = cqr.apply_conformal_quantiles(
+        record["calibrator"], calibration_panel.quantiles, _groups(calibration_panel)
+    )
+    lo_idx, hi_idx = calibration_panel.interval(record["config"]["nominal"])
+    pred_y = _median(calibration_panel)
+    low_y = calibrated_q[:, lo_idx]
+    high_y = calibrated_q[:, hi_idx]
+
+    shifted = shift_to_tradable_z(
+        pred_y,
+        low_y,
+        high_y,
+        alpha_cal,
+        has_market_model=has_market_model_cal,
+    )
+    target_z = calibration_panel.target + np.where(shifted["valid_market_model"], alpha_cal, 0.0)
+    conf = crc_confidence_score(
+        shifted["prediction_z"],
+        shifted["lower_z"],
+        shifted["upper_z"],
+        epistemic_std=epistemic_std_cal,
+        epistemic_lambda=epistemic_lambda,
+    )
+    eligible = _hard_abstention_gate(
+        pred_y,
+        low_y,
+        high_y,
+        shifted["prediction_z"],
+        shifted["lower_z"],
+        shifted["upper_z"],
+        valid_market_model=shifted["valid_market_model"],
+        family_predictions=family_predictions_cal,
+        require_dual_sign=require_dual_sign,
+    )
+    thresholds = {}
+    for level in record["config"]["risk_levels"]:
+        tau = calibrate_crc_threshold(conf, shifted["prediction_z"], target_z, eligible, level)
+        thresholds[f"{level:.4f}"] = None if math.isinf(tau) else tau
+    record["crc_thresholds"] = thresholds
+    return record
+
+
+def apply_crc_dual_sign(
+    record,
+    panel,
+    alpha,
+    *,
+    has_market_model=None,
+    epistemic_std=None,
+    family_predictions=None,
+    risk_level=None,
+):
+    """Aplica abstención CRC dual `y`/`z` fail-closed en evaluación sin leer objetivos."""
+    _median(panel)
+    _require(
+        int(panel.prediction_at.min()) >= record["fitted_until"],
+        "La calibración usa etiquetas que maduran después de una emisión evaluada",
+    )
+    calibrated_q, _ = cqr.apply_conformal_quantiles(
+        record["calibrator"], panel.quantiles, _groups(panel)
+    )
+    cfg = record["config"]
+    lo_idx, hi_idx = panel.interval(cfg["nominal"])
+    pred_y = _median(panel)
+    low_y = calibrated_q[:, lo_idx]
+    high_y = calibrated_q[:, hi_idx]
+
+    shifted = shift_to_tradable_z(
+        pred_y,
+        low_y,
+        high_y,
+        alpha,
+        has_market_model=has_market_model,
+    )
+    conf = crc_confidence_score(
+        shifted["prediction_z"],
+        shifted["lower_z"],
+        shifted["upper_z"],
+        epistemic_std=epistemic_std,
+        epistemic_lambda=cfg.get("epistemic_lambda", 1.0),
+    )
+    eligible = _hard_abstention_gate(
+        pred_y,
+        low_y,
+        high_y,
+        shifted["prediction_z"],
+        shifted["lower_z"],
+        shifted["upper_z"],
+        valid_market_model=shifted["valid_market_model"],
+        family_predictions=family_predictions,
+        require_dual_sign=cfg.get("require_dual_sign", True),
+    )
+    target_risk = float(cfg.get("active_risk", 0.20) if risk_level is None else risk_level)
+    thresholds = record.get("crc_thresholds") or {}
+    tau = thresholds.get(f"{target_risk:.4f}")
+    if tau is None:
+        committed = np.zeros(panel.rows, dtype=bool)
+    else:
+        committed = eligible & (conf >= float(tau))
+
+    emitted_y = np.where(committed, pred_y, 0.0)
+    emitted_z = np.where(committed, shifted["prediction_z"], 0.0)
+    abstained = ~committed
+    return dict(
+        prediction_y=emitted_y,
+        prediction_z=emitted_z,
+        abstained=abstained,
+        confidence=conf,
+        eligible=eligible,
+        lower_z=shifted["lower_z"],
+        upper_z=shifted["upper_z"],
+        threshold=tau,
+    )

@@ -34,7 +34,15 @@ from mars_titan.learning_traces.hooks import observing, traced_update
 from mars_titan.memory import training_event_cache
 from mars_titan.memory.mature_reliability import ReliabilitySignal
 from mars_titan.models.predictive_adaptation import is_adapter_name
-from mars_titan.models.quantile_head import PINBALL, QUANTILE_HEAD, median, pinball_loss
+from mars_titan.models.quantile_head import (
+    DETACHED_MEDIAN_GAIN,
+    MEDIAN_INDEX,
+    PINBALL,
+    QUANTILE_HEAD,
+    SCORE_SCALE_SEPARATED,
+    median,
+    pinball_loss,
+)
 from mars_titan.models.titans.auxiliary_horizons import auxiliary_errors
 from mars_titan.models.titans.axial_time_region import join_history_rows, map_history_rows
 from mars_titan.models.titans.config import MAX_BLOCK_ROWS, canonical
@@ -183,6 +191,9 @@ class ChronologicalRecipe:
     # None ajusta con la pérdida declarada. Un objeto le suma el IC por sesión del punto
     # emitido, con su peso y signo contrario (`session_ic_term_v1`), sin cambiar la cabeza.
     session_ic_term: dict | None = None
+    # None conserva el decaimiento global. Un valor aplica WD específico a la fila de
+    # puntuación de la cabeza sin cambiar el `state_dict` del predictor.
+    score_weight_decay: float | None = None
 
     def __post_init__(self):
         # Los controles puntuales conservan la cabeza y validan los mismos hiperparámetros.
@@ -217,6 +228,14 @@ class ChronologicalRecipe:
                     or self.max_grad_norm <= 0
                 )
             )
+            or (
+                self.score_weight_decay is not None
+                and (
+                    type(self.score_weight_decay) not in (int, float)
+                    or not math.isfinite(self.score_weight_decay)
+                    or self.score_weight_decay < 0
+                )
+            )
         ):
             raise ValueError(
                 "La receta necesita truncamiento, presupuesto, optimizador y parada válidos"
@@ -225,6 +244,8 @@ class ChronologicalRecipe:
             raise ValueError("El determinismo de la receta es None o una política admitida")
         if self.session_ic() is not None and self.distillation_weight is not None:
             raise ValueError("El término de IC por sesión no se combina con la destilación")
+        if self.weight_decay_anchor is not None and self.score_weight_decay is not None:
+            raise ValueError("score_weight_decay no se combina con weight_decay_anchor")
         self.weight_options()
 
     def session_ic(self):
@@ -247,6 +268,8 @@ class ChronologicalRecipe:
             options["schedule_free"] is not None or options["shrink_perturb"] is not None
         ):
             raise ValueError("El decaimiento anclado solo se combina con AdamW sin contracción")
+        if self.score_weight_decay is not None and options["schedule_free"] is not None:
+            raise ValueError("score_weight_decay no se combina con schedule_free")
         return options
 
     def _bounded(self):
@@ -280,6 +303,10 @@ class ChronologicalRecipe:
             fields.pop("session_ic_term")
         else:
             fields["session_ic_term"] = term.identity()
+        if fields["score_weight_decay"] is None:
+            fields.pop("score_weight_decay")
+        else:
+            fields["score_weight_decay"] = float(self.score_weight_decay)
         # F2 y F3 solo aparecen si se declaran, con la identidad de su configuración.
         options = self.weight_options()
         for name, option in options.items():
@@ -559,6 +586,13 @@ class ChronologicalInference:
         self.session_ic = recipe.session_ic()
         if self.session_ic is not None and self.objective is not None:
             raise ValueError("El término de IC por sesión no se combina con un objetivo de salida")
+        # Con detached_median_gain_v2 o score_scale_separated_v1 el término recibe la puntuación
+        # previa a la escala en lugar de la mediana ya escalada.
+        self.separate_ic_score = (
+            self.quantiles
+            and self.session_ic is not None
+            and predictor.config.median_gain in (DETACHED_MEDIAN_GAIN, SCORE_SCALE_SEPARATED)
+        )
         # Con liquidez, cada fila lleva a la pérdida su columna del bloque del gráfico.
         self.liquidity = self.session_ic is not None and self.session_ic.weighted
         if self.liquidity and (
@@ -723,6 +757,8 @@ class ChronologicalInference:
         """
         if self.quantiles:
             outputs = prepared.quantiles
+            if self.separate_ic_score:
+                outputs = torch.cat((outputs, prepared.ic_score.unsqueeze(1)), dim=1)
         elif self.objective is not None:
             return prepared.outputs
         else:
@@ -1045,11 +1081,32 @@ class ChronologicalTrainer(ChronologicalInference):
                 role: [name for name in names if named[name].requires_grad]
                 for role, names in self.roles.items()
             }
-        groups = [
-            dict(params=[named[name] for name in names], role=role)
-            for role, names in self.roles.items()
-            if names
-        ]
+        score_wd = recipe.score_weight_decay
+        if score_wd is not None and "head.weight" in self.roles.get("shared", ()):
+            groups = []
+            for role, names in self.roles.items():
+                if not names:
+                    continue
+                if role == "shared":
+                    rest = [name for name in names if name != "head.weight"]
+                    if rest:
+                        groups.append(dict(params=[named[name] for name in rest], role=role))
+                    groups.append(
+                        dict(
+                            params=[named["head.weight"]],
+                            role="score_head",
+                            weight_decay=0.0 if self.quantiles else float(score_wd),
+                            score_weight_decay=float(score_wd),
+                        )
+                    )
+                else:
+                    groups.append(dict(params=[named[name] for name in names], role=role))
+        else:
+            groups = [
+                dict(params=[named[name] for name in names], role=role)
+                for role, names in self.roles.items()
+                if names
+            ]
         if optimizer_factory is None and self.schedule_free is not None:
 
             def optimizer_factory(values):
@@ -1059,6 +1116,32 @@ class ChronologicalTrainer(ChronologicalInference):
 
         factory = optimizer_factory or anchored_decay.recipe_factory(recipe)
         self.optimizer = factory(groups)
+        if (
+            score_wd is not None
+            and self.quantiles
+            and isinstance(self.optimizer, torch.optim.Optimizer)
+        ):
+            tail_wd = float(recipe.weight_decay)
+
+            def _apply_score_weight_decay(optimizer, args, kwargs):
+                with torch.no_grad():
+                    for group in optimizer.param_groups:
+                        if group.get("role") != "score_head":
+                            continue
+                        lr = group["lr"]
+                        rate = lr * group["score_weight_decay"]
+                        tail_rate = lr * tail_wd
+                        for param in group["params"]:
+                            if param.grad is None:
+                                continue
+                            if rate != 0.0:
+                                param[MEDIAN_INDEX].mul_(1.0 - rate)
+                            if tail_rate != 0.0:
+                                factor = 1.0 - tail_rate
+                                param[:MEDIAN_INDEX].mul_(factor)
+                                param[MEDIAN_INDEX + 1 :].mul_(factor)
+
+            self.optimizer.register_step_pre_hook(_apply_score_weight_decay)
         listed = [id(p) for group in self.optimizer.param_groups for p in group["params"]]
         self.trainable = {name: named[name] for names in self.roles.values() for name in names}
         trainable = {id(value) for value in self.trainable.values()}
@@ -1202,11 +1285,20 @@ class ChronologicalTrainer(ChronologicalInference):
             liquidity, prediction = prediction[:, -1], prediction[:, :-1]
             if not self.quantiles:
                 prediction = prediction.squeeze(1)
+        ic_score = None
+        if self.separate_ic_score:
+            ic_score, prediction = prediction[:, -1], prediction[:, :-1]
         loss = self._loss(prediction, target)
         if self.session_ic is not None:
-            # El punto es el que se emite: la mediana con cuantiles o la salida escalar.
+            # El punto es el que se emite, o la puntuación previa a la escala en v10.
             sessions = [(flow.split("/", 1)[0], at) for flow, at in keys]
-            point = median(prediction) if self.quantiles else prediction
+            point = (
+                ic_score
+                if ic_score is not None
+                else median(prediction)
+                if self.quantiles
+                else prediction
+            )
             loss = loss + self.session_ic.term(point, target, sessions, liquidity)
         return loss
 

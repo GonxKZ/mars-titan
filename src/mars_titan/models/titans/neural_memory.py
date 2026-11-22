@@ -152,6 +152,8 @@ class NeuralMemory(nn.Module):
         # Se cuentan las tres ventanas de q, k y v porque dependen de esta configuración,
         # aunque la de q viaje en el estado de MAC.
         required += batch_size * 3 * self.config.window * self.config.dim * element_size
+        if self.config.has_prev_key:
+            required += batch_size * self.config.dim * element_size
         if required > self.config.max_state_bytes:
             raise ValueError("El estado supera el presupuesto de bytes")
 
@@ -168,6 +170,13 @@ class NeuralMemory(nn.Module):
                 for w in self.initial_weights
                 for _ in range(self.config.hidden_levels)
             )
+        prev_key = (
+            torch.zeros(
+                (batch_size, self.config.dim), dtype=reference.dtype, device=reference.device
+            )
+            if self.config.has_prev_key
+            else None
+        )
         state = NeuralMemoryState(
             weights,
             tuple(torch.zeros_like(w) for _ in range(self.config.momentum_copies) for w in weights),
@@ -178,6 +187,7 @@ class NeuralMemory(nn.Module):
             tuple(value for weight in weights for value in initial_history(weight))
             if self.config.plasticity is not None
             else (),
+            prev_key,
         )
         self.validate_state(state)
         return state
@@ -299,6 +309,29 @@ class NeuralMemory(nn.Module):
         storage_bytes += self.validate_windows(
             state.convolution, 2, batch, device=expected_device, storage_ids=storage_ids
         )
+        if not self.config.has_prev_key:
+            if state.prev_key is not None:
+                raise ValueError("prev_key no corresponde a la alineación declarada")
+        else:
+            prev_key = state.prev_key
+            if (
+                not isinstance(prev_key, Tensor)
+                or prev_key.layout != torch.strided
+                or prev_key.shape != (batch, self.config.dim)
+                or prev_key.dtype != reference.dtype
+                or prev_key.device != expected_device
+                or not prev_key.is_contiguous()
+            ):
+                raise ValueError(
+                    "prev_key tiene forma, tipo, dispositivo o contigüidad incompatible"
+                )
+            storage = prev_key.untyped_storage()
+            storage_id = (prev_key.device, storage.data_ptr())
+            if storage_id in storage_ids:
+                raise ValueError("prev_key no puede compartir almacenamiento mutable")
+            storage_ids.add(storage_id)
+            storage_bytes += storage.nbytes()
+            check_finite(prev_key, "La clave anterior del estado")
         if storage_bytes > self.config.max_state_bytes:
             raise ValueError("El almacenamiento del estado supera el presupuesto de bytes")
 
@@ -658,6 +691,8 @@ class NeuralMemory(nn.Module):
         reference = self._reference()
         if self.config.window or self.config.qkv_silu:
             raise ValueError("La memoria compartida no admite ventanas causales ni SiLU por flujo")
+        if self.config.has_prev_key:
+            raise ValueError("La memoria compartida no admite alineación retardada de claves")
         if (
             state.steps.shape != (1,)
             or not isinstance(values, Tensor)
@@ -705,6 +740,8 @@ class NeuralMemory(nn.Module):
         weights, momentum, levels = state.weights, state.momentum, state.levels
         modulation = state.modulation
         key_window, value_window = state.convolution or (None, None)
+        lagged = self.config.has_prev_key
+        prev_key = state.prev_key
         analytic = self.config.inner_gradient == ANALYTIC_INNER_GRADIENT
         fused = self.config.inner_gradient == FUSED_INNER_GRADIENT
         if fused:
@@ -747,19 +784,35 @@ class NeuralMemory(nn.Module):
                         alpha_logits = alpha_logits + gate_shift["forget"]
                 alpha, eta, theta = self._gates(alpha_logits, eta_logits, theta_logits)
                 observation = {} if self.observer is not None else None
+                write_keys = prev_key if lagged else keys
+                active = (state.steps + index) > 0 if lagged else None
+                mask_2d = active.view(-1, 1) if lagged else None
+                mask_3d = active.view(-1, 1, 1) if lagged else None
                 if fused:
                     # Un kernel por flujo calcula las derivadas cerradas y escribe el momentum y
                     # los pesos del paso. La configuración excluye recorte, plasticidad, bancos y
                     # multiescala, así que no hay niveles ni modulación que avanzar.
-                    weights, momentum, elements = fused_associative_write(
+                    new_weights, new_momentum, elements = fused_associative_write(
                         weights,
                         momentum,
-                        keys,
+                        write_keys,
                         values,
                         (alpha, eta, theta),
                         residual_layer_norm=self.config.residual_layer_norm,
                         eps=LAYER_NORM_EPS,
                     )
+                    if lagged:
+                        elements = torch.where(mask_2d, elements, torch.zeros_like(elements))
+                        weights = tuple(
+                            torch.where(mask_3d, nw, ow)
+                            for nw, ow in zip(new_weights, weights, strict=True)
+                        )
+                        momentum = tuple(
+                            torch.where(mask_3d, nm, om)
+                            for nm, om in zip(new_momentum, momentum, strict=True)
+                        )
+                    else:
+                        weights, momentum = new_weights, new_momentum
                     loss = elements.sum()
                     check_finite(loss, "La pérdida asociativa")
                     if surprise is not None:
@@ -774,11 +827,13 @@ class NeuralMemory(nn.Module):
                     # multiescala y Huber, así que se derivan los pesos legibles del primer nivel.
                     gradients, elements = associative_gradients(
                         weights,
-                        keys,
+                        write_keys,
                         values,
                         residual_layer_norm=self.config.residual_layer_norm,
                         eps=LAYER_NORM_EPS,
                     )
+                    if lagged:
+                        elements = torch.where(mask_2d, elements, torch.zeros_like(elements))
                     loss = elements.sum()
                     check_finite(loss, "La pérdida asociativa")
                     if surprise is not None:
@@ -788,7 +843,7 @@ class NeuralMemory(nn.Module):
                     # banco de PT5 la memoria lee la media de sus niveles, y el gradiente se
                     # toma en ella.
                     local, prediction = self._associative_problem(
-                        keys.unsqueeze(1),
+                        write_keys.unsqueeze(1),
                         replace(state, weights=weights, levels=levels),
                         differentiable,
                     )
@@ -801,13 +856,15 @@ class NeuralMemory(nn.Module):
                             self.huber_weight, self.huber_bias, token, values
                         )
                         elements = huber_elements(residual, threshold)
+                    if lagged:
+                        elements = torch.where(mask_2d, elements, torch.zeros_like(elements))
                     loss = elements.sum()
                     check_finite(loss, "La pérdida asociativa")
                     if surprise is not None:
                         surprise.append(elements.detach().sum(-1))
                     gradients = torch.autograd.grad(loss, local, create_graph=differentiable)
                 if not fused:
-                    weights, momentum, levels, modulation = self._write(
+                    new_weights, new_momentum, new_levels, new_modulation = self._write(
                         weights,
                         momentum,
                         levels,
@@ -818,6 +875,37 @@ class NeuralMemory(nn.Module):
                         steps=state.steps + index if self.config.plasticity is not None else None,
                         observation=observation,
                     )
+                    if lagged:
+                        weights = tuple(
+                            torch.where(mask_3d, nw, ow)
+                            for nw, ow in zip(new_weights, weights, strict=True)
+                        )
+                        momentum = tuple(
+                            torch.where(mask_3d, nm, om)
+                            for nm, om in zip(new_momentum, momentum, strict=True)
+                        )
+                        levels = tuple(
+                            torch.where(mask_3d, nl, ol)
+                            for nl, ol in zip(new_levels, levels, strict=True)
+                        )
+                        modulation = tuple(
+                            torch.where(active.view((-1,) + (1,) * (nm.ndim - 1)), nm, om)
+                            for nm, om in zip(new_modulation, modulation, strict=True)
+                        )
+                        if not differentiable:
+                            weights = tuple(w.detach() for w in weights)
+                            momentum = tuple(m.detach() for m in momentum)
+                            levels = tuple(level.detach() for level in levels)
+                            modulation = tuple(value.detach() for value in modulation)
+                    else:
+                        weights, momentum, levels, modulation = (
+                            new_weights,
+                            new_momentum,
+                            new_levels,
+                            new_modulation,
+                        )
+                if lagged:
+                    prev_key = keys if differentiable else keys.detach()
                 if self.observer is not None:
                     self.observer(
                         alpha=alpha,
@@ -831,6 +919,10 @@ class NeuralMemory(nn.Module):
         windows = () if key_window is None else (key_window, value_window)
         if not differentiable:
             windows = tuple(w.detach() for w in windows)
+        if prev_key is not None:
+            prev_key = (
+                prev_key.contiguous() if differentiable else prev_key.detach().clone().contiguous()
+            )
         return NeuralMemoryState(
             weights,
             momentum,
@@ -839,6 +931,7 @@ class NeuralMemory(nn.Module):
             windows,
             levels,
             modulation,
+            prev_key,
         )
 
     def get_extra_state(self) -> dict:
@@ -869,6 +962,8 @@ class NeuralMemory(nn.Module):
             payload["levels"] = copied.levels
         if self.config.plasticity is not None:
             payload["modulation"] = copied.modulation
+        if self.config.has_prev_key:
+            payload["prev_key"] = copied.prev_key
         return payload
 
     def payload_fields(self) -> set[str]:
@@ -879,6 +974,8 @@ class NeuralMemory(nn.Module):
             fields |= {"levels"}
         if self.config.plasticity is not None:
             fields |= {"modulation"}
+        if self.config.has_prev_key:
+            fields |= {"prev_key"}
         return fields
 
     def restore_state(self, payload: object) -> NeuralMemoryState:
@@ -892,6 +989,7 @@ class NeuralMemory(nn.Module):
             value.get("convolution", ()),
             value.get("levels", ()),
             value.get("modulation", ()),
+            value.get("prev_key", None),
         )
         self.validate_state(state)
         return copy_state(state, differentiable=False)

@@ -636,3 +636,522 @@ class MatureErrorBank:
             )
         candidate._verify()
         return candidate
+
+
+TORCH_BANK_MAX_CAPACITY = 4096
+
+
+@dataclass(frozen=True)
+class LiquidZSurpriseConfig:
+    """Configuración opt-in de `m3_liquid_zsurprise_v2` (Spec 3E)."""
+
+    capacity: int = 4096
+    seed: int = 73
+    liquidity_min_quantile: float = write_scores.LIQUIDITY_GATE_QUANTILE
+    surprise_clip: float = write_scores.SURPRISE_CLIP
+    width_floor: float = write_scores.WIDTH_FLOOR
+    liquidity_column: int | None = None
+
+    def __post_init__(self):
+        if (
+            not _integer(self.capacity, 8, TORCH_BANK_MAX_CAPACITY)
+            or not _integer(self.seed, 0, 2**64 - 1)
+            or type(self.liquidity_min_quantile) not in (int, float)
+            or not math.isfinite(self.liquidity_min_quantile)
+            or not 0.0 <= self.liquidity_min_quantile < 1.0
+            or type(self.surprise_clip) not in (int, float)
+            or not math.isfinite(self.surprise_clip)
+            or self.surprise_clip <= 0.0
+            or type(self.width_floor) not in (int, float)
+            or not math.isfinite(self.width_floor)
+            or self.width_floor <= 0.0
+            or (
+                self.liquidity_column is not None
+                and (
+                    type(self.liquidity_column) is not int or not -4096 <= self.liquidity_column < 0
+                )
+            )
+        ):
+            raise ValueError("La configuración de m3_liquid_zsurprise_v2 no es válida")
+        object.__setattr__(self, "liquidity_min_quantile", float(self.liquidity_min_quantile))
+        object.__setattr__(self, "surprise_clip", float(self.surprise_clip))
+        object.__setattr__(self, "width_floor", float(self.width_floor))
+
+    @property
+    def quotas(self):
+        return _quotas(self.capacity)
+
+    def identity(self):
+        return dict(
+            schema_version=1,
+            recipe="episodic_m3_liquid_zsurprise_v2",
+            **asdict(self),
+            quotas=self.quotas,
+            liquidity_gate="hard_min_session_liquidity_quantile_before_all_pools",
+            surprise="clipped_abs_error_over_width80_plus_floor",
+        )
+
+
+@dataclass(frozen=True)
+class EpisodeCandidate:
+    """Candidato maduro ligero sin dependencia del enlace nativo C++."""
+
+    id: int
+    decision_at: int
+    available_at: int
+    maturity_at: int
+    key: list[float]
+    value: list[float]
+    label: float
+    label_valid: bool = True
+    reward_valid: bool = False
+    reward: float = 0.0
+
+
+class TorchEpisodeSnapshot:
+    """Instantánea inmutable GPU/CPU para `bank_backend='torch_gpu_v1'` (hasta 4096 episodios)."""
+
+    def __init__(
+        self,
+        *,
+        keys,
+        values,
+        labels,
+        ids,
+        decision_at,
+        available_at,
+        maturity_at,
+        cutoff,
+        codec_id,
+        context_id,
+        dtype,
+        device,
+        max_capacity=TORCH_BANK_MAX_CAPACITY,
+    ):
+        import torch
+
+        if (
+            not isinstance(codec_id, str)
+            or len(codec_id) != 64
+            or any(c not in "0123456789abcdef" for c in codec_id)
+            or not isinstance(context_id, str)
+            or len(context_id) != 64
+            or any(c not in "0123456789abcdef" for c in context_id)
+            or not _integer(cutoff, 0, 2**63 - 1)
+            or dtype not in (torch.float32, torch.float64)
+        ):
+            raise ValueError("Metadatos inválidos en TorchEpisodeSnapshot")
+        device = torch.device(device)
+        count = int(len(ids))
+        if not 0 <= count <= max_capacity:
+            raise ValueError("TorchEpisodeSnapshot supera la capacidad máxima declarada")
+        if count:
+            if (ids <= 0).any() or (ids[1:] <= ids[:-1]).any():
+                raise ValueError(
+                    "Los IDs del banco GPU deben ser positivos y estrictamente crecientes"
+                )
+            if (
+                (available_at < 0)
+                | (available_at > decision_at)
+                | (decision_at >= maturity_at)
+                | (maturity_at > cutoff)
+            ).any():
+                raise ValueError(
+                    "El episodio del banco GPU viola la barrera de maduración al corte"
+                )
+            norms = keys.double().square().sum(-1)
+            if ((norms - 1.0).abs() > 1e-5).any():
+                raise ValueError("Las claves del banco GPU deben tener norma unitaria")
+        self.codec_id = codec_id
+        self.context_id = context_id
+        self.cutoff = cutoff
+        self.dtype = dtype
+        self.device = device
+        # Almacenar claves y valores en `device` en FP32/dtype para matmul top-k determinista.
+        dev_keys = keys.detach().to(device=device, dtype=torch.float32, copy=True).contiguous()
+        dev_values = values.detach().to(device=device, dtype=dtype, copy=True).contiguous()
+        dev_labels = labels.detach().to(device=device, dtype=torch.float64, copy=True).contiguous()
+        dev_ids = ids.detach().to(device=device, dtype=torch.int64, copy=True).contiguous()
+        cpu_dec = decision_at.detach().to(device="cpu", dtype=torch.int64, copy=True).contiguous()
+        cpu_avail = (
+            available_at.detach().to(device="cpu", dtype=torch.int64, copy=True).contiguous()
+        )
+        cpu_mat = maturity_at.detach().to(device="cpu", dtype=torch.int64, copy=True).contiguous()
+        self._values = (dev_keys, dev_values, dev_labels, dev_ids, cpu_dec, cpu_avail, cpu_mat)
+        self._versions = tuple(
+            (id(t), t._version, t.shape, t.dtype, t.device, t.requires_grad) for t in self._values
+        )
+
+    @property
+    def count(self):
+        return int(self._values[3].numel())
+
+    def check(self, *, codec_id, context_id, cutoff, dtype, device):
+        import torch
+
+        current = tuple(
+            (id(t), t._version, t.shape, t.dtype, t.device, t.requires_grad) for t in self._values
+        )
+        if (
+            codec_id != self.codec_id
+            or context_id != self.context_id
+            or type(cutoff) is not int
+            or cutoff != self.cutoff
+            or dtype != self.dtype
+            or torch.device(device) != self.device
+            or current != self._versions
+        ):
+            raise ValueError("La instantánea GPU ha cambiado o no corresponde al contexto")
+
+
+class TorchEpisodicBank:
+    """Banco episódico determinista FP32 en PyTorch/NumPy (`bank_backend='torch_gpu_v1'`).
+
+    Admite hasta 4096 episodios en GPU o CPU sin invocar el bucle nativo por episodio, y aplica
+    la puerta dura de liquidez + sorpresa normalizada por volatilidad de `m3_liquid_zsurprise_v2`.
+    """
+
+    def __init__(self, config, *, admission, codec_id, world, partition, fold):
+        import numpy as np
+
+        if (
+            not isinstance(codec_id, str)
+            or len(codec_id) != 64
+            or any(c not in "0123456789abcdef" for c in codec_id)
+            or any(
+                not isinstance(v, str) or not 1 <= len(v) <= 128 for v in (world, partition, fold)
+            )
+        ):
+            raise ValueError("TorchEpisodicBank necesita codec_id y ámbito válidos")
+        self.config = config
+        self.admission = admission
+        self._codec_id = codec_id
+        self._scope = dict(world=world, partition=partition, fold=fold)
+        self._quotas = (
+            config.quotas
+            if hasattr(config, "quotas")
+            else dict(reservoir=config.capacity, selective=0, recent=0)
+        )
+        self._reservoir_cap = self._quotas["reservoir"]
+        self._selective_cap = self._quotas["selective"]
+        self._recent_cap = self._quotas["recent"]
+        self._rng = np.random.Generator(np.random.PCG64(int(config.seed)))
+        self._seen = 0
+        self._eligible_seen = 0
+        self._last_confirmed_at = 0
+        # Almacenamiento por pool: IDs retenidos + mapa id -> registro normalizado.
+        self._reservoir: list[int] = []
+        self._selective: dict[int, float] = {}
+        self._recent: list[int] = []
+        self._store: dict[int, tuple] = {}
+        self._receipt: dict | None = None
+
+    @property
+    def seen(self):
+        return self._seen
+
+    @property
+    def size(self):
+        return len(self._store)
+
+    @property
+    def receipt(self):
+        return None if self._receipt is None else json.loads(_canonical(self._receipt))
+
+    @property
+    def selective_scores(self):
+        return dict(self._selective)
+
+    def index_ids(self):
+        return dict(
+            reservoir=tuple(sorted(self._reservoir)),
+            selective=tuple(sorted(self._selective)),
+            recent=tuple(sorted(self._recent)),
+        )
+
+    @staticmethod
+    def _normalize_key(raw_key):
+        import numpy as np
+
+        arr = np.asarray(raw_key, dtype=np.float64)
+        if arr.shape != (64,) or not np.isfinite(arr).all():
+            raise ValueError("La clave episódica debe tener 64 valores finitos")
+        norm = float(np.sqrt(np.dot(arr, arr)))
+        if norm <= 1e-12:
+            out = np.zeros(64, dtype=np.float32)
+            out[-1] = 1.0
+            return out
+        unit = (arr / norm).astype(np.float32)
+        n32 = float(np.sqrt(np.dot(unit.astype(np.float64), unit.astype(np.float64))))
+        return (unit.astype(np.float64) / max(n32, 1e-12)).astype(np.float32)
+
+    def _clone(self):
+        clone = TorchEpisodicBank(
+            self.config,
+            admission=self.admission,
+            codec_id=self._codec_id,
+            **self._scope,
+        )
+        clone._rng.bit_generator.state = json.loads(json.dumps(self._rng.bit_generator.state))
+        clone._seen = self._seen
+        clone._eligible_seen = self._eligible_seen
+        clone._last_confirmed_at = self._last_confirmed_at
+        clone._reservoir = list(self._reservoir)
+        clone._selective = dict(self._selective)
+        clone._recent = list(self._recent)
+        clone._store = dict(self._store)
+        clone._receipt = self.receipt
+        return clone
+
+    def propose(self, incoming, *, confirmed_at, errors=None, features=None, liquid_surprise=None):
+        """Admitir candidatos maduros en copia inmutable aplicando puerta de liquidez en v2."""
+        import numpy as np
+
+        if not isinstance(incoming, (list, tuple)) or not 1 <= len(incoming) <= 8192:
+            raise ValueError("TorchEpisodicBank necesita entre 1 y 8192 candidatos")
+        if not _integer(confirmed_at, 0, 2**63 - 1) or confirmed_at < self._last_confirmed_at:
+            raise ValueError("confirmed_at no es válido o retrocede en TorchEpisodicBank")
+        candidate = self._clone()
+        before_ids = sorted(candidate._store)
+        before_selective = set(candidate._selective)
+        offered_ids = [int(row.id) for row in incoming]
+        if offered_ids != sorted(set(offered_ids)) or offered_ids[0] <= candidate._seen:
+            raise ValueError("Los IDs ofrecidos a TorchEpisodicBank deben ser crecientes y nuevos")
+        gated_out = []
+        admitted_ids = []
+        scored = {}
+        for row in incoming:
+            rid = int(row.id)
+            if (
+                row.available_at < 0
+                or row.available_at > row.decision_at
+                or row.decision_at >= row.maturity_at
+                or row.maturity_at > confirmed_at
+                or not math.isfinite(row.label)
+            ):
+                raise ValueError(
+                    "Un episodio ofrecido a TorchEpisodicBank viola su contrato causal"
+                )
+            candidate._seen = rid
+            if self.admission == "m3_liquid_zsurprise_v2":
+                if liquid_surprise is None or rid not in liquid_surprise:
+                    raise ValueError(
+                        "m3_liquid_zsurprise_v2 necesita metadatos de liquidez/sorpresa"
+                    )
+                meta = liquid_surprise[rid]
+                if meta.liquidity_quantile < self.config.liquidity_min_quantile:
+                    gated_out.append(rid)
+                    continue
+                if errors is None or rid not in errors:
+                    raise ValueError("m3_liquid_zsurprise_v2 necesita error firmado por candidato")
+                priority = write_scores.vol_normalized_surprise(
+                    float(errors[rid]),
+                    0.0,
+                    meta.width_80,
+                    floor=self.config.width_floor,
+                    clip=self.config.surprise_clip,
+                )
+            elif self.admission == "m3":
+                if errors is None or features is None or rid not in errors or rid not in features:
+                    raise ValueError("M3 necesita error y rasgos por candidato")
+                raw = write_scores.raw_components(float(errors[rid]), features[rid])
+                e, a, r, _ = write_scores.normalized(self.config.scalers, raw)
+                priority = write_scores.score(self.config.weights, e, a, r)
+            elif self.admission == "m2":
+                if errors is None or rid not in errors:
+                    raise ValueError("M2 necesita error firmado por candidato")
+                priority = abs(float(errors[rid]))
+            else:
+                priority = 0.0
+            key = self._normalize_key(row.key)
+            val = np.asarray(row.value, dtype=np.float32)
+            if val.shape != (64,) or not np.isfinite(val).all():
+                raise ValueError("El valor episódico debe tener 64 floats finitos")
+            record = (
+                rid,
+                int(row.decision_at),
+                int(row.available_at),
+                int(row.maturity_at),
+                key,
+                val.copy(),
+                float(row.label),
+            )
+            candidate._store[rid] = record
+            admitted_ids.append(rid)
+            scored[rid] = float(priority)
+            # Reservorio uniforme (Algoritmo R) sobre candidatos que pasan la puerta.
+            idx = candidate._eligible_seen
+            candidate._eligible_seen += 1
+            if candidate._reservoir_cap > 0:
+                if len(candidate._reservoir) < candidate._reservoir_cap:
+                    candidate._reservoir.append(rid)
+                else:
+                    slot = int(candidate._rng.integers(0, idx + 1))
+                    if slot < candidate._reservoir_cap:
+                        candidate._reservoir[slot] = rid
+        # Actualizar selectivo (top prioridad, empate por menor ID) y recientes.
+        if candidate._selective_cap > 0 and scored:
+            merged = {**candidate._selective, **scored}
+            top = sorted(merged, key=lambda key_id: (-merged[key_id], key_id))[
+                : candidate._selective_cap
+            ]
+            candidate._selective = {key_id: merged[key_id] for key_id in sorted(top)}
+        if candidate._recent_cap > 0 and admitted_ids:
+            candidate._recent = sorted(set(candidate._recent) | set(admitted_ids))[
+                -candidate._recent_cap :
+            ]
+        # Recolectar unión viva y podar registros expulsados de los tres pools.
+        alive = set(candidate._reservoir) | set(candidate._selective) | set(candidate._recent)
+        candidate._store = {rid: candidate._store[rid] for rid in sorted(alive)}
+        candidate._last_confirmed_at = confirmed_at
+        after_selective = set(candidate._selective)
+        offered_set = set(offered_ids)
+        candidate._receipt = dict(
+            backend="torch_gpu_v1",
+            admission=self.admission,
+            confirmed_at=confirmed_at,
+            offered_ids=offered_ids,
+            before_ids=before_ids,
+            retained_ids=sorted(alive),
+            gated_out_illiquid=len(gated_out),
+            admitted_liquid=len(admitted_ids),
+            selective_new_ids=sorted(offered_set & after_selective),
+            selective_rejected_ids=sorted(offered_set - after_selective),
+            selective_evicted_ids=sorted(before_selective - after_selective),
+        )
+        return candidate
+
+    def records(self):
+        return [
+            EpisodeCandidate(
+                id=r[0],
+                decision_at=r[1],
+                available_at=r[2],
+                maturity_at=r[3],
+                key=r[4].tolist(),
+                value=r[5].tolist(),
+                label=r[6],
+            )
+            for _, r in sorted(self._store.items())
+        ]
+
+    def torch_snapshot(self, *, codec_id, context_id, cutoff, dtype, device):
+        """Instantánea vectorizada en GPU/CPU para lectura top-k FP32 en `EpisodicReadout`."""
+        import numpy as np
+        import torch
+
+        ordered = [self._store[rid] for rid in sorted(self._store)]
+        count = len(ordered)
+        if count == 0:
+            keys = torch.empty((0, 64), dtype=torch.float32)
+            values = torch.empty((0, 64), dtype=torch.float32)
+            labels = torch.empty((0,), dtype=torch.float64)
+            ids = torch.empty((0,), dtype=torch.int64)
+            decision_at = torch.empty((0,), dtype=torch.int64)
+            available_at = torch.empty((0,), dtype=torch.int64)
+            maturity_at = torch.empty((0,), dtype=torch.int64)
+        else:
+            keys = torch.from_numpy(
+                np.stack([r[4] for r in ordered]).astype(np.float32, copy=False)
+            )
+            values = torch.from_numpy(
+                np.stack([r[5] for r in ordered]).astype(np.float32, copy=False)
+            )
+            labels = torch.tensor([r[6] for r in ordered], dtype=torch.float64)
+            ids = torch.tensor([r[0] for r in ordered], dtype=torch.int64)
+            decision_at = torch.tensor([r[1] for r in ordered], dtype=torch.int64)
+            available_at = torch.tensor([r[2] for r in ordered], dtype=torch.int64)
+            maturity_at = torch.tensor([r[3] for r in ordered], dtype=torch.int64)
+        return TorchEpisodeSnapshot(
+            keys=keys,
+            values=values,
+            labels=labels,
+            ids=ids,
+            decision_at=decision_at,
+            available_at=available_at,
+            maturity_at=maturity_at,
+            cutoff=cutoff,
+            codec_id=codec_id,
+            context_id=context_id,
+            dtype=dtype,
+            device=device,
+            max_capacity=max(self.config.capacity, TORCH_BANK_MAX_CAPACITY),
+        )
+
+    def snapshot(self):
+        import numpy as np
+        import torch
+
+        ordered = [self._store[rid] for rid in sorted(self._store)]
+        count = len(ordered)
+        return dict(
+            backend="torch_gpu_v1",
+            admission=self.admission,
+            codec_id=self._codec_id,
+            scope=dict(self._scope),
+            seen=self._seen,
+            eligible_seen=self._eligible_seen,
+            last_confirmed_at=self._last_confirmed_at,
+            rng_state=json.loads(json.dumps(self._rng.bit_generator.state)),
+            reservoir=list(self._reservoir),
+            selective=dict(self._selective),
+            recent=list(self._recent),
+            ids=torch.tensor([r[0] for r in ordered], dtype=torch.int64),
+            decision_at=torch.tensor([r[1] for r in ordered], dtype=torch.int64),
+            available_at=torch.tensor([r[2] for r in ordered], dtype=torch.int64),
+            maturity_at=torch.tensor([r[3] for r in ordered], dtype=torch.int64),
+            keys=torch.from_numpy(np.stack([r[4] for r in ordered]))
+            if count
+            else torch.empty((0, 64), dtype=torch.float32),
+            values=torch.from_numpy(np.stack([r[5] for r in ordered]))
+            if count
+            else torch.empty((0, 64), dtype=torch.float32),
+            labels=torch.tensor([r[6] for r in ordered], dtype=torch.float64),
+            receipt=self.receipt,
+        )
+
+    def restore(self, payload):
+        if (
+            not isinstance(payload, dict)
+            or payload.get("backend") != "torch_gpu_v1"
+            or payload.get("admission") != self.admission
+            or payload.get("codec_id") != self._codec_id
+            or payload.get("scope") != self._scope
+        ):
+            raise ValueError("El snapshot no corresponde a este TorchEpisodicBank")
+        restored = TorchEpisodicBank(
+            self.config,
+            admission=self.admission,
+            codec_id=self._codec_id,
+            **self._scope,
+        )
+        restored._seen = int(payload["seen"])
+        restored._eligible_seen = int(payload["eligible_seen"])
+        restored._last_confirmed_at = int(payload["last_confirmed_at"])
+        restored._rng.bit_generator.state = json.loads(json.dumps(payload["rng_state"]))
+        restored._reservoir = [int(v) for v in payload["reservoir"]]
+        restored._selective = {int(k): float(v) for k, v in payload["selective"].items()}
+        restored._recent = [int(v) for v in payload["recent"]]
+        ids = payload["ids"].tolist()
+        dec = payload["decision_at"].tolist()
+        avail = payload["available_at"].tolist()
+        mat = payload["maturity_at"].tolist()
+        keys = payload["keys"].numpy()
+        vals = payload["values"].numpy()
+        labels = payload["labels"].tolist()
+        restored._store = {
+            int(ids[i]): (
+                int(ids[i]),
+                int(dec[i]),
+                int(avail[i]),
+                int(mat[i]),
+                keys[i].copy(),
+                vals[i].copy(),
+                float(labels[i]),
+            )
+            for i in range(len(ids))
+        }
+        restored._receipt = (
+            None if payload["receipt"] is None else json.loads(_canonical(payload["receipt"]))
+        )
+        return restored

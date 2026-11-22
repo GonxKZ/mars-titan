@@ -49,7 +49,15 @@ def transformer_batch_options(kind, batch_size):
 
 
 def fuse_modalities(
-    price, inputs, encoders, fusion, presence=None, *, modulation=None, branch=None
+    price,
+    inputs,
+    encoders,
+    fusion,
+    presence=None,
+    *,
+    modulation=None,
+    branch=None,
+    news_intensity=None,
 ):
     """Fusión común de la representación de precios y las cuatro modalidades restantes.
 
@@ -60,7 +68,8 @@ def fuse_modalities(
     garantiza los precios y sus huecos ya llegan anulados por `gate_price_window`.
     `modulation` y `branch` son las dos opciones de PT6 del adaptador de Titans: la primera
     recibe los cinco bloques [lote, 5, H] y la presencia, y la segunda suma su salida a la
-    de la fusión. Sin ellas el cálculo es el anterior.
+    de la fusión. Con `news_intensity` se concatena además el escalar `log1p(news_count)` al
+    final de la entrada de fusión (`[5H + 5 + 1]`). Sin ellas el cálculo es el anterior.
     """
     representations = [price]
     for index, name in enumerate(MODALITIES[1:], 1):
@@ -72,6 +81,15 @@ def fuse_modalities(
         representations = [modulation(torch.stack(representations, dim=1), presence).flatten(1)]
     if presence is not None:
         representations.append(presence.to(dtype=fusion[0].weight.dtype))
+    if news_intensity is not None:
+        if not isinstance(news_intensity, torch.Tensor):
+            raise ValueError("La intensidad de noticias debe ser un tensor")
+        intensity = news_intensity.unsqueeze(-1) if news_intensity.ndim == 1 else news_intensity
+        if intensity.ndim != 2 or intensity.shape != (price.shape[0], 1):
+            raise ValueError("La intensidad de noticias debe tener forma [lote, 1]")
+        if intensity.device != price.device:
+            raise ValueError("La intensidad de noticias debe compartir dispositivo con la fusión")
+        representations.append(intensity.to(dtype=fusion[0].weight.dtype))
     fusion_input = torch.cat(representations, dim=-1)
     fused = fusion(fusion_input)
     return fused if branch is None else fused + branch(fusion_input)
@@ -106,6 +124,7 @@ class MultimodalReference(nn.Module):
         mask_fusion=STRICT_FUSION,
         head=SCALAR_HEAD,
         max_batch=None,
+        append_news_intensity=False,
     ):
         super().__init__()
         self.architecture = validate_architecture(hidden_size, layers, dropout)
@@ -113,8 +132,11 @@ class MultimodalReference(nn.Module):
             raise ValueError("La fusión de ausencias no pertenece al contrato de las referencias")
         if not isinstance(head, str) or head not in HEADS:
             raise ValueError("La cabeza de salida no pertenece al contrato de las referencias")
+        if type(append_news_intensity) is not bool:
+            raise ValueError("append_news_intensity debe ser un booleano explícito")
         self.emits_quantiles = head == QUANTILE_HEAD
         self.presence_fusion = mask_fusion == PRESENCE_FUSION
+        self.append_news_intensity = append_news_intensity
         if (
             kind not in {*_RECURRENT, "dlinear", "transformer"}
             or set(dimensions) != set(MODALITIES)
@@ -159,11 +181,15 @@ class MultimodalReference(nn.Module):
             }
         )
         blocks = []
-        # Los bits de presencia solo amplían la primera capa. La ruta estricta conserva
-        # las mismas formas y el mismo consumo del generador.
+        # Los bits de presencia y la intensidad opcional solo amplían la primera capa.
         presence_width = len(MODALITIES) if self.presence_fusion else 0
+        intensity_width = 1 if self.append_news_intensity else 0
         for layer in range(layers):
-            width = len(MODALITIES) * hidden_size + presence_width if layer == 0 else hidden_size
+            width = (
+                len(MODALITIES) * hidden_size + presence_width + intensity_width
+                if layer == 0
+                else hidden_size
+            )
             blocks.extend((nn.Linear(width, hidden_size), nn.SiLU(), nn.Dropout(dropout)))
         self.fusion = nn.Sequential(*blocks)
         self.head = QuantileHead(hidden_size) if self.emits_quantiles else nn.Linear(hidden_size, 1)
@@ -187,6 +213,8 @@ class MultimodalReference(nn.Module):
         # La configuración escalar no cambia. Solo la variante de cuantiles añade el campo.
         if self.emits_quantiles:
             result["head"] = QUANTILE_HEAD
+        if self.append_news_intensity:
+            result["append_news_intensity"] = True
         return result
 
     def _presence(self, presence, batch, device):
@@ -203,17 +231,35 @@ class MultimodalReference(nn.Module):
             raise ValueError("La presencia necesita cinco booleanos por ventana en su dispositivo")
         return presence
 
-    def encode(self, inputs, presence=None):
+    def _news_intensity(self, news_intensity, batch, device, dtype):
+        if not self.append_news_intensity:
+            if news_intensity is not None:
+                raise ValueError("El modelo no declara el canal de intensidad de noticias")
+            return None
+        if not isinstance(news_intensity, torch.Tensor) or news_intensity.device != device:
+            raise ValueError("La intensidad de noticias necesita un tensor en el mismo dispositivo")
+        if self.kind == "transformer" and (
+            news_intensity.layout != torch.strided
+            or news_intensity.is_nested
+            or news_intensity.dtype != dtype
+        ):
+            raise ValueError("La intensidad de noticias debe ser densa y compartir dtype")
+        intensity = news_intensity.unsqueeze(-1) if news_intensity.ndim == 1 else news_intensity
+        if intensity.ndim != 2 or intensity.shape != (batch, 1):
+            raise ValueError("La intensidad de noticias necesita forma [lote, 1]")
+        return intensity
+
+    def encode(self, inputs, presence=None, *, news_intensity=None):
         """Devolver la representación sin conservar estado entre llamadas.
 
         El lector garantiza precios y gráficos presentes. Como en FinancialPredictor,
         la proyección de precios no se multiplica y las cuatro restantes sí.
         """
-        fused, checks = self._encode(inputs, presence)
+        fused, checks = self._encode(inputs, presence, news_intensity=news_intensity)
         raise_nonfinite(checks)
         return fused
 
-    def _encode(self, inputs, presence):
+    def _encode(self, inputs, presence, *, news_intensity=None):
         """Representación y comprobaciones de finitud del Transformer, aún sin sincronizar.
 
         Las comprobaciones conservan el orden anterior: modalidades, precios, representación
@@ -237,6 +283,7 @@ class MultimodalReference(nn.Module):
         ):
             raise ValueError("Las modalidades no comparten el lote y las dimensiones esperadas")
         presence = self._presence(presence, batch, prices.device)
+        intensity = self._news_intensity(news_intensity, batch, prices.device, prices.dtype)
         if self.kind == "transformer":
             if batch > self.price_encoder.max_batch:
                 raise ValueError("El lote supera el presupuesto de la referencia Transformer")
@@ -249,6 +296,8 @@ class MultimodalReference(nn.Module):
                 (inputs[name], "Las modalidades contienen valores no finitos")
                 for name in self.encoders
             )
+            if intensity is not None:
+                checks.append((intensity, "La intensidad de noticias contiene valores no finitos"))
         # Un hueco de mercado llega con relleno cero y su bit. El modelo nunca lee el relleno.
         prices = gate_price_window(prices)
         if self.kind in _RECURRENT:
@@ -259,24 +308,26 @@ class MultimodalReference(nn.Module):
             checks.extend(encoder_checks)
         else:
             price = self.price_encoder(prices)
-        fused = fuse_modalities(price, inputs, self.encoders, self.fusion, presence)
+        fused = fuse_modalities(
+            price, inputs, self.encoders, self.fusion, presence, news_intensity=intensity
+        )
         if self.kind == "transformer":
             checks.append((fused, "La fusión Transformer contiene valores no finitos"))
         return fused, checks
 
-    def forward(self, inputs, presence=None):
+    def forward(self, inputs, presence=None, *, news_intensity=None):
         """Devolver [lote] con la cabeza escalar o [lote, 5] cuantiles ordenados."""
-        output, checks = self.forward_pending(inputs, presence)
+        output, checks = self.forward_pending(inputs, presence, news_intensity=news_intensity)
         raise_nonfinite(checks)
         return output
 
-    def forward_pending(self, inputs, presence=None):
+    def forward_pending(self, inputs, presence=None, *, news_intensity=None):
         """Salida de `forward` y sus comprobaciones de finitud, todavía sin sincronizar.
 
         Solo el Transformer tiene comprobaciones. Quien llama debe evaluarlas en el mismo
         orden antes de usar la salida, como hace `forward` con `raise_nonfinite`.
         """
-        fused, checks = self._encode(inputs, presence)
+        fused, checks = self._encode(inputs, presence, news_intensity=news_intensity)
         output = self.head(fused)
         if not self.emits_quantiles:
             output = output.squeeze(-1)

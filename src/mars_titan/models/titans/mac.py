@@ -7,7 +7,14 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .causal_convolution import CausalDepthwiseConvolution
-from .config import MACConfig, require_identity
+from .config import (
+    LAYER_NORM_EPS,
+    PROJECTED_NORM_GATED_RESIDUAL_GATE,
+    PROJECTED_NORM_HADAMARD_GATE,
+    RAW_HADAMARD_GATE,
+    MACConfig,
+    require_identity,
+)
 from .differential_attention import DifferentialMap
 from .key_competition import competitive_normalize
 from .neural_memory import NeuralMemory
@@ -56,6 +63,13 @@ class TitansMAC(nn.Module):
             if config.differential_attention is not None
             else None
         )
+        # Puerta escalar de Spec 3D iniciada en cero, sin consumir el generador.
+        self.register_parameter(
+            "output_residual_gate",
+            nn.Parameter(torch.zeros((), dtype=dtype))
+            if config.output_gate == PROJECTED_NORM_GATED_RESIDUAL_GATE
+            else None,
+        )
         self.to(device=device)
 
     def initial_state(self, batch_size: int, *, differentiable: bool = False) -> MACState:
@@ -74,6 +88,7 @@ class TitansMAC(nn.Module):
     def validate_query_window(self, state: MACState, *, device=None) -> None:
         """La ventana de q no comparte almacenamiento con el estado de la memoria."""
         memory = state.memory
+        extra = () if memory.prev_key is None else (memory.prev_key,)
         storage_ids = {
             (value.device, value.untyped_storage().data_ptr())
             for value in (
@@ -83,6 +98,7 @@ class TitansMAC(nn.Module):
                 *memory.convolution,
                 *memory.levels,
                 *memory.modulation,
+                *extra,
             )
         }
         self.memory.validate_windows(
@@ -166,7 +182,19 @@ class TitansMAC(nn.Module):
                 next_memory = copy_state(state.memory, differentiable=differentiable)
             output = observed[:, -1]
             if enabled:
-                output = output * self.memory.read(output.unsqueeze(1), next_memory).squeeze(1)
+                gate = self.config.output_gate
+                if gate == RAW_HADAMARD_GATE:
+                    output = output * self.memory.read(output.unsqueeze(1), next_memory).squeeze(1)
+                else:
+                    q_out = F.normalize(self.query_projection(output), dim=-1, eps=1e-12)
+                    read_out = self.memory.read(q_out.unsqueeze(1), next_memory).squeeze(1)
+                    if gate == PROJECTED_NORM_HADAMARD_GATE:
+                        output = output * read_out
+                    else:
+                        normed = F.layer_norm(
+                            read_out, (self.config.memory.dim,), eps=LAYER_NORM_EPS
+                        )
+                        output = output + torch.tanh(self.output_residual_gate) * normed
             else:
                 output = output.clone()
                 # Sin memoria no se calculan consultas y la ventana conserva su valor.
@@ -214,3 +242,6 @@ class TitansMAC(nn.Module):
         )
         self.validate_query_window(state)
         return replace(state, convolution=tuple(w.detach().clone() for w in state.convolution))
+
+
+MACBlock = TitansMAC

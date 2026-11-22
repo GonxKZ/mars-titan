@@ -21,7 +21,7 @@ Ninguna estadística usa filas de validación, calibración ni evaluación. Sin 
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -47,6 +47,9 @@ RELATIVE_FLOOR = 0.1
 # escala, así que esta constante hace que coincida con el de las etiquetas del ajuste.
 INITIAL_INTERVAL = 2 * math.log(2)
 MIN_ROWS = 64
+# Anchura por defecto del bloque ResNet18 y de los rasgos técnicos al final de `charts`.
+RESNET_CHART_WIDTH = 512
+DEFAULT_TECHNICAL_COLUMNS = 46
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,9 @@ class LearningScale:
     clip: float = 5.0
     price_returns: bool = True
     zero_median: bool = True
+    # Suelo relativo independiente para las columnas ResNet y los rasgos técnicos de `charts`.
+    split_technical_scale: bool = False
+    technical_columns: int | None = None
 
     def __post_init__(self):
         if (
@@ -68,9 +74,16 @@ class LearningScale:
             raise ValueError(
                 "learning_scale necesita clip entre 1 y 100 y dos opciones booleanas explícitas"
             )
+        if type(self.split_technical_scale) is not bool:
+            raise ValueError("split_technical_scale debe ser booleano")
+        if self.technical_columns is not None:
+            if not self.split_technical_scale:
+                raise ValueError("technical_columns solo se declara con split_technical_scale=True")
+            if type(self.technical_columns) is not int or not 1 <= self.technical_columns <= 512:
+                raise ValueError("technical_columns debe ser un entero entre 1 y 512")
 
     def identity(self):
-        return dict(
+        result = dict(
             name=TRANSFORM,
             clip=float(self.clip),
             price_window="session_returns_v1" if self.price_returns else "anchored_logs",
@@ -82,13 +95,21 @@ class LearningScale:
             absent_values="zero_after_scaling",
             output="head_output_times_the_10_90_interval_of_the_fit_labels_over_2_ln_2",
         )
+        if self.split_technical_scale:
+            result["split_technical_scale"] = True
+            result["charts_scale_rule"] = "independent_block_floor_resnet_and_technical_v1"
+            if self.technical_columns is not None:
+                result["technical_columns"] = self.technical_columns
+        return result
 
 
 def parse_learning_scale(value):
     """Aceptar la declaración JSON de una receta, con sus tres campos explícitos."""
     if value is None or isinstance(value, LearningScale):
         return value
-    if not isinstance(value, dict) or set(value) != set(asdict(LearningScale())):
+    required = {"clip", "price_returns", "zero_median"}
+    optional = {"split_technical_scale", "technical_columns"}
+    if not isinstance(value, dict) or not (required <= set(value) <= required | optional):
         raise ValueError("learning_scale debe declarar clip, price_returns y zero_median")
     return LearningScale(**value)
 
@@ -161,7 +182,7 @@ def _masked_columns(values, observed):
     return centers, scales
 
 
-def fit_statistics(config, inputs, presence, targets):
+def fit_statistics(config, inputs, presence, targets, *, technical_columns=None):
     """Estadísticas de las filas de ajuste recibidas, listas para guardar en JSON.
 
     `inputs` son los arreglos de cada modalidad y `presence` sus cinco bits por fila.
@@ -203,7 +224,27 @@ def fit_statistics(config, inputs, presence, targets):
     result["prices"] = center, np.where(scale > 0, scale, 1.0)
     for name in DENSE:
         center, scale = _robust(inputs[name][presence[:, PRESENCE_BIT[name]]])
-        result[name] = center, _floored(scale)
+        if name == "charts" and config.split_technical_scale:
+            width = inputs[name].shape[1]
+            columns = (
+                technical_columns if technical_columns is not None else config.technical_columns
+            )
+            if columns is None:
+                columns = (
+                    width - RESNET_CHART_WIDTH
+                    if width > RESNET_CHART_WIDTH
+                    else DEFAULT_TECHNICAL_COLUMNS
+                )
+            if type(columns) is not int or not 1 <= columns < width:
+                raise ValueError(
+                    "split_technical_scale necesita columnas ResNet y columnas técnicas en charts"
+                )
+            result[name] = (
+                center,
+                np.concatenate([_floored(scale[:-columns]), _floored(scale[-columns:])]),
+            )
+        else:
+            result[name] = center, _floored(scale)
     for name in NUMERIC:
         values = inputs[name]
         third, remainder = divmod(values.shape[1], 3)

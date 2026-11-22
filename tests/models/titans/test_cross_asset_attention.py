@@ -322,8 +322,16 @@ def test_declared_configurations_build_with_their_controls():
         assert {contrast["variant"], contrast["control"]} <= set(declaration["arms"])
 
 
-def test_the_frozen_consumer_rejects_c5_until_it_registers_it():
+def test_the_frozen_consumer_registers_c5_and_requires_session_complete():
     from mars_titan.models.titans.frozen_financial import FrozenFinancialConsumer
 
-    with pytest.raises(ValueError, match="atención entre activos"):
-        FrozenFinancialConsumer(model(cross_asset_attention=VARIANT))
+    predictor, batch = model(cross_asset_attention=VARIANT), setup()[1]
+    predictor.eval().requires_grad_(False)
+    consumer = FrozenFinancialConsumer(predictor)
+    assert "mars_titan.models.titans.cross_asset_attention" in consumer.identity()["implementation"]
+    state = predictor.initial_state(batch.flow_ids)
+    with pytest.raises(ValueError, match="session_complete"):
+        consumer.prepare(batch, state, context_id="c" * 64, session_complete=False)
+    result = consumer.prepare(batch, state, context_id="c" * 64, session_complete=True)
+    expected = predictor.prepare(batch, state, session_complete=True)
+    torch.testing.assert_close(result.point_predictions, expected.point_predictions, rtol=0, atol=0)

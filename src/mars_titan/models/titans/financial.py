@@ -26,9 +26,15 @@ from mars_titan.models.learning_scale import TRANSFORM as LEARNING_TRANSFORM
 from mars_titan.models.learning_scale import LearningScale, LearningScaler, parse_learning_scale
 from mars_titan.models.quantile_head import (
     CONTRACT,
+    DETACHED_MEDIAN_GAIN,
     MEDIAN_GAIN,
+    MEDIAN_GAINS,
     MEDIAN_INDEX,
     QUANTILE_HEAD,
+    SCORE_SCALE_INITIAL,
+    SCORE_SCALE_SEPARATED,
+    SCORE_ZSCORE_CLAMP,
+    SCORE_ZSCORE_EPS,
     QuantileHead,
     ScaledLinear,
     median,
@@ -55,10 +61,14 @@ from .config import (
     ATTENTION_LAYOUTS,
     AUTOGRAD_INNER_GRADIENT,
     INNER_GRADIENTS,
+    MAC_OUTPUT_GATES,
     MAX_BLOCK_ROWS,
     MAX_STATE_BYTES,
     PAPER_CONVOLUTION_KERNEL,
     PAPER_PROJECTIONS,
+    RAW_HADAMARD_GATE,
+    SAME_STEP_WRITE_ALIGNMENT,
+    WRITE_ALIGNMENTS,
     GateBias,
     MACConfig,
     MemoryConfig,
@@ -145,17 +155,24 @@ from .session_ranks import SESSION_RANK_INPUTS, rank_session_inputs
 from .session_ranks import identity as session_rank_identity
 from .state import (
     MACState,
+    NeuralMemoryState,
     check_differentiable,
     check_finite,
     deferred_checks,
     finite_indicator,
     is_finite,
+    join_mac_rows,
     mac_tensors,
     map_mac_rows,
     require_finite,
+    require_payload,
     require_true,
 )
 from .technical_branch import (
+    POST_CROSS_ASSET,
+    PRE_CROSS_ASSET,
+    PRE_HOLOGRAPHIC,
+    PRE_MAC,
     TechnicalBranchConfig,
     TechnicalDenseConfig,
     build_technical_branch,
@@ -304,6 +321,11 @@ class FinancialConfig:
     # multiplica por exp de un escalar aprendido, que absorbe la escala cuando otra parte de
     # la pérdida no depende de ella.
     median_gain: str | None = None
+    # Spec 3D: puerta de salida de MAC y alineación predictiva de escritura en memoria.
+    mac_output_gate: str = RAW_HADAMARD_GATE
+    memory_write_alignment: str = SAME_STEP_WRITE_ALIGNMENT
+    # Spec 3B: anular ResNet en el tronco y dejar las columnas técnicas intactas para la rama.
+    exclude_resnet_charts: bool = False
 
     def __post_init__(self):
         if self.memory_inner_gradient not in INNER_GRADIENTS:
@@ -640,6 +662,15 @@ class FinancialConfig:
                 "learning_scale escala la cabeza común y no se combina con los rangos por "
                 "sesión ni con los objetivos de salida"
             )
+        if (
+            self.learning_scale is not None
+            and self.learning_scale.split_technical_scale
+            and self.learning_scale.technical_columns is not None
+            and self.learning_scale.technical_columns >= self.inputs.dimensions["charts"]
+        ):
+            raise ValueError(
+                "technical_columns de learning_scale debe ser menor que la anchura de charts"
+            )
         if self.reference_encoder is not None and (
             type(self.reference_encoder) is not str
             or self.reference_encoder not in REFERENCE_ENCODERS
@@ -653,16 +684,23 @@ class FinancialConfig:
         """La ganancia de la mediana pertenece a la cabeza de cuantiles."""
         if self.median_gain is None:
             return
-        if type(self.median_gain) is not str or self.median_gain != MEDIAN_GAIN:
-            raise ValueError("median_gain admite learned_median_gain_v1 o None")
+        if type(self.median_gain) is not str or self.median_gain not in MEDIAN_GAINS:
+            raise ValueError(
+                "median_gain admite learned_median_gain_v1, detached_median_gain_v2, "
+                "score_scale_separated_v1 o None"
+            )
         if self.head != QUANTILE_HEAD:
             raise ValueError("median_gain necesita la cabeza quantile_head_v1")
 
     def _check_technical_branch(self):
         """La rama técnica lee columnas normalizadas del bloque del gráfico."""
         object.__setattr__(self, "technical_branch", parse_technical_branch(self.technical_branch))
+        if type(self.exclude_resnet_charts) is not bool:
+            raise ValueError("exclude_resnet_charts debe ser booleano")
         declared = self.technical_branch
         if declared is None:
+            if self.exclude_resnet_charts:
+                raise ValueError("exclude_resnet_charts necesita technical_branch")
             return
         if self.learning_scale is None:
             raise ValueError(
@@ -672,6 +710,22 @@ class FinancialConfig:
             raise ValueError("technical_branch declara más columnas que el bloque del gráfico")
         if self.removed_modalities is not None and "charts" in self.removed_modalities:
             raise ValueError("technical_branch lee el bloque del gráfico y no admite retirarlo")
+        if (
+            declared.macro_modulation
+            and self.removed_modalities is not None
+            and "macro" in self.removed_modalities
+        ):
+            raise ValueError("macro_modulation lee el bloque macro y no admite retirarlo")
+        if declared.placement == PRE_HOLOGRAPHIC and self.holographic_network is None:
+            raise ValueError("placement='pre_holographic' necesita holographic_network")
+        if (
+            self.learning_scale.split_technical_scale
+            and self.learning_scale.technical_columns is not None
+            and self.learning_scale.technical_columns != declared.columns
+        ):
+            raise ValueError(
+                "technical_columns de learning_scale debe coincidir con technical_branch.columns"
+            )
 
     def _check_session_mixers(self):
         """Exclusiones entre los operadores que mezclan activos."""
@@ -749,6 +803,18 @@ class FinancialConfig:
             self.memory_projections not in MEMORY_PROJECTIONS
         ):
             raise ValueError("memory_projections debe ser linear_v1 o " + PAPER_PROJECTIONS)
+        if type(self.mac_output_gate) is not str or self.mac_output_gate not in MAC_OUTPUT_GATES:
+            raise ValueError(
+                "mac_output_gate debe ser raw_hadamard_v1, projected_norm_hadamard_v1 o "
+                "projected_norm_gated_residual_v1"
+            )
+        if (
+            type(self.memory_write_alignment) is not str
+            or self.memory_write_alignment not in WRITE_ALIGNMENTS
+        ):
+            raise ValueError(
+                "memory_write_alignment debe ser same_step_v1 o lagged_key_predictive_v1"
+            )
 
     def _check_runtime_limits(self):
         """Dimensiones, semilla, presupuesto y banco permitido."""
@@ -860,7 +926,7 @@ class FinancialConfig:
             result.update(output=QUANTILE_HEAD, output_head=dict(CONTRACT))
         if self.quantile_routing is not None:
             result.update(quantile_routing=self.quantile_routing.identity())
-        if self.median_gain is not None:
+        if self.median_gain == MEDIAN_GAIN:
             result.update(
                 median_gain=dict(
                     schema_version=1,
@@ -868,6 +934,32 @@ class FinancialConfig:
                     parametrization="emitted_median_is_exp_of_a_learned_scalar_times_free_median",
                     initial_scalar=0.0,
                     tails="softplus_increments_over_the_emitted_median",
+                )
+            )
+        elif self.median_gain == DETACHED_MEDIAN_GAIN:
+            result.update(
+                median_gain=dict(
+                    schema_version=1,
+                    name=DETACHED_MEDIAN_GAIN,
+                    parametrization="emitted_median_is_exp_of_a_learned_scalar_times_free_median",
+                    initial_scalar=0.0,
+                    tails="softplus_increments_over_detached_emitted_median",
+                    ic_score="pre_gain_free_median",
+                )
+            )
+        elif self.median_gain == SCORE_SCALE_SEPARATED:
+            result.update(
+                median_gain=dict(
+                    schema_version=1,
+                    name=SCORE_SCALE_SEPARATED,
+                    parametrization="softplus_scale_times_detached_clamped_session_zscore_plus_shift",
+                    initial_scale=SCORE_SCALE_INITIAL,
+                    initial_shift=0.0,
+                    zscore_clamp=SCORE_ZSCORE_CLAMP,
+                    zscore_eps=SCORE_ZSCORE_EPS,
+                    session="rows_of_one_market_and_decision_instant_in_one_complete_block",
+                    tails="softplus_increments_over_detached_emitted_median",
+                    ic_score="clamped_session_zscore_of_free_median",
                 )
             )
         if self.temporal_encoder is not None:
@@ -885,6 +977,12 @@ class FinancialConfig:
         # Igual que gate_bias: solo aparece si se declara y figura en las cuatro variantes.
         if self.memory_inner_gradient != AUTOGRAD_INNER_GRADIENT:
             result.update(memory_inner_gradient=self.memory_inner_gradient)
+        if self.mac_output_gate != RAW_HADAMARD_GATE:
+            result.update(mac_output_gate=self.mac_output_gate)
+        if self.memory_write_alignment != SAME_STEP_WRITE_ALIGNMENT:
+            result.update(memory_write_alignment=self.memory_write_alignment)
+        if self.exclude_resnet_charts:
+            result.update(exclude_resnet_charts=True)
         if self.fusion_dropout is not None:
             result.update(dropout=float(self.fusion_dropout))
         if self.fusion_dropout is not None or self.modality_dropout is not None:
@@ -1035,6 +1133,8 @@ class PreparedDecisions:
     outputs: torch.Tensor | None = None
     # Solo con el control de sorpresa de #791: [flujos] pérdida asociativa sin grafo.
     surprise: torch.Tensor | None = None
+    # Solo con detached_median_gain_v2 o score_scale_separated_v1: puntuación para el IC.
+    ic_score: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1143,7 +1243,7 @@ class FinancialPredictor(nn.Module):
                     config.hidden_size,
                     routing=config.quantile_routing,
                     scaled=scaled,
-                    median_gain=config.median_gain is not None,
+                    median_gain=config.median_gain,
                 )
             elif scaled:
                 # La cabeza escalar conserva los pesos sorteados y añade su escala de salida.
@@ -1292,6 +1392,7 @@ class FinancialPredictor(nn.Module):
                         huber=config.memory_huber,
                         time_scales=config.memory_time_scales,
                         inner_gradient=config.memory_inner_gradient,
+                        write_alignment=config.memory_write_alignment,
                     ),
                     heads=4,
                     persistent_tokens=config.persistent_tokens,
@@ -1300,6 +1401,7 @@ class FinancialPredictor(nn.Module):
                     parameter_seed=config.seed,
                     attention_layout=config.attention_layout,
                     differential_attention=config.differential_attention,
+                    output_gate=config.mac_output_gate,
                 ),
                 dtype=dtype,
             )
@@ -1338,6 +1440,11 @@ class FinancialPredictor(nn.Module):
                 clip=config.learning_scale.clip,
                 seed=config.seed,
                 dtype=dtype,
+                macro_dim=(
+                    config.inputs.dimensions["macro"]
+                    if config.technical_branch.macro_modulation
+                    else None
+                ),
             )
             if config.technical_branch is not None
             else None
@@ -1371,6 +1478,7 @@ class FinancialPredictor(nn.Module):
             or self.fractal_shared_operator is not None
             or (objective is not None and objective.session_level)
             or (self.technical_branch is not None and self.technical_branch.session_level)
+            or self.config.median_gain == SCORE_SCALE_SEPARATED
         )
 
     def _signature(self):
@@ -1575,6 +1683,11 @@ class FinancialPredictor(nn.Module):
             raise ValueError("Los parámetros cambiaron fuera de una carga o copia identificada")
         if self.config.head == QUANTILE_HEAD and self.head.routing != self.config.quantile_routing:
             raise ValueError("Las vías de la cabeza cambiaron fuera de su configuración")
+        if (
+            self.config.head == QUANTILE_HEAD
+            and self.head.median_gain_mode != self.config.median_gain
+        ):
+            raise ValueError("El modo de ganancia de la cabeza cambió fuera de su configuración")
 
     def get_extra_state(self):
         self._check_temporal_encoder()
@@ -1693,6 +1806,7 @@ class FinancialPredictor(nn.Module):
                 memory.matrix_elements
                 + 3 * memory.window * self.config.hidden_size
                 + memory.modulation_elements
+                + (self.config.hidden_size if memory.has_prev_key else 0)
             )
             * self.head.weight.element_size()
             + 8
@@ -1953,21 +2067,23 @@ class FinancialPredictor(nn.Module):
         if self.session_context is None:
             raise ValueError("El predictor no declara contexto de sesión")
 
-    def _program_fusion(self, price, batch, context, selection):
+    def _program_fusion(self, price, batch, context, selection, *, inputs=None, presence=None):
         """Consultar el prefijo confirmado y preparar una sola escritura del token final."""
         execution = None
+        eff_inputs = batch.inputs if inputs is None else inputs
+        eff_presence = batch.presence if presence is None else presence
         rows = (
             list(range(len(batch.flow_ids)))
             if selection is None
             else [i for i, use in enumerate(selection) if use]
         )
 
-        def modulate(blocks, presence):
+        def modulate(blocks, present_mask):
             nonlocal execution
             mask = (
                 torch.ones(blocks.shape[:2], dtype=torch.bool, device=blocks.device)
-                if presence is None
-                else presence
+                if present_mask is None
+                else present_mask
             )
             seed = torch.where(mask.unsqueeze(-1), blocks, torch.zeros_like(blocks)).sum(1)
             seed = seed / mask.sum(1, keepdim=True).clamp_min(1).to(blocks.dtype)
@@ -1981,15 +2097,17 @@ class FinancialPredictor(nn.Module):
                     context,
                 )
                 extra = extra.index_copy(0, index, value)
-            execution = self.regional_execution(self.regional_fusion, blocks, presence, extra)
+            execution = self.regional_execution(
+                self.regional_fusion, blocks, present_mask, extra
+            )
             return execution.blocks
 
         token = fuse_modalities(
             price,
-            batch.inputs,
+            eff_inputs,
             self.encoders,
             self.fusion,
-            batch.presence if self.masked else None,
+            eff_presence if self.masked else None,
             modulation=modulate,
             branch=self.fusion_branch,
         )
@@ -2004,7 +2122,40 @@ class FinancialPredictor(nn.Module):
             )
         return token, pending, execution.trace
 
-    def _fuse(self, price, inputs, presence):
+    def _trunk_views(self, inputs, presence):
+        """Enmascarar las columnas ResNet del bloque del gráfico en el tronco (Spec 3B)."""
+        if not self.config.exclude_resnet_charts:
+            return inputs, presence
+        charts = inputs["charts"]
+        resnet_cols = charts.shape[1] - self.config.technical_branch.columns
+        trunk_charts = charts.clone()
+        if resnet_cols > 0:
+            trunk_charts[:, :resnet_cols] = 0.0
+        trunk_inputs = dict(inputs, charts=trunk_charts)
+        trunk_presence = presence
+        if self.masked and presence is not None:
+            trunk_presence = presence.clone()
+            trunk_presence[:, MODALITIES.index("charts")] = False
+        return trunk_inputs, trunk_presence
+
+    def _technical_residual(self, batch, markets):
+        """Residuo de la rama técnica a partir de las columnas técnicas ya normalizadas."""
+        branch = self.technical_branch
+        charts = batch.inputs["charts"]
+        kwargs = dict(macro=batch.inputs["macro"]) if branch.config.macro_modulation else {}
+        if branch.session_level:
+            return branch(charts, markets, **kwargs)
+        return branch(charts, **kwargs)
+
+    def _fuse(
+        self,
+        price,
+        inputs,
+        presence,
+        *,
+        technical_residual=None,
+        holographic_presence=None,
+    ):
         modulation = (
             self.regional_fusion
             if self.regional_fusion is not None
@@ -2014,8 +2165,29 @@ class FinancialPredictor(nn.Module):
         )
         if self.holographic_network is not None:
             # Los bloques por familia leen las entradas y los codificadores de la referencia.
-            def modulation(blocks, presence):
-                return self.holographic_network(blocks, presence, inputs, self.encoders)
+            def modulation(blocks, present_mask):
+                if technical_residual is not None:
+                    chart_index = MODALITIES.index("charts")
+                    eff_presence = (
+                        holographic_presence if holographic_presence is not None else present_mask
+                    )
+                    injected = (
+                        technical_residual
+                        * eff_presence[:, chart_index : chart_index + 1].to(blocks.dtype)
+                        if eff_presence is not None
+                        else technical_residual
+                    )
+                    charts_block = blocks[:, chart_index] + injected
+                    blocks = torch.cat(
+                        (
+                            blocks[:, :chart_index],
+                            charts_block.unsqueeze(1),
+                            blocks[:, chart_index + 1 :],
+                        ),
+                        dim=1,
+                    )
+                    return self.holographic_network(blocks, eff_presence, inputs, self.encoders)
+                return self.holographic_network(blocks, present_mask, inputs, self.encoders)
 
         return fuse_modalities(
             price,
@@ -2047,24 +2219,26 @@ class FinancialPredictor(nn.Module):
         )
         return token, following
 
-    def _fractal_fuse(self, price, batch, prices):
+    def _fractal_fuse(self, price, batch, prices, *, inputs=None, presence=None):
         """Token fusionado con C3 sobre las sesiones del bloque.
 
         `prices` es la ventana recibida, antes de los rangos de F4, porque los sectores
         estadísticos se forman con sus rendimientos diarios.
         """
+        eff_inputs = batch.inputs if inputs is None else inputs
+        eff_presence = batch.presence if presence is None else presence
 
-        def modulation(blocks, presence):
+        def modulation(blocks, present_mask):
             return self.fractal_shared_operator(
-                blocks, presence, batch.flow_ids, batch.prediction_at, prices
+                blocks, present_mask, batch.flow_ids, batch.prediction_at, prices
             )
 
         return fuse_modalities(
             price,
-            batch.inputs,
+            eff_inputs,
             self.encoders,
             self.fusion,
-            batch.presence if self.masked else None,
+            eff_presence if self.masked else None,
             modulation=modulation,
             branch=self.fusion_branch,
         )
@@ -2092,10 +2266,11 @@ class FinancialPredictor(nn.Module):
             )
         if self.learning_scaler is not None:
             inputs = self.learning_scaler(inputs, presence)
-        price, checks = self.price_encoder.encode_last(gate_price_window(inputs["prices"]))
+        trunk_inputs, trunk_presence = self._trunk_views(inputs, presence)
+        price, checks = self.price_encoder.encode_last(gate_price_window(trunk_inputs["prices"]))
         for value, message in checks:
             require_finite(value, message)
-        token = self._fuse(price, inputs, presence)
+        token = self._fuse(price, trunk_inputs, trunk_presence)
         check_finite(token, "El token fusionado")
         return token
 
@@ -2247,23 +2422,52 @@ class FinancialPredictor(nn.Module):
                 if self.training and self.config.fusion_dropout is not None
                 else nullcontext()
             )
+            branch_placement = (
+                None if self.technical_branch is None else self.technical_branch.config.placement
+            )
+            trunk_inputs, trunk_presence = self._trunk_views(batch.inputs, batch.presence)
             with fusion_masks:
                 if self.regional_execution is not None:
                     token, next_context, regional_trace = self._program_fusion(
-                        price, batch, context, context_selection
+                        price,
+                        batch,
+                        context,
+                        context_selection,
+                        inputs=trunk_inputs,
+                        presence=trunk_presence,
                     )
                 elif self.axial_time_region is not None:
                     token, next_regions = self._axial_fuse(
-                        price, batch.inputs, batch.presence, state.regions
+                        price, trunk_inputs, trunk_presence, state.regions
                     )
                     next_context = context
                 elif self.fractal_shared_operator is not None:
-                    token = self._fractal_fuse(price, batch, received.inputs["prices"])
+                    token = self._fractal_fuse(
+                        price,
+                        batch,
+                        received.inputs["prices"],
+                        inputs=trunk_inputs,
+                        presence=trunk_presence,
+                    )
                     next_context = context
                 else:
-                    token = self._fuse(price, batch.inputs, batch.presence)
+                    holographic_residual = (
+                        self._technical_residual(batch, markets)
+                        if branch_placement == PRE_HOLOGRAPHIC
+                        else None
+                    )
+                    token = self._fuse(
+                        price,
+                        trunk_inputs,
+                        trunk_presence,
+                        technical_residual=holographic_residual,
+                        holographic_presence=batch.presence if self.masked else None,
+                    )
                     next_context = context
             check_finite(token, "El token fusionado")
+            if branch_placement == PRE_MAC:
+                token = token + self._technical_residual(batch, markets)
+                check_finite(token, "El token con la rama técnica")
             observed = token
             if (
                 self.regional_execution is None
@@ -2298,6 +2502,8 @@ class FinancialPredictor(nn.Module):
                 )
             else:
                 encoded, next_mac = token, None
+            if branch_placement == PRE_CROSS_ASSET:
+                encoded = encoded + self._technical_residual(batch, markets)
             if self.cross_asset_attention is not None:
                 # Mezcla las filas de cada mercado e instante del bloque, que es la sesión entera.
                 encoded = self.cross_asset_attention(encoded, markets, batch.prediction_at)
@@ -2310,13 +2516,9 @@ class FinancialPredictor(nn.Module):
                     markets,
                     batch.prediction_at,
                 )
-            if self.technical_branch is not None:
+            if branch_placement == POST_CROSS_ASSET:
                 # Los rasgos técnicos ya normalizados suman su residuo a la representación.
-                branch = self.technical_branch
-                charts = batch.inputs["charts"]
-                # Con rangos por sesión, entre las filas del bloque de cada mercado.
-                residual = branch(charts, markets) if branch.session_level else branch(charts)
-                encoded = encoded + residual
+                encoded = encoded + self._technical_residual(batch, markets)
             if self.local_control is not None:
                 local_result = self.local_control(
                     self.mac,
@@ -2328,9 +2530,13 @@ class FinancialPredictor(nn.Module):
                     context_id=control_context_id,
                     differentiable=differentiable,
                 )
-            quantiles = outputs = None
+            quantiles = outputs = ic_score = None
             if self.config.head == QUANTILE_HEAD:
-                quantiles = self.head(encoded)
+                if self.config.median_gain in (DETACHED_MEDIAN_GAIN, SCORE_SCALE_SEPARATED):
+                    quantiles, ic_score = self.head.forward_with_score(encoded, markets=markets)
+                    check_finite(ic_score, "La puntuación de la cabeza")
+                else:
+                    quantiles = self.head(encoded)
                 check_finite(quantiles, "Los cuantiles")
                 point = median(quantiles)
             else:
@@ -2363,6 +2569,7 @@ class FinancialPredictor(nn.Module):
             next_context,
             outputs,
             surprise=None if sink is None else sink[0],
+            ic_score=ic_score,
             **({"regional_trace": regional_trace} if regional_trace is not None else {}),
         )
 
@@ -2409,19 +2616,190 @@ class FinancialPredictor(nn.Module):
             ),
         )
 
+    def _decode_with_prev_key(self, payload, *, device):
+        """Decodificar un payload con `prev_key` sin alterar `financial_blocks.py`."""
+        expected_fields = {
+            "schema_version",
+            "configuration",
+            "parameter_id",
+            "flow_ids",
+            "last_sample_ids",
+            "last_prediction_at",
+            "observed_steps",
+            "mac",
+        }
+        if self.axial_time_region is not None:
+            expected_fields |= {"regions"}
+        value = require_payload(payload, expected_fields)
+        require_identity(value["configuration"], self.get_extra_state())
+        state = FinancialState(
+            self._config_id(),
+            value["parameter_id"],
+            value["flow_ids"],
+            value["last_sample_ids"],
+            value["last_prediction_at"],
+            value["observed_steps"],
+            None,
+        )
+        self._validate_cursor(state)
+        mac = require_payload(value["mac"], self.mac.payload_fields())
+        require_identity(mac["configuration"], self.mac.config.identity())
+        memory = require_payload(mac["memory"], self.mac.memory.payload_fields())
+        require_identity(memory["configuration"], self.mac.memory.config.identity())
+        config = self.mac.memory.config
+        for name in ("weights", "momentum"):
+            count = config.depth * (config.momentum_copies if name == "momentum" else 1)
+            if type(memory[name]) is not tuple or len(memory[name]) != count:
+                raise ValueError("El estado no conserva las capas y el momentum declarados")
+        state = replace(
+            state,
+            mac=MACState(
+                NeuralMemoryState(
+                    memory["weights"],
+                    memory["momentum"],
+                    memory["steps"],
+                    self.mac.memory.config.fingerprint(),
+                    memory.get("convolution", ()),
+                    memory.get("levels", ()),
+                    memory.get("modulation", ()),
+                    memory.get("prev_key", None),
+                ),
+                self.mac.config.fingerprint(),
+                mac.get("convolution", ()),
+            ),
+        )
+        if self.axial_time_region is not None:
+            regions = require_payload(value["regions"], {"schema_version", "blocks", "present"})
+            state = replace(state, regions=RegionHistory(regions["blocks"], regions["present"]))
+            self.axial_time_region.validate_history(
+                state.regions, len(state.flow_ids), device=device
+            )
+            self.axial_time_region.validate_counts(state.regions, state.observed_steps)
+        self._check_bytes(self._usage(state)["total_bytes"])
+        self._validate_state(state, device=device)
+        return state
+
+    @staticmethod
+    def _copy_state_to(state, device):
+        def copy(value, target):
+            return value.detach().to(device=target, copy=True).contiguous()
+
+        mac = map_mac_rows(state.mac, lambda value: copy(value, device)) if state.mac else None
+        regions = (
+            map_history_rows(state.regions, lambda value: copy(value, device))
+            if state.regions is not None
+            else None
+        )
+        return replace(
+            state,
+            flow_ids=tuple(state.flow_ids),
+            last_sample_ids=tuple(state.last_sample_ids),
+            last_prediction_at=tuple(state.last_prediction_at),
+            observed_steps=copy(state.observed_steps, "cpu"),
+            mac=mac,
+            regions=regions,
+        )
+
     def export_state_cpu(self, state):
         """Exportar copias CPU sin grafo para artefactos de recuperación por bloques."""
         from .financial_blocks import export_state_cpu
 
-        return export_state_cpu(self, state)
+        payload = export_state_cpu(self, state)
+        if self.mac is not None and self.mac.config.memory.has_prev_key:
+            payload["mac"]["memory"]["prev_key"] = (
+                state.mac.memory.prev_key.detach().to(device="cpu", copy=True).contiguous()
+            )
+        return payload
 
     def restore_state(self, payload, *, device=None):
+        if self.mac is not None and self.mac.config.memory.has_prev_key:
+            self.verify_parameter_identity()
+            target = self.head.weight.device
+            if device is not None and torch.device(device) != target:
+                raise ValueError("El dispositivo solicitado no coincide con el predictor")
+            source = target if device is None else torch.device("cpu")
+            state = self._decode_with_prev_key(payload, device=source)
+            return self._copy_state_to(state, target)
         from .financial_blocks import restore_state
 
         return restore_state(self, payload, device=device)
 
     def gather_state(self, blocks, flow_ids, *, max_source_bytes=512 * 1024**2):
         """Reunir filas confirmadas en CPU y transferir solo el resultado al predictor."""
+        if self.mac is not None and self.mac.config.memory.has_prev_key:
+            from .axial_time_region import join_history_rows
+
+            self.verify_parameter_identity()
+            self._check_parameters()
+            if not isinstance(flow_ids, (tuple, list)):
+                raise ValueError("Los flujos deben ser una lista o tupla acotada")
+            self._check_flows(flow_ids)
+            flow_ids = tuple(flow_ids)
+            bounded_integer(max_source_bytes, "presupuesto de bloques fuente", 1, 2 * 1024**3)
+            if (
+                not isinstance(blocks, dict)
+                or len(blocks) != len(flow_ids)
+                or set(blocks) != set(flow_ids)
+            ):
+                raise ValueError("Cada flujo pedido necesita exactamente una fuente explícita")
+            decoded, selected, source_bytes = {}, [], 0
+            for flow in flow_ids:
+                entry = blocks[flow]
+                if type(entry) is not tuple or len(entry) != 2 or type(entry[1]) is not int:
+                    raise ValueError("Cada fuente debe indicar su payload y una fila entera")
+                payload, row = entry
+                key = id(payload)
+                if key not in decoded:
+                    state = self._decode_with_prev_key(payload, device=torch.device("cpu"))
+                    tensors = (
+                        (state.observed_steps,)
+                        + mac_tensors(state.mac)
+                        + (history_tensors(state.regions) if state.regions is not None else ())
+                    )
+                    if any(value.requires_grad or value.grad_fn is not None for value in tensors):
+                        raise ValueError("Los bloques confirmados no pueden conservar un grafo")
+                    source_bytes += self._usage(state)["total_bytes"]
+                    if source_bytes > max_source_bytes:
+                        raise ValueError("Los bloques fuente superan el presupuesto agregado")
+                    decoded[key] = state
+                state = decoded[key]
+                if not 0 <= row < len(state.flow_ids) or state.flow_ids[row] != flow:
+                    raise ValueError("La fila de la fuente no corresponde al flujo pedido")
+                selected.append((state, row))
+            ids = tuple(state.last_sample_ids[row] for state, row in selected)
+            moments = tuple(state.last_prediction_at[row] for state, row in selected)
+            self._state_size(flow_ids, ids, moments)
+            mac = join_mac_rows(
+                [
+                    map_mac_rows(state.mac, lambda value, row=row: value[row : row + 1])
+                    for state, row in selected
+                ]
+            )
+            regions = (
+                join_history_rows(
+                    [
+                        map_history_rows(state.regions, lambda value, row=row: value[row : row + 1])
+                        for state, row in selected
+                    ]
+                )
+                if selected[0][0].regions is not None
+                else None
+            )
+            result = FinancialState(
+                self._config_id(),
+                self._parameter_id,
+                flow_ids,
+                ids,
+                moments,
+                torch.cat([state.observed_steps[row : row + 1] for state, row in selected], dim=0),
+                mac,
+                regions,
+            )
+            self._validate_state(result, device=torch.device("cpu"))
+            if self.head.weight.device.type != "cpu":
+                result = self._copy_state_to(result, self.head.weight.device)
+            self._validate_state(result)
+            return result
         from .financial_blocks import gather_state
 
         return gather_state(self, blocks, flow_ids, max_source_bytes=max_source_bytes)

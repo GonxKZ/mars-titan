@@ -35,7 +35,12 @@ from mars_titan.data.storage import atomic_json, outside_source, sha256
 from mars_titan.evaluation.session_metrics import SessionErrors
 from mars_titan.learning_traces.hooks import observing, traced_update
 from mars_titan.memory import training_event_cache, write_scores
-from mars_titan.memory.episodic_codec import FrozenEpisodeCodec
+from mars_titan.memory.episodic_codec import (
+    CODEC_V1,
+    CODEC_V2,
+    FrozenEpisodeCodec,
+    FrozenTrunkVolNormCodec,
+)
 from mars_titan.memory.financial_consumers import (
     THREE_INDEX,
     bank_retention,
@@ -44,11 +49,19 @@ from mars_titan.memory.financial_consumers import (
     mature_record,
 )
 from mars_titan.memory.retention_bank import RetentionConfig
+from mars_titan.memory.write_policy import (
+    EpisodeCandidate,
+    LiquidZSurpriseConfig,
+    TorchEpisodicBank,
+)
 from mars_titan.models.quantile_head import PINBALL, QUANTILE_HEAD, pinball_loss
 from mars_titan.models.titans.config import MAX_BLOCK_ROWS, MAX_STATE_BYTES, canonical
 from mars_titan.models.titans.episodic_readout import (
+    BANK_BACKENDS,
     FAMILIARITY_GATES,
+    READER_SCALE_ADAPTS,
     REFINEMENT_INITIALIZATIONS,
+    STATE_NORMS,
     EpisodicReadout,
     apply_episodic_readout,
     head_predictions,
@@ -106,7 +119,9 @@ from .selection import (
 )
 
 RECIPE = "mars_titan_episodic_readout_chronological_v1"
-ADMISSIONS = ("m0", "m1", "m2", "m3")
+ADMISSIONS = ("m0", "m1", "m2", "m3", "m3_liquid_zsurprise_v2")
+PARENT_VARIANT_POLICIES = ("mac_online_only", "any_mac_v1")
+CODEC_MODES = (CODEC_V1, CODEC_V2)
 LOSSES = (PINBALL, "mae")
 _OWN_MODULES = (
     "mars_titan.training.mars_titan_run",
@@ -167,16 +182,18 @@ class ReadoutRecipe:
     # None ajusta con la pérdida declarada. Un objeto le suma el IC por sesión del punto
     # emitido por el lector (`session_ic_term_v1`), como en la receta del núcleo.
     session_ic_term: dict | None = None
+    # Opt-in Spec 2 y Spec 3E: omitidos de `identity()` cuando conservan su valor por defecto.
+    parent_variant_policy: str = "mac_online_only"
+    state_norm: str | None = None
+    reader_scale_adapt: str | None = None
+    bank_backend: str = "native"
+    codec_mode: str = CODEC_V1
 
     def session_ic(self):
         """Término de IC por sesión de la receta, o None si no lo declara."""
         if self.session_ic_term is not None and type(self.session_ic_term) is not dict:
             raise ValueError("session_ic_term debe declarar weight y minimum_rows, o ser None")
-        term = parse_session_ic_term(self.session_ic_term)
-        if term is not None and term.weighted:
-            # El lector repite bloques ya emitidos y no conserva sus entradas.
-            raise ValueError("El término del lector no pondera por liquidez")
-        return term
+        return parse_session_ic_term(self.session_ic_term)
 
     def __post_init__(self):
         self.session_ic()
@@ -191,12 +208,31 @@ class ReadoutRecipe:
             or list(declared) != sorted(set(declared))
         ):
             raise ValueError("Los refinamientos supervisados deben ser enteros crecientes de 1 a 4")
+        if (
+            type(self.parent_variant_policy) is not str
+            or self.parent_variant_policy not in PARENT_VARIANT_POLICIES
+        ):
+            raise ValueError("parent_variant_policy debe ser mac_online_only o any_mac_v1")
+        if self.state_norm is not None and (
+            type(self.state_norm) is not str or self.state_norm not in STATE_NORMS
+        ):
+            raise ValueError("state_norm de la receta del lector no es válido")
+        if self.reader_scale_adapt is not None and (
+            type(self.reader_scale_adapt) is not str
+            or self.reader_scale_adapt not in READER_SCALE_ADAPTS
+        ):
+            raise ValueError("reader_scale_adapt de la receta del lector no es válido")
+        if type(self.bank_backend) is not str or self.bank_backend not in BANK_BACKENDS:
+            raise ValueError("bank_backend de la receta debe ser native o torch_gpu_v1")
+        if type(self.codec_mode) is not str or self.codec_mode not in CODEC_MODES:
+            raise ValueError("codec_mode de la receta no está declarado")
+        max_capacity = 4096 if self.bank_backend == "torch_gpu_v1" else 1024
         integers = (
             (self.update_instants, 1, 256),
             (self.epochs, 1, 1000),
             (self.block_rows, 1, MAX_BLOCK_ROWS),
             (self.neighbors, 1, 8),
-            (self.bank_capacity, 8, 1024),
+            (self.bank_capacity, 8, max_capacity),
             (self.bank_seed, 0, 2**64 - 1),
             (self.max_working_bytes, 1024, MAX_STATE_BYTES),
             (self.checkpoint_updates, 1, 1_000_000),
@@ -253,11 +289,26 @@ class ReadoutRecipe:
             fields.pop("determinism")
         if fields["familiarity_gate"] is None:
             fields.pop("familiarity_gate")
+        if fields["parent_variant_policy"] == "mac_online_only":
+            fields.pop("parent_variant_policy")
+        if fields["state_norm"] is None:
+            fields.pop("state_norm")
+        if fields["reader_scale_adapt"] is None:
+            fields.pop("reader_scale_adapt")
+        if fields["bank_backend"] == "native":
+            fields.pop("bank_backend")
+        if fields["codec_mode"] == CODEC_V1:
+            fields.pop("codec_mode")
         term = self.session_ic()
         if term is None:
             fields.pop("session_ic_term")
         else:
             fields["session_ic_term"] = term.identity()
+        fast_state = (
+            "parent_mac_online_reset_each_pass_then_warmup"
+            if self.parent_variant_policy == "mac_online_only"
+            else "parent_any_mac_reset_each_pass_then_warmup"
+        )
         return dict(
             schema_version=1,
             recipe=RECIPE,
@@ -271,7 +322,7 @@ class ReadoutRecipe:
             bank_rule="snapshot_before_event_labels_then_admit_mature_labels",
             bank_reset="each_pass_starts_empty",
             episode_ids="canonical_decision_then_flow",
-            fast_state="parent_mac_online_reset_each_pass_then_warmup",
+            fast_state=fast_state,
             refinements_counted_as_memory_updates=False,
             selection_metric_definition=metric_definition(self.selection),
         )
@@ -318,6 +369,12 @@ def retention_config(recipe, admission, *, policy="reservoir", **options):
     """
     if admission == "m0":
         return None
+    if admission == "m3_liquid_zsurprise_v2":
+        if policy != "reservoir":
+            raise ValueError("m3_liquid_zsurprise_v2 usa sus tres cupos 50/25/25")
+        return LiquidZSurpriseConfig(
+            capacity=recipe.bank_capacity, seed=recipe.bank_seed, **options
+        )
     return bank_retention(
         admission, capacity=recipe.bank_capacity, seed=recipe.bank_seed, policy=policy, **options
     )
@@ -330,6 +387,17 @@ def m3_counters():
         selective_rejected=0,
         selective_evicted=0,
         relevance_unknown=0,
+    )
+
+
+def m3_v2_counters():
+    """Contadores de `m3_liquid_zsurprise_v2`: puerta de liquidez e índice selectivo."""
+    return dict(
+        selective_admitted=0,
+        selective_rejected=0,
+        selective_evicted=0,
+        gated_out_illiquid=0,
+        admitted_liquid=0,
     )
 
 
@@ -355,6 +423,8 @@ def _parameters_digest(module):
 
 def _pack_bank(snapshot):
     """Sustituir los archivos nativos por tensores uint8 admitidos por la carga restringida."""
+    if snapshot.get("backend") == "torch_gpu_v1":
+        return dict(snapshot)
 
     def pack(value):
         return torch.frombuffer(bytearray(value), dtype=torch.uint8).clone()
@@ -365,6 +435,9 @@ def _pack_bank(snapshot):
 
 
 def _unpack_bank(payload):
+    if isinstance(payload, dict) and payload.get("backend") == "torch_gpu_v1":
+        return dict(payload)
+
     def unpack(value):
         if not isinstance(value, torch.Tensor) or value.dtype != torch.uint8 or value.ndim != 1:
             raise ValueError("El archivo del banco no conserva sus bytes")
@@ -389,6 +462,8 @@ class _Entry:
     value: np.ndarray | None = None
     block: int | None = None
     features: write_scores.DecisionFeatures | None = None
+    vol_scale: float | None = None
+    liquid_decision: write_scores.LiquidZSurpriseDecision | None = None
 
 
 def _counters():
@@ -462,7 +537,7 @@ class MarsTitanInference:
         if not reads_scalar_point(predictor.output_objective):
             raise ValueError("El lector necesita una integración propia del objetivo de salida")
         self.uses_context = config.session_context is not None
-        self._check_parent(predictor)
+        self._check_parent(predictor, policy=recipe.parent_variant_policy)
         if torch.backends.mha.get_fastpath_enabled() or torch.is_inference_mode_enabled():
             raise ValueError("El recorrido exige fastpath=False declarado y sin inference_mode")
         self.quantiles = config.head == QUANTILE_HEAD
@@ -470,23 +545,42 @@ class MarsTitanInference:
             raise ValueError("La cabeza de cuantiles se ajusta solo y siempre con pinball")
         # El término de IC por sesión se suma a la pérdida del lector en cada actualización.
         self.session_ic = recipe.session_ic()
+        self.liquidity = self.session_ic is not None and self.session_ic.weighted
+        if self.liquidity and (
+            -self.session_ic.liquidity_column > config.inputs.dimensions["charts"]
+        ):
+            raise ValueError("liquidity_column queda fuera del bloque del gráfico")
         supervised = recipe.supervised_refinements
         if supervised is not None and supervised[-1] != readout.config.refinements:
             raise ValueError("La supervisión por refinamientos debe acabar en el K del lector")
         if admission not in ADMISSIONS:
-            raise ValueError("La escritura debe ser M0, M1, M2 o M3")
-        if (admission == "m0") != (readout.config.mode == "no_bank") or (
-            (admission == "m0") != (retention is None)
+            raise ValueError("La escritura debe ser M0, M1, M2, M3 o m3_liquid_zsurprise_v2")
+        if (
+            (admission == "m0") != (readout.config.mode == "no_bank")
+            or (admission == "m0") != (retention is None)
             or (admission == "m1" and type(retention) is not RetentionConfig)
             or (admission in THREE_INDEX and type(retention) is not THREE_INDEX[admission])
+            or (
+                admission == "m3_liquid_zsurprise_v2"
+                and type(retention) is not LiquidZSurpriseConfig
+            )
         ):
             raise ValueError("M0 usa el control no_bank sin banco y M1/M2/M3 su banco declarado")
-        if admission == "m3" and not predictor.masked:
+        if admission in ("m3", "m3_liquid_zsurprise_v2") and not predictor.masked:
             raise ValueError("M3 necesita la presencia y las edades de la edición con máscaras")
+        if admission == "m3_liquid_zsurprise_v2" and recipe.bank_backend != "torch_gpu_v1":
+            raise ValueError("m3_liquid_zsurprise_v2 requiere bank_backend='torch_gpu_v1'")
+        expected_codec_type = (
+            FrozenTrunkVolNormCodec if recipe.codec_mode == CODEC_V2 else FrozenEpisodeCodec
+        )
         if (
-            type(codec) is not FrozenEpisodeCodec
+            type(codec) is not expected_codec_type
             or codec.identity()["input_specification"] != config.inputs.identity()
             or readout.config.codec_id != codec.fingerprint()
+            or (
+                isinstance(codec, FrozenTrunkVolNormCodec)
+                and codec.hidden_size != config.hidden_size
+            )
         ):
             raise ValueError("El codec no comparte la entrada del padre y del lector")
         weight = predictor.head.weight
@@ -499,6 +593,9 @@ class MarsTitanInference:
             or readout.config.max_working_bytes != recipe.max_working_bytes
             or readout.config.refinement_initialization != recipe.refinement_initialization
             or readout.config.familiarity_gate != recipe.familiarity_gate
+            or readout.config.state_norm != recipe.state_norm
+            or readout.config.reader_scale_adapt != recipe.reader_scale_adapt
+            or readout.config.bank_backend != recipe.bank_backend
             or recipe.block_rows > min(config.max_batch, readout.config.max_batch)
         ):
             raise ValueError("El lector no corresponde al padre o a la receta declarada")
@@ -507,7 +604,11 @@ class MarsTitanInference:
             raise ValueError("El recorrido admite cpu o cuda:0 explícitos")
         if any(not isinstance(text, str) or not 0 < len(text) <= 128 for text in (world, fold)):
             raise ValueError("El ámbito del banco necesita mundo y fold explícitos")
-        if admission != "m0" and not hasattr(native, "MemoryRecord"):
+        if (
+            admission != "m0"
+            and recipe.bank_backend == "native"
+            and not hasattr(native, "MemoryRecord")
+        ):
             raise ValueError("El banco necesita el enlace episódico nativo")
         self.predictor, self.readout, self.recipe = predictor, readout, recipe
         # La política se aplica antes de calcular nada y antes de registrar `_numerics`, que
@@ -524,13 +625,18 @@ class MarsTitanInference:
         self.audit = [] if audit else None
 
     @staticmethod
-    def _check_parent(predictor):
+    def _check_parent(predictor, policy="mac_online_only"):
         control = predictor.local_control
-        if predictor.config.variant != "mac_online" or (
+        allowed = (
+            {"mac_online", "mac_frozen", "mac_disabled"}
+            if policy == "any_mac_v1"
+            else {"mac_online"}
+        )
+        if predictor.config.variant not in allowed or (
             control is not None and control.config.mode != "disabled"
         ):
             # La B de CM-v1 llega con C en modo disabled. La penalización solo ajusta el núcleo.
-            raise ValueError("El lector parte de Titans-MAC mac_online, con C solo en disabled")
+            raise ValueError("El lector parte de Titans-MAC permitido, con C solo en disabled")
         if predictor.training or any(p.requires_grad for p in predictor.parameters()):
             raise ValueError("El padre Titans-MAC debe llegar congelado, en eval y sin gradientes")
 
@@ -551,10 +657,24 @@ class MarsTitanInference:
 
     def _block_extra(self, batch, plan):
         """Lo que la repetición necesita además del estado de trabajo emitido."""
-        return {}
+        extra = {}
+        if self.liquidity:
+            extra["liquidity"] = batch.inputs["charts"][
+                :, self.session_ic.liquidity_column
+            ].detach()
+        if self.readout.session_level:
+            extra["markets"] = tuple(flow.split("/", 1)[0] for flow in batch.flow_ids)
+            extra["session_complete"] = bool(plan.get("session_complete", False))
+        return extra
 
-    def _predict_block(self, prepared, batch, phase, snapshot, context):
+    def _predict_block(self, prepared, batch, phase, snapshot, context, *, session_complete=False):
         """Aplicar el lector al estado ya preparado, sin repetir el núcleo."""
+        options = {}
+        if self.readout.session_level:
+            options.update(
+                markets=tuple(flow.split("/", 1)[0] for flow in batch.flow_ids),
+                session_complete=session_complete,
+            )
         return apply_episodic_readout(
             prepared,
             self.predictor.head,
@@ -562,6 +682,7 @@ class MarsTitanInference:
             snapshot,
             context_id=context,
             cutoff=batch.prediction_at[0],
+            **options,
         )
 
     def _refinement_work(self, result, size):
@@ -578,11 +699,22 @@ class MarsTitanInference:
         run = _Pass(bank=self._new_bank(partition))
         if self.admission == "m3":
             run.counters.update(m3_counters())
+        elif self.admission == "m3_liquid_zsurprise_v2":
+            run.counters.update(m3_v2_counters())
         return run
 
     def _new_bank(self, partition):
         if self.admission == "m0":
             return None
+        if self.recipe.bank_backend == "torch_gpu_v1":
+            return TorchEpisodicBank(
+                self.retention,
+                admission=self.admission,
+                codec_id=self.codec.fingerprint(),
+                world=self.world,
+                partition=partition,
+                fold=self.fold,
+            )
         return episodic_bank(
             self.native,
             self.retention,
@@ -606,14 +738,23 @@ class MarsTitanInference:
             context = self._context(phase.partition, event.at)
             if run.bank is not None:
                 with nvtx_ranges.phase("readout.snapshot"):
-                    snapshot = bank_snapshot(
-                        run.bank,
-                        codec_id=self.codec.fingerprint(),
-                        context_id=context,
-                        cutoff=event.at,
-                        dtype=self.dtype,
-                        device=self.device,
-                    )
+                    if hasattr(run.bank, "torch_snapshot"):
+                        snapshot = run.bank.torch_snapshot(
+                            codec_id=self.codec.fingerprint(),
+                            context_id=context,
+                            cutoff=event.at,
+                            dtype=self.dtype,
+                            device=self.device,
+                        )
+                    else:
+                        snapshot = bank_snapshot(
+                            run.bank,
+                            codec_id=self.codec.fingerprint(),
+                            context_id=context,
+                            cutoff=event.at,
+                            dtype=self.dtype,
+                            device=self.device,
+                        )
         seen = 0 if run.bank is None else run.bank.seen
         with nvtx_ranges.phase("readout.validate"):
             if blocks is None:
@@ -622,24 +763,53 @@ class MarsTitanInference:
                 validated = blocks.result()
         with nvtx_ranges.phase("readout.event_plan"):
             plan = self._event_plan(run, phase, event, validated, train=train and not warmup)
+        session_complete = len(validated) == 1
         if predictor.session_level:
-            plan = dict(plan, session_complete=len(validated) == 1)
+            plan = dict(plan, session_complete=session_complete)
+        elif self.readout.session_level:
+            plan = dict(plan, session_complete=session_complete)
+        event_liq_quantiles = None
+        if not warmup and self.admission == "m3_liquid_zsurprise_v2" and validated:
+            raw_liq = np.concatenate(
+                [
+                    write_scores.batch_liquidity_values(
+                        cpu, liquidity_column=self.retention.liquidity_column
+                    )
+                    for cpu in validated
+                ]
+            )
+            markets_all = [flow.split("/", 1)[0] for cpu in validated for flow in cpu.flow_ids]
+            all_q = write_scores.session_liquidity_quantiles(raw_liq, markets_all)
+            event_liq_quantiles = []
+            offset_q = 0
+            for cpu in validated:
+                n_q = len(cpu.flow_ids)
+                event_liq_quantiles.append(all_q[offset_q : offset_q + n_q])
+                offset_q += n_q
         if self.uses_context and run.parent_context is None:
             run.parent_context = predictor.initial_context()
         # Las comprobaciones de finitud del núcleo y del lector en todos los bloques del
         # evento se resuelven juntas al final, antes de volver al recorrido, que es el único
         # que admite episodios, aplica pasos o guarda checkpoints.
         with deferred_checks():
-            for cpu in validated:
+            for block_idx, cpu in enumerate(validated):
                 batch = DecisionBatch.from_validated(cpu, device=self.device, dtype=self.dtype)
                 new = tuple(flow for flow in batch.flow_ids if flow not in run.flows)
                 if new:
                     run.flows.put(predictor.initial_state(new))
+                prepare_plan = (
+                    {k: v for k, v in plan.items() if k != "session_complete"}
+                    if not predictor.session_level
+                    else plan
+                )
                 with nvtx_ranges.phase("readout.prepare"):
-                    prepared = self._prepare_block(run, batch, plan, train=train and not warmup)
+                    prepared = self._prepare_block(
+                        run, batch, prepare_plan, train=train and not warmup
+                    )
                 size = len(batch.flow_ids)
                 run.counters["observations"] += size
-                run.counters["mac_updates"] += size
+                if predictor.config.variant == "mac_online":
+                    run.counters["mac_updates"] += size
                 if warmup:
                     run.counters["warmup_observations"] += size
                     continue
@@ -653,7 +823,14 @@ class MarsTitanInference:
                 ):
                     raise ValueError("La repetición diferenciable supera el presupuesto del lector")
                 with nvtx_ranges.phase("readout.apply"), torch.no_grad():
-                    result = self._predict_block(slim, batch, phase, snapshot, context)
+                    result = self._predict_block(
+                        slim,
+                        batch,
+                        phase,
+                        snapshot,
+                        context,
+                        session_complete=session_complete,
+                    )
                 issued = result.point_predictions.detach()
                 with nvtx_ranges.phase("readout.emit"):
                     values = issued.cpu().tolist()
@@ -663,11 +840,30 @@ class MarsTitanInference:
                         else [None] * size
                     )
                 with nvtx_ranges.phase("readout.encode"):
-                    encoded = (
-                        None if run.bank is None else self.codec.encode(cpu, native=self.native)
-                    )
+                    if run.bank is None:
+                        encoded = None
+                    elif isinstance(self.codec, FrozenTrunkVolNormCodec):
+                        encoded = self.codec.encode(
+                            cpu, working_state=slim.working_state, native=self.native
+                        )
+                    else:
+                        encoded = self.codec.encode(cpu, native=self.native)
                 # Rasgos M3 con las entradas de la decisión, conocidos en su corte.
                 features = write_scores.batch_features(cpu) if self.admission == "m3" else None
+                widths_80 = None
+                if self.admission == "m3_liquid_zsurprise_v2":
+                    if result.quantiles is not None:
+                        widths_80 = (
+                            (result.quantiles[:, 3] - result.quantiles[:, 1])
+                            .clamp_min(0.0)
+                            .detach()
+                            .cpu()
+                            .tolist()
+                        )
+                    elif encoded is not None and hasattr(encoded, "vol_scale"):
+                        widths_80 = [float(v) for v in encoded.vol_scale]
+                    else:
+                        widths_80 = [0.02] * size
                 block = None
                 if train:
                     block, run.next_block = run.next_block, run.next_block + 1
@@ -690,8 +886,15 @@ class MarsTitanInference:
                         entry.available = batch.input_available_at[row]
                         entry.key = encoded.key_inputs[row].copy()
                         entry.value = encoded.values[row].copy()
+                        if hasattr(encoded, "vol_scale"):
+                            entry.vol_scale = float(encoded.vol_scale[row])
                     if features is not None:
                         entry.features = features[row]
+                    if widths_80 is not None and event_liq_quantiles is not None:
+                        entry.liquid_decision = write_scores.LiquidZSurpriseDecision(
+                            float(event_liq_quantiles[block_idx][row]),
+                            float(widths_80[row]),
+                        )
                     run.pending[flow, at] = entry
                     if self.audit is not None:
                         self.audit.append(
@@ -742,21 +945,40 @@ class MarsTitanInference:
             return
         staged, run.staged = sorted(run.staged, key=lambda item: item[:2]), []
         first = run.bank.seen + 1
-        records = [
-            mature_record(
-                self.native,
-                identifier=first + offset,
-                decision_at=decision_at,
-                available_at=entry.available,
-                maturity_at=at,
-                key=entry.key.tolist(),
-                value=entry.value.tolist(),
-                label=value,
+        use_torch_bank = isinstance(run.bank, TorchEpisodicBank)
+        use_vol_codec = isinstance(self.codec, FrozenTrunkVolNormCodec)
+        records = []
+        for offset, (decision_at, _, entry, value) in enumerate(staged):
+            stored_label = (
+                self.codec.normalize_label(value, entry.vol_scale) if use_vol_codec else value
             )
-            for offset, (decision_at, _, entry, value) in enumerate(staged)
-        ]
+            if use_torch_bank:
+                records.append(
+                    EpisodeCandidate(
+                        id=first + offset,
+                        decision_at=decision_at,
+                        available_at=entry.available,
+                        maturity_at=at,
+                        key=entry.key.tolist(),
+                        value=entry.value.tolist(),
+                        label=stored_label,
+                    )
+                )
+            else:
+                records.append(
+                    mature_record(
+                        self.native,
+                        identifier=first + offset,
+                        decision_at=decision_at,
+                        available_at=entry.available,
+                        maturity_at=at,
+                        key=entry.key.tolist(),
+                        value=entry.value.tolist(),
+                        label=stored_label,
+                    )
+                )
         options = dict(confirmed_at=at)
-        if self.admission in THREE_INDEX:
+        if self.admission in (*THREE_INDEX, "m3_liquid_zsurprise_v2"):
             # Error financiero maduro de la predicción emitida, como en `FinancialSession`.
             options["errors"] = {
                 record.id: value - entry.issued
@@ -767,18 +989,29 @@ class MarsTitanInference:
                 record.id: entry.features
                 for record, (_, _, entry, _) in zip(records, staged, strict=True)
             }
+        elif self.admission == "m3_liquid_zsurprise_v2":
+            options["liquid_surprise"] = {
+                record.id: entry.liquid_decision
+                for record, (_, _, entry, _) in zip(records, staged, strict=True)
+            }
         run.bank = run.bank.propose(records, **options)
         run.counters["admitted"] += len(records)
-        receipt = run.bank.receipt if self.admission == "m3" else None
+        receipt = run.bank.receipt if self.admission in ("m3", "m3_liquid_zsurprise_v2") else None
         if receipt is not None:
             run.counters["selective_admitted"] += len(receipt["selective_new_ids"])
             run.counters["selective_rejected"] += len(receipt["selective_rejected_ids"])
             run.counters["selective_evicted"] += len(receipt["selective_evicted_ids"])
-            run.counters["relevance_unknown"] += sum(row[5] == 0 for row in receipt["components"])
+            if self.admission == "m3" and "components" in receipt:
+                run.counters["relevance_unknown"] += sum(
+                    row[5] == 0 for row in receipt["components"]
+                )
+            elif self.admission == "m3_liquid_zsurprise_v2":
+                run.counters["gated_out_illiquid"] += receipt.get("gated_out_illiquid", 0)
+                run.counters["admitted_liquid"] += receipt.get("admitted_liquid", 0)
         if self.audit is not None:
             ids = tuple(record.id for record in records)
             entry = ("admit", phase.partition, at, ids, run.bank.seen)
-            if receipt is not None:
+            if receipt is not None and "components" in receipt:
                 entry += (run.bank.index_ids(), receipt["components"])
             self.audit.append(entry)
 
@@ -844,7 +1077,7 @@ class MarsTitanInference:
         return self._pass(source.phase, events, stop=stop, rows=rows)
 
 
-def readout_loss(result, head, index, target, *, loss, supervised=None):
+def readout_loss(result, head, index, target, *, loss, supervised=None, readout=None):
     """Pérdida de las filas `index` con pinball de cinco niveles o L1 de la salida escalar.
 
     Sin `supervised` se evalúa solo la predicción emitida. Con una lista de refinamientos,
@@ -863,7 +1096,9 @@ def readout_loss(result, head, index, target, *, loss, supervised=None):
     states = result.readout.states
     if supervised[-1] != len(states):
         raise ValueError("La supervisión por refinamientos debe acabar en el K del lector")
-    losses = [single(*head_predictions(head, states[k - 1])) for k in supervised[:-1]]
+    losses = [
+        single(*head_predictions(head, states[k - 1], readout=readout)) for k in supervised[:-1]
+    ]
     return torch.stack([*losses, final]).mean()
 
 
@@ -967,7 +1202,11 @@ class ReadoutTrainer(MarsTitanInference):
             admission=admission,
             retention=None if retention is None else asdict(retention),
             bank_scope=dict(world=world, fold=fold),
-            native_sha256=None if admission == "m0" else native.binary_sha256,
+            native_sha256=(
+                None
+                if (admission == "m0" or recipe.bank_backend == "torch_gpu_v1" or native is None)
+                else native.binary_sha256
+            ),
             parameter_roles=self.roles,
             inert_parameters=self.inert,
             optimizer=type(self.optimizer).__module__ + "." + type(self.optimizer).__qualname__,
@@ -1048,6 +1287,7 @@ class ReadoutTrainer(MarsTitanInference):
             target,
             loss=self.recipe.loss,
             supervised=self.recipe.supervised_refinements,
+            readout=self.readout,
         )
 
     def _session_gradients(self, run, matured):
@@ -1060,12 +1300,14 @@ class ReadoutTrainer(MarsTitanInference):
         sus puntos repetidos: su gradiente respecto de los pesos es el del término.
         Devuelve el valor del término y, por bloque, el gradiente de sus filas con etiqueta.
         """
-        points, targets, sessions, sizes = [], [], [], {}
+        points, targets, sessions, sizes, liquidities = [], [], [], {}, []
         for block in sorted(matured):
             record, labels = run.blocks[block], matured[block]
             positions = [i for i, key in enumerate(record["keys"]) if key in labels]
             index = device_tensor(np.asarray(positions, dtype=np.int64), self.device, torch.int64)
             points.append(record["issued"].index_select(0, index))
+            if self.liquidity:
+                liquidities.append(record["liquidity"].index_select(0, index).to(self.dtype))
             for position in positions:
                 flow, decision_at = record["keys"][position]
                 targets.append(labels[flow, decision_at])
@@ -1073,8 +1315,9 @@ class ReadoutTrainer(MarsTitanInference):
             sizes[block] = len(positions)
         point = torch.cat(points).detach().clone().requires_grad_(True)
         target = device_tensor(np.asarray(targets, dtype=np.float64), self.device, self.dtype)
+        liquidity = torch.cat(liquidities) if self.liquidity else None
         with torch.enable_grad():
-            term = self.session_ic.term(point, target, sessions)
+            term = self.session_ic.term(point, target, sessions, liquidity)
             (gradient,) = torch.autograd.grad(term, point)
         parts, start = {}, 0
         for block, size in sizes.items():
@@ -1101,6 +1344,12 @@ class ReadoutTrainer(MarsTitanInference):
             with nvtx_ranges.phase("readout.replay"), deferred_checks():
                 for block in sorted(matured):
                     record = run.blocks[block]
+                    replay_options = {}
+                    if self.readout.session_level:
+                        replay_options.update(
+                            markets=record.get("markets"),
+                            session_complete=record.get("session_complete", False),
+                        )
                     result = apply_episodic_readout(
                         record["prepared"],
                         self.predictor.head,
@@ -1109,6 +1358,7 @@ class ReadoutTrainer(MarsTitanInference):
                         context_id=record["context"],
                         cutoff=record["cutoff"],
                         differentiable=True,
+                        **replay_options,
                     )
                     repeated = result.point_predictions.detach()
                     if repeated.shape != record["issued"].shape:
@@ -1295,6 +1545,11 @@ class ReadoutTrainer(MarsTitanInference):
             if entries
             else torch.empty(width, dtype=torch.float32),
         )
+        if isinstance(self.codec, FrozenTrunkVolNormCodec):
+            result["vol_scale"] = torch.tensor(
+                [0.02 if e.vol_scale is None else e.vol_scale for e in entries],
+                dtype=torch.float64,
+            )
         if self.admission == "m3":
             # La antigüedad desconocida se guarda como NaN y vuelve a None al recuperar.
             ages = [e.features.filing_age_days for e in entries]
@@ -1304,6 +1559,15 @@ class ReadoutTrainer(MarsTitanInference):
                     [math.nan if age is None else age for age in ages], dtype=torch.float64
                 ),
                 news=torch.tensor([e.features.news for e in entries], dtype=torch.bool),
+            )
+        elif self.admission == "m3_liquid_zsurprise_v2":
+            result.update(
+                liquidity_quantile=torch.tensor(
+                    [e.liquid_decision.liquidity_quantile for e in entries], dtype=torch.float64
+                ),
+                width_80=torch.tensor(
+                    [e.liquid_decision.width_80 for e in entries], dtype=torch.float64
+                ),
             )
         return result
 
@@ -1315,12 +1579,19 @@ class ReadoutTrainer(MarsTitanInference):
                 entry.available = int(payload["available_at"][row])
                 entry.key = payload["keys"][row].numpy().copy()
                 entry.value = payload["values"][row].numpy().copy()
+                if "vol_scale" in payload:
+                    entry.vol_scale = float(payload["vol_scale"][row])
             if self.admission == "m3":
                 age = float(payload["filing_age"][row])
                 entry.features = write_scores.DecisionFeatures(
                     float(payload["anomaly"][row]),
                     None if math.isnan(age) else age,
                     bool(payload["news"][row]),
+                )
+            elif self.admission == "m3_liquid_zsurprise_v2":
+                entry.liquid_decision = write_scores.LiquidZSurpriseDecision(
+                    float(payload["liquidity_quantile"][row]),
+                    float(payload["width_80"][row]),
                 )
             entries.append(entry)
         return entries

@@ -193,18 +193,23 @@ def test_the_reported_loss_is_the_declared_loss_plus_the_term(
     assert train["mean_loss"] == pytest.approx(expected, rel=1e-9)
 
 
-def test_the_reader_recipe_declares_the_term_whole_and_without_liquidity():
+def test_the_reader_recipe_declares_the_term_whole_and_with_optional_liquidity():
     plain, declared = recipe(), recipe(session_ic_term=TERM)
     assert plain.session_ic() is None and "session_ic_term" not in plain.identity()
     identity = declared.identity()
     assert identity["session_ic_term"]["name"] == SESSION_IC_TERM
     assert {k: v for k, v in identity.items() if k != "session_ic_term"} == plain.identity()
     assert recipe(session_ic_term=None).identity() == plain.identity()
+    liquid = recipe(
+        session_ic_term=dict(weight=1.0, minimum_rows=3, liquidity_column=-1, liquidity_power=1.0)
+    )
+    assert liquid.session_ic().weighted is True
+    assert liquid.identity()["session_ic_term"]["liquidity_column"] == -1
     for value in (
         dict(weight=1.0),
         dict(weight=0.0, minimum_rows=3),
         dict(weight=1.0, minimum_rows=3, otra=1),
-        dict(weight=1.0, minimum_rows=3, liquidity_column=-1, liquidity_power=1.0),
+        dict(weight=1.0, minimum_rows=3, liquidity_column=0, liquidity_power=1.0),
         "session_ic_term_v1",
     ):
         with pytest.raises(ValueError):

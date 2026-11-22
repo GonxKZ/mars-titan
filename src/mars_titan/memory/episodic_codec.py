@@ -16,6 +16,8 @@ from mars_titan.models.titans.financial_inputs import CPUDecisionBatch, Financia
 
 WIDTH = 64
 BLOCKS = (*MODALITIES, "presence")
+CODEC_V1 = "frozen_modal_projection_v1"
+CODEC_V2 = "frozen_trunk_vol_norm_v2"
 
 
 def _canonical(value):
@@ -459,3 +461,195 @@ class FrozenEpisodeCodec:
         )
         object.__setattr__(result, "_digest", result._content_digest())
         return result
+
+
+@dataclass(frozen=True)
+class TrunkVolNormEncoding:
+    """Codificación episódica v2 (`frozen_trunk_vol_norm_v2`) a partir del estado del tronco.
+
+    Las claves y los valores son el estado de trabajo 64D normalizado en norma L2, y `vol_scale`
+    conserva la volatilidad causal conocida en el corte para normalizar la etiqueta madura
+    (`clip(residuo / (vol_252 + vol_floor), -label_clip, label_clip)`) sin fuga futura.
+    """
+
+    key_inputs: np.ndarray
+    values: np.ndarray
+    vol_scale: np.ndarray
+    flow_ids: tuple[str, ...]
+    sample_ids: tuple[str, ...]
+    prediction_at: tuple[int, ...]
+    input_available_at: tuple[int, ...]
+    input_digest: str
+    codec_id: str
+
+
+def _row_l2_normalize_64(matrix, *, projector=None):
+    """Proyectar/alinear a 64D y normalizar por fila en FP64 -> FP32 con norma unitaria."""
+    values = np.asarray(matrix, dtype=np.float64)
+    if values.ndim != 2 or not np.isfinite(values).all():
+        raise ValueError("El estado de trabajo para el codec v2 debe ser 2D y finito")
+    rows, width = values.shape
+    if width == WIDTH:
+        aligned = values.copy()
+    elif width < WIDTH:
+        aligned = np.zeros((rows, WIDTH), dtype=np.float64)
+        aligned[:, :width] = values
+    else:
+        if projector is None:
+            raise ValueError("Falta la matriz fija de proyección para hidden_size > 64")
+        aligned = values @ projector
+    norms = _norm(aligned)
+    zero = norms <= 1e-12
+    safe_norms = np.where(zero, 1.0, norms)
+    normalized = aligned / safe_norms[:, None]
+    if zero.any():
+        normalized[zero, :] = 0.0
+        normalized[zero, -1] = 1.0
+    out = normalized.astype(np.float32)
+    # Re-normalizar en FP32 para cumplir `| ||k||^2 - 1 | <= 1e-6` tras el redondeo.
+    out_norms = np.sqrt(np.sum(out.astype(np.float64) ** 2, axis=-1, keepdims=True))
+    out = (out.astype(np.float64) / np.maximum(out_norms, 1e-12)).astype(np.float32)
+    return _immutable(out)
+
+
+def _causal_vol_scale(batch, *, vol_column=None):
+    """Volatilidad causal por fila en unidades de rentabilidad diaria (sin fuga futura)."""
+    size = len(batch.flow_ids)
+    prices = np.asarray(batch.inputs["prices"], dtype=np.float64)
+    closes = prices[:, :, 3]
+    observed = prices[:, :, 5] > 0 if prices.shape[2] == 6 else np.ones(closes.shape, dtype=bool)
+    fallback = np.full(size, 0.02, dtype=np.float64)
+    for row in range(size):
+        pts = closes[row, observed[row]]
+        if len(pts) >= 4:
+            diffs = np.diff(pts)
+            std = float(np.std(diffs))
+            if math.isfinite(std) and std > 0:
+                fallback[row] = std
+    if vol_column is not None:
+        charts = np.asarray(batch.inputs["charts"], dtype=np.float64)
+        if abs(vol_column) <= charts.shape[1]:
+            log_vol = charts[:, vol_column]
+            # `log_volatility_252 = log(year * 100)`, con cero cuando falta historia.
+            known = np.isfinite(log_vol) & (log_vol != 0.0)
+            extracted = np.where(known, np.exp(np.clip(log_vol, -8.0, 8.0)) / 100.0, fallback)
+            return _immutable(extracted.astype(np.float64))
+    return _immutable(fallback)
+
+
+@dataclass(frozen=True, init=False)
+class FrozenTrunkVolNormCodec:
+    """Codec opt-in v2 (`frozen_trunk_vol_norm_v2`): clave = estado L2-norm 64D del tronco.
+
+    Sustituye la proyección aleatoria Rademacher sobre modalidades crudas por el estado de
+    trabajo congelado del padre normalizado en L2 (64D) y normaliza las etiquetas maduras
+    por la volatilidad causal del activo (`clip(y / (vol_252 + 1e-4), -5, 5)`).
+    """
+
+    _identity_json: str
+    _projector: np.ndarray | None
+    input_contract_id: str
+    hidden_size: int
+    vol_floor: float
+    label_clip: float
+    vol_column: int | None
+
+    def __init__(
+        self,
+        specification,
+        *,
+        hidden_size=64,
+        vol_floor=1e-4,
+        label_clip=5.0,
+        vol_column=None,
+        seed=1729,
+    ):
+        if not isinstance(specification, FinancialInputSpec):
+            raise ValueError("El codec v2 necesita el contrato de entradas financieras")
+        if type(hidden_size) is not int or not 1 <= hidden_size <= 128:
+            raise ValueError("hidden_size del codec v2 debe estar entre 1 y 128")
+        vol_floor = _positive(vol_floor, "vol_floor")
+        label_clip = _positive(label_clip, "label_clip")
+        if vol_column is not None and (type(vol_column) is not int or not -4096 <= vol_column < 0):
+            raise ValueError("vol_column del codec v2 debe ser negativo o None")
+        if type(seed) is not int or not 0 <= seed < 2**64:
+            raise ValueError("La semilla del codec v2 debe ser un entero uint64")
+        projector = None
+        proj_sha = None
+        if hidden_size > WIDTH:
+            rng = np.random.Generator(np.random.PCG64(seed))
+            signs = rng.integers(0, 2, size=(hidden_size, WIDTH), dtype=np.int8)
+            mat = (signs.astype(np.float64) * 2.0 - 1.0) / math.sqrt(WIDTH)
+            projector = _immutable(mat)
+            proj_sha = hashlib.sha256(projector).hexdigest()
+        input_contract_id = specification.fingerprint()
+        identity = dict(
+            schema_version=1,
+            recipe=CODEC_V2,
+            input_specification=specification.identity(),
+            input_contract_id=input_contract_id,
+            hidden_size=hidden_size,
+            key_width=WIDTH,
+            value_width=WIDTH,
+            key_source="l2_normalized_frozen_trunk_working_state",
+            value_source="l2_normalized_frozen_trunk_working_state_plus_vol_normalized_label",
+            vol_floor=vol_floor,
+            label_clip=label_clip,
+            vol_column=vol_column,
+            seed=seed,
+            projection_sha256=proj_sha,
+            stored_dtype="float32",
+        )
+        for name, value in dict(
+            _identity_json=_canonical(identity),
+            _projector=projector,
+            input_contract_id=input_contract_id,
+            hidden_size=hidden_size,
+            vol_floor=vol_floor,
+            label_clip=label_clip,
+            vol_column=vol_column,
+        ).items():
+            object.__setattr__(self, name, value)
+
+    def identity(self):
+        return json.loads(self._identity_json)
+
+    def fingerprint(self):
+        return hashlib.sha256(self._identity_json.encode()).hexdigest()
+
+    def normalize_label(self, mature_residual, vol_scale):
+        """Normalizar una etiqueta madura por la volatilidad causal del corte, acotada a ±clip."""
+        if not (math.isfinite(mature_residual) and math.isfinite(vol_scale) and vol_scale >= 0.0):
+            raise ValueError("La normalización de etiqueta necesita valores finitos no negativos")
+        scaled = float(mature_residual) / (float(vol_scale) + self.vol_floor)
+        return float(max(-self.label_clip, min(self.label_clip, scaled)))
+
+    def encode(self, batch, *, working_state, native=None):
+        """Codificar `working_state` del padre congelado en claves y valores 64D unitarios."""
+        del native
+        if (
+            not isinstance(batch, CPUDecisionBatch)
+            or batch.input_contract_id != self.input_contract_id
+        ):
+            raise ValueError("La vista CPU pertenece a otro contrato")
+        batch.verify()
+        if hasattr(working_state, "detach"):
+            state_np = working_state.detach().cpu().numpy()
+        else:
+            state_np = np.asarray(working_state)
+        size = len(batch.flow_ids)
+        if state_np.shape != (size, self.hidden_size):
+            raise ValueError("working_state no conserva el lote y hidden_size del codec v2")
+        unit = _row_l2_normalize_64(state_np, projector=self._projector)
+        vol = _causal_vol_scale(batch, vol_column=self.vol_column)
+        return TrunkVolNormEncoding(
+            key_inputs=unit,
+            values=unit,
+            vol_scale=vol,
+            flow_ids=batch.flow_ids,
+            sample_ids=batch.sample_ids,
+            prediction_at=batch.prediction_at,
+            input_available_at=batch.input_available_at,
+            input_digest=batch.input_digest,
+            codec_id=self.fingerprint(),
+        )

@@ -716,12 +716,17 @@ def test_the_predictor_change_registry_admits_it():
     assert replace(base.config, **changes).holographic_network == H3
 
 
-def test_the_frozen_consumer_rejects_it_until_it_registers_it():
+def test_the_frozen_consumer_registers_the_holographic_network():
     from mars_titan.models.titans.frozen_financial import FrozenFinancialConsumer
 
-    predictor, _ = setup(holographic_network=H1)
-    with pytest.raises(ValueError, match="red holográfica"):
-        FrozenFinancialConsumer(predictor)
+    predictor, batch = setup(holographic_network=H1)
+    predictor.eval().requires_grad_(False)
+    consumer = FrozenFinancialConsumer(predictor)
+    assert "mars_titan.models.titans.holographic_network" in consumer.identity()["implementation"]
+    state = predictor.initial_state(batch.flow_ids)
+    result = consumer.prepare(batch, state, context_id="c" * 64)
+    expected = predictor.prepare(batch, state)
+    torch.testing.assert_close(result.point_predictions, expected.point_predictions, rtol=0, atol=0)
 
 
 def test_the_frozen_parent_loader_refuses_it_before_building(tmp_path, monkeypatch):

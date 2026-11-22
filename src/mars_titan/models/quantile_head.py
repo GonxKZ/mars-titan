@@ -24,6 +24,7 @@ término de la mediana vale exactamente la mitad de `l1_loss`, también en el ce
 """
 
 import functools
+import math
 
 import torch
 from torch import nn
@@ -33,6 +34,12 @@ from .quantile_routing import QuantileRouting
 
 QUANTILE_HEAD = "quantile_head_v1"
 MEDIAN_GAIN = "learned_median_gain_v1"
+DETACHED_MEDIAN_GAIN = "detached_median_gain_v2"
+SCORE_SCALE_SEPARATED = "score_scale_separated_v1"
+MEDIAN_GAINS = (MEDIAN_GAIN, DETACHED_MEDIAN_GAIN, SCORE_SCALE_SEPARATED)
+SCORE_SCALE_INITIAL = 0.14
+SCORE_ZSCORE_CLAMP = 4.0
+SCORE_ZSCORE_EPS = 1e-6
 PINBALL = "pinball"
 LEVELS = (0.025, 0.1, 0.5, 0.9, 0.975)
 MEDIAN_INDEX = 2
@@ -130,6 +137,28 @@ def pinball_loss(quantiles, target, *, reduction="mean"):
     return per_row if reduction == "none" else per_row.mean()
 
 
+def _market_zscore(scores, markets):
+    """Estandarización transversal determinista por mercado, acotada a ±4."""
+    if markets is None or scores.ndim != 1 or len(markets) != len(scores):
+        raise ValueError(
+            "score_scale_separated_v1 necesita puntuaciones 1D y el mercado de cada fila"
+        )
+    result = torch.zeros_like(scores)
+    eps_sq = SCORE_ZSCORE_EPS * SCORE_ZSCORE_EPS
+    for market in sorted(set(markets)):
+        rows = torch.tensor(
+            [index for index, value in enumerate(markets) if value == market],
+            dtype=torch.int64,
+            device=scores.device,
+        )
+        values = scores.index_select(0, rows)
+        centered = values - values.mean()
+        denom = torch.sqrt(centered.square().mean() + eps_sq)
+        normalized = torch.clamp(centered / denom, -SCORE_ZSCORE_CLAMP, SCORE_ZSCORE_CLAMP)
+        result = result.index_copy(0, rows, normalized)
+    return result
+
+
 class QuantileHead(nn.Linear):
     """Proyección lineal a cinco valores seguida de la parametrización ordenada.
 
@@ -154,49 +183,104 @@ class QuantileHead(nn.Linear):
             raise ValueError("La ruta de cuantiles necesita QuantileRouting o None")
         if type(scaled) is not bool:
             raise ValueError("La escala de salida de la cabeza se declara con un booleano")
-        if type(median_gain) is not bool:
-            raise ValueError("La ganancia de la mediana se declara con un booleano")
+        if type(median_gain) is bool:
+            mode = MEDIAN_GAIN if median_gain else None
+        elif median_gain is None:
+            mode = None
+        elif type(median_gain) is str and median_gain in MEDIAN_GAINS:
+            mode = median_gain
+        else:
+            raise ValueError(
+                "La ganancia de la mediana se declara con un booleano o un modo admitido"
+            )
         super().__init__(in_features, len(LEVELS), device=device, dtype=dtype)
         self.routing = routing
+        self.median_gain_mode = mode
         # Sin la ganancia el parámetro no existe y el estado conserva sus nombres. Con ella
         # empieza en cero: exp(0) = 1 y la cabeza emite lo mismo que sin declararla.
         self.register_parameter(
             "median_gain",
             nn.Parameter(torch.zeros((), device=device, dtype=self.weight.dtype))
-            if median_gain
+            if mode in (MEDIAN_GAIN, DETACHED_MEDIAN_GAIN)
             else None,
         )
+        # Solo en `score_scale_separated_v1` se registran la escala y el desplazamiento.
+        if mode == SCORE_SCALE_SEPARATED:
+            initial_logit = math.log(math.expm1(SCORE_SCALE_INITIAL))
+            self.register_parameter(
+                "scale_logit",
+                nn.Parameter(torch.tensor(initial_logit, device=device, dtype=self.weight.dtype)),
+            )
+            self.register_parameter(
+                "median_shift",
+                nn.Parameter(torch.zeros((), device=device, dtype=self.weight.dtype)),
+            )
+        else:
+            self.register_parameter("scale_logit", None)
+            self.register_parameter("median_shift", None)
         # Con `learning_scale` (#836) los cinco cuantiles se multiplican por la escala de las
         # etiquetas del ajuste. Sin ella no existe el buffer y el estado conserva sus nombres.
         self.scaled = scaled
         if scaled:
             self.register_buffer("output_scale", torch.ones((), dtype=self.weight.dtype))
 
-    def forward(self, value):
-        quantiles = self._quantiles(value)
-        # Un factor positivo conserva el orden de los niveles.
-        return quantiles * self.output_scale if self.scaled else quantiles
+    @property
+    def session_level(self):
+        """Si la cabeza normaliza puntuaciones entre todas las filas de cada mercado."""
+        return self.median_gain_mode == SCORE_SCALE_SEPARATED
 
-    def _quantiles(self, value):
+    def forward(self, value, markets=None):
+        quantiles, _ = self.forward_with_score(value, markets=markets)
+        return quantiles
+
+    def forward_with_score(self, value, markets=None):
+        """Devolver `(quantiles, score)` con la puntuación previa a la escala para el IC."""
+        quantiles, score = self._quantiles_with_score(value, markets=markets)
+        # Un factor positivo conserva el orden de los niveles.
+        if self.scaled:
+            quantiles = quantiles * self.output_scale
+        return quantiles, score
+
+    def _quantiles(self, value, markets=None):
+        return self._quantiles_with_score(value, markets=markets)[0]
+
+    def _quantiles_with_score(self, value, markets=None):
         raw = super().forward(value)
-        point = raw[..., MEDIAN_INDEX]
+        raw_median = raw[..., MEDIAN_INDEX]
+        mode = self.median_gain_mode
+        routing = self.routing
+        if mode == SCORE_SCALE_SEPARATED:
+            score = _market_zscore(raw_median, markets)
+            point = functional.softplus(self.scale_logit) * score.detach() + self.median_shift
+            if routing is not None and not routing.encoder_from_spreads and torch.is_grad_enabled():
+                spreads = functional.linear(value.detach(), self.weight, self.bias)
+            else:
+                spreads = raw
+            return _assemble(spreads, point, point.detach()), score
+        if mode == DETACHED_MEDIAN_GAIN:
+            point = torch.exp(self.median_gain) * raw_median
+            if routing is not None and not routing.encoder_from_spreads and torch.is_grad_enabled():
+                spreads = functional.linear(value.detach(), self.weight, self.bias)
+            else:
+                spreads = raw
+            return _assemble(spreads, point, point.detach()), raw_median
+        point = raw_median
         if self.median_gain is not None:
             # Un factor positivo común conserva el signo y el orden de la mediana entre filas.
             point = torch.exp(self.median_gain) * point
-        routing = self.routing
         if (
             routing is None
             or (routing.median_from_tails and routing.encoder_from_spreads)
             or not torch.is_grad_enabled()
         ):
-            return _assemble(raw, point, point)
+            return _assemble(raw, point, point), raw_median
         spreads = (
             raw
             if routing.encoder_from_spreads
             else functional.linear(value.detach(), self.weight, self.bias)
         )
         location = point if routing.median_from_tails else point.detach()
-        return _assemble(spreads, point, location)
+        return _assemble(spreads, point, location), raw_median
 
 
 class ScaledLinear(nn.Linear):

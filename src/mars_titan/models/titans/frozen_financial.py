@@ -12,14 +12,19 @@ import torch
 from mars_titan.models.quantile_head import QuantileHead
 from mars_titan.models.quantile_routing import QuantileRouting
 
+from .asset_groups import AssetGroupMembership
 from .bank_readout import BankReadout
 from .config import canonical
+from .cross_asset_attention import CrossAssetAttention
 from .episodic_readout import EpisodicReadout, apply_episodic_readout
 from .episodic_snapshot import EpisodeSnapshot
 from .evidence_bridge import SharedEvidenceBridge
 from .financial import FinancialPredictor, _tensor_digest
+from .holographic_network import HolographicNetwork
 from .laplace_scale import LaplaceScale
 from .local_control import MACProjectionControl
+from .mac import MACBlock
+from .neural_memory import NeuralMemory
 from .opponent_heads import OpponentSpread
 from .output_objectives import reads_scalar_point
 from .regional_execution import RegionalExecution
@@ -87,9 +92,18 @@ _KRON_MODULES = (
 
 def declared_sources(config):
     """Módulos de mecanismos del predictor que solo entran en la identidad si se declaran."""
+    sources = []
     if getattr(config, "technical_branch", None) is not None:
-        return ("mars_titan.models.titans.technical_branch",)
-    return ()
+        sources.append("mars_titan.models.titans.technical_branch")
+    if getattr(config, "cross_asset_attention", None) is not None:
+        sources.append("mars_titan.models.titans.cross_asset_attention")
+    if getattr(config, "holographic_network", None) is not None:
+        sources.append("mars_titan.models.titans.holographic_network")
+    if getattr(config, "asset_groups", None) is not None:
+        sources.append("mars_titan.models.titans.asset_groups")
+    if getattr(getattr(config, "learning_scale", None), "split_technical_scale", False):
+        sources.append("mars_titan.models.learning_scale")
+    return tuple(sources)
 
 
 def _implementation(*, hierarchy=False, kronlstm=False, declared=()):
@@ -136,8 +150,18 @@ def _module_settings(module):
             if not isinstance(module.routing, QuantileRouting):
                 raise ValueError("La cabeza congelada no conserva una ruta identificada")
             settings["quantile_routing"] = module.routing.identity()
-        if isinstance(module, QuantileHead) and module.median_gain is not None:
-            settings["median_gain"] = "learned_median_gain_v1"
+        if isinstance(module, QuantileHead):
+            mode = getattr(module, "median_gain_mode", None)
+            if isinstance(mode, str):
+                settings["median_gain"] = mode
+            elif getattr(module, "scale_logit", None) is not None:
+                settings["median_gain"] = "score_scale_separated_v1"
+            elif getattr(module, "median_gain", None) is not None:
+                settings["median_gain"] = (
+                    "detached_median_gain_v2"
+                    if getattr(module, "detach_tails", False)
+                    else "learned_median_gain_v1"
+                )
     elif isinstance(module, nn.LayerNorm):
         fields = ("normalized_shape", "eps", "elementwise_affine")
         settings["bias"] = module.bias is not None
@@ -185,6 +209,45 @@ def _module_settings(module):
         fields = ("inplace",)
     elif type(module) is FinancialPredictor:
         fields = ("masked",)
+        if getattr(getattr(module, "config", None), "exclude_resnet_charts", False):
+            settings["exclude_resnet_charts"] = True
+    elif type(module) is MACBlock:
+        output_gate = getattr(getattr(module, "config", None), "output_gate", None)
+        if output_gate is not None and output_gate != "raw_hadamard_v1":
+            settings["output_gate"] = output_gate
+    elif type(module) is NeuralMemory:
+        write_alignment = getattr(getattr(module, "config", None), "write_alignment", None)
+        if write_alignment is not None and write_alignment != "same_step_v1":
+            settings["write_alignment"] = write_alignment
+    elif type(module) is CrossAssetAttention:
+        fields = ("hidden_size", "head_dim")
+        settings["cross_asset_attention"] = module.config.identity()
+    elif type(module) is HolographicNetwork:
+        settings["holographic_network"] = module.config.identity()
+    elif type(module) is AssetGroupMembership:
+        fields = ("hidden_size", "seed")
+        settings["asset_groups"] = module.config.identity()
+    elif type(module).__module__ == "mars_titan.models.titans.technical_branch":
+        cfg = getattr(module, "config", None)
+        placement = getattr(cfg, "placement", None)
+        if placement is not None and placement != "post_cross_asset":
+            settings["placement"] = placement
+        if getattr(cfg, "macro_modulation", False):
+            settings["macro_modulation"] = True
+    elif type(module).__module__ == "mars_titan.models.learning_scale":
+        if getattr(getattr(module, "config", None), "split_technical_scale", False):
+            settings["split_technical_scale"] = True
+    elif type(module) is EpisodicReadout:
+        cfg = getattr(module, "config", None)
+        state_norm = getattr(cfg, "state_norm", None)
+        if state_norm is not None:
+            settings["state_norm"] = state_norm
+        scale_adapt = getattr(cfg, "reader_scale_adapt", None)
+        if scale_adapt is not None:
+            settings["reader_scale_adapt"] = scale_adapt
+        bank_backend = getattr(cfg, "bank_backend", None)
+        if bank_backend is not None and bank_backend != "native":
+            settings["bank_backend"] = bank_backend
     elif type(module) in (SessionScale, LaplaceScale, OpponentSpread):
         settings["output_objective"] = module.config.identity()
     elif type(module) is RegionalFusion:
@@ -273,6 +336,11 @@ def _execution_signature(models):
     for _, model in models:
         if type(model) is FinancialPredictor:
             sources += declared_sources(model.config)
+    has_learning_scale = any(
+        type(model) is FinancialPredictor
+        and getattr(model.config, "learning_scale", None) is not None
+        for _, model in models
+    )
     # Las instancias de una clase comparten sus métodos. La caché vive solo en esta llamada.
     class_methods = {}
     for prefix, model in models:
@@ -284,6 +352,9 @@ def _execution_signature(models):
                     kind.__module__.startswith("torch.nn.")
                     or kind.__module__ in sources
                     or kind is RegionalHierarchy
+                    or (
+                        has_learning_scale and kind.__module__ == "mars_titan.models.learning_scale"
+                    )
                 )
                 or origin is None
                 or getattr(origin, kind.__name__, None) is not kind
@@ -375,21 +446,12 @@ class FrozenFinancialConsumer:
             )
         if readout is not None and not reads_scalar_point(predictor.output_objective):
             raise ValueError("El lector necesita una integración propia del objetivo de salida")
-        # Este consumidor aún no registra la fuente ni la configuración de C5 (#751).
-        if predictor.cross_asset_attention is not None:
-            raise ValueError("El consumidor congelado aún no registra la atención entre activos")
-        # Tampoco registra la red holográfica de #783.
-        if predictor.holographic_network is not None:
-            raise ValueError("El consumidor congelado aún no registra la red holográfica")
         # Tampoco el historial de regiones de C2 en el estado de cada flujo.
         if predictor.axial_time_region is not None:
             raise ValueError("El consumidor congelado aún no registra el historial de C2")
         # Ni la fuente ni los sectores por sesión de C3.
         if predictor.fractal_shared_operator is not None:
             raise ValueError("El consumidor congelado aún no registra el operador fractal de C3")
-        # Ni los grupos de activos de H4, que como C5 mezclan las filas de la sesión.
-        if predictor.asset_groups is not None:
-            raise ValueError("El consumidor congelado aún no registra los grupos de activos")
         # Ni recibe la señal de fiabilidad madura de #791, que sus puertas necesitan.
         if predictor.reliability_gates is not None:
             raise ValueError("El consumidor congelado aún no recibe la fiabilidad madura")
@@ -484,6 +546,13 @@ class FrozenFinancialConsumer:
             raise ValueError("La preparación necesita un evento y corte únicos")
         if warmup and snapshot is not None:
             raise ValueError("El calentamiento no consulta un banco episódico")
+        if (
+            self.predictor.cross_asset_attention is not None
+            or self.predictor.asset_groups is not None
+        ) and session_complete is not True:
+            raise ValueError(
+                "La atención entre activos y los grupos de activos exigen session_complete=True"
+            )
         options = {}
         if self.predictor.local_control is not None:
             options.update(control_selection=selection, control_context_id=context_id)
@@ -499,6 +568,12 @@ class FrozenFinancialConsumer:
         )
         if warmup:
             return FrozenPreparation(None, prepared.next_state, None, prepared.local_control)
+        readout_options = {}
+        if self.readout is not None and getattr(self.readout, "session_level", False):
+            readout_options.update(
+                markets=tuple(flow.split("/", 1)[0] for flow in batch.flow_ids),
+                session_complete=session_complete,
+            )
         result = apply_episodic_readout(
             prepared,
             self.predictor.head,
@@ -507,6 +582,7 @@ class FrozenFinancialConsumer:
             context_id=context_id,
             cutoff=batch.prediction_at[0],
             differentiable=False,
+            **readout_options,
         )
         return FrozenPreparation(
             result.point_predictions,

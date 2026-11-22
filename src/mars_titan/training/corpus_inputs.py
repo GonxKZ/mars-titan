@@ -18,7 +18,14 @@ import pyarrow.parquet as pq
 from mars_titan.data import technical_features
 from mars_titan.data.batches import read_bounded_table
 from mars_titan.data.cohort_files import read_manifest
-from mars_titan.data.input_perturbations import read_variant, variant_modalities
+from mars_titan.data.input_perturbations import (
+    ADVERSARIAL_PERTURBATIONS,
+    check_adversarial_spec,
+    perturb_prices,
+    perturb_technical_features,
+    read_variant,
+    variant_modalities,
+)
 from mars_titan.data.input_policy import (
     MODALITIES,
     STRICT_INPUTS,
@@ -41,6 +48,11 @@ from .cohort_contract import cohort_identity, representation_identity, validate_
 from .input_pipeline import PipelineOptions, background, ordered_map
 
 VECTORS = ("news", "charts", "fundamentals", "macro")
+MARKET_FACTOR_POLICIES = (
+    "declared_or_none",
+    "declared_or_causal_proxy_v1",
+    "strict_declared_only",
+)
 MAX_TABLE_BYTES = 64 * 1024**2
 # Hilos que calculan las huellas de los artefactos al abrir una edición.
 HASH_WORKERS = 4
@@ -464,11 +476,29 @@ class CorpusDataset:
         input_policy: str = STRICT_INPUTS,
         modality_ablation: str | None = None,
         pipeline: PipelineOptions | None = None,
+        market_factor_policy: str = "declared_or_none",
+        unadjusted_root: Path | None = None,
+        append_news_intensity: bool = False,
+        adversarial_perturbation: str | None = None,
     ):
         if type(cache_bytes) is not int or not 0 <= cache_bytes <= 4 * 1024**3:
             raise ValueError("La caché de entrada debe estar entre cero y cuatro GiB")
         if type(cache_sample_tables) is not bool:
             raise ValueError("La caché de tablas necesita una opción booleana explícita")
+        if (
+            type(market_factor_policy) is not str
+            or market_factor_policy not in MARKET_FACTOR_POLICIES
+        ):
+            raise ValueError("market_factor_policy debe ser una política declarada")
+        if type(append_news_intensity) is not bool:
+            raise ValueError("append_news_intensity debe ser un booleano explícito")
+        if adversarial_perturbation is not None:
+            if (
+                type(adversarial_perturbation) is not str
+                or adversarial_perturbation not in ADVERSARIAL_PERTURBATIONS
+            ):
+                raise ValueError("La perturbación adversaria solicitada no está declarada")
+            check_adversarial_spec(ADVERSARIAL_PERTURBATIONS[adversarial_perturbation])
         pipeline = PipelineOptions.from_environment() if pipeline is None else pipeline
         if type(pipeline) is not PipelineOptions:
             raise ValueError("La tubería de lectura se declara con PipelineOptions")
@@ -486,11 +516,19 @@ class CorpusDataset:
         self.manifest, self.identity = read_manifest(self.path, 8 * 1024**2)
         meta = self.manifest
         self.masked = masked_inputs(input_policy)
+        if append_news_intensity and not self.masked:
+            raise ValueError("append_news_intensity requiere la edición histórica con máscaras")
         if modality_ablation is not None:
             if not self.masked:
                 raise ValueError("La ablación de modalidades necesita la edición con máscaras")
             variant_modalities(modality_ablation)
         self.modality_ablation = modality_ablation
+        self.market_factor_policy = market_factor_policy
+        self.append_news_intensity = append_news_intensity
+        self.adversarial_perturbation = adversarial_perturbation
+        declared_unadj = meta.get("unadjusted_root") if unadjusted_root is None else unadjusted_root
+        self.unadjusted_root = None if declared_unadj is None else Path(declared_unadj).resolve()
+        self.market_factor_provenance = {}
         self.cohort = cohort_identity(meta, input_policy=input_policy)
         from .temporal_contract import temporal_contracts
 
@@ -891,11 +929,24 @@ class CorpusDataset:
     def price_windows(self, asset, prices, available, ends):
         """Ventanas de entrada que terminan en las filas `ends`, según el contrato de la edición."""
         if self.price_window is None:
-            return _price_contexts(prices, ends, self.context)
-        positions, absent = self.calendar_positions(asset, available)
-        if not 1 <= len(ends) <= 256:
-            raise ValueError("Las ventanas del bloque no tienen índices o dimensiones válidos")
-        return _calendar_price_contexts(prices, window_rows(positions, ends, self.context, absent))
+            result = _price_contexts(prices, ends, self.context)
+        else:
+            positions, absent = self.calendar_positions(asset, available)
+            if not 1 <= len(ends) <= 256:
+                raise ValueError("Las ventanas del bloque no tienen índices o dimensiones válidos")
+            result = _calendar_price_contexts(
+                prices, window_rows(positions, ends, self.context, absent)
+            )
+        if self.adversarial_perturbation is not None:
+            spec = ADVERSARIAL_PERTURBATIONS[self.adversarial_perturbation]
+            if spec["target"] == "prices":
+                result = perturb_prices(
+                    result,
+                    available[ends],
+                    spec,
+                    f"{asset['market']}/{asset['symbol']}",
+                )
+        return result
 
     def _sample_columns(self, file):
         """Columnas de muestras que lee la edición, comprobadas contra el esquema."""
@@ -959,19 +1010,83 @@ class CorpusDataset:
             vectors = self._with_technical(asset, vectors, ends)
         return timestamps, ends, vectors, presence, availability, availability_valid
 
+    def _unadjusted_close(self, asset, days):
+        """Cierre sin ajustar alineado a `days` si `unadjusted_root` está configurado."""
+        if self.unadjusted_root is None:
+            return None
+        path = self.unadjusted_root.joinpath(asset["market"], asset["symbol"], "prices.parquet")
+        if not path.is_file() or path.is_symlink():
+            return None
+        table = read_bounded_table(path, max_rows=200_000, max_bytes=MAX_TABLE_BYTES)
+        if "session" not in table.column_names or "close" not in table.column_names:
+            raise ValueError("El archivo de precios sin ajustar necesita session y close")
+        raw_days = np.asarray(table["session"].to_pylist(), dtype="datetime64[D]")
+        raw_close = table["close"].to_numpy().astype(np.float64, copy=False)
+        order = np.argsort(raw_days)
+        raw_days, raw_close = raw_days[order], raw_close[order]
+        pos = np.searchsorted(raw_days, days)
+        matched = pos < len(raw_days)
+        matched[matched] = raw_days[pos[matched]] == days[matched]
+        aligned = np.full(len(days), np.nan, dtype=np.float64)
+        aligned[matched] = raw_close[pos[matched]]
+        return aligned
+
+    def _causal_market_proxy(self, market):
+        """Construir factor de mercado causal ponderado por volumen en dólares rezagado."""
+        market_assets = sorted(
+            (asset for asset in self.assets if asset["market"] == market),
+            key=lambda item: item["symbol"],
+        )
+        if not market_assets:
+            raise ValueError(f"No hay activos en {market} para construir el factor sustituto")
+        series = []
+        used_unadjusted = False
+        for asset in market_assets:
+            prices, available = self._prices(asset)
+            days = available.astype("datetime64[us]").astype("datetime64[D]")
+            unadj = self._unadjusted_close(asset, days)
+            if unadj is not None:
+                used_unadjusted = True
+            series.append((days, prices[:, 0], prices[:, 3], prices[:, 4], unadj))
+        days, returns = technical_features.causal_market_proxy(
+            series, weight_window=21, return_clip=0.2
+        )
+        provenance = dict(
+            source="causal_dollar_volume_proxy_v1",
+            market=market,
+            assets=len(market_assets),
+            sessions=int(len(days)),
+            valid_sessions=int(np.isfinite(returns).sum()),
+            weight_window=21,
+            return_clip=0.2,
+            used_unadjusted_prices=used_unadjusted,
+            days_sha256=hashlib.sha256(days.astype(np.int64).tobytes()).hexdigest(),
+            returns_sha256=hashlib.sha256(returns.astype(np.float64).tobytes()).hexdigest(),
+        )
+        provenance["proxy_sha256"] = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        self.market_factor_provenance[market] = provenance
+        return days, returns
+
     def _market_factor(self, market):
         """Días y rentabilidad intradía del factor de mercado declarado, o (None, None).
 
-        Es el archivo que usa la etiqueta, comprobado con la huella del manifiesto. Si no está
-        en este equipo, los rasgos del modelo de mercado quedan apagados para ese mercado.
+        Es el archivo que usa la etiqueta, comprobado con la huella del manifiesto. Según
+        `market_factor_policy`, si no está en este equipo:
+        - `declared_or_none`: devuelve `(None, None)` (comportamiento anterior);
+        - `declared_or_causal_proxy_v1`: construye el sustituto causal ponderado por volumen
+          en dólares sin ajustar rezagado 21d (`w_{t-1}`) con procedencia SHA-256;
+        - `strict_declared_only`: falla explícitamente.
         """
         if market not in self._market_factors:
             declared = (self.manifest.get("market_factors") or {}).get(market) or {}
             path, factor = declared.get("prices_path"), (None, None)
             if isinstance(path, str) and Path(path).is_file():
-                if declared.get("return_convention") != "close_over_open_minus_one" or sha256(
-                    Path(path)
-                ) != declared.get("prices_sha256"):
+                digest = sha256(Path(path))
+                if declared.get("return_convention") != "close_over_open_minus_one" or (
+                    digest != declared.get("prices_sha256")
+                ):
                     raise ValueError("El factor de mercado no es el que declara la vista")
                 table = read_bounded_table(Path(path), max_rows=200_000, max_bytes=MAX_TABLE_BYTES)
                 opened, close = table["open"].to_numpy(), table["close"].to_numpy()
@@ -981,6 +1096,16 @@ class CorpusDataset:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     returns = np.where((opened > 0) & (close > 0), close / opened - 1, np.nan)
                 factor = (days, returns)
+                self.market_factor_provenance[market] = dict(
+                    source="declared_file",
+                    market=market,
+                    prices_path=path,
+                    prices_sha256=digest,
+                )
+            elif self.market_factor_policy == "strict_declared_only":
+                raise ValueError(f"Falta el factor de mercado declarado para {market}")
+            elif self.market_factor_policy == "declared_or_causal_proxy_v1":
+                factor = self._causal_market_proxy(market)
             self._market_factors[market] = factor
         return self._market_factors[market]
 
@@ -1000,12 +1125,27 @@ class CorpusDataset:
                 prices = np.column_stack(
                     [table[c].to_numpy() for c in ("open", "high", "low", "close", "volume")]
                 )
-                days = (
-                    _times(table["available_at"]).astype("datetime64[us]").astype("datetime64[D]")
-                )
+                available = _times(table["available_at"])
+                days = available.astype("datetime64[us]").astype("datetime64[D]")
+                kwargs = dict(version=self.technical)
+                if (
+                    self.technical == technical_features.NAME_V3
+                    and self.unadjusted_root is not None
+                ):
+                    kwargs["unadjusted_close"] = self._unadjusted_close(asset, days)
                 rows = technical_features.technical_features(
-                    prices, days, *self._market_factor(asset["market"]), version=self.technical
+                    prices, days, *self._market_factor(asset["market"]), **kwargs
                 )
+                if self.adversarial_perturbation is not None:
+                    spec = ADVERSARIAL_PERTURBATIONS[self.adversarial_perturbation]
+                    if spec["target"] == "technical_features":
+                        rows = perturb_technical_features(
+                            rows,
+                            self.technical,
+                            spec,
+                            asset=f"{asset['market']}/{asset['symbol']}",
+                            moments=available,
+                        )
                 self._technical_rows[key] = rows
                 while len(self._technical_rows) > 128:
                     self._technical_rows.popitem(last=False)
@@ -1026,6 +1166,12 @@ class CorpusDataset:
         presence = _presence(table, vectors, self.manifest["representation"])
         availability, availability_valid = _availability(table, presence=presence)
         return table, (timestamps, ends, vectors, presence, availability, availability_valid)
+
+    @staticmethod
+    def _news_intensity_array(table):
+        """`log1p(news_count)` en float32 con forma `[filas, 1]` sin tocar los archivos."""
+        counts = table["news_count"].to_numpy().astype(np.float64, copy=False)
+        return np.log1p(np.maximum(counts, 0.0)).astype(np.float32)[:, None]
 
     def _asset_samples(self, works):
         """Decodificar juntos los grupos de un activo, o `None` si hay que leerlos de uno en uno.
@@ -1057,7 +1203,8 @@ class CorpusDataset:
             validate_cohort_rows(table, self.cohort)
             decoded = self._converted(table, first["asset"])
             if self.modality_ablation is not None:
-                _, decoded = self._ablated(table, decoded, first["asset"])
+                table, decoded = self._ablated(table, decoded, first["asset"])
+            intensity = self._news_intensity_array(table) if self.append_news_intensity else None
         except Exception:  # La lectura por grupo reproduce el mismo error.
             return None
         starts = dict(zip(groups, np.cumsum([0, *sizes[:-1]]).tolist(), strict=True))
@@ -1065,7 +1212,8 @@ class CorpusDataset:
         result = []
         for work in works:
             start, size = starts[work["group"]], sizes[work["group"]]
-            result.append((size, _row_range(decoded, start, start + size)))
+            part = None if intensity is None else intensity[start : start + size]
+            result.append((size, _row_range(decoded, start, start + size), part))
         return result
 
     def _group_plan(self, partition, epoch, seed, cursor):
@@ -1149,9 +1297,10 @@ class CorpusDataset:
         """Decodificar un grupo del plan por separado y formar sus bloques."""
         with pq.ParquetFile(work["path"], metadata=work["metadata"]) as file:
             table, *decoded = self._sample_group(work["asset"], file, work["group"])
-        return self._group_result(work, len(table), decoded)
+        intensity = self._news_intensity_array(table) if self.append_news_intensity else None
+        return self._group_result(work, len(table), decoded, news_intensity=intensity)
 
-    def _group_result(self, work, size, decoded):
+    def _group_result(self, work, size, decoded, *, news_intensity=None):
         """Bloques de un grupo con `size` filas decodificadas.
 
         Si un bloque no es válido, se devuelven los anteriores y el error, que el lector
@@ -1187,6 +1336,9 @@ class CorpusDataset:
                             availability_valid[block_rows] if availability is not None else None
                         ),
                         presence=presence[block_rows] if presence is not None else None,
+                        news_intensity=(
+                            news_intensity[block_rows] if news_intensity is not None else None
+                        ),
                         cursor={
                             "asset": asset_position,
                             "group": group_position,
@@ -1210,8 +1362,8 @@ class CorpusDataset:
         samples = self._asset_samples(works)
         results = []
         if samples is not None:
-            for work, (size, decoded) in zip(works, samples, strict=True):
-                results.append(self._group_result(work, size, decoded))
+            for work, (size, decoded, intensity) in zip(works, samples, strict=True):
+                results.append(self._group_result(work, size, decoded, news_intensity=intensity))
                 if results[-1][2] is not None:
                     break
             return results, None, asset
@@ -1329,6 +1481,9 @@ class CorpusDataset:
                     if dimensions is not None and dimensions != shape:
                         raise ValueError("Las dimensiones cambian entre activos")
                     dimensions = shape
+                    intensity = (
+                        self._news_intensity_array(table) if self.append_news_intensity else None
+                    )
                     selected = np.flatnonzero((moments >= start) & (moments < end))
                     for offset in range(0, len(selected), batch_size):
                         positions = selected[offset : offset + batch_size]
@@ -1345,6 +1500,9 @@ class CorpusDataset:
                             else None,
                             availability_valid=valid[positions] if valid is not None else None,
                             presence=presence[positions],
+                            news_intensity=(
+                                intensity[positions] if intensity is not None else None
+                            ),
                         )
                         batch = _new_batch(
                             vectors,
@@ -1353,6 +1511,7 @@ class CorpusDataset:
                             masked=True,
                             supervised=False,
                             channels=self.price_channels,
+                            news_intensity=self.append_news_intensity,
                         )
                         _fill_batch(batch, 0, block, 0, len(positions))
                         batch["source_positions"] = np.asarray(positions, dtype=np.int64)
@@ -1415,6 +1574,7 @@ class CorpusDataset:
                         min(batch_size, total - consumed),
                         masked=self.masked,
                         channels=self.price_channels,
+                        news_intensity=self.append_news_intensity,
                     )
                     if self.cohort:
                         batch["cohort_id"] = self.cohort
@@ -1443,9 +1603,12 @@ class CorpusDataset:
             yield batch
 
 
-def _new_batch(vectors, context, size, *, masked=False, supervised=True, channels=5):
+def _new_batch(
+    vectors, context, size, *, masked=False, supervised=True, channels=5, news_intensity=False
+):
     result = {
         **({"presence": np.empty((size, len(MODALITIES)), dtype=np.bool_)} if masked else {}),
+        **({"news_intensity": np.empty((size, 1), dtype=np.float32)} if news_intensity else {}),
         "inputs": {
             **{
                 name: np.empty((size, values.shape[1]), dtype=np.float32)
@@ -1491,6 +1654,8 @@ def _fill_batch(batch, filled, block, start, stop):
         batch["input_available_at"][destination] = available[source]
     if block.get("presence") is not None:
         batch["presence"][destination] = block["presence"][source]
+    if block.get("news_intensity") is not None and "news_intensity" in batch:
+        batch["news_intensity"][destination] = block["news_intensity"][source]
     batch["sample_ids"].extend(f"{block['key']}/{moment}" for moment in at)
     batch["market"].extend([block["key"].split("/", 1)[0]] * (stop - start))
 
