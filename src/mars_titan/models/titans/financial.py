@@ -76,6 +76,7 @@ from .cross_asset_attention import (
 )
 from .differential_attention import DIFFERENTIAL_ATTENTION
 from .differential_attention import identity as differential_identity
+from .factor_memory import FactorMemoryConfig, LowRankFactorMemory, parse_factor_memory
 from .financial_inputs import (
     FINAL_TEST_US,
     FLOW_ID,
@@ -305,6 +306,9 @@ class FinancialConfig:
     # multiplica por exp de un escalar aprendido, que absorbe la escala cuando otra parte de
     # la pérdida no depende de ella.
     median_gain: str | None = None
+    # Memoria rápida factorizada con blanqueo espectral de sesión (LFM-SW, Idea 4). Sin
+    # declararla, la identidad y el cálculo no cambian.
+    factor_memory: FactorMemoryConfig | None = None
 
     def __post_init__(self):
         if self.memory_inner_gradient not in INNER_GRADIENTS:
@@ -351,6 +355,7 @@ class FinancialConfig:
         self._check_median_gain()
         self._check_memory_projections()
         self._check_runtime_limits()
+        self._check_factor_memory()
 
     def _check_input_contract(self):
         """Entrada, codificador, cabeza y disposición de atención."""
@@ -782,6 +787,17 @@ class FinancialConfig:
         ):
             raise ValueError("Esta pieza admite únicamente banco desactivado y K=1")
 
+    def _check_factor_memory(self):
+        """Memoria rápida factorizada con blanqueo espectral de sesión (LFM-SW)."""
+        object.__setattr__(self, "factor_memory", parse_factor_memory(self.factor_memory))
+        if self.factor_memory is not None:
+            if self.factor_memory.factors >= self.hidden_size:
+                raise ValueError("factor_memory.factors debe ser menor que hidden_size")
+            if self.auxiliary_horizons is not None:
+                raise ValueError(
+                    "Las cabezas auxiliares con memoria factorial necesitan otro contraste"
+                )
+
     def _check_axial_time_region(self):
         """C2 sobre mac_online, sin el operador regional, C1, C6, PT6 ni la red holográfica."""
         object.__setattr__(
@@ -1020,6 +1036,8 @@ class FinancialConfig:
             result.update(
                 reference_encoder=dict(kind=self.reference_encoder, contract=REFERENCE_CONTRACT)
             )
+        if self.factor_memory is not None:
+            result.update(factor_memory=self.factor_memory.identity())
         return result
 
 
@@ -1053,6 +1071,8 @@ class PreparedDecisions:
     outputs: torch.Tensor | None = None
     # Solo con el control de sorpresa de #791: [flujos] pérdida asociativa sin grafo.
     surprise: torch.Tensor | None = None
+    # Solo con LFM-SW: base factorial actualizada por mercado tras la sesión.
+    next_factor_memory: object = None
 
 
 @dataclass(frozen=True)
@@ -1385,6 +1405,14 @@ class FinancialPredictor(nn.Module):
             if config.auxiliary_horizons is not None
             else None
         )
+        # LFM-SW deriva su semilla de la del predictor y arranca con proyección de salida nula.
+        self.factor_memory = (
+            LowRankFactorMemory(
+                config.hidden_size, config.factor_memory, seed=config.seed, dtype=dtype
+            )
+            if config.factor_memory is not None
+            else None
+        )
         self.to(device=device, dtype=dtype)
         self._seal_parameters()
         self.register_load_state_dict_post_hook(self._after_load)
@@ -1398,6 +1426,7 @@ class FinancialPredictor(nn.Module):
             or self.cross_asset_attention is not None
             or self.asset_groups is not None
             or self.fractal_shared_operator is not None
+            or self.factor_memory is not None
             or (objective is not None and objective.session_level)
             or (self.technical_branch is not None and self.technical_branch.session_level)
         )
@@ -2006,6 +2035,32 @@ class FinancialPredictor(nn.Module):
         if self.session_context is None:
             raise ValueError("El predictor no declara contexto de sesión")
 
+    def initial_factor_memory(self, *, differentiable=False):
+        """Estado factorial inicial por mercado de LFM-SW al empezar un recorrido."""
+        self._require_factor_memory()
+        return self.factor_memory.initial_state(self._parameter_id, differentiable=differentiable)
+
+    def detach_factor_memory(self, factor_memory, parameter_id=None):
+        """Cortar el grafo de la base factorial en una barrera de truncamiento."""
+        self._require_factor_memory()
+        return self.factor_memory.detach_state(factor_memory, parameter_id or self._parameter_id)
+
+    def export_factor_memory(self, factor_memory):
+        """Exportar copias CPU sin grafo del estado factorial para puntos de control."""
+        self._require_factor_memory()
+        return self.factor_memory.export_state(factor_memory, self._parameter_id)
+
+    def restore_factor_memory(self, payload):
+        """Restaurar el estado factorial validado en el dispositivo del predictor."""
+        self._require_factor_memory()
+        return self.factor_memory.restore_state(
+            payload, self._parameter_id, device=self.head.weight.device
+        )
+
+    def _require_factor_memory(self):
+        if self.factor_memory is None:
+            raise ValueError("El predictor no declara memoria factorial")
+
     def _program_fusion(self, price, batch, context, selection):
         """Consultar el prefijo confirmado y preparar una sola escritura del token final."""
         execution = None
@@ -2171,6 +2226,7 @@ class FinancialPredictor(nn.Module):
         context_selection=None,
         session_complete=False,
         reliability=None,
+        factor_memory=None,
     ):
         """Predecir un bloque desde el estado de sus flujos y proponer el estado siguiente.
 
@@ -2191,6 +2247,7 @@ class FinancialPredictor(nn.Module):
                 context_selection=context_selection,
                 session_complete=session_complete,
                 reliability=reliability,
+                factor_memory=factor_memory,
             )
 
     def _prepare(
@@ -2205,6 +2262,7 @@ class FinancialPredictor(nn.Module):
         context_selection=None,
         session_complete=False,
         reliability=None,
+        factor_memory=None,
     ):
         check_differentiable(differentiable)
         if torch.is_inference_mode_enabled():
@@ -2290,6 +2348,12 @@ class FinancialPredictor(nn.Module):
             raise ValueError("PT4 recibe su contexto de sesión y el núcleo no admite ninguno")
         if context is not None:
             self.session_context.validate(context, self._parameter_id)
+        if (self.factor_memory is None) != (factor_memory is None):
+            raise ValueError(
+                "LFM-SW exige su estado de memoria factorial y el núcleo sin ella no admite ninguno"
+            )
+        if factor_memory is not None:
+            self.factor_memory.validate_state(factor_memory, self._parameter_id)
         if context_selection is not None:
             if context is None:
                 raise ValueError("La selección de contexto necesita un padre con PT4")
@@ -2407,6 +2471,16 @@ class FinancialPredictor(nn.Module):
             if mixer is not None and mixer.config.position == "after_technical":
                 # La mezcla lee la representación con su residuo técnico, la que ve la cabeza.
                 encoded = mixer(encoded, markets, batch.prediction_at)
+            next_factor_memory = None
+            if self.factor_memory is not None:
+                encoded, next_factor_memory = self.factor_memory.step(
+                    encoded,
+                    batch.flow_ids,
+                    markets,
+                    batch.prediction_at,
+                    factor_memory,
+                    differentiable=differentiable,
+                )
             if self.local_control is not None:
                 local_result = self.local_control(
                     self.mac,
@@ -2453,6 +2527,7 @@ class FinancialPredictor(nn.Module):
             next_context,
             outputs,
             surprise=None if sink is None else sink[0],
+            next_factor_memory=next_factor_memory,
             **({"regional_trace": regional_trace} if regional_trace is not None else {}),
         )
 

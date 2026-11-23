@@ -103,6 +103,7 @@ class FinancialDustAdapter:
             "memory_huber",
             "memory_time_scales",
             "differential_attention",
+            "factor_memory",
         )
         if (
             config.variant != "transformer_direct"
@@ -130,6 +131,7 @@ class FinancialDustAdapter:
                     "asset_groups",
                     "output_objective",
                     "auxiliary_heads",
+                    "factor_memory",
                 )
             )
             or type(predictor.price_encoder) is not CompactPriceTransformer

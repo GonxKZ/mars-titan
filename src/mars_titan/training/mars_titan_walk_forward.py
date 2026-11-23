@@ -223,6 +223,10 @@ def _parent(folder, view, seed, control=None):
         changes.get("mature_reliability", predictor.get("mature_reliability")) is None,
         "El consumidor congelado aún no recibe la fiabilidad madura",
     )
+    _require(
+        changes.get("factor_memory", predictor.get("factor_memory")) is None,
+        "El consumidor congelado aún no gestiona la memoria factorial",
+    )
     _verify(folder, report)
     return report, digest
 
@@ -263,6 +267,10 @@ def _frozen_parent(
     _require(
         options.get("mature_reliability") is None,
         "El consumidor congelado aún no recibe la fiabilidad madura",
+    )
+    _require(
+        options.get("factor_memory") is None,
+        "El consumidor congelado aún no gestiona la memoria factorial",
     )
     _require(
         allow_context or options.get("session_context") is None,

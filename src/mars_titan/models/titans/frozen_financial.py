@@ -94,6 +94,8 @@ def declared_sources(config):
         sources.append("mars_titan.models.titans.technical_branch")
     if getattr(config, "cross_asset_attention", None) is not None:
         sources.append("mars_titan.models.titans.cross_asset_attention")
+    if getattr(config, "factor_memory", None) is not None:
+        sources.append("mars_titan.models.titans.factor_memory")
     if getattr(config, "learning_scale", None) is not None:
         sources.append("mars_titan.models.learning_scale")
     if getattr(config, "reference_encoder", None) == "dlinear":
@@ -439,6 +441,9 @@ class FrozenFinancialConsumer:
         # Ni recibe la señal de fiabilidad madura de #791, que sus puertas necesitan.
         if predictor.reliability_gates is not None:
             raise ValueError("El consumidor congelado aún no recibe la fiabilidad madura")
+        # Ni gestiona el estado por mercado de la memoria rápida factorizada LFM-SW.
+        if predictor.factor_memory is not None:
+            raise ValueError("El consumidor congelado aún no gestiona la memoria factorial")
         if readout is not None and (
             readout.config.hidden_size != predictor.config.hidden_size
             or readout.step_logit.device != predictor.head.weight.device

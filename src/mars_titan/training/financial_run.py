@@ -129,6 +129,8 @@ _PREDICTOR_MODULES = dict(
 
 # Marca de una predicción del tramo cuyo grafo se recalcula al actualizar.
 _REPLAY = object()
+# Marca de estado factorial inicial todavía no capturado al principio del tramo.
+_UNSET = object()
 # Contadores de F5. Solo aparecen si el predictor declara las cabezas auxiliares.
 _AUXILIARY_COUNTERS = (
     "auxiliary_labels",
@@ -648,6 +650,9 @@ class _Pass:
     horizons: object = None
     # Con #791, la señal de fiabilidad madura del recorrido.
     reliability: object = None
+    # Con LFM-SW, la base factorial por mercado y su fotografía al inicio del tramo.
+    factor_memory: object = None
+    factor_start: object = _UNSET
 
 
 class ChronologicalInference:
@@ -670,6 +675,7 @@ class ChronologicalInference:
         self.uses_context = predictor.session_context is not None
         if self.uses_context and recipe.accumulation_rows is not None:
             raise ValueError("PT4 no se combina con la acumulación por bloques")
+        self.uses_factor_memory = predictor.factor_memory is not None
         self.quantiles = predictor.config.head == QUANTILE_HEAD
         if self.quantiles != (recipe.loss in QUANTILE_OBJECTIVES):
             raise ValueError(
@@ -773,6 +779,12 @@ class ChronologicalInference:
         if self.uses_context and run.context is None:
             run.context = predictor.initial_context(differentiable=graph)
         context = dict(context=run.context) if self.uses_context else {}
+        if self.uses_factor_memory:
+            if accumulate and run.factor_start is _UNSET:
+                run.factor_start = run.factor_memory
+            if run.factor_memory is None:
+                run.factor_memory = predictor.initial_factor_memory(differentiable=graph)
+        factor = dict(factor_memory=run.factor_memory) if self.uses_factor_memory else {}
         signal, surprises = self._signal(run), []
         # Las comprobaciones de finitud de todos los bloques del evento se resuelven juntas
         # al final, antes de volver al recorrido, que es el único que aplica pasos, guarda
@@ -815,10 +827,17 @@ class ChronologicalInference:
                         session_complete=complete,
                         **options,
                         **context,
+                        **factor,
                     )
                 if self.uses_context:
                     # Los bloques siguientes del evento leen el mismo contexto confirmado.
                     context = dict(context=prepared.next_context)
+                if self.uses_factor_memory:
+                    next_factor = prepared.next_factor_memory
+                    run.factor_memory = (
+                        predictor.detach_factor_memory(next_factor) if accumulate else next_factor
+                    )
+                    factor = dict(factor_memory=run.factor_memory)
                 result = prepared.local_control
                 if result is not None:
                     # Con acumulación el término emitido solo cuenta: su grafo retendría el lote.
@@ -1020,6 +1039,8 @@ class ChronologicalInference:
         run.context = None
         run.horizons = None
         run.reliability = None
+        run.factor_memory = None
+        run.factor_start = _UNSET
         run.pending.clear()
         run.graphs.clear()
         run.levels.clear()
@@ -1471,6 +1492,13 @@ class ChronologicalTrainer(ChronologicalInference):
             with deferred_checks():
                 members, graphs, batch_outputs, penalties = set(group), {}, [], []
                 loss_to_record = None
+                factor_state = None
+                if self.uses_factor_memory:
+                    factor_state = (
+                        predictor.initial_factor_memory(differentiable=True)
+                        if run.factor_start in (None, _UNSET)
+                        else predictor.detach_factor_memory(run.factor_start)
+                    )
                 for batch, plan, whole in run.segment:
                     rows = [i for i, flow in enumerate(batch.flow_ids) if flow in members]
                     if not rows:
@@ -1490,10 +1518,18 @@ class ChronologicalTrainer(ChronologicalInference):
                             len(batch.flow_ids), differentiable=True
                         ).memory
                         state = replace(state, mac=replace(state.mac, memory=memory))
+                    factor = dict(factor_memory=factor_state) if self.uses_factor_memory else {}
                     with torch.enable_grad():
                         prepared = predictor.prepare(
-                            batch, state, differentiable=True, session_complete=complete, **plan
+                            batch,
+                            state,
+                            differentiable=True,
+                            session_complete=complete,
+                            **plan,
+                            **factor,
                         )
+                    if self.uses_factor_memory:
+                        factor_state = prepared.next_factor_memory
                     states.put(prepared.next_state)
                     if prepared.local_control is not None:
                         penalties.append(prepared.local_control.penalty)
@@ -1715,6 +1751,10 @@ class ChronologicalTrainer(ChronologicalInference):
             run.flows.detach(parameter_id)
             if run.context is not None:
                 run.context = self.predictor.detach_context(run.context, parameter_id)
+            if run.factor_memory is not None:
+                run.factor_memory = self.predictor.detach_factor_memory(
+                    run.factor_memory, parameter_id
+                )
         run.penalties.clear()
         run.graphs.clear()
         run.predictions.clear()
@@ -1722,6 +1762,7 @@ class ChronologicalTrainer(ChronologicalInference):
         run.used.clear()
         run.segment.clear()
         run.starts.clear()
+        run.factor_start = _UNSET
         run.instants = 0
         run.counters["segments"] += 1
 
@@ -1793,7 +1834,13 @@ class ChronologicalTrainer(ChronologicalInference):
         raise ValueError("El recorrido de ajuste terminó sin su cierre declarado")
 
     def _export(self, run):
-        if run.graphs or run.segment or run.starts or run.penalties:
+        if (
+            run.graphs
+            or run.segment
+            or run.starts
+            or run.penalties
+            or run.factor_start is not _UNSET
+        ):
             raise ValueError("Solo se confirma un recorrido en la barrera posterior a un paso")
         predictor, size = self.predictor, self.predictor.config.max_batch
         flows = sorted(run.flows)
@@ -1826,6 +1873,15 @@ class ChronologicalTrainer(ChronologicalInference):
                 if self.reliability is not None
                 else {}
             ),
+            **(
+                dict(
+                    factor_memory=None
+                    if run.factor_memory is None
+                    else predictor.export_factor_memory(run.factor_memory)
+                )
+                if self.uses_factor_memory
+                else {}
+            ),
         )
 
     def _restore(self, payload):
@@ -1835,6 +1891,8 @@ class ChronologicalTrainer(ChronologicalInference):
             raise ValueError("El recorrido guardado no corresponde a las cabezas auxiliares")
         if (self.reliability is not None) != ("reliability" in payload):
             raise ValueError("El recorrido guardado no corresponde a la señal de fiabilidad")
+        if self.uses_factor_memory != ("factor_memory" in payload):
+            raise ValueError("El recorrido guardado no corresponde a la memoria factorial")
         run = _Pass()
         for item in payload["fast"]:
             run.flows.put(self.predictor.restore_state(item, device=self.device))
@@ -1856,6 +1914,8 @@ class ChronologicalTrainer(ChronologicalInference):
             run.horizons = HorizonLabels.restore(self.horizons, payload["horizons"])
         if self.reliability is not None and payload["reliability"] is not None:
             run.reliability = ReliabilitySignal.restore(self.reliability, payload["reliability"])
+        if self.uses_factor_memory and payload["factor_memory"] is not None:
+            run.factor_memory = self.predictor.restore_factor_memory(payload["factor_memory"])
         return run
 
     def _emission(self):

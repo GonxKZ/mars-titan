@@ -81,6 +81,8 @@ PREDICTOR_CHANGES = (
     "reference_encoder",
     # Rama de los rasgos técnicos del bloque del gráfico: columns, bins, embedding y hidden.
     "technical_branch",
+    # Memoria rápida factorizada con blanqueo espectral de sesión (LFM-SW, Idea 4).
+    "factor_memory",
 )
 # Cambios que se declaran con un nombre en lugar de un objeto.
 NAMED_CHANGES = (
