@@ -65,6 +65,7 @@ PREDICTOR_CHANGES = (
     "session_ic_objective",
     "cross_asset_attention",
     "asset_groups",
+    "session_resonator",
     # El control de fuga de H4 lee el sector actual de las fichas, con {"source": carpeta}.
     "sector_map",
     "laplace_scale_head",
@@ -118,7 +119,8 @@ def checked_predictor_changes(changes):
             "mature_reliability, memory_huber y memory_time_scales como objetos no vacíos, y "
             "presence_modulation, attention_layout, temporal_encoder, session_rank_inputs, "
             "differential_attention y reference_encoder como nombres no vacíos. También "
-            "admiten learning_scale, removed_modalities y technical_branch como objetos no vacíos"
+            "admiten learning_scale, removed_modalities, technical_branch y session_resonator "
+            "como objetos no vacíos"
         )
     return changes
 

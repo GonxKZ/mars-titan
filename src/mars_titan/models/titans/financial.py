@@ -143,6 +143,11 @@ from .session_context import SECTOR_MEAN, SESSION_CONTEXTS, SessionContext
 from .session_ic_objective import SessionICObjective
 from .session_ranks import SESSION_RANK_INPUTS, rank_session_inputs
 from .session_ranks import identity as session_rank_identity
+from .session_resonator import (
+    SessionResonator,
+    SessionResonatorConfig,
+    parse_session_resonator,
+)
 from .state import (
     MACState,
     check_differentiable,
@@ -261,6 +266,9 @@ class FinancialConfig:
     # de fuga lee el sector actual de sector_map. Sin declararla, la identidad y el cálculo
     # no cambian.
     asset_groups: AssetGroupsConfig | None = None
+    # CSRF (WP13-2): resonador holográfico de descomposición latente transversal tras la rama
+    # técnica. Sin declararlo, la identidad y el cálculo no cambian.
+    session_resonator: SessionResonatorConfig | None = None
     # F1 de #749: escala de Laplace, otro objetivo de salida excluyente con el de IC.
     laplace_scale_head: LaplaceScaleHead | None = None
     # F5 de #749: cabezas auxiliares de horizontes largos. Sin declararlas nada cambia.
@@ -698,6 +706,15 @@ class FinancialConfig:
         # H4 y C3 también mezclan las filas de la sesión, cada uno con su propia agrupación.
         if self.asset_groups is not None and self.fractal_shared_operator is not None:
             raise ValueError("H4 y C3 mezclan la sesión de dos formas y no se combinan")
+        object.__setattr__(
+            self, "session_resonator", parse_session_resonator(self.session_resonator)
+        )
+        if self.session_resonator is not None and (
+            self.cross_asset_attention is not None
+            or self.asset_groups is not None
+            or self.fractal_shared_operator is not None
+        ):
+            raise ValueError("CSRF es una alternativa a C3, C5 y H4 y no se combina con ellos")
 
     def _check_auxiliary_horizons(self):
         """Cabezas auxiliares y operaciones que impiden recalcular su token."""
@@ -734,6 +751,7 @@ class FinancialConfig:
                 or self.cross_asset_attention is not None
                 or self.asset_groups is not None
                 or self.fractal_shared_operator is not None
+                or self.session_resonator is not None
             ):
                 raise ValueError(
                     "Las cabezas auxiliares con operaciones por sesión necesitan otro contraste"
@@ -967,6 +985,8 @@ class FinancialConfig:
             if self.asset_groups.mode == CURRENT_SECTOR:
                 groups.update(sectors=self.sector_map.identity())
             result.update(asset_groups=groups)
+        if self.session_resonator is not None:
+            result.update(session_resonator=self.session_resonator.identity())
         if self.auxiliary_horizons is not None:
             result.update(auxiliary_horizons=self.auxiliary_horizons.identity())
         if self.mature_reliability is not None:
@@ -1371,6 +1391,14 @@ class FinancialPredictor(nn.Module):
             if config.technical_branch is not None
             else None
         )
+        # CSRF usa su propio generador derivado de la semilla y arranca con ganancia nula.
+        self.session_resonator = (
+            SessionResonator(
+                config.hidden_size, config.session_resonator, seed=config.seed, dtype=dtype
+            )
+            if config.session_resonator is not None
+            else None
+        )
         # #791 empieza con pesos nulos y no consume ningún generador.
         self.reliability_gates = (
             ReliabilityGates(config.mature_reliability, dtype=dtype)
@@ -1398,6 +1426,7 @@ class FinancialPredictor(nn.Module):
             or self.cross_asset_attention is not None
             or self.asset_groups is not None
             or self.fractal_shared_operator is not None
+            or self.session_resonator is not None
             or (objective is not None and objective.session_level)
             or (self.technical_branch is not None and self.technical_branch.session_level)
         )
@@ -2407,6 +2436,9 @@ class FinancialPredictor(nn.Module):
             if mixer is not None and mixer.config.position == "after_technical":
                 # La mezcla lee la representación con su residuo técnico, la que ve la cabeza.
                 encoded = mixer(encoded, markets, batch.prediction_at)
+            if self.session_resonator is not None:
+                # CSRF descompone la representación completa en la sesión tras la rama técnica.
+                encoded = self.session_resonator(encoded, markets, batch.prediction_at)
             if self.local_control is not None:
                 local_result = self.local_control(
                     self.mac,

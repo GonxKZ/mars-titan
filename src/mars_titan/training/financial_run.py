@@ -124,6 +124,7 @@ _PREDICTOR_MODULES = dict(
     axial_time_region="mars_titan.models.titans.axial_time_region",
     fractal_shared_operator="mars_titan.models.titans.fractal_shared_operator",
     asset_groups="mars_titan.models.titans.asset_groups",
+    session_resonator="mars_titan.models.titans.session_resonator",
 )
 
 
@@ -1307,7 +1308,7 @@ class ChronologicalTrainer(ChronologicalInference):
         if host_finite.enabled():
             own[host_finite.__name__] = sha256(Path(host_finite.__file__))
         for option, name in _PREDICTOR_MODULES.items():
-            if getattr(self.predictor.config, option) is not None:
+            if getattr(self.predictor.config, option, None) is not None:
                 own[name] = sha256(Path(importlib.import_module(name).__file__))
         # H1 de #783 también, con el catálogo macro del que salen sus familias.
         if self.predictor.config.holographic_network is not None:
