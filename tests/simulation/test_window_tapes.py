@@ -211,9 +211,10 @@ def test_universe_rule_ranks_each_segment_with_its_own_earlier_data():
     assert within == ["A", "F"]
     with pytest.raises(ValueError, match="Ningún activo"):
         window_tapes.select_universe(rows, {"E", "G"}, 3, evaluation=True)
-    for bad in (0, 4097, 1.0):
+    for bad in (0, 8193, 1.0):
         with pytest.raises(ValueError, match="universo admite"):
             window_tapes.select_universe(rows, covered, bad, evaluation=False)
+    assert window_tapes.select_universe(rows, covered, 4213, evaluation=False) == ["A", "B", "C"]
     good = POLICIES["universe"]
     assert window_tapes.universe_rule(good) == (3, 20)
     for changes in (

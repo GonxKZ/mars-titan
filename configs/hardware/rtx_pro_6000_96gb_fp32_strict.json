@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0.0",
+  "profile_id": "rtx_pro_6000_96gb_fp32_strict",
+  "hardware_flag": "rtx_pro_6000",
+  "target": "sm_120",
+  "compute_capability": [12, 0],
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell (Colab G4)",
+  "die": "GB202",
+  "memory_topology": "discrete_gddr7",
+  "vram_gb": 96.0,
+  "usable_vram_gb": 84.0,
+  "sms": 188,
+  "cuda_cores": 24064,
+  "l2_cache_mb": 128,
+  "smem_kb_per_sm": 128,
+  "max_dynamic_smem_bytes_per_cta": 98304,
+  "bandwidth_gbs": 1597.0,
+  "fp32_strict_tflops": 120.0,
+  "fp32_ridge_flop_per_byte": 75.1,
+  "precision": {
+    "mode": "fp32_strict",
+    "torch_dtype": "float32",
+    "autocast": false,
+    "allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "sdp_backend": "math",
+    "zero_quality_loss": true
+  },
+  "allocator": {
+    "pytorch_cuda_alloc_conf": "expandable_segments:True,max_split_size_mb:256",
+    "expandable_segments_allowed": true,
+    "expandable_segments_forbidden": false,
+    "max_split_size_mb": 256
+  },
+  "concurrency": {
+    "use_cuda_mps": true,
+    "mps_workers_default": 5,
+    "mps_workers_min": 5,
+    "mps_workers_max": 8,
+    "omp_num_threads": 4,
+    "mkl_num_threads": 4,
+    "torch_cuda_arch_list": "12.0"
+  },
+  "universe_and_seals": {
+    "max_assets": 0,
+    "max_asset_table": 32768,
+    "pre_2024_epoch_day_limit": 19723,
+    "strict_fm8_market_isolation": true,
+    "markets": ["US", "CN"],
+    "modalities_active": 5
+  },
+  "colab_g4_relay": {
+    "ccu_budget": 2000.0,
+    "ccu_per_hour_nominal": 13.08,
+    "relay_hours": 22.5,
+    "grace_shutdown_seconds": 300,
+    "sync_interval_minutes": 5.0,
+    "ephemeral_ssd_gb": 236.0,
+    "min_free_ssd_gib": 40.0,
+    "local_work_root": "/content/work",
+    "drive_root": "/content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000",
+    "optuna_storage": "JournalStorage",
+    "auto_unassign_requires_verified_sync": true
+  },
+  "env_defaults": {
+    "NVIDIA_TF32_OVERRIDE": "0",
+    "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "0",
+    "MARS_TITAN_PRECISION": "fp32_strict",
+    "MARS_TITAN_AUTOCAST": "0",
+    "MARS_TITAN_ALLOW_TF32": "0",
+    "MARS_TITAN_PRE_2024_DAY_LIMIT": "19723",
+    "CUDA_MODULE_LOADING": "LAZY",
+    "PYTHONHASHSEED": "42",
+    "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+    "TORCH_CUDA_ARCH_LIST": "12.0",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:256",
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4"
+  }
+}

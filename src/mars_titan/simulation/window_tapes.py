@@ -201,10 +201,10 @@ def universe_rule(value):
         and set(value) == {"rule", "max_assets", "ranking_sessions"}
         and value["rule"] == UNIVERSE_RULE
         and type(value["max_assets"]) is int
-        and 1 <= value["max_assets"] <= 4096
+        and 1 <= value["max_assets"] <= 8192
         and type(value["ranking_sessions"]) is int
         and 20 <= value["ranking_sessions"] <= 756,
-        f"El universo declara {UNIVERSE_RULE}, de 1 a 4096 activos y de 20 a 756 sesiones",
+        f"El universo declara {UNIVERSE_RULE}, de 1 a 8192 activos y de 20 a 756 sesiones",
     )
     return value["max_assets"], value["ranking_sessions"]
 
@@ -213,10 +213,10 @@ def layout_bound(universe, train_windows):
     """Máximo del diseño de una política: universos disjuntos en todos sus tramos.
 
     El diseño une los universos de las ventanas de ajuste, la validación y la evaluación,
-    así que nunca supera `max_assets` por ese número de tramos ni el límite de 4096 activos.
+    así que nunca supera `max_assets` por ese número de tramos ni el límite de 8192 activos.
     """
     max_assets, _ = universe_rule(universe)
-    return min(4096, max_assets * (train_rule(train_windows)[2] + 2))
+    return min(8192, max_assets * (train_rule(train_windows)[2] + 2))
 
 
 def covered(values):
@@ -245,7 +245,7 @@ def select_universe(census, covered, max_assets, *, evaluation, within=None):
     elección al diseño de un ancla. Un activo sin efectivo previo positivo no es candidato.
     El empate se resuelve por la clave del activo y el resultado se ordena.
     """
-    _require(type(max_assets) is int and 1 <= max_assets <= 4096, "El universo admite de 1 a 4096")
+    _require(type(max_assets) is int and 1 <= max_assets <= 8192, "El universo admite de 1 a 8192")
     ranked = sorted(
         (
             asset

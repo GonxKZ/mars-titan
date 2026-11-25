@@ -1,0 +1,1461 @@
+"""Official 5th TFM Family (`F5_mars_titan_apex_agentic`): Unified 5-Pillar Apex Agentic Model.
+
+Brand-new disjoint module (`mars_titan_f5_apex_agentic.py`) composing our verified zero-sync,
+strict-FP32, `O(N)`-scalable (`N=6,000+`) pillars with ZERO code duplication and ZERO
+double-routing collapse:
+
+  Pillar 1 — 3 Causal TITANS Memories + `StudentTSpectralSurpriseGate`:
+    Fast/Medium/Slow delta-erasure + causal consolidation + peer cold-start + unitary FHRR-PI
+    (`MarsTitanThreeMemoryV3` `M7` core), gated by causal Student-t IRLS surprise weights that
+    suppress 20-sigma outliers on `quality_weights`/`target_hint` while keeping `matured_error`
+    strictly unscaled so crisis shock detectors are never blinded.
+
+  Pillar 2 — Holographic Algebra + Sparse `SigmoidLossFreeFactorMoE` + Weight-Tied `K=2..3`
+    Birkhoff `mHC` Loops + Google 3-way `Q/K/V` `DeepCrossAttention` + Polar-Orthogonalized
+    `DiffInducedFactorCrossAttention` (`OrthogonalFactorBasisAdapter`) + `SO(2)` Unitary
+    `CrossSectionalPhaseDemodulator`. (`DCA + mHC` stays STRICTLY on backbone depth/loop states!)
+
+  Pillar 3 — Agentic Tool-Using Core (`CompactQuantToolAdapter` + Wave-6B
+    `MarketAnalysisToolSuite` `T1..T6` + Online `GRPO-LOTO` Advantage Prior + Bayesian
+    `PrecisionWeightedToolConsensus`): ZERO double-routing collapse because tool outputs are
+    fused strictly via Bayesian precision consensus after backbone loops complete.
+
+  Pillar 4 — Genuine Causal Test-Time Computing (`TTC`, 0 Lookahead):
+    `EpistemicLoopSimplex` across `K` loops + causal `< t` online 3-memory test-time adaptation
+    (`step_matured(..., keep_grad=False)` in `eval()`) + `CausalBestOfSTTCVerifier` generating
+    `S=5` structured causal candidates verified by Wave-6B `PreTradeCounterfactualStressTool`
+    (`T6`, 5 instantaneous shocks) & factor neutrality before emitting calibrated `alpha`,
+    `epistemic_logvar`, and `epistemic_error`.
+
+  Pillar 5 — Extreme 5-Modality Fusion (`MM3_full_cm_align_drop`) + `WhitenedOrthoAlphaHead`
+    (QR-Orthogonal `TabM K=16..32` + $O(N R D)$ whitened landmarks) + `TailMonotonicRankLoss`
+    + `CautiousOrthoGradOptimizerWrapper.from_mup` compatibility.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from mars_titan.models.mmarrs.carbon_verified_winners import (
+    CautiousOrthoGradOptimizerWrapper,
+    SigmoidLossFreeFactorMoE,
+    WhitenedOrthoAlphaHead,
+)
+from mars_titan.models.mmarrs.granular_heads import (
+    DEFAULT_HORIZONS,
+    DEFAULT_QUANTILES,
+    MMARRSMultiTaskLoss,
+)
+from mars_titan.models.mmarrs.holonic_multiscale_holographic_sota import (
+    HolonicMultiScaleConfig,
+    MultiScaleHolonicPhaseTower,
+)
+from mars_titan.models.mmarrs.mars_titan_3mem_sota import (
+    MarsTitan3MemConfig,
+    MarsTitanThreeMemoryV3,
+)
+from mars_titan.models.mmarrs.massive_tool_arsenal_32_sota import (
+    MassiveArsenal32Config,
+    MassiveQuantToolArsenal32,
+)
+from mars_titan.models.mmarrs.multimodal_frontier_sota import (
+    attach_multimodal_frontier_to_model,
+)
+from mars_titan.models.mmarrs.wave6_frontier_innovations_sota import (
+    CrossSectionalPhaseDemodulator,
+    EpistemicLoopSimplex,
+    OrthogonalFactorBasisAdapter,
+    PrecisionWeightedToolConsensus,
+    TailMonotonicRankLoss,
+    attach_student_t_surprise_gate,
+)
+from mars_titan.models.mmarrs.wave6_rl_innovations_sota import (
+    MarketAnalysisToolSuite,
+    PreTradeCounterfactualStressTool,
+)
+
+__all__ = [
+    "F5_VARIANTS",
+    "AgenticToolConsensusBlock",
+    "CausalBestOfSTTCVerifier",
+    "MarsTitanF5ApexAgentic",
+    "MarsTitanF5Config",
+    "build_f5_mup_optimizer",
+    "build_mars_titan_f5_apex_agentic",
+    "compute_f5_composite_loss",
+]
+
+VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+
+
+def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+@contextlib.contextmanager
+def _autocast_disabled(device: torch.device):
+    if device.type in ("cuda", "cpu"):
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            yield
+    else:
+        yield
+
+
+def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor:
+    y = torch.where(torch.isfinite(x), x, torch.full_like(x, fill))
+    if clip is not None:
+        y = y.clamp(-clip, clip)
+    return y
+
+
+# ---------------------------------------------------------------------------
+# Internal Pillar Bridges (Zero-Sync, Zero Code Duplication)
+# ---------------------------------------------------------------------------
+
+
+class _F5MoETrunkWrapper(nn.Module):
+    """Bridges single-arg `trunk_ffn(u)` in 3MEM loops to `SigmoidLossFreeFactorMoE`."""
+
+    def __init__(self, moe: SigmoidLossFreeFactorMoE) -> None:
+        super().__init__()
+        self.moe = moe
+        self._ctx_box: list[tuple[Tensor, Tensor | None, Tensor | None]] = []
+        self._z_losses: list[Tensor] = []
+        self._load_ratios: list[Tensor] = []
+
+    def set_step_context(
+        self,
+        context: Tensor,
+        exposures: Tensor | None,
+        rmt_loadings: Tensor | None,
+    ) -> None:
+        self._ctx_box.clear()
+        self._ctx_box.append((context, exposures, rmt_loadings))
+        self._z_losses.clear()
+        self._load_ratios.clear()
+
+    def pop_diagnostics(self) -> tuple[list[Tensor], list[Tensor]]:
+        zl = list(self._z_losses)
+        lr = list(self._load_ratios)
+        self._ctx_box.clear()
+        self._z_losses.clear()
+        self._load_ratios.clear()
+        return zl, lr
+
+    def forward(self, u: Tensor) -> Tensor:
+        n_assets = int(u.shape[0])
+        if self._ctx_box:
+            ctx, exp, rmt = self._ctx_box[-1]
+        else:
+            ctx = torch.zeros((n_assets, self.moe.context_dim), device=u.device, dtype=u.dtype)
+            exp, rmt = None, None
+        y, diag = self.moe(u, context=ctx, exposures=exp, rmt_loadings=rmt, residual=False)
+        self._z_losses.append(diag["router_z_loss"])
+        self._load_ratios.append(diag["load_max_min_ratio"])
+        if self.training:
+            self.moe.update_balance_bias(diag["expert_loads"])
+        return y
+
+
+class _F5PhaseDemodHead(nn.Module):
+    """Wraps `WhitenedOrthoAlphaHead` with `CrossSectionalPhaseDemodulator` or Holonic Tower."""
+
+    def __init__(
+        self,
+        whitened_head: WhitenedOrthoAlphaHead,
+        phase_demod: CrossSectionalPhaseDemodulator | None,
+        holonic_tower: MultiScaleHolonicPhaseTower | None = None,
+    ) -> None:
+        super().__init__()
+        self.phase_demod = phase_demod
+        self.holonic_tower = holonic_tower
+        self.whitened_head = whitened_head
+        self._last_coherence: list[Tensor] = []
+        self._holonic_diags: list[dict[str, Tensor]] = []
+        self._step_mod_mask: list[Tensor | None] = []
+
+    def set_step_modality_mask(self, mod_mask: Tensor | None) -> None:
+        self._step_mod_mask.clear()
+        self._step_mod_mask.append(mod_mask)
+        self._holonic_diags.clear()
+
+    def pop_coherence(self) -> Tensor | None:
+        if not self._last_coherence:
+            return None
+        val = self._last_coherence[-1]
+        self._last_coherence.clear()
+        return val
+
+    def pop_holonic_diags(self) -> list[dict[str, Tensor]]:
+        out = list(self._holonic_diags)
+        self._holonic_diags.clear()
+        self._step_mod_mask.clear()
+        return out
+
+    def forward(self, h: Tensor, exposures: Tensor | None = None) -> dict[str, Tensor]:
+        if self.holonic_tower is not None and int(h.shape[0]) > 0:
+            mm = self._step_mod_mask[-1] if self._step_mod_mask else None
+            h_eff, h_diag = self.holonic_tower(h, modality_mask=mm)
+            self._holonic_diags.append(h_diag)
+            self._last_coherence.clear()
+            self._last_coherence.append(h_diag["r_scale3_universe"])
+        elif self.phase_demod is not None and int(h.shape[0]) > 0:
+            h_eff, diag = self.phase_demod(h)
+            self._last_coherence.clear()
+            self._last_coherence.append(diag["phase_coherence_mean"])
+        else:
+            h_eff = h
+        return self.whitened_head(h_eff, exposures=exposures)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 3: Agentic Tool-Using Core (Wave-6B T1..T6 + GRPO-LOTO + Precision Consensus)
+# ---------------------------------------------------------------------------
+
+
+class AgenticToolConsensusBlock(nn.Module):
+    """Orchestrates Quant Tools + Wave-6B MarketAnalysisToolSuite (`T1..T6`) via GRPO-LOTO.
+
+    Fuses 6 heterogeneous specialist tool views strictly through Bayesian
+    `PrecisionWeightedToolConsensus` AFTER backbone `DCA+mHC` loops finish -> ZERO
+    double-routing collapse, ZERO host-syncs, strictly `O(N)` to `N=6,000+`.
+    """
+
+    NUM_SPECIALISTS: int = 6
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        context_dim: int = 12,
+        n_horizons: int = 6,
+        market: Literal["US", "CN"] = "US",
+        aum_usd: float = 50_000_000.0,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.context_dim = int(context_dim)
+        self.n_horizons = int(n_horizons)
+        self.market = market
+
+        self.market_tools = MarketAnalysisToolSuite(
+            market=market,
+            regime_dim=max(6, min(self.context_dim, 12)),
+            aum_usd=aum_usd,
+        )
+
+        # 6 specialist projections mapping (h_core, specific T1..T6 features) -> R^D
+        # Tool Global splits: T1(4), T2(4), T3(6), T4(4), T5(4), T6(8)
+        # Tool Asset splits:  T1(2), T2(2), T3(1), T4(2), T5(2), T6(1)
+        d = self.hidden_dim
+        self.spec_projs = nn.ModuleList(
+            [
+                nn.Linear(d, d),  # S0: Core quant-tool hidden anchor
+                nn.Linear(d + 4 + 2, d),  # S1: T1 RMT absorption & factor leverage
+                nn.Linear(d + 4 + 2, d),  # S2: T2 Liquidity & Almgren-Chriss shortfall
+                nn.Linear(d + 6 + 1, d),  # S3: T3 Kritzman-Li turbulence & vol tertile
+                nn.Linear(d + 4 + 2, d),  # S4: T4 5-Modality divergence & freshness
+                nn.Linear(d + 12 + 3, d),  # S5: T5 Conformal margin + T6 Counterfactual stress
+            ]
+        )
+        for proj in self.spec_projs:
+            nn.init.normal_(proj.weight, std=0.05 / math.sqrt(float(proj.in_features)))
+            nn.init.zeros_(proj.bias)
+
+        self.spec_norm = nn.LayerNorm(d)
+        # GRPO-LOTO router over the 6 specialist branches
+        self.loto_router = nn.Linear(d + self.context_dim, self.NUM_SPECIALISTS)
+        nn.init.normal_(self.loto_router.weight, std=0.02)
+        nn.init.zeros_(self.loto_router.bias)
+        self.register_buffer(
+            "grpo_loto_prior_bias", torch.zeros(self.NUM_SPECIALISTS, dtype=torch.float32)
+        )
+        self.register_buffer("grpo_loto_updates", torch.zeros(1, dtype=torch.float32))
+
+        # Bayesian precision-weighted consensus across the 6 specialists
+        self.precision_consensus = PrecisionWeightedToolConsensus(
+            hidden_dim=d,
+            context_dim=self.context_dim,
+        )
+        # Lightweight per-specialist scalar probe (enables zero-sync LOTO credit assignment!)
+        self.spec_alpha_probe = nn.Linear(d, 1)
+        nn.init.normal_(self.spec_alpha_probe.weight, std=0.02 / math.sqrt(float(d)))
+        nn.init.zeros_(self.spec_alpha_probe.bias)
+
+        # Residual alpha refinement head from consensus embedding
+        self.agentic_alpha_head = nn.Linear(d, self.n_horizons)
+        nn.init.normal_(self.agentic_alpha_head.weight, std=0.02 / math.sqrt(float(d)))
+        nn.init.zeros_(self.agentic_alpha_head.bias)
+        self.agentic_alpha_scale = nn.Parameter(torch.full((1,), 0.15, dtype=torch.float32))
+
+    @torch.no_grad()
+    def update_grpo_loto_prior(
+        self,
+        last_spec_alphas: Tensor,
+        matured_targets_1d: Tensor,
+        *,
+        ema_decay: float = 0.85,
+        step_size: float = 0.15,
+    ) -> Tensor:
+        """Online train-only GRPO Leave-One-Tool-Out credit assignment (0 syncs, no-op in eval)."""
+        if not self.training:
+            return self.grpo_loto_prior_bias
+        n_assets = int(last_spec_alphas.shape[0])
+        if n_assets < 2 or int(matured_targets_1d.shape[0]) != n_assets:
+            return self.grpo_loto_prior_bias
+
+        dev = self.grpo_loto_prior_bias.device
+        sa = _sanitize(last_spec_alphas.detach().to(device=dev, dtype=torch.float32))  # [N, 6]
+        y = _sanitize(matured_targets_1d.detach().to(device=dev, dtype=torch.float32))  # [N]
+        y_c = y - y.mean()
+        y_norm = y_c.norm().clamp_min(1e-6)
+
+        # Full ensemble correlation
+        full_a = sa.mean(dim=-1)
+        fa_c = full_a - full_a.mean()
+        ic_full = (fa_c * y_c).sum() / (fa_c.norm().clamp_min(1e-6) * y_norm)
+
+        # Leave-One-Tool-Out correlation across all 6 specialists in one vectorized op!
+        m = self.NUM_SPECIALISTS
+        sum_all = sa.sum(dim=-1, keepdim=True)  # [N, 1]
+        loto_a = (sum_all - sa) / float(max(m - 1, 1))  # [N, 6]
+        loto_c = loto_a - loto_a.mean(dim=0, keepdim=True)
+        ic_loto = (loto_c * y_c.unsqueeze(-1)).sum(dim=0) / (
+            loto_c.norm(dim=0).clamp_min(1e-6) * y_norm
+        )  # [6]
+
+        # Marginal value of tool j: A_j = IC(all) - IC(without j); GRPO group-standardized!
+        raw_adv = ic_full - ic_loto
+        adv_mean = raw_adv.mean()
+        adv_std = (raw_adv - adv_mean).square().mean().sqrt().clamp_min(1e-4)
+        grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
+
+        new_bias = (
+            float(ema_decay) * self.grpo_loto_prior_bias + float(step_size) * grpo_adv
+        ).clamp(-2.0, 2.0)
+        self.grpo_loto_prior_bias.copy_(new_bias)
+        self.grpo_loto_updates.add_(1.0)
+        return self.grpo_loto_prior_bias
+
+    def forward(
+        self,
+        *,
+        h_core: Tensor,
+        loop_alphas: Tensor,
+        vol_pred: Tensor,
+        epist_err: Tensor,
+        ctx: Tensor,
+        w_prev: Tensor | None,
+        adv_usd: Tensor | None,
+        mod_mask: Tensor | None,
+        mod_age: Tensor | None,
+        update_tool_buffers: bool = True,
+    ) -> dict[str, Any]:
+        """Run Wave-6B T1..T6 tools -> 6 Specialists -> GRPO-LOTO -> Precision Consensus."""
+        n_assets = int(h_core.shape[0])
+        dev, orig_dt = h_core.device, h_core.dtype
+        if n_assets == 0:
+            z0 = torch.zeros((), device=dev, dtype=orig_dt)
+            return dict(
+                h_agentic=h_core,
+                delta_alpha=torch.zeros((0, self.n_horizons), device=dev, dtype=orig_dt),
+                spec_alphas=torch.zeros((0, self.NUM_SPECIALISTS), device=dev, dtype=orig_dt),
+                epistemic_logvar_delta=torch.zeros(0, device=dev, dtype=orig_dt),
+                tool_epistemic_var=torch.zeros(0, device=dev, dtype=orig_dt),
+                router_weights=torch.zeros((0, self.NUM_SPECIALISTS), device=dev, dtype=orig_dt),
+                tool_global_vec=torch.zeros((1, 30), device=dev, dtype=orig_dt),
+                mean_epistemic_var=z0,
+            )
+
+        # Build strictly causal [B=1, N, ...] inputs for MarketAnalysisToolSuite (0 lookahead!)
+        la = _sanitize(loop_alphas.float())  # [N, K_signals]
+        if la.ndim == 1:
+            la = la.unsqueeze(-1)
+        fam_scores = la.unsqueeze(0)  # [1, N, K]
+        v_1d = vol_pred[:, 0] if vol_pred.ndim >= 2 else vol_pred.reshape(n_assets)
+        e_1d = epist_err[:, 0] if epist_err.ndim >= 2 else epist_err.reshape(n_assets)
+        vol = _sanitize(v_1d.float(), fill=0.02).clamp(1e-4, 1.0).unsqueeze(0)
+        mask = torch.ones((1, n_assets), device=dev, dtype=torch.float32)
+        unc = (_sanitize(e_1d.float(), fill=0.02) * 10.0).clamp(0.0, 10.0).unsqueeze(0)
+
+        # Construct causal candidate weights from current draft signal for T2/T6 evaluation
+        a_draft = la.mean(dim=-1)
+        a_c = a_draft - a_draft.mean()
+        w_cand = (a_c / a_c.abs().sum().clamp_min(1e-6)).clamp(-0.08, 0.08).unsqueeze(0)
+        wp = (
+            _sanitize(w_prev.float()).reshape(1, n_assets)
+            if (w_prev is not None and int(w_prev.numel()) == n_assets)
+            else torch.zeros((1, n_assets), device=dev, dtype=torch.float32)
+        )
+        adv = (
+            _sanitize(adv_usd.float(), fill=1e7).clamp_min(1e4).reshape(1, n_assets)
+            if (adv_usd is not None and int(adv_usd.numel()) == n_assets)
+            else torch.full((1, n_assets), 1e7, device=dev, dtype=torch.float32)
+        )
+
+        # Regime vector from cross-sectional mean of context
+        ctx_f = _sanitize(ctx.float(), clip=8.0)
+        r_dim = self.market_tools.t3_turbulence.regime_dim
+        if int(ctx_f.shape[-1]) >= r_dim:
+            reg_vec = ctx_f[:, :r_dim].mean(dim=0, keepdim=True)
+        else:
+            pad_r = torch.zeros((1, r_dim - int(ctx_f.shape[-1])), device=dev, dtype=torch.float32)
+            reg_vec = torch.cat((ctx_f.mean(dim=0, keepdim=True), pad_r), dim=-1)
+
+        mm = (
+            _sanitize(mod_mask.float()).clamp(0.0, 1.0).unsqueeze(0)
+            if (mod_mask is not None and mod_mask.shape == (n_assets, 5))
+            else torch.ones((1, n_assets, 5), device=dev, dtype=torch.float32)
+        )
+        ma = (
+            _sanitize(mod_age.float()).clamp(0.0, 600.0).unsqueeze(0)
+            if (mod_age is not None and mod_age.shape == (n_assets, 5))
+            else torch.zeros((1, n_assets, 5), device=dev, dtype=torch.float32)
+        )
+        # 5-modality signal slices from h_core splits (exact 5 non-empty splits for any D >= 5!)
+        mod_chunks = torch.tensor_split(h_core.float(), 5, dim=-1)
+        mod_s = torch.stack([ch.mean(dim=-1) for ch in mod_chunks], dim=-1).unsqueeze(0)
+
+        t_out = self.market_tools(
+            family_scores=fam_scores,
+            w_cand=w_cand,
+            w_prev=wp,
+            vol=vol,
+            adv_usd=adv,
+            asset_mask=mask,
+            asset_uncertainty=unc,
+            regime_features=reg_vec,
+            mod_scores=mod_s,
+            mod_mask=mm,
+            mod_age=ma,
+        )
+        if update_tool_buffers:
+            self.market_tools.update_causal_buffers(
+                regime_features=reg_vec,
+                vol=vol,
+                asset_mask=mask,
+                active_mod_frac=t_out["t4"]["active_mod_frac"],
+            )
+
+        # Build the 6 specialist embeddings [N, 6, D]
+        w_dt = self.spec_projs[0].weight.dtype
+        hc = _sanitize(h_core.to(dtype=w_dt))
+        g1 = t_out["t1"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+        a1 = t_out["t1"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+        g2 = t_out["t2"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+        a2 = t_out["t2"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+        g3 = t_out["t3"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+        a3 = t_out["t3"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+        g4 = t_out["t4"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+        a4 = t_out["t4"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+        g56 = (
+            torch.cat((t_out["t5"]["global_vec"], t_out["t6"]["global_vec"]), dim=-1)
+            .to(dtype=w_dt)
+            .expand(n_assets, -1)
+        )
+        a56 = torch.cat(
+            (t_out["t5"]["asset_vec"].squeeze(0), t_out["t6"]["asset_vec"].squeeze(0)), dim=-1
+        ).to(dtype=w_dt)
+
+        s0 = self.spec_projs[0](hc)
+        s1 = self.spec_projs[1](torch.cat((hc, g1, a1), dim=-1))
+        s2 = self.spec_projs[2](torch.cat((hc, g2, a2), dim=-1))
+        s3 = self.spec_projs[3](torch.cat((hc, g3, a3), dim=-1))
+        s4 = self.spec_projs[4](torch.cat((hc, g4, a4), dim=-1))
+        s5 = self.spec_projs[5](torch.cat((hc, g56, a56), dim=-1))
+
+        h_specs = self.spec_norm(F.silu(torch.stack((s0, s1, s2, s3, s4, s5), dim=1)))  # [N, 6, D]
+        spec_alphas = self.spec_alpha_probe(h_specs).squeeze(-1)  # [N, 6]
+
+        # GRPO-LOTO router weights
+        if int(ctx_f.shape[-1]) >= self.context_dim:
+            ctx_r = ctx_f[:, : self.context_dim].to(dtype=w_dt)
+        else:
+            pad_c = torch.zeros(
+                (n_assets, self.context_dim - int(ctx_f.shape[-1])), device=dev, dtype=w_dt
+            )
+            ctx_r = torch.cat((ctx_f.to(dtype=w_dt), pad_c), dim=-1)
+        prior_b = self.grpo_loto_prior_bias.to(device=dev, dtype=w_dt).unsqueeze(0)
+        r_logits = self.loto_router(torch.cat((hc, ctx_r), dim=-1)) + prior_b
+        r_weights = F.softmax(r_logits.clamp(-8.0, 8.0), dim=-1)
+
+        # Bayesian Precision-Weighted Consensus across all 6 tool specialists
+        h_cons, cons_diag = self.precision_consensus(
+            h_specs, router_weights=r_weights, context=ctx_r
+        )
+        scale = torch.tanh(self.agentic_alpha_scale.to(device=dev, dtype=w_dt))
+        # Include light residual contribution from spec_alphas so probe trains cleanly too!
+        probe_blend = (spec_alphas * r_weights).sum(dim=-1, keepdim=True)
+        delta_alpha = scale * (self.agentic_alpha_head(h_cons) + 0.05 * probe_blend)
+
+        return dict(
+            h_agentic=(hc + 0.25 * h_cons).to(dtype=orig_dt),
+            delta_alpha=delta_alpha.to(dtype=orig_dt),
+            spec_alphas=spec_alphas.to(dtype=orig_dt),
+            epistemic_logvar_delta=cons_diag["epistemic_logvar_delta"].to(dtype=orig_dt),
+            tool_epistemic_var=cons_diag["tool_epistemic_var"].to(dtype=orig_dt),
+            router_weights=r_weights.to(dtype=orig_dt),
+            tool_global_vec=t_out["tool_global_vec"].to(dtype=orig_dt),
+            mean_epistemic_var=cons_diag["mean_epistemic_var"].to(dtype=orig_dt),
+            t_out=t_out,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4: Genuine Causal Test-Time Computing (`Best-of-S`, S=5, 0 Lookahead)
+# ---------------------------------------------------------------------------
+
+
+class CausalBestOfSTTCVerifier(nn.Module):
+    """Causal Test-Time Computing (`Best-of-S`, `S=5`) Counterfactual Re-Ranker (0 lookahead).
+
+    Generates `S=5` structured domain-interpretable alpha candidates strictly from `<= t`
+    observables, verifies ALL `S=5` in parallel via Wave-6B `PreTradeCounterfactualStressTool`
+    (`T6`, 5 instantaneous shocks) + factor neutrality + turnover stability, re-ranks via
+    learned soft-temperature weights, and enriches epistemic uncertainty with cross-candidate
+    TTC disagreement!
+    """
+
+    NUM_CANDIDATES: int = 5
+
+    def __init__(self, *, aum_usd: float = 50_000_000.0, stress_budget: float = 0.035) -> None:
+        super().__init__()
+        self.stress_tool = PreTradeCounterfactualStressTool(
+            aum_usd=aum_usd, stress_budget=stress_budget
+        )
+        # Learnable candidate generation scales & verification re-ranking weights
+        self.cand_scales = nn.Parameter(
+            torch.full((self.NUM_CANDIDATES,), 0.5, dtype=torch.float32)
+        )
+        self.ttc_temp_raw = nn.Parameter(torch.full((1,), 1.5, dtype=torch.float32))
+        self.score_weights = nn.Parameter(torch.full((4,), 0.5, dtype=torch.float32))
+        self.ttc_epist_scale = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
+
+    @staticmethod
+    def _weights_from_alpha(alpha_1d: Tensor) -> Tensor:
+        """Map `[S, N]` alpha candidates to dollar-neutral L1=1 candidate weights (0 syncs)."""
+        a_c = alpha_1d - alpha_1d.mean(dim=-1, keepdim=True)
+        l1 = a_c.abs().sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        return (a_c / l1).clamp(-0.10, 0.10)
+
+    def forward(
+        self,
+        *,
+        alpha_base: Tensor,
+        vol_pred: Tensor,
+        epist_err: Tensor,
+        exposures: Tensor | None,
+        w_prev: Tensor | None,
+        adv_usd: Tensor | None,
+        tool_reliability: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        """Generate & verify `S=5` causal candidates, emitting re-ranked alpha & TTC telemetry."""
+        n_assets = int(alpha_base.shape[0])
+        orig_dt = alpha_base.dtype
+        dev = alpha_base.device
+        calc_dt = _calc_dtype(orig_dt)
+        if n_assets == 0:
+            return dict(
+                alpha_ttc=alpha_base,
+                ttc_candidate_weights=torch.full(
+                    (self.NUM_CANDIDATES,),
+                    1.0 / float(self.NUM_CANDIDATES),
+                    device=dev,
+                    dtype=orig_dt,
+                ),
+                ttc_candidate_scores=torch.zeros(self.NUM_CANDIDATES, device=dev, dtype=orig_dt),
+                ttc_best_idx=torch.zeros((), device=dev, dtype=torch.long),
+                ttc_stress_improvement=torch.zeros((), device=dev, dtype=orig_dt),
+                ttc_epistemic_var=torch.zeros(0, device=dev, dtype=orig_dt),
+                ttc_epistemic_delta=torch.zeros(0, device=dev, dtype=orig_dt),
+            )
+
+        with _autocast_disabled(dev):
+            a0 = _sanitize(alpha_base.to(dtype=calc_dt))  # [N, H]
+            is_1d = a0.ndim == 1
+            if is_1d:
+                a0 = a0.unsqueeze(-1)
+            v = _sanitize(vol_pred.to(dtype=calc_dt), fill=0.02).clamp(1e-4, 1.0)
+            v1 = v[:, 0] if v.ndim == 2 else v
+            ep = _sanitize(epist_err.to(dtype=calc_dt), fill=0.02).clamp(1e-4, 2.0)
+            ep1 = ep[:, 0] if ep.ndim == 2 else ep
+            cs = F.softplus(self.cand_scales.to(device=dev, dtype=calc_dt))
+
+            # Candidate 0: Baseline EpistemicLoopSimplex anchor
+            c0 = a0 * (1.0 + 0.05 * torch.tanh(cs[0] - 0.5))
+
+            # Candidate 1: Uncertainty- & volatility-damped defensive candidate
+            damp = 1.0 / (
+                1.0 + cs[1] * (ep1 / ep1.mean().clamp_min(1e-4) + v1 / v1.mean().clamp_min(1e-4))
+            )
+            c1 = a0 * damp.unsqueeze(-1)
+
+            # Candidate 2: Strictly causal cross-sectional factor-neutralized residual candidate
+            if (
+                exposures is not None
+                and int(exposures.shape[0]) == n_assets
+                and int(exposures.shape[-1]) > 0
+            ):
+                f_mat = _sanitize(exposures.to(device=dev, dtype=calc_dt), clip=10.0)  # [N, F]
+                f_dim = int(f_mat.shape[-1])
+                gram = (f_mat.T @ f_mat) / float(max(n_assets, 1))
+                eye_f = torch.eye(f_dim, device=dev, dtype=calc_dt)
+                rhs = (f_mat.T @ a0) / float(max(n_assets, 1))
+                beta_f, _ = torch.linalg.solve_ex(gram + 0.1 * eye_f, rhs, check_errors=False)
+                a_neut = a0 - f_mat @ beta_f
+                mix_n = torch.sigmoid(cs[2])
+                c2 = (1.0 - mix_n) * a0 + mix_n * a_neut
+            else:
+                a_med = a0 - a0.mean(dim=0, keepdim=True)
+                c2 = a0 * (1.0 - 0.15 * torch.sigmoid(cs[2])) + 0.15 * torch.sigmoid(cs[2]) * a_med
+
+            # Candidate 3: Low-turnover / previous-holdings inertia candidate
+            wp = (
+                _sanitize(w_prev.to(device=dev, dtype=calc_dt)).reshape(n_assets)
+                if (w_prev is not None and int(w_prev.numel()) == n_assets)
+                else torch.zeros(n_assets, device=dev, dtype=calc_dt)
+            )
+            wp_scale = a0.abs().mean().clamp_min(1e-4) * (wp / wp.abs().mean().clamp_min(1e-4))
+            mix_to = 0.35 * torch.sigmoid(cs[3])
+            c3 = (1.0 - mix_to) * a0 + mix_to * wp_scale.unsqueeze(-1)
+
+            # Candidate 4: High-conviction outlier-trimmed & reliability-weighted candidate
+            a_std = (
+                (a0 - a0.mean(dim=0, keepdim=True))
+                .square()
+                .mean(dim=0, keepdim=True)
+                .sqrt()
+                .clamp_min(1e-4)
+            )
+            rel = (
+                _sanitize(tool_reliability.to(device=dev, dtype=calc_dt), fill=1.0).reshape(
+                    n_assets, 1
+                )
+                if (tool_reliability is not None and int(tool_reliability.numel()) == n_assets)
+                else torch.ones((n_assets, 1), device=dev, dtype=calc_dt)
+            )
+            c4 = a_std * torch.tanh(a0 / (a_std * (0.8 + 0.5 * cs[4]))) * (0.5 + 0.5 * rel)
+
+            cands = torch.stack((c0, c1, c2, c3, c4), dim=0)  # [S=5, N, H]
+            cands_h0 = cands[:, :, 0]  # [5, N]
+            w_cands = self._weights_from_alpha(cands_h0)  # [5, N]
+
+            # Vectorized pre-trade T6 counterfactual stress verification over ALL S=5 candidates!
+            s_num = self.NUM_CANDIDATES
+            wp_rep = wp.unsqueeze(0).expand(s_num, -1)
+            v_rep = v1.unsqueeze(0).expand(s_num, -1)
+            adv = (
+                _sanitize(adv_usd.to(device=dev, dtype=calc_dt), fill=1e7)
+                .clamp_min(1e4)
+                .reshape(1, n_assets)
+                .expand(s_num, -1)
+                if (adv_usd is not None and int(adv_usd.numel()) == n_assets)
+                else torch.full((s_num, n_assets), 1e7, device=dev, dtype=calc_dt)
+            )
+            m_rep = torch.ones((s_num, n_assets), device=dev, dtype=calc_dt)
+            t6_res = self.stress_tool(w_cands, wp_rep, cands_h0, v_rep, adv, m_rep)
+
+            # Verifiable strictly causal scoring terms for each candidate s in 0..4:
+            # 1) Signal-to-uncertainty alignment (Sharpe-like causal conviction)
+            sig_snr = (w_cands * (a0[:, 0].unsqueeze(0) / (ep1.unsqueeze(0) + 1e-3))).sum(dim=-1)
+            # 2) Pre-trade T6 counterfactual worst-case stress resilience (higher = safer)
+            stress_res = t6_res["worst_case_pnl"] * 25.0
+            # 3) Factor exposure leakage penalty (lower = cleaner neutrality)
+            if (
+                exposures is not None
+                and int(exposures.shape[0]) == n_assets
+                and int(exposures.shape[-1]) > 0
+            ):
+                f_mat = _sanitize(exposures.to(device=dev, dtype=calc_dt), clip=10.0)
+                f_leak = (w_cands @ f_mat).square().mean(dim=-1).sqrt()
+            else:
+                f_leak = torch.zeros(s_num, device=dev, dtype=calc_dt)
+            # 4) Turnover stability penalty vs w_prev
+            to_pen = (w_cands - wp_rep).abs().sum(dim=-1)
+
+            sw = F.softplus(self.score_weights.to(device=dev, dtype=calc_dt))
+            cand_scores = (
+                sw[0] * torch.tanh(sig_snr) + sw[1] * stress_res - sw[2] * f_leak - sw[3] * to_pen
+            )
+            # Zero-mean unit-std normalization keeps softmax away from clamp saturation
+            # so ttc_temp_raw and all 4 score_weights always receive clean live gradients!
+            s_mean = cand_scores.mean()
+            s_std = (cand_scores - s_mean).square().mean().sqrt().clamp_min(1e-3)
+            norm_scores = (cand_scores - s_mean) / s_std
+            temp = F.softplus(self.ttc_temp_raw.to(device=dev, dtype=calc_dt)) + 0.25
+            ttc_w = F.softmax((temp * norm_scores).clamp(-8.0, 8.0), dim=0)  # [5]
+
+            alpha_ttc = (ttc_w.view(s_num, 1, 1) * cands).sum(dim=0)  # [N, H]
+            ttc_var_nh = (ttc_w.view(s_num, 1, 1) * (cands - alpha_ttc.unsqueeze(0)).square()).sum(
+                dim=0
+            )
+            ttc_var_n = ttc_var_nh.mean(dim=-1)
+            ep_scale = F.softplus(self.ttc_epist_scale.to(device=dev, dtype=calc_dt))
+            ttc_ep_delta = ep_scale * torch.log1p(ttc_var_n / 1e-4)
+
+            # Counterfactual stress improvement vs unverified base candidate s=0
+            w_final = self._weights_from_alpha(alpha_ttc[:, 0].unsqueeze(0))
+            t6_fin = self.stress_tool(
+                w_final,
+                wp.unsqueeze(0),
+                alpha_ttc[:, 0].unsqueeze(0),
+                v1.unsqueeze(0),
+                adv[:1],
+                m_rep[:1],
+            )
+            stress_imp = t6_fin["worst_case_pnl"].squeeze(0) - t6_res["worst_case_pnl"][0]
+
+            if is_1d:
+                alpha_ttc = alpha_ttc.squeeze(-1)
+
+        return dict(
+            alpha_ttc=alpha_ttc.to(dtype=orig_dt),
+            ttc_candidate_weights=ttc_w.to(dtype=orig_dt),
+            ttc_candidate_scores=cand_scores.to(dtype=orig_dt),
+            ttc_best_idx=torch.argmax(cand_scores),
+            ttc_stress_improvement=stress_imp.to(dtype=orig_dt),
+            ttc_epistemic_var=ttc_var_n.to(dtype=orig_dt),
+            ttc_epistemic_delta=ttc_ep_delta.to(dtype=orig_dt),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Official 5th TFM Family: `MarsTitanF5ApexAgentic`
+# ---------------------------------------------------------------------------
+
+
+F5_VARIANTS: dict[str, dict[str, Any]] = {
+    "F5_apex_agentic": dict(
+        description=(
+            "Official 5th TFM Family: Full 5-Pillar MARS-TITAN Apex Agentic "
+            "(3MEM+StudentT + FHRR/SigmoidMoE/mHC/DCA/OrthoBasis/PhaseDemod + "
+            "Quant+T1..T6 GRPO-LOTO/PrecisionConsensus + Causal Best-of-5 TTC + "
+            "MM3 + WhitenedOrthoTabM K=16)."
+        ),
+        hidden_dim=128,
+        max_loops=3,
+        num_experts=8,
+        expert_top_k=2,
+        n_landmarks=16,
+        n_heads=4,
+        tabm_k=16,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=True,
+    ),
+    "F5_apex_compact": dict(
+        description="Compact GB10-fast Official Family 5 (D=128, K=2 loops, E=6, TabM K=8).",
+        hidden_dim=128,
+        max_loops=2,
+        num_experts=6,
+        expert_top_k=2,
+        n_landmarks=12,
+        n_heads=4,
+        tabm_k=8,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=True,
+    ),
+    "F5_apex_no_ttc": dict(
+        description="Ablation: Official Family 5 without Best-of-5 causal TTC re-ranking.",
+        hidden_dim=128,
+        max_loops=2,
+        num_experts=6,
+        expert_top_k=2,
+        n_landmarks=12,
+        n_heads=4,
+        tabm_k=8,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=False,
+    ),
+    "F5_apex_no_tools": dict(
+        description="Ablation: Official Family 5 without Wave-6B T1..T6 GRPO-LOTO tool block.",
+        hidden_dim=128,
+        max_loops=2,
+        num_experts=6,
+        expert_top_k=2,
+        n_landmarks=12,
+        n_heads=4,
+        tabm_k=8,
+        use_mm3_frontier=True,
+        use_agentic_tools=False,
+        use_best_of_s_ttc=True,
+    ),
+    "F5_apex_holonic": dict(
+        description=(
+            "Explicit Controlled Variation of Family 5 with 4-Scale MultiScaleHolonicPhaseTower "
+            "(5 Cells -> N Assets -> M=24 Galaxies -> 2 Dual Hemispheres + 1 Global Universe) "
+            "replacing single-scale phase demodulator while keeping base F5_apex_agentic untouched."
+        ),
+        hidden_dim=128,
+        max_loops=3,
+        num_experts=8,
+        expert_top_k=2,
+        n_landmarks=16,
+        n_heads=4,
+        tabm_k=16,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=True,
+        use_holonic_multiscale=True,
+        holonic_n_galaxies=24,
+        holonic_gamma_init=0.15,
+    ),
+    "F5_apex_arsenal32": dict(
+        description=(
+            "Explicit Controlled Variation of Family 5 equipped with MassiveQuantToolArsenal32 "
+            "(8 domains x 4 = 32 vectorized market-casuistry tools, 2-stage sparse top_k=8 "
+            "router + DeepSeek-V3 balance bias + GRPO-LOTO + PrecisionWeightedToolConsensus) "
+            "while keeping base F5_apex_agentic 100% untouched."
+        ),
+        hidden_dim=128,
+        max_loops=3,
+        num_experts=8,
+        expert_top_k=2,
+        n_landmarks=16,
+        n_heads=4,
+        tabm_k=16,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=True,
+        use_arsenal32=True,
+        arsenal32_top_k=8,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class MarsTitanF5Config:
+    """Configuration for Official 5th TFM Family (`F5_mars_titan_apex_agentic`)."""
+
+    variant: str = "F5_apex_agentic"
+    family: str = "f5_apex_agentic"
+    market: Literal["US", "CN"] = "US"
+    prices_dim: int = 46
+    fundamentals_dim: int = 32
+    macro_dim: int = 24
+    news_dim: int = 32
+    charts_dim: int = 32
+    physics_dim: int = 24
+    context_dim: int = 12
+    exposures_dim: int = 9
+    rmt_dim: int = 5
+    horizons: tuple[int, ...] = DEFAULT_HORIZONS
+    quantile_levels: tuple[float, ...] = DEFAULT_QUANTILES
+    hidden_dim: int = 128
+    max_loops: int = 3
+    num_experts: int = 8
+    expert_top_k: int = 2
+    n_landmarks: int = 16
+    n_heads: int = 4
+    tabm_k: int = 16
+    use_dual_level_rank_input: bool = True
+    use_mm3_frontier: bool = True
+    use_student_t_surprise: bool = True
+    use_phase_demod: bool = True
+    use_holonic_multiscale: bool = False
+    holonic_n_galaxies: int = 24
+    holonic_gamma_init: float = 0.15
+    use_ortho_factor_basis: bool = True
+    use_agentic_tools: bool = True
+    use_arsenal32: bool = False
+    arsenal32_top_k: int = 8
+    use_best_of_s_ttc: bool = True
+    use_fused_blackwell_kernels: bool = True
+    max_asset_table: int = 32768
+    aum_usd: float = 50_000_000.0
+
+    def __post_init__(self) -> None:
+        if self.market not in VALID_MARKETS:
+            raise ValueError(f"FM-8 invalid market {self.market!r}; must be one of {VALID_MARKETS}")
+        if self.hidden_dim < 16:
+            raise ValueError(f"hidden_dim must be >= 16; got {self.hidden_dim}")
+        if self.max_loops < 1:
+            raise ValueError(f"max_loops must be >= 1; got {self.max_loops}")
+
+
+class MarsTitanF5ApexAgentic(nn.Module):
+    """Official 5th TFM Family (`F5_mars_titan_apex_agentic`).
+
+    Drop-in compatible with `MMARRSMultiTaskLoss`, `TailMonotonicRankLoss`,
+    `CautiousOrthoGradOptimizerWrapper.from_mup`, `step_matured` (both BPTT train and
+    causal eval TTC), `detach_state`, `reset_memory`, and `stage6_super_champion_cert_lab.py`.
+    """
+
+    def __init__(self, config: MarsTitanF5Config) -> None:
+        super().__init__()
+        self.config = config
+        d = int(config.hidden_dim)
+
+        # Pillar 1 + Backbone Core: M7 3-Memory Causal MARS-TITAN v4 (FHRR-PI + mHC + Google DCA)
+        core_cfg = MarsTitan3MemConfig(
+            arm="M7_mars_titan_v4_crown",
+            family="f5_apex_agentic",
+            market=config.market,
+            prices_dim=config.prices_dim,
+            fundamentals_dim=config.fundamentals_dim,
+            macro_dim=config.macro_dim,
+            news_dim=config.news_dim,
+            charts_dim=config.charts_dim,
+            physics_dim=config.physics_dim,
+            context_dim=config.context_dim,
+            exposures_dim=config.exposures_dim,
+            rmt_dim=config.rmt_dim,
+            horizons=config.horizons,
+            quantile_levels=config.quantile_levels,
+            hidden_dim=d,
+            n_heads=config.n_heads,
+            n_landmarks=config.n_landmarks,
+            max_loops=config.max_loops,
+            tabm_k=config.tabm_k,
+            use_dual_level_rank_input=config.use_dual_level_rank_input,
+            use_set_modality_fusion=True,
+            use_f2_unitary_fhrr_pi=True,
+            use_3mem_delta_erasure=True,
+            use_3mem_causal_consolidation=True,
+            use_3mem_peer_coldstart=True,
+            w_mem_ortho=0.02,
+            use_f3_diffx_loops_routing=True,
+            use_google_dca_qkv_3mem=True,
+            use_f3_counterfactual_stress=False,
+            use_f4_quant_tool_adapter=True,
+            use_fused_blackwell_kernels=config.use_fused_blackwell_kernels,
+        )
+        self.core = MarsTitanThreeMemoryV3(core_cfg)
+        # Alias for automatic BPTT trainer detection
+        self.neuromod_memory = self.core.memory_bank
+
+        # Pillar 5a: Extreme 5-Modality Fusion (`MM3_full_cm_align_drop`)
+        self._mm3_handle = (
+            attach_multimodal_frontier_to_model(
+                self.core, "mars_titan_3mem", arm="MM3_full_cm_align_drop"
+            )
+            if config.use_mm3_frontier
+            else None
+        )
+
+        # Pillar 1b: Causal Student-t Spectral Surprise Gate on 3-Memory matured writes
+        # (keeps `matured_error` unscaled per #483 P1-2!)
+        self._surprise_handle = (
+            attach_student_t_surprise_gate(self.core) if config.use_student_t_surprise else None
+        )
+
+        # Pillar 2a: Sparse Loss-Free Sigmoid Factor MoE replacing dense trunk_ffn
+        moe = SigmoidLossFreeFactorMoE(
+            hidden_dim=d,
+            context_dim=config.context_dim,
+            n_shared_experts=1,
+            n_routed_experts=config.num_experts,
+            top_k=config.expert_top_k,
+            use_sparse_dispatch=(config.num_experts >= 8),
+        )
+        self.moe_trunk = _F5MoETrunkWrapper(moe)
+        self.core.trunk_ffn = self.moe_trunk  # type: ignore[assignment]
+
+        # Pillar 2b: Polar-Orthogonalized DiffX Factor Basis (`OrthogonalFactorBasisAdapter`)
+        self.ortho_factor_basis: OrthogonalFactorBasisAdapter | None = (
+            OrthogonalFactorBasisAdapter(ns_steps=2, alpha_init=0.5)
+            if (config.use_ortho_factor_basis and self.core.diff_xasset_attn is not None)
+            else None
+        )
+
+        # Pillar 2c + 5b: SO(2) Phase Demod (or Holonic Tower) + WhitenedOrthoAlphaHead
+        whitened_head = WhitenedOrthoAlphaHead(
+            hidden_dim=d,
+            horizons=config.horizons,
+            quantile_levels=config.quantile_levels,
+            exposures_dim=config.exposures_dim,
+            ortho_k=config.tabm_k,
+            n_landmarks=max(8, min(config.n_landmarks, 16)),
+        )
+        holonic_tower = (
+            MultiScaleHolonicPhaseTower(
+                HolonicMultiScaleConfig(
+                    hidden_dim=d,
+                    n_galaxies=int(config.holonic_n_galaxies),
+                    gamma_init=float(config.holonic_gamma_init),
+                )
+            )
+            if config.use_holonic_multiscale
+            else None
+        )
+        phase_demod = (
+            CrossSectionalPhaseDemodulator(hidden_dim=d, gamma_init=0.15)
+            if (config.use_phase_demod and holonic_tower is None)
+            else None
+        )
+        self.f5_head = _F5PhaseDemodHead(whitened_head, phase_demod, holonic_tower=holonic_tower)
+        self.core.head = self.f5_head  # type: ignore[assignment]
+
+        # Pillar 3: Agentic Tool-Using Core (Wave-6B T1..T6 + optional Massive 32-Tool Arsenal)
+        self.agentic_tools: AgenticToolConsensusBlock | None = (
+            AgenticToolConsensusBlock(
+                hidden_dim=d,
+                context_dim=config.context_dim,
+                n_horizons=len(config.horizons),
+                market=config.market,
+                aum_usd=config.aum_usd,
+            )
+            if config.use_agentic_tools
+            else None
+        )
+        self.arsenal32: MassiveQuantToolArsenal32 | None = (
+            MassiveQuantToolArsenal32(
+                MassiveArsenal32Config(
+                    hidden_dim=d,
+                    context_dim=config.context_dim,
+                    n_horizons=len(config.horizons),
+                    market=config.market,
+                    top_k=int(config.arsenal32_top_k),
+                )
+            )
+            if config.use_arsenal32
+            else None
+        )
+
+        # Pillar 4: Genuine Causal Test-Time Computing (EpistemicLoopSimplex + Best-of-5 TTC)
+        self.loop_simplex = EpistemicLoopSimplex(context_dim=config.context_dim)
+        self.ttc_verifier: CausalBestOfSTTCVerifier | None = (
+            CausalBestOfSTTCVerifier(aum_usd=config.aum_usd) if config.use_best_of_s_ttc else None
+        )
+
+    @torch.no_grad()
+    def reset_memory(self) -> None:
+        """Reset episodic session & causal tool buffers while preserving learned GRPO-LOTO prior."""
+        self.core.reset_memory()
+        if self.agentic_tools is not None:
+            self.agentic_tools.market_tools.reset_causal_buffers()
+
+    @torch.no_grad()
+    def reset_grpo_loto_prior(self) -> None:
+        """Explicitly clear learned GRPO-LOTO tool advantage prior (for fresh training runs)."""
+        if self.agentic_tools is not None:
+            self.agentic_tools.grpo_loto_prior_bias.zero_()
+            self.agentic_tools.grpo_loto_updates.zero_()
+        if self.arsenal32 is not None:
+            self.arsenal32.reset_grpo_loto_prior()
+
+    @torch.no_grad()
+    def update_spectral_buffers(self) -> None:
+        return None
+
+    @staticmethod
+    def detach_state(state: dict[str, object] | None) -> dict[str, object] | None:
+        return MarsTitanThreeMemoryV3.detach_state(state)
+
+    def forward_session(
+        self,
+        batch: dict[str, Tensor],
+        state: dict[str, object] | None = None,
+        *,
+        enable_early_exit: bool | None = None,
+    ) -> dict[str, Any]:
+        """Strictly causal single-session forward pass across all 5 pillars (0 syncs)."""
+        prices_raw = batch["prices"]
+        n_assets = int(prices_raw.shape[0])
+        device, dtype = prices_raw.device, prices_raw.dtype
+
+        if n_assets == 0:
+            core_empty = self.core.forward_session(
+                batch, state=state, enable_early_exit=enable_early_exit
+            )
+            z0 = torch.zeros((), device=device, dtype=dtype)
+            core_empty["router_z_loss"] = z0
+            core_empty["f5_ortho_loss"] = z0
+            if self.f5_head.holonic_tower is not None:
+                core_empty["holonic_loss"] = z0
+            if self.arsenal32 is not None:
+                core_empty["arsenal32_router_z_loss"] = z0
+            core_empty["epistemic_logvar"] = torch.zeros(
+                (0, len(self.config.horizons)), device=device, dtype=dtype
+            )
+            return core_empty
+
+        # Prepare strictly causal context/exposures/rmt for SigmoidLossFreeFactorMoE trunk
+        raw_ctx = batch.get("high_snr_context", batch.get("context"))
+        if isinstance(raw_ctx, Tensor) and int(raw_ctx.shape[0]) == n_assets:
+            ctx_t = _sanitize(raw_ctx.to(device=device, dtype=dtype), clip=8.0)
+        else:
+            ctx_t = torch.zeros((n_assets, self.config.context_dim), device=device, dtype=dtype)
+        raw_exp = batch.get("exposures")
+        exp_t = (
+            _sanitize(raw_exp.to(device=device, dtype=dtype), clip=20.0)
+            if isinstance(raw_exp, Tensor) and int(raw_exp.shape[0]) == n_assets
+            else None
+        )
+        raw_rmt = batch.get("rmt_loadings")
+        rmt_t = (
+            _sanitize(raw_rmt.to(device=device, dtype=dtype), clip=20.0)
+            if isinstance(raw_rmt, Tensor) and int(raw_rmt.shape[0]) == n_assets
+            else None
+        )
+
+        self.moe_trunk.set_step_context(ctx_t, exp_t, rmt_t)
+
+        # Shadow diff_xasset_attn.landmarks with Newton-Schulz polar-orthogonalized basis
+        # (works seamlessly with Google DCA `_run_xasset_attn_qkv` per #483 P0-1!)
+        f5_ortho_loss = torch.zeros((), device=device, dtype=dtype)
+        xattn = self.core.diff_xasset_attn
+        orig_landmarks = None
+        if (
+            self.ortho_factor_basis is not None
+            and xattn is not None
+            and hasattr(xattn, "landmarks")
+        ):
+            orig_landmarks = xattn._parameters["landmarks"]
+            assert orig_landmarks is not None
+            q_eff, o_diag = self.ortho_factor_basis(orig_landmarks)
+            f5_ortho_loss = o_diag["ortho_reg_loss"].to(dtype=dtype)
+            xattn._parameters["landmarks"] = q_eff  # type: ignore[assignment]
+
+        raw_mm = batch.get("modality_mask")
+        if not isinstance(raw_mm, Tensor):
+            raw_mm = batch.get("modality_present")
+        self.f5_head.set_step_modality_mask(raw_mm if isinstance(raw_mm, Tensor) else None)
+        try:
+            out = self.core.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        finally:
+            if orig_landmarks is not None and xattn is not None:
+                xattn._parameters["landmarks"] = orig_landmarks
+            z_losses, load_ratios = self.moe_trunk.pop_diagnostics()
+            hol_diags = self.f5_head.pop_holonic_diags()
+
+        router_z_loss = (
+            torch.stack(z_losses).mean().to(dtype=dtype)
+            if z_losses
+            else torch.zeros((), device=device, dtype=dtype)
+        )
+        out["router_z_loss"] = router_z_loss
+        out["f5_ortho_loss"] = f5_ortho_loss
+        if load_ratios:
+            out["moe_load_max_min_ratio"] = torch.stack(load_ratios).mean()
+        coh = self.f5_head.pop_coherence()
+        if coh is not None:
+            out["f5_phase_coherence"] = coh
+        if hol_diags:
+            last_hd = hol_diags[-1]
+            out["holonic_loss"] = (
+                torch.stack([hd["holonic_loss"] for hd in hol_diags]).mean().to(dtype=dtype)
+            )
+            out["holonic_r_scale0"] = last_hd["r_scale0_cell"]
+            out["holonic_r_scale1"] = last_hd["r_scale1_asset"]
+            out["holonic_r_scale2"] = last_hd["r_scale2_galaxy"]
+            out["holonic_r_scale3_hemi"] = last_hd["r_scale3_hemi"]
+            out["holonic_r_scale3_universe"] = last_hd["r_scale3_universe"]
+            out["holonic_panic_brake"] = last_hd["g_panic_brake_mean"]
+            out["holonic_galaxy_entropy_ratio"] = last_hd["galaxy_entropy_ratio"]
+
+        # Pillar 3: Agentic Tool Consensus (strictly AFTER DCA+mHC loops -> 0 double-routing!)
+        loop_outs: list[dict[str, Tensor]] = list(out["loop_outputs"])  # type: ignore[arg-type]
+        st: dict[str, Any] = dict(out["state"])  # type: ignore[arg-type]
+        w_prev_in = batch.get("w_prev")
+        if w_prev_in is None and isinstance(st.get("last_tool_w_prev"), Tensor):
+            wp_cand = st["last_tool_w_prev"]
+            if int(wp_cand.shape[0]) == n_assets:
+                w_prev_in = wp_cand
+        adv_in = batch.get("adv_usd")
+        if adv_in is None and isinstance(batch.get("liquidity_weights"), Tensor):
+            lw = _sanitize(batch["liquidity_weights"].to(device=device, dtype=dtype)).clamp(
+                0.05, 5.0
+            )
+            adv_in = lw * 1e7
+
+        tool_ep_delta: Tensor | None = None
+        tool_rel: Tensor | None = None
+        if self.agentic_tools is not None:
+            loop_a0 = torch.stack([s["alpha"][:, 0] for s in loop_outs], dim=-1)
+            ag_out = self.agentic_tools(
+                h_core=out["final_hidden"],  # type: ignore[arg-type]
+                loop_alphas=loop_a0,
+                vol_pred=out["vol_pred"],  # type: ignore[arg-type]
+                epist_err=out["epistemic_error"],  # type: ignore[arg-type]
+                ctx=ctx_t,
+                w_prev=w_prev_in if isinstance(w_prev_in, Tensor) else None,
+                adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
+                mod_mask=batch.get("modality_mask"),
+                mod_age=batch.get("modality_age"),
+                update_tool_buffers=True,
+            )
+            # Enrich final loop output with agentic residual refinement BEFORE simplex fusion
+            last_l = dict(loop_outs[-1])
+            last_l["alpha"] = last_l["alpha"] + ag_out["delta_alpha"]
+            last_l["pred_return"] = last_l["factor_return"] + last_l["alpha"]
+            loop_outs = [*loop_outs[:-1], last_l]
+
+            tool_ep_delta = ag_out["epistemic_logvar_delta"]
+            tool_rel = ag_out["t_out"]["t4"]["asset_mod_reliability"].squeeze(0)
+            out["final_hidden"] = ag_out["h_agentic"]
+            out["f5_tool_router_weights"] = ag_out["router_weights"]
+            out["f5_tool_global_vec"] = ag_out["tool_global_vec"]
+            out["f5_tool_epistemic_var"] = ag_out["tool_epistemic_var"]
+            st["last_f5_spec_alphas"] = ag_out["spec_alphas"].detach()
+
+        if self.arsenal32 is not None:
+            pa_prev = (
+                st.get("last_f5_arsenal32_prev_alpha")
+                if isinstance(st.get("last_f5_arsenal32_prev_alpha"), Tensor)
+                else None
+            )
+            ars_out = self.arsenal32(
+                out["final_hidden"],  # type: ignore[arg-type]
+                batch=batch,
+                context=ctx_t,
+                prev_alpha=pa_prev if isinstance(pa_prev, Tensor) else None,
+                update_balance_bias=True,
+            )
+            last_l = dict(loop_outs[-1])
+            last_l["alpha"] = last_l["alpha"] + ars_out["delta_alpha"]
+            last_l["pred_return"] = last_l["factor_return"] + last_l["alpha"]
+            loop_outs = [*loop_outs[:-1], last_l]
+
+            ars_ep = ars_out["epistemic_logvar_delta"]
+            tool_ep_delta = ars_ep if tool_ep_delta is None else (tool_ep_delta + 0.5 * ars_ep)
+            out["final_hidden"] = ars_out["h_arsenal"]
+            out["arsenal32_router_z_loss"] = ars_out["router_z_loss"]
+            out["arsenal32_active_tools_eff"] = ars_out["active_tools_eff"]
+            out["arsenal32_domain_weights"] = ars_out["domain_weights"]
+            out["arsenal32_tool_weights"] = ars_out["tool_weights"]
+            st["last_f5_arsenal32_spec_alphas"] = ars_out["spec_alphas"].detach()
+
+        # Pillar 4a: EpistemicLoopSimplex fusion across K tied loops
+        blended, s_diag = self.loop_simplex(loop_outs, context=ctx_t)
+        alpha_cur = blended["alpha"]
+        ep_logvar = blended["epistemic_logvar"]
+        ep_err = blended["epistemic_error"]
+
+        if tool_ep_delta is not None:
+            d_t = tool_ep_delta.to(device=device, dtype=ep_logvar.dtype).unsqueeze(-1)
+            ep_logvar = (ep_logvar + d_t).clamp(-8.0, 4.0)
+            ep_err = (ep_err * torch.exp(0.5 * d_t.clamp(-4.0, 4.0))).clamp(1e-5, 2.0)
+
+        # Pillar 4b: Genuine Causal Best-of-S (S=5) Test-Time Computing Verification & Re-Ranking
+        if self.ttc_verifier is not None:
+            ttc_out = self.ttc_verifier(
+                alpha_base=alpha_cur,
+                vol_pred=blended["vol_pred"],
+                epist_err=ep_err,
+                exposures=exp_t,
+                w_prev=w_prev_in if isinstance(w_prev_in, Tensor) else None,
+                adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
+                tool_reliability=tool_rel,
+            )
+            alpha_cur = ttc_out["alpha_ttc"]
+            d_ttc = (
+                ttc_out["ttc_epistemic_delta"]
+                .to(device=device, dtype=ep_logvar.dtype)
+                .unsqueeze(-1)
+            )
+            ep_logvar = (ep_logvar + d_ttc).clamp(-8.0, 4.0)
+            ep_err = (ep_err * torch.exp(0.5 * d_ttc.clamp(-4.0, 4.0))).clamp(1e-5, 2.0)
+            out["ttc_candidate_weights"] = ttc_out["ttc_candidate_weights"]
+            out["ttc_candidate_scores"] = ttc_out["ttc_candidate_scores"]
+            out["ttc_best_idx"] = ttc_out["ttc_best_idx"]
+            out["ttc_stress_improvement"] = ttc_out["ttc_stress_improvement"]
+            out["ttc_epistemic_var"] = ttc_out["ttc_epistemic_var"]
+
+        # Propagate final verified predictions to BOTH top-level `out` AND `loop_outputs[-1]`
+        # so MMARRSMultiTaskLoss & TailMonotonicRankLoss train 100% of F5 parameters!
+        pred_ret_final = blended["factor_return"] + alpha_cur
+        final_loop = dict(loop_outs[-1])
+        final_loop["alpha"] = alpha_cur
+        final_loop["pred_return"] = pred_ret_final
+        final_loop["quantiles"] = blended["quantiles"]
+        final_loop["vol_pred"] = blended["vol_pred"]
+        final_loop["epistemic_logvar"] = ep_logvar
+        final_loop["epistemic_error"] = ep_err
+
+        out["alpha"] = alpha_cur
+        out["pred_return"] = pred_ret_final
+        out["quantiles"] = blended["quantiles"]
+        out["vol_pred"] = blended["vol_pred"]
+        out["epistemic_logvar"] = ep_logvar
+        out["epistemic_error"] = ep_err
+        out["loop_outputs"] = [*loop_outs[:-1], final_loop]
+        out["loop_simplex_weights"] = s_diag["loop_simplex_weights"]
+        out["loop_expected_depth"] = s_diag["loop_expected_depth"]
+        out["loop_epistemic_var"] = s_diag["loop_epistemic_var"]
+        st["last_tool_w_prev"] = (
+            CausalBestOfSTTCVerifier._weights_from_alpha(alpha_cur[:, 0].unsqueeze(0))
+            .squeeze(0)
+            .detach()
+        )
+        if self.arsenal32 is not None:
+            st["last_f5_arsenal32_prev_alpha"] = alpha_cur[:, 0].detach()
+        out["state"] = st
+        return out
+
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        state: dict[str, object] | None = None,
+        *,
+        enable_early_exit: bool | None = None,
+    ) -> dict[str, Any]:
+        return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+
+    def step_matured(
+        self,
+        state: dict[str, object] | None,
+        *,
+        matured_batch: dict[str, Tensor] | None = None,
+        matured_targets: Tensor,
+        matured_preds: Tensor | None = None,
+        matured_ach: Tensor | None = None,
+        matured_ne: Tensor | None = None,
+        asset_ids: Tensor | None = None,
+        keep_grad: bool = False,
+    ) -> dict[str, object]:
+        """Strictly causal `< t` matured memory + online GRPO-LOTO update (works in train & eval!).
+
+        In `eval()`, `keep_grad` is forced False and `GRPO-LOTO` prior mutation is a strict no-op,
+        while the 3-Memory bank performs genuine causal test-time adaptation strictly from `< t`!
+        """
+        st_next = self.core.step_matured(
+            state,
+            matured_batch=matured_batch,
+            matured_targets=matured_targets,
+            matured_preds=matured_preds,
+            matured_ach=matured_ach,
+            matured_ne=matured_ne,
+            asset_ids=asset_ids,
+            keep_grad=bool(keep_grad and self.training),
+        )
+        if (
+            self.training
+            and self.agentic_tools is not None
+            and isinstance(state, dict)
+            and isinstance(state.get("last_f5_spec_alphas"), Tensor)
+        ):
+            y_1d = (
+                matured_targets[:, 0] if matured_targets.ndim >= 2 else matured_targets.reshape(-1)
+            )
+            self.agentic_tools.update_grpo_loto_prior(
+                state["last_f5_spec_alphas"],  # type: ignore[arg-type]
+                y_1d,
+            )
+        if (
+            self.training
+            and self.arsenal32 is not None
+            and isinstance(state, dict)
+            and isinstance(state.get("last_f5_arsenal32_spec_alphas"), Tensor)
+        ):
+            y_1d = (
+                matured_targets[:, 0] if matured_targets.ndim >= 2 else matured_targets.reshape(-1)
+            )
+            self.arsenal32.update_grpo_loto_prior(
+                state["last_f5_arsenal32_spec_alphas"],  # type: ignore[arg-type]
+                y_1d,
+            )
+        return st_next
+
+
+def build_mars_titan_f5_apex_agentic(
+    variant: str | MarsTitanF5Config = "F5_apex_agentic",
+    *,
+    market: Literal["US", "CN"] | None = None,
+    **overrides: Any,
+) -> MarsTitanF5ApexAgentic:
+    """Factory building Official Family 5 (`F5_mars_titan_apex_agentic`) or its ablations."""
+    if isinstance(variant, MarsTitanF5Config):
+        if market is None and not overrides:
+            return MarsTitanF5ApexAgentic(variant)
+        kw = asdict(variant)
+        if market is not None:
+            kw["market"] = market
+        kw.update(overrides)
+        return MarsTitanF5ApexAgentic(MarsTitanF5Config(**kw))
+
+    v_key = str(variant)
+    if v_key not in F5_VARIANTS:
+        raise ValueError(f"Unknown F5 variant {v_key!r}; valid: {sorted(F5_VARIANTS)}")
+    spec = {k: v for k, v in F5_VARIANTS[v_key].items() if k != "description"}
+    spec["variant"] = v_key
+    if market is not None:
+        spec["market"] = market
+    spec.update(overrides)
+    return MarsTitanF5ApexAgentic(MarsTitanF5Config(**spec))
+
+
+def build_f5_mup_optimizer(
+    model: MarsTitanF5ApexAgentic,
+    *,
+    base_lr: float = 1e-3,
+    weight_decay: float = 1e-2,
+    base_width: int = 128,
+    use_cautious: bool = True,
+    use_orthograd: bool = True,
+) -> CautiousOrthoGradOptimizerWrapper:
+    """Build `from_mup` `CautiousOrthoGradOptimizerWrapper` (`betas=(0.9,0.95), eps=1e-10`)."""
+    return CautiousOrthoGradOptimizerWrapper.from_mup(
+        model,
+        base_lr=base_lr,
+        weight_decay=weight_decay,
+        width=int(model.config.hidden_dim),
+        base_width=base_width,
+        use_cautious=use_cautious,
+        use_orthograd=use_orthograd,
+    )
+
+
+def compute_f5_composite_loss(
+    out: dict[str, Any],
+    targets: dict[str, Tensor],
+    *,
+    multitask_loss: MMARRSMultiTaskLoss | None = None,
+    tail_rank_loss: TailMonotonicRankLoss | None = None,
+    prev_pred: Tensor | None = None,
+    exposures: Tensor | None = None,
+    horizon_mask: Tensor | None = None,
+    w_tail_rank: float = 0.35,
+    w_router_z: float = 1.0,
+    w_ortho: float = 0.05,
+    w_mem_ortho: float = 0.02,
+    w_tool_aux: float = 0.05,
+    w_cm_align: float = 0.05,
+    w_holonic: float = 0.05,
+) -> dict[str, Tensor]:
+    """Unified F5 composite loss combining MMARRSMultiTaskLoss + TailMonotonicRankLoss + aux."""
+    mt_fn = multitask_loss or MMARRSMultiTaskLoss(use_fused_blackwell_kernels=False)
+    tr_fn = tail_rank_loss or TailMonotonicRankLoss()
+
+    mt = mt_fn(
+        step_outputs=out["loop_outputs"],
+        targets=targets,
+        exposures=exposures,
+        horizon_mask=horizon_mask,
+    )
+    tr = tr_fn(
+        out["alpha"],
+        targets["returns"],
+        epistemic_logvar=out.get("epistemic_logvar"),
+        prev_pred=prev_pred,
+    )
+    total = mt["total"] + float(w_tail_rank) * tr["total"]
+    for key, weight in (
+        ("router_z_loss", w_router_z),
+        ("arsenal32_router_z_loss", w_router_z),
+        ("f5_ortho_loss", w_ortho),
+        ("mem_ortho_loss", w_mem_ortho),
+        ("tool_aux_loss", w_tool_aux),
+        ("cm_align_loss", w_cm_align),
+        ("holonic_loss", w_holonic),
+    ):
+        aux_t = out.get(key)
+        if isinstance(aux_t, Tensor) and float(weight) > 0.0:
+            total = total + float(weight) * aux_t
+
+    return dict(
+        total=total,
+        multitask=mt["total"],
+        tail_rank=tr["total"],
+        loss_epistemic_nll=tr["loss_epistemic_nll"],
+        loss_quintile_mono=tr["loss_quintile_mono"],
+    )

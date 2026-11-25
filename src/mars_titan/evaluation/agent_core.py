@@ -502,8 +502,7 @@ def risk_metrics(daily, *, annualization, cvar):
     """Sharpe, Sortino, caída máxima de la suma acumulada, CVaR y aciertos de una serie diaria."""
     daily = np.asarray(daily, dtype=np.float64)
     mean, std = float(daily.mean()), float(daily.std(ddof=1))
-    downside = daily[daily < 0]
-    down = float(np.sqrt(np.mean(downside**2))) if len(downside) else 0.0
+    down = float(np.sqrt(np.mean(np.minimum(daily, 0.0) ** 2))) if len(daily) else 0.0
     cumulative = np.cumsum(daily)
     drawdown = float(np.max(np.maximum.accumulate(np.r_[0.0, cumulative])[1:] - cumulative))
     worst = np.sort(daily)[: max(1, int(math.ceil(len(daily) * cvar)))]

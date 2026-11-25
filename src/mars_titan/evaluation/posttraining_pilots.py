@@ -1315,7 +1315,7 @@ def run_memory_study(study, states, cache, names, output, *, threads=1, log=prin
             m: root / "runs" / m / str(run["origin"]) / f"seed-{run['seed']}"
             for m in study["models"]
         }
-        for model, folder in folders.items():
+        for _model, folder in folders.items():
             _require((folder / "run.json").is_file(), f"Falta el trabajo {folder}")
         first = json.loads((folders[study["models"][0]] / "run.json").read_text(encoding="utf-8"))
         view_sha256 = first["request"]["view_sha256"]

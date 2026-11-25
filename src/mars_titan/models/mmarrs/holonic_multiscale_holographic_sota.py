@@ -1,0 +1,893 @@
+"""Multi-Scale Holonic Holographic Phase Coupling (`strict FP32`, `O(N*M)`, `0`-Sync).
+
+Pure complex-phase / holographic renormalization physics (`0%` extra neuroscience) built as an
+explicit controlled model variation for MARS-TITAN (`F2_holonic_multiscale` and `F5_apex_holonic`)
+while preserving base `F2_super_champ` and base `F5_apex_agentic` 100% untouched for exact A/B
+comparison.
+
+Architecture — 4 Nested Complex-Phase Scales (`O(N * M * P)` where `P = D // 2`, `M = 16..32`):
+  - **Scale 0 (5 Modalities / Cells):** Projects each asset's hidden representation (or explicit
+    5-modality cell latents) into `5` complex phase cells, masked causally by `modality_mask`
+    (`0/50/90/100%` missingness safe), computing intra-asset Kuramoto coherence `R_0 in [0, 1]`
+    and bottom-up cell field `Psi_0`.
+  - **Scale 1 (Individual Assets `N`):** Fuses raw asset phasor with Scale-0 renormalized carrier
+    to yield unit-bounded asset phasors `z_1 [N, P]` and cross-asset coherence `R_1 in [0, 1]`.
+  - **Scale 2 (`M = 16..32` Emergent Latent "Galaxies" / Clusters):** Differentiable complex
+    phase-affinity pooling `O(N * M * P)` assigns assets softly onto `M` orthogonal complex galaxy
+    prototypes, performing bottom-up holographic renormalization into galaxy fields `Psi_g` and
+    per-galaxy Kuramoto coherence `R_g in [0, 1]`.
+  - **Scale 3 (`2` Dual Hemispheres + `1` Global Universe Field):** Renormalizes galaxies into
+    `2` orthogonal complex hemispheres `(Psi_h, R_h)` and then into `1` Global Universe Field
+    `(Psi_U, R_U)`.
+  - **Top-Down Complex Phase Demodulation:** Applies unitary conjugate demodulations
+    `z_n * conj(Psi_universe)`, `z_n * conj(Psi_hemi)`, and `z_n * conj(Psi_galaxy)` to decompose
+    every asset strictly into `(Macro Wave, Galaxy Wave, Pure Idiosyncratic Residual)`.
+  - **`CrossScaleResonanceGate`:** Monotonically attenuates noisy low-`R_g` galaxies, brakes
+    global systemic panic as `R_universe -> 1`, and amplifies constructive multi-scale resonance.
+  - **`HolonicScaleConservationLoss`:** Galaxy assignment entropy / load-balance + complex
+    Hermitian prototype & dual-hemisphere orthogonality + Parseval scale energy conservation,
+    preventing cluster collapse in `O(N * M + M^2 * P)`.
+
+Hard Invariants:
+  - `audit_zero_host_syncs == 0` (ZERO `.item()`, `.cpu()`, `.numpy()`, `.tolist()`, `.nonzero()`).
+  - ZERO runtime `torch.tensor(...)` allocations; ZERO `cuSOLVER` syncs; ZERO `N x N` matrices.
+  - Strict IEEE `FP32` master precision (`FP64`-gradcheck safe); `0.00e+00` temporal lookahead;
+    `0` NaNs across `N=0/1`, `NaN`/`Inf` inputs, and `0/50/90/100%` modality blackouts.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import types
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+__all__ = [
+    "CrossScaleResonanceGate",
+    "HolonicAttachmentHandle",
+    "HolonicMultiScaleConfig",
+    "HolonicScaleConservationLoss",
+    "MultiScaleHolonicPhaseTower",
+    "attach_holonic_multiscale_to_f2",
+]
+
+
+def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+@contextlib.contextmanager
+def _no_autocast(device: torch.device):
+    if device.type in ("cuda", "cpu"):
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            yield
+    else:
+        yield
+
+
+def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor:
+    y = torch.where(torch.isfinite(x), x, torch.full_like(x, float(fill)))
+    if clip is not None:
+        y = y.clamp(-float(clip), float(clip))
+    return y
+
+
+def _unit_phasor(re: Tensor, im: Tensor, eps: float) -> tuple[Tensor, Tensor]:
+    inv = torch.rsqrt(re * re + im * im + float(eps))
+    return re * inv, im * inv
+
+
+def _complex_conj_mul(
+    a_re: Tensor, a_im: Tensor, b_re: Tensor, b_im: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Exact unitary complex conjugate product `a * conj(b)`."""
+    return a_re * b_re + a_im * b_im, a_im * b_re - a_re * b_im
+
+
+def _unit_carrier_from_mean(
+    c_re: Tensor, c_im: Tensor, eps: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute Kuramoto order parameter `R in [0, 1]` and exact unit `SO(2)` carrier `|u| == 1`.
+
+    Uses smooth unitary fallback to identity `(1, 0)` as `R -> 0` so there is `0.0%` norm
+    shrinkage and zero division-by-zero instability in strict FP32/FP64.
+    """
+    cd = c_re.dtype
+    eps_u = 1e-16 if cd == torch.float64 else 1e-10
+    r_sq = c_re * c_re + c_im * c_im
+    # Smooth strictly-bounded Kuramoto coherence R in [0, 1]
+    r_coherence = torch.sqrt(r_sq + eps_u).clamp(0.0, 1.0)
+    u_denom = torch.sqrt(r_sq + eps_u)
+    u_dir_re = c_re / u_denom
+    u_dir_im = c_im / u_denom
+    r_w = r_sq / (r_sq + eps_u)
+    u_raw_re = r_w * u_dir_re + (1.0 - r_w)
+    u_raw_im = r_w * u_dir_im
+    u_inv = torch.rsqrt(u_raw_re * u_raw_re + u_raw_im * u_raw_im + float(eps) * 1e-4 + eps_u)
+    return u_raw_re * u_inv, u_raw_im * u_inv, r_coherence
+
+
+def _init_dft_complex_prototypes(n_proto: int, n_pairs: int) -> tuple[Tensor, Tensor]:
+    """Deterministic cuSOLVER-free Hermitian-orthogonal complex phase prototypes `[M, P]`."""
+    k = torch.arange(n_proto, dtype=torch.float32).unsqueeze(1)  # [M, 1]
+    p = torch.arange(n_pairs, dtype=torch.float32).unsqueeze(0)  # [1, P]
+    denom = float(max(n_pairs, n_proto, 2))
+    angles = (2.0 * math.pi / denom) * (k + 0.5) * (p + 1.0)
+    scale = 1.0 / math.sqrt(float(max(n_pairs, 1)))
+    return torch.cos(angles) * scale, torch.sin(angles) * scale
+
+
+@dataclass(frozen=True)
+class HolonicMultiScaleConfig:
+    """Configuration for 4-scale Holonic Holographic Phase Coupling (`O(N * M * P)`)."""
+
+    hidden_dim: int = 128
+    n_modalities: int = 5
+    n_galaxies: int = 24
+    n_hemispheres: int = 2
+    affinity_temp: float = 0.50
+    panic_threshold: float = 0.72
+    gamma_init: float = 0.15
+    w_entropy: float = 0.50
+    w_complex_ortho: float = 0.35
+    w_energy_conservation: float = 0.15
+    eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if self.hidden_dim < 4:
+            raise ValueError(f"hidden_dim must be >= 4; got {self.hidden_dim}")
+        if self.n_modalities < 2:
+            raise ValueError(f"n_modalities must be >= 2; got {self.n_modalities}")
+        if self.n_galaxies < 2 or self.n_galaxies > 128:
+            raise ValueError(f"n_galaxies must be in [2, 128]; got {self.n_galaxies}")
+        if self.n_hemispheres != 2:
+            raise ValueError(
+                f"n_hemispheres must be 2 (Dual Hemispheres); got {self.n_hemispheres}"
+            )
+        if self.affinity_temp <= 0.0:
+            raise ValueError(f"affinity_temp must be > 0; got {self.affinity_temp}")
+
+
+class CrossScaleResonanceGate(nn.Module):
+    """Physics-grounded cross-scale resonance, galaxy SNR filter, and global panic brake.
+
+    Guarantees by construction (strictly positive softplus slopes):
+      1. Low-`R_g` noisy galaxies are monotonically attenuated (`g_galaxy_snr` rises with `R_g`).
+      2. Systemic market phase-lock (`R_universe -> 1`) monotonically engages `g_panic_brake`.
+      3. Constructive multi-scale phase alignment (`align_g > 0, align_h > 0`) monotonically
+         amplifies `g_resonance >= 1.0`.
+    """
+
+    def __init__(
+        self,
+        n_pairs: int,
+        *,
+        panic_threshold: float = 0.72,
+    ) -> None:
+        super().__init__()
+        self.n_pairs = int(n_pairs)
+        # Positive slopes via softplus + floor guarantee monotonic physics across training
+        self.raw_galaxy_slope = nn.Parameter(torch.full((self.n_pairs,), 2.0, dtype=torch.float32))
+        self.galaxy_center = nn.Parameter(torch.full((self.n_pairs,), 0.35, dtype=torch.float32))
+
+        self.raw_panic_slope = nn.Parameter(torch.full((self.n_pairs,), 3.5, dtype=torch.float32))
+        pt_clamped = max(0.46, min(0.94, float(panic_threshold)))
+        pt_norm = (pt_clamped - 0.45) / 0.50
+        pt_logit = math.log(pt_norm / max(1.0 - pt_norm, 1e-6))
+        self.raw_panic_thresh = nn.Parameter(
+            torch.full((self.n_pairs,), pt_logit, dtype=torch.float32)
+        )
+
+        self.raw_res_gain = nn.Parameter(torch.full((self.n_pairs,), 0.0, dtype=torch.float32))
+        # Relative wave synthesis logits [3]: (macro_wave, galaxy_wave, idio_residual)
+        self.wave_logits = nn.Parameter(torch.zeros((3, self.n_pairs), dtype=torch.float32))
+
+    def forward(
+        self,
+        *,
+        r_cell: Tensor,
+        r_galaxy: Tensor,
+        r_hemi: Tensor,
+        r_universe: Tensor,
+        galaxy_align: Tensor,
+        hemi_align: Tensor,
+    ) -> dict[str, Tensor]:
+        """Compute bounded `[N, P]` cross-scale gates from `[0, 1]` Kuramoto coherences."""
+        dev, cd = r_galaxy.device, r_galaxy.dtype
+        a_g = F.softplus(self.raw_galaxy_slope.to(device=dev, dtype=cd)).unsqueeze(0) + 0.5
+        b_g = torch.sigmoid(self.galaxy_center.to(device=dev, dtype=cd)).unsqueeze(0) * 0.6 + 0.1
+        g_galaxy_snr = torch.sigmoid(a_g * (r_galaxy - b_g))  # [N, P] in (0, 1)
+
+        a_p = F.softplus(self.raw_panic_slope.to(device=dev, dtype=cd)).unsqueeze(0) + 1.0
+        p_th = (
+            torch.sigmoid(self.raw_panic_thresh.to(device=dev, dtype=cd)).unsqueeze(0) * 0.5 + 0.45
+        )
+        # Monotonically decreases as R_universe -> 1.0 (systemic panic brake!)
+        g_panic_brake = torch.sigmoid(a_p * (p_th - r_universe))  # [1, P] in (0, 1)
+
+        # Constructive cross-scale phase resonance amplifier (>= 1.0)
+        align_pos = F.relu(galaxy_align) * F.relu(hemi_align)
+        res_drive = (0.5 * (r_cell * r_galaxy + r_galaxy * r_hemi) + 0.5 * align_pos).clamp(
+            0.0, 2.0
+        )
+        res_gain = F.softplus(self.raw_res_gain.to(device=dev, dtype=cd)).unsqueeze(0) * 0.6
+        g_resonance = 1.0 + res_gain * torch.tanh(res_drive)  # [N, P] >= 1.0
+
+        # Learnable normalized synthesis weights modulated by physics gates
+        w_base = F.softmax(self.wave_logits.to(device=dev, dtype=cd), dim=0)  # [3, P]
+        w_macro = w_base[0].unsqueeze(0) * g_panic_brake
+        w_galaxy = w_base[1].unsqueeze(0) * g_galaxy_snr * (0.5 + 0.5 * g_panic_brake)
+        w_idio = w_base[2].unsqueeze(0) * g_resonance
+        return dict(
+            g_galaxy_snr=g_galaxy_snr,
+            g_panic_brake=g_panic_brake,
+            g_resonance=g_resonance,
+            w_macro=w_macro,
+            w_galaxy=w_galaxy,
+            w_idio=w_idio,
+        )
+
+
+class HolonicScaleConservationLoss(nn.Module):
+    """Galaxy entropy + complex Hermitian orthogonality + Parseval energy conservation (`0` sync).
+
+    Strictly `O(N * M + M^2 * P)` (NO `N x N` matrices) to prevent cluster collapse at `N=6,000+`.
+    """
+
+    def __init__(
+        self,
+        *,
+        w_entropy: float = 0.50,
+        w_complex_ortho: float = 0.35,
+        w_energy_conservation: float = 0.15,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.w_entropy = float(w_entropy)
+        self.w_complex_ortho = float(w_complex_ortho)
+        self.w_energy_conservation = float(w_energy_conservation)
+        self.eps = float(eps)
+
+    def forward(
+        self,
+        *,
+        galaxy_assign: Tensor,
+        valid_row_w: Tensor,
+        q_re: Tensor,
+        q_im: Tensor,
+        h_re: Tensor,
+        h_im: Tensor,
+        energy_in: Tensor,
+        energy_recon: Tensor,
+    ) -> dict[str, Tensor]:
+        """Compute conservation losses preventing galaxy/hemisphere collapse (`0` host syncs)."""
+        dev, cd = galaxy_assign.device, galaxy_assign.dtype
+        m_gal = int(galaxy_assign.shape[-1])
+        w_sum = valid_row_w.sum()
+        has_valid = (w_sum > 0.5).to(dtype=cd)
+        w_denom = w_sum.clamp_min(1.0)
+
+        # 1. Marginal galaxy entropy (maximizes usage across all M galaxies -> prevents collapse!)
+        p_gal = (galaxy_assign * valid_row_w).sum(dim=0) / w_denom  # [M]
+        p_gal = p_gal.clamp_min(self.eps)
+        p_gal = p_gal / p_gal.sum().clamp_min(self.eps)
+        log_m = math.log(float(max(m_gal, 2)))
+        h_marginal = -(p_gal * torch.log(p_gal + self.eps)).sum()
+        entropy_ratio = (h_marginal / log_m).clamp(0.0, 1.0)
+        # Mild per-asset assignment crispness encouragement prevents trivial uniform 1/M pooling
+        a_safe = galaxy_assign.clamp_min(self.eps)
+        h_cond = -(a_safe * torch.log(a_safe)).sum(dim=-1, keepdim=True)  # [N, 1]
+        h_cond_mean = (h_cond * valid_row_w).sum() / (w_denom * log_m)
+        loss_galaxy_entropy = has_valid * ((1.0 - entropy_ratio) + 0.15 * h_cond_mean)
+        active_galaxies_eff = torch.exp(h_marginal)
+
+        # 2. Complex Hermitian orthogonality across M galaxy prototypes & 2 hemisphere prototypes
+        q_norm_inv = torch.rsqrt((q_re * q_re + q_im * q_im).sum(dim=-1, keepdim=True) + self.eps)
+        qn_re = q_re * q_norm_inv
+        qn_im = q_im * q_norm_inv
+        # Hermitian Gram G = Q Q^H: Re(G) = Qr Qr^T + Qi Qi^T, Im(G) = Qi Qr^T - Qr Qi^T ([M, M])
+        g_re = qn_re @ qn_re.transpose(0, 1) + qn_im @ qn_im.transpose(0, 1)
+        g_im = qn_im @ qn_re.transpose(0, 1) - qn_re @ qn_im.transpose(0, 1)
+        g_abs_sq = g_re * g_re + g_im * g_im
+        off_mask = 1.0 - torch.eye(m_gal, device=dev, dtype=cd)
+        gal_ortho = (g_abs_sq * off_mask).sum() / float(max(m_gal * (m_gal - 1), 1))
+
+        # Dual Hemisphere complex orthogonality (`|<H_0, H_1>_C|^2 -> 0`)
+        h_norm_inv = torch.rsqrt((h_re * h_re + h_im * h_im).sum(dim=-1, keepdim=True) + self.eps)
+        hn_re = h_re * h_norm_inv
+        hn_im = h_im * h_norm_inv
+        hh_re = (hn_re[0] * hn_re[1] + hn_im[0] * hn_im[1]).sum()
+        hh_im = (hn_im[0] * hn_re[1] - hn_re[0] * hn_im[1]).sum()
+        hemi_ortho = hh_re * hh_re + hh_im * hh_im
+        loss_complex_ortho = gal_ortho + 0.5 * hemi_ortho
+
+        # 3. Parseval scale energy conservation (prevents runaway gain or collapse across scales)
+        rel_e = (energy_recon - energy_in) / (energy_in + 1e-4)
+        loss_energy = has_valid * ((rel_e * rel_e * valid_row_w.squeeze(-1)).sum() / w_denom)
+
+        total = (
+            self.w_entropy * loss_galaxy_entropy
+            + self.w_complex_ortho * loss_complex_ortho
+            + self.w_energy_conservation * loss_energy
+        )
+        return dict(
+            total=total,
+            loss_galaxy_entropy=loss_galaxy_entropy,
+            loss_complex_ortho=loss_complex_ortho,
+            loss_energy_conservation=loss_energy,
+            galaxy_entropy_ratio=entropy_ratio,
+            active_galaxies_eff=active_galaxies_eff,
+        )
+
+
+class MultiScaleHolonicPhaseTower(nn.Module):
+    """4-Scale Holonic Holographic Phase Coupling Tower (`strict FP32`, `O(N*M*P)`, `0`-Sync).
+
+    Scales:
+      - Scale 0: `5` Modalities / Cells (`R_0`, `Psi_0`)
+      - Scale 1: Individual Assets `N` (`R_1`, `z_1`)
+      - Scale 2: `M = 16..32` Emergent Latent Galaxies via phase-affinity pooling (`R_g`, `Psi_g`)
+      - Scale 3: `2` Dual Hemispheres (`R_h`, `Psi_h`) + `1` Global Universe Field (`R_U`, `Psi_U`)
+    """
+
+    def __init__(self, config: HolonicMultiScaleConfig | None = None, **kwargs: Any) -> None:
+        super().__init__()
+        self.config = config if config is not None else HolonicMultiScaleConfig(**kwargs)
+        self.hidden_dim = int(self.config.hidden_dim)
+        self.n_pairs = self.hidden_dim // 2
+        self.has_odd_tail = (self.hidden_dim % 2) == 1
+        self.n_modalities = int(self.config.n_modalities)
+        self.n_galaxies = int(self.config.n_galaxies)
+        self.n_hemispheres = int(self.config.n_hemispheres)
+        self.eps = float(self.config.eps)
+
+        # Scale 0: 5 modality complex phase-shift & amplitude filters (O(5 * N * P), 0% neuro)
+        # Initialized with distinct phase shifts per modality cell so all 5 cells start diverse
+        m_idx = torch.arange(self.n_modalities, dtype=torch.float32).unsqueeze(1)  # [5, 1]
+        p_idx = torch.arange(self.n_pairs, dtype=torch.float32).unsqueeze(0)  # [1, P]
+        cell_theta = (2.0 * math.pi / float(self.n_modalities)) * m_idx * (1.0 + 0.1 * p_idx)
+        self.cell_phase_theta = nn.Parameter(cell_theta)  # [5, P]
+        self.cell_amp_raw = nn.Parameter(
+            torch.zeros((self.n_modalities, self.n_pairs), dtype=torch.float32)
+        )
+        self.cell_fuse_gate = nn.Parameter(torch.full((self.n_pairs,), 0.25, dtype=torch.float32))
+
+        # Scale 2: M emergent complex galaxy prototypes (DFT Hermitian-orthogonal at birth)
+        q_re0, q_im0 = _init_dft_complex_prototypes(self.n_galaxies, self.n_pairs)
+        self.galaxy_proto_re = nn.Parameter(q_re0)  # [M, P]
+        self.galaxy_proto_im = nn.Parameter(q_im0)  # [M, P]
+        self.raw_temp = nn.Parameter(
+            torch.full(
+                (1,),
+                math.log(math.expm1(max(self.config.affinity_temp, 0.05))),
+                dtype=torch.float32,
+            )
+        )
+
+        # Scale 3: 2 Dual Hemisphere complex prototypes (Hermitian-orthogonal at birth)
+        h_re0, h_im0 = _init_dft_complex_prototypes(self.n_hemispheres, self.n_pairs)
+        self.hemi_proto_re = nn.Parameter(h_re0)  # [2, P]
+        self.hemi_proto_im = nn.Parameter(h_im0)  # [2, P]
+
+        # Cross-Scale Resonance Gate & Holonic Scale Conservation Loss
+        self.resonance_gate = CrossScaleResonanceGate(
+            self.n_pairs,
+            panic_threshold=self.config.panic_threshold,
+        )
+        self.conservation_loss = HolonicScaleConservationLoss(
+            w_entropy=self.config.w_entropy,
+            w_complex_ortho=self.config.w_complex_ortho,
+            w_energy_conservation=self.config.w_energy_conservation,
+            eps=self.eps,
+        )
+
+        # Residual blend gate (`gamma_init=0.15` gives live step-0 gradients on 100% of params!)
+        self.blend_gamma = nn.Parameter(
+            torch.full((self.n_pairs,), float(self.config.gamma_init), dtype=torch.float32)
+        )
+
+    def _build_scale0_cells(
+        self,
+        re_raw: Tensor,
+        im_raw: Tensor,
+        *,
+        modality_mask: Tensor | None,
+        modality_latents: Tensor | None,
+        n_assets: int,
+        dev: torch.device,
+        cd: torch.dtype,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Scale 0: 5 Modalities / Cells -> `(psi0_re, psi0_im, r0_cell, has_mod)` `[N, P]`."""
+        m_cnt = self.n_modalities
+        theta = self.cell_phase_theta.to(device=dev, dtype=cd).unsqueeze(0)  # [1, 5, P]
+        amp = (0.5 + F.softplus(self.cell_amp_raw.to(device=dev, dtype=cd))).unsqueeze(0)
+        cos_t = torch.cos(theta)
+        sin_t = torch.sin(theta)
+
+        if (
+            modality_latents is not None
+            and modality_latents.ndim == 3
+            and int(modality_latents.shape[0]) == n_assets
+            and int(modality_latents.shape[1]) == m_cnt
+            and int(modality_latents.shape[2]) >= 2 * self.n_pairs
+        ):
+            ml = _sanitize(modality_latents[:, :, : 2 * self.n_pairs].to(device=dev, dtype=cd))
+            ml_p = ml.reshape(n_assets, m_cnt, self.n_pairs, 2)
+            base_re = ml_p[:, :, :, 0]
+            base_im = ml_p[:, :, :, 1]
+        else:
+            base_re = re_raw.unsqueeze(1).expand(n_assets, m_cnt, self.n_pairs)
+            base_im = im_raw.unsqueeze(1).expand(n_assets, m_cnt, self.n_pairs)
+
+        # Rotate each modality cell in U(1)/SO(2) with its learned complex phase oscillator
+        c_re = amp * (base_re * cos_t - base_im * sin_t)
+        c_im = amp * (base_re * sin_t + base_im * cos_t)
+        c_re_hat, c_im_hat = _unit_phasor(c_re, c_im, self.eps)  # [N, 5, P]
+
+        if (
+            modality_mask is not None
+            and int(modality_mask.shape[0]) == n_assets
+            and modality_mask.ndim >= 2
+            and int(modality_mask.shape[1]) == m_cnt
+        ):
+            mm_raw = modality_mask.to(device=dev, dtype=cd)
+            mm = torch.where(
+                torch.isfinite(mm_raw) & (mm_raw > 0.5),
+                torch.ones_like(mm_raw),
+                torch.zeros_like(mm_raw),
+            )
+            mm = mm.unsqueeze(-1)  # [N, 5, 1]
+        else:
+            mm = torch.ones((n_assets, m_cnt, 1), device=dev, dtype=cd)
+
+        m_sum = mm.sum(dim=1)  # [N, 1]
+        has_mod = (m_sum > 0.5).to(dtype=cd)  # [N, 1]
+        inv_m = 1.0 / m_sum.clamp_min(1.0)
+        mean_re = (c_re_hat * mm).sum(dim=1) * inv_m  # [N, P]
+        mean_im = (c_im_hat * mm).sum(dim=1) * inv_m  # [N, P]
+        psi0_re, psi0_im, r0_raw = _unit_carrier_from_mean(mean_re, mean_im, self.eps)
+        r0_cell = r0_raw * has_mod
+        return psi0_re, psi0_im, r0_cell, has_mod
+
+    def forward(
+        self,
+        h: Tensor,
+        *,
+        valid_mask: Tensor | None = None,
+        modality_mask: Tensor | None = None,
+        modality_latents: Tensor | None = None,
+        return_waves: bool = False,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Execute 4-scale bottom-up renormalization + top-down phase demodulation (`O(N*M*P)`)."""
+        orig_dt = h.dtype
+        dev = h.device
+        cd = _calc_dtype(orig_dt)
+        n_assets = int(h.shape[0])
+
+        if n_assets == 0:
+            z0 = (h.sum() * 0.0 + self.blend_gamma.to(device=dev, dtype=orig_dt).sum() * 0.0).to(
+                dtype=orig_dt
+            )
+            diag_empty: dict[str, Tensor] = dict(
+                r_scale0_cell=z0,
+                r_scale1_asset=z0,
+                r_scale2_galaxy=z0,
+                r_scale3_hemi=z0,
+                r_scale3_universe=z0,
+                g_galaxy_snr_mean=z0,
+                g_panic_brake_mean=z0,
+                g_resonance_mean=z0,
+                holonic_loss=z0,
+                loss_galaxy_entropy=z0,
+                loss_complex_ortho=z0,
+                loss_energy_conservation=z0,
+                galaxy_entropy_ratio=z0,
+                active_galaxies_eff=z0,
+                macro_wave_energy=z0,
+                galaxy_wave_energy=z0,
+                idio_residual_energy=z0,
+            )
+            if return_waves:
+                d_even = 2 * self.n_pairs
+                z_w = torch.zeros((0, d_even), device=dev, dtype=orig_dt)
+                diag_empty["macro_wave"] = z_w
+                diag_empty["galaxy_wave"] = z_w
+                diag_empty["idio_residual"] = z_w
+                diag_empty["galaxy_assign"] = torch.zeros(
+                    (0, self.n_galaxies), device=dev, dtype=orig_dt
+                )
+            return h * 0.0, diag_empty
+
+        with _no_autocast(dev):
+            hc = h.to(dtype=cd)
+            fin_row = torch.isfinite(hc).all(dim=-1)
+            if valid_mask is not None and int(valid_mask.shape[0]) == n_assets:
+                vm = valid_mask.to(device=dev).reshape(n_assets)
+                if vm.dtype == torch.bool:
+                    fin_row = fin_row & vm
+                else:
+                    fin_row = fin_row & torch.isfinite(vm) & (vm > 0)
+            h_clean = torch.where(torch.isfinite(hc), hc, torch.zeros_like(hc))
+            w_row = fin_row.to(dtype=cd).unsqueeze(-1)  # [N, 1]
+            n_valid = w_row.sum(dim=0, keepdim=True)  # [1, 1]
+            has_xsec = n_valid > 1.0
+
+            d_even = 2 * self.n_pairs
+            z_pairs = h_clean[:, :d_even].reshape(n_assets, self.n_pairs, 2)
+            re_raw = z_pairs[:, :, 0]  # [N, P]
+            im_raw = z_pairs[:, :, 1]  # [N, P]
+
+            # --- Scale 0: 5 Modalities / Cells ---
+            psi0_re, psi0_im, r0_cell, has_mod = self._build_scale0_cells(
+                re_raw,
+                im_raw,
+                modality_mask=modality_mask,
+                modality_latents=modality_latents,
+                n_assets=n_assets,
+                dev=dev,
+                cd=cd,
+            )
+
+            # --- Scale 1: Individual Assets (fused with Scale-0 coherent carrier) ---
+            mag_raw = torch.sqrt(re_raw * re_raw + im_raw * im_raw + self.eps)
+            c_gate = torch.sigmoid(self.cell_fuse_gate.to(device=dev, dtype=cd)).unsqueeze(0)
+            s0_w = 0.25 * c_gate * r0_cell * has_mod
+            z1_re = (1.0 - s0_w) * re_raw + s0_w * (mag_raw * psi0_re)
+            z1_im = (1.0 - s0_w) * im_raw + s0_w * (mag_raw * psi0_im)
+            z1_hat_re, z1_hat_im = _unit_phasor(z1_re, z1_im, self.eps)  # [N, P]
+
+            inv_n = 1.0 / n_valid.clamp_min(1.0)
+            s1_re = (z1_hat_re * w_row).sum(dim=0, keepdim=True) * inv_n
+            s1_im = (z1_hat_im * w_row).sum(dim=0, keepdim=True) * inv_n
+            _, _, r1_asset = _unit_carrier_from_mean(s1_re, s1_im, self.eps)  # [1, P]
+
+            # --- Scale 2: M=16..32 Emergent Latent Galaxies (O(N * M * P)) ---
+            q_re = self.galaxy_proto_re.to(device=dev, dtype=cd)  # [M, P]
+            q_im = self.galaxy_proto_im.to(device=dev, dtype=cd)  # [M, P]
+            q_inv = torch.rsqrt((q_re * q_re + q_im * q_im).sum(dim=-1, keepdim=True) + self.eps)
+            qu_re = q_re * q_inv
+            qu_im = q_im * q_inv
+
+            temp = F.softplus(self.raw_temp.to(device=dev, dtype=cd)).clamp(0.10, 5.0)
+            # Differentiable phase-affinity pooling: Re(<z1_hat_n, Q_m>) via two BLAS GEMMs!
+            inv_sqrt_p = 1.0 / math.sqrt(float(max(self.n_pairs, 1)))
+            aff_nm = (
+                z1_hat_re @ qu_re.transpose(0, 1) + z1_hat_im @ qu_im.transpose(0, 1)
+            ) * inv_sqrt_p  # [N, M]
+            gal_assign = F.softmax((aff_nm / temp).clamp(-12.0, 12.0), dim=-1)  # [N, M]
+            gal_assign_w = gal_assign * w_row  # [N, M]
+
+            # Bottom-Up Holographic Renormalization (Scale 1 -> Scale 2 Galaxies)
+            gal_mass = gal_assign_w.sum(dim=0, keepdim=True).transpose(0, 1)  # [M, 1]
+            gal_mass_inv = 1.0 / gal_mass.clamp_min(1e-4)
+            cg_re = (gal_assign_w.transpose(0, 1) @ z1_hat_re) * gal_mass_inv  # [M, P]
+            cg_im = (gal_assign_w.transpose(0, 1) @ z1_hat_im) * gal_mass_inv  # [M, P]
+            psi_g_re, psi_g_im, r_gal_raw = _unit_carrier_from_mean(cg_re, cg_im, self.eps)
+            gal_active = (gal_mass > 1e-3).to(dtype=cd)  # [M, 1]
+            r_gal = r_gal_raw * gal_active  # [M, P]
+
+            # Soft-pull galaxy field & coherence back to asset level [N, P]
+            psi_ga_re_raw = gal_assign @ psi_g_re
+            psi_ga_im_raw = gal_assign @ psi_g_im
+            psi_ga_re, psi_ga_im, _ = _unit_carrier_from_mean(
+                psi_ga_re_raw, psi_ga_im_raw, self.eps
+            )
+            r_gal_asset = (gal_assign @ r_gal).clamp(0.0, 1.0)  # [N, P]
+
+            # --- Scale 3: 2 Dual Hemispheres + 1 Global Universe Field (O(M * P)) ---
+            h_re = self.hemi_proto_re.to(device=dev, dtype=cd)  # [2, P]
+            h_im = self.hemi_proto_im.to(device=dev, dtype=cd)  # [2, P]
+            h_inv = torch.rsqrt((h_re * h_re + h_im * h_im).sum(dim=-1, keepdim=True) + self.eps)
+            hu_re = h_re * h_inv
+            hu_im = h_im * h_inv
+
+            aff_mh = (
+                psi_g_re @ hu_re.transpose(0, 1) + psi_g_im @ hu_im.transpose(0, 1)
+            ) * inv_sqrt_p  # [M, 2]
+            hemi_assign_m = F.softmax((aff_mh / temp).clamp(-12.0, 12.0), dim=-1)  # [M, 2]
+            hemi_w_m = hemi_assign_m * gal_mass  # [M, 2]
+            hemi_mass = hemi_w_m.sum(dim=0, keepdim=True).transpose(0, 1)  # [2, 1]
+            hemi_mass_inv = 1.0 / hemi_mass.clamp_min(1e-4)
+            # Kadanoff block-spin bottom-up renormalization preserving exact order parameter C=R*Psi
+            ch_re = (hemi_w_m.transpose(0, 1) @ cg_re) * hemi_mass_inv  # [2, P]
+            ch_im = (hemi_w_m.transpose(0, 1) @ cg_im) * hemi_mass_inv  # [2, P]
+            psi_h_re, psi_h_im, r_hemi_raw = _unit_carrier_from_mean(ch_re, ch_im, self.eps)
+            r_hemi = r_hemi_raw * (hemi_mass > 1e-3).to(dtype=cd)  # [2, P]
+
+            # Asset-level hemisphere field [N, P]
+            asset_hemi = gal_assign @ hemi_assign_m  # [N, 2]
+            psi_ha_re_raw = asset_hemi @ psi_h_re
+            psi_ha_im_raw = asset_hemi @ psi_h_im
+            psi_ha_re, psi_ha_im, _ = _unit_carrier_from_mean(
+                psi_ha_re_raw, psi_ha_im_raw, self.eps
+            )
+            r_hemi_asset = (asset_hemi @ r_hemi).clamp(0.0, 1.0)  # [N, P]
+
+            # Global Universe Field (exact mass-weighted Kadanoff renormalization of 2 hemispheres)
+            uni_w = hemi_mass / hemi_mass.sum().clamp_min(1e-4)  # [2, 1]
+            cu_re = (uni_w * ch_re).sum(dim=0, keepdim=True)  # [1, P]
+            cu_im = (uni_w * ch_im).sum(dim=0, keepdim=True)  # [1, P]
+            psi_u_re, psi_u_im, r_universe = _unit_carrier_from_mean(cu_re, cu_im, self.eps)
+
+            # --- Top-Down Complex Phase Demodulation ---
+            # Exact unitary conjugate demodulations across Universe, Hemisphere, and Galaxy frames
+            d_u_re, _ = _complex_conj_mul(z1_re, z1_im, psi_u_re, psi_u_im)
+            d_h_re, _ = _complex_conj_mul(z1_re, z1_im, psi_ha_re, psi_ha_im)
+            # 1) Macro Wave: component phase-locked to Global Universe & Dual Hemisphere carriers
+            macro_re = 0.5 * (d_u_re * psi_u_re + d_h_re * psi_ha_re)
+            macro_im = 0.5 * (d_u_re * psi_u_im + d_h_re * psi_ha_im)
+
+            # 2) Galaxy Wave: meso-scale component of (z1 - macro) phase-locked to Galaxy field
+            rem1_re = z1_re - macro_re
+            rem1_im = z1_im - macro_im
+            d_g_rem_re, _ = _complex_conj_mul(rem1_re, rem1_im, psi_ga_re, psi_ga_im)
+            gal_wave_re = d_g_rem_re * psi_ga_re
+            gal_wave_im = d_g_rem_re * psi_ga_im
+
+            # 3) Pure Idiosyncratic Residual: exact remainder demodulated by conj(Psi_galaxy)
+            idio_raw_re = rem1_re - gal_wave_re
+            idio_raw_im = rem1_im - gal_wave_im
+            idio_re, idio_im = _complex_conj_mul(idio_raw_re, idio_raw_im, psi_ga_re, psi_ga_im)
+
+            # Cross-scale constructive alignment indicators in [-1, 1]
+            gal_align, _ = _complex_conj_mul(z1_hat_re, z1_hat_im, psi_ga_re, psi_ga_im)
+            hemi_align, _ = _complex_conj_mul(psi_ga_re, psi_ga_im, psi_ha_re, psi_ha_im)
+
+            # --- CrossScaleResonanceGate ---
+            gates = self.resonance_gate(
+                r_cell=r0_cell,
+                r_galaxy=r_gal_asset,
+                r_hemi=r_hemi_asset,
+                r_universe=r_universe,
+                galaxy_align=gal_align,
+                hemi_align=hemi_align,
+            )
+            # Re-synthesize holonic complex representation (scaled by 3 to match simplex sum=1)
+            hol_re = 3.0 * (
+                gates["w_macro"] * macro_re
+                + gates["w_galaxy"] * gal_wave_re
+                + gates["w_idio"] * idio_re
+            )
+            hol_im = 3.0 * (
+                gates["w_macro"] * macro_im
+                + gates["w_galaxy"] * gal_wave_im
+                + gates["w_idio"] * idio_im
+            )
+
+            # Scale energy conservation telemetry & loss
+            e_in = (z1_re * z1_re + z1_im * z1_im).mean(dim=-1)
+            e_recon = (hol_re * hol_re + hol_im * hol_im).mean(dim=-1)
+            cons = self.conservation_loss(
+                galaxy_assign=gal_assign,
+                valid_row_w=w_row,
+                q_re=q_re,
+                q_im=q_im,
+                h_re=h_re,
+                h_im=h_im,
+                energy_in=e_in,
+                energy_recon=e_recon,
+            )
+
+            # Residual blend gated by `blend_gamma` and active only for finite cross-sections (N>1)
+            g_blend = torch.tanh(self.blend_gamma.to(device=dev, dtype=cd)).unsqueeze(0)
+            g_eff = torch.where(has_xsec, g_blend, torch.zeros_like(g_blend)) * w_row
+            out_re = re_raw + g_eff * (hol_re - re_raw)
+            out_im = im_raw + g_eff * (hol_im - im_raw)
+            out_even = torch.stack((out_re, out_im), dim=-1).reshape(n_assets, d_even)
+            if self.has_odd_tail:
+                out_full = torch.cat((out_even, h_clean[:, d_even:]), dim=-1)
+            else:
+                out_full = out_even
+
+            # Zero out non-finite input rows fail-safe (0 NaNs)
+            out_full = out_full * w_row
+
+            e_macro = (
+                (macro_re * macro_re + macro_im * macro_im).mean(dim=-1, keepdim=True) * w_row
+            ).sum() * inv_n
+            e_gal = (
+                (gal_wave_re * gal_wave_re + gal_wave_im * gal_wave_im).mean(dim=-1, keepdim=True)
+                * w_row
+            ).sum() * inv_n
+            e_idio = (
+                (idio_re * idio_re + idio_im * idio_im).mean(dim=-1, keepdim=True) * w_row
+            ).sum() * inv_n
+            r0_mean = (r0_cell.mean(dim=-1, keepdim=True) * w_row).sum() * inv_n
+            r2_mean = (r_gal_asset.mean(dim=-1, keepdim=True) * w_row).sum() * inv_n
+            r3h_mean = (r_hemi_asset.mean(dim=-1, keepdim=True) * w_row).sum() * inv_n
+
+            diag: dict[str, Tensor] = dict(
+                r_scale0_cell=r0_mean.squeeze().to(dtype=orig_dt),
+                r_scale1_asset=r1_asset.mean().to(dtype=orig_dt),
+                r_scale2_galaxy=r2_mean.squeeze().to(dtype=orig_dt),
+                r_scale3_hemi=r3h_mean.squeeze().to(dtype=orig_dt),
+                r_scale3_universe=r_universe.mean().to(dtype=orig_dt),
+                g_galaxy_snr_mean=gates["g_galaxy_snr"].mean().to(dtype=orig_dt),
+                g_panic_brake_mean=gates["g_panic_brake"].mean().to(dtype=orig_dt),
+                g_resonance_mean=gates["g_resonance"].mean().to(dtype=orig_dt),
+                holonic_loss=cons["total"].to(dtype=orig_dt),
+                loss_galaxy_entropy=cons["loss_galaxy_entropy"].to(dtype=orig_dt),
+                loss_complex_ortho=cons["loss_complex_ortho"].to(dtype=orig_dt),
+                loss_energy_conservation=cons["loss_energy_conservation"].to(dtype=orig_dt),
+                galaxy_entropy_ratio=cons["galaxy_entropy_ratio"].to(dtype=orig_dt),
+                active_galaxies_eff=cons["active_galaxies_eff"].to(dtype=orig_dt),
+                macro_wave_energy=e_macro.squeeze().to(dtype=orig_dt),
+                galaxy_wave_energy=e_gal.squeeze().to(dtype=orig_dt),
+                idio_residual_energy=e_idio.squeeze().to(dtype=orig_dt),
+            )
+            if return_waves:
+                diag["macro_wave"] = (
+                    torch.stack((macro_re, macro_im), dim=-1)
+                    .reshape(n_assets, d_even)
+                    .to(dtype=orig_dt)
+                )
+                diag["galaxy_wave"] = (
+                    torch.stack((gal_wave_re, gal_wave_im), dim=-1)
+                    .reshape(n_assets, d_even)
+                    .to(dtype=orig_dt)
+                )
+                diag["idio_residual"] = (
+                    torch.stack((idio_re, idio_im), dim=-1)
+                    .reshape(n_assets, d_even)
+                    .to(dtype=orig_dt)
+                )
+                diag["galaxy_assign"] = gal_assign.to(dtype=orig_dt)
+
+            return out_full.to(dtype=orig_dt), diag
+
+
+@dataclass
+class HolonicAttachmentHandle:
+    """Reversible handle returned by `attach_holonic_multiscale_to_f2`."""
+
+    family: str
+    component: str
+    base_params: int
+    extra_params: int
+    overhead_pct: float
+    _detach_fn: Callable[[], None]
+    _detached: bool = False
+
+    def detach(self) -> None:
+        if not self._detached:
+            self._detach_fn()
+            self._detached = True
+
+
+def attach_holonic_multiscale_to_f2(
+    model: nn.Module,
+    *,
+    n_galaxies: int = 24,
+    gamma_init: float = 0.15,
+    affinity_temp: float = 0.50,
+    panic_threshold: float = 0.72,
+) -> HolonicAttachmentHandle:
+    """Reversibly attach `MultiScaleHolonicPhaseTower` onto F2 (`F2_holonic_multiscale`).
+
+    Leaves base `F2_super_champ` completely untouched unless explicitly attached. Hooks
+    pre-readout on `model.head`, propagates `modality_mask` / `modality_present` cleanly per
+    session, and surfaces `holonic_loss` + 4-scale Kuramoto coherence telemetry in `out`.
+    """
+    head = getattr(model, "head", None)
+    if head is None or not isinstance(head, nn.Module):
+        raise ValueError(f"{type(model).__name__} has no `head` module for holonic attachment")
+
+    reg: dict[str, bool] = getattr(model, "_holonic_attached_registry", None)  # type: ignore[assignment]
+    if reg is None:
+        reg = {}
+        model._holonic_attached_registry = reg  # type: ignore[attr-defined]
+    if reg.get("holonic_multiscale_f2", False):
+        raise RuntimeError("`holonic_multiscale_f2` is already attached to this model")
+    reg["holonic_multiscale_f2"] = True
+
+    base_params = sum(p.numel() for p in model.parameters())
+    ref_p = next(head.parameters())
+    hidden_dim = int(getattr(getattr(model, "config", None), "hidden_dim", 0))
+    if hidden_dim <= 0:
+        hidden_dim = int(getattr(head, "hidden_dim", 128))
+
+    cfg = HolonicMultiScaleConfig(
+        hidden_dim=hidden_dim,
+        n_galaxies=int(n_galaxies),
+        gamma_init=float(gamma_init),
+        affinity_temp=float(affinity_temp),
+        panic_threshold=float(panic_threshold),
+    )
+    tower = MultiScaleHolonicPhaseTower(cfg).to(device=ref_p.device, dtype=_calc_dtype(ref_p.dtype))
+    model.holonic_phase_tower = tower  # type: ignore[attr-defined]
+
+    mod_mask_box: list[Tensor | None] = []
+    step_diags: list[dict[str, Tensor]] = []
+
+    def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not inputs or not isinstance(inputs[0], Tensor):
+            return inputs
+        h_in = inputs[0]
+        mm = mod_mask_box[-1] if mod_mask_box else None
+        h_hol, diag = tower(h_in, modality_mask=mm)
+        step_diags.append(diag)
+        return (h_hol, *inputs[1:])
+
+    hook_handle = head.register_forward_pre_hook(_head_pre_hook)
+    orig_forward = model.forward
+    orig_forward_session = getattr(model, "forward_session", None)
+
+    def _extract_mm(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Tensor | None:
+        b_obj = kwargs.get("batch")
+        if b_obj is None and args and isinstance(args[0], Mapping):
+            b_obj = args[0]
+        if isinstance(b_obj, Mapping):
+            mm = b_obj.get("modality_mask")
+            if not isinstance(mm, Tensor):
+                mm = b_obj.get("modality_present")
+            if isinstance(mm, Tensor):
+                return mm
+        return None
+
+    def _inject_diags(out: Any, diags: list[dict[str, Tensor]]) -> Any:
+        if isinstance(out, dict) and diags:
+            last = diags[-1]
+            out["holonic_loss"] = torch.stack([d["holonic_loss"] for d in diags]).mean()
+            out["holonic_r_scale0"] = last["r_scale0_cell"]
+            out["holonic_r_scale1"] = last["r_scale1_asset"]
+            out["holonic_r_scale2"] = last["r_scale2_galaxy"]
+            out["holonic_r_scale3_hemi"] = last["r_scale3_hemi"]
+            out["holonic_r_scale3_universe"] = last["r_scale3_universe"]
+            out["holonic_panic_brake"] = last["g_panic_brake_mean"]
+            out["holonic_galaxy_entropy_ratio"] = last["galaxy_entropy_ratio"]
+        return out
+
+    def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        mod_mask_box.clear()
+        step_diags.clear()
+        mod_mask_box.append(_extract_mm(args, kwargs))
+        try:
+            out = orig_forward(*args, **kwargs)
+            return _inject_diags(out, step_diags)
+        finally:
+            mod_mask_box.clear()
+            step_diags.clear()
+
+    model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
+
+    if callable(orig_forward_session):
+
+        def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+            mod_mask_box.clear()
+            step_diags.clear()
+            mod_mask_box.append(_extract_mm(args, kwargs))
+            try:
+                out = orig_forward_session(*args, **kwargs)
+                return _inject_diags(out, step_diags)
+            finally:
+                mod_mask_box.clear()
+                step_diags.clear()
+
+        model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
+
+    after_params = sum(p.numel() for p in model.parameters())
+    extra_params = after_params - base_params
+
+    def _detach() -> None:
+        hook_handle.remove()
+        model.forward = orig_forward  # type: ignore[method-assign]
+        if callable(orig_forward_session):
+            model.forward_session = orig_forward_session  # type: ignore[method-assign]
+        if hasattr(model, "holonic_phase_tower"):
+            delattr(model, "holonic_phase_tower")
+        reg["holonic_multiscale_f2"] = False
+
+    return HolonicAttachmentHandle(
+        family="holographic_brain",
+        component="holonic_multiscale_f2",
+        base_params=int(base_params),
+        extra_params=int(extra_params),
+        overhead_pct=100.0 * float(extra_params) / float(max(base_params, 1)),
+        _detach_fn=_detach,
+    )
