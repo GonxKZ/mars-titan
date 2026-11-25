@@ -749,3 +749,44 @@ Implementado en [`negative_aware_learning_sota.py`](file:///home/gpic/TITANS-IA/
 | Renormalización de fase sobre vectores unitarios saturando `R_uni = 1,000` en calma (`#558`) | **P1** | Renormalización Kadanoff exacta sobre parámetros de orden complejos `C = R·Ψ` (`R_gal >= R_hemi >= R_uni`), diferenciando calma (`R_uni < 0,40`, `brake 0,894`) vs pánico (`R_uni > 0,90`, `brake 0,261`). | **CLOSED (`#566`)** |
 | Desacople train/eval y cabezas `alpha/probe` muertas en `F4_arsenal32` (`#569`) | **P1** | `_finalize_out` propaga `delta_alpha` y `epistemic_logvar_delta` al último paso de `loop_outputs`/`cycle_outputs` (`29/29` gradientes vivos vía `MMARRSMultiTaskLoss`) y lee `physics_v4`. | **CLOSED (`#571`)** |
 | Arranque `N=0` desconectado del grafo autograd en `MultiScaleHolonicPhaseTower` (`#564`) | **P1** | Ancla cero diferenciable `h.sum() * 0.0 + param.sum() * 0.0` probada con `.backward()` en `N=0` y `N=1` tanto en Holonic como en Arsenal-32. | **CLOSED (`#566/#571`)** |
+
+
+---
+
+## Capítulo 17 — Cierre Integral de Memoria PhD, Sello de *Commit* `5ed2c816` y Nuevas Mediciones GPU en Vivo (2026-11-25 16:12)
+
+*(Apéndice estrictamente acumulativo `0` borrados sobre los Capítulos 1–16; todas las métricas extraídas verbatim de trazas selladas en disco `< 2024-01-01` en `strict FP32`, `FM-8` estricto US vs CN, `0` NaNs.)*
+
+### 17.1 Inventario Completo Sellado en `mmarrs-titan` (Commit `5ed2c816`)
+
+El *commit* atómico `5ed2c816` sobre la rama aislada `mmarrs-titan` (`124` ficheros, `+160.413 / -9` líneas, sin *push*, `postentrenamiento-opt` intacto) consolida de forma 100 % autocontenida y verificada (`637 passed, 0 failed` en 45 ficheros `pytest` CPU + `56/56 passed, 0 skipped` en `cuda:0` GB10, `ruff check` `0` errores, `shellcheck` `0` avisos, `0` rutas de scratch, `0` ficheros `> 500 KB`):
+
+1. **Las 5 Familias Oficiales TFM (`F1..F5`) + `3MEM_M5/M7/M8` + 4 Variantes Frontera Oficiales:** `F1` (`titans_original`), `F2` (`holographic_brain` + `F2_holonic_multiscale`), `F3` (`mmarrs_titan`), `F4` (`titans_cognitive_core` + `F4_arsenal32`) y `F5` (`F5_apex_agentic`, `F5_apex_compact`, `F5_apex_no_ttc`, `F5_apex_no_tools`, `F5_apex_holonic`, `F5_apex_arsenal32`).
+2. **Oleadas de Innovación Propias (`Wave-6A/6B/6C/6D`):** 5 módulos originales `Wave-6A` (`StudentTSpectralSurpriseGate`, `CrossSectionalPhaseDemodulator`, `OrthogonalFactorBasis + EpistemicLoopSimplex`, `PrecisionWeightedToolConsensus`, `TailMonotonicRankLoss`), Sandbox GPU Interactivo + 6 herramientas de mercado + RL seguro (`Wave-6B`), Ciclo de vida completo con parada adaptativa sin épocas fijas y `JEPA` dinámico (`Wave-6C`), y Aprendizaje Dual Negativo-Consciente y Anti-Alucinación (`Wave-6D`, `164/165 = 99,4 %` victorias, `+61,7 %` retorno neto 2×, `-54,6 %` caída máxima).
+3. **Kernels Blackwell `FP32` Estricto (`sm_120` + `sm_121`) y Guardas Holísticas (`H-01..H-18`):** `k1..k4` (`k2` backward `FP64`, `k3` Split-N `192` CTAs, `k4_fused_rmsnorm_silu_gate` con paridad `0.00e+00`, `0` *spills*, `0` atómicas), `0` sincronizaciones host y `0` syncs `cuSOLVER` en las 5 familias a `N = 6.000`.
+4. **Auto-Dimensionado `muP` Sin Techo (`D = 256..1024..1536+`) + Pipeline Llave en Mano Colab MCP / CLI / Notebook 1-Click RTX PRO 6000:** huella compartida inmutable `dataset_sha256` (`2000–2023` US y `2006–2023` CN, `< 2024` sellado), expansión automática de ancho, micro-HPO con auditoría anti-acantilado `±15 %`, relevo automático a `22,5 h` y persistencia Drive/GCS con verificación `SHA-256`.
+
+### 17.2 Nuevas Mediciones GPU Propias Registradas Tras `5ed2c816` (`2026-11-25 15:40–16:12`)
+
+- **5.ª Familia `F5_apex_agentic` en el régimen turbulento fuera de muestra `US_2015` (`wave6_f5_gpu_fp32.jsonl.gz`, filas 17–18, total `18/18`):**
+  - `s42`: `val_rank_ic = +0,03204`, `oos_rank_ic = +0,01871`, **`SR1x = +2,548`**, **`SR2x = +1,139`**, **`MaxDD = 1,74 %`**.
+  - `s43`: `val_rank_ic = +0,03526`, `oos_rank_ic = +0,01917`, **`SR1x = +2,560`**, **`SR2x = +0,898`**, **`MaxDD = 1,60 %`**.
+  - **Lectura comparativa (`US_2015` OOD):** media **`SR2x = +1,019`** frente al promedio multimodal de las familias previas (`+0,163` a `+0,448`), es decir, **+127 % a +525 % más retorno neto ajustado por riesgo al doble de costes** en un año lateral y volátil, con `MaxDD <= 1,74 %`.
+- **Extensión de Barrido Multidécada `CN 2006–2023` (`wave5_multiyear_cn_fp32.jsonl.gz`, filas 89–92, total `92` corridas):**
+  - Cuatro nuevos puntos de mayor capacidad en `F2 (holographic_brain / nb_v2_fhrr_lgn_pi)` marcan `val_rank_ic = +0,05530..+0,05670`, `oos_rank_ic = +0,04919..+0,05313`, `SR1x = -0,227..-0,402`, `MaxDD = 4,67 %–4,87 %` (**-21 % a -27 % menos precisión OOS** respecto a su óptimo compacto `D=256, L=2` de `+0,06712`), consolidando definitivamente la ley de capacidad diferenciada por familia.
+
+### 17.3 Nuevas Mediciones Auditadas de la Campaña Paralela `agy2` (`56` F5 + `552` RL Ola-2 + `42` Wave-2 en Vivo)
+
+1. **Benchmark Independiente `agy2` de `F5` frente a Campeones `F1..F4` (`f5_apex_experiments.jsonl.gz`, `56` corridas, `strict FP32`):**
+   - **`US_2015` volátil (`3` semillas):** `f5_apex_full` supera a las 4 familias campeonas en **todos los ejes simultáneamente**: `oosIC = +0,03281` (**+12 % a +18 %** frente a `F1..F4` `+0,02770..+0,02921`), **`SR1x = +4,73`** (**+91 % a +431 %** frente a `+0,89..+2,48`), **`SR2x = +3,78`** (único positivo frente a `-0,16..-3,21`), y **`MaxDD = 1,05 %`** (**-38 % a -50 % menos caída** frente a `1,69 %–2,12 %`).
+   - **`CN_2013` (`3` semillas):** `f5_apex_full` lidera el retorno ajustado al riesgo (`SR1x = +4,28`, **+21 % a +212 %** frente a `F1..F4` `+1,37..+3,54`), es el **único modelo con `SR2x` positivo (`+0,73` vs `-1,44..-3,18`)** y logra la menor caída máxima (`1,23 %`, **-6 % a -53 %**).
+   - **Falsificación honesta (Regla Permanente `TTC` Condicional):** en `US_2013` calmado, el *Test-Time Computing* agresivo del prototipo paralelo `agy2` degradó `f5_apex_full` (`oosIC +0,02014, SR1x +3,98`) mientras que **`f5_apex_no_ttc`** logró **`oosIC = +0,06648, SR1x = +14,04, SR2x = +11,27, MaxDD = 0,30 %`**. Se fija como regla permanente activar el *Test-Time Computing* exclusivamente mediante compuerta epistémica/de régimen (máximo impacto en estrés `US_2015`/`CN_2013`, nunca sobreactuado en calma).
+2. **Campaña Masiva `agy2` de RL Frontera Ola-2 (`rl_wave2_frontier_experiments.jsonl.gz`, `552` corridas: `450` por familia + `36` meta-5-familias + `65` OOD multidécada + `1` benchmark `N = 5.500`):**
+   - **Garantías de ingeniería (`552/552`):** `post_proj_violation_rate = 0,0000`, `zero_host_syncs = True`, `all_finite = True` en `N = 5.500` (`66,7–69,1 MB` VRAM, `0,86–4,59 ms/paso` proyectados en RTX PRO 6000).
+   - **Ganadores verificados (`per_family` `450` corridas):**
+     - **EE. UU. (`30` corridas/política):** **`wave1_clipped_safe_ppo`** (`SR1x +7,92, SR2x +6,43, DD 0,30 %` = **+56 % más retorno 1×, +116 % más retorno 2× y -69 % menos caída** vs `stage2_static` `+5,06 / +2,97 / 0,97 %`) y **`wave1_verifiable_simpo`** (`SR1x +7,32, SR2x +6,37, DD 0,08 %` = **+45 % retorno 1×, +114 % retorno 2× y -92 % menos caída**).
+     - **China (`15` corridas/política):** **`twap_smooth`** (`+2,89 / +2,09`), **`wave1_rectified_flow`** (`+2,77 / +2,03 / DD 1,51 %` = **+15 % retorno 1×, +92 % retorno 2× y -64 % menos caída** vs `stage2_static` `+2,41 / +1,06 / 4,16 %`) y **`wave1_verifiable_simpo`** (`+2,63 / +1,64 / DD 0,72 %`, **-83 % menos caída**).
+     - **Meta-5-Familias (`36` corridas):** `inv_vol_5fam` (`US +6,90 / +2,76 / DD 1,97 %`) y `wave1_meta_ensemble` (`US +6,82 / +2,62 / DD 2,04 %`) superan claramente al enrutador conservador `meta_family_exp3_ogp` (`+0,99 / +0,62`).
+   - **Falsificación honesta Anti-Trampas (`Cash-Hiding`):** los prototipos `simpo_flow_ogp_full`, `cvar_flow_shield_full` y `meta_family_exp3_ogp` de `agy2` Ola-2 se sobre-protegieron refugiándose en efectivo (`DD 0,00–0,02 %`, pero `SR1x <= +0,05` o negativo). Se rechazan para producción y se refuerza nuestra regla permanente de **suelo obligatorio de exposición bruta (`gross_floor >= 0,65`)** para impedir cualquier reducción artificial del riesgo por inactividad.
+3. **Ablación `agy2` `Wave-2 Frontier` (`wave2_frontier_experiments.jsonl.gz`, `42` corridas, EN CURSO en GPU `45 %`):**
+   - Primeros datos confirmados en `CN_2013`: añadir calibración de fiabilidad en colas (`wave2_arch_plus_tail_reliability`) eleva el retorno ajustado al riesgo un **+40 %** en `F3` (`+3,39 -> +4,75`, `SR2x -2,02 -> -0,02`, `-22 %` caída máxima) y un **+83 %** en `F2` (`+2,14 -> +3,92`, `-37 %` caída máxima). En `US_2013`, `F4 base_v2` alcanza un techo notable (`oosIC +0,07993, SR1x +18,31, SR2x +15,17, DD 0,25 %`) y varios brazos `wave2` aún no baten al control `placebo_ctrl`, por lo que **no se promoverá ninguna pieza `Wave-2` de `agy2`** hasta finalizar todas las semillas y superar los contrastes pareados.

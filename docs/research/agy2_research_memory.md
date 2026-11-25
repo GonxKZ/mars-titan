@@ -124,3 +124,30 @@ Ningún artefacto de `agy2` se fusionó a ciegas: cada pieza fue sometida a audi
   - **`US` (`n_tr=160`):** `F1` (`OOS +0,07048, SR1x +10,71, SR2x +7,08`), `F2` (`OOS +0,06959, SR1x +12,36, SR2x +8,35`), `F3` (**`OOS +0,07933, SR1x +12,83, SR2x +8,42`**), `F4` (`OOS +0,07431, SR1x +13,70, SR2x +8,99`).
   - **`CN` (`n_tr=240`):** `F1` (`OOS +0,08674, SR1x +8,08, SR2x +1,98`), `F2` (**`val +0,09270, OOS +0,09638, SR1x +7,78, SR2x +0,69`**), `F3` (`OOS +0,07667, SR1x +5,14`), `F4` (`OOS +0,08856, SR1x +7,53, SR2x +0,28`).
 - **Prueba Empírica de No Estacionariedad en 24 Años Sin Ponderación por Recencia:** Entrenar todos los años (`2000–2022`) con peso uniforme diluye los regímenes estructurales recientes; integrar `recency_half_life ∈ {None, 1260, 756}` días hábiles en `scripts/full_dataset_autosize_hpo_fp32.py` y `docs/research/rtx_pro_6000_champions_manifest.json.gz` resuelve la no estacionariedad sin perder cobertura de crisis (`2008/2015/2020/2022`).
+
+
+---
+
+## 6. Campañas Nocturna y Vespertina `agy2` (2026-11-25 16:12): `F5 Apex` (`56` corridas), `RL Wave-2` (`552` corridas) y `Wave-2 Frontier` (`42` corridas EN CURSO)
+
+*(Auditoría directa sobre las trazas en disco `scratch/carbon_swarm/results/f5_apex_experiments.jsonl.gz`, `rl_wave2_frontier_experiments.jsonl.gz` y `wave2_frontier_experiments.jsonl.gz`; sello `< 2024-01-01`, `strict FP32`, `0` NaNs.)*
+
+### 6.1 Benchmark Independiente `F5 Apex` (`56` corridas, `US_2013`, `US_2015`, `CN_2013`)
+
+- **`US_2015` (estrés fuera de muestra, `3` semillas):** `f5_apex_full` domina a las 4 familias campeonas (`F1..F4`): `oosIC = +0,03281` (**+12 % a +18 %**), `SR1x = +4,73` (**+91 % a +431 %**), `SR2x = +3,78` (único positivo frente a `-0,16..-3,21`) y `MaxDD = 1,05 %` (**-38 % a -50 % menos caída**).
+- **`CN_2013` (`3` semillas, timbre `10 bps`):** `f5_apex_full` encabeza la rentabilidad ajustada al riesgo (`SR1x = +4,28`, **+21 % a +212 %** sobre `F1..F4`), es el único brazo con `SR2x` positivo (`+0,73`) y registra el menor `MaxDD` (`1,23 %`, **-6 % a -53 %**).
+- **Falsificación honesta (`US_2013` calmado):** el *Test-Time Computing* agresivo del prototipo paralelo `agy2` degradó `f5_apex_full` (`oosIC +0,02014, SR1x +3,98`) mientras que **`f5_apex_no_ttc`** obtuvo **`oosIC +0,06648, SR1x +14,04, SR2x +11,27, MaxDD 0,30 %`** (y eliminar `3mem` o `vsa_dca` en `CN` / `agentic_tools` en `US_2015` colapsó las corridas a `0,0`). **Regla adoptada:** compuerta condicional de régimen/incertidumbre para el *Test-Time Computing* en `F5`.
+
+### 6.2 RL Frontera Ola-2 (`552` corridas: `450` `per_family` + `36` `meta_5fam` + `65` `multidecade_ood` + `1` `full_univ`)
+
+- **Benchmark `full_univ` (`N = 5.500`, `strict FP32`):** `zero_host_syncs = True`, `all_finite = True`, `post_proj_violation_rate = 0,0000` en `552/552` corridas; consumo `66,7–69,1 MB` VRAM y latencia proyectada en **RTX PRO 6000** de `0,865 ms` (`market_toolkit_mt1_mt6`) a `4,594 ms` (`simpo_flow_ogp_full`).
+- **Ganadores confirmados (`per_family`, `450` corridas):**
+  - **EE. UU. (`n = 30`):** `wave1_clipped_safe_ppo` (`SR1x +7,92, SR2x +6,43, DD 0,30 %`, **+56 % SR1x / +116 % SR2x / -69 % DD** vs `stage2_static`) y `wave1_verifiable_simpo` (`SR1x +7,32, SR2x +6,37, DD 0,08 %`, **+45 % SR1x / +114 % SR2x / -92 % DD**).
+  - **China (`n = 15`):** `twap_smooth` (`+2,89 / +2,09`), `wave1_rectified_flow` (`+2,77 / +2,03 / DD 1,51 %`, **+15 % SR1x / +92 % SR2x / -64 % DD**) y `wave1_verifiable_simpo` (`+2,63 / +1,64 / DD 0,72 %`, **-83 % DD**).
+  - **`meta_5fam` (`n = 36`):** `inv_vol_5fam` (`US +6,90 / +2,76 / DD 1,97 %`) y `wave1_meta_ensemble` (`US +6,82 / +2,62 / DD 2,04 %`).
+- **Falsificación honesta (`REJECT` por sobre-conservadurismo / *cash-hiding*):** `simpo_flow_ogp_full`, `cvar_flow_shield_full` y `meta_family_exp3_ogp` de `agy2` Ola-2 redujeron el riesgo escondiéndose en liquidez (`DD 0,00–0,02 %`, pero `SR1x <= +0,05` o negativo en `per_family` y `multidecade_ood`). Quedan **RECHAZADOS**; en producción se exige siempre suelo mínimo de exposición (`gross_floor >= 0,65`).
+
+### 6.3 `Wave-2 Frontier` (`42` corridas, EN CURSO en GPU `sm_121`)
+
+- En **`CN_2013`**, `wave2_arch_plus_tail_reliability` mejora la rentabilidad ajustada al riesgo de **`F3` en `+40 %`** (`+3,39 -> +4,75`, `SR2x -2,02 -> -0,02`, `-22 %` caída) y de **`F2` en `+83 %`** (`+2,14 -> +3,92`, `-37 %` caída).
+- En **`US_2013`**, `F4 base_v2` marca `oosIC +0,07993, SR1x +18,31, SR2x +15,17, DD 0,25 %` y varios brazos `wave2` no superan a `placebo_ctrl`. **Estado:** `INVESTIGATE` (en curso en `tmux: agy2`, sin promoción hasta cierre multi-semilla y superación de placebo).
