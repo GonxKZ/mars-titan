@@ -1,38 +1,48 @@
 #!/usr/bin/env python3
-"""22.5-Hour Crash-Resilient Google Colab G4 (RTX PRO 6000 sm_120) Relay & Persistence Orchestrator.
+"""22.5-Hour Crash-Resilient Dual-Node Google Colab G4 (RTX PRO 6000 sm_120) Relay Orchestrator.
 
 Wraps `scripts/launch_colab_rtx_pro_6000_mps.sh` with full Colab Pro+ / AI Ultra operational
-hardening so multi-day strict-FP32 campaigns run at near-100% GPU saturation with ZERO lost
-checkpoints, ZERO Drive FUSE random-I/O stalls, and ZERO wasted CCUs:
+hardening AND zero-collision simultaneous 2-notebook execution (`--node node_a_us` +
+`--node node_b_cn`) so multi-day strict-FP32 campaigns run at near-100% GPU saturation with ZERO
+write races, ZERO lost checkpoints, ZERO Drive FUSE random-I/O stalls, and ZERO wasted CCUs:
 
-  1. Pre-flight GPU / CUDA / Triton / SSD (`>= 40 GiB` free) check + `machine_fingerprint.json`
-     + strict `FP32` env assertions (`NVIDIA_TF32_OVERRIDE=0`, `allow_tf32=0`, `autocast=0`)
-     + `< 2024` (`epoch_day < 19723`) immutable holdout seal verification.
-  2. Fast Local SSD Staging (`0` random I/O over Drive FUSE): copies compressed pre-2024 US
-     (`2000-2023`) & CN (`2006-2023`) bundles from Google Drive -> local `/content/work` SSD,
-     safely unpacks (path-traversal guarded), and cleans finished unpacked intermediate shards
-     to keep `free_gib >= 40`.
-  3. Triton & Native `.so` Cache Persistence keyed by `(git_commit, sm_target)` + crash-safe
-     Optuna `JournalStorage` atomic restore & mirroring to Drive.
-  4. Background Periodic Atomic Sync Daemon (`every N min`, `.tmp -> os.replace`) persisting
-     100% of machine outputs (checkpoints/weights, `.npz`, `.jsonl.gz`, 14-gate certification,
-     PhD observability reports, logs, Optuna journal, cache) + SHA-256 `export_manifest.json`
-     verification (+ optional `--gcs-bucket` / `--rclone-remote`).
-  5. 22.5-hour Graceful Watchdog + `SIGTERM`/`SIGINT` barrier -> child process-group `SIGTERM`
-     -> final verified SHA-256 atomic sync -> `relay_resume_state.json` -> opt-in
-     `--auto-unassign` (`google.colab.runtime.unassign()` ONLY after verified final sync!).
-  6. 100% testable CPU-only `--dry-run` and `--smoke-local` modes without a Colab runtime.
+  1. Zero-Collision Dual-Node Isolation (`--node {node_a_us,node_b_cn,single}`):
+     - `node_a_us`: owns FULL US (`2000-2023`, `<2024` sealed) -> writes strictly to
+       `<drive_root>/node_a_us/` & `<work_root>/node_a_us/` (own Triton/Inductor cache,
+       Optuna `JournalStorage`, checkpoints, `locked_full_dataset_manifest_US.json`,
+       `export_manifest.json`, and GCS/rclone prefix `node_a_us/<campaign_id>`).
+     - `node_b_cn`: owns FULL CN (`2006-2023`, `<2024` sealed, T+1 + 10 bps stamp duty +
+       CSI 300) -> writes strictly to `<drive_root>/node_b_cn/` & `<work_root>/node_b_cn/`
+       with ZERO overlapping writable paths vs Node A even on shared Drive or GCS!
+     - `single`: backward-compatible single-node layout (`US`, `CN`, or `ALL`).
+  2. True Uncapped Learning-Driven Convergence (`--stop-mode adaptive_learning`,
+     `--max-epochs-safety 500`): NEVER cuts off a family while `val_composite` improves;
+     trains until genuine statistical convergence + WSD warmdown + SWA + best-checkpoint restore,
+     automatically resuming across 22.5h relays after ephemeral SSD recycles.
+  3. Full Wave-6 / Wave-7 Parity: forwards `--node-id`, `--suite`, `--max-epochs-safety`,
+     `--enable-noise-purity`, `--enable-jepa-pretrain`, `--enable-negative-aware`,
+     `--enable-wave7-noise-rejection`, `--enable-wave6b-rl`, `--enable-wave6c-post`,
+     `--enable-autosize`, `--gross-floor`, and matched baseline `--innovations-off`.
+  4. Verified `--merge-nodes` Final PhD Leaderboard Builder: verifies 100% SHA-256 integrity
+     of BOTH `node_a_us` and `node_b_cn` `export_manifest.json` files + `<2024` seal + strict
+     FM-8 market isolation (NEVER mixes US/CN training weights) and builds unified JSON +
+     Markdown leaderboards.
+  5. 100% testable CPU-only `--dry-run`, `--smoke-local`, `--estimate-budget`, and
+     `--merge-nodes` modes without a Colab runtime.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
 import gzip
 import hashlib
 import json
+import math
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -57,12 +67,139 @@ DEFAULT_GB10_CONFIG = REPO_ROOT / "configs" / "hardware" / "dgx_gb10_128gb_fp32_
 PRE_2024_EPOCH_DAY_LIMIT = 19723  # 2024-01-01 (strictly < 19723)
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000"
 DEFAULT_WORK_ROOT = "/content/work"
+DEFAULT_MAX_EPOCHS_SAFETY = 500
+DEFAULT_GROSS_FLOOR = 0.65
+DEFAULT_TARGET_VRAM_UTIL = 0.85
+SM120_TOTAL_VRAM_GB = 96.0
+SM120_MIN_HEADROOM_GB = 12.0
+SM120_MAX_PACKED_VRAM_GB = SM120_TOTAL_VRAM_GB - SM120_MIN_HEADROOM_GB  # 84.0 GB safety floor
+# Real measured Wave-7I SelectiveCkpt activation reduction (-45.3% => 0.547x activations;
+# weights + grads + AdamW states stay 1.0x undiscounted!).
+SELECTIVE_CKPT_ACT_FACTOR = 0.547
+
+VALID_NODES: tuple[str, ...] = ("single", "node_a_us", "node_b_cn")
+NODE_MARKET_CONTRACT: dict[str, str | None] = {
+    "single": None,
+    "node_a_us": "US",
+    "node_b_cn": "CN",
+}
+VALID_SUITES: tuple[str, ...] = ("champions", "full_tfm_ablation", "baselines_only", "rl_only")
+VALID_MODES: tuple[str, ...] = ("cli", "notebook", "tmux", "nohup")
+VALID_STOP_MODES: tuple[str, ...] = ("adaptive_learning", "fixed")
+
+# Locked Phase-2 CLI contract with `launch_colab_rtx_pro_6000_mps.sh` (#586+#589+Wave-7F/7H/8E)
+WAVE7_LOCKED_LAUNCHER_FLAGS: frozenset[str] = frozenset(
+    {
+        "--node-id",
+        "--suite",
+        "--max-epochs-safety",
+        "--enable-noise-purity",
+        "--no-enable-noise-purity",
+        "--enable-wave7-noise-rejection",
+        "--no-enable-wave7-noise-rejection",
+        "--enable-interloop",
+        "--no-enable-interloop",
+        "--enable-consciousness",
+        "--no-enable-consciousness",
+        "--enable-riemannian-gauge",
+        "--no-enable-riemannian-gauge",
+        "--enable-wave6b-rl",
+        "--no-enable-wave6b-rl",
+        "--enable-wave6c-post",
+        "--no-enable-wave6c-post",
+        "--master-v8-dir",
+        "--gross-floor",
+        "--innovations-off",
+        "--gpu-preload-sessions",
+        "--target-vram-util",
+    }
+)
+
+
+def introspect_launcher_flags(launcher_path: Path) -> set[str]:
+    """Parse `--flag` CLI options (incl. `|` aliases) in `launch_colab_rtx_pro_6000_mps.sh`."""
+    if not launcher_path.is_file():
+        return set()
+    txt = launcher_path.read_text(encoding="utf-8")
+    flags: set[str] = set()
+    for pat_group in re.findall(
+        r"^\s*(--[a-z0-9-]+(?:\|--[a-z0-9-]+)*)\)", txt, flags=re.MULTILINE
+    ):
+        for tok in pat_group.split("|"):
+            t = tok.strip()
+            if t.startswith("--"):
+                flags.add(t)
+    return flags
+
+
+def check_launcher_cli_parity(
+    launcher_path: Path = DEFAULT_LAUNCHER,
+    stage6_path: Path | None = None,
+) -> dict[str, Any]:
+    """Audit CLI flag parity between orchestrator locked Wave-7/8 contract, launcher, & Stage-6."""
+    supported = introspect_launcher_flags(launcher_path)
+    missing_launcher = sorted(WAVE7_LOCKED_LAUNCHER_FLAGS - supported)
+    s6_p = (
+        stage6_path
+        if stage6_path is not None
+        else (REPO_ROOT / "scripts" / "train_and_certify_5families_fp32.py")
+    )
+    s6_required = (
+        "--stop-mode",
+        "--max-epochs-safety",
+        "--node-id",
+        "--gross-floor",
+        "--enable-wave7-noise-rejection",
+        "--enable-interloop",
+        "--enable-consciousness",
+        "--enable-riemannian-gauge",
+        "--master-v8-dir",
+        "--enable-jepa-pretrain",
+        "--enable-negative-aware",
+        "--enable-wave6b-rl",
+        "--enable-wave6c-post",
+        "--innovations-off",
+        "--gpu-preload-sessions",
+        "--artifact-dir",
+    )
+    s6_txt = s6_p.read_text(encoding="utf-8") if s6_p.is_file() else ""
+    missing_s6 = [f for f in s6_required if f not in s6_txt]
+    return {
+        "launcher_path": str(launcher_path),
+        "launcher_supported_count": len(supported),
+        "wave7_contract_flags": sorted(WAVE7_LOCKED_LAUNCHER_FLAGS),
+        "missing_in_launcher": missing_launcher,
+        "launcher_full_wave7_parity": len(missing_launcher) == 0,
+        "missing_in_stage6": missing_s6,
+        "stage6_full_wave7_parity": len(missing_s6) == 0,
+    }
 
 # Suffixes/files explicitly mirrored back to Drive (plus any file inside run_output_dir)
 _EXCLUDE_SYNC_SUFFIXES = (".tmp", ".part", ".lock")
 _EXCLUDE_DIR_NAMES = ("__pycache__", "mps_runtime")
 # Control metadata written atomically after payload hashing (excluded to avoid circular SHA drift)
 _CONTROL_METADATA_FILES = frozenset({"export_manifest.json", "relay_resume_state.json"})
+
+_FORBIDDEN_NOTEBOOK_SECRETS: tuple[str, ...] = (
+    "sk-",
+    "AIza",
+    "ghp_",
+    "github_pat_",
+    "BEGIN PRIVATE KEY",
+    "AWS_SECRET_ACCESS_KEY=",
+    "HF_TOKEN=hf_",
+)
+_FORBIDDEN_NOTEBOOK_PATHS: tuple[str, ...] = (
+    "/home/gpic/",
+    "/home/gonzalo/",
+    "scratch/phase2_lab",
+    "scratch/carbon_swarm",
+    "/scratch/",
+)
+_FORBIDDEN_NOTEBOOK_CODE: tuple[str, ...] = (
+    "class MMARRS",
+    "class MarsTitan",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +300,198 @@ def assert_pre_2024_seal(
             assert_pre_2024_seal(item, day_limit=day_limit, path=f"{path}[{idx}]")
 
 
+# ---------------------------------------------------------------------------
+# 1B. Zero-Collision Dual-Node Layout & FM-8 Market Isolation Contract
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NodeIsolationLayout:
+    """Complete isolated writable & read-only path layout for one Colab node."""
+
+    node: str
+    effective_market: str
+    campaign_id: str
+    cache_key: str
+    drive_node_root: Path
+    drive_run_dir: Path
+    drive_bundles_dir: Path
+    drive_cache_dir: Path
+    drive_optuna_journal: Path
+    drive_resume_path: Path
+    drive_export_manifest: Path
+    drive_node_export_manifest: Path
+    drive_locked_manifest: Path | None
+    local_node_root: Path
+    local_run_dir: Path
+    local_staging_dir: Path
+    local_mat_dir: Path
+    local_cache_dir: Path
+    local_triton_dir: Path
+    local_inductor_dir: Path
+    local_optuna_journal: Path
+    remote_subpath: str
+    drive_master_v8_dir: Path
+    drive_master_v8_cache_dir: Path
+
+    def writable_paths(self) -> tuple[Path, ...]:
+        paths: list[Path] = [
+            self.drive_node_root,
+            self.drive_run_dir,
+            self.drive_cache_dir,
+            self.drive_optuna_journal,
+            self.drive_resume_path,
+            self.drive_export_manifest,
+            self.drive_node_export_manifest,
+            self.drive_master_v8_dir,
+            self.drive_master_v8_cache_dir,
+            self.local_node_root,
+            self.local_run_dir,
+            self.local_staging_dir,
+            self.local_mat_dir,
+            self.local_cache_dir,
+            self.local_triton_dir,
+            self.local_inductor_dir,
+            self.local_optuna_journal,
+        ]
+        if self.drive_locked_manifest is not None:
+            paths.append(self.drive_locked_manifest)
+        return tuple(paths)
+
+
+def resolve_effective_market(node: str, market: str) -> str:
+    """Enforce FM-8 node-market binding (`node_a_us` -> US only, `node_b_cn` -> CN only)."""
+    if node not in VALID_NODES:
+        raise ValueError(f"Invalid --node {node!r}; expected one of {VALID_NODES}")
+    mkt_u = str(market).strip().upper()
+    if mkt_u not in ("US", "CN", "ALL"):
+        raise ValueError(f"Invalid --market {market!r}; expected US, CN, or ALL")
+    bound = NODE_MARKET_CONTRACT[node]
+    if bound is None:
+        return mkt_u
+    if mkt_u == "ALL" or mkt_u == bound:
+        return bound
+    raise ValueError(
+        f"FM-8 node-market violation: --node {node} owns market {bound} exclusively "
+        f"(cannot run market={mkt_u!r})!"
+    )
+
+
+def resolve_node_isolation_layout(
+    *,
+    drive_root: Path,
+    work_root: Path,
+    campaign_id: str,
+    node: str,
+    cache_key: str,
+    market: str,
+) -> NodeIsolationLayout:
+    """Resolve zero-collision Drive, local SSD, cache, Optuna, and remote paths for a node."""
+    eff_mkt = resolve_effective_market(node, market)
+    if node == "single":
+        drive_node_root = drive_root
+        local_node_root = work_root
+        optuna_fname = f"{campaign_id}_journal.log"
+        remote_subpath = campaign_id
+    else:
+        drive_node_root = drive_root / node
+        local_node_root = work_root / node
+        optuna_fname = f"{campaign_id}_{node}_journal.log"
+        remote_subpath = f"{node}/{campaign_id}"
+
+    drive_run_dir = drive_node_root / "runs" / campaign_id
+    drive_cache_dir = drive_node_root / "cache" / cache_key
+    drive_optuna_journal = drive_node_root / "optuna" / optuna_fname
+    drive_resume_path = drive_run_dir / "relay_resume_state.json"
+    drive_export_manifest = drive_run_dir / "export_manifest.json"
+    drive_node_export_manifest = (
+        drive_node_root / "export_manifest.json" if node != "single" else drive_export_manifest
+    )
+    drive_locked_manifest = (
+        drive_node_root / f"locked_full_dataset_manifest_{eff_mkt}.json"
+        if eff_mkt in ("US", "CN")
+        else None
+    )
+
+    # Read-only bundles lookup: prefer node-local bundles if present, else shared read-only bundles/
+    node_bundles = drive_node_root / "bundles"
+    drive_bundles_dir = node_bundles if node_bundles.is_dir() else (drive_root / "bundles")
+
+    local_run_dir = local_node_root / "runs" / campaign_id
+    local_staging_dir = local_node_root / "staging"
+    local_mat_dir = local_node_root / "materialization"
+    local_cache_dir = local_node_root / "cache" / cache_key
+    local_triton_dir = local_cache_dir / "triton"
+    local_inductor_dir = local_cache_dir / "inductor"
+    local_optuna_journal = local_node_root / "optuna" / optuna_fname
+
+    return NodeIsolationLayout(
+        node=node,
+        effective_market=eff_mkt,
+        campaign_id=campaign_id,
+        cache_key=cache_key,
+        drive_node_root=drive_node_root,
+        drive_run_dir=drive_run_dir,
+        drive_bundles_dir=drive_bundles_dir,
+        drive_cache_dir=drive_cache_dir,
+        drive_optuna_journal=drive_optuna_journal,
+        drive_resume_path=drive_resume_path,
+        drive_export_manifest=drive_export_manifest,
+        drive_node_export_manifest=drive_node_export_manifest,
+        drive_locked_manifest=drive_locked_manifest,
+        local_node_root=local_node_root,
+        local_run_dir=local_run_dir,
+        local_staging_dir=local_staging_dir,
+        local_mat_dir=local_mat_dir,
+        local_cache_dir=local_cache_dir,
+        local_triton_dir=local_triton_dir,
+        local_inductor_dir=local_inductor_dir,
+        local_optuna_journal=local_optuna_journal,
+        remote_subpath=remote_subpath,
+        drive_master_v8_dir=drive_node_root / "master_v8",
+        drive_master_v8_cache_dir=drive_node_root / "master_v8_cache",
+    )
+
+
+def _paths_overlap(p1: Path, p2: Path) -> bool:
+    r1 = p1.resolve(strict=False)
+    r2 = p2.resolve(strict=False)
+    return r1 == r2 or r1 in r2.parents or r2 in r1.parents
+
+
+def assert_dual_node_zero_collision(
+    layout_a: NodeIsolationLayout,
+    layout_b: NodeIsolationLayout,
+) -> dict[str, Any]:
+    """Programmatically prove ZERO overlapping writable paths or markets between Node A & B."""
+    if layout_a.node != "node_a_us" or layout_a.effective_market != "US":
+        raise ValueError(
+            f"Node A must be node_a_us/US, got {layout_a.node}/{layout_a.effective_market}"
+        )
+    if layout_b.node != "node_b_cn" or layout_b.effective_market != "CN":
+        raise ValueError(
+            f"Node B must be node_b_cn/CN, got {layout_b.node}/{layout_b.effective_market}"
+        )
+    collisions: list[str] = []
+    for pa in layout_a.writable_paths():
+        for pb in layout_b.writable_paths():
+            if _paths_overlap(pa, pb):
+                collisions.append(f"{pa} <-> {pb}")
+    if layout_a.remote_subpath.rstrip("/") == layout_b.remote_subpath.rstrip("/"):
+        collisions.append(f"remote:{layout_a.remote_subpath}")
+    if collisions:
+        raise RuntimeError(f"Dual-node write collision detected: {collisions}")
+    return {
+        "zero_collision_verified": True,
+        "node_a_root": str(layout_a.drive_node_root),
+        "node_b_root": str(layout_b.drive_node_root),
+        "node_a_paths_checked": len(layout_a.writable_paths()),
+        "node_b_paths_checked": len(layout_b.writable_paths()),
+        "remote_a": layout_a.remote_subpath,
+        "remote_b": layout_b.remote_subpath,
+    }
+
+
 def load_hardware_config(hardware: str, config_path: Path | None = None) -> dict[str, Any]:
     """Load and validate hardware profile JSON (`sm_120` RTX PRO 6000 or `sm_121` DGX GB10)."""
     if config_path is not None:
@@ -211,6 +540,7 @@ def build_strict_fp32_env(
     triton_cache_dir: Path | None = None,
     inductor_cache_dir: Path | None = None,
     optuna_journal_path: Path | None = None,
+    node_id: str = "single",
 ) -> dict[str, str]:
     """Build and verify a strict-FP32, hardware-safe subprocess environment."""
     env = dict(os.environ if base_env is None else base_env)
@@ -225,6 +555,7 @@ def build_strict_fp32_env(
     env["MARS_TITAN_AUTOCAST"] = "0"
     env["MARS_TITAN_ALLOW_TF32"] = "0"
     env["MARS_TITAN_PRE_2024_DAY_LIMIT"] = str(PRE_2024_EPOCH_DAY_LIMIT)
+    env["MARS_TITAN_NODE_ID"] = str(node_id)
     env["CUDA_MODULE_LOADING"] = "LAZY"
     env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
@@ -245,6 +576,10 @@ def build_strict_fp32_env(
         env["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_cache_dir)
     if optuna_journal_path is not None:
         env["MARS_TITAN_OPTUNA_JOURNAL"] = str(optuna_journal_path)
+    # Defense-in-depth: strip inherited multimodal dataset env pointers so ambient shell
+    # vars NEVER leak into baselines_off or --innovations-off phases!
+    env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
+    env.pop("MARS_TITAN_MASTER_V8_DIR", None)
     return env
 
 
@@ -267,7 +602,7 @@ def verify_strict_fp32_env(env: Mapping[str, str], *, target: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Pre-Flight Probe & Machine Fingerprint
+# 2. Pre-Flight Probe, CCU/Wall-Time Estimator & Machine Fingerprint
 # ---------------------------------------------------------------------------
 
 
@@ -314,8 +649,9 @@ def probe_gpu_and_runtime(
     *,
     expected_target: str,
     require_gpu: bool,
+    min_vram_gb: float = 0.0,
 ) -> dict[str, Any]:
-    """Probe Python/PyTorch/Triton/CUDA & verify target SM capability when GPU is required."""
+    """Probe Python/PyTorch/Triton/CUDA & verify target SM capability + VRAM when GPU required."""
     info: dict[str, Any] = {
         "python_version": platform.python_version(),
         "platform": platform.platform(),
@@ -329,6 +665,8 @@ def probe_gpu_and_runtime(
         "compute_capability": None,
         "detected_target": "cpu",
         "total_vram_gb": 0.0,
+        "allow_tf32_matmul": False,
+        "allow_tf32_cudnn": False,
     }
     try:
         import torch
@@ -347,6 +685,8 @@ def probe_gpu_and_runtime(
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
             torch.set_float32_matmul_precision("highest")
+            info["allow_tf32_matmul"] = bool(torch.backends.cuda.matmul.allow_tf32)
+            info["allow_tf32_cudnn"] = bool(torch.backends.cudnn.allow_tf32)
     except Exception as exc:
         info["torch_probe_error"] = repr(exc)
 
@@ -367,7 +707,399 @@ def probe_gpu_and_runtime(
                 f"GPU mismatch: expected {expected_target}, detected {info['detected_target']} "
                 f"({info['gpu_name']})"
             )
+        if min_vram_gb > 0.0 and float(info["total_vram_gb"]) < float(min_vram_gb):
+            raise RuntimeError(
+                f"Insufficient GPU VRAM: detected {info['total_vram_gb']} GB < "
+                f"{min_vram_gb:.1f} GB required for {expected_target}"
+            )
     return info
+
+
+def compute_sm120_vram_packing_plan(
+    *,
+    hardware: str = "rtx_pro_6000",
+    market: str = "US",
+    hidden_dim: int = 512,
+    requested_mps_workers: int = 5,
+    target_vram_util: float = DEFAULT_TARGET_VRAM_UTIL,
+    gpu_preload_sessions: bool = True,
+    n_assets_override: int | None = None,
+    backbone_layers: int = 4,
+    gradient_checkpointing: bool | None = None,
+) -> dict[str, Any]:
+    """Zero-OOM VRAM packing guard on 96 GB `sm_120` (<= 84.0 GB, >= 12.0 GB safety floor).
+
+    Explicitly budgets BOTH:
+      (a) Per-worker strict-FP32 `O(D^2)` weights + AdamW states + `O(N_full * D)` activations
+          (discounting ONLY activations by real measured Wave-7I `0.547x` when
+          `gradient_checkpointing=True`, NEVER weights/AdamW or when checkpointing is OFF!);
+      (b) Per-worker `--gpu-preload-sessions` resident VRAM multiplied by `W` (`W * preload_gb`!),
+          because Stage 2 MPS forks `W` separate OS processes each calling
+          `_preload_sessions_to_dev()`.
+    When `W * (preload_vram_gb + worker_vram_gb) > 84.0 GB` (or `D >= 768`):
+      (i) auto-disables `--gpu-preload-sessions` -> `ZeroCopySessionStore` streaming,
+      (ii) enables `gradient_checkpointing=True` (when `gradient_checkpointing` is None/auto)
+           for `D >= 768` or whenever `W * raw_worker_vram > cap`, and
+      (iii) steps down MPS concurrency `W` until strictly `<= 84.0 GB`.
+    """
+    if isinstance(target_vram_util, bool) or not math.isfinite(float(target_vram_util)) or not (
+        0.30 <= float(target_vram_util) <= 0.90
+    ):
+        raise ValueError(
+            f"target_vram_util must be finite in [0.30, 0.90], got {target_vram_util!r}"
+        )
+    if hardware == "dgx_gb10":
+        total_vram_gb = 128.0
+        min_headroom_gb = 32.0
+        max_allowed_gb = min(96.0, total_vram_gb * float(target_vram_util))
+        max_workers_cap = 2
+    else:
+        total_vram_gb = SM120_TOTAL_VRAM_GB
+        min_headroom_gb = SM120_MIN_HEADROOM_GB
+        # 12 GB safety floor on 96 GB RTX PRO 6000 -> strictly <= 84.0 GB
+        max_allowed_gb = min(SM120_MAX_PACKED_VRAM_GB, total_vram_gb * float(target_vram_util))
+        max_workers_cap = 8
+
+    is_cn = market.upper() == "CN"
+    n_assets = int(n_assets_override) if n_assets_override is not None else (810 if is_cn else 4213)
+    d_val = max(128, int(hidden_dim))
+    n_layers = max(1, int(backbone_layers))
+    req_w = max(1, min(max_workers_cap, int(requested_mps_workers)))
+
+    # (a) Strict-FP32 per-worker O(D^2) weights+AdamW states + O(N_full*D) activations + CUDA ctx
+    params_count = 48.0 * float(n_layers) * float(d_val * d_val) + 8.0e6
+    weights_and_opt_gb = (4.0 * 4.0 * params_count) / float(1024**3)  # param+grad+m+v in FP32
+    act_no_ckpt_gb = (
+        float(n_assets) * float(d_val) * float(n_layers) * 240.0 * 4.0
+    ) / float(1024**3)
+    cuda_ctx_gb = 2.0
+
+    def _worker_vram(use_grad_ckpt: bool) -> float:
+        # Discount ONLY activations when gradient_checkpointing=True (Wave-7I 0.547x);
+        # NEVER discount weights or AdamW states!
+        act_gb = act_no_ckpt_gb * (SELECTIVE_CKPT_ACT_FACTOR if use_grad_ckpt else 1.0)
+        return (cuda_ctx_gb + weights_and_opt_gb + act_gb) * 1.25
+
+    # (b) Per-process full pre-2024 enriched dataset GPU-resident preload footprint
+    # Each of the W forked MPS worker OS processes allocates its own preload copy => W * preload!
+    full_preload_gb = 3.8 if is_cn else (16.0 * max(1.0, float(n_assets) / 4213.0))
+    raw_preload_per_worker_gb = full_preload_gb if gpu_preload_sessions else 0.0
+    raw_worker_gb = _worker_vram(use_grad_ckpt=False)
+    raw_requested_gb = req_w * (raw_preload_per_worker_gb + raw_worker_gb)
+
+    # 3-step zero-OOM auto-fallback (#598 + #661 P0-2):
+    # (ii) Checkpointing policy: if explicitly specified, respect caller (NEVER silently apply
+    #      discount when gradient_checkpointing=False!); if auto (None), enable for D >= 768
+    #      or when W * raw_worker_gb alone exceeds max_allowed_gb.
+    if gradient_checkpointing is not None:
+        eff_grad_ckpt = bool(gradient_checkpointing)
+    else:
+        eff_grad_ckpt = (d_val >= 768) or ((req_w * raw_worker_gb) > max_allowed_gb)
+    eff_worker_gb = _worker_vram(use_grad_ckpt=eff_grad_ckpt)
+
+    # (i) Auto-disable --gpu-preload-sessions -> ZeroCopySessionStore whenever
+    #     W * (preload_vram_gb + worker_vram_gb) > max_allowed_gb (84.0 GB on sm_120)!
+    eff_preload = bool(gpu_preload_sessions)
+    preload_disabled_by_guard = False
+    if eff_preload and (req_w * (full_preload_gb + eff_worker_gb)) > max_allowed_gb:
+        eff_preload = False
+        preload_disabled_by_guard = True
+    eff_preload_per_worker_gb = full_preload_gb if eff_preload else 0.0
+
+    # (iii) Step down MPS concurrency W until W * (preload_per_worker + worker) <= max_allowed_gb
+    per_worker_total_gb = eff_worker_gb + eff_preload_per_worker_gb
+    max_safe_workers = max(1, min(max_workers_cap, int(max_allowed_gb // per_worker_total_gb)))
+    if not is_cn and d_val >= 1536:
+        max_safe_workers = min(max_safe_workers, 2 if n_assets <= 4500 else 1)
+    elif not is_cn and d_val >= 1280:
+        max_safe_workers = min(max_safe_workers, 3)
+    recommended_workers = max(1, min(req_w, max_safe_workers))
+    total_preload_gb = recommended_workers * eff_preload_per_worker_gb
+    packed_vram_gb = recommended_workers * per_worker_total_gb
+    headroom_gb = total_vram_gb - packed_vram_gb
+
+    return {
+        "hardware": hardware,
+        "market": market.upper(),
+        "hidden_dim": d_val,
+        "n_assets_full": n_assets,
+        "backbone_layers": n_layers,
+        "total_vram_gb": total_vram_gb,
+        "target_vram_util": round(float(target_vram_util), 4),
+        "max_allowed_vram_gb": round(max_allowed_gb, 2),
+        "min_headroom_gb": min_headroom_gb,
+        "requested_gpu_preload_sessions": bool(gpu_preload_sessions),
+        "gpu_preload_sessions": eff_preload,
+        "preload_disabled_by_guard": preload_disabled_by_guard,
+        "session_streaming_backend": (
+            "gpu_resident_preload" if eff_preload else "ZeroCopySessionStore"
+        ),
+        "gradient_checkpointing": eff_grad_ckpt,
+        "selective_ckpt_act_factor": SELECTIVE_CKPT_ACT_FACTOR,
+        "per_worker_preload_vram_gb": round(eff_preload_per_worker_gb, 2),
+        "preload_vram_gb": round(total_preload_gb, 2),
+        "weights_and_opt_vram_gb": round(weights_and_opt_gb, 2),
+        "activations_vram_gb": round(
+            act_no_ckpt_gb * (SELECTIVE_CKPT_ACT_FACTOR if eff_grad_ckpt else 1.0), 2
+        ),
+        "per_worker_vram_gb": round(eff_worker_gb, 2),
+        "per_worker_total_vram_gb": round(per_worker_total_gb, 2),
+        "raw_unadjusted_vram_gb": round(raw_requested_gb, 2),
+        "requested_mps_workers": int(requested_mps_workers),
+        "max_safe_mps_workers": int(max_safe_workers),
+        "recommended_mps_workers": int(recommended_workers),
+        "est_packed_vram_gb": round(packed_vram_gb, 2),
+        "est_headroom_gb": round(headroom_gb, 2),
+        "within_headroom_guard": (packed_vram_gb <= max_allowed_gb + 1e-6)
+        and (headroom_gb >= min_headroom_gb - 1e-6),
+    }
+
+
+def audit_node_artifact_completeness(run_dir: Path, *, market: str) -> dict[str, Any]:
+    """Audit archived checkpoints, configs, telemetry logs, canonical `.npz`, and benchmarks."""
+    counts = {
+        "best_model_pt": 0,
+        "swa_model_pt": 0,
+        "last_checkpoint_pt": 0,
+        "other_pt": 0,
+        "config_json": 0,
+        "epoch_telemetry_jsonl_gz": 0,
+        "canonical_npz": 0,
+        "certification_json": 0,
+        "brutal_benchmark_json": 0,
+        "locked_dataset_manifest": 0,
+    }
+    if run_dir.is_dir():
+        for p in sorted(run_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            n = p.name
+            if n == "best_model.pt":
+                counts["best_model_pt"] += 1
+            elif n == "swa_model.pt":
+                counts["swa_model_pt"] += 1
+            elif n == "last_checkpoint.pt":
+                counts["last_checkpoint_pt"] += 1
+            elif n.endswith(".pt"):
+                counts["other_pt"] += 1
+            elif n == "config.json":
+                counts["config_json"] += 1
+            elif n == "epoch_telemetry.jsonl.gz" or n.endswith("_telemetry.jsonl.gz"):
+                counts["epoch_telemetry_jsonl_gz"] += 1
+            elif n.endswith(".npz"):
+                counts["canonical_npz"] += 1
+            elif n.startswith("stage6_certification_") and n.endswith(".json"):
+                counts["certification_json"] += 1
+            elif n == f"brutal_benchmark_{market}.json":
+                counts["brutal_benchmark_json"] += 1
+            elif n == f"locked_full_dataset_manifest_{market}.json":
+                counts["locked_dataset_manifest"] += 1
+    return {
+        "market": market,
+        "counts": counts,
+        "has_checkpoints": (
+            counts["best_model_pt"] + counts["swa_model_pt"] + counts["last_checkpoint_pt"]
+            + counts["other_pt"]
+        )
+        > 0,
+        "has_brutal_benchmark": counts["brutal_benchmark_json"] > 0,
+    }
+
+
+def estimate_node_campaign_budget(
+    *,
+    node: str,
+    market: str,
+    hardware: str = "rtx_pro_6000",
+    suite: str = "full_tfm_ablation",
+    families: str = "all",
+    stage: str = "all",
+    seeds: str = "42,43,44",
+    mps_workers: int = 5,
+    stop_mode: str = "adaptive_learning",
+    min_epochs: int = 4,
+    max_epochs_safety: int = DEFAULT_MAX_EPOCHS_SAFETY,
+    warmdown_epochs: int = 3,
+    include_3mem: bool = True,
+    enable_autosize: bool = True,
+    enable_jepa_pretrain: bool = False,
+    enable_interloop: bool = True,
+    enable_consciousness: bool = True,
+    enable_riemannian_gauge: bool = True,
+    innovations_off: bool = False,
+    relay_hours: float = 22.5,
+    ccu_budget: float = 2000.0,
+    hidden_dim_nominal: int = 512,
+    gpu_preload_sessions: bool = False,
+    target_vram_util: float = DEFAULT_TARGET_VRAM_UTIL,
+) -> dict[str, Any]:
+    """Analytical per-node strict-FP32 wall-time, relay count, VRAM, and CCU estimator."""
+    eff_mkt = resolve_effective_market(node, market)
+    markets = ["US", "CN"] if eff_mkt == "ALL" else [eff_mkt]
+    hw_target = "sm_121" if hardware == "dgx_gb10" else "sm_120"
+    ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
+    usable_vram_gb = SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else 96.0
+    base_ms_sess = 42.0 if hw_target == "sm_120" else 135.0
+    sessions_per_mkt = {"US": 6037, "CN": 4372}
+    assets_per_mkt = {"US": 4213, "CN": 810}
+
+    # Compute exact VRAM packing plan (NEVER hides OOM via silent min-clamping!)
+    primary_vram_mkt = "US" if "US" in markets else markets[0]
+    vram_plan = compute_sm120_vram_packing_plan(
+        hardware=hardware,
+        market=primary_vram_mkt,
+        hidden_dim=hidden_dim_nominal,
+        requested_mps_workers=mps_workers,
+        target_vram_util=target_vram_util,
+        gpu_preload_sessions=gpu_preload_sessions,
+    )
+    eff_mps_workers = int(vram_plan["recommended_mps_workers"])
+
+    n_seeds = max(1, len([s for s in str(seeds).split(",") if s.strip()]))
+    raw_fams = [f.strip() for f in str(families).split(",") if f.strip()]
+    is_all_fams = any(f.lower() == "all" for f in raw_fams)
+    base_fam_count = 5 if is_all_fams else max(1, len(raw_fams))
+    n_3mem = 3 if (include_3mem or suite == "full_tfm_ablation") else 0
+    # 6 Frontier Variations: F2_holonic_multiscale, F4_arsenal32, F5_apex_holonic,
+    # F5_apex_arsenal32, F5_apex_noise_disentangled, F5_apex_ultimate_sota
+    n_frontier = 6 if (is_all_fams and suite == "full_tfm_ablation" and not innovations_off) else 0
+    # 5 Wave-7F Interloop Variants across ALL 5 Families: F1_interloop..F5_apex_interloop
+    eff_interloop = bool(enable_interloop and not innovations_off)
+    n_interloop = (
+        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_interloop) else 0
+    )
+    # 5 Wave-8B Consciousness Variants across ALL 5 Families: F1_conscious..F5_apex_conscious
+    eff_consciousness = bool(enable_consciousness and not innovations_off)
+    n_conscious = (
+        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_consciousness) else 0
+    )
+    # 5 Wave-8D Riemannian Gauge Variants across ALL 5 Families: F1_gauge..F5_apex_gauge
+    eff_gauge = bool(enable_riemannian_gauge and not innovations_off)
+    n_gauge = (
+        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_gauge) else 0
+    )
+    n_champs_on = base_fam_count + n_3mem + n_frontier + n_interloop + n_conscious + n_gauge
+    n_champs_off = base_fam_count + n_3mem
+
+    # Expected adaptive epochs until genuine val_composite convergence + WSD warmdown (NOT 500!)
+    if stop_mode == "adaptive_learning":
+        est_adaptive_epochs = min(
+            max(1, int(max_epochs_safety)),
+            max(14, int(min_epochs) + int(warmdown_epochs) + 10),
+        )
+    else:
+        est_adaptive_epochs = max(1, min(12, int(max_epochs_safety)))
+
+    phases: list[tuple[str, int]] = []
+    if suite == "full_tfm_ablation" and not innovations_off:
+        phases = [("champions_on", n_champs_on), ("baselines_off", n_champs_off)]
+    elif suite == "baselines_only" or innovations_off:
+        phases = [("baselines_off", n_champs_off)]
+    elif suite == "rl_only":
+        phases = [("rl_wave6b", 1), ("rl_certify", 1)]
+    else:
+        phases = [("champions_on", n_champs_on)]
+
+    d_scale = (max(128, int(hidden_dim_nominal)) / 256.0) ** 1.35
+    total_wall_h = 0.0
+    peak_serial_vram_gb = 2.5
+    per_market: dict[str, dict[str, Any]] = {}
+
+    for mkt in markets:
+        n_sess = sessions_per_mkt[mkt]
+        n_ass = assets_per_mkt[mkt]
+        n_scale = max(0.35, n_ass / 4213.0)
+        mkt_h = 0.0
+        for p_name, n_models in phases:
+            if p_name == "rl_wave6b":
+                mkt_h += 0.35
+                peak_serial_vram_gb = max(peak_serial_vram_gb, 3.0)
+                continue
+            if p_name == "rl_certify":
+                mkt_h += 0.25
+                peak_serial_vram_gb = max(peak_serial_vram_gb, 3.0)
+                continue
+            if stage in ("enrich_d3", "all"):
+                mkt_h += 0.20 if mkt == "US" else 0.12
+            if stage == "full_dataset_autosize" or (stage == "all" and enable_autosize):
+                mkt_h += 1.80 if mkt == "US" else 0.90
+                peak_serial_vram_gb = max(peak_serial_vram_gb, 18.0)
+            if stage in ("train_5fam", "all"):
+                ms_s = base_ms_sess * d_scale * n_scale * 1.15
+                jepa_mult = 1.18 if (enable_jepa_pretrain and p_name != "baselines_off") else 1.0
+                serial_h = (
+                    n_models * n_sess * est_adaptive_epochs * n_seeds * ms_s * jepa_mult / 1000.0
+                ) / 3600.0
+                eff_par = min(max(1, eff_mps_workers), max(1, n_models))
+                eff_speedup = 1.0 + 0.82 * (eff_par - 1.0)
+                mkt_h += serial_h / eff_speedup
+            if stage in ("wave6b_rl", "all"):
+                mkt_h += 0.35
+            if stage in ("certify", "all"):
+                mkt_h += 0.25
+        per_market[mkt] = {
+            "sessions_pre2024": n_sess,
+            "assets_uncapped": n_ass,
+            "est_wall_hours": round(mkt_h, 2),
+            "est_ccu": round(mkt_h * ccu_rate, 1),
+            "settlement_rules": (
+                "T+1 + 10bps_stamp_duty + CSI300" if mkt == "CN" else "T+0_US + 0bps_stamp + SP500"
+            ),
+        }
+        total_wall_h += mkt_h
+
+    # Separate serial Stage-1.5 VRAM from packed Stage-2 VRAM (NO silent clamping!)
+    stage2_packed_gb = (
+        float(vram_plan["est_packed_vram_gb"]) if stage in ("train_5fam", "all") else 0.0
+    )
+    packed_vram_gb = max(peak_serial_vram_gb, stage2_packed_gb)
+    requested_unadjusted_vram_gb = (
+        float(vram_plan["raw_unadjusted_vram_gb"])
+        if stage in ("train_5fam", "all")
+        else round(peak_serial_vram_gb, 2)
+    )
+    est_ccu = total_wall_h * ccu_rate
+    est_relays = max(1, math.ceil(total_wall_h / max(0.5, float(relay_hours))))
+
+    return {
+        "node": node,
+        "effective_market": eff_mkt,
+        "hardware": hardware,
+        "target": hw_target,
+        "suite": suite,
+        "innovations_off": bool(innovations_off),
+        "enable_interloop": eff_interloop,
+        "enable_consciousness": eff_consciousness,
+        "enable_riemannian_gauge": eff_gauge,
+        "stop_mode": stop_mode,
+        "max_epochs_safety": int(max_epochs_safety),
+        "expected_adaptive_epochs": int(est_adaptive_epochs),
+        "mps_workers": int(mps_workers),
+        "recommended_mps_workers": eff_mps_workers,
+        "models_champions_on": int(n_champs_on),
+        "models_frontier_variants": int(n_frontier),
+        "models_interloop_variants": int(n_interloop),
+        "models_conscious_variants": int(n_conscious),
+        "models_gauge_variants": int(n_gauge),
+        "models_baselines_off": int(n_champs_off),
+        "seeds_count": int(n_seeds),
+        "est_wall_hours": round(total_wall_h, 2),
+        "relay_hours": float(relay_hours),
+        "est_relays_needed": int(est_relays),
+        "ccu_per_hour": ccu_rate,
+        "est_ccu": round(est_ccu, 1),
+        "ccu_budget": float(ccu_budget),
+        "within_ccu_budget": (hw_target != "sm_120") or (est_ccu <= float(ccu_budget)),
+        "est_peak_serial_vram_gb": round(peak_serial_vram_gb, 2),
+        "est_peak_worker_vram_gb": float(vram_plan["per_worker_vram_gb"]),
+        "est_packed_vram_gb": round(packed_vram_gb, 2),
+        "est_requested_unadjusted_vram_gb": requested_unadjusted_vram_gb,
+        "usable_vram_gb": usable_vram_gb,
+        "within_headroom_guard": bool(vram_plan["within_headroom_guard"])
+        and (packed_vram_gb <= float(vram_plan["max_allowed_vram_gb"]) + 1e-6),
+        "vram_packing_plan": vram_plan,
+        "per_market": per_market,
+    }
 
 
 def build_machine_fingerprint(
@@ -381,11 +1113,16 @@ def build_machine_fingerprint(
     drive_root: Path,
     free_ssd_gib: float,
     env: Mapping[str, str],
+    node: str = "single",
+    effective_market: str = "ALL",
+    budget_estimate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
-        "schema_version": "1.0.0",
+    fp: dict[str, Any] = {
+        "schema_version": "2.0.0",
         "generated_utc": utc_now_iso(),
         "campaign_id": campaign_id,
+        "node": node,
+        "effective_market": effective_market,
         "relay_index": int(relay_index),
         "git": dict(git_state),
         "hardware_profile": {
@@ -411,6 +1148,7 @@ def build_machine_fingerprint(
                 "MARS_TITAN_AUTOCAST",
                 "MARS_TITAN_ALLOW_TF32",
                 "MARS_TITAN_PRE_2024_DAY_LIMIT",
+                "MARS_TITAN_NODE_ID",
                 "PYTORCH_CUDA_ALLOC_CONF",
                 "OMP_NUM_THREADS",
                 "MKL_NUM_THREADS",
@@ -421,6 +1159,109 @@ def build_machine_fingerprint(
                 "MARS_TITAN_OPTUNA_JOURNAL",
             )
         },
+    }
+    if budget_estimate is not None:
+        fp["budget_estimate"] = dict(budget_estimate)
+    return fp
+
+
+def validate_notebook_file(
+    nb_path: Path,
+    *,
+    expected_node: str | None = None,
+    expected_market: str | None = None,
+) -> dict[str, Any]:
+    """Validate nbformat 4, 0 outputs, 0 secrets, 0 hardcoded user/scratch paths, & invariants."""
+    raw = nb_path.read_text(encoding="utf-8")
+    nb = json.loads(raw)
+    if nb.get("nbformat") != 4:
+        raise ValueError(f"{nb_path.name}: expected nbformat == 4, got {nb.get('nbformat')!r}")
+    cells = nb.get("cells", [])
+    if not isinstance(cells, list) or len(cells) < 6:
+        raise ValueError(f"{nb_path.name}: expected >= 6 cells, got {len(cells)}")
+
+    code_cells = 0
+    full_src_parts: list[str] = []
+    for idx, cell in enumerate(cells):
+        ctype = cell.get("cell_type")
+        cell_src = "".join(cell.get("source", []))
+        if ctype == "code":
+            code_cells += 1
+            if cell.get("outputs", []) != []:
+                raise ValueError(f"{nb_path.name}: code cell #{idx} has non-empty outputs!")
+            if cell.get("execution_count") is not None:
+                raise ValueError(f"{nb_path.name}: code cell #{idx} has non-null execution_count!")
+            try:
+                ast.parse(cell_src, filename=f"{nb_path.name}:cell_{idx}")
+            except SyntaxError as exc:
+                raise ValueError(f"{nb_path.name}: AST syntax error in cell #{idx}: {exc}") from exc
+        full_src_parts.append(cell_src)
+    full_src = "\n".join(full_src_parts)
+
+    for tok in _FORBIDDEN_NOTEBOOK_SECRETS:
+        if tok in full_src:
+            raise ValueError(f"{nb_path.name}: forbidden secret marker {tok!r} detected!")
+    for tok in _FORBIDDEN_NOTEBOOK_PATHS:
+        if tok in full_src:
+            raise ValueError(f"{nb_path.name}: forbidden hardcoded local/scratch path {tok!r}!")
+    for tok in _FORBIDDEN_NOTEBOOK_CODE:
+        if tok in full_src:
+            raise ValueError(f"{nb_path.name}: duplicated scientific model definition {tok!r}!")
+
+    required_tokens = (
+        "colab_rtx_pro_6000_relay_orchestrator.py",
+        "rtx_pro_6000_96gb_fp32_strict.json",
+        "full_tfm_ablation",
+        "adaptive_learning",
+        "--max-epochs-safety",
+        "--enable-noise-purity",
+        "--enable-jepa-pretrain",
+        "--enable-negative-aware",
+        "--enable-wave7-noise-rejection",
+        "--enable-interloop",
+        "--enable-consciousness",
+        "--enable-riemannian-gauge",
+        "--enable-wave6b-rl",
+        "--enable-wave6c-post",
+        "--enable-autosize",
+        "--gross-floor",
+        "--innovations-off",
+        "--gpu-preload-sessions",
+        "--target-vram-util",
+        "--run-brutal-benchmark",
+        "--master-v8-dir",
+        "MASTER_V8_DIR",
+        "AUTO_BUILD_MASTER_V8",
+        "build_master_multimodal_dataset_v8.py",
+        "F5_apex_ultimate_sota",
+        "F5_apex_interloop",
+        "F5_apex_conscious",
+        "F5_apex_gauge",
+        "epoch_telemetry.jsonl.gz",
+        "brutal_benchmark_",
+        "--node",
+        "runtime.unassign()",
+        "19723",
+    )
+    missing = [tok for tok in required_tokens if tok not in full_src]
+    if missing:
+        raise ValueError(f"{nb_path.name}: missing required tokens: {missing}")
+
+    if expected_node is not None and f'"{expected_node}"' not in full_src:
+        raise ValueError(f"{nb_path.name}: expected pinned node {expected_node!r} not found")
+    if expected_market is not None and f'"{expected_market}"' not in full_src:
+        raise ValueError(f"{nb_path.name}: expected pinned market {expected_market!r} not found")
+
+    return {
+        "notebook": str(nb_path),
+        "nbformat": nb["nbformat"],
+        "nbformat_minor": nb.get("nbformat_minor"),
+        "total_cells": len(cells),
+        "code_cells": code_cells,
+        "outputs_clean": True,
+        "secrets_clean": True,
+        "paths_clean": True,
+        "ast_clean": True,
     }
 
 
@@ -680,6 +1521,66 @@ def mirror_optuna_journal(local_journal: Path, drive_journal: Path) -> dict[str,
     }
 
 
+def mirror_locked_dataset_manifest(
+    local_run_dir: Path,
+    drive_locked_manifest: Path | None,
+    *,
+    effective_market: str,
+) -> dict[str, Any]:
+    """Mirror ONLY `champions_on` locked dataset manifest (never `baselines_off`)."""
+    if drive_locked_manifest is None or effective_market not in ("US", "CN"):
+        return {"mirrored": False, "source": "", "dest": ""}
+    fname = f"locked_full_dataset_manifest_{effective_market}.json"
+    all_candidates = sorted(local_run_dir.rglob(fname))
+    if not all_candidates:
+        return {"mirrored": False, "source": "", "dest": str(drive_locked_manifest)}
+
+    excluded_tokens = frozenset({"baselines_off", "innovations_off", "baselines_only"})
+    champions_on_cands: list[tuple[Path, Any]] = []
+    other_valid_cands: list[tuple[Path, Any]] = []
+    skipped_baselines_off = 0
+
+    for cand in all_candidates:
+        rel_parts = {part.lower() for part in cand.relative_to(local_run_dir).parts}
+        if rel_parts & excluded_tokens:
+            skipped_baselines_off += 1
+            continue
+        payload = load_json_or_gz(cand)
+        if isinstance(payload, Mapping):
+            mode_s = str(payload.get("mode", "")).strip().lower()
+            innov_mode = str(payload.get("innovations_mode", "")).strip().lower()
+            if (
+                bool(payload.get("innovations_off", False))
+                or mode_s in excluded_tokens
+                or innov_mode == "off"
+            ):
+                skipped_baselines_off += 1
+                continue
+        if "champions_on" in rel_parts:
+            champions_on_cands.append((cand, payload))
+        else:
+            other_valid_cands.append((cand, payload))
+
+    eligible = champions_on_cands if champions_on_cands else other_valid_cands
+    if not eligible:
+        return {
+            "mirrored": False,
+            "source": "",
+            "dest": str(drive_locked_manifest),
+            "skipped_baselines_off": skipped_baselines_off,
+        }
+    src, src_payload = max(eligible, key=lambda item: item[0].stat().st_mtime)
+    assert_pre_2024_seal(src_payload, path=f"locked_manifest:{effective_market}")
+    atomic_copy_file(src, drive_locked_manifest)
+    return {
+        "mirrored": True,
+        "source": str(src),
+        "dest": str(drive_locked_manifest),
+        "sha256": sha256_file(drive_locked_manifest),
+        "skipped_baselines_off": skipped_baselines_off,
+    }
+
+
 def run_optional_remote_mirror(
     *,
     local_run_dir: Path,
@@ -687,22 +1588,24 @@ def run_optional_remote_mirror(
     rclone_remote: str,
     campaign_id: str,
     dry_run: bool,
+    remote_subpath: str | None = None,
 ) -> dict[str, Any]:
     """Optional secondary off-site mirror (`--gcs-bucket` and/or `--rclone-remote`)."""
+    sub = remote_subpath if remote_subpath else campaign_id
     res: dict[str, Any] = {}
     if gcs_bucket.strip():
-        target = f"{gcs_bucket.rstrip('/')}/{campaign_id}"
+        target = f"{gcs_bucket.rstrip('/')}/{sub}"
         cmd = ["gcloud", "storage", "rsync", "--recursive", str(local_run_dir), target]
         if dry_run:
-            res["gcs"] = {"dry_run": True, "cmd": cmd}
+            res["gcs"] = {"dry_run": True, "cmd": cmd, "target": target}
         else:
             p = subprocess.run(cmd, capture_output=True, text=True, check=False)
             res["gcs"] = {"rc": p.returncode, "target": target, "stderr": p.stderr[-400:]}
     if rclone_remote.strip():
-        target = f"{rclone_remote.rstrip('/')}/{campaign_id}"
+        target = f"{rclone_remote.rstrip('/')}/{sub}"
         cmd = ["rclone", "copy", str(local_run_dir), target, "--transfers=4"]
         if dry_run:
-            res["rclone"] = {"dry_run": True, "cmd": cmd}
+            res["rclone"] = {"dry_run": True, "cmd": cmd, "target": target}
         else:
             p = subprocess.run(cmd, capture_output=True, text=True, check=False)
             res["rclone"] = {"rc": p.returncode, "target": target, "stderr": p.stderr[-400:]}
@@ -728,6 +1631,11 @@ class PeriodicAtomicSyncDaemon:
         drive_optuna_journal: Path,
         interval_seconds: float,
         campaign_id: str,
+        node: str = "single",
+        effective_market: str = "ALL",
+        remote_subpath: str | None = None,
+        drive_node_export_manifest: Path | None = None,
+        drive_locked_manifest: Path | None = None,
         gcs_bucket: str = "",
         rclone_remote: str = "",
         dry_run: bool = False,
@@ -740,6 +1648,11 @@ class PeriodicAtomicSyncDaemon:
         self.drive_optuna_journal = drive_optuna_journal
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.campaign_id = campaign_id
+        self.node = node
+        self.effective_market = effective_market
+        self.remote_subpath = remote_subpath or campaign_id
+        self.drive_node_export_manifest = drive_node_export_manifest
+        self.drive_locked_manifest = drive_locked_manifest
         self.gcs_bucket = gcs_bucket
         self.rclone_remote = rclone_remote
         self.dry_run = dry_run
@@ -768,6 +1681,11 @@ class PeriodicAtomicSyncDaemon:
                 self.local_optuna_journal,
                 self.drive_optuna_journal,
             )
+            locked_sync = mirror_locked_dataset_manifest(
+                self.local_run_dir,
+                self.drive_locked_manifest,
+                effective_market=self.effective_market,
+            )
             verified_ok = True
             mismatches: list[str] = []
             manifest_path = self.drive_run_dir / "export_manifest.json"
@@ -776,21 +1694,40 @@ class PeriodicAtomicSyncDaemon:
                 verified_ok, mismatches = verify_synced_manifest(
                     self.drive_run_dir, run_sync["entries"]
                 )
+                art_audit = (
+                    audit_node_artifact_completeness(
+                        self.local_run_dir, market=self.effective_market
+                    )
+                    if self.effective_market in ("US", "CN")
+                    else {}
+                )
                 manifest_payload = {
-                    "schema_version": "1.0.0",
+                    "schema_version": "2.1.0",
                     "generated_utc": utc_now_iso(),
                     "campaign_id": self.campaign_id,
+                    "node": self.node,
+                    "market": self.effective_market,
+                    "pre_2024_epoch_day_limit": PRE_2024_EPOCH_DAY_LIMIT,
                     "sync_tag": tag,
                     "file_count": len(run_sync["entries"]),
                     "total_bytes": int(run_sync["total_bytes"]),
                     "verified_ok": verified_ok,
                     "mismatches": mismatches,
                     "optuna_journal": optuna_sync,
+                    "locked_dataset_manifest": locked_sync,
+                    "artifact_completeness": art_audit,
                     "files": run_sync["entries"],
                 }
                 atomic_write_json(manifest_path, manifest_payload)
                 # Mirror export_manifest locally too for inspection
                 atomic_write_json(self.local_run_dir / "export_manifest.json", manifest_payload)
+                if (
+                    self.drive_node_export_manifest is not None
+                    and self.drive_node_export_manifest != manifest_path
+                ):
+                    node_ptr = dict(manifest_payload)
+                    node_ptr["run_dir"] = str(self.drive_run_dir)
+                    atomic_write_json(self.drive_node_export_manifest, node_ptr)
                 manifest_sha = sha256_file(manifest_path)
 
             remote_res = (
@@ -799,6 +1736,7 @@ class PeriodicAtomicSyncDaemon:
                     gcs_bucket=self.gcs_bucket,
                     rclone_remote=self.rclone_remote,
                     campaign_id=self.campaign_id,
+                    remote_subpath=self.remote_subpath,
                     dry_run=self.dry_run,
                 )
                 if verify_sha256
@@ -816,6 +1754,7 @@ class PeriodicAtomicSyncDaemon:
                 "run_total_bytes": int(run_sync["total_bytes"]),
                 "cache_copied": int(cache_sync["copied"]),
                 "optuna_mirrored": bool(optuna_sync["mirrored"]),
+                "locked_manifest_mirrored": bool(locked_sync["mirrored"]),
                 "verified_ok": bool(verified_ok),
                 "mismatches": mismatches,
                 "export_manifest_path": str(manifest_path) if verify_sha256 else "",
@@ -852,7 +1791,7 @@ class PeriodicAtomicSyncDaemon:
 
 
 # ---------------------------------------------------------------------------
-# 6. Auto-Unassign Guard & 22.5h Crash-Resilient Relay Orchestrator
+# 6. Auto-Unassign Guard & 22.5h Crash-Resilient Dual-Node Relay Orchestrator
 # ---------------------------------------------------------------------------
 
 
@@ -887,11 +1826,6 @@ def maybe_auto_unassign(
         }
 
 
-VALID_SUITES: tuple[str, ...] = ("champions", "full_tfm_ablation", "baselines_only", "rl_only")
-VALID_MODES: tuple[str, ...] = ("cli", "notebook", "tmux", "nohup")
-VALID_STOP_MODES: tuple[str, ...] = ("adaptive_learning", "fixed")
-
-
 @dataclass
 class RelayConfig:
     campaign_id: str
@@ -921,17 +1855,62 @@ class RelayConfig:
     dry_run: bool
     require_gpu: bool
     python_bin: str
+    node: str = "single"
     suite: str = "champions"
     mode: str = "cli"
     stop_mode: str = "adaptive_learning"
     min_epochs: int = 4
-    max_epochs: int = 60
+    max_epochs: int = DEFAULT_MAX_EPOCHS_SAFETY
+    max_epochs_safety: int | None = None
     patience: int = 4
     warmdown_epochs: int = 3
+    enable_noise_purity: bool = True
     enable_jepa_pretrain: bool = False
     enable_negative_aware: bool = True
+    enable_wave7_noise_rejection: bool = True
+    enable_interloop: bool = True
+    enable_consciousness: bool = True
+    enable_riemannian_gauge: bool = True
+    enable_wave6b_rl: bool = True
+    enable_wave6c_post: bool = True
     enable_autosize: bool = False
+    gross_floor: float = DEFAULT_GROSS_FLOOR
+    innovations_off: bool = False
+    allow_over_budget: bool = False
+    gpu_preload_sessions: bool = False
+    target_vram_util: float = DEFAULT_TARGET_VRAM_UTIL
+    run_brutal_benchmark: bool = True
+    external_multimodal_dir: Path | None = None
+    master_v8_dir: Path | None = None
+    auto_build_master_v8: bool = False
     worker_cmd_override: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.node not in VALID_NODES:
+            raise ValueError(f"Invalid node {self.node!r}; expected one of {VALID_NODES}")
+        if (
+            isinstance(self.gross_floor, bool)
+            or not math.isfinite(float(self.gross_floor))
+            or not (0.65 <= float(self.gross_floor) <= 1.0)
+        ):
+            raise ValueError(
+                f"HARD anti-cash-hiding violation: gross_floor={self.gross_floor!r} "
+                "must be finite and satisfy 0.65 <= gross_floor <= 1.0!"
+            )
+        if (
+            isinstance(self.target_vram_util, bool)
+            or not math.isfinite(float(self.target_vram_util))
+            or not (0.30 <= float(self.target_vram_util) <= 0.90)
+        ):
+            raise ValueError(
+                f"target_vram_util={self.target_vram_util!r} must be finite in [0.30, 0.90]"
+            )
+        # Keep max_epochs and max_epochs_safety synchronized (default safety ceiling = 500)
+        if self.max_epochs_safety is None:
+            self.max_epochs_safety = int(self.max_epochs)
+        else:
+            self.max_epochs_safety = int(self.max_epochs_safety)
+            self.max_epochs = int(self.max_epochs_safety)
 
 
 def build_launcher_command(
@@ -939,75 +1918,194 @@ def build_launcher_command(
     *,
     local_materialization_dir: Path,
     local_run_dir: Path,
+    effective_market: str | None = None,
     stage_override: str | None = None,
+    suite_override: str | None = None,
     include_3mem_override: bool | None = None,
     manifest_override: Path | None = None,
     enable_negative_aware_override: bool | None = None,
+    innovations_off_override: bool | None = None,
+    master_v8_dir_override: Path | None = None,
+    strict_contract: bool = False,
 ) -> list[str]:
     if cfg.worker_cmd_override:
         return list(cfg.worker_cmd_override)
+    eff_mkt = (
+        effective_market
+        if effective_market is not None
+        else resolve_effective_market(cfg.node, cfg.market)
+    )
     eff_stage = stage_override if stage_override is not None else cfg.stage
+    eff_suite = suite_override if suite_override is not None else cfg.suite
     eff_3mem = cfg.include_3mem if include_3mem_override is None else bool(include_3mem_override)
     eff_manifest = cfg.manifest_path if manifest_override is None else manifest_override
+    eff_innov_off = (
+        cfg.innovations_off if innovations_off_override is None else bool(innovations_off_override)
+    )
+    eff_ceiling = int(
+        cfg.max_epochs_safety if cfg.max_epochs_safety is not None else cfg.max_epochs
+    )
+    supported_flags = (
+        None if strict_contract else introspect_launcher_flags(cfg.launcher_path)
+    )
+
+    def _supports(flag: str) -> bool:
+        if strict_contract or not supported_flags:
+            return True
+        if flag not in WAVE7_LOCKED_LAUNCHER_FLAGS:
+            return True
+        return flag in supported_flags
+
     cmd = [
         "bash",
         str(cfg.launcher_path),
         "--hardware",
         cfg.hardware,
-        "--market",
-        cfg.market,
-        "--families",
-        cfg.families,
-        "--manifest",
-        str(eff_manifest),
-        "--precision",
-        "fp32_strict",
-        "--mps-workers",
-        str(cfg.mps_workers),
-        "--stage",
-        eff_stage,
-        "--seeds",
-        cfg.seeds,
-        "--epochs",
-        str(cfg.epochs),
-        "--stop-mode",
-        cfg.stop_mode,
-        "--min-epochs",
-        str(cfg.min_epochs),
-        "--max-epochs",
-        str(cfg.max_epochs),
-        "--patience",
-        str(cfg.patience),
-        "--warmdown-epochs",
-        str(cfg.warmdown_epochs),
-        "--rl-updates",
-        str(cfg.rl_updates),
-        "--cert-boot",
-        str(cfg.cert_boot),
-        "--ccu-budget",
-        str(cfg.ccu_budget),
-        "--python-bin",
-        cfg.python_bin,
-        "--materialization-root",
-        str(local_materialization_dir),
-        "--output-root",
-        str(local_run_dir),
     ]
-    if cfg.enable_jepa_pretrain:
-        cmd.append("--enable-jepa-pretrain")
+    if _supports("--node-id"):
+        cmd.extend(["--node-id", cfg.node])
+    if _supports("--suite"):
+        cmd.extend(["--suite", eff_suite])
+    cmd.extend(
+        [
+            "--market",
+            eff_mkt,
+            "--families",
+            cfg.families,
+            "--manifest",
+            str(eff_manifest),
+            "--precision",
+            "fp32_strict",
+            "--mps-workers",
+            str(cfg.mps_workers),
+            "--stage",
+            eff_stage,
+            "--seeds",
+            cfg.seeds,
+            "--epochs",
+            str(cfg.epochs),
+            "--stop-mode",
+            cfg.stop_mode,
+            "--min-epochs",
+            str(cfg.min_epochs),
+            "--max-epochs",
+            str(eff_ceiling),
+        ]
+    )
+    if _supports("--max-epochs-safety"):
+        cmd.extend(["--max-epochs-safety", str(eff_ceiling)])
+    cmd.extend(
+        [
+            "--patience",
+            str(cfg.patience),
+            "--warmdown-epochs",
+            str(cfg.warmdown_epochs),
+        ]
+    )
+    if _supports("--gross-floor"):
+        cmd.extend(["--gross-floor", f"{float(cfg.gross_floor):.4f}".rstrip("0").rstrip(".")])
+    if _supports("--target-vram-util"):
+        cmd.extend(
+            ["--target-vram-util", f"{float(cfg.target_vram_util):.4f}".rstrip("0").rstrip(".")]
+        )
+    cmd.extend(
+        [
+            "--rl-updates",
+            str(cfg.rl_updates),
+            "--cert-boot",
+            str(cfg.cert_boot),
+            "--ccu-budget",
+            str(cfg.ccu_budget),
+            "--python-bin",
+            cfg.python_bin,
+            "--materialization-root",
+            str(local_materialization_dir),
+            "--output-root",
+            str(local_run_dir),
+        ]
+    )
     if cfg.enable_autosize:
         cmd.append("--enable-autosize")
-    eff_neg_aware = (
-        cfg.enable_negative_aware
-        if enable_negative_aware_override is None
-        else bool(enable_negative_aware_override)
-    )
-    if eff_neg_aware:
-        cmd.append("--enable-negative-aware")
+
+    if eff_innov_off:
+        for flag in (
+            "--innovations-off",
+            "--no-enable-noise-purity",
+            "--no-enable-negative-aware",
+            "--no-enable-wave7-noise-rejection",
+            "--no-enable-interloop",
+            "--no-enable-consciousness",
+            "--no-enable-riemannian-gauge",
+            "--no-enable-wave6b-rl",
+            "--no-enable-wave6c-post",
+        ):
+            if _supports(flag):
+                cmd.append(flag)
     else:
-        cmd.append("--no-enable-negative-aware")
+        if cfg.enable_jepa_pretrain:
+            cmd.append("--enable-jepa-pretrain")
+        np_flag = (
+            "--enable-noise-purity" if cfg.enable_noise_purity else "--no-enable-noise-purity"
+        )
+        if _supports(np_flag):
+            cmd.append(np_flag)
+        eff_neg_aware = (
+            cfg.enable_negative_aware
+            if enable_negative_aware_override is None
+            else bool(enable_negative_aware_override)
+        )
+        cmd.append(
+            "--enable-negative-aware" if eff_neg_aware else "--no-enable-negative-aware"
+        )
+        w7_flag = (
+            "--enable-wave7-noise-rejection"
+            if cfg.enable_wave7_noise_rejection
+            else "--no-enable-wave7-noise-rejection"
+        )
+        if _supports(w7_flag):
+            cmd.append(w7_flag)
+        il_flag = "--enable-interloop" if cfg.enable_interloop else "--no-enable-interloop"
+        if _supports(il_flag):
+            cmd.append(il_flag)
+        con_flag = (
+            "--enable-consciousness"
+            if cfg.enable_consciousness
+            else "--no-enable-consciousness"
+        )
+        if _supports(con_flag):
+            cmd.append(con_flag)
+        gau_flag = (
+            "--enable-riemannian-gauge"
+            if cfg.enable_riemannian_gauge
+            else "--no-enable-riemannian-gauge"
+        )
+        if _supports(gau_flag):
+            cmd.append(gau_flag)
+        w6b_flag = "--enable-wave6b-rl" if cfg.enable_wave6b_rl else "--no-enable-wave6b-rl"
+        if _supports(w6b_flag):
+            cmd.append(w6b_flag)
+        w6c_flag = "--enable-wave6c-post" if cfg.enable_wave6c_post else "--no-enable-wave6c-post"
+        if _supports(w6c_flag):
+            cmd.append(w6c_flag)
+
     if eff_3mem:
         cmd.append("--include-3mem")
+    if (
+        cfg.external_multimodal_dir is not None
+        and not eff_innov_off
+        and supported_flags is not None
+        and "--external-multimodal-dir" in supported_flags
+    ):
+        cmd.extend(["--external-multimodal-dir", str(cfg.external_multimodal_dir)])
+    eff_master_v8 = (
+        master_v8_dir_override if master_v8_dir_override is not None else cfg.master_v8_dir
+    )
+    if eff_master_v8 is not None and not eff_innov_off and _supports("--master-v8-dir"):
+        cmd.extend(["--master-v8-dir", str(eff_master_v8)])
+    if cfg.gpu_preload_sessions and _supports("--gpu-preload-sessions"):
+        cmd.append("--gpu-preload-sessions")
+    if cfg.allow_over_budget:
+        cmd.append("--allow-over-budget")
     if cfg.dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -1023,6 +2121,23 @@ _ALL_TFM_CHAMPION_IDS: tuple[str, ...] = (
     "F5_super_champ",
     "F5_apex_holonic",
     "F5_apex_arsenal32",
+    "F5_apex_noise_disentangled",
+    "F5_apex_ultimate_sota",
+    "F1_interloop",
+    "F2_interloop",
+    "F3_interloop",
+    "F4_interloop",
+    "F5_apex_interloop",
+    "F1_conscious",
+    "F2_conscious",
+    "F3_conscious",
+    "F4_conscious",
+    "F5_apex_conscious",
+    "F1_gauge",
+    "F2_gauge",
+    "F3_gauge",
+    "F4_gauge",
+    "F5_apex_gauge",
     "3MEM_M5_baseline",
     "3MEM_M7_crown",
     "3MEM_M8_super_crown",
@@ -1034,19 +2149,19 @@ def write_suite_ablation_manifest(
     *,
     innovations_on: bool,
 ) -> Path:
-    """Write a pre-2024-sealed manifest that genuinely toggles innovations ON vs OFF in launcher.
+    """Write a pre-2024-sealed manifest toggling innovations ON vs OFF across ALL 29 models.
 
     - `innovations_on=False` (`baselines_off`): forces `--mm-arm MM0_base_set_fusion` and
-      `wave6a=[]` across ALL 5 families + 3MEM for BOTH US and CN.
+      `wave6a=[]` across ALL 29 families/variants for BOTH US and CN.
     - `innovations_on=True` (`champions_on`): enables verified `#497` per-market multimodal
-      arms (`MM1`/`MM2`/`MM3`) and Wave-6A architectural/loss innovations.
+      arms (`MM1`/`MM2`/`MM3`) and Wave-6A/7F/8B/8D innovations across ALL 29 models.
     """
     if not innovations_on:
         fam_base = {
             cid: {"mm_arm": "MM0_base_set_fusion", "wave6a": []} for cid in _ALL_TFM_CHAMPION_IDS
         }
         payload: dict[str, Any] = {
-            "schema_version": "1.0.0",
+            "schema_version": "1.2.0",
             "mode": "baselines_off",
             "max_epoch_day": PRE_2024_EPOCH_DAY_LIMIT - 1,
             "US": {"families": fam_base},
@@ -1090,6 +2205,74 @@ def write_suite_ablation_manifest(
                 "mm_arm": "MM3_full_cm_align_drop",
                 "wave6a": ["W6_tail_mono_loss"],
             },
+            "F5_apex_noise_disentangled": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
+            "F5_apex_ultimate_sota": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
+            "F1_interloop": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_student_t_surprise", "W6_tail_mono_loss"],
+            },
+            "F2_interloop": {
+                "mm_arm": "MM0_base_set_fusion",
+                "wave6a": ["W6_f2_phase_demod", "W6_tail_mono_loss"],
+            },
+            "F3_interloop": {
+                "mm_arm": "MM2_crossmodal_interact",
+                "wave6a": ["W6_f3_ortho_simplex", "W6_tail_mono_loss"],
+            },
+            "F4_interloop": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_f4_precision_consensus", "W6_tail_mono_loss"],
+            },
+            "F5_apex_interloop": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
+            "F1_conscious": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_student_t_surprise", "W6_tail_mono_loss"],
+            },
+            "F2_conscious": {
+                "mm_arm": "MM0_base_set_fusion",
+                "wave6a": ["W6_f2_phase_demod", "W6_tail_mono_loss"],
+            },
+            "F3_conscious": {
+                "mm_arm": "MM2_crossmodal_interact",
+                "wave6a": ["W6_f3_ortho_simplex", "W6_tail_mono_loss"],
+            },
+            "F4_conscious": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_f4_precision_consensus", "W6_tail_mono_loss"],
+            },
+            "F5_apex_conscious": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
+            "F1_gauge": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_student_t_surprise", "W6_tail_mono_loss"],
+            },
+            "F2_gauge": {
+                "mm_arm": "MM0_base_set_fusion",
+                "wave6a": ["W6_f2_phase_demod", "W6_tail_mono_loss"],
+            },
+            "F3_gauge": {
+                "mm_arm": "MM2_crossmodal_interact",
+                "wave6a": ["W6_f3_ortho_simplex", "W6_tail_mono_loss"],
+            },
+            "F4_gauge": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_f4_precision_consensus", "W6_tail_mono_loss"],
+            },
+            "F5_apex_gauge": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
             "3MEM_M5_baseline": {"mm_arm": "MM2_crossmodal_interact", "wave6a": []},
             "3MEM_M7_crown": {"mm_arm": "MM2_crossmodal_interact", "wave6a": []},
             "3MEM_M8_super_crown": {"mm_arm": "MM3_full_cm_align_drop", "wave6a": []},
@@ -1102,7 +2285,7 @@ def write_suite_ablation_manifest(
             for cid, spec in us_fams.items()
         }
         payload = {
-            "schema_version": "1.0.0",
+            "schema_version": "1.2.0",
             "mode": "champions_on",
             "max_epoch_day": PRE_2024_EPOCH_DAY_LIMIT - 1,
             "US": {"families": us_fams},
@@ -1117,18 +2300,27 @@ def build_suite_phases(
     *,
     local_materialization_dir: Path,
     local_run_dir: Path,
+    effective_market: str | None = None,
+    master_v8_dir_override: Path | None = None,
+    strict_contract: bool = False,
 ) -> list[tuple[str, dict[str, str], list[str]]]:
     """Resolve `--suite` into ordered isolated execution phases `(name, env_extra, cmd)`."""
     if cfg.suite not in VALID_SUITES:
         raise ValueError(f"Invalid suite {cfg.suite!r}; expected one of {VALID_SUITES}")
+    eff_mkt = (
+        effective_market
+        if effective_market is not None
+        else resolve_effective_market(cfg.node, cfg.market)
+    )
     if cfg.worker_cmd_override:
         return [
             (
                 cfg.suite,
                 {
                     "MARS_TITAN_SUITE": cfg.suite,
+                    "MARS_TITAN_NODE_ID": cfg.node,
                     "MARS_TITAN_INNOVATIONS_MODE": (
-                        "off" if cfg.suite == "baselines_only" else "on"
+                        "off" if (cfg.suite == "baselines_only" or cfg.innovations_off) else "on"
                     ),
                 },
                 list(cfg.worker_cmd_override),
@@ -1136,59 +2328,106 @@ def build_suite_phases(
         ]
 
     manifest_dir = local_run_dir / "suite_manifests"
-    if cfg.suite == "champions":
-        return [
-            (
-                "champions_on",
-                {"MARS_TITAN_SUITE": "champions", "MARS_TITAN_INNOVATIONS_MODE": "on"},
-                build_launcher_command(
-                    cfg,
-                    local_materialization_dir=local_materialization_dir,
-                    local_run_dir=local_run_dir,
-                ),
-            )
-        ]
-    if cfg.suite == "baselines_only":
+    w6c_env_on = "1" if cfg.enable_wave6c_post else "0"
+
+    if cfg.suite == "baselines_only" or cfg.innovations_off:
         base_manifest = write_suite_ablation_manifest(
             manifest_dir / "baselines_off_manifest.json", innovations_on=False
         )
         return [
             (
                 "baselines_off",
-                {"MARS_TITAN_SUITE": "baselines_only", "MARS_TITAN_INNOVATIONS_MODE": "off"},
+                {
+                    "MARS_TITAN_SUITE": "baselines_only",
+                    "MARS_TITAN_NODE_ID": cfg.node,
+                    "MARS_TITAN_INNOVATIONS_MODE": "off",
+                    "MARS_TITAN_ENABLE_WAVE6C_POST": "0",
+                },
                 build_launcher_command(
                     cfg,
                     local_materialization_dir=local_materialization_dir,
                     local_run_dir=local_run_dir / "baselines_off",
+                    effective_market=eff_mkt,
+                    suite_override="baselines_only",
+                    include_3mem_override=(
+                        True if cfg.suite == "full_tfm_ablation" else cfg.include_3mem
+                    ),
                     manifest_override=base_manifest,
                     enable_negative_aware_override=False,
+                    innovations_off_override=True,
+                    strict_contract=strict_contract,
                 ),
             )
         ]
+
+    if cfg.suite == "champions":
+        return [
+            (
+                "champions_on",
+                {
+                    "MARS_TITAN_SUITE": "champions",
+                    "MARS_TITAN_NODE_ID": cfg.node,
+                    "MARS_TITAN_INNOVATIONS_MODE": "on",
+                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                },
+                build_launcher_command(
+                    cfg,
+                    local_materialization_dir=local_materialization_dir,
+                    local_run_dir=local_run_dir,
+                    effective_market=eff_mkt,
+                    suite_override="champions",
+                    innovations_off_override=False,
+                    master_v8_dir_override=master_v8_dir_override,
+                    strict_contract=strict_contract,
+                ),
+            )
+        ]
+
     if cfg.suite == "rl_only":
         return [
             (
                 "rl_wave6b",
-                {"MARS_TITAN_SUITE": "rl_only", "MARS_TITAN_INNOVATIONS_MODE": "on"},
+                {
+                    "MARS_TITAN_SUITE": "rl_only",
+                    "MARS_TITAN_NODE_ID": cfg.node,
+                    "MARS_TITAN_INNOVATIONS_MODE": "on",
+                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                },
                 build_launcher_command(
                     cfg,
                     local_materialization_dir=local_materialization_dir,
                     local_run_dir=local_run_dir,
+                    effective_market=eff_mkt,
+                    suite_override="rl_only",
                     stage_override="wave6b_rl",
+                    innovations_off_override=False,
+                    master_v8_dir_override=master_v8_dir_override,
+                    strict_contract=strict_contract,
                 ),
             ),
             (
                 "rl_certify",
-                {"MARS_TITAN_SUITE": "rl_only", "MARS_TITAN_INNOVATIONS_MODE": "on"},
+                {
+                    "MARS_TITAN_SUITE": "rl_only",
+                    "MARS_TITAN_NODE_ID": cfg.node,
+                    "MARS_TITAN_INNOVATIONS_MODE": "on",
+                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                },
                 build_launcher_command(
                     cfg,
                     local_materialization_dir=local_materialization_dir,
                     local_run_dir=local_run_dir,
+                    effective_market=eff_mkt,
+                    suite_override="rl_only",
                     stage_override="certify",
+                    innovations_off_override=False,
+                    master_v8_dir_override=master_v8_dir_override,
+                    strict_contract=strict_contract,
                 ),
             ),
         ]
-    # full_tfm_ablation: ALL 5 families + 3MEM, BOTH innovations ON & innovations OFF baselines
+
+    # full_tfm_ablation: ALL 29 families/variants (ON) + paired baselines (OFF)
     champ_manifest = (
         cfg.manifest_path
         if cfg.manifest_path.is_file()
@@ -1202,25 +2441,44 @@ def build_suite_phases(
     return [
         (
             "champions_on",
-            {"MARS_TITAN_SUITE": "full_tfm_ablation", "MARS_TITAN_INNOVATIONS_MODE": "on"},
+            {
+                "MARS_TITAN_SUITE": "full_tfm_ablation",
+                "MARS_TITAN_NODE_ID": cfg.node,
+                "MARS_TITAN_INNOVATIONS_MODE": "on",
+                "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+            },
             build_launcher_command(
                 cfg,
                 local_materialization_dir=local_materialization_dir,
                 local_run_dir=local_run_dir / "champions_on",
+                effective_market=eff_mkt,
+                suite_override="full_tfm_ablation",
                 include_3mem_override=True,
                 manifest_override=champ_manifest,
+                innovations_off_override=False,
+                master_v8_dir_override=master_v8_dir_override,
+                strict_contract=strict_contract,
             ),
         ),
         (
             "baselines_off",
-            {"MARS_TITAN_SUITE": "full_tfm_ablation", "MARS_TITAN_INNOVATIONS_MODE": "off"},
+            {
+                "MARS_TITAN_SUITE": "full_tfm_ablation",
+                "MARS_TITAN_NODE_ID": cfg.node,
+                "MARS_TITAN_INNOVATIONS_MODE": "off",
+                "MARS_TITAN_ENABLE_WAVE6C_POST": "0",
+            },
             build_launcher_command(
                 cfg,
                 local_materialization_dir=local_materialization_dir,
                 local_run_dir=local_run_dir / "baselines_off",
+                effective_market=eff_mkt,
+                suite_override="baselines_only",
                 include_3mem_override=True,
                 manifest_override=base_manifest,
                 enable_negative_aware_override=False,
+                innovations_off_override=True,
+                strict_contract=strict_contract,
             ),
         ),
     ]
@@ -1233,6 +2491,7 @@ def build_headless_detach_plan(
     campaign_id: str,
     work_root: Path,
     python_bin: str,
+    node: str = "single",
 ) -> dict[str, Any]:
     """Build a detached `tmux` or `nohup` shell command for headless Colab CLI / MCP sessions."""
     filtered: list[str] = []
@@ -1248,8 +2507,13 @@ def build_headless_detach_plan(
             continue
         filtered.append(tok)
     inner_cmd = [python_bin, str(Path(__file__).resolve()), "--mode", "cli", *filtered]
-    log_path = work_root / "runs" / campaign_id / "orchestrator_headless.log"
-    sess_name = f"mt_{''.join(c if c.isalnum() or c == '_' else '_' for c in campaign_id)[:28]}"
+    if node == "single":
+        log_path = work_root / "runs" / campaign_id / "orchestrator_headless.log"
+        sess_raw = campaign_id
+    else:
+        log_path = work_root / node / "runs" / campaign_id / "orchestrator_headless.log"
+        sess_raw = f"{node}_{campaign_id}"
+    sess_name = f"mt_{''.join(c if c.isalnum() or c == '_' else '_' for c in sess_raw)[:28]}"
     use_tmux = mode == "tmux" and shutil.which("tmux") is not None
     quoted_inner = " ".join(shlex.quote(arg) for arg in inner_cmd)
     if use_tmux:
@@ -1262,6 +2526,7 @@ def build_headless_detach_plan(
     return {
         "requested_mode": mode,
         "effective_backend": "tmux" if use_tmux else "nohup",
+        "node": node,
         "session_name": sess_name,
         "log_path": str(log_path),
         "detach_cmd": detach_cmd,
@@ -1269,6 +2534,212 @@ def build_headless_detach_plan(
         "attach_hint": attach_hint,
         "tail_hint": f"tail -f {log_path}",
     }
+
+
+def verify_external_multimodal_dir(
+    external_dir: Path,
+    *,
+    markets: Sequence[str],
+) -> dict[str, Any]:
+    """Fail-closed verifier for `<2024` seal & FM-8 manifests inside `--external-multimodal-dir`."""
+    if not markets:
+        raise ValueError("verify_external_multimodal_dir requires at least one market")
+    checked: dict[str, Any] = {}
+    for mkt in markets:
+        mkt_u = str(mkt).strip().upper()
+        if mkt_u not in ("US", "CN"):
+            raise ValueError(f"FM-8 invalid market {mkt!r}; expected US or CN")
+        other = "CN" if mkt_u == "US" else "US"
+        found: Path | None = None
+        for cand in (
+            external_dir / mkt_u / f"external_multimodal_manifest_{mkt_u}.json",
+            external_dir / f"external_multimodal_manifest_{mkt_u}.json",
+        ):
+            if cand.is_file():
+                found = cand
+                break
+        if found is None:
+            for foreign_cand in (
+                external_dir / f"external_multimodal_manifest_{other}.json",
+                external_dir / other / f"external_multimodal_manifest_{other}.json",
+            ):
+                if foreign_cand.is_file():
+                    raise ValueError(
+                        f"FM-8 external multimodal mismatch in {external_dir}: "
+                        f"found {other} manifest ({foreign_cand.name}) while requesting {mkt_u}"
+                    )
+            raise FileNotFoundError(
+                f"External multimodal manifest missing for {mkt_u} under {external_dir}"
+            )
+        data = load_json_or_gz(found)
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Malformed external multimodal manifest: {found}")
+        m_mkt = str(data.get("market", "")).strip().upper()
+        if m_mkt != mkt_u:
+            raise ValueError(
+                f"FM-8 external multimodal mismatch in {found}: market={m_mkt!r} != {mkt_u!r}"
+            )
+        raw_max_day = data.get("max_epoch_day")
+        if raw_max_day is None or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT:
+            raise ValueError(
+                f"Pre-2024 holdout seal violation in {found}: max_epoch_day={raw_max_day!r} "
+                f"(must be present and < {PRE_2024_EPOCH_DAY_LIMIT})"
+            )
+        assert_pre_2024_seal(data, path=f"external_multimodal:{mkt_u}")
+        if not bool(data.get("gates_passed", False)):
+            raise RuntimeError(f"External multimodal bundle failed prefit gates: {found}")
+        checked[mkt_u] = {
+            "manifest": str(found),
+            "dataset_sha256": str(data.get("dataset_sha256", "")),
+            "max_epoch_day": int(raw_max_day),
+        }
+    return checked
+
+
+def verify_master_v8_dir(
+    master_v8_dir: Path,
+    *,
+    markets: Sequence[str],
+) -> dict[str, Any]:
+    """Fail-closed verifier for `<2024` seal, FM-8 isolation & gates inside `--master-v8-dir`."""
+    if not markets:
+        raise ValueError("verify_master_v8_dir requires at least one market")
+    checked: dict[str, Any] = {}
+    req_keys = (
+        "charts_v8",
+        "fundamentals_v8",
+        "news_v8",
+        "macro_v8_regime",
+        "modality_observed_masks",
+        "fundamental_staleness_days",
+        "universe_index",
+    )
+    for mkt in markets:
+        mkt_u = str(mkt).strip().upper()
+        if mkt_u not in ("US", "CN"):
+            raise ValueError(f"FM-8 invalid market {mkt!r}; expected US or CN")
+        other = "CN" if mkt_u == "US" else "US"
+        found: Path | None = None
+        for cand in (
+            master_v8_dir / mkt_u / f"master_v8_manifest_{mkt_u}.json",
+            master_v8_dir / f"master_v8_manifest_{mkt_u}.json",
+        ):
+            if cand.is_file():
+                found = cand
+                break
+        if found is None:
+            for foreign_cand in (
+                master_v8_dir / f"master_v8_manifest_{other}.json",
+                master_v8_dir / other / f"master_v8_manifest_{other}.json",
+            ):
+                if foreign_cand.is_file():
+                    raise ValueError(
+                        f"FM-8 master v8 mismatch in {master_v8_dir}: "
+                        f"found {other} manifest ({foreign_cand.name}) while requesting {mkt_u}"
+                    )
+            raise FileNotFoundError(
+                f"Master v8 manifest missing for {mkt_u} under {master_v8_dir}"
+            )
+        data = load_json_or_gz(found)
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Malformed master v8 manifest: {found}")
+        m_mkt = str(data.get("market", "")).strip().upper()
+        if m_mkt != mkt_u:
+            raise ValueError(
+                f"FM-8 master v8 mismatch in {found}: market={m_mkt!r} != {mkt_u!r}"
+            )
+        raw_max_day = data.get("max_epoch_day")
+        if (
+            raw_max_day is None
+            or isinstance(raw_max_day, bool)
+            or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT
+        ):
+            raise ValueError(
+                f"Pre-2024 holdout seal violation in {found}: max_epoch_day={raw_max_day!r} "
+                f"(must be present and < {PRE_2024_EPOCH_DAY_LIMIT})"
+            )
+        assert_pre_2024_seal(data, path=f"master_v8:{mkt_u}")
+        if data.get("gates_passed") is not True:
+            raise RuntimeError(f"Master v8 bundle failed prefit gates: {found}")
+
+        files_map = data.get("files")
+        if isinstance(files_map, Mapping):
+            base = found.parent
+            present_flags = [
+                bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
+            ]
+            if all(present_flags):
+                src_p = str(REPO_ROOT / "src")
+                if src_p not in sys.path:
+                    sys.path.insert(0, src_p)
+                from mars_titan.data.multimodal_gap_filler_v8_sota import (
+                    load_master_multimodal_v8_bundle,
+                )
+
+                load_master_multimodal_v8_bundle(base, market=mkt_u)
+            elif any(present_flags):
+                missing = [
+                    k for k, ok in zip(req_keys, present_flags, strict=True) if not ok
+                ]
+                raise FileNotFoundError(
+                    f"Master v8 bundle incomplete in {base}; missing files for keys={missing}"
+                )
+
+        checked[mkt_u] = {
+            "manifest": str(found),
+            "dataset_sha256": str(data.get("dataset_sha256", "")),
+            "max_epoch_day": int(raw_max_day),
+            "total_v8_features": int(data.get("total_v8_features", 80)),
+        }
+    return checked
+
+
+def build_master_v8_command_for_node(
+    *,
+    python_bin: str,
+    node: str,
+    markets: Sequence[str],
+    output_dir: Path,
+    cache_dir: Path,
+    materialization_root: Path | None = None,
+    external_multimodal_dir: Path | None = None,
+    offline: bool = False,
+) -> list[str]:
+    """Build strictly per-node zero-collision `build_master_multimodal_dataset_v8.py` CLI."""
+    norm_mkts = [str(m).strip().upper() for m in markets]
+    if node == "node_a_us" and norm_mkts != ["US"]:
+        raise ValueError(f"FM-8 node_a_us Master v8 auto-build is US-only, got {norm_mkts}")
+    if node == "node_b_cn" and norm_mkts != ["CN"]:
+        raise ValueError(f"FM-8 node_b_cn Master v8 auto-build is CN-only, got {norm_mkts}")
+    builder = REPO_ROOT / "scripts" / "build_master_multimodal_dataset_v8.py"
+    cmd: list[str] = [
+        python_bin,
+        str(builder),
+        "--markets",
+        *norm_mkts,
+        "--output-dir",
+        str(output_dir),
+        "--cache-dir",
+        str(cache_dir),
+        "--strict-fail-on-2024",
+    ]
+    if norm_mkts == ["CN"]:
+        cmd.append("--skip-sec-edgar")
+    if materialization_root is not None:
+        if (materialization_root / "prepared-v3.1").is_dir():
+            cmd.extend(["--materialization-root", str(materialization_root)])
+        elif (
+            len(norm_mkts) == 1
+            and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
+        ):
+            cmd.extend(["--materialization-root", str(materialization_root / norm_mkts[0])])
+    if external_multimodal_dir is not None:
+        sec_cache = external_multimodal_dir / "_raw_cache"
+        if sec_cache.is_dir():
+            cmd.extend(["--secondary-cache-dir", str(sec_cache)])
+    if offline:
+        cmd.append("--offline")
+    return cmd
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any], grace_seconds: float) -> int:
@@ -1306,42 +2777,41 @@ def run_relay_session(
     hw_cfg = load_hardware_config(cfg.hardware, cfg.hardware_config_path)
     sm_target = str(hw_cfg["target"])
     git_state = detect_git_state(REPO_ROOT)
-
-    # 1. Directory layout (local fast SSD vs persistent Drive)
-    local_run_dir = cfg.work_root / "runs" / cfg.campaign_id
-    local_staging_dir = cfg.work_root / "staging"
-    local_mat_dir = cfg.work_root / "materialization"
     c_key = cache_key_for_commit_arch(git_state["commit"], sm_target)
-    local_cache_dir = cfg.work_root / "cache" / c_key
-    local_triton_dir = local_cache_dir / "triton"
-    local_inductor_dir = local_cache_dir / "inductor"
-    local_optuna_journal = cfg.work_root / "optuna" / f"{cfg.campaign_id}_journal.log"
 
-    drive_run_dir = cfg.drive_root / "runs" / cfg.campaign_id
-    drive_bundles_dir = cfg.drive_root / "bundles"
-    drive_cache_dir = cfg.drive_root / "cache" / c_key
-    drive_optuna_journal = cfg.drive_root / "optuna" / f"{cfg.campaign_id}_journal.log"
-    drive_resume_path = drive_run_dir / "relay_resume_state.json"
+    # 1. Zero-collision node-isolated layout (local fast SSD vs persistent Drive)
+    layout = resolve_node_isolation_layout(
+        drive_root=cfg.drive_root,
+        work_root=cfg.work_root,
+        campaign_id=cfg.campaign_id,
+        node=cfg.node,
+        cache_key=c_key,
+        market=cfg.market,
+    )
+    eff_mkt = layout.effective_market
+    eff_ceiling = int(
+        cfg.max_epochs_safety if cfg.max_epochs_safety is not None else cfg.max_epochs
+    )
 
     for d in (
-        local_run_dir,
-        local_staging_dir,
-        local_mat_dir,
-        local_triton_dir,
-        local_inductor_dir,
-        local_optuna_journal.parent,
-        drive_run_dir,
-        drive_cache_dir,
-        drive_optuna_journal.parent,
+        layout.local_run_dir,
+        layout.local_staging_dir,
+        layout.local_mat_dir,
+        layout.local_triton_dir,
+        layout.local_inductor_dir,
+        layout.local_optuna_journal.parent,
+        layout.drive_run_dir,
+        layout.drive_cache_dir,
+        layout.drive_optuna_journal.parent,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
     # Determine relay index & already-completed phases from prior Drive state
     relay_index = 1
     completed_phases: list[str] = []
-    if drive_resume_path.is_file():
+    if layout.drive_resume_path.is_file():
         try:
-            prev_state = json.loads(drive_resume_path.read_text(encoding="utf-8"))
+            prev_state = json.loads(layout.drive_resume_path.read_text(encoding="utf-8"))
             relay_index = int(prev_state.get("next_relay_index", 1))
             if prev_state.get("suite") == cfg.suite and isinstance(
                 prev_state.get("completed_phases"), list
@@ -1351,31 +2821,75 @@ def run_relay_session(
             relay_index = 1
             completed_phases = []
 
-    # 2. Pre-flight SSD, GPU, Strict-FP32 env, and <2024 manifest seal assertions
+    # 2. Pre-flight SSD, GPU, Strict-FP32 env, budget estimate, and <2024 manifest seal assertions
     free_ssd_gib = check_ssd_headroom(cfg.work_root, min_free_gib=cfg.min_free_ssd_gib)
+    min_vram = 88.0 if sm_target == "sm_120" else 0.0
     runtime_info = probe_gpu_and_runtime(
         expected_target=sm_target,
         require_gpu=cfg.require_gpu and not cfg.dry_run,
+        min_vram_gb=min_vram,
     )
     if cfg.manifest_path.is_file():
         assert_pre_2024_seal(load_json_or_gz(cfg.manifest_path), path="manifest")
 
+    budget_est = estimate_node_campaign_budget(
+        node=cfg.node,
+        market=eff_mkt,
+        hardware=cfg.hardware,
+        suite=cfg.suite,
+        families=cfg.families,
+        stage=cfg.stage,
+        seeds=cfg.seeds,
+        mps_workers=cfg.mps_workers,
+        stop_mode=cfg.stop_mode,
+        min_epochs=cfg.min_epochs,
+        max_epochs_safety=eff_ceiling,
+        warmdown_epochs=cfg.warmdown_epochs,
+        include_3mem=cfg.include_3mem,
+        enable_autosize=cfg.enable_autosize,
+        enable_jepa_pretrain=cfg.enable_jepa_pretrain,
+        enable_interloop=cfg.enable_interloop,
+        enable_consciousness=cfg.enable_consciousness,
+        enable_riemannian_gauge=cfg.enable_riemannian_gauge,
+        innovations_off=cfg.innovations_off,
+        relay_hours=cfg.relay_hours,
+        ccu_budget=float(cfg.ccu_budget),
+        gpu_preload_sessions=cfg.gpu_preload_sessions,
+        target_vram_util=cfg.target_vram_util,
+    )
+
     sub_env = build_strict_fp32_env(
         hw_cfg,
-        triton_cache_dir=local_triton_dir,
-        inductor_cache_dir=local_inductor_dir,
-        optuna_journal_path=local_optuna_journal,
+        triton_cache_dir=layout.local_triton_dir,
+        inductor_cache_dir=layout.local_inductor_dir,
+        optuna_journal_path=layout.local_optuna_journal,
+        node_id=cfg.node,
     )
+    markets = ["US", "CN"] if eff_mkt == "ALL" else [eff_mkt]
+    if cfg.external_multimodal_dir is not None and not cfg.innovations_off:
+        verify_external_multimodal_dir(cfg.external_multimodal_dir, markets=markets)
+        sub_env["MARS_TITAN_EXTERNAL_MULTIMODAL_DIR"] = str(cfg.external_multimodal_dir)
+
+    # Pre-flight fail-closed check if explicit --master-v8-dir was given without auto-build
+    eff_master_v8_dir: Path | None = None
+    master_v8_verified: dict[str, Any] = {}
+    master_v8_auto_build_report: dict[str, Any] = {"enabled": False}
+    if not cfg.innovations_off and cfg.master_v8_dir is not None and not cfg.auto_build_master_v8:
+        master_v8_verified = verify_master_v8_dir(cfg.master_v8_dir, markets=markets)
+        eff_master_v8_dir = cfg.master_v8_dir
+        sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
     verify_strict_fp32_env(sub_env, target=sm_target)
 
     # 3. Restore prior outputs FIRST (so current relay fingerprint is NEVER overwritten!),
     # plus persistent caches & Optuna journal
-    prior_restore = sync_directory_atomic(drive_run_dir, local_run_dir, compute_sha256=False)
+    prior_restore = sync_directory_atomic(
+        layout.drive_run_dir, layout.local_run_dir, compute_sha256=False
+    )
     cache_restore = restore_persistent_caches(
-        drive_cache_dir=drive_cache_dir,
-        local_cache_dir=local_cache_dir,
-        drive_optuna_journal=drive_optuna_journal,
-        local_optuna_journal=local_optuna_journal,
+        drive_cache_dir=layout.drive_cache_dir,
+        local_cache_dir=layout.local_cache_dir,
+        drive_optuna_journal=layout.drive_optuna_journal,
+        local_optuna_journal=layout.local_optuna_journal,
     )
 
     # Emit current relay's machine fingerprint JSON (current + per-relay historical archive)
@@ -1385,42 +2899,95 @@ def run_relay_session(
         hw_cfg=hw_cfg,
         runtime_info=runtime_info,
         git_state=git_state,
-        work_root=cfg.work_root,
-        drive_root=cfg.drive_root,
+        work_root=layout.local_node_root,
+        drive_root=layout.drive_node_root,
         free_ssd_gib=free_ssd_gib,
         env=sub_env,
+        node=cfg.node,
+        effective_market=eff_mkt,
+        budget_estimate=budget_est,
     )
-    atomic_write_json(local_run_dir / "machine_fingerprint.json", fingerprint)
+    atomic_write_json(layout.local_run_dir / "machine_fingerprint.json", fingerprint)
     atomic_write_json(
-        local_run_dir / f"machine_fingerprint_relay_{relay_index:03d}.json", fingerprint
+        layout.local_run_dir / f"machine_fingerprint_relay_{relay_index:03d}.json", fingerprint
     )
 
     # 4. Stage pre-2024 compressed market bundles Drive -> fast local SSD (FM-8 separated)
-    markets = ["US", "CN"] if cfg.market == "ALL" else [cfg.market]
     staging_report = stage_pre2024_bundles_to_ssd(
-        drive_bundles_dir=drive_bundles_dir,
-        work_staging_dir=local_staging_dir,
-        work_materialization_dir=local_mat_dir,
+        drive_bundles_dir=layout.drive_bundles_dir,
+        work_staging_dir=layout.local_staging_dir,
+        work_materialization_dir=layout.local_mat_dir,
         markets=markets,
         min_free_gib=cfg.min_free_ssd_gib,
     )
 
+    # 4b. Optional Wave-8A Master v8 per-node auto-build AFTER SSD staging (zero collision!)
+    if not cfg.innovations_off and cfg.auto_build_master_v8:
+        target_v8_dir = (
+            cfg.master_v8_dir if cfg.master_v8_dir is not None else layout.drive_master_v8_dir
+        )
+        missing_v8 = [
+            m
+            for m in markets
+            if not (target_v8_dir / m / f"master_v8_manifest_{m}.json").is_file()
+            and not (target_v8_dir / f"master_v8_manifest_{m}.json").is_file()
+        ]
+        if missing_v8:
+            v8_cmd = build_master_v8_command_for_node(
+                python_bin=cfg.python_bin,
+                node=cfg.node,
+                markets=missing_v8,
+                output_dir=target_v8_dir,
+                cache_dir=layout.drive_master_v8_cache_dir,
+                materialization_root=layout.local_mat_dir,
+                external_multimodal_dir=cfg.external_multimodal_dir,
+            )
+            master_v8_auto_build_report = {
+                "enabled": True,
+                "markets_planned": missing_v8,
+                "output_dir": str(target_v8_dir),
+                "cache_dir": str(layout.drive_master_v8_cache_dir),
+                "cmd": v8_cmd,
+                "dry_run": bool(cfg.dry_run),
+            }
+            if not cfg.dry_run:
+                target_v8_dir.mkdir(parents=True, exist_ok=True)
+                layout.drive_master_v8_cache_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.run(v8_cmd, env=sub_env, check=True)
+                master_v8_verified = verify_master_v8_dir(target_v8_dir, markets=markets)
+        else:
+            master_v8_auto_build_report = {
+                "enabled": True,
+                "reused_existing": True,
+                "output_dir": str(target_v8_dir),
+            }
+            master_v8_verified = verify_master_v8_dir(target_v8_dir, markets=markets)
+        eff_master_v8_dir = target_v8_dir
+        sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
+
     suite_phases = build_suite_phases(
         cfg,
-        local_materialization_dir=local_mat_dir,
-        local_run_dir=local_run_dir,
+        local_materialization_dir=layout.local_mat_dir,
+        local_run_dir=layout.local_run_dir,
+        effective_market=eff_mkt,
+        master_v8_dir_override=eff_master_v8_dir,
     )
 
     # 5. Start background periodic atomic sync daemon
     sync_daemon = PeriodicAtomicSyncDaemon(
-        local_run_dir=local_run_dir,
-        drive_run_dir=drive_run_dir,
-        local_cache_dir=local_cache_dir,
-        drive_cache_dir=drive_cache_dir,
-        local_optuna_journal=local_optuna_journal,
-        drive_optuna_journal=drive_optuna_journal,
+        local_run_dir=layout.local_run_dir,
+        drive_run_dir=layout.drive_run_dir,
+        local_cache_dir=layout.local_cache_dir,
+        drive_cache_dir=layout.drive_cache_dir,
+        local_optuna_journal=layout.local_optuna_journal,
+        drive_optuna_journal=layout.drive_optuna_journal,
         interval_seconds=cfg.sync_interval_minutes * 60.0,
         campaign_id=cfg.campaign_id,
+        node=cfg.node,
+        effective_market=eff_mkt,
+        remote_subpath=layout.remote_subpath,
+        drive_node_export_manifest=layout.drive_node_export_manifest,
+        drive_locked_manifest=layout.drive_locked_manifest,
         gcs_bucket=cfg.gcs_bucket,
         rclone_remote=cfg.rclone_remote,
         dry_run=cfg.dry_run,
@@ -1447,6 +3014,12 @@ def run_relay_session(
             for p_name, p_env_extra, p_cmd in suite_phases:
                 phase_env = dict(sub_env)
                 phase_env.update(p_env_extra)
+                if (
+                    p_name == "baselines_off"
+                    or phase_env.get("MARS_TITAN_INNOVATIONS_MODE", "").strip().lower() == "off"
+                ):
+                    phase_env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
+                    phase_env.pop("MARS_TITAN_MASTER_V8_DIR", None)
                 proc = subprocess.run(
                     p_cmd,
                     env=phase_env,
@@ -1465,7 +3038,7 @@ def run_relay_session(
                     break
             else:
                 status = "dry_run_ok"
-            (local_run_dir / "dry_run_launcher.log").write_text(
+            (layout.local_run_dir / "dry_run_launcher.log").write_text(
                 "\n".join(dry_logs), encoding="utf-8"
             )
         else:
@@ -1476,7 +3049,13 @@ def run_relay_session(
                     continue
                 phase_env = dict(sub_env)
                 phase_env.update(p_env_extra)
-                worker_log_path = local_run_dir / f"relay_{relay_index:03d}_{p_name}.log"
+                if (
+                    p_name == "baselines_off"
+                    or phase_env.get("MARS_TITAN_INNOVATIONS_MODE", "").strip().lower() == "off"
+                ):
+                    phase_env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
+                    phase_env.pop("MARS_TITAN_MASTER_V8_DIR", None)
+                worker_log_path = layout.local_run_dir / f"relay_{relay_index:03d}_{p_name}.log"
                 with worker_log_path.open("wb") as log_fh:
                     proc = subprocess.Popen(
                         p_cmd,
@@ -1507,6 +3086,25 @@ def run_relay_session(
                         time.sleep(0.05)
                 if not phase_done:
                     break
+            # Automatic Wave-7E Brutal Zero-Cheating Benchmark after clean phase completion
+            if (
+                status == "completed"
+                and cfg.run_brutal_benchmark
+                and not cfg.worker_cmd_override
+            ):
+                src_p = str(REPO_ROOT / "src")
+                if src_p not in sys.path:
+                    sys.path.insert(0, src_p)
+                from mars_titan.evaluation.rtx_pro_6000_brutal_benchmark import (
+                    evaluate_directory_brutal_benchmark,
+                )
+
+                for bm_mkt in markets:
+                    evaluate_directory_brutal_benchmark(
+                        run_dir=layout.local_run_dir,
+                        market=bm_mkt,
+                        gross_floor=float(cfg.gross_floor),
+                    )
     finally:
         sync_daemon.stop()
         if in_main_thread and old_sigterm is not None and old_sigint is not None:
@@ -1517,38 +3115,68 @@ def run_relay_session(
         final_sync_report = sync_daemon.sync_once(verify_sha256=True, tag="final")
 
         resume_state: dict[str, Any] = {
-            "schema_version": "1.0.0",
+            "schema_version": "2.0.0",
             "updated_utc": utc_now_iso(),
             "campaign_id": cfg.campaign_id,
+            "node": cfg.node,
+            "effective_market": eff_mkt,
             "hardware": cfg.hardware,
             "target": sm_target,
             "suite": cfg.suite,
             "mode": cfg.mode,
             "stop_mode": cfg.stop_mode,
             "min_epochs": int(cfg.min_epochs),
-            "max_epochs": int(cfg.max_epochs),
+            "max_epochs": eff_ceiling,
+            "max_epochs_safety": eff_ceiling,
             "patience": int(cfg.patience),
             "warmdown_epochs": int(cfg.warmdown_epochs),
-            "enable_jepa_pretrain": bool(cfg.enable_jepa_pretrain),
+            "enable_noise_purity": bool(cfg.enable_noise_purity and not cfg.innovations_off),
+            "enable_jepa_pretrain": bool(cfg.enable_jepa_pretrain and not cfg.innovations_off),
+            "enable_negative_aware": bool(cfg.enable_negative_aware and not cfg.innovations_off),
+            "enable_wave7_noise_rejection": bool(
+                cfg.enable_wave7_noise_rejection and not cfg.innovations_off
+            ),
+            "enable_interloop": bool(cfg.enable_interloop and not cfg.innovations_off),
+            "enable_consciousness": bool(cfg.enable_consciousness and not cfg.innovations_off),
+            "enable_riemannian_gauge": bool(
+                cfg.enable_riemannian_gauge and not cfg.innovations_off
+            ),
+            "enable_wave6b_rl": bool(cfg.enable_wave6b_rl and not cfg.innovations_off),
+            "enable_wave6c_post": bool(cfg.enable_wave6c_post and not cfg.innovations_off),
+            "enable_autosize": bool(cfg.enable_autosize),
+            "master_v8_dir": (
+                str(eff_master_v8_dir)
+                if (eff_master_v8_dir is not None and not cfg.innovations_off)
+                else None
+            ),
+            "master_v8_verified": master_v8_verified,
+            "auto_build_master_v8": bool(cfg.auto_build_master_v8 and not cfg.innovations_off),
+            "master_v8_auto_build": master_v8_auto_build_report,
+            "gross_floor": float(cfg.gross_floor),
+            "innovations_off": bool(cfg.innovations_off),
             "relay_index": relay_index,
             "next_relay_index": relay_index + 1,
             "status": status,
             "child_returncode": child_rc,
             "elapsed_sec": round(time.monotonic() - t_start, 3),
             "cache_key": c_key,
+            "drive_node_root": str(layout.drive_node_root),
+            "drive_run_dir": str(layout.drive_run_dir),
+            "local_run_dir": str(layout.local_run_dir),
             "planned_phases": [p[0] for p in suite_phases],
             "completed_phases": completed_phases,
             "prior_restore_copied": int(prior_restore["copied"]),
             "cache_restore": cache_restore,
             "staging_report": staging_report,
+            "budget_estimate": budget_est,
             "periodic_sync_count": int(sync_daemon.sync_count),
             "final_sync_verified": bool(final_sync_report.get("verified_ok", False)),
             "export_manifest_sha256": str(final_sync_report.get("export_manifest_sha256", "")),
             "final_sync_mismatches": list(final_sync_report.get("mismatches", [])),
             "launcher_commands": {p[0]: p[2] for p in suite_phases},
         }
-        atomic_write_json(local_run_dir / "relay_resume_state.json", resume_state)
-        atomic_write_json(drive_resume_path, resume_state)
+        atomic_write_json(layout.local_run_dir / "relay_resume_state.json", resume_state)
+        atomic_write_json(layout.drive_resume_path, resume_state)
 
     unassign_res = maybe_auto_unassign(
         auto_unassign=cfg.auto_unassign and not cfg.dry_run,
@@ -1556,9 +3184,546 @@ def run_relay_session(
         unassign_fn=unassign_fn,
     )
     resume_state["auto_unassign"] = unassign_res
-    atomic_write_json(local_run_dir / "relay_resume_state.json", resume_state)
-    atomic_write_json(drive_resume_path, resume_state)
+    atomic_write_json(layout.local_run_dir / "relay_resume_state.json", resume_state)
+    atomic_write_json(layout.drive_resume_path, resume_state)
     return resume_state
+
+
+# ---------------------------------------------------------------------------
+# 6B. `--merge-nodes`: SHA-256 Verified FM-8 Unified Final PhD Leaderboard
+# ---------------------------------------------------------------------------
+
+
+def _verify_node_export_for_merge(
+    *,
+    run_dir: Path,
+    expected_node: str,
+    expected_market: str,
+) -> dict[str, Any]:
+    """Verify 100% SHA-256, pre-2024 seal, & FM-8 isolation of a completed node export."""
+    manifest_path = run_dir / "export_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing export_manifest.json for {expected_node} at {manifest_path}"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError(f"Malformed export_manifest.json at {manifest_path}")
+    if manifest.get("verified_ok") is not True:
+        raise RuntimeError(
+            f"Refusing to merge unverified export for {expected_node}: "
+            f"verified_ok={manifest.get('verified_ok')!r}, mismatches={manifest.get('mismatches')}"
+        )
+    assert_pre_2024_seal(manifest, path=f"merge:{expected_node}:export_manifest")
+
+    man_node = manifest.get("node")
+    if man_node is not None and str(man_node) != expected_node:
+        raise ValueError(
+            f"FM-8 node mismatch in {manifest_path}: got node={man_node!r}, "
+            f"expected {expected_node!r}"
+        )
+    man_mkt = manifest.get("market")
+    if man_mkt is not None and str(man_mkt).upper() != expected_market:
+        raise ValueError(
+            f"FM-8 market mismatch in {manifest_path}: got market={man_mkt!r}, "
+            f"expected {expected_market!r}"
+        )
+
+    ok_sha, mismatches = verify_synced_manifest(run_dir, manifest["files"])
+    if not ok_sha:
+        raise RuntimeError(
+            f"SHA-256 verification FAILED for {expected_node} ({run_dir}): {mismatches}"
+        )
+
+    forbidden_mkt = "CN" if expected_market == "US" else "US"
+    weight_files: list[str] = []
+    for rel in sorted(manifest["files"].keys()):
+        parts = Path(rel).parts
+        if forbidden_mkt in parts:
+            raise ValueError(
+                f"FM-8 isolation violation in {expected_node}: found foreign market path {rel!r}"
+            )
+        if rel.endswith((".pt", ".pth", ".ckpt", ".safetensors")):
+            weight_files.append(rel)
+
+    return {
+        "node": expected_node,
+        "market": expected_market,
+        "run_dir": str(run_dir),
+        "export_manifest_path": str(manifest_path),
+        "export_manifest_sha256": sha256_file(manifest_path),
+        "file_count": len(manifest["files"]),
+        "total_bytes": int(manifest.get("total_bytes", 0)),
+        "isolated_weight_files_count": len(weight_files),
+        "files": manifest["files"],
+    }
+
+
+def _collect_node_leaderboard_rows(
+    *,
+    run_dir: Path,
+    expected_market: str,
+    files_map: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Extract audited metric rows & locked dataset_sha256 from one FM-8 isolated node."""
+    rows_by_key: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+    locked_meta: dict[str, Any] = {}
+
+    for rel in sorted(files_map.keys()):
+        fpath = run_dir / rel
+        if not fpath.is_file():
+            continue
+        name = fpath.name
+        phase = "baselines_off" if "baselines_off" in Path(rel).parts else "champions_on"
+
+        if name == f"locked_full_dataset_manifest_{expected_market}.json":
+            data = load_json_or_gz(fpath)
+            assert_pre_2024_seal(data, path=f"{expected_market}:{rel}")
+            locked_meta = {
+                "path": rel,
+                "dataset_sha256": data.get("dataset_sha256", ""),
+                "max_epoch_day": data.get("max_epoch_day"),
+            }
+            continue
+
+        if name.endswith(".jsonl.gz"):
+            if name == "epoch_telemetry.jsonl.gz" or name.endswith("_telemetry.jsonl.gz"):
+                continue
+            with gzip.open(fpath, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    rec = json.loads(s)
+                    assert_pre_2024_seal(rec, path=f"{expected_market}:{rel}")
+                    rec_mkt = str(rec.get("market", expected_market)).upper()
+                    if rec_mkt != expected_market:
+                        raise ValueError(
+                            f"FM-8 violation inside {rel}: record market={rec_mkt!r} "
+                            f"!= {expected_market!r}"
+                        )
+                    cid = str(rec.get("champion_id", rec.get("model", "unknown")))
+                    regime = str(rec.get("regime", f"{expected_market}_FULL"))
+                    innov_off = bool(rec.get("innovations_off", phase == "baselines_off"))
+                    key = (regime, cid, phase, innov_off)
+                    bucket = rows_by_key.setdefault(
+                        key,
+                        {
+                            "market": expected_market,
+                            "regime": regime,
+                            "champion_id": cid,
+                            "phase": phase,
+                            "innovations_off": innov_off,
+                            "seeds": [],
+                            "rank_ic_vals": [],
+                            "sr_1x_vals": [],
+                            "sr_2x_vals": [],
+                            "max_dd_1x_vals": [],
+                            "max_dd_2x_vals": [],
+                            "turnover_vals": [],
+                            "gross_vals": [],
+                            "epochs_run_vals": [],
+                            "interloop_depth_vals": [],
+                            "interloop_lcka_vals": [],
+                            "stop_reasons": [],
+                            "gates_passed": None,
+                        },
+                    )
+                    if rec.get("seed") is not None:
+                        bucket["seeds"].append(int(rec["seed"]))
+                    for src_keys, dst_k in (
+                        (("oos_rank_ic", "rank_ic"), "rank_ic_vals"),
+                        (("oos_sr_1x", "oos_net_sharpe_1x", "sr_1x"), "sr_1x_vals"),
+                        (("oos_sr_2x", "oos_net_sharpe_2x", "sr_2x"), "sr_2x_vals"),
+                        (("oos_max_dd_1x",), "max_dd_1x_vals"),
+                        (("oos_max_dd_2x",), "max_dd_2x_vals"),
+                        (("oos_turnover",), "turnover_vals"),
+                        (("oos_mean_gross_exposure", "mean_gross_exposure"), "gross_vals"),
+                        (("epochs_run",), "epochs_run_vals"),
+                        (
+                            ("oos_interloop_mean_depth", "interloop_mean_depth"),
+                            "interloop_depth_vals",
+                        ),
+                        (("oos_interloop_lcka", "interloop_lcka"), "interloop_lcka_vals"),
+                    ):
+                        for sk in src_keys:
+                            v = rec.get(sk)
+                            if v is not None and math.isfinite(float(v)):
+                                bucket[dst_k].append(float(v))
+                                break
+                    if rec.get("stop_reason"):
+                        bucket["stop_reasons"].append(str(rec["stop_reason"]))
+            continue
+
+        if name.startswith("stage6_certification_") and name.endswith(".json"):
+            cert = load_json_or_gz(fpath)
+            assert_pre_2024_seal(cert, path=f"{expected_market}:{rel}")
+            cert_mkt = str(cert.get("market", expected_market)).upper()
+            if cert_mkt != expected_market:
+                raise ValueError(
+                    f"FM-8 violation in certification {rel}: market={cert_mkt!r} "
+                    f"!= {expected_market!r}"
+                )
+            regime = str(cert.get("regime", f"{expected_market}_FULL"))
+            innov_off = phase == "baselines_off"
+            for cid, mrep in (cert.get("models") or {}).items():
+                if not isinstance(mrep, Mapping):
+                    continue
+                key = (regime, str(cid), phase, innov_off)
+                bucket = rows_by_key.setdefault(
+                    key,
+                    {
+                        "market": expected_market,
+                        "regime": regime,
+                        "champion_id": str(cid),
+                        "phase": phase,
+                        "innovations_off": innov_off,
+                        "seeds": [],
+                        "rank_ic_vals": [],
+                        "sr_1x_vals": [],
+                        "sr_2x_vals": [],
+                        "max_dd_1x_vals": [],
+                        "max_dd_2x_vals": [],
+                        "turnover_vals": [],
+                        "gross_vals": [],
+                        "epochs_run_vals": [],
+                        "interloop_depth_vals": [],
+                        "interloop_lcka_vals": [],
+                        "stop_reasons": [],
+                        "gates_passed": None,
+                    },
+                )
+                sc = mrep.get("scorecard") or {}
+                if isinstance(sc, Mapping) and sc.get("passed") is not None:
+                    bucket["gates_passed"] = int(sc["passed"])
+                elif mrep.get("gates_passed") is not None:
+                    bucket["gates_passed"] = int(mrep["gates_passed"])
+
+    def _mean(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 6) if xs else None
+
+    rows: list[dict[str, Any]] = []
+    for b in rows_by_key.values():
+        rows.append(
+            {
+                "market": b["market"],
+                "regime": b["regime"],
+                "champion_id": b["champion_id"],
+                "phase": b["phase"],
+                "innovations_off": b["innovations_off"],
+                "n_seeds": len(set(b["seeds"])) if b["seeds"] else len(b["rank_ic_vals"]),
+                "mean_oos_rank_ic": _mean(b["rank_ic_vals"]),
+                "mean_oos_sr_1x": _mean(b["sr_1x_vals"]),
+                "mean_oos_sr_2x": _mean(b["sr_2x_vals"]),
+                "mean_oos_max_dd_1x": _mean(b["max_dd_1x_vals"]),
+                "mean_oos_max_dd_2x": _mean(b["max_dd_2x_vals"]),
+                "mean_oos_turnover": _mean(b["turnover_vals"]),
+                "mean_gross_exposure": _mean(b["gross_vals"]),
+                "mean_epochs_run": _mean(b["epochs_run_vals"]),
+                "mean_interloop_depth": _mean(b["interloop_depth_vals"]),
+                "mean_interloop_lcka": _mean(b["interloop_lcka_vals"]),
+                "stop_reasons": sorted(set(b["stop_reasons"])),
+                "gates_passed": b["gates_passed"],
+            }
+        )
+    rows.sort(
+        key=lambda r: (
+            r["innovations_off"],
+            -(r["mean_oos_sr_2x"] if r["mean_oos_sr_2x"] is not None else -1e9),
+            -(r["mean_oos_rank_ic"] if r["mean_oos_rank_ic"] is not None else -1e9),
+            r["champion_id"],
+        )
+    )
+    return rows, locked_meta
+
+
+def _compute_paired_ablation_deltas(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    on_map = {
+        (r["market"], r["regime"], r["champion_id"]): r for r in rows if not r["innovations_off"]
+    }
+    off_map = {
+        (r["market"], r["regime"], r["champion_id"]): r for r in rows if r["innovations_off"]
+    }
+    deltas: list[dict[str, Any]] = []
+    for key in sorted(set(on_map) & set(off_map)):
+        r_on = on_map[key]
+        r_off = off_map[key]
+
+        def _diff(
+            metric: str,
+            row_on: Mapping[str, Any] = r_on,
+            row_off: Mapping[str, Any] = r_off,
+        ) -> float | None:
+            v1, v0 = row_on.get(metric), row_off.get(metric)
+            if v1 is None or v0 is None:
+                return None
+            return round(float(v1) - float(v0), 6)
+
+        deltas.append(
+            {
+                "market": key[0],
+                "regime": key[1],
+                "champion_id": key[2],
+                "delta_rank_ic": _diff("mean_oos_rank_ic"),
+                "delta_sr_1x": _diff("mean_oos_sr_1x"),
+                "delta_sr_2x": _diff("mean_oos_sr_2x"),
+                "delta_max_dd_2x": _diff("mean_oos_max_dd_2x"),
+            }
+        )
+    return deltas
+
+
+def _render_unified_leaderboard_md(payload: Mapping[str, Any]) -> str:
+    lines: list[str] = [
+        f"# MARS-TITAN Unified Final PhD Leaderboard — `{payload['campaign_id']}`",
+        "",
+        f"- **Generated UTC:** `{payload['generated_utc']}`",
+        f"- **Pre-2024 Holdout Seal:** `epoch_day < {PRE_2024_EPOCH_DAY_LIMIT}` (Verified)",
+        "- **FM-8 Market Isolation:** `TRUE` — US (`node_a_us`) and CN (`node_b_cn`) training "
+        "weights are **NEVER** pooled, averaged, or copied across markets.",
+        f"- **Node A (US) Export SHA-256:** `{payload['node_a_us']['export_manifest_sha256']}` "
+        f"(`{payload['node_a_us']['file_count']}` verified files)",
+        f"- **Node B (CN) Export SHA-256:** `{payload['node_b_cn']['export_manifest_sha256']}` "
+        f"(`{payload['node_b_cn']['file_count']}` verified files)",
+        "",
+    ]
+
+    def _fmt(v: Any) -> str:
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            return f"{v:.4f}"
+        return str(v)
+
+    for title, rows in (
+        ("## Node A — US Full History (2000-2023, <2024 Sealed)", payload["us_leaderboard"]),
+        (
+            "## Node B — CN Full History (2006-2023, T+1 + 10bps Stamp Duty + CSI 300)",
+            payload["cn_leaderboard"],
+        ),
+    ):
+        lines.append(title)
+        lines.append("")
+        lines.append(
+            "| Regime | Champion | Phase | Seeds | RankIC | SR1x | SR2x | MaxDD2x | "
+            "Gross | LoopDepth | LoopCKA | Epochs | Gates |"
+        )
+        lines.append(
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | "
+            "---: | ---: | ---: | ---: |"
+        )
+        if not rows:
+            lines.append(
+                "| - | (no evaluated records yet) | - | 0 | - | - | - | - | - | - | - | - | - |"
+            )
+        else:
+            for r in rows:
+                lines.append(
+                    f"| {r['regime']} | `{r['champion_id']}` | {r['phase']} | {r['n_seeds']} | "
+                    f"{_fmt(r['mean_oos_rank_ic'])} | {_fmt(r['mean_oos_sr_1x'])} | "
+                    f"{_fmt(r['mean_oos_sr_2x'])} | {_fmt(r['mean_oos_max_dd_2x'])} | "
+                    f"{_fmt(r['mean_gross_exposure'])} | {_fmt(r.get('mean_interloop_depth'))} | "
+                    f"{_fmt(r.get('mean_interloop_lcka'))} | {_fmt(r['mean_epochs_run'])} | "
+                    f"{_fmt(r['gates_passed'])} |"
+                )
+        lines.append("")
+
+    deltas = payload.get("paired_innovations_on_vs_off_deltas", [])
+    if deltas:
+        lines.append("## Paired Innovations ON vs OFF Deltas (Zero Mixing Across Markets)")
+        lines.append("")
+        lines.append("| Market | Regime | Champion | dRankIC | dSR1x | dSR2x | dMaxDD2x |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
+        for d in deltas:
+            lines.append(
+                f"| {d['market']} | {d['regime']} | `{d['champion_id']}` | "
+                f"{_fmt(d['delta_rank_ic'])} | {_fmt(d['delta_sr_1x'])} | "
+                f"{_fmt(d['delta_sr_2x'])} | {_fmt(d['delta_max_dd_2x'])} |"
+            )
+        lines.append("")
+
+    bm_summary = payload.get("brutal_benchmark_summary", {})
+    if bm_summary:
+        lines.append("## Wave-7E Brutal Zero-Cheating Benchmark Scorecard (20 Gates)")
+        lines.append("")
+        lines.append(
+            "| Market | Model | Gates | Stress | SR2x | $100M SR2x | Gross | "
+            "NoiseAcc | TrapPrec | LoopDepth | LoopCKA | Crisis Slices | Failed Gates |"
+        )
+        lines.append(
+            "| :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+            ":---: | :--- |"
+        )
+        for mkt_k in ("US", "CN"):
+            bm = bm_summary.get(mkt_k)
+            if not isinstance(bm, Mapping):
+                continue
+            for mid, mrep in (bm.get("models") or {}).items():
+                sc = mrep.get("scorecard", {})
+                mm = mrep.get("metrics", {})
+                cs = mrep.get("crisis_slices", {})
+                sr100 = (mrep.get("aum_capacity_curve") or {}).get("$100M", {}).get("sr_2x")
+                failed = ", ".join(sc.get("failed_gates", [])) or "NONE"
+                lines.append(
+                    f"| {mkt_k} | `{mid}` | {sc.get('passed', 0)}/{sc.get('total', 20)} | "
+                    f"{'PASS' if sc.get('stress_all_passed') else 'FAIL'} | "
+                    f"{_fmt(mm.get('sr_2x'))} | {_fmt(sr100)} | "
+                    f"{_fmt(mm.get('mean_gross_exposure'))} | "
+                    f"{_fmt(mm.get('noise_zone_rejection_acc'))} | "
+                    f"{_fmt(mm.get('trap_precision'))} | "
+                    f"{_fmt(mm.get('interloop_mean_depth'))} | "
+                    f"{_fmt(mm.get('interloop_lcka'))} | "
+                    f"{cs.get('covered_count', 0)}/{cs.get('total_slices', 7)} | {failed} |"
+                )
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _load_brutal_benchmark_from_node(
+    run_dir: Path, *, expected_market: str, files_map: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    target_name = f"brutal_benchmark_{expected_market}.json"
+    for rel in sorted(files_map.keys()):
+        if Path(rel).name == target_name:
+            p = run_dir / rel
+            if p.is_file():
+                data = load_json_or_gz(p)
+                assert_pre_2024_seal(data, path=f"brutal_benchmark:{expected_market}")
+                got_mkt = str(data.get("market", expected_market)).upper()
+                if got_mkt != expected_market:
+                    raise ValueError(
+                        f"FM-8 violation in {rel}: market={got_mkt!r} != {expected_market!r}"
+                    )
+                return data
+    return None
+
+
+def merge_dual_node_exports(
+    *,
+    drive_root: Path,
+    campaign_id: str,
+    output_dir: Path | None = None,
+    node_a_dir: Path | None = None,
+    node_b_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Verify SHA-256 of Node A (US) & Node B (CN) and build unified FM-8 PhD leaderboard.
+
+    Strictly report-level aggregation: NEVER mixes, copies, or averages US and CN model weights.
+    """
+    dir_a = (
+        node_a_dir if node_a_dir is not None else (drive_root / "node_a_us" / "runs" / campaign_id)
+    )
+    dir_b = (
+        node_b_dir if node_b_dir is not None else (drive_root / "node_b_cn" / "runs" / campaign_id)
+    )
+    if _paths_overlap(dir_a, dir_b):
+        raise ValueError(f"FM-8 violation: node_a_dir ({dir_a}) overlaps node_b_dir ({dir_b})")
+
+    ver_a = _verify_node_export_for_merge(
+        run_dir=dir_a, expected_node="node_a_us", expected_market="US"
+    )
+    ver_b = _verify_node_export_for_merge(
+        run_dir=dir_b, expected_node="node_b_cn", expected_market="CN"
+    )
+
+    us_rows, us_locked = _collect_node_leaderboard_rows(
+        run_dir=dir_a, expected_market="US", files_map=ver_a["files"]
+    )
+    cn_rows, cn_locked = _collect_node_leaderboard_rows(
+        run_dir=dir_b, expected_market="CN", files_map=ver_b["files"]
+    )
+    us_brutal = _load_brutal_benchmark_from_node(
+        dir_a, expected_market="US", files_map=ver_a["files"]
+    )
+    cn_brutal = _load_brutal_benchmark_from_node(
+        dir_b, expected_market="CN", files_map=ver_b["files"]
+    )
+    us_art_audit = audit_node_artifact_completeness(dir_a, market="US")
+    cn_art_audit = audit_node_artifact_completeness(dir_b, market="CN")
+    paired_deltas = _compute_paired_ablation_deltas([*us_rows, *cn_rows])
+
+    out_dir = output_dir if output_dir is not None else (drive_root / "merged" / campaign_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    brutal_summary: dict[str, Any] = {}
+    if us_brutal is not None:
+        brutal_summary["US"] = us_brutal
+    if cn_brutal is not None:
+        brutal_summary["CN"] = cn_brutal
+
+    payload: dict[str, Any] = {
+        "schema_version": "2.1.0",
+        "generated_utc": utc_now_iso(),
+        "campaign_id": campaign_id,
+        "pre_2024_sealed": True,
+        "pre_2024_epoch_day_limit": PRE_2024_EPOCH_DAY_LIMIT,
+        "fm8_weights_isolated": True,
+        "weights_mixed_count": 0,
+        "node_a_us": {
+            "node": "node_a_us",
+            "market": "US",
+            "run_dir": ver_a["run_dir"],
+            "export_manifest_sha256": ver_a["export_manifest_sha256"],
+            "file_count": ver_a["file_count"],
+            "total_bytes": ver_a["total_bytes"],
+            "isolated_weight_files_count": ver_a["isolated_weight_files_count"],
+            "locked_dataset_manifest": us_locked,
+            "artifact_completeness": us_art_audit,
+            "sha256_verified": True,
+        },
+        "node_b_cn": {
+            "node": "node_b_cn",
+            "market": "CN",
+            "run_dir": ver_b["run_dir"],
+            "export_manifest_sha256": ver_b["export_manifest_sha256"],
+            "file_count": ver_b["file_count"],
+            "total_bytes": ver_b["total_bytes"],
+            "isolated_weight_files_count": ver_b["isolated_weight_files_count"],
+            "locked_dataset_manifest": cn_locked,
+            "artifact_completeness": cn_art_audit,
+            "sha256_verified": True,
+        },
+        "us_leaderboard": us_rows,
+        "cn_leaderboard": cn_rows,
+        "paired_innovations_on_vs_off_deltas": paired_deltas,
+        "brutal_benchmark_summary": brutal_summary,
+        "summary": {
+            "us_entries": len(us_rows),
+            "cn_entries": len(cn_rows),
+            "paired_ablation_entries": len(paired_deltas),
+            "us_brutal_models": len((us_brutal or {}).get("models", {})),
+            "cn_brutal_models": len((cn_brutal or {}).get("models", {})),
+            "us_top_champion": us_rows[0]["champion_id"] if us_rows else None,
+            "cn_top_champion": cn_rows[0]["champion_id"] if cn_rows else None,
+        },
+    }
+
+    json_path = out_dir / "unified_phd_leaderboard.json"
+    md_path = out_dir / "unified_phd_leaderboard.md"
+    ver_path = out_dir / "merge_verification_manifest.json"
+
+    atomic_write_json(json_path, payload)
+    atomic_write_bytes(md_path, _render_unified_leaderboard_md(payload).encode("utf-8"))
+
+    merge_manifest = {
+        "schema_version": "2.0.0",
+        "generated_utc": utc_now_iso(),
+        "campaign_id": campaign_id,
+        "fm8_weights_isolated": True,
+        "node_a_us_export_manifest_sha256": ver_a["export_manifest_sha256"],
+        "node_b_cn_export_manifest_sha256": ver_b["export_manifest_sha256"],
+        "outputs": {
+            "unified_phd_leaderboard.json": sha256_file(json_path),
+            "unified_phd_leaderboard.md": sha256_file(md_path),
+        },
+    }
+    atomic_write_json(ver_path, merge_manifest)
+    payload["output_paths"] = {
+        "leaderboard_json": str(json_path),
+        "leaderboard_md": str(md_path),
+        "merge_verification_manifest": str(ver_path),
+    }
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1678,9 +3843,17 @@ def run_smoke_local(python_bin: str = sys.executable) -> dict[str, Any]:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="MARS-TITAN 22.5h Crash-Resilient Colab G4 (RTX PRO 6000) Relay Orchestrator"
+        description=(
+            "MARS-TITAN 22.5h Crash-Resilient Dual-Node Colab G4 (RTX PRO 6000) Relay Orchestrator"
+        )
     )
     p.add_argument("--campaign-id", default="mars_titan_rtx_pro_6000_fp32")
+    p.add_argument(
+        "--node",
+        choices=VALID_NODES,
+        default="single",
+        help="Execution node isolation: node_a_us (US only), node_b_cn (CN only), or single",
+    )
     p.add_argument("--mode", choices=VALID_MODES, default="cli")
     p.add_argument("--suite", choices=VALID_SUITES, default="champions")
     p.add_argument("--hardware", choices=("rtx_pro_6000", "dgx_gb10"), default="rtx_pro_6000")
@@ -1701,13 +3874,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Pillar-4 adaptive learning-driven stopping (default) or legacy fixed epochs",
     )
     p.add_argument("--min-epochs", type=int, default=4)
-    p.add_argument("--max-epochs", type=int, default=60)
+    p.add_argument(
+        "--max-epochs-safety",
+        type=int,
+        default=None,
+        help="High uncapped safety ceiling for adaptive_learning (default: 500)",
+    )
+    p.add_argument(
+        "--max-epochs",
+        type=int,
+        default=None,
+        help="Legacy alias for --max-epochs-safety (default: 500)",
+    )
     p.add_argument("--patience", type=int, default=4)
     p.add_argument("--warmdown-epochs", type=int, default=3)
-    p.add_argument("--enable-jepa-pretrain", action="store_true")
+    p.add_argument(
+        "--enable-noise-purity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-7 data/noise purity pipeline (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--enable-jepa-pretrain",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable strictly unlabeled dynamic JEPA pretraining",
+    )
     p.add_argument(
         "--enable-autosize",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Run uncapped full-dataset muP autosize + micro-HPO ahead of train_5fam",
     )
     p.add_argument(
@@ -1716,10 +3912,81 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Enable Dual-Polarity Negative-Aware paradigm (auto-OFF in baselines_off)",
     )
+    p.add_argument(
+        "--enable-wave7-noise-rejection",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-7 noise-disentanglement & rejection paradigm (auto-OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-interloop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-7F Intermediate-Layer Loop variants (F1..F5_interloop, OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-consciousness",
+        "--enable-conscious",
+        dest="enable_consciousness",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-8B Consciousness variants (F1..F5_apex_conscious, OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-riemannian-gauge",
+        "--enable-gauge",
+        dest="enable_riemannian_gauge",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-8D Riemannian Gauge variants (F1..F5_apex_gauge, OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-wave6b-rl",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-6B Epistemic Conformal RL Meta-Router + OGP (auto-OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-wave6c-post",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-6C cal-only post-training calibration + shaper (auto-OFF in baselines)",
+    )
+    p.add_argument(
+        "--gross-floor",
+        type=float,
+        default=DEFAULT_GROSS_FLOOR,
+        help="Anti-cash-hiding gross exposure floor (default: 0.65)",
+    )
+    p.add_argument(
+        "--innovations-off",
+        action="store_true",
+        default=False,
+        help="Matched baseline toggle disabling ALL Wave-6/Wave-7/Wave-8 innovations & Master v8",
+    )
     p.add_argument("--mps-workers", type=int, default=5)
+    p.add_argument(
+        "--gpu-preload-sessions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep full-history session tensors GPU-resident on 96 GB RTX PRO 6000 (0 H2D stalls)",
+    )
+    p.add_argument(
+        "--target-vram-util",
+        type=float,
+        default=DEFAULT_TARGET_VRAM_UTIL,
+        help="Dynamic MPS VRAM packing target on 96 GB sm_120 (default: 0.85 -> 78-86 GB)",
+    )
+    p.add_argument(
+        "--run-brutal-benchmark",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Wave-7E 20-gate Brutal Zero-Cheating Benchmark automatically after training",
+    )
     p.add_argument("--rl-updates", type=int, default=400)
     p.add_argument("--cert-boot", type=int, default=2000)
     p.add_argument("--ccu-budget", type=int, default=2000)
+    p.add_argument("--allow-over-budget", action="store_true")
     p.add_argument("--include-3mem", action="store_true")
     p.add_argument("--drive-root", type=Path, default=Path(DEFAULT_DRIVE_ROOT))
     p.add_argument("--work-root", type=Path, default=Path(DEFAULT_WORK_ROOT))
@@ -1727,6 +3994,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--manifest",
         type=Path,
         default=REPO_ROOT / "docs/research/rtx_pro_6000_champions_manifest.json.gz",
+    )
+    p.add_argument(
+        "--external-multimodal-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-7J external PIT multimodal root (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--master-v8-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-8A Master v8 dataset root (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--auto-build-master-v8",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Auto-build per-node Master v8 dataset via build_master_multimodal_dataset_v8.py",
     )
     p.add_argument("--launcher", type=Path, default=DEFAULT_LAUNCHER)
     p.add_argument("--relay-hours", type=float, default=22.5)
@@ -1740,15 +4025,75 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-require-gpu", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--smoke-local", action="store_true")
+    p.add_argument(
+        "--estimate-budget",
+        action="store_true",
+        help="Print exact per-node CCU, wall-time, relay count & VRAM estimate and exit 0",
+    )
+    p.add_argument(
+        "--merge-nodes",
+        action="store_true",
+        help="Verify SHA-256 of node_a_us & node_b_cn and build unified FM-8 PhD leaderboard",
+    )
+    p.add_argument("--merge-output-dir", type=Path, default=None)
+    p.add_argument("--node-a-dir", type=Path, default=None)
+    p.add_argument("--node-b-dir", type=Path, default=None)
     return p.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(raw_argv)
+
+    eff_ceiling = (
+        int(args.max_epochs_safety)
+        if args.max_epochs_safety is not None
+        else (int(args.max_epochs) if args.max_epochs is not None else DEFAULT_MAX_EPOCHS_SAFETY)
+    )
+
     if args.smoke_local:
         res = run_smoke_local(python_bin=args.python_bin)
         print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    if args.estimate_budget:
+        est = estimate_node_campaign_budget(
+            node=str(args.node),
+            market=str(args.market),
+            hardware=str(args.hardware),
+            suite=str(args.suite),
+            families=str(args.families),
+            stage=str(args.stage),
+            seeds=str(args.seeds),
+            mps_workers=int(args.mps_workers),
+            stop_mode=str(args.stop_mode),
+            min_epochs=int(args.min_epochs),
+            max_epochs_safety=eff_ceiling,
+            warmdown_epochs=int(args.warmdown_epochs),
+            include_3mem=bool(args.include_3mem),
+            enable_autosize=bool(args.enable_autosize),
+            enable_jepa_pretrain=bool(args.enable_jepa_pretrain),
+            enable_interloop=bool(args.enable_interloop),
+            enable_consciousness=bool(args.enable_consciousness),
+            enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
+            innovations_off=bool(args.innovations_off),
+            relay_hours=float(args.relay_hours),
+            ccu_budget=float(args.ccu_budget),
+            gpu_preload_sessions=bool(args.gpu_preload_sessions),
+            target_vram_util=float(args.target_vram_util),
+        )
+        print(json.dumps(est, indent=2, sort_keys=True))
+        return 0
+
+    if args.merge_nodes:
+        merged = merge_dual_node_exports(
+            drive_root=args.drive_root,
+            campaign_id=str(args.campaign_id),
+            output_dir=args.merge_output_dir,
+            node_a_dir=args.node_a_dir,
+            node_b_dir=args.node_b_dir,
+        )
+        print(json.dumps(merged, indent=2, sort_keys=True))
         return 0
 
     if args.mode in ("tmux", "nohup"):
@@ -1758,6 +4103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             campaign_id=str(args.campaign_id),
             work_root=args.work_root,
             python_bin=str(args.python_bin),
+            node=str(args.node),
         )
         if args.dry_run:
             print(json.dumps({"dry_run_detach": plan}, indent=2, sort_keys=True))
@@ -1778,10 +4124,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"detached": True, "pid": proc.pid, **plan}, indent=2, sort_keys=True))
         return 0
 
+    eff_market = resolve_effective_market(str(args.node), str(args.market))
     cfg = RelayConfig(
         campaign_id=str(args.campaign_id),
         hardware=str(args.hardware),
-        market=str(args.market),
+        market=eff_market,
         families=str(args.families),
         stage=str(args.stage),
         seeds=str(args.seeds),
@@ -1806,16 +4153,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=bool(args.dry_run),
         require_gpu=not bool(args.no_require_gpu),
         python_bin=str(args.python_bin),
+        node=str(args.node),
         suite=str(args.suite),
         mode=str(args.mode),
         stop_mode=str(args.stop_mode),
         min_epochs=int(args.min_epochs),
-        max_epochs=int(args.max_epochs),
+        max_epochs=eff_ceiling,
+        max_epochs_safety=eff_ceiling,
         patience=int(args.patience),
         warmdown_epochs=int(args.warmdown_epochs),
+        enable_noise_purity=bool(args.enable_noise_purity),
         enable_jepa_pretrain=bool(args.enable_jepa_pretrain),
         enable_negative_aware=bool(args.enable_negative_aware),
+        enable_wave7_noise_rejection=bool(args.enable_wave7_noise_rejection),
+        enable_interloop=bool(args.enable_interloop),
+        enable_consciousness=bool(args.enable_consciousness),
+        enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
+        enable_wave6b_rl=bool(args.enable_wave6b_rl),
+        enable_wave6c_post=bool(args.enable_wave6c_post),
         enable_autosize=bool(args.enable_autosize),
+        gross_floor=float(args.gross_floor),
+        innovations_off=bool(args.innovations_off),
+        allow_over_budget=bool(args.allow_over_budget),
+        gpu_preload_sessions=bool(args.gpu_preload_sessions),
+        target_vram_util=float(args.target_vram_util),
+        run_brutal_benchmark=bool(args.run_brutal_benchmark),
+        external_multimodal_dir=args.external_multimodal_dir,
+        master_v8_dir=args.master_v8_dir,
+        auto_build_master_v8=bool(args.auto_build_master_v8),
     )
     res = run_relay_session(cfg)
     print(json.dumps(asdict(cfg) | {"relay_result": res}, indent=2, sort_keys=True, default=str))

@@ -275,7 +275,7 @@ def test_f4_arsenal32_and_f5_apex_arsenal32_preserve_base_and_causality() -> Non
         if p.grad is None or not torch.isfinite(p.grad).all() or float(p.grad.abs().max()) == 0.0
     ]
     assert dead_f4 == [], f"Dead arsenal32 params on F4 via MMARRSMultiTaskLoss: {dead_f4}"
-    assert len(list(ars_f4.named_parameters())) == 29
+    assert len(list(ars_f4.named_parameters())) == 30
 
     # Strict 0.00e+00 causality across sessions
     f4.eval()
@@ -327,3 +327,202 @@ def test_f4_arsenal32_and_f5_apex_arsenal32_preserve_base_and_causality() -> Non
     assert m_ars.arsenal32.tool_basis_in.grad is not None
     assert float(m_ars.arsenal32.tool_basis_in.grad.abs().max()) > 0.0
     assert float(m_ars.arsenal32.grpo_loto_prior_bias.abs().max()) > 0.0
+
+
+def test_wave7g_causal_domain_inertia_churn_reg_reset_memory_and_dynamo() -> None:
+    """Verify Wave-7G causal 8-domain inertia, churn reg, reset_memory, causality & 0 breaks."""
+    torch.manual_seed(88)
+    cfg_on = MassiveArsenal32Config(
+        hidden_dim=32,
+        market="US",
+        top_k=8,
+        tool_rank=12,
+        use_domain_inertia=True,
+        domain_inertia_decay=0.85,
+        domain_inertia_gate_init=0.30,
+        domain_churn_weight=0.02,
+    )
+    cfg_off = MassiveArsenal32Config(
+        hidden_dim=32,
+        market="US",
+        top_k=8,
+        tool_rank=12,
+        use_domain_inertia=False,
+    )
+    ars_on = MassiveQuantToolArsenal32(cfg_on)
+    ars_off = MassiveQuantToolArsenal32(cfg_off)
+    # Mirror shared parameters for exact A/B inertia comparison
+    off_sd = ars_off.state_dict()
+    for k, v in ars_on.state_dict().items():
+        if k in off_sd:
+            off_sd[k].copy_(v)
+
+    # 1. Ablation opt-out: exact 29 params, 0 buffer mutation, 100% live grads
+    assert len(list(ars_off.named_parameters())) == 29
+    assert len(list(ars_on.named_parameters())) == 30
+    b0 = _make_batch(40, seed=601)
+    h0 = torch.randn(40, 32, requires_grad=True)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_off = ars_off(h0, batch=b0)
+        (
+            o_off["h_arsenal"].square().mean()
+            + o_off["delta_alpha"].square().mean()
+            + o_off["router_z_loss"]
+        ).backward()
+    assert float(o_off["domain_churn_reg"].detach()) == 0.0
+    assert float(ars_off.domain_logit_init_traces.abs().max()) == 0.0
+    for name, p in ars_off.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        assert float(p.grad.abs().max()) > 0.0, f"Zero grad in opt-out mode on {name}"
+
+    # 2. Causal inertia damps noisy 1-day 8-domain flipping vs stateless router & exposes churn_reg
+    # Make domain_router strongly sensitive so regime shocks visibly move raw domain probabilities
+    with torch.no_grad():
+        ars_on.domain_router.weight.mul_(8.0)
+        ars_off.domain_router.weight.copy_(ars_on.domain_router.weight)
+    ars_on.eval()
+    ars_off.eval()
+    ars_on.reset_memory()
+    g = torch.Generator().manual_seed(707)
+    h_reg = torch.randn((48, 32), generator=g) + 1.2
+    b_reg = _make_batch(48, seed=708)
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_on_0 = ars_on(h_reg, batch=b_reg)
+        _ = ars_off(h_reg, batch=b_reg)
+        for _s in range(5):
+            hs = h_reg + 0.1 * torch.randn((48, 32), generator=g)
+            o_on_prev = ars_on(hs, batch=b_reg)
+            o_off_prev = ars_off(hs, batch=b_reg)
+        # Inject 1-day opposite-regime shock
+        h_shock = -h_reg + 0.2 * torch.randn((48, 32), generator=g)
+        b_shock = _make_batch(48, seed=799)
+        o_on_shock = ars_on(h_shock, batch=b_shock)
+        o_off_shock = ars_off(h_shock, batch=b_shock)
+    assert 0.25 <= float(o_on_0["domain_inertia_gate_mean"]) <= 0.35
+    assert float(o_on_0["domain_churn_reg"]) == 0.0  # Cold-start Day 0 has no prior session
+    p_on_prev = o_on_prev["domain_weights"].mean(dim=0)
+    p_on_shock = o_on_shock["domain_weights"].mean(dim=0)
+    p_off_prev = o_off_prev["domain_weights"].mean(dim=0)
+    p_off_shock = o_off_shock["domain_weights"].mean(dim=0)
+    churn_on = float((p_on_shock - p_on_prev).abs().sum())
+    churn_off = float((p_off_shock - p_off_prev).abs().sum())
+    assert churn_on < churn_off
+    assert float(o_on_shock["domain_churn_reg"]) > 0.0
+
+    # Verify domain_churn_reg carries live gradient into domain_inertia_gate_logit on step >= 1
+    ars_on.train()
+    ars_on.zero_grad(set_to_none=True)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_tr = ars_on(h_shock, batch=b_shock)
+        o_tr["router_z_loss"].backward()
+    assert ars_on.domain_inertia_gate_logit is not None
+    assert ars_on.domain_inertia_gate_logit.grad is not None
+    assert float(ars_on.domain_inertia_gate_logit.grad.abs().max()) > 0.0
+
+    # 3. Exact 0.00e+00 multi-session future-mutation causality & reset_memory() reproducibility
+    ars_on.eval()
+    seq_h = [torch.randn((32, 32), generator=g) for _ in range(4)]
+    seq_b = [_make_batch(32, seed=810 + i) for i in range(4)]
+    seq_h_mut = [*seq_h[:3], seq_h[3] * 20.0 - 5.0]
+    ars_on.reset_grpo_loto_prior()
+    ars_on.reset_memory()
+    with torch.no_grad():
+        outs_a = [
+            ars_on(h_i, batch=b_i)["delta_alpha"].clone()
+            for h_i, b_i in zip(seq_h, seq_b, strict=True)
+        ]
+    ars_on.reset_memory()
+    with torch.no_grad():
+        outs_b = [
+            ars_on(h_i, batch=b_i)["delta_alpha"].clone()
+            for h_i, b_i in zip(seq_h_mut, seq_b, strict=True)
+        ]
+    for t in range(3):
+        assert float((outs_a[t] - outs_b[t]).abs().max()) == 0.0
+    # Preserves GRPO-LOTO prior while zeroing domain inertia traces
+    ars_on.grpo_loto_prior_bias.fill_(0.25)
+    ars_on.reset_memory()
+    assert float(ars_on.domain_logit_ema_traces.abs().max()) == 0.0
+    assert float(ars_on.domain_logit_init_traces.abs().max()) == 0.0
+    assert float(ars_on.grpo_loto_prior_bias.min()) == pytest.approx(0.25)
+    ars_on.grpo_loto_prior_bias.zero_()
+    ars_on.reset_memory()
+    with torch.no_grad():
+        outs_c = [
+            ars_on(h_i, batch=b_i)["delta_alpha"].clone()
+            for h_i, b_i in zip(seq_h, seq_b, strict=True)
+        ]
+    for t in range(4):
+        assert float((outs_a[t] - outs_c[t]).abs().max()) == 0.0
+
+    # 4. reset_memory() delegation & epoch reproducibility on F4_arsenal32 and F5_apex_arsenal32
+    f4 = build_family_model(
+        "cog_v2_10tools_soft_k3",
+        market="US",
+        family="titans_cognitive_core",
+        hidden_dim=32,
+        max_loops=2,
+        prices_dim=46,
+        fundamentals_dim=32,
+        macro_dim=24,
+        news_dim=32,
+        charts_dim=32,
+        physics_dim=24,
+        context_dim=12,
+        exposures_dim=9,
+        rmt_dim=5,
+        use_fused_blackwell_kernels=False,
+    )
+    had_rm_f4 = hasattr(f4, "reset_memory")
+    handle = attach_massive_tool_arsenal_32_to_f4(f4, market="US", top_k=8, gamma_init=0.20)
+    assert hasattr(f4, "reset_memory")
+    b1 = _make_batch(24, seed=901)
+    b2 = _make_batch(24, seed=902)
+    f4.eval()
+    f4.reset_memory()
+    reset_episodic_buffers(f4)
+    with torch.no_grad():
+        f4_1 = f4(b1)
+        f4_2 = f4(b2, state=f4_1["state"])
+    assert "arsenal32_domain_churn_reg" in f4_2
+    assert float(f4.massive_tool_arsenal_32.domain_logit_init_traces.max()) == 1.0
+    f4.reset_memory()
+    reset_episodic_buffers(f4)
+    assert float(f4.massive_tool_arsenal_32.domain_logit_init_traces.abs().max()) == 0.0
+    with torch.no_grad():
+        f4_1_rep = f4(b1)
+        f4_2_rep = f4(b2, state=f4_1_rep["state"])
+    assert float((f4_1["alpha"] - f4_1_rep["alpha"]).abs().max()) == 0.0
+    assert float((f4_2["alpha"] - f4_2_rep["alpha"]).abs().max()) == 0.0
+    handle.detach()
+    assert hasattr(f4, "reset_memory") == had_rm_f4
+
+    m_f5 = build_mars_titan_f5_apex_agentic(
+        "F5_apex_arsenal32", market="CN", hidden_dim=32, use_fused_blackwell_kernels=False
+    )
+    m_f5.eval()
+    m_f5.reset_memory()
+    with torch.no_grad():
+        o5_1 = m_f5(b1)
+        o5_2 = m_f5(b2, state=o5_1["state"])
+    assert m_f5.arsenal32 is not None
+    assert float(m_f5.arsenal32.domain_logit_init_traces.max()) == 1.0
+    m_f5.reset_memory()
+    assert float(m_f5.arsenal32.domain_logit_ema_traces.abs().max()) == 0.0
+    assert float(m_f5.arsenal32.domain_logit_init_traces.abs().max()) == 0.0
+    with torch.no_grad():
+        o5_1_rep = m_f5(b1)
+        o5_2_rep = m_f5(b2, state=o5_1_rep["state"])
+    assert float((o5_1["alpha"] - o5_1_rep["alpha"]).abs().max()) == 0.0
+    assert float((o5_2["alpha"] - o5_2_rep["alpha"]).abs().max()) == 0.0
+
+    # 5. Zero torch.compile / Dynamo graph breaks on MassiveQuantToolArsenal32
+    ars_dyn = MassiveQuantToolArsenal32(cfg_on)
+    ars_dyn.eval()
+    h_dyn = torch.randn(32, 32)
+    b_dyn = _make_batch(32, seed=950)
+    explanation = torch._dynamo.explain(ars_dyn)(h_dyn, batch=b_dyn)
+    assert explanation.graph_break_count == 0, (
+        f"Unexpected Dynamo graph breaks ({explanation.graph_break_count}): "
+        f"{explanation.break_reasons}"
+    )

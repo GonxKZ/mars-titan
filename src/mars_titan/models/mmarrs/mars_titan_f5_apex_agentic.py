@@ -48,6 +48,15 @@ from mars_titan.models.mmarrs.carbon_verified_winners import (
     SigmoidLossFreeFactorMoE,
     WhitenedOrthoAlphaHead,
 )
+from mars_titan.models.mmarrs.extreme_noise_rejection_sota import (
+    CausalOptimalSVShrinkage,
+    CausalSignalNoiseVIB,
+    DualPolarityNoiseDeadzoneLoss,
+    OptimalSVShrinkageConfig,
+    RegimeGatedCausalTTC,
+    SignalNoiseVIBConfig,
+    compute_dual_polarity_deadzone_terms,
+)
 from mars_titan.models.mmarrs.granular_heads import (
     DEFAULT_HORIZONS,
     DEFAULT_QUANTILES,
@@ -829,6 +838,26 @@ F5_VARIANTS: dict[str, dict[str, Any]] = {
         use_arsenal32=True,
         arsenal32_top_k=8,
     ),
+    "F5_apex_noise_disentangled": dict(
+        description=(
+            "Explicit Controlled Variation of Family 5 with Wave-7A Extreme Signal-vs-Noise "
+            "Disentanglement (CausalOptimalSVShrinkage + CausalSignalNoiseVIB + "
+            "DualPolarityNoiseDeadzoneLoss + RegimeGatedCausalTTC) while keeping base "
+            "F5_apex_agentic 100% bit-for-bit untouched."
+        ),
+        hidden_dim=128,
+        max_loops=3,
+        num_experts=8,
+        expert_top_k=2,
+        n_landmarks=16,
+        n_heads=4,
+        tabm_k=16,
+        use_mm3_frontier=True,
+        use_agentic_tools=True,
+        use_best_of_s_ttc=True,
+        use_extreme_noise_filter=True,
+        use_regime_gated_ttc=True,
+    ),
 }
 
 
@@ -869,6 +898,10 @@ class MarsTitanF5Config:
     use_arsenal32: bool = False
     arsenal32_top_k: int = 8
     use_best_of_s_ttc: bool = True
+    use_extreme_noise_filter: bool = False
+    extreme_noise_sv_rank: int = 16
+    extreme_noise_vib_beta: float = 1e-3
+    use_regime_gated_ttc: bool = False
     use_fused_blackwell_kernels: bool = True
     max_asset_table: int = 32768
     aum_usd: float = 50_000_000.0
@@ -1027,12 +1060,56 @@ class MarsTitanF5ApexAgentic(nn.Module):
             CausalBestOfSTTCVerifier(aum_usd=config.aum_usd) if config.use_best_of_s_ttc else None
         )
 
+        # Wave-7A Opt-In Modules (strictly None when flags=False -> 0 RNG / 0 param impact!)
+        self.extreme_sv_shrinkage: CausalOptimalSVShrinkage | None = (
+            CausalOptimalSVShrinkage(
+                hidden_dim=d,
+                config=OptimalSVShrinkageConfig(
+                    max_rank=min(d, int(config.extreme_noise_sv_rank))
+                ),
+            )
+            if config.use_extreme_noise_filter
+            else None
+        )
+        self.extreme_vib: CausalSignalNoiseVIB | None = (
+            CausalSignalNoiseVIB(
+                hidden_dim=d,
+                config=SignalNoiseVIBConfig(
+                    beta_kl=float(config.extreme_noise_vib_beta),
+                    market=config.market,
+                    aum_usd=config.aum_usd,
+                ),
+            )
+            if config.use_extreme_noise_filter
+            else None
+        )
+        self.noise_deadzone_loss: DualPolarityNoiseDeadzoneLoss | None = (
+            DualPolarityNoiseDeadzoneLoss(
+                hidden_dim=d,
+                market=config.market,
+                aum_usd=config.aum_usd,
+            )
+            if config.use_extreme_noise_filter
+            else None
+        )
+        self.regime_ttc_gate: RegimeGatedCausalTTC | None = (
+            RegimeGatedCausalTTC()
+            if (config.use_regime_gated_ttc and config.use_best_of_s_ttc)
+            else None
+        )
+
     @torch.no_grad()
     def reset_memory(self) -> None:
         """Reset episodic session & causal tool buffers while preserving learned GRPO-LOTO prior."""
         self.core.reset_memory()
         if self.agentic_tools is not None:
             self.agentic_tools.market_tools.reset_causal_buffers()
+        if self.regime_ttc_gate is not None:
+            self.regime_ttc_gate.reset_causal_state()
+        if self.f5_head.holonic_tower is not None:
+            self.f5_head.holonic_tower.reset_memory()
+        if self.arsenal32 is not None:
+            self.arsenal32.reset_memory()
 
     @torch.no_grad()
     def reset_grpo_loto_prior(self) -> None:
@@ -1074,6 +1151,13 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 core_empty["holonic_loss"] = z0
             if self.arsenal32 is not None:
                 core_empty["arsenal32_router_z_loss"] = z0
+            if self.extreme_vib is not None:
+                core_empty["extreme_noise_aux_loss"] = z0
+                core_empty["p_noise"] = torch.zeros(0, device=device, dtype=dtype)
+                core_empty["noise_zone_logits"] = torch.zeros(0, device=device, dtype=dtype)
+                core_empty["z_noise_energy"] = torch.zeros(0, device=device, dtype=dtype)
+            if self.regime_ttc_gate is not None:
+                core_empty["regime_ttc_gate"] = torch.full((), 0.5, device=device, dtype=dtype)
             core_empty["epistemic_logvar"] = torch.zeros(
                 (0, len(self.config.horizons)), device=device, dtype=dtype
             )
@@ -1225,6 +1309,48 @@ class MarsTitanF5ApexAgentic(nn.Module):
             out["arsenal32_tool_weights"] = ars_out["tool_weights"]
             st["last_f5_arsenal32_spec_alphas"] = ars_out["spec_alphas"].detach()
 
+        # Wave-7A Opt-In Extreme Signal-vs-Noise Disentanglement (no-op when flag=False!)
+        if self.extreme_sv_shrinkage is not None and self.extreme_vib is not None:
+            h_sv, sv_diag = self.extreme_sv_shrinkage(out["final_hidden"])  # type: ignore[arg-type]
+            prev_a_ext = st.get("last_f5_extreme_prev_alpha")
+            prev_a_use = (
+                prev_a_ext
+                if isinstance(prev_a_ext, Tensor) and int(prev_a_ext.shape[0]) == n_assets
+                else None
+            )
+            vib_out = self.extreme_vib(
+                h_sv,
+                alpha_pred=loop_outs[-1]["alpha"][:, 0],
+                realized_vol=out["vol_pred"][:, 0],  # type: ignore[index]
+                adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
+                prev_alpha=prev_a_use,
+                modality_mask=raw_mm if isinstance(raw_mm, Tensor) else None,
+                modality_age=batch.get("modality_age"),
+            )
+            last_l = dict(loop_outs[-1])
+            last_l["alpha"] = last_l["alpha"] + vib_out["sig_alpha_delta"]
+            last_l["pred_return"] = last_l["factor_return"] + last_l["alpha"]
+            loop_outs = [*loop_outs[:-1], last_l]
+
+            out["final_hidden"] = vib_out["h_clean"]
+            out["extreme_noise_aux_loss"] = vib_out["vib_aux_loss"]
+            out["z_noise_energy"] = vib_out["z_noise_energy"]
+            out["sv_spectral_snr"] = sv_diag["spectral_snr"]
+            out["sv_n_signal_modes"] = sv_diag["n_signal_modes_soft"]
+            out["sv_bulk_attenuated_frac"] = sv_diag["bulk_energy_attenuated_frac"]
+            if self.noise_deadzone_loss is not None:
+                nz_out = self.noise_deadzone_loss.predict_noise_prob(
+                    h=vib_out["h_clean"],
+                    alpha_pred=last_l["alpha"][:, 0].detach(),
+                    realized_vol=out["vol_pred"][:, 0],  # type: ignore[index]
+                    adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
+                    z_noise_energy=vib_out["z_noise_energy"],
+                    modality_present=raw_mm if isinstance(raw_mm, Tensor) else None,
+                )
+                out["p_noise"] = nz_out["p_noise"]
+                out["noise_zone_logits"] = nz_out["noise_logits"]
+                out["extreme_noise_market"] = self.config.market
+
         # Pillar 4a: EpistemicLoopSimplex fusion across K tied loops
         blended, s_diag = self.loop_simplex(loop_outs, context=ctx_t)
         alpha_cur = blended["alpha"]
@@ -1247,12 +1373,33 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
                 tool_reliability=tool_rel,
             )
-            alpha_cur = ttc_out["alpha_ttc"]
             d_ttc = (
                 ttc_out["ttc_epistemic_delta"]
                 .to(device=device, dtype=ep_logvar.dtype)
                 .unsqueeze(-1)
             )
+            if self.regime_ttc_gate is not None:
+                gate_out = self.regime_ttc_gate(
+                    alpha_base=alpha_cur,
+                    alpha_ttc=ttc_out["alpha_ttc"],
+                    epist_err=ep_err,
+                    vol_pred=blended["vol_pred"],
+                    ttc_epistemic_delta=d_ttc,
+                    ttc_epistemic_var=ttc_out["ttc_epistemic_var"],
+                    spectral_snr=out.get("sv_spectral_snr"),
+                    z_noise_energy=out.get("z_noise_energy"),
+                    p_noise=out.get("p_noise"),
+                    modality_mask=raw_mm if isinstance(raw_mm, Tensor) else None,
+                    modality_age=batch.get("modality_age"),
+                    update_ema=True,
+                )
+                alpha_cur = gate_out["alpha_gated"]
+                d_ttc = gate_out["ttc_epistemic_delta_gated"]
+                out["regime_ttc_gate"] = gate_out["ttc_gate"]
+                out["regime_ttc_snr"] = gate_out["session_snr"]
+                out["regime_ttc_entropy"] = gate_out["noise_entropy"]
+            else:
+                alpha_cur = ttc_out["alpha_ttc"]
             ep_logvar = (ep_logvar + d_ttc).clamp(-8.0, 4.0)
             ep_err = (ep_err * torch.exp(0.5 * d_ttc.clamp(-4.0, 4.0))).clamp(1e-5, 2.0)
             out["ttc_candidate_weights"] = ttc_out["ttc_candidate_weights"]
@@ -1289,6 +1436,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
         )
         if self.arsenal32 is not None:
             st["last_f5_arsenal32_prev_alpha"] = alpha_cur[:, 0].detach()
+        if self.extreme_vib is not None:
+            st["last_f5_extreme_prev_alpha"] = alpha_cur[:, 0].detach()
         out["state"] = st
         return out
 
@@ -1421,6 +1570,8 @@ def compute_f5_composite_loss(
     w_tool_aux: float = 0.05,
     w_cm_align: float = 0.05,
     w_holonic: float = 0.05,
+    w_extreme_noise: float = 0.15,
+    w_deadzone_loss: float = 0.20,
 ) -> dict[str, Tensor]:
     """Unified F5 composite loss combining MMARRSMultiTaskLoss + TailMonotonicRankLoss + aux."""
     mt_fn = multitask_loss or MMARRSMultiTaskLoss(use_fused_blackwell_kernels=False)
@@ -1447,10 +1598,26 @@ def compute_f5_composite_loss(
         ("tool_aux_loss", w_tool_aux),
         ("cm_align_loss", w_cm_align),
         ("holonic_loss", w_holonic),
+        ("extreme_noise_aux_loss", w_extreme_noise),
     ):
         aux_t = out.get(key)
         if isinstance(aux_t, Tensor) and float(weight) > 0.0:
             total = total + float(weight) * aux_t
+
+    nz_logits = out.get("noise_zone_logits")
+    if isinstance(nz_logits, Tensor) and float(w_deadzone_loss) > 0.0:
+        dz_mkt: Literal["US", "CN"] = (
+            "CN" if str(out.get("extreme_noise_market", "US")).upper() == "CN" else "US"
+        )
+        dz_terms = compute_dual_polarity_deadzone_terms(
+            out["alpha"],
+            targets["returns"],
+            market=dz_mkt,
+            realized_vol=out.get("vol_pred"),
+            noise_logits=nz_logits,
+            p_noise=out.get("p_noise"),
+        )
+        total = total + float(w_deadzone_loss) * dz_terms["total"]
 
     return dict(
         total=total,

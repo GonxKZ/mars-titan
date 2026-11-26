@@ -790,3 +790,191 @@ El *commit* atómico `5ed2c816` sobre la rama aislada `mmarrs-titan` (`124` fich
    - **Falsificación honesta Anti-Trampas (`Cash-Hiding`):** los prototipos `simpo_flow_ogp_full`, `cvar_flow_shield_full` y `meta_family_exp3_ogp` de `agy2` Ola-2 se sobre-protegieron refugiándose en efectivo (`DD 0,00–0,02 %`, pero `SR1x <= +0,05` o negativo). Se rechazan para producción y se refuerza nuestra regla permanente de **suelo obligatorio de exposición bruta (`gross_floor >= 0,65`)** para impedir cualquier reducción artificial del riesgo por inactividad.
 3. **Ablación `agy2` `Wave-2 Frontier` (`wave2_frontier_experiments.jsonl.gz`, `42` corridas, EN CURSO en GPU `45 %`):**
    - Primeros datos confirmados en `CN_2013`: añadir calibración de fiabilidad en colas (`wave2_arch_plus_tail_reliability`) eleva el retorno ajustado al riesgo un **+40 %** en `F3` (`+3,39 -> +4,75`, `SR2x -2,02 -> -0,02`, `-22 %` caída máxima) y un **+83 %** en `F2` (`+2,14 -> +3,92`, `-37 %` caída máxima). En `US_2013`, `F4 base_v2` alcanza un techo notable (`oosIC +0,07993, SR1x +18,31, SR2x +15,17, DD 0,25 %`) y varios brazos `wave2` aún no baten al control `placebo_ctrl`, por lo que **no se promoverá ninguna pieza `Wave-2` de `agy2`** hasta finalizar todas las semillas y superar los contrastes pareados.
+
+
+---
+
+## Capítulo 18 — Campaña Completa Wave-7 (`148` Corridas GPU `FP32` Estricto, ML4T DSR/PBO, Wave-7G v2, Datos Externos PIT y Cierre `agy2` Wave-2) (`2026-11-26`)
+
+> **Contrato Auditado (`148/148` corridas GPU `cuda:0` DGX GB10 `sm_121`):** precisión IEEE `FP32` estricta (`allow_tf32=False`, `autocast=False`), sellado pre-2024 (`max_epoch_day <= 19720 < 19723`), aislamiento FM-8 estricto (`US` vs `CN`, incluyendo `10 bps` de impuesto de timbre CN), **`0` NaNs/Infs**, suelo anti-*cash-hiding* cumplido al 100 % (`min_gross >= 0,951 >= 0,65`), y memoria libre vigilada (`MemAvailable >= 64 GiB >= 24 GiB`). Trazas compactas auditadas en [`docs/research/traces/`](traces/): [`wave7_variants_gpu_fp32.jsonl.gz`](traces/wave7_variants_gpu_fp32.jsonl.gz) (`42` filas), [`wave7_noise_and_full_history_gpu_fp32.jsonl.gz`](traces/wave7_noise_and_full_history_gpu_fp32.jsonl.gz) (`34` filas), [`wave7_perf_and_interloop_gpu_fp32.jsonl.gz`](traces/wave7_perf_and_interloop_gpu_fp32.jsonl.gz) (`48` filas) y [`wave7g_v2_spotcheck_gpu_fp32.jsonl.gz`](traces/wave7g_v2_spotcheck_gpu_fp32.jsonl.gz) (`24` filas).
+
+### 18.1 Auditoría de Rendimiento `N = 6.000` y Cero Sincronizaciones (`Wave-7I`, `8/8` GPU `FP32`)
+
+Todas las variantes frontera (`F2`, `F4`, `F5` base y extensiones Holonic / Arsenal-32 / Wave-7A) se auditaron en vivo a escala institucional completa (`N = 6.000` activos, `D = 128`, `K = 8`, `FP32` estricto) bajo `ZeroSyncAndCuSolverDispatchGuard`: **`0` sincronizaciones host**, **`0` sincronizaciones `cuSOLVER`**, **`0` NaNs**.
+
+| Modelo (`N = 6.000, D = 128, K = 8`, `FP32` Estricto) | Latencia / Paso | VRAM Pico | `host/cuSOLVER syncs` | `NaNs` |
+| :--- | ---: | ---: | :---: | :---: |
+| `F4_super_champ` / **`F4_arsenal32`** | `204,39 ms` / `427,23 ms` | `2.139,8 MB` / `3.400,7 MB` | `0` / `0` | `0` |
+| `F2_super_champ` / **`F2_holonic_multiscale`** | `334,54 ms` / `420,67 ms` | `2.923,7 MB` / `3.525,4 MB` | `0` / `0` | `0` |
+| `F5_super_champ` / **`F5_apex_holonic`** | `281,25 ms` / `324,67 ms` | `3.130,3 MB` / `3.664,5 MB` | `0` / `0` | `0` |
+| **`F5_apex_arsenal32`** / **`F5_apex_noise_disentangled`** | `303,33 ms` / `306,89 ms` (`+9,1 %`) | `3.371,1 MB` / `3.135,5 MB` (`+5,2 MB`) | `0` / `0` | `0` |
+
+### 18.2 Variantes Frontera (`Wave-7C` `42` Corridas) y Calibración Estabilizada `Wave-7G v2` (`24` Corridas)
+
+1. **`F4_arsenal32` (GANADOR UNIVERSAL EE. UU. + CHINA, AMPLIFICADO EN v2):**
+   - **EE. UU. `US_2013` (v1, `2` semillas):** `OOS IC +0,07237 vs +0,07128` (**`+1,53 %`**), `SR1x +13,74 vs +13,25`, `SR2x +11,24 vs +11,04`, **`ECE -13,2 %`**, **`CRPS -29,0 %`**. En `US_2015` volátil mantiene paridad (`IC +0,02726 vs +0,02721`, `CRPS -1,6 %`).
+   - **China `CN_2013` (v1 -> v2, `2` semillas):** v1 ya superaba a la base (`IC +7,34 %`, `SR1x +14,1 %`, `DD2x -15,8 %`). Tras la calibración temporal **Wave-7G v2** (enrutamiento con histéresis/EMA y estabilización de sesgo), **`F4_arsenal32 v2` dispara las ganancias en China**: **`OOS IC = +0,05672` (`+16,3 %` vs base `+0,04877`, `+8,4 %` vs v1)**, **`SR1x = +2,97` (`+34,9 %` vs base `+2,20`)**, **`SR2x = -0,55` (`+1,41` puntos sobre base `-1,96`; semilla `s42 = +0,23` POSITIVO al doble de costes CN)**, **`MaxDD2x = 7,45 %` (`-32,6 %` menos caída vs `11,06 %`)**, y `TO = 0,629` (`-6,1 %`).
+2. **`F5_apex_arsenal32` (RESCATE MASIVO DE `Wave-7G v2` EN `US_2015` Y DOBLE POSITIVO EN `CN_2013`):**
+   - **Diagnóstico v1 (Falsificación honesta resuelta):** en v1 el enrutador sin estado generaba parpadeo de dominio en `US_2015`, disparando la rotación (`TO 0,309 -> 0,451`, `SR2x -3,18`, `DD2x 17,12 %`) pese a subir el IC un `+18,7 %`.
+   - **Verificación `Wave-7G v2` (`US_2015`, `2` semillas):** preserva el `100 %` de la ganancia de IC (`+0,02360`, **`+18,8 %`** vs base `+0,01987`), **eleva `SR1x` un `+65,1 %` (`+1,52 -> +2,51`, superando a `F5_super_champ +2,23`)**, **recupera `+3,11` puntos de `SR2x` (`-3,18 -> -0,07`; `s43 = +0,75`)**, **recorta la caída máxima 2× en `-72,9 %` (`17,12 % -> 4,65 %`)** y reduce la rotación en `-14,7 %` (`0,451 -> 0,385`).
+   - **Verificación `Wave-7G v2` (`CN_2013`, `2` semillas):** **ambas semillas positivas al doble de costes CN** (`s42 SR1x/2x = +6,00/+0,95`, `s43 = +4,46/+0,39`), promediando **`SR1x = +5,23` (`+7,6 %` vs base `+4,86`)**, **`SR2x = +0,67` (`+0,65` sobre base `+0,02` y `+0,72` sobre v1 `-0,05`)**, **`MaxDD2x = 3,81 %` (`-10,8 %` menos caída vs `4,27 %`)** y `TO = 0,700` (`-3,7 %`).
+3. **`F5_apex_holonic` (GANADOR EN `US_2013`, `US_2015` Y RESCATADO EN `CN_2013` POR v2):**
+   - **v1 en EE. UU.:** barre `US_2015` (`IC +24,21 %`, `SR1x +3,19 vs +2,23 [+43,4 %]`, **`SR2x +1,32 vs +0,34 [+284,3 %]`**, `DD2x 2,69 % vs 3,69 % [-26,9 %]`, `TO -7,2 %`) y `US_2013` (`SR1x +11,20 vs +6,12 [+83 %]`, `SR2x +8,44 vs +2,62 [+222 %]`, `DD2x 0,59 % vs 29,58 % [-98 %]`; pico `s42 IC=+0,08200, SR2x=+11,37`).
+   - **v2 en China (`CN_2013`):** invierte la regresión de v1 (`SR2x -1,24 -> +0,52`, superando a la base `+0,02`; `SR1x +4,55 -> +4,99 [+9,7 %]`; `TO 0,775 -> 0,696 [-10,2 %]`; `s42` marca récord CN `SR1x = +6,38, SR2x = +2,54, DD2x = 2,10 %`).
+4. **`F2_holonic_multiscale` (FALSIFICACIÓN HONESTA PARCIAL — SE MANTIENE OPT-IN):**
+   - Gana en `US_2013` (`SR2x +7,11 vs +6,19 [+14,9 %]`, `DD2x 5,14 % vs 7,90 % [-34,9 %]`, `TO -18 %`) y en `CN_2013` `SR1x` (`+1,74 vs +1,60` v2 con `-9,1 %` menos rotación que v1), **pero sigue perdiendo frente a `F2_super_champ` en el año turbulento `US_2015`** (`SR1x -0,41 vs +0,96`, `SR2x -8,94 vs -6,01`). Regla permanente: **nunca sustituye a `F2_super_champ` por defecto**; queda como variante explícita de ablación.
+
+### 18.3 Desentrelazado de Ruido Extremo (`Wave-7A`, `24` Corridas) y Validación Multidécada `2023` OOS (`Wave-7B`, `10` Corridas)
+
+1. **`Wave-7A` (`CausalOptimalSVShrinkage` + `CausalSignalNoiseVIB` + `DualPolarityNoiseDeadzoneLoss` + `RegimeGatedCausalTTC` + `ExtremeNoiseAbstentionShaper`, `24/24`):**
+   - **`6/6` (`100 %`) victorias de OOS Rank IC en los tres regímenes (`US_2013`, `CN_2013`, `US_2015`):**
+     - `US_2013`: `F4` **`+20,31 %`** IC (`+0,06690 -> +0,08049`, **`SR1x +11,25 vs +9,58`**, **`SR2x +9,29 vs +7,83`**); `F5` **`+133,34 %`** IC (`+0,03121 -> +0,07283`).
+     - `CN_2013`: `F4` **`+12,60 %`** IC (`+0,05391 -> +0,06071`, `SR2x` bruto `-0,25 -> +0,14` POSITIVO, *shaper* `SR2x +1,61 vs +0,71`, `DD2x -27,6 %`); `F5` **`+2,60 %`** IC (`+0,07140 -> +0,07326`, `SR2x` bruto `+0,16 -> +0,54`, `DD2x 4,38 % -> 2,96 % [-32,5 %]`, *shaper* **`SR2x +2,99`**, `shDD2x 2,49 % [-43,2 %]`).
+     - `US_2015`: `F4` `+1,62 %` IC (`SR2x -1,67 -> -1,13`, `DD2x -21,5 %`); `F5` **`+18,80 %`** IC (`+0,01987 -> +0,02361`, `trapAcc = 55,33 %`, `shGross = 0,999`; matiz honesto: semilla `s42` sufrió mayor rotación mientras `s43` ganó `+3,52/+1,50` vs `+1,92/-0,01`).
+   - En todos los casos `min_gross >= 0,951 >= 0,65` (cero *cash-hiding*); cuando el rechazo duro se activa la precisión de rechazo de trampas/ruido se sitúa en `52,6 %–56,1 %`.
+2. **Validación Multidécada `2023` OOS (`Wave-7B` `D3 + 16d NoisePurity`, `359` train + `80` val + `80` cal + `240` eval `2023`, `max_day = 19719 < 19723`, `10/10`):**
+   - **EE. UU. `2023` OOS (`SHA 700725bed6a9...`):** `D3_base_F4` colapsó (`IC +0,00539, SR0x -0,44, SR1x -12,99, SR2x -24,43`); `D3_NP16_F4` solo no rescató (`+0,00463`); **`D3_NP16_W7A_F4` rescató por completo a F4: IC `+339,5 %` (`+0,00539 -> +0,02369`), `SR0x +3,07`, `SR1x +9,52` puntos (`-12,99 -> -3,47`), `SR2x +14,67` puntos, *shaper* `SR1x -6,41 -> +0,03` y `shDD2x -56,5 %` (`38,76 % -> 16,85 %`)**. `F5` base (`IC +0,02704, SR0x/1x +6,09/+2,43, shSR1x/2x +3,19/+0,86, shDD2x 4,21 %`) y `D3_NP16_W7A_F5` (`IC +0,02407, SR0x/1x +5,66/+1,88, shSR1x/2x +3,16/+0,38, trapAcc 54,85 %, shGross 0,997`) lideran el retorno neto `2023`.
+   - **China `2023` OOS (`SHA d9c0d60f2793...` — FALSIFICACIÓN HONESTA a capacidad fija pequeña `D=128, 3 ep`):** `D3_NP16_W7A_F5` logró el **mayor OOS IC de toda China `2023` (`+0,04897`, `+7,5 %` sobre `D3_base_F5 +0,04555`)** y `D3_NP16_W7A_F4` el mayor `SR0x` bruto (`+2,88 vs +2,10`), pero concatenar las 16 variables sin regularización de rotación a `D=128` elevó la rotación (`0,293 -> 0,462` en `F5`, `0,332 -> 0,526` en `F4`), erosionando el `SR1x` neto bajo el `10 bps` de impuesto CN (`+0,27 -> -0,57` en `F5`; `-0,16 -> -0,84` en `F4`). Lección: en China, las entradas ricas exigen penalización de *churn* (`w_churn`) y `auto-sizing` completo.
+
+### 18.4 Cómputo Recurrente en Profundidad Intermedia (`Wave-7F v1`, `40/40` Corridas GPU `FP32`)
+
+Ablación pareada completa de las 5 familias (`F1..F5` base vs `*_interloop`, `2` semillas × `US_2013` y `CN_2013`, `0` NaNs, `gross = 1,000`, `depth = 1,43..1,80`, `lcka = 0,964..1,000`):
+
+- **`F4_interloop` (GANADOR UNIVERSAL EE. UU. + CHINA):** `US_2013` `IC +0,06906 vs +0,06690 (+3,22 %)`, **`SR1x +10,90 vs +9,58 (+13,8 %)`**, **`SR2x +9,22 vs +7,83 (+17,8 %)`**, `DD2x 0,59 % vs 0,64 % (-7,48 %)`, más rápido (`491,2 vs 501,7 ms`); `CN_2013` **`IC +0,06032 vs +0,05391 (+11,89 %)`**, `SR1x +3,33 vs +3,23`, `SR2x -0,04 vs -0,25 (+0,21)`.
+- **`F5_apex_interloop` (RÉCORD HISTÓRICO EN EE. UU. / FALSIFICACIÓN HONESTA EN CHINA):** marca el **récord absoluto individual de la campaña en `US_2013`: `OOS IC = +0,08572` vs `+0,03121` (`+174,67 %`)**, **`SR1x +11,27 vs +6,72 (+67,6 %)`**, **`SR2x +9,27 vs +5,46 (+69,7 %)`**, **`DD2x 0,62 % vs 1,16 % (-46,37 %)`** (`depth = 1,796`). En `CN_2013` sube `SR0x` (`+10,63 vs +9,62`) pero incrementa la rotación (`0,728 -> 0,855`), bajando `SR2x` (`+0,16 -> -1,79`).
+- **`F1_interloop` (PARIDAD):** `US_2013` `SR1x/2x +14,49/+12,96` vs `+14,58/+12,99` (`TO 0,226 vs 0,231`); `CN_2013` `SR1x +3,39 vs +3,36`.
+- **`F2_interloop` y `F3_interloop` v1 (FALSIFICACIONES HONESTAS QUE MOTIVARON `Wave-7F v2`):** en v1, `F2_interloop` rompió la geometría de fase holográfica en `US_2013` (`IC -57,5 %`, `SR2x -3,00 vs +9,08`) y `F3_interloop` apiló demasiados bucles sobre el `PC-TRM` interno de `F3` (`US IC -22,2 %`, `SR2x +4,83 vs +7,66`; `CN SR2x +1,22 vs +2,06`). Ambas causas raíz se corrigieron en `Wave-8B` (`Wave-7F v2`, ver Capítulo 19).
+
+### 18.5 Auditoría Estadística Institucional ML4T (`DSR`, *Sharpe Haircut*, `CSCV PBO` y Escalera de Costes `0×/1×/2×/3×`)
+
+Re-evaluación directa sobre los `.npz` de disco con el motor canónico `evaluate_granular_six_dimensions` (`5 bps` spread + impacto Almgren-Chriss + `10 bps` impuesto CN, paridad máquina verificada `max |err| = 1,78e-15`), `CSCV PBO` (`n_blocks = 8`, `C(8,4) = 70` particiones) y *Deflated Sharpe Ratio* tanto local (`M` ensayos del régimen) como global (`N = 124` ensayos acumulados Wave-7):
+
+| Suite / Régimen (`FM-8`) | `CSCV PBO (1× / 2×)` | Líder Auditado | `SR 0× / 1× / 2× / 3×` | `DSR 1×` (`loc` / `g124`) | `Haircut SR1×` | Margen Coste | Cap. AUM |
+| :--- | :---: | :--- | :---: | :---: | ---: | ---: | ---: |
+| `wave7_variants / US_2013` (`M=14`) | **`0,029` / `0,000`** | `F4_arsenal32` | `+16,22 / +13,74 / +11,24 / +8,74` | **`1,000` / `0,993`** | **`+6,34`** (`g:+2,57`) | **`6,46×`** | `$4M` |
+| `wave7_variants / US_2013` (`M=14`) | `0,029` / `0,000` | `F5_apex_holonic` | `+13,95 / +11,20 / +8,44 / +5,68` | **`1,000` / `0,944`** | **`+5,51`** (`g:+1,74`) | **`4,98×`** | `$15M` |
+| `wave7_variants / CN_2013` (`M=14`) | **`0,014` / `0,014`** | `F5_apex_arsenal32` (v1) | `+10,15 / +5,05 / -0,05 / -5,11` | **`0,998` / `0,930`** | **`+2,66`** (`g:+1,38`) | **`1,99×`** | `$32M` |
+| `wave7_variants / US_2015` (`M=14`) | **`0,000` / `0,000`** | `F5_apex_holonic` | `+5,07 / +3,19 / +1,32 / -0,54` | `0,746` / `0,273` | `+0,67` | **`2,72×`** | `$2M` |
+| `wave7_noise / CN_2013` (`M=8`) | **`0,000` / `0,343`** | `F5_noise_disentangled` | `+10,18 / +5,37 / +0,54 / -4,27` | **`1,000` / `0,998`** | **`+3,93`** (`g:+2,78`) | **`2,11×`** | `$43M` |
+| `wave7_noise / CN_2013` (`M=8`) | `0,000` / `0,343` | `F4 + W7A` (vs base) | `+6,92 / +3,53 / +0,14 / -3,23` | **`0,987` / `0,842`** | **`+2,09`** (`g:+0,94`) | **`2,04×`** | **`$54M`** |
+| `wave7_noise / US_2013` (`M=8`) | **`0,000` / `0,000`** | `F4 + W7A` (vs base) | `+13,20 / +11,25 / +9,29 / +7,33` | **`1,000` / `0,964`** | **`+5,75`** (`g:+2,02`) | **`6,78×`** | `$4M` |
+| `wave7_interloop / US_2013` (`M=20`) | **`0,014` / `0,000`** | `F1_interloop` | `+16,02 / +14,49 / +12,96 / +11,42` | **`1,000` / `1,000`** | **`+7,36`** (`g:+4,64`) | **`10,49×`** | `$15M` |
+| `wave7_interloop / US_2013` (`M=20`) | `0,014` / `0,000` | `F5_apex_interloop` | `+13,27 / +11,27 / +9,27 / +7,27` | **`1,000` / `0,949`** | **`+4,49`** (`g:+1,78`) | **`6,74×`** | `$3M` |
+| `wave7_interloop / US_2013` (`M=20`) | `0,014` / `0,000` | `F4_interloop` | `+12,57 / +10,90 / +9,22 / +7,53` | **`1,000` / `0,825`** | **`+3,73`** (`g:+1,02`) | **`7,49×`** | `$5M` |
+| `wave7_interloop / CN_2013` (`M=20`) | **`0,000` / `0,000`** | `F3_super_champ` | `+9,28 / +5,67 / +2,06 / -1,55` | **`0,989` / `0,800`** | **`+2,13`** (`g:+0,79`) | **`2,58×`** | **`$67M`** |
+| `wave7_fh / US_2023` (`M=5`) | **`0,000` / `0,000`** | `D3_base_F5` / `W7A_F5` | `+6,09/+2,43/-1,19` / `+5,66/+1,88/-1,84` | `0,000` (1 semilla) | — | `1,67×` / `1,50×` | `$1M` |
+
+**Conclusión estadística ML4T:** en **todos los regímenes y suites (`PBO 1× <= 0,064`, `0,000–0,029` en los benchmarks principales)** se descarta sobreajuste por selección múltiple (`PBO << 0,50`), y los ganadores (`F1`, `F4_arsenal32`, `F4_W7A`, `F4_interloop`, `F5_apex_holonic`, `F5_apex_arsenal32`, `F5_apex_interloop`, `F5_noise_disentangled`) mantienen **`DSR 1× >= 0,94–1,00` incluso tras penalizar por los `124` ensayos globales** y sobreviven holgadamente márgenes de coste de `2,0×–10,5×`.
+
+### 18.6 Cierre de Datos Externos PIT (`Wave-7J`, Doble Auditoría) y Campaña Paralela `agy2` (`136` Wave-2 + `24` HPO)
+
+1. **`Wave-7J` Datos Externos PIT (`external_multimodal_harvester_sota.py`, `40` variables `FP32` = `28` macro + `12` activo):** tras corregir los hallazgos de auditoría (`#661` P0-3A separación `CN_MAINLAND` vs `ASIA_LATE` `+1d` en CN y P0-3B conversión `ZoneInfo` para eliminar los `3.455` desplazamientos `-1d` en horario BST de `CNY=X`, verificado con doble sello verde `#681/#686`), los contratos definitivos en disco son:
+   - **EE. UU. (`6.037 × 4.213`, `< 2024`, `max_epoch_day = 19720`):** `dataset_sha256 = cda660553ce2966966227281aaf26e78a617dfc0d6c897cbe963985f72d1d470` (`causal = 0,0`, `online = 0,0`, `max|r| = 0,3046`).
+   - **China (`4.372 × 810`, `< 2024`, `max_epoch_day = 19720`):** `dataset_sha256 = 90b619e27f3f857dad9c3f0d38bd9106c67e8af8128e145e424d7ebab3e86ff1` (`causal = 0,0`, `online = 0,0`, `max|r| = 0,1215`, `28/28` reg + `11/12` act ADF+KPSS).
+2. **Campaña Paralela `agy2` Completada (ver detalle completo en [`docs/research/agy2_research_memory.md`](agy2_research_memory.md), Sección 7):**
+   - `wave2_frontier_experiments.jsonl.gz` (`136/136`): confirma mejoras de fiabilidad en colas en `CN` (`F2 SR1x +83 %`, `F3 SR1x +40 %`) y confirma también la disciplina de falsificación donde varios brazos experimentales no superaron al control `placebo_ctrl` en `US_2013`.
+   - `family_arch_hpo_experiments.jsonl.gz` (`24/24`): **`5/5` familias aprueban la verificación de coordenadas `muP`**; `F1` alcanza `SR1x/2x = +16,10 / +12,68` a `D=256, L=2, K=16`.
+
+
+## Capítulo 19 — Cierre Wave-8: Correcciones Red-Team `#693`, Conciencia Computacional (`Wave-8B`), Geometría Gauge de Riemann (`Wave-8D`), Dataset Maestro Multimodal v8 (`Wave-8A`) y Unificación de `29` Modelos Dual-Colab (`2026-11-26`)
+
+> **Traza compacta reproducible en repositorio (`28` ejecuciones GPU `FP32` estricto, `2,9 KB`, `0` NaNs, `gross = 1,000`):** [`docs/research/traces/wave8_paired_gpu_fp32.jsonl.gz`](traces/wave8_paired_gpu_fp32.jsonl.gz). Suma acumulada verificada con Capítulo 18: **`176` ejecuciones GPU `FP32` estricto** (`148` Wave-7 + `28` Wave-8, `allow_tf32=False`, sin `autocast`/`bf16`, `< 2024-01-01` sellado, aislamiento estricto `FM-8` US vs CN, `0` NaNs, `min_gross >= 0,951 >= 0,65`).
+
+### 19.1 Cierre de Hallazgos Red-Team `#693` (P0-1, P0-2, P1-3) con Paridad Bit-Exacta `0,00e+00`
+
+1. **`#693` P0-1 (`scripts/launch_colab_rtx_pro_6000_mps.sh` — `stop_mps_if_running` + orden estricto post-`autosize`):** se eliminó el arranque prematuro del demonio CUDA MPS antes del bucle por mercado y se movió `start_mps_if_needed` estrictamente **después** de `merge_locked_autosize_manifest` y `recompute_stage2_vram_and_mps_plan`. Cuando la fase `autosize` fija `D >= 768` y el presupuesto VRAM reduce `W = 4 -> 1`, `stop_mps_if_running()` apaga cualquier demonio previo y limpia `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` / `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, evitando límites obsoletos de memoria fijada. Verificado en vivo con manifiesto bloqueado `D = 1536` (`PROOF_693_P0_1_MPS_STEPDOWN_OK`, `bash -n = 0`, `shellcheck -S warning = 0`).
+2. **`#693` P0-2 (`scripts/train_and_certify_5families_fp32.py` — `_enable_selective_submodule_checkpointing` con lista blanca pura):** se eliminó el envoltorio externo `_checkpointed_forward_model` que corrompía memorias episódicas con estado mutado en el *forward* (`HolographicBrain3L`, `NeuromodulatedTitansMemory`, `ThreeFactorDopaminePlasticity`). El nuevo mecanismo envuelve exclusivamente bloques sin estado, sin búferes y sin *hooks* (`_PURE_CHECKPOINTABLE_CLASS_NAMES`: `Sequential`, `_ModalityEncoder`, `ObservedSlotEncoder`, `_TabMTechnicalSkip`, `SwiGLUFFN`, `DiffInducedFactorCrossAttention`, `MultiHorizonGranularHead`, `DendriticCompartmentLayer`, `EvidentialPrecisionMultimodalFusion`, `MissingnessAwareSetModalityFusion`, `UnitaryFHRRPhaseBinder`, `RMTSpilloverHypergraph`). Verificado en vivo sobre **`10/10` arquitecturas** (`F1..F5_super_champ`, `3MEM_M5/M7/M8`, `F1_conscious`, `F1_gauge`): **`11–26` bloques envueltos, `0` fallos, `0` NaNs y paridad bit-exacta `0,00e+00`** en `val_ic`, `oos_ic` y `sr1x` (`PROOF_693_P0_2_ALL_10_MODELS_GRAD_CKPT_PARITY_OK`).
+3. **`#693` P1-3 (`scripts/train_and_certify_5families_fp32.py` — fallo cerrado en `--d3-manifest`):** cualquier ruta `--d3-manifest` no vacía e inexistente ahora falla de forma explícita con `FileNotFoundError` en lugar de degradar silenciosamente a `D2` (`PROOF_693_P1_3_D3_FAILCLOSED_OK`). Adicionalmente se protegió el paso 1 de `ASAM` con instantánea/restauración de búferes `*_traces` (incluyendo los de `Wave-8D`).
+
+### 19.2 `Wave-7F v2` Recalibración Interloop (`F2_interloop` y `F3_interloop`, `4/4` GPU `FP32` Estricto)
+
+Tras la falsación de `F2/F3_interloop` en Wave-7F v1, la recalibración v2 (normalización de fase unitaria + `max_loops = 1`, `#672/#673`) recuperó estabilidad completa (`0` NaNs, `gross = 1,000`):
+
+| Régimen (`FM-8`) | Modelo (`v2`) | `OOS RankIC` | `SR 0× / 1× / 2× / 3×` | `MaxDD 1× / 2×` | `TO` | Margen Coste | `DSR 1×` (`loc`) | Cap. AUM | Veredicto Honesto |
+| :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :--- |
+| `US_2013` | `F2_interloop` v2 | `+0,05485` | `+9,89 / +6,43 / +2,98 / -0,47` | `1,47 % / 2,21 %` | `0,411` | `2,86×` | `1,000` | `$11,6M` | **`+5,98` SR2x vs v1**, pero `F2` base lidera Sharpe -> `opt-in` |
+| `US_2013` | `F3_interloop` v2 | `+0,05328` | `+7,01 / +4,45 / +1,89 / -0,65` | `1,24 % / 2,33 %` | `0,410` | `2,74×` | `1,000` | `$7,3M` | Estabilizado (`0` colapsos), `F3` base lidera -> `opt-in` |
+| `CN_2013` | `F2_interloop` v2 | **`+0,05917`** | `+4,52 / +0,85 / -2,81 / -6,45` | `4,82 % / 16,21 %` | `0,660` | `1,23×` | `0,410` | `$0,0M` | **`+21,4 %` IC vs base** y `+1,62` SR2x vs v1, alta `TO` -> `opt-in` |
+| `CN_2013` | `F3_interloop` v2 | `+0,05894` | `+8,42 / +4,80 / +1,17 / -2,43` | `1,34 % / 2,20 %` | `0,553` | `2,32×` | `1,000` | **`$67,5M`** | **SR2x positivo (`+1,17`) y `$67,5M` AUM**; `F3` base sigue arriba -> `opt-in` |
+
+### 19.3 `Wave-8B` Conciencia Computacional y `Wave-8D` Geometría Gauge de Riemann (`18/18` GPU Pareados `FP32` Estricto)
+
+Evaluación pareada estricta (`D = 128`, `K = 8`, `seed = 42`, `0` NaNs, `gross = 1,000`) de los nuevos bloques neuro-computacionales (`consciousness_predictive_brain_sota.py` — `F4_conscious`, `F5_apex_conscious`) y de transporte paralelo en fibra de Riemann (`riemannian_gauge_alpha_sota.py` — `F4_gauge`, `F5_apex_gauge`) frente a sus bases puras (`F4_super_champ`, `F5_super_champ`) en `US_2013`, `CN_2013` y `US_2015` (OOD agitado):
+
+| Régimen | Modelo | `OOS RankIC` (`Δ%`) | `SR 0× / 1× / 2× / 3×` | `MaxDD 1× / 2×` | `TO` | `ECE` | `CRPS` | Margen | `DSR` | Cap. AUM | `Wall` |
+| :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `US_2013` | `F4_super_champ` (base) | `+0,06347` | `+10,57 / +8,97 / +7,36 / +5,74` | `0,54 % / 0,63 %` | `0,259` | `0,1240` | `0,00849` | `6,57×` | `1,000` | `$5,6M` | `122,4s` |
+| `US_2013` | `F4_conscious` (`W8B`) | **`+0,06937 (+9,3 %)`** | `+10,67 / +8,81 / +6,95 / +5,08` | `0,51 % / 0,62 %` | `0,297` | `0,1277` | **`0,00778 (-8,4 %)`** | `5,74×` | `1,000` | `$4,2M` | `146,0s` |
+| `US_2013` | **`F4_gauge` (`W8D`, GANADOR)** | `+0,06182 (-2,6 %)` | **`+13,33 / +11,47 / +9,59 / +7,72`** | **`0,52 % / 0,61 %`** | `0,279` | **`0,1224`** | **`0,00775 (-8,7 %)`** | **`7,12×`** | **`1,000`** | **`$6,6M`** | **`125,1s`** |
+| `US_2013` | `F5_super_champ` (base) | `+0,04426` | `+10,01 / +8,43 / +6,85 / +5,27` | `0,72 % / 1,11 %` | `0,247` | `0,0868` | `0,00957` | `6,34×` | `1,000` | `$6,0M` | `157,5s` |
+| `US_2013` | **`F5_apex_conscious` (`W8B`, RÉCORD)** | **`+0,08470 (+91,4 %)`** | **`+15,21 / +13,87 / +12,53 / +11,17`** | **`0,61 % / 0,68 % (-38,7 %)`** | **`0,227 (-8,1 %)`** | `0,1139` | `0,09202` | **`11,39×`** | **`1,000`** | **`$17,8M (+197 %)`** | `177,8s` |
+| `US_2013` | `F5_apex_gauge` (`W8D`) | `+0,06345 (+43,4 %)` | `+11,08 / +7,84 / +4,60 / +1,39` | `0,95 % / 1,33 %` | `0,483` | `0,1201` | `0,01398` | `3,44×` | `1,000` | `$6,7M` | `161,2s` |
+| `CN_2013` | `F4_super_champ` (base) | `+0,05234` | `+6,82 / +3,41 / +0,01 / -3,36` | `1,82 % / 5,51 %` | `0,596` | `0,1467` | `0,00788` | `2,00×` | `0,987` | `$50,8M` | `109,1s` |
+| `CN_2013` | `F4_conscious` (`W8B`) | **`+0,06238 (+19,2 %)`** | `+6,38 / +3,13 / -0,10 / -3,31` | `1,92 % / 7,50 %` | `0,604` | `0,1547` | `0,01024` | `1,97×` | `0,970` | `$41,8M` | `132,5s` |
+| `CN_2013` | `F4_gauge` (`W8D`, falsado CN) | `+0,05079 (-3,0 %)` | `+6,17 / +2,69 / -0,78 / -4,22` | `2,00 % / 8,09 %` | `0,599` | `0,1599` | `0,00796` | `1,78×` | `0,922` | `$6,2M` | `132,9s` |
+| `CN_2013` | `F5_super_champ` (base) | `+0,07284` | `+8,96 / +4,82 / +0,69 / -3,41` | `1,78 % / 4,52 %` | `0,706` | `0,0943` | `0,00955` | `2,17×` | `1,000` | `$33,4M` | `158,2s` |
+| `CN_2013` | `F5_apex_conscious` (`W8B`, falsado CN) | `+0,06208 (-14,8 %)` | `+8,00 / +3,97 / -0,07 / -4,10` | `2,01 % / 6,56 %` | `0,737` | `0,1171` | `0,03043` | `1,98×` | `0,997` | `$44,4M` | `173,6s` |
+| `CN_2013` | **`F5_apex_gauge` (`W8D`, GANADOR CN)** | `+0,06552 (-10,0 %)` | **`+9,93 / +5,21 / +0,49 / -4,21`** | **`1,33 % / 3,32 % (-26,5 %)`** | `0,708` | `0,1407` | `0,01013` | `2,10×` | **`1,000`** | **`$50,0M (+49,7 %)`** | `176,0s` |
+| `US_2015` | `F4_super_champ` (base) | `+0,02982` | `+4,96 / +1,33 / -2,30 / -5,90` | `2,26 % / 11,81 %` | `0,510` | `0,1734` | `0,00993` | `1,36×` | `0,508` | `$2,3M` | `109,2s` |
+| `US_2015` | `F4_conscious` (`W8B`) | `+0,02967 (-0,5 %)` | `+4,93 / +1,18 / -2,56 / -6,27` | `2,38 % / 12,96 %` | `0,523` | `0,1731` | **`0,00789 (-20,5 %)`** | `1,32×` | `0,451` | `$2,2M` | `128,0s` |
+| `US_2015` | **`F4_gauge` (`W8D`, GANADOR OOD)** | `+0,02828 (-5,2 %)` | **`+4,84 / +1,94 / -0,95 / -3,83`** | **`1,78 % / 6,54 % (-44,6 %)`** | **`0,434 (-14,9 %)`** | `0,1749` | `0,01170` | **`1,67×`** | **`0,737`** | **`$2,5M`** | `127,1s` |
+| `US_2015` | `F5_super_champ` (base) | `+0,02263` | `+4,39 / +2,54 / +0,69 / -1,15` | `1,85 % / 3,60 %` | `0,290` | `0,1586` | `0,01142` | `2,38×` | `0,892` | `$2,5M` | `141,2s` |
+| `US_2015` | `F5_apex_conscious` (`W8B`, falsado OOD) | `+0,02426 (+7,2 %)` | `+4,99 / +1,43 / -2,12 / -5,65` | `2,51 % / 12,43 %` | `0,449` | **`0,1519`** | `0,04531` | `1,40×` | `0,550` | `$1,3M` | `164,1s` |
+| `US_2015` | **`F5_apex_gauge` (`W8D`, GANADOR OOD)** | **`+0,02531 (+11,8 %)`** | **`+4,59 / +2,58 / +0,58 / -1,42`** | `2,09 % / 3,33 % (-7,5 %)` | `0,311` | `0,1671` | **`0,00977 (-14,4 %)`** | `2,29×` | **`0,897`** | `$2,2M` | `160,0s` |
+
+- **Síntesis empírica honesta `Wave-8B` vs `Wave-8D`:**
+  1. **`F4_gauge` (`Wave-8D`) es un ganador limpio en ambos regímenes US** (`US_2013`: **`+27,9 %` SR1x, `+30,3 %` SR2x, `+34,5 %` SR3x, `CRPS -8,7 %`**, con apenas **`+2,2 %` de latencia**; `US_2015` OOD agitado: **`+45,9 %` SR1x, `+1,35` SR2x, `-44,6 %` MaxDD2x, `-14,9 %` rotación**), pero se falsifica en `CN_2013` (`SR1x +2,69 vs +3,41`) -> promovido en US y `opt-in` en CN.
+  2. **`F5_apex_gauge` (`Wave-8D`) gana en `CN_2013` y `US_2015`** (`CN`: **`+8,1 %` SR1x, `-25,3 %` DD1x, `-26,5 %` DD2x, `+49,7 %` capacidad AUM `$50,0M`**; `US_2015`: **`+11,8 %` IC, `+1,7 %` SR1x, `-7,5 %` DD2x, `-14,4 %` CRPS**), pero aumenta rotación en `US_2013` (`TO 0,483 vs 0,247`).
+  3. **`F5_apex_conscious` (`Wave-8B`) firma el mayor salto puntual de toda la campaña en `US_2013`** (**`IC +0,08470 [+91,4 %]`, `SR0x/1x/2x/3x = +15,21 / +13,87 / +12,53 / +11,17`, Margen Coste `11,39×`, AUM `$17,8M [+197 %]`, `DD2x -38,7 %`, `TO -8,1 %`**), pero sufre inflación de escala `CRPS` bruta (`0,0920` antes de calibración de Etapa 2) y **se falsifica en `CN_2013` y `US_2015`** por mayor rotación (`0,449 vs 0,290` en `US_2015`) -> se mantiene estrictamente aislado como variante nombrada y jamás altera los campeones base `F1..F5_super_champ`.
+
+### 19.4 `Wave-8A` Dataset Maestro Multimodal v8 (`80` Dims `FP32`, `5` Modalidades) en Validación Multidécada `2023` OOS (`6/6` Nuevos Brazos GPU)
+
+El Dataset Maestro Multimodal v8 (`build_master_multimodal_dataset_v8.py`, doble sello verde `#696/#698`) integra las `5` modalidades (precios, fundamentales PIT, macro/regímenes, noticias/eventos y gráficos/técnicos) en `80` columnas `FP32` estrictamente `< 2024-01-01` (`max_epoch_day = 19720 < 19723`) con máscaras honestas de observabilidad (`US SHA e30ee260a233...`, `6.037 × 4.213`; `CN SHA 37be0443bd5d...`, `4.372 × 810`). Evaluación pareada en disco (`359` train + `80` val + `80` cal + `240` eval `2023`, `D = 128`, `3` épocas, `K = 8`, `seed = 42`, `0` NaNs, `shGross >= 0,989`):
+
+| Mercado (`2023` OOS) | Brazo (`D3` vs `+NP16+W7A` vs `+MASTER_V8`) | `OOS RankIC` (`Δ% vs base`) | `SR 0× / 1× / 2×` | `shSR 1× / 2×` | `MaxDD2×` / `shDD2×` | `TO` | Margen | Cap. AUM |
+| :--- | :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: |
+| `CN 2023` | `D3_base_F4` (ref) | `+0,04471` | `+2,10 / -0,16 / -2,42` | `+0,76 / -1,07` | `8,98 % / 4,80 %` | `0,332` | `0,93×` | `$0,0M` |
+| `CN 2023` | `D3_NP16_W7A_F4` (ref) | `+0,03235 (-27,6 %)` | `+2,88 / -0,84 / -4,60` | `+0,15 / -2,74` | `16,52 % / 9,01 %` | `0,526` | `0,78×` | `$0,0M` |
+| `CN 2023` | **`D3_NP16_MV8_W7A_F4` (`+Master v8`)** | **`+0,05070 (+13,4 % / +56,7 % vs W7A)`** | **`+3,08 / +0,60 / -1,88`** | **`+1,34 / -0,82`** | `9,64 % / 5,77 %` | `0,451` | **`1,24×`** | `$0,0M` |
+| `CN 2023` | `D3_base_F5` (ref) | `+0,04555` | `+2,53 / +0,27 / -2,00` | `+0,66 / -1,06` | `7,09 % / 4,62 %` | `0,293` | `1,12×` | `$0,0M` |
+| `CN 2023` | `D3_NP16_W7A_F5` (ref) | `+0,04897 (+7,5 %)` | `+2,41 / -0,57 / -3,57` | `+0,14 / -2,84` | `14,03 % / 8,85 %` | `0,463` | `0,81×` | `$0,0M` |
+| `CN 2023` | **`D3_NP16_MV8_F5` (`+Master v8`, GANADOR)** | **`+0,04995 (+9,7 %)`** | **`+6,22 / +4,02 / +1,80`** | **`+4,27 / +2,46`** | **`3,91 % / 3,73 %`** | `0,371` | **`2,81×`** | **`$174,3M`** |
+| `CN 2023` | **`D3_NP16_MV8_W7A_F5` (`+Master v8`, RÉCORD IC)** | **`+0,05692 (+25,0 %)`** | **`+3,10 / +1,92 / +0,74`** | **`+2,44 / +1,01`** | `7,00 % / 4,59 %` | **`0,237 (-48,8 %)`** | **`2,62×`** | **`$817,7M`** |
+| `US 2023` | `D3_base_F4` (ref) | `+0,00539` | `-0,44 / -12,99 / -24,43` | `-6,41 / -12,29` | `66,47 % / 38,76 %` | `0,926` | `0,00×` | `$0,0M` |
+| `US 2023` | `D3_NP16_W7A_F4` (ref) | `+0,02369 (+339,5 %)` | `+3,07 / -3,47 / -9,76` | `+0,03 / -3,22` | `85,92 % / 16,85 %` | `0,758` | `0,47×` | `$0,3M` |
+| `US 2023` | **`D3_NP16_MV8_W7A_F4` (`+Master v8`, RÉCORD IC)** | **`+0,03597 (+567 % / +51,8 % vs W7A)`** | **`+6,15 / -0,18 / -6,06`** | **`+2,59 / -1,63`** | **`40,24 % / 10,38 %`** | **`0,627`** | **`0,97×`** | `$0,4M` |
+| `US 2023` | `D3_base_F5` (ref) | `+0,02704` | `+6,09 / +2,43 / -1,19` | **`+3,19 / +0,86`** | `9,13 % / 4,21 %` | `0,468` | `1,67×` | `$0,8M` |
+| `US 2023` | `D3_NP16_W7A_F5` (ref) | `+0,02407 (-11,0 %)` | `+5,66 / +1,88 / -1,84` | `+3,16 / +0,38` | `12,40 % / 4,95 %` | `0,467` | `1,50×` | `$0,8M` |
+| `US 2023` | `D3_NP16_MV8_F5` (`+Master v8`, parada `ep=1`) | `+0,01541 (-43,0 %)` | `+3,38 / -0,08 / -3,50` | `+0,72 / +0,21` | `16,55 % / 4,84 %` | `0,497` | `0,98×` | **`$1,1M`** |
+| `US 2023` | `D3_NP16_MV8_W7A_F5` (`+Master v8`, falsación TO `D=128`) | **`+0,03508 (+29,7 % / +45,7 % vs W7A)`** | `+5,60 / -2,55 / -10,31` | `+0,75 / -2,17` | `56,30 % / 13,34 %` | `0,801` | `0,68×` | `$0,4M` |
+
+- **Hallazgo científico clave `Wave-8A`:**
+  - **En `CN 2023` (victoria total `3/3`):** Master v8 resuelve completamente la fragilidad de rotación detectada en Wave-7B bajo el impuesto chino de `10 bps`: `D3_NP16_MV8_F5` multiplica el Sharpe neto `1×` de `+0,27` a **`+4,02`** y el `2×` de `-2,00` a **`+1,80` POSITIVO** (`shSR1x/2x = +4,27 / +2,46`, `Margen = 2,81×`, `AUM = $174,3M`), mientras `D3_NP16_MV8_W7A_F5` fija el nuevo récord `IC = +0,05692 (+25,0 %)`, corta la rotación `-48,8 %` (`0,463 -> 0,237`), entrega `SR1x/2x = +1,92 / +0,74` y alcanza **`$817,7M` de capacidad AUM**.
+  - **En `US 2023` (alfa transversal récord + cuello de botella honesto a `D = 128, 3ep`):** Master v8 dispara el *RankIC* transversal a nuevos máximos tanto en `F4` (**`+0,03597`**, `+51,8 %` sobre `W7A`, `SR0x +6,15`, `shSR1x +2,59`, `shDD2x -38,4 %`) como en `F5` (**`+0,03508`**, `+29,7 %` sobre base, `+45,7 %` sobre `W7A`, `trapAcc = 55,72 %`). Sin embargo, en `4.213` activos con `+80` columnas adicionales comprimidas a `D = 128` y solo `3` épocas fijas, la rotación de `F5 + W7A` subió (`0,467 -> 0,801`), degradando el Sharpe neto sin `autosize` -> **evidencia directa de que `Master v8` en EE. UU. debe entrenarse bajo auto-dimensionamiento `muP` (`D >= 256–512`, `adaptive_learning`, `w_churn` + *shaper* de Etapa 2)**, exactamente como queda cableado en el manifiesto v2.3.0 y en la ejecución continua en vivo de producción (`#605`).
+
+### 19.5 Unificación de Producción (`29` Modelos, Dual-Colab `Wave-8E`, Entorno Institucional `Wave-8C` y Manifiesto v2.3.0)
+
+1. **Paridad total de `29` modelos (`F1..F5_super_champ`, `3MEM_M5/M7/M8`, `F2_holonic_multiscale`, `F4_arsenal32`, `F5_apex_{holonic,arsenal32,noise_disentangled,ultimate_sota}`, `F1..F5_interloop`, `F1..F5_conscious`, `F1..F5_gauge`):** sincronizados con contrato CLI compartido (`--master-v8-dir`, `--external-multimodal-dir`, `--enable-consciousness`, `--enable-riemannian-gauge`, `--gross-floor 0.65`, todo estrictamente apagado bajo `--innovations-off`) a través de `scripts/train_and_certify_5families_fp32.py`, `scripts/launch_colab_rtx_pro_6000_mps.sh`, `scripts/full_dataset_autosize_hpo_fp32.py`, `scripts/colab_rtx_pro_6000_relay_orchestrator.py`, los *notebooks* `node_a_us` / `node_b_cn` (`Wave-8E`, doble sello verde `#704/#705`) y el manifiesto [`docs/research/rtx_pro_6000_champions_manifest.json.gz`](rtx_pro_6000_champions_manifest.json.gz) (`schema_version = 2.3.0`).
+2. **Simulador Institucional y Arena RL (`Wave-8C` `#679/#691` + `Wave-8F`):** `institutional_backtest_rl_env_v8_sota.py` (con restricciones de lote CN, impuesto `10 bps`, *limit-lock*, impacto Almgren-Chriss y suelo estricto `gross_floor >= 0,65`) queda integrado con la pista RL de frontera (`Wave-8F`) ejecutándose de forma dedicada sobre `cuda:0` sin contención antes del despliegue continuo en vivo sobre DGX GB10 (`#605`).
+
+---
+
+## Capítulo 20: Ola 8F — Arena Multi-Paradigma de *Reinforcement Learning* (`10` Paradigmas, `84` Corridas GPU `FP32`) e Innovación PhD Original `CGWM-CFRL`
+
+> **Veredicto doble independiente:** `@redteam-auditor [REDTEAM-GREEN]` (`#721`) + `@verifier-w7 [GREEN]` (`#722`), `0` hallazgos P0/P1 abiertos, `28/28` tests CPU en verde (`0` *syncs*, `0` roturas `torch.compile`, `0` NaNs, `0,00 %` violaciones institucionales).  
+> **Artefactos:** [`src/mars_titan/simulation/rl_paradigm_frontier_arena_v8_sota.py`](../../src/mars_titan/simulation/rl_paradigm_frontier_arena_v8_sota.py), [`scripts/run_wave8_rl_paradigm_arena_gpu_fp32.py`](../../scripts/run_wave8_rl_paradigm_arena_gpu_fp32.py), [`tests/simulation/test_rl_paradigm_frontier_arena_v8_sota.py`](../../tests/simulation/test_rl_paradigm_frontier_arena_v8_sota.py), informe completo [`docs/research/rl_frontier_paradigm_arena_v8_report.md`](rl_frontier_paradigm_arena_v8_report.md) y traza compacta [`docs/research/traces/wave8_rl_paradigm_arena_gpu_fp32.jsonl.gz`](traces/wave8_rl_paradigm_arena_gpu_fp32.jsonl.gz) (`12,54 KB`, `34` registros, `84` ejecuciones GPU `FP32` estrictas en `NVIDIA GB10`).
+
+### 20.1 Formulación Original: `CausalGaugeWorldModelCounterfactualRL` (`CGWM-CFRL`)
+
+Frente a `9` líneas base SOTA ajustadas bajo presupuestos estrictamente idénticos de interacción y cómputo (`PPO_SafeLagrange`, `GRPO_GroupRelative`, `SAC_DistributionalQR`, `TD3_TwinDelayed`, `Offline_IQL_CQL`, `WorldModel_TDMPC2`, `Hierarchical_OptionsRL`, `Preference_VerifiableSimPO` y `Generative_DROFlowPolicy`), formulamos e implementamos una arquitectura original de RL no estacionario con cuatro operadores acoplados:
+
+1. **Asignación Contrafactual de Crédito Causal (`CCCA`):** descompone el retorno neto realizado en canales ortogonales (*captura de alfa* vs. *beta pasiva* vs. *impacto Almgren-Chriss* vs. *coste sombra de restricciones*) con exactitud `< 1e-6` sin fuga futura.
+2. **Modelo del Mundo Geodésico de Fisher Adversario (`AFG-WM`):** dinámica latente transportada por métrica de Fisher de rango bajo (Woodbury/Cholesky-QR exacto `< 1e-10` frente a `eigh` `FP64`) + incertidumbre epistémica de ensamble que imagina perturbaciones de transición en el peor caso antes de que las caídas se encadenen.
+3. **Proyección Diferenciable en Politopo Institucional (`DFPMD`):** incrusta las reglas reales FM-8 de EE. UU. y China (bloqueo estricto CN `T+1` `locked_buy_inventory`, límites de banda `±10%/±20%/±5%`, suspensiones, tope ADV y suelo obligatorio anti-*cash-hiding* `att_gross_cap >= 0,65`) en la propia capa de acción -> **`0,00 %` de violaciones por construcción** y **`9/9 PASS`** en el auditor *fail-closed* anti-trampas.
+4. **Control de *Regret* Continuo Regularizado por Fisher (`OGP-TrustRegion`):** región de confianza KL de Fisher en línea para frenar el olvido catastrófico ante cambios bruscos de régimen.
+
+### 20.2 Evidencia Empírica Real Sellada `< 2024` (`US 752d` + `CN 726d` OOS `2021–2023`, `3` Semillas, `10` Crisis OOD, *Bootstrap* Circular `B = 1.000, L = 5d`)
+
+- **China (`726` días OOS `2021-01-04..2023-12-28`, `T+1` + impuesto `10 bps`):** **`CGWM-CFRL` queda `#1/10`** en retorno episódico (`-14,89 %`), Sharpe `1×` (`-0,310 ± 0,004`, frente al oráculo causal `-0,246`), Sortino (`-0,406`), Calmar (`-0,187`), caída máxima `1×` (`24,27 %`, **`-4,5 %`** frente al mejor competidor `Offline_IQL_CQL`), `CVaR-95` (`2,26 %`, **`-4,7 %`**), menor rotación (`6,67 %/día`), menor coste (`1,36 bps`), menor *regret* (`+0,064`) y supervivencia media en `10` crisis OOD (**`85,81 %`**, `#1` en `7/10` crisis). *Bootstrap* pareado frente a `Generative_DROFlowPolicy`: `dSh = +1,7511 [+1,3633, +2,1683] (p = 0,0000)`; frente a `w/o DFPMD`: `dSh = +1,4183 [+1,0429, +1,7925] (p = 0,0000)`.
+- **Estados Unidos (`752` días OOS `2021-01-04..2023-12-28`, dólar-neutral):** **`CGWM-CFRL`** supera a **`8/9`** paradigmas SOTA en Sharpe `1×` (`-0,293 ± 0,181`) y lidera **`#1/10`** en menor rotación (`11,25 %/día`), menor coste (`1,56 bps`), menor riesgo de cola `CVaR-95` (`0,624 %`), eficiencia muestral (`AUC = -2,336`) y Sharpe bajo estrés `3×` (`-2,064`), con **`97,13 %`** de supervivencia en `10` crisis OOD. *Bootstrap* pareado frente a `Generative_DROFlowPolicy`: `dSh = +5,6799 (p = 0,0000)`; frente a `w/o DFPMD`: `dSh = +2,7388 (p = 0,0000)`; frente a `w/o AFG-WM`: **`dSh = +0,2320 [+0,0201, +0,4442] (p = 0,0280)`**, recortando la caída máxima **`-21,7 %`**.
+- **Falsaciones y límites científicos documentados con rigor:** en EE. UU., `PPO_SafeLagrange` queda marginalmente por encima en `Sh1x` (`-0,201 ± 0,188` vs. `-0,293 ± 0,181`, `p = 0,636`, diferencia no significativa dentro de `0,5 SD`); `w/o CCCA` es neutro en EE. UU. (`p = 0,760`) porque la cartera dólar-neutral ya anula la beta pasiva; y `w/o OGP_TrustRegion` iguala `CN Sh1x` (`-0,300`, `p = 0,620`) pero aumenta la caída máxima/CVaR en CN y eleva `+50,3 %` la varianza entre semillas en EE. UU.

@@ -15,17 +15,21 @@ from mars_titan.ops.blackwell_fp32_profile import (
     FULL_HISTORY_MARKETS,
     HARDWARE_SPECS,
     PRODUCTION_MODEL_CATALOG,
+    WIDE_MODEL_D_BUCKETS,
     BlackwellProfile,
+    WideModelActivationAndVRAMController,
     apply_blackwell_fp32_profile,
     blackwell_precision_context,
     budget_full_universe_fp32,
     build_blackwell_profile,
     build_full_campaign_budget_report,
+    build_inductor_cache_key,
     compute_mps_worker_packing,
     detect_hardware_target,
     estimate_strict_fp32_vram_gb,
     normalize_precision_mode,
     render_launcher_env_and_plan,
+    resolve_d_bucket,
     run_precision_comparison,
     validate_compile_mode,
     verify_lossless_fp32_parity,
@@ -419,3 +423,176 @@ def test_full_campaign_strict_fp32_budget_all_6_models_us_and_cn() -> None:
     assert plan_121["mps_start_cmd"] is None
     assert plan_121["env"]["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:64"
     assert "expandable_segments" not in plan_121["shell_exports"]
+
+
+# ---------------------------------------------------------------------------
+# 5. WideModelActivationAndVRAMController & Hardware JSON Envelope Audits
+# ---------------------------------------------------------------------------
+
+
+def test_wide_model_controller_strict_fp32_checkpoint_and_compile_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1) Controller strictly rejects non-FP32 reduced precision and unsafe compile modes
+    with pytest.raises(ValueError, match="strict IEEE FP32"):
+        WideModelActivationAndVRAMController("sm_120", precision="bf16")
+    with pytest.raises(ValueError, match="strict IEEE FP32"):
+        WideModelActivationAndVRAMController("sm_120", precision="tf32")
+    with pytest.raises(ValueError, match="reduce-overhead"):
+        WideModelActivationAndVRAMController(
+            "sm_120", compile_mode="reduce-overhead", compile_dynamic=True
+        )
+
+    c120 = WideModelActivationAndVRAMController(
+        "sm_120", cache_root=tmp_path / "ind_cache", git_sha="deadbeef1234"
+    )
+    c121 = WideModelActivationAndVRAMController(
+        "sm_121", cache_root=tmp_path / "ind_cache", git_sha="deadbeef1234"
+    )
+    assert c120.checkpoint_trigger_vram_gb == pytest.approx(58.8)  # 70% of 84 GB
+    assert c121.checkpoint_trigger_vram_gb == pytest.approx(67.2)  # 70% of 96 GB
+
+    # 2) Strict IEEE FP32 runtime enforcement & silent autocast detection
+    info = c120.enforce_strict_fp32(device="cpu", apply_env=True, override_env=True)
+    try:
+        assert c120.assert_strict_fp32_active()["strict_fp32_verified"] is True
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+            with pytest.raises(RuntimeError, match="autocast"):
+                c120.assert_strict_fp32_active()
+        with c120.strict_fp32_context(device="cpu"):
+            assert c120.assert_strict_fp32_active()["strict_fp32_verified"] is True
+    finally:
+        prev = info["previous_flags"]
+        torch.set_float32_matmul_precision(prev["float32_matmul_precision"])
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = prev["cuda_matmul_allow_tf32"]
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = prev["cudnn_allow_tf32"]
+            torch.backends.cudnn.deterministic = prev["cudnn_deterministic"]
+            torch.backends.cudnn.benchmark = prev["cudnn_benchmark"]
+        if hasattr(torch, "use_deterministic_algorithms"):
+            torch.use_deterministic_algorithms(prev["deterministic_algorithms"], warn_only=True)
+
+    # 3) Selective checkpoint triggers automatically at D >= 768 OR peak VRAM > 70% usable
+    en_256, _ = c120.should_enable_selective_checkpoint(hidden_dim=256, est_peak_vram_gb=40.0)
+    en_vram, r_vram = c120.should_enable_selective_checkpoint(hidden_dim=512, est_peak_vram_gb=60.0)
+    en_768, r_768 = c120.should_enable_selective_checkpoint(hidden_dim=768, est_peak_vram_gb=20.0)
+    assert en_256 is False
+    assert en_vram is True and "70pct_usable" in r_vram
+    assert en_768 is True and "768" in r_768
+
+    # 4) Bit-exact FP32 fwd+bwd parity under selective non-reentrant checkpointing + 0 syncs
+    torch.manual_seed(19)
+    block = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 64))
+    x_a = torch.randn(32, 64, dtype=torch.float32, requires_grad=True)
+    x_b = x_a.detach().clone().requires_grad_(True)
+    with _ZeroSyncDispatchGuard() as guard:
+        y_direct = c120.checkpoint_block(block, x_a, enabled=False)
+        y_ckpt = c120.checkpoint_block(block, x_b, hidden_dim=1024)
+        y_direct.square().mean().backward()
+        g_direct = [p.grad.detach().clone() for p in block.parameters() if p.grad is not None]
+        block.zero_grad(set_to_none=True)
+        y_ckpt.square().mean().backward()
+        g_ckpt = [p.grad.detach().clone() for p in block.parameters() if p.grad is not None]
+    assert guard.sync_hits == []
+    assert float((y_direct - y_ckpt).abs().max().item()) < 1e-6
+    assert x_a.grad is not None and x_b.grad is not None
+    assert float((x_a.grad - x_b.grad).abs().max().item()) < 1e-6
+    for gd, gc in zip(g_direct, g_ckpt, strict=True):
+        assert float((gd - gc).abs().max().item()) < 1e-6
+
+    # 5) ZeroCopySessionStore vs --gpu-preload-sessions crossover & headroom guard (D=256..2048)
+    p_us_512 = c120.plan_runtime(hidden_dim=512, market="US", gpu_preload_sessions=True)
+    p_us_1536 = c120.plan_runtime(
+        hidden_dim=1536, n_assets=6000, market="US", gpu_preload_sessions=True
+    )
+    p_gb10_1024 = c121.plan_runtime(
+        hidden_dim=1024, n_assets=6000, market="US", gpu_preload_sessions=True
+    )
+    assert p_us_512.session_store_backend == "gpu_resident_preload"
+    assert p_us_512.selective_checkpoint_enabled is False
+    assert p_us_1536.selective_checkpoint_enabled is True
+    assert p_us_1536.selective_checkpoint_use_reentrant is False
+    assert p_us_1536.session_store_backend == "ZeroCopySessionStore"
+    assert p_us_1536.est_packed_vram_gb <= 84.0 and p_us_1536.est_headroom_gb >= 12.0
+    assert p_us_1536.within_headroom_guard is True
+    assert p_gb10_1024.session_store_backend == "ZeroCopySessionStore"
+    assert p_gb10_1024.est_packed_vram_gb <= 96.0 and p_gb10_1024.est_headroom_gb >= 32.0
+    assert p_gb10_1024.within_headroom_guard is True
+
+    # 6) Persistent Inductor cache key (git_sha, sm_arch, D_bucket) + torch.compile guard
+    for k in (
+        "TORCHINDUCTOR_CACHE_DIR",
+        "TORCHINDUCTOR_FX_GRAPH_CACHE",
+        "TORCHINDUCTOR_AUTOGRAD_CACHE",
+        "TRITON_CACHE_DIR",
+        "MARS_TITAN_INDUCTOR_CACHE_KEY",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert resolve_d_bucket(768) == "D768"
+    assert resolve_d_bucket(1536) == "D1536"
+    assert resolve_d_bucket(2048) == "D2048"
+    key_info = build_inductor_cache_key(
+        git_sha="deadbeef1234", sm_arch="sm_120", hidden_dim=1536, cache_root=tmp_path / "c"
+    )
+    assert key_info["cache_key_tuple"] == ("deadbeef1234", "sm_120", "D1536")
+    mod_out, meta = c120.guard_torch_compile(
+        block, hidden_dim=1536, enable_compile=False, create_cache_dirs=True
+    )
+    assert mod_out is block and meta["compiled"] is False
+    assert meta["compile_mode"] == "default" and meta["compile_dynamic"] is True
+    assert meta["cache_key_tuple"] == ("deadbeef1234", "sm_120", "D1536")
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == meta["inductor_cache_dir"]
+    assert os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] == "1"
+    assert os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] == "1"
+    assert Path(meta["inductor_cache_dir"]).is_dir()
+
+
+def test_tuned_hardware_json_configs_wide_envelopes_and_headroom_guards() -> None:
+    """Audit configs/hardware/*.json wide D=256..2048 envelopes, crossovers, & MPS tables."""
+    import json
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for fname, target, max_vram, min_hr in (
+        ("rtx_pro_6000_96gb_fp32_strict.json", "sm_120", 84.0, 12.0),
+        ("dgx_gb10_128gb_fp32_strict.json", "sm_121", 96.0, 32.0),
+    ):
+        cfg = json.loads((repo_root / "configs" / "hardware" / fname).read_text(encoding="utf-8"))
+        assert cfg["target"] == target
+        assert cfg["precision"]["mode"] == "fp32_strict"
+        assert cfg["precision"]["allow_tf32"] is False
+        assert cfg["precision"]["autocast"] is False
+        assert cfg["activation_checkpointing"]["enabled_min_hidden_dim"] == 768
+        assert cfg["activation_checkpointing"]["use_reentrant"] is False
+        assert cfg["activation_checkpointing"]["trigger_vram_gb"] == pytest.approx(0.70 * max_vram)
+        assert cfg["torch_compile_inductor"]["mode"] == "default"
+        assert cfg["torch_compile_inductor"]["dynamic"] is True
+        assert cfg["torch_compile_inductor"]["cache_key_tuple"] == [
+            "git_sha",
+            "sm_arch",
+            "D_bucket",
+        ]
+        assert "k5_fused_birkhoff_attnres_mix" in cfg["triton_wide_model_tuning"]["kernels_enabled"]
+        assert cfg["triton_wide_model_tuning"]["zero_register_spills_verified"] is True
+
+        ctrl = WideModelActivationAndVRAMController(target)
+        expected = ctrl.build_wide_model_envelope_table(
+            dims=WIDE_MODEL_D_BUCKETS, markets=("US", "CN"), stress_n_assets=6000
+        )["envelopes"]
+        assert cfg["wide_model_vram_envelopes"] == expected
+
+        for mkt in ("US", "CN"):
+            for d_val in WIDE_MODEL_D_BUCKETS:
+                row = cfg["mps_concurrency_table"][mkt][f"D{d_val}"]
+                assert row["within_headroom_guard"] is True
+                assert row["est_packed_vram_gb"] <= max_vram + 1e-6
+                assert row["est_headroom_gb"] >= min_hr - 1e-6
+                assert row["est_packed_vram_n6000_gb"] <= max_vram + 1e-6
+                assert row["est_headroom_n6000_gb"] >= min_hr - 1e-6
+                if d_val >= 768:
+                    assert row["selective_checkpoint_enabled"] is True
+                if target == "sm_121":
+                    assert row["session_store_backend"] == "ZeroCopySessionStore"
+                elif mkt == "US" and d_val >= 1024:
+                    assert row["session_store_backend"] == "ZeroCopySessionStore"

@@ -504,3 +504,38 @@ def test_full_universe_n6000_asset_id_32768_non_sync_stress_suite() -> None:
                 samples_by_n[n_sz].append(time.perf_counter() - t0)
     ratio = min(samples_by_n[6000]) / max(min(samples_by_n[1500]), 1e-6)
     assert ratio < 9.0, f"Super-linear O(N^2) suspected: 4x N took {ratio:.2f}x"
+
+
+def test_wide_model_controller_reexport_and_selective_checkpoint_zero_sync_parity() -> None:
+    """Verify `WideModelActivationAndVRAMController` re-export & zero-sync selective checkpoint."""
+    from mars_titan.ops.blackwell_fp32_profile import (
+        WideModelActivationAndVRAMController as ProfileCtrl,
+    )
+
+    assert guards.WideModelActivationAndVRAMController is ProfileCtrl
+    ctrl = guards.WideModelActivationAndVRAMController("sm_120", git_sha="abc123456789")
+    plan = ctrl.plan_runtime(hidden_dim=1536, n_assets=6000, market="US")
+    assert plan.selective_checkpoint_enabled is True
+    assert plan.selective_checkpoint_use_reentrant is False
+    assert plan.session_store_backend == "ZeroCopySessionStore"
+    assert plan.est_packed_vram_gb <= 84.0 and plan.est_headroom_gb >= 12.0
+    assert plan.inductor_cache_key_tuple == ("abc123456789", "sm_120", "D1536")
+
+    torch.manual_seed(88)
+    layer = nn.Sequential(nn.Linear(32, 32), nn.SiLU(), nn.Linear(32, 32))
+    x1 = torch.randn(16, 32, dtype=torch.float32, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    with guards.ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as det:
+        y_base = guards.selective_checkpoint_call(layer, x1, hidden_dim=256, controller=ctrl)
+        y_wide = guards.selective_checkpoint_call(layer, x2, hidden_dim=1024, controller=ctrl)
+        y_base.square().mean().backward()
+        g_base = [p.grad.detach().clone() for p in layer.parameters() if p.grad is not None]
+        layer.zero_grad(set_to_none=True)
+        y_wide.square().mean().backward()
+        g_wide = [p.grad.detach().clone() for p in layer.parameters() if p.grad is not None]
+    assert det.clean
+    assert float((y_base - y_wide).abs().max().item()) < 1e-6
+    assert x1.grad is not None and x2.grad is not None
+    assert float((x1.grad - x2.grad).abs().max().item()) < 1e-6
+    for gb, gw in zip(g_base, g_wide, strict=True):
+        assert float((gb - gw).abs().max().item()) < 1e-6

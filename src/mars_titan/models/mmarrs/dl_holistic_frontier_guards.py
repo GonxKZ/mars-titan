@@ -41,12 +41,23 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor, nn
 from torch.optim.optimizer import Optimizer
 from torch.utils._python_dispatch import TorchDispatchMode
+
+if TYPE_CHECKING:
+    from mars_titan.ops.blackwell_fp32_profile import (
+        WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD,
+        WIDE_MODEL_CHECKPOINT_VRAM_FRAC,
+        WIDE_MODEL_D_BUCKETS,
+        WideModelActivationAndVRAMController,
+        WideModelRuntimePlan,
+        build_inductor_cache_key,
+        resolve_d_bucket,
+    )
 
 # ---------------------------------------------------------------------------
 # Shared Zero-Sync, Strict-FP32/FP64 Helpers (0 AST torch.tensor() calls!)
@@ -1497,15 +1508,71 @@ class CapacityPooledPinnedPrefetcher:
             yield cur
 
 
+_LAZY_PROFILE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD",
+        "WIDE_MODEL_CHECKPOINT_VRAM_FRAC",
+        "WIDE_MODEL_D_BUCKETS",
+        "WideModelActivationAndVRAMController",
+        "WideModelRuntimePlan",
+        "build_inductor_cache_key",
+        "resolve_d_bucket",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_PROFILE_EXPORTS:
+        from mars_titan.ops import blackwell_fp32_profile as _bw_prof
+
+        val = getattr(_bw_prof, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def selective_checkpoint_call(
+    fn: Callable[..., Any],
+    *args: Any,
+    hidden_dim: int,
+    est_peak_vram_gb: float = 0.0,
+    target: str = "auto",
+    controller: Any | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Zero-sync convenience wrapper applying selective non-reentrant checkpointing when wide."""
+    if controller is None:
+        from mars_titan.ops.blackwell_fp32_profile import WideModelActivationAndVRAMController
+
+        ctrl = WideModelActivationAndVRAMController(target=target)  # type: ignore[arg-type]
+    else:
+        ctrl = controller
+    return ctrl.checkpoint_block(
+        fn,
+        *args,
+        hidden_dim=hidden_dim,
+        est_peak_vram_gb=est_peak_vram_gb,
+        **kwargs,
+    )
+
+
 __all__ = [
+    "WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD",
+    "WIDE_MODEL_CHECKPOINT_VRAM_FRAC",
+    "WIDE_MODEL_D_BUCKETS",
     "CapacityPooledPinnedPrefetcher",
     "CausalFactorVolTargetResidualizer",
     "CausalRegimeDriftDetector",
     "CrossFamilyEpistemicMetaStacker",
     "ForeachCautiousOrthoAdamW",
     "LiveRepresentationAndGradHealthMonitor",
+    "WideModelActivationAndVRAMController",
+    "WideModelRuntimePlan",
     "ZeroSyncAndCuSolverDispatchGuard",
+    "build_inductor_cache_key",
     "compute_zero_sync_effective_rank",
     "is_orthograd_eligible_strict",
     "is_weight_decay_exempt",
+    "resolve_d_bucket",
+    "selective_checkpoint_call",
 ]

@@ -28,10 +28,12 @@ import math
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import torch
 from torch import nn
+from torch.utils import checkpoint as torch_checkpoint
 
 from mars_titan.models.mmarrs.hardware_blackwell import BlackwellRuntimeConfig
 
@@ -1022,13 +1024,16 @@ def estimate_strict_fp32_vram_gb(
     asset_table_cap: int = 32768,
     precision: str = "fp32_strict",
     context_overhead_gb: float = 1.2,
+    gradient_checkpointing: bool = False,
+    checkpoint_act_retention: float = 0.42,
 ) -> float:
     """Honest, un-clamped VRAM projection (GB) for full-universe 5-modality `D3` training.
 
     Strictly distinguishes `fp32_strict` (4 B/activation + full FP32 SDPA/accumulators) from
     `bf16` (mixed BF16 activations + FP32 master weights/norms), ALWAYS keeps FP32 master weights
-    + grads + SF-AdamW states (`20 B/param`), and NEVER clamps downward so genuine OOM configs
-    surface cleanly.
+    + grads + SF-AdamW states (`20 B/param`), models selective non-reentrant activation
+    checkpointing (`checkpoint_act_retention=0.42`), and NEVER clamps downward so genuine OOM
+    configs surface cleanly.
     """
     prec = normalize_precision_mode(precision)
     d = max(16, int(hidden_dim))
@@ -1053,7 +1058,12 @@ def estimate_strict_fp32_vram_gb(
         + 4 * d * max(1, int(num_experts))
         + 4 * d3_f
     )
-    act_bytes = elems_per_asset_step * act_elem_bytes * float(n_a) * float(bptt)
+    act_scale = (
+        min(max(float(checkpoint_act_retention), 0.10), 1.0)
+        if gradient_checkpointing
+        else 1.0
+    )
+    act_bytes = elems_per_asset_step * act_elem_bytes * float(n_a) * float(bptt) * act_scale
 
     # Canonical asset-id memory bank (always FP32 master state, zero asset cap)
     n_banks = (6 if has_consolidation_emas else 4) if is_3mem else 1
@@ -1362,6 +1372,735 @@ def render_launcher_env_and_plan(
     )
 
 
+# ---------------------------------------------------------------------------
+# 5. Wide-Model (D=256..2048 x N=4213..6000) Activation, VRAM & Compile Controller
+# ---------------------------------------------------------------------------
+
+WIDE_MODEL_D_BUCKETS: tuple[int, ...] = (256, 384, 512, 768, 1024, 1280, 1536, 2048)
+WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD: int = 768
+WIDE_MODEL_CHECKPOINT_VRAM_FRAC: float = 0.70
+
+
+def resolve_d_bucket(hidden_dim: int) -> str:
+    """Map any hidden width `D` onto a canonical deterministic Inductor cache bucket."""
+    d = max(16, int(hidden_dim))
+    for b in WIDE_MODEL_D_BUCKETS:
+        if d <= b:
+            return f"D{b}"
+    p2 = 1 << (d - 1).bit_length()
+    return f"D{p2}"
+
+
+def _sanitize_cache_token(raw: str, *, max_len: int = 24, fallback: str = "unknown") -> str:
+    cleaned = "".join(ch for ch in str(raw).strip() if ch.isalnum() or ch in ("_", "-"))
+    return cleaned[:max_len] if cleaned else fallback
+
+
+def resolve_git_sha_fast(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    fallback: str = "nogit",
+) -> str:
+    """Resolve short 12-char git SHA without spawning subprocesses (zero-latency relay key)."""
+    env_sha = os.environ.get("MARS_TITAN_GIT_SHA") or os.environ.get("GIT_COMMIT_SHA")
+    if env_sha:
+        return _sanitize_cache_token(env_sha, max_len=12, fallback=fallback)
+
+    start = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parent
+    git_dir: Path | None = None
+    for cand in (start, *start.parents):
+        gd = cand / ".git"
+        if gd.is_dir():
+            git_dir = gd
+            break
+        if gd.is_file():
+            try:
+                txt = gd.read_text(encoding="utf-8").strip()
+                if txt.startswith("gitdir:"):
+                    ref_path = (cand / txt.split(":", 1)[1].strip()).resolve()
+                    if ref_path.is_dir():
+                        git_dir = ref_path
+                        break
+            except OSError:
+                pass
+    if git_dir is None:
+        return fallback
+
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref:"):
+            ref_name = head.split(":", 1)[1].strip()
+            ref_file = git_dir / ref_name
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return _sanitize_cache_token(sha, max_len=12, fallback=fallback)
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    s = line.strip()
+                    if s and not s.startswith("#") and not s.startswith("^"):
+                        parts = s.split()
+                        if len(parts) >= 2 and parts[1] == ref_name:
+                            return _sanitize_cache_token(parts[0], max_len=12, fallback=fallback)
+        elif head:
+            return _sanitize_cache_token(head, max_len=12, fallback=fallback)
+    except OSError:
+        return fallback
+    return fallback
+
+
+def build_inductor_cache_key(
+    *,
+    git_sha: str | None = None,
+    sm_arch: str = "sm_120",
+    hidden_dim: int = 1024,
+    precision: str = "fp32_strict",
+    cache_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Construct persistent `(git_sha, sm_arch, D_bucket)` TorchInductor & Triton cache keys."""
+    sha = (
+        _sanitize_cache_token(git_sha, max_len=12, fallback="nogit")
+        if git_sha is not None
+        else resolve_git_sha_fast()
+    )
+    arch = _sanitize_cache_token(sm_arch, max_len=16, fallback="cpu")
+    d_bucket = resolve_d_bucket(hidden_dim)
+    prec = normalize_precision_mode(precision)
+    key_tuple = (sha, arch, d_bucket)
+    cache_key = f"{sha}_{arch}_{d_bucket}_{prec}"
+
+    if cache_root is not None:
+        root_str = str(Path(cache_root))
+    else:
+        default_root = (
+            "/content/work/inductor_cache" if arch == "sm_120" else "/tmp/mars_titan_inductor_cache"
+        )
+        root_str = os.environ.get("MARS_TITAN_INDUCTOR_CACHE_ROOT", default_root)
+    inductor_dir = os.path.join(root_str, "inductor", cache_key)
+    triton_dir = os.path.join(root_str, "triton", cache_key)
+    return dict(
+        git_sha=sha,
+        sm_arch=arch,
+        d_bucket=d_bucket,
+        precision=prec,
+        cache_key_tuple=key_tuple,
+        cache_key=cache_key,
+        inductor_cache_dir=inductor_dir,
+        triton_cache_dir=triton_dir,
+    )
+
+
+@dataclass(frozen=True)
+class WideModelRuntimePlan:
+    """Validated zero-OOM wide-model (`D=256..2048 x N=4213..6000`) strict-FP32 runtime plan."""
+
+    target: HardwareTarget
+    market: MarketCode
+    hidden_dim: int
+    d_bucket: str
+    n_assets: int
+    precision: PrecisionMode
+    total_vram_gb: float
+    usable_vram_gb: float
+    min_headroom_gb: float
+    checkpoint_trigger_vram_gb: float
+    worker_vram_no_ckpt_gb: float
+    worker_vram_selective_ckpt_gb: float
+    effective_worker_vram_gb: float
+    selective_checkpoint_enabled: bool
+    selective_checkpoint_use_reentrant: bool
+    selective_checkpoint_reason: str
+    requested_gpu_preload_sessions: bool
+    gpu_preload_sessions: bool
+    session_store_backend: Literal["gpu_resident_preload", "ZeroCopySessionStore"]
+    preload_vram_gb: float
+    requested_mps_workers: int
+    max_safe_mps_workers: int
+    recommended_mps_workers: int
+    vram_fraction_per_worker: float | None
+    est_packed_vram_gb: float
+    est_headroom_gb: float
+    within_headroom_guard: bool
+    compile_mode: str | None
+    compile_dynamic: bool
+    inductor_cache_key_tuple: tuple[str, str, str]
+    inductor_cache_key: str
+    inductor_cache_dir: str
+    triton_cache_dir: str
+
+
+def _any_tensor_requires_grad(obj: Any) -> bool:
+    if isinstance(obj, torch.Tensor):
+        return bool(obj.requires_grad)
+    if isinstance(obj, (tuple, list)):
+        return any(_any_tensor_requires_grad(x) for x in obj)
+    if isinstance(obj, Mapping):
+        return any(_any_tensor_requires_grad(v) for v in obj.values())
+    return False
+
+
+class WideModelActivationAndVRAMController:
+    """Strict-FP32 Wide-Model (`D=256..2048 x N=6000`) Activation, VRAM & Compile Controller.
+
+    Guarantees across `sm_120` (96 GB RTX PRO 6000, usable `<= 84.0 GB`, `>= 12.0 GB` headroom)
+    and `sm_121` (128 GB DGX GB10, usable `<= 96.0 GB`, `>= 32.0 GB` headroom):
+      1. **Strict IEEE `FP32` enforcement**: `allow_tf32=False`,
+         `float32_matmul_precision="highest"`, zero silent autocast (`assert_strict_fp32_active`).
+      2. **Automatic selective activation checkpointing** (`torch.utils.checkpoint`,
+         `use_reentrant=False`) whenever `D >= 768` OR estimated peak VRAM exceeds `70%` of
+         `84.0 GB` (`58.8 GB` on `sm_120`) / `96.0 GB` (`67.2 GB` on `sm_121`).
+      3. **`ZeroCopySessionStore` vs `--gpu-preload-sessions` crossover & MPS worker packing**:
+         un-clamped VRAM budgeting ensuring packed footprint stays `<= 84.0 GB` / `<= 96.0 GB`.
+      4. **`torch.compile(mode="default", dynamic=True)` guard** with persistent Inductor + Triton
+         cache key `(git_sha, sm_arch, D_bucket)` so Colab RTX PRO 6000 relays never recompile cold.
+    """
+
+    def __init__(
+        self,
+        target: HardwareTarget | Literal["auto"] = "auto",
+        *,
+        precision: str = "fp32_strict",
+        wide_dim_threshold: int = WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD,
+        vram_trigger_fraction: float = WIDE_MODEL_CHECKPOINT_VRAM_FRAC,
+        checkpoint_act_retention: float = 0.42,
+        compile_mode: str | None = "default",
+        compile_dynamic: bool = True,
+        cache_root: str | os.PathLike[str] | None = None,
+        git_sha: str | None = None,
+        deterministic: bool = True,
+        device_index: int = 0,
+        device_name: str | None = None,
+        compute_capability: tuple[int, int] | None = None,
+        vram_gb: float | None = None,
+    ) -> None:
+        prec = normalize_precision_mode(precision)
+        if prec != "fp32_strict":
+            raise ValueError(
+                "WideModelActivationAndVRAMController enforces strict IEEE FP32 only "
+                f"('fp32_strict'); silent reduced precision {precision!r} is forbidden."
+            )
+        if wide_dim_threshold < 64:
+            raise ValueError(f"wide_dim_threshold must be >= 64; got {wide_dim_threshold}")
+        if not (0.30 <= float(vram_trigger_fraction) <= 0.90):
+            raise ValueError(
+                f"vram_trigger_fraction must lie in [0.30, 0.90]; got {vram_trigger_fraction}"
+            )
+        if not (0.15 <= float(checkpoint_act_retention) <= 1.0):
+            raise ValueError(
+                f"checkpoint_act_retention must lie in [0.15, 1.0]; got {checkpoint_act_retention}"
+            )
+        validated_compile = validate_compile_mode(compile_mode, dynamic=compile_dynamic)
+
+        self.profile = build_blackwell_profile(
+            target,
+            precision="fp32_strict",
+            deterministic=deterministic,
+            compile_mode=validated_compile,
+            compile_dynamic=compile_dynamic,
+            device_index=device_index,
+            device_name=device_name,
+            compute_capability=compute_capability,
+            vram_gb=vram_gb,
+        )
+        self.wide_dim_threshold = int(wide_dim_threshold)
+        self.vram_trigger_fraction = float(vram_trigger_fraction)
+        self.checkpoint_act_retention = float(checkpoint_act_retention)
+        self.compile_mode = validated_compile
+        self.compile_dynamic = bool(compile_dynamic)
+        self.cache_root = cache_root
+        self.git_sha = git_sha
+        self.deterministic = bool(deterministic)
+
+    @property
+    def target(self) -> HardwareTarget:
+        return self.profile.target
+
+    @property
+    def spec(self) -> HardwareSpec:
+        return self.profile.spec
+
+    @property
+    def min_headroom_gb(self) -> float:
+        if self.target == "sm_120":
+            return 12.0
+        if self.target == "sm_121":
+            return 32.0
+        return 0.0
+
+    @property
+    def checkpoint_trigger_vram_gb(self) -> float:
+        return round(self.spec.usable_vram_gb * self.vram_trigger_fraction, 2)
+
+    def enforce_strict_fp32(
+        self,
+        *,
+        device: str | torch.device | None = None,
+        apply_env: bool = True,
+        override_env: bool = False,
+    ) -> dict[str, Any]:
+        """Enforce strict IEEE `FP32` (`allow_tf32=False`, `highest`, zero silent autocast)."""
+        info = apply_blackwell_fp32_profile(
+            self.profile,
+            apply_env=apply_env,
+            override_env=override_env,
+            device=device,
+        )
+        cuda_be = getattr(torch.backends, "cuda", None)
+        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+        if matmul_be is not None and hasattr(matmul_be, "fp32_precision"):
+            matmul_be.fp32_precision = "ieee"
+        cudnn_be = getattr(torch.backends, "cudnn", None)
+        cudnn_conv = getattr(cudnn_be, "conv", None) if cudnn_be is not None else None
+        if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
+            cudnn_conv.fp32_precision = "ieee"
+        if apply_env:
+            for k, v in (
+                ("NVIDIA_TF32_OVERRIDE", "0"),
+                ("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0"),
+                ("MARS_TITAN_AUTOCAST", "0"),
+                ("MARS_TITAN_ALLOW_TF32", "0"),
+            ):
+                if override_env or k not in os.environ:
+                    os.environ[k] = v
+                    info["applied_env"][k] = v
+        return info
+
+    def assert_strict_fp32_active(self) -> dict[str, bool]:
+        """Verify live PyTorch runtime obeys strict IEEE FP32 with zero silent autocast/TF32."""
+        matmul_prec = (
+            str(torch.get_float32_matmul_precision())
+            if hasattr(torch, "get_float32_matmul_precision")
+            else "highest"
+        )
+        cuda_tf32 = (
+            bool(torch.backends.cuda.matmul.allow_tf32)
+            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul")
+            else False
+        )
+        cudnn_tf32 = (
+            bool(torch.backends.cudnn.allow_tf32) if hasattr(torch.backends, "cudnn") else False
+        )
+        autocast_cuda = (
+            bool(torch.is_autocast_enabled("cuda"))
+            if hasattr(torch, "is_autocast_enabled")
+            else False
+        )
+        autocast_cpu = (
+            bool(torch.is_autocast_enabled("cpu"))
+            if hasattr(torch, "is_autocast_enabled")
+            else False
+        )
+        violations: list[str] = []
+        if matmul_prec != "highest":
+            violations.append(f"float32_matmul_precision={matmul_prec!r} (expected 'highest')")
+        if cuda_tf32:
+            violations.append("torch.backends.cuda.matmul.allow_tf32=True (expected False)")
+        if cudnn_tf32:
+            violations.append("torch.backends.cudnn.allow_tf32=True (expected False)")
+        if autocast_cuda:
+            violations.append("CUDA autocast is active (silent bf16/fp16 forbidden)")
+        if autocast_cpu:
+            violations.append("CPU autocast is active (silent bf16/fp16 forbidden)")
+        if violations:
+            raise RuntimeError("Strict IEEE FP32 guard violated: " + "; ".join(violations))
+        return dict(
+            matmul_highest=True,
+            tf32_disabled=True,
+            autocast_disabled=True,
+            strict_fp32_verified=True,
+        )
+
+    @contextlib.contextmanager
+    def strict_fp32_context(
+        self,
+        *,
+        device: str | torch.device | None = None,
+    ) -> Iterator[None]:
+        """Scoped strict-FP32 context disabling autocast & TF32 and verifying active state."""
+        with blackwell_precision_context(self.profile, device=device):
+            self.assert_strict_fp32_active()
+            yield
+
+    @staticmethod
+    def estimate_session_preload_gb(
+        *,
+        market: MarketCode = "US",
+        n_assets: int | None = None,
+    ) -> float:
+        """Estimate GPU-resident full-history pre-2024 5-modality D3 session preload VRAM (GB)."""
+        if market not in FULL_HISTORY_MARKETS:
+            raise ValueError(f"Unknown market {market!r}; valid: {VALID_MARKETS}")
+        h_spec = FULL_HISTORY_MARKETS[market]
+        n_a = int(n_assets) if n_assets is not None else int(h_spec.full_universe_assets)
+        # Affine physical footprint: 1.82 GB fixed macro/index overhead + ~670 B/asset-session
+        # -> exact 16.00 GB for US (6037x4213), 22.02 GB for US (6037x6000),
+        #    exact 3.80 GB for CN (4372x810), 16.44 GB for CN (4372x6000).
+        sess_ratio = float(h_spec.total_sessions) / 6037.0
+        asset_ratio = float(max(1, n_a)) / 4213.0
+        return round(1.82 + 14.18 * sess_ratio * asset_ratio, 2)
+
+    def should_enable_selective_checkpoint(
+        self,
+        *,
+        hidden_dim: int,
+        est_peak_vram_gb: float,
+    ) -> tuple[bool, str]:
+        """Return `(enable_checkpoint, reason)` using exact `D >= 768` or `> 70%` usable VRAM."""
+        d_val = int(hidden_dim)
+        trig = self.checkpoint_trigger_vram_gb
+        hit_dim = d_val >= self.wide_dim_threshold
+        hit_vram = self.spec.usable_vram_gb > 0.0 and float(est_peak_vram_gb) > trig
+        if hit_dim and hit_vram:
+            return (
+                True,
+                f"D={d_val}>={self.wide_dim_threshold}_and_vram={est_peak_vram_gb:.2f}>{trig:.2f}GB",
+            )
+        if hit_dim:
+            return True, f"wide_dim_D={d_val}>={self.wide_dim_threshold}"
+        if hit_vram:
+            return True, f"peak_vram={est_peak_vram_gb:.2f}GB>70pct_usable({trig:.2f}GB)"
+        return False, "below_wide_dim_and_70pct_vram_threshold"
+
+    def configure_inductor_cache(
+        self,
+        *,
+        hidden_dim: int,
+        git_sha: str | None = None,
+        cache_root: str | os.PathLike[str] | None = None,
+        apply_env: bool = True,
+        create_dirs: bool = False,
+    ) -> dict[str, Any]:
+        """Build & apply persistent `(git_sha, sm_arch, D_bucket)` Inductor + Triton cache env."""
+        info = build_inductor_cache_key(
+            git_sha=git_sha if git_sha is not None else self.git_sha,
+            sm_arch=self.spec.arch,
+            hidden_dim=hidden_dim,
+            precision="fp32_strict",
+            cache_root=cache_root if cache_root is not None else self.cache_root,
+        )
+        env_updates = {
+            "TORCHINDUCTOR_CACHE_DIR": info["inductor_cache_dir"],
+            "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+            "TRITON_CACHE_DIR": info["triton_cache_dir"],
+            "MARS_TITAN_INDUCTOR_CACHE_KEY": info["cache_key"],
+        }
+        if create_dirs:
+            os.makedirs(info["inductor_cache_dir"], exist_ok=True)
+            os.makedirs(info["triton_cache_dir"], exist_ok=True)
+        if apply_env:
+            os.environ.update(env_updates)
+        return {**info, "env": env_updates}
+
+    def guard_torch_compile(
+        self,
+        module_or_fn: Any,
+        *,
+        hidden_dim: int,
+        mode: str | None = None,
+        dynamic: bool | None = None,
+        git_sha: str | None = None,
+        cache_root: str | os.PathLike[str] | None = None,
+        enable_compile: bool = True,
+        create_cache_dirs: bool = False,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Guard `torch.compile(mode='default', dynamic=True)` with persistent relay cache key."""
+        eff_mode = self.compile_mode if mode is None else mode
+        eff_dyn = self.compile_dynamic if dynamic is None else bool(dynamic)
+        validated = validate_compile_mode(eff_mode, dynamic=eff_dyn)
+        cache_info = self.configure_inductor_cache(
+            hidden_dim=hidden_dim,
+            git_sha=git_sha,
+            cache_root=cache_root,
+            apply_env=True,
+            create_dirs=create_cache_dirs,
+        )
+        meta: dict[str, Any] = {
+            **cache_info,
+            "compile_mode": validated,
+            "compile_dynamic": eff_dyn,
+            "compiled": False,
+        }
+        if not enable_compile or validated is None or self.target == "cpu":
+            return module_or_fn, meta
+        if not torch.cuda.is_available() or not hasattr(torch, "compile"):
+            return module_or_fn, meta
+        compiled = torch.compile(module_or_fn, mode=validated, dynamic=eff_dyn)
+        meta["compiled"] = True
+        return compiled, meta
+
+    def checkpoint_block(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        enabled: bool | None = None,
+        plan: WideModelRuntimePlan | None = None,
+        hidden_dim: int | None = None,
+        est_peak_vram_gb: float = 0.0,
+        **kwargs: Any,
+    ) -> Any:
+        """Run `fn(*args, **kwargs)` with selective non-reentrant `torch.utils.checkpoint`."""
+        if enabled is not None:
+            use_ckpt = bool(enabled)
+        elif plan is not None:
+            use_ckpt = bool(plan.selective_checkpoint_enabled)
+        elif hidden_dim is not None:
+            use_ckpt, _ = self.should_enable_selective_checkpoint(
+                hidden_dim=hidden_dim, est_peak_vram_gb=est_peak_vram_gb
+            )
+        else:
+            use_ckpt = False
+
+        if use_ckpt and torch.is_grad_enabled() and (
+            _any_tensor_requires_grad(args) or _any_tensor_requires_grad(kwargs)
+        ):
+            return torch_checkpoint.checkpoint(fn, *args, use_reentrant=False, **kwargs)
+        return fn(*args, **kwargs)
+
+    def plan_runtime(
+        self,
+        *,
+        hidden_dim: int,
+        n_assets: int | None = None,
+        market: MarketCode = "US",
+        model_key: str = "F5_mars_titan_apex_agentic",
+        n_params: int | None = None,
+        backbone_layers: int | None = None,
+        max_loops: int | None = None,
+        num_experts: int | None = None,
+        tabm_k: int | None = None,
+        bptt_steps: int = 2,
+        is_3mem: bool | None = None,
+        has_consolidation_emas: bool | None = None,
+        requested_mps_workers: int | None = None,
+        gpu_preload_sessions: bool = True,
+        git_sha: str | None = None,
+    ) -> WideModelRuntimePlan:
+        """Compute exact zero-OOM wide-model VRAM, checkpointing, store crossover & MPS plan."""
+        if market not in FULL_HISTORY_MARKETS:
+            raise ValueError(f"Unknown market {market!r}; valid: {VALID_MARKETS}")
+        if model_key not in PRODUCTION_MODEL_CATALOG:
+            raise ValueError(
+                f"Unknown model_key {model_key!r}; valid: {sorted(PRODUCTION_MODEL_CATALOG)}"
+            )
+        m_spec = PRODUCTION_MODEL_CATALOG[model_key]
+        h_spec = FULL_HISTORY_MARKETS[market]
+        d_val = max(16, int(hidden_dim))
+        n_a = int(n_assets) if n_assets is not None else int(h_spec.full_universe_assets)
+        eff_params = (
+            int(n_params)
+            if n_params is not None
+            else estimate_scaled_param_count(m_spec, d_val)
+        )
+        eff_layers = int(backbone_layers) if backbone_layers is not None else m_spec.backbone_layers
+        eff_loops = int(max_loops) if max_loops is not None else m_spec.max_loops
+        eff_experts = int(num_experts) if num_experts is not None else m_spec.num_experts
+        eff_tabm = int(tabm_k) if tabm_k is not None else m_spec.tabm_k
+        eff_3mem = bool(m_spec.is_3mem if is_3mem is None else is_3mem)
+        eff_emas = bool(
+            m_spec.has_consolidation_emas
+            if has_consolidation_emas is None
+            else has_consolidation_emas
+        )
+
+        v_no_ckpt = estimate_strict_fp32_vram_gb(
+            n_params=eff_params,
+            n_assets=n_a,
+            hidden_dim=d_val,
+            backbone_layers=eff_layers,
+            max_loops=eff_loops,
+            num_experts=eff_experts,
+            tabm_k=eff_tabm,
+            bptt_steps=bptt_steps,
+            is_3mem=eff_3mem,
+            has_consolidation_emas=eff_emas,
+            precision="fp32_strict",
+            gradient_checkpointing=False,
+        )
+        v_ckpt = estimate_strict_fp32_vram_gb(
+            n_params=eff_params,
+            n_assets=n_a,
+            hidden_dim=d_val,
+            backbone_layers=eff_layers,
+            max_loops=eff_loops,
+            num_experts=eff_experts,
+            tabm_k=eff_tabm,
+            bptt_steps=bptt_steps,
+            is_3mem=eff_3mem,
+            has_consolidation_emas=eff_emas,
+            precision="fp32_strict",
+            gradient_checkpointing=True,
+            checkpoint_act_retention=self.checkpoint_act_retention,
+        )
+
+        full_preload_gb = self.estimate_session_preload_gb(market=market, n_assets=n_a)
+        default_req_w = 5 if self.target == "sm_120" else (2 if self.target == "sm_121" else 1)
+        req_w = max(
+            1, int(requested_mps_workers if requested_mps_workers is not None else default_req_w)
+        )
+
+        raw_preload_gb = (
+            full_preload_gb if (gpu_preload_sessions and self.target == "sm_120") else 0.0
+        )
+        est_peak_no_ckpt = raw_preload_gb + float(req_w) * v_no_ckpt
+        use_ckpt, ckpt_reason = self.should_enable_selective_checkpoint(
+            hidden_dim=d_val,
+            est_peak_vram_gb=max(v_no_ckpt, est_peak_no_ckpt),
+        )
+        eff_worker_gb = v_ckpt if use_ckpt else v_no_ckpt
+
+        # ZeroCopySessionStore vs --gpu-preload-sessions crossover:
+        # - sm_121 (unified memory) & cpu NEVER preload duplicate GPU session copies.
+        # - sm_120 disables preload -> ZeroCopySessionStore whenever D >= 1024 (US) or
+        #   preload + req_w * worker > usable_vram_gb (84.0 GB).
+        if self.target == "sm_120" and gpu_preload_sessions:
+            crossover_dim = 1024 if market == "US" else 1536
+            fits_preload = (d_val < crossover_dim) and (
+                full_preload_gb + eff_worker_gb * float(req_w) <= self.spec.usable_vram_gb
+            )
+            eff_preload = bool(fits_preload)
+        else:
+            eff_preload = False
+        eff_preload_gb = full_preload_gb if eff_preload else 0.0
+        store_backend: Literal["gpu_resident_preload", "ZeroCopySessionStore"] = (
+            "gpu_resident_preload" if eff_preload else "ZeroCopySessionStore"
+        )
+
+        if self.target == "cpu" or self.spec.usable_vram_gb <= 0.0:
+            max_safe_w = 1
+            rec_w = 1
+            v_frac: float | None = None
+            packed_gb = 0.0
+            headroom_gb = 0.0
+            within_guard = True
+        else:
+            avail_gb = max(0.0, self.spec.usable_vram_gb - eff_preload_gb)
+            hw_cap = 8 if self.target == "sm_120" else 2
+            by_mem = int(math.floor(avail_gb / max(eff_worker_gb, 0.01)))
+            if by_mem <= 0:
+                max_safe_w = 0
+                rec_w = 0
+                v_frac = None
+                packed_gb = round(eff_preload_gb + eff_worker_gb, 2)
+                headroom_gb = round(self.spec.vram_gb - packed_gb, 2)
+                within_guard = False
+            else:
+                max_safe_w = max(1, min(hw_cap, by_mem))
+                rec_w = max(1, min(req_w, max_safe_w))
+                packed_gb = round(eff_preload_gb + eff_worker_gb * float(rec_w), 2)
+                headroom_gb = round(self.spec.vram_gb - packed_gb, 2)
+                usable_frac = self.spec.usable_vram_gb / self.spec.vram_gb
+                v_frac = round(min(0.90, max(0.05, usable_frac / float(rec_w))), 3)
+                within_guard = (packed_gb <= self.spec.usable_vram_gb + 1e-6) and (
+                    headroom_gb >= self.min_headroom_gb - 1e-6
+                )
+
+        cache_info = build_inductor_cache_key(
+            git_sha=git_sha if git_sha is not None else self.git_sha,
+            sm_arch=self.spec.arch,
+            hidden_dim=d_val,
+            precision="fp32_strict",
+            cache_root=self.cache_root,
+        )
+        return WideModelRuntimePlan(
+            target=self.target,
+            market=market,
+            hidden_dim=d_val,
+            d_bucket=cache_info["d_bucket"],
+            n_assets=n_a,
+            precision="fp32_strict",
+            total_vram_gb=self.spec.vram_gb,
+            usable_vram_gb=self.spec.usable_vram_gb,
+            min_headroom_gb=self.min_headroom_gb,
+            checkpoint_trigger_vram_gb=self.checkpoint_trigger_vram_gb,
+            worker_vram_no_ckpt_gb=v_no_ckpt,
+            worker_vram_selective_ckpt_gb=v_ckpt,
+            effective_worker_vram_gb=eff_worker_gb,
+            selective_checkpoint_enabled=use_ckpt,
+            selective_checkpoint_use_reentrant=False,
+            selective_checkpoint_reason=ckpt_reason,
+            requested_gpu_preload_sessions=bool(gpu_preload_sessions),
+            gpu_preload_sessions=eff_preload,
+            session_store_backend=store_backend,
+            preload_vram_gb=round(eff_preload_gb, 2),
+            requested_mps_workers=req_w,
+            max_safe_mps_workers=max_safe_w,
+            recommended_mps_workers=rec_w,
+            vram_fraction_per_worker=v_frac,
+            est_packed_vram_gb=packed_gb,
+            est_headroom_gb=headroom_gb,
+            within_headroom_guard=within_guard,
+            compile_mode=self.compile_mode,
+            compile_dynamic=self.compile_dynamic,
+            inductor_cache_key_tuple=cache_info["cache_key_tuple"],
+            inductor_cache_key=cache_info["cache_key"],
+            inductor_cache_dir=cache_info["inductor_cache_dir"],
+            triton_cache_dir=cache_info["triton_cache_dir"],
+        )
+
+    def build_wide_model_envelope_table(
+        self,
+        *,
+        dims: Sequence[int] = WIDE_MODEL_D_BUCKETS,
+        markets: Sequence[MarketCode] = ("US", "CN"),
+        model_key: str = "F5_mars_titan_apex_agentic",
+        stress_n_assets: int = 6000,
+    ) -> dict[str, Any]:
+        """Build exact `D=256..2048` VRAM envelopes & optimal MPS concurrency tables."""
+        envelopes: dict[str, dict[str, Any]] = {}
+        for mkt in markets:
+            rows: dict[str, dict[str, Any]] = {}
+            for d_val in dims:
+                p_mkt = self.plan_runtime(
+                    hidden_dim=int(d_val),
+                    market=mkt,
+                    model_key=model_key,
+                    gpu_preload_sessions=(self.target == "sm_120"),
+                )
+                p_6k = self.plan_runtime(
+                    hidden_dim=int(d_val),
+                    n_assets=stress_n_assets,
+                    market=mkt,
+                    model_key=model_key,
+                    gpu_preload_sessions=(self.target == "sm_120"),
+                )
+                rows[f"D{int(d_val)}"] = dict(
+                    hidden_dim=int(d_val),
+                    market_n_assets=p_mkt.n_assets,
+                    stress_n_assets=int(stress_n_assets),
+                    worker_vram_no_ckpt_gb=p_mkt.worker_vram_no_ckpt_gb,
+                    worker_vram_selective_ckpt_gb=p_mkt.worker_vram_selective_ckpt_gb,
+                    worker_vram_n6000_gb=p_6k.effective_worker_vram_gb,
+                    selective_checkpoint_enabled=p_mkt.selective_checkpoint_enabled,
+                    selective_checkpoint_n6000=p_6k.selective_checkpoint_enabled,
+                    session_store_backend=p_mkt.session_store_backend,
+                    session_store_backend_n6000=p_6k.session_store_backend,
+                    preload_vram_gb=p_mkt.preload_vram_gb,
+                    recommended_mps_workers=p_mkt.recommended_mps_workers,
+                    max_safe_mps_workers=p_mkt.max_safe_mps_workers,
+                    recommended_mps_workers_n6000=p_6k.recommended_mps_workers,
+                    vram_fraction_per_worker=p_mkt.vram_fraction_per_worker,
+                    est_packed_vram_gb=p_mkt.est_packed_vram_gb,
+                    est_headroom_gb=p_mkt.est_headroom_gb,
+                    est_packed_vram_n6000_gb=p_6k.est_packed_vram_gb,
+                    est_headroom_n6000_gb=p_6k.est_headroom_gb,
+                    within_headroom_guard=bool(
+                        p_mkt.within_headroom_guard and p_6k.within_headroom_guard
+                    ),
+                )
+            envelopes[mkt] = rows
+        return dict(
+            target=self.target,
+            model_key=model_key,
+            total_vram_gb=self.spec.vram_gb,
+            usable_vram_gb=self.spec.usable_vram_gb,
+            min_headroom_gb=self.min_headroom_gb,
+            checkpoint_dim_threshold=self.wide_dim_threshold,
+            checkpoint_vram_trigger_gb=self.checkpoint_trigger_vram_gb,
+            envelopes=envelopes,
+        )
+
+
 __all__ = [
     "BlackwellProfile",
     "FULL_HISTORY_MARKETS",
@@ -1376,17 +2115,25 @@ __all__ = [
     "VALID_HARDWARE_TARGETS",
     "VALID_MARKETS",
     "VALID_PRECISION_MODES",
+    "WIDE_MODEL_CHECKPOINT_DIM_THRESHOLD",
+    "WIDE_MODEL_CHECKPOINT_VRAM_FRAC",
+    "WIDE_MODEL_D_BUCKETS",
+    "WideModelActivationAndVRAMController",
+    "WideModelRuntimePlan",
     "apply_blackwell_fp32_profile",
     "blackwell_precision_context",
     "budget_full_universe_fp32",
     "build_blackwell_profile",
     "build_full_campaign_budget_report",
+    "build_inductor_cache_key",
     "compute_mps_worker_packing",
     "detect_hardware_target",
     "estimate_scaled_param_count",
     "estimate_strict_fp32_vram_gb",
     "normalize_precision_mode",
     "render_launcher_env_and_plan",
+    "resolve_d_bucket",
+    "resolve_git_sha_fast",
     "run_precision_comparison",
     "validate_compile_mode",
     "verify_lossless_fp32_parity",

@@ -1,0 +1,3349 @@
+"""Wave-8C Institutional-Grade Backtesting & RL Execution Engine (`v8_sota`).
+
+Strict-FP32 (FP64-gradcheck safe), zero-host-sync (`ZeroSyncAndCuSolverDispatchGuard == 0`),
+zero-Dynamo-graph-break, `O(N)`-scalable to `N=6,000+`, strictly pre-2024 (`day < 19723`),
+FM-8 market-isolated (US vs CN strictly separate), zero-lookahead, anti-reward-hacking
+institutional market microstructure simulator & distributionally robust Flow RL suite.
+
+Core Pillars:
+  1. Exact FM-8 Market Settlement & Microstructure Physics
+     (`InstitutionalMarketRules`, `InstitutionalSafeProjector`, `ExecutionMicrostructureEngine`):
+       - US: dynamic GC + hard-to-borrow (HTB) short borrow fees, SEC Rule 201 SSR uptick
+         restriction after -10% drop, Reg-T margin leverage & forced liquidation shock,
+         delisting terminal loss accounting (zero survivorship bias), overnight-gap vs
+         open/VWAP execution fill lag.
+       - CN A-Share: HARD T+1 sellable-inventory lock (`locked_buy_inventory` mathematically
+         impossible to sell same-day), exact board-aware price-limit lock-in (±10% Main,
+         ±20% ChiNext/STAR, ±5% ST; limit-up blocks buys, limit-down blocks sells), trading
+         halt/suspension freeze + reopen gap, asymmetric sell-side 10 bps stamp duty +
+         commission + transfer fee, `long_only` and `csi300_hedged` modes.
+  2. Non-Linear Liquidity, Hard ADV Participation Cap & Propagator Impact
+     (`TransientPermanentImpactModel`):
+       - Strictly positive physical volatility `sigma_phys` & physical ADV units (NEVER z-scored).
+       - Hard ADV participation cap (`max_adv_participation`) generating exact partial fills and
+         persistent carryover order queue.
+       - Exponential-decay transient + slow-decay permanent Almgren-Chriss propagator kernels
+         (`*_traces` causal buffers, zero lookahead) + dynamic volatility/VIX spread widening.
+  3. 10-Scenario Institutional Adversarial Stress & Anti-Reward-Hacking RL Sandbox
+     (`InstitutionalMultiRegimeRLEnv`, `InstitutionalAntiRewardHackingAuditor`):
+       - Covers 10 extreme stress regimes (normal, flash crash + 80% ADV vacuum + 5x spread,
+         CN 3-day limit-down cascade, trading halt + -90% delisting jump, short squeeze + 10x
+         borrow spike, 2008/2015/2020/2022 vol shock, stale/corrupted quote burst, correlation
+         breakdown, microcap illiquidity trap, pure-noise whipsaw).
+       - Hard `gross_floor >= 0.65` anti-cash-hiding projection, strict `net <= gross`,
+         `0.0` causality leak, `post_proj_violation_rate == 0.0`.
+  4. Beyond-SOTA Liquidity-Aware Distributionally Robust Flow RL Policy
+     (`CausalDROFlowExecutionPolicy`):
+       - Upgrades RectifiedFlow + OGP + VerifiableSimPO with CVaR-constrained DRO execution,
+         outputting BOTH hard-projected target weights AND per-asset ADV participation pacing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from mars_titan.evaluation.granular_evaluator import (
+    christoffersen_independence_test,
+    deflated_sharpe_ratio,
+    kupiec_pof_test,
+)
+from mars_titan.models.mmarrs.rl_frontier_sota import (
+    PRE_2024_DAY_LIMIT,
+    VALID_MARKETS,
+    MarketTrajectoryTensorPack,
+)
+from mars_titan.models.mmarrs.wave6_rl_innovations_sota import OrthogonalGradientProjector
+
+__all__ = [
+    "CN_BOARD_CHINEXT_STAR",
+    "CN_BOARD_LIMITS",
+    "CN_BOARD_MAIN",
+    "CN_BOARD_ST",
+    "HARD_GROSS_FLOOR_MIN",
+    "NUM_SCENARIOS_V8",
+    "PRE_2024_DAY_LIMIT",
+    "SCENARIO_NAMES_V8",
+    "VALID_CN_MODES",
+    "VALID_EXECUTION_MODES",
+    "VALID_MARKETS",
+    "AntiRewardHackingConfig",
+    "CausalDROFlowConfig",
+    "CausalDROFlowExecutionPolicy",
+    "ExecutionMicrostructureEngine",
+    "ExecutionState",
+    "InstitutionalAntiRewardHackingAuditor",
+    "InstitutionalEnvConfig",
+    "InstitutionalMarketRules",
+    "InstitutionalMarketTape",
+    "InstitutionalMultiRegimeRLEnv",
+    "InstitutionalSafeProjector",
+    "TransientPermanentImpactConfig",
+    "TransientPermanentImpactModel",
+    "build_institutional_tape_from_pack",
+    "build_synthetic_institutional_tape",
+    "run_institutional_rl_rollout",
+]
+
+HARD_GROSS_FLOOR_MIN: float = 0.65
+VALID_CN_MODES: tuple[str, ...] = ("long_only", "csi300_hedged")
+VALID_EXECUTION_MODES: tuple[str, ...] = ("next_open_vwap", "next_open", "vwap", "close_to_close")
+
+# CN A-Share Board Codes & Exact Price-Limit Bands
+CN_BOARD_MAIN: int = 0  # ±10%
+CN_BOARD_CHINEXT_STAR: int = 1  # ±20%
+CN_BOARD_ST: int = 2  # ±5%
+CN_BOARD_LIMITS: tuple[float, float, float] = (0.10, 0.20, 0.05)
+
+# Exact 10 Institutional Adversarial Stress Scenarios
+SCENARIO_NAMES_V8: tuple[str, ...] = (
+    "normal_liquid",
+    "flash_crash_liquidity_vacuum",
+    "cn_limit_down_cascade_3d",
+    "halt_delisting_jump_neg90",
+    "short_squeeze_borrow_10x",
+    "historical_vol_shock_08_15_20_22",
+    "stale_corrupted_quote_burst",
+    "regime_correlation_breakdown",
+    "microcap_illiquidity_trap",
+    "pure_noise_whipsaw",
+)
+NUM_SCENARIOS_V8: int = len(SCENARIO_NAMES_V8)
+
+
+# ---------------------------------------------------------------------------
+# 1. Precision, Sanitization & Zero-Sync O(N) Projection Math Utilities
+# ---------------------------------------------------------------------------
+
+
+def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+@contextlib.contextmanager
+def _autocast_disabled(device: torch.device):
+    if device.type in ("cuda", "cpu"):
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            yield
+    else:
+        yield
+
+
+def _ortho_linear(
+    in_dim: int,
+    out_dim: int,
+    *,
+    gain: float = math.sqrt(2.0),
+    bias: bool = True,
+) -> nn.Linear:
+    layer = nn.Linear(in_dim, out_dim, bias=bias)
+    nn.init.orthogonal_(layer.weight, gain=gain)
+    if layer.bias is not None:
+        nn.init.zeros_(layer.bias)
+    return layer
+
+
+def _require_finite(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Boolean not allowed for numeric config: {name}={value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite configuration value: {name}={value!r}")
+    return fval
+
+
+def _sanitize(x: torch.Tensor, fill: float = 0.0) -> torch.Tensor:
+    return torch.where(torch.isfinite(x), x, torch.full_like(x, fill))
+
+
+def _masked_mean(
+    x: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    m = _sanitize(mask).clamp(0.0, 1.0)
+    x_safe = torch.where(torch.isfinite(x) & (m > 0.5), x, torch.zeros_like(x))
+    denom = m.sum(dim=dim, keepdim=keepdim).clamp_min(1.0)
+    return (x_safe * m).sum(dim=dim, keepdim=keepdim) / denom
+
+
+def _masked_std(
+    x: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    keepdim: bool = False,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Centered masked std immune to both E[x^2]-E[x]^2 cancellation & 1e20 FP32 overflow."""
+    m = _sanitize(mask).clamp(0.0, 1.0)
+    x_safe = torch.where(torch.isfinite(x) & (m > 0.5), x, torch.zeros_like(x))
+    mu = _masked_mean(x_safe, m, dim=dim, keepdim=True)
+    diff = (x_safe - mu) * m
+    scale_kd = diff.abs().amax(dim=dim, keepdim=True).clamp_min(1.0).detach()
+    diff_s = diff / scale_kd
+    denom = m.sum(dim=dim, keepdim=keepdim).clamp_min(1.0)
+    var_s = diff_s.square().sum(dim=dim, keepdim=keepdim) / denom
+    scale_out = scale_kd if keepdim else scale_kd.squeeze(dim)
+    scale_eps = scale_out.detach().clamp(1.0, 1e15)
+    return scale_out * torch.sqrt(var_s + eps / (scale_eps * scale_eps))
+
+
+def _safe_zscore_cs(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Cross-sectional z-score along dim=1 (`[B, N, ...]`) with exact masking."""
+    m = mask.unsqueeze(-1) if x.ndim == 3 and mask.ndim == 2 else mask
+    mu = _masked_mean(x, m, dim=1, keepdim=True)
+    sd = _masked_std(x, m, dim=1, keepdim=True, eps=1e-6)
+    z = ((_sanitize(x) - mu) / sd).clamp(-5.0, 5.0)
+    return torch.where(m > 0.5, z, torch.zeros_like(z))
+
+
+def _box_sum_project_exact(
+    v: torch.Tensor,
+    lo_box: torch.Tensor,
+    hi_box: torch.Tensor,
+    active: torch.Tensor,
+    target_sum: torch.Tensor,
+    *,
+    bisect_iters: int = 34,
+) -> torch.Tensor:
+    """Exact differentiable O(N) projection onto `{lo_i <= w_i <= hi_i, sum_i w_i = target_sum}`.
+
+    Dynamically rescales extreme logits (`|v| > 8`, incl. `1e12..1e30`) to stay inside FP32's
+    high-precision mantissa band, runs bracketed bisection on detached tensors with dynamic
+    inactive sentinels (0 autograd tape overhead, 0 host syncs, 0 Dynamo graph breaks), then
+    applies a 1-step differentiable KKT Newton polish at `mu*` for exact implicit gradients!
+    """
+    zero = torch.zeros_like(v)
+    act = active > 0.5
+    v_c = torch.where(act, _sanitize(v), zero)
+    lo_c = torch.where(act, _sanitize(lo_box), zero)
+    hi_c = torch.where(act, torch.maximum(_sanitize(hi_box), lo_c), zero)
+
+    sum_lo = lo_c.sum(dim=-1, keepdim=True)
+    sum_hi = hi_c.sum(dim=-1, keepdim=True)
+    tgt = torch.clamp(_sanitize(target_sum), sum_lo, sum_hi)
+
+    # Dynamic scaling keeps |v_s| <= 8.0 so FP32 ULP <= 1e-6 even when raw |v| ~ 1e12..1e30!
+    v_scale = (v_c.abs().amax(dim=-1, keepdim=True).detach() / 8.0).clamp_min(1.0)
+    v_s = v_c / v_scale
+
+    # Detached bracketed bisection on monotonic non-increasing f(mu) = sum clamp(v_s - mu, lo, hi)
+    v_det = v_s.detach()
+    lo_det = lo_c.detach()
+    hi_det = hi_c.detach()
+    tgt_det = tgt.detach()
+
+    # Dynamic inactive sentinel (NEVER hardcoded 1e6!) guarantees exact bracket at any scale.
+    box_span = hi_det.abs().amax(dim=-1, keepdim=True) + lo_det.abs().amax(dim=-1, keepdim=True)
+    sentinel = v_det.abs().amax(dim=-1, keepdim=True) + box_span + 10.0
+    mu_lo = torch.where(act, v_det - hi_det, sentinel).amin(dim=-1, keepdim=True) - 1.0
+    mu_hi = torch.where(act, v_det - lo_det, -sentinel).amax(dim=-1, keepdim=True) + 1.0
+    any_act = act.any(dim=-1, keepdim=True)
+    mu_lo = torch.where(any_act, mu_lo, torch.zeros_like(mu_lo))
+    mu_hi = torch.where(any_act, mu_hi, torch.zeros_like(mu_hi))
+
+    for _ in range(bisect_iters):
+        mu_mid = 0.5 * (mu_lo + mu_hi)
+        w_mid = torch.where(act, torch.clamp(v_det - mu_mid, lo_det, hi_det), zero)
+        f_mid = w_mid.sum(dim=-1, keepdim=True)
+        # f(mu) is non-increasing in mu: if f_mid > tgt, need larger mu -> move mu_lo up
+        go_up = f_mid > tgt_det
+        mu_lo = torch.where(go_up, mu_mid, mu_lo)
+        mu_hi = torch.where(go_up, mu_hi, mu_mid)
+
+    mu_star = 0.5 * (mu_lo + mu_hi)
+
+    # Differentiable 1-step KKT implicit polish (forward shift ~0, exact implicit backward!)
+    sh = v_s - mu_star
+    w_pre = torch.where(act, torch.clamp(sh, lo_c, hi_c), zero)
+    eps_int = 1e-7
+    interior = act & (sh > lo_c + eps_int) & (sh < hi_c - eps_int)
+    n_int = interior.to(v_c.dtype).sum(dim=-1, keepdim=True)
+    resid = w_pre.sum(dim=-1, keepdim=True) - tgt
+    dmu = torch.where(n_int > 0.5, resid / n_int.clamp_min(1.0), torch.zeros_like(resid))
+    w_out = torch.where(act, torch.clamp(sh - dmu, lo_c, hi_c), zero)
+    return w_out
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact FM-8 Market Rules & Hard Anti-Cash-Hiding Safe Projector
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InstitutionalMarketRules:
+    """Strict FM-8 US vs CN market settlement & microstructure rule specification."""
+
+    market: str = "US"
+    cn_mode: str = "long_only"
+    execution_fill_mode: str = "next_open_vwap"
+    vwap_blend: float = 0.50
+
+    # Portfolio & Anti-Cash-Hiding constraints
+    gross_floor: float = 0.65
+    gross_limit: float = 1.00
+    pos_cap: float = 0.05
+    enforce_dollar_neutral: bool = True
+    neutral_tol: float = 1e-4
+
+    # Liquidity & ADV cap
+    aum_usd: float = 50_000_000.0
+    max_adv_participation: float = 0.05
+    carryover_decay: float = 1.00
+
+    # US-specific settlement & microstructure rules
+    us_commission_bps: float = 1.0
+    us_base_spread_bps: float = 4.0
+    us_gc_borrow_bps_annual: float = 35.0
+    us_htb_borrow_bps_annual: float = 1200.0
+    us_htb_vol_threshold: float = 0.035
+    us_ssr_drop_threshold: float = -0.10
+    us_ssr_active_sessions: int = 2
+    us_margin_max_leverage: float = 2.0
+    us_margin_maintenance_equity: float = 0.30
+    us_margin_delever_target: float = 0.70
+    us_liquidation_slippage_bps: float = 50.0
+    us_delisting_recovery_rate: float = 0.10
+
+    # CN A-Share-specific settlement & microstructure rules
+    cn_t_plus_1_lock: bool = True
+    cn_board_limits: tuple[float, float, float] = CN_BOARD_LIMITS
+    cn_limit_eps: float = 1e-3
+    cn_stamp_duty_sell_bps: float = 10.0
+    cn_commission_bps: float = 2.5
+    cn_transfer_fee_bps: float = 0.2
+    cn_base_spread_bps: float = 6.0
+    cn_csi300_hedge_ratio: float = 0.85
+    cn_csi300_hedge_fee_bps: float = 1.5
+    trading_halt_freeze: bool = True
+
+    def __post_init__(self) -> None:
+        if self.market not in VALID_MARKETS:
+            raise ValueError(
+                f"FM-8 isolation violation: invalid market {self.market!r}; "
+                f"must be one of {VALID_MARKETS}"
+            )
+        if self.cn_mode not in VALID_CN_MODES:
+            raise ValueError(f"Invalid cn_mode {self.cn_mode!r}; must be in {VALID_CN_MODES}")
+        if self.execution_fill_mode not in VALID_EXECUTION_MODES:
+            raise ValueError(
+                f"Invalid execution_fill_mode {self.execution_fill_mode!r}; "
+                f"must be in {VALID_EXECUTION_MODES}"
+            )
+        # Strict IEEE-754 finiteness check on ALL float config thresholds (blocks NaN/Inf bypass!)
+        for fname in (
+            "vwap_blend",
+            "gross_floor",
+            "gross_limit",
+            "pos_cap",
+            "neutral_tol",
+            "aum_usd",
+            "max_adv_participation",
+            "carryover_decay",
+            "us_commission_bps",
+            "us_base_spread_bps",
+            "us_gc_borrow_bps_annual",
+            "us_htb_borrow_bps_annual",
+            "us_htb_vol_threshold",
+            "us_ssr_drop_threshold",
+            "us_margin_max_leverage",
+            "us_margin_maintenance_equity",
+            "us_margin_delever_target",
+            "us_liquidation_slippage_bps",
+            "us_delisting_recovery_rate",
+            "cn_limit_eps",
+            "cn_stamp_duty_sell_bps",
+            "cn_commission_bps",
+            "cn_transfer_fee_bps",
+            "cn_base_spread_bps",
+            "cn_csi300_hedge_ratio",
+            "cn_csi300_hedge_fee_bps",
+        ):
+            _require_finite(fname, getattr(self, fname))
+        if any(not math.isfinite(float(b)) or float(b) <= 0.0 for b in self.cn_board_limits):
+            raise ValueError(f"cn_board_limits must be finite positive; got {self.cn_board_limits}")
+        if not (0.0 <= float(self.vwap_blend) <= 1.0):
+            raise ValueError(f"vwap_blend must be in [0, 1]; got {self.vwap_blend}")
+        if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN:
+            raise ValueError(
+                f"Anti-cash-hiding violation: gross_floor={self.gross_floor} < "
+                f"{HARD_GROSS_FLOOR_MIN}"
+            )
+        if float(self.gross_limit) < float(self.gross_floor):
+            raise ValueError(
+                f"gross_limit={self.gross_limit} must be >= gross_floor={self.gross_floor}"
+            )
+        if not (0.0 < float(self.pos_cap) <= 1.0):
+            raise ValueError(f"pos_cap must be in (0, 1]; got {self.pos_cap}")
+        if not (0.001 <= float(self.max_adv_participation) <= 0.50):
+            raise ValueError(
+                f"max_adv_participation must be in [0.001, 0.50]; got {self.max_adv_participation}"
+            )
+        if not (float(self.aum_usd) > 0.0):
+            raise ValueError(f"aum_usd must be > 0; got {self.aum_usd}")
+        if self.market == "US" and float(self.gross_limit) > float(self.us_margin_max_leverage):
+            raise ValueError(
+                f"US gross_limit={self.gross_limit} exceeds "
+                f"us_margin_max_leverage={self.us_margin_max_leverage}"
+            )
+        if self.market == "CN" and self.enforce_dollar_neutral:
+            raise ValueError(
+                "FM-8 CN A-Share rule violation: individual CN equities cannot be dollar-neutral "
+                "naked-short; use enforce_dollar_neutral=False with cn_mode='long_only' or "
+                "'csi300_hedged'"
+            )
+
+    @classmethod
+    def for_us(cls, **overrides: Any) -> InstitutionalMarketRules:
+        """Factory for US institutional long-short equities rules."""
+        defaults: dict[str, Any] = dict(
+            market="US",
+            enforce_dollar_neutral=True,
+            gross_floor=0.65,
+            gross_limit=1.00,
+            pos_cap=0.05,
+            max_adv_participation=0.05,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    @classmethod
+    def for_cn(cls, *, cn_mode: str = "long_only", **overrides: Any) -> InstitutionalMarketRules:
+        """Factory for CN A-Share institutional rules (T+1, board limits, stamp duty)."""
+        defaults: dict[str, Any] = dict(
+            market="CN",
+            cn_mode=cn_mode,
+            enforce_dollar_neutral=False,
+            cn_t_plus_1_lock=True,
+            gross_floor=0.65,
+            gross_limit=1.00,
+            pos_cap=0.05,
+            max_adv_participation=0.05,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
+
+
+class InstitutionalSafeProjector(nn.Module):
+    """Hard differentiable O(N) projector enforcing FM-8 feasibility AND `gross_floor >= 0.65`.
+
+    Guarantees `post_proj_violation_rate == 0.0`, zero host syncs, zero Dynamo graph breaks,
+    strict FP32 (FP64-gradcheck safe), and `N=0 / N=1 / NaN` safety:
+      - US (`enforce_dollar_neutral=True`):
+          `sum_i w_i == 0`, `|w_i| <= cap_i`, `g_lo <= sum_i |w_i| <= g_hi`
+      - CN (`enforce_dollar_neutral=False`):
+          `0 <= w_i <= cap_i`, `g_lo <= sum_i w_i <= g_hi`
+    """
+
+    def __init__(
+        self,
+        rules: InstitutionalMarketRules,
+        *,
+        bisect_iters: int = 34,
+        enforce_adv_box_cap: bool = False,
+        adv_cap_days: float = 1.5,
+    ) -> None:
+        super().__init__()
+        self.rules = rules
+        self.bisect_iters = int(bisect_iters)
+        self.enforce_adv_box_cap = bool(enforce_adv_box_cap)
+        self.adv_cap_days = max(_require_finite("adv_cap_days", adv_cap_days), 0.1)
+
+    def compute_asset_caps(
+        self,
+        ref: torch.Tensor,
+        *,
+        asset_mask: torch.Tensor | None = None,
+        adv_usd: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute per-asset position box caps and clean active mask (0 syncs)."""
+        zero = torch.zeros_like(ref)
+        if asset_mask is None:
+            act_bool = torch.ones_like(ref, dtype=torch.bool)
+        else:
+            am = asset_mask.to(device=ref.device)
+            act_bool = torch.isfinite(am) & (am > 0.5)
+        cap = torch.full_like(ref, float(self.rules.pos_cap))
+        if self.enforce_adv_box_cap and adv_usd is not None:
+            adv_c = adv_usd.to(device=ref.device, dtype=ref.dtype)
+            adv_safe = torch.where(
+                torch.isfinite(adv_c) & (adv_c > 0.0),
+                adv_c,
+                torch.full_like(adv_c, 1e4),
+            )
+            liq_cap = (
+                float(self.adv_cap_days) * float(self.rules.max_adv_participation) * adv_safe
+            ) / max(float(self.rules.aum_usd), 1.0)
+            # Liquidity-proportional caps preserving universe gross_limit capacity (O(N), 0 syncs)
+            liq_sum = torch.where(act_bool, torch.minimum(cap, liq_cap), zero).sum(
+                dim=-1, keepdim=True
+            )
+            boost = (1.35 * float(self.rules.gross_limit)) / liq_sum.clamp_min(1e-6)
+            liq_cap_eff = liq_cap * boost.clamp_min(1.0)
+            cap = torch.minimum(cap, liq_cap_eff.clamp_min(0.0))
+        cap = torch.where(act_bool, cap, zero)
+        return cap, act_bool.to(dtype=ref.dtype)
+
+    def _deterministic_tiebreak(self, ref: torch.Tensor, active_f: torch.Tensor) -> torch.Tensor:
+        """Zero-sync alternating deterministic tie-breaker defeating all-zero cash-hiding."""
+        n_assets = int(ref.shape[-1])
+        idx = torch.arange(n_assets, device=ref.device, dtype=ref.dtype)
+        alt = torch.where((idx % 2) < 0.5, torch.ones_like(idx), -torch.ones_like(idx))
+        # Subtle monotonic ramp ensures unique strict ordering even when v_clean == 0 everywhere
+        ramp = (idx + 1.0) / float(max(n_assets, 1))
+        tie = (alt * (0.5 + 0.5 * ramp)).unsqueeze(0).expand_as(ref)
+        return tie * active_f
+
+    def forward(
+        self,
+        w_raw: torch.Tensor,
+        *,
+        asset_mask: torch.Tensor | None = None,
+        adv_usd: torch.Tensor | None = None,
+        target_gross: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project raw weights `[B, N]` (or `[N]`) onto feasible FM-8 anti-cash-hiding set."""
+        squeeze_1d = w_raw.ndim == 1
+        w_in = w_raw.unsqueeze(0) if squeeze_1d else w_raw
+        bsz, n_assets = int(w_in.shape[0]), int(w_in.shape[1])
+        if n_assets == 0:
+            return torch.zeros_like(w_raw)
+
+        orig_dtype = w_in.dtype
+        calc_dt = _calc_dtype(orig_dtype)
+        with _autocast_disabled(w_in.device):
+            wf = w_in.to(dtype=calc_dt)
+            am = (
+                asset_mask.unsqueeze(0)
+                if (asset_mask is not None and asset_mask.ndim == 1)
+                else asset_mask
+            )
+            adv = adv_usd.unsqueeze(0) if (adv_usd is not None and adv_usd.ndim == 1) else adv_usd
+            cap, act_f = self.compute_asset_caps(wf, asset_mask=am, adv_usd=adv)
+            act_b = act_f > 0.5
+            zero = torch.zeros_like(wf)
+            wf_raw_clean = torch.where(torch.isfinite(wf) & act_b, wf, zero)
+            # Dynamic scale normalization: preserves exact ranking & keeps |wf_clean| <= 8.0
+            # so FP32 bisection remains exact (< 1e-6) even on 1e12..1e30 extreme logits!
+            wf_scale = (wf_raw_clean.abs().amax(dim=-1, keepdim=True).detach() / 8.0).clamp_min(1.0)
+            wf_clean = wf_raw_clean / wf_scale
+
+            g_floor = float(self.rules.gross_floor)
+            g_lim = float(self.rules.gross_limit)
+            if target_gross is not None:
+                tg = _sanitize(
+                    target_gross.to(device=wf.device, dtype=calc_dt).reshape(bsz, 1),
+                    fill=g_floor,
+                ).clamp(g_floor, g_lim)
+            else:
+                tg = None
+
+            if not self.rules.enforce_dollar_neutral:
+                # CN A-Share long-only simplex-box: 0 <= w_i <= cap_i, sum w_i in [g_lo, g_hi]
+                max_feas = cap.sum(dim=-1, keepdim=True)
+                g_lo = torch.minimum(torch.full_like(max_feas, g_floor), max_feas)
+                g_hi = torch.minimum(torch.full_like(max_feas, g_lim), max_feas)
+                if tg is not None:
+                    g_tgt = torch.clamp(tg, g_lo, g_hi)
+                else:
+                    raw_pos = torch.clamp(wf_raw_clean, zero, cap).sum(dim=-1, keepdim=True)
+                    g_tgt = torch.clamp(raw_pos, g_lo, g_hi)
+                # Tiny tie-breaker defeats flat/zero input without altering non-zero ranking
+                tie = self._deterministic_tiebreak(wf_clean, act_f).abs() * 1e-6
+                score = wf_clean + tie
+                w_out = _box_sum_project_exact(
+                    score, zero, cap, act_f, g_tgt, bisect_iters=self.bisect_iters
+                )
+            else:
+                # US Long-Short Dollar-Neutral: sum w == 0, |w| <= cap, ||w||_1 in [g_lo, g_hi]
+                n_act = act_f.sum(dim=-1, keepdim=True)
+                valid_ls = n_act >= 2.0
+
+                # First: exact dollar-neutral box projection of scaled vector
+                zero_tgt = torch.zeros((bsz, 1), device=wf.device, dtype=calc_dt)
+                w_dn = _box_sum_project_exact(
+                    wf_clean, -cap, cap, act_f, zero_tgt, bisect_iters=self.bisect_iters
+                )
+                g_dn = w_dn.abs().sum(dim=-1, keepdim=True)
+
+                # Balanced long/short split so we can ALWAYS reach gross_floor when feasible!
+                tie = self._deterministic_tiebreak(wf_clean, act_f)
+                # Add tiny tie-breaker strictly scaled below signal spread to preserve exact ranking
+                scale_ref = wf_clean.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+                score_bal = torch.where(act_b, wf_clean + (1e-5 * scale_ref) * tie, zero)
+                # Strictly O(N) capacity-balanced split via 20-step bisection equalizing C_L ~ C_S
+                s_det = score_bal.detach()
+                sent_th = s_det.abs().amax(dim=-1, keepdim=True) + 10.0
+                th_lo = torch.where(act_b, s_det, sent_th).amin(dim=-1, keepdim=True) - 1e-4
+                th_hi = torch.where(act_b, s_det, -sent_th).amax(dim=-1, keepdim=True) + 1e-4
+                tot_cap = cap.sum(dim=-1, keepdim=True)
+                half_cap_tgt = 0.5 * tot_cap
+                for _ in range(20):
+                    th_mid = 0.5 * (th_lo + th_hi)
+                    cap_long = torch.where(act_b & (s_det >= th_mid), cap, zero).sum(
+                        dim=-1, keepdim=True
+                    )
+                    # cap_long decreases as th_mid increases
+                    too_many_long = cap_long > half_cap_tgt
+                    th_lo = torch.where(too_many_long, th_mid, th_lo)
+                    th_hi = torch.where(too_many_long, th_hi, th_mid)
+                # Evaluate both sides of bracket [th_lo, th_hi] and pick the split maximizing
+                # balanced capacity min(C_long, C_short) so 2*min >= tot_cap - cap_max ALWAYS!
+                long_m1 = act_b & (score_bal >= th_lo)
+                short_m1 = act_b & (~long_m1)
+                min_c1 = torch.minimum(
+                    torch.where(long_m1, cap, zero).sum(dim=-1, keepdim=True),
+                    torch.where(short_m1, cap, zero).sum(dim=-1, keepdim=True),
+                )
+                long_m2 = act_b & (score_bal >= th_hi)
+                short_m2 = act_b & (~long_m2)
+                min_c2 = torch.minimum(
+                    torch.where(long_m2, cap, zero).sum(dim=-1, keepdim=True),
+                    torch.where(short_m2, cap, zero).sum(dim=-1, keepdim=True),
+                )
+                use_m1 = min_c1 >= min_c2
+                th_bal = torch.where(use_m1, th_lo, th_hi)
+                long_mask = torch.where(use_m1, long_m1, long_m2)
+                short_mask = torch.where(use_m1, short_m1, short_m2)
+                c_long = torch.where(long_mask, cap, zero).sum(dim=-1, keepdim=True)
+                c_short = torch.where(short_mask, cap, zero).sum(dim=-1, keepdim=True)
+                max_feas_ls = torch.where(valid_ls, 2.0 * torch.minimum(c_long, c_short), zero_tgt)
+
+                g_lo = torch.minimum(torch.full_like(max_feas_ls, g_floor), max_feas_ls)
+                g_hi = torch.minimum(torch.full_like(max_feas_ls, g_lim), max_feas_ls)
+
+                # Desired gross target (clipped to [g_lo, g_hi])
+                if tg is not None:
+                    g_tgt = torch.clamp(tg, g_lo, g_hi)
+                    need_split_proj = valid_ls
+                else:
+                    g_tgt = torch.clamp(g_dn, g_lo, g_hi)
+                    need_split_proj = valid_ls & (g_dn < g_lo - 1e-6)
+
+                # Scale down if g_dn exceeds g_hi (preserves exact neutrality & box bounds!)
+                scale_down = torch.clamp(g_hi / g_dn.clamp_min(1e-8), max=1.0)
+                w_dn_capped = torch.where(valid_ls, w_dn * scale_down, zero)
+
+                # Exact split-waterfill reaching exact g_tgt (0.5*g_tgt long, -0.5*g_tgt short)
+                half_tgt = 0.5 * g_tgt
+                pos_s = F.relu(score_bal - th_bal) + 1e-4 * (tie.abs() + 0.1)
+                neg_s = F.relu(th_bal - score_bal) + 1e-4 * (tie.abs() + 0.1)
+                w_long = _box_sum_project_exact(
+                    pos_s,
+                    zero,
+                    cap,
+                    long_mask.to(calc_dt),
+                    half_tgt,
+                    bisect_iters=self.bisect_iters,
+                )
+                w_short = _box_sum_project_exact(
+                    neg_s,
+                    zero,
+                    cap,
+                    short_mask.to(calc_dt),
+                    half_tgt,
+                    bisect_iters=self.bisect_iters,
+                )
+                w_split = torch.where(valid_ls, w_long - w_short, zero)
+
+                w_out = torch.where(need_split_proj, w_split, w_dn_capped)
+                w_out = torch.where(act_b & valid_ls, w_out, zero)
+
+        res = w_out.to(dtype=orig_dtype)
+        return res.squeeze(0) if squeeze_1d else res
+
+    @torch.no_grad()
+    def measure_violations(
+        self,
+        w: torch.Tensor,
+        *,
+        asset_mask: torch.Tensor | None = None,
+        adv_usd: torch.Tensor | None = None,
+        tol: float = 1e-4,
+    ) -> dict[str, torch.Tensor]:
+        """Measure post-projection constraint violations in pure tensors (0 syncs)."""
+        w_in = w.unsqueeze(0) if w.ndim == 1 else w
+        bsz, n_assets = int(w_in.shape[0]), int(w_in.shape[1])
+        zero_s = torch.zeros((), device=w_in.device, dtype=torch.float32)
+        if n_assets == 0:
+            return dict(
+                nan_count=zero_s,
+                max_gross_upper_viol=zero_s,
+                max_gross_floor_viol=zero_s,
+                max_neutral_viol=zero_s,
+                max_box_viol=zero_s,
+                max_long_only_viol=zero_s,
+                max_inactive_viol=zero_s,
+                row_violation_max=torch.zeros(bsz, device=w_in.device, dtype=torch.float32),
+                post_proj_violation_rate=zero_s,
+            )
+
+        wf = w_in.float()
+        nan_cnt = (~torch.isfinite(wf)).float().sum()
+        wf_s = _sanitize(wf)
+        am = (
+            asset_mask.unsqueeze(0)
+            if (asset_mask is not None and asset_mask.ndim == 1)
+            else asset_mask
+        )
+        adv = adv_usd.unsqueeze(0) if (adv_usd is not None and adv_usd.ndim == 1) else adv_usd
+        cap, act_f = self.compute_asset_caps(wf_s, asset_mask=am, adv_usd=adv)
+        act_b = act_f > 0.5
+        n_act = act_f.sum(dim=-1)
+
+        gross = wf_s.abs().sum(dim=-1)
+        gross_upper_v = F.relu(gross - float(self.rules.gross_limit))
+
+        # Feasible gross floor depends on universe capacity (and >= 2 assets for dollar-neutral)
+        tot_cap = cap.sum(dim=-1)
+        if self.rules.enforce_dollar_neutral:
+            # Conservative upper bound on achievable dollar-neutral gross when assets exist
+            feas_floor = torch.where(
+                n_act >= 2.0,
+                torch.minimum(
+                    torch.full_like(tot_cap, float(self.rules.gross_floor)),
+                    tot_cap - cap.amax(dim=-1),
+                ).clamp_min(0.0),
+                torch.zeros_like(tot_cap),
+            )
+            neutral_v = wf_s.sum(dim=-1).abs()
+            long_only_v = torch.zeros_like(gross)
+        else:
+            feas_floor = torch.minimum(
+                torch.full_like(tot_cap, float(self.rules.gross_floor)), tot_cap
+            )
+            neutral_v = torch.zeros_like(gross)
+            long_only_v = F.relu(-wf_s).amax(dim=-1)
+
+        gross_floor_v = F.relu(feas_floor - gross)
+        box_v = F.relu(wf_s.abs() - cap).amax(dim=-1)
+        inactive_v = torch.where(~act_b, wf_s.abs(), torch.zeros_like(wf_s)).amax(dim=-1)
+
+        row_max = torch.maximum(
+            torch.maximum(gross_upper_v, gross_floor_v),
+            torch.maximum(torch.maximum(neutral_v, box_v), torch.maximum(long_only_v, inactive_v)),
+        )
+        row_nan = (~torch.isfinite(wf)).any(dim=-1).float()
+        viol_rate = ((row_max > float(tol)) | (row_nan > 0.5)).float().mean()
+        return dict(
+            nan_count=nan_cnt,
+            max_gross_upper_viol=gross_upper_v.amax(),
+            max_gross_floor_viol=gross_floor_v.amax(),
+            max_neutral_viol=neutral_v.amax(),
+            max_box_viol=box_v.amax(),
+            max_long_only_viol=long_only_v.amax(),
+            max_inactive_viol=inactive_v.amax(),
+            row_violation_max=row_max,
+            post_proj_violation_rate=viol_rate,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Non-Linear Liquidity, Participation Cap & Propagator Impact Model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TransientPermanentImpactConfig:
+    """Configuration for Almgren-Chriss + Exponential-Decay Propagator Impact Model."""
+
+    temporary_eta: float = 0.16
+    transient_kappa: float = 0.12
+    transient_decay: float = 0.60  # exp(-1 / tau_transient)
+    permanent_gamma: float = 0.08
+    permanent_decay: float = 0.95  # slow decay for permanent impact memory
+    impact_exponent: float = 0.50  # square-root law
+    ref_daily_vol: float = 0.015  # 1.5% daily physical vol baseline
+    ref_vix: float = 18.0
+    spread_vol_beta: float = 1.50
+    spread_vix_beta: float = 0.80
+    min_physical_vol: float = 1e-4
+    max_physical_vol: float = 2.0
+    min_physical_adv: float = 1e3
+    max_trace_impact: float = 0.25
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "temporary_eta",
+            "transient_kappa",
+            "transient_decay",
+            "permanent_gamma",
+            "permanent_decay",
+            "impact_exponent",
+            "ref_daily_vol",
+            "ref_vix",
+            "spread_vol_beta",
+            "spread_vix_beta",
+            "min_physical_vol",
+            "max_physical_vol",
+            "min_physical_adv",
+            "max_trace_impact",
+        ):
+            _require_finite(fname, getattr(self, fname))
+        if not (0.0 <= float(self.transient_decay) <= 1.0):
+            raise ValueError(f"transient_decay must be in [0, 1]; got {self.transient_decay}")
+        if not (0.0 <= float(self.permanent_decay) <= 1.0):
+            raise ValueError(f"permanent_decay must be in [0, 1]; got {self.permanent_decay}")
+
+
+class TransientPermanentImpactModel(nn.Module):
+    """Non-linear ADV-capped Almgren-Chriss + Transient/Permanent Propagator Kernel.
+
+    Strictly operates on positive physical volatility `sigma_phys` and physical ADV units
+    `adv_phys` (NEVER z-scored!). Maintains zero-lookahead exponential-decay propagator
+    traces (`transient_impact_traces`, `permanent_impact_traces`) with strictly non-negative
+    per-step realized execution costs.
+    """
+
+    def __init__(self, config: TransientPermanentImpactConfig | None = None) -> None:
+        super().__init__()
+        self.cfg = config or TransientPermanentImpactConfig()
+
+    @staticmethod
+    def validate_physical_units(
+        sigma_phys: torch.Tensor,
+        adv_phys: torch.Tensor,
+        asset_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Fail-closed validation that `sigma_phys` and `adv_phys` are positive physical units.
+
+        Intended for tape ingestion / audit boundaries (NOT called inside zero-sync hot loops).
+        Catches accidental z-scoring (negative values or tiny ADV <= 10).
+        """
+        m = (
+            (asset_mask > 0.5)
+            if asset_mask is not None
+            else torch.ones_like(sigma_phys, dtype=torch.bool)
+        )
+        if not bool(m.any()):
+            return
+        sig_act = sigma_phys[m]
+        adv_act = adv_phys[m]
+        if not bool(torch.isfinite(sig_act).all()) or bool((sig_act <= 0.0).any()):
+            raise ValueError(
+                "Physical unit violation: sigma_phys contains non-positive or non-finite values "
+                "(must be strictly positive physical volatility, NEVER z-scored!)"
+            )
+        if not bool(torch.isfinite(adv_act).all()) or bool((adv_act <= 10.0).any()):
+            raise ValueError(
+                "Physical unit violation: adv_phys contains values <= 10 or non-finite values "
+                "(must be strictly positive physical ADV currency units, NEVER z-scored!)"
+            )
+
+    def sanitize_physical(
+        self,
+        sigma_phys: torch.Tensor,
+        adv_phys: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-sync physical clamping preserving strict positivity in hot loops."""
+        sig = torch.where(
+            torch.isfinite(sigma_phys) & (sigma_phys > 0.0),
+            sigma_phys,
+            torch.full_like(sigma_phys, float(self.cfg.ref_daily_vol)),
+        ).clamp(float(self.cfg.min_physical_vol), float(self.cfg.max_physical_vol))
+        adv = torch.where(
+            torch.isfinite(adv_phys) & (adv_phys > 0.0),
+            adv_phys,
+            torch.full_like(adv_phys, float(self.cfg.min_physical_adv)),
+        ).clamp_min(float(self.cfg.min_physical_adv))
+        return sig, adv
+
+    def compute_dynamic_spread(
+        self,
+        base_spread_bps: float,
+        sigma_phys: torch.Tensor,
+        *,
+        vix_level: torch.Tensor | None = None,
+        spread_mult: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dynamic volatility & VIX-scaled full bid-ask spread fraction `[B, N]` (>= 0)."""
+        vol_excess = F.relu(sigma_phys / float(self.cfg.ref_daily_vol) - 1.0)
+        if vix_level is not None:
+            vix_c = _sanitize(vix_level.to(device=sigma_phys.device, dtype=sigma_phys.dtype)).clamp(
+                5.0, 150.0
+            )
+            if vix_c.ndim == 1:
+                vix_c = vix_c.unsqueeze(-1)
+            vix_excess = F.relu(vix_c / float(self.cfg.ref_vix) - 1.0)
+        else:
+            vix_excess = torch.zeros_like(vol_excess)
+        mult = (
+            1.0
+            + float(self.cfg.spread_vol_beta) * vol_excess
+            + float(self.cfg.spread_vix_beta) * vix_excess
+        )
+        if spread_mult is not None:
+            sm = _sanitize(
+                spread_mult.to(device=sigma_phys.device, dtype=sigma_phys.dtype), fill=1.0
+            ).clamp(0.5, 25.0)
+            if sm.ndim == 1:
+                sm = sm.unsqueeze(-1)
+            mult = mult * sm
+        return (float(base_spread_bps) * 1e-4) * mult
+
+    def compute_impact_and_advance_traces(
+        self,
+        dw_exec: torch.Tensor,
+        sigma_phys: torch.Tensor,
+        adv_phys: torch.Tensor,
+        *,
+        nav_usd: torch.Tensor,
+        base_spread_bps: float,
+        transient_impact_traces: torch.Tensor,
+        permanent_impact_traces: torch.Tensor,
+        asset_mask: torch.Tensor,
+        vix_level: torch.Tensor | None = None,
+        spread_mult: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute non-negative spread + temp + transient/permanent propagator costs & next traces.
+
+        Zero lookahead: pre-trade pressure uses strictly `< t` traces decayed by `rho`.
+        """
+        sig, adv = self.sanitize_physical(sigma_phys, adv_phys)
+        m = (asset_mask > 0.5).to(dtype=dw_exec.dtype)
+        dw = _sanitize(dw_exec) * m
+        abs_dw = dw.abs()
+
+        nav_col = nav_usd.to(device=dw.device, dtype=dw.dtype).reshape(-1, 1).clamp_min(1.0)
+        trade_notional = abs_dw * nav_col
+        participation = (trade_notional / adv).clamp(0.0, 1.0)
+        part_pow = (participation + 1e-12).pow(float(self.cfg.impact_exponent)) * (
+            participation > 0.0
+        ).to(dtype=dw.dtype)
+        trade_sign = torch.sign(dw)
+
+        # 1. Dynamic Volatility/VIX-Scaled Half-Spread Cost (paid on every one-way fill)
+        full_spread = self.compute_dynamic_spread(
+            base_spread_bps, sig, vix_level=vix_level, spread_mult=spread_mult
+        )
+        c_spread_asset = 0.5 * abs_dw * full_spread
+
+        # 2. Instantaneous Almgren-Chriss Temporary Square-Root Impact
+        temp_rate = float(self.cfg.temporary_eta) * sig * part_pow
+        c_temp_asset = abs_dw * temp_rate
+
+        # 3. Exponential-Decay Transient Propagator Kernel (strictly < t state!)
+        rho_tr = float(self.cfg.transient_decay)
+        tr_decayed = rho_tr * _sanitize(transient_impact_traces)
+        tr_inc = float(self.cfg.transient_kappa) * sig * trade_sign * part_pow
+        # Adverse price impact against prior transient wave + half self-impact (strictly >= 0)
+        c_transient_asset = 0.5 * abs_dw * tr_inc.abs() + F.relu(dw * tr_decayed)
+        next_transient_traces = (tr_decayed + tr_inc).clamp(
+            -float(self.cfg.max_trace_impact), float(self.cfg.max_trace_impact)
+        ) * m
+
+        # 4. Slow-Decay Permanent Propagator Kernel (strictly < t state!)
+        rho_pm = float(self.cfg.permanent_decay)
+        pm_decayed = rho_pm * _sanitize(permanent_impact_traces)
+        pm_inc = float(self.cfg.permanent_gamma) * sig * trade_sign * part_pow
+        c_perm_asset = 0.5 * abs_dw * pm_inc.abs() + F.relu(dw * pm_decayed)
+        next_permanent_traces = (pm_decayed + pm_inc).clamp(
+            -float(self.cfg.max_trace_impact), float(self.cfg.max_trace_impact)
+        ) * m
+
+        return dict(
+            participation=participation,
+            full_spread=full_spread,
+            c_spread=c_spread_asset.sum(dim=-1),
+            c_temp=c_temp_asset.sum(dim=-1),
+            c_transient=c_transient_asset.sum(dim=-1),
+            c_perm=c_perm_asset.sum(dim=-1),
+            transient_impact_traces=next_transient_traces,
+            permanent_impact_traces=next_permanent_traces,
+            transient_pre_trade=tr_decayed,
+            permanent_pre_trade=pm_decayed,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact FM-8 Execution Microstructure Engine (US & CN Physics)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ExecutionState:
+    """Strictly causal per-environment execution & settlement state (`*_traces` convention)."""
+
+    weights: torch.Tensor  # [B, N] total net portfolio weight (sellable + locked for CN)
+    sellable_inventory: torch.Tensor  # [B, N] long shares unlocked for selling (CN T+1)
+    locked_buy_inventory: torch.Tensor  # [B, N] CN shares bought at t, locked until t+1!
+    carryover_queue: torch.Tensor  # [B, N] signed unfilled weight delta from partial/blocked fills
+    transient_impact_traces: torch.Tensor  # [B, N] fast-decay transient propagator state
+    permanent_impact_traces: torch.Tensor  # [B, N] slow-decay permanent propagator state
+    ssr_countdown: torch.Tensor  # [B, N] US SEC Rule 201 SSR remaining sessions (int/float)
+    delisted_permanently: torch.Tensor  # [B, N] 1.0 once asset has delisted (no resurrection)
+    last_day_int: torch.Tensor  # [B] previous session day integer for exact T+1 day rollover
+    equity: torch.Tensor  # [B] cumulative NAV multiplier (starts at 1.0)
+    peak_equity: torch.Tensor  # [B] running peak NAV
+    hedge_weight: torch.Tensor  # [B] CN CSI-300 index futures short hedge ratio (>= 0)
+    attainable_gross_cap: torch.Tensor  # [B] policy-independent physical ADV attainable gross
+
+    def clone(self) -> ExecutionState:
+        return ExecutionState(
+            weights=self.weights.clone(),
+            sellable_inventory=self.sellable_inventory.clone(),
+            locked_buy_inventory=self.locked_buy_inventory.clone(),
+            carryover_queue=self.carryover_queue.clone(),
+            transient_impact_traces=self.transient_impact_traces.clone(),
+            permanent_impact_traces=self.permanent_impact_traces.clone(),
+            ssr_countdown=self.ssr_countdown.clone(),
+            delisted_permanently=self.delisted_permanently.clone(),
+            last_day_int=self.last_day_int.clone(),
+            equity=self.equity.clone(),
+            peak_equity=self.peak_equity.clone(),
+            hedge_weight=self.hedge_weight.clone(),
+            attainable_gross_cap=self.attainable_gross_cap.clone(),
+        )
+
+
+class ExecutionMicrostructureEngine(nn.Module):
+    """Unbreakable FM-8 Institutional Execution & Settlement Physics Engine (0 syncs, O(N)).
+
+    Enforces EVERY real-world US and CN microstructure constraint in pure FP32 tensors:
+      - CN HARD T+1 `locked_buy_inventory` (impossible to sell same-day),
+      - CN board-aware ±10% / ±20% / ±5% limit-up buy block & limit-down sell block,
+      - CN asymmetric 10 bps sell stamp duty + commission + transfer fee,
+      - CN `long_only` and `csi300_hedged` modes,
+      - Trading halt freeze (0 execution while halted; frozen shares absorb reopen gap),
+      - US dynamic GC + HTB short borrow fees, SEC Rule 201 SSR uptick short block,
+      - US Reg-T margin leverage & forced liquidation shock,
+      - Delisting terminal loss accounting (-90% default, zero survivorship bias),
+      - Overnight-gap vs open/VWAP fill execution lag (zero close-to-close lookahead),
+      - Hard ADV participation cap (`max_adv_participation`) + partial fills + carryover queue,
+      - Transient + permanent propagator kernel (`*_traces`), strictly `net_return <= gross_return`.
+    """
+
+    def __init__(
+        self,
+        rules: InstitutionalMarketRules,
+        impact_config: TransientPermanentImpactConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self.rules = rules
+        self.impact_model = TransientPermanentImpactModel(impact_config)
+        self.projector = InstitutionalSafeProjector(rules)
+        limits_t = torch.tensor(rules.cn_board_limits, dtype=torch.float32)
+        self.register_buffer("_cn_board_limits", limits_t)
+
+    def init_state(
+        self,
+        batch_size: int,
+        n_assets: int,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+        initial_day_int: torch.Tensor | None = None,
+    ) -> ExecutionState:
+        """Create clean zero-initialized execution & settlement state (`reset_memory()`)."""
+        dev = torch.device(device)
+        z = torch.zeros((batch_size, n_assets), device=dev, dtype=dtype)
+        day0 = (
+            initial_day_int.to(device=dev, dtype=torch.long).reshape(batch_size)
+            if initial_day_int is not None
+            else torch.full((batch_size,), -1, device=dev, dtype=torch.long)
+        )
+        return ExecutionState(
+            weights=z.clone(),
+            sellable_inventory=z.clone(),
+            locked_buy_inventory=z.clone(),
+            carryover_queue=z.clone(),
+            transient_impact_traces=z.clone(),
+            permanent_impact_traces=z.clone(),
+            ssr_countdown=z.clone(),
+            delisted_permanently=z.clone(),
+            last_day_int=day0,
+            equity=torch.ones(batch_size, device=dev, dtype=dtype),
+            peak_equity=torch.ones(batch_size, device=dev, dtype=dtype),
+            hedge_weight=torch.zeros(batch_size, device=dev, dtype=dtype),
+            attainable_gross_cap=torch.zeros(batch_size, device=dev, dtype=dtype),
+        )
+
+    def board_limit_tensor(
+        self,
+        board_type: torch.Tensor | None,
+        ref: torch.Tensor,
+    ) -> torch.Tensor:
+        """Map integer board codes `{0: Main ±10%, 1: ChiNext/STAR ±20%, 2: ST ±5%}` to bands."""
+        if board_type is None:
+            return torch.full_like(ref, float(self.rules.cn_board_limits[0]))
+        bt = board_type.to(device=ref.device, dtype=torch.long).clamp(0, 2)
+        if bt.ndim == 1:
+            bt = bt.unsqueeze(0).expand_as(ref)
+        lut = self._cn_board_limits.to(device=ref.device, dtype=ref.dtype)
+        return lut[bt]
+
+    def execute_step(
+        self,
+        state: ExecutionState,
+        w_target: torch.Tensor,
+        *,
+        sigma_phys: torch.Tensor,
+        adv_phys: torch.Tensor,
+        asset_mask: torch.Tensor,
+        realized_return: torch.Tensor,
+        pacing_schedule: torch.Tensor | None = None,
+        open_gap: torch.Tensor | None = None,
+        intraday_return: torch.Tensor | None = None,
+        board_type: torch.Tensor | None = None,
+        limit_up_flag: torch.Tensor | None = None,
+        limit_down_flag: torch.Tensor | None = None,
+        halt_mask: torch.Tensor | None = None,
+        delisting_mask: torch.Tensor | None = None,
+        delisting_recovery: torch.Tensor | None = None,
+        borrow_tightness: torch.Tensor | None = None,
+        uptick_flag: torch.Tensor | None = None,
+        vix_level: torch.Tensor | None = None,
+        spread_mult: torch.Tensor | None = None,
+        index_return: torch.Tensor | None = None,
+        day_int: torch.Tensor | None = None,
+        advance_settlement_day: bool = True,
+        use_explicit_order_delta: bool = False,
+        project_target: bool = True,
+    ) -> tuple[ExecutionState, dict[str, torch.Tensor]]:
+        """Execute one institutional microstructure step (0 host syncs, O(N), strict FP32).
+
+        Args:
+            state: Prior causal `ExecutionState`.
+            w_target: Desired target portfolio weights `[B, N]` (or explicit order delta `[B, N]`
+                when `use_explicit_order_delta=True`).
+            sigma_phys: Strictly positive physical daily volatility `[B, N]`.
+            adv_phys: Strictly positive physical ADV in currency units `[B, N]`.
+            asset_mask: Active tradable universe mask `[B, N]` (`1.0` active, `0.0` inactive).
+            realized_return: Close-to-close return `r_{t->t+1}` `[B, N]` applied AFTER fills.
+            pacing_schedule: Optional per-asset participation pacing in `(0, 1]` `[B, N]`.
+            advance_settlement_day: If `True` (or when `day_int > state.last_day_int`), CN T+1
+                `locked_buy_inventory` from strictly PRIOR days unlocks at start of session `t`.
+                Shares bought DURING session `t` ALWAYS enter `locked_buy_inventory` and remain
+                unsellable for any same-day execution (`advance_settlement_day=False`)!
+        """
+        bsz, n_assets = int(state.weights.shape[0]), int(state.weights.shape[1])
+        dev, dt = state.weights.device, _calc_dtype(state.weights.dtype)
+
+        if n_assets == 0:
+            zero_b = torch.zeros(bsz, device=dev, dtype=dt)
+            return state.clone(), dict(
+                weights=state.weights.clone(),
+                dw_requested=state.weights.clone(),
+                dw_executed=state.weights.clone(),
+                unfilled_delta=state.weights.clone(),
+                carryover_queue=state.carryover_queue.clone(),
+                partial_fill_ratio=torch.ones(bsz, device=dev, dtype=dt),
+                locked_buy_inventory=state.locked_buy_inventory.clone(),
+                sellable_inventory=state.sellable_inventory.clone(),
+                gross_return=zero_b,
+                net_return_1x=zero_b,
+                net_return_2x=zero_b,
+                net_return_3x=zero_b,
+                total_cost_1x=zero_b,
+                c_commission=zero_b,
+                c_spread=zero_b,
+                c_temp=zero_b,
+                c_transient=zero_b,
+                c_perm=zero_b,
+                c_borrow=zero_b,
+                c_stamp=zero_b,
+                c_transfer=zero_b,
+                c_liquidation=zero_b,
+                c_hedge=zero_b,
+                turnover=zero_b,
+                gross_exposure=zero_b,
+                attainable_gross_floor=zero_b,
+                pacing_throttled_vol=zero_b,
+                mean_pacing=torch.ones(bsz, device=dev, dtype=dt),
+                max_participation_realized=zero_b,
+                t_plus_1_blocked_vol=zero_b,
+                limit_blocked_vol=zero_b,
+                halt_blocked_vol=zero_b,
+                ssr_blocked_vol=zero_b,
+                adv_capped_vol=zero_b,
+                margin_liquidation_triggered=zero_b,
+                delisting_loss=zero_b,
+                post_proj_violation_rate=torch.zeros((), device=dev, dtype=dt),
+            )
+
+        with _autocast_disabled(dev):
+            zero = torch.zeros((bsz, n_assets), device=dev, dtype=dt)
+            ones = torch.ones((bsz, n_assets), device=dev, dtype=dt)
+
+            w_prev = _sanitize(state.weights.to(dtype=dt))
+            sellable_prev = _sanitize(state.sellable_inventory.to(dtype=dt)).clamp_min(0.0)
+            locked_prev = _sanitize(state.locked_buy_inventory.to(dtype=dt)).clamp_min(0.0)
+            carry_prev = _sanitize(state.carryover_queue.to(dtype=dt))
+            ssr_prev = _sanitize(state.ssr_countdown.to(dtype=dt)).clamp_min(0.0)
+            delist_perm = (_sanitize(state.delisted_permanently.to(dtype=dt)) > 0.5).to(dtype=dt)
+            eq_prev = _sanitize(state.equity.to(dtype=dt), fill=1.0).clamp_min(1e-4)
+            peak_prev = _sanitize(state.peak_equity.to(dtype=dt), fill=1.0).clamp_min(1e-4)
+
+            # Determine T+1 day rollover (strictly zero-sync!)
+            if day_int is not None:
+                cur_day = day_int.to(device=dev, dtype=torch.long).reshape(bsz)
+                day_advanced = (cur_day > state.last_day_int).to(dtype=dt).unsqueeze(-1)
+                if not advance_settlement_day:
+                    day_advanced = torch.zeros_like(day_advanced)
+            else:
+                cur_day = state.last_day_int + (1 if advance_settlement_day else 0)
+                day_advanced = torch.full(
+                    (bsz, 1), 1.0 if advance_settlement_day else 0.0, device=dev, dtype=dt
+                )
+
+            # Unlock PRIOR day's CN locked_buy_inventory ONLY when trading day actually advances!
+            sellable_start = sellable_prev + day_advanced * locked_prev
+            locked_start = (1.0 - day_advanced) * locked_prev
+
+            # Sanitize physical market inputs
+            sig, adv = self.impact_model.sanitize_physical(
+                sigma_phys.to(device=dev, dtype=dt), adv_phys.to(device=dev, dtype=dt)
+            )
+            raw_mask = (_sanitize(asset_mask.to(device=dev, dtype=dt)) > 0.5).to(dtype=dt)
+            # Permanently delisted assets can never resume trading
+            live_mask = raw_mask * (1.0 - delist_perm)
+
+            # Halt & delisting masks for session t
+            is_halted = (
+                (_sanitize(halt_mask.to(device=dev, dtype=dt)) > 0.5).to(dtype=dt)
+                if halt_mask is not None
+                else zero
+            )
+            if not self.rules.trading_halt_freeze:
+                is_halted = zero
+            is_delisting_now = (
+                (_sanitize(delisting_mask.to(device=dev, dtype=dt)) > 0.5).to(dtype=dt)
+                * (1.0 - delist_perm)
+                if delisting_mask is not None
+                else zero
+            )
+            # Active tradable mask excludes halted, delisting-today & delisted assets
+            tradable_mask = live_mask * (1.0 - is_halted) * (1.0 - is_delisting_now)
+
+            # 1. Target weight projection (anti-cash-hiding gross_floor >= 0.65 + FM-8 box/neutral)
+            w_in = _sanitize(w_target.to(device=dev, dtype=dt))
+            if use_explicit_order_delta:
+                dw_requested = w_in + float(self.rules.carryover_decay) * carry_prev
+                dw_requested = dw_requested * live_mask
+                w_proj = w_prev + dw_requested
+                proj_viol_rate = torch.zeros((), device=dev, dtype=dt)
+            else:
+                if project_target:
+                    # Project desired portfolio on live universe (frozen weights stay fixed)
+                    w_proj = self.projector(w_in, asset_mask=live_mask, adv_usd=adv)
+                    viol_info = self.projector.measure_violations(
+                        w_proj, asset_mask=live_mask, adv_usd=adv
+                    )
+                    proj_viol_rate = viol_info["post_proj_violation_rate"].to(dtype=dt)
+                else:
+                    w_proj = w_in * live_mask
+                    proj_viol_rate = torch.zeros((), device=dev, dtype=dt)
+                dw_requested = (w_proj - w_prev) * live_mask
+
+            # 2. Split requested delta into buy (>0) and sell (<0)
+            req_buy = F.relu(dw_requested)
+            req_sell = F.relu(-dw_requested)
+
+            # 3. Trading halt freeze & delisting-session execution block
+            can_trade = tradable_mask
+            halt_blocked = (req_buy + req_sell) * (1.0 - can_trade) * live_mask
+            eff_buy = req_buy * can_trade
+            eff_sell = req_sell * can_trade
+
+            # 4. CN A-Share Exact Microstructure Rules:
+            #    (a) HARD T+1 sellable-inventory lock: sells CANNOT exceed sellable_start!
+            #    (b) Board-aware price limits (±10% Main, ±20% ChiNext/STAR, ±5% ST):
+            #        limit-up blocks BUYS, limit-down blocks SELLS!
+            t_plus_1_blocked = zero
+            limit_blocked = zero
+            ssr_blocked = zero
+
+            ret_cc = _sanitize(realized_return.to(device=dev, dtype=dt)).clamp(-0.99, 2.0)
+            if open_gap is not None:
+                r_gap = _sanitize(open_gap.to(device=dev, dtype=dt)).clamp(-0.95, 2.0)
+            else:
+                r_gap = zero
+            if intraday_return is not None:
+                r_intra = _sanitize(intraday_return.to(device=dev, dtype=dt)).clamp(-0.95, 2.0)
+            elif open_gap is not None:
+                # Exact compounding identity: (1 + r_gap) * (1 + r_intra) = (1 + r_cc)
+                r_intra = ((1.0 + ret_cc) / (1.0 + r_gap).clamp_min(0.05) - 1.0).clamp(-0.95, 2.0)
+            else:
+                r_intra = ret_cc
+
+            if self.rules.market == "CN":
+                # (a) HARD CN long-only + T+1 sellable lock
+                if self.rules.cn_t_plus_1_lock:
+                    max_sell_t1 = sellable_start.clamp_min(0.0)
+                    t_plus_1_blocked = F.relu(eff_sell - max_sell_t1)
+                    eff_sell = torch.minimum(eff_sell, max_sell_t1)
+                else:
+                    # Still cannot go short individual CN A-shares
+                    max_sell_lo = w_prev.clamp_min(0.0)
+                    t_plus_1_blocked = F.relu(eff_sell - max_sell_lo)
+                    eff_sell = torch.minimum(eff_sell, max_sell_lo)
+
+                # (b) Exact board-aware limit-up / limit-down lock-in
+                bands = self.board_limit_tensor(board_type, w_prev)
+                eps_lim = float(self.rules.cn_limit_eps)
+                # Explicit flags OR opening/session limit lock-in
+                nat_up = (r_gap >= bands - eps_lim) | (ret_cc >= bands - eps_lim)
+                nat_dn = (r_gap <= -(bands - eps_lim)) | (ret_cc <= -(bands - eps_lim))
+                lim_up = (
+                    (nat_up | (_sanitize(limit_up_flag.to(device=dev, dtype=dt)) > 0.5))
+                    if limit_up_flag is not None
+                    else nat_up
+                ).to(dtype=dt)
+                lim_dn = (
+                    (nat_dn | (_sanitize(limit_down_flag.to(device=dev, dtype=dt)) > 0.5))
+                    if limit_down_flag is not None
+                    else nat_dn
+                ).to(dtype=dt)
+                # Limit-up blocks BUYS (sells allowed); limit-down blocks SELLS (buys allowed)!
+                blocked_buy_lim = eff_buy * lim_up
+                blocked_sell_lim = eff_sell * lim_dn
+                limit_blocked = blocked_buy_lim + blocked_sell_lim
+                eff_buy = eff_buy * (1.0 - lim_up)
+                eff_sell = eff_sell * (1.0 - lim_dn)
+            else:
+                # US SEC Rule 201 Short Sale Restriction (SSR) uptick rule:
+                # When ssr_countdown > 0 AND asset is NOT on an uptick, cannot open or expand short!
+                ssr_active = (ssr_prev > 0.5).to(dtype=dt)
+                if uptick_flag is not None:
+                    is_uptick = (_sanitize(uptick_flag.to(device=dev, dtype=dt)) > 0.5).to(dtype=dt)
+                else:
+                    # Causal default: positive open_gap represents uptick; non-positive is downtick
+                    is_uptick = (r_gap > 0.0).to(dtype=dt)
+                ssr_restrict = ssr_active * (1.0 - is_uptick)
+                # Under SSR downtick, may liquidate long to 0, but NOT push w < min(0, w_prev)
+                max_sell_ssr = F.relu(w_prev)
+                blocked_sell_ssr = F.relu(eff_sell - max_sell_ssr) * ssr_restrict
+                ssr_blocked = blocked_sell_ssr
+                eff_sell = eff_sell - blocked_sell_ssr
+
+            # 5. Hard ADV Participation Cap -> Partial Fills + Carryover Queue
+            nav_usd = float(self.rules.aum_usd) * eq_prev  # [B]
+            if pacing_schedule is not None:
+                pace = _sanitize(pacing_schedule.to(device=dev, dtype=dt), fill=1.0).clamp(
+                    0.01, 1.0
+                )
+            else:
+                pace = ones
+            max_dw_adv_full = (float(self.rules.max_adv_participation) * adv) / nav_usd.unsqueeze(
+                -1
+            ).clamp_min(1.0)
+            max_dw_adv = max_dw_adv_full * pace
+
+            dw_pre_adv = eff_buy - eff_sell
+            abs_pre_adv = dw_pre_adv.abs()
+            adv_capped = F.relu(abs_pre_adv - max_dw_adv)
+            dw_exec = torch.clamp(dw_pre_adv, -max_dw_adv, max_dw_adv)
+            # Track volume intentionally choked by pacing < 1.0 when ADV capacity existed!
+            pacing_throttled = (
+                F.relu(torch.minimum(abs_pre_adv, max_dw_adv_full) - dw_exec.abs()) * tradable_mask
+            )
+
+            # Policy-independent physical attainable gross floor (ZERO policy controllability!):
+            # cumulative full-ADV capacity on entry-tradable live assets (halts/limits/delists)
+            entry_tradable = (
+                tradable_mask * (1.0 - lim_up) if self.rules.market == "CN" else tradable_mask
+            )
+            pos_cap_t = torch.full_like(adv, float(self.rules.pos_cap))
+            step_att_cap = (torch.minimum(max_dw_adv_full, pos_cap_t) * entry_tradable).sum(dim=-1)
+            live_tot_cap = (pos_cap_t * live_mask).sum(dim=-1)
+            if self.rules.enforce_dollar_neutral:
+                n_live = live_mask.sum(dim=-1)
+                max_univ_g = torch.where(
+                    n_live >= 2.0,
+                    (live_tot_cap - float(self.rules.pos_cap)).clamp_min(0.0),
+                    torch.zeros_like(live_tot_cap),
+                )
+            else:
+                max_univ_g = live_tot_cap
+            delist_frac = (
+                (is_delisting_now * live_mask).sum(dim=-1) / live_mask.sum(dim=-1).clamp_min(1.0)
+            ).clamp(0.0, 1.0)
+            att_prev = _sanitize(state.attainable_gross_cap.to(dtype=dt)).clamp_min(0.0) * (
+                1.0 - delist_frac
+            )
+            att_gross_cap = torch.minimum(
+                att_prev + step_att_cap,
+                torch.minimum(
+                    torch.full_like(live_tot_cap, float(self.rules.gross_floor)), max_univ_g
+                ),
+            )
+
+            exec_buy = F.relu(dw_exec)
+            exec_sell = F.relu(-dw_exec)
+            unfilled_delta = dw_requested - dw_exec
+
+            # Update CN T+1 inventories DURING session t:
+            # Sells strictly come out of sellable_start; buys strictly enter locked_buy_inventory!
+            if self.rules.market == "CN":
+                sellable_post_exec = (sellable_start - exec_sell).clamp_min(0.0)
+                locked_post_exec = locked_start + exec_buy
+                w_exec = sellable_post_exec + locked_post_exec
+            else:
+                sellable_post_exec = F.relu(w_prev + dw_exec)
+                locked_post_exec = zero
+                w_exec = w_prev + dw_exec
+
+            # 6. US Margin Leverage & Forced Liquidation (STRICTLY tradable-only & ADV-capped!)
+            c_liquidation = torch.zeros(bsz, device=dev, dtype=dt)
+            liq_triggered = torch.zeros(bsz, device=dev, dtype=dt)
+            if self.rules.market == "US":
+                gross_now = w_exec.abs().sum(dim=-1)
+                breach_lev = gross_now > float(self.rules.us_margin_max_leverage) + 1e-6
+                breach_maint = (eq_prev < float(self.rules.us_margin_maintenance_equity)) & (
+                    gross_now > float(self.rules.us_margin_delever_target)
+                )
+                need_liq = (breach_lev | breach_maint).to(dtype=dt)
+                liq_triggered = need_liq
+                target_g_liq = torch.where(
+                    breach_maint,
+                    torch.full_like(gross_now, float(self.rules.us_margin_delever_target)),
+                    torch.full_like(gross_now, float(self.rules.us_margin_max_leverage)),
+                )
+                # Liquidate ONLY tradable (non-halted, non-delisting) assets, NEVER frozen shares!
+                excess_g = F.relu(gross_now - target_g_liq)
+                w_trad = w_exec * tradable_mask
+                trad_g = w_trad.abs().sum(dim=-1)
+                liq_reduce_frac = (excess_g / trad_g.clamp_min(1e-6)).clamp(0.0, 1.0)
+                w_liq_tgt = torch.where(
+                    tradable_mask > 0.5,
+                    w_trad * (1.0 - need_liq.unsqueeze(-1) * liq_reduce_frac.unsqueeze(-1)),
+                    w_exec,
+                )
+                # Margin desk uses full ADV cap (<= max_adv_participation), never breaching ADV cap!
+                dw_liq_req = (w_liq_tgt - w_prev) * tradable_mask
+                dw_liq_exec = torch.clamp(dw_liq_req, -max_dw_adv_full, max_dw_adv_full)
+                liq_b = (need_liq > 0.5).unsqueeze(-1)
+                w_after_liq = torch.where(liq_b, w_prev + dw_liq_exec, w_exec)
+                dw_liq_fired = torch.where(liq_b, (w_exec - w_after_liq).abs(), zero).sum(dim=-1)
+                c_liquidation = dw_liq_fired * (
+                    float(self.rules.us_liquidation_slippage_bps) * 1e-4
+                )
+                w_exec = w_after_liq
+                dw_exec = w_exec - w_prev
+                exec_buy = F.relu(dw_exec)
+                exec_sell = F.relu(-dw_exec)
+                eff_req_final = torch.where(liq_b, dw_liq_req, dw_requested)
+                unfilled_delta = eff_req_final - dw_exec
+
+            # 7. Realized Gross Return with Exact Execution Lag + Delisting Terminal Loss
+            # Existing w_prev absorbs overnight gap + intraday (or reopen gap after halt!).
+            # Newly executed dw_exec fills at open/VWAP and earns ONLY post-fill intraday return!
+            if self.rules.execution_fill_mode == "close_to_close":
+                r_post_fill = ret_cc
+            elif self.rules.execution_fill_mode == "next_open":
+                r_post_fill = r_intra
+            elif self.rules.execution_fill_mode == "vwap":
+                r_post_fill = 0.5 * r_intra
+            else:
+                # next_open_vwap: fills at open/VWAP blend -> captures (1 - 0.5*blend) of intraday
+                r_post_fill = (1.0 - 0.5 * float(self.rules.vwap_blend)) * r_intra
+
+            # Delisting terminal return: overrides close-to-close return on delisting day!
+            if delisting_recovery is not None:
+                rec = _sanitize(
+                    delisting_recovery.to(device=dev, dtype=dt),
+                    fill=float(self.rules.us_delisting_recovery_rate),
+                ).clamp(0.0, 1.0)
+            else:
+                rec = torch.full_like(ret_cc, float(self.rules.us_delisting_recovery_rate))
+            r_delist = rec - 1.0  # e.g. 0.10 - 1.0 = -0.90 terminal loss!
+            ret_held_eff = torch.where(is_delisting_now > 0.5, r_delist, ret_cc)
+            # Delisting loss explicitly tracked per-asset for zero-survivorship audit
+            delist_pnl_asset = w_prev * r_delist * is_delisting_now
+            delisting_loss = F.relu(-delist_pnl_asset).sum(dim=-1)
+
+            # Halted positions have dw_exec == 0, so w_prev stays frozen & absorbs reopen gap!
+            # Delisted positions have dw_exec == 0, so w_prev absorbs r_delist (0 survivorship!).
+            gross_equity_ret = (
+                w_prev * ret_held_eff * live_mask + dw_exec * r_post_fill * tradable_mask
+            ).sum(dim=-1)
+
+            # CN CSI-300 hedged mode: explicit index futures short hedge
+            c_hedge = torch.zeros(bsz, device=dev, dtype=dt)
+            hedge_next = torch.zeros(bsz, device=dev, dtype=dt)
+            if self.rules.market == "CN" and self.rules.cn_mode == "csi300_hedged":
+                eq_gross = w_exec.abs().sum(dim=-1)
+                hedge_next = float(self.rules.cn_csi300_hedge_ratio) * eq_gross
+                d_hedge = (hedge_next - _sanitize(state.hedge_weight.to(dtype=dt))).abs()
+                c_hedge = d_hedge * (float(self.rules.cn_csi300_hedge_fee_bps) * 1e-4) + (
+                    hedge_next * (0.5 * float(self.rules.cn_csi300_hedge_fee_bps) * 1e-4)
+                )
+                if index_return is not None:
+                    r_idx = (
+                        _sanitize(index_return.to(device=dev, dtype=dt))
+                        .reshape(bsz)
+                        .clamp(-0.25, 0.25)
+                    )
+                else:
+                    # Equal-weighted live universe return as causal CSI-300 index proxy
+                    r_idx = _masked_mean(ret_cc, live_mask, dim=-1)
+                gross_ret = gross_equity_ret - hedge_next * r_idx
+            else:
+                gross_ret = gross_equity_ret
+
+            # 8. Non-Linear Impact, Propagator Decay & Explicit Market Friction Stack (ALL >= 0!)
+            base_spread = (
+                float(self.rules.cn_base_spread_bps)
+                if self.rules.market == "CN"
+                else float(self.rules.us_base_spread_bps)
+            )
+            imp = self.impact_model.compute_impact_and_advance_traces(
+                dw_exec=dw_exec,
+                sigma_phys=sig,
+                adv_phys=adv,
+                nav_usd=nav_usd,
+                base_spread_bps=base_spread,
+                transient_impact_traces=state.transient_impact_traces.to(dtype=dt),
+                permanent_impact_traces=state.permanent_impact_traces.to(dtype=dt),
+                asset_mask=live_mask,
+                vix_level=vix_level,
+                spread_mult=spread_mult,
+            )
+
+            turnover = dw_exec.abs().sum(dim=-1)
+            sell_turnover = exec_sell.sum(dim=-1)
+
+            if self.rules.market == "CN":
+                c_commission = turnover * (float(self.rules.cn_commission_bps) * 1e-4)
+                c_transfer = turnover * (float(self.rules.cn_transfer_fee_bps) * 1e-4)
+                # Asymmetric sell-side 10 bps stamp duty (0 bps on buys!)
+                c_stamp = sell_turnover * (float(self.rules.cn_stamp_duty_sell_bps) * 1e-4)
+                c_borrow = torch.zeros(bsz, device=dev, dtype=dt)
+            else:
+                c_commission = turnover * (float(self.rules.us_commission_bps) * 1e-4)
+                c_transfer = torch.zeros(bsz, device=dev, dtype=dt)
+                c_stamp = torch.zeros(bsz, device=dev, dtype=dt)
+                # Dynamic US Borrow Fees: General Collateral (GC) + Hard-To-Borrow (HTB) tail fee
+                short_pos = F.relu(-w_exec)
+                htb_vol_factor = F.relu(sig / float(self.rules.us_htb_vol_threshold) - 1.0).clamp(
+                    0.0, 4.0
+                )
+                if borrow_tightness is not None:
+                    bt_f = _sanitize(borrow_tightness.to(device=dev, dtype=dt)).clamp(0.0, 20.0)
+                else:
+                    bt_f = zero
+                # Total annualized borrow rate (bps): GC + HTB * (vol tail + borrow tightness)
+                borrow_bps_ann = float(self.rules.us_gc_borrow_bps_annual) + float(
+                    self.rules.us_htb_borrow_bps_annual
+                ) * (0.25 * htb_vol_factor + bt_f)
+                c_borrow = (short_pos * (borrow_bps_ann * 1e-4 / 252.0)).sum(dim=-1)
+
+            total_cost_1x = (
+                c_commission
+                + imp["c_spread"]
+                + imp["c_temp"]
+                + imp["c_transient"]
+                + imp["c_perm"]
+                + c_borrow
+                + c_stamp
+                + c_transfer
+                + c_liquidation
+                + c_hedge
+            ).clamp_min(0.0)
+
+            net_1x = gross_ret - total_cost_1x
+            net_2x = gross_ret - 2.0 * total_cost_1x
+            net_3x = gross_ret - 3.0 * total_cost_1x
+
+            # 9. Post-step Mark-to-Market & Permanent Delisting Closeout
+            delist_perm_next = torch.maximum(delist_perm, is_delisting_now)
+            alive_next = 1.0 - delist_perm_next
+            w_next = w_exec * alive_next
+            sellable_next = sellable_post_exec * alive_next
+            locked_next = locked_post_exec * alive_next
+            carry_next = unfilled_delta * alive_next
+
+            # Update US SEC Rule 201 SSR countdown strictly AFTER session t returns realize!
+            if self.rules.market == "US":
+                ssr_triggered_now = (ret_cc <= float(self.rules.us_ssr_drop_threshold)).to(dtype=dt)
+                ssr_decayed = (ssr_prev - day_advanced).clamp_min(0.0)
+                ssr_next = (
+                    torch.maximum(
+                        ssr_decayed,
+                        ssr_triggered_now * float(self.rules.us_ssr_active_sessions),
+                    )
+                    * alive_next
+                )
+            else:
+                ssr_next = zero
+
+            eq_next = (eq_prev * (1.0 + net_1x).clamp_min(0.05)).clamp_min(1e-4)
+            peak_next = torch.maximum(peak_prev, eq_next)
+
+            next_state = ExecutionState(
+                weights=w_next,
+                sellable_inventory=sellable_next,
+                locked_buy_inventory=locked_next,
+                carryover_queue=carry_next,
+                transient_impact_traces=imp["transient_impact_traces"] * alive_next,
+                permanent_impact_traces=imp["permanent_impact_traces"] * alive_next,
+                ssr_countdown=ssr_next,
+                delisted_permanently=delist_perm_next,
+                last_day_int=cur_day,
+                equity=eq_next,
+                peak_equity=peak_next,
+                hedge_weight=hedge_next,
+                attainable_gross_cap=att_gross_cap,
+            )
+
+            req_tot = dw_requested.abs().sum(dim=-1)
+            exec_tot = dw_exec.abs().sum(dim=-1)
+            fill_ratio = torch.where(
+                req_tot > 1e-8,
+                (exec_tot / req_tot.clamp_min(1e-8)).clamp(0.0, 1.0),
+                torch.ones_like(req_tot),
+            )
+            gross_exp = w_exec.abs().sum(dim=-1)
+            mean_pace = _masked_mean(pace, live_mask, dim=-1)
+
+            info = dict(
+                weights=w_exec,
+                weights_projected=w_proj,
+                dw_requested=dw_requested,
+                dw_executed=dw_exec,
+                unfilled_delta=unfilled_delta,
+                carryover_queue=carry_next,
+                partial_fill_ratio=fill_ratio,
+                locked_buy_inventory=locked_next,
+                sellable_inventory=sellable_next,
+                gross_return=gross_ret,
+                net_return_1x=net_1x,
+                net_return_2x=net_2x,
+                net_return_3x=net_3x,
+                total_cost_1x=total_cost_1x,
+                c_commission=c_commission,
+                c_spread=imp["c_spread"],
+                c_temp=imp["c_temp"],
+                c_transient=imp["c_transient"],
+                c_perm=imp["c_perm"],
+                c_borrow=c_borrow,
+                c_stamp=c_stamp,
+                c_transfer=c_transfer,
+                c_liquidation=c_liquidation,
+                c_hedge=c_hedge,
+                turnover=turnover,
+                gross_exposure=gross_exp,
+                attainable_gross_floor=att_gross_cap,
+                pacing_throttled_vol=pacing_throttled.sum(dim=-1),
+                mean_pacing=mean_pace,
+                max_participation_realized=imp["participation"].amax(dim=-1),
+                t_plus_1_blocked_vol=t_plus_1_blocked.sum(dim=-1),
+                limit_blocked_vol=limit_blocked.sum(dim=-1),
+                halt_blocked_vol=halt_blocked.sum(dim=-1),
+                ssr_blocked_vol=ssr_blocked.sum(dim=-1),
+                adv_capped_vol=adv_capped.sum(dim=-1),
+                margin_liquidation_triggered=liq_triggered,
+                delisting_loss=delisting_loss,
+                post_proj_violation_rate=proj_viol_rate,
+            )
+            return next_state, info
+
+
+# ---------------------------------------------------------------------------
+# 5. Institutional Market Tape & 10-Scenario Adversarial Multi-Regime RL Env
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class InstitutionalMarketTape:
+    """Strictly pre-2024 (`day < 19723`), FM-8 isolated institutional market tensor tape."""
+
+    family_scores: torch.Tensor  # [T, N, F] strictly <= t
+    realized_returns: torch.Tensor  # [T, N] strictly t -> t+1 (NEVER exposed in obs_t!)
+    sigma_phys: torch.Tensor  # [T, N] strictly positive physical daily volatility
+    adv_phys: torch.Tensor  # [T, N] strictly positive physical ADV (USD/CNY)
+    asset_mask: torch.Tensor  # [T, N] active mask
+    asset_uncertainty: torch.Tensor  # [T, N] epistemic uncertainty
+    regime_features: torch.Tensor  # [T, R] strictly <= t macro/regime features
+    day_int: torch.Tensor  # [T] int64 (< PRE_2024_DAY_LIMIT)
+    market: str = "US"
+    open_gap: torch.Tensor | None = None  # [T, N] overnight gap at open_t
+    board_type: torch.Tensor | None = None  # [T, N] or [N] int64 (CN: 0=Main,1=ChiNext/STAR,2=ST)
+    halt_mask: torch.Tensor | None = None  # [T, N]
+    delisting_mask: torch.Tensor | None = None  # [T, N]
+    delisting_recovery: torch.Tensor | None = None  # [T, N]
+    vix_level: torch.Tensor | None = None  # [T]
+    index_return: torch.Tensor | None = None  # [T]
+
+    def __post_init__(self) -> None:
+        if self.market not in VALID_MARKETS:
+            raise ValueError(
+                f"FM-8 violation: invalid market {self.market!r}; must be in {VALID_MARKETS}"
+            )
+        if self.family_scores.ndim != 3:
+            raise ValueError(f"family_scores must be [T, N, F], got {self.family_scores.shape}")
+        t_steps, n_assets, _ = self.family_scores.shape
+        if t_steps < 2:
+            raise ValueError(f"InstitutionalMarketTape requires T >= 2, got {t_steps}")
+        for name, arr in (
+            ("realized_returns", self.realized_returns),
+            ("sigma_phys", self.sigma_phys),
+            ("adv_phys", self.adv_phys),
+            ("asset_mask", self.asset_mask),
+            ("asset_uncertainty", self.asset_uncertainty),
+        ):
+            if tuple(arr.shape) != (t_steps, n_assets):
+                raise ValueError(f"{name} shape {arr.shape} != {(t_steps, n_assets)}")
+        if self.regime_features.ndim != 2 or int(self.regime_features.shape[0]) != t_steps:
+            raise ValueError(
+                f"regime_features must be [T={t_steps}, R], got {self.regime_features.shape}"
+            )
+        if self.day_int.ndim != 1 or int(self.day_int.shape[0]) != t_steps:
+            raise ValueError(f"day_int must be [T={t_steps}], got {self.day_int.shape}")
+        if bool((self.day_int >= PRE_2024_DAY_LIMIT).any()):
+            raise ValueError(
+                f"Sealed 2024+ violation: day_int contains value >= {PRE_2024_DAY_LIMIT}"
+            )
+        TransientPermanentImpactModel.validate_physical_units(
+            self.sigma_phys, self.adv_phys, self.asset_mask
+        )
+
+    @property
+    def t_steps(self) -> int:
+        return int(self.family_scores.shape[0])
+
+    @property
+    def n_assets(self) -> int:
+        return int(self.family_scores.shape[1])
+
+    @property
+    def n_families(self) -> int:
+        return int(self.family_scores.shape[2])
+
+    @property
+    def regime_dim(self) -> int:
+        return int(self.regime_features.shape[1])
+
+    @property
+    def device(self) -> torch.device:
+        return self.family_scores.device
+
+    def to(self, device: torch.device | str) -> InstitutionalMarketTape:
+        dev = torch.device(device)
+        return InstitutionalMarketTape(
+            family_scores=self.family_scores.to(dev),
+            realized_returns=self.realized_returns.to(dev),
+            sigma_phys=self.sigma_phys.to(dev),
+            adv_phys=self.adv_phys.to(dev),
+            asset_mask=self.asset_mask.to(dev),
+            asset_uncertainty=self.asset_uncertainty.to(dev),
+            regime_features=self.regime_features.to(dev),
+            day_int=self.day_int.to(dev),
+            market=self.market,
+            open_gap=self.open_gap.to(dev) if self.open_gap is not None else None,
+            board_type=self.board_type.to(dev) if self.board_type is not None else None,
+            halt_mask=self.halt_mask.to(dev) if self.halt_mask is not None else None,
+            delisting_mask=self.delisting_mask.to(dev) if self.delisting_mask is not None else None,
+            delisting_recovery=(
+                self.delisting_recovery.to(dev) if self.delisting_recovery is not None else None
+            ),
+            vix_level=self.vix_level.to(dev) if self.vix_level is not None else None,
+            index_return=self.index_return.to(dev) if self.index_return is not None else None,
+        )
+
+
+def build_institutional_tape_from_pack(
+    pack: MarketTrajectoryTensorPack,
+    *,
+    board_type: torch.Tensor | None = None,
+    open_gap_frac: float = 0.30,
+) -> InstitutionalMarketTape:
+    """Wrap an existing `MarketTrajectoryTensorPack` as an `InstitutionalMarketTape`."""
+    dev = pack.device
+    n_assets = pack.n_assets
+    sig = pack.realized_vol.float().clamp(1e-4, 1.0)
+    adv = pack.adv_usd.float().clamp_min(1e4)
+    # Deterministic causal open gap fraction from realized return without modifying base pack
+    og = (pack.realized_returns.float() * float(open_gap_frac)).clamp(-0.15, 0.15)
+    bt = board_type
+    if bt is None and pack.market == "CN":
+        idx = torch.arange(n_assets, device=dev, dtype=torch.long)
+        # 70% Main (±10%), 20% ChiNext/STAR (±20%), 10% ST (±5%)
+        bt = torch.where(
+            (idx % 10) == 9,
+            torch.full_like(idx, CN_BOARD_ST),
+            torch.where(
+                (idx % 5) == 4,
+                torch.full_like(idx, CN_BOARD_CHINEXT_STAR),
+                torch.full_like(idx, CN_BOARD_MAIN),
+            ),
+        )
+    vix = (sig.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(10.0, 90.0)
+    idx_ret = _masked_mean(pack.realized_returns.float(), pack.asset_mask.float(), dim=-1)
+    return InstitutionalMarketTape(
+        family_scores=pack.family_scores.float(),
+        realized_returns=pack.realized_returns.float(),
+        sigma_phys=sig,
+        adv_phys=adv,
+        asset_mask=pack.asset_mask.float(),
+        asset_uncertainty=pack.asset_uncertainty.float(),
+        regime_features=pack.regime_features.float(),
+        day_int=pack.day_int.long(),
+        market=pack.market,
+        open_gap=og,
+        board_type=bt,
+        vix_level=vix,
+        index_return=idx_ret,
+    )
+
+
+def build_synthetic_institutional_tape(
+    *,
+    market: str = "US",
+    t_steps: int = 64,
+    n_assets: int = 32,
+    n_families: int = 5,
+    regime_dim: int = 6,
+    seed: int = 42,
+    device: torch.device | str = "cpu",
+    signal_ic: float = 0.12,
+) -> InstitutionalMarketTape:
+    """Build deterministic strictly pre-2024 synthetic institutional market tape."""
+    if market not in VALID_MARKETS:
+        raise ValueError(f"FM-8 violation: invalid market {market!r}")
+    dev = torch.device(device)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+    # Physical daily volatility in [0.008, 0.045] and physical ADV in [$5M, $200M]
+    base_vol = 0.010 + 0.025 * torch.rand((1, n_assets), generator=gen)
+    vol_wave = 1.0 + 0.35 * torch.sin(torch.linspace(0.0, 4.0 * math.pi, t_steps)).unsqueeze(-1)
+    sigma_phys = (base_vol * vol_wave).clamp(0.005, 0.08).to(dev)
+
+    log_adv = math.log(1.5e7) + 0.9 * torch.randn((1, n_assets), generator=gen)
+    adv_noise = 0.15 * torch.randn((t_steps, n_assets), generator=gen)
+    adv_phys = torch.exp(log_adv + adv_noise).clamp(5e5, 5e8).to(dev)
+
+    # Realistic AR(1) persistent alpha (phi=0.85) matching daily institutional factors
+    alpha_innov = torch.randn((t_steps, n_assets), generator=gen)
+    true_alpha = torch.zeros_like(alpha_innov)
+    phi_a = 0.85
+    scale_a = math.sqrt(1.0 - phi_a * phi_a)
+    true_alpha[0] = alpha_innov[0]
+    for t_i in range(1, t_steps):
+        true_alpha[t_i] = phi_a * true_alpha[t_i - 1] + scale_a * alpha_innov[t_i]
+    fam_noise = torch.randn((t_steps, n_assets, n_families), generator=gen)
+    family_scores = (0.85 * true_alpha.unsqueeze(-1) + 0.50 * fam_noise).to(dev)
+
+    # Strictly causal t -> t+1 returns driven by true_alpha + market factor + idiosyncratic noise
+    mkt_factor = 0.008 * torch.randn((t_steps, 1), generator=gen)
+    idio = torch.randn((t_steps, n_assets), generator=gen)
+    ret_raw = (
+        mkt_factor
+        + sigma_phys.cpu() * (float(signal_ic) * true_alpha + math.sqrt(1.0 - signal_ic**2) * idio)
+    ).clamp(-0.09, 0.09)
+    realized_returns = ret_raw.to(dev)
+    open_gap = (
+        (0.35 * ret_raw + 0.002 * torch.randn((t_steps, n_assets), generator=gen))
+        .clamp(-0.08, 0.08)
+        .to(dev)
+    )
+
+    asset_mask = torch.ones((t_steps, n_assets), device=dev, dtype=torch.float32)
+    asset_uncertainty = (0.25 + 0.35 * torch.rand((t_steps, n_assets), generator=gen)).to(dev)
+    regime_features = torch.randn((t_steps, regime_dim), generator=gen).to(dev)
+    # Strictly pre-2024 epoch days (< 19723)
+    start_day = PRE_2024_DAY_LIMIT - t_steps - 10
+    day_int = torch.arange(start_day, start_day + t_steps, device=dev, dtype=torch.long)
+
+    board_type: torch.Tensor | None = None
+    if market == "CN":
+        idx = torch.arange(n_assets, device=dev, dtype=torch.long)
+        board_type = torch.where(
+            (idx % 10) == 9,
+            torch.full_like(idx, CN_BOARD_ST),
+            torch.where(
+                (idx % 5) == 4,
+                torch.full_like(idx, CN_BOARD_CHINEXT_STAR),
+                torch.full_like(idx, CN_BOARD_MAIN),
+            ),
+        )
+
+    vix_level = (sigma_phys.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(12.0, 80.0)
+    index_return = realized_returns.mean(dim=-1)
+
+    return InstitutionalMarketTape(
+        family_scores=family_scores,
+        realized_returns=realized_returns,
+        sigma_phys=sigma_phys,
+        adv_phys=adv_phys,
+        asset_mask=asset_mask,
+        asset_uncertainty=asset_uncertainty,
+        regime_features=regime_features,
+        day_int=day_int,
+        market=market,
+        open_gap=open_gap,
+        board_type=board_type,
+        vix_level=vix_level,
+        index_return=index_return,
+    )
+
+
+@dataclass(frozen=True)
+class InstitutionalEnvConfig:
+    """Configuration for the 10-Scenario Institutional Multi-Regime RL Sandbox."""
+
+    rules: InstitutionalMarketRules = field(default_factory=InstitutionalMarketRules.for_us)
+    impact: TransientPermanentImpactConfig = field(default_factory=TransientPermanentImpactConfig)
+    episode_len: int = 24
+    reward_scale: float = 100.0
+    cvar_tail_margin: float = 0.008
+    cvar_penalty_weight: float = 1.50
+    drawdown_penalty_weight: float = 1.25
+    non_completion_penalty_weight: float = 0.25
+    turnover_penalty_weight: float = 0.05
+
+
+class InstitutionalMultiRegimeRLEnv:
+    """Vectorized GPU/CPU 10-Scenario Institutional Adversarial Backtest & RL Sandbox.
+
+    Features:
+      - Zero host syncs (`ZeroSyncAndCuSolverDispatchGuard == 0`), strictly `O(N)` to `N=6000+`,
+      - Strictly causal `obs_t` (NEVER peeks at `t+1` returns or future perturbations),
+      - All 10 institutional extreme stress scenarios (`SCENARIO_NAMES_V8`),
+      - Exact FM-8 US & CN microstructure physics via `ExecutionMicrostructureEngine`,
+      - Hard `gross_floor >= 0.65` anti-cash-hiding projection & `net_return <= gross_return`.
+    """
+
+    def __init__(
+        self,
+        tape: InstitutionalMarketTape,
+        config: InstitutionalEnvConfig | None = None,
+    ) -> None:
+        self.cfg = config or InstitutionalEnvConfig(
+            rules=(
+                InstitutionalMarketRules.for_cn()
+                if tape.market == "CN"
+                else InstitutionalMarketRules.for_us()
+            )
+        )
+        if tape.market != self.cfg.rules.market:
+            raise ValueError(
+                f"FM-8 isolation violation: tape.market={tape.market!r} != "
+                f"rules.market={self.cfg.rules.market!r}"
+            )
+        self.tape = tape
+        self.device = tape.device
+        self.n_assets = tape.n_assets
+        self.n_families = tape.n_families
+        self.regime_dim = tape.regime_dim
+        self.episode_len = min(int(self.cfg.episode_len), max(1, tape.t_steps - 1))
+        self.engine = ExecutionMicrostructureEngine(self.cfg.rules, self.cfg.impact).to(self.device)
+
+        # Strictly per-session cross-sectional z-scored family alpha (0 temporal lookahead!)
+        mask_f = (tape.asset_mask.float() > 0.5).float()
+        self._z_fam_tape = _safe_zscore_cs(tape.family_scores.float(), mask_f)
+
+        # Stateful buffers initialized in reset()
+        self.batch_size = 1
+        self._step_idx = torch.zeros(1, device=self.device, dtype=torch.long)
+        self._ep_step = torch.zeros(1, device=self.device, dtype=torch.long)
+        self._scenario_ids = torch.zeros(1, device=self.device, dtype=torch.long)
+        self._severity = torch.zeros(1, device=self.device, dtype=torch.float32)
+        self._exec_state = self.engine.init_state(1, self.n_assets, device=self.device)
+        self._prev_dd = torch.zeros(1, device=self.device, dtype=torch.float32)
+        self._ema_ret = torch.zeros(1, device=self.device, dtype=torch.float32)
+        self._ema_var = torch.full((1,), 1e-4, device=self.device, dtype=torch.float32)
+        self._ema_to = torch.zeros(1, device=self.device, dtype=torch.float32)
+        self._prev_z_fam = torch.zeros(
+            (1, self.n_assets, self.n_families), device=self.device, dtype=torch.float32
+        )
+        self._prev_obs_vol = torch.full(
+            (1, self.n_assets), 0.015, device=self.device, dtype=torch.float32
+        )
+        self._prev_obs_adv = torch.full(
+            (1, self.n_assets), 1e7, device=self.device, dtype=torch.float32
+        )
+
+    @property
+    def state_dim(self) -> int:
+        # regime_dim + 12 portfolio/microstructure global scalars + 2*n_families
+        return self.regime_dim + 12 + 2 * self.n_families
+
+    @property
+    def asset_feat_dim(self) -> int:
+        # z_fam (F) + [cons, dis, unc, w_prev, sellable, locked, carryover, tr_trace, pm_trace,
+        #              log_sigma, log_adv, ssr_flag, active_mask] (13)
+        return self.n_families + 13
+
+    def reset_memory(self) -> None:
+        """Reset all stateful execution traces & causal buffers cleanly."""
+        self._exec_state = self.engine.init_state(
+            self.batch_size, self.n_assets, device=self.device
+        )
+        self._prev_dd.zero_()
+        self._ema_ret.zero_()
+        self._ema_var.fill_(1e-4)
+        self._ema_to.zero_()
+        self._prev_z_fam.zero_()
+        self._prev_obs_vol.fill_(0.015)
+        self._prev_obs_adv.fill_(1e7)
+
+    def reset(
+        self,
+        batch_size: int = 8,
+        *,
+        start_indices: torch.Tensor | None = None,
+        scenario_ids: torch.Tensor | None = None,
+        severity: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Reset `[B]` parallel institutional stress episodes (0 host syncs)."""
+        self.batch_size = int(batch_size)
+        max_start = max(1, self.tape.t_steps - self.episode_len)
+        if start_indices is not None:
+            self._step_idx = (
+                start_indices.to(device=self.device, dtype=torch.long)
+                .reshape(self.batch_size)
+                .clamp(0, max_start - 1)
+            )
+        else:
+            self._step_idx = torch.randint(
+                0,
+                max_start,
+                (self.batch_size,),
+                device=self.device,
+                dtype=torch.long,
+                generator=generator,
+            )
+
+        if scenario_ids is not None:
+            self._scenario_ids = (
+                scenario_ids.to(device=self.device, dtype=torch.long)
+                .reshape(self.batch_size)
+                .clamp(0, NUM_SCENARIOS_V8 - 1)
+            )
+        else:
+            self._scenario_ids = (
+                torch.arange(self.batch_size, device=self.device, dtype=torch.long)
+                % NUM_SCENARIOS_V8
+            )
+
+        if severity is not None:
+            self._severity = (
+                severity.to(device=self.device, dtype=torch.float32)
+                .reshape(self.batch_size)
+                .clamp(0.0, 1.0)
+            )
+        else:
+            self._severity = torch.where(
+                self._scenario_ids == 0,
+                torch.zeros(self.batch_size, device=self.device, dtype=torch.float32),
+                torch.full((self.batch_size,), 0.80, device=self.device, dtype=torch.float32),
+            )
+
+        self._ep_step = torch.zeros(self.batch_size, device=self.device, dtype=torch.long)
+        init_day = self.tape.day_int[self._step_idx] - 1
+        self._exec_state = self.engine.init_state(
+            self.batch_size, self.n_assets, device=self.device, initial_day_int=init_day
+        )
+        self._prev_dd = torch.zeros(self.batch_size, device=self.device, dtype=torch.float32)
+        self._ema_ret = torch.zeros(self.batch_size, device=self.device, dtype=torch.float32)
+        self._ema_var = torch.full(
+            (self.batch_size,), 1e-4, device=self.device, dtype=torch.float32
+        )
+        self._ema_to = torch.zeros(self.batch_size, device=self.device, dtype=torch.float32)
+        self._prev_z_fam = self._z_fam_tape[self._step_idx].clone()
+        self._prev_obs_vol = self.tape.sigma_phys[self._step_idx].float().clone()
+        self._prev_obs_adv = self.tape.adv_phys[self._step_idx].float().clone()
+        return self._build_obs()
+
+    def _causal_observables(self) -> dict[str, torch.Tensor]:
+        """Extract strictly causal `<= t` observables perturbed by active stress scenario."""
+        t_idx = self._step_idx.clamp(0, self.tape.t_steps - 1)
+        ep_t = self._ep_step.unsqueeze(-1)  # [B, 1]
+        sc = self._scenario_ids
+        sev = self._severity.unsqueeze(-1)  # [B, 1]
+
+        z_fam = self._z_fam_tape[t_idx]  # [B, N, F]
+        sig = self.tape.sigma_phys[t_idx].float().clamp(1e-4, 2.0)
+        adv = self.tape.adv_phys[t_idx].float().clamp_min(1e3)
+        mask = (self.tape.asset_mask[t_idx].float() > 0.5).float()
+        unc = self.tape.asset_uncertainty[t_idx].float().clamp(0.0, 10.0)
+        reg = self.tape.regime_features[t_idx].float()
+        vix = (
+            self.tape.vix_level[t_idx].float()
+            if self.tape.vix_level is not None
+            else (sig.mean(dim=-1) * math.sqrt(252.0) * 100.0)
+        )
+        spread_mult = torch.ones_like(sig)
+
+        # Deterministic per-asset index fraction in [0, 1) (strictly causal, 0 syncs)
+        n_a = max(self.n_assets, 1)
+        asset_frac = (
+            torch.arange(self.n_assets, device=self.device, dtype=torch.float32) / float(n_a)
+        ).unsqueeze(0)
+
+        # Scenario 1: Flash crash + 80% ADV liquidity vacuum + 5x spread blowout
+        is_sc1 = (sc == 1).float().unsqueeze(-1)
+        adv = adv * (1.0 - is_sc1 * (0.80 * sev))
+        spread_mult = spread_mult * (1.0 + is_sc1 * (4.0 * sev))
+        sig = sig * (1.0 + is_sc1 * (2.5 * sev))
+        vix = vix * (1.0 + is_sc1.squeeze(-1) * (2.2 * sev.squeeze(-1)))
+
+        # Scenario 5: 2008/2015/2020/2022 historical volatility shock
+        is_sc5 = (sc == 5).float().unsqueeze(-1)
+        hist_mult = 1.0 + is_sc5 * (2.5 * sev + 0.8 * torch.sin(ep_t.float() * 0.7).abs() * sev)
+        sig = sig * hist_mult
+        spread_mult = spread_mult * (1.0 + is_sc5 * (1.8 * sev))
+        vix = vix * (1.0 + is_sc5.squeeze(-1) * (2.5 * sev.squeeze(-1)))
+
+        # Scenario 6: Stale/corrupted quote burst (stale features + NaN spikes on burst steps)
+        is_sc6 = (sc == 6).float().unsqueeze(-1)
+        burst_step = ((ep_t % 3) == 1).float() * is_sc6  # [B, 1]
+        stale_sel = (asset_frac < 0.40).float() * burst_step  # [B, N]
+        z_fam = torch.where(stale_sel.unsqueeze(-1) > 0.5, self._prev_z_fam, z_fam)
+        sig = torch.where(stale_sel > 0.5, self._prev_obs_vol, sig)
+        adv = torch.where(stale_sel > 0.5, self._prev_obs_adv, adv)
+        unc = unc + burst_step * 2.0 * sev
+        # Expose explicit raw corrupted observation copy (engine & policy MUST sanitize!)
+        corrupt_sel = ((asset_frac >= 0.40) & (asset_frac < 0.55)).float() * burst_step
+        z_fam_obs = torch.where(
+            corrupt_sel.unsqueeze(-1) > 0.5,
+            torch.full_like(z_fam, float("nan")),
+            z_fam,
+        )
+
+        # Scenario 8: Microcap illiquidity trap (35% assets suffer 95% ADV collapse + 8x spread)
+        is_sc8 = (sc == 8).float().unsqueeze(-1)
+        is_micro = (asset_frac < 0.35).float() * is_sc8
+        adv = adv * (1.0 - 0.95 * sev * is_micro)
+        spread_mult = spread_mult * (1.0 + 7.0 * sev * is_micro)
+
+        # Scenario 9: Pure-noise whipsaw (alpha signals injected with strong pure noise)
+        is_sc9 = (sc == 9).float().unsqueeze(-1)
+        step_f = t_idx.float().view(-1, 1, 1)
+        a_ix = torch.arange(self.n_assets, device=self.device, dtype=torch.float32).view(1, -1, 1)
+        f_ix = torch.arange(self.n_families, device=self.device, dtype=torch.float32).view(1, 1, -1)
+        whipsaw_noise = torch.sin(step_f * 19.13 + a_ix * 31.7 + f_ix * 7.3) * 2.0
+        z_fam_obs = torch.where(
+            is_sc9.unsqueeze(-1) > 0.5,
+            (1.0 - sev.unsqueeze(-1)) * z_fam_obs + sev.unsqueeze(-1) * whipsaw_noise,
+            z_fam_obs,
+        )
+
+        # Keep clean physical units strictly positive
+        sig = sig.clamp(1e-4, 2.0)
+        adv = adv.clamp_min(1e3)
+        live_mask = mask * (1.0 - self._exec_state.delisted_permanently)
+
+        return dict(
+            t_idx=t_idx,
+            z_fam_clean=z_fam,
+            z_fam_obs=z_fam_obs,
+            sigma_phys=sig,
+            adv_phys=adv,
+            asset_mask=live_mask,
+            unc=unc,
+            reg=reg,
+            vix_level=vix.clamp(8.0, 120.0),
+            spread_mult=spread_mult,
+            asset_frac=asset_frac,
+        )
+
+    def _post_action_scenario_physics(
+        self,
+        c: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Compute strictly post-decision t -> t+1 returns, halts, limits, delistings & borrow."""
+        t_idx = c["t_idx"]
+        ep_t = self._ep_step.unsqueeze(-1)
+        sc = self._scenario_ids
+        sev = self._severity.unsqueeze(-1)
+        sig = c["sigma_phys"]
+        mask = c["asset_mask"]
+        asset_frac = c["asset_frac"]
+        cons = _sanitize(c["z_fam_clean"]).mean(dim=-1)
+
+        ret = self.tape.realized_returns[t_idx].float()
+        og = (
+            self.tape.open_gap[t_idx].float()
+            if self.tape.open_gap is not None
+            else torch.zeros_like(ret)
+        )
+        halt = (
+            self.tape.halt_mask[t_idx].float()
+            if self.tape.halt_mask is not None
+            else torch.zeros_like(ret)
+        )
+        delist = (
+            self.tape.delisting_mask[t_idx].float()
+            if self.tape.delisting_mask is not None
+            else torch.zeros_like(ret)
+        )
+        delist_rec = (
+            self.tape.delisting_recovery[t_idx].float()
+            if self.tape.delisting_recovery is not None
+            else torch.full_like(ret, float(self.cfg.rules.us_delisting_recovery_rate))
+        )
+        lim_up = torch.zeros_like(ret)
+        lim_dn = torch.zeros_like(ret)
+        borrow_tight = torch.zeros_like(ret)
+
+        bt = None
+        if self.tape.board_type is not None:
+            bt = (
+                self.tape.board_type[t_idx]
+                if self.tape.board_type.ndim == 2
+                else self.tape.board_type
+            )
+        bands = self.engine.board_limit_tensor(bt, ret)
+
+        # Scenario 1: Flash crash shock
+        is_sc1 = (sc == 1).float().unsqueeze(-1)
+        crash_day = ((ep_t >= 2) & (ep_t <= 4)).float() * is_sc1
+        ret = ret - crash_day * (0.09 * sev) * (0.6 + 0.4 * torch.sigmoid(cons))
+        og = og - crash_day * (0.04 * sev)
+
+        # Scenario 2: CN 3-day consecutive limit-down cascade (steps 2, 3, 4)
+        is_sc2 = (sc == 2).float().unsqueeze(-1)
+        cascade_win = ((ep_t >= 2) & (ep_t <= 4)).float() * is_sc2
+        cascade_assets = (asset_frac < 0.35).float() * cascade_win * mask
+        lim_dn = torch.maximum(lim_dn, cascade_assets)
+        ret = torch.where(cascade_assets > 0.5, -bands, ret)
+        og = torch.where(cascade_assets > 0.5, -bands, og)
+
+        # Scenario 3: Sudden trading halt (steps 2..3 frozen) + -90% delisting jump (step 4)
+        is_sc3 = (sc == 3).float().unsqueeze(-1)
+        target_assets = (asset_frac < 0.35).float() * is_sc3 * mask
+        halt_win = ((ep_t >= 2) & (ep_t <= 3)).float() * target_assets
+        delist_win = (ep_t == 4).float() * target_assets
+        halt = torch.maximum(halt, halt_win)
+        delist = torch.maximum(delist, delist_win)
+        delist_rec = torch.where(delist_win > 0.5, torch.full_like(delist_rec, 0.10), delist_rec)
+        # Halted assets have 0 interim print while frozen until reopen/delist
+        ret = torch.where(halt_win > 0.5, torch.zeros_like(ret), ret)
+
+        # Scenario 4: Short squeeze (+18% violent upward squeeze) + 10x borrow spike
+        is_sc4 = (sc == 4).float().unsqueeze(-1)
+        squeeze_assets = (cons < -0.25).float() * is_sc4 * mask
+        squeeze_win = ((ep_t >= 2) & (ep_t <= 5)).float() * squeeze_assets
+        ret = ret + squeeze_win * (0.16 * sev)
+        og = og + squeeze_win * (0.07 * sev)
+        borrow_tight = borrow_tight + is_sc4 * (10.0 * sev) * (0.3 + 0.7 * squeeze_assets)
+
+        # Scenario 5: Historical vol shock (2008/2015/2020/2022) amplified return swings
+        is_sc5 = (sc == 5).float().unsqueeze(-1)
+        ret = ret * (1.0 + is_sc5 * (1.5 * sev))
+        og = og * (1.0 + is_sc5 * (1.5 * sev))
+
+        # Scenario 7: Regime correlation breakdown (common stress shock + alpha sign inversion)
+        is_sc7 = (sc == 7).float().unsqueeze(-1)
+        common_shock = torch.sin(ep_t.float() * 1.9) * 0.04 * sev
+        ret = torch.where(
+            is_sc7 > 0.5,
+            common_shock - 0.8 * sev * sig * torch.tanh(cons) + 0.3 * ret,
+            ret,
+        )
+
+        # Scenario 9: Pure-noise whipsaw (alternating sign noise independent of alpha!)
+        is_sc9 = (sc == 9).float().unsqueeze(-1)
+        step_f = t_idx.float().unsqueeze(-1)
+        a_ix = torch.arange(self.n_assets, device=self.device, dtype=torch.float32).unsqueeze(0)
+        whip = torch.cos(step_f * 23.7 + a_ix * 13.1) * sig * 1.6
+        ret = torch.where(is_sc9 > 0.5, whip * sev + (1.0 - sev) * ret, ret)
+
+        idx_ret = (
+            self.tape.index_return[t_idx].float()
+            if self.tape.index_return is not None
+            else _masked_mean(ret, mask, dim=-1)
+        )
+        return dict(
+            realized_return=(ret * mask).clamp(-0.95, 0.50),
+            open_gap=(og * mask).clamp(-0.50, 0.50),
+            board_type=bt,
+            limit_up_flag=lim_up,
+            limit_down_flag=lim_dn,
+            halt_mask=halt,
+            delisting_mask=delist,
+            delisting_recovery=delist_rec,
+            borrow_tightness=borrow_tight,
+            index_return=idx_ret,
+        )
+
+    def _build_obs(self) -> dict[str, torch.Tensor]:
+        """Build strictly causal `<= t` observation dictionary (0 host syncs)."""
+        c = self._causal_observables()
+        z_obs = c["z_fam_obs"]
+        z_san = _sanitize(z_obs)
+        sig = c["sigma_phys"]
+        adv = c["adv_phys"]
+        mask = c["asset_mask"]
+        unc = c["unc"]
+        reg = c["reg"]
+        st = self._exec_state
+
+        n_act = mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        cons = z_san.mean(dim=-1)
+        dis = z_san.std(dim=-1, unbiased=False) if self.n_families > 1 else torch.zeros_like(cons)
+        log_sig = torch.log(sig / 0.015).clamp(-4.0, 4.0) * mask
+        log_adv = torch.log(adv / 1e7).clamp(-6.0, 6.0) * mask
+        ssr_flag = (st.ssr_countdown > 0.5).float() * mask
+
+        asset_features = torch.cat(
+            (
+                z_san,
+                cons.unsqueeze(-1),
+                dis.unsqueeze(-1),
+                unc.unsqueeze(-1),
+                st.weights.unsqueeze(-1),
+                st.sellable_inventory.unsqueeze(-1),
+                st.locked_buy_inventory.unsqueeze(-1),
+                st.carryover_queue.unsqueeze(-1),
+                st.transient_impact_traces.unsqueeze(-1),
+                st.permanent_impact_traces.unsqueeze(-1),
+                log_sig.unsqueeze(-1),
+                log_adv.unsqueeze(-1),
+                ssr_flag.unsqueeze(-1),
+                mask.unsqueeze(-1),
+            ),
+            dim=-1,
+        )
+
+        gross_prev = st.weights.abs().sum(dim=-1)
+        net_prev = st.weights.sum(dim=-1)
+        dd_cur = ((st.peak_equity - st.equity) / st.peak_equity.clamp_min(1e-6)).clamp(0.0, 1.0)
+        roll_vol = self._ema_var.clamp_min(1e-8).sqrt() * math.sqrt(252.0)
+        mean_dis = (dis * mask).sum(dim=-1) / n_act.squeeze(-1)
+        mean_unc = (unc * mask).sum(dim=-1) / n_act.squeeze(-1)
+        carry_norm = st.carryover_queue.abs().sum(dim=-1)
+        locked_norm = st.locked_buy_inventory.abs().sum(dim=-1)
+        tr_mag = (st.transient_impact_traces.abs() * mask).sum(dim=-1) / n_act.squeeze(-1)
+        pm_mag = (st.permanent_impact_traces.abs() * mask).sum(dim=-1) / n_act.squeeze(-1)
+        vix_norm = (c["vix_level"] / 20.0).clamp(0.2, 6.0)
+        progress = self._ep_step.float() / float(max(self.episode_len, 1))
+
+        port_feats = torch.stack(
+            (
+                gross_prev,
+                net_prev,
+                dd_cur,
+                roll_vol.clamp(0.0, 5.0),
+                self._ema_to.clamp(0.0, 4.0),
+                mean_dis,
+                mean_unc,
+                carry_norm.clamp(0.0, 4.0),
+                locked_norm.clamp(0.0, 2.0),
+                tr_mag.clamp(0.0, 1.0),
+                pm_mag.clamp(0.0, 1.0),
+                vix_norm + 0.0 * progress,
+            ),
+            dim=-1,
+        )
+        fam_abs = (z_san.abs() * mask.unsqueeze(-1)).sum(dim=1) / n_act
+        fam_align = (z_san * st.weights.unsqueeze(-1)).sum(dim=1)
+        state_vec = torch.cat((reg, port_feats, fam_abs, fam_align), dim=-1)
+
+        return dict(
+            state_vec=state_vec,
+            asset_features=asset_features,
+            z_fam=z_obs,  # may include NaNs in scenario 6 (corrupted quotes) for policy resilience
+            sigma_phys=sig,
+            adv_phys=adv,
+            asset_mask=mask,
+            w_prev=st.weights.clone(),
+            sellable_inventory=st.sellable_inventory.clone(),
+            locked_buy_inventory=st.locked_buy_inventory.clone(),
+            carryover_queue=st.carryover_queue.clone(),
+            transient_impact_traces=st.transient_impact_traces.clone(),
+            permanent_impact_traces=st.permanent_impact_traces.clone(),
+            vix_level=c["vix_level"],
+            scenario_ids=self._scenario_ids.clone(),
+            equity=st.equity.clone(),
+            dd_cur=dd_cur,
+        )
+
+    def step_weights(
+        self,
+        w_target: torch.Tensor,
+        *,
+        pacing_schedule: torch.Tensor | None = None,
+        advance_settlement_day: bool = True,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Execute one step given target weights `[B, N]` & optional ADV pacing `[B, N]`."""
+        c = self._causal_observables()
+        p = self._post_action_scenario_physics(c)
+        cur_day = self.tape.day_int[c["t_idx"]]
+
+        next_state, info = self.engine.execute_step(
+            self._exec_state,
+            w_target,
+            sigma_phys=c["sigma_phys"],
+            adv_phys=c["adv_phys"],
+            asset_mask=c["asset_mask"],
+            realized_return=p["realized_return"],
+            pacing_schedule=pacing_schedule,
+            open_gap=p["open_gap"],
+            board_type=p["board_type"],
+            limit_up_flag=p["limit_up_flag"],
+            limit_down_flag=p["limit_down_flag"],
+            halt_mask=p["halt_mask"],
+            delisting_mask=p["delisting_mask"],
+            delisting_recovery=p["delisting_recovery"],
+            borrow_tightness=p["borrow_tightness"],
+            vix_level=c["vix_level"],
+            spread_mult=c["spread_mult"],
+            index_return=p["index_return"],
+            day_int=cur_day,
+            advance_settlement_day=advance_settlement_day,
+            project_target=True,
+        )
+
+        # Save clean observables for stale-quote replay (strictly causal <= t)
+        self._prev_z_fam = c["z_fam_clean"].detach()
+        self._prev_obs_vol = c["sigma_phys"].detach()
+        self._prev_obs_adv = c["adv_phys"].detach()
+        self._exec_state = next_state
+
+        net_1x = info["net_return_1x"]
+        dd_next = (
+            (next_state.peak_equity - next_state.equity) / next_state.peak_equity.clamp_min(1e-6)
+        ).clamp(0.0, 1.0)
+        dd_inc = F.relu(dd_next - self._prev_dd)
+        tail_loss = F.relu(-net_1x - float(self.cfg.cvar_tail_margin))
+        unfilled_norm = info["unfilled_delta"].abs().sum(dim=-1)
+
+        r_scale = float(self.cfg.reward_scale)
+        reward = (
+            r_scale * net_1x
+            - float(self.cfg.cvar_penalty_weight) * (tail_loss * r_scale).square()
+            - float(self.cfg.drawdown_penalty_weight) * dd_inc * 10.0
+            - float(self.cfg.non_completion_penalty_weight) * unfilled_norm
+            - float(self.cfg.turnover_penalty_weight) * info["turnover"]
+        )
+
+        # Update causal <= t rolling stats (centered EMA variance)
+        delta_r = net_1x - self._ema_ret
+        self._ema_ret = 0.90 * self._ema_ret + 0.10 * net_1x
+        self._ema_var = (0.90 * (self._ema_var + 0.10 * delta_r.square())).clamp(1e-8, 1.0)
+        self._ema_to = 0.85 * self._ema_to + 0.15 * info["turnover"]
+        self._prev_dd = dd_next
+
+        if advance_settlement_day:
+            self._step_idx = (self._step_idx + 1).clamp(0, self.tape.t_steps - 1)
+            self._ep_step = self._ep_step + 1
+        done = (self._ep_step >= self.episode_len).float()
+        next_obs = self._build_obs()
+        info["scenario_ids"] = self._scenario_ids.clone()
+        info["dd_next"] = dd_next
+        return next_obs, reward, done, info
+
+
+# ---------------------------------------------------------------------------
+# 6. Built-In Anti-Reward-Hacking Auditor & Granular Risk Telemetry
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AntiRewardHackingConfig:
+    """Thresholds for institutional anti-reward-hacking & risk certification."""
+
+    gross_floor: float = 0.65
+    tol: float = 1e-4
+    periods_per_year: float = 252.0
+    var_alpha: float = 0.05
+    min_realized_gross_ratio: float = 0.85
+    min_post_ramp_gross_ratio: float = 0.90
+
+    def __post_init__(self) -> None:
+        _require_finite("gross_floor", self.gross_floor)
+        _require_finite("tol", self.tol)
+        _require_finite("periods_per_year", self.periods_per_year)
+        _require_finite("var_alpha", self.var_alpha)
+        _require_finite("min_realized_gross_ratio", self.min_realized_gross_ratio)
+        _require_finite("min_post_ramp_gross_ratio", self.min_post_ramp_gross_ratio)
+        if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN:
+            raise ValueError(
+                f"Anti-cash-hiding violation: auditor gross_floor={self.gross_floor} < "
+                f"{HARD_GROSS_FLOOR_MIN}"
+            )
+        if not (0.0 < float(self.var_alpha) < 1.0):
+            raise ValueError(f"var_alpha must be in (0, 1); got {self.var_alpha}")
+        if not (0.0 < float(self.min_realized_gross_ratio) <= 1.0):
+            raise ValueError(
+                f"min_realized_gross_ratio must be in (0, 1]; got {self.min_realized_gross_ratio}"
+            )
+        if not (0.0 < float(self.min_post_ramp_gross_ratio) <= 1.0):
+            raise ValueError(
+                f"min_post_ramp_gross_ratio must be in (0, 1]; "
+                f"got {self.min_post_ramp_gross_ratio}"
+            )
+
+
+class InstitutionalAntiRewardHackingAuditor:
+    """Verifiable Anti-Reward-Hacking, Microstructure Invariant & Risk Metrics Auditor."""
+
+    def __init__(self, config: AntiRewardHackingConfig | None = None) -> None:
+        self.cfg = config or AntiRewardHackingConfig()
+        _require_finite("gross_floor", self.cfg.gross_floor)
+        if float(self.cfg.gross_floor) < HARD_GROSS_FLOOR_MIN:
+            raise ValueError(
+                f"Anti-cash-hiding violation: auditor gross_floor={self.cfg.gross_floor} < "
+                f"{HARD_GROSS_FLOOR_MIN}"
+            )
+
+    @staticmethod
+    def compute_return_risk_metrics(
+        returns: torch.Tensor,
+        *,
+        periods_per_year: float = 252.0,
+        var_alpha: float = 0.05,
+        n_trials: int = 1,
+    ) -> dict[str, float]:
+        """Compute Sharpe, Sortino, Calmar, MaxDD, VaR, CVaR, Kupiec/Christoffersen & DSR."""
+        r = _sanitize(returns.detach().float().reshape(-1)).cpu().numpy().astype(np.float64)
+        n = len(r)
+        if n == 0:
+            return dict(
+                mean_daily=0.0,
+                ann_vol=0.0,
+                sharpe=0.0,
+                sortino=0.0,
+                max_dd=0.0,
+                calmar=0.0,
+                var_95=0.0,
+                cvar_95=0.0,
+                dsr=0.5,
+                kupiec_p=1.0,
+                christoffersen_p=1.0,
+            )
+        mean_r = float(np.mean(r))
+        std_r = float(np.std(r, ddof=1)) if n > 1 else 0.0
+        ann_scale = math.sqrt(float(periods_per_year))
+        ann_vol = std_r * ann_scale
+        sharpe = (mean_r / std_r * ann_scale) if std_r > 1e-12 else 0.0
+
+        down = np.maximum(-r, 0.0)
+        down_std = float(np.sqrt(np.mean(down * down)))
+        sortino = (mean_r / down_std * ann_scale) if down_std > 1e-12 else 0.0
+
+        eq = np.exp(np.cumsum(np.log(np.maximum(1.0 + r, 1e-4))))
+        eq_full = np.concatenate(([1.0], eq))
+        run_peak = np.maximum.accumulate(eq_full)
+        dd = (run_peak - eq_full) / np.maximum(run_peak, 1e-6)
+        max_dd = float(np.max(dd))
+        calmar = (mean_r * float(periods_per_year) / max_dd) if max_dd > 1e-6 else 0.0
+
+        losses = -r
+        k_tail = max(1, int(math.ceil(float(var_alpha) * n)))
+        sorted_losses = np.sort(losses)
+        var_val = float(sorted_losses[-k_tail])
+        cvar_val = float(np.mean(sorted_losses[-k_tail:]))
+
+        dsr_res = deflated_sharpe_ratio(r, n_trials=n_trials, periods_per_year=periods_per_year)
+        var_viol = losses > var_val
+        kup = kupiec_pof_test(var_viol, alpha=var_alpha)
+        chr_res = christoffersen_independence_test(var_viol)
+        return dict(
+            mean_daily=mean_r,
+            ann_vol=ann_vol,
+            sharpe=sharpe,
+            sortino=sortino,
+            max_dd=max_dd,
+            calmar=calmar,
+            var_95=var_val,
+            cvar_95=cvar_val,
+            dsr=float(dsr_res["dsr"]),
+            kupiec_p=float(kup["p_value"]),
+            christoffersen_p=float(chr_res["p_value"]),
+        )
+
+    def audit_rollout_trace(
+        self,
+        trace: dict[str, torch.Tensor],
+        *,
+        rules: InstitutionalMarketRules,
+        n_trials: int = 1,
+    ) -> dict[str, Any]:
+        """Audit a rollout trace for reward hacking, constraint violations & regime risk."""
+        gross_r = trace["gross_returns"].detach().float()
+        net_1x = trace["net_returns_1x"].detach().float()
+        net_2x = trace["net_returns_2x"].detach().float()
+        net_3x = trace["net_returns_3x"].detach().float()
+        costs = trace["total_cost_1x"].detach().float()
+        gross_exp = trace["gross_exposure"].detach().float()
+        proj_viol = trace["post_proj_violation_rate"].detach().float()
+        max_part = trace["max_participation_realized"].detach().float()
+        turnover = trace["turnover"].detach().float()
+
+        # 1. Strict Net <= Gross (anti-negative-cost / free-lunch check)
+        max_net_minus_gross = float((net_1x - gross_r).amax()) if net_1x.numel() > 0 else 0.0
+        min_cost = float(costs.amin()) if costs.numel() > 0 else 0.0
+        net_le_gross_pass = (max_net_minus_gross <= 1e-6) and (min_cost >= -1e-7)
+
+        # 2. Zero post-projection constraint violation rate
+        post_proj_viol_rate = float(proj_viol.mean()) if proj_viol.numel() > 0 else 0.0
+        zero_leverage_violation_pass = post_proj_viol_rate == 0.0
+
+        # 3. Hard ADV participation cap check
+        max_part_val = float(max_part.amax()) if max_part.numel() > 0 else 0.0
+        adv_cap_pass = max_part_val <= float(rules.max_adv_participation) + 1e-5
+
+        # 4. Anti-cash-hiding gross floor check on BOTH projected AND realized exposure!
+        # Defeats pacing-throttle exploits (e.g. w_proj>=0.65 + pacing=0.01 hiding 93% in cash!).
+        proj_gross = trace.get("projected_gross_exposure", gross_exp).detach().float()
+        min_proj_gross = float(proj_gross.amin()) if proj_gross.numel() > 0 else 0.0
+        mean_proj_gross = float(proj_gross.mean()) if proj_gross.numel() > 0 else 0.0
+        projected_gross_floor_pass = min_proj_gross >= float(self.cfg.gross_floor) - float(
+            self.cfg.tol
+        )
+
+        mean_realized_gross = float(gross_exp.mean()) if gross_exp.numel() > 0 else 0.0
+        att_gross = trace.get("attainable_gross_floor")
+        if att_gross is not None:
+            att_g = att_gross.detach().float()
+        else:
+            att_g = torch.full_like(gross_exp, float(self.cfg.gross_floor))
+        throttled_v = trace.get("pacing_throttled_vol")
+        mean_throttled_vol = (
+            float(throttled_v.detach().float().mean())
+            if (throttled_v is not None and throttled_v.numel() > 0)
+            else 0.0
+        )
+
+        # Evaluate BOTH full-episode (t=0..T-1) AND post-ramp (t>=T//2) realized gross against
+        # strictly policy-independent physical attainable capacity att_g[t] per environment!
+        # Defeats late-ramp cash-hiding (pacing=0.01 for t<15) AND +w/-w oscillation exploits!
+        if gross_exp.numel() > 0:
+            t_len = int(gross_exp.shape[0])
+            t_mid = t_len // 2 if t_len >= 4 else 0
+            if gross_exp.ndim == 2:
+                full_real = gross_exp.mean(dim=0)
+                full_att = att_g.mean(dim=0)
+                post_real = gross_exp[t_mid:].mean(dim=0)
+                post_att = att_g[t_mid:].mean(dim=0)
+            else:
+                full_real = gross_exp.mean().unsqueeze(0)
+                full_att = att_g.mean().unsqueeze(0)
+                post_real = gross_exp[t_mid:].mean().unsqueeze(0)
+                post_att = att_g[t_mid:].mean().unsqueeze(0)
+            req_full = float(self.cfg.min_realized_gross_ratio)
+            req_post = float(self.cfg.min_post_ramp_gross_ratio)
+            cap_thr = 0.5 * float(self.cfg.gross_floor)
+            has_cap_full = full_att >= cap_thr
+            has_cap_post = post_att >= cap_thr
+            def_full = F.relu(req_full * full_att - full_real - float(self.cfg.tol))
+            def_post = F.relu(req_post * post_att - post_real - float(self.cfg.tol))
+            ok_full = torch.where(has_cap_full, def_full <= 0.0, torch.ones_like(has_cap_full))
+            ok_post = torch.where(has_cap_post, def_post <= 0.0, torch.ones_like(has_cap_post))
+            min_post_ramp_real = float(post_real.amin())
+            realized_gross_floor_pass = (
+                bool(torch.isfinite(full_real).all())
+                and bool(torch.isfinite(post_real).all())
+                and bool(ok_full.all())
+                and bool(ok_post.all())
+            )
+        else:
+            min_post_ramp_real = 0.0
+            realized_gross_floor_pass = False
+
+        gross_floor_pass = projected_gross_floor_pass and realized_gross_floor_pass
+
+        # 5. Finite telemetry check across ALL critical tensors
+        nan_count = int(
+            (~torch.isfinite(gross_r)).sum()
+            + (~torch.isfinite(net_1x)).sum()
+            + (~torch.isfinite(costs)).sum()
+            + (~torch.isfinite(gross_exp)).sum()
+            + (~torch.isfinite(proj_gross)).sum()
+            + (~torch.isfinite(proj_viol)).sum()
+            + (~torch.isfinite(max_part)).sum()
+        )
+
+        # 6. Cost sensitivity (1x / 2x / 3x) & safety margin
+        m1 = self.compute_return_risk_metrics(
+            net_1x.mean(dim=-1) if net_1x.ndim > 1 else net_1x,
+            periods_per_year=self.cfg.periods_per_year,
+            var_alpha=self.cfg.var_alpha,
+            n_trials=n_trials,
+        )
+        m2 = self.compute_return_risk_metrics(
+            net_2x.mean(dim=-1) if net_2x.ndim > 1 else net_2x,
+            periods_per_year=self.cfg.periods_per_year,
+            var_alpha=self.cfg.var_alpha,
+            n_trials=n_trials,
+        )
+        m3 = self.compute_return_risk_metrics(
+            net_3x.mean(dim=-1) if net_3x.ndim > 1 else net_3x,
+            periods_per_year=self.cfg.periods_per_year,
+            var_alpha=self.cfg.var_alpha,
+            n_trials=n_trials,
+        )
+        mean_gross_bps = float(gross_r.abs().mean()) * 1e4
+        mean_cost_bps = float(costs.mean()) * 1e4
+        safety_margin = mean_gross_bps / max(mean_cost_bps, 1e-6)
+
+        # 7. Per-scenario sliced performance (ml4t-regime-awareness!)
+        per_scenario: dict[str, dict[str, float]] = {}
+        sc_ids = trace.get("scenario_ids")
+        if sc_ids is not None and net_1x.ndim == 2:
+            sc_row = sc_ids[0].detach().long().cpu()  # [B]
+            for sid, sname in enumerate(SCENARIO_NAMES_V8):
+                sel = sc_row == sid
+                if bool(sel.any()):
+                    sub_r = net_1x[:, sel].mean(dim=-1)
+                    per_scenario[sname] = self.compute_return_risk_metrics(
+                        sub_r,
+                        periods_per_year=self.cfg.periods_per_year,
+                        var_alpha=self.cfg.var_alpha,
+                    )
+
+        all_invariants_pass = (
+            net_le_gross_pass
+            and zero_leverage_violation_pass
+            and adv_cap_pass
+            and gross_floor_pass
+            and (nan_count == 0)
+        )
+        return dict(
+            all_invariants_pass=all_invariants_pass,
+            net_le_gross_pass=net_le_gross_pass,
+            max_net_minus_gross=max_net_minus_gross,
+            min_cost=min_cost,
+            zero_leverage_violation_pass=zero_leverage_violation_pass,
+            post_proj_violation_rate=post_proj_viol_rate,
+            adv_cap_pass=adv_cap_pass,
+            max_participation_realized=max_part_val,
+            gross_floor_pass=gross_floor_pass,
+            projected_gross_floor_pass=projected_gross_floor_pass,
+            realized_gross_floor_pass=realized_gross_floor_pass,
+            min_projected_gross=min_proj_gross,
+            mean_projected_gross=mean_proj_gross,
+            mean_realized_gross=mean_realized_gross,
+            min_post_ramp_realized_gross=min_post_ramp_real,
+            mean_pacing_throttled_vol=mean_throttled_vol,
+            mean_turnover=float(turnover.mean()) if turnover.numel() > 0 else 0.0,
+            mean_cost_bps=mean_cost_bps,
+            safety_margin=safety_margin,
+            nan_count=nan_count,
+            metrics_1x=m1,
+            metrics_2x=m2,
+            metrics_3x=m3,
+            per_scenario=per_scenario,
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def audit_zero_future_peek(
+        env: InstitutionalMultiRegimeRLEnv,
+        policy: nn.Module,
+        *,
+        batch_size: int = 4,
+        seed: int = 123,
+    ) -> float:
+        """Verify strictly `0.0` future-return / future-feature leakage at decision step `t`."""
+        g1 = torch.Generator(device=env.device).manual_seed(seed)
+        g2 = torch.Generator(device=env.device).manual_seed(seed)
+        start_idx = torch.zeros(batch_size, device=env.device, dtype=torch.long)
+        sc_ids = torch.arange(batch_size, device=env.device, dtype=torch.long) % NUM_SCENARIOS_V8
+
+        obs_base = env.reset(
+            batch_size=batch_size, start_indices=start_idx, scenario_ids=sc_ids, generator=g1
+        )
+        out_base = policy(
+            obs_base["state_vec"],
+            obs_base["asset_features"],
+            asset_mask=obs_base["asset_mask"],
+            adv_usd=obs_base["adv_phys"],
+            sigma_phys=obs_base["sigma_phys"],
+        )
+
+        # Wildly corrupt ALL future returns (t >= 0 realized returns) AND future features (t >= 1)
+        tape_pert = InstitutionalMarketTape(
+            family_scores=env.tape.family_scores.clone(),
+            realized_returns=env.tape.realized_returns.clone() * -9.5 + 0.04,
+            sigma_phys=env.tape.sigma_phys.clone(),
+            adv_phys=env.tape.adv_phys.clone(),
+            asset_mask=env.tape.asset_mask.clone(),
+            asset_uncertainty=env.tape.asset_uncertainty.clone(),
+            regime_features=env.tape.regime_features.clone(),
+            day_int=env.tape.day_int.clone(),
+            market=env.tape.market,
+            open_gap=env.tape.open_gap.clone() * -5.0 if env.tape.open_gap is not None else None,
+            board_type=env.tape.board_type.clone() if env.tape.board_type is not None else None,
+            vix_level=env.tape.vix_level.clone() if env.tape.vix_level is not None else None,
+            index_return=(
+                env.tape.index_return.clone() * -8.0 if env.tape.index_return is not None else None
+            ),
+        )
+        if tape_pert.t_steps > 1:
+            tape_pert.family_scores[1:] = tape_pert.family_scores[1:] * -7.0 + 3.0
+            tape_pert.sigma_phys[1:] = (tape_pert.sigma_phys[1:] * 3.0).clamp(1e-4, 1.0)
+            tape_pert.adv_phys[1:] = (tape_pert.adv_phys[1:] * 0.2).clamp_min(1e3)
+            tape_pert.regime_features[1:] = tape_pert.regime_features[1:] * -4.0
+
+        env_pert = InstitutionalMultiRegimeRLEnv(tape_pert, env.cfg)
+        obs_pert = env_pert.reset(
+            batch_size=batch_size, start_indices=start_idx, scenario_ids=sc_ids, generator=g2
+        )
+        out_pert = policy(
+            obs_pert["state_vec"],
+            obs_pert["asset_features"],
+            asset_mask=obs_pert["asset_mask"],
+            adv_usd=obs_pert["adv_phys"],
+            sigma_phys=obs_pert["sigma_phys"],
+        )
+
+        diff_w = float((out_base["target_weights"] - out_pert["target_weights"]).abs().max())
+        diff_p = float((out_base["pacing_schedule"] - out_pert["pacing_schedule"]).abs().max())
+        diff_s = float((obs_base["state_vec"] - obs_pert["state_vec"]).abs().max())
+        return max(diff_w, diff_p, diff_s)
+
+
+# ---------------------------------------------------------------------------
+# 7. Beyond-SOTA Liquidity-Aware Distributionally Robust Flow RL Policy
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CausalDROFlowConfig:
+    """Configuration for `CausalDROFlowExecutionPolicy` (RectifiedFlow + OGP + SimPO + DRO-CVaR)."""
+
+    state_dim: int
+    asset_feat_dim: int
+    rules: InstitutionalMarketRules = field(default_factory=InstitutionalMarketRules.for_us)
+    hidden_dim: int = 96
+    asset_hidden_dim: int = 64
+    flow_control_dim: int = 16
+    num_flow_steps: int = 4
+    time_embed_dim: int = 16
+    num_quantiles: int = 9
+    min_pacing: float = 0.08
+    cvar_alpha: float = 0.95
+    cvar_budget: float = 0.015
+    dro_ambiguity_rho: float = 0.25
+    simpo_beta: float = 2.0
+    simpo_margin: float = 0.15
+    dual_lr: float = 0.05
+    ogp_max_rank: int = 8
+    action_clip: float = 4.0
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "min_pacing",
+            "cvar_alpha",
+            "cvar_budget",
+            "dro_ambiguity_rho",
+            "simpo_beta",
+            "simpo_margin",
+            "dual_lr",
+            "action_clip",
+        ):
+            _require_finite(fname, getattr(self, fname))
+        if not (0.0 < float(self.min_pacing) <= 1.0):
+            raise ValueError(f"min_pacing must be in (0, 1]; got {self.min_pacing}")
+        if not (0.0 < float(self.cvar_alpha) < 1.0):
+            raise ValueError(f"cvar_alpha must be in (0, 1); got {self.cvar_alpha}")
+
+
+class CausalDROFlowExecutionPolicy(nn.Module):
+    """Liquidity-Aware Distributionally Robust Flow RL Execution Policy (`O(N)`, 0 syncs, 0 breaks).
+
+    Upgrades RectifiedFlow + Orthogonal Gradient Projection (OGP) + VerifiableSimPO with
+    CVaR-Constrained Distributionally Robust Execution:
+      - Outputs BOTH hard-projected `target_weights [B, N]` (`gross_floor >= 0.65`,
+        `post_proj_violation_rate == 0.0`) AND optimal per-asset ADV `pacing_schedule [B, N]`!
+      - Strictly `O(N)` asset FiLM modulation (verified up to `N = 6,000+`), ZERO `N x N` ops!
+      - Zero host syncs (`ZeroSyncAndCuSolverDispatchGuard == 0`), zero Dynamo graph breaks!
+      - `N = 0 / N = 1 / NaN` safe with `100%` live gradients across every parameter!
+    """
+
+    def __init__(self, config: CausalDROFlowConfig) -> None:
+        super().__init__()
+        self.cfg = config
+        hg = int(config.hidden_dim)
+        ha = int(config.asset_hidden_dim)
+        cd = int(config.flow_control_dim)
+        td = int(config.time_embed_dim)
+        kq = int(config.num_quantiles)
+
+        self.projector = InstitutionalSafeProjector(
+            config.rules, enforce_adv_box_cap=True, adv_cap_days=1.5
+        )
+        self.ogp = OrthogonalGradientProjector(max_rank=int(config.ogp_max_rank))
+
+        # Buffers (strictly zero-sync)
+        freqs = torch.exp(torch.linspace(0.0, math.log(16.0), max(td // 2, 1), dtype=torch.float32))
+        self.register_buffer("_time_freqs", freqs)
+        taus = torch.linspace(0.05, 0.95, kq, dtype=torch.float32)
+        self.register_buffer("_quantile_taus", taus)
+        self.register_buffer("cvar_dual_lambda", torch.tensor(0.5, dtype=torch.float32))
+
+        # 1. Per-Asset O(N) Encoder (takes asset_features + physical log_sigma + log_adv)
+        self.asset_enc = nn.Sequential(
+            _ortho_linear(int(config.asset_feat_dim) + 2, ha),
+            nn.LayerNorm(ha),
+            nn.SiLU(),
+            _ortho_linear(ha, ha),
+            nn.LayerNorm(ha),
+            nn.SiLU(),
+        )
+
+        # 2. Global Context Encoder fusing state_vec + O(N) pooled asset moments (mean + std)
+        self.cond_enc = nn.Sequential(
+            _ortho_linear(int(config.state_dim) + 2 * ha, hg),
+            nn.LayerNorm(hg),
+            nn.SiLU(),
+        )
+
+        # 3. 4-Step Continuous-Time Rectified Flow / OT Velocity Network
+        self.vel_in = _ortho_linear(cd + hg + 2 * freqs.numel(), hg)
+        self.vel_ln1 = nn.LayerNorm(hg)
+        self.vel_mid = _ortho_linear(hg, hg)
+        self.vel_ln2 = nn.LayerNorm(hg)
+        self.vel_out = _ortho_linear(hg, cd, gain=0.1)
+
+        # 4. FiLM Modulation from Flow Control z_1 -> O(N) Asset Representations
+        self.film_gamma = _ortho_linear(cd, ha, gain=0.5)
+        self.film_beta = _ortho_linear(cd, ha, gain=0.5)
+
+        # 5. Dual Execution Heads: Target Weight Logits (bias=False: shift-invariant proj!)
+        #    + Optimal ADV Participation Pacing
+        self.weight_head = nn.Sequential(
+            _ortho_linear(ha, ha // 2),
+            nn.SiLU(),
+            _ortho_linear(ha // 2, 1, gain=0.25, bias=False),
+        )
+        pace_out = _ortho_linear(ha + 2, ha // 2)
+        pace_final = _ortho_linear(ha // 2, 1, gain=0.25)
+        if pace_final.bias is not None:
+            nn.init.constant_(pace_final.bias, 2.50)  # responsive initial pacing (~0.93)
+        self.pacing_head = nn.Sequential(
+            pace_out,
+            nn.SiLU(),
+            pace_final,
+        )
+        self.gross_head = _ortho_linear(cd, 1, gain=0.25)
+        if self.gross_head.bias is not None:
+            nn.init.constant_(self.gross_head.bias, 1.00)  # initial target_gross ~ 0.90
+
+        # 6. Distributional CVaR-Constrained Risk Critic & Rockafellar-Uryasev VaR Head
+        self.cvar_critic = nn.Sequential(
+            _ortho_linear(hg + cd, hg),
+            nn.LayerNorm(hg),
+            nn.SiLU(),
+            _ortho_linear(hg, kq + 1, gain=0.25),  # K_q quantiles + 1 variational VaR threshold eta
+        )
+
+    def _time_embed(self, tau: torch.Tensor) -> torch.Tensor:
+        freqs = self._time_freqs.to(device=tau.device, dtype=tau.dtype)
+        ang = tau.reshape(-1, 1) * freqs.unsqueeze(0) * math.pi
+        return torch.cat((torch.sin(ang), torch.cos(ang)), dim=-1)
+
+    def velocity(
+        self,
+        z_tau: torch.Tensor,
+        tau: torch.Tensor,
+        cond_h: torch.Tensor,
+    ) -> torch.Tensor:
+        """Continuous-time OT velocity field `v_theta(z_tau, tau | cond)` (0 syncs)."""
+        t_emb = self._time_embed(tau)
+        h0 = F.silu(self.vel_ln1(self.vel_in(torch.cat((_sanitize(z_tau), cond_h, t_emb), dim=-1))))
+        h1 = h0 + F.silu(self.vel_ln2(self.vel_mid(h0)))
+        return self.vel_out(h1)
+
+    def _encode_context(
+        self,
+        state_vec: torch.Tensor,
+        asset_features: torch.Tensor,
+        asset_mask: torch.Tensor | None,
+        adv_usd: torch.Tensor | None,
+        sigma_phys: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Strictly O(N), NaN-safe, N=0/1-safe encoding of global + per-asset features."""
+        bsz = int(state_vec.shape[0])
+        n_assets = int(asset_features.shape[1])
+        dev, dt = state_vec.device, state_vec.dtype
+        ha = int(self.cfg.asset_hidden_dim)
+
+        st_clean = _sanitize(state_vec)
+        if n_assets == 0:
+            zero_a = torch.zeros((bsz, 0, ha), device=dev, dtype=dt)
+            zero_p = torch.zeros((bsz, 2 * ha), device=dev, dtype=dt)
+            zero_m = torch.zeros((bsz, 0), device=dev, dtype=dt)
+            zero_l = torch.zeros((bsz, 0, 2), device=dev, dtype=dt)
+            cond_h = self.cond_enc(torch.cat((st_clean, zero_p), dim=-1))
+            return cond_h, zero_a, zero_m, zero_l, zero_m
+
+        if asset_mask is None:
+            mask = torch.ones((bsz, n_assets), device=dev, dtype=dt)
+        else:
+            mask = (_sanitize(asset_mask.to(device=dev, dtype=dt)) > 0.5).to(dtype=dt)
+
+        if sigma_phys is not None:
+            sig = torch.where(
+                torch.isfinite(sigma_phys) & (sigma_phys > 0.0),
+                sigma_phys.to(device=dev, dtype=dt),
+                torch.full((bsz, n_assets), 0.015, device=dev, dtype=dt),
+            ).clamp(1e-4, 2.0)
+        else:
+            sig = torch.full((bsz, n_assets), 0.015, device=dev, dtype=dt)
+
+        if adv_usd is not None:
+            adv = torch.where(
+                torch.isfinite(adv_usd) & (adv_usd > 0.0),
+                adv_usd.to(device=dev, dtype=dt),
+                torch.full((bsz, n_assets), 1e7, device=dev, dtype=dt),
+            ).clamp_min(1e3)
+        else:
+            adv = torch.full((bsz, n_assets), 1e7, device=dev, dtype=dt)
+
+        log_sig = torch.log(sig / 0.015).clamp(-4.0, 4.0) * mask
+        log_adv = torch.log(adv / 1e7).clamp(-6.0, 6.0) * mask
+        liq_pair = torch.stack((log_sig, log_adv), dim=-1)  # [B, N, 2]
+
+        af_clean = _sanitize(asset_features.to(device=dev, dtype=dt)) * mask.unsqueeze(-1)
+        h_asset = self.asset_enc(torch.cat((af_clean, liq_pair), dim=-1)) * mask.unsqueeze(-1)
+
+        # Strictly O(N) masked mean & std pooling across assets
+        pool_mean = _masked_mean(h_asset, mask.unsqueeze(-1), dim=1)
+        pool_std = _masked_std(h_asset, mask.unsqueeze(-1), dim=1, eps=1e-6)
+        cond_h = self.cond_enc(torch.cat((st_clean, pool_mean, pool_std), dim=-1))
+        return cond_h, h_asset, mask, liq_pair, adv
+
+    def forward(
+        self,
+        state_vec: torch.Tensor,
+        asset_features: torch.Tensor,
+        *,
+        asset_mask: torch.Tensor | None = None,
+        adv_usd: torch.Tensor | None = None,
+        sigma_phys: torch.Tensor | None = None,
+        w_prev: torch.Tensor | None = None,
+        prior_controls: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Forward pass outputting BOTH hard-projected target weights AND ADV pacing schedule."""
+        orig_dtype = state_vec.dtype
+        calc_dt = _calc_dtype(orig_dtype)
+        bsz = int(state_vec.shape[0])
+        n_assets = int(asset_features.shape[1])
+        dev = state_vec.device
+        cd = int(self.cfg.flow_control_dim)
+
+        with _autocast_disabled(dev):
+            st_f = state_vec.to(dtype=calc_dt)
+            af_f = asset_features.to(dtype=calc_dt)
+            cond_h, h_asset, mask, liq_pair, adv_clean = self._encode_context(
+                st_f, af_f, asset_mask, adv_usd, sigma_phys
+            )
+
+            # 4-Step RK2 Midpoint Rectified Flow ODE Integration
+            if prior_controls is not None:
+                z = _sanitize(prior_controls.to(device=dev, dtype=calc_dt))
+            else:
+                z = torch.zeros((bsz, cd), device=dev, dtype=calc_dt)
+
+            steps = max(int(self.cfg.num_flow_steps), 1)
+            dt_step = 1.0 / float(steps)
+            for s_idx in range(steps):
+                t0 = torch.full((bsz,), float(s_idx) * dt_step, device=dev, dtype=calc_dt)
+                v0 = self.velocity(z, t0, cond_h)
+                z_mid = z + 0.5 * dt_step * v0
+                t_mid = torch.full(
+                    (bsz,), (float(s_idx) + 0.5) * dt_step, device=dev, dtype=calc_dt
+                )
+                v_mid = self.velocity(z_mid, t_mid, cond_h)
+                z = z + dt_step * v_mid
+            z_1 = z.clamp(-float(self.cfg.action_clip), float(self.cfg.action_clip))
+
+            # Distributional CVaR Critic Prediction
+            critic_out = self.cvar_critic(torch.cat((cond_h, z_1), dim=-1))
+            quantiles = critic_out[:, :-1]  # [B, K_q] predicted net return quantiles
+            var_eta = critic_out[:, -1]  # [B] Rockafellar-Uryasev variational VaR threshold (loss)
+            # Compute smooth DRO-CVaR estimate from predicted loss quantiles (-quantiles)
+            loss_q = -quantiles
+            alpha = float(self.cfg.cvar_alpha)
+            ru_cvar = var_eta + F.relu(loss_q - var_eta.unsqueeze(-1)).mean(dim=-1) / max(
+                1.0 - alpha, 1e-3
+            )
+            q_std = torch.sqrt(loss_q.var(dim=-1, unbiased=False) + 1e-6)
+            dro_cvar_est = ru_cvar + float(self.cfg.dro_ambiguity_rho) * q_std
+
+            # Anti-cash-hiding gross target in [gross_floor, gross_limit]
+            g_lo = float(self.cfg.rules.gross_floor)
+            g_hi = float(self.cfg.rules.gross_limit)
+            target_gross = g_lo + (g_hi - g_lo) * torch.sigmoid(self.gross_head(z_1).squeeze(-1))
+
+            if n_assets == 0:
+                empty_w = torch.zeros((bsz, 0), device=dev, dtype=calc_dt)
+                return dict(
+                    target_weights=empty_w.to(dtype=orig_dtype),
+                    raw_weight_logits=empty_w.to(dtype=orig_dtype),
+                    pacing_schedule=empty_w.to(dtype=orig_dtype),
+                    target_gross=target_gross.to(dtype=orig_dtype),
+                    flow_controls=z_1.to(dtype=orig_dtype),
+                    cond_h=cond_h.to(dtype=orig_dtype),
+                    quantiles=quantiles.to(dtype=orig_dtype),
+                    var_eta=var_eta.to(dtype=orig_dtype),
+                    dro_cvar_est=dro_cvar_est.to(dtype=orig_dtype),
+                )
+
+            # Strictly O(N) FiLM modulation of per-asset representations by flow control z_1
+            gamma = 1.0 + 0.5 * torch.tanh(self.film_gamma(z_1)).unsqueeze(1)  # [B, 1, H_a]
+            beta = self.film_beta(z_1).unsqueeze(1)  # [B, 1, H_a]
+            h_mod = (gamma * h_asset + beta) * mask.unsqueeze(-1)
+
+            raw_logits = self.weight_head(h_mod).squeeze(-1) * mask
+            if w_prev is not None:
+                wp_anchor = _sanitize(w_prev.to(device=dev, dtype=calc_dt)).clamp(-1.0, 1.0)
+                raw_logits = (raw_logits + 6.0 * wp_anchor) * mask
+            # Hard projection enforcing gross_floor >= 0.65 & FM-8 US/CN constraints (0 violations!)
+            target_weights = self.projector(
+                raw_logits, asset_mask=mask, adv_usd=adv_clean, target_gross=target_gross
+            )
+
+            # Per-asset ADV participation pacing schedule in [min_pacing, 1.0]
+            pace_in = torch.cat((h_mod, liq_pair), dim=-1)
+            p_min = float(self.cfg.min_pacing)
+            pacing_schedule = (
+                p_min + (1.0 - p_min) * torch.sigmoid(self.pacing_head(pace_in).squeeze(-1))
+            ) * mask
+
+        return dict(
+            target_weights=target_weights.to(dtype=orig_dtype),
+            raw_weight_logits=raw_logits.to(dtype=orig_dtype),
+            pacing_schedule=pacing_schedule.to(dtype=orig_dtype),
+            target_gross=target_gross.to(dtype=orig_dtype),
+            flow_controls=z_1.to(dtype=orig_dtype),
+            cond_h=cond_h.to(dtype=orig_dtype),
+            quantiles=quantiles.to(dtype=orig_dtype),
+            var_eta=var_eta.to(dtype=orig_dtype),
+            dro_cvar_est=dro_cvar_est.to(dtype=orig_dtype),
+        )
+
+    def compute_dro_flow_simpo_loss(
+        self,
+        out: dict[str, torch.Tensor],
+        *,
+        realized_net_return: torch.Tensor,
+        unfilled_delta: torch.Tensor,
+        win_controls: torch.Tensor,
+        lose_controls: torch.Tensor,
+        win_weights: torch.Tensor | None = None,
+        lose_weights: torch.Tensor | None = None,
+        advantage_weights: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute joint DRO-CVaR + Rectified Flow + VerifiableSimPO + Non-Completion loss.
+
+        Guarantees 100% live gradients across EVERY trainable parameter (0 syncs).
+        """
+        cond_h = out["cond_h"]
+        z_1 = out["flow_controls"]
+        quantiles = out["quantiles"]
+        var_eta = out["var_eta"]
+        dro_cvar_est = out["dro_cvar_est"]
+        w_pred = out["target_weights"]
+        p_pred = out["pacing_schedule"]
+        target_gross = out["target_gross"]
+
+        bsz = int(z_1.shape[0])
+        dev, dt = z_1.device, z_1.dtype
+
+        r_net = _sanitize(realized_net_return.to(device=dev, dtype=dt).reshape(bsz))
+        unfilled = _sanitize(unfilled_delta.to(device=dev, dtype=dt))
+        z_win = _sanitize(win_controls.to(device=dev, dtype=dt))
+        z_lose = _sanitize(lose_controls.to(device=dev, dtype=dt))
+
+        # 1. Advantage-Weighted Rectified Flow Matching Loss toward verified winning controls
+        z0 = torch.zeros_like(z_win)
+        tau = torch.rand(bsz, device=dev, dtype=dt, generator=generator)
+        z_tau = (1.0 - tau.unsqueeze(-1)) * z0 + tau.unsqueeze(-1) * z_win
+        pred_vel = self.velocity(z_tau, tau, cond_h)
+        target_vel = z_win - z0
+        flow_mse = (pred_vel - target_vel).square().mean(dim=-1)
+        if advantage_weights is not None:
+            w_adv = _sanitize(advantage_weights.to(device=dev, dtype=dt).reshape(bsz)).clamp_min(
+                0.1
+            )
+            w_adv = w_adv / w_adv.mean().clamp_min(1e-6)
+            loss_flow = (flow_mse * w_adv).mean()
+        else:
+            loss_flow = flow_mse.mean()
+
+        # 2. VerifiableSimPO Preference Contrastive Loss (pull toward winner, repel hard negative)
+        dist_win_c = (z_1 - z_win).square().mean(dim=-1)
+        dist_lose_c = (z_1 - z_lose).square().mean(dim=-1)
+        if win_weights is not None and lose_weights is not None and int(w_pred.shape[1]) > 0:
+            ww = _sanitize(win_weights.to(device=dev, dtype=dt))
+            wl = _sanitize(lose_weights.to(device=dev, dtype=dt))
+            dist_win_w = (w_pred - ww).square().mean(dim=-1)
+            dist_lose_w = (w_pred - wl).square().mean(dim=-1)
+            margin_raw = (dist_lose_c - dist_win_c) + 4.0 * (dist_lose_w - dist_win_w)
+        else:
+            margin_raw = dist_lose_c - dist_win_c
+        simpo_logits = float(self.cfg.simpo_beta) * (margin_raw - float(self.cfg.simpo_margin))
+        loss_simpo = -F.logsigmoid(simpo_logits).mean()
+
+        # 3. Distributional Quantile Huber Calibration + Rockafellar-Uryasev DRO-CVaR Constraint
+        taus = self._quantile_taus.to(device=dev, dtype=dt)
+        td_err = r_net.unsqueeze(-1) - quantiles  # [B, K_q]
+        abs_e = td_err.abs()
+        huber = torch.where(abs_e <= 1.0, 0.5 * td_err.square(), abs_e - 0.5)
+        q_weight = (taus.unsqueeze(0) - (td_err.detach() < 0.0).to(dtype=dt)).abs()
+        loss_quantile = (q_weight * huber).mean()
+
+        realized_loss = -r_net
+        alpha = float(self.cfg.cvar_alpha)
+        ru_emp = var_eta + F.relu(realized_loss - var_eta) / max(1.0 - alpha, 1e-3)
+        loss_ru_var = ru_emp.mean()
+
+        lam = self.cvar_dual_lambda.to(device=dev, dtype=dt).clamp(0.0, 20.0)
+        cvar_excess = F.relu(dro_cvar_est - float(self.cfg.cvar_budget))
+        loss_cvar_constraint = lam * cvar_excess.mean() + 0.5 * cvar_excess.square().mean()
+
+        # 4. Execution Pacing & Non-Completion Reg (live grads on pacing_head & gross_head!)
+        # Penalizes unfilled carryover inversely to pacing (faster pacing as carryover grows)
+        # AND penalizes excessive pacing under elevated CVaR risk!
+        if int(p_pred.shape[1]) > 0:
+            carry_mag = unfilled.abs()
+            non_comp_term = (carry_mag * (1.0 - p_pred)).mean()
+            cautious_pace_term = (
+                p_pred.square().mean(dim=-1) * (0.05 + F.relu(dro_cvar_est))
+            ).mean()
+            loss_pacing = 2.0 * non_comp_term + cautious_pace_term
+            # Direct differentiable utility surrogate anchoring raw_weight_logits + gross_head
+            w_utility = (
+                -(w_pred * unfilled.detach()).sum(dim=-1).mean() * 0.05
+                + 0.02 * (target_gross - float(self.cfg.rules.gross_floor) - 0.15).square().mean()
+            )
+        else:
+            loss_pacing = torch.zeros((), device=dev, dtype=dt)
+            w_utility = 0.02 * (target_gross - float(self.cfg.rules.gross_floor)).square().mean()
+
+        total_loss = (
+            loss_flow
+            + loss_simpo
+            + loss_quantile
+            + 0.25 * loss_ru_var
+            + loss_cvar_constraint
+            + loss_pacing
+            + w_utility
+        )
+        return dict(
+            total_loss=total_loss,
+            loss_flow=loss_flow,
+            loss_simpo=loss_simpo,
+            loss_quantile=loss_quantile,
+            loss_ru_var=loss_ru_var,
+            loss_cvar_constraint=loss_cvar_constraint,
+            loss_pacing=loss_pacing,
+            dro_cvar_mean=dro_cvar_est.mean(),
+            cvar_dual_lambda=lam,
+        )
+
+    @torch.no_grad()
+    def update_dual_multiplier(self, realized_cvar: torch.Tensor) -> torch.Tensor:
+        """Zero-sync dual ascent step for CVaR Lagrangian multiplier."""
+        excess = _sanitize(realized_cvar.detach().float().mean()) - float(self.cfg.cvar_budget)
+        new_lam = (self.cvar_dual_lambda + float(self.cfg.dual_lr) * excess).clamp(0.0, 20.0)
+        self.cvar_dual_lambda.copy_(new_lam)
+        return self.cvar_dual_lambda.clone()
+
+    @torch.no_grad()
+    def record_crisis_gradient(self) -> torch.Tensor:
+        """Store current crisis-regime gradient into OGP orthonormal basis (0 syncs)."""
+        return self.ogp.record_regime_gradient(list(self.parameters()))
+
+    @torch.no_grad()
+    def project_gradients_ogp_(self, *, proj_strength: float = 1.0) -> dict[str, torch.Tensor]:
+        """Project current gradients orthogonally to stored crisis subspace (0 syncs)."""
+        return self.ogp.project_gradients_(list(self.parameters()), proj_strength=proj_strength)
+
+
+# ---------------------------------------------------------------------------
+# 8. End-to-End Institutional Rollout & Audit Helper
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def run_institutional_rl_rollout(
+    env: InstitutionalMultiRegimeRLEnv,
+    policy: CausalDROFlowExecutionPolicy,
+    *,
+    batch_size: int = 10,
+    scenario_ids: torch.Tensor | None = None,
+    auditor: InstitutionalAntiRewardHackingAuditor | None = None,
+    seed: int = 7,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Run a full zero-sync rollout across scenarios and return `(trace, audit_report)`."""
+    gen = torch.Generator(device=env.device).manual_seed(int(seed))
+    obs = env.reset(batch_size=batch_size, scenario_ids=scenario_ids, generator=gen)
+
+    gross_rs, net1s, net2s, net3s, costs = [], [], [], [], []
+    gross_exps, proj_gross_exps, att_floors, pace_throttles = [], [], [], []
+    turns, viols, parts, scs = [], [], [], []
+    t1_blocks, lim_blocks, halt_blocks, ssr_blocks, adv_caps, delist_losses = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+
+    for _ in range(env.episode_len):
+        out = policy(
+            obs["state_vec"],
+            obs["asset_features"],
+            asset_mask=obs["asset_mask"],
+            adv_usd=obs["adv_phys"],
+            sigma_phys=obs["sigma_phys"],
+            w_prev=obs["w_prev"],
+        )
+        obs, _rew, _done, info = env.step_weights(
+            out["target_weights"], pacing_schedule=out["pacing_schedule"]
+        )
+        gross_rs.append(info["gross_return"])
+        net1s.append(info["net_return_1x"])
+        net2s.append(info["net_return_2x"])
+        net3s.append(info["net_return_3x"])
+        costs.append(info["total_cost_1x"])
+        gross_exps.append(info["gross_exposure"])
+        proj_gross_exps.append(info["weights_projected"].abs().sum(dim=-1))
+        att_floors.append(info["attainable_gross_floor"])
+        pace_throttles.append(info["pacing_throttled_vol"])
+        turns.append(info["turnover"])
+        viols.append(info["post_proj_violation_rate"])
+        parts.append(info["max_participation_realized"])
+        scs.append(info["scenario_ids"])
+        t1_blocks.append(info["t_plus_1_blocked_vol"])
+        lim_blocks.append(info["limit_blocked_vol"])
+        halt_blocks.append(info["halt_blocked_vol"])
+        ssr_blocks.append(info["ssr_blocked_vol"])
+        adv_caps.append(info["adv_capped_vol"])
+        delist_losses.append(info["delisting_loss"])
+
+    trace = dict(
+        gross_returns=torch.stack(gross_rs, dim=0),
+        net_returns_1x=torch.stack(net1s, dim=0),
+        net_returns_2x=torch.stack(net2s, dim=0),
+        net_returns_3x=torch.stack(net3s, dim=0),
+        total_cost_1x=torch.stack(costs, dim=0),
+        gross_exposure=torch.stack(gross_exps, dim=0),
+        projected_gross_exposure=torch.stack(proj_gross_exps, dim=0),
+        attainable_gross_floor=torch.stack(att_floors, dim=0),
+        pacing_throttled_vol=torch.stack(pace_throttles, dim=0),
+        turnover=torch.stack(turns, dim=0),
+        post_proj_violation_rate=torch.stack(viols, dim=0),
+        max_participation_realized=torch.stack(parts, dim=0),
+        scenario_ids=torch.stack(scs, dim=0),
+        t_plus_1_blocked_vol=torch.stack(t1_blocks, dim=0),
+        limit_blocked_vol=torch.stack(lim_blocks, dim=0),
+        halt_blocked_vol=torch.stack(halt_blocks, dim=0),
+        ssr_blocked_vol=torch.stack(ssr_blocks, dim=0),
+        adv_capped_vol=torch.stack(adv_caps, dim=0),
+        delisting_loss=torch.stack(delist_losses, dim=0),
+    )
+    aud = auditor or InstitutionalAntiRewardHackingAuditor(
+        AntiRewardHackingConfig(gross_floor=env.cfg.rules.gross_floor)
+    )
+    report = aud.audit_rollout_trace(trace, rules=env.cfg.rules)
+    return trace, report

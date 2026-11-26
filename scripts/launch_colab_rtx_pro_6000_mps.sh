@@ -50,12 +50,26 @@ SEEDS="42,43,44"
 EPOCHS=0
 STOP_MODE="adaptive_learning"
 MIN_EPOCHS=4
-MAX_EPOCHS=60
+MAX_EPOCHS=500
+MAX_EPOCHS_SAFETY=500
 PATIENCE=4
 WARMDOWN_EPOCHS=3
 ENABLE_JEPA_PRETRAIN=0
 ENABLE_NEGATIVE_AWARE=1
+ENABLE_NOISE_PURITY=1
+ENABLE_WAVE7_NOISE_REJECTION=1
+ENABLE_INTERLOOP=1
+ENABLE_CONSCIOUS=1
+ENABLE_GAUGE=1
+ENABLE_WAVE6B_RL=1
+ENABLE_WAVE6C_POST=1
 ENABLE_AUTOSIZE=0
+GPU_PRELOAD_SESSIONS=0
+TARGET_VRAM_UTIL="0.85"
+GROSS_FLOOR="0.65"
+NODE_ID=""
+SUITE="${MARS_TITAN_SUITE:-}"
+INNOVATIONS_OFF=0
 RL_UPDATES=400
 CERT_BOOT=2000
 CCU_BUDGET=2000
@@ -66,6 +80,8 @@ STRICT_FAIL_ON_2024=0
 DRY_RUN=0
 DEVICE="cuda:0"
 MATERIALIZATION_ROOT="${DEFAULT_MAT_ROOT}"
+EXTERNAL_MULTIMODAL_DIR="${MARS_TITAN_EXTERNAL_MULTIMODAL_DIR:-}"
+MASTER_V8_DIR="${MARS_TITAN_MASTER_V8_DIR:-}"
 OUTPUT_ROOT="${REPO_ROOT}/artifacts/rtx_pro_6000_campaign"
 STAGE6_SCRIPT="${REPO_ROOT}/scripts/train_and_certify_5families_fp32.py"
 WAVE6_SCRIPT="${REPO_ROOT}/scripts/run_wave6_f5_sandbox_fp32.py"
@@ -90,12 +106,33 @@ Options:
   --epochs N                                Override fixed epochs (0 = manifest/regime default)
   --stop-mode {adaptive_learning,fixed}     Pillar-4 convergence stopping (default: adaptive_learning)
   --min-epochs N                            Anti-underfitting minimum epochs (default: 4)
-  --max-epochs N                            Adaptive stopping safety ceiling (default: 60)
+  --max-epochs N                            Adaptive stopping ceiling override (default: 500)
+  --max-epochs-safety N                     Uncapped adaptive stopping safety ceiling (default: 500)
   --patience N                              Val plateau patience before warmdown (default: 4)
   --warmdown-epochs N                       Phase-2 WSD warmdown epochs (default: 3)
+  --node-id ID                              Dual-node isolation ID (e.g. node_a_us, node_b_cn)
+  --suite MODE                              Suite preset (full_tfm_ablation|champions|baselines_only|rl_only)
   --enable-jepa-pretrain                    Enable strictly unlabeled dynamic JEPA pretraining
-  --enable-negative-aware                   Enable Dual-Polarity Negative-Aware paradigm (default: ON; OFF under innovations=off)
+  --enable-negative-aware                   Enable Dual-Polarity Negative-Aware paradigm (default: ON)
   --no-enable-negative-aware                Disable Dual-Polarity Negative-Aware paradigm
+  --enable-noise-purity                     Enable Wave-7B 16-feature Noise-Purity D3 engine (default: ON)
+  --no-enable-noise-purity                  Disable Wave-7B Noise-Purity features
+  --enable-wave7-noise-rejection            Enable Wave-7A Extreme Noise Disentanglement (default: ON)
+  --no-enable-wave7-noise-rejection         Disable Wave-7A Extreme Noise Disentanglement
+  --enable-interloop                        Enable Wave-7F Intermediate-Depth Interloop (default: ON)
+  --no-enable-interloop                     Disable Wave-7F Intermediate-Depth Interloop
+  --enable-consciousness                    Enable Wave-8B Consciousness Predictive Brain on *_conscious (default: ON)
+  --no-enable-consciousness                 Disable Wave-8B Consciousness Predictive Brain
+  --enable-riemannian-gauge                 Enable Wave-8D Riemannian Gauge Equivariance on *_gauge (default: ON)
+  --no-enable-riemannian-gauge              Disable Wave-8D Riemannian Gauge Equivariance
+  --enable-wave6b-rl                        Enable Wave-6B Safe RL sandbox stage (default: ON)
+  --no-enable-wave6b-rl                     Disable Wave-6B Safe RL sandbox stage
+  --enable-wave6c-post                      Enable Wave-6C cal-only post-calibration (default: ON)
+  --no-enable-wave6c-post                   Disable Wave-6C post-calibration
+  --gross-floor FLOAT                       Mandatory anti-cash-hiding floor in [0.65, 1.0] (default: 0.65)
+  --innovations-off                         Disable ALL Wave-6/7 innovations for matched baselines
+  --gpu-preload-sessions                    Preload session tensors onto CUDA if within 84 GB safe VRAM floor
+  --target-vram-util FLOAT                  Target VRAM utilization ratio on sm_120 (default: 0.85, capped <= 84 GB)
   --enable-autosize                         Run uncapped full-dataset muP autosize+micro-HPO ahead of train_5fam in --stage all
   --rl-updates N                            RL training updates (default: 400)
   --cert-boot N                             Bootstrap resamples for 14-gate cert (default: 2000)
@@ -108,6 +145,8 @@ Options:
   --device DEV                              Torch device (default: cuda:0)
   --python-bin PATH                         Python interpreter override
   --materialization-root PATH               Read-only pre-2024 raw materialization root
+  --external-multimodal-dir PATH            Optional Wave-7J external PIT multimodal root (auto-OFF under --innovations-off)
+  --master-v8-dir PATH                      Optional Wave-8A Master v8 5-modality dataset root (auto-OFF under --innovations-off)
   --output-root PATH                        Campaign output root (checkpoints, logs, .npz, D3)
   --stage6-script PATH                      Path to train_and_certify_5families_fp32.py
   --wave6-script PATH                       Path to run_wave6_f5_sandbox_fp32.py
@@ -139,11 +178,32 @@ while [[ $# -gt 0 ]]; do
     --stop-mode) require_opt_arg "$1" "$#" "${2:-}"; STOP_MODE="$2"; shift 2 ;;
     --min-epochs) require_opt_arg "$1" "$#" "${2:-}"; MIN_EPOCHS="$2"; shift 2 ;;
     --max-epochs) require_opt_arg "$1" "$#" "${2:-}"; MAX_EPOCHS="$2"; shift 2 ;;
+    --max-epochs-safety) require_opt_arg "$1" "$#" "${2:-}"; MAX_EPOCHS_SAFETY="$2"; MAX_EPOCHS="$2"; shift 2 ;;
     --patience) require_opt_arg "$1" "$#" "${2:-}"; PATIENCE="$2"; shift 2 ;;
     --warmdown-epochs) require_opt_arg "$1" "$#" "${2:-}"; WARMDOWN_EPOCHS="$2"; shift 2 ;;
+    --node-id) require_opt_arg "$1" "$#" "${2:-}"; NODE_ID="$2"; shift 2 ;;
+    --suite) require_opt_arg "$1" "$#" "${2:-}"; SUITE="$2"; shift 2 ;;
     --enable-jepa-pretrain) ENABLE_JEPA_PRETRAIN=1; shift ;;
     --enable-negative-aware) ENABLE_NEGATIVE_AWARE=1; shift ;;
     --no-enable-negative-aware) ENABLE_NEGATIVE_AWARE=0; shift ;;
+    --enable-noise-purity) ENABLE_NOISE_PURITY=1; shift ;;
+    --no-enable-noise-purity) ENABLE_NOISE_PURITY=0; shift ;;
+    --enable-wave7-noise-rejection) ENABLE_WAVE7_NOISE_REJECTION=1; shift ;;
+    --no-enable-wave7-noise-rejection) ENABLE_WAVE7_NOISE_REJECTION=0; shift ;;
+    --enable-interloop) ENABLE_INTERLOOP=1; shift ;;
+    --no-enable-interloop) ENABLE_INTERLOOP=0; shift ;;
+    --enable-conscious|--enable-consciousness) ENABLE_CONSCIOUS=1; shift ;;
+    --no-enable-conscious|--no-enable-consciousness) ENABLE_CONSCIOUS=0; shift ;;
+    --enable-gauge|--enable-riemannian-gauge) ENABLE_GAUGE=1; shift ;;
+    --no-enable-gauge|--no-enable-riemannian-gauge) ENABLE_GAUGE=0; shift ;;
+    --enable-wave6b-rl) ENABLE_WAVE6B_RL=1; shift ;;
+    --no-enable-wave6b-rl) ENABLE_WAVE6B_RL=0; shift ;;
+    --enable-wave6c-post) ENABLE_WAVE6C_POST=1; shift ;;
+    --no-enable-wave6c-post) ENABLE_WAVE6C_POST=0; shift ;;
+    --gross-floor) require_opt_arg "$1" "$#" "${2:-}"; GROSS_FLOOR="$2"; shift 2 ;;
+    --innovations-off) INNOVATIONS_OFF=1; export MARS_TITAN_INNOVATIONS_MODE="off"; shift ;;
+    --gpu-preload-sessions) GPU_PRELOAD_SESSIONS=1; shift ;;
+    --target-vram-util) require_opt_arg "$1" "$#" "${2:-}"; TARGET_VRAM_UTIL="$2"; shift 2 ;;
     --enable-autosize) ENABLE_AUTOSIZE=1; shift ;;
     --rl-updates) require_opt_arg "$1" "$#" "${2:-}"; RL_UPDATES="$2"; shift 2 ;;
     --cert-boot) require_opt_arg "$1" "$#" "${2:-}"; CERT_BOOT="$2"; shift 2 ;;
@@ -155,6 +215,8 @@ while [[ $# -gt 0 ]]; do
     --device) require_opt_arg "$1" "$#" "${2:-}"; DEVICE="$2"; shift 2 ;;
     --python-bin) require_opt_arg "$1" "$#" "${2:-}"; PYTHON_BIN="$2"; shift 2 ;;
     --materialization-root) require_opt_arg "$1" "$#" "${2:-}"; MATERIALIZATION_ROOT="$2"; shift 2 ;;
+    --external-multimodal-dir) require_opt_arg "$1" "$#" "${2:-}"; EXTERNAL_MULTIMODAL_DIR="$2"; shift 2 ;;
+    --master-v8-dir) require_opt_arg "$1" "$#" "${2:-}"; MASTER_V8_DIR="$2"; shift 2 ;;
     --output-root) require_opt_arg "$1" "$#" "${2:-}"; OUTPUT_ROOT="$2"; shift 2 ;;
     --stage6-script) require_opt_arg "$1" "$#" "${2:-}"; STAGE6_SCRIPT="$2"; shift 2 ;;
     --wave6-script) require_opt_arg "$1" "$#" "${2:-}"; WAVE6_SCRIPT="$2"; shift 2 ;;
@@ -198,6 +260,7 @@ for _num_pair in \
   "epochs:${EPOCHS}" \
   "min-epochs:${MIN_EPOCHS}" \
   "max-epochs:${MAX_EPOCHS}" \
+  "max-epochs-safety:${MAX_EPOCHS_SAFETY}" \
   "patience:${PATIENCE}" \
   "warmdown-epochs:${WARMDOWN_EPOCHS}" \
   "rl-updates:${RL_UPDATES}" \
@@ -210,6 +273,46 @@ for _num_pair in \
     exit 2
   fi
 done
+
+if [[ -n "${SUITE}" ]]; then
+  case "${SUITE}" in
+    full_tfm_ablation|champions|baselines_only|rl_only)
+      export MARS_TITAN_SUITE="${SUITE}"
+      if [[ "${SUITE}" == "baselines_only" ]]; then
+        INNOVATIONS_OFF=1
+        export MARS_TITAN_INNOVATIONS_MODE="off"
+      fi
+      ;;
+    *) echo "[ERROR] Invalid --suite '${SUITE}' (expected full_tfm_ablation|champions|baselines_only|rl_only)" >&2; exit 2 ;;
+  esac
+fi
+
+if [[ "${INNOVATIONS_OFF}" -eq 1 || "${MARS_TITAN_INNOVATIONS_MODE:-on}" == "off" ]]; then
+  export MARS_TITAN_INNOVATIONS_MODE="off"
+  ENABLE_NEGATIVE_AWARE=0
+  ENABLE_NOISE_PURITY=0
+  ENABLE_WAVE7_NOISE_REJECTION=0
+  ENABLE_INTERLOOP=0
+  ENABLE_CONSCIOUS=0
+  ENABLE_GAUGE=0
+  ENABLE_WAVE6B_RL=0
+  ENABLE_WAVE6C_POST=0
+  ENABLE_JEPA_PRETRAIN=0
+  EXTERNAL_MULTIMODAL_DIR=""
+  MASTER_V8_DIR=""
+  unset MARS_TITAN_EXTERNAL_MULTIMODAL_DIR
+  unset MARS_TITAN_MASTER_V8_DIR
+fi
+
+"${PYTHON_BIN}" - "${GROSS_FLOOR}" "${TARGET_VRAM_UTIL}" <<'PY' || exit 2
+import sys
+gf = float(sys.argv[1])
+vu = float(sys.argv[2])
+if not (0.65 <= gf <= 1.0):
+    raise SystemExit(f"[FATAL] Anti-cash-hiding violation: --gross-floor={gf} must be in [0.65, 1.0]")
+if not (0.30 <= vu <= 0.90):
+    raise SystemExit(f"[FATAL] --target-vram-util={vu} must be in [0.30, 0.90]")
+PY
 
 if ! [[ "${SEEDS}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
   echo "[ERROR] --seeds must be comma-separated non-negative integers, got '${SEEDS}'" >&2
@@ -356,10 +459,30 @@ add_family_token() {
     F5|F5_SUPER_CHAMP) CHAMP_LIST+=("F5_super_champ") ;;
     F5_HOLONIC|F5_APEX_HOLONIC) CHAMP_LIST+=("F5_apex_holonic") ;;
     F5_ARSENAL32|F5_APEX_ARSENAL32) CHAMP_LIST+=("F5_apex_arsenal32") ;;
+    F5_NOISE|F5_APEX_NOISE_DISENTANGLED) CHAMP_LIST+=("F5_apex_noise_disentangled") ;;
+    F5_ULTIMATE|F5_APEX_ULTIMATE|F5_APEX_ULTIMATE_SOTA) CHAMP_LIST+=("F5_apex_ultimate_sota") ;;
+    F1_INTERLOOP) CHAMP_LIST+=("F1_interloop") ;;
+    F2_INTERLOOP) CHAMP_LIST+=("F2_interloop") ;;
+    F3_INTERLOOP) CHAMP_LIST+=("F3_interloop") ;;
+    F4_INTERLOOP) CHAMP_LIST+=("F4_interloop") ;;
+    F5_INTERLOOP|F5_APEX_INTERLOOP) CHAMP_LIST+=("F5_apex_interloop") ;;
+    INTERLOOP|ALL_INTERLOOP) CHAMP_LIST+=("F1_interloop" "F2_interloop" "F3_interloop" "F4_interloop" "F5_apex_interloop") ;;
+    F1_CONSCIOUS) CHAMP_LIST+=("F1_conscious") ;;
+    F2_CONSCIOUS) CHAMP_LIST+=("F2_conscious") ;;
+    F3_CONSCIOUS) CHAMP_LIST+=("F3_conscious") ;;
+    F4_CONSCIOUS) CHAMP_LIST+=("F4_conscious") ;;
+    F5_CONSCIOUS|F5_APEX_CONSCIOUS) CHAMP_LIST+=("F5_apex_conscious") ;;
+    CONSCIOUS|ALL_CONSCIOUS) CHAMP_LIST+=("F1_conscious" "F2_conscious" "F3_conscious" "F4_conscious" "F5_apex_conscious") ;;
+    F1_GAUGE) CHAMP_LIST+=("F1_gauge") ;;
+    F2_GAUGE) CHAMP_LIST+=("F2_gauge") ;;
+    F3_GAUGE) CHAMP_LIST+=("F3_gauge") ;;
+    F4_GAUGE) CHAMP_LIST+=("F4_gauge") ;;
+    F5_GAUGE|F5_APEX_GAUGE) CHAMP_LIST+=("F5_apex_gauge") ;;
+    GAUGE|ALL_GAUGE) CHAMP_LIST+=("F1_gauge" "F2_gauge" "F3_gauge" "F4_gauge" "F5_apex_gauge") ;;
     HOLONIC|ALL_HOLONIC) CHAMP_LIST+=("F2_holonic_multiscale" "F5_apex_holonic") ;;
     ARSENAL32|ALL_ARSENAL32) CHAMP_LIST+=("F4_arsenal32" "F5_apex_arsenal32") ;;
     *)
-      echo "[ERROR] Unknown family token '${1}' (expected all|F1|F2|F2_holonic_multiscale|F3|F4|F4_arsenal32|F5|F5_apex_holonic|F5_apex_arsenal32|holonic|arsenal32)" >&2
+      echo "[ERROR] Unknown family token '${1}' (expected all|F1..F5|*_interloop|holonic|arsenal32|F5_apex_noise_disentangled|F5_apex_ultimate_sota)" >&2
       exit 2
       ;;
   esac
@@ -376,7 +499,7 @@ if [[ "${#CHAMP_LIST[@]}" -eq 0 ]]; then
   exit 2
 fi
 if [[ "${MARS_TITAN_SUITE:-}" == "full_tfm_ablation" && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
-  CHAMP_LIST+=("F2_holonic_multiscale" "F5_apex_holonic" "F4_arsenal32" "F5_apex_arsenal32")
+  CHAMP_LIST+=("F2_holonic_multiscale" "F5_apex_holonic" "F4_arsenal32" "F5_apex_arsenal32" "F5_apex_noise_disentangled" "F5_apex_ultimate_sota" "F1_interloop" "F2_interloop" "F3_interloop" "F4_interloop" "F5_apex_interloop")
 fi
 if [[ "${INCLUDE_3MEM}" -eq 1 ]]; then
   CHAMP_LIST+=("3MEM_M5_baseline" "3MEM_M7_crown" "3MEM_M8_super_crown")
@@ -396,7 +519,7 @@ CHAMP_CSV="$(IFS=','; echo "${UNIQUE_CHAMPS[*]}")"
 # ------------------------------------------------------------------------------
 # 5. Manifest Parsing (Dynamic Per-Family Knobs) & CCU / VRAM Budget Estimator
 # ------------------------------------------------------------------------------
-MANIFEST_PLAN_JSON="$("${PYTHON_BIN}" - "${MANIFEST}" "${HW_TARGET}" "${PY_PRECISION}" "${MARKET}" "${CHAMP_CSV}" "${SEEDS}" "${EPOCHS}" "${MPS_WORKERS}" "${STAGE}" "${CCU_BUDGET}" "${STOP_MODE}" "${MIN_EPOCHS}" "${MAX_EPOCHS}" "${WARMDOWN_EPOCHS}" "${ENABLE_AUTOSIZE}" <<'PY'
+MANIFEST_PLAN_JSON="$("${PYTHON_BIN}" - "${MANIFEST}" "${HW_TARGET}" "${PY_PRECISION}" "${MARKET}" "${CHAMP_CSV}" "${SEEDS}" "${EPOCHS}" "${MPS_WORKERS}" "${STAGE}" "${CCU_BUDGET}" "${STOP_MODE}" "${MIN_EPOCHS}" "${MAX_EPOCHS}" "${WARMDOWN_EPOCHS}" "${ENABLE_AUTOSIZE}" "${GPU_PRELOAD_SESSIONS}" "${TARGET_VRAM_UTIL}" <<'PY'
 import gzip
 import json
 import sys
@@ -418,7 +541,9 @@ from pathlib import Path
     max_epochs_s,
     warmdown_epochs_s,
     enable_autosize_s,
-) = sys.argv[1:16]
+    gpu_preload_s,
+    target_vram_util_s,
+) = sys.argv[1:18]
 
 champs = [c.strip() for c in champ_csv.split(",") if c.strip()]
 seeds = [int(s.strip()) for s in seeds_csv.split(",") if s.strip()]
@@ -429,6 +554,8 @@ min_epochs_cfg = max(1, int(min_epochs_s))
 max_epochs_cfg = max(1, int(max_epochs_s))
 warmdown_epochs_cfg = max(0, int(warmdown_epochs_s))
 enable_autosize = int(enable_autosize_s)
+gpu_preload_req = int(gpu_preload_s) == 1
+target_vram_util = float(target_vram_util_s)
 markets = ["US", "CN"] if market_scope == "ALL" else [market_scope]
 
 VALID_MM_ARMS = {
@@ -449,6 +576,23 @@ defaults = {
     "F5_super_champ": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
     "F5_apex_holonic": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
     "F5_apex_arsenal32": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F5_apex_noise_disentangled": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F5_apex_ultimate_sota": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F1_interloop": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F2_interloop": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM0_base_set_fusion", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F3_interloop": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F4_interloop": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F5_apex_interloop": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F1_conscious": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F2_conscious": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM0_base_set_fusion", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F3_conscious": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F4_conscious": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F5_apex_conscious": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F1_gauge": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F2_gauge": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM0_base_set_fusion", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F3_gauge": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F4_gauge": dict(D=256, L=2, K=16, E=8, H=4, lr=8.0e-4, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM1_staleness_evidential", mm_arm_cn="MM3_full_cm_align_drop"),
+    "F5_apex_gauge": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
     "3MEM_M5_baseline": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
     "3MEM_M7_crown": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
     "3MEM_M8_super_crown": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
@@ -544,12 +688,16 @@ n_assets_mkt = {"US": 4213, "CN": 810}
 # Conservative FP32 ms/session baseline on sm_120 (RTX PRO 6000) vs sm_121 (GB10) at D=256
 base_ms_sess = {"sm_120": 42.0, "sm_121": 135.0}
 ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
-usable_vram_gb = 84.0 if hw_target == "sm_120" else 96.0
+# #598 Hard 84.0 GB safety floor on 96 GB sm_120 (>= 12.0 GB headroom)
+usable_vram_gb = min(84.0, round(96.0 * target_vram_util, 2)) if hw_target == "sm_120" else 96.0
 prec_mult = 1.0 if precision == "fp32_strict" else 0.72
+preload_gb_per_mkt = {"US": 18.0, "CN": 2.6}
 
 total_gpu_hours = 0.0
 peak_serial_vram_gb = 0.0
 peak_train_worker_vram_gb = 0.0
+max_d_planned = 0
+max_preload_gb = max(preload_gb_per_mkt[m] for m in markets) if gpu_preload_req else 0.0
 for mkt in markets:
     n_sess = sessions_per_mkt[mkt]
     n_ass = n_assets_mkt[mkt]
@@ -563,12 +711,26 @@ for mkt in markets:
         mkt_train_h = 0.0
         for cid in champs:
             cfg = resolved[mkt][cid]
-            d_scale = (cfg["D"] / 256.0) ** 1.35
+            d_val = int(cfg["D"])
+            max_d_planned = max(max_d_planned, d_val)
+            d_scale = (d_val / 256.0) ** 1.35
             l_scale = max(1.0, cfg["L"] / 2.0)
             k_scale = 0.85 + 0.15 * (cfg["K"] / 16.0)
             n_scale = max(0.35, n_ass / 4213.0)
             ms_s = base_ms_sess[hw_target] * d_scale * l_scale * k_scale * n_scale * prec_mult
-            if cid in ("F3_super_champ", "F5_super_champ", "F5_apex_holonic", "F5_apex_arsenal32"):
+            if cid in (
+                "F3_super_champ",
+                "F5_super_champ",
+                "F5_apex_holonic",
+                "F5_apex_arsenal32",
+                "F5_apex_noise_disentangled",
+                "F5_apex_ultimate_sota",
+                "F1_interloop",
+                "F2_interloop",
+                "F3_interloop",
+                "F4_interloop",
+                "F5_apex_interloop",
+            ):
                 ms_s *= 1.35
             est_ep = (
                 min(max_epochs_cfg, max(cfg["epochs"], min_epochs_cfg + warmdown_epochs_cfg + 4))
@@ -577,10 +739,15 @@ for mkt in markets:
             )
             run_h = (n_sess * est_ep * len(seeds) * ms_s / 1000.0) / 3600.0
             mkt_train_h += run_h
-            # Conservative FP32 peak VRAM per worker at N=4213..6000
-            vram_gb = (2.8 + 3.2 * (cfg["D"] / 256.0) * (n_ass / 4213.0) * (1.0 + 0.12 * (cfg["K"] / 16.0)))
+            # #598 Explicit O(D^2) weights+AdamW + O(N_full*D) activations + 1.25x frag margin for D>=768
+            grad_ckpt = d_val >= 768
+            act_gb = 3.2 * (d_val / 256.0) * l_scale * (n_ass / 4213.0) * (1.0 + 0.12 * (cfg["K"] / 16.0))
+            if grad_ckpt:
+                act_gb *= 0.52
+            param_opt_gb = 0.65 * ((d_val / 256.0) ** 2.0) * l_scale * (0.90 + 0.10 * (cfg["E"] / 8.0))
+            frag_m = 1.25 if d_val >= 768 else 1.0
+            vram_gb = (2.2 + act_gb + param_opt_gb) * frag_m
             peak_train_worker_vram_gb = max(peak_train_worker_vram_gb, vram_gb)
-        # Parallel MPS efficiency factor (~0.82 scaling across packed workers)
         eff_par = min(mps_workers, max(1, len(champs)))
         eff_speedup = 1.0 + 0.82 * (eff_par - 1.0)
         total_gpu_hours += mkt_train_h / eff_speedup
@@ -591,9 +758,33 @@ for mkt in markets:
         total_gpu_hours += 0.25
         peak_serial_vram_gb = max(peak_serial_vram_gb, 3.0)
 
-eff_vram_par = min(mps_workers, max(1, len(champs))) if stage in ("train_5fam", "all") else 1
-packed_vram_gb = max(peak_serial_vram_gb, peak_train_worker_vram_gb * eff_vram_par)
-peak_worker_vram_gb = max(peak_serial_vram_gb, peak_train_worker_vram_gb)
+# #598 / #660 Automatic zero-OOM safeguard on sm_120 (<= 84.0 GB, >= 12.0 GB headroom)
+# Each forked Stage-2 OS worker preloads its own CUDA copy if --gpu-preload-sessions is on,
+# so preload MUST be budgeted PER WORKER (W * (worker + preload)), and MPS pinned memory limit
+# floor(usable / W) MUST be >= ceil(worker_total) to prevent single-worker OOM.
+import math
+eff_gpu_preload = gpu_preload_req
+eff_mps_workers = mps_workers
+force_grad_ckpt = max_d_planned >= 768
+eff_vram_par = min(eff_mps_workers, max(1, len(champs))) if stage in ("train_5fam", "all") else 1
+# Never allow per-process GPU preloading across >1 concurrent MPS workers (multiplies VRAM by W)
+if eff_vram_par > 1 and eff_gpu_preload:
+    eff_gpu_preload = False
+worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if eff_gpu_preload else 0.0)
+packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
+if packed_vram_gb > usable_vram_gb and eff_gpu_preload:
+    eff_gpu_preload = False
+    worker_total_gb = peak_train_worker_vram_gb
+    packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
+while eff_mps_workers > 1:
+    per_w_limit = int(usable_vram_gb // eff_mps_workers)
+    if packed_vram_gb <= usable_vram_gb and per_w_limit >= int(math.ceil(worker_total_gb * 1.05)):
+        break
+    eff_mps_workers -= 1
+    eff_vram_par = min(eff_mps_workers, max(1, len(champs))) if stage in ("train_5fam", "all") else 1
+    worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if (eff_gpu_preload and eff_vram_par == 1) else 0.0)
+    packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
+peak_worker_vram_gb = max(peak_serial_vram_gb, worker_total_gb)
 est_ccu = total_gpu_hours * ccu_rate
 budget_ok = (hw_target != "sm_120") or (est_ccu <= ccu_budget)
 vram_ok = packed_vram_gb <= usable_vram_gb
@@ -606,7 +797,10 @@ out = dict(
     markets=markets,
     champions=champs,
     seeds=seeds,
-    mps_workers=mps_workers,
+    mps_workers=eff_mps_workers,
+    requested_mps_workers=mps_workers,
+    eff_gpu_preload=eff_gpu_preload,
+    force_grad_ckpt=force_grad_ckpt,
     est_wall_hours=round(total_gpu_hours, 2),
     ccu_per_hour=ccu_rate,
     est_ccu=round(est_ccu, 1),
@@ -623,7 +817,7 @@ PY
 )"
 
 # Extract summary scalars & render resolved per-family table cleanly
-read -r MANIFEST_LOADED EST_WALL_H EST_CCU BUDGET_OK EST_WORKER_VRAM EST_PACKED_VRAM VRAM_OK < <(
+read -r MANIFEST_LOADED EST_WALL_H EST_CCU BUDGET_OK EST_WORKER_VRAM EST_PACKED_VRAM VRAM_OK EFF_MPS_WORKERS EFF_GPU_PRELOAD FORCE_GRAD_CKPT < <(
   "${PYTHON_BIN}" - "${MANIFEST_PLAN_JSON}" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -635,9 +829,26 @@ print(
     d["est_peak_worker_vram_gb"],
     d["est_packed_vram_gb"],
     d["vram_ok"],
+    d["mps_workers"],
+    1 if d["eff_gpu_preload"] else 0,
+    1 if d["force_grad_ckpt"] else 0,
 )
 PY
 )
+if [[ "${EFF_MPS_WORKERS}" -lt "${MPS_WORKERS}" ]]; then
+  echo "[VRAM-GUARD] Auto-stepped MPS workers ${MPS_WORKERS} -> ${EFF_MPS_WORKERS} to stay <= ${USABLE_VRAM_GB} GB (zero-OOM)"
+  MPS_WORKERS="${EFF_MPS_WORKERS}"
+  if [[ "${MPS_WORKERS}" -le 1 ]]; then
+    USE_MPS=0
+  fi
+fi
+if [[ "${GPU_PRELOAD_SESSIONS}" -eq 1 && "${EFF_GPU_PRELOAD}" -eq 0 ]]; then
+  echo "[VRAM-GUARD] Auto-disabled --gpu-preload-sessions -> ZeroCopySessionStore pinned async streaming (<= ${USABLE_VRAM_GB} GB safe floor)"
+fi
+GPU_PRELOAD_SESSIONS="${EFF_GPU_PRELOAD}"
+if [[ "${FORCE_GRAD_CKPT}" -eq 1 ]]; then
+  export MARS_TITAN_GRADIENT_CHECKPOINTING="1"
+fi
 
 echo "=============================================================================="
 echo " MARS-TITAN Dual-Blackwell Strict-FP32 Production Launcher"
@@ -705,11 +916,21 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+stop_mps_if_running() {
+  if [[ "${MPS_STARTED_BY_US}" -eq 1 ]] && command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
+    echo "[MPS] Shutting down nvidia-cuda-mps-control daemon (step-down to single worker)..."
+    echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true
+    MPS_STARTED_BY_US=0
+  fi
+  unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY CUDA_MPS_ACTIVE_THREAD_PERCENTAGE CUDA_MPS_PINNED_DEVICE_MEM_LIMIT
+}
+
 start_mps_if_needed() {
   if [[ "${USE_MPS}" -ne 1 ]]; then
+    stop_mps_if_running
     return 0
   fi
-  local mps_root="${OUTPUT_ROOT}/mps_runtime"
+  local mps_root="${OUTPUT_ROOT}/${NODE_ID:-default}/mps_runtime"
   export CUDA_MPS_PIPE_DIRECTORY="${mps_root}/pipe"
   export CUDA_MPS_LOG_DIRECTORY="${mps_root}/log"
   local pct=$(( 100 / MPS_WORKERS ))
@@ -815,7 +1036,7 @@ get_knob() {
   "${PYTHON_BIN}" - "${MANIFEST_PLAN_JSON}" "${mkt}" "${cid}" "${field}" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-val = data["resolved"][sys.argv[2]][sys.argv[3]][sys.argv[4]]
+val = data["resolved"][sys.argv[2]][sys.argv[3]].get(sys.argv[4], "None")
 if isinstance(val, (list, dict)):
     print(json.dumps(val, separators=(",", ":")))
 else:
@@ -875,17 +1096,91 @@ if isinstance(fams, dict) and mkt in plan.get("resolved", {}):
             cfg["mm_arm_override"] = True
         if "recency_half_life" in ov and ov["recency_half_life"] is not None:
             cfg["recency_half_life"] = max(0, int(ov["recency_half_life"]))
+        for _mk in ("interloop_k", "noise_deadzone_w", "w_crps", "w_churn", "asam_rho"):
+            if _mk in ov and ov[_mk] is not None:
+                cfg[_mk] = int(ov[_mk]) if _mk == "interloop_k" else float(ov[_mk])
 print(json.dumps(plan))
 PY
 )"
+}
+
+recompute_stage2_vram_and_mps_plan() {
+  # #660 P0-1: Re-run VRAM/MPS/preload/grad-ckpt guard AFTER Stage 1.5 autosize updates FAM_D
+  local mkt="$1"
+  local _recomp
+  _recomp="$("${PYTHON_BIN}" - "${MANIFEST_PLAN_JSON}" "${mkt}" "${USABLE_VRAM_GB}" "${MPS_WORKERS}" "${GPU_PRELOAD_SESSIONS}" "${HW_TARGET}" <<'PY'
+import json, math, sys
+plan = json.loads(sys.argv[1])
+mkt = sys.argv[2]
+usable_gb = float(sys.argv[3])
+req_w = max(1, int(sys.argv[4]))
+req_pre = int(sys.argv[5]) == 1
+hw_target = sys.argv[6]
+n_ass = 4213 if mkt == "US" else 810
+preload_gb = 18.0 if mkt == "US" else 3.5
+fams = plan.get("resolved", {}).get(mkt, {})
+max_d = 0
+peak_w = 0.0
+for cid, cfg in fams.items():
+    d_val = int(cfg["D"])
+    max_d = max(max_d, d_val)
+    l_scale = max(1.0, float(cfg["L"]) / 2.0)
+    grad_ckpt = d_val >= 768
+    act_gb = 3.2 * (d_val / 256.0) * l_scale * (n_ass / 4213.0) * (1.0 + 0.12 * (float(cfg["K"]) / 16.0))
+    if grad_ckpt:
+        act_gb *= 0.52
+    param_opt_gb = 0.65 * ((d_val / 256.0) ** 2.0) * l_scale * (0.90 + 0.10 * (float(cfg["E"]) / 8.0))
+    frag_m = 1.25 if d_val >= 768 else 1.0
+    vram_gb = (2.2 + act_gb + param_opt_gb) * frag_m
+    peak_w = max(peak_w, vram_gb)
+eff_w = 1 if hw_target == "sm_121" else min(req_w, max(1, len(fams)))
+eff_pre = req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
+worker_tot = peak_w + (preload_gb if eff_pre else 0.0)
+while eff_w > 1:
+    per_w_lim = int(usable_gb // eff_w)
+    if (worker_tot * eff_w) <= usable_gb and per_w_lim >= int(math.ceil(worker_tot * 1.05)):
+        break
+    eff_w -= 1
+    eff_pre = req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
+    worker_tot = peak_w + (preload_gb if eff_pre else 0.0)
+mem_lim = max(10, int(usable_gb // max(1, eff_w)))
+print(eff_w, 1 if eff_pre else 0, 1 if max_d >= 768 else 0, mem_lim, round(worker_tot, 2), round(worker_tot * eff_w, 2))
+PY
+  )"
+  local _ew _ep _gc _ml _wt _pt
+  read -r _ew _ep _gc _ml _wt _pt <<< "${_recomp}"
+  if [[ "${_ew}" -lt "${MPS_WORKERS}" ]]; then
+    echo "[VRAM-GUARD][POST-AUTOSIZE][${mkt}] Auto-stepped MPS workers ${MPS_WORKERS} -> ${_ew} (worker=${_wt} GB, packed=${_pt}/${USABLE_VRAM_GB} GB)"
+    MPS_WORKERS="${_ew}"
+    if [[ "${MPS_WORKERS}" -le 1 ]]; then
+      USE_MPS=0
+    fi
+  fi
+  if [[ "${GPU_PRELOAD_SESSIONS}" -eq 1 && "${_ep}" -eq 0 ]]; then
+    echo "[VRAM-GUARD][POST-AUTOSIZE][${mkt}] Auto-disabled --gpu-preload-sessions -> ZeroCopySessionStore"
+  fi
+  GPU_PRELOAD_SESSIONS="${_ep}"
+  if [[ "${_gc}" -eq 1 ]]; then
+    export MARS_TITAN_GRADIENT_CHECKPOINTING="1"
+  fi
+  if [[ "${USE_MPS}" -eq 1 ]]; then
+    local dev_idx="0"
+    if [[ "${DEVICE}" =~ ^cuda:([0-9]+)$ ]]; then
+      dev_idx="${BASH_REMATCH[1]}"
+    fi
+    local pct=$(( 100 / MPS_WORKERS ))
+    if [[ "${pct}" -lt 15 ]]; then pct=15; fi
+    export CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="${pct}"
+    export CUDA_MPS_PINNED_DEVICE_MEM_LIMIT="${dev_idx}=${_ml}G"
+  else
+    stop_mps_if_running
+  fi
 }
 
 # ------------------------------------------------------------------------------
 # 7. Pipeline Stage Executors (Strictly FM-8 Isolated Per Market)
 # ------------------------------------------------------------------------------
 PRIMARY_SEED="${SEEDS%%,*}"
-
-start_mps_if_needed
 
 for MKT in "${MARKETS_LIST[@]}"; do
   MKT_DIR="${OUTPUT_ROOT}/${MKT}"
@@ -932,6 +1227,11 @@ for MKT in "${MARKETS_LIST[@]}"; do
     if [[ "${STRICT_FAIL_ON_2024}" -eq 1 ]]; then
       D3_ARGS+=(--strict-fail-on-2024)
     fi
+    if [[ "${ENABLE_NOISE_PURITY}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+      D3_ARGS+=(--enable-noise-purity)
+    else
+      D3_ARGS+=(--no-enable-noise-purity)
+    fi
     run_cmd "enrich_d3:${MKT}" "${D3_ARGS[@]}"
   fi
 
@@ -947,13 +1247,58 @@ for MKT in "${MARKETS_LIST[@]}"; do
       --device "${DEVICE}"
       --usable-vram-gb "${USABLE_VRAM_GB}"
       --stop-mode "${STOP_MODE}"
+      --max-epochs-safety "${MAX_EPOCHS_SAFETY}"
+      --gross-floor "${GROSS_FLOOR}"
       --seed "${PRIMARY_SEED}"
       --output-dir "${AUTOSIZE_DIR}"
     )
-    if [[ "${ENABLE_NEGATIVE_AWARE}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
-      AUTOSIZE_ARGS+=(--enable-negative-aware)
+    if [[ -n "${NODE_ID}" ]]; then
+      AUTOSIZE_ARGS+=(--node-id "${NODE_ID}")
+    fi
+    if [[ -f "${D3_DIR}/manifest.json" ]]; then
+      AUTOSIZE_ARGS+=(--d3-manifest "${D3_DIR}/manifest.json" --require-full-history)
+    elif [[ "${DRY_RUN}" -eq 1 && "${STAGE}" == "all" ]]; then
+      AUTOSIZE_ARGS+=(--require-full-history)
+    fi
+    if [[ "${MARS_TITAN_INNOVATIONS_MODE:-on}" == "off" ]]; then
+      AUTOSIZE_ARGS+=(--innovations-off --no-enable-negative-aware --no-enable-noise-purity --no-enable-wave7-noise-rejection --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge)
     else
-      AUTOSIZE_ARGS+=(--no-enable-negative-aware)
+      if [[ "${ENABLE_NEGATIVE_AWARE}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-negative-aware)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-negative-aware)
+      fi
+      if [[ "${ENABLE_NOISE_PURITY}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-noise-purity)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-noise-purity)
+      fi
+      if [[ "${ENABLE_WAVE7_NOISE_REJECTION}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-wave7-noise-rejection)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-wave7-noise-rejection)
+      fi
+      if [[ "${ENABLE_INTERLOOP}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-interloop)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-interloop)
+      fi
+      if [[ "${ENABLE_CONSCIOUS}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-consciousness)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-consciousness)
+      fi
+      if [[ "${ENABLE_GAUGE}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-riemannian-gauge)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-riemannian-gauge)
+      fi
+      if [[ -n "${EXTERNAL_MULTIMODAL_DIR}" ]]; then
+        AUTOSIZE_ARGS+=(--external-multimodal-dir "${EXTERNAL_MULTIMODAL_DIR}")
+      fi
+      if [[ -n "${MASTER_V8_DIR}" ]]; then
+        AUTOSIZE_ARGS+=(--master-v8-dir "${MASTER_V8_DIR}")
+      fi
     fi
     run_cmd "full_dataset_autosize:${MKT}" "${AUTOSIZE_ARGS[@]}"
   fi
@@ -963,14 +1308,17 @@ for MKT in "${MARKETS_LIST[@]}"; do
   if [[ "${STAGE}" == "train_5fam" || "${STAGE}" == "all" ]]; then
     if [[ -f "${LOCKED_AUTOSIZE_MANIFEST}" ]]; then
       merge_locked_autosize_manifest "${MKT}" "${LOCKED_AUTOSIZE_MANIFEST}"
-      echo "[AUTOSIZE->TRAIN][${MKT}] Reloaded locked manifest into Stage 2 knobs: ${LOCKED_AUTOSIZE_MANIFEST}"
+      recompute_stage2_vram_and_mps_plan "${MKT}"
+      echo "[AUTOSIZE->TRAIN][${MKT}] Reloaded locked manifest & re-packed MPS/VRAM guard: ${LOCKED_AUTOSIZE_MANIFEST}"
     elif [[ "${DRY_RUN}" -eq 1 && "${STAGE}" == "all" && "${ENABLE_AUTOSIZE}" -eq 1 ]]; then
-      echo "[DRY-RUN][autosize_handoff:${MKT}] Stage 2 will reload ${LOCKED_AUTOSIZE_MANIFEST} (D,L,K,E,H,lr,wd,recency_half_life)"
+      echo "[DRY-RUN][autosize_handoff:${MKT}] Stage 2 will reload ${LOCKED_AUTOSIZE_MANIFEST} & re-run VRAM/MPS guard (D,L,K,E,H,lr,wd,recency_half_life,Phase-B micro-HPO)"
     fi
   fi
 
   # ---- STAGE 2: 5-Family Strict-FP32 Training (MPS-Packed Up To MPS_WORKERS) ----
   if [[ "${STAGE}" == "train_5fam" || "${STAGE}" == "all" ]]; then
+    # Start or tear down MPS strictly AFTER post-autosize VRAM/MPS re-packing (#693 P0-1)
+    start_mps_if_needed
     RUNNING_PIDS=()
     FAIL_COUNT=0
     for CID in "${UNIQUE_CHAMPS[@]}"; do
@@ -988,6 +1336,11 @@ for MKT in "${MARKETS_LIST[@]}"; do
       FAM_RHL="$(get_knob "${MKT}" "${CID}" "recency_half_life")"
       FAM_EP="$(get_knob "${MKT}" "${CID}" "epochs")"
       FAM_W6A="$(get_knob "${MKT}" "${CID}" "wave6a")"
+      FAM_ILK="$(get_knob "${MKT}" "${CID}" "interloop_k")"
+      FAM_NDW="$(get_knob "${MKT}" "${CID}" "noise_deadzone_w")"
+      FAM_WCRPS="$(get_knob "${MKT}" "${CID}" "w_crps")"
+      FAM_WCHURN="$(get_knob "${MKT}" "${CID}" "w_churn")"
+      FAM_ASAM="$(get_knob "${MKT}" "${CID}" "asam_rho")"
 
       W6A_MAP_ARG=""
       if [[ "${FAM_W6A}" != "[]" && -n "${FAM_W6A}" ]]; then
@@ -1016,8 +1369,10 @@ for MKT in "${MARKETS_LIST[@]}"; do
         --stop-mode "${STOP_MODE}"
         --min-epochs "${MIN_EPOCHS}"
         --max-epochs "${MAX_EPOCHS}"
+        --max-epochs-safety "${MAX_EPOCHS_SAFETY}"
         --patience "${PATIENCE}"
         --warmdown-epochs "${WARMDOWN_EPOCHS}"
+        --gross-floor "${GROSS_FLOOR}"
         --max-assets 0
         --no-run-stage2
         --no-run-rl
@@ -1025,12 +1380,64 @@ for MKT in "${MARKETS_LIST[@]}"; do
         --out-gz "${FAM_GZ}"
         --npz-dir "${NPZ_DIR}"
         --cert-dir "${FAM_CERT_DIR}"
+        --artifact-dir "${MKT_DIR}/run_artifacts"
       )
-      if [[ "${ENABLE_JEPA_PRETRAIN}" -eq 1 ]]; then
+      if [[ -n "${NODE_ID}" ]]; then
+        CMD_ARGS+=(--node-id "${NODE_ID}")
+      fi
+      if [[ "${GPU_PRELOAD_SESSIONS}" -eq 1 ]]; then
+        CMD_ARGS+=(--gpu-preload-sessions)
+      fi
+      if [[ "${ENABLE_JEPA_PRETRAIN}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
         CMD_ARGS+=(--enable-jepa-pretrain)
       fi
       if [[ "${ENABLE_NEGATIVE_AWARE}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
         CMD_ARGS+=(--enable-negative-aware)
+      fi
+      if [[ "${ENABLE_WAVE7_NOISE_REJECTION}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--enable-wave7-noise-rejection)
+      fi
+      if [[ "${ENABLE_INTERLOOP}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" && "${CID}" == *_interloop ]]; then
+        CMD_ARGS+=(--enable-interloop)
+      else
+        CMD_ARGS+=(--no-enable-interloop)
+      fi
+      if [[ "${ENABLE_CONSCIOUS}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" && "${CID}" == *_conscious ]]; then
+        CMD_ARGS+=(--enable-consciousness)
+      else
+        CMD_ARGS+=(--no-enable-consciousness)
+      fi
+      if [[ "${ENABLE_GAUGE}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" && "${CID}" == *_gauge ]]; then
+        CMD_ARGS+=(--enable-riemannian-gauge)
+      else
+        CMD_ARGS+=(--no-enable-riemannian-gauge)
+      fi
+      if [[ -n "${EXTERNAL_MULTIMODAL_DIR}" && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--external-multimodal-dir "${EXTERNAL_MULTIMODAL_DIR}")
+      fi
+      if [[ -n "${MASTER_V8_DIR}" && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--master-v8-dir "${MASTER_V8_DIR}")
+      fi
+      if [[ -f "${D3_DIR}/manifest.json" || ( "${DRY_RUN}" -eq 1 && "${STAGE}" == "all" ) ]]; then
+        CMD_ARGS+=(--d3-manifest "${D3_DIR}/manifest.json" --materialization-root "${MATERIALIZATION_ROOT}")
+      fi
+      if [[ "${FAM_D}" -ge 768 || "${MARS_TITAN_GRADIENT_CHECKPOINTING:-0}" == "1" ]]; then
+        CMD_ARGS+=(--gradient-checkpointing)
+      fi
+      if [[ -n "${FAM_ILK}" && "${FAM_ILK}" != "None" ]]; then
+        CMD_ARGS+=(--interloop-k "${FAM_ILK}")
+      fi
+      if [[ -n "${FAM_NDW}" && "${FAM_NDW}" != "None" ]]; then
+        CMD_ARGS+=(--noise-deadzone-w "${FAM_NDW}")
+      fi
+      if [[ -n "${FAM_WCRPS}" && "${FAM_WCRPS}" != "None" ]]; then
+        CMD_ARGS+=(--w-crps "${FAM_WCRPS}")
+      fi
+      if [[ -n "${FAM_WCHURN}" && "${FAM_WCHURN}" != "None" ]]; then
+        CMD_ARGS+=(--w-churn "${FAM_WCHURN}")
+      fi
+      if [[ -n "${FAM_ASAM}" && "${FAM_ASAM}" != "None" ]]; then
+        CMD_ARGS+=(--asam-rho "${FAM_ASAM}")
       fi
       if [[ "${FAM_LR_OV}" == "True" ]]; then
         CMD_ARGS+=(--base-lr "${FAM_LR}")
@@ -1048,9 +1455,11 @@ for MKT in "${MARKETS_LIST[@]}"; do
         CMD_ARGS+=(--wave6a-map "${W6A_MAP_ARG}")
       fi
       if [[ "${MARS_TITAN_INNOVATIONS_MODE:-on}" == "off" ]]; then
-        CMD_ARGS+=(--innovations-off)
+        CMD_ARGS+=(--innovations-off --no-enable-wave7-noise-rejection --no-enable-negative-aware --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge)
       fi
-      if [[ "${MARS_TITAN_ENABLE_WAVE6C_POST:-0}" == "1" ]]; then
+      if [[ "${ENABLE_WAVE6C_POST}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--enable-wave6c-post)
+      elif [[ "${MARS_TITAN_ENABLE_WAVE6C_POST:-0}" == "1" && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
         CMD_ARGS+=(--enable-wave6c-post)
       fi
 
@@ -1082,7 +1491,7 @@ for MKT in "${MARKETS_LIST[@]}"; do
   fi
 
   # ---- STAGE 3: Wave-6B Interactive Market Sandbox & Frontier RL (Incl. OOD US_2015) ----
-  if [[ "${STAGE}" == "wave6b_rl" || "${STAGE}" == "all" ]]; then
+  if [[ ( "${STAGE}" == "wave6b_rl" || "${STAGE}" == "all" ) && "${ENABLE_WAVE6B_RL}" -eq 1 ]]; then
     run_cmd "wave6b_rl:${MKT}" \
       "${PYTHON_BIN}" "${WAVE6_SCRIPT}" \
       --part wave6b_rl \

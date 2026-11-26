@@ -367,3 +367,203 @@ def test_f2_holonic_multiscale_and_f5_apex_holonic_variations_preserve_base_and_
     # Confirm F5 holonic tower parameters received live gradients
     assert m_hol.f5_head.holonic_tower.galaxy_proto_re.grad is not None
     assert float(m_hol.f5_head.holonic_tower.galaxy_proto_re.grad.abs().max()) > 0.0
+
+
+def test_wave7g_multitimescale_phase_persistence_panic_hysteresis_pc_and_dynamo() -> None:
+    """Verify Wave-7G persistence, panic hysteresis, PC mismatch, reset & 0 Dynamo breaks."""
+    torch.manual_seed(77)
+    cfg_v2 = HolonicMultiScaleConfig(
+        hidden_dim=32,
+        n_galaxies=16,
+        gamma_init=0.25,
+        use_phase_persistence=True,
+        gal_phase_decay=0.90,
+        hemi_phase_decay=0.95,
+        panic_alpha_up=0.40,
+        panic_alpha_down=0.08,
+        use_predictive_coding=True,
+    )
+    cfg_v1 = HolonicMultiScaleConfig(
+        hidden_dim=32,
+        n_galaxies=16,
+        gamma_init=0.25,
+        use_phase_persistence=False,
+        use_predictive_coding=False,
+    )
+    tower_v2 = MultiScaleHolonicPhaseTower(cfg_v2)
+    tower_v1 = MultiScaleHolonicPhaseTower(cfg_v1)
+    # Copy shared parameters so v2 vs v1 ablation is exact
+    v1_sd = tower_v1.state_dict()
+    for k, v in tower_v2.state_dict().items():
+        if k in v1_sd:
+            v1_sd[k].copy_(v)
+
+    # 1. Ablation opt-out: stateless & 100% live grads on remaining params
+    h0 = torch.randn(48, 32, requires_grad=True)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_v1, d_v1 = tower_v1(h0, return_waves=True)
+        (o_v1.square().mean() + 0.1 * d_v1["holonic_loss"]).backward()
+    assert float(d_v1["phase_persistence_active"].detach()) == 0.0
+    assert float(tower_v1.gal_phase_init_traces.abs().max()) == 0.0
+    assert float(tower_v1.uni_panic_init_traces.abs().max()) == 0.0
+    for name, p in tower_v1.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        assert float(p.grad.abs().max()) > 0.0, f"Zero grad in opt-out mode on {name}"
+
+    # 2. Multi-timescale persistence (tau_gal=10d < tau_hemi=21d) reduces macro-shock flicker
+    tower_v2.eval()
+    tower_v1.eval()
+    tower_v2.reset_memory()
+    g = torch.Generator().manual_seed(909)
+    h_idio = torch.randn((64, 32), generator=g) * 0.6
+    macro_steady = torch.randn((1, 32), generator=g) * 1.2
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        # Establish steady macro/galaxy regime over 6 sessions with stable asset idio alpha
+        for _ in range(6):
+            h_sess = h_idio + macro_steady + 0.08 * torch.randn((64, 32), generator=g)
+            o2_prev, d2_prev = tower_v2(h_sess, return_waves=True)
+            o1_prev, d1_prev = tower_v1(h_sess, return_waves=True)
+        gal_before = tower_v2.gal_phase_re_traces.clone()
+        hemi_before = tower_v2.hemi_phase_re_traces.clone()
+        # Inject 1-day noisy macro phase-rotation shock while asset idiosyncratic alpha stays fixed
+        macro_shock = -macro_steady + 0.8 * torch.randn((1, 32), generator=g)
+        h_shock = h_idio + macro_shock
+        o2_shock, d2_shock = tower_v2(h_shock, return_waves=True)
+        o1_shock, d1_shock = tower_v1(h_shock, return_waves=True)
+    gal_shift = float((tower_v2.gal_phase_re_traces - gal_before).abs().mean())
+    hemi_shift = float((tower_v2.hemi_phase_re_traces - hemi_before).abs().mean())
+    assert gal_shift > 0.0 and hemi_shift > 0.0
+    # Hemisphere timescale (decay=0.95) evolves slower than Galaxy timescale (decay=0.90)
+    assert hemi_shift < gal_shift
+    # Predictive-coding waves returned with exact shapes & finite values
+    assert d2_shock["delta_asset_vs_galaxy"].shape == (64, 32)
+    assert d2_shock["delta_galaxy_vs_hemisphere"].shape == (64, 32)
+    assert torch.isfinite(d2_shock["delta_asset_vs_galaxy"]).all()
+    assert torch.isfinite(d2_shock["delta_galaxy_vs_hemisphere"]).all()
+    # Persistent v2 idiosyncratic residual & output flicker strictly less than stateless v1
+    idio_flicker_v2 = float((d2_shock["idio_residual"] - d2_prev["idio_residual"]).abs().mean())
+    idio_flicker_v1 = float((d1_shock["idio_residual"] - d1_prev["idio_residual"]).abs().mean())
+    assert idio_flicker_v2 < idio_flicker_v1
+    flicker_v2 = float((o2_shock - o2_prev).abs().mean())
+    flicker_v1 = float((o1_shock - o1_prev).abs().mean())
+    assert flicker_v2 < flicker_v1
+
+    # 3. Asymmetric panic hysteresis: fast onset (alpha_up=0.40) vs slow recovery (alpha_down=0.08)
+    tower_v2.reset_memory()
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        _, d_c0 = tower_v2(torch.randn((128, 32), generator=g))
+        h_p = torch.ones((128, 32)) + 0.02 * torch.randn((128, 32), generator=g)
+        _, d_p1 = tower_v2(h_p)
+        _, d_p2 = tower_v2(h_p)
+        _, d_p3 = tower_v2(h_p)
+        _, d_p4 = tower_v2(h_p)
+        # Sudden calm dead-cat bounce right after crisis
+        _, d_rec = tower_v2(torch.randn((128, 32), generator=g))
+    r_c0 = float(d_c0["r_scale3_universe_hyst"])
+    r_p1 = float(d_p1["r_scale3_universe_hyst"])
+    r_p4 = float(d_p4["r_scale3_universe_hyst"])
+    r_rec = float(d_rec["r_scale3_universe_hyst"])
+    onset_jump = r_p1 - r_c0
+    recovery_drop = r_p4 - r_rec
+    # Immediate Day-1 crash brake + fast hysteresis charge
+    assert float(d_p1["g_panic_brake_mean"]) < float(d_c0["g_panic_brake_mean"]) - 0.30
+    assert r_p4 > 0.78
+    # Slow recovery holds brake engaged on dead-cat bounce despite low instantaneous R_uni
+    assert float(d_rec["r_scale3_universe"]) < 0.35
+    assert r_rec > 0.68
+    assert float(d_rec["g_panic_brake_mean"]) < float(d_c0["g_panic_brake_mean"]) - 0.20
+    # Asymmetric rate check: onset jump >> single-step recovery drop
+    assert onset_jump > 3.0 * recovery_drop > 0.0
+
+    # 4. Exact 0.00e+00 multi-session future-mutation causality + reset_memory() reproducibility
+    seq = [torch.randn((32, 32), generator=g) for _ in range(4)]
+    seq_mut = [*seq[:3], seq[3] * 25.0 + 7.0]
+    tower_v2.reset_memory()
+    with torch.no_grad():
+        outs_a = [tower_v2(x)[0].clone() for x in seq]
+    tower_v2.reset_memory()
+    with torch.no_grad():
+        outs_b = [tower_v2(x)[0].clone() for x in seq_mut]
+    for t in range(3):
+        assert float((outs_a[t] - outs_b[t]).abs().max()) == 0.0
+    # Replaying after reset_memory() is bit-for-bit identical across epochs
+    tower_v2.reset_memory()
+    assert float(tower_v2.gal_phase_init_traces.abs().max()) == 0.0
+    assert float(tower_v2.hemi_phase_init_traces.abs().max()) == 0.0
+    assert float(tower_v2.uni_panic_init_traces.abs().max()) == 0.0
+    with torch.no_grad():
+        outs_c = [tower_v2(x)[0].clone() for x in seq]
+    for t in range(4):
+        assert float((outs_a[t] - outs_c[t]).abs().max()) == 0.0
+
+    # 5. reset_memory() delegation & epoch reproducibility on F2_holonic & F5_apex_holonic
+    f2 = build_family_model(
+        "nb_v2_fhrr_lgn_pi",
+        market="US",
+        family="holographic_brain",
+        hidden_dim=32,
+        max_cycles=2,
+        prices_dim=46,
+        fundamentals_dim=32,
+        macro_dim=24,
+        news_dim=32,
+        charts_dim=32,
+        physics_dim=24,
+        context_dim=12,
+        exposures_dim=9,
+        rmt_dim=5,
+    )
+    had_rm_before = hasattr(f2, "reset_memory")
+    handle = attach_holonic_multiscale_to_f2(f2, n_galaxies=16, gamma_init=0.20)
+    assert hasattr(f2, "reset_memory")
+    b1 = _make_batch(24, seed=501)
+    b2 = _make_batch(24, seed=502)
+    f2.eval()
+    f2.reset_memory()
+    reset_episodic_buffers(f2)
+    with torch.no_grad():
+        f2_a1 = f2(b1)["alpha"].clone()
+        f2_a2 = f2(b2)["alpha"].clone()
+    assert float(f2.holonic_phase_tower.gal_phase_init_traces.max()) == 1.0
+    f2.reset_memory()
+    reset_episodic_buffers(f2)
+    assert float(f2.holonic_phase_tower.gal_phase_init_traces.abs().max()) == 0.0
+    with torch.no_grad():
+        f2_b1 = f2(b1)["alpha"].clone()
+        f2_b2 = f2(b2)["alpha"].clone()
+    assert float((f2_a1 - f2_b1).abs().max()) == 0.0
+    assert float((f2_a2 - f2_b2).abs().max()) == 0.0
+    handle.detach()
+    assert hasattr(f2, "reset_memory") == had_rm_before
+
+    m_f5 = build_mars_titan_f5_apex_agentic(
+        "F5_apex_holonic", market="US", hidden_dim=32, use_fused_blackwell_kernels=False
+    )
+    m_f5.eval()
+    m_f5.reset_memory()
+    with torch.no_grad():
+        o5_1 = m_f5(b1)
+        o5_2 = m_f5(b2, state=o5_1["state"])
+    assert m_f5.f5_head.holonic_tower is not None
+    assert float(m_f5.f5_head.holonic_tower.gal_phase_init_traces.max()) == 1.0
+    assert float(m_f5.f5_head.holonic_tower.uni_panic_init_traces.max()) == 1.0
+    m_f5.reset_memory()
+    assert float(m_f5.f5_head.holonic_tower.gal_phase_init_traces.abs().max()) == 0.0
+    assert float(m_f5.f5_head.holonic_tower.hemi_phase_init_traces.abs().max()) == 0.0
+    assert float(m_f5.f5_head.holonic_tower.uni_panic_init_traces.abs().max()) == 0.0
+    with torch.no_grad():
+        o5_1_rep = m_f5(b1)
+        o5_2_rep = m_f5(b2, state=o5_1_rep["state"])
+    assert float((o5_1["alpha"] - o5_1_rep["alpha"]).abs().max()) == 0.0
+    assert float((o5_2["alpha"] - o5_2_rep["alpha"]).abs().max()) == 0.0
+
+    # 6. Zero torch.compile / Dynamo graph breaks on MultiScaleHolonicPhaseTower
+    tower_dyn = MultiScaleHolonicPhaseTower(cfg_v2)
+    tower_dyn.eval()
+    h_dyn = torch.randn(32, 32)
+    mm_dyn = torch.ones(32, 5)
+    explanation = torch._dynamo.explain(tower_dyn)(h_dyn, modality_mask=mm_dyn)
+    assert explanation.graph_break_count == 0, (
+        f"Unexpected Dynamo graph breaks ({explanation.graph_break_count}): "
+        f"{explanation.break_reasons}"
+    )

@@ -1,23 +1,32 @@
 """Lossless Strict-FP32 Blackwell Triton Kernels v2 (`sm_120` RTX PRO 6000 & `sm_121` GB10).
 
-Production port of ONLY the 3 forensically audited (`#452`), lossless strict IEEE-754 `FP32`
-Blackwell Triton kernels with all `#452` safety patches applied (`0` host-device syncs, `0`
-runtime `torch.tensor()`, `0` local register spills, `<= 96 KB` SMEM/CTA on both `sm_120` and
+Production suite of 5 forensically audited, lossless strict IEEE-754 `FP32` Blackwell Triton
+kernels (`D=256..2048 x N=4213..6000+`, `0` host-device syncs, `0` runtime `torch.tensor()`,
+`0` SASS/PTX local register spills, `0` atomics, `<= 96 KB` SMEM/CTA on both `sm_120` and
 `sm_121`, exact 1st- & 2nd-order HVP autograd):
 
   1. **`k1_assoc_delta_scan` (`fused_associative_delta_scan`, `AssociativeDeltaScanV2`)**:
      Neumaier-compensated associative fast-weight delta-rule scan (`29.1x-33.7x` strict FP32)
-     with `#452` P1 OOB dummy-slot isolation (`[cap + 1, ...]`) preventing `-1`/OOB IDs from
-     clobbering valid `asset_id=0`.
+     with `#452` P1 OOB dummy-slot isolation (`[cap + 1, ...]`), wide-head zero-spill
+     (`num_warps=8`) Blackwell autotuning, and `N=0/1/prime/non-contiguous` safety.
   2. **`k2_unitary_rotor` (`fused_unitary_rotor_gate_readout`, `UnitaryRotorReadoutV2`)**:
      0-FFT planar 2D unitary rotor binding + missingness-safe multimodal gating + fused RMSNorm
-     (`17.2x-20.4x` strict FP32) with `#452` P1 NaN-leak fix (`l_fin`/`weights > 0` in `valid_m`
-     across Triton fwd, Triton bwd, and PyTorch bwd) and `#452` P2 zero-runtime-`torch.tensor()`
-     fix (`ones_like`/`zeros_like`).
+     (`17.2x-20.4x` strict FP32) with `#452` P1 NaN-leak fix, `#452` P2 zero-runtime-tensor fix,
+     and wide `D=768..2048` (`BLOCK_P=512..1024`, `num_warps=8/16`) Blackwell autotuning.
   3. **`k3_xsec_robust_loss` (`fused_masked_robust_zscore_huber_tail_loss`,
      `CrossSectionalRobustLossV2`)**:
      Two-pass Sterbenz max-shift + Neumaier masked cross-sectional C-infinity Winsorized z-score
-     + weighted IC + asymmetric Pseudo-Huber + SquarePlus tail loss (`4.2x-6.1x` strict FP32).
+     + weighted IC + asymmetric Pseudo-Huber + SquarePlus tail loss with zero-spill Split-N and
+     single-CTA wide Blackwell autotuning.
+  4. **`k4_rmsnorm_silu_gate` (`fused_rmsnorm_silu_gate`, `FusedRMSNormSiLUGateV2`)**:
+     Single-pass SRAM `RMSNorm(silu(gate) * up, gamma, eps)` with FP64 `dim=0` `dgamma`
+     accumulation and wide `D=768..2048` (`num_warps=8/16`) Blackwell autotuning.
+  5. **`k5_fused_birkhoff_attnres_mix` (`fused_birkhoff_attnres_mix`,
+     `FusedBirkhoffAttnResMixV2`)**:
+     Single-pass SRAM fusion for Wave-7F Birkhoff-Polytope AttnRes stream RMSNorm + doubly-
+     stochastic `P in B_S` mixing + readout reduction + output RMSNorm + residual gated anchor
+     update (`O(N*D)` eliminating 4-6 `[N, S, D]`/`[N, D]` VRAM roundtrips at `N=6000, D=768..2048`,
+     exact FP64 `dim=0` parameter reductions, `<= 1e-6` FP32 parity, `0` register spills).
 
 Explicitly EXCLUDED (quarantined per `#452`): `CUDAGraphStaticStepRunner`.
 """
@@ -45,6 +54,8 @@ except Exception:  # pragma: no cover - entornos CPU sin triton
 MAX_DYNAMIC_SMEM_BYTES_SM12X: int = 98_304  # < 100 KB techo hardware en sm_120 y sm_121
 SCAN_CHUNK_STEPS: int = 8
 DEFAULT_CANONICAL_ASSET_CAPACITY: int = 32_768
+WIDE_MODEL_BENCHMARK_DIMS: tuple[int, ...] = (768, 1024, 1280, 1536, 2048)
+WIDE_MODEL_BENCHMARK_NS: tuple[int, ...] = (4213, 6000)
 
 FIDELITY_MODES: tuple[str, ...] = (
     "strict_fp32",
@@ -340,27 +351,29 @@ class DualBlackwellHardwareDispatcher:
         val_dim: int,
         dtype: torch.dtype = torch.float32,
     ) -> CarbonKernelLaunchConfig:
-        """Configuración para Kernel 1 (recurrencia asociativa delta en registros)."""
+        """Configuración para Kernel 1 (recurrencia asociativa delta sin spills en sm_120/121)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         block_k = _next_pow2(key_dim, minimum=16)
         if self.is_gb10:
-            # En GB10 (273 GB/s LPDDR5x, 48 SMs), mantener registros <= 32/hilo (cero spills)
+            # En GB10 (273 GB/s LPDDR5x, 48 SMs), mantener 0 spills ptxas-blackwell:
+            # w=8 cuando block_k * block_v >= 1024 elimina el spill de 40 B en bwd K=64,V=16!
             target_bv = 16 if block_k >= 64 or dtype == torch.float64 else 32
             block_v = min(_next_pow2(val_dim, minimum=16), target_bv)
-            num_warps = 4
-            num_stages = 1
+            num_warps = 8 if (block_k * block_v >= 1024 or dtype == torch.float64) else 4
+            num_stages = 1 if block_k >= 128 else 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
         elif self.is_rtx_pro_6000:
-            target_bv = 16 if dtype == torch.float64 else 32
+            # En SM120 (188 SMs, 128 MB L2), w=8 para tiles >= 1024 garantiza 0 spills en K=64..128
+            target_bv = 16 if (block_k >= 128 or dtype == torch.float64) else 32
             block_v = min(_next_pow2(val_dim, minimum=16), target_bv)
-            num_warps = 4 if block_k * block_v <= 1024 else 8
+            num_warps = 8 if (block_k * block_v >= 1024 or dtype == torch.float64) else 4
             num_stages = 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
         else:
             block_v = min(_next_pow2(val_dim, minimum=16), 16)
-            num_warps = 4
+            num_warps = 8 if block_k * block_v >= 1024 else 4
             num_stages = 1
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
@@ -390,7 +403,7 @@ class DualBlackwellHardwareDispatcher:
         dim: int,
         dtype: torch.dtype = torch.float32,
     ) -> CarbonKernelLaunchConfig:
-        """Configuración para Kernel 2 (álgebra de rotores planares 0-FFT + gate + RMS)."""
+        """Configuración para Kernel 2 (rotores planares 0-FFT + gate + RMS, D=128..2048)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         n_pairs = max(1, dim // 2)
         block_p = min(_next_pow2(n_pairs, minimum=16), 1024)
@@ -401,7 +414,14 @@ class DualBlackwellHardwareDispatcher:
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
         elif self.is_rtx_pro_6000:
-            num_warps = 8 if dim >= 256 else 4
+            # D in {256, 384, 512, 768, 1024} -> 8 warps; wide D >= 1280 (BLOCK_P=1024) -> 16 warps
+            # (baja regs bwd de 128 -> 40 en sm_120, 3x ocupación y 0 spills!)
+            if dim >= 1280 and dtype != torch.float64:
+                num_warps = 16
+            elif dim >= 256:
+                num_warps = 8
+            else:
+                num_warps = 4
             num_stages = 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
@@ -439,22 +459,22 @@ class DualBlackwellHardwareDispatcher:
         elem_bytes = 8 if dtype == torch.float64 else 4
         raw_pow2 = _next_pow2(n_assets, minimum=64)
         if self.is_gb10:
-            # Tesela contenida en registros para no expulsar caché L2 de 32 MB en GB10
+            # Tesela contenida en registros para no expulsar caché L2 de 32 MB en GB10 (0 spills)
             block_n = min(raw_pow2, 512 if dtype == torch.float64 else 1024)
-            num_warps = 4 if block_n <= 512 else 8
+            num_warps = 8 if block_n >= 1024 else 4
             num_stages = 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
         elif self.is_rtx_pro_6000:
-            # En SM120 (128 MB L2, 188 SMs), tesela ancha amortiza reducciones sobre N~2600
+            # En SM120 (128 MB L2, 188 SMs), w=8 para BLOCK_N>=1024 elimina spill de 48 B en N=2048
             block_n = min(raw_pow2, 1024 if dtype == torch.float64 else 2048)
-            num_warps = 4 if block_n <= 256 else 8
+            num_warps = 8 if block_n >= 512 else 4
             num_stages = 2
             stream_evict = "evict_last"
             reuse_evict = "evict_last"
         else:
             block_n = min(raw_pow2, 1024)
-            num_warps = 4
+            num_warps = 8 if block_n >= 1024 else 4
             num_stages = 1
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
@@ -483,10 +503,16 @@ class DualBlackwellHardwareDispatcher:
         dim: int,
         dtype: torch.dtype = torch.float32,
     ) -> CarbonKernelLaunchConfig:
-        """Configuración para Kernel 4 (RMSNorm + SiLU-Gate fusionado estricto FP32)."""
+        """Configuración para Kernel 4 (RMSNorm + SiLU-Gate fusionado estricto FP32, D<=2048)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         block_d = min(_next_pow2(dim, minimum=64), 2048)
-        num_warps = 8 if dim >= 256 else 4
+        if self.is_rtx_pro_6000 and dim >= 1280 and dtype != torch.float64:
+            # BLOCK_D=2048: w=16 reduce regs bwd 96 -> 36 en sm_120 con 0 spills
+            num_warps = 16
+        elif dim >= 256:
+            num_warps = 8
+        else:
+            num_warps = 4
         num_stages = 2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1
         smem_est = block_d * 3 * elem_bytes * num_stages
         if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
@@ -497,6 +523,42 @@ class DualBlackwellHardwareDispatcher:
             kernel_kind="fused_rmsnorm_silu_gate",
             block_primary=block_d,
             block_secondary=1,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            stream_eviction_policy="evict_first",
+            reuse_eviction_policy="evict_last",
+            estimated_smem_bytes=smem_est,
+            wave_cta_multiple=self.spec.sm_count,
+            compensated_fp32=self.compensated_fp32,
+        )
+
+    def select_birkhoff_attnres_mix_config(
+        self,
+        *,
+        n_streams: int,
+        dim: int,
+        dtype: torch.dtype = torch.float32,
+    ) -> CarbonKernelLaunchConfig:
+        """Configuración para Kernel 5 (Birkhoff-AttnRes stream RMSNorm + P-mix + OutNorm)."""
+        elem_bytes = 8 if dtype == torch.float64 else 4
+        block_d = min(_next_pow2(dim, minimum=64), 2048)
+        block_s = min(_next_pow2(max(n_streams, 1), minimum=16), 16)
+        if self.is_rtx_pro_6000 and dim >= 1280 and dtype != torch.float64:
+            num_warps = 16
+        elif dim >= 256:
+            num_warps = 8
+        else:
+            num_warps = 4
+        num_stages = 2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1
+        smem_est = (block_d * 3 + block_s * 4) * elem_bytes * num_stages
+        if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
+            num_stages = 1
+            smem_est = (block_d * 3 + block_s * 4) * elem_bytes
+        return CarbonKernelLaunchConfig(
+            profile_name=self.profile_name,
+            kernel_kind="fused_birkhoff_attnres_mix",
+            block_primary=block_d,
+            block_secondary=block_s,
             num_warps=num_warps,
             num_stages=num_stages,
             stream_eviction_policy="evict_first",
@@ -575,9 +637,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
+        i64 = tl.full([], 0, tl.int64)
 
-        s_stride_b = n_heads.to(tl.int64) * key_dim * val_dim
-        s_stride_h = key_dim.to(tl.int64) * val_dim
+        s_stride_b = (i64 + n_heads) * key_dim * val_dim
+        s_stride_h = (i64 + key_dim) * val_dim
         s_base = b_idx * s_stride_b + h_idx * s_stride_h
         kv_offs = k_offs[:, None] * val_dim + v_offs[None, :]
 
@@ -587,15 +650,15 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             s_val = tl.zeros([BLOCK_K, BLOCK_V], dtype=ACC_DTYPE)
         s_err = tl.zeros([BLOCK_K, BLOCK_V], dtype=ACC_DTYPE)
 
-        q_stride_b = seq_len.to(tl.int64) * n_heads * key_dim
-        q_stride_t = n_heads.to(tl.int64) * key_dim
-        v_stride_b = seq_len.to(tl.int64) * n_heads * val_dim
-        v_stride_t = n_heads.to(tl.int64) * val_dim
-        g_stride_b = seq_len.to(tl.int64) * n_heads
-        g_stride_t = n_heads.to(tl.int64)
+        q_stride_b = (i64 + seq_len) * n_heads * key_dim
+        q_stride_t = (i64 + n_heads) * key_dim
+        v_stride_b = (i64 + seq_len) * n_heads * val_dim
+        v_stride_t = (i64 + n_heads) * val_dim
+        g_stride_b = (i64 + seq_len) * n_heads
+        g_stride_t = i64 + n_heads
 
-        chk_stride_b = n_chunks.to(tl.int64) * n_heads * key_dim * val_dim
-        chk_stride_c = n_heads.to(tl.int64) * key_dim * val_dim
+        chk_stride_b = (i64 + n_chunks) * n_heads * key_dim * val_dim
+        chk_stride_c = (i64 + n_heads) * key_dim * val_dim
 
         for t in range(0, seq_len):
             if SAVE_BWD:
@@ -719,9 +782,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
+        i64 = tl.full([], 0, tl.int64)
 
-        s_stride_b = n_heads.to(tl.int64) * key_dim * val_dim
-        s_stride_h = key_dim.to(tl.int64) * val_dim
+        s_stride_b = (i64 + n_heads) * key_dim * val_dim
+        s_stride_h = (i64 + key_dim) * val_dim
         s_base = b_idx * s_stride_b + h_idx * s_stride_h
         kv_offs = k_offs[:, None] * val_dim + v_offs[None, :]
 
@@ -731,21 +795,21 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             g_val = tl.zeros([BLOCK_K, BLOCK_V], dtype=ACC_DTYPE)
         g_err = tl.zeros([BLOCK_K, BLOCK_V], dtype=ACC_DTYPE)
 
-        q_stride_b = seq_len.to(tl.int64) * n_heads * key_dim
-        q_stride_t = n_heads.to(tl.int64) * key_dim
-        v_stride_b = seq_len.to(tl.int64) * n_heads * val_dim
-        v_stride_t = n_heads.to(tl.int64) * val_dim
-        g_stride_b = seq_len.to(tl.int64) * n_heads
-        g_stride_t = n_heads.to(tl.int64)
+        q_stride_b = (i64 + seq_len) * n_heads * key_dim
+        q_stride_t = (i64 + n_heads) * key_dim
+        v_stride_b = (i64 + seq_len) * n_heads * val_dim
+        v_stride_t = (i64 + n_heads) * val_dim
+        g_stride_b = (i64 + seq_len) * n_heads
+        g_stride_t = i64 + n_heads
 
-        chk_stride_b = n_chunks.to(tl.int64) * n_heads * key_dim * val_dim
-        chk_stride_c = n_heads.to(tl.int64) * key_dim * val_dim
+        chk_stride_b = (i64 + n_chunks) * n_heads * key_dim * val_dim
+        chk_stride_c = (i64 + n_heads) * key_dim * val_dim
 
         ws_stride_b = CHUNK_T * s_stride_b
         ws_stride_s = s_stride_b
 
-        part_qk_tile = batch_size.to(tl.int64) * q_stride_b
-        part_g_tile = batch_size.to(tl.int64) * g_stride_b
+        part_qk_tile = (i64 + batch_size) * q_stride_b
+        part_g_tile = (i64 + batch_size) * g_stride_b
 
         for rev_c in range(0, n_chunks):
             c_idx = (n_chunks - 1) - rev_c
@@ -902,6 +966,283 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         g_init_out = (g_val + g_err) if COMPENSATED else g_val
         tl.store(ds_init_ptr + s_base + kv_offs, g_init_out, mask=mask_kv)
 
+    _K1_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=4, num_stages=1),
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=1),
+        triton.Config({}, num_warps=8, num_stages=2),
+    ]
+    # Wide-head K1 configs (BLOCK_K*BLOCK_V >= 1024): w=8 ONLY eliminates 40B/324B SASS spills!
+    _K1_WIDE_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=8, num_stages=1),
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+    ]
+
+    @triton.autotune(
+        configs=_K1_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["seq_len", "n_heads", "key_dim", "val_dim"],
+    )
+    @triton.jit
+    def _associative_delta_scan_fwd_autotuned(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        alpha_ptr,
+        beta_ptr,
+        mask_ptr,
+        s0_ptr,
+        out_ptr,
+        s_final_ptr,
+        v_hat_ptr,
+        s_chk_ptr,
+        s_chk_err_ptr,
+        seq_len,
+        n_heads,
+        key_dim,
+        val_dim,
+        n_chunks,
+        HAS_INIT: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        COMPENSATED: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        CHUNK_T: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        _associative_delta_scan_fwd_kernel(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            alpha_ptr,
+            beta_ptr,
+            mask_ptr,
+            s0_ptr,
+            out_ptr,
+            s_final_ptr,
+            v_hat_ptr,
+            s_chk_ptr,
+            s_chk_err_ptr,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_INIT=HAS_INIT,
+            HAS_MASK=HAS_MASK,
+            SAVE_BWD=SAVE_BWD,
+            COMPENSATED=COMPENSATED,
+            IS_FP64=IS_FP64,
+            CHUNK_T=CHUNK_T,
+            BLOCK_K=BLOCK_K,
+            BLOCK_V=BLOCK_V,
+        )
+
+    @triton.autotune(
+        configs=_K1_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["seq_len", "n_heads", "key_dim", "val_dim"],
+    )
+    @triton.jit
+    def _associative_delta_scan_fwd_wide_autotuned(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        alpha_ptr,
+        beta_ptr,
+        mask_ptr,
+        s0_ptr,
+        out_ptr,
+        s_final_ptr,
+        v_hat_ptr,
+        s_chk_ptr,
+        s_chk_err_ptr,
+        seq_len,
+        n_heads,
+        key_dim,
+        val_dim,
+        n_chunks,
+        HAS_INIT: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        COMPENSATED: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        CHUNK_T: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        _associative_delta_scan_fwd_kernel(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            alpha_ptr,
+            beta_ptr,
+            mask_ptr,
+            s0_ptr,
+            out_ptr,
+            s_final_ptr,
+            v_hat_ptr,
+            s_chk_ptr,
+            s_chk_err_ptr,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_INIT=HAS_INIT,
+            HAS_MASK=HAS_MASK,
+            SAVE_BWD=SAVE_BWD,
+            COMPENSATED=COMPENSATED,
+            IS_FP64=IS_FP64,
+            CHUNK_T=CHUNK_T,
+            BLOCK_K=BLOCK_K,
+            BLOCK_V=BLOCK_V,
+        )
+
+    @triton.autotune(
+        configs=_K1_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["batch_size", "seq_len", "n_heads", "key_dim", "val_dim"],
+    )
+    @triton.jit
+    def _associative_delta_scan_bwd_autotuned(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        alpha_ptr,
+        beta_ptr,
+        mask_ptr,
+        v_hat_ptr,
+        s_chk_ptr,
+        s_chk_err_ptr,
+        do_ptr,
+        ds_final_ptr,
+        s_ws_ptr,
+        dq_part_ptr,
+        dk_part_ptr,
+        dv_ptr,
+        dalpha_part_ptr,
+        dbeta_part_ptr,
+        ds_init_ptr,
+        batch_size,
+        seq_len,
+        n_heads,
+        key_dim,
+        val_dim,
+        n_chunks,
+        HAS_MASK: tl.constexpr,
+        HAS_DS_FINAL: tl.constexpr,
+        COMPENSATED: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        CHUNK_T: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        _associative_delta_scan_bwd_kernel(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            alpha_ptr,
+            beta_ptr,
+            mask_ptr,
+            v_hat_ptr,
+            s_chk_ptr,
+            s_chk_err_ptr,
+            do_ptr,
+            ds_final_ptr,
+            s_ws_ptr,
+            dq_part_ptr,
+            dk_part_ptr,
+            dv_ptr,
+            dalpha_part_ptr,
+            dbeta_part_ptr,
+            ds_init_ptr,
+            batch_size,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_MASK=HAS_MASK,
+            HAS_DS_FINAL=HAS_DS_FINAL,
+            COMPENSATED=COMPENSATED,
+            IS_FP64=IS_FP64,
+            CHUNK_T=CHUNK_T,
+            BLOCK_K=BLOCK_K,
+            BLOCK_V=BLOCK_V,
+        )
+
+    @triton.autotune(
+        configs=_K1_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["batch_size", "seq_len", "n_heads", "key_dim", "val_dim"],
+    )
+    @triton.jit
+    def _associative_delta_scan_bwd_wide_autotuned(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        alpha_ptr,
+        beta_ptr,
+        mask_ptr,
+        v_hat_ptr,
+        s_chk_ptr,
+        s_chk_err_ptr,
+        do_ptr,
+        ds_final_ptr,
+        s_ws_ptr,
+        dq_part_ptr,
+        dk_part_ptr,
+        dv_ptr,
+        dalpha_part_ptr,
+        dbeta_part_ptr,
+        ds_init_ptr,
+        batch_size,
+        seq_len,
+        n_heads,
+        key_dim,
+        val_dim,
+        n_chunks,
+        HAS_MASK: tl.constexpr,
+        HAS_DS_FINAL: tl.constexpr,
+        COMPENSATED: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        CHUNK_T: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        _associative_delta_scan_bwd_kernel(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            alpha_ptr,
+            beta_ptr,
+            mask_ptr,
+            v_hat_ptr,
+            s_chk_ptr,
+            s_chk_err_ptr,
+            do_ptr,
+            ds_final_ptr,
+            s_ws_ptr,
+            dq_part_ptr,
+            dk_part_ptr,
+            dv_ptr,
+            dalpha_part_ptr,
+            dbeta_part_ptr,
+            ds_init_ptr,
+            batch_size,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_MASK=HAS_MASK,
+            HAS_DS_FINAL=HAS_DS_FINAL,
+            COMPENSATED=COMPENSATED,
+            IS_FP64=IS_FP64,
+            CHUNK_T=CHUNK_T,
+            BLOCK_K=BLOCK_K,
+            BLOCK_V=BLOCK_V,
+        )
+
 
 def _associative_delta_scan_pytorch_fwd(
     q: torch.Tensor,
@@ -1055,6 +1396,12 @@ def _associative_delta_scan_differentiable_ref(
         if mt_bhk is not None:
             o_t = torch.where(mt_bhk, o_t, torch.zeros_like(o_t))
         outs.append(o_t)
+
+    if seq_len == 0:
+        out_empty = q.new_zeros((bsz, 0, n_heads, val_dim)) + 0.0 * (
+            q.sum() + k.sum() + v.sum() + alpha.sum() + beta.sum()
+        )
+        return out_empty, s_cur.to(q.dtype)
 
     out_full = torch.stack(outs, dim=1).to(q.dtype)
     return out_full, s_cur.to(q.dtype)
@@ -1270,7 +1617,9 @@ def _launch_associative_delta_scan_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bsz, seq_len, n_heads, key_dim = q.shape
     val_dim = v.shape[-1]
-    can_triton = use_triton and _HAS_TRITON and q.is_cuda and key_dim <= 128 and seq_len >= 1
+    can_triton = (
+        use_triton and _HAS_TRITON and q.is_cuda and bsz >= 1 and key_dim <= 128 and seq_len >= 1
+    )
     if not can_triton:
         return _associative_delta_scan_pytorch_fwd(
             q, k, v, alpha, beta, initial_state, valid_mask, compensated=compensated
@@ -1308,35 +1657,69 @@ def _launch_associative_delta_scan_fwd(
         s_chk_err = v_hat
 
     grid = (bsz * n_heads, n_v_tiles)
-    _associative_delta_scan_fwd_kernel[grid](
-        q_c,
-        k_c,
-        v_c,
-        a_c,
-        b_c,
-        m_c,
-        s0_c,
-        out,
-        s_final,
-        v_hat,
-        s_chk,
-        s_chk_err,
-        seq_len,
-        n_heads,
-        key_dim,
-        val_dim,
-        n_chunks,
-        HAS_INIT=has_init,
-        HAS_MASK=has_mask,
-        SAVE_BWD=save_bwd,
-        COMPENSATED=compensated,
-        IS_FP64=(q.dtype == torch.float64),
-        CHUNK_T=SCAN_CHUNK_STEPS,
-        BLOCK_K=block_k,
-        BLOCK_V=block_v,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
+    if q.dtype != torch.float64 and bsz * n_heads >= 4:
+        k1_fwd_fn = (
+            _associative_delta_scan_fwd_wide_autotuned
+            if block_k * block_v >= 1024
+            else _associative_delta_scan_fwd_autotuned
+        )
+        k1_fwd_fn[grid](
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            m_c,
+            s0_c,
+            out,
+            s_final,
+            v_hat,
+            s_chk,
+            s_chk_err,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_INIT=has_init,
+            HAS_MASK=has_mask,
+            SAVE_BWD=save_bwd,
+            COMPENSATED=compensated,
+            IS_FP64=False,
+            CHUNK_T=SCAN_CHUNK_STEPS,
+            BLOCK_K=block_k,
+            BLOCK_V=block_v,
+        )
+    else:
+        _associative_delta_scan_fwd_kernel[grid](
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            m_c,
+            s0_c,
+            out,
+            s_final,
+            v_hat,
+            s_chk,
+            s_chk_err,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_INIT=has_init,
+            HAS_MASK=has_mask,
+            SAVE_BWD=save_bwd,
+            COMPENSATED=compensated,
+            IS_FP64=(q.dtype == torch.float64),
+            CHUNK_T=SCAN_CHUNK_STEPS,
+            BLOCK_K=block_k,
+            BLOCK_V=block_v,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
     return out, s_final, v_hat, s_chk, s_chk_err
 
 
@@ -1359,7 +1742,9 @@ def _launch_associative_delta_scan_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bsz, seq_len, n_heads, key_dim = q.shape
     val_dim = v.shape[-1]
-    can_triton = use_triton and _HAS_TRITON and q.is_cuda and key_dim <= 128 and seq_len >= 1
+    can_triton = (
+        use_triton and _HAS_TRITON and q.is_cuda and bsz >= 1 and key_dim <= 128 and seq_len >= 1
+    )
     if not can_triton:
         return _associative_delta_scan_pytorch_bwd(
             q,
@@ -1408,41 +1793,81 @@ def _launch_associative_delta_scan_bwd(
     ds_init = torch.empty((bsz, n_heads, key_dim, val_dim), dtype=q.dtype, device=q.device)
 
     grid = (bsz * n_heads, n_v_tiles)
-    _associative_delta_scan_bwd_kernel[grid](
-        q_c,
-        k_c,
-        v_c,
-        a_c,
-        b_c,
-        m_c,
-        v_hat.contiguous(),
-        s_chk.contiguous(),
-        s_chk_err.contiguous(),
-        do_c,
-        ds_c,
-        s_ws,
-        dq_part,
-        dk_part,
-        dv,
-        dalpha_part,
-        dbeta_part,
-        ds_init,
-        bsz,
-        seq_len,
-        n_heads,
-        key_dim,
-        val_dim,
-        n_chunks,
-        HAS_MASK=has_mask,
-        HAS_DS_FINAL=has_ds,
-        COMPENSATED=compensated,
-        IS_FP64=(q.dtype == torch.float64),
-        CHUNK_T=SCAN_CHUNK_STEPS,
-        BLOCK_K=block_k,
-        BLOCK_V=block_v,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
+    if q.dtype != torch.float64 and bsz * n_heads >= 4:
+        k1_bwd_fn = (
+            _associative_delta_scan_bwd_wide_autotuned
+            if block_k * block_v >= 1024
+            else _associative_delta_scan_bwd_autotuned
+        )
+        k1_bwd_fn[grid](
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            m_c,
+            v_hat.contiguous(),
+            s_chk.contiguous(),
+            s_chk_err.contiguous(),
+            do_c,
+            ds_c,
+            s_ws,
+            dq_part,
+            dk_part,
+            dv,
+            dalpha_part,
+            dbeta_part,
+            ds_init,
+            bsz,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_MASK=has_mask,
+            HAS_DS_FINAL=has_ds,
+            COMPENSATED=compensated,
+            IS_FP64=False,
+            CHUNK_T=SCAN_CHUNK_STEPS,
+            BLOCK_K=block_k,
+            BLOCK_V=block_v,
+        )
+    else:
+        _associative_delta_scan_bwd_kernel[grid](
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            m_c,
+            v_hat.contiguous(),
+            s_chk.contiguous(),
+            s_chk_err.contiguous(),
+            do_c,
+            ds_c,
+            s_ws,
+            dq_part,
+            dk_part,
+            dv,
+            dalpha_part,
+            dbeta_part,
+            ds_init,
+            bsz,
+            seq_len,
+            n_heads,
+            key_dim,
+            val_dim,
+            n_chunks,
+            HAS_MASK=has_mask,
+            HAS_DS_FINAL=has_ds,
+            COMPENSATED=compensated,
+            IS_FP64=(q.dtype == torch.float64),
+            CHUNK_T=SCAN_CHUNK_STEPS,
+            BLOCK_K=block_k,
+            BLOCK_V=block_v,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
     if n_v_tiles == 1:
         dq = dq_part.squeeze(0).to(q.dtype)
         dk = dk_part.squeeze(0).to(k.dtype)
@@ -2147,6 +2572,13 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         triton.Config({}, num_warps=8, num_stages=2),
         triton.Config({}, num_warps=8, num_stages=3),
     ]
+    # Wide D=768..2048 (BLOCK_P=512..1024): w=8 & w=16 drop bwd regs 128->40 with 0 spills!
+    _K2_WIDE_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({}, num_warps=16, num_stages=2),
+        triton.Config({}, num_warps=16, num_stages=3),
+    ]
 
     @triton.autotune(
         configs=_K2_BLACKWELL_AUTOTUNE_CONFIGS,
@@ -2201,11 +2633,115 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         )
 
     @triton.autotune(
+        configs=_K2_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_mods", "n_pairs"],
+    )
+    @triton.jit
+    def _unitary_rotor_gate_readout_fwd_wide_autotuned(
+        x_ptr,
+        rotor_ptr,
+        logits_ptr,
+        mask_ptr,
+        gamma_ptr,
+        y_ptr,
+        b_hat_ptr,
+        rstd_ptr,
+        weights_ptr,
+        n_rows,
+        n_mods,
+        dim,
+        n_pairs,
+        rotor_stride_n,
+        eps,
+        HAS_MASK: tl.constexpr,
+        CONJUGATE: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        _unitary_rotor_gate_readout_fwd_kernel(
+            x_ptr,
+            rotor_ptr,
+            logits_ptr,
+            mask_ptr,
+            gamma_ptr,
+            y_ptr,
+            b_hat_ptr,
+            rstd_ptr,
+            weights_ptr,
+            n_rows,
+            n_mods,
+            dim,
+            n_pairs,
+            rotor_stride_n,
+            eps,
+            HAS_MASK=HAS_MASK,
+            CONJUGATE=CONJUGATE,
+            SAVE_BWD=SAVE_BWD,
+            IS_FP64=IS_FP64,
+            BLOCK_P=BLOCK_P,
+            BLOCK_M=BLOCK_M,
+        )
+
+    @triton.autotune(
         configs=_K2_BLACKWELL_AUTOTUNE_CONFIGS,
         key=["n_rows", "n_mods", "n_pairs"],
     )
     @triton.jit
     def _unitary_rotor_gate_readout_bwd_autotuned(
+        x_ptr,
+        rotor_ptr,
+        mask_ptr,
+        gamma_ptr,
+        b_hat_ptr,
+        rstd_ptr,
+        weights_ptr,
+        dy_ptr,
+        dx_ptr,
+        drotor_row_ptr,
+        dlogits_ptr,
+        n_rows,
+        n_mods,
+        dim,
+        n_pairs,
+        rotor_stride_n,
+        HAS_MASK: tl.constexpr,
+        CONJUGATE: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        _unitary_rotor_gate_readout_bwd_kernel(
+            x_ptr,
+            rotor_ptr,
+            mask_ptr,
+            gamma_ptr,
+            b_hat_ptr,
+            rstd_ptr,
+            weights_ptr,
+            dy_ptr,
+            dx_ptr,
+            drotor_row_ptr,
+            dlogits_ptr,
+            n_rows,
+            n_mods,
+            dim,
+            n_pairs,
+            rotor_stride_n,
+            HAS_MASK=HAS_MASK,
+            CONJUGATE=CONJUGATE,
+            IS_FP64=IS_FP64,
+            BLOCK_P=BLOCK_P,
+            BLOCK_M=BLOCK_M,
+        )
+
+    @triton.autotune(
+        configs=_K2_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_mods", "n_pairs"],
+    )
+    @triton.jit
+    def _unitary_rotor_gate_readout_bwd_wide_autotuned(
         x_ptr,
         rotor_ptr,
         mask_ptr,
@@ -2370,7 +2906,12 @@ def _launch_unitary_rotor_fwd(
 
     grid = (n_rows,)
     if dim >= 256 and x.dtype != torch.float64:
-        _unitary_rotor_gate_readout_fwd_autotuned[grid](
+        k2_fwd_fn = (
+            _unitary_rotor_gate_readout_fwd_wide_autotuned
+            if dim >= 768
+            else _unitary_rotor_gate_readout_fwd_autotuned
+        )
+        k2_fwd_fn[grid](
             x_c,
             r_c,
             l_c,
@@ -2530,7 +3071,12 @@ def _launch_unitary_rotor_bwd(
 
     grid = (n_rows,)
     if dim >= 256 and x.dtype != torch.float64:
-        _unitary_rotor_gate_readout_bwd_autotuned[grid](
+        k2_bwd_fn = (
+            _unitary_rotor_gate_readout_bwd_wide_autotuned
+            if dim >= 768
+            else _unitary_rotor_gate_readout_bwd_autotuned
+        )
+        k2_bwd_fn[grid](
             x_c,
             r_c,
             m_c,
@@ -2819,6 +3365,22 @@ def fused_unitary_rotor_gate_readout(
     need_grad = torch.is_grad_enabled() and any(
         t.requires_grad for t in (x, rotor_3d, eff_logits, gamma_eff)
     )
+    if n_rows == 0:
+        if need_grad:
+            zero_link = (
+                x.sum() * 0.0
+                + rotor_3d.sum() * 0.0
+                + eff_logits.sum() * 0.0
+                + gamma_eff.sum() * 0.0
+            )
+            y_empty = torch.zeros((0, dim), dtype=x.dtype, device=x.device) + zero_link
+            if cosine_anchor is None:
+                return y_empty
+            return y_empty, torch.zeros((0,), dtype=x.dtype, device=x.device) + zero_link
+        y_empty = torch.empty((0, dim), dtype=x.dtype, device=x.device)
+        if cosine_anchor is None:
+            return y_empty
+        return y_empty, torch.empty((0,), dtype=x.dtype, device=x.device)
     if not need_grad:
         y, _, _, _ = _launch_unitary_rotor_fwd(
             x,
@@ -4321,6 +4883,453 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                     dtarget_ptr + row_base + offs, dy_out, mask=in_b, eviction_policy="evict_first"
                 )
 
+    # Zero-spill Blackwell autotune configs for k3 single-CTA & Split-N (BLOCK_N=2048 ONLY w>=8!)
+    _K3_SINGLE_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_N": 512}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 512}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 1024}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 1024}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_N": 2048}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 2048}, num_warps=16, num_stages=2),
+    ]
+    _K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 256}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 256}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 512}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 512}, num_warps=8, num_stages=3),
+    ]
+
+    @triton.autotune(
+        configs=_K3_SINGLE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols"],
+    )
+    @triton.jit
+    def _masked_robust_zscore_loss_fwd_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        z_out_ptr,
+        loss_slice_ptr,
+        stats_ptr,
+        n_slices,
+        n_cols,
+        z_clip,
+        huber_delta,
+        asym_alpha,
+        ic_weight,
+        huber_weight,
+        tail_weight,
+        eps,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _masked_robust_zscore_loss_fwd_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            z_out_ptr,
+            loss_slice_ptr,
+            stats_ptr,
+            n_slices,
+            n_cols,
+            z_clip,
+            huber_delta,
+            asym_alpha,
+            ic_weight,
+            huber_weight,
+            tail_weight,
+            eps,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SINGLE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols"],
+    )
+    @triton.jit
+    def _masked_robust_zscore_loss_bwd_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        stats_ptr,
+        dloss_slice_ptr,
+        dz_ptr,
+        dpred_ptr,
+        dtarget_ptr,
+        n_slices,
+        n_cols,
+        z_clip,
+        huber_delta,
+        asym_alpha,
+        ic_weight,
+        huber_weight,
+        tail_weight,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        NEED_DTARGET: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _masked_robust_zscore_loss_bwd_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            stats_ptr,
+            dloss_slice_ptr,
+            dz_ptr,
+            dpred_ptr,
+            dtarget_ptr,
+            n_slices,
+            n_cols,
+            z_clip,
+            huber_delta,
+            asym_alpha,
+            ic_weight,
+            huber_weight,
+            tail_weight,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            NEED_DTARGET=NEED_DTARGET,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_split_p1a_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        part_p1a_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_split_p1a_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            part_p1a_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_split_p1b_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        s1_ptr,
+        part_p1b_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_split_p1b_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            s1_ptr,
+            part_p1b_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_split_p2_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        s2_ptr,
+        part_p2_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        huber_delta,
+        asym_alpha,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_split_p2_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            s2_ptr,
+            part_p2_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            huber_delta,
+            asym_alpha,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_split_p3_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        s3_ptr,
+        z_out_ptr,
+        part_p3_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        z_clip,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_split_p3_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            s3_ptr,
+            z_out_ptr,
+            part_p3_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            z_clip,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_bwd_split_p1_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        stats_ptr,
+        dloss_slice_ptr,
+        dz_ptr,
+        part_b1_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        z_clip,
+        ic_weight,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        NEED_DTARGET: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_bwd_split_p1_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            stats_ptr,
+            dloss_slice_ptr,
+            dz_ptr,
+            part_b1_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            z_clip,
+            ic_weight,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            NEED_DTARGET=NEED_DTARGET,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_bwd_split_p2_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        stats_ptr,
+        dloss_slice_ptr,
+        dz_ptr,
+        b1_red_ptr,
+        part_b2_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        z_clip,
+        huber_delta,
+        asym_alpha,
+        ic_weight,
+        huber_weight,
+        tail_weight,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        NEED_DTARGET: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_bwd_split_p2_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            stats_ptr,
+            dloss_slice_ptr,
+            dz_ptr,
+            b1_red_ptr,
+            part_b2_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            z_clip,
+            huber_delta,
+            asym_alpha,
+            ic_weight,
+            huber_weight,
+            tail_weight,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            NEED_DTARGET=NEED_DTARGET,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
+    @triton.autotune(
+        configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_slices", "n_cols", "split_n"],
+    )
+    @triton.jit
+    def _xsec_robust_bwd_split_p3_autotuned(
+        pred_ptr,
+        target_ptr,
+        mask_ptr,
+        weight_ptr,
+        stats_ptr,
+        dloss_slice_ptr,
+        dz_ptr,
+        b1_red_ptr,
+        b2_red_ptr,
+        dpred_ptr,
+        dtarget_ptr,
+        n_slices,
+        n_cols,
+        split_n,
+        cols_per_split,
+        z_clip,
+        huber_delta,
+        asym_alpha,
+        ic_weight,
+        huber_weight,
+        tail_weight,
+        HAS_MASK: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        NEED_DTARGET: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        _xsec_robust_bwd_split_p3_kernel(
+            pred_ptr,
+            target_ptr,
+            mask_ptr,
+            weight_ptr,
+            stats_ptr,
+            dloss_slice_ptr,
+            dz_ptr,
+            b1_red_ptr,
+            b2_red_ptr,
+            dpred_ptr,
+            dtarget_ptr,
+            n_slices,
+            n_cols,
+            split_n,
+            cols_per_split,
+            z_clip,
+            huber_delta,
+            asym_alpha,
+            ic_weight,
+            huber_weight,
+            tail_weight,
+            HAS_MASK=HAS_MASK,
+            HAS_WEIGHT=HAS_WEIGHT,
+            NEED_DTARGET=NEED_DTARGET,
+            IS_FP64=IS_FP64,
+            BLOCK_N=BLOCK_N,
+        )
+
 
 def _xsec_robust_loss_differentiable_ref(
     pred: torch.Tensor,
@@ -4615,23 +5624,39 @@ def _launch_xsec_robust_loss_fwd(
         is_fp64 = pred.dtype == torch.float64
 
         part_p1a = torch.empty((n_slices, split_n, 3), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_split_p1a_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            part_p1a,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_split_p1a_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                part_p1a,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_split_p1a_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                part_p1a,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         w_tot = part_p1a[:, :, 0].sum(dim=1)
         has_valid = w_tot > 0.0
         ones_s = torch.ones_like(w_tot)
@@ -4643,49 +5668,85 @@ def _launch_xsec_robust_loss_fwd(
         s1 = torch.stack((inv_w, p_ref, y_ref, act_f), dim=-1).contiguous()
 
         part_p1b = torch.empty((n_slices, split_n, 2), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_split_p1b_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            s1,
-            part_p1b,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_split_p1b_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s1,
+                part_p1b,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_split_p1b_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s1,
+                part_p1b,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         bar_dp = part_p1b[:, :, 0].sum(dim=1)
         bar_dy = part_p1b[:, :, 1].sum(dim=1)
         s2 = torch.stack((inv_w, p_ref, bar_dp, y_ref, bar_dy, act_f), dim=-1).contiguous()
 
         part_p2 = torch.empty((n_slices, split_n, 4), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_split_p2_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            s2,
-            part_p2,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            float(huber_delta),
-            float(asym_alpha),
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_split_p2_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s2,
+                part_p2,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(huber_delta),
+                float(asym_alpha),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_split_p2_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s2,
+                part_p2,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(huber_delta),
+                float(asym_alpha),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         var_p = part_p2[:, :, 0].sum(dim=1)
         var_y = part_p2[:, :, 1].sum(dim=1)
         hub_tot = part_p2[:, :, 2].sum(dim=1)
@@ -4697,26 +5758,45 @@ def _launch_xsec_robust_loss_fwd(
         ).contiguous()
 
         part_p3 = torch.empty((n_slices, split_n, 2), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_split_p3_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            s3,
-            z_out,
-            part_p3,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            float(z_clip),
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_split_p3_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s3,
+                z_out,
+                part_p3,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_split_p3_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                s3,
+                z_out,
+                part_p3,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         czy = part_p3[:, :, 0].sum(dim=1)
         zz = part_p3[:, :, 1].sum(dim=1)
         sigma_z = torch.sqrt(zz + float(eps))
@@ -4736,30 +5816,53 @@ def _launch_xsec_robust_loss_fwd(
         return loss_slice, z_out, stats
 
     grid = (n_slices,)
-    _masked_robust_zscore_loss_fwd_kernel[grid](
-        p_c,
-        y_c,
-        m_c,
-        w_c,
-        z_out,
-        loss_slice,
-        stats,
-        n_slices,
-        n_cols,
-        float(z_clip),
-        float(huber_delta),
-        float(asym_alpha),
-        float(ic_weight),
-        float(huber_weight),
-        float(tail_weight),
-        float(eps),
-        HAS_MASK=has_mask,
-        HAS_WEIGHT=has_weight,
-        IS_FP64=(pred.dtype == torch.float64),
-        BLOCK_N=cfg.block_primary,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
+    if pred.dtype != torch.float64 and n_cols >= 512:
+        _masked_robust_zscore_loss_fwd_autotuned[grid](
+            p_c,
+            y_c,
+            m_c,
+            w_c,
+            z_out,
+            loss_slice,
+            stats,
+            n_slices,
+            n_cols,
+            float(z_clip),
+            float(huber_delta),
+            float(asym_alpha),
+            float(ic_weight),
+            float(huber_weight),
+            float(tail_weight),
+            float(eps),
+            HAS_MASK=has_mask,
+            HAS_WEIGHT=has_weight,
+            IS_FP64=False,
+        )
+    else:
+        _masked_robust_zscore_loss_fwd_kernel[grid](
+            p_c,
+            y_c,
+            m_c,
+            w_c,
+            z_out,
+            loss_slice,
+            stats,
+            n_slices,
+            n_cols,
+            float(z_clip),
+            float(huber_delta),
+            float(asym_alpha),
+            float(ic_weight),
+            float(huber_weight),
+            float(tail_weight),
+            float(eps),
+            HAS_MASK=has_mask,
+            HAS_WEIGHT=has_weight,
+            IS_FP64=(pred.dtype == torch.float64),
+            BLOCK_N=cfg.block_primary,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
     return loss_slice, z_out, stats
 
 
@@ -4830,63 +5933,175 @@ def _launch_xsec_robust_loss_bwd(
         is_fp64 = pred.dtype == torch.float64
 
         part_b1 = torch.empty((n_slices, split_n, 2), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_bwd_split_p1_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            st_c,
-            dl_c,
-            dz_c,
-            part_b1,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            float(z_clip),
-            float(ic_weight),
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            NEED_DTARGET=need_dtarget,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_bwd_split_p1_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                part_b1,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(ic_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_bwd_split_p1_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                part_b1,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(ic_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         b1_red = part_b1.sum(dim=1).contiguous()
 
         part_b2 = torch.empty((n_slices, split_n, 2), dtype=acc_dtype, device=pred.device)
-        _xsec_robust_bwd_split_p2_kernel[grid_2d](
-            p_c,
-            y_c,
-            m_c,
-            w_c,
-            st_c,
-            dl_c,
-            dz_c,
-            b1_red,
-            part_b2,
-            n_slices,
-            n_cols,
-            split_n,
-            cols_per_split,
-            float(z_clip),
-            float(huber_delta),
-            float(asym_alpha),
-            float(ic_weight),
-            float(huber_weight),
-            float(tail_weight),
-            HAS_MASK=has_mask,
-            HAS_WEIGHT=has_weight,
-            NEED_DTARGET=need_dtarget,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not is_fp64:
+            _xsec_robust_bwd_split_p2_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                b1_red,
+                part_b2,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(huber_delta),
+                float(asym_alpha),
+                float(ic_weight),
+                float(huber_weight),
+                float(tail_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_bwd_split_p2_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                b1_red,
+                part_b2,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(huber_delta),
+                float(asym_alpha),
+                float(ic_weight),
+                float(huber_weight),
+                float(tail_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
         b2_red = part_b2.sum(dim=1).contiguous()
 
-        _xsec_robust_bwd_split_p3_kernel[grid_2d](
+        if not is_fp64:
+            _xsec_robust_bwd_split_p3_autotuned[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                b1_red,
+                b2_red,
+                dpred,
+                dtarget,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(huber_delta),
+                float(asym_alpha),
+                float(ic_weight),
+                float(huber_weight),
+                float(tail_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=False,
+            )
+        else:
+            _xsec_robust_bwd_split_p3_kernel[grid_2d](
+                p_c,
+                y_c,
+                m_c,
+                w_c,
+                st_c,
+                dl_c,
+                dz_c,
+                b1_red,
+                b2_red,
+                dpred,
+                dtarget,
+                n_slices,
+                n_cols,
+                split_n,
+                cols_per_split,
+                float(z_clip),
+                float(huber_delta),
+                float(asym_alpha),
+                float(ic_weight),
+                float(huber_weight),
+                float(tail_weight),
+                HAS_MASK=has_mask,
+                HAS_WEIGHT=has_weight,
+                NEED_DTARGET=need_dtarget,
+                IS_FP64=True,
+                BLOCK_N=split_block_n,
+                num_warps=4,
+                num_stages=2,
+            )
+        return dpred, (dtarget if need_dtarget else None)
+
+    grid = (n_slices,)
+    if pred.dtype != torch.float64 and n_cols >= 512:
+        _masked_robust_zscore_loss_bwd_autotuned[grid](
             p_c,
             y_c,
             m_c,
@@ -4894,14 +6109,10 @@ def _launch_xsec_robust_loss_bwd(
             st_c,
             dl_c,
             dz_c,
-            b1_red,
-            b2_red,
             dpred,
             dtarget,
             n_slices,
             n_cols,
-            split_n,
-            cols_per_split,
             float(z_clip),
             float(huber_delta),
             float(asym_alpha),
@@ -4911,40 +6122,35 @@ def _launch_xsec_robust_loss_bwd(
             HAS_MASK=has_mask,
             HAS_WEIGHT=has_weight,
             NEED_DTARGET=need_dtarget,
-            IS_FP64=is_fp64,
-            BLOCK_N=split_block_n,
-            num_warps=4,
-            num_stages=2,
+            IS_FP64=False,
         )
-        return dpred, (dtarget if need_dtarget else None)
-
-    grid = (n_slices,)
-    _masked_robust_zscore_loss_bwd_kernel[grid](
-        p_c,
-        y_c,
-        m_c,
-        w_c,
-        st_c,
-        dl_c,
-        dz_c,
-        dpred,
-        dtarget,
-        n_slices,
-        n_cols,
-        float(z_clip),
-        float(huber_delta),
-        float(asym_alpha),
-        float(ic_weight),
-        float(huber_weight),
-        float(tail_weight),
-        HAS_MASK=has_mask,
-        HAS_WEIGHT=has_weight,
-        NEED_DTARGET=need_dtarget,
-        IS_FP64=(pred.dtype == torch.float64),
-        BLOCK_N=cfg.block_primary,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
+    else:
+        _masked_robust_zscore_loss_bwd_kernel[grid](
+            p_c,
+            y_c,
+            m_c,
+            w_c,
+            st_c,
+            dl_c,
+            dz_c,
+            dpred,
+            dtarget,
+            n_slices,
+            n_cols,
+            float(z_clip),
+            float(huber_delta),
+            float(asym_alpha),
+            float(ic_weight),
+            float(huber_weight),
+            float(tail_weight),
+            HAS_MASK=has_mask,
+            HAS_WEIGHT=has_weight,
+            NEED_DTARGET=need_dtarget,
+            IS_FP64=(pred.dtype == torch.float64),
+            BLOCK_N=cfg.block_primary,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
     return dpred, (dtarget if need_dtarget else None)
 
 
@@ -5203,6 +6409,30 @@ def fused_masked_robust_zscore_huber_tail_loss(
 
     prof_code = "AUTO" if profile is None else str(profile)
     need_grad = torch.is_grad_enabled() and (pred.requires_grad or target.requires_grad)
+    if p_2d.shape[0] == 0 or p_2d.shape[1] == 0:
+        z_empty = torch.zeros_like(pred)
+        if need_grad:
+            zero_link = pred.sum() * 0.0 + target.sum() * 0.0
+            z_empty = z_empty + zero_link
+            if reduction == "none":
+                loss_empty = (
+                    zero_link
+                    if squeezed_1d
+                    else torch.zeros((p_2d.shape[0],), dtype=pred.dtype, device=pred.device)
+                    + zero_link
+                )
+            else:
+                loss_empty = zero_link
+            return loss_empty, z_empty
+        if reduction == "none":
+            loss_empty = (
+                torch.zeros((), dtype=pred.dtype, device=pred.device)
+                if squeezed_1d
+                else torch.zeros((p_2d.shape[0],), dtype=pred.dtype, device=pred.device)
+            )
+        else:
+            loss_empty = torch.zeros((), dtype=pred.dtype, device=pred.device)
+        return loss_empty, z_empty
     if not need_grad:
         loss_slice, z_2d, stats = _launch_xsec_robust_loss_fwd(
             p_2d,
@@ -5496,6 +6726,13 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         triton.Config({}, num_warps=8, num_stages=2),
         triton.Config({}, num_warps=8, num_stages=3),
     ]
+    # Wide D=768..2048 (BLOCK_D=1024..2048): w=8 & w=16 drop bwd regs 96->36 with 0 spills!
+    _K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({}, num_warps=16, num_stages=2),
+        triton.Config({}, num_warps=16, num_stages=3),
+    ]
 
     @triton.autotune(
         configs=_K4_BLACKWELL_AUTOTUNE_CONFIGS,
@@ -5534,11 +6771,83 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         )
 
     @triton.autotune(
+        configs=_K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "dim"],
+    )
+    @triton.jit
+    def _rmsnorm_silu_gate_fwd_wide_autotuned(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        y_ptr,
+        h_hat_ptr,
+        rstd_ptr,
+        n_rows,
+        dim,
+        eps,
+        HAS_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        _rmsnorm_silu_gate_fwd_kernel(
+            gate_ptr,
+            up_ptr,
+            gamma_ptr,
+            y_ptr,
+            h_hat_ptr,
+            rstd_ptr,
+            n_rows,
+            dim,
+            eps,
+            HAS_GAMMA=HAS_GAMMA,
+            SAVE_BWD=SAVE_BWD,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+        )
+
+    @triton.autotune(
         configs=_K4_BLACKWELL_AUTOTUNE_CONFIGS,
         key=["n_rows", "dim"],
     )
     @triton.jit
     def _rmsnorm_silu_gate_bwd_autotuned(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        h_hat_ptr,
+        rstd_ptr,
+        dy_ptr,
+        dgate_ptr,
+        dup_ptr,
+        n_rows,
+        dim,
+        HAS_GAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        _rmsnorm_silu_gate_bwd_kernel(
+            gate_ptr,
+            up_ptr,
+            gamma_ptr,
+            h_hat_ptr,
+            rstd_ptr,
+            dy_ptr,
+            dgate_ptr,
+            dup_ptr,
+            n_rows,
+            dim,
+            HAS_GAMMA=HAS_GAMMA,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+        )
+
+    @triton.autotune(
+        configs=_K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "dim"],
+    )
+    @triton.jit
+    def _rmsnorm_silu_gate_bwd_wide_autotuned(
         gate_ptr,
         up_ptr,
         gamma_ptr,
@@ -5633,7 +6942,12 @@ def _launch_rmsnorm_silu_gate_fwd(
 
     grid = (n_rows,)
     if dim >= 256 and gate_2d.dtype != torch.float64:
-        _rmsnorm_silu_gate_fwd_autotuned[grid](
+        k4_fwd_fn = (
+            _rmsnorm_silu_gate_fwd_wide_autotuned
+            if dim >= 768
+            else _rmsnorm_silu_gate_fwd_autotuned
+        )
+        k4_fwd_fn[grid](
             g_c,
             u_c,
             gam_c,
@@ -5724,7 +7038,12 @@ def _launch_rmsnorm_silu_gate_bwd(
 
     grid = (n_rows,)
     if dim >= 256 and gate_2d.dtype != torch.float64:
-        _rmsnorm_silu_gate_bwd_autotuned[grid](
+        k4_bwd_fn = (
+            _rmsnorm_silu_gate_bwd_wide_autotuned
+            if dim >= 768
+            else _rmsnorm_silu_gate_bwd_autotuned
+        )
+        k4_bwd_fn[grid](
             g_c,
             u_c,
             gam_c,
@@ -5965,6 +7284,1242 @@ class FusedRMSNormSiLUGateV2(nn.Module):
         )
 
 
+# ======================================================================================
+# KERNEL 5 (WAVE-7F BIRKHOFF-ATTNRES MIX): SINGLE-PASS SRAM FUSION (O(N*D), 0 SPILLS)
+# ======================================================================================
+
+if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
+
+    @triton.jit
+    def _birkhoff_attnres_mix_fwd_kernel(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        anchor_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        y_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        eps,
+        HAS_ANCHOR: tl.constexpr,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """Fused single-pass SRAM Birkhoff-AttnRes stream RMSNorm + P-mix + OutNorm + residual."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        pid = tl.program_id(0).to(tl.int64)
+        if pid >= n_rows:
+            return
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
+        eps_t = eps.to(ACC_DTYPE)
+        dim_f = dim.to(ACC_DTYPE)
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < dim
+        s_offs = tl.arange(0, BLOCK_S)
+        s_mask = s_offs < n_streams
+
+        r_row_base = pid * r_stride_n
+        p_row_base = pid * p_stride_n
+        r_vec = tl.load(
+            readout_ptr + r_row_base + s_offs,
+            mask=s_mask,
+            other=0.0,
+            eviction_policy="evict_last",
+        ).to(ACC_DTYPE)
+
+        m_acc = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+        s_row_base = pid * n_streams * dim
+
+        for j in range(0, n_streams):
+            p_col = tl.load(
+                birkhoff_ptr + p_row_base + s_offs * n_streams + j,
+                mask=s_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            alpha_j = tl.sum(r_vec * p_col, axis=0)
+
+            xj = tl.load(
+                streams_ptr + s_row_base + j * dim + d_offs,
+                mask=d_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            msq_j = tl.sum(tl.where(d_mask, xj * xj, zero), axis=0) / dim_f
+            rstd_j = one / tl.sqrt(msq_j + eps_t)
+            if SAVE_BWD:
+                tl.store(stream_rstd_ptr + pid * n_streams + j, rstd_j)
+            m_acc = m_acc + alpha_j * (xj * rstd_j)
+
+        if HAS_STREAM_GAMMA:
+            sgam = tl.load(
+                stream_gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            h_depth = tl.where(d_mask, m_acc * sgam, zero)
+        else:
+            h_depth = tl.where(d_mask, m_acc, zero)
+
+        msq_out = tl.sum(h_depth * h_depth, axis=0) / dim_f
+        out_rstd = one / tl.sqrt(msq_out + eps_t)
+        h_hat = h_depth * out_rstd
+
+        if HAS_OUT_GAMMA:
+            ogam = tl.load(
+                out_gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            y_term = h_hat * ogam
+        else:
+            y_term = h_hat
+
+        gate_v = tl.load(gate_ptr).to(ACC_DTYPE)
+        y_row = pid * dim
+        if HAS_ANCHOR:
+            anc = tl.load(
+                anchor_ptr + y_row + d_offs,
+                mask=d_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            y_val = anc + gate_v * y_term
+        else:
+            y_val = gate_v * y_term
+
+        tl.store(
+            y_ptr + y_row + d_offs,
+            y_val,
+            mask=d_mask,
+            eviction_policy="evict_first",
+        )
+        if SAVE_BWD:
+            tl.store(
+                h_hat_ptr + y_row + d_offs,
+                h_hat,
+                mask=d_mask,
+                eviction_policy="evict_first",
+            )
+            tl.store(out_rstd_ptr + pid, out_rstd)
+
+    @triton.jit
+    def _birkhoff_attnres_mix_bwd_kernel(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        dy_ptr,
+        dstreams_ptr,
+        c_out_ptr,
+        dstream_gamma_row_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_DSTREAM_GAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """Fused single-pass SRAM backward for Birkhoff-AttnRes mix (0 atomics, 0 spills)."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        pid = tl.program_id(0).to(tl.int64)
+        if pid >= n_rows:
+            return
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        dim_f = dim.to(ACC_DTYPE)
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < dim
+        s_offs = tl.arange(0, BLOCK_S)
+        s_mask = s_offs < n_streams
+
+        y_row = pid * dim
+        dy = tl.load(
+            dy_ptr + y_row + d_offs,
+            mask=d_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(ACC_DTYPE)
+        hh = tl.load(
+            h_hat_ptr + y_row + d_offs,
+            mask=d_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(ACC_DTYPE)
+        out_rstd = tl.load(out_rstd_ptr + pid).to(ACC_DTYPE)
+        gate_v = tl.load(gate_ptr).to(ACC_DTYPE)
+
+        if HAS_OUT_GAMMA:
+            ogam = tl.load(
+                out_gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            gh = tl.where(d_mask, gate_v * dy * ogam, zero)
+        else:
+            gh = tl.where(d_mask, gate_v * dy, zero)
+
+        mean_proj = tl.sum(gh * hh, axis=0) / dim_f
+        dh_depth = tl.where(d_mask, out_rstd * (gh - hh * mean_proj), zero)
+
+        if HAS_STREAM_GAMMA:
+            sgam = tl.load(
+                stream_gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            q_d = tl.where(d_mask, dh_depth * sgam, zero)
+        else:
+            q_d = dh_depth
+
+        r_row_base = pid * r_stride_n
+        p_row_base = pid * p_stride_n
+        r_vec = tl.load(
+            readout_ptr + r_row_base + s_offs,
+            mask=s_mask,
+            other=0.0,
+            eviction_policy="evict_last",
+        ).to(ACC_DTYPE)
+
+        m_acc = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+        s_row_base = pid * n_streams * dim
+
+        for j in range(0, n_streams):
+            p_col = tl.load(
+                birkhoff_ptr + p_row_base + s_offs * n_streams + j,
+                mask=s_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            alpha_j = tl.sum(r_vec * p_col, axis=0)
+
+            xj = tl.load(
+                streams_ptr + s_row_base + j * dim + d_offs,
+                mask=d_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            rstd_j = tl.load(stream_rstd_ptr + pid * n_streams + j).to(ACC_DTYPE)
+            u_j = tl.where(d_mask, xj * rstd_j, zero)
+            if SAVE_DSTREAM_GAMMA:
+                m_acc = m_acc + alpha_j * u_j
+
+            c_j = tl.sum(q_d * u_j, axis=0)
+            tl.store(c_out_ptr + pid * n_streams + j, c_j)
+
+            dx_j = tl.where(d_mask, rstd_j * alpha_j * (q_d - u_j * (c_j / dim_f)), zero)
+            tl.store(
+                dstreams_ptr + s_row_base + j * dim + d_offs,
+                dx_j,
+                mask=d_mask,
+                eviction_policy="evict_first",
+            )
+
+        if SAVE_DSTREAM_GAMMA:
+            tl.store(
+                dstream_gamma_row_ptr + y_row + d_offs,
+                dh_depth * m_acc,
+                mask=d_mask,
+                eviction_policy="evict_first",
+            )
+
+    _K5_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+    ]
+    _K5_WIDE_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({}, num_warps=16, num_stages=2),
+        triton.Config({}, num_warps=16, num_stages=3),
+    ]
+
+    @triton.autotune(
+        configs=_K5_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_streams", "dim"],
+    )
+    @triton.jit
+    def _birkhoff_attnres_mix_fwd_autotuned(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        anchor_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        y_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        eps,
+        HAS_ANCHOR: tl.constexpr,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        _birkhoff_attnres_mix_fwd_kernel(
+            streams_ptr,
+            birkhoff_ptr,
+            readout_ptr,
+            anchor_ptr,
+            stream_gamma_ptr,
+            out_gamma_ptr,
+            gate_ptr,
+            y_ptr,
+            h_hat_ptr,
+            out_rstd_ptr,
+            stream_rstd_ptr,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            eps,
+            HAS_ANCHOR=HAS_ANCHOR,
+            HAS_STREAM_GAMMA=HAS_STREAM_GAMMA,
+            HAS_OUT_GAMMA=HAS_OUT_GAMMA,
+            SAVE_BWD=SAVE_BWD,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+            BLOCK_S=BLOCK_S,
+        )
+
+    @triton.autotune(
+        configs=_K5_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_streams", "dim"],
+    )
+    @triton.jit
+    def _birkhoff_attnres_mix_fwd_wide_autotuned(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        anchor_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        y_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        eps,
+        HAS_ANCHOR: tl.constexpr,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        _birkhoff_attnres_mix_fwd_kernel(
+            streams_ptr,
+            birkhoff_ptr,
+            readout_ptr,
+            anchor_ptr,
+            stream_gamma_ptr,
+            out_gamma_ptr,
+            gate_ptr,
+            y_ptr,
+            h_hat_ptr,
+            out_rstd_ptr,
+            stream_rstd_ptr,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            eps,
+            HAS_ANCHOR=HAS_ANCHOR,
+            HAS_STREAM_GAMMA=HAS_STREAM_GAMMA,
+            HAS_OUT_GAMMA=HAS_OUT_GAMMA,
+            SAVE_BWD=SAVE_BWD,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+            BLOCK_S=BLOCK_S,
+        )
+
+    @triton.autotune(
+        configs=_K5_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_streams", "dim"],
+    )
+    @triton.jit
+    def _birkhoff_attnres_mix_bwd_autotuned(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        dy_ptr,
+        dstreams_ptr,
+        c_out_ptr,
+        dstream_gamma_row_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_DSTREAM_GAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        _birkhoff_attnres_mix_bwd_kernel(
+            streams_ptr,
+            birkhoff_ptr,
+            readout_ptr,
+            stream_gamma_ptr,
+            out_gamma_ptr,
+            gate_ptr,
+            h_hat_ptr,
+            out_rstd_ptr,
+            stream_rstd_ptr,
+            dy_ptr,
+            dstreams_ptr,
+            c_out_ptr,
+            dstream_gamma_row_ptr,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            HAS_STREAM_GAMMA=HAS_STREAM_GAMMA,
+            HAS_OUT_GAMMA=HAS_OUT_GAMMA,
+            SAVE_DSTREAM_GAMMA=SAVE_DSTREAM_GAMMA,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+            BLOCK_S=BLOCK_S,
+        )
+
+    @triton.autotune(
+        configs=_K5_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows", "n_streams", "dim"],
+    )
+    @triton.jit
+    def _birkhoff_attnres_mix_bwd_wide_autotuned(
+        streams_ptr,
+        birkhoff_ptr,
+        readout_ptr,
+        stream_gamma_ptr,
+        out_gamma_ptr,
+        gate_ptr,
+        h_hat_ptr,
+        out_rstd_ptr,
+        stream_rstd_ptr,
+        dy_ptr,
+        dstreams_ptr,
+        c_out_ptr,
+        dstream_gamma_row_ptr,
+        n_rows,
+        n_streams,
+        dim,
+        p_stride_n,
+        r_stride_n,
+        HAS_STREAM_GAMMA: tl.constexpr,
+        HAS_OUT_GAMMA: tl.constexpr,
+        SAVE_DSTREAM_GAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        _birkhoff_attnres_mix_bwd_kernel(
+            streams_ptr,
+            birkhoff_ptr,
+            readout_ptr,
+            stream_gamma_ptr,
+            out_gamma_ptr,
+            gate_ptr,
+            h_hat_ptr,
+            out_rstd_ptr,
+            stream_rstd_ptr,
+            dy_ptr,
+            dstreams_ptr,
+            c_out_ptr,
+            dstream_gamma_row_ptr,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            HAS_STREAM_GAMMA=HAS_STREAM_GAMMA,
+            HAS_OUT_GAMMA=HAS_OUT_GAMMA,
+            SAVE_DSTREAM_GAMMA=SAVE_DSTREAM_GAMMA,
+            IS_FP64=IS_FP64,
+            BLOCK_D=BLOCK_D,
+            BLOCK_S=BLOCK_S,
+        )
+
+
+def _birkhoff_attnres_mix_differentiable_ref(
+    streams: torch.Tensor,
+    birkhoff_3d: torch.Tensor,
+    readout_2d: torch.Tensor,
+    anchor: torch.Tensor | None,
+    stream_gamma: torch.Tensor | None,
+    out_gamma: torch.Tensor | None,
+    gate_1d: torch.Tensor,
+    *,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact strict-FP32/FP64 differentiable reference for k5 Birkhoff-AttnRes mix."""
+    acc_dtype = torch.float64 if streams.dtype == torch.float64 else torch.float32
+    x_acc = streams.to(acc_dtype)  # [N, S, D]
+    p_acc = birkhoff_3d.to(acc_dtype)  # [1|N, S, S]
+    r_acc = readout_2d.to(acc_dtype)  # [1|N, S]
+    g_acc = gate_1d.to(acc_dtype)  # [1]
+
+    stream_rstd = torch.rsqrt((x_acc * x_acc).mean(dim=-1, keepdim=True) + float(eps))  # [N, S, 1]
+    u = x_acc * stream_rstd  # [N, S, D]
+    # alpha[n, j] = sum_s r[n, s] * P[n, s, j]
+    alpha = (r_acc.unsqueeze(-1) * p_acc).sum(dim=1)  # [1|N, S]
+    m_acc = (alpha.unsqueeze(-1) * u).sum(dim=1)  # [N, D]
+    h_depth = m_acc * stream_gamma.to(acc_dtype) if stream_gamma is not None else m_acc
+
+    out_rstd = torch.rsqrt((h_depth * h_depth).mean(dim=-1, keepdim=True) + float(eps))  # [N, 1]
+    h_hat = h_depth * out_rstd  # [N, D]
+    y_term = h_hat * out_gamma.to(acc_dtype) if out_gamma is not None else h_hat
+    if anchor is not None:
+        y = (anchor.to(acc_dtype) + g_acc * y_term).to(streams.dtype)
+    else:
+        y = (g_acc * y_term).to(streams.dtype).clone()
+    return y, h_hat, out_rstd.squeeze(-1), stream_rstd.squeeze(-1)
+
+
+def _launch_birkhoff_attnres_mix_fwd(
+    streams: torch.Tensor,
+    birkhoff_3d: torch.Tensor,
+    readout_2d: torch.Tensor,
+    anchor: torch.Tensor | None,
+    stream_gamma: torch.Tensor | None,
+    out_gamma: torch.Tensor | None,
+    gate_1d: torch.Tensor,
+    *,
+    eps: float,
+    save_bwd: bool,
+    use_triton: bool,
+    profile: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_rows, n_streams, dim = streams.shape
+    can_triton = (
+        use_triton
+        and _HAS_TRITON
+        and streams.is_cuda
+        and 1 <= dim <= 2048
+        and 1 <= n_streams <= 16
+        and n_rows >= 1
+    )
+    if not can_triton:
+        return _birkhoff_attnres_mix_differentiable_ref(
+            streams,
+            birkhoff_3d,
+            readout_2d,
+            anchor,
+            stream_gamma,
+            out_gamma,
+            gate_1d,
+            eps=eps,
+        )
+
+    disp = get_dual_blackwell_dispatcher(streams.device, profile=profile)
+    cfg = disp.select_birkhoff_attnres_mix_config(
+        n_streams=n_streams, dim=dim, dtype=streams.dtype
+    )
+    acc_dtype = torch.float64 if streams.dtype == torch.float64 else torch.float32
+
+    s_c = streams.contiguous()
+    p_c = birkhoff_3d.contiguous()
+    r_c = readout_2d.contiguous()
+    g_c = gate_1d.contiguous()
+    has_anchor = anchor is not None
+    anc_c = anchor.contiguous() if has_anchor and anchor is not None else s_c
+    has_sgam = stream_gamma is not None
+    sgam_c = stream_gamma.contiguous() if has_sgam and stream_gamma is not None else s_c
+    has_ogam = out_gamma is not None
+    ogam_c = out_gamma.contiguous() if has_ogam and out_gamma is not None else s_c
+
+    p_stride_n = 0 if p_c.shape[0] == 1 else n_streams * n_streams
+    r_stride_n = 0 if r_c.shape[0] == 1 else n_streams
+
+    y = torch.empty((n_rows, dim), dtype=streams.dtype, device=streams.device)
+    if save_bwd:
+        h_hat = torch.empty((n_rows, dim), dtype=acc_dtype, device=streams.device)
+        out_rstd = torch.empty((n_rows,), dtype=acc_dtype, device=streams.device)
+        stream_rstd = torch.empty((n_rows, n_streams), dtype=acc_dtype, device=streams.device)
+    else:
+        h_hat = torch.empty((1,), dtype=acc_dtype, device=streams.device)
+        out_rstd = h_hat
+        stream_rstd = h_hat
+
+    grid = (n_rows,)
+    if dim >= 256 and streams.dtype != torch.float64:
+        k5_fwd_fn = (
+            _birkhoff_attnres_mix_fwd_wide_autotuned
+            if dim >= 768
+            else _birkhoff_attnres_mix_fwd_autotuned
+        )
+        k5_fwd_fn[grid](
+            s_c,
+            p_c,
+            r_c,
+            anc_c,
+            sgam_c,
+            ogam_c,
+            g_c,
+            y,
+            h_hat,
+            out_rstd,
+            stream_rstd,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            float(eps),
+            HAS_ANCHOR=has_anchor,
+            HAS_STREAM_GAMMA=has_sgam,
+            HAS_OUT_GAMMA=has_ogam,
+            SAVE_BWD=save_bwd,
+            IS_FP64=False,
+            BLOCK_D=cfg.block_primary,
+            BLOCK_S=cfg.block_secondary,
+        )
+    else:
+        _birkhoff_attnres_mix_fwd_kernel[grid](
+            s_c,
+            p_c,
+            r_c,
+            anc_c,
+            sgam_c,
+            ogam_c,
+            g_c,
+            y,
+            h_hat,
+            out_rstd,
+            stream_rstd,
+            n_rows,
+            n_streams,
+            dim,
+            p_stride_n,
+            r_stride_n,
+            float(eps),
+            HAS_ANCHOR=has_anchor,
+            HAS_STREAM_GAMMA=has_sgam,
+            HAS_OUT_GAMMA=has_ogam,
+            SAVE_BWD=save_bwd,
+            IS_FP64=(streams.dtype == torch.float64),
+            BLOCK_D=cfg.block_primary,
+            BLOCK_S=cfg.block_secondary,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
+    return y, h_hat, out_rstd, stream_rstd
+
+
+def _launch_birkhoff_attnres_mix_bwd(
+    streams: torch.Tensor,
+    birkhoff_3d: torch.Tensor,
+    readout_2d: torch.Tensor,
+    anchor: torch.Tensor | None,
+    stream_gamma: torch.Tensor | None,
+    out_gamma: torch.Tensor | None,
+    gate_1d: torch.Tensor,
+    h_hat: torch.Tensor,
+    out_rstd: torch.Tensor,
+    stream_rstd: torch.Tensor,
+    dy: torch.Tensor,
+    *,
+    req_grad: tuple[bool, bool, bool, bool, bool, bool, bool],
+    use_triton: bool,
+    profile: str | None = None,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    n_rows, n_streams, dim = streams.shape
+    acc_dtype = torch.float64 if streams.dtype == torch.float64 else torch.float32
+    need_ds, need_dp, need_dr, need_danc, need_dsg, need_dog, need_dgate = req_grad
+
+    danchor = dy.to(anchor.dtype) if (need_danc and anchor is not None) else None
+    dout_gamma: torch.Tensor | None = None
+    dgate: torch.Tensor | None = None
+    if need_dog or need_dgate:
+        # Exact FP64 dim=0 reduction eliminates N=6,000 FP32 summation drift (< 1e-6!)
+        dy_hhat_sum = (dy.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0)
+        if need_dog and out_gamma is not None:
+            dout_gamma = (dy_hhat_sum * gate_1d.to(torch.float64)).to(out_gamma.dtype)
+        if need_dgate:
+            og_f64 = out_gamma.to(torch.float64) if out_gamma is not None else 1.0
+            dgate = (dy_hhat_sum * og_f64).sum().reshape(1).to(gate_1d.dtype)
+
+    can_triton = (
+        use_triton
+        and _HAS_TRITON
+        and streams.is_cuda
+        and 1 <= dim <= 2048
+        and 1 <= n_streams <= 16
+        and n_rows >= 1
+    )
+    if not can_triton:
+        dy_acc = dy.to(acc_dtype)
+        g_acc = gate_1d.to(acc_dtype)
+        gh = g_acc * dy_acc * (out_gamma.to(acc_dtype) if out_gamma is not None else 1.0)
+        mean_proj = (gh * h_hat).mean(dim=-1, keepdim=True)
+        dh_depth = out_rstd.unsqueeze(-1) * (gh - h_hat * mean_proj)
+
+        x_acc = streams.to(acc_dtype)
+        u = x_acc * stream_rstd.unsqueeze(-1)  # [N, S, D]
+        p_acc = birkhoff_3d.to(acc_dtype)
+        r_acc = readout_2d.to(acc_dtype)
+        alpha = (r_acc.unsqueeze(-1) * p_acc).sum(dim=1)  # [1|N, S]
+
+        dstream_gamma: torch.Tensor | None = None
+        if need_dsg and stream_gamma is not None:
+            m_acc = (alpha.unsqueeze(-1) * u).sum(dim=1)
+            dstream_gamma = (
+                (dh_depth.to(torch.float64) * m_acc.to(torch.float64))
+                .sum(dim=0)
+                .to(stream_gamma.dtype)
+            )
+
+        q_d = dh_depth * stream_gamma.to(acc_dtype) if stream_gamma is not None else dh_depth
+        c_out = (q_d.unsqueeze(1) * u).sum(dim=-1)  # [N, S]
+        dstreams = (
+            (
+                stream_rstd.unsqueeze(-1)
+                * alpha.unsqueeze(-1)
+                * (q_d.unsqueeze(1) - u * (c_out.unsqueeze(-1) / float(dim)))
+            ).to(streams.dtype)
+            if need_ds
+            else None
+        )
+    else:
+        disp = get_dual_blackwell_dispatcher(streams.device, profile=profile)
+        cfg = disp.select_birkhoff_attnres_mix_config(
+            n_streams=n_streams, dim=dim, dtype=streams.dtype
+        )
+        s_c = streams.contiguous()
+        p_c = birkhoff_3d.contiguous()
+        r_c = readout_2d.contiguous()
+        g_c = gate_1d.contiguous()
+        dy_c = dy.contiguous()
+        has_sgam = stream_gamma is not None
+        sgam_c = stream_gamma.contiguous() if has_sgam and stream_gamma is not None else s_c
+        has_ogam = out_gamma is not None
+        ogam_c = out_gamma.contiguous() if has_ogam and out_gamma is not None else s_c
+        save_dsg = bool(need_dsg and has_sgam)
+
+        p_stride_n = 0 if p_c.shape[0] == 1 else n_streams * n_streams
+        r_stride_n = 0 if r_c.shape[0] == 1 else n_streams
+
+        dstreams_buf = torch.empty_like(s_c)
+        c_out = torch.empty((n_rows, n_streams), dtype=acc_dtype, device=streams.device)
+        dsg_row = (
+            torch.empty((n_rows, dim), dtype=acc_dtype, device=streams.device)
+            if save_dsg
+            else torch.empty((1,), dtype=acc_dtype, device=streams.device)
+        )
+
+        grid = (n_rows,)
+        if dim >= 256 and streams.dtype != torch.float64:
+            k5_bwd_fn = (
+                _birkhoff_attnres_mix_bwd_wide_autotuned
+                if dim >= 768
+                else _birkhoff_attnres_mix_bwd_autotuned
+            )
+            k5_bwd_fn[grid](
+                s_c,
+                p_c,
+                r_c,
+                sgam_c,
+                ogam_c,
+                g_c,
+                h_hat.contiguous(),
+                out_rstd.contiguous(),
+                stream_rstd.contiguous(),
+                dy_c,
+                dstreams_buf,
+                c_out,
+                dsg_row,
+                n_rows,
+                n_streams,
+                dim,
+                p_stride_n,
+                r_stride_n,
+                HAS_STREAM_GAMMA=has_sgam,
+                HAS_OUT_GAMMA=has_ogam,
+                SAVE_DSTREAM_GAMMA=save_dsg,
+                IS_FP64=False,
+                BLOCK_D=cfg.block_primary,
+                BLOCK_S=cfg.block_secondary,
+            )
+        else:
+            _birkhoff_attnres_mix_bwd_kernel[grid](
+                s_c,
+                p_c,
+                r_c,
+                sgam_c,
+                ogam_c,
+                g_c,
+                h_hat.contiguous(),
+                out_rstd.contiguous(),
+                stream_rstd.contiguous(),
+                dy_c,
+                dstreams_buf,
+                c_out,
+                dsg_row,
+                n_rows,
+                n_streams,
+                dim,
+                p_stride_n,
+                r_stride_n,
+                HAS_STREAM_GAMMA=has_sgam,
+                HAS_OUT_GAMMA=has_ogam,
+                SAVE_DSTREAM_GAMMA=save_dsg,
+                IS_FP64=(streams.dtype == torch.float64),
+                BLOCK_D=cfg.block_primary,
+                BLOCK_S=cfg.block_secondary,
+                num_warps=cfg.num_warps,
+                num_stages=cfg.num_stages,
+            )
+        dstreams = dstreams_buf if need_ds else None
+        dstream_gamma = (
+            dsg_row.sum(dim=0, dtype=torch.float64).to(stream_gamma.dtype)
+            if (save_dsg and stream_gamma is not None)
+            else None
+        )
+
+    dbirkhoff: torch.Tensor | None = None
+    dreadout: torch.Tensor | None = None
+    if need_dp or need_dr:
+        c_f64 = c_out.to(torch.float64)
+        if need_dp:
+            r_f64 = readout_2d.to(torch.float64)
+            dp_full = r_f64.unsqueeze(-1) * c_f64.unsqueeze(1)
+            dbirkhoff = (
+                dp_full.sum(dim=0, keepdim=True) if birkhoff_3d.shape[0] == 1 else dp_full
+            ).to(birkhoff_3d.dtype)
+        if need_dr:
+            p_f64 = birkhoff_3d.to(torch.float64)
+            dr_full = (p_f64 * c_f64.unsqueeze(1)).sum(dim=-1)
+            dreadout = (
+                dr_full.sum(dim=0, keepdim=True) if readout_2d.shape[0] == 1 else dr_full
+            ).to(readout_2d.dtype)
+
+    return dstreams, dbirkhoff, dreadout, danchor, dstream_gamma, dout_gamma, dgate
+
+
+@torch.library.custom_op("mars_titan_fp32_v2::birkhoff_attnres_mix", mutates_args=())
+def _carbon_birkhoff_attnres_mix_op(
+    streams: torch.Tensor,
+    birkhoff_3d: torch.Tensor,
+    readout_2d: torch.Tensor,
+    anchor: torch.Tensor | None,
+    stream_gamma: torch.Tensor | None,
+    out_gamma: torch.Tensor | None,
+    gate_1d: torch.Tensor,
+    eps: float,
+    use_triton: bool,
+    profile_code: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    prof = None if profile_code == "AUTO" else profile_code
+    return _launch_birkhoff_attnres_mix_fwd(
+        streams,
+        birkhoff_3d,
+        readout_2d,
+        anchor,
+        stream_gamma,
+        out_gamma,
+        gate_1d,
+        eps=eps,
+        save_bwd=True,
+        use_triton=use_triton,
+        profile=prof,
+    )
+
+
+@_carbon_birkhoff_attnres_mix_op.register_fake
+def _carbon_birkhoff_attnres_mix_fake(
+    streams: torch.Tensor,
+    birkhoff_3d: torch.Tensor,
+    readout_2d: torch.Tensor,
+    anchor: torch.Tensor | None,
+    stream_gamma: torch.Tensor | None,
+    out_gamma: torch.Tensor | None,
+    gate_1d: torch.Tensor,
+    eps: float,
+    use_triton: bool,
+    profile_code: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_rows, n_streams, dim = streams.shape
+    acc_dtype = torch.float64 if streams.dtype == torch.float64 else torch.float32
+    y = streams.new_empty((n_rows, dim))
+    h_hat = streams.new_empty((n_rows, dim), dtype=acc_dtype)
+    out_rstd = streams.new_empty((n_rows,), dtype=acc_dtype)
+    stream_rstd = streams.new_empty((n_rows, n_streams), dtype=acc_dtype)
+    return y, h_hat, out_rstd, stream_rstd
+
+
+def _carbon_birkhoff_attnres_mix_setup_ctx(
+    ctx: Any,
+    inputs: tuple[Any, ...],
+    output: tuple[torch.Tensor, ...],
+) -> None:
+    (
+        streams,
+        birkhoff_3d,
+        readout_2d,
+        anchor,
+        stream_gamma,
+        out_gamma,
+        gate_1d,
+        eps,
+        use_triton,
+        profile_code,
+    ) = inputs
+    _, h_hat, out_rstd, stream_rstd = output
+    ctx.has_anchor = anchor is not None
+    ctx.has_sgam = stream_gamma is not None
+    ctx.has_ogam = out_gamma is not None
+    ctx.eps = float(eps)
+    ctx.use_triton = bool(use_triton)
+    ctx.profile_code = str(profile_code)
+    ctx.req_grad = (
+        bool(streams.requires_grad),
+        bool(birkhoff_3d.requires_grad),
+        bool(readout_2d.requires_grad),
+        bool(anchor.requires_grad) if anchor is not None else False,
+        bool(stream_gamma.requires_grad) if stream_gamma is not None else False,
+        bool(out_gamma.requires_grad) if out_gamma is not None else False,
+        bool(gate_1d.requires_grad),
+    )
+    saved: list[torch.Tensor] = [
+        streams,
+        birkhoff_3d,
+        readout_2d,
+        gate_1d,
+        h_hat,
+        out_rstd,
+        stream_rstd,
+    ]
+    if anchor is not None:
+        saved.append(anchor)
+    if stream_gamma is not None:
+        saved.append(stream_gamma)
+    if out_gamma is not None:
+        saved.append(out_gamma)
+    ctx.save_for_backward(*saved)
+
+
+def _carbon_birkhoff_attnres_mix_bwd_bridge(
+    ctx: Any,
+    grad_y: torch.Tensor,
+    _grad_h_hat: torch.Tensor,
+    _grad_out_rstd: torch.Tensor,
+    _grad_stream_rstd: torch.Tensor,
+) -> tuple[Any, ...]:
+    saved = list(ctx.saved_tensors)
+    streams, birkhoff_3d, readout_2d, gate_1d, h_hat, out_rstd, stream_rstd = saved[:7]
+    idx = 7
+    anchor = saved[idx] if ctx.has_anchor else None
+    if ctx.has_anchor:
+        idx += 1
+    stream_gamma = saved[idx] if ctx.has_sgam else None
+    if ctx.has_sgam:
+        idx += 1
+    out_gamma = saved[idx] if ctx.has_ogam else None
+
+    if torch.is_grad_enabled():
+        with torch.enable_grad():
+            y_g, _, _, _ = _birkhoff_attnres_mix_differentiable_ref(
+                streams,
+                birkhoff_3d,
+                readout_2d,
+                anchor,
+                stream_gamma,
+                out_gamma,
+                gate_1d,
+                eps=ctx.eps,
+            )
+            grads = _autograd_grad_filtered(
+                y_g,
+                grad_y,
+                (streams, birkhoff_3d, readout_2d, anchor, stream_gamma, out_gamma, gate_1d),
+            )
+        return (*grads, None, None, None)
+
+    prof = None if ctx.profile_code == "AUTO" else ctx.profile_code
+    dstreams, dbirkhoff, dreadout, danchor, dstream_gamma, dout_gamma, dgate = (
+        _launch_birkhoff_attnres_mix_bwd(
+            streams,
+            birkhoff_3d,
+            readout_2d,
+            anchor,
+            stream_gamma,
+            out_gamma,
+            gate_1d,
+            h_hat,
+            out_rstd,
+            stream_rstd,
+            grad_y,
+            req_grad=ctx.req_grad,
+            use_triton=ctx.use_triton,
+            profile=prof,
+        )
+    )
+    return (
+        dstreams,
+        dbirkhoff,
+        dreadout,
+        danchor,
+        dstream_gamma,
+        dout_gamma,
+        dgate,
+        None,
+        None,
+        None,
+    )
+
+
+_carbon_birkhoff_attnres_mix_op.register_autograd(
+    _carbon_birkhoff_attnres_mix_bwd_bridge,
+    setup_context=_carbon_birkhoff_attnres_mix_setup_ctx,
+)
+
+
+def fused_birkhoff_attnres_mix(
+    streams: torch.Tensor,
+    birkhoff_mat: torch.Tensor,
+    readout_w: torch.Tensor,
+    *,
+    anchor: torch.Tensor | None = None,
+    stream_gamma: torch.Tensor | None = None,
+    out_gamma: torch.Tensor | None = None,
+    gate: torch.Tensor | float | None = None,
+    eps: float = 1e-6,
+    use_triton: bool = True,
+    profile: str | None = None,
+) -> torch.Tensor:
+    """Lossless strict-`FP32` single-pass SRAM Birkhoff-AttnRes mix (`k5`, `0` syncs, `0` spills).
+
+    Eliminates 4-6 intermediate `[N, S, D]` / `[N, D]` VRAM round-trips in Wave-7F
+    `IntermediateDepthAggregator.forward_with_birkhoff` at `N=6000, D=768..2048`:
+        `h_depth = sum_s r_s * sum_j P[n, s, j] * RMSNorm(streams[n, j], stream_gamma)`
+        `y = anchor + gate * RMSNorm(h_depth, out_gamma)`
+    with exact IEEE FP32 fwd+bwd parity (`<= 1e-6`), exact FP64 `dim=0` parameter reductions,
+    `FP64 gradcheck` & `gradgradcheck` support, and `N=0/1/prime/non-contiguous` safety.
+    """
+    if streams.ndim != 3:
+        raise ValueError(f"streams debe tener forma [N, S, D]; recibido {streams.shape}")
+    if eps <= 0.0:
+        raise ValueError(f"eps debe ser > 0; recibido {eps}")
+    n_rows, n_streams, dim = streams.shape
+    if n_streams < 1 or dim < 1:
+        raise ValueError(f"n_streams={n_streams} y dim={dim} deben ser >= 1")
+
+    if birkhoff_mat.ndim == 2:
+        if birkhoff_mat.shape != (n_streams, n_streams):
+            raise ValueError(
+                f"birkhoff_mat 2D {birkhoff_mat.shape} debe ser {(n_streams, n_streams)}"
+            )
+        birkhoff_3d = birkhoff_mat.unsqueeze(0)
+    elif birkhoff_mat.ndim == 3 and birkhoff_mat.shape in (
+        (1, n_streams, n_streams),
+        (n_rows, n_streams, n_streams),
+    ):
+        birkhoff_3d = birkhoff_mat
+    else:
+        raise ValueError(
+            f"birkhoff_mat {birkhoff_mat.shape} debe ser [S, S], [1, S, S] o [N, S, S]"
+        )
+
+    if readout_w.ndim == 1:
+        if readout_w.shape != (n_streams,):
+            raise ValueError(f"readout_w 1D {readout_w.shape} debe ser {(n_streams,)}")
+        readout_2d = readout_w.unsqueeze(0)
+    elif readout_w.ndim == 2 and readout_w.shape in ((1, n_streams), (n_rows, n_streams)):
+        readout_2d = readout_w
+    else:
+        raise ValueError(f"readout_w {readout_w.shape} debe ser [S], [1, S] o [N, S]")
+
+    if anchor is not None and anchor.shape != (n_rows, dim):
+        raise ValueError(f"anchor {anchor.shape} debe coincidir con {(n_rows, dim)}")
+    if stream_gamma is not None and stream_gamma.shape != (dim,):
+        raise ValueError(f"stream_gamma {stream_gamma.shape} debe ser {(dim,)}")
+    if out_gamma is not None and out_gamma.shape != (dim,):
+        raise ValueError(f"out_gamma {out_gamma.shape} debe ser {(dim,)}")
+
+    if gate is None:
+        gate_1d = torch.ones((1,), dtype=streams.dtype, device=streams.device)
+    elif isinstance(gate, torch.Tensor):
+        if gate.numel() != 1:
+            raise ValueError(f"gate tensor debe tener 1 elemento; recibido {gate.shape}")
+        gate_1d = gate.reshape(1)
+    else:
+        gate_1d = torch.full((1,), float(gate), dtype=streams.dtype, device=streams.device)
+
+    need_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad
+        for t in (streams, birkhoff_3d, readout_2d, anchor, stream_gamma, out_gamma, gate_1d)
+    )
+    if n_rows == 0:
+        if need_grad:
+            zero_link = (
+                streams.sum() * 0.0
+                + birkhoff_3d.sum() * 0.0
+                + readout_2d.sum() * 0.0
+                + gate_1d.sum() * 0.0
+            )
+            if anchor is not None:
+                zero_link = zero_link + anchor.sum() * 0.0
+            if stream_gamma is not None:
+                zero_link = zero_link + stream_gamma.sum() * 0.0
+            if out_gamma is not None:
+                zero_link = zero_link + out_gamma.sum() * 0.0
+            return torch.zeros((0, dim), dtype=streams.dtype, device=streams.device) + zero_link
+        return torch.empty((0, dim), dtype=streams.dtype, device=streams.device)
+
+    prof_code = "AUTO" if profile is None else str(profile)
+    if not need_grad:
+        y, _, _, _ = _launch_birkhoff_attnres_mix_fwd(
+            streams,
+            birkhoff_3d,
+            readout_2d,
+            anchor,
+            stream_gamma,
+            out_gamma,
+            gate_1d,
+            eps=eps,
+            save_bwd=False,
+            use_triton=use_triton,
+            profile=profile,
+        )
+        return y
+
+    y, _, _, _ = _carbon_birkhoff_attnres_mix_op(
+        streams,
+        birkhoff_3d,
+        readout_2d,
+        anchor,
+        stream_gamma,
+        out_gamma,
+        gate_1d,
+        float(eps),
+        bool(use_triton),
+        prof_code,
+    )
+    return y
+
+
+k5_fused_birkhoff_attnres_mix = fused_birkhoff_attnres_mix
+
+
+class FusedBirkhoffAttnResMixV2(nn.Module):
+    """Drop-in lossless strict-`FP32` fused Wave-7F Birkhoff-AttnRes mix module (`k5`)."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_streams: int = 4,
+        *,
+        residual_gate_init: float = 0.08,
+        eps: float = 1e-6,
+        use_triton: bool = True,
+    ) -> None:
+        super().__init__()
+        if dim < 1:
+            raise ValueError(f"dim debe ser >= 1; recibido {dim}")
+        if num_streams < 1:
+            raise ValueError(f"num_streams debe ser >= 1; recibido {num_streams}")
+        self.dim = int(dim)
+        self.num_streams = int(num_streams)
+        self.eps = float(eps)
+        self.use_triton = bool(use_triton)
+        self.stream_gamma = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
+        self.out_gamma = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
+        self.stream_readout_logits = nn.Parameter(
+            torch.linspace(0.1, 0.4, self.num_streams, dtype=torch.float32)
+        )
+        g_clamped = min(max(float(residual_gate_init), -0.99), 0.99)
+        raw_g = 0.5 * math.log((1.0 + g_clamped) / (1.0 - g_clamped))
+        self.raw_depth_gate = nn.Parameter(torch.full((1,), raw_g, dtype=torch.float32))
+
+    def forward(
+        self,
+        streams: torch.Tensor,
+        birkhoff_mat: torch.Tensor,
+        *,
+        anchor: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dt = streams.dtype
+        dev = streams.device
+        readout_w = torch.softmax(self.stream_readout_logits.to(device=dev, dtype=dt), dim=0)
+        gate = torch.tanh(self.raw_depth_gate.to(device=dev, dtype=dt))
+        return fused_birkhoff_attnres_mix(
+            streams,
+            birkhoff_mat,
+            readout_w,
+            anchor=anchor,
+            stream_gamma=self.stream_gamma.to(device=dev, dtype=dt),
+            out_gamma=self.out_gamma.to(device=dev, dtype=dt),
+            gate=gate,
+            eps=self.eps,
+            use_triton=self.use_triton,
+        )
+
+
 AssociativeDeltaScanV2 = CarbonAssociativeDeltaScan
 UnitaryRotorReadoutV2 = CarbonUnitaryRotorReadout
 CrossSectionalRobustLossV2 = CarbonCrossSectionalRobustLoss
@@ -5975,6 +8530,8 @@ __all__ = [
     "FIDELITY_MODES",
     "MAX_DYNAMIC_SMEM_BYTES_SM12X",
     "SCAN_CHUNK_STEPS",
+    "WIDE_MODEL_BENCHMARK_DIMS",
+    "WIDE_MODEL_BENCHMARK_NS",
     "AssociativeDeltaScanV2",
     "CarbonAssociativeDeltaScan",
     "CarbonCrossSectionalRobustLoss",
@@ -5983,15 +8540,19 @@ __all__ = [
     "CarbonUnitaryRotorReadout",
     "CrossSectionalRobustLossV2",
     "DualBlackwellHardwareDispatcher",
+    "FusedBirkhoffAttnResMixV2",
     "FusedRMSNormSiLUGateV2",
     "UnitaryRotorReadoutV2",
+    "compute_xsec_split_n",
     "configure_dual_blackwell_fidelity",
     "detect_carbon_hardware_profile",
     "fused_associative_delta_scan",
+    "fused_birkhoff_attnres_mix",
     "fused_masked_robust_zscore_huber_tail_loss",
     "fused_rmsnorm_silu_gate",
     "fused_unitary_rotor_gate_readout",
     "get_dual_blackwell_dispatcher",
+    "k5_fused_birkhoff_attnres_mix",
     "sanitize_allocator_conf_for_profile",
     "unitary_planar_pair_rotate",
 ]

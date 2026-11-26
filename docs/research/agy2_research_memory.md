@@ -151,3 +151,36 @@ Ningún artefacto de `agy2` se fusionó a ciegas: cada pieza fue sometida a audi
 
 - En **`CN_2013`**, `wave2_arch_plus_tail_reliability` mejora la rentabilidad ajustada al riesgo de **`F3` en `+40 %`** (`+3,39 -> +4,75`, `SR2x -2,02 -> -0,02`, `-22 %` caída) y de **`F2` en `+83 %`** (`+2,14 -> +3,92`, `-37 %` caída).
 - En **`US_2013`**, `F4 base_v2` marca `oosIC +0,07993, SR1x +18,31, SR2x +15,17, DD 0,25 %` y varios brazos `wave2` no superan a `placebo_ctrl`. **Estado:** `INVESTIGATE` (en curso en `tmux: agy2`, sin promoción hasta cierre multi-semilla y superación de placebo).
+
+---
+
+## 7. Cierre Nocturno `agy2` (2026-11-26): `Wave-2 Frontier` Completo (`136` corridas) y `Family Arch HPO + muP` (`24` corridas)
+
+*(Auditoría directa en modo lectura sobre `wave2_frontier_experiments.jsonl.gz` (`136` filas, `0` NaNs) y `family_arch_hpo_experiments.jsonl.gz` (`24` filas, `0` NaNs), `strict FP32`, sello `< 2024-01-01`.)*
+
+### 7.1 `Wave-2 Frontier` Completo (`136` filas: `4` benchmarks `N = 5.500` + `132` ablaciones `US_2013 / CN_2013 / US_2015`)
+
+- **Benchmark `full_universe` (`N = 5.500`, `133d` multimodal, `D = 128`, `K_tab = 16`, `strict FP32`):** las `4/4` familias (`F1..F4`) cumplen `zero_host_syncs = True` y `finite_output = True` con huella reducida de VRAM:
+  - `F1` (`f1_wave2_muon_omega_memory`): `68,14 ms/paso`, `368,4 MB` VRAM (`544.437` params).
+  - `F2` (`f2_wave2_cayley_chebyshev_vsa`): `175,29 ms/paso`, `1.055,3 MB` VRAM (`378.157` params).
+  - `F3` (`f3_wave2_anderson_adaptive_deflation`): `187,74 ms/paso`, `1.634,7 MB` VRAM (`1.348.315` params).
+  - `F4` (`f4_wave2_irls_conformal_tools`): `240,98 ms/paso`, `1.473,3 MB` VRAM (`769.550` params).
+- **Victorias confirmadas (impulsadas por `tail_reliability`):**
+  - **`CN_2013`:** `wave2_arch_plus_tail_reliability` eleva `F3 (mmarrs_titan)` en **`+40,1 %` SR1x** (`+3,39 -> +4,75`), mejora `SR2x` de `-2,02 -> -0,02` (`+2,00` puntos) y recorta `MaxDD` **`-22,0 %`** (`1,59 % -> 1,24 %`); en `F2 (holographic_brain)` eleva `SR1x` **`+83,2 %`** (`+2,14 -> +3,92`) y reduce `MaxDD` **`-37,4 %`** (`1,74 % -> 1,09 %`); en `F1` mejora `SR2x` (`-2,47 -> -1,46`) y reduce `MaxDD` **`-12,4 %`** (`1,70 % -> 1,49 %`).
+  - **`US_2015` (estrés fuera de muestra):** `wave2_arch_plus_tail_reliability` eleva `F3` en **`+10,4 %` OOS IC** (`+0,03134 -> +0,03459`), `SR1x` de `+0,18 -> +1,35` y recorta `MaxDD` **`-54,6 %`** (`3,83 % -> 1,74 %`); en `F1` eleva `SR1x` **`+51,4 %`** (`+1,48 -> +2,24`), `SR2x` de `-3,21 -> -0,40` y corta `MaxDD` **`-37,6 %`** (`2,74 % -> 1,71 %`).
+  - **`US_2013`:** `F1 wave2_arch_plus_tail_reliability` salta **`+224,7 %` SR1x** (`+3,08 -> +10,00`, `SR2x +0,16 -> +7,83`, `MaxDD 4,18 % -> 0,58 % [-86,1 %]`).
+- **Falsificación honesta (NO promover arquitectura Wave-2 aislada sin `tail_reliability`):**
+  - En `US_2013`, **`F4 base_v2`** (`oosIC = +0,07993, SR1x = +18,31, SR2x = +15,17, MaxDD = 0,25 %`) superó claramente a todos los brazos `wave2` (`oosIC +0,06252..+0,06591, SR2x +10,31..+10,50`).
+  - `wave2_arch_only` sin `tail_reliability` empató o quedó por detrás de `placebo_ctrl` en múltiples pares (en particular `US_2015 F3`: `SR1x -0,81` frente a `placebo_ctrl +0,66` y `SR2x -7,97` vs `-4,90`). **Veredicto:** el motor real de ganancia es la pérdida de fiabilidad de colas (`tail_reliability`), ya cubierta por nuestra pérdida `Wave-6A TailMonotonicRankLoss` + `Wave-7A DualPolarityNoiseDeadzoneLoss`; los módulos `wave2_arch_only` permanecen en `REJECT/DO_NOT_PROMOTE`.
+
+### 7.2 `Family Arch HPO + muP Coordinate Check` (`24` filas, `strict FP32`)
+
+- **Verificación `muP` en GPU en las `5/5` familias (`D = 128..512`, `K_tab = 16`):** **5/5 `PASSED` (`100 %`)** — invariancia de escala confirmada para expansión sin techo de ancho:
+  - `F1 (titans_original)`: `max/min = 1,382`, `out_ratio = 1,103`, exponente `0,245` (`PASSED`).
+  - `F2 (holographic_brain)`: `max/min = 1,141`, `out_ratio = 1,020`, exponente `0,094` (`PASSED`).
+  - `F3 (mmarrs_titan)`: `max/min = 1,031`, `out_ratio = 1,074`, exponente `0,004` (`PASSED`).
+  - `F4 (titans_cognitive_core)`: `max/min = 1,110`, `out_ratio = 1,458`, exponente `0,029` (`PASSED`).
+  - `3MEM (mars_titan_3mem)`: `max/min = 1,052`, `out_ratio = 1,108`, exponente `0,032` (`PASSED`).
+- **Barrido Arquitectónico `F1` en `US_2013` (`18` corridas):**
+  - `D = 256, L = 2, K_tab = 16` alcanza el óptimo neto ajustado por riesgo: **`SR1x = +16,10, SR2x = +12,68, MaxDD = 0,34 %`** (**`+18,4 %` más SR2x** frente a la base `D = 128, K_tab = 8` de `+10,71`).
+  - `D = 512, L = 2` reduce la caída máxima hasta **`0,286 %`** (`SR2x = +11,15`, `-15,1 %` DD vs `D = 128`), y `wr8_hd16` marca el pico de precisión direccional (`oosIC = +0,07764`). Confirma `K_tab = 16` y `D >= 256` como base de producción para `F1` en **RTX PRO 6000**.

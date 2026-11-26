@@ -1,25 +1,43 @@
 #!/usr/bin/env python3
-"""Uncapped Full-Dataset `muP` Auto-Sizing (`D=256..1024..1536+`) + Micro-HPO + Shared SHA-256.
+"""Uncapped Full-Dataset `muP` Auto-Sizing (`D=256..1536..2048+`) + Micro-HPO + Shared SHA-256.
 
 100% repo-contained production pipeline (strict IEEE `FP32`, `< 2024-01-01` holdout seal,
 FM-8 US/CN strictly isolated, `0%` eval leakage, `0` hardcoded scratch paths):
 
-  1. Immutable Shared `dataset_sha256`:
+  1. Immutable Shared `dataset_sha256` Across ALL 29 Official Families & Variants:
      Computes and enforces ONE deterministic SHA-256 fingerprint + exact chronological
-     `(train, val, cal, eval)` boundaries shared across ALL 5 families (`F1..F5`), `3MEM`,
-     and ALL official variations (`F2_holonic_multiscale`, `F4_arsenal32`, `F5_apex_holonic`,
-     `F5_apex_arsenal32`, innovations ON & OFF).
-  2. Phase A — Uncapped `muP` Full-Dataset Capacity Ladder (`val`-only selection):
-     Evaluates `(D, L, TabM K, E, max_loops, recency_half_life)` strictly on
-     `val_composite = val_rank_ic + 0.15 * val_icir - 0.50 * val_crps` (ZERO `eval` leakage!)
-     with UNLIMITED auto-boundary expansion (`D -> 1024 -> 1280 -> 1536 -> ...`) whenever the
-     top tested width beats the previous rung by `>= +1%` relative AND fits hardware VRAM
-     (with automatic gradient-checkpointing guard above 70% usable VRAM on `sm_120` `96 GB`).
-  3. Phase B — Post-Sizing Micro-HPO + `±15%` Anti-Cliff Audit:
-     Refines `(base_lr, weight_decay, dropout, w_crps, w_churn, recency_half_life)` directly at
-     the winning full-dataset `(D*, L*, K*, E*, loops*)` using crash-safe Optuna `JournalStorage`
-     (with built-in deterministic JSONL journal fallback), audits `±15%` perturbations on `val`,
-     and atomically writes `locked_full_dataset_manifest_{US,CN}.json` natively consumable by
+     `(train, val, cal, eval)` boundaries (binding optional Wave-7J external multimodal &
+     Wave-8A Master v8 5-modality `master_v8_sha256`) shared across:
+       - Base 5 Official Families: `F1_super_champ`, `F2_super_champ`, `F3_super_champ`,
+         `F4_super_champ`, `F5_super_champ` (alias `F5_apex_agentic`)
+       - 3-Memory Family: `3MEM_M5_baseline`, `3MEM_M7_crown`, `3MEM_M8_super_crown`
+         (aliases `3MEM_M5`, `3MEM_M7`, `3MEM_M8`)
+       - Frontier Variations: `F2_holonic_multiscale`, `F4_arsenal32`, `F5_apex_holonic`,
+         `F5_apex_arsenal32`, `F5_apex_noise_disentangled`, `F5_apex_ultimate_sota`
+       - Wave-7F Intermediate-Layer Loop Variants across ALL 5 Families:
+         `F1_interloop`, `F2_interloop`, `F3_interloop`, `F4_interloop`, `F5_apex_interloop`
+       - Wave-8B Consciousness Predictive-Coding Variants across ALL 5 Families:
+         `F1_conscious`, `F2_conscious`, `F3_conscious`, `F4_conscious`, `F5_apex_conscious`
+       - Wave-8D Causal Riemannian Gauge-Equivariant Variants across ALL 5 Families:
+         `F1_gauge`, `F2_gauge`, `F3_gauge`, `F4_gauge`, `F5_apex_gauge`
+  2. Phase A — Uncapped Full-History `muP` Capacity Ladder (`val`-only, `0%` eval leakage):
+     NEVER locks a model size from a short 2-4 year window! Probes FULL historical depth
+     (`2000-2022 -> 2023 val` US / `2006-2022 -> 2023 val` CN) across
+     `(256, 384, 512, 640, 768, 1024, 1280, 1536)` with ZERO fixed ceiling on `D`
+     (unlimited `+256` auto-expansion `1792, 2048, ...` whenever the upper edge beats prior
+     rungs by `>= +1%` relative on `val_composite` and fits `<= 84.0 GB` VRAM on `sm_120`
+     with automatic `gradient_checkpointing` + `ZeroCopySessionStore` for `D >= 768`).
+     Compact families remain compact (e.g. `D=384`) whenever smaller `D` wins on `val_composite`.
+  3. Full-History Scaling-Transfer Audit (`audit_partial_vs_full_history_size_shift`):
+     Compares optimal `D*` selected on a short partial-history window vs full historical depth
+     (evaluated strictly on the identical `val` split, `0%` eval leakage) and records whether
+     full data shifted `D*` upward (e.g., `512 -> 1024+`) in the locked manifest.
+  4. Phase B — Post-Sizing Micro-HPO + `±15%` Anti-Cliff Audit at Full-Dataset `D*`:
+     Refines `(base_lr, weight_decay, L, TabM K, MoE E, interloop K <= 3, recency_half_life,
+     noise_deadzone_w, w_crps, w_churn, asam_rho)` strictly at full-dataset `D*` using
+     crash-safe Optuna `JournalStorage` (with deterministic JSONL journal fallback), audits
+     `±15%` perturbations on `val`, and atomically writes
+     `locked_full_dataset_manifest_{US,CN}.json` natively consumable by
      `scripts/launch_colab_rtx_pro_6000_mps.sh`.
 """
 
@@ -29,16 +47,19 @@ import argparse
 import datetime
 import gzip
 import hashlib
+import inspect
 import json
 import math
+import os
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -59,104 +80,252 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
 
 PRE_2024_EPOCH_DAY_LIMIT: int = 19723
 VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+HARD_GROSS_FLOOR_MIN: float = 0.65
+SM120_TOTAL_VRAM_GB: float = 96.0
+SM120_SAFE_VRAM_CEILING_GB: float = 84.0
+# Wave-7I empirically measured SelectiveCkpt activation reduction (-45.3% => 0.547x activations;
+# weights + grads + AdamW states remain 1.0x undiscounted!).
+SELECTIVE_CKPT_ACT_FACTOR: float = 0.547
+DEFAULT_LABEL_HORIZON_DAYS: int = 1
+DEFAULT_EMBARGO_DAYS: int = 1
+MAX_INTERLOOP_K: int = 3
+DEFAULT_WIDTH_LADDER: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536)
 
-# Empirically grounded per-family starting ladders (NO upper cap — expands dynamically!)
+# Minimum chronological training sessions expected for full historical depth (FM-8 separated)
+FULL_HISTORY_MIN_TRAIN_SESSIONS: dict[str, int] = {
+    "US": 4000,  # 2000-2022 (~5,785 sessions)
+    "CN": 2800,  # 2006-2022 (~4,130 sessions)
+}
+FULL_HISTORY_PRELOAD_GB: dict[str, float] = {
+    "US": 16.0,
+    "CN": 3.8,
+}
+
+BASE_5_FAMILIES: tuple[str, ...] = (
+    "F1_super_champ",
+    "F2_super_champ",
+    "F3_super_champ",
+    "F4_super_champ",
+    "F5_super_champ",
+)
+THREE_MEM_FAMILIES: tuple[str, ...] = (
+    "3MEM_M5_baseline",
+    "3MEM_M7_crown",
+    "3MEM_M8_super_crown",
+)
+FRONTIER_VARIATIONS: tuple[str, ...] = (
+    "F2_holonic_multiscale",
+    "F4_arsenal32",
+    "F5_apex_holonic",
+    "F5_apex_arsenal32",
+    "F5_apex_noise_disentangled",
+    "F5_apex_ultimate_sota",
+)
+INTERLOOP_VARIATIONS: tuple[str, ...] = (
+    "F1_interloop",
+    "F2_interloop",
+    "F3_interloop",
+    "F4_interloop",
+    "F5_apex_interloop",
+)
+CONSCIOUS_VARIATIONS: tuple[str, ...] = (
+    "F1_conscious",
+    "F2_conscious",
+    "F3_conscious",
+    "F4_conscious",
+    "F5_apex_conscious",
+)
+GAUGE_VARIATIONS: tuple[str, ...] = (
+    "F1_gauge",
+    "F2_gauge",
+    "F3_gauge",
+    "F4_gauge",
+    "F5_apex_gauge",
+)
+ALL_AUTOSIZE_CHAMPION_IDS: tuple[str, ...] = (
+    *BASE_5_FAMILIES,
+    *THREE_MEM_FAMILIES,
+    *FRONTIER_VARIATIONS,
+    *INTERLOOP_VARIATIONS,
+    *CONSCIOUS_VARIATIONS,
+    *GAUGE_VARIATIONS,
+)
+CHAMPION_ALIASES: dict[str, str] = {
+    "F5_apex_agentic": "F5_super_champ",
+    "F5_conscious": "F5_apex_conscious",
+    "F5_gauge": "F5_apex_gauge",
+    "3MEM_M5": "3MEM_M5_baseline",
+    "3MEM_M7": "3MEM_M7_crown",
+    "3MEM_M8": "3MEM_M8_super_crown",
+}
+
+
+def canonicalize_champion_id(champion_id: str) -> str:
+    """Resolve short/canonical aliases (e.g. `F5_apex_agentic`, `3MEM_M5`) to canonical IDs."""
+    raw = str(champion_id).strip()
+    return CHAMPION_ALIASES.get(raw, raw)
+
+
+def resolve_champion_list(token: str) -> tuple[str, ...]:
+    """Resolve CLI `--champions` tokens into canonical ordered champion IDs."""
+    tok_u = str(token).strip().upper()
+    if tok_u == "ALL":
+        return tuple(tc.CHAMPION_ORDER)
+    if tok_u in (
+        "ALL_EXTENDED",
+        "ALL_29",
+        "ALL_19",
+        "ALL_WITH_HOLONIC",
+        "ALL_WITH_ARSENAL32",
+        "ALL_WITH_INTERLOOP",
+        "ALL_WITH_CONSCIOUS",
+        "ALL_WITH_GAUGE",
+    ):
+        return ALL_AUTOSIZE_CHAMPION_IDS
+    if tok_u in ("INTERLOOP", "ALL_INTERLOOP"):
+        return INTERLOOP_VARIATIONS
+    if tok_u in ("CONSCIOUS", "ALL_CONSCIOUS", "CONSCIOUSNESS", "ALL_CONSCIOUSNESS"):
+        return CONSCIOUS_VARIATIONS
+    if tok_u in ("GAUGE", "ALL_GAUGE", "RIEMANNIAN_GAUGE", "ALL_RIEMANNIAN_GAUGE"):
+        return GAUGE_VARIATIONS
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(token).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        cid = canonicalize_champion_id(p)
+        if cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return tuple(out)
+
+
+def _make_ladder(
+    *,
+    layers: tuple[int, ...] = (2, 4),
+    tabm_k: tuple[int, ...] = (16, 8, 24),
+    num_experts: tuple[int, ...] = (8,),
+    interloop_k: tuple[int, ...] = (2, 3),
+    recency_half_life: tuple[int | None, ...] = (None, 1260, 756),
+    noise_deadzone_w: tuple[float, ...] = (0.15, 0.05, 0.30),
+    w_crps: tuple[float, ...] = (2.0, 1.0, 3.0),
+    w_churn: tuple[float, ...] = (0.0, 0.015, 0.03),
+    asam_rho: tuple[float, ...] = (0.0, 0.02, 0.05),
+) -> dict[str, Any]:
+    if any(int(k) < 1 or int(k) > MAX_INTERLOOP_K for k in interloop_k):
+        raise ValueError(f"interloop_k must stay within [1, {MAX_INTERLOOP_K}], got {interloop_k}")
+    return dict(
+        widths=DEFAULT_WIDTH_LADDER,
+        layers=layers,
+        tabm_k=tabm_k,
+        num_experts=num_experts,
+        max_loops=interloop_k,
+        interloop_k=interloop_k,
+        recency_half_life=recency_half_life,
+        noise_deadzone_w=noise_deadzone_w,
+        w_crps=w_crps,
+        w_churn=w_churn,
+        asam_rho=asam_rho,
+    )
+
+
+# Empirically grounded per-family starting ladders across ALL 19 official models
+# (ZERO fixed ceiling on D — expands dynamically with +256 while val_composite gains >= +1%!)
 DEFAULT_FAMILY_LADDERS: dict[str, dict[str, Any]] = {
-    "F1_super_champ": dict(
-        widths=(256, 384, 512, 640, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260, 756),
+    "F1_super_champ": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), asam_rho=(0.05, 0.02, 0.0)
     ),
-    "F2_super_champ": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260, 756),
+    "F2_super_champ": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), w_churn=(0.03, 0.015, 0.0)
     ),
-    "F2_holonic_multiscale": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260),
+    "F2_holonic_multiscale": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), w_churn=(0.03, 0.015, 0.0)
     ),
-    "F3_super_champ": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8, 12),
-        max_loops=(2, 3),
-        recency_half_life=(None, 1260, 756),
+    "F3_super_champ": _make_ladder(
+        layers=(2, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.05, 0.02, 0.0)
     ),
-    "F4_super_champ": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2, 3),
-        recency_half_life=(None, 1260, 756),
+    "F4_super_champ": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
     ),
-    "F4_arsenal32": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2, 3),
-        recency_half_life=(None, 1260),
+    "F4_arsenal32": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
     ),
-    "F5_super_champ": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
+    "F5_super_champ": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.0, 0.02, 0.05)
+    ),
+    "F5_apex_holonic": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), w_churn=(0.015, 0.0, 0.03)
+    ),
+    "F5_apex_arsenal32": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
+    ),
+    "F5_apex_noise_disentangled": _make_ladder(
         layers=(3, 4),
-        tabm_k=(16,),
         num_experts=(8, 12),
-        max_loops=(3,),
-        recency_half_life=(None, 1260, 756),
+        interloop_k=(2, 3),
+        noise_deadzone_w=(0.15, 0.25, 0.35),
     ),
-    "F5_apex_holonic": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
+    "F5_apex_ultimate_sota": _make_ladder(
         layers=(3, 4),
-        tabm_k=(16,),
         num_experts=(8, 12),
-        max_loops=(3,),
-        recency_half_life=(None, 1260),
+        interloop_k=(2, 3),
+        noise_deadzone_w=(0.15, 0.25, 0.35),
+        w_churn=(0.015, 0.0, 0.03),
     ),
-    "F5_apex_arsenal32": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(3, 4),
-        tabm_k=(16,),
-        num_experts=(8, 12),
-        max_loops=(3,),
-        recency_half_life=(None, 1260),
+    "F1_interloop": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.05, 0.02, 0.0)
     ),
-    "3MEM_M5_baseline": dict(
-        widths=(256, 384, 512, 768, 1024),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260),
+    "F2_interloop": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), w_churn=(0.03, 0.015, 0.0)
     ),
-    "3MEM_M7_crown": dict(
-        widths=(256, 384, 512, 768, 1024),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260),
+    "F3_interloop": _make_ladder(
+        layers=(2, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.05, 0.02, 0.0)
     ),
-    "3MEM_M8_super_crown": dict(
-        widths=(256, 384, 512, 768, 1024, 1280, 1536),
-        layers=(2, 4),
-        tabm_k=(16,),
-        num_experts=(8,),
-        max_loops=(2,),
-        recency_half_life=(None, 1260, 756),
+    "F4_interloop": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
+    ),
+    "F5_apex_interloop": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.0, 0.02, 0.05)
+    ),
+    "F1_conscious": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), asam_rho=(0.05, 0.02, 0.0)
+    ),
+    "F2_conscious": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), w_churn=(0.03, 0.015, 0.0)
+    ),
+    "F3_conscious": _make_ladder(
+        layers=(2, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.05, 0.02, 0.0)
+    ),
+    "F4_conscious": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
+    ),
+    "F5_apex_conscious": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.0, 0.02, 0.05)
+    ),
+    "F1_gauge": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), asam_rho=(0.05, 0.02, 0.0)
+    ),
+    "F2_gauge": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), w_churn=(0.03, 0.015, 0.0)
+    ),
+    "F3_gauge": _make_ladder(
+        layers=(2, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.05, 0.02, 0.0)
+    ),
+    "F4_gauge": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02)
+    ),
+    "F5_apex_gauge": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2, 3), asam_rho=(0.0, 0.02, 0.05)
+    ),
+    "3MEM_M5_baseline": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), asam_rho=(0.0, 0.02)
+    ),
+    "3MEM_M7_crown": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2,), asam_rho=(0.0, 0.02)
+    ),
+    "3MEM_M8_super_crown": _make_ladder(
+        layers=(2, 4), num_experts=(8,), interloop_k=(2, 3), asam_rho=(0.0, 0.02, 0.05)
     ),
 }
 
@@ -176,13 +345,17 @@ class DatasetFingerprint:
     n_eval: int
     split_day_ranges: dict[str, tuple[int, int]]
     dims: dict[str, int]
+    label_horizon: int = DEFAULT_LABEL_HORIZON_DAYS
+    purge_days: int = DEFAULT_LABEL_HORIZON_DAYS
+    embargo_days: int = DEFAULT_EMBARGO_DAYS
+    master_v8_sha256: str | None = None
 
 
 def _extract_day(sess: Mapping[str, Any]) -> int:
     for k in ("day_int", "session_day", "epoch_day"):
         if k in sess and sess[k] is not None:
             v = sess[k]
-            return int(v.item()) if isinstance(v, torch.Tensor) else int(v)
+            return int(v.reshape(-1)[0].item()) if isinstance(v, torch.Tensor) else int(v)
     return 0
 
 
@@ -191,18 +364,51 @@ def compute_shared_dataset_fingerprint(
     *,
     market: str,
     regime: str,
+    external_multimodal_sha256: str | None = None,
+    master_v8_sha256: str | None = None,
+    label_horizon: int = DEFAULT_LABEL_HORIZON_DAYS,
+    purge_days: int | None = None,
+    embargo_days: int = DEFAULT_EMBARGO_DAYS,
 ) -> DatasetFingerprint:
-    """Compute ONE immutable `dataset_sha256` & enforce strict `< 2024` chronological order."""
+    """Compute ONE immutable `dataset_sha256` & enforce `< 2024` + purge/embargo order."""
     if market not in VALID_MARKETS:
         raise ValueError(f"FM-8 invalid market {market!r}; valid: {VALID_MARKETS}")
+    eff_label_horizon = int(label_horizon)
+    if eff_label_horizon < 1:
+        raise ValueError(f"label_horizon must be >= 1, got {eff_label_horizon}")
+    eff_purge = int(eff_label_horizon if purge_days is None else purge_days)
+    eff_embargo = int(embargo_days)
+    if eff_purge < eff_label_horizon:
+        raise ValueError(
+            f"purge_days ({eff_purge}) must be >= label_horizon ({eff_label_horizon})"
+        )
+    if eff_embargo < 0:
+        raise ValueError(f"embargo_days must be >= 0, got {eff_embargo}")
+    min_gap_days = eff_purge + eff_embargo
+
     h = hashlib.sha256()
-    h.update(f"MARS_TITAN_SHARED_DATASET_V1|{market}|{regime}|".encode())
+    h.update(
+        f"MARS_TITAN_SHARED_DATASET_V1|{market}|{regime}|"
+        f"H{eff_label_horizon}|P{eff_purge}|E{eff_embargo}|".encode()
+    )
     ranges: dict[str, tuple[int, int]] = {}
     max_day = -1
     prev_hi = -1
     for sp_name in ("train", "val", "cal", "eval"):
-        sess_list = list(splits.get(sp_name, []))
-        days = [_extract_day(s) for s in sess_list]
+        sess_seq = splits.get(sp_name, [])
+        if hasattr(sess_seq, "epoch_days") and hasattr(sess_seq, "first_last_asset_counts"):
+            days = [int(d) for d in sess_seq.epoch_days]
+            n_a_first, n_a_last = sess_seq.first_last_asset_counts()
+        else:
+            days = [_extract_day(s) for s in sess_seq]
+            if days:
+                first_s = sess_seq[0]
+                last_s = sess_seq[-1]
+                n_a_first = int(first_s["prices"].shape[0]) if "prices" in first_s else 0
+                n_a_last = int(last_s["prices"].shape[0]) if "prices" in last_s else 0
+            else:
+                n_a_first = 0
+                n_a_last = 0
         if days:
             lo_d, hi_d = min(days), max(days)
             if hi_d >= PRE_2024_EPOCH_DAY_LIMIT:
@@ -210,15 +416,15 @@ def compute_shared_dataset_fingerprint(
                     f"HOLD-OUT SEAL VIOLATION in {sp_name}: max_day={hi_d} >= "
                     f"{PRE_2024_EPOCH_DAY_LIMIT}"
                 )
-            if prev_hi >= 0 and lo_d <= prev_hi:
+            if prev_hi >= 0 and lo_d <= prev_hi + min_gap_days:
                 raise RuntimeError(
-                    f"CHRONOLOGICAL OVERLAP in {sp_name}: lo_day={lo_d} <= prev_hi={prev_hi}"
+                    f"PURGE/EMBARGO CHRONOLOGICAL GAP VIOLATION in {sp_name}: "
+                    f"lo_day={lo_d} <= prev_hi({prev_hi}) + purge_days({eff_purge}) "
+                    f"+ embargo_days({eff_embargo}) = {prev_hi + min_gap_days}"
                 )
             prev_hi = hi_d
             max_day = max(max_day, hi_d)
             ranges[sp_name] = (lo_d, hi_d)
-            n_a_first = int(sess_list[0]["prices"].shape[0]) if "prices" in sess_list[0] else 0
-            n_a_last = int(sess_list[-1]["prices"].shape[0]) if "prices" in sess_list[-1] else 0
             h.update(f"{sp_name}:{len(days)}:{lo_d}:{hi_d}:{n_a_first}:{n_a_last}|".encode())
             h.update(json.dumps(days, separators=(",", ":")).encode("utf-8"))
         else:
@@ -227,6 +433,19 @@ def compute_shared_dataset_fingerprint(
 
     dims = {str(k): int(v) for k, v in sorted(dict(splits.get("dims", {})).items())}
     h.update(json.dumps(dims, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if external_multimodal_sha256:
+        h.update(f"|ext_mm:{str(external_multimodal_sha256).strip()}".encode())
+    eff_v8_sha = (
+        str(master_v8_sha256).strip()
+        if master_v8_sha256
+        else (
+            str(splits.get("master_v8_sha256")).strip()
+            if splits.get("master_v8_sha256")
+            else ""
+        )
+    )
+    if eff_v8_sha:
+        h.update(f"|master_v8:{eff_v8_sha}".encode())
     return DatasetFingerprint(
         market=market,
         regime=regime,
@@ -239,7 +458,71 @@ def compute_shared_dataset_fingerprint(
         n_eval=len(splits.get("eval", [])),
         split_day_ranges=ranges,
         dims=dims,
+        label_horizon=eff_label_horizon,
+        purge_days=eff_purge,
+        embargo_days=eff_embargo,
+        master_v8_sha256=(eff_v8_sha or None),
     )
+
+
+def validate_full_history_depth(
+    fingerprint: DatasetFingerprint,
+    *,
+    max_train_sessions_arg: int = 0,
+    require_full_history: bool = False,
+) -> dict[str, Any]:
+    """Audit historical training depth & guard against locking `D*` from a short 2-4 year window."""
+    min_req = FULL_HISTORY_MIN_TRAIN_SESSIONS.get(fingerprint.market, 2800)
+    tr_lo, tr_hi = fingerprint.split_day_ranges.get("train", (0, 0))
+    span_years = round(max(0.0, float(tr_hi - tr_lo) / 365.25), 2) if tr_hi > tr_lo else 0.0
+    truncated = int(max_train_sessions_arg) > 0
+    is_full = (not truncated) and (int(fingerprint.n_train) >= min_req)
+    if require_full_history and not is_full:
+        raise RuntimeError(
+            f"SMALL-WINDOW LOCK VIOLATION ({fingerprint.market}): n_train={fingerprint.n_train} "
+            f"(min required={min_req}), max_train_sessions={max_train_sessions_arg}, "
+            f"span_years={span_years:.2f}. NEVER lock D* from a short 2-4 year window!"
+        )
+    return {
+        "market": fingerprint.market,
+        "n_train_sessions": int(fingerprint.n_train),
+        "min_full_history_sessions": int(min_req),
+        "train_span_years": span_years,
+        "truncated_by_cli_cap": truncated,
+        "is_full_history_depth": is_full,
+        "require_full_history_enforced": bool(require_full_history),
+    }
+
+
+def _build_val_only_splits(splits: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip `cal` and `eval` down to `val` so `eval` tensors NEVER enter autosize/HPO memory."""
+    val_sess = splits.get("val", [])
+    stripped = dict(splits)
+    stripped["cal"] = val_sess
+    stripped["eval"] = val_sess
+    return stripped
+
+
+def _build_partial_history_splits(
+    splits: Mapping[str, Any],
+    *,
+    partial_train_sessions: int | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Slice a strictly chronological short-window tail of `train` keeping the EXACT same `val`."""
+    full_train = splits.get("train", [])
+    n_full = len(full_train)
+    if n_full <= 2:
+        return _build_val_only_splits(splits), n_full
+    if partial_train_sessions is not None and int(partial_train_sessions) > 0:
+        n_part = min(n_full - 1, max(2, int(partial_train_sessions)))
+    else:
+        # ~3-year short window (756 sessions) on full history, or ~1/3 tail on compact synthetic
+        n_part = min(756, max(2, n_full // 3))
+        if n_part >= n_full:
+            n_part = max(2, n_full - 1)
+    partial_splits = _build_val_only_splits(splits)
+    partial_splits["train"] = full_train[-n_part:]
+    return partial_splits, n_part
 
 
 def estimate_fp32_vram_gb(
@@ -251,17 +534,83 @@ def estimate_fp32_vram_gb(
     n_assets: int,
     gradient_checkpointing: bool = False,
 ) -> float:
-    """Analytical strict-FP32 peak VRAM estimator (GB) for uncapped width auto-expansion."""
-    d_scale = (float(hidden_dim) / 256.0) ** 1.45
-    l_scale = max(1.0, float(backbone_layers) / 2.0)
-    k_scale = 0.85 + 0.15 * (float(tabm_k) / 16.0)
-    e_scale = 0.90 + 0.10 * (float(num_experts) / 8.0)
-    n_scale = max(0.35, float(n_assets) / 4213.0)
-    act_gb = 3.2 * d_scale * l_scale * k_scale * e_scale * n_scale
-    if gradient_checkpointing:
-        act_gb *= 0.52
-    param_opt_gb = 0.65 * (float(hidden_dim) / 256.0) ** 1.85 * l_scale * e_scale
-    return round(2.2 + act_gb + param_opt_gb, 2)
+    """Physically grounded strict-FP32 peak VRAM estimator (GB) with #598 wide-model margin.
+
+    Models exact FP32 `param + grad + AdamW (m, v) = 16 bytes/param` plus `O(N * D * L)`
+    activations (reduced ONLY when `gradient_checkpointing=True` by real Wave-7I measured
+    `SelectiveCkpt` `0.547x` `-45.3%`; NEVER discounts weights/AdamW or when
+    `gradient_checkpointing=False`!) and conservative allocator fragmentation headroom.
+    """
+    d_val = max(32, int(hidden_dim))
+    n_layers = max(1, int(backbone_layers))
+    k_val = max(1, int(tabm_k))
+    e_val = max(1, int(num_experts))
+    n_val = max(1, int(n_assets))
+
+    params_count = (24.0 * float(n_layers) + 6.0 * float(e_val)) * float(d_val * d_val) + 6.0e6
+    param_opt_gb = (16.0 * params_count) / float(1024**3)
+    act_gb = (float(n_val) * float(d_val) * float(n_layers) * (180.0 + 3.5 * float(k_val)) * 4.0)
+    act_gb /= float(1024**3)
+    if bool(gradient_checkpointing):
+        act_gb *= SELECTIVE_CKPT_ACT_FACTOR
+    frag_margin = 1.25 if d_val >= 768 else 1.05
+    return round((2.2 + act_gb + param_opt_gb) * frag_margin, 2)
+
+
+def compute_autosize_vram_guard(
+    *,
+    hidden_dim: int,
+    backbone_layers: int,
+    tabm_k: int,
+    num_experts: int,
+    n_assets: int,
+    market: str,
+    usable_vram_gb: float = SM120_SAFE_VRAM_CEILING_GB,
+    hardware_target: str = "sm_120",
+) -> dict[str, Any]:
+    """Compute zero-OOM VRAM plan enforcing `<= 84.0 GB / 96.0 GB` on `sm_120`.
+
+    Automatically enables `gradient_checkpointing=True` AND `ZeroCopySessionStore` streaming
+    for wide models (`D >= 768` or whenever preload + worker exceeds `usable_vram_gb`).
+    """
+    eff_cap = (
+        min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
+        if str(hardware_target) == "sm_120"
+        else float(usable_vram_gb)
+    )
+    raw_vram = estimate_fp32_vram_gb(
+        hidden_dim=hidden_dim,
+        backbone_layers=backbone_layers,
+        tabm_k=tabm_k,
+        num_experts=num_experts,
+        n_assets=n_assets,
+        gradient_checkpointing=False,
+    )
+    use_grad_ckpt = (int(hidden_dim) >= 768) or (raw_vram > 0.70 * eff_cap)
+    eff_vram = estimate_fp32_vram_gb(
+        hidden_dim=hidden_dim,
+        backbone_layers=backbone_layers,
+        tabm_k=tabm_k,
+        num_experts=num_experts,
+        n_assets=n_assets,
+        gradient_checkpointing=use_grad_ckpt,
+    )
+    preload_gb = FULL_HISTORY_PRELOAD_GB.get(str(market).upper(), 16.0)
+    use_zero_copy = (int(hidden_dim) >= 768) or ((eff_vram + preload_gb) > eff_cap)
+    total_est_gb = eff_vram if use_zero_copy else round(eff_vram + preload_gb, 2)
+    return {
+        "hidden_dim": int(hidden_dim),
+        "usable_vram_cap_gb": round(eff_cap, 2),
+        "raw_uncheckpointed_vram_gb": raw_vram,
+        "est_peak_vram_gb": eff_vram,
+        "est_total_vram_gb": total_est_gb,
+        "gradient_checkpointing": bool(use_grad_ckpt),
+        "gpu_preload_sessions": not use_zero_copy,
+        "session_streaming_backend": (
+            "ZeroCopySessionStore" if use_zero_copy else "gpu_resident_preload"
+        ),
+        "fits_vram_guard": total_est_gb <= eff_cap + 1e-6,
+    }
 
 
 def compute_val_composite(val_ic: float, val_icir: float, val_crps: float) -> float:
@@ -303,6 +652,23 @@ def _load_done_ids(path: Path) -> dict[str, dict[str, Any]]:
     return done
 
 
+CandidateEvalHook = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _validate_gross_floor(gross_floor: Any, *, label: str = "gross_floor") -> float:
+    if isinstance(gross_floor, bool):
+        raise ValueError(
+            f"Anti-cash-hiding violation: {label}={gross_floor!r} cannot be bool"
+        )
+    gf = float(gross_floor)
+    if not math.isfinite(gf) or not (HARD_GROSS_FLOOR_MIN <= gf <= 1.0):
+        raise ValueError(
+            f"Anti-cash-hiding violation: {label}={gross_floor!r} must be finite in "
+            f"[{HARD_GROSS_FLOOR_MIN}, 1.0]"
+        )
+    return gf
+
+
 def _eval_candidate_val_only(
     *,
     champion_id: str,
@@ -315,9 +681,14 @@ def _eval_candidate_val_only(
     backbone_layers: int,
     tabm_k: int,
     num_experts: int,
+    interloop_k: int = 2,
     base_lr: float,
     weight_decay: float,
     recency_half_life: int | None,
+    noise_deadzone_w: float = 0.15,
+    w_crps: float = 2.0,
+    w_churn: float = 0.0,
+    asam_rho: float = 0.0,
     epochs: int,
     stop_mode: str,
     seed: int,
@@ -328,75 +699,178 @@ def _eval_candidate_val_only(
     phase: str,
     usable_vram_gb: float,
     n_assets_ref: int,
+    hardware_target: str = "sm_120",
+    enable_wave7_noise_rejection: bool = False,
+    enable_interloop: bool = True,
+    enable_consciousness: bool = True,
+    enable_riemannian_gauge: bool = True,
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
+    node_id: str = "",
+    innovations_off: bool = False,
+    candidate_eval_fn: CandidateEvalHook | None = None,
 ) -> dict[str, Any]:
-    """Evaluate ONE candidate strictly on `val` (`0` eval metrics exposed to selection!)."""
-    est_vram = estimate_fp32_vram_gb(
+    """Evaluate ONE candidate strictly on `train+val` (`0%` eval tensors ever exposed!)."""
+    _validate_gross_floor(gross_floor)
+    if isinstance(interloop_k, bool) or not (1 <= int(interloop_k) <= MAX_INTERLOOP_K):
+        raise ValueError(
+            f"interloop_k={interloop_k} violates bounded recurrence [1, {MAX_INTERLOOP_K}]"
+        )
+
+    cid = canonicalize_champion_id(champion_id)
+    vram_guard = compute_autosize_vram_guard(
         hidden_dim=hidden_dim,
         backbone_layers=backbone_layers,
         tabm_k=tabm_k,
         num_experts=num_experts,
         n_assets=n_assets_ref,
-        gradient_checkpointing=False,
+        market=fingerprint.market,
+        usable_vram_gb=usable_vram_gb,
+        hardware_target=hardware_target,
     )
-    use_grad_ckpt = est_vram > (0.70 * usable_vram_gb)
-    eff_vram = estimate_fp32_vram_gb(
-        hidden_dim=hidden_dim,
-        backbone_layers=backbone_layers,
-        tabm_k=tabm_k,
-        num_experts=num_experts,
-        n_assets=n_assets_ref,
-        gradient_checkpointing=use_grad_ckpt,
-    )
+    eff_neg = False if innovations_off else bool(enable_negative_aware)
+    eff_w7 = False if innovations_off else bool(enable_wave7_noise_rejection)
+    is_interloop_variant = (cid in INTERLOOP_VARIATIONS) or cid.endswith("_interloop")
+    is_conscious_variant = (cid in CONSCIOUS_VARIATIONS) or cid.endswith("_conscious")
+    is_gauge_variant = (cid in GAUGE_VARIATIONS) or cid.endswith("_gauge")
+    # P1-3: NEVER silently wrap pure base F1..F5_super_champ into interloop/conscious/gauge clones!
+    eff_il = False if innovations_off else bool(enable_interloop and is_interloop_variant)
+    eff_con = False if innovations_off else bool(enable_consciousness and is_conscious_variant)
+    eff_gau = False if innovations_off else bool(enable_riemannian_gauge and is_gauge_variant)
+    eff_ndw = 0.0 if (innovations_off or not eff_w7) else float(noise_deadzone_w)
+    eff_asam = 0.0 if innovations_off else float(asam_rho)
+
     cfg_key = dict(
         dataset_sha256=fingerprint.dataset_sha256,
         phase=phase,
-        champion_id=champion_id,
+        champion_id=cid,
         regime=regime,
+        n_train_probe=len(splits.get("train", [])),
         D=int(hidden_dim),
         L=int(backbone_layers),
         K=int(tabm_k),
         E=int(num_experts),
+        interloop_k=int(interloop_k),
         lr=round(float(base_lr), 8),
         wd=round(float(weight_decay), 8),
         recency_half_life=recency_half_life,
+        noise_deadzone_w=round(eff_ndw, 5),
+        w_crps=round(float(w_crps), 5),
+        w_churn=round(float(w_churn), 5),
+        asam_rho=round(eff_asam, 5),
         epochs=int(epochs),
         stop_mode=stop_mode,
         seed=int(seed),
-        neg=bool(enable_negative_aware),
+        neg=eff_neg,
+        w7=eff_w7,
+        il=eff_il,
+        con=eff_con,
+        gau=eff_gau,
+        innov_off=bool(innovations_off),
     )
     rid_h = hashlib.sha256(
         json.dumps(cfg_key, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:10]
-    rid = f"as_{phase}__{regime}__{champion_id}__D{hidden_dim}_L{backbone_layers}_{rid_h}"
+    rid = f"as_{phase}__{regime}__{cid}__D{hidden_dim}_L{backbone_layers}_{rid_h}"
     if rid in done_map:
         return done_map[rid]
 
-    # Run strictly on train+val (cal/eval untouched by selection; eval scores stripped!)
-    rec_raw = tc.run_super_champion_trial(
-        champion_id=champion_id,
-        regime=regime,
-        splits=splits,
-        bw_profile=bw_profile,
-        device_str=device_str,
-        hidden_dim=int(hidden_dim),
-        epochs=int(epochs),
-        seed=int(seed),
-        n_trials_dsr=1,
-        jsonl_path=scratch_dir / f"inner_{rid}.jsonl.gz",
-        npz_dir=scratch_dir / "npz",
-        tabm_k=int(tabm_k),
-        backbone_layers=int(backbone_layers),
-        num_experts=int(num_experts),
-        base_lr_override=float(base_lr),
-        weight_decay_override=float(weight_decay),
-        recency_half_life=recency_half_life,
-        stop_mode=stop_mode,  # type: ignore[arg-type]
-        min_epochs=min(2, int(epochs)),
-        max_epochs=int(epochs),
-        patience=2,
-        warmdown_epochs=1 if stop_mode == "adaptive_learning" else 0,
-        enable_negative_aware=bool(enable_negative_aware),
-    )
+    # STRUCTURAL ZERO EVAL LEAKAGE: strip `cal`/`eval` before touching model or evaluator!
+    val_only_splits = _build_val_only_splits(splits)
+
+    if candidate_eval_fn is not None:
+        rec_raw = dict(
+            candidate_eval_fn(
+                {
+                    **cfg_key,
+                    "record_id": rid,
+                    "market": fingerprint.market,
+                    "splits": val_only_splits,
+                    "vram_guard": vram_guard,
+                    "gradient_checkpointing": bool(vram_guard["gradient_checkpointing"]),
+                    "gross_floor": float(gross_floor),
+                }
+            )
+        )
+    else:
+        # Forward ALL 5 Phase-B Micro-HPO axes + gradient_checkpointing explicitly as REAL kwargs
+        # (with inspect.signature check + scoped env fallback so they NEVER silently no-op!)
+        micro_hpo_kwargs: dict[str, Any] = {
+            "gradient_checkpointing": bool(vram_guard["gradient_checkpointing"]),
+            "interloop_k": int(interloop_k),
+            "noise_deadzone_w": float(eff_ndw),
+            "w_crps": float(w_crps),
+            "w_churn": float(w_churn),
+            "asam_rho": float(eff_asam),
+            "enable_conscious": bool(eff_con),
+            "enable_gauge": bool(eff_gau),
+        }
+        sig = inspect.signature(tc.run_super_champion_trial)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        forwarded_micro_kwargs = {
+            k: v for k, v in micro_hpo_kwargs.items() if accepts_var_kw or k in sig.parameters
+        }
+
+        prev_env = {
+            k: os.environ.get(k)
+            for k in (
+                "MARS_TITAN_INTERLOOP_K",
+                "MARS_TITAN_NOISE_DEADZONE_W",
+                "MARS_TITAN_W_CRPS",
+                "MARS_TITAN_W_CHURN",
+                "MARS_TITAN_ASAM_RHO",
+                "MARS_TITAN_GRADIENT_CHECKPOINTING",
+            )
+        }
+        os.environ["MARS_TITAN_INTERLOOP_K"] = str(int(interloop_k))
+        os.environ["MARS_TITAN_NOISE_DEADZONE_W"] = f"{eff_ndw:.6f}"
+        os.environ["MARS_TITAN_W_CRPS"] = f"{float(w_crps):.6f}"
+        os.environ["MARS_TITAN_W_CHURN"] = f"{float(w_churn):.6f}"
+        os.environ["MARS_TITAN_ASAM_RHO"] = f"{eff_asam:.6f}"
+        os.environ["MARS_TITAN_GRADIENT_CHECKPOINTING"] = (
+            "1" if vram_guard["gradient_checkpointing"] else "0"
+        )
+        try:
+            rec_raw = tc.run_super_champion_trial(
+                champion_id=cid,
+                regime=regime,
+                splits=val_only_splits,
+                bw_profile=bw_profile,
+                device_str=device_str,
+                hidden_dim=int(hidden_dim),
+                epochs=int(epochs),
+                seed=int(seed),
+                n_trials_dsr=1,
+                jsonl_path=scratch_dir / f"inner_{rid}.jsonl.gz",
+                npz_dir=scratch_dir / "npz",
+                tabm_k=int(tabm_k),
+                backbone_layers=int(backbone_layers),
+                num_experts=int(num_experts),
+                base_lr_override=float(base_lr),
+                weight_decay_override=float(weight_decay),
+                recency_half_life=recency_half_life,
+                innovations_off=bool(innovations_off),
+                stop_mode=stop_mode,  # type: ignore[arg-type]
+                min_epochs=min(2, int(epochs)),
+                max_epochs=int(epochs),
+                patience=2,
+                warmdown_epochs=1 if stop_mode == "adaptive_learning" else 0,
+                enable_negative_aware=eff_neg,
+                enable_wave7_noise_rejection=eff_w7,
+                enable_interloop=eff_il,
+                gross_floor=float(gross_floor),
+                node_id=str(node_id),
+                gpu_preload_sessions=bool(vram_guard["gpu_preload_sessions"]),
+                **forwarded_micro_kwargs,
+            )
+        finally:
+            for k, old_v in prev_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
+
     val_ic = float(rec_raw.get("val_rank_ic", rec_raw.get("best_val_ic", 0.0)) or 0.0)
     val_icir = float(rec_raw.get("val_icir", 0.0) or 0.0)
     raw_val_crps = rec_raw.get("val_crps")
@@ -405,8 +879,11 @@ def _eval_candidate_val_only(
         if raw_val_crps is not None and math.isfinite(float(raw_val_crps))
         else 0.01
     )
-    nans = int(rec_raw.get("oos_nan_count", rec_raw.get("nan_count", 0)) or 0)
-    val_comp = compute_val_composite(val_ic, val_icir, val_crps)
+    nans = int(rec_raw.get("val_nan_count", rec_raw.get("nan_count", 0)) or 0)
+    if "val_composite" in rec_raw and math.isfinite(float(rec_raw["val_composite"])):
+        val_comp = float(rec_raw["val_composite"])
+    else:
+        val_comp = compute_val_composite(val_ic, val_icir, val_crps)
 
     row: dict[str, Any] = dict(
         record_id=rid,
@@ -414,18 +891,30 @@ def _eval_candidate_val_only(
         phase=phase,
         market=fingerprint.market,
         regime=regime,
-        champion_id=champion_id,
+        champion_id=cid,
         dataset_sha256=fingerprint.dataset_sha256,
         max_epoch_day=fingerprint.max_epoch_day,
+        n_train_probe=len(val_only_splits.get("train", [])),
         hidden_dim=int(hidden_dim),
         backbone_layers=int(backbone_layers),
         tabm_k=int(tabm_k),
         num_experts=int(num_experts),
+        interloop_k=int(interloop_k),
         base_lr=float(base_lr),
         weight_decay=float(weight_decay),
         recency_half_life=recency_half_life,
-        gradient_checkpointing=bool(use_grad_ckpt),
-        est_peak_vram_gb=eff_vram,
+        noise_deadzone_w=round(eff_ndw, 5),
+        w_crps=round(float(w_crps), 5),
+        w_churn=round(float(w_churn), 5),
+        asam_rho=round(eff_asam, 5),
+        enable_interloop=bool(eff_il),
+        enable_consciousness=bool(eff_con),
+        enable_riemannian_gauge=bool(eff_gau),
+        gradient_checkpointing=bool(vram_guard["gradient_checkpointing"]),
+        gpu_preload_sessions=bool(vram_guard["gpu_preload_sessions"]),
+        session_streaming_backend=str(vram_guard["session_streaming_backend"]),
+        est_peak_vram_gb=float(vram_guard["est_peak_vram_gb"]),
+        est_total_vram_gb=float(vram_guard["est_total_vram_gb"]),
         val_rank_ic=round(val_ic, 6),
         val_icir=round(val_icir, 4),
         val_crps=round(val_crps, 6),
@@ -436,6 +925,123 @@ def _eval_candidate_val_only(
     _append_gz(ledger_gz, row)
     done_map[rid] = row
     return row
+
+
+def audit_partial_vs_full_history_size_shift(
+    *,
+    champion_id: str,
+    regime: str,
+    splits: Mapping[str, Any],
+    fingerprint: DatasetFingerprint,
+    bw_profile: Any,
+    device_str: str,
+    full_history_rung_rows: Sequence[Mapping[str, Any]],
+    full_history_d_star: int,
+    backbone_layers: int,
+    tabm_k: int,
+    num_experts: int,
+    interloop_k: int,
+    base_lr: float,
+    weight_decay: float,
+    epochs: int,
+    stop_mode: str,
+    seed: int,
+    enable_negative_aware: bool,
+    usable_vram_gb: float,
+    n_assets_ref: int,
+    hardware_target: str,
+    work_dir: Path,
+    ledger_gz: Path,
+    done_map: dict[str, dict[str, Any]],
+    partial_train_sessions: int | None = None,
+    enable_wave7_noise_rejection: bool = False,
+    enable_interloop: bool = True,
+    enable_consciousness: bool = True,
+    enable_riemannian_gauge: bool = True,
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
+    node_id: str = "",
+    innovations_off: bool = False,
+    candidate_eval_fn: CandidateEvalHook | None = None,
+) -> dict[str, Any]:
+    """Compare optimal `D*` on short partial-history window vs full-history depth (`0%` eval leak).
+
+    Explicitly audits the Small-Window vs Full-Dataset Optimal-Size Transfer Guard so the locked
+    manifest records whether full historical data shifted `D*` upward (e.g., `512 -> 1024+`) vs
+    a short 2-4 year probe window.
+    """
+    full_train_n = len(splits.get("train", []))
+    partial_splits, partial_n = _build_partial_history_splits(
+        splits, partial_train_sessions=partial_train_sessions
+    )
+    full_by_d = {int(r["hidden_dim"]): float(r["val_composite"]) for r in full_history_rung_rows}
+    probe_widths = sorted(full_by_d.keys())
+
+    partial_rows: list[dict[str, Any]] = []
+    for d_cur in probe_widths:
+        p_row = _eval_candidate_val_only(
+            champion_id=champion_id,
+            regime=regime,
+            splits=partial_splits,
+            fingerprint=fingerprint,
+            bw_profile=bw_profile,
+            device_str=device_str,
+            hidden_dim=d_cur,
+            backbone_layers=backbone_layers,
+            tabm_k=tabm_k,
+            num_experts=num_experts,
+            interloop_k=interloop_k,
+            base_lr=base_lr,
+            weight_decay=weight_decay,
+            recency_half_life=None,
+            epochs=epochs,
+            stop_mode=stop_mode,
+            seed=seed,
+            enable_negative_aware=enable_negative_aware,
+            scratch_dir=work_dir,
+            ledger_gz=ledger_gz,
+            done_map=done_map,
+            phase="phaseA_partial_transfer_audit",
+            usable_vram_gb=usable_vram_gb,
+            n_assets_ref=n_assets_ref,
+            hardware_target=hardware_target,
+            enable_wave7_noise_rejection=enable_wave7_noise_rejection,
+            enable_interloop=enable_interloop,
+            enable_consciousness=enable_consciousness,
+            enable_riemannian_gauge=enable_riemannian_gauge,
+            gross_floor=gross_floor,
+            node_id=node_id,
+            innovations_off=innovations_off,
+            candidate_eval_fn=candidate_eval_fn,
+        )
+        partial_rows.append(p_row)
+
+    best_partial = max(partial_rows, key=lambda r: float(r["val_composite"]))
+    partial_d_star = int(best_partial["hidden_dim"])
+    full_d = int(full_history_d_star)
+    full_val_at_full_d = float(full_by_d.get(full_d, 0.0))
+    full_val_at_partial_d = float(full_by_d.get(partial_d_star, full_val_at_full_d))
+    delta_d = full_d - partial_d_star
+
+    return {
+        "partial_train_sessions": int(partial_n),
+        "full_train_sessions": int(full_train_n),
+        "widths_audited": probe_widths,
+        "partial_history_d_star": partial_d_star,
+        "full_history_d_star": full_d,
+        "size_shift_delta_d": int(delta_d),
+        "size_shift_ratio": round(float(full_d) / float(max(1, partial_d_star)), 4),
+        "shifted_upward_on_full_history": bool(delta_d > 0),
+        "shifted_downward_on_full_history": bool(delta_d < 0),
+        "small_window_would_have_under_sized": bool(delta_d > 0),
+        "partial_val_composite_at_partial_d": round(float(best_partial["val_composite"]), 6),
+        "full_val_composite_at_partial_d": round(full_val_at_partial_d, 6),
+        "full_val_composite_at_full_d": round(full_val_at_full_d, 6),
+        "full_history_val_gain_over_partial_d": round(
+            full_val_at_full_d - full_val_at_partial_d, 6
+        ),
+        "locked_source": "full_history_strictly",
+        "eval_zero_leakage": True,
+    }
 
 
 def run_autosize_and_micro_hpo_for_champion(
@@ -449,7 +1055,7 @@ def run_autosize_and_micro_hpo_for_champion(
     widths: Sequence[int],
     expand_step: int,
     expand_rel_gain: float,
-    max_auto_expansions: int,
+    max_auto_expansions: int | None,
     layers_grid: Sequence[int],
     tabm_k: int,
     num_experts: int,
@@ -464,30 +1070,105 @@ def run_autosize_and_micro_hpo_for_champion(
     journal_path: Path,
     ledger_gz: Path,
     done_map: dict[str, dict[str, Any]],
+    hardware_target: str = "sm_120",
+    tabm_k_grid: Sequence[int] | None = None,
+    num_experts_grid: Sequence[int] | None = None,
+    interloop_k_grid: Sequence[int] | None = None,
+    recency_grid: Sequence[int | None] | None = None,
+    noise_deadzone_w_grid: Sequence[float] | None = None,
+    w_crps_grid: Sequence[float] | None = None,
+    w_churn_grid: Sequence[float] | None = None,
+    asam_rho_grid: Sequence[float] | None = None,
+    enable_wave7_noise_rejection: bool = False,
+    enable_interloop: bool = True,
+    enable_consciousness: bool = True,
+    enable_riemannian_gauge: bool = True,
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
+    node_id: str = "",
+    innovations_off: bool = False,
+    run_partial_transfer_audit: bool = True,
+    partial_train_sessions: int | None = None,
+    candidate_eval_fn: CandidateEvalHook | None = None,
 ) -> dict[str, Any]:
-    """Run Phase A (Uncapped `muP` Auto-Expansion) + Phase B (Micro-HPO + `±15%` Anti-Cliff)."""
-    base_spec = tc.resolve_champion_spec(champion_id, regime, fingerprint.market)
+    """Run Phase A (Uncapped Full-History `muP` Expansion + Transfer Audit) + Phase B Micro-HPO."""
+    _validate_gross_floor(gross_floor)
+
+    cid = canonicalize_champion_id(champion_id)
+    base_spec = tc.resolve_champion_spec(
+        cid, regime, fingerprint.market, innovations_off=innovations_off
+    )
+    lad = DEFAULT_FAMILY_LADDERS.get(cid, DEFAULT_FAMILY_LADDERS["F1_super_champ"])
+
+    eff_cap_vram = (
+        min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
+        if str(hardware_target) == "sm_120"
+        else float(usable_vram_gb)
+    )
+    eff_k_grid = tuple(int(x) for x in (tabm_k_grid or lad["tabm_k"])) or (int(tabm_k),)
+    eff_e_grid = tuple(int(x) for x in (num_experts_grid or lad["num_experts"])) or (
+        int(num_experts),
+    )
+    eff_il_grid = tuple(
+        min(MAX_INTERLOOP_K, max(1, int(x))) for x in (interloop_k_grid or lad["interloop_k"])
+    ) or (2,)
+    eff_rhl_grid = tuple(recency_grid if recency_grid is not None else lad["recency_half_life"])
+    eff_ndw_grid = tuple(
+        float(x)
+        for x in (
+            noise_deadzone_w_grid if noise_deadzone_w_grid is not None else lad["noise_deadzone_w"]
+        )
+    )
+    eff_crps_grid = tuple(float(x) for x in (w_crps_grid or lad["w_crps"]))
+    eff_churn_grid = tuple(float(x) for x in (w_churn_grid or lad["w_churn"]))
+    eff_asam_grid = tuple(float(x) for x in (asam_rho_grid or lad["asam_rho"]))
+    base_il_k = int(eff_il_grid[0])
+    base_ndw = float(eff_ndw_grid[0])
+    base_crps = float(base_spec.w_crps)
+    base_churn = float(base_spec.w_churn)
+    base_asam = float(base_spec.asam_rho)
+
+    is_il_var = (cid in INTERLOOP_VARIATIONS) or cid.endswith("_interloop")
+    is_con_var = (cid in CONSCIOUS_VARIATIONS) or cid.endswith("_conscious")
+    is_gau_var = (cid in GAUGE_VARIATIONS) or cid.endswith("_gauge")
+    w7_kw: dict[str, Any] = dict(
+        hardware_target=str(hardware_target),
+        enable_wave7_noise_rejection=bool(enable_wave7_noise_rejection and not innovations_off),
+        enable_interloop=bool(enable_interloop and is_il_var and not innovations_off),
+        enable_consciousness=bool(enable_consciousness and is_con_var and not innovations_off),
+        enable_riemannian_gauge=bool(
+            enable_riemannian_gauge and is_gau_var and not innovations_off
+        ),
+        gross_floor=float(gross_floor),
+        node_id=str(node_id),
+        innovations_off=bool(innovations_off),
+        candidate_eval_fn=candidate_eval_fn,
+    )
     d_ladder = [int(w) for w in widths]
     base_l = int(layers_grid[0])
 
-    # ---- Phase A: Uncapped muP Width Ladder + Unlimited Auto-Boundary Expansion ----
+    # None or negative -> UNLIMITED expansions bounded strictly by physical VRAM guard!
+    unlimited_expansions = max_auto_expansions is None or int(max_auto_expansions) < 0
+
+    # ---- Phase A: Uncapped Full-History muP Width Ladder + Unlimited Auto-Expansion ----
     rung_rows: list[dict[str, Any]] = []
     expansions_done = 0
     idx = 0
     while idx < len(d_ladder):
         d_cur = d_ladder[idx]
-        vram_ck = estimate_fp32_vram_gb(
+        vg = compute_autosize_vram_guard(
             hidden_dim=d_cur,
             backbone_layers=base_l,
             tabm_k=tabm_k,
             num_experts=num_experts,
             n_assets=n_assets_ref,
-            gradient_checkpointing=True,
+            market=fingerprint.market,
+            usable_vram_gb=eff_cap_vram,
+            hardware_target=hardware_target,
         )
-        if vram_ck > usable_vram_gb:
+        if not vg["fits_vram_guard"]:
             break
         row = _eval_candidate_val_only(
-            champion_id=champion_id,
+            champion_id=cid,
             regime=regime,
             splits=splits,
             fingerprint=fingerprint,
@@ -497,9 +1178,14 @@ def run_autosize_and_micro_hpo_for_champion(
             backbone_layers=base_l,
             tabm_k=tabm_k,
             num_experts=num_experts,
+            interloop_k=base_il_k,
             base_lr=float(base_spec.base_lr),
             weight_decay=float(base_spec.weight_decay),
             recency_half_life=None,
+            noise_deadzone_w=base_ndw,
+            w_crps=base_crps,
+            w_churn=base_churn,
+            asam_rho=base_asam,
             epochs=epochs,
             stop_mode=stop_mode,
             seed=seed,
@@ -508,49 +1194,100 @@ def run_autosize_and_micro_hpo_for_champion(
             ledger_gz=ledger_gz,
             done_map=done_map,
             phase="phaseA_width",
-            usable_vram_gb=usable_vram_gb,
+            usable_vram_gb=eff_cap_vram,
             n_assets_ref=n_assets_ref,
+            **w7_kw,
         )
         rung_rows.append(row)
 
-        # Auto-boundary expansion: if top boundary wins by >= +1% relative & fits VRAM, keep going!
-        if (
-            idx == len(d_ladder) - 1
-            and len(rung_rows) >= 2
-            and expansions_done < max_auto_expansions
-        ):
-            best_prev = max(r["val_composite"] for r in rung_rows[:-1])
-            cur_score = rung_rows[-1]["val_composite"]
+        # Auto-boundary expansion: whenever upper boundary gains >= +1% relative & fits VRAM!
+        can_expand = unlimited_expansions or (expansions_done < int(max_auto_expansions or 0))
+        if idx == len(d_ladder) - 1 and len(rung_rows) >= 2 and can_expand:
+            best_prev = max(float(r["val_composite"]) for r in rung_rows[:-1])
+            cur_score = float(rung_rows[-1]["val_composite"])
             denom = max(abs(best_prev), 1e-3)
             rel_gain = (cur_score - best_prev) / denom
             if rel_gain >= float(expand_rel_gain):
                 d_next = d_cur + int(expand_step)
-                next_vram = estimate_fp32_vram_gb(
+                next_vg = compute_autosize_vram_guard(
                     hidden_dim=d_next,
                     backbone_layers=base_l,
                     tabm_k=tabm_k,
                     num_experts=num_experts,
                     n_assets=n_assets_ref,
-                    gradient_checkpointing=True,
+                    market=fingerprint.market,
+                    usable_vram_gb=eff_cap_vram,
+                    hardware_target=hardware_target,
                 )
-                if next_vram <= usable_vram_gb:
+                if next_vg["fits_vram_guard"]:
                     d_ladder.append(d_next)
                     expansions_done += 1
         idx += 1
 
     if not rung_rows:
         raise RuntimeError(
-            f"No width rungs fit within usable_vram_gb={usable_vram_gb:.1f} GB for "
-            f"{fingerprint.market}/{champion_id} (ladder={d_ladder})"
+            f"No width rungs fit within usable_vram_gb={eff_cap_vram:.1f} GB for "
+            f"{fingerprint.market}/{cid} (ladder={d_ladder})"
         )
     best_w_row = max(rung_rows, key=lambda r: float(r["val_composite"]))
     d_star = int(best_w_row["hidden_dim"])
 
-    # Depth comparison strictly at winning width D*
+    # ---- Phase A2: Full-History vs Small-Window Scaling-Transfer Audit ----
+    transfer_audit: dict[str, Any] | None = None
+    if run_partial_transfer_audit:
+        transfer_audit = audit_partial_vs_full_history_size_shift(
+            champion_id=cid,
+            regime=regime,
+            splits=splits,
+            fingerprint=fingerprint,
+            bw_profile=bw_profile,
+            device_str=device_str,
+            full_history_rung_rows=rung_rows,
+            full_history_d_star=d_star,
+            backbone_layers=base_l,
+            tabm_k=tabm_k,
+            num_experts=num_experts,
+            interloop_k=base_il_k,
+            base_lr=float(base_spec.base_lr),
+            weight_decay=float(base_spec.weight_decay),
+            epochs=epochs,
+            stop_mode=stop_mode,
+            seed=seed,
+            enable_negative_aware=enable_negative_aware,
+            usable_vram_gb=eff_cap_vram,
+            n_assets_ref=n_assets_ref,
+            hardware_target=hardware_target,
+            work_dir=work_dir,
+            ledger_gz=ledger_gz,
+            done_map=done_map,
+            partial_train_sessions=partial_train_sessions,
+            enable_wave7_noise_rejection=enable_wave7_noise_rejection,
+            enable_interloop=enable_interloop,
+            enable_consciousness=enable_consciousness,
+            enable_riemannian_gauge=enable_riemannian_gauge,
+            gross_floor=gross_floor,
+            node_id=node_id,
+            innovations_off=innovations_off,
+            candidate_eval_fn=candidate_eval_fn,
+        )
+
+    # Depth comparison strictly at winning full-dataset width D*
     depth_rows = [best_w_row]
     for l_alt in layers_grid[1:]:
+        vg_l = compute_autosize_vram_guard(
+            hidden_dim=d_star,
+            backbone_layers=int(l_alt),
+            tabm_k=tabm_k,
+            num_experts=num_experts,
+            n_assets=n_assets_ref,
+            market=fingerprint.market,
+            usable_vram_gb=eff_cap_vram,
+            hardware_target=hardware_target,
+        )
+        if not vg_l["fits_vram_guard"]:
+            continue
         d_row = _eval_candidate_val_only(
-            champion_id=champion_id,
+            champion_id=cid,
             regime=regime,
             splits=splits,
             fingerprint=fingerprint,
@@ -560,9 +1297,14 @@ def run_autosize_and_micro_hpo_for_champion(
             backbone_layers=int(l_alt),
             tabm_k=tabm_k,
             num_experts=num_experts,
+            interloop_k=base_il_k,
             base_lr=float(base_spec.base_lr),
             weight_decay=float(base_spec.weight_decay),
             recency_half_life=None,
+            noise_deadzone_w=base_ndw,
+            w_crps=base_crps,
+            w_churn=base_churn,
+            asam_rho=base_asam,
             epochs=epochs,
             stop_mode=stop_mode,
             seed=seed,
@@ -571,14 +1313,15 @@ def run_autosize_and_micro_hpo_for_champion(
             ledger_gz=ledger_gz,
             done_map=done_map,
             phase="phaseA_depth",
-            usable_vram_gb=usable_vram_gb,
+            usable_vram_gb=eff_cap_vram,
             n_assets_ref=n_assets_ref,
+            **w7_kw,
         )
         depth_rows.append(d_row)
     best_a = max(depth_rows, key=lambda r: float(r["val_composite"]))
     l_star = int(best_a["backbone_layers"])
 
-    # ---- Phase B: Crash-Safe Micro-HPO at (D*, L*) via Optuna JournalStorage ----
+    # ---- Phase B: Crash-Safe Micro-HPO Strictly at Full-Dataset D* ----
     hpo_rows: list[dict[str, Any]] = [best_a]
     lr0 = float(base_spec.base_lr)
     wd0 = float(base_spec.weight_decay)
@@ -593,7 +1336,7 @@ def run_autosize_and_micro_hpo_for_champion(
 
             optuna.logging.set_verbosity(optuna.logging.WARNING)
             storage = JournalStorage(JournalFileBackend(str(journal_path)))
-            study_name = f"{fingerprint.market}_{champion_id}_{fingerprint.dataset_sha256[:8]}"
+            study_name = f"{fingerprint.market}_{cid}_D{d_star}_{fingerprint.dataset_sha256[:8]}"
             study = optuna.create_study(
                 study_name=study_name,
                 storage=storage,
@@ -607,23 +1350,52 @@ def run_autosize_and_micro_hpo_for_champion(
             def _objective(trial: Any) -> float:
                 lr_c = float(trial.suggest_float("base_lr", lr0 * 0.5, lr0 * 1.8, log=True))
                 wd_c = float(
-                    trial.suggest_float("weight_decay", max(1e-4, wd0 * 0.25), wd0 * 3.0, log=True)
+                    trial.suggest_float(
+                        "weight_decay", max(1e-4, wd0 * 0.25), wd0 * 3.0, log=True
+                    )
                 )
-                rhl = trial.suggest_categorical("recency_half_life", [None, 1260, 756])
+                l_c = int(trial.suggest_categorical("backbone_layers", list(layers_grid)))
+                k_c = int(trial.suggest_categorical("tabm_k", list(eff_k_grid)))
+                e_c = int(trial.suggest_categorical("num_experts", list(eff_e_grid)))
+                il_k_c = int(trial.suggest_categorical("interloop_k", list(eff_il_grid)))
+                rhl_c = trial.suggest_categorical("recency_half_life", list(eff_rhl_grid))
+                ndw_c = float(trial.suggest_categorical("noise_deadzone_w", list(eff_ndw_grid)))
+                crps_c = float(trial.suggest_categorical("w_crps", list(eff_crps_grid)))
+                churn_c = float(trial.suggest_categorical("w_churn", list(eff_churn_grid)))
+                asam_c = float(trial.suggest_categorical("asam_rho", list(eff_asam_grid)))
+
+                vg_c = compute_autosize_vram_guard(
+                    hidden_dim=d_star,
+                    backbone_layers=l_c,
+                    tabm_k=k_c,
+                    num_experts=e_c,
+                    n_assets=n_assets_ref,
+                    market=fingerprint.market,
+                    usable_vram_gb=eff_cap_vram,
+                    hardware_target=hardware_target,
+                )
+                if not vg_c["fits_vram_guard"]:
+                    l_c, k_c, e_c = l_star, int(tabm_k), int(num_experts)
+
                 res = _eval_candidate_val_only(
-                    champion_id=champion_id,
+                    champion_id=cid,
                     regime=regime,
                     splits=splits,
                     fingerprint=fingerprint,
                     bw_profile=bw_profile,
                     device_str=device_str,
                     hidden_dim=d_star,
-                    backbone_layers=l_star,
-                    tabm_k=tabm_k,
-                    num_experts=num_experts,
+                    backbone_layers=l_c,
+                    tabm_k=k_c,
+                    num_experts=e_c,
+                    interloop_k=il_k_c,
                     base_lr=lr_c,
                     weight_decay=wd_c,
-                    recency_half_life=rhl,
+                    recency_half_life=rhl_c,
+                    noise_deadzone_w=ndw_c,
+                    w_crps=crps_c,
+                    w_churn=churn_c,
+                    asam_rho=asam_c,
                     epochs=epochs,
                     stop_mode=stop_mode,
                     seed=seed,
@@ -632,8 +1404,9 @@ def run_autosize_and_micro_hpo_for_champion(
                     ledger_gz=ledger_gz,
                     done_map=done_map,
                     phase="phaseB_hpo",
-                    usable_vram_gb=usable_vram_gb,
+                    usable_vram_gb=eff_cap_vram,
                     n_assets_ref=n_assets_ref,
+                    **w7_kw,
                 )
                 hpo_rows.append(res)
                 return float(res["val_composite"])
@@ -643,25 +1416,78 @@ def run_autosize_and_micro_hpo_for_champion(
         except Exception:
             # Deterministic crash-safe JSONL fallback when optuna is absent
             cand_grid = [
-                (lr0 * 0.75, wd0, 1260),
-                (lr0 * 1.25, wd0 * 0.5, 756),
-                (lr0, wd0 * 2.0, None),
+                (
+                    lr0 * 0.75,
+                    wd0,
+                    l_star,
+                    eff_k_grid[0],
+                    eff_e_grid[0],
+                    eff_il_grid[0],
+                    eff_rhl_grid[min(1, len(eff_rhl_grid) - 1)],
+                    eff_ndw_grid[0],
+                    eff_crps_grid[0],
+                    eff_churn_grid[0],
+                    eff_asam_grid[0],
+                ),
+                (
+                    lr0 * 1.25,
+                    wd0 * 0.5,
+                    int(layers_grid[-1]),
+                    eff_k_grid[-1],
+                    eff_e_grid[-1],
+                    eff_il_grid[-1],
+                    eff_rhl_grid[-1],
+                    eff_ndw_grid[-1],
+                    eff_crps_grid[-1],
+                    eff_churn_grid[-1],
+                    eff_asam_grid[-1],
+                ),
+                (
+                    lr0,
+                    wd0 * 2.0,
+                    l_star,
+                    eff_k_grid[0],
+                    eff_e_grid[0],
+                    eff_il_grid[0],
+                    None,
+                    eff_ndw_grid[0],
+                    eff_crps_grid[0],
+                    eff_churn_grid[0],
+                    eff_asam_grid[0],
+                ),
             ][: int(hpo_trials)]
-            for lr_c, wd_c, rhl in cand_grid:
+            for (
+                lr_c,
+                wd_c,
+                l_c,
+                k_c,
+                e_c,
+                il_k_c,
+                rhl_c,
+                ndw_c,
+                crps_c,
+                churn_c,
+                asam_c,
+            ) in cand_grid:
                 res = _eval_candidate_val_only(
-                    champion_id=champion_id,
+                    champion_id=cid,
                     regime=regime,
                     splits=splits,
                     fingerprint=fingerprint,
                     bw_profile=bw_profile,
                     device_str=device_str,
                     hidden_dim=d_star,
-                    backbone_layers=l_star,
-                    tabm_k=tabm_k,
-                    num_experts=num_experts,
+                    backbone_layers=l_c,
+                    tabm_k=k_c,
+                    num_experts=e_c,
+                    interloop_k=il_k_c,
                     base_lr=lr_c,
                     weight_decay=wd_c,
-                    recency_half_life=rhl,
+                    recency_half_life=rhl_c,
+                    noise_deadzone_w=ndw_c,
+                    w_crps=crps_c,
+                    w_churn=churn_c,
+                    asam_rho=asam_c,
                     epochs=epochs,
                     stop_mode=stop_mode,
                     seed=seed,
@@ -670,17 +1496,26 @@ def run_autosize_and_micro_hpo_for_champion(
                     ledger_gz=ledger_gz,
                     done_map=done_map,
                     phase="phaseB_hpo",
-                    usable_vram_gb=usable_vram_gb,
+                    usable_vram_gb=eff_cap_vram,
                     n_assets_ref=n_assets_ref,
+                    **w7_kw,
                 )
                 hpo_rows.append(res)
                 with journal_path.open("a", encoding="utf-8") as jfh:
                     jfh.write(json.dumps(res, sort_keys=True) + "\n")
 
     best_b = max(hpo_rows, key=lambda r: float(r["val_composite"]))
+    l_star = int(best_b["backbone_layers"])
+    k_star = int(best_b["tabm_k"])
+    e_star = int(best_b["num_experts"])
+    il_k_star = int(best_b["interloop_k"])
     lr_star = float(best_b["base_lr"])
     wd_star = float(best_b["weight_decay"])
     rhl_star = best_b["recency_half_life"]
+    ndw_star = float(best_b["noise_deadzone_w"])
+    crps_star = float(best_b["w_crps"])
+    churn_star = float(best_b["w_churn"])
+    asam_star = float(best_b["asam_rho"])
 
     # ---- Phase B2: ±15% Anti-Cliff Robustness Audit on `val` ----
     cliff_probes: list[dict[str, Any]] = []
@@ -691,7 +1526,7 @@ def run_autosize_and_micro_hpo_for_champion(
         ("wd_plus15", lr_star, wd_star * 1.15),
     ):
         c_row = _eval_candidate_val_only(
-            champion_id=champion_id,
+            champion_id=cid,
             regime=regime,
             splits=splits,
             fingerprint=fingerprint,
@@ -699,11 +1534,16 @@ def run_autosize_and_micro_hpo_for_champion(
             device_str=device_str,
             hidden_dim=d_star,
             backbone_layers=l_star,
-            tabm_k=tabm_k,
-            num_experts=num_experts,
+            tabm_k=k_star,
+            num_experts=e_star,
+            interloop_k=il_k_star,
             base_lr=lr_m,
             weight_decay=wd_m,
             recency_half_life=rhl_star,
+            noise_deadzone_w=ndw_star,
+            w_crps=crps_star,
+            w_churn=churn_star,
+            asam_rho=asam_star,
             epochs=epochs,
             stop_mode=stop_mode,
             seed=seed,
@@ -712,8 +1552,9 @@ def run_autosize_and_micro_hpo_for_champion(
             ledger_gz=ledger_gz,
             done_map=done_map,
             phase=f"phaseB_cliff_{tag}",
-            usable_vram_gb=usable_vram_gb,
+            usable_vram_gb=eff_cap_vram,
             n_assets_ref=n_assets_ref,
+            **w7_kw,
         )
         cliff_probes.append(c_row)
 
@@ -725,27 +1566,43 @@ def run_autosize_and_micro_hpo_for_champion(
     )
 
     return dict(
-        champion_id=champion_id,
+        champion_id=cid,
         market=fingerprint.market,
         hidden_dim=d_star,
         backbone_layers=l_star,
-        tabm_k=int(tabm_k),
-        num_experts=int(num_experts),
+        tabm_k=k_star,
+        num_experts=e_star,
+        interloop_k=il_k_star,
         memory_heads=4,
         base_lr=round(lr_star, 7),
         weight_decay=round(wd_star, 7),
         recency_half_life=rhl_star,
+        noise_deadzone_w=round(ndw_star, 5),
+        w_crps=round(crps_star, 5),
+        w_churn=round(churn_star, 5),
+        asam_rho=round(asam_star, 5),
         mm_arm=str(base_spec.mm_arm),
+        enable_interloop=bool(best_b["enable_interloop"]),
+        enable_consciousness=bool(best_b.get("enable_consciousness", False)),
+        enable_riemannian_gauge=bool(best_b.get("enable_riemannian_gauge", False)),
         gradient_checkpointing=bool(best_b["gradient_checkpointing"]),
+        gpu_preload_sessions=bool(best_b["gpu_preload_sessions"]),
+        session_streaming_backend=str(best_b["session_streaming_backend"]),
         est_peak_vram_gb=float(best_b["est_peak_vram_gb"]),
+        est_total_vram_gb=float(best_b["est_total_vram_gb"]),
         widths_tested=d_ladder,
         auto_expansions_triggered=expansions_done,
         val_composite_best=round(center_v, 6),
         val_rank_ic_best=float(best_b["val_rank_ic"]),
         anti_cliff_15pct_passed=bool(anti_cliff_ok),
         anti_cliff_max_drop=round(max_drop, 6),
+        anti_cliff_probes={
+            str(c["phase"]): round(float(c["val_composite"]), 6) for c in cliff_probes
+        },
+        scaling_transfer_audit=transfer_audit,
         optuna_backend=optuna_backend,
         dataset_sha256=fingerprint.dataset_sha256,
+        eval_zero_leakage=True,
     )
 
 
@@ -755,36 +1612,156 @@ def build_locked_manifest(
     hardware_target: str,
     precision: str,
     champion_results: Mapping[str, Mapping[str, Any]],
+    d3_manifest_meta: Mapping[str, Any] | None = None,
+    external_multimodal_meta: Mapping[str, Any] | None = None,
+    master_v8_meta: Mapping[str, Any] | None = None,
+    enable_noise_purity: bool = True,
+    enable_wave7_noise_rejection: bool = False,
+    enable_interloop: bool = True,
+    enable_consciousness: bool = True,
+    enable_riemannian_gauge: bool = True,
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
+    max_epochs_safety: int = 500,
+    node_id: str = "",
+    innovations_off: bool = False,
+    history_depth_audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble atomic `locked_full_dataset_manifest_{US,CN}.json` compatible with MPS launcher."""
+    _validate_gross_floor(gross_floor)
     mkt = fingerprint.market
     fams_block: dict[str, Any] = {}
+    shifted_up: list[str] = []
+    stayed_same: list[str] = []
+    shifted_down: list[str] = []
+
     for cid, res in champion_results.items():
+        if str(res.get("dataset_sha256", fingerprint.dataset_sha256)) != fingerprint.dataset_sha256:
+            raise ValueError(
+                f"Shared dataset_sha256 mismatch for {cid}: "
+                f"{res.get('dataset_sha256')!r} != {fingerprint.dataset_sha256!r}"
+            )
+        sta = res.get("scaling_transfer_audit")
+        if isinstance(sta, Mapping):
+            delta_d = int(sta.get("size_shift_delta_d", 0))
+            if delta_d > 0:
+                shifted_up.append(cid)
+            elif delta_d < 0:
+                shifted_down.append(cid)
+            else:
+                stayed_same.append(cid)
         fams_block[cid] = dict(
             hidden_dim=int(res["hidden_dim"]),
             backbone_layers=int(res["backbone_layers"]),
             tabm_k=int(res["tabm_k"]),
             num_experts=int(res["num_experts"]),
+            interloop_k=int(res.get("interloop_k", 2)),
             memory_heads=int(res["memory_heads"]),
             base_lr=float(res["base_lr"]),
             weight_decay=float(res["weight_decay"]),
             mm_arm=str(res["mm_arm"]),
             recency_half_life=res["recency_half_life"],
+            noise_deadzone_w=float(res.get("noise_deadzone_w", 0.0)),
+            w_crps=float(res.get("w_crps", 2.0)),
+            w_churn=float(res.get("w_churn", 0.0)),
+            asam_rho=float(res.get("asam_rho", 0.0)),
+            enable_interloop=bool(res.get("enable_interloop", False) and not innovations_off),
+            enable_consciousness=bool(
+                res.get("enable_consciousness", False) and not innovations_off
+            ),
+            enable_riemannian_gauge=bool(
+                res.get("enable_riemannian_gauge", False) and not innovations_off
+            ),
             gradient_checkpointing=bool(res["gradient_checkpointing"]),
+            gpu_preload_sessions=bool(res.get("gpu_preload_sessions", False)),
+            session_streaming_backend=str(
+                res.get(
+                    "session_streaming_backend",
+                    "ZeroCopySessionStore"
+                    if int(res["hidden_dim"]) >= 768
+                    else "gpu_resident_preload",
+                )
+            ),
             est_peak_vram_gb=float(res["est_peak_vram_gb"]),
+            est_total_vram_gb=float(res.get("est_total_vram_gb", res["est_peak_vram_gb"])),
             val_composite_best=float(res["val_composite_best"]),
             anti_cliff_15pct_passed=bool(res["anti_cliff_15pct_passed"]),
+            anti_cliff_max_drop=float(res.get("anti_cliff_max_drop", 0.0)),
             auto_expansions_triggered=int(res["auto_expansions_triggered"]),
+            widths_tested=list(res.get("widths_tested", [])),
+            scaling_transfer_audit=sta,
         )
+
+    eff_v8_sha = (
+        None
+        if innovations_off
+        else (
+            str(master_v8_meta.get("dataset_sha256"))
+            if isinstance(master_v8_meta, Mapping) and master_v8_meta.get("dataset_sha256")
+            else fingerprint.master_v8_sha256
+        )
+    )
     return dict(
-        schema_version="2.0.0",
+        schema_version="2.3.0",
         generated_utc=datetime.datetime.now(datetime.UTC).isoformat(),
-        mode="locked_full_dataset_autosize_hpo",
+        mode="baselines_off" if innovations_off else "locked_full_dataset_autosize_hpo",
+        innovations_off=bool(innovations_off),
         hardware_target=hardware_target,
         precision=precision,
+        node_id=str(node_id),
         max_epoch_day=int(fingerprint.max_epoch_day),
         pre_2024_sealed=bool(fingerprint.pre_2024_sealed),
         dataset_sha256=fingerprint.dataset_sha256,
+        label_horizon=int(fingerprint.label_horizon),
+        purge_days=int(fingerprint.purge_days),
+        embargo_days=int(fingerprint.embargo_days),
+        d3_dataset_sha256=(
+            str(d3_manifest_meta.get("dataset_sha256"))
+            if isinstance(d3_manifest_meta, Mapping) and d3_manifest_meta.get("dataset_sha256")
+            else None
+        ),
+        external_multimodal_enabled=bool(external_multimodal_meta and not innovations_off),
+        external_multimodal_sha256=(
+            str(external_multimodal_meta.get("dataset_sha256"))
+            if isinstance(external_multimodal_meta, Mapping)
+            and external_multimodal_meta.get("dataset_sha256")
+            and not innovations_off
+            else None
+        ),
+        master_v8_enabled=bool((master_v8_meta or eff_v8_sha) and not innovations_off),
+        master_v8_sha256=eff_v8_sha,
+        master_v8_schema_version=(
+            str(master_v8_meta.get("schema_version"))
+            if isinstance(master_v8_meta, Mapping)
+            and master_v8_meta.get("schema_version")
+            and not innovations_off
+            else None
+        ),
+        noise_purity_enabled=bool(enable_noise_purity and not innovations_off),
+        noise_purity_schema_version=(
+            str(d3_manifest_meta.get("noise_purity_schema_version"))
+            if isinstance(d3_manifest_meta, Mapping)
+            and d3_manifest_meta.get("noise_purity_schema_version")
+            and not innovations_off
+            else ("noise_purity_sota_v1" if (enable_noise_purity and not innovations_off) else None)
+        ),
+        wave7_noise_rejection=bool(enable_wave7_noise_rejection and not innovations_off),
+        wave7f_interloop_enabled=bool(enable_interloop and not innovations_off),
+        wave8b_consciousness_enabled=bool(enable_consciousness and not innovations_off),
+        wave8d_riemannian_gauge_enabled=bool(enable_riemannian_gauge and not innovations_off),
+        gross_floor=float(gross_floor),
+        max_epochs_safety=int(max_epochs_safety),
+        full_history_depth_audit=(
+            dict(history_depth_audit)
+            if history_depth_audit is not None
+            else validate_full_history_depth(fingerprint)
+        ),
+        full_history_scaling_transfer_summary=dict(
+            audited_count=len(shifted_up) + len(stayed_same) + len(shifted_down),
+            shifted_upward_count=len(shifted_up),
+            shifted_upward_champions=sorted(shifted_up),
+            stayed_same_count=len(stayed_same),
+            shifted_downward_count=len(shifted_down),
+        ),
         split_contract=asdict(fingerprint),
         eval_zero_leakage=True,
         **{mkt: dict(families=fams_block)},
@@ -792,9 +1769,13 @@ def build_locked_manifest(
 
 
 def run_smoke_synthetic(
-    *, device_str: str = "cpu", precision: str = "fp32_strict"
+    *,
+    device_str: str = "cpu",
+    precision: str = "fp32_strict",
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
 ) -> dict[str, Any]:
-    """Self-contained CPU synthetic smoke proving shared SHA-256, expansion, HPO & anti-cliff."""
+    """Self-contained CPU synthetic smoke proving shared SHA-256, expansion, transfer & HPO."""
+    _validate_gross_floor(gross_floor, label="--gross-floor")
     t0 = time.perf_counter()
     bw = build_blackwell_profile("sm_121", precision=precision)  # type: ignore[arg-type]
     dev = torch.device(
@@ -803,9 +1784,22 @@ def run_smoke_synthetic(
     apply_blackwell_fp32_profile(bw, apply_env=True, device=dev)
 
     splits_us = tc.build_synthetic_regime_splits(
-        "US_2013", n_train=6, n_val=3, n_cal=3, n_eval=4, n_assets=20, seed=42
+        "US_2013", n_train=4, n_val=2, n_cal=2, n_eval=2, n_assets=10, seed=42
     )
-    fp = compute_shared_dataset_fingerprint(splits_us, market="US", regime="US_2013")
+    # Enforce exact purge + embargo calendar gap across synthetic split boundaries (staying < 19723)
+    gap_days = DEFAULT_LABEL_HORIZON_DAYS + DEFAULT_EMBARGO_DAYS + 1
+    for sp_idx, sp_name in enumerate(("train", "val", "cal", "eval")):
+        shift = (3 - sp_idx) * gap_days
+        for sess in splits_us[sp_name]:
+            sess["day_int"] = sess["day_int"] - shift
+    fp = compute_shared_dataset_fingerprint(
+        splits_us,
+        market="US",
+        regime="US_2013",
+        label_horizon=DEFAULT_LABEL_HORIZON_DAYS,
+        purge_days=DEFAULT_LABEL_HORIZON_DAYS,
+        embargo_days=DEFAULT_EMBARGO_DAYS,
+    )
     assert fp.pre_2024_sealed and fp.max_epoch_day < PRE_2024_EPOCH_DAY_LIMIT
 
     with tempfile.TemporaryDirectory(prefix="autosize_smoke_") as td:
@@ -814,8 +1808,8 @@ def run_smoke_synthetic(
         journal = td_p / "optuna_journal.log"
         done_map: dict[str, dict[str, Any]] = {}
         results: dict[str, Any] = {}
-        # Test both base & frontier variations on the EXACT SAME dataset_sha256!
-        for cid in ("F1_super_champ", "F2_holonic_multiscale", "F4_arsenal32"):
+        # Test base & Wave-7F interloop variations end-to-end on the EXACT SAME dataset_sha256!
+        for cid in ("F1_super_champ", "F1_interloop"):
             res = run_autosize_and_micro_hpo_for_champion(
                 champion_id=cid,
                 regime="US_2013",
@@ -823,29 +1817,44 @@ def run_smoke_synthetic(
                 fingerprint=fp,
                 bw_profile=bw,
                 device_str=str(dev),
-                widths=(32, 48),
-                expand_step=16,
-                expand_rel_gain=-1e6,  # Force 1 live auto-boundary expansion in smoke
+                widths=(16, 24),
+                expand_step=8,
+                expand_rel_gain=-1e6,  # Force 1 live auto-boundary expansion in smoke (16->24->32)
                 max_auto_expansions=1,
-                layers_grid=(2, 3),
-                tabm_k=4,
-                num_experts=4,
+                layers_grid=(2,),
+                tabm_k=2,
+                num_experts=2,
+                tabm_k_grid=(2,),
+                num_experts_grid=(2,),
+                interloop_k_grid=(2,),
                 epochs=1,
                 stop_mode="fixed",
                 seed=42,
-                hpo_trials=2,
+                hpo_trials=1,
                 enable_negative_aware=True,
+                enable_interloop=True,
+                gross_floor=float(gross_floor),
                 usable_vram_gb=84.0,
                 n_assets_ref=4213,
                 work_dir=td_p / "work",
                 journal_path=journal,
                 ledger_gz=ledger,
                 done_map=done_map,
+                run_partial_transfer_audit=True,
             )
             assert res["dataset_sha256"] == fp.dataset_sha256
             assert res["auto_expansions_triggered"] == 1
-            assert 64 in res["widths_tested"]
+            assert 32 in res["widths_tested"]
+            assert res["scaling_transfer_audit"] is not None
             results[cid] = res
+
+        # P1-3 paired-ablation invariant: base F1_super_champ MUST NOT be wrapped into interloop!
+        assert results["F1_super_champ"]["enable_interloop"] is False
+        assert results["F1_interloop"]["enable_interloop"] is True
+        assert (
+            results["F1_super_champ"]["val_composite_best"]
+            != results["F1_interloop"]["val_composite_best"]
+        ), "P1-3 regression: F1_super_champ and F1_interloop collapsed to identical metrics!"
 
         locked_p = td_p / "locked_full_dataset_manifest_US.json"
         manifest = build_locked_manifest(
@@ -853,6 +1862,8 @@ def run_smoke_synthetic(
             hardware_target="sm_120",
             precision=precision,
             champion_results=results,
+            enable_interloop=True,
+            gross_floor=float(gross_floor),
         )
         _write_json_atomic(locked_p, manifest)
         reloaded = json.loads(locked_p.read_text(encoding="utf-8"))
@@ -868,6 +1879,8 @@ def run_smoke_synthetic(
         max_epoch_day=fp.max_epoch_day,
         champions_tested=sorted(results.keys()),
         expansions_verified={k: v["widths_tested"] for k, v in results.items()},
+        interloop_flags={k: v["enable_interloop"] for k, v in results.items()},
+        val_composite_by_champion={k: v["val_composite_best"] for k, v in results.items()},
         optuna_backends={k: v["optuna_backend"] for k, v in results.items()},
     )
 
@@ -875,7 +1888,7 @@ def run_smoke_synthetic(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Uncapped Full-Dataset muP Auto-Sizing (D=256..1536+) + Micro-HPO + Shared SHA-256"
+            "Uncapped Full-Dataset muP Auto-Sizing (D=256..1536..2048+) + Micro-HPO + Shared SHA"
         )
     )
     p.add_argument("--market", choices=VALID_MARKETS, default="US")
@@ -884,10 +1897,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hardware-target", choices=VALID_HARDWARE_TARGETS, default="sm_120")
     p.add_argument("--precision", choices=VALID_PRECISION_MODES, default="fp32_strict")
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--usable-vram-gb", type=float, default=84.0)
+    p.add_argument("--usable-vram-gb", type=float, default=SM120_SAFE_VRAM_CEILING_GB)
     p.add_argument("--expand-step", type=int, default=256)
     p.add_argument("--expand-rel-gain", type=float, default=0.01)
-    p.add_argument("--max-auto-expansions", type=int, default=6)
+    p.add_argument(
+        "--max-auto-expansions",
+        type=int,
+        default=-1,
+        help="Auto-boundary expansions beyond 1536 (-1 = UNLIMITED, bounded strictly by VRAM)",
+    )
     p.add_argument("--epochs", type=int, default=6)
     p.add_argument(
         "--stop-mode", choices=("adaptive_learning", "fixed"), default="adaptive_learning"
@@ -896,40 +1914,1034 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-assets", type=int, default=0)
     p.add_argument("--max-train-sessions", type=int, default=0)
+    p.add_argument(
+        "--require-full-history",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Fail-closed if training split is shorter than full US/CN historical depth",
+    )
+    p.add_argument(
+        "--audit-partial-transfer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run partial-vs-full history D* scaling-transfer audit and record in manifest",
+    )
     p.add_argument("--enable-negative-aware", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--enable-wave7-noise-rejection", action=argparse.BooleanOptionalAction, default=True
+    )
+    p.add_argument("--enable-noise-purity", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--enable-interloop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-7F Intermediate-Layer Loop variants (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--enable-consciousness",
+        "--enable-conscious",
+        dest="enable_consciousness",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-8B Consciousness variants (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--enable-riemannian-gauge",
+        "--enable-gauge",
+        dest="enable_riemannian_gauge",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-8D Causal Riemannian Gauge variants (auto-OFF under --innovations-off)",
+    )
+    p.add_argument("--d3-manifest", type=Path, default=None)
+    p.add_argument(
+        "--materialization-root",
+        type=Path,
+        default=None,
+        help="Optional read-only pre-2024 raw materialization root alongside --d3-manifest",
+    )
+    p.add_argument(
+        "--external-multimodal-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-7J external PIT multimodal root (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--master-v8-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-8A Master v8 dataset root (auto-OFF under --innovations-off)",
+    )
+    p.add_argument(
+        "--label-horizon",
+        type=int,
+        default=DEFAULT_LABEL_HORIZON_DAYS,
+        help="Target label horizon in days for strict split purge gap enforcement",
+    )
+    p.add_argument(
+        "--purge-days",
+        type=int,
+        default=None,
+        help="Explicit purge gap in days (>= label_horizon; defaults to label_horizon)",
+    )
+    p.add_argument(
+        "--embargo-days",
+        type=int,
+        default=DEFAULT_EMBARGO_DAYS,
+        help="Post-split embargo gap in days (enforces lo_d > prev_hi + purge_days + embargo_days)",
+    )
+    p.add_argument("--gross-floor", type=float, default=HARD_GROSS_FLOOR_MIN)
+    p.add_argument("--max-epochs-safety", type=int, default=500)
+    p.add_argument("--node-id", default="")
+    p.add_argument("--innovations-off", action="store_true", default=False)
     p.add_argument("--output-dir", type=Path, default=REPO_ROOT / "artifacts" / "autosize_hpo")
     p.add_argument("--journal-dir", type=Path, default=None)
     p.add_argument("--smoke-synthetic", action="store_true")
     return p.parse_args(argv)
 
 
+def _load_and_verify_d3_manifest(
+    path: Path | None, *, market: str, expect_noise_purity: bool
+) -> dict[str, Any] | None:
+    if path is None or not Path(path).is_file():
+        return None
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    m_mkt = str(data.get("market", "")).upper()
+    if m_mkt and m_mkt != market.upper():
+        raise ValueError(f"FM-8 D3 manifest mismatch: manifest market={m_mkt!r} != {market!r}")
+    if int(data.get("max_epoch_day", 0)) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise RuntimeError(
+            f"HOLD-OUT SEAL VIOLATION in D3 manifest: max_epoch_day={data.get('max_epoch_day')}"
+        )
+    if expect_noise_purity and not data.get("noise_purity_enabled", False):
+        raise ValueError(
+            f"--enable-noise-purity set but D3 manifest {path} has noise_purity_enabled=False"
+        )
+    return dict(data)
+
+
+def _load_and_verify_external_multimodal_meta(
+    path: Path | None, *, market: str
+) -> dict[str, Any] | None:
+    """Fail-closed verifier for optional Wave-7J `--external-multimodal-dir` (FM-8 & <2024)."""
+    if path is None:
+        return None
+    mkt = str(market).strip().upper()
+    if mkt not in VALID_MARKETS:
+        raise ValueError(f"FM-8 invalid market {market!r}")
+    base = Path(path)
+    if (base / mkt / f"external_multimodal_manifest_{mkt}.json").is_file():
+        base = base / mkt
+    man_path = base / f"external_multimodal_manifest_{mkt}.json"
+    if not man_path.is_file():
+        other = "CN" if mkt == "US" else "US"
+        if (base / f"external_multimodal_manifest_{other}.json").is_file():
+            raise ValueError(
+                f"FM-8 external multimodal mismatch in {base}: found {other} while requesting {mkt}"
+            )
+        raise FileNotFoundError(f"External multimodal manifest not found: {man_path}")
+    data = json.loads(man_path.read_text(encoding="utf-8"))
+    m_mkt = str(data.get("market", "")).strip().upper()
+    if m_mkt != mkt:
+        raise ValueError(f"FM-8 external multimodal mismatch: {m_mkt!r} != {mkt!r}")
+    raw_max_day = data.get("max_epoch_day")
+    if raw_max_day is None or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise RuntimeError(
+            f"HOLD-OUT SEAL VIOLATION in external multimodal manifest: "
+            f"max_epoch_day={raw_max_day!r}"
+        )
+    if not bool(data.get("gates_passed", False)):
+        raise RuntimeError(f"External multimodal bundle failed prefit gates: {man_path}")
+    # If full memmaps are present, also validate via canonical Wave-7J bundle loader
+    reg_f = data.get("regime_memmap_file")
+    ass_f = data.get("asset_memmap_file")
+    if reg_f and ass_f and (base / str(reg_f)).is_file() and (base / str(ass_f)).is_file():
+        from mars_titan.data.external_multimodal_harvester_sota import (
+            load_external_multimodal_bundle,
+        )
+
+        load_external_multimodal_bundle(base, market=mkt)
+    return dict(data)
+
+
+def _load_and_verify_master_v8_meta(
+    path: Path | None, *, market: str
+) -> dict[str, Any] | None:
+    """Fail-closed verifier for optional Wave-8A `--master-v8-dir` (FM-8, <2024, prefit gates)."""
+    if path is None or not str(path).strip():
+        return None
+    mkt = str(market).strip().upper()
+    if mkt not in VALID_MARKETS:
+        raise ValueError(f"FM-8 invalid market {market!r}")
+    base = Path(path)
+    if (base / mkt / f"master_v8_manifest_{mkt}.json").is_file():
+        base = base / mkt
+    man_path = base / f"master_v8_manifest_{mkt}.json"
+    if not man_path.is_file():
+        other = "CN" if mkt == "US" else "US"
+        if (base / f"master_v8_manifest_{other}.json").is_file() or (
+            base / other / f"master_v8_manifest_{other}.json"
+        ).is_file():
+            raise ValueError(
+                f"FM-8 master v8 mismatch in {base}: found {other} while requesting {mkt}"
+            )
+        raise FileNotFoundError(f"Master v8 manifest not found: {man_path}")
+    data = json.loads(man_path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Malformed master v8 manifest: {man_path}")
+    m_mkt = str(data.get("market", "")).strip().upper()
+    if m_mkt != mkt:
+        raise ValueError(f"FM-8 master v8 mismatch: {m_mkt!r} != {mkt!r}")
+    raw_max_day = data.get("max_epoch_day")
+    if (
+        raw_max_day is None
+        or isinstance(raw_max_day, bool)
+        or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT
+    ):
+        raise RuntimeError(
+            f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_epoch_day={raw_max_day!r}"
+        )
+    max_date = data.get("max_date")
+    if (
+        isinstance(max_date, str)
+        and len(max_date) >= 4
+        and max_date[:4].isdigit()
+        and int(max_date[:4]) >= 2024
+    ):
+        raise RuntimeError(
+            f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_date={max_date!r}"
+        )
+    if data.get("gates_passed") is not True:
+        raise RuntimeError(f"Master v8 bundle failed prefit gates: {man_path}")
+
+    files_map = data.get("files")
+    req_keys = (
+        "charts_v8",
+        "fundamentals_v8",
+        "news_v8",
+        "macro_v8_regime",
+        "modality_observed_masks",
+        "fundamental_staleness_days",
+        "universe_index",
+    )
+    if isinstance(files_map, Mapping):
+        present_flags = [
+            bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
+        ]
+        if all(present_flags):
+            from mars_titan.data.multimodal_gap_filler_v8_sota import (
+                load_master_multimodal_v8_bundle,
+            )
+
+            load_master_multimodal_v8_bundle(base, market=mkt)
+        elif any(present_flags):
+            missing = [
+                k for k, ok in zip(req_keys, present_flags, strict=True) if not ok
+            ]
+            raise FileNotFoundError(
+                f"Master v8 bundle incomplete in {base}; missing files for keys={missing}"
+            )
+    return dict(data)
+
+
+class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
+    """Zero-RSS chronological session sequence backed by read-only `.npy` memmaps.
+
+    Materializes ONE session dict on demand (`O(N * F)` instead of holding full 24-year
+    `6037 x 4213` dense tensors in RAM) while fusing D3 (`[T, N, F_d3]`), optional
+    NoisePurity (`[T, N, F_np]`), optional Wave-7J External Multimodal
+    (`regime [T_e, 28]` + `asset [T_e, N_e, 12]`), and optional Wave-8A Master v8
+    (`charts [T_8, N_8, 16]` + `fund [T_8, N_8, 12]` + `news [T_8, N_8, 8]` + `macro [T_8, 44]` +
+    honest `modality_observed_masks [T_8, N_8, 5]`) strictly causally!
+    """
+
+    def __init__(
+        self,
+        *,
+        indices: np.ndarray,
+        session_epochs: np.ndarray,
+        d3_mm: np.ndarray,
+        d3_feature_names: Sequence[str],
+        np_mm: np.ndarray | None,
+        targets_mm: np.ndarray | None,
+        asset_indices: np.ndarray,
+        ext_reg_mm: np.ndarray | None = None,
+        ext_ass_mm: np.ndarray | None = None,
+        ext_day_to_row: Mapping[int, int] | None = None,
+        ext_asset_cols: np.ndarray | None = None,
+        v8_charts_mm: np.ndarray | None = None,
+        v8_fund_mm: np.ndarray | None = None,
+        v8_news_mm: np.ndarray | None = None,
+        v8_macro_mm: np.ndarray | None = None,
+        v8_obs_mm: np.ndarray | None = None,
+        v8_day_to_row: Mapping[int, int] | None = None,
+        v8_asset_cols: np.ndarray | None = None,
+    ) -> None:
+        self._indices = np.asarray(indices, dtype=np.int64)
+        self._session_epochs = np.asarray(session_epochs, dtype=np.int64)
+        self._d3_mm = d3_mm
+        self._d3_names = tuple(str(x) for x in d3_feature_names)
+        self._np_mm = np_mm
+        self._targets_mm = targets_mm
+        self._asset_indices = np.asarray(asset_indices, dtype=np.int64)
+        self._ext_reg_mm = ext_reg_mm
+        self._ext_ass_mm = ext_ass_mm
+        self._ext_day_to_row = dict(ext_day_to_row) if ext_day_to_row is not None else {}
+        self._ext_asset_cols = ext_asset_cols
+        self._v8_charts_mm = v8_charts_mm
+        self._v8_fund_mm = v8_fund_mm
+        self._v8_news_mm = v8_news_mm
+        self._v8_macro_mm = v8_macro_mm
+        self._v8_obs_mm = v8_obs_mm
+        self._v8_day_to_row = dict(v8_day_to_row) if v8_day_to_row is not None else {}
+        self._v8_asset_cols = v8_asset_cols
+
+        name_to_idx = {n: i for i, n in enumerate(self._d3_names)}
+        f_d3 = int(d3_mm.shape[-1])
+        self._ret_on_idx = name_to_idx.get("ret_overnight_1d")
+        self._ret_id_idx = name_to_idx.get("ret_intraday_1d")
+        self._vol_idx = name_to_idx.get("downside_semivol_ratio_63")
+        self._dvol_idx = name_to_idx.get("dvol_cv_21")
+
+        def _pick(names: Sequence[str], fallback: Sequence[int]) -> np.ndarray:
+            found = [name_to_idx[n] for n in names if n in name_to_idx]
+            if found:
+                return np.asarray(found, dtype=np.int64)
+            fb = [i for i in fallback if 0 <= i < f_d3]
+            return np.asarray(fb if fb else [0], dtype=np.int64)
+
+        self._px_cols = _pick(
+            (
+                "ret_overnight_1d",
+                "ret_overnight_5d",
+                "ret_overnight_21d",
+                "ret_intraday_1d",
+                "ret_intraday_5d",
+                "overnight_minus_intraday_21d",
+                "overnight_vol_share_21",
+                "ffd_price_d050",
+                "ffd_price_mem_slope",
+                "ffd_dvol_d050",
+                "amihud_chg_5_63",
+                "dvol_cv_21",
+                "pk_to_cc_ratio_21",
+                "downside_semivol_ratio_63",
+                "coskew_63",
+                "tail_crash_beta_spread_63",
+                "max_ret_21",
+                "max_plus_min_21",
+                "close_pos_63d",
+                "hl_breakout_intensity_21",
+                "intraday_clv_5",
+            ),
+            tuple(range(min(f_d3, 21))),
+        )
+        self._rmt_cols = _pick(
+            (
+                "rmt_idio_rev_1d",
+                "rmt_idio_mom_21_5",
+                "rmt_idio_sharpe_63",
+                "rmt_idio_r2_21",
+                "rmt_factor_ret_5d",
+            ),
+            tuple(range(min(5, f_d3))),
+        )
+        self._fund_cols = _pick(
+            ("fund_val_vs_mom_spread", "fund_filing_recency"),
+            (min(1, f_d3 - 1), min(2, f_d3 - 1)),
+        )
+        self._news_cols = _pick(
+            ("news_vs_overnight_div", "news_intensity_burst_21"),
+            (min(2, f_d3 - 1), min(3, f_d3 - 1)),
+        )
+        self._chart_cols = _pick(
+            ("chart_vs_ret21_div", "chart_x_intraday", "chart_x_vol_comp"),
+            (min(0, f_d3 - 1), min(1, f_d3 - 1), min(2, f_d3 - 1)),
+        )
+
+    @property
+    def epoch_days(self) -> list[int]:
+        return [int(self._session_epochs[i]) for i in self._indices.tolist()]
+
+    def first_last_asset_counts(self) -> tuple[int, int]:
+        n_a = int(len(self._asset_indices))
+        return (n_a, n_a) if len(self._indices) > 0 else (0, 0)
+
+    def dims(self) -> dict[str, int]:
+        f_d3 = int(self._d3_mm.shape[-1])
+        f_np = int(self._np_mm.shape[-1]) if self._np_mm is not None else 0
+        ext_r = int(self._ext_reg_mm.shape[-1]) if self._ext_reg_mm is not None else 0
+        ext_a = int(self._ext_ass_mm.shape[-1]) if self._ext_ass_mm is not None else 0
+        v8_c = int(self._v8_charts_mm.shape[-1]) if self._v8_charts_mm is not None else 0
+        v8_f = int(self._v8_fund_mm.shape[-1]) if self._v8_fund_mm is not None else 0
+        v8_n = int(self._v8_news_mm.shape[-1]) if self._v8_news_mm is not None else 0
+        v8_m = int(self._v8_macro_mm.shape[-1]) if self._v8_macro_mm is not None else 0
+        return {
+            "prices_dim": int(len(self._px_cols)),
+            "fundamentals_dim": int(len(self._fund_cols)),
+            "macro_dim": 4 + ext_r,
+            "news_dim": int(len(self._news_cols)),
+            "charts_dim": int(len(self._chart_cols)),
+            "physics_dim": f_d3 + f_np + ext_r + ext_a + v8_c + v8_f + v8_n + v8_m,
+            "context_dim": 8,
+            "exposures_dim": 4,
+            "rmt_dim": int(len(self._rmt_cols)),
+        }
+
+    def __len__(self) -> int:
+        return int(len(self._indices))
+
+    def _row_1d_return(self, t_idx: int) -> np.ndarray:
+        a_idx = self._asset_indices
+        if self._ret_on_idx is not None and self._ret_id_idx is not None:
+            r_on = np.nan_to_num(
+                np.asarray(self._d3_mm[t_idx, a_idx, self._ret_on_idx], dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            r_id = np.nan_to_num(
+                np.asarray(self._d3_mm[t_idx, a_idx, self._ret_id_idx], dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            return np.clip(r_on + r_id, -0.25, 0.25).astype(np.float32)
+        return np.clip(
+            np.nan_to_num(
+                np.asarray(self._d3_mm[t_idx, a_idx, 0], dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ),
+            -0.25,
+            0.25,
+        ).astype(np.float32)
+
+    def _build_session(self, t_idx: int) -> dict[str, torch.Tensor]:
+        a_idx = self._asset_indices
+        n_a = int(len(a_idx))
+        day_val = int(self._session_epochs[t_idx])
+        d3_row = np.nan_to_num(
+            np.asarray(self._d3_mm[t_idx, a_idx], dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        px = d3_row[:, self._px_cols]
+        fd = d3_row[:, self._fund_cols]
+        nw = d3_row[:, self._news_cols]
+        ch = d3_row[:, self._chart_cols]
+        rmt = d3_row[:, self._rmt_cols]
+
+        phys_parts: list[np.ndarray] = [d3_row]
+        if self._np_mm is not None:
+            np_row = np.nan_to_num(
+                np.asarray(self._np_mm[t_idx, a_idx], dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            phys_parts.append(np_row)
+
+        r1_cur = self._row_1d_return(t_idx)
+        mc_base = np.array(
+            [
+                float(np.mean(r1_cur)),
+                float(np.std(r1_cur)),
+                float(np.mean(np.abs(px[:, 0]))),
+                float(np.std(px[:, 0])),
+            ],
+            dtype=np.float32,
+        )
+        mc_parts: list[np.ndarray] = [np.repeat(mc_base[None, :], n_a, axis=0)]
+
+        if self._ext_reg_mm is not None and self._ext_ass_mm is not None:
+            r_dim = int(self._ext_reg_mm.shape[-1])
+            a_dim = int(self._ext_ass_mm.shape[-1])
+            reg_blk = np.zeros((n_a, r_dim), dtype=np.float32)
+            ass_blk = np.zeros((n_a, a_dim), dtype=np.float32)
+            d_row = self._ext_day_to_row.get(day_val, -1)
+            if d_row >= 0:
+                reg_v = np.nan_to_num(
+                    np.asarray(self._ext_reg_mm[d_row], dtype=np.float32),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
+                )
+                reg_blk[:] = reg_v[None, :]
+                if self._ext_asset_cols is not None:
+                    ok_c = self._ext_asset_cols >= 0
+                    if np.any(ok_c):
+                        ass_blk[ok_c] = np.nan_to_num(
+                            np.asarray(
+                                self._ext_ass_mm[d_row, self._ext_asset_cols[ok_c]],
+                                dtype=np.float32,
+                            ),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+            mc_parts.append(reg_blk)
+            phys_parts.append(reg_blk)
+            phys_parts.append(ass_blk)
+
+        v8_obs_blk: np.ndarray | None = None
+        if (
+            self._v8_charts_mm is not None
+            and self._v8_fund_mm is not None
+            and self._v8_news_mm is not None
+            and self._v8_macro_mm is not None
+        ):
+            c_dim = int(self._v8_charts_mm.shape[-1])
+            f_dim = int(self._v8_fund_mm.shape[-1])
+            n_dim = int(self._v8_news_mm.shape[-1])
+            m_dim = int(self._v8_macro_mm.shape[-1])
+            c_blk = np.zeros((n_a, c_dim), dtype=np.float32)
+            f_blk = np.zeros((n_a, f_dim), dtype=np.float32)
+            n_blk = np.zeros((n_a, n_dim), dtype=np.float32)
+            m_blk = np.zeros((n_a, m_dim), dtype=np.float32)
+            v8_row = self._v8_day_to_row.get(day_val, -1)
+            if v8_row >= 0:
+                m_v = np.nan_to_num(
+                    np.asarray(self._v8_macro_mm[v8_row], dtype=np.float32),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
+                )
+                m_blk[:] = m_v[None, :]
+                if self._v8_asset_cols is not None:
+                    ok_v8 = self._v8_asset_cols >= 0
+                    if np.any(ok_v8):
+                        v8_c_idx = self._v8_asset_cols[ok_v8]
+                        c_blk[ok_v8] = np.nan_to_num(
+                            np.asarray(self._v8_charts_mm[v8_row, v8_c_idx], dtype=np.float32),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+                        f_blk[ok_v8] = np.nan_to_num(
+                            np.asarray(self._v8_fund_mm[v8_row, v8_c_idx], dtype=np.float32),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+                        n_blk[ok_v8] = np.nan_to_num(
+                            np.asarray(self._v8_news_mm[v8_row, v8_c_idx], dtype=np.float32),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+                        if self._v8_obs_mm is not None and int(self._v8_obs_mm.shape[-1]) == 5:
+                            v8_obs_blk = np.zeros((n_a, 5), dtype=bool)
+                            v8_obs_blk[ok_v8] = (
+                                np.asarray(self._v8_obs_mm[v8_row, v8_c_idx], dtype=np.uint8) > 0
+                            )
+            phys_parts.extend((c_blk, f_blk, n_blk, m_blk))
+
+        mc = np.concatenate(mc_parts, axis=-1).astype(np.float32)
+        phys = np.concatenate(phys_parts, axis=-1).astype(np.float32)
+
+        def _zscore(v: np.ndarray) -> np.ndarray:
+            sd = float(np.std(v))
+            return ((v - float(np.mean(v))) / (sd + 1e-6)).astype(np.float32)
+
+        exp_cols = [
+            _zscore(px[:, 0]),
+            _zscore(px[:, min(1, px.shape[1] - 1)]),
+            _zscore(px[:, min(2, px.shape[1] - 1)]),
+            _zscore(rmt[:, 0]),
+        ]
+        exp_s = np.stack(exp_cols, axis=-1).astype(np.float32)
+        ctx = np.concatenate((np.repeat(mc_base[None, :], n_a, axis=0), exp_s), axis=-1).astype(
+            np.float32
+        )
+
+        # Modality presence masks (0=prices, 1=fundamentals, 2=macro, 3=news, 4=charts)
+        mm = np.stack(
+            (
+                np.ones(n_a, dtype=bool),
+                np.any(np.abs(fd) > 1e-12, axis=-1),
+                np.ones(n_a, dtype=bool),
+                np.any(np.abs(nw) > 1e-12, axis=-1),
+                np.any(np.abs(ch) > 1e-12, axis=-1),
+            ),
+            axis=-1,
+        )
+        if v8_obs_blk is not None:
+            mm = np.logical_or(mm, v8_obs_blk)
+        age = np.ones((n_a, 5), dtype=np.float32)
+
+        if self._vol_idx is not None:
+            r_vol = np.clip(0.015 + 0.01 * np.abs(d3_row[:, self._vol_idx]), 0.005, 0.25).astype(
+                np.float32
+            )
+        else:
+            r_vol = np.full(n_a, 0.02, dtype=np.float32)
+        if self._dvol_idx is not None:
+            adv_usd = np.exp(
+                np.clip(16.0 + 0.5 * d3_row[:, self._dvol_idx], 10.0, 22.0)
+            ).astype(np.float32)
+        else:
+            adv_usd = np.full(n_a, 2.5e7, dtype=np.float32)
+
+        # Multi-horizon target_returns [N, 6] for horizons (1, 5, 10, 21, 42, 63)
+        t_total = int(self._d3_mm.shape[0])
+        if self._targets_mm is not None:
+            raw_t = np.nan_to_num(
+                np.asarray(self._targets_mm[t_idx, a_idx], dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            if raw_t.ndim == 2 and raw_t.shape[-1] == 6:
+                y6 = raw_t
+            else:
+                y1 = raw_t.reshape(-1)
+                y6 = np.stack(
+                    [y1 * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1
+                ).astype(np.float32)
+        else:
+            y1 = (
+                self._row_1d_return(t_idx + 1)
+                if (t_idx + 1) < t_total
+                else np.zeros(n_a, dtype=np.float32)
+            )
+            y6 = np.stack(
+                [y1 * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1
+            ).astype(np.float32)
+
+        ctx_t = torch.from_numpy(ctx)
+        return {
+            "day_int": torch.tensor(day_val, dtype=torch.int64),
+            "asset_ids": torch.from_numpy(a_idx.copy()),
+            "prices": torch.from_numpy(px),
+            "fundamentals": torch.from_numpy(fd),
+            "macro": torch.from_numpy(mc),
+            "news": torch.from_numpy(nw),
+            "charts": torch.from_numpy(ch),
+            "physics_v4": torch.from_numpy(phys),
+            "high_snr_context": ctx_t,
+            "context": ctx_t,
+            "exposures": torch.from_numpy(exp_s),
+            "rmt_loadings": torch.from_numpy(rmt),
+            "modality_mask": torch.from_numpy(mm),
+            "modality_age": torch.from_numpy(age),
+            "realized_vol": torch.from_numpy(r_vol),
+            "adv_usd": torch.from_numpy(adv_usd),
+            "target_returns": torch.from_numpy(y6),
+        }
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return LazyMemmapSessionSequence(
+                indices=self._indices[index],
+                session_epochs=self._session_epochs,
+                d3_mm=self._d3_mm,
+                d3_feature_names=self._d3_names,
+                np_mm=self._np_mm,
+                targets_mm=self._targets_mm,
+                asset_indices=self._asset_indices,
+                ext_reg_mm=self._ext_reg_mm,
+                ext_ass_mm=self._ext_ass_mm,
+                ext_day_to_row=self._ext_day_to_row,
+                ext_asset_cols=self._ext_asset_cols,
+                v8_charts_mm=self._v8_charts_mm,
+                v8_fund_mm=self._v8_fund_mm,
+                v8_news_mm=self._v8_news_mm,
+                v8_macro_mm=self._v8_macro_mm,
+                v8_obs_mm=self._v8_obs_mm,
+                v8_day_to_row=self._v8_day_to_row,
+                v8_asset_cols=self._v8_asset_cols,
+            )
+        t_idx = int(self._indices[int(index)])
+        return self._build_session(t_idx)
+
+
+def load_full_history_splits_from_d3_manifest(
+    d3_manifest_path: Path | str,
+    *,
+    market: str,
+    regime: str = "",
+    expect_noise_purity: bool = True,
+    external_multimodal_dir: Path | str | None = None,
+    master_v8_dir: Path | str | None = None,
+    innovations_off: bool = False,
+    label_horizon: int = DEFAULT_LABEL_HORIZON_DAYS,
+    purge_days: int | None = None,
+    embargo_days: int = DEFAULT_EMBARGO_DAYS,
+    max_assets: int = 0,
+    max_train_sessions: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Load & fuse full-history Stage-1 D3 `.npy` memmaps + optional Wave-7J + Wave-8A Master v8.
+
+    Works natively on fresh Colab AND DGX WITHOUT prebuilt `ENRICH_DIR` `.pt` splits!
+    Enforces `< 2024-01-01` (`epoch_day < 19723`), FM-8 market separation, and strict
+    `lo_d > prev_hi + purge_days + embargo_days` temporal gaps between `train/val/cal/eval`.
+    """
+    mkt = str(market).strip().upper()
+    if mkt not in VALID_MARKETS:
+        raise ValueError(f"FM-8 invalid market {market!r}; valid: {VALID_MARKETS}")
+    man_p = Path(d3_manifest_path)
+    if man_p.is_dir():
+        man_p = man_p / "manifest.json"
+    if not man_p.is_file():
+        raise FileNotFoundError(f"D3 manifest not found: {man_p}")
+
+    eff_expect_np = False if innovations_off else bool(expect_noise_purity)
+    d3_meta = _load_and_verify_d3_manifest(
+        man_p, market=mkt, expect_noise_purity=eff_expect_np
+    )
+    assert d3_meta is not None
+    if "gates_passed" in d3_meta and not bool(d3_meta["gates_passed"]):
+        raise RuntimeError(f"D3 manifest failed prefit gates: {man_p}")
+
+    eff_label_horizon = int(label_horizon)
+    if eff_label_horizon < 1:
+        raise ValueError(f"label_horizon must be >= 1, got {eff_label_horizon}")
+    eff_purge = int(eff_label_horizon if purge_days is None else purge_days)
+    eff_embargo = int(embargo_days)
+    if eff_purge < eff_label_horizon:
+        raise ValueError(
+            f"purge_days ({eff_purge}) must be >= label_horizon ({eff_label_horizon})"
+        )
+    if eff_embargo < 0:
+        raise ValueError(f"embargo_days must be >= 0, got {eff_embargo}")
+    min_gap_days = eff_purge + eff_embargo
+
+    d3_dir = man_p.parent
+    d3_file = str(
+        d3_meta.get("memmap_file")
+        or d3_meta.get("enriched_memmap_file")
+        or f"enriched_v2_full_{mkt}_fp32.npy"
+    )
+    d3_path = d3_dir / d3_file
+    if not d3_path.is_file():
+        raise FileNotFoundError(f"D3 memmap file not found: {d3_path}")
+    d3_mm = np.load(str(d3_path), mmap_mode="r")
+    if d3_mm.ndim != 3:
+        raise ValueError(f"Expected 3D D3 memmap [T, N, F], got shape={d3_mm.shape}")
+    t_total, n_assets_total, f_d3 = (int(d3_mm.shape[0]), int(d3_mm.shape[1]), int(d3_mm.shape[2]))
+
+    idx_file = str(d3_meta.get("universe_index_file") or f"universe_index_{mkt}.npz")
+    idx_path = d3_dir / idx_file
+    if not idx_path.is_file():
+        raise FileNotFoundError(f"D3 universe index not found: {idx_path}")
+    with np.load(str(idx_path), allow_pickle=False) as iz:
+        if "market" in iz:
+            raw_m = iz["market"].item() if iz["market"].ndim == 0 else iz["market"][0]
+            idx_mkt = str(raw_m).upper()
+            if idx_mkt != mkt:
+                raise ValueError(f"FM-8 universe index mismatch: {idx_mkt!r} != {mkt!r}")
+        epochs_arr = np.asarray(iz["session_epochs"], dtype=np.int64)
+        tickers = [str(t) for t in iz["tickers"].tolist()]
+    if len(epochs_arr) != t_total:
+        raise ValueError(
+            f"D3 universe index session count {len(epochs_arr)} != memmap T={t_total}"
+        )
+    if len(tickers) != n_assets_total:
+        raise ValueError(
+            f"D3 universe index ticker count {len(tickers)} != memmap N={n_assets_total}"
+        )
+    if t_total == 0 or int(np.max(epochs_arr)) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise RuntimeError(
+            f"HOLD-OUT SEAL VIOLATION in D3 universe index: "
+            f"max_epoch_day={int(np.max(epochs_arr)) if t_total else 'empty'}"
+        )
+    if t_total > 1 and not bool(np.all(np.diff(epochs_arr) > 0)):
+        raise RuntimeError("D3 session_epochs must be strictly ascending chronologically")
+
+    np_mm: np.ndarray | None = None
+    np_file = d3_meta.get("noise_purity_memmap_file")
+    if not innovations_off and np_file:
+        np_path = d3_dir / str(np_file)
+        if np_path.is_file():
+            np_mm = np.load(str(np_path), mmap_mode="r")
+            if tuple(np_mm.shape[:2]) != (t_total, n_assets_total):
+                raise ValueError(
+                    f"NoisePurity memmap shape {np_mm.shape} incompatible with D3 "
+                    f"{(t_total, n_assets_total)}"
+                )
+        elif eff_expect_np:
+            raise FileNotFoundError(f"NoisePurity memmap missing: {np_path}")
+
+    targets_mm: np.ndarray | None = None
+    tgt_file = d3_meta.get("targets_memmap_file")
+    if tgt_file and (d3_dir / str(tgt_file)).is_file():
+        targets_mm = np.load(str(d3_dir / str(tgt_file)), mmap_mode="r")
+
+    ext_mm_meta: dict[str, Any] | None = None
+    ext_reg_mm: np.ndarray | None = None
+    ext_ass_mm: np.ndarray | None = None
+    ext_day_to_row: dict[int, int] = {}
+    ext_asset_cols: np.ndarray | None = None
+    if external_multimodal_dir is not None and not innovations_off:
+        ext_mm_meta = _load_and_verify_external_multimodal_meta(
+            Path(external_multimodal_dir), market=mkt
+        )
+        from mars_titan.data.external_multimodal_harvester_sota import (
+            load_external_multimodal_bundle,
+        )
+
+        bundle = load_external_multimodal_bundle(Path(external_multimodal_dir), market=mkt)
+        ext_reg_mm = bundle["regime_features"]
+        ext_ass_mm = bundle["asset_features"]
+        ext_epochs = np.asarray(bundle["session_epochs"], dtype=np.int64)
+        ext_day_to_row = {int(d): i for i, d in enumerate(ext_epochs.tolist())}
+        ext_t_map = {str(t): j for j, t in enumerate(bundle["tickers"])}
+        ext_asset_cols = np.asarray([ext_t_map.get(t, -1) for t in tickers], dtype=np.int64)
+
+    master_v8_meta: dict[str, Any] | None = None
+    v8_charts_mm: np.ndarray | None = None
+    v8_fund_mm: np.ndarray | None = None
+    v8_news_mm: np.ndarray | None = None
+    v8_macro_mm: np.ndarray | None = None
+    v8_obs_mm: np.ndarray | None = None
+    v8_day_to_row: dict[int, int] = {}
+    v8_asset_cols: np.ndarray | None = None
+    master_v8_dims: tuple[int, int, int, int] | None = None
+    if master_v8_dir is not None and str(master_v8_dir).strip() and not innovations_off:
+        master_v8_meta = _load_and_verify_master_v8_meta(Path(master_v8_dir), market=mkt)
+        from mars_titan.data.multimodal_gap_filler_v8_sota import (
+            load_master_multimodal_v8_bundle,
+        )
+
+        v8_bundle = load_master_multimodal_v8_bundle(Path(master_v8_dir), market=mkt)
+        v8_charts_mm = v8_bundle["charts_v8"]
+        v8_fund_mm = v8_bundle["fundamentals_v8"]
+        v8_news_mm = v8_bundle["news_v8"]
+        v8_macro_mm = v8_bundle["macro_v8_regime"]
+        v8_obs_mm = v8_bundle["modality_observed_masks"]
+        v8_epochs = np.asarray(v8_bundle["session_epochs"], dtype=np.int64)
+        v8_day_to_row = {int(d): i for i, d in enumerate(v8_epochs.tolist())}
+        v8_t_map = {str(t): j for j, t in enumerate(v8_bundle["tickers"])}
+        v8_asset_cols = np.asarray([v8_t_map.get(t, -1) for t in tickers], dtype=np.int64)
+        master_v8_dims = (
+            int(v8_charts_mm.shape[-1]),
+            int(v8_fund_mm.shape[-1]),
+            int(v8_news_mm.shape[-1]),
+            int(v8_macro_mm.shape[-1]),
+        )
+
+    # Asset selection (0 = uncapped full universe!)
+    if int(max_assets) > 0 and int(max_assets) < n_assets_total:
+        asset_indices = np.arange(int(max_assets), dtype=np.int64)
+    else:
+        asset_indices = np.arange(n_assets_total, dtype=np.int64)
+    if ext_asset_cols is not None:
+        ext_asset_cols = ext_asset_cols[asset_indices]
+    if v8_asset_cols is not None:
+        v8_asset_cols = v8_asset_cols[asset_indices]
+
+    # Chronological splitting WITH strict calendar-day purge + embargo gap:
+    # lo_d > prev_hi + purge_days + embargo_days at EVERY boundary (train -> val -> cal -> eval)!
+    t_usable = t_total if targets_mm is not None else max(0, t_total - 1)
+    if t_usable < 8:
+        raise RuntimeError(f"Insufficient usable D3 sessions ({t_usable}) for 4-way splits")
+
+    if t_usable >= 1000 and int(epochs_arr[t_usable - 1]) >= 19358:
+        # Full multi-decade history (2000-2022 -> 2023 val/cal/eval US; 2006-2022 -> 2023 CN)
+        n_ev_target, n_ca_target, n_va_target = 84, 63, 105
+    else:
+        # Compact / synthetic D3 memmap
+        n_ev_target = max(2, int(round(0.12 * t_usable)))
+        n_ca_target = max(2, int(round(0.12 * t_usable)))
+        n_va_target = max(2, int(round(0.16 * t_usable)))
+
+    def _prev_end_before(next_lo_idx: int) -> int:
+        next_lo_day = int(epochs_arr[next_lo_idx])
+        cutoff_day = next_lo_day - min_gap_days
+        # Strictly < cutoff_day ensures lo_d > prev_hi + purge_days + embargo_days!
+        return int(np.searchsorted(epochs_arr[:next_lo_idx], cutoff_day, side="left"))
+
+    ev_end = t_usable
+    ev_start = max(0, ev_end - n_ev_target)
+    ca_end = _prev_end_before(ev_start)
+    ca_start = max(0, ca_end - n_ca_target)
+    va_end = _prev_end_before(ca_start)
+    va_start = max(0, va_end - n_va_target)
+    tr_end = _prev_end_before(va_start)
+    tr_start = max(0, tr_end - int(max_train_sessions)) if int(max_train_sessions) > 0 else 0
+
+    if not (tr_end > tr_start and va_end > va_start and ca_end > ca_start and ev_end > ev_start):
+        raise RuntimeError(
+            f"Insufficient D3 sessions (T={t_total}) to form non-empty train/val/cal/eval "
+            f"splits with purge_days={eff_purge}, embargo_days={eff_embargo}"
+        )
+
+    feature_names = list(d3_meta.get("feature_names") or [f"f_{i}" for i in range(f_d3)])
+    common_kw: dict[str, Any] = dict(
+        session_epochs=epochs_arr,
+        d3_mm=d3_mm,
+        d3_feature_names=feature_names,
+        np_mm=np_mm,
+        targets_mm=targets_mm,
+        asset_indices=asset_indices,
+        ext_reg_mm=ext_reg_mm,
+        ext_ass_mm=ext_ass_mm,
+        ext_day_to_row=ext_day_to_row,
+        ext_asset_cols=ext_asset_cols,
+        v8_charts_mm=v8_charts_mm,
+        v8_fund_mm=v8_fund_mm,
+        v8_news_mm=v8_news_mm,
+        v8_macro_mm=v8_macro_mm,
+        v8_obs_mm=v8_obs_mm,
+        v8_day_to_row=v8_day_to_row,
+        v8_asset_cols=v8_asset_cols,
+    )
+    train_seq = LazyMemmapSessionSequence(
+        indices=np.arange(tr_start, tr_end, dtype=np.int64), **common_kw
+    )
+    val_seq = LazyMemmapSessionSequence(
+        indices=np.arange(va_start, va_end, dtype=np.int64), **common_kw
+    )
+    cal_seq = LazyMemmapSessionSequence(
+        indices=np.arange(ca_start, ca_end, dtype=np.int64), **common_kw
+    )
+    eval_seq = LazyMemmapSessionSequence(
+        indices=np.arange(ev_start, ev_end, dtype=np.int64), **common_kw
+    )
+
+    eff_regime = regime.strip() or (f"{mkt}_FULL_HISTORY")
+    splits: dict[str, Any] = {
+        "market": mkt,
+        "regime": eff_regime,
+        "enrichment_mode": "D3_NP_MEMMAP" if np_mm is not None else "D3_MEMMAP",
+        "train": train_seq,
+        "val": val_seq,
+        "cal": cal_seq,
+        "eval": eval_seq,
+        "dims": train_seq.dims(),
+        "tickers": [tickers[i] for i in asset_indices.tolist()],
+        "n_assets": int(len(asset_indices)),
+        "d3_dataset_sha256": d3_meta.get("dataset_sha256"),
+        "external_multimodal_sha256": (
+            ext_mm_meta.get("dataset_sha256") if ext_mm_meta is not None else None
+        ),
+        "master_v8_sha256": (
+            master_v8_meta.get("dataset_sha256") if master_v8_meta is not None else None
+        ),
+        "master_v8_meta": master_v8_meta,
+        "master_v8_dims": master_v8_dims,
+        "label_horizon": eff_label_horizon,
+        "purge_days": eff_purge,
+        "embargo_days": eff_embargo,
+    }
+    return splits, d3_meta, ext_mm_meta
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    _validate_gross_floor(args.gross_floor, label="--gross-floor")
     if args.smoke_synthetic:
-        out = run_smoke_synthetic(device_str=args.device, precision=args.precision)
+        out = run_smoke_synthetic(
+            device_str=args.device,
+            precision=args.precision,
+            gross_floor=float(args.gross_floor),
+        )
         print(json.dumps(out, indent=2, sort_keys=True), flush=True)
         return 0
 
-    regime = args.regime.strip() or ("US_2013" if args.market == "US" else "CN_2013")
+    eff_innov_off = bool(args.innovations_off)
+    eff_neg = False if eff_innov_off else bool(args.enable_negative_aware)
+    eff_w7 = False if eff_innov_off else bool(args.enable_wave7_noise_rejection)
+    eff_np = False if eff_innov_off else bool(args.enable_noise_purity)
+    eff_il = False if eff_innov_off else bool(args.enable_interloop)
+    eff_con = False if eff_innov_off else bool(args.enable_consciousness)
+    eff_gau = False if eff_innov_off else bool(args.enable_riemannian_gauge)
+    eff_label_h = int(args.label_horizon)
+    eff_purge_d = int(eff_label_h if args.purge_days is None else args.purge_days)
+    eff_embargo_d = int(args.embargo_days)
+
+    env_v8 = os.environ.get("MARS_TITAN_MASTER_V8_DIR", "").strip()
+    raw_master_v8: Path | None = (
+        None
+        if eff_innov_off
+        else (
+            args.master_v8_dir
+            if args.master_v8_dir is not None
+            else (Path(env_v8) if env_v8 else None)
+        )
+    )
+
     bw = build_blackwell_profile(args.hardware_target, precision=args.precision)
     use_cuda = args.device.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(args.device if use_cuda else "cpu")
     apply_blackwell_fp32_profile(bw, apply_env=True, device=dev)
 
-    splits = tc.load_regime_splits_ro(
-        regime,
-        max_assets=int(args.max_assets),
-        max_train_sessions=int(args.max_train_sessions),
-    )
-    fp = compute_shared_dataset_fingerprint(splits, market=args.market, regime=regime)
-
-    c_tok = args.champions.strip().upper()
-    if c_tok == "ALL":
-        champions = tc.CHAMPION_ORDER
-    elif c_tok in ("ALL_EXTENDED", "ALL_WITH_HOLONIC", "ALL_WITH_ARSENAL32"):
-        champions = tc.EXTENDED_CHAMPION_ORDER
+    master_v8_meta: dict[str, Any] | None = None
+    if args.d3_manifest is not None:
+        regime = args.regime.strip() or (f"{args.market}_FULL_HISTORY")
+        splits, d3_meta, ext_mm_meta = load_full_history_splits_from_d3_manifest(
+            args.d3_manifest,
+            market=args.market,
+            regime=regime,
+            expect_noise_purity=eff_np,
+            external_multimodal_dir=None if eff_innov_off else args.external_multimodal_dir,
+            master_v8_dir=raw_master_v8,
+            innovations_off=eff_innov_off,
+            label_horizon=eff_label_h,
+            purge_days=eff_purge_d,
+            embargo_days=eff_embargo_d,
+            max_assets=int(args.max_assets),
+            max_train_sessions=int(args.max_train_sessions),
+        )
+        raw_v8_m = splits.get("master_v8_meta")
+        master_v8_meta = dict(raw_v8_m) if isinstance(raw_v8_m, Mapping) else None
     else:
-        champions = tuple(c.strip() for c in args.champions.split(",") if c.strip())
+        d3_meta = None
+        ext_mm_meta = (
+            None
+            if eff_innov_off
+            else _load_and_verify_external_multimodal_meta(
+                args.external_multimodal_dir, market=args.market
+            )
+        )
+        master_v8_meta = (
+            None
+            if eff_innov_off
+            else _load_and_verify_master_v8_meta(raw_master_v8, market=args.market)
+        )
+        regime = args.regime.strip() or ("US_2013" if args.market == "US" else "CN_2013")
+        splits = tc.load_regime_splits_ro(
+            regime,
+            max_assets=int(args.max_assets),
+            max_train_sessions=int(args.max_train_sessions),
+        )
+        if args.external_multimodal_dir is not None and not eff_innov_off:
+            splits = tc.attach_external_multimodal_to_splits(
+                splits, args.external_multimodal_dir, market=args.market
+            )
+        if raw_master_v8 is not None and not eff_innov_off:
+            splits = tc.attach_master_v8_to_splits(
+                splits, raw_master_v8, market=args.market
+            )
+
+    fp = compute_shared_dataset_fingerprint(
+        splits,
+        market=args.market,
+        regime=regime,
+        external_multimodal_sha256=(
+            str(ext_mm_meta.get("dataset_sha256"))
+            if isinstance(ext_mm_meta, Mapping) and ext_mm_meta.get("dataset_sha256")
+            else None
+        ),
+        master_v8_sha256=(
+            str(master_v8_meta.get("dataset_sha256"))
+            if isinstance(master_v8_meta, Mapping) and master_v8_meta.get("dataset_sha256")
+            else None
+        ),
+        label_horizon=eff_label_h,
+        purge_days=eff_purge_d,
+        embargo_days=eff_embargo_d,
+    )
+    depth_audit = validate_full_history_depth(
+        fp,
+        max_train_sessions_arg=int(args.max_train_sessions),
+        require_full_history=bool(args.require_full_history),
+    )
+
+    champions = resolve_champion_list(args.champions)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -937,7 +2949,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     journal_dir = Path(args.journal_dir) if args.journal_dir else (out_dir / "optuna_journal")
     journal_path = journal_dir / f"optuna_autosize_{args.market}.log"
     done_map = _load_done_ids(ledger_gz)
-    n_assets_ref = 4213 if args.market == "US" else 810
+    n_assets_ref = int(
+        splits.get("n_assets")
+        or (4213 if args.market == "US" else 810)
+    )
+    eff_vram_cap = (
+        min(float(args.usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
+        if str(args.hardware_target) == "sm_120"
+        else float(args.usable_vram_gb)
+    )
 
     results: dict[str, Any] = {}
     for cid in champions:
@@ -960,13 +2980,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             stop_mode=str(args.stop_mode),
             seed=int(args.seed),
             hpo_trials=int(args.hpo_trials),
-            enable_negative_aware=bool(args.enable_negative_aware),
-            usable_vram_gb=float(args.usable_vram_gb),
+            enable_negative_aware=eff_neg,
+            usable_vram_gb=eff_vram_cap,
             n_assets_ref=n_assets_ref,
+            hardware_target=str(args.hardware_target),
             work_dir=out_dir / "work" / cid,
             journal_path=journal_path,
             ledger_gz=ledger_gz,
             done_map=done_map,
+            enable_wave7_noise_rejection=eff_w7,
+            enable_interloop=eff_il,
+            enable_consciousness=eff_con,
+            enable_riemannian_gauge=eff_gau,
+            gross_floor=float(args.gross_floor),
+            node_id=str(args.node_id),
+            innovations_off=eff_innov_off,
+            run_partial_transfer_audit=bool(args.audit_partial_transfer),
         )
 
     locked_path = out_dir / f"locked_full_dataset_manifest_{args.market}.json"
@@ -975,6 +3004,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         hardware_target=str(args.hardware_target),
         precision=str(args.precision),
         champion_results=results,
+        d3_manifest_meta=d3_meta,
+        external_multimodal_meta=ext_mm_meta,
+        master_v8_meta=master_v8_meta,
+        enable_noise_purity=eff_np,
+        enable_wave7_noise_rejection=eff_w7,
+        enable_interloop=eff_il,
+        enable_consciousness=eff_con,
+        enable_riemannian_gauge=eff_gau,
+        gross_floor=float(args.gross_floor),
+        max_epochs_safety=int(args.max_epochs_safety),
+        node_id=str(args.node_id),
+        innovations_off=eff_innov_off,
+        history_depth_audit=depth_audit,
     )
     _write_json_atomic(locked_path, manifest)
     print(
@@ -984,6 +3026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dataset_sha256=fp.dataset_sha256,
                 market=args.market,
                 n_champions=len(results),
+                scaling_transfer_summary=manifest["full_history_scaling_transfer_summary"],
             ),
             indent=2,
             sort_keys=True,

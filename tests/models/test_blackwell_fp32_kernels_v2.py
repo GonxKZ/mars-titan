@@ -710,13 +710,155 @@ def test_aot_triton_cubin_compilation_sm120_and_sm121() -> None:
             },
             {"HAS_GAMMA": True, "IS_FP64": False, "BLOCK_D": 512},
         ),
+        (
+            bkv2._rmsnorm_silu_gate_fwd_kernel,
+            {
+                "gate_ptr": "*fp32",
+                "up_ptr": "*fp32",
+                "gamma_ptr": "*fp32",
+                "y_ptr": "*fp32",
+                "h_hat_ptr": "*fp32",
+                "rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "dim": "i32",
+                "eps": "fp32",
+            },
+            {"HAS_GAMMA": True, "SAVE_BWD": True, "IS_FP64": False, "BLOCK_D": 2048},
+        ),
+        (
+            bkv2._rmsnorm_silu_gate_bwd_kernel,
+            {
+                "gate_ptr": "*fp32",
+                "up_ptr": "*fp32",
+                "gamma_ptr": "*fp32",
+                "h_hat_ptr": "*fp32",
+                "rstd_ptr": "*fp32",
+                "dy_ptr": "*fp32",
+                "dgate_ptr": "*fp32",
+                "dup_ptr": "*fp32",
+                "n_rows": "i32",
+                "dim": "i32",
+            },
+            {"HAS_GAMMA": True, "IS_FP64": False, "BLOCK_D": 2048},
+        ),
+        (
+            bkv2._unitary_rotor_gate_readout_bwd_kernel,
+            {
+                "x_ptr": "*fp32",
+                "rotor_ptr": "*fp32",
+                "mask_ptr": "*u8",
+                "gamma_ptr": "*fp32",
+                "b_hat_ptr": "*fp32",
+                "rstd_ptr": "*fp32",
+                "weights_ptr": "*fp32",
+                "dy_ptr": "*fp32",
+                "dx_ptr": "*fp32",
+                "drotor_row_ptr": "*fp32",
+                "dlogits_ptr": "*fp32",
+                "n_rows": "i32",
+                "n_mods": "i32",
+                "dim": "i32",
+                "n_pairs": "i32",
+                "rotor_stride_n": "i32",
+            },
+            {
+                "HAS_MASK": True,
+                "CONJUGATE": False,
+                "IS_FP64": False,
+                "BLOCK_P": 1024,
+                "BLOCK_M": 16,
+            },
+        ),
+        (
+            bkv2._birkhoff_attnres_mix_fwd_kernel,
+            {
+                "streams_ptr": "*fp32",
+                "birkhoff_ptr": "*fp32",
+                "readout_ptr": "*fp32",
+                "anchor_ptr": "*fp32",
+                "stream_gamma_ptr": "*fp32",
+                "out_gamma_ptr": "*fp32",
+                "gate_ptr": "*fp32",
+                "y_ptr": "*fp32",
+                "h_hat_ptr": "*fp32",
+                "out_rstd_ptr": "*fp32",
+                "stream_rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "n_streams": "i32",
+                "dim": "i32",
+                "p_stride_n": "i32",
+                "r_stride_n": "i32",
+                "eps": "fp32",
+            },
+            {
+                "HAS_ANCHOR": True,
+                "HAS_STREAM_GAMMA": True,
+                "HAS_OUT_GAMMA": True,
+                "SAVE_BWD": True,
+                "IS_FP64": False,
+                "BLOCK_D": 2048,
+                "BLOCK_S": 16,
+            },
+        ),
+        (
+            bkv2._birkhoff_attnres_mix_bwd_kernel,
+            {
+                "streams_ptr": "*fp32",
+                "birkhoff_ptr": "*fp32",
+                "readout_ptr": "*fp32",
+                "stream_gamma_ptr": "*fp32",
+                "out_gamma_ptr": "*fp32",
+                "gate_ptr": "*fp32",
+                "h_hat_ptr": "*fp32",
+                "out_rstd_ptr": "*fp32",
+                "stream_rstd_ptr": "*fp32",
+                "dy_ptr": "*fp32",
+                "dstreams_ptr": "*fp32",
+                "c_out_ptr": "*fp32",
+                "dstream_gamma_row_ptr": "*fp32",
+                "n_rows": "i32",
+                "n_streams": "i32",
+                "dim": "i32",
+                "p_stride_n": "i32",
+                "r_stride_n": "i32",
+            },
+            {
+                "HAS_STREAM_GAMMA": True,
+                "HAS_OUT_GAMMA": True,
+                "SAVE_DSTREAM_GAMMA": True,
+                "IS_FP64": False,
+                "BLOCK_D": 2048,
+                "BLOCK_S": 16,
+            },
+        ),
     ]
 
     import re
+    import subprocess
+    import tempfile
+
+    import triton as triton_mod
+
+    ptxas_bin = next(Path(triton_mod.__file__).parent.rglob("ptxas-blackwell"), None)
 
     for tgt in targets:
+        arch_flag = f"-arch=sm_{tgt.arch}a"
         for fn, sig, constexprs in specs:
-            n_warps = 8 if constexprs.get("BLOCK_D", 0) >= 256 else 4
+            bk_bv = int(constexprs.get("BLOCK_K", 0)) * int(constexprs.get("BLOCK_V", 0))
+            is_ultra_wide = (
+                int(constexprs.get("BLOCK_D", 0)) >= 2048
+                or int(constexprs.get("BLOCK_P", 0)) >= 1024
+            )
+            if is_ultra_wide:
+                n_warps = 16 if tgt.arch == 120 else 8
+            elif (
+                int(constexprs.get("BLOCK_D", 0)) >= 256
+                or int(constexprs.get("BLOCK_N", 0)) >= 1024
+                or bk_bv >= 1024
+            ):
+                n_warps = 8
+            else:
+                n_warps = 4
             compiled = triton_compile(
                 ASTSource(fn=fn, signature=sig, constexprs=constexprs),
                 target=tgt,
@@ -726,11 +868,31 @@ def test_aot_triton_cubin_compilation_sm120_and_sm121() -> None:
             assert compiled.metadata.shared <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
             ptx = compiled.asm.get("ptx", "")
             assert re.search(r"\batom\.", ptx) is None
-            # Verify 0 register spills to local memory (ignore DWARF `.file "/.../.local/..."`)
+            # Verify 0 register spills to local memory in PTX
             assert (
                 re.search(r"(?:^|\s)(?:\.local\b|(?:ld|st)\.local\b)", ptx, flags=re.MULTILINE)
                 is None
             )
+            # Verify 0 SASS register spills via ptxas-blackwell -v when available
+            if ptxas_bin is not None:
+                with (
+                    tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as fp,
+                    tempfile.NamedTemporaryFile(suffix=".cubin") as fo,
+                ):
+                    fp.write(ptx)
+                    fp.flush()
+                    res = subprocess.run(
+                        [str(ptxas_bin), arch_flag, "-v", fp.name, "-o", fo.name],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    m_sp = re.search(
+                        r"(\d+) bytes spill stores, (\d+) bytes spill loads", res.stderr
+                    )
+                    if m_sp is not None:
+                        assert int(m_sp.group(1)) == 0, f"SASS spill store in {fn}: {res.stderr}"
+                        assert int(m_sp.group(2)) == 0, f"SASS spill load in {fn}: {res.stderr}"
 
 
 def test_k2_fp64_dim0_bwd_n5600_precision_and_warps_d256() -> None:
@@ -1025,34 +1187,263 @@ def test_k3_split_n_launch_geometry_saturates_sm120() -> None:
     assert bkv2.compute_xsec_split_n(6, 1024, target_ctas=188, block_n=128) >= 8
 
 
+def test_k5_birkhoff_attnres_mix_parity_gradcheck_syncs_and_n6000() -> None:
+    """Verify k5 strict-FP32 <1e-6 parity, FP64 gradcheck/gradgradcheck, 0 syncs, & N=6000."""
+    torch.manual_seed(705)
+    n_big, n_streams, dim = 6000, 4, 64
+    streams = torch.randn(n_big, n_streams, dim, dtype=torch.float32, requires_grad=True)
+    # Doubly-stochastic Birkhoff matrix via Sinkhorn
+    p_raw = torch.exp(torch.randn(n_big, n_streams, n_streams, dtype=torch.float32))
+    for _ in range(5):
+        p_raw = p_raw / p_raw.sum(dim=-1, keepdim=True)
+        p_raw = p_raw / p_raw.sum(dim=-2, keepdim=True)
+    p_mat = p_raw.detach().requires_grad_(True)
+    r_w = torch.softmax(torch.randn(n_streams, dtype=torch.float32), dim=0).detach().requires_grad_(
+        True
+    )
+    anchor = torch.randn(n_big, dim, dtype=torch.float32, requires_grad=True)
+    s_gam = torch.randn(dim, dtype=torch.float32, requires_grad=True)
+    o_gam = torch.randn(dim, dtype=torch.float32, requires_grad=True)
+    gate = torch.full((1,), 0.25, dtype=torch.float32, requires_grad=True)
+    dy = torch.randn(n_big, dim, dtype=torch.float32) / (float(n_big) ** 0.5)
+
+    with _HostSyncDetector() as det:
+        y_k5 = bkv2.k5_fused_birkhoff_attnres_mix(
+            streams,
+            p_mat,
+            r_w,
+            anchor=anchor,
+            stream_gamma=s_gam,
+            out_gamma=o_gam,
+            gate=gate,
+            eps=1e-6,
+            use_triton=False,
+        )
+        y_k5.backward(dy)
+    assert det.sync_hits == [], f"Live sync in k5: {det.sync_hits}"
+
+    # Unfused Wave-7F IntermediateDepthAggregator-equivalent FP64 ground truth
+    s64 = streams.detach().double().requires_grad_(True)
+    p64 = p_mat.detach().double().requires_grad_(True)
+    r64 = r_w.detach().double().requires_grad_(True)
+    a64 = anchor.detach().double().requires_grad_(True)
+    sg64 = s_gam.detach().double().requires_grad_(True)
+    og64 = o_gam.detach().double().requires_grad_(True)
+    g64 = gate.detach().double().requires_grad_(True)
+
+    s_norm = s64 * torch.rsqrt((s64 * s64).mean(dim=-1, keepdim=True) + 1e-6) * sg64
+    mixed = torch.bmm(p64, s_norm)
+    h_depth = (r64.view(1, n_streams, 1) * mixed).sum(dim=1)
+    h_out = h_depth * torch.rsqrt((h_depth * h_depth).mean(dim=-1, keepdim=True) + 1e-6) * og64
+    y64 = a64 + g64 * h_out
+    y64.backward(dy.double())
+
+    assert streams.grad is not None and p_mat.grad is not None and r_w.grad is not None
+    assert anchor.grad is not None and s_gam.grad is not None and o_gam.grad is not None
+    assert gate.grad is not None
+    for name, t32, t64 in (
+        ("y", y_k5.detach(), y64.detach()),
+        ("dstreams", streams.grad, s64.grad),
+        ("dbirkhoff", p_mat.grad, p64.grad),
+        ("dreadout", r_w.grad, r64.grad),
+        ("danchor", anchor.grad, a64.grad),
+        ("dstream_gamma", s_gam.grad, sg64.grad),
+        ("dout_gamma", o_gam.grad, og64.grad),
+        ("dgate", gate.grad, g64.grad),
+    ):
+        assert t64 is not None
+        max_abs = float((t32.double() - t64).abs().max().item())
+        assert max_abs < 1e-5, f"k5 N=6000 {name} drift={max_abs:.3e}"
+
+    # FP64 1st- and 2nd-order gradcheck (all inputs + None optional inputs + shared P)
+    st_gc = torch.randn(4, 3, 7, dtype=torch.float64, requires_grad=True)
+    p_gc = torch.softmax(torch.randn(4, 3, 3, dtype=torch.float64), dim=-1).detach().requires_grad_(
+        True
+    )
+    r_gc = torch.softmax(torch.randn(3, dtype=torch.float64), dim=0).detach().requires_grad_(True)
+    anc_gc = torch.randn(4, 7, dtype=torch.float64, requires_grad=True)
+    sg_gc = torch.randn(7, dtype=torch.float64, requires_grad=True)
+    og_gc = torch.randn(7, dtype=torch.float64, requires_grad=True)
+    gt_gc = torch.full((1,), 0.3, dtype=torch.float64, requires_grad=True)
+
+    def _fn_all(si, pi, ri, ai, sgi, ogi, gi):  # type: ignore[no-untyped-def]
+        return bkv2.fused_birkhoff_attnres_mix(
+            si,
+            pi,
+            ri,
+            anchor=ai,
+            stream_gamma=sgi,
+            out_gamma=ogi,
+            gate=gi,
+            eps=1e-6,
+            use_triton=False,
+        )
+
+    gc_args = (st_gc, p_gc, r_gc, anc_gc, sg_gc, og_gc, gt_gc)
+    assert gradcheck(_fn_all, gc_args, eps=1e-6, atol=1e-4, rtol=1e-3)
+    assert gradgradcheck(_fn_all, gc_args, eps=1e-6, atol=1e-4, rtol=1e-3)
+
+    # Optional None tensors + shared 2D birkhoff_mat
+    p_sh = (
+        torch.softmax(torch.randn(3, 3, dtype=torch.float64), dim=-1).detach().requires_grad_(True)
+    )
+    assert gradcheck(
+        lambda si, pi, ri: bkv2.fused_birkhoff_attnres_mix(si, pi, ri, use_triton=False),
+        (st_gc, p_sh, r_gc),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+    # Module wrapper check
+    mod_k5 = bkv2.FusedBirkhoffAttnResMixV2(dim=32, num_streams=4, use_triton=False)
+    p_eye = torch.eye(4).unsqueeze(0).expand(17, 4, 4)
+    out_m = mod_k5(torch.randn(17, 4, 32), p_eye, anchor=torch.randn(17, 32))
+    assert out_m.shape == (17, 32) and torch.isfinite(out_m).all()
+
+
+def test_wide_model_dispatcher_and_n0_n1_prime_non_contiguous_all_5_kernels() -> None:
+    """Verify wide D=768..2048 dispatcher (sm_120/sm_121) & N=0/1/prime/non-contig across k1..k5."""
+    # 1) Wide D=768..2048 zero-spill launch configs on BOTH sm_120 and sm_121
+    for prof in ("RTX_PRO_6000_SM120", "GB10_SM121"):
+        disp = bkv2.DualBlackwellHardwareDispatcher(profile=prof)
+        for kd in (64, 128):
+            c1 = disp.select_scan_config(key_dim=kd, val_dim=kd, dtype=torch.float32)
+            assert c1.num_warps == 8, f"{prof} k1 K={kd} must use w=8 to avoid SASS spills"
+            assert c1.estimated_smem_bytes <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
+        for wide_d in bkv2.WIDE_MODEL_BENCHMARK_DIMS:
+            c2 = disp.select_rotor_config(n_modalities=5, dim=wide_d, dtype=torch.float32)
+            c4 = disp.select_rmsnorm_silu_gate_config(dim=wide_d, dtype=torch.float32)
+            c5 = disp.select_birkhoff_attnres_mix_config(
+                n_streams=4, dim=wide_d, dtype=torch.float32
+            )
+            expected_w = 16 if (prof == "RTX_PRO_6000_SM120" and wide_d >= 1280) else 8
+            assert c2.num_warps == expected_w
+            assert c4.num_warps == expected_w
+            assert c5.num_warps == expected_w
+            assert c2.estimated_smem_bytes <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
+            assert c4.estimated_smem_bytes <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
+            assert c5.estimated_smem_bytes <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
+        for n_big in bkv2.WIDE_MODEL_BENCHMARK_NS:
+            c3 = disp.select_xsec_loss_config(n_assets=n_big, dtype=torch.float32)
+            assert c3.num_warps == 8
+            assert c3.estimated_smem_bytes <= bkv2.MAX_DYNAMIC_SMEM_BYTES_SM12X
+
+    # 2) N=0 with requires_grad=True across ALL 5 kernels (k1..k5)
+    q0 = torch.empty((0, 3, 2, 4), dtype=torch.float32, requires_grad=True)
+    k0 = torch.empty((0, 3, 2, 4), dtype=torch.float32, requires_grad=True)
+    v0 = torch.empty((0, 3, 2, 4), dtype=torch.float32, requires_grad=True)
+    a0 = torch.empty((0, 3, 2), dtype=torch.float32, requires_grad=True)
+    b0 = torch.empty((0, 3, 2), dtype=torch.float32, requires_grad=True)
+    y1_0, s1_0 = bkv2.fused_associative_delta_scan(q0, k0, v0, a0, b0, use_triton=False)
+    assert y1_0.shape == (0, 3, 2, 4) and s1_0.shape == (0, 2, 4, 4)
+    (y1_0.sum() + s1_0.sum()).backward()
+    assert q0.grad is not None and q0.grad.shape == q0.shape
+
+    x2_0 = torch.empty((0, 5, 16), dtype=torch.float32, requires_grad=True)
+    r2_0 = torch.ones((5, 16), dtype=torch.float32, requires_grad=True)
+    l2_0 = torch.empty((0, 5), dtype=torch.float32, requires_grad=True)
+    g2_0 = torch.ones((16,), dtype=torch.float32, requires_grad=True)
+    y2_0 = bkv2.fused_unitary_rotor_gate_readout(x2_0, r2_0, l2_0, gamma=g2_0, use_triton=False)
+    assert isinstance(y2_0, torch.Tensor) and y2_0.shape == (0, 16)
+    y2_0.sum().backward()
+    assert x2_0.grad is not None and g2_0.grad is not None
+
+    p3_0 = torch.empty((0, 6), dtype=torch.float32, requires_grad=True)
+    t3_0 = torch.empty((0, 6), dtype=torch.float32)
+    l3_0, z3_0 = bkv2.fused_masked_robust_zscore_huber_tail_loss(
+        p3_0, t3_0, cross_section_dim=0, use_triton=False
+    )
+    assert z3_0.shape == (0, 6) and torch.isfinite(l3_0)
+    l3_0.backward()
+    assert p3_0.grad is not None and p3_0.grad.shape == (0, 6)
+
+    s5_0 = torch.empty((0, 4, 16), dtype=torch.float32, requires_grad=True)
+    p5_0 = torch.empty((0, 4, 4), dtype=torch.float32, requires_grad=True)
+    r5_0 = torch.full((4,), 0.25, dtype=torch.float32, requires_grad=True)
+    anc5_0 = torch.empty((0, 16), dtype=torch.float32, requires_grad=True)
+    y5_0 = bkv2.k5_fused_birkhoff_attnres_mix(
+        s5_0, p5_0, r5_0, anchor=anc5_0, use_triton=False
+    )
+    assert y5_0.shape == (0, 16)
+    y5_0.sum().backward()
+    assert s5_0.grad is not None and r5_0.grad is not None
+
+    # 3) N=1 / prime N=127 / prime D=769 + non-contiguous strided views on k5
+    for n_sz, d_sz in ((1, 19), (127, 769)):
+        s_nc = torch.randn(n_sz, 4, 2 * d_sz)[:, :, ::2].requires_grad_(True)
+        p_nc = (
+            torch.softmax(torch.randn(n_sz, 4, 8)[:, :, ::2], dim=-1).detach().requires_grad_(True)
+        )
+        r_nc = torch.softmax(torch.randn(8)[::2], dim=0).detach().requires_grad_(True)
+        anc_nc = torch.randn(n_sz, 2 * d_sz)[:, 1::2].requires_grad_(True)
+        assert not s_nc.is_contiguous() and not anc_nc.is_contiguous()
+        y_nc = bkv2.k5_fused_birkhoff_attnres_mix(
+            s_nc, p_nc, r_nc, anchor=anc_nc, use_triton=False
+        )
+        assert y_nc.shape == (n_sz, d_sz) and torch.isfinite(y_nc).all()
+        y_nc.sum().backward()
+        assert s_nc.grad is not None and torch.isfinite(s_nc.grad).all()
+        assert anc_nc.grad is not None and torch.isfinite(anc_nc.grad).all()
+
+
 @pytest.mark.cuda
 def test_cuda_strict_fp32_triton_vs_pytorch_parity() -> None:
-    """Guarded live CUDA strict-FP32 Triton vs PyTorch parity incl. k2 NaN regression."""
+    """Guarded live CUDA strict-FP32 Triton vs PyTorch/FP64 parity & 0-sync across k1..k5."""
     if not torch.cuda.is_available() or not bkv2._HAS_TRITON:
         pytest.skip("CUDA + Triton required")
+    from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (
+        ZeroSyncAndCuSolverDispatchGuard,
+    )
+
+    torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0")
     torch.manual_seed(77)
 
-    # k2 with NaN logits + NaN x under present_mask=True
-    x = torch.randn(64, 5, 32, device=dev, dtype=torch.float32)
+    def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+        denom = float(b.double().norm().item())
+        diff = float((a.double() - b.double()).norm().item())
+        return diff / max(denom, 1e-12)
+
+    # k1 wide-head (K=128) strict FP32 parity + 0-sync
+    q1 = torch.randn(4, 8, 8, 128, device=dev, dtype=torch.float32) * 0.25
+    k1 = torch.randn(4, 8, 8, 128, device=dev, dtype=torch.float32) * 0.25
+    v1 = torch.randn(4, 8, 8, 128, device=dev, dtype=torch.float32) * 0.25
+    a1 = torch.sigmoid(torch.randn(4, 8, 8, device=dev, dtype=torch.float32)) * 0.9 + 0.05
+    b1 = torch.sigmoid(torch.randn(4, 8, 8, device=dev, dtype=torch.float32)) * 0.2
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k1:
+        y1_t, s1_t = bkv2.fused_associative_delta_scan(
+            q1, k1, v1, a1, b1, use_triton=True
+        )
+    assert guard_k1.total_syncs == 0
+    y1_r, s1_r = bkv2.fused_associative_delta_scan(
+        q1, k1, v1, a1, b1, use_triton=False
+    )
+    assert _rel_l2(y1_t, y1_r) <= 1e-6
+    assert _rel_l2(s1_t, s1_r) <= 1e-6
+
+    # k2 with NaN logits + NaN x under present_mask=True + wide D=1024 + 0-sync
+    x = torch.randn(64, 5, 1024, device=dev, dtype=torch.float32)
     x[3, 1, :] = float("nan")
-    ang = torch.randn(5, 16, device=dev, dtype=torch.float32)
-    rot = torch.stack((torch.cos(ang), torch.sin(ang)), dim=-1).reshape(5, 32)
+    ang = torch.randn(5, 512, device=dev, dtype=torch.float32)
+    rot = torch.stack((torch.cos(ang), torch.sin(ang)), dim=-1).reshape(5, 1024)
     logits = torch.randn(64, 5, device=dev, dtype=torch.float32)
     logits[3, 1] = float("nan")
-    gamma = torch.ones(32, device=dev, dtype=torch.float32)
+    gamma = torch.ones(1024, device=dev, dtype=torch.float32)
     pm = torch.ones(64, 5, device=dev, dtype=torch.bool)
 
-    y_tri = bkv2.fused_unitary_rotor_gate_readout(
-        x.clone().requires_grad_(True),
-        rot.clone().requires_grad_(True),
-        logits.clone().requires_grad_(True),
-        present_mask=pm,
-        gamma=gamma.clone().requires_grad_(True),
-        use_triton=True,
-    )
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k2:
+        y_tri = bkv2.fused_unitary_rotor_gate_readout(
+            x.clone().requires_grad_(True),
+            rot.clone().requires_grad_(True),
+            logits.clone().requires_grad_(True),
+            present_mask=pm,
+            gamma=gamma.clone().requires_grad_(True),
+            use_triton=True,
+        )
+    assert guard_k2.total_syncs == 0
     y_ref = bkv2.fused_unitary_rotor_gate_readout(
         x.clone().requires_grad_(True),
         rot.clone().requires_grad_(True),
@@ -1063,4 +1454,80 @@ def test_cuda_strict_fp32_triton_vs_pytorch_parity() -> None:
     )
     assert isinstance(y_tri, torch.Tensor) and isinstance(y_ref, torch.Tensor)
     assert torch.isfinite(y_tri).all()
-    assert float((y_tri - y_ref).abs().max().item()) < 1e-5
+    assert _rel_l2(y_tri, y_ref) <= 1e-6
+    assert float((y_tri - y_ref).abs().max().item()) <= 5e-6
+
+    # k3 wide N=6000 single-pass xsec loss + 0-sync
+    pred3 = torch.randn(6, 6000, device=dev, dtype=torch.float32)
+    tgt3 = torch.randn(6, 6000, device=dev, dtype=torch.float32)
+    msk3 = torch.ones(6, 6000, device=dev, dtype=torch.bool)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k3:
+        loss3_t, z3_t = bkv2.fused_masked_robust_zscore_huber_tail_loss(
+            pred3, tgt3, valid_mask=msk3, use_triton=True
+        )
+    assert guard_k3.total_syncs == 0
+    loss3_r, z3_r = bkv2.fused_masked_robust_zscore_huber_tail_loss(
+        pred3, tgt3, valid_mask=msk3, use_triton=False
+    )
+    assert float((loss3_t - loss3_r).abs().max().item()) <= 1e-6
+    assert _rel_l2(z3_t, z3_r) <= 1e-6
+
+    # k4 wide D=1024 fused RMSNorm + SiLU gate + 0-sync
+    x4 = torch.randn(256, 1024, device=dev, dtype=torch.float32)
+    g4 = torch.randn(256, 1024, device=dev, dtype=torch.float32)
+    w4 = torch.randn(1024, device=dev, dtype=torch.float32)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k4:
+        y4_t = bkv2.fused_rmsnorm_silu_gate(x4, g4, w4, use_triton=True)
+    assert guard_k4.total_syncs == 0
+    y4_r = bkv2.fused_rmsnorm_silu_gate(x4, g4, w4, use_triton=False)
+    assert _rel_l2(y4_t, y4_r) <= 1e-6
+    assert float((y4_t - y4_r).abs().max().item()) <= 5e-6
+
+    # k5 wide D=1024 fwd + bwd Triton vs FP64 exact ground truth & PyTorch + 0-sync
+    s5 = torch.randn(256, 4, 1024, device=dev, dtype=torch.float32)
+    p5 = torch.softmax(torch.randn(256, 4, 4, device=dev, dtype=torch.float32), dim=-1)
+    r5 = torch.softmax(torch.randn(4, device=dev, dtype=torch.float32), dim=0)
+    anc5 = torch.randn(256, 1024, device=dev, dtype=torch.float32)
+    sg5 = torch.randn(1024, device=dev, dtype=torch.float32)
+    og5 = torch.randn(1024, device=dev, dtype=torch.float32)
+    gt5 = torch.full((1,), 0.2, device=dev, dtype=torch.float32)
+    dy5 = torch.randn(256, 1024, device=dev, dtype=torch.float32) / 16.0
+
+    in_t = [t.clone().requires_grad_(True) for t in (s5, p5, r5, anc5, sg5, og5, gt5)]
+    in_r64 = [
+        t.detach().double().requires_grad_(True)
+        for t in (s5, p5, r5, anc5, sg5, og5, gt5)
+    ]
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k5:
+        y5_t = bkv2.k5_fused_birkhoff_attnres_mix(
+            in_t[0],
+            in_t[1],
+            in_t[2],
+            anchor=in_t[3],
+            stream_gamma=in_t[4],
+            out_gamma=in_t[5],
+            gate=in_t[6],
+            use_triton=True,
+        )
+        y5_t.backward(dy5)
+    assert guard_k5.total_syncs == 0
+
+    y5_r64 = bkv2.k5_fused_birkhoff_attnres_mix(
+        in_r64[0],
+        in_r64[1],
+        in_r64[2],
+        anchor=in_r64[3],
+        stream_gamma=in_r64[4],
+        out_gamma=in_r64[5],
+        gate=in_r64[6],
+        use_triton=False,
+    )
+    y5_r64.backward(dy5.double())
+    assert _rel_l2(y5_t, y5_r64) <= 1e-6
+    assert float((y5_t.double() - y5_r64).abs().max().item()) <= 5e-6
+    for idx, (at, ar) in enumerate(zip(in_t, in_r64, strict=True)):
+        assert at.grad is not None and ar.grad is not None
+        assert _rel_l2(at.grad, ar.grad) <= 1e-6, f"k5 grad[{idx}] rel_l2 drift"
+        assert float((at.grad.double() - ar.grad).abs().max().item()) <= 5e-6, (
+            f"k5 grad[{idx}] max_abs drift"
+        )

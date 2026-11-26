@@ -220,6 +220,11 @@ class MassiveArsenal32Config:
     balance_step: float = 0.02
     z_loss_weight: float = 1e-3
     eps: float = 1e-6
+    # Wave-7G: Causal Macro-Domain Router Temporal Inertia + Mild Consistency Regularizer
+    use_domain_inertia: bool = True
+    domain_inertia_decay: float = 0.85
+    domain_inertia_gate_init: float = 0.30
+    domain_churn_weight: float = 0.02
 
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
@@ -232,6 +237,17 @@ class MassiveArsenal32Config:
             raise ValueError(f"tool_rank must be >= 4; got {self.tool_rank}")
         if self.n_clusters < 2:
             raise ValueError(f"n_clusters must be >= 2; got {self.n_clusters}")
+        if not (0.0 <= self.domain_inertia_decay < 1.0):
+            raise ValueError(
+                f"domain_inertia_decay must be in [0, 1); got {self.domain_inertia_decay}"
+            )
+        if not (0.0 < self.domain_inertia_gate_init < 0.85):
+            raise ValueError(
+                "domain_inertia_gate_init must be in (0, 0.85); "
+                f"got {self.domain_inertia_gate_init}"
+            )
+        if self.domain_churn_weight < 0.0:
+            raise ValueError(f"domain_churn_weight must be >= 0; got {self.domain_churn_weight}")
 
 
 class VectorizedMarketSignalBank32(nn.Module):
@@ -509,6 +525,9 @@ class MassiveQuantToolArsenal32(nn.Module):
         self.top_k = int(self.config.top_k)
         self.tool_rank = int(self.config.tool_rank)
         self.eps = float(self.config.eps)
+        self.use_domain_inertia = bool(self.config.use_domain_inertia)
+        self.domain_inertia_decay = float(self.config.domain_inertia_decay)
+        self.domain_churn_weight = float(self.config.domain_churn_weight)
 
         d = self.hidden_dim
         r = self.tool_rank
@@ -553,6 +572,24 @@ class MassiveQuantToolArsenal32(nn.Module):
         nn.init.normal_(self.tool_router.weight, std=0.05 / math.sqrt(float(d + t_cnt)))
         nn.init.zeros_(self.tool_router.bias)
 
+        # Wave-7G: Strictly causal `< t` 8-domain macro routing inertia buffers (`_traces` suffix!)
+        self.register_buffer(
+            "domain_logit_ema_traces",
+            torch.zeros((1, dom_cnt), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "domain_logit_init_traces",
+            torch.zeros((1, 1), dtype=torch.float32),
+        )
+        if self.use_domain_inertia:
+            g_frac = max(0.02, min(0.98, float(self.config.domain_inertia_gate_init) / 0.85))
+            g_logit0 = math.log(g_frac / (1.0 - g_frac))
+            self.domain_inertia_gate_logit = nn.Parameter(
+                torch.full((dom_cnt,), g_logit0, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("domain_inertia_gate_logit", None)
+
         # DeepSeek-V3 aux-loss-free balance bias + online GRPO-LOTO prior buffers (0 syncs!)
         self.register_buffer("router_balance_bias", torch.zeros(t_cnt, dtype=torch.float32))
         self.register_buffer("grpo_loto_prior_bias", torch.zeros(t_cnt, dtype=torch.float32))
@@ -573,6 +610,35 @@ class MassiveQuantToolArsenal32(nn.Module):
             torch.full((d,), float(self.config.gamma_init), dtype=torch.float32)
         )
         self.alpha_scale = nn.Parameter(torch.full((1,), 0.15, dtype=torch.float32))
+
+    @torch.no_grad()
+    def reset_memory(self) -> None:
+        """Reset causal `< t` macro-domain inertia buffers cleanly between splits/epochs (0 syncs).
+
+        Preserves learned `grpo_loto_prior_bias` (call `reset_grpo_loto_prior()` for fresh runs).
+        """
+        self.domain_logit_ema_traces.zero_()
+        self.domain_logit_init_traces.zero_()
+
+    @torch.no_grad()
+    def commit_domain_inertia(self, state: Mapping[str, Tensor]) -> None:
+        """Commit detached macro-domain inertia traces once per session (0 syncs)."""
+        ema_t = state.get("_inertia_ema")
+        init_t = state.get("_inertia_init")
+        if isinstance(ema_t, Tensor):
+            self.domain_logit_ema_traces.copy_(
+                ema_t.detach().to(
+                    device=self.domain_logit_ema_traces.device,
+                    dtype=self.domain_logit_ema_traces.dtype,
+                )
+            )
+        if isinstance(init_t, Tensor):
+            self.domain_logit_init_traces.copy_(
+                init_t.detach().to(
+                    device=self.domain_logit_init_traces.device,
+                    dtype=self.domain_logit_init_traces.dtype,
+                )
+            )
 
     @torch.no_grad()
     def reset_grpo_loto_prior(self) -> None:
@@ -656,6 +722,8 @@ class MassiveQuantToolArsenal32(nn.Module):
         context: Tensor | None = None,
         prev_alpha: Tensor | None = None,
         update_balance_bias: bool = True,
+        update_domain_inertia: bool = True,
+        return_inertia_state: bool = False,
     ) -> dict[str, Tensor]:
         """Run 32-tool signal extraction -> 2-stage sparse routing -> precision consensus."""
         orig_dt = h.dtype
@@ -670,6 +738,8 @@ class MassiveQuantToolArsenal32(nn.Module):
                 + self.blend_gamma.to(device=dev, dtype=orig_dt).sum() * 0.0
                 + self.alpha_scale.to(device=dev, dtype=orig_dt).sum() * 0.0
             ).to(dtype=orig_dt)
+            if self.use_domain_inertia and self.domain_inertia_gate_logit is not None:
+                z0 = z0 + self.domain_inertia_gate_logit.to(device=dev, dtype=orig_dt).sum() * 0.0
             return dict(
                 h_arsenal=h * 0.0,
                 delta_alpha=torch.zeros((0, self.n_horizons), device=dev, dtype=orig_dt) + z0,
@@ -681,6 +751,8 @@ class MassiveQuantToolArsenal32(nn.Module):
                 epistemic_logvar_delta=torch.zeros(0, device=dev, dtype=orig_dt) + z0,
                 tool_epistemic_var=torch.zeros(0, device=dev, dtype=orig_dt) + z0,
                 router_z_loss=z0,
+                domain_churn_reg=z0,
+                domain_inertia_gate_mean=z0,
                 active_tools_eff=z0,
             )
 
@@ -712,11 +784,75 @@ class MassiveQuantToolArsenal32(nn.Module):
             h_n = self.h_norm(hc.to(dtype=self.h_norm.weight.dtype)).to(dtype=cd)
             dom_sig = sig_32.reshape(n, NUM_ARSENAL_DOMAINS, 4).mean(dim=-1)  # [N, 8]
 
-            # 2. Stage-1 Domain Router (8 domains) -> Stage-2 Tool Router (32 tools, sparse top_k)
+            w_denom = w_row.sum().clamp_min(1.0)
+            has_v = (w_row.sum() > 0.5).to(dtype=cd)
+
+            # 2. Stage-1 Domain Router (8 domains) + Causal Inertia -> Stage-2 Tool Router
             w_dom = self.domain_router.weight.to(device=dev, dtype=cd)
             b_dom = self.domain_router.bias.to(device=dev, dtype=cd)
-            dom_logits = F.linear(torch.cat((h_n, ctx_r, dom_sig), dim=-1), w_dom, b_dom)
-            dom_logits = dom_logits.clamp(-10.0, 10.0)
+            dom_logits_raw = F.linear(torch.cat((h_n, ctx_r, dom_sig), dim=-1), w_dom, b_dom)
+            dom_logits_raw = dom_logits_raw.clamp(-10.0, 10.0)
+
+            inertia_state_out: dict[str, Tensor] | None = None
+            if self.use_domain_inertia:
+                assert self.domain_inertia_gate_logit is not None
+                prev_dom_ema = (
+                    self.domain_logit_ema_traces.detach().clone().to(device=dev, dtype=cd)
+                )
+                dom_inited = self.domain_logit_init_traces.detach().clone().to(device=dev, dtype=cd)
+                # Conservative learnable sigmoid gate in (0, 0.85) preserves live asset sensitivity
+                g_dom = (
+                    0.85 * torch.sigmoid(self.domain_inertia_gate_logit.to(device=dev, dtype=cd))
+                ).unsqueeze(0)  # [1, 8]
+                dom_logits = ((1.0 - g_dom) * dom_logits_raw + g_dom * prev_dom_ema).clamp(
+                    -10.0, 10.0
+                )
+
+                # Mild temporal consistency regularizer (8-domain macro prob L2 churn vs < t EMA)
+                dom_macro_eff = (dom_logits * w_row).sum(dim=0, keepdim=True) / w_denom  # [1, 8]
+                p_macro_cur = F.softmax(dom_macro_eff, dim=-1)
+                p_macro_prev = F.softmax(prev_dom_ema, dim=-1)
+                churn_sq = (p_macro_cur - p_macro_prev).square().sum(dim=-1).squeeze()
+                domain_churn_reg = has_v * dom_inited.squeeze() * churn_sq
+                dom_gate_mean = g_dom.mean()
+
+                # Strictly causal post-read detached EMA update for session t+1 (0 host syncs!)
+                dom_macro_raw = (
+                    dom_logits_raw.detach() * w_row.detach()
+                ).sum(dim=0, keepdim=True) / w_denom.detach()
+                upd_dom = has_v.detach() > 0.5
+                ema_cand = torch.where(
+                    dom_inited > 0.5,
+                    self.domain_inertia_decay * prev_dom_ema
+                    + (1.0 - self.domain_inertia_decay) * dom_macro_raw,
+                    dom_macro_raw,
+                ).clamp(-10.0, 10.0)
+                next_dom_ema = torch.where(upd_dom, ema_cand, prev_dom_ema)
+                next_dom_init = torch.where(upd_dom, torch.ones_like(dom_inited), dom_inited)
+                if update_domain_inertia:
+                    with torch.no_grad():
+                        self.domain_logit_ema_traces.copy_(
+                            next_dom_ema.to(
+                                device=self.domain_logit_ema_traces.device,
+                                dtype=self.domain_logit_ema_traces.dtype,
+                            )
+                        )
+                        self.domain_logit_init_traces.copy_(
+                            next_dom_init.to(
+                                device=self.domain_logit_init_traces.device,
+                                dtype=self.domain_logit_init_traces.dtype,
+                            )
+                        )
+                if return_inertia_state:
+                    inertia_state_out = dict(
+                        _inertia_ema=next_dom_ema.detach(),
+                        _inertia_init=next_dom_init.detach(),
+                    )
+            else:
+                dom_logits = dom_logits_raw
+                domain_churn_reg = torch.zeros((), device=dev, dtype=cd)
+                dom_gate_mean = torch.zeros((), device=dev, dtype=cd)
+
             dom_probs = F.softmax(dom_logits, dim=-1)  # [N, 8]
             dom_log_prior = torch.log(dom_probs.clamp_min(1e-6)).repeat_interleave(4, dim=-1)
 
@@ -729,15 +865,15 @@ class MassiveQuantToolArsenal32(nn.Module):
                 + loto_p
             ).clamp(-10.0, 10.0)
 
-            # Router Z-loss (stabilizes logits without suppressing diversity)
+            # Router Z-loss + mild macro-domain temporal consistency regularizer
             lse = torch.logsumexp(tool_logits, dim=-1)
-            w_denom = w_row.sum().clamp_min(1.0)
-            has_v = (w_row.sum() > 0.5).to(dtype=cd)
             router_z_loss = (
                 has_v
                 * float(self.config.z_loss_weight)
                 * ((lse * lse * w_row.squeeze(-1)).sum() / w_denom)
             )
+            if self.use_domain_inertia and self.domain_churn_weight > 0.0:
+                router_z_loss = router_z_loss + self.domain_churn_weight * domain_churn_reg
 
             # DeepSeek-V3 aux-loss-free selection bias -> sparse top_k=6..8 active tools
             bal_b = self.router_balance_bias.to(device=dev, dtype=cd).unsqueeze(0)
@@ -819,7 +955,7 @@ class MassiveQuantToolArsenal32(nn.Module):
             h_ent = -(p_marg.clamp_min(self.eps) * torch.log(p_marg.clamp_min(self.eps))).sum()
             active_eff = torch.exp(h_ent) * has_v
 
-        return dict(
+        res: dict[str, Tensor] = dict(
             h_arsenal=h_arsenal.to(dtype=orig_dt),
             delta_alpha=delta_alpha.to(dtype=orig_dt),
             spec_alphas=spec_alphas.to(dtype=orig_dt),
@@ -830,8 +966,13 @@ class MassiveQuantToolArsenal32(nn.Module):
             epistemic_logvar_delta=ep_delta.to(dtype=orig_dt),
             tool_epistemic_var=ep_var.to(dtype=orig_dt),
             router_z_loss=router_z_loss.to(dtype=orig_dt),
+            domain_churn_reg=domain_churn_reg.to(dtype=orig_dt),
+            domain_inertia_gate_mean=dom_gate_mean.to(dtype=orig_dt),
             active_tools_eff=active_eff.to(dtype=orig_dt),
         )
+        if inertia_state_out is not None:
+            res.update(inertia_state_out)
+        return res
 
 
 @dataclass
@@ -859,11 +1000,16 @@ def attach_massive_tool_arsenal_32_to_f4(
     top_k: int = 8,
     tool_rank: int = 16,
     gamma_init: float = 0.15,
+    use_domain_inertia: bool = True,
+    domain_inertia_decay: float = 0.85,
+    domain_inertia_gate_init: float = 0.30,
+    domain_churn_weight: float = 0.02,
 ) -> Arsenal32AttachmentHandle:
     """Reversibly attach `MassiveQuantToolArsenal32` onto F4 (`F4_arsenal32`).
 
     Leaves base `F4_super_champ` 100% untouched unless explicitly attached. Hooks pre-readout on
-    `model.head`, propagates `batch` + `prev_alpha` cleanly, surfaces `arsenal32_router_z_loss`
+    `model.head`, propagates `batch` + `prev_alpha` cleanly, exposes/delegates `reset_memory()`,
+    commits macro-domain inertia strictly once per session, surfaces `arsenal32_router_z_loss`
     & epistemic disagreement telemetry in `out`, and updates online train-only `GRPO-LOTO` prior
     in `step_matured`.
     """
@@ -895,6 +1041,10 @@ def attach_massive_tool_arsenal_32_to_f4(
         top_k=int(top_k),
         tool_rank=int(tool_rank),
         gamma_init=float(gamma_init),
+        use_domain_inertia=bool(use_domain_inertia),
+        domain_inertia_decay=float(domain_inertia_decay),
+        domain_inertia_gate_init=float(domain_inertia_gate_init),
+        domain_churn_weight=float(domain_churn_weight),
     )
     arsenal = MassiveQuantToolArsenal32(ars_cfg).to(
         device=ref_p.device, dtype=_calc_dtype(ref_p.dtype)
@@ -904,6 +1054,7 @@ def attach_massive_tool_arsenal_32_to_f4(
     step_batch_box: list[Mapping[str, Any] | None] = []
     step_prev_box: list[Tensor | None] = []
     step_outs: list[dict[str, Tensor]] = []
+    session_depth: list[int] = [0]
 
     def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
         if not inputs or not isinstance(inputs[0], Tensor):
@@ -911,7 +1062,15 @@ def attach_massive_tool_arsenal_32_to_f4(
         h_in = inputs[0]
         b_cur = step_batch_box[-1] if step_batch_box else None
         pa_cur = step_prev_box[-1] if step_prev_box else None
-        a_res = arsenal(h_in, batch=b_cur, prev_alpha=pa_cur, update_balance_bias=True)
+        in_session = session_depth[0] > 0
+        a_res = arsenal(
+            h_in,
+            batch=b_cur,
+            prev_alpha=pa_cur,
+            update_balance_bias=True,
+            update_domain_inertia=(not in_session),
+            return_inertia_state=in_session,
+        )
         step_outs.append(a_res)
         return (a_res["h_arsenal"], *inputs[1:])
 
@@ -919,6 +1078,15 @@ def attach_massive_tool_arsenal_32_to_f4(
     orig_forward = model.forward
     orig_forward_session = getattr(model, "forward_session", None)
     orig_step_matured = getattr(model, "step_matured", None)
+    had_reset_memory = hasattr(model, "reset_memory")
+    orig_reset_memory = getattr(model, "reset_memory", None)
+
+    def _wrapped_reset_memory(self_m: nn.Module) -> None:
+        if callable(orig_reset_memory):
+            orig_reset_memory()
+        arsenal.reset_memory()
+
+    model.reset_memory = types.MethodType(_wrapped_reset_memory, model)  # type: ignore[method-assign]
 
     def _extract_batch_state(
         args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -934,9 +1102,15 @@ def attach_massive_tool_arsenal_32_to_f4(
         )
 
     def _finalize_out(out: Any, outs: list[dict[str, Tensor]]) -> Any:
+        if outs:
+            last = outs[-1]
+            if arsenal.use_domain_inertia:
+                arsenal.commit_domain_inertia(last)
         if isinstance(out, dict) and outs:
             last = outs[-1]
             out["arsenal32_router_z_loss"] = torch.stack([o["router_z_loss"] for o in outs]).mean()
+            out["arsenal32_domain_churn_reg"] = last["domain_churn_reg"]
+            out["arsenal32_domain_inertia_gate"] = last["domain_inertia_gate_mean"]
             out["arsenal32_active_tools_eff"] = last["active_tools_eff"]
             out["arsenal32_domain_weights"] = last["domain_weights"]
             out["arsenal32_tool_weights"] = last["tool_weights"]
@@ -994,33 +1168,9 @@ def attach_massive_tool_arsenal_32_to_f4(
         return out
 
     def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        b_cur, s_cur = _extract_batch_state(args, kwargs)
-        pa_cur = (
-            s_cur.get("last_arsenal32_prev_alpha")
-            if (
-                isinstance(s_cur, dict)
-                and isinstance(s_cur.get("last_arsenal32_prev_alpha"), Tensor)
-            )
-            else None
-        )
-        step_batch_box.clear()
-        step_prev_box.clear()
-        step_outs.clear()
-        step_batch_box.append(b_cur)
-        step_prev_box.append(pa_cur)
-        try:
-            out = orig_forward(*args, **kwargs)
-            return _finalize_out(out, step_outs)
-        finally:
-            step_batch_box.clear()
-            step_prev_box.clear()
-            step_outs.clear()
-
-    model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
-
-    if callable(orig_forward_session):
-
-        def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        is_outer = session_depth[0] == 0
+        session_depth[0] += 1
+        if is_outer:
             b_cur, s_cur = _extract_batch_state(args, kwargs)
             pa_cur = (
                 s_cur.get("last_arsenal32_prev_alpha")
@@ -1035,13 +1185,47 @@ def attach_massive_tool_arsenal_32_to_f4(
             step_outs.clear()
             step_batch_box.append(b_cur)
             step_prev_box.append(pa_cur)
-            try:
-                out = orig_forward_session(*args, **kwargs)
-                return _finalize_out(out, step_outs)
-            finally:
+        try:
+            out = orig_forward(*args, **kwargs)
+            return _finalize_out(out, step_outs) if is_outer else out
+        finally:
+            session_depth[0] -= 1
+            if is_outer:
                 step_batch_box.clear()
                 step_prev_box.clear()
                 step_outs.clear()
+
+    model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
+
+    if callable(orig_forward_session):
+
+        def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+            is_outer = session_depth[0] == 0
+            session_depth[0] += 1
+            if is_outer:
+                b_cur, s_cur = _extract_batch_state(args, kwargs)
+                pa_cur = (
+                    s_cur.get("last_arsenal32_prev_alpha")
+                    if (
+                        isinstance(s_cur, dict)
+                        and isinstance(s_cur.get("last_arsenal32_prev_alpha"), Tensor)
+                    )
+                    else None
+                )
+                step_batch_box.clear()
+                step_prev_box.clear()
+                step_outs.clear()
+                step_batch_box.append(b_cur)
+                step_prev_box.append(pa_cur)
+            try:
+                out = orig_forward_session(*args, **kwargs)
+                return _finalize_out(out, step_outs) if is_outer else out
+            finally:
+                session_depth[0] -= 1
+                if is_outer:
+                    step_batch_box.clear()
+                    step_prev_box.clear()
+                    step_outs.clear()
 
         model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
 
@@ -1072,6 +1256,10 @@ def attach_massive_tool_arsenal_32_to_f4(
             model.forward_session = orig_forward_session  # type: ignore[method-assign]
         if callable(orig_step_matured):
             model.step_matured = orig_step_matured  # type: ignore[method-assign]
+        if had_reset_memory and callable(orig_reset_memory):
+            model.reset_memory = orig_reset_memory  # type: ignore[method-assign]
+        elif hasattr(model, "reset_memory"):
+            delattr(model, "reset_memory")
         if hasattr(model, "massive_tool_arsenal_32"):
             delattr(model, "massive_tool_arsenal_32")
         reg["f4_arsenal32"] = False

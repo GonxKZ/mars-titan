@@ -19,6 +19,11 @@ from mars_titan.data.dataset_enrichment_v2_full import (
     PRE_2024_DATE_LIMIT,
     PRE_2024_EPOCH_DAY_LIMIT,
 )
+from mars_titan.data.noise_purity_features_sota import (
+    NOISE_PURITY_DIM,
+    NOISE_PURITY_NAMES,
+    NOISE_PURITY_SCHEMA_VERSION,
+)
 
 _CLI_PATH = Path(__file__).resolve().parents[2] / "scripts" / "enrich_full_dataset_d3.py"
 
@@ -477,3 +482,99 @@ def test_cli_emits_standalone_prefit_json_and_dry_run_exits_zero(
     )
     assert rc_dry == 0
     assert not dry_dir.exists()
+
+
+def test_cli_noise_purity_default_on_manifest_sha256_and_toggle_off(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli = _load_cli_module()
+    parser = cli.build_arg_parser()
+    ns_default = parser.parse_args(["--market", "US"])
+    assert ns_default.enable_noise_purity is True
+    ns_off = parser.parse_args(["--market", "US", "--no-enable-noise-purity"])
+    assert ns_off.enable_noise_purity is False
+
+    # 1. Default (--enable-noise-purity=True) emits noise_purity_features.npy + locked manifest
+    out_on_a = tmp_path / "np_on_a"
+    out_on_b = tmp_path / "np_on_b"
+    for out_dir in (out_on_a, out_on_b):
+        rc = cli.main(
+            [
+                "--market",
+                "CN",
+                "--smoke-synthetic",
+                "--device",
+                "cpu",
+                "--output-dir",
+                str(out_dir),
+                "--synthetic-sessions",
+                "180",
+                "--synthetic-assets",
+                "18",
+                "--seed",
+                "77",
+                "--export-npz",
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["noise_purity_enabled"] is True
+        assert payload["noise_purity_schema_version"] == NOISE_PURITY_SCHEMA_VERSION
+        assert payload["noise_purity_n_features"] == NOISE_PURITY_DIM
+        assert payload["total_features"] == ENRICHED_V2_FULL_DIM + NOISE_PURITY_DIM
+        assert payload["noise_purity_all_finite"] is True
+        assert payload["noise_purity_bit_exact_causal"] is True
+        assert payload["noise_purity_d3_max_abs_corr"] < 0.85
+        assert len(payload["dataset_sha256"]) == 64
+
+    m_a = json.loads((out_on_a / "manifest.json").read_text(encoding="utf-8"))
+    m_b = json.loads((out_on_b / "manifest.json").read_text(encoding="utf-8"))
+    assert m_a["dataset_sha256"] == m_b["dataset_sha256"]
+    assert m_a["noise_purity_schema_version"] == NOISE_PURITY_SCHEMA_VERSION
+    assert m_a["noise_purity_feature_names"] == list(NOISE_PURITY_NAMES)
+    assert m_a["noise_purity_memmap_file"] == "noise_purity_features.npy"
+    assert m_a["noise_purity_causality_max_abs_diff"] == 0.0
+    assert m_a["noise_purity_online_vs_batch_max_diff"] == 0.0
+    assert m_a["max_epoch_day"] < PRE_2024_EPOCH_DAY_LIMIT
+    assert (out_on_a / "noise_purity_features.npy").is_file()
+    assert (out_on_a / "noise_purity_features_CN_fp32.npz").is_file()
+    assert (out_on_a / "noise_purity_prefit_validation_gate_CN.json").is_file()
+    assert (out_on_a / "universe_index_CN.npz").is_file()
+
+    np_mm = np.load(out_on_a / "noise_purity_features.npy", mmap_mode="r")
+    assert np_mm.shape == (180, 18, NOISE_PURITY_DIM)
+    assert np_mm.dtype == np.float32
+    assert np.isfinite(np_mm).all()
+
+    # 2. --no-enable-noise-purity cleanly skips noise_purity_features.npy & records disabled state
+    out_off = tmp_path / "np_off"
+    rc_off = cli.main(
+        [
+            "--market",
+            "CN",
+            "--smoke-synthetic",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_off),
+            "--synthetic-sessions",
+            "180",
+            "--synthetic-assets",
+            "18",
+            "--seed",
+            "77",
+            "--no-enable-noise-purity",
+        ]
+    )
+    assert rc_off == 0
+    payload_off = json.loads(capsys.readouterr().out)
+    assert payload_off["noise_purity_enabled"] is False
+    assert payload_off["noise_purity_schema_version"] is None
+    assert payload_off["noise_purity_n_features"] == 0
+    assert payload_off["total_features"] == ENRICHED_V2_FULL_DIM
+    assert payload_off["dataset_sha256"] != m_a["dataset_sha256"]
+    assert not (out_off / "noise_purity_features.npy").exists()
+    m_off = json.loads((out_off / "manifest.json").read_text(encoding="utf-8"))
+    assert m_off["noise_purity_enabled"] is False
+    assert m_off["noise_purity_schema_version"] is None
+    assert m_off["dataset_sha256"] == payload_off["dataset_sha256"]
