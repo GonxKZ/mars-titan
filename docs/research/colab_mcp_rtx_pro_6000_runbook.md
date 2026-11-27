@@ -104,26 +104,41 @@ python3 scripts/harvest_and_fuse_multimodal_data.py \
 ```
 Then pass `--external-multimodal-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/external_multimodal_data` (or set `EXTERNAL_MULTIMODAL_DIR` in Cell 1; auto-disabled and stripped from `baselines_off` under `--innovations-off`).
 
-### Wave-8A Master v8 Ultra-Complete 5-Modality Dataset (`--master-v8-dir` / `AUTO_BUILD_MASTER_V8`)
-Closes all residual 5-modality missing-data gaps across US (`2000-2023`, `6,037 × 4,213`) and CN (`2006-2023`, `4,372 × 810`) in strict IEEE `FP32` (**80 orthogonal channels**: Multi-Scale Candlestick Charts `[T, N, 16]` + Honest Dual-Track PIT Fundamentals `[T, N, 12]` with SEC EDGAR `filed + 1d` recovery + News/Overnight-Shock/EPU-GPR/Scheduled-FOMC `[T, N, 8]` + Expanded Macro/OECD/BIS/CBOE/KF49 `[T, 44]` + honest binary `modality_observed_masks_v8.npy` `[T, N, 5]` + `fundamental_staleness_days_v8.npy`; `0.0` causality, `0.0` online==batch, `|r| < 0.85`, `< 2024-01-01` sealed).
+### Wave-8A Master v8 & Wave-9D Master v9 Complete Equitable + Daily Dataset (`--master-v8-dir` / `AUTO_BUILD_MASTER_V8`)
+- **Wave-8A Master v8.0 (Frozen Baseline):** Closes 5-modality gaps across US (`2000-2023`, `6,037 × 4,213`) and CN (`2006-2023`, `4,372 × 810`) in strict IEEE `FP32` (**80 orthogonal channels**: Charts `[T, N, 16]` + Dual-Track PIT Fundamentals `[T, N, 12]` + News/Shock/EPU-GPR/FOMC `[T, N, 8]` + Macro `[T, 44]` + honest binary `modality_observed_masks_v8.npy` + `fundamental_staleness_days_v8.npy`; `0.0` causality, `0.0` online==batch, `|r| < 0.85`, `< 2024-01-01` sealed).
+- **Wave-9D Master v9 Complete Equitable + Daily (`schema_version="master_multimodal_v9_sota_v1"`):** Full from-scratch recomputation of ALL 5 modalities (US SEC XBRL + Pre-XBRL 10-K `2000–2009` + FNSPID/Bloomberg/Calls/8-K/MD&A + Pre-2000 Shiller/FRED macro warmup; CN Eastmoney PIT `803/810` tickers `2006–2023` + CSRC/CNINFO/Dividends/Shareholders + Eastmoney CGB/SHIBOR + Pre-2006 warmup) + split-invariant daily dynamic PIT valuation + globally deduplicated (`0` duplicate names/hashes, `max|r| < 0.85`, `100%` train-only ADF) additive `daily_v9_regime_features.npy` & `daily_v9_asset_features.npy` (FINRA RegSHO, KF ST/LT-Rev, CGB/SHIBOR, Northbound, BlockTrade, DragonTiger, RZRQ, daily microstructure). Passing a Master v9 directory to `--master-v8-dir` automatically loads ALL core 80d + `daily_v9` tensors seamlessly while keeping frozen v8.0 100% backward-compatible!
 
-Build strictly per-node with **ZERO write collision** (or toggle `AUTO_BUILD_MASTER_V8 = True` in Cell 1 of either Colab notebook):
+Build strictly per-node with **ZERO write collision** (or toggle `AUTO_BUILD_MASTER_V8 = True` and `MASTER_DATASET_VERSION = "v9"` or `"v8"` in Cell 1 of either Colab notebook):
 ```bash
-# Node A (US exclusively -> <DRIVE_ROOT>/node_a_us/master_v8)
+# Wave-8A Master v8.0 — Node A (US) & Node B (CN)
 python3 scripts/build_master_multimodal_dataset_v8.py \
   --markets US \
   --output-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_a_us/master_v8 \
   --cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_a_us/master_v8_cache \
   --strict-fail-on-2024
 
-# Node B (CN exclusively -> <DRIVE_ROOT>/node_b_cn/master_v8, zero collision with Node A!)
 python3 scripts/build_master_multimodal_dataset_v8.py \
   --markets CN --skip-sec-edgar \
   --output-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_b_cn/master_v8 \
   --cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_b_cn/master_v8_cache \
   --strict-fail-on-2024
+
+# Wave-9D Master v9 Complete Equitable + Daily (NEVER overwrites frozen v8.0!)
+python3 scripts/build_master_multimodal_dataset_v9.py \
+  --markets US \
+  --output-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_a_us/master_v9 \
+  --cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_a_us/master_v8_cache \
+  --v9-pit-cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/equitable_pit_cache_v9 \
+  --strict-fail-on-2024
+
+python3 scripts/build_master_multimodal_dataset_v9.py \
+  --markets CN \
+  --output-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_b_cn/master_v9 \
+  --cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/node_b_cn/master_v8_cache \
+  --v9-pit-cache-dir /content/drive/MyDrive/MARS_TITAN_RTX_PRO_6000/equitable_pit_cache_v9 \
+  --strict-fail-on-2024
 ```
-Pass `--master-v8-dir <PATH>` (or set `MASTER_V8_DIR` in Cell 1). Both the orchestrator (`verify_master_v8_dir`) and autosizer (`_load_and_verify_master_v8_meta`) **fail closed** on missing manifests, cross-market FM-8 mismatches, `max_epoch_day >= 19723`, or `gates_passed != True`, and cleanly strip `MARS_TITAN_MASTER_V8_DIR` & `--master-v8-dir` under `baselines_off` / `--innovations-off`.
+Pass `--master-v8-dir <PATH>` (pointing to either `master_v8` or `master_v9`, or set `MASTER_V8_DIR` in Cell 1; for CLI auto-build of v9, pass `--auto-build-master-v8 --master-dataset-version v9 --v9-pit-cache-dir <CACHE>`). Both the orchestrator (`verify_master_v8_dir`) and autosizer (`_load_and_verify_master_v8_meta`) **fail closed** on missing manifests or declared `daily_v9` tensors, cross-market FM-8 mismatches, `max_epoch_day >= 19723`, or `gates_passed != True`, and cleanly strip `MARS_TITAN_MASTER_V8_DIR` & `--master-v8-dir` under `baselines_off` / `--innovations-off`.
 
 ---
 

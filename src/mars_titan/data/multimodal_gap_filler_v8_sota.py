@@ -148,6 +148,11 @@ __all__ = [
 ]
 
 MASTER_V8_SCHEMA_VERSION: str = "master_multimodal_v8_sota_v1"
+MASTER_V9_SCHEMA_VERSION: str = "master_multimodal_v9_sota_v1"
+ALLOWED_MASTER_SCHEMA_VERSIONS: tuple[str, ...] = (
+    MASTER_V8_SCHEMA_VERSION,
+    MASTER_V9_SCHEMA_VERSION,
+)
 V8_FEATURE_LIMIT: float = 8.0
 _EPOCH_ORIGIN = datetime.date(1970, 1, 1)
 _DEFAULT_SEC_USER_AGENT = "MARS-TITAN-AcademicResearch/1.0 (research@mars-titan.edu)"
@@ -3474,8 +3479,11 @@ def load_master_multimodal_v8_bundle(
 ) -> dict[str, Any]:
     """Fail-closed read-only loader for downstream trainers (`--master-v8-dir`).
 
-    Enforces FM-8 single-market isolation, strict `< 2024-01-01` temporal seal
-    (`max_epoch_day < 19723`), and `gates_passed == True` before returning FP32 memmaps.
+    Supports BOTH frozen Wave-8A Master v8.0 (`master_multimodal_v8_sota_v1`) AND upgraded
+    Wave-9D Master v9 (`master_multimodal_v9_sota_v1`, with optional `daily_v9_regime` &
+    `daily_v9_asset` FP32 memmaps). Enforces FM-8 single-market isolation, strict
+    `< 2024-01-01` temporal seal (`max_epoch_day < 19723`), schema validation, and
+    `gates_passed == True` before returning FP32 memmaps.
     """
     mkt = validate_market_fm8(market)
     base = Path(master_v8_dir)
@@ -3491,32 +3499,242 @@ def load_master_multimodal_v8_bundle(
         raise FileNotFoundError(f"Master v8 manifest not found: {man_path}")
 
     manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, Mapping):
+        raise ValueError(f"Malformed master manifest: {man_path}")
     if str(manifest.get("market", "")).upper() != mkt:
         raise ValueError(
             f"FM-8 market mismatch in {man_path}: {manifest.get('market')!r} != {mkt!r}"
         )
-    if int(manifest.get("max_epoch_day", PRE_2024_EPOCH_DAY_LIMIT)) >= PRE_2024_EPOCH_DAY_LIMIT:
-        raise SealedHoldoutViolationError(
-            f"Sealed holdout violation in {man_path}: max_epoch_day={manifest.get('max_epoch_day')}"
+    raw_sv = str(manifest.get("schema_version") or MASTER_V8_SCHEMA_VERSION).strip()
+    if raw_sv not in ALLOWED_MASTER_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported master multimodal schema_version in {man_path}: "
+            f"{raw_sv!r} (expected one of {ALLOWED_MASTER_SCHEMA_VERSIONS})"
         )
-    if not bool(manifest.get("gates_passed", False)):
+    raw_max = manifest.get("max_epoch_day")
+    if raw_max is None or isinstance(raw_max, bool):
+        raise SealedHoldoutViolationError(
+            f"Sealed holdout violation in {man_path}: max_epoch_day={raw_max!r}"
+        )
+    try:
+        max_epoch_val = int(raw_max)
+    except (TypeError, ValueError) as exc:
+        raise SealedHoldoutViolationError(
+            f"Sealed holdout violation in {man_path}: max_epoch_day={raw_max!r}"
+        ) from exc
+    if max_epoch_val >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise SealedHoldoutViolationError(
+            f"Sealed holdout violation in {man_path}: max_epoch_day={raw_max!r}"
+        )
+    raw_max_date = manifest.get("max_date")
+    if raw_max_date is not None:
+        if not isinstance(raw_max_date, str):
+            raise SealedHoldoutViolationError(
+                f"Sealed holdout violation in {man_path}: max_date={raw_max_date!r}"
+            )
+        max_date_s = raw_max_date.strip()
+        try:
+            max_date_ep = _iso_to_epoch_day(max_date_s[:10])
+        except ValueError as exc:
+            raise SealedHoldoutViolationError(
+                f"Sealed holdout violation in {man_path}: max_date={raw_max_date!r}"
+            ) from exc
+        if max_date_s[:10] >= PRE_2024_DATE_LIMIT or max_date_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+            raise SealedHoldoutViolationError(
+                f"Sealed holdout violation in {man_path}: max_date={raw_max_date!r}"
+            )
+    if manifest.get("gates_passed") is not True:
         raise RuntimeError(f"Master v8 bundle failed prefit gates: {man_path}")
+    if raw_sv == MASTER_V9_SCHEMA_VERSION:
+        raw_dup = manifest.get("duplicate_column_name_count")
+        if (
+            raw_dup is None
+            or isinstance(raw_dup, bool)
+            or not isinstance(raw_dup, int)
+            or raw_dup != 0
+        ):
+            raise ValueError(
+                f"Master v9 manifest failed anti-duplication invariant in {man_path}: "
+                f"duplicate_column_name_count={raw_dup!r}"
+            )
 
-    files = manifest["files"]
-    idx_npz = np.load(base / files["universe_index"], allow_pickle=False)
+    files = manifest.get("files")
+    if not isinstance(files, Mapping):
+        raise ValueError(f"Master v8/v9 manifest missing 'files' mapping: {man_path}")
+    charts_mm = np.load(base / files["charts_v8"], mmap_mode="r")
+    if (
+        charts_mm.ndim != 3
+        or int(charts_mm.shape[0]) <= 0
+        or int(charts_mm.shape[1]) <= 0
+        or int(charts_mm.shape[2]) != CHART_V8_DIM
+    ):
+        raise ValueError(
+            f"Master v8/v9 charts_v8 shape mismatch: {charts_mm.shape} "
+            f"(expected (T>0, N>0, {CHART_V8_DIM}))"
+        )
+    if charts_mm.dtype != np.float32:
+        raise ValueError(f"Master v8/v9 charts_v8 dtype must be float32, got {charts_mm.dtype}")
+    t_len, n_a = int(charts_mm.shape[0]), int(charts_mm.shape[1])
+
+    fund_mm = np.load(base / files["fundamentals_v8"], mmap_mode="r")
+    news_mm = np.load(base / files["news_v8"], mmap_mode="r")
+    macro_mm = np.load(base / files["macro_v8_regime"], mmap_mode="r")
+    obs_mm = np.load(base / files["modality_observed_masks"], mmap_mode="r")
+    stale_mm = np.load(base / files["fundamental_staleness_days"], mmap_mode="r")
+
+    core_specs: tuple[tuple[str, np.ndarray, tuple[int, ...], Any], ...] = (
+        ("fundamentals_v8", fund_mm, (t_len, n_a, FUNDAMENTAL_V8_DIM), np.float32),
+        ("news_v8", news_mm, (t_len, n_a, NEWS_V8_DIM), np.float32),
+        ("macro_v8_regime", macro_mm, (t_len, MACRO_V8_REGIME_DIM), np.float32),
+        ("modality_observed_masks", obs_mm, (t_len, n_a, 5), np.uint8),
+        ("fundamental_staleness_days", stale_mm, (t_len, n_a), np.float32),
+    )
+    for arr_name, arr_mm, exp_shape, exp_dtype in core_specs:
+        if tuple(int(d) for d in arr_mm.shape) != exp_shape:
+            raise ValueError(
+                f"Master v8/v9 {arr_name} shape mismatch: {arr_mm.shape} != {exp_shape}"
+            )
+        if arr_mm.dtype != exp_dtype:
+            raise ValueError(
+                f"Master v8/v9 {arr_name} dtype must be {np.dtype(exp_dtype)}, got {arr_mm.dtype}"
+            )
+
+    idx_path = base / files["universe_index"]
+    with np.load(idx_path, allow_pickle=False) as idx_npz:
+        if "session_epochs" not in idx_npz:
+            raise ValueError(f"Master v8/v9 universe_index missing session_epochs: {idx_path}")
+        raw_ep = np.asarray(idx_npz["session_epochs"])
+        if raw_ep.ndim != 1 or len(raw_ep) != t_len or t_len <= 0:
+            raise ValueError(
+                f"Master v8/v9 session_epochs length mismatch in {idx_path}: "
+                f"shape={raw_ep.shape} vs T={t_len}"
+            )
+        if raw_ep.dtype == np.bool_ or not np.issubdtype(raw_ep.dtype, np.integer):
+            raise ValueError(
+                f"Master v8/v9 session_epochs must have integer dtype in {idx_path}, "
+                f"got {raw_ep.dtype}"
+            )
+        max_idx_ep = int(np.max(raw_ep))
+        if max_idx_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+            raise SealedHoldoutViolationError(
+                f"Sealed holdout violation in {idx_path}: "
+                f"max(session_epochs)={max_idx_ep} >= {PRE_2024_EPOCH_DAY_LIMIT}"
+            )
+        session_epochs_arr = raw_ep.astype(np.int32, copy=False)
+        session_dates_list = [str(x) for x in idx_npz["session_dates"].tolist()]
+        if len(session_dates_list) != t_len:
+            raise ValueError(
+                f"Master v8/v9 session_dates length mismatch in {idx_path}: "
+                f"{len(session_dates_list)} != {t_len}"
+            )
+        for sd in session_dates_list:
+            sd_s = sd.strip()
+            if len(sd_s) >= 4 and sd_s[:4].isdigit() and int(sd_s[:4]) >= 2024:
+                raise SealedHoldoutViolationError(
+                    f"Sealed holdout violation in {idx_path}: session_date={sd!r}"
+                )
+        tickers_list = [str(x) for x in idx_npz["tickers"].tolist()]
+        if len(tickers_list) != n_a:
+            raise ValueError(
+                f"Master v8/v9 tickers length mismatch in {idx_path}: "
+                f"{len(tickers_list)} != {n_a}"
+            )
+
+    # Optional Wave-9D additive deduplicated daily tensors (strictly fail-closed if declared!)
+    daily_v9_reg_mm: np.ndarray | None = None
+    daily_v9_ass_mm: np.ndarray | None = None
+    daily_v9_reg_names: tuple[str, ...] = tuple(manifest.get("daily_v9_regime_feature_names") or ())
+    daily_v9_ass_names: tuple[str, ...] = tuple(manifest.get("daily_v9_asset_feature_names") or ())
+
+    d9_reg_rel = files.get("daily_v9_regime")
+    if isinstance(d9_reg_rel, str):
+        d9_reg_rel = d9_reg_rel.strip()
+    raw_d9_reg_n = manifest.get("daily_v9_regime_n_features")
+    if (
+        daily_v9_reg_names
+        or (
+            raw_d9_reg_n is not None
+            and not isinstance(raw_d9_reg_n, bool)
+            and int(raw_d9_reg_n) > 0
+        )
+    ) and not d9_reg_rel:
+        raise ValueError(
+            f"Master v9 manifest declares daily_v9_regime features "
+            f"(names={len(daily_v9_reg_names)}, n={raw_d9_reg_n!r}) "
+            f"but omits files['daily_v9_regime'] in {man_path}"
+        )
+    if d9_reg_rel:
+        d9_reg_p = base / str(d9_reg_rel)
+        if not d9_reg_p.is_file():
+            raise FileNotFoundError(f"Master v9 daily regime tensor missing: {d9_reg_p}")
+        daily_v9_reg_mm = np.load(d9_reg_p, mmap_mode="r")
+        if daily_v9_reg_mm.ndim != 2 or int(daily_v9_reg_mm.shape[0]) != t_len:
+            raise ValueError(
+                f"Master v9 daily_v9_regime shape mismatch: {daily_v9_reg_mm.shape} vs T={t_len}"
+            )
+        if daily_v9_reg_mm.dtype != np.float32:
+            raise ValueError(
+                f"Master v9 daily_v9_regime dtype must be float32, got {daily_v9_reg_mm.dtype}"
+            )
+        if daily_v9_reg_names and len(daily_v9_reg_names) != int(daily_v9_reg_mm.shape[1]):
+            raise ValueError(
+                f"Master v9 daily_v9_regime feature name count {len(daily_v9_reg_names)} != "
+                f"dim {daily_v9_reg_mm.shape[1]}"
+            )
+
+    d9_ass_rel = files.get("daily_v9_asset")
+    if isinstance(d9_ass_rel, str):
+        d9_ass_rel = d9_ass_rel.strip()
+    raw_d9_ass_n = manifest.get("daily_v9_asset_n_features")
+    if (
+        daily_v9_ass_names
+        or (
+            raw_d9_ass_n is not None
+            and not isinstance(raw_d9_ass_n, bool)
+            and int(raw_d9_ass_n) > 0
+        )
+    ) and not d9_ass_rel:
+        raise ValueError(
+            f"Master v9 manifest declares daily_v9_asset features "
+            f"(names={len(daily_v9_ass_names)}, n={raw_d9_ass_n!r}) "
+            f"but omits files['daily_v9_asset'] in {man_path}"
+        )
+    if d9_ass_rel:
+        d9_ass_p = base / str(d9_ass_rel)
+        if not d9_ass_p.is_file():
+            raise FileNotFoundError(f"Master v9 daily asset tensor missing: {d9_ass_p}")
+        daily_v9_ass_mm = np.load(d9_ass_p, mmap_mode="r")
+        if daily_v9_ass_mm.ndim != 3 or tuple(daily_v9_ass_mm.shape[:2]) != (t_len, n_a):
+            raise ValueError(
+                f"Master v9 daily_v9_asset shape mismatch: "
+                f"{daily_v9_ass_mm.shape} vs {(t_len, n_a)}"
+            )
+        if daily_v9_ass_mm.dtype != np.float32:
+            raise ValueError(
+                f"Master v9 daily_v9_asset dtype must be float32, got {daily_v9_ass_mm.dtype}"
+            )
+        if daily_v9_ass_names and len(daily_v9_ass_names) != int(daily_v9_ass_mm.shape[2]):
+            raise ValueError(
+                f"Master v9 daily_v9_asset feature name count {len(daily_v9_ass_names)} != "
+                f"dim {daily_v9_ass_mm.shape[2]}"
+            )
+
     return {
+        "schema_version": raw_sv,
         "manifest": manifest,
-        "charts_v8": np.load(base / files["charts_v8"], mmap_mode="r"),
-        "fundamentals_v8": np.load(base / files["fundamentals_v8"], mmap_mode="r"),
-        "news_v8": np.load(base / files["news_v8"], mmap_mode="r"),
-        "macro_v8_regime": np.load(base / files["macro_v8_regime"], mmap_mode="r"),
-        "modality_observed_masks": np.load(base / files["modality_observed_masks"], mmap_mode="r"),
-        "fundamental_staleness_days": np.load(
-            base / files["fundamental_staleness_days"], mmap_mode="r"
-        ),
-        "session_dates": [str(x) for x in idx_npz["session_dates"].tolist()],
-        "session_epochs": np.asarray(idx_npz["session_epochs"], dtype=np.int32),
-        "tickers": [str(x) for x in idx_npz["tickers"].tolist()],
+        "charts_v8": charts_mm,
+        "fundamentals_v8": fund_mm,
+        "news_v8": news_mm,
+        "macro_v8_regime": macro_mm,
+        "modality_observed_masks": obs_mm,
+        "fundamental_staleness_days": stale_mm,
+        "daily_v9_regime": daily_v9_reg_mm,
+        "daily_v9_asset": daily_v9_ass_mm,
+        "daily_v9_regime_feature_names": daily_v9_reg_names,
+        "daily_v9_asset_feature_names": daily_v9_ass_names,
+        "session_dates": session_dates_list,
+        "session_epochs": session_epochs_arr,
+        "tickers": tickers_list,
         "dataset_sha256": str(manifest["dataset_sha256"]),
         "chart_feature_names": tuple(manifest["chart_feature_names"]),
         "fundamental_feature_names": tuple(manifest["fundamental_feature_names"]),

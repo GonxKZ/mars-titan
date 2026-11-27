@@ -70,9 +70,28 @@ DEFAULT_WORK_ROOT = "/content/work"
 DEFAULT_MAX_EPOCHS_SAFETY = 500
 DEFAULT_GROSS_FLOOR = 0.65
 DEFAULT_TARGET_VRAM_UTIL = 0.85
+DEFAULT_PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True,garbage_collection_threshold:0.6"
 SM120_TOTAL_VRAM_GB = 96.0
 SM120_MIN_HEADROOM_GB = 12.0
 SM120_MAX_PACKED_VRAM_GB = SM120_TOTAL_VRAM_GB - SM120_MIN_HEADROOM_GB  # 84.0 GB safety floor
+SM121_TOTAL_UNIFIED_RAM_GB = 121.0
+SM121_MAX_PACKED_VRAM_GB = 54.0  # <= 45% of 121 GiB DGX GB10 unified RAM (never evicts OS to swap)
+SM121_MIN_HEADROOM_GB = SM121_TOTAL_UNIFIED_RAM_GB - SM121_MAX_PACKED_VRAM_GB  # 67.0 GB OS reserve
+ZERO_COPY_STREAMING_VRAM_GB = 0.02  # 8.33 MiB US / 1.66 MiB CN double-buffered
+FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
+    "v8": {"US": 16.0, "CN": 3.8},
+    "v9": {"US": 19.5, "CN": 4.5},
+}
+FULL_HISTORY_PRELOAD_GB: dict[str, float] = dict(FULL_HISTORY_PRELOAD_GB_BY_VERSION["v9"])
+PHYS_DIM_BY_VERSION: dict[str, dict[str, int]] = {
+    "v8": {"US": 169, "CN": 169},
+    "v9": {"US": 215, "CN": 224},
+}
+ZERO_COPY_DOUBLE_BUF_MIB_BY_VERSION: dict[str, dict[str, float]] = {
+    "v8": {"US": 6.88, "CN": 1.32},
+    "v9": {"US": 8.33, "CN": 1.66},
+}
+LAZY_MEMMAP_HOST_RAM_BASE_GB = 1.8
 # Real measured Wave-7I SelectiveCkpt activation reduction (-45.3% => 0.547x activations;
 # weights + grads + AdamW states stay 1.0x undiscounted!).
 SELECTIVE_CKPT_ACT_FACTOR = 0.547
@@ -332,6 +351,7 @@ class NodeIsolationLayout:
     local_optuna_journal: Path
     remote_subpath: str
     drive_master_v8_dir: Path
+    drive_master_v9_dir: Path
     drive_master_v8_cache_dir: Path
 
     def writable_paths(self) -> tuple[Path, ...]:
@@ -344,6 +364,7 @@ class NodeIsolationLayout:
             self.drive_export_manifest,
             self.drive_node_export_manifest,
             self.drive_master_v8_dir,
+            self.drive_master_v9_dir,
             self.drive_master_v8_cache_dir,
             self.local_node_root,
             self.local_run_dir,
@@ -449,6 +470,7 @@ def resolve_node_isolation_layout(
         local_optuna_journal=local_optuna_journal,
         remote_subpath=remote_subpath,
         drive_master_v8_dir=drive_node_root / "master_v8",
+        drive_master_v9_dir=drive_node_root / "master_v9",
         drive_master_v8_cache_dir=drive_node_root / "master_v8_cache",
     )
 
@@ -506,23 +528,13 @@ def load_hardware_config(hardware: str, config_path: Path | None = None) -> dict
     if not isinstance(cfg, dict):
         raise ValueError(f"Hardware config must be a JSON object: {cfg_p}")
 
-    # Enforce strict FP32 and sm_121 allocator safety invariants at config load time
+    # Enforce strict FP32 and pre-2024 seal invariants at config load time
     prec = cfg.get("precision", {})
     if prec.get("mode") != "fp32_strict" or prec.get("allow_tf32") is not False:
         raise ValueError(f"Hardware config {cfg_p} violates strict FP32 default!")
     if prec.get("autocast") is not False:
         raise ValueError(f"Hardware config {cfg_p} must disable autocast!")
 
-    alloc = cfg.get("allocator", {})
-    alloc_conf = str(alloc.get("pytorch_cuda_alloc_conf", ""))
-    target = str(cfg.get("target", ""))
-    if target == "sm_121" and (
-        "expandable_segments" in alloc_conf or not alloc.get("expandable_segments_forbidden", False)
-    ):
-        raise ValueError(
-            f"Hardware config {cfg_p} violates GB10 sm_121 invariant: "
-            "expandable_segments is FORBIDDEN on unified memory!"
-        )
     uni = cfg.get("universe_and_seals", {})
     if int(uni.get("pre_2024_epoch_day_limit", 0)) != PRE_2024_EPOCH_DAY_LIMIT:
         raise ValueError(f"Hardware config {cfg_p} must enforce epoch_day < 19723!")
@@ -542,8 +554,9 @@ def build_strict_fp32_env(
     optuna_journal_path: Path | None = None,
     node_id: str = "single",
 ) -> dict[str, str]:
-    """Build and verify a strict-FP32, hardware-safe subprocess environment."""
-    env = dict(os.environ if base_env is None else base_env)
+    """Build and verify a strict-FP32, zero-fragmentation VMM subprocess environment."""
+    src_env = os.environ if base_env is None else base_env
+    env = dict(src_env)
     defaults = hw_cfg.get("env_defaults", {})
     for k, v in defaults.items():
         env[str(k)] = str(v)
@@ -559,12 +572,13 @@ def build_strict_fp32_env(
     env["CUDA_MODULE_LOADING"] = "LAZY"
     env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
-    target = str(hw_cfg.get("target", "sm_120"))
-    alloc_conf = str(hw_cfg.get("allocator", {}).get("pytorch_cuda_alloc_conf", ""))
-    if target == "sm_121" and "expandable_segments" in alloc_conf:
-        raise RuntimeError("FATAL: expandable_segments is forbidden on sm_121 (DGX GB10)!")
-    if alloc_conf:
-        env["PYTORCH_CUDA_ALLOC_CONF"] = alloc_conf
+    # Wave-9G: Zero-fragmentation CUDA VMM allocator default across BOTH sm_120 and sm_121
+    # (native expandable_segments + gc_threshold=0.6 eliminates 106 GiB variable-N_t cache bloat!).
+    caller_alloc = str(src_env.get("PYTORCH_CUDA_ALLOC_CONF", "")).strip()
+    if caller_alloc and "expandable_segments:true" in caller_alloc.lower():
+        env["PYTORCH_CUDA_ALLOC_CONF"] = caller_alloc
+    else:
+        env["PYTORCH_CUDA_ALLOC_CONF"] = DEFAULT_PYTORCH_CUDA_ALLOC_CONF
 
     src_str = str(REPO_ROOT / "src")
     cur_pp = env.get("PYTHONPATH", "")
@@ -584,7 +598,7 @@ def build_strict_fp32_env(
 
 
 def verify_strict_fp32_env(env: Mapping[str, str], *, target: str) -> None:
-    """Assert strict FP32 and allocator invariants on an execution environment."""
+    """Assert strict FP32 and Wave-9G zero-fragmentation allocator invariants on an env."""
     required = {
         "NVIDIA_TF32_OVERRIDE": "0",
         "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "0",
@@ -597,8 +611,12 @@ def verify_strict_fp32_env(env: Mapping[str, str], *, target: str) -> None:
         got = env.get(k)
         if got != expected:
             raise RuntimeError(f"Strict-FP32 env violation: {k}={got!r} != {expected!r}")
-    if target == "sm_121" and "expandable_segments" in env.get("PYTORCH_CUDA_ALLOC_CONF", ""):
-        raise RuntimeError("sm_121 allocator violation: expandable_segments detected!")
+    alloc_val = str(env.get("PYTORCH_CUDA_ALLOC_CONF", "")).lower()
+    if target in ("sm_120", "sm_121") and "expandable_segments:true" not in alloc_val:
+        raise RuntimeError(
+            f"{target} allocator violation: expandable_segments:True is required in "
+            f"PYTORCH_CUDA_ALLOC_CONF to prevent variable-N fragmentation (got {alloc_val!r})!"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -726,21 +744,26 @@ def compute_sm120_vram_packing_plan(
     n_assets_override: int | None = None,
     backbone_layers: int = 4,
     gradient_checkpointing: bool | None = None,
+    dataset_version: str = "v9",
+    phys_dim_override: int | None = None,
+    use_lazy_memmap_host: bool = True,
 ) -> dict[str, Any]:
-    """Zero-OOM VRAM packing guard on 96 GB `sm_120` (<= 84.0 GB, >= 12.0 GB safety floor).
+    """Zero-OOM VRAM + Host-RAM packing guard for 96 GB `sm_120` & 121 GiB unified `sm_121`.
 
-    Explicitly budgets BOTH:
-      (a) Per-worker strict-FP32 `O(D^2)` weights + AdamW states + `O(N_full * D)` activations
-          (discounting ONLY activations by real measured Wave-7I `0.547x` when
-          `gradient_checkpointing=True`, NEVER weights/AdamW or when checkpointing is OFF!);
+    Explicitly budgets:
+      (a) Per-worker strict-FP32 `O(D^2)` + `O(phys_dim * D)` weights + AdamW states +
+          `O(N_full * D * L)` + `O(N_full * phys_dim)` activations (discounting ONLY activations
+          by real measured Wave-7I `0.547x` when `gradient_checkpointing=True`, NEVER weights or
+          when checkpointing is OFF!);
       (b) Per-worker `--gpu-preload-sessions` resident VRAM multiplied by `W` (`W * preload_gb`!),
-          because Stage 2 MPS forks `W` separate OS processes each calling
-          `_preload_sessions_to_dev()`.
-    When `W * (preload_vram_gb + worker_vram_gb) > 84.0 GB` (or `D >= 768`):
-      (i) auto-disables `--gpu-preload-sessions` -> `ZeroCopySessionStore` streaming,
-      (ii) enables `gradient_checkpointing=True` (when `gradient_checkpointing` is None/auto)
-           for `D >= 768` or whenever `W * raw_worker_vram > cap`, and
-      (iii) steps down MPS concurrency `W` until strictly `<= 84.0 GB`.
+          defaulting to Master v9 (`19.5 GB` US / `4.5 GB` CN vs `16.0 / 3.8 GB` v8) and
+          `0.02 GB` (`8.33 MiB` US / `1.66 MiB` CN double-buffered) under `ZeroCopySessionStore`;
+      (c) Explicit per-worker and aggregate Host-RAM budget (`est_total_host_ram_gb`) separating
+          `LazyMemmapSessionSequence` (~`1.8 GB`/worker + CPU state dict) vs eager preload
+          (~`20 GB`/worker US v9);
+      (d) Unified-memory `dgx_gb10` (`sm_121`) anti-freeze guard: strictly `W = 1`,
+          `gpu_preload_sessions = False`, `max_allowed_vram_gb <= 54.0 GB` (reserving `>= 67 GiB`
+          for Linux desktop/OS), and auto `gradient_checkpointing = True` for `US D >= 256`!
     """
     if isinstance(target_vram_util, bool) or not math.isfinite(float(target_vram_util)) or not (
         0.30 <= float(target_vram_util) <= 0.90
@@ -748,11 +771,17 @@ def compute_sm120_vram_packing_plan(
         raise ValueError(
             f"target_vram_util must be finite in [0.30, 0.90], got {target_vram_util!r}"
         )
-    if hardware == "dgx_gb10":
-        total_vram_gb = 128.0
-        min_headroom_gb = 32.0
-        max_allowed_gb = min(96.0, total_vram_gb * float(target_vram_util))
-        max_workers_cap = 2
+    ver = str(dataset_version).strip().lower()
+    if ver not in FULL_HISTORY_PRELOAD_GB_BY_VERSION:
+        raise ValueError(f"dataset_version must be 'v8' or 'v9', got {dataset_version!r}")
+
+    is_gb10 = str(hardware).strip().lower() == "dgx_gb10"
+    if is_gb10:
+        total_vram_gb = SM121_TOTAL_UNIFIED_RAM_GB
+        min_headroom_gb = SM121_MIN_HEADROOM_GB
+        # Hard 54.0 GB unified-memory cap (<= 45% of 121 GiB) so CUDA can NEVER evict OS to swap
+        max_allowed_gb = min(SM121_MAX_PACKED_VRAM_GB, total_vram_gb * float(target_vram_util))
+        max_workers_cap = 1
     else:
         total_vram_gb = SM120_TOTAL_VRAM_GB
         min_headroom_gb = SM120_MIN_HEADROOM_GB
@@ -760,18 +789,29 @@ def compute_sm120_vram_packing_plan(
         max_allowed_gb = min(SM120_MAX_PACKED_VRAM_GB, total_vram_gb * float(target_vram_util))
         max_workers_cap = 8
 
-    is_cn = market.upper() == "CN"
+    mkt_u = market.strip().upper()
+    is_cn = mkt_u == "CN"
+    mkt_key = "CN" if is_cn else "US"
     n_assets = int(n_assets_override) if n_assets_override is not None else (810 if is_cn else 4213)
     d_val = max(128, int(hidden_dim))
     n_layers = max(1, int(backbone_layers))
-    req_w = max(1, min(max_workers_cap, int(requested_mps_workers)))
+    phys_dim = (
+        max(1, int(phys_dim_override))
+        if phys_dim_override is not None
+        else PHYS_DIM_BY_VERSION[ver][mkt_key]
+    )
+    req_w_orig = max(1, int(requested_mps_workers))
+    req_w = max(1, min(max_workers_cap, req_w_orig))
 
-    # (a) Strict-FP32 per-worker O(D^2) weights+AdamW states + O(N_full*D) activations + CUDA ctx
-    params_count = 48.0 * float(n_layers) * float(d_val * d_val) + 8.0e6
+    # (a) Strict-FP32 per-worker O(D^2)+O(phys_dim*D) weights+AdamW + O(N*D*L)+O(N*phys_dim) acts
+    input_proj_params = 12.0 * float(phys_dim) * float(d_val)
+    params_count = 48.0 * float(n_layers) * float(d_val * d_val) + input_proj_params + 8.0e6
     weights_and_opt_gb = (4.0 * 4.0 * params_count) / float(1024**3)  # param+grad+m+v in FP32
+    model_cpu_sd_gb = (4.0 * params_count) / float(1024**3)
+    input_act_gb = (float(n_assets) * float(phys_dim) * 16.0 * 4.0) / float(1024**3)
     act_no_ckpt_gb = (
         float(n_assets) * float(d_val) * float(n_layers) * 240.0 * 4.0
-    ) / float(1024**3)
+    ) / float(1024**3) + input_act_gb
     cuda_ctx_gb = 2.0
 
     def _worker_vram(use_grad_ckpt: bool) -> float:
@@ -780,47 +820,65 @@ def compute_sm120_vram_packing_plan(
         act_gb = act_no_ckpt_gb * (SELECTIVE_CKPT_ACT_FACTOR if use_grad_ckpt else 1.0)
         return (cuda_ctx_gb + weights_and_opt_gb + act_gb) * 1.25
 
-    # (b) Per-process full pre-2024 enriched dataset GPU-resident preload footprint
+    # (b) Per-process full pre-2024 enriched dataset GPU-resident preload footprint (v9 vs v8)
     # Each of the W forked MPS worker OS processes allocates its own preload copy => W * preload!
-    full_preload_gb = 3.8 if is_cn else (16.0 * max(1.0, float(n_assets) / 4213.0))
-    raw_preload_per_worker_gb = full_preload_gb if gpu_preload_sessions else 0.0
+    base_preload_gb = FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver][mkt_key]
+    full_preload_gb = (
+        base_preload_gb if is_cn else (base_preload_gb * max(1.0, float(n_assets) / 4213.0))
+    )
+    raw_preload_per_worker_gb = (
+        full_preload_gb if gpu_preload_sessions else ZERO_COPY_STREAMING_VRAM_GB
+    )
     raw_worker_gb = _worker_vram(use_grad_ckpt=False)
-    raw_requested_gb = req_w * (raw_preload_per_worker_gb + raw_worker_gb)
+    raw_requested_gb = req_w_orig * (raw_preload_per_worker_gb + raw_worker_gb)
 
-    # 3-step zero-OOM auto-fallback (#598 + #661 P0-2):
+    # 3-step zero-OOM auto-fallback (#598 + #661 P0-2 + Wave-9G GB10 unified-memory guard):
     # (ii) Checkpointing policy: if explicitly specified, respect caller (NEVER silently apply
-    #      discount when gradient_checkpointing=False!); if auto (None), enable for D >= 768
-    #      or when W * raw_worker_gb alone exceeds max_allowed_gb.
+    #      discount when gradient_checkpointing=False!); if auto (None), enable for D >= 768,
+    #      sm_121 US D >= 256, or whenever W * raw_worker_gb alone exceeds max_allowed_gb.
     if gradient_checkpointing is not None:
         eff_grad_ckpt = bool(gradient_checkpointing)
     else:
-        eff_grad_ckpt = (d_val >= 768) or ((req_w * raw_worker_gb) > max_allowed_gb)
+        eff_grad_ckpt = (
+            (d_val >= 768)
+            or ((req_w * raw_worker_gb) > max_allowed_gb)
+            or (is_gb10 and (not is_cn) and d_val >= 256)
+        )
     eff_worker_gb = _worker_vram(use_grad_ckpt=eff_grad_ckpt)
 
-    # (i) Auto-disable --gpu-preload-sessions -> ZeroCopySessionStore whenever
-    #     W * (preload_vram_gb + worker_vram_gb) > max_allowed_gb (84.0 GB on sm_120)!
+    # (i) Auto-disable --gpu-preload-sessions -> ZeroCopySessionStore (`0.02 GB`) whenever on
+    #     sm_121 unified memory OR W * (preload_vram_gb + worker_vram_gb) > max_allowed_gb!
     eff_preload = bool(gpu_preload_sessions)
     preload_disabled_by_guard = False
-    if eff_preload and (req_w * (full_preload_gb + eff_worker_gb)) > max_allowed_gb:
+    if eff_preload and (is_gb10 or (req_w * (full_preload_gb + eff_worker_gb)) > max_allowed_gb):
         eff_preload = False
         preload_disabled_by_guard = True
-    eff_preload_per_worker_gb = full_preload_gb if eff_preload else 0.0
+    eff_preload_per_worker_gb = full_preload_gb if eff_preload else ZERO_COPY_STREAMING_VRAM_GB
 
     # (iii) Step down MPS concurrency W until W * (preload_per_worker + worker) <= max_allowed_gb
     per_worker_total_gb = eff_worker_gb + eff_preload_per_worker_gb
     max_safe_workers = max(1, min(max_workers_cap, int(max_allowed_gb // per_worker_total_gb)))
-    if not is_cn and d_val >= 1536:
+    if not is_cn and not is_gb10 and d_val >= 1536:
         max_safe_workers = min(max_safe_workers, 2 if n_assets <= 4500 else 1)
-    elif not is_cn and d_val >= 1280:
+    elif not is_cn and not is_gb10 and d_val >= 1280:
         max_safe_workers = min(max_safe_workers, 3)
     recommended_workers = max(1, min(req_w, max_safe_workers))
     total_preload_gb = recommended_workers * eff_preload_per_worker_gb
     packed_vram_gb = recommended_workers * per_worker_total_gb
     headroom_gb = total_vram_gb - packed_vram_gb
 
+    # (c) Explicit per-worker & aggregate Host-RAM budget (LazyMemmap ~1.8 GB/w vs Eager ~20 GB/w)
+    lazy_per_worker_host_gb = LAZY_MEMMAP_HOST_RAM_BASE_GB + model_cpu_sd_gb
+    eager_per_worker_host_gb = LAZY_MEMMAP_HOST_RAM_BASE_GB + full_preload_gb + model_cpu_sd_gb
+    host_is_lazy = bool(use_lazy_memmap_host) and (not eff_preload)
+    per_worker_host_ram_gb = lazy_per_worker_host_gb if host_is_lazy else eager_per_worker_host_gb
+    total_host_ram_gb = recommended_workers * per_worker_host_ram_gb
+
     return {
         "hardware": hardware,
-        "market": market.upper(),
+        "market": mkt_u,
+        "dataset_version": ver,
+        "phys_dim": int(phys_dim),
         "hidden_dim": d_val,
         "n_assets_full": n_assets,
         "backbone_layers": n_layers,
@@ -834,11 +892,14 @@ def compute_sm120_vram_packing_plan(
         "session_streaming_backend": (
             "gpu_resident_preload" if eff_preload else "ZeroCopySessionStore"
         ),
+        "zero_copy_double_buf_mib": ZERO_COPY_DOUBLE_BUF_MIB_BY_VERSION[ver][mkt_key],
         "gradient_checkpointing": eff_grad_ckpt,
         "selective_ckpt_act_factor": SELECTIVE_CKPT_ACT_FACTOR,
+        "eager_preload_per_worker_gb": round(full_preload_gb, 2),
         "per_worker_preload_vram_gb": round(eff_preload_per_worker_gb, 2),
         "preload_vram_gb": round(total_preload_gb, 2),
         "weights_and_opt_vram_gb": round(weights_and_opt_gb, 2),
+        "activations_no_ckpt_vram_gb": round(act_no_ckpt_gb, 2),
         "activations_vram_gb": round(
             act_no_ckpt_gb * (SELECTIVE_CKPT_ACT_FACTOR if eff_grad_ckpt else 1.0), 2
         ),
@@ -850,6 +911,11 @@ def compute_sm120_vram_packing_plan(
         "recommended_mps_workers": int(recommended_workers),
         "est_packed_vram_gb": round(packed_vram_gb, 2),
         "est_headroom_gb": round(headroom_gb, 2),
+        "host_ram_backend": "LazyMemmapSessionSequence" if host_is_lazy else "eager_host_preload",
+        "est_per_worker_host_ram_gb": round(per_worker_host_ram_gb, 2),
+        "est_total_host_ram_gb": round(total_host_ram_gb, 2),
+        "est_total_host_ram_lazy_gb": round(recommended_workers * lazy_per_worker_host_gb, 2),
+        "est_total_host_ram_eager_gb": round(recommended_workers * eager_per_worker_host_gb, 2),
         "within_headroom_guard": (packed_vram_gb <= max_allowed_gb + 1e-6)
         and (headroom_gb >= min_headroom_gb - 1e-6),
     }
@@ -932,18 +998,21 @@ def estimate_node_campaign_budget(
     hidden_dim_nominal: int = 512,
     gpu_preload_sessions: bool = False,
     target_vram_util: float = DEFAULT_TARGET_VRAM_UTIL,
+    dataset_version: str = "v9",
 ) -> dict[str, Any]:
-    """Analytical per-node strict-FP32 wall-time, relay count, VRAM, and CCU estimator."""
+    """Analytical per-node strict-FP32 wall-time, relay count, VRAM, Host-RAM, and CCU estimator."""
     eff_mkt = resolve_effective_market(node, market)
     markets = ["US", "CN"] if eff_mkt == "ALL" else [eff_mkt]
     hw_target = "sm_121" if hardware == "dgx_gb10" else "sm_120"
     ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
-    usable_vram_gb = SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else 96.0
+    usable_vram_gb = (
+        SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else SM121_MAX_PACKED_VRAM_GB
+    )
     base_ms_sess = 42.0 if hw_target == "sm_120" else 135.0
     sessions_per_mkt = {"US": 6037, "CN": 4372}
     assets_per_mkt = {"US": 4213, "CN": 810}
 
-    # Compute exact VRAM packing plan (NEVER hides OOM via silent min-clamping!)
+    # Compute exact VRAM + Host-RAM packing plan (NEVER hides OOM via silent min-clamping!)
     primary_vram_mkt = "US" if "US" in markets else markets[0]
     vram_plan = compute_sm120_vram_packing_plan(
         hardware=hardware,
@@ -952,6 +1021,7 @@ def estimate_node_campaign_budget(
         requested_mps_workers=mps_workers,
         target_vram_util=target_vram_util,
         gpu_preload_sessions=gpu_preload_sessions,
+        dataset_version=dataset_version,
     )
     eff_mps_workers = int(vram_plan["recommended_mps_workers"])
 
@@ -1094,6 +1164,7 @@ def estimate_node_campaign_budget(
         "est_peak_worker_vram_gb": float(vram_plan["per_worker_vram_gb"]),
         "est_packed_vram_gb": round(packed_vram_gb, 2),
         "est_requested_unadjusted_vram_gb": requested_unadjusted_vram_gb,
+        "est_total_host_ram_gb": float(vram_plan["est_total_host_ram_gb"]),
         "usable_vram_gb": usable_vram_gb,
         "within_headroom_guard": bool(vram_plan["within_headroom_guard"])
         and (packed_vram_gb <= float(vram_plan["max_allowed_vram_gb"]) + 1e-6),
@@ -1242,6 +1313,8 @@ def validate_notebook_file(
         "--node",
         "runtime.unassign()",
         "19723",
+        "PYTORCH_CUDA_ALLOC_CONF",
+        DEFAULT_PYTORCH_CUDA_ALLOC_CONF,
     )
     missing = [tok for tok in required_tokens if tok not in full_src]
     if missing:
@@ -1883,9 +1956,16 @@ class RelayConfig:
     external_multimodal_dir: Path | None = None
     master_v8_dir: Path | None = None
     auto_build_master_v8: bool = False
+    master_dataset_version: str = "v8"
+    v9_pit_cache_dir: Path | None = None
     worker_cmd_override: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.master_dataset_version not in ("v8", "v9"):
+            raise ValueError(
+                f"Invalid master_dataset_version {self.master_dataset_version!r}; "
+                "expected 'v8' or 'v9'"
+            )
         if self.node not in VALID_NODES:
             raise ValueError(f"Invalid node {self.node!r}; expected one of {VALID_NODES}")
         if (
@@ -2580,13 +2660,17 @@ def verify_external_multimodal_dir(
                 f"FM-8 external multimodal mismatch in {found}: market={m_mkt!r} != {mkt_u!r}"
             )
         raw_max_day = data.get("max_epoch_day")
-        if raw_max_day is None or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT:
+        if (
+            raw_max_day is None
+            or isinstance(raw_max_day, bool)
+            or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT
+        ):
             raise ValueError(
                 f"Pre-2024 holdout seal violation in {found}: max_epoch_day={raw_max_day!r} "
                 f"(must be present and < {PRE_2024_EPOCH_DAY_LIMIT})"
             )
         assert_pre_2024_seal(data, path=f"external_multimodal:{mkt_u}")
-        if not bool(data.get("gates_passed", False)):
+        if data.get("gates_passed") is not True:
             raise RuntimeError(f"External multimodal bundle failed prefit gates: {found}")
         checked[mkt_u] = {
             "manifest": str(found),
@@ -2596,10 +2680,17 @@ def verify_external_multimodal_dir(
     return checked
 
 
+MASTER_DATASET_SCHEMA_BY_VERSION: dict[str, str] = {
+    "v8": "master_multimodal_v8_sota_v1",
+    "v9": "master_multimodal_v9_sota_v1",
+}
+
+
 def verify_master_v8_dir(
     master_v8_dir: Path,
     *,
     markets: Sequence[str],
+    expected_schema_version: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verifier for `<2024` seal, FM-8 isolation & gates inside `--master-v8-dir`."""
     if not markets:
@@ -2661,10 +2752,41 @@ def verify_master_v8_dir(
         assert_pre_2024_seal(data, path=f"master_v8:{mkt_u}")
         if data.get("gates_passed") is not True:
             raise RuntimeError(f"Master v8 bundle failed prefit gates: {found}")
+        actual_sv = str(data.get("schema_version") or "master_multimodal_v8_sota_v1").strip()
+        if expected_schema_version is not None and actual_sv != expected_schema_version:
+            raise ValueError(
+                f"Master dataset schema_version mismatch in {found}: "
+                f"got {actual_sv!r}, expected {expected_schema_version!r}"
+            )
 
         files_map = data.get("files")
+        base = found.parent
+        idx_rel = files_map.get("universe_index") if isinstance(files_map, Mapping) else None
+        idx_path = (base / str(idx_rel)) if idx_rel else (base / f"universe_index_{mkt_u}.npz")
+        if idx_path.is_file():
+            import numpy as _np
+
+            with _np.load(idx_path, allow_pickle=False) as iz:
+                if "session_epochs" not in iz:
+                    raise ValueError(f"Master universe_index missing session_epochs: {idx_path}")
+                raw_ep = _np.asarray(iz["session_epochs"])
+                if (
+                    raw_ep.ndim != 1
+                    or len(raw_ep) <= 0
+                    or raw_ep.dtype == _np.bool_
+                    or not _np.issubdtype(raw_ep.dtype, _np.integer)
+                ):
+                    raise ValueError(
+                        f"Master universe_index invalid session_epochs in {idx_path}: "
+                        f"shape={raw_ep.shape}, dtype={raw_ep.dtype}"
+                    )
+                max_idx_ep = int(_np.max(raw_ep))
+                if max_idx_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+                    raise ValueError(
+                        f"Pre-2024 holdout seal violation in {idx_path}: "
+                        f"max(session_epochs)={max_idx_ep} >= {PRE_2024_EPOCH_DAY_LIMIT}"
+                    )
         if isinstance(files_map, Mapping):
-            base = found.parent
             present_flags = [
                 bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
             ]
@@ -2685,13 +2807,79 @@ def verify_master_v8_dir(
                     f"Master v8 bundle incomplete in {base}; missing files for keys={missing}"
                 )
 
+        d9_reg_dim = int(data.get("daily_v9_regime_n_features", 0) or 0)
+        d9_ass_dim = int(data.get("daily_v9_asset_n_features", 0) or 0)
+        base_v8_dim = int(data.get("total_v8_features", 80))
+        tot_master_dim = int(
+            data.get("total_master_v9_features", base_v8_dim + d9_reg_dim + d9_ass_dim)
+        )
         checked[mkt_u] = {
             "manifest": str(found),
+            "schema_version": str(data.get("schema_version", "")),
             "dataset_sha256": str(data.get("dataset_sha256", "")),
             "max_epoch_day": int(raw_max_day),
-            "total_v8_features": int(data.get("total_v8_features", 80)),
+            "total_v8_features": base_v8_dim,
+            "daily_v9_regime_n_features": d9_reg_dim,
+            "daily_v9_asset_n_features": d9_ass_dim,
+            "total_master_features": tot_master_dim,
         }
     return checked
+
+
+def build_master_v9_command_for_node(
+    *,
+    python_bin: str,
+    node: str,
+    markets: Sequence[str],
+    output_dir: Path,
+    cache_dir: Path,
+    v9_pit_cache_dir: Path | None = None,
+    v8_baseline_dir: Path | None = None,
+    d3_dir: Path | None = None,
+    materialization_root: Path | None = None,
+    external_multimodal_dir: Path | None = None,
+    offline: bool = False,
+) -> list[str]:
+    """Build strictly per-node zero-collision `build_master_multimodal_dataset_v9.py` CLI."""
+    norm_mkts = [str(m).strip().upper() for m in markets]
+    if node == "node_a_us" and norm_mkts != ["US"]:
+        raise ValueError(f"FM-8 node_a_us Master v9 auto-build is US-only, got {norm_mkts}")
+    if node == "node_b_cn" and norm_mkts != ["CN"]:
+        raise ValueError(f"FM-8 node_b_cn Master v9 auto-build is CN-only, got {norm_mkts}")
+    builder = REPO_ROOT / "scripts" / "build_master_multimodal_dataset_v9.py"
+    cmd: list[str] = [
+        python_bin,
+        str(builder),
+        "--markets",
+        *norm_mkts,
+        "--output-dir",
+        str(output_dir),
+        "--cache-dir",
+        str(cache_dir),
+        "--strict-fail-on-2024",
+    ]
+    if v9_pit_cache_dir is not None:
+        cmd.extend(["--v9-pit-cache-dir", str(v9_pit_cache_dir)])
+    if v8_baseline_dir is not None:
+        cmd.extend(["--v8-baseline-dir", str(v8_baseline_dir)])
+    if d3_dir is not None:
+        cmd.extend(["--d3-dir", str(d3_dir)])
+    if materialization_root is not None:
+        if (materialization_root / "prepared-v3.1").is_dir():
+            cmd.extend(["--materialization-root", str(materialization_root)])
+        elif (
+            len(norm_mkts) == 1
+            and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
+        ):
+            cmd.extend(["--materialization-root", str(materialization_root / norm_mkts[0])])
+    if external_multimodal_dir is not None:
+        cmd.extend(["--external-dir", str(external_multimodal_dir)])
+        sec_cache = external_multimodal_dir / "_raw_cache"
+        if sec_cache.is_dir():
+            cmd.extend(["--secondary-cache-dir", str(sec_cache)])
+    if offline:
+        cmd.append("--offline")
+    return cmd
 
 
 def build_master_v8_command_for_node(
@@ -2921,29 +3109,67 @@ def run_relay_session(
         min_free_gib=cfg.min_free_ssd_gib,
     )
 
-    # 4b. Optional Wave-8A Master v8 per-node auto-build AFTER SSD staging (zero collision!)
+    # 4b. Optional Wave-8A/9D Master v8/v9 per-node auto-build AFTER SSD staging (zero collision!)
     if not cfg.innovations_off and cfg.auto_build_master_v8:
-        target_v8_dir = (
-            cfg.master_v8_dir if cfg.master_v8_dir is not None else layout.drive_master_v8_dir
+        expected_schema = MASTER_DATASET_SCHEMA_BY_VERSION[cfg.master_dataset_version]
+        default_master_dir = (
+            layout.drive_master_v9_dir
+            if cfg.master_dataset_version == "v9"
+            else layout.drive_master_v8_dir
         )
-        missing_v8 = [
-            m
-            for m in markets
-            if not (target_v8_dir / m / f"master_v8_manifest_{m}.json").is_file()
-            and not (target_v8_dir / f"master_v8_manifest_{m}.json").is_file()
-        ]
+        target_v8_dir = cfg.master_v8_dir if cfg.master_v8_dir is not None else default_master_dir
+        missing_v8: list[str] = []
+        for m in markets:
+            found_man: Path | None = None
+            for cand in (
+                target_v8_dir / m / f"master_v8_manifest_{m}.json",
+                target_v8_dir / f"master_v8_manifest_{m}.json",
+            ):
+                if cand.is_file():
+                    found_man = cand
+                    break
+            if found_man is None:
+                missing_v8.append(m)
+                continue
+            existing_data = load_json_or_gz(found_man)
+            if not isinstance(existing_data, Mapping):
+                raise ValueError(f"Malformed master manifest: {found_man}")
+            actual_sv = str(
+                existing_data.get("schema_version") or "master_multimodal_v8_sota_v1"
+            ).strip()
+            if actual_sv != expected_schema:
+                raise ValueError(
+                    f"Master dataset schema_version mismatch in {found_man}: "
+                    f"got {actual_sv!r}, expected {expected_schema!r} for "
+                    f"master_dataset_version={cfg.master_dataset_version!r} "
+                    f"(refusing to reuse or clobber incompatible dataset directory!)"
+                )
         if missing_v8:
-            v8_cmd = build_master_v8_command_for_node(
-                python_bin=cfg.python_bin,
-                node=cfg.node,
-                markets=missing_v8,
-                output_dir=target_v8_dir,
-                cache_dir=layout.drive_master_v8_cache_dir,
-                materialization_root=layout.local_mat_dir,
-                external_multimodal_dir=cfg.external_multimodal_dir,
-            )
+            if cfg.master_dataset_version == "v9":
+                v8_cmd = build_master_v9_command_for_node(
+                    python_bin=cfg.python_bin,
+                    node=cfg.node,
+                    markets=missing_v8,
+                    output_dir=target_v8_dir,
+                    cache_dir=layout.drive_master_v8_cache_dir,
+                    v9_pit_cache_dir=cfg.v9_pit_cache_dir,
+                    materialization_root=layout.local_mat_dir,
+                    external_multimodal_dir=cfg.external_multimodal_dir,
+                )
+            else:
+                v8_cmd = build_master_v8_command_for_node(
+                    python_bin=cfg.python_bin,
+                    node=cfg.node,
+                    markets=missing_v8,
+                    output_dir=target_v8_dir,
+                    cache_dir=layout.drive_master_v8_cache_dir,
+                    materialization_root=layout.local_mat_dir,
+                    external_multimodal_dir=cfg.external_multimodal_dir,
+                )
             master_v8_auto_build_report = {
                 "enabled": True,
+                "dataset_version": cfg.master_dataset_version,
+                "expected_schema_version": expected_schema,
                 "markets_planned": missing_v8,
                 "output_dir": str(target_v8_dir),
                 "cache_dir": str(layout.drive_master_v8_cache_dir),
@@ -2954,14 +3180,24 @@ def run_relay_session(
                 target_v8_dir.mkdir(parents=True, exist_ok=True)
                 layout.drive_master_v8_cache_dir.mkdir(parents=True, exist_ok=True)
                 subprocess.run(v8_cmd, env=sub_env, check=True)
-                master_v8_verified = verify_master_v8_dir(target_v8_dir, markets=markets)
+                master_v8_verified = verify_master_v8_dir(
+                    target_v8_dir,
+                    markets=markets,
+                    expected_schema_version=expected_schema,
+                )
         else:
             master_v8_auto_build_report = {
                 "enabled": True,
+                "dataset_version": cfg.master_dataset_version,
+                "expected_schema_version": expected_schema,
                 "reused_existing": True,
                 "output_dir": str(target_v8_dir),
             }
-            master_v8_verified = verify_master_v8_dir(target_v8_dir, markets=markets)
+            master_v8_verified = verify_master_v8_dir(
+                target_v8_dir,
+                markets=markets,
+                expected_schema_version=expected_schema,
+            )
         eff_master_v8_dir = target_v8_dir
         sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
 
@@ -4005,13 +4241,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--master-v8-dir",
         type=Path,
         default=None,
-        help="Optional Wave-8A Master v8 dataset root (auto-OFF under --innovations-off)",
+        help="Optional Master v8/v9 dataset root (auto-OFF under --innovations-off)",
     )
     p.add_argument(
         "--auto-build-master-v8",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Auto-build per-node Master v8 dataset via build_master_multimodal_dataset_v8.py",
+        help="Auto-build per-node Master v8/v9 via build_master_multimodal_dataset_v{8,9}.py",
+    )
+    p.add_argument(
+        "--master-dataset-version",
+        choices=("v8", "v9"),
+        default="v8",
+        help="Master dataset version for --auto-build-master-v8 (default: v8; v9 enables daily_v9)",
+    )
+    p.add_argument(
+        "--v9-pit-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-9 equitable PIT + Daily cache root for Master v9 auto-build",
     )
     p.add_argument("--launcher", type=Path, default=DEFAULT_LAUNCHER)
     p.add_argument("--relay-hours", type=float, default=22.5)
@@ -4181,6 +4429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         external_multimodal_dir=args.external_multimodal_dir,
         master_v8_dir=args.master_v8_dir,
         auto_build_master_v8=bool(args.auto_build_master_v8),
+        master_dataset_version=str(args.master_dataset_version),
+        v9_pit_cache_dir=args.v9_pit_cache_dir,
     )
     res = run_relay_session(cfg)
     print(json.dumps(asdict(cfg) | {"relay_result": res}, indent=2, sort_keys=True, default=str))

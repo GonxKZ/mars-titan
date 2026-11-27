@@ -88,14 +88,25 @@ def test_hardware_config_jsons_and_invariants() -> None:
     env_rtx = orch.build_strict_fp32_env(rtx, base_env={}, node_id="node_a_us")
     orch.verify_strict_fp32_env(env_rtx, target="sm_120")
     assert env_rtx["MARS_TITAN_NODE_ID"] == "node_a_us"
+    assert env_rtx["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "expandable_segments:True,garbage_collection_threshold:0.6"
+    )
 
     env_gb10 = orch.build_strict_fp32_env(gb10, base_env={})
     orch.verify_strict_fp32_env(env_gb10, target="sm_121")
+    assert env_gb10["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "expandable_segments:True,garbage_collection_threshold:0.6"
+    )
 
     bad_gb10 = dict(env_gb10)
-    bad_gb10["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    bad_gb10["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
     with pytest.raises(RuntimeError, match="sm_121"):
         orch.verify_strict_fp32_env(bad_gb10, target="sm_121")
+
+    bad_rtx = dict(env_rtx)
+    bad_rtx["PYTORCH_CUDA_ALLOC_CONF"] = ""
+    with pytest.raises(RuntimeError, match="sm_120"):
+        orch.verify_strict_fp32_env(bad_rtx, target="sm_120")
 
     bad_tf32 = dict(env_rtx)
     bad_tf32["NVIDIA_TF32_OVERRIDE"] = "1"
@@ -1122,11 +1133,14 @@ def test_redteam_661_p0_2_per_worker_preload_vram_and_manifest_hijack_guard(tmp_
     assert vp_us_d256["preload_disabled_by_guard"] is True
     assert vp_us_d256["gpu_preload_sessions"] is False
     assert vp_us_d256["session_streaming_backend"] == "ZeroCopySessionStore"
-    assert vp_us_d256["preload_vram_gb"] == 0.0
+    assert vp_us_d256["per_worker_preload_vram_gb"] == pytest.approx(0.02, abs=1e-6)
+    assert vp_us_d256["preload_vram_gb"] == pytest.approx(
+        0.02 * vp_us_d256["recommended_mps_workers"], abs=1e-3
+    )
     assert vp_us_d256["est_packed_vram_gb"] <= 84.0
     assert vp_us_d256["within_headroom_guard"] is True
 
-    # CN W=2, D=256 fits with preload=True AND MUST budget 2 * 3.8 = 7.6 GB total preload!
+    # CN W=2, D=256 fits with preload=True: Master v9 uses 2 * 4.5 = 9.0 GB (v8: 2 * 3.8 = 7.6 GB)
     vp_cn_w2 = orch.compute_sm120_vram_packing_plan(
         hardware="rtx_pro_6000",
         market="CN",
@@ -1136,13 +1150,30 @@ def test_redteam_661_p0_2_per_worker_preload_vram_and_manifest_hijack_guard(tmp_
         target_vram_util=0.85,
         gpu_preload_sessions=True,
     )
+    assert vp_cn_w2["dataset_version"] == "v9"
+    assert vp_cn_w2["phys_dim"] == 224
     assert vp_cn_w2["gpu_preload_sessions"] is True
     assert vp_cn_w2["recommended_mps_workers"] == 2
-    assert vp_cn_w2["per_worker_preload_vram_gb"] == pytest.approx(3.8, abs=0.02)
-    assert vp_cn_w2["preload_vram_gb"] == pytest.approx(7.6, abs=0.05)
+    assert vp_cn_w2["per_worker_preload_vram_gb"] == pytest.approx(4.5, abs=0.02)
+    assert vp_cn_w2["preload_vram_gb"] == pytest.approx(9.0, abs=0.05)
     assert vp_cn_w2["est_packed_vram_gb"] == pytest.approx(
-        2.0 * (vp_cn_w2["per_worker_vram_gb"] + 3.8), abs=0.1
+        2.0 * (vp_cn_w2["per_worker_vram_gb"] + 4.5), abs=0.1
     )
+
+    vp_cn_w2_v8 = orch.compute_sm120_vram_packing_plan(
+        hardware="rtx_pro_6000",
+        market="CN",
+        hidden_dim=256,
+        backbone_layers=4,
+        requested_mps_workers=2,
+        target_vram_util=0.85,
+        gpu_preload_sessions=True,
+        dataset_version="v8",
+    )
+    assert vp_cn_w2_v8["dataset_version"] == "v8"
+    assert vp_cn_w2_v8["phys_dim"] == 169
+    assert vp_cn_w2_v8["per_worker_preload_vram_gb"] == pytest.approx(3.8, abs=0.02)
+    assert vp_cn_w2_v8["preload_vram_gb"] == pytest.approx(7.6, abs=0.05)
 
     # #661 repro: US D=768, L=8, W=4 — checkpointing discount ONLY on activations (0.547x),
     # NEVER on weights/AdamW, and NEVER when gradient_checkpointing=False!
@@ -1510,6 +1541,405 @@ def test_wave8e_master_v8_fail_closed_auto_build_zero_collision_and_baselines_of
     assert st_ab["master_v8_auto_build"]["markets_planned"] == ["CN"]
     assert "node_b_cn/master_v8" in st_ab["master_v8_auto_build"]["output_dir"]
     assert "node_a_us" not in st_ab["master_v8_auto_build"]["output_dir"]
+
+
+def test_w9f_p2_1_v9_auto_build_routing_schema_mismatch_and_strict_gates(tmp_path: Path) -> None:
+    """Regressions for Wave-9F P2-1 (master_v9 routing & schema check) + P2 strict gates_passed."""
+    orch = _load_orchestrator()
+
+    # 1) Dual-node isolation layout includes distinct master_v9 dirs with zero collision
+    la = orch.resolve_node_isolation_layout(
+        drive_root=tmp_path / "d",
+        work_root=tmp_path / "w",
+        campaign_id="w9f_iso",
+        node="node_a_us",
+        cache_key="k",
+        market="US",
+    )
+    lb = orch.resolve_node_isolation_layout(
+        drive_root=tmp_path / "d",
+        work_root=tmp_path / "w",
+        campaign_id="w9f_iso",
+        node="node_b_cn",
+        cache_key="k",
+        market="CN",
+    )
+    assert la.drive_master_v9_dir == tmp_path / "d" / "node_a_us" / "master_v9"
+    assert lb.drive_master_v9_dir == tmp_path / "d" / "node_b_cn" / "master_v9"
+    assert orch.assert_dual_node_zero_collision(la, lb)["zero_collision_verified"] is True
+
+    # 2) Frozen v8 in Drive's master_v8/ MUST NOT be silently reused when v9 auto-build requested!
+    drive_root = tmp_path / "v9_drive"
+    work_root = tmp_path / "v9_work"
+    for node_name, mkt in (("node_a_us", "US"), ("node_b_cn", "CN")):
+        frozen_v8_dir = drive_root / node_name / "master_v8" / mkt
+        frozen_v8_dir.mkdir(parents=True, exist_ok=True)
+        (frozen_v8_dir / f"master_v8_manifest_{mkt}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "master_multimodal_v8_sota_v1",
+                    "market": mkt,
+                    "max_epoch_day": 19720,
+                    "max_date": "2023-12-29",
+                    "gates_passed": True,
+                    "dataset_sha256": f"frozen_v8_{mkt}",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc = orch.main(
+            [
+                "--campaign-id",
+                f"w9f_v9_autobuild_{mkt}",
+                "--node",
+                node_name,
+                "--market",
+                mkt,
+                "--suite",
+                "champions",
+                "--hardware",
+                "rtx_pro_6000",
+                "--families",
+                "F1",
+                "--stage",
+                "train_5fam",
+                "--seeds",
+                "42",
+                "--auto-build-master-v8",
+                "--master-dataset-version",
+                "v9",
+                "--dry-run",
+                "--no-require-gpu",
+                "--drive-root",
+                str(drive_root),
+                "--work-root",
+                str(work_root),
+                "--min-free-ssd-gib",
+                "0.01",
+                "--python-bin",
+                sys.executable,
+            ]
+        )
+        assert rc == 0
+        st_path = (
+            drive_root
+            / node_name
+            / "runs"
+            / f"w9f_v9_autobuild_{mkt}"
+            / "relay_resume_state.json"
+        )
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        ab = st["master_v8_auto_build"]
+        assert ab["enabled"] is True
+        assert ab["dataset_version"] == "v9"
+        assert ab["expected_schema_version"] == "master_multimodal_v9_sota_v1"
+        assert ab["markets_planned"] == [mkt]
+        assert f"{node_name}/master_v9" in ab["output_dir"]
+        assert f"{node_name}/master_v8" not in ab["output_dir"]
+        assert "build_master_multimodal_dataset_v9.py" in ab["cmd"][1]
+
+    # 3) Schema mismatch refusal: pointing --master-v8-dir at frozen v8 while requesting v9
+    #    auto-build MUST fail closed with ValueError (refusing reuse & refusing overwrite)!
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        orch.verify_master_v8_dir(
+            drive_root / "node_a_us" / "master_v8",
+            markets=["US"],
+            expected_schema_version="master_multimodal_v9_sota_v1",
+        )
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        orch.main(
+            [
+                "--campaign-id",
+                "w9f_v9_mismatch",
+                "--node",
+                "node_a_us",
+                "--market",
+                "US",
+                "--suite",
+                "champions",
+                "--hardware",
+                "rtx_pro_6000",
+                "--families",
+                "F1",
+                "--stage",
+                "train_5fam",
+                "--seeds",
+                "42",
+                "--auto-build-master-v8",
+                "--master-dataset-version",
+                "v9",
+                "--master-v8-dir",
+                str(drive_root / "node_a_us" / "master_v8"),
+                "--dry-run",
+                "--no-require-gpu",
+                "--drive-root",
+                str(drive_root),
+                "--work-root",
+                str(work_root),
+                "--min-free-ssd-gib",
+                "0.01",
+                "--python-bin",
+                sys.executable,
+            ]
+        )
+
+    # 4) Existing valid v9 manifest in master_v9/ IS reused cleanly when schema_version matches!
+    v9_existing = drive_root / "node_a_us" / "master_v9" / "US"
+    v9_existing.mkdir(parents=True, exist_ok=True)
+    (v9_existing / "master_v8_manifest_US.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "master_multimodal_v9_sota_v1",
+                "market": "US",
+                "max_epoch_day": 19720,
+                "max_date": "2023-12-29",
+                "gates_passed": True,
+                "dataset_sha256": "valid_v9_sha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_reuse = orch.main(
+        [
+            "--campaign-id",
+            "w9f_v9_reuse_ok",
+            "--node",
+            "node_a_us",
+            "--market",
+            "US",
+            "--suite",
+            "champions",
+            "--hardware",
+            "rtx_pro_6000",
+            "--families",
+            "F1",
+            "--stage",
+            "train_5fam",
+            "--seeds",
+            "42",
+            "--auto-build-master-v8",
+            "--master-dataset-version",
+            "v9",
+            "--dry-run",
+            "--no-require-gpu",
+            "--drive-root",
+            str(drive_root),
+            "--work-root",
+            str(work_root),
+            "--min-free-ssd-gib",
+            "0.01",
+            "--python-bin",
+            sys.executable,
+        ]
+    )
+    assert rc_reuse == 0
+    st_reuse = json.loads(
+        (drive_root / "node_a_us" / "runs" / "w9f_v9_reuse_ok" / "relay_resume_state.json")
+        .read_text(encoding="utf-8")
+    )
+    assert st_reuse["master_v8_auto_build"]["reused_existing"] is True
+    assert "node_a_us/master_v9" in st_reuse["master_v8_auto_build"]["output_dir"]
+
+    # 5) P2 Polish: verify_external_multimodal_dir rejects non-True gates_passed & bool max_epoch
+    ext_dir = tmp_path / "ext_strict" / "US"
+    ext_dir.mkdir(parents=True)
+    ext_man = ext_dir / "external_multimodal_manifest_US.json"
+    for bad_g in ("false", "0", 1, False, None):
+        ext_man.write_text(
+            json.dumps({"market": "US", "max_epoch_day": 19720, "gates_passed": bad_g}),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="prefit gates"):
+            orch.verify_external_multimodal_dir(ext_dir.parent, markets=["US"])
+    for bad_ep in (False, True):
+        ext_man.write_text(
+            json.dumps({"market": "US", "max_epoch_day": bad_ep, "gates_passed": True}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Pre-2024"):
+            orch.verify_external_multimodal_dir(ext_dir.parent, markets=["US"])
+
+    # 6) Forged universe_index_US.npz in verify_master_v8_dir MUST fail closed!
+    np.savez(
+        v9_existing / "universe_index_US.npz",
+        session_epochs=np.asarray([19720, 19723], dtype=np.int32),
+    )
+    with pytest.raises(ValueError, match="Pre-2024"):
+        orch.verify_master_v8_dir(drive_root / "node_a_us" / "master_v9", markets=["US"])
+
+    # 7) All 3 notebooks route v9 auto-build to master_v9 & enforce expected_schema!
+    for nb_p in (NOTEBOOK_NODE_A, NOTEBOOK_NODE_B, NOTEBOOK_MASTER):
+        nb_txt = nb_p.read_text(encoding="utf-8")
+        assert "master_v9" in nb_txt
+        assert "master_multimodal_v9_sota_v1" in nb_txt
+        assert "master_multimodal_v8_sota_v1" in nb_txt
+        assert "actual_schema == expected_schema" in nb_txt
+        res = orch.validate_notebook_file(nb_p)
+        assert res["outputs_clean"] is True and res["ast_clean"] is True
+        assert res["secrets_clean"] is True and res["paths_clean"] is True
+
+
+def test_wave9g_gb10_unified_memory_guard_v9_mps_packing_and_alloc_conf_propagation() -> None:
+    """Wave-9G regressions: Master v9 215d/224d MPS packing, GB10 cap, & CUDA VMM propagation."""
+    import ast as _ast
+
+    orch = _load_orchestrator()
+    expected_alloc = "expandable_segments:True,garbage_collection_threshold:0.6"
+
+    # 1) Master v9 (215d US / 224d CN) MPS packing across D=256..2048 strictly <= 84 GB on sm_120
+    #    with explicit Host-RAM budgeting (LazyMemmap ~1.8 GB/w vs eager ~20 GB/w US)
+    assert orch.FULL_HISTORY_PRELOAD_GB == {"US": 19.5, "CN": 4.5}
+    for mkt, exp_phys, exp_eager_pre in (("US", 215, 19.5), ("CN", 224, 4.5)):
+        for d_val in (256, 384, 512, 768, 1024, 1280, 1536, 2048):
+            vp = orch.compute_sm120_vram_packing_plan(
+                hardware="rtx_pro_6000",
+                market=mkt,
+                hidden_dim=d_val,
+                requested_mps_workers=8,
+                target_vram_util=0.85,
+                gpu_preload_sessions=False,
+                dataset_version="v9",
+            )
+            assert vp["dataset_version"] == "v9"
+            assert vp["phys_dim"] == exp_phys
+            assert vp["eager_preload_per_worker_gb"] == pytest.approx(exp_eager_pre, abs=0.01)
+            assert vp["per_worker_preload_vram_gb"] == pytest.approx(0.02, abs=1e-6)
+            assert vp["session_streaming_backend"] == "ZeroCopySessionStore"
+            assert vp["est_packed_vram_gb"] <= 84.0, (mkt, d_val, vp)
+            assert vp["est_headroom_gb"] >= 12.0, (mkt, d_val, vp)
+            assert vp["within_headroom_guard"] is True
+            assert vp["host_ram_backend"] == "LazyMemmapSessionSequence"
+            assert vp["est_total_host_ram_gb"] == vp["est_total_host_ram_lazy_gb"]
+            assert vp["est_total_host_ram_eager_gb"] > vp["est_total_host_ram_lazy_gb"]
+            # Eager host RAM scales by W * full_preload_gb (~19.5 GB/w US, ~4.5 GB/w CN)
+            vp_eager_host = orch.compute_sm120_vram_packing_plan(
+                hardware="rtx_pro_6000",
+                market=mkt,
+                hidden_dim=d_val,
+                requested_mps_workers=8,
+                target_vram_util=0.85,
+                gpu_preload_sessions=False,
+                dataset_version="v9",
+                use_lazy_memmap_host=False,
+            )
+            assert vp_eager_host["host_ram_backend"] == "eager_host_preload"
+            assert vp_eager_host["est_total_host_ram_gb"] == vp["est_total_host_ram_eager_gb"]
+
+    # 2) DGX GB10 (sm_121) unified-memory anti-freeze guard across D=256..2048:
+    #    W=1, preload=False (ZeroCopy 0.02 GB), max_allowed_vram_gb <= 54.0, US D>=256 ckpt=True
+    for mkt in ("US", "CN"):
+        for d_val in (256, 384, 512, 768, 1024, 1280, 1536, 2048):
+            gb = orch.compute_sm120_vram_packing_plan(
+                hardware="dgx_gb10",
+                market=mkt,
+                hidden_dim=d_val,
+                requested_mps_workers=5,
+                target_vram_util=0.85,
+                gpu_preload_sessions=True,
+                dataset_version="v9",
+            )
+            assert gb["recommended_mps_workers"] == 1
+            assert gb["max_safe_mps_workers"] == 1
+            assert gb["gpu_preload_sessions"] is False
+            assert gb["preload_disabled_by_guard"] is True
+            assert gb["session_streaming_backend"] == "ZeroCopySessionStore"
+            assert gb["max_allowed_vram_gb"] <= 54.0
+            assert gb["est_packed_vram_gb"] <= 54.0
+            assert gb["within_headroom_guard"] is True
+            if mkt == "US" and d_val >= 256:
+                assert gb["gradient_checkpointing"] is True
+            if mkt == "CN" and d_val < 768:
+                assert gb["gradient_checkpointing"] is False
+
+    # 3) PYTORCH_CUDA_ALLOC_CONF propagation across env, launcher, all 3 notebooks, and trainer
+    for hw_name in ("rtx_pro_6000", "dgx_gb10"):
+        hw_cfg = orch.load_hardware_config(hw_name)
+        env = orch.build_strict_fp32_env(hw_cfg, base_env={})
+        assert env["PYTORCH_CUDA_ALLOC_CONF"] == expected_alloc
+        orch.verify_strict_fp32_env(env, target=str(hw_cfg["target"]))
+
+    launcher_txt = LAUNCHER_PATH.read_text(encoding="utf-8")
+    assert f'PYTORCH_CUDA_ALLOC_CONF="{expected_alloc}"' in launcher_txt
+    assert "USABLE_VRAM_GB=54" in launcher_txt
+    assert "preload_gb = 19.5 if mkt == \"US\" else 4.5" in launcher_txt
+
+    for nb_p in (NOTEBOOK_NODE_A, NOTEBOOK_NODE_B, NOTEBOOK_MASTER):
+        nb_txt = nb_p.read_text(encoding="utf-8")
+        assert expected_alloc in nb_txt
+        res = orch.validate_notebook_file(nb_p)
+        assert res["outputs_clean"] is True and res["ast_clean"] is True
+
+    # 4) Stage-6 trainer top-level allocator default, --cuda-memory-fraction, auto grad_ckpt, &
+    #    ZERO inner-loop empty_cache() + split-fusion gc.collect()
+    s6_spec = importlib.util.spec_from_file_location("stage6_w9g_check", STAGE6_PATH)
+    assert s6_spec is not None and s6_spec.loader is not None
+    s6 = importlib.util.module_from_spec(s6_spec)
+    sys.modules[s6_spec.name] = s6
+    s6_spec.loader.exec_module(s6)
+
+    assert s6.DEFAULT_PYTORCH_CUDA_ALLOC_CONF == expected_alloc
+    assert s6.resolve_cuda_memory_fraction(0.0, hardware_target="sm_121", market="US") == 0.45
+    assert s6.resolve_cuda_memory_fraction(0.0, hardware_target="sm_121", market="CN") == 0.55
+    assert s6.resolve_cuda_memory_fraction(0.0, hardware_target="sm_120", market="US") is None
+    assert s6.resolve_cuda_memory_fraction(0.60, hardware_target="sm_121", market="US") == 0.60
+    with pytest.raises(ValueError, match="cuda-memory-fraction"):
+        s6.resolve_cuda_memory_fraction(1.2, hardware_target="sm_121", market="US")
+    with pytest.raises(ValueError, match="cuda-memory-fraction"):
+        s6.resolve_cuda_memory_fraction(-0.1, hardware_target="sm_121", market="US")
+
+    # Auto SelectiveCkpt on sm_121 US D>=256, explicit opt-out respected
+    assert s6.resolve_gradient_checkpointing(
+        None, hardware_target="sm_121", market="US", hidden_dim=256, env={}
+    ) is True
+    assert s6.resolve_gradient_checkpointing(
+        False, hardware_target="sm_121", market="US", hidden_dim=256, env={}
+    ) is False
+    assert s6.resolve_gradient_checkpointing(
+        None, hardware_target="sm_121", market="CN", hidden_dim=256, env={}
+    ) is False
+    assert s6.resolve_gradient_checkpointing(
+        None, hardware_target="sm_120", market="US", hidden_dim=256, env={}
+    ) is False
+
+    ns_def = s6.parse_args([])
+    assert ns_def.cuda_memory_fraction == 0.0
+    assert ns_def.gradient_checkpointing is None
+    ns_ov = s6.parse_args(["--cuda-memory-fraction", "0.45", "--no-gradient-checkpointing"])
+    assert ns_ov.cuda_memory_fraction == pytest.approx(0.45)
+    assert ns_ov.gradient_checkpointing is False
+
+    # Verify setdefault(PYTORCH_CUDA_ALLOC_CONF) appears BEFORE `import torch` in trainer AST
+    s6_src = STAGE6_PATH.read_text(encoding="utf-8")
+    tree = _ast.parse(s6_src)
+    setdefault_line = next(
+        node.lineno
+        for node in _ast.walk(tree)
+        if isinstance(node, _ast.Call)
+        and isinstance(node.func, _ast.Attribute)
+        and node.func.attr == "setdefault"
+        and any(
+            isinstance(a, _ast.Constant) and a.value == "PYTORCH_CUDA_ALLOC_CONF"
+            for a in node.args
+        )
+    )
+    import_torch_line = next(
+        node.lineno
+        for node in tree.body
+        if isinstance(node, _ast.Import) and any(al.name == "torch" for al in node.names)
+    )
+    assert setdefault_line < import_torch_line
+
+    # Verify `gc.collect()` is present in both split-fusion helpers
+    fn_map = {n.name: n for n in tree.body if isinstance(n, _ast.FunctionDef)}
+    for fn_name in ("attach_external_multimodal_to_splits", "attach_master_v8_to_splits"):
+        has_gc = any(
+            isinstance(c, _ast.Call)
+            and isinstance(c.func, _ast.Attribute)
+            and c.func.attr == "collect"
+            for c in _ast.walk(fn_map[fn_name])
+        )
+        assert has_gc, f"{fn_name} missing gc.collect() cleanup!"
+
 
 
 

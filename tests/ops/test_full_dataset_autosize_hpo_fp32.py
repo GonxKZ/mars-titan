@@ -693,10 +693,18 @@ def test_redteam_661_p0_1_micro_hpo_perturbation_vram_ckpt_d3_memmap_and_purge_e
             gradient_checkpointing=True,
         )
         assert v_off > v_on, f"Fake discount leaked into gradient_checkpointing=False at D={d_val}"
-        # Verify exact analytical formula: ONLY act_gb scaled by 0.547, weights+AdamW 1.0x!
-        params_c = (24.0 * 4 + 6.0 * 8) * float(d_val * d_val) + 6.0e6
+        # Verify exact analytical Master v9 formula: ONLY act_gb scaled by 0.547, weights+AdamW 1x!
+        p_dim = 215.0
+        params_c = (
+            (24.0 * 4 + 6.0 * 8) * float(d_val * d_val)
+            + (4.0 + 0.5 * 16.0) * p_dim * float(d_val)
+            + 6.0e6
+        )
         param_opt_gb = (16.0 * params_c) / float(1024**3)
-        act_raw = (4213.0 * float(d_val) * 4.0 * (180.0 + 3.5 * 16.0) * 4.0) / float(1024**3)
+        act_raw = (
+            4213.0 * float(d_val) * 4.0 * (180.0 + 3.5 * 16.0) * 4.0
+            + 4213.0 * p_dim * 16.0 * 4.0
+        ) / float(1024**3)
         assert v_off == round((2.2 + act_raw + param_opt_gb) * 1.25, 2)
         assert v_on == round((2.2 + act_raw * 0.547 + param_opt_gb) * 1.25, 2)
 
@@ -1305,4 +1313,87 @@ def test_wave8a_master_v8_fail_closed_d3_fusion_sha_binding_and_wave8bd_flags(
             )
             assert captured[-1]["enable_conscious"] is exp_con
             assert captured[-1]["enable_gauge"] is exp_gau
+
+
+def test_wave9g_v9_preload_phys_dim_and_sm121_unified_memory_guard() -> None:
+    """Wave-9G regressions: Master v9 215d/224d preload/ZeroCopy + sm_121 <= 54 GB unified guard."""
+    mod = _load_autosize()
+
+    assert mod.FULL_HISTORY_PRELOAD_GB == {"US": 19.5, "CN": 4.5}
+    assert mod.FULL_HISTORY_PRELOAD_GB_BY_VERSION["v8"] == {"US": 16.0, "CN": 3.8}
+    assert mod.FULL_HISTORY_PRELOAD_GB_BY_VERSION["v9"] == {"US": 19.5, "CN": 4.5}
+    assert mod.ZERO_COPY_STREAMING_VRAM_GB == pytest.approx(0.02, abs=1e-6)
+    assert mod.DEFAULT_PYTORCH_CUDA_ALLOC_CONF == (
+        "expandable_segments:True,garbage_collection_threshold:0.6"
+    )
+
+    # Master v9 (215d US / 224d CN) vs v8 (169d): eager preload + phys_dim explicitly tracked
+    vg_us_v9 = mod.compute_autosize_vram_guard(
+        hidden_dim=256,
+        backbone_layers=4,
+        tabm_k=16,
+        num_experts=8,
+        n_assets=4213,
+        market="US",
+        usable_vram_gb=84.0,
+        hardware_target="sm_120",
+        dataset_version="v9",
+    )
+    vg_us_v8 = mod.compute_autosize_vram_guard(
+        hidden_dim=256,
+        backbone_layers=4,
+        tabm_k=16,
+        num_experts=8,
+        n_assets=4213,
+        market="US",
+        usable_vram_gb=84.0,
+        hardware_target="sm_120",
+        dataset_version="v8",
+    )
+    assert vg_us_v9["phys_dim"] == 215 and vg_us_v8["phys_dim"] == 169
+    assert vg_us_v9["eager_preload_vram_gb"] == pytest.approx(19.5, abs=0.01)
+    assert vg_us_v8["eager_preload_vram_gb"] == pytest.approx(16.0, abs=0.01)
+    assert vg_us_v9["est_total_vram_gb"] > vg_us_v8["est_total_vram_gb"]
+
+    # ZeroCopySessionStore at D>=768 budgets 0.02 GB (8.3 MiB US / 1.7 MiB CN)
+    vg_us_zc = mod.compute_autosize_vram_guard(
+        hidden_dim=1024,
+        backbone_layers=4,
+        tabm_k=16,
+        num_experts=8,
+        n_assets=4213,
+        market="US",
+        usable_vram_gb=84.0,
+        hardware_target="sm_120",
+        dataset_version="v9",
+    )
+    assert vg_us_zc["session_streaming_backend"] == "ZeroCopySessionStore"
+    assert vg_us_zc["preload_vram_gb"] == pytest.approx(0.02, abs=1e-6)
+    assert vg_us_zc["est_total_vram_gb"] == pytest.approx(
+        vg_us_zc["est_peak_vram_gb"] + 0.02, abs=0.02
+    )
+
+    # DGX GB10 (sm_121) unified-memory guard: <= 54.0 GB cap, preload=False, US D>=256 ckpt=True
+    for mkt, n_ass in (("US", 4213), ("CN", 810)):
+        for d_val in (256, 384, 512, 768, 1024, 1536, 2048):
+            gb = mod.compute_autosize_vram_guard(
+                hidden_dim=d_val,
+                backbone_layers=4,
+                tabm_k=16,
+                num_experts=8,
+                n_assets=n_ass,
+                market=mkt,
+                usable_vram_gb=96.0,  # even if caller passes legacy 96 GB, clamped to <= 54.0!
+                hardware_target="sm_121",
+                dataset_version="v9",
+            )
+            assert gb["usable_vram_cap_gb"] <= 54.0
+            assert gb["gpu_preload_sessions"] is False
+            assert gb["session_streaming_backend"] == "ZeroCopySessionStore"
+            assert gb["preload_vram_gb"] == pytest.approx(0.02, abs=1e-6)
+            assert gb["est_total_vram_gb"] <= 54.0
+            assert gb["fits_vram_guard"] is True
+            if mkt == "US" and d_val >= 256:
+                assert gb["gradient_checkpointing"] is True
+
 

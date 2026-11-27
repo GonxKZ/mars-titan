@@ -59,8 +59,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import torch
+# Wave-9G: Zero-fragmentation CUDA VMM allocator before importing torch / CUDA init
+DEFAULT_PYTORCH_CUDA_ALLOC_CONF: str = (
+    "expandable_segments:True,garbage_collection_threshold:0.6"
+)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_PYTORCH_CUDA_ALLOC_CONF)
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -83,6 +89,9 @@ VALID_MARKETS: tuple[str, ...] = ("US", "CN")
 HARD_GROSS_FLOOR_MIN: float = 0.65
 SM120_TOTAL_VRAM_GB: float = 96.0
 SM120_SAFE_VRAM_CEILING_GB: float = 84.0
+SM121_TOTAL_UNIFIED_RAM_GB: float = 121.0
+SM121_SAFE_VRAM_CEILING_GB: float = 54.0  # <= 45% of 121 GiB DGX GB10 unified RAM (never swaps OS)
+ZERO_COPY_STREAMING_VRAM_GB: float = 0.02  # 8.33 MiB US / 1.66 MiB CN double-buffered
 # Wave-7I empirically measured SelectiveCkpt activation reduction (-45.3% => 0.547x activations;
 # weights + grads + AdamW states remain 1.0x undiscounted!).
 SELECTIVE_CKPT_ACT_FACTOR: float = 0.547
@@ -96,9 +105,16 @@ FULL_HISTORY_MIN_TRAIN_SESSIONS: dict[str, int] = {
     "US": 4000,  # 2000-2022 (~5,785 sessions)
     "CN": 2800,  # 2006-2022 (~4,130 sessions)
 }
-FULL_HISTORY_PRELOAD_GB: dict[str, float] = {
-    "US": 16.0,
-    "CN": 3.8,
+# Wave-9G exact measured eager full-history preload sizes per worker OS process (GB):
+# Master v9 (215d US / 224d CN): 19.5 GB US / 4.5 GB CN (+21.5% / +25.7% vs frozen v8.0 16.0 / 3.8)
+FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
+    "v8": {"US": 16.0, "CN": 3.8},
+    "v9": {"US": 19.5, "CN": 4.5},
+}
+FULL_HISTORY_PRELOAD_GB: dict[str, float] = dict(FULL_HISTORY_PRELOAD_GB_BY_VERSION["v9"])
+PHYS_DIM_BY_VERSION: dict[str, dict[str, int]] = {
+    "v8": {"US": 169, "CN": 169},
+    "v9": {"US": 215, "CN": 224},
 }
 
 BASE_5_FAMILIES: tuple[str, ...] = (
@@ -446,6 +462,13 @@ def compute_shared_dataset_fingerprint(
     )
     if eff_v8_sha:
         h.update(f"|master_v8:{eff_v8_sha}".encode())
+    d9_dims = splits.get("daily_v9_dims")
+    if (
+        isinstance(d9_dims, list | tuple)
+        and len(d9_dims) == 2
+        and (int(d9_dims[0]) > 0 or int(d9_dims[1]) > 0)
+    ):
+        h.update(f"|daily_v9:{int(d9_dims[0])}:{int(d9_dims[1])}".encode())
     return DatasetFingerprint(
         market=market,
         regime=regime,
@@ -525,6 +548,40 @@ def _build_partial_history_splits(
     return partial_splits, n_part
 
 
+def resolve_phys_dim(
+    market: str = "US",
+    dataset_version: str = "v9",
+    phys_dim: int | None = None,
+) -> int:
+    """Resolve canonical stacked `physics_v4` feature width (`215d` US / `224d` CN in Master v9)."""
+    if phys_dim is not None:
+        return max(1, int(phys_dim))
+    ver = str(dataset_version).strip().lower()
+    if ver not in PHYS_DIM_BY_VERSION:
+        raise ValueError(f"Unsupported dataset_version={dataset_version!r}; expected 'v8' or 'v9'")
+    mkt = str(market).strip().upper()
+    return PHYS_DIM_BY_VERSION[ver].get(mkt, PHYS_DIM_BY_VERSION[ver]["US"])
+
+
+def resolve_preload_gb(
+    market: str = "US",
+    dataset_version: str = "v9",
+    *,
+    n_assets: int | None = None,
+) -> float:
+    """Resolve eager full-history GPU preload footprint (GB/worker) for Master v9 vs v8.0."""
+    ver = str(dataset_version).strip().lower()
+    if ver not in FULL_HISTORY_PRELOAD_GB_BY_VERSION:
+        raise ValueError(f"Unsupported dataset_version={dataset_version!r}; expected 'v8' or 'v9'")
+    mkt = str(market).strip().upper()
+    base = FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver].get(
+        mkt, FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver]["US"]
+    )
+    if mkt == "US" and n_assets is not None and int(n_assets) > 4213:
+        return round(base * (float(n_assets) / 4213.0), 2)
+    return float(base)
+
+
 def estimate_fp32_vram_gb(
     *,
     hidden_dim: int,
@@ -533,24 +590,36 @@ def estimate_fp32_vram_gb(
     num_experts: int,
     n_assets: int,
     gradient_checkpointing: bool = False,
+    phys_dim: int | None = None,
+    market: str = "US",
+    dataset_version: str = "v9",
 ) -> float:
-    """Physically grounded strict-FP32 peak VRAM estimator (GB) with #598 wide-model margin.
+    """Physically grounded strict-FP32 peak VRAM estimator (GB) with Master v9 `215d/224d` scaling.
 
-    Models exact FP32 `param + grad + AdamW (m, v) = 16 bytes/param` plus `O(N * D * L)`
-    activations (reduced ONLY when `gradient_checkpointing=True` by real Wave-7I measured
-    `SelectiveCkpt` `0.547x` `-45.3%`; NEVER discounts weights/AdamW or when
-    `gradient_checkpointing=False`!) and conservative allocator fragmentation headroom.
+    Models exact FP32 `param + grad + AdamW (m, v) = 16 bytes/param` (including input-projection
+    `O(phys_dim * D)` parameters) plus `O(N * D * L)` + `O(N * phys_dim)` activations (reduced ONLY
+    when `gradient_checkpointing=True` by real Wave-7I measured `SelectiveCkpt` `0.547x` `-45.3%`;
+    NEVER discounts weights/AdamW or when `gradient_checkpointing=False`!) and conservative
+    allocator fragmentation headroom.
     """
     d_val = max(32, int(hidden_dim))
     n_layers = max(1, int(backbone_layers))
     k_val = max(1, int(tabm_k))
     e_val = max(1, int(num_experts))
     n_val = max(1, int(n_assets))
+    p_dim = resolve_phys_dim(market=market, dataset_version=dataset_version, phys_dim=phys_dim)
 
-    params_count = (24.0 * float(n_layers) + 6.0 * float(e_val)) * float(d_val * d_val) + 6.0e6
+    input_proj_params = (4.0 + 0.5 * float(k_val)) * float(p_dim) * float(d_val)
+    params_count = (
+        (24.0 * float(n_layers) + 6.0 * float(e_val)) * float(d_val * d_val)
+        + input_proj_params
+        + 6.0e6
+    )
     param_opt_gb = (16.0 * params_count) / float(1024**3)
-    act_gb = (float(n_val) * float(d_val) * float(n_layers) * (180.0 + 3.5 * float(k_val)) * 4.0)
-    act_gb /= float(1024**3)
+    input_act_gb = (float(n_val) * float(p_dim) * 16.0 * 4.0) / float(1024**3)
+    act_gb = (
+        float(n_val) * float(d_val) * float(n_layers) * (180.0 + 3.5 * float(k_val)) * 4.0
+    ) / float(1024**3) + input_act_gb
     if bool(gradient_checkpointing):
         act_gb *= SELECTIVE_CKPT_ACT_FACTOR
     frag_margin = 1.25 if d_val >= 768 else 1.05
@@ -567,17 +636,28 @@ def compute_autosize_vram_guard(
     market: str,
     usable_vram_gb: float = SM120_SAFE_VRAM_CEILING_GB,
     hardware_target: str = "sm_120",
+    dataset_version: str = "v9",
+    phys_dim: int | None = None,
 ) -> dict[str, Any]:
-    """Compute zero-OOM VRAM plan enforcing `<= 84.0 GB / 96.0 GB` on `sm_120`.
+    """Compute zero-OOM VRAM plan enforcing `<= 84.0 GB` on `sm_120` & `<= 54.0 GB` on `sm_121`.
 
-    Automatically enables `gradient_checkpointing=True` AND `ZeroCopySessionStore` streaming
-    for wide models (`D >= 768` or whenever preload + worker exceeds `usable_vram_gb`).
+    Automatically enables bit-exact `gradient_checkpointing=True` AND `ZeroCopySessionStore`
+    streaming (`0.02 GB` double-buffered vs `19.5 GB` US / `4.5 GB` CN Master v9 eager preload)
+    for wide models (`D >= 768`), unified-memory `sm_121` (`US D >= 256`, preload always OFF), or
+    whenever preload + worker exceeds `usable_vram_gb`.
     """
-    eff_cap = (
-        min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
-        if str(hardware_target) == "sm_120"
-        else float(usable_vram_gb)
-    )
+    hw_s = str(hardware_target).strip().lower()
+    is_gb10 = hw_s == "sm_121"
+    mkt_u = str(market).strip().upper()
+    ver = str(dataset_version).strip().lower()
+    eff_phys_dim = resolve_phys_dim(market=mkt_u, dataset_version=ver, phys_dim=phys_dim)
+    if hw_s == "sm_120":
+        eff_cap = min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
+    elif is_gb10:
+        eff_cap = min(float(usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
+    else:
+        eff_cap = float(usable_vram_gb)
+
     raw_vram = estimate_fp32_vram_gb(
         hidden_dim=hidden_dim,
         backbone_layers=backbone_layers,
@@ -585,8 +665,15 @@ def compute_autosize_vram_guard(
         num_experts=num_experts,
         n_assets=n_assets,
         gradient_checkpointing=False,
+        phys_dim=eff_phys_dim,
+        market=mkt_u,
+        dataset_version=ver,
     )
-    use_grad_ckpt = (int(hidden_dim) >= 768) or (raw_vram > 0.70 * eff_cap)
+    use_grad_ckpt = (
+        (int(hidden_dim) >= 768)
+        or (raw_vram > 0.70 * eff_cap)
+        or (is_gb10 and mkt_u == "US" and int(hidden_dim) >= 256)
+    )
     eff_vram = estimate_fp32_vram_gb(
         hidden_dim=hidden_dim,
         backbone_layers=backbone_layers,
@@ -594,15 +681,24 @@ def compute_autosize_vram_guard(
         num_experts=num_experts,
         n_assets=n_assets,
         gradient_checkpointing=use_grad_ckpt,
+        phys_dim=eff_phys_dim,
+        market=mkt_u,
+        dataset_version=ver,
     )
-    preload_gb = FULL_HISTORY_PRELOAD_GB.get(str(market).upper(), 16.0)
-    use_zero_copy = (int(hidden_dim) >= 768) or ((eff_vram + preload_gb) > eff_cap)
-    total_est_gb = eff_vram if use_zero_copy else round(eff_vram + preload_gb, 2)
+    preload_gb = resolve_preload_gb(market=mkt_u, dataset_version=ver, n_assets=n_assets)
+    use_zero_copy = is_gb10 or (int(hidden_dim) >= 768) or ((eff_vram + preload_gb) > eff_cap)
+    session_buf_gb = ZERO_COPY_STREAMING_VRAM_GB if use_zero_copy else preload_gb
+    total_est_gb = round(eff_vram + session_buf_gb, 2)
     return {
         "hidden_dim": int(hidden_dim),
+        "dataset_version": ver,
+        "phys_dim": int(eff_phys_dim),
         "usable_vram_cap_gb": round(eff_cap, 2),
         "raw_uncheckpointed_vram_gb": raw_vram,
         "est_peak_vram_gb": eff_vram,
+        "preload_vram_gb": round(session_buf_gb, 2),
+        "eager_preload_vram_gb": round(preload_gb, 2),
+        "zero_copy_streaming_vram_gb": ZERO_COPY_STREAMING_VRAM_GB,
         "est_total_vram_gb": total_est_gb,
         "gradient_checkpointing": bool(use_grad_ckpt),
         "gpu_preload_sessions": not use_zero_copy,
@@ -2045,12 +2141,16 @@ def _load_and_verify_external_multimodal_meta(
     if m_mkt != mkt:
         raise ValueError(f"FM-8 external multimodal mismatch: {m_mkt!r} != {mkt!r}")
     raw_max_day = data.get("max_epoch_day")
-    if raw_max_day is None or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT:
+    if (
+        raw_max_day is None
+        or isinstance(raw_max_day, bool)
+        or int(raw_max_day) >= PRE_2024_EPOCH_DAY_LIMIT
+    ):
         raise RuntimeError(
             f"HOLD-OUT SEAL VIOLATION in external multimodal manifest: "
             f"max_epoch_day={raw_max_day!r}"
         )
-    if not bool(data.get("gates_passed", False)):
+    if data.get("gates_passed") is not True:
         raise RuntimeError(f"External multimodal bundle failed prefit gates: {man_path}")
     # If full memmaps are present, also validate via canonical Wave-7J bundle loader
     reg_f = data.get("regime_memmap_file")
@@ -2102,15 +2202,20 @@ def _load_and_verify_master_v8_meta(
             f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_epoch_day={raw_max_day!r}"
         )
     max_date = data.get("max_date")
-    if (
-        isinstance(max_date, str)
-        and len(max_date) >= 4
-        and max_date[:4].isdigit()
-        and int(max_date[:4]) >= 2024
-    ):
-        raise RuntimeError(
-            f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_date={max_date!r}"
-        )
+    if max_date is not None:
+        if not isinstance(max_date, str):
+            raise RuntimeError(
+                f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_date={max_date!r}"
+            )
+        max_date_s = max_date.strip()
+        if (
+            len(max_date_s) < 10
+            or not max_date_s[:4].isdigit()
+            or max_date_s[:10] >= "2024-01-01"
+        ):
+            raise RuntimeError(
+                f"HOLD-OUT SEAL VIOLATION in master v8 manifest: max_date={max_date!r}"
+            )
     if data.get("gates_passed") is not True:
         raise RuntimeError(f"Master v8 bundle failed prefit gates: {man_path}")
 
@@ -2124,6 +2229,40 @@ def _load_and_verify_master_v8_meta(
         "fundamental_staleness_days",
         "universe_index",
     )
+    idx_rel = files_map.get("universe_index") if isinstance(files_map, Mapping) else None
+    idx_path = (base / str(idx_rel)) if idx_rel else (base / f"universe_index_{mkt}.npz")
+    if idx_path.is_file():
+        from mars_titan.data.external_multimodal_harvester_sota import (
+            SealedHoldoutViolationError,
+        )
+
+        with np.load(idx_path, allow_pickle=False) as iz:
+            if "session_epochs" not in iz:
+                raise ValueError(f"Master v8/v9 universe_index missing session_epochs: {idx_path}")
+            raw_ep = np.asarray(iz["session_epochs"])
+            if raw_ep.ndim != 1 or len(raw_ep) <= 0:
+                raise ValueError(
+                    f"Master v8/v9 universe_index empty/malformed session_epochs in {idx_path}: "
+                    f"shape={raw_ep.shape}"
+                )
+            if raw_ep.dtype == np.bool_ or not np.issubdtype(raw_ep.dtype, np.integer):
+                raise ValueError(
+                    f"Master v8/v9 universe_index session_epochs must have integer dtype in "
+                    f"{idx_path}, got {raw_ep.dtype}"
+                )
+            raw_n_sess = data.get("n_sessions")
+            if raw_n_sess is not None:
+                if isinstance(raw_n_sess, bool) or int(raw_n_sess) != len(raw_ep):
+                    raise ValueError(
+                        f"Master v8/v9 session_epochs length {len(raw_ep)} != "
+                        f"manifest n_sessions={raw_n_sess!r} in {idx_path}"
+                    )
+            max_idx_ep = int(np.max(raw_ep))
+            if max_idx_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+                raise SealedHoldoutViolationError(
+                    f"HOLD-OUT SEAL VIOLATION in {idx_path}: "
+                    f"max(session_epochs)={max_idx_ep} >= {PRE_2024_EPOCH_DAY_LIMIT}"
+                )
     if isinstance(files_map, Mapping):
         present_flags = [
             bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
@@ -2139,7 +2278,7 @@ def _load_and_verify_master_v8_meta(
                 k for k, ok in zip(req_keys, present_flags, strict=True) if not ok
             ]
             raise FileNotFoundError(
-                f"Master v8 bundle incomplete in {base}; missing files for keys={missing}"
+                f"Master v8/v9 bundle incomplete in {base}; missing files for keys={missing}"
             )
     return dict(data)
 
@@ -2150,8 +2289,9 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
     Materializes ONE session dict on demand (`O(N * F)` instead of holding full 24-year
     `6037 x 4213` dense tensors in RAM) while fusing D3 (`[T, N, F_d3]`), optional
     NoisePurity (`[T, N, F_np]`), optional Wave-7J External Multimodal
-    (`regime [T_e, 28]` + `asset [T_e, N_e, 12]`), and optional Wave-8A Master v8
+    (`regime [T_e, 28]` + `asset [T_e, N_e, 12]`), and optional Master v8/v9
     (`charts [T_8, N_8, 16]` + `fund [T_8, N_8, 12]` + `news [T_8, N_8, 8]` + `macro [T_8, 44]` +
+    optional `daily_v9_regime [T_8, R_v9]` + `daily_v9_asset [T_8, N_8, A_v9]` +
     honest `modality_observed_masks [T_8, N_8, 5]`) strictly causally!
     """
 
@@ -2176,6 +2316,8 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
         v8_obs_mm: np.ndarray | None = None,
         v8_day_to_row: Mapping[int, int] | None = None,
         v8_asset_cols: np.ndarray | None = None,
+        v9_daily_reg_mm: np.ndarray | None = None,
+        v9_daily_ass_mm: np.ndarray | None = None,
     ) -> None:
         self._indices = np.asarray(indices, dtype=np.int64)
         self._session_epochs = np.asarray(session_epochs, dtype=np.int64)
@@ -2195,6 +2337,8 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
         self._v8_obs_mm = v8_obs_mm
         self._v8_day_to_row = dict(v8_day_to_row) if v8_day_to_row is not None else {}
         self._v8_asset_cols = v8_asset_cols
+        self._v9_daily_reg_mm = v9_daily_reg_mm
+        self._v9_daily_ass_mm = v9_daily_ass_mm
 
         name_to_idx = {n: i for i, n in enumerate(self._d3_names)}
         f_d3 = int(d3_mm.shape[-1])
@@ -2276,13 +2420,15 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
         v8_f = int(self._v8_fund_mm.shape[-1]) if self._v8_fund_mm is not None else 0
         v8_n = int(self._v8_news_mm.shape[-1]) if self._v8_news_mm is not None else 0
         v8_m = int(self._v8_macro_mm.shape[-1]) if self._v8_macro_mm is not None else 0
+        v9_r = int(self._v9_daily_reg_mm.shape[-1]) if self._v9_daily_reg_mm is not None else 0
+        v9_a = int(self._v9_daily_ass_mm.shape[-1]) if self._v9_daily_ass_mm is not None else 0
         return {
             "prices_dim": int(len(self._px_cols)),
             "fundamentals_dim": int(len(self._fund_cols)),
             "macro_dim": 4 + ext_r,
             "news_dim": int(len(self._news_cols)),
             "charts_dim": int(len(self._chart_cols)),
-            "physics_dim": f_d3 + f_np + ext_r + ext_a + v8_c + v8_f + v8_n + v8_m,
+            "physics_dim": f_d3 + f_np + ext_r + ext_a + v8_c + v8_f + v8_n + v8_m + v9_r + v9_a,
             "context_dim": 8,
             "exposures_dim": 4,
             "rmt_dim": int(len(self._rmt_cols)),
@@ -2438,6 +2584,34 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
                                 np.asarray(self._v8_obs_mm[v8_row, v8_c_idx], dtype=np.uint8) > 0
                             )
             phys_parts.extend((c_blk, f_blk, n_blk, m_blk))
+            if self._v9_daily_reg_mm is not None:
+                r9_dim = int(self._v9_daily_reg_mm.shape[-1])
+                r9_blk = np.zeros((n_a, r9_dim), dtype=np.float32)
+                if v8_row >= 0:
+                    r9_v = np.nan_to_num(
+                        np.asarray(self._v9_daily_reg_mm[v8_row], dtype=np.float32),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    r9_blk[:] = r9_v[None, :]
+                phys_parts.append(r9_blk)
+            if self._v9_daily_ass_mm is not None:
+                a9_dim = int(self._v9_daily_ass_mm.shape[-1])
+                a9_blk = np.zeros((n_a, a9_dim), dtype=np.float32)
+                if v8_row >= 0 and self._v8_asset_cols is not None:
+                    ok_v9 = self._v8_asset_cols >= 0
+                    if np.any(ok_v9):
+                        a9_blk[ok_v9] = np.nan_to_num(
+                            np.asarray(
+                                self._v9_daily_ass_mm[v8_row, self._v8_asset_cols[ok_v9]],
+                                dtype=np.float32,
+                            ),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+                phys_parts.append(a9_blk)
 
         mc = np.concatenate(mc_parts, axis=-1).astype(np.float32)
         phys = np.concatenate(phys_parts, axis=-1).astype(np.float32)
@@ -2553,6 +2727,8 @@ class LazyMemmapSessionSequence(Sequence[dict[str, torch.Tensor]]):
                 v8_obs_mm=self._v8_obs_mm,
                 v8_day_to_row=self._v8_day_to_row,
                 v8_asset_cols=self._v8_asset_cols,
+                v9_daily_reg_mm=self._v9_daily_reg_mm,
+                v9_daily_ass_mm=self._v9_daily_ass_mm,
             )
         t_idx = int(self._indices[int(index)])
         return self._build_session(t_idx)
@@ -2593,7 +2769,7 @@ def load_full_history_splits_from_d3_manifest(
         man_p, market=mkt, expect_noise_purity=eff_expect_np
     )
     assert d3_meta is not None
-    if "gates_passed" in d3_meta and not bool(d3_meta["gates_passed"]):
+    if "gates_passed" in d3_meta and d3_meta["gates_passed"] is not True:
         raise RuntimeError(f"D3 manifest failed prefit gates: {man_p}")
 
     eff_label_horizon = int(label_horizon)
@@ -2697,9 +2873,13 @@ def load_full_history_splits_from_d3_manifest(
     v8_news_mm: np.ndarray | None = None
     v8_macro_mm: np.ndarray | None = None
     v8_obs_mm: np.ndarray | None = None
+    v9_daily_reg_mm: np.ndarray | None = None
+    v9_daily_ass_mm: np.ndarray | None = None
     v8_day_to_row: dict[int, int] = {}
     v8_asset_cols: np.ndarray | None = None
     master_v8_dims: tuple[int, int, int, int] | None = None
+    daily_v9_dims: tuple[int, int] | None = None
+    master_v8_schema_version: str | None = None
     if master_v8_dir is not None and str(master_v8_dir).strip() and not innovations_off:
         master_v8_meta = _load_and_verify_master_v8_meta(Path(master_v8_dir), market=mkt)
         from mars_titan.data.multimodal_gap_filler_v8_sota import (
@@ -2712,6 +2892,9 @@ def load_full_history_splits_from_d3_manifest(
         v8_news_mm = v8_bundle["news_v8"]
         v8_macro_mm = v8_bundle["macro_v8_regime"]
         v8_obs_mm = v8_bundle["modality_observed_masks"]
+        v9_daily_reg_mm = v8_bundle.get("daily_v9_regime")
+        v9_daily_ass_mm = v8_bundle.get("daily_v9_asset")
+        master_v8_schema_version = str(v8_bundle.get("schema_version", ""))
         v8_epochs = np.asarray(v8_bundle["session_epochs"], dtype=np.int64)
         v8_day_to_row = {int(d): i for i, d in enumerate(v8_epochs.tolist())}
         v8_t_map = {str(t): j for j, t in enumerate(v8_bundle["tickers"])}
@@ -2722,6 +2905,10 @@ def load_full_history_splits_from_d3_manifest(
             int(v8_news_mm.shape[-1]),
             int(v8_macro_mm.shape[-1]),
         )
+        r9_d = int(v9_daily_reg_mm.shape[-1]) if v9_daily_reg_mm is not None else 0
+        a9_d = int(v9_daily_ass_mm.shape[-1]) if v9_daily_ass_mm is not None else 0
+        if r9_d > 0 or a9_d > 0:
+            daily_v9_dims = (r9_d, a9_d)
 
     # Asset selection (0 = uncapped full universe!)
     if int(max_assets) > 0 and int(max_assets) < n_assets_total:
@@ -2788,6 +2975,8 @@ def load_full_history_splits_from_d3_manifest(
         v8_obs_mm=v8_obs_mm,
         v8_day_to_row=v8_day_to_row,
         v8_asset_cols=v8_asset_cols,
+        v9_daily_reg_mm=v9_daily_reg_mm,
+        v9_daily_ass_mm=v9_daily_ass_mm,
     )
     train_seq = LazyMemmapSessionSequence(
         indices=np.arange(tr_start, tr_end, dtype=np.int64), **common_kw
@@ -2823,6 +3012,8 @@ def load_full_history_splits_from_d3_manifest(
         ),
         "master_v8_meta": master_v8_meta,
         "master_v8_dims": master_v8_dims,
+        "daily_v9_dims": daily_v9_dims,
+        "master_v8_schema_version": master_v8_schema_version,
         "label_horizon": eff_label_horizon,
         "purge_days": eff_purge,
         "embargo_days": eff_embargo,
@@ -2956,7 +3147,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_vram_cap = (
         min(float(args.usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
         if str(args.hardware_target) == "sm_120"
-        else float(args.usable_vram_gb)
+        else (
+            min(float(args.usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
+            if str(args.hardware_target) == "sm_121"
+            else float(args.usable_vram_gb)
+        )
     )
 
     results: dict[str, Any] = {}

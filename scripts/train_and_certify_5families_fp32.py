@@ -55,9 +55,20 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-import numpy as np
-import torch
-from torch import nn
+# Wave-9G: Zero-fragmentation CUDA VMM allocator (native expandable_segments eliminates
+# variable-N_t slab fragmentation on both sm_121 unified RAM and sm_120 GDDR7 with ZERO
+# inner-loop syncs or throughput loss). Must be set BEFORE torch / CUDA initialization.
+DEFAULT_PYTORCH_CUDA_ALLOC_CONF: str = (
+    "expandable_segments:True,garbage_collection_threshold:0.6"
+)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_PYTORCH_CUDA_ALLOC_CONF)
+
+SM121_DEFAULT_MEMORY_FRACTION_US: float = 0.45
+SM121_DEFAULT_MEMORY_FRACTION_CN: float = 0.55
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from torch import nn  # noqa: E402
 
 # Polite CPU thread discipline on shared host
 torch.set_num_threads(2)
@@ -908,11 +919,18 @@ def attach_external_multimodal_to_splits(
                             neginf=0.0,
                         )
             ext_t = torch.from_numpy(np.concatenate((reg_blk, ass_blk), axis=-1))
-            sess["physics_v4"] = torch.cat((phys, ext_t.to(dtype=phys.dtype)), dim=-1)
+            new_phys = torch.cat((phys, ext_t.to(dtype=phys.dtype)), dim=-1)
+            sess["physics_v4"] = new_phys
+            del phys, new_phys, ext_t, reg_blk, ass_blk
+        gc.collect()
+
+    ext_sha = str(bundle["dataset_sha256"])
+    del bundle, reg_mm, ass_mm, ext_epochs, ext_tickers, day_to_row, ticker_to_col
+    gc.collect()
 
     splits["dims"] = dict(splits["dims"])
     splits["dims"]["physics_dim"] = int(splits["dims"]["physics_dim"]) + r_dim + a_dim
-    splits["external_multimodal_sha256"] = str(bundle["dataset_sha256"])
+    splits["external_multimodal_sha256"] = ext_sha
     splits["external_multimodal_dims"] = (r_dim, a_dim)
     return splits
 
@@ -923,7 +941,7 @@ def attach_master_v8_to_splits(
     *,
     market: str,
 ) -> dict[str, Any]:
-    """Fail-closed fusion of verified Wave-8A Master v8 5-modality tensors (80 FP32 dims)."""
+    """Fail-closed fusion of verified Master v8/v9 tensors (80d core + optional daily_v9)."""
     if master_v8_dir is None or not str(master_v8_dir).strip():
         return splits
     from mars_titan.data.multimodal_gap_filler_v8_sota import load_master_multimodal_v8_bundle
@@ -935,6 +953,8 @@ def attach_master_v8_to_splits(
     news_mm = bundle["news_v8"]  # [T, N_u, 8]
     macro_mm = bundle["macro_v8_regime"]  # [T, 44]
     obs_mm = bundle["modality_observed_masks"]  # [T, N_u, 5]
+    d9_reg_mm = bundle.get("daily_v9_regime")  # optional [T, R_v9]
+    d9_ass_mm = bundle.get("daily_v9_asset")  # optional [T, N_u, A_v9]
     v8_epochs = np.asarray(bundle["session_epochs"], dtype=np.int32)
     v8_tickers = [str(t) for t in bundle["tickers"]]
     day_to_row = {int(d): i for i, d in enumerate(v8_epochs.tolist())}
@@ -942,7 +962,9 @@ def attach_master_v8_to_splits(
     f_dim = int(funds_mm.shape[-1])
     n_dim = int(news_mm.shape[-1])
     m_dim = int(macro_mm.shape[-1])
-    add_dim = c_dim + f_dim + n_dim + m_dim
+    r9_dim = int(d9_reg_mm.shape[-1]) if d9_reg_mm is not None else 0
+    a9_dim = int(d9_ass_mm.shape[-1]) if d9_ass_mm is not None else 0
+    add_dim = c_dim + f_dim + n_dim + m_dim + r9_dim + a9_dim
 
     sp_tickers = splits.get("tickers")
     ticker_to_col: np.ndarray | None = None
@@ -961,12 +983,22 @@ def attach_master_v8_to_splits(
             f_blk = np.zeros((n_a, f_dim), dtype=np.float32)
             n_blk = np.zeros((n_a, n_dim), dtype=np.float32)
             m_blk = np.zeros((n_a, m_dim), dtype=np.float32)
+            r9_blk = np.zeros((n_a, r9_dim), dtype=np.float32) if r9_dim > 0 else None
+            a9_blk = np.zeros((n_a, a9_dim), dtype=np.float32) if a9_dim > 0 else None
             obs_blk: np.ndarray | None = None
             if d_row >= 0:
                 m_v = np.nan_to_num(
                     np.asarray(macro_mm[d_row], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
                 )
                 m_blk[:] = m_v[None, :]
+                if r9_blk is not None and d9_reg_mm is not None:
+                    r9_v = np.nan_to_num(
+                        np.asarray(d9_reg_mm[d_row], dtype=np.float32),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    r9_blk[:] = r9_v[None, :]
                 if ticker_to_col is not None and "asset_ids" in sess:
                     aids = sess["asset_ids"].detach().cpu().numpy().astype(np.int64)
                     in_rng = (aids >= 0) & (aids < len(ticker_to_col))
@@ -992,12 +1024,26 @@ def attach_master_v8_to_splits(
                             posinf=0.0,
                             neginf=0.0,
                         )
+                        if a9_blk is not None and d9_ass_mm is not None:
+                            a9_blk[ok_c] = np.nan_to_num(
+                                np.asarray(d9_ass_mm[d_row, cols[ok_c]], dtype=np.float32),
+                                nan=0.0,
+                                posinf=0.0,
+                                neginf=0.0,
+                            )
                         obs_blk = np.zeros((n_a, int(obs_mm.shape[-1])), dtype=np.float32)
                         obs_blk[ok_c] = (
                             np.asarray(obs_mm[d_row, cols[ok_c]], dtype=np.uint8) > 0
                         ).astype(np.float32)
-            v8_t = torch.from_numpy(np.concatenate((c_blk, f_blk, n_blk, m_blk), axis=-1))
-            sess["physics_v4"] = torch.cat((phys, v8_t.to(dtype=phys.dtype)), dim=-1)
+            v8_parts: list[np.ndarray] = [c_blk, f_blk, n_blk, m_blk]
+            if r9_blk is not None:
+                v8_parts.append(r9_blk)
+            if a9_blk is not None:
+                v8_parts.append(a9_blk)
+            v8_t = torch.from_numpy(np.concatenate(v8_parts, axis=-1))
+            new_phys = torch.cat((phys, v8_t.to(dtype=phys.dtype)), dim=-1)
+            sess["physics_v4"] = new_phys
+            del phys, new_phys, v8_t, v8_parts, c_blk, f_blk, n_blk, m_blk, r9_blk, a9_blk
             if obs_blk is not None:
                 obs_t = torch.from_numpy(obs_blk)
                 for mk_key in ("modality_mask", "modality_present"):
@@ -1007,14 +1053,39 @@ def attach_master_v8_to_splits(
                         and int(sess[mk_key].shape[0]) == n_a
                         and int(sess[mk_key].shape[1]) == int(obs_t.shape[1])
                     ):
+                        old_mk = sess[mk_key]
                         sess[mk_key] = torch.maximum(
-                            sess[mk_key].float(), obs_t.to(dtype=torch.float32)
-                        ).to(dtype=sess[mk_key].dtype)
+                            old_mk.float(), obs_t.to(dtype=torch.float32)
+                        ).to(dtype=old_mk.dtype)
+                        del old_mk
+                del obs_t, obs_blk
+        gc.collect()
+
+    v8_sha = str(bundle["dataset_sha256"])
+    v8_schema = str(bundle.get("schema_version", ""))
+    del (
+        bundle,
+        charts_mm,
+        funds_mm,
+        news_mm,
+        macro_mm,
+        obs_mm,
+        d9_reg_mm,
+        d9_ass_mm,
+        v8_epochs,
+        v8_tickers,
+        day_to_row,
+        ticker_to_col,
+    )
+    gc.collect()
 
     splits["dims"] = dict(splits["dims"])
     splits["dims"]["physics_dim"] = int(splits["dims"]["physics_dim"]) + add_dim
-    splits["master_v8_sha256"] = str(bundle["dataset_sha256"])
+    splits["master_v8_sha256"] = v8_sha
     splits["master_v8_dims"] = (c_dim, f_dim, n_dim, m_dim)
+    splits["master_v8_schema_version"] = v8_schema
+    if r9_dim > 0 or a9_dim > 0:
+        splits["daily_v9_dims"] = (r9_dim, a9_dim)
     return splits
 
 
@@ -1670,8 +1741,14 @@ def _iter_dev_sessions(
     if use_pinned:
         from mars_titan.models.mmarrs.hardware_blackwell import iter_sessions_h2d
 
-        for b_gpu in iter_sessions_h2d(list(sessions), dev, use_pinned=True):
-            yield _normalize_dev_batch(b_gpu)
+        if hasattr(sessions, "iter_pinned_h2d") or isinstance(sessions, list | tuple):
+            for b_gpu in iter_sessions_h2d(sessions, dev, use_pinned=True):
+                yield _normalize_dev_batch(b_gpu)
+        else:
+            # Lazy memmap sequence (e.g. LazyMemmapSessionSequence): stream 1 session at a time
+            # instead of calling list(sessions) (~19.5 GB/worker eager host-RAM spike on US v9!).
+            for s_cpu in sessions:
+                yield _session_to_dev(s_cpu, dev)
     else:
         for s_cpu in sessions:
             yield _session_to_dev(s_cpu, dev)
@@ -2689,6 +2766,59 @@ def _run_causal_jepa_pretraining(
     )
 
 
+def resolve_cuda_memory_fraction(
+    cuda_memory_fraction: float,
+    *,
+    hardware_target: str,
+    market: str,
+) -> float | None:
+    """Resolve per-process CUDA memory cap (`0.0` = auto: `0.45` US / `0.55` CN on `sm_121`)."""
+    if isinstance(cuda_memory_fraction, bool):
+        raise ValueError(
+            f"--cuda-memory-fraction must be float in [0.0, 1.0], got bool {cuda_memory_fraction!r}"
+        )
+    frac = float(cuda_memory_fraction)
+    if not math.isfinite(frac) or not (0.0 <= frac <= 1.0):
+        raise ValueError(
+            f"--cuda-memory-fraction must be finite in [0.0, 1.0], got {cuda_memory_fraction!r}"
+        )
+    if frac > 0.0:
+        return frac
+    if str(hardware_target).strip().lower() == "sm_121":
+        return (
+            SM121_DEFAULT_MEMORY_FRACTION_CN
+            if str(market).strip().upper() == "CN"
+            else SM121_DEFAULT_MEMORY_FRACTION_US
+        )
+    return None
+
+
+def resolve_gradient_checkpointing(
+    gradient_checkpointing: bool | None,
+    *,
+    hardware_target: str,
+    market: str,
+    hidden_dim: int,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve selective gradient checkpointing (auto-ON on sm_121 US D >= 256 unless opted out)."""
+    if gradient_checkpointing is True:
+        return True
+    if gradient_checkpointing is False:
+        return False
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get("MARS_TITAN_GRADIENT_CHECKPOINTING", "")).strip().lower()
+    if raw_env in ("1", "true", "yes"):
+        return True
+    if raw_env in ("0", "false", "no"):
+        return False
+    return (
+        str(hardware_target).strip().lower() == "sm_121"
+        and str(market).strip().upper() == "US"
+        and int(hidden_dim) >= 256
+    )
+
+
 def run_super_champion_trial(
     *,
     champion_id: str,
@@ -2732,7 +2862,8 @@ def run_super_champion_trial(
     enable_interloop: bool | None = None,
     enable_conscious: bool | None = None,
     enable_gauge: bool | None = None,
-    gradient_checkpointing: bool = False,
+    gradient_checkpointing: bool | None = None,
+    cuda_memory_fraction: float = 0.0,
     interloop_k: int | None = None,
     noise_deadzone_w: float | None = None,
     w_crps: float | None = None,
@@ -2791,10 +2922,16 @@ def run_super_champion_trial(
         if not eff_mm_ov and os.environ.get("MARS_TITAN_MANIFEST_MM_ARM", "").strip():
             eff_mm_ov = os.environ["MARS_TITAN_MANIFEST_MM_ARM"].strip()
 
-    eff_grad_ckpt = bool(
-        gradient_checkpointing
-        or os.environ.get("MARS_TITAN_GRADIENT_CHECKPOINTING", "").strip().lower()
-        in ("1", "true", "yes")
+    eff_grad_ckpt = resolve_gradient_checkpointing(
+        gradient_checkpointing,
+        hardware_target=bw_profile.target,
+        market=market,
+        hidden_dim=int(hidden_dim),
+    )
+    eff_cuda_mem_frac = resolve_cuda_memory_fraction(
+        cuda_memory_fraction,
+        hardware_target=bw_profile.target,
+        market=market,
     )
     eff_interloop_k: int | None = (
         max(1, min(3, int(interloop_k))) if interloop_k is not None else None
@@ -2854,6 +2991,9 @@ def run_super_champion_trial(
     is_cuda = dev.type == "cuda"
 
     bw_applied = apply_blackwell_fp32_profile(bw_profile, apply_env=True, device=dev)
+    if is_cuda and eff_cuda_mem_frac is not None:
+        dev_idx = 0 if dev.index is None else int(dev.index)
+        torch.cuda.set_per_process_memory_fraction(eff_cuda_mem_frac, dev_idx)
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
 
@@ -3851,6 +3991,10 @@ def run_super_champion_trial(
                     ck_tmp,
                 )
                 ck_tmp.replace(last_ckpt_p)
+            # Wave-9G: On sm_121 unified memory, release cached CUDA allocator blocks ONLY at
+            # epoch boundaries (ZERO inner-loop host syncs!) so fragmented pages return to OS.
+            if is_cuda and bw_profile.target == "sm_121":
+                torch.cuda.empty_cache()
             if should_stop_now:
                 break
     finally:
@@ -4146,7 +4290,10 @@ def run_super_champion_trial(
             else None
         ),
         master_v8_sha256=splits.get("master_v8_sha256"),
+        gradient_checkpointing_enabled=bool(eff_grad_ckpt),
         gradient_checkpointing_blocks=grad_ckpt_blocks,
+        cuda_memory_fraction=eff_cuda_mem_frac,
+        pytorch_cuda_alloc_conf=os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
         node_id=str(node_id),
         gpu_preload_sessions=bool(gpu_preload_sessions and is_cuda),
         artifact_run_dir=str(run_art_dir) if run_art_dir is not None else None,
@@ -5430,6 +5577,11 @@ def run_production_campaign(args: argparse.Namespace) -> None:
         args.hardware_target,
         precision=args.precision,  # type: ignore[arg-type]
     )
+    resolve_cuda_memory_fraction(
+        float(getattr(args, "cuda_memory_fraction", 0.0)),
+        hardware_target=bw_profile.target,
+        market="US",
+    )
     global ENRICH_DIR
     if getattr(args, "enrich_dir", "").strip():
         ENRICH_DIR = Path(args.enrich_dir.strip())
@@ -5676,7 +5828,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     enable_interloop=cid_run_interloop,
                     enable_conscious=cid_run_conscious,
                     enable_gauge=cid_run_gauge,
-                    gradient_checkpointing=bool(getattr(args, "gradient_checkpointing", False)),
+                    gradient_checkpointing=getattr(args, "gradient_checkpointing", None),
+                    cuda_memory_fraction=float(getattr(args, "cuda_memory_fraction", 0.0)),
                     interloop_k=getattr(args, "interloop_k", None),
                     noise_deadzone_w=getattr(args, "noise_deadzone_w", None),
                     w_crps=getattr(args, "w_crps", None),
@@ -5995,8 +6148,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--gradient-checkpointing",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable real selective gradient checkpointing (use_reentrant=False) for D >= 768",
+        default=None,
+        help=(
+            "Enable bit-exact selective gradient checkpointing (use_reentrant=False); "
+            "default None = auto (ON for sm_121 US D >= 256); "
+            "pass --no-gradient-checkpointing to opt out"
+        ),
+    )
+    ap.add_argument(
+        "--cuda-memory-fraction",
+        type=float,
+        default=0.0,
+        help=(
+            "Per-process CUDA memory fraction in (0, 1]; 0.0 = auto "
+            "(on sm_121 DGX GB10 unified memory: 0.45 US / 0.55 CN to prevent OS swap)"
+        ),
     )
     ap.add_argument("--interloop-k", type=int, default=None, help="Bounded loop depth in [1, 3]")
     ap.add_argument("--noise-deadzone-w", type=float, default=None, help="Wave-7A deadzone weight")

@@ -4,12 +4,13 @@
 # ==============================================================================
 # Supports:
 #   - sm_120: NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7, 188 SMs, 2,000 CCU @ 13.08 CCU/h)
-#             * Default 5 MPS workers (F1..F5 packed concurrently)
-#             * PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:256
+#             * Default 5 MPS workers (F1..F5 packed concurrently, <= 84.0 GB VRAM ceiling)
+#             * PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.6
 #             * Managed nvidia-cuda-mps-control daemon with automatic EXIT cleanup trap
-#   - sm_121: NVIDIA DGX Spark GB10 (128 GB Unified LPDDR5X, 48 SMs)
-#             * Default 1 worker (max 2 safe), NEVER expandable_segments:True!
-#             * PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:64
+#   - sm_121: NVIDIA DGX Spark GB10 (121 GiB Unified LPDDR5X, 48 SMs)
+#             * Strict W=1 worker, usable VRAM <= 54 GB (45% cap), preload OFF (ZeroCopy),
+#               auto bit-exact SelectiveCkpt on US D >= 256, epoch-boundary cache flush
+#             * PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.6
 #
 # Hard Institutional Invariants:
 #   - Default precision: STRICT IEEE FP32 (NVIDIA_TF32_OVERRIDE=0, autocast=0, allow_tf32=0)
@@ -403,7 +404,7 @@ if [[ "${HARDWARE}" == "rtx_pro_6000" ]]; then
     echo "[WARN] Clamping --mps-workers ${MPS_WORKERS} -> 8 (sm_120 ceiling)" >&2
     MPS_WORKERS=8
   fi
-  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,max_split_size_mb:256"
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
   export OMP_NUM_THREADS=4
   export MKL_NUM_THREADS=4
   if [[ "${MPS_WORKERS}" -gt 1 ]]; then
@@ -411,25 +412,26 @@ if [[ "${HARDWARE}" == "rtx_pro_6000" ]]; then
   fi
 else
   HW_TARGET="sm_121"
-  USABLE_VRAM_GB=96
+  USABLE_VRAM_GB=54
   CCU_PER_HOUR="0.00"
   if [[ "${MPS_WORKERS}" -eq 0 ]]; then
     MPS_WORKERS=1
   fi
-  if [[ "${MPS_WORKERS}" -gt 2 && "${FORCE_WORKERS}" -eq 0 ]]; then
-    echo "[WARN] DGX GB10 (sm_121) supports 1-2 safe workers; clamping ${MPS_WORKERS} -> 2 (pass --force-workers to override)" >&2
-    MPS_WORKERS=2
+  if [[ "${MPS_WORKERS}" -gt 1 && "${FORCE_WORKERS}" -eq 0 ]]; then
+    echo "[WARN] Wave-9G DGX GB10 (sm_121) unified-memory guard enforces W=1 (<=54 GB); clamping ${MPS_WORKERS} -> 1 (pass --force-workers to override)" >&2
+    MPS_WORKERS=1
   fi
-  # CRITICAL GB10 INVARIANT: NEVER set expandable_segments:True on sm_121 unified memory!
-  export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:64"
+  # Wave-9G: Zero-fragmentation CUDA VMM allocator eliminates 106 GiB variable-N_t slab bloat!
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
   export OMP_NUM_THREADS=2
   export MKL_NUM_THREADS=2
+  GPU_PRELOAD_SESSIONS=0
   USE_MPS=0
 fi
 
-# Hard runtime guard verifying sm_121 NEVER carries expandable_segments
-if [[ "${HW_TARGET}" == "sm_121" && "${PYTORCH_CUDA_ALLOC_CONF}" == *"expandable_segments"* ]]; then
-  echo "[FATAL] Forbidden expandable_segments detected in PYTORCH_CUDA_ALLOC_CONF on sm_121!" >&2
+# Hard runtime guard verifying zero-fragmentation expandable_segments:True is active
+if [[ "${PYTORCH_CUDA_ALLOC_CONF}" != *"expandable_segments:True"* ]]; then
+  echo "[FATAL] Wave-9G allocator invariant violated: expandable_segments:True missing from PYTORCH_CUDA_ALLOC_CONF!" >&2
   exit 1
 fi
 
@@ -688,10 +690,13 @@ n_assets_mkt = {"US": 4213, "CN": 810}
 # Conservative FP32 ms/session baseline on sm_120 (RTX PRO 6000) vs sm_121 (GB10) at D=256
 base_ms_sess = {"sm_120": 42.0, "sm_121": 135.0}
 ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
-# #598 Hard 84.0 GB safety floor on 96 GB sm_120 (>= 12.0 GB headroom)
-usable_vram_gb = min(84.0, round(96.0 * target_vram_util, 2)) if hw_target == "sm_120" else 96.0
+# #598 / Wave-9G Hard 84.0 GB safety floor on 96 GB sm_120 & <= 54.0 GB unified cap on sm_121
+usable_vram_gb = min(84.0, round(96.0 * target_vram_util, 2)) if hw_target == "sm_120" else 54.0
 prec_mult = 1.0 if precision == "fp32_strict" else 0.72
-preload_gb_per_mkt = {"US": 18.0, "CN": 2.6}
+# Wave-9G exact conservative Master v9 (215d US / 224d CN) eager preload vs 0.02 GB ZeroCopy
+preload_gb_per_mkt = {"US": 19.5, "CN": 4.5}
+phys_dim_per_mkt = {"US": 215, "CN": 224}
+zero_copy_buf_gb = 0.02
 
 total_gpu_hours = 0.0
 peak_serial_vram_gb = 0.0
@@ -701,6 +706,7 @@ max_preload_gb = max(preload_gb_per_mkt[m] for m in markets) if gpu_preload_req 
 for mkt in markets:
     n_sess = sessions_per_mkt[mkt]
     n_ass = n_assets_mkt[mkt]
+    phys_dim = phys_dim_per_mkt[mkt]
     if stage in ("enrich_d3", "all"):
         total_gpu_hours += (0.20 if mkt == "US" else 0.12)
         peak_serial_vram_gb = max(peak_serial_vram_gb, 2.5)
@@ -739,14 +745,17 @@ for mkt in markets:
             )
             run_h = (n_sess * est_ep * len(seeds) * ms_s / 1000.0) / 3600.0
             mkt_train_h += run_h
-            # #598 Explicit O(D^2) weights+AdamW + O(N_full*D) activations + 1.25x frag margin for D>=768
-            grad_ckpt = d_val >= 768
-            act_gb = 3.2 * (d_val / 256.0) * l_scale * (n_ass / 4213.0) * (1.0 + 0.12 * (cfg["K"] / 16.0))
+            # Wave-9G Exact Master v9 (215d/224d) O(D^2)+O(phys_dim*D) weights+AdamW +
+            # O(N*D*L)+O(N*phys_dim) acts (SelectiveCkpt 0.547x on acts only) + 1.25x margin
+            grad_ckpt = (d_val >= 768) or (hw_target == "sm_121" and mkt == "US" and d_val >= 256)
+            input_proj_params = 12.0 * float(phys_dim) * float(d_val)
+            params_count = 48.0 * float(cfg["L"]) * float(d_val * d_val) + input_proj_params + 8.0e6
+            param_opt_gb = (16.0 * params_count) / float(1024**3)
+            input_act_gb = (float(n_ass) * float(phys_dim) * 16.0 * 4.0) / float(1024**3)
+            act_gb = (float(n_ass) * float(d_val) * float(cfg["L"]) * 240.0 * 4.0) / float(1024**3) + input_act_gb
             if grad_ckpt:
-                act_gb *= 0.52
-            param_opt_gb = 0.65 * ((d_val / 256.0) ** 2.0) * l_scale * (0.90 + 0.10 * (cfg["E"] / 8.0))
-            frag_m = 1.25 if d_val >= 768 else 1.0
-            vram_gb = (2.2 + act_gb + param_opt_gb) * frag_m
+                act_gb *= 0.547
+            vram_gb = (2.0 + act_gb + param_opt_gb) * 1.25
             peak_train_worker_vram_gb = max(peak_train_worker_vram_gb, vram_gb)
         eff_par = min(mps_workers, max(1, len(champs)))
         eff_speedup = 1.0 + 0.82 * (eff_par - 1.0)
@@ -758,23 +767,20 @@ for mkt in markets:
         total_gpu_hours += 0.25
         peak_serial_vram_gb = max(peak_serial_vram_gb, 3.0)
 
-# #598 / #660 Automatic zero-OOM safeguard on sm_120 (<= 84.0 GB, >= 12.0 GB headroom)
-# Each forked Stage-2 OS worker preloads its own CUDA copy if --gpu-preload-sessions is on,
-# so preload MUST be budgeted PER WORKER (W * (worker + preload)), and MPS pinned memory limit
-# floor(usable / W) MUST be >= ceil(worker_total) to prevent single-worker OOM.
+# #598 / #660 / Wave-9G Automatic zero-OOM safeguard (<= 84 GB sm_120 / <= 54 GB sm_121)
 import math
-eff_gpu_preload = gpu_preload_req
-eff_mps_workers = mps_workers
-force_grad_ckpt = max_d_planned >= 768
+eff_gpu_preload = False if hw_target == "sm_121" else gpu_preload_req
+eff_mps_workers = 1 if hw_target == "sm_121" else mps_workers
+force_grad_ckpt = (max_d_planned >= 768) or (hw_target == "sm_121" and "US" in markets and max_d_planned >= 256)
 eff_vram_par = min(eff_mps_workers, max(1, len(champs))) if stage in ("train_5fam", "all") else 1
 # Never allow per-process GPU preloading across >1 concurrent MPS workers (multiplies VRAM by W)
 if eff_vram_par > 1 and eff_gpu_preload:
     eff_gpu_preload = False
-worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if eff_gpu_preload else 0.0)
+worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if eff_gpu_preload else zero_copy_buf_gb)
 packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
 if packed_vram_gb > usable_vram_gb and eff_gpu_preload:
     eff_gpu_preload = False
-    worker_total_gb = peak_train_worker_vram_gb
+    worker_total_gb = peak_train_worker_vram_gb + zero_copy_buf_gb
     packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
 while eff_mps_workers > 1:
     per_w_limit = int(usable_vram_gb // eff_mps_workers)
@@ -782,7 +788,7 @@ while eff_mps_workers > 1:
         break
     eff_mps_workers -= 1
     eff_vram_par = min(eff_mps_workers, max(1, len(champs))) if stage in ("train_5fam", "all") else 1
-    worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if (eff_gpu_preload and eff_vram_par == 1) else 0.0)
+    worker_total_gb = peak_train_worker_vram_gb + (max_preload_gb if (eff_gpu_preload and eff_vram_par == 1) else zero_copy_buf_gb)
     packed_vram_gb = max(peak_serial_vram_gb, worker_total_gb * eff_vram_par)
 peak_worker_vram_gb = max(peak_serial_vram_gb, worker_total_gb)
 est_ccu = total_gpu_hours * ccu_rate
@@ -1105,46 +1111,51 @@ PY
 }
 
 recompute_stage2_vram_and_mps_plan() {
-  # #660 P0-1: Re-run VRAM/MPS/preload/grad-ckpt guard AFTER Stage 1.5 autosize updates FAM_D
+  # #660 P0-1 / Wave-9G: Re-run Master v9 (215d/224d) VRAM/MPS/preload/grad-ckpt guard AFTER Stage 1.5
   local mkt="$1"
   local _recomp
   _recomp="$("${PYTHON_BIN}" - "${MANIFEST_PLAN_JSON}" "${mkt}" "${USABLE_VRAM_GB}" "${MPS_WORKERS}" "${GPU_PRELOAD_SESSIONS}" "${HW_TARGET}" <<'PY'
 import json, math, sys
 plan = json.loads(sys.argv[1])
 mkt = sys.argv[2]
-usable_gb = float(sys.argv[3])
+usable_gb = min(54.0, float(sys.argv[3])) if sys.argv[6] == "sm_121" else min(84.0, float(sys.argv[3]))
 req_w = max(1, int(sys.argv[4]))
 req_pre = int(sys.argv[5]) == 1
 hw_target = sys.argv[6]
 n_ass = 4213 if mkt == "US" else 810
-preload_gb = 18.0 if mkt == "US" else 3.5
+phys_dim = 215 if mkt == "US" else 224
+preload_gb = 19.5 if mkt == "US" else 4.5
+zero_copy_buf_gb = 0.02
 fams = plan.get("resolved", {}).get(mkt, {})
 max_d = 0
 peak_w = 0.0
 for cid, cfg in fams.items():
     d_val = int(cfg["D"])
     max_d = max(max_d, d_val)
-    l_scale = max(1.0, float(cfg["L"]) / 2.0)
-    grad_ckpt = d_val >= 768
-    act_gb = 3.2 * (d_val / 256.0) * l_scale * (n_ass / 4213.0) * (1.0 + 0.12 * (float(cfg["K"]) / 16.0))
+    n_layers = max(1, int(cfg["L"]))
+    grad_ckpt = (d_val >= 768) or (hw_target == "sm_121" and mkt == "US" and d_val >= 256)
+    input_proj_params = 12.0 * float(phys_dim) * float(d_val)
+    params_count = 48.0 * float(n_layers) * float(d_val * d_val) + input_proj_params + 8.0e6
+    param_opt_gb = (16.0 * params_count) / float(1024**3)
+    input_act_gb = (float(n_ass) * float(phys_dim) * 16.0 * 4.0) / float(1024**3)
+    act_gb = (float(n_ass) * float(d_val) * float(n_layers) * 240.0 * 4.0) / float(1024**3) + input_act_gb
     if grad_ckpt:
-        act_gb *= 0.52
-    param_opt_gb = 0.65 * ((d_val / 256.0) ** 2.0) * l_scale * (0.90 + 0.10 * (float(cfg["E"]) / 8.0))
-    frag_m = 1.25 if d_val >= 768 else 1.0
-    vram_gb = (2.2 + act_gb + param_opt_gb) * frag_m
+        act_gb *= 0.547
+    vram_gb = (2.0 + act_gb + param_opt_gb) * 1.25
     peak_w = max(peak_w, vram_gb)
 eff_w = 1 if hw_target == "sm_121" else min(req_w, max(1, len(fams)))
-eff_pre = req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
-worker_tot = peak_w + (preload_gb if eff_pre else 0.0)
+eff_pre = (hw_target != "sm_121") and req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
+worker_tot = peak_w + (preload_gb if eff_pre else zero_copy_buf_gb)
 while eff_w > 1:
     per_w_lim = int(usable_gb // eff_w)
     if (worker_tot * eff_w) <= usable_gb and per_w_lim >= int(math.ceil(worker_tot * 1.05)):
         break
     eff_w -= 1
-    eff_pre = req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
-    worker_tot = peak_w + (preload_gb if eff_pre else 0.0)
+    eff_pre = (hw_target != "sm_121") and req_pre and (eff_w == 1) and ((peak_w + preload_gb) <= usable_gb)
+    worker_tot = peak_w + (preload_gb if eff_pre else zero_copy_buf_gb)
 mem_lim = max(10, int(usable_gb // max(1, eff_w)))
-print(eff_w, 1 if eff_pre else 0, 1 if max_d >= 768 else 0, mem_lim, round(worker_tot, 2), round(worker_tot * eff_w, 2))
+force_gc = 1 if (max_d >= 768 or (hw_target == "sm_121" and mkt == "US" and max_d >= 256)) else 0
+print(eff_w, 1 if eff_pre else 0, force_gc, mem_lim, round(worker_tot, 2), round(worker_tot * eff_w, 2))
 PY
   )"
   local _ew _ep _gc _ml _wt _pt
@@ -1421,7 +1432,7 @@ for MKT in "${MARKETS_LIST[@]}"; do
       if [[ -f "${D3_DIR}/manifest.json" || ( "${DRY_RUN}" -eq 1 && "${STAGE}" == "all" ) ]]; then
         CMD_ARGS+=(--d3-manifest "${D3_DIR}/manifest.json" --materialization-root "${MATERIALIZATION_ROOT}")
       fi
-      if [[ "${FAM_D}" -ge 768 || "${MARS_TITAN_GRADIENT_CHECKPOINTING:-0}" == "1" ]]; then
+      if [[ "${FAM_D}" -ge 768 || "${MARS_TITAN_GRADIENT_CHECKPOINTING:-0}" == "1" || ( "${HW_TARGET}" == "sm_121" && "${MKT}" == "US" && "${FAM_D}" -ge 256 ) ]]; then
         CMD_ARGS+=(--gradient-checkpointing)
       fi
       if [[ -n "${FAM_ILK}" && "${FAM_ILK}" != "None" ]]; then
