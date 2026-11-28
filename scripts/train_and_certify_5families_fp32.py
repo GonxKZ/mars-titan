@@ -2817,18 +2817,22 @@ def _eval_split_and_collect_arrays(
     z_noise_l: list[np.ndarray] = []
     gate_w_l: list[np.ndarray] = []
     gross_l: list[float] = []
-    il_depth_l: list[float] = []
-    il_lcka_l: list[float] = []
-    con_hrisk_l: list[float] = []
-    con_ign_l: list[float] = []
-    gauge_inv_l: list[float] = []
-    gauge_cond_l: list[float] = []
+    il_depth_t: list[torch.Tensor] = []
+    il_lcka_t: list[torch.Tensor] = []
+    con_hrisk_t: list[torch.Tensor] = []
+    con_ign_t: list[torch.Tensor] = []
+    gauge_inv_t: list[torch.Tensor] = []
+    gauge_cond_t: list[torch.Tensor] = []
     bounds_l: list[tuple[int, int]] = []
     offset = 0
-    nan_count = 0
+    nan_count_t = torch.zeros((), device=dev, dtype=torch.int64)
     q_pinball_sum = 0.0
     q_pinball_cnt = 0
     taus_9 = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99], dtype=np.float64)
+    z9_fallback = np.array(
+        [-2.33, -1.64, -1.28, -0.67, 0.0, 0.67, 1.28, 1.64, 2.33],
+        dtype=np.float32,
+    )
 
     with torch.no_grad(), blackwell_precision_context(bw_profile, device=dev):
         for s_cpu, b in zip(
@@ -2843,7 +2847,7 @@ def _eval_split_and_collect_arrays(
             out = _forward_model(model, b, state)
             alpha = out["alpha"].detach().float()
             p0 = alpha[:, 0] if alpha.ndim == 2 else alpha
-            nan_count += int((~torch.isfinite(p0)).sum().item())
+            nan_count_t = nan_count_t + (~torch.isfinite(p0)).sum()
             p_clean = torch.nan_to_num(p0, nan=0.0, posinf=0.0, neginf=0.0)
             p_np = p_clean.cpu().numpy().astype(np.float32)
             y_np = s_cpu["target_returns"][:, 0].numpy().astype(np.float32)
@@ -2858,41 +2862,31 @@ def _eval_split_and_collect_arrays(
             gross_l.append(1.0 if p_l1 > 1e-12 else 0.0)
             il_d = out.get("interloop_mean_depth")
             if isinstance(il_d, torch.Tensor):
-                il_dv = float(il_d.detach().float().item())
-                if math.isfinite(il_dv):
-                    il_depth_l.append(il_dv)
+                il_depth_t.append(il_d.detach().float().reshape(()))
             il_c = out.get("interloop_lcka")
             if isinstance(il_c, torch.Tensor):
-                il_cv = float(il_c.detach().float().item())
-                if math.isfinite(il_cv):
-                    il_lcka_l.append(il_cv)
+                il_lcka_t.append(il_c.detach().float().reshape(()))
             c_hr = out.get("consciousness_hallucination_risk")
             if isinstance(c_hr, torch.Tensor) and c_hr.numel() > 0:
-                c_hrv = float(c_hr.detach().float().mean().item())
-                if math.isfinite(c_hrv):
-                    con_hrisk_l.append(c_hrv)
+                con_hrisk_t.append(c_hr.detach().float().mean().reshape(()))
             c_ig = out.get("consciousness_ignition")
             if isinstance(c_ig, torch.Tensor) and c_ig.numel() > 0:
-                c_igv = float(c_ig.detach().float().mean().item())
-                if math.isfinite(c_igv):
-                    con_ign_l.append(c_igv)
+                con_ign_t.append(c_ig.detach().float().mean().reshape(()))
             g_inv = out.get("gauge_invariant_frac")
             if isinstance(g_inv, torch.Tensor) and g_inv.numel() > 0:
-                g_invv = float(g_inv.detach().float().mean().item())
-                if math.isfinite(g_invv):
-                    gauge_inv_l.append(g_invv)
+                gauge_inv_t.append(g_inv.detach().float().mean().reshape(()))
             g_cnd = out.get("gauge_metric_cond")
             if isinstance(g_cnd, torch.Tensor) and g_cnd.numel() > 0:
-                g_cndv = float(g_cnd.detach().float().mean().item())
-                if math.isfinite(g_cndv):
-                    gauge_cond_l.append(g_cndv)
+                gauge_cond_t.append(g_cnd.detach().float().mean().reshape(()))
 
             q_t_raw = out.get("quantiles")
+            q_np_cached: np.ndarray | None = None
             if isinstance(q_t_raw, torch.Tensor):
                 qf_val = torch.nan_to_num(q_t_raw.detach().float(), nan=0.0)
                 q_h0_val = qf_val[:, 0, :] if qf_val.ndim == 3 else qf_val
                 if int(q_h0_val.shape[-1]) == 9:
-                    q_np_v = q_h0_val.cpu().numpy().astype(np.float64)
+                    q_np_cached = q_h0_val.cpu().numpy().astype(np.float32)
+                    q_np_v = q_np_cached.astype(np.float64)
                     fin_q = np.isfinite(y_np) & np.isfinite(q_np_v).all(axis=-1)
                     if np.any(fin_q):
                         diff_q = y_np[fin_q].astype(np.float64)[:, None] - q_np_v[fin_q]
@@ -2914,25 +2908,10 @@ def _eval_split_and_collect_arrays(
                 aid_l.append(aid_np)
                 day_l.append(np.full(n_i, d_val, dtype=np.int64))
 
-                q_t = out.get("quantiles")
-                if isinstance(q_t, torch.Tensor):
-                    qf = torch.nan_to_num(q_t.detach().float(), nan=0.0)
-                    q_h0 = qf[:, 0, :] if qf.ndim == 3 else qf
-                    q_np = q_h0.cpu().numpy().astype(np.float32)
-                    if q_np.shape[-1] == 9:
-                        q_l.append(q_np)
-                    else:
-                        z9 = np.array(
-                            [-2.33, -1.64, -1.28, -0.67, 0.0, 0.67, 1.28, 1.64, 2.33],
-                            dtype=np.float32,
-                        )
-                        q_l.append(p_np[:, None] + vol_np[:, None] * z9[None, :])
+                if q_np_cached is not None:
+                    q_l.append(q_np_cached)
                 else:
-                    z9 = np.array(
-                        [-2.33, -1.64, -1.28, -0.67, 0.0, 0.67, 1.28, 1.64, 2.33],
-                        dtype=np.float32,
-                    )
-                    q_l.append(p_np[:, None] + vol_np[:, None] * z9[None, :])
+                    q_l.append(p_np[:, None] + vol_np[:, None] * z9_fallback[None, :])
 
                 c_t = out.get("mm_confidence")
                 if isinstance(c_t, torch.Tensor) and c_t.numel() == n_i:
@@ -3024,6 +3003,14 @@ def _eval_split_and_collect_arrays(
 
             state = _step_model_matured(model, out, batch=b, y_ret=y_ret, keep_grad=False)
 
+    def _drain_finite_mean(ts: list[torch.Tensor]) -> float | None:
+        if not ts:
+            return None
+        arr = torch.stack(ts).detach().cpu().numpy()
+        fin = arr[np.isfinite(arr)]
+        return float(np.mean(fin)) if fin.size > 0 else None
+
+    nan_count = int(nan_count_t.item())
     pred_all = np.concatenate(preds_l) if preds_l else np.zeros(0, dtype=np.float32)
     y_all = np.concatenate(y_l) if y_l else np.zeros(0, dtype=np.float32)
     ics = [_safe_session_rank_ic(pred_all[lo:hi], y_all[lo:hi]) for lo, hi in bounds_l]
@@ -3040,12 +3027,12 @@ def _eval_split_and_collect_arrays(
         nan_count=nan_count,
         mean_gross_exposure=mean_gross,
         min_gross_exposure=min_gross,
-        interloop_mean_depth=(float(np.mean(il_depth_l)) if il_depth_l else None),
-        interloop_lcka=(float(np.mean(il_lcka_l)) if il_lcka_l else None),
-        conscious_hallucination_risk=(float(np.mean(con_hrisk_l)) if con_hrisk_l else None),
-        conscious_gwt_ignition=(float(np.mean(con_ign_l)) if con_ign_l else None),
-        gauge_invariant_frac=(float(np.mean(gauge_inv_l)) if gauge_inv_l else None),
-        gauge_metric_cond=(float(np.mean(gauge_cond_l)) if gauge_cond_l else None),
+        interloop_mean_depth=_drain_finite_mean(il_depth_t),
+        interloop_lcka=_drain_finite_mean(il_lcka_t),
+        conscious_hallucination_risk=_drain_finite_mean(con_hrisk_t),
+        conscious_gwt_ignition=_drain_finite_mean(con_ign_t),
+        gauge_invariant_frac=_drain_finite_mean(gauge_inv_t),
+        gauge_metric_cond=_drain_finite_mean(gauge_cond_t),
     )
     if collect_arrays and preds_l:
         result["split_arrays"] = dict(
@@ -3995,8 +3982,15 @@ def run_super_champion_trial(
         if spec.use_periodic_asam and float(spec.asam_rho) > 0.0
         else None
     )
+    _model_param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
     soup = (
-        FisherWeightedModelSoup(max_snapshots=4, temperature=0.02) if spec.use_fisher_soup else None
+        FisherWeightedModelSoup(
+            max_snapshots=4,
+            temperature=0.02,
+            offload_to_cpu=(not is_cuda or _model_param_bytes > 64 * 1024 * 1024),
+        )
+        if spec.use_fisher_soup
+        else None
     )
 
     if spec.agc_mode == "off":

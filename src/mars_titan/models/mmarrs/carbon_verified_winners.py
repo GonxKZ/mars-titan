@@ -1497,17 +1497,16 @@ class FisherWeightedModelSoup:
             s_t = torch.full((), float(val_score), device=ref_dev, dtype=torch.float32)
         s_t = torch.where(torch.isfinite(s_t), s_t, torch.full_like(s_t, -1e3))
 
-        p_snap: dict[str, Tensor] = {}
-        f_snap: dict[str, Tensor] = {}
+        p_dev: dict[str, Tensor] = {}
+        f_dev: dict[str, Tensor] = {}
         for name, p in model.named_parameters():
-            dst_dev = self._storage_device if self.offload_to_cpu else p.device
             st = optimizer.state.get(p, {}) if optimizer is not None else {}
             src_w = (
                 st["x"]
                 if (self.use_polyak_iterate and isinstance(st.get("x"), Tensor))
                 else p
             )
-            p_snap[name] = src_w.detach().to(device=dst_dev, copy=True)
+            p_dev[name] = src_w.detach()
 
             raw_f: Tensor | None = None
             if fisher_diag is not None and name in fisher_diag:
@@ -1515,6 +1514,7 @@ class FisherWeightedModelSoup:
             elif isinstance(st.get("exp_avg_sq"), Tensor):
                 raw_f = st["exp_avg_sq"]
 
+            dst_dt = p.dtype if p.dtype.is_floating_point else torch.float32
             if isinstance(raw_f, Tensor) and raw_f.shape == p.shape:
                 f_c = raw_f.detach().to(device=p.device, dtype=torch.float32)
                 f_clean = torch.where(
@@ -1525,22 +1525,25 @@ class FisherWeightedModelSoup:
                 f_norm = torch.where(
                     has_curv, f_clean / f_mean.clamp_min(1e-12), torch.ones_like(f_clean)
                 )
-                dst_dt = p.dtype if p.dtype.is_floating_point else torch.float32
-                f_snap[name] = f_norm.to(device=dst_dev, dtype=dst_dt, copy=True)
+                f_dev[name] = f_norm.to(dtype=dst_dt)
             else:
-                f_snap[name] = torch.ones_like(
-                    p_snap[name],
-                    device=dst_dev,
-                    dtype=p.dtype if p.dtype.is_floating_point else torch.float32,
-                )
+                f_dev[name] = torch.ones(p.shape, device=p.device, dtype=dst_dt)
 
-        b_snap: dict[str, Tensor] = {
-            b_name: b.detach().to(
-                device=(self._storage_device if self.offload_to_cpu else b.device),
-                copy=True,
-            )
-            for b_name, b in model.named_buffers()
-        }
+        if self.offload_to_cpu:
+            p_snap = {
+                name: t.to(device=self._storage_device, copy=True) for name, t in p_dev.items()
+            }
+            f_snap = {
+                name: t.to(device=self._storage_device, copy=True) for name, t in f_dev.items()
+            }
+            b_snap: dict[str, Tensor] = {
+                b_name: b.detach().to(device=self._storage_device, copy=True)
+                for b_name, b in model.named_buffers()
+            }
+        else:
+            p_snap = {name: t.clone() for name, t in p_dev.items()}
+            f_snap = {name: t.clone() for name, t in f_dev.items()}
+            b_snap = {b_name: b.detach().clone() for b_name, b in model.named_buffers()}
 
         self._param_snaps.append(p_snap)
         self._fisher_snaps.append(f_snap)

@@ -662,6 +662,34 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                                 g_ortho_list[idx] = g_orth_scaled[pos]
                             g_clean = g_ortho_list
 
+                    # Bare-metal single/two-pass Triton K8 path on CUDA FP32 (0 temp VRAM)
+                    if dev.type == "cuda" and calc_dt == torch.float32 and same_dt:
+                        from .blackwell_fp32_kernels_v2 import fused_cautious_adamw_step
+
+                        phi_buf = (
+                            torch.zeros(1, device=dev, dtype=torch.int32) if use_caut else None
+                        )
+                        for p_i, g_i, m_i, v_i in zip(ps_b, g_clean, ms_b, vs_b, strict=True):
+                            fused_cautious_adamw_step(
+                                p_i.detach(),
+                                g_i,
+                                m_i,
+                                v_i,
+                                lr_t=lr_t,
+                                bc1_inv=bc1_inv,
+                                bc2_inv_sqrt=bc2_inv_sqrt,
+                                g_ok_f=g_ok_f,
+                                beta1=beta1,
+                                beta2=beta2,
+                                eps=eps,
+                                wd=wd,
+                                use_cautious=use_caut,
+                                cautious_wd=cautious_wd,
+                                max_cautious_scale=max_scale,
+                                phi_buf=phi_buf,
+                            )
+                        continue
+
                     # Batched EMA moment candidates (preserve exact old state when ~g_ok)
                     m_cand = torch._foreach_add(
                         torch._foreach_mul(ms_b, beta1),

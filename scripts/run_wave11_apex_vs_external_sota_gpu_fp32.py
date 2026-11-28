@@ -1802,10 +1802,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_arg = (
                 int(ns.trial_timeout_seconds) + 60 if int(ns.trial_timeout_seconds) > 0 else None
             )
-            proc = subprocess.run(cmd, env=env, check=False, timeout=timeout_arg)
-            if proc.returncode != 0:
+            last_rc = 0
+            for attempt in range(2):
+                try:
+                    proc = subprocess.run(cmd, env=env, check=False, timeout=timeout_arg)
+                    last_rc = int(proc.returncode)
+                except subprocess.TimeoutExpired:
+                    last_rc = 124
+                if last_rc == 0:
+                    break
+                if attempt == 0:
+                    print(
+                        f"[W11][RETRY] {spec.market}/{spec.dataset_arm}/{spec.model_id} "
+                        f"attempt=1 failed (exit={last_rc}); retrying once cleanly...",
+                        flush=True,
+                    )
+            if last_rc != 0:
                 raise RuntimeError(
-                    f"Wave-11 child process failed for {spec.model_id}: exit={proc.returncode}"
+                    f"Wave-11 child process failed for {spec.model_id}: exit={last_rc}"
                 )
 
     if "C" in tracks:

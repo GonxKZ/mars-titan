@@ -8952,6 +8952,909 @@ def deterministic_median(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Kernel K7: Fused Residual-Add + Overflow-Proof Strict-FP32 RMSNorm (SRAM)
+# ---------------------------------------------------------------------------
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _residual_add_rmsnorm_fp32_fwd_kernel(
+        x_ptr,
+        res_ptr,
+        gamma_ptr,
+        y_ptr,
+        h_ptr,
+        rstd_ptr,
+        scale_ptr,
+        n_rows,
+        dim,
+        alpha,
+        eps,
+        HAS_GAMMA: tl.constexpr,
+        SAVE_H: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < dim
+        base = row * dim + offs
+
+        x_raw = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        r_raw = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        x_fin = (x_raw == x_raw) & (tl.abs(x_raw) < 3.4e38)
+        r_fin = (r_raw == r_raw) & (tl.abs(r_raw) < 3.4e38)
+        xf = tl.where(x_fin & mask, x_raw, 0.0)
+        rf = tl.where(r_fin & mask, r_raw, 0.0)
+
+        h = alpha * xf + rf
+        h_fin = (h == h) & (tl.abs(h) < 3.4e38)
+        h = tl.where(h_fin & mask, h, 0.0)
+
+        if SAVE_H:
+            tl.store(h_ptr + base, h, mask=mask)
+
+        amax = tl.max(tl.abs(h), axis=0)
+        scale = tl.maximum(amax, 1.0)
+        inv_scale = 1.0 / scale
+        hs = h * inv_scale
+        mean_sq = tl.sum(hs * hs, axis=0) / dim
+        eps_s = eps * inv_scale * inv_scale
+        rstd_s = tl.rsqrt(mean_sq + eps_s)
+        y = hs * rstd_s
+        if HAS_GAMMA:
+            g_raw = tl.load(gamma_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) < 3.4e38)
+            gf = tl.where(g_fin & mask, g_raw, 0.0)
+            y = y * gf
+
+        tl.store(y_ptr + base, y, mask=mask)
+        if SAVE_BWD:
+            tl.store(rstd_ptr + row, rstd_s)
+            tl.store(scale_ptr + row, scale)
+
+    @triton.jit
+    def _residual_add_rmsnorm_fp32_bwd_kernel(
+        h_ptr,
+        gamma_ptr,
+        rstd_ptr,
+        scale_ptr,
+        dy_ptr,
+        dh_ext_ptr,
+        dx_ptr,
+        dres_ptr,
+        n_rows,
+        dim,
+        alpha,
+        HAS_GAMMA: tl.constexpr,
+        HAS_DH_EXT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < dim
+        base = row * dim + offs
+
+        h = tl.load(h_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        dy_raw = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        dy_fin = (dy_raw == dy_raw) & (tl.abs(dy_raw) < 3.4e38)
+        dy = tl.where(dy_fin & mask, dy_raw, 0.0)
+
+        rstd_s = tl.load(rstd_ptr + row).to(tl.float32)
+        scale = tl.load(scale_ptr + row).to(tl.float32)
+        inv_scale = 1.0 / scale
+        hs = h * inv_scale
+        h_hat = hs * rstd_s
+
+        if HAS_GAMMA:
+            g_raw = tl.load(gamma_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) < 3.4e38)
+            gf = tl.where(g_fin & mask, g_raw, 0.0)
+            u = dy * gf
+        else:
+            u = dy
+
+        dot = tl.sum(u * h_hat, axis=0) / dim
+        dh = (rstd_s * inv_scale) * (u - h_hat * dot)
+        if HAS_DH_EXT:
+            dhe_raw = tl.load(dh_ext_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            dhe_fin = (dhe_raw == dhe_raw) & (tl.abs(dhe_raw) < 3.4e38)
+            dh = dh + tl.where(dhe_fin & mask, dhe_raw, 0.0)
+
+        tl.store(dres_ptr + base, dh, mask=mask)
+        tl.store(dx_ptr + base, alpha * dh, mask=mask)
+
+
+def _residual_add_rmsnorm_fp32_differentiable_ref(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    gamma: torch.Tensor | None,
+    *,
+    alpha: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    orig_dt = x.dtype
+    calc_dt = torch.float64 if orig_dt == torch.float64 else torch.float32
+    zero_s = torch.zeros((), device=x.device, dtype=calc_dt)
+    xf = torch.where(torch.isfinite(x), x.to(dtype=calc_dt), zero_s)
+    rf = torch.where(
+        torch.isfinite(residual),
+        residual.to(dtype=calc_dt),
+        torch.zeros((), device=x.device, dtype=calc_dt),
+    )
+    h = float(alpha) * xf + rf
+    h = torch.where(torch.isfinite(h), h, zero_s)
+    scale = h.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+    hs = h / scale
+    eps_s = float(eps) / (scale * scale)
+    rstd_s = torch.rsqrt((hs * hs).mean(dim=-1, keepdim=True) + eps_s)
+    y = hs * rstd_s
+    if gamma is not None:
+        gf = torch.where(
+            torch.isfinite(gamma),
+            gamma.to(device=x.device, dtype=calc_dt),
+            torch.zeros((), device=x.device, dtype=calc_dt),
+        )
+        y = y * gf
+    return (
+        y.to(dtype=orig_dt),
+        h.to(dtype=orig_dt),
+        rstd_s.squeeze(-1).to(dtype=calc_dt),
+        scale.squeeze(-1).to(dtype=calc_dt),
+    )
+
+
+def _launch_residual_add_rmsnorm_fp32_fwd(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    gamma: torch.Tensor | None,
+    *,
+    alpha: float,
+    eps: float,
+    save_h: bool,
+    save_bwd: bool,
+    use_triton: bool,
+    profile: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_rows, dim = int(x_2d.shape[0]), int(x_2d.shape[1])
+    if (
+        use_triton
+        and _HAS_TRITON
+        and x_2d.is_cuda
+        and res_2d.is_cuda
+        and x_2d.dtype == torch.float32
+        and res_2d.dtype == torch.float32
+        and (gamma is None or (gamma.is_cuda and gamma.dtype == torch.float32))
+        and n_rows > 0
+        and 1 <= dim <= 4096
+    ):
+        xc = x_2d.contiguous()
+        rc = res_2d.contiguous()
+        gc = gamma.contiguous() if gamma is not None else xc
+        y = torch.empty_like(xc)
+        need_h = bool(save_h or save_bwd)
+        h = (
+            torch.empty_like(xc)
+            if need_h
+            else torch.empty(0, device=xc.device, dtype=torch.float32)
+        )
+        rstd = torch.empty(n_rows if save_bwd else 0, device=xc.device, dtype=torch.float32)
+        scale = torch.empty(n_rows if save_bwd else 0, device=xc.device, dtype=torch.float32)
+        block_d = _next_pow2(dim, minimum=16)
+        num_warps = 4 if block_d <= 512 else (8 if block_d <= 2048 else 16)
+        prof_name = detect_carbon_hardware_profile(xc.device, override_profile=profile)
+        num_stages = 3 if prof_name == "RTX_PRO_6000_SM120" else 2
+        _residual_add_rmsnorm_fp32_fwd_kernel[(n_rows,)](
+            xc,
+            rc,
+            gc,
+            y,
+            h,
+            rstd,
+            scale,
+            n_rows,
+            dim,
+            float(alpha),
+            float(eps),
+            HAS_GAMMA=(gamma is not None),
+            SAVE_H=need_h,
+            SAVE_BWD=bool(save_bwd),
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return y, h, rstd, scale
+    return _residual_add_rmsnorm_fp32_differentiable_ref(
+        x_2d, res_2d, gamma, alpha=alpha, eps=eps
+    )
+
+
+def _launch_residual_add_rmsnorm_fp32_bwd(
+    h_2d: torch.Tensor,
+    gamma: torch.Tensor | None,
+    rstd: torch.Tensor,
+    scale: torch.Tensor,
+    dy_2d: torch.Tensor,
+    dh_ext_2d: torch.Tensor | None,
+    *,
+    alpha: float,
+    use_triton: bool,
+    need_dx: bool,
+    need_dres: bool,
+    need_dgamma: bool,
+    profile: str | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    n_rows, dim = int(h_2d.shape[0]), int(h_2d.shape[1])
+    dx: torch.Tensor | None = None
+    dres: torch.Tensor | None = None
+    dgamma: torch.Tensor | None = None
+
+    if (
+        use_triton
+        and _HAS_TRITON
+        and h_2d.is_cuda
+        and h_2d.dtype == torch.float32
+        and dy_2d.dtype == torch.float32
+        and (dh_ext_2d is None or dh_ext_2d.dtype == torch.float32)
+        and (gamma is None or gamma.dtype == torch.float32)
+        and n_rows > 0
+        and 1 <= dim <= 4096
+        and not (
+            dy_2d.requires_grad
+            or (dh_ext_2d is not None and dh_ext_2d.requires_grad)
+            or h_2d.requires_grad
+        )
+    ):
+        hc = h_2d.contiguous()
+        dyc = dy_2d.contiguous()
+        dhec = dh_ext_2d.contiguous() if dh_ext_2d is not None else dyc
+        gc = gamma.contiguous() if gamma is not None else hc
+        if need_dx or need_dres:
+            dx_buf = torch.empty_like(hc)
+            dres_buf = torch.empty_like(hc)
+            block_d = _next_pow2(dim, minimum=16)
+            num_warps = 4 if block_d <= 512 else (8 if block_d <= 2048 else 16)
+            prof_name = detect_carbon_hardware_profile(hc.device, override_profile=profile)
+            num_stages = 3 if prof_name == "RTX_PRO_6000_SM120" else 2
+            _residual_add_rmsnorm_fp32_bwd_kernel[(n_rows,)](
+                hc,
+                gc,
+                rstd.contiguous(),
+                scale.contiguous(),
+                dyc,
+                dhec,
+                dx_buf,
+                dres_buf,
+                n_rows,
+                dim,
+                float(alpha),
+                HAS_GAMMA=(gamma is not None),
+                HAS_DH_EXT=(dh_ext_2d is not None),
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+            dx = dx_buf if need_dx else None
+            dres = dres_buf if need_dres else None
+        if need_dgamma and gamma is not None:
+            dy_clean = torch.where(
+                torch.isfinite(dyc), dyc, torch.zeros((), device=hc.device, dtype=torch.float32)
+            )
+            h_hat = (hc / scale.unsqueeze(-1)) * rstd.unsqueeze(-1)
+            dgamma = (dy_clean.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(
+                dtype=gamma.dtype
+            )
+        return dx, dres, dgamma
+
+    calc_dt = torch.float64 if h_2d.dtype == torch.float64 else torch.float32
+    hc = h_2d.to(dtype=calc_dt)
+    dyc = torch.where(
+        torch.isfinite(dy_2d),
+        dy_2d.to(dtype=calc_dt),
+        torch.zeros((), device=h_2d.device, dtype=calc_dt),
+    )
+    sc = scale.to(dtype=calc_dt).unsqueeze(-1)
+    rs = rstd.to(dtype=calc_dt).unsqueeze(-1)
+    h_hat = (hc / sc) * rs
+    if gamma is not None:
+        gf = torch.where(
+            torch.isfinite(gamma),
+            gamma.to(device=h_2d.device, dtype=calc_dt),
+            torch.zeros((), device=h_2d.device, dtype=calc_dt),
+        )
+        u = dyc * gf
+    else:
+        u = dyc
+    dot = (u * h_hat).mean(dim=-1, keepdim=True)
+    dh = (rs / sc) * (u - h_hat * dot)
+    if dh_ext_2d is not None:
+        dhec = torch.where(
+            torch.isfinite(dh_ext_2d),
+            dh_ext_2d.to(dtype=calc_dt),
+            torch.zeros((), device=h_2d.device, dtype=calc_dt),
+        )
+        dh = dh + dhec
+    if need_dres:
+        dres = dh.to(dtype=h_2d.dtype)
+    if need_dx:
+        dx = (float(alpha) * dh).to(dtype=h_2d.dtype)
+    if need_dgamma and gamma is not None:
+        dgamma = (dyc.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(dtype=gamma.dtype)
+    return dx, dres, dgamma
+
+
+@torch.library.custom_op("mars_titan::k7_residual_add_rmsnorm_fp32", mutates_args=())
+def _carbon_residual_add_rmsnorm_fp32_op(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    gamma: torch.Tensor | None,
+    alpha: float,
+    eps: float,
+    use_triton: bool,
+    profile_code: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    prof = None if profile_code == "AUTO" else profile_code
+    return _launch_residual_add_rmsnorm_fp32_fwd(
+        x_2d,
+        res_2d,
+        gamma,
+        alpha=float(alpha),
+        eps=float(eps),
+        save_h=True,
+        save_bwd=True,
+        use_triton=bool(use_triton),
+        profile=prof,
+    )
+
+
+@_carbon_residual_add_rmsnorm_fp32_op.register_fake
+def _carbon_residual_add_rmsnorm_fp32_fake(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    gamma: torch.Tensor | None,
+    alpha: float,
+    eps: float,
+    use_triton: bool,
+    profile_code: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    calc_dt = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
+    return (
+        torch.empty_like(x_2d),
+        torch.empty_like(x_2d),
+        torch.empty(x_2d.shape[0], device=x_2d.device, dtype=calc_dt),
+        torch.empty(x_2d.shape[0], device=x_2d.device, dtype=calc_dt),
+    )
+
+
+def _carbon_residual_add_rmsnorm_fp32_setup_ctx(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]
+) -> None:
+    x_2d, res_2d, gamma, alpha, eps, use_triton, profile_code = inputs
+    _y, h_2d, rstd, scale = output
+    ctx.save_for_backward(x_2d, res_2d, h_2d, gamma, rstd, scale)
+    ctx.alpha = float(alpha)
+    ctx.eps = float(eps)
+    ctx.use_triton = bool(use_triton)
+    ctx.profile_code = str(profile_code)
+
+
+def _carbon_residual_add_rmsnorm_fp32_bwd_bridge(
+    ctx: Any,
+    dy_2d: torch.Tensor,
+    dh_ext_2d: torch.Tensor | None,
+    _drstd: torch.Tensor | None,
+    _dscale: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    x_2d, res_2d, h_2d, gamma, rstd, scale = ctx.saved_tensors
+    need_dx = bool(ctx.needs_input_grad[0])
+    need_dres = bool(ctx.needs_input_grad[1])
+    need_dgamma = bool(gamma is not None and ctx.needs_input_grad[2])
+    if torch.is_grad_enabled():
+        with torch.enable_grad():
+            y_r, h_r, _, _ = _residual_add_rmsnorm_fp32_differentiable_ref(
+                x_2d, res_2d, gamma, alpha=ctx.alpha, eps=ctx.eps
+            )
+            outs: list[torch.Tensor] = [y_r]
+            grad_outs: list[torch.Tensor] = [dy_2d]
+            if dh_ext_2d is not None:
+                outs.append(h_r)
+                grad_outs.append(dh_ext_2d)
+            req: list[torch.Tensor] = []
+            if need_dx:
+                req.append(x_2d)
+            if need_dres:
+                req.append(res_2d)
+            if need_dgamma and gamma is not None:
+                req.append(gamma)
+            grads = torch.autograd.grad(
+                outs, req, grad_outs, create_graph=True, allow_unused=True
+            )
+            it = iter(grads)
+            dx = next(it) if need_dx else None
+            dres = next(it) if need_dres else None
+            dgamma = next(it) if (need_dgamma and gamma is not None) else None
+            return dx, dres, dgamma, None, None, None, None
+
+    prof = None if ctx.profile_code == "AUTO" else ctx.profile_code
+    dx, dres, dgamma = _launch_residual_add_rmsnorm_fp32_bwd(
+        h_2d,
+        gamma,
+        rstd,
+        scale,
+        dy_2d,
+        dh_ext_2d,
+        alpha=ctx.alpha,
+        use_triton=ctx.use_triton,
+        need_dx=need_dx,
+        need_dres=need_dres,
+        need_dgamma=need_dgamma,
+        profile=prof,
+    )
+    return dx, dres, dgamma, None, None, None, None
+
+
+_carbon_residual_add_rmsnorm_fp32_op.register_autograd(
+    _carbon_residual_add_rmsnorm_fp32_bwd_bridge,
+    setup_context=_carbon_residual_add_rmsnorm_fp32_setup_ctx,
+)
+
+
+def fused_residual_add_rmsnorm_fp32(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    gamma: torch.Tensor | None = None,
+    *,
+    alpha: float = 1.0,
+    eps: float = 1e-6,
+    return_residual: bool = False,
+    use_triton: bool = True,
+    profile: str | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass SRAM `y = RMSNorm(alpha * x + residual) * gamma` (`k7`, strict `FP32`/`FP64`)."""
+    if x.shape != residual.shape:
+        raise ValueError(f"x {x.shape} y residual {residual.shape} deben tener igual shape")
+    if x.ndim < 1:
+        raise ValueError(f"x debe tener >= 1 dimensión; recibido {x.shape}")
+    if eps <= 0.0:
+        raise ValueError(f"eps debe ser > 0; recibido {eps}")
+    dim = int(x.shape[-1])
+    if gamma is not None and gamma.shape != (dim,):
+        raise ValueError(f"gamma {gamma.shape} debe ser {(dim,)}")
+    orig_shape = x.shape
+    need_grad = torch.is_grad_enabled() and (
+        x.requires_grad or residual.requires_grad or (gamma is not None and gamma.requires_grad)
+    )
+    if x.numel() == 0:
+        h_e = float(alpha) * x + residual
+        y_e = h_e * gamma if gamma is not None else h_e + 0.0
+        if return_residual:
+            return y_e.reshape(orig_shape), h_e.reshape(orig_shape)
+        return y_e.reshape(orig_shape)
+    x_2d = x.reshape(-1, dim)
+    r_2d = residual.reshape(-1, dim)
+    prof_code = "AUTO" if profile is None else str(profile)
+    if not need_grad:
+        y_2d, h_2d, _, _ = _launch_residual_add_rmsnorm_fp32_fwd(
+            x_2d,
+            r_2d,
+            gamma,
+            alpha=float(alpha),
+            eps=float(eps),
+            save_h=bool(return_residual),
+            save_bwd=False,
+            use_triton=use_triton,
+            profile=profile,
+        )
+    else:
+        y_2d, h_2d, _, _ = _carbon_residual_add_rmsnorm_fp32_op(
+            x_2d, r_2d, gamma, float(alpha), float(eps), bool(use_triton), prof_code
+        )
+    y_out = y_2d.reshape(orig_shape)
+    if return_residual:
+        return y_out, h_2d.reshape(orig_shape)
+    return y_out
+
+
+k7_fused_residual_add_rmsnorm_fp32 = fused_residual_add_rmsnorm_fp32
+
+
+class FusedResidualAddRMSNormV2(nn.Module):
+    """Drop-in single-pass Blackwell SRAM Residual-Add + RMSNorm (`k7`, strict `FP32`)."""
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        alpha: float = 1.0,
+        eps: float = 1e-6,
+        use_triton: bool = True,
+    ) -> None:
+        super().__init__()
+        if dim < 1:
+            raise ValueError(f"dim debe ser >= 1; recibido {dim}")
+        self.dim = int(dim)
+        self.alpha = float(alpha)
+        self.eps = float(eps)
+        self.use_triton = bool(use_triton)
+        self.weight = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        return_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return fused_residual_add_rmsnorm_fp32(
+            x,
+            residual,
+            self.weight.to(device=x.device, dtype=x.dtype),
+            alpha=self.alpha,
+            eps=self.eps,
+            return_residual=return_residual,
+            use_triton=self.use_triton,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Kernel K8: Single-Pass Strict-FP32 Fused Cautious-AdamW Optimizer Kernel
+# ---------------------------------------------------------------------------
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _cautious_adamw_small_kernel(
+        w_ptr,
+        g_ptr,
+        m_ptr,
+        v_ptr,
+        lr_ptr,
+        bc1_inv_ptr,
+        bc2_inv_sqrt_ptr,
+        g_ok_ptr,
+        n_elems,
+        beta1,
+        beta2,
+        eps,
+        wd,
+        max_cautious_scale,
+        USE_CAUTIOUS: tl.constexpr,
+        CAUTIOUS_WD: tl.constexpr,
+        HAS_WD: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        offs = tl.arange(0, BLOCK_N)
+        mask = offs < n_elems
+
+        g_ok_f = tl.load(g_ok_ptr).to(tl.float32)
+        ok = g_ok_f > 0.5
+        lr_t = tl.load(lr_ptr).to(tl.float32)
+        bc1_inv = tl.load(bc1_inv_ptr).to(tl.float32)
+        bc2_inv_sqrt = tl.load(bc2_inv_sqrt_ptr).to(tl.float32)
+
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.where(ok & mask, g_raw, 0.0)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+        m_cand = beta1 * m + (1.0 - beta1) * g
+        v_cand = beta2 * v + (1.0 - beta2) * (g * g)
+        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+
+        if USE_CAUTIOUS:
+            phi = tl.where((u_eff * g > 0.0) & mask, 1.0, 0.0)
+            phi_sum = tl.maximum(tl.sum(phi, axis=0), 1.0)
+            s_phi = tl.minimum((n_elems + 0.0) / phi_sum, max_cautious_scale)
+            u_eff = u_eff * phi * s_phi
+
+        if HAS_WD:
+            if CAUTIOUS_WD:
+                wd_m = tl.where((u_eff * w >= 0.0) & mask, 1.0, 0.0)
+                step_dir = u_eff + (wd * w * wd_m)
+            else:
+                step_dir = u_eff + wd * w
+        else:
+            step_dir = u_eff
+
+        w_new = tl.where(ok, w - lr_t * step_dir, w)
+        m_new = tl.where(ok, m_cand, m)
+        v_new = tl.where(ok, v_cand, v)
+
+        tl.store(w_ptr + offs, w_new, mask=mask)
+        tl.store(m_ptr + offs, m_new, mask=mask)
+        tl.store(v_ptr + offs, v_new, mask=mask)
+
+    @triton.jit
+    def _cautious_adamw_phi_count_kernel(
+        g_ptr,
+        m_ptr,
+        v_ptr,
+        bc1_inv_ptr,
+        bc2_inv_sqrt_ptr,
+        g_ok_ptr,
+        phi_count_ptr,
+        n_elems,
+        beta1,
+        beta2,
+        eps,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < n_elems
+
+        ok = tl.load(g_ok_ptr).to(tl.float32) > 0.5
+        bc1_inv = tl.load(bc1_inv_ptr).to(tl.float32)
+        bc2_inv_sqrt = tl.load(bc2_inv_sqrt_ptr).to(tl.float32)
+
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.where(ok & mask, g_raw, 0.0)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+        m_cand = beta1 * m + (1.0 - beta1) * g
+        v_cand = beta2 * v + (1.0 - beta2) * (g * g)
+        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+
+        phi_i = tl.where((u_eff * g > 0.0) & mask, 1, 0).to(tl.int32)
+        blk_sum = tl.sum(phi_i, axis=0)
+        if blk_sum > 0:
+            tl.atomic_add(phi_count_ptr, blk_sum)
+
+    @triton.jit
+    def _cautious_adamw_apply_kernel(
+        w_ptr,
+        g_ptr,
+        m_ptr,
+        v_ptr,
+        lr_ptr,
+        bc1_inv_ptr,
+        bc2_inv_sqrt_ptr,
+        g_ok_ptr,
+        phi_count_ptr,
+        n_elems,
+        beta1,
+        beta2,
+        eps,
+        wd,
+        max_cautious_scale,
+        USE_CAUTIOUS: tl.constexpr,
+        CAUTIOUS_WD: tl.constexpr,
+        HAS_WD: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < n_elems
+
+        ok = tl.load(g_ok_ptr).to(tl.float32) > 0.5
+        lr_t = tl.load(lr_ptr).to(tl.float32)
+        bc1_inv = tl.load(bc1_inv_ptr).to(tl.float32)
+        bc2_inv_sqrt = tl.load(bc2_inv_sqrt_ptr).to(tl.float32)
+
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.where(ok & mask, g_raw, 0.0)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+        m_cand = beta1 * m + (1.0 - beta1) * g
+        v_cand = beta2 * v + (1.0 - beta2) * (g * g)
+        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+
+        if USE_CAUTIOUS:
+            phi_total = tl.maximum(tl.load(phi_count_ptr).to(tl.float32), 1.0)
+            s_phi = tl.minimum((n_elems + 0.0) / phi_total, max_cautious_scale)
+            phi = tl.where((u_eff * g > 0.0) & mask, 1.0, 0.0)
+            u_eff = u_eff * phi * s_phi
+
+        if HAS_WD:
+            if CAUTIOUS_WD:
+                wd_m = tl.where((u_eff * w >= 0.0) & mask, 1.0, 0.0)
+                step_dir = u_eff + (wd * w * wd_m)
+            else:
+                step_dir = u_eff + wd * w
+        else:
+            step_dir = u_eff
+
+        w_new = tl.where(ok, w - lr_t * step_dir, w)
+        m_new = tl.where(ok, m_cand, m)
+        v_new = tl.where(ok, v_cand, v)
+
+        tl.store(w_ptr + offs, w_new, mask=mask)
+        tl.store(m_ptr + offs, m_new, mask=mask)
+        tl.store(v_ptr + offs, v_new, mask=mask)
+
+
+@torch.no_grad()
+def _cautious_adamw_step_ref(
+    w: torch.Tensor,
+    g: torch.Tensor,
+    m: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    lr_t: torch.Tensor,
+    bc1_inv: torch.Tensor,
+    bc2_inv_sqrt: torch.Tensor,
+    g_ok_f: torch.Tensor,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    wd: float,
+    use_cautious: bool,
+    cautious_wd: bool,
+    max_cautious_scale: float,
+) -> None:
+    dt = w.dtype
+    ok = g_ok_f > 0.5
+    zero_s = torch.zeros((), device=w.device, dtype=dt)
+    g_eff = torch.where(ok, g, zero_s)
+    m_cand = beta1 * m + (1.0 - beta1) * g_eff
+    v_cand = beta2 * v + (1.0 - beta2) * (g_eff * g_eff)
+    u_eff = (m_cand * bc1_inv) / (torch.sqrt(v_cand) * bc2_inv_sqrt + eps)
+    if use_cautious:
+        phi = (u_eff * g_eff > 0.0).to(dtype=dt)
+        s_phi = (float(w.numel()) / phi.sum().clamp_min(1.0)).clamp_max(max_cautious_scale)
+        u_eff = u_eff * phi * s_phi
+    if wd > 0.0:
+        if cautious_wd:
+            wd_m = (u_eff * w >= 0.0).to(dtype=dt)
+            step_dir = u_eff + wd * w * wd_m
+        else:
+            step_dir = u_eff + wd * w
+    else:
+        step_dir = u_eff
+    w.copy_(torch.where(ok, w - lr_t * step_dir, w))
+    m.copy_(torch.where(ok, m_cand, m))
+    v.copy_(torch.where(ok, v_cand, v))
+
+
+@torch.no_grad()
+def fused_cautious_adamw_step(
+    w: torch.Tensor,
+    g: torch.Tensor,
+    m: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    lr_t: torch.Tensor,
+    bc1_inv: torch.Tensor,
+    bc2_inv_sqrt: torch.Tensor,
+    g_ok_f: torch.Tensor,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+    wd: float = 0.0,
+    use_cautious: bool = True,
+    cautious_wd: bool = True,
+    max_cautious_scale: float = 3.0,
+    phi_buf: torch.Tensor | None = None,
+    use_triton: bool = True,
+) -> None:
+    """In-place strict-`FP32` fused Cautious-AdamW step (`k8`, `0` syncs, bit-exact rollback)."""
+    n_elems = int(w.numel())
+    if n_elems == 0:
+        return
+    if (
+        use_triton
+        and _HAS_TRITON
+        and w.is_cuda
+        and g.is_cuda
+        and m.is_cuda
+        and v.is_cuda
+        and w.dtype == torch.float32
+        and g.dtype == torch.float32
+        and m.dtype == torch.float32
+        and v.dtype == torch.float32
+        and w.is_contiguous()
+        and g.is_contiguous()
+        and m.is_contiguous()
+        and v.is_contiguous()
+    ):
+        has_wd = float(wd) > 0.0
+        if n_elems <= 4096:
+            block_n = _next_pow2(n_elems, minimum=32)
+            num_warps = 2 if block_n <= 128 else (4 if block_n <= 1024 else 8)
+            _cautious_adamw_small_kernel[(1,)](
+                w,
+                g,
+                m,
+                v,
+                lr_t,
+                bc1_inv,
+                bc2_inv_sqrt,
+                g_ok_f,
+                n_elems,
+                float(beta1),
+                float(beta2),
+                float(eps),
+                float(wd),
+                float(max_cautious_scale),
+                USE_CAUTIOUS=bool(use_cautious),
+                CAUTIOUS_WD=bool(cautious_wd),
+                HAS_WD=has_wd,
+                BLOCK_N=block_n,
+                num_warps=num_warps,
+            )
+            return
+
+        block_n = 1024
+        grid = ((n_elems + block_n - 1) // block_n,)
+        if use_cautious:
+            if phi_buf is None:
+                phi_buf = torch.zeros(1, device=w.device, dtype=torch.int32)
+            else:
+                phi_buf.zero_()
+            _cautious_adamw_phi_count_kernel[grid](
+                g,
+                m,
+                v,
+                bc1_inv,
+                bc2_inv_sqrt,
+                g_ok_f,
+                phi_buf,
+                n_elems,
+                float(beta1),
+                float(beta2),
+                float(eps),
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+            phi_ptr_t = phi_buf
+        else:
+            phi_ptr_t = w
+
+        _cautious_adamw_apply_kernel[grid](
+            w,
+            g,
+            m,
+            v,
+            lr_t,
+            bc1_inv,
+            bc2_inv_sqrt,
+            g_ok_f,
+            phi_ptr_t,
+            n_elems,
+            float(beta1),
+            float(beta2),
+            float(eps),
+            float(wd),
+            float(max_cautious_scale),
+            USE_CAUTIOUS=bool(use_cautious),
+            CAUTIOUS_WD=bool(cautious_wd),
+            HAS_WD=has_wd,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return
+
+    _cautious_adamw_step_ref(
+        w,
+        g,
+        m,
+        v,
+        lr_t=lr_t,
+        bc1_inv=bc1_inv,
+        bc2_inv_sqrt=bc2_inv_sqrt,
+        g_ok_f=g_ok_f,
+        beta1=float(beta1),
+        beta2=float(beta2),
+        eps=float(eps),
+        wd=float(wd),
+        use_cautious=bool(use_cautious),
+        cautious_wd=bool(cautious_wd),
+        max_cautious_scale=float(max_cautious_scale),
+    )
+
+
+k8_fused_cautious_adamw_step = fused_cautious_adamw_step
+
+
 AssociativeDeltaScanV2 = CarbonAssociativeDeltaScan
 UnitaryRotorReadoutV2 = CarbonUnitaryRotorReadout
 CrossSectionalRobustLossV2 = CarbonCrossSectionalRobustLoss
@@ -8975,6 +9878,7 @@ __all__ = [
     "FusedBirkhoffAttnResMixV2",
     "FusedRMSNormFP32V2",
     "FusedRMSNormSiLUGateV2",
+    "FusedResidualAddRMSNormV2",
     "UnitaryRotorReadoutV2",
     "compute_xsec_split_n",
     "configure_dual_blackwell_fidelity",
@@ -8982,13 +9886,17 @@ __all__ = [
     "deterministic_median",
     "fused_associative_delta_scan",
     "fused_birkhoff_attnres_mix",
+    "fused_cautious_adamw_step",
     "fused_masked_robust_zscore_huber_tail_loss",
+    "fused_residual_add_rmsnorm_fp32",
     "fused_rmsnorm_fp32",
     "fused_rmsnorm_silu_gate",
     "fused_unitary_rotor_gate_readout",
     "get_dual_blackwell_dispatcher",
     "k5_fused_birkhoff_attnres_mix",
     "k6_fused_rmsnorm_fp32",
+    "k7_fused_residual_add_rmsnorm_fp32",
+    "k8_fused_cautious_adamw_step",
     "sanitize_allocator_conf_for_profile",
     "unitary_planar_pair_rotate",
 ]

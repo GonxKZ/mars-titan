@@ -371,3 +371,253 @@ def test_dual_blackwell_and_colab_g4_profiles_and_env() -> None:
     )
     for y in (y4, y5, y6):
         assert y.shape == x.shape and torch.isfinite(y).all()
+
+
+
+# ---------------------------------------------------------------------------
+# Wave-11.6 Bare-Metal Deep Frontier Tests: K7, K8 & Transversal K6 Wiring
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (7, 13), (37, 128), (5, 19, 257), (257, 1024)])
+@pytest.mark.parametrize("alpha", [1.0, 1.41421356])
+@pytest.mark.parametrize("has_gamma", [True, False])
+def test_k7_residual_add_rmsnorm_differential_fp64_and_backward(
+    shape: tuple[int, ...], alpha: float, has_gamma: bool
+) -> None:
+    from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
+        fused_residual_add_rmsnorm_fp32,
+    )
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    dim = shape[-1]
+    for dev in devices:
+        g_gen = torch.Generator(device="cpu").manual_seed(101 + dim)
+        x_f64 = torch.randn(shape, generator=g_gen, dtype=torch.float64)
+        r_f64 = torch.randn(shape, generator=g_gen, dtype=torch.float64)
+        gam_f64 = (
+            torch.randn(dim, generator=g_gen, dtype=torch.float64) + 1.0 if has_gamma else None
+        )
+        dy_f64 = torch.randn(shape, generator=g_gen, dtype=torch.float64)
+        dh_f64 = torch.randn(shape, generator=g_gen, dtype=torch.float64)
+
+        x_ref = x_f64.clone().requires_grad_(True)
+        r_ref = r_f64.clone().requires_grad_(True)
+        g_ref = gam_f64.clone().requires_grad_(True) if gam_f64 is not None else None
+        h_ref = alpha * x_ref + r_ref
+        y_ref = h_ref * torch.rsqrt((h_ref * h_ref).mean(dim=-1, keepdim=True) + 1e-6)
+        if g_ref is not None:
+            y_ref = y_ref * g_ref
+        (y_ref * dy_f64 + h_ref * dh_f64).sum().backward()
+
+        x_d = x_f64.to(device=dev, dtype=torch.float32).detach().requires_grad_(True)
+        r_d = r_f64.to(device=dev, dtype=torch.float32).detach().requires_grad_(True)
+        g_d = (
+            gam_f64.to(device=dev, dtype=torch.float32).detach().requires_grad_(True)
+            if gam_f64 is not None
+            else None
+        )
+        y_d, h_d = fused_residual_add_rmsnorm_fp32(
+            x_d, r_d, g_d, alpha=alpha, eps=1e-6, return_residual=True
+        )
+        loss_d = (
+            y_d * dy_f64.to(device=dev, dtype=torch.float32)
+            + h_d * dh_f64.to(device=dev, dtype=torch.float32)
+        ).sum()
+        loss_d.backward()
+
+        assert torch.allclose(y_d.cpu().double(), y_ref.detach(), atol=2e-5, rtol=2e-5)
+        assert torch.allclose(h_d.cpu().double(), h_ref.detach(), atol=2e-5, rtol=2e-5)
+        assert x_d.grad is not None and x_ref.grad is not None
+        assert r_d.grad is not None and r_ref.grad is not None
+        assert torch.allclose(x_d.grad.cpu().double(), x_ref.grad, atol=5e-5, rtol=5e-5)
+        assert torch.allclose(r_d.grad.cpu().double(), r_ref.grad, atol=5e-5, rtol=5e-5)
+        if g_d is not None and g_ref is not None:
+            assert g_d.grad is not None and g_ref.grad is not None
+            assert torch.allclose(g_d.grad.cpu().double(), g_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_k7_residual_add_rmsnorm_gradcheck_and_gradgradcheck() -> None:
+    from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
+        fused_residual_add_rmsnorm_fp32,
+    )
+
+    g = torch.Generator().manual_seed(777)
+    x = torch.randn(4, 7, generator=g, dtype=torch.float64, requires_grad=True)
+    r = torch.randn(4, 7, generator=g, dtype=torch.float64, requires_grad=True)
+    gam = (torch.randn(7, generator=g, dtype=torch.float64) + 1.0).requires_grad_(True)
+
+    def _fn(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = fused_residual_add_rmsnorm_fp32(
+            a, b, c, alpha=1.25, eps=1e-5, return_residual=True, use_triton=False
+        )
+        assert isinstance(out, tuple)
+        return out
+
+    assert torch.autograd.gradcheck(_fn, (x, r, gam), eps=1e-6, atol=1e-5, rtol=1e-4)
+    assert torch.autograd.gradgradcheck(_fn, (x, r, gam), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+
+def test_k7_residual_add_rmsnorm_adversarial_extreme_fuzz() -> None:
+    from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
+        FusedResidualAddRMSNormV2,
+        fused_residual_add_rmsnorm_fp32,
+    )
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    for dev in devices:
+        x = torch.tensor(
+            [[1e30, -1e30, float("nan"), float("inf"), float("-inf"), 0.0, 1e-30]],
+            device=dev,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        r = torch.tensor(
+            [[1e30, 0.0, 1.0, -1.0, float("nan"), 0.0, -1e-30]],
+            device=dev,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        mod = FusedResidualAddRMSNormV2(7, alpha=1.5).to(dev)
+        y, h = mod(x, r, return_residual=True)
+        assert torch.isfinite(y).all() and torch.isfinite(h).all()
+        (y.sum() + h.sum()).backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert r.grad is not None and torch.isfinite(r.grad).all()
+        assert mod.weight.grad is not None and torch.isfinite(mod.weight.grad).all()
+        empty = torch.empty(0, 7, device=dev, dtype=torch.float32)
+        ye = fused_residual_add_rmsnorm_fp32(empty, empty, mod.weight.detach())
+        assert isinstance(ye, torch.Tensor) and ye.shape == (0, 7)
+
+
+@pytest.mark.parametrize("n_elems", [1, 31, 127, 4096, 4097, 16384, 65539])
+@pytest.mark.parametrize("use_cautious", [True, False])
+@pytest.mark.parametrize("cautious_wd", [True, False])
+def test_k8_fused_cautious_adamw_differential_and_rollback(
+    n_elems: int, use_cautious: bool, cautious_wd: bool
+) -> None:
+    from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
+        _cautious_adamw_step_ref,
+        fused_cautious_adamw_step,
+    )
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        gen = torch.Generator(device="cpu").manual_seed(2026 + n_elems)
+        w0 = torch.randn(n_elems, generator=gen, dtype=torch.float32).to(dev)
+        g0 = torch.randn(n_elems, generator=gen, dtype=torch.float32).to(dev)
+        m0 = (0.1 * torch.randn(n_elems, generator=gen, dtype=torch.float32)).to(dev)
+        v0 = (0.05 * torch.rand(n_elems, generator=gen, dtype=torch.float32) + 1e-4).to(dev)
+
+        lr_t = torch.tensor(3e-4, device=dev, dtype=torch.float32)
+        bc1_inv = torch.tensor(1.0 / (1.0 - 0.9**3), device=dev, dtype=torch.float32)
+        bc2_inv_sqrt = torch.tensor(1.0 / ((1.0 - 0.95**3) ** 0.5), device=dev, dtype=torch.float32)
+        g_ok = torch.tensor(1.0, device=dev, dtype=torch.float32)
+
+        w_r, m_r, v_r = w0.clone(), m0.clone(), v0.clone()
+        w_k, m_k, v_k = w0.clone(), m0.clone(), v0.clone()
+        _cautious_adamw_step_ref(
+            w_r,
+            g0,
+            m_r,
+            v_r,
+            lr_t=lr_t,
+            bc1_inv=bc1_inv,
+            bc2_inv_sqrt=bc2_inv_sqrt,
+            g_ok_f=g_ok,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            wd=1e-2,
+            use_cautious=use_cautious,
+            cautious_wd=cautious_wd,
+            max_cautious_scale=3.0,
+        )
+        fused_cautious_adamw_step(
+            w_k,
+            g0,
+            m_k,
+            v_k,
+            lr_t=lr_t,
+            bc1_inv=bc1_inv,
+            bc2_inv_sqrt=bc2_inv_sqrt,
+            g_ok_f=g_ok,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            wd=1e-2,
+            use_cautious=use_cautious,
+            cautious_wd=cautious_wd,
+            max_cautious_scale=3.0,
+        )
+        assert torch.allclose(w_k, w_r, atol=2e-6, rtol=2e-6)
+        assert torch.allclose(m_k, m_r, atol=2e-6, rtol=2e-6)
+        assert torch.allclose(v_k, v_r, atol=2e-6, rtol=2e-6)
+
+        # Bit-exact rollback on poisoned NaN/Inf gradient when g_ok_f == 0
+        g_bad = g0.clone()
+        g_bad[0] = float("nan")
+        if n_elems > 1:
+            g_bad[-1] = float("inf")
+        w_rb, m_rb, v_rb = w0.clone(), m0.clone(), v0.clone()
+        fused_cautious_adamw_step(
+            w_rb,
+            g_bad,
+            m_rb,
+            v_rb,
+            lr_t=lr_t,
+            bc1_inv=bc1_inv,
+            bc2_inv_sqrt=bc2_inv_sqrt,
+            g_ok_f=torch.tensor(0.0, device=dev, dtype=torch.float32),
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            wd=1e-2,
+            use_cautious=use_cautious,
+            cautious_wd=cautious_wd,
+            max_cautious_scale=3.0,
+        )
+        assert torch.equal(w_rb, w0)
+        assert torch.equal(m_rb, m0)
+        assert torch.equal(v_rb, v0)
+
+
+def test_transversal_k6_k7_k8_wiring_modules_and_optimizer() -> None:
+    from mars_titan.models.mmarrs.dl_holistic_frontier_guards import ForeachCautiousOrthoAdamW
+    from mars_titan.models.mmarrs.dl_training_sota import DeepNormResidual, RMSNormSOTA
+    from mars_titan.models.mmarrs.mor_loom_pc import _RMSNorm as MoRRMSNorm
+    from mars_titan.models.mmarrs.wave6_frontier_innovations_sota import _Wave6RMSNorm
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = torch.nn.Sequential(
+        torch.nn.Linear(64, 64),
+        RMSNormSOTA(64),
+        _Wave6RMSNorm(64),
+        MoRRMSNorm(64),
+    ).to(dev)
+    dn = DeepNormResidual(64, num_layers=4, norm_kind="rmsnorm").to(dev)
+    opt = ForeachCautiousOrthoAdamW(
+        list(model.parameters()) + list(dn.parameters()),
+        lr=1e-3,
+        weight_decay=1e-2,
+        use_orthograd=True,
+        use_cautious=True,
+        cautious_wd=True,
+    )
+    x = torch.randn(37, 64, device=dev, dtype=torch.float32)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        h = model(x)
+        y = dn(x, h)
+        y.pow(2).mean().backward()
+        opt.step()
+    assert torch.isfinite(y).all()
+    for p in list(model.parameters()) + list(dn.parameters()):
+        assert torch.isfinite(p).all()

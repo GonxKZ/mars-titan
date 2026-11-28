@@ -109,6 +109,12 @@ class _Wave6RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
 
     def forward(self, x: Tensor) -> Tensor:
+        if x.is_cuda and x.dtype == torch.float32:
+            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
+
+            return fused_rmsnorm_fp32(
+                x, self.weight.to(device=x.device, dtype=torch.float32), eps=self.eps
+            )
         cd = _calc_dtype(x.dtype)
         xc = x.to(dtype=cd)
         rms_inv = torch.rsqrt((xc * xc).mean(dim=-1, keepdim=True) + self.eps)

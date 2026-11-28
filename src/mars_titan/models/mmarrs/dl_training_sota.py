@@ -291,6 +291,16 @@ class RMSNormSOTA(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
+        if x.is_cuda and orig_dtype == torch.float32:
+            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
+
+            w = (
+                self.weight.to(device=x.device, dtype=torch.float32)
+                if self.weight is not None
+                else None
+            )
+            with _autocast_disabled(x.device):
+                return fused_rmsnorm_fp32(x, w, eps=self.eps)
         calc_dt = _calc_dtype(orig_dtype)
         with _autocast_disabled(x.device):
             x_c = x.to(dtype=calc_dt)
@@ -453,6 +463,32 @@ class DeepNormResidual(nn.Module):
         self.norm = build_norm_layer(norm_kind, self.dim, eps=eps)
 
     def forward(self, x: torch.Tensor, sublayer_out: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and sublayer_out.is_cuda
+            and x.dtype == torch.float32
+            and sublayer_out.dtype == torch.float32
+            and x.shape == sublayer_out.shape
+            and isinstance(self.norm, RMSNormSOTA)
+        ):
+            from .blackwell_fp32_kernels_v2 import fused_residual_add_rmsnorm_fp32
+
+            w = (
+                self.norm.weight.to(device=x.device, dtype=torch.float32)
+                if self.norm.weight is not None
+                else None
+            )
+            with _autocast_disabled(x.device):
+                out = fused_residual_add_rmsnorm_fp32(
+                    x,
+                    sublayer_out,
+                    w,
+                    alpha=self.alpha,
+                    eps=self.norm.eps,
+                    return_residual=False,
+                )
+            assert isinstance(out, torch.Tensor)
+            return out
         return deepnorm_residual(x, sublayer_out, alpha=self.alpha, norm=self.norm)
 
 

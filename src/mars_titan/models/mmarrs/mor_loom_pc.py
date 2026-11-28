@@ -630,6 +630,12 @@ class _RMSNorm(nn.Module):
         self.scale = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and x.dtype == torch.float32:
+            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
+
+            return fused_rmsnorm_fp32(
+                x, self.scale.to(device=x.device, dtype=torch.float32), eps=self.eps
+            )
         calc_dtype = _stable_calc_dtype(x.dtype)
         x_c = x.to(dtype=calc_dtype)
         inv_rms = torch.rsqrt(x_c.pow(2).mean(dim=-1, keepdim=True) + self.eps)
