@@ -45,7 +45,7 @@ import contextlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -55,6 +55,7 @@ __all__ = [
     "INTERLOOP_FAMILY_ALIASES",
     "INTERLOOP_FAMILY_PRESETS",
     "INTERLOOP_FAMILY_VARIANTS",
+    "INTERLOOP_V2PLUS_FAMILY_PRESETS",
     "MAX_INTERLOOP_STEPS",
     "DeltaOrthogonalLoopStep",
     "IntermediateDeepSupervisionLoss",
@@ -64,6 +65,7 @@ __all__ = [
     "IntermediateLoopFamilyWrapper",
     "compute_linear_cka_zero_sync",
     "get_interloop_family_preset",
+    "get_interloop_v2plus_family_preset",
     "resolve_interloop_family_name",
     "sinkhorn_birkhoff_project",
     "wrap_family_with_interloop",
@@ -152,6 +154,96 @@ INTERLOOP_FAMILY_ALIASES: dict[str, str] = {
     "F5_apex_ultimate_sota": "F5_apex_interloop",
     "F5_interloop": "F5_apex_interloop",
     "F5_apex_interloop": "F5_apex_interloop",
+    "3MEM_M8": "3MEM_M8_interloop",
+    "3mem_m8": "3MEM_M8_interloop",
+    "3MEM_M8_super_crown": "3MEM_M8_interloop",
+    "3MEM_M8_interloop": "3MEM_M8_interloop",
+}
+
+# Wave-11 InterLoop v2+ family presets (blueprint §1.2–1.3):
+#   - Huginn concatenated Prelude-Core adapter + sandwich RMSNorm (`use_huginn_concat_adapter=True`)
+#   - CompleteP `K^{-1}` residual damping (`depth_scale_alpha=1.0`) + TBPTT (`tbptt_grad_steps<=2`)
+#   - 6-step Sinkhorn Birkhoff-polytope projection + non-negative mHC post-scale readout
+#   - Ouro uniform prior + Stage-II detached marginal-gain halting supervision
+INTERLOOP_V2PLUS_FAMILY_PRESETS: dict[str, dict[str, Any]] = {
+    "F1_interloop": dict(
+        max_loops=3,
+        tbptt_grad_steps=2,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=False,
+        residual_gate_init=0.02,
+        residual_scale_init=None,
+    ),
+    "F2_interloop": dict(
+        max_loops=3,
+        tbptt_grad_steps=2,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=True,
+        residual_gate_init=0.02,
+        residual_scale_init=0.05,
+    ),
+    "F3_interloop": dict(
+        max_loops=1,
+        tbptt_grad_steps=1,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=False,
+        residual_gate_init=0.02,
+        residual_scale_init=None,
+    ),
+    "F4_interloop": dict(
+        max_loops=3,
+        tbptt_grad_steps=2,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=False,
+        residual_gate_init=0.02,
+        residual_scale_init=None,
+    ),
+    "F5_apex_interloop": dict(
+        max_loops=3,
+        tbptt_grad_steps=2,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=False,
+        residual_gate_init=0.02,
+        residual_scale_init=None,
+    ),
+    "3MEM_M8_interloop": dict(
+        max_loops=1,
+        tbptt_grad_steps=1,
+        depth_scale_alpha=1.0,
+        birkhoff_sinkhorn_iters=6,
+        use_huginn_concat_adapter=True,
+        prior_kind="uniform",
+        marginal_gain_weight=0.05,
+        use_nonneg_mhc_readout=True,
+        preserve_phase_norm=True,
+        residual_gate_init=0.02,
+        residual_scale_init=0.08,
+    ),
 }
 
 # Ordered stage names across all 5 families (early microstructure -> cross-sectional -> deep).
@@ -293,9 +385,11 @@ def resolve_interloop_family_name(family_name: str) -> str:
         return "F4_interloop"
     if low.startswith("f5") or "apex" in low:
         return "F5_apex_interloop"
+    if "3mem" in low or "three_memory" in low:
+        return "3MEM_M8_interloop"
     raise ValueError(
         f"Unsupported family_name={family_name!r}; expected one of {INTERLOOP_FAMILY_VARIANTS} "
-        "or an official F1..F5 family/variant identifier."
+        "or an official F1..F5 / 3MEM_M8 family/variant identifier."
     )
 
 
@@ -404,7 +498,7 @@ def compute_linear_cka_zero_sync(
 
 @dataclass(frozen=True)
 class IntermediateDepthComputeConfig:
-    """Configuration for Wave-7F Noise-Aware Birkhoff-AttnRes Recurrent Depth."""
+    """Configuration for Wave-7F / Wave-11 `InterLoop v2+` Birkhoff-AttnRes Recurrent Depth."""
 
     hidden_dim: int = 128
     max_loops: int = 3
@@ -416,6 +510,15 @@ class IntermediateDepthComputeConfig:
     attn_dim: int | None = None
     bottleneck_ratio: float = 0.5
     depth_mup_scale: bool = True
+    depth_scale_alpha: float = 0.5
+    tbptt_grad_steps: int | None = None
+    use_huginn_concat_adapter: bool = False
+    use_nonneg_mhc_readout: bool = False
+    prior_kind: Literal["geometric", "uniform"] = "geometric"
+    marginal_gain_weight: float = 0.0
+    marginal_gain_gamma: float = 0.005
+    marginal_gain_slope: float = 50.0
+    q_exit_threshold: float | None = None
     step_gain_init: float = 0.85
     residual_gate_init: float = 0.02
     residual_scale_init: float | None = None
@@ -460,8 +563,24 @@ class IntermediateDepthComputeConfig:
             raise ValueError(f"n_horizons must be int >= 1, got {self.n_horizons!r}")
         if not isinstance(self.n_quantiles, int) or self.n_quantiles < 1:
             raise ValueError(f"n_quantiles must be int >= 1, got {self.n_quantiles!r}")
+        if self.tbptt_grad_steps is not None and (
+            isinstance(self.tbptt_grad_steps, bool)
+            or not isinstance(self.tbptt_grad_steps, int)
+            or self.tbptt_grad_steps < 1
+        ):
+            raise ValueError(
+                f"tbptt_grad_steps must be None or int >= 1, got {self.tbptt_grad_steps!r}"
+            )
+        if self.prior_kind not in ("geometric", "uniform"):
+            raise ValueError(
+                f"prior_kind must be 'geometric' or 'uniform', got {self.prior_kind!r}"
+            )
         for fname in (
             "bottleneck_ratio",
+            "depth_scale_alpha",
+            "marginal_gain_weight",
+            "marginal_gain_gamma",
+            "marginal_gain_slope",
             "step_gain_init",
             "residual_gate_init",
             "lcka_target",
@@ -481,6 +600,28 @@ class IntermediateDepthComputeConfig:
             _check_finite_float(fname, getattr(self, fname))
         if self.residual_scale_init is not None:
             _check_finite_float("residual_scale_init", self.residual_scale_init)
+        if self.q_exit_threshold is not None:
+            qt = _check_finite_float("q_exit_threshold", self.q_exit_threshold)
+            if not (0.0 < qt <= 1.0):
+                raise ValueError(
+                    f"q_exit_threshold must be in (0, 1] when set, got {self.q_exit_threshold!r}"
+                )
+        if not (0.0 <= self.depth_scale_alpha <= 2.0):
+            raise ValueError(
+                f"depth_scale_alpha must be in [0, 2], got {self.depth_scale_alpha!r}"
+            )
+        if self.marginal_gain_weight < 0.0:
+            raise ValueError(
+                f"marginal_gain_weight must be >= 0, got {self.marginal_gain_weight!r}"
+            )
+        if self.marginal_gain_gamma < 0.0:
+            raise ValueError(
+                f"marginal_gain_gamma must be >= 0, got {self.marginal_gain_gamma!r}"
+            )
+        if self.marginal_gain_slope <= 0.0:
+            raise ValueError(
+                f"marginal_gain_slope must be > 0, got {self.marginal_gain_slope!r}"
+            )
         if not (0.0 < self.bottleneck_ratio <= 4.0):
             raise ValueError(f"bottleneck_ratio must be in (0, 4], got {self.bottleneck_ratio!r}")
         if not (0.0 < self.lcka_target < 1.0):
@@ -513,7 +654,33 @@ def get_interloop_family_preset(
 ) -> IntermediateDepthComputeConfig:
     """Return Wave-7F v2 family-calibrated `IntermediateDepthComputeConfig` for F1..F5."""
     resolved = resolve_interloop_family_name(family_name)
-    preset = INTERLOOP_FAMILY_PRESETS[resolved]
+    if resolved in INTERLOOP_FAMILY_PRESETS:
+        preset = INTERLOOP_FAMILY_PRESETS[resolved]
+    else:
+        preset = INTERLOOP_V2PLUS_FAMILY_PRESETS[resolved]
+    return IntermediateDepthComputeConfig(
+        hidden_dim=int(hidden_dim),
+        n_horizons=int(n_horizons),
+        n_quantiles=int(n_quantiles),
+        **preset,
+    )
+
+
+def get_interloop_v2plus_family_preset(
+    family_name: str,
+    *,
+    hidden_dim: int = 128,
+    n_horizons: int = 6,
+    n_quantiles: int = 9,
+    q_exit_threshold: float | None = None,
+) -> IntermediateDepthComputeConfig:
+    """Return Wave-11 `InterLoop v2+` preset (Huginn+CompleteP+Ouro+mHC) for F1..F5 & 3MEM_M8."""
+    resolved = resolve_interloop_family_name(family_name)
+    preset = dict(INTERLOOP_V2PLUS_FAMILY_PRESETS[resolved])
+    if resolved == "F5_apex_interloop" and int(hidden_dim) >= 1024:
+        preset["max_loops"] = 2
+    if q_exit_threshold is not None:
+        preset["q_exit_threshold"] = float(q_exit_threshold)
     return IntermediateDepthComputeConfig(
         hidden_dim=int(hidden_dim),
         n_horizons=int(n_horizons),
@@ -545,6 +712,7 @@ class IntermediateDepthAggregator(nn.Module):
         attn_dim: int | None = None,
         sinkhorn_iters: int = 3,
         residual_gate_init: float = 0.08,
+        use_nonneg_mhc_readout: bool = False,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -553,6 +721,7 @@ class IntermediateDepthAggregator(nn.Module):
         self.inv_sqrt_d = 1.0 / math.sqrt(float(self.attn_dim))
         self.n_streams = 4
         self.sinkhorn_iters = int(sinkhorn_iters)
+        self.use_nonneg_mhc_readout = bool(use_nonneg_mhc_readout)
         self.eps = float(eps)
 
         self.q_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
@@ -575,9 +744,15 @@ class IntermediateDepthAggregator(nn.Module):
         self.birkhoff_dyn_proj = nn.Linear(self.hidden_dim, self.n_streams * self.n_streams)
         self.stream_readout_logits = nn.Parameter(torch.zeros(self.n_streams, dtype=torch.float32))
 
-        self.raw_depth_gate = nn.Parameter(
-            torch.full((1,), _inv_tanh(residual_gate_init), dtype=torch.float32)
-        )
+        if self.use_nonneg_mhc_readout:
+            init_g = min(max(abs(float(residual_gate_init)), 1e-3), 1.98)
+            self.raw_depth_gate = nn.Parameter(
+                torch.full((1,), _inv_sigmoid(init_g / 2.0), dtype=torch.float32)
+            )
+        else:
+            self.raw_depth_gate = nn.Parameter(
+                torch.full((1,), _inv_tanh(residual_gate_init), dtype=torch.float32)
+            )
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -691,7 +866,10 @@ class IntermediateDepthAggregator(nn.Module):
             )
             h_depth = (readout_w * mixed_streams).sum(dim=1)  # [N, D]
 
-            gate = torch.tanh(self.raw_depth_gate.to(dtype))
+            if self.use_nonneg_mhc_readout:
+                gate = 2.0 * torch.sigmoid(self.raw_depth_gate.to(dtype))
+            else:
+                gate = torch.tanh(self.raw_depth_gate.to(dtype))
             h_agg = anchor + gate * self.out_norm(h_depth)
             return h_agg, depth_weights, birkhoff_mat
 
@@ -730,6 +908,8 @@ class DeltaOrthogonalLoopStep(nn.Module):
         max_loops: int = 3,
         bottleneck_ratio: float = 0.5,
         depth_mup_scale: bool = True,
+        depth_scale_alpha: float = 0.5,
+        use_huginn_concat_adapter: bool = False,
         step_gain_init: float = 0.85,
         eps: float = 1e-6,
     ) -> None:
@@ -741,8 +921,10 @@ class DeltaOrthogonalLoopStep(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.max_loops = int(max_loops)
         self.d_inner = max(16, int(round(self.hidden_dim * float(bottleneck_ratio))))
+        self.depth_scale_alpha = float(depth_scale_alpha)
+        self.use_huginn_concat_adapter = bool(use_huginn_concat_adapter)
         self.depth_mup_factor = (
-            1.0 / math.sqrt(float(self.max_loops)) if bool(depth_mup_scale) else 1.0
+            float(self.max_loops) ** (-self.depth_scale_alpha) if bool(depth_mup_scale) else 1.0
         )
         self.eps = float(eps)
 
@@ -757,14 +939,24 @@ class DeltaOrthogonalLoopStep(nn.Module):
         self.w_gate = nn.Linear(self.hidden_dim, self.d_inner, bias=True)
         self.w_up_pos = nn.Linear(self.hidden_dim, self.d_inner, bias=True)
         self.w_up_neg = nn.Linear(self.hidden_dim, self.d_inner, bias=True)
-        self.w_anchor = nn.Linear(self.hidden_dim, self.d_inner, bias=False)
+        if self.use_huginn_concat_adapter:
+            # Huginn (arXiv:2502.05171 §4.3): concatenated Prelude-Core adapter + sandwich RMSNorm
+            self.w_anchor: nn.Linear | None = None
+            self.w_adapt: nn.Linear | None = nn.Linear(
+                2 * self.hidden_dim, self.hidden_dim, bias=False
+            )
+            self.post_norm: _RMSNormFP32 | None = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        else:
+            self.w_anchor = nn.Linear(self.hidden_dim, self.d_inner, bias=False)
+            self.w_adapt = None
+            self.post_norm = None
         self.w_down = nn.Linear(self.d_inner, self.hidden_dim, bias=False)
 
         # Orthogonal projection strength in [0.5, 1.0] (init ~0.95) with live gradient.
         self.raw_ortho_strength = nn.Parameter(
             torch.full((1,), _inv_sigmoid(0.90), dtype=torch.float32)
         )
-        # Positive learned step gain (Depth-muP scaled by 1/sqrt(K)).
+        # Positive learned step gain (CompleteP K^{-alpha} scaled).
         self.raw_step_gain = nn.Parameter(
             torch.full((1,), _inv_softplus(step_gain_init), dtype=torch.float32)
         )
@@ -777,7 +969,17 @@ class DeltaOrthogonalLoopStep(nn.Module):
         nn.init.zeros_(self.w_up_pos.bias)
         nn.init.xavier_uniform_(self.w_up_neg.weight, gain=1.0)
         nn.init.zeros_(self.w_up_neg.bias)
-        nn.init.xavier_uniform_(self.w_anchor.weight, gain=0.5)
+        if self.w_anchor is not None:
+            nn.init.xavier_uniform_(self.w_anchor.weight, gain=0.5)
+        if self.w_adapt is not None:
+            with torch.no_grad():
+                eye_d = torch.eye(self.hidden_dim, dtype=torch.float32)
+                nn.init.normal_(
+                    self.w_adapt.weight[:, self.hidden_dim :],
+                    mean=0.0,
+                    std=0.15 / math.sqrt(float(self.hidden_dim)),
+                )
+                self.w_adapt.weight[:, : self.hidden_dim].copy_(eye_d)
         nn.init.xavier_uniform_(self.w_down.weight, gain=1.0)
 
     def forward(
@@ -795,19 +997,33 @@ class DeltaOrthogonalLoopStep(nn.Module):
             za = _sanitize(z_anchor.to(dtype))
 
             e_k = self.step_embed[step_idx].to(dtype).unsqueeze(0)  # [1, D]
-            h_in = self.in_norm(zk) + e_k
             a_in = self.anchor_norm(za)
 
-            gate_pre = F.linear(h_in, self.w_gate.weight.to(dtype), self.w_gate.bias.to(dtype))
-            a_ctx = F.linear(a_in, self.w_anchor.weight.to(dtype))
-
-            # Continuous +/- hypothesis superposition (Coconut style)
-            pos_branch = F.silu(gate_pre) * (
-                F.linear(h_in, self.w_up_pos.weight.to(dtype), self.w_up_pos.bias.to(dtype)) + a_ctx
-            )
-            neg_branch = F.silu(-gate_pre) * (
-                F.linear(h_in, self.w_up_neg.weight.to(dtype), self.w_up_neg.bias.to(dtype)) - a_ctx
-            )
+            if self.use_huginn_concat_adapter and self.w_adapt is not None:
+                z_cat = torch.cat((self.in_norm(zk), a_in), dim=-1)  # [N, 2*D]
+                h_adapt = F.linear(z_cat, self.w_adapt.weight.to(dtype))
+                h_in = self.in_norm(h_adapt) + e_k
+                gate_pre = F.linear(h_in, self.w_gate.weight.to(dtype), self.w_gate.bias.to(dtype))
+                pos_branch = F.silu(gate_pre) * F.linear(
+                    h_in, self.w_up_pos.weight.to(dtype), self.w_up_pos.bias.to(dtype)
+                )
+                neg_branch = F.silu(-gate_pre) * F.linear(
+                    h_in, self.w_up_neg.weight.to(dtype), self.w_up_neg.bias.to(dtype)
+                )
+            else:
+                h_in = self.in_norm(zk) + e_k
+                gate_pre = F.linear(h_in, self.w_gate.weight.to(dtype), self.w_gate.bias.to(dtype))
+                assert self.w_anchor is not None
+                a_ctx = F.linear(a_in, self.w_anchor.weight.to(dtype))
+                # Continuous +/- hypothesis superposition (Coconut style)
+                pos_branch = F.silu(gate_pre) * (
+                    F.linear(h_in, self.w_up_pos.weight.to(dtype), self.w_up_pos.bias.to(dtype))
+                    + a_ctx
+                )
+                neg_branch = F.silu(-gate_pre) * (
+                    F.linear(h_in, self.w_up_neg.weight.to(dtype), self.w_up_neg.bias.to(dtype))
+                    - a_ctx
+                )
             proposal = F.linear(pos_branch - neg_branch, self.w_down.weight.to(dtype))
 
             # Gram-Schmidt orthogonal projection removing component collinear with z_k.
@@ -833,6 +1049,8 @@ class DeltaOrthogonalLoopStep(nn.Module):
             step_scale = step_gain * self.depth_mup_factor
             delta_applied = step_scale * delta_normed
             z_next = zk + delta_applied
+            if self.post_norm is not None:
+                z_next = self.post_norm(z_next)
             return z_next, delta_applied, cos_sq.squeeze(-1)
 
 
@@ -855,11 +1073,14 @@ class IntermediateLatentLoopCell(nn.Module):
         self.inv_log_d = 1.0 / max(math.log(float(self.hidden_dim)), 1.0)
 
         self.entry_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        self.tbptt_grad_steps: int | None = config.tbptt_grad_steps
         self.loop_step = DeltaOrthogonalLoopStep(
             self.hidden_dim,
             max_loops=self.max_loops,
             bottleneck_ratio=config.bottleneck_ratio,
             depth_mup_scale=config.depth_mup_scale,
+            depth_scale_alpha=config.depth_scale_alpha,
+            use_huginn_concat_adapter=config.use_huginn_concat_adapter,
             step_gain_init=config.step_gain_init,
             eps=self.eps,
         )
@@ -877,11 +1098,16 @@ class IntermediateLatentLoopCell(nn.Module):
         n_halt_decisions = max(self.max_loops - 1, 1)
         self.halt_bias = nn.Parameter(torch.full((n_halt_decisions,), 0.85, dtype=torch.float32))
 
-        # Truncated geometric PonderNet / Ouro prior buffer: [K]
-        prior_p = float(config.ponder_prior_p)
-        k_idx = torch.arange(self.max_loops, dtype=torch.float32)
-        raw_prior = ((1.0 - prior_p) ** k_idx) * prior_p
-        raw_prior = raw_prior / raw_prior.sum().clamp(min=1e-8)
+        # Ouro uniform prior (arXiv:2510.25741) or legacy truncated geometric PonderNet prior: [K]
+        if config.prior_kind == "uniform":
+            raw_prior = torch.full(
+                (self.max_loops,), 1.0 / float(self.max_loops), dtype=torch.float32
+            )
+        else:
+            prior_p = float(config.ponder_prior_p)
+            k_idx = torch.arange(self.max_loops, dtype=torch.float32)
+            raw_prior = ((1.0 - prior_p) ** k_idx) * prior_p
+            raw_prior = raw_prior / raw_prior.sum().clamp(min=1e-8)
         self.register_buffer("ponder_prior", raw_prior, persistent=True)
 
         self._init_weights()
@@ -1019,6 +1245,7 @@ class IntermediateLatentLoopCell(nn.Module):
             lcka_pairs: list[Tensor] = []
             ortho_terms: list[Tensor] = []
             halt_probs_list: list[Tensor] = []
+            halt_lambdas_list: list[Tensor] = []
             noise_energy_steps: list[Tensor] = []
 
             rem = torch.ones_like(z_curr[:, :1])  # [N, 1]
@@ -1058,6 +1285,7 @@ class IntermediateLatentLoopCell(nn.Module):
                     lam_k = torch.sigmoid((h_logit * inv_temp).clamp(-12.0, 12.0)).clamp(
                         1e-4, 1.0 - 1e-4
                     )
+                    halt_lambdas_list.append(lam_k)
                     if self.max_loops == 1:
                         single_step_halt_prob = lam_k
                         halt_probs_list.append(rem)
@@ -1073,16 +1301,48 @@ class IntermediateLatentLoopCell(nn.Module):
                 h_rms = h_sc * torch.sqrt(
                     (h_raw / h_sc).square().mean(dim=-1, keepdim=True) + (self.eps / h_sc) / h_sc
                 )
-                raw_curr = _sanitize(raw_curr + 0.15 * delta_k * h_rms)
-                z_curr = z_next
-                prev_delta = delta_k
+                raw_next = _sanitize(raw_curr + 0.15 * delta_k * h_rms)
+
+                # Huginn TBPTT: detach recurrent carry on early steps while keeping z_anchor live!
+                if (
+                    self.tbptt_grad_steps is not None
+                    and k < self.max_loops - self.tbptt_grad_steps
+                ):
+                    z_curr = z_next.detach()
+                    prev_delta = None
+                    raw_curr = raw_next.detach()
+                else:
+                    z_curr = z_next
+                    prev_delta = delta_k
+                    raw_curr = raw_next
 
             halt_probs = torch.cat(halt_probs_list, dim=-1)  # [N, K]
+            halt_lambdas = torch.cat(halt_lambdas_list, dim=-1)  # [N, max(K-1, 1)]
             step_stack = torch.stack(step_latents, dim=1)  # [N, K, D]
-            z_out = (halt_probs.unsqueeze(-1) * step_stack).sum(dim=1)  # [N, D]
+
+            # Optional Ouro branchless deterministic Q-exit at eval: min{m : CDF(m|x) >= q}
+            q_thr = self.config.q_exit_threshold
+            if (not self.training) and (q_thr is not None) and self.max_loops >= 2:
+                cdf = torch.cumsum(halt_probs, dim=-1)  # [N, K]
+                reached = cdf >= float(q_thr)
+                last_col = torch.zeros_like(reached)
+                last_col[:, -1] = True
+                reached_safe = reached | last_col
+                prev_any = torch.cat(
+                    (
+                        torch.zeros_like(reached_safe[:, :1]),
+                        reached_safe[:, :-1].cumsum(dim=-1) > 0,
+                    ),
+                    dim=-1,
+                )
+                mix_weights = (reached_safe & ~prev_any).to(dtype=dtype)  # [N, K] exact 1-hot!
+            else:
+                mix_weights = halt_probs
+
+            z_out = (mix_weights.unsqueeze(-1) * step_stack).sum(dim=1)  # [N, D]
 
             depth_steps = torch.arange(1, self.max_loops + 1, device=device, dtype=dtype)
-            expected_depth = (halt_probs * depth_steps.unsqueeze(0)).sum(dim=-1)  # [N]
+            expected_depth = (mix_weights * depth_steps.unsqueeze(0)).sum(dim=-1)  # [N]
             mean_depth = (expected_depth * wf.squeeze(-1)).sum() / n_eff
             mean_noise_energy = (
                 torch.stack(noise_energy_steps, dim=0).mean(dim=0) * wf.squeeze(-1)
@@ -1094,9 +1354,13 @@ class IntermediateLatentLoopCell(nn.Module):
 
             ortho_loss = torch.stack(ortho_terms, dim=0).mean()
 
-            # Ouro entropy-regularized PonderNet KL divergence against geometric prior
+            # Ouro entropy-regularized KL divergence against uniform or geometric prior
             if self.max_loops == 1 and single_step_halt_prob is not None:
-                p0 = float(self.config.ponder_prior_p)
+                p0 = (
+                    0.5
+                    if self.config.prior_kind == "uniform"
+                    else float(self.config.ponder_prior_p)
+                )
                 kl_per_asset = single_step_halt_prob * (
                     torch.log(single_step_halt_prob) - math.log(p0)
                 ) + (1.0 - single_step_halt_prob) * (
@@ -1122,6 +1386,8 @@ class IntermediateLatentLoopCell(nn.Module):
                 "z_0": z_0,
                 "step_latents": step_latents,
                 "halt_probs": halt_probs,
+                "halt_lambdas": halt_lambdas,
+                "mix_weights": mix_weights,
                 "expected_depth": expected_depth,
                 "mean_depth": mean_depth,
                 "mean_noise_energy": mean_noise_energy,
@@ -1259,6 +1525,8 @@ class IntermediateDeepSupervisionLoss(nn.Module):
             alpha_losses: list[Tensor] = []
             rank_losses: list[Tensor] = []
             crps_losses: list[Tensor] = []
+            per_asset_step_losses: list[Tensor] = []
+            row_denom = mask.sum(dim=-1).clamp(min=1.0)
 
             for s_lat in steps:
                 a_full, q_full = self.predict_step(s_lat)
@@ -1285,6 +1553,14 @@ class IntermediateDeepSupervisionLoss(nn.Module):
                     mask_3d.sum().clamp(min=1.0) * float(self.n_quantiles)
                 )
 
+                l_alpha_row = (a_err * mask).sum(dim=-1) / row_denom
+                l_crps_row = (pinball * mask_3d).sum(dim=(-1, -2)) / (
+                    row_denom * float(self.n_quantiles)
+                )
+                per_asset_step_losses.append(
+                    self.alpha_weight * l_alpha_row + self.crps_weight * l_crps_row
+                )
+
                 l_step = (
                     self.alpha_weight * l_alpha
                     + self.rank_weight * l_rank
@@ -1307,6 +1583,7 @@ class IntermediateDeepSupervisionLoss(nn.Module):
                 "crps_loss": (step_weights * torch.stack(crps_losses, dim=0)).sum(),
                 "step_weights": step_weights,
                 "step_losses": step_loss_vec,
+                "per_asset_step_losses": torch.stack(per_asset_step_losses, dim=-1),
             }
 
 
@@ -1437,6 +1714,7 @@ class IntermediateLoopFamilyWrapper(nn.Module):
             attn_dim=config.attn_dim,
             sinkhorn_iters=config.birkhoff_sinkhorn_iters,
             residual_gate_init=agg_gate_init,
+            use_nonneg_mhc_readout=config.use_nonneg_mhc_readout,
             eps=config.eps,
         )
         self.loop_cell = IntermediateLatentLoopCell(config)
@@ -1728,12 +2006,32 @@ class IntermediateLoopFamilyWrapper(nn.Module):
                 and isinstance(target_returns, Tensor)
                 and target_returns.shape[0] == h_final.shape[0]
             )
+            marginal_gain_loss = torch.zeros((), device=device, dtype=dtype)
             if use_targets:
                 ds_out = self.deep_supervision(
                     step_latents, target_returns, valid_mask=valid_row_mask
                 )
                 ds_loss = ds_out["loss"]
                 interloop_aux_loss = aux_unsup + float(self.config.w_deep_sup) * ds_loss
+                # Ouro Stage-II detached marginal-gain halting supervision (arXiv:2510.25741 §3.3)
+                if float(self.config.marginal_gain_weight) > 0.0 and self.config.max_loops >= 2:
+                    l_stop = ds_out["per_asset_step_losses"].detach()  # [N, K]
+                    gain = F.relu(l_stop[:, :-1] - l_stop[:, 1:])  # [N, K-1]
+                    cont_tgt = torch.sigmoid(
+                        (
+                            float(self.config.marginal_gain_slope)
+                            * (gain - float(self.config.marginal_gain_gamma))
+                        ).clamp(-15.0, 15.0)
+                    )
+                    cont_prob = (1.0 - loop_out["halt_lambdas"]).clamp(1e-5, 1.0 - 1e-5)
+                    bce_mg = F.binary_cross_entropy(cont_prob, cont_tgt, reduction="none")
+                    marginal_gain_loss = (
+                        bce_mg.mean(dim=-1, keepdim=True) * valid_row_mask
+                    ).sum() / valid_row_mask.sum().clamp(min=1.0)
+                    interloop_aux_loss = (
+                        interloop_aux_loss
+                        + float(self.config.marginal_gain_weight) * marginal_gain_loss
+                    )
             else:
                 pseudo_target = (
                     base_alpha_ref.detach()
@@ -1765,10 +2063,18 @@ class IntermediateLoopFamilyWrapper(nn.Module):
             diag["interloop_ponder_kl"] = loop_out["ponder_kl"]
             diag["interloop_ortho_loss"] = loop_out["ortho_loss"]
             diag["interloop_deep_sup_loss"] = ds_loss
+            diag["interloop_marginal_gain_loss"] = marginal_gain_loss
             diag["interloop_step_weights"] = ds_out["step_weights"]
             diag["interloop_preserve_phase_norm"] = bool(self.config.preserve_phase_norm)
             diag["interloop_residual_scale_init"] = self.config.residual_scale_init
             diag["interloop_out_gate_cap"] = float(self._out_gate_cap)
+            diag["interloop_use_huginn_concat_adapter"] = bool(
+                self.config.use_huginn_concat_adapter
+            )
+            diag["interloop_depth_scale_alpha"] = float(self.config.depth_scale_alpha)
+            diag["interloop_tbptt_grad_steps"] = self.config.tbptt_grad_steps
+            diag["interloop_prior_kind"] = str(self.config.prior_kind)
+            diag["interloop_use_nonneg_mhc_readout"] = bool(self.config.use_nonneg_mhc_readout)
             diag["interloop_enabled"] = True
             out["diagnostics"] = diag
 

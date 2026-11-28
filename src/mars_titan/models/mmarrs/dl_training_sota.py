@@ -576,30 +576,72 @@ def apply_mup_init_and_param_groups(
     apply_init: bool = True,
     reinit_weights: bool = False,
     generator: torch.Generator | None = None,
+    base_depth: int = 2,
+    depth: int = 2,
+    depth_alpha: float = 1.0,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    scale_wd_mup: bool = False,
+    scale_eps_mup: bool = False,
+    base_eps: float = 1e-10,
 ) -> list[dict[str, Any]]:
-    """Apply Maximal Update Parameterization (`muP`) init & build optimizer param groups.
+    """Apply Maximal Update Parameterization (`muP`) / Complete(d)P init & optimizer param groups.
 
-    Strictly honors `#164` P0-3 and `#183` P0-1 guards:
+    Strictly honors `#164` P0-3 and `#183` P0-1 guards, plus opt-in CompleteP (`arXiv:2505.01618`)
+    and Complete(d)P (`arXiv:2512.22382`) width-depth-batch-duration transfer:
       - **Width-scaling 2D & 3D-MoE/dendritic hidden matrices** (`fan_in >= max(16, width // 2)`):
-        `lr = base_lr * (base_width / width)`. By default (`reinit_weights=False`), preserves
-        calibrated financial module inits (already `1/sqrt(fan_in)`); set `reinit_weights=True`
-        for fresh `Normal(0, hidden_init_gain / sqrt(fan_in))` re-initialization.
-      - **Linear readout heads**: `lr = base_lr * (base_width / width)`. By default
-        (`reinit_weights=False`), rescales calibrated readout weights by `base_width / width`
-        (1.0x no-op at `width == base_width`, `std ∝ 1/width` as width grows); set
-        `reinit_weights=True` for fresh `Normal(0, readout_init_gain / width)` draw.
+        `lr = base_lr * (base_width / width) * m_L^{depth_alpha - 1} * sqrt(m_B / m_D)`.
+        By default (`reinit_weights=False`), preserves calibrated financial module inits; set
+        `reinit_weights=True` for fresh `Normal(0, hidden_init_gain / sqrt(fan_in))`.
+      - **Linear readout heads**: `lr = base_lr * (base_width / width) * sqrt(m_B / m_D)`.
+        By default (`reinit_weights=False`), rescales calibrated readout weights by
+        `base_width / width`; `reinit_weights=True` draws `Normal(0, readout_init_gain / width)`.
       - **Input encoders, embeddings, norms, biases, routers, TabM adapters (`tabm_r/s`,
-        `r_in/s_mid`), and fixed small-fan-in scalar tools**: kept strictly at `1.0x` LR.
+        `r_in/s_mid`), and fixed small-fan-in scalar tools**: kept at `1.0x` width LR
+        (with `m_L^{depth_alpha - 1}` depth scaling on norms/biases/routers when depth varies).
     """
     if base_width < 1 or width < 1:
         raise ValueError(f"base_width ({base_width}) and width ({width}) must be >= 1")
+    if base_depth < 1 or depth < 1:
+        raise ValueError(f"base_depth ({base_depth}) and depth ({depth}) must be >= 1")
     if base_lr <= 0.0:
         raise ValueError(f"base_lr must be > 0; got {base_lr}")
     if weight_decay < 0.0:
         raise ValueError(f"weight_decay must be >= 0; got {weight_decay}")
+    if batch_ratio <= 0.0 or duration_ratio <= 0.0:
+        raise ValueError(
+            f"batch_ratio ({batch_ratio}) and duration_ratio ({duration_ratio}) must be > 0"
+        )
+    if depth_alpha < 0.0 or not math.isfinite(float(depth_alpha)):
+        raise ValueError(f"depth_alpha must be finite >= 0; got {depth_alpha}")
+    if base_eps <= 0.0 or not math.isfinite(float(base_eps)):
+        raise ValueError(f"base_eps must be finite > 0; got {base_eps}")
 
     lr_scale = float(base_width) / float(width)
-    scaled_lr = float(base_lr) * lr_scale
+    m_n = float(width) / float(base_width)
+    m_l = float(depth) / float(base_depth)
+    sde_ratio = math.sqrt(float(batch_ratio) / float(duration_ratio))
+    inv_sde_ratio = math.sqrt(float(duration_ratio) / float(batch_ratio))
+    depth_lr_mult = m_l ** (float(depth_alpha) - 1.0)
+    depth_wd_mult = m_l ** (1.0 - float(depth_alpha))
+    depth_eps_mult = m_l ** (-float(depth_alpha))
+
+    hidden_lr = float(base_lr) * lr_scale * depth_lr_mult * sde_ratio
+    readout_lr = float(base_lr) * lr_scale * sde_ratio
+    norm_bias_lr = float(base_lr) * depth_lr_mult * sde_ratio
+    in_other_lr = float(base_lr) * sde_ratio
+
+    hidden_wd = (
+        float(weight_decay) * m_n * depth_wd_mult * sde_ratio
+        if bool(scale_wd_mup)
+        else float(weight_decay)
+    )
+    other_wd = float(weight_decay) * sde_ratio if bool(scale_wd_mup) else float(weight_decay)
+
+    hidden_eps = max((float(base_eps) / m_n) * depth_eps_mult * inv_sde_ratio, 1e-15)
+    emb_out_eps = max((float(base_eps) / m_n) * inv_sde_ratio, 1e-15)
+    norm_eps = max(float(base_eps) * depth_eps_mult * inv_sde_ratio, 1e-15)
+
     mod_lookup = _build_module_lookup(model)
 
     # Detect generic sequential input/readout linears when model lacks explicit MARS-TITAN naming
@@ -679,30 +721,31 @@ def apply_mup_init_and_param_groups(
         if callable(upd_spec):
             upd_spec()
 
-    group_specs: tuple[tuple[str, float, float, float], ...] = (
-        ("hidden_2d", scaled_lr, float(weight_decay), lr_scale),
-        ("readout", scaled_lr, 0.0, lr_scale),
-        ("input_or_embed_decay", float(base_lr), 0.0, 1.0),
-        ("input_or_embed_no_decay", float(base_lr), 0.0, 1.0),
-        ("router_decay", float(base_lr), 0.0, 1.0),
-        ("router_no_decay", float(base_lr), 0.0, 1.0),
-        ("norm_or_bias_no_decay", float(base_lr), 0.0, 1.0),
-        ("other_decay", float(base_lr), float(weight_decay), 1.0),
+    group_specs: tuple[tuple[str, float, float, float, float], ...] = (
+        ("hidden_2d", hidden_lr, hidden_wd, lr_scale * depth_lr_mult * sde_ratio, hidden_eps),
+        ("readout", readout_lr, 0.0, lr_scale * sde_ratio, emb_out_eps),
+        ("input_or_embed_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
+        ("input_or_embed_no_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
+        ("router_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
+        ("router_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
+        ("norm_or_bias_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
+        ("other_decay", in_other_lr, other_wd, sde_ratio, emb_out_eps),
     )
 
     param_groups: list[dict[str, Any]] = []
-    for role, grp_lr, grp_wd, grp_scale in group_specs:
+    for role, grp_lr, grp_wd, grp_scale, grp_eps in group_specs:
         plist = buckets[role]
         if plist:
-            param_groups.append(
-                dict(
-                    params=plist,
-                    lr=grp_lr,
-                    weight_decay=grp_wd,
-                    mup_role=role,
-                    mup_lr_scale=grp_scale,
-                )
+            grp_dict: dict[str, Any] = dict(
+                params=plist,
+                lr=grp_lr,
+                weight_decay=grp_wd,
+                mup_role=role,
+                mup_lr_scale=grp_scale,
             )
+            if bool(scale_eps_mup):
+                grp_dict["eps"] = grp_eps
+            param_groups.append(grp_dict)
     return param_groups
 
 
@@ -777,10 +820,18 @@ def _log_width_slope(width_list: Sequence[int], vals: Sequence[float]) -> float:
 
 
 def run_mup_coordinate_check(
-    model_factory: Callable[[int], nn.Module],
+    model_factory: Callable[..., nn.Module],
     widths: Sequence[int] = (64, 128, 256),
     *,
     base_width: int = 128,
+    depths: Sequence[int] | None = None,
+    base_depth: int = 2,
+    depth_alpha: float = 1.0,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    scale_wd_mup: bool = False,
+    scale_eps_mup: bool = False,
+    base_eps: float = 1e-10,
     input_dim: int = 16,
     batch_size: int = 32,
     n_steps: int = 5,
@@ -795,18 +846,25 @@ def run_mup_coordinate_check(
     dtype: torch.dtype = torch.float32,
     max_ratio_threshold: float = 2.0,
 ) -> dict[str, Any]:
-    """Empirically verify `muP` coordinate invariance across widths (Yang et al. 2022).
+    """Empirically verify `muP` / Complete(d)P coordinate invariance across widths (and depths).
 
     Measures AND gates BOTH hidden update magnitude `||h_t - h_0||_rms` AND un-normalized
     readout update magnitude `||pred_t - pred_0||_rms` (preventing pre-head RMSNorm/LayerNorm
-    from masking SP divergence, `#183` P0-2). Passes iff all updates are finite and both
-    `max_to_min_ratio <= max_ratio_threshold` and `out_max_to_min_ratio <= max_ratio_threshold`.
+    from masking SP divergence, `#183` P0-2). When `depths` is supplied (e.g.
+    `widths=(128, 256, 512), depths=(2, 4)`), evaluates the full Complete(d)P width x depth grid
+    using `model_factory(width, depth)` and gates BOTH `max_to_min_ratio <= max_ratio_threshold`
+    and `out_max_to_min_ratio <= max_ratio_threshold` across the entire grid.
     """
     width_list = [int(w) for w in widths]
     if len(width_list) < 2 or any(w < 2 for w in width_list):
         raise ValueError(f"widths must contain at least 2 integers >= 2; got {width_list}")
     if n_steps < 1:
         raise ValueError(f"n_steps must be >= 1; got {n_steps}")
+
+    depth_mode = depths is not None
+    depth_list = [int(d) for d in depths] if depths is not None else [int(base_depth)]
+    if not depth_list or any(d < 1 for d in depth_list):
+        raise ValueError(f"depths must contain positive integers >= 1; got {depth_list}")
 
     dev = torch.device(device) if device is not None else torch.device("cpu")
     probe_gen = torch.Generator(device=dev).manual_seed(int(seed) + 17)
@@ -820,154 +878,211 @@ def run_mup_coordinate_check(
             (int(batch_size), 1), generator=probe_gen, device=dev, dtype=dtype
         )
 
+    b1_base, b2_base = 0.9, 0.95
+    if float(batch_ratio) != float(duration_ratio):
+        br = float(batch_ratio) / float(duration_ratio)
+        betas_eff = (
+            min(max(1.0 - (1.0 - b1_base) * br, 0.0), 1.0 - 1e-7),
+            min(max(1.0 - (1.0 - b2_base) * br, 0.0), 1.0 - 1e-7),
+        )
+    else:
+        betas_eff = (b1_base, b2_base)
+
     per_width: dict[int, dict[str, Any]] = {}
+    per_width_depth: dict[tuple[int, int], dict[str, Any]] = {}
     final_deltas: dict[int, float] = {}
     mean_step_deltas: dict[int, float] = {}
     final_out_deltas: dict[int, float] = {}
     mean_step_out_deltas: dict[int, float] = {}
+    grid_final_deltas: dict[tuple[int, int], float] = {}
+    grid_step_deltas: dict[tuple[int, int], float] = {}
+    grid_final_out_deltas: dict[tuple[int, int], float] = {}
+    grid_step_out_deltas: dict[tuple[int, int], float] = {}
     all_finite = True
 
-    for w in width_list:
-        torch.manual_seed(int(seed))
-        model = model_factory(w).to(device=dev, dtype=dtype)
-        init_gen = torch.Generator(device=dev).manual_seed(int(seed) + w)
-        param_groups = apply_mup_init_and_param_groups(
-            model,
-            base_width=int(base_width),
-            width=w,
-            base_lr=float(base_lr),
-            weight_decay=float(weight_decay),
-            apply_init=True,
-            reinit_weights=bool(reinit_weights),
-            generator=init_gen,
-        )
-        opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-10)
-
-        captured: list[torch.Tensor] = []
-        hook = (
-            None
-            if hidden_extractor is not None
-            else _attach_hidden_capture_hook(model, w, captured)
-        )
-
-        def _measure_hidden_and_out(
-            m: nn.Module = model, sink: list[torch.Tensor] = captured
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            sink.clear()
-            out_m = _call_model_clean(m, probe_x)
-            pred_t = _extract_model_prediction_1d(out_m).detach().to(dtype=torch.float32)
-            if hidden_extractor is not None:
-                h_t = hidden_extractor(m, out_m).detach().to(dtype=torch.float32)
-            elif isinstance(out_m, Mapping) and isinstance(out_m.get("final_hidden"), torch.Tensor):
-                h_t = out_m["final_hidden"].detach().to(dtype=torch.float32)
-            elif sink:
-                h_t = sink[-1].detach().to(dtype=torch.float32)
+    for d_cur in depth_list:
+        for w in width_list:
+            torch.manual_seed(int(seed))
+            if depth_mode:
+                model = model_factory(w, d_cur).to(device=dev, dtype=dtype)
             else:
-                h_t = pred_t
-            return h_t, pred_t
+                model = model_factory(w).to(device=dev, dtype=dtype)
+            init_gen = torch.Generator(device=dev).manual_seed(int(seed) + w + 1009 * d_cur)
+            param_groups = apply_mup_init_and_param_groups(
+                model,
+                base_width=int(base_width),
+                width=w,
+                base_lr=float(base_lr),
+                weight_decay=float(weight_decay),
+                apply_init=True,
+                reinit_weights=bool(reinit_weights),
+                generator=init_gen,
+                base_depth=int(base_depth),
+                depth=int(d_cur),
+                depth_alpha=float(depth_alpha),
+                batch_ratio=float(batch_ratio),
+                duration_ratio=float(duration_ratio),
+                scale_wd_mup=bool(scale_wd_mup),
+                scale_eps_mup=bool(scale_eps_mup),
+                base_eps=float(base_eps),
+            )
+            opt = torch.optim.AdamW(param_groups, betas=betas_eff, eps=float(base_eps))
 
-        try:
-            model.train()
-            with torch.no_grad():
-                h_init_t, out_init_t = _measure_hidden_and_out()
-                h_init = h_init_t.clone()
-                out_init = out_init_t.clone()
-            h_prev = h_init
-            out_prev = out_init
-            delta_by_step: list[float] = []
-            step_delta_by_step: list[float] = []
-            out_delta_by_step: list[float] = []
-            step_out_delta_by_step: list[float] = []
-            last_loss_val = float("nan")
-            w_finite = bool(torch.isfinite(h_init).all()) and bool(torch.isfinite(out_init).all())
+            captured: list[torch.Tensor] = []
+            hook = (
+                None
+                if hidden_extractor is not None
+                else _attach_hidden_capture_hook(model, w, captured)
+            )
 
-            for _ in range(int(n_steps)):
-                opt.zero_grad(set_to_none=True)
-                captured.clear()
-                out = _call_model_clean(model, probe_x)
-                if loss_fn is not None:
-                    loss = loss_fn(out, probe_y)
+            def _measure_hidden_and_out(
+                m: nn.Module = model, sink: list[torch.Tensor] = captured
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                sink.clear()
+                out_m = _call_model_clean(m, probe_x)
+                pred_t = _extract_model_prediction_1d(out_m).detach().to(dtype=torch.float32)
+                if hidden_extractor is not None:
+                    h_t = hidden_extractor(m, out_m).detach().to(dtype=torch.float32)
+                elif isinstance(out_m, Mapping) and isinstance(
+                    out_m.get("final_hidden"), torch.Tensor
+                ):
+                    h_t = out_m["final_hidden"].detach().to(dtype=torch.float32)
+                elif sink:
+                    h_t = sink[-1].detach().to(dtype=torch.float32)
                 else:
-                    pred = _extract_model_prediction_1d(out)
-                    target = probe_y.to(device=pred.device, dtype=pred.dtype).reshape_as(pred)
-                    loss = F.mse_loss(pred, target)
-                loss.backward()
-                opt.step()
+                    h_t = pred_t
+                return h_t, pred_t
 
-                last_loss_val = float(loss.detach())
+            try:
+                model.train()
                 with torch.no_grad():
-                    h_cur, out_cur = _measure_hidden_and_out()
-                    dh_rms = float((h_cur - h_init).pow(2).mean().sqrt())
-                    step_dh_rms = float((h_cur - h_prev).pow(2).mean().sqrt())
-                    dout_rms = float((out_cur - out_init).pow(2).mean().sqrt())
-                    step_dout_rms = float((out_cur - out_prev).pow(2).mean().sqrt())
-                    h_prev = h_cur
-                    out_prev = out_cur
-                w_finite = (
-                    w_finite
-                    and math.isfinite(last_loss_val)
-                    and math.isfinite(dh_rms)
-                    and math.isfinite(step_dh_rms)
-                    and math.isfinite(dout_rms)
-                    and math.isfinite(step_dout_rms)
+                    h_init_t, out_init_t = _measure_hidden_and_out()
+                    h_init = h_init_t.clone()
+                    out_init = out_init_t.clone()
+                h_prev = h_init
+                out_prev = out_init
+                delta_by_step: list[float] = []
+                step_delta_by_step: list[float] = []
+                out_delta_by_step: list[float] = []
+                step_out_delta_by_step: list[float] = []
+                last_loss_val = float("nan")
+                w_finite = bool(torch.isfinite(h_init).all()) and bool(
+                    torch.isfinite(out_init).all()
                 )
-                delta_by_step.append(dh_rms)
-                step_delta_by_step.append(step_dh_rms)
-                out_delta_by_step.append(dout_rms)
-                step_out_delta_by_step.append(step_dout_rms)
 
-            final_h_rms = float(h_prev.pow(2).mean().sqrt())
-            final_out_rms = float(out_prev.pow(2).mean().sqrt())
-        finally:
-            if hook is not None:
-                hook.remove()
+                for _ in range(int(n_steps)):
+                    opt.zero_grad(set_to_none=True)
+                    captured.clear()
+                    out = _call_model_clean(model, probe_x)
+                    if loss_fn is not None:
+                        loss = loss_fn(out, probe_y)
+                    else:
+                        pred = _extract_model_prediction_1d(out)
+                        target = probe_y.to(device=pred.device, dtype=pred.dtype).reshape_as(pred)
+                        loss = F.mse_loss(pred, target)
+                    loss.backward()
+                    opt.step()
 
-        all_finite = (
-            all_finite and w_finite and math.isfinite(final_h_rms) and math.isfinite(final_out_rms)
-        )
-        final_dh = delta_by_step[-1]
-        mean_sdh = sum(step_delta_by_step) / float(len(step_delta_by_step))
-        final_dout = out_delta_by_step[-1]
-        mean_sdout = sum(step_out_delta_by_step) / float(len(step_out_delta_by_step))
-        final_deltas[w] = final_dh
-        mean_step_deltas[w] = mean_sdh
-        final_out_deltas[w] = final_dout
-        mean_step_out_deltas[w] = mean_sdout
-        per_width[w] = dict(
-            delta_h_rms_by_step=delta_by_step,
-            step_delta_h_rms_by_step=step_delta_by_step,
-            delta_out_rms_by_step=out_delta_by_step,
-            step_delta_out_rms_by_step=step_out_delta_by_step,
-            final_delta_h_rms=final_dh,
-            mean_step_delta_h_rms=mean_sdh,
-            final_delta_out_rms=final_dout,
-            mean_step_delta_out_rms=mean_sdout,
-            final_h_rms=final_h_rms,
-            final_out_rms=final_out_rms,
-            final_loss=last_loss_val,
-            all_finite=w_finite,
-        )
+                    last_loss_val = float(loss.detach())
+                    with torch.no_grad():
+                        h_cur, out_cur = _measure_hidden_and_out()
+                        dh_rms = float((h_cur - h_init).pow(2).mean().sqrt())
+                        step_dh_rms = float((h_cur - h_prev).pow(2).mean().sqrt())
+                        dout_rms = float((out_cur - out_init).pow(2).mean().sqrt())
+                        step_dout_rms = float((out_cur - out_prev).pow(2).mean().sqrt())
+                        h_prev = h_cur
+                        out_prev = out_cur
+                    w_finite = (
+                        w_finite
+                        and math.isfinite(last_loss_val)
+                        and math.isfinite(dh_rms)
+                        and math.isfinite(step_dh_rms)
+                        and math.isfinite(dout_rms)
+                        and math.isfinite(step_dout_rms)
+                    )
+                    delta_by_step.append(dh_rms)
+                    step_delta_by_step.append(step_dh_rms)
+                    out_delta_by_step.append(dout_rms)
+                    step_out_delta_by_step.append(step_dout_rms)
 
-    vals = [final_deltas[w] for w in width_list]
-    step_vals = [mean_step_deltas[w] for w in width_list]
-    out_vals = [final_out_deltas[w] for w in width_list]
-    step_out_vals = [mean_step_out_deltas[w] for w in width_list]
+                final_h_rms = float(h_prev.pow(2).mean().sqrt())
+                final_out_rms = float(out_prev.pow(2).mean().sqrt())
+            finally:
+                if hook is not None:
+                    hook.remove()
 
-    max_to_min_ratio = max(vals) / max(min(vals), 1e-12) if all_finite else float("inf")
+            all_finite = (
+                all_finite
+                and w_finite
+                and math.isfinite(final_h_rms)
+                and math.isfinite(final_out_rms)
+            )
+            final_dh = delta_by_step[-1]
+            mean_sdh = sum(step_delta_by_step) / float(len(step_delta_by_step))
+            final_dout = out_delta_by_step[-1]
+            mean_sdout = sum(step_out_delta_by_step) / float(len(step_out_delta_by_step))
+            entry = dict(
+                width=w,
+                depth=d_cur,
+                delta_h_rms_by_step=delta_by_step,
+                step_delta_h_rms_by_step=step_delta_by_step,
+                delta_out_rms_by_step=out_delta_by_step,
+                step_delta_out_rms_by_step=step_out_delta_by_step,
+                final_delta_h_rms=final_dh,
+                mean_step_delta_h_rms=mean_sdh,
+                final_delta_out_rms=final_dout,
+                mean_step_delta_out_rms=mean_sdout,
+                final_h_rms=final_h_rms,
+                final_out_rms=final_out_rms,
+                final_loss=last_loss_val,
+                all_finite=w_finite,
+            )
+            per_width_depth[(w, d_cur)] = entry
+            grid_final_deltas[(w, d_cur)] = final_dh
+            grid_step_deltas[(w, d_cur)] = mean_sdh
+            grid_final_out_deltas[(w, d_cur)] = final_dout
+            grid_step_out_deltas[(w, d_cur)] = mean_sdout
+            if not depth_mode or d_cur == depth_list[0]:
+                final_deltas[w] = final_dh
+                mean_step_deltas[w] = mean_sdh
+                final_out_deltas[w] = final_dout
+                mean_step_out_deltas[w] = mean_sdout
+                per_width[w] = entry
+
+    all_vals = list(grid_final_deltas.values())
+    all_step_vals = list(grid_step_deltas.values())
+    all_out_vals = list(grid_final_out_deltas.values())
+    all_step_out_vals = list(grid_step_out_deltas.values())
+
+    max_to_min_ratio = max(all_vals) / max(min(all_vals), 1e-12) if all_finite else float("inf")
     step_max_to_min_ratio = (
-        max(step_vals) / max(min(step_vals), 1e-12) if all_finite else float("inf")
+        max(all_step_vals) / max(min(all_step_vals), 1e-12) if all_finite else float("inf")
     )
     out_max_to_min_ratio = (
-        max(out_vals) / max(min(out_vals), 1e-12) if all_finite else float("inf")
+        max(all_out_vals) / max(min(all_out_vals), 1e-12) if all_finite else float("inf")
     )
     step_out_max_to_min_ratio = (
-        max(step_out_vals) / max(min(step_out_vals), 1e-12) if all_finite else float("inf")
+        max(all_step_out_vals) / max(min(all_step_out_vals), 1e-12) if all_finite else float("inf")
     )
 
-    width_scaling_exponent = _log_width_slope(width_list, vals) if all_finite else float("nan")
+    vals_ref = [final_deltas[w] for w in width_list]
+    out_vals_ref = [final_out_deltas[w] for w in width_list]
+    width_scaling_exponent = _log_width_slope(width_list, vals_ref) if all_finite else float("nan")
     out_width_scaling_exponent = (
-        _log_width_slope(width_list, out_vals) if all_finite else float("nan")
+        _log_width_slope(width_list, out_vals_ref) if all_finite else float("nan")
     )
+
+    per_depth_max_to_min_ratio: dict[int, float] = {}
+    per_depth_out_max_to_min_ratio: dict[int, float] = {}
+    for d_cur in depth_list:
+        dv = [grid_final_deltas[(w, d_cur)] for w in width_list]
+        dov = [grid_final_out_deltas[(w, d_cur)] for w in width_list]
+        per_depth_max_to_min_ratio[d_cur] = (
+            max(dv) / max(min(dv), 1e-12) if all_finite else float("inf")
+        )
+        per_depth_out_max_to_min_ratio[d_cur] = (
+            max(dov) / max(min(dov), 1e-12) if all_finite else float("inf")
+        )
 
     passed = bool(
         all_finite
@@ -976,22 +1091,87 @@ def run_mup_coordinate_check(
         and max_to_min_ratio <= float(max_ratio_threshold)
         and out_max_to_min_ratio <= float(max_ratio_threshold)
     )
-    return dict(
+    result = dict(
         widths=width_list,
         base_width=int(base_width),
+        depths=depth_list,
+        base_depth=int(base_depth),
+        depth_alpha=float(depth_alpha),
         per_width=per_width,
+        per_width_depth=per_width_depth,
         delta_h_rms=final_deltas,
         step_delta_h_rms=mean_step_deltas,
         delta_out_rms=final_out_deltas,
         step_delta_out_rms=mean_step_out_deltas,
+        delta_h_rms_grid=grid_final_deltas,
+        delta_out_rms_grid=grid_final_out_deltas,
         max_to_min_ratio=max_to_min_ratio,
         step_max_to_min_ratio=step_max_to_min_ratio,
         out_max_to_min_ratio=out_max_to_min_ratio,
         step_out_max_to_min_ratio=step_out_max_to_min_ratio,
+        per_depth_max_to_min_ratio=per_depth_max_to_min_ratio,
+        per_depth_out_max_to_min_ratio=per_depth_out_max_to_min_ratio,
         width_scaling_exponent=width_scaling_exponent,
         out_width_scaling_exponent=out_width_scaling_exponent,
         all_finite=all_finite,
         passed=passed,
+    )
+    return result
+
+
+def run_completedp_width_depth_coordinate_check(
+    model_factory: Callable[[int, int], nn.Module],
+    widths: Sequence[int] = (128, 256, 512),
+    depths: Sequence[int] = (2, 4),
+    *,
+    base_width: int = 128,
+    base_depth: int = 2,
+    depth_alpha: float = 1.0,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    scale_wd_mup: bool = True,
+    scale_eps_mup: bool = True,
+    base_eps: float = 1e-10,
+    input_dim: int = 16,
+    batch_size: int = 32,
+    n_steps: int = 5,
+    base_lr: float = 1e-2,
+    weight_decay: float = 0.0,
+    seed: int = 42,
+    reinit_weights: bool = True,
+    input_fn: Callable[[int, torch.device, torch.dtype], tuple[Any, torch.Tensor]] | None = None,
+    loss_fn: Callable[[Any, torch.Tensor], torch.Tensor] | None = None,
+    hidden_extractor: Callable[[nn.Module, Any], torch.Tensor] | None = None,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+    max_ratio_threshold: float = 2.0,
+) -> dict[str, Any]:
+    """Complete(d)P width x depth coordinate check (`widths=(128,256,512) x depths=(2,4)`)."""
+    return run_mup_coordinate_check(
+        model_factory,
+        widths=widths,
+        base_width=base_width,
+        depths=depths,
+        base_depth=base_depth,
+        depth_alpha=depth_alpha,
+        batch_ratio=batch_ratio,
+        duration_ratio=duration_ratio,
+        scale_wd_mup=scale_wd_mup,
+        scale_eps_mup=scale_eps_mup,
+        base_eps=base_eps,
+        input_dim=input_dim,
+        batch_size=batch_size,
+        n_steps=n_steps,
+        base_lr=base_lr,
+        weight_decay=weight_decay,
+        seed=seed,
+        reinit_weights=reinit_weights,
+        input_fn=input_fn,
+        loss_fn=loss_fn,
+        hidden_extractor=hidden_extractor,
+        device=device,
+        dtype=dtype,
+        max_ratio_threshold=max_ratio_threshold,
     )
 
 

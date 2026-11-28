@@ -90,11 +90,18 @@ from mars_titan.data.external_multimodal_harvester_sota import (
 )
 
 __all__ = [
+    "BIS_WS_XRU_CURRENCIES",
+    "BIS_WS_XRU_EUR_URL",
+    "FRED_FX_SERIES_SPECS",
     "LM_CONSTRAINING_WORDS",
     "LM_LITIGIOUS_WORDS",
     "LM_NEGATIVE_WORDS",
     "LM_POSITIVE_WORDS",
     "LM_UNCERTAINTY_WORDS",
+    "MAX_FLOW_DURATION_DAYS",
+    "MAX_PLAUSIBLE_USD_ASSETS",
+    "MIN_FLOW_DURATION_DAYS",
+    "MIN_PLAUSIBLE_USD_ASSETS",
     "PRE_2024_DATE_LIMIT",
     "PRE_2024_EPOCH_DAY_LIMIT",
     "SEC_USER_AGENT",
@@ -102,6 +109,7 @@ __all__ = [
     "US_NEWS_CHANNEL_NAMES",
     "US_SEC_EVENT_NAMES",
     "US_SEC_FUND_CONCEPT_NAMES",
+    "US_SEC_RATIO_NAMES",
     "US_SHILLER_SERIES_NAMES",
     "SecPitFilingV9",
     "align_long_macro_pre2000_pit",
@@ -111,8 +119,12 @@ __all__ = [
     "compute_file_sha256",
     "compute_year_by_year_audit",
     "extract_reuters_ric_tickers",
+    "fetch_or_load_causal_fx_table_v9",
+    "load_cached_fred_fx_pre2024",
+    "lookup_causal_fx_rate",
     "map_news_timestamp_pit_us",
     "normalize_us_ticker",
+    "parse_bis_ws_xru_csv_pre2024",
     "parse_company_tickers_exchange_json",
     "parse_company_tickers_mf_json",
     "parse_fred_csv_pre2024",
@@ -187,6 +199,100 @@ US_SEC_FUND_CONCEPT_NAMES: tuple[str, ...] = (
 
 _FLOW_CONCEPTS: frozenset[str] = frozenset({"revenues", "net_income_loss", "operating_cash_flow"})
 _SHARES_CONCEPTS: frozenset[str] = frozenset({"common_stock_shares_outstanding"})
+
+# Currency-invariant ratios preserved even when an exotic currency lacks a causal FX rate
+US_SEC_RATIO_NAMES: tuple[str, ...] = (
+    "roa",
+    "roe",
+    "net_margin",
+    "leverage",
+    "ocf_to_assets",
+)
+
+# P0-1 strict flow duration bounds (calendar days between `start` and `end`, exclusive)
+MIN_FLOW_DURATION_DAYS: int = 55
+MAX_FLOW_DURATION_DAYS: int = 400
+
+# P0-5 Fault C USD Assets plausibility bounds (pre-2024 #1 real US filer JPM peaked at $3.955T;
+# $4.5T ceiling cleanly quarantines PNFP's $4.831T 1000x tag bug as well as all >$6T outliers,
+# while $100K floor quarantines shell/micro-unit errors like CEF=$10, CTXR=$17, KMB=$19K).
+MIN_PLAUSIBLE_USD_ASSETS: float = 100_000.0
+MAX_PLAUSIBLE_USD_ASSETS: float = 4_500_000_000_000.0
+
+# P0-5 Fault A Official BIS WS_XRU daily FX endpoints (1999-01-01..2023-12-31, LCY per 1 USD)
+BIS_WS_XRU_EUR_URL: str = (
+    "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_XRU/1.0/D.XM.EUR.A"
+    "?startPeriod=1999-01-01&endPeriod=2023-12-31&format=csv"
+)
+BIS_WS_XRU_CURRENCIES: tuple[str, ...] = (
+    "AED",
+    "ARS",
+    "AUD",
+    "BRL",
+    "CAD",
+    "CHF",
+    "CLP",
+    "CNY",
+    "COP",
+    "CZK",
+    "DKK",
+    "GBP",
+    "HKD",
+    "HUF",
+    "IDR",
+    "ILS",
+    "INR",
+    "JPY",
+    "KRW",
+    "MXN",
+    "MYR",
+    "NOK",
+    "NZD",
+    "PEN",
+    "PHP",
+    "PLN",
+    "RUB",
+    "SAR",
+    "SEK",
+    "SGD",
+    "THB",
+    "TRY",
+    "TWD",
+    "ZAR",
+)
+# Fallback FRED daily FX series: currency -> (fred_series_id, is_usd_per_lcy)
+FRED_FX_SERIES_SPECS: dict[str, tuple[str, bool]] = {
+    "AUD": ("DEXUSAL", True),
+    "BRL": ("DEXBZUS", False),
+    "CAD": ("DEXCAUS", False),
+    "CHF": ("DEXSZUS", False),
+    "CNY": ("DEXCHUS", False),
+    "DKK": ("DEXDNUS", False),
+    "EUR": ("DEXUSEU", True),
+    "GBP": ("DEXUSUK", True),
+    "HKD": ("DEXHKUS", False),
+    "INR": ("DEXINUS", False),
+    "JPY": ("DEXJPUS", False),
+    "KRW": ("DEXKOUS", False),
+    "MXN": ("DEXMXUS", False),
+    "MYR": ("DEXMAUS", False),
+    "NOK": ("DEXNOUS", False),
+    "NZD": ("DEXUSNZ", True),
+    "SEK": ("DEXSDUS", False),
+    "SGD": ("DEXSIUS", False),
+    "THB": ("DEXTHUS", False),
+    "TWD": ("DEXTAUS", False),
+    "ZAR": ("DEXSFUS", False),
+}
+_CURRENCY_ALIASES: dict[str, str] = {
+    "RMB": "CNY",
+    "CNH": "CNY",
+    "NTD": "TWD",
+    "CDN": "CAD",
+    "UKP": "GBP",
+    "EURO": "EUR",
+}
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 # Prioritized taxonomy -> tag candidates for each of the 10 required concepts
 _SEC_CONCEPT_TAGS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -333,6 +439,8 @@ _MAJOR_US_EXCHANGES: frozenset[str] = frozenset(
     }
 )
 _FUND_SICS: frozenset[str] = frozenset({"6722", "6726"})
+_COMMODITY_TRUST_SIC: str = "6221"
+_BANK_SICS: frozenset[str] = frozenset({"6021", "6022", "6029", "6211"})
 _FUND_FORMS: frozenset[str] = frozenset(
     {
         "N-CSR",
@@ -367,6 +475,184 @@ _FUND_NAME_RE = re.compile(
     r"INVESTMENT TRUST|CLOSED[- ]END|MUTUAL FUND|GRANTOR TRUST)\b",
     re.IGNORECASE,
 )
+# Unambiguous 1933-Act commodity/metal/currency/volatility ETFs & grantor trusts that file
+# 10-K/10-Q (entityType=="operating", typically SIC 6221) — NEVER match bare "TRUST" or
+# "INVESCO" so real operating firms like Northern Trust (NTRS), Vornado (VNO), or Invesco Ltd.
+# (IVZ) remain operating_sec_filer.
+_COMMODITY_TRUST_ETF_NAME_RE = re.compile(
+    r"\b(ETF|ETN|ISHARES|SPDR|PROSHARES|DIREXION|INVESCO DB|CURRENCYSHARES|"
+    r"WISDOMTREE|FIRST TRUST|GLOBAL X|ADVISORSHARES|VANECK|VANGUARD|GRANITESHARES|"
+    r"TEUCRIUM|SPROTT PHYSICAL|GRAYSCALE|WORLD GOLD TRUST|AMPLIFY COMMODITY|"
+    r"ABRDN\s+(?:PRECIOUS METALS|PALLADIUM|PLATINUM|GOLD|SILVER)|"
+    r"UNITED STATES\s+(?:OIL|NATURAL GAS|BRENT OIL|GASOLINE|12 MONTH OIL|COMMODITY INDEX)\s+FUND|"
+    r"COMMODITY[- ]INDEXED TRUST|COMMODITY TRUST|GRANTOR TRUST|EXCHANGE[- ]TRADED|"
+    r"INDEX FUNDS?|CLOSED[- ]END|MUTUAL FUND)\b",
+    re.IGNORECASE,
+)
+# Bank subsidiaries whose US-listed securities under this CIK are EXCLUSIVELY ETNs
+# (parent common stocks trade under distinct CIKs: BCS=0000312069, UBS=0001610520, CS=0001159510).
+_ETN_ONLY_BANK_CIKS: frozenset[str] = frozenset(
+    {
+        "0000312070",  # BARCLAYS BANK PLC (VXX, VXZ, DJP, ATMP, CAPE, GRN, ...)
+        "0001053092",  # CREDIT SUISSE AG (GLDI, SLVO, USOI, ...)
+        "0001114446",  # UBS AG (PFFL, CEFD, BDCX, HDLB, MLPR, MVRL, SMHB, ...)
+    }
+)
+# Issuers whose exchange-listed US tickers under this CIK are exclusively debt / OP units
+# (no public common stock under this CIK).
+_DEBT_OR_OP_ONLY_CIKS: frozenset[str] = frozenset(
+    {
+        "0001376986",  # Tennessee Valley Authority (TVC, TVE PARRS baby bonds)
+        "0001553079",  # Empire State Realty OP, L.P. (FISK, OGCP OP units; common is ESRT)
+    }
+)
+# Explicit bank-issued ETNs & CEFs that must NEVER inherit parent-bank balance sheets
+_KNOWN_NON_OPERATING_ETN_TICKERS: frozenset[str] = frozenset(
+    {
+        "AMJ",
+        "AMJB",
+        "AMUB",
+        "ATMP",
+        "BDCX",
+        "BDCZ",
+        "BERZ",
+        "BNKD",
+        "BNKU",
+        "BULZ",
+        "CAPE",
+        "CEFD",
+        "DGP",
+        "DGZ",
+        "DJP",
+        "DULL",
+        "DZZ",
+        "FNGD",
+        "FNGO",
+        "FNGS",
+        "FNGU",
+        "GDXD",
+        "GDXU",
+        "GLDI",
+        "GRN",
+        "HDLB",
+        "JETD",
+        "JETU",
+        "MLPB",
+        "MLPR",
+        "MVRL",
+        "NRGD",
+        "NRGU",
+        "OILD",
+        "OILU",
+        "PFFL",
+        "SHNY",
+        "SLVO",
+        "SMHB",
+        "UCIB",
+        "USOI",
+        "VXX",
+        "VXZ",
+        "WTID",
+        "WTIU",
+    }
+)
+_KNOWN_CEF_TICKERS: frozenset[str] = frozenset({"BNY"})
+# Pre-2024 canonical ticker -> (cik10, issuer_name) disambiguation for post-2024 ticker renames
+# that would otherwise collide in current SEC live snapshots:
+#   - BK was Bank of New York Mellon (0001390777) through 2023 (renamed to BNY post-2024;
+#     BNY was BlackRock NY Muni Income Trust CEF pre-2024).
+#   - GOLD was Barrick Gold (0000756894) through 2023 (renamed to B post-2024 while AMRK
+#     renamed to GOLD post-2024).
+_PRE2024_TICKER_CIK_OVERRIDES: dict[str, tuple[str, str]] = {
+    "BK": ("0001390777", "Bank of New York Mellon Corp"),
+    "GOLD": ("0000756894", "BARRICK MINING CORP"),
+}
+# Legitimate dual-class common equity share pairs sharing one operating CIK
+_KNOWN_DUAL_CLASS_COMMON_PAIRS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"BATRA", "BATRK"}),
+        frozenset({"BBD", "BBDO"}),
+        frozenset({"CENT", "CENTA"}),
+        frozenset({"DGICA", "DGICB"}),
+        frozenset({"FOX", "FOXA"}),
+        frozenset({"FWONA", "FWONK"}),
+        frozenset({"GOOG", "GOOGL"}),
+        frozenset({"KELYA", "KELYB"}),
+        frozenset({"LBRDA", "LBRDK"}),
+        frozenset({"LILA", "LILAK"}),
+        frozenset({"NWS", "NWSA"}),
+        frozenset({"RDI", "RDIB"}),
+        frozenset({"RUSHA", "RUSHB"}),
+        frozenset({"UONE", "UONEK"}),
+        frozenset({"Z", "ZG"}),
+    }
+)
+# Known preferred stocks / exchange-traded baby bonds / OP debt units sharing parent issuer CIKs
+_KNOWN_BABY_BOND_OR_PREFERRED_TICKERS: frozenset[str] = frozenset(
+    {
+        "ACGLO",
+        "AEFC",
+        "AFGB",
+        "AFGC",
+        "AFGD",
+        "AGNCM",
+        "AGNCN",
+        "AGNCO",
+        "AGNCP",
+        "AJXA",
+        "AQNB",
+        "BHFAL",
+        "BHFAP",
+        "BPYPN",
+        "BPYPO",
+        "BPYPP",
+        "CCZ",
+        "CMSD",
+        "CSSEP",
+        "CYCCP",
+        "DCOMP",
+        "ESGRO",
+        "FBIOP",
+        "FISK",
+        "FITBI",
+        "FITBO",
+        "FITBP",
+        "GOODN",
+        "HCXY",
+        "HOVNP",
+        "INBKZ",
+        "JSM",
+        "LANDP",
+        "NEWTI",
+        "NYMTN",
+        "OCFCP",
+        "OGCP",
+        "OPINL",
+        "OXSQZ",
+        "PRH",
+        "PRS",
+        "RCB",
+        "RILYG",
+        "RILYM",
+        "RILYN",
+        "RILYP",
+        "RILYZ",
+        "RZB",
+        "TBB",
+        "TVC",
+        "TVE",
+        "UNMA",
+        "VLYPO",
+        "VLYPP",
+        "WHLRD",
+        "WHLRP",
+        "WTFCM",
+        "WTFCP",
+        "ZIONP",
+    }
+)
+_HYPHEN_PREFERRED_RE = re.compile(r"^[A-Z0-9]+-P[A-Z0-9]*$")
+_HYPHEN_COMMON_CLASS_RE = re.compile(r"^([A-Z0-9]+)-([ABCV])$")
 
 # ---------------------------------------------------------------------------
 # Deterministic Loughran-McDonald (2011) Academic Financial Sentiment Lexicon
@@ -2693,8 +2979,279 @@ class SecPitFilingV9:
     end_epoch: int
     form: str
     accn: str
-    values: tuple[float | None, ...]  # 10 floats matching US_SEC_FUND_CONCEPT_NAMES
+    values: tuple[float | None, ...]  # 10 floats matching US_SEC_FUND_CONCEPT_NAMES (USD / shares)
     concept_end_epochs: tuple[int, ...]  # per-concept fiscal end_epoch (-1 if missing)
+    currency_invariant_ratios: tuple[float | None, ...] = (None, None, None, None, None)
+    reporting_currency: str = "USD"
+    usd_scale_valid: bool = True
+
+
+# ---------------------------------------------------------------------------
+# P0-5 Fault A: Strictly Causal Daily PIT FX Conversion Helpers (< 2024 Seal)
+# ---------------------------------------------------------------------------
+
+
+def _canonicalize_currency_code(raw_unit: str) -> str | None:
+    """Return canonical 3-letter ISO-4217 currency code, or None for non-monetary units."""
+    u = str(raw_unit or "").strip().upper()
+    if not u or "/" in u or "SHARE" in u:
+        return None
+    u = _CURRENCY_ALIASES.get(u, u)
+    if not _ISO_CURRENCY_RE.match(u):
+        return None
+    return u
+
+
+def parse_bis_ws_xru_csv_pre2024(
+    raw_bytes: bytes,
+    *,
+    strict_fail_on_2024: bool = False,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], int]:
+    """Parse official BIS `WS_XRU` CSV (`LCY per 1 USD`) strictly sealed `< 2024-01-01`.
+
+    For `EUR`, accepts ONLY Euro Area (`REF_AREA == "XM"`) to exclude legacy pre-euro member
+    country parity series. Drops non-finite or non-positive values and deduplicates by date.
+    """
+    text = raw_bytes.decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    by_ccy: dict[str, dict[int, float]] = {}
+    n_sealed_dropped = 0
+    for row in reader:
+        ccy_raw = str(row.get("CURRENCY") or "").strip().upper()
+        ccy = _canonicalize_currency_code(ccy_raw)
+        if ccy is None or ccy == "USD":
+            continue
+        ref_area = str(row.get("REF_AREA") or "").strip().upper()
+        if ccy == "EUR" and ref_area != "XM":
+            continue
+        dt_s = str(row.get("TIME_PERIOD") or "").strip()[:10]
+        if len(dt_s) != 10:
+            continue
+        try:
+            ep = _iso_to_epoch_day(dt_s)
+        except ValueError:
+            continue
+        if ep >= PRE_2024_EPOCH_DAY_LIMIT:
+            n_sealed_dropped += 1
+            if strict_fail_on_2024:
+                raise SealedHoldoutViolationError(
+                    f"BIS WS_XRU >=2024 violation ccy={ccy}: date={dt_s}"
+                )
+            continue
+        val_f = _parse_float_safe(row.get("OBS_VALUE"))
+        if val_f is None or not math.isfinite(val_f) or val_f <= 0.0:
+            continue
+        by_ccy.setdefault(ccy, {})[ep] = float(val_f)
+
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for ccy, ep_map in by_ccy.items():
+        if not ep_map:
+            continue
+        items = sorted(ep_map.items())
+        out[ccy] = (
+            np.asarray([k for k, _ in items], dtype=np.int64),
+            np.asarray([v for _, v in items], dtype=np.float64),
+        )
+    return out, n_sealed_dropped
+
+
+def load_cached_fred_fx_pre2024(
+    cache_dirs: Sequence[Path | str],
+    *,
+    strict_fail_on_2024: bool = False,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Load any locally cached FRED daily FX CSVs into uniform `LCY per 1 USD` arrays."""
+    sid_to_spec: dict[str, tuple[str, bool]] = {
+        sid.upper(): (ccy, inv) for ccy, (sid, inv) in FRED_FX_SERIES_SPECS.items()
+    }
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _ingest_fred_bytes(ccy: str, invert: bool, raw: bytes) -> None:
+        if ccy in out:
+            return
+        eps, vals, _ = parse_fred_csv_pre2024(
+            raw, source_id=f"fred_fx_{ccy.lower()}", strict_fail_on_2024=strict_fail_on_2024
+        )
+        valid = np.isfinite(vals) & (vals > 0.0)
+        if not np.any(valid):
+            return
+        ep_v = eps[valid].astype(np.int64)
+        val_v = vals[valid].astype(np.float64)
+        if invert:
+            val_v = 1.0 / val_v
+        out[ccy] = (ep_v, val_v)
+
+    for raw_dir in cache_dirs:
+        pdir = Path(raw_dir)
+        if not pdir.is_dir():
+            continue
+        # 1. Direct `<SERIES_ID>.csv` files (e.g., DEXJPUS.csv, DEXCHUS.csv)
+        for csv_p in sorted(pdir.glob("*.csv")):
+            spec = sid_to_spec.get(csv_p.stem.upper())
+            if spec is not None:
+                _ingest_fred_bytes(spec[0], spec[1], csv_p.read_bytes())
+        # 2. Hashed raw cache (`*.meta.json` + `*.raw`) from external_multimodal_data/_raw_cache
+        for meta_p in sorted(pdir.glob("*.meta.json")):
+            try:
+                mdoc = json.loads(meta_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            sid_raw = str(mdoc.get("source_id") or "").upper()
+            if sid_raw.startswith("FRED_"):
+                sid_raw = sid_raw[5:]
+            spec = sid_to_spec.get(sid_raw)
+            if spec is None:
+                continue
+            raw_p = meta_p.with_name(meta_p.name.replace(".meta.json", ".raw"))
+            if raw_p.is_file():
+                _ingest_fred_bytes(spec[0], spec[1], raw_p.read_bytes())
+    return out
+
+
+def fetch_or_load_causal_fx_table_v9(
+    *,
+    fx_cache_path: Path | str | None = None,
+    fred_cache_dirs: Sequence[Path | str] = (),
+    strict_fail_on_2024: bool = False,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+    """Build or load a strictly `< 2024-01-01` daily causal FX table (`LCY per 1 USD`).
+
+    Uses locally cached `fx_cache_path` (`.npz`) when present; otherwise fetches official BIS
+    `WS_XRU` daily FX rates (`1999-01-01..2023-12-31`, 35 currencies including EUR via `XM`,
+    JPY, KRW, COP, CLP, ARS, TWD, CAD, GBP, BRL, MXN, CNY, CHF, AUD, DKK, PEN, INR, ILS, HKD,
+    PHP, SEK, IDR, TRY, RUB) and backfills any missing currencies from cached/live FRED `DEX*`.
+    """
+    fx_table: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    audit: dict[str, Any] = {
+        "source": "unknown",
+        "n_currencies": 0,
+        "n_sealed_2024_dropped": 0,
+        "currencies": [],
+    }
+    cache_p = Path(fx_cache_path) if fx_cache_path is not None else None
+    if cache_p is not None and cache_p.is_file():
+        with np.load(cache_p, allow_pickle=False) as fz:
+            ccys = [str(c) for c in fz["currencies"].tolist()]
+            for ccy in ccys:
+                eps = np.asarray(fz[f"ep_{ccy}"], dtype=np.int64)
+                vals = np.asarray(fz[f"val_{ccy}"], dtype=np.float64)
+                if len(eps) > 0 and int(eps.max()) >= PRE_2024_EPOCH_DAY_LIMIT:
+                    if strict_fail_on_2024:
+                        raise SealedHoldoutViolationError(
+                            f"FX cache {cache_p} violates <2024 seal for {ccy}"
+                        )
+                    keep = eps < PRE_2024_EPOCH_DAY_LIMIT
+                    eps, vals = eps[keep], vals[keep]
+                if len(eps) > 0:
+                    fx_table[ccy] = (eps, vals)
+        audit["source"] = f"cached:{cache_p.name}"
+        audit["n_currencies"] = len(fx_table)
+        audit["currencies"] = sorted(fx_table)
+        return fx_table, audit
+
+    # Fetch official BIS WS_XRU daily FX rates (2 fast requests: XM.EUR + 34 non-EUR currencies)
+    bis_dropped = 0
+    bis_non_eur_url = (
+        f"https://stats.bis.org/api/v2/data/dataflow/BIS/WS_XRU/1.0/"
+        f"D..{'+'.join(BIS_WS_XRU_CURRENCIES)}.A"
+        f"?startPeriod=1999-01-01&endPeriod=2023-12-31&format=csv"
+    )
+    bis_ok = False
+    for label, url in (("bis_eur", BIS_WS_XRU_EUR_URL), ("bis_34ccy", bis_non_eur_url)):
+        try:
+            raw = _http_get_bytes(url, timeout_s=45.0, max_retries=3)
+            parsed, n_drop = parse_bis_ws_xru_csv_pre2024(
+                raw, strict_fail_on_2024=strict_fail_on_2024
+            )
+            fx_table.update(parsed)
+            bis_dropped += n_drop
+            bis_ok = True
+        except SealedHoldoutViolationError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [WARN] BIS FX fetch {label} failed: {exc}", flush=True)
+
+    # Backfill any missing currencies from locally cached FRED FX CSVs
+    if fred_cache_dirs:
+        cached_fred = load_cached_fred_fx_pre2024(
+            fred_cache_dirs, strict_fail_on_2024=strict_fail_on_2024
+        )
+        for ccy, pair in cached_fred.items():
+            if ccy not in fx_table:
+                fx_table[ccy] = pair
+
+    # Fallback live FRED fetch ONLY for any FRED-covered currency still missing
+    fred_limiter = _RateLimiter(max_rps=2.0)
+    for ccy, (sid, invert) in FRED_FX_SERIES_SPECS.items():
+        if ccy in fx_table:
+            continue
+        url = (
+            f"https://fred.stlouisfed.org/graph/fredgraph.csv"
+            f"?id={urllib.parse.quote(sid, safe='')}&cosd=1999-01-01&coed=2023-12-31"
+        )
+        try:
+            raw = _http_get_bytes(url, timeout_s=20.0, max_retries=2, rate_limiter=fred_limiter)
+            eps, vals, n_drop = parse_fred_csv_pre2024(
+                raw, source_id=f"fred_fx_{ccy.lower()}", strict_fail_on_2024=strict_fail_on_2024
+            )
+            bis_dropped += n_drop
+            valid = np.isfinite(vals) & (vals > 0.0)
+            if np.any(valid):
+                val_v = vals[valid].astype(np.float64)
+                if invert:
+                    val_v = 1.0 / val_v
+                fx_table[ccy] = (eps[valid].astype(np.int64), val_v)
+        except SealedHoldoutViolationError:
+            raise
+        except Exception:  # noqa: BLE001
+            continue
+
+    if cache_p is not None and fx_table:
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        save_kwargs: dict[str, Any] = {
+            "currencies": np.asarray(sorted(fx_table), dtype="<U8"),
+        }
+        for ccy, (eps, vals) in fx_table.items():
+            save_kwargs[f"ep_{ccy}"] = eps.astype(np.int32)
+            save_kwargs[f"val_{ccy}"] = vals.astype(np.float64)
+        np.savez_compressed(cache_p, **save_kwargs)
+
+    audit["source"] = "bis_ws_xru+fred_fallback" if bis_ok else "fred_fallback"
+    audit["n_currencies"] = len(fx_table)
+    audit["n_sealed_2024_dropped"] = bis_dropped
+    audit["currencies"] = sorted(fx_table)
+    return fx_table, audit
+
+
+def lookup_causal_fx_rate(
+    fx_rates: Mapping[str, tuple[np.ndarray, np.ndarray]] | None,
+    currency: str,
+    *,
+    target_epoch: int,
+    max_causal_epoch: int,
+    max_staleness_days: int = 365,
+) -> float | None:
+    """Return strictly causal `LCY per 1 USD` rate at `obs_epoch <= min(target, max_causal)`."""
+    ccy = _canonicalize_currency_code(currency)
+    if ccy is None:
+        return None
+    if ccy == "USD":
+        return 1.0
+    if not fx_rates or ccy not in fx_rates:
+        return None
+    eps, vals = fx_rates[ccy]
+    if len(eps) == 0:
+        return None
+    cap_ep = min(int(target_epoch), int(max_causal_epoch), PRE_2024_EPOCH_DAY_LIMIT - 1)
+    idx = int(np.searchsorted(eps, cap_ep, side="right")) - 1
+    if idx < 0:
+        return None
+    if (cap_ep - int(eps[idx])) > max_staleness_days:
+        return None
+    rate = float(vals[idx])
+    if not math.isfinite(rate) or rate <= 0.0:
+        return None
+    return rate
 
 
 def parse_company_tickers_exchange_json(raw_bytes: bytes) -> dict[str, dict[str, Any]]:
@@ -2794,11 +3351,20 @@ def classify_sec_issuer_entity(
     forms_up = {str(f).strip().upper() for f in forms_seen if f}
     et_low = str(entity_type or "").strip().lower()
     sic_s = str(sic or "").strip()
+    name_s = str(name or "")
     has_op_form = bool(forms_up & _OPERATING_FORMS)
     has_fund_form = bool(forms_up & _FUND_FORMS)
-    name_is_fund = bool(_FUND_NAME_RE.search(str(name or "")))
+    name_is_fund = bool(_FUND_NAME_RE.search(name_s))
+    name_is_commodity_etf = bool(_COMMODITY_TRUST_ETF_NAME_RE.search(name_s))
 
     if has_fund_form or sic_s in _FUND_SICS or et_low == "investment":
+        return "etf_etn_fund"
+    # P0-5 Fault B: 1933-Act commodity/metal/currency/volatility ETFs & grantor trusts
+    # (ProShares Trust II, SPDR Gold Trust, US Oil Fund, Teucrium, Invesco DB, CurrencyShares,
+    # Sprott Physical, etc.) file 10-K/10-Q under SIC 6221 with entityType=="operating"!
+    if name_is_commodity_etf:
+        return "etf_etn_fund"
+    if sic_s == _COMMODITY_TRUST_SIC and bool(re.search(r"\b(TRUST|FUND|ETF|ETN)\b", name_s, re.I)):
         return "etf_etn_fund"
     if in_mf_map and not has_op_form:
         return "etf_etn_fund"
@@ -2807,6 +3373,46 @@ def classify_sec_issuer_entity(
     if has_op_form or et_low == "operating":
         return "operating_sec_filer"
     return "other_sec_filer"
+
+
+def _is_dual_class_common_pair(tk_a: str, tk_b: str) -> bool:
+    """Return True iff `tk_a` and `tk_b` are legitimate dual-class common equity shares."""
+    a = normalize_us_ticker(tk_a)
+    b = normalize_us_ticker(tk_b)
+    if a == b:
+        return True
+    if frozenset({a, b}) in _KNOWN_DUAL_CLASS_COMMON_PAIRS:
+        return True
+    # Hyphenated share classes (e.g., GTN/GTN-A, WSO/WSO-B, AKO-A/AKO-B, PBR/PBR-A, CIG/CIG-C)
+    # Explicitly excludes preferred hyphenated tickers (-PA, -PB, -PC, ...).
+    ma = _HYPHEN_COMMON_CLASS_RE.match(a)
+    mb = _HYPHEN_COMMON_CLASS_RE.match(b)
+    if ma and mb and ma.group(1) == mb.group(1):
+        return True
+    if ma and ma.group(1) == b:
+        return True
+    if mb and mb.group(1) == a:
+        return True
+    return False
+
+
+def _is_nasdaq_five_letter_pref_or_debt(tk: str, primary_root: str) -> bool:
+    """Detect 5-letter Nasdaq preferred/baby-bond tickers extending a 3-4 letter common root."""
+    t = normalize_us_ticker(tk)
+    r = normalize_us_ticker(primary_root)
+    if not r or t == r or "-" in t or len(t) != 5 or len(r) not in (3, 4):
+        return False
+    if _is_dual_class_common_pair(t, r):
+        return False
+    if t.startswith(r):
+        suffix = t[len(r) :]
+        # 4-letter root + 1 letter (e.g. RILY->RILYG/M/N/P/Z, AGNC->AGNCM..P, DCOM->DCOMP)
+        if len(suffix) == 1 and suffix in "DEFGHIJLMNOPQTZ":
+            return True
+        # 3-letter root + 2-letter preferred series (e.g. BHF->BHFAL/BHFAP, VLY->VLYPO/PP)
+        if len(suffix) == 2 and suffix[0] in "AP" and suffix[1] in "ABCDEFGHIJKLMNOPQZ":
+            return True
+    return False
 
 
 def stream_parse_submissions_zip(
@@ -2844,6 +3450,31 @@ def stream_parse_submissions_zip(
     # Seed from authoritative company_tickers_exchange.json AND historical include/ticker.txt
     for tk in univ_list:
         norm = normalize_us_ticker(tk)
+        # Pre-2024 historical override (blocks post-2024 ticker rename collisions like BK/BNY,
+        # GOLD/AMRK from leaking the wrong issuer onto pre-2024 trading histories!)
+        if norm in _PRE2024_TICKER_CIK_OVERRIDES:
+            ov_cik, ov_name = _PRE2024_TICKER_CIK_OVERRIDES[norm]
+            candidates[tk][ov_cik] = {
+                "cik": ov_cik,
+                "name": ov_name,
+                "exchange": "NYSE",
+                "entity_type": "",
+                "sic": "",
+                "sic_description": "",
+                "forms_seen": set(),
+                "min_filing_date": "",
+                "max_filing_date": "",
+                "sub_primary_ticker": norm,
+                "from_exchange_json": True,
+                "from_ticker_txt": False,
+                "from_submissions_zip": False,
+            }
+            seeded_cik_to_univ.setdefault(ov_cik, []).append(tk)
+            continue
+        if norm in _KNOWN_CEF_TICKERS:
+            # Explicit pre-2024 CEF (e.g., BNY BlackRock NY Muni CEF): never seed from post-2024
+            # bank rename in live company_tickers_exchange.json!
+            continue
         ex_rec = ex_map.get(norm)
         if ex_rec is not None:
             cik10 = str(ex_rec["cik"])
@@ -2857,6 +3488,7 @@ def stream_parse_submissions_zip(
                 "forms_seen": set(),
                 "min_filing_date": "",
                 "max_filing_date": "",
+                "sub_primary_ticker": "",
                 "from_exchange_json": True,
                 "from_ticker_txt": False,
                 "from_submissions_zip": False,
@@ -2876,6 +3508,7 @@ def stream_parse_submissions_zip(
                     "forms_seen": set(),
                     "min_filing_date": "",
                     "max_filing_date": "",
+                    "sub_primary_ticker": "",
                     "from_exchange_json": False,
                     "from_ticker_txt": True,
                     "from_submissions_zip": False,
@@ -2912,7 +3545,12 @@ def stream_parse_submissions_zip(
 
             raw_tickers = obj.get("tickers")
             raw_exchanges = obj.get("exchanges") or []
+            sub_primary_tk = ""
             if isinstance(raw_tickers, list):
+                for rtk0 in raw_tickers:
+                    if rtk0:
+                        sub_primary_tk = normalize_us_ticker(str(rtk0))
+                        break
                 for idx_t, rtk in enumerate(raw_tickers):
                     if not rtk:
                         continue
@@ -2922,6 +3560,14 @@ def stream_parse_submissions_zip(
                         if hit is not None:
                             break
                     if hit is not None:
+                        hit_norm = normalize_us_ticker(hit)
+                        if hit_norm in _KNOWN_CEF_TICKERS:
+                            continue
+                        if (
+                            hit_norm in _PRE2024_TICKER_CIK_OVERRIDES
+                            and _PRE2024_TICKER_CIK_OVERRIDES[hit_norm][0] != file_cik10
+                        ):
+                            continue
                         ex_val = (
                             str(raw_exchanges[idx_t] or "").strip()
                             if isinstance(raw_exchanges, list) and idx_t < len(raw_exchanges)
@@ -2969,6 +3615,7 @@ def stream_parse_submissions_zip(
                         "forms_seen": set(forms_seen),
                         "min_filing_date": min_fd,
                         "max_filing_date": max_fd,
+                        "sub_primary_ticker": sub_primary_tk,
                         "from_exchange_json": False,
                         "from_ticker_txt": False,
                         "from_submissions_zip": True,
@@ -2979,6 +3626,8 @@ def stream_parse_submissions_zip(
                         slot["name"] = name
                     if not slot["exchange"] and ex_val:
                         slot["exchange"] = ex_val
+                    if not slot.get("sub_primary_ticker") and sub_primary_tk:
+                        slot["sub_primary_ticker"] = sub_primary_tk
                     slot["entity_type"] = entity_type or slot["entity_type"]
                     slot["sic"] = sic or slot["sic"]
                     slot["sic_description"] = sic_desc or slot["sic_description"]
@@ -2990,11 +3639,28 @@ def stream_parse_submissions_zip(
 
     ticker_to_ciks: dict[str, list[str]] = {}
     issuer_metadata: dict[str, dict[str, Any]] = {}
+    primary_rank_info: dict[str, dict[str, Any]] = {}
 
     for tk in univ_list:
         norm = normalize_us_ticker(tk)
         in_mf = norm in mf_lookup
         c_dict = candidates[tk]
+
+        if norm in _KNOWN_CEF_TICKERS:
+            ticker_to_ciks[tk] = []
+            issuer_metadata[tk] = {
+                "entity_class": "cef",
+                "primary_cik": "",
+                "ciks": [],
+                "mf_trust_cik": mf_lookup.get(norm, ""),
+                "name": "Closed-End Fund (pre-2024 CEF disambiguated)",
+                "exchange": "",
+                "entity_type": "investment",
+                "sic": "6726",
+                "has_periodic_forms": False,
+                "matched_source": "pre2024_cef_filter",
+            }
+            continue
 
         if not c_dict:
             if in_mf:
@@ -3011,6 +3677,19 @@ def stream_parse_submissions_zip(
                     "sic": "6722",
                     "has_periodic_forms": False,
                     "matched_source": "company_tickers_mf",
+                }
+            elif norm in _KNOWN_NON_OPERATING_ETN_TICKERS:
+                ticker_to_ciks[tk] = []
+                issuer_metadata[tk] = {
+                    "entity_class": "non_operating_etn",
+                    "primary_cik": "",
+                    "ciks": [],
+                    "name": "",
+                    "exchange": "",
+                    "entity_type": "etn",
+                    "sic": "",
+                    "has_periodic_forms": False,
+                    "matched_source": "etn_filter",
                 }
             else:
                 ticker_to_ciks[tk] = []
@@ -3038,29 +3717,52 @@ def stream_parse_submissions_zip(
 
         ranked = sorted(c_dict.values(), key=_cik_rank)
         primary = ranked[0]
+        primary_cik = str(primary["cik"])
+        sub_pri_tk = str(primary.get("sub_primary_ticker") or "")
         all_forms: set[str] = set()
         for r in ranked:
             all_forms.update(r["forms_seen"])
-        eclass = classify_sec_issuer_entity(
-            entity_type=primary["entity_type"],
-            sic=primary["sic"],
-            name=primary["name"],
-            forms_seen=all_forms,
-            in_mf_map=in_mf,
-        )
+
+        # P0-5 Fault B: explicit ETN / debt-only CIK / preferred / baby-bond classification
+        if norm in _KNOWN_NON_OPERATING_ETN_TICKERS or primary_cik in _ETN_ONLY_BANK_CIKS:
+            eclass = "non_operating_etn"
+        elif (
+            norm in _KNOWN_BABY_BOND_OR_PREFERRED_TICKERS
+            or primary_cik in _DEBT_OR_OP_ONLY_CIKS
+            or bool(_HYPHEN_PREFERRED_RE.match(norm))
+            or _is_nasdaq_five_letter_pref_or_debt(norm, sub_pri_tk)
+        ):
+            eclass = "preferred_or_baby_bond"
+        else:
+            eclass = classify_sec_issuer_entity(
+                entity_type=primary["entity_type"],
+                sic=primary["sic"],
+                name=primary["name"],
+                forms_seen=all_forms,
+                in_mf_map=in_mf,
+            )
+
         ordered_ciks = [str(r["cik"]) for r in ranked]
-        ticker_to_ciks[tk] = ordered_ciks
-        issuer_metadata[tk] = {
+        is_op = eclass == "operating_sec_filer"
+        ticker_to_ciks[tk] = ordered_ciks if is_op else []
+        primary_rank_info[tk] = {
+            "primary_cik": primary_cik,
+            "sub_primary_ticker": sub_pri_tk,
+            "from_exchange_json": bool(primary["from_exchange_json"]),
+            "sic": str(primary["sic"]),
+            "name": str(primary["name"]),
+        }
+        meta_entry: dict[str, Any] = {
             "entity_class": eclass,
-            "primary_cik": ordered_ciks[0],
-            "ciks": ordered_ciks,
+            "primary_cik": primary_cik if is_op else "",
+            "ciks": ordered_ciks if is_op else [],
             "name": primary["name"],
             "exchange": primary["exchange"],
             "entity_type": primary["entity_type"],
             "sic": primary["sic"],
             "sic_description": primary["sic_description"],
             "has_periodic_forms": bool(all_forms & _OPERATING_FORMS),
-            "n_ciks": len(ordered_ciks),
+            "n_ciks": len(ordered_ciks) if is_op else 0,
             "min_filing_date_pre2024": min(
                 (r["min_filing_date"] for r in ranked if r["min_filing_date"]),
                 default="",
@@ -3080,40 +3782,139 @@ def stream_parse_submissions_zip(
                 )
             ),
         }
+        if not is_op:
+            meta_entry["blocked_parent_cik"] = primary_cik
+        issuer_metadata[tk] = meta_entry
+
+    # P0-5 Fault B: General max-1-primary-common-stock-per-CIK collision disambiguation pass.
+    # Preserves genuine dual-class common equity shares (e.g., GOOG/GOOGL, FOX/FOXA, PBR/PBR-A)
+    # while blocking any secondary ETNs, preferreds, or baby bonds from inheriting a parent
+    # bank or corporate balance sheet!
+    op_by_primary_cik: dict[str, list[str]] = {}
+    for tk in univ_list:
+        if issuer_metadata[tk]["entity_class"] == "operating_sec_filer":
+            pcik = str(issuer_metadata[tk].get("primary_cik") or "")
+            if pcik:
+                op_by_primary_cik.setdefault(pcik, []).append(tk)
+
+    n_collision_tickers_blocked = 0
+    for pcik, grp in op_by_primary_cik.items():
+        if len(grp) <= 1:
+            continue
+        # If every pair in the collision group is a legitimate dual-class common share pair, keep!
+        all_dual = True
+        for i_g in range(len(grp)):
+            for j_g in range(i_g + 1, len(grp)):
+                if not _is_dual_class_common_pair(grp[i_g], grp[j_g]):
+                    all_dual = False
+                    break
+            if not all_dual:
+                break
+        if all_dual:
+            continue
+
+        # Select the SINGLE primary common equity ticker for this CIK
+        def _primary_equity_rank(t_cand: str) -> tuple[int, int, int, int, str]:
+            norm_c = normalize_us_ticker(t_cand)
+            info_c = primary_rank_info.get(t_cand, {})
+            sub_p = str(info_c.get("sub_primary_ticker") or "")
+            return (
+                0 if norm_c in _PRE2024_TICKER_CIK_OVERRIDES else 1,
+                0 if (sub_p and norm_c == sub_p) else 1,
+                0 if info_c.get("from_exchange_json") else 1,
+                len(norm_c),
+                norm_c,
+            )
+
+        ranked_grp = sorted(grp, key=_primary_equity_rank)
+        winner = ranked_grp[0]
+        winner_norm = normalize_us_ticker(winner)
+        cik_sic = str(primary_rank_info.get(winner, {}).get("sic") or "")
+        cik_name_up = str(primary_rank_info.get(winner, {}).get("name") or "").upper()
+        is_bank_cik = cik_sic in _BANK_SICS or any(
+            w in cik_name_up for w in ("BANK", "BANCORP", "BARCLAYS", "JPMORGAN", "CREDIT SUISSE")
+        )
+        for loser in ranked_grp[1:]:
+            if _is_dual_class_common_pair(winner, loser):
+                continue
+            loser_norm = normalize_us_ticker(loser)
+            # Bank CIK + unrelated ticker -> ETN (e.g. BMO vs FNGU/BNKU, DB vs DGP, JPM vs AMJ)
+            if is_bank_cik and not loser_norm.startswith(winner_norm):
+                new_cls = "non_operating_etn"
+            else:
+                new_cls = "preferred_or_baby_bond"
+            ticker_to_ciks[loser] = []
+            issuer_metadata[loser]["entity_class"] = new_cls
+            issuer_metadata[loser]["blocked_parent_cik"] = pcik
+            issuer_metadata[loser]["primary_cik"] = ""
+            issuer_metadata[loser]["ciks"] = []
+            issuer_metadata[loser]["n_ciks"] = 0
+            n_collision_tickers_blocked += 1
 
     issuer_metadata["__scan_stats__"] = {
         "n_submissions_zip_files_scanned": n_zip_files_scanned,
         "n_submissions_zip_ciks_matched": n_zip_ciks_matched,
+        "n_cik_collision_tickers_blocked": n_collision_tickers_blocked,
     }
     return ticker_to_ciks, issuer_metadata
 
 
-def _duration_preference_score(form: str, start_s: str, end_ep: int) -> int:
-    """Rank flow-concept duration within a filing so QTR facts beat YTD in 10-Q & FY in 10-K."""
-    if not start_s or len(start_s) < 10:
-        return 3
-    try:
-        s_ep = _iso_to_epoch_day(start_s[:10])
-    except ValueError:
-        return 3
-    dur = end_ep - s_ep
-    if dur < 0:
+def _duration_preference_score(form: str, dur_raw: int) -> int:
+    """Rank valid flow-concept duration so QTR beats YTD in 10-Q & FY beats stub in 10-K."""
+    if dur_raw < MIN_FLOW_DURATION_DAYS or dur_raw > MAX_FLOW_DURATION_DAYS:
         return 9
     if form in _QUARTERLY_FORMS:
-        # Prefer single-quarter (~80-100d) over YTD (~180-270d)
-        if 60 <= dur <= 120:
+        # Prefer single-quarter (~80-100d) over 6M/9M YTD (~180-275d)
+        if 55 <= dur_raw <= 120:
             return 0
-        if 121 <= dur <= 200:
+        if 121 <= dur_raw <= 210:
+            return 1
+        if 211 <= dur_raw <= 300:
             return 2
         return 3
     if form in _ANNUAL_FORMS:
-        # Prefer full fiscal year (~330-385d) over Q4-only stub
-        if 300 <= dur <= 400:
+        # Prefer full fiscal year (~300-400d) over stub
+        if 300 <= dur_raw <= 400:
             return 0
-        if 200 <= dur < 300:
+        if 200 <= dur_raw < 300:
             return 2
         return 3
     return 1
+
+
+def _compute_currency_invariant_ratios(
+    vals_by_idx: Mapping[int, float],
+) -> tuple[float | None, ...]:
+    """Compute `(roa, roe, net_margin, leverage, ocf_to_assets)` from same-currency values.
+
+    Because numerator and denominator share an identical currency (and flow numerators are already
+    annualized to 365-day equivalents), all 5 ratios are strictly currency-unit invariant.
+    """
+    ass = vals_by_idx.get(0)
+    liab = vals_by_idx.get(1)
+    eq = vals_by_idx.get(2)
+    rev = vals_by_idx.get(6)
+    ni = vals_by_idx.get(7)
+    ocf = vals_by_idx.get(8)
+
+    roa: float | None = None
+    roe: float | None = None
+    net_margin: float | None = None
+    leverage: float | None = None
+    ocf_to_assets: float | None = None
+
+    if ass is not None and ass > 0.0:
+        if ni is not None:
+            roa = float(max(-2.0, min(2.0, ni / ass)))
+        if liab is not None and liab >= 0.0:
+            leverage = float(max(0.0, min(5.0, liab / ass)))
+        if ocf is not None:
+            ocf_to_assets = float(max(-2.0, min(2.0, ocf / ass)))
+    if eq is not None and eq > 0.0 and ni is not None:
+        roe = float(max(-5.0, min(5.0, ni / eq)))
+    if rev is not None and rev > 0.0 and ni is not None:
+        net_margin = float(max(-2.0, min(2.0, ni / rev)))
+    return (roa, roe, net_margin, leverage, ocf_to_assets)
 
 
 def parse_sec_companyfacts_v9(
@@ -3122,6 +3923,9 @@ def parse_sec_companyfacts_v9(
     cik: str = "",
     processing_buffer_days: int = 1,
     strict_fail_on_2024: bool = False,
+    fx_rates: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    min_usd_assets: float = MIN_PLAUSIBLE_USD_ASSETS,
+    max_usd_assets: float = MAX_PLAUSIBLE_USD_ASSETS,
 ) -> tuple[list[SecPitFilingV9], dict[str, int]]:
     """Parse one SEC EDGAR `companyfacts` JSON enforcing strict ML4T Point-in-Time invariants.
 
@@ -3130,6 +3934,18 @@ def parse_sec_companyfacts_v9(
       - Drops ANY fact with `filed >= 2024-01-01` or `end >= 2024-01-01` (raises under
         `strict_fail_on_2024=True`).
       - Drops ANY fact with `filed < end` (STRICT zero grace!).
+      - **P0-1 Flow Annualization:** For ALL flow concepts (`revenues`, `net_income_loss`,
+        `operating_cash_flow`), requires valid `start` with `55 <= (end - start) <= 400` days
+        (rejecting missing/invalid/multi-year/stub durations) and scales strictly causally by
+        `365.0 / float(end_ep - start_ep + 1)` so 3M 10-Q, 6M/9M YTD, and 12M 10-K share a
+        uniform 365-day annualized scale with ZERO 4x sawtooth!
+      - **P0-5 Fault A Causal FX:** Never treats non-USD units as USD! Converts non-USD
+        currencies using strictly causal PIT FX rates (`obs_epoch <= min(end_ep, filed_ep)`);
+        for exotic currencies lacking a causal FX rate, preserves ONLY currency-invariant ratios
+        (`roa`, `roe`, `net_margin`, `leverage`, `ocf_to_assets`) while leaving USD-scale
+        balance-sheet fields (`values[0..8]`) as `None` (unobserved).
+      - **P0-5 Fault C Scale Outliers:** Quarantines any USD filing whose `Assets_USD` violates
+        `min_usd_assets <= Assets_USD <= max_usd_assets` (`$100K..$4.5T` default).
       - Aligns strictly by `available_epoch = filed_epoch + processing_buffer_days` (`>= 1`)
         and drops any filing with `available_epoch >= PRE_2024_EPOCH_DAY_LIMIT`.
       - Groups facts per `(filed_epoch, accn_or_form)` and keeps ONLY the latest fiscal `end`
@@ -3138,18 +3954,28 @@ def parse_sec_companyfacts_v9(
     """
     payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     facts = payload.get("facts") or {}
-    if not isinstance(facts, dict):
-        return [], {"n_sealed_2024_dropped": 0, "n_filed_lt_end_dropped": 0, "n_facts_admitted": 0}
-
-    buf_days = max(1, int(processing_buffer_days))
-    # (filed_epoch, accn_or_form, form) -> concept_idx -> (end_epoch, dur_rank, tag_prio, value)
-    by_filing: dict[tuple[int, str, str], dict[int, tuple[int, int, int, float]]] = {}
-    counts = {
+    counts: dict[str, int] = {
         "n_sealed_2024_dropped": 0,
         "n_filed_lt_end_dropped": 0,
         "n_invalid_dropped": 0,
+        "n_invalid_duration_dropped": 0,
+        "n_fx_converted_facts": 0,
+        "n_unconverted_fx_facts": 0,
+        "n_scale_outlier_filings_dropped": 0,
         "n_facts_admitted": 0,
     }
+    if not isinstance(facts, dict):
+        return [], counts
+
+    buf_days = max(1, int(processing_buffer_days))
+    # USD / FX-converted concepts:
+    # (filed_ep, accn, form) -> c_idx -> (end_ep, unit_prio, dur_rank, tag_prio, val, ccy)
+    by_filing: dict[tuple[int, str, str], dict[int, tuple[int, int, int, int, float, str]]] = {}
+    # Unconverted exotic currency facts (ratio-only fallback when causal FX is unavailable):
+    # (filed_epoch, accn, form) -> ccy -> concept_idx -> (end_epoch, dur_rank, tag_prio, ann_val)
+    raw_exotic_by_filing: dict[
+        tuple[int, str, str], dict[str, dict[int, tuple[int, int, int, float]]]
+    ] = {}
 
     for c_idx, c_name in enumerate(US_SEC_FUND_CONCEPT_NAMES):
         is_flow = c_name in _FLOW_CONCEPTS
@@ -3167,106 +3993,223 @@ def parse_sec_companyfacts_v9(
                 continue
 
             if is_shares:
-                entries = units.get("shares")
-                if not entries:
+                share_entries = units.get("shares")
+                if not share_entries:
                     for u_k, u_vals in units.items():
                         if "share" in str(u_k).lower() and isinstance(u_vals, list):
-                            entries = u_vals
+                            share_entries = u_vals
                             break
-            else:
-                entries = units.get("USD")
-                if not entries:
-                    for u_k, u_vals in units.items():
-                        if str(u_k).lower() != "shares" and isinstance(u_vals, list):
-                            entries = u_vals
-                            break
-            if not entries or not isinstance(entries, list):
-                continue
-
-            for item in entries:
-                if not isinstance(item, dict):
-                    continue
-                form = str(item.get("form") or "").strip().upper()
-                if form not in _SEC_XBRL_PERIODIC_FORMS:
-                    continue
-                filed_raw = item.get("filed")
-                end_raw = item.get("end")
-                if not isinstance(filed_raw, str) or not isinstance(end_raw, str):
-                    counts["n_invalid_dropped"] += 1
-                    continue
-                filed_s = filed_raw.strip()[:10]
-                end_s = end_raw.strip()[:10]
-                if len(filed_s) != 10 or len(end_s) != 10:
-                    counts["n_invalid_dropped"] += 1
-                    continue
-                try:
-                    f_ep = _iso_to_epoch_day(filed_s)
-                    e_ep = _iso_to_epoch_day(end_s)
-                except ValueError:
-                    counts["n_invalid_dropped"] += 1
-                    continue
-
-                if f_ep >= PRE_2024_EPOCH_DAY_LIMIT or e_ep >= PRE_2024_EPOCH_DAY_LIMIT:
-                    counts["n_sealed_2024_dropped"] += 1
-                    if strict_fail_on_2024:
-                        raise SealedHoldoutViolationError(
-                            f"SEC companyfacts >=2024 violation cik={cik!r}: "
-                            f"filed={filed_s} end={end_s}"
-                        )
-                    continue
-
-                # STRICT ML4T PIT INVARIANT: drop any fact where filed < end (ZERO grace!)
-                if f_ep < e_ep:
-                    counts["n_filed_lt_end_dropped"] += 1
-                    continue
-
-                val_raw = item.get("val")
-                if val_raw is None:
-                    counts["n_invalid_dropped"] += 1
-                    continue
-                try:
-                    val_f = float(val_raw)
-                except (TypeError, ValueError):
-                    counts["n_invalid_dropped"] += 1
-                    continue
-                if not math.isfinite(val_f) or abs(val_f) >= 1e30:
-                    counts["n_invalid_dropped"] += 1
-                    continue
-                if is_shares and val_f <= 0.0:
-                    continue
-
-                dur_rank = (
-                    _duration_preference_score(form, str(item.get("start") or ""), e_ep)
-                    if is_flow
-                    else 0
+                unit_groups: list[tuple[str, list[Any]]] = (
+                    [("SHARES", share_entries)]
+                    if isinstance(share_entries, list) and share_entries
+                    else []
                 )
-                accn = str(item.get("accn") or form).strip()
-                fkey = (f_ep, accn, form)
-                slot = by_filing.setdefault(fkey, {})
-                prev = slot.get(c_idx)
-                # Prefer latest fiscal `end` reported inside THIS filing, then best duration, then
-                # primary GAAP/DEI tag priority!
-                if prev is None or (e_ep, -dur_rank, -tag_prio) > (prev[0], -prev[1], -prev[2]):
-                    slot[c_idx] = (e_ep, dur_rank, tag_prio, val_f)
-                counts["n_facts_admitted"] += 1
+            else:
+                unit_groups = []
+                for u_k, u_vals in units.items():
+                    if not isinstance(u_vals, list) or not u_vals:
+                        continue
+                    ccy = _canonicalize_currency_code(str(u_k))
+                    if ccy is None:
+                        continue
+                    unit_groups.append((ccy, u_vals))
+
+            for ccy, entries in unit_groups:
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    form = str(item.get("form") or "").strip().upper()
+                    if form not in _SEC_XBRL_PERIODIC_FORMS:
+                        continue
+                    filed_raw = item.get("filed")
+                    end_raw = item.get("end")
+                    if not isinstance(filed_raw, str) or not isinstance(end_raw, str):
+                        counts["n_invalid_dropped"] += 1
+                        continue
+                    filed_s = filed_raw.strip()[:10]
+                    end_s = end_raw.strip()[:10]
+                    if len(filed_s) != 10 or len(end_s) != 10:
+                        counts["n_invalid_dropped"] += 1
+                        continue
+                    try:
+                        f_ep = _iso_to_epoch_day(filed_s)
+                        e_ep = _iso_to_epoch_day(end_s)
+                    except ValueError:
+                        counts["n_invalid_dropped"] += 1
+                        continue
+
+                    if f_ep >= PRE_2024_EPOCH_DAY_LIMIT or e_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+                        counts["n_sealed_2024_dropped"] += 1
+                        if strict_fail_on_2024:
+                            raise SealedHoldoutViolationError(
+                                f"SEC companyfacts >=2024 violation cik={cik!r}: "
+                                f"filed={filed_s} end={end_s}"
+                            )
+                        continue
+
+                    # STRICT ML4T PIT INVARIANT: drop any fact where filed < end (ZERO grace!)
+                    if f_ep < e_ep:
+                        counts["n_filed_lt_end_dropped"] += 1
+                        continue
+
+                    val_raw = item.get("val")
+                    if val_raw is None:
+                        counts["n_invalid_dropped"] += 1
+                        continue
+                    try:
+                        val_f = float(val_raw)
+                    except (TypeError, ValueError):
+                        counts["n_invalid_dropped"] += 1
+                        continue
+                    if not math.isfinite(val_f) or abs(val_f) >= 1e30:
+                        counts["n_invalid_dropped"] += 1
+                        continue
+                    if is_shares and val_f <= 0.0:
+                        continue
+
+                    # P0-1: Strict duration validation + exact 365-day annualization for flows
+                    if is_flow:
+                        start_raw = item.get("start")
+                        if not isinstance(start_raw, str) or len(start_raw.strip()) < 10:
+                            counts["n_invalid_duration_dropped"] += 1
+                            continue
+                        try:
+                            s_ep = _iso_to_epoch_day(start_raw.strip()[:10])
+                        except ValueError:
+                            counts["n_invalid_duration_dropped"] += 1
+                            continue
+                        dur_raw = e_ep - s_ep
+                        if dur_raw < MIN_FLOW_DURATION_DAYS or dur_raw > MAX_FLOW_DURATION_DAYS:
+                            counts["n_invalid_duration_dropped"] += 1
+                            continue
+                        dur_days = dur_raw + 1  # inclusive calendar span (Jan1..Dec31 == 365d)
+                        ann_val = val_f * (365.0 / float(dur_days))
+                        dur_rank = _duration_preference_score(form, dur_raw)
+                    else:
+                        ann_val = val_f
+                        dur_rank = 0
+
+                    accn = str(item.get("accn") or form).strip()
+                    fkey = (f_ep, accn, form)
+
+                    if is_shares:
+                        slot = by_filing.setdefault(fkey, {})
+                        prev = slot.get(c_idx)
+                        if prev is None or (e_ep, 0, -dur_rank, -tag_prio) > (
+                            prev[0],
+                            -prev[1],
+                            -prev[2],
+                            -prev[3],
+                        ):
+                            slot[c_idx] = (e_ep, 0, dur_rank, tag_prio, ann_val, "SHARES")
+                        counts["n_facts_admitted"] += 1
+                        continue
+
+                    # P0-5 Fault A: Causal FX conversion (NEVER treat non-USD as USD!)
+                    if ccy == "USD":
+                        usd_val = ann_val
+                        unit_prio = 0
+                    else:
+                        fx_rate = lookup_causal_fx_rate(
+                            fx_rates, ccy, target_epoch=e_ep, max_causal_epoch=f_ep
+                        )
+                        if fx_rate is None:
+                            counts["n_unconverted_fx_facts"] += 1
+                            ex_slot = raw_exotic_by_filing.setdefault(fkey, {}).setdefault(ccy, {})
+                            ex_prev = ex_slot.get(c_idx)
+                            if ex_prev is None or (e_ep, -dur_rank, -tag_prio) > (
+                                ex_prev[0],
+                                -ex_prev[1],
+                                -ex_prev[2],
+                            ):
+                                ex_slot[c_idx] = (e_ep, dur_rank, tag_prio, ann_val)
+                            continue
+                        usd_val = ann_val / fx_rate
+                        unit_prio = 1
+                        counts["n_fx_converted_facts"] += 1
+
+                    slot = by_filing.setdefault(fkey, {})
+                    prev = slot.get(c_idx)
+                    # Prefer latest fiscal `end`, then native USD over FX-converted, then best
+                    # duration (3M in 10-Q, 12M in 10-K/20-F), then primary GAAP/IFRS tag!
+                    if prev is None or (e_ep, -unit_prio, -dur_rank, -tag_prio) > (
+                        prev[0],
+                        -prev[1],
+                        -prev[2],
+                        -prev[3],
+                    ):
+                        slot[c_idx] = (e_ep, unit_prio, dur_rank, tag_prio, usd_val, ccy)
+                    counts["n_facts_admitted"] += 1
 
     records: list[SecPitFilingV9] = []
     n_concepts = len(US_SEC_FUND_CONCEPT_NAMES)
-    for (f_ep, accn, form), c_map in by_filing.items():
-        if not c_map:
-            continue
+    all_fkeys = sorted(set(by_filing.keys()) | set(raw_exotic_by_filing.keys()))
+
+    for fkey in all_fkeys:
+        f_ep, accn, form = fkey
         avail_ep = f_ep + buf_days
         if avail_ep >= PRE_2024_EPOCH_DAY_LIMIT:
             counts["n_sealed_2024_dropped"] += 1
             continue
+
+        c_map = by_filing.get(fkey) or {}
+        ex_ccy_map = raw_exotic_by_filing.get(fkey) or {}
+
+        # P0-5 Fault C: Reject/quarantine corrupt USD filings with Assets outside [$100K, $4.5T]
+        assets_slot = c_map.get(0)
+        if assets_slot is not None:
+            ass_usd = float(assets_slot[4])
+            if ass_usd < min_usd_assets or ass_usd > max_usd_assets:
+                counts["n_scale_outlier_filings_dropped"] += 1
+                continue
+
         vals: list[float | None] = [None] * n_concepts
         c_ends: list[int] = [-1] * n_concepts
         max_end = -1
-        for c_idx, (e_ep, _dr, _tp, v_f) in c_map.items():
+        usd_monetary_vals: dict[int, float] = {}
+        reporting_ccy = "USD"
+        has_non_usd_converted = False
+
+        for c_idx, (e_ep, _up, _dr, _tp, v_f, ccy_tag) in c_map.items():
+            # Reject single absurd monetary outlier (> $50T) even if Assets was omitted in a stub
+            if c_idx != 9 and abs(v_f) > 5e13:
+                continue
             vals[c_idx] = v_f
             c_ends[c_idx] = e_ep
             if e_ep > max_end:
                 max_end = e_ep
+            if c_idx != 9:
+                usd_monetary_vals[c_idx] = v_f
+                if ccy_tag != "USD":
+                    has_non_usd_converted = True
+                    reporting_ccy = ccy_tag
+
+        if usd_monetary_vals:
+            ratios = _compute_currency_invariant_ratios(usd_monetary_vals)
+            usd_valid = True
+            if not has_non_usd_converted:
+                reporting_ccy = "USD"
+        elif ex_ccy_map:
+            # Exotic currency lacking a causal FX rate: preserve ONLY currency-invariant ratios
+            # and keep USD-scale balance-sheet fields (`values[0..8]`) strictly None/unobserved!
+            best_ccy = max(ex_ccy_map.items(), key=lambda kv: (len(kv[1]), kv[0]))[0]
+            ex_dict = ex_ccy_map[best_ccy]
+            ex_vals = {ci: float(tup[3]) for ci, tup in ex_dict.items()}
+            for tup in ex_dict.values():
+                if tup[0] > max_end:
+                    max_end = tup[0]
+            ratios = _compute_currency_invariant_ratios(ex_vals)
+            reporting_ccy = best_ccy
+            usd_valid = False
+        else:
+            ratios = (None, None, None, None, None)
+            usd_valid = False
+
+        has_any_val = any(v is not None for v in vals)
+        has_any_ratio = any(r is not None for r in ratios)
+        if not has_any_val and not has_any_ratio:
+            continue
+
         records.append(
             SecPitFilingV9(
                 cik=cik,
@@ -3277,6 +4220,9 @@ def parse_sec_companyfacts_v9(
                 accn=accn,
                 values=tuple(vals),
                 concept_end_epochs=tuple(c_ends),
+                currency_invariant_ratios=ratios,
+                reporting_currency=reporting_ccy,
+                usd_scale_valid=usd_valid,
             )
         )
 
@@ -3290,6 +4236,9 @@ def stream_parse_companyfacts_zip(
     *,
     processing_buffer_days: int = 1,
     strict_fail_on_2024: bool = False,
+    fx_rates: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    min_usd_assets: float = MIN_PLAUSIBLE_USD_ASSETS,
+    max_usd_assets: float = MAX_PLAUSIBLE_USD_ASSETS,
 ) -> tuple[dict[str, list[SecPitFilingV9]], dict[str, Any]]:
     """Stream ONLY matched CIK JSON files from `companyfacts.zip` (never unzips to disk)."""
     cik_to_tickers: dict[str, list[str]] = {}
@@ -3307,6 +4256,10 @@ def stream_parse_companyfacts_zip(
         "n_sealed_2024_dropped": 0,
         "n_filed_lt_end_dropped": 0,
         "n_invalid_dropped": 0,
+        "n_invalid_duration_dropped": 0,
+        "n_fx_converted_facts": 0,
+        "n_unconverted_fx_facts": 0,
+        "n_scale_outlier_filings_dropped": 0,
         "n_facts_admitted": 0,
     }
 
@@ -3324,6 +4277,9 @@ def stream_parse_companyfacts_zip(
                     cik=cik,
                     processing_buffer_days=processing_buffer_days,
                     strict_fail_on_2024=strict_fail_on_2024,
+                    fx_rates=fx_rates,
+                    min_usd_assets=min_usd_assets,
+                    max_usd_assets=max_usd_assets,
                 )
             except SealedHoldoutViolationError:
                 raise
@@ -3333,6 +4289,10 @@ def stream_parse_companyfacts_zip(
                 "n_sealed_2024_dropped",
                 "n_filed_lt_end_dropped",
                 "n_invalid_dropped",
+                "n_invalid_duration_dropped",
+                "n_fx_converted_facts",
+                "n_unconverted_fx_facts",
+                "n_scale_outlier_filings_dropped",
                 "n_facts_admitted",
             ):
                 agg[k] += int(cnts.get(k, 0))
@@ -3391,13 +4351,17 @@ def align_sec_v9_to_panel(
       - Zero lookahead (`available_epoch = filed_epoch + 1 <= session_epoch`).
       - Non-retroactive comparative & restatement handling: each concept updates causally ONLY
         when `record.concept_end_epochs[c] >= latest_end_epoch[c]` at `record.available_epoch`.
-      - Zero NaN / zero Inf (`0.0` where unobserved, paired with lossless 10-bit `concept_mask`
-        and binary `observed_mask`).
+      - Strictly causal 1000x unit-glitch quarantine: for established issuers (`cur_assets >= $50M`)
+        a sudden single-filing Assets ratio `<= 0.002` or `>= 500.0` quarantines that corrupt
+        filing's monetary concepts without overwriting valid state.
+      - Zero NaN / zero Inf (`0.0` where unobserved, paired with lossless 10-bit `concept_mask`,
+        binary `observed_mask`, 5-bit `ratio_mask`, and `currency_usd_mask`).
     """
     sess64 = np.asarray(session_epochs, dtype=np.int64)
     t_len = int(len(sess64))
     n_a = int(len(tickers))
     n_c = len(US_SEC_FUND_CONCEPT_NAMES)
+    n_r_ch = len(US_SEC_RATIO_NAMES)
 
     if t_len > 0 and int(np.max(sess64)) >= PRE_2024_EPOCH_DAY_LIMIT:
         raise SealedHoldoutViolationError(
@@ -3409,12 +4373,16 @@ def align_sec_v9_to_panel(
     observed_mask = np.zeros((t_len, n_a), dtype=np.uint8)
     staleness_days = np.full((t_len, n_a), -1.0, dtype=np.float32)
     filing_day_mask = np.zeros((t_len, n_a), dtype=np.uint8)
+    currency_invariant_ratios = np.zeros((t_len, n_a, n_r_ch), dtype=np.float32)
+    ratio_mask = np.zeros((t_len, n_a), dtype=np.uint8)
+    currency_usd_mask = np.zeros((t_len, n_a), dtype=np.uint8)
 
     max_avail_seen = -1
     max_filed_seen = -1
     max_end_seen = -1
     n_lookahead_violations = 0
     n_total_aligned_filings = 0
+    n_causal_scale_jump_quarantined = 0
 
     for j, raw_tk in enumerate(tickers):
         tk = str(raw_tk).strip().upper()
@@ -3433,10 +4401,17 @@ def align_sec_v9_to_panel(
         avail_eps = np.empty((n_r,), dtype=np.int64)
         state_vals = np.zeros((n_r, n_c), dtype=np.float32)
         state_bits = np.zeros((n_r,), dtype=np.uint16)
+        state_ratios = np.zeros((n_r, n_r_ch), dtype=np.float32)
+        state_rbits = np.zeros((n_r,), dtype=np.uint8)
+        state_usd_ok = np.zeros((n_r,), dtype=np.uint8)
 
         cur_vals = np.zeros((n_c,), dtype=np.float64)
         cur_bits = 0
         latest_c_end = [-1] * n_c
+        cur_ratios = np.zeros((n_r_ch,), dtype=np.float64)
+        cur_rbits = 0
+        latest_r_end = -1
+        cur_usd_ok = 0
 
         for k, r in enumerate(sorted_r):
             if r.filed_epoch < r.end_epoch or r.available_epoch <= r.filed_epoch:
@@ -3449,7 +4424,26 @@ def align_sec_v9_to_panel(
                 max_end_seen = r.end_epoch
             avail_eps[k] = r.available_epoch
 
+            # Strictly causal 1000x unit-glitch quarantine for established >= $50M issuers
+            quarantine_monetary = False
+            new_ass = r.values[0]
+            new_ass_end = r.concept_end_epochs[0]
+            if (
+                (cur_bits & 1)
+                and cur_vals[0] >= 50_000_000.0
+                and new_ass is not None
+                and math.isfinite(new_ass)
+                and new_ass > 0.0
+                and new_ass_end >= latest_c_end[0]
+            ):
+                ass_ratio = float(new_ass) / float(cur_vals[0])
+                if ass_ratio <= 0.002 or ass_ratio >= 500.0:
+                    quarantine_monetary = True
+                    n_causal_scale_jump_quarantined += 1
+
             for c_idx in range(n_c):
+                if quarantine_monetary and c_idx != 9:
+                    continue
                 v = r.values[c_idx]
                 ce = r.concept_end_epochs[c_idx]
                 if v is not None and math.isfinite(v) and ce >= latest_c_end[c_idx]:
@@ -3457,8 +4451,27 @@ def align_sec_v9_to_panel(
                     cur_bits |= 1 << c_idx
                     latest_c_end[c_idx] = ce
 
+            if (cur_bits & 0x1FF) > 0:
+                cur_usd_ok = 1
+
+            # Update currency-invariant ratios causally (also works for unconverted exotic FX!)
+            if not quarantine_monetary and r.end_epoch >= latest_r_end:
+                r_tup = r.currency_invariant_ratios
+                if len(r_tup) == n_r_ch:
+                    any_r = False
+                    for ri, rv in enumerate(r_tup):
+                        if rv is not None and math.isfinite(rv):
+                            cur_ratios[ri] = float(rv)
+                            cur_rbits |= 1 << ri
+                            any_r = True
+                    if any_r:
+                        latest_r_end = r.end_epoch
+
             state_vals[k, :] = cur_vals.astype(np.float32)
             state_bits[k] = np.uint16(cur_bits)
+            state_ratios[k, :] = cur_ratios.astype(np.float32)
+            state_rbits[k] = np.uint8(cur_rbits)
+            state_usd_ok[k] = np.uint8(cur_usd_ok)
 
         n_total_aligned_filings += n_r
         pos = np.searchsorted(avail_eps, sess64, side="right") - 1
@@ -3467,14 +4480,25 @@ def align_sec_v9_to_panel(
             continue
         idx_v = pos[valid_t]
         bits_v = state_bits[idx_v]
-        has_obs = bits_v > 0
-        if not np.any(has_obs):
+        rbits_v = state_rbits[idx_v]
+        has_usd_obs = (bits_v & np.uint16(0x1FF)) > 0
+        has_any_obs = has_usd_obs | (rbits_v > 0)
+        if not np.any(has_any_obs):
             continue
 
-        t_indices = np.nonzero(valid_t)[0][has_obs]
-        idx_obs = idx_v[has_obs]
+        t_all = np.nonzero(valid_t)[0]
+        t_any = t_all[has_any_obs]
+        idx_any = idx_v[has_any_obs]
+        currency_invariant_ratios[t_any, j, :] = state_ratios[idx_any, :]
+        ratio_mask[t_any, j] = rbits_v[has_any_obs]
+        currency_usd_mask[t_any, j] = state_usd_ok[idx_any]
+
+        if not np.any(has_usd_obs):
+            continue
+        t_indices = t_all[has_usd_obs]
+        idx_obs = idx_v[has_usd_obs]
         fundamentals[t_indices, j, :] = state_vals[idx_obs, :]
-        concept_mask[t_indices, j] = bits_v[has_obs]
+        concept_mask[t_indices, j] = bits_v[has_usd_obs]
         observed_mask[t_indices, j] = 1
         ages = sess64[t_indices] - avail_eps[idx_obs]
         if int(np.min(ages)) < 0:
@@ -3494,14 +4518,18 @@ def align_sec_v9_to_panel(
         "n_assets": n_a,
         "n_concepts": n_c,
         "n_tickers_observed": int((observed_mask.any(axis=0)).sum()),
+        "n_tickers_ratio_observed": int(((ratio_mask > 0).any(axis=0)).sum()),
         "n_total_aligned_filings": n_total_aligned_filings,
+        "n_causal_scale_jump_quarantined": n_causal_scale_jump_quarantined,
         "max_filed_date": _epoch_day_to_iso(max_filed_seen) if max_filed_seen >= 0 else None,
         "max_available_date": _epoch_day_to_iso(max_avail_seen) if max_avail_seen >= 0 else None,
         "max_end_date": _epoch_day_to_iso(max_end_seen) if max_end_seen >= 0 else None,
         "max_available_epoch": max_avail_seen,
         "n_lookahead_violations": n_lookahead_violations,
         "n_nan_or_inf": int(
-            (~np.isfinite(fundamentals)).sum() + (~np.isfinite(staleness_days)).sum()
+            (~np.isfinite(fundamentals)).sum()
+            + (~np.isfinite(staleness_days)).sum()
+            + (~np.isfinite(currency_invariant_ratios)).sum()
         ),
         "per_concept_ticker_coverage": {
             US_SEC_FUND_CONCEPT_NAMES[c]: int(((concept_mask & (1 << c)) > 0).any(axis=0).sum())
@@ -3514,6 +4542,9 @@ def align_sec_v9_to_panel(
         "observed_mask": observed_mask,
         "staleness_days": staleness_days,
         "filing_day_mask": filing_day_mask,
+        "currency_invariant_ratios": currency_invariant_ratios,
+        "ratio_mask": ratio_mask,
+        "currency_usd_mask": currency_usd_mask,
         "audit": audit,
     }
 
@@ -4892,13 +5923,19 @@ def run_full_us_pit_harvest_v9(
     include_reuters_parquet: bool = True,
     nasdaq_timeout_s: int = 720,
     keep_existing_outputs: bool = False,
+    rebuild_step1_only: bool = False,
+    local_sec_cache_dir: Path | str | None = None,
+    fx_cache_path: Path | str | None = None,
+    fred_cache_dirs: Sequence[Path | str] = (),
 ) -> dict[str, Any]:
-    """Execute all 5 Wave-9A US historical PIT harvest stages and verify strict invariants."""
+    """Execute Wave-9A US historical PIT harvest stages and verify strict invariants."""
     t_all = time.monotonic()
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     tmp_p = out_p / "_tmp_downloads"
     tmp_p.mkdir(parents=True, exist_ok=True)
+    local_sec_p = Path(local_sec_cache_dir) if local_sec_cache_dir is not None else None
+    keep_steps_234 = bool(keep_existing_outputs or rebuild_step1_only)
 
     # 0. Load read-only US universe index and verify < 2024 seal + FM-8 US isolation
     u_npz = np.load(universe_npz_path, allow_pickle=False)
@@ -4928,7 +5965,12 @@ def run_full_us_pit_harvest_v9(
     # =========================================================================
     # STEP 1: Full-Universe SEC EDGAR XBRL PIT Fundamentals (ZERO 700 cap!)
     # =========================================================================
-    if keep_existing_outputs and sec_fund_npz.is_file() and sec_meta_json.is_file():
+    if (
+        keep_existing_outputs
+        and not rebuild_step1_only
+        and sec_fund_npz.is_file()
+        and sec_meta_json.is_file()
+    ):
         print("[Step 1] Reusing existing verified SEC PIT fundamentals & metadata...", flush=True)
         meta_doc = json.loads(sec_meta_json.read_text(encoding="utf-8"))
         ticker_to_ciks = {tk: list(meta_doc["tickers"][tk]["ciks"]) for tk in tickers}
@@ -4936,48 +5978,78 @@ def run_full_us_pit_harvest_v9(
         sec_class_counts = meta_doc["entity_class_counts"]
     else:
         print(
-            "[Step 1] Fetching SEC company_tickers_exchange.json, include/ticker.txt & mf.json...",
+            "[Step 1] Loading/fetching SEC ticker maps & strictly causal <2024 FX table...",
             flush=True,
         )
         sec_limiter = _RateLimiter(max_rps=5.0)
-        ex_bytes = _http_get_bytes(
-            SEC_TICKERS_EXCHANGE_URL,
-            headers={"User-Agent": SEC_USER_AGENT},
-            rate_limiter=sec_limiter,
-        )
-        ex_map = parse_company_tickers_exchange_json(ex_bytes)
-        try:
-            txt_bytes = _http_get_bytes(
-                SEC_TICKER_TXT_URL,
+        ex_local = (local_sec_p / "company_tickers_exchange.json") if local_sec_p else None
+        if ex_local is not None and ex_local.is_file():
+            ex_bytes = ex_local.read_bytes()
+        else:
+            ex_bytes = _http_get_bytes(
+                SEC_TICKERS_EXCHANGE_URL,
                 headers={"User-Agent": SEC_USER_AGENT},
                 rate_limiter=sec_limiter,
             )
+        ex_map = parse_company_tickers_exchange_json(ex_bytes)
+
+        txt_local = (local_sec_p / "ticker.txt") if local_sec_p else None
+        try:
+            if txt_local is not None and txt_local.is_file():
+                txt_bytes = txt_local.read_bytes()
+            else:
+                txt_bytes = _http_get_bytes(
+                    SEC_TICKER_TXT_URL,
+                    headers={"User-Agent": SEC_USER_AGENT},
+                    rate_limiter=sec_limiter,
+                )
             txt_map = parse_sec_ticker_txt(txt_bytes)
         except Exception as exc:  # noqa: BLE001
             print(f"  [WARN] include/ticker.txt skipped: {exc}", flush=True)
             txt_map = {}
+
+        mf_local = (local_sec_p / "company_tickers_mf.json") if local_sec_p else None
         try:
-            mf_bytes = _http_get_bytes(
-                SEC_TICKERS_MF_URL,
-                headers={"User-Agent": SEC_USER_AGENT},
-                rate_limiter=sec_limiter,
-            )
+            if mf_local is not None and mf_local.is_file():
+                mf_bytes = mf_local.read_bytes()
+            else:
+                mf_bytes = _http_get_bytes(
+                    SEC_TICKERS_MF_URL,
+                    headers={"User-Agent": SEC_USER_AGENT},
+                    rate_limiter=sec_limiter,
+                )
             mf_map = parse_company_tickers_mf_json(mf_bytes)
         except Exception as exc:  # noqa: BLE001
             print(f"  [WARN] company_tickers_mf.json skipped: {exc}", flush=True)
             mf_map = {}
 
-        sub_zip = tmp_p / "submissions.zip"
-        cf_zip = tmp_p / "companyfacts.zip"
+        fx_table, fx_audit = fetch_or_load_causal_fx_table_v9(
+            fx_cache_path=fx_cache_path,
+            fred_cache_dirs=fred_cache_dirs,
+            strict_fail_on_2024=False,
+        )
+        print(
+            f"  [Step 1] Causal PIT FX table ready: {fx_audit['n_currencies']} currencies "
+            f"({fx_audit['source']})",
+            flush=True,
+        )
+
+        sub_local = (local_sec_p / "submissions.zip") if local_sec_p else None
+        sub_downloaded = not (sub_local is not None and sub_local.is_file())
+        sub_zip = (tmp_p / "submissions.zip") if sub_downloaded else sub_local
+        assert sub_zip is not None
         try:
-            print("[Step 1] Downloading SEC submissions.zip (1.58 GB) to temp...", flush=True)
-            t1 = time.monotonic()
-            _curl_download_file(SEC_SUBMISSIONS_ZIP_URL, sub_zip, user_agent=SEC_USER_AGENT)
-            print(
-                f"  submissions.zip downloaded ({sub_zip.stat().st_size / 1e9:.2f} GB) in "
-                f"{time.monotonic() - t1:.1f}s; streaming via ZipFile...",
-                flush=True,
-            )
+            if sub_downloaded:
+                print("[Step 1] Downloading SEC submissions.zip (1.58 GB) to temp...", flush=True)
+                t1 = time.monotonic()
+                _curl_download_file(SEC_SUBMISSIONS_ZIP_URL, sub_zip, user_agent=SEC_USER_AGENT)
+                print(
+                    f"  submissions.zip downloaded ({sub_zip.stat().st_size / 1e9:.2f} GB) in "
+                    f"{time.monotonic() - t1:.1f}s; streaming via ZipFile...",
+                    flush=True,
+                )
+            else:
+                print(f"[Step 1] Reusing local cached {sub_zip}...", flush=True)
             t1b = time.monotonic()
             ticker_to_ciks, issuer_meta = stream_parse_submissions_zip(
                 sub_zip, tickers, exchange_map=ex_map, ticker_txt_map=txt_map, mf_map=mf_map
@@ -4985,42 +6057,55 @@ def run_full_us_pit_harvest_v9(
             scan_stats = issuer_meta.pop("__scan_stats__", {})
             print(
                 f"  submissions.zip streamed in {time.monotonic() - t1b:.1f}s: "
-                f"matched={sum(1 for v in ticker_to_ciks.values() if v)}/{n_a} tickers, "
+                f"matched={sum(1 for v in ticker_to_ciks.values() if v)}/{n_a} operating tickers, "
                 f"scan_stats={scan_stats}",
                 flush=True,
             )
         finally:
-            # IMMEDIATELY delete multi-GB temp submissions.zip!
-            if sub_zip.exists():
+            if sub_downloaded and sub_zip.exists():
                 sub_zip.unlink()
                 print("  [CLEANUP] Deleted temp submissions.zip", flush=True)
 
+        cf_local = (local_sec_p / "companyfacts.zip") if local_sec_p else None
+        cf_downloaded = not (cf_local is not None and cf_local.is_file())
+        cf_zip = (tmp_p / "companyfacts.zip") if cf_downloaded else cf_local
+        assert cf_zip is not None
         try:
-            print("[Step 1] Downloading SEC companyfacts.zip (1.43 GB) to temp...", flush=True)
-            t2 = time.monotonic()
-            _curl_download_file(SEC_COMPANYFACTS_ZIP_URL, cf_zip, user_agent=SEC_USER_AGENT)
-            print(
-                f"  companyfacts.zip downloaded ({cf_zip.stat().st_size / 1e9:.2f} GB) in "
-                f"{time.monotonic() - t2:.1f}s; streaming matched CIKs...",
-                flush=True,
-            )
+            if cf_downloaded:
+                print("[Step 1] Downloading SEC companyfacts.zip (1.43 GB) to temp...", flush=True)
+                t2 = time.monotonic()
+                _curl_download_file(SEC_COMPANYFACTS_ZIP_URL, cf_zip, user_agent=SEC_USER_AGENT)
+                print(
+                    f"  companyfacts.zip downloaded ({cf_zip.stat().st_size / 1e9:.2f} GB) in "
+                    f"{time.monotonic() - t2:.1f}s; streaming matched CIKs...",
+                    flush=True,
+                )
+            else:
+                print(f"[Step 1] Reusing local cached {cf_zip}...", flush=True)
             t2b = time.monotonic()
             sec_recs_by_tk, cf_stats = stream_parse_companyfacts_zip(
-                cf_zip, ticker_to_ciks, processing_buffer_days=1
+                cf_zip,
+                ticker_to_ciks,
+                processing_buffer_days=1,
+                fx_rates=fx_table,
             )
             print(
                 f"  companyfacts.zip streamed in {time.monotonic() - t2b:.1f}s: {cf_stats}",
                 flush=True,
             )
         finally:
-            # IMMEDIATELY delete multi-GB temp companyfacts.zip!
-            if cf_zip.exists():
+            if cf_downloaded and cf_zip.exists():
                 cf_zip.unlink()
                 print("  [CLEANUP] Deleted temp companyfacts.zip", flush=True)
 
         print("[Step 1] Aligning SEC XBRL PIT filings onto [T, N, 10]...", flush=True)
         sec_aligned = align_sec_v9_to_panel(sec_recs_by_tk, tickers, session_epochs)
-        sec_fund_audit = {**cf_stats, **sec_aligned["audit"], **scan_stats}
+        sec_fund_audit = {
+            **cf_stats,
+            **sec_aligned["audit"],
+            **scan_stats,
+            "causal_fx_audit": fx_audit,
+        }
         assert sec_fund_audit["n_lookahead_violations"] == 0
         assert sec_fund_audit["n_nan_or_inf"] == 0
         assert sec_fund_audit["max_available_epoch"] < PRE_2024_EPOCH_DAY_LIMIT
@@ -5040,7 +6125,11 @@ def run_full_us_pit_harvest_v9(
             observed_mask=sec_aligned["observed_mask"],
             staleness_days=sec_aligned["staleness_days"],
             filing_day_mask=sec_aligned["filing_day_mask"],
+            currency_invariant_ratios=sec_aligned["currency_invariant_ratios"],
+            ratio_mask=sec_aligned["ratio_mask"],
+            currency_usd_mask=sec_aligned["currency_usd_mask"],
             concept_names=np.asarray(US_SEC_FUND_CONCEPT_NAMES, dtype="<U40"),
+            ratio_names=np.asarray(US_SEC_RATIO_NAMES, dtype="<U24"),
             session_dates=np.asarray(session_dates, dtype="<U10"),
             session_epochs=session_epochs,
             tickers=np.asarray(tickers, dtype="<U32"),
@@ -5071,7 +6160,7 @@ def run_full_us_pit_harvest_v9(
     # =========================================================================
     # STEP 2: All 96 Quarters of SEC EDGAR master.idx (2000Q1..2023Q4)
     # =========================================================================
-    if keep_existing_outputs and sec_events_npz.is_file():
+    if keep_steps_234 and sec_events_npz.is_file():
         print("[Step 2] Reusing existing verified us_sec_events_2000_2023_v9.npz...", flush=True)
         ev_z = np.load(sec_events_npz, allow_pickle=False)
         sec_events_audit = json.loads(str(ev_z["audit_json"]))
@@ -5117,7 +6206,7 @@ def run_full_us_pit_harvest_v9(
     # =========================================================================
     # STEP 3: Real Timestamped US Financial News (FNSPID + Reuters RIC)
     # =========================================================================
-    if keep_existing_outputs and fnspid_news_npz.is_file():
+    if keep_steps_234 and fnspid_news_npz.is_file():
         print("[Step 3] Reusing existing verified us_fnspid_news_2000_2023_v9.npz...", flush=True)
         nz_news = np.load(fnspid_news_npz, allow_pickle=False)
         news_audit = json.loads(str(nz_news["audit_json"]))
@@ -5210,7 +6299,7 @@ def run_full_us_pit_harvest_v9(
     # =========================================================================
     # STEP 4: Early-Year Pre-2000 Long-History US Macro (Shiller + FRED)
     # =========================================================================
-    if keep_existing_outputs and long_macro_npz.is_file():
+    if keep_steps_234 and long_macro_npz.is_file():
         print("[Step 4] Reusing existing verified us_long_macro_pre2000_v9.npz...", flush=True)
         mz = np.load(long_macro_npz, allow_pickle=False)
         macro_audit = json.loads(str(mz["audit_json"]))
@@ -5284,8 +6373,8 @@ def run_full_us_pit_harvest_v9(
         )
         del macro_aligned
 
-    # Clean up temporary download folder completely (ZERO leftover multi-GB temp zips!)
-    if tmp_p.exists():
+    # Clean up temporary download folder ONLY when not pointed to as local_sec_cache_dir
+    if tmp_p.exists() and (local_sec_p is None or local_sec_p.resolve() != tmp_p.resolve()):
         shutil.rmtree(tmp_p, ignore_errors=True)
 
     # =========================================================================
@@ -5418,6 +6507,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-reuters", action="store_true")
     parser.add_argument("--nasdaq-timeout-s", type=int, default=720)
     parser.add_argument("--keep-existing", action="store_true")
+    parser.add_argument("--rebuild-sec-xbrl-only", action="store_true")
+    parser.add_argument("--local-sec-cache-dir", default=None)
+    parser.add_argument("--fx-cache-path", default=None)
+    parser.add_argument("--fred-cache-dir", action="append", default=[])
     args = parser.parse_args(argv)
 
     run_full_us_pit_harvest_v9(
@@ -5428,6 +6521,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_reuters_parquet=not args.skip_reuters,
         nasdaq_timeout_s=args.nasdaq_timeout_s,
         keep_existing_outputs=args.keep_existing,
+        rebuild_step1_only=args.rebuild_sec_xbrl_only,
+        local_sec_cache_dir=args.local_sec_cache_dir,
+        fx_cache_path=args.fx_cache_path,
+        fred_cache_dirs=args.fred_cache_dir,
     )
     return 0
 

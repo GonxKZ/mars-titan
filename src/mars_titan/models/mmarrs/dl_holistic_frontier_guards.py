@@ -316,21 +316,114 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         max_cautious_scale: float = 3.0,
         agc_clip_factor: float = 0.0,
         exclude_agc_prefixes: Sequence[str] = ("agentic_tools.", "quant_tool_adapter."),
+        base_depth: int = 2,
+        depth: int = 2,
+        depth_alpha: float = 1.0,
+        batch_ratio: float = 1.0,
+        duration_ratio: float = 1.0,
+        scale_wd_mup: bool = False,
+        scale_eps_mup: bool = False,
+        scale_betas_mup: bool = True,
+        scale_readout_wd_mup: bool = False,
     ) -> ForeachCautiousOrthoAdamW:
-        """Build `muP`-scaled, WD-clean, OrthoGrad-safe param groups directly from `model`."""
-        width_ratio = float(max(16, int(width))) / float(max(16, int(base_width)))
-        hidden_lr = float(base_lr) / max(width_ratio, 1e-6)
-        readout_lr = float(base_lr) / max(width_ratio, 1e-6)
-        router_lr = float(base_lr) * float(router_lr_scale)
-        expert_lr = hidden_lr * float(expert_lr_scale)
+        """Build `muP` / Complete(d)P-scaled, WD-clean, OrthoGrad-safe param groups from `model`.
 
-        buckets: dict[tuple[str, float, float, bool, float], list[Tensor]] = {}
+        Supports CompleteP (`arXiv:2505.01618`) and Complete(d)P (`arXiv:2512.22382`) width-depth-
+        batch-duration SDE transfer via opt-in flags (`base_depth`, `depth`, `depth_alpha`,
+        `batch_ratio`, `duration_ratio`, `scale_wd_mup`, `scale_eps_mup`, `scale_betas_mup`),
+        while remaining 100% bit-exact backward-compatible when legacy defaults are used:
+          - `m_N = width / base_width`, `m_L = depth / base_depth`,
+            `sde_ratio = sqrt(batch_ratio / duration_ratio)`.
+          - `eta_hidden = base_lr * m_N^{-1} * m_L^{depth_alpha - 1} * sde_ratio`.
+          - `eta_norm_bias = base_lr * m_L^{depth_alpha - 1} * sde_ratio`.
+          - When `scale_wd_mup=True`: `lambda_hidden = weight_decay * m_N * sde_ratio`
+            (eliminating `1/m_N` hidden WD under-regularization at `D=512..2048+`!).
+          - When `scale_eps_mup=True`:
+            `eps_hidden = eps * m_N^{-1} * m_L^{-depth_alpha} / sde_ratio`,
+            `eps_emb_out = eps * m_N^{-1} / sde_ratio`.
+          - When `scale_betas_mup=True` and `batch_ratio != duration_ratio`:
+            `1 - beta_i <- (1 - beta_i) * (batch_ratio / duration_ratio)`.
+        """
+        if isinstance(base_depth, bool) or int(base_depth) < 1:
+            raise ValueError(f"base_depth must be int >= 1; got {base_depth!r}")
+        if isinstance(depth, bool) or int(depth) < 1:
+            raise ValueError(f"depth must be int >= 1; got {depth!r}")
+        if (
+            isinstance(depth_alpha, bool)
+            or not math.isfinite(float(depth_alpha))
+            or float(depth_alpha) < 0.0
+        ):
+            raise ValueError(f"depth_alpha must be finite >= 0; got {depth_alpha!r}")
+        if (
+            isinstance(batch_ratio, bool)
+            or not math.isfinite(float(batch_ratio))
+            or float(batch_ratio) <= 0.0
+        ):
+            raise ValueError(f"batch_ratio must be finite > 0; got {batch_ratio!r}")
+        if (
+            isinstance(duration_ratio, bool)
+            or not math.isfinite(float(duration_ratio))
+            or float(duration_ratio) <= 0.0
+        ):
+            raise ValueError(f"duration_ratio must be finite > 0; got {duration_ratio!r}")
+
+        width_ratio = float(max(16, int(width))) / float(max(16, int(base_width)))
+        m_n = max(width_ratio, 1e-6)
+        m_l = float(int(depth)) / float(int(base_depth))
+        m_b = float(batch_ratio)
+        m_d = float(duration_ratio)
+        alpha = float(depth_alpha)
+
+        sde_ratio = math.sqrt(m_b / m_d)
+        inv_sde_ratio = math.sqrt(m_d / m_b)
+        depth_lr_mult = m_l ** (alpha - 1.0)
+        depth_wd_mult = m_l ** (1.0 - alpha)
+        depth_eps_mult = m_l ** (-alpha)
+
+        hidden_lr = (float(base_lr) / m_n) * depth_lr_mult * sde_ratio
+        readout_lr = (float(base_lr) / m_n) * sde_ratio
+        norm_bias_lr = float(base_lr) * depth_lr_mult * sde_ratio
+        router_lr = float(base_lr) * float(router_lr_scale) * depth_lr_mult * sde_ratio
+        expert_lr = hidden_lr * float(expert_lr_scale)
+        other_lr = float(base_lr) * sde_ratio
+
+        if bool(scale_wd_mup):
+            hidden_wd = float(weight_decay) * m_n * depth_wd_mult * sde_ratio
+            readout_wd = (
+                float(weight_decay) * m_n * sde_ratio if bool(scale_readout_wd_mup) else 0.0
+            )
+            other_wd = float(weight_decay) * sde_ratio
+        else:
+            hidden_wd = float(weight_decay)
+            readout_wd = 0.0
+            other_wd = float(weight_decay)
+
+        base_eps = float(eps)
+        if bool(scale_eps_mup):
+            hidden_eps = max((base_eps / m_n) * depth_eps_mult * inv_sde_ratio, 1e-15)
+            emb_out_eps = max((base_eps / m_n) * inv_sde_ratio, 1e-15)
+            norm_eps = max(base_eps * depth_eps_mult * inv_sde_ratio, 1e-15)
+        else:
+            hidden_eps = base_eps
+            emb_out_eps = base_eps
+            norm_eps = base_eps
+
+        if bool(scale_betas_mup) and (m_b != m_d):
+            beta_ratio = m_b / m_d
+            b1_eff = min(max(1.0 - (1.0 - float(betas[0])) * beta_ratio, 0.0), 1.0 - 1e-7)
+            b2_eff = min(max(1.0 - (1.0 - float(betas[1])) * beta_ratio, 0.0), 1.0 - 1e-7)
+            betas_eff = (b1_eff, b2_eff)
+        else:
+            betas_eff = (float(betas[0]), float(betas[1]))
+
+        buckets: dict[tuple[str, float, float, float, bool, float], list[Tensor]] = {}
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             low = name.lower()
             exempt_wd = is_weight_decay_exempt(name, p)
-            ortho_ok = bool(use_orthograd) and is_orthograd_eligible_strict(name, p)
+            is_hidden_2d = is_orthograd_eligible_strict(name, p)
+            ortho_ok = bool(use_orthograd) and is_hidden_2d
             agc_eff = (
                 0.0
                 if any(
@@ -341,7 +434,7 @@ class ForeachCautiousOrthoAdamW(Optimizer):
             )
 
             if "router" in low or "balance_bias" in low:
-                role, p_lr, p_wd, p_ortho = "router", router_lr, 0.0, False
+                role, p_lr, p_wd, p_eps, p_ortho = "router", router_lr, 0.0, norm_eps, False
             elif any(
                 tok in low
                 for tok in (
@@ -358,31 +451,50 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                     "readout",
                 )
             ):
-                role, p_lr, p_wd, p_ortho = "readout", readout_lr, 0.0, False
+                role, p_lr, p_wd, p_eps, p_ortho = (
+                    "readout",
+                    readout_lr,
+                    readout_wd,
+                    emb_out_eps,
+                    False,
+                )
             elif "routed_w_" in low or "expert" in low:
                 role = "moe_expert"
                 p_lr = expert_lr
-                p_wd = 0.0 if exempt_wd else float(weight_decay)
+                p_wd = 0.0 if exempt_wd else hidden_wd
+                p_eps = norm_eps if exempt_wd else hidden_eps
                 p_ortho = ortho_ok
-            elif ortho_ok:
-                role, p_lr, p_wd, p_ortho = "hidden_ortho_2d", hidden_lr, float(weight_decay), True
+            elif is_hidden_2d:
+                role = "hidden_ortho_2d" if ortho_ok else "hidden_2d"
+                p_lr, p_wd, p_eps, p_ortho = (
+                    hidden_lr,
+                    hidden_wd,
+                    hidden_eps,
+                    ortho_ok,
+                )
             elif exempt_wd:
-                role, p_lr, p_wd, p_ortho = "no_decay", float(base_lr), 0.0, False
+                is_emb = ("embed" in low) or ("emb" in low)
+                role = "no_decay"
+                p_lr = other_lr if is_emb else norm_bias_lr
+                p_wd = 0.0
+                p_eps = emb_out_eps if is_emb else norm_eps
+                p_ortho = False
             else:
                 role = "other_decay"
-                p_lr, p_wd, p_ortho = float(base_lr), float(weight_decay), False
+                p_lr, p_wd, p_eps, p_ortho = other_lr, other_wd, emb_out_eps, False
 
-            key = (role, p_lr, p_wd, p_ortho, agc_eff)
+            key = (role, p_lr, p_wd, p_eps, p_ortho, agc_eff)
             buckets.setdefault(key, []).append(p)
 
         groups: list[dict[str, Any]] = []
-        for (role, p_lr, p_wd, p_ortho, agc_eff), p_list in buckets.items():
+        for (role, p_lr, p_wd, p_eps, p_ortho, agc_eff), p_list in buckets.items():
             groups.append(
                 dict(
                     params=p_list,
                     group_role=role,
                     lr=p_lr,
                     weight_decay=p_wd,
+                    eps=p_eps,
                     use_orthograd=p_ortho,
                     agc_clip_factor=agc_eff,
                 )
@@ -390,8 +502,8 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         return cls(
             groups,
             lr=base_lr,
-            betas=betas,
-            eps=eps,
+            betas=betas_eff,
+            eps=base_eps,
             weight_decay=weight_decay,
             warmup_steps=warmup_steps,
             use_orthograd=use_orthograd,

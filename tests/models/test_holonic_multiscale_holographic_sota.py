@@ -33,6 +33,7 @@ from mars_titan.models.mmarrs.holonic_multiscale_holographic_sota import (
     HolonicScaleConservationLoss,
     MultiScaleHolonicPhaseTower,
     attach_holonic_multiscale_to_f2,
+    preset_f2_holonic_apex,
 )
 from mars_titan.models.mmarrs.mars_titan_f5_apex_agentic import (
     F5_VARIANTS,
@@ -567,3 +568,226 @@ def test_wave7g_multitimescale_phase_persistence_panic_hysteresis_pc_and_dynamo(
         f"Unexpected Dynamo graph breaks ({explanation.graph_break_count}): "
         f"{explanation.break_reasons}"
     )
+
+
+def test_f2_holonic_apex_four_fixes_and_legacy_bit_exact() -> None:
+    """Verify all 4 audited F2_holonic_apex upgrades + 100% bit-exact legacy mode."""
+    torch.manual_seed(123)
+    h = torch.randn(48, 32)
+    mm = torch.ones(48, 5)
+
+    # 0. Legacy backward compatibility: default config has use_holonic_apex=False & bit-exact output
+    cfg_default = HolonicMultiScaleConfig(hidden_dim=32, n_galaxies=16)
+    cfg_explicit_off = HolonicMultiScaleConfig(hidden_dim=32, n_galaxies=16, use_holonic_apex=False)
+    assert cfg_default.use_holonic_apex is False
+    t_def = MultiScaleHolonicPhaseTower(cfg_default)
+    t_off = MultiScaleHolonicPhaseTower(cfg_explicit_off)
+    t_off.load_state_dict(t_def.state_dict())
+    assert t_def.apex_log_amp_gain is None
+    assert t_def.resonance_gate.lead_lag_phi_gal is None
+    with torch.no_grad():
+        o_def, _ = t_def(h, modality_mask=mm)
+        o_off, _ = t_off(h, modality_mask=mm)
+    assert float((o_def - o_off).abs().max()) == 0.0
+
+    # 1. Fix (i): Unitary inverse residual transport recovers exact lab frame (macro+gal+idio==z1)
+    cfg_apex_nopc = preset_f2_holonic_apex(
+        hidden_dim=32, n_galaxies=16, use_predictive_coding=False, use_phase_persistence=False
+    )
+    t_apex_nopc = MultiScaleHolonicPhaseTower(cfg_apex_nopc)
+    t_apex_nopc.cell_fuse_gate.data.fill_(-30.0)  # s0_w -> 0 so z1 == h_clean in lab frame
+    with torch.no_grad():
+        _, d_nopc = t_apex_nopc(h, modality_mask=mm, return_waves=True)
+    recon_lab = d_nopc["macro_wave"] + d_nopc["galaxy_wave"] + d_nopc["idio_lab_residual"]
+    lab_err = float((recon_lab - h).abs().max())
+    mismatch_err = float(
+        (d_nopc["macro_wave"] + d_nopc["galaxy_wave"] + d_nopc["idio_residual"] - h).abs().max()
+    )
+    assert lab_err < 1e-4, f"Lab-frame unitary transport failed: max_err={lab_err}"
+    assert mismatch_err > 1e-1, "Expected legacy mixed-frame sum to exhibit frame mismatch"
+
+    # 2. Fix (ii): Hard preserve_phase_norm=True guarantees |z_out|/|z_in| in [0.70, 1.42]
+    cfg_apex = preset_f2_holonic_apex(
+        hidden_dim=32, n_galaxies=16, gamma_init=0.95, preserve_phase_norm=True
+    )
+    t_apex = MultiScaleHolonicPhaseTower(cfg_apex)
+    h_skew = torch.randn(64, 32)
+    h_skew[:4] *= 50.0  # Inject extreme outlier magnitudes
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_apex, d_apex = t_apex(h_skew, modality_mask=torch.ones(64, 5), return_waves=True)
+    z_in = h_skew.reshape(64, 16, 2)
+    z_out = o_apex.reshape(64, 16, 2)
+    mag_in = torch.sqrt(z_in[..., 0].square() + z_in[..., 1].square() + 1e-6)
+    mag_out = torch.sqrt(z_out[..., 0].square() + z_out[..., 1].square() + 1e-6)
+    ratios = mag_out / mag_in
+    assert float(ratios.min()) >= 0.70, f"Norm ratio fell below 0.70: {float(ratios.min())}"
+    assert float(ratios.max()) <= 1.42, f"Norm ratio exceeded 1.42: {float(ratios.max())}"
+
+    # 3. Fix (iii): Quadrature phase lead-lag (Im(<z, Psi>)) modulates resonance gate actively
+    gate_q = CrossScaleResonanceGate(n_pairs=16, use_quadrature_lead_lag=True)
+    r_mid = torch.full((8, 16), 0.50)
+    ru_mid = torch.full((1, 16), 0.30)
+    zero_re = torch.zeros((8, 16))
+    pos_im = torch.full((8, 16), 0.90)
+    neg_im = torch.full((8, 16), -0.90)
+    g_lead = gate_q(
+        r_cell=r_mid,
+        r_galaxy=r_mid,
+        r_hemi=r_mid,
+        r_universe=ru_mid,
+        galaxy_align=zero_re,
+        hemi_align=zero_re,
+        galaxy_align_im=pos_im,
+        hemi_align_im=pos_im,
+    )
+    g_lag = gate_q(
+        r_cell=r_mid,
+        r_galaxy=r_mid,
+        r_hemi=r_mid,
+        r_universe=ru_mid,
+        galaxy_align=zero_re,
+        hemi_align=zero_re,
+        galaxy_align_im=neg_im,
+        hemi_align_im=neg_im,
+    )
+    assert (
+        float(g_lead["g_resonance"].detach().mean())
+        > float(g_lag["g_resonance"].detach().mean()) + 1e-4
+    )
+
+    # 4. Fix (iv): Active Scale-0 modality softmax weights (cell_amp_raw changes output!)
+    t_leg = MultiScaleHolonicPhaseTower(
+        HolonicMultiScaleConfig(hidden_dim=32, n_galaxies=16, use_holonic_apex=False)
+    )
+    t_apx = MultiScaleHolonicPhaseTower(preset_f2_holonic_apex(hidden_dim=32, n_galaxies=16))
+    with torch.no_grad():
+        o_leg_0, _ = t_leg(h, modality_mask=mm, update_persistence=False)
+        o_apx_0, _ = t_apx(h, modality_mask=mm, update_persistence=False)
+        t_leg.cell_amp_raw.data[0].add_(4.0)
+        t_apx.cell_amp_raw.data[0].add_(4.0)
+        o_leg_1, _ = t_leg(h, modality_mask=mm, update_persistence=False)
+        o_apx_1, _ = t_apx(h, modality_mask=mm, update_persistence=False)
+    assert float((o_leg_1 - o_leg_0).abs().max()) < 1e-5  # Legacy cancels cell_amp_raw
+    assert float((o_apx_1 - o_apx_0).abs().max()) > 1e-3  # Apex actively weights modalities
+
+    # Live step-0 finite gradients on 100% of F2_holonic_apex parameters
+    t_grad = MultiScaleHolonicPhaseTower(preset_f2_holonic_apex(hidden_dim=32, n_galaxies=16))
+    h_g = torch.randn(48, 32, requires_grad=True)
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_g, d_g = t_grad(h_g, modality_mask=mm)
+        (o_g.square().mean() + 0.1 * d_g["holonic_loss"]).backward()
+    for name, p in t_grad.named_parameters():
+        assert p.grad is not None, f"Missing grad on apex param {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad on apex param {name}"
+        assert float(p.grad.abs().max()) > 0.0, f"Zero grad on apex param {name}"
+
+
+def test_f2_holonic_apex_causality_gradcheck_edges_n6000_dynamo_and_f2_attach() -> None:
+    """Verify 4-step causality, FP64 gradcheck, N=0/1/NaN/1e20, N=6000, 0 Dynamo & F2 attach."""
+    g = torch.Generator().manual_seed(314)
+    cfg = preset_f2_holonic_apex(hidden_dim=32, n_galaxies=16)
+    tower = MultiScaleHolonicPhaseTower(cfg)
+    tower.eval()
+
+    # 1. Exact 0.00e+00 4-step prefix causality & online==replay parity
+    seq = [torch.randn((32, 32), generator=g) for _ in range(4)]
+    seq_mut = [*seq[:3], seq[3] * 25.0 + 7.0]
+    tower.reset_memory()
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        outs_a = [tower(x)[0].clone() for x in seq]
+    tower.reset_memory()
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        outs_b = [tower(x)[0].clone() for x in seq_mut]
+    for t in range(3):
+        assert float((outs_a[t] - outs_b[t]).abs().max()) == 0.0
+    tower.reset_memory()
+    with torch.no_grad():
+        outs_rep = [tower(x)[0].clone() for x in seq]
+    for t in range(4):
+        assert float((outs_a[t] - outs_rep[t]).abs().max()) == 0.0
+
+    # 2. Exact FP64 torch.autograd.gradcheck on F2_holonic_apex
+    torch.manual_seed(7)
+    cfg_gc = preset_f2_holonic_apex(
+        hidden_dim=8, n_galaxies=4, use_phase_persistence=False, gamma_init=0.25
+    )
+    t_gc = MultiScaleHolonicPhaseTower(cfg_gc).double()
+    h_gc = (torch.randn(6, 8, dtype=torch.float64) * 0.8 + 0.1).requires_grad_(True)
+    mm_gc = torch.ones(6, 5, dtype=torch.float64)
+    assert torch.autograd.gradcheck(
+        lambda x: t_gc(x, modality_mask=mm_gc)[0],
+        (h_gc,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+    # 3. Edge immunity: N=0, N=1, NaN/Inf/1e20 poison, 100% missingness, N=6000 zero-sync
+    t_edge = MultiScaleHolonicPhaseTower(preset_f2_holonic_apex(hidden_dim=32, n_galaxies=16))
+    for n_edge in (0, 1):
+        h_e = torch.randn(n_edge, 32, requires_grad=True)
+        t_edge.zero_grad(set_to_none=True)
+        with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+            o_e, d_e = t_edge(h_e)
+            (o_e.sum() + d_e["holonic_loss"]).backward()
+        assert o_e.shape == (n_edge, 32) and torch.isfinite(o_e).all()
+        assert h_e.grad is not None and torch.isfinite(h_e.grad).all()
+
+    h_adv = torch.randn(16, 32)
+    h_adv[0, 1] = float("nan")
+    h_adv[1, 2] = float("inf")
+    h_adv[2, 3] = float("-inf")
+    h_adv[3, 4] = 1.0e20
+    h_adv[4, 5] = -1.0e20
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_adv, d_adv = t_edge(h_adv, modality_mask=torch.zeros(16, 5))
+    assert torch.isfinite(o_adv).all()
+    assert torch.isfinite(d_adv["holonic_loss"]).all()
+    assert float(o_adv[:3].abs().max()) == 0.0
+
+    h_6k = torch.randn(6000, 32, dtype=torch.float32)
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_6k, d_6k = t_edge(h_6k, modality_mask=torch.ones(6000, 5))
+    assert o_6k.shape == (6000, 32) and o_6k.dtype == torch.float32
+    assert torch.isfinite(o_6k).all() and torch.isfinite(d_6k["holonic_loss"]).all()
+
+    # 4. Zero Dynamo graph breaks on F2_holonic_apex
+    t_dyn = MultiScaleHolonicPhaseTower(preset_f2_holonic_apex(hidden_dim=32, n_galaxies=16))
+    t_dyn.eval()
+    exp = torch._dynamo.explain(t_dyn)(torch.randn(32, 32), modality_mask=torch.ones(32, 5))
+    assert exp.graph_break_count == 0, f"Dynamo breaks: {exp.break_reasons}"
+
+    # 5. Reversible attach_holonic_multiscale_to_f2(..., use_holonic_apex=True)
+    f2 = build_family_model(
+        "nb_v2_fhrr_lgn_pi",
+        market="US",
+        family="holographic_brain",
+        hidden_dim=32,
+        max_cycles=2,
+        prices_dim=46,
+        fundamentals_dim=32,
+        macro_dim=24,
+        news_dim=32,
+        charts_dim=32,
+        physics_dim=24,
+        context_dim=12,
+        exposures_dim=9,
+        rmt_dim=5,
+    )
+    b1 = _make_batch(24, seed=811)
+    f2.eval()
+    with torch.no_grad():
+        base_alpha = f2(b1)["alpha"].clone()
+    handle = attach_holonic_multiscale_to_f2(
+        f2, n_galaxies=16, gamma_init=0.20, use_holonic_apex=True, preserve_phase_norm=True
+    )
+    assert f2.holonic_phase_tower.use_holonic_apex is True
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        out_a = f2(b1)
+    assert torch.isfinite(out_a["alpha"]).all()
+    assert float((out_a["alpha"].detach() - base_alpha).abs().max()) > 1e-6
+    handle.detach()
+    reset_episodic_buffers(f2)
+    with torch.no_grad():
+        restored = f2(b1)["alpha"].clone()
+    assert float((restored - base_alpha).abs().max()) == 0.0

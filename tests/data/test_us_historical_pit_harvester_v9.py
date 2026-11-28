@@ -33,13 +33,16 @@ from mars_titan.data.external_multimodal_harvester_sota import (
 from mars_titan.data.us_historical_pit_harvester_v9 import (
     US_SEC_EVENT_NAMES,
     US_SEC_FUND_CONCEPT_NAMES,
+    US_SEC_RATIO_NAMES,
     align_long_macro_pre2000_pit,
     align_sec_v9_to_panel,
     classify_sec_form_channel,
     classify_sec_issuer_entity,
     extract_reuters_ric_tickers,
     harvest_sec_master_idx_96_quarters,
+    lookup_causal_fx_rate,
     map_news_timestamp_pit_us,
+    parse_bis_ws_xru_csv_pre2024,
     parse_company_tickers_exchange_json,
     parse_company_tickers_mf_json,
     parse_fred_csv_pre2024,
@@ -95,7 +98,7 @@ def test_sec_companyfacts_strict_pit_filed_plus_1d_and_rejections() -> None:
                                 "filed": "2020-02-03",
                                 "form": "10-K",
                                 "accn": "0001-20-0001",
-                                "val": 1000.0,
+                                "val": 100_000_000.0,
                             },
                             # INVALID: filed < end (MUST be strictly dropped!)
                             {
@@ -182,13 +185,16 @@ def test_sec_companyfacts_strict_pit_filed_plus_1d_and_rejections() -> None:
     r0, r1 = recs
     assert r0.filed_epoch == _iso_to_epoch_day("2020-02-03")
     assert r0.available_epoch == _iso_to_epoch_day("2020-02-04")
-    assert r0.values[US_SEC_FUND_CONCEPT_NAMES.index("assets")] == pytest.approx(1000.0)
+    assert r0.values[US_SEC_FUND_CONCEPT_NAMES.index("assets")] == pytest.approx(100_000_000.0)
     assert r0.values[
         US_SEC_FUND_CONCEPT_NAMES.index("common_stock_shares_outstanding")
     ] == pytest.approx(50_000_000.0)
 
-    # Confirm 3-month quarterly revenue (310) beat 9-month YTD (900) inside 10-Q!
-    assert r1.values[US_SEC_FUND_CONCEPT_NAMES.index("revenues")] == pytest.approx(310.0)
+    # Confirm 3-month quarterly revenue (310 over 92 inclusive days) beat 9-month YTD (900)
+    # AND was annualized to 365-day equivalent (`310 * 365 / 92`)!
+    assert r1.values[US_SEC_FUND_CONCEPT_NAMES.index("revenues")] == pytest.approx(
+        310.0 * (365.0 / 92.0)
+    )
 
     # Strict fail mode raises SealedHoldoutViolationError on >= 2024 records
     with pytest.raises(SealedHoldoutViolationError):
@@ -207,7 +213,7 @@ def test_sec_companyfacts_strict_pit_filed_plus_1d_and_rejections() -> None:
     assert aligned["observed_mask"][idx_avail, 0] == 1
     assert aligned["filing_day_mask"][idx_avail, 0] == 1
     assert aligned["staleness_days"][idx_avail, 0] == pytest.approx(0.0)
-    assert aligned["fundamentals"][idx_avail, 0, 0] == pytest.approx(1000.0)
+    assert aligned["fundamentals"][idx_avail, 0, 0] == pytest.approx(100_000_000.0)
     assert aligned["audit"]["n_lookahead_violations"] == 0
     assert aligned["audit"]["n_nan_or_inf"] == 0
 
@@ -221,45 +227,45 @@ def test_sec_comparative_restatement_non_retroactivity_and_late_amendment_guard(
                 "Assets": {
                     "units": {
                         "USD": [
-                            # 1) Original 2019 10-K filed 2020-02-03 -> Assets = 100.0
+                            # 1) Original 2019 10-K filed 2020-02-03 -> Assets = 100M
                             {
                                 "end": "2019-12-31",
                                 "filed": "2020-02-03",
                                 "form": "10-K",
                                 "accn": "A-2019-ORIG",
-                                "val": 100.0,
+                                "val": 100_000_000.0,
                             },
-                            # 2) Same-period 2019 10-K/A filed 2020-05-04 -> restated Assets = 105.0
+                            # 2) Same-period 2019 10-K/A filed 2020-05-04 -> restated Assets = 105M
                             {
                                 "end": "2019-12-31",
                                 "filed": "2020-05-04",
                                 "form": "10-K/A",
                                 "accn": "A-2019-AMEND1",
-                                "val": 105.0,
+                                "val": 105_000_000.0,
                             },
                             # 3) 2020 10-K filed 2021-02-01 reports BOTH restated comparative 2019
-                            #    (108.0) AND current 2020 (150.0)
+                            #    (108M) AND current 2020 (150M)
                             {
                                 "end": "2019-12-31",
                                 "filed": "2021-02-01",
                                 "form": "10-K",
                                 "accn": "A-2020-ORIG",
-                                "val": 108.0,
+                                "val": 108_000_000.0,
                             },
                             {
                                 "end": "2020-12-31",
                                 "filed": "2021-02-01",
                                 "form": "10-K",
                                 "accn": "A-2020-ORIG",
-                                "val": 150.0,
+                                "val": 150_000_000.0,
                             },
-                            # 4) Late 2019 10-K/A filed 2021-04-05 (after 2020 10-K) with 109.0
+                            # 4) Late 2019 10-K/A filed 2021-04-05 (after 2020 10-K) with 109M
                             {
                                 "end": "2019-12-31",
                                 "filed": "2021-04-05",
                                 "form": "10-K/A",
                                 "accn": "A-2019-LATE",
-                                "val": 109.0,
+                                "val": 109_000_000.0,
                             },
                         ]
                     }
@@ -273,16 +279,16 @@ def test_sec_comparative_restatement_non_retroactivity_and_late_amendment_guard(
     aligned = align_sec_v9_to_panel({"TEST": recs}, ["TEST"], epochs)
     assets = aligned["fundamentals"][:, 0, 0]
 
-    # Before 2020-05-05 (when 10-K/A becomes available): MUST still see original 100.0!
-    assert assets[dates.index("2020-02-04")] == pytest.approx(100.0)
-    assert assets[dates.index("2020-05-04")] == pytest.approx(100.0)
-    # On/after 2020-05-05: causally sees restated 105.0 (NEVER 108.0 from 2021 filing!)
-    assert assets[dates.index("2020-05-05")] == pytest.approx(105.0)
-    assert assets[dates.index("2021-02-01")] == pytest.approx(105.0)
-    # On/after 2021-02-02: sees 2020 10-K Assets = 150.0
-    assert assets[dates.index("2021-02-02")] == pytest.approx(150.0)
-    # After late 2019 amendment on 2021-04-06: MUST KEEP 2020's 150.0 (no regression to 109.0!)
-    assert assets[dates.index("2021-04-06")] == pytest.approx(150.0)
+    # Before 2020-05-05 (when 10-K/A becomes available): MUST still see original 100M!
+    assert assets[dates.index("2020-02-04")] == pytest.approx(100_000_000.0)
+    assert assets[dates.index("2020-05-04")] == pytest.approx(100_000_000.0)
+    # On/after 2020-05-05: causally sees restated 105M (NEVER 108M from 2021 filing!)
+    assert assets[dates.index("2020-05-05")] == pytest.approx(105_000_000.0)
+    assert assets[dates.index("2021-02-01")] == pytest.approx(105_000_000.0)
+    # On/after 2021-02-02: sees 2020 10-K Assets = 150M
+    assert assets[dates.index("2021-02-02")] == pytest.approx(150_000_000.0)
+    # After late 2019 amendment on 2021-04-06: MUST KEEP 2020's 150M (no regression to 109M!)
+    assert assets[dates.index("2021-04-06")] == pytest.approx(150_000_000.0)
 
 
 def test_submissions_and_companyfacts_zip_streaming_and_multi_cik_stitching() -> None:
@@ -791,3 +797,602 @@ def test_shiller_date_parsing_and_35d_pit_lag_and_pre2000_warmup() -> None:
     assert macro_res["audit"]["n_lookahead_violations"] == 0
     assert macro_res["audit"]["n_nan_or_inf"] == 0
     assert np.all(macro_res["features_stationary"][:, i_cape] != 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave-10F Forensic P0-1 (Flow Annualization) & P0-5 (FX, CIK, Scale Guards)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_flow_annualization_3m_6m_9m_12m_and_invalid_duration_rejection() -> None:
+    """Verify P0-1: 3M 10-Q, 6M/9M YTD OCF, and 12M 10-K flows share uniform 365-day annualized
+    scale (zero 4x sawtooth!), balance-sheet stocks are NEVER scaled, and bad durations drop."""
+    raw = _make_sec_companyfacts_json(
+        {
+            "us-gaap": {
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {
+                                "end": "2023-06-30",
+                                "filed": "2023-07-27",
+                                "form": "10-K",
+                                "accn": "F-10K",
+                                "val": 400e9,
+                            },
+                            {
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-Q1",
+                                "val": 410e9,
+                            },
+                            {
+                                "end": "2023-12-30",
+                                "filed": "2023-12-30",
+                                "form": "10-Q",
+                                "accn": "F-Q2",
+                                "val": 420e9,
+                            },
+                        ]
+                    }
+                },
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            # 12M 10-K (365 inclusive days) -> multiplier 1.0
+                            {
+                                "start": "2022-07-01",
+                                "end": "2023-06-30",
+                                "filed": "2023-07-27",
+                                "form": "10-K",
+                                "accn": "F-10K",
+                                "val": 200e9,
+                            },
+                            # 3M Q1 10-Q (92 inclusive days) -> 55B * 365/92 ~= 218.2B (+9% beat!)
+                            {
+                                "start": "2023-07-01",
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-Q1",
+                                "val": 55e9,
+                            },
+                            # Invalid flow: missing start -> MUST be rejected!
+                            {
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-BAD-NOSTART",
+                                "val": 999e9,
+                            },
+                            # Invalid flow: < 55d stub (30d) -> MUST be rejected!
+                            {
+                                "start": "2023-09-01",
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-BAD-STUB",
+                                "val": 10e9,
+                            },
+                            # Invalid flow: > 400d multi-year (730d) -> MUST be rejected!
+                            {
+                                "start": "2021-07-01",
+                                "end": "2023-06-30",
+                                "filed": "2023-07-27",
+                                "form": "10-K",
+                                "accn": "F-BAD-MULTIYR",
+                                "val": 400e9,
+                            },
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2022-07-01",
+                                "end": "2023-06-30",
+                                "filed": "2023-07-27",
+                                "form": "10-K",
+                                "accn": "F-10K",
+                                "val": 72e9,
+                            },
+                            {
+                                "start": "2023-07-01",
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-Q1",
+                                "val": 22e9,
+                            },
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            # 12M 10-K
+                            {
+                                "start": "2022-07-01",
+                                "end": "2023-06-30",
+                                "filed": "2023-07-27",
+                                "form": "10-K",
+                                "accn": "F-10K",
+                                "val": 88e9,
+                            },
+                            # 3M Q1 10-Q (92d)
+                            {
+                                "start": "2023-07-01",
+                                "end": "2023-09-30",
+                                "filed": "2023-10-24",
+                                "form": "10-Q",
+                                "accn": "F-Q1",
+                                "val": 24e9,
+                            },
+                            # 6M YTD Q2 10-Q (183 inclusive days: 2023-07-01..2023-12-30)
+                            {
+                                "start": "2023-07-01",
+                                "end": "2023-12-30",
+                                "filed": "2023-12-30",
+                                "form": "10-Q",
+                                "accn": "F-Q2",
+                                "val": 47e9,
+                            },
+                        ]
+                    }
+                },
+            }
+        }
+    )
+    recs, cnts = parse_sec_companyfacts_v9(raw, cik="0000789019", processing_buffer_days=1)
+    assert cnts["n_invalid_duration_dropped"] == 3
+    # F-Q2 filed 2023-12-30 -> avail 2023-12-31 (< 2024-01-01) -> 3 valid records!
+    assert len(recs) == 3
+    i_a = US_SEC_FUND_CONCEPT_NAMES.index("assets")
+    i_rev = US_SEC_FUND_CONCEPT_NAMES.index("revenues")
+    i_ni = US_SEC_FUND_CONCEPT_NAMES.index("net_income_loss")
+    i_ocf = US_SEC_FUND_CONCEPT_NAMES.index("operating_cash_flow")
+
+    r_10k, r_q1, r_q2 = recs
+    # Balance-sheet stock Assets NEVER scaled
+    assert r_10k.values[i_a] == pytest.approx(400e9)
+    assert r_q1.values[i_a] == pytest.approx(410e9)
+    # 12M 10-K exact 1.0x
+    assert r_10k.values[i_rev] == pytest.approx(200e9)
+    assert r_10k.values[i_ni] == pytest.approx(72e9)
+    assert r_10k.values[i_ocf] == pytest.approx(88e9)
+    # 3M Q1 10-Q annualized cleanly (~4x -> smooth beat, ZERO 4x crash!)
+    assert r_q1.values[i_rev] == pytest.approx(55e9 * (365.0 / 92.0))
+    assert r_q1.values[i_ni] == pytest.approx(22e9 * (365.0 / 92.0))
+    assert r_q1.values[i_ocf] == pytest.approx(24e9 * (365.0 / 92.0))
+    assert r_q1.values[i_ni] > r_10k.values[i_ni]  # Q1 beat stays a beat!
+    # 6M YTD Q2 OCF annualized cleanly (~2x)
+    assert r_q2.values[i_ocf] == pytest.approx(47e9 * (365.0 / 183.0))
+    assert 0.8 < (r_q2.values[i_ocf] / r_q1.values[i_ocf]) < 1.2
+
+
+def test_p0_5_causal_fx_conversion_and_exotic_currency_ratio_isolation() -> None:
+    """Verify P0-5 Fault A: causal BIS/FRED FX converts JPY/EUR cleanly to USD without
+    lookahead, while exotic currencies without FX rates NEVER populate USD balance-sheet scale
+    and preserve ONLY currency-invariant ratios."""
+    bis_csv = "\n".join(
+        [
+            "FREQ,REF_AREA,CURRENCY,COLLECTION,TIME_PERIOD,OBS_VALUE",
+            # Non-XM legacy EUR row MUST be ignored!
+            "D,CY,EUR,A,2022-12-30,0.5000",
+            # Official Euro Area XM EUR row MUST be kept!
+            "D,XM,EUR,A,2022-12-30,0.9375",
+            "D,JP,JPY,A,2023-03-31,133.0",
+            # Later date (after fiscal end) MUST NOT leak into 2023-03-31 conversion!
+            "D,JP,JPY,A,2023-06-30,145.0",
+            # >= 2024 row MUST be sealed out!
+            "D,JP,JPY,A,2024-01-02,141.0",
+        ]
+    ).encode("utf-8")
+    fx_tbl, n_drop = parse_bis_ws_xru_csv_pre2024(bis_csv)
+    assert n_drop == 1
+    assert lookup_causal_fx_rate(
+        fx_tbl,
+        "EUR",
+        target_epoch=_iso_to_epoch_day("2022-12-31"),
+        max_causal_epoch=_iso_to_epoch_day("2023-03-01"),
+    ) == pytest.approx(0.9375)
+    # Causality check: end=2023-03-31, filed=2023-07-15 -> uses 2023-03-31 rate (133.0), NOT 145.0!
+    assert lookup_causal_fx_rate(
+        fx_tbl,
+        "JPY",
+        target_epoch=_iso_to_epoch_day("2023-03-31"),
+        max_causal_epoch=_iso_to_epoch_day("2023-07-15"),
+    ) == pytest.approx(133.0)
+    with pytest.raises(SealedHoldoutViolationError):
+        parse_bis_ws_xru_csv_pre2024(bis_csv, strict_fail_on_2024=True)
+
+    # 1) Japanese ADR (MUFG-like 380T JPY -> ~$2.857T USD using causal 133.0 JPY/USD!)
+    raw_jpy = _make_sec_companyfacts_json(
+        {
+            "ifrs-full": {
+                "Assets": {
+                    "units": {
+                        "JPY": [
+                            {
+                                "end": "2023-03-31",
+                                "filed": "2023-07-15",
+                                "form": "20-F",
+                                "accn": "JP-20F",
+                                "val": 380e12,
+                            }
+                        ]
+                    }
+                },
+                "ProfitLossAttributableToOwnersOfParent": {
+                    "units": {
+                        "JPY": [
+                            {
+                                "start": "2022-04-01",
+                                "end": "2023-03-31",
+                                "filed": "2023-07-15",
+                                "form": "20-F",
+                                "accn": "JP-20F",
+                                "val": 1.1e12,
+                            }
+                        ]
+                    }
+                },
+            }
+        }
+    )
+    recs_jp, cnts_jp = parse_sec_companyfacts_v9(raw_jpy, cik="0000067088", fx_rates=fx_tbl)
+    assert cnts_jp["n_fx_converted_facts"] == 2
+    assert len(recs_jp) == 1
+    assert recs_jp[0].usd_scale_valid is True
+    assert recs_jp[0].values[0] == pytest.approx(380e12 / 133.0)
+    assert recs_jp[0].values[7] == pytest.approx(1.1e12 / 133.0)
+
+    # 2) Exotic currency ("XYZ") lacking any causal FX rate -> USD fields MUST stay None/unobserved,
+    # while ALL 5 currency-invariant ratios are preserved accurately!
+    raw_exotic = _make_sec_companyfacts_json(
+        {
+            "ifrs-full": {
+                "Assets": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 500e12,
+                            }
+                        ]
+                    }
+                },
+                "Liabilities": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 300e12,
+                            }
+                        ]
+                    }
+                },
+                "Equity": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 200e12,
+                            }
+                        ]
+                    }
+                },
+                "Revenue": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "start": "2022-01-01",
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 100e12,
+                            }
+                        ]
+                    }
+                },
+                "ProfitLoss": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "start": "2022-01-01",
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 20e12,
+                            }
+                        ]
+                    }
+                },
+                "CashFlowsFromUsedInOperatingActivities": {
+                    "units": {
+                        "XYZ": [
+                            {
+                                "start": "2022-01-01",
+                                "end": "2022-12-31",
+                                "filed": "2023-04-10",
+                                "form": "20-F",
+                                "accn": "EX-20F",
+                                "val": 25e12,
+                            }
+                        ]
+                    }
+                },
+            }
+        }
+    )
+    recs_ex, cnts_ex = parse_sec_companyfacts_v9(raw_exotic, cik="0009999999", fx_rates=fx_tbl)
+    assert cnts_ex["n_unconverted_fx_facts"] == 6
+    assert len(recs_ex) == 1
+    rec = recs_ex[0]
+    assert rec.usd_scale_valid is False
+    assert rec.reporting_currency == "XYZ"
+    assert all(v is None for v in rec.values[:9])  # ZERO unconverted USD balance-sheet leakage!
+    r_idx = {k: i for i, k in enumerate(US_SEC_RATIO_NAMES)}
+    assert rec.currency_invariant_ratios[r_idx["roa"]] == pytest.approx(20.0 / 500.0)
+    assert rec.currency_invariant_ratios[r_idx["roe"]] == pytest.approx(20.0 / 200.0)
+    assert rec.currency_invariant_ratios[r_idx["net_margin"]] == pytest.approx(20.0 / 100.0)
+    assert rec.currency_invariant_ratios[r_idx["leverage"]] == pytest.approx(300.0 / 500.0)
+    assert rec.currency_invariant_ratios[r_idx["ocf_to_assets"]] == pytest.approx(25.0 / 500.0)
+
+    dates, epochs = _make_weekdays("2023-04-05", "2023-04-20")
+    aligned = align_sec_v9_to_panel({"EXOT": recs_ex}, ["EXOT"], epochs)
+    t_avail = dates.index("2023-04-11")
+    assert aligned["observed_mask"][t_avail, 0] == 0  # USD-scale unobserved!
+    assert aligned["concept_mask"][t_avail, 0] == 0
+    assert aligned["currency_usd_mask"][t_avail, 0] == 0
+    assert aligned["ratio_mask"][t_avail, 0] == 0b11111
+    assert aligned["currency_invariant_ratios"][t_avail, 0, r_idx["roa"]] == pytest.approx(0.04)
+    assert aligned["audit"]["n_nan_or_inf"] == 0
+
+
+def test_p0_5_etn_cef_commodity_trust_and_preferred_cik_collision_blocking() -> None:
+    """Verify P0-5 Fault B: ETNs, CEFs, SIC-6221 commodity trusts, and preferreds/baby bonds
+    NEVER inherit parent-bank or trust balance sheets, while primary equities & dual-class
+    common shares stay intact."""
+    ex_json = json.dumps(
+        {
+            "fields": ["cik", "name", "ticker", "exchange"],
+            "data": [
+                [19617, "JPMORGAN CHASE & CO", "JPM", "NYSE"],
+                [1390777, "Bank of New York Mellon Corp", "BNY", "NYSE"],  # post-2024 rename!
+                [927971, "BANK OF MONTREAL /CAN/", "BMO", "NYSE"],
+                [927971, "BANK OF MONTREAL /CAN/", "FNGU", "NYSE"],
+                [312070, "BARCLAYS BANK PLC", "VXX", "CBOE"],
+                [1415311, "ProShares Trust II", "UVXY", "CBOE"],
+                [1415311, "ProShares Trust II", "BOIL", "NYSE"],
+                [1464790, "BRC Group Holdings, Inc.", "RILY", "Nasdaq"],
+                [1464790, "BRC Group Holdings, Inc.", "RILYG", "Nasdaq"],
+                [1166691, "COMCAST CORP", "CMCSA", "Nasdaq"],
+                [1166691, "COMCAST CORP", "CCZ", "NYSE"],
+                [1754301, "Fox Corp", "FOX", "Nasdaq"],
+                [1754301, "Fox Corp", "FOXA", "Nasdaq"],
+                [9900001, "Synthetic Bank Corp", "SYNBK", "NYSE"],
+                [9900001, "Synthetic Bank Corp", "SYNETN", "NYSE"],
+            ],
+        }
+    ).encode("utf-8")
+    ex_map = parse_company_tickers_exchange_json(ex_json)
+    txt_map = parse_sec_ticker_txt(b"amj\t19617\nbk\t1390777\n")
+
+    sub_buf = io.BytesIO()
+    with zipfile.ZipFile(sub_buf, "w") as zf:
+        profiles = [
+            (
+                "0000019617",
+                "JPMORGAN CHASE & CO",
+                "operating",
+                "6021",
+                ["JPM", "AMJ"],
+                ["NYSE"] * 2,
+            ),
+            ("0001390777", "Bank of New York Mellon Corp", "operating", "6022", ["BNY"], ["NYSE"]),
+            (
+                "0000927971",
+                "BANK OF MONTREAL /CAN/",
+                "operating",
+                "6029",
+                ["BMO", "FNGU"],
+                ["NYSE"] * 2,
+            ),
+            ("0000312070", "BARCLAYS BANK PLC", "other", "6029", ["VXX"], ["CBOE"]),
+            (
+                "0001415311",
+                "ProShares Trust II",
+                "operating",
+                "6221",
+                ["UVXY", "BOIL"],
+                ["CBOE", "NYSE"],
+            ),
+            (
+                "0001464790",
+                "BRC Group Holdings, Inc.",
+                "operating",
+                "6282",
+                ["RILY", "RILYG"],
+                ["Nasdaq"] * 2,
+            ),
+            (
+                "0001166691",
+                "COMCAST CORP",
+                "operating",
+                "4841",
+                ["CMCSA", "CCZ"],
+                ["Nasdaq", "NYSE"],
+            ),
+            ("0001754301", "Fox Corp", "operating", "4833", ["FOXA", "FOX"], ["Nasdaq"] * 2),
+            (
+                "0009900001",
+                "Synthetic Bank Corp",
+                "operating",
+                "6021",
+                ["SYNBK", "SYNETN"],
+                ["NYSE"] * 2,
+            ),
+        ]
+        for cik10, nm, et, sic, tks, exs in profiles:
+            zf.writestr(
+                f"CIK{cik10}.json",
+                json.dumps(
+                    {
+                        "cik": str(int(cik10)),
+                        "name": nm,
+                        "entityType": et,
+                        "sic": sic,
+                        "tickers": tks,
+                        "exchanges": exs,
+                        "filings": {
+                            "recent": {
+                                "form": ["10-K", "10-Q"],
+                                "filingDate": ["2023-02-20", "2023-11-01"],
+                            }
+                        },
+                    }
+                ),
+            )
+    sub_buf.seek(0)
+    univ = [
+        "JPM",
+        "AMJ",
+        "BK",
+        "BNY",
+        "BMO",
+        "FNGU",
+        "VXX",
+        "UVXY",
+        "BOIL",
+        "RILY",
+        "RILYG",
+        "CMCSA",
+        "CCZ",
+        "FOX",
+        "FOXA",
+        "SYNBK",
+        "SYNETN",
+    ]
+    tk_to_ciks, meta = stream_parse_submissions_zip(
+        sub_buf, univ, exchange_map=ex_map, ticker_txt_map=txt_map
+    )
+
+    # Primary common stocks & legitimate dual-class common pairs MUST keep their CIKs
+    assert tk_to_ciks["JPM"] == ["0000019617"]
+    assert tk_to_ciks["BK"] == ["0001390777"]
+    assert tk_to_ciks["BMO"] == ["0000927971"]
+    assert tk_to_ciks["RILY"] == ["0001464790"]
+    assert tk_to_ciks["CMCSA"] == ["0001166691"]
+    assert tk_to_ciks["FOX"] == ["0001754301"]
+    assert tk_to_ciks["FOXA"] == ["0001754301"]
+    assert tk_to_ciks["SYNBK"] == ["0009900001"]
+
+    # ETNs, CEFs, commodity ETFs, preferreds & baby bonds MUST be blocked (ciks == [])!
+    assert meta["AMJ"]["entity_class"] == "non_operating_etn" and tk_to_ciks["AMJ"] == []
+    assert meta["BNY"]["entity_class"] == "cef" and tk_to_ciks["BNY"] == []
+    assert meta["FNGU"]["entity_class"] == "non_operating_etn" and tk_to_ciks["FNGU"] == []
+    assert meta["VXX"]["entity_class"] == "non_operating_etn" and tk_to_ciks["VXX"] == []
+    assert meta["UVXY"]["entity_class"] == "etf_etn_fund" and tk_to_ciks["UVXY"] == []
+    assert meta["BOIL"]["entity_class"] == "etf_etn_fund" and tk_to_ciks["BOIL"] == []
+    assert meta["RILYG"]["entity_class"] == "preferred_or_baby_bond" and tk_to_ciks["RILYG"] == []
+    assert meta["CCZ"]["entity_class"] == "preferred_or_baby_bond" and tk_to_ciks["CCZ"] == []
+    assert meta["SYNETN"]["entity_class"] == "non_operating_etn" and tk_to_ciks["SYNETN"] == []
+
+
+def test_p0_5_xbrl_scale_outlier_and_causal_1000x_jump_quarantine() -> None:
+    """Verify P0-5 Fault C: USD filings with Assets < $100K or > $4.5T (PNFP $4.831T / >$6T)
+    are rejected at parse time, AND causal 1000x single-filing unit glitches on established
+    issuers are quarantined without overwriting valid state."""
+    raw = _make_sec_companyfacts_json(
+        {
+            "us-gaap": {
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            # Corrupt micro-scale ($10, $1000) -> REJECTED!
+                            {
+                                "end": "2019-12-31",
+                                "filed": "2020-02-01",
+                                "form": "10-K",
+                                "accn": "BAD-MICRO-10",
+                                "val": 10.0,
+                            },
+                            {
+                                "end": "2020-03-31",
+                                "filed": "2020-05-01",
+                                "form": "10-Q",
+                                "accn": "BAD-MICRO-1K",
+                                "val": 1_000.0,
+                            },
+                            # Corrupt PNFP-style 1000x tag bug ($4.831T) & >$6T -> REJECTED!
+                            {
+                                "end": "2020-06-30",
+                                "filed": "2020-08-01",
+                                "form": "10-Q",
+                                "accn": "BAD-PNFP-4831T",
+                                "val": 4_831_332_779_000.0,
+                            },
+                            {
+                                "end": "2020-09-30",
+                                "filed": "2020-11-01",
+                                "form": "10-Q",
+                                "accn": "BAD-OVER-6T",
+                                "val": 7_000_000_000_000.0,
+                            },
+                            # Valid established $2.0B balance sheet -> ADMITTED!
+                            {
+                                "end": "2020-12-31",
+                                "filed": "2021-02-15",
+                                "form": "10-K",
+                                "accn": "OK-2020",
+                                "val": 2_000_000_000.0,
+                            },
+                            # 1000x missing-thousands bug ($2.0M) -> QUARANTINED causally!
+                            {
+                                "end": "2021-03-31",
+                                "filed": "2021-05-10",
+                                "form": "10-Q",
+                                "accn": "GLITCH-1000X",
+                                "val": 2_000_000.0,
+                            },
+                            # Clean next quarter ($2.1B) -> ADMITTED!
+                            {
+                                "end": "2021-06-30",
+                                "filed": "2021-08-10",
+                                "form": "10-Q",
+                                "accn": "OK-2021Q2",
+                                "val": 2_100_000_000.0,
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    )
+    recs, cnts = parse_sec_companyfacts_v9(raw, cik="0001115055")
+    assert cnts["n_scale_outlier_filings_dropped"] == 4
+    assert len(recs) == 3  # OK-2020, GLITCH-1000X (caught causally in align), OK-2021Q2
+
+    dates, epochs = _make_weekdays("2021-02-01", "2021-08-20")
+    aligned = align_sec_v9_to_panel({"PNFP": recs}, ["PNFP"], epochs)
+    assets = aligned["fundamentals"][:, 0, 0]
+    assert aligned["audit"]["n_causal_scale_jump_quarantined"] == 1
+    assert assets[dates.index("2021-02-16")] == pytest.approx(2_000_000_000.0)
+    # On 2021-05-11 (after 1000x down-glitch), MUST still hold $2.0B (never $2.0M)!
+    assert assets[dates.index("2021-05-11")] == pytest.approx(2_000_000_000.0)
+    # On 2021-08-11, updates cleanly to $2.1B!
+    assert assets[dates.index("2021-08-11")] == pytest.approx(2_100_000_000.0)

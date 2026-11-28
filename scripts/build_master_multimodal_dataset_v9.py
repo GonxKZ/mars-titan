@@ -69,9 +69,11 @@ from mars_titan.data.master_multimodal_fusion_v9_sota import (  # noqa: E402
     NEWS_V9_NAMES,
     PRE_2024_DATE_LIMIT,
     PRE_2024_EPOCH_DAY_LIMIT,
+    CausalCandlestickChartStateV9,
     build_cn_daily_v9_candidates,
     build_fundamentals_v9_features,
     build_macro_v9_regime_features,
+    build_multiscale_candlestick_charts_v9,
     build_news_v9_features,
     build_us_daily_v9_candidates,
     compute_master_v9_dataset_sha256,
@@ -81,10 +83,8 @@ from mars_titan.data.master_multimodal_fusion_v9_sota import (  # noqa: E402
     run_master_v9_global_dedup_and_prefit_gate,
 )
 from mars_titan.data.multimodal_gap_filler_v8_sota import (  # noqa: E402
-    CausalCandlestickChartState,
     ExtendedPublicDataHarvester,
     SealedHoldoutViolationError,
-    build_multiscale_candlestick_charts_v8,
     build_v8_extended_source_catalog,
     render_candlestick_raster_patch,
     validate_market_fm8,
@@ -1353,7 +1353,7 @@ def _run_v9_causality_and_online_probes(
             cn_long_macro_npz=cch.get("cn_long_macro"),
             cn_cgb_shibor_npz=cch.get("cn_cgb_raw") or cch.get("cn_daily"),
         )
-        ch, _ = build_multiscale_candlestick_charts_v8(oo, hh, ll, cc, vv, asset_chunk_size=32)
+        ch, _ = build_multiscale_candlestick_charts_v9(oo, hh, ll, cc, vv, asset_chunk_size=32)
         if market == "US":
             merged_f = merge_us_pit_fundamentals_v9(
                 active=act,
@@ -1530,7 +1530,7 @@ def _run_v9_causality_and_online_probes(
     o_d9a = _max_diff(d9a_b[: t_cut + 1], d9a_p)
 
     # 3. O(1)-memory streaming candlestick state parity
-    st_chart = CausalCandlestickChartState(n_assets=n_win, max_history=128, asset_chunk_size=32)
+    st_chart = CausalCandlestickChartStateV9(n_assets=n_win, max_history=128, asset_chunk_size=32)
     n_stream = min(t_win, 100)
     stream_rows = np.stack(
         [st_chart.step(o_w[t], h_w[t], l_w[t], c_w[t], v_w[t]) for t in range(n_stream)], axis=0
@@ -1781,7 +1781,7 @@ def build_market_v9(
     charts_mm = np.lib.format.open_memmap(
         charts_path, mode="w+", dtype=np.float32, shape=(t_len, n_a, CHART_V9_DIM)
     )
-    _, chart_obs_m = build_multiscale_candlestick_charts_v8(
+    _, chart_obs_m = build_multiscale_candlestick_charts_v9(
         panel["open"],
         panel["high"],
         panel["low"],
@@ -1805,6 +1805,7 @@ def build_market_v9(
             xbrl_npz=v9_caches.get("us_xbrl"),
             prexbrl_npz=v9_caches.get("us_prexbrl"),
             existing_fund_summary=panel["existing_fund_summary"],
+            operating_issuer_col_mask=op_issuer_mask,
         )
     else:
         merged_pit = merge_cn_pit_fundamentals_v9(
@@ -2127,7 +2128,15 @@ def build_market_v9(
         "macro_regime_n_features": MACRO_V9_REGIME_DIM,
         "macro_regime_feature_names": list(MACRO_V9_REGIME_NAMES),
         "macro_regime_feature_groups": {
-            **{k: list(v) for k, v in EXTERNAL_REGIME_GROUPS.items()},
+            **{
+                k: [
+                    nm.replace("ext_", "macro_v9_", 1)
+                    if nm.startswith("ext_")
+                    else f"macro_v9_{nm}"
+                    for nm in v
+                ]
+                for k, v in EXTERNAL_REGIME_GROUPS.items()
+            },
             **{k: list(v) for k, v in MACRO_V9_NEW_REGIME_GROUPS.items()},
         },
         "daily_v9_regime_n_features": r9_dim,

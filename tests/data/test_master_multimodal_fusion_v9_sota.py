@@ -703,3 +703,86 @@ def test_w9f_loader_and_autosizer_fail_closed_regressions(tmp_path: Path) -> Non
     d3_man.write_text(json.dumps(d3_payload), encoding="utf-8")
     with pytest.raises(RuntimeError, match="prefit gates"):
         hpo.load_full_history_splits_from_d3_manifest(d3_man, market="US")
+
+
+def test_charts_v9_zero_mean_streaming_and_ext40_v9_macro_dedup(tmp_path: Path) -> None:
+    """Verify P1-3 chart zero-mean/no-clip-wall + streaming parity & P1-2 EXT40+v9 28-col dedup."""
+    import torch
+
+    from mars_titan.data.master_multimodal_fusion_v9_sota import (
+        CausalCandlestickChartStateV9,
+        build_multiscale_candlestick_charts_v9,
+    )
+
+    rng = np.random.default_rng(77)
+    t_len, n_a = 80, 24
+    close = np.cumprod(1.0 + rng.normal(0.0, 0.025, size=(t_len, n_a)), axis=0).astype(np.float32)
+    open_p = (close * (1.0 + rng.normal(0.0, 0.01, size=(t_len, n_a)))).astype(np.float32)
+    high = (
+        np.maximum(open_p, close) * (1.0 + np.abs(rng.normal(0.0, 0.02, size=(t_len, n_a))))
+    ).astype(np.float32)
+    low = (
+        np.minimum(open_p, close)
+        * np.maximum(0.5, 1.0 - np.abs(rng.normal(0.0, 0.02, size=(t_len, n_a))))
+    ).astype(np.float32)
+    vol = np.exp(rng.normal(12.0, 1.5, size=(t_len, n_a))).astype(np.float32)
+    # Inject extreme outlier bar to test clip-wall & zero-mean behavior
+    high[40, 0] = close[40, 0] * 12.0
+    vol[40, 0] = 1e11
+
+    ch_batch, _ = build_multiscale_candlestick_charts_v9(
+        open_p, high, low, close, vol, asset_chunk_size=12
+    )
+    assert np.isfinite(ch_batch).all()
+    assert float(np.max(np.abs(ch_batch))) <= 6.0 + 1e-6
+    assert int(np.sum(np.abs(ch_batch) >= 7.99)) == 0
+    for j in range(ch_batch.shape[-1]):
+        cs_means = np.abs(ch_batch[25:, :, j].mean(axis=1))
+        assert float(np.max(cs_means)) < 1e-3
+
+    st = CausalCandlestickChartStateV9(n_assets=n_a, max_history=128, asset_chunk_size=12)
+    ch_stream = np.stack(
+        [st.step(open_p[t], high[t], low[t], close[t], vol[t]) for t in range(t_len)], axis=0
+    )
+    assert float(np.max(np.abs(ch_batch - ch_stream))) == 0.0
+
+    # P1-2: EXT40 (28 reg + 12 ass) + Master v9 replaces ext_reg[0..27] in-place (0 duplicate cols!)
+    builder_v9 = _load_script_module(
+        "scripts/build_master_multimodal_dataset_v9.py", "build_v9_p12_mod"
+    )
+    v9_out = tmp_path / "v9_p12"
+    assert builder_v9.main(["--synthetic", "--markets", "US", "--output-dir", str(v9_out)]) == 0
+    v9_bundle = load_master_multimodal_v8_bundle(v9_out, market="US")
+    r9_d = int(v9_bundle["daily_v9_regime"].shape[-1])
+    a9_d = int(v9_bundle["daily_v9_asset"].shape[-1])
+
+    trainer = _load_script_module("scripts/train_and_certify_5families_fp32.py", "tr_p12_mod")
+    n_t = len(v9_bundle["tickers"])
+    ep0 = int(v9_bundle["session_epochs"][10])
+    base_phys = torch.full((n_t, 49 + 28 + 12), -9.0, dtype=torch.float32)
+    dummy_splits = {
+        "market": "US",
+        "tickers": list(v9_bundle["tickers"]),
+        "dims": {"physics_dim": 49 + 28 + 12},
+        "external_multimodal_dims": (28, 12),
+        "train": [
+            {
+                "day_int": torch.tensor(ep0, dtype=torch.int64),
+                "asset_ids": torch.arange(n_t, dtype=torch.int64),
+                "physics_v4": base_phys.clone(),
+            }
+        ],
+        "val": [],
+        "cal": [],
+        "eval": [],
+    }
+    attached = trainer.attach_master_v8_to_splits(dummy_splits, v9_out, market="US")
+    expected_dim = 49 + 28 + 12 + (16 + 12 + 8 + 16) + r9_d + a9_d
+    assert attached["dims"]["physics_dim"] == expected_dim
+    got_phys = attached["train"][0]["physics_v4"]
+    assert int(got_phys.shape[-1]) == expected_dim
+    # ext_regime[0..27] slots [49:77] were replaced in-place by warmed macro_v9[0..27]
+    expected_m28 = torch.from_numpy(np.asarray(v9_bundle["macro_v8_regime"][10, :28]))
+    assert torch.allclose(got_phys[0, 49:77], expected_m28, atol=1e-6)
+    # ext_asset[0..11] slots [77:89] remain untouched (-9.0)
+    assert torch.allclose(got_phys[0, 77:89], torch.full((12,), -9.0))

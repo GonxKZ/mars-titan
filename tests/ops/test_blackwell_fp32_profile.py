@@ -12,6 +12,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from mars_titan.models.mmarrs.blackwell_kernels import audit_zero_host_syncs
 from mars_titan.ops.blackwell_fp32_profile import (
+    DEFAULT_CUDA_ALLOCATOR_CONF,
     FULL_HISTORY_MARKETS,
     HARDWARE_SPECS,
     PRODUCTION_MODEL_CATALOG,
@@ -110,21 +111,32 @@ def test_sm120_vs_sm121_vs_cpu_profiles_and_safety_guards() -> None:
     assert p120.non_blocking_h2d is True
     assert p120.gc_freeze_after_step0 is True
     assert p120.mps_enabled is True
-    assert "expandable_segments:True" in p120.allocator_conf
+    assert p120.allocator_conf == DEFAULT_CUDA_ALLOCATOR_CONF
+    assert p120.allocator_conf == "expandable_segments:True,garbage_collection_threshold:0.6"
     assert p120.cuda_arch_list == "12.0"
+
+    assert HARDWARE_SPECS["sm_121"].usable_vram_gb == pytest.approx(54.0)
+    assert HARDWARE_SPECS["sm_121"].max_mps_workers == 1
 
     p121 = build_blackwell_profile("sm_121")
     assert p121.precision == "fp32_strict"
-    assert p121.allocator_conf == "max_split_size_mb:64"
-    assert "expandable_segments" not in p121.allocator_conf
+    assert p121.allow_tf32 is False
+    assert p121.autocast_enabled is False
+    assert p121.allocator_conf == DEFAULT_CUDA_ALLOCATOR_CONF
+    assert p121.allocator_conf == "expandable_segments:True,garbage_collection_threshold:0.6"
     assert p121.cuda_module_loading == "LAZY"
     assert p121.omp_num_threads == 2
     assert p121.mkl_num_threads == 2
+    assert p121.mps_enabled is False
+    assert p121.vram_fraction_per_worker == pytest.approx(0.45)
     assert p121.use_pinned_prefetch is False
     assert p121.non_blocking_h2d is False
     assert p121.gc_freeze_after_step0 is True
     assert p121.session_store_mode == "slab64"
     assert p121.cuda_arch_list == "12.1"
+
+    p121_cn = build_blackwell_profile("sm_121", vram_fraction_per_worker=0.55)
+    assert p121_cn.vram_fraction_per_worker == pytest.approx(0.55)
 
     p_cpu = build_blackwell_profile("cpu")
     assert p_cpu.precision == "fp32_strict"
@@ -132,6 +144,7 @@ def test_sm120_vs_sm121_vs_cpu_profiles_and_safety_guards() -> None:
     assert p_cpu.use_fused_adamw is False
     assert p_cpu.gc_freeze_after_step0 is False
     assert BlackwellProfile().gc_freeze_after_step0 is True
+    assert BlackwellProfile().allocator_conf == DEFAULT_CUDA_ALLOCATOR_CONF
     assert p_cpu.to_runtime_config().precision_mode == "fp32_strict"
 
     # F3 catalog calibration & canonical family label (`mmarrs_titan`, 1,676,719 params @ D=128)
@@ -144,12 +157,26 @@ def test_sm120_vs_sm121_vs_cpu_profiles_and_safety_guards() -> None:
     assert f3_budget_128["family"] == "mmarrs_titan"
     assert f3_budget_128["n_params"] == 1_676_719
 
-    # Guard 1: sm_121 MUST reject expandable_segments:True
-    with pytest.raises(ValueError, match="expandable_segments"):
-        BlackwellProfile(
-            target="sm_121",
-            allocator_conf="expandable_segments:True,max_split_size_mb:64",
-        )
+    # Guard 1: sm_121 allows Wave-9G expandable_segments:True; invalid/empty allocator_conf fails
+    p121_custom = BlackwellProfile(
+        target="sm_121",
+        allocator_conf="expandable_segments:True,garbage_collection_threshold:0.6",
+    )
+    assert p121_custom.allocator_conf == DEFAULT_CUDA_ALLOCATOR_CONF
+    for bad_target in ("sm_120", "sm_121"):
+        for bad_alloc in (
+            "",
+            "   ",
+            "expandable_segments_only",
+            "expandable_segments:",
+            ":True",
+            "expandable_segments:True,",
+            "bad key:True",
+        ):
+            with pytest.raises(ValueError, match="allocator_conf"):
+                BlackwellProfile(target=bad_target, allocator_conf=bad_alloc)
+    # CPU profile permits empty allocator_conf
+    assert BlackwellProfile(target="cpu", allocator_conf="").allocator_conf == ""
 
     # Guard 2: PyTorch 2.14 reduce-overhead + dynamic=True SIGSEGV blocked
     with pytest.raises(ValueError, match="reduce-overhead"):
@@ -180,6 +207,7 @@ def test_apply_strict_fp32_profile_and_context_restoration(
         "CUDA_MODULE_LOADING",
         "OMP_NUM_THREADS",
         "MKL_NUM_THREADS",
+        "MMARRS_VRAM_FRACTION",
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -196,10 +224,11 @@ def test_apply_strict_fp32_profile_and_context_restoration(
             assert torch.backends.cuda.matmul.allow_tf32 is False
         if hasattr(torch.backends, "cudnn"):
             assert torch.backends.cudnn.allow_tf32 is False
-        assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:64"
+        assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == DEFAULT_CUDA_ALLOCATOR_CONF
         assert os.environ["CUDA_MODULE_LOADING"] == "LAZY"
         assert os.environ["OMP_NUM_THREADS"] == "2"
         assert os.environ["MKL_NUM_THREADS"] == "2"
+        assert os.environ["MMARRS_VRAM_FRACTION"] == "0.450"
 
         # Scoped tf32 context must temporarily flip flags and restore fp32_strict on exit
         with blackwell_precision_context("tf32", device="cpu"):
@@ -402,12 +431,18 @@ def test_full_campaign_strict_fp32_budget_all_6_models_us_and_cn() -> None:
         > pcomp["bf16"]["total_estimated_ccu"]
     )
 
-    # Local DGX GB10 report has 0.0 CCU cost & fits N=6,000 strict FP32 cleanly
+    # Local DGX GB10 report has 0.0 CCU cost, usable_vram_gb=54.0, strictly W=1, fits N=6,000
     report_121 = build_full_campaign_budget_report(
         target="sm_121", precision="fp32_strict", hidden_dim_us=256, hidden_dim_cn=256
     )
     assert report_121["total_estimated_ccu"] == 0.0
     assert report_121["all_models_fit_n6000_zero_oom"] is True
+    assert report_121["hardware_spec"]["usable_vram_gb"] == pytest.approx(54.0)
+    assert report_121["hardware_spec"]["max_mps_workers"] == 1
+    for mkt in ("US", "CN"):
+        for entry in report_121["markets"][mkt]["models"].values():
+            assert entry["max_mps_workers"] == 1
+            assert entry["recommended_mps_workers"] == 1
 
     # Single-model budget sanity + launcher rendering
     m7_us = budget_full_universe_fp32("M7_mars_titan_v4_crown", market="US", target="sm_120")
@@ -417,12 +452,14 @@ def test_full_campaign_strict_fp32_budget_all_6_models_us_and_cn() -> None:
     plan_120 = render_launcher_env_and_plan("sm_120", precision="fp32_strict", workers=6)
     assert plan_120["mps_start_cmd"] is not None
     assert "nvidia-cuda-mps-control" in plan_120["mps_start_cmd"]
-    assert "expandable_segments:True" in plan_120["env"]["PYTORCH_CUDA_ALLOC_CONF"]
+    assert plan_120["env"]["PYTORCH_CUDA_ALLOC_CONF"] == DEFAULT_CUDA_ALLOCATOR_CONF
 
     plan_121 = render_launcher_env_and_plan("sm_121", precision="fp32_strict", workers=2)
     assert plan_121["mps_start_cmd"] is None
-    assert plan_121["env"]["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:64"
-    assert "expandable_segments" not in plan_121["shell_exports"]
+    assert plan_121["worker_packing"]["max_mps_workers"] == 1
+    assert plan_121["worker_packing"]["recommended_mps_workers"] == 1
+    assert plan_121["env"]["PYTORCH_CUDA_ALLOC_CONF"] == DEFAULT_CUDA_ALLOCATOR_CONF
+    assert DEFAULT_CUDA_ALLOCATOR_CONF in plan_121["shell_exports"]
 
 
 # ---------------------------------------------------------------------------
@@ -451,7 +488,8 @@ def test_wide_model_controller_strict_fp32_checkpoint_and_compile_guard(
         "sm_121", cache_root=tmp_path / "ind_cache", git_sha="deadbeef1234"
     )
     assert c120.checkpoint_trigger_vram_gb == pytest.approx(58.8)  # 70% of 84 GB
-    assert c121.checkpoint_trigger_vram_gb == pytest.approx(67.2)  # 70% of 96 GB
+    assert c121.checkpoint_trigger_vram_gb == pytest.approx(37.8)  # 70% of 54 GB
+    assert c121.min_headroom_gb == pytest.approx(74.0)  # 128 - 54 GB (>= 67 GiB OS/desktop)
 
     # 2) Strict IEEE FP32 runtime enforcement & silent autocast detection
     info = c120.enforce_strict_fp32(device="cpu", apply_env=True, override_env=True)
@@ -518,7 +556,9 @@ def test_wide_model_controller_strict_fp32_checkpoint_and_compile_guard(
     assert p_us_1536.est_packed_vram_gb <= 84.0 and p_us_1536.est_headroom_gb >= 12.0
     assert p_us_1536.within_headroom_guard is True
     assert p_gb10_1024.session_store_backend == "ZeroCopySessionStore"
-    assert p_gb10_1024.est_packed_vram_gb <= 96.0 and p_gb10_1024.est_headroom_gb >= 32.0
+    assert p_gb10_1024.recommended_mps_workers == 1
+    assert p_gb10_1024.max_safe_mps_workers == 1
+    assert p_gb10_1024.est_packed_vram_gb <= 54.0 and p_gb10_1024.est_headroom_gb >= 74.0
     assert p_gb10_1024.within_headroom_guard is True
 
     # 6) Persistent Inductor cache key (git_sha, sm_arch, D_bucket) + torch.compile guard
@@ -553,18 +593,29 @@ def test_tuned_hardware_json_configs_wide_envelopes_and_headroom_guards() -> Non
     """Audit configs/hardware/*.json wide D=256..2048 envelopes, crossovers, & MPS tables."""
     import json
 
+    from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
+        CARBON_HARDWARE_PROFILES,
+        sanitize_allocator_conf_for_profile,
+    )
+
     repo_root = Path(__file__).resolve().parents[2]
     for fname, target, max_vram, min_hr in (
         ("rtx_pro_6000_96gb_fp32_strict.json", "sm_120", 84.0, 12.0),
-        ("dgx_gb10_128gb_fp32_strict.json", "sm_121", 96.0, 32.0),
+        ("dgx_gb10_128gb_fp32_strict.json", "sm_121", 54.0, 74.0),
     ):
         cfg = json.loads((repo_root / "configs" / "hardware" / fname).read_text(encoding="utf-8"))
         assert cfg["target"] == target
+        assert cfg["usable_vram_gb"] == pytest.approx(max_vram)
         assert cfg["precision"]["mode"] == "fp32_strict"
         assert cfg["precision"]["allow_tf32"] is False
         assert cfg["precision"]["autocast"] is False
+        assert cfg["allocator"]["expandable_segments_allowed"] is True
+        assert cfg["allocator"]["expandable_segments_forbidden"] is False
+        assert "expandable_segments:True" in cfg["allocator"]["pytorch_cuda_alloc_conf"]
         assert cfg["activation_checkpointing"]["enabled_min_hidden_dim"] == 768
         assert cfg["activation_checkpointing"]["use_reentrant"] is False
+        assert cfg["activation_checkpointing"]["usable_vram_gb"] == pytest.approx(max_vram)
+        assert cfg["activation_checkpointing"]["min_headroom_gb"] == pytest.approx(min_hr)
         assert cfg["activation_checkpointing"]["trigger_vram_gb"] == pytest.approx(0.70 * max_vram)
         assert cfg["torch_compile_inductor"]["mode"] == "default"
         assert cfg["torch_compile_inductor"]["dynamic"] is True
@@ -577,9 +628,13 @@ def test_tuned_hardware_json_configs_wide_envelopes_and_headroom_guards() -> Non
         assert cfg["triton_wide_model_tuning"]["zero_register_spills_verified"] is True
 
         ctrl = WideModelActivationAndVRAMController(target)
-        expected = ctrl.build_wide_model_envelope_table(
+        table = ctrl.build_wide_model_envelope_table(
             dims=WIDE_MODEL_D_BUCKETS, markets=("US", "CN"), stress_n_assets=6000
-        )["envelopes"]
+        )
+        assert table["usable_vram_gb"] == pytest.approx(max_vram)
+        assert table["min_headroom_gb"] == pytest.approx(min_hr)
+        assert table["checkpoint_vram_trigger_gb"] == pytest.approx(0.70 * max_vram)
+        expected = table["envelopes"]
         assert cfg["wide_model_vram_envelopes"] == expected
 
         for mkt in ("US", "CN"):
@@ -594,5 +649,20 @@ def test_tuned_hardware_json_configs_wide_envelopes_and_headroom_guards() -> Non
                     assert row["selective_checkpoint_enabled"] is True
                 if target == "sm_121":
                     assert row["session_store_backend"] == "ZeroCopySessionStore"
+                    assert row["recommended_mps_workers"] == 1
+                    assert row["max_safe_mps_workers"] == 1
+                    assert row["recommended_mps_workers_n6000"] == 1
                 elif mkt == "US" and d_val >= 1024:
                     assert row["session_store_backend"] == "ZeroCopySessionStore"
+
+    # Kernels v2 hardware specs harmonized with Wave-9G/10 zero-fragmentation VMM allocator
+    gb10_k = CARBON_HARDWARE_PROFILES["GB10_SM121"]
+    rtx_k = CARBON_HARDWARE_PROFILES["RTX_PRO_6000_SM120"]
+    assert gb10_k.forbid_expandable_segments is False
+    assert gb10_k.recommended_alloc_conf == DEFAULT_CUDA_ALLOCATOR_CONF
+    assert rtx_k.forbid_expandable_segments is False
+    assert rtx_k.recommended_alloc_conf == DEFAULT_CUDA_ALLOCATOR_CONF
+    assert (
+        sanitize_allocator_conf_for_profile(DEFAULT_CUDA_ALLOCATOR_CONF, "GB10_SM121")
+        == DEFAULT_CUDA_ALLOCATOR_CONF
+    )

@@ -3,9 +3,11 @@
 Supports both Blackwell production/research platforms under a single zero-quality-loss contract:
   1. `sm_120` — NVIDIA RTX PRO 6000 Blackwell (`GB202`, 96 GB GDDR7 ECC, 188 SMs, 128 MB L2,
      120 TFLOPS strict IEEE FP32, Google Colab G4 `2,000 CCU` @ `13.08 CCU/h`).
-  2. `sm_121` — Local NVIDIA DGX Spark GB10 (`128 GB` unified LPDDR5X, 48 SMs, strict
-     `max_split_size_mb:64`, `CUDA_MODULE_LOADING=LAZY`, `OMP/MKL_NUM_THREADS=2`, NEVER
-     `expandable_segments:True`).
+  2. `sm_121` — Local NVIDIA DGX Spark GB10 (`128 GB` unified LPDDR5X, `54.0 GB` usable cap
+     reserving `>= 67 GiB` OS/desktop headroom out of `121 GiB` usable unified RAM, 48 SMs,
+     strictly `W=1` with `mps_enabled=False`, `vram_fraction_per_worker=0.45`,
+     `expandable_segments:True,garbage_collection_threshold:0.6`, `CUDA_MODULE_LOADING=LAZY`,
+     `OMP/MKL_NUM_THREADS=2`).
   3. `cpu` — Deterministic CPU reference fallback.
 
 Invariants enforced by construction:
@@ -44,6 +46,7 @@ MarketCode = Literal["US", "CN"]
 VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = ("sm_120", "sm_121", "cpu")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("fp32_strict", "tf32", "bf16")
 VALID_MARKETS: tuple[MarketCode, ...] = ("US", "CN")
+DEFAULT_CUDA_ALLOCATOR_CONF: str = "expandable_segments:True,garbage_collection_threshold:0.6"
 
 _PRECISION_ALIASES: dict[str, PrecisionMode] = {
     "fp32_strict": "fp32_strict",
@@ -124,7 +127,7 @@ HARDWARE_SPECS: dict[HardwareTarget, HardwareSpec] = {
         die="GB10",
         memory_topology="unified_lpddr5x",
         vram_gb=128.0,
-        usable_vram_gb=96.0,  # Reserve 32 GB for OS + host page cache + sibling jobs
+        usable_vram_gb=54.0,  # Reserve >= 67 GiB OS/desktop headroom out of 121 GiB unified RAM
         sms=48,
         cuda_cores=6144,
         smem_kb_per_sm=128,
@@ -136,7 +139,7 @@ HARDWARE_SPECS: dict[HardwareTarget, HardwareSpec] = {
         bf16_tflops=250.0,
         ccu_per_hour=0.0,
         total_ccu_budget=0.0,
-        max_mps_workers=4,
+        max_mps_workers=1,  # Strictly W=1: no MPS on shared-desktop unified RAM
         fp32_speedup_vs_gb10=1.0,
     ),
     "cpu": HardwareSpec(
@@ -206,7 +209,7 @@ class BlackwellProfile:
     non_blocking_h2d: bool = True
     gc_freeze_after_step0: bool = True
     session_store_mode: Literal["gpu_resident", "pinned_h2d", "slab64"] = "gpu_resident"
-    allocator_conf: str = "expandable_segments:True,max_split_size_mb:256"
+    allocator_conf: str = DEFAULT_CUDA_ALLOCATOR_CONF
     cuda_arch_list: str = "12.0"
     cuda_module_loading: str = "LAZY"
     omp_num_threads: int = 4
@@ -231,11 +234,35 @@ class BlackwellProfile:
                 f"Invalid precision {self.precision!r}; valid: {VALID_PRECISION_MODES}"
             )
         validate_compile_mode(self.compile_mode, dynamic=self.compile_dynamic)
-        if self.target == "sm_121" and "expandable_segments" in self.allocator_conf.lower():
+        if not isinstance(self.allocator_conf, str):
             raise ValueError(
-                "Forbidden on sm_121 (DGX GB10 unified memory): PYTORCH_CUDA_ALLOC_CONF must "
-                "NEVER enable expandable_segments:True. Use 'max_split_size_mb:64'."
+                f"allocator_conf must be a str, got {type(self.allocator_conf).__name__}"
             )
+        if self.target != "cpu":
+            alloc = self.allocator_conf.strip()
+            if not alloc:
+                raise ValueError(
+                    f"allocator_conf must be a non-empty valid string for target {self.target!r}"
+                )
+            for entry in alloc.split(","):
+                tok = entry.strip()
+                if not tok or ":" not in tok:
+                    raise ValueError(
+                        f"Invalid allocator_conf {self.allocator_conf!r} for {self.target!r}; "
+                        "expected comma-separated 'key:value' entries."
+                    )
+                key, val = tok.split(":", 1)
+                key_s, val_s = key.strip(), val.strip()
+                if (
+                    not key_s
+                    or not val_s
+                    or any(ch.isspace() for ch in key_s)
+                    or any(ch.isspace() for ch in val_s)
+                ):
+                    raise ValueError(
+                        f"Invalid allocator_conf entry {tok!r} for {self.target!r}; "
+                        "key and value must be non-empty tokens without internal whitespace."
+                    )
         if self.vram_fraction_per_worker is not None and not (
             0.05 <= float(self.vram_fraction_per_worker) <= 1.0
         ):
@@ -430,7 +457,7 @@ def build_blackwell_profile(
                 True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
             ),
             session_store_mode="gpu_resident",
-            allocator_conf="expandable_segments:True,max_split_size_mb:256",
+            allocator_conf=DEFAULT_CUDA_ALLOCATOR_CONF,
             cuda_arch_list="12.0",
             cuda_module_loading="LAZY",
             omp_num_threads=4,
@@ -457,13 +484,15 @@ def build_blackwell_profile(
                 True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
             ),
             session_store_mode="slab64",
-            allocator_conf="max_split_size_mb:64",
+            allocator_conf=DEFAULT_CUDA_ALLOCATOR_CONF,
             cuda_arch_list="12.1",
             cuda_module_loading="LAZY",
             omp_num_threads=2,
             mkl_num_threads=2,
             mps_enabled=False,
-            vram_fraction_per_worker=vram_fraction_per_worker,
+            vram_fraction_per_worker=(
+                0.45 if vram_fraction_per_worker is None else vram_fraction_per_worker
+            ),
             is_native_blackwell=bool(det["is_native_blackwell"]),
             detected_device_name=str(det["device_name"]),
             detected_compute_capability=tuple(det["compute_capability"]),  # type: ignore[arg-type]
@@ -1543,14 +1572,15 @@ class WideModelActivationAndVRAMController:
     """Strict-FP32 Wide-Model (`D=256..2048 x N=6000`) Activation, VRAM & Compile Controller.
 
     Guarantees across `sm_120` (96 GB RTX PRO 6000, usable `<= 84.0 GB`, `>= 12.0 GB` headroom)
-    and `sm_121` (128 GB DGX GB10, usable `<= 96.0 GB`, `>= 32.0 GB` headroom):
+    and `sm_121` (128 GB DGX GB10, usable `<= 54.0 GB`, `>= 74.0 GB` headroom / `>= 67 GiB`
+    OS/desktop headroom out of `121 GiB` usable unified RAM, strictly `W=1`):
       1. **Strict IEEE `FP32` enforcement**: `allow_tf32=False`,
          `float32_matmul_precision="highest"`, zero silent autocast (`assert_strict_fp32_active`).
       2. **Automatic selective activation checkpointing** (`torch.utils.checkpoint`,
          `use_reentrant=False`) whenever `D >= 768` OR estimated peak VRAM exceeds `70%` of
-         `84.0 GB` (`58.8 GB` on `sm_120`) / `96.0 GB` (`67.2 GB` on `sm_121`).
+         `84.0 GB` (`58.8 GB` on `sm_120`) / `54.0 GB` (`37.8 GB` on `sm_121`).
       3. **`ZeroCopySessionStore` vs `--gpu-preload-sessions` crossover & MPS worker packing**:
-         un-clamped VRAM budgeting ensuring packed footprint stays `<= 84.0 GB` / `<= 96.0 GB`.
+         un-clamped VRAM budgeting ensuring packed footprint stays `<= 84.0 GB` / `<= 54.0 GB`.
       4. **`torch.compile(mode="default", dynamic=True)` guard** with persistent Inductor + Triton
          cache key `(git_sha, sm_arch, D_bucket)` so Colab RTX PRO 6000 relays never recompile cold.
     """
@@ -1624,7 +1654,7 @@ class WideModelActivationAndVRAMController:
         if self.target == "sm_120":
             return 12.0
         if self.target == "sm_121":
-            return 32.0
+            return 74.0  # 128.0 - 54.0 GB (>= 67 GiB OS/desktop headroom out of 121 GiB RAM)
         return 0.0
 
     @property
@@ -1934,7 +1964,7 @@ class WideModelActivationAndVRAMController:
         )
 
         full_preload_gb = self.estimate_session_preload_gb(market=market, n_assets=n_a)
-        default_req_w = 5 if self.target == "sm_120" else (2 if self.target == "sm_121" else 1)
+        default_req_w = 5 if self.target == "sm_120" else 1
         req_w = max(
             1, int(requested_mps_workers if requested_mps_workers is not None else default_req_w)
         )
@@ -1975,7 +2005,7 @@ class WideModelActivationAndVRAMController:
             within_guard = True
         else:
             avail_gb = max(0.0, self.spec.usable_vram_gb - eff_preload_gb)
-            hw_cap = 8 if self.target == "sm_120" else 2
+            hw_cap = self.spec.max_mps_workers
             by_mem = int(math.floor(avail_gb / max(eff_worker_gb, 0.01)))
             if by_mem <= 0:
                 max_safe_w = 0
@@ -2103,6 +2133,7 @@ class WideModelActivationAndVRAMController:
 
 __all__ = [
     "BlackwellProfile",
+    "DEFAULT_CUDA_ALLOCATOR_CONF",
     "FULL_HISTORY_MARKETS",
     "HARDWARE_SPECS",
     "HardwareSpec",

@@ -55,6 +55,7 @@ __all__ = [
     "HolonicScaleConservationLoss",
     "MultiScaleHolonicPhaseTower",
     "attach_holonic_multiscale_to_f2",
+    "preset_f2_holonic_apex",
 ]
 
 
@@ -88,6 +89,11 @@ def _complex_conj_mul(
 ) -> tuple[Tensor, Tensor]:
     """Exact unitary complex conjugate product `a * conj(b)`."""
     return a_re * b_re + a_im * b_im, a_im * b_re - a_re * b_im
+
+
+def _complex_mul(a_re: Tensor, a_im: Tensor, b_re: Tensor, b_im: Tensor) -> tuple[Tensor, Tensor]:
+    """Exact unitary complex product `a * b` (inverse parallel transport)."""
+    return a_re * b_re - a_im * b_im, a_re * b_im + a_im * b_re
 
 
 def _unit_carrier_from_mean(
@@ -145,6 +151,10 @@ class HolonicMultiScaleConfig:
     panic_alpha_up: float = 0.40
     panic_alpha_down: float = 0.08
     use_predictive_coding: bool = True
+    # Wave-11: Opt-in F2_holonic_apex fixes (legacy use_holonic_apex=False stays 100% bit-exact)
+    use_holonic_apex: bool = False
+    preserve_phase_norm: bool = True
+    log_amp_bound: float = 0.35
 
     def __post_init__(self) -> None:
         if self.hidden_dim < 4:
@@ -167,6 +177,33 @@ class HolonicMultiScaleConfig:
             raise ValueError(f"panic_alpha_up must be in (0, 1]; got {self.panic_alpha_up}")
         if not (0.0 < self.panic_alpha_down <= 1.0):
             raise ValueError(f"panic_alpha_down must be in (0, 1]; got {self.panic_alpha_down}")
+        if not (0.0 < self.log_amp_bound <= 0.35):
+            raise ValueError(f"log_amp_bound must be in (0, 0.35]; got {self.log_amp_bound}")
+
+
+def preset_f2_holonic_apex(
+    hidden_dim: int = 128,
+    **overrides: Any,
+) -> HolonicMultiScaleConfig:
+    """Factory for Wave-11 `F2_holonic_apex` (all 4 audited mathematical upgrades enabled)."""
+    params: dict[str, Any] = dict(
+        hidden_dim=int(hidden_dim),
+        n_galaxies=24,
+        gamma_init=0.15,
+        affinity_temp=0.50,
+        panic_threshold=0.72,
+        use_phase_persistence=True,
+        gal_phase_decay=0.90,
+        hemi_phase_decay=0.95,
+        panic_alpha_up=0.40,
+        panic_alpha_down=0.08,
+        use_predictive_coding=True,
+        use_holonic_apex=True,
+        preserve_phase_norm=True,
+        log_amp_bound=0.35,
+    )
+    params.update(overrides)
+    return HolonicMultiScaleConfig(**params)
 
 
 class CrossScaleResonanceGate(nn.Module):
@@ -184,9 +221,11 @@ class CrossScaleResonanceGate(nn.Module):
         n_pairs: int,
         *,
         panic_threshold: float = 0.72,
+        use_quadrature_lead_lag: bool = False,
     ) -> None:
         super().__init__()
         self.n_pairs = int(n_pairs)
+        self.use_quadrature_lead_lag = bool(use_quadrature_lead_lag)
         # Positive slopes via softplus + floor guarantee monotonic physics across training
         self.raw_galaxy_slope = nn.Parameter(torch.full((self.n_pairs,), 2.0, dtype=torch.float32))
         self.galaxy_center = nn.Parameter(torch.full((self.n_pairs,), 0.35, dtype=torch.float32))
@@ -202,6 +241,16 @@ class CrossScaleResonanceGate(nn.Module):
         self.raw_res_gain = nn.Parameter(torch.full((self.n_pairs,), 0.0, dtype=torch.float32))
         # Relative wave synthesis logits [3]: (macro_wave, galaxy_wave, idio_residual)
         self.wave_logits = nn.Parameter(torch.zeros((3, self.n_pairs), dtype=torch.float32))
+        if self.use_quadrature_lead_lag:
+            self.lead_lag_phi_gal = nn.Parameter(
+                torch.full((self.n_pairs,), 0.15, dtype=torch.float32)
+            )
+            self.lead_lag_phi_hemi = nn.Parameter(
+                torch.full((self.n_pairs,), 0.15, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("lead_lag_phi_gal", None)
+            self.register_parameter("lead_lag_phi_hemi", None)
 
     def forward(
         self,
@@ -212,6 +261,8 @@ class CrossScaleResonanceGate(nn.Module):
         r_universe: Tensor,
         galaxy_align: Tensor,
         hemi_align: Tensor,
+        galaxy_align_im: Tensor | None = None,
+        hemi_align_im: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Compute bounded `[N, P]` cross-scale gates from `[0, 1]` Kuramoto coherences."""
         dev, cd = r_galaxy.device, r_galaxy.dtype
@@ -227,7 +278,20 @@ class CrossScaleResonanceGate(nn.Module):
         g_panic_brake = torch.sigmoid(a_p * (p_th - r_universe))  # [1, P] in (0, 1)
 
         # Constructive cross-scale phase resonance amplifier (>= 1.0)
-        align_pos = F.relu(galaxy_align) * F.relu(hemi_align)
+        if (
+            self.use_quadrature_lead_lag
+            and galaxy_align_im is not None
+            and hemi_align_im is not None
+        ):
+            assert self.lead_lag_phi_gal is not None and self.lead_lag_phi_hemi is not None
+            phi_g = self.lead_lag_phi_gal.to(device=dev, dtype=cd).unsqueeze(0)
+            phi_h = self.lead_lag_phi_hemi.to(device=dev, dtype=cd).unsqueeze(0)
+            # Exact unitary phase lead-lag projection: Re(<z, e^{i*phi} Psi>)
+            eff_gal = galaxy_align * torch.cos(phi_g) + galaxy_align_im * torch.sin(phi_g)
+            eff_hemi = hemi_align * torch.cos(phi_h) + hemi_align_im * torch.sin(phi_h)
+            align_pos = (F.softplus(4.0 * eff_gal) * 0.25) * (F.softplus(4.0 * eff_hemi) * 0.25)
+        else:
+            align_pos = F.relu(galaxy_align) * F.relu(hemi_align)
         res_drive = (0.5 * (r_cell * r_galaxy + r_galaxy * r_hemi) + 0.5 * align_pos).clamp(
             0.0, 2.0
         )
@@ -367,6 +431,9 @@ class MultiScaleHolonicPhaseTower(nn.Module):
         self.panic_alpha_up = float(self.config.panic_alpha_up)
         self.panic_alpha_down = float(self.config.panic_alpha_down)
         self.use_predictive_coding = bool(self.config.use_predictive_coding)
+        self.use_holonic_apex = bool(self.config.use_holonic_apex)
+        self.preserve_phase_norm = bool(self.config.preserve_phase_norm)
+        self.log_amp_bound = float(self.config.log_amp_bound)
 
         # Scale 0: 5 modality complex phase-shift & amplitude filters (O(5 * N * P), 0% neuro)
         # Initialized with distinct phase shifts per modality cell so all 5 cells start diverse
@@ -400,6 +467,7 @@ class MultiScaleHolonicPhaseTower(nn.Module):
         self.resonance_gate = CrossScaleResonanceGate(
             self.n_pairs,
             panic_threshold=self.config.panic_threshold,
+            use_quadrature_lead_lag=self.use_holonic_apex,
         )
         self.conservation_loss = HolonicScaleConservationLoss(
             w_entropy=self.config.w_entropy,
@@ -412,6 +480,12 @@ class MultiScaleHolonicPhaseTower(nn.Module):
         self.blend_gamma = nn.Parameter(
             torch.full((self.n_pairs,), float(self.config.gamma_init), dtype=torch.float32)
         )
+        if self.use_holonic_apex and self.preserve_phase_norm:
+            self.apex_log_amp_gain = nn.Parameter(
+                torch.full((self.n_pairs,), 0.10, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("apex_log_amp_gain", None)
 
         # Wave-7G: Strictly causal `< t` Multi-Timescale Cosmic Phase Persistence & Panic buffers
         # Named with `_traces` suffix so `reset_episodic_buffers` & `_update_ema` auto-recognize!
@@ -453,9 +527,7 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             self.pc_asset_gal_logit = nn.Parameter(
                 torch.zeros((self.n_pairs,), dtype=torch.float32)
             )
-            self.pc_gal_hemi_logit = nn.Parameter(
-                torch.zeros((self.n_pairs,), dtype=torch.float32)
-            )
+            self.pc_gal_hemi_logit = nn.Parameter(torch.zeros((self.n_pairs,), dtype=torch.float32))
             self.raw_pc_smooth_ag = nn.Parameter(
                 torch.full((self.n_pairs,), -0.5, dtype=torch.float32)
             )
@@ -532,9 +604,14 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             base_im = im_raw.unsqueeze(1).expand(n_assets, m_cnt, self.n_pairs)
 
         # Rotate each modality cell in U(1)/SO(2) with its learned complex phase oscillator
-        c_re = amp * (base_re * cos_t - base_im * sin_t)
-        c_im = amp * (base_re * sin_t + base_im * cos_t)
-        c_re_hat, c_im_hat = _unit_phasor(c_re, c_im, self.eps)  # [N, 5, P]
+        if self.use_holonic_apex:
+            c_re = base_re * cos_t - base_im * sin_t
+            c_im = base_re * sin_t + base_im * cos_t
+            c_re_hat, c_im_hat = _unit_phasor(c_re, c_im, self.eps)  # [N, 5, P]
+        else:
+            c_re = amp * (base_re * cos_t - base_im * sin_t)
+            c_im = amp * (base_re * sin_t + base_im * cos_t)
+            c_re_hat, c_im_hat = _unit_phasor(c_re, c_im, self.eps)  # [N, 5, P]
 
         if (
             modality_mask is not None
@@ -554,9 +631,18 @@ class MultiScaleHolonicPhaseTower(nn.Module):
 
         m_sum = mm.sum(dim=1)  # [N, 1]
         has_mod = (m_sum > 0.5).to(dtype=cd)  # [N, 1]
-        inv_m = 1.0 / m_sum.clamp_min(1.0)
-        mean_re = (c_re_hat * mm).sum(dim=1) * inv_m  # [N, P]
-        mean_im = (c_im_hat * mm).sum(dim=1) * inv_m  # [N, P]
+        if self.use_holonic_apex:
+            # Active Scale-0 convex softmax weights AFTER _unit_phasor (never cancelled by norm!)
+            logits_m = self.cell_amp_raw.to(device=dev, dtype=cd).unsqueeze(0)  # [1, 5, P]
+            exp_m = torch.exp((logits_m - logits_m.amax(dim=1, keepdim=True)).clamp_min(-20.0))
+            w_raw = exp_m * mm
+            w_mod = w_raw / w_raw.sum(dim=1, keepdim=True).clamp_min(self.eps)
+            mean_re = (c_re_hat * w_mod).sum(dim=1)  # [N, P]
+            mean_im = (c_im_hat * w_mod).sum(dim=1)  # [N, P]
+        else:
+            inv_m = 1.0 / m_sum.clamp_min(1.0)
+            mean_re = (c_re_hat * mm).sum(dim=1) * inv_m  # [N, P]
+            mean_im = (c_im_hat * mm).sum(dim=1) * inv_m  # [N, P]
         psi0_re, psi0_im, r0_raw = _unit_carrier_from_mean(mean_re, mean_im, self.eps)
         r0_cell = r0_raw * has_mod
         return psi0_re, psi0_im, r0_cell, has_mod
@@ -595,6 +681,18 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                     ).to(device=dev, dtype=orig_dt)
                     * 0.0
                 )
+            if self.use_holonic_apex:
+                if self.apex_log_amp_gain is not None:
+                    z0 = z0 + self.apex_log_amp_gain.to(device=dev, dtype=orig_dt).sum() * 0.0
+                if self.resonance_gate.lead_lag_phi_gal is not None:
+                    z0 = (
+                        z0
+                        + (
+                            self.resonance_gate.lead_lag_phi_gal.sum()
+                            + self.resonance_gate.lead_lag_phi_hemi.sum()
+                        ).to(device=dev, dtype=orig_dt)
+                        * 0.0
+                    )
             diag_empty: dict[str, Tensor] = dict(
                 r_scale0_cell=z0,
                 r_scale1_asset=z0,
@@ -642,6 +740,9 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 else:
                     fin_row = fin_row & torch.isfinite(vm) & (vm > 0)
             h_clean = torch.where(torch.isfinite(hc), hc, torch.zeros_like(hc))
+            if self.use_holonic_apex:
+                # Bound extreme adversarial magnitudes (e.g. 1e20) before FP32 squaring (1e6^2=1e12)
+                h_clean = h_clean.clamp(-1.0e6, 1.0e6)
             w_row = fin_row.to(dtype=cd).unsqueeze(-1)  # [N, 1]
             n_valid = w_row.sum(dim=0, keepdim=True)  # [1, 1]
             has_xsec = n_valid > 1.0
@@ -921,9 +1022,7 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             proj_ag_re, _ = _complex_conj_mul(z1_re, z1_im, psi_ga_re, psi_ga_im)
             raw_ag_re = z1_re - proj_ag_re * psi_ga_re
             raw_ag_im = z1_im - proj_ag_re * psi_ga_im
-            delta_ag_re, delta_ag_im = _complex_conj_mul(
-                raw_ag_re, raw_ag_im, psi_ga_re, psi_ga_im
-            )
+            delta_ag_re, delta_ag_im = _complex_conj_mul(raw_ag_re, raw_ag_im, psi_ga_re, psi_ga_im)
 
             if self.use_predictive_coding:
                 assert self.raw_pc_smooth_ag is not None and self.raw_pc_smooth_gh is not None
@@ -970,9 +1069,11 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 gal_wave_eff_re, gal_wave_eff_im = gal_wave_re, gal_wave_im
                 idio_eff_re, idio_eff_im = idio_re, idio_im
 
-            # Cross-scale constructive alignment indicators in [-1, 1]
-            gal_align, _ = _complex_conj_mul(z1_hat_re, z1_hat_im, psi_ga_re, psi_ga_im)
-            hemi_align, _ = _complex_conj_mul(psi_ga_re, psi_ga_im, psi_ha_re, psi_ha_im)
+            # Cross-scale constructive alignment indicators in [-1, 1] (Re + Im quadrature)
+            gal_align, gal_align_im = _complex_conj_mul(z1_hat_re, z1_hat_im, psi_ga_re, psi_ga_im)
+            hemi_align, hemi_align_im = _complex_conj_mul(
+                psi_ga_re, psi_ga_im, psi_ha_re, psi_ha_im
+            )
 
             # --- CrossScaleResonanceGate ---
             gates = self.resonance_gate(
@@ -982,17 +1083,28 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 r_universe=r_uni_gate,
                 galaxy_align=gal_align,
                 hemi_align=hemi_align,
+                galaxy_align_im=gal_align_im if self.use_holonic_apex else None,
+                hemi_align_im=hemi_align_im if self.use_holonic_apex else None,
             )
+
+            # Unitary inverse residual transport into lab frame (Fix (i) in F2_holonic_apex)
+            if self.use_holonic_apex:
+                idio_synth_re, idio_synth_im = _complex_mul(
+                    idio_eff_re, idio_eff_im, psi_ga_re, psi_ga_im
+                )
+            else:
+                idio_synth_re, idio_synth_im = idio_eff_re, idio_eff_im
+
             # Re-synthesize holonic complex representation (scaled by 3 to match simplex sum=1)
             hol_re = 3.0 * (
                 gates["w_macro"] * macro_re
                 + gates["w_galaxy"] * gal_wave_eff_re
-                + gates["w_idio"] * idio_eff_re
+                + gates["w_idio"] * idio_synth_re
             )
             hol_im = 3.0 * (
                 gates["w_macro"] * macro_im
                 + gates["w_galaxy"] * gal_wave_eff_im
-                + gates["w_idio"] * idio_eff_im
+                + gates["w_idio"] * idio_synth_im
             )
 
             # Scale energy conservation telemetry & loss
@@ -1012,8 +1124,28 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             # Residual blend gated by `blend_gamma` and active only for finite cross-sections (N>1)
             g_blend = torch.tanh(self.blend_gamma.to(device=dev, dtype=cd)).unsqueeze(0)
             g_eff = torch.where(has_xsec, g_blend, torch.zeros_like(g_blend)) * w_row
-            out_re = re_raw + g_eff * (hol_re - re_raw)
-            out_im = im_raw + g_eff * (hol_im - im_raw)
+            blend_re = re_raw + g_eff * (hol_re - re_raw)
+            blend_im = im_raw + g_eff * (hol_im - im_raw)
+            if self.use_holonic_apex and self.preserve_phase_norm:
+                assert self.apex_log_amp_gain is not None
+                u_out_re, u_out_im = _unit_phasor(blend_re, blend_im, self.eps)
+                mag_blend = torch.sqrt(blend_re * blend_re + blend_im * blend_im + self.eps)
+                raw_log_ratio = torch.log((mag_blend + self.eps) / (mag_raw + self.eps))
+                amp_scale = torch.sigmoid(
+                    self.apex_log_amp_gain.to(device=dev, dtype=cd)
+                ).unsqueeze(0)
+                active_mask = (
+                    torch.where(has_xsec, torch.ones_like(w_row), torch.zeros_like(w_row)) * w_row
+                )
+                delta_log_amp = (
+                    self.log_amp_bound * torch.tanh(amp_scale * raw_log_ratio) * active_mask
+                )
+                mag_out = mag_raw * torch.exp(delta_log_amp)
+                out_re = mag_out * u_out_re
+                out_im = mag_out * u_out_im
+            else:
+                out_re = blend_re
+                out_im = blend_im
             out_even = torch.stack((out_re, out_im), dim=-1).reshape(n_assets, d_even)
             if self.has_odd_tail:
                 out_full = torch.cat((out_even, h_clean[:, d_even:]), dim=-1)
@@ -1092,6 +1224,12 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                     .reshape(n_assets, d_even)
                     .to(dtype=orig_dt)
                 )
+                if self.use_holonic_apex:
+                    diag["idio_lab_residual"] = (
+                        torch.stack((idio_synth_re, idio_synth_im), dim=-1)
+                        .reshape(n_assets, d_even)
+                        .to(dtype=orig_dt)
+                    )
                 diag["delta_asset_vs_galaxy"] = (
                     torch.stack((delta_ag_sm_re, delta_ag_sm_im), dim=-1)
                     .reshape(n_assets, d_even)
@@ -1140,6 +1278,9 @@ def attach_holonic_multiscale_to_f2(
     panic_alpha_up: float = 0.40,
     panic_alpha_down: float = 0.08,
     use_predictive_coding: bool = True,
+    use_holonic_apex: bool = False,
+    preserve_phase_norm: bool = True,
+    log_amp_bound: float = 0.35,
 ) -> HolonicAttachmentHandle:
     """Reversibly attach `MultiScaleHolonicPhaseTower` onto F2 (`F2_holonic_multiscale`).
 
@@ -1178,6 +1319,9 @@ def attach_holonic_multiscale_to_f2(
         panic_alpha_up=float(panic_alpha_up),
         panic_alpha_down=float(panic_alpha_down),
         use_predictive_coding=bool(use_predictive_coding),
+        use_holonic_apex=bool(use_holonic_apex),
+        preserve_phase_norm=bool(preserve_phase_norm),
+        log_amp_bound=float(log_amp_bound),
     )
     tower = MultiScaleHolonicPhaseTower(cfg).to(device=ref_p.device, dtype=_calc_dtype(ref_p.dtype))
     model.holonic_phase_tower = tower  # type: ignore[attr-defined]

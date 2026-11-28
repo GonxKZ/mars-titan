@@ -727,3 +727,129 @@ def test_us_and_cn_bit_exact_causality_online_parity_and_dedup_gate() -> None:
     assert cn_gate["audit"]["max_abs_r_overall"] < 0.85
     assert cn_gate["audit"]["max_abs_train_rank_ic_h1"] <= 0.10
     assert cn_gate["audit"]["zero_nan_inf"] is True
+
+
+def test_w10_us_vrp_replaces_dead_vxo_and_pre2000_shiller_housing_zero_warmup_gap() -> None:
+    """Wave-10: 100%-live VRP in 2022-2023 & 0.0% Year-2000 warmup gap on Shiller/Housing."""
+    # Calendar spanning Year 2000 (252 bdays) to test Year-2000 warmup, plus 2022-2023 check!
+    dates_2000, epochs_2000 = _make_bdays("2000-01-03", 252)
+    t_len = len(dates_2000)
+    n_a = 16
+    o_p, h_p, l_p, c_p, v_p = _make_synthetic_ohlcv(t_len, n_a, seed=99)
+    rng = np.random.default_rng(2024)
+
+    # Pre-2000 + Year 2000 daily history (1998-01-02..2000-12-29)
+    _, pre_ep = _make_bdays("1998-01-02", 520)
+    all_ep = np.unique(np.concatenate([pre_ep, epochs_2000]))
+    m_len = len(all_ep)
+
+    # Monthly observation epochs (1st of each month from 1997-01..2000-12)
+    origin = datetime.date(1970, 1, 1)
+    mo_eps = np.asarray(
+        [
+            (datetime.date(yr, mo, 1) - origin).days
+            for yr in range(1997, 2001)
+            for mo in range(1, 13)
+        ],
+        dtype=np.int32,
+    )
+    wk_eps = np.arange(
+        (datetime.date(1997, 1, 4) - origin).days,
+        (datetime.date(2000, 12, 31) - origin).days,
+        7,
+        dtype=np.int32,
+    )
+
+    us_macro_raw = {
+        "fred_dgs3mo": (all_ep, 5.0 + np.cumsum(rng.normal(0.0, 0.03, m_len))),
+        "fred_dgs2": (all_ep, 5.5 + np.cumsum(rng.normal(0.0, 0.04, m_len))),
+        "fred_dgs10": (all_ep, 6.0 + np.cumsum(rng.normal(0.0, 0.04, m_len))),
+        "fred_dgs30": (all_ep, 6.2 + np.cumsum(rng.normal(0.0, 0.04, m_len))),
+        "fred_t10y2y": (all_ep, 0.5 + np.cumsum(rng.normal(0.0, 0.03, m_len))),
+        "fred_baa10y": (all_ep, 2.2 + np.cumsum(rng.normal(0.0, 0.03, m_len))),
+        "fred_aaa10y": (all_ep, 1.1 + np.cumsum(rng.normal(0.0, 0.02, m_len))),
+        "fred_dff": (all_ep, 5.2 + np.cumsum(rng.normal(0.0, 0.02, m_len))),
+        "fred_dcoilbrenteu": (all_ep, 25.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, m_len)))),
+        "fred_dexjpus": (all_ep, 108.0 * np.exp(np.cumsum(rng.normal(0.0, 0.006, m_len)))),
+        "fred_dexuseu": (all_ep, 1.02 * np.exp(np.cumsum(rng.normal(0.0, 0.005, m_len)))),
+        # Deliberately omit discontinued `fred_vxocls` to prove VRP needs ZERO ^VXO!
+        "fred_vixcls": (all_ep, 20.0 + np.abs(rng.normal(0.0, 3.0, m_len))),
+        "kf_mkt_rf": (all_ep, rng.normal(0.0004, 0.011, m_len)),
+        "kf_smb": (all_ep, rng.normal(0.0, 0.006, m_len)),
+        "kf_hml": (all_ep, rng.normal(0.0, 0.006, m_len)),
+        "kf_rmw": (all_ep, rng.normal(0.0, 0.005, m_len)),
+        "kf_cma": (all_ep, rng.normal(0.0, 0.005, m_len)),
+        "kf_rf": (all_ep, np.full((m_len,), 0.0002, dtype=np.float64)),
+        "kf_st_rev": (all_ep, rng.normal(0.0, 0.007, m_len)),
+        "kf_lt_rev": (all_ep, rng.normal(0.0, 0.006, m_len)),
+        # Pre-2000 Shiller + FRED Housing/Sentiment/ICSA
+        "shiller_cape": (mo_eps, 35.0 + np.cumsum(rng.normal(0.2, 1.1, len(mo_eps)))),
+        "shiller_ecy_spread": (mo_eps, -0.02 + np.cumsum(rng.normal(0.0, 0.004, len(mo_eps)))),
+        "fred_houst": (mo_eps, 1500.0 + np.cumsum(rng.normal(2.0, 35.0, len(mo_eps)))),
+        "fred_umcsent": (mo_eps, 100.0 + np.cumsum(rng.normal(0.1, 2.5, len(mo_eps)))),
+        "fred_icsa": (wk_eps, 300_000.0 + np.cumsum(rng.normal(0.0, 8_000.0, len(wk_eps)))),
+    }
+
+    cand = build_us_daily_candidate_features(
+        session_dates=dates_2000,
+        open_p=o_p,
+        high_p=h_p,
+        low_p=l_p,
+        close_p=c_p,
+        volume=v_p,
+        us_macro_raw=us_macro_raw,
+        finra_raw=None,
+    )
+    reg = cand["regime_candidates"]
+    # 1. Dead VXO channel is replaced by 100%-live Causal VRP (`VIX - RV21`)
+    assert "us_d9_mac_vxo_minus_vix_z63" not in reg
+    assert "us_d9_mac_vrp_vix_minus_rv21_z63" in reg
+    assert float((reg["us_d9_mac_vrp_vix_minus_rv21_z63"] == 0.0).mean()) == 0.0
+    assert int(cand["regime_masks"]["vrp_observed_mask"].sum()) == t_len
+
+    # 2. All 4 pre-2000 warmed Shiller/Housing/ICSA channels have 0.0% Year-2000 warmup zeros!
+    for nm in (
+        "us_v9_mac_shiller_cape_chg63_z252",
+        "us_v9_mac_shiller_ecy_chg63_z252",
+        "us_v9_mac_housing_sent_chg63_z252",
+        "us_v9_mac_icsa_chg21_z126",
+    ):
+        assert nm in reg
+        assert np.all(np.isfinite(reg[nm]))
+        assert float((reg[nm] == 0.0).mean()) == 0.0, f"Unexpected Year-2000 zero gap in {nm}"
+    assert int(cand["regime_masks"]["long_macro_warmed_observed_mask"].sum()) == t_len
+
+    # 3. Bit-exact 0.0 causality & 0.0 online==batch parity including VRP + warmed Shiller/Housing!
+    proof = verify_causality_and_online_parity(
+        market="US",
+        session_dates=dates_2000,
+        tickers=[f"US{i:03d}" for i in range(n_a)],
+        open_p=o_p,
+        high_p=h_p,
+        low_p=l_p,
+        close_p=c_p,
+        volume=v_p,
+        macro_raw=us_macro_raw,
+        t_window=120,
+        n_asset_sample=16,
+    )
+    assert proof["causality_max_abs_diff"] == 0.0
+    assert proof["online_vs_batch_max_abs_diff"] == 0.0
+
+    # 4. Strict < 2024 seal rejection on slow macro series
+    bad_macro = dict(us_macro_raw)
+    bad_macro["shiller_cape"] = (
+        np.append(mo_eps, PRE_2024_EPOCH_DAY_LIMIT),
+        np.append(us_macro_raw["shiller_cape"][1], 32.0),
+    )
+    with pytest.raises(SealedHoldoutViolationError):
+        build_us_daily_candidate_features(
+            session_dates=dates_2000,
+            open_p=o_p,
+            high_p=h_p,
+            low_p=l_p,
+            close_p=c_p,
+            volume=v_p,
+            us_macro_raw=bad_macro,
+            strict_fail_on_2024=True,
+        )

@@ -37,6 +37,7 @@ from mars_titan.simulation.institutional_backtest_rl_env_v8_sota import (
 )
 from mars_titan.simulation.rl_paradigm_frontier_arena_v8_sota import (
     ALL_10_PARADIGMS,
+    ALL_WAVE11_ARENA_PARADIGMS,
     CGWM_ABLATION_VARIANTS,
     ArenaTrainConfig,
     RLArenaAgentConfig,
@@ -111,6 +112,7 @@ def run_market_arena(
     purge_days: int,
     embargo_days: int,
     min_mem_avail_gib: float,
+    wsrl_warmup_rollouts: int = 0,
 ) -> dict[str, Any]:
     mem_gb = _read_mem_available_gib()
     if mem_gb < float(min_mem_avail_gib):
@@ -254,7 +256,13 @@ def run_market_arena(
             )
 
             t0 = time.perf_counter()
-            telem, sample_curve = train_arena_agent(agent, train_env, val_env, tcfg)
+            telem, sample_curve = train_arena_agent(
+                agent,
+                train_env,
+                val_env,
+                tcfg,
+                wsrl_warmup_rollouts=int(wsrl_warmup_rollouts),
+            )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             wall_s = max(time.perf_counter() - t0, 1e-6)
@@ -331,7 +339,7 @@ def run_market_arena(
             flush=True,
         )
 
-    # Paired bootstrap CIs & p-values comparing CGWM_CFRL vs every other paradigm/ablation
+    # Paired bootstrap CIs & p-values comparing CGWM_CFRL (and CGWM_CFRL_v2) vs every other agent
     paired_vs_cgwm: dict[str, dict[str, float]] = {}
     if "CGWM_CFRL" in per_paradigm_oos_returns and len(per_paradigm_oos_returns["CGWM_CFRL"]) > 0:
         cgwm_mean_ret = torch.stack(per_paradigm_oos_returns["CGWM_CFRL"], dim=0).mean(dim=0)
@@ -342,6 +350,23 @@ def run_market_arena(
             paired_vs_cgwm[pname] = _round_dict(
                 compute_paired_bootstrap_comparison(
                     cgwm_mean_ret, base_mean_ret, n_boot=1000, seed=42
+                ),
+                ndigits=5,
+            )
+
+    paired_vs_cgwm_v2: dict[str, dict[str, float]] = {}
+    if (
+        "CGWM_CFRL_v2" in per_paradigm_oos_returns
+        and len(per_paradigm_oos_returns["CGWM_CFRL_v2"]) > 0
+    ):
+        v2_mean_ret = torch.stack(per_paradigm_oos_returns["CGWM_CFRL_v2"], dim=0).mean(dim=0)
+        for pname in paradigms:
+            if pname == "CGWM_CFRL_v2" or not per_paradigm_oos_returns[pname]:
+                continue
+            base_mean_ret = torch.stack(per_paradigm_oos_returns[pname], dim=0).mean(dim=0)
+            paired_vs_cgwm_v2[pname] = _round_dict(
+                compute_paired_bootstrap_comparison(
+                    v2_mean_ret, base_mean_ret, n_boot=1000, seed=42
                 ),
                 ndigits=5,
             )
@@ -372,12 +397,38 @@ def run_market_arena(
         seeds=seeds,
         paradigm_summaries=paradigm_summaries,
         paired_bootstrap_cgwm_vs_all=paired_vs_cgwm,
+        paired_bootstrap_cgwm_v2_vs_all=paired_vs_cgwm_v2,
     )
 
 
-def main() -> None:
+def _resolve_paradigms(agents_arg: str, *, include_ablations: bool) -> list[str]:
+    """Resolve optional comma-separated `--agents` list fail-closed, else legacy Wave-8F set."""
+    raw = str(agents_arg or "").strip()
+    if not raw:
+        return list(ALL_10_PARADIGMS) + (list(CGWM_ABLATION_VARIANTS) if include_ablations else [])
+    valid = set(ALL_WAVE11_ARENA_PARADIGMS) | set(CGWM_ABLATION_VARIANTS)
+    requested: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        name = token.strip()
+        if not name:
+            continue
+        if name not in valid:
+            raise ValueError(
+                f"Unknown agent {name!r} in --agents; "
+                f"valid={ALL_WAVE11_ARENA_PARADIGMS + CGWM_ABLATION_VARIANTS}"
+            )
+        if name not in seen:
+            requested.append(name)
+            seen.add(name)
+    if not requested:
+        raise ValueError("--agents resolved to an empty paradigm list")
+    return requested
+
+
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="Wave-8F Multi-Paradigm RL Frontier Arena Strict-FP32 Runner"
+        description="Wave-8F / Wave-11 Multi-Paradigm RL Frontier Arena Strict-FP32 Runner"
     )
     ap.add_argument("--data-dir", type=str, default=os.environ.get("MARS_TITAN_FULL_D3_DIR", ""))
     ap.add_argument("--markets", type=str, default="US,CN")
@@ -394,13 +445,24 @@ def main() -> None:
     ap.add_argument("--embargo-days", type=int, default=5)
     ap.add_argument("--min-mem-avail-gib", type=float, default=24.0)
     ap.add_argument("--include-ablations", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--agents",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated agent subset "
+            "(e.g. CGWM_CFRL_v2,CGWM_CFRL,PPO_Entregable2_Ref,DoubleDQN_Entregable2_Ref). "
+            "Defaults to all legacy Wave-8F paradigms (+ ablations) when omitted."
+        ),
+    )
+    ap.add_argument("--wsrl-warmup-rollouts", type=int, default=0)
     ap.add_argument("--synthetic-smoke", action="store_true")
     ap.add_argument(
         "--out-trace",
         type=str,
         default="docs/research/traces/wave8_rl_paradigm_arena_gpu_fp32.jsonl.gz",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     # Enforce strict IEEE FP32 (zero TF32 silent truncation!)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -410,9 +472,7 @@ def main() -> None:
     dev = torch.device(args.device)
     markets = [m.strip().upper() for m in args.markets.split(",") if m.strip()]
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
-    paradigms = list(ALL_10_PARADIGMS) + (
-        list(CGWM_ABLATION_VARIANTS) if args.include_ablations else []
-    )
+    paradigms = _resolve_paradigms(args.agents, include_ablations=bool(args.include_ablations))
 
     gpu_name = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "CPU"
     print(
@@ -459,6 +519,7 @@ def main() -> None:
             purge_days=int(args.purge_days),
             embargo_days=int(args.embargo_days),
             min_mem_avail_gib=float(args.min_mem_avail_gib),
+            wsrl_warmup_rollouts=int(args.wsrl_warmup_rollouts),
         )
         records.append(
             dict(
@@ -486,6 +547,7 @@ def main() -> None:
                 record_type="paired_bootstrap",
                 market=mkt,
                 cgwm_vs=res["paired_bootstrap_cgwm_vs_all"],
+                cgwm_v2_vs=res["paired_bootstrap_cgwm_v2_vs_all"],
             )
         )
 

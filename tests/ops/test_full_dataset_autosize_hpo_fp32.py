@@ -90,11 +90,12 @@ def _make_light_splits(
 
 def test_complete_29_model_registry_aliases_and_shared_sha256(tmp_path: Path) -> None:
     mod = _load_autosize()
-    assert len(mod.ALL_AUTOSIZE_CHAMPION_IDS) == 29
+    assert len(mod.ALL_AUTOSIZE_CHAMPION_IDS) == 36
     assert len(mod.CONSCIOUS_VARIATIONS) == 5
     assert len(mod.GAUGE_VARIATIONS) == 5
+    assert len(mod.APEX_SYNTHESIS_VARIATIONS) == 6
     assert set(mod.ALL_AUTOSIZE_CHAMPION_IDS) == set(mod.DEFAULT_FAMILY_LADDERS.keys())
-    # Exact parity with Stage-6 EXTENDED_CHAMPION_ORDER (29 total models!)
+    # Exact parity with Stage-6 EXTENDED_CHAMPION_ORDER (36 total models!)
     assert set(mod.ALL_AUTOSIZE_CHAMPION_IDS) == set(mod.tc.EXTENDED_CHAMPION_ORDER)
 
     # Every family ladder starts at 256..1536 including 640 (ZERO artificial cap at 1024!)
@@ -110,9 +111,11 @@ def test_complete_29_model_registry_aliases_and_shared_sha256(tmp_path: Path) ->
     assert mod.canonicalize_champion_id("3MEM_M7") == "3MEM_M7_crown"
     assert mod.canonicalize_champion_id("3MEM_M8") == "3MEM_M8_super_crown"
     assert mod.resolve_champion_list("ALL_EXTENDED") == mod.ALL_AUTOSIZE_CHAMPION_IDS
+    assert mod.resolve_champion_list("ALL_36") == mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert mod.resolve_champion_list("ALL_29") == mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert mod.resolve_champion_list("CONSCIOUS") == mod.CONSCIOUS_VARIATIONS
     assert mod.resolve_champion_list("GAUGE") == mod.GAUGE_VARIATIONS
+    assert mod.resolve_champion_list("APEX_SYNTHESIS") == mod.APEX_SYNTHESIS_VARIATIONS
 
     # Run all 29 models on the EXACT SAME immutable dataset_sha256 via deterministic val hook
     splits = _make_light_splits(market="US", n_train=24, n_val=6, n_cal=4, n_eval=6)
@@ -1395,5 +1398,202 @@ def test_wave9g_v9_preload_phys_dim_and_sm121_unified_memory_guard() -> None:
             assert gb["fits_vram_guard"] is True
             if mkt == "US" and d_val >= 256:
                 assert gb["gradient_checkpointing"] is True
+
+
+def test_wave11_unbiased_full_dataset_scaling_calibrator_v10_continuo_and_gates(
+    tmp_path: Path,
+) -> None:
+    """Wave-11: Unbiased D=256..2048+ calibrator, muP/CompleteP, N_eff, v10/v10_continuo gates."""
+    import json
+
+    mod = _load_autosize()
+
+    # 1) Exact muP (`lr / (D/128)`) + CompleteP (`1/sqrt(L/2)`) transfer math across D=256..2048
+    base_lr = 1.2e-3
+    for d_val in (256, 384, 512, 768, 1024, 1536, 2048):
+        for l_val in (2, 3, 4):
+            tr = mod.compute_mup_completep_transfer(
+                base_lr=base_lr, hidden_dim=d_val, backbone_layers=l_val
+            )
+            exp_mup = base_lr / (float(d_val) / 128.0)
+            assert tr["mup_hidden_lr"] == pytest.approx(exp_mup, rel=1e-5)
+            assert tr["input_and_router_lr"] == pytest.approx(base_lr, rel=1e-6)
+            assert tr["completep_residual_scale"] == pytest.approx(
+                (float(l_val) / 2.0) ** -0.5, rel=1e-5
+            )
+            if l_val > 2:
+                assert tr["completep_hidden_lr"] < tr["mup_hidden_lr"]
+
+    # 2) Full 24y (6,037d US / 4,372d CN) & 98y (1926-2023 US / 34y CN) effective sample size
+    #    and FAIL-CLOSED refusal of naive short-window extrapolation bias!
+    for mkt in ("US", "CN"):
+        ne_v8 = mod.compute_effective_sample_size(market=mkt, dataset_version="v8")
+        ne_v9 = mod.compute_effective_sample_size(market=mkt, dataset_version="v9")
+        ne_v10 = mod.compute_effective_sample_size(market=mkt, dataset_version="v10")
+        ne_cont = mod.compute_effective_sample_size(market=mkt, dataset_version="v10_continuo")
+        assert (
+            ne_cont["n_eff_total"]
+            > ne_v10["n_eff_total"]
+            > ne_v9["n_eff_total"]
+            > ne_v8["n_eff_total"]
+        )
+        assert ne_v10["short_to_full_n_eff_ratio"] > 5.0
+        assert ne_cont["short_to_full_n_eff_ratio"] > ne_v10["short_to_full_n_eff_ratio"]
+        exp_pre = mod.FULL_HISTORY_BENCHMARK_SESSIONS["century_pre"][mkt]
+        assert ne_cont["century_pre_sessions"] == exp_pre
+        with pytest.raises(ValueError, match="SHORT-WINDOW EXTRAPOLATION BIAS REFUSED"):
+            mod.compute_effective_sample_size(
+                market=mkt,
+                dataset_version="v10",
+                modern_sessions=756,
+                refuse_short_window_bias=True,
+            )
+
+    # 3) UnbiasedFullDatasetScalingCalibrator across D=256..2048+ (incl. 2560) on sm_120 & sm_121
+    widths_ext = (256, 384, 512, 768, 1024, 1536, 2048, 2560)
+    cal_us_v8 = mod.calibrate_unbiased_full_dataset_scaling(
+        market="US", dataset_version="v8", widths=widths_ext, base_lr=base_lr
+    )
+    cal_us_v9 = mod.calibrate_unbiased_full_dataset_scaling(
+        market="US", dataset_version="v9", widths=widths_ext, base_lr=base_lr
+    )
+    cal_us_v10 = mod.calibrate_unbiased_full_dataset_scaling(
+        market="US", dataset_version="v10", widths=widths_ext, base_lr=base_lr
+    )
+    cal_us_cont = mod.calibrate_unbiased_full_dataset_scaling(
+        market="US", dataset_version="v10_continuo", widths=widths_ext, base_lr=base_lr
+    )
+    assert (
+        cal_us_cont["intrinsic_erank_ceiling"]
+        > cal_us_v10["intrinsic_erank_ceiling"]
+        > cal_us_v9["intrinsic_erank_ceiling"]
+        > cal_us_v8["intrinsic_erank_ceiling"]
+    )
+    assert cal_us_cont["recommended_width"] >= cal_us_v10["recommended_width"]
+    assert cal_us_cont["recommended_mup_lr"] == pytest.approx(
+        base_lr / (float(cal_us_cont["recommended_width"]) / 128.0), rel=1e-5
+    )
+    assert cal_us_cont["max_feasible_width_tested"] >= 2048
+
+    # Monotonic eRank saturation with D at fixed L=3, and VRAM <= 84 GB on sm_120
+    l3_rows = [r for r in cal_us_cont["grid_table"] if r["backbone_layers"] == 3]
+    l3_eranks = [r["predicted_erank"] for r in l3_rows]
+    assert l3_eranks == sorted(l3_eranks) and l3_eranks[-1] > l3_eranks[0]
+    row_2048 = next(r for r in l3_rows if r["hidden_dim"] == 2048)
+    assert row_2048["fits_vram_guard"] is True
+    assert row_2048["est_total_vram_gb"] <= 84.0
+    assert row_2048["gradient_checkpointing"] is True
+    assert row_2048["session_streaming_backend"] == "ZeroCopySessionStore"
+
+    # DGX GB10 (sm_121) strictly capped <= 54.0 GB & W=1 on v10_continuo
+    cal_gb10 = mod.calibrate_unbiased_full_dataset_scaling(
+        market="US",
+        dataset_version="v10_continuo",
+        hardware_target="sm_121",
+        widths=(256, 512, 1024, 1536, 2048),
+    )
+    assert cal_gb10["usable_vram_cap_gb"] <= 54.0
+    assert cal_gb10["recommended_mps_workers"] == 1
+    assert cal_gb10["recommended_vram_guard"]["est_total_vram_gb"] <= 54.0
+
+    # 4) Adaptive learning + strict FP32 + gross_floor >= 0.65 + 20 anti-cheat gates contract
+    contract = mod.validate_adaptive_learning_and_anticheat_contract(
+        stop_mode="adaptive_learning",
+        gross_floor=0.65,
+        precision="fp32_strict",
+        max_epochs_safety=500,
+    )
+    assert contract["no_fixed_epoch_limit"] is True
+    assert contract["anti_cheat_gates_count"] == 20
+    assert len(contract["anti_cheat_gate_ids"]) == 20
+    with pytest.raises(ValueError, match="adaptive_learning"):
+        mod.validate_adaptive_learning_and_anticheat_contract(stop_mode="fixed")
+    with pytest.raises(ValueError, match="gross_floor"):
+        mod.validate_adaptive_learning_and_anticheat_contract(gross_floor=0.64)
+    with pytest.raises(ValueError, match="fp32_strict"):
+        mod.validate_adaptive_learning_and_anticheat_contract(precision="bf16")
+
+    # 5) _load_and_verify_master_v8_meta fail-closed v10 / v10_continuo + matriz_entrenamiento
+    v10_root = tmp_path / "v10_continuo_meta" / "US" / "matriz_entrenamiento"
+    v10_root.mkdir(parents=True)
+    (v10_root / "master_v8_manifest_US.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "master_multimodal_v10_sota_v1",
+                "market": "US",
+                "max_epoch_day": 19720,
+                "max_date": "2023-12-29",
+                "gates_passed": True,
+                "dataset_sha256": "d4" * 32,
+                "dataset_era_mode": "continuo_1926_2023",
+                "continuous_century_extension": {"prepended_sessions": 19611},
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_ok = mod._load_and_verify_master_v8_meta(
+        tmp_path / "v10_continuo_meta",
+        market="US",
+        expected_dataset_version="v10_continuo",
+    )
+    assert meta_ok is not None and meta_ok["schema_version"] == "master_multimodal_v10_sota_v1"
+    with pytest.raises(ValueError, match="era mismatch"):
+        mod._load_and_verify_master_v8_meta(
+            tmp_path / "v10_continuo_meta", market="US", expected_dataset_version="v10"
+        )
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        mod._load_and_verify_master_v8_meta(
+            tmp_path / "v10_continuo_meta", market="US", expected_dataset_version="v9"
+        )
+
+    # 6) CLI --calibrate-scaling-only end-to-end on CPU
+    out_cal_dir = tmp_path / "cal_out"
+    rc = mod.main(
+        [
+            "--calibrate-scaling-only",
+            "--market",
+            "US",
+            "--master-dataset-version",
+            "v10_continuo",
+            "--hardware-target",
+            "sm_120",
+            "--champions",
+            "F1_super_champ,F5_apex_ultimate_sota",
+            "--gross-floor",
+            "0.65",
+            "--stop-mode",
+            "adaptive_learning",
+            "--max-epochs-safety",
+            "500",
+            "--output-dir",
+            str(out_cal_dir),
+        ]
+    )
+    assert rc == 0
+    out_cal = out_cal_dir / "unbiased_scaling_calibration_US_v10_continuo.json"
+    payload = json.loads(out_cal.read_text(encoding="utf-8"))
+    assert payload["master_dataset_version"] == "v10_continuo"
+    assert payload["schema_version"] == "master_multimodal_v10_sota_v1"
+    assert set(payload["champions"].keys()) == {"F1_super_champ", "F5_apex_ultimate_sota"}
+    for cid, crep in payload["champions"].items():
+        assert crep["recommended_width"] in mod.UNBIASED_SCALING_WIDTH_GRID, cid
+        assert crep["convergence_and_anticheat_contract"]["stop_mode"] == "adaptive_learning"
+        assert crep["convergence_and_anticheat_contract"]["anti_cheat_gates_count"] == 20
+
+    # 7) CLI --enable-completedp & --enable-apex-synthesis parsing + 36/36 registry parity
+    ns_cdp = mod.parse_args(
+        ["--enable-completedp", "--completedp-depth-alpha", "1.0", "--enable-apex-synthesis"]
+    )
+    assert ns_cdp.enable_completedp is True
+    assert ns_cdp.enable_apex_synthesis is True
+    assert ns_cdp.completedp_depth_alpha == pytest.approx(1.0)
+    ns_no_cdp = mod.parse_args(["--no-enable-completedp", "--no-enable-apex-synthesis"])
+    assert ns_no_cdp.enable_completedp is False
+    assert ns_no_cdp.enable_apex_synthesis is False
+    assert len(mod.resolve_champion_list("ALL_36")) == 36
+    assert "F2_holonic_apex" in mod.ALL_AUTOSIZE_CHAMPION_IDS
+    assert "F5_apex_synthesis" in mod.ALL_AUTOSIZE_CHAMPION_IDS
+    assert "3MEM_M8_apex_synthesis" in mod.ALL_AUTOSIZE_CHAMPION_IDS
+
 
 

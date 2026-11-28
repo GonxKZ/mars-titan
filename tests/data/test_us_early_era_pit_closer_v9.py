@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import datetime
 import json
+import socket
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -43,14 +45,18 @@ from mars_titan.data.us_early_era_pit_closer_v9 import (
     align_mda_10k_to_panel,
     align_prexbrl_10k_fundamentals_to_panel,
     build_kl3m_byte_decoder,
+    compute_causal_adv_63d_panel,
     compute_early_era_year_by_year_audit,
     decode_kl3m_tokens,
+    detect_document_financial_scale,
     detect_latest_year_column,
     detect_table_scale,
+    disambiguate_prexbrl_scale_causal,
     extract_doc_latest_anchor_epoch,
     map_ecall_date_plus1_trading_day,
     map_sec_8k_filed_plus1d,
     match_edgar_corpus_filing_date,
+    merge_mda_10k_panels_pit,
     parse_prexbrl_10k_financials,
     parse_sec_master_idx_10k_index,
     score_mda_10k_loughran_mcdonald,
@@ -60,6 +66,17 @@ from mars_titan.data.us_historical_pit_harvester_v9 import (
     US_SEC_FUND_CONCEPT_NAMES,
     map_news_timestamp_pit_us,
 )
+
+
+@pytest.fixture(autouse=True)
+def _block_all_network_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforce 100% hermetic offline execution (ZERO network calls in tests!)."""
+
+    def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Network access is strictly forbidden in hermetic unit tests!")
+
+    monkeypatch.setattr(socket, "create_connection", _forbidden)
+    monkeypatch.setattr(socket.socket, "connect", _forbidden)
 
 
 def _make_weekdays(start: str, end: str) -> tuple[list[str], np.ndarray]:
@@ -633,3 +650,508 @@ def test_w9f_p2_accounting_nan_le_and_tz_aware_bloomberg_timestamp(
     assert st["n_intraday_same_day"] == 0
     assert counts[dates.index("2011-10-06"), 0] == 0
     assert counts[dates.index("2011-10-07"), 0] == 1
+
+
+def test_w10_mda_2000_2023_causal_merge_and_modern_item7_extraction() -> None:
+    """Wave-10 regressions: strictly causal 2000-2009 + 2010-2023 MD&A merge & modern 10-K/20-F."""
+    import mars_titan.data.us_early_era_pit_closer_v9 as mod
+
+    dates, epochs = _make_weekdays("2009-01-02", "2023-12-29")
+    # Base 2000-2011 filings (2009 and 2010 filings)
+    f09 = _iso_to_epoch_day("2009-02-25")
+    f10 = _iso_to_epoch_day("2010-02-25")
+    f22 = _iso_to_epoch_day("2022-02-24")
+    f23 = _iso_to_epoch_day("2023-02-23")
+
+    base_al = align_mda_10k_to_panel(
+        {
+            "AAPL": [
+                Mda10KRecord(
+                    "AAPL", "320193", "a09", f09, f09 + 1, 0.10, 0.01, 0.005, 100, "edgar_corpus"
+                ),
+                Mda10KRecord(
+                    "AAPL", "320193", "a10", f10, f10 + 1, 0.20, 0.02, 0.006, 200, "edgar_corpus"
+                ),
+            ]
+        },
+        ["AAPL"],
+        epochs,
+        max_carry_days=460,
+    )
+    # Extension 2010-2023 filings (starts at 2010 so 2010 delta=0.0, plus 2022 & 2023 live OOS!)
+    ext_al = align_mda_10k_to_panel(
+        {
+            "AAPL": [
+                Mda10KRecord(
+                    "AAPL", "320193", "a10", f10, f10 + 1, 0.22, 0.02, 0.006, 200, "edgar_corpus"
+                ),
+                Mda10KRecord(
+                    "AAPL", "320193", "a22", f22, f22 + 1, -0.15, 0.03, 0.012, 300, "kl3m_10k"
+                ),
+                Mda10KRecord(
+                    "AAPL", "320193", "a23", f23, f23 + 1, 0.35, 0.015, 0.009, 600, "kl3m_10k"
+                ),
+            ]
+        },
+        ["AAPL"],
+        epochs,
+        max_carry_days=460,
+    )
+
+    merged = merge_mda_10k_panels_pit(
+        base_features=base_al["mda_10k_features"],
+        base_mask=base_al["mda_observed_mask"],
+        base_filing_day_mask=base_al["mda_filing_day_mask"],
+        ext_features=ext_al["mda_10k_features"],
+        ext_mask=ext_al["mda_observed_mask"],
+        ext_filing_day_mask=ext_al["mda_filing_day_mask"],
+        session_epochs=epochs,
+    )
+    assert merged["audit"]["n_lookahead_violations"] == 0
+    assert merged["audit"]["n_nan_or_inf"] == 0
+
+    # 1. Pre-2010 base filing is preserved verbatim
+    i09 = dates.index("2009-02-26")
+    assert merged["mda_observed_mask"][i09, 0] == 1
+    assert merged["mda_10k_features"][i09, 0, 0] == pytest.approx(0.10)
+
+    # 2. On 2010 tie, ext tone (0.22) is chosen & base 2009->2010 delta log(2) preserved!
+    i10 = dates.index("2010-02-26")
+    assert merged["mda_observed_mask"][i10, 0] == 1
+    assert merged["mda_10k_features"][i10, 0, 0] == pytest.approx(0.22)
+    assert merged["mda_10k_features"][i10, 0, 3] == pytest.approx(np.log(2.0), rel=1e-4)
+
+    # 3. 2023 OOS is LIVE with strict t+1 PIT (2023-02-23 carries 2022; 2023-02-24 flips to 2023!)
+    i23_filed = dates.index("2023-02-23")
+    i23_avail = dates.index("2023-02-24")
+    assert merged["mda_10k_features"][i23_filed, 0, 0] == pytest.approx(-0.15)
+    assert merged["mda_10k_features"][i23_avail, 0, 0] == pytest.approx(0.35)
+    assert merged["mda_10k_features"][i23_avail, 0, 3] == pytest.approx(np.log(2.0), rel=1e-4)
+    assert merged["mda_filing_day_mask"][i23_avail, 0] == 1
+    assert merged["mda_observed_mask"][-1, 0] == 1
+
+    # 4. Future-mutation causality check: corrupting ext after t_cut changes NOTHING on [:t_cut+1]!
+    t_cut = dates.index("2022-06-01")
+    ef_mut = ext_al["mda_10k_features"].copy()
+    em_mut = ext_al["mda_observed_mask"].copy()
+    ed_mut = ext_al["mda_filing_day_mask"].copy()
+    ef_mut[t_cut + 1 :] = 9.9
+    em_mut[t_cut + 1 :] = 1
+    ed_mut[t_cut + 1 :] = 1
+    merged_mut = merge_mda_10k_panels_pit(
+        base_features=base_al["mda_10k_features"],
+        base_mask=base_al["mda_observed_mask"],
+        base_filing_day_mask=base_al["mda_filing_day_mask"],
+        ext_features=ef_mut,
+        ext_mask=em_mut,
+        ext_filing_day_mask=ed_mut,
+        session_epochs=epochs,
+    )
+    assert float(
+        np.max(
+            np.abs(
+                merged["mda_10k_features"][: t_cut + 1]
+                - merged_mut["mda_10k_features"][: t_cut + 1]
+            )
+        )
+    ) == 0.0
+
+    # 5. Modern 10-K (no space after `Item 1A.`) & Form 20-F (Item 5 & Item 3.D) extraction
+    doc_modern = (
+        "Item 1A.Risk Factors\n"
+        + ("Substantial litigation risk and market uncertainty affect operations. " * 25)
+        + "\nItem 2. Properties\n"
+        + "Management’s Discussion and Analysis of Financial Condition and Results of Operations\n"
+        + ("Revenue growth and operating profit improved substantially across segments. " * 30)
+        + "\nItem 8. Financial Statements\n"
+    )
+    mda_m, rsk_m = mod._extract_item7_item1a_from_full_10k(doc_modern)
+    assert len(mda_m) >= 1200 and len(rsk_m) >= 600
+
+    doc_20f = (
+        "Item 3.D. Risk Factors\n"
+        + ("Foreign currency volatility and regulatory litigation risk remain elevated. " * 25)
+        + "\nItem 4. Information on the Company\n"
+        + "Item 5. Operating and Financial Review and Prospects\n"
+        + ("Strong demand and resilient revenue margins supported cash flow expansion. " * 30)
+        + "\nItem 6. Directors, Senior Management and Employees\n"
+    )
+    mda_20, rsk_20 = mod._extract_item7_item1a_from_full_10k(doc_20f)
+    assert len(mda_20) >= 800 and len(rsk_20) >= 600
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave-10F P0-4 Regressions: Scale Detection, Document Scale & Causal Guard
+# ---------------------------------------------------------------------------
+
+
+def test_p04_expanded_table_scale_phrasings_and_nearest_precedence() -> None:
+    """Verify P0-4 real-world SEC/IFRS unit phrasings, share masking, and nearest-match win."""
+    # Exact SEC/IFRS header phrasings that previously failed on XOM/CVX/COP/BP/UL/NVS/TD/BBVA/LYB
+    assert detect_table_scale("(Millions of Dollars)") == (1e6, 1e6)
+    assert detect_table_scale("(Millions of US dollars, unless otherwise noted)") == (1e6, 1e6)
+    assert detect_table_scale("(Millions of Dollars, except per share amounts)") == (1e6, 1.0)
+    assert detect_table_scale("($ millions)") == (1e6, 1e6)
+    assert detect_table_scale("Key statistics $ million 2006 2005") == (1e6, 1e6)
+    assert detect_table_scale("Consolidated balance sheet € million") == (1e6, 1e6)
+    assert detect_table_scale("(Millions of Euros)") == (1e6, 1e6)
+    assert detect_table_scale("(Millions of Canadian dollars)") == (1e6, 1e6)
+    assert detect_table_scale("(Thousands, except per share amounts)") == (1e3, 1.0)
+    assert detect_table_scale("(In 000's, except per share data)") == (1e3, 1.0)
+    assert detect_table_scale("($000)") == (1e3, 1e3)
+    assert detect_table_scale("(Dollars in millions, shares in thousands)") == (1e6, 1e3)
+
+    # Nearest-to-table precedence: earlier prose mentioning "in billions" MUST NOT override
+    # "(In thousands, except per share data)" right above the table!
+    mixed_ctx = (
+        "Global industry capital expenditures in billions of dollars grew rapidly.\n"
+        "CONSOLIDATED BALANCE SHEETS\n"
+        "(In thousands, except per share data)\n"
+    )
+    assert detect_table_scale(mixed_ctx) == (1e3, 1.0)
+
+    # Prose dollar amounts like "$500 million" or "$1.2 billion" MUST NOT trigger table scale!
+    assert detect_table_scale("Revenue grew by $500 million and debt was $1.2 billion.") == (
+        1.0,
+        1.0,
+    )
+
+
+def test_p04_extended_context_doc_scale_split_carry_and_noncontrolling_exclusion() -> None:
+    """Verify 25-line context, split-table carry, doc-level scale, & noncontrolling NI filter."""
+    idx = {name: i for i, name in enumerate(US_SEC_FUND_CONCEPT_NAMES)}
+    f_ep = _iso_to_epoch_day("2008-02-28")
+
+    # 1. XOM-style: "(millions of dollars)" 16 lines above Balance Sheet + noncontrolling NI line
+    spacer_lines = "\n".join(f"Note line {k}" for k in range(15))
+    xom_md = f"""
+CONSOLIDATED BALANCE SHEETS
+(millions of dollars)
+{spacer_lines}
+|  | Dec 31, 2007 | Dec 31, 2006 |
+| --- | --- | --- |
+| Cash and cash equivalents | $ 33,981 | $ 28,244 |
+| Total current assets | 85,963 | 75,777 |
+| Total assets | $ 242,082 | $ 219,015 |
+| Total current liabilities | 58,312 | 48,817 |
+| Total liabilities | 120,320 | 105,171 |
+| Total shareholders' equity | 121,762 | 113,844 |
+
+CONSOLIDATED STATEMENT OF INCOME
+|  | 2007 | 2006 |
+| --- | --- | --- |
+| Total revenues and other income | $ 404,552 | $ 377,635 |
+| Net income attributable to noncontrolling interests | 938 | 810 |
+| Net income attributable to ExxonMobil | 40,610 | 39,500 |
+
+CONSOLIDATED STATEMENT OF CASH FLOWS
+|  | 2007 | 2006 |
+| --- | --- | --- |
+| Net cash provided by operating activities | $ 52,002 | $ 49,286 |
+"""
+    rec_xom = parse_prexbrl_10k_financials(
+        xom_md,
+        ticker="XOM",
+        cik="34088",
+        accn="0001193125-08-043350",
+        form="10-K",
+        filed_epoch=f_ep,
+        available_epoch=f_ep + 1,
+    )
+    assert rec_xom is not None
+    assert rec_xom.scale_used == pytest.approx(1e6)
+    assert rec_xom.values[idx["assets"]] == pytest.approx(242_082e6)
+    assert rec_xom.values[idx["revenues"]] == pytest.approx(404_552e6)
+    # Noncontrolling interests (938) MUST be skipped; ExxonMobil NI (40,610) MUST be captured!
+    assert rec_xom.values[idx["net_income_loss"]] == pytest.approx(40_610e6)
+    assert rec_xom.values[idx["operating_cash_flow"]] == pytest.approx(52_002e6)
+
+    # 2. Split Item 6 tables: Income table declares (In thousands), Balance Sheet Data omits it
+    split_item6 = """
+ITEM 6. SELECTED FINANCIAL DATA
+|  | 2001 | 2000 |
+| --- | --- | --- |
+|  | (In thousands, except per share data) |  |
+| Net revenues | $ 1,371,390 | $ 735,264 |
+| Net income | $ 177,145 | $ 99,865 |
+
+Balance Sheet Data:
+|  | 2001 | 2000 |
+| --- | --- | --- |
+| Total assets | $ 1,503,174 | $ 1,016,902 |
+| Total liabilities | 730,000 | 611,000 |
+| Total stockholders' equity | 773,174 | 405,902 |
+"""
+    rec_nvda = parse_prexbrl_10k_financials(
+        split_item6,
+        ticker="NVDA",
+        cik="1045810",
+        accn="0000912057-02-020000",
+        form="10-K",
+        filed_epoch=_iso_to_epoch_day("2002-05-14"),
+        available_epoch=_iso_to_epoch_day("2002-05-15"),
+    )
+    assert rec_nvda is not None
+    assert rec_nvda.scale_used == pytest.approx(1e3)
+    assert rec_nvda.values[idx["assets"]] == pytest.approx(1_503_174e3)
+
+    # 3. Document-level financial-statement unit declaration rescues unitless Balance Sheet
+    doc_decl = """
+ITEM 8. FINANCIAL STATEMENTS
+Unless otherwise stated, all dollar amounts in Consolidated Financial Statements are in millions.
+
+CONSOLIDATED BALANCE SHEETS
+|  | 2006 | 2005 |
+| --- | --- | --- |
+| Total assets | $ 132,628 | $ 125,833 |
+| Total liabilities | 63,693 | 63,157 |
+| Total stockholders' equity | 68,935 | 62,676 |
+"""
+    assert detect_document_financial_scale(doc_decl) == (1e6, 1.0)
+    rec_cvx = parse_prexbrl_10k_financials(
+        doc_decl,
+        ticker="CVX",
+        cik="93410",
+        accn="0000950149-07-000100",
+        form="10-K",
+        filed_epoch=_iso_to_epoch_day("2007-02-28"),
+        available_epoch=_iso_to_epoch_day("2007-03-01"),
+    )
+    assert rec_cvx is not None
+    assert rec_cvx.scale_used == pytest.approx(1e6)
+    assert rec_cvx.values[idx["assets"]] == pytest.approx(132_628e6)
+
+    # 4. Exact-dollar micro-cap without unit declaration MUST stay unscaled (1.0)!
+    exact_md = """
+CONSOLIDATED BALANCE SHEETS
+|  | 2009 | 2008 |
+| --- | --- | --- |
+| Total assets | $ 7,435,693 | $ 14,119,089 |
+| Total liabilities | 2,435,693 | 4,119,089 |
+| Total stockholders' equity | 5,000,000 | 10,000,000 |
+"""
+    rec_micro = parse_prexbrl_10k_financials(
+        exact_md,
+        ticker="MICR",
+        cik="1402281",
+        accn="0001354488-10-000602",
+        form="10-K",
+        filed_epoch=_iso_to_epoch_day("2010-03-02"),
+        available_epoch=_iso_to_epoch_day("2010-03-03"),
+    )
+    assert rec_micro is not None
+    assert rec_micro.scale_used == pytest.approx(1.0)
+    assert rec_micro.values[idx["assets"]] == pytest.approx(7_435_693.0)
+
+    # 5. PLUG/RGEN/HEI/ABR trap: Item 6 Selected Financial Data is (In thousands), while Item 8
+    #    Consolidated Balance Sheets is in EXACT DOLLARS (7+ digits, no unit header), preceded by
+    #    prose mentioning "millions of dollars" -> MUST stay exact dollars (NOT 1,000x inflated!).
+    mixed_item6_item8 = """
+ITEM 6. SELECTED FINANCIAL DATA
+(In thousands, except per share data)
+|  | 2010 | 2009 |
+| --- | --- | --- |
+| Total revenues | $ 41,200 | $ 35,100 |
+| Total assets | 72,294 | 71,420 |
+
+ITEM 7. MD&A
+The company has incurred millions of dollars of operating losses and thousands of dollars of fees.
+We continue to invest in clinical research programs over multiple years with major uncertainty.
+Additional paragraph line 1.
+Additional paragraph line 2.
+Additional paragraph line 3.
+Additional paragraph line 4.
+Additional paragraph line 5.
+Additional paragraph line 6.
+Additional paragraph line 7.
+Additional paragraph line 8.
+Additional paragraph line 9.
+
+CONSOLIDATED BALANCE SHEETS
+|  | March 31, 2011 | March 31, 2010 |
+| --- | --- | --- |
+| Cash and cash equivalents | $ 61,503,000 | $ 59,146,000 |
+| Total assets | $ 72,293,990 | $ 71,420,100 |
+| Total liabilities | 12,293,990 | 11,420,100 |
+| Total stockholders' equity | 60,000,000 | 60,000,000 |
+"""
+    rec_rgen = parse_prexbrl_10k_financials(
+        mixed_item6_item8,
+        ticker="RGEN",
+        cik="730272",
+        accn="0001193125-11-161000",
+        form="10-K",
+        filed_epoch=_iso_to_epoch_day("2011-06-09"),
+        available_epoch=_iso_to_epoch_day("2011-06-10"),
+    )
+    assert rec_rgen is not None
+    assert rec_rgen.scale_used == pytest.approx(1.0)
+    assert rec_rgen.values[idx["assets"]] == pytest.approx(72_293_990.0)
+
+
+def test_p04_causal_scale_disambiguation_quarantine_and_zero_future_leakage(
+    tmp_path: Path,
+) -> None:
+    """Verify strictly causal ADV_63d + prior-filing scale disambiguation & zero lookahead."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    dates, epochs = _make_weekdays("2000-01-03", "2004-06-30")
+    t_len = len(dates)
+    tickers = ["XOM", "WMT", "NVDA", "TINY", "MUFG", "COP"]
+    n_a = len(tickers)
+    idx = {name: i for i, name in enumerate(US_SEC_FUND_CONCEPT_NAMES)}
+
+    # Build a hermetic prepared-v3.1 fixture for compute_causal_adv_63d_panel causality test!
+    prep_us = tmp_path / "prepared-v3.1" / "prepared" / "US"
+    adv_targets = {
+        "XOM": 200e6,  # $200M/day ADV -> $153K raw assets MUST rescale by 1e6 -> $153B!
+        "WMT": 300e6,  # $300M/day ADV
+        "NVDA": 67e6,  # $67M/day ADV -> clean $202M (A/ADV=3.0, scale=1e3) MUST stay $202M!
+        "COP": 60e6,  # $60M/day ADV
+    }
+    for tk, target_dv in adv_targets.items():
+        tk_dir = prep_us / tk
+        tk_dir.mkdir(parents=True, exist_ok=True)
+        # Include a forbidden 2024-01-02 row to verify < 2024 seal filtering!
+        s_col = list(dates) + ["2024-01-02"]
+        c_col = [50.0] * len(dates) + [999999.0]
+        v_col = [target_dv / 50.0] * len(dates) + [999999999.0]
+        pq.write_table(
+            pa.table({"session": s_col, "close": c_col, "volume": v_col}),
+            tk_dir / "prices.parquet",
+        )
+
+    adv_panel = compute_causal_adv_63d_panel(tickers, dates, tmp_path, market="US", max_workers=2)
+    assert adv_panel.shape == (t_len, n_a)
+    # Day 0 MUST be NaN (strictly lagged < t -> zero same-day leakage!)
+    assert np.isnan(adv_panel[0, tickers.index("XOM")])
+    assert adv_panel[70, tickers.index("XOM")] == pytest.approx(200e6, rel=1e-6)
+    assert np.isnan(adv_panel[70, tickers.index("TINY")])
+
+    def _mk(
+        tk: str,
+        filed: str,
+        accn: str,
+        assets: float,
+        scale_used: float,
+        *,
+        form: str = "10-K",
+        rev: float | None = None,
+        shares: float | None = 1e9,
+    ) -> PreXbrl10KFinancialRecord:
+        f_ep = _iso_to_epoch_day(filed)
+        vals: list[float | None] = [None] * len(US_SEC_FUND_CONCEPT_NAMES)
+        vals[idx["assets"]] = assets
+        vals[idx["liabilities"]] = 0.55 * assets
+        vals[idx["stockholders_equity"]] = 0.45 * assets
+        vals[idx["revenues"]] = rev if rev is not None else 1.2 * assets
+        vals[idx["net_income_loss"]] = 0.08 * assets
+        vals[idx["operating_cash_flow"]] = 0.12 * assets
+        vals[idx["common_stock_shares_outstanding"]] = shares
+        return PreXbrl10KFinancialRecord(
+            ticker=tk,
+            cik="1",
+            accn=accn,
+            form=form,
+            filed_epoch=f_ep,
+            available_epoch=f_ep + 1,
+            fiscal_year=int(filed[:4]) - 1,
+            scale_used=scale_used,
+            values=vals,
+            accounting_identity_error=0.0,
+            liabilities_implied=False,
+            source="kl3m_10k",
+        )
+
+    records: dict[str, list[PreXbrl10KFinancialRecord]] = {
+        # XOM: ALL filings unscaled by 1e6 -> first filing rescued via causal ADV_63d, second via
+        # prior filing, share count untouched!
+        "XOM": [
+            _mk("XOM", "2001-03-15", "xom01", 153_000.0, 1.0, shares=6.8e9),
+            _mk("XOM", "2002-03-15", "xom02", 174_000.0, 1.0, shares=6.7e9),
+        ],
+        # WMT: $70.35B -> $78.1K (missed 1e6) -> $83.5B -> middle rescued by prior filing!
+        "WMT": [
+            _mk("WMT", "2000-04-17", "wmt00", 70.35e9, 1e6),
+            _mk("WMT", "2001-04-10", "wmt01", 78_100.0, 1.0),
+            _mk("WMT", "2002-04-15", "wmt02", 83.5e9, 1e6),
+        ],
+        # NVDA: $202M (clean high-turnover A/ADV=3.0, scale=1e3 -> untouched!),
+        #       $1.02B -> $1.50M (missed 1e3 -> rescued to $1.50B!) -> $1.62B
+        "NVDA": [
+            _mk("NVDA", "2000-03-14", "nv00", 202e6, 1e3),
+            _mk("NVDA", "2001-04-27", "nv01", 1.02e9, 1e3),
+            _mk("NVDA", "2002-05-14", "nv02", 1.503e6, 1.0),
+            _mk("NVDA", "2003-04-25", "nv03", 1.62e9, 1e3),
+        ],
+        # TINY: $25K (< $100K) with no ADV -> QUARANTINED!
+        "TINY": [_mk("TINY", "2001-03-15", "tiny01", 25_000.0, 1.0)],
+        # MUFG: $95T (> $6T unconverted JPY 20-F) -> QUARANTINED!
+        "MUFG": [_mk("MUFG", "2003-09-29", "mufg03", 95e12, 1e6)],
+        # COP: primary 10-K ($143B) + Rule 3-09 10-K/A investee ($71.5B) 45d later -> drop!
+        "COP": [
+            _mk("COP", "2003-02-25", "cop03", 143e9, 1e6, form="10-K"),
+            _mk("COP", "2003-04-15", "cop03a", 71.5e9, 1e6, form="10-K/A"),
+        ],
+    }
+
+    repaired, sg_stats = disambiguate_prexbrl_scale_causal(
+        records, tickers, epochs, adv_63d=adv_panel
+    )
+    assert sg_stats["n_rescaled_adv_1e6"] >= 1
+    assert sg_stats["n_rescaled_prior_1e6"] >= 1
+    assert sg_stats["n_rescaled_prior_1e3"] >= 1
+    assert sg_stats["n_quarantined_lt_100k"] == 1
+    assert sg_stats["n_quarantined_gt_6t"] == 1
+    assert sg_stats["n_quarantined_amendment_investee"] == 1
+
+    # XOM restored to exact $153B & $174B, revenues scaled in lockstep, shares UNTOUCHED!
+    assert [r.values[idx["assets"]] for r in repaired["XOM"]] == pytest.approx([153e9, 174e9])
+    assert repaired["XOM"][0].values[idx["revenues"]] == pytest.approx(1.2 * 153e9)
+    assert repaired["XOM"][0].values[idx["common_stock_shares_outstanding"]] == pytest.approx(6.8e9)
+    # Accounting identity preserved identically after 1e6 rescaling!
+    a0 = float(repaired["XOM"][0].values[idx["assets"]] or 0.0)
+    l0 = float(repaired["XOM"][0].values[idx["liabilities"]] or 0.0)
+    e0 = float(repaired["XOM"][0].values[idx["stockholders_equity"]] or 0.0)
+    assert abs(a0 - (l0 + e0)) / a0 == pytest.approx(0.0)
+
+    # WMT restored to smooth $70.35B -> $78.1B -> $83.5B
+    assert [r.values[idx["assets"]] for r in repaired["WMT"]] == pytest.approx(
+        [70.35e9, 78.1e9, 83.5e9]
+    )
+    # NVDA 2000 clean $202M untouched; 2002 $1.503M rescued to $1.503B!
+    assert [r.values[idx["assets"]] for r in repaired["NVDA"]] == pytest.approx(
+        [202e6, 1.02e9, 1.503e9, 1.62e9]
+    )
+    # Quarantined records dropped cleanly
+    assert "TINY" not in repaired
+    assert "MUFG" not in repaired
+    assert len(repaired["COP"]) == 1 and repaired["COP"][0].values[idx["assets"]] == pytest.approx(
+        143e9
+    )
+
+    # STRICT ZERO-LOOKAHEAD FUTURE-MUTATION PROOF:
+    # Corrupting future ADV_63d after t_cut AND injecting extreme future filings after t_cut
+    # MUST change ZERO bits on panel[:t_cut + 1]!
+    t_cut = dates.index("2002-06-03")
+    base_al = align_prexbrl_10k_fundamentals_to_panel(
+        records, tickers, epochs, adv_63d=adv_panel, max_carry_days=460
+    )
+    adv_mut = adv_panel.copy()
+    adv_mut[t_cut + 1 :, :] = 1e15
+    rec_mut = {k: list(v) for k, v in records.items()}
+    rec_mut["XOM"].append(_mk("XOM", "2003-03-14", "xom03_fut", 9.9e11, 1e6))
+    rec_mut["WMT"].append(_mk("WMT", "2003-04-14", "wmt03_fut", 500.0, 1.0))
+    mut_al = align_prexbrl_10k_fundamentals_to_panel(
+        rec_mut, tickers, epochs, adv_63d=adv_mut, max_carry_days=460
+    )
+    assert np.array_equal(
+        base_al["fundamentals"][: t_cut + 1], mut_al["fundamentals"][: t_cut + 1]
+    )
+    assert np.array_equal(
+        base_al["real_prexbrl_fund_mask"][: t_cut + 1],
+        mut_al["real_prexbrl_fund_mask"][: t_cut + 1],
+    )
+    assert base_al["audit"]["n_lookahead_violations"] == 0
+    assert base_al["audit"]["n_nan_or_inf"] == 0

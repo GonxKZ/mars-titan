@@ -215,6 +215,7 @@ CHAMPION_ORDER: tuple[str, ...] = (
 
 HOLONIC_VARIATION_ORDER: tuple[str, ...] = (
     "F2_holonic_multiscale",
+    "F2_holonic_apex",
     "F5_apex_holonic",
 )
 
@@ -252,6 +253,15 @@ GAUGE_VARIATION_ORDER: tuple[str, ...] = (
     "F5_apex_gauge",
 )
 
+APEX_SYNTHESIS_VARIATION_ORDER: tuple[str, ...] = (
+    "F1_apex_synthesis",
+    "F2_apex_synthesis",
+    "F3_apex_synthesis",
+    "F4_apex_synthesis",
+    "F5_apex_synthesis",
+    "3MEM_M8_apex_synthesis",
+)
+
 EXTENDED_CHAMPION_ORDER: tuple[str, ...] = (
     *CHAMPION_ORDER,
     *HOLONIC_VARIATION_ORDER,
@@ -260,6 +270,7 @@ EXTENDED_CHAMPION_ORDER: tuple[str, ...] = (
     *INTERLOOP_VARIATION_ORDER,
     *CONSCIOUS_VARIATION_ORDER,
     *GAUGE_VARIATION_ORDER,
+    *APEX_SYNTHESIS_VARIATION_ORDER,
 )
 
 HARD_GROSS_FLOOR_MIN: float = 0.65
@@ -373,12 +384,14 @@ class SuperChampionSpec:
     use_grpo_loto_loss: bool
     w_grpo_loto: float
     use_holonic_multiscale: bool = False
+    use_holonic_apex: bool = False
     use_arsenal32: bool = False
     use_extreme_noise_filter: bool = False
     use_regime_gated_ttc: bool = False
     use_interloop: bool = False
     use_conscious: bool = False
     use_gauge: bool = False
+    use_apex_synthesis: bool = False
 
 
 def resolve_champion_spec(
@@ -420,12 +433,14 @@ def resolve_champion_spec(
         use_grpo_loto_loss=False,
         w_grpo_loto=0.0,
         use_holonic_multiscale=False,
+        use_holonic_apex=False,
         use_arsenal32=False,
         use_extreme_noise_filter=False,
         use_regime_gated_ttc=False,
         use_interloop=False,
         use_conscious=False,
         use_gauge=False,
+        use_apex_synthesis=False,
     )
 
 
@@ -461,6 +476,17 @@ def _resolve_champion_spec_on(champion_id: str, regime: str, market: str) -> Sup
     if champion_id in _gauge_base_map:
         base_s = _resolve_champion_spec_on(_gauge_base_map[champion_id], regime, market)
         return replace(base_s, champion_id=champion_id, use_gauge=True)
+    _apex_synthesis_base_map = {
+        "F1_apex_synthesis": "F1_super_champ",
+        "F2_apex_synthesis": "F2_super_champ",
+        "F3_apex_synthesis": "F3_super_champ",
+        "F4_apex_synthesis": "F4_super_champ",
+        "F5_apex_synthesis": "F5_super_champ",
+        "3MEM_M8_apex_synthesis": "3MEM_M8_super_crown",
+    }
+    if champion_id in _apex_synthesis_base_map:
+        base_s = _resolve_champion_spec_on(_apex_synthesis_base_map[champion_id], regime, market)
+        return replace(base_s, champion_id=champion_id, use_apex_synthesis=True)
     is_us13 = regime == "US_2013"
     is_cn = market == "CN"
 
@@ -492,7 +518,7 @@ def _resolve_champion_spec_on(champion_id: str, regime: str, market: str) -> Sup
             w_grpo_loto=0.0,
         )
 
-    if champion_id in ("F2_super_champ", "F2_holonic_multiscale"):
+    if champion_id in ("F2_super_champ", "F2_holonic_multiscale", "F2_holonic_apex"):
         return SuperChampionSpec(
             champion_id=champion_id,
             kind="family",
@@ -518,7 +544,8 @@ def _resolve_champion_spec_on(champion_id: str, regime: str, market: str) -> Sup
             max_loops=2,
             use_grpo_loto_loss=False,
             w_grpo_loto=0.0,
-            use_holonic_multiscale=(champion_id == "F2_holonic_multiscale"),
+            use_holonic_multiscale=(champion_id in ("F2_holonic_multiscale", "F2_holonic_apex")),
+            use_holonic_apex=(champion_id == "F2_holonic_apex"),
         )
 
     if champion_id == "F3_super_champ":
@@ -964,7 +991,17 @@ def attach_master_v8_to_splits(
     m_dim = int(macro_mm.shape[-1])
     r9_dim = int(d9_reg_mm.shape[-1]) if d9_reg_mm is not None else 0
     a9_dim = int(d9_ass_mm.shape[-1]) if d9_ass_mm is not None else 0
-    add_dim = c_dim + f_dim + n_dim + m_dim + r9_dim + a9_dim
+    v8_schema_early = str(bundle.get("schema_version", ""))
+    ext_dims = splits.get("external_multimodal_dims")
+    dedup_ext_28 = (
+        v8_schema_early in ("master_multimodal_v9_sota_v1", "master_multimodal_v10_sota_v1")
+        and isinstance(ext_dims, tuple | list)
+        and len(ext_dims) == 2
+        and int(ext_dims[0]) == 28
+        and m_dim >= 28
+    )
+    eff_m_append = (m_dim - 28) if dedup_ext_28 else m_dim
+    add_dim = c_dim + f_dim + n_dim + eff_m_append + r9_dim + a9_dim
 
     sp_tickers = splits.get("tickers")
     ticker_to_col: np.ndarray | None = None
@@ -1035,7 +1072,19 @@ def attach_master_v8_to_splits(
                         obs_blk[ok_c] = (
                             np.asarray(obs_mm[d_row, cols[ok_c]], dtype=np.uint8) > 0
                         ).astype(np.float32)
-            v8_parts: list[np.ndarray] = [c_blk, f_blk, n_blk, m_blk]
+            if dedup_ext_28:
+                ext_r_d = int(ext_dims[0])
+                ext_a_d = int(ext_dims[1])
+                ext_tot = ext_r_d + ext_a_d
+                if int(phys.shape[-1]) >= ext_tot:
+                    phys = phys.clone()
+                    start_c = int(phys.shape[-1]) - ext_tot
+                    m28_t = torch.from_numpy(m_blk[:, :ext_r_d]).to(dtype=phys.dtype)
+                    phys[:, start_c : start_c + ext_r_d] = m28_t
+                    del m28_t
+                v8_parts = [c_blk, f_blk, n_blk, m_blk[:, ext_r_d:]]
+            else:
+                v8_parts = [c_blk, f_blk, n_blk, m_blk]
             if r9_blk is not None:
                 v8_parts.append(r9_blk)
             if a9_blk is not None:
@@ -1063,6 +1112,8 @@ def attach_master_v8_to_splits(
 
     v8_sha = str(bundle["dataset_sha256"])
     v8_schema = str(bundle.get("schema_version", ""))
+    cont_ext_path = bundle.get("continuous_century_extension_path")
+    d9_reg_names = list((bundle.get("manifest") or {}).get("daily_v9_regime_feature_names") or [])
     del (
         bundle,
         charts_mm,
@@ -1086,6 +1137,20 @@ def attach_master_v8_to_splits(
     splits["master_v8_schema_version"] = v8_schema
     if r9_dim > 0 or a9_dim > 0:
         splits["daily_v9_dims"] = (r9_dim, a9_dim)
+    if d9_reg_names:
+        splits["daily_v9_regime_names"] = d9_reg_names
+    if cont_ext_path:
+        from mars_titan.data.dual_complete_datasets_v10 import prepend_continuous_century_to_splits
+
+        max_pre = int(os.environ.get("MARS_TITAN_MAX_PRE2000_SESSIONS", "1200"))
+        max_pre_assets = int(os.environ.get("MARS_TITAN_MAX_PRE2000_ASSETS", "4213"))
+        splits = prepend_continuous_century_to_splits(
+            splits,
+            cont_ext_path,
+            market=market,
+            max_pre_sessions=max_pre,
+            max_assets_per_session=max_pre_assets,
+        )
     return splits
 
 
@@ -1485,6 +1550,215 @@ class _Stage6DepthResidualAdapter(nn.Module):
         return out
 
 
+class _MultiScale10TFModelWrapper(nn.Module):
+    """Opt-in Wave-11 10-TF + Intra-Session Trajectory + QuantMind Fusion wrapper.
+
+    Attaches ``MultiScale10TFFusionAdapter`` onto any family model (``F1..F5`` + ``3MEM``)
+    with strict IEEE FP32 math, zero host/``cuSOLVER`` syncs, zero runtime ``torch.tensor``,
+    and zero ``torch._dynamo`` graph breaks.
+
+    When a batch omits 10-TF keys (``tf_features`` / ``multires_10tf_features``), a zero-observed
+    mask is passed so ``delta_h == 0`` and ``pred_return`` / ``alpha`` remain bit-exact to
+    ``base_model``. When 10-TF features are supplied, the precision-gated residual fuses cleanly
+    into ``final_hidden`` and ``alpha`` / ``pred_return`` with live step-0 gradients.
+    """
+
+    def __init__(
+        self,
+        base_model: nn.Module,
+        *,
+        hidden_dim: int,
+        n_heads: int = 4,
+    ) -> None:
+        super().__init__()
+        from mars_titan.data.multires_10tf_direct_fusion_v11 import (
+            MultiScale10TFConfig,
+            MultiScale10TFFusionAdapter,
+        )
+
+        d = int(hidden_dim)
+        if int(n_heads) > 0 and d % int(n_heads) == 0:
+            eff_heads = int(n_heads)
+        elif d % 4 == 0:
+            eff_heads = 4
+        elif d % 2 == 0:
+            eff_heads = 2
+        else:
+            eff_heads = 1
+
+        self.base_model = base_model
+        self.hidden_dim = d
+        self.tf10_config = MultiScale10TFConfig(hidden_dim=d, n_heads=eff_heads)
+        self.adapter_10tf = MultiScale10TFFusionAdapter(self.tf10_config)
+        self.tf10_alpha_delta = nn.Linear(d, 1, bias=False)
+        nn.init.normal_(self.tf10_alpha_delta.weight, mean=0.0, std=0.02 / math.sqrt(max(d, 1)))
+
+    @property
+    def base_config(self) -> Any:
+        return getattr(self.base_model, "base_config", getattr(self.base_model, "config", None))
+
+    def reset_memory(self) -> None:
+        if hasattr(self.base_model, "reset_memory"):
+            self.base_model.reset_memory()
+
+    def step_matured(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "step_matured"):
+            return self.base_model.step_matured(*args, **kwargs)
+        return None
+
+    def detach_state(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "detach_state"):
+            return self.base_model.detach_state(*args, **kwargs)
+        return None
+
+    def reset_grpo_loto_prior(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "reset_grpo_loto_prior"):
+            return self.base_model.reset_grpo_loto_prior(*args, **kwargs)
+        return None
+
+    def _apply_10tf_fusion(
+        self,
+        h_base: torch.Tensor,
+        tf_features: torch.Tensor,
+        observed_mask: torch.Tensor | None,
+        traj_features: torch.Tensor | None,
+        traj_mask: torch.Tensor | None,
+        quantmind_features: torch.Tensor | None,
+        quantmind_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        dev = h_base.device
+        orig_dt = h_base.dtype
+        cd = torch.float64 if orig_dt == torch.float64 else torch.float32
+        autocast_dev = "cuda" if dev.type == "cuda" else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            h_in = h_base.to(device=dev, dtype=cd)
+            h_fused, tf_diag = self.adapter_10tf(
+                tf_features.to(device=dev, dtype=cd),
+                observed_mask=observed_mask.to(device=dev, dtype=cd)
+                if observed_mask is not None
+                else None,
+                traj_features=traj_features.to(device=dev, dtype=cd)
+                if traj_features is not None
+                else None,
+                traj_mask=traj_mask.to(device=dev, dtype=cd) if traj_mask is not None else None,
+                quantmind_features=quantmind_features.to(device=dev, dtype=cd)
+                if quantmind_features is not None
+                else None,
+                quantmind_mask=quantmind_mask.to(device=dev, dtype=cd)
+                if quantmind_mask is not None
+                else None,
+                base_latent=h_in,
+            )
+            delta_h = h_fused - h_in
+            delta_alpha = torch.nn.functional.linear(
+                delta_h,
+                self.tf10_alpha_delta.weight.to(device=dev, dtype=cd),
+            )
+        return (
+            h_fused.to(dtype=orig_dt),
+            delta_alpha.to(dtype=orig_dt),
+            tf_diag,
+        )
+
+    def forward(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        raw_out = self.base_model(batch, *args, **kwargs)
+        if not isinstance(raw_out, Mapping):
+            return raw_out
+        out: dict[str, Any] = dict(raw_out)
+
+        fh = out.get("final_hidden")
+        ref_t = (
+            fh
+            if isinstance(fh, torch.Tensor)
+            else (
+                out.get("pred_return")
+                if isinstance(out.get("pred_return"), torch.Tensor)
+                else out.get("alpha")
+            )
+        )
+        if not isinstance(ref_t, torch.Tensor) or ref_t.ndim < 1:
+            return out
+
+        n_assets = int(ref_t.shape[0])
+        dev = ref_t.device
+        cd = torch.float64 if ref_t.dtype == torch.float64 else torch.float32
+        if isinstance(fh, torch.Tensor) and fh.ndim == 2 and int(fh.shape[-1]) == self.hidden_dim:
+            h_base = fh
+        else:
+            h_base = torch.zeros((n_assets, self.hidden_dim), device=dev, dtype=cd)
+
+        tf_feat = batch.get("tf_features")
+        if tf_feat is None:
+            tf_feat = batch.get("multires_10tf_features")
+
+        obs_mask = batch.get("tf_observed_mask")
+        if obs_mask is None:
+            obs_mask = batch.get("multires_10tf_observed_mask")
+        if obs_mask is None:
+            cand_om = batch.get("observed_mask")
+            if (
+                isinstance(cand_om, torch.Tensor)
+                and cand_om.ndim == 2
+                and int(cand_om.shape[0]) == n_assets
+                and int(cand_om.shape[-1]) == self.tf10_config.n_timeframes
+            ):
+                obs_mask = cand_om
+
+        if not isinstance(tf_feat, torch.Tensor):
+            tf_feat = torch.zeros(
+                (n_assets, self.tf10_config.n_timeframes, self.tf10_config.in_channels),
+                device=dev,
+                dtype=cd,
+            )
+            obs_mask = torch.zeros(
+                (n_assets, self.tf10_config.n_timeframes),
+                device=dev,
+                dtype=cd,
+            )
+
+        traj_feat = batch.get("traj_features")
+        traj_mask = batch.get("traj_mask")
+        qm_feat = batch.get("quantmind_features")
+        qm_mask = batch.get("quantmind_mask")
+
+        h_fused, delta_alpha, tf_diag = self._apply_10tf_fusion(
+            h_base,
+            tf_feat,
+            obs_mask if isinstance(obs_mask, torch.Tensor) else None,
+            traj_feat if isinstance(traj_feat, torch.Tensor) else None,
+            traj_mask if isinstance(traj_mask, torch.Tensor) else None,
+            qm_feat if isinstance(qm_feat, torch.Tensor) else None,
+            qm_mask if isinstance(qm_mask, torch.Tensor) else None,
+        )
+
+        if isinstance(fh, torch.Tensor) and fh.ndim == 2 and int(fh.shape[-1]) == self.hidden_dim:
+            out["final_hidden"] = h_fused
+        else:
+            out["tf10_fused_hidden"] = h_fused
+
+        for key in ("alpha", "pred_return"):
+            val = out.get(key)
+            if isinstance(val, torch.Tensor) and int(val.shape[0]) == n_assets:
+                da = delta_alpha.to(device=val.device, dtype=val.dtype)
+                if val.ndim == 1:
+                    out[key] = val + da.squeeze(-1)
+                elif val.ndim == 2:
+                    out[key] = val + da
+
+        out["tf10_scale_weights"] = tf_diag["scale_weights"]
+        out["tf10_scale_precision_mean"] = tf_diag["scale_precision_mean"]
+        out["tf10_observed_scale_frac"] = tf_diag["observed_scale_frac"]
+        out["tf10_effective_scale_entropy"] = tf_diag["effective_scale_entropy"]
+        out["tf10_traj_weight"] = tf_diag["traj_weight"]
+        out["tf10_quantmind_weight"] = tf_diag["quantmind_weight"]
+        return out
+
+
 def build_super_champion_model(
     spec: SuperChampionSpec,
     *,
@@ -1504,8 +1778,11 @@ def build_super_champion_model(
     interloop_k: int | None = None,
     enable_conscious: bool | None = None,
     enable_gauge: bool | None = None,
+    enable_apex_synthesis: bool | None = None,
+    enable_10tf_fusion: bool = False,
+    gross_floor: float = HARD_GROSS_FLOOR_MIN,
 ) -> tuple[nn.Module, list[Any]]:
-    """Construct base architecture & attach Multimodal + DCA + Carbon + opt-in Wave-6/7/8."""
+    """Construct base architecture & attach Multimodal + DCA + Carbon + opt-in Wave-6/7/8/11."""
     handles: list[Any] = []
     d = int(hidden_dim)
     if int(memory_heads) > 0 and d % int(memory_heads) == 0:
@@ -1517,6 +1794,8 @@ def build_super_champion_model(
 
     def _maybe_wrap_frontier(m_in: nn.Module) -> nn.Module:
         m_cur = m_in
+        if bool(enable_10tf_fusion):
+            m_cur = _MultiScale10TFModelWrapper(m_cur, hidden_dim=d, n_heads=n_heads)
         eff_il = bool(spec.use_interloop) if enable_interloop is None else bool(enable_interloop)
         if eff_il:
             from mars_titan.models.mmarrs.intermediate_depth_compute_sota import (
@@ -1549,6 +1828,34 @@ def build_super_champion_model(
                 market="CN" if str(market).upper() == "CN" else "US",
             )
             m_cur = wrap_family_with_riemannian_gauge(m_cur, spec.family, config=g_cfg)
+        eff_apex = (
+            bool(spec.use_apex_synthesis)
+            if enable_apex_synthesis is None
+            else bool(enable_apex_synthesis)
+        )
+        if eff_apex:
+            from mars_titan.models.mmarrs.apex_synthesis_sota import (
+                build_apex_synthesis_wrapper,
+                get_apex_synthesis_family_preset,
+            )
+
+            apex_tag = (
+                spec.champion_id
+                if spec.champion_id in APEX_SYNTHESIS_VARIATION_ORDER
+                else ("3MEM_M8_apex_synthesis" if spec.kind == "3mem" else spec.family)
+            )
+            apex_ov: dict[str, Any] = dict(
+                gross_floor=max(float(gross_floor), HARD_GROSS_FLOOR_MIN),
+            )
+            if interloop_k is not None:
+                apex_ov["max_loops"] = max(1, min(3, int(interloop_k)))
+            apex_cfg = get_apex_synthesis_family_preset(
+                apex_tag,
+                hidden_dim=d,
+                market="CN" if str(market).upper() == "CN" else "US",
+                **apex_ov,
+            )
+            m_cur = build_apex_synthesis_wrapper(m_cur, apex_tag, config=apex_cfg)
         return m_cur
 
     if spec.kind == "f5":
@@ -1667,9 +1974,33 @@ def build_super_champion_model(
     mm_handle = attach_multimodal_frontier_to_model(model, spec.family, arm=spec.mm_arm)
     handles.append(mm_handle)
 
-    # Explicit Multi-Scale Holonic variation for F2 (`F2_holonic_multiscale`, base F2 untouched!)
+    # Explicit Multi-Scale Holonic variation for F2 (`F2_holonic_multiscale` / `F2_holonic_apex`)
     if spec.use_holonic_multiscale and spec.family == "holographic_brain":
-        handles.append(attach_holonic_multiscale_to_f2(model, n_galaxies=24, gamma_init=0.15))
+        if spec.use_holonic_apex:
+            import inspect as _inspect
+
+            from mars_titan.models.mmarrs import (
+                holonic_multiscale_holographic_sota as _hol_mod,
+            )
+
+            _apex_builder = (
+                getattr(_hol_mod, "build_holonic_wrapper", None)
+                or attach_holonic_multiscale_to_f2
+            )
+            _sig = _inspect.signature(_apex_builder)
+            if "use_holonic_apex" in _sig.parameters:
+                handles.append(
+                    _apex_builder(model, n_galaxies=24, gamma_init=0.15, use_holonic_apex=True)
+                )
+            elif hasattr(_hol_mod, "preset_f2_holonic_apex"):
+                _cfg_h = _hol_mod.preset_f2_holonic_apex(hidden_dim=d)
+                handles.append(attach_holonic_multiscale_to_f2(model, config=_cfg_h))
+            else:
+                handles.append(
+                    attach_holonic_multiscale_to_f2(model, n_galaxies=24, gamma_init=0.15)
+                )
+        else:
+            handles.append(attach_holonic_multiscale_to_f2(model, n_galaxies=24, gamma_init=0.15))
 
     # Explicit 32-Tool Arsenal variation for F4 (`F4_arsenal32`, base F4 untouched!)
     if spec.use_arsenal32 and spec.family == "titans_cognitive_core":
@@ -2862,6 +3193,10 @@ def run_super_champion_trial(
     enable_interloop: bool | None = None,
     enable_conscious: bool | None = None,
     enable_gauge: bool | None = None,
+    enable_apex_synthesis: bool | None = None,
+    enable_10tf_fusion: bool = False,
+    enable_completedp: bool = False,
+    completedp_depth_alpha: float = 1.0,
     gradient_checkpointing: bool | None = None,
     cuda_memory_fraction: float = 0.0,
     interloop_k: int | None = None,
@@ -2873,6 +3208,8 @@ def run_super_champion_trial(
     node_id: str = "",
     gpu_preload_sessions: bool = False,
     artifact_dir: Path | None = None,
+    century_pretrain_pt: Path | str | None = None,
+    century_pretrain_epochs: int = 2,
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if not (HARD_GROSS_FLOOR_MIN <= float(gross_floor) <= 1.0):
@@ -3034,6 +3371,13 @@ def run_super_champion_trial(
     run_gauge = (
         False if eff_innov_off else (bool(spec.use_gauge) and (enable_gauge is not False))
     )
+    run_apex_synthesis = (
+        False
+        if eff_innov_off
+        else (bool(spec.use_apex_synthesis) and (enable_apex_synthesis is not False))
+    )
+    run_10tf_fusion = False if eff_innov_off else bool(enable_10tf_fusion)
+    run_completedp = False if eff_innov_off else bool(enable_completedp)
 
     rid_obj: dict[str, Any] = dict(
         champion_id=champion_id,
@@ -3051,6 +3395,9 @@ def run_super_champion_trial(
         rid_obj["max_epochs"] = int(eff_max_epochs)
         rid_obj["patience"] = int(patience)
         rid_obj["warmdown_epochs"] = int(warmdown_epochs)
+    if century_pretrain_pt is not None and str(century_pretrain_pt).strip():
+        rid_obj["century_pretrain"] = True
+        rid_obj["century_pretrain_epochs"] = int(century_pretrain_epochs)
     if run_jepa:
         rid_obj["enable_jepa_pretrain"] = True
     if run_neg_aware:
@@ -3063,6 +3410,12 @@ def run_super_champion_trial(
         rid_obj["enable_conscious"] = True
     if run_gauge:
         rid_obj["enable_gauge"] = True
+    if run_apex_synthesis:
+        rid_obj["enable_apex_synthesis"] = True
+    if run_10tf_fusion:
+        rid_obj["enable_10tf_fusion"] = True
+    if run_completedp:
+        rid_obj["enable_completedp"] = True
     if splits.get("external_multimodal_sha256"):
         rid_obj["external_multimodal_sha256"] = str(splits["external_multimodal_sha256"])[:16]
     if splits.get("master_v8_sha256"):
@@ -3115,6 +3468,9 @@ def run_super_champion_trial(
         interloop_k=eff_interloop_k,
         enable_conscious=run_conscious,
         enable_gauge=run_gauge,
+        enable_apex_synthesis=run_apex_synthesis,
+        enable_10tf_fusion=run_10tf_fusion,
+        gross_floor=float(gross_floor),
     )
     model = model.to(dev)
     grad_ckpt_blocks = 0
@@ -3177,7 +3533,40 @@ def run_super_champion_trial(
 
     no_wd_roles = ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
     opt: torch.optim.Optimizer
-    if spec.use_cautious_ortho:
+    if run_completedp:
+        from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (
+            ForeachCautiousOrthoAdamW,
+        )
+
+        eff_depth = (
+            max(2, int(backbone_layers))
+            if int(backbone_layers) > 0
+            else max(2, int(spec.max_loops))
+        )
+        dur_ratio = max(1.0, float(len(train_s)) / 500.0)
+        opt = ForeachCautiousOrthoAdamW.from_mup(
+            model,
+            base_width=128,
+            width=int(hidden_dim),
+            base_lr=float(spec.base_lr),
+            weight_decay=float(spec.weight_decay),
+            router_lr_scale=1.0 / 3.0,
+            warmup_steps=sf_wu,
+            betas=(0.9, 0.95),
+            eps=1e-10,
+            use_orthograd=bool(spec.use_cautious_ortho),
+            use_cautious=True,
+            cautious_wd=True,
+            base_depth=2,
+            depth=eff_depth,
+            depth_alpha=float(completedp_depth_alpha),
+            batch_ratio=1.0,
+            duration_ratio=dur_ratio,
+            scale_wd_mup=True,
+            scale_eps_mup=True,
+            scale_betas_mup=True,
+        )
+    elif spec.use_cautious_ortho:
         # #462 P0-1: use `.from_mup(model, ...)` so `is_orthograd_eligible()` filters
         # out readout/router/embedding 2D tensors (fixes 20/40 mis-projected params!)
         opt = CautiousOrthoGradOptimizerWrapper.from_mup(
@@ -3270,6 +3659,32 @@ def run_super_champion_trial(
         jepa_final_val_loss=None,
         jepa_weights_transferred=0,
     )
+    century_telemetry: dict[str, Any] = {}
+    if century_pretrain_pt is not None and str(century_pretrain_pt).strip():
+        from mars_titan.models.mmarrs.century_pretraining_v10 import (
+            run_century_stage1_pretraining,
+        )
+
+        century_telemetry = run_century_stage1_pretraining(
+            model,
+            century_pt_path=century_pretrain_pt,
+            market=market,
+            dims=splits["dims"],
+            dev=dev,
+            forward_fn=_forward_model,
+            reset_state_fn=reset_episodic_buffers,
+            epochs=int(century_pretrain_epochs),
+            seed=int(seed),
+        )
+        print(
+            f"[CENTURY-PRETRAIN][{market}][{champion_id}] "
+            f"sessions={century_telemetry.get('century_sessions_used', 0)} "
+            f"range={century_telemetry.get('century_min_date')}.."
+            f"{century_telemetry.get('century_max_date')} "
+            f"ic={century_telemetry.get('century_mean_ic')} "
+            f"wall={century_telemetry.get('wall_s')}s",
+            flush=True,
+        )
     if run_jepa:
         jepa_telemetry = _run_causal_jepa_pretraining(
             model,
@@ -3399,10 +3814,14 @@ def run_super_champion_trial(
                     ol_t = o_step.get(ortho_k)
                     if isinstance(ol_t, torch.Tensor):
                         aux[ortho_k] = 0.05 * ol_t.float()
-                il_aux = o_step.get("interloop_aux_loss")
-                if isinstance(il_aux, torch.Tensor):
-                    aux["interloop_aux"] = 0.25 * il_aux.float()
-                    interloop_steps += 1
+                ap_aux = o_step.get("apex_aux_loss")
+                if isinstance(ap_aux, torch.Tensor):
+                    aux["apex_aux"] = 0.25 * ap_aux.float()
+                else:
+                    il_aux = o_step.get("interloop_aux_loss")
+                    if isinstance(il_aux, torch.Tensor):
+                        aux["interloop_aux"] = 0.25 * il_aux.float()
+                        interloop_steps += 1
                 con_aux = o_step.get("consciousness_aux_loss")
                 if isinstance(con_aux, torch.Tensor):
                     aux["consciousness_aux"] = 0.20 * con_aux.float()
@@ -3659,7 +4078,19 @@ def run_super_champion_trial(
                     else b_raw
                 )
                 b_in = _apply_structured_modality_dropout(b_feat, 0.1, drop_gen)
-                b_in["horizon_mask"] = infer_horizon_mask(b_in["target_returns"], 6)
+                inferred_hm = infer_horizon_mask(b_in["target_returns"], 6)
+                if (
+                    isinstance(b_in.get("horizon_mask"), torch.Tensor)
+                    and b_in["horizon_mask"].shape == inferred_hm.shape
+                ):
+                    b_in["horizon_mask"] = (
+                        b_in["horizon_mask"].to(
+                            device=inferred_hm.device, dtype=inferred_hm.dtype
+                        )
+                        * inferred_hm
+                    )
+                else:
+                    b_in["horizon_mask"] = inferred_hm
                 chunk_batches.append(b_in)
                 if train_session_weights is not None:
                     chunk_weights.append(train_session_weights[s_idx])
@@ -4238,6 +4669,7 @@ def run_super_champion_trial(
         pretrain_epochs_run=int(jepa_telemetry["pretrain_epochs_run"]),
         jepa_stop_reason=jepa_telemetry["jepa_stop_reason"],
         jepa_telemetry=jepa_telemetry,
+        century_pretrain_telemetry=century_telemetry or None,
         underfit_cleared=eff_underfit_cleared,
         overfit_blocked=eff_overfit_blocked,
         final_train_val_gap=eff_final_gap,
@@ -4746,6 +5178,7 @@ def _stage6_fam_to_rl_profile(fam_key: str) -> str:
         "F1_super_champ": "F1_titans",
         "F2_super_champ": "F2_holographic",
         "F2_holonic_multiscale": "F2_holographic",
+        "F2_holonic_apex": "F2_holographic",
         "F3_super_champ": "F3_mor_loom",
         "F4_super_champ": "F4_cognitive",
         "F4_arsenal32": "F4_cognitive",
@@ -4759,9 +5192,15 @@ def _stage6_fam_to_rl_profile(fam_key: str) -> str:
         "F3_interloop": "F3_mmarrs_moe",
         "F4_interloop": "F4_cognitive",
         "F5_apex_interloop": "F5_apex_agentic",
+        "F1_apex_synthesis": "F1_titans_mac",
+        "F2_apex_synthesis": "F2_holographic",
+        "F3_apex_synthesis": "F3_mmarrs_moe",
+        "F4_apex_synthesis": "F4_cognitive",
+        "F5_apex_synthesis": "F5_apex_agentic",
         "3MEM_M5_baseline": "3MEM_M5_M7_M8",
         "3MEM_M7_crown": "3MEM_M5_M7_M8",
         "3MEM_M8_super_crown": "3MEM_M5_M7_M8",
+        "3MEM_M8_apex_synthesis": "3MEM_M5_M7_M8",
     }
     return mapping.get(fam_key, "F1_titans")
 
@@ -5691,6 +6130,15 @@ def run_production_campaign(args: argparse.Namespace) -> None:
         eff_conscious = False if eff_innov_off else (raw_enable_conscious is not False)
         raw_enable_gauge = getattr(args, "enable_gauge", None)
         eff_gauge = False if eff_innov_off else (raw_enable_gauge is not False)
+        raw_enable_apex = getattr(args, "enable_apex_synthesis", None)
+        eff_apex_synthesis = False if eff_innov_off else (raw_enable_apex is not False)
+        eff_10tf_fusion = (
+            False if eff_innov_off else bool(getattr(args, "enable_10tf_fusion", False))
+        )
+        eff_completedp = (
+            False if eff_innov_off else bool(getattr(args, "enable_completedp", False))
+        )
+        eff_completedp_alpha = float(getattr(args, "completedp_depth_alpha", 1.0))
         eff_gross_floor = float(getattr(args, "gross_floor", HARD_GROSS_FLOOR_MIN))
         if not (HARD_GROSS_FLOOR_MIN <= eff_gross_floor <= 1.0):
             raise ValueError(
@@ -5752,6 +6200,17 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                 )
                 if cid_run_gauge:
                     rid_obj["enable_gauge"] = True
+                cid_run_apex = (
+                    (not eff_innov_off)
+                    and bool(base_spec.use_apex_synthesis)
+                    and bool(eff_apex_synthesis)
+                )
+                if cid_run_apex:
+                    rid_obj["enable_apex_synthesis"] = True
+                if eff_10tf_fusion:
+                    rid_obj["enable_10tf_fusion"] = True
+                if eff_completedp:
+                    rid_obj["enable_completedp"] = True
                 if splits.get("external_multimodal_sha256"):
                     rid_obj["external_multimodal_sha256"] = str(
                         splits["external_multimodal_sha256"]
@@ -5828,6 +6287,10 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     enable_interloop=cid_run_interloop,
                     enable_conscious=cid_run_conscious,
                     enable_gauge=cid_run_gauge,
+                    enable_apex_synthesis=cid_run_apex,
+                    enable_10tf_fusion=eff_10tf_fusion,
+                    enable_completedp=eff_completedp,
+                    completedp_depth_alpha=eff_completedp_alpha,
                     gradient_checkpointing=getattr(args, "gradient_checkpointing", None),
                     cuda_memory_fraction=float(getattr(args, "cuda_memory_fraction", 0.0)),
                     interloop_k=getattr(args, "interloop_k", None),
@@ -6082,6 +6545,42 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "Opt-in Wave-8D Causal Riemannian Gauge-Equivariant Operator (controls *_gauge "
             "variants without mutating base F1..F5_super_champ; OFF under --innovations-off)"
         ),
+    )
+    ap.add_argument(
+        "--enable-apex-synthesis",
+        dest="enable_apex_synthesis",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Opt-in Wave-11 SSPG-RS Apex Synthesis wrapper (controls *_apex_synthesis variants "
+            "across F1..F5 + 3MEM_M8 without mutating base champions; OFF under --innovations-off)"
+        ),
+    )
+    ap.add_argument(
+        "--enable-10tf-fusion",
+        dest="enable_10tf_fusion",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt-in Wave-11 10-Timeframe (1m..1y) + Intra-Session Trajectory + QuantMind "
+            "MultiScale10TFFusionAdapter across F1..F5 + 3MEM_M8 (exact no-op when False)"
+        ),
+    )
+    ap.add_argument(
+        "--enable-completedp",
+        dest="enable_completedp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt-in Wave-11 Complete(d)P width-depth-duration scaling in "
+            "ForeachCautiousOrthoAdamW.from_mup (fixes 1/m_N hidden WD shrinkage at D=512..2048+)"
+        ),
+    )
+    ap.add_argument(
+        "--completedp-depth-alpha",
+        type=float,
+        default=1.0,
+        help="Complete(d)P depth scaling exponent alpha (default 1.0; 0.5 with QK-Norm)",
     )
     ap.add_argument(
         "--gross-floor",

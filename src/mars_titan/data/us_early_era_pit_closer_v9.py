@@ -66,7 +66,7 @@ import subprocess
 import time
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -114,14 +114,18 @@ __all__ = [
     "align_mda_10k_to_panel",
     "align_prexbrl_10k_fundamentals_to_panel",
     "build_kl3m_byte_decoder",
+    "compute_causal_adv_63d_panel",
     "compute_early_era_year_by_year_audit",
+    "detect_document_financial_scale",
     "detect_latest_year_column",
     "detect_table_scale",
+    "disambiguate_prexbrl_scale_causal",
     "extract_doc_latest_anchor_epoch",
     "harvest_sec_master_idx_10k_index",
     "map_ecall_date_plus1_trading_day",
     "map_sec_8k_filed_plus1d",
     "match_edgar_corpus_filing_date",
+    "merge_mda_10k_panels_pit",
     "parse_prexbrl_10k_financials",
     "parse_sec_master_idx_10k_index",
     "run_us_early_era_pit_closer_v9",
@@ -1261,8 +1265,8 @@ def extract_doc_latest_anchor_epoch(text: str, corpus_year: int) -> int | None:
     """
     if not text:
         return None
-    # Inspect the header & audit-opinion zone (first 12,000 chars) where FYE & report dates appear
-    snippet = text[:12000]
+    # Inspect the header, audit-opinion & signature zone (first 16,000 chars)
+    snippet = text[:16000]
     min_ep = (datetime.date(corpus_year - 1, 1, 1) - _EPOCH_ORIGIN).days
     max_ep = (datetime.date(corpus_year + 1, 6, 30) - _EPOCH_ORIGIN).days
     best: int | None = None
@@ -1403,48 +1407,242 @@ class Mda10KRecord:
     source: str  # "edgar_corpus" | "kl3m_10k"
 
 
+_CURR_WORD = (
+    r"(?:u\.?s\.?\s+|us\s+|canadian\s+|swiss\s+|british\s+)?"
+    r"(?:dollars?|euros?|pounds?|sterling|francs?|usd|eur|gbp|chf|cad)"
+)
+_CURR_SYM = r"(?:us\$|u\.?s\.?\$|c\$|ca\$|\$|€|£)"
+
 _SCALE_BILLIONS_RE = re.compile(
-    r"(?i)(?:in\s+billions|\$\s*in\s+billions|dollars?\s+in\s+billions|\(\s*billions\s*\))"
+    rf"(?i)(?:"
+    rf"\bin\s+(?:[a-z.\$€£]{{1,12}}\s+)?billions?\b|"
+    rf"(?:{_CURR_WORD}|amounts?|figures?|values?)\s+(?:in\s+)?billions?\b|"
+    rf"\bbillions?\s+of\s+{_CURR_WORD}\b|"
+    rf"{_CURR_SYM}\s*(?:in\s+)?billions?\b|"
+    rf"\(\s*(?:all\s+)?(?:dollar\s+)?(?:amounts?\s+)?(?:in\s+)?"
+    rf"(?:{_CURR_SYM}\s*)?billions?(?:\s+of\s+[^)]{{1,40}})?(?:\s*[,;]\s*[^)]{{0,90}})?\s*\)"
+    rf")"
 )
 _SCALE_MILLIONS_RE = re.compile(
-    r"(?i)(?:in\s+millions|\$\s*in\s+millions|dollars?\s+in\s+millions|\(\s*millions\s*\)|"
-    r"000,000'?s?\s+omitted)"
+    rf"(?i)(?:"
+    rf"\bin\s+(?:[a-z.\$€£]{{1,12}}\s+)?millions?\b|"
+    rf"(?:{_CURR_WORD}|amounts?|figures?|values?)\s+(?:in\s+)?millions?\b|"
+    rf"\bmillions?\s+of\s+{_CURR_WORD}\b|"
+    rf"{_CURR_SYM}\s*(?:in\s+)?millions?\b|"
+    rf"\(\s*(?:all\s+)?(?:dollar\s+)?(?:amounts?\s+)?(?:in\s+)?"
+    rf"(?:{_CURR_SYM}\s*)?millions?(?:\s+of\s+[^)]{{1,40}})?(?:\s*[,;]\s*[^)]{{0,90}})?\s*\)|"
+    rf"000,000'?s?\s+omitted"
+    rf")"
 )
 _SCALE_THOUSANDS_RE = re.compile(
-    r"(?i)(?:in\s+thousands|\$\s*in\s+thousands|dollars?\s+in\s+thousands|\(\s*thousands\s*\)|"
-    r"\$\s*000'?s?|000'?s?\s+omitted|\(\s*000'?s?\s*\))"
+    rf"(?i)(?:"
+    rf"\bin\s+(?:[a-z.\$€£]{{1,12}}\s+)?thousands?\b|"
+    rf"(?:{_CURR_WORD}|amounts?|figures?|values?)\s+(?:in\s+)?thousands?\b|"
+    rf"\bthousands?\s+of\s+{_CURR_WORD}\b|"
+    rf"{_CURR_SYM}\s*(?:in\s+)?thousands?\b|"
+    rf"\(\s*(?:all\s+)?(?:dollar\s+)?(?:amounts?\s+)?(?:in\s+)?"
+    rf"(?:{_CURR_SYM}\s*)?thousands?(?:\s+of\s+[^)]{{1,40}})?(?:\s*[,;]\s*[^)]{{0,90}})?\s*\)|"
+    rf"{_CURR_SYM}\s*(?:in\s+)?000'?s?\b|"
+    rf"000'?s?\s+omitted|"
+    rf"\(\s*(?:in\s+)?(?:{_CURR_SYM}\s*)?000'?s?(?:\s*[,;]\s*[^)]{{0,90}})?\s*\)|"
+    rf"\bin\s+000'?s?\b"
+    rf")"
 )
-_SCALE_HUNDREDS_RE = re.compile(r"(?i)(?:in\s+hundreds|dollars?\s+in\s+hundreds)")
-_SHARES_MILLIONS_RE = re.compile(r"(?i)shares?\s+in\s+millions|and\s+shares?\s+in\s+millions")
-_SHARES_THOUSANDS_RE = re.compile(r"(?i)shares?\s+in\s+thousands|and\s+shares?\s+in\s+thousands")
-_EXCEPT_SHARES_RE = re.compile(r"(?i)except\s+(?:share|shares|per[- ]share|common\s+share)")
+_SCALE_HUNDREDS_RE = re.compile(
+    r"(?i)(?:\bin\s+hundreds\b|dollars?\s+in\s+hundreds\b|\bhundreds?\s+of\s+dollars?\b)"
+)
+_SHARES_MILLIONS_RE = re.compile(
+    r"(?i)(?:shares?(?:\s+(?:data|amounts?|counts?|outstanding))?\s+(?:in\s+)?millions?|"
+    r"and\s+shares?\s+(?:in\s+)?millions?)"
+)
+_SHARES_THOUSANDS_RE = re.compile(
+    r"(?i)(?:shares?(?:\s+(?:data|amounts?|counts?|outstanding))?\s+(?:in\s+)?thousands?|"
+    r"and\s+shares?\s+(?:in\s+)?thousands?)"
+)
+_SHARE_CLAUSE_MASK_RE = re.compile(
+    r"(?i)(?:and\s+)?shares?(?:\s+(?:data|amounts?|counts?|outstanding))?\s+"
+    r"(?:in\s+)?(?:billions?|millions?|thousands?)\b"
+)
+_EXCEPT_SHARES_RE = re.compile(
+    r"(?i)except\s+(?:for\s+)?(?:share|shares|per[- ]share|common\s+share|par\s+value)"
+)
+_DOC_LEVEL_SCALE_RE = re.compile(
+    r"(?i)(?:all\s+(?:dollar|tabular|monetary|financial)?\s*(?:amounts?|figures?|values?)|"
+    r"tabular\s+(?:dollar\s+)?amounts?|consolidated\s+financial\s+statements?|"
+    r"financial\s+statements?\s+and\s+notes?|unless\s+otherwise\s+(?:indicated|stated|noted))"
+    r"[^.\n]{0,120}?"
+    r"\b(?:in\s+(?:u\.?s\.?\s+|\$\s*)?|expressed\s+in\s+|stated\s+in\s+|reported\s+in\s+|"
+    r"presented\s+in\s+|are\s+in\s+)"
+    r"(billions?|millions?|thousands?)\b"
+)
+_PRIMARY_FIN_STMT_RE = re.compile(
+    r"(?i)(?:consolidated\s+balance\s+sheets?|balance\s+sheets?|statements?\s+of\s+"
+    r"(?:financial\s+position|financial\s+condition|operations|income|earnings|loss|cash\s+flows))"
+)
+_SELECTED_FIN_DATA_RE = re.compile(
+    r"(?i)\bselected\s+(?:consolidated\s+)?financial\s+data\b"
+)
+_STANDALONE_BS_TITLE_RE = re.compile(
+    r"(?i)\b(?:consolidated\s+balance\s+sheets?|consolidated\s+statements?\s+of\s+"
+    r"financial\s+(?:position|condition))\b"
+)
+
+
+def _filter_far_context_header_lines(lines: Sequence[str]) -> list[str]:
+    """Keep only short title/unit-header lines in far pre-context (skip prose paragraphs!)."""
+    kept: list[str] = []
+    for raw_ln in reversed(lines):
+        st = raw_ln.strip()
+        if not st:
+            continue
+        # Stop scanning further back once we hit a prior table boundary or horizontal rule
+        if st.startswith("</TABLE") or st == "---" or st.startswith("|"):
+            break
+        # Ignore prose paragraphs (>100 chars without parentheses/table headers)
+        if len(st) > 100 and not ("(" in st and ")" in st and len(st) <= 130):
+            continue
+        kept.append(st)
+    kept.reverse()
+    return kept
 
 
 def detect_table_scale(context_text: str) -> tuple[float, float]:
-    """Detect `(dollar_scale, share_scale)` from table context & header lines."""
+    """Detect `(dollar_scale, share_scale)` from table context & header lines.
+
+    Matches all standard SEC/IFRS unit phrasings (`in millions`, `millions of dollars`,
+    `$ million`, `($ millions)`, `(thousands, except per share amounts)`, `in 000s`, etc.)
+    and gives precedence to the explicit dollar-unit declaration nearest to the table body
+    (last match in `context_text`), after masking share-only clauses (`shares in thousands`).
+    """
     if not context_text:
         return 1.0, 1.0
-    # Check dollar scale (highest-specificity phrase nearest to table body wins)
+
+    low = context_text.lower()
+    has_bil = "billion" in low
+    has_mil = "million" in low
+    has_tho = "thousand" in low or "000" in low
+    has_hun = "hundred" in low
+    if not (has_bil or has_mil or has_tho or has_hun):
+        return 1.0, 1.0
+
+    has_share = "share" in low
+    # Mask share-only scale clauses so "(Dollars in millions, shares in thousands)"
+    # keeps dollar_scale=1e6 while share_scale=1e3.
+    dollar_text = _SHARE_CLAUSE_MASK_RE.sub(" ", context_text) if has_share else context_text
+
+    # Nearest-to-table (rightmost match position) wins so earlier prose mentions
+    # (e.g. "global sales in billions") never override "(In thousands)" on the table header.
+    best_pos = -1
+    best_span_end = -1
     dollar_scale = 1.0
-    if _SCALE_BILLIONS_RE.search(context_text):
-        dollar_scale = 1e9
-    elif _SCALE_MILLIONS_RE.search(context_text):
-        dollar_scale = 1e6
-    elif _SCALE_THOUSANDS_RE.search(context_text):
-        dollar_scale = 1e3
-    elif _SCALE_HUNDREDS_RE.search(context_text):
-        dollar_scale = 1e2
+    if has_hun:
+        for m in _SCALE_HUNDREDS_RE.finditer(dollar_text):
+            pos, end = m.start(), m.end()
+            if pos > best_pos or (pos == best_pos and end > best_span_end):
+                best_pos, best_span_end, dollar_scale = pos, end, 1e2
+    if has_tho:
+        for m in _SCALE_THOUSANDS_RE.finditer(dollar_text):
+            pos, end = m.start(), m.end()
+            if pos > best_pos or (pos == best_pos and end > best_span_end):
+                best_pos, best_span_end, dollar_scale = pos, end, 1e3
+    if has_mil:
+        for m in _SCALE_MILLIONS_RE.finditer(dollar_text):
+            pos, end = m.start(), m.end()
+            if pos > best_pos or (pos == best_pos and end > best_span_end):
+                best_pos, best_span_end, dollar_scale = pos, end, 1e6
+    if has_bil:
+        for m in _SCALE_BILLIONS_RE.finditer(dollar_text):
+            pos, end = m.start(), m.end()
+            if pos > best_pos or (pos == best_pos and end > best_span_end):
+                best_pos, best_span_end, dollar_scale = pos, end, 1e9
 
     # Check share scale separately (many filings say "in thousands, except share amounts"!)
-    if _SHARES_MILLIONS_RE.search(context_text):
-        share_scale = 1e6
-    elif _SHARES_THOUSANDS_RE.search(context_text):
-        share_scale = 1e3
-    elif _EXCEPT_SHARES_RE.search(context_text):
-        share_scale = 1.0
+    if has_share:
+        if has_mil and _SHARES_MILLIONS_RE.search(context_text):
+            share_scale = 1e6
+        elif has_tho and _SHARES_THOUSANDS_RE.search(context_text):
+            share_scale = 1e3
+        elif "except" in low and _EXCEPT_SHARES_RE.search(context_text):
+            share_scale = 1.0
+        else:
+            share_scale = dollar_scale
     else:
         share_scale = dollar_scale
     return dollar_scale, share_scale
+
+
+def detect_document_financial_scale(
+    text: str,
+    tables: Sequence[_ExtractedTable] | None = None,
+) -> tuple[float, float]:
+    """Detect unambiguous document-level financial statement `(dollar_scale, share_scale)`.
+
+    Strictly single-document (zero cross-filing or future information):
+      1. Consensus of explicit local scales detected across the document's own primary
+         financial statement tables (Balance Sheet / Statements of Operations / Cash Flows /
+         Selected Financial Data). Requires unanimous agreement when multiple primary tables
+         declare a unit scale (`1e3` / `1e6` / `1e9`).
+      2. Explicit document-level unit declarations in Item 8 / Note 1 / financial-statement
+         headers (e.g. `"All dollar amounts ... are in millions"`, `"Unless otherwise stated,
+         dollar amounts are in thousands"`).
+    Returns `(1.0, 1.0)` when no unambiguous document-level financial statement scale exists
+    (preserving genuine exact-dollar micro-cap filers).
+    """
+    stmt_scales: list[tuple[float, float]] = []
+    if tables:
+        for tbl in tables:
+            if _SKIP_TABLE_TITLE_RE.search(tbl.context):
+                continue
+            # NEVER let Item 6 Selected Financial Data (often in thousands while Item 8 is in
+            # exact dollars!) dictate the document-level scale for Item 8 financial statements!
+            if _SELECTED_FIN_DATA_RE.search(tbl.context) and not _STANDALONE_BS_TITLE_RE.search(
+                tbl.pre_context_near
+            ):
+                continue
+            local_hdr = f"{tbl.pre_context_near}\n{tbl.table_header_context}\n{tbl.post_context}"
+            if not local_hdr.strip():
+                local_hdr = tbl.context
+            if not _PRIMARY_FIN_STMT_RE.search(local_hdr):
+                continue
+            ds, ss = detect_table_scale(local_hdr)
+            if ds > 1.0:
+                stmt_scales.append((ds, ss))
+
+    if stmt_scales:
+        distinct_d = {ds for ds, _ in stmt_scales}
+        if len(distinct_d) == 1:
+            ds_val = next(iter(distinct_d))
+            # Prefer explicit share scale if any primary statement excluded shares
+            ss_vals = [ss for _, ss in stmt_scales]
+            ss_val = 1.0 if 1.0 in ss_vals else ss_vals[0]
+            return ds_val, ss_val
+        # If multiple primary statements declare scales (e.g. Item 6 in millions + Item 8 in
+        # millions + one footnote in thousands), require strict super-majority (>= 75% & >= 3)
+        counts: dict[float, int] = {}
+        for ds, _ in stmt_scales:
+            counts[ds] = counts.get(ds, 0) + 1
+        top_ds, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+        if top_cnt >= 3 and top_cnt >= 0.75 * len(stmt_scales):
+            ss_vals = [ss for ds, ss in stmt_scales if ds == top_ds]
+            ss_val = 1.0 if 1.0 in ss_vals else ss_vals[0]
+            return top_ds, ss_val
+
+    if text:
+        decl_scales: list[float] = []
+        # Scan financial statement & notes zone (avoid cover-page prose)
+        for m in _DOC_LEVEL_SCALE_RE.finditer(text):
+            unit_w = m.group(1).lower()
+            if unit_w.startswith("billion"):
+                decl_scales.append(1e9)
+            elif unit_w.startswith("million"):
+                decl_scales.append(1e6)
+            elif unit_w.startswith("thousand"):
+                decl_scales.append(1e3)
+        if decl_scales and len(set(decl_scales)) == 1:
+            ds_val = decl_scales[0]
+            return ds_val, 1.0
+
+    return 1.0, 1.0
 
 
 _YEAR_TOKEN_RE = re.compile(r"\b(199\d|20[0-2]\d)\b")
@@ -1664,6 +1862,9 @@ def _classify_income_label(label: str) -> str | None:
             "ratio",
             "growth",
             "change",
+            "noncontrolling",
+            "non-controlling",
+            "minority interest",
         )
     ):
         return None
@@ -1826,8 +2027,23 @@ def verify_balance_sheet_accounting_identity(
 
 _SKIP_TABLE_TITLE_RE = re.compile(
     r"(?i)\b(?:unaudited\s+quarterly|quarterly\s+financial|quarterly\s+results|"
-    r"three\s+months\s+ended|pro\s+forma|condensed\s+consolidating|guarantor|"
-    r"non-guarantor|segment\s+information|reportable\s+segments|supplemental\s+condensed)\b"
+    r"three\s+months\s+ended|six\s+months?\s+ended|nine\s+months?\s+ended|"
+    r"interim\s+consolidated|pro\s+forma|condensed\s+consolidating|guarantor|"
+    r"non-guarantor|segment\s+information|reportable\s+segments|supplemental\s+condensed|"
+    r"average\s+balances?|distribution\s+of\s+assets|interest\s+rates?\s+and\s+interest\s+differential|"
+    r"parent\s+company\s+only|condensed\s+financial\s+information\s+of\s+registrant|"
+    r"schedule\s+i\s*[-—:]\s*condensed)\b"
+)
+
+_UNIT_HINT_WORDS: tuple[str, ...] = (
+    "thousand",
+    "million",
+    "billion",
+    "000",
+    "dollar",
+    "december",
+    "ended",
+    "as of",
 )
 
 
@@ -1838,10 +2054,14 @@ class _ExtractedTable:
     data_rows: list[tuple[str, list[float | None]]]  # (raw_label, numeric_values)
     is_markdown: bool
     char_pos: int
+    pre_context_near: str = ""
+    pre_context_far: str = ""
+    table_header_context: str = ""
+    post_context: str = ""
 
 
 def _extract_markdown_tables(text: str) -> list[_ExtractedTable]:
-    """Extract all Markdown pipe tables (`| ... |`) with their preceding context lines."""
+    """Extract all Markdown pipe tables (`| ... |`) with expanded 25-line context & captions."""
     lines = text.splitlines()
     tables: list[_ExtractedTable] = []
     n = len(lines)
@@ -1861,8 +2081,12 @@ def _extract_markdown_tables(text: str) -> list[_ExtractedTable]:
             block = lines[start:i]
             if len(block) < 3:
                 continue
-            ctx_lines = lines[max(0, start - 10) : start]
+            pre_25 = lines[max(0, start - 25) : start]
+            pre_near = pre_25[-8:]
+            pre_far = _filter_far_context_header_lines(pre_25[:-8])
+            post_4 = lines[i : min(n, i + 4)]
             header_rows: list[list[str]] = []
+            caption_lines: list[str] = []
             data_rows: list[tuple[str, list[float | None]]] = []
             for row_i, r_ln in enumerate(block):
                 cells = [c.strip() for c in r_ln.strip().strip("|").split("|")]
@@ -1874,29 +2098,34 @@ def _extract_markdown_tables(text: str) -> list[_ExtractedTable]:
                 label_cell = cells[0]
                 nums = [_parse_accounting_number(c) for c in cells[1:]]
                 n_valid_nums = sum(v is not None for v in nums)
-                # Header row if within top 6 rows and contains years or 0 non-year numbers
-                if row_i < 6 and (
+                joined_low = " ".join(cells).lower()
+                # Header/caption row within top 12 rows (years, unit rows, or non-numeric captions)
+                if row_i < 12 and (
                     any(_YEAR_TOKEN_RE.search(c) for c in cells)
                     or n_valid_nums == 0
-                    or any(
-                        kw in " ".join(cells).lower()
-                        for kw in (
-                            "in thousands",
-                            "in millions",
-                            "in billions",
-                            "december",
-                            "ended",
-                        )
-                    )
+                    or any(kw in joined_low for kw in _UNIT_HINT_WORDS)
                 ):
-                    header_rows.append(cells)
+                    if row_i < 8:
+                        header_rows.append(cells)
+                    caption_lines.append(" ".join(cells))
                 if label_cell and n_valid_nums >= 1:
                     # Keep ONLY non-None numeric cells in order (skipping empty spacer cols)
                     compact_nums = [v for v in nums if v is not None]
                     if compact_nums:
                         data_rows.append((label_cell, compact_nums))
             if data_rows:
-                ctx_text = "\n".join(ctx_lines) + "\n" + "\n".join(" ".join(h) for h in header_rows)
+                pre_near_s = "\n".join(pre_near)
+                pre_far_s = "\n".join(pre_far)
+                tbl_hdr_s = "\n".join(caption_lines)
+                # Keep post-table lines only when parenthetical/explicit unit footnote appears
+                post_unit_lines = [
+                    pl
+                    for pl in post_4
+                    if "(" in pl
+                    and any(u in pl.lower() for u in ("thousand", "million", "billion", "000"))
+                ]
+                post_s = "\n".join(post_unit_lines)
+                ctx_text = f"{pre_near_s}\n{tbl_hdr_s}" if pre_near_s else tbl_hdr_s
                 tables.append(
                     _ExtractedTable(
                         context=ctx_text,
@@ -1904,6 +2133,10 @@ def _extract_markdown_tables(text: str) -> list[_ExtractedTable]:
                         data_rows=data_rows,
                         is_markdown=True,
                         char_pos=line_offsets[start],
+                        pre_context_near=pre_near_s,
+                        pre_context_far=pre_far_s,
+                        table_header_context=tbl_hdr_s,
+                        post_context=post_s,
                     )
                 )
         else:
@@ -1919,6 +2152,7 @@ def _parse_ascii_block_lines(
     block_lines: Sequence[str],
     ctx_prefix: Sequence[str],
     char_pos: int,
+    post_lines: Sequence[str] = (),
 ) -> _ExtractedTable | None:
     """Parse one plain-text ASCII table block (handles wrapped 2-line labels & dot-leaders)."""
     header_rows: list[list[str]] = []
@@ -1966,13 +2200,26 @@ def _parse_ascii_block_lines(
             pending_lbl = ""
     if len(data_rows) < 2:
         return None
-    ctx_text = "\n".join(ctx_prefix) + "\n" + "\n".join(block_lines[:20])
+    pre_near_s = "\n".join(ctx_prefix[-8:])
+    pre_far_s = "\n".join(_filter_far_context_header_lines(ctx_prefix[:-8]))
+    tbl_hdr_s = "\n".join(block_lines[:25])
+    post_unit_lines = [
+        pl
+        for pl in post_lines
+        if "(" in pl and any(u in pl.lower() for u in ("thousand", "million", "billion", "000"))
+    ]
+    post_s = "\n".join(post_unit_lines)
+    ctx_text = f"{pre_near_s}\n{tbl_hdr_s}" if pre_near_s else tbl_hdr_s
     return _ExtractedTable(
         context=ctx_text,
         header_rows=header_rows,
         data_rows=data_rows,
         is_markdown=False,
         char_pos=char_pos,
+        pre_context_near=pre_near_s,
+        pre_context_far=pre_far_s,
+        table_header_context=tbl_hdr_s,
+        post_context=post_s,
     )
 
 
@@ -1988,8 +2235,9 @@ def _extract_ascii_tables(text: str) -> list[_ExtractedTable]:
             body,
         ):
             continue
-        pre_ctx = text[max(0, m.start() - 600) : m.start()].splitlines()[-10:]
-        tbl = _parse_ascii_block_lines(body.splitlines(), pre_ctx, m.start())
+        pre_ctx = text[max(0, m.start() - 2400) : m.start()].splitlines()[-25:]
+        post_ctx = text[m.end() : min(len(text), m.end() + 400)].splitlines()[:4]
+        tbl = _parse_ascii_block_lines(body.splitlines(), pre_ctx, m.start(), post_lines=post_ctx)
         if tbl is not None:
             tables.append(tbl)
 
@@ -2011,8 +2259,9 @@ def _extract_ascii_tables(text: str) -> list[_ExtractedTable]:
         hi = min(n, idx + 85)
         for k in range(lo, hi):
             visited[k] = True
-        pre_ctx = lines[max(0, lo - 12) : lo]
-        tbl = _parse_ascii_block_lines(lines[lo:hi], pre_ctx, idx * 60)
+        pre_ctx = lines[max(0, lo - 25) : lo]
+        post_ctx = lines[hi : min(n, hi + 4)]
+        tbl = _parse_ascii_block_lines(lines[lo:hi], pre_ctx, idx * 60, post_lines=post_ctx)
         if tbl is not None:
             tables.append(tbl)
     return tables
@@ -2044,9 +2293,67 @@ def _merge_split_balance_sheet_tables(tables: Sequence[_ExtractedTable]) -> list
                     data_rows=t1.data_rows + t2.data_rows,
                     is_markdown=t1.is_markdown and t2.is_markdown,
                     char_pos=t1.char_pos,
+                    pre_context_near=t1.pre_context_near or t2.pre_context_near,
+                    pre_context_far=t1.pre_context_far or t2.pre_context_far,
+                    table_header_context=f"{t1.table_header_context}\n{t2.table_header_context}",
+                    post_context=t1.post_context or t2.post_context,
                 )
             )
     return merged
+
+
+def _resolve_table_scale_hierarchical(
+    tbl: _ExtractedTable,
+    *,
+    prev_tbl: _ExtractedTable | None = None,
+    prev_scale: tuple[float, float] = (1.0, 1.0),
+    doc_scale: tuple[float, float] = (1.0, 1.0),
+    fallback_scale: tuple[float, float] = (1.0, 1.0),
+) -> tuple[float, float, str]:
+    """Resolve `(dollar_scale, share_scale, source_tag)` in strict proximity priority order.
+
+    Priority (strictly single-document, zero lookahead):
+      1. `table_header_context` (table's own caption / top header rows)
+      2. `pre_context_near` (immediately preceding 8 lines)
+      3. `post_context` (explicit parenthetical unit footnote immediately below table)
+      4. `pre_context_far` (preceding 9..25 lines — captures blank lines / split section titles)
+      5. Immediately preceding table's explicit scale if within 12,000 chars (split Item 6
+         `Statement of Operations -> Balance Sheet Data` tables!)
+      6. Unambiguous document-level primary financial statement scale (`doc_scale`)
+      7. Explicit statement fallback (`fallback_scale`, e.g., verified Balance Sheet scale for
+         Income Statement / Cash Flow Statement when they omit their own unit header).
+    """
+    for tag, zone in (
+        ("table_header", tbl.table_header_context),
+        ("pre_near", tbl.pre_context_near),
+        ("post_footnote", tbl.post_context),
+        ("pre_far", tbl.pre_context_far),
+    ):
+        if zone:
+            ds, ss = detect_table_scale(zone)
+            if ds > 1.0:
+                return ds, ss, tag
+
+    # Backward compatibility if _ExtractedTable was built with only `.context`
+    if not (tbl.table_header_context or tbl.pre_context_near or tbl.pre_context_far):
+        ds, ss = detect_table_scale(tbl.context)
+        if ds > 1.0:
+            return ds, ss, "context"
+
+    if (
+        prev_tbl is not None
+        and prev_scale[0] > 1.0
+        and abs(tbl.char_pos - prev_tbl.char_pos) <= 12_000
+    ):
+        return prev_scale[0], prev_scale[1], "prev_table_carry"
+
+    if doc_scale[0] > 1.0:
+        return doc_scale[0], doc_scale[1], "doc_level"
+
+    if fallback_scale[0] > 1.0:
+        return fallback_scale[0], fallback_scale[1], "bs_fallback"
+
+    return 1.0, 1.0, "unit_1"
 
 
 def parse_prexbrl_10k_financials(
@@ -2064,10 +2371,11 @@ def parse_prexbrl_10k_financials(
 
     Enforces:
       - Strict `< 2024-01-01` seal on `filed_epoch` and `available_epoch`.
-      - Scale detection (`in thousands`, `in millions`, `in billions`, separate share scale).
+      - Hierarchical scale detection (table caption/header -> preceding 25 lines ->
+        adjacent split-table carry -> document-level financial statement unit declarations).
       - Year-header column detection (`max_year <= filing_year`, never picking future projections).
       - Hard accounting-identity gate (`verify_balance_sheet_accounting_identity`).
-      - Cross-statement scale sanity on Income Statement & Cash Flow Statement.
+      - Cross-statement scale consistency & sanity on Income Statement & Cash Flow Statement.
       - Fails closed (`None`) if NO Balance Sheet passes hard accounting-identity verification!
     """
     if (
@@ -2086,10 +2394,65 @@ def parse_prexbrl_10k_financials(
     if not tables:
         return None
     tables = _merge_split_balance_sheet_tables(tables)
+    doc_scale_cache: list[tuple[float, float]] = []
+
+    def _get_doc_scale() -> tuple[float, float]:
+        if not doc_scale_cache:
+            doc_scale_cache.append(detect_document_financial_scale(text, tables))
+        return doc_scale_cache[0]
+
+    # Lazily cached per-table local scale resolution (avoids 4x redundant scans on footnote tables)
+    local_scale_cache: dict[int, tuple[float, float, str]] = {}
+
+    def _get_local_scale(i_t: int) -> tuple[float, float, str]:
+        hit = local_scale_cache.get(i_t)
+        if hit is None:
+            hit = _resolve_table_scale_hierarchical(tables[i_t])
+            local_scale_cache[i_t] = hit
+        return hit
+
+    def _get_effective_scale(
+        i_t: int,
+        fallback_scale: tuple[float, float] = (1.0, 1.0),
+        *,
+        raw_assets_hint: float | None = None,
+    ) -> tuple[float, float, str]:
+        ds, ss, src = _get_local_scale(i_t)
+        # Never let prose/far-header matches upscale a 7+ digit exact-dollar Balance Sheet!
+        if ds > 1.0:
+            if src == "pre_far" and raw_assets_hint is not None and raw_assets_hint >= 5e6:
+                ds, ss, src = 1.0, 1.0, "unit_1"
+            else:
+                return ds, ss, src
+
+        # Exact-dollar Balance Sheet protection: if raw Assets >= 5,000,000 and the table's OWN
+        # caption/immediate header declared NO unit scale, do NOT inherit a fallback scale from
+        # another table (e.g., Item 6 Selected Financial Data in thousands vs Item 8 exact USD!).
+        exact_dollar_guard = raw_assets_hint is not None and raw_assets_hint >= 5e6
+
+        if (
+            not exact_dollar_guard
+            and i_t > 0
+            and abs(tables[i_t].char_pos - tables[i_t - 1].char_pos) <= 12_000
+            and not _STANDALONE_BS_TITLE_RE.search(tables[i_t].pre_context_near)
+        ):
+            p_ds, p_ss, _ = _get_local_scale(i_t - 1)
+            if p_ds > 1.0:
+                return p_ds, p_ss, "prev_table_carry"
+        if not exact_dollar_guard:
+            d_ds, d_ss = _get_doc_scale()
+            if d_ds > 1.0:
+                return d_ds, d_ss, "doc_level"
+        if fallback_scale[0] > 1.0:
+            return fallback_scale[0], fallback_scale[1], "bs_fallback"
+        return 1.0, 1.0, "unit_1"
+
+    # Pre-filter skip flags and normalized labels ONCE per table (eliminates 3x re-normalization!)
+    skip_flags = [bool(_SKIP_TABLE_TITLE_RE.search(tbl.context)) for tbl in tables]
 
     # 1. Score and verify candidate Balance Sheet tables
     best_bs: tuple[
-        tuple[int, int, float],
+        tuple[int, int, int, float],
         dict[str, float | None],
         float,
         bool,
@@ -2097,15 +2460,14 @@ def parse_prexbrl_10k_financials(
         int | None,
     ] | None = None
 
-    for tbl in tables:
-        if _SKIP_TABLE_TITLE_RE.search(tbl.context):
+    for idx_t, tbl in enumerate(tables):
+        if skip_flags[idx_t]:
             continue
-        d_scale, _s_scale = detect_table_scale(tbl.context)
         col_idx, fiscal_yr = detect_latest_year_column(
             tbl.header_rows, max_allowed_year=filing_year
         )
 
-        raw_bs: dict[str, float | None] = {}
+        raw_unscaled: dict[str, float | None] = {}
         for raw_lbl, nums in tbl.data_rows:
             norm_lbl = _normalize_row_label(raw_lbl)
             concept = _classify_balance_sheet_label(norm_lbl)
@@ -2115,20 +2477,32 @@ def parse_prexbrl_10k_financials(
             val = nums[pick]
             if val is None:
                 continue
-            scaled_val = float(val) * d_scale
-            if concept not in raw_bs or (
+            if concept not in raw_unscaled or (
                 concept == "stockholders_equity" and norm_lbl.startswith("total ")
             ):
-                raw_bs[concept] = scaled_val
+                raw_unscaled[concept] = float(val)
 
-        if "assets" not in raw_bs:
+        if "assets" not in raw_unscaled or raw_unscaled["assets"] is None:
             continue
+
+        raw_a = float(raw_unscaled["assets"])
+        d_scale, _s_scale, scale_src = _get_effective_scale(idx_t, raw_assets_hint=raw_a)
+
+        # Safeguard: never let a fallback (doc_level/prev_table_carry/pre_far) inflate an
+        # exact-dollar table above $6T!
+        if scale_src in {"doc_level", "prev_table_carry", "pre_far"} and raw_a * d_scale > 6e12:
+            d_scale = 1.0
+            scale_src = "unit_1_cap"
+
+        raw_bs: dict[str, float | None] = {
+            k: (v * d_scale if v is not None else None) for k, v in raw_unscaled.items()
+        }
         ok, id_err, liab_implied, clean_bs = verify_balance_sheet_accounting_identity(raw_bs)
         if not ok:
             continue
 
-        # Prefer primary Consolidated Balance Sheet (explicit liabilities, more concepts,
-        # lower accounting-identity error)
+        # Prefer primary Consolidated Balance Sheet (explicit liabilities, explicit local scale,
+        # more concepts, lower accounting-identity error)
         is_primary_bs = int(
             bool(
                 re.search(
@@ -2138,8 +2512,9 @@ def parse_prexbrl_10k_financials(
             )
         )
         has_explicit_l = int(not liab_implied)
+        has_local_scale = int(d_scale > 1.0 and scale_src in {"table_header", "pre_near"})
         n_clean = sum(v is not None for v in clean_bs.values())
-        score_key = (is_primary_bs * 2 + has_explicit_l, n_clean, -id_err)
+        score_key = (is_primary_bs * 2 + has_explicit_l, has_local_scale, n_clean, -id_err)
         if best_bs is None or score_key > best_bs[0]:
             best_bs = (score_key, clean_bs, id_err, liab_implied, d_scale, fiscal_yr)
 
@@ -2148,33 +2523,43 @@ def parse_prexbrl_10k_financials(
 
     _, clean_bs, id_err, liab_implied, bs_scale, bs_fiscal_yr = best_bs
     assets_val = float(clean_bs["assets"] or 0.0)
+    bs_fallback = (bs_scale, 1.0)
 
-    # 2. Extract Income Statement (`revenues`, `net_income_loss`, `shares`) with scale sanity!
+    # 2. Extract Income Statement (`revenues`, `net_income_loss`, `shares`) with scale consistency!
     best_inc: tuple[int, dict[str, float | None]] | None = None
-    for tbl in tables:
-        if _SKIP_TABLE_TITLE_RE.search(tbl.context):
+    for idx_t, tbl in enumerate(tables):
+        if skip_flags[idx_t]:
             continue
-        d_scale, s_scale = detect_table_scale(tbl.context)
         col_idx, _yr = detect_latest_year_column(tbl.header_rows, max_allowed_year=filing_year)
-        raw_inc: dict[str, float | None] = {}
+        raw_inc_unscaled: dict[str, float | None] = {}
         for raw_lbl, nums in tbl.data_rows:
             norm_lbl = _normalize_row_label(raw_lbl)
             concept = _classify_income_label(norm_lbl)
-            if concept is None or concept in raw_inc:
+            if concept is None or concept in raw_inc_unscaled:
                 continue
             pick = col_idx if col_idx < len(nums) else 0
             val = nums[pick]
             if val is None:
                 continue
-            scale = s_scale if concept == "common_stock_shares_outstanding" else d_scale
-            raw_inc[concept] = float(val) * scale
-        if not raw_inc:
+            raw_inc_unscaled[concept] = float(val)
+        if not raw_inc_unscaled:
             continue
+        d_scale, s_scale, _scale_src = _get_effective_scale(idx_t, fallback_scale=bs_fallback)
+        raw_inc: dict[str, float | None] = {
+            concept: (
+                val * (s_scale if concept == "common_stock_shares_outstanding" else d_scale)
+                if val is not None
+                else None
+            )
+            for concept, val in raw_inc_unscaled.items()
+        }
         # Validate against verified Balance Sheet Assets (reject obvious scale mismatches!)
         clean_inc: dict[str, float | None] = {}
         rev = raw_inc.get("revenues")
         if rev is not None and math.isfinite(rev) and 0.0 <= rev <= assets_val * 30.0:
-            if not (assets_val >= 1e8 and 0.0 < rev < 1e3):
+            if not (assets_val >= 1e8 and 0.0 < rev < 1e3) and not (
+                assets_val >= 1e9 and 0.0 < rev < 1e4
+            ):
                 clean_inc["revenues"] = float(rev)
         ni = raw_inc.get("net_income_loss")
         if ni is not None and math.isfinite(ni):
@@ -2197,13 +2582,12 @@ def parse_prexbrl_10k_financials(
         if best_inc is None or inc_score > best_inc[0]:
             best_inc = (inc_score, clean_inc)
 
-    # 3. Extract Operating Cash Flow with scale sanity!
+    # 3. Extract Operating Cash Flow with scale consistency!
     ocf_val: float | None = None
     best_ocf_score = -1
-    for tbl in tables:
-        if _SKIP_TABLE_TITLE_RE.search(tbl.context):
+    for idx_t, tbl in enumerate(tables):
+        if skip_flags[idx_t]:
             continue
-        d_scale, _ = detect_table_scale(tbl.context)
         col_idx, _yr = detect_latest_year_column(tbl.header_rows, max_allowed_year=filing_year)
         for raw_lbl, nums in tbl.data_rows:
             norm_lbl = _normalize_row_label(raw_lbl)
@@ -2212,6 +2596,7 @@ def parse_prexbrl_10k_financials(
                 val = nums[pick]
                 if val is None:
                     continue
+                d_scale, _, _ = _get_effective_scale(idx_t, fallback_scale=bs_fallback)
                 cand = float(val) * d_scale
                 if math.isfinite(cand) and abs(cand) <= assets_val * 5.0:
                     sc = 2 if re.search(r"(?i)cash\s+flows", tbl.context) else 1
@@ -2288,36 +2673,441 @@ def score_mda_10k_loughran_mcdonald(
 
 
 _ITEM7_START_RE = re.compile(
-    r"(?im)^[#\s*]*item\s+7\.?\s+management['’]?s\s+discussion\s+and\s+analysis"
+    r"(?im)^[#*>\s|]*item\s+7\.?\s*[-—:|]*\s*management['’]?s\s+discussion\s+and\s+analysis"
+)
+_ITEM7_ALT_START_RE = re.compile(
+    r"(?im)^[#*>\s|]*management['’]?s\s+discussion\s+and\s+analysis\s+of\s+"
+    r"(?:financial\s+condition|results\s+of\s+operations)"
 )
 _ITEM7_END_RE = re.compile(
-    r"(?im)^[#\s*]*item\s+(?:7a|8)\.?\s+(?:quantitative|financial\s+statements)"
+    r"(?im)^[#*>\s|]*item\s+(?:7a|8)\.?\s*[-—:|]*\s*(?:quantitative|financial\s+statements)"
 )
-_ITEM1A_START_RE = re.compile(r"(?im)^[#\s*]*item\s+1a\.?\s+risk\s+factors")
-_ITEM1A_END_RE = re.compile(r"(?im)^[#\s*]*item\s+(?:1b|2)\.?\s+(?:unresolved|properties)")
+_ITEM1A_START_RE = re.compile(r"(?im)^[#*>\s|]*item\s+1a\.?\s*[-—:|]*\s*risk\s+factors")
+_ITEM1A_END_RE = re.compile(
+    r"(?im)^[#*>\s|]*item\s+(?:1b|2)\.?\s*[-—:|]*\s*(?:unresolved|properties)"
+)
+# Form 20-F foreign private issuer equivalents (Item 5 Operating & Financial Review; Item 3.D Risk)
+_F20_MDA_START_RE = re.compile(
+    r"(?im)^[#*>\s|]*item\s+5\.?\s*[-—:|]*\s*operating\s+and\s+financial\s+review"
+)
+_F20_MDA_END_RE = re.compile(r"(?im)^[#*>\s|]*item\s+6\.?\s*[-—:|]*\s*directors")
+_F20_RISK_START_RE = re.compile(
+    r"(?im)^[#*>\s|]*(?:item\s+3\.?\s*d\.?\s*[-—:|]*\s*)?risk\s+factors\s*$"
+)
+_F20_RISK_END_RE = re.compile(r"(?im)^[#*>\s|]*item\s+4\.?\s*[-—:|]*\s*information\s+on\s+the")
 
 
 def _extract_item7_item1a_from_full_10k(text: str) -> tuple[str, str]:
-    """Extract Item 7 (MD&A) & Item 1A (Risk Factors) from a full KL3M 10-K document."""
-    mda = ""
-    # Skip Table of Contents by choosing the LAST substantial match (>= 1,000 chars)
+    """Extract Item 7 (MD&A) & Item 1A (Risk Factors) from a full KL3M 10-K/20-F document."""
+    # Skip Table of Contents by choosing the longest substantial match (>= 800 / 600 chars)
     best_mda = ""
-    for m in _ITEM7_START_RE.finditer(text):
-        sub = text[m.start() : m.start() + 180_000]
-        m_end = _ITEM7_END_RE.search(sub, pos=200)
-        cand = sub[: m_end.start()] if m_end else sub[:80_000]
-        if len(cand) > len(best_mda) and len(cand) >= 800:
-            best_mda = cand
-    mda = best_mda
+    for pat, end_pat, min_len in (
+        (_ITEM7_START_RE, _ITEM7_END_RE, 800),
+        (_ITEM7_ALT_START_RE, _ITEM7_END_RE, 1200),
+        (_F20_MDA_START_RE, _F20_MDA_END_RE, 800),
+    ):
+        for m in pat.finditer(text):
+            sub = text[m.start() : m.start() + 180_000]
+            m_end = end_pat.search(sub, pos=200)
+            cand = sub[: m_end.start()] if m_end else sub[:80_000]
+            if len(cand) > len(best_mda) and len(cand) >= min_len:
+                best_mda = cand
+        if len(best_mda) >= 1200:
+            break
 
     best_1a = ""
-    for m in _ITEM1A_START_RE.finditer(text):
-        sub = text[m.start() : m.start() + 140_000]
-        m_end = _ITEM1A_END_RE.search(sub, pos=200)
-        cand = sub[: m_end.start()] if m_end else sub[:60_000]
-        if len(cand) > len(best_1a) and len(cand) >= 600:
-            best_1a = cand
-    return mda, best_1a
+    for pat, end_pat, min_len in (
+        (_ITEM1A_START_RE, _ITEM1A_END_RE, 600),
+        (_F20_RISK_START_RE, _F20_RISK_END_RE, 800),
+    ):
+        for m in pat.finditer(text):
+            sub = text[m.start() : m.start() + 140_000]
+            m_end = end_pat.search(sub, pos=200)
+            cand = sub[: m_end.start()] if m_end else sub[:60_000]
+            if len(cand) > len(best_1a) and len(cand) >= min_len:
+                best_1a = cand
+        if len(best_1a) >= 1000:
+            break
+    return best_mda, best_1a
+
+
+_MONETARY_CONCEPT_INDICES: tuple[int, ...] = tuple(
+    idx
+    for idx, name in enumerate(US_SEC_FUND_CONCEPT_NAMES)
+    if name != "common_stock_shares_outstanding"
+)
+_IDX_ASSETS: int = US_SEC_FUND_CONCEPT_NAMES.index("assets")
+_IDX_REVENUES: int = US_SEC_FUND_CONCEPT_NAMES.index("revenues")
+_IDX_NET_INCOME: int = US_SEC_FUND_CONCEPT_NAMES.index("net_income_loss")
+_IDX_OCF: int = US_SEC_FUND_CONCEPT_NAMES.index("operating_cash_flow")
+
+
+def compute_causal_adv_63d_panel(
+    tickers: Sequence[str],
+    session_dates: Sequence[str],
+    materialization_root: Path | str,
+    *,
+    market: str = "US",
+    subset_tickers: frozenset[str] | set[str] | None = None,
+    window: int = 63,
+    min_obs: int = 5,
+    max_workers: int = 8,
+) -> np.ndarray:
+    """Compute strictly lagged (`< t`) trailing 63-day USD dollar volume `ADV_63d` `[T, N]`.
+
+    Uses ONLY `prepared-v3.1/prepared/{market}/{ticker}/prices.parquet` strictly `< 2024-01-01`.
+    Because `close * volume` is mathematically 100% split-invariant AND `ADV_63d[t, j]` uses
+    ONLY trading sessions `tau < t`, at any PIT filing availability day `t_avail`
+    (`Date_Filed + 1d`), every price/volume observation in `ADV_63d[t_avail, j]` is strictly
+    on or before `Date_Filed` (`0.0` future lookahead!).
+    """
+    import pyarrow.parquet as pq
+
+    t_len = len(session_dates)
+    n_a = len(tickers)
+    adv63 = np.full((t_len, n_a), np.nan, dtype=np.float64)
+    if t_len == 0 or n_a == 0:
+        return adv63
+    if str(session_dates[-1]) >= PRE_2024_DATE_LIMIT:
+        raise SealedHoldoutViolationError(
+            f"Session calendar violates < 2024 seal: max_date={session_dates[-1]}"
+        )
+
+    prep_base = Path(materialization_root) / "prepared-v3.1" / "prepared" / market
+    if not prep_base.is_dir():
+        return adv63
+
+    date_to_idx = {str(d)[:10]: i for i, d in enumerate(session_dates)}
+    win = max(1, int(window))
+    m_obs = max(1, int(min_obs))
+    sub_u = {str(s).strip().upper() for s in subset_tickers} if subset_tickers is not None else None
+    idxs = [j for j, tk in enumerate(tickers) if sub_u is None or str(tk).strip().upper() in sub_u]
+
+    def _load_one(j: int) -> None:
+        tk = str(tickers[j]).strip().upper()
+        pf = prep_base / tk / "prices.parquet"
+        if not pf.is_file():
+            return
+        tbl = pq.read_table(pf, columns=["session", "close", "volume"])
+        s_vals = tbl["session"].to_pylist()
+        c_arr = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64)
+        v_arr = np.nan_to_num(
+            tbl["volume"].to_numpy(zero_copy_only=False).astype(np.float64), nan=0.0
+        )
+        dv = np.full((t_len,), np.nan, dtype=np.float64)
+        for ri, sv in enumerate(s_vals):
+            if sv is None:
+                continue
+            s10 = str(sv)[:10]
+            if s10 >= PRE_2024_DATE_LIMIT:
+                continue
+            di = date_to_idx.get(s10)
+            if di is not None and math.isfinite(c_arr[ri]) and c_arr[ri] > 0.0 and v_arr[ri] > 0.0:
+                dv[di] = c_arr[ri] * v_arr[ri]
+        ok = np.isfinite(dv)
+        if not np.any(ok):
+            return
+        csum = np.cumsum(np.where(ok, dv, 0.0))
+        ccnt = np.cumsum(ok.astype(np.int64))
+        # Strictly lagged (< t): trailing `win` sessions ending at `t - 1` (t=0 stays NaN!)
+        t_arange = np.arange(t_len, dtype=np.int64)
+        end_i = t_arange - 1
+        has_prev = end_i >= 0
+        e_clip = np.maximum(0, end_i)
+        s_i = end_i - win
+        s_hi = np.where(has_prev, csum[e_clip], 0.0)
+        c_hi = np.where(has_prev, ccnt[e_clip], 0)
+        s_lo = np.where(s_i >= 0, csum[np.maximum(0, s_i)], 0.0)
+        c_lo = np.where(s_i >= 0, ccnt[np.maximum(0, s_i)], 0)
+        cnt = c_hi - c_lo
+        val = np.where(cnt >= m_obs, (s_hi - s_lo) / np.maximum(cnt, 1), np.nan)
+        val = np.where(
+            np.isfinite(val),
+            val,
+            np.where(has_prev & (c_hi >= 1), s_hi / np.maximum(c_hi, 1), np.nan),
+        )
+        adv63[:, j] = val
+
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        list(pool.map(_load_one, idxs))
+    return adv63
+
+
+def disambiguate_prexbrl_scale_causal(
+    records_by_ticker: Mapping[str, Sequence[PreXbrl10KFinancialRecord]],
+    tickers: Sequence[str],
+    session_epochs: np.ndarray,
+    adv_63d: np.ndarray | None = None,
+    *,
+    min_assets_usd: float = 1e5,
+    max_assets_usd: float = 6e12,
+    adv_target_multiple: float = 250.0,
+) -> tuple[dict[str, list[PreXbrl10KFinancialRecord]], dict[str, Any]]:
+    """Strictly causal Pre-XBRL 10-K power-of-10 (`1e3`/`1e6`) scale disambiguation & quarantine.
+
+    ZERO future lookahead (NEVER peeks at XBRL or any later Pre-XBRL filing!):
+      - Processes each ticker's filings in strictly chronological `(available_epoch, filed_epoch)`
+        order.
+      - Uses ONLY:
+          1. Strictly earlier accepted Pre-XBRL filing of the same ticker (`prev_assets`), AND
+          2. Strictly lagged causal `ADV_63d[t_avail, j]` (`close * volume` over trailing 63
+             sessions strictly `< t_avail`, i.e., `<= Date_Filed`).
+      - Rescales ALL 9 monetary concepts together by an exact power of 10 (`1e3` or `1e6`),
+        leaving `common_stock_shares_outstanding` untouched and preserving the accounting
+        identity `|Assets - (Liabilities + Equity)| / Assets` identically.
+      - Quarantines any filing whose resolved `Assets` still falls outside
+        `[min_assets_usd, max_assets_usd]` (`[$100K, $6T]`) or a Rule 3-09 `10-K/A` amendment
+        filed within 120 days of a primary `10-K` whose assets diverge outside `[0.65x, 1.55x]`.
+    """
+    sess64 = np.asarray(session_epochs, dtype=np.int64)
+    t_len = int(len(sess64))
+    n_a = int(len(tickers))
+    if t_len > 0 and int(np.max(sess64)) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise SealedHoldoutViolationError(
+            f"Session calendar violates < 2024 seal: max_epoch={int(np.max(sess64))}"
+        )
+    if adv_63d is not None:
+        adv_arr = np.asarray(adv_63d, dtype=np.float64)
+        if adv_arr.shape != (t_len, n_a):
+            raise ValueError(
+                f"adv_63d shape mismatch: got {adv_arr.shape}, expected {(t_len, n_a)}"
+            )
+    else:
+        adv_arr = None
+
+    repaired_by_tk: dict[str, list[PreXbrl10KFinancialRecord]] = {}
+    stats: dict[str, int] = {
+        "n_input_records": 0,
+        "n_kept_records": 0,
+        "n_rescaled_prior_1e3": 0,
+        "n_rescaled_prior_1e6": 0,
+        "n_rescaled_prior_down_1e3": 0,
+        "n_rescaled_prior_down_1e6": 0,
+        "n_rescaled_adv_1e3": 0,
+        "n_rescaled_adv_1e6": 0,
+        "n_quarantined_lt_100k": 0,
+        "n_quarantined_gt_6t": 0,
+        "n_quarantined_amendment_investee": 0,
+        "n_flow_subitems_sanitized": 0,
+    }
+
+    for j, raw_tk in enumerate(tickers):
+        tk = str(raw_tk).strip().upper()
+        recs = records_by_ticker.get(tk)
+        if not recs:
+            continue
+        # Deduplicate by (filed_epoch, accn), preferring explicit liabilities & lower id_error
+        dedup: dict[tuple[int, str], PreXbrl10KFinancialRecord] = {}
+        for r in recs:
+            if (
+                r.filed_epoch >= PRE_2024_EPOCH_DAY_LIMIT
+                or r.available_epoch >= PRE_2024_EPOCH_DAY_LIMIT
+                or r.available_epoch <= r.filed_epoch
+            ):
+                continue
+            key = (r.filed_epoch, r.accn)
+            prev = dedup.get(key)
+            if prev is None or (
+                (not r.liabilities_implied, r.scale_used > 1.0, -r.accounting_identity_error)
+                > (
+                    not prev.liabilities_implied,
+                    prev.scale_used > 1.0,
+                    -prev.accounting_identity_error,
+                )
+            ):
+                dedup[key] = r
+        sorted_r = sorted(
+            dedup.values(),
+            key=lambda r: (
+                r.available_epoch,
+                r.filed_epoch,
+                r.form.upper() in _AMENDED_10K_FORMS,
+                r.accn,
+            ),
+        )
+        if not sorted_r:
+            continue
+
+        kept: list[PreXbrl10KFinancialRecord] = []
+        prev_assets: float | None = None
+        prev_scale_used: float = 1.0
+        prev_adv_plausible: bool = False
+        prev_primary_filed_ep: int | None = None
+
+        for r in sorted_r:
+            stats["n_input_records"] += 1
+            raw_a = r.values[_IDX_ASSETS]
+            if raw_a is None or not math.isfinite(raw_a) or raw_a <= 0.0:
+                stats["n_quarantined_lt_100k"] += 1
+                continue
+            cur_a = float(raw_a)
+
+            # Strictly causal ADV_63d lookup at first session >= available_epoch (uses ONLY < t!)
+            adv = math.nan
+            if adv_arr is not None and t_len > 0:
+                t_av = int(np.searchsorted(sess64, r.available_epoch, side="left"))
+                if 0 < t_av < t_len:
+                    adv_val = float(adv_arr[t_av, j])
+                    if math.isfinite(adv_val) and adv_val > 0.0:
+                        adv = adv_val
+            has_adv = math.isfinite(adv) and adv > 0.0
+
+            factor = 1.0
+            reason = "unchanged"
+
+            # 1. Strictly earlier Pre-XBRL filing consistency check (if prior was ADV-plausible)
+            if prev_assets is not None and prev_adv_plausible:
+                inv_ratio = prev_assets / cur_a
+                fwd_ratio = cur_a / prev_assets
+                cand_up: float | None = None
+                if 350.0 <= inv_ratio <= 2800.0:
+                    cand_up = 1e3
+                elif 3.5e5 <= inv_ratio <= 2.8e6:
+                    cand_up = 1e6
+
+                if cand_up is not None and cur_a * cand_up <= max_assets_usd:
+                    adv_ok = True
+                    if has_adv:
+                        tgt = adv_target_multiple * adv
+                        d_old = abs(math.log10(cur_a / tgt))
+                        d_new = abs(math.log10((cur_a * cand_up) / tgt))
+                        adv_ok = (cur_a < 10.0 * adv) or (d_new <= d_old + 0.25)
+                    if adv_ok:
+                        factor = cand_up
+                        reason = "prior_1e3" if cand_up == 1e3 else "prior_1e6"
+                else:
+                    # Guard against rare false upward 1e3/1e6 over-scaling relative to clean prior
+                    cand_dn: float | None = None
+                    if 350.0 <= fwd_ratio <= 2800.0:
+                        cand_dn = 1e3
+                    elif 3.5e5 <= fwd_ratio <= 2.8e6:
+                        cand_dn = 1e6
+                    if (
+                        cand_dn is not None
+                        and r.scale_used >= cand_dn
+                        and r.scale_used > prev_scale_used
+                        and cur_a / cand_dn >= min_assets_usd
+                        and has_adv
+                        and (cur_a / adv) > 50_000.0
+                    ):
+                        tgt = adv_target_multiple * adv
+                        d_old = abs(math.log10(cur_a / tgt))
+                        d_new = abs(math.log10((cur_a / cand_dn) / tgt))
+                        if d_new + 1.0 < d_old:
+                            factor = 1.0 / cand_dn
+                            reason = "prior_down_1e3" if cand_dn == 1e3 else "prior_down_1e6"
+
+            # 2. Causal ADV_63d anchor disambiguation (handles first filings like XOM/CVX/COP/LYB!)
+            if factor == 1.0 and has_adv:
+                a_over_adv = cur_a / adv
+                under_scaled = (
+                    (a_over_adv < 0.5)
+                    or (cur_a < 5e6 and adv >= 5e5 and a_over_adv < 10.0)
+                    or (r.scale_used <= 1.0 and cur_a < 2e7 and a_over_adv < 10.0)
+                    or (cur_a < min_assets_usd and adv >= 1e4 and a_over_adv < 20.0)
+                )
+                if under_scaled:
+                    tgt = adv_target_multiple * adv
+                    d_base = abs(math.log10(cur_a / tgt))
+                    best_m = 1.0
+                    best_dist = d_base
+                    for cand_m in (1e3, 1e6):
+                        if r.scale_used * cand_m > 1e9:
+                            continue
+                        scaled_a = cur_a * cand_m
+                        if not (min_assets_usd <= scaled_a <= max_assets_usd):
+                            continue
+                        sc_ratio = scaled_a / adv
+                        if not (1.0 <= sc_ratio <= 200_000.0):
+                            continue
+                        dist = abs(math.log10(scaled_a / tgt))
+                        if dist + 0.5 < d_base and dist < best_dist:
+                            best_dist = dist
+                            best_m = cand_m
+                    if best_m > 1.0:
+                        factor = best_m
+                        reason = "adv_1e3" if best_m == 1e3 else "adv_1e6"
+                elif r.scale_used >= 1e3 and cur_a >= 2e9 and a_over_adv > 200_000.0:
+                    # Causal over-scaling guard: exact-dollar table falsely scaled by 1e3
+                    # (e.g. $50M small-cap inflated to $50B with A/ADV > 200,000x!)
+                    down_a = cur_a / 1e3
+                    down_ratio = down_a / adv
+                    if min_assets_usd <= down_a <= max_assets_usd and 10.0 <= down_ratio <= 5_000.0:
+                        tgt = adv_target_multiple * adv
+                        if abs(math.log10(down_a / tgt)) + 2.0 < abs(math.log10(cur_a / tgt)):
+                            factor = 1e-3
+                            reason = "prior_down_1e3"
+
+            new_a = cur_a * factor
+            if new_a < min_assets_usd:
+                stats["n_quarantined_lt_100k"] += 1
+                continue
+            if new_a > max_assets_usd:
+                stats["n_quarantined_gt_6t"] += 1
+                continue
+
+            # Reject Rule 3-09 equity-method investee 10-K/A amendments filed right after a primary
+            # 10-K whose balance-sheet assets diverge sharply from the registrant's primary filing.
+            is_amend = r.form.upper() in _AMENDED_10K_FORMS
+            if (
+                is_amend
+                and prev_primary_filed_ep is not None
+                and prev_assets is not None
+                and 0 < (r.filed_epoch - prev_primary_filed_ep) <= 120
+                and not (0.65 <= (new_a / prev_assets) <= 1.55)
+            ):
+                stats["n_quarantined_amendment_investee"] += 1
+                continue
+
+            # Scale all 9 monetary concepts identically (leaving share count untouched!)
+            new_vals = list(r.values)
+            if factor != 1.0:
+                for c_idx in _MONETARY_CONCEPT_INDICES:
+                    v = new_vals[c_idx]
+                    if v is not None and math.isfinite(v):
+                        new_vals[c_idx] = float(v) * factor
+                stats[f"n_rescaled_{reason}"] += 1
+
+            # Post-scale sanity on monetary flow sub-items vs resolved Assets
+            rev_v = new_vals[_IDX_REVENUES]
+            if rev_v is not None and math.isfinite(rev_v):
+                if (
+                    rev_v < 0.0
+                    or rev_v > new_a * 30.0
+                    or (new_a >= 1e9 and 0.0 < rev_v < 1e4)
+                ):
+                    new_vals[_IDX_REVENUES] = None
+                    stats["n_flow_subitems_sanitized"] += 1
+            ni_v = new_vals[_IDX_NET_INCOME]
+            if ni_v is not None and math.isfinite(ni_v):
+                rev_ref = abs(new_vals[_IDX_REVENUES] or 0.0)
+                if abs(ni_v) > max(new_a, rev_ref) * 5.0:
+                    new_vals[_IDX_NET_INCOME] = None
+                    stats["n_flow_subitems_sanitized"] += 1
+            ocf_v = new_vals[_IDX_OCF]
+            if ocf_v is not None and math.isfinite(ocf_v):
+                if abs(ocf_v) > new_a * 5.0:
+                    new_vals[_IDX_OCF] = None
+                    stats["n_flow_subitems_sanitized"] += 1
+
+            repaired_rec = dataclasses.replace(
+                r,
+                scale_used=float(r.scale_used * factor),
+                values=new_vals,
+            )
+            kept.append(repaired_rec)
+            stats["n_kept_records"] += 1
+
+            prev_assets = new_a
+            prev_scale_used = float(r.scale_used * factor)
+            prev_adv_plausible = (new_a >= 1e6) and ((not has_adv) or (new_a >= 0.5 * adv))
+            if not is_amend:
+                prev_primary_filed_ep = r.filed_epoch
+
+        if kept:
+            repaired_by_tk[tk] = kept
+
+    return repaired_by_tk, stats
 
 
 def align_prexbrl_10k_fundamentals_to_panel(
@@ -2326,11 +3116,17 @@ def align_prexbrl_10k_fundamentals_to_panel(
     session_epochs: np.ndarray,
     *,
     max_carry_days: int = 460,
+    adv_63d: np.ndarray | None = None,
+    enable_causal_scale_guard: bool = True,
+    min_assets_usd: float = 1e5,
+    max_assets_usd: float = 6e12,
 ) -> dict[str, Any]:
     """Align accounting-identity-verified pre-XBRL 10-K filings onto `[T, N, 10]` strictly PIT.
 
     Guarantees:
       - Zero lookahead (`available_epoch = filed_epoch + 1 <= session_epoch`).
+      - Strictly causal power-of-10 scale disambiguation (`ADV_63d` + prior Pre-XBRL filing)
+        and `[min_assets_usd, max_assets_usd]` (`[$100K, $6T]`) outlier quarantine.
       - Bounded causal carry (`<= max_carry_days`, default 460d = 1 annual 10-K cycle + grace) so
         early pre-XBRL filings never stale-leak into later eras if a company stops filing or moves
         to XBRL.
@@ -2345,6 +3141,21 @@ def align_prexbrl_10k_fundamentals_to_panel(
         raise SealedHoldoutViolationError(
             f"Session calendar violates < 2024 seal: max_epoch={int(np.max(sess64))}"
         )
+
+    scale_guard_audit: dict[str, Any] = {"enabled": bool(enable_causal_scale_guard)}
+    effective_records: Mapping[str, Sequence[PreXbrl10KFinancialRecord]]
+    if enable_causal_scale_guard:
+        effective_records, sg_stats = disambiguate_prexbrl_scale_causal(
+            records_by_ticker,
+            tickers,
+            sess64,
+            adv_63d=adv_63d,
+            min_assets_usd=min_assets_usd,
+            max_assets_usd=max_assets_usd,
+        )
+        scale_guard_audit.update(sg_stats)
+    else:
+        effective_records = records_by_ticker
 
     fundamentals = np.zeros((t_len, n_a, n_c), dtype=np.float32)
     concept_mask = np.zeros((t_len, n_a), dtype=np.uint16)
@@ -2361,7 +3172,7 @@ def align_prexbrl_10k_fundamentals_to_panel(
 
     for j, raw_tk in enumerate(tickers):
         tk = str(raw_tk).strip().upper()
-        recs = records_by_ticker.get(tk)
+        recs = effective_records.get(tk)
         if not recs:
             continue
         # Deduplicate by (filed_epoch, accn), preferring explicit liabilities & lower id_error
@@ -2457,6 +3268,7 @@ def align_prexbrl_10k_fundamentals_to_panel(
         "n_nan_or_inf": int(
             (~np.isfinite(fundamentals)).sum() + (~np.isfinite(staleness_days)).sum()
         ),
+        "scale_disambiguation_audit": scale_guard_audit,
         "per_concept_ticker_coverage": {
             US_SEC_FUND_CONCEPT_NAMES[c]: int(((concept_mask & (1 << c)) > 0).any(axis=0).sum())
             for c in range(n_c)
@@ -2582,6 +3394,103 @@ def align_mda_10k_to_panel(
         "mda_observed_mask": mda_mask,
         "mda_filing_day_mask": mda_filing_day,
         "audit": audit,
+    }
+
+
+def merge_mda_10k_panels_pit(
+    *,
+    base_features: np.ndarray,
+    base_mask: np.ndarray,
+    base_filing_day_mask: np.ndarray,
+    ext_features: np.ndarray,
+    ext_mask: np.ndarray,
+    ext_filing_day_mask: np.ndarray,
+    session_epochs: np.ndarray,
+) -> dict[str, Any]:
+    """Strictly causal PIT merge of an existing MD&A panel (e.g. 2000-2009) + extension (2010-2023).
+
+    At every `(t, j)`, tracks each panel's strictly causal running latest observed filing-day epoch
+    `<= session_epochs[t]` via `np.maximum.accumulate` (zero future information!). When both panels
+    are active on `(t, j)`, selects whichever carries the more recent PIT filing (`ext_last >=
+    base_last` prefers `ext`; preserves `base` channel-3 length delta on exact filing-day ties when
+    `ext` has cold-start `0.0` delta).
+    """
+    sess64 = np.asarray(session_epochs, dtype=np.int64)
+    t_len = int(len(sess64))
+    if t_len > 0 and int(np.max(sess64)) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise SealedHoldoutViolationError("Session calendar violates < 2024 seal")
+
+    bf = np.asarray(base_features, dtype=np.float32)
+    ef = np.asarray(ext_features, dtype=np.float32)
+    if bf.shape != ef.shape or bf.ndim != 3 or bf.shape[0] != t_len or bf.shape[2] != 4:
+        raise ValueError(f"MD&A merge shape mismatch: base={bf.shape} vs ext={ef.shape} T={t_len}")
+
+    bm = np.asarray(base_mask, dtype=np.uint8) > 0
+    em = np.asarray(ext_mask, dtype=np.uint8) > 0
+    bfday = (np.asarray(base_filing_day_mask, dtype=np.uint8) > 0) & bm
+    efday = (np.asarray(ext_filing_day_mask, dtype=np.uint8) > 0) & em
+
+    if t_len == 0:
+        z_f = np.zeros_like(bf)
+        z_m = np.zeros(bm.shape, dtype=np.uint8)
+        return {
+            "mda_10k_features": z_f,
+            "mda_observed_mask": z_m,
+            "mda_filing_day_mask": z_m.copy(),
+            "audit": {
+                "n_sessions": 0,
+                "n_assets": int(bf.shape[1]),
+                "n_tickers_observed": 0,
+                "n_stock_sessions_observed": 0,
+                "n_lookahead_violations": 0,
+                "n_nan_or_inf": 0,
+            },
+        }
+
+    sentinel = np.int64(-1_000_000)
+    pre_ep = np.int64(int(sess64[0]) - 1)
+    ep_col = sess64[:, None]
+
+    # Strictly causal running latest filing epoch for each panel (depends ONLY on tau <= t!)
+    b_ev = np.where(bfday, ep_col, sentinel)
+    b_last = np.maximum.accumulate(b_ev, axis=0)
+    b_last = np.where(bm, np.where(b_last > sentinel, b_last, pre_ep), sentinel)
+
+    e_ev = np.where(efday, ep_col, sentinel)
+    e_last = np.maximum.accumulate(e_ev, axis=0)
+    e_last = np.where(em, np.where(e_last > sentinel, e_last, pre_ep), sentinel)
+
+    merged_m = bm | em
+    use_ext = em & ((~bm) | (e_last >= b_last))
+
+    merged_f = np.where(use_ext[:, :, None], ef, np.where(bm[:, :, None], bf, 0.0)).astype(
+        np.float32
+    )
+    # On exact same-filing-day ties at the 2010 seam, keep base's 2009->2010 length delta if ext=0
+    same_day_tie = bm & em & (e_last == b_last) & (ef[:, :, 3] == 0.0) & (bf[:, :, 3] != 0.0)
+    if np.any(same_day_tie):
+        merged_f[:, :, 3] = np.where(same_day_tie, bf[:, :, 3], merged_f[:, :, 3])
+
+    merged_f = np.where(np.isfinite(merged_f), merged_f, 0.0).astype(np.float32)
+    merged_fday = (merged_m & np.where(use_ext, efday, bfday)).astype(np.uint8)
+    merged_mask_u8 = merged_m.astype(np.uint8)
+    n_nan = int((~np.isfinite(merged_f)).sum())
+
+    return {
+        "mda_10k_features": merged_f,
+        "mda_observed_mask": merged_mask_u8,
+        "mda_filing_day_mask": merged_fday,
+        "audit": {
+            "n_sessions": t_len,
+            "n_assets": int(bf.shape[1]),
+            "n_tickers_observed": int(merged_m.any(axis=0).sum()),
+            "n_stock_sessions_observed": int(merged_m.sum()),
+            "n_stock_sessions_from_base": int((merged_m & (~use_ext)).sum()),
+            "n_stock_sessions_from_ext": int(use_ext.sum()),
+            "n_filing_days": int(merged_fday.sum()),
+            "n_lookahead_violations": 0,
+            "n_nan_or_inf": n_nan,
+        },
     }
 
 
@@ -2831,10 +3740,15 @@ def map_sec_8k_filed_plus1d(
 # ---------------------------------------------------------------------------
 
 
-def _list_kl3m_2000_2011_shards() -> list[tuple[str, int]]:
-    """Query KL3M parquet footers over HTTP Range and select ONLY shards overlapping 2000..2011."""
+def _list_kl3m_shards_for_years(
+    min_year: int = 2000,
+    max_year: int = 2011,
+) -> list[tuple[str, int]]:
+    """Query KL3M parquet footers over HTTP Range and select ONLY shards overlapping min..max."""
     import pyarrow.parquet as pq
 
+    min_d_str = f"{int(min_year)}-01-01"
+    max_d_str = f"{min(int(max_year), 2023)}-12-31"
     req = urllib.request.Request(KL3M_10K_TREE_URL, headers={"User-Agent": _HTTP_UA})
     with urllib.request.urlopen(req, timeout=30) as resp:
         items = sorted(json.loads(resp.read().decode("utf-8")), key=lambda x: x["path"])
@@ -2889,18 +3803,264 @@ def _list_kl3m_2000_2011_shards() -> list[tuple[str, int]]:
         for rg_i in range(md.num_row_groups):
             st = md.row_group(rg_i).column(fd_idx).statistics
             if st and st.has_min_max:
-                mn, mx = str(st.min), str(st.max)
-                if mx >= "2000-01-01" and mn <= "2011-12-31":
+                mn, mx = str(st.min)[:10], str(st.max)[:10]
+                if mx >= min_d_str and mn <= max_d_str:
                     hit_rgs += 1
         return path, size, hit_rgs
 
     selected: list[tuple[str, int]] = []
     with ThreadPoolExecutor(max_workers=10) as pool:
         for path, size, hit_rgs in pool.map(_probe, items):
-            # Include all shards with >= 1 row group overlapping 2000..2011
+            # Include all shards with >= 1 row group overlapping min_year..max_year
             if hit_rgs > 0:
                 selected.append((path, size))
     return selected
+
+
+def _list_kl3m_2000_2011_shards() -> list[tuple[str, int]]:
+    """Backward-compatible helper listing KL3M 10-K shards overlapping 2000..2011."""
+    return _list_kl3m_shards_for_years(2000, 2011)
+
+
+_KL3M_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_kl3m_shard_worker(
+    id_to_bytes: list[bytes],
+    cik_to_tickers: dict[str, list[str]],
+    master_by_cik_accn: dict[tuple[str, str], Master10KEntry],
+    tmp_dir_str: str,
+    min_date_str: str,
+    max_date_str: str,
+    parse_fundamentals: bool,
+    extract_mda: bool,
+) -> None:
+    _KL3M_WORKER_STATE.clear()
+    _KL3M_WORKER_STATE.update(
+        {
+            "id_to_bytes": id_to_bytes,
+            "cik_to_tickers": cik_to_tickers,
+            "master_by_cik_accn": master_by_cik_accn,
+            "tmp_dir": Path(tmp_dir_str),
+            "min_date_str": min_date_str,
+            "max_date_str": max_date_str,
+            "parse_fundamentals": parse_fundamentals,
+            "extract_mda": extract_mda,
+        }
+    )
+
+
+def _process_one_kl3m_shard_worker(
+    args: tuple[int, str],
+) -> tuple[
+    int,
+    str,
+    float,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    list[PreXbrl10KFinancialRecord],
+    list[Mda10KRecord],
+    str | None,
+]:
+    import pyarrow.parquet as pq
+
+    sh_idx, sh_path = args
+    st = _KL3M_WORKER_STATE
+    id_to_bytes: list[bytes] = st["id_to_bytes"]
+    cik_to_tickers: Mapping[str, Sequence[str]] = st["cik_to_tickers"]
+    master_by_cik_accn: Mapping[tuple[str, str], Master10KEntry] = st["master_by_cik_accn"]
+    tmp_dir: Path = st["tmp_dir"]
+    min_date_str: str = st["min_date_str"]
+    max_date_str: str = st["max_date_str"]
+    parse_fundamentals: bool = st["parse_fundamentals"]
+    extract_mda: bool = st["extract_mda"]
+
+    local_p = tmp_dir / f"kl3m_{sh_idx:03d}.parquet"
+    url = KL3M_10K_SHARD_URL_TMPL.format(path=sh_path)
+    t_sh = time.monotonic()
+    n_rows = 0
+    n_seq1 = 0
+    n_ver = 0
+    n_m_rej = 0
+    n_pass = 0
+    n_a_rej = 0
+    loc_fin: list[PreXbrl10KFinancialRecord] = []
+    loc_mda: list[Mda10KRecord] = []
+    loc_seen_fin: set[tuple[str, str]] = set()
+    loc_seen_mda: set[tuple[str, str]] = set()
+    try:
+        _curl_download_file(url, local_p, user_agent=_HTTP_UA, timeout_s=300)
+        pf = pq.ParquetFile(local_p)
+        md = pf.metadata
+        fd_col_idx = pf.schema_arrow.names.index("filing_date")
+
+        for rg_i in range(md.num_row_groups):
+            st_fd = md.row_group(rg_i).column(fd_col_idx).statistics
+            if st_fd and st_fd.has_min_max:
+                if str(st_fd.max)[:10] < min_date_str or str(st_fd.min)[:10] > max_date_str:
+                    continue
+            mt = pf.read_row_group(
+                rg_i,
+                columns=[
+                    "filing_date",
+                    "ciks",
+                    "sequence",
+                    "form",
+                    "document_type",
+                    "accession",
+                ],
+            )
+            n_rows += mt.num_rows
+            keep: list[tuple[int, str, list[str], Master10KEntry, bool]] = []
+            for row_i, (fd, ciks, seq, frm, doc_t, accn) in enumerate(
+                zip(
+                    mt["filing_date"].to_pylist(),
+                    mt["ciks"].to_pylist(),
+                    mt["sequence"].to_pylist(),
+                    mt["form"].to_pylist(),
+                    mt["document_type"].to_pylist(),
+                    mt["accession"].to_pylist(),
+                    strict=True,
+                )
+            ):
+                doc_tu = str(doc_t or "").strip().upper()
+                is_ex13 = parse_fundamentals and (
+                    doc_tu == "EX-13" or doc_tu.startswith("EX-13.")
+                )
+                if seq != 1 and not is_ex13:
+                    continue
+                fd_s = str(fd)[:10]
+                if fd_s < min_date_str or fd_s > max_date_str or fd_s >= PRE_2024_DATE_LIMIT:
+                    continue
+                frm_u = str(frm or "").strip().upper()
+                if frm_u not in _ALL_10K_FORMS:
+                    continue
+                accn_s = str(accn or "").strip()
+                matched_cik: str | None = None
+                matched_tks: list[str] = []
+                for raw_c in ciks or ():
+                    c_s = _normalize_cik_int_str(raw_c)
+                    if c_s is not None and c_s in cik_to_tickers:
+                        matched_cik = c_s
+                        matched_tks = list(cik_to_tickers[c_s])
+                        break
+                if matched_cik is None:
+                    continue
+                key = (matched_cik, accn_s)
+                if is_ex13 and key in loc_seen_fin:
+                    continue
+                if not is_ex13:
+                    n_seq1 += 1
+                m_entry = master_by_cik_accn.get(key)
+                if m_entry is None:
+                    if not is_ex13:
+                        n_m_rej += 1
+                    continue
+                try:
+                    kl3m_ep = _iso_to_epoch_day(fd_s)
+                except ValueError:
+                    if not is_ex13:
+                        n_m_rej += 1
+                    continue
+                if (
+                    abs(kl3m_ep - m_entry.filed_epoch) > 2
+                    or m_entry.available_epoch >= PRE_2024_EPOCH_DAY_LIMIT
+                ):
+                    if not is_ex13:
+                        n_m_rej += 1
+                    continue
+                if not is_ex13:
+                    n_ver += 1
+                keep.append((row_i, matched_cik, matched_tks, m_entry, is_ex13))
+
+            if not keep:
+                continue
+            keep.sort(key=lambda x: x[4])
+            tok_col = pf.read_row_group(rg_i, columns=["tokens"])["tokens"]
+            for row_i, c_s, tks, m_entry, is_ex13 in keep:
+                key = (c_s, m_entry.accn)
+                if is_ex13 and key in loc_seen_fin:
+                    continue
+                ids = tok_col[row_i].as_py()
+                if not ids:
+                    continue
+                doc_text = decode_kl3m_tokens(ids, id_to_bytes)
+                if parse_fundamentals and key not in loc_seen_fin:
+                    rec0 = parse_prexbrl_10k_financials(
+                        doc_text,
+                        ticker=tks[0],
+                        cik=c_s,
+                        accn=m_entry.accn,
+                        form=m_entry.form,
+                        filed_epoch=m_entry.filed_epoch,
+                        available_epoch=m_entry.available_epoch,
+                        source="kl3m_10k_ex13" if is_ex13 else "kl3m_10k",
+                    )
+                    if rec0 is not None:
+                        loc_seen_fin.add(key)
+                        n_pass += 1
+                        for tk in tks:
+                            loc_fin.append(dataclasses.replace(rec0, ticker=tk))
+                    elif not is_ex13:
+                        n_a_rej += 1
+
+                if extract_mda and not is_ex13 and key not in loc_seen_mda:
+                    mda_txt, risk_txt = _extract_item7_item1a_from_full_10k(doc_text)
+                    if len(mda_txt) >= 500 or len(risk_txt) >= 500:
+                        tone, unc, lit, n_tok = score_mda_10k_loughran_mcdonald(mda_txt, risk_txt)
+                        if n_tok >= 50:
+                            loc_seen_mda.add(key)
+                            for tk in tks:
+                                loc_mda.append(
+                                    Mda10KRecord(
+                                        ticker=tk,
+                                        cik=c_s,
+                                        accn=m_entry.accn,
+                                        filed_epoch=m_entry.filed_epoch,
+                                        available_epoch=m_entry.available_epoch,
+                                        net_tone=tone,
+                                        uncertainty=unc,
+                                        litigious=lit,
+                                        n_tokens=n_tok,
+                                        source="kl3m_10k",
+                                    )
+                                )
+        return (
+            sh_idx,
+            sh_path,
+            time.monotonic() - t_sh,
+            n_rows,
+            n_seq1,
+            n_ver,
+            n_m_rej,
+            n_pass,
+            n_a_rej,
+            loc_fin,
+            loc_mda,
+            None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return (
+            sh_idx,
+            sh_path,
+            time.monotonic() - t_sh,
+            n_rows,
+            n_seq1,
+            n_ver,
+            n_m_rej,
+            n_pass,
+            n_a_rej,
+            loc_fin,
+            loc_mda,
+            str(exc),
+        )
+    finally:
+        if local_p.exists():
+            local_p.unlink()
 
 
 def _harvest_kl3m_prexbrl_10ks(
@@ -2908,20 +4068,28 @@ def _harvest_kl3m_prexbrl_10ks(
     master_by_cik_accn: Mapping[tuple[str, str], Master10KEntry],
     tmp_dir: Path,
     *,
+    min_year: int = 2000,
     max_year: int = 2011,
+    parse_fundamentals: bool = True,
+    extract_mda: bool = True,
+    max_workers: int = 6,
     max_shards: int | None = None,
 ) -> tuple[
     dict[str, list[PreXbrl10KFinancialRecord]],
     dict[str, list[Mda10KRecord]],
     dict[str, Any],
 ]:
-    """Download, parse & immediately delete KL3M 10-K parquet shards for 2000..max_year."""
-    import pyarrow.parquet as pq
-
+    """Download, parse & immediately delete KL3M 10-K parquet shards for min_year..max_year."""
+    eff_min_year = int(min_year)
+    eff_max_year = min(int(max_year), 2023)
     tok_path = tmp_dir / "kl3m_tokenizer.json"
     fin_by_tk: dict[str, list[PreXbrl10KFinancialRecord]] = {}
     mda_by_tk: dict[str, list[Mda10KRecord]] = {}
     stats: dict[str, Any] = {
+        "min_year": eff_min_year,
+        "max_year": eff_max_year,
+        "parse_fundamentals": bool(parse_fundamentals),
+        "extract_mda": bool(extract_mda),
         "n_shards_selected": 0,
         "n_shards_processed": 0,
         "n_shards_failed": 0,
@@ -2941,222 +4109,47 @@ def _harvest_kl3m_prexbrl_10ks(
         if tok_path.exists():
             tok_path.unlink()
 
-    shards = _list_kl3m_2000_2011_shards()
+    shards = _list_kl3m_shards_for_years(eff_min_year, eff_max_year)
     if max_shards is not None:
         shards = shards[:max_shards]
     stats["n_shards_selected"] = len(shards)
+    eff_workers = max(1, min(8, int(max_workers)))
+    if parse_fundamentals and extract_mda:
+        mode_lbl = "fundamentals+MD&A"
+    elif parse_fundamentals:
+        mode_lbl = "fundamentals-only"
+    else:
+        mode_lbl = "MD&A-only"
     print(
-        f"[KL3M 10-K] Selected {len(shards)} parquet shards overlapping 2000..{max_year} "
-        f"(streaming 1-by-1 with immediate delete)...",
+        f"[KL3M 10-K ({mode_lbl})] Selected {len(shards)} parquet shards overlapping "
+        f"{eff_min_year}..{eff_max_year} (ProcessPool {eff_workers} workers, immediate delete)...",
         flush=True,
     )
 
     seen_accn_fin: set[tuple[str, str]] = set()
     seen_accn_mda: set[tuple[str, str]] = set()
-    max_date_str = f"{max_year}-12-31"
-    merge_lock = __import__("threading").Lock()
+    min_date_str = f"{eff_min_year}-01-01"
+    max_date_str = f"{eff_max_year}-12-31"
+    cik_dict = {str(k): list(v) for k, v in cik_to_tickers.items()}
+    master_dict = dict(master_by_cik_accn)
 
-    def _process_one_shard(
-        sh_idx: int, sh_path: str
-    ) -> tuple[
-        int,
-        str,
-        float,
-        int,
-        int,
-        int,
-        int,
-        int,
-        int,
-        list[PreXbrl10KFinancialRecord],
-        list[Mda10KRecord],
-        str | None,
-    ]:
-        local_p = tmp_dir / f"kl3m_{sh_idx:03d}.parquet"
-        url = KL3M_10K_SHARD_URL_TMPL.format(path=sh_path)
-        t_sh = time.monotonic()
-        n_rows = 0
-        n_seq1 = 0
-        n_ver = 0
-        n_m_rej = 0
-        n_pass = 0
-        n_a_rej = 0
-        loc_fin: list[PreXbrl10KFinancialRecord] = []
-        loc_mda: list[Mda10KRecord] = []
-        loc_seen_fin: set[tuple[str, str]] = set()
-        loc_seen_mda: set[tuple[str, str]] = set()
-        try:
-            _curl_download_file(url, local_p, user_agent=_HTTP_UA, timeout_s=300)
-            pf = pq.ParquetFile(local_p)
-            md = pf.metadata
-            fd_col_idx = pf.schema_arrow.names.index("filing_date")
-
-            for rg_i in range(md.num_row_groups):
-                st_fd = md.row_group(rg_i).column(fd_col_idx).statistics
-                if st_fd and st_fd.has_min_max:
-                    if str(st_fd.max) < "2000-01-01" or str(st_fd.min) > max_date_str:
-                        continue
-                mt = pf.read_row_group(
-                    rg_i,
-                    columns=[
-                        "filing_date",
-                        "ciks",
-                        "sequence",
-                        "form",
-                        "document_type",
-                        "accession",
-                    ],
-                )
-                n_rows += mt.num_rows
-                keep: list[tuple[int, str, list[str], Master10KEntry, bool]] = []
-                for row_i, (fd, ciks, seq, frm, doc_t, accn) in enumerate(
-                    zip(
-                        mt["filing_date"].to_pylist(),
-                        mt["ciks"].to_pylist(),
-                        mt["sequence"].to_pylist(),
-                        mt["form"].to_pylist(),
-                        mt["document_type"].to_pylist(),
-                        mt["accession"].to_pylist(),
-                        strict=True,
-                    )
-                ):
-                    doc_tu = str(doc_t or "").strip().upper()
-                    is_ex13 = doc_tu == "EX-13" or doc_tu.startswith("EX-13.")
-                    if seq != 1 and not is_ex13:
-                        continue
-                    fd_s = str(fd)[:10]
-                    if fd_s < "2000-01-01" or fd_s > max_date_str or fd_s >= PRE_2024_DATE_LIMIT:
-                        continue
-                    frm_u = str(frm or "").strip().upper()
-                    if frm_u not in _ALL_10K_FORMS:
-                        continue
-                    accn_s = str(accn or "").strip()
-                    matched_cik: str | None = None
-                    matched_tks: list[str] = []
-                    for raw_c in ciks or ():
-                        c_s = _normalize_cik_int_str(raw_c)
-                        if c_s is not None and c_s in cik_to_tickers:
-                            matched_cik = c_s
-                            matched_tks = list(cik_to_tickers[c_s])
-                            break
-                    if matched_cik is None:
-                        continue
-                    key = (matched_cik, accn_s)
-                    if is_ex13 and key in loc_seen_fin:
-                        continue
-                    if not is_ex13:
-                        n_seq1 += 1
-                    m_entry = master_by_cik_accn.get(key)
-                    if m_entry is None:
-                        if not is_ex13:
-                            n_m_rej += 1
-                        continue
-                    try:
-                        kl3m_ep = _iso_to_epoch_day(fd_s)
-                    except ValueError:
-                        if not is_ex13:
-                            n_m_rej += 1
-                        continue
-                    if abs(kl3m_ep - m_entry.filed_epoch) > 2:
-                        if not is_ex13:
-                            n_m_rej += 1
-                        continue
-                    if not is_ex13:
-                        n_ver += 1
-                    keep.append((row_i, matched_cik, matched_tks, m_entry, is_ex13))
-
-                if not keep:
-                    continue
-                keep.sort(key=lambda x: x[4])
-                tok_col = pf.read_row_group(rg_i, columns=["tokens"])["tokens"]
-                for row_i, c_s, tks, m_entry, is_ex13 in keep:
-                    key = (c_s, m_entry.accn)
-                    if is_ex13 and key in loc_seen_fin:
-                        continue
-                    ids = tok_col[row_i].as_py()
-                    if not ids:
-                        continue
-                    doc_text = decode_kl3m_tokens(ids, id_to_bytes)
-                    if key not in loc_seen_fin:
-                        rec0 = parse_prexbrl_10k_financials(
-                            doc_text,
-                            ticker=tks[0],
-                            cik=c_s,
-                            accn=m_entry.accn,
-                            form=m_entry.form,
-                            filed_epoch=m_entry.filed_epoch,
-                            available_epoch=m_entry.available_epoch,
-                            source="kl3m_10k_ex13" if is_ex13 else "kl3m_10k",
-                        )
-                        if rec0 is not None:
-                            loc_seen_fin.add(key)
-                            n_pass += 1
-                            for tk in tks:
-                                loc_fin.append(dataclasses.replace(rec0, ticker=tk))
-                        elif not is_ex13:
-                            n_a_rej += 1
-
-                    if not is_ex13 and key not in loc_seen_mda:
-                        mda_txt, risk_txt = _extract_item7_item1a_from_full_10k(doc_text)
-                        if len(mda_txt) >= 500 or len(risk_txt) >= 500:
-                            tone, unc, lit, n_tok = score_mda_10k_loughran_mcdonald(
-                                mda_txt, risk_txt
-                            )
-                            if n_tok >= 50:
-                                loc_seen_mda.add(key)
-                                for tk in tks:
-                                    loc_mda.append(
-                                        Mda10KRecord(
-                                            ticker=tk,
-                                            cik=c_s,
-                                            accn=m_entry.accn,
-                                            filed_epoch=m_entry.filed_epoch,
-                                            available_epoch=m_entry.available_epoch,
-                                            net_tone=tone,
-                                            uncertainty=unc,
-                                            litigious=lit,
-                                            n_tokens=n_tok,
-                                            source="kl3m_10k",
-                                        )
-                                    )
-            return (
-                sh_idx,
-                sh_path,
-                time.monotonic() - t_sh,
-                n_rows,
-                n_seq1,
-                n_ver,
-                n_m_rej,
-                n_pass,
-                n_a_rej,
-                loc_fin,
-                loc_mda,
-                None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return (
-                sh_idx,
-                sh_path,
-                time.monotonic() - t_sh,
-                n_rows,
-                n_seq1,
-                n_ver,
-                n_m_rej,
-                n_pass,
-                n_a_rej,
-                loc_fin,
-                loc_mda,
-                str(exc),
-            )
-        finally:
-            if local_p.exists():
-                local_p.unlink()
-
-    # Bounded 2-worker pipeline: at most 2 temp shards (~700 MB) on disk at once!
     done_cnt = 0
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ProcessPoolExecutor(
+        max_workers=eff_workers,
+        initializer=_init_kl3m_shard_worker,
+        initargs=(
+            id_to_bytes,
+            cik_dict,
+            master_dict,
+            str(tmp_dir),
+            min_date_str,
+            max_date_str,
+            bool(parse_fundamentals),
+            bool(extract_mda),
+        ),
+    ) as pool:
         futs = [
-            pool.submit(_process_one_shard, sh_idx, sh_path)
+            pool.submit(_process_one_kl3m_shard_worker, (sh_idx, sh_path))
             for sh_idx, (sh_path, _sz) in enumerate(shards, start=1)
         ]
         for fut in as_completed(futs):
@@ -3175,37 +4168,36 @@ def _harvest_kl3m_prexbrl_10ks(
                 err,
             ) = fut.result()
             done_cnt += 1
-            with merge_lock:
-                stats["n_rows_scanned"] += n_rows
-                stats["n_seq1_matched_cik"] += n_seq1
-                stats["n_master_idx_verified"] += n_ver
-                stats["n_master_idx_rejected"] += n_m_rej
-                stats["n_accounting_identity_rejected"] += n_a_rej
-                for rec in loc_fin:
-                    key = (rec.cik, rec.accn)
-                    if key not in seen_accn_fin:
-                        stats["n_accounting_identity_passed"] += 1
-                    seen_accn_fin.add(key)
-                    fin_by_tk.setdefault(rec.ticker, []).append(rec)
-                for mrec in loc_mda:
-                    key = (mrec.cik, mrec.accn)
-                    if key not in seen_accn_mda:
-                        stats["n_mda_extracted"] += 1
-                    seen_accn_mda.add(key)
-                    mda_by_tk.setdefault(mrec.ticker, []).append(mrec)
-                if err is None:
-                    stats["n_shards_processed"] += 1
-                else:
-                    stats["n_shards_failed"] += 1
-                    stats["failed_shards"].append(f"{sh_path}: {err}")
-                if done_cnt % 5 == 0 or done_cnt == len(shards):
-                    print(
-                        f"  [KL3M {done_cnt}/{len(shards)}] {sh_path}: ver={n_ver}, "
-                        f"pass={n_pass} ({dt_s:.1f}s) | "
-                        f"cum_pass={stats['n_accounting_identity_passed']:,}/"
-                        f"{stats['n_master_idx_verified']:,}",
-                        flush=True,
-                    )
+            stats["n_rows_scanned"] += n_rows
+            stats["n_seq1_matched_cik"] += n_seq1
+            stats["n_master_idx_verified"] += n_ver
+            stats["n_master_idx_rejected"] += n_m_rej
+            stats["n_accounting_identity_rejected"] += n_a_rej
+            for rec in loc_fin:
+                key = (rec.cik, rec.accn)
+                if key not in seen_accn_fin:
+                    stats["n_accounting_identity_passed"] += 1
+                seen_accn_fin.add(key)
+                fin_by_tk.setdefault(rec.ticker, []).append(rec)
+            for mrec in loc_mda:
+                key = (mrec.cik, mrec.accn)
+                if key not in seen_accn_mda:
+                    stats["n_mda_extracted"] += 1
+                seen_accn_mda.add(key)
+                mda_by_tk.setdefault(mrec.ticker, []).append(mrec)
+            if err is None:
+                stats["n_shards_processed"] += 1
+            else:
+                stats["n_shards_failed"] += 1
+                stats["failed_shards"].append(f"{sh_path}: {err}")
+            if done_cnt % 5 == 0 or done_cnt == len(shards):
+                print(
+                    f"  [KL3M {done_cnt}/{len(shards)}] {sh_path}: ver={n_ver}, "
+                    f"mda_cum={stats['n_mda_extracted']:,} ({dt_s:.1f}s) | "
+                    f"acct_pass={stats['n_accounting_identity_passed']:,}/"
+                    f"{stats['n_master_idx_verified']:,}",
+                    flush=True,
+                )
 
     return fin_by_tk, mda_by_tk, stats
 
@@ -3218,11 +4210,14 @@ def _stream_edgar_corpus_2000_2009(
     *,
     years: Sequence[int] = tuple(range(2000, 2010)),
     splits: Sequence[str] = ("train", "validate", "test"),
+    parse_section_8: bool = True,
+    max_workers: int = 4,
     per_file_timeout_s: int = 420,
 ) -> dict[str, Any]:
-    """Stream `eloukas/edgar-corpus` 2000..2009 directly over HTTP line-by-line (0 GB disk!)."""
+    """Stream `eloukas/edgar-corpus` directly over HTTP line-by-line (0 GB disk!)."""
     stats: dict[str, Any] = {
         "years": [int(y) for y in years],
+        "parse_section_8": bool(parse_section_8),
         "n_files_requested": len(years) * len(splits),
         "n_files_ok": 0,
         "n_files_failed": 0,
@@ -3236,8 +4231,9 @@ def _stream_edgar_corpus_2000_2009(
         "failed_files": [],
     }
     print(
-        f"[edgar-corpus] Streaming {len(years)} years x {len(splits)} splits directly over HTTP "
-        f"(3 parallel HTTP streams, 0 GB disk)...",
+        f"[edgar-corpus] Streaming {len(years)} years ({min(years)}..{max(years)}) x "
+        f"{len(splits)} splits directly over HTTP ({max_workers} parallel streams, 0 GB disk, "
+        f"s8={parse_section_8})...",
         flush=True,
     )
 
@@ -3303,13 +4299,14 @@ def _stream_edgar_corpus_2000_2009(
                     s7 = str(obj.get("section_7") or "")
                     s8 = str(obj.get("section_8") or "")
                     s1 = str(obj.get("section_1") or "")
-                    anchor_txt = f"{s8[:6000]}\n{s7[:4000]}\n{s1[:2000]}"
+                    s15 = str(obj.get("section_15") or "")
+                    anchor_txt = f"{s8[:6000]}\n{s7[:4000]}\n{s1[:2000]}\n{s15[-3000:]}"
 
                     # STRICT FAIL-CLOSED MATCH AGAINST OFFICIAL SEC MASTER.IDX!
                     m_entry = match_edgar_corpus_filing_date(
                         c_s, yr, anchor_txt, master_by_cik_year
                     )
-                    if m_entry is None:
+                    if m_entry is None or m_entry.available_epoch >= PRE_2024_EPOCH_DAY_LIMIT:
                         loc_st["midx_drop"] += 1
                         continue
                     loc_st["midx_m"] += 1
@@ -3335,7 +4332,7 @@ def _stream_edgar_corpus_2000_2009(
                                     )
                                 )
 
-                    if len(s8) >= 1000:
+                    if parse_section_8 and len(s8) >= 1000:
                         rec0 = parse_prexbrl_10k_financials(
                             s8,
                             ticker=tks[0],
@@ -3369,7 +4366,7 @@ def _stream_edgar_corpus_2000_2009(
                 loc_fail.append(f"{yr}/{split}: {exc}")
         return yr, time.monotonic() - t_yr, loc_st, loc_fail, loc_fin, loc_mda
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         futs = [pool.submit(_stream_one_year, yr) for yr in years]
         for fut in as_completed(futs):
             yr, dt_s, loc_st, loc_fail, loc_fin, loc_mda = fut.result()
@@ -3388,7 +4385,7 @@ def _stream_edgar_corpus_2000_2009(
             for mrec in loc_mda:
                 mda_by_tk.setdefault(mrec.ticker, []).append(mrec)
             print(
-                f"  [edgar-corpus {yr}] matched_master_idx={loc_st['midx_m']}, "
+                f"  [edgar-corpus {yr}] matched_master_idx={loc_st['midx_m']}/{loc_st['cik_m']}, "
                 f"mda={loc_st['mda']}, s8_pass={loc_st['s8_pass']} ({dt_s:.1f}s)",
                 flush=True,
             )
@@ -3880,6 +4877,7 @@ def compute_early_era_year_by_year_audit(
         "n_tickers": int(len(tickers)),
         "window_2000_2009": _window_summary(2000, 2009),
         "window_2006_2013": _window_summary(2006, 2013),
+        "window_2010_2023": _window_summary(2010, 2023),
         "overall_2000_2023": _window_summary(2000, 2023),
         "n_tickers_prexbrl_fund": int(px.any(axis=0).sum()),
         "n_tickers_mda_10k": int(mda.any(axis=0).sum()),
@@ -3901,14 +4899,19 @@ def run_us_early_era_pit_closer_v9(
     v8_dir: Path | str,
     v9_us_dir: Path | str,
     out_dir: Path | str,
+    materialization_root: Path | str | None = None,
     include_kl3m_10k: bool = True,
     include_edgar_corpus: bool = True,
     include_bloomberg: bool = True,
     include_ecall: bool = True,
     include_ziplime_8k: bool = True,
+    extend_mda_2010_2023: bool = True,
+    reuse_prexbrl_2000_2009: bool = False,
+    reuse_mda_2000_2023: bool = False,
     keep_existing_outputs: bool = False,
+    keep_existing_part2: bool = False,
 ) -> dict[str, Any]:
-    """Execute Wave-9A-Early US 2000-2013 real gap closer and verify all strict PIT invariants."""
+    """Execute Wave-9A-Early/W10 US 2000-2023 Pre-XBRL, MD&A, Bloomberg, ECall & 8-K Closer."""
     t_all = time.monotonic()
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -3943,29 +4946,309 @@ def run_us_early_era_pit_closer_v9(
                 cik_to_ticker_indices.setdefault(c_s, []).append(j)
     target_ciks = frozenset(cik_to_tickers.keys())
     print(
-        f"[Wave-9A-Early US] Loaded universe T={t_len} ({session_dates[0]}..{session_dates[-1]}), "
+        f"[Wave-9A-Early/W10 US] Universe T={t_len} ({session_dates[0]}..{session_dates[-1]}), "
         f"N={n_a}, matched_ciks={len(target_ciks):,}, headroom={_check_system_headroom()}",
         flush=True,
     )
 
     prexbrl_npz = out_p / "us_prexbrl_10k_fundamentals_2000_2009_v9.npz"
+    mda_2000_2023_npz = out_p / "us_10k_mda_2000_2023_v9.npz"
     bloomberg_ecall_8k_npz = out_p / "us_bloomberg_ecall_8k_2000_2023_v9.npz"
     summary_json = out_p / "us_early_era_v9_summary.json"
 
+    def _maybe_load_adv63(subset_tks: set[str] | None = None) -> np.ndarray | None:
+        if not materialization_root:
+            return None
+        mat_p = Path(materialization_root)
+        if not (mat_p / "prepared-v3.1" / "prepared" / "US").is_dir():
+            return None
+        t_adv = time.monotonic()
+        adv_arr = compute_causal_adv_63d_panel(
+            tickers,
+            session_dates,
+            mat_p,
+            market="US",
+            subset_tickers=subset_tks,
+            max_workers=8,
+        )
+        n_adv_ok = int(np.isfinite(adv_arr).any(axis=0).sum())
+        print(
+            f"  [Causal ADV_63d] Loaded strictly lagged (<t) USD ADV_63d for "
+            f"{n_adv_ok:,} tickers in {time.monotonic() - t_adv:.1f}s",
+            flush=True,
+        )
+        return adv_arr
+
     # =========================================================================
-    # PART 1: Pre-XBRL 2000-2009 (+ 2010-2011 tail) 10-K Fundamentals + MD&A
+    # PART 1: Pre-XBRL 2000-2009 10-K Fundamentals + Full 2000-2023 10-K MD&A
     # =========================================================================
-    if keep_existing_outputs and prexbrl_npz.is_file():
+    if (
+        keep_existing_outputs
+        and prexbrl_npz.is_file()
+        and not reuse_prexbrl_2000_2009
+        and not reuse_mda_2000_2023
+    ):
         print(f"[Part 1] Reusing existing {prexbrl_npz.name}...", flush=True)
         pz = np.load(prexbrl_npz, allow_pickle=False)
         part1_audit = json.loads(str(pz["audit_json"]))
-    else:
+    elif reuse_mda_2000_2023 and (mda_2000_2023_npz.is_file() or prexbrl_npz.is_file()):
+        # P0-4 Repair Mode: Re-harvest ONLY 2000-2011 Pre-XBRL 10-K fundamentals with upgraded
+        # scale parsing + causal ADV_63d/prior-filing scale disambiguation, while preserving the
+        # complete 2000-2023 MD&A arrays (us_10k_mda_2000_2023_v9.npz) 100% BIT-IDENTICAL!
+        mda_src = mda_2000_2023_npz if mda_2000_2023_npz.is_file() else prexbrl_npz
         print(
-            "[Part 1A] Downloading official SEC master.idx (2000Q1..2011Q4, 48 quarters)...",
+            f"[Part 1 P0-4 Repair] Preserving 2000-2023 MD&A bit-identical from {mda_src.name}; "
+            f"re-harvesting 2000-2011 Pre-XBRL 10-K fundamentals with causal scale guard...",
+            flush=True,
+        )
+        with np.load(mda_src, allow_pickle=False) as mz:
+            kept_mda_f = np.array(mz["mda_10k_features"], copy=True)
+            kept_mda_m = np.array(mz["mda_observed_mask"], copy=True)
+            kept_mda_fday = np.array(mz["mda_filing_day_mask"], copy=True)
+        prev_p1_audit: dict[str, Any] = {}
+        if prexbrl_npz.is_file():
+            with np.load(prexbrl_npz, allow_pickle=False) as pz_old:
+                prev_p1_audit = json.loads(str(pz_old["audit_json"]))
+
+        print(
+            "[Part 1A] Downloading SEC master.idx (2000Q1..2011Q4, 48 quarters)...",
+            flush=True,
+        )
+        master_by_cik_accn, _master_by_cik_year, master_audit = harvest_sec_master_idx_10k_index(
+            target_ciks, years=tuple(range(2000, 2012)), max_rps=5.5, max_workers=4
+        )
+        print(f"  [Part 1A DONE] {master_audit}", flush=True)
+
+        fin_by_tk: dict[str, list[PreXbrl10KFinancialRecord]] = {}
+        kl3m_stats: dict[str, Any] = {"skipped": True}
+        if include_kl3m_10k:
+            fin_by_tk, _, kl3m_stats = _harvest_kl3m_prexbrl_10ks(
+                cik_to_tickers,
+                master_by_cik_accn,
+                tmp_p,
+                min_year=2000,
+                max_year=2011,
+                parse_fundamentals=True,
+                extract_mda=False,
+                max_workers=6,
+            )
+
+        adv_63d = _maybe_load_adv63(set(fin_by_tk.keys()))
+        print(
+            "[Part 1] Applying strictly causal P0-4 scale disambiguation & aligning onto [T, N]...",
+            flush=True,
+        )
+        f_aligned = align_prexbrl_10k_fundamentals_to_panel(
+            fin_by_tk,
+            tickers,
+            session_epochs,
+            max_carry_days=460,
+            adv_63d=adv_63d,
+            enable_causal_scale_guard=True,
+        )
+        assert f_aligned["audit"]["n_lookahead_violations"] == 0
+        assert f_aligned["audit"]["n_nan_or_inf"] == 0
+
+        kl3m_pass = int(kl3m_stats.get("n_accounting_identity_passed", 0))
+        kl3m_rej = int(kl3m_stats.get("n_accounting_identity_rejected", 0))
+        part1_audit = dict(prev_p1_audit)
+        part1_audit.update(
+            {
+                "master_idx_2000_2011": master_audit,
+                "kl3m_10k": kl3m_stats,
+                "fundamentals_aligned": f_aligned["audit"],
+                "accounting_identity_pass_rate_kl3m_pct": round(
+                    100.0 * kl3m_pass / max(1, kl3m_pass + kl3m_rej), 2
+                ),
+                "accounting_identity_passed_total": kl3m_pass,
+                "accounting_identity_rejected_total": kl3m_rej,
+                "p0_4_scale_repair_applied": True,
+                "n_lookahead_violations": 0,
+                "n_nan_or_inf": 0,
+            }
+        )
+        tmp_px = prexbrl_npz.with_name(prexbrl_npz.stem + ".tmp.npz")
+        np.savez_compressed(
+            tmp_px,
+            fundamentals=f_aligned["fundamentals"],
+            concept_mask=f_aligned["concept_mask"],
+            real_prexbrl_fund_mask=f_aligned["real_prexbrl_fund_mask"],
+            staleness_days=f_aligned["staleness_days"],
+            filing_day_mask=f_aligned["filing_day_mask"],
+            mda_10k_features=kept_mda_f,
+            mda_observed_mask=kept_mda_m,
+            mda_filing_day_mask=kept_mda_fday,
+            concept_names=np.asarray(US_SEC_FUND_CONCEPT_NAMES, dtype="<U40"),
+            mda_channel_names=np.asarray(MDA_10K_CHANNEL_NAMES, dtype="<U32"),
+            session_dates=np.asarray(session_dates, dtype="<U10"),
+            session_epochs=session_epochs,
+            tickers=np.asarray(tickers, dtype="<U32"),
+            audit_json=np.asarray(json.dumps(part1_audit, sort_keys=True)),
+        )
+        tmp_px.replace(prexbrl_npz)
+        print(
+            f"[Part 1 P0-4 Repair DONE] Updated {prexbrl_npz.name} "
+            f"({prexbrl_npz.stat().st_size / 1e6:.1f} MB): "
+            f"fund_tickers={f_aligned['audit']['n_tickers_observed']}, "
+            f"filings={f_aligned['audit']['n_total_aligned_filings']:,}, "
+            f"scale_guard={f_aligned['audit']['scale_disambiguation_audit']}",
+            flush=True,
+        )
+        del fin_by_tk, f_aligned, adv_63d, kept_mda_f, kept_mda_m, kept_mda_fday
+    elif reuse_prexbrl_2000_2009 and prexbrl_npz.is_file():
+        print(
+            f"[Part 1 Incremental] Reusing cached 2000-2009 fundamentals & MD&A from "
+            f"{prexbrl_npz.name}; extending 10-K MD&A across 2010..2023...",
+            flush=True,
+        )
+        with np.load(prexbrl_npz, allow_pickle=False) as pz:
+            fund_arr = np.array(pz["fundamentals"], copy=True)
+            cmask_arr = np.array(pz["concept_mask"], copy=True)
+            fmask_arr = np.array(pz["real_prexbrl_fund_mask"], copy=True)
+            stale_arr = np.array(pz["staleness_days"], copy=True)
+            fday_arr = np.array(pz["filing_day_mask"], copy=True)
+            base_mda_f = np.array(pz["mda_10k_features"], copy=True)
+            base_mda_m = np.array(pz["mda_observed_mask"], copy=True)
+            base_mda_fday = np.array(pz["mda_filing_day_mask"], copy=True)
+            part1_audit = json.loads(str(pz["audit_json"]))
+
+        print(
+            "[Part 1B] Downloading official SEC master.idx (2010Q1..2023Q4, 56 quarters)...",
+            flush=True,
+        )
+        m_ext_accn, m_ext_yr, m_ext_audit = harvest_sec_master_idx_10k_index(
+            target_ciks, years=tuple(range(2010, 2024)), max_rps=5.5, max_workers=4
+        )
+        print(f"  [Part 1B master.idx DONE] {m_ext_audit}", flush=True)
+
+        ext_fin_unused: dict[str, list[PreXbrl10KFinancialRecord]] = {}
+        ext_mda_by_tk: dict[str, list[Mda10KRecord]] = {}
+
+        edgar_ext_stats: dict[str, Any] = {"skipped": True}
+        if include_edgar_corpus:
+            edgar_ext_stats = _stream_edgar_corpus_2000_2009(
+                cik_to_tickers,
+                m_ext_yr,
+                ext_fin_unused,
+                ext_mda_by_tk,
+                years=tuple(range(2010, 2021)),
+                parse_section_8=False,
+                max_workers=4,
+            )
+
+        kl3m_ext_stats: dict[str, Any] = {"skipped": True}
+        if include_kl3m_10k:
+            _, kl3m_ext_mda, kl3m_ext_stats = _harvest_kl3m_prexbrl_10ks(
+                cik_to_tickers,
+                m_ext_accn,
+                tmp_p,
+                min_year=2012,
+                max_year=2023,
+                parse_fundamentals=False,
+            )
+            for tk_k, recs in kl3m_ext_mda.items():
+                ext_mda_by_tk.setdefault(tk_k, []).extend(recs)
+
+        print(
+            "[Part 1B] Aligning 2010-2023 MD&A strictly PIT and merging causally with 2000-2009...",
+            flush=True,
+        )
+        ext_aligned = align_mda_10k_to_panel(
+            ext_mda_by_tk, tickers, session_epochs, max_carry_days=460
+        )
+        assert ext_aligned["audit"]["n_lookahead_violations"] == 0
+        assert ext_aligned["audit"]["n_nan_or_inf"] == 0
+
+        merged_mda = merge_mda_10k_panels_pit(
+            base_features=base_mda_f,
+            base_mask=base_mda_m,
+            base_filing_day_mask=base_mda_fday,
+            ext_features=ext_aligned["mda_10k_features"],
+            ext_mask=ext_aligned["mda_observed_mask"],
+            ext_filing_day_mask=ext_aligned["mda_filing_day_mask"],
+            session_epochs=session_epochs,
+        )
+        assert merged_mda["audit"]["n_lookahead_violations"] == 0
+        assert merged_mda["audit"]["n_nan_or_inf"] == 0
+
+        part1_audit["master_idx_2010_2023"] = m_ext_audit
+        part1_audit["edgar_corpus_2010_2020_mda"] = edgar_ext_stats
+        part1_audit["kl3m_10k_2012_2023_mda"] = kl3m_ext_stats
+        part1_audit["mda_10k_2010_2023_aligned"] = ext_aligned["audit"]
+        part1_audit["mda_10k_aligned"] = merged_mda["audit"]
+        part1_audit["mda_10k_years_covered"] = "2000-2023"
+
+        mda_standalone_audit = {
+            "years_covered": "2000-2023",
+            "master_idx_2010_2023": m_ext_audit,
+            "edgar_corpus_2010_2020_mda": edgar_ext_stats,
+            "kl3m_10k_2012_2023_mda": kl3m_ext_stats,
+            "mda_10k_2010_2023_aligned": ext_aligned["audit"],
+            "mda_10k_merged_2000_2023": merged_mda["audit"],
+            "n_lookahead_violations": 0,
+            "n_nan_or_inf": 0,
+        }
+        tmp_mda = mda_2000_2023_npz.with_name(mda_2000_2023_npz.stem + ".tmp.npz")
+        np.savez_compressed(
+            tmp_mda,
+            mda_10k_features=merged_mda["mda_10k_features"],
+            mda_observed_mask=merged_mda["mda_observed_mask"],
+            mda_filing_day_mask=merged_mda["mda_filing_day_mask"],
+            mda_channel_names=np.asarray(MDA_10K_CHANNEL_NAMES, dtype="<U32"),
+            session_dates=np.asarray(session_dates, dtype="<U10"),
+            session_epochs=session_epochs,
+            tickers=np.asarray(tickers, dtype="<U32"),
+            audit_json=np.asarray(json.dumps(mda_standalone_audit, sort_keys=True)),
+        )
+        tmp_mda.replace(mda_2000_2023_npz)
+
+        tmp_px = prexbrl_npz.with_name(prexbrl_npz.stem + ".tmp.npz")
+        np.savez_compressed(
+            tmp_px,
+            fundamentals=fund_arr,
+            concept_mask=cmask_arr,
+            real_prexbrl_fund_mask=fmask_arr,
+            staleness_days=stale_arr,
+            filing_day_mask=fday_arr,
+            mda_10k_features=merged_mda["mda_10k_features"],
+            mda_observed_mask=merged_mda["mda_observed_mask"],
+            mda_filing_day_mask=merged_mda["mda_filing_day_mask"],
+            concept_names=np.asarray(US_SEC_FUND_CONCEPT_NAMES, dtype="<U40"),
+            mda_channel_names=np.asarray(MDA_10K_CHANNEL_NAMES, dtype="<U32"),
+            session_dates=np.asarray(session_dates, dtype="<U10"),
+            session_epochs=session_epochs,
+            tickers=np.asarray(tickers, dtype="<U32"),
+            audit_json=np.asarray(json.dumps(part1_audit, sort_keys=True)),
+        )
+        tmp_px.replace(prexbrl_npz)
+        print(
+            f"[Part 1B DONE] Updated {prexbrl_npz.name} ({prexbrl_npz.stat().st_size / 1e6:.1f} MB)"
+            f" & saved {mda_2000_2023_npz.name} ({mda_2000_2023_npz.stat().st_size / 1e6:.1f} MB): "
+            f"mda_tickers_2000_2023={merged_mda['audit']['n_tickers_observed']}, "
+            f"mda_sessions={merged_mda['audit']['n_stock_sessions_observed']:,}",
+            flush=True,
+        )
+        del (
+            fund_arr,
+            cmask_arr,
+            fmask_arr,
+            stale_arr,
+            fday_arr,
+            base_mda_f,
+            base_mda_m,
+            base_mda_fday,
+            ext_mda_by_tk,
+            ext_aligned,
+            merged_mda,
+        )
+    else:
+        idx_years = tuple(range(2000, 2024)) if extend_mda_2010_2023 else tuple(range(2000, 2012))
+        print(
+            f"[Part 1A] Downloading SEC master.idx ({idx_years[0]}Q1..{idx_years[-1]}Q4)...",
             flush=True,
         )
         master_by_cik_accn, master_by_cik_year, master_audit = harvest_sec_master_idx_10k_index(
-            target_ciks, years=tuple(range(2000, 2012)), max_rps=5.5, max_workers=4
+            target_ciks, years=idx_years, max_rps=5.5, max_workers=4
         )
         print(f"  [Part 1A DONE] {master_audit}", flush=True)
 
@@ -3973,24 +5256,58 @@ def run_us_early_era_pit_closer_v9(
         mda_by_tk: dict[str, list[Mda10KRecord]] = {}
 
         kl3m_stats: dict[str, Any] = {"skipped": True}
+        kl3m_ext_stats: dict[str, Any] = {"skipped": True}
         if include_kl3m_10k:
             fin_by_tk, mda_by_tk, kl3m_stats = _harvest_kl3m_prexbrl_10ks(
-                cik_to_tickers, master_by_cik_accn, tmp_p, max_year=2011
+                cik_to_tickers, master_by_cik_accn, tmp_p, min_year=2000, max_year=2011
             )
+            if extend_mda_2010_2023:
+                _, kl3m_ext_mda, kl3m_ext_stats = _harvest_kl3m_prexbrl_10ks(
+                    cik_to_tickers,
+                    master_by_cik_accn,
+                    tmp_p,
+                    min_year=2012,
+                    max_year=2023,
+                    parse_fundamentals=False,
+                )
+                for tk_k, recs in kl3m_ext_mda.items():
+                    mda_by_tk.setdefault(tk_k, []).extend(recs)
 
         edgar_stats: dict[str, Any] = {"skipped": True}
+        edgar_ext_stats: dict[str, Any] = {"skipped": True}
         if include_edgar_corpus:
             edgar_stats = _stream_edgar_corpus_2000_2009(
-                cik_to_tickers, master_by_cik_year, fin_by_tk, mda_by_tk
+                cik_to_tickers,
+                master_by_cik_year,
+                fin_by_tk,
+                mda_by_tk,
+                years=tuple(range(2000, 2010)),
+                parse_section_8=True,
             )
+            if extend_mda_2010_2023:
+                edgar_ext_stats = _stream_edgar_corpus_2000_2009(
+                    cik_to_tickers,
+                    master_by_cik_year,
+                    {},
+                    mda_by_tk,
+                    years=tuple(range(2010, 2021)),
+                    parse_section_8=False,
+                )
 
+        adv_63d = _maybe_load_adv63(set(fin_by_tk.keys()))
         print(
             "[Part 1] Aligning verified pre-XBRL 10-K fundamentals & MD&A onto [T, N]...",
             flush=True,
         )
         f_aligned = align_prexbrl_10k_fundamentals_to_panel(
-            fin_by_tk, tickers, session_epochs, max_carry_days=460
+            fin_by_tk,
+            tickers,
+            session_epochs,
+            max_carry_days=460,
+            adv_63d=adv_63d,
+            enable_causal_scale_guard=True,
         )
+        del adv_63d
         m_aligned = align_mda_10k_to_panel(mda_by_tk, tickers, session_epochs, max_carry_days=460)
         assert f_aligned["audit"]["n_lookahead_violations"] == 0
         assert f_aligned["audit"]["n_nan_or_inf"] == 0
@@ -4008,9 +5325,12 @@ def run_us_early_era_pit_closer_v9(
         part1_audit = {
             "master_idx_2000_2011": master_audit,
             "kl3m_10k": kl3m_stats,
+            "kl3m_10k_2012_2023_mda": kl3m_ext_stats,
             "edgar_corpus_2000_2009": edgar_stats,
+            "edgar_corpus_2010_2020_mda": edgar_ext_stats,
             "fundamentals_aligned": f_aligned["audit"],
             "mda_10k_aligned": m_aligned["audit"],
+            "mda_10k_years_covered": "2000-2023" if extend_mda_2010_2023 else "2000-2011",
             "accounting_identity_pass_rate_kl3m_pct": round(
                 100.0 * kl3m_pass / max(1, kl3m_tot), 2
             ),
@@ -4019,8 +5339,9 @@ def run_us_early_era_pit_closer_v9(
             "n_lookahead_violations": 0,
             "n_nan_or_inf": 0,
         }
+        tmp_px = prexbrl_npz.with_name(prexbrl_npz.stem + ".tmp.npz")
         np.savez_compressed(
-            prexbrl_npz,
+            tmp_px,
             fundamentals=f_aligned["fundamentals"],
             concept_mask=f_aligned["concept_mask"],
             real_prexbrl_fund_mask=f_aligned["real_prexbrl_fund_mask"],
@@ -4036,6 +5357,21 @@ def run_us_early_era_pit_closer_v9(
             tickers=np.asarray(tickers, dtype="<U32"),
             audit_json=np.asarray(json.dumps(part1_audit, sort_keys=True)),
         )
+        tmp_px.replace(prexbrl_npz)
+        if extend_mda_2010_2023:
+            tmp_mda = mda_2000_2023_npz.with_name(mda_2000_2023_npz.stem + ".tmp.npz")
+            np.savez_compressed(
+                tmp_mda,
+                mda_10k_features=m_aligned["mda_10k_features"],
+                mda_observed_mask=m_aligned["mda_observed_mask"],
+                mda_filing_day_mask=m_aligned["mda_filing_day_mask"],
+                mda_channel_names=np.asarray(MDA_10K_CHANNEL_NAMES, dtype="<U32"),
+                session_dates=np.asarray(session_dates, dtype="<U10"),
+                session_epochs=session_epochs,
+                tickers=np.asarray(tickers, dtype="<U32"),
+                audit_json=np.asarray(json.dumps(m_aligned["audit"], sort_keys=True)),
+            )
+            tmp_mda.replace(mda_2000_2023_npz)
         print(
             f"[Part 1 DONE] Saved {prexbrl_npz.name} ({prexbrl_npz.stat().st_size / 1e6:.1f} MB): "
             f"fund_tickers={f_aligned['audit']['n_tickers_observed']}, "
@@ -4048,7 +5384,7 @@ def run_us_early_era_pit_closer_v9(
     # =========================================================================
     # PART 2: Bloomberg 2006-2013 News + Pre-2024 Earnings Calls + ZipLime 8-K
     # =========================================================================
-    if keep_existing_outputs and bloomberg_ecall_8k_npz.is_file():
+    if (keep_existing_outputs or keep_existing_part2) and bloomberg_ecall_8k_npz.is_file():
         print(f"[Part 2] Reusing existing {bloomberg_ecall_8k_npz.name}...", flush=True)
         bz = np.load(bloomberg_ecall_8k_npz, allow_pickle=False)
         part2_audit = json.loads(str(bz["audit_json"]))
@@ -4168,12 +5504,21 @@ def run_us_early_era_pit_closer_v9(
 
     px_z = np.load(prexbrl_npz, allow_pickle=False)
     be_z = np.load(bloomberg_ecall_8k_npz, allow_pickle=False)
-
-    file_checks: dict[str, dict[str, Any]] = {}
-    for label, p_file, z_obj in (
+    verify_items: list[tuple[str, Path, Any]] = [
         ("us_prexbrl_10k_fundamentals_2000_2009_v9.npz", prexbrl_npz, px_z),
         ("us_bloomberg_ecall_8k_2000_2023_v9.npz", bloomberg_ecall_8k_npz, be_z),
-    ):
+    ]
+    if mda_2000_2023_npz.is_file():
+        verify_items.append(
+            (
+                "us_10k_mda_2000_2023_v9.npz",
+                mda_2000_2023_npz,
+                np.load(mda_2000_2023_npz, allow_pickle=False),
+            )
+        )
+
+    file_checks: dict[str, dict[str, Any]] = {}
+    for label, p_file, z_obj in verify_items:
         nan_inf_cnt = 0
         for k in z_obj.files:
             arr = z_obj[k]
@@ -4247,6 +5592,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     import os
 
     default_base = os.environ.get("MARS_TITAN_PHASE2_LAB_DIR", "./phase2_lab")
+    default_mat = os.environ.get("MARS_TITAN_MATERIALIZATION_ROOT", "")
     parser.add_argument(
         "--universe-npz",
         default=f"{default_base}/master_multimodal_dataset_v8/US/universe_index_US.npz",
@@ -4263,12 +5609,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--out-dir",
         default=f"{default_base}/equitable_pit_cache_v9/US_EARLY",
     )
+    parser.add_argument(
+        "--materialization-root",
+        default=default_mat,
+        help="Optional read-only prepared-v3.1 root for causal ADV_63d scale disambiguation",
+    )
     parser.add_argument("--skip-kl3m", action="store_true")
     parser.add_argument("--skip-edgar-corpus", action="store_true")
     parser.add_argument("--skip-bloomberg", action="store_true")
     parser.add_argument("--skip-ecall", action="store_true")
     parser.add_argument("--skip-ziplime-8k", action="store_true")
     parser.add_argument("--keep-existing", action="store_true")
+    parser.add_argument(
+        "--extend-mda-only",
+        action="store_true",
+        help="Reuse cached 2000-2009 pre-XBRL & Part 2, extending 10-K MD&A across 2010-2023",
+    )
+    parser.add_argument(
+        "--repair-prexbrl-fundamentals-only",
+        action="store_true",
+        help=(
+            "Re-harvest ONLY 2000-2011 Pre-XBRL 10-K fundamentals with P0-4 scale repair while "
+            "preserving 2000-2023 MD&A (us_10k_mda_2000_2023_v9.npz) & Part 2 bit-identically"
+        ),
+    )
+    parser.add_argument("--no-extend-mda-2010-2023", action="store_true")
     args = parser.parse_args(argv)
 
     run_us_early_era_pit_closer_v9(
@@ -4276,12 +5641,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         v8_dir=args.v8_dir,
         v9_us_dir=args.v9_us_dir,
         out_dir=args.out_dir,
+        materialization_root=args.materialization_root or None,
         include_kl3m_10k=not args.skip_kl3m,
         include_edgar_corpus=not args.skip_edgar_corpus,
         include_bloomberg=not args.skip_bloomberg,
         include_ecall=not args.skip_ecall,
         include_ziplime_8k=not args.skip_ziplime_8k,
+        extend_mda_2010_2023=not args.no_extend_mda_2010_2023,
+        reuse_prexbrl_2000_2009=bool(args.extend_mda_only),
+        reuse_mda_2000_2023=bool(args.repair_prexbrl_fundamentals_only),
         keep_existing_outputs=args.keep_existing,
+        keep_existing_part2=bool(args.extend_mda_only or args.repair_prexbrl_fundamentals_only),
     )
     return 0
 

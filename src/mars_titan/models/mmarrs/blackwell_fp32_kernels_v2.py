@@ -98,8 +98,8 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         fp32_ieee_tflops=31.0,
         fp32_ridge_flop_per_byte=113.6,
         unified_memory=True,
-        forbid_expandable_segments=True,
-        recommended_alloc_conf="max_split_size_mb:64,garbage_collection_threshold:0.8",
+        forbid_expandable_segments=False,
+        recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
     ),
     "RTX_PRO_6000_SM120": CarbonHardwareSpec(
         profile_name="RTX_PRO_6000_SM120",
@@ -114,7 +114,7 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         fp32_ridge_flop_per_byte=75.1,
         unified_memory=False,
         forbid_expandable_segments=False,
-        recommended_alloc_conf="expandable_segments:True,max_split_size_mb:256",
+        recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
     ),
     "GENERIC_CUDA": CarbonHardwareSpec(
         profile_name="GENERIC_CUDA",
@@ -172,7 +172,7 @@ def _next_pow2(val: int, *, minimum: int = 16) -> int:
 
 
 def sanitize_allocator_conf_for_profile(alloc_conf: str, profile_name: str) -> str:
-    """Elimina `expandable_segments:True` en memoria unificada GB10 (`SM121`)."""
+    """Normaliza `PYTORCH_CUDA_ALLOC_CONF` para el perfil activo (`sm_120`/`sm_121` usan VMM)."""
     spec = CARBON_HARDWARE_PROFILES.get(profile_name, CARBON_HARDWARE_PROFILES["CPU_EXACT"])
     if not spec.forbid_expandable_segments:
         return alloc_conf or spec.recommended_alloc_conf
@@ -254,11 +254,8 @@ def configure_dual_blackwell_fidelity(
         os.environ.setdefault("CMAKE_CUDA_ARCHITECTURES", arch_num.replace(".", ""))
         if resolved_profile == "GB10_SM121":
             os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
-            cur_env = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
-            if not cur_env or "expandable_segments" in cur_env.lower():
-                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = safe_alloc
-        elif safe_alloc:
-            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", safe_alloc)
+        if safe_alloc and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").strip():
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = safe_alloc
 
     matmul_mode = "ieee" if is_strict_fp32 else "tf32"
     torch.set_float32_matmul_precision("highest" if is_strict_fp32 else "high")

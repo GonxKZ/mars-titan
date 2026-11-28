@@ -118,9 +118,11 @@ __all__ = [
     "V9_FEATURE_LIMIT",
     "VALID_MARKETS",
     "SealedHoldoutViolationError",
+    "CausalCandlestickChartStateV9",
     "build_cn_daily_v9_candidates",
     "build_fundamentals_v9_features",
     "build_macro_v9_regime_features",
+    "build_multiscale_candlestick_charts_v9",
     "build_news_v9_features",
     "build_pre_calendar_warmup_dates",
     "build_us_daily_v9_candidates",
@@ -285,6 +287,99 @@ def _cs_zscore_zero_mean_2d(
         z_mean = np.divide(np.where(valid, z, 0.0).sum(axis=1, keepdims=True), np.maximum(cnt, 1))
         z = np.clip(np.where(valid & has_obs, z - z_mean, 0.0), -lim, lim)
     return z
+
+
+def _recenter_chart_row_v9(
+    row_nc: np.ndarray,
+    obs_1d: np.ndarray,
+    *,
+    limit: float = 6.0,
+) -> np.ndarray:
+    """Strictly row-local two-pass post-clip zero-mean re-centering for one `[N, C]` chart frame."""
+    obs = np.asarray(obs_1d, dtype=bool)
+    cnt = int(obs.sum())
+    lim = float(limit)
+    out = np.clip(
+        np.where(obs[:, None] & np.isfinite(row_nc), np.asarray(row_nc, dtype=np.float32), 0.0),
+        -lim,
+        lim,
+    ).astype(np.float32)
+    if cnt < 2:
+        return np.zeros_like(out)
+    for _ in range(2):
+        c_mean = np.where(obs[:, None], out, 0.0).sum(axis=0, dtype=np.float64) / float(cnt)
+        out = np.clip(
+            np.where(obs[:, None], out - c_mean.astype(np.float32)[None, :], 0.0),
+            -lim,
+            lim,
+        ).astype(np.float32)
+    return out
+
+
+class CausalCandlestickChartStateV9:
+    """O(1)-memory streaming chart encoder matching `build_multiscale_candlestick_charts_v9`."""
+
+    def __init__(
+        self,
+        n_assets: int,
+        *,
+        max_history: int = 128,
+        asset_chunk_size: int = 512,
+        limit: float = 6.0,
+    ) -> None:
+        self._base = CausalCandlestickChartState(
+            n_assets=n_assets,
+            max_history=max_history,
+            asset_chunk_size=asset_chunk_size,
+        )
+        self._limit = float(limit)
+
+    def step(
+        self,
+        open_t: np.ndarray,
+        high_t: np.ndarray,
+        low_t: np.ndarray,
+        close_t: np.ndarray,
+        volume_t: np.ndarray,
+    ) -> np.ndarray:
+        raw = self._base.step(open_t, high_t, low_t, close_t, volume_t)
+        c_arr = np.asarray(close_t, dtype=np.float64)
+        obs = np.isfinite(c_arr) & (c_arr > 0.0)
+        return _recenter_chart_row_v9(raw, obs, limit=self._limit)
+
+
+def build_multiscale_candlestick_charts_v9(
+    open_p: np.ndarray,
+    high_p: np.ndarray,
+    low_p: np.ndarray,
+    close_p: np.ndarray,
+    volume_p: np.ndarray,
+    *,
+    asset_chunk_size: int = 512,
+    out_memmap: np.ndarray | None = None,
+    limit: float = 6.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build 16-dim causal candlestick charts with post-clip exact cross-sectional zero-mean.
+
+    Eliminates Wave-8A chart mean drift (`|cs_mean| > 0.03`) and `±8.0` clip-wall saturation
+    via strictly row-local two-pass post-clip re-centering on observed assets, preserving
+    `0.0` future-mutation causality and `0.0` online==batch parity with
+    `CausalCandlestickChartStateV9`.
+    """
+    charts, obs_mask = build_multiscale_candlestick_charts_v8(
+        open_p,
+        high_p,
+        low_p,
+        close_p,
+        volume_p,
+        asset_chunk_size=asset_chunk_size,
+        out_memmap=out_memmap,
+    )
+    obs = np.asarray(obs_mask, dtype=bool)
+    lim = float(limit)
+    for t in range(int(charts.shape[0])):
+        charts[t] = _recenter_chart_row_v9(charts[t], obs[t], limit=lim)
+    return charts, obs_mask
 
 
 def build_pre_calendar_warmup_dates(
@@ -560,6 +655,7 @@ def merge_us_pit_fundamentals_v9(
     xbrl_npz: Mapping[str, np.ndarray] | None = None,
     prexbrl_npz: Mapping[str, np.ndarray] | None = None,
     existing_fund_summary: Mapping[str, np.ndarray] | None = None,
+    operating_issuer_col_mask: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Merge US SEC XBRL (2009-2023) + Pre-XBRL 10-K (2000-2011) + encoded-v3.1 strictly PIT.
 
@@ -588,9 +684,13 @@ def merge_us_pit_fundamentals_v9(
     is_fday = np.zeros((t_len, n_a), dtype=bool)
     source_code = np.zeros((t_len, n_a), dtype=np.uint8)  # 0=none, 1=enc, 2=prexbrl, 3=xbrl
 
-    # 1. Start with lowest-priority real backup: encoded-v3.1
+    # 1. Start with lowest-priority real backup: encoded-v3.1 (gated strictly to operating filers!)
     if existing_fund_summary is not None:
         enc_obs = np.asarray(existing_fund_summary["observed_mask"], dtype=bool) & act
+        if operating_issuer_col_mask is not None:
+            op_m = np.asarray(operating_issuer_col_mask, dtype=bool).reshape(-1)
+            if op_m.shape[0] == n_a:
+                enc_obs &= op_m[None, :]
         real_obs |= enc_obs
         source_code = np.where(enc_obs, np.uint8(1), source_code)
         enc_age = np.asarray(existing_fund_summary["staleness_days"], dtype=np.float32)
@@ -1708,25 +1808,29 @@ def build_us_daily_v9_candidates(
         sn = [str(x) for x in us_long_macro_npz["series_names"].tolist()]
         sm = {nm: i for i, nm in enumerate(sn)}
         if raw_lm.shape[0] == t_len:
-            if "shiller_cape" in sm:
+            if "shiller_cape" in sm and "us_v9_mac_shiller_cape_chg63_z252" not in reg_cands:
                 cape = raw_lm[:, sm["shiller_cape"]]
                 reg_cands["us_v9_mac_shiller_cape_chg63_z252"] = _clip_f32(
                     _causal_rolling_zscore_1d(_causal_diff_1d(cape, 63), window=252, min_obs=20),
                     limit=V9_FEATURE_LIMIT,
                 )
-            if "shiller_ecy_spread" in sm:
+            if "shiller_ecy_spread" in sm and "us_v9_mac_shiller_ecy_chg63_z252" not in reg_cands:
                 ecy = raw_lm[:, sm["shiller_ecy_spread"]]
                 reg_cands["us_v9_mac_shiller_ecy_chg63_z252"] = _clip_f32(
                     _causal_rolling_zscore_1d(_causal_diff_1d(ecy, 63), window=252, min_obs=20),
                     limit=V9_FEATURE_LIMIT,
                 )
-            if "fred_icsa" in sm:
+            if "fred_icsa" in sm and "us_v9_mac_icsa_chg21_z126" not in reg_cands:
                 icsa = np.log(np.maximum(raw_lm[:, sm["fred_icsa"]], 1.0))
                 reg_cands["us_v9_mac_icsa_chg21_z126"] = _clip_f32(
                     _causal_rolling_zscore_1d(_causal_diff_1d(icsa, 21), window=126, min_obs=20),
                     limit=V9_FEATURE_LIMIT,
                 )
-            if "fred_houst" in sm and "fred_umcsent" in sm:
+            if (
+                "fred_houst" in sm
+                and "fred_umcsent" in sm
+                and "us_v9_mac_housing_sent_chg63_z252" not in reg_cands
+            ):
                 hu = _causal_diff_1d(
                     np.log(np.maximum(raw_lm[:, sm["fred_houst"]], 1.0)), 63
                 ) + _causal_diff_1d(

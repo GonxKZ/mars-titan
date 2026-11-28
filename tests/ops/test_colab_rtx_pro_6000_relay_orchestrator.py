@@ -82,8 +82,16 @@ def test_hardware_config_jsons_and_invariants() -> None:
     assert rtx["universe_and_seals"]["pre_2024_epoch_day_limit"] == 19723
 
     assert gb10["target"] == "sm_121"
-    assert gb10["allocator"]["expandable_segments_forbidden"] is True
-    assert "expandable_segments" not in gb10["allocator"]["pytorch_cuda_alloc_conf"]
+    assert gb10["usable_vram_gb"] == 54.0
+    assert gb10["concurrency"]["use_cuda_mps"] is False
+    assert gb10["concurrency"]["mps_workers_default"] == 1
+    assert gb10["concurrency"]["mps_workers_max"] == 1
+    assert gb10["concurrency"]["max_mps_workers"] == 1
+    assert gb10["allocator"]["expandable_segments_allowed"] is True
+    assert gb10["allocator"]["expandable_segments_forbidden"] is False
+    assert gb10["allocator"]["pytorch_cuda_alloc_conf"] == (
+        "expandable_segments:True,garbage_collection_threshold:0.6"
+    )
 
     env_rtx = orch.build_strict_fp32_env(rtx, base_env={}, node_id="node_a_us")
     orch.verify_strict_fp32_env(env_rtx, target="sm_120")
@@ -981,15 +989,18 @@ def test_verifier_595_p1_regressions_gross_floor_vram_packing_and_telemetry_skip
     assert est["est_packed_vram_gb"] <= 84.0
     assert est["est_requested_unadjusted_vram_gb"] > 84.0  # Unclamped exceedance exposed!
     assert est["within_headroom_guard"] is True
-    assert est["models_champions_on"] == 29
-    assert est["models_frontier_variants"] == 6
+    assert est["models_champions_on"] == 36
+    assert est["models_frontier_variants"] == 7
     assert est["models_interloop_variants"] == 5
     assert est["models_conscious_variants"] == 5
     assert est["models_gauge_variants"] == 5
+    assert est["models_apex_synthesis_variants"] == 6
     assert est["enable_interloop"] is True
     assert est["enable_consciousness"] is True
     assert est["enable_riemannian_gauge"] is True
-    assert len(orch._ALL_TFM_CHAMPION_IDS) == 29
+    assert est["enable_apex_synthesis"] is True
+    assert est["enable_completedp"] is True
+    assert len(orch._ALL_TFM_CHAMPION_IDS) == 36
     for req_cid in (
         "F5_apex_noise_disentangled",
         "F5_apex_ultimate_sota",
@@ -1939,6 +1950,333 @@ def test_wave9g_gb10_unified_memory_guard_v9_mps_packing_and_alloc_conf_propagat
             for c in _ast.walk(fn_map[fn_name])
         )
         assert has_gc, f"{fn_name} missing gc.collect() cleanup!"
+
+
+def test_wave11_master_v10_dual_era_orchestration_5fam_isolation_and_8_notebooks(
+    tmp_path: Path,
+) -> None:
+    """Wave-11: Master v10/v10_continuo fail-closed schema+era, dual-era, 5-fam, & 8 notebooks."""
+    import ast as _ast
+
+    orch = _load_orchestrator()
+
+    # 1) Master v10 (Modern 2000-2023) & v10_continuo (Continuous 1926-2023) schema + era checks
+    #    including `matriz_entrenamiento/` layout and fail-closed schema/era mismatch refusal!
+    v10_mod = tmp_path / "dataset_v10_moderno_2000_2023"
+    v10_mod_us = v10_mod / "US" / "matriz_entrenamiento"
+    v10_mod_us.mkdir(parents=True)
+    (v10_mod_us / "master_v8_manifest_US.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "master_multimodal_v10_sota_v1",
+                "market": "US",
+                "max_epoch_day": 19720,
+                "max_date": "2023-12-29",
+                "gates_passed": True,
+                "dataset_sha256": "a1" * 32,
+                "dataset_era_mode": "moderno_2000_2023",
+                "continuous_century_extension": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_mod = orch.verify_master_v8_dir(
+        v10_mod, markets=["US"], expected_dataset_version="v10"
+    )
+    assert meta_mod["US"]["schema_version"] == "master_multimodal_v10_sota_v1"
+    assert meta_mod["US"]["dataset_era_mode"] == "moderno_2000_2023"
+    assert meta_mod["US"]["has_continuous_century_extension"] is False
+
+    # Fail-closed refusals on v10 modern: wrong schema version OR missing continuous extension
+    with pytest.raises(ValueError, match="era mismatch"):
+        orch.verify_master_v8_dir(v10_mod, markets=["US"], expected_dataset_version="v10_continuo")
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        orch.verify_master_v8_dir(v10_mod, markets=["US"], expected_dataset_version="v9")
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        orch.verify_master_v8_dir(v10_mod, markets=["US"], expected_dataset_version="v8")
+
+    v10_cont = tmp_path / "dataset_v10_continuo_1926_2023"
+    v10_cont_us = v10_cont / "US" / "matriz_entrenamiento"
+    v10_cont_us.mkdir(parents=True)
+    (v10_cont_us / "master_v8_manifest_US.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "master_multimodal_v10_sota_v1",
+                "market": "US",
+                "max_epoch_day": 19720,
+                "max_date": "2023-12-29",
+                "gates_passed": True,
+                "dataset_sha256": "b2" * 32,
+                "dataset_era_mode": "continuo_1926_2023",
+                "continuous_century_extension": "continuous_century_US_1926_1999.npz",
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_cont = orch.verify_master_v8_dir(
+        v10_cont, markets=["US"], expected_dataset_version="v10_continuo"
+    )
+    assert meta_cont["US"]["schema_version"] == "master_multimodal_v10_sota_v1"
+    assert meta_cont["US"]["dataset_era_mode"] == "continuo_1926_2023"
+    assert meta_cont["US"]["has_continuous_century_extension"] is True
+    # Fail-closed era mismatch: v10 modern MUST refuse a v10_continuo dataset!
+    with pytest.raises(ValueError, match="era mismatch"):
+        orch.verify_master_v8_dir(v10_cont, markets=["US"], expected_dataset_version="v10")
+    # Fail-closed <2024 seal violation on v10_continuo
+    bad_v10 = tmp_path / "bad_v10" / "US"
+    bad_v10.mkdir(parents=True)
+    (bad_v10 / "master_v8_manifest_US.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "master_multimodal_v10_sota_v1",
+                "market": "US",
+                "max_epoch_day": 19723,
+                "gates_passed": True,
+                "dataset_sha256": "cc" * 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Pre-2024"):
+        orch.verify_master_v8_dir(bad_v10.parent, markets=["US"], expected_dataset_version="v10")
+
+    # 2) Dual-era orchestration (`--dual-era-mode both`) across Node A US & Node B CN
+    drive_root = tmp_path / "drive"
+    work_root = tmp_path / "work"
+    cfg_us_both = orch.RelayConfig(
+        campaign_id="w11_dual_era_smoke",
+        node="node_a_us",
+        hardware="rtx_pro_6000",
+        suite="full_tfm_ablation",
+        market="US",
+        families="all",
+        stage="all",
+        seeds="42",
+        epochs=0,
+        mps_workers=5,
+        rl_updates=100,
+        cert_boot=100,
+        ccu_budget=2000,
+        include_3mem=True,
+        manifest_path=REPO_ROOT / "docs" / "research" / "rtx_pro_6000_champions_manifest.json.gz",
+        launcher_path=LAUNCHER_PATH,
+        hardware_config_path=RTX_CFG_PATH,
+        drive_root=drive_root,
+        work_root=work_root,
+        relay_hours=22.5,
+        grace_seconds=300,
+        sync_interval_minutes=5.0,
+        min_free_ssd_gib=1.0,
+        auto_unassign=False,
+        gcs_bucket="",
+        rclone_remote="",
+        python_bin=sys.executable,
+        dry_run=True,
+        require_gpu=False,
+        master_dataset_version="v10",
+        dual_era_mode="both",
+        master_v10_modern_dir=v10_mod,
+        master_v10_continuo_dir=v10_cont,
+        max_pre2000_assets=4213,
+        max_pre2000_sessions=0,
+    )
+    phases = orch.build_suite_phases(
+        cfg_us_both,
+        local_materialization_dir=work_root / "node_a_us" / "data",
+        local_run_dir=work_root / "node_a_us" / "runs" / cfg_us_both.campaign_id,
+    )
+    phase_names = [p[0] for p in phases]
+    assert phase_names == [
+        "era_moderno_2000_2023__champions_on",
+        "era_continuo_1926_2023__champions_on",
+        "baselines_off",
+    ]
+    _, env_mod, cmd_mod = phases[0]
+    _, env_cont, cmd_cont = phases[1]
+    _, env_base, cmd_base = phases[2]
+    assert "--master-dataset-version" in cmd_mod
+    assert cmd_mod[cmd_mod.index("--master-dataset-version") + 1] == "v10"
+    assert str(v10_mod) in cmd_mod
+    assert "MARS_TITAN_MAX_PRE2000_ASSETS" not in env_mod
+
+    assert cmd_cont[cmd_cont.index("--master-dataset-version") + 1] == "v10_continuo"
+    assert str(v10_cont) in cmd_cont
+    assert env_cont["MARS_TITAN_MAX_PRE2000_ASSETS"] == "4213"
+
+    assert "--innovations-off" in cmd_base
+    assert "--master-v8-dir" not in cmd_base
+    assert "--master-dataset-version" not in cmd_base
+    assert "MARS_TITAN_MAX_PRE2000_ASSETS" not in env_base
+
+    # Budget estimation for v10 modern vs dual-era both across Node A (US 253d) & Node B (CN 262d)
+    for node_id, mkt_id, exp_phys in (("node_a_us", "US", 253), ("node_b_cn", "CN", 262)):
+        est_mod = orch.estimate_node_campaign_budget(
+            node=node_id,
+            market=mkt_id,
+            hardware="rtx_pro_6000",
+            dataset_version="v10",
+            dual_era_mode="moderno_2000_2023",
+        )
+        est_both = orch.estimate_node_campaign_budget(
+            node=node_id,
+            market=mkt_id,
+            hardware="rtx_pro_6000",
+            dataset_version="v10",
+            dual_era_mode="both",
+            max_pre2000_assets=4213,
+            max_pre2000_sessions=0,
+        )
+        assert est_mod["vram_packing_plan"]["phys_dim"] == exp_phys
+        assert est_both["vram_packing_plan"]["phys_dim"] == exp_phys
+        assert est_both["dual_era_mode"] == "both"
+        assert est_both["eras_planned"] == ["moderno_2000_2023", "continuo_1926_2023"]
+        assert est_both["est_packed_vram_gb"] <= 84.0
+        assert est_both["est_wall_hours"] > est_mod["est_wall_hours"]
+
+    # FM-8 isolated v10 builder CLI
+    v10_cmd_us = orch.build_master_v10_command_for_node(
+        python_bin=sys.executable,
+        node="node_a_us",
+        markets=["US"],
+        v10_dir=tmp_path / "v10_core",
+        century_dir=tmp_path / "century",
+        lake_dir=tmp_path / "lake",
+        out_modern_dir=v10_mod,
+        out_continuous_dir=v10_cont,
+    )
+    assert "build_two_complete_datasets_v10.py" in " ".join(v10_cmd_us)
+    with pytest.raises(ValueError, match="FM-8"):
+        orch.build_master_v10_command_for_node(
+            python_bin=sys.executable,
+            node="node_a_us",
+            markets=["CN"],
+            v10_dir=tmp_path / "v10_core",
+            century_dir=tmp_path / "century",
+            lake_dir=tmp_path / "lake",
+            out_modern_dir=v10_mod,
+            out_continuous_dir=v10_cont,
+        )
+
+    # 3) Zero-collision isolation across ALL 7 parallel nodes (2 market + 5 family nodes!)
+    all_parallel_nodes = (
+        "node_a_us",
+        "node_b_cn",
+        "node_f1_titans",
+        "node_f2_holographic",
+        "node_f3_mmarrs",
+        "node_f4_cognitive",
+        "node_f5_apex_3mem",
+    )
+    layouts = {
+        nid: orch.resolve_node_isolation_layout(
+            drive_root=drive_root,
+            work_root=work_root,
+            campaign_id="w11_7node",
+            node=nid,
+            cache_key="sm120_fp32_v10",
+            market=("US" if nid == "node_a_us" else ("CN" if nid == "node_b_cn" else "ALL")),
+        )
+        for nid in all_parallel_nodes
+    }
+    for idx_a, na in enumerate(all_parallel_nodes):
+        wa = set(layouts[na].writable_paths())
+        for nb in all_parallel_nodes[idx_a + 1 :]:
+            wb = set(layouts[nb].writable_paths())
+            assert wa.isdisjoint(wb), f"Write collision between {na} and {nb}: {wa & wb}"
+
+    # 4) Validate ALL 8 Colab notebooks (3 market/master + 5 per-family) & exact 29/29 partition!
+    nb_dir = REPO_ROOT / "notebooks"
+    nb_specs = (
+        (NOTEBOOK_MASTER, "single", None, True),
+        (NOTEBOOK_NODE_A, "node_a_us", "US", True),
+        (NOTEBOOK_NODE_B, "node_b_cn", "CN", True),
+        (nb_dir / "colab_rtx_pro_6000_f1_titans.ipynb", "node_f1_titans", None, False),
+        (nb_dir / "colab_rtx_pro_6000_f2_holographic.ipynb", "node_f2_holographic", None, False),
+        (nb_dir / "colab_rtx_pro_6000_f3_mmarrs.ipynb", "node_f3_mmarrs", None, False),
+        (nb_dir / "colab_rtx_pro_6000_f4_cognitive.ipynb", "node_f4_cognitive", None, False),
+        (nb_dir / "colab_rtx_pro_6000_f5_apex_3mem.ipynb", "node_f5_apex_3mem", None, False),
+    )
+    fam_models_seen: list[str] = []
+    for nb_p, exp_node, exp_mkt, req_29 in nb_specs:
+        assert nb_p.is_file(), f"Missing notebook: {nb_p}"
+        res = orch.validate_notebook_file(
+            nb_p,
+            expected_node=exp_node,
+            expected_market=exp_mkt,
+            require_all_29_matrix_tokens=req_29,
+        )
+        assert res["outputs_clean"] is True
+        assert res["ast_clean"] is True
+        assert res["secrets_clean"] is True
+        assert res["paths_clean"] is True
+        nb_txt = nb_p.read_text(encoding="utf-8")
+        assert "/home/" not in nb_txt
+        nb_json = json.loads(nb_txt)
+        nb_src = "\n".join("".join(c.get("source", [])) for c in nb_json["cells"])
+        for tok in (
+            "DATASET_VERSION",
+            "v10_continuo",
+            "DUAL_ERA_MODE",
+            "4213",
+            "2048",
+            "ENABLE_COMPLETEDP = True",
+            "--enable-completedp",
+            "ENABLE_APEX_SYNTHESIS = True",
+            "--enable-apex-synthesis",
+            'STOP_MODE = "adaptive_learning"',
+            "GROSS_FLOOR = 0.65",
+        ):
+            assert tok in nb_src, f"Missing {tok!r} in {nb_p.name}"
+
+        if exp_node.startswith("node_f"):
+            cell1_src = "".join(nb_json["cells"][1]["source"])
+            tree = _ast.parse(cell1_src)
+            assigns: dict[str, Any] = {}
+            for st in tree.body:
+                if isinstance(st, _ast.Assign) and len(st.targets) == 1:
+                    tgt = st.targets[0]
+                    if isinstance(tgt, _ast.Name) and isinstance(st.value, _ast.Constant):
+                        assigns[tgt.id] = st.value.value
+            assert assigns["NODE"] == exp_node
+            assert assigns["ENABLE_COMPLETEDP"] is True
+            assert assigns["ENABLE_APEX_SYNTHESIS"] is True
+            fams = [x.strip() for x in str(assigns["FAMILIES"]).split(",") if x.strip()]
+            fam_models_seen.extend(fams)
+            if exp_node == "node_f5_apex_3mem":
+                assert assigns["INCLUDE_3MEM"] is True
+                fam_models_seen.extend(["3MEM_M5_baseline", "3MEM_M7_crown", "3MEM_M8_super_crown"])
+            else:
+                assert assigns["INCLUDE_3MEM"] is False
+
+    # Exact 36/36 zero-overlap partition matching train_and_certify EXTENDED_CHAMPION_ORDER!
+    s6_spec = importlib.util.spec_from_file_location("stage6_w11_36_check", STAGE6_PATH)
+    assert s6_spec is not None and s6_spec.loader is not None
+    s6_mod = importlib.util.module_from_spec(s6_spec)
+    sys.modules[s6_spec.name] = s6_mod
+    s6_spec.loader.exec_module(s6_mod)
+    assert len(fam_models_seen) == 36
+    assert len(set(fam_models_seen)) == 36
+    assert set(fam_models_seen) == set(s6_mod.EXTENDED_CHAMPION_ORDER)
+    assert set(orch._ALL_TFM_CHAMPION_IDS) == set(s6_mod.EXTENDED_CHAMPION_ORDER)
+
+    # Verify --enable-completedp & --enable-apex-synthesis are ON in champions and OFF in baselines
+    assert "--enable-completedp" in cmd_mod and "--enable-apex-synthesis" in cmd_mod
+    assert "--no-enable-completedp" in cmd_base and "--no-enable-apex-synthesis" in cmd_base
+
+    # Runbook documents Master v10.1 dual-era, unbiased D=256..2048+, & 8 notebooks (0 /home/)
+    rb_txt = RUNBOOK_PATH.read_text(encoding="utf-8")
+    assert "/home/" not in rb_txt
+    for tok in (
+        "master_multimodal_v10_sota_v1",
+        "dataset_v10_moderno_2000_2023",
+        "dataset_v10_continuo_1926_2023",
+        "MARS_TITAN_MAX_PRE2000_ASSETS=4213",
+        "UnbiasedFullDatasetScalingCalibrator",
+        "colab_rtx_pro_6000_f1_titans.ipynb",
+        "colab_rtx_pro_6000_f5_apex_3mem.ipynb",
+    ):
+        assert tok in rb_txt, f"Missing {tok!r} in runbook"
+
 
 
 

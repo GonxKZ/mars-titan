@@ -11,11 +11,15 @@ pre-2024 years for strictly separated FM-8 equity universes:
          - Strictly **`t+1` PIT** alignment (`available_epoch = trade_epoch + 1`), exact honest
            binary `finra_observed_mask [T, N]`, zero raw `.txt` files retained on disk!
       2. True daily **US Rates / Credit / FX / Volatility Macro (`1990..2023`)** via FRED & Ken
-         French daily (`VXOCLS`, `VIXCLS`, `DGS3MO`, `DGS2`, `DGS10`, `DGS30`, `T10Y2Y`, `T10Y3M`,
+         French daily (`VIXCLS`, `DGS3MO`, `DGS2`, `DGS10`, `DGS30`, `T10Y2Y`, `T10Y3M`,
          `BAMLH0A0HYM2`, `BAMLC0A0CM`, `BAA10Y`, `AAA10Y`, `DFF`, `DCOILBRENTEU`, `DEXJPUS`,
-         `DEXUSEU`, Ken French FF5 + `ST_Rev` + `LT_Rev` daily), strictly **`t+1` PIT** aligned
-         with pre-2000 causal warmup and train-only `|r| < 0.85` deduplication against ALL
-         existing `External (28) + Master v8 (44)` macro regime channels!
+         `DEXUSEU`, `HOUST`, `UMCSENT`, `ICSA`, Yale Shiller `CAPE`/`ECY`, Ken French FF5 +
+         `ST_Rev` + `LT_Rev` daily), strictly **`t+1` PIT** aligned (monthly `month_end + 35d`,
+         weekly `+7d`) with pre-2000 causal warmup (including 100%-live Causal Variance Risk
+         Premium `VIX - RV21(Mkt)` replacing discontinued `^VXO`, plus pre-2000 warmed Shiller
+         CAPE/ECY, Housing/Sentiment & ICSA channels -> `0.0%` zeros in Year `2000` & `2022-2023`)
+         and train-only `|r| < 0.85` deduplication against ALL existing `External (28) +
+         Master v8 (44)` macro regime channels!
       3. True daily **100%-All-Years (`2000-2023`) US Cross-Sectional Factor & Microstructure
          Signals (`[T, N]`)**: rolling 63d Downside-vs-Upside Beta Asymmetry (`beta_dn - beta_up`),
          7-factor (`FF5 + ST_Rev + LT_Rev`) Idiosyncratic Alpha IR & Residual Variance Ratio
@@ -174,9 +178,10 @@ _DEFAULT_UA: str = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-# Requested US daily FRED series (100% legitimate public CSVs, strictly sealed < 2024-01-01)
+# Requested US daily/macro FRED series (100% legitimate public CSVs, strictly sealed < 2024-01-01)
+# Note: CBOE discontinued ^VXO (VXOCLS) in Sept 2021; replaced by 100%-live 2000-2023 Causal VRP
+# (`VIXCLS - RV21(Mkt)`). Added `HOUST`, `UMCSENT`, `ICSA` (+ Yale Shiller) for pre-2000 warmup!
 US_FRED_DAILY_IDS: tuple[str, ...] = (
-    "VXOCLS",
     "VIXCLS",
     "DGS3MO",
     "DGS2",
@@ -192,6 +197,9 @@ US_FRED_DAILY_IDS: tuple[str, ...] = (
     "DCOILBRENTEU",
     "DEXJPUS",
     "DEXUSEU",
+    "HOUST",
+    "UMCSENT",
+    "ICSA",
 )
 
 US_KF_DAILY_URLS: dict[str, str] = {
@@ -482,6 +490,117 @@ def _causal_rolling_zscore_exact_1d(
     z = np.where(ok, (xv - mu) / np.maximum(sd, 1e-12), 0.0)
     out[:] = np.clip(z, -float(limit), float(limit))
     return out
+
+
+def _causal_rolling_realized_vol_exact_1d(
+    arr: np.ndarray,
+    window: int = 21,
+    min_obs: int = 15,
+    *,
+    annualize_pct: bool = True,
+) -> np.ndarray:
+    """Exact fixed-width causal rolling realized volatility `[t - W + 1 .. t]` (0.0 online==batch).
+
+    Uses centered sample variance over the fixed sliding window (`ddof=1`). When
+    `annualize_pct=True`, returns annualized volatility in percentage points (`sqrt(252)*std*100`)
+    directly matching CBOE VIXCLS units for Causal Variance Risk Premium (`VIX - RV21`).
+    """
+    x = np.asarray(arr, dtype=np.float64)
+    n = len(x)
+    out = np.full((n,), np.nan, dtype=np.float64)
+    w = max(4, int(window))
+    m_obs = max(4, int(min_obs))
+    if n == 0:
+        return out
+    fin = np.isfinite(x)
+    xv = np.where(fin, x, 0.0)
+    pad_v = np.concatenate([np.zeros((w - 1,), dtype=np.float64), xv])
+    pad_m = np.concatenate([np.zeros((w - 1,), dtype=np.float64), fin.astype(np.float64)])
+    sw_v = sliding_window_view(pad_v, w)
+    sw_m = sliding_window_view(pad_m, w)
+    cnt = sw_m.sum(axis=-1)
+    mu = sw_v.sum(axis=-1) / np.maximum(cnt, 1.0)
+    diff = np.where(sw_m > 0.5, sw_v - mu[:, None], 0.0)
+    var = (diff * diff).sum(axis=-1) / np.maximum(cnt - 1.0, 1.0)
+    scale = math.sqrt(252.0) * 100.0 if annualize_pct else 1.0
+    out[:] = np.where(cnt >= float(m_obs), np.sqrt(np.maximum(var, 0.0)) * scale, np.nan)
+    return out
+
+
+def _month_end_epoch_day(ep_day: int) -> int:
+    """Return calendar month-end epoch day for `ep_day` (strict PIT anchor for monthly macro)."""
+    dt = _EPOCH_ORIGIN + datetime.timedelta(days=int(ep_day))
+    nxt = datetime.date(dt.year + (1 if dt.month == 12 else 0), (dt.month % 12) + 1, 1)
+    return (nxt - datetime.timedelta(days=1) - _EPOCH_ORIGIN).days
+
+
+def _align_slow_macro_pit_1d(
+    obs_epochs: np.ndarray,
+    values: np.ndarray,
+    session_epochs: np.ndarray,
+    *,
+    frequency: Literal["monthly", "weekly"],
+    pit_lag_days: int,
+    strict_fail_on_2024: bool = False,
+) -> dict[str, np.ndarray]:
+    """Strictly causal PIT alignment for monthly (`month_end + lag`) / weekly (`obs + lag`) macro.
+
+    Rejects all observations with `obs_epoch >= 19723` OR `available_epoch >= 19723`, guaranteeing
+    strict `< 2024-01-01` sealing and `0.0` future-mutation causality on pre-2000 warmup grids.
+    """
+    t_len = len(session_epochs)
+    out_val = np.full((t_len,), np.nan, dtype=np.float64)
+    out_obs = np.zeros((t_len,), dtype=bool)
+    if t_len == 0 or len(obs_epochs) == 0:
+        return {"values": out_val, "observed": out_obs}
+
+    sess = np.asarray(session_epochs, dtype=np.int64)
+    if int(sess.max()) >= PRE_2024_EPOCH_DAY_LIMIT:
+        raise SealedHoldoutViolationError(
+            f"Target session calendar violates < 2024 seal: max_epoch={int(sess.max())}"
+        )
+
+    ep = np.asarray(obs_epochs, dtype=np.int64)
+    vals = np.asarray(values, dtype=np.float64)
+    if strict_fail_on_2024 and bool((ep >= PRE_2024_EPOCH_DAY_LIMIT).any()):
+        raise SealedHoldoutViolationError(
+            f"Slow macro series contains >= 2024-01-01 obs_epoch={int(ep.max())}"
+        )
+    keep = (ep < PRE_2024_EPOCH_DAY_LIMIT) & np.isfinite(vals)
+    ep = ep[keep]
+    vals = vals[keep]
+    if len(ep) == 0:
+        return {"values": out_val, "observed": out_obs}
+
+    if frequency == "monthly":
+        lag = max(35, int(pit_lag_days))
+        avail = np.asarray([_month_end_epoch_day(int(e)) + lag for e in ep], dtype=np.int64)
+    else:
+        lag = max(7, int(pit_lag_days))
+        avail = ep + lag
+
+    keep_a = avail < PRE_2024_EPOCH_DAY_LIMIT
+    ep = ep[keep_a]
+    avail = avail[keep_a]
+    vals = vals[keep_a]
+    if len(avail) == 0:
+        return {"values": out_val, "observed": out_obs}
+
+    order = np.lexsort((ep, avail))
+    avail = avail[order]
+    vals = vals[order]
+    if len(avail) > 1:
+        uniq = np.ones((len(avail),), dtype=bool)
+        uniq[:-1] = avail[:-1] != avail[1:]
+        avail = avail[uniq]
+        vals = vals[uniq]
+
+    pos = np.searchsorted(avail, sess, side="right") - 1
+    valid = pos >= 0
+    if valid.any():
+        out_val[valid] = vals[pos[valid]]
+        out_obs[valid] = True
+    return {"values": out_val, "observed": out_obs}
 
 
 def _causal_rolling_zscore_exact_2d(
@@ -1408,6 +1527,93 @@ class UsDailyMacroHarvester:
                         "max_date": _epoch_day_to_iso(int(ep[-1])) if len(ep) else None,
                         "n_2024_dropped": int(n24),
                     }
+
+        # 3. Yale Shiller pre-2000 CAPE & Excess CAPE Yield (1871..2023, sealed < 2024-01-01)
+        sh_cache = self.cache_dir / "shiller_ie_data_pre2024.json"
+        sh_loaded: dict[str, tuple[np.ndarray, np.ndarray, int]] = {}
+        sh_origin = "missing"
+        if sh_cache.is_file() and sh_cache.stat().st_size > 100:
+            try:
+                doc = json.loads(sh_cache.read_text(encoding="utf-8"))
+                for sk in ("shiller_cape", "shiller_ecy_spread"):
+                    if sk in doc and len(doc[sk]["epochs"]) > 0:
+                        ep_arr = np.asarray(doc[sk]["epochs"], dtype=np.int32)
+                        val_arr = np.asarray(doc[sk]["values"], dtype=np.float64)
+                        keep = (ep_arr < PRE_2024_EPOCH_DAY_LIMIT) & np.isfinite(val_arr)
+                        sh_loaded[sk] = (ep_arr[keep], val_arr[keep], 0)
+                if sh_loaded:
+                    sh_origin = "local_daily_cache"
+            except Exception:  # noqa: BLE001
+                sh_loaded = {}
+
+        if not sh_loaded and (not self.offline or self._fetcher is not None):
+            from mars_titan.data.us_historical_pit_harvester_v9 import (
+                SHILLER_IE_DATA_URLS,
+                parse_shiller_ie_data_csv,
+                parse_shiller_ie_data_xls,
+            )
+
+            last_sh_err: str | None = None
+            for sh_url in SHILLER_IE_DATA_URLS:
+                try:
+                    raw_sh = self._download_bytes(sh_url, is_fred=False)
+                    if sh_url.lower().endswith(".csv") or (
+                        len(raw_sh) >= 4
+                        and raw_sh[:2] != b"PK"
+                        and raw_sh[:4] != b"\xd0\xcf\x11\xe0"
+                    ):
+                        parsed_sh = parse_shiller_ie_data_csv(
+                            raw_sh, strict_fail_on_2024=self.strict_fail_on_2024
+                        )
+                    else:
+                        parsed_sh = parse_shiller_ie_data_xls(
+                            raw_sh, strict_fail_on_2024=self.strict_fail_on_2024
+                        )
+                    if (
+                        "shiller_cape" in parsed_sh
+                        and len(parsed_sh["shiller_cape"][0]) > 0
+                        and "shiller_ecy_spread" in parsed_sh
+                        and len(parsed_sh["shiller_ecy_spread"][0]) > 0
+                    ):
+                        sh_loaded = {
+                            sk: (
+                                parsed_sh[sk][0].astype(np.int32),
+                                parsed_sh[sk][1].astype(np.float64),
+                                int(parsed_sh[sk][2]),
+                            )
+                            for sk in ("shiller_cape", "shiller_ecy_spread")
+                        }
+                        sh_origin = "live_yale_shiller"
+                        if self._fetcher is None:
+                            cache_doc = {
+                                sk: {
+                                    "epochs": sh_loaded[sk][0].tolist(),
+                                    "values": sh_loaded[sk][1].tolist(),
+                                }
+                                for sk in sh_loaded
+                            }
+                            sh_cache.write_text(
+                                json.dumps(cache_doc, sort_keys=True), encoding="utf-8"
+                            )
+                        break
+                except SealedHoldoutViolationError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    last_sh_err = str(exc)
+            if not sh_loaded and last_sh_err is not None:
+                audit["shiller_ie_data"] = {"status": "unavailable", "error": last_sh_err[:200]}
+
+        for sk, (ep, vals, n24) in sh_loaded.items():
+            if len(ep) > 0:
+                series[sk] = (ep, vals)
+                audit[sk] = {
+                    "status": "ok",
+                    "origin": sh_origin,
+                    "n_obs": int(len(ep)),
+                    "min_date": _epoch_day_to_iso(int(ep[0])),
+                    "max_date": _epoch_day_to_iso(int(ep[-1])),
+                    "n_2024_dropped": int(n24),
+                }
 
         return series, audit
 
@@ -2807,18 +3013,38 @@ def build_us_daily_candidate_features(
     if t_p != t_len:
         raise ValueError(f"US shape mismatch: sessions={t_len} vs panel={t_p}")
 
-    # 1. Align all US macro & Ken French daily series on pre-2000 warmup grid (strict t+1 PIT!)
-    ext_grid, n_pre = _build_pre_warmup_grid(session_epochs, n_pre_bdays=120)
+    # 1. Align all US daily macro & Ken French series on pre-2000 warmup grid (strict t+1 PIT!)
+    # Use 350 pre-calendar weekdays (~Aug 1998 for 2000-01-03 start) so BOTH 63d/21d daily series
+    # AND 252d z-scores of 63d Shiller/Housing/ICSA innovations are 100.0% warmed up in Year 2000!
+    ext_grid, n_pre = _build_pre_warmup_grid(session_epochs, n_pre_bdays=350)
+    _slow_macro_specs: dict[str, tuple[Literal["monthly", "weekly"], int]] = {
+        "shiller_cape": ("monthly", 35),
+        "shiller_ecy_spread": ("monthly", 35),
+        "fred_houst": ("monthly", 35),
+        "fred_umcsent": ("monthly", 35),
+        "fred_icsa": ("weekly", 7),
+    }
     aligned_ext: dict[str, dict[str, np.ndarray]] = {}
     for k, (ep, vals) in us_macro_raw.items():
-        aligned_ext[k] = align_daily_series_t_plus_1_pit(
-            ep,
-            vals,
-            ext_grid,
-            pit_lag_days=1,
-            max_staleness_days=14,
-            strict_fail_on_2024=strict_fail_on_2024,
-        )
+        if k in _slow_macro_specs:
+            freq, lag_d = _slow_macro_specs[k]
+            aligned_ext[k] = _align_slow_macro_pit_1d(
+                ep,
+                vals,
+                ext_grid,
+                frequency=freq,
+                pit_lag_days=lag_d,
+                strict_fail_on_2024=strict_fail_on_2024,
+            )
+        else:
+            aligned_ext[k] = align_daily_series_t_plus_1_pit(
+                ep,
+                vals,
+                ext_grid,
+                pit_lag_days=1,
+                max_staleness_days=14,
+                strict_fail_on_2024=strict_fail_on_2024,
+            )
 
     def _ev(k: str) -> np.ndarray:
         e = aligned_ext.get(k)
@@ -2843,17 +3069,45 @@ def build_us_daily_candidate_features(
     brent = _ev("fred_dcoilbrenteu")
     jpy = _ev("fred_dexjpus")
     eur = _ev("fred_dexuseu")
-    vxo = _ev("fred_vxocls")
     vix = _ev("fred_vixcls")
     st_rev = _ev("kf_st_rev")
     lt_rev = _ev("kf_lt_rev")
+
+    # Equal-weight US market return (used for downside/upside beta & VRP fallback if KF absent)
+    ok_r = active & np.isfinite(ret_cc)
+    cnt_r = ok_r.sum(axis=1)
+    ew_mkt = np.where(
+        cnt_r >= 10, np.where(ok_r, ret_cc, 0.0).sum(axis=1) / np.maximum(cnt_r, 1), np.nan
+    )
+
+    # 100%-live 2000-2023 Causal Variance Risk Premium (`VIX - RV21(Mkt)`), replacing CBOE
+    # discontinued `^VXO - ^VIX` (which died in Sept 2021 -> 100% zero in 2022-2023!).
+    # Uses t+1 PIT-aligned Ken French CRSP US market return (1926-2023 -> 100% pre-2000 warmed!)
+    # with purely causal fallback to t+1 PIT-aligned equal-weight panel return when KF is absent.
+    if "kf_mkt_rf" in aligned_ext:
+        kf_rf_v = _ev("kf_rf")
+        mkt_ret_ext = _ev("kf_mkt_rf") + np.where(np.isfinite(kf_rf_v), kf_rf_v, 0.0)
+    else:
+        mkt_ret_ext = align_daily_series_t_plus_1_pit(
+            session_epochs,
+            ew_mkt,
+            ext_grid,
+            pit_lag_days=1,
+            max_staleness_days=14,
+            strict_fail_on_2024=strict_fail_on_2024,
+        )["values"]
+    rv21_ext = _causal_rolling_realized_vol_exact_1d(
+        mkt_ret_ext, window=21, min_obs=15, annualize_pct=True
+    )
+    vrp_vix_minus_rv21 = np.where(
+        np.isfinite(vix) & np.isfinite(rv21_ext), vix - rv21_ext, np.nan
+    )
 
     slope_3m2y = dgs2 - dgs3m
     slope_10s30s = dgs30 - dgs10
     bfly_2s10s30s = 2.0 * dgs10 - dgs2 - dgs30
     baa_minus_aaa = baa10y - aaa10y
     dff_minus_3m = dff - dgs3m
-    vxo_minus_vix = np.where(np.isfinite(vxo) & np.isfinite(vix), vxo - vix, np.nan)
 
     regime_candidates: dict[str, np.ndarray] = {
         "us_d9_mac_curve_3m2y_chg21_z63": _sl(
@@ -2886,7 +3140,9 @@ def build_us_daily_candidate_features(
         "us_d9_mac_eurusd_ret21_z63": _sl(
             _causal_rolling_zscore_exact_1d(_causal_log_ret_exact_1d(eur, 21), 63, 15)
         ),
-        "us_d9_mac_vxo_minus_vix_z63": _sl(_causal_rolling_zscore_exact_1d(vxo_minus_vix, 63, 15)),
+        "us_d9_mac_vrp_vix_minus_rv21_z63": _sl(
+            _causal_rolling_zscore_exact_1d(vrp_vix_minus_rv21, 63, 15)
+        ),
         "us_d9_mac_kf_st_rev_5d_z63": _sl(
             _causal_rolling_zscore_exact_1d(_causal_rolling_sum_exact_1d(st_rev, 5, 3), 63, 15)
         ),
@@ -2903,6 +3159,39 @@ def build_us_daily_candidate_features(
         ),
     }
 
+    # Pre-2000 warmed-up Shiller CAPE/ECY, Housing/Sentiment & ICSA channels (0.0% Year 2000 zeros!)
+    # Computed on the 350-bday pre-calendar grid so chg63 & z252 are fully warmed on 2000-01-03.
+    long_macro_obs_parts: list[np.ndarray] = []
+    if "shiller_cape" in aligned_ext:
+        cape_ext = _ev("shiller_cape")
+        regime_candidates["us_v9_mac_shiller_cape_chg63_z252"] = _sl(
+            _causal_rolling_zscore_exact_1d(_causal_diff_exact_1d(cape_ext, 63), 252, 20)
+        )
+        long_macro_obs_parts.append(_eobs("shiller_cape"))
+    if "shiller_ecy_spread" in aligned_ext:
+        ecy_ext = _ev("shiller_ecy_spread")
+        regime_candidates["us_v9_mac_shiller_ecy_chg63_z252"] = _sl(
+            _causal_rolling_zscore_exact_1d(_causal_diff_exact_1d(ecy_ext, 63), 252, 20)
+        )
+        long_macro_obs_parts.append(_eobs("shiller_ecy_spread"))
+    if "fred_icsa" in aligned_ext:
+        icsa_ext = _ev("fred_icsa")
+        icsa_log = np.where(np.isfinite(icsa_ext) & (icsa_ext > 0.0), np.log(icsa_ext), np.nan)
+        regime_candidates["us_v9_mac_icsa_chg21_z126"] = _sl(
+            _causal_rolling_zscore_exact_1d(_causal_diff_exact_1d(icsa_log, 21), 126, 20)
+        )
+        long_macro_obs_parts.append(_eobs("fred_icsa"))
+    if "fred_houst" in aligned_ext and "fred_umcsent" in aligned_ext:
+        houst_ext = _ev("fred_houst")
+        umc_ext = _ev("fred_umcsent")
+        h_log = np.where(np.isfinite(houst_ext) & (houst_ext > 0.0), np.log(houst_ext), np.nan)
+        u_log = np.where(np.isfinite(umc_ext) & (umc_ext > 0.0), np.log(umc_ext), np.nan)
+        hu_ext = _causal_diff_exact_1d(h_log, 63) + _causal_diff_exact_1d(u_log, 63)
+        regime_candidates["us_v9_mac_housing_sent_chg63_z252"] = _sl(
+            _causal_rolling_zscore_exact_1d(hu_ext, 252, 20)
+        )
+        long_macro_obs_parts.append(_eobs("fred_houst") & _eobs("fred_umcsent"))
+
     # 2. FINRA RegSHO Per-Stock Features (`2009-08-04..2023-12-29`, strict t+1 PIT)
     asset_candidates: dict[str, np.ndarray] = {}
     masks: dict[str, np.ndarray] = {}
@@ -2916,12 +3205,7 @@ def build_us_daily_candidate_features(
         masks["finra_exempt_observed_mask"] = np.zeros((t_len, n_a), dtype=np.uint8)
 
     # 3. 100%-All-Years (2000-2023) Cross-Sectional Factor & Microstructure Signals
-    # (a) Equal-weight US market return for Ang-Chen-Xing Downside-vs-Upside Beta Asymmetry
-    ok_r = active & np.isfinite(ret_cc)
-    cnt_r = ok_r.sum(axis=1)
-    ew_mkt = np.where(
-        cnt_r >= 10, np.where(ok_r, ret_cc, 0.0).sum(axis=1) / np.maximum(cnt_r, 1), np.nan
-    )
+    # (a) Ang-Chen-Xing Downside-vs-Upside Beta Asymmetry (using `ew_mkt` computed above)
     asset_candidates["us_d9_down_minus_up_beta_63d"] = compute_rolling_down_up_beta_asym_2d(
         ret_cc, active, ew_mkt, window=63, min_side_obs=8
     )
@@ -3025,11 +3309,18 @@ def build_us_daily_candidate_features(
     asset_candidates["us_d9_on_id_rev_elasticity_63d"] = on_id["rev_elasticity_63d"]
     asset_candidates["us_d9_on_id_inst_spread_63_21d"] = on_id["inst_spread_63_21d"]
 
-    regime_masks = {
-        "vxo_observed_mask": _eobs("fred_vxocls").astype(np.uint8),
+    regime_masks: dict[str, np.ndarray] = {
+        "vrp_observed_mask": (_eobs("fred_vixcls") & np.isfinite(rv21_ext[n_pre:])).astype(
+            np.uint8
+        ),
         "dgs3mo_observed_mask": _eobs("fred_dgs3mo").astype(np.uint8),
         "kf_rev_observed_mask": (_eobs("kf_st_rev") & _eobs("kf_lt_rev")).astype(np.uint8),
     }
+    if long_macro_obs_parts:
+        lm_all = np.ones((t_len,), dtype=bool)
+        for part in long_macro_obs_parts:
+            lm_all &= part
+        regime_masks["long_macro_warmed_observed_mask"] = lm_all.astype(np.uint8)
     return {
         "market": "US",
         "session_dates": list(session_dates),
@@ -4277,6 +4568,22 @@ def run_full_daily_all_years_harvest_v9(
         del panel, cand, gate_res, ex_reg_blocks, ex_asset_blocks, save_kw
         gc.collect()
 
+    sum_path = out_dir / "daily_all_years_v9_summary.json"
+    # Preserve sibling markets (e.g., CN when updating US only) in existing summary JSON
+    merged_markets = dict(market_summaries)
+    merged_output_files = dict(output_files)
+    if sum_path.is_file():
+        try:
+            prev_sum = json.loads(sum_path.read_text(encoding="utf-8"))
+            for prev_m, prev_v in prev_sum.get("markets", {}).items():
+                if prev_m not in merged_markets:
+                    merged_markets[prev_m] = prev_v
+            for prev_f, prev_fv in prev_sum.get("output_files", {}).items():
+                if prev_f not in merged_output_files:
+                    merged_output_files[prev_f] = prev_fv
+        except Exception:  # noqa: BLE001
+            pass
+
     summary = {
         "schema_version": DAILY_ALL_YEARS_V9_SCHEMA_VERSION,
         "strictly_pre_2024": True,
@@ -4284,10 +4591,9 @@ def run_full_daily_all_years_harvest_v9(
         "sealed_epoch_day_limit": PRE_2024_EPOCH_DAY_LIMIT,
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
         "mem_available_gib": _read_mem_available_gib(),
-        "output_files": output_files,
-        "markets": market_summaries,
+        "output_files": merged_output_files,
+        "markets": merged_markets,
     }
-    sum_path = out_dir / "daily_all_years_v9_summary.json"
     tmp_sum = sum_path.with_name(sum_path.stem + ".tmp.json")
     tmp_sum.write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, sort_keys=True) + "\n",

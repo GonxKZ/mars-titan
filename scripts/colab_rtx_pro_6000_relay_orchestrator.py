@@ -81,32 +81,63 @@ ZERO_COPY_STREAMING_VRAM_GB = 0.02  # 8.33 MiB US / 1.66 MiB CN double-buffered
 FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
     "v8": {"US": 16.0, "CN": 3.8},
     "v9": {"US": 19.5, "CN": 4.5},
+    "v10": {"US": 23.0, "CN": 5.3},
+    "v10_continuo": {"US": 27.6, "CN": 6.8},
 }
 FULL_HISTORY_PRELOAD_GB: dict[str, float] = dict(FULL_HISTORY_PRELOAD_GB_BY_VERSION["v9"])
 PHYS_DIM_BY_VERSION: dict[str, dict[str, int]] = {
     "v8": {"US": 169, "CN": 169},
     "v9": {"US": 215, "CN": 224},
+    "v10": {"US": 253, "CN": 262},
+    "v10_continuo": {"US": 253, "CN": 262},
 }
 ZERO_COPY_DOUBLE_BUF_MIB_BY_VERSION: dict[str, dict[str, float]] = {
     "v8": {"US": 6.88, "CN": 1.32},
     "v9": {"US": 8.33, "CN": 1.66},
+    "v10": {"US": 9.80, "CN": 1.94},
+    "v10_continuo": {"US": 9.80, "CN": 1.94},
 }
+SESSIONS_MODERN_PRE2024: dict[str, int] = {"US": 6037, "CN": 4372}
+SESSIONS_CENTURY_PRE2000: dict[str, int] = {"US": 19611, "CN": 3234}
+DEFAULT_MAX_PRE2000_ASSETS = 4213
+DEFAULT_MAX_PRE2000_SESSIONS = 1200
+VALID_MASTER_DATASET_VERSIONS: tuple[str, ...] = ("v8", "v9", "v10", "v10_continuo")
+VALID_DUAL_ERA_MODES: tuple[str, ...] = (
+    "single",
+    "moderno_2000_2023",
+    "continuo_1926_2023",
+    "both",
+)
 LAZY_MEMMAP_HOST_RAM_BASE_GB = 1.8
 # Real measured Wave-7I SelectiveCkpt activation reduction (-45.3% => 0.547x activations;
 # weights + grads + AdamW states stay 1.0x undiscounted!).
 SELECTIVE_CKPT_ACT_FACTOR = 0.547
 
-VALID_NODES: tuple[str, ...] = ("single", "node_a_us", "node_b_cn")
+VALID_NODES: tuple[str, ...] = (
+    "single",
+    "node_a_us",
+    "node_b_cn",
+    "node_f1_titans",
+    "node_f2_holographic",
+    "node_f3_mmarrs",
+    "node_f4_cognitive",
+    "node_f5_apex_3mem",
+)
 NODE_MARKET_CONTRACT: dict[str, str | None] = {
     "single": None,
     "node_a_us": "US",
     "node_b_cn": "CN",
+    "node_f1_titans": None,
+    "node_f2_holographic": None,
+    "node_f3_mmarrs": None,
+    "node_f4_cognitive": None,
+    "node_f5_apex_3mem": None,
 }
 VALID_SUITES: tuple[str, ...] = ("champions", "full_tfm_ablation", "baselines_only", "rl_only")
 VALID_MODES: tuple[str, ...] = ("cli", "notebook", "tmux", "nohup")
 VALID_STOP_MODES: tuple[str, ...] = ("adaptive_learning", "fixed")
 
-# Locked Phase-2 CLI contract with `launch_colab_rtx_pro_6000_mps.sh` (#586+#589+Wave-7F/7H/8E)
+# Locked Phase-2 CLI contract with `launch_colab_rtx_pro_6000_mps.sh` (#586+#589+Wave-7F/7H/8E/11)
 WAVE7_LOCKED_LAUNCHER_FLAGS: frozenset[str] = frozenset(
     {
         "--node-id",
@@ -122,11 +153,19 @@ WAVE7_LOCKED_LAUNCHER_FLAGS: frozenset[str] = frozenset(
         "--no-enable-consciousness",
         "--enable-riemannian-gauge",
         "--no-enable-riemannian-gauge",
+        "--enable-apex-synthesis",
+        "--no-enable-apex-synthesis",
+        "--enable-completedp",
+        "--no-enable-completedp",
         "--enable-wave6b-rl",
         "--no-enable-wave6b-rl",
         "--enable-wave6c-post",
         "--no-enable-wave6c-post",
         "--master-v8-dir",
+        "--master-dataset-version",
+        "--max-pre2000-assets",
+        "--max-pre2000-sessions",
+        "--dual-era-mode",
         "--gross-floor",
         "--innovations-off",
         "--gpu-preload-sessions",
@@ -172,6 +211,8 @@ def check_launcher_cli_parity(
         "--enable-interloop",
         "--enable-consciousness",
         "--enable-riemannian-gauge",
+        "--enable-apex-synthesis",
+        "--enable-completedp",
         "--master-v8-dir",
         "--enable-jepa-pretrain",
         "--enable-negative-aware",
@@ -209,6 +250,7 @@ _FORBIDDEN_NOTEBOOK_SECRETS: tuple[str, ...] = (
     "HF_TOKEN=hf_",
 )
 _FORBIDDEN_NOTEBOOK_PATHS: tuple[str, ...] = (
+    "/home/",
     "/home/gpic/",
     "/home/gonzalo/",
     "scratch/phase2_lab",
@@ -352,6 +394,8 @@ class NodeIsolationLayout:
     remote_subpath: str
     drive_master_v8_dir: Path
     drive_master_v9_dir: Path
+    drive_master_v10_modern_dir: Path
+    drive_master_v10_continuo_dir: Path
     drive_master_v8_cache_dir: Path
 
     def writable_paths(self) -> tuple[Path, ...]:
@@ -365,6 +409,8 @@ class NodeIsolationLayout:
             self.drive_node_export_manifest,
             self.drive_master_v8_dir,
             self.drive_master_v9_dir,
+            self.drive_master_v10_modern_dir,
+            self.drive_master_v10_continuo_dir,
             self.drive_master_v8_cache_dir,
             self.local_node_root,
             self.local_run_dir,
@@ -471,6 +517,8 @@ def resolve_node_isolation_layout(
         remote_subpath=remote_subpath,
         drive_master_v8_dir=drive_node_root / "master_v8",
         drive_master_v9_dir=drive_node_root / "master_v9",
+        drive_master_v10_modern_dir=drive_node_root / "dataset_v10_moderno_2000_2023",
+        drive_master_v10_continuo_dir=drive_node_root / "dataset_v10_continuo_1926_2023",
         drive_master_v8_cache_dir=drive_node_root / "master_v8_cache",
     )
 
@@ -590,10 +638,14 @@ def build_strict_fp32_env(
         env["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_cache_dir)
     if optuna_journal_path is not None:
         env["MARS_TITAN_OPTUNA_JOURNAL"] = str(optuna_journal_path)
-    # Defense-in-depth: strip inherited multimodal dataset env pointers so ambient shell
-    # vars NEVER leak into baselines_off or --innovations-off phases!
+    # Defense-in-depth: strip inherited multimodal & century dataset env pointers so ambient
+    # shell vars NEVER leak into baselines_off or --innovations-off phases!
     env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
     env.pop("MARS_TITAN_MASTER_V8_DIR", None)
+    env.pop("MARS_TITAN_MASTER_DATASET_VERSION", None)
+    env.pop("MARS_TITAN_DUAL_ERA_MODE", None)
+    env.pop("MARS_TITAN_MAX_PRE2000_ASSETS", None)
+    env.pop("MARS_TITAN_MAX_PRE2000_SESSIONS", None)
     return env
 
 
@@ -773,7 +825,10 @@ def compute_sm120_vram_packing_plan(
         )
     ver = str(dataset_version).strip().lower()
     if ver not in FULL_HISTORY_PRELOAD_GB_BY_VERSION:
-        raise ValueError(f"dataset_version must be 'v8' or 'v9', got {dataset_version!r}")
+        raise ValueError(
+            f"dataset_version must be one of {VALID_MASTER_DATASET_VERSIONS}, "
+            f"got {dataset_version!r}"
+        )
 
     is_gb10 = str(hardware).strip().lower() == "dgx_gb10"
     if is_gb10:
@@ -916,6 +971,7 @@ def compute_sm120_vram_packing_plan(
         "est_total_host_ram_gb": round(total_host_ram_gb, 2),
         "est_total_host_ram_lazy_gb": round(recommended_workers * lazy_per_worker_host_gb, 2),
         "est_total_host_ram_eager_gb": round(recommended_workers * eager_per_worker_host_gb, 2),
+        "max_pre2000_assets_cap": (DEFAULT_MAX_PRE2000_ASSETS if ver == "v10_continuo" else None),
         "within_headroom_guard": (packed_vram_gb <= max_allowed_gb + 1e-6)
         and (headroom_gb >= min_headroom_gb - 1e-6),
     }
@@ -992,6 +1048,8 @@ def estimate_node_campaign_budget(
     enable_interloop: bool = True,
     enable_consciousness: bool = True,
     enable_riemannian_gauge: bool = True,
+    enable_apex_synthesis: bool = True,
+    enable_completedp: bool = True,
     innovations_off: bool = False,
     relay_hours: float = 22.5,
     ccu_budget: float = 2000.0,
@@ -999,9 +1057,22 @@ def estimate_node_campaign_budget(
     gpu_preload_sessions: bool = False,
     target_vram_util: float = DEFAULT_TARGET_VRAM_UTIL,
     dataset_version: str = "v9",
+    dual_era_mode: str = "single",
+    max_pre2000_sessions: int = DEFAULT_MAX_PRE2000_SESSIONS,
+    max_pre2000_assets: int = DEFAULT_MAX_PRE2000_ASSETS,
 ) -> dict[str, Any]:
     """Analytical per-node strict-FP32 wall-time, relay count, VRAM, Host-RAM, and CCU estimator."""
     eff_mkt = resolve_effective_market(node, market)
+    ver = str(dataset_version).strip().lower()
+    if ver not in VALID_MASTER_DATASET_VERSIONS:
+        raise ValueError(
+            f"Invalid dataset_version {dataset_version!r}; expected {VALID_MASTER_DATASET_VERSIONS}"
+        )
+    era_mode = str(dual_era_mode).strip().lower()
+    if era_mode not in VALID_DUAL_ERA_MODES:
+        raise ValueError(
+            f"Invalid dual_era_mode {dual_era_mode!r}; expected {VALID_DUAL_ERA_MODES}"
+        )
     markets = ["US", "CN"] if eff_mkt == "ALL" else [eff_mkt]
     hw_target = "sm_121" if hardware == "dgx_gb10" else "sm_120"
     ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
@@ -1009,8 +1080,34 @@ def estimate_node_campaign_budget(
         SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else SM121_MAX_PACKED_VRAM_GB
     )
     base_ms_sess = 42.0 if hw_target == "sm_120" else 135.0
-    sessions_per_mkt = {"US": 6037, "CN": 4372}
     assets_per_mkt = {"US": 4213, "CN": 810}
+
+    # Resolve era schedule (supports single era, moderno_2000_2023, continuo_1926_2023, or both!)
+    if era_mode == "both":
+        era_specs: list[tuple[str, str]] = [
+            ("moderno_2000_2023", "v10"),
+            ("continuo_1926_2023", "v10_continuo"),
+        ]
+        vram_ver = "v10_continuo"
+    elif era_mode == "continuo_1926_2023":
+        era_specs = [("continuo_1926_2023", "v10_continuo")]
+        vram_ver = "v10_continuo"
+    elif era_mode == "moderno_2000_2023":
+        era_specs = [("moderno_2000_2023", "v10")]
+        vram_ver = "v10"
+    else:
+        era_label = "continuo_1926_2023" if ver == "v10_continuo" else "moderno_2000_2023"
+        era_specs = [(era_label, ver)]
+        vram_ver = ver
+
+    def _sessions_for_mkt_ver(mkt: str, dver: str) -> int:
+        base_s = SESSIONS_MODERN_PRE2024[mkt]
+        if dver != "v10_continuo":
+            return base_s
+        cent_s = SESSIONS_CENTURY_PRE2000[mkt]
+        cap_pre = int(max_pre2000_sessions)
+        eff_pre = cent_s if cap_pre <= 0 else min(cent_s, cap_pre)
+        return base_s + eff_pre
 
     # Compute exact VRAM + Host-RAM packing plan (NEVER hides OOM via silent min-clamping!)
     primary_vram_mkt = "US" if "US" in markets else markets[0]
@@ -1021,7 +1118,7 @@ def estimate_node_campaign_budget(
         requested_mps_workers=mps_workers,
         target_vram_util=target_vram_util,
         gpu_preload_sessions=gpu_preload_sessions,
-        dataset_version=dataset_version,
+        dataset_version=vram_ver,
     )
     eff_mps_workers = int(vram_plan["recommended_mps_workers"])
 
@@ -1029,10 +1126,10 @@ def estimate_node_campaign_budget(
     raw_fams = [f.strip() for f in str(families).split(",") if f.strip()]
     is_all_fams = any(f.lower() == "all" for f in raw_fams)
     base_fam_count = 5 if is_all_fams else max(1, len(raw_fams))
-    n_3mem = 3 if (include_3mem or suite == "full_tfm_ablation") else 0
-    # 6 Frontier Variations: F2_holonic_multiscale, F4_arsenal32, F5_apex_holonic,
-    # F5_apex_arsenal32, F5_apex_noise_disentangled, F5_apex_ultimate_sota
-    n_frontier = 6 if (is_all_fams and suite == "full_tfm_ablation" and not innovations_off) else 0
+    n_3mem = 3 if (include_3mem or (suite == "full_tfm_ablation" and is_all_fams)) else 0
+    # 7 Frontier Variations: F2_holonic_multiscale, F2_holonic_apex, F4_arsenal32,
+    # F5_apex_holonic, F5_apex_arsenal32, F5_apex_noise_disentangled, F5_apex_ultimate_sota
+    n_frontier = 7 if (is_all_fams and suite == "full_tfm_ablation" and not innovations_off) else 0
     # 5 Wave-7F Interloop Variants across ALL 5 Families: F1_interloop..F5_apex_interloop
     eff_interloop = bool(enable_interloop and not innovations_off)
     n_interloop = (
@@ -1048,7 +1145,21 @@ def estimate_node_campaign_budget(
     n_gauge = (
         5 if (is_all_fams and suite == "full_tfm_ablation" and eff_gauge) else 0
     )
-    n_champs_on = base_fam_count + n_3mem + n_frontier + n_interloop + n_conscious + n_gauge
+    # 6 Wave-11 SSPG-RS Apex Synthesis Variants: F1..F5_apex_synthesis + 3MEM_M8_apex_synthesis
+    eff_apex_synthesis = bool(enable_apex_synthesis and not innovations_off)
+    eff_completedp = bool(enable_completedp and not innovations_off)
+    n_apex_synthesis = (
+        6 if (is_all_fams and suite == "full_tfm_ablation" and eff_apex_synthesis) else 0
+    )
+    n_champs_on = (
+        base_fam_count
+        + n_3mem
+        + n_frontier
+        + n_interloop
+        + n_conscious
+        + n_gauge
+        + n_apex_synthesis
+    )
     n_champs_off = base_fam_count + n_3mem
 
     # Expected adaptive epochs until genuine val_composite convergence + WSD warmdown (NOT 500!)
@@ -1060,15 +1171,20 @@ def estimate_node_campaign_budget(
     else:
         est_adaptive_epochs = max(1, min(12, int(max_epochs_safety)))
 
-    phases: list[tuple[str, int]] = []
+    phases: list[tuple[str, int, str]] = []
     if suite == "full_tfm_ablation" and not innovations_off:
-        phases = [("champions_on", n_champs_on), ("baselines_off", n_champs_off)]
+        for _el, _ev in era_specs:
+            phases.append((f"champions_on:{_el}", n_champs_on, _ev))
+        phases.append(("baselines_off", n_champs_off, "v8"))
     elif suite == "baselines_only" or innovations_off:
-        phases = [("baselines_off", n_champs_off)]
+        phases = [("baselines_off", n_champs_off, "v8")]
     elif suite == "rl_only":
-        phases = [("rl_wave6b", 1), ("rl_certify", 1)]
+        for _el, _ev in era_specs:
+            phases.append(("rl_wave6b", 1, _ev))
+            phases.append(("rl_certify", 1, _ev))
     else:
-        phases = [("champions_on", n_champs_on)]
+        for _el, _ev in era_specs:
+            phases.append((f"champions_on:{_el}", n_champs_on, _ev))
 
     d_scale = (max(128, int(hidden_dim_nominal)) / 256.0) ** 1.35
     total_wall_h = 0.0
@@ -1076,11 +1192,12 @@ def estimate_node_campaign_budget(
     per_market: dict[str, dict[str, Any]] = {}
 
     for mkt in markets:
-        n_sess = sessions_per_mkt[mkt]
+        n_sess_primary = _sessions_for_mkt_ver(mkt, vram_ver)
         n_ass = assets_per_mkt[mkt]
         n_scale = max(0.35, n_ass / 4213.0)
         mkt_h = 0.0
-        for p_name, n_models in phases:
+        for p_name, n_models, p_ver in phases:
+            n_sess = _sessions_for_mkt_ver(mkt, p_ver)
             if p_name == "rl_wave6b":
                 mkt_h += 0.35
                 peak_serial_vram_gb = max(peak_serial_vram_gb, 3.0)
@@ -1108,8 +1225,11 @@ def estimate_node_campaign_budget(
             if stage in ("certify", "all"):
                 mkt_h += 0.25
         per_market[mkt] = {
-            "sessions_pre2024": n_sess,
+            "sessions_pre2024": n_sess_primary,
+            "sessions_modern_pre2024": SESSIONS_MODERN_PRE2024[mkt],
+            "sessions_century_pre2000_available": SESSIONS_CENTURY_PRE2000[mkt],
             "assets_uncapped": n_ass,
+            "max_pre2000_assets": int(max_pre2000_assets),
             "est_wall_hours": round(mkt_h, 2),
             "est_ccu": round(mkt_h * ccu_rate, 1),
             "settlement_rules": (
@@ -1137,10 +1257,17 @@ def estimate_node_campaign_budget(
         "hardware": hardware,
         "target": hw_target,
         "suite": suite,
+        "dataset_version": vram_ver,
+        "dual_era_mode": era_mode,
+        "eras_planned": [el for el, _ in era_specs],
+        "max_pre2000_assets": int(max_pre2000_assets),
+        "max_pre2000_sessions": int(max_pre2000_sessions),
         "innovations_off": bool(innovations_off),
         "enable_interloop": eff_interloop,
         "enable_consciousness": eff_consciousness,
         "enable_riemannian_gauge": eff_gauge,
+        "enable_apex_synthesis": eff_apex_synthesis,
+        "enable_completedp": eff_completedp,
         "stop_mode": stop_mode,
         "max_epochs_safety": int(max_epochs_safety),
         "expected_adaptive_epochs": int(est_adaptive_epochs),
@@ -1151,6 +1278,7 @@ def estimate_node_campaign_budget(
         "models_interloop_variants": int(n_interloop),
         "models_conscious_variants": int(n_conscious),
         "models_gauge_variants": int(n_gauge),
+        "models_apex_synthesis_variants": int(n_apex_synthesis),
         "models_baselines_off": int(n_champs_off),
         "seeds_count": int(n_seeds),
         "est_wall_hours": round(total_wall_h, 2),
@@ -1241,6 +1369,7 @@ def validate_notebook_file(
     *,
     expected_node: str | None = None,
     expected_market: str | None = None,
+    require_all_29_matrix_tokens: bool = True,
 ) -> dict[str, Any]:
     """Validate nbformat 4, 0 outputs, 0 secrets, 0 hardcoded user/scratch paths, & invariants."""
     raw = nb_path.read_text(encoding="utf-8")
@@ -1279,7 +1408,7 @@ def validate_notebook_file(
         if tok in full_src:
             raise ValueError(f"{nb_path.name}: duplicated scientific model definition {tok!r}!")
 
-    required_tokens = (
+    required_tokens: list[str] = [
         "colab_rtx_pro_6000_relay_orchestrator.py",
         "rtx_pro_6000_96gb_fp32_strict.json",
         "full_tfm_ablation",
@@ -1292,6 +1421,9 @@ def validate_notebook_file(
         "--enable-interloop",
         "--enable-consciousness",
         "--enable-riemannian-gauge",
+        "--enable-apex-synthesis",
+        "--enable-completedp",
+        "ENABLE_COMPLETEDP",
         "--enable-wave6b-rl",
         "--enable-wave6c-post",
         "--enable-autosize",
@@ -1301,13 +1433,21 @@ def validate_notebook_file(
         "--target-vram-util",
         "--run-brutal-benchmark",
         "--master-v8-dir",
+        "--master-dataset-version",
+        "--dual-era-mode",
+        "--max-pre2000-assets",
+        "DATASET_VERSION",
+        "DUAL_ERA_MODE",
+        "v10_continuo",
+        "master_multimodal_v10_sota_v1",
+        "dataset_v10_moderno_2000_2023",
+        "dataset_v10_continuo_1926_2023",
+        "MARS_TITAN_MAX_PRE2000_ASSETS",
+        "4213",
+        "2048",
         "MASTER_V8_DIR",
         "AUTO_BUILD_MASTER_V8",
         "build_master_multimodal_dataset_v8.py",
-        "F5_apex_ultimate_sota",
-        "F5_apex_interloop",
-        "F5_apex_conscious",
-        "F5_apex_gauge",
         "epoch_telemetry.jsonl.gz",
         "brutal_benchmark_",
         "--node",
@@ -1315,7 +1455,19 @@ def validate_notebook_file(
         "19723",
         "PYTORCH_CUDA_ALLOC_CONF",
         DEFAULT_PYTORCH_CUDA_ALLOC_CONF,
-    )
+    ]
+    if require_all_29_matrix_tokens:
+        required_tokens.extend(
+            [
+                "F2_holonic_apex",
+                "F5_apex_ultimate_sota",
+                "F5_apex_interloop",
+                "F5_apex_conscious",
+                "F5_apex_gauge",
+                "F5_apex_synthesis",
+                "3MEM_M8_apex_synthesis",
+            ]
+        )
     missing = [tok for tok in required_tokens if tok not in full_src]
     if missing:
         raise ValueError(f"{nb_path.name}: missing required tokens: {missing}")
@@ -1944,6 +2096,8 @@ class RelayConfig:
     enable_interloop: bool = True
     enable_consciousness: bool = True
     enable_riemannian_gauge: bool = True
+    enable_apex_synthesis: bool = True
+    enable_completedp: bool = True
     enable_wave6b_rl: bool = True
     enable_wave6c_post: bool = True
     enable_autosize: bool = False
@@ -1957,14 +2111,35 @@ class RelayConfig:
     master_v8_dir: Path | None = None
     auto_build_master_v8: bool = False
     master_dataset_version: str = "v8"
+    dual_era_mode: str = "single"
+    master_v10_modern_dir: Path | None = None
+    master_v10_continuo_dir: Path | None = None
+    max_pre2000_assets: int = DEFAULT_MAX_PRE2000_ASSETS
+    max_pre2000_sessions: int = DEFAULT_MAX_PRE2000_SESSIONS
     v9_pit_cache_dir: Path | None = None
+    v10_lake_dir: Path | None = None
+    v10_century_dir: Path | None = None
     worker_cmd_override: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.master_dataset_version not in ("v8", "v9"):
+        if self.master_dataset_version not in VALID_MASTER_DATASET_VERSIONS:
             raise ValueError(
                 f"Invalid master_dataset_version {self.master_dataset_version!r}; "
-                "expected 'v8' or 'v9'"
+                f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
+            )
+        if self.dual_era_mode not in VALID_DUAL_ERA_MODES:
+            raise ValueError(
+                f"Invalid dual_era_mode {self.dual_era_mode!r}; "
+                f"expected one of {VALID_DUAL_ERA_MODES}"
+            )
+        if isinstance(self.max_pre2000_assets, bool) or int(self.max_pre2000_assets) < 64:
+            raise ValueError(
+                f"max_pre2000_assets must be an int >= 64 (recommended 4213), "
+                f"got {self.max_pre2000_assets!r}"
+            )
+        if isinstance(self.max_pre2000_sessions, bool) or int(self.max_pre2000_sessions) < 0:
+            raise ValueError(
+                f"max_pre2000_sessions must be an int >= 0, got {self.max_pre2000_sessions!r}"
             )
         if self.node not in VALID_NODES:
             raise ValueError(f"Invalid node {self.node!r}; expected one of {VALID_NODES}")
@@ -2006,6 +2181,8 @@ def build_launcher_command(
     enable_negative_aware_override: bool | None = None,
     innovations_off_override: bool | None = None,
     master_v8_dir_override: Path | None = None,
+    master_dataset_version_override: str | None = None,
+    dual_era_mode_override: str | None = None,
     strict_contract: bool = False,
 ) -> list[str]:
     if cfg.worker_cmd_override:
@@ -2116,6 +2293,8 @@ def build_launcher_command(
             "--no-enable-interloop",
             "--no-enable-consciousness",
             "--no-enable-riemannian-gauge",
+            "--no-enable-apex-synthesis",
+            "--no-enable-completedp",
             "--no-enable-wave6b-rl",
             "--no-enable-wave6c-post",
         ):
@@ -2161,6 +2340,16 @@ def build_launcher_command(
         )
         if _supports(gau_flag):
             cmd.append(gau_flag)
+        apex_flag = (
+            "--enable-apex-synthesis"
+            if cfg.enable_apex_synthesis
+            else "--no-enable-apex-synthesis"
+        )
+        if _supports(apex_flag):
+            cmd.append(apex_flag)
+        cdp_flag = "--enable-completedp" if cfg.enable_completedp else "--no-enable-completedp"
+        if _supports(cdp_flag):
+            cmd.append(cdp_flag)
         w6b_flag = "--enable-wave6b-rl" if cfg.enable_wave6b_rl else "--no-enable-wave6b-rl"
         if _supports(w6b_flag):
             cmd.append(w6b_flag)
@@ -2180,8 +2369,27 @@ def build_launcher_command(
     eff_master_v8 = (
         master_v8_dir_override if master_v8_dir_override is not None else cfg.master_v8_dir
     )
+    eff_master_ver = (
+        str(master_dataset_version_override)
+        if master_dataset_version_override is not None
+        else str(cfg.master_dataset_version)
+    )
+    eff_era_mode = (
+        str(dual_era_mode_override)
+        if dual_era_mode_override is not None
+        else str(cfg.dual_era_mode)
+    )
+    if not eff_innov_off and _supports("--master-dataset-version"):
+        cmd.extend(["--master-dataset-version", eff_master_ver])
     if eff_master_v8 is not None and not eff_innov_off and _supports("--master-v8-dir"):
         cmd.extend(["--master-v8-dir", str(eff_master_v8)])
+    if not eff_innov_off and eff_era_mode != "single" and _supports("--dual-era-mode"):
+        cmd.extend(["--dual-era-mode", eff_era_mode])
+    if not eff_innov_off and eff_master_ver == "v10_continuo":
+        if _supports("--max-pre2000-assets"):
+            cmd.extend(["--max-pre2000-assets", str(int(cfg.max_pre2000_assets))])
+        if _supports("--max-pre2000-sessions"):
+            cmd.extend(["--max-pre2000-sessions", str(int(cfg.max_pre2000_sessions))])
     if cfg.gpu_preload_sessions and _supports("--gpu-preload-sessions"):
         cmd.append("--gpu-preload-sessions")
     if cfg.allow_over_budget:
@@ -2195,6 +2403,7 @@ _ALL_TFM_CHAMPION_IDS: tuple[str, ...] = (
     "F1_super_champ",
     "F2_super_champ",
     "F2_holonic_multiscale",
+    "F2_holonic_apex",
     "F3_super_champ",
     "F4_super_champ",
     "F4_arsenal32",
@@ -2218,9 +2427,15 @@ _ALL_TFM_CHAMPION_IDS: tuple[str, ...] = (
     "F3_gauge",
     "F4_gauge",
     "F5_apex_gauge",
+    "F1_apex_synthesis",
+    "F2_apex_synthesis",
+    "F3_apex_synthesis",
+    "F4_apex_synthesis",
+    "F5_apex_synthesis",
     "3MEM_M5_baseline",
     "3MEM_M7_crown",
     "3MEM_M8_super_crown",
+    "3MEM_M8_apex_synthesis",
 )
 
 
@@ -2260,6 +2475,10 @@ def write_suite_ablation_manifest(
             "F2_holonic_multiscale": {
                 "mm_arm": "MM0_base_set_fusion",
                 "wave6a": ["W6_tail_mono_loss"],
+            },
+            "F2_holonic_apex": {
+                "mm_arm": "MM0_base_set_fusion",
+                "wave6a": ["W6_f2_phase_demod", "W6_tail_mono_loss"],
             },
             "F3_super_champ": {
                 "mm_arm": "MM2_crossmodal_interact",
@@ -2353,9 +2572,30 @@ def write_suite_ablation_manifest(
                 "mm_arm": "MM3_full_cm_align_drop",
                 "wave6a": ["W6_tail_mono_loss"],
             },
+            "F1_apex_synthesis": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_student_t_surprise", "W6_tail_mono_loss"],
+            },
+            "F2_apex_synthesis": {
+                "mm_arm": "MM0_base_set_fusion",
+                "wave6a": ["W6_f2_phase_demod", "W6_tail_mono_loss"],
+            },
+            "F3_apex_synthesis": {
+                "mm_arm": "MM2_crossmodal_interact",
+                "wave6a": ["W6_f3_ortho_simplex", "W6_tail_mono_loss"],
+            },
+            "F4_apex_synthesis": {
+                "mm_arm": "MM1_staleness_evidential",
+                "wave6a": ["W6_f4_precision_consensus", "W6_tail_mono_loss"],
+            },
+            "F5_apex_synthesis": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
             "3MEM_M5_baseline": {"mm_arm": "MM2_crossmodal_interact", "wave6a": []},
             "3MEM_M7_crown": {"mm_arm": "MM2_crossmodal_interact", "wave6a": []},
             "3MEM_M8_super_crown": {"mm_arm": "MM3_full_cm_align_drop", "wave6a": []},
+            "3MEM_M8_apex_synthesis": {"mm_arm": "MM3_full_cm_align_drop", "wave6a": []},
         }
         cn_fams = {
             cid: {
@@ -2382,9 +2622,11 @@ def build_suite_phases(
     local_run_dir: Path,
     effective_market: str | None = None,
     master_v8_dir_override: Path | None = None,
+    master_v10_modern_dir_override: Path | None = None,
+    master_v10_continuo_dir_override: Path | None = None,
     strict_contract: bool = False,
 ) -> list[tuple[str, dict[str, str], list[str]]]:
-    """Resolve `--suite` into ordered isolated execution phases `(name, env_extra, cmd)`."""
+    """Resolve `--suite` & `--dual-era-mode` into ordered isolated `(name, env_extra, cmd)`."""
     if cfg.suite not in VALID_SUITES:
         raise ValueError(f"Invalid suite {cfg.suite!r}; expected one of {VALID_SUITES}")
     eff_mkt = (
@@ -2409,6 +2651,11 @@ def build_suite_phases(
 
     manifest_dir = local_run_dir / "suite_manifests"
     w6c_env_on = "1" if cfg.enable_wave6c_post else "0"
+    eff_3mem_full = (
+        cfg.include_3mem
+        if (cfg.node.startswith("node_f") and not cfg.include_3mem)
+        else True
+    )
 
     if cfg.suite == "baselines_only" or cfg.innovations_off:
         base_manifest = write_suite_ablation_manifest(
@@ -2430,7 +2677,7 @@ def build_suite_phases(
                     effective_market=eff_mkt,
                     suite_override="baselines_only",
                     include_3mem_override=(
-                        True if cfg.suite == "full_tfm_ablation" else cfg.include_3mem
+                        eff_3mem_full if cfg.suite == "full_tfm_ablation" else cfg.include_3mem
                     ),
                     manifest_override=base_manifest,
                     enable_negative_aware_override=False,
@@ -2440,74 +2687,126 @@ def build_suite_phases(
             )
         ]
 
-    if cfg.suite == "champions":
-        return [
-            (
-                "champions_on",
-                {
-                    "MARS_TITAN_SUITE": "champions",
-                    "MARS_TITAN_NODE_ID": cfg.node,
-                    "MARS_TITAN_INNOVATIONS_MODE": "on",
-                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
-                },
-                build_launcher_command(
-                    cfg,
-                    local_materialization_dir=local_materialization_dir,
-                    local_run_dir=local_run_dir,
-                    effective_market=eff_mkt,
-                    suite_override="champions",
-                    innovations_off_override=False,
-                    master_v8_dir_override=master_v8_dir_override,
-                    strict_contract=strict_contract,
-                ),
-            )
+    eff_v10_mod_dir = (
+        master_v10_modern_dir_override
+        if master_v10_modern_dir_override is not None
+        else (
+            cfg.master_v10_modern_dir
+            if cfg.master_v10_modern_dir is not None
+            else master_v8_dir_override
+        )
+    )
+    eff_v10_cont_dir = (
+        master_v10_continuo_dir_override
+        if master_v10_continuo_dir_override is not None
+        else (
+            cfg.master_v10_continuo_dir
+            if cfg.master_v10_continuo_dir is not None
+            else master_v8_dir_override
+        )
+    )
+
+    # Resolve era runs: single (default backward-compatible) vs moderno / continuo / both!
+    if cfg.dual_era_mode == "both":
+        era_runs: list[tuple[str, str, Path | None, str]] = [
+            ("era_moderno_2000_2023", "v10", eff_v10_mod_dir, "moderno_2000_2023"),
+            ("era_continuo_1926_2023", "v10_continuo", eff_v10_cont_dir, "continuo_1926_2023"),
         ]
+    elif cfg.dual_era_mode == "moderno_2000_2023":
+        era_runs = [("", "v10", eff_v10_mod_dir, "moderno_2000_2023")]
+    elif cfg.dual_era_mode == "continuo_1926_2023":
+        era_runs = [("", "v10_continuo", eff_v10_cont_dir, "continuo_1926_2023")]
+    else:
+        era_runs = [("", cfg.master_dataset_version, master_v8_dir_override, "single")]
+
+    def _era_env(
+        base_env: dict[str, str], dver: str, era_tag: str, mdir: Path | None
+    ) -> dict[str, str]:
+        e = dict(base_env)
+        e["MARS_TITAN_MASTER_DATASET_VERSION"] = dver
+        if era_tag != "single":
+            e["MARS_TITAN_DUAL_ERA_MODE"] = era_tag
+        if mdir is not None:
+            e["MARS_TITAN_MASTER_V8_DIR"] = str(mdir)
+        if dver == "v10_continuo":
+            e["MARS_TITAN_MAX_PRE2000_ASSETS"] = str(int(cfg.max_pre2000_assets))
+            if int(cfg.max_pre2000_sessions) > 0:
+                e["MARS_TITAN_MAX_PRE2000_SESSIONS"] = str(int(cfg.max_pre2000_sessions))
+        return e
+
+    if cfg.suite == "champions":
+        out_phases: list[tuple[str, dict[str, str], list[str]]] = []
+        for prefix, dver, mdir, era_tag in era_runs:
+            p_name = f"{prefix}__champions_on" if prefix else "champions_on"
+            p_dir = (local_run_dir / prefix) if prefix else local_run_dir
+            out_phases.append(
+                (
+                    p_name,
+                    _era_env(
+                        {
+                            "MARS_TITAN_SUITE": "champions",
+                            "MARS_TITAN_NODE_ID": cfg.node,
+                            "MARS_TITAN_INNOVATIONS_MODE": "on",
+                            "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                        },
+                        dver,
+                        era_tag,
+                        mdir,
+                    ),
+                    build_launcher_command(
+                        cfg,
+                        local_materialization_dir=local_materialization_dir,
+                        local_run_dir=p_dir,
+                        effective_market=eff_mkt,
+                        suite_override="champions",
+                        innovations_off_override=False,
+                        master_v8_dir_override=mdir,
+                        master_dataset_version_override=dver,
+                        dual_era_mode_override=era_tag,
+                        strict_contract=strict_contract,
+                    ),
+                )
+            )
+        return out_phases
 
     if cfg.suite == "rl_only":
-        return [
-            (
-                "rl_wave6b",
-                {
-                    "MARS_TITAN_SUITE": "rl_only",
-                    "MARS_TITAN_NODE_ID": cfg.node,
-                    "MARS_TITAN_INNOVATIONS_MODE": "on",
-                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
-                },
-                build_launcher_command(
-                    cfg,
-                    local_materialization_dir=local_materialization_dir,
-                    local_run_dir=local_run_dir,
-                    effective_market=eff_mkt,
-                    suite_override="rl_only",
-                    stage_override="wave6b_rl",
-                    innovations_off_override=False,
-                    master_v8_dir_override=master_v8_dir_override,
-                    strict_contract=strict_contract,
-                ),
-            ),
-            (
-                "rl_certify",
-                {
-                    "MARS_TITAN_SUITE": "rl_only",
-                    "MARS_TITAN_NODE_ID": cfg.node,
-                    "MARS_TITAN_INNOVATIONS_MODE": "on",
-                    "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
-                },
-                build_launcher_command(
-                    cfg,
-                    local_materialization_dir=local_materialization_dir,
-                    local_run_dir=local_run_dir,
-                    effective_market=eff_mkt,
-                    suite_override="rl_only",
-                    stage_override="certify",
-                    innovations_off_override=False,
-                    master_v8_dir_override=master_v8_dir_override,
-                    strict_contract=strict_contract,
-                ),
-            ),
-        ]
+        rl_phases: list[tuple[str, dict[str, str], list[str]]] = []
+        for prefix, dver, mdir, era_tag in era_runs:
+            p_dir = (local_run_dir / prefix) if prefix else local_run_dir
+            for st_key, st_arg in (("rl_wave6b", "wave6b_rl"), ("rl_certify", "certify")):
+                p_name = f"{prefix}__{st_key}" if prefix else st_key
+                rl_phases.append(
+                    (
+                        p_name,
+                        _era_env(
+                            {
+                                "MARS_TITAN_SUITE": "rl_only",
+                                "MARS_TITAN_NODE_ID": cfg.node,
+                                "MARS_TITAN_INNOVATIONS_MODE": "on",
+                                "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                            },
+                            dver,
+                            era_tag,
+                            mdir,
+                        ),
+                        build_launcher_command(
+                            cfg,
+                            local_materialization_dir=local_materialization_dir,
+                            local_run_dir=p_dir,
+                            effective_market=eff_mkt,
+                            suite_override="rl_only",
+                            stage_override=st_arg,
+                            innovations_off_override=False,
+                            master_v8_dir_override=mdir,
+                            master_dataset_version_override=dver,
+                            dual_era_mode_override=era_tag,
+                            strict_contract=strict_contract,
+                        ),
+                    )
+                )
+        return rl_phases
 
-    # full_tfm_ablation: ALL 29 families/variants (ON) + paired baselines (OFF)
+    # full_tfm_ablation: ALL 29 families/variants (ON, single or dual-era) + paired baselines (OFF)
     champ_manifest = (
         cfg.manifest_path
         if cfg.manifest_path.is_file()
@@ -2518,28 +2817,45 @@ def build_suite_phases(
     base_manifest = write_suite_ablation_manifest(
         manifest_dir / "baselines_off_manifest.json", innovations_on=False
     )
-    return [
-        (
-            "champions_on",
-            {
-                "MARS_TITAN_SUITE": "full_tfm_ablation",
-                "MARS_TITAN_NODE_ID": cfg.node,
-                "MARS_TITAN_INNOVATIONS_MODE": "on",
-                "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
-            },
-            build_launcher_command(
-                cfg,
-                local_materialization_dir=local_materialization_dir,
-                local_run_dir=local_run_dir / "champions_on",
-                effective_market=eff_mkt,
-                suite_override="full_tfm_ablation",
-                include_3mem_override=True,
-                manifest_override=champ_manifest,
-                innovations_off_override=False,
-                master_v8_dir_override=master_v8_dir_override,
-                strict_contract=strict_contract,
-            ),
-        ),
+    ab_phases: list[tuple[str, dict[str, str], list[str]]] = []
+    for prefix, dver, mdir, era_tag in era_runs:
+        p_name = f"{prefix}__champions_on" if prefix else "champions_on"
+        p_dir = (
+            (local_run_dir / prefix / "champions_on")
+            if prefix
+            else (local_run_dir / "champions_on")
+        )
+        ab_phases.append(
+            (
+                p_name,
+                _era_env(
+                    {
+                        "MARS_TITAN_SUITE": "full_tfm_ablation",
+                        "MARS_TITAN_NODE_ID": cfg.node,
+                        "MARS_TITAN_INNOVATIONS_MODE": "on",
+                        "MARS_TITAN_ENABLE_WAVE6C_POST": w6c_env_on,
+                    },
+                    dver,
+                    era_tag,
+                    mdir,
+                ),
+                build_launcher_command(
+                    cfg,
+                    local_materialization_dir=local_materialization_dir,
+                    local_run_dir=p_dir,
+                    effective_market=eff_mkt,
+                    suite_override="full_tfm_ablation",
+                    include_3mem_override=eff_3mem_full,
+                    manifest_override=champ_manifest,
+                    innovations_off_override=False,
+                    master_v8_dir_override=mdir,
+                    master_dataset_version_override=dver,
+                    dual_era_mode_override=era_tag,
+                    strict_contract=strict_contract,
+                ),
+            )
+        )
+    ab_phases.append(
         (
             "baselines_off",
             {
@@ -2554,14 +2870,15 @@ def build_suite_phases(
                 local_run_dir=local_run_dir / "baselines_off",
                 effective_market=eff_mkt,
                 suite_override="baselines_only",
-                include_3mem_override=True,
+                include_3mem_override=eff_3mem_full,
                 manifest_override=base_manifest,
                 enable_negative_aware_override=False,
                 innovations_off_override=True,
                 strict_contract=strict_contract,
             ),
-        ),
-    ]
+        )
+    )
+    return ab_phases
 
 
 def build_headless_detach_plan(
@@ -2683,7 +3000,22 @@ def verify_external_multimodal_dir(
 MASTER_DATASET_SCHEMA_BY_VERSION: dict[str, str] = {
     "v8": "master_multimodal_v8_sota_v1",
     "v9": "master_multimodal_v9_sota_v1",
+    "v10": "master_multimodal_v10_sota_v1",
+    "v10_continuo": "master_multimodal_v10_sota_v1",
 }
+
+
+def _find_master_manifest_for_market(root_dir: Path, mkt_u: str) -> Path | None:
+    """Locate `master_v8_manifest_{MKT}.json` in v8/v9 & v10 `matriz_entrenamiento` layouts."""
+    for cand in (
+        root_dir / mkt_u / f"master_v8_manifest_{mkt_u}.json",
+        root_dir / mkt_u / "matriz_entrenamiento" / f"master_v8_manifest_{mkt_u}.json",
+        root_dir / "matriz_entrenamiento" / f"master_v8_manifest_{mkt_u}.json",
+        root_dir / f"master_v8_manifest_{mkt_u}.json",
+    ):
+        if cand.is_file():
+            return cand
+    return None
 
 
 def verify_master_v8_dir(
@@ -2691,10 +3023,34 @@ def verify_master_v8_dir(
     *,
     markets: Sequence[str],
     expected_schema_version: str | None = None,
+    expected_dataset_version: str | None = None,
+    require_continuous_extension: bool | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed verifier for `<2024` seal, FM-8 isolation & gates inside `--master-v8-dir`."""
+    """Fail-closed verifier for `<2024` seal, FM-8, schema & era inside `--master-v8-dir`.
+
+    Supports v8 (`master_multimodal_v8_sota_v1`), v9 (`master_multimodal_v9_sota_v1`), and
+    Master v10.1 (`master_multimodal_v10_sota_v1` in BOTH `dataset_v10_moderno_2000_2023`
+    and `dataset_v10_continuo_1926_2023`, including `{MKT}/matriz_entrenamiento/` layouts).
+    """
     if not markets:
         raise ValueError("verify_master_v8_dir requires at least one market")
+    eff_expected_schema = expected_schema_version
+    eff_req_cont = require_continuous_extension
+    if expected_dataset_version is not None:
+        dv = str(expected_dataset_version).strip().lower()
+        if dv not in MASTER_DATASET_SCHEMA_BY_VERSION:
+            raise ValueError(
+                f"Invalid expected_dataset_version {expected_dataset_version!r}; "
+                f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
+            )
+        if eff_expected_schema is None:
+            eff_expected_schema = MASTER_DATASET_SCHEMA_BY_VERSION[dv]
+        if eff_req_cont is None:
+            if dv == "v10_continuo":
+                eff_req_cont = True
+            elif dv == "v10":
+                eff_req_cont = False
+
     checked: dict[str, Any] = {}
     req_keys = (
         "charts_v8",
@@ -2710,24 +3066,14 @@ def verify_master_v8_dir(
         if mkt_u not in ("US", "CN"):
             raise ValueError(f"FM-8 invalid market {mkt!r}; expected US or CN")
         other = "CN" if mkt_u == "US" else "US"
-        found: Path | None = None
-        for cand in (
-            master_v8_dir / mkt_u / f"master_v8_manifest_{mkt_u}.json",
-            master_v8_dir / f"master_v8_manifest_{mkt_u}.json",
-        ):
-            if cand.is_file():
-                found = cand
-                break
+        found = _find_master_manifest_for_market(master_v8_dir, mkt_u)
         if found is None:
-            for foreign_cand in (
-                master_v8_dir / f"master_v8_manifest_{other}.json",
-                master_v8_dir / other / f"master_v8_manifest_{other}.json",
-            ):
-                if foreign_cand.is_file():
-                    raise ValueError(
-                        f"FM-8 master v8 mismatch in {master_v8_dir}: "
-                        f"found {other} manifest ({foreign_cand.name}) while requesting {mkt_u}"
-                    )
+            foreign = _find_master_manifest_for_market(master_v8_dir, other)
+            if foreign is not None:
+                raise ValueError(
+                    f"FM-8 master v8 mismatch in {master_v8_dir}: "
+                    f"found {other} manifest ({foreign.name}) while requesting {mkt_u}"
+                )
             raise FileNotFoundError(
                 f"Master v8 manifest missing for {mkt_u} under {master_v8_dir}"
             )
@@ -2753,14 +3099,30 @@ def verify_master_v8_dir(
         if data.get("gates_passed") is not True:
             raise RuntimeError(f"Master v8 bundle failed prefit gates: {found}")
         actual_sv = str(data.get("schema_version") or "master_multimodal_v8_sota_v1").strip()
-        if expected_schema_version is not None and actual_sv != expected_schema_version:
+        if eff_expected_schema is not None and actual_sv != eff_expected_schema:
             raise ValueError(
                 f"Master dataset schema_version mismatch in {found}: "
-                f"got {actual_sv!r}, expected {expected_schema_version!r}"
+                f"got {actual_sv!r}, expected {eff_expected_schema!r}"
+            )
+
+        cont_rel = str(data.get("continuous_century_extension") or "").strip()
+        era_mode = str(data.get("dataset_era_mode") or "").strip()
+        has_cont_ext = bool(cont_rel)
+        base = found.parent
+        if eff_req_cont is True and not has_cont_ext:
+            raise ValueError(
+                f"Master v10_continuo era mismatch in {found}: missing "
+                f"continuous_century_extension (got dataset_era_mode={era_mode!r}); "
+                f"refusing to substitute Dataset 1 Modern for Dataset 2 Continuous 1926-2023!"
+            )
+        if eff_req_cont is False and has_cont_ext:
+            raise ValueError(
+                f"Master v10 modern era mismatch in {found}: unexpected "
+                f"continuous_century_extension={cont_rel!r} (dataset_era_mode={era_mode!r}); "
+                f"refusing to mix Dataset 2 Continuous into Dataset 1 Modern 2000-2023!"
             )
 
         files_map = data.get("files")
-        base = found.parent
         idx_rel = files_map.get("universe_index") if isinstance(files_map, Mapping) else None
         idx_path = (base / str(idx_rel)) if idx_rel else (base / f"universe_index_{mkt_u}.npz")
         if idx_path.is_file():
@@ -2791,6 +3153,11 @@ def verify_master_v8_dir(
                 bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
             ]
             if all(present_flags):
+                if has_cont_ext and not (base / cont_rel).is_file():
+                    raise FileNotFoundError(
+                        f"Master v10_continuo missing continuous_century_extension file: "
+                        f"{base / cont_rel}"
+                    )
                 src_p = str(REPO_ROOT / "src")
                 if src_p not in sys.path:
                     sys.path.insert(0, src_p)
@@ -2811,19 +3178,82 @@ def verify_master_v8_dir(
         d9_ass_dim = int(data.get("daily_v9_asset_n_features", 0) or 0)
         base_v8_dim = int(data.get("total_v8_features", 80))
         tot_master_dim = int(
-            data.get("total_master_v9_features", base_v8_dim + d9_reg_dim + d9_ass_dim)
+            data.get(
+                "total_master_v10_features",
+                data.get("total_master_v9_features", base_v8_dim + d9_reg_dim + d9_ass_dim),
+            )
         )
         checked[mkt_u] = {
             "manifest": str(found),
-            "schema_version": str(data.get("schema_version", "")),
+            "schema_version": actual_sv,
             "dataset_sha256": str(data.get("dataset_sha256", "")),
             "max_epoch_day": int(raw_max_day),
             "total_v8_features": base_v8_dim,
             "daily_v9_regime_n_features": d9_reg_dim,
             "daily_v9_asset_n_features": d9_ass_dim,
             "total_master_features": tot_master_dim,
+            "has_continuous_century_extension": has_cont_ext,
+            "continuous_century_extension": cont_rel or None,
+            "dataset_era_mode": era_mode or None,
         }
     return checked
+
+
+def build_master_v10_command_for_node(
+    *,
+    python_bin: str,
+    node: str,
+    markets: Sequence[str],
+    v10_dir: Path,
+    century_dir: Path,
+    lake_dir: Path,
+    out_modern_dir: Path,
+    out_continuous_dir: Path,
+    package_dual_complete: bool = True,
+    master_v9_dir: Path | None = None,
+    prepared_root: Path | None = None,
+) -> list[str]:
+    """Build FM-8-isolated per-node CLI for Master v10.1 (moderno + continuo)."""
+    norm_mkts = [str(m).strip().upper() for m in markets]
+    if node == "node_a_us" and norm_mkts != ["US"]:
+        raise ValueError(f"FM-8 node_a_us Master v10 auto-build is US-only, got {norm_mkts}")
+    if node == "node_b_cn" and norm_mkts != ["CN"]:
+        raise ValueError(f"FM-8 node_b_cn Master v10 auto-build is CN-only, got {norm_mkts}")
+    if package_dual_complete:
+        builder = REPO_ROOT / "scripts" / "build_two_complete_datasets_v10.py"
+        return [
+            python_bin,
+            str(builder),
+            "--v10-dir",
+            str(v10_dir),
+            "--century-dir",
+            str(century_dir),
+            "--lake-dir",
+            str(lake_dir),
+            "--out-modern-dir",
+            str(out_modern_dir),
+            "--out-continuous-dir",
+            str(out_continuous_dir),
+            "--markets",
+            ",".join(norm_mkts),
+        ]
+    builder = REPO_ROOT / "scripts" / "build_master_multimodal_dataset_v10.py"
+    return [
+        python_bin,
+        str(builder),
+        "--master-v9-dir",
+        str(master_v9_dir if master_v9_dir is not None else v10_dir.parent / "master_v9"),
+        "--lake-v10-dir",
+        str(lake_dir),
+        "--prepared-root",
+        str(prepared_root if prepared_root is not None else v10_dir.parent / "materialization"),
+        "--out-v10-dir",
+        str(v10_dir),
+        "--out-century-dir",
+        str(century_dir),
+        "--markets",
+        ",".join(norm_mkts),
+    ]
 
 
 def build_master_v9_command_for_node(
@@ -3039,11 +3469,17 @@ def run_relay_session(
         enable_interloop=cfg.enable_interloop,
         enable_consciousness=cfg.enable_consciousness,
         enable_riemannian_gauge=cfg.enable_riemannian_gauge,
+        enable_apex_synthesis=cfg.enable_apex_synthesis,
+        enable_completedp=cfg.enable_completedp,
         innovations_off=cfg.innovations_off,
         relay_hours=cfg.relay_hours,
         ccu_budget=float(cfg.ccu_budget),
         gpu_preload_sessions=cfg.gpu_preload_sessions,
         target_vram_util=cfg.target_vram_util,
+        dataset_version=cfg.master_dataset_version,
+        dual_era_mode=cfg.dual_era_mode,
+        max_pre2000_sessions=cfg.max_pre2000_sessions,
+        max_pre2000_assets=cfg.max_pre2000_assets,
     )
 
     sub_env = build_strict_fp32_env(
@@ -3058,14 +3494,75 @@ def run_relay_session(
         verify_external_multimodal_dir(cfg.external_multimodal_dir, markets=markets)
         sub_env["MARS_TITAN_EXTERNAL_MULTIMODAL_DIR"] = str(cfg.external_multimodal_dir)
 
-    # Pre-flight fail-closed check if explicit --master-v8-dir was given without auto-build
+    # Pre-flight fail-closed checks for Master v8 / v9 / v10 / v10_continuo & Dual-Era roots
     eff_master_v8_dir: Path | None = None
+    eff_master_v10_modern_dir: Path | None = cfg.master_v10_modern_dir
+    eff_master_v10_continuo_dir: Path | None = cfg.master_v10_continuo_dir
     master_v8_verified: dict[str, Any] = {}
+    master_v10_modern_verified: dict[str, Any] = {}
+    master_v10_continuo_verified: dict[str, Any] = {}
     master_v8_auto_build_report: dict[str, Any] = {"enabled": False}
-    if not cfg.innovations_off and cfg.master_v8_dir is not None and not cfg.auto_build_master_v8:
-        master_v8_verified = verify_master_v8_dir(cfg.master_v8_dir, markets=markets)
-        eff_master_v8_dir = cfg.master_v8_dir
-        sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
+    if not cfg.innovations_off and not cfg.auto_build_master_v8:
+        if cfg.dual_era_mode == "both":
+            if eff_master_v10_modern_dir is not None:
+                master_v10_modern_verified = verify_master_v8_dir(
+                    eff_master_v10_modern_dir,
+                    markets=markets,
+                    expected_dataset_version="v10",
+                )
+            if eff_master_v10_continuo_dir is not None:
+                master_v10_continuo_verified = verify_master_v8_dir(
+                    eff_master_v10_continuo_dir,
+                    markets=markets,
+                    expected_dataset_version="v10_continuo",
+                )
+            if cfg.master_v8_dir is not None and not master_v10_modern_verified:
+                master_v8_verified = verify_master_v8_dir(
+                    cfg.master_v8_dir,
+                    markets=markets,
+                    expected_dataset_version=cfg.master_dataset_version,
+                )
+                eff_master_v8_dir = cfg.master_v8_dir
+        elif cfg.dual_era_mode == "moderno_2000_2023":
+            target_mod = eff_master_v10_modern_dir or cfg.master_v8_dir
+            if target_mod is not None:
+                master_v10_modern_verified = verify_master_v8_dir(
+                    target_mod,
+                    markets=markets,
+                    expected_dataset_version="v10",
+                )
+                master_v8_verified = master_v10_modern_verified
+                eff_master_v8_dir = target_mod
+                eff_master_v10_modern_dir = target_mod
+                sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(target_mod)
+        elif cfg.dual_era_mode == "continuo_1926_2023":
+            target_cont = eff_master_v10_continuo_dir or cfg.master_v8_dir
+            if target_cont is not None:
+                master_v10_continuo_verified = verify_master_v8_dir(
+                    target_cont,
+                    markets=markets,
+                    expected_dataset_version="v10_continuo",
+                )
+                master_v8_verified = master_v10_continuo_verified
+                eff_master_v8_dir = target_cont
+                eff_master_v10_continuo_dir = target_cont
+                sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(target_cont)
+                sub_env["MARS_TITAN_MAX_PRE2000_ASSETS"] = str(int(cfg.max_pre2000_assets))
+        elif cfg.master_v8_dir is not None:
+            exp_dv = (
+                cfg.master_dataset_version
+                if cfg.master_dataset_version in ("v9", "v10", "v10_continuo")
+                else None
+            )
+            master_v8_verified = verify_master_v8_dir(
+                cfg.master_v8_dir,
+                markets=markets,
+                expected_dataset_version=exp_dv,
+            )
+            eff_master_v8_dir = cfg.master_v8_dir
+            sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
+            if cfg.master_dataset_version == "v10_continuo":
+                sub_env["MARS_TITAN_MAX_PRE2000_ASSETS"] = str(int(cfg.max_pre2000_assets))
     verify_strict_fp32_env(sub_env, target=sm_target)
 
     # 3. Restore prior outputs FIRST (so current relay fingerprint is NEVER overwritten!),
@@ -3109,25 +3606,21 @@ def run_relay_session(
         min_free_gib=cfg.min_free_ssd_gib,
     )
 
-    # 4b. Optional Wave-8A/9D Master v8/v9 per-node auto-build AFTER SSD staging (zero collision!)
+    # 4b. Optional Wave-8A/9D/10 Master v8/v9/v10/v10_continuo per-node auto-build AFTER SSD staging
     if not cfg.innovations_off and cfg.auto_build_master_v8:
         expected_schema = MASTER_DATASET_SCHEMA_BY_VERSION[cfg.master_dataset_version]
-        default_master_dir = (
-            layout.drive_master_v9_dir
-            if cfg.master_dataset_version == "v9"
-            else layout.drive_master_v8_dir
-        )
+        if cfg.master_dataset_version == "v10_continuo":
+            default_master_dir = layout.drive_master_v10_continuo_dir
+        elif cfg.master_dataset_version == "v10":
+            default_master_dir = layout.drive_master_v10_modern_dir
+        elif cfg.master_dataset_version == "v9":
+            default_master_dir = layout.drive_master_v9_dir
+        else:
+            default_master_dir = layout.drive_master_v8_dir
         target_v8_dir = cfg.master_v8_dir if cfg.master_v8_dir is not None else default_master_dir
         missing_v8: list[str] = []
         for m in markets:
-            found_man: Path | None = None
-            for cand in (
-                target_v8_dir / m / f"master_v8_manifest_{m}.json",
-                target_v8_dir / f"master_v8_manifest_{m}.json",
-            ):
-                if cand.is_file():
-                    found_man = cand
-                    break
+            found_man = _find_master_manifest_for_market(target_v8_dir, m)
             if found_man is None:
                 missing_v8.append(m)
                 continue
@@ -3144,8 +3637,47 @@ def run_relay_session(
                     f"master_dataset_version={cfg.master_dataset_version!r} "
                     f"(refusing to reuse or clobber incompatible dataset directory!)"
                 )
+            has_cont = bool(str(existing_data.get("continuous_century_extension") or "").strip())
+            if cfg.master_dataset_version == "v10_continuo" and not has_cont:
+                raise ValueError(
+                    f"Master v10_continuo era mismatch in {found_man}: missing "
+                    f"continuous_century_extension (refusing to reuse modern-only directory!)"
+                )
+            if cfg.master_dataset_version == "v10" and has_cont:
+                raise ValueError(
+                    f"Master v10 modern era mismatch in {found_man}: found "
+                    f"continuous_century_extension (refusing to reuse continuous directory!)"
+                )
         if missing_v8:
-            if cfg.master_dataset_version == "v9":
+            if cfg.master_dataset_version in ("v10", "v10_continuo"):
+                v8_cmd = build_master_v10_command_for_node(
+                    python_bin=cfg.python_bin,
+                    node=cfg.node,
+                    markets=missing_v8,
+                    v10_dir=layout.drive_node_root / "master_v10_core",
+                    century_dir=(
+                        cfg.v10_century_dir
+                        if cfg.v10_century_dir is not None
+                        else (layout.drive_node_root / "century_pre2000")
+                    ),
+                    lake_dir=(
+                        cfg.v10_lake_dir
+                        if cfg.v10_lake_dir is not None
+                        else (layout.drive_node_root / "lake_v10")
+                    ),
+                    out_modern_dir=(
+                        cfg.master_v10_modern_dir
+                        if cfg.master_v10_modern_dir is not None
+                        else layout.drive_master_v10_modern_dir
+                    ),
+                    out_continuous_dir=(
+                        cfg.master_v10_continuo_dir
+                        if cfg.master_v10_continuo_dir is not None
+                        else layout.drive_master_v10_continuo_dir
+                    ),
+                    package_dual_complete=True,
+                )
+            elif cfg.master_dataset_version == "v9":
                 v8_cmd = build_master_v9_command_for_node(
                     python_bin=cfg.python_bin,
                     node=cfg.node,
@@ -3183,7 +3715,7 @@ def run_relay_session(
                 master_v8_verified = verify_master_v8_dir(
                     target_v8_dir,
                     markets=markets,
-                    expected_schema_version=expected_schema,
+                    expected_dataset_version=cfg.master_dataset_version,
                 )
         else:
             master_v8_auto_build_report = {
@@ -3196,10 +3728,16 @@ def run_relay_session(
             master_v8_verified = verify_master_v8_dir(
                 target_v8_dir,
                 markets=markets,
-                expected_schema_version=expected_schema,
+                expected_dataset_version=cfg.master_dataset_version,
             )
         eff_master_v8_dir = target_v8_dir
         sub_env["MARS_TITAN_MASTER_V8_DIR"] = str(eff_master_v8_dir)
+        if cfg.master_dataset_version == "v10_continuo":
+            sub_env["MARS_TITAN_MAX_PRE2000_ASSETS"] = str(int(cfg.max_pre2000_assets))
+        if cfg.master_dataset_version == "v10":
+            eff_master_v10_modern_dir = eff_master_v10_modern_dir or target_v8_dir
+        elif cfg.master_dataset_version == "v10_continuo":
+            eff_master_v10_continuo_dir = eff_master_v10_continuo_dir or target_v8_dir
 
     suite_phases = build_suite_phases(
         cfg,
@@ -3207,6 +3745,8 @@ def run_relay_session(
         local_run_dir=layout.local_run_dir,
         effective_market=eff_mkt,
         master_v8_dir_override=eff_master_v8_dir,
+        master_v10_modern_dir_override=eff_master_v10_modern_dir,
+        master_v10_continuo_dir_override=eff_master_v10_continuo_dir,
     )
 
     # 5. Start background periodic atomic sync daemon
@@ -3256,6 +3796,10 @@ def run_relay_session(
                 ):
                     phase_env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
                     phase_env.pop("MARS_TITAN_MASTER_V8_DIR", None)
+                    phase_env.pop("MARS_TITAN_MASTER_DATASET_VERSION", None)
+                    phase_env.pop("MARS_TITAN_DUAL_ERA_MODE", None)
+                    phase_env.pop("MARS_TITAN_MAX_PRE2000_ASSETS", None)
+                    phase_env.pop("MARS_TITAN_MAX_PRE2000_SESSIONS", None)
                 proc = subprocess.run(
                     p_cmd,
                     env=phase_env,
@@ -3291,6 +3835,10 @@ def run_relay_session(
                 ):
                     phase_env.pop("MARS_TITAN_EXTERNAL_MULTIMODAL_DIR", None)
                     phase_env.pop("MARS_TITAN_MASTER_V8_DIR", None)
+                    phase_env.pop("MARS_TITAN_MASTER_DATASET_VERSION", None)
+                    phase_env.pop("MARS_TITAN_DUAL_ERA_MODE", None)
+                    phase_env.pop("MARS_TITAN_MAX_PRE2000_ASSETS", None)
+                    phase_env.pop("MARS_TITAN_MAX_PRE2000_SESSIONS", None)
                 worker_log_path = layout.local_run_dir / f"relay_{relay_index:03d}_{p_name}.log"
                 with worker_log_path.open("wb") as log_fh:
                     proc = subprocess.Popen(
@@ -3377,6 +3925,10 @@ def run_relay_session(
             "enable_riemannian_gauge": bool(
                 cfg.enable_riemannian_gauge and not cfg.innovations_off
             ),
+            "enable_apex_synthesis": bool(
+                cfg.enable_apex_synthesis and not cfg.innovations_off
+            ),
+            "enable_completedp": bool(cfg.enable_completedp and not cfg.innovations_off),
             "enable_wave6b_rl": bool(cfg.enable_wave6b_rl and not cfg.innovations_off),
             "enable_wave6c_post": bool(cfg.enable_wave6c_post and not cfg.innovations_off),
             "enable_autosize": bool(cfg.enable_autosize),
@@ -3385,7 +3937,23 @@ def run_relay_session(
                 if (eff_master_v8_dir is not None and not cfg.innovations_off)
                 else None
             ),
+            "master_dataset_version": str(cfg.master_dataset_version),
+            "dual_era_mode": str(cfg.dual_era_mode),
+            "max_pre2000_assets": int(cfg.max_pre2000_assets),
+            "max_pre2000_sessions": int(cfg.max_pre2000_sessions),
+            "master_v10_modern_dir": (
+                str(eff_master_v10_modern_dir)
+                if (eff_master_v10_modern_dir is not None and not cfg.innovations_off)
+                else None
+            ),
+            "master_v10_continuo_dir": (
+                str(eff_master_v10_continuo_dir)
+                if (eff_master_v10_continuo_dir is not None and not cfg.innovations_off)
+                else None
+            ),
             "master_v8_verified": master_v8_verified,
+            "master_v10_modern_verified": master_v10_modern_verified,
+            "master_v10_continuo_verified": master_v10_continuo_verified,
             "auto_build_master_v8": bool(cfg.auto_build_master_v8 and not cfg.innovations_off),
             "master_v8_auto_build": master_v8_auto_build_report,
             "gross_floor": float(cfg.gross_floor),
@@ -3510,7 +4078,14 @@ def _collect_node_leaderboard_rows(
         if not fpath.is_file():
             continue
         name = fpath.name
-        phase = "baselines_off" if "baselines_off" in Path(rel).parts else "champions_on"
+        rel_parts = Path(rel).parts
+        base_phase = "baselines_off" if "baselines_off" in rel_parts else "champions_on"
+        if "era_continuo_1926_2023" in rel_parts:
+            phase = f"era_continuo_1926_2023/{base_phase}"
+        elif "era_moderno_2000_2023" in rel_parts:
+            phase = f"era_moderno_2000_2023/{base_phase}"
+        else:
+            phase = base_phase
 
         if name == f"locked_full_dataset_manifest_{expected_market}.json":
             data = load_json_or_gz(fpath)
@@ -4177,6 +4752,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Enable Wave-8D Riemannian Gauge variants (F1..F5_apex_gauge, OFF in baselines)",
     )
     p.add_argument(
+        "--enable-apex-synthesis",
+        dest="enable_apex_synthesis",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-11 SSPG-RS *_apex_synthesis variants across F1..F5 + 3MEM_M8",
+    )
+    p.add_argument(
+        "--enable-completedp",
+        dest="enable_completedp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Wave-11 Complete(d)P width/depth/duration scaling (auto-OFF in baselines)",
+    )
+    p.add_argument(
         "--enable-wave6b-rl",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -4241,25 +4830,73 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--master-v8-dir",
         type=Path,
         default=None,
-        help="Optional Master v8/v9 dataset root (auto-OFF under --innovations-off)",
+        help="Optional Master v8/v9/v10 dataset root (auto-OFF under --innovations-off)",
     )
     p.add_argument(
         "--auto-build-master-v8",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Auto-build per-node Master v8/v9 via build_master_multimodal_dataset_v{8,9}.py",
+        help="Auto-build per-node Master v8/v9/v10 dataset via canonical builder",
     )
     p.add_argument(
         "--master-dataset-version",
-        choices=("v8", "v9"),
+        choices=VALID_MASTER_DATASET_VERSIONS,
         default="v8",
-        help="Master dataset version for --auto-build-master-v8 (default: v8; v9 enables daily_v9)",
+        help=(
+            "Master dataset version: v8, v9, v10 (Modern 2000-2023), or "
+            "v10_continuo (Continuous 1926-2023 sin corte en 2000)"
+        ),
+    )
+    p.add_argument(
+        "--dual-era-mode",
+        choices=VALID_DUAL_ERA_MODES,
+        default="single",
+        help=(
+            "Dual-era campaign orchestration: single (default), moderno_2000_2023, "
+            "continuo_1926_2023, or both (runs Dataset 1 Modern AND Dataset 2 Continuous)"
+        ),
+    )
+    p.add_argument(
+        "--master-v10-modern-dir",
+        type=Path,
+        default=None,
+        help="Optional Dataset 1 Modern root (dataset_v10_moderno_2000_2023) for dual-era mode",
+    )
+    p.add_argument(
+        "--master-v10-continuo-dir",
+        type=Path,
+        default=None,
+        help="Optional Dataset 2 Continuous root (dataset_v10_continuo_1926_2023) for dual-era",
+    )
+    p.add_argument(
+        "--max-pre2000-assets",
+        type=int,
+        default=DEFAULT_MAX_PRE2000_ASSETS,
+        help="Deterministic VRAM-safe asset cap for pre-2000 century sessions (default: 4213)",
+    )
+    p.add_argument(
+        "--max-pre2000-sessions",
+        type=int,
+        default=DEFAULT_MAX_PRE2000_SESSIONS,
+        help="Pre-2000/pre-2006 session cap for v10_continuo (0 = uncapped full 1926-1999 US)",
     )
     p.add_argument(
         "--v9-pit-cache-dir",
         type=Path,
         default=None,
         help="Optional Wave-9 equitable PIT + Daily cache root for Master v9 auto-build",
+    )
+    p.add_argument(
+        "--v10-lake-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-10 multi-timeframe/news/policy lake root for Master v10 auto-build",
+    )
+    p.add_argument(
+        "--v10-century-dir",
+        type=Path,
+        default=None,
+        help="Optional Wave-10 century_pre2000 root for Master v10_continuo auto-build",
     )
     p.add_argument("--launcher", type=Path, default=DEFAULT_LAUNCHER)
     p.add_argument("--relay-hours", type=float, default=22.5)
@@ -4324,11 +4961,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_interloop=bool(args.enable_interloop),
             enable_consciousness=bool(args.enable_consciousness),
             enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
+            enable_apex_synthesis=bool(args.enable_apex_synthesis),
+            enable_completedp=bool(args.enable_completedp),
             innovations_off=bool(args.innovations_off),
             relay_hours=float(args.relay_hours),
             ccu_budget=float(args.ccu_budget),
             gpu_preload_sessions=bool(args.gpu_preload_sessions),
             target_vram_util=float(args.target_vram_util),
+            dataset_version=str(args.master_dataset_version),
+            dual_era_mode=str(args.dual_era_mode),
+            max_pre2000_sessions=int(args.max_pre2000_sessions),
+            max_pre2000_assets=int(args.max_pre2000_assets),
         )
         print(json.dumps(est, indent=2, sort_keys=True))
         return 0
@@ -4417,6 +5060,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_interloop=bool(args.enable_interloop),
         enable_consciousness=bool(args.enable_consciousness),
         enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
+        enable_apex_synthesis=bool(args.enable_apex_synthesis),
+        enable_completedp=bool(args.enable_completedp),
         enable_wave6b_rl=bool(args.enable_wave6b_rl),
         enable_wave6c_post=bool(args.enable_wave6c_post),
         enable_autosize=bool(args.enable_autosize),
@@ -4430,7 +5075,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         master_v8_dir=args.master_v8_dir,
         auto_build_master_v8=bool(args.auto_build_master_v8),
         master_dataset_version=str(args.master_dataset_version),
+        dual_era_mode=str(args.dual_era_mode),
+        master_v10_modern_dir=args.master_v10_modern_dir,
+        master_v10_continuo_dir=args.master_v10_continuo_dir,
+        max_pre2000_assets=int(args.max_pre2000_assets),
+        max_pre2000_sessions=int(args.max_pre2000_sessions),
         v9_pit_cache_dir=args.v9_pit_cache_dir,
+        v10_lake_dir=args.v10_lake_dir,
+        v10_century_dir=args.v10_century_dir,
     )
     res = run_relay_session(cfg)
     print(json.dumps(asdict(cfg) | {"relay_result": res}, indent=2, sort_keys=True, default=str))

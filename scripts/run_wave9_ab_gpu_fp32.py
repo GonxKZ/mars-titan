@@ -376,6 +376,100 @@ def build_ab_matrix_specs(suites: Sequence[str] = ("1", "2", "3")) -> list[Trial
             ]
         )
 
+    if "4" in suite_set:
+        # Suite 4: All-5-Family + 3MEM CN 2023 D=128 parity (completes F1, F2, F3, 3MEM_M8)
+        for cid, pid_tag in (
+            ("F1_super_champ", "F1"),
+            ("F2_super_champ", "F2"),
+            ("F3_super_champ", "F3"),
+            ("3MEM_M8_super_crown", "3MEM_M8"),
+        ):
+            pairs.append(
+                dict(
+                    suite="suite4_all5fam_cn2023_d128",
+                    pair_id=f"CN2023_D128_{pid_tag}_s42",
+                    market="CN",
+                    regime="CN_2013",
+                    source="multiyear_2023",
+                    champion_id=cid,
+                    hidden_dim=128,
+                    tabm_k=8,
+                    stop_mode="fixed",
+                    epochs=3,
+                    seed=42,
+                    n_train_sessions=360,
+                    use_external_40=False,
+                    enable_jepa_pretrain=False,
+                    enable_negative_aware=False,
+                    enable_wave7_noise_rejection=False,
+                    recency_half_life=0,
+                    n_trials_dsr=14,
+                )
+            )
+
+    if "5" in suite_set:
+        # Suite 5: All-5-Family + 3MEM US 2023 D=128 parity (completes F1, F2, F3, 3MEM_M8)
+        for cid, pid_tag in (
+            ("F1_super_champ", "F1"),
+            ("F2_super_champ", "F2"),
+            ("F3_super_champ", "F3"),
+            ("3MEM_M8_super_crown", "3MEM_M8"),
+        ):
+            pairs.append(
+                dict(
+                    suite="suite5_all5fam_us2023_d128",
+                    pair_id=f"US2023_D128_{pid_tag}_s42",
+                    market="US",
+                    regime="US_2013",
+                    source="multiyear_2023",
+                    champion_id=cid,
+                    hidden_dim=128,
+                    tabm_k=8,
+                    stop_mode="fixed",
+                    epochs=3,
+                    seed=42,
+                    n_train_sessions=360,
+                    use_external_40=False,
+                    enable_jepa_pretrain=False,
+                    enable_negative_aware=False,
+                    enable_wave7_noise_rejection=False,
+                    recency_half_life=0,
+                    n_trials_dsr=14,
+                )
+            )
+
+    if "6" in suite_set:
+        # Suite 6: High-Capacity All-5-Family CN 2023 D=256 K=16 adaptive_learning (+EXT40)
+        # Reuses verified live DGX v8.0 .npz for F1/F2/F3 when --import-live-v8-gz is passed.
+        for cid, pid_tag in (
+            ("F1_super_champ", "F1"),
+            ("F2_super_champ", "F2"),
+            ("F3_super_champ", "F3"),
+            ("F4_super_champ", "F4"),
+        ):
+            pairs.append(
+                dict(
+                    suite="suite6_all5fam_cn2023_d256",
+                    pair_id=f"CN2023_D256_{pid_tag}_s42",
+                    market="CN",
+                    regime="CN_2013",
+                    source="multiyear_2023",
+                    champion_id=cid,
+                    hidden_dim=256,
+                    tabm_k=16,
+                    stop_mode="adaptive_learning",
+                    epochs=500,
+                    seed=42,
+                    n_train_sessions=1200,
+                    use_external_40=True,
+                    enable_jepa_pretrain=True,
+                    enable_negative_aware=True,
+                    enable_wave7_noise_rejection=True,
+                    recency_half_life=756,
+                    n_trials_dsr=34,
+                )
+            )
+
     specs: list[TrialSpec] = []
     for p in pairs:
         for arm in ("v8", "v9"):
@@ -1526,18 +1620,23 @@ def run_ab_matrix_orchestrator(ns: argparse.Namespace) -> dict[str, Any]:
     mat_root = Path(ns.materialization_root) if str(ns.materialization_root).strip() else None
     live_v8_gz = Path(ns.import_live_v8_gz) if str(ns.import_live_v8_gz).strip() else None
 
+    arm_filter = str(getattr(ns, "arms", "both")).strip().lower()
+    allowed_arms = {"v8", "v9"} if arm_filter == "both" else {arm_filter}
+
     for spec in specs:
+        if spec.dataset_arm not in allowed_arms:
+            continue
         rid = trial_record_id(spec)
         done_map = load_done_gz(out_gz)
         if rid in done_map:
             print(f"[W9-ORCH][RESUME-SKIP] {spec.arm_label} ({rid})", flush=True)
             continue
 
-        # Optional zero-drift reuse of verified identical live DGX v8.0 `.npz` (Suite 1 D=256 only)
+        # Optional zero-drift reuse of verified identical live DGX v8.0 `.npz` (CN D=256 suites)
         if (
             live_v8_gz is not None
             and spec.dataset_arm == "v8"
-            and spec.suite == "suite1_cn2023_d256_live"
+            and spec.suite in ("suite1_cn2023_d256_live", "suite6_all5fam_cn2023_d256")
         ):
             imported = _import_verified_v8_live_record(
                 spec,
@@ -1751,7 +1850,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("ab_matrix", "single_trial", "live_campaign", "smoke_synthetic"),
         default="ab_matrix",
     )
-    ap.add_argument("--suites", default="1,2,3", help="Comma-separated A/B suites (1,2,3)")
+    ap.add_argument("--suites", default="1,2,3", help="Comma-separated A/B suites (1..6)")
+    ap.add_argument(
+        "--arms",
+        choices=("both", "v8", "v9"),
+        default="both",
+        help="Filter which dataset arms to execute in ab_matrix mode (default: both)",
+    )
     ap.add_argument("--trial-spec-json", default="", help="JSON TrialSpec for --mode single_trial")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--hardware-target", default="auto")

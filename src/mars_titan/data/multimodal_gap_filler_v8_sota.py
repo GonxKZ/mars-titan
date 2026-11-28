@@ -149,9 +149,11 @@ __all__ = [
 
 MASTER_V8_SCHEMA_VERSION: str = "master_multimodal_v8_sota_v1"
 MASTER_V9_SCHEMA_VERSION: str = "master_multimodal_v9_sota_v1"
+MASTER_V10_SCHEMA_VERSION: str = "master_multimodal_v10_sota_v1"
 ALLOWED_MASTER_SCHEMA_VERSIONS: tuple[str, ...] = (
     MASTER_V8_SCHEMA_VERSION,
     MASTER_V9_SCHEMA_VERSION,
+    MASTER_V10_SCHEMA_VERSION,
 )
 V8_FEATURE_LIMIT: float = 8.0
 _EPOCH_ORIGIN = datetime.date(1970, 1, 1)
@@ -3489,6 +3491,10 @@ def load_master_multimodal_v8_bundle(
     base = Path(master_v8_dir)
     if (base / mkt / f"master_v8_manifest_{mkt}.json").is_file():
         base = base / mkt
+    elif (base / mkt / "matriz_entrenamiento" / f"master_v8_manifest_{mkt}.json").is_file():
+        base = base / mkt / "matriz_entrenamiento"
+    elif (base / "matriz_entrenamiento" / f"master_v8_manifest_{mkt}.json").is_file():
+        base = base / "matriz_entrenamiento"
     man_path = base / f"master_v8_manifest_{mkt}.json"
     if not man_path.is_file():
         other = "CN" if mkt == "US" else "US"
@@ -3545,7 +3551,7 @@ def load_master_multimodal_v8_bundle(
             )
     if manifest.get("gates_passed") is not True:
         raise RuntimeError(f"Master v8 bundle failed prefit gates: {man_path}")
-    if raw_sv == MASTER_V9_SCHEMA_VERSION:
+    if raw_sv in (MASTER_V9_SCHEMA_VERSION, MASTER_V10_SCHEMA_VERSION):
         raw_dup = manifest.get("duplicate_column_name_count")
         if (
             raw_dup is None
@@ -3636,8 +3642,7 @@ def load_master_multimodal_v8_bundle(
         tickers_list = [str(x) for x in idx_npz["tickers"].tolist()]
         if len(tickers_list) != n_a:
             raise ValueError(
-                f"Master v8/v9 tickers length mismatch in {idx_path}: "
-                f"{len(tickers_list)} != {n_a}"
+                f"Master v8/v9 tickers length mismatch in {idx_path}: {len(tickers_list)} != {n_a}"
             )
 
     # Optional Wave-9D additive deduplicated daily tensors (strictly fail-closed if declared!)
@@ -3719,6 +3724,14 @@ def load_master_multimodal_v8_bundle(
                 f"dim {daily_v9_ass_mm.shape[2]}"
             )
 
+    cont_ext_rel = manifest.get("continuous_century_extension")
+    cont_ext_path: str | None = None
+    if isinstance(cont_ext_rel, str) and cont_ext_rel.strip():
+        cand_ext = base / cont_ext_rel.strip()
+        if not cand_ext.is_file():
+            raise FileNotFoundError(f"Continuous century extension missing: {cand_ext}")
+        cont_ext_path = str(cand_ext)
+
     return {
         "schema_version": raw_sv,
         "manifest": manifest,
@@ -3732,6 +3745,7 @@ def load_master_multimodal_v8_bundle(
         "daily_v9_asset": daily_v9_ass_mm,
         "daily_v9_regime_feature_names": daily_v9_reg_names,
         "daily_v9_asset_feature_names": daily_v9_ass_names,
+        "continuous_century_extension_path": cont_ext_path,
         "session_dates": session_dates_list,
         "session_epochs": session_epochs_arr,
         "tickers": tickers_list,

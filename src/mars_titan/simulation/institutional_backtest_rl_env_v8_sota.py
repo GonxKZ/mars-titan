@@ -2472,8 +2472,7 @@ class AntiRewardHackingConfig:
             )
         if not (0.0 < float(self.min_post_ramp_gross_ratio) <= 1.0):
             raise ValueError(
-                f"min_post_ramp_gross_ratio must be in (0, 1]; "
-                f"got {self.min_post_ramp_gross_ratio}"
+                f"min_post_ramp_gross_ratio must be in (0, 1]; got {self.min_post_ramp_gross_ratio}"
             )
 
 
@@ -2802,9 +2801,26 @@ class InstitutionalAntiRewardHackingAuditor:
 # ---------------------------------------------------------------------------
 
 
+def _eval_seq_detached_params(seq: nn.Sequential, x: torch.Tensor) -> torch.Tensor:
+    """Evaluate Sequential with detached params (0 critic weight grads, live input grads)."""
+    h = x
+    for layer in seq:
+        if isinstance(layer, nn.Linear):
+            w = layer.weight.detach()
+            b = layer.bias.detach() if layer.bias is not None else None
+            h = F.linear(h, w, b)
+        elif isinstance(layer, nn.LayerNorm):
+            w = layer.weight.detach() if layer.weight is not None else None
+            b = layer.bias.detach() if layer.bias is not None else None
+            h = F.layer_norm(h, layer.normalized_shape, w, b, layer.eps)
+        else:
+            h = layer(h)
+    return h
+
+
 @dataclass(frozen=True)
 class CausalDROFlowConfig:
-    """Configuration for `CausalDROFlowExecutionPolicy` (RectifiedFlow + OGP + SimPO + DRO-CVaR)."""
+    """Configuration for `CausalDROFlowExecutionPolicy` (SafeFQL 1-Step + OGP + SimPO + DRO)."""
 
     state_dim: int
     asset_feat_dim: int
@@ -2824,6 +2840,16 @@ class CausalDROFlowConfig:
     dual_lr: float = 0.05
     ogp_max_rank: int = 8
     action_clip: float = 4.0
+    # Wave-11 SafeFQL one-step reachability-safe flow distillation (2502.02538 + 2603.15136)
+    use_safefql_onestep: bool = True
+    safefql_alpha_distill: float = 2.0
+    safefql_lambda_safe_init: float = 1.0
+    safefql_iql_expectile: float = 0.75
+    safefql_hj_expectile: float = 0.30
+    safefql_hj_gamma: float = 0.95
+    safefql_dd_cap: float = 0.08
+    safefql_t1_lock_cap: float = 0.50
+    safefql_adv_stress_cap: float = 1.00
 
     def __post_init__(self) -> None:
         for fname in (
@@ -2835,21 +2861,51 @@ class CausalDROFlowConfig:
             "simpo_margin",
             "dual_lr",
             "action_clip",
+            "safefql_alpha_distill",
+            "safefql_lambda_safe_init",
+            "safefql_iql_expectile",
+            "safefql_hj_expectile",
+            "safefql_hj_gamma",
+            "safefql_dd_cap",
+            "safefql_t1_lock_cap",
+            "safefql_adv_stress_cap",
         ):
             _require_finite(fname, getattr(self, fname))
         if not (0.0 < float(self.min_pacing) <= 1.0):
             raise ValueError(f"min_pacing must be in (0, 1]; got {self.min_pacing}")
         if not (0.0 < float(self.cvar_alpha) < 1.0):
             raise ValueError(f"cvar_alpha must be in (0, 1); got {self.cvar_alpha}")
+        if not (0.0 < float(self.safefql_iql_expectile) < 1.0):
+            raise ValueError(
+                f"safefql_iql_expectile must be in (0, 1); got {self.safefql_iql_expectile}"
+            )
+        if not (0.0 < float(self.safefql_hj_expectile) < 1.0):
+            raise ValueError(
+                f"safefql_hj_expectile must be in (0, 1); got {self.safefql_hj_expectile}"
+            )
+        if not (0.0 < float(self.safefql_hj_gamma) < 1.0):
+            raise ValueError(f"safefql_hj_gamma must be in (0, 1); got {self.safefql_hj_gamma}")
+        if float(self.safefql_alpha_distill) < 0.0 or float(self.safefql_lambda_safe_init) < 0.0:
+            raise ValueError("SafeFQL distillation and safety weights must be >= 0")
+        if float(self.safefql_dd_cap) <= 0.0 or float(self.safefql_t1_lock_cap) <= 0.0:
+            raise ValueError("SafeFQL dd_cap and t1_lock_cap must be > 0")
+        if float(self.safefql_adv_stress_cap) <= 0.0:
+            raise ValueError("SafeFQL adv_stress_cap must be > 0")
 
 
 class CausalDROFlowExecutionPolicy(nn.Module):
-    """Liquidity-Aware Distributionally Robust Flow RL Execution Policy (`O(N)`, 0 syncs, 0 breaks).
+    """Liquidity-Aware Reachability-Safe Flow RL Execution Policy (`O(N)`, 0 syncs, 0 breaks).
 
     Upgrades RectifiedFlow + Orthogonal Gradient Projection (OGP) + VerifiableSimPO with
-    CVaR-Constrained Distributionally Robust Execution:
-      - Outputs BOTH hard-projected `target_weights [B, N]` (`gross_floor >= 0.65`,
-        `post_proj_violation_rate == 0.0`) AND optimal per-asset ADV `pacing_schedule [B, N]`!
+    Wave-11 **SafeFQL** one-step reachability-safe flow distillation (`2502.02538` + `2603.15136`)
+    and CVaR-Constrained DRO execution:
+      - Behavioral velocity teacher `v_theta(z_tau, tau | cond)` trained strictly by 1-step CFM
+        loss (ZERO iterative ODE BPTT!).
+      - Hamilton-Jacobi reachability hazard critic `Q_ell(s, a), V_ell(s)` over signed institutional
+        hazard `ell(x) = max(DD_t - DD_cap, t1_lock_ratio - 0.5, adv_stress - 1.0)`.
+      - Distilled 1-step policy `mu_omega(s, z_0)` maximizing `Q_r - lam_safe * relu(Q_ell)
+        - alpha_distill * ||mu_omega - sg(mu_theta)||^2`, feeding directly into hard projection /
+        `DFPMD` (`gross_floor >= 0.65`, `post_proj_violation_rate == 0.0`).
       - Strictly `O(N)` asset FiLM modulation (verified up to `N = 6,000+`), ZERO `N x N` ops!
       - Zero host syncs (`ZeroSyncAndCuSolverDispatchGuard == 0`), zero Dynamo graph breaks!
       - `N = 0 / N = 1 / NaN` safe with `100%` live gradients across every parameter!
@@ -2875,6 +2931,10 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         taus = torch.linspace(0.05, 0.95, kq, dtype=torch.float32)
         self.register_buffer("_quantile_taus", taus)
         self.register_buffer("cvar_dual_lambda", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer(
+            "hj_dual_lambda",
+            torch.tensor(float(config.safefql_lambda_safe_init), dtype=torch.float32),
+        )
 
         # 1. Per-Asset O(N) Encoder (takes asset_features + physical log_sigma + log_adv)
         self.asset_enc = nn.Sequential(
@@ -2893,12 +2953,51 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             nn.SiLU(),
         )
 
-        # 3. 4-Step Continuous-Time Rectified Flow / OT Velocity Network
+        # 3. Behavioral Velocity Teacher Network (CFM-only; ZERO iterative ODE BPTT in SafeFQL!)
         self.vel_in = _ortho_linear(cd + hg + 2 * freqs.numel(), hg)
         self.vel_ln1 = nn.LayerNorm(hg)
         self.vel_mid = _ortho_linear(hg, hg)
         self.vel_ln2 = nn.LayerNorm(hg)
         self.vel_out = _ortho_linear(hg, cd, gain=0.1)
+
+        # 3b. Wave-11 SafeFQL One-Step Distilled Policy + IQL Expectile & HJ Reachability Critics
+        self.onestep_actor: nn.Module | None
+        self.iql_v_critic: nn.Module | None
+        self.hj_q_critic: nn.Module | None
+        self.hj_v_critic: nn.Module | None
+        if config.use_safefql_onestep:
+            self.onestep_actor = nn.Sequential(
+                _ortho_linear(hg + cd, hg),
+                nn.LayerNorm(hg),
+                nn.SiLU(),
+                _ortho_linear(hg, hg),
+                nn.LayerNorm(hg),
+                nn.SiLU(),
+                _ortho_linear(hg, cd, gain=0.15),
+            )
+            self.iql_v_critic = nn.Sequential(
+                _ortho_linear(hg, hg),
+                nn.LayerNorm(hg),
+                nn.SiLU(),
+                _ortho_linear(hg, 1, gain=0.25),
+            )
+            self.hj_q_critic = nn.Sequential(
+                _ortho_linear(hg + cd, hg),
+                nn.LayerNorm(hg),
+                nn.SiLU(),
+                _ortho_linear(hg, 1, gain=0.25),
+            )
+            self.hj_v_critic = nn.Sequential(
+                _ortho_linear(hg, hg),
+                nn.LayerNorm(hg),
+                nn.SiLU(),
+                _ortho_linear(hg, 1, gain=0.25),
+            )
+        else:
+            self.onestep_actor = None
+            self.iql_v_critic = None
+            self.hj_q_critic = None
+            self.hj_v_critic = None
 
         # 4. FiLM Modulation from Flow Control z_1 -> O(N) Asset Representations
         self.film_gamma = _ortho_linear(cd, ha, gain=0.5)
@@ -2932,6 +3031,26 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             _ortho_linear(hg, kq + 1, gain=0.25),  # K_q quantiles + 1 variational VaR threshold eta
         )
 
+    @staticmethod
+    def compute_institutional_hj_hazard(
+        dd_cur: torch.Tensor,
+        t1_lock_ratio: torch.Tensor,
+        adv_stress: torch.Tensor,
+        *,
+        dd_cap: float = 0.08,
+        t1_lock_cap: float = 0.50,
+        adv_stress_cap: float = 1.00,
+    ) -> torch.Tensor:
+        """Signed Hamilton-Jacobi institutional hazard `ell(x)` (`<= 0` safe, `> 0` unsafe).
+
+        `ell(x) = max(DD_t - dd_cap, t1_lock_ratio - t1_lock_cap, adv_stress - adv_stress_cap)`
+        Strictly zero-sync, NaN-safe, and bounded for FP32 reachability Bellman backups.
+        """
+        h_dd = _sanitize(dd_cur).clamp(0.0, 2.0) - float(dd_cap)
+        h_t1 = _sanitize(t1_lock_ratio).clamp(0.0, 2.0) - float(t1_lock_cap)
+        h_adv = _sanitize(adv_stress).clamp(0.0, 5.0) - float(adv_stress_cap)
+        return torch.maximum(torch.maximum(h_dd, h_t1), h_adv).clamp(-1.0, 5.0)
+
     def _time_embed(self, tau: torch.Tensor) -> torch.Tensor:
         freqs = self._time_freqs.to(device=tau.device, dtype=tau.dtype)
         ang = tau.reshape(-1, 1) * freqs.unsqueeze(0) * math.pi
@@ -2948,6 +3067,36 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         h0 = F.silu(self.vel_ln1(self.vel_in(torch.cat((_sanitize(z_tau), cond_h, t_emb), dim=-1))))
         h1 = h0 + F.silu(self.vel_ln2(self.vel_mid(h0)))
         return self.vel_out(h1)
+
+    @torch.no_grad()
+    def integrate_teacher_flow(
+        self,
+        z_0: torch.Tensor,
+        cond_h: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-BPTT RK2 midpoint rollout of behavioral velocity teacher `mu_theta(s, z_0)`."""
+        bsz = int(cond_h.shape[0])
+        dev, dt = cond_h.device, cond_h.dtype
+        z = _sanitize(z_0.to(device=dev, dtype=dt))
+        cond_det = cond_h.detach()
+        steps = max(int(self.cfg.num_flow_steps), 1)
+        dt_step = 1.0 / float(steps)
+        for s_idx in range(steps):
+            t0 = torch.full((bsz,), float(s_idx) * dt_step, device=dev, dtype=dt)
+            v0 = self.velocity(z, t0, cond_det)
+            z_mid = z + 0.5 * dt_step * v0
+            t_mid = torch.full((bsz,), (float(s_idx) + 0.5) * dt_step, device=dev, dtype=dt)
+            v_mid = self.velocity(z_mid, t_mid, cond_det)
+            z = z + dt_step * v_mid
+        return z.clamp(-float(self.cfg.action_clip), float(self.cfg.action_clip))
+
+    def _onestep_control(self, z_0: torch.Tensor, cond_h: torch.Tensor) -> torch.Tensor:
+        """Single-pass distilled SafeFQL policy `mu_omega(s, z_0)` (ZERO iterative ODE BPTT)."""
+        assert self.onestep_actor is not None
+        delta = self.onestep_actor(torch.cat((cond_h, _sanitize(z_0)), dim=-1))
+        return (_sanitize(z_0) + delta).clamp(
+            -float(self.cfg.action_clip), float(self.cfg.action_clip)
+        )
 
     def _encode_context(
         self,
@@ -3019,7 +3168,7 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         w_prev: torch.Tensor | None = None,
         prior_controls: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward pass outputting BOTH hard-projected target weights AND ADV pacing schedule."""
+        """Forward pass outputting hard-projected target weights, ADV pacing & SafeFQL heads."""
         orig_dtype = state_vec.dtype
         calc_dt = _calc_dtype(orig_dtype)
         bsz = int(state_vec.shape[0])
@@ -3034,24 +3183,29 @@ class CausalDROFlowExecutionPolicy(nn.Module):
                 st_f, af_f, asset_mask, adv_usd, sigma_phys
             )
 
-            # 4-Step RK2 Midpoint Rectified Flow ODE Integration
             if prior_controls is not None:
-                z = _sanitize(prior_controls.to(device=dev, dtype=calc_dt))
+                z_0 = _sanitize(prior_controls.to(device=dev, dtype=calc_dt))
             else:
-                z = torch.zeros((bsz, cd), device=dev, dtype=calc_dt)
+                z_0 = torch.zeros((bsz, cd), device=dev, dtype=calc_dt)
 
-            steps = max(int(self.cfg.num_flow_steps), 1)
-            dt_step = 1.0 / float(steps)
-            for s_idx in range(steps):
-                t0 = torch.full((bsz,), float(s_idx) * dt_step, device=dev, dtype=calc_dt)
-                v0 = self.velocity(z, t0, cond_h)
-                z_mid = z + 0.5 * dt_step * v0
-                t_mid = torch.full(
-                    (bsz,), (float(s_idx) + 0.5) * dt_step, device=dev, dtype=calc_dt
-                )
-                v_mid = self.velocity(z_mid, t_mid, cond_h)
-                z = z + dt_step * v_mid
-            z_1 = z.clamp(-float(self.cfg.action_clip), float(self.cfg.action_clip))
+            if self.cfg.use_safefql_onestep and self.onestep_actor is not None:
+                # Wave-11 SafeFQL: 1-step distilled flow policy (ZERO ODE BPTT, 4x faster!)
+                z_1 = self._onestep_control(z_0, cond_h)
+            else:
+                # Legacy 4-Step RK2 Midpoint Rectified Flow ODE Integration
+                z = z_0
+                steps = max(int(self.cfg.num_flow_steps), 1)
+                dt_step = 1.0 / float(steps)
+                for s_idx in range(steps):
+                    t0 = torch.full((bsz,), float(s_idx) * dt_step, device=dev, dtype=calc_dt)
+                    v0 = self.velocity(z, t0, cond_h)
+                    z_mid = z + 0.5 * dt_step * v0
+                    t_mid = torch.full(
+                        (bsz,), (float(s_idx) + 0.5) * dt_step, device=dev, dtype=calc_dt
+                    )
+                    v_mid = self.velocity(z_mid, t_mid, cond_h)
+                    z = z + dt_step * v_mid
+                z_1 = z.clamp(-float(self.cfg.action_clip), float(self.cfg.action_clip))
 
             # Distributional CVaR Critic Prediction
             critic_out = self.cvar_critic(torch.cat((cond_h, z_1), dim=-1))
@@ -3066,6 +3220,21 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             q_std = torch.sqrt(loss_q.var(dim=-1, unbiased=False) + 1e-6)
             dro_cvar_est = ru_cvar + float(self.cfg.dro_ambiguity_rho) * q_std
 
+            # SafeFQL IQL expectile reward value + Hamilton-Jacobi reachability hazard critics
+            if (
+                self.cfg.use_safefql_onestep
+                and self.iql_v_critic is not None
+                and self.hj_q_critic is not None
+                and self.hj_v_critic is not None
+            ):
+                iql_v = self.iql_v_critic(cond_h).squeeze(-1)
+                hj_q = self.hj_q_critic(torch.cat((cond_h, z_1), dim=-1)).squeeze(-1)
+                hj_v = self.hj_v_critic(cond_h).squeeze(-1)
+            else:
+                iql_v = quantiles.mean(dim=-1)
+                hj_q = dro_cvar_est - float(self.cfg.cvar_budget)
+                hj_v = hj_q
+
             # Anti-cash-hiding gross target in [gross_floor, gross_limit]
             g_lo = float(self.cfg.rules.gross_floor)
             g_hi = float(self.cfg.rules.gross_limit)
@@ -3079,10 +3248,14 @@ class CausalDROFlowExecutionPolicy(nn.Module):
                     pacing_schedule=empty_w.to(dtype=orig_dtype),
                     target_gross=target_gross.to(dtype=orig_dtype),
                     flow_controls=z_1.to(dtype=orig_dtype),
+                    prior_controls=z_0.to(dtype=orig_dtype),
                     cond_h=cond_h.to(dtype=orig_dtype),
                     quantiles=quantiles.to(dtype=orig_dtype),
                     var_eta=var_eta.to(dtype=orig_dtype),
                     dro_cvar_est=dro_cvar_est.to(dtype=orig_dtype),
+                    iql_v=iql_v.to(dtype=orig_dtype),
+                    hj_q=hj_q.to(dtype=orig_dtype),
+                    hj_v=hj_v.to(dtype=orig_dtype),
                 )
 
             # Strictly O(N) FiLM modulation of per-asset representations by flow control z_1
@@ -3112,10 +3285,148 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             pacing_schedule=pacing_schedule.to(dtype=orig_dtype),
             target_gross=target_gross.to(dtype=orig_dtype),
             flow_controls=z_1.to(dtype=orig_dtype),
+            prior_controls=z_0.to(dtype=orig_dtype),
             cond_h=cond_h.to(dtype=orig_dtype),
             quantiles=quantiles.to(dtype=orig_dtype),
             var_eta=var_eta.to(dtype=orig_dtype),
             dro_cvar_est=dro_cvar_est.to(dtype=orig_dtype),
+            iql_v=iql_v.to(dtype=orig_dtype),
+            hj_q=hj_q.to(dtype=orig_dtype),
+            hj_v=hj_v.to(dtype=orig_dtype),
+        )
+
+    def compute_safefql_distillation_loss(
+        self,
+        out: dict[str, torch.Tensor],
+        *,
+        behavior_controls: torch.Tensor,
+        realized_net_return: torch.Tensor,
+        hj_hazard: torch.Tensor,
+        next_cond_h: torch.Tensor | None = None,
+        done: torch.Tensor | None = None,
+        gamma: float = 0.96,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Pure Wave-11 **SafeFQL** (`2502.02538` + `2603.15136`) training loss (ZERO ODE BPTT!).
+
+        1. Behavioral velocity teacher `v_theta` trained strictly by 1-step CFM MSE loss.
+        2. IQL expectile reward critic `(Q_r, V_r)` trained via asymmetric expectile + TD backup.
+        3. Hamilton-Jacobi reachability safety critic `(Q_ell, V_ell)` trained via discounted HJ
+           reachability contraction `y_ell = (1 - g_hj)*ell + g_hj*max(ell, (1-d)*V_ell(s'))`.
+        4. One-step student `mu_omega(s, z_0)` distilled toward `sg(mu_theta(s, z_0))` while
+           maximizing `Q_r - lambda_safe * relu(Q_ell)` (ZERO iterative ODE BPTT!).
+        """
+        cond_h = out["cond_h"]
+        z_1 = out["flow_controls"]
+        z_0 = out.get("prior_controls", torch.zeros_like(z_1))
+        iql_v = out["iql_v"]
+        hj_q = out["hj_q"]
+        hj_v = out["hj_v"]
+
+        bsz = int(z_1.shape[0])
+        dev, dt = z_1.device, z_1.dtype
+
+        a_beh = _sanitize(behavior_controls.to(device=dev, dtype=dt)).clamp(
+            -float(self.cfg.action_clip), float(self.cfg.action_clip)
+        )
+        r_net = _sanitize(realized_net_return.to(device=dev, dtype=dt).reshape(bsz))
+        ell = _sanitize(hj_hazard.to(device=dev, dtype=dt).reshape(bsz)).clamp(-1.0, 5.0)
+        done_f = (
+            _sanitize(done.to(device=dev, dtype=dt).reshape(bsz)).clamp(0.0, 1.0)
+            if done is not None
+            else torch.zeros(bsz, device=dev, dtype=dt)
+        )
+
+        # 1. Behavioral velocity teacher: strictly 1-step Conditional Flow Matching (ZERO ODE BPTT!)
+        x_0 = torch.randn(a_beh.shape, device=dev, dtype=dt, generator=generator) * 0.25
+        tau = torch.rand(bsz, device=dev, dtype=dt, generator=generator)
+        x_tau = (1.0 - tau.unsqueeze(-1)) * x_0 + tau.unsqueeze(-1) * a_beh
+        pred_vel = self.velocity(x_tau, tau, cond_h.detach())
+        loss_cfm = (pred_vel - (a_beh - x_0)).square().mean()
+
+        # 2. IQL expectile reward critic (Q_r, V_r) & distributional quantile backup
+        with torch.no_grad():
+            if next_cond_h is not None and self.iql_v_critic is not None:
+                v_r_next = self.iql_v_critic(
+                    _sanitize(next_cond_h.to(device=dev, dtype=dt))
+                ).squeeze(-1)
+            else:
+                v_r_next = torch.zeros(bsz, device=dev, dtype=dt)
+            q_r_tgt = r_net + float(gamma) * (1.0 - done_f) * v_r_next
+
+        beh_critic = self.cvar_critic(torch.cat((cond_h.detach(), a_beh), dim=-1))
+        beh_quantiles = beh_critic[:, :-1]
+        beh_var_eta = beh_critic[:, -1]
+        taus = self._quantile_taus.to(device=dev, dtype=dt)
+        td_e = q_r_tgt.unsqueeze(-1) - beh_quantiles
+        abs_e = td_e.abs()
+        huber = torch.where(abs_e <= 1.0, 0.5 * td_e.square(), abs_e - 0.5)
+        q_w = (taus.unsqueeze(0) - (td_e.detach() < 0.0).to(dtype=dt)).abs()
+        alpha = float(self.cfg.cvar_alpha)
+        ru_beh = beh_var_eta + F.relu(-r_net - beh_var_eta) / max(1.0 - alpha, 1e-3)
+        loss_qr = (q_w * huber).mean() + 0.10 * ru_beh.mean()
+
+        q_r_beh_det = beh_quantiles.mean(dim=-1).detach()
+        diff_vr = q_r_beh_det - iql_v
+        tau_iql = float(self.cfg.safefql_iql_expectile)
+        w_vr = torch.where(diff_vr < 0.0, 1.0 - tau_iql, tau_iql)
+        loss_iql_v = (w_vr * diff_vr.square()).mean()
+
+        # 3. Hamilton-Jacobi Reachability Safety Critic (Q_ell, V_ell)
+        g_hj = float(self.cfg.safefql_hj_gamma)
+        with torch.no_grad():
+            if next_cond_h is not None and self.hj_v_critic is not None:
+                v_ell_next = self.hj_v_critic(
+                    _sanitize(next_cond_h.to(device=dev, dtype=dt))
+                ).squeeze(-1)
+            else:
+                v_ell_next = torch.zeros(bsz, device=dev, dtype=dt)
+            y_hj = (1.0 - g_hj) * ell + g_hj * torch.maximum(ell, (1.0 - done_f) * v_ell_next)
+
+        if self.hj_q_critic is not None:
+            q_ell_beh = self.hj_q_critic(torch.cat((cond_h.detach(), a_beh), dim=-1)).squeeze(-1)
+        else:
+            q_ell_beh = hj_q
+        loss_hj_q = F.smooth_l1_loss(q_ell_beh, y_hj)
+
+        diff_vhj = q_ell_beh.detach() - hj_v
+        tau_hj = float(self.cfg.safefql_hj_expectile)
+        w_vhj = torch.where(diff_vhj < 0.0, 1.0 - tau_hj, tau_hj)
+        loss_hj_v = (w_vhj * diff_vhj.square()).mean()
+
+        # 4. One-Step SafeFQL Policy Distillation toward sg(mu_theta(s, z_0)) (ZERO ODE BPTT!)
+        # Detach critic parameters (preserving exact gradients wrt actor controls z_1!) so
+        # single-optimizer training can NEVER collapse hj_q_critic or reward-hack cvar_critic.
+        mu_teacher = self.integrate_teacher_flow(z_0, cond_h)
+        loss_distill = (z_1 - mu_teacher.detach()).square().mean()
+        actor_in = torch.cat((cond_h.detach(), z_1), dim=-1)
+        q_r_actor = _eval_seq_detached_params(self.cvar_critic, actor_in)[:, :-1].mean(dim=-1)
+        if isinstance(self.hj_q_critic, nn.Sequential):
+            hj_q_actor = _eval_seq_detached_params(self.hj_q_critic, actor_in).squeeze(-1)
+        else:
+            hj_q_actor = hj_q.detach()
+        lam_safe = self.hj_dual_lambda.to(device=dev, dtype=dt).clamp(0.0, 20.0)
+        hj_excess = F.relu(hj_q_actor)
+        loss_actor_safe = (
+            -q_r_actor.mean()
+            + lam_safe * hj_excess.mean()
+            + 0.5 * hj_excess.square().mean()
+            + float(self.cfg.safefql_alpha_distill) * loss_distill
+        )
+
+        total_loss = loss_cfm + loss_qr + loss_iql_v + loss_hj_q + loss_hj_v + loss_actor_safe
+        return dict(
+            total_loss=total_loss,
+            loss_cfm=loss_cfm,
+            loss_qr=loss_qr,
+            loss_iql_v=loss_iql_v,
+            loss_hj_q=loss_hj_q,
+            loss_hj_v=loss_hj_v,
+            loss_distill=loss_distill,
+            loss_actor_safe=loss_actor_safe,
+            hj_excess_mean=hj_excess.mean(),
+            hj_dual_lambda=lam_safe,
+            teacher_controls=mu_teacher,
         )
 
     def compute_dro_flow_simpo_loss(
@@ -3129,16 +3440,17 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         win_weights: torch.Tensor | None = None,
         lose_weights: torch.Tensor | None = None,
         advantage_weights: torch.Tensor | None = None,
+        hj_hazard: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Compute joint DRO-CVaR + Rectified Flow + VerifiableSimPO + Non-Completion loss.
+        """Compute joint DRO-CVaR + SafeFQL CFM/Distillation + VerifiableSimPO + Pacing loss.
 
-        Guarantees 100% live gradients across EVERY trainable parameter (0 syncs).
+        Guarantees 100% live gradients across EVERY trainable parameter (0 syncs, ZERO ODE BPTT
+        when `use_safefql_onestep=True`).
         """
         cond_h = out["cond_h"]
         z_1 = out["flow_controls"]
-        quantiles = out["quantiles"]
-        var_eta = out["var_eta"]
+        z_0 = out.get("prior_controls", torch.zeros_like(z_1))
         dro_cvar_est = out["dro_cvar_est"]
         w_pred = out["target_weights"]
         p_pred = out["pacing_schedule"]
@@ -3152,12 +3464,12 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         z_win = _sanitize(win_controls.to(device=dev, dtype=dt))
         z_lose = _sanitize(lose_controls.to(device=dev, dtype=dt))
 
-        # 1. Advantage-Weighted Rectified Flow Matching Loss toward verified winning controls
-        z0 = torch.zeros_like(z_win)
+        # 1. Advantage-Weighted Conditional Flow Matching Loss (CFM-only; ZERO ODE BPTT!)
+        z0_cfm = torch.zeros_like(z_win)
         tau = torch.rand(bsz, device=dev, dtype=dt, generator=generator)
-        z_tau = (1.0 - tau.unsqueeze(-1)) * z0 + tau.unsqueeze(-1) * z_win
+        z_tau = (1.0 - tau.unsqueeze(-1)) * z0_cfm + tau.unsqueeze(-1) * z_win
         pred_vel = self.velocity(z_tau, tau, cond_h)
-        target_vel = z_win - z0
+        target_vel = z_win - z0_cfm
         flow_mse = (pred_vel - target_vel).square().mean(dim=-1)
         if advantage_weights is not None:
             w_adv = _sanitize(advantage_weights.to(device=dev, dtype=dt).reshape(bsz)).clamp_min(
@@ -3183,8 +3495,15 @@ class CausalDROFlowExecutionPolicy(nn.Module):
         loss_simpo = -F.logsigmoid(simpo_logits).mean()
 
         # 3. Distributional Quantile Huber Calibration + Rockafellar-Uryasev DRO-CVaR Constraint
+        # Calibrate cvar_critic on detached (cond_h, z_1); score actor constraint with detached
+        # critic weights so single-optimizer training cannot reward-hack cvar_critic!
+        cal_in = torch.cat((cond_h.detach(), z_1.detach()), dim=-1)
+        cal_out = self.cvar_critic(cal_in)
+        cal_quantiles = cal_out[:, :-1]
+        cal_var_eta = cal_out[:, -1]
+
         taus = self._quantile_taus.to(device=dev, dtype=dt)
-        td_err = r_net.unsqueeze(-1) - quantiles  # [B, K_q]
+        td_err = r_net.unsqueeze(-1) - cal_quantiles  # [B, K_q]
         abs_e = td_err.abs()
         huber = torch.where(abs_e <= 1.0, 0.5 * td_err.square(), abs_e - 0.5)
         q_weight = (taus.unsqueeze(0) - (td_err.detach() < 0.0).to(dtype=dt)).abs()
@@ -3192,12 +3511,83 @@ class CausalDROFlowExecutionPolicy(nn.Module):
 
         realized_loss = -r_net
         alpha = float(self.cfg.cvar_alpha)
-        ru_emp = var_eta + F.relu(realized_loss - var_eta) / max(1.0 - alpha, 1e-3)
+        ru_emp = cal_var_eta + F.relu(realized_loss - cal_var_eta) / max(1.0 - alpha, 1e-3)
         loss_ru_var = ru_emp.mean()
 
+        actor_cvar_out = _eval_seq_detached_params(
+            self.cvar_critic, torch.cat((cond_h, z_1), dim=-1)
+        )
+        actor_loss_q = -actor_cvar_out[:, :-1]
+        actor_var_eta = actor_cvar_out[:, -1]
+        actor_ru_cvar = actor_var_eta + F.relu(actor_loss_q - actor_var_eta.unsqueeze(-1)).mean(
+            dim=-1
+        ) / max(1.0 - alpha, 1e-3)
+        actor_q_std = torch.sqrt(actor_loss_q.var(dim=-1, unbiased=False) + 1e-6)
+        dro_cvar_actor = actor_ru_cvar + float(self.cfg.dro_ambiguity_rho) * actor_q_std
+
         lam = self.cvar_dual_lambda.to(device=dev, dtype=dt).clamp(0.0, 20.0)
-        cvar_excess = F.relu(dro_cvar_est - float(self.cfg.cvar_budget))
+        cvar_excess = F.relu(dro_cvar_actor - float(self.cfg.cvar_budget))
         loss_cvar_constraint = lam * cvar_excess.mean() + 0.5 * cvar_excess.square().mean()
+
+        # 3b. Wave-11 SafeFQL 1-Step Distillation + IQL Expectile + HJ Reachability Critic
+        if self.cfg.use_safefql_onestep and self.onestep_actor is not None:
+            if hj_hazard is not None:
+                ell_cur = _sanitize(hj_hazard.to(device=dev, dtype=dt).reshape(bsz)).clamp(
+                    -1.0, 5.0
+                )
+            else:
+                dd_proxy = F.relu(-r_net)
+                t1_proxy = torch.zeros(bsz, device=dev, dtype=dt)
+                adv_proxy = (
+                    unfilled.abs().sum(dim=-1) if unfilled.ndim > 1 else unfilled.abs().reshape(bsz)
+                )
+                ell_cur = self.compute_institutional_hj_hazard(
+                    dd_proxy,
+                    t1_proxy,
+                    adv_proxy,
+                    dd_cap=float(self.cfg.safefql_dd_cap),
+                    t1_lock_cap=float(self.cfg.safefql_t1_lock_cap),
+                    adv_stress_cap=float(self.cfg.safefql_adv_stress_cap),
+                )
+            assert self.iql_v_critic is not None
+            assert self.hj_q_critic is not None
+            assert self.hj_v_critic is not None
+            iql_v_cal = self.iql_v_critic(cond_h.detach()).squeeze(-1)
+            hj_q_cal = self.hj_q_critic(cal_in).squeeze(-1)
+            hj_v_cal = self.hj_v_critic(cond_h.detach()).squeeze(-1)
+            diff_vr = cal_quantiles.mean(dim=-1).detach() - iql_v_cal
+            tau_iql = float(self.cfg.safefql_iql_expectile)
+            loss_iql_v = (
+                torch.where(diff_vr < 0.0, 1.0 - tau_iql, tau_iql) * diff_vr.square()
+            ).mean()
+            loss_hj_q = F.smooth_l1_loss(hj_q_cal, ell_cur)
+            diff_vhj = hj_q_cal.detach() - hj_v_cal
+            tau_hj = float(self.cfg.safefql_hj_expectile)
+            loss_hj_v = (
+                torch.where(diff_vhj < 0.0, 1.0 - tau_hj, tau_hj) * diff_vhj.square()
+            ).mean()
+            mu_teacher = self.integrate_teacher_flow(z_0, cond_h)
+            loss_distill = (z_1 - mu_teacher.detach()).square().mean()
+            lam_safe = self.hj_dual_lambda.to(device=dev, dtype=dt).clamp(0.0, 20.0)
+            # Detach hj_q_critic weights so safety penalty updates ONLY actor controls z_1!
+            if isinstance(self.hj_q_critic, nn.Sequential):
+                hj_q_actor = _eval_seq_detached_params(
+                    self.hj_q_critic, torch.cat((cond_h.detach(), z_1), dim=-1)
+                ).squeeze(-1)
+            else:
+                hj_q_actor = hj_q_cal.detach()
+            hj_pen = lam_safe * F.relu(hj_q_actor).mean()
+            loss_safefql = (
+                loss_iql_v
+                + loss_hj_q
+                + loss_hj_v
+                + 0.25 * float(self.cfg.safefql_alpha_distill) * loss_distill
+                + 0.25 * hj_pen
+            )
+        else:
+            loss_distill = torch.zeros((), device=dev, dtype=dt)
+            loss_hj_q = torch.zeros((), device=dev, dtype=dt)
+            loss_safefql = torch.zeros((), device=dev, dtype=dt)
 
         # 4. Execution Pacing & Non-Completion Reg (live grads on pacing_head & gross_head!)
         # Penalizes unfilled carryover inversely to pacing (faster pacing as carryover grows)
@@ -3206,7 +3596,7 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             carry_mag = unfilled.abs()
             non_comp_term = (carry_mag * (1.0 - p_pred)).mean()
             cautious_pace_term = (
-                p_pred.square().mean(dim=-1) * (0.05 + F.relu(dro_cvar_est))
+                p_pred.square().mean(dim=-1) * (0.05 + F.relu(dro_cvar_actor.detach()))
             ).mean()
             loss_pacing = 2.0 * non_comp_term + cautious_pace_term
             # Direct differentiable utility surrogate anchoring raw_weight_logits + gross_head
@@ -3224,6 +3614,7 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             + loss_quantile
             + 0.25 * loss_ru_var
             + loss_cvar_constraint
+            + loss_safefql
             + loss_pacing
             + w_utility
         )
@@ -3234,17 +3625,29 @@ class CausalDROFlowExecutionPolicy(nn.Module):
             loss_quantile=loss_quantile,
             loss_ru_var=loss_ru_var,
             loss_cvar_constraint=loss_cvar_constraint,
+            loss_safefql=loss_safefql,
+            loss_safefql_distill=loss_distill,
+            loss_hj_q=loss_hj_q,
             loss_pacing=loss_pacing,
             dro_cvar_mean=dro_cvar_est.mean(),
             cvar_dual_lambda=lam,
+            hj_dual_lambda=self.hj_dual_lambda.to(device=dev, dtype=dt),
         )
 
     @torch.no_grad()
-    def update_dual_multiplier(self, realized_cvar: torch.Tensor) -> torch.Tensor:
-        """Zero-sync dual ascent step for CVaR Lagrangian multiplier."""
+    def update_dual_multiplier(
+        self,
+        realized_cvar: torch.Tensor,
+        realized_hj_excess: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Zero-sync dual ascent step for CVaR & SafeFQL HJ Lagrangian multipliers."""
         excess = _sanitize(realized_cvar.detach().float().mean()) - float(self.cfg.cvar_budget)
         new_lam = (self.cvar_dual_lambda + float(self.cfg.dual_lr) * excess).clamp(0.0, 20.0)
         self.cvar_dual_lambda.copy_(new_lam)
+        if realized_hj_excess is not None:
+            hj_ex = _sanitize(realized_hj_excess.detach().float().mean())
+            new_hj = (self.hj_dual_lambda + float(self.cfg.dual_lr) * hj_ex).clamp(0.0, 20.0)
+            self.hj_dual_lambda.copy_(new_hj)
         return self.cvar_dual_lambda.clone()
 
     @torch.no_grad()

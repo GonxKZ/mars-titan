@@ -41,9 +41,11 @@ import dataclasses
 import datetime
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import random
+import ssl
 import subprocess
 import threading
 import time
@@ -80,6 +82,7 @@ __all__ = [
     "CN_PIT_FUNDAMENTAL_NAMES",
     "CN_PIT_V9_SCHEMA_VERSION",
     "EASTMONEY_DATACENTER_TABLES",
+    "EASTMONEY_MAINFINADATA_TABLE",
     "PREDICT_TYPE_POLARITY",
     "PRE_2024_DATE_LIMIT",
     "PRE_2024_EPOCH_DAY_LIMIT",
@@ -95,16 +98,22 @@ __all__ = [
     "align_cn_pit_events_to_panel",
     "align_cn_pit_fundamentals_to_panel",
     "build_cn_long_macro_pre2006",
+    "build_spliced_pboc_cn_m2_yoy",
     "compute_cn_pit_year_by_year_audit",
     "compute_file_sha256",
+    "detect_truncated_ann_windows",
     "parse_cninfo_announcements_to_rows",
     "parse_eastmoney_announcements_pit",
     "parse_eastmoney_financial_tables_pit",
     "parse_eastmoney_holdernum_pit",
+    "parse_eastmoney_pboc_m2_pit",
     "parse_eastmoney_predict_pit",
     "parse_eastmoney_sharebonus_pit",
+    "parse_sse_announcements_to_rows",
+    "parse_szse_announcements_to_rows",
     "run_full_cn_pit_harvest_v9",
     "score_cn_disclosure_title",
+    "split_date_window",
 ]
 
 CN_PIT_V9_SCHEMA_VERSION: str = "cn_historical_pit_v9_sota_v1"
@@ -117,6 +126,8 @@ _EASTMONEY_DATACENTER_BASE = "https://datacenter-web.eastmoney.com/api/data/v1/g
 _EASTMONEY_ANN_BASE = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 _CNINFO_STOCK_JSON_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
 _CNINFO_ANN_QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+_SSE_ANN_QUERY_URL = "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do"
+_SZSE_ANN_QUERY_URL = "https://www.szse.cn/api/disc/announcement/annList"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 CN_PIT_FUNDAMENTAL_NAMES: tuple[str, ...] = (
@@ -283,11 +294,126 @@ EASTMONEY_DATACENTER_TABLES: dict[str, dict[str, str]] = {
     },
 }
 
+# Eastmoney F10 Main Financial Indicators table: preserves original `NOTICE_DATE` (p50=31d in
+# 2010-2023) for operating cash flow (`NETCASH_OPERATE_PK`), balance sheet (`TOTAL_ASSETS_PK`,
+# `TOTAL_EQUITY_PK`, `LIABILITY`), income (`TOTALOPERATEREVE`, `PARENTNETPROFIT`,
+# `OPERATE_PROFIT_PK`), current ratio (`LD`, in ratio units), and `ROEJQ`/`EPSJB`/`ZCFZL`,
+# avoiding the +1yr comparative `NOTICE_DATE` overwrite in `RPT_DMSK_FN_*`.
+EASTMONEY_MAINFINADATA_TABLE: dict[str, str] = {
+    "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+    "columns": (
+        "SECURITY_CODE,REPORT_DATE,NOTICE_DATE,"
+        "TOTAL_ASSETS_PK,TOTAL_EQUITY_PK,LIABILITY,"
+        "NETCASH_OPERATE_PK,TOTALOPERATEREVE,PARENTNETPROFIT,OPERATE_PROFIT_PK,"
+        "EPSJB,ROEJQ,BPS,LD,ZCFZL,MGJYXJJE"
+    ),
+    "sortColumns": "REPORT_DATE",
+}
+_EASTMONEY_PBOC_M2_REPORT_NAME: str = "RPT_ECONOMY_CURRENCY_SUPPLY"
+_EASTMONEY_PBOC_M2_COLUMNS: str = "REPORT_DATE,TIME,BASIC_CURRENCY,BASIC_CURRENCY_SAME"
+
 _ANN_ERAS: tuple[tuple[str, str], ...] = (
     ("2006-01-01", "2011-12-31"),
     ("2012-01-01", "2017-12-31"),
     ("2018-01-01", "2023-12-31"),
 )
+_EASTMONEY_ANN_PAGE_SIZE: int = 100
+_CNINFO_ANN_PAGE_SIZE: int = 30
+_SSE_ANN_PAGE_SIZE: int = 100
+_SZSE_ANN_PAGE_SIZE: int = 50
+_EASTMONEY_SERVER_MAX_PAGES: int = 50
+_CNINFO_SERVER_MAX_PAGES: int = 90
+_SSE_SERVER_MAX_PAGES: int = 50
+_SZSE_SERVER_MAX_PAGES: int = 50
+_SSE_MAX_SPAN_DAYS: int = 1090
+_CNINFO_TOTAL_CAP_TRIGGER: int = 2990
+_ANN_COMPLETE_SCHEMA: str = "adaptive_window_v2"
+_ANN_COMPLETE_MANIFEST_NAME: str = "_ann_complete_manifest.json"
+_LEGACY_EM_TRUNC_THRESHOLD: int = 485
+_LEGACY_CNINFO_TRUNC_THRESHOLD: int = 230
+_TRUNC_BOUNDARY_OVERLAP_DAYS: int = 7
+
+
+def split_date_window(
+    begin_iso: str, end_iso: str
+) -> tuple[tuple[str, str], tuple[str, str]] | None:
+    """Split an inclusive `[begin_iso, end_iso]` date range into two disjoint non-empty halves.
+
+    Splitting strategy:
+      - Multi-year spans (`b.year < e.year`): split cleanly on a calendar-year boundary
+        (`(b, mid_y-12-31)` and `(mid_y+1-01-01, e)`), reducing 6-year eras -> 3-year -> 1-year.
+      - Full single calendar year (`YYYY-01-01..YYYY-12-31`): split into H1 (`01-01..06-30`)
+        and H2 (`07-01..12-31`).
+      - Shorter intra-year spans: split at the exact calendar midpoint down to single-day leaves.
+      - Single-day leaf (`b >= e`): returns `None`.
+    """
+    b = datetime.date.fromisoformat(begin_iso[:10])
+    e = datetime.date.fromisoformat(end_iso[:10])
+    if b >= e:
+        return None
+    if b.year < e.year:
+        mid_y = (b.year + e.year) // 2
+        left_end = datetime.date(mid_y, 12, 31)
+        right_start = datetime.date(mid_y + 1, 1, 1)
+        return (b.isoformat(), left_end.isoformat()), (right_start.isoformat(), e.isoformat())
+    if (b.month, b.day) == (1, 1) and (e.month, e.day) == (12, 31):
+        return (f"{b.year:04d}-01-01", f"{b.year:04d}-06-30"), (
+            f"{b.year:04d}-07-01",
+            f"{b.year:04d}-12-31",
+        )
+    mid = b + datetime.timedelta(days=(e - b).days // 2)
+    nxt = mid + datetime.timedelta(days=1)
+    return (b.isoformat(), mid.isoformat()), (nxt.isoformat(), e.isoformat())
+
+
+def _extract_row_notice_iso(row: Mapping[str, Any]) -> str:
+    raw = row.get("notice_date")
+    if raw is None:
+        return ""
+    s = str(raw).strip()[:10]
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return s
+    return ""
+
+
+def detect_truncated_ann_windows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    eras: Sequence[tuple[str, str]] = _ANN_ERAS,
+    em_cap_threshold: int = _LEGACY_EM_TRUNC_THRESHOLD,
+    cninfo_cap_threshold: int = _LEGACY_CNINFO_TRUNC_THRESHOLD,
+    boundary_overlap_days: int = _TRUNC_BOUNDARY_OVERLAP_DAYS,
+) -> list[tuple[str, str]]:
+    """Detect legacy multi-year announcement eras that hit pagination caps (newest-first).
+
+    When a cached 6-year era hit Eastmoney's legacy 500-row cap (`>= em_cap_threshold`) or
+    CNINFO's legacy 240-row cap (`>= cninfo_cap_threshold`), reverse-chronological pagination
+    left the newer suffix `(cutoff_d, era_end]` intact while truncating the older prefix
+    `[era_start, min_cached_date]`.
+
+    Returns ONLY the truncated prefix windows `(era_start, cutoff_d)` (with a small positive
+    `boundary_overlap_days` margin clamped to `era_end`) so repair reuses all intact newer
+    cached years with strictly disjoint replacement boundaries and zero duplicates.
+    """
+    overlap = max(0, int(boundary_overlap_days))
+    truncated: list[tuple[str, str]] = []
+    for era_b, era_e in eras:
+        era_dates: list[str] = []
+        is_cninfo = False
+        for row in rows:
+            nd = _extract_row_notice_iso(row)
+            if not nd or nd < era_b or nd > era_e:
+                continue
+            era_dates.append(nd)
+            if str(row.get("art_code") or "").startswith("CNINFO_"):
+                is_cninfo = True
+        thr = int(cninfo_cap_threshold) if is_cninfo else int(em_cap_threshold)
+        if len(era_dates) >= thr:
+            min_d = datetime.date.fromisoformat(min(era_dates))
+            end_d = datetime.date.fromisoformat(era_e)
+            cutoff_d = min(end_d, min_d + datetime.timedelta(days=overlap))
+            truncated.append((era_b, cutoff_d.isoformat()))
+    return truncated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -317,9 +443,15 @@ CN_LONG_MACRO_CATALOG: tuple[CnLongMacroSpec, ...] = (
     CnLongMacroSpec("dgs2", "DGS2", "daily", 1, "US 2Y Treasury Constant Maturity (1976-2023)"),
     CnLongMacroSpec("t10y2y", "T10Y2Y", "daily", 1, "US 10Y-2Y Treasury Spread (1976-2023)"),
     CnLongMacroSpec("dff", "DFF", "daily", 1, "Federal Funds Effective Rate (1954-2023)"),
-    # Monthly China/Global macro series (month_end + 35d conservative PIT lag)
+    # Monthly China/Global macro series (month_end + 35d conservative PIT lag; PBOC M2 +15d)
     CnLongMacroSpec("cn_cpi", "CHNCPIALLMINMEI", "monthly", 35, "China CPI All Items (1993-2023)"),
-    CnLongMacroSpec("cn_m2", "MYAGM2CNM189N", "monthly", 35, "China M2 Money Supply (1998-2023)"),
+    CnLongMacroSpec(
+        "cn_m2",
+        "MYAGM2CNM189N",
+        "monthly",
+        15,
+        "China PBOC M2 YoY Growth % (1999-2023: FRED MYAGM2CNM189N + Eastmoney PBOC M2)",
+    ),
     CnLongMacroSpec(
         "cn_exports", "XTEXVA01CNM667S", "monthly", 35, "China Exports USD (1992-2023)"
     ),
@@ -594,10 +726,11 @@ def parse_eastmoney_financial_tables_pit(
     income_rows: Sequence[Mapping[str, Any]] = (),
     cashflow_rows: Sequence[Mapping[str, Any]] = (),
     cpd_rows: Sequence[Mapping[str, Any]] = (),
+    mainfinadata_rows: Sequence[Mapping[str, Any]] = (),
     processing_buffer_days: int = 1,
     strict_fail_on_2024: bool = False,
 ) -> tuple[dict[str, list[CnPitFundamentalRecord]], PitParseAudit]:
-    """Parse & merge Eastmoney 4 financial tables strictly by `NOTICE_DATE + 1d`.
+    """Parse & merge Eastmoney financial tables strictly by `NOTICE_DATE + 1d`.
 
     Enforces HARD ML4T PIT invariants:
       - Drops EVERY row with `NOTICE_DATE is None` / empty / unparseable (NEVER imputed!).
@@ -605,7 +738,9 @@ def parse_eastmoney_financial_tables_pit(
       - Drops EVERY row with `NOTICE_DATE >= 2024-01-01` OR `REPORT_DATE >= 2024-01-01` OR
         `available_epoch >= 2024-01-01` (raises under `strict_fail_on_2024=True`).
       - Drops EVERY row with `NOTICE_DATE < REPORT_DATE`.
-      - Merges fields from Balance/Income/Cashflow/CPD strictly on
+      - Normalizes `RPT_DMSK_FN_BALANCE.CURRENT_RATIO` from Eastmoney `%` units (`p50~135`)
+        to dimensionless ratio (`v / 100.0`, matching `RPT_F10_FINANCE_MAINFINADATA.LD`).
+      - Merges fields from Balance/Income/Cashflow/CPD/MainFinaData strictly on
         `(code6, available_epoch, report_epoch)`.
     """
     buf_days = max(1, int(processing_buffer_days))
@@ -619,6 +754,7 @@ def parse_eastmoney_financial_tables_pit(
         ("income", income_rows, "REPORT_DATE"),
         ("cashflow", cashflow_rows, "REPORT_DATE"),
         ("cpd", cpd_rows, "REPORTDATE"),
+        ("mainfinadata", mainfinadata_rows, "REPORT_DATE"),
     ]
 
     for tbl_name, rows, rep_col in table_specs:
@@ -678,12 +814,15 @@ def parse_eastmoney_financial_tables_pit(
                     ("TOTAL_LIABILITIES", "total_liabilities"),
                     ("TOTAL_EQUITY", "total_equity"),
                     ("MONETARYFUNDS", "monetary_funds"),
-                    ("CURRENT_RATIO", "current_ratio"),
                     ("DEBT_ASSET_RATIO", "debt_asset_ratio"),
                 ):
                     v = _safe_float(row.get(src_k))
                     if v is not None:
                         slot[dst_k] = v
+                # Eastmoney RPT_DMSK_FN_BALANCE reports CURRENT_RATIO in % (100.0 * LD ratio)
+                v_cr = _safe_float(row.get("CURRENT_RATIO"))
+                if v_cr is not None:
+                    slot["current_ratio"] = v_cr / 100.0
             elif tbl_name == "income":
                 for src_k, dst_k in (
                     ("TOTAL_OPERATE_INCOME", "total_operate_income"),
@@ -710,6 +849,29 @@ def parse_eastmoney_financial_tables_pit(
                 for src_k, dst_k in (
                     ("TOTAL_OPERATE_INCOME", "total_operate_income"),
                     ("PARENT_NETPROFIT", "parent_netprofit"),
+                ):
+                    if dst_k not in slot:
+                        v = _safe_float(row.get(src_k))
+                        if v is not None:
+                            slot[dst_k] = v
+            elif tbl_name == "mainfinadata":
+                # RPT_F10_FINANCE_MAINFINADATA preserves original NOTICE_DATE (p50=31d) for OCF,
+                # BS (including FY 12-31), income, LD (already ratio, NOT %), ZCFZL (%), ROE/EPS.
+                # Populate fields not already supplied by primary tables on the exact same
+                # (code6, available_epoch, report_epoch).
+                for src_k, dst_k in (
+                    ("TOTAL_ASSETS_PK", "total_assets"),
+                    ("LIABILITY", "total_liabilities"),
+                    ("TOTAL_EQUITY_PK", "total_equity"),
+                    ("LD", "current_ratio"),
+                    ("ZCFZL", "debt_asset_ratio"),
+                    ("TOTALOPERATEREVE", "total_operate_income"),
+                    ("PARENTNETPROFIT", "parent_netprofit"),
+                    ("OPERATE_PROFIT_PK", "operate_profit"),
+                    ("NETCASH_OPERATE_PK", "netcash_operate"),
+                    ("EPSJB", "basic_eps"),
+                    ("ROEJQ", "weightavg_roe"),
+                    ("BPS", "bps"),
                 ):
                     if dst_k not in slot:
                         v = _safe_float(row.get(src_k))
@@ -1084,6 +1246,69 @@ def parse_cninfo_announcements_to_rows(
     return out
 
 
+def parse_sse_announcements_to_rows(
+    items: Sequence[Mapping[str, Any]], *, code6: str
+) -> list[dict[str, Any]]:
+    """Convert official Shanghai Stock Exchange (`SSE`) disclosure items to canonical CST rows."""
+    c6 = _normalize_code6(code6)
+    out: list[dict[str, Any]] = []
+    for item in items:
+        raw_d = item.get("SSEDATE") or item.get("SSEDate")
+        if raw_d is None:
+            continue
+        nd = str(raw_d).strip()[:10]
+        if len(nd) != 10 or nd[4] != "-" or nd[7] != "-":
+            continue
+        title = str(item.get("TITLE") or item.get("title") or "").strip()
+        col_name = str(item.get("BULLETIN_TYPE") or item.get("BULLETIN_HEADING") or "").strip()
+        url_rel = str(item.get("URL") or "").strip()
+        if url_rel:
+            stem = Path(url_rel).stem
+            if stem:
+                art_code = f"SSE_{stem}"
+            else:
+                art_code = f"SSE_{hashlib.sha1(url_rel.encode()).hexdigest()[:14]}"
+        else:
+            art_code = ""
+        out.append(
+            {
+                "stock_code": c6,
+                "art_code": art_code,
+                "notice_date": nd,
+                "title": title,
+                "col_name": col_name,
+            }
+        )
+    return out
+
+
+def parse_szse_announcements_to_rows(
+    items: Sequence[Mapping[str, Any]], *, code6: str
+) -> list[dict[str, Any]]:
+    """Convert official Shenzhen Stock Exchange (`SZSE`) disclosure items to canonical CST rows."""
+    c6 = _normalize_code6(code6)
+    out: list[dict[str, Any]] = []
+    for item in items:
+        raw_t = item.get("publishTime")
+        if raw_t is None:
+            continue
+        nd = str(raw_t).strip()[:10]
+        if len(nd) != 10 or nd[4] != "-" or nd[7] != "-":
+            continue
+        title = str(item.get("title") or "").strip()
+        ann_id = str(item.get("annId") or item.get("id") or "").strip()
+        out.append(
+            {
+                "stock_code": c6,
+                "art_code": f"SZSE_{ann_id}" if ann_id else "",
+                "notice_date": nd,
+                "title": title,
+                "col_name": "",
+            }
+        )
+    return out
+
+
 def parse_eastmoney_announcements_pit(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1166,6 +1391,31 @@ def parse_eastmoney_announcements_pit(
 # ---------------------------------------------------------------------------
 
 
+def _match_causal_period_denom(
+    direct_val: float | None,
+    report_epoch: int,
+    known_by_rep: Mapping[int, float],
+    fallback_val: float,
+) -> float:
+    """Select the causally known denominator matching `report_epoch` (strictly <= available)."""
+    if direct_val is not None and math.isfinite(direct_val) and direct_val > 0.0:
+        return float(direct_val)
+    exact = known_by_rep.get(report_epoch)
+    if exact is not None and math.isfinite(exact) and exact > 0.0:
+        return float(exact)
+    best_ep = -(10**9)
+    best_v = math.nan
+    for ep, val in known_by_rep.items():
+        if ep <= report_epoch and ep > best_ep and math.isfinite(val) and val > 0.0:
+            best_ep = ep
+            best_v = float(val)
+    if math.isfinite(best_v):
+        return best_v
+    if math.isfinite(fallback_val) and fallback_val > 0.0:
+        return float(fallback_val)
+    return math.nan
+
+
 def align_cn_pit_fundamentals_to_panel(
     records_by_code6: Mapping[str, Sequence[CnPitFundamentalRecord]],
     tickers: Sequence[str],
@@ -1173,12 +1423,18 @@ def align_cn_pit_fundamentals_to_panel(
 ) -> dict[str, Any]:
     """Align CN Eastmoney PIT fundamentals strictly by `available_epoch = NOTICE_DATE + 1d`.
 
-    Non-retroactive restatement guarantee:
-      - Events are ordered by `(available_epoch, report_epoch)`.
-      - Latest-period accounting state updates ONLY when `r.report_epoch >= latest_report_epoch`
-        (so same-period restatements take effect strictly on their own `NOTICE_DATE + 1d`,
-        newer periods advance causally, and stale comparative rows never overwrite a newer
-        already-announced quarter!).
+    Non-retroactive restatement & independent-stream causality guarantee:
+      - Events are ordered strictly by `(available_epoch, report_epoch)`.
+      - Each accounting stream (Balance Sheet, Cash, Current Ratio, Income, ROE, OCF, EPS)
+        maintains its OWN independent `latest_*_report_epoch` watermark so a newer `cpd` or
+        `balance` quarter NEVER blocks an arriving `cashflow` / `income` / `cpd` / FY-BS row
+        whose `NOTICE_DATE` reflects comparative reporting, while stale comparative rows STILL
+        never overwrite a newer already-announced fiscal period within the same stream!
+      - Annualization factors (`cur_roe_ann_f`, `cur_ocf_ann_f`, `cur_np_ann_f`) are bound
+        exclusively to the report period of the metric itself (NEVER overwritten when another
+        filing omits that metric!), eliminating 4x Q1 / 2x H1 stale-carry distortions.
+      - Ratio denominators (`cur_ocf_assets`, `cur_cash_assets`, `cur_np_eq`, `cur_np_rev`)
+        are matched causally to the metric's OWN report period from causally-disclosed history.
       - `eps_yoy_surprise` compares `BASIC_EPS` against the causally-known same-fiscal-quarter
         prior-year `BASIC_EPS` ALREADY disclosed prior to `r.available_epoch`!
 
@@ -1248,61 +1504,177 @@ def align_cn_pit_fundamentals_to_panel(
         s_ocf_a = np.zeros((n_r,), dtype=np.float64)
         s_eps_surp = np.zeros((n_r,), dtype=np.float64)
         s_valid = np.zeros((n_r,), dtype=bool)
+        s_eff_k = np.full((n_r,), -1, dtype=np.int64)
 
-        latest_rep_ep = -(10**9)
+        # Independent per-stream causal watermarks (prevents cross-table +1yr blocking!)
+        latest_bs_rep_ep = -(10**9)
+        latest_cash_rep_ep = -(10**9)
+        latest_cr_rep_ep = -(10**9)
+        latest_rev_rep_ep = -(10**9)
+        latest_np_rep_ep = -(10**9)
+        latest_ocf_rep_ep = -(10**9)
+        latest_roe_rep_ep = -(10**9)
+        latest_eps_rep_ep = -(10**9)
+
         cur_assets = math.nan
         cur_liab = math.nan
         cur_eq = math.nan
-        cur_cash = math.nan
-        cur_cr = math.nan
         cur_dar = math.nan
+        cur_cash = math.nan
+        cur_cash_assets = math.nan
+        cur_cr = math.nan
         cur_rev = math.nan
         cur_np = math.nan
+        cur_np_ann_f = 1.0
+        cur_np_eq = math.nan
+        cur_np_rev = math.nan
         cur_ocf = math.nan
+        cur_ocf_ann_f = 1.0
+        cur_ocf_assets = math.nan
         cur_roe = math.nan
-        cur_ann_f = 1.0
+        cur_roe_ann_f = 1.0
         cur_eps_surp = 0.0
+        last_eff_k = -1
 
-        # Causally known EPS indexed strictly by (fiscal_year, fiscal_month) as announced
+        # Strictly causal period-indexed lookups populated ONLY as filings arrive
+        known_assets_by_rep: dict[int, float] = {}
+        known_equity_by_rep: dict[int, float] = {}
+        known_rev_by_rep: dict[int, float] = {}
         known_eps_ym: dict[tuple[int, int], float] = {}
 
         for k, r in enumerate(valid_r):
-            rep_dt = _epoch_day_to_date(r.report_epoch)
+            rep_ep = r.report_epoch
+            rep_dt = _epoch_day_to_date(rep_ep)
             ym = (rep_dt.year, rep_dt.month)
+            any_updated = False
 
-            # Update causal YoY EPS surprise using strictly prior-announced same-quarter EPS
+            # Record causally disclosed period-level balance/revenue anchors first
+            if (
+                r.total_assets is not None
+                and math.isfinite(r.total_assets)
+                and r.total_assets > 0.0
+            ):
+                known_assets_by_rep[rep_ep] = float(r.total_assets)
+                if rep_ep == latest_ocf_rep_ep:
+                    cur_ocf_assets = float(r.total_assets)
+                if rep_ep == latest_cash_rep_ep:
+                    cur_cash_assets = float(r.total_assets)
+            if (
+                r.total_equity is not None
+                and math.isfinite(r.total_equity)
+                and r.total_equity > 0.0
+            ):
+                known_equity_by_rep[rep_ep] = float(r.total_equity)
+                if rep_ep == latest_np_rep_ep:
+                    cur_np_eq = float(r.total_equity)
+            if (
+                r.total_operate_income is not None
+                and math.isfinite(r.total_operate_income)
+                and abs(r.total_operate_income) > 1e-6
+            ):
+                known_rev_by_rep[rep_ep] = float(r.total_operate_income)
+                if rep_ep == latest_np_rep_ep:
+                    cur_np_rev = float(r.total_operate_income)
+
+            # 1. Causal YoY EPS surprise (independent EPS watermark)
             if r.basic_eps is not None and math.isfinite(r.basic_eps):
                 prev_yoy_eps = known_eps_ym.get((rep_dt.year - 1, rep_dt.month))
-                if r.report_epoch >= latest_rep_ep and prev_yoy_eps is not None:
-                    raw_surp = (float(r.basic_eps) - prev_yoy_eps) / (abs(prev_yoy_eps) + 0.10)
-                    cur_eps_surp = max(-5.0, min(5.0, raw_surp))
-                # Record EPS causally at this announcement time (available_epoch)
+                if rep_ep >= latest_eps_rep_ep:
+                    latest_eps_rep_ep = rep_ep
+                    if prev_yoy_eps is not None:
+                        raw_surp = (float(r.basic_eps) - prev_yoy_eps) / (abs(prev_yoy_eps) + 0.10)
+                        cur_eps_surp = max(-5.0, min(5.0, raw_surp))
+                    any_updated = True
                 known_eps_ym[ym] = float(r.basic_eps)
 
-            # Update active latest-period accounting state ONLY for same-or-newer fiscal period!
-            if r.report_epoch >= latest_rep_ep:
-                latest_rep_ep = r.report_epoch
-                cur_ann_f = _annualize_ytd_factor(r.report_epoch)
+            # 2. Core Balance Sheet (assets, liabilities, equity, debt/asset ratio)
+            has_bs_core = (
+                (r.total_assets is not None and r.total_assets > 0.0)
+                or (r.total_liabilities is not None and r.total_liabilities >= 0.0)
+                or (r.total_equity is not None)
+                or (r.debt_asset_ratio is not None and r.debt_asset_ratio >= 0.0)
+            )
+            if has_bs_core and rep_ep >= latest_bs_rep_ep:
+                latest_bs_rep_ep = rep_ep
                 if r.total_assets is not None and r.total_assets > 0.0:
                     cur_assets = float(r.total_assets)
                 if r.total_liabilities is not None and r.total_liabilities >= 0.0:
                     cur_liab = float(r.total_liabilities)
                 if r.total_equity is not None:
                     cur_eq = float(r.total_equity)
-                if r.monetary_funds is not None and r.monetary_funds >= 0.0:
-                    cur_cash = float(r.monetary_funds)
-                if r.current_ratio is not None and r.current_ratio >= 0.0:
-                    cur_cr = float(r.current_ratio)
                 if r.debt_asset_ratio is not None and r.debt_asset_ratio >= 0.0:
                     cur_dar = float(r.debt_asset_ratio)
-                if r.total_operate_income is not None:
-                    cur_rev = float(r.total_operate_income)
-                if r.parent_netprofit is not None:
-                    cur_np = float(r.parent_netprofit)
-                if r.netcash_operate is not None:
-                    cur_ocf = float(r.netcash_operate)
-                if r.weightavg_roe is not None:
-                    cur_roe = float(r.weightavg_roe)
+                any_updated = True
+
+            # 3. Monetary Funds / Cash (independent watermark + period-matched assets)
+            if (
+                r.monetary_funds is not None
+                and r.monetary_funds >= 0.0
+                and rep_ep >= latest_cash_rep_ep
+            ):
+                latest_cash_rep_ep = rep_ep
+                cur_cash = float(r.monetary_funds)
+                cur_cash_assets = _match_causal_period_denom(
+                    r.total_assets, rep_ep, known_assets_by_rep, cur_assets
+                )
+                any_updated = True
+
+            # 4. Current Ratio (dimensionless ratio, independent watermark)
+            if (
+                r.current_ratio is not None
+                and r.current_ratio >= 0.0
+                and rep_ep >= latest_cr_rep_ep
+            ):
+                latest_cr_rep_ep = rep_ep
+                cur_cr = float(r.current_ratio)
+                any_updated = True
+
+            # 5. Revenue & Net Profit (independent watermarks + own ann_f + matched rev/eq)
+            if r.total_operate_income is not None and rep_ep >= latest_rev_rep_ep:
+                latest_rev_rep_ep = rep_ep
+                cur_rev = float(r.total_operate_income)
+                any_updated = True
+
+            if r.parent_netprofit is not None and rep_ep >= latest_np_rep_ep:
+                latest_np_rep_ep = rep_ep
+                cur_np = float(r.parent_netprofit)
+                cur_np_ann_f = _annualize_ytd_factor(rep_ep)
+                cur_np_eq = _match_causal_period_denom(
+                    r.total_equity, rep_ep, known_equity_by_rep, cur_eq
+                )
+                if r.total_operate_income is not None and abs(r.total_operate_income) > 1e-6:
+                    cur_np_rev = float(r.total_operate_income)
+                elif rep_ep in known_rev_by_rep:
+                    cur_np_rev = known_rev_by_rep[rep_ep]
+                else:
+                    cur_np_rev = math.nan
+                any_updated = True
+
+            # 6. Operating Cash Flow (independent watermark + own ann_f + own-period assets!)
+            if r.netcash_operate is not None and rep_ep >= latest_ocf_rep_ep:
+                latest_ocf_rep_ep = rep_ep
+                cur_ocf = float(r.netcash_operate)
+                cur_ocf_ann_f = _annualize_ytd_factor(rep_ep)
+                cur_ocf_assets = _match_causal_period_denom(
+                    r.total_assets, rep_ep, known_assets_by_rep, cur_assets
+                )
+                any_updated = True
+
+            # 7. Reported Weighted ROE (independent watermark + OWN cur_roe_ann_f!)
+            # Guard Eastmoney 2005-2009 Q1/Q3 sentinel `WEIGHTAVG_ROE == 0.0` when net profit != 0
+            roe_val = r.weightavg_roe
+            if (
+                roe_val is not None
+                and abs(roe_val) < 1e-12
+                and r.parent_netprofit is not None
+                and abs(r.parent_netprofit) > 1e-3
+            ):
+                roe_val = None
+            if roe_val is not None and rep_ep >= latest_roe_rep_ep:
+                latest_roe_rep_ep = rep_ep
+                cur_roe = float(roe_val)
+                cur_roe_ann_f = _annualize_ytd_factor(rep_ep)
+                any_updated = True
 
             # Compute bounded finite coordinates from causal state at filing k
             has_any = False
@@ -1317,14 +1689,28 @@ def align_cn_pit_fundamentals_to_panel(
                     s_debt_a[k] = max(0.0, min(3.0, cur_liab / cur_assets))
                 elif math.isfinite(cur_dar):
                     s_debt_a[k] = max(0.0, min(3.0, cur_dar / 100.0))
-                if math.isfinite(cur_cash):
-                    s_cash_a[k] = max(0.0, min(2.0, cur_cash / cur_assets))
-                if math.isfinite(cur_ocf):
-                    s_ocf_a[k] = max(-2.0, min(2.0, (cur_ann_f * cur_ocf) / cur_assets))
             elif math.isfinite(cur_dar):
                 has_any = True
                 s_debt_a[k] = max(0.0, min(3.0, cur_dar / 100.0))
                 s_eq_a[k] = max(-2.0, min(2.0, 1.0 - cur_dar / 100.0))
+
+            cash_denom = (
+                cur_cash_assets
+                if (math.isfinite(cur_cash_assets) and cur_cash_assets > 0.0)
+                else cur_assets
+            )
+            if math.isfinite(cur_cash) and math.isfinite(cash_denom) and cash_denom > 0.0:
+                has_any = True
+                s_cash_a[k] = max(0.0, min(2.0, cur_cash / cash_denom))
+
+            ocf_denom = (
+                cur_ocf_assets
+                if (math.isfinite(cur_ocf_assets) and cur_ocf_assets > 0.0)
+                else cur_assets
+            )
+            if math.isfinite(cur_ocf) and math.isfinite(ocf_denom) and ocf_denom > 0.0:
+                has_any = True
+                s_ocf_a[k] = max(-2.0, min(2.0, (cur_ocf_ann_f * cur_ocf) / ocf_denom))
 
             if math.isfinite(cur_cr):
                 has_any = True
@@ -1332,33 +1718,44 @@ def align_cn_pit_fundamentals_to_panel(
 
             if math.isfinite(cur_roe):
                 has_any = True
-                s_roe[k] = max(-2.0, min(2.0, (cur_ann_f * cur_roe) / 100.0))
-            elif math.isfinite(cur_np) and math.isfinite(cur_eq) and cur_eq > 0.0:
-                has_any = True
-                s_roe[k] = max(-2.0, min(2.0, (cur_ann_f * cur_np) / cur_eq))
+                s_roe[k] = max(-2.0, min(2.0, (cur_roe_ann_f * cur_roe) / 100.0))
+            elif math.isfinite(cur_np):
+                eq_denom = cur_np_eq if (math.isfinite(cur_np_eq) and cur_np_eq > 0.0) else cur_eq
+                if math.isfinite(eq_denom) and eq_denom > 0.0:
+                    has_any = True
+                    s_roe[k] = max(-2.0, min(2.0, (cur_np_ann_f * cur_np) / eq_denom))
 
-            if math.isfinite(cur_np) and math.isfinite(cur_rev) and abs(cur_rev) > 1e-6:
+            nm_rev = (
+                cur_np_rev if (math.isfinite(cur_np_rev) and abs(cur_np_rev) > 1e-6) else cur_rev
+            )
+            if math.isfinite(cur_np) and math.isfinite(nm_rev) and abs(nm_rev) > 1e-6:
                 has_any = True
-                s_nm[k] = max(-3.0, min(3.0, cur_np / abs(cur_rev)))
+                s_nm[k] = max(-3.0, min(3.0, cur_np / abs(nm_rev)))
 
             if cur_eps_surp != 0.0:
                 has_any = True
             s_eps_surp[k] = cur_eps_surp
             s_valid[k] = has_any
+            if any_updated and has_any:
+                last_eff_k = k
+            s_eff_k[k] = last_eff_k
 
         # Strict backward PIT join (`available_epoch <= session_epoch`)
         pos = np.searchsorted(avail_eps, sess64, side="right") - 1
-        last_idx = -1
+        last_eff_idx = -1
         for t in range(t_len):
             idx = int(pos[t])
             if idx < 0 or not s_valid[idx]:
                 continue
-            age_d = float(max(0, int(sess64[t]) - int(avail_eps[idx])))
+            eff_idx = int(s_eff_k[idx])
+            if eff_idx < 0:
+                eff_idx = idx
+            age_d = float(max(0, int(sess64[t]) - int(avail_eps[eff_idx])))
             real_mask[t, j] = True
             stale[t, j] = np.float32(age_d)
-            if idx != last_idx:
+            if eff_idx != last_eff_idx:
                 is_fday[t, j] = True
-                last_idx = idx
+                last_eff_idx = eff_idx
             fresh = math.exp(-age_d / 14.0)
             feats[t, j, 0] = np.float32(s_eq_a[idx])
             feats[t, j, 1] = np.float32(s_debt_a[idx])
@@ -1415,6 +1812,7 @@ def align_cn_pit_events_to_panel(
     holder_day = np.zeros((t_len, n_a), dtype=bool)
     holder_obs = np.zeros((t_len, n_a), dtype=bool)
     ann_day = np.zeros((t_len, n_a), dtype=bool)
+    ann_window5_mask = np.zeros((t_len, n_a), dtype=bool)
     event_window_mask = np.zeros((t_len, n_a), dtype=bool)
     ann_window_mask = np.zeros((t_len, n_a), dtype=bool)
     max_avail_ep = -1
@@ -1430,6 +1828,7 @@ def align_cn_pit_events_to_panel(
             "holder_day_mask": holder_day,
             "holder_observed_mask": holder_obs,
             "ann_day_mask": ann_day,
+            "ann_window5_mask": ann_window5_mask,
             "ann_window_mask": ann_window_mask,
             "max_available_epoch": max_avail_ep,
         }
@@ -1605,6 +2004,7 @@ def align_cn_pit_events_to_panel(
                     if rem5 > 0:
                         feats[t, j, 4] = np.float32(cur_int)
                         feats[t, j, 5] = np.float32(cur_snt)
+                        ann_window5_mask[t, j] = True
                         cur_int *= decay_5
                         cur_snt *= decay_5
                         rem5 -= 1
@@ -1625,6 +2025,7 @@ def align_cn_pit_events_to_panel(
         "holder_day_mask": holder_day,
         "holder_observed_mask": holder_obs,
         "ann_day_mask": ann_day,
+        "ann_window5_mask": ann_window5_mask,
         "ann_window_mask": ann_window_mask,
         "max_available_epoch": int(max_avail_ep),
     }
@@ -1633,6 +2034,96 @@ def align_cn_pit_events_to_panel(
 # ---------------------------------------------------------------------------
 # Pre-2006 Long-History China / Asia / Global Macro Closure (`2006` -> ~100%)
 # ---------------------------------------------------------------------------
+
+
+def parse_eastmoney_pboc_m2_pit(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    strict_fail_on_2024: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Parse Eastmoney `RPT_ECONOMY_CURRENCY_SUPPLY` official PBOC M2 YoY % (`< 2024-01-01`)."""
+    by_ym: dict[tuple[int, int], tuple[int, float]] = {}
+    n_dropped_2024 = 0
+    for row in rows:
+        rep_ep = _parse_eastmoney_date_strict(row.get("REPORT_DATE"))
+        if rep_ep is None:
+            continue
+        if rep_ep >= PRE_2024_EPOCH_DAY_LIMIT:
+            n_dropped_2024 += 1
+            if strict_fail_on_2024:
+                raise SealedHoldoutViolationError(
+                    f"Eastmoney PBOC M2 >=2024 seal violation: report={_epoch_day_to_iso(rep_ep)}"
+                )
+            continue
+        yoy = _safe_float(row.get("BASIC_CURRENCY_SAME"))
+        if yoy is None or not math.isfinite(yoy):
+            continue
+        d = _epoch_day_to_date(rep_ep)
+        m_first_ep = (datetime.date(d.year, d.month, 1) - _EPOCH_ORIGIN).days
+        by_ym[(d.year, d.month)] = (m_first_ep, float(yoy))
+
+    if not by_ym:
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float64), n_dropped_2024
+    ordered = [by_ym[k] for k in sorted(by_ym)]
+    eps = np.asarray([p[0] for p in ordered], dtype=np.int64)
+    vals = np.asarray([p[1] for p in ordered], dtype=np.float64)
+    return eps, vals, n_dropped_2024
+
+
+def build_spliced_pboc_cn_m2_yoy(
+    fred_obs_epochs: np.ndarray | None,
+    fred_values: np.ndarray | None,
+    em_obs_epochs: np.ndarray | None,
+    em_yoy_values: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build continuous official PBOC CN M2 YoY % (`1999-12..2023-12`, strictly `< 2024-01-01`).
+
+    Combines pre-2008 YoY % computed from FRED `MYAGM2CNM189N` (exact PBOC M2 stock) with
+    official PBOC comparable-basis YoY % (`BASIC_CURRENCY_SAME`) from Eastmoney Datacenter
+    `RPT_ECONOMY_CURRENCY_SUPPLY` (`2008-01..2023-12`). Both series agree to `0.004 pp` at the
+    `2008-01` handoff (`18.876%` vs `18.88%`).
+    """
+    yoy_by_ym: dict[tuple[int, int], tuple[int, float]] = {}
+
+    if fred_obs_epochs is not None and fred_values is not None and len(fred_obs_epochs) > 0:
+        fred_by_ym: dict[tuple[int, int], tuple[int, float]] = {}
+        for ep_raw, v_raw in zip(fred_obs_epochs, fred_values, strict=True):
+            ep = int(ep_raw)
+            v = float(v_raw)
+            if ep >= PRE_2024_EPOCH_DAY_LIMIT or not math.isfinite(v) or v <= 0.0:
+                continue
+            d = _epoch_day_to_date(ep)
+            m_first_ep = (datetime.date(d.year, d.month, 1) - _EPOCH_ORIGIN).days
+            fred_by_ym[(d.year, d.month)] = (m_first_ep, v)
+        for (y, m), (m_ep, v_now) in sorted(fred_by_ym.items()):
+            prev = fred_by_ym.get((y - 1, m))
+            if prev is not None and prev[1] > 0.0:
+                yoy_pct = 100.0 * (v_now / prev[1] - 1.0)
+                if math.isfinite(yoy_pct):
+                    yoy_by_ym[(y, m)] = (m_ep, float(yoy_pct))
+
+    if em_obs_epochs is not None and em_yoy_values is not None and len(em_obs_epochs) > 0:
+        for ep_raw, v_raw in zip(em_obs_epochs, em_yoy_values, strict=True):
+            ep = int(ep_raw)
+            v = float(v_raw)
+            if ep >= PRE_2024_EPOCH_DAY_LIMIT or not math.isfinite(v):
+                continue
+            d = _epoch_day_to_date(ep)
+            m_first_ep = (datetime.date(d.year, d.month, 1) - _EPOCH_ORIGIN).days
+            yoy_by_ym[(d.year, d.month)] = (m_first_ep, v)
+
+    if not yoy_by_ym:
+        if fred_obs_epochs is not None and fred_values is not None and len(fred_obs_epochs) > 0:
+            return np.asarray(fred_obs_epochs, dtype=np.int64), np.asarray(
+                fred_values, dtype=np.float64
+            )
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float64)
+
+    ordered = [yoy_by_ym[k] for k in sorted(yoy_by_ym)]
+    return (
+        np.asarray([p[0] for p in ordered], dtype=np.int64),
+        np.asarray([p[1] for p in ordered], dtype=np.float64),
+    )
 
 
 def _macro_available_epoch(
@@ -1645,7 +2136,7 @@ def _macro_available_epoch(
     if frequency == "monthly":
         last_dom = calendar.monthrange(d.year, d.month)[1]
         m_end = datetime.date(d.year, d.month, last_dom)
-        avail_d = m_end + datetime.timedelta(days=max(35, int(pit_lag_days)))
+        avail_d = m_end + datetime.timedelta(days=max(15, int(pit_lag_days)))
         return (avail_d - _EPOCH_ORIGIN).days
     # quarterly
     q_end_m = ((d.month - 1) // 3 + 1) * 3
@@ -1664,8 +2155,14 @@ def _align_single_long_macro_series(
     pit_lag_days: int,
     surprise_window: int = 12,
     surprise_halflife: float = 10.0,
+    max_stale_days: int = 90,
 ) -> dict[str, np.ndarray]:
-    """Strictly PIT-align one long-history macro series onto `ext_epochs`."""
+    """Strictly PIT-align one long-history macro series onto `ext_epochs`.
+
+    Surprise carry decays exponentially with ZERO eternal floor and is hard-capped to `0.0`
+    once calendar staleness exceeds `max_stale_days` (default `90` days) so discontinued
+    series can never disguise themselves as frozen non-zero constants.
+    """
     t_ext = int(len(ext_epochs))
     vals_out = np.full((t_ext,), np.nan, dtype=np.float64)
     obs_out = np.zeros((t_ext,), dtype=bool)
@@ -1701,6 +2198,8 @@ def _align_single_long_macro_series(
 
     pos = np.searchsorted(avail_s, ext_epochs, side="right") - 1
     decay_k = math.log(2.0) / max(1.0, float(surprise_halflife))
+    stale_cap = max(1, int(max_stale_days))
+    taper_start = max(0.0, float(stale_cap) - 30.0)
     last_i = -1
     sessions_since = 0
     for t in range(t_ext):
@@ -1714,10 +2213,18 @@ def _align_single_long_macro_series(
             sessions_since = 0
         else:
             sessions_since += 1
-        # Keep gentle floor (0.15) on carried release surprise so monthly/quarterly channels
-        # retain causal regime sign between releases without decaying to exact 0.0!
-        decay_wt = 0.15 + 0.85 * math.exp(-decay_k * float(sessions_since))
-        surp_out[t] = float(rel_z[idx]) * decay_wt
+        cal_age = max(0, int(ext_epochs[t]) - int(avail_s[idx]))
+        if cal_age > stale_cap:
+            surp_out[t] = 0.0
+            continue
+        base_wt = math.exp(-decay_k * float(sessions_since))
+        if float(cal_age) > taper_start and float(stale_cap) > taper_start:
+            taper = max(
+                0.0, 1.0 - (float(cal_age) - taper_start) / (float(stale_cap) - taper_start)
+            )
+        else:
+            taper = 1.0
+        surp_out[t] = float(rel_z[idx]) * base_wt * taper
 
     return {"values": vals_out, "observed": obs_out, "release_surprise": surp_out}
 
@@ -1915,9 +2422,10 @@ def build_cn_long_macro_pre2006(
 class CnEastmoneyPitHarvester:
     """Polite, rate-limited, resumable public harvester for Eastmoney & FRED CN PIT data.
 
-    Uses only Python stdlib + `curl --http1.1 --compressed` (injectable `fetcher` for
-    hermetic offline tests), bounded concurrency (`max_workers=6`), exponential backoff,
-    and per-ticker persistent gzip-JSON resume cache!
+    Uses only Python stdlib (`http.client` HTTP/1.1 keep-alive + `curl` fallback, with
+    injectable `fetcher` / `post_fetcher` for hermetic offline tests), bounded concurrency,
+    exponential backoff, adaptive recursive date-window splitting (eliminating pagination
+    truncation caps), and per-ticker persistent gzip-JSON resume + incremental repair cache!
     """
 
     def __init__(
@@ -1929,17 +2437,29 @@ class CnEastmoneyPitHarvester:
         max_retries: int = 4,
         timeout_s: float = 25.0,
         batch_size: int = 4,
-        ann_max_pages_per_era: int = 6,
-        ann_source: Literal["eastmoney", "cninfo"] = "eastmoney",
+        ann_max_pages_per_era: int = 10,
+        ann_source: Literal["eastmoney", "cninfo", "exchange"] = "eastmoney",
+        ann_fallback: bool = True,
+        min_request_interval_s: float = 0.22,
+        ann_legacy_em_cap_threshold: int = _LEGACY_EM_TRUNC_THRESHOLD,
+        ann_legacy_cninfo_cap_threshold: int = _LEGACY_CNINFO_TRUNC_THRESHOLD,
         readonly_fred_cache_dirs: Sequence[Path | str] = (),
         strict_fail_on_2024: bool = False,
         fetcher: Callable[[str, Mapping[str, str], float], bytes] | None = None,
+        post_fetcher: Callable[[str, str, Mapping[str, str], float], bytes] | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.dc_cache_dir = self.cache_dir / "raw_cache" / "per_ticker_dc"
+        self.mainfinadata_cache_dir = self.cache_dir / "raw_cache" / "per_ticker_mainfinadata"
         self.ann_cache_dir = self.cache_dir / "raw_cache" / "per_ticker_ann"
         self.macro_cache_dir = self.cache_dir / "raw_cache" / "macro_fred"
-        for d in (self.cache_dir, self.dc_cache_dir, self.ann_cache_dir, self.macro_cache_dir):
+        for d in (
+            self.cache_dir,
+            self.dc_cache_dir,
+            self.mainfinadata_cache_dir,
+            self.ann_cache_dir,
+            self.macro_cache_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
         self.offline = bool(offline)
         self.max_workers = max(1, min(12, int(max_workers)))
@@ -1947,14 +2467,104 @@ class CnEastmoneyPitHarvester:
         self.timeout_s = float(timeout_s)
         self.batch_size = max(1, min(8, int(batch_size)))
         self.ann_max_pages_per_era = max(1, int(ann_max_pages_per_era))
-        self.ann_source: Literal["eastmoney", "cninfo"] = ann_source
+        self.ann_source: Literal["eastmoney", "cninfo", "exchange"] = ann_source
+        self.ann_fallback = bool(ann_fallback)
+        self.min_request_interval_s = max(0.0, float(min_request_interval_s))
+        self.ann_legacy_em_cap_threshold = max(1, int(ann_legacy_em_cap_threshold))
+        self.ann_legacy_cninfo_cap_threshold = max(1, int(ann_legacy_cninfo_cap_threshold))
         self.readonly_fred_cache_dirs: tuple[Path, ...] = tuple(
             Path(p) for p in readonly_fred_cache_dirs
         )
         self.strict_fail_on_2024 = bool(strict_fail_on_2024)
-        self._fetcher = fetcher if fetcher is not None else self._default_curl_fetch
+        self._has_custom_fetcher = fetcher is not None
+        self._fetcher = fetcher if fetcher is not None else self._default_https_get
+        self._post_fetcher = post_fetcher
+        self._ssl_ctx = ssl.create_default_context()
+        self._tls = threading.local()
+        self._host_rate_lock = threading.Lock()
+        self._host_next_ts: dict[str, float] = {}
         self._print_lock = threading.Lock()
         self._cninfo_org_map: dict[str, str] | None = None
+
+    def _throttle_host(self, host: str) -> None:
+        if self.min_request_interval_s <= 0.0:
+            return
+        with self._host_rate_lock:
+            now = time.monotonic()
+            next_ok = self._host_next_ts.get(host, 0.0)
+            wait = next_ok - now
+            scheduled = max(now, next_ok) + self.min_request_interval_s
+            self._host_next_ts[host] = scheduled
+        if wait > 0.0:
+            time.sleep(wait)
+
+    def _https_keepalive_request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        timeout_s: float,
+        *,
+        body: bytes | str | None = None,
+    ) -> bytes:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"Only HTTPS endpoints permitted; got {url!r}")
+        host = parsed.hostname
+        self._throttle_host(host)
+        port = parsed.port or 443
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        conns: dict[tuple[str, int], http.client.HTTPSConnection] | None = getattr(
+            self._tls, "conns", None
+        )
+        if conns is None:
+            conns = {}
+            self._tls.conns = conns
+        key = (host, port)
+        conn = conns.get(key)
+        if conn is None:
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=timeout_s, context=self._ssl_ctx
+            )
+            conns[key] = conn
+
+        req_headers = dict(headers)
+        req_headers.setdefault("Accept-Encoding", "gzip")
+        req_headers.setdefault("Connection", "keep-alive")
+        try:
+            conn.request(method, target, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200 or not raw:
+                raise OSError(
+                    f"HTTPS {method} status={resp.status} bytes={len(raw)} for {url[:120]}"
+                )
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            if "gzip" in enc:
+                raw = gzip.decompress(raw)
+            return raw
+        except Exception:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            conns.pop(key, None)
+            raise
+
+    def _default_https_get(
+        self, url: str, headers: Mapping[str, str], timeout_s: float
+    ) -> bytes:
+        return self._https_keepalive_request("GET", url, headers, timeout_s)
+
+    def _default_https_post(
+        self, url: str, form_data: str, headers: Mapping[str, str], timeout_s: float
+    ) -> bytes:
+        return self._https_keepalive_request(
+            "POST", url, headers, timeout_s, body=form_data.encode("utf-8")
+        )
 
     @staticmethod
     def _default_curl_fetch(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
@@ -1994,11 +2604,10 @@ class CnEastmoneyPitHarvester:
                     time.sleep(min(8.0, delay))
         raise OSError(f"Exhausted {self.max_retries} retries for {url[:120]}: {last_err}")
 
-    def _fetch_datacenter_table_for_codes(
-        self, table_key: str, codes6: Sequence[str], *, page_size: int = 500
+    def _fetch_datacenter_spec_for_codes(
+        self, spec: Mapping[str, str], codes6: Sequence[str], *, page_size: int = 500
     ) -> dict[str, list[dict[str, Any]]]:
-        """Fetch all pages of one Eastmoney Datacenter table for 1..N stock codes."""
-        spec = EASTMONEY_DATACENTER_TABLES[table_key]
+        """Fetch all pages of one Eastmoney Datacenter table spec for 1..N stock codes."""
         headers = {
             "User-Agent": _DEFAULT_USER_AGENT,
             "Referer": "https://data.eastmoney.com/",
@@ -2044,6 +2653,112 @@ class CnEastmoneyPitHarvester:
                 break
             page += 1
         return grouped
+
+    def _fetch_datacenter_table_for_codes(
+        self, table_key: str, codes6: Sequence[str], *, page_size: int = 500
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch all pages of one Eastmoney Datacenter table for 1..N stock codes."""
+        return self._fetch_datacenter_spec_for_codes(
+            EASTMONEY_DATACENTER_TABLES[table_key], codes6, page_size=page_size
+        )
+
+    def harvest_mainfinadata_all_tickers(
+        self,
+        tickers: Sequence[str],
+        *,
+        progress_every: int = 100,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Harvest Eastmoney `RPT_F10_FINANCE_MAINFINADATA` (true `NOTICE_DATE`) with resume."""
+        codes_all = sorted({_normalize_code6(t) for t in tickers if len(_normalize_code6(t)) == 6})
+        missing_codes = [
+            c for c in codes_all if not (self.mainfinadata_cache_dir / f"{c}.json.gz").is_file()
+        ]
+        n_cached = len(codes_all) - len(missing_codes)
+        n_fetched_ok = 0
+        n_failed = 0
+        failed_codes: list[str] = []
+
+        if missing_codes and not self.offline:
+            mf_batch = max(1, min(8, self.batch_size * 2))
+            batches = [
+                missing_codes[i : i + mf_batch] for i in range(0, len(missing_codes), mf_batch)
+            ]
+
+            def _run_mf_batch(batch_codes: list[str]) -> tuple[list[str], list[str]]:
+                ok_c: list[str] = []
+                bad_c: list[str] = []
+                try:
+                    grouped = self._fetch_datacenter_spec_for_codes(
+                        EASTMONEY_MAINFINADATA_TABLE, batch_codes, page_size=500
+                    )
+                    for c in batch_codes:
+                        self._save_gz_json_atomic(
+                            self.mainfinadata_cache_dir / f"{c}.json.gz", grouped.get(c, [])
+                        )
+                        ok_c.append(c)
+                    return ok_c, bad_c
+                except Exception:  # noqa: BLE001
+                    pass
+
+                for c in batch_codes:
+                    try:
+                        one = self._fetch_datacenter_spec_for_codes(
+                            EASTMONEY_MAINFINADATA_TABLE, [c], page_size=200
+                        )
+                        self._save_gz_json_atomic(
+                            self.mainfinadata_cache_dir / f"{c}.json.gz", one.get(c, [])
+                        )
+                        ok_c.append(c)
+                    except Exception:  # noqa: BLE001
+                        bad_c.append(c)
+                return ok_c, bad_c
+
+            t0 = time.monotonic()
+            done_cnt = n_cached
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futs = [pool.submit(_run_mf_batch, b) for b in batches]
+                for fut in as_completed(futs):
+                    ok_c, bad_c = fut.result()
+                    n_fetched_ok += len(ok_c)
+                    n_failed += len(bad_c)
+                    failed_codes.extend(bad_c)
+                    done_cnt += len(ok_c) + len(bad_c)
+                    if progress_every > 0 and (
+                        done_cnt % progress_every < mf_batch or done_cnt == len(codes_all)
+                    ):
+                        dt = time.monotonic() - t0
+                        with self._print_lock:
+                            print(
+                                f"[MAINFINADATA] {done_cnt}/{len(codes_all)} "
+                                f"(ok={n_fetched_ok}, cached={n_cached}, "
+                                f"fail={n_failed}, {dt:.1f}s)",
+                                flush=True,
+                            )
+
+        all_rows: list[dict[str, Any]] = []
+        n_loaded = 0
+        for c in codes_all:
+            p = self.mainfinadata_cache_dir / f"{c}.json.gz"
+            if not p.is_file():
+                continue
+            try:
+                rows = self._load_gz_json(p)
+                n_loaded += 1
+                if isinstance(rows, list):
+                    all_rows.extend(rows)
+            except (OSError, ValueError):
+                continue
+
+        stats = {
+            "n_tickers_requested": len(codes_all),
+            "n_tickers_loaded": n_loaded,
+            "n_from_cache": n_cached,
+            "n_fetched_ok": n_fetched_ok,
+            "n_failed": n_failed,
+            "failed_codes": sorted(failed_codes),
+            "total_raw_rows": len(all_rows),
+        }
+        return all_rows, stats
 
     def _save_gz_json_atomic(self, path: Path, payload: Any) -> None:
         tmp = path.with_name(f"{path.name}.tmp.{threading.get_ident()}")
@@ -2189,197 +2904,640 @@ class CnEastmoneyPitHarvester:
         return out
 
     def _post_form_with_retry(self, url: str, form_data: str) -> bytes:
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": _DEFAULT_USER_AGENT,
+        }
+        return self._post_body_with_retry(url, form_data, headers=headers)
+
+    def _post_body_with_retry(
+        self, url: str, body_text: str, *, headers: Mapping[str, str]
+    ) -> bytes:
+        post_fn = (
+            self._post_fetcher if self._post_fetcher is not None else self._default_https_post
+        )
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                cmd = [
-                    "curl",
-                    "--http1.1",
-                    "-fsSL",
-                    "--proto",
-                    "=https",
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    str(int(math.ceil(self.timeout_s))),
-                    "-X",
-                    "POST",
-                    "-H",
-                    "Content-Type: application/x-www-form-urlencoded",
-                    "-H",
-                    f"User-Agent: {_DEFAULT_USER_AGENT}",
-                    "-d",
-                    form_data,
-                    url,
-                ]
-                res = subprocess.run(cmd, capture_output=True, check=False)
-                if res.returncode == 0 and res.stdout:
-                    return res.stdout
-                err_s = res.stderr.decode("utf-8", errors="replace").strip()[:120]
-                raise OSError(f"CNINFO POST failed rc={res.returncode}: {err_s}")
+                return post_fn(url, body_text, headers, self.timeout_s)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(8.0, 0.55 * (2.0**attempt) + random.uniform(0.05, 0.35)))
-        raise OSError(f"Exhausted {self.max_retries} CNINFO POST retries: {last_err}")
+        raise OSError(f"Exhausted {self.max_retries} POST retries for {url[:100]}: {last_err}")
 
-    def _fetch_announcements_one_ticker_cninfo(self, code6: str) -> list[dict[str, Any]]:
-        """Fetch era-sliced official CSRC CNINFO disclosures (`2006..2023`) for one CN stock."""
-        org_map = self._load_cninfo_org_map()
-        org_id = org_map.get(code6)
-        if not org_id:
-            return []
-        is_sh = code6.startswith(("6", "9"))
-        column = "sse" if is_sh else "szse"
-        plate = "sh" if is_sh else "sz"
+    def _fetch_announcements_window_sse(
+        self,
+        code6: str,
+        begin_t: str,
+        end_t: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch one inclusive SSE date window exhaustively via recursive window splitting.
 
-        compact_rows: list[dict[str, Any]] = []
-        seen_art: set[str] = set()
-        for begin_t, end_t in _ANN_ERAS:
-            page = 1
-            while page <= self.ann_max_pages_per_era:
-                form = urllib.parse.urlencode(
-                    {
-                        "stock": f"{code6},{org_id}",
-                        "tabName": "fulltext",
-                        "pageSize": 30,
-                        "pageNum": page,
-                        "column": column,
-                        "plate": plate,
-                        "seDate": f"{begin_t}~{end_t}",
-                        "isHLtitle": "false",
-                    }
+        SSE enforces a 3-year maximum query span (`<= 1,090` days), so wider windows are
+        split first on calendar-year boundaries before querying page 1.
+        """
+        b_d = datetime.date.fromisoformat(begin_t[:10])
+        e_d = datetime.date.fromisoformat(end_t[:10])
+        if (e_d - b_d).days > _SSE_MAX_SPAN_DAYS:
+            halves = split_date_window(begin_t, end_t)
+            if halves is not None:
+                (lb, le), (rb, re) = halves
+                r_rows, r_splits = self._fetch_announcements_window_sse(code6, rb, re)
+                l_rows, l_splits = self._fetch_announcements_window_sse(code6, lb, le)
+                return self._dedup_ann_rows(r_rows + l_rows), 1 + r_splits + l_splits
+
+        headers = {
+            "User-Agent": _DEFAULT_USER_AGENT,
+            "Referer": "https://www.sse.com.cn/",
+        }
+        page_size = _SSE_ANN_PAGE_SIZE
+        cap_pages = min(self.ann_max_pages_per_era, _SSE_SERVER_MAX_PAGES)
+        window_rows: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        page = 1
+        need_split = False
+
+        while page <= cap_pages:
+            qs = urllib.parse.urlencode(
+                {
+                    "isPagination": "true",
+                    "productId": code6,
+                    "keyWord": "",
+                    "securityType": "0101,120100,020100,020200,120200",
+                    "reportType2": "",
+                    "reportType": "ALL",
+                    "beginDate": begin_t,
+                    "endDate": end_t,
+                    "pageHelp.pageSize": page_size,
+                    "pageHelp.pageCount": 50,
+                    "pageHelp.pageNo": page,
+                    "pageHelp.beginPage": page,
+                    "pageHelp.cacheSize": 1,
+                    "pageHelp.endPage": page + 4,
+                }
+            )
+            raw = self._fetch_with_retry(f"{_SSE_ANN_QUERY_URL}?{qs}", headers=headers)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            ph = obj.get("pageHelp") or {}
+            items = ph.get("data") or obj.get("result") or []
+            total = int(ph.get("total") or 0)
+
+            if not items:
+                break
+
+            if page == 1 and total > cap_pages * page_size:
+                if split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                    break
+
+            for row in parse_sse_announcements_to_rows(items, code6=code6):
+                nd = _extract_row_notice_iso(row)
+                if nd and (nd < begin_t or nd > end_t):
+                    continue
+                dk = row["art_code"] or f"{row['notice_date']}:{row['title'][:80]}"
+                if dk in seen_local:
+                    continue
+                seen_local.add(dk)
+                window_rows.append(row)
+
+            if (total > 0 and page * page_size >= total) or len(items) < page_size:
+                break
+            if page == cap_pages:
+                if (
+                    total == 0 or page * page_size < total or len(items) >= page_size
+                ) and split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                break
+            page += 1
+
+        if need_split:
+            halves = split_date_window(begin_t, end_t)
+            if halves is not None:
+                (lb, le), (rb, re) = halves
+                r_rows, r_splits = self._fetch_announcements_window_sse(code6, rb, re)
+                l_rows, l_splits = self._fetch_announcements_window_sse(code6, lb, le)
+                return self._dedup_ann_rows(r_rows + l_rows), 1 + r_splits + l_splits
+
+        return window_rows, 0
+
+    def _fetch_announcements_window_szse(
+        self,
+        code6: str,
+        begin_t: str,
+        end_t: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch one inclusive SZSE date window exhaustively via recursive window splitting."""
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": _DEFAULT_USER_AGENT,
+            "Referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+            "X-Request-Type": "ajax",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        page_size = _SZSE_ANN_PAGE_SIZE
+        cap_pages = min(self.ann_max_pages_per_era, _SZSE_SERVER_MAX_PAGES)
+        window_rows: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        page = 1
+        need_split = False
+
+        while page <= cap_pages:
+            payload = json.dumps(
+                {
+                    "seDate": [begin_t, end_t],
+                    "stock": [code6],
+                    "channelCode": ["listedNotice_disc"],
+                    "pageSize": page_size,
+                    "pageNum": page,
+                },
+                separators=(",", ":"),
+            )
+            url = f"{_SZSE_ANN_QUERY_URL}?random={random.random():.8f}"
+            raw = self._post_body_with_retry(url, payload, headers=headers)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            items = obj.get("data") or []
+            total = int(obj.get("announceCount") or 0)
+
+            if not items:
+                break
+
+            if page == 1 and total > cap_pages * page_size:
+                if split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                    break
+
+            for row in parse_szse_announcements_to_rows(items, code6=code6):
+                nd = _extract_row_notice_iso(row)
+                if nd and (nd < begin_t or nd > end_t):
+                    continue
+                dk = row["art_code"] or f"{row['notice_date']}:{row['title'][:80]}"
+                if dk in seen_local:
+                    continue
+                seen_local.add(dk)
+                window_rows.append(row)
+
+            if (total > 0 and page * page_size >= total) or len(items) < page_size:
+                break
+            if page == cap_pages:
+                if (
+                    total == 0 or page * page_size < total or len(items) >= page_size
+                ) and split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                break
+            page += 1
+
+        if need_split:
+            halves = split_date_window(begin_t, end_t)
+            if halves is not None:
+                (lb, le), (rb, re) = halves
+                r_rows, r_splits = self._fetch_announcements_window_szse(code6, rb, re)
+                l_rows, l_splits = self._fetch_announcements_window_szse(code6, lb, le)
+                return self._dedup_ann_rows(r_rows + l_rows), 1 + r_splits + l_splits
+
+        return window_rows, 0
+
+    def _fetch_announcements_window_cninfo(
+        self,
+        code6: str,
+        org_id: str,
+        column: str,
+        plate: str,
+        begin_t: str,
+        end_t: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch one inclusive CNINFO date window exhaustively via recursive window splitting."""
+        page_size = _CNINFO_ANN_PAGE_SIZE
+        cap_pages = min(self.ann_max_pages_per_era, _CNINFO_SERVER_MAX_PAGES)
+        window_rows: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        page = 1
+        need_split = False
+
+        while page <= cap_pages:
+            form = urllib.parse.urlencode(
+                {
+                    "stock": f"{code6},{org_id}",
+                    "tabName": "fulltext",
+                    "pageSize": page_size,
+                    "pageNum": page,
+                    "column": column,
+                    "plate": plate,
+                    "seDate": f"{begin_t}~{end_t}",
+                    "isHLtitle": "false",
+                }
+            )
+            raw = self._post_form_with_retry(_CNINFO_ANN_QUERY_URL, form)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            anns = obj.get("announcements") or []
+            total = int(obj.get("totalAnnouncement") or 0)
+            has_more = bool(obj.get("hasMore"))
+
+            if not anns:
+                break
+
+            # On page 1, immediately split oversized windows without wasting pages 2..cap_pages
+            if page == 1 and (
+                total > cap_pages * page_size or total >= _CNINFO_TOTAL_CAP_TRIGGER
+            ):
+                if split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                    break
+
+            for row in parse_cninfo_announcements_to_rows(anns, code6=code6):
+                nd = _extract_row_notice_iso(row)
+                if nd and (nd < begin_t or nd > end_t):
+                    continue
+                dk = row["art_code"] or f"{row['notice_date']}:{row['title'][:80]}"
+                if dk in seen_local:
+                    continue
+                seen_local.add(dk)
+                window_rows.append(row)
+
+            if (total > 0 and page * page_size >= total) or len(anns) < page_size:
+                break
+            if page == cap_pages:
+                if (
+                    has_more
+                    or total == 0
+                    or page * page_size < total
+                    or len(anns) >= page_size
+                ) and split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                break
+            page += 1
+
+        if need_split:
+            halves = split_date_window(begin_t, end_t)
+            if halves is not None:
+                (lb, le), (rb, re) = halves
+                r_rows, r_splits = self._fetch_announcements_window_cninfo(
+                    code6, org_id, column, plate, rb, re
                 )
-                raw = self._post_form_with_retry(_CNINFO_ANN_QUERY_URL, form)
-                obj = json.loads(raw.decode("utf-8", errors="replace"))
-                anns = obj.get("announcements") or []
-                total = int(obj.get("totalAnnouncement") or 0)
-                if not anns:
-                    break
-                for row in parse_cninfo_announcements_to_rows(anns, code6=code6):
-                    dk = row["art_code"] or f"{row['notice_date']}:{row['title'][:80]}"
-                    if dk in seen_art:
-                        continue
-                    seen_art.add(dk)
-                    compact_rows.append(row)
-                if page * 30 >= total or len(anns) < 30:
-                    break
-                page += 1
-        return compact_rows
+                l_rows, l_splits = self._fetch_announcements_window_cninfo(
+                    code6, org_id, column, plate, lb, le
+                )
+                return self._dedup_ann_rows(r_rows + l_rows), 1 + r_splits + l_splits
 
-    def _fetch_announcements_one_ticker(self, code6: str) -> list[dict[str, Any]]:
-        """Fetch era-sliced CSRC statutory announcements (`2006..2023`) for one CN stock."""
-        if self.ann_source == "cninfo":
-            return self._fetch_announcements_one_ticker_cninfo(code6)
+        return window_rows, 0
+
+    def _fetch_announcements_window_eastmoney(
+        self,
+        code6: str,
+        begin_t: str,
+        end_t: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch one inclusive Eastmoney date window exhaustively via recursive window splitting."""
         headers = {
             "User-Agent": _DEFAULT_USER_AGENT,
             "Referer": "https://data.eastmoney.com/",
         }
-        compact_rows: list[dict[str, Any]] = []
-        seen_art: set[str] = set()
-        for begin_t, end_t in _ANN_ERAS:
-            page = 1
-            while page <= self.ann_max_pages_per_era:
-                qs = urllib.parse.urlencode(
+        page_size = _EASTMONEY_ANN_PAGE_SIZE
+        cap_pages = min(self.ann_max_pages_per_era, _EASTMONEY_SERVER_MAX_PAGES)
+        window_rows: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        page = 1
+        need_split = False
+
+        while page <= cap_pages:
+            qs = urllib.parse.urlencode(
+                {
+                    "sr": -1,
+                    "page_size": page_size,
+                    "page_index": page,
+                    "ann_type": "A",
+                    "stock_list": code6,
+                    "f_node": "0",
+                    "s_node": "0",
+                    "begin_time": begin_t,
+                    "end_time": end_t,
+                }
+            )
+            raw = self._fetch_with_retry(f"{_EASTMONEY_ANN_BASE}?{qs}", headers=headers)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            data = obj.get("data") or {}
+            lst = data.get("list") or []
+            total_hits = int(data.get("total_hits") or 0)
+
+            if not lst:
+                break
+
+            # On page 1, immediately split oversized windows without wasting pages 2..cap_pages
+            if page == 1 and total_hits > cap_pages * page_size:
+                if split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                    break
+
+            for item in lst:
+                art_code = str(item.get("art_code") or "").strip()
+                nd = item.get("notice_date")
+                nd_iso = str(nd or "").strip()[:10]
+                if len(nd_iso) == 10 and nd_iso[4] == "-" and nd_iso[7] == "-":
+                    if nd_iso < begin_t or nd_iso > end_t:
+                        continue
+                title = str(item.get("title") or item.get("title_ch") or "").strip()
+                cols = item.get("columns")
+                col_name = (
+                    str(cols[0].get("column_name") or "").strip()
+                    if isinstance(cols, list) and cols and isinstance(cols[0], Mapping)
+                    else ""
+                )
+                dedup_k = art_code or f"{nd}:{title[:80]}"
+                if dedup_k in seen_local:
+                    continue
+                seen_local.add(dedup_k)
+                window_rows.append(
                     {
-                        "sr": -1,
-                        "page_size": 100,
-                        "page_index": page,
-                        "ann_type": "A",
-                        "stock_list": code6,
-                        "f_node": "0",
-                        "s_node": "0",
-                        "begin_time": begin_t,
-                        "end_time": end_t,
+                        "stock_code": code6,
+                        "art_code": art_code,
+                        "notice_date": nd,
+                        "title": title,
+                        "col_name": col_name,
                     }
                 )
-                raw = self._fetch_with_retry(f"{_EASTMONEY_ANN_BASE}?{qs}", headers=headers)
-                obj = json.loads(raw.decode("utf-8", errors="replace"))
-                data = obj.get("data") or {}
-                lst = data.get("list") or []
-                total_hits = int(data.get("total_hits") or 0)
-                if not lst:
-                    break
-                for item in lst:
-                    art_code = str(item.get("art_code") or "").strip()
-                    nd = item.get("notice_date")
-                    title = str(item.get("title") or item.get("title_ch") or "").strip()
-                    cols = item.get("columns")
-                    col_name = (
-                        str(cols[0].get("column_name") or "").strip()
-                        if isinstance(cols, list) and cols and isinstance(cols[0], Mapping)
-                        else ""
-                    )
-                    dedup_k = art_code or f"{nd}:{title[:80]}"
-                    if dedup_k in seen_art:
-                        continue
-                    seen_art.add(dedup_k)
-                    compact_rows.append(
-                        {
-                            "stock_code": code6,
-                            "art_code": art_code,
-                            "notice_date": nd,
-                            "title": title,
-                            "col_name": col_name,
-                        }
-                    )
-                if page * 100 >= total_hits or len(lst) < 100:
-                    break
-                page += 1
-        return compact_rows
+
+            if (total_hits > 0 and page * page_size >= total_hits) or len(lst) < page_size:
+                break
+            if page == cap_pages:
+                if (
+                    total_hits == 0 or page * page_size < total_hits or len(lst) >= page_size
+                ) and split_date_window(begin_t, end_t) is not None:
+                    need_split = True
+                break
+            page += 1
+
+        if need_split:
+            halves = split_date_window(begin_t, end_t)
+            if halves is not None:
+                (lb, le), (rb, re) = halves
+                r_rows, r_splits = self._fetch_announcements_window_eastmoney(code6, rb, re)
+                l_rows, l_splits = self._fetch_announcements_window_eastmoney(code6, lb, le)
+                return self._dedup_ann_rows(r_rows + l_rows), 1 + r_splits + l_splits
+
+        return window_rows, 0
+
+    @staticmethod
+    def _dedup_ann_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            art_code = str(row.get("art_code") or "").strip()
+            nd = str(row.get("notice_date") or "").strip()
+            title = str(row.get("title") or "").strip()
+            dk = art_code if art_code else f"{nd}:{title[:80]}"
+            if dk in seen:
+                continue
+            seen.add(dk)
+            out.append(row)
+        return out
+
+    def _fetch_announcements_window(
+        self,
+        code6: str,
+        begin_t: str,
+        end_t: str,
+        *,
+        source: Literal["eastmoney", "cninfo", "exchange"] | None = None,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Fetch one inclusive date window exhaustively with optional cross-source fallback."""
+        src = source or self.ann_source
+
+        def _call(
+            which: Literal["eastmoney", "cninfo", "exchange"],
+        ) -> tuple[list[dict[str, Any]], int]:
+            if which == "exchange":
+                if code6.startswith(("6", "9")):
+                    return self._fetch_announcements_window_sse(code6, begin_t, end_t)
+                return self._fetch_announcements_window_szse(code6, begin_t, end_t)
+            if which == "cninfo":
+                org_map = self._load_cninfo_org_map()
+                org_id = org_map.get(code6)
+                if not org_id:
+                    return [], 0
+                is_sh = code6.startswith(("6", "9"))
+                column = "sse" if is_sh else "szse"
+                plate = "sh" if is_sh else "sz"
+                return self._fetch_announcements_window_cninfo(
+                    code6, org_id, column, plate, begin_t, end_t
+                )
+            return self._fetch_announcements_window_eastmoney(code6, begin_t, end_t)
+
+        try:
+            rows, splits = _call(src)
+            return rows, splits, False
+        except Exception:  # noqa: BLE001
+            allow_fb = (
+                self.ann_fallback
+                and not self._has_custom_fetcher
+                and self._post_fetcher is None
+            )
+            if not allow_fb:
+                raise
+            alt: Literal["eastmoney", "cninfo", "exchange"] = (
+                "exchange" if src != "exchange" else "cninfo"
+            )
+            rows, splits = _call(alt)
+            return rows, splits, True
+
+    def _fetch_announcements_one_ticker_cninfo(self, code6: str) -> list[dict[str, Any]]:
+        """Fetch adaptively-windowed official CSRC CNINFO disclosures (`2006..2023`)."""
+        all_rows: list[dict[str, Any]] = []
+        for begin_t, end_t in _ANN_ERAS:
+            rows, _, _ = self._fetch_announcements_window(
+                code6, begin_t, end_t, source="cninfo"
+            )
+            all_rows.extend(rows)
+        return self._dedup_ann_rows(all_rows)
+
+    def _fetch_announcements_one_ticker(self, code6: str) -> list[dict[str, Any]]:
+        """Fetch adaptively-windowed CSRC statutory announcements (`2006..2023`)."""
+        all_rows: list[dict[str, Any]] = []
+        for begin_t, end_t in _ANN_ERAS:
+            rows, _, _ = self._fetch_announcements_window(code6, begin_t, end_t)
+            all_rows.extend(rows)
+        return self._dedup_ann_rows(all_rows)
+
+    def _load_ann_complete_manifest(self) -> dict[str, dict[str, Any]]:
+        mp = self.ann_cache_dir / _ANN_COMPLETE_MANIFEST_NAME
+        if not mp.is_file():
+            return {}
+        try:
+            obj = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_ann_complete_manifest(self, manifest: Mapping[str, Any]) -> None:
+        mp = self.ann_cache_dir / _ANN_COMPLETE_MANIFEST_NAME
+        tmp = mp.with_name(f"{mp.name}.tmp.{threading.get_ident()}")
+        tmp.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(mp)
 
     def harvest_announcements_all_tickers(
         self,
         tickers: Sequence[str],
         *,
-        progress_every: int = 80,
+        progress_every: int = 40,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Harvest era-sliced CSRC disclosures (`2006..2023`) for all tickers with resume."""
+        """Harvest CSRC disclosures (`2006..2023`) with resume & incremental truncation repair."""
         codes_all = sorted({_normalize_code6(t) for t in tickers if len(_normalize_code6(t)) == 6})
-        missing_codes = [
-            c for c in codes_all if not (self.ann_cache_dir / f"{c}.json.gz").is_file()
-        ]
-        n_cached = len(codes_all) - len(missing_codes)
+        manifest = self._load_ann_complete_manifest()
+        manifest_dirty = False
+
+        missing_codes: list[str] = []
+        repair_jobs: list[tuple[str, list[tuple[str, str]]]] = []
+        n_cached = 0
+        for c in codes_all:
+            p = self.ann_cache_dir / f"{c}.json.gz"
+            if not p.is_file():
+                missing_codes.append(c)
+                continue
+            n_cached += 1
+            if c in manifest:
+                continue
+            if self.offline:
+                continue
+            try:
+                existing_rows = self._load_gz_json(p)
+            except (OSError, ValueError):
+                missing_codes.append(c)
+                n_cached -= 1
+                continue
+            if not isinstance(existing_rows, list):
+                missing_codes.append(c)
+                n_cached -= 1
+                continue
+            trunc_wins = detect_truncated_ann_windows(
+                existing_rows,
+                em_cap_threshold=self.ann_legacy_em_cap_threshold,
+                cninfo_cap_threshold=self.ann_legacy_cninfo_cap_threshold,
+            )
+            if trunc_wins:
+                repair_jobs.append((c, trunc_wins))
+            else:
+                manifest[c] = {
+                    "schema": _ANN_COMPLETE_SCHEMA,
+                    "n_rows": len(existing_rows),
+                    "n_windows_repaired": 0,
+                }
+                manifest_dirty = True
+
         n_fetched_ok = 0
+        n_repaired_ok = 0
+        n_windows_repaired = 0
+        n_window_splits = 0
+        n_fallback_windows = 0
         n_failed = 0
         failed_codes: list[str] = []
 
-        if missing_codes and not self.offline:
-            if self.ann_source == "cninfo":
+        raw_work_items: list[tuple[str, str, list[tuple[str, str]]]] = [
+            ("full", c, list(_ANN_ERAS)) for c in missing_codes
+        ] + [("repair", c, wins) for c, wins in repair_jobs]
+        # Interleave SSE (6*/9*) and SZSE (0*/3*) so both official exchanges share load gently
+        sse_work = [w for w in raw_work_items if w[1].startswith(("6", "9"))]
+        szse_work = [w for w in raw_work_items if not w[1].startswith(("6", "9"))]
+        work_items: list[tuple[str, str, list[tuple[str, str]]]] = []
+        for idx in range(max(len(sse_work), len(szse_work))):
+            if idx < len(sse_work):
+                work_items.append(sse_work[idx])
+            if idx < len(szse_work):
+                work_items.append(szse_work[idx])
+
+        if work_items and not self.offline:
+            if self.ann_source == "cninfo" or (
+                self.ann_fallback and not self._has_custom_fetcher and self._post_fetcher is None
+            ):
                 # Pre-load CNINFO stock->orgId map once on main thread before spawning workers
                 self._load_cninfo_org_map()
 
-            def _run_one(c: str) -> tuple[str, bool]:
+            def _run_work(
+                mode: str, c: str, wins: list[tuple[str, str]]
+            ) -> tuple[str, str, bool, int, int, int, int]:
                 try:
-                    rows = self._fetch_announcements_one_ticker(c)
-                    self._save_gz_json_atomic(self.ann_cache_dir / f"{c}.json.gz", rows)
-                    return c, True
+                    p = self.ann_cache_dir / f"{c}.json.gz"
+                    kept_rows: list[dict[str, Any]] = []
+                    if mode == "repair" and p.is_file():
+                        old_rows = self._load_gz_json(p)
+                        if isinstance(old_rows, list):
+                            for r in old_rows:
+                                nd = _extract_row_notice_iso(r)
+                                in_repair = bool(
+                                    nd and any(wb <= nd <= we for wb, we in wins)
+                                )
+                                if not in_repair:
+                                    kept_rows.append(r)
+
+                    fetched_rows: list[dict[str, Any]] = []
+                    splits_tot = 0
+                    fb_tot = 0
+                    for wb, we in wins:
+                        w_rows, w_splits, w_fb = self._fetch_announcements_window(c, wb, we)
+                        fetched_rows.extend(w_rows)
+                        splits_tot += w_splits
+                        fb_tot += int(w_fb)
+
+                    merged = self._dedup_ann_rows(kept_rows + fetched_rows)
+                    merged.sort(
+                        key=lambda r: (
+                            _extract_row_notice_iso(r),
+                            str(r.get("art_code") or ""),
+                        ),
+                        reverse=True,
+                    )
+                    self._save_gz_json_atomic(p, merged)
+                    return mode, c, True, len(merged), len(wins), splits_tot, fb_tot
                 except Exception:  # noqa: BLE001
-                    return c, False
+                    return mode, c, False, 0, len(wins), 0, 0
 
             t0 = time.monotonic()
-            done_cnt = n_cached
+            done_work = 0
+            total_work = len(work_items)
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                futs = [pool.submit(_run_one, c) for c in missing_codes]
+                futs = [pool.submit(_run_work, m, c, w) for m, c, w in work_items]
                 for fut in as_completed(futs):
-                    c, ok = fut.result()
+                    mode, c, ok, n_rows, n_wins, n_sp, n_fb = fut.result()
                     if ok:
-                        n_fetched_ok += 1
+                        if mode == "full":
+                            n_fetched_ok += 1
+                        else:
+                            n_repaired_ok += 1
+                            n_windows_repaired += n_wins
+                        n_window_splits += n_sp
+                        n_fallback_windows += n_fb
+                        manifest[c] = {
+                            "schema": _ANN_COMPLETE_SCHEMA,
+                            "n_rows": n_rows,
+                            "n_windows_repaired": n_wins if mode == "repair" else 0,
+                            "n_splits": n_sp,
+                        }
+                        manifest_dirty = True
                     else:
                         n_failed += 1
                         failed_codes.append(c)
-                    done_cnt += 1
+                    done_work += 1
+                    if manifest_dirty and (done_work % 25 == 0 or done_work == total_work):
+                        self._save_ann_complete_manifest(manifest)
+                        manifest_dirty = False
                     if progress_every > 0 and (
-                        done_cnt % progress_every == 0 or done_cnt == len(codes_all)
+                        done_work % progress_every == 0 or done_work == total_work
                     ):
                         dt = time.monotonic() - t0
                         with self._print_lock:
                             print(
-                                f"[ANN] {done_cnt}/{len(codes_all)} "
-                                f"(ok={n_fetched_ok}, cached={n_cached}, "
-                                f"fail={n_failed}, {dt:.1f}s)",
+                                f"[ANN] {done_work}/{total_work} "
+                                f"(new={n_fetched_ok}, repaired={n_repaired_ok}, "
+                                f"wins={n_windows_repaired}, splits={n_window_splits}, "
+                                f"fb={n_fallback_windows}, fail={n_failed}, {dt:.1f}s)",
                                 flush=True,
                             )
+
+        if manifest_dirty and not self.offline:
+            self._save_ann_complete_manifest(manifest)
 
         all_rows: list[dict[str, Any]] = []
         n_loaded = 0
@@ -2400,6 +3558,10 @@ class CnEastmoneyPitHarvester:
             "n_tickers_loaded": n_loaded,
             "n_from_cache": n_cached,
             "n_fetched_ok": n_fetched_ok,
+            "n_repaired_truncated": n_repaired_ok,
+            "n_windows_repaired": n_windows_repaired,
+            "n_window_splits": n_window_splits,
+            "n_fallback_windows": n_fallback_windows,
             "n_failed": n_failed,
             "failed_codes": sorted(failed_codes),
             "total_raw_announcements": len(all_rows),
@@ -2424,7 +3586,7 @@ class CnEastmoneyPitHarvester:
 
     def _fetch_fred_csv(self, url: str) -> bytes:
         """Fetch FRED CSV cleanly via injectable fetcher or plain `curl --http1.1` (timeout 35s)."""
-        if self._fetcher is not self._default_curl_fetch:
+        if self._has_custom_fetcher:
             return self._fetch_with_retry(url, headers={"User-Agent": _DEFAULT_USER_AGENT})
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
@@ -2448,10 +3610,79 @@ class CnEastmoneyPitHarvester:
                 time.sleep(min(8.0, 0.75 * (2.0**attempt)))
         raise OSError(f"Exhausted FRED retries for {url[:100]}: {last_err}")
 
+    def _fetch_eastmoney_pboc_m2_rows(self) -> tuple[list[dict[str, Any]], str]:
+        """Fetch & cache official PBOC M2 supply (`RPT_ECONOMY_CURRENCY_SUPPLY`) from Eastmoney."""
+        cache_p = self.macro_cache_dir / "PBOC_CN_M2_EASTMONEY.json"
+        if cache_p.is_file() and cache_p.stat().st_size > 20:
+            try:
+                obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(obj, list):
+                    return obj, "cache"
+            except (OSError, ValueError):
+                pass
+        if self.offline:
+            return [], "offline_missing"
+
+        headers = {
+            "User-Agent": _DEFAULT_USER_AGENT,
+            "Referer": "https://data.eastmoney.com/",
+        }
+        all_rows: list[dict[str, Any]] = []
+        page = 1
+        while page <= 10:
+            qs = urllib.parse.urlencode(
+                {
+                    "reportName": _EASTMONEY_PBOC_M2_REPORT_NAME,
+                    "columns": _EASTMONEY_PBOC_M2_COLUMNS,
+                    "pageSize": 500,
+                    "pageNumber": page,
+                    "sortColumns": "REPORT_DATE",
+                    "sortTypes": "1",
+                }
+            )
+            raw = self._fetch_with_retry(f"{_EASTMONEY_DATACENTER_BASE}?{qs}", headers=headers)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            api_code = obj.get("code")
+            if not obj.get("success") and api_code not in (None, 0, 9201):
+                raise OSError(
+                    f"Eastmoney PBOC M2 API error code={api_code} msg={obj.get('message')!r}"
+                )
+            res = obj.get("result")
+            if not res:
+                break
+            rows = res.get("data") or []
+            all_rows.extend(rows)
+            total_pages = int(res.get("pages") or 1)
+            if page >= total_pages or not rows:
+                break
+            page += 1
+
+        if all_rows:
+            # Seal cache strictly < 2024-01-01 when strict_fail_on_2024 is False;
+            # keep raw rows if strict_fail_on_2024 is True so parser can audit/raise.
+            to_save = (
+                all_rows
+                if self.strict_fail_on_2024
+                else [
+                    r
+                    for r in all_rows
+                    if (ep := _parse_eastmoney_date_strict(r.get("REPORT_DATE"))) is not None
+                    and ep < PRE_2024_EPOCH_DAY_LIMIT
+                ]
+            )
+            if to_save:
+                tmp = cache_p.with_name(f"{cache_p.name}.tmp.{threading.get_ident()}")
+                tmp.write_text(
+                    json.dumps(to_save, separators=(",", ":"), ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                tmp.replace(cache_p)
+        return all_rows, "fetched" if all_rows else "empty"
+
     def harvest_long_macro_pre2006(
         self,
     ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
-        """Download & seal (`< 2024-01-01`) pre-2006 long-history FRED China/Asia/Global macro."""
+        """Download & seal (`< 2024-01-01`) pre-2006 FRED + official PBOC CN M2 macro series."""
         series_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         n_cached = 0
         n_readonly_reused = 0
@@ -2509,6 +3740,34 @@ class CnEastmoneyPitHarvester:
                 n_failed += 1
                 failed_ids.append(spec.fred_id)
 
+        # Extend/replace CN M2 (FRED MYAGM2CNM189N ended 2019-08-01!) with genuine official PBOC
+        # M2 YoY % (`RPT_ECONOMY_CURRENCY_SUPPLY`, 2008-01..2023-12, strictly < 2024-01-01)
+        em_m2_eps = np.zeros((0,), dtype=np.int64)
+        em_m2_vals = np.zeros((0,), dtype=np.float64)
+        pboc_m2_src = "fred_only"
+        try:
+            pboc_rows, pboc_m2_src = self._fetch_eastmoney_pboc_m2_rows()
+            if pboc_rows:
+                em_m2_eps, em_m2_vals, em_drop = parse_eastmoney_pboc_m2_pit(
+                    pboc_rows, strict_fail_on_2024=self.strict_fail_on_2024
+                )
+                n_sealed_dropped += int(em_drop)
+        except SealedHoldoutViolationError:
+            raise
+        except Exception:  # noqa: BLE001
+            pboc_m2_src = "fetch_failed"
+
+        fred_m2_pair = series_out.get("cn_m2")
+        fred_m2_eps = fred_m2_pair[0] if fred_m2_pair is not None else None
+        fred_m2_vals = fred_m2_pair[1] if fred_m2_pair is not None else None
+        if (fred_m2_eps is not None and len(fred_m2_eps) > 0) or len(em_m2_eps) > 0:
+            spliced_eps, spliced_yoy = build_spliced_pboc_cn_m2_yoy(
+                fred_m2_eps, fred_m2_vals, em_m2_eps, em_m2_vals
+            )
+            if len(spliced_eps) > 0:
+                series_out["cn_m2"] = (spliced_eps, spliced_yoy)
+
+        cn_m2_final = series_out.get("cn_m2")
         stats = {
             "n_catalog_series": len(CN_LONG_MACRO_CATALOG),
             "n_loaded": len(series_out),
@@ -2518,6 +3777,14 @@ class CnEastmoneyPitHarvester:
             "n_failed": n_failed,
             "failed_ids": failed_ids,
             "n_sealed_2024_dropped": n_sealed_dropped,
+            "pboc_m2_eastmoney_source": pboc_m2_src,
+            "pboc_m2_eastmoney_obs": int(len(em_m2_eps)),
+            "cn_m2_spliced_obs": int(len(cn_m2_final[0])) if cn_m2_final is not None else 0,
+            "cn_m2_last_obs_date": (
+                _epoch_day_to_iso(int(np.max(cn_m2_final[0])))
+                if cn_m2_final is not None and len(cn_m2_final[0]) > 0
+                else None
+            ),
         }
         return series_out, stats
 
@@ -2548,6 +3815,10 @@ def compute_cn_pit_year_by_year_audit(
     v9_div = np.asarray(v9_event_res["dividend_day_mask"], dtype=bool)
     v9_hobs = np.asarray(v9_event_res["holder_observed_mask"], dtype=bool)
     v9_ann_d = np.asarray(v9_event_res["ann_day_mask"], dtype=bool)
+    if "ann_window5_mask" in v9_event_res:
+        v9_ann_w5 = np.asarray(v9_event_res["ann_window5_mask"], dtype=bool)
+    else:
+        v9_ann_w5 = np.abs(np.asarray(v9_event_res["features"], dtype=np.float32)[:, :, 4]) > 1e-12
     v9_ann_w = np.asarray(v9_event_res["ann_window_mask"], dtype=bool)
     v9_mac = np.asarray(v9_macro_res["features"], dtype=np.float32)
 
@@ -2608,6 +3879,7 @@ def compute_cn_pit_year_by_year_audit(
             "dividend_event_days": int((v9_div[iy] & act_y).sum()),
             "holder_observed_active_pct": _pct(v9_hobs[iy], act_y),
             "csrc_ann_event_days": int((v9_ann_d[iy] & act_y).sum()),
+            "csrc_ann_window5_active_pct": _pct(v9_ann_w5[iy], act_y),
             "csrc_ann_window20_active_pct": _pct(v9_ann_w[iy], act_y),
             "macro_before_v8_nonzero_pct": v8_mac_pct,
             "macro_v9_pre2006_nonzero_pct": v9_mac_pct,
@@ -2661,11 +3933,15 @@ def run_full_cn_pit_harvest_v9(
     offline: bool = False,
     max_workers: int = 6,
     batch_size: int = 4,
-    ann_max_pages_per_era: int = 6,
-    ann_source: Literal["eastmoney", "cninfo"] = "eastmoney",
+    ann_max_pages_per_era: int = 10,
+    ann_source: Literal["eastmoney", "cninfo", "exchange"] = "eastmoney",
+    ann_fallback: bool = True,
+    min_request_interval_s: float = 0.22,
     readonly_fred_cache_dirs: Sequence[Path | str] = (),
     strict_fail_on_2024: bool = False,
+    preserve_existing_events_npz: bool = False,
     fetcher: Callable[[str, Mapping[str, str], float], bytes] | None = None,
+    post_fetcher: Callable[[str, str, Mapping[str, str], float], bytes] | None = None,
 ) -> dict[str, Any]:
     """Run full Wave-9B CN historical PIT harvest, align onto `[T, N]`, save `.npz` & audit JSON."""
     t_start = time.monotonic()
@@ -2686,18 +3962,34 @@ def run_full_cn_pit_harvest_v9(
         batch_size=batch_size,
         ann_max_pages_per_era=ann_max_pages_per_era,
         ann_source=ann_source,
+        ann_fallback=ann_fallback,
+        min_request_interval_s=min_request_interval_s,
         readonly_fred_cache_dirs=readonly_fred_cache_dirs,
         strict_fail_on_2024=strict_fail_on_2024,
         fetcher=fetcher,
+        post_fetcher=post_fetcher,
     )
 
-    # 1. Harvest all 7 Eastmoney Datacenter tables
+    event_npz_path = out_dir / "cn_eastmoney_events_2006_2023_v9.npz"
+    keep_events = bool(preserve_existing_events_npz and event_npz_path.is_file())
+
+    # 1. Harvest all 7 Eastmoney Datacenter tables + F10 MAINFINADATA (true NOTICE_DATE)
     dc_tables, dc_stats = harvester.harvest_datacenter_all_tickers(tickers)
+    mainfinadata_rows, mainfinadata_stats = harvester.harvest_mainfinadata_all_tickers(tickers)
 
     # 2. Harvest era-sliced CSRC statutory corporate disclosures (2006..2023)
-    ann_rows, ann_stats = harvester.harvest_announcements_all_tickers(tickers)
+    if keep_events:
+        prev_off = harvester.offline
+        harvester.offline = True
+        try:
+            ann_rows, ann_stats = harvester.harvest_announcements_all_tickers(tickers)
+        finally:
+            harvester.offline = prev_off
+        ann_stats["preserved_existing_events_npz"] = True
+    else:
+        ann_rows, ann_stats = harvester.harvest_announcements_all_tickers(tickers)
 
-    # 3. Harvest pre-2006 long-history FRED China/Asia/Global macro series
+    # 3. Harvest pre-2006 long-history FRED + official PBOC CN M2 macro series
     macro_series, macro_dl_stats = harvester.harvest_long_macro_pre2006()
 
     # 4. Strict ML4T PIT parsing (hard-reject NOTICE_DATE=None, < REPORT_DATE, >= 2024-01-01)
@@ -2706,6 +3998,7 @@ def run_full_cn_pit_harvest_v9(
         income_rows=dc_tables["income"],
         cashflow_rows=dc_tables["cashflow"],
         cpd_rows=dc_tables["cpd"],
+        mainfinadata_rows=mainfinadata_rows,
         processing_buffer_days=1,
         strict_fail_on_2024=strict_fail_on_2024,
     )
@@ -2732,14 +4025,35 @@ def run_full_cn_pit_harvest_v9(
 
     # 5. Strictly causal panel alignment (`available_epoch = notice_epoch + 1 <= session_epoch`)
     fund_panel = align_cn_pit_fundamentals_to_panel(fund_by_code, tickers, session_epochs)
-    event_panel = align_cn_pit_events_to_panel(
-        predict_by_code6=predict_by_code,
-        dividend_by_code6=div_by_code,
-        holder_by_code6=holder_by_code,
-        ann_by_code6=ann_by_code,
-        tickers=tickers,
-        session_epochs=session_epochs,
-    )
+    if keep_events:
+        ev_npz = np.load(event_npz_path, allow_pickle=False)
+        event_panel: dict[str, Any] = {
+            "features": np.asarray(ev_npz["features"], dtype=np.float32),
+            "feature_names": tuple(str(x) for x in ev_npz["feature_names"].tolist()),
+            "real_event_day_mask": np.asarray(ev_npz["real_event_day_mask"], dtype=bool),
+            "real_event_active_mask": np.asarray(ev_npz["real_event_active_mask"], dtype=bool),
+            "predict_day_mask": np.asarray(ev_npz["predict_day_mask"], dtype=bool),
+            "dividend_day_mask": np.asarray(ev_npz["dividend_day_mask"], dtype=bool),
+            "holder_day_mask": np.asarray(ev_npz["holder_day_mask"], dtype=bool),
+            "holder_observed_mask": np.asarray(ev_npz["holder_observed_mask"], dtype=bool),
+            "ann_day_mask": np.asarray(ev_npz["ann_day_mask"], dtype=bool),
+            "ann_window5_mask": (
+                np.asarray(ev_npz["ann_window5_mask"], dtype=bool)
+                if "ann_window5_mask" in ev_npz
+                else (np.abs(np.asarray(ev_npz["features"], dtype=np.float32)[:, :, 4]) > 1e-12)
+            ),
+            "ann_window_mask": np.asarray(ev_npz["ann_window_mask"], dtype=bool),
+            "max_available_epoch": int(ev_npz["max_available_epoch"]),
+        }
+    else:
+        event_panel = align_cn_pit_events_to_panel(
+            predict_by_code6=predict_by_code,
+            dividend_by_code6=div_by_code,
+            holder_by_code6=holder_by_code,
+            ann_by_code6=ann_by_code,
+            tickers=tickers,
+            session_epochs=session_epochs,
+        )
     macro_panel = build_cn_long_macro_pre2006(macro_series, session_epochs)
 
     # 6. Hard 0-NaN/Inf & <2024 seal assertions before writing outputs
@@ -2764,7 +4078,6 @@ def run_full_cn_pit_harvest_v9(
 
     # 7. Save compact compressed verified `.npz` deliverables atomically
     fund_npz_path = out_dir / "cn_eastmoney_pit_fundamentals_v9.npz"
-    event_npz_path = out_dir / "cn_eastmoney_events_2006_2023_v9.npz"
     macro_npz_path = out_dir / "cn_long_macro_pre2006_v9.npz"
 
     np.savez_compressed(
@@ -2781,24 +4094,26 @@ def run_full_cn_pit_harvest_v9(
         schema_version=np.asarray(CN_PIT_V9_SCHEMA_VERSION),
     )
 
-    np.savez_compressed(
-        event_npz_path,
-        features=event_panel["features"],
-        feature_names=np.asarray(event_panel["feature_names"]),
-        real_event_day_mask=event_panel["real_event_day_mask"].astype(np.uint8),
-        real_event_active_mask=event_panel["real_event_active_mask"].astype(np.uint8),
-        predict_day_mask=event_panel["predict_day_mask"].astype(np.uint8),
-        dividend_day_mask=event_panel["dividend_day_mask"].astype(np.uint8),
-        holder_day_mask=event_panel["holder_day_mask"].astype(np.uint8),
-        holder_observed_mask=event_panel["holder_observed_mask"].astype(np.uint8),
-        ann_day_mask=event_panel["ann_day_mask"].astype(np.uint8),
-        ann_window_mask=event_panel["ann_window_mask"].astype(np.uint8),
-        session_dates=np.asarray(session_dates),
-        session_epochs=session_epochs,
-        tickers=np.asarray(tickers),
-        max_available_epoch=np.int64(event_panel["max_available_epoch"]),
-        schema_version=np.asarray(CN_PIT_V9_SCHEMA_VERSION),
-    )
+    if not keep_events:
+        np.savez_compressed(
+            event_npz_path,
+            features=event_panel["features"],
+            feature_names=np.asarray(event_panel["feature_names"]),
+            real_event_day_mask=event_panel["real_event_day_mask"].astype(np.uint8),
+            real_event_active_mask=event_panel["real_event_active_mask"].astype(np.uint8),
+            predict_day_mask=event_panel["predict_day_mask"].astype(np.uint8),
+            dividend_day_mask=event_panel["dividend_day_mask"].astype(np.uint8),
+            holder_day_mask=event_panel["holder_day_mask"].astype(np.uint8),
+            holder_observed_mask=event_panel["holder_observed_mask"].astype(np.uint8),
+            ann_day_mask=event_panel["ann_day_mask"].astype(np.uint8),
+            ann_window5_mask=event_panel["ann_window5_mask"].astype(np.uint8),
+            ann_window_mask=event_panel["ann_window_mask"].astype(np.uint8),
+            session_dates=np.asarray(session_dates),
+            session_epochs=session_epochs,
+            tickers=np.asarray(tickers),
+            max_available_epoch=np.int64(event_panel["max_available_epoch"]),
+            schema_version=np.asarray(CN_PIT_V9_SCHEMA_VERSION),
+        )
 
     np.savez_compressed(
         macro_npz_path,
@@ -2879,6 +4194,7 @@ def run_full_cn_pit_harvest_v9(
         "mem_available_gib": _read_mem_available_gib(),
         "harvest_stats": {
             "eastmoney_datacenter": dc_stats,
+            "eastmoney_mainfinadata": mainfinadata_stats,
             "eastmoney_announcements": ann_stats,
             "fred_long_macro": macro_dl_stats,
         },
@@ -2923,11 +4239,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--max-workers", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--ann-max-pages-per-era", type=int, default=6)
+    parser.add_argument("--ann-max-pages-per-era", type=int, default=20)
     parser.add_argument(
         "--ann-source",
-        choices=("eastmoney", "cninfo"),
-        default="cninfo",
+        choices=("eastmoney", "cninfo", "exchange"),
+        default="exchange",
+    )
+    parser.add_argument("--min-request-interval-s", type=float, default=0.22)
+    parser.add_argument("--no-ann-fallback", action="store_true")
+    parser.add_argument(
+        "--preserve-existing-events-npz",
+        action="store_true",
+        help="Keep existing cn_eastmoney_events_2006_2023_v9.npz untouched/bit-identical",
     )
     parser.add_argument(
         "--readonly-fred-cache-dir",
@@ -2949,7 +4272,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         ann_max_pages_per_era=args.ann_max_pages_per_era,
         ann_source=args.ann_source,
+        ann_fallback=not args.no_ann_fallback,
+        min_request_interval_s=args.min_request_interval_s,
         readonly_fred_cache_dirs=args.readonly_fred_cache_dir,
+        preserve_existing_events_npz=args.preserve_existing_events_npz,
     )
     ov = summary["coverage_audit"]["overall"]
     y06 = summary["coverage_audit"]["year_by_year"].get("2006", {})
