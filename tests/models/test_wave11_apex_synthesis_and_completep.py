@@ -1219,3 +1219,151 @@ def test_enable_10tf_fusion_cli_and_all_families_zero_sync_fp32() -> None:
             assert exp.graph_break_count == 0, f"Dynamo breaks: {exp.break_reasons}"
 
 
+# =============================================================================
+# 6. ClosedLoopNoiseCoupledDualHead (beta-NLL=0.5 + Ortho Sub) & F2 Phase Fix
+# =============================================================================
+
+
+def test_closed_loop_noise_coupled_dual_head_beta_nll_ortho_gradcheck_and_f2_fix() -> None:
+    """Verify ClosedLoopNoiseCoupledDualHead anti-cheat beta-NLL, ortho reduction, causality,
+    0 syncs, 0 Dynamo breaks, FP64 gradcheck, gross_floor >= 0.65, and F2 use_gauge=False."""
+    from mars_titan.models.mmarrs.apex_synthesis_sota import (
+        ClosedLoopNoiseCoupledDualHead,
+        get_apex_synthesis_v2_family_preset,
+    )
+
+    # 1) F2_apex_synthesis fixes complex-phase collapse: use_gauge=False & preserve_phase_norm=True
+    f2_cfg = get_apex_synthesis_family_preset("F2_apex_synthesis", hidden_dim=32)
+    assert f2_cfg.use_gauge is False
+    assert f2_cfg.preserve_phase_norm is True
+    assert f2_cfg.enable_closed_loop_noise_head is False  # legacy default preserved!
+
+    # All 6 v2 presets enable closed-loop noise coupling cleanly while preserving F2 use_gauge=False
+    for fam in APEX_SYNTHESIS_VARIANTS:
+        v2_cfg = get_apex_synthesis_v2_family_preset(fam, hidden_dim=32)
+        assert v2_cfg.enable_closed_loop_noise_head is True
+        assert v2_cfg.gross_floor >= HARD_GROSS_FLOOR_MIN
+        if fam == "F2_apex_synthesis":
+            assert v2_cfg.use_gauge is False and v2_cfg.preserve_phase_norm is True
+        else:
+            assert v2_cfg.use_gauge is True
+
+    # F2_apex_synthesis preserves complex (re, im) pair norms across Stage 1 + Stage 2 bypass!
+    f2_op = ApexSynthesisOperator(f2_cfg)
+    assert f2_op.metric_transport is None
+    g = torch.Generator().manual_seed(2026)
+    angles = torch.rand((24, 16), generator=g) * (2.0 * math.pi)
+    radii = torch.rand((24, 16), generator=g) * 0.8 + 0.5
+    h_complex = torch.stack((radii * torch.cos(angles), radii * torch.sin(angles)), dim=-1).reshape(
+        24, 32
+    )
+    f2_op.eval()
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        f2_out = f2_op(h_complex)
+    pair_in = h_complex.reshape(24, 16, 2).norm(dim=-1)
+    pair_clean = f2_out["h_clean"].reshape(24, 16, 2).norm(dim=-1)
+    pair_tilde = f2_out["h_tilde"].reshape(24, 16, 2).norm(dim=-1)
+    assert torch.allclose(pair_clean, pair_in, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(pair_tilde, pair_in, atol=1e-4, rtol=1e-4)
+    assert torch.equal(f2_out["h_tilde"], f2_out["h_clean"])
+    assert float(f2_out["gross_exposure"].detach()) >= HARD_GROSS_FLOOR_MIN - 1e-6
+
+    # 2) Seitzer et al. (ICLR 2022) beta-NLL (beta=0.5) anti-cheat verification:
+    #    Inflating sigma 10x retains 10x stronger mean gradient than standard NLL (beta=0)
+    #    AND cannot collapse mu toward 0 to cheat!
+    mu_test = torch.tensor([[0.0]], dtype=torch.float64, requires_grad=True)
+    y_test = torch.tensor([[1.0]], dtype=torch.float64)
+    sig_big = torch.tensor([[10.0]], dtype=torch.float64)
+    var_big = sig_big.square()
+    nll_raw = 0.5 * (torch.log(var_big) + (y_test - mu_test).square() / var_big)
+    loss_nll0 = nll_raw.mean()
+    g_nll0 = torch.autograd.grad(loss_nll0, mu_test, retain_graph=True)[0].abs()
+    loss_bnll = (var_big.detach().pow(0.5) * nll_raw).mean()
+    g_bnll = torch.autograd.grad(loss_bnll, mu_test)[0].abs()
+    assert float(g_bnll) == pytest.approx(10.0 * float(g_nll0), rel=1e-6)
+    assert float(g_bnll) == pytest.approx(0.1, rel=1e-6)
+
+    # 3) ClosedLoopNoiseCoupledDualHead: ortho reduction, causality, 0 syncs, 0 Dynamo breaks
+    v2_f5_cfg = get_apex_synthesis_v2_family_preset(
+        "F5_apex_synthesis", hidden_dim=32, n_horizons=4
+    )
+    head = ClosedLoopNoiseCoupledDualHead(v2_f5_cfg)
+    torch.manual_seed(77)
+    h_in = torch.randn(24, 32, dtype=torch.float32)
+    y_tgt = torch.randn(24, 4, dtype=torch.float32) * 0.05
+    micro_tgt = torch.rand(24, dtype=torch.float32)
+
+    # (a) Strict causality: targets NEVER affect forward predictions (0.00e+00 diff!)
+    head.train()
+    with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        o_no_tgt = head(h_in, target_returns=None)
+        o_with_tgt = head(h_in, target_returns=y_tgt * 1.0e6, micro_noise_target=micro_tgt)
+    for key in ("h_clean", "mu_point", "rank_score", "log_sigma_noise", "p_noise", "noise_scale"):
+        assert torch.equal(o_no_tgt[key], o_with_tgt[key]), f"Target leaked into {key}!"
+    assert float(o_with_tgt["noise_scale"].min().detach()) >= HARD_GROSS_FLOOR_MIN - 1e-6
+
+    # (b) Training reduces orthogonal subspace CosSim(z_sig, z_noise)^2 & beta-NLL cleanly
+    cos_init = float(o_with_tgt["cos_sim_sq"].detach())
+    opt = torch.optim.Adam(head.parameters(), lr=5e-3)
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        o_step = head(h_in, target_returns=y_tgt, micro_noise_target=micro_tgt)
+        o_step["total_loss"].backward()
+        opt.step()
+    cos_after = float(head(h_in)["cos_sim_sq"].detach())
+    assert cos_after < cos_init * 0.5 or cos_after < 1e-3, (
+        f"Orthogonality failed to decrease: {cos_init:.4f} -> {cos_after:.4f}"
+    )
+
+    # (c) 0 torch._dynamo graph breaks on DualHead AND v2 ApexSynthesisOperator
+    head.eval()
+    exp_h = torch._dynamo.explain(head)(h_in)
+    assert exp_h.graph_break_count == 0, f"Head Dynamo breaks: {exp_h.break_reasons}"
+
+    op_v2 = ApexSynthesisOperator(v2_f5_cfg)
+    op_v2.eval()
+    with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
+        out_v2 = op_v2(h_in)
+    assert float(out_v2["gross_exposure"].detach()) >= HARD_GROSS_FLOOR_MIN - 1e-6
+    assert float(out_v2["attenuation"].min().detach()) >= HARD_GROSS_FLOOR_MIN - 1e-6
+    assert "noise_mu_point" in out_v2 and torch.isfinite(out_v2["noise_mu_point"]).all()
+    assert "noise_log_sigma" in out_v2 and torch.isfinite(out_v2["noise_log_sigma"]).all()
+
+    # Check zero dead params on v2 operator under backward
+    op_v2.train()
+    out_v2_tr = op_v2(h_in, target_returns=y_tgt, micro_noise_target=micro_tgt)
+    loss_v2 = (
+        out_v2_tr["apex_aux_loss"]
+        + out_v2_tr["h_delta"].square().mean()
+        + out_v2_tr["delta_alpha"].square().mean()
+        + out_v2_tr["delta_quantiles"].square().mean()
+        + out_v2_tr["attenuation"].mean()
+    )
+    loss_v2.backward()
+    dead = [
+        n for n, p in op_v2.closed_loop_noise_head.named_parameters()
+        if p.requires_grad and (p.grad is None or float(p.grad.abs().max().detach()) == 0.0)
+    ]
+    assert dead == [], f"Dead params in ClosedLoopNoiseCoupledDualHead: {dead}"
+
+    # (d) Exact FP64 torch.autograd.gradcheck on ClosedLoopNoiseCoupledDualHead
+    cfg64 = get_apex_synthesis_v2_family_preset("F5_apex_synthesis", hidden_dim=8, n_horizons=2)
+    head64 = ClosedLoopNoiseCoupledDualHead(cfg64).double().eval()
+    h64 = torch.randn(4, 8, dtype=torch.float64, requires_grad=True)
+
+    def _fn64(inp: torch.Tensor) -> torch.Tensor:
+        o64 = head64(inp)
+        return (
+            o64["h_clean"].sum(dim=-1, keepdim=True)
+            + o64["mu_point"]
+            + o64["rank_score"]
+            + o64["log_sigma_noise"]
+            + o64["p_noise"].unsqueeze(-1)
+            + o64["noise_scale"].unsqueeze(-1)
+            + o64["ortho_loss"]
+        )
+
+    assert torch.autograd.gradcheck(_fn64, (h64,), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+
+

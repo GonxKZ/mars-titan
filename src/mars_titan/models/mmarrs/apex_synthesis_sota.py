@@ -83,11 +83,13 @@ __all__ = [
     "ApexSynthesisConfig",
     "ApexSynthesisFamilyWrapper",
     "ApexSynthesisOperator",
+    "ClosedLoopNoiseCoupledDualHead",
     "LiquidityAmplitudeCalibratedHead",
     "MuPCPrecisionYaadMemory",
     "SCRCDelayedConformalGate",
     "build_apex_synthesis_wrapper",
     "get_apex_synthesis_family_preset",
+    "get_apex_synthesis_v2_family_preset",
     "resolve_apex_synthesis_family_name",
     "wrap_family_with_apex_synthesis",
 ]
@@ -120,6 +122,7 @@ APEX_SYNTHESIS_PRESETS: dict[str, dict[str, Any]] = {
     ),
     "F2_apex_synthesis": dict(
         sv_rank=12,
+        use_gauge=False,
         gauge_rank=8,
         yaad_mode="givens_phase",
         yaad_huber_delta=1.5,
@@ -384,7 +387,8 @@ class ApexSynthesisConfig:
     sv_power_iters: int = 3
     sv_ritz_iters: int = 4
 
-    # Stage 2: W8D CausalFisherMetricTransport
+    # Stage 2: W8D CausalFisherMetricTransport (disabled on F2 to preserve FHRR complex phases)
+    use_gauge: bool = True
     gauge_rank: int = 12
     cov_ema_decay: float = 0.80
     cov_subspace_iters: int = 3
@@ -441,6 +445,16 @@ class ApexSynthesisConfig:
     liquidity_damp_floor: float = 0.35
     liquidity_damp_ceil: float = 1.0
     liquidity_damp_strength: float = 1.0
+
+    # Stage 5c: Opt-in ClosedLoopNoiseCoupledDualHead (TFM innovation, beta-NLL=0.5 + ortho sub)
+    enable_closed_loop_noise_head: bool = False
+    noise_head_beta_nll: float = 0.5
+    w_noise_beta_nll: float = 0.15
+    w_noise_ortho: float = 0.10
+    w_noise_micro_jump: float = 0.05
+    noise_sub_gate_init: float = 0.15
+    noise_log_sigma_min: float = -6.0
+    noise_log_sigma_max: float = 1.5
 
     # Family metadata & global switch
     agc_mode: Literal["standard", "exclude_f4"] = "standard"
@@ -542,9 +556,23 @@ class ApexSynthesisConfig:
             "liquidity_damp_floor",
             "liquidity_damp_ceil",
             "liquidity_damp_strength",
+            "noise_head_beta_nll",
+            "w_noise_beta_nll",
+            "w_noise_ortho",
+            "w_noise_micro_jump",
+            "noise_sub_gate_init",
+            "noise_log_sigma_min",
+            "noise_log_sigma_max",
             "eps",
         ):
             _check_finite_float(fname, getattr(self, fname))
+
+        if not (0.0 <= self.noise_head_beta_nll <= 1.0):
+            raise ValueError(
+                f"noise_head_beta_nll must be in [0, 1], got {self.noise_head_beta_nll!r}"
+            )
+        if not (self.noise_log_sigma_min < self.noise_log_sigma_max):
+            raise ValueError("noise_log_sigma_min must be < noise_log_sigma_max.")
 
         if self.residual_scale_init is not None:
             rs = _check_finite_float("residual_scale_init", self.residual_scale_init)
@@ -589,6 +617,7 @@ def get_apex_synthesis_family_preset(
     n_horizons: int = 6,
     n_quantiles: int = 9,
     market: Literal["US", "CN"] = "US",
+    enable_closed_loop_noise_coupling: bool = False,
     **overrides: Any,
 ) -> ApexSynthesisConfig:
     """Return blueprint §2.3 family-optimal `ApexSynthesisConfig` for `F1..F5` + `3MEM_M8`."""
@@ -601,6 +630,8 @@ def get_apex_synthesis_family_preset(
     spec["gauge_rank"] = min(int(spec["gauge_rank"]), int(hidden_dim))
     if spec.get("yaad_rank") is not None:
         spec["yaad_rank"] = min(int(spec["yaad_rank"]), int(hidden_dim))
+    if enable_closed_loop_noise_coupling:
+        spec["enable_closed_loop_noise_head"] = True
     spec.update(overrides)
     return ApexSynthesisConfig(
         hidden_dim=int(hidden_dim),
@@ -608,6 +639,28 @@ def get_apex_synthesis_family_preset(
         n_quantiles=int(n_quantiles),
         market=market,
         **spec,
+    )
+
+
+def get_apex_synthesis_v2_family_preset(
+    family_name: str,
+    *,
+    hidden_dim: int = 128,
+    n_horizons: int = 6,
+    n_quantiles: int = 9,
+    market: Literal["US", "CN"] = "US",
+    enable_closed_loop_noise_coupling: bool = True,
+    **overrides: Any,
+) -> ApexSynthesisConfig:
+    """Return Wave-11 v2 family preset with ClosedLoopNoiseCoupledDualHead enabled by default."""
+    return get_apex_synthesis_family_preset(
+        family_name,
+        hidden_dim=hidden_dim,
+        n_horizons=n_horizons,
+        n_quantiles=n_quantiles,
+        market=market,
+        enable_closed_loop_noise_coupling=enable_closed_loop_noise_coupling,
+        **overrides,
     )
 
 
@@ -1309,6 +1362,276 @@ class LiquidityAmplitudeCalibratedHead(nn.Module):
 # =============================================================================
 
 
+class ClosedLoopNoiseCoupledDualHead(nn.Module):
+    """TFM Innovation: Closed-Loop Orthogonal Noise-Coupled Dual Head (`beta-NLL` + ortho sub).
+
+    Disentangles latent ``h [N, D]`` into orthogonal signal (``z_sig``) and noise (``z_noise``)
+    subspaces, removes predicted noise orthogonally before final readout
+    (``h_clean = h - gate * proj_perp(z_noise)``), jointly predicts point-price ``mu_point`` and
+    cross-sectional ``rank_score``, trains ``(log_sigma_noise, p_noise)`` strictly causally via
+    Seitzer et al. (ICLR 2022) ``beta-NLL`` (``beta=0.5``, preventing sigma-inflation cheating)
+    + detached residual supervision ``|y - sg(mu)|`` + orthogonal subspace penalty
+    ``mean(CosSim(z_sig, z_noise)^2)``, and emits precision-calibrated scaling strictly locked
+    to ``[gross_floor, 1.0]`` (``HARD_GROSS_FLOOR_MIN = 0.65``).
+
+    Hard invariants:
+      - Strict IEEE FP32 (FP64-gradcheck safe, ``autocast=False``).
+      - ``0`` host/``cuSOLVER`` syncs, ``0`` runtime ``torch.tensor(...)``, ``0`` Dynamo breaks.
+      - Strictly causal: targets enter ONLY training loss, NEVER forward predictions.
+    """
+
+    def __init__(self, config: ApexSynthesisConfig) -> None:
+        super().__init__()
+        self.hidden_dim = int(config.hidden_dim)
+        self.n_horizons = int(config.n_horizons)
+        self.gross_floor = float(config.gross_floor)
+        self.beta_nll = float(config.noise_head_beta_nll)
+        self.w_beta_nll = float(config.w_noise_beta_nll)
+        self.w_ortho = float(config.w_noise_ortho)
+        self.w_micro = float(config.w_noise_micro_jump)
+        self.log_sigma_min = float(config.noise_log_sigma_min)
+        self.log_sigma_max = float(config.noise_log_sigma_max)
+        self.preserve_phase_norm = bool(config.preserve_phase_norm)
+        self.eps = float(config.eps)
+
+        # Disjoint signal & noise subspace encoders
+        self.sig_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        self.sig_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=True)
+        self.noise_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        self.noise_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=True)
+
+        # Closed-loop orthogonal noise subtraction back into latent space
+        self.sub_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        self.sub_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        g0 = max(1e-3, min(0.95, float(config.noise_sub_gate_init)))
+        self.raw_sub_gate = nn.Parameter(
+            torch.full((1,), math.log(g0 / (1.0 - g0)), dtype=torch.float32)
+        )
+
+        # Signal + Point-Price Branch (`h_clean + z_sig -> mu_point, rank_score`)
+        self.read_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
+        self.point_head = nn.Linear(self.hidden_dim, self.n_horizons, bias=True)
+        self.rank_head = nn.Linear(self.hidden_dim, self.n_horizons, bias=True)
+
+        # Explicit Noise Predictor Branch (`z_noise -> log_sigma_noise, p_noise`)
+        self.log_sigma_head = nn.Linear(self.hidden_dim, self.n_horizons, bias=True)
+        self.p_noise_head = nn.Linear(self.hidden_dim, 1, bias=True)
+        self._reset_parameters()
+
+    def _reset_parameters(self) -> None:
+        nn.init.orthogonal_(self.sig_proj.weight)
+        nn.init.zeros_(self.sig_proj.bias)
+        nn.init.orthogonal_(self.noise_proj.weight)
+        nn.init.zeros_(self.noise_proj.bias)
+        nn.init.xavier_uniform_(self.sub_proj.weight, gain=0.5)
+        nn.init.xavier_uniform_(self.point_head.weight, gain=0.15)
+        nn.init.zeros_(self.point_head.bias)
+        nn.init.xavier_uniform_(self.rank_head.weight, gain=0.15)
+        nn.init.zeros_(self.rank_head.bias)
+        nn.init.xavier_uniform_(self.log_sigma_head.weight, gain=0.15)
+        nn.init.constant_(self.log_sigma_head.bias, -2.5)
+        nn.init.xavier_uniform_(self.p_noise_head.weight, gain=0.15)
+        nn.init.constant_(self.p_noise_head.bias, -1.0)
+
+    def forward(
+        self,
+        h: Tensor,
+        *,
+        target_returns: Tensor | None = None,
+        micro_noise_target: Tensor | None = None,
+        valid_mask: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        orig_dt = h.dtype
+        dt = _master_dtype(h)
+        dev = h.device
+        n_assets = int(h.shape[0])
+
+        with _no_autocast(dev):
+            if n_assets == 0:
+                z0 = torch.zeros((), device=dev, dtype=orig_dt)
+                return {
+                    "h_clean": torch.zeros((0, self.hidden_dim), device=dev, dtype=orig_dt),
+                    "z_sig": torch.zeros((0, self.hidden_dim), device=dev, dtype=orig_dt),
+                    "z_noise": torch.zeros((0, self.hidden_dim), device=dev, dtype=orig_dt),
+                    "mu_point": torch.zeros((0, self.n_horizons), device=dev, dtype=orig_dt),
+                    "rank_score": torch.zeros((0, self.n_horizons), device=dev, dtype=orig_dt),
+                    "log_sigma_noise": torch.zeros((0, self.n_horizons), device=dev, dtype=orig_dt),
+                    "sigma_noise": torch.ones((0, self.n_horizons), device=dev, dtype=orig_dt),
+                    "p_noise": torch.zeros((0,), device=dev, dtype=orig_dt),
+                    "noise_scale": torch.ones((0,), device=dev, dtype=orig_dt),
+                    "cos_sim_sq": z0,
+                    "ortho_loss": z0,
+                    "beta_nll_loss": z0,
+                    "residual_loss": z0,
+                    "micro_noise_loss": z0,
+                    "total_loss": z0,
+                }
+
+            hf = _sanitize(h.to(dtype=dt))
+            if valid_mask is None:
+                fin_row = torch.isfinite(h).all(dim=-1)
+            else:
+                vm = valid_mask.to(device=dev).reshape(n_assets)
+                fin_row = torch.isfinite(h).all(dim=-1) & (
+                    vm if vm.dtype == torch.bool else (torch.isfinite(vm) & (vm > 0.5))
+                )
+            wf = fin_row.to(dtype=dt).unsqueeze(-1)  # [N, 1]
+            wf_denom = wf.sum().clamp_min(1.0)
+
+            # 1. Dual subspace projections
+            z_sig = F.silu(
+                F.linear(
+                    self.sig_norm(hf),
+                    self.sig_proj.weight.to(device=dev, dtype=dt),
+                    self.sig_proj.bias.to(device=dev, dtype=dt),
+                )
+            )
+            z_noise = F.silu(
+                F.linear(
+                    self.noise_norm(hf),
+                    self.noise_proj.weight.to(device=dev, dtype=dt),
+                    self.noise_proj.bias.to(device=dev, dtype=dt),
+                )
+            )
+
+            # 2. Orthogonal subspace penalty: mean(CosSim(z_sig, z_noise)^2)
+            dot_sn = (z_sig * z_noise).sum(dim=-1, keepdim=True)
+            sig_sq = z_sig.square().sum(dim=-1, keepdim=True).clamp_min(self.eps)
+            noise_sq = z_noise.square().sum(dim=-1, keepdim=True).clamp_min(self.eps)
+            cos_sq_per = (dot_sn * dot_sn) / (sig_sq * noise_sq)
+            ortho_loss = (cos_sq_per * wf).sum() / wf_denom
+
+            # 3. Closed-loop orthogonal noise subtraction: h_clean = h - gate * proj_perp(z_noise)
+            z_noise_perp = z_noise - (dot_sn / sig_sq) * z_sig
+            sub_delta = F.linear(
+                self.sub_norm(z_noise_perp),
+                self.sub_proj.weight.to(device=dev, dtype=dt),
+            )
+            g_sub = torch.sigmoid(self.raw_sub_gate.to(device=dev, dtype=dt))
+            if self.preserve_phase_norm:
+                h_clean = _phase_norm_preserving_residual(hf, -g_sub * sub_delta, eps=self.eps)
+            else:
+                h_clean = hf - g_sub * sub_delta
+
+            # 4. Signal + Point-Price Branch (`h_clean -> mu_point, rank_score`)
+            h_read = self.read_norm(h_clean + 0.5 * z_sig)
+            mu_point = F.linear(
+                h_read,
+                self.point_head.weight.to(device=dev, dtype=dt),
+                self.point_head.bias.to(device=dev, dtype=dt),
+            )
+            rank_raw = F.linear(
+                h_read,
+                self.rank_head.weight.to(device=dev, dtype=dt),
+                self.rank_head.bias.to(device=dev, dtype=dt),
+            )
+            # Cross-sectionally center rank_score across valid assets at time t ONLY
+            rk_mean = (rank_raw * wf).sum(dim=0, keepdim=True) / wf_denom
+            rank_score = (rank_raw - rk_mean) * wf
+
+            # 5. Explicit Noise Predictor Branch (`z_noise -> log_sigma_noise, p_noise`)
+            log_sigma_raw = F.linear(
+                z_noise,
+                self.log_sigma_head.weight.to(device=dev, dtype=dt),
+                self.log_sigma_head.bias.to(device=dev, dtype=dt),
+            )
+            # Smooth tanh bounding preserves non-zero gradients near boundaries (FP64 gradcheck!)
+            mid_ls = 0.5 * (self.log_sigma_min + self.log_sigma_max)
+            half_ls = 0.5 * (self.log_sigma_max - self.log_sigma_min)
+            log_sigma_noise = mid_ls + half_ls * torch.tanh((log_sigma_raw - mid_ls) / half_ls)
+            sigma_noise = torch.exp(log_sigma_noise)
+            p_noise = torch.sigmoid(
+                F.linear(
+                    z_noise,
+                    self.p_noise_head.weight.to(device=dev, dtype=dt),
+                    self.p_noise_head.bias.to(device=dev, dtype=dt),
+                )
+            ).squeeze(-1)
+
+            # 6. Precision-calibrated scaling locked to [gross_floor, 1.0] (never hides in cash!)
+            ls_asset = log_sigma_noise.mean(dim=-1)
+            ls_mean = (ls_asset * wf.squeeze(-1)).sum() / wf_denom
+            sigma_rel_risk = torch.sigmoid((ls_asset - ls_mean).clamp(-8.0, 8.0))
+            eff_noise_risk = (0.5 * p_noise + 0.5 * sigma_rel_risk).clamp(0.0, 1.0)
+            gf = max(self.gross_floor, HARD_GROSS_FLOOR_MIN)
+            noise_scale = (gf + (1.0 - gf) * (1.0 - eff_noise_risk)).clamp(gf, 1.0)
+            noise_scale = torch.where(fin_row, noise_scale, torch.full_like(noise_scale, gf))
+
+            # 7. Causal training losses: Seitzer et al. ICLR 2022 beta-NLL (beta=0.5)
+            #    + detached residual supervision |y - sg(mu)| + optional micro-jump target.
+            beta_nll_loss = torch.zeros((), device=dev, dtype=dt)
+            residual_loss = torch.zeros((), device=dev, dtype=dt)
+            micro_loss = torch.zeros((), device=dev, dtype=dt)
+
+            if (
+                self.training
+                and isinstance(target_returns, Tensor)
+                and int(target_returns.shape[0]) == n_assets
+            ):
+                y_in = target_returns.to(device=dev, dtype=dt)
+                if y_in.ndim == 1:
+                    y_in = y_in.unsqueeze(-1)
+                h_eff = min(int(y_in.shape[-1]), self.n_horizons)
+                y_sl = y_in[:, :h_eff]
+                y_fin = torch.isfinite(y_sl) & fin_row.unsqueeze(-1)
+                wy = y_fin.to(dtype=dt)
+                wy_den = wy.sum().clamp_min(1.0)
+                y_clean = torch.where(y_fin, y_sl, torch.zeros_like(y_sl)).clamp(-5.0, 5.0)
+
+                mu_sl = mu_point[:, :h_eff]
+                ls_sl = log_sigma_noise[:, :h_eff]
+                sig_sl = sigma_noise[:, :h_eff]
+                var_sl = (sig_sl * sig_sl).clamp_min(1e-8)
+
+                # beta-NLL (Seitzer 2022): sg(var^beta) * [0.5*log(var) + err^2/(2*var)]
+                sq_err = (y_clean - mu_sl).square()
+                nll_elem = 0.5 * (2.0 * ls_sl + sq_err / var_sl)
+                beta_w = var_sl.detach().pow(self.beta_nll)
+                beta_nll_loss = ((beta_w * nll_elem) * wy).sum() / wy_den
+
+                # Direct detached-residual error supervision: sigma_noise tracks |y - sg(mu)|
+                res_tgt = (y_clean - mu_sl.detach()).abs().clamp(1e-4, 5.0)
+                res_elem = F.smooth_l1_loss(sig_sl, res_tgt, beta=0.05, reduction="none")
+                residual_loss = (res_elem * wy).sum() / wy_den
+
+            if (
+                self.training
+                and isinstance(micro_noise_target, Tensor)
+                and int(micro_noise_target.shape[0]) == n_assets
+            ):
+                mt = micro_noise_target.to(device=dev, dtype=dt).reshape(n_assets)
+                mt_fin = torch.isfinite(mt) & fin_row
+                w_mt = mt_fin.to(dtype=dt)
+                mt_clean = torch.where(mt_fin, mt, torch.zeros_like(mt)).clamp(0.0, 1.0)
+                micro_loss = (
+                    F.smooth_l1_loss(p_noise, mt_clean, beta=0.1, reduction="none") * w_mt
+                ).sum() / w_mt.sum().clamp_min(1.0)
+
+            total_loss = (
+                self.w_ortho * ortho_loss
+                + self.w_beta_nll * (beta_nll_loss + 0.5 * residual_loss)
+                + self.w_micro * micro_loss
+            )
+
+            return {
+                "h_clean": h_clean.to(dtype=orig_dt),
+                "z_sig": z_sig.to(dtype=orig_dt),
+                "z_noise": z_noise.to(dtype=orig_dt),
+                "mu_point": mu_point.to(dtype=orig_dt),
+                "rank_score": rank_score.to(dtype=orig_dt),
+                "log_sigma_noise": log_sigma_noise.to(dtype=orig_dt),
+                "sigma_noise": sigma_noise.to(dtype=orig_dt),
+                "p_noise": p_noise.to(dtype=orig_dt),
+                "noise_scale": noise_scale.to(dtype=orig_dt),
+                "cos_sim_sq": ortho_loss.to(dtype=orig_dt),
+                "ortho_loss": ortho_loss.to(dtype=orig_dt),
+                "beta_nll_loss": beta_nll_loss.to(dtype=orig_dt),
+                "residual_loss": residual_loss.to(dtype=orig_dt),
+                "micro_noise_loss": micro_loss.to(dtype=orig_dt),
+                "total_loss": total_loss.to(dtype=orig_dt),
+            }
+
+
 class ApexSynthesisOperator(nn.Module):
     """Standalone 5-stage `SSPG-RS` operator (strict FP32/FP64, 0 syncs, 0 Dynamo breaks)."""
 
@@ -1329,20 +1652,24 @@ class ApexSynthesisOperator(nn.Module):
         )
         self.spectral_denoiser = CausalOptimalSVShrinkage(self.hidden_dim, sv_cfg)
 
-        # Stage 2: W8D CausalFisherMetricTransport (reused, 0 duplication!)
-        gauge_cfg = RiemannianGaugeConfig(
-            hidden_dim=self.hidden_dim,
-            metric_rank=min(int(config.gauge_rank), self.hidden_dim),
-            n_horizons=self.n_horizons,
-            n_quantiles=self.n_quantiles,
-            market=config.market,
-            cov_ema_decay=float(config.cov_ema_decay),
-            cov_subspace_iters=int(config.cov_subspace_iters),
-            denman_beavers_iters=int(config.denman_beavers_iters),
-            gross_floor=float(config.gross_floor),
-            eps=self.eps,
-        )
-        self.metric_transport = CausalFisherMetricTransport(gauge_cfg)
+        # Stage 2: W8D CausalFisherMetricTransport (reused, disabled when use_gauge=False e.g. F2!)
+        self.metric_transport: CausalFisherMetricTransport | None
+        if bool(config.use_gauge):
+            gauge_cfg = RiemannianGaugeConfig(
+                hidden_dim=self.hidden_dim,
+                metric_rank=min(int(config.gauge_rank), self.hidden_dim),
+                n_horizons=self.n_horizons,
+                n_quantiles=self.n_quantiles,
+                market=config.market,
+                cov_ema_decay=float(config.cov_ema_decay),
+                cov_subspace_iters=int(config.cov_subspace_iters),
+                denman_beavers_iters=int(config.denman_beavers_iters),
+                gross_floor=float(config.gross_floor),
+                eps=self.eps,
+            )
+            self.metric_transport = CausalFisherMetricTransport(gauge_cfg)
+        else:
+            self.metric_transport = None
 
         # Stage 3: muPC Precision-Weighted PC + LaCT-Chunked MIRAS-Yaad Fast-Weight Memory
         self.pc_yaad = MuPCPrecisionYaadMemory(config)
@@ -1408,6 +1735,13 @@ class ApexSynthesisOperator(nn.Module):
             eps=self.eps,
         )
 
+        # Stage 5c: Opt-in ClosedLoopNoiseCoupledDualHead (TFM innovation, None when False)
+        self.closed_loop_noise_head: ClosedLoopNoiseCoupledDualHead | None = (
+            ClosedLoopNoiseCoupledDualHead(config)
+            if bool(config.enable_closed_loop_noise_head)
+            else None
+        )
+
         # Near-zero residual bridge back onto base champion manifold
         self.out_latent_norm = _RMSNormFP32(self.hidden_dim, eps=self.eps)
         self.out_latent_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
@@ -1427,7 +1761,8 @@ class ApexSynthesisOperator(nn.Module):
     @torch.no_grad()
     def reset_memory(self) -> None:
         """Reset all causal `< t` traces across Stages 2, 3, and 5."""
-        self.metric_transport.reset_memory()
+        if self.metric_transport is not None:
+            self.metric_transport.reset_memory()
         self.pc_yaad.reset_memory()
         self.scrc_gate.reset_memory()
 
@@ -1476,6 +1811,7 @@ class ApexSynthesisOperator(nn.Module):
         mod_miss: Tensor | None = None,
         base_alpha: Tensor | None = None,
         target_returns: Tensor | None = None,
+        micro_noise_target: Tensor | None = None,
         adv_usd: Tensor | None = None,
         update_traces: bool = True,
     ) -> dict[str, Any]:
@@ -1499,6 +1835,8 @@ class ApexSynthesisOperator(nn.Module):
             # Stage 1: W7A CausalOptimalSVShrinkage (O(N*D*r), 0 cuSOLVER syncs)
             h_clean_raw, sv_diag = self.spectral_denoiser(hf, valid_mask=fin_row)
             h_clean = _sanitize(h_clean_raw.to(dtype=dt))
+            if self.config.preserve_phase_norm and not self.config.use_gauge:
+                h_clean = _phase_norm_preserving_residual(hf, h_clean - hf, eps=self.eps)
 
             # Per-asset bulk noise energy e_bulk [N, 1] (overflow-proof!)
             diff_sv = hf - h_clean
@@ -1513,11 +1851,16 @@ class ApexSynthesisOperator(nn.Module):
             )
             e_bulk = (e_diff_rms / e_base_rms.clamp_min(1e-4)).clamp(0.0, 4.0)  # [N, 1]
 
-            # Stage 2: W8D CausalFisherMetricTransport (O(N*D*r), strictly < t traces!)
-            h_tilde_raw, metric_diag = self.metric_transport(
-                h_clean, valid_mask=fin_row, update_traces=update_traces
-            )
-            h_tilde = _sanitize(h_tilde_raw.to(dtype=dt))
+            # Stage 2: W8D CausalFisherMetricTransport (bypassed when use_gauge=False, e.g. F2!)
+            if self.metric_transport is not None:
+                h_tilde_raw, metric_diag = self.metric_transport(
+                    h_clean, valid_mask=fin_row, update_traces=update_traces
+                )
+                h_tilde = _sanitize(h_tilde_raw.to(dtype=dt))
+                metric_cond = metric_diag["metric_condition_proxy"]
+            else:
+                h_tilde = h_clean
+                metric_cond = torch.ones((), device=dev, dtype=dt)
 
             # Stage 3: muPC Precision-Weighted PC + MIRAS-Yaad Fast-Weight Recall
             pc_out = self.pc_yaad(
@@ -1584,14 +1927,35 @@ class ApexSynthesisOperator(nn.Module):
             )
             attenuation: Tensor = scrc_out["attenuation"]  # [N], strictly in [gross_floor, 1.0]
 
+            # Optional Stage 5c: ClosedLoopNoiseCoupledDualHead (orthogonal subtraction + beta-NLL)
+            cl_out: dict[str, Tensor] | None = None
+            z_for_readout = z_loop
+            if self.closed_loop_noise_head is not None:
+                cl_out = self.closed_loop_noise_head(
+                    z_loop,
+                    target_returns=target_returns,
+                    micro_noise_target=micro_noise_target,
+                    valid_mask=fin_row,
+                )
+                z_for_readout = cl_out["h_clean"]
+                gf = max(float(self.config.gross_floor), HARD_GROSS_FLOOR_MIN)
+                span = max(1.0 - gf, 1e-6)
+                scrc_u = ((attenuation - gf) / span).clamp(0.0, 1.0)
+                noise_u = ((cl_out["noise_scale"] - gf) / span).clamp(0.0, 1.0)
+                attenuation = (gf + span * scrc_u * noise_u).clamp(gf, 1.0)
+
             # Readout delta proposals
-            z_norm = self.out_latent_norm(z_loop)
+            z_norm = self.out_latent_norm(z_for_readout)
             h_delta = F.linear(z_norm, self.out_latent_proj.weight.to(dtype=dt))
             delta_alpha = F.linear(
                 z_norm,
                 self.alpha_delta_head.weight.to(dtype=dt),
                 self.alpha_delta_head.bias.to(dtype=dt),
             )
+            if cl_out is not None:
+                delta_alpha = delta_alpha + 0.5 * (
+                    cl_out["mu_point"] + 0.25 * cl_out["rank_score"]
+                )
             delta_q = F.linear(
                 z_norm,
                 self.quantile_delta_head.weight.to(dtype=dt),
@@ -1661,6 +2025,13 @@ class ApexSynthesisOperator(nn.Module):
                 )
                 apex_aux_loss = aux_unsup + (0.05 * float(self.config.w_deep_sup)) * ds_loss
 
+            if cl_out is not None:
+                apex_aux_loss = apex_aux_loss + cl_out["total_loss"]
+
+            gross_exposure_eff = (attenuation * wf.squeeze(-1)).sum() / wf.sum().clamp(min=1.0)
+            if n_assets == 0:
+                gross_exposure_eff = scrc_out["gross_exposure"]
+
             # Optional direct prediction calibration when called standalone
             cal_alpha: Tensor | None = None
             liq_diag: dict[str, Tensor] | None = None
@@ -1686,7 +2057,7 @@ class ApexSynthesisOperator(nn.Module):
                 "yaad_w_norm": pc_out["yaad_w_norm"].to(dtype=orig_dt),
                 "spectral_snr": sv_diag["spectral_snr"].to(dtype=orig_dt),
                 "bulk_atten_frac": sv_diag["bulk_energy_attenuated_frac"].to(dtype=orig_dt),
-                "metric_condition_proxy": metric_diag["metric_condition_proxy"].to(dtype=orig_dt),
+                "metric_condition_proxy": metric_cond.to(dtype=orig_dt),
                 "depth_weights": depth_weights.to(dtype=orig_dt),
                 "birkhoff_matrix": birkhoff_mat.to(dtype=orig_dt),
                 "mean_depth": loop_out["mean_depth"].to(dtype=orig_dt),
@@ -1695,13 +2066,23 @@ class ApexSynthesisOperator(nn.Module):
                 "halt_probs": loop_out["halt_probs"].to(dtype=orig_dt),
                 "attenuation": attenuation.to(dtype=orig_dt),
                 "risk_score": scrc_out["risk_score"].to(dtype=orig_dt),
-                "gross_exposure": scrc_out["gross_exposure"].to(dtype=orig_dt),
+                "gross_exposure": gross_exposure_eff.to(dtype=orig_dt),
                 "ocrc_tau": scrc_out["tau_eff"].to(dtype=orig_dt),
                 "marginal_gain_loss": marginal_gain_loss.to(dtype=orig_dt),
                 "deep_sup_loss": ds_loss.to(dtype=orig_dt),
                 "interloop_aux_loss": interloop_aux.to(dtype=orig_dt),
                 "apex_aux_loss": apex_aux_loss.to(dtype=orig_dt),
             }
+            if cl_out is not None:
+                out_dict["noise_mu_point"] = cl_out["mu_point"].to(dtype=orig_dt)
+                out_dict["noise_rank_score"] = cl_out["rank_score"].to(dtype=orig_dt)
+                out_dict["noise_log_sigma"] = cl_out["log_sigma_noise"].to(dtype=orig_dt)
+                out_dict["noise_sigma"] = cl_out["sigma_noise"].to(dtype=orig_dt)
+                out_dict["noise_p_noise"] = cl_out["p_noise"].to(dtype=orig_dt)
+                out_dict["noise_scale"] = cl_out["noise_scale"].to(dtype=orig_dt)
+                out_dict["noise_ortho_loss"] = cl_out["ortho_loss"].to(dtype=orig_dt)
+                out_dict["noise_beta_nll_loss"] = cl_out["beta_nll_loss"].to(dtype=orig_dt)
+                out_dict["noise_head_loss"] = cl_out["total_loss"].to(dtype=orig_dt)
             if cal_alpha is not None and liq_diag is not None:
                 out_dict["calibrated_alpha"] = cal_alpha.to(dtype=orig_dt)
                 out_dict["liquidity_damp_factor"] = liq_diag["liquidity_damp_factor"].to(
@@ -2041,6 +2422,9 @@ class ApexSynthesisFamilyWrapper(nn.Module):
                 base_alpha_ref = _sanitize(out["pred_return"].to(dtype=dt))
 
             target_returns = batch.get("target_returns") if isinstance(batch, Mapping) else None
+            micro_noise_tgt = (
+                batch.get("micro_noise_target") if isinstance(batch, Mapping) else None
+            )
             adv_usd = batch.get("adv_usd") if isinstance(batch, Mapping) else None
 
             op_out = self.apex_op(
@@ -2050,6 +2434,7 @@ class ApexSynthesisFamilyWrapper(nn.Module):
                 mod_miss=mod_miss,
                 base_alpha=base_alpha_ref,
                 target_returns=target_returns if isinstance(target_returns, Tensor) else None,
+                micro_noise_target=micro_noise_tgt if isinstance(micro_noise_tgt, Tensor) else None,
                 adv_usd=adv_usd if isinstance(adv_usd, Tensor) else None,
                 update_traces=True,
             )
@@ -2131,6 +2516,15 @@ class ApexSynthesisFamilyWrapper(nn.Module):
             out["interloop_mean_depth"] = op_out["mean_depth"]
             out["interloop_lcka"] = op_out["lcka"]
             out["interloop_depth_weights"] = op_out["depth_weights"]
+            if "noise_mu_point" in op_out:
+                out["apex_noise_mu_point"] = op_out["noise_mu_point"]
+                out["apex_noise_rank_score"] = op_out["noise_rank_score"]
+                out["apex_noise_log_sigma"] = op_out["noise_log_sigma"]
+                out["apex_noise_p_noise"] = op_out["noise_p_noise"]
+                out["apex_noise_scale"] = op_out["noise_scale"]
+                out["apex_noise_ortho_loss"] = op_out["noise_ortho_loss"]
+                out["apex_noise_beta_nll_loss"] = op_out["noise_beta_nll_loss"]
+                out["apex_noise_head_loss"] = op_out["noise_head_loss"]
 
             diag = dict(out["diagnostics"]) if isinstance(out.get("diagnostics"), Mapping) else {}
             diag["apex_family"] = self.family_name
