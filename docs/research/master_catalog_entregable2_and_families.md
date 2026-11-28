@@ -269,3 +269,12 @@ Every proposed change is purely algebraic, preserves `0` CUDA syncs / `0` Dynamo
 2. **Wave-11 `*_apex_synthesis` (`SSPG-RS`), `F2_holonic_apex`, & External Rival (`MASTER`) GPU Results:** All `6` `*_apex_synthesis` variants, `F2_holonic_apex`, and `master_cross_stock_sota.py` are implemented and unit-tested (`36/36` `EXTENDED_CHAMPION_ORDER`), awaiting paired strict-`FP32` GPU execution on Dataset A & B (`D = 256..1024+` on dedicated 96 GiB VRAM RTX PRO 6000).
 3. **Multi-Seed `D >= 256` Continuous-vs-Modern Replication:** `§22.8` `US2023_D256_F5_ultimate` currently reflects seed `42` (`1` seed per dataset on shared unified RAM); multi-seed (`>=3` seeds) replication with `w_churn >= 0.015` and bounded-scale readout is required before claiming statistical dominance of dual-era ensembles.
 4. **US `2024` Survivorship-Bias-Free Price & PIT Fundamental Ingestion:** `CN` `2024` `1m..1d` prices are already on disk (`47.25M+` rows), whereas `US` `2024` daily OHLCV (including `2024` delistings) and `US`/`CN` `2024` PIT fundamentals require executing the API harvest pipeline before opening the sealed `2024` final test.
+
+
+---
+
+## 8. Wave-11 Expansion: Model `#37` (`MARS_TITAN_OMNI_5FAM_APEX`), 12 External SOTA Rivals, Bare-Metal `K1..K8` & Live GPU Checkpoint (`53/68`, 2026-11-28)
+
+- **Catalog count:** **`37/37` models** (Entregable 2 + 5 Families `F1..F5` + `3MEM` + `F2_holonic_apex` + `ClosedLoopNoiseCoupledDualHead` + **`#37 MARS_TITAN_OMNI_5FAM_APEX`**) + **12 real external SOTA competitors** (`Zero`, `Ridge`, `Boosting`, `DLinear`, `LSTM`, `GRU`, `CompactTransformer`, `MASTER`, `iTransformer`, `PatchTST`, `TimeMixer`, `MambaStock`) + **RL v2 Arena** (`CGWM-CFRL`, `CGWM-CFRL v2` vs `PPO`, `DoubleDQN`).
+- **Hardware bare-metal stack (`v2.7.0`):** Triton strict-`FP32` `K1..K8` (`K5` `2.59×–10.51×`, `K6` `2.14×–15.22×` at `100%` `mmarrs` coverage, `K7` `2.96×–4.27×`, `K8` `11.11×–13.25×`, `nsys` variable-`N_t` `~185×` fix, `deterministic_median` `0` warnings, `202/202` tests PASS) across `DGX GB10 (sm_121)`, `RTX PRO 6000 (sm_120)`, and `Colab G4 (sm_120)`.
+- **Live GPU tables (`53/68` banked; final `16/68` in `task-8049`):** see `docs/research/living-research-log.md` (`§22.10`), `docs/research/traces/wave11_apex_omni_vs_12_external_sota_gpu_fp32.jsonl.gz`, and `docs/research/traces/wave11_rl_v2_vs_entregable2_gpu_fp32.jsonl.gz`.
