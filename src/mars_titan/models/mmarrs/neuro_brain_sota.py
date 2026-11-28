@@ -725,7 +725,9 @@ class ActiveInferencePrecisionGate(nn.Module):
         var_ema = torch.where(
             torch.isfinite(var_raw), var_raw.clamp_min(1e-6), torch.ones_like(var_raw)
         )
-        var_med = var_ema.median()
+        from .blackwell_fp32_kernels_v2 import deterministic_median
+
+        var_med = deterministic_median(var_ema)
         pi_ch = torch.clamp(var_med / var_ema, min=self.pi_min, max=self.pi_max)
 
         pi_eff = self.pi_min + (self.pi_max - self.pi_min) * (g_asset * pi_ch.unsqueeze(0))
@@ -3143,7 +3145,9 @@ class StandaloneHolographicBrainModel(nn.Module):
             )
             self.pc_err_var_ema.mul_(0.9).add_(0.1 * sq_safe)
             var_ema = self.pc_err_var_ema.clamp_min(1e-6)
-            pi_ch = torch.clamp(var_ema.median() / var_ema, min=0.25, max=1.0)
+            from .blackwell_fp32_kernels_v2 import deterministic_median
+
+            pi_ch = torch.clamp(deterministic_median(var_ema) / var_ema, min=0.25, max=1.0)
             self.layer_precision.copy_(pi_ch.to(dtype=self.layer_precision.dtype))
         else:
             pi_target = torch.clamp(0.02 / err_scale.clamp_min(0.005), min=0.25, max=1.0).to(

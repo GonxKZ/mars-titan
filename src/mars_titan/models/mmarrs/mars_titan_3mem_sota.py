@@ -820,13 +820,15 @@ class CausalThreeMemoryBank(nn.Module):
         device = raw_res_h.device
         calc_dt = _calc_dtype(raw_res_h.dtype)
         with _autocast_disabled(device):
+            from .blackwell_fp32_kernels_v2 import deterministic_median
+
             r_det = raw_res_h.detach().to(dtype=calc_dt)  # [H, N, d_h]
-            med_coord = r_det.median(dim=1, keepdim=True).values
+            med_coord = deterministic_median(r_det, dim=1, keepdim=True)
             r_cent = r_det - med_coord
             err_i = torch.sqrt((r_cent * r_cent).sum(dim=-1) + 1e-12).mean(dim=0)  # [N]
 
-            err_med = err_i.median()
-            mad = (err_i - err_med).abs().median()
+            err_med = deterministic_median(err_i)
+            mad = deterministic_median((err_i - err_med).abs())
             sigma_mad = (1.4826 * mad).clamp_min(1e-6)
             u = F.relu(err_i - err_med) / (self.tukey_c * sigma_mad)
             u_c = u.clamp(0.0, 1.0)
@@ -848,7 +850,7 @@ class CausalThreeMemoryBank(nn.Module):
             )
             err_raw_i = torch.sqrt((r_det * r_det).sum(dim=-1) + 1e-12).mean(dim=0)
             session_err = torch.where(
-                w_sum > 1e-8, (err_raw_i * c_weights).sum(), err_raw_i.median()
+                w_sum > 1e-8, (err_raw_i * c_weights).sum(), deterministic_median(err_raw_i)
             )
         return w_tukey, c_weights, session_err
 
@@ -2075,9 +2077,11 @@ class CompactQuantToolAdapter(nn.Module):
                 self.t0_down.weight.to(device=device, dtype=calc_dt),
                 None,
             )
+            from .blackwell_fp32_kernels_v2 import deterministic_median
+
             if n_assets >= 3:
-                med0 = z0.median(dim=0, keepdim=True).values
-                mad0 = (z0 - med0).abs().median(dim=0, keepdim=True).values * 1.4826
+                med0 = deterministic_median(z0, dim=0, keepdim=True)
+                mad0 = deterministic_median((z0 - med0).abs(), dim=0, keepdim=True) * 1.4826
                 z_mad = ((z0 - med0) / mad0.clamp_min(1e-4)).clamp(-6.0, 6.0)
                 g_rk = gaussian_rank_features(z0, clip_val=6.0).to(dtype=calc_dt)
             else:
@@ -2115,7 +2119,7 @@ class CompactQuantToolAdapter(nn.Module):
                 if epist0 is not None
                 else torch.full((n_assets,), 0.01, device=device, dtype=calc_dt)
             )
-            v_med = v_c.median().clamp_min(1e-4)
+            v_med = deterministic_median(v_c).clamp_min(1e-4)
             v_ratio = torch.log((v_c / v_med).clamp(0.1, 10.0))
             a_mean = a_c.mean()
             a_std = torch.sqrt((a_c - a_mean).pow(2).mean().clamp_min(1e-8))

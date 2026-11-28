@@ -2,6 +2,12 @@
   "schema_version": "1.0.0",
   "profile_id": "rtx_pro_6000_96gb_fp32_strict",
   "hardware_flag": "rtx_pro_6000",
+  "hardware_aliases": [
+    "rtx_pro_6000",
+    "colab_g4",
+    "colab_g4_rtx_pro_6000",
+    "sm_120"
+  ],
   "target": "sm_120",
   "compute_capability": [
     12,
@@ -79,9 +85,15 @@
     "PYTHONHASHSEED": "42",
     "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     "TORCH_CUDA_ARCH_LIST": "12.0",
+    "CMAKE_CUDA_ARCHITECTURES": "120",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "8",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:256",
     "OMP_NUM_THREADS": "4",
-    "MKL_NUM_THREADS": "4"
+    "MKL_NUM_THREADS": "4",
+    "OPENBLAS_NUM_THREADS": "4",
+    "OMP_WAIT_POLICY": "PASSIVE",
+    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+    "TORCHINDUCTOR_AUTOGRAD_CACHE": "1"
   },
   "activation_checkpointing": {
     "enabled_min_hidden_dim": 768,
@@ -144,7 +156,8 @@
       "k2_unitary_rotor",
       "k3_xsec_robust_loss",
       "k4_rmsnorm_silu_gate",
-      "k5_fused_birkhoff_attnres_mix"
+      "k5_fused_birkhoff_attnres_mix",
+      "k6_fused_rmsnorm_fp32"
     ],
     "max_dynamic_smem_bytes_per_cta": 98304,
     "zero_register_spills_verified": true,

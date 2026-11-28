@@ -807,9 +807,12 @@ class DifferentiableQuantToolbox(nn.Module):
         """Recorta residuos extremos `h_c` a `±6*MAD` pre-OLS (seguro ante límites CN/halts)."""
         if h_c_s.shape[0] < 4:
             return h_c_s
-        med = h_c_s.detach().median(dim=0, keepdim=True).values
-        mad = (h_c_s.detach() - med).abs().median(dim=0, keepdim=True).values * 1.4826
-        std_fb = h_c_s.detach().std(dim=0, unbiased=False, keepdim=True)
+        from .blackwell_fp32_kernels_v2 import deterministic_median
+
+        h_det = h_c_s.detach()
+        med = deterministic_median(h_det, dim=0, keepdim=True)
+        mad = deterministic_median((h_det - med).abs(), dim=0, keepdim=True) * 1.4826
+        std_fb = h_det.std(dim=0, unbiased=False, keepdim=True)
         scale = torch.where(mad > 1e-5, mad, std_fb).clamp_min(1e-4)
         lim = 6.0 * scale
         return med + torch.clamp(h_c_s - med, min=-lim, max=lim)
@@ -1280,13 +1283,15 @@ class DifferentiableQuantToolbox(nn.Module):
             ).squeeze(-1)
 
             # 2) Cuartiles exactos, MAD y CDF suave diferenciable O(N * 16)
+            from .blackwell_fp32_kernels_v2 import deterministic_median
+
             a_sorted = torch.sort(a.detach()).values
             n_m1 = n_assets - 1
             q25 = a_sorted[n_m1 // 4]
             q50 = a_sorted[n_m1 // 2]
             q75 = a_sorted[(n_m1 * 3) // 4]
             iqr_scale = ((q75 - q25) / 1.349).clamp_min(1e-4)
-            mad_raw = (a.detach() - q50).abs().median() * 1.4826
+            mad_raw = deterministic_median((a.detach() - q50).abs()) * 1.4826
             mad_scale = torch.maximum(mad_raw, iqr_scale * 0.25).clamp_min(1e-4)
 
             lm_idx = (
@@ -1336,17 +1341,21 @@ class DifferentiableQuantToolbox(nn.Module):
                 a_neut = a_c - (b_n_c @ (proj_c @ a_c))
             else:
                 a_neut = a - q50.detach()
-            neut_med = a_neut.detach().median()
-            neut_mad = ((a_neut.detach() - neut_med).abs().median() * 1.4826).clamp_min(1e-4)
+            neut_med = deterministic_median(a_neut.detach())
+            neut_mad = (
+                deterministic_median((a_neut.detach() - neut_med).abs()) * 1.4826
+            ).clamp_min(1e-4)
             z_fac_neut = ((a_neut - neut_med) / neut_mad).clamp(-10.0, 10.0)
 
             # 6) Rango Sharpe ajustado por volatilidad + ratio de dispersión anti-FM-7
             sharpe_raw = a / v
-            sh_med = sharpe_raw.detach().median()
-            sh_mad = ((sharpe_raw.detach() - sh_med).abs().median() * 1.4826).clamp_min(1e-4)
+            sh_med = deterministic_median(sharpe_raw.detach())
+            sh_mad = (
+                deterministic_median((sharpe_raw.detach() - sh_med).abs()) * 1.4826
+            ).clamp_min(1e-4)
             z_vol_adj = ((sharpe_raw - sh_med) / sh_mad).clamp(-10.0, 10.0)
 
-            vol_med = v.median().clamp_min(1e-4)
+            vol_med = deterministic_median(v).clamp_min(1e-4)
             disp_ratio = torch.log1p(iqr_scale.detach() / vol_med).expand(n_assets)
             rank_gap = (g_smooth - g_exact).clamp(-4.0, 4.0)
 

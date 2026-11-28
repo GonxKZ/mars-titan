@@ -382,6 +382,15 @@ class _RMSNormFP32(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         dt = _master_dtype(x)
+        if x.is_cuda and x.numel() > 0:
+            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
+
+            return fused_rmsnorm_fp32(
+                x.to(dt),
+                self.weight.to(device=x.device, dtype=dt),
+                eps=self.eps,
+                use_triton=True,
+            )
         xf = _sanitize(x.to(dt))
         if int(xf.shape[0]) == 0:
             return xf * self.weight.to(dt)

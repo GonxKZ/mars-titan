@@ -255,8 +255,9 @@ done
 # 1. Argument Validation
 # ------------------------------------------------------------------------------
 case "${HARDWARE}" in
+  colab_g4|colab_g4_rtx_pro_6000) HARDWARE="rtx_pro_6000" ;;
   rtx_pro_6000|dgx_gb10|auto) ;;
-  *) echo "[ERROR] Invalid --hardware '${HARDWARE}' (expected rtx_pro_6000|dgx_gb10|auto)" >&2; exit 2 ;;
+  *) echo "[ERROR] Invalid --hardware '${HARDWARE}' (expected rtx_pro_6000|colab_g4|dgx_gb10|auto)" >&2; exit 2 ;;
 esac
 
 case "${MARKET}" in
@@ -444,6 +445,9 @@ else
 fi
 
 USE_MPS=0
+export OMP_WAIT_POLICY="PASSIVE"
+export TORCHINDUCTOR_FX_GRAPH_CACHE="1"
+export TORCHINDUCTOR_AUTOGRAD_CACHE="1"
 if [[ "${HARDWARE}" == "rtx_pro_6000" ]]; then
   HW_TARGET="sm_120"
   USABLE_VRAM_GB=84
@@ -455,9 +459,13 @@ if [[ "${HARDWARE}" == "rtx_pro_6000" ]]; then
     echo "[WARN] Clamping --mps-workers ${MPS_WORKERS} -> 8 (sm_120 ceiling)" >&2
     MPS_WORKERS=8
   fi
-  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
+  export TORCH_CUDA_ARCH_LIST="12.0"
+  export CMAKE_CUDA_ARCHITECTURES="120"
+  export CUDA_DEVICE_MAX_CONNECTIONS="8"
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6,max_split_size_mb:256"
   export OMP_NUM_THREADS=4
   export MKL_NUM_THREADS=4
+  export OPENBLAS_NUM_THREADS=4
   if [[ "${MPS_WORKERS}" -gt 1 ]]; then
     USE_MPS=1
   fi
@@ -472,10 +480,13 @@ else
     echo "[WARN] Wave-9G DGX GB10 (sm_121) unified-memory guard enforces W=1 (<=54 GB); clamping ${MPS_WORKERS} -> 1 (pass --force-workers to override)" >&2
     MPS_WORKERS=1
   fi
-  # Wave-9G: Zero-fragmentation CUDA VMM allocator eliminates 106 GiB variable-N_t slab bloat!
+  # Wave-9G/11: Zero-fragmentation CUDA VMM + explicit sm_121 arch + anti-spin-lock PASSIVE threads!
+  export TORCH_CUDA_ARCH_LIST="12.1"
+  export CMAKE_CUDA_ARCHITECTURES="121"
   export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
   export OMP_NUM_THREADS=2
   export MKL_NUM_THREADS=2
+  export OPENBLAS_NUM_THREADS=2
   GPU_PRELOAD_SESSIONS=0
   USE_MPS=0
 fi

@@ -876,7 +876,10 @@ def build_full_history_splits_from_panel(
     if str(manifest["market"]).upper() != market.upper():
         raise ValueError(f"FM-8 mismatch in {man_p}: {manifest['market']} != {market}")
 
-    pt = torch.load(panel_pt, map_location="cpu", weights_only=False)
+    try:
+        pt = torch.load(panel_pt, map_location="cpu", weights_only=False, mmap=True)
+    except Exception:
+        pt = torch.load(panel_pt, map_location="cpu", weights_only=False)
     p_epochs = np.asarray(pt["session_epochs"], dtype=np.int32)
     p_tickers = [str(t) for t in pt["tickers"]]
     t_total = int(len(p_epochs))

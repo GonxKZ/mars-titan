@@ -615,10 +615,9 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                         1.0 / torch.sqrt((1.0 - (beta2**st_f64)).clamp_min(1e-12))
                     ).to(dtype=calc_dt)
 
-                    # Sanitize grads device-side (zero out all grads cleanly if ~global_ok)
-                    g_clean = [
-                        torch.where(g_ok, g_i, torch.zeros_like(g_i)) for g_i in gs_b
-                    ]
+                    # Sanitize grads device-side with 0 temporary zeros_like VRAM allocations!
+                    zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                    g_clean = [torch.where(g_ok, g_i, zero_s) for g_i in gs_b]
 
                     # Optional decoupled AGC strictly BEFORE OrthoGrad projection
                     if agc_clip > 0.0:
@@ -632,23 +631,36 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                         ]
                         g_clean = torch._foreach_mul(g_clean, agc_scales)
 
-                    # Optional OrthoGrad radial projection (only on eligible 2D+ hidden groups!)
+                    # Optional OrthoGrad radial projection (batched foreach norms + dots!)
                     if use_ortho:
-                        g_ortho_list: list[Tensor] = []
-                        for w_i, g_i in zip(ws_b, g_clean, strict=True):
-                            if w_i.ndim >= 2 and min(w_i.shape) >= 2:
-                                wf = w_i.reshape(-1)
-                                gf = g_i.reshape(-1)
-                                w_sq = torch.dot(wf, wf).clamp_min(1e-12)
-                                gf_o = gf - (torch.dot(gf, wf) / w_sq) * wf
-                                orig_n = torch.linalg.vector_norm(gf)
-                                orth_n = torch.linalg.vector_norm(gf_o).clamp_min(1e-12)
-                                g_ortho_list.append(
-                                    (gf_o * (orig_n / orth_n).clamp_max(2.0)).view_as(g_i)
-                                )
-                            else:
-                                g_ortho_list.append(g_i)
-                        g_clean = g_ortho_list
+                        elig_idx = [
+                            idx
+                            for idx, w_i in enumerate(ws_b)
+                            if w_i.ndim >= 2 and min(w_i.shape) >= 2
+                        ]
+                        if elig_idx:
+                            ew = [ws_b[idx] for idx in elig_idx]
+                            eg = [g_clean[idx] for idx in elig_idx]
+                            w_norms_o = torch._foreach_norm(ew)
+                            g_norms_o = torch._foreach_norm(eg)
+                            gw_prods = torch._foreach_mul(eg, ew)
+                            proj_coeffs = [
+                                -(gw.sum() / (wn * wn).clamp_min(1e-12))
+                                for gw, wn in zip(gw_prods, w_norms_o, strict=True)
+                            ]
+                            g_orth_raw = torch._foreach_add(
+                                eg, torch._foreach_mul(ew, proj_coeffs)
+                            )
+                            orth_norms_o = torch._foreach_norm(g_orth_raw)
+                            renorm_scales = [
+                                (gn / on.clamp_min(1e-12)).clamp_max(2.0)
+                                for gn, on in zip(g_norms_o, orth_norms_o, strict=True)
+                            ]
+                            g_orth_scaled = torch._foreach_mul(g_orth_raw, renorm_scales)
+                            g_ortho_list = list(g_clean)
+                            for pos, idx in enumerate(elig_idx):
+                                g_ortho_list[idx] = g_orth_scaled[pos]
+                            g_clean = g_ortho_list
 
                     # Batched EMA moment candidates (preserve exact old state when ~g_ok)
                     m_cand = torch._foreach_add(
@@ -672,22 +684,26 @@ class ForeachCautiousOrthoAdamW(Optimizer):
 
                     # Batched Cautious momentum alignment mask (arXiv:2411.16085)
                     if use_caut:
-                        caut_u: list[Tensor] = []
-                        for u_i, g_i in zip(u_eff, g_clean, strict=True):
-                            phi = ((u_i * g_i) > 0.0).to(dtype=calc_dt)
-                            s_phi = (
-                                float(g_i.numel()) / phi.sum().clamp_min(1.0)
-                            ).clamp_max(max_scale)
-                            caut_u.append(u_i * phi * s_phi)
-                        u_eff = caut_u
+                        ug_prods = torch._foreach_mul(u_eff, g_clean)
+                        phi_list = [(ug > 0.0).to(dtype=calc_dt) for ug in ug_prods]
+                        s_phi_list = [
+                            (float(g_i.numel()) / phi.sum().clamp_min(1.0)).clamp_max(max_scale)
+                            for g_i, phi in zip(g_clean, phi_list, strict=True)
+                        ]
+                        u_eff = torch._foreach_mul(
+                            torch._foreach_mul(u_eff, phi_list), s_phi_list
+                        )
 
                     # Batched decoupled / cautious weight decay
                     if wd > 0.0:
                         if cautious_wd:
-                            wd_terms = [
-                                (wd * ((u_i * w_i) >= 0.0).to(dtype=calc_dt)) * w_i
-                                for u_i, w_i in zip(u_eff, ws_b, strict=True)
+                            uw_prods = torch._foreach_mul(u_eff, ws_b)
+                            wd_masks = [
+                                (uw >= 0.0).to(dtype=calc_dt) for uw in uw_prods
                             ]
+                            wd_terms = torch._foreach_mul(
+                                torch._foreach_mul(ws_b, wd_masks), wd
+                            )
                             step_dir = torch._foreach_add(u_eff, wd_terms)
                         else:
                             step_dir = torch._foreach_add(u_eff, ws_b, alpha=wd)

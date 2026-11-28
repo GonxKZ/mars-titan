@@ -47,6 +47,23 @@ VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = ("sm_120", "sm_121", "cpu")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("fp32_strict", "tf32", "bf16")
 VALID_MARKETS: tuple[MarketCode, ...] = ("US", "CN")
 DEFAULT_CUDA_ALLOCATOR_CONF: str = "expandable_segments:True,garbage_collection_threshold:0.6"
+SM120_CUDA_ALLOCATOR_CONF: str = (
+    "expandable_segments:True,garbage_collection_threshold:0.6,max_split_size_mb:256"
+)
+
+_HARDWARE_TARGET_ALIASES: dict[str, HardwareTarget] = {
+    "sm_120": "sm_120",
+    "rtx_pro_6000": "sm_120",
+    "rtx_pro_6000_blackwell": "sm_120",
+    "colab_g4": "sm_120",
+    "colab_g4_rtx_pro_6000": "sm_120",
+    "gb202": "sm_120",
+    "sm_121": "sm_121",
+    "dgx_gb10": "sm_121",
+    "gb10": "sm_121",
+    "dgx_spark": "sm_121",
+    "cpu": "cpu",
+}
 
 _PRECISION_ALIASES: dict[str, PrecisionMode] = {
     "fp32_strict": "fp32_strict",
@@ -299,19 +316,29 @@ class BlackwellProfile:
         return "MATH" if self.precision == "fp32_strict" else "AUTO"
 
     def env_dict(self) -> dict[str, str]:
-        """Exact recommended environment variables for this platform + precision profile."""
+        """Exact recommended bare-metal environment variables for this platform + precision."""
         env: dict[str, str] = {
             "OMP_NUM_THREADS": str(self.omp_num_threads),
             "MKL_NUM_THREADS": str(self.mkl_num_threads),
+            "OPENBLAS_NUM_THREADS": str(self.omp_num_threads),
+            "OMP_WAIT_POLICY": "PASSIVE",
             "MARS_TITAN_POST_THREADS": str(self.omp_num_threads),
             "MARS_TITAN_PRECISION_MODE": self.precision,
             "MARS_TITAN_HARDWARE_TARGET": self.target,
+            "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
         }
+        if self.precision == "fp32_strict":
+            env["NVIDIA_TF32_OVERRIDE"] = "0"
+            env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "0"
+            env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         if self.target != "cpu":
             env["TORCH_CUDA_ARCH_LIST"] = self.cuda_arch_list
             env["CMAKE_CUDA_ARCHITECTURES"] = self.cuda_arch_list.replace(".", "")
             env["PYTORCH_CUDA_ALLOC_CONF"] = self.allocator_conf
             env["CUDA_MODULE_LOADING"] = self.cuda_module_loading
+            if self.target == "sm_120":
+                env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
         if self.target == "sm_120" and self.mps_enabled:
             env["CUDA_MPS_PIPE_DIRECTORY"] = self.mps_pipe_dir
             env["CUDA_MPS_LOG_DIRECTORY"] = self.mps_log_dir
@@ -428,11 +455,14 @@ def build_blackwell_profile(
             vram_gb=vram_gb,
         )
     else:
-        if target not in VALID_HARDWARE_TARGETS:
+        target_norm = str(target).strip().lower()
+        resolved_alias = _HARDWARE_TARGET_ALIASES.get(target_norm)
+        if resolved_alias is None:
             raise ValueError(
-                f"Invalid hardware target {target!r}; valid: {VALID_HARDWARE_TARGETS} or 'auto'"
+                f"Invalid hardware target {target!r}; valid: {VALID_HARDWARE_TARGETS}, "
+                f"aliases {tuple(_HARDWARE_TARGET_ALIASES)}, or 'auto'"
             )
-        resolved = target
+        resolved = resolved_alias
         spec = HARDWARE_SPECS[resolved]
         det = dict(
             device_name=device_name or spec.name,

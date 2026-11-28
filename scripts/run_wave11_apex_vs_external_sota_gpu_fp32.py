@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import faulthandler
 import gzip
 import hashlib
 import json
@@ -1621,6 +1622,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bootstrap-block-len", type=int, default=10)
     p.add_argument("--bootstrap-replicates", type=int, default=1000)
     p.add_argument("--require-apex-synthesis", action="store_true")
+    p.add_argument(
+        "--trial-timeout-seconds",
+        type=int,
+        default=1800,
+        help="Per-trial watchdog timeout in seconds (0 disables; default 1800s)",
+    )
     p.add_argument("--in-process", action="store_true", help="Run trials in-process (CPU smoke)")
     p.add_argument("--trial-spec-json", default="")
     p.add_argument("--multiyear-panel-dir", default="")
@@ -1663,20 +1670,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not str(ns.trial_spec_json).strip():
             raise ValueError("--trial-spec-json required in single_trial mode")
         spec = Wave11TrialSpec(**json.loads(ns.trial_spec_json))
-        run_single_wave11_trial(
-            spec,
-            device_str=ns.device,
-            hardware_target=ns.hardware_target,
-            multiyear_panel_dir=panel_dir,
-            full_d3_dir=d3_dir,
-            external_multimodal_dir=ext_dir,
-            dataset_modern_dir=mod_dir,
-            dataset_continuous_dir=cont_dir,
-            out_gz=out_gz,
-            npz_dir=npz_dir,
-            gross_floor=float(ns.gross_floor),
-            require_apex_synthesis=bool(ns.require_apex_synthesis),
-        )
+        timeout_s = max(0, int(ns.trial_timeout_seconds))
+        if timeout_s > 0:
+            faulthandler.dump_traceback_later(timeout_s, exit=True)
+        try:
+            run_single_wave11_trial(
+                spec,
+                device_str=ns.device,
+                hardware_target=ns.hardware_target,
+                multiyear_panel_dir=panel_dir,
+                full_d3_dir=d3_dir,
+                external_multimodal_dir=ext_dir,
+                dataset_modern_dir=mod_dir,
+                dataset_continuous_dir=cont_dir,
+                out_gz=out_gz,
+                npz_dir=npz_dir,
+                gross_floor=float(ns.gross_floor),
+                require_apex_synthesis=bool(ns.require_apex_synthesis),
+            )
+        finally:
+            if timeout_s > 0:
+                faulthandler.cancel_dump_traceback_later()
         return 0
 
     if ns.mode == "summarize":
@@ -1775,7 +1789,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             env["PYTHONPATH"] = f"{REPO_SRC}:{SCRIPTS_DIR}" + (
                 f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else ""
             )
-            proc = subprocess.run(cmd, env=env, check=False)
+            # Bare-metal anti-spin-lock & Inductor cache discipline for child GPU workers
+            env.setdefault("OMP_NUM_THREADS", "1")
+            env.setdefault("OPENBLAS_NUM_THREADS", "1")
+            env.setdefault("MKL_NUM_THREADS", "1")
+            env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+            env.setdefault("CUDA_MODULE_LOADING", "LAZY")
+            env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+            env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+            if int(ns.trial_timeout_seconds) > 0:
+                cmd.extend(["--trial-timeout-seconds", str(int(ns.trial_timeout_seconds))])
+            timeout_arg = (
+                int(ns.trial_timeout_seconds) + 60 if int(ns.trial_timeout_seconds) > 0 else None
+            )
+            proc = subprocess.run(cmd, env=env, check=False, timeout=timeout_arg)
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Wave-11 child process failed for {spec.model_id}: exit={proc.returncode}"

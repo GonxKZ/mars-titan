@@ -426,6 +426,15 @@ class _RMSNormFP32(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         dtype = _master_dtype(x)
+        if x.is_cuda and x.numel() > 0:
+            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
+
+            return fused_rmsnorm_fp32(
+                x.to(dtype),
+                self.weight.to(device=x.device, dtype=dtype),
+                eps=self.eps,
+                use_triton=True,
+            )
         xf = _sanitize(x.to(dtype))
         scale = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
         xs = xf / scale
@@ -841,13 +850,7 @@ class IntermediateDepthAggregator(nn.Module):
                 .unsqueeze(-1)
             )
 
-            s_anchor = self.stream_norm(anchor)
-            s_early = self.stream_norm((w_early * v).sum(dim=0))
-            s_full = self.stream_norm((w_full * v).sum(dim=0))
-            s_deep = self.stream_norm((w_deep * v).sum(dim=0))
-            streams = torch.stack((s_anchor, s_early, s_full, s_deep), dim=1)  # [N, 4, D]
-
-            # Per-asset 3-step Sinkhorn Birkhoff-polytope doubly-stochastic stream mixing [N, 4, 4]
+            # Per-asset Sinkhorn Birkhoff-polytope doubly-stochastic stream mixing [N, 4, 4]
             dyn_logits = F.linear(
                 q_in,
                 self.birkhoff_dyn_proj.weight.to(dtype),
@@ -860,17 +863,49 @@ class IntermediateDepthAggregator(nn.Module):
                 log_aff, n_iters=self.sinkhorn_iters, eps=self.eps
             )  # [N, 4, 4], doubly-stochastic (spectral norm <= 1)
 
-            mixed_streams = torch.bmm(birkhoff_mat, streams)  # [N, 4, D]
-            readout_w = F.softmax(self.stream_readout_logits.to(dtype), dim=0).view(
-                1, self.n_streams, 1
-            )
-            h_depth = (readout_w * mixed_streams).sum(dim=1)  # [N, D]
-
+            readout_w_1d = F.softmax(self.stream_readout_logits.to(dtype), dim=0)
             if self.use_nonneg_mhc_readout:
                 gate = 2.0 * torch.sigmoid(self.raw_depth_gate.to(dtype))
             else:
                 gate = torch.tanh(self.raw_depth_gate.to(dtype))
-            h_agg = anchor + gate * self.out_norm(h_depth)
+
+            if anchor.is_cuda and anchor.shape[0] > 0:
+                from .blackwell_fp32_kernels_v2 import fused_birkhoff_attnres_mix
+
+                raw_streams = torch.stack(
+                    (
+                        anchor,
+                        (w_early * v).sum(dim=0),
+                        (w_full * v).sum(dim=0),
+                        (w_deep * v).sum(dim=0),
+                    ),
+                    dim=1,
+                )  # [N, 4, D]
+                # Branchless overflow guard (exact 1.0 for |x| <= 1e6; prevents 1e20^2 -> inf!)
+                s_guard = (
+                    raw_streams.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e6) * 1e-6
+                )
+                h_agg = fused_birkhoff_attnres_mix(
+                    raw_streams / s_guard,
+                    birkhoff_mat,
+                    readout_w_1d,
+                    anchor=anchor,
+                    stream_gamma=self.stream_norm.weight.to(device=device, dtype=dtype),
+                    out_gamma=self.out_norm.weight.to(device=device, dtype=dtype),
+                    gate=gate,
+                    eps=self.eps,
+                    use_triton=True,
+                )
+            else:
+                s_anchor = self.stream_norm(anchor)
+                s_early = self.stream_norm((w_early * v).sum(dim=0))
+                s_full = self.stream_norm((w_full * v).sum(dim=0))
+                s_deep = self.stream_norm((w_deep * v).sum(dim=0))
+                streams = torch.stack((s_anchor, s_early, s_full, s_deep), dim=1)  # [N, 4, D]
+                mixed_streams = torch.bmm(birkhoff_mat, streams)  # [N, 4, D]
+                readout_w = readout_w_1d.view(1, self.n_streams, 1)
+                h_depth = (readout_w * mixed_streams).sum(dim=1)  # [N, D]
+                h_agg = anchor + gate * self.out_norm(h_depth)
             return h_agg, depth_weights, birkhoff_mat
 
     def forward(

@@ -640,17 +640,19 @@ class DualAxisTitansMemory(nn.Module):
             calc_dtype = (
                 torch.float64 if raw_res_h.dtype == torch.float64 else torch.float32
             )
+            from .blackwell_fp32_kernels_v2 import deterministic_median
+
             r_det = raw_res_h.detach().to(dtype=calc_dtype)  # [H, N, d_h]
-            med_coord = r_det.median(dim=1, keepdim=True).values  # [H, 1, d_h]
+            med_coord = deterministic_median(r_det, dim=1, keepdim=True)  # [H, 1, d_h]
             r_cent = r_det - med_coord
             err_i = torch.sqrt((r_cent * r_cent).sum(dim=-1) + 1e-12).mean(dim=0)  # [N]
 
-            err_med = err_i.median()
-            mad = (err_i - err_med).abs().median()
+            err_med = deterministic_median(err_i)
+            mad = deterministic_median((err_i - err_med).abs())
             sigma_mad = (1.4826 * mad).clamp_min(1e-6)
             u = F.relu(err_i - err_med) / (self.tukey_c * sigma_mad)
-            u_clamped = u.clamp(0.0, 1.0)
-            w_tukey = (1.0 - u_clamped * u_clamped).pow(2)  # exacto 0.0 si u >= 1
+            u_c = u.clamp(0.0, 1.0)
+            w_tukey = (1.0 - u_c * u_c).pow(2)  # exacto 0.0 si u >= 1
 
             w_raw = w_tukey
             if write_mask is not None:
@@ -673,7 +675,7 @@ class DualAxisTitansMemory(nn.Module):
             session_err = torch.where(
                 w_sum > 1e-8,
                 (err_raw_i * c_weights).sum(),
-                err_raw_i.median(),
+                deterministic_median(err_raw_i),
             )
             return w_tukey, c_weights, session_err
 

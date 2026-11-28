@@ -5196,7 +5196,10 @@ def run_super_champion_trial(
         flush=True,
     )
 
-    del model, opt, loss_fn, best_sd, weight_ema, rank_probe
+    for _h in _handles:
+        if hasattr(_h, "remove"):
+            _h.remove()
+    del model, opt, loss_fn, best_sd, weight_ema, rank_probe, pre_tr, pre_va, pre_ca, pre_ev
     gc.collect()
     if is_cuda:
         torch.cuda.empty_cache()
