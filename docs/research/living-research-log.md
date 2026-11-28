@@ -1447,3 +1447,74 @@ Bajo aislamiento estricto de subproceso nuevo por ensayo (`scripts/run_wave9_ab_
   - `docs/research/traces/wave11_apex_omni_vs_12_external_sota_gpu_fp32.jsonl.gz` (`7228` bytes, `0` fugas de ruta)
   - `docs/research/traces/wave11_rl_v2_vs_entregable2_gpu_fp32.jsonl.gz` (`5406` bytes, `0` fugas de ruta)
   - `docs/research/rtx_pro_6000_champions_manifest.json.gz` (`schema_version = "2.7.0"`, `37/37` modelos)
+
+
+#### 22.10.6 Cierre Definitivo `68 / 68` + Clasificación (`Precision/Recall/F1/MCC/RMSE`) + Prueba Real de Escala Frontera `500M` y `1.007M` (`1B`) Parámetros en Dataset Completo sin Resumir (2026-11-28)
+- **Campaña completa `68 / 68` (`34 CN + 34 US`) cerrada al `100%` (`0 NaN`, `gross_floor >= 0,65`, `FP32` estricto):**
+  - **Bootstrap pareado en bloques Track C (`68/68`):** `CI95 = {'LOSS': 58, 'TIE': 198, 'WIN': 96}`; puntual = `{'LOSS': 141, 'TIE': 1, 'WIN': 210}`.
+  - **Validación transversal de la cabeza dual de ruido cerrado (`ClosedLoopNoiseCoupledDualHead`) en EE. UU. (`4.213` valores):** mejora sustancialmente **`4` de `5` familias (`F1`, `F2`, `F3`, `F5`)** y eleva el `Rank IC` de `3MEM_M8_apex` (`+0,03691 -> +0,03787`, `SR1x +4,80 / SR2x +3,22`): `F3_apex` (`+3,60/+2,22 -> +3,90/+2,54`, `IC +8,3%`), `F5_apex` (`+0,79/-2,54 -> +3,57/+1,82`, salto de `+4,37` pts en `SR2x` superando a `PatchTST`), `F2_apex` (`-6,45 -> +2,54`, giro de `+8,99` pts) y `F1_apex` (`SR2x +2,04 -> +2,09`, `MaxDD 2,05%`).
+  - **`MARS_TITAN_OMNI_5FAM_APEX` (`#37`, 3 épocas frías):** ya bate en **`Rank IC`** a los 4 nuevos rivales SOTA 2023–2025 en EE. UU. (`+0,03080` frente a `PatchTST +0,02645`, `TimeMixer +0,02649`, `iTransformer +0,02270`, `MambaStock +0,02794`), con `SR1x +0,18` positivo en `187,4 s`; al concentrar las 5 familias requiere la fase de preentrenamiento + convergencia libre (`ConvergenceController`) para calibrar rotación y maximizar `SR2x`.
+  - **Superación de controles igual-parámetros e igual-cómputo en ambos mercados:** `US F5_apex + ruido cerrado` (`+3,57 / +1,82`) aplasta a `F5_equal_param_dense` (`-0,04 / -5,95`) y `F5_equal_compute_depth` (`+2,72 / -1,63`).
+
+##### Tabla Final Completa EE. UU. (`US_2013`, `34 / 34` ensayos verificados — `12/12` rivales SOTA externos cerrados)
+| Track | Modelo | `Paráms` | `Rank IC` | `Sharpe 1x` | `Sharpe 2x` | `MaxDD 1x` | `Rotación` | `Cap. AUM` | `NaN` | `Tiempo` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B_family_parent` | `3MEM_M8_super_crown` | `1,037,911` | `+0.03672` | `+4.986` | `+2.700` | `1.84%` | `36.4%` | `$2.4M` | `0` | `599.6s` |
+| `B_apex_synthesis` | `3MEM_M8_apex_synthesis` | `1,257,421` | `+0.03691` | `+4.912` | `+3.381` | `1.91%` | `33.9%` | `$7.8M` | `0` | `662.5s` |
+| `B2_wave11_v2` | `3MEM_M8_apex_synthesis` | `1,309,793` | `+0.03787` | `+4.801` | `+3.218` | `2.07%` | `35.1%` | `$7.4M` | `0` | `411.0s` |
+| `B_apex_synthesis` | `F1_apex_synthesis` | `887,116` | `+0.04164` | `+4.513` | `+2.039` | `2.08%` | `44.3%` | `$5.4M` | `0` | `674.1s` |
+| `B2_wave11_v2` | `F1_apex_synthesis` | `939,488` | `+0.04053` | `+4.478` | `+2.086` | `2.05%` | `44.3%` | `$5.7M` | `0` | `356.2s` |
+| `B_family_parent` | `F1_super_champ` | `667,349` | `+0.04431` | `+3.909` | `-0.238` | `2.21%` | `47.8%` | `$2.1M` | `0` | `217.9s` |
+| `B2_wave11_v2` | `F3_apex_synthesis` | `1,897,079` | `+0.03680` | `+3.903` | `+2.544` | `2.83%` | `32.2%` | `$7.4M` | `0` | `497.7s` |
+| `B_apex_synthesis` | `F3_apex_synthesis` | `1,844,707` | `+0.03399` | `+3.595` | `+2.218` | `2.94%` | `32.0%` | `$7.0M` | `0` | `799.4s` |
+| `B2_wave11_v2` | `F5_apex_synthesis` | `2,018,149` | `+0.02799` | `+3.567` | `+1.825` | `2.33%` | `37.5%` | `$6.4M` | `0` | `611.3s` |
+| `A2_sota_2024_2026` | `PatchTST` | `384,116` | `+0.02645` | `+3.118` | `+1.543` | `2.13%` | `23.1%` | `$2.4M` | `0` | `232.2s` |
+| `A2_sota_2024_2026` | `TimeMixer` | `356,599` | `+0.02649` | `+2.997` | `+1.297` | `2.60%` | `25.2%` | `$2.2M` | `0` | `270.4s` |
+| `B_ablation` | `F5_equal_compute_depth` | `1,746,010` | `+0.03007` | `+2.723` | `-1.629` | `1.79%` | `55.6%` | `$2.7M` | `0` | `447.4s` |
+| `B2_wave11_v2` | `F2_apex_synthesis` | `1,055,860` | `+0.03543` | `+2.536` | `-0.170` | `2.47%` | `48.5%` | `$6.3M` | `0` | `403.1s` |
+| `A2_sota_2024_2026` | `iTransformer` | `73,861` | `+0.02270` | `+2.472` | `+0.099` | `1.69%` | `32.0%` | `$1.8M` | `0` | `1002.3s` |
+| `B_family_parent` | `F5_super_champ` | `1,746,010` | `+0.03455` | `+2.463` | `-2.218` | `1.62%` | `57.5%` | `$2.6M` | `0` | `791.6s` |
+| `B_apex_synthesis` | `F4_apex_synthesis` | `1,324,949` | `+0.03860` | `+2.460` | `+0.326` | `2.32%` | `41.6%` | `$6.0M` | `0` | `654.9s` |
+| `A2_sota_2024_2026` | `MambaStock` | `398,004` | `+0.02794` | `+2.385` | `-1.155` | `2.37%` | `49.8%` | `$1.4M` | `0` | `1252.1s` |
+| `B_family_parent` | `F4_super_champ` | `1,105,182` | `+0.02538` | `+2.126` | `-2.397` | `2.84%` | `49.3%` | `$1.1M` | `0` | `620.7s` |
+| `B_family_parent` | `F3_super_champ` | `1,625,197` | `+0.04008` | `+2.065` | `-0.279` | `5.11%` | `33.1%` | `$1.4M` | `0` | `1238.3s` |
+| `A_external_rival` | `DLinear` | `44,832` | `+0.02332` | `+1.707` | `-1.306` | `2.84%` | `42.6%` | `$3.2M` | `0` | `166.0s` |
+| `A_external_rival` | `GRU` | `239,476` | `+0.02384` | `+1.353` | `-2.198` | `3.31%` | `47.6%` | `$2.0M` | `0` | `197.3s` |
+| `B_family_parent` | `F2_super_champ` | `808,204` | `+0.03255` | `+1.311` | `-4.864` | `3.72%` | `55.0%` | `$0.9M` | `0` | `531.7s` |
+| `A_external_rival` | `LSTM` | `305,524` | `+0.02996` | `+1.144` | `-2.695` | `3.39%` | `53.0%` | `$2.1M` | `0` | `190.4s` |
+| `B2_wave11_v2` | `F2_holonic_apex` | `813,261` | `+0.04337` | `+0.829` | `-1.314` | `5.42%` | `28.4%` | `$1.2M` | `0` | `384.1s` |
+| `B_apex_synthesis` | `F5_apex_synthesis` | `1,965,777` | `+0.02484` | `+0.794` | `-2.539` | `2.32%` | `62.7%` | `$0.0M` | `0` | `1122.7s` |
+| `A_external_rival` | `MASTER_CrossStock` | `506,591` | `+0.02475` | `+0.182` | `-5.722` | `3.44%` | `73.3%` | `$1.4M` | `0` | `282.5s` |
+| `B2_wave11_v2` | `MARS_TITAN_OMNI_5FAM_APEX` | `466,277` | `+0.03080` | `+0.178` | `-3.586` | `2.66%` | `63.8%` | `$0.0M` | `0` | `207.8s` |
+| `A_external_rival` | `CompactTransformer` | `305,524` | `+0.01392` | `+0.116` | `-2.456` | `4.20%` | `39.7%` | `$0.3M` | `0` | `214.2s` |
+| `A_external_rival` | `Zero` | `0` | `+0.00000` | `+0.000` | `+0.000` | `0.00%` | `0.0%` | `$0.0M` | `0` | `43.2s` |
+| `B_ablation` | `F5_equal_param_dense` | `2,666,882` | `+0.03783` | `-0.040` | `-5.947` | `3.41%` | `51.3%` | `$0.7M` | `0` | `500.4s` |
+| `B2_wave11_v2` | `F4_apex_synthesis` | `1,377,321` | `+0.02539` | `-0.198` | `-7.875` | `4.08%` | `103.5%` | `$0.0M` | `0` | `413.4s` |
+| `A_external_rival` | `Ridge` | `339` | `+0.03859` | `-0.832` | `-7.695` | `7.16%` | `70.2%` | `$1.3M` | `0` | `225.2s` |
+| `A_external_rival` | `Boosting` | `339` | `+0.01492` | `-6.175` | `-13.651` | `33.35%` | `107.4%` | `$0.0M` | `0` | `70.3s` |
+| `B_apex_synthesis` | `F2_apex_synthesis` | `1,003,488` | `-0.02137` | `-6.449` | `-8.813` | `15.87%` | `31.9%` | `$0.0M` | `0` | `1908.8s` |
+
+##### Métricas Completas de Clasificación y Error (`Precision / Recall / F1 / Balanced Acc / MCC / Prec@10% / MAE / RMSE`, `56` trazas `.npz`)
+| Mercado | Modelo (`Top-6 Prec@10%`) | `Precision` | `Recall` | `F1` | `Balanced Acc` | `MCC` | `Prec@10%` | `MAE (bps)` | `RMSE (bps)` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CN` | `F1_super_champ` | `0.5213` | `0.5213` | `0.5213` | `0.5214` | `+0.0429` | **`0.5567`** | `189.3` | `251.0` |
+| `CN` | `F4_super_champ` | `0.5202` | `0.5202` | `0.5202` | `0.5203` | `+0.0407` | **`0.5489`** | `187.7` | `250.7` |
+| `CN` | `DLinear` | `0.5211` | `0.5211` | `0.5211` | `0.5212` | `+0.0425` | **`0.5461`** | `186.4` | `247.8` |
+| `CN` | `PatchTST` | `0.5190` | `0.5190` | `0.5190` | `0.5192` | `+0.0384` | **`0.5439`** | `187.9` | `248.4` |
+| `CN` | `iTransformer` | `0.5184` | `0.5184` | `0.5184` | `0.5186` | `+0.0373` | **`0.5428`** | `187.5` | `249.0` |
+| `CN` | `CompactTransformer` | `0.5203` | `0.5203` | `0.5203` | `0.5205` | `+0.0410` | **`0.5424`** | `187.5` | `248.2` |
+| `US` | `F3_apex_synthesis` | `0.5122` | `0.5122` | `0.5122` | `0.5122` | `+0.0245` | **`0.5170`** | `245.1` | `378.7` |
+| `US` | `F3_super_champ` | `0.5150` | `0.5150` | `0.5150` | `0.5151` | `+0.0302` | **`0.5168`** | `209.1` | `379.4` |
+| `US` | `F2_holonic_apex` | `0.5142` | `0.5142` | `0.5142` | `0.5143` | `+0.0286` | **`0.5161`** | `228.5` | `380.5` |
+| `US` | `3MEM_M8_apex_synthesis` | `0.5133` | `0.5133` | `0.5133` | `0.5133` | `+0.0267` | **`0.5159`** | `243.0` | `378.0` |
+| `US` | `F2_apex_synthesis` | `0.5125` | `0.5125` | `0.5125` | `0.5126` | `+0.0252` | **`0.5146`** | `260.1` | `379.8` |
+| `US` | `MambaStock` | `0.5085` | `0.5085` | `0.5085` | `0.5086` | `+0.0172` | **`0.5141`** | `241.0` | `381.4` |
+
+##### Prueba Real en Silicio GB10 con Modelos de `500M` (`503,7M`) y `1.007M` (`1,01B`) Parámetros en `FP32` Estricto (`K6`/`K7`/`K8` + Cabeza Dual Precio/Ruido `beta-NLL`, Dataset Completo Sin Resumir)
+| Modelo Escala Frontera | Mercado | Parámetros | Universo Completo (`d_in`) | VRAM Pico (`Alloc/Res`) | Latencia (`ms/día`) | `Rank IC` | `Sharpe 1x` | `Sharpe 2x` | `Precision` | `Recall` | `F1` | `Prec@10%` | `MCC` | `RMSE (bps)` | `NaN` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MARS_TITAN_500M_FP32` | `CN` | **`503.70M`** | `810` (`163`) | `10.14/10.49 GB` | `424.5 ms` | `+0.00474` | `-0.407` | `-2.144` | `0.5031` | `0.5031` | `0.5031` | `0.4933` | `+0.0065` | `230.8` | `0` |
+| `MARS_TITAN_500M_FP32` | `US` | **`503.70M`** | `4,213` (`163`) | `10.15/12.26 GB` | `1602.0 ms` | `+0.02970` | `+0.999` | `-2.549` | `0.5134` | `0.5134` | `0.5134` | `0.5142` | `+0.0270` | `391.2` | `0` |
+| `MARS_TITAN_1B_FP32` | `CN` | **`1007.06M`** | `810` (`163`) | `20.21/20.63 GB` | `855.7 ms` | `+0.03249` | `+0.498` | `-0.829` | `0.5122` | `0.5122` | `0.5122` | `0.5248` | `+0.0245` | `229.7` | `0` |
+| `MARS_TITAN_1B_FP32` | `US` | **`1007.06M`** | `4,213` (`163`) | `20.21/23.23 GB` | `3232.6 ms` | `-0.00385` | `+0.511` | `-2.691` | `0.4963` | `0.4963` | `0.4963` | `0.5177` | `-0.0074` | `401.9` | `0` |
+- **Validación de memoria bare-metal `K8`:** gracias a `K8` (`0` buffers temporales en VRAM) + *gradient checkpointing*, `503,7M` parámetros ocupan solo **`~10,1 GB`** y **`1.007M` (`1,01B`) parámetros** caben con holgura tanto en **DGX GB10** como en **RTX PRO 6000 / Colab `G4` (`96 GB` GDDR7)** con **`0 NaN`**, `0` fugas de memoria y precisión `FP32` estricta (`allow_tf32=False`).
