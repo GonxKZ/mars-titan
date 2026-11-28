@@ -520,10 +520,14 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
         if self.hidden_dim % self.n_heads != 0:
             self.n_heads = 1
 
+        from .dl_training_sota import RMSNormSOTA
+
         self.mod_projs = nn.ModuleList(
             [nn.Linear(max(1, d_in), self.hidden_dim, bias=True) for d_in in self.modality_dims]
         )
-        self.mod_norms = nn.ModuleList([nn.RMSNorm(self.hidden_dim) for _ in self.modality_dims])
+        self.mod_norms = nn.ModuleList(
+            [RMSNormSOTA(self.hidden_dim) for _ in self.modality_dims]
+        )
         self.mod_embs = nn.Parameter(
             torch.randn(self.n_modalities, self.hidden_dim, dtype=torch.float32) * 0.02
         )
@@ -536,18 +540,18 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
             torch.randn(self.n_landmarks, self.hidden_dim, dtype=torch.float32)
             / math.sqrt(float(self.hidden_dim))
         )
-        self.norm_pre = nn.RMSNorm(self.hidden_dim)
+        self.norm_pre = RMSNormSOTA(self.hidden_dim)
         self.q_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         self.k_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         self.v_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         self.o_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
 
-        self.norm_ffn = nn.RMSNorm(self.hidden_dim)
+        self.norm_ffn = RMSNormSOTA(self.hidden_dim)
         d_ff = max(self.hidden_dim * 2, 64)
         self.w_gate = nn.Linear(self.hidden_dim, d_ff, bias=False)
         self.w_up = nn.Linear(self.hidden_dim, d_ff, bias=False)
         self.w_down = nn.Linear(d_ff, self.hidden_dim, bias=False)
-        self.norm_out = nn.RMSNorm(self.hidden_dim)
+        self.norm_out = RMSNormSOTA(self.hidden_dim)
 
     def forward(
         self,
@@ -675,12 +679,14 @@ class CrossSectionalJEPAPretrainer(nn.Module):
         for p in self.target_encoder.parameters():
             p.requires_grad_(False)
 
+        from .dl_training_sota import RMSNormSOTA
+
         d_pred = max(self.hidden_dim * 2, 64)
-        self.pred_norm = nn.RMSNorm(self.hidden_dim)
+        self.pred_norm = RMSNormSOTA(self.hidden_dim)
         self.pred_gate = nn.Linear(self.hidden_dim, d_pred, bias=False)
         self.pred_up = nn.Linear(self.hidden_dim, d_pred, bias=False)
         self.pred_down = nn.Linear(d_pred, self.hidden_dim, bias=False)
-        self.target_norm = nn.RMSNorm(self.hidden_dim, elementwise_affine=False)
+        self.target_norm = RMSNormSOTA(self.hidden_dim, elementwise_affine=False)
         self.rank_reg = HiddenRankFloorRegularizer(
             std_floor=1.0, w_var=w_vicreg_var, w_cov=w_vicreg_cov
         )

@@ -660,15 +660,17 @@ class SelfSupervisedMultimodalAlignmentLoss(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
 
-        # (b) Proyectores VICReg / Barlow Twins (RMSNorm: soporta N=1 y sin fuga entre muestras)
+        # (b) Proyectores VICReg / Barlow Twins (Triton K6 RMSNormSOTA: N=1 y sin fuga)
+        from .dl_training_sota import RMSNormSOTA
+
         self.proj_a = nn.Sequential(
-            nn.RMSNorm(hidden_dim),
+            RMSNormSOTA(hidden_dim),
             nn.Linear(hidden_dim, self.proj_dim),
             nn.SiLU(),
             nn.Linear(self.proj_dim, self.proj_dim),
         )
         self.proj_b = nn.Sequential(
-            nn.RMSNorm(hidden_dim),
+            RMSNormSOTA(hidden_dim),
             nn.Linear(hidden_dim, self.proj_dim),
             nn.SiLU(),
             nn.Linear(self.proj_dim, self.proj_dim),
