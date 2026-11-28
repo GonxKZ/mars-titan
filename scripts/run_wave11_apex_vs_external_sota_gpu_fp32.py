@@ -41,7 +41,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,13 @@ TRACK_A_RIVALS: tuple[str, ...] = (
     "MASTER_CrossStock",
 )
 
+TRACK_A2_SOTA_2024_2026: tuple[str, ...] = (
+    "iTransformer",
+    "PatchTST",
+    "TimeMixer",
+    "MambaStock",
+)
+
 TRACK_B_PARENT_TO_APEX: tuple[tuple[str, str], ...] = (
     ("F1_super_champ", "F1_apex_synthesis"),
     ("F2_super_champ", "F2_apex_synthesis"),
@@ -89,6 +97,18 @@ TRACK_B_PARENT_TO_APEX: tuple[tuple[str, str], ...] = (
     ("F4_super_champ", "F4_apex_synthesis"),
     ("F5_super_champ", "F5_apex_synthesis"),
     ("3MEM_M8_super_crown", "3MEM_M8_apex_synthesis"),
+)
+
+# Optional Track B2: F2_holonic_apex + 6 *_apex_synthesis (ClosedLoopNoise) + OMNI_5FAM_APEX (#37)
+TRACK_B2_WAVE11_V2: tuple[tuple[str, str, bool], ...] = (
+    ("F2_super_champ", "F2_holonic_apex", False),
+    ("F1_super_champ", "F1_apex_synthesis", True),
+    ("F2_super_champ", "F2_apex_synthesis", True),
+    ("F3_super_champ", "F3_apex_synthesis", True),
+    ("F4_super_champ", "F4_apex_synthesis", True),
+    ("F5_super_champ", "F5_apex_synthesis", True),
+    ("3MEM_M8_super_crown", "3MEM_M8_apex_synthesis", True),
+    ("F5_super_champ", "MARS_TITAN_OMNI_5FAM_APEX", False),
 )
 
 _APEX_TO_FALLBACK_CHAMP: dict[str, str] = {
@@ -222,15 +242,20 @@ class Wave11TrialSpec:
     extra_depth_layers: int = 0
     max_seq_len: int = 8
     max_pre2000_sessions: int = 1200
+    enable_closed_loop_noise_coupling: bool = False
 
 
 def wave11_record_id(spec: Wave11TrialSpec) -> str:
     payload = dataclasses.asdict(spec)
+    # Preserve 100% bit-exact resume IDs for Track A/B runs when closed-loop flag is False
+    if not payload.get("enable_closed_loop_noise_coupling", False):
+        payload.pop("enable_closed_loop_noise_coupling", None)
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:10]
+    cl_suf = "_clnoise" if spec.enable_closed_loop_noise_coupling else ""
     return (
-        f"w11__{spec.market}_{spec.dataset_arm}__{spec.model_id}"
+        f"w11__{spec.market}_{spec.dataset_arm}__{spec.model_id}{cl_suf}"
         f"__D{spec.hidden_dim}_s{spec.seed}_{digest}"
     )
 
@@ -271,6 +296,48 @@ def build_wave11_campaign_specs(
                             seed=seed,
                             n_train_sessions=12 if smoke else 360,
                             max_seq_len=4 if smoke else 8,
+                        )
+                    )
+            if "A2" in track_set:
+                for rival in TRACK_A2_SOTA_2024_2026:
+                    specs.append(
+                        Wave11TrialSpec(
+                            track="A2_sota_2024_2026",
+                            model_id=rival,
+                            parent_model_id=None,
+                            dataset_arm=arm,
+                            market=mkt,
+                            regime=regime,
+                            source=source,
+                            hidden_dim=min(hidden_dim, 64) if smoke else hidden_dim,
+                            epochs=1 if smoke else epochs,
+                            seed=seed,
+                            n_train_sessions=12 if smoke else 360,
+                            max_seq_len=4 if smoke else 8,
+                        )
+                    )
+            if "B2" in track_set:
+                b2_items = (
+                    (TRACK_B2_WAVE11_V2[0], TRACK_B2_WAVE11_V2[5], TRACK_B2_WAVE11_V2[7])
+                    if smoke
+                    else TRACK_B2_WAVE11_V2
+                )
+                for parent_id, v2_id, use_cl_noise in b2_items:
+                    specs.append(
+                        Wave11TrialSpec(
+                            track="B2_wave11_v2",
+                            model_id=v2_id,
+                            parent_model_id=parent_id,
+                            dataset_arm=arm,
+                            market=mkt,
+                            regime=regime,
+                            source=source,
+                            hidden_dim=32 if smoke else hidden_dim,
+                            tabm_k=4 if smoke else 8,
+                            epochs=1 if smoke else epochs,
+                            seed=seed,
+                            n_train_sessions=12 if smoke else 360,
+                            enable_closed_loop_noise_coupling=bool(use_cl_noise),
                         )
                     )
             if "B" in track_set:
@@ -1078,6 +1145,27 @@ def _load_splits_for_spec(
     return splits
 
 
+@contextmanager
+def _closed_loop_noise_coupling_context(enabled: bool) -> Iterator[None]:
+    """Reversibly enable ``ClosedLoopNoiseCoupledDualHead`` in ``apex_synthesis_sota`` presets."""
+    if not enabled:
+        yield
+        return
+    import mars_titan.models.mmarrs.apex_synthesis_sota as apex_mod
+
+    orig_fn = apex_mod.get_apex_synthesis_family_preset
+
+    def _patched_preset(*args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("enable_closed_loop_noise_coupling", True)
+        return orig_fn(*args, **kwargs)
+
+    apex_mod.get_apex_synthesis_family_preset = _patched_preset  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        apex_mod.get_apex_synthesis_family_preset = orig_fn  # type: ignore[assignment]
+
+
 def run_single_wave11_trial(
     spec: Wave11TrialSpec,
     *,
@@ -1139,7 +1227,7 @@ def run_single_wave11_trial(
     is_zero = False
 
     with blackwell_precision_context(bw_profile):
-        if spec.track == "A_external_rival":
+        if spec.track in ("A_external_rival", "A2_sota_2024_2026"):
             if spec.model_id in ("Zero", "Ridge", "Boosting"):
                 x_tr, y_tr, b_tr, _ = _flatten_split_tabular(splits["train"])
                 x_va, y_va, b_va, _ = _flatten_split_tabular(splits["val"])
@@ -1232,10 +1320,17 @@ def run_single_wave11_trial(
             run_champion_id = spec.model_id
             enable_apex_flag: bool | None = None
 
-            if spec.track == "B_apex_synthesis":
+            is_apex_variant = spec.track == "B_apex_synthesis" or (
+                spec.track == "B2_wave11_v2" and spec.model_id.endswith("_apex_synthesis")
+            )
+            if is_apex_variant:
                 registered_in_s6 = spec.model_id in s6.EXTENDED_CHAMPION_ORDER
                 if apex_probe["available"] and apex_probe["has_builder"] and registered_in_s6:
-                    apex_status = "native_apex_synthesis_sota"
+                    apex_status = (
+                        "native_apex_synthesis_v2_closed_loop"
+                        if spec.enable_closed_loop_noise_coupling
+                        else "native_apex_synthesis_sota"
+                    )
                     run_champion_id = spec.model_id
                     enable_apex_flag = True
                 else:
@@ -1253,41 +1348,45 @@ def run_single_wave11_trial(
             elif spec.model_id == "F2_holonic_apex":
                 apex_status = "native_holonic_apex"
                 enable_apex_flag = False
+            elif spec.model_id == "MARS_TITAN_OMNI_5FAM_APEX":
+                apex_status = "native_omni_5fam_apex"
+                enable_apex_flag = False
 
-            raw_rec = s6.run_super_champion_trial(
-                champion_id=run_champion_id,
-                regime=spec.regime,
-                splits=splits,
-                bw_profile=bw_profile,
-                device_str=device_str,
-                hidden_dim=int(spec.hidden_dim),
-                epochs=int(spec.epochs),
-                seed=int(spec.seed),
-                n_trials_dsr=1,
-                jsonl_path=None,
-                npz_dir=npz_dir / mkt,
-                tabm_k=int(spec.tabm_k),
-                stop_mode="fixed",
-                min_epochs=int(spec.epochs),
-                max_epochs=int(spec.epochs),
-                enable_jepa_pretrain=False,
-                enable_negative_aware=False,
-                enable_wave7_noise_rejection=False,
-                enable_apex_synthesis=enable_apex_flag,
-                enable_interloop=(
-                    False
-                    if spec.ablation_kind in ("equal_param_dense", "equal_compute_depth")
-                    else None
-                ),
-                backbone_layers=(
-                    2 + int(spec.extra_depth_layers)
-                    if int(spec.extra_depth_layers) > 0
-                    else 0
-                ),
-                gross_floor=float(gross_floor),
-                node_id=f"w11_{mkt.lower()}_{spec.dataset_arm}",
-                record_id_prefix=f"w11_{spec.model_id}",
-            )
+            with _closed_loop_noise_coupling_context(bool(spec.enable_closed_loop_noise_coupling)):
+                raw_rec = s6.run_super_champion_trial(
+                    champion_id=run_champion_id,
+                    regime=spec.regime,
+                    splits=splits,
+                    bw_profile=bw_profile,
+                    device_str=device_str,
+                    hidden_dim=int(spec.hidden_dim),
+                    epochs=int(spec.epochs),
+                    seed=int(spec.seed),
+                    n_trials_dsr=1,
+                    jsonl_path=None,
+                    npz_dir=npz_dir / mkt,
+                    tabm_k=int(spec.tabm_k),
+                    stop_mode="fixed",
+                    min_epochs=int(spec.epochs),
+                    max_epochs=int(spec.epochs),
+                    enable_jepa_pretrain=False,
+                    enable_negative_aware=False,
+                    enable_wave7_noise_rejection=False,
+                    enable_apex_synthesis=enable_apex_flag,
+                    enable_interloop=(
+                        False
+                        if spec.ablation_kind in ("equal_param_dense", "equal_compute_depth")
+                        else None
+                    ),
+                    backbone_layers=(
+                        2 + int(spec.extra_depth_layers)
+                        if int(spec.extra_depth_layers) > 0
+                        else 0
+                    ),
+                    gross_floor=float(gross_floor),
+                    node_id=f"w11_{mkt.lower()}_{spec.dataset_arm}",
+                    record_id_prefix=f"w11_{spec.model_id}",
+                )
             if (
                 raw_rec.get("allow_tf32") is not False
                 or raw_rec.get("autocast_enabled") is not False
@@ -1303,6 +1402,7 @@ def run_single_wave11_trial(
                 "backend": "mars_titan_s6_strict_fp32",
                 "resolved_champion_id": run_champion_id,
                 "apex_synthesis_status": apex_status,
+                "enable_closed_loop_noise_coupling": bool(spec.enable_closed_loop_noise_coupling),
                 "param_count": int(raw_rec.get("n_params", 0)),
                 "est_macs_per_asset": est_macs,
             }
@@ -1400,8 +1500,14 @@ def build_track_c_statistical_summary(
         ref_ids: list[str] = []
         if rec.get("parent_model_id"):
             ref_ids.append(str(rec["parent_model_id"]))
-        if rec.get("track") in ("B_family_parent", "B_apex_synthesis"):
-            for rival in ("Ridge", "Boosting", "CompactTransformer", "MASTER_CrossStock"):
+        if rec.get("track") in ("B_family_parent", "B_apex_synthesis", "B2_wave11_v2"):
+            for rival in (
+                "Ridge",
+                "Boosting",
+                "CompactTransformer",
+                "MASTER_CrossStock",
+                *TRACK_A2_SOTA_2024_2026,
+            ):
                 if (mkt, arm, rival) in by_key:
                     ref_ids.append(rival)
 
@@ -1499,7 +1605,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="orchestrator",
     )
     p.add_argument("--smoke", action="store_true", help="Run fast deterministic CPU FP32 smoke")
-    p.add_argument("--tracks", default="A,B,C", help="Comma-separated tracks: A,B,C")
+    p.add_argument("--tracks", default="A,B,C", help="Comma-separated tracks: A,A2,B,B2,C")
     p.add_argument("--markets", default="US,CN", help="Comma-separated markets: US,CN")
     p.add_argument(
         "--dataset-arms",

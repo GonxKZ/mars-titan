@@ -421,6 +421,10 @@ def test_quantmind_venv_subprocess_bridge_smoke() -> None:
         ("LSTM", {"d_model": 32}),
         ("GRU", {"d_model": 32}),
         ("DLinear", {"d_model": 32}),
+        ("iTransformer", {"d_model": 32}),
+        ("PatchTST", {"d_model": 32}),
+        ("TimeMixer", {"d_model": 32}),
+        ("MambaStock", {"d_model": 32}),
     ],
 )
 def test_external_pytorch_baselines_causality_fp32_edge_cases_and_zero_sync(
@@ -518,19 +522,33 @@ def test_external_pytorch_baselines_causality_fp32_edge_cases_and_zero_sync(
         torch.Tensor.tolist = orig_tolist  # type: ignore[method-assign]
 
 
-def test_master_cross_stock_large_panel_n4213_fp32_no_oom() -> None:
-    """Verify O(N*M*D) landmark MASTER handles full US N=4,213 panel effortlessly in CPU FP32."""
+@pytest.mark.parametrize(
+    "model_name",
+    ["MASTER_CrossStock", "iTransformer", "PatchTST", "TimeMixer", "MambaStock"],
+)
+def test_sota_rivals_large_panel_n4213_fp32_no_oom(model_name: str) -> None:
+    """Verify MASTER + all 4 2024-2026 SOTA rivals handle US N=4,213 cleanly in CPU FP32."""
     torch.manual_seed(7)
-    model = MasterCrossStockSOTA(
-        input_dim=24,
-        market_dim=12,
-        d_model=32,
-        n_heads=4,
-        n_temporal_layers=1,
-        n_cross_layers=1,
-        cross_attn_mode="landmark",
-        n_landmarks=16,
-    ).eval()
+    if model_name == "MASTER_CrossStock":
+        model: torch.nn.Module = MasterCrossStockSOTA(
+            input_dim=24,
+            market_dim=12,
+            d_model=32,
+            n_heads=4,
+            n_temporal_layers=1,
+            n_cross_layers=1,
+            cross_attn_mode="landmark",
+            n_landmarks=16,
+        ).eval()
+    else:
+        model = build_external_baseline(
+            model_name,
+            input_dim=24,
+            market_dim=12,
+            d_model=32,
+            max_seq_len=8,
+            dropout=0.0,
+        ).eval()
     x = torch.randn(4213, 24, dtype=torch.float32)
     m = torch.randn(12, dtype=torch.float32)
     with torch.no_grad():
@@ -542,6 +560,78 @@ def test_master_cross_stock_large_panel_n4213_fp32_no_oom() -> None:
     # Quantiles must be monotonically non-decreasing across all 9 levels
     q_diff = out["quantiles"][:, 1:] - out["quantiles"][:, :-1]
     assert bool((q_diff >= -1e-6).all())
+
+
+def test_wave11_tracks_a2_and_b2_smoke_and_legacy_compat(tmp_path: Path) -> None:
+    """Verify optional Track A2 (2024-2026 SOTA) & Track B2 (F2_holonic_apex + closed-loop v2)."""
+    if str(REPO_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import run_wave11_apex_vs_external_sota_gpu_fp32 as w11
+
+    # Default Track A,B must remain 100% backward-compatible (no A2/B2 bleed)
+    ab_specs = w11.build_wave11_campaign_specs(
+        markets=("US",),
+        dataset_arms=("v10",),
+        tracks=("A", "B"),
+        source="synthetic_smoke",
+        smoke=True,
+    )
+    assert {s.track for s in ab_specs} <= {
+        "A_external_rival",
+        "B_family_parent",
+        "B_apex_synthesis",
+        "B_ablation",
+    }
+
+    # Track A2 + B2 specs
+    a2b2_specs = w11.build_wave11_campaign_specs(
+        markets=("US",),
+        dataset_arms=("v10",),
+        tracks=("A2", "B2"),
+        source="synthetic_smoke",
+        smoke=True,
+    )
+    a2_ids = {s.model_id for s in a2b2_specs if s.track == "A2_sota_2024_2026"}
+    assert a2_ids == {"iTransformer", "PatchTST", "TimeMixer", "MambaStock"}
+    b2_specs = [s for s in a2b2_specs if s.track == "B2_wave11_v2"]
+    assert {s.model_id for s in b2_specs} == {
+        "F2_holonic_apex",
+        "F5_apex_synthesis",
+        "MARS_TITAN_OMNI_5FAM_APEX",
+    }
+    f5_b2 = next(s for s in b2_specs if s.model_id == "F5_apex_synthesis")
+    assert f5_b2.enable_closed_loop_noise_coupling is True
+
+    # Live CPU FP32 execution of 1 Track A2 rival (MambaStock) + Track B2 arms (incl. OMNI #37)
+    out_gz = tmp_path / "w11_a2b2.jsonl.gz"
+    npz_dir = tmp_path / "npz"
+    selected = [next(s for s in a2b2_specs if s.model_id == "MambaStock"), *b2_specs]
+    for sp in selected:
+        rec = w11.run_single_wave11_trial(
+            sp,
+            device_str="cpu",
+            hardware_target="cpu",
+            multiyear_panel_dir=None,
+            full_d3_dir=None,
+            external_multimodal_dir=None,
+            dataset_modern_dir=None,
+            dataset_continuous_dir=None,
+            out_gz=out_gz,
+            npz_dir=npz_dir,
+            gross_floor=0.65,
+            require_apex_synthesis=True,
+        )
+        assert rec["oos_nan_count"] == 0
+        assert rec["gross_floor_passed"] is True
+        assert rec["strictly_pre_2024"] is True
+        if sp.model_id == "F2_holonic_apex":
+            assert rec["apex_synthesis_status"] == "native_holonic_apex"
+        if sp.model_id == "F5_apex_synthesis":
+            assert rec["apex_synthesis_status"] == "native_apex_synthesis_v2_closed_loop"
+            assert rec["enable_closed_loop_noise_coupling"] is True
+        if sp.model_id == "MARS_TITAN_OMNI_5FAM_APEX":
+            assert rec["apex_synthesis_status"] == "native_omni_5fam_apex"
+            assert rec["backend"] == "mars_titan_s6_strict_fp32"
 
 
 def test_tabular_rivals_zero_ridge_boosting_val_only_fit() -> None:

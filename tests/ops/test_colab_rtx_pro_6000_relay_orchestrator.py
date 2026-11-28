@@ -989,18 +989,21 @@ def test_verifier_595_p1_regressions_gross_floor_vram_packing_and_telemetry_skip
     assert est["est_packed_vram_gb"] <= 84.0
     assert est["est_requested_unadjusted_vram_gb"] > 84.0  # Unclamped exceedance exposed!
     assert est["within_headroom_guard"] is True
-    assert est["models_champions_on"] == 36
+    assert est["models_champions_on"] == 37
     assert est["models_frontier_variants"] == 7
     assert est["models_interloop_variants"] == 5
     assert est["models_conscious_variants"] == 5
     assert est["models_gauge_variants"] == 5
     assert est["models_apex_synthesis_variants"] == 6
+    assert est["models_omni_variants"] == 1
     assert est["enable_interloop"] is True
     assert est["enable_consciousness"] is True
     assert est["enable_riemannian_gauge"] is True
     assert est["enable_apex_synthesis"] is True
     assert est["enable_completedp"] is True
-    assert len(orch._ALL_TFM_CHAMPION_IDS) == 36
+    assert est["enable_10tf_fusion"] is False
+    assert est["enable_obsessive_quant_toolkit"] is False
+    assert len(orch._ALL_TFM_CHAMPION_IDS) == 37
     for req_cid in (
         "F5_apex_noise_disentangled",
         "F5_apex_ultimate_sota",
@@ -2223,6 +2226,11 @@ def test_wave11_master_v10_dual_era_orchestration_5fam_isolation_and_8_notebooks
             "--enable-completedp",
             "ENABLE_APEX_SYNTHESIS = True",
             "--enable-apex-synthesis",
+            "ENABLE_10TF_FUSION = False",
+            "--enable-10tf-fusion",
+            "ENABLE_OBSESSIVE_QUANT_TOOLKIT = False",
+            "--enable-obsessive-quant-toolkit",
+            "CRYPTO",
             'STOP_MODE = "adaptive_learning"',
             "GROSS_FLOOR = 0.65",
         ):
@@ -2240,28 +2248,47 @@ def test_wave11_master_v10_dual_era_orchestration_5fam_isolation_and_8_notebooks
             assert assigns["NODE"] == exp_node
             assert assigns["ENABLE_COMPLETEDP"] is True
             assert assigns["ENABLE_APEX_SYNTHESIS"] is True
+            assert assigns["ENABLE_10TF_FUSION"] is False
+            assert assigns["ENABLE_OBSESSIVE_QUANT_TOOLKIT"] is False
             fams = [x.strip() for x in str(assigns["FAMILIES"]).split(",") if x.strip()]
             fam_models_seen.extend(fams)
             if exp_node == "node_f5_apex_3mem":
                 assert assigns["INCLUDE_3MEM"] is True
+                assert "MARS_TITAN_OMNI_5FAM_APEX" in fams
                 fam_models_seen.extend(["3MEM_M5_baseline", "3MEM_M7_crown", "3MEM_M8_super_crown"])
             else:
                 assert assigns["INCLUDE_3MEM"] is False
 
-    # Exact 36/36 zero-overlap partition matching train_and_certify EXTENDED_CHAMPION_ORDER!
-    s6_spec = importlib.util.spec_from_file_location("stage6_w11_36_check", STAGE6_PATH)
+    # Exact 37/37 zero-overlap partition matching train_and_certify EXTENDED_CHAMPION_ORDER!
+    s6_spec = importlib.util.spec_from_file_location("stage6_w11_37_check", STAGE6_PATH)
     assert s6_spec is not None and s6_spec.loader is not None
     s6_mod = importlib.util.module_from_spec(s6_spec)
     sys.modules[s6_spec.name] = s6_mod
     s6_spec.loader.exec_module(s6_mod)
-    assert len(fam_models_seen) == 36
-    assert len(set(fam_models_seen)) == 36
+    assert len(fam_models_seen) == 37
+    assert len(set(fam_models_seen)) == 37
     assert set(fam_models_seen) == set(s6_mod.EXTENDED_CHAMPION_ORDER)
     assert set(orch._ALL_TFM_CHAMPION_IDS) == set(s6_mod.EXTENDED_CHAMPION_ORDER)
 
-    # Verify --enable-completedp & --enable-apex-synthesis are ON in champions and OFF in baselines
+    # Verify CRYPTO market budget & FM-8 binding (node_a_us still rejects CRYPTO!)
+    est_crypto = orch.estimate_node_campaign_budget(
+        node="node_f5_apex_3mem",
+        market="CRYPTO",
+        hardware="rtx_pro_6000",
+        dataset_version="v10",
+    )
+    assert est_crypto["effective_market"] == "CRYPTO"
+    assert est_crypto["est_packed_vram_gb"] <= 84.0
+    with pytest.raises(ValueError, match="FM-8"):
+        orch.resolve_effective_market("node_a_us", "CRYPTO")
+
+    # Verify --enable-completedp/apex/10tf/obsessive flags in champions vs baselines
     assert "--enable-completedp" in cmd_mod and "--enable-apex-synthesis" in cmd_mod
+    assert "--no-enable-10tf-fusion" in cmd_mod
+    assert "--no-enable-obsessive-quant-toolkit" in cmd_mod
     assert "--no-enable-completedp" in cmd_base and "--no-enable-apex-synthesis" in cmd_base
+    assert "--no-enable-10tf-fusion" in cmd_base
+    assert "--no-enable-obsessive-quant-toolkit" in cmd_base
 
     # Runbook documents Master v10.1 dual-era, unbiased D=256..2048+, & 8 notebooks (0 /home/)
     rb_txt = RUNBOOK_PATH.read_text(encoding="utf-8")

@@ -988,6 +988,670 @@ class DLinearCrossSectionBaseline(_CausalAssetHistoryMixin, nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# 4b. 2024-2026 External SOTA Rivals Beyond Entregable 2
+#     (iTransformer, PatchTST, TimeMixer, MambaStock)
+# ---------------------------------------------------------------------------
+
+
+class _VariateAttnBlock(nn.Module):
+    """Pre-LN Multi-Head Self-Attention + FFN across variate tokens (Liu et al., ICLR 2024)."""
+
+    def __init__(
+        self, d_model: int, n_heads: int = 4, *, ff_mult: int = 2, dropout: float = 0.0
+    ) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.dropout = float(dropout)
+        self.norm1 = nn.LayerNorm(self.d_model)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
+        self.out_proj = nn.Linear(self.d_model, self.d_model)
+        self.norm2 = nn.LayerNorm(self.d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model * ff_mult),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(self.d_model * ff_mult, self.d_model),
+            nn.Dropout(self.dropout),
+        )
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        # h: [B, V, D]
+        bsz, n_var, _ = h.shape
+        if bsz == 0 or n_var == 0:
+            return h
+        drop_p = self.dropout if self.training else 0.0
+        hn = self.norm1(h)
+        q, k, v = self.qkv(hn).chunk(3, dim=-1)
+        q = q.view(bsz, n_var, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, n_var, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, n_var, self.n_heads, self.head_dim).transpose(1, 2)
+        att = _causal_sdpa(q, k, v, is_causal=False, dropout_p=drop_p)
+        att = att.transpose(1, 2).contiguous().view(bsz, n_var, self.d_model)
+        x = h + self.out_proj(att)
+        return x + self.ffn(self.norm2(x))
+
+
+class iTransformerSOTA(_CausalAssetHistoryMixin, nn.Module):
+    """iTransformer (Liu et al., ICLR 2024, arXiv:2310.06625) in strict IEEE FP32.
+
+    Inverts standard Transformer tokenization so each variate/feature group is embedded from its
+    strictly causal trailing temporal window ``[t - L + 1 .. t]``, then runs multi-head
+    self-attention + FFN strictly across variate tokens ``V`` (zero temporal leakage across ``T``,
+    ``O(T * N * V^2 * D)`` bounded via ``max_variate_tokens`` so ``N=4,213+`` fits without OOM).
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        *,
+        d_model: int = 64,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        lookback_taps: int = 4,
+        max_variate_tokens: int = 16,
+        dropout: float = 0.1,
+        max_seq_len: int = 16,
+        n_horizons: int = 1,
+    ) -> None:
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.d_model = int(d_model)
+        self.lookback_taps = max(1, int(lookback_taps))
+        self.n_variates = min(self.input_dim, max(4, int(max_variate_tokens)))
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.n_horizons = max(1, int(n_horizons))
+
+        self.in_norm = nn.LayerNorm(self.input_dim)
+        self.variate_group = (
+            nn.Linear(self.input_dim, self.n_variates, bias=False)
+            if self.input_dim != self.n_variates
+            else None
+        )
+        # Inverted embedding: maps each variate's causal L-step temporal trajectory -> d_model
+        self.inverted_embed = nn.Linear(self.lookback_taps, self.d_model)
+        self.variate_pos = nn.Parameter(
+            torch.randn(1, self.n_variates, self.d_model) / math.sqrt(self.d_model)
+        )
+        eff_heads = n_heads if (self.d_model % n_heads == 0) else 2
+        self.blocks = nn.ModuleList(
+            [
+                _VariateAttnBlock(self.d_model, n_heads=eff_heads, ff_mult=2, dropout=dropout)
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.pool_scores = nn.Linear(self.d_model, 1)
+        self.readout = _CalibratedAlphaReadout(self.d_model, n_horizons=self.n_horizons)
+
+    def forward_full(
+        self,
+        x: torch.Tensor,
+        *,
+        market_ctx: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del market_ctx
+        _assert_strict_fp32_no_autocast(x)
+        x_clean = _sanitize_fp32(x, dtype=self.inverted_embed.weight.dtype)
+        squeeze_t = x_clean.ndim == 2
+        if squeeze_t:
+            x_seq = x_clean.unsqueeze(0)
+        elif x_clean.ndim == 3:
+            x_seq = x_clean
+        else:
+            raise ValueError(f"Expected (N, F) or (T, N, F) tensor, got shape {tuple(x.shape)}")
+
+        t_len, n_assets, _ = x_seq.shape
+        if n_assets == 0:
+            empty_shape = (0, self.n_horizons) if squeeze_t else (t_len, 0, self.n_horizons)
+            empty_a = x_seq.new_zeros(empty_shape)
+            empty_q = x_seq.new_zeros((0, 9) if squeeze_t else (t_len, 0, 9))
+            empty_c = x_seq.new_zeros((0,) if squeeze_t else (t_len, 0))
+            pred = empty_a.squeeze(-1) if self.n_horizons == 1 else empty_a
+            return {"pred": pred, "quantiles": empty_q, "confidence": empty_c}
+
+        xn = self.in_norm(x_seq)  # [T, N, F]
+        xv = self.variate_group(xn) if self.variate_group is not None else xn  # [T, N, V]
+        # Build strictly causal trailing window [t - L + 1 .. t] per step t (replicate left edge)
+        pad_l = self.lookback_taps - 1
+        if pad_l > 0:
+            xv_pad = torch.cat([xv[:1].expand(pad_l, -1, -1), xv], dim=0)
+        else:
+            xv_pad = xv
+        # unfold dim=0 -> [T, N, V, L]
+        win = xv_pad.unfold(dimension=0, size=self.lookback_taps, step=1)
+        tokens = self.inverted_embed(win).reshape(t_len * n_assets, self.n_variates, self.d_model)
+        tokens = tokens + self.variate_pos.to(device=tokens.device, dtype=tokens.dtype)
+        for blk in self.blocks:
+            tokens = blk(tokens)
+        w_pool = F.softmax(self.pool_scores(tokens), dim=1)  # [T*N, V, 1]
+        h_out = (tokens * w_pool).sum(dim=1).view(t_len, n_assets, self.d_model)
+
+        alpha, quantiles, conf = self.readout(h_out)
+        if squeeze_t:
+            alpha = alpha[0]
+            quantiles = quantiles[0]
+            conf = conf[0]
+        pred = alpha.squeeze(-1) if self.n_horizons == 1 else alpha
+        return {"pred": pred, "quantiles": quantiles, "confidence": conf}
+
+    def forward(self, x: torch.Tensor, *, market_ctx: torch.Tensor | None = None) -> torch.Tensor:
+        return self.forward_full(x, market_ctx=market_ctx)["pred"]
+
+    def forward_session(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        state: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        x_curr, ctx_curr = extract_session_feature_tensors(
+            batch, device=self.inverted_embed.weight.device
+        )
+        seq_x, _, new_state = self._step_streaming_buffer(
+            x_curr,
+            ctx_curr,
+            asset_ids=batch.get("asset_ids"),
+            state=state,
+            max_window=self.max_seq_len,
+        )
+        out_seq = self.forward_full(seq_x)
+        return (
+            {
+                "pred": out_seq["pred"][-1],
+                "quantiles": out_seq["quantiles"][-1],
+                "confidence": out_seq["confidence"][-1],
+            },
+            new_state,
+        )
+
+
+class PatchTSTSOTA(_CausalAssetHistoryMixin, nn.Module):
+    """Causal PatchTST (Nie et al., ICLR 2023, arXiv:2211.14730) in strict IEEE FP32.
+
+    Tokenizes each asset's history via strictly causal left-padded multi-scale temporal patches
+    (local patch length ``P`` + dilated subseries patch), then runs a causal Pre-LN Transformer
+    encoder over patch tokens with zero future-bar leakage.
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        *,
+        d_model: int = 128,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        patch_len: int = 4,
+        dropout: float = 0.1,
+        max_seq_len: int = 16,
+        n_horizons: int = 1,
+    ) -> None:
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.d_model = int(d_model)
+        self.patch_len = max(2, int(patch_len))
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.n_horizons = max(1, int(n_horizons))
+
+        self.in_norm = nn.LayerNorm(self.input_dim)
+        d_mid = max(16, self.d_model // 2)
+        self.pre_proj = nn.Linear(self.input_dim, d_mid)
+        # Strictly causal subseries patch tokenizers (left-padded by P-1 and 2*(P-1))
+        self.patch_local = nn.Conv1d(d_mid, self.d_model, kernel_size=self.patch_len, stride=1)
+        self.patch_dilated = nn.Conv1d(
+            d_mid, self.d_model, kernel_size=self.patch_len, stride=1, dilation=2
+        )
+        self.patch_gate = nn.Linear(self.d_model * 2, self.d_model)
+        eff_heads = n_heads if (self.d_model % n_heads == 0) else 2
+        self.blocks = nn.ModuleList(
+            [
+                _CausalTemporalBlock(self.d_model, n_heads=eff_heads, ff_mult=2, dropout=dropout)
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.readout = _CalibratedAlphaReadout(self.d_model, n_horizons=self.n_horizons)
+
+    def _causal_conv1d(self, conv: nn.Conv1d, x_ndt: torch.Tensor, pad_left: int) -> torch.Tensor:
+        if pad_left > 0:
+            x_pad = torch.cat([x_ndt[:, :, :1].expand(-1, -1, pad_left), x_ndt], dim=-1)
+        else:
+            x_pad = x_ndt
+        return conv(x_pad)
+
+    def forward_full(
+        self,
+        x: torch.Tensor,
+        *,
+        market_ctx: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del market_ctx
+        _assert_strict_fp32_no_autocast(x)
+        x_clean = _sanitize_fp32(x, dtype=self.pre_proj.weight.dtype)
+        squeeze_t = x_clean.ndim == 2
+        if squeeze_t:
+            x_seq = x_clean.unsqueeze(0)
+        elif x_clean.ndim == 3:
+            x_seq = x_clean
+        else:
+            raise ValueError(f"Expected (N, F) or (T, N, F) tensor, got shape {tuple(x.shape)}")
+
+        t_len, n_assets, _ = x_seq.shape
+        if n_assets == 0:
+            empty_shape = (0, self.n_horizons) if squeeze_t else (t_len, 0, self.n_horizons)
+            empty_a = x_seq.new_zeros(empty_shape)
+            empty_q = x_seq.new_zeros((0, 9) if squeeze_t else (t_len, 0, 9))
+            empty_c = x_seq.new_zeros((0,) if squeeze_t else (t_len, 0))
+            pred = empty_a.squeeze(-1) if self.n_horizons == 1 else empty_a
+            return {"pred": pred, "quantiles": empty_q, "confidence": empty_c}
+
+        h_mid = F.gelu(self.pre_proj(self.in_norm(x_seq)))  # [T, N, d_mid]
+        h_ndt = h_mid.permute(1, 2, 0)  # [N, d_mid, T]
+        p_loc = self._causal_conv1d(self.patch_local, h_ndt, self.patch_len - 1).transpose(1, 2)
+        p_dil = self._causal_conv1d(
+            self.patch_dilated, h_ndt, 2 * (self.patch_len - 1)
+        ).transpose(1, 2)
+        gate = torch.sigmoid(self.patch_gate(torch.cat([p_loc, p_dil], dim=-1)))
+        h_ntd = gate * p_loc + (1.0 - gate) * p_dil
+        pos = _sinusoidal_positions(t_len, self.d_model, device=h_ntd.device, dtype=h_ntd.dtype)
+        h_ntd = h_ntd + pos.unsqueeze(0)
+        for blk in self.blocks:
+            h_ntd = blk(h_ntd)
+        h_out = h_ntd.transpose(0, 1)  # [T, N, D]
+
+        alpha, quantiles, conf = self.readout(h_out)
+        if squeeze_t:
+            alpha = alpha[0]
+            quantiles = quantiles[0]
+            conf = conf[0]
+        pred = alpha.squeeze(-1) if self.n_horizons == 1 else alpha
+        return {"pred": pred, "quantiles": quantiles, "confidence": conf}
+
+    def forward(self, x: torch.Tensor, *, market_ctx: torch.Tensor | None = None) -> torch.Tensor:
+        return self.forward_full(x, market_ctx=market_ctx)["pred"]
+
+    def forward_session(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        state: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        x_curr, ctx_curr = extract_session_feature_tensors(
+            batch, device=self.pre_proj.weight.device
+        )
+        seq_x, _, new_state = self._step_streaming_buffer(
+            x_curr,
+            ctx_curr,
+            asset_ids=batch.get("asset_ids"),
+            state=state,
+            max_window=self.max_seq_len,
+        )
+        out_seq = self.forward_full(seq_x)
+        return (
+            {
+                "pred": out_seq["pred"][-1],
+                "quantiles": out_seq["quantiles"][-1],
+                "confidence": out_seq["confidence"][-1],
+            },
+            new_state,
+        )
+
+
+def _causal_avg_pool_ntd(x_ntd: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Strictly causal left-padded trailing moving average over ``[N, T, D]``."""
+    k = max(1, int(kernel_size))
+    if k == 1:
+        return x_ntd
+    x_ndt = x_ntd.transpose(1, 2)
+    pad_l = k - 1
+    x_pad = torch.cat([x_ndt[:, :, :1].expand(-1, -1, pad_l), x_ndt], dim=-1)
+    return F.avg_pool1d(x_pad, kernel_size=k, stride=1).transpose(1, 2)
+
+
+class _PastDecomposableMixingBlock(nn.Module):
+    """TimeMixer PDM block: bottom-up fine->coarse seasonal + top-down coarse->fine trend."""
+
+    def __init__(self, d_model: int, scales: tuple[int, ...], *, dropout: float = 0.0) -> None:
+        super().__init__()
+        self.scales = scales
+        n_s = len(scales)
+        self.seas_bu = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(d_model, d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(d_model, d_model),
+                )
+                for _ in range(n_s - 1)
+            ]
+        )
+        self.trend_td = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(d_model, d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(d_model, d_model),
+                )
+                for _ in range(n_s - 1)
+            ]
+        )
+        self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(n_s)])
+
+    def forward(self, xs: list[torch.Tensor]) -> list[torch.Tensor]:
+        n_s = len(xs)
+        trends = [_causal_avg_pool_ntd(xs[m], max(2, self.scales[m])) for m in range(n_s)]
+        seasons = [xs[m] - trends[m] for m in range(n_s)]
+
+        # Fine-to-coarse bottom-up seasonal mixing
+        for m in range(1, n_s):
+            seasons[m] = seasons[m] + self.seas_bu[m - 1](seasons[m - 1])
+        # Coarse-to-fine top-down trend mixing
+        for m in range(n_s - 2, -1, -1):
+            trends[m] = trends[m] + self.trend_td[m](trends[m + 1])
+
+        return [self.norms[m](xs[m] + seasons[m] + trends[m]) for m in range(n_s)]
+
+
+class TimeMixerSOTA(_CausalAssetHistoryMixin, nn.Module):
+    """TimeMixer (Wang et al., ICLR 2024, arXiv:2405.14616) in strict IEEE FP32.
+
+    Generates multi-scale strictly causal moving-average series (``scales=(1, 3, 5)``), mixes
+    microscopic seasonal patterns bottom-up and macroscopic trends top-down in stacked PDM blocks,
+    and ensembles multi-scale predictors via Future-Multipredictor-Mixing (FMM).
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        *,
+        d_model: int = 128,
+        n_layers: int = 2,
+        scales: tuple[int, ...] = (1, 3, 5),
+        dropout: float = 0.1,
+        max_seq_len: int = 16,
+        n_horizons: int = 1,
+    ) -> None:
+        super().__init__()
+        if len(scales) < 2:
+            raise ValueError("TimeMixerSOTA requires at least 2 scales")
+        self.input_dim = int(input_dim)
+        self.d_model = int(d_model)
+        self.scales = tuple(int(s) for s in scales)
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.n_horizons = max(1, int(n_horizons))
+
+        self.in_norm = nn.LayerNorm(self.input_dim)
+        self.input_proj = nn.Linear(self.input_dim, self.d_model)
+        self.pdm_blocks = nn.ModuleList(
+            [
+                _PastDecomposableMixingBlock(self.d_model, self.scales, dropout=dropout)
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.fmm_projs = nn.ModuleList(
+            [nn.Linear(self.d_model, self.d_model) for _ in self.scales]
+        )
+        self.fmm_logits = nn.Parameter(torch.zeros(len(self.scales), dtype=torch.float32))
+        self.readout = _CalibratedAlphaReadout(self.d_model, n_horizons=self.n_horizons)
+
+    def forward_full(
+        self,
+        x: torch.Tensor,
+        *,
+        market_ctx: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del market_ctx
+        _assert_strict_fp32_no_autocast(x)
+        x_clean = _sanitize_fp32(x, dtype=self.input_proj.weight.dtype)
+        squeeze_t = x_clean.ndim == 2
+        if squeeze_t:
+            x_seq = x_clean.unsqueeze(0)
+        elif x_clean.ndim == 3:
+            x_seq = x_clean
+        else:
+            raise ValueError(f"Expected (N, F) or (T, N, F) tensor, got shape {tuple(x.shape)}")
+
+        t_len, n_assets, _ = x_seq.shape
+        if n_assets == 0:
+            empty_shape = (0, self.n_horizons) if squeeze_t else (t_len, 0, self.n_horizons)
+            empty_a = x_seq.new_zeros(empty_shape)
+            empty_q = x_seq.new_zeros((0, 9) if squeeze_t else (t_len, 0, 9))
+            empty_c = x_seq.new_zeros((0,) if squeeze_t else (t_len, 0))
+            pred = empty_a.squeeze(-1) if self.n_horizons == 1 else empty_a
+            return {"pred": pred, "quantiles": empty_q, "confidence": empty_c}
+
+        h0 = F.gelu(self.input_proj(self.in_norm(x_seq))).transpose(0, 1)  # [N, T, D]
+        xs = [_causal_avg_pool_ntd(h0, sc) for sc in self.scales]
+        for blk in self.pdm_blocks:
+            xs = blk(xs)
+
+        w_scale = F.softmax(self.fmm_logits.to(device=h0.device, dtype=h0.dtype), dim=0)
+        h_mix = sum(
+            w_scale[m] * self.fmm_projs[m](xs[m]) for m in range(len(self.scales))
+        )
+        assert isinstance(h_mix, torch.Tensor)
+        h_out = h_mix.transpose(0, 1)  # [T, N, D]
+
+        alpha, quantiles, conf = self.readout(h_out)
+        if squeeze_t:
+            alpha = alpha[0]
+            quantiles = quantiles[0]
+            conf = conf[0]
+        pred = alpha.squeeze(-1) if self.n_horizons == 1 else alpha
+        return {"pred": pred, "quantiles": quantiles, "confidence": conf}
+
+    def forward(self, x: torch.Tensor, *, market_ctx: torch.Tensor | None = None) -> torch.Tensor:
+        return self.forward_full(x, market_ctx=market_ctx)["pred"]
+
+    def forward_session(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        state: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        x_curr, ctx_curr = extract_session_feature_tensors(
+            batch, device=self.input_proj.weight.device
+        )
+        seq_x, _, new_state = self._step_streaming_buffer(
+            x_curr,
+            ctx_curr,
+            asset_ids=batch.get("asset_ids"),
+            state=state,
+            max_window=self.max_seq_len,
+        )
+        out_seq = self.forward_full(seq_x)
+        return (
+            {
+                "pred": out_seq["pred"][-1],
+                "quantiles": out_seq["quantiles"][-1],
+                "confidence": out_seq["confidence"][-1],
+            },
+            new_state,
+        )
+
+
+class _SelectiveSSMBlock(nn.Module):
+    """Pure FP32 Selective State Space (S6 / Mamba) block with HiPPO diagonal decay & SiLU gate."""
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        d_state: int = 16,
+        expand: int = 2,
+        d_conv: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_inner = self.d_model * max(1, int(expand))
+        self.d_state = max(4, int(d_state))
+        self.d_conv = max(2, int(d_conv))
+
+        self.norm = nn.LayerNorm(self.d_model)
+        self.in_proj = nn.Linear(self.d_model, 2 * self.d_inner, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.d_inner, self.d_inner, kernel_size=self.d_conv, groups=self.d_inner, bias=True
+        )
+        # Input-dependent selective projections: (delta_raw, B, C)
+        self.x_proj = nn.Linear(self.d_inner, self.d_inner + 2 * self.d_state, bias=True)
+        # HiPPO-inspired diagonal log-decay A = -exp(A_log)
+        a_init = torch.arange(1, self.d_state + 1, dtype=torch.float32).unsqueeze(0).expand(
+            self.d_inner, -1
+        )
+        self.A_log = nn.Parameter(torch.log(a_init))
+        self.D_skip = nn.Parameter(torch.ones(self.d_inner, dtype=torch.float32))
+        self.out_drop = nn.Dropout(float(dropout))
+        self.out_proj = nn.Linear(self.d_inner, self.d_model)
+
+    def forward(self, x_ntd: torch.Tensor) -> torch.Tensor:
+        # x_ntd: [N, T, D]
+        n_assets, t_len, _ = x_ntd.shape
+        if n_assets == 0 or t_len == 0:
+            return x_ntd
+        xz = self.in_proj(self.norm(x_ntd))
+        u_raw, z_gate = xz.chunk(2, dim=-1)  # [N, T, d_inner]
+
+        # Strictly causal local depthwise conv (left-padded by d_conv - 1)
+        u_ndt = u_raw.transpose(1, 2)
+        pad_l = self.d_conv - 1
+        u_pad = torch.cat([u_ndt[:, :, :1].expand(-1, -1, pad_l), u_ndt], dim=-1)
+        u = F.silu(self.conv1d(u_pad).transpose(1, 2))  # [N, T, d_inner]
+
+        # Selective input-dependent parameters (Delta_t, B_t, C_t)
+        proj = self.x_proj(u)
+        dt_raw, b_sel, c_sel = torch.split(
+            proj, [self.d_inner, self.d_state, self.d_state], dim=-1
+        )
+        delta = F.softplus(dt_raw).clamp(min=1e-4, max=2.0)  # [N, T, d_inner]
+        a_neg = -torch.exp(self.A_log.to(device=u.device, dtype=u.dtype).clamp(min=-4.0, max=4.0))
+
+        # Strictly causal ZOH selective recurrence across t = 0 .. T - 1
+        h = u.new_zeros((n_assets, self.d_inner, self.d_state))
+        ys: list[torch.Tensor] = []
+        d_skip = self.D_skip.to(device=u.device, dtype=u.dtype)
+        for t in range(t_len):
+            dt_t = delta[:, t, :].unsqueeze(-1)  # [N, d_inner, 1]
+            a_bar = torch.exp((dt_t * a_neg.unsqueeze(0)).clamp(min=-20.0, max=0.0))
+            b_bar_u = (dt_t * u[:, t, :].unsqueeze(-1)) * b_sel[:, t, :].unsqueeze(1)
+            h = a_bar * h + b_bar_u
+            y_t = (h * c_sel[:, t, :].unsqueeze(1)).sum(dim=-1) + d_skip * u[:, t, :]
+            ys.append(y_t)
+        y_seq = torch.stack(ys, dim=1) * F.silu(z_gate)
+        return x_ntd + self.out_proj(self.out_drop(y_seq))
+
+
+class MambaStockSOTA(_CausalAssetHistoryMixin, nn.Module):
+    """MambaStock / S-Mamba Selective SSM (Shi 2024, arXiv:2402.18959) in pure IEEE FP32.
+
+    Stacks pure-PyTorch selective state-space (S6) blocks with HiPPO-inspired diagonal decay,
+    causal local Conv1d, input-dependent ``(Delta_t, B_t, C_t)`` ZOH recurrence, and SiLU gating.
+    Linear ``O(T * N * D * d_state)`` complexity handles ``N = 4,213+`` cleanly without OOM.
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        *,
+        d_model: int = 128,
+        n_layers: int = 2,
+        d_state: int = 16,
+        expand: int = 2,
+        d_conv: int = 4,
+        dropout: float = 0.1,
+        max_seq_len: int = 16,
+        n_horizons: int = 1,
+    ) -> None:
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.d_model = int(d_model)
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.n_horizons = max(1, int(n_horizons))
+
+        self.in_norm = nn.LayerNorm(self.input_dim)
+        self.input_proj = nn.Linear(self.input_dim, self.d_model)
+        self.blocks = nn.ModuleList(
+            [
+                _SelectiveSSMBlock(
+                    self.d_model,
+                    d_state=d_state,
+                    expand=expand,
+                    d_conv=d_conv,
+                    dropout=dropout,
+                )
+                for _ in range(max(1, int(n_layers)))
+            ]
+        )
+        self.readout = _CalibratedAlphaReadout(self.d_model, n_horizons=self.n_horizons)
+
+    def forward_full(
+        self,
+        x: torch.Tensor,
+        *,
+        market_ctx: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del market_ctx
+        _assert_strict_fp32_no_autocast(x)
+        x_clean = _sanitize_fp32(x, dtype=self.input_proj.weight.dtype)
+        squeeze_t = x_clean.ndim == 2
+        if squeeze_t:
+            x_seq = x_clean.unsqueeze(0)
+        elif x_clean.ndim == 3:
+            x_seq = x_clean
+        else:
+            raise ValueError(f"Expected (N, F) or (T, N, F) tensor, got shape {tuple(x.shape)}")
+
+        t_len, n_assets, _ = x_seq.shape
+        if n_assets == 0:
+            empty_shape = (0, self.n_horizons) if squeeze_t else (t_len, 0, self.n_horizons)
+            empty_a = x_seq.new_zeros(empty_shape)
+            empty_q = x_seq.new_zeros((0, 9) if squeeze_t else (t_len, 0, 9))
+            empty_c = x_seq.new_zeros((0,) if squeeze_t else (t_len, 0))
+            pred = empty_a.squeeze(-1) if self.n_horizons == 1 else empty_a
+            return {"pred": pred, "quantiles": empty_q, "confidence": empty_c}
+
+        h_ntd = F.silu(self.input_proj(self.in_norm(x_seq))).transpose(0, 1)  # [N, T, D]
+        for blk in self.blocks:
+            h_ntd = blk(h_ntd)
+        h_out = h_ntd.transpose(0, 1)  # [T, N, D]
+
+        alpha, quantiles, conf = self.readout(h_out)
+        if squeeze_t:
+            alpha = alpha[0]
+            quantiles = quantiles[0]
+            conf = conf[0]
+        pred = alpha.squeeze(-1) if self.n_horizons == 1 else alpha
+        return {"pred": pred, "quantiles": quantiles, "confidence": conf}
+
+    def forward(self, x: torch.Tensor, *, market_ctx: torch.Tensor | None = None) -> torch.Tensor:
+        return self.forward_full(x, market_ctx=market_ctx)["pred"]
+
+    def forward_session(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        state: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        x_curr, ctx_curr = extract_session_feature_tensors(
+            batch, device=self.input_proj.weight.device
+        )
+        seq_x, _, new_state = self._step_streaming_buffer(
+            x_curr,
+            ctx_curr,
+            asset_ids=batch.get("asset_ids"),
+            state=state,
+            max_window=self.max_seq_len,
+        )
+        out_seq = self.forward_full(seq_x)
+        return (
+            {
+                "pred": out_seq["pred"][-1],
+                "quantiles": out_seq["quantiles"][-1],
+                "confidence": out_seq["confidence"][-1],
+            },
+            new_state,
+        )
+
+
+# ---------------------------------------------------------------------------
 # 5. Tabular & Null Rivals (Zero, Ridge, LightGBM / XGBoost / HistGBR)
 # ---------------------------------------------------------------------------
 
@@ -1405,6 +2069,46 @@ def build_external_baseline(
             d_model=min(d_model, 64),
             max_seq_len=max_seq_len,
         )
+    if key in ("itransformer", "itransformer_sota"):
+        return iTransformerSOTA(
+            input_dim=input_dim,
+            d_model=min(d_model, 64),
+            n_heads=4 if min(d_model, 64) % 4 == 0 else 2,
+            n_layers=2,
+            lookback_taps=min(4, max(1, max_seq_len)),
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+        )
+    if key in ("patchtst", "patchtst_sota"):
+        return PatchTSTSOTA(
+            input_dim=input_dim,
+            d_model=d_model,
+            n_heads=4 if d_model % 4 == 0 else 2,
+            n_layers=2,
+            patch_len=min(4, max(2, max_seq_len)),
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+        )
+    if key in ("timemixer", "timemixer_sota"):
+        return TimeMixerSOTA(
+            input_dim=input_dim,
+            d_model=d_model,
+            n_layers=2,
+            scales=(1, 3, 5),
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+        )
+    if key in ("mambastock", "mamba_stock", "s_mamba", "smamba"):
+        return MambaStockSOTA(
+            input_dim=input_dim,
+            d_model=d_model,
+            n_layers=2,
+            d_state=16,
+            expand=2,
+            d_conv=4,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+        )
     raise ValueError(f"Unknown PyTorch baseline model_name={model_name!r}")
 
 
@@ -1568,14 +2272,18 @@ __all__ = [
     "CompactTransformerBaseline",
     "DLinearCrossSectionBaseline",
     "InterStockCrossAttention",
+    "MambaStockSOTA",
     "MarketStatusGate",
     "MasterCrossStockSOTA",
+    "PatchTSTSOTA",
     "QUANTILE_LEVELS_9",
     "RecurrentSeqBaseline",
     "RidgeCrossSectionBaseline",
+    "TimeMixerSOTA",
     "ZeroBaseline",
     "build_external_baseline",
     "extract_session_feature_tensors",
     "huber_rank_loss",
+    "iTransformerSOTA",
     "train_pytorch_baseline_on_splits",
 ]

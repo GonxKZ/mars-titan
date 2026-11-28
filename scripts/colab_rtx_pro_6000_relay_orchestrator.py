@@ -97,8 +97,8 @@ ZERO_COPY_DOUBLE_BUF_MIB_BY_VERSION: dict[str, dict[str, float]] = {
     "v10": {"US": 9.80, "CN": 1.94},
     "v10_continuo": {"US": 9.80, "CN": 1.94},
 }
-SESSIONS_MODERN_PRE2024: dict[str, int] = {"US": 6037, "CN": 4372}
-SESSIONS_CENTURY_PRE2000: dict[str, int] = {"US": 19611, "CN": 3234}
+SESSIONS_MODERN_PRE2024: dict[str, int] = {"US": 6037, "CN": 4372, "CRYPTO": 2190}
+SESSIONS_CENTURY_PRE2000: dict[str, int] = {"US": 19611, "CN": 3234, "CRYPTO": 0}
 DEFAULT_MAX_PRE2000_ASSETS = 4213
 DEFAULT_MAX_PRE2000_SESSIONS = 1200
 VALID_MASTER_DATASET_VERSIONS: tuple[str, ...] = ("v8", "v9", "v10", "v10_continuo")
@@ -157,6 +157,10 @@ WAVE7_LOCKED_LAUNCHER_FLAGS: frozenset[str] = frozenset(
         "--no-enable-apex-synthesis",
         "--enable-completedp",
         "--no-enable-completedp",
+        "--enable-10tf-fusion",
+        "--no-enable-10tf-fusion",
+        "--enable-obsessive-quant-toolkit",
+        "--no-enable-obsessive-quant-toolkit",
         "--enable-wave6b-rl",
         "--no-enable-wave6b-rl",
         "--enable-wave6c-post",
@@ -213,6 +217,8 @@ def check_launcher_cli_parity(
         "--enable-riemannian-gauge",
         "--enable-apex-synthesis",
         "--enable-completedp",
+        "--enable-10tf-fusion",
+        "--enable-obsessive-quant-toolkit",
         "--master-v8-dir",
         "--enable-jepa-pretrain",
         "--enable-negative-aware",
@@ -431,8 +437,8 @@ def resolve_effective_market(node: str, market: str) -> str:
     if node not in VALID_NODES:
         raise ValueError(f"Invalid --node {node!r}; expected one of {VALID_NODES}")
     mkt_u = str(market).strip().upper()
-    if mkt_u not in ("US", "CN", "ALL"):
-        raise ValueError(f"Invalid --market {market!r}; expected US, CN, or ALL")
+    if mkt_u not in ("US", "CN", "CRYPTO", "ALL"):
+        raise ValueError(f"Invalid --market {market!r}; expected US, CN, CRYPTO, or ALL")
     bound = NODE_MARKET_CONTRACT[node]
     if bound is None:
         return mkt_u
@@ -846,8 +852,11 @@ def compute_sm120_vram_packing_plan(
 
     mkt_u = market.strip().upper()
     is_cn = mkt_u == "CN"
-    mkt_key = "CN" if is_cn else "US"
-    n_assets = int(n_assets_override) if n_assets_override is not None else (810 if is_cn else 4213)
+    is_crypto = mkt_u == "CRYPTO"
+    is_small_mkt = is_cn or is_crypto
+    mkt_key = "CN" if is_small_mkt else "US"
+    default_assets = 250 if is_crypto else (810 if is_cn else 4213)
+    n_assets = int(n_assets_override) if n_assets_override is not None else default_assets
     d_val = max(128, int(hidden_dim))
     n_layers = max(1, int(backbone_layers))
     phys_dim = (
@@ -877,9 +886,11 @@ def compute_sm120_vram_packing_plan(
 
     # (b) Per-process full pre-2024 enriched dataset GPU-resident preload footprint (v9 vs v8)
     # Each of the W forked MPS worker OS processes allocates its own preload copy => W * preload!
-    base_preload_gb = FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver][mkt_key]
+    base_preload_gb = 2.2 if is_crypto else FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver][mkt_key]
     full_preload_gb = (
-        base_preload_gb if is_cn else (base_preload_gb * max(1.0, float(n_assets) / 4213.0))
+        base_preload_gb
+        if is_small_mkt
+        else (base_preload_gb * max(1.0, float(n_assets) / 4213.0))
     )
     raw_preload_per_worker_gb = (
         full_preload_gb if gpu_preload_sessions else ZERO_COPY_STREAMING_VRAM_GB
@@ -1050,6 +1061,8 @@ def estimate_node_campaign_budget(
     enable_riemannian_gauge: bool = True,
     enable_apex_synthesis: bool = True,
     enable_completedp: bool = True,
+    enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     innovations_off: bool = False,
     relay_hours: float = 22.5,
     ccu_budget: float = 2000.0,
@@ -1080,7 +1093,7 @@ def estimate_node_campaign_budget(
         SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else SM121_MAX_PACKED_VRAM_GB
     )
     base_ms_sess = 42.0 if hw_target == "sm_120" else 135.0
-    assets_per_mkt = {"US": 4213, "CN": 810}
+    assets_per_mkt = {"US": 4213, "CN": 810, "CRYPTO": 250}
 
     # Resolve era schedule (supports single era, moderno_2000_2023, continuo_1926_2023, or both!)
     if era_mode == "both":
@@ -1145,12 +1158,15 @@ def estimate_node_campaign_budget(
     n_gauge = (
         5 if (is_all_fams and suite == "full_tfm_ablation" and eff_gauge) else 0
     )
-    # 6 Wave-11 SSPG-RS Apex Synthesis Variants: F1..F5_apex_synthesis + 3MEM_M8_apex_synthesis
+    # 6 Wave-11 SSPG-RS Apex Synthesis Variants + 1 OMNI 5-Family Flagship (#37)
     eff_apex_synthesis = bool(enable_apex_synthesis and not innovations_off)
     eff_completedp = bool(enable_completedp and not innovations_off)
+    eff_10tf_fusion = bool(enable_10tf_fusion and not innovations_off)
+    eff_obs_quant = bool(enable_obsessive_quant_toolkit and not innovations_off)
     n_apex_synthesis = (
         6 if (is_all_fams and suite == "full_tfm_ablation" and eff_apex_synthesis) else 0
     )
+    n_omni = 1 if (is_all_fams and suite == "full_tfm_ablation" and not innovations_off) else 0
     n_champs_on = (
         base_fam_count
         + n_3mem
@@ -1159,6 +1175,7 @@ def estimate_node_campaign_budget(
         + n_conscious
         + n_gauge
         + n_apex_synthesis
+        + n_omni
     )
     n_champs_off = base_fam_count + n_3mem
 
@@ -1233,7 +1250,13 @@ def estimate_node_campaign_budget(
             "est_wall_hours": round(mkt_h, 2),
             "est_ccu": round(mkt_h * ccu_rate, 1),
             "settlement_rules": (
-                "T+1 + 10bps_stamp_duty + CSI300" if mkt == "CN" else "T+0_US + 0bps_stamp + SP500"
+                "T+1 + 10bps_stamp_duty + CSI300"
+                if mkt == "CN"
+                else (
+                    "24/7_T+0_CRYPTO + 0bps_stamp + BTC_ETH_BASKET"
+                    if mkt == "CRYPTO"
+                    else "T+0_US + 0bps_stamp + SP500"
+                )
             ),
         }
         total_wall_h += mkt_h
@@ -1268,6 +1291,8 @@ def estimate_node_campaign_budget(
         "enable_riemannian_gauge": eff_gauge,
         "enable_apex_synthesis": eff_apex_synthesis,
         "enable_completedp": eff_completedp,
+        "enable_10tf_fusion": eff_10tf_fusion,
+        "enable_obsessive_quant_toolkit": eff_obs_quant,
         "stop_mode": stop_mode,
         "max_epochs_safety": int(max_epochs_safety),
         "expected_adaptive_epochs": int(est_adaptive_epochs),
@@ -1279,6 +1304,7 @@ def estimate_node_campaign_budget(
         "models_conscious_variants": int(n_conscious),
         "models_gauge_variants": int(n_gauge),
         "models_apex_synthesis_variants": int(n_apex_synthesis),
+        "models_omni_variants": int(n_omni),
         "models_baselines_off": int(n_champs_off),
         "seeds_count": int(n_seeds),
         "est_wall_hours": round(total_wall_h, 2),
@@ -1424,6 +1450,10 @@ def validate_notebook_file(
         "--enable-apex-synthesis",
         "--enable-completedp",
         "ENABLE_COMPLETEDP",
+        "ENABLE_10TF_FUSION",
+        "ENABLE_OBSESSIVE_QUANT_TOOLKIT",
+        "--enable-10tf-fusion",
+        "--enable-obsessive-quant-toolkit",
         "--enable-wave6b-rl",
         "--enable-wave6c-post",
         "--enable-autosize",
@@ -1466,6 +1496,7 @@ def validate_notebook_file(
                 "F5_apex_gauge",
                 "F5_apex_synthesis",
                 "3MEM_M8_apex_synthesis",
+                "MARS_TITAN_OMNI_5FAM_APEX",
             ]
         )
     missing = [tok for tok in required_tokens if tok not in full_src]
@@ -2098,6 +2129,8 @@ class RelayConfig:
     enable_riemannian_gauge: bool = True
     enable_apex_synthesis: bool = True
     enable_completedp: bool = True
+    enable_10tf_fusion: bool = False
+    enable_obsessive_quant_toolkit: bool = False
     enable_wave6b_rl: bool = True
     enable_wave6c_post: bool = True
     enable_autosize: bool = False
@@ -2295,6 +2328,8 @@ def build_launcher_command(
             "--no-enable-riemannian-gauge",
             "--no-enable-apex-synthesis",
             "--no-enable-completedp",
+            "--no-enable-10tf-fusion",
+            "--no-enable-obsessive-quant-toolkit",
             "--no-enable-wave6b-rl",
             "--no-enable-wave6c-post",
         ):
@@ -2350,6 +2385,18 @@ def build_launcher_command(
         cdp_flag = "--enable-completedp" if cfg.enable_completedp else "--no-enable-completedp"
         if _supports(cdp_flag):
             cmd.append(cdp_flag)
+        tf10_flag = (
+            "--enable-10tf-fusion" if cfg.enable_10tf_fusion else "--no-enable-10tf-fusion"
+        )
+        if _supports(tf10_flag):
+            cmd.append(tf10_flag)
+        obs_flag = (
+            "--enable-obsessive-quant-toolkit"
+            if cfg.enable_obsessive_quant_toolkit
+            else "--no-enable-obsessive-quant-toolkit"
+        )
+        if _supports(obs_flag):
+            cmd.append(obs_flag)
         w6b_flag = "--enable-wave6b-rl" if cfg.enable_wave6b_rl else "--no-enable-wave6b-rl"
         if _supports(w6b_flag):
             cmd.append(w6b_flag)
@@ -2436,6 +2483,7 @@ _ALL_TFM_CHAMPION_IDS: tuple[str, ...] = (
     "3MEM_M7_crown",
     "3MEM_M8_super_crown",
     "3MEM_M8_apex_synthesis",
+    "MARS_TITAN_OMNI_5FAM_APEX",
 )
 
 
@@ -2596,6 +2644,10 @@ def write_suite_ablation_manifest(
             "3MEM_M7_crown": {"mm_arm": "MM2_crossmodal_interact", "wave6a": []},
             "3MEM_M8_super_crown": {"mm_arm": "MM3_full_cm_align_drop", "wave6a": []},
             "3MEM_M8_apex_synthesis": {"mm_arm": "MM3_full_cm_align_drop", "wave6a": []},
+            "MARS_TITAN_OMNI_5FAM_APEX": {
+                "mm_arm": "MM3_full_cm_align_drop",
+                "wave6a": ["W6_tail_mono_loss"],
+            },
         }
         cn_fams = {
             cid: {
@@ -3471,6 +3523,8 @@ def run_relay_session(
         enable_riemannian_gauge=cfg.enable_riemannian_gauge,
         enable_apex_synthesis=cfg.enable_apex_synthesis,
         enable_completedp=cfg.enable_completedp,
+        enable_10tf_fusion=cfg.enable_10tf_fusion,
+        enable_obsessive_quant_toolkit=cfg.enable_obsessive_quant_toolkit,
         innovations_off=cfg.innovations_off,
         relay_hours=cfg.relay_hours,
         ccu_budget=float(cfg.ccu_budget),
@@ -3929,6 +3983,10 @@ def run_relay_session(
                 cfg.enable_apex_synthesis and not cfg.innovations_off
             ),
             "enable_completedp": bool(cfg.enable_completedp and not cfg.innovations_off),
+            "enable_10tf_fusion": bool(cfg.enable_10tf_fusion and not cfg.innovations_off),
+            "enable_obsessive_quant_toolkit": bool(
+                cfg.enable_obsessive_quant_toolkit and not cfg.innovations_off
+            ),
             "enable_wave6b_rl": bool(cfg.enable_wave6b_rl and not cfg.innovations_off),
             "enable_wave6c_post": bool(cfg.enable_wave6c_post and not cfg.innovations_off),
             "enable_autosize": bool(cfg.enable_autosize),
@@ -4669,7 +4727,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--suite", choices=VALID_SUITES, default="champions")
     p.add_argument("--hardware", choices=("rtx_pro_6000", "dgx_gb10"), default="rtx_pro_6000")
     p.add_argument("--hardware-config", type=Path, default=None)
-    p.add_argument("--market", choices=("US", "CN", "ALL"), default="ALL")
+    p.add_argument("--market", choices=("US", "CN", "CRYPTO", "ALL"), default="ALL")
     p.add_argument("--families", default="all")
     p.add_argument(
         "--stage",
@@ -4764,6 +4822,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable Wave-11 Complete(d)P width/depth/duration scaling (auto-OFF in baselines)",
+    )
+    p.add_argument(
+        "--enable-10tf-fusion",
+        dest="enable_10tf_fusion",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in Wave-11 10-Timeframe Causal Multi-Resolution Fusion (default: OFF)",
+    )
+    p.add_argument(
+        "--enable-obsessive-quant-toolkit",
+        dest="enable_obsessive_quant_toolkit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in Wave-11 40-channel Obsessive Quant Financial Toolkit (default: OFF)",
     )
     p.add_argument(
         "--enable-wave6b-rl",
@@ -4963,6 +5035,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
             enable_apex_synthesis=bool(args.enable_apex_synthesis),
             enable_completedp=bool(args.enable_completedp),
+            enable_10tf_fusion=bool(args.enable_10tf_fusion),
+            enable_obsessive_quant_toolkit=bool(args.enable_obsessive_quant_toolkit),
             innovations_off=bool(args.innovations_off),
             relay_hours=float(args.relay_hours),
             ccu_budget=float(args.ccu_budget),
@@ -5062,6 +5136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_riemannian_gauge=bool(args.enable_riemannian_gauge),
         enable_apex_synthesis=bool(args.enable_apex_synthesis),
         enable_completedp=bool(args.enable_completedp),
+        enable_10tf_fusion=bool(args.enable_10tf_fusion),
+        enable_obsessive_quant_toolkit=bool(args.enable_obsessive_quant_toolkit),
         enable_wave6b_rl=bool(args.enable_wave6b_rl),
         enable_wave6c_post=bool(args.enable_wave6c_post),
         enable_autosize=bool(args.enable_autosize),

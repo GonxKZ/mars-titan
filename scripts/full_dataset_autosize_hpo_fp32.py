@@ -83,7 +83,7 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
 )
 
 PRE_2024_EPOCH_DAY_LIMIT: int = 19723
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 HARD_GROSS_FLOOR_MIN: float = 0.65
 SM120_TOTAL_VRAM_GB: float = 96.0
 SM120_SAFE_VRAM_CEILING_GB: float = 84.0
@@ -126,10 +126,11 @@ COMPLETEP_BASE_DEPTH: int = 2
 FULL_HISTORY_MIN_TRAIN_SESSIONS: dict[str, int] = {
     "US": 4000,  # 2000-2022 (~5,785 sessions)
     "CN": 2800,  # 2006-2022 (~4,130 sessions)
+    "CRYPTO": 730,  # 2018-2022 24/7 crypto (~1,825 sessions)
 }
 FULL_HISTORY_BENCHMARK_SESSIONS: dict[str, dict[str, int]] = {
-    "modern": {"US": 6037, "CN": 4372},  # 24y US (2000-2023) / 18y CN (2006-2023)
-    "century_pre": {"US": 19611, "CN": 3234},  # 74y US (1926-1999) / 16y CN (1990-2005)
+    "modern": {"US": 6037, "CN": 4372, "CRYPTO": 2190},  # 24y US / 18y CN / 6y CRYPTO
+    "century_pre": {"US": 19611, "CN": 3234, "CRYPTO": 0},  # 74y US / 16y CN / 0 CRYPTO
 }
 # Wave-9G + Wave-11 exact measured eager full-history preload sizes per worker OS process (GB):
 FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
@@ -196,6 +197,7 @@ APEX_SYNTHESIS_VARIATIONS: tuple[str, ...] = (
     "F5_apex_synthesis",
     "3MEM_M8_apex_synthesis",
 )
+OMNI_5FAM_VARIATIONS: tuple[str, ...] = ("MARS_TITAN_OMNI_5FAM_APEX",)
 ALL_AUTOSIZE_CHAMPION_IDS: tuple[str, ...] = (
     *BASE_5_FAMILIES,
     *THREE_MEM_FAMILIES,
@@ -204,11 +206,13 @@ ALL_AUTOSIZE_CHAMPION_IDS: tuple[str, ...] = (
     *CONSCIOUS_VARIATIONS,
     *GAUGE_VARIATIONS,
     *APEX_SYNTHESIS_VARIATIONS,
+    *OMNI_5FAM_VARIATIONS,
 )
 CHAMPION_ALIASES: dict[str, str] = {
     "F5_apex_agentic": "F5_super_champ",
     "F5_conscious": "F5_apex_conscious",
     "F5_gauge": "F5_apex_gauge",
+    "OMNI_5FAM_APEX": "MARS_TITAN_OMNI_5FAM_APEX",
     "3MEM_M5": "3MEM_M5_baseline",
     "3MEM_M7": "3MEM_M7_crown",
     "3MEM_M8": "3MEM_M8_super_crown",
@@ -228,6 +232,7 @@ def resolve_champion_list(token: str) -> tuple[str, ...]:
         return tuple(tc.CHAMPION_ORDER)
     if tok_u in (
         "ALL_EXTENDED",
+        "ALL_37",
         "ALL_36",
         "ALL_29",
         "ALL_19",
@@ -237,8 +242,11 @@ def resolve_champion_list(token: str) -> tuple[str, ...]:
         "ALL_WITH_CONSCIOUS",
         "ALL_WITH_GAUGE",
         "ALL_WITH_APEX_SYNTHESIS",
+        "ALL_WITH_OMNI",
     ):
         return ALL_AUTOSIZE_CHAMPION_IDS
+    if tok_u in ("OMNI", "ALL_OMNI", "OMNI_5FAM"):
+        return OMNI_5FAM_VARIATIONS
     if tok_u in ("APEX_SYNTHESIS", "ALL_APEX_SYNTHESIS"):
         return APEX_SYNTHESIS_VARIATIONS
     if tok_u in ("INTERLOOP", "ALL_INTERLOOP"):
@@ -406,6 +414,9 @@ DEFAULT_FAMILY_LADDERS: dict[str, dict[str, Any]] = {
     ),
     "3MEM_M8_apex_synthesis": _make_ladder(
         layers=(2, 4), num_experts=(8,), interloop_k=(1,), asam_rho=(0.0, 0.02, 0.05)
+    ),
+    "MARS_TITAN_OMNI_5FAM_APEX": _make_ladder(
+        layers=(3, 4), num_experts=(8, 12), interloop_k=(2,), asam_rho=(0.0, 0.02, 0.05)
     ),
 }
 
@@ -641,6 +652,8 @@ def resolve_preload_gb(
             f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
         )
     mkt = str(market).strip().upper()
+    if mkt == "CRYPTO":
+        return 2.2
     base = FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver].get(
         mkt, FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver]["US"]
     )
@@ -959,11 +972,15 @@ def compute_effective_sample_size(
             f"NEVER extrapolate model width D* from a short 2-4 year window!"
         )
 
-    eff_assets = int(n_assets) if n_assets is not None else (4213 if mkt == "US" else 810)
+    eff_assets = (
+        int(n_assets)
+        if n_assets is not None
+        else (4213 if mkt == "US" else (250 if mkt == "CRYPTO" else 810))
+    )
     eff_phys = resolve_phys_dim(market=mkt, dataset_version=ver, phys_dim=phys_dim)
 
     # Cross-sectional Kish effective breadth under realistic residual factor correlation
-    rho_cs = 0.015 if mkt == "US" else 0.035
+    rho_cs = 0.015 if mkt == "US" else (0.045 if mkt == "CRYPTO" else 0.035)
     n_cs_eff = float(eff_assets) / (1.0 + max(0.0, float(eff_assets - 1)) * rho_cs)
     # Non-linear cross-sectional interaction degrees of freedom scale smoothly with sqrt(N)
     n_cs_effective_dof = n_cs_eff * math.sqrt(max(1.0, float(eff_assets) / max(1.0, n_cs_eff)))
@@ -1445,6 +1462,8 @@ def _eval_candidate_val_only(
     enable_apex_synthesis: bool = True,
     enable_completedp: bool = True,
     completedp_depth_alpha: float = 1.0,
+    enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
     node_id: str = "",
     innovations_off: bool = False,
@@ -1481,6 +1500,8 @@ def _eval_candidate_val_only(
     eff_gau = False if innovations_off else bool(enable_riemannian_gauge and is_gauge_variant)
     eff_apex = False if innovations_off else bool(enable_apex_synthesis and is_apex_synth_variant)
     eff_cdp = False if innovations_off else bool(enable_completedp)
+    eff_10tf = False if innovations_off else bool(enable_10tf_fusion)
+    eff_obs = False if innovations_off else bool(enable_obsessive_quant_toolkit)
     eff_ndw = 0.0 if (innovations_off or not eff_w7) else float(noise_deadzone_w)
     eff_asam = 0.0 if innovations_off else float(asam_rho)
 
@@ -1553,6 +1574,8 @@ def _eval_candidate_val_only(
             "enable_apex_synthesis": bool(eff_apex),
             "enable_completedp": bool(eff_cdp),
             "completedp_depth_alpha": float(completedp_depth_alpha),
+            "enable_10tf_fusion": bool(eff_10tf),
+            "enable_obsessive_quant_toolkit": bool(eff_obs),
         }
         sig = inspect.signature(tc.run_super_champion_trial)
         accepts_var_kw = any(
@@ -1663,6 +1686,8 @@ def _eval_candidate_val_only(
         enable_apex_synthesis=bool(eff_apex),
         enable_completedp=bool(eff_cdp),
         completedp_depth_alpha=float(completedp_depth_alpha),
+        enable_10tf_fusion=bool(eff_10tf),
+        enable_obsessive_quant_toolkit=bool(eff_obs),
         gradient_checkpointing=bool(vram_guard["gradient_checkpointing"]),
         gpu_preload_sessions=bool(vram_guard["gpu_preload_sessions"]),
         session_streaming_backend=str(vram_guard["session_streaming_backend"]),
@@ -1715,6 +1740,8 @@ def audit_partial_vs_full_history_size_shift(
     enable_apex_synthesis: bool = True,
     enable_completedp: bool = True,
     completedp_depth_alpha: float = 1.0,
+    enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
     node_id: str = "",
     innovations_off: bool = False,
@@ -1769,6 +1796,8 @@ def audit_partial_vs_full_history_size_shift(
             enable_apex_synthesis=enable_apex_synthesis,
             enable_completedp=enable_completedp,
             completedp_depth_alpha=completedp_depth_alpha,
+            enable_10tf_fusion=enable_10tf_fusion,
+            enable_obsessive_quant_toolkit=enable_obsessive_quant_toolkit,
             gross_floor=gross_floor,
             node_id=node_id,
             innovations_off=innovations_off,
@@ -1848,6 +1877,8 @@ def run_autosize_and_micro_hpo_for_champion(
     enable_apex_synthesis: bool = True,
     enable_completedp: bool = True,
     completedp_depth_alpha: float = 1.0,
+    enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
     node_id: str = "",
     innovations_off: bool = False,
@@ -1908,6 +1939,10 @@ def run_autosize_and_micro_hpo_for_champion(
         enable_apex_synthesis=bool(enable_apex_synthesis and is_apex_var and not innovations_off),
         enable_completedp=bool(enable_completedp and not innovations_off),
         completedp_depth_alpha=float(completedp_depth_alpha),
+        enable_10tf_fusion=bool(enable_10tf_fusion and not innovations_off),
+        enable_obsessive_quant_toolkit=bool(
+            enable_obsessive_quant_toolkit and not innovations_off
+        ),
         gross_floor=float(gross_floor),
         node_id=str(node_id),
         innovations_off=bool(innovations_off),
@@ -2041,6 +2076,8 @@ def run_autosize_and_micro_hpo_for_champion(
             enable_apex_synthesis=enable_apex_synthesis,
             enable_completedp=enable_completedp,
             completedp_depth_alpha=completedp_depth_alpha,
+            enable_10tf_fusion=enable_10tf_fusion,
+            enable_obsessive_quant_toolkit=enable_obsessive_quant_toolkit,
             gross_floor=gross_floor,
             node_id=node_id,
             innovations_off=innovations_off,
@@ -2412,6 +2449,8 @@ def build_locked_manifest(
     enable_apex_synthesis: bool = True,
     enable_completedp: bool = True,
     completedp_depth_alpha: float = 1.0,
+    enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
     max_epochs_safety: int = 500,
     node_id: str = "",
@@ -2555,6 +2594,10 @@ def build_locked_manifest(
         wave11_apex_synthesis_enabled=bool(enable_apex_synthesis and not innovations_off),
         wave11_completedp_enabled=bool(enable_completedp and not innovations_off),
         completedp_depth_alpha=float(completedp_depth_alpha),
+        wave11_10tf_fusion_enabled=bool(enable_10tf_fusion and not innovations_off),
+        wave11_obsessive_quant_toolkit_enabled=bool(
+            enable_obsessive_quant_toolkit and not innovations_off
+        ),
         gross_floor=float(gross_floor),
         max_epochs_safety=int(max_epochs_safety),
         anti_cheat_gates_count=ANTI_CHEAT_GATES_COUNT,
@@ -2785,6 +2828,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=1.0,
         help="Complete(d)P depth scaling exponent alpha in [0.5, 1.0] (default: 1.0)",
+    )
+    p.add_argument(
+        "--enable-10tf-fusion",
+        dest="enable_10tf_fusion",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in Wave-11 10-Timeframe Causal Multi-Resolution Fusion (default: OFF)",
+    )
+    p.add_argument(
+        "--enable-obsessive-quant-toolkit",
+        dest="enable_obsessive_quant_toolkit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in Wave-11 40-channel Obsessive Quant Financial Toolkit (default: OFF)",
     )
     p.add_argument("--d3-manifest", type=Path, default=None)
     p.add_argument(
@@ -3950,6 +4007,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_apex = False if eff_innov_off else bool(args.enable_apex_synthesis)
     eff_cdp = False if eff_innov_off else bool(args.enable_completedp)
     eff_cdp_alpha = float(args.completedp_depth_alpha)
+    eff_10tf = False if eff_innov_off else bool(args.enable_10tf_fusion)
+    eff_obs = False if eff_innov_off else bool(args.enable_obsessive_quant_toolkit)
     eff_label_h = int(args.label_horizon)
     eff_purge_d = int(eff_label_h if args.purge_days is None else args.purge_days)
     eff_embargo_d = int(args.embargo_days)
@@ -4133,6 +4192,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_apex_synthesis=eff_apex,
             enable_completedp=eff_cdp,
             completedp_depth_alpha=eff_cdp_alpha,
+            enable_10tf_fusion=eff_10tf,
+            enable_obsessive_quant_toolkit=eff_obs,
             gross_floor=float(args.gross_floor),
             node_id=str(args.node_id),
             innovations_off=eff_innov_off,
@@ -4172,6 +4233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_apex_synthesis=eff_apex,
         enable_completedp=eff_cdp,
         completedp_depth_alpha=eff_cdp_alpha,
+        enable_10tf_fusion=eff_10tf,
+        enable_obsessive_quant_toolkit=eff_obs,
         gross_floor=float(args.gross_floor),
         max_epochs_safety=int(args.max_epochs_safety),
         node_id=str(args.node_id),

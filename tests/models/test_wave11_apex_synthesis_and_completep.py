@@ -1029,11 +1029,11 @@ def test_train_and_certify_registry_and_factory_wave11_apex_and_holonic_apex() -
         sys.path.insert(0, scripts_dir)
     import train_and_certify_5families_fp32 as s6
 
-    # 1) Registry contains all 6 *_apex_synthesis + F2_holonic_apex while keeping all 29 legacy IDs
+    # 1) Registry contains all 6 *_apex_synthesis + F2_holonic_apex + OMNI_5FAM_APEX (#37)
     assert tuple(s6.APEX_SYNTHESIS_VARIATION_ORDER) == APEX_SYNTHESIS_VARIANTS
-    for cid in (*APEX_SYNTHESIS_VARIANTS, "F2_holonic_apex"):
+    for cid in (*APEX_SYNTHESIS_VARIANTS, "F2_holonic_apex", "MARS_TITAN_OMNI_5FAM_APEX"):
         assert cid in s6.EXTENDED_CHAMPION_ORDER, f"Missing {cid} from EXTENDED_CHAMPION_ORDER"
-    assert len(s6.EXTENDED_CHAMPION_ORDER) == 36
+    assert len(s6.EXTENDED_CHAMPION_ORDER) == 37
 
     # 2) CLI flags `--enable-completedp` & `--enable-apex-synthesis` parse cleanly
     ns_default = s6.parse_args([])

@@ -90,12 +90,13 @@ def _make_light_splits(
 
 def test_complete_29_model_registry_aliases_and_shared_sha256(tmp_path: Path) -> None:
     mod = _load_autosize()
-    assert len(mod.ALL_AUTOSIZE_CHAMPION_IDS) == 36
+    assert len(mod.ALL_AUTOSIZE_CHAMPION_IDS) == 37
     assert len(mod.CONSCIOUS_VARIATIONS) == 5
     assert len(mod.GAUGE_VARIATIONS) == 5
     assert len(mod.APEX_SYNTHESIS_VARIATIONS) == 6
+    assert mod.OMNI_5FAM_VARIATIONS == ("MARS_TITAN_OMNI_5FAM_APEX",)
     assert set(mod.ALL_AUTOSIZE_CHAMPION_IDS) == set(mod.DEFAULT_FAMILY_LADDERS.keys())
-    # Exact parity with Stage-6 EXTENDED_CHAMPION_ORDER (36 total models!)
+    # Exact parity with Stage-6 EXTENDED_CHAMPION_ORDER (37 total models!)
     assert set(mod.ALL_AUTOSIZE_CHAMPION_IDS) == set(mod.tc.EXTENDED_CHAMPION_ORDER)
 
     # Every family ladder starts at 256..1536 including 640 (ZERO artificial cap at 1024!)
@@ -107,15 +108,18 @@ def test_complete_29_model_registry_aliases_and_shared_sha256(tmp_path: Path) ->
     assert mod.canonicalize_champion_id("F5_apex_agentic") == "F5_super_champ"
     assert mod.canonicalize_champion_id("F5_conscious") == "F5_apex_conscious"
     assert mod.canonicalize_champion_id("F5_gauge") == "F5_apex_gauge"
+    assert mod.canonicalize_champion_id("OMNI_5FAM_APEX") == "MARS_TITAN_OMNI_5FAM_APEX"
     assert mod.canonicalize_champion_id("3MEM_M5") == "3MEM_M5_baseline"
     assert mod.canonicalize_champion_id("3MEM_M7") == "3MEM_M7_crown"
     assert mod.canonicalize_champion_id("3MEM_M8") == "3MEM_M8_super_crown"
     assert mod.resolve_champion_list("ALL_EXTENDED") == mod.ALL_AUTOSIZE_CHAMPION_IDS
+    assert mod.resolve_champion_list("ALL_37") == mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert mod.resolve_champion_list("ALL_36") == mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert mod.resolve_champion_list("ALL_29") == mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert mod.resolve_champion_list("CONSCIOUS") == mod.CONSCIOUS_VARIATIONS
     assert mod.resolve_champion_list("GAUGE") == mod.GAUGE_VARIATIONS
     assert mod.resolve_champion_list("APEX_SYNTHESIS") == mod.APEX_SYNTHESIS_VARIATIONS
+    assert mod.resolve_champion_list("OMNI") == mod.OMNI_5FAM_VARIATIONS
 
     # Run all 29 models on the EXACT SAME immutable dataset_sha256 via deterministic val hook
     splits = _make_light_splits(market="US", n_train=24, n_val=6, n_cal=4, n_eval=6)
@@ -1580,20 +1584,49 @@ def test_wave11_unbiased_full_dataset_scaling_calibrator_v10_continuo_and_gates(
         assert crep["convergence_and_anticheat_contract"]["stop_mode"] == "adaptive_learning"
         assert crep["convergence_and_anticheat_contract"]["anti_cheat_gates_count"] == 20
 
-    # 7) CLI --enable-completedp & --enable-apex-synthesis parsing + 36/36 registry parity
+    # 7) CLI --enable-completedp / 10tf / obsessive / CRYPTO + 37/37 registry parity
     ns_cdp = mod.parse_args(
-        ["--enable-completedp", "--completedp-depth-alpha", "1.0", "--enable-apex-synthesis"]
+        [
+            "--market",
+            "CRYPTO",
+            "--enable-completedp",
+            "--completedp-depth-alpha",
+            "1.0",
+            "--enable-apex-synthesis",
+        ]
     )
+    assert ns_cdp.market == "CRYPTO"
     assert ns_cdp.enable_completedp is True
     assert ns_cdp.enable_apex_synthesis is True
+    assert ns_cdp.enable_10tf_fusion is False
+    assert ns_cdp.enable_obsessive_quant_toolkit is False
     assert ns_cdp.completedp_depth_alpha == pytest.approx(1.0)
-    ns_no_cdp = mod.parse_args(["--no-enable-completedp", "--no-enable-apex-synthesis"])
-    assert ns_no_cdp.enable_completedp is False
-    assert ns_no_cdp.enable_apex_synthesis is False
-    assert len(mod.resolve_champion_list("ALL_36")) == 36
+    ns_opt = mod.parse_args(
+        [
+            "--no-enable-completedp",
+            "--no-enable-apex-synthesis",
+            "--enable-10tf-fusion",
+            "--enable-obsessive-quant-toolkit",
+        ]
+    )
+    assert ns_opt.enable_completedp is False
+    assert ns_opt.enable_apex_synthesis is False
+    assert ns_opt.enable_10tf_fusion is True
+    assert ns_opt.enable_obsessive_quant_toolkit is True
+    assert len(mod.resolve_champion_list("ALL_37")) == 37
+    assert len(mod.resolve_champion_list("ALL_36")) == 37
     assert "F2_holonic_apex" in mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert "F5_apex_synthesis" in mod.ALL_AUTOSIZE_CHAMPION_IDS
     assert "3MEM_M8_apex_synthesis" in mod.ALL_AUTOSIZE_CHAMPION_IDS
+    assert "MARS_TITAN_OMNI_5FAM_APEX" in mod.ALL_AUTOSIZE_CHAMPION_IDS
+    cal_crypto = mod.calibrate_unbiased_full_dataset_scaling(
+        market="CRYPTO",
+        dataset_version="v10",
+        champion_id="MARS_TITAN_OMNI_5FAM_APEX",
+    )
+    assert cal_crypto["market"] == "CRYPTO"
+    assert cal_crypto["champion_id"] == "MARS_TITAN_OMNI_5FAM_APEX"
+    assert cal_crypto["recommended_vram_guard"]["est_total_vram_gb"] <= 84.0
 
 
 

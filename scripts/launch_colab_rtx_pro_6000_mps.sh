@@ -64,6 +64,8 @@ ENABLE_CONSCIOUS=1
 ENABLE_GAUGE=1
 ENABLE_APEX_SYNTHESIS=1
 ENABLE_COMPLETEDP=1
+ENABLE_10TF_FUSION=0
+ENABLE_OBSESSIVE_QUANT_TOOLKIT=0
 ENABLE_WAVE6B_RL=1
 ENABLE_WAVE6C_POST=1
 ENABLE_AUTOSIZE=0
@@ -211,6 +213,10 @@ while [[ $# -gt 0 ]]; do
     --no-enable-apex-synthesis) ENABLE_APEX_SYNTHESIS=0; shift ;;
     --enable-completedp) ENABLE_COMPLETEDP=1; shift ;;
     --no-enable-completedp) ENABLE_COMPLETEDP=0; shift ;;
+    --enable-10tf-fusion) ENABLE_10TF_FUSION=1; shift ;;
+    --no-enable-10tf-fusion) ENABLE_10TF_FUSION=0; shift ;;
+    --enable-obsessive-quant-toolkit) ENABLE_OBSESSIVE_QUANT_TOOLKIT=1; shift ;;
+    --no-enable-obsessive-quant-toolkit) ENABLE_OBSESSIVE_QUANT_TOOLKIT=0; shift ;;
     --enable-wave6b-rl) ENABLE_WAVE6B_RL=1; shift ;;
     --no-enable-wave6b-rl) ENABLE_WAVE6B_RL=0; shift ;;
     --enable-wave6c-post) ENABLE_WAVE6C_POST=1; shift ;;
@@ -254,8 +260,8 @@ case "${HARDWARE}" in
 esac
 
 case "${MARKET}" in
-  US|CN|ALL) ;;
-  *) echo "[ERROR] Invalid --market '${MARKET}' (expected US|CN|ALL, FM-8 strict)" >&2; exit 2 ;;
+  US|CN|CRYPTO|ALL) ;;
+  *) echo "[ERROR] Invalid --market '${MARKET}' (expected US|CN|CRYPTO|ALL, FM-8 strict)" >&2; exit 2 ;;
 esac
 
 case "${PRECISION}" in
@@ -533,6 +539,7 @@ add_family_token() {
     F4_APEX_SYNTHESIS) CHAMP_LIST+=("F4_apex_synthesis") ;;
     F5_APEX_SYNTHESIS) CHAMP_LIST+=("F5_apex_synthesis") ;;
     3MEM_M8_APEX_SYNTHESIS) CHAMP_LIST+=("3MEM_M8_apex_synthesis") ;;
+    MARS_TITAN_OMNI_5FAM_APEX|OMNI_5FAM_APEX|OMNI) CHAMP_LIST+=("MARS_TITAN_OMNI_5FAM_APEX") ;;
     APEX_SYNTHESIS|ALL_APEX_SYNTHESIS) CHAMP_LIST+=("F1_apex_synthesis" "F2_apex_synthesis" "F3_apex_synthesis" "F4_apex_synthesis" "F5_apex_synthesis" "3MEM_M8_apex_synthesis") ;;
     HOLONIC|ALL_HOLONIC) CHAMP_LIST+=("F2_holonic_multiscale" "F2_holonic_apex" "F5_apex_holonic") ;;
     ARSENAL32|ALL_ARSENAL32) CHAMP_LIST+=("F4_arsenal32" "F5_apex_arsenal32") ;;
@@ -560,6 +567,7 @@ if [[ "${MARS_TITAN_SUITE:-}" == "full_tfm_ablation" && "${MARS_TITAN_INNOVATION
     if [[ "${ENABLE_APEX_SYNTHESIS}" -eq 1 ]]; then
       CHAMP_LIST+=("F1_apex_synthesis" "F2_apex_synthesis" "F3_apex_synthesis" "F4_apex_synthesis" "F5_apex_synthesis" "3MEM_M8_apex_synthesis")
     fi
+    CHAMP_LIST+=("MARS_TITAN_OMNI_5FAM_APEX")
   fi
 fi
 if [[ "${INCLUDE_3MEM}" -eq 1 ]]; then
@@ -667,6 +675,7 @@ defaults = {
     "3MEM_M7_crown": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM2_crossmodal_interact", mm_arm_cn="MM3_full_cm_align_drop"),
     "3MEM_M8_super_crown": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
     "3MEM_M8_apex_synthesis": dict(D=256, L=2, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
+    "MARS_TITAN_OMNI_5FAM_APEX": dict(D=256, L=3, K=16, E=8, H=4, lr=1.0e-3, wd=1.0e-2, epochs_us=6, epochs_cn=8, wave6a=[], mm_arm_us="MM3_full_cm_align_drop", mm_arm_cn="MM3_full_cm_align_drop"),
 }
 
 # Narrower default on sm_121 if no manifest overrides it
@@ -755,16 +764,16 @@ for mkt in markets:
 # Analytical full-history strict-FP32 VRAM & Colab CCU estimator
 # Full pre-2024 history: US ~6,037 sessions x 4,213 tickers (+19,611 pre-2000 in v10_continuo);
 # CN ~4,372 sessions x 810 tickers (+3,234 pre-2006 in v10_continuo)
-century_pre_per_mkt = {"US": 19611, "CN": 3234}
+century_pre_per_mkt = {"US": 19611, "CN": 3234, "CRYPTO": 0}
 sessions_per_mkt = {
     m: base_s + (
         (century_pre_per_mkt[m] if max_pre2000_sessions <= 0 else min(century_pre_per_mkt[m], max_pre2000_sessions))
         if master_dataset_version == "v10_continuo"
         else 0
     )
-    for m, base_s in (("US", 6037), ("CN", 4372))
+    for m, base_s in (("US", 6037), ("CN", 4372), ("CRYPTO", 2190))
 }
-n_assets_mkt = {"US": 4213, "CN": 810}
+n_assets_mkt = {"US": 4213, "CN": 810, "CRYPTO": 250}
 # Conservative FP32 ms/session baseline on sm_120 (RTX PRO 6000) vs sm_121 (GB10) at D=256
 base_ms_sess = {"sm_120": 42.0, "sm_121": 135.0}
 ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
@@ -773,10 +782,10 @@ usable_vram_gb = min(84.0, round(96.0 * target_vram_util, 2)) if hw_target == "s
 prec_mult = 1.0 if precision == "fp32_strict" else 0.72
 # Exact conservative per-version eager preload vs 0.02 GB ZeroCopy
 preload_by_ver = {
-    "v8": {"US": 16.0, "CN": 3.8},
-    "v9": {"US": 19.5, "CN": 4.5},
-    "v10": {"US": 23.0, "CN": 5.3},
-    "v10_continuo": {"US": 27.6, "CN": 6.8},
+    "v8": {"US": 16.0, "CN": 3.8, "CRYPTO": 2.2},
+    "v9": {"US": 19.5, "CN": 4.5, "CRYPTO": 2.2},
+    "v10": {"US": 23.0, "CN": 5.3, "CRYPTO": 2.2},
+    "v10_continuo": {"US": 27.6, "CN": 6.8, "CRYPTO": 2.2},
 }
 phys_by_ver = {
     "v8": {"US": 169, "CN": 169},
@@ -1305,6 +1314,9 @@ for MKT in "${MARKETS_LIST[@]}"; do
   if [[ "${MKT}" == "US" ]]; then
     REGIMES_FOR_MKT="US_2013,US_2015"
     PRIMARY_REGIME="US_2013"
+  elif [[ "${MKT}" == "CRYPTO" ]]; then
+    REGIMES_FOR_MKT="CRYPTO_2018"
+    PRIMARY_REGIME="CRYPTO_2018"
   else
     REGIMES_FOR_MKT="CN_2013"
     PRIMARY_REGIME="CN_2013"
@@ -1372,7 +1384,7 @@ for MKT in "${MARKETS_LIST[@]}"; do
       AUTOSIZE_ARGS+=(--require-full-history)
     fi
     if [[ "${MARS_TITAN_INNOVATIONS_MODE:-on}" == "off" ]]; then
-      AUTOSIZE_ARGS+=(--innovations-off --no-enable-negative-aware --no-enable-noise-purity --no-enable-wave7-noise-rejection --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge --no-enable-apex-synthesis --no-enable-completedp)
+      AUTOSIZE_ARGS+=(--innovations-off --no-enable-negative-aware --no-enable-noise-purity --no-enable-wave7-noise-rejection --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge --no-enable-apex-synthesis --no-enable-completedp --no-enable-10tf-fusion --no-enable-obsessive-quant-toolkit)
     else
       if [[ "${ENABLE_NEGATIVE_AWARE}" -eq 1 ]]; then
         AUTOSIZE_ARGS+=(--enable-negative-aware)
@@ -1413,6 +1425,16 @@ for MKT in "${MARKETS_LIST[@]}"; do
         AUTOSIZE_ARGS+=(--enable-completedp)
       else
         AUTOSIZE_ARGS+=(--no-enable-completedp)
+      fi
+      if [[ "${ENABLE_10TF_FUSION}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-10tf-fusion)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-10tf-fusion)
+      fi
+      if [[ "${ENABLE_OBSESSIVE_QUANT_TOOLKIT}" -eq 1 ]]; then
+        AUTOSIZE_ARGS+=(--enable-obsessive-quant-toolkit)
+      else
+        AUTOSIZE_ARGS+=(--no-enable-obsessive-quant-toolkit)
       fi
       if [[ -n "${EXTERNAL_MULTIMODAL_DIR}" ]]; then
         AUTOSIZE_ARGS+=(--external-multimodal-dir "${EXTERNAL_MULTIMODAL_DIR}")
@@ -1547,6 +1569,16 @@ for MKT in "${MARKETS_LIST[@]}"; do
       else
         CMD_ARGS+=(--no-enable-completedp)
       fi
+      if [[ "${ENABLE_10TF_FUSION}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--enable-10tf-fusion)
+      else
+        CMD_ARGS+=(--no-enable-10tf-fusion)
+      fi
+      if [[ "${ENABLE_OBSESSIVE_QUANT_TOOLKIT}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
+        CMD_ARGS+=(--enable-obsessive-quant-toolkit)
+      else
+        CMD_ARGS+=(--no-enable-obsessive-quant-toolkit)
+      fi
       if [[ -n "${EXTERNAL_MULTIMODAL_DIR}" && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
         CMD_ARGS+=(--external-multimodal-dir "${EXTERNAL_MULTIMODAL_DIR}")
       fi
@@ -1590,7 +1622,7 @@ for MKT in "${MARKETS_LIST[@]}"; do
         CMD_ARGS+=(--wave6a-map "${W6A_MAP_ARG}")
       fi
       if [[ "${MARS_TITAN_INNOVATIONS_MODE:-on}" == "off" ]]; then
-        CMD_ARGS+=(--innovations-off --no-enable-wave7-noise-rejection --no-enable-negative-aware --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge --no-enable-apex-synthesis --no-enable-completedp)
+        CMD_ARGS+=(--innovations-off --no-enable-wave7-noise-rejection --no-enable-negative-aware --no-enable-interloop --no-enable-consciousness --no-enable-riemannian-gauge --no-enable-apex-synthesis --no-enable-completedp --no-enable-10tf-fusion --no-enable-obsessive-quant-toolkit)
       fi
       if [[ "${ENABLE_WAVE6C_POST}" -eq 1 && "${MARS_TITAN_INNOVATIONS_MODE:-on}" != "off" ]]; then
         CMD_ARGS+=(--enable-wave6c-post)

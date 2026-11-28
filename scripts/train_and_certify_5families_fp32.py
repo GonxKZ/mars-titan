@@ -290,6 +290,8 @@ APEX_SYNTHESIS_VARIATION_ORDER: tuple[str, ...] = (
     "3MEM_M8_apex_synthesis",
 )
 
+OMNI_5FAM_VARIATION_ORDER: tuple[str, ...] = ("MARS_TITAN_OMNI_5FAM_APEX",)
+
 EXTENDED_CHAMPION_ORDER: tuple[str, ...] = (
     *CHAMPION_ORDER,
     *HOLONIC_VARIATION_ORDER,
@@ -299,6 +301,7 @@ EXTENDED_CHAMPION_ORDER: tuple[str, ...] = (
     *CONSCIOUS_VARIATION_ORDER,
     *GAUGE_VARIATION_ORDER,
     *APEX_SYNTHESIS_VARIATION_ORDER,
+    *OMNI_5FAM_VARIATION_ORDER,
 )
 
 HARD_GROSS_FLOOR_MIN: float = 0.65
@@ -404,7 +407,7 @@ DEFAULT_RL_PROJECTOR_CFG: SafeProjectorConfig = SafeProjectorConfig(
 @dataclass(frozen=True)
 class SuperChampionSpec:
     champion_id: str
-    kind: Literal["family", "3mem", "f5"]
+    kind: Literal["family", "3mem", "f5", "omni"]
     family: str
     variant: str
     mm_arm: str
@@ -782,6 +785,34 @@ def _resolve_champion_spec_on(champion_id: str, regime: str, market: str) -> Sup
             agc_mode="exclude_f4",
             bptt_steps=2,
             base_lr=1.0e-3,
+            weight_decay=1.0e-2,
+            w_crps=2.0,
+            w_churn=0.0,
+            w_latent_cov=0.0,
+            use_polar_head=False,
+            use_diff_xasset_attn=False,
+            max_loops=2,
+            use_grpo_loto_loss=False,
+            w_grpo_loto=0.0,
+        )
+
+    if champion_id == "MARS_TITAN_OMNI_5FAM_APEX":
+        return SuperChampionSpec(
+            champion_id=champion_id,
+            kind="omni",
+            family="omni_5fam_apex",
+            variant="MARS_TITAN_OMNI_5FAM_APEX",
+            mm_arm="MM3_full_cm_align_drop",
+            dca_mode=None,
+            dca_use_mhc=False,
+            carbon_adapter=None,
+            use_cautious_ortho=True,
+            use_fisher_soup=True,
+            use_periodic_asam=False,
+            asam_rho=0.0,
+            agc_mode="exclude_f4",
+            bptt_steps=2,
+            base_lr=8.0e-4,
             weight_decay=1.0e-2,
             w_crps=2.0,
             w_churn=0.0,
@@ -2153,6 +2184,25 @@ def build_super_champion_model(
         m_cur._fm8_market = mkt_norm
         m_cur._market_mechanics = dict(MARKET_MECHANICS[mkt_norm])
         return m_cur
+
+    if spec.kind == "omni":
+        from mars_titan.models.mmarrs.omni_5family_grand_synthesis_sota import (
+            build_omni_5family_apex,
+        )
+
+        omni_kw: dict[str, Any] = dict(dims_d)
+        omni_kw["gross_floor"] = max(float(gross_floor), HARD_GROSS_FLOOR_MIN)
+        if interloop_k is not None:
+            omni_kw["max_loops"] = max(1, min(3, int(interloop_k)))
+        if int(num_experts) >= 2:
+            omni_kw["n_specialists"] = int(num_experts)
+        model = build_omni_5family_apex(
+            market=mkt_norm,  # type: ignore[arg-type]
+            hidden_dim=d,
+            seed=seed,
+            **omni_kw,
+        )
+        return _maybe_wrap_frontier(model), handles
 
     if spec.kind == "f5":
         f5_var = str(f5_variant_override or spec.variant)
@@ -5526,6 +5576,7 @@ def _stage6_fam_to_rl_profile(fam_key: str) -> str:
         "3MEM_M7_crown": "3MEM_M5_M7_M8",
         "3MEM_M8_super_crown": "3MEM_M5_M7_M8",
         "3MEM_M8_apex_synthesis": "3MEM_M5_M7_M8",
+        "MARS_TITAN_OMNI_5FAM_APEX": "F5_apex_agentic",
     }
     return mapping.get(fam_key, "F1_titans")
 
