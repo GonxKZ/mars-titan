@@ -85,8 +85,36 @@ DEFAULT_CERT_DIR = LAB_DIR / "stage6_certification"
 
 PRE_2024_DAY_LIMIT: int = 19723  # 2024-01-01 strictly sealed
 DAY_US: int = 86_400 * 1_000_000
-VALID_REGIMES: tuple[str, ...] = ("US_2013", "CN_2013", "US_2015")
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_REGIMES: tuple[str, ...] = ("US_2013", "CN_2013", "US_2015", "CRYPTO_2017", "CRYPTO_2020")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
+
+# Strict FM-8 isolated per-market mechanics (parameters/scalers NEVER mixed across markets)
+MARKET_MECHANICS: dict[str, dict[str, Any]] = {
+    "US": dict(
+        periods_per_year=252.0,
+        t_plus_1_lock=False,
+        stamp_tax_bps=0.0,
+        taker_fee_bps=1.0,
+        impact_bps_scale=1.0,
+        base_model_market="US",
+    ),
+    "CN": dict(
+        periods_per_year=252.0,
+        t_plus_1_lock=True,
+        stamp_tax_bps=10.0,
+        taker_fee_bps=2.5,
+        impact_bps_scale=1.2,
+        base_model_market="CN",
+    ),
+    "CRYPTO": dict(
+        periods_per_year=365.0,
+        t_plus_1_lock=False,
+        stamp_tax_bps=0.0,
+        taker_fee_bps=4.0,
+        impact_bps_scale=1.5,
+        base_model_market="US",
+    ),
+}
 
 CANONICAL_NPZ_KEYS_20: tuple[str, ...] = (
     "cal_pred",
@@ -339,9 +367,25 @@ def parse_wave6a_map(raw: str | None) -> dict[str, list[str]]:
 
 
 REGIME_META: dict[str, dict[str, Any]] = {
-    "US_2013": dict(market="US", default_epochs=6, stamp_tax_bps=0.0),
-    "CN_2013": dict(market="CN", default_epochs=8, stamp_tax_bps=10.0),
-    "US_2015": dict(market="US", default_epochs=6, stamp_tax_bps=0.0),
+    "US_2013": dict(market="US", default_epochs=6, stamp_tax_bps=0.0, periods_per_year=252.0),
+    "CN_2013": dict(market="CN", default_epochs=8, stamp_tax_bps=10.0, periods_per_year=252.0),
+    "US_2015": dict(market="US", default_epochs=6, stamp_tax_bps=0.0, periods_per_year=252.0),
+    "CRYPTO_2017": dict(
+        market="CRYPTO",
+        default_epochs=6,
+        stamp_tax_bps=0.0,
+        taker_fee_bps=4.0,
+        periods_per_year=365.0,
+        t_plus_1_lock=False,
+    ),
+    "CRYPTO_2020": dict(
+        market="CRYPTO",
+        default_epochs=6,
+        stamp_tax_bps=0.0,
+        taker_fee_bps=4.0,
+        periods_per_year=365.0,
+        t_plus_1_lock=False,
+    ),
 }
 
 DEFAULT_RL_PROJECTOR_CFG: SafeProjectorConfig = SafeProjectorConfig(
@@ -1429,8 +1473,10 @@ def build_synthetic_regime_splits(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Deterministic strictly pre-2024 synthetic 5-modality splits for CPU smoke verification."""
-    market = "CN" if regime.startswith("CN") else "US"
-    rng = np.random.default_rng(seed if market == "US" else seed + 137)
+    reg_u = str(regime).strip().upper()
+    market = "CRYPTO" if reg_u.startswith("CRYPTO") else ("CN" if reg_u.startswith("CN") else "US")
+    seed_off = 0 if market == "US" else (137 if market == "CN" else 271)
+    rng = np.random.default_rng(seed + seed_off)
     total_s = int(n_train + n_val + n_cal + n_eval)
     dims = dict(
         prices_dim=24,
@@ -1759,6 +1805,247 @@ class _MultiScale10TFModelWrapper(nn.Module):
         return out
 
 
+class _ObsessiveQuantToolkitModelWrapper(nn.Module):
+    """Opt-in Wave-11 40-channel Obsessive Institutional Quant Toolkit Fusion wrapper.
+
+    Fuses strictly-causal 40-channel ``obsessive_quant_features`` (with explicit
+    ``obsessive_quant_mask``) via ``ObsessiveQuantFusionLayer`` into ``final_hidden`` and
+    ``alpha``/``pred_return`` across all 5 families + 3MEM with strict IEEE FP32, 0 syncs,
+    0 Dynamo breaks, and bit-exact ``0.00e+00`` identity when 40-channel keys are omitted.
+    """
+
+    def __init__(
+        self,
+        base_model: nn.Module,
+        *,
+        hidden_dim: int,
+        market: str = "US",
+    ) -> None:
+        super().__init__()
+        from mars_titan.data.obsessive_quant_financial_toolkit_v11 import (
+            OBSESSIVE_QUANT_NUM_FEATURES,
+            ObsessiveQuantFusionLayer,
+            ObsessiveQuantToolkitConfig,
+        )
+
+        mkt_u = str(market).strip().upper()
+        if mkt_u not in VALID_MARKETS:
+            raise ValueError(f"FM-8 violation: invalid market {market!r}")
+        d = int(hidden_dim)
+        self.base_model = base_model
+        self.hidden_dim = d
+        self.in_features = OBSESSIVE_QUANT_NUM_FEATURES
+        self.obs_quant_config = ObsessiveQuantToolkitConfig(
+            market=mkt_u,  # type: ignore[arg-type]
+            hidden_dim=d,
+        )
+        self.obs_quant_fusion = ObsessiveQuantFusionLayer(self.obs_quant_config)
+        self.obs_quant_alpha_delta = nn.Linear(d, 1, bias=False)
+        nn.init.normal_(
+            self.obs_quant_alpha_delta.weight, mean=0.0, std=0.02 / math.sqrt(max(d, 1))
+        )
+
+    @property
+    def base_config(self) -> Any:
+        return getattr(self.base_model, "base_config", getattr(self.base_model, "config", None))
+
+    def reset_memory(self) -> None:
+        if hasattr(self.base_model, "reset_memory"):
+            self.base_model.reset_memory()
+
+    def step_matured(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "step_matured"):
+            return self.base_model.step_matured(*args, **kwargs)
+        return None
+
+    def detach_state(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "detach_state"):
+            return self.base_model.detach_state(*args, **kwargs)
+        return None
+
+    def reset_grpo_loto_prior(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.base_model, "reset_grpo_loto_prior"):
+            return self.base_model.reset_grpo_loto_prior(*args, **kwargs)
+        return None
+
+    def _apply_obs_quant_fusion(
+        self,
+        h_base: torch.Tensor,
+        quant_features: torch.Tensor,
+        observed_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        dev = h_base.device
+        orig_dt = h_base.dtype
+        cd = torch.float64 if orig_dt == torch.float64 else torch.float32
+        autocast_dev = "cuda" if dev.type == "cuda" else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            h_in = h_base.to(device=dev, dtype=cd)
+            h_fused, q_diag = self.obs_quant_fusion(
+                quant_features.to(device=dev, dtype=cd),
+                observed_mask.to(device=dev, dtype=cd) if observed_mask is not None else None,
+                base_latent=h_in,
+            )
+            delta_h = h_fused - h_in
+            delta_alpha = torch.nn.functional.linear(
+                delta_h,
+                self.obs_quant_alpha_delta.weight.to(device=dev, dtype=cd),
+            )
+        return h_fused.to(dtype=orig_dt), delta_alpha.to(dtype=orig_dt), q_diag
+
+    def forward(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        raw_out = self.base_model(batch, *args, **kwargs)
+        if not isinstance(raw_out, Mapping):
+            return raw_out
+        out: dict[str, Any] = dict(raw_out)
+
+        fh = out.get("final_hidden")
+        ref_t = (
+            fh
+            if isinstance(fh, torch.Tensor)
+            else (
+                out.get("pred_return")
+                if isinstance(out.get("pred_return"), torch.Tensor)
+                else out.get("alpha")
+            )
+        )
+        if not isinstance(ref_t, torch.Tensor) or ref_t.ndim < 1:
+            return out
+
+        n_assets = int(ref_t.shape[0])
+        dev = ref_t.device
+        cd = torch.float64 if ref_t.dtype == torch.float64 else torch.float32
+        if isinstance(fh, torch.Tensor) and fh.ndim == 2 and int(fh.shape[-1]) == self.hidden_dim:
+            h_base = fh
+        else:
+            h_base = torch.zeros((n_assets, self.hidden_dim), device=dev, dtype=cd)
+
+        q_feat = batch.get("obsessive_quant_features")
+        q_mask = batch.get("obsessive_quant_mask")
+        if not isinstance(q_feat, torch.Tensor):
+            q_feat = torch.zeros((n_assets, self.in_features), device=dev, dtype=cd)
+            q_mask = torch.zeros((n_assets, self.in_features), device=dev, dtype=cd)
+
+        h_fused, delta_alpha, q_diag = self._apply_obs_quant_fusion(
+            h_base,
+            q_feat,
+            q_mask if isinstance(q_mask, torch.Tensor) else None,
+        )
+        if isinstance(fh, torch.Tensor) and fh.ndim == 2 and int(fh.shape[-1]) == self.hidden_dim:
+            out["final_hidden"] = h_fused
+        else:
+            out["obs_quant_fused_hidden"] = h_fused
+
+        for key in ("alpha", "pred_return"):
+            val = out.get(key)
+            if isinstance(val, torch.Tensor) and int(val.shape[0]) == n_assets:
+                da = delta_alpha.to(device=val.device, dtype=val.dtype)
+                if val.ndim == 1:
+                    out[key] = val + da.squeeze(-1)
+                elif val.ndim == 2:
+                    out[key] = val + da
+
+        out["obs_quant_block_weights"] = q_diag["block_weights"]
+        out["obs_quant_precision_mean"] = q_diag["block_precision_mean"]
+        out["obs_quant_observed_frac"] = q_diag["observed_feature_frac"]
+        return out
+
+
+_FM8_ISOLATED_HEAD_OR_SCALER_TOKENS: tuple[str, ...] = (
+    "head",
+    "alpha",
+    "pred",
+    "readout",
+    "quantile",
+    "scaler",
+    "norm_stat",
+    "running_mean",
+    "running_var",
+    "num_batches_tracked",
+    "_traces",
+    "memory_state",
+    "ocrc_",
+    "loto_",
+    "matured_",
+    "liq_head",
+    "cal_head",
+    "obs_quant_alpha_delta",
+    "tf10_alpha_delta",
+)
+
+
+def load_crypto_pretrain_backbone_fm8_isolated(
+    model: nn.Module,
+    checkpoint_path: Path | str,
+    *,
+    target_market: str,
+) -> dict[str, Any]:
+    """Transfer ONLY shape-matched backbone weights from a CRYPTO 24/7 trajectory checkpoint.
+
+    Guarantees strict FM-8 market isolation: target heads, alpha/pred/quantile readouts,
+    input scalers, and episodic/causal state buffers are NEVER overwritten across markets.
+    """
+    tgt_mkt = str(target_market).strip().upper()
+    if tgt_mkt not in VALID_MARKETS:
+        raise ValueError(f"FM-8 violation: invalid target_market {target_market!r}")
+    p = Path(checkpoint_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Crypto pretrain checkpoint not found: {p}")
+
+    raw = torch.load(p, map_location="cpu", weights_only=False)
+    if isinstance(raw, Mapping):
+        src_mkt = str(raw.get("market", "CRYPTO")).strip().upper()
+        sd_src = raw.get("model_state_dict") or raw.get("state_dict") or raw
+    else:
+        src_mkt = "CRYPTO"
+        sd_src = raw
+    if not isinstance(sd_src, Mapping):
+        raise ValueError(f"Invalid checkpoint state_dict in {p}")
+
+    loaded_keys: list[str] = []
+    skipped_head_keys: list[str] = []
+    skipped_mismatch_keys: list[str] = []
+    n_skipped_buffers = sum(1 for _ in model.named_buffers())
+
+    # FM-8 P1-FM8-BUF fix: iterate ONLY over `named_parameters()`, NEVER `named_buffers()`,
+    # so zero market-specific turbulence/conformal/governor/episodic buffers bleed across markets.
+    with torch.no_grad():
+        for k, dst_p in model.named_parameters():
+            k_low = k.lower()
+            if any(tok in k_low for tok in _FM8_ISOLATED_HEAD_OR_SCALER_TOKENS):
+                skipped_head_keys.append(k)
+                continue
+            src_t = sd_src.get(k)
+            if not isinstance(src_t, torch.Tensor):
+                continue
+            if tuple(src_t.shape) != tuple(dst_p.shape):
+                skipped_mismatch_keys.append(k)
+                continue
+            if not torch.isfinite(src_t).all():
+                skipped_mismatch_keys.append(k)
+                continue
+            dst_p.copy_(src_t.to(device=dst_p.device, dtype=dst_p.dtype))
+            loaded_keys.append(k)
+
+    return dict(
+        checkpoint=str(p.name),
+        source_market=src_mkt,
+        target_market=tgt_mkt,
+        fm8_heads_isolated=True,
+        fm8_buffers_isolated=True,
+        loaded_backbone_keys=len(loaded_keys),
+        skipped_head_or_scaler_keys=len(skipped_head_keys),
+        skipped_buffers=int(n_skipped_buffers),
+        skipped_shape_mismatch_keys=len(skipped_mismatch_keys),
+        loaded_backbone_key_samples=loaded_keys[:8],
+        skipped_head_key_samples=skipped_head_keys[:8],
+    )
+
+
 def build_super_champion_model(
     spec: SuperChampionSpec,
     *,
@@ -1780,9 +2067,14 @@ def build_super_champion_model(
     enable_gauge: bool | None = None,
     enable_apex_synthesis: bool | None = None,
     enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
 ) -> tuple[nn.Module, list[Any]]:
     """Construct base architecture & attach Multimodal + DCA + Carbon + opt-in Wave-6/7/8/11."""
+    mkt_norm = str(market).strip().upper()
+    if mkt_norm not in VALID_MARKETS:
+        raise ValueError(f"FM-8 violation: invalid market {market!r}; valid: {VALID_MARKETS}")
+    base_mkt: Literal["US", "CN"] = "CN" if mkt_norm == "CN" else "US"
     handles: list[Any] = []
     d = int(hidden_dim)
     if int(memory_heads) > 0 and d % int(memory_heads) == 0:
@@ -1796,6 +2088,8 @@ def build_super_champion_model(
         m_cur = m_in
         if bool(enable_10tf_fusion):
             m_cur = _MultiScale10TFModelWrapper(m_cur, hidden_dim=d, n_heads=n_heads)
+        if bool(enable_obsessive_quant_toolkit):
+            m_cur = _ObsessiveQuantToolkitModelWrapper(m_cur, hidden_dim=d, market=mkt_norm)
         eff_il = bool(spec.use_interloop) if enable_interloop is None else bool(enable_interloop)
         if eff_il:
             from mars_titan.models.mmarrs.intermediate_depth_compute_sota import (
@@ -1856,6 +2150,8 @@ def build_super_champion_model(
                 **apex_ov,
             )
             m_cur = build_apex_synthesis_wrapper(m_cur, apex_tag, config=apex_cfg)
+        m_cur._fm8_market = mkt_norm
+        m_cur._market_mechanics = dict(MARKET_MECHANICS[mkt_norm])
         return m_cur
 
     if spec.kind == "f5":
@@ -1882,7 +2178,7 @@ def build_super_champion_model(
         # Preserve each F5 variant's canonical max_loops (3 for full apex variants)
         model: nn.Module = build_mars_titan_f5_apex_agentic(
             "F5_apex_agentic" if is_ult else f5_var,
-            market=market,  # type: ignore[arg-type]
+            market=base_mkt,
             hidden_dim=d,
             n_heads=n_heads,
             tabm_k=f5_tabm,
@@ -1895,7 +2191,7 @@ def build_super_champion_model(
     if spec.kind == "3mem":
         model = build_mars_titan_3mem_v3(
             spec.variant,
-            market=market,
+            market=base_mkt,
             hidden_dim=d,
             n_heads=n_heads,
             max_loops=spec.max_loops,
@@ -1930,7 +2226,7 @@ def build_super_champion_model(
                     mkw["n_routed_experts"] = max(2, int(num_experts) - 2)
             if spec.use_polar_head:
                 mkw["use_polar_alpha_head"] = True
-        model = build_family_model(spec.variant, market=market, family=spec.family, **mkw)
+        model = build_family_model(spec.variant, market=base_mkt, family=spec.family, **mkw)
 
     # Attach order (#455 P0-2): 1. DCA -> 2. Carbon Winner -> 3. MultimodalFrontier LAST
     # so DCA on F2 (`NeuroBrainSOTA.forward`) never overwrites `MM3` `out["cm_align_loss"]`!
@@ -2007,7 +2303,7 @@ def build_super_champion_model(
         handles.append(
             attach_massive_tool_arsenal_32_to_f4(
                 model,
-                market=market,  # type: ignore[arg-type]
+                market=base_mkt,
                 top_k=8,
                 gamma_init=0.15,
             )
@@ -2236,6 +2532,7 @@ def _compute_phd_observability(
     bounds_l: Sequence[tuple[int, int]],
     ics: Sequence[float],
     rep_six_dim: Mapping[str, Any] | None = None,
+    periods_per_year: float = 252.0,
 ) -> dict[str, Any]:
     """Compute PhD Maximum-Observability error, calibration, precision & Q1..Q5 metrics (#482)."""
     y = np.asarray(y_all, dtype=np.float64)
@@ -2392,7 +2689,8 @@ def _compute_phd_observability(
         var_99_ls = float(losses[-k99])
         cvar_99_ls = float(np.mean(losses[-k99:]))
         down_rms = math.sqrt(float(np.mean(np.minimum(r_ls, 0.0) ** 2)))
-        sortino_ls = float(np.mean(r_ls) / down_rms * math.sqrt(252.0)) if down_rms > 1e-12 else 0.0
+        ann_sqrt = math.sqrt(max(float(periods_per_year), 1.0))
+        sortino_ls = float(np.mean(r_ls) / down_rms * ann_sqrt) if down_rms > 1e-12 else 0.0
         pos_s = float(np.sum(np.maximum(r_ls, 0.0)))
         neg_s = float(np.sum(np.maximum(-r_ls, 0.0)))
         omega_ls = min(pos_s / max(neg_s, 1e-12), 100.0) if neg_s > 1e-12 else 10.0
@@ -2720,6 +3018,9 @@ def _eval_split_and_collect_arrays(
 
     if full_six_dim and preds_l:
         q_cat = np.concatenate(q_l, axis=0)
+        mkt_u = str(market).strip().upper()
+        eval_mkt: Literal["US", "CN"] = "CN" if mkt_u == "CN" else "US"
+        eff_ppy = float(MARKET_MECHANICS.get(mkt_u, MARKET_MECHANICS["US"])["periods_per_year"])
         rep = evaluate_granular_six_dimensions(
             y=y_all,
             pred=pred_all,
@@ -2729,7 +3030,7 @@ def _eval_split_and_collect_arrays(
             volatility=np.concatenate(vol_l, axis=0),
             liquidity=np.concatenate(adv_l, axis=0),
             asset_ids=np.concatenate(aid_l, axis=0),
-            market=market,
+            market=eval_mkt,
             n_trials=max(1, int(n_trials)),
         )
         d1, d2, d4, d6 = (
@@ -2766,6 +3067,7 @@ def _eval_split_and_collect_arrays(
                 bounds_l=bounds_l,
                 ics=ics,
                 rep_six_dim=rep,
+                periods_per_year=eff_ppy,
             ),
         )
     return result
@@ -3195,6 +3497,8 @@ def run_super_champion_trial(
     enable_gauge: bool | None = None,
     enable_apex_synthesis: bool | None = None,
     enable_10tf_fusion: bool = False,
+    enable_obsessive_quant_toolkit: bool = False,
+    crypto_pretrain_checkpoint: Path | str | None = None,
     enable_completedp: bool = False,
     completedp_depth_alpha: float = 1.0,
     gradient_checkpointing: bool | None = None,
@@ -3377,6 +3681,12 @@ def run_super_champion_trial(
         else (bool(spec.use_apex_synthesis) and (enable_apex_synthesis is not False))
     )
     run_10tf_fusion = False if eff_innov_off else bool(enable_10tf_fusion)
+    run_obs_quant = False if eff_innov_off else bool(enable_obsessive_quant_toolkit)
+    eff_crypto_ckpt = (
+        ""
+        if eff_innov_off or crypto_pretrain_checkpoint is None
+        else str(crypto_pretrain_checkpoint).strip()
+    )
     run_completedp = False if eff_innov_off else bool(enable_completedp)
 
     rid_obj: dict[str, Any] = dict(
@@ -3414,6 +3724,10 @@ def run_super_champion_trial(
         rid_obj["enable_apex_synthesis"] = True
     if run_10tf_fusion:
         rid_obj["enable_10tf_fusion"] = True
+    if run_obs_quant:
+        rid_obj["enable_obsessive_quant_toolkit"] = True
+    if eff_crypto_ckpt:
+        rid_obj["crypto_pretrain_ckpt"] = Path(eff_crypto_ckpt).name
     if run_completedp:
         rid_obj["enable_completedp"] = True
     if splits.get("external_multimodal_sha256"):
@@ -3470,9 +3784,20 @@ def run_super_champion_trial(
         enable_gauge=run_gauge,
         enable_apex_synthesis=run_apex_synthesis,
         enable_10tf_fusion=run_10tf_fusion,
+        enable_obsessive_quant_toolkit=run_obs_quant,
         gross_floor=float(gross_floor),
     )
     model = model.to(dev)
+    if eff_crypto_ckpt:
+        _crypto_tel = load_crypto_pretrain_backbone_fm8_isolated(
+            model, eff_crypto_ckpt, target_market=market
+        )
+        print(
+            f"[CRYPTO-PRETRAIN][{market}][{champion_id}] "
+            f"src={_crypto_tel['source_market']} loaded={_crypto_tel['loaded_backbone_keys']} "
+            f"isolated_heads={_crypto_tel['skipped_head_or_scaler_keys']}",
+            flush=True,
+        )
     grad_ckpt_blocks = 0
     if eff_grad_ckpt:
         for _mod_c in model.modules():
@@ -6135,6 +6460,16 @@ def run_production_campaign(args: argparse.Namespace) -> None:
         eff_10tf_fusion = (
             False if eff_innov_off else bool(getattr(args, "enable_10tf_fusion", False))
         )
+        eff_obs_quant = (
+            False
+            if eff_innov_off
+            else bool(getattr(args, "enable_obsessive_quant_toolkit", False))
+        )
+        eff_crypto_ckpt_prod = (
+            ""
+            if eff_innov_off
+            else str(getattr(args, "crypto_pretrain_checkpoint", "") or "").strip()
+        )
         eff_completedp = (
             False if eff_innov_off else bool(getattr(args, "enable_completedp", False))
         )
@@ -6209,6 +6544,10 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     rid_obj["enable_apex_synthesis"] = True
                 if eff_10tf_fusion:
                     rid_obj["enable_10tf_fusion"] = True
+                if eff_obs_quant:
+                    rid_obj["enable_obsessive_quant_toolkit"] = True
+                if eff_crypto_ckpt_prod:
+                    rid_obj["crypto_pretrain_ckpt"] = Path(eff_crypto_ckpt_prod).name
                 if eff_completedp:
                     rid_obj["enable_completedp"] = True
                 if splits.get("external_multimodal_sha256"):
@@ -6289,6 +6628,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     enable_gauge=cid_run_gauge,
                     enable_apex_synthesis=cid_run_apex,
                     enable_10tf_fusion=eff_10tf_fusion,
+                    enable_obsessive_quant_toolkit=eff_obs_quant,
+                    crypto_pretrain_checkpoint=eff_crypto_ckpt_prod or None,
                     enable_completedp=eff_completedp,
                     completedp_depth_alpha=eff_completedp_alpha,
                     gradient_checkpointing=getattr(args, "gradient_checkpointing", None),
@@ -6564,6 +6905,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=(
             "Opt-in Wave-11 10-Timeframe (1m..1y) + Intra-Session Trajectory + QuantMind "
             "MultiScale10TFFusionAdapter across F1..F5 + 3MEM_M8 (exact no-op when False)"
+        ),
+    )
+    ap.add_argument(
+        "--enable-obsessive-quant-toolkit",
+        dest="enable_obsessive_quant_toolkit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt-in Wave-11 40-channel Obsessive Institutional Quant Financial Toolkit "
+            "(ObsessiveQuantFusionLayer across F1..F5 + 3MEM_M8; exact no-op when False)"
+        ),
+    )
+    ap.add_argument(
+        "--crypto-pretrain-checkpoint",
+        default="",
+        help=(
+            "Optional FM-8-isolated CRYPTO 24/7 trajectory pretrain checkpoint (.pt); transfers "
+            "ONLY shape-matched backbone weights while keeping target heads/scalers strictly "
+            "market-isolated"
         ),
     )
     ap.add_argument(
