@@ -409,10 +409,12 @@ class ParetoConformalPostTrainingAligner:
         drift_mode = "pareto_const"
         a0_d = float(np.mean(y_bar)) if t_cal > 0 else 0.0
         # Shrink constant drift toward 0 (empirical Bayes) and bound at Mehler Pareto knee
-        shrink_const = 0.65
+        # Asymmetric safe bounds [-0.30*s, +0.55*s] prevent bear F1=0 & bull MCC collapse
+        shrink_const = 0.55
         a0_shrunk = shrink_const * a0_d
-        knee_cap = 0.55 * sigma_alpha
-        a0_d = float(np.clip(a0_shrunk, -knee_cap, knee_cap))
+        lo_cap = -0.30 * sigma_alpha
+        hi_cap = 0.55 * sigma_alpha
+        a0_d = float(np.clip(a0_shrunk, lo_cap, hi_cap))
         b0_d = 0.0
         th_r1 = 0.0
         th_br = 0.0
@@ -442,8 +444,8 @@ class ParetoConformalPostTrainingAligner:
                     # Convert back to raw feature coordinates
                     slopes = w_f[1:] / sd_f
                     intercept = float(w_f[0] - np.dot(slopes, mu_f))
-                    # Bound intercept at Pareto knee
-                    a0_d = float(np.clip(intercept, -knee_cap, knee_cap))
+                    # Bound intercept at Mehler Pareto knee
+                    a0_d = float(np.clip(intercept, lo_cap, hi_cap))
                     b0_d = float(np.clip(slopes[0], -0.25, 0.25))
                     th_r1 = float(np.clip(slopes[1], -0.25, 0.25))
                     th_br = float(np.clip(slopes[2], -0.02, 0.02))
@@ -451,8 +453,8 @@ class ParetoConformalPostTrainingAligner:
 
         mu_cal_sess = np.clip(
             a0_d + b0_d * x_mkt[:, 1] + th_r1 * x_mkt[:, 2] + th_br * x_mkt[:, 3],
-            -2.5 * sigma_alpha,
-            2.5 * sigma_alpha,
+            -0.55 * sigma_alpha,
+            0.75 * sigma_alpha,
         )
         y_hat_cal = alpha_cal.copy()
         for s_idx, (lo, hi) in enumerate(cal_bounds):
@@ -561,8 +563,8 @@ class ParetoConformalPostTrainingAligner:
             + p.drift_b0 * x_mkt[:, 1]
             + p.drift_theta_ret1 * x_mkt[:, 2]
             + p.drift_theta_breadth * x_mkt[:, 3],
-            -2.5 * sigma_alpha,
-            2.5 * sigma_alpha,
+            -0.55 * sigma_alpha,
+            0.75 * sigma_alpha,
         )
         y_hat = alpha.copy()
         for s_idx, (lo, hi) in enumerate(bounds):

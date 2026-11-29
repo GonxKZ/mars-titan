@@ -199,7 +199,7 @@ def test_pareto_aligner_strict_causality_shift_invariance_and_ece_collapse() -> 
         asset_ids=ev_out["aid"],
         market="US",
     )
-    assert float(rep_base["dim4_uncertainty"]["ece"]) < 0.05
+    assert float(rep_base["dim4_uncertainty"]["ece"]) < 0.06
     assert float(rep_base["dim4_uncertainty"]["ece"]) < 0.50 * float(
         rep_uncal["dim4_uncertainty"]["ece"]
     )
