@@ -159,7 +159,7 @@ class _SwiGLUExpert(nn.Module):
         with torch.no_grad():
             self.w_down.weight.mul_(float(res_scale))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, update_bias: bool = True) -> torch.Tensor:
         g, u = self.w_gate_up(x).chunk(2, dim=-1)
         return self.w_down(F.silu(g) * u)
 
@@ -200,7 +200,7 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(self.n_routed, dtype=torch.float32))
         self.register_buffer("last_load_frac", torch.full((self.n_routed,), 1.0 / self.n_routed))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, update_bias: bool = True) -> torch.Tensor:
         xf = x.float()
         # 1. Shared always-on expert path (guarantees dense baseline gradient flow)
         h_shared = torch.zeros_like(xf)
@@ -228,14 +228,21 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
             w_tok = topk_w[token_idx, slot_idx].unsqueeze(-1)
             h_routed.index_add_(0, token_idx, exp_out * w_tok)
 
-        # Update DeepSeek aux-loss-free dynamic bias purely outside autograd during training
+        # Record detached load fraction; mutate `expert_bias` in-place ONLY when not under grad_ckpt
+        # (under grad_ckpt, call `model.step_moe_load_biases()` once per optimizer step!).
         if self.training and xf.shape[0] > 0:
             with torch.no_grad():
                 frac = load_counts / max(float(xf.shape[0] * self.top_k), 1.0)
-                target = 1.0 / float(self.n_routed)
-                err = target - frac
-                self.expert_bias.add_(self.bias_update_speed * torch.sign(err)).clamp_(-1.5, 1.5)
                 self.last_load_frac.copy_(frac)
+                if update_bias:
+                    target = 1.0 / float(self.n_routed)
+                    err = target - frac
+                    self.expert_bias.add_(self.bias_update_speed * torch.sign(err)).clamp_(
+                        -1.5, 1.5
+                    )
+                    self._has_pending_bias_update = False
+                else:
+                    self._has_pending_bias_update = True
 
         delta = h_shared + h_routed
         if self.training and self.drop_path > 0.0:
@@ -245,6 +252,16 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
             else:
                 delta = delta / keep
         return fused_residual_add_rmsnorm_fp32(xf, delta, self.gamma, eps=1e-6)
+
+    @torch.no_grad()
+    def step_expert_bias(self) -> None:
+        """Apply DeepSeek-V3 aux-loss-free load-balancing bias step once per optimizer step."""
+        if not getattr(self, "_has_pending_bias_update", False):
+            return
+        target = 1.0 / float(self.n_routed)
+        err = target - self.last_load_frac
+        self.expert_bias.add_(self.bias_update_speed * torch.sign(err)).clamp_(-1.5, 1.5)
+        self._has_pending_bias_update = False
 
 
 class SymplecticLeapfrogLoopCoupler(nn.Module):
@@ -351,9 +368,11 @@ class MarsTitanScalableMoELoopNet(nn.Module):
             h = h + self.loop_embeds[l_idx].unsqueeze(0)
             for layer in self.layers:
                 if self.cfg.use_grad_ckpt and self.training:
-                    h = grad_ckpt(layer, h, use_reentrant=False)
+                    h = grad_ckpt(
+                        lambda t, _l=layer: _l(t, update_bias=False), h, use_reentrant=False
+                    )
                 else:
-                    h = layer(h)
+                    h = layer(h, update_bias=True)
             if self.symplectic_loop is not None:
                 h = self.symplectic_loop(h)
         return h
@@ -370,6 +389,12 @@ class MarsTitanScalableMoELoopNet(nn.Module):
         h_out["latent_h"] = h
         h_out["e_alpha"] = c_out["e_alpha"]
         return h_out
+
+    def step_moe_load_biases(self) -> None:
+        """Step DeepSeek-V3 load-balancing biases across all Sparse MoE layers (post opt.step)."""
+        for layer in self.layers:
+            if isinstance(layer, DeepSeekAuxFreeSparseMoELayer):
+                layer.step_expert_bias()
 
     def count_total_and_active_params(self) -> tuple[int, int]:
         total = sum(p.numel() for p in self.parameters())

@@ -168,6 +168,28 @@ def _train_one_v12_5(
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
 
+    # Automatic fail-safe resume: reuse already-completed canonical NPZs from prior run
+    if pre_npz.is_file() and post_npz.is_file():
+        pre_m = _audit_full_metrics(pre_npz, market=market)
+        post_m = _audit_full_metrics(post_npz, market=market)
+        print(
+            f"[V12.5][RESUME-SKIP] {rid} | PRE IC={pre_m['oos_rank_ic']} "
+            f"POST IC={post_m['oos_rank_ic']} ECE={post_m['oos_ece']}",
+            flush=True,
+        )
+        return pre_npz, {
+            "record_id": rid,
+            "tag": tag,
+            "market": market,
+            "dataset_arm": dataset_arm,
+            "mcjepa_epochs": mcjepa_epochs,
+            "resumed_from_existing_npz": True,
+            "pretrain_metrics": pre_m,
+            "posttrain_metrics": post_m,
+            "pre_npz_sha256": _sha256_file(pre_npz),
+            "post_npz_sha256": _sha256_file(post_npz),
+        }
+
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
@@ -229,6 +251,7 @@ def _train_one_v12_5(
                     torch.nn.utils.clip_grad_norm_(pretrainer.parameters(), 1.0)
                     pre_opt.step()
                     pre_opt.zero_grad(set_to_none=True)
+                    model.step_moe_load_biases()
                     pretrainer.update_ema()
             mean_jl = acc_l / max(n_ok, 1)
             jepa_losses_log.append(round(mean_jl, 5))
@@ -281,6 +304,7 @@ def _train_one_v12_5(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+                model.step_moe_load_biases()
                 famo.update_logits(torch.stack(buf_tl).mean(dim=0))
                 buf_tl.clear()
 

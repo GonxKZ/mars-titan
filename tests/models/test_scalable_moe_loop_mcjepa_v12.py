@@ -95,3 +95,33 @@ def test_scalable_moe_loop_completep_mcjepa_and_factored_cautious_opt() -> None:
     assert factored_count >= 10
     # Zero quantile crossings in output
     assert bool((out["quantiles"][:, 1:] >= out["quantiles"][:, :-1] - 1e-6).all())
+
+
+def test_sparse_moe_with_grad_ckpt_forward_backward_exact() -> None:
+    """Regression test: DeepSeek bias updates must NEVER break grad_ckpt recomputation."""
+    torch.manual_seed(13)
+    cfg = CompletePScalingLawConfig(
+        d_model=64,
+        d_ff_shared=64,
+        d_ff_expert=64,
+        n_layers=2,
+        n_loops=2,
+        n_shared_experts=1,
+        n_routed_experts=6,
+        top_k=2,
+        use_grad_ckpt=True,
+        use_symplectic_loop=True,
+        use_fisher_shrinkage=True,
+    )
+    net = MarsTitanScalableMoELoopNet(d_in=16, d_macro=4, cfg=cfg, drop_path=0.0)
+    opt = FactoredCautiousAdamWFP32(net.parameters(), lr=1e-3)
+    x = torch.randn(32, 16)
+    mac = torch.randn(4)
+    out = net(x, macro=mac)
+    loss = (out["y_hat"] ** 2).mean() + 0.01 * out["gib_loss"]
+    loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    net.step_moe_load_biases()
+    assert torch.isfinite(loss)
+    assert float(net.layers[0].expert_bias.abs().sum().item()) > 0.0
