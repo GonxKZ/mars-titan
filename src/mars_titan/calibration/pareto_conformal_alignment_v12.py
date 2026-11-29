@@ -152,6 +152,7 @@ class ParetoAlignerParams:
     psi_adv: float
     psi_vol: float
     deadband: float
+    gamma_neut: float
     beta_cs: float
     sigma_alpha_cal: float
     drift_a0: float
@@ -177,6 +178,7 @@ class ParetoAlignerParams:
             "psi_adv": round(self.psi_adv, 4),
             "psi_vol": round(self.psi_vol, 4),
             "deadband": round(self.deadband, 4),
+            "gamma_neut": round(self.gamma_neut, 4),
             "beta_cs": round(self.beta_cs, 6),
             "drift_a0": round(self.drift_a0, 6),
             "drift_b0": round(self.drift_b0, 6),
@@ -226,8 +228,11 @@ class ParetoConformalPostTrainingAligner:
         psi_adv: float,
         psi_vol: float,
         deadband: float,
+        gamma_neut: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Causal liquidity/vol-adaptive GP partial rebalancing + L1 no-trade band."""
+        """Causal factor-neutral + GP liquidity/vol-adaptive inertia + L1 no-trade band."""
+        from mars_titan.evaluation import factor_neutralization as fn
+
         pred = np.asarray(arr["pred"], dtype=np.float64)
         vol = np.maximum(np.asarray(arr["vol"], dtype=np.float64), 1e-4)
         adv = np.maximum(np.asarray(arr["adv"], dtype=np.float64), 1.0)
@@ -237,11 +242,25 @@ class ParetoConformalPostTrainingAligner:
         raw_means = np.zeros(len(bounds), dtype=np.float64)
         prev_score: dict[int, float] = {}
 
+        # Strictly causal time-t cross-sectional factor neutralization (zero lookahead!)
+        pred_work = pred
+        if gamma_neut > 0.0 and "exp" in arr and arr["exp"] is not None:
+            exp_arr = np.asarray(arr["exp"], dtype=np.float64)
+            if exp_arr.ndim == 2 and exp_arr.shape[0] == len(pred):
+                pred_work = fn.neutralize_sessions(
+                    np.nan_to_num(pred, nan=0.0, posinf=0.0, neginf=0.0),
+                    exp_arr,
+                    bounds,
+                    ridge_lambda=1.0,
+                    gamma=float(gamma_neut),
+                )
+
         for s_idx, (lo, hi) in enumerate(bounds):
             if hi <= lo:
                 continue
-            ps = np.nan_to_num(pred[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
-            raw_means[s_idx] = float(np.mean(ps))
+            ps_raw = np.nan_to_num(pred[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
+            raw_means[s_idx] = float(np.mean(ps_raw))
+            ps = np.nan_to_num(pred_work[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
             vs = vol[lo:hi]
             as_ = adv[lo:hi]
             ids = aid[lo:hi].tolist()
@@ -327,6 +346,9 @@ class ParetoConformalPostTrainingAligner:
         cal_aid = np.asarray(cal_arr["aid"], dtype=np.int64)
         cal_bounds = [(int(r[0]), int(r[1])) for r in np.asarray(cal_arr["bounds"], dtype=np.int64)]
 
+        # Map CRYPTO -> US for granular_evaluator cost model (0 CN stamp duty / limit-lock)
+        eval_mkt = "CN" if self.market == "CN" else "US"
+
         # 1. Measure baseline raw RankIC on `cal` to enforce hard Pareto RankIC preservation
         raw_rep = evaluate_granular_six_dimensions(
             y=cal_y,
@@ -336,24 +358,25 @@ class ParetoConformalPostTrainingAligner:
             liquidity=cal_adv,
             exposures=cal_exp,
             asset_ids=cal_aid,
-            market=self.market,  # type: ignore[arg-type]
+            market=eval_mkt,  # type: ignore[arg-type]
             n_trials=1,
         )
         raw_cal_ic = float(raw_rep["dim2_ranking"]["rank_ic_mean"])
 
-        # 2. Grid-search GP liquidity/vol-adaptive speed + L1 deadband strictly on `cal`
+        # 2. Grid-search causal factor-neut + GP liquidity/vol-adaptive speed + L1 deadband on `cal`
         best_score = -1e12
-        best_cfg = (0.35, 0.70, 0.15, 0.15, 0.05)
+        best_cfg = (0.35, 0.70, 0.15, 0.15, 0.05, 0.0)
         best_u = np.zeros_like(cal_y)
         best_raw_means = np.zeros(len(cal_bounds), dtype=np.float64)
         cand_grid = [
-            (mix_r, a0, p_adv, p_vol, db)
+            (mix_r, a0, p_adv, p_vol, db, g_n)
+            for g_n in (0.0, 1.0)
             for mix_r in (0.0, 0.35, 0.65)
             for a0 in (1.0, 0.65, 0.40)
             for (p_adv, p_vol) in ((0.0, 0.0), (0.15, 0.15))
             for db in (0.0, 0.08)
         ]
-        for mix_r, a0, p_adv, p_vol, db in cand_grid:
+        for mix_r, a0, p_adv, p_vol, db, g_n in cand_grid:
             u_cand, rm_cand = self._transform_cs_signal(
                 cal_arr,
                 mix_rank=mix_r,
@@ -361,6 +384,7 @@ class ParetoConformalPostTrainingAligner:
                 psi_adv=p_adv,
                 psi_vol=p_vol,
                 deadband=db,
+                gamma_neut=g_n,
             )
             rep = evaluate_granular_six_dimensions(
                 y=cal_y,
@@ -370,7 +394,7 @@ class ParetoConformalPostTrainingAligner:
                 liquidity=cal_adv,
                 exposures=cal_exp,
                 asset_ids=cal_aid,
-                market=self.market,  # type: ignore[arg-type]
+                market=eval_mkt,  # type: ignore[arg-type]
                 n_trials=1,
             )
             c_ic = float(rep["dim2_ranking"]["rank_ic_mean"])
@@ -384,11 +408,11 @@ class ParetoConformalPostTrainingAligner:
             score = 0.60 * c_sr1 + 0.40 * c_sr2 + 25.0 * c_ic - 4.0 * c_dd - ic_pen
             if score > best_score:
                 best_score = score
-                best_cfg = (mix_r, a0, p_adv, p_vol, db)
+                best_cfg = (mix_r, a0, p_adv, p_vol, db, g_n)
                 best_u = u_cand
                 best_raw_means = rm_cand
 
-        mix_b, a0_b, pa_b, pv_b, db_b = best_cfg
+        mix_b, a0_b, pa_b, pv_b, db_b, gn_b = best_cfg
 
         # 3. Fit positive scalar amplitude beta_cs > 0 on demeaned `cal` returns (rank-preserving)
         y_dm = np.empty_like(cal_y)
@@ -515,6 +539,7 @@ class ParetoConformalPostTrainingAligner:
             psi_adv=pa_b,
             psi_vol=pv_b,
             deadband=db_b,
+            gamma_neut=gn_b,
             beta_cs=beta_cs,
             sigma_alpha_cal=sigma_alpha,
             drift_a0=a0_d,
@@ -552,6 +577,7 @@ class ParetoConformalPostTrainingAligner:
             psi_adv=p.psi_adv,
             psi_vol=p.psi_vol,
             deadband=p.deadband,
+            gamma_neut=p.gamma_neut,
         )
         alpha = u_cs * p.beta_cs
         # Strictly frozen `cal` scale so future `eval` sessions can NEVER leak into earlier clips!
@@ -626,27 +652,46 @@ class ParetoConformalPostTrainingAligner:
 class GPAlphaDecayEnsembleStacker:
     """Strictly `cal`-fitted Garleanu-Pedersen alpha-decay + OAS net-PnL stacker."""
 
-    def __init__(self, *, market: str = "US", risk_parity_floor: float = 0.15) -> None:
+    def __init__(
+        self,
+        *,
+        market: str = "US",
+        risk_parity_floor: float = 0.15,
+        neutralize_exp: bool = False,
+    ) -> None:
         self.market = str(market).upper()
         self.risk_parity_floor = float(risk_parity_floor)
+        self.neutralize_exp = bool(neutralize_exp)
         self.weights_: dict[str, float] = {}
         self.diagnostics_: dict[str, Any] = {}
 
-    @staticmethod
     def _session_standardized_and_autocorr(
+        self,
         arr: Mapping[str, np.ndarray],
     ) -> tuple[np.ndarray, float, np.ndarray]:
+        from mars_titan.evaluation import factor_neutralization as fn
+
         pred = np.asarray(arr["pred"], dtype=np.float64)
         y = np.asarray(arr["y"], dtype=np.float64)
         aid = np.asarray(arr["aid"], dtype=np.int64)
         bounds = [(int(r[0]), int(r[1])) for r in np.asarray(arr["bounds"], dtype=np.int64)]
+        if self.neutralize_exp and "exp" in arr and arr["exp"] is not None:
+            exp_arr = np.asarray(arr["exp"], dtype=np.float64)
+            if exp_arr.ndim == 2 and exp_arr.shape[0] == len(pred):
+                pred = fn.neutralize_sessions(
+                    np.nan_to_num(pred, nan=0.0, posinf=0.0, neginf=0.0),
+                    exp_arr,
+                    bounds,
+                    ridge_lambda=1.0,
+                    gamma=1.0,
+                )
         z_out = np.zeros_like(pred)
         ics = np.zeros(len(bounds), dtype=np.float64)
         pnls = np.zeros(len(bounds), dtype=np.float64)
         ac_vals: list[float] = []
         prev_map: dict[int, float] = {}
         prev_w: dict[int, float] = {}
-        cost_1x = 0.0015 if len(bounds) else 0.001
+        cost_1x = 0.0020 if self.market == "CN" else 0.0012
 
         for s_idx, (lo, hi) in enumerate(bounds):
             if hi <= lo:
@@ -728,8 +773,15 @@ class GPAlphaDecayEnsembleStacker:
 
         mu_ic = np.mean(ic_arr, axis=1)
         se_ic = np.std(ic_arr, axis=1) / np.sqrt(max(ic_arr.shape[1], 1))
-        # Positive-part empirical-Bayes shrunk IC
-        mu_shrunk = np.maximum(mu_ic - 0.25 * se_ic, 0.0)
+        # Dual empirical-Bayes signal: Rank-IC AND Net-2x PnL Sharpe on `cal`!
+        mu_pnl = np.mean(pnl_arr, axis=1)
+        sd_pnl = np.maximum(np.std(pnl_arr, axis=1, ddof=1), 1e-6)
+        sr2_cal = mu_pnl / sd_pnl  # daily net-2x Sharpe on cal
+        ic_pos = np.maximum(mu_ic - 0.20 * se_ic, 0.0)
+        sr_pos = np.maximum(sr2_cal, 0.0)
+        ic_norm = ic_pos / max(float(np.max(ic_pos)), 1e-6)
+        sr_norm = sr_pos / max(float(np.max(sr_pos)), 1e-6)
+        mu_shrunk = 0.50 * ic_norm + 0.50 * sr_norm
         if float(np.sum(mu_shrunk)) <= 1e-9:
             mu_shrunk = np.maximum(mu_ic, 1e-4)
 
