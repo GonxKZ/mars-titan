@@ -52,6 +52,7 @@ from run_dgx_10h_full_dataset_large_models_fp32 import (  # noqa: E402
     _load_full_unreduced_splits,
     _query_nvidia_smi,
     _read_mem_info_gib,
+    _run_aligned_posttraining_from_parent_npz,
     _sha256_file,
     _snapshot_gpu_vram,
 )
@@ -454,8 +455,23 @@ def main(argv: list[str] | None = None) -> int:
                         QUANTILE_LEVELS_9, device=dev, dtype=torch.float32
                     ).unsqueeze(0)
                     best_ckpt = ckpt_dir / f"{rid}.best.pt"
+                    start_ep = 1
+                    if best_ckpt.is_file():
+                        model.load_state_dict(
+                            torch.load(best_ckpt, map_location=dev, weights_only=True)
+                        )
+                        warm_val = _eval_split(model, splits["val"], device=dev)
+                        best_val_ic = float(warm_val["rank_ic"])
+                        best_ep = 1
+                        epochs_ran = 1
+                        start_ep = 2
+                        print(
+                            f"[DGX-500M-1B][RESUME] {rid} | loaded {best_ckpt.name} "
+                            f"val_IC={best_val_ic:.5f} -> continuing at ep={start_ep}",
+                            flush=True,
+                        )
 
-                    for ep in range(1, int(ns.max_epochs) + 1):
+                    for ep in range(start_ep, int(ns.max_epochs) + 1):
                         if (time.monotonic() - t_start) >= budget_sec and ep > 1:
                             break
                         model.train()
@@ -560,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
                     rec = {
                         "record_id": rid,
                         "ts_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+                        "stage": "pretrain_model",
                         "label": sc["label"],
                         "market": mkt,
                         "dataset_arm": arm,
@@ -608,6 +625,48 @@ def main(argv: list[str] | None = None) -> int:
                         f"SR1x={rec['oos_sr_1x']} SR2x={rec['oos_sr_2x']}",
                         flush=True,
                     )
+                    # Paired Aligned Post-Training measured from the EXACT SAME parent checkpoint
+                    post_rid = f"{rid}__posttrain_aligned"
+                    if post_rid not in done_ids:
+                        post_res = _run_aligned_posttraining_from_parent_npz(
+                            npz_p,
+                            npz_dir / mkt / f"{post_rid}.npz",
+                            market=mkt,
+                            regime="CN_2013" if mkt == "CN" else "US_2013",
+                            champion_id=sc["label"],
+                            record_id=post_rid,
+                        )
+                        pm = post_res["metrics"]
+                        d_ic = round(float(pm["oos_rank_ic"]) - float(rec["oos_rank_ic"]), 5)
+                        d_sr = round(float(pm["oos_sr_1x"]) - float(rec["oos_sr_1x"]), 3)
+                        d_mae = round(
+                            float(pm["oos_session_mae"]) - float(rec["oos_session_mae"]), 6
+                        )
+                        post_rec = dict(
+                            rec,
+                            record_id=post_rid,
+                            ts_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+                            stage="pretrain_plus_posttrain_aligned",
+                            parent_record_id=rid,
+                            parent_npz_sha256=rec["npz_sha256"],
+                            parent_checkpoint_sha256=rec["checkpoint_sha256"],
+                            posttrain_alignment=post_res["selected_posttrain_cfg"],
+                            npz_filename=post_res["npz_path"].name,
+                            npz_sha256=post_res["npz_sha256"],
+                            delta_vs_pretrain_rank_ic=d_ic,
+                            delta_vs_pretrain_sr_1x=d_sr,
+                            delta_vs_pretrain_session_mae=d_mae,
+                            **pm,
+                        )
+                        _append_jsonl_gz_atomic(out_gz, post_rec)
+                        done_ids.add(post_rid)
+                        print(
+                            f"[DGX-500M-1B][POSTTRAIN-ALIGNED] {post_rid} | "
+                            f"IC={pm['oos_rank_ic']} (d={d_ic:+.5f}) "
+                            f"SR1x={pm['oos_sr_1x']} (d={d_sr:+.3f}) "
+                            f"SessMAE={pm['oos_session_mae']}",
+                            flush=True,
+                        )
                     del model, opt
                     gc.collect()
                     if dev.type == "cuda":

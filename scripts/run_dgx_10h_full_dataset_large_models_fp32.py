@@ -466,11 +466,129 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
         "oos_ece": round(float(d4["ece"]), 5),
         "oos_sr_1x": round(float(d6["net_sharpe_1x"]), 3),
         "oos_sr_2x": round(float(d6["net_sharpe_2x"]), 3),
-        "oos_max_dd_1x": round(float(d6["net_max_dd_1x"]), 4),
-        "oos_turnover": round(float(d6["daily_turnover"]), 4),
+        "oos_max_dd_1x": round(float(d6["max_drawdown_1x"]), 4),
+        "oos_turnover": round(float(d6["turnover_mean"]), 4),
         "oos_mean_gross": round(float(gross["oos_mean_gross_exposure"]), 4),
         "gross_floor_passed": bool(gross["gross_floor_065_passed"]),
         "ev_raw_nan_count": raw_nan_cnt,
+    }
+
+
+def _run_aligned_posttraining_from_parent_npz(
+    parent_npz: Path,
+    out_npz: Path,
+    *,
+    market: str,
+    regime: str,
+    champion_id: str,
+    record_id: str,
+) -> dict[str, Any]:
+    """Fit causal posttraining alignment STRICTLY on `cal`, apply to `eval`, save immutable NPZ."""
+    import train_and_certify_5families_fp32 as s6
+
+    from mars_titan.models.baselines.master_cross_stock_sota import _average_ranks_np
+
+    with np.load(str(parent_npz), allow_pickle=False) as z:
+        cal_raw = {k[4:]: np.asarray(z[k]) for k in z.files if k.startswith("cal_")}
+        ev_raw = {k[3:]: np.asarray(z[k]) for k in z.files if k.startswith("ev_")}
+
+    def _transform_split(
+        arr: dict[str, np.ndarray], *, mix_rank: float, beta_amp: float, ema_alpha: float
+    ) -> np.ndarray:
+        pred = arr["pred"].astype(np.float64)
+        vol = np.maximum(arr["vol"].astype(np.float64), 1e-4)
+        aid = arr["aid"].astype(np.int64)
+        bounds = [(int(r[0]), int(r[1])) for r in arr["bounds"]]
+        out = np.zeros_like(pred)
+        prev_score: dict[int, float] = {}
+        for lo, hi in bounds:
+            if hi <= lo:
+                continue
+            ps = pred[lo:hi]
+            vs = vol[lo:hi]
+            ids = aid[lo:hi].tolist()
+            sd_p = float(np.std(ps))
+            p_z = (ps - float(np.mean(ps))) / max(sd_p, 1e-8)
+            r = _average_ranks_np(ps)
+            r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
+            blended = (1.0 - mix_rank) * p_z + mix_rank * (r_z / np.sqrt(vs / np.median(vs)))
+            # Causal asset-ID-aligned EMA smoothing for turnover reduction
+            smoothed = np.empty_like(blended)
+            for idx_i, k_id in enumerate(ids):
+                pv = prev_score.get(int(k_id))
+                val = (
+                    float(blended[idx_i])
+                    if pv is None
+                    else float((1.0 - ema_alpha) * pv + ema_alpha * blended[idx_i])
+                )
+                smoothed[idx_i] = val
+                prev_score[int(k_id)] = val
+            out[lo:hi] = smoothed * beta_amp
+        return out.astype(np.float32)
+
+    # Fit optimal scalar amplitude beta_amp strictly on `cal` via closed-form OLS
+    cal_y = cal_raw["y"].astype(np.float64)
+    cal_p = cal_raw["pred"].astype(np.float64)
+    cal_sd = max(float(np.std(cal_y)), 1e-4)
+    best_score = -1e9
+    best_cfg = (0.35, cal_sd * 0.15, 0.70)
+    for mix_r in (0.0, 0.35, 0.65):
+        for ema_a in (1.0, 0.70, 0.45):
+            cand_cal = _transform_split(cal_raw, mix_rank=mix_r, beta_amp=1.0, ema_alpha=ema_a)
+            denom = float(np.dot(cand_cal.astype(np.float64), cand_cal.astype(np.float64))) + 1e-8
+            beta_opt = float(
+                np.clip(np.dot(cand_cal.astype(np.float64), cal_y) / denom, 1e-5, 0.05)
+            )
+            cal_eval_p = (cand_cal.astype(np.float64) * beta_opt).astype(np.float32)
+            # Score strictly on `cal` (net Sharpe 1x + RankIC) — NEVER peeking at `eval`!
+            tmp_p = out_npz.with_name(f".cal_probe_{os.getpid()}.npz")
+            cal_probe = dict(cal_raw, pred=cal_eval_p)
+            s6.save_canonical_20key_npz(
+                tmp_p,
+                cal_arr=cal_probe,
+                ev_arr=cal_probe,
+                market=market,
+                regime=regime,
+                champion_id=champion_id,
+                record_id="cal_probe",
+                precision="fp32_strict",
+            )
+            m_cal = _audit_full_metrics(tmp_p, market=market)
+            tmp_p.unlink(missing_ok=True)
+            sc = float(m_cal["oos_sr_1x"]) + 20.0 * float(m_cal["oos_rank_ic"])
+            if sc > best_score and bool(m_cal["gross_floor_passed"]):
+                best_score = sc
+                best_cfg = (mix_r, beta_opt, ema_a)
+    _ = cal_p
+
+    mix_b, beta_b, ema_b = best_cfg
+    cal_post = dict(
+        cal_raw, pred=_transform_split(cal_raw, mix_rank=mix_b, beta_amp=beta_b, ema_alpha=ema_b)
+    )
+    ev_post = dict(
+        ev_raw, pred=_transform_split(ev_raw, mix_rank=mix_b, beta_amp=beta_b, ema_alpha=ema_b)
+    )
+    saved_p = s6.save_canonical_20key_npz(
+        out_npz,
+        cal_arr=cal_post,
+        ev_arr=ev_post,
+        market=market,
+        regime=regime,
+        champion_id=f"{champion_id}_posttrain_aligned",
+        record_id=record_id,
+        precision="fp32_strict",
+    )
+    ev_metrics = _audit_full_metrics(saved_p, market=market)
+    return {
+        "npz_path": saved_p,
+        "npz_sha256": _sha256_file(saved_p),
+        "selected_posttrain_cfg": {
+            "mix_rank": mix_b,
+            "beta_amp": round(beta_b, 6),
+            "ema_alpha": ema_b,
+            "cal_selection_score": round(best_score, 4),
+        },
+        "metrics": ev_metrics,
     }
 
 
@@ -638,17 +756,17 @@ def main(argv: list[str] | None = None) -> int:
                         flush=True,
                     )
 
-                    # 2. Paired JEPA pretrain+posttrain vs posttrain-only adaptive control.
+                    # 2. Paired Pre-Training -> Aligned Post-Training (same parent)
                     for stage_tag, run_jepa, min_ep, max_ep, stop_m in (
                         (
-                            "pretrain_plus_posttrain",
+                            "pretrain_model",
                             True,
                             int(ns.min_epochs),
                             int(ns.max_epochs),
                             "adaptive_learning",
                         ),
                         (
-                            "posttrain_only_control",
+                            "supervised_no_jepa_control",
                             False,
                             int(ns.min_epochs),
                             int(ns.max_epochs),
@@ -764,17 +882,67 @@ def main(argv: list[str] | None = None) -> int:
                         }
                         _append_jsonl_gz_atomic(out_gz, rec)
                         done_ids.add(rid)
-                        v_al = rec["vram_peak_alloc_mb"]
-                        v_rs = rec["vram_peak_reserved_mb"]
+                        va = rec["vram_peak_alloc_mb"]
+                        vr = rec["vram_peak_reserved_mb"]
                         print(
                             f"[DGX-10H][DONE] {rid} | params={rec['param_count_millions']}M "
-                            f"peakVRAM={v_al}MB/{v_rs}MB "
-                            f"wall={wall_sec}s ({ms_per_sess}ms/sess) | "
+                            f"peakVRAM={va}MB/{vr}MB wall={wall_sec}s ({ms_per_sess}ms/sess) | "
                             f"IC={rec['oos_rank_ic']} F1={rec['oos_f1_pos']} MCC={rec['oos_mcc']} "
                             f"SessMAE={rec['oos_session_mae']} "
                             f"SR1x={rec['oos_sr_1x']} SR2x={rec['oos_sr_2x']}",
                             flush=True,
                         )
+                        # Paired Aligned Post-Training measured from the EXACT SAME parent model!
+                        if stage_tag == "pretrain_model":
+                            post_rid = f"{rid}__posttrain_aligned"
+                            if post_rid not in done_ids:
+                                post_res = _run_aligned_posttraining_from_parent_npz(
+                                    npz_p,
+                                    npz_dir / mkt / f"{post_rid}.npz",
+                                    market=mkt,
+                                    regime=regime,
+                                    champion_id=cid,
+                                    record_id=post_rid,
+                                )
+                                pm = post_res["metrics"]
+                                parent_ck = ckpt_dir / rid / "last_checkpoint.pt"
+                                post_rec = dict(
+                                    rec,
+                                    record_id=post_rid,
+                                    ts_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+                                    stage="pretrain_plus_posttrain_aligned",
+                                    parent_record_id=rid,
+                                    parent_npz_sha256=rec["npz_sha256"],
+                                    parent_checkpoint_sha256=(
+                                        _sha256_file(parent_ck) if parent_ck.is_file() else ""
+                                    ),
+                                    posttrain_alignment=post_res["selected_posttrain_cfg"],
+                                    npz_filename=post_res["npz_path"].name,
+                                    npz_sha256=post_res["npz_sha256"],
+                                    delta_vs_pretrain_rank_ic=round(
+                                        float(pm["oos_rank_ic"]) - float(rec["oos_rank_ic"]), 5
+                                    ),
+                                    delta_vs_pretrain_sr_1x=round(
+                                        float(pm["oos_sr_1x"]) - float(rec["oos_sr_1x"]), 3
+                                    ),
+                                    delta_vs_pretrain_session_mae=round(
+                                        float(pm["oos_session_mae"])
+                                        - float(rec["oos_session_mae"]),
+                                        6,
+                                    ),
+                                    **pm,
+                                )
+                                _append_jsonl_gz_atomic(out_gz, post_rec)
+                                done_ids.add(post_rid)
+                                d_ic = float(post_rec["delta_vs_pretrain_rank_ic"])
+                                d_sr = float(post_rec["delta_vs_pretrain_sr_1x"])
+                                print(
+                                    f"[DGX-10H][POSTTRAIN-ALIGNED] {post_rid} | "
+                                    f"IC={pm['oos_rank_ic']} (d={d_ic:+.5f}) "
+                                    f"SR1x={pm['oos_sr_1x']} (d={d_sr:+.3f}) "
+                                    f"SessMAE={pm['oos_session_mae']}",
+                                    flush=True,
+                                )
                         gc.collect()
                         if dev.type == "cuda":
                             torch.cuda.empty_cache()
