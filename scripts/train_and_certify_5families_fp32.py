@@ -3286,6 +3286,7 @@ def save_canonical_20key_npz(
             ("p_noise", f"{pref}_p_noise"),
             ("z_noise_energy", f"{pref}_z_noise_energy"),
             ("gate_weight", f"{pref}_gate_weight"),
+            ("prob_up", f"{pref}_prob_up"),
         ):
             if opt_k in arr_map:
                 payload[out_k] = np.nan_to_num(

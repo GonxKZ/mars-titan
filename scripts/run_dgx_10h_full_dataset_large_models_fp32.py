@@ -426,13 +426,18 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
         ev_exp = np.asarray(z["ev_exp"], dtype=np.float32)
         ev_aid = np.asarray(z["ev_aid"], dtype=np.int64)
         ev_bounds = [(int(r[0]), int(r[1])) for r in np.asarray(z["ev_bounds"], dtype=np.int64)]
+        ev_prob = (
+            np.asarray(z["ev_prob_up"], dtype=np.float32) if "ev_prob_up" in z.files else None
+        )
         raw_nan_cnt = int(z["ev_raw_nan_count"]) if "ev_raw_nan_count" in z.files else 0
 
+    q_crossings = int(np.sum(np.diff(ev_q, axis=-1) < -1e-6)) if ev_q.ndim == 2 else 0
     rep = evaluate_granular_six_dimensions(
         y=ev_y,
         pred=ev_pred,
         bounds=ev_bounds,
         quantiles=ev_q,
+        probabilities=ev_prob,
         exposures=ev_exp,
         volatility=ev_vol,
         liquidity=ev_adv,
@@ -464,8 +469,13 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
         "oos_top_q_prec": round(float(d2.get("top_quintile_precision", 0.0)), 4),
         "oos_crps": round(float(d4["crps"]), 6),
         "oos_ece": round(float(d4["ece"]), 5),
+        "oos_brier": round(float(d4["brier"]), 5),
+        "oos_cov_80": round(float(d4.get("cov_80", 0.0)), 4),
+        "oos_cov_90": round(float(d4.get("cov_90", 0.0)), 4),
+        "oos_q_crossings": q_crossings,
         "oos_sr_1x": round(float(d6["net_sharpe_1x"]), 3),
         "oos_sr_2x": round(float(d6["net_sharpe_2x"]), 3),
+        "oos_sr_3x": round(float(d6["net_sharpe_3x"]), 3),
         "oos_max_dd_1x": round(float(d6["max_drawdown_1x"]), 4),
         "oos_turnover": round(float(d6["turnover_mean"]), 4),
         "oos_mean_gross": round(float(gross["oos_mean_gross_exposure"]), 4),
@@ -483,91 +493,25 @@ def _run_aligned_posttraining_from_parent_npz(
     champion_id: str,
     record_id: str,
 ) -> dict[str, Any]:
-    """Fit causal posttraining alignment STRICTLY on `cal`, apply to `eval`, save immutable NPZ."""
+    """Fit V12 Pareto Conformal Aligner STRICTLY on `cal`, apply to `eval`, save immutable NPZ."""
     import train_and_certify_5families_fp32 as s6
 
-    from mars_titan.models.baselines.master_cross_stock_sota import _average_ranks_np
+    from mars_titan.calibration.pareto_conformal_alignment_v12 import (
+        ParetoConformalPostTrainingAligner,
+    )
 
     with np.load(str(parent_npz), allow_pickle=False) as z:
         cal_raw = {k[4:]: np.asarray(z[k]) for k in z.files if k.startswith("cal_")}
         ev_raw = {k[3:]: np.asarray(z[k]) for k in z.files if k.startswith("ev_")}
 
-    def _transform_split(
-        arr: dict[str, np.ndarray], *, mix_rank: float, beta_amp: float, ema_alpha: float
-    ) -> np.ndarray:
-        pred = arr["pred"].astype(np.float64)
-        vol = np.maximum(arr["vol"].astype(np.float64), 1e-4)
-        aid = arr["aid"].astype(np.int64)
-        bounds = [(int(r[0]), int(r[1])) for r in arr["bounds"]]
-        out = np.zeros_like(pred)
-        prev_score: dict[int, float] = {}
-        for lo, hi in bounds:
-            if hi <= lo:
-                continue
-            ps = pred[lo:hi]
-            vs = vol[lo:hi]
-            ids = aid[lo:hi].tolist()
-            sd_p = float(np.std(ps))
-            p_z = (ps - float(np.mean(ps))) / max(sd_p, 1e-8)
-            r = _average_ranks_np(ps)
-            r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
-            blended = (1.0 - mix_rank) * p_z + mix_rank * (r_z / np.sqrt(vs / np.median(vs)))
-            # Causal asset-ID-aligned EMA smoothing for turnover reduction
-            smoothed = np.empty_like(blended)
-            for idx_i, k_id in enumerate(ids):
-                pv = prev_score.get(int(k_id))
-                val = (
-                    float(blended[idx_i])
-                    if pv is None
-                    else float((1.0 - ema_alpha) * pv + ema_alpha * blended[idx_i])
-                )
-                smoothed[idx_i] = val
-                prev_score[int(k_id)] = val
-            out[lo:hi] = smoothed * beta_amp
-        return out.astype(np.float32)
+    aligner = ParetoConformalPostTrainingAligner(
+        market=market,
+        gross_floor=MIN_GROSS_FLOOR,
+        enable_online_pid=True,
+    ).fit(cal_raw)
+    cal_post = aligner.transform(cal_raw, use_online_pid=False)
+    ev_post = aligner.transform(ev_raw, use_online_pid=True)
 
-    # Fit optimal scalar amplitude beta_amp strictly on `cal` via closed-form OLS
-    cal_y = cal_raw["y"].astype(np.float64)
-    cal_p = cal_raw["pred"].astype(np.float64)
-    cal_sd = max(float(np.std(cal_y)), 1e-4)
-    best_score = -1e9
-    best_cfg = (0.35, cal_sd * 0.15, 0.70)
-    for mix_r in (0.0, 0.35, 0.65):
-        for ema_a in (1.0, 0.70, 0.45):
-            cand_cal = _transform_split(cal_raw, mix_rank=mix_r, beta_amp=1.0, ema_alpha=ema_a)
-            denom = float(np.dot(cand_cal.astype(np.float64), cand_cal.astype(np.float64))) + 1e-8
-            beta_opt = float(
-                np.clip(np.dot(cand_cal.astype(np.float64), cal_y) / denom, 1e-5, 0.05)
-            )
-            cal_eval_p = (cand_cal.astype(np.float64) * beta_opt).astype(np.float32)
-            # Score strictly on `cal` (net Sharpe 1x + RankIC) — NEVER peeking at `eval`!
-            tmp_p = out_npz.with_name(f".cal_probe_{os.getpid()}.npz")
-            cal_probe = dict(cal_raw, pred=cal_eval_p)
-            s6.save_canonical_20key_npz(
-                tmp_p,
-                cal_arr=cal_probe,
-                ev_arr=cal_probe,
-                market=market,
-                regime=regime,
-                champion_id=champion_id,
-                record_id="cal_probe",
-                precision="fp32_strict",
-            )
-            m_cal = _audit_full_metrics(tmp_p, market=market)
-            tmp_p.unlink(missing_ok=True)
-            sc = float(m_cal["oos_sr_1x"]) + 20.0 * float(m_cal["oos_rank_ic"])
-            if sc > best_score and bool(m_cal["gross_floor_passed"]):
-                best_score = sc
-                best_cfg = (mix_r, beta_opt, ema_a)
-    _ = cal_p
-
-    mix_b, beta_b, ema_b = best_cfg
-    cal_post = dict(
-        cal_raw, pred=_transform_split(cal_raw, mix_rank=mix_b, beta_amp=beta_b, ema_alpha=ema_b)
-    )
-    ev_post = dict(
-        ev_raw, pred=_transform_split(ev_raw, mix_rank=mix_b, beta_amp=beta_b, ema_alpha=ema_b)
-    )
     saved_p = s6.save_canonical_20key_npz(
         out_npz,
         cal_arr=cal_post,
@@ -579,15 +523,11 @@ def _run_aligned_posttraining_from_parent_npz(
         precision="fp32_strict",
     )
     ev_metrics = _audit_full_metrics(saved_p, market=market)
+    assert aligner.params_ is not None
     return {
         "npz_path": saved_p,
         "npz_sha256": _sha256_file(saved_p),
-        "selected_posttrain_cfg": {
-            "mix_rank": mix_b,
-            "beta_amp": round(beta_b, 6),
-            "ema_alpha": ema_b,
-            "cal_selection_score": round(best_score, 4),
-        },
+        "selected_posttrain_cfg": aligner.params_.to_dict(),
         "metrics": ev_metrics,
     }
 

@@ -223,7 +223,9 @@ def _neutralize_session(
     x = np.nan_to_num(exposures.astype(np.float64), nan=0.0)
     x_aug = np.column_stack((np.ones(n, dtype=np.float64), x))
     k = x_aug.shape[1]
-    gram = x_aug.T @ x_aug + ridge_lambda * np.eye(k, dtype=np.float64)
+    pen = ridge_lambda * np.eye(k, dtype=np.float64)
+    pen[0, 0] = 0.0  # Unpenalized intercept guarantees exact shift invariance
+    gram = x_aug.T @ x_aug + pen
     try:
         beta = np.linalg.solve(gram, x_aug.T @ pred.astype(np.float64))
     except np.linalg.LinAlgError:
