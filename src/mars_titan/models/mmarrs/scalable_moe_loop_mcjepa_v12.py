@@ -159,7 +159,7 @@ class _SwiGLUExpert(nn.Module):
         with torch.no_grad():
             self.w_down.weight.mul_(float(res_scale))
 
-    def forward(self, x: torch.Tensor, *, update_bias: bool = True) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         g, u = self.w_gate_up(x).chunk(2, dim=-1)
         return self.w_down(F.silu(g) * u)
 

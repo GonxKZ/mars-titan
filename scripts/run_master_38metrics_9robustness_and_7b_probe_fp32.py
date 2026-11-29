@@ -182,6 +182,7 @@ def _discover_market_npzs(market: str, phase2_dir: Path) -> tuple[dict[str, Path
     v12_dir = phase2_dir / "v12_pareto_arena_fp32" / "npz" / market
     v125_dir = phase2_dir / "v12_5_mcjepa_moe_loop_fp32" / "npz" / market
     v126_dir = phase2_dir / "v12_6_dualpath_fp32" / "npz" / market
+    v127_dir = phase2_dir / "v12_7_dfl_sharpe_fp32" / "npz" / market
 
     if w11_dir.is_dir():
         for fp in sorted(w11_dir.glob("*.npz")):
@@ -234,6 +235,15 @@ def _discover_market_npzs(market: str, phase2_dir: Path) -> tuple[dict[str, Path
                 continue
             arm = "1926" if "1926" in fp.name else "2000"
             ours[f"V12_6_DUALPATH_{arm}"] = fp
+
+    if v127_dir.is_dir():
+        for fp in sorted(v127_dir.glob("v12_7__*__s*.npz")):
+            if "posttrain" in fp.name:
+                continue
+            parts = fp.stem.split("__")
+            tag = parts[1] if len(parts) > 1 else fp.stem
+            arm = "1926" if "1926" in fp.name else "2000"
+            ours[f"V12_7_{tag}_{arm}"] = fp
 
     return ours, rivals
 
