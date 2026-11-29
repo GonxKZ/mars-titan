@@ -65,7 +65,7 @@ MIN_GROSS_FLOOR = 0.65
 DEFAULT_CAMPAIGN_MODELS: tuple[dict[str, Any], ...] = (
     {
         "family": "F5_apex_agentic",
-        "champion_id": "F5_super_champ_apex_synthesis",
+        "champion_id": "F5_apex_synthesis",
         "candidate_dims": (512, 384, 256),
         "tabm_k": 16,
         "enable_apex": True,
@@ -81,7 +81,7 @@ DEFAULT_CAMPAIGN_MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "family": "F3_mmarrs_titan",
-        "champion_id": "F3_super_champ_apex_synthesis",
+        "champion_id": "F3_apex_synthesis",
         "candidate_dims": (512, 384, 256),
         "tabm_k": 16,
         "enable_apex": True,
@@ -97,7 +97,7 @@ DEFAULT_CAMPAIGN_MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "family": "F4_cognitive_core",
-        "champion_id": "F4_super_champ_apex_synthesis",
+        "champion_id": "F4_apex_synthesis",
         "candidate_dims": (512, 384, 256),
         "tabm_k": 16,
         "enable_apex": True,
@@ -105,7 +105,7 @@ DEFAULT_CAMPAIGN_MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "family": "F1_titans_mac",
-        "champion_id": "F1_super_champ_apex_synthesis",
+        "champion_id": "F1_apex_synthesis",
         "candidate_dims": (512, 384, 256),
         "tabm_k": 16,
         "enable_apex": True,
@@ -364,7 +364,7 @@ def _load_full_unreduced_splits(
     )
 
     # n_train_sessions=999999 -> ZERO truncation: 100% of available modern training history!
-    splits = w7.load_multiyear_d3_splits(
+    splits = w7.build_full_history_splits_from_panel(
         market=mkt,
         panel_pt=panel_pt,
         full_d3_mkt_dir=d3_mkt,
@@ -536,12 +536,19 @@ def main(argv: list[str] | None = None) -> int:
     ns = parse_args(argv)
     import train_and_certify_5families_fp32 as s6
 
-    from mars_titan.ops.blackwell_fp32_profile import resolve_blackwell_fp32_profile
+    from mars_titan.ops.blackwell_fp32_profile import (
+        apply_blackwell_fp32_profile,
+        build_blackwell_profile,
+    )
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    bw_profile = resolve_blackwell_fp32_profile("dgx_gb10" if dev.type == "cuda" else "cpu")
+    bw_profile = build_blackwell_profile(
+        "dgx_gb10" if dev.type == "cuda" else "cpu",
+        precision="fp32_strict",
+    )
+    apply_blackwell_fp32_profile(bw_profile)
 
     phase2_dir = Path(ns.phase2_dir)
     out_dir = Path(ns.out_dir)
@@ -560,8 +567,9 @@ def main(argv: list[str] | None = None) -> int:
     arms = [a.strip() for a in ns.dataset_arms.split(",") if a.strip()]
     done_ids = _load_done_ids(out_gz)
 
+    prof_lbl = getattr(bw_profile, "target", getattr(bw_profile, "precision", "fp32_strict"))
     print(
-        f"[DGX-10H][START] device={dev} profile={bw_profile.name} markets={markets} "
+        f"[DGX-10H][START] device={dev} profile={prof_lbl} markets={markets} "
         f"arms={arms} max_hours={ns.max_hours} strict_fp32=True",
         flush=True,
     )
