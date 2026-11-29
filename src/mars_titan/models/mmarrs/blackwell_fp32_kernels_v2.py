@@ -4897,9 +4897,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         triton.Config({"BLOCK_N": 512}, num_warps=8, num_stages=3),
     ]
 
+    # G03 fix: key ONLY on n_slices (not variable daily n_cols) to prevent autotune thrash!
     @triton.autotune(
         configs=_K3_SINGLE_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols"],
+        key=["n_slices"],
     )
     @triton.jit
     def _masked_robust_zscore_loss_fwd_autotuned(
@@ -4949,7 +4950,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SINGLE_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols"],
+        key=["n_slices"],
     )
     @triton.jit
     def _masked_robust_zscore_loss_bwd_autotuned(
@@ -5600,9 +5601,7 @@ def _launch_xsec_robust_loss_fwd(
     acc_dtype = torch.float64 if pred.dtype == torch.float64 else torch.float32
     target_ctas = 96 if disp.is_gb10 else 188
     split_block_n = 128
-    split_n = compute_xsec_split_n(
-        n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n
-    )
+    split_n = compute_xsec_split_n(n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n)
 
     p_c = pred.contiguous()
     y_c = target.contiguous()
@@ -5907,9 +5906,7 @@ def _launch_xsec_robust_loss_bwd(
     acc_dtype = torch.float64 if pred.dtype == torch.float64 else torch.float32
     target_ctas = 96 if disp.is_gb10 else 188
     split_block_n = 128
-    split_n = compute_xsec_split_n(
-        n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n
-    )
+    split_n = compute_xsec_split_n(n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n)
 
     p_c = pred.contiguous()
     y_c = target.contiguous()
@@ -6377,6 +6374,27 @@ def fused_masked_robust_zscore_huber_tail_loss(
         raise ValueError(f"reduction inválida {reduction!r}; válidas: ('mean', 'sum', 'none')")
     if pred.shape != target.shape:
         raise ValueError(f"pred {pred.shape} y target {target.shape} deben coincidir")
+    # G03 fix: validate device & optional mask/weight shapes upfront before Triton launch!
+    if pred.device != target.device:
+        raise ValueError(
+            f"pred ({pred.device}) y target ({target.device}) deben estar en el mismo dispositivo"
+        )
+    if valid_mask is not None:
+        if valid_mask.shape != pred.shape:
+            raise ValueError(f"valid_mask {valid_mask.shape} debe coincidir con pred {pred.shape}")
+        if valid_mask.device != pred.device:
+            raise ValueError(
+                f"valid_mask ({valid_mask.device}) debe coincidir con pred ({pred.device})"
+            )
+    if sample_weight is not None:
+        if sample_weight.shape != pred.shape:
+            raise ValueError(
+                f"sample_weight {sample_weight.shape} debe coincidir con pred {pred.shape}"
+            )
+        if sample_weight.device != pred.device:
+            raise ValueError(
+                f"sample_weight ({sample_weight.device}) debe coincidir con pred ({pred.device})"
+            )
 
     squeezed_1d = pred.ndim == 1
     if squeezed_1d:
@@ -6534,8 +6552,6 @@ class CarbonCrossSectionalRobustLoss(nn.Module):
             eps=self.eps,
             use_triton=self.use_triton,
         )
-
-
 
 
 # ======================================================================================
@@ -6910,13 +6926,7 @@ def _launch_rmsnorm_silu_gate_fwd(
     profile: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n_rows, dim = gate_2d.shape
-    can_triton = (
-        use_triton
-        and _HAS_TRITON
-        and gate_2d.is_cuda
-        and 1 <= dim <= 2048
-        and n_rows >= 1
-    )
+    can_triton = use_triton and _HAS_TRITON and gate_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
     if not can_triton:
         return _rmsnorm_silu_gate_differentiable_ref(gate_2d, up_2d, gamma, eps=eps)
 
@@ -6994,13 +7004,7 @@ def _launch_rmsnorm_silu_gate_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     n_rows, dim = gate_2d.shape
     acc_dtype = torch.float64 if gate_2d.dtype == torch.float64 else torch.float32
-    can_triton = (
-        use_triton
-        and _HAS_TRITON
-        and gate_2d.is_cuda
-        and 1 <= dim <= 2048
-        and n_rows >= 1
-    )
+    can_triton = use_triton and _HAS_TRITON and gate_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
 
     dgamma: torch.Tensor | None = None
     if need_dgamma and gamma is not None:
@@ -7148,13 +7152,9 @@ def _carbon_rmsnorm_silu_gate_bwd_bridge(
 
     if torch.is_grad_enabled():
         with torch.enable_grad():
-            y_g, _, _ = _rmsnorm_silu_gate_differentiable_ref(
-                gate_2d, up_2d, gamma, eps=ctx.eps
-            )
+            y_g, _, _ = _rmsnorm_silu_gate_differentiable_ref(gate_2d, up_2d, gamma, eps=ctx.eps)
             if gamma is not None:
-                dgate, dup, dgamma = _autograd_grad_filtered(
-                    y_g, grad_y, (gate_2d, up_2d, gamma)
-                )
+                dgate, dup, dgamma = _autograd_grad_filtered(y_g, grad_y, (gate_2d, up_2d, gamma))
             else:
                 dgate, dup = _autograd_grad_filtered(y_g, grad_y, (gate_2d, up_2d))
                 dgamma = None
@@ -7216,9 +7216,7 @@ def fused_rmsnorm_silu_gate(
 
     orig_shape = gate.shape
     need_grad = torch.is_grad_enabled() and (
-        gate.requires_grad
-        or up.requires_grad
-        or (gamma is not None and gamma.requires_grad)
+        gate.requires_grad or up.requires_grad or (gamma is not None and gamma.requires_grad)
     )
     if gate.numel() == 0:
         if need_grad:
@@ -7866,9 +7864,7 @@ def _launch_birkhoff_attnres_mix_fwd(
         )
 
     disp = get_dual_blackwell_dispatcher(streams.device, profile=profile)
-    cfg = disp.select_birkhoff_attnres_mix_config(
-        n_streams=n_streams, dim=dim, dtype=streams.dtype
-    )
+    cfg = disp.select_birkhoff_attnres_mix_config(n_streams=n_streams, dim=dim, dtype=streams.dtype)
     acc_dtype = torch.float64 if streams.dtype == torch.float64 else torch.float32
 
     s_c = streams.contiguous()
@@ -8566,9 +8562,9 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         rstd_eff = rstd_s / row_scale
 
         if HAS_GAMMA:
-            gam = tl.load(
-                gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last"
-            ).to(ACC_DTYPE)
+            gam = tl.load(gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last").to(
+                ACC_DTYPE
+            )
             y_val = h_hat * gam
         else:
             y_val = h_hat
@@ -8608,18 +8604,18 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
         x_acc = x_raw.to(ACC_DTYPE)
         is_fin = tl.abs(x_acc) < lim_t
-        dy_acc = tl.load(
-            dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first"
-        ).to(ACC_DTYPE)
-        h_hat = tl.load(
-            h_hat_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first"
-        ).to(ACC_DTYPE)
+        dy_acc = tl.load(dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            ACC_DTYPE
+        )
+        h_hat = tl.load(h_hat_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            ACC_DTYPE
+        )
         rstd_eff = tl.load(rstd_ptr + row).to(ACC_DTYPE)
 
         if HAS_GAMMA:
-            gam = tl.load(
-                gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last"
-            ).to(ACC_DTYPE)
+            gam = tl.load(gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last").to(
+                ACC_DTYPE
+            )
             gh = tl.where(mask, dy_acc * gam, zero)
         else:
             gh = tl.where(mask, dy_acc, zero)
@@ -8662,13 +8658,7 @@ def _launch_rmsnorm_fp32_fwd(
     profile: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n_rows, dim = x_2d.shape
-    can_triton = (
-        use_triton
-        and _HAS_TRITON
-        and x_2d.is_cuda
-        and 1 <= dim <= 2048
-        and n_rows >= 1
-    )
+    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
     if not can_triton:
         return _rmsnorm_fp32_differentiable_ref(x_2d, gamma, eps=eps)
 
@@ -8723,13 +8713,7 @@ def _launch_rmsnorm_fp32_bwd(
     if need_dgamma and gamma is not None:
         dgamma = (dy_2d.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(gamma.dtype)
 
-    can_triton = (
-        use_triton
-        and _HAS_TRITON
-        and x_2d.is_cuda
-        and 1 <= dim <= 2048
-        and n_rows >= 1
-    )
+    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
     if not can_triton:
         x_acc = x_2d.to(acc_dtype)
         is_fin = torch.isfinite(x_acc)
@@ -8985,13 +8969,14 @@ if _HAS_TRITON:
 
         x_raw = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
         r_raw = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
-        x_fin = (x_raw == x_raw) & (tl.abs(x_raw) < 3.4e38)
-        r_fin = (r_raw == r_raw) & (tl.abs(r_raw) < 3.4e38)
+        inf_f32 = float("inf")
+        x_fin = (x_raw == x_raw) & (tl.abs(x_raw) != inf_f32)
+        r_fin = (r_raw == r_raw) & (tl.abs(r_raw) != inf_f32)
         xf = tl.where(x_fin & mask, x_raw, 0.0)
         rf = tl.where(r_fin & mask, r_raw, 0.0)
 
         h = alpha * xf + rf
-        h_fin = (h == h) & (tl.abs(h) < 3.4e38)
+        h_fin = (h == h) & (tl.abs(h) != inf_f32)
         h = tl.where(h_fin & mask, h, 0.0)
 
         if SAVE_H:
@@ -9007,7 +8992,7 @@ if _HAS_TRITON:
         y = hs * rstd_s
         if HAS_GAMMA:
             g_raw = tl.load(gamma_ptr + offs, mask=mask, other=1.0).to(tl.float32)
-            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) < 3.4e38)
+            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) != inf_f32)
             gf = tl.where(g_fin & mask, g_raw, 0.0)
             y = y * gf
 
@@ -9018,6 +9003,8 @@ if _HAS_TRITON:
 
     @triton.jit
     def _residual_add_rmsnorm_fp32_bwd_kernel(
+        x_ptr,
+        res_ptr,
         h_ptr,
         gamma_ptr,
         rstd_ptr,
@@ -9039,10 +9026,20 @@ if _HAS_TRITON:
         offs = tl.arange(0, BLOCK_D)
         mask = offs < dim
         base = row * dim + offs
+        inf_f32 = float("inf")
+
+        x_raw = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        r_raw = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        x_fin = (x_raw == x_raw) & (tl.abs(x_raw) != inf_f32)
+        r_fin = (r_raw == r_raw) & (tl.abs(r_raw) != inf_f32)
+        xf = tl.where(x_fin & mask, x_raw, 0.0)
+        rf = tl.where(r_fin & mask, r_raw, 0.0)
+        h_raw_sum = alpha * xf + rf
+        h_fin = (h_raw_sum == h_raw_sum) & (tl.abs(h_raw_sum) != inf_f32)
 
         h = tl.load(h_ptr + base, mask=mask, other=0.0).to(tl.float32)
         dy_raw = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
-        dy_fin = (dy_raw == dy_raw) & (tl.abs(dy_raw) < 3.4e38)
+        dy_fin = (dy_raw == dy_raw) & (tl.abs(dy_raw) != inf_f32)
         dy = tl.where(dy_fin & mask, dy_raw, 0.0)
 
         rstd_s = tl.load(rstd_ptr + row).to(tl.float32)
@@ -9053,7 +9050,7 @@ if _HAS_TRITON:
 
         if HAS_GAMMA:
             g_raw = tl.load(gamma_ptr + offs, mask=mask, other=1.0).to(tl.float32)
-            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) < 3.4e38)
+            g_fin = (g_raw == g_raw) & (tl.abs(g_raw) != inf_f32)
             gf = tl.where(g_fin & mask, g_raw, 0.0)
             u = dy * gf
         else:
@@ -9063,11 +9060,14 @@ if _HAS_TRITON:
         dh = (rstd_s * inv_scale) * (u - h_hat * dot)
         if HAS_DH_EXT:
             dhe_raw = tl.load(dh_ext_ptr + base, mask=mask, other=0.0).to(tl.float32)
-            dhe_fin = (dhe_raw == dhe_raw) & (tl.abs(dhe_raw) < 3.4e38)
+            dhe_fin = (dhe_raw == dhe_raw) & (tl.abs(dhe_raw) != inf_f32)
             dh = dh + tl.where(dhe_fin & mask, dhe_raw, 0.0)
 
-        tl.store(dres_ptr + base, dh, mask=mask)
-        tl.store(dx_ptr + base, alpha * dh, mask=mask)
+        dh = tl.where(h_fin & mask, dh, 0.0)
+        dres_val = tl.where(r_fin & mask, dh, 0.0)
+        dx_val = tl.where(x_fin & mask, alpha * dh, 0.0)
+        tl.store(dres_ptr + base, dres_val, mask=mask)
+        tl.store(dx_ptr + base, dx_val, mask=mask)
 
 
 def _residual_add_rmsnorm_fp32_differentiable_ref(
@@ -9169,12 +9169,12 @@ def _launch_residual_add_rmsnorm_fp32_fwd(
             num_stages=num_stages,
         )
         return y, h, rstd, scale
-    return _residual_add_rmsnorm_fp32_differentiable_ref(
-        x_2d, res_2d, gamma, alpha=alpha, eps=eps
-    )
+    return _residual_add_rmsnorm_fp32_differentiable_ref(x_2d, res_2d, gamma, alpha=alpha, eps=eps)
 
 
 def _launch_residual_add_rmsnorm_fp32_bwd(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
     h_2d: torch.Tensor,
     gamma: torch.Tensor | None,
     rstd: torch.Tensor,
@@ -9210,6 +9210,8 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
             or h_2d.requires_grad
         )
     ):
+        xc = x_2d.contiguous()
+        rc = res_2d.contiguous()
         hc = h_2d.contiguous()
         dyc = dy_2d.contiguous()
         dhec = dh_ext_2d.contiguous() if dh_ext_2d is not None else dyc
@@ -9222,6 +9224,8 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
             prof_name = detect_carbon_hardware_profile(hc.device, override_profile=profile)
             num_stages = 3 if prof_name == "RTX_PRO_6000_SM120" else 2
             _residual_add_rmsnorm_fp32_bwd_kernel[(n_rows,)](
+                xc,
+                rc,
                 hc,
                 gc,
                 rstd.contiguous(),
@@ -9246,29 +9250,40 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
                 torch.isfinite(dyc), dyc, torch.zeros((), device=hc.device, dtype=torch.float32)
             )
             h_hat = (hc / scale.unsqueeze(-1)) * rstd.unsqueeze(-1)
-            dgamma = (dy_clean.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(
-                dtype=gamma.dtype
+            dgamma_raw = (
+                (dy_clean.to(torch.float64) * h_hat.to(torch.float64))
+                .sum(dim=0)
+                .to(dtype=gamma.dtype)
             )
+            dgamma = torch.where(torch.isfinite(gamma), dgamma_raw, torch.zeros_like(dgamma_raw))
         return dx, dres, dgamma
 
     calc_dt = torch.float64 if h_2d.dtype == torch.float64 else torch.float32
+    zero_s = torch.zeros((), device=h_2d.device, dtype=calc_dt)
+    x_fin = torch.isfinite(x_2d)
+    r_fin = torch.isfinite(res_2d)
+    xf_c = torch.where(x_fin, x_2d.to(dtype=calc_dt), zero_s)
+    rf_c = torch.where(r_fin, res_2d.to(dtype=calc_dt), zero_s)
+    h_fin = torch.isfinite(float(alpha) * xf_c + rf_c)
     hc = h_2d.to(dtype=calc_dt)
     dyc = torch.where(
         torch.isfinite(dy_2d),
         dy_2d.to(dtype=calc_dt),
-        torch.zeros((), device=h_2d.device, dtype=calc_dt),
+        zero_s,
     )
     sc = scale.to(dtype=calc_dt).unsqueeze(-1)
     rs = rstd.to(dtype=calc_dt).unsqueeze(-1)
     h_hat = (hc / sc) * rs
     if gamma is not None:
+        g_fin = torch.isfinite(gamma)
         gf = torch.where(
-            torch.isfinite(gamma),
+            g_fin,
             gamma.to(device=h_2d.device, dtype=calc_dt),
-            torch.zeros((), device=h_2d.device, dtype=calc_dt),
+            zero_s,
         )
         u = dyc * gf
     else:
+        g_fin = None
         u = dyc
     dot = (u * h_hat).mean(dim=-1, keepdim=True)
     dh = (rs / sc) * (u - h_hat * dot)
@@ -9276,15 +9291,23 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
         dhec = torch.where(
             torch.isfinite(dh_ext_2d),
             dh_ext_2d.to(dtype=calc_dt),
-            torch.zeros((), device=h_2d.device, dtype=calc_dt),
+            zero_s,
         )
         dh = dh + dhec
+    dh = torch.where(h_fin, dh, zero_s)
     if need_dres:
-        dres = dh.to(dtype=h_2d.dtype)
+        dres = torch.where(r_fin, dh, zero_s).to(dtype=h_2d.dtype)
     if need_dx:
-        dx = (float(alpha) * dh).to(dtype=h_2d.dtype)
+        dx = torch.where(x_fin, float(alpha) * dh, zero_s).to(dtype=h_2d.dtype)
     if need_dgamma and gamma is not None:
-        dgamma = (dyc.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(dtype=gamma.dtype)
+        dgamma_raw = (
+            (dyc.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(dtype=gamma.dtype)
+        )
+        dgamma = (
+            torch.where(g_fin, dgamma_raw, torch.zeros_like(dgamma_raw))
+            if g_fin is not None
+            else dgamma_raw
+        )
     return dx, dres, dgamma
 
 
@@ -9359,9 +9382,12 @@ def _carbon_residual_add_rmsnorm_fp32_bwd_bridge(
             y_r, h_r, _, _ = _residual_add_rmsnorm_fp32_differentiable_ref(
                 x_2d, res_2d, gamma, alpha=ctx.alpha, eps=ctx.eps
             )
-            outs: list[torch.Tensor] = [y_r]
-            grad_outs: list[torch.Tensor] = [dy_2d]
-            if dh_ext_2d is not None:
+            outs: list[torch.Tensor] = []
+            grad_outs: list[torch.Tensor] = []
+            if y_r.requires_grad:
+                outs.append(y_r)
+                grad_outs.append(dy_2d)
+            if dh_ext_2d is not None and h_r.requires_grad:
                 outs.append(h_r)
                 grad_outs.append(dh_ext_2d)
             req: list[torch.Tensor] = []
@@ -9371,9 +9397,9 @@ def _carbon_residual_add_rmsnorm_fp32_bwd_bridge(
                 req.append(res_2d)
             if need_dgamma and gamma is not None:
                 req.append(gamma)
-            grads = torch.autograd.grad(
-                outs, req, grad_outs, create_graph=True, allow_unused=True
-            )
+            if not outs or not req:
+                return None, None, None, None, None, None, None
+            grads = torch.autograd.grad(outs, req, grad_outs, create_graph=True, allow_unused=True)
             it = iter(grads)
             dx = next(it) if need_dx else None
             dres = next(it) if need_dres else None
@@ -9382,6 +9408,8 @@ def _carbon_residual_add_rmsnorm_fp32_bwd_bridge(
 
     prof = None if ctx.profile_code == "AUTO" else ctx.profile_code
     dx, dres, dgamma = _launch_residual_add_rmsnorm_fp32_bwd(
+        x_2d,
+        res_2d,
         h_2d,
         gamma,
         rstd,

@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -631,7 +632,24 @@ def load_library() -> ctypes.CDLL | None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if compiler is None:
         return None
-    key = hashlib.sha256(_C_SOURCE.encode("utf-8")).hexdigest()[:20]
+    # S04 fix: bind compiled cache artifact to source + ISA/machine + compiler identity + flags!
+    try:
+        comp_ver = subprocess.run(
+            [compiler, "--version"], capture_output=True, text=True, check=False
+        ).stdout.splitlines()[:1]
+    except OSError:
+        comp_ver = []
+    cache_sig = "|".join(
+        [
+            _C_SOURCE,
+            platform.machine(),
+            platform.system(),
+            str(compiler),
+            comp_ver[0] if comp_ver else "",
+            "-O3 -fno-fast-math -march=native -fopenmp -shared -fPIC",
+        ]
+    )
+    key = hashlib.sha256(cache_sig.encode("utf-8")).hexdigest()[:20]
     cache = _cache_dir()
     so_path = cache / f"posttraining_fast_{key}.so"
     try:

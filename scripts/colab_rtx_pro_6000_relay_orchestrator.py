@@ -240,6 +240,7 @@ def check_launcher_cli_parity(
         "stage6_full_wave7_parity": len(missing_s6) == 0,
     }
 
+
 # Suffixes/files explicitly mirrored back to Drive (plus any file inside run_output_dir)
 _EXCLUDE_SYNC_SUFFIXES = (".tmp", ".part", ".lock")
 _EXCLUDE_DIR_NAMES = ("__pycache__", "mps_runtime")
@@ -823,8 +824,10 @@ def compute_sm120_vram_packing_plan(
           `gpu_preload_sessions = False`, `max_allowed_vram_gb <= 54.0 GB` (reserving `>= 67 GiB`
           for Linux desktop/OS), and auto `gradient_checkpointing = True` for `US D >= 256`!
     """
-    if isinstance(target_vram_util, bool) or not math.isfinite(float(target_vram_util)) or not (
-        0.30 <= float(target_vram_util) <= 0.90
+    if (
+        isinstance(target_vram_util, bool)
+        or not math.isfinite(float(target_vram_util))
+        or not (0.30 <= float(target_vram_util) <= 0.90)
     ):
         raise ValueError(
             f"target_vram_util must be finite in [0.30, 0.90], got {target_vram_util!r}"
@@ -873,9 +876,9 @@ def compute_sm120_vram_packing_plan(
     weights_and_opt_gb = (4.0 * 4.0 * params_count) / float(1024**3)  # param+grad+m+v in FP32
     model_cpu_sd_gb = (4.0 * params_count) / float(1024**3)
     input_act_gb = (float(n_assets) * float(phys_dim) * 16.0 * 4.0) / float(1024**3)
-    act_no_ckpt_gb = (
-        float(n_assets) * float(d_val) * float(n_layers) * 240.0 * 4.0
-    ) / float(1024**3) + input_act_gb
+    act_no_ckpt_gb = (float(n_assets) * float(d_val) * float(n_layers) * 240.0 * 4.0) / float(
+        1024**3
+    ) + input_act_gb
     cuda_ctx_gb = 2.0
 
     def _worker_vram(use_grad_ckpt: bool) -> float:
@@ -888,9 +891,7 @@ def compute_sm120_vram_packing_plan(
     # Each of the W forked MPS worker OS processes allocates its own preload copy => W * preload!
     base_preload_gb = 2.2 if is_crypto else FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver][mkt_key]
     full_preload_gb = (
-        base_preload_gb
-        if is_small_mkt
-        else (base_preload_gb * max(1.0, float(n_assets) / 4213.0))
+        base_preload_gb if is_small_mkt else (base_preload_gb * max(1.0, float(n_assets) / 4213.0))
     )
     raw_preload_per_worker_gb = (
         full_preload_gb if gpu_preload_sessions else ZERO_COPY_STREAMING_VRAM_GB
@@ -1031,7 +1032,9 @@ def audit_node_artifact_completeness(run_dir: Path, *, market: str) -> dict[str,
         "market": market,
         "counts": counts,
         "has_checkpoints": (
-            counts["best_model_pt"] + counts["swa_model_pt"] + counts["last_checkpoint_pt"]
+            counts["best_model_pt"]
+            + counts["swa_model_pt"]
+            + counts["last_checkpoint_pt"]
             + counts["other_pt"]
         )
         > 0,
@@ -1089,9 +1092,7 @@ def estimate_node_campaign_budget(
     markets = ["US", "CN"] if eff_mkt == "ALL" else [eff_mkt]
     hw_target = "sm_121" if hardware == "dgx_gb10" else "sm_120"
     ccu_rate = 13.08 if hw_target == "sm_120" else 0.0
-    usable_vram_gb = (
-        SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else SM121_MAX_PACKED_VRAM_GB
-    )
+    usable_vram_gb = SM120_MAX_PACKED_VRAM_GB if hw_target == "sm_120" else SM121_MAX_PACKED_VRAM_GB
     base_ms_sess = 42.0 if hw_target == "sm_120" else 135.0
     assets_per_mkt = {"US": 4213, "CN": 810, "CRYPTO": 250}
 
@@ -1145,19 +1146,13 @@ def estimate_node_campaign_budget(
     n_frontier = 7 if (is_all_fams and suite == "full_tfm_ablation" and not innovations_off) else 0
     # 5 Wave-7F Interloop Variants across ALL 5 Families: F1_interloop..F5_apex_interloop
     eff_interloop = bool(enable_interloop and not innovations_off)
-    n_interloop = (
-        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_interloop) else 0
-    )
+    n_interloop = 5 if (is_all_fams and suite == "full_tfm_ablation" and eff_interloop) else 0
     # 5 Wave-8B Consciousness Variants across ALL 5 Families: F1_conscious..F5_apex_conscious
     eff_consciousness = bool(enable_consciousness and not innovations_off)
-    n_conscious = (
-        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_consciousness) else 0
-    )
+    n_conscious = 5 if (is_all_fams and suite == "full_tfm_ablation" and eff_consciousness) else 0
     # 5 Wave-8D Riemannian Gauge Variants across ALL 5 Families: F1_gauge..F5_apex_gauge
     eff_gauge = bool(enable_riemannian_gauge and not innovations_off)
-    n_gauge = (
-        5 if (is_all_fams and suite == "full_tfm_ablation" and eff_gauge) else 0
-    )
+    n_gauge = 5 if (is_all_fams and suite == "full_tfm_ablation" and eff_gauge) else 0
     # 6 Wave-11 SSPG-RS Apex Synthesis Variants + 1 OMNI 5-Family Flagship (#37)
     eff_apex_synthesis = bool(enable_apex_synthesis and not innovations_off)
     eff_completedp = bool(enable_completedp and not innovations_off)
@@ -1957,6 +1952,9 @@ class PeriodicAtomicSyncDaemon:
                     if self.effective_market in ("US", "CN")
                     else {}
                 )
+                art_complete = bool(art_audit.get("complete", True)) if art_audit else True
+                sha_verified_ok = bool(verified_ok)
+                verified_ok = bool(sha_verified_ok and art_complete)
                 manifest_payload = {
                     "schema_version": "2.1.0",
                     "generated_utc": utc_now_iso(),
@@ -1967,6 +1965,8 @@ class PeriodicAtomicSyncDaemon:
                     "sync_tag": tag,
                     "file_count": len(run_sync["entries"]),
                     "total_bytes": int(run_sync["total_bytes"]),
+                    "sha256_verified_ok": sha_verified_ok,
+                    "artifact_complete_ok": art_complete,
                     "verified_ok": verified_ok,
                     "mismatches": mismatches,
                     "optuna_journal": optuna_sync,
@@ -2235,9 +2235,7 @@ def build_launcher_command(
     eff_ceiling = int(
         cfg.max_epochs_safety if cfg.max_epochs_safety is not None else cfg.max_epochs
     )
-    supported_flags = (
-        None if strict_contract else introspect_launcher_flags(cfg.launcher_path)
-    )
+    supported_flags = None if strict_contract else introspect_launcher_flags(cfg.launcher_path)
 
     def _supports(flag: str) -> bool:
         if strict_contract or not supported_flags:
@@ -2338,9 +2336,7 @@ def build_launcher_command(
     else:
         if cfg.enable_jepa_pretrain:
             cmd.append("--enable-jepa-pretrain")
-        np_flag = (
-            "--enable-noise-purity" if cfg.enable_noise_purity else "--no-enable-noise-purity"
-        )
+        np_flag = "--enable-noise-purity" if cfg.enable_noise_purity else "--no-enable-noise-purity"
         if _supports(np_flag):
             cmd.append(np_flag)
         eff_neg_aware = (
@@ -2348,9 +2344,7 @@ def build_launcher_command(
             if enable_negative_aware_override is None
             else bool(enable_negative_aware_override)
         )
-        cmd.append(
-            "--enable-negative-aware" if eff_neg_aware else "--no-enable-negative-aware"
-        )
+        cmd.append("--enable-negative-aware" if eff_neg_aware else "--no-enable-negative-aware")
         w7_flag = (
             "--enable-wave7-noise-rejection"
             if cfg.enable_wave7_noise_rejection
@@ -2362,9 +2356,7 @@ def build_launcher_command(
         if _supports(il_flag):
             cmd.append(il_flag)
         con_flag = (
-            "--enable-consciousness"
-            if cfg.enable_consciousness
-            else "--no-enable-consciousness"
+            "--enable-consciousness" if cfg.enable_consciousness else "--no-enable-consciousness"
         )
         if _supports(con_flag):
             cmd.append(con_flag)
@@ -2376,18 +2368,14 @@ def build_launcher_command(
         if _supports(gau_flag):
             cmd.append(gau_flag)
         apex_flag = (
-            "--enable-apex-synthesis"
-            if cfg.enable_apex_synthesis
-            else "--no-enable-apex-synthesis"
+            "--enable-apex-synthesis" if cfg.enable_apex_synthesis else "--no-enable-apex-synthesis"
         )
         if _supports(apex_flag):
             cmd.append(apex_flag)
         cdp_flag = "--enable-completedp" if cfg.enable_completedp else "--no-enable-completedp"
         if _supports(cdp_flag):
             cmd.append(cdp_flag)
-        tf10_flag = (
-            "--enable-10tf-fusion" if cfg.enable_10tf_fusion else "--no-enable-10tf-fusion"
-        )
+        tf10_flag = "--enable-10tf-fusion" if cfg.enable_10tf_fusion else "--no-enable-10tf-fusion"
         if _supports(tf10_flag):
             cmd.append(tf10_flag)
         obs_flag = (
@@ -2704,9 +2692,7 @@ def build_suite_phases(
     manifest_dir = local_run_dir / "suite_manifests"
     w6c_env_on = "1" if cfg.enable_wave6c_post else "0"
     eff_3mem_full = (
-        cfg.include_3mem
-        if (cfg.node.startswith("node_f") and not cfg.include_3mem)
-        else True
+        cfg.include_3mem if (cfg.node.startswith("node_f") and not cfg.include_3mem) else True
     )
 
     if cfg.suite == "baselines_only" or cfg.innovations_off:
@@ -3126,17 +3112,13 @@ def verify_master_v8_dir(
                     f"FM-8 master v8 mismatch in {master_v8_dir}: "
                     f"found {other} manifest ({foreign.name}) while requesting {mkt_u}"
                 )
-            raise FileNotFoundError(
-                f"Master v8 manifest missing for {mkt_u} under {master_v8_dir}"
-            )
+            raise FileNotFoundError(f"Master v8 manifest missing for {mkt_u} under {master_v8_dir}")
         data = load_json_or_gz(found)
         if not isinstance(data, Mapping):
             raise ValueError(f"Malformed master v8 manifest: {found}")
         m_mkt = str(data.get("market", "")).strip().upper()
         if m_mkt != mkt_u:
-            raise ValueError(
-                f"FM-8 master v8 mismatch in {found}: market={m_mkt!r} != {mkt_u!r}"
-            )
+            raise ValueError(f"FM-8 master v8 mismatch in {found}: market={m_mkt!r} != {mkt_u!r}")
         raw_max_day = data.get("max_epoch_day")
         if (
             raw_max_day is None
@@ -3219,9 +3201,7 @@ def verify_master_v8_dir(
 
                 load_master_multimodal_v8_bundle(base, market=mkt_u)
             elif any(present_flags):
-                missing = [
-                    k for k, ok in zip(req_keys, present_flags, strict=True) if not ok
-                ]
+                missing = [k for k, ok in zip(req_keys, present_flags, strict=True) if not ok]
                 raise FileNotFoundError(
                     f"Master v8 bundle incomplete in {base}; missing files for keys={missing}"
                 )
@@ -3350,8 +3330,7 @@ def build_master_v9_command_for_node(
         if (materialization_root / "prepared-v3.1").is_dir():
             cmd.extend(["--materialization-root", str(materialization_root)])
         elif (
-            len(norm_mkts) == 1
-            and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
+            len(norm_mkts) == 1 and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
         ):
             cmd.extend(["--materialization-root", str(materialization_root / norm_mkts[0])])
     if external_multimodal_dir is not None:
@@ -3399,8 +3378,7 @@ def build_master_v8_command_for_node(
         if (materialization_root / "prepared-v3.1").is_dir():
             cmd.extend(["--materialization-root", str(materialization_root)])
         elif (
-            len(norm_mkts) == 1
-            and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
+            len(norm_mkts) == 1 and (materialization_root / norm_mkts[0] / "prepared-v3.1").is_dir()
         ):
             cmd.extend(["--materialization-root", str(materialization_root / norm_mkts[0])])
     if external_multimodal_dir is not None:
@@ -3925,11 +3903,7 @@ def run_relay_session(
                 if not phase_done:
                     break
             # Automatic Wave-7E Brutal Zero-Cheating Benchmark after clean phase completion
-            if (
-                status == "completed"
-                and cfg.run_brutal_benchmark
-                and not cfg.worker_cmd_override
-            ):
+            if status == "completed" and cfg.run_brutal_benchmark and not cfg.worker_cmd_override:
                 src_p = str(REPO_ROOT / "src")
                 if src_p not in sys.path:
                     sys.path.insert(0, src_p)
@@ -3979,9 +3953,7 @@ def run_relay_session(
             "enable_riemannian_gauge": bool(
                 cfg.enable_riemannian_gauge and not cfg.innovations_off
             ),
-            "enable_apex_synthesis": bool(
-                cfg.enable_apex_synthesis and not cfg.innovations_off
-            ),
+            "enable_apex_synthesis": bool(cfg.enable_apex_synthesis and not cfg.innovations_off),
             "enable_completedp": bool(cfg.enable_completedp and not cfg.innovations_off),
             "enable_10tf_fusion": bool(cfg.enable_10tf_fusion and not cfg.innovations_off),
             "enable_obsessive_quant_toolkit": bool(

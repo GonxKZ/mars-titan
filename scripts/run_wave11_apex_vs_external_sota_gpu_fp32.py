@@ -779,19 +779,37 @@ def compute_matched_vs_expanded_universe_attribution(
             cursor += len(local_keep)
 
     rep_a = evaluate_granular_six_dimensions(
-        y=a_y, pred=a_pred, bounds=a_bounds, volatility=a_vol, liquidity=a_adv,
-        exposures=a_exp, asset_ids=a_aid, market=mkt,
+        y=a_y,
+        pred=a_pred,
+        bounds=a_bounds,
+        volatility=a_vol,
+        liquidity=a_adv,
+        exposures=a_exp,
+        asset_ids=a_aid,
+        market=mkt,
     )
     rep_b_full = evaluate_granular_six_dimensions(
-        y=b_y, pred=b_pred, bounds=b_bounds, volatility=b_vol, liquidity=b_adv,
-        exposures=b_exp, asset_ids=b_aid, market=mkt,
+        y=b_y,
+        pred=b_pred,
+        bounds=b_bounds,
+        volatility=b_vol,
+        liquidity=b_adv,
+        exposures=b_exp,
+        asset_ids=b_aid,
+        market=mkt,
     )
 
     if keep_idx:
         idx = np.asarray(keep_idx, dtype=np.int64)
         rep_b_matched = evaluate_granular_six_dimensions(
-            y=b_y[idx], pred=b_pred[idx], bounds=matched_bounds, volatility=b_vol[idx],
-            liquidity=b_adv[idx], exposures=b_exp[idx], asset_ids=b_aid[idx], market=mkt,
+            y=b_y[idx],
+            pred=b_pred[idx],
+            bounds=matched_bounds,
+            volatility=b_vol[idx],
+            liquidity=b_adv[idx],
+            exposures=b_exp[idx],
+            asset_ids=b_aid[idx],
+            market=mkt,
         )
     else:
         rep_b_matched = rep_b_full
@@ -867,6 +885,8 @@ def extract_session_eval_series(
     net1_out: list[float] = []
     net2_out: list[float] = []
     prev_w: dict[int, float] = {}
+    prev_vol: dict[int, float] = {}
+    prev_adv: dict[int, float] = {}
 
     for lo, hi in bounds:
         if hi <= lo:
@@ -883,15 +903,30 @@ def extract_session_eval_series(
         wt = (z_s / denom) if denom > 1e-12 else np.zeros_like(ps)
         g_ret = float(np.dot(wt, ys))
 
+        # E04 fix: include exiting/delisted assets (`prev_w.keys() - curr_ids`) so liquidations
+        # pay exact spread, CN stamp tax, and Almgren-Chriss impact!
+        curr_id_set = {int(k) for k in ids}
         w_prev_al = np.array([prev_w.get(int(k), 0.0) for k in ids], dtype=np.float64)
         dw = np.abs(wt - w_prev_al)
         sell = np.maximum(w_prev_al - wt, 0.0)
         part = np.clip((dw * aum_usd) / advs, 0.0, 1.0)
         c_lin = float(np.sum(dw) * spread_rate + np.sum(sell) * stamp_rate)
         c_imp = float(np.sum(dw * impact_eta * vs * np.sqrt(part)))
+        for old_id, old_w in prev_w.items():
+            if old_id not in curr_id_set and abs(old_w) > 1e-12:
+                exit_dw = abs(old_w)
+                exit_sell = max(old_w, 0.0)
+                exit_v = prev_vol.get(old_id, 0.02)
+                exit_adv = prev_adv.get(old_id, 1e7)
+                exit_part = min(1.0, max(0.0, (exit_dw * aum_usd) / max(exit_adv, 1e4)))
+                c_lin += exit_dw * spread_rate + exit_sell * stamp_rate
+                c_imp += exit_dw * impact_eta * exit_v * math.sqrt(exit_part)
         c_tot = c_lin + c_imp
 
         prev_w = {int(k): float(wv) for k, wv in zip(ids, wt, strict=True)}
+        for k, vv, av in zip(ids, vs, advs, strict=True):
+            prev_vol[int(k)] = float(vv)
+            prev_adv[int(k)] = float(av)
         days_out.append(d_i)
         rics_out.append(_rank_ic_np(ps, ys))
         gross_out.append(g_ret)
@@ -941,9 +976,7 @@ def paired_block_bootstrap_comparison(
 
     n_days = len(c_pos)
     if n_days < 2:
-        raise ValueError(
-            f"Insufficient overlapping OOS sessions ({n_days}) for paired bootstrap"
-        )
+        raise ValueError(f"Insufficient overlapping OOS sessions ({n_days}) for paired bootstrap")
 
     ci_arr = np.asarray(c_pos, dtype=np.int64)
     ri_arr = np.asarray(r_pos, dtype=np.int64)
@@ -1056,13 +1089,14 @@ def compute_campaign_multiplicity_dsr(
                 trial_sharpes=trial_session_sharpes,
                 trial_sharpes_annualized=False,
             )
+            sr_thresh_sess = dsr_res.get("sr_threshold")
+            if sr_thresh_sess is None:
+                sr_thresh_sess = dsr_res.get("sr0") or 0.0
             out[rid] = {
                 "market": mkt,
                 "n_trials_campaign": n_total,
                 "dsr_multiplicity_adjusted": _safe_round(dsr_res.get("dsr"), 4),
-                "sr0_threshold_ann": _safe_round(
-                    (dsr_res.get("sr0") or 0.0) * math.sqrt(252.0), 3
-                ),
+                "sr0_threshold_ann": _safe_round(float(sr_thresh_sess) * math.sqrt(252.0), 3),
             }
     return out
 
@@ -1133,11 +1167,15 @@ def _load_splits_for_spec(
         sha_parts.append(str(splits["external_multimodal_sha256"]))
         splits["enrichment_mode"] = f"{splits['enrichment_mode']}+EXT40"
 
-    target_dir = (
-        dataset_continuous_dir
-        if (spec.dataset_arm == "v10_continuo" and dataset_continuous_dir is not None)
-        else dataset_modern_dir
-    )
+    if spec.dataset_arm == "v10_continuo":
+        if dataset_continuous_dir is None or not Path(dataset_continuous_dir).exists():
+            raise ValueError(
+                "M11 fail-closed: dataset_arm='v10_continuo' requires a valid "
+                "--dataset-continuous-dir (silent fallback to modern v10 directory is forbidden)."
+            )
+        target_dir = dataset_continuous_dir
+    else:
+        target_dir = dataset_modern_dir
     splits = s6.attach_master_v8_to_splits(splits, target_dir, market=mkt)
     sha_parts.append(str(splits["master_v8_sha256"]))
     arm_tag = "MASTER_V10_CONTINUO_1926" if spec.dataset_arm == "v10_continuo" else "MASTER_V10"
@@ -1253,9 +1291,7 @@ def run_single_wave11_trial(
                         if spec.source == "synthetic_smoke"
                         else None
                     )
-                    fit_info = mdl_b.fit(
-                        x_tr, y_tr, b_tr, x_va, y_va, b_va, hp_grid=hp_grid
-                    )
+                    fit_info = mdl_b.fit(x_tr, y_tr, b_tr, x_va, y_va, b_va, hp_grid=hp_grid)
                     cal_p = mdl_b.predict(x_ca)
                     ev_p = mdl_b.predict(x_ev)
 
@@ -1380,13 +1416,17 @@ def run_single_wave11_trial(
                         else None
                     ),
                     backbone_layers=(
-                        2 + int(spec.extra_depth_layers)
-                        if int(spec.extra_depth_layers) > 0
-                        else 0
+                        2 + int(spec.extra_depth_layers) if int(spec.extra_depth_layers) > 0 else 0
                     ),
                     gross_floor=float(gross_floor),
                     node_id=f"w11_{mkt.lower()}_{spec.dataset_arm}",
-                    record_id_prefix=f"w11_{spec.model_id}",
+                    # E01 fix: include track + closed-loop flag + dataset_arm + seed + epochs so
+                    # Track B and Track B2 NEVER collide on identical npz_filename!
+                    record_id_prefix=(
+                        f"w11_{spec.track}_{spec.model_id}_"
+                        f"cln{int(bool(spec.enable_closed_loop_noise_coupling))}_"
+                        f"{spec.dataset_arm}_e{int(spec.epochs)}_s{int(spec.seed)}"
+                    ),
                 )
             if (
                 raw_rec.get("allow_tf32") is not False
@@ -1475,25 +1515,130 @@ def build_track_c_statistical_summary(
                 return p
         return None
 
-    # Index records by (market, dataset_arm, model_id)
+    # E03 fix: cache NPZ series per (path, market), index by unique record_id AND preserve
+    # (market, arm, model_id, track) without silently clobbering Track B with Track B2, and
+    # compare against ALL 12 external SOTA rivals (`TRACK_A_RIVALS` + `TRACK_A2_SOTA_2024_2026`).
+    series_cache: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+
+    def _get_cached_series(p: Path, mkt: str) -> dict[str, np.ndarray]:
+        ck = (str(p.resolve()), mkt)
+        if ck not in series_cache:
+            series_cache[ck] = extract_session_eval_series(p, market=mkt)
+        return series_cache[ck]
+
+    def _paired_boot_cached(p_cand: Path, p_ref: Path, *, market: str) -> dict[str, Any]:
+        _ensure_paths()
+        from mars_titan.evaluation.paired_comparisons import circular_block_indices
+
+        s_cand = _get_cached_series(p_cand, market)
+        s_ref = _get_cached_series(p_ref, market)
+        ref_idx_by_day = {int(d): i for i, d in enumerate(s_ref["days"].tolist())}
+        c_pos: list[int] = []
+        r_pos: list[int] = []
+        for ci, d in enumerate(s_cand["days"].tolist()):
+            ri = ref_idx_by_day.get(int(d))
+            if ri is not None:
+                c_pos.append(ci)
+                r_pos.append(ri)
+        n_days = len(c_pos)
+        if n_days < 2:
+            raise ValueError(
+                f"Insufficient overlapping OOS sessions ({n_days}) for paired bootstrap"
+            )
+        ci_arr = np.asarray(c_pos, dtype=np.int64)
+        ri_arr = np.asarray(r_pos, dtype=np.int64)
+        eff_block = max(1, min(int(block_len), n_days))
+        rng = np.random.default_rng(int(seed))
+        boot_idx = circular_block_indices(rng, int(n_boot), n_days, eff_block)
+        ic_c, ic_r = s_cand["rank_ic"][ci_arr], s_ref["rank_ic"][ri_arr]
+        n1_c, n1_r = s_cand["net_ret_1x"][ci_arr], s_ref["net_ret_1x"][ri_arr]
+        n2_c, n2_r = s_cand["net_ret_2x"][ci_arr], s_ref["net_ret_2x"][ri_arr]
+
+        def _sum_delta(point: float, draws: np.ndarray, nd: int = 5) -> dict[str, Any]:
+            lo = float(np.quantile(draws, 0.025))
+            hi = float(np.quantile(draws, 0.975))
+            p_pos = float(np.mean(draws <= 0.0))
+            p_neg = float(np.mean(draws >= 0.0))
+            p_val = min(1.0, 2.0 * min(p_pos, p_neg))
+            if lo > 0.0:
+                outcome, ci_label = "WIN", "WIN_CI95"
+            elif hi < 0.0:
+                outcome, ci_label = "LOSS", "LOSS_CI95"
+            else:
+                outcome, ci_label = "TIE", "INCONCLUSIVE_CI95"
+            point_dir = "WIN" if point > 1e-12 else ("LOSS" if point < -1e-12 else "TIE")
+            return {
+                "delta": round(float(point), nd),
+                "ci95_lo": round(lo, nd),
+                "ci95_hi": round(hi, nd),
+                "p_value": round(p_val, 4),
+                "ci_outcome": outcome,
+                "ci_significance": ci_label,
+                "point_outcome": point_dir,
+            }
+
+        def _boot_sr(rc: np.ndarray, rr: np.ndarray) -> np.ndarray:
+            c_b, r_b = rc[boot_idx], rr[boot_idx]
+            sd_c, sd_r = np.std(c_b, axis=1, ddof=1), np.std(r_b, axis=1, ddof=1)
+            ann = math.sqrt(252.0)
+            sr_c = np.where(sd_c > 1e-12, np.mean(c_b, axis=1) / np.maximum(sd_c, 1e-12) * ann, 0.0)
+            sr_r = np.where(sd_r > 1e-12, np.mean(r_b, axis=1) / np.maximum(sd_r, 1e-12) * ann, 0.0)
+            return sr_c - sr_r
+
+        d_ic = ic_c - ic_r
+        d_ret1 = (n1_c - n1_r) * 1e4
+        return {
+            "n_aligned_sessions": n_days,
+            "block_len": eff_block,
+            "n_boot": int(n_boot),
+            "rank_ic": _sum_delta(float(np.mean(d_ic)), d_ic[boot_idx].mean(axis=1), nd=5),
+            "net_sharpe_1x": _sum_delta(
+                _ann_sharpe(n1_c) - _ann_sharpe(n1_r), _boot_sr(n1_c, n1_r), nd=3
+            ),
+            "net_sharpe_2x": _sum_delta(
+                _ann_sharpe(n2_c) - _ann_sharpe(n2_r), _boot_sr(n2_c, n2_r), nd=3
+            ),
+            "net_ret_1x_bps": _sum_delta(
+                float(np.mean(d_ret1)), d_ret1[boot_idx].mean(axis=1), nd=3
+            ),
+        }
+
+    # Index records uniquely by (market, dataset_arm, model_id, track) AND keep a canonical
+    # parent/rival lookup preferring non-B2 baselines for clean parent references.
+    by_full_key: dict[tuple[str, str, str, str], Mapping[str, Any]] = {}
     by_key: dict[tuple[str, str, str], Mapping[str, Any]] = {}
     for rec in records:
-        key = (
-            str(rec.get("market", "US")).upper(),
-            str(rec.get("dataset_arm", "v10")).lower(),
-            str(rec.get("model_id", "")),
-        )
-        by_key[key] = rec
+        mkt_k = str(rec.get("market", "US")).upper()
+        arm_k = str(rec.get("dataset_arm", "v10")).lower()
+        mid_k = str(rec.get("model_id", ""))
+        trk_k = str(rec.get("track", ""))
+        by_full_key[(mkt_k, arm_k, mid_k, trk_k)] = rec
+        # Prefer Track A / A2 / B_family_parent / B_apex_synthesis as canonical reference
+        if (mkt_k, arm_k, mid_k) not in by_key or trk_k != "B2_wave11_v2":
+            by_key[(mkt_k, arm_k, mid_k)] = rec
+
+    all_external_rivals: tuple[str, ...] = (
+        "Zero",
+        "Ridge",
+        "Boosting",
+        "CompactTransformer",
+        "PatchTST_Lite",
+        "MASTER_CrossStock",
+        *TRACK_A2_SOTA_2024_2026,
+    )
 
     paired_comparisons: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str, str, str, str]] = set()
     wtl_counts = {"WIN": 0, "TIE": 0, "LOSS": 0}
     point_wtl_counts = {"WIN": 0, "TIE": 0, "LOSS": 0}
 
-    # 1. Parent vs *_apex_synthesis and Ablations, plus Track B vs Track A strong rivals
+    # 1. Parent vs *_apex_synthesis and Ablations, plus Track B/B2 vs ALL 12 external SOTA rivals
     for rec in records:
         mkt = str(rec.get("market", "US")).upper()
         arm = str(rec.get("dataset_arm", "v10")).lower()
         mid = str(rec.get("model_id", ""))
+        trk = str(rec.get("track", ""))
+        cand_rid = str(rec.get("record_id", f"{mkt}:{arm}:{mid}:{trk}"))
         p_cand = _resolve_npz(rec)
         if p_cand is None:
             continue
@@ -1501,27 +1646,24 @@ def build_track_c_statistical_summary(
         ref_ids: list[str] = []
         if rec.get("parent_model_id"):
             ref_ids.append(str(rec["parent_model_id"]))
-        if rec.get("track") in ("B_family_parent", "B_apex_synthesis", "B2_wave11_v2"):
-            for rival in (
-                "Ridge",
-                "Boosting",
-                "CompactTransformer",
-                "MASTER_CrossStock",
-                *TRACK_A2_SOTA_2024_2026,
-            ):
-                if (mkt, arm, rival) in by_key:
+        if trk in ("B_family_parent", "B_apex_synthesis", "B2_wave11_v2"):
+            for rival in all_external_rivals:
+                if (mkt, arm, rival) in by_key and rival not in ref_ids:
                     ref_ids.append(rival)
 
         for ref_id in ref_ids:
             ref_rec = by_key.get((mkt, arm, ref_id))
             if ref_rec is None:
                 continue
+            ref_rid = str(ref_rec.get("record_id", f"{mkt}:{arm}:{ref_id}"))
+            pair_key = (mkt, arm, cand_rid, ref_rid, trk)
+            if pair_key in seen_pairs or cand_rid == ref_rid:
+                continue
+            seen_pairs.add(pair_key)
             p_ref = _resolve_npz(ref_rec)
             if p_ref is None:
                 continue
-            boot = paired_block_bootstrap_comparison(
-                p_cand, p_ref, market=mkt, block_len=block_len, n_boot=n_boot, seed=seed
-            )
+            boot = _paired_boot_cached(p_cand, p_ref, market=mkt)
             ci_out = str(boot["rank_ic"]["ci_outcome"])
             pt_out = str(boot["rank_ic"]["point_outcome"])
             wtl_counts[ci_out] = wtl_counts.get(ci_out, 0) + 1
@@ -1530,7 +1672,10 @@ def build_track_c_statistical_summary(
                 {
                     "market": mkt,
                     "dataset_arm": arm,
+                    "candidate_track": trk,
+                    "candidate_record_id": cand_rid,
                     "candidate": mid,
+                    "reference_record_id": ref_rid,
                     "reference": ref_id,
                     "bootstrap": boot,
                 }
@@ -1553,9 +1698,7 @@ def build_track_c_statistical_summary(
         "schema_version": "wave11_apex_vs_external_sota_summary_v1",
         "generated_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "apex_synthesis_probe": {
-            k: v
-            for k, v in probe_apex_synthesis_availability().items()
-            if k != "module"
+            k: v for k, v in probe_apex_synthesis_availability().items() if k != "module"
         },
         "total_trials": len(records),
         "bootstrap_config": {"block_len": int(block_len), "n_boot": int(n_boot), "seed": int(seed)},
@@ -1708,12 +1851,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Orchestrator (or --smoke)
     tracks = [t.strip().upper() for t in str(ns.tracks).split(",") if t.strip()]
-    markets = ["US"] if ns.smoke and ns.markets == "US,CN" else [
-        m.strip().upper() for m in str(ns.markets).split(",") if m.strip()
-    ]
-    arms = ["v10", "v10_continuo"] if ns.smoke and ns.dataset_arms == "v10" else [
-        a.strip().lower() for a in str(ns.dataset_arms).split(",") if a.strip()
-    ]
+    markets = (
+        ["US"]
+        if ns.smoke and ns.markets == "US,CN"
+        else [m.strip().upper() for m in str(ns.markets).split(",") if m.strip()]
+    )
+    arms = (
+        ["v10", "v10_continuo"]
+        if ns.smoke and ns.dataset_arms == "v10"
+        else [a.strip().lower() for a in str(ns.dataset_arms).split(",") if a.strip()]
+    )
     specs = build_wave11_campaign_specs(
         markets=markets,
         dataset_arms=arms,

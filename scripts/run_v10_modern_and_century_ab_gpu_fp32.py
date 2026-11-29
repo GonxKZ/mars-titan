@@ -92,9 +92,7 @@ def build_v10_all5fam_specs(
         regime = "CN_2013" if mkt == "CN" else "US_2013"
         rhl_256 = 756 if mkt == "CN" else 1260
         cont_rhl = (
-            rhl_256
-            if int(continuo_recency_half_life) < 0
-            else int(continuo_recency_half_life)
+            rhl_256 if int(continuo_recency_half_life) < 0 else int(continuo_recency_half_life)
         )
         for cid, tag, use_w7 in d128_families:
             pid = f"{mkt}2023_D128_{tag}_s42"
@@ -238,11 +236,15 @@ def run_single_v10_trial(
         sha_parts.append(str(splits["external_multimodal_sha256"]))
         splits["enrichment_mode"] = f"{splits['enrichment_mode']}+EXT40"
 
-    target_dir = (
-        dataset_continuous_dir
-        if (spec.dataset_arm == "v10_continuo" and dataset_continuous_dir is not None)
-        else dataset_modern_dir
-    )
+    if spec.dataset_arm == "v10_continuo":
+        if dataset_continuous_dir is None or not Path(dataset_continuous_dir).exists():
+            raise ValueError(
+                "M11 fail-closed: dataset_arm='v10_continuo' requires a valid "
+                "--dataset-continuous-dir (silent fallback to modern v10 is forbidden)."
+            )
+        target_dir = dataset_continuous_dir
+    else:
+        target_dir = dataset_modern_dir
     # attach_master_v8_to_splits automatically detects `continuous_century_extension` when pointing
     # at dataset_v10_continuo_1926_2023 and prepends unbroken 1926-1999 sessions with ZERO cut!
     splits = s6.attach_master_v8_to_splits(splits, target_dir, market=mkt)

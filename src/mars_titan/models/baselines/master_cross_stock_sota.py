@@ -45,17 +45,17 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-QUANTILE_LEVELS_9: tuple[float, ...] = (0.05, 0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95)
+QUANTILE_LEVELS_9: tuple[float, ...] = (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
 _QUANTILE_Z_9: tuple[float, ...] = (
+    -2.3263479,
     -1.6448536,
     -1.2815516,
-    -0.8416212,
-    -0.3853205,
+    -0.6744898,
     0.0,
-    0.3853205,
-    0.8416212,
+    0.6744898,
     1.2815516,
     1.6448536,
+    2.3263479,
 )
 
 
@@ -1247,9 +1247,9 @@ class PatchTSTSOTA(_CausalAssetHistoryMixin, nn.Module):
         h_mid = F.gelu(self.pre_proj(self.in_norm(x_seq)))  # [T, N, d_mid]
         h_ndt = h_mid.permute(1, 2, 0)  # [N, d_mid, T]
         p_loc = self._causal_conv1d(self.patch_local, h_ndt, self.patch_len - 1).transpose(1, 2)
-        p_dil = self._causal_conv1d(
-            self.patch_dilated, h_ndt, 2 * (self.patch_len - 1)
-        ).transpose(1, 2)
+        p_dil = self._causal_conv1d(self.patch_dilated, h_ndt, 2 * (self.patch_len - 1)).transpose(
+            1, 2
+        )
         gate = torch.sigmoid(self.patch_gate(torch.cat([p_loc, p_dil], dim=-1)))
         h_ntd = gate * p_loc + (1.0 - gate) * p_dil
         pos = _sinusoidal_positions(t_len, self.d_model, device=h_ntd.device, dtype=h_ntd.dtype)
@@ -1388,9 +1388,7 @@ class TimeMixerSOTA(_CausalAssetHistoryMixin, nn.Module):
                 for _ in range(max(1, int(n_layers)))
             ]
         )
-        self.fmm_projs = nn.ModuleList(
-            [nn.Linear(self.d_model, self.d_model) for _ in self.scales]
-        )
+        self.fmm_projs = nn.ModuleList([nn.Linear(self.d_model, self.d_model) for _ in self.scales])
         self.fmm_logits = nn.Parameter(torch.zeros(len(self.scales), dtype=torch.float32))
         self.readout = _CalibratedAlphaReadout(self.d_model, n_horizons=self.n_horizons)
 
@@ -1426,9 +1424,7 @@ class TimeMixerSOTA(_CausalAssetHistoryMixin, nn.Module):
             xs = blk(xs)
 
         w_scale = F.softmax(self.fmm_logits.to(device=h0.device, dtype=h0.dtype), dim=0)
-        h_mix = sum(
-            w_scale[m] * self.fmm_projs[m](xs[m]) for m in range(len(self.scales))
-        )
+        h_mix = sum(w_scale[m] * self.fmm_projs[m](xs[m]) for m in range(len(self.scales)))
         assert isinstance(h_mix, torch.Tensor)
         h_out = h_mix.transpose(0, 1)  # [T, N, D]
 
@@ -1495,8 +1491,10 @@ class _SelectiveSSMBlock(nn.Module):
         # Input-dependent selective projections: (delta_raw, B, C)
         self.x_proj = nn.Linear(self.d_inner, self.d_inner + 2 * self.d_state, bias=True)
         # HiPPO-inspired diagonal log-decay A = -exp(A_log)
-        a_init = torch.arange(1, self.d_state + 1, dtype=torch.float32).unsqueeze(0).expand(
-            self.d_inner, -1
+        a_init = (
+            torch.arange(1, self.d_state + 1, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand(self.d_inner, -1)
         )
         self.A_log = nn.Parameter(torch.log(a_init))
         self.D_skip = nn.Parameter(torch.ones(self.d_inner, dtype=torch.float32))
@@ -1519,9 +1517,7 @@ class _SelectiveSSMBlock(nn.Module):
 
         # Selective input-dependent parameters (Delta_t, B_t, C_t)
         proj = self.x_proj(u)
-        dt_raw, b_sel, c_sel = torch.split(
-            proj, [self.d_inner, self.d_state, self.d_state], dim=-1
-        )
+        dt_raw, b_sel, c_sel = torch.split(proj, [self.d_inner, self.d_state, self.d_state], dim=-1)
         delta = F.softplus(dt_raw).clamp(min=1e-4, max=2.0)  # [N, T, d_inner]
         a_neg = -torch.exp(self.A_log.to(device=u.device, dtype=u.dtype).clamp(min=-4.0, max=4.0))
 
@@ -1656,6 +1652,27 @@ class MambaStockSOTA(_CausalAssetHistoryMixin, nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _average_ranks_np(v: np.ndarray) -> np.ndarray:
+    """Exact mid-rank (average rank) handling ties so Spearman Rank IC is row-order invariant."""
+    n = len(v)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    order = np.argsort(v, kind="mergesort")
+    sv = v[order]
+    chg = np.empty(n + 1, dtype=bool)
+    chg[0] = True
+    chg[-1] = True
+    if n > 1:
+        chg[1:-1] = sv[1:] != sv[:-1]
+    idx = np.nonzero(chg)[0]
+    counts = np.diff(idx)
+    avg_vals = 0.5 * (idx[:-1] + idx[1:] - 1).astype(np.float64)
+    ranks_sorted = np.repeat(avg_vals, counts)
+    out = np.empty(n, dtype=np.float64)
+    out[order] = ranks_sorted
+    return out
+
+
 def _rank_ic_np(pred: np.ndarray, y: np.ndarray) -> float:
     p = np.asarray(pred, dtype=np.float64)
     t = np.asarray(y, dtype=np.float64)
@@ -1665,8 +1682,8 @@ def _rank_ic_np(pred: np.ndarray, y: np.ndarray) -> float:
     p_ok, t_ok = p[ok], t[ok]
     if float(np.std(p_ok)) <= 1e-12 or float(np.std(t_ok)) <= 1e-12:
         return 0.0
-    rp = np.argsort(np.argsort(p_ok, kind="stable")).astype(np.float64)
-    rt = np.argsort(np.argsort(t_ok, kind="stable")).astype(np.float64)
+    rp = _average_ranks_np(p_ok)
+    rt = _average_ranks_np(t_ok)
     rp -= rp.mean()
     rt -= rt.mean()
     den = float(np.sqrt(np.sum(rp * rp) * np.sum(rt * rt)))
@@ -1676,11 +1693,7 @@ def _rank_ic_np(pred: np.ndarray, y: np.ndarray) -> float:
 def _session_mean_rank_ic(
     pred: np.ndarray, y: np.ndarray, bounds: Sequence[tuple[int, int]]
 ) -> float:
-    ics = [
-        _rank_ic_np(pred[lo:hi], y[lo:hi])
-        for lo, hi in bounds
-        if (hi - lo) >= 5
-    ]
+    ics = [_rank_ic_np(pred[lo:hi], y[lo:hi]) for lo, hi in bounds if (hi - lo) >= 5]
     return float(np.mean(ics)) if ics else 0.0
 
 
@@ -1855,10 +1868,14 @@ class BoostingCrossSectionBaseline:
             y_tr = y_tr[-self.max_rows_subsample :]
 
         self._y_scale = max(float(np.std(y_train)), 1e-4)
-        grid = list(hp_grid) if hp_grid is not None else [
-            {"max_depth": 4, "learning_rate": 0.05, "n_estimators": 80, "l2_reg": 5.0},
-            {"max_depth": 6, "learning_rate": 0.03, "n_estimators": 120, "l2_reg": 10.0},
-        ]
+        grid = (
+            list(hp_grid)
+            if hp_grid is not None
+            else [
+                {"max_depth": 4, "learning_rate": 0.05, "n_estimators": 80, "l2_reg": 5.0},
+                {"max_depth": 6, "learning_rate": 0.03, "n_estimators": 120, "l2_reg": 10.0},
+            ]
+        )
 
         best_score = -1e9
         best_hp: dict[str, Any] = dict(grid[0])
@@ -1948,14 +1965,28 @@ def extract_session_feature_tensors(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build strict-FP32 ``(X_asset [N, F], market_ctx [M])`` from a canonical session dict."""
     dev = torch.device("cpu") if device is None else torch.device(device)
+    mm_raw = session.get("modality_mask")
+    mm_t = (
+        mm_raw.to(device=dev, dtype=torch.float32)
+        if isinstance(mm_raw, torch.Tensor) and mm_raw.ndim == 2
+        else None
+    )
+    mod_idx_map = {"prices": 0, "fundamentals": 1, "news": 3, "charts": 4}
     parts: list[torch.Tensor] = []
     for key in ("prices", "fundamentals", "news", "charts", "physics_v4"):
         val = session.get(key)
         if isinstance(val, torch.Tensor) and val.ndim == 2:
-            parts.append(_sanitize_fp32(val.to(device=dev, dtype=torch.float32)))
-    mm = session.get("modality_mask")
-    if isinstance(mm, torch.Tensor) and mm.ndim == 2:
-        parts.append(mm.to(device=dev, dtype=torch.float32))
+            t_clean = _sanitize_fp32(val.to(device=dev, dtype=torch.float32))
+            m_col = mod_idx_map.get(key)
+            if mm_t is not None and m_col is not None and int(mm_t.shape[1]) > m_col:
+                t_clean = torch.where(
+                    mm_t[:, m_col : m_col + 1] > 0.5,
+                    t_clean,
+                    torch.zeros_like(t_clean),
+                )
+            parts.append(t_clean)
+    if mm_t is not None:
+        parts.append(mm_t)
     if not parts:
         raise ValueError("Session dictionary contains no valid 2D feature tensors")
     x_asset = torch.cat(parts, dim=-1)
@@ -1966,18 +1997,14 @@ def extract_session_feature_tensors(
         if isinstance(val, torch.Tensor):
             t_val = _sanitize_fp32(val.to(device=dev, dtype=torch.float32))
             pooled = (
-                t_val.mean(dim=0)
-                if t_val.ndim == 2 and t_val.shape[0] > 0
-                else t_val.reshape(-1)
+                t_val.mean(dim=0) if t_val.ndim == 2 and t_val.shape[0] > 0 else t_val.reshape(-1)
             )
             ctx_parts.append(pooled)
     if ctx_parts:
         m_ctx = torch.cat(ctx_parts, dim=-1)
     else:
         m_ctx = (
-            x_asset.mean(dim=0)
-            if x_asset.shape[0] > 0
-            else x_asset.new_zeros((x_asset.shape[-1],))
+            x_asset.mean(dim=0) if x_asset.shape[0] > 0 else x_asset.new_zeros((x_asset.shape[-1],))
         )
     return x_asset, m_ctx
 
@@ -2228,6 +2255,20 @@ def train_pytorch_baseline_on_splits(
                     huber_delta=cfg.huber_delta,
                     rank_weight=cfg.rank_weight,
                 )
+                q_pred = out.get("quantiles")
+                if (
+                    isinstance(q_pred, torch.Tensor)
+                    and q_pred.ndim == 2
+                    and int(q_pred.shape[1]) == len(QUANTILE_LEVELS_9)
+                ):
+                    ok_q = torch.isfinite(y1) & torch.isfinite(q_pred).all(dim=-1)
+                    if bool(ok_q.any()):
+                        taus = torch.tensor(
+                            QUANTILE_LEVELS_9, device=dev, dtype=torch.float32
+                        ).unsqueeze(0)
+                        diff_q = y1[ok_q].unsqueeze(-1) - q_pred[ok_q]
+                        pinball = torch.maximum(taus * diff_q, (taus - 1.0) * diff_q).mean()
+                        loss = loss + 0.25 * pinball
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
                     model.parameters(), max_norm=float(cfg.grad_clip_norm)

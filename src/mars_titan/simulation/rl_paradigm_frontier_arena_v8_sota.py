@@ -681,12 +681,18 @@ def load_real_pre2024_market_splits(
     )
 
     # Strictly causal returns:
-    #   day_ret[t] = realized return ON day t (known at close of t)
+    #   day_ret[t] = realized simple close-to-close return ON day t (known at close of t)
+    #   `ret_overnight_1d` and `ret_intraday_1d` are log returns -> exact simple return is expm1!
     #   realized_returns[t] = day_ret[t + 1] (realized strictly AFTER decision at close of t!)
     r_on_all = np.clip(d3_sel[:, :, i_on], -0.25, 0.25)
     r_id_all = np.clip(d3_sel[:, :, i_id], -0.25, 0.25)
-    day_ret = np.clip((1.0 + r_on_all) * (1.0 + r_id_all) - 1.0, -0.25, 0.25).astype(np.float32)
-    active_all = ((np.abs(r_on_all) > 1e-12) | (np.abs(r_id_all) > 1e-12)).astype(np.float32)
+    day_ret = np.clip(
+        np.expm1(r_on_all.astype(np.float64) + r_id_all.astype(np.float64)), -0.25, 0.25
+    ).astype(np.float32)
+    raw_active = (np.abs(r_on_all) > 1e-12) | (np.abs(r_id_all) > 1e-12)
+    if i_dvol is not None:
+        raw_active = raw_active | (np.abs(d3_sel[:, :, i_dvol]) > 1e-12)
+    active_all = raw_active.astype(np.float32)
 
     # Causal rolling 21-day physical daily volatility sigma_phys[t] using strictly <= t returns!
     win = 21

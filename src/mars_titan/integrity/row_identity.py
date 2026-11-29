@@ -114,6 +114,8 @@ def inspect_table(table, segment, markets, dropped=()):
     nulls = sum(table.column(name).null_count for name in COLUMNS)
     if nulls:
         return dict(rows=table.num_rows, null_values=nulls, passed=False)
+    raw_moments = table.column("prediction_at").cast(pa.int64()).to_numpy()
+    raw_rows_in_2024 = int(np.count_nonzero(raw_moments >= _microseconds(FINAL_TEST_START)))
     table, excluded = kept_rows(table, dropped)
     digest, ordered = row_digest(table)
     moments = ordered.column("prediction_at").cast(pa.int64()).to_numpy()
@@ -121,6 +123,7 @@ def inspect_table(table, segment, markets, dropped=()):
     market = ordered.column("market").to_numpy(zero_copy_only=False)
     defects = dict(
         rows_in_2024=int(np.count_nonzero(moments >= _microseconds(FINAL_TEST_START))),
+        rows_in_2024_raw=raw_rows_in_2024,
         rows_outside_segment=int(np.count_nonzero((moments < start) | (moments >= end))),
         rows_outside_scope=int(np.count_nonzero(~np.isin(market, list(markets)))),
         duplicated_rows=_duplicates(ordered),

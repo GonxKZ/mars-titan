@@ -543,10 +543,35 @@ def evaluate_granular_six_dimensions(
     n = len(y_arr)
     err = y_arr - p_arr
 
-    # --- DIM 1: Valor puntual y precio reconstruido ---
+    # --- DIM 1: Valor puntual, error por sesión (Entregable 2) y clasificación ---
     mae = float(np.mean(np.abs(err)))
     medae = float(np.median(np.abs(err)))
     rmse = float(np.sqrt(np.mean(err * err)))
+    sess_maes = [float(np.mean(np.abs(err[lo:hi]))) for lo, hi in bounds if hi > lo]
+    sess_rmses = [float(np.sqrt(np.mean(err[lo:hi] * err[lo:hi]))) for lo, hi in bounds if hi > lo]
+    session_mae = float(np.mean(sess_maes)) if sess_maes else mae
+    session_rmse = float(np.mean(sess_rmses)) if sess_rmses else rmse
+    # Métricas de clasificación direccional (y > 0 vs pred > 0) sin alucinación
+    y_pos = y_arr > 0.0
+    p_pos = p_arr > 0.0
+    cls_tp = int(np.sum(p_pos & y_pos))
+    cls_fp = int(np.sum(p_pos & (~y_pos)))
+    cls_fn = int(np.sum((~p_pos) & y_pos))
+    cls_tn = int(np.sum((~p_pos) & (~y_pos)))
+    precision_pos = float(cls_tp / max(cls_tp + cls_fp, 1)) if (cls_tp + cls_fp) > 0 else 0.0
+    recall_pos = float(cls_tp / max(cls_tp + cls_fn, 1)) if (cls_tp + cls_fn) > 0 else 0.0
+    f1_pos = (
+        float(2.0 * precision_pos * recall_pos / (precision_pos + recall_pos))
+        if (precision_pos + recall_pos) > 0.0
+        else 0.0
+    )
+    tpr = float(cls_tp / max(cls_tp + cls_fn, 1)) if (cls_tp + cls_fn) > 0 else 0.0
+    tnr = float(cls_tn / max(cls_tn + cls_fp, 1)) if (cls_tn + cls_fp) > 0 else 0.0
+    balanced_accuracy = 0.5 * (tpr + tnr)
+    mcc_den = math.sqrt(
+        float((cls_tp + cls_fp) * (cls_tp + cls_fn) * (cls_tn + cls_fp) * (cls_tn + cls_fn))
+    )
+    mcc = float((cls_tp * cls_tn - cls_fp * cls_fn) / mcc_den) if mcc_den > 0.0 else 0.0
     huber_d = 0.02
     abs_e = np.abs(err)
     huber_terms = np.where(abs_e <= huber_d, 0.5 * err * err, huber_d * (abs_e - 0.5 * huber_d))
@@ -571,10 +596,13 @@ def evaluate_granular_six_dimensions(
 
     dim1 = dict(
         mae=mae,
+        session_mae=session_mae,
+        session_rmse=session_rmse,
         medae=medae,
         rmse=rmse,
         huber=huber,
         mae_bps=mae * 1e4,
+        session_mae_bps=session_mae * 1e4,
         medae_bps=medae * 1e4,
         rmse_bps=rmse * 1e4,
         huber_bps=huber * 1e4,
@@ -583,6 +611,11 @@ def evaluate_granular_six_dimensions(
         oos_r2_centered=oos_r2_centered,
         mz_slope=mz_slope,
         mz_intercept_bps=mz_intercept * 1e4,
+        precision_pos=precision_pos,
+        recall_pos=recall_pos,
+        f1_pos=f1_pos,
+        balanced_accuracy=balanced_accuracy,
+        mcc=mcc,
     )
 
     # --- DIM 2: Ranking transversal y alfa puro ---

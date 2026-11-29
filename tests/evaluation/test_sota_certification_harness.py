@@ -2,29 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-HARNESS_PATH = Path(
-    "/home/gpic/.gemini/antigravity-cli/brain/"
-    "3882526e-a6ad-45d5-9f09-259264c1db62/scratch/phase2_lab/wave5_sota_certification_harness.py"
-)
-
-
-def _load_harness():
-    spec = importlib.util.spec_from_file_location("wave5_sota_certification_harness", HARNESS_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["wave5_sota_certification_harness"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-H = _load_harness()
+from mars_titan.evaluation import wave5_sota_certification_harness as H
 
 
 def _make_synthetic_trace(

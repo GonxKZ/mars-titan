@@ -35,13 +35,13 @@ export function m4Indices(x, y, x0, x1, columns) {
     for (let i = 0; i < all.length; i++) all[i] = start + i;
     return all;
   }
-  const output = new Uint32Array(columns * 5 + 4);
+  const output = new Uint32Array(columns * 6 + 4);
   let size = 0;
   const scale = columns / (x1 - x0);
-  let bucket = -1, first = -1, last = -1, low = -1, high = -1, gap = -1;
+  let bucket = -1, first = -1, last = -1, low = -1, high = -1, firstGap = -1, lastGap = -1;
   const flush = () => {
-    if (first < 0 && gap < 0) return;
-    const picks = [first, low, high, last, gap].filter(index => index >= 0).sort((a, b) => a - b);
+    if (first < 0 && firstGap < 0) return;
+    const picks = [first, low, high, last, firstGap, lastGap].filter(index => index >= 0).sort((a, b) => a - b);
     let previous = -1;
     for (const index of picks) if (index !== previous) { output[size++] = index; previous = index; }
   };
@@ -49,11 +49,12 @@ export function m4Indices(x, y, x0, x1, columns) {
     const column = Math.min(columns - 1, Math.max(0, Math.floor((x[i] - x0) * scale)));
     if (column !== bucket) {
       flush();
-      bucket = column; first = last = low = high = gap = -1;
+      bucket = column; first = last = low = high = firstGap = lastGap = -1;
     }
     const value = y[i];
     if (Number.isNaN(value)) {
-      if (gap < 0) gap = i;
+      if (firstGap < 0) firstGap = i;
+      lastGap = i;
       continue;
     }
     if (first < 0) first = low = high = i;

@@ -231,6 +231,11 @@ def published(
     """
     folder = Path(folder)
     report = json.loads((folder / "comparison.json").read_text(encoding="utf-8"))
+    # H02 fix: fail closed if comparison.json declares an unsupported or missing schema_version!
+    _require(
+        isinstance(report, dict) and report.get("schema_version") in (1, SCHEMA_VERSION),
+        f"Versión de esquema no soportada en comparison.json: {report.get('schema_version')!r}",
+    )
     config = walk.resolve_config(config)
     _require(report["configuration"]["sha256"] == config["sha256"], "Otra configuración")
     sources = walk.load_sources(sources_path, config, scope)

@@ -1064,9 +1064,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
         self.extreme_sv_shrinkage: CausalOptimalSVShrinkage | None = (
             CausalOptimalSVShrinkage(
                 hidden_dim=d,
-                config=OptimalSVShrinkageConfig(
-                    max_rank=min(d, int(config.extreme_noise_sv_rank))
-                ),
+                config=OptimalSVShrinkageConfig(max_rank=min(d, int(config.extreme_noise_sv_rank))),
             )
             if config.use_extreme_noise_filter
             else None
@@ -1282,11 +1280,46 @@ class MarsTitanF5ApexAgentic(nn.Module):
             out["f5_tool_epistemic_var"] = ag_out["tool_epistemic_var"]
             st["last_f5_spec_alphas"] = ag_out["spec_alphas"].detach()
 
+        curr_aids = batch.get("asset_ids")
+
+        def _align_prev_by_ids(prev_val: object, prev_ids: object, target_n: int) -> Tensor | None:
+            if not isinstance(prev_val, Tensor):
+                return None
+            # M02 fix: align previous-session vectors strictly by asset_ids when available!
+            if (
+                isinstance(curr_aids, Tensor)
+                and isinstance(prev_ids, Tensor)
+                and curr_aids.ndim == 1
+                and prev_ids.ndim == 1
+                and int(prev_ids.shape[0]) == int(prev_val.shape[0])
+            ):
+                p_list = prev_ids.detach().cpu().tolist()
+                c_list = curr_aids.detach().cpu().tolist()
+                pos_map = {int(aid): idx for idx, aid in enumerate(p_list)}
+                aligned = torch.zeros(
+                    (target_n, *prev_val.shape[1:]),
+                    device=prev_val.device,
+                    dtype=prev_val.dtype,
+                )
+                src_idx: list[int] = []
+                dst_idx: list[int] = []
+                for di, aid in enumerate(c_list):
+                    si = pos_map.get(int(aid))
+                    if si is not None:
+                        src_idx.append(si)
+                        dst_idx.append(di)
+                if src_idx:
+                    idx_s = torch.tensor(src_idx, device=prev_val.device, dtype=torch.long)
+                    idx_d = torch.tensor(dst_idx, device=prev_val.device, dtype=torch.long)
+                    aligned[idx_d] = prev_val[idx_s]
+                return aligned
+            return prev_val if int(prev_val.shape[0]) == target_n else None
+
+        prev_saved_ids = st.get("last_f5_prev_asset_ids")
+
         if self.arsenal32 is not None:
-            pa_prev = (
-                st.get("last_f5_arsenal32_prev_alpha")
-                if isinstance(st.get("last_f5_arsenal32_prev_alpha"), Tensor)
-                else None
+            pa_prev = _align_prev_by_ids(
+                st.get("last_f5_arsenal32_prev_alpha"), prev_saved_ids, n_assets
             )
             ars_out = self.arsenal32(
                 out["final_hidden"],  # type: ignore[arg-type]
@@ -1312,11 +1345,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
         # Wave-7A Opt-In Extreme Signal-vs-Noise Disentanglement (no-op when flag=False!)
         if self.extreme_sv_shrinkage is not None and self.extreme_vib is not None:
             h_sv, sv_diag = self.extreme_sv_shrinkage(out["final_hidden"])  # type: ignore[arg-type]
-            prev_a_ext = st.get("last_f5_extreme_prev_alpha")
-            prev_a_use = (
-                prev_a_ext
-                if isinstance(prev_a_ext, Tensor) and int(prev_a_ext.shape[0]) == n_assets
-                else None
+            prev_a_use = _align_prev_by_ids(
+                st.get("last_f5_extreme_prev_alpha"), prev_saved_ids, n_assets
             )
             vib_out = self.extreme_vib(
                 h_sv,
@@ -1438,6 +1468,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
             st["last_f5_arsenal32_prev_alpha"] = alpha_cur[:, 0].detach()
         if self.extreme_vib is not None:
             st["last_f5_extreme_prev_alpha"] = alpha_cur[:, 0].detach()
+        if isinstance(curr_aids, Tensor):
+            st["last_f5_prev_asset_ids"] = curr_aids.detach()
         out["state"] = st
         return out
 

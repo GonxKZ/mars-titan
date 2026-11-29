@@ -48,6 +48,7 @@ comparación (``write_window_aggregates``) antes de liberar nada. El informe fin
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -667,21 +668,31 @@ def write(
     json.dumps(report, allow_nan=False)
     if portfolio is not None:
         json.dumps(portfolio[0], allow_nan=False)
-    output.mkdir(parents=True)
-    derived = {key: value for key, value in config.items() if not key.startswith("resolved_")}
-    atomic_json(output / "configuration.json", derived)
-    pq.write_table(sessions, output / "sessions.parquet", compression="zstd")
-    report["artifacts"] = {
-        name: sha256(output / name) for name in ("configuration.json", "sessions.parquet")
-    }
-    if portfolio is not None:
-        book, rows = portfolio
-        pq.write_table(rows, output / "long_short_sessions.parquet", compression="zstd")
-        book["artifacts"] = {
-            "long_short_sessions.parquet": sha256(output / "long_short_sessions.parquet")
+    # H03 fix: stage artifacts in a sibling temp dir, then atomically swap into `output`.
+    tmp_output = output.with_name(f".{output.name}.tmp.{os.getpid()}")
+    if tmp_output.exists():
+        shutil.rmtree(tmp_output)
+    tmp_output.mkdir(parents=True)
+    try:
+        derived = {key: value for key, value in config.items() if not key.startswith("resolved_")}
+        atomic_json(tmp_output / "configuration.json", derived)
+        pq.write_table(sessions, tmp_output / "sessions.parquet", compression="zstd")
+        report["artifacts"] = {
+            name: sha256(tmp_output / name) for name in ("configuration.json", "sessions.parquet")
         }
-        atomic_json(output / "long_short.json", book)
-    atomic_json(output / "comparison.json", report)
+        if portfolio is not None:
+            book, rows = portfolio
+            pq.write_table(rows, tmp_output / "long_short_sessions.parquet", compression="zstd")
+            book["artifacts"] = {
+                "long_short_sessions.parquet": sha256(tmp_output / "long_short_sessions.parquet")
+            }
+            atomic_json(tmp_output / "long_short.json", book)
+        atomic_json(tmp_output / "comparison.json", report)
+        os.replace(tmp_output, output)
+    except BaseException:
+        if tmp_output.exists():
+            shutil.rmtree(tmp_output, ignore_errors=True)
+        raise
     return report
 
 

@@ -72,6 +72,10 @@ def determinism_identity(policy):
         or not torch.backends.cudnn.deterministic
         or torch.backends.cudnn.benchmark
         or (
+            policy == TORCH_DETERMINISTIC
+            and not torch.utils.deterministic.fill_uninitialized_memory
+        )
+        or (
             policy == TORCH_DETERMINISTIC_UNFILLED
             and torch.utils.deterministic.fill_uninitialized_memory
         )
@@ -102,6 +106,8 @@ def apply_determinism(policy):
     torch.backends.cudnn.benchmark = False
     if policy == TORCH_DETERMINISTIC_UNFILLED:
         torch.utils.deterministic.fill_uninitialized_memory = False
+    else:
+        torch.utils.deterministic.fill_uninitialized_memory = True
     return determinism_identity(policy)
 
 

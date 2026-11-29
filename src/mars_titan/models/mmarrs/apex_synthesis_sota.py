@@ -1440,6 +1440,7 @@ class ClosedLoopNoiseCoupledDualHead(nn.Module):
         target_returns: Tensor | None = None,
         micro_noise_target: Tensor | None = None,
         valid_mask: Tensor | None = None,
+        horizon_mask: Tensor | None = None,
     ) -> dict[str, Tensor]:
         orig_dt = h.dtype
         dt = _master_dtype(h)
@@ -1574,6 +1575,19 @@ class ClosedLoopNoiseCoupledDualHead(nn.Module):
                 h_eff = min(int(y_in.shape[-1]), self.n_horizons)
                 y_sl = y_in[:, :h_eff]
                 y_fin = torch.isfinite(y_sl) & fin_row.unsqueeze(-1)
+                # M05 fix: respect cell-level or 1D horizon_mask (0 grad on masked horizons)
+                if isinstance(horizon_mask, Tensor):
+                    hm_t = horizon_mask.to(device=dev)
+                    if hm_t.ndim == 1 and int(hm_t.shape[0]) >= h_eff:
+                        hm_b = hm_t[:h_eff].unsqueeze(0) > 0.5
+                        y_fin = y_fin & hm_b
+                    elif (
+                        hm_t.ndim == 2
+                        and int(hm_t.shape[0]) == n_assets
+                        and int(hm_t.shape[1]) >= h_eff
+                    ):
+                        hm_b = hm_t[:, :h_eff] > 0.5
+                        y_fin = y_fin & hm_b
                 wy = y_fin.to(dtype=dt)
                 wy_den = wy.sum().clamp_min(1.0)
                 y_clean = torch.where(y_fin, y_sl, torch.zeros_like(y_sl)).clamp(-5.0, 5.0)
@@ -1813,6 +1827,7 @@ class ApexSynthesisOperator(nn.Module):
         target_returns: Tensor | None = None,
         micro_noise_target: Tensor | None = None,
         adv_usd: Tensor | None = None,
+        horizon_mask: Tensor | None = None,
         update_traces: bool = True,
     ) -> dict[str, Any]:
         """Execute full 5-stage `SSPG-RS` forward pass in strict FP32/FP64 (0 syncs)."""
@@ -1936,6 +1951,7 @@ class ApexSynthesisOperator(nn.Module):
                     target_returns=target_returns,
                     micro_noise_target=micro_noise_target,
                     valid_mask=fin_row,
+                    horizon_mask=horizon_mask,
                 )
                 z_for_readout = cl_out["h_clean"]
                 gf = max(float(self.config.gross_floor), HARD_GROSS_FLOOR_MIN)
@@ -1953,9 +1969,7 @@ class ApexSynthesisOperator(nn.Module):
                 self.alpha_delta_head.bias.to(dtype=dt),
             )
             if cl_out is not None:
-                delta_alpha = delta_alpha + 0.5 * (
-                    cl_out["mu_point"] + 0.25 * cl_out["rank_score"]
-                )
+                delta_alpha = delta_alpha + 0.5 * (cl_out["mu_point"] + 0.25 * cl_out["rank_score"])
             delta_q = F.linear(
                 z_norm,
                 self.quantile_delta_head.weight.to(dtype=dt),
@@ -2426,6 +2440,7 @@ class ApexSynthesisFamilyWrapper(nn.Module):
                 batch.get("micro_noise_target") if isinstance(batch, Mapping) else None
             )
             adv_usd = batch.get("adv_usd") if isinstance(batch, Mapping) else None
+            h_mask_b = batch.get("horizon_mask") if isinstance(batch, Mapping) else None
 
             op_out = self.apex_op(
                 h_final,
@@ -2436,6 +2451,7 @@ class ApexSynthesisFamilyWrapper(nn.Module):
                 target_returns=target_returns if isinstance(target_returns, Tensor) else None,
                 micro_noise_target=micro_noise_tgt if isinstance(micro_noise_tgt, Tensor) else None,
                 adv_usd=adv_usd if isinstance(adv_usd, Tensor) else None,
+                horizon_mask=h_mask_b if isinstance(h_mask_b, Tensor) else None,
                 update_traces=True,
             )
 

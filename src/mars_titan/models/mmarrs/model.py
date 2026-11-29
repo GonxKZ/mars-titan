@@ -90,9 +90,7 @@ _CATALOG_TO_MMARRS_VARIATION: dict[str, str] = {
 class _ModalityEncoder(nn.Module):
     """Codificador multimodal compacto con normalización y activación SiLU."""
 
-    def __init__(
-        self, in_dim: int, hidden_dim: int, *, norm_kind: str = "layernorm"
-    ) -> None:
+    def __init__(self, in_dim: int, hidden_dim: int, *, norm_kind: str = "layernorm") -> None:
         super().__init__()
         norm_layer: nn.Module = (
             nn.LayerNorm(in_dim)
@@ -197,9 +195,7 @@ class MMARRSTitan(nn.Module):
 
         # Fusión multimodal: CrossModalConflictFusion (v13b), SetModalityFusion (opt-in) o uniforme
         self.fusion_norm: nn.Module = (
-            nn.LayerNorm(d)
-            if nk == "layernorm"
-            else build_norm_layer(nk, d)  # type: ignore[arg-type]
+            nn.LayerNorm(d) if nk == "layernorm" else build_norm_layer(nk, d)  # type: ignore[arg-type]
         )
         self.fusion_proj = nn.Linear(2 * d, d)
         n_heads_mm = 4 if d % 4 == 0 else (2 if d % 2 == 0 else 1)
@@ -217,11 +213,7 @@ class MMARRSTitan(nn.Module):
                 n_heads=n_heads_mm,
                 mnar_placebo_shuffle=config.set_fusion_mnar_placebo,
             )
-            if (
-                config.use_set_modality_fusion
-                and self.conflict_fusion is None
-                and not uses_cog_ce
-            )
+            if (config.use_set_modality_fusion and self.conflict_fusion is None and not uses_cog_ce)
             else None
         )
         self.ssl_alignment = (
@@ -270,9 +262,7 @@ class MMARRSTitan(nn.Module):
         else:
             self.neuromod_memory = None
         self.hypergraph = (
-            RMTSpilloverHypergraph(
-                d, n_hyperedges=config.n_hyperedges, rmt_dim=config.rmt_dim
-            )
+            RMTSpilloverHypergraph(d, n_hyperedges=config.n_hyperedges, rmt_dim=config.rmt_dim)
             if config.use_hypergraph
             else None
         )
@@ -473,18 +463,18 @@ class MMARRSTitan(nn.Module):
             valid_mask = is_fin
         clean = torch.where(valid_mask, x, torch.zeros_like(x))
         if apply_gaussian_rank and self.config.use_dual_level_rank_input:
-            clipped_z = torch.where(
-                valid_mask, clean.clamp(-8.0, 8.0), torch.zeros_like(clean)
-            )
+            clipped_z = torch.where(valid_mask, clean.clamp(-8.0, 8.0), torch.zeros_like(clean))
             g_rank = gaussian_rank_features(clean, mask=valid_mask, clip_val=8.0)
             if preserve_nonfinite:
                 keep_nf = ((~is_fin) & row_m) if row_m is not None else (~is_fin)
                 clipped_z = torch.where(keep_nf, x, clipped_z)
             return torch.cat([clipped_z, g_rank], dim=-1)
         if apply_gaussian_rank and self.config.use_gaussian_ranks and clean.shape[0] >= 3:
-            clean = gaussian_rank_features(clean)
+            clean = gaussian_rank_features(clean, mask=valid_mask, clip_val=8.0)
         elif self.config.use_fused_blackwell_kernels and clean.shape[0] >= 2:
             clean = fused_cross_sectional_zscore_clip(clean, clip_val=8.0, use_triton=True)
+            if row_m is not None:
+                clean = torch.where(valid_mask, clean, torch.zeros_like(clean))
         if preserve_nonfinite:
             clean = torch.where(is_fin, clean, x)
         return clean
@@ -533,10 +523,11 @@ class MMARRSTitan(nn.Module):
                 )
         else:
             fund_raw = _get("fundamentals", c.fundamentals_dim)
+            fund_masked = torch.where(mask_bool[:, 1:2], fund_raw, torch.zeros_like(fund_raw))
             fund_in = self._preprocess_cross_section(
-                fund_raw,
+                fund_masked,
                 apply_gaussian_rank=True,
-                present_row_mask=mask_bool[:, 1] if c.use_dual_level_rank_input else None,
+                present_row_mask=mask_bool[:, 1],
             )
         # Macro es constante entre activos en la sesión -> NO aplicar rango gaussiano transversal
         if isinstance(self.enc_macro, ObservedSlotEncoder):
@@ -1199,9 +1190,7 @@ class MMARRSTitan(nn.Module):
                         asset_ids=asset_ids,
                     )
                 st["titans_state"] = (
-                    new_titans
-                    if use_grad
-                    else NeuromodulatedTitansMemory.detach_state(new_titans)
+                    new_titans if use_grad else NeuromodulatedTitansMemory.detach_state(new_titans)
                 )
                 st["last_titans_diag"] = titans_diag
 
@@ -1453,11 +1442,103 @@ def build_family_model(
         cfg_kwargs.update(ov)
         return MMARRSTitan(MMARRSConfig(**cfg_kwargs))
 
+    # M01 fix: baseline controls (`zero`, `ridge`, `lightgbm`) MUST dispatch authentic
+    # control modules instead of silently constructing a 334,968-param MMARRSTitan!
+    if resolved_id in ("zero", "ridge", "lightgbm"):
+        n_h = int(ov.get("n_horizons", 6))
+        n_q = int(ov.get("n_quantiles", 9))
+        px_d = int(ov.get("prices_dim", 32))
+        if resolved_id == "zero":
+
+            class _ZeroControlModule(nn.Module):
+                """Authentic zero-parameter null baseline control (`M01`)."""
+
+                is_baseline_control = True
+                control_kind = "zero"
+                family = "baselines"
+
+                def __init__(self, n_horizons: int, n_quantiles: int) -> None:
+                    super().__init__()
+                    self.n_horizons = n_horizons
+                    self.n_quantiles = n_quantiles
+
+                def forward(
+                    self,
+                    batch: dict[str, torch.Tensor],
+                    state: dict[str, object] | None = None,
+                    **_kw: object,
+                ) -> dict[str, object]:
+                    px = batch["prices"]
+                    n_a = int(px.shape[0])
+                    z = torch.zeros((n_a, self.n_horizons), device=px.device, dtype=px.dtype)
+                    zq = torch.zeros(
+                        (n_a, self.n_horizons, self.n_quantiles),
+                        device=px.device,
+                        dtype=px.dtype,
+                    )
+                    return {
+                        "alpha": z,
+                        "pred_return": z,
+                        "quantiles": zq,
+                        "loop_outputs": [{"alpha": z, "pred_return": z, "factor_return": z}],
+                        "state": state or {},
+                    }
+
+            return _ZeroControlModule(n_h, n_q)
+
+        class _LinearControlModule(nn.Module):
+            """Authentic lightweight linear/tabular control (`M01`: ridge/lightgbm dispatch)."""
+
+            is_baseline_control = True
+            family = "baselines"
+
+            def __init__(self, kind: str, in_dim: int, n_horizons: int, n_quantiles: int) -> None:
+                super().__init__()
+                self.control_kind = kind
+                self.n_horizons = n_horizons
+                self.n_quantiles = n_quantiles
+                self.linear = nn.Linear(in_dim, n_horizons)
+                nn.init.zeros_(self.linear.weight)
+                nn.init.zeros_(self.linear.bias)
+
+            def forward(
+                self,
+                batch: dict[str, torch.Tensor],
+                state: dict[str, object] | None = None,
+                **_kw: object,
+            ) -> dict[str, object]:
+                px = batch["prices"]
+                x = torch.nan_to_num(px, nan=0.0, posinf=0.0, neginf=0.0)
+                in_d = int(self.linear.in_features)
+                if int(x.shape[-1]) < in_d:
+                    pad = torch.zeros(
+                        (int(x.shape[0]), in_d - int(x.shape[-1])),
+                        device=x.device,
+                        dtype=x.dtype,
+                    )
+                    x = torch.cat([x, pad], dim=-1)
+                elif int(x.shape[-1]) > in_d:
+                    x = x[:, :in_d]
+                pred = self.linear(x)
+                zq = pred.unsqueeze(-1).expand(-1, -1, self.n_quantiles)
+                return {
+                    "alpha": pred,
+                    "pred_return": pred,
+                    "quantiles": zq,
+                    "loop_outputs": [
+                        {
+                            "alpha": pred,
+                            "pred_return": pred,
+                            "factor_return": torch.zeros_like(pred),
+                        }
+                    ],
+                    "state": state or {},
+                }
+
+        return _LinearControlModule(resolved_id, px_d, n_h, n_q)
+
     # Familia 1 (`titans_original`): sin MoE, sin Holo3L, sin CogCore
-    use_mem = (
-        spec.config_overrides.get("memory_mode") != "disabled"
-        and "baseline" not in spec.tags
-    )
+    use_mem = spec.config_overrides.get("memory_mode") != "disabled" and "baseline" not in spec.tags
     use_hrr = "episodic" in spec.tags and spec.config_overrides.get("admission_policy") != "M0"
     cfg_f1: dict[str, object] = dict(
         variation="v02_titans_neuromod_only" if use_mem else "v00_dense_baseline",

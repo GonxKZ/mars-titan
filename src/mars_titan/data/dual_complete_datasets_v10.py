@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import math
 import os
 import shutil
 from collections.abc import Sequence
@@ -651,12 +650,17 @@ def prepend_continuous_century_to_splits(
         return splits
 
     # Keep final 252 trading days before 2000-01-01 unbroken so 1999-12-31 flows into 2000-01-03!
+    # D12 fix: handle tail_keep == 0 (when max_pre_sessions < 3) so eligible[-0:] never returns all!
     if max_pre_sessions > 0 and len(eligible) > max_pre_sessions:
         tail_keep = min(252, max_pre_sessions // 3)
-        head_budget = max(1, max_pre_sessions - tail_keep)
-        head_pool = eligible[:-tail_keep]
-        stride = max(1, len(head_pool) // head_budget)
-        chosen = head_pool[::stride][:head_budget] + eligible[-tail_keep:]
+        head_budget = max(0, max_pre_sessions - tail_keep)
+        if tail_keep > 0:
+            head_pool = eligible[:-tail_keep]
+            stride = max(1, len(head_pool) // max(1, head_budget))
+            chosen = head_pool[::stride][:head_budget] + eligible[-tail_keep:]
+        else:
+            stride = max(1, len(eligible) // max_pre_sessions)
+            chosen = eligible[::stride][:max_pre_sessions]
     else:
         chosen = eligible
 
@@ -676,11 +680,9 @@ def prepend_continuous_century_to_splits(
     has_mod_present = "modality_present" in first_modern
     has_high_snr = "high_snr_context" in first_modern
     has_ctx = "context" in first_modern
-    has_hmask = "horizon_mask" in first_modern
 
     # Canonical asset_id continuity map: stocks present in modern universe keep their EXACT ID!
     modern_tickers = [str(t) for t in (splits.get("tickers") or [])]
-    modern_set: set[str] = set(modern_tickers)
     tick_to_id: dict[str, int] = {t: i for i, t in enumerate(modern_tickers)}
     next_hist_id = max(10_000, len(modern_tickers) + 100)
     cap_assets = int(max_assets_per_session)
@@ -739,20 +741,11 @@ def prepend_continuous_century_to_splits(
         raw_assets = s.get("assets")
         if isinstance(raw_assets, list) and len(raw_assets) == len(fin):
             act_assets = [str(raw_assets[k]) for k in np.nonzero(fin)[0].tolist()]
-            # Optional VRAM-safe cross-section cap (e.g. 1992-1999 US tape has up to 10,308
-            # tickers including penny/warrants): ALWAYS retain 100% of continuing modern
-            # tickers + deterministic ticker-sorted delisted stocks (ZERO lookahead, stable
-            # day-to-day identity across 1992-1999!).
+            # D03 fix: strictly ZERO-LOOKAHEAD cross-section cap (NEVER prioritize modern_set
+            # future survivors!). Deterministically sort by ticker symbol alone.
             if cap_assets > 0 and len(act_assets) > cap_assets:
-                keep_mod = [idx for idx, tk in enumerate(act_assets) if tk in modern_set]
-                rem_slots = max(0, cap_assets - len(keep_mod))
-                if rem_slots > 0:
-                    delisted_pairs = sorted(
-                        (tk, idx) for idx, tk in enumerate(act_assets) if tk not in modern_set
-                    )
-                    keep_idx = sorted(keep_mod + [idx for _, idx in delisted_pairs[:rem_slots]])
-                else:
-                    keep_idx = keep_mod[:cap_assets]
+                det_pairs = sorted((tk, idx) for idx, tk in enumerate(act_assets))
+                keep_idx = sorted(idx for _, idx in det_pairs[:cap_assets])
                 x_np = x_np[keep_idx]
                 y_np = y_np[keep_idx]
                 act_assets = [act_assets[idx] for idx in keep_idx]
@@ -811,9 +804,11 @@ def prepend_continuous_century_to_splits(
         mm_t = torch.from_numpy(mm_np).to(dtype=mm_dtype)
 
         r_vol = np.clip(np.abs(x_np[:, 5]) * 0.02 + 0.01, 1e-4, 0.5).astype(np.float32)
-        y6 = np.stack([y_np * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1).astype(
-            np.float32
-        )
+        # D02 fix: only horizon 0 (1-day forward return) is observed; horizons 1..5 are zero-masked.
+        y6 = np.zeros((n_a, 6), dtype=np.float32)
+        y6[:, 0] = y_np.astype(np.float32)
+        h_mask = np.zeros((n_a, 6), dtype=np.float32)
+        h_mask[:, 0] = 1.0
         ctx_t = torch.from_numpy(ctx)
         sess: dict[str, torch.Tensor] = {
             "day_int": torch.tensor(d_int, dtype=torch.int64),
@@ -831,6 +826,7 @@ def prepend_continuous_century_to_splits(
             "realized_vol": torch.from_numpy(r_vol),
             "adv_usd": torch.full((n_a,), 1e7, dtype=torch.float32),
             "target_returns": torch.from_numpy(y6),
+            "horizon_mask": torch.from_numpy(h_mask),
         }
         if has_high_snr:
             sess["high_snr_context"] = ctx_t
@@ -838,8 +834,6 @@ def prepend_continuous_century_to_splits(
             sess["context"] = ctx_t
         if has_mod_present:
             sess["modality_present"] = mm_t.clone()
-        if has_hmask:
-            sess["horizon_mask"] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
         pre_sessions.append(sess)
 
     if not pre_sessions:

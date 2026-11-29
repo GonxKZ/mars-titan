@@ -870,6 +870,7 @@ class MarsTitanOmni5FamilyApex(nn.Module):
         target_returns: Tensor | None = None,
         micro_noise_target: Tensor | None = None,
         adv_usd: Tensor | None = None,
+        horizon_mask: Tensor | None = None,
         update_traces: bool = True,
     ) -> dict[str, Any]:
         """Core strict-FP32/FP64 5-family latent synthesis (O(N*D*r), 0 syncs, 0 Dynamo breaks)."""
@@ -992,6 +993,7 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 target_returns=target_returns,
                 micro_noise_target=micro_noise_target,
                 valid_mask=fin_row,
+                horizon_mask=horizon_mask,
             )
             h_clean_final: Tensor = cl_out["h_clean"]
 
@@ -1189,6 +1191,7 @@ class MarsTitanOmni5FamilyApex(nn.Module):
         target_returns = batch.get("target_returns")
         micro_noise_tgt = batch.get("micro_noise_target")
         adv_usd = batch.get("adv_usd")
+        h_mask = batch.get("horizon_mask")
         return self.forward_latent(
             h_base,
             modality_latents=mod_lat,
@@ -1198,6 +1201,7 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             target_returns=target_returns if isinstance(target_returns, Tensor) else None,
             micro_noise_target=micro_noise_tgt if isinstance(micro_noise_tgt, Tensor) else None,
             adv_usd=adv_usd if isinstance(adv_usd, Tensor) else None,
+            horizon_mask=h_mask if isinstance(h_mask, Tensor) else None,
             update_traces=bool(kwargs.get("update_traces", True)),
         )
 

@@ -617,9 +617,7 @@ def evaluate_shaper_on_npz(
         market="CN" if market.upper() == "CN" else "US",
         n_trials=1,
     )
-    aud_sh = compute_audited_economics_metrics(
-        rep_sh["dim4_uncertainty"], rep_sh["dim6_economics"]
-    )
+    aud_sh = compute_audited_economics_metrics(rep_sh["dim4_uncertainty"], rep_sh["dim6_economics"])
     gross_aud = compute_weights_and_gross_audit(
         p_sh, ev_y, ev_bounds, market=market, gross_floor=gross_floor, weights_override=w_sh
     )
@@ -924,9 +922,14 @@ def build_full_history_splits_from_panel(
     for ti in sel_idx:
         day_val = int(p_epochs[ti])
         y_row = np.asarray(tgt_y[ti], dtype=np.float32)
-        act = active_m[ti] & np.isfinite(y_row)
+        # D01 fix: universe membership MUST depend ONLY on observable activity at close t,
+        # NEVER on future label finiteness `np.isfinite(y_row)`!
+        act = np.asarray(active_m[ti], dtype=bool)
         idx_a = np.nonzero(act)[0]
         if len(idx_a) < 16:
+            continue
+        y_fin = np.isfinite(y_row[idx_a])
+        if int(y_fin.sum()) < 8:
             continue
         px = np.nan_to_num(np.asarray(base_px[ti, idx_a], dtype=np.float32), nan=0.0)
         fd = np.nan_to_num(np.asarray(fund_c[ti, idx_a], dtype=np.float32), nan=0.0)
@@ -967,10 +970,13 @@ def build_full_history_splits_from_panel(
         ctx = np.concatenate(
             (mc_1d[:4][None, :].repeat(len(idx_a), axis=0), exp_s), axis=-1
         ).astype(np.float32)
-        y1 = np.nan_to_num(y_row[idx_a], nan=0.0).astype(np.float32)
-        y6 = np.stack([y1 * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1).astype(
-            np.float32
-        )
+        y1 = np.where(y_fin, y_row[idx_a], 0.0).astype(np.float32)
+        # D02 fix: only horizon 0 (1-day forward return) is truly observed; NEVER supervise
+        # fabricated sqrt(h) horizons 1..5 (explicit zero-masked in `horizon_mask`).
+        y6 = np.zeros((len(idx_a), 6), dtype=np.float32)
+        y6[:, 0] = y1
+        h_mask = np.zeros((len(idx_a), 6), dtype=np.float32)
+        h_mask[:, 0] = y_fin.astype(np.float32)
         sessions.append(
             {
                 "day_int": torch.tensor(day_val, dtype=torch.int64),
@@ -989,6 +995,8 @@ def build_full_history_splits_from_panel(
                 "realized_vol": torch.from_numpy(vol_s),
                 "adv_usd": torch.from_numpy(adv_s),
                 "target_returns": torch.from_numpy(y6),
+                "horizon_mask": torch.from_numpy(h_mask),
+                "target_valid_mask": torch.from_numpy(y_fin),
             }
         )
 
@@ -1843,9 +1851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if ns.part in ("full_history", "all"):
         if not ns.multiyear_panel_dir.strip() or not ns.full_d3_dir.strip():
-            raise ValueError(
-                "--part full_history requires --multiyear-panel-dir and --full-d3-dir"
-            )
+            raise ValueError("--part full_history requires --multiyear-panel-dir and --full-d3-dir")
         run_full_history_noise_purity_suite(
             markets=[m.strip().upper() for m in ns.full_history_markets.split(",") if m.strip()],
             multiyear_panel_dir=Path(ns.multiyear_panel_dir.strip()),

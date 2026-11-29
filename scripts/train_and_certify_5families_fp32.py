@@ -58,9 +58,7 @@ from typing import Any, Literal
 # Wave-9G: Zero-fragmentation CUDA VMM allocator (native expandable_segments eliminates
 # variable-N_t slab fragmentation on both sm_121 unified RAM and sm_120 GDDR7 with ZERO
 # inner-loop syncs or throughput loss). Must be set BEFORE torch / CUDA initialization.
-DEFAULT_PYTORCH_CUDA_ALLOC_CONF: str = (
-    "expandable_segments:True,garbage_collection_threshold:0.6"
-)
+DEFAULT_PYTORCH_CUDA_ALLOC_CONF: str = "expandable_segments:True,garbage_collection_threshold:0.6"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", DEFAULT_PYTORCH_CUDA_ALLOC_CONF)
 
 SM121_DEFAULT_MEMORY_FRACTION_US: float = 0.45
@@ -1617,6 +1615,7 @@ class _Stage6DepthResidualAdapter(nn.Module):
         out = h
         for blk in self.blocks:
             if self.training and self.use_gradient_checkpointing and out.requires_grad:
+
                 def _blk_fn(x_in: torch.Tensor, _b: nn.Module = blk) -> torch.Tensor:
                     h_act = torch.nn.functional.silu(_b["w_in"](_b["norm"](x_in)))
                     return x_in + _b["w_out"](h_act)
@@ -1826,6 +1825,16 @@ class _MultiScale10TFModelWrapper(nn.Module):
                     out[key] = val + da.squeeze(-1)
                 elif val.ndim == 2:
                     out[key] = val + da
+        # M04 fix: propagate adapter delta into loop_outputs[-1] so Stage-6 loss trains the adapter!
+        louts = out.get("loop_outputs")
+        if isinstance(louts, list) and louts and isinstance(louts[-1], dict):
+            last_l = dict(louts[-1])
+            for key in ("alpha", "pred_return"):
+                lv = last_l.get(key)
+                if isinstance(lv, torch.Tensor) and int(lv.shape[0]) == n_assets:
+                    da = delta_alpha.to(device=lv.device, dtype=lv.dtype)
+                    last_l[key] = (lv + da.squeeze(-1)) if lv.ndim == 1 else (lv + da)
+            out["loop_outputs"] = [*louts[:-1], last_l]
 
         out["tf10_scale_weights"] = tf_diag["scale_weights"]
         out["tf10_scale_precision_mean"] = tf_diag["scale_precision_mean"]
@@ -1979,6 +1988,16 @@ class _ObsessiveQuantToolkitModelWrapper(nn.Module):
                     out[key] = val + da.squeeze(-1)
                 elif val.ndim == 2:
                     out[key] = val + da
+        # M04 fix: propagate 40-ch adapter delta into loop_outputs[-1] so Stage-6 loss trains it!
+        louts = out.get("loop_outputs")
+        if isinstance(louts, list) and louts and isinstance(louts[-1], dict):
+            last_l = dict(louts[-1])
+            for key in ("alpha", "pred_return"):
+                lv = last_l.get(key)
+                if isinstance(lv, torch.Tensor) and int(lv.shape[0]) == n_assets:
+                    da = delta_alpha.to(device=lv.device, dtype=lv.dtype)
+                    last_l[key] = (lv + da.squeeze(-1)) if lv.ndim == 1 else (lv + da)
+            out["loop_outputs"] = [*louts[:-1], last_l]
 
         out["obs_quant_block_weights"] = q_diag["block_weights"]
         out["obs_quant_precision_mean"] = q_diag["block_precision_mean"]
@@ -2181,6 +2200,54 @@ def build_super_champion_model(
                 **apex_ov,
             )
             m_cur = build_apex_synthesis_wrapper(m_cur, apex_tag, config=apex_cfg)
+        # E02 fix: attach Stage-6 depth residual adapter inside _maybe_wrap_frontier so ALL
+        # families (`omni`, `f5`, `3mem`, `F1..F4`) honor `backbone_layers > 2`!
+        if int(backbone_layers) > 2 and not hasattr(m_cur, "stage6_depth_adapter"):
+            depth_target_head: nn.Module | None = None
+            for cand_owner in (
+                m_cur,
+                getattr(m_cur, "core", None),
+                getattr(m_cur, "base_model", None),
+            ):
+                if (
+                    cand_owner is not None
+                    and hasattr(cand_owner, "head")
+                    and isinstance(cand_owner.head, nn.Module)
+                ):
+                    depth_target_head = cand_owner.head
+                    break
+            depth_ad = _Stage6DepthResidualAdapter(d, n_extra=int(backbone_layers) - 2)
+            m_cur.stage6_depth_adapter = depth_ad
+            if depth_target_head is not None:
+
+                def _depth_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+                    if not inputs or not isinstance(inputs[0], torch.Tensor):
+                        return inputs
+                    return (depth_ad(inputs[0]), *inputs[1:])
+
+                handles.append(depth_target_head.register_forward_pre_hook(_depth_pre_hook))
+            else:
+                depth_readout = nn.Linear(d, 1)
+                nn.init.normal_(depth_readout.weight, std=1e-3)
+                nn.init.zeros_(depth_readout.bias)
+                m_cur.stage6_depth_readout = depth_readout
+
+                def _depth_post_hook(_mod: nn.Module, _inputs: tuple[Any, ...], out: Any) -> Any:
+                    if isinstance(out, dict) and isinstance(out.get("final_hidden"), torch.Tensor):
+                        fh = out["final_hidden"]
+                        if fh.ndim == 2 and int(fh.shape[-1]) == d:
+                            h_deep = depth_ad(fh)
+                            delta = depth_readout(h_deep)
+                            out["final_hidden"] = h_deep
+                            for k in ("alpha", "pred_return"):
+                                v = out.get(k)
+                                if isinstance(v, torch.Tensor) and int(v.shape[0]) == int(
+                                    fh.shape[0]
+                                ):
+                                    out[k] = v + (delta.squeeze(-1) if v.ndim == 1 else delta)
+                    return out
+
+                handles.append(m_cur.register_forward_hook(_depth_post_hook))
         m_cur._fm8_market = mkt_norm
         m_cur._market_mechanics = dict(MARKET_MECHANICS[mkt_norm])
         return m_cur
@@ -2306,16 +2373,47 @@ def build_super_champion_model(
             attach_cognitive_tools_v3_to_f4(model, router_mode="soft", use_grpo_advantage=True)
         )
 
-    if int(backbone_layers) > 2 and hasattr(model, "head") and isinstance(model.head, nn.Module):
+    if int(backbone_layers) > 2:
+        # E02 fix: locate `.head` directly OR on wrapped `.base_model` (e.g. F5_super_champ)!
+        depth_target_head: nn.Module | None = None
+        if hasattr(model, "head") and isinstance(model.head, nn.Module):
+            depth_target_head = model.head
+        else:
+            bm = getattr(model, "base_model", None)
+            if bm is not None and hasattr(bm, "head") and isinstance(bm.head, nn.Module):
+                depth_target_head = bm.head
         depth_ad = _Stage6DepthResidualAdapter(d, n_extra=int(backbone_layers) - 2)
         model.stage6_depth_adapter = depth_ad
 
-        def _depth_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-            if not inputs or not isinstance(inputs[0], torch.Tensor):
-                return inputs
-            return (depth_ad(inputs[0]), *inputs[1:])
+        if depth_target_head is not None:
 
-        handles.append(model.head.register_forward_pre_hook(_depth_pre_hook))
+            def _depth_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+                if not inputs or not isinstance(inputs[0], torch.Tensor):
+                    return inputs
+                return (depth_ad(inputs[0]), *inputs[1:])
+
+            handles.append(depth_target_head.register_forward_pre_hook(_depth_pre_hook))
+        else:
+            # Fallback: apply depth residual directly to final_hidden -> alpha readout perturbation
+            depth_readout = nn.Linear(d, 1)
+            nn.init.normal_(depth_readout.weight, std=1e-3)
+            nn.init.zeros_(depth_readout.bias)
+            model.stage6_depth_readout = depth_readout
+
+            def _depth_post_hook(_mod: nn.Module, _inputs: tuple[Any, ...], out: Any) -> Any:
+                if isinstance(out, dict) and isinstance(out.get("final_hidden"), torch.Tensor):
+                    fh = out["final_hidden"]
+                    if fh.ndim == 2 and int(fh.shape[-1]) == d:
+                        h_deep = depth_ad(fh)
+                        delta = depth_readout(h_deep)
+                        out["final_hidden"] = h_deep
+                        for k in ("alpha", "pred_return"):
+                            v = out.get(k)
+                            if isinstance(v, torch.Tensor) and int(v.shape[0]) == int(fh.shape[0]):
+                                out[k] = v + (delta.squeeze(-1) if v.ndim == 1 else delta)
+                return out
+
+            handles.append(model.register_forward_hook(_depth_post_hook))
 
     mm_handle = attach_multimodal_frontier_to_model(model, spec.family, arm=spec.mm_arm)
     handles.append(mm_handle)
@@ -2330,8 +2428,7 @@ def build_super_champion_model(
             )
 
             _apex_builder = (
-                getattr(_hol_mod, "build_holonic_wrapper", None)
-                or attach_holonic_multiscale_to_f2
+                getattr(_hol_mod, "build_holonic_wrapper", None) or attach_holonic_multiscale_to_f2
             )
             _sig = _inspect.signature(_apex_builder)
             if "use_holonic_apex" in _sig.parameters:
@@ -2843,7 +2940,17 @@ def _eval_split_and_collect_arrays(
             if featurizer is not None:
                 b = featurize_batch_preserving_slot_masks(featurizer, b)
             y_ret = b["target_returns"]
-            b["horizon_mask"] = infer_horizon_mask(y_ret, 6)
+            inferred_hm = infer_horizon_mask(y_ret, 6)
+            if (
+                isinstance(b.get("horizon_mask"), torch.Tensor)
+                and b["horizon_mask"].shape == inferred_hm.shape
+            ):
+                b["horizon_mask"] = (
+                    b["horizon_mask"].to(device=inferred_hm.device, dtype=inferred_hm.dtype)
+                    * inferred_hm
+                )
+            else:
+                b["horizon_mask"] = inferred_hm
             out = _forward_model(model, b, state)
             alpha = out["alpha"].detach().float()
             p0 = alpha[:, 0] if alpha.ndim == 2 else alpha
@@ -3038,6 +3145,7 @@ def _eval_split_and_collect_arrays(
         result["split_arrays"] = dict(
             pred=pred_all,
             y=y_all,
+            raw_nan_count=nan_count,
             q=np.concatenate(q_l, axis=0),
             vol=np.concatenate(vol_l, axis=0),
             adv=np.concatenate(adv_l, axis=0),
@@ -3160,6 +3268,16 @@ def save_canonical_20key_npz(
         "session_returns": np.asarray(ev_arr["y"], dtype=np.float32),
         "session_dates": np.asarray(ev_arr["day"], dtype=np.int64),
         "asset_ids": np.asarray(ev_arr["aid"], dtype=np.int64),
+        # M12 & E15 fixes: persist raw pre-sanitization NaN counts & canonical quantile grid!
+        "cal_raw_nan_count": np.asarray(int(cal_arr.get("raw_nan_count", 0)), dtype=np.int64),
+        "ev_raw_nan_count": np.asarray(int(ev_arr.get("raw_nan_count", 0)), dtype=np.int64),
+        "quantile_levels": np.asarray(
+            ev_arr.get(
+                "quantile_levels",
+                (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99),
+            ),
+            dtype=np.float32,
+        ),
     }
     for pref, arr_map in (("cal", cal_arr), ("ev", ev_arr)):
         for opt_k, out_k in (
@@ -3182,7 +3300,13 @@ def save_canonical_20key_npz(
             if not np.isfinite(payload[k]).all():
                 raise ValueError(f"Non-finite values detected in canonical .npz key {k}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **payload)
+    # E14 fix: atomic write via sibling unique temp file + os.replace so crashes never corrupt NPZ!
+    tmp_path = path.with_name(f".{path.stem}.tmp.{os.getpid()}.npz")
+    with open(tmp_path, "wb") as fh_tmp:
+        np.savez_compressed(fh_tmp, **payload)
+        fh_tmp.flush()
+        os.fsync(fh_tmp.fileno())
+    os.replace(tmp_path, path)
     return path
 
 
@@ -3198,13 +3322,30 @@ def build_multiseed_champion_npz(
     """Strictly causal multi-seed ensemble `.npz` averaging standardized scores & quantiles."""
     if not seed_npz_paths:
         raise ValueError("No seed .npz paths provided for multi-seed ensemble")
-    loaded = [dict(np.load(p, allow_pickle=False)) for p in seed_npz_paths]
+    resolved_paths = [Path(p).resolve() for p in seed_npz_paths]
+    if len(set(resolved_paths)) != len(resolved_paths):
+        raise ValueError("M07 violation: duplicate seed .npz paths provided to multi-seed ensemble")
+    loaded = [dict(np.load(p, allow_pickle=False)) for p in resolved_paths]
     ref = loaded[0]
 
     def _avg_split(prefix: str) -> dict[str, np.ndarray]:
         bounds = ref[f"{prefix}_bounds"].astype(np.int64)
+        ref_day = ref[f"{prefix}_day"].astype(np.int64)
+        ref_aid = ref[f"{prefix}_aid"].astype(np.int64)
+        ref_y = ref[f"{prefix}_y"].astype(np.float64)
         preds_stack = []
-        for z in loaded:
+        for idx_z, z in enumerate(loaded):
+            # M07 fix: verify exact row alignment (bounds, day, asset_id, y) before averaging!
+            if not np.array_equal(z[f"{prefix}_bounds"].astype(np.int64), bounds):
+                raise ValueError(f"M07 violation: seed[{idx_z}] {prefix}_bounds mismatch")
+            if not np.array_equal(z[f"{prefix}_day"].astype(np.int64), ref_day):
+                raise ValueError(f"M07 violation: seed[{idx_z}] {prefix}_day mismatch")
+            if not np.array_equal(z[f"{prefix}_aid"].astype(np.int64), ref_aid):
+                raise ValueError(f"M07 violation: seed[{idx_z}] {prefix}_aid mismatch")
+            if not np.allclose(
+                z[f"{prefix}_y"].astype(np.float64), ref_y, rtol=1e-5, atol=1e-6, equal_nan=True
+            ):
+                raise ValueError(f"M07 violation: seed[{idx_z}] {prefix}_y mismatch")
             p_raw = z[f"{prefix}_pred"].astype(np.float64).copy()
             # Session-wise standardization so equal-weight seed average is scale-invariant
             p_std = np.zeros_like(p_raw)
@@ -3700,18 +3841,12 @@ def run_super_champion_trial(
     # --enable-interloop is passed alongside *_interloop variants; explicit False or
     # --innovations-off disables interloop on *_interloop variants as well.
     run_interloop = (
-        False
-        if eff_innov_off
-        else (bool(spec.use_interloop) and (enable_interloop is not False))
+        False if eff_innov_off else (bool(spec.use_interloop) and (enable_interloop is not False))
     )
     run_conscious = (
-        False
-        if eff_innov_off
-        else (bool(spec.use_conscious) and (enable_conscious is not False))
+        False if eff_innov_off else (bool(spec.use_conscious) and (enable_conscious is not False))
     )
-    run_gauge = (
-        False if eff_innov_off else (bool(spec.use_gauge) and (enable_gauge is not False))
-    )
+    run_gauge = False if eff_innov_off else (bool(spec.use_gauge) and (enable_gauge is not False))
     run_apex_synthesis = (
         False
         if eff_innov_off
@@ -4453,9 +4588,7 @@ def run_super_champion_trial(
                     and b_in["horizon_mask"].shape == inferred_hm.shape
                 ):
                     b_in["horizon_mask"] = (
-                        b_in["horizon_mask"].to(
-                            device=inferred_hm.device, dtype=inferred_hm.dtype
-                        )
+                        b_in["horizon_mask"].to(device=inferred_hm.device, dtype=inferred_hm.dtype)
                         * inferred_hm
                     )
                 else:
@@ -4644,9 +4777,7 @@ def run_super_champion_trial(
             v_icir = float(val_m.get("icir", 0.0))
             v_crps_raw = float(val_m.get("crps", float("nan")))
             v_crps = v_crps_raw if math.isfinite(v_crps_raw) else None
-            v_comp_ep = float(
-                compute_val_composite_score(v_ic, val_icir=v_icir, val_crps=v_crps)
-            )
+            v_comp_ep = float(compute_val_composite_score(v_ic, val_icir=v_icir, val_crps=v_crps))
             ep_grad_norm = (
                 float((ep_gnorm_sum / float(max(ep_gnorm_cnt, 1))).item())
                 if ep_gnorm_cnt > 0
@@ -6412,9 +6543,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
         raw_mat_root = str(getattr(args, "materialization_root", "") or "").strip()
         if raw_d3_man:
             if not Path(raw_d3_man).is_file():
-                raise FileNotFoundError(
-                    f"Explicit --d3-manifest path does not exist: {raw_d3_man}"
-                )
+                raise FileNotFoundError(f"Explicit --d3-manifest path does not exist: {raw_d3_man}")
             splits = load_full_history_splits_from_d3_manifest(
                 raw_d3_man,
                 raw_mat_root or None,
@@ -6439,9 +6568,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
             )
         )
         if raw_ext_mm_dir:
-            splits = attach_external_multimodal_to_splits(
-                splits, raw_ext_mm_dir, market=market
-            )
+            splits = attach_external_multimodal_to_splits(splits, raw_ext_mm_dir, market=market)
         raw_master_v8_dir = (
             ""
             if eff_innov_off
@@ -6509,18 +6636,14 @@ def run_production_campaign(args: argparse.Namespace) -> None:
             False if eff_innov_off else bool(getattr(args, "enable_10tf_fusion", False))
         )
         eff_obs_quant = (
-            False
-            if eff_innov_off
-            else bool(getattr(args, "enable_obsessive_quant_toolkit", False))
+            False if eff_innov_off else bool(getattr(args, "enable_obsessive_quant_toolkit", False))
         )
         eff_crypto_ckpt_prod = (
             ""
             if eff_innov_off
             else str(getattr(args, "crypto_pretrain_checkpoint", "") or "").strip()
         )
-        eff_completedp = (
-            False if eff_innov_off else bool(getattr(args, "enable_completedp", False))
-        )
+        eff_completedp = False if eff_innov_off else bool(getattr(args, "enable_completedp", False))
         eff_completedp_alpha = float(getattr(args, "completedp_depth_alpha", 1.0))
         eff_gross_floor = float(getattr(args, "gross_floor", HARD_GROSS_FLOOR_MIN))
         if not (HARD_GROSS_FLOOR_MIN <= eff_gross_floor <= 1.0):

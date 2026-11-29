@@ -439,6 +439,7 @@ def test_k7_residual_add_rmsnorm_differential_fp64_and_backward(
             assert torch.allclose(g_d.grad.cpu().double(), g_ref.grad, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.cuda
 def test_k7_residual_add_rmsnorm_gradcheck_and_gradgradcheck() -> None:
     from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (
         fused_residual_add_rmsnorm_fp32,
@@ -497,6 +498,7 @@ def test_k7_residual_add_rmsnorm_adversarial_extreme_fuzz() -> None:
 @pytest.mark.parametrize("n_elems", [1, 31, 127, 4096, 4097, 16384, 65539])
 @pytest.mark.parametrize("use_cautious", [True, False])
 @pytest.mark.parametrize("cautious_wd", [True, False])
+@pytest.mark.cuda
 def test_k8_fused_cautious_adamw_differential_and_rollback(
     n_elems: int, use_cautious: bool, cautious_wd: bool
 ) -> None:

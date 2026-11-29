@@ -133,7 +133,7 @@ export function curveFacets(runs, { metric = "mae", series = null, window = null
     if (!isPredictive(run)) continue;
     if (series && seriesOf(run) !== series) continue;
     if (window && windowOf(run) !== window) continue;
-    const history = publicHistory(run).filter(point => point[key] !== null && point[key] !== undefined);
+    const history = publicHistory(run).filter(point => Number.isFinite(point[key]));
     if (!history.length) continue;
     if (!families.has(run.model_id)) families.set(run.model_id, []);
     families.get(run.model_id).push({ run, history });

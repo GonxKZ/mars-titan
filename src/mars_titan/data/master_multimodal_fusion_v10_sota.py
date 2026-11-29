@@ -841,13 +841,11 @@ def build_master_v10_modern_dataset(
     # Deterministic strided sample (~200k train cells) keeps US 6037x4213 < 1s & low-RAM
     t_step = max(1, train_cut // 120)
     a_step = max(1, n_a // 100)
-    v10_tr_sub = v10_asset[:train_cut:t_step, ::a_step, :].reshape(-1, v10_asset.shape[2]).astype(
-        np.float64
+    v10_tr_sub = (
+        v10_asset[:train_cut:t_step, ::a_step, :].reshape(-1, v10_asset.shape[2]).astype(np.float64)
     )
-    v9_tr_sub = (
-        np.asarray(v9_d_ass[:train_cut:t_step, ::a_step, :], dtype=np.float64).reshape(
-            -1, int(v9_d_ass.shape[2])
-        )
+    v9_tr_sub = np.asarray(v9_d_ass[:train_cut:t_step, ::a_step, :], dtype=np.float64).reshape(
+        -1, int(v9_d_ass.shape[2])
     )
     keep_ass_idx: list[int] = []
     ref_ass_cols: list[np.ndarray] = [
@@ -943,9 +941,7 @@ def build_master_v10_modern_dataset(
     # Integrity audit on newly built v10 tensors
     nan_reg = int(np.isnan(comb_reg).sum() + np.isinf(comb_reg).sum())
     nan_ass = int(np.isnan(v10_asset).sum() + np.isinf(v10_asset).sum())
-    wall_clips = int(
-        v10_ass_wall_clips + (np.abs(comb_reg) >= 7.9999).sum() + v9_ass_wall_clips
-    )
+    wall_clips = int(v10_ass_wall_clips + (np.abs(comb_reg) >= 7.9999).sum() + v9_ass_wall_clips)
     dup_names = (
         len(comb_reg_names)
         - len(set(comb_reg_names))
@@ -1135,7 +1131,8 @@ def build_century_pre2000_panel_v10(
     nxt_dt = cur_dt.groupby(comb["asset"], sort=False).shift(-1)
     gap_days = (nxt_dt - cur_dt).dt.days
     comb["target_next_ret_1d"] = np.where((gap_days >= 1) & (gap_days <= 5), g.shift(-1), np.nan)
-    comb = comb.dropna(subset=["target_next_ret_1d"]).copy()
+    # D01 fix: NEVER drop missing-target rows before cross-sectional z-scoring; keep all
+    # active date rows and mask unobserved targets strictly via `y_valid`.
 
     # Attach strictly causal Century Macro / Policy / GPR features by date
     dates_sorted = sorted(comb["date"].unique().tolist())
@@ -1197,7 +1194,10 @@ def build_century_pre2000_panel_v10(
         for k in range(7):
             mu, sd = float(np.mean(x[:, k])), float(np.std(x[:, k]))
             x[:, k] = smooth_bound_fp32((x[:, k] - mu) / sd) if sd > 1e-8 else 0.0
-        y = np.nan_to_num(grp["target_next_ret_1d"].to_numpy(dtype=np.float32), nan=0.0)
+        y_raw = grp["target_next_ret_1d"].to_numpy(dtype=np.float32)
+        y_valid = np.isfinite(y_raw)
+        if int(y_valid.sum()) < 8:
+            continue
         day_int = int((pd.Timestamp(str(d_str)[:10]) - epoch_ref).days)
         sessions_pt.append(
             {
@@ -1205,7 +1205,8 @@ def build_century_pre2000_panel_v10(
                 "day_int": day_int,
                 "assets": grp["asset"].astype(str).tolist(),
                 "x": torch.from_numpy(x.astype(np.float32)),
-                "y": torch.from_numpy(y.astype(np.float32)),
+                "y": torch.from_numpy(y_raw.astype(np.float32)),
+                "y_valid": torch.from_numpy(y_valid),
             }
         )
     pt_dst = out_century_dir / f"century_pre2000_sessions_{mkt}.pt"

@@ -112,7 +112,7 @@ All Wave-11 runs on Dataset A (`2000-2023`) and Dataset B (`1926-2023`) are pre-
 - **Primary Ranking Metrics:** Cross-sectional `RankIC` (`dim2_ranking.rank_ic_mean`), `ICIR` (`rank_icir`), Newey-West autocorrelation-robust `t`-stat (`rank_ic_t_nw`), and `PearsonIC` (`pearson_ic_mean`).
 - **Distribution, Tail & Uncertainty Metrics:** Discrete `CRPS` (`dim4_uncertainty.crps`), `ECE` (`ece`), randomized continuous `PIT-KS` (`pit_ks_stat`, `pit_ks_p`), `80%/90%` Winkler interval scores, and portfolio `VaR 5%` Kupiec POF & Christoffersen independence tests.
 - **Regime & Factor Autopsy Metrics:** Factor variance share (`dim5_error_autopsy.factor_var_share`), idiosyncratic error std (`idio_error_std_bps`), and per-regime stability across bull/bear/high-vol splits.
-- **Backward-Compatibility Anchor (Entregable 2 Preserved Intact):** `session_mae` (`dim1_value.mae`), `mae_bps`, `rmse`, `oos_r2`, and Mincer-Zarnowitz slope (`mz_slope`) MUST be logged on every run for direct lineage continuity with Entregable 2 (`Zero = 0.0149903752`).
+- **Backward-Compatibility Anchor (Entregable 2 Preserved Intact):** `session_mae` (`dim1_value.session_mae`, equal-weight per-session MAE matching Entregable 2 PDF) alongside pooled `mae` (`dim1_value.mae`), `mae_bps`, `rmse`, `oos_r2`, and Mincer-Zarnowitz slope (`mz_slope`) MUST be logged on every run for direct lineage continuity with Entregable 2 (`Zero` eval PDF anchor `= 0.01471181`; validation anchor `= 0.0149903752`).
 - **Pre-Registered Pass Gate:** Statistically positive `RankIC` (`t_nw >= 2.0`), non-degraded `CRPS`/`ECE` vs parent, and `max(|skew(ev_pred)|) <= 3.0` warning flag to detect the `§22.8` amplitude-explosion pathology early.
 
 ### Contract B — Economic Net-of-Cost Portfolio Execution

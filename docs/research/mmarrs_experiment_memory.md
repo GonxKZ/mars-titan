@@ -183,3 +183,13 @@
 - **Live `503.7M` & `1,007M (1B)` Strict-`FP32` Full-Dataset GPU Proof (`K6`/`K7`/`K8`, `0 NaN`):**
   - `MARS_TITAN_500M_FP32/CN`: `503.7M`, VRAM `10.14 GB`, `424.5 ms/d`, IC `+0.00474`, SR1 `-0.407`, F1 `0.5031` | `MARS_TITAN_500M_FP32/US`: `503.7M`, VRAM `10.15 GB`, `1602.0 ms/d`, IC `+0.02970`, SR1 `+0.999`, F1 `0.5134` | `MARS_TITAN_1B_FP32/CN`: `1007.1M`, VRAM `20.21 GB`, `855.7 ms/d`, IC `+0.03249`, SR1 `+0.498`, F1 `0.5122` | `MARS_TITAN_1B_FP32/US`: `1007.1M`, VRAM `20.21 GB`, `3232.6 ms/d`, IC `-0.00385`, SR1 `+0.511`, F1 `0.4963`
 - **Traces:** `docs/research/traces/wave11_apex_omni_vs_12_external_sota_gpu_fp32.jsonl.gz` (`68/68` + cls/err), `docs/research/traces/wave11_500m_1b_full_dataset_gpu_fp32.json.gz`, `docs/research/traces/wave11_rl_v2_vs_entregable2_gpu_fp32.jsonl.gz`, manifest `v2.7.0`.
+
+
+---
+
+## §22.11 Cierre Auditoría Astra (73 IDs), Benchmarks GB10 y Campaña Real DGX 10h (`2026-11-29`)
+
+- **Matriz completa de los 73 IDs (`D01–D12, M01–M17, E01–E16, G01–G06, C01–C06, S01–S05, H01–H06, Q01–Q05`):** [`docs/research/astra_audit_closure_matrix_v11.md`](astra_audit_closure_matrix_v11.md).
+- **Suite adversaria de regresión:** [`tests/models/test_astra_audit_closure_regressions.py`](../../tests/models/test_astra_audit_closure_regressions.py) (`100%` PASS junto con `test_blackwell_baremetal_adversarial_v11.py` `-m cuda` `30/30`, `test_omni_5family_grand_synthesis_sota.py`, `test_sota_certification_harness.py`, `test_granular_evaluator.py`, `test_row_identity.py`, `test_comparison_integrity.py`, `test_colab_rtx_pro_6000_relay_orchestrator.py`, `test_rl_paradigm_frontier_arena_v8_sota.py` y `site/tests/modules.test.mjs` `25/25`; `ruff = 0`).
+- **Benchmarks GB10 comparables (`FP32` estricto):** [`docs/research/traces/gb10_astra_closure_kernel_benchmarks_fp32.json`](traces/gb10_astra_closure_kernel_benchmarks_fp32.json) — `K6` **`26.74×`** (`-36.4%` VRAM), `K8` **`6.43×`** (`-62.9%` VRAM), `K3` **`1.69×`** (`max_diff=0.0`), `K7` **`1.31×`** (`fullgraph=True`, `G01/G02` exactos).
+- **Campaña Real DGX 10h:** [`scripts/run_dgx_10h_full_dataset_large_models_fp32.py`](../../scripts/run_dgx_10h_full_dataset_large_models_fp32.py) — entrena campeones representativos de las 5 familias + `MARS_TITAN_OMNI_5FAM_APEX` (`#37`) sobre los datasets completos `2000+` y `1926+` sin recortar con auto-dimensionado VRAM + `muP`, convergencia adaptativa, pares preentrenamiento+postentrenamiento y monitorización continua de VRAM real + millones de parámetros.
