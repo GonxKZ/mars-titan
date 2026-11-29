@@ -390,6 +390,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     apply_blackwell_fp32_profile(bw)
 
+    cfg_s_base = CompletePScalingLawConfig(
+        d_model=384,
+        d_ff_shared=512,
+        d_ff_expert=512,
+        n_layers=3,
+        n_loops=2,
+        n_shared_experts=1,
+        n_routed_experts=8,
+        top_k=2,
+        use_symplectic_loop=False,
+        use_fisher_shrinkage=False,
+    )
     cfg_s = CompletePScalingLawConfig(
         d_model=384,
         d_ff_shared=512,
@@ -399,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
         n_shared_experts=1,
         n_routed_experts=8,
         top_k=2,
+        use_symplectic_loop=True,
+        use_fisher_shrinkage=True,
     )
     cfg_m = CompletePScalingLawConfig(
         d_model=768,
@@ -410,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         n_routed_experts=12,
         top_k=2,
         use_grad_ckpt=True,
+        use_symplectic_loop=True,
+        use_fisher_shrinkage=True,
     )
 
     records: list[dict[str, Any]] = []
@@ -422,14 +438,15 @@ def main(argv: list[str] | None = None) -> int:
             for fp in sorted((v12_dir / mkt).glob("v12_pareto__*__s42.npz")):
                 extra_by_mkt[mkt].append((f"V12_{fp.stem}", fp))
 
-    # 1. CN `v10_continuo_1926` (4,730 sessions): MC-JEPA=0 vs MC-JEPA=2 + Scale M MoE+Loop
+    # 1. CN `v10_continuo_1926` (4,730 sessions): isolated math variations + MC-JEPA + Scale M
     cn_splits = _load_full_unreduced_splits(
         market="CN", dataset_arm="v10_continuo_1926", phase2_dir=phase2_dir
     )
     for tag, cfg, j_ep in (
-        ("MOE_LOOP_S_NOJEPA", cfg_s, 0),
-        ("MOE_LOOP_S_MCJEPA", cfg_s, 2),
-        ("MOE_LOOP_M_MCJEPA", cfg_m, 2),
+        ("VAR_BASE_NO_INNOV", cfg_s_base, 0),
+        ("VAR_SYMPLECTIC_FISHER_NOJEPA", cfg_s, 0),
+        ("VAR_SYMPLECTIC_FISHER_MCJEPA_S", cfg_s, 2),
+        ("VAR_SYMPLECTIC_FISHER_MCJEPA_M", cfg_m, 2),
     ):
         np_p, rec = _train_one_v12_5(
             tag=tag,

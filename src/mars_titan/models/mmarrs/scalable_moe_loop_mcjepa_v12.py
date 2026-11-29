@@ -66,6 +66,8 @@ class CompletePScalingLawConfig:
     drop_path_max: float = 0.12
     bias_update_speed: float = 1e-3
     use_grad_ckpt: bool = False
+    use_symplectic_loop: bool = True
+    use_fisher_shrinkage: bool = True
 
     @property
     def effective_depth(self) -> int:
@@ -245,6 +247,47 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         return fused_residual_add_rmsnorm_fp32(xf, delta, self.gamma, eps=1e-6)
 
 
+class SymplecticLeapfrogLoopCoupler(nn.Module):
+    """Volume-preserving Stormer-Verlet symplectic recursive loop (exact det(J) == +1).
+
+    Splits hidden state h = [q, p] into conjugate valuation (q) and shock-momentum (p)
+    subspaces (R^{D/2} x R^{D/2}) and integrates one reversible leapfrog step:
+      p_{1/2} = p - (dt/2) * F_theta(q)
+      q_next  = q + dt * G_theta(p_{1/2})
+      p_next  = p_{1/2} - (dt/2) * F_theta(q_next)
+    Every sub-step is a shear map with unit Jacobian determinant, so det(J_step) === +1.0,
+    preventing both gradient explosion/vanishing and effective-rank collapse at deep loops!
+    """
+
+    def __init__(self, d_model: int, *, res_scale: float = 0.25) -> None:
+        super().__init__()
+        if d_model % 2 != 0:
+            raise ValueError(f"d_model must be even for symplectic split, got {d_model}")
+        half = d_model // 2
+        bottleneck = max(32, half // 2)
+        self.force_net = nn.Sequential(
+            nn.LayerNorm(half),
+            nn.Linear(half, bottleneck),
+            nn.SiLU(),
+            nn.Linear(bottleneck, half),
+        )
+        self.vel_net = nn.Sequential(
+            nn.LayerNorm(half),
+            nn.Linear(half, bottleneck),
+            nn.SiLU(),
+            nn.Linear(bottleneck, half),
+        )
+        self.raw_dt = nn.Parameter(torch.tensor(math.log(math.expm1(max(res_scale, 0.05)))))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        q, p = h.float().chunk(2, dim=-1)
+        dt = F.softplus(self.raw_dt).clamp(min=1e-3, max=0.5)
+        p_half = p - 0.5 * dt * self.force_net(q)
+        q_next = q + dt * self.vel_net(p_half)
+        p_next = p_half - 0.5 * dt * self.force_net(q_next)
+        return torch.cat([q_next, p_next], dim=-1)
+
+
 class MarsTitanScalableMoELoopNet(nn.Module):
     """CompleteP + Sparse MoE + Recursive Loops + FactorGCL/FinMamba Cascade + DecomposedHead."""
 
@@ -266,6 +309,11 @@ class MarsTitanScalableMoELoopNet(nn.Module):
         # Per-loop learned refinement embedding (multiplies depth with 0 weight blowup!)
         self.loop_embeds = nn.Parameter(torch.zeros(cfg.n_loops, cfg.d_model, dtype=torch.float32))
         res_s = cfg.residual_scale
+        self.symplectic_loop = (
+            SymplecticLeapfrogLoopCoupler(cfg.d_model, res_scale=res_s)
+            if cfg.use_symplectic_loop
+            else None
+        )
         self.layers = nn.ModuleList(
             [
                 DeepSeekAuxFreeSparseMoELayer(
@@ -290,7 +338,11 @@ class MarsTitanScalableMoELoopNet(nn.Module):
             sparsity_tau=0.65,
         )
         self.head = DecomposedFactorAlphaHead(
-            cfg.d_model, d_macro=d_macro, k_factors=12, n_quantiles=9
+            cfg.d_model,
+            d_macro=d_macro,
+            k_factors=12,
+            n_quantiles=9,
+            use_fisher_shrinkage=cfg.use_fisher_shrinkage,
         )
 
     def encode_trunk(self, x: torch.Tensor) -> torch.Tensor:
@@ -302,6 +354,8 @@ class MarsTitanScalableMoELoopNet(nn.Module):
                     h = grad_ckpt(layer, h, use_reentrant=False)
                 else:
                     h = layer(h)
+            if self.symplectic_loop is not None:
+                h = self.symplectic_loop(h)
         return h
 
     def forward(

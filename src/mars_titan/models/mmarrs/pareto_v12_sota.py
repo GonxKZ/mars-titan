@@ -194,12 +194,14 @@ class DecomposedFactorAlphaHead(nn.Module):
         d_macro: int = 0,
         k_factors: int = 8,
         n_quantiles: int = 9,
+        use_fisher_shrinkage: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.d_macro = int(d_macro)
         self.k_factors = int(k_factors)
         self.n_quantiles = int(n_quantiles)
+        self.use_fisher_shrinkage = bool(use_fisher_shrinkage)
 
         pool_d = max(32, d_model // 2)
         self.mkt_pool = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, pool_d), nn.SiLU())
@@ -215,6 +217,7 @@ class DecomposedFactorAlphaHead(nn.Module):
         self.log_scale_head = nn.Linear(d_model, 1)
         self.dof_head = nn.Linear(d_model, 1)
         self.p_noise_head = nn.Linear(d_model, 1)
+        self.log_fisher_prior = nn.Parameter(torch.tensor(6.0, dtype=torch.float32))
         # Non-crossing 9-quantile head anchored around y_hat
         self.q_head = nn.Linear(d_model, self.n_quantiles)
         # Dedicated SNR-calibrated directional logit head
@@ -268,13 +271,25 @@ class DecomposedFactorAlphaHead(nn.Module):
         b_cs = b_raw - b_mean
         factor_term = (b_cs * f_m.unsqueeze(1)).sum(dim=-1)  # [B, N]
 
+        sigma = F.softplus(self.log_scale_head(h_in).squeeze(-1)).clamp(min=1e-3, max=0.25)
+        nu = (2.5 + F.softplus(self.dof_head(h_in).squeeze(-1))).clamp(min=2.5, max=30.0)
+
         a_raw = self.alpha_head(h_in).squeeze(-1)  # [B, N]
         a_mean = (a_raw * m_in).sum(dim=1, keepdim=True) / denom
         alpha_cs = a_raw - a_mean  # strictly zero-mean per session!
 
-        # Closed-loop noise attenuation of raw alpha
         p_noise = torch.sigmoid(self.p_noise_head(h_in).squeeze(-1))
-        alpha_clean = alpha_cs * (1.0 - 0.35 * p_noise)
+        if self.use_fisher_shrinkage:
+            # Exact Student-t Fisher Information Empirical-Bayes Noise Shrinkage:
+            # I_t(mu; sigma, nu) = (nu + 1) / ((nu + 3) * sigma^2)
+            fisher_info = (nu.detach() + 1.0) / (
+                (nu.detach() + 3.0) * sigma.detach().square().clamp_min(1e-6)
+            )
+            prior_prec = F.softplus(self.log_fisher_prior).clamp(min=1.0, max=1e5)
+            fisher_gain = fisher_info / (fisher_info + prior_prec)
+            alpha_clean = alpha_cs * (0.5 + 0.5 * fisher_gain) * (1.0 - 0.30 * p_noise)
+        else:
+            alpha_clean = alpha_cs * (1.0 - 0.35 * p_noise)
         alpha_clean = alpha_clean - (alpha_clean * m_in).sum(dim=1, keepdim=True) / denom
 
         # Partially decouple raw-return gradient from cross-sectional alpha rank gradient
@@ -283,9 +298,6 @@ class DecomposedFactorAlphaHead(nn.Module):
             + (1.0 - float(detach_alpha_for_raw)) * alpha_clean.detach()
         )
         y_hat = mu_m + factor_term + alpha_blend
-
-        sigma = F.softplus(self.log_scale_head(h_in).squeeze(-1)).clamp(min=1e-3, max=0.25)
-        nu = (2.5 + F.softplus(self.dof_head(h_in).squeeze(-1))).clamp(min=2.5, max=30.0)
 
         # Strictly non-crossing monotone quantiles around y_hat
         q_raw = self.q_head(h_in)

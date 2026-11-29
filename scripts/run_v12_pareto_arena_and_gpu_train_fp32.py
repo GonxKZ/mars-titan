@@ -58,9 +58,13 @@ from mars_titan.models.baselines.master_cross_stock_sota import (  # noqa: E402
     _rank_ic_np,
 )
 from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (  # noqa: E402
-    FusedCautiousAdamWFP32V2,
-    FusedResidualRMSNormFP32V2,
     FusedRMSNormFP32V2,
+    fused_residual_add_rmsnorm_fp32,
+)
+from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (  # noqa: E402
+    ForeachCautiousOrthoAdamW,
+)
+from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
     apply_blackwell_fp32_profile,
     build_blackwell_profile,
 )
@@ -75,14 +79,14 @@ from mars_titan.models.mmarrs.pareto_v12_sota import (  # noqa: E402
 class _V12SwiGLUBlock(nn.Module):
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
-        self.res_norm = FusedResidualRMSNormFP32V2(d_model)
+        self.gamma = nn.Parameter(torch.ones(d_model, dtype=torch.float32))
         self.w_gate_up = nn.Linear(d_model, 2 * d_ff, bias=False)
         self.w_down = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         g, u = self.w_gate_up(x).chunk(2, dim=-1)
         h = self.w_down(torch.nn.functional.silu(g) * u)
-        return self.res_norm(x, h)
+        return fused_residual_add_rmsnorm_fp32(x, h, self.gamma, eps=1e-6)
 
 
 class MarsTitanV12ParetoApexNet(nn.Module):
@@ -252,7 +256,9 @@ def _train_v12_model_on_arm(
     n_params = sum(p.numel() for p in model.parameters())
     params_m = round(n_params / 1e6, 3)
     mup_lr = round(3.0e-4 * (256.0 / float(d_model)), 7)
-    opt = FusedCautiousAdamWFP32V2(model.parameters(), lr=mup_lr, weight_decay=2e-4)
+    opt = ForeachCautiousOrthoAdamW(
+        model.parameters(), lr=mup_lr, weight_decay=2e-4, use_orthograd=False
+    )
     crit = StrictFP32MultiTaskLosses().to(device)
     famo = FinanceFAMO(n_tasks=6, device=device, lr=0.015, ema_decay=0.90)
 
@@ -591,8 +597,12 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(ns.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    bw = build_blackwell_profile()
+    bw = build_blackwell_profile(
+        "dgx_gb10" if dev.type == "cuda" else "cpu", precision="fp32_strict"
+    )
     apply_blackwell_fp32_profile(bw)
 
     v12_records: list[dict[str, Any]] = []

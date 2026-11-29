@@ -10,9 +10,21 @@ from mars_titan.models.mmarrs.scalable_moe_loop_mcjepa_v12 import (
     FactoredCautiousAdamWFP32,
     MarsTitanScalableMoELoopNet,
     MCJEPAPretrainerV12,
+    SymplecticLeapfrogLoopCoupler,
     build_7b_moe_loop_blueprint,
     compute_completep_param_groups,
 )
+
+
+def test_symplectic_leapfrog_exact_unit_jacobian_determinant() -> None:
+    """Liouville theorem verification: every Stormer-Verlet step has det(J) === +1.0."""
+    torch.manual_seed(42)
+    coupler = SymplecticLeapfrogLoopCoupler(d_model=16, res_scale=0.3)
+    x = torch.randn(16, dtype=torch.float32)
+    jac = torch.autograd.functional.jacobian(lambda z: coupler(z.unsqueeze(0)).squeeze(0), x)
+    sign, logabsdet = torch.linalg.slogdet(jac.double())
+    assert float(sign.item()) == 1.0
+    assert abs(float(logabsdet.item())) < 1e-5
 
 
 def test_7b_moe_loop_fp32_blueprint_fits_rtx_pro_6000_and_dgx_gb10() -> None:
