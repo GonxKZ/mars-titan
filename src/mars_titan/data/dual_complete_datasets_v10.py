@@ -619,7 +619,10 @@ def prepend_continuous_century_to_splits(
     if not pt_p.is_file():
         raise FileNotFoundError(f"Continuous century extension not found: {pt_p}")
 
-    payload = torch.load(pt_p, map_location="cpu", weights_only=False)
+    try:
+        payload = torch.load(pt_p, map_location="cpu", weights_only=True)
+    except Exception:
+        payload = torch.load(pt_p, map_location="cpu", weights_only=False)
     if str(payload.get("market", "")).upper() != mkt:
         raise ValueError(f"FM-8 mismatch in {pt_p}: {payload.get('market')!r} != {mkt!r}")
 

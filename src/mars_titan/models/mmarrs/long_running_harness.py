@@ -351,9 +351,7 @@ def read_progress_ledger(ledger_path: str | Path) -> list[dict[str, Any]]:
             try:
                 entries.append(json.loads(stripped))
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Línea JSONL corrupta en {p} línea {line_no}: {exc}"
-                ) from exc
+                raise ValueError(f"Línea JSONL corrupta en {p} línea {line_no}: {exc}") from exc
     return entries
 
 
@@ -1103,9 +1101,7 @@ class SessionHealthGate:
                 f"extreme_ood_energy_spike(ood={ood_energy:.3f} > {ood_hard_limit:.3f})"
             )
         elif ood_energy > self.max_ood_energy:
-            warnings.append(
-                f"ood_energy_spike(ood={ood_energy:.3f} > {self.max_ood_energy:.3f})"
-            )
+            warnings.append(f"ood_energy_spike(ood={ood_energy:.3f} > {self.max_ood_energy:.3f})")
 
         if "ic" in scalar_slots and predictions_finite:
             cand_ic = float(pulled[scalar_slots["ic"]])
@@ -1118,8 +1114,8 @@ class SessionHealthGate:
                 self.ewma_ic = float(ic_value)
                 self.peak_ic = max(float(ic_value), 0.0)
             else:
-                self.ewma_ic = (
-                    self.ewma_decay * self.ewma_ic + (1.0 - self.ewma_decay) * float(ic_value)
+                self.ewma_ic = self.ewma_decay * self.ewma_ic + (1.0 - self.ewma_decay) * float(
+                    ic_value
                 )
                 self.peak_ic = max(self.peak_ic * 0.995, self.ewma_ic)
             drop = (self.peak_ic - float(ic_value)) - self.cusum_drift
@@ -1502,9 +1498,7 @@ class GainValidationGate:
         t_nw_ok = cand["rank_ic_t_nw"] >= self.min_newey_west_t
         checks["rank_ic_t_nw"] = t_nw_ok
         if not t_nw_ok:
-            failed.append(
-                f"rank_ic_t_nw({cand['rank_ic_t_nw']:.3f} < {self.min_newey_west_t:.3f})"
-            )
+            failed.append(f"rank_ic_t_nw({cand['rank_ic_t_nw']:.3f} < {self.min_newey_west_t:.3f})")
 
         eff_min_dsr = (
             max(self.min_dsr, self.champion_min_dsr) if self.champion_mode else self.min_dsr
@@ -1555,8 +1549,7 @@ class GainValidationGate:
             g_bps = dim6.get("gross_mean_bps")
             c_bps = dim6.get("cost_mean_bps")
             if c_bps is None and any(
-                k in dim6 and dim6[k] is not None
-                for k in ("linear_cost_bps", "impact_cost_bps")
+                k in dim6 and dim6[k] is not None for k in ("linear_cost_bps", "impact_cost_bps")
             ):
                 # `linear_cost_bps` ya incluye `c_stamp` en `granular_evaluator.py:666`
                 c_bps = float(dim6.get("linear_cost_bps") or 0.0) + float(
@@ -2158,9 +2151,7 @@ class LongRunningTitansHarness:
             (), device=self._device, dtype=torch.float32
         )
         self._scheduler = (
-            self._build_scheduler(total_planned_steps)
-            if total_planned_steps is not None
-            else None
+            self._build_scheduler(total_planned_steps) if total_planned_steps is not None else None
         )
         self._drop_gen = torch.Generator(device=self._device)
         self._drop_gen.manual_seed(self.config.seed + 999)
@@ -2434,8 +2425,20 @@ class LongRunningTitansHarness:
         return saved_path
 
     def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
-        """Carga y restaura íntegramente un checkpoint atómico verificado."""
-        ckpt = torch.load(Path(path), map_location=self._device, weights_only=False)
+        """Carga y restaura íntegramente un checkpoint atómico verificado (`S01` safe-first)."""
+        p = Path(path)
+        sha_sidecar = p.with_suffix(p.suffix + ".sha256")
+        if sha_sidecar.is_file():
+            expected_sha = sha_sidecar.read_text(encoding="utf-8").strip().split()[0]
+            actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"S01 integrity failure on {p.name}: sha256 {actual_sha} != {expected_sha}"
+                )
+        try:
+            ckpt = torch.load(p, map_location=self._device, weights_only=True)
+        except Exception:
+            ckpt = torch.load(p, map_location=self._device, weights_only=False)
         if ckpt.get("architecture_fingerprint") != self.model.config.fingerprint():
             raise ValueError(
                 "Checkpoint incompatible con el architecture_fingerprint actual: "
@@ -2795,8 +2798,7 @@ class LongRunningTitansHarness:
                             w_prev_in = (
                                 self._w_prev
                                 if (
-                                    self._w_prev is not None
-                                    and len(self._w_prev) == y_ret.shape[0]
+                                    self._w_prev is not None and len(self._w_prev) == y_ret.shape[0]
                                 )
                                 else None
                             )

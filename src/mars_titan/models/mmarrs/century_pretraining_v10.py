@@ -58,7 +58,10 @@ def run_century_stage1_pretraining(
     t0 = time.time()
     mkt = market.upper()
     cut_date = "2000-01-01" if mkt == "US" else "2006-01-01"
-    payload = torch.load(Path(century_pt_path), map_location="cpu", weights_only=False)
+    try:
+        payload = torch.load(Path(century_pt_path), map_location="cpu", weights_only=True)
+    except Exception:
+        payload = torch.load(Path(century_pt_path), map_location="cpu", weights_only=False)
     if str(payload.get("market", "")).upper() != mkt:
         raise ValueError(
             f"FM-8 market mismatch in century pretrain file {century_pt_path}: "

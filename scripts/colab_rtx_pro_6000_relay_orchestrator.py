@@ -4063,22 +4063,38 @@ def _verify_node_export_for_merge(
             f"expected {expected_market!r}"
         )
 
-    ok_sha, mismatches = verify_synced_manifest(run_dir, manifest["files"])
-    if not ok_sha:
-        raise RuntimeError(
-            f"SHA-256 verification FAILED for {expected_node} ({run_dir}): {mismatches}"
-        )
-
     forbidden_mkt = "CN" if expected_market == "US" else "US"
+    run_dir_res = run_dir.resolve()
     weight_files: list[str] = []
     for rel in sorted(manifest["files"].keys()):
-        parts = Path(rel).parts
+        rel_p = Path(rel)
+        parts = rel_p.parts
+        # S02 fix: fail closed BEFORE touching/hashing any file outside run_dir or via symlink.
+        if rel_p.is_absolute() or ".." in parts:
+            raise ValueError(
+                f"S02 path-confinement violation in {expected_node}: invalid relative path {rel!r}"
+            )
+        cand = run_dir / rel_p
+        if cand.is_symlink():
+            raise ValueError(
+                f"S02 symlink violation in {expected_node}: symlink forbidden in manifest ({rel!r})"
+            )
+        if not cand.resolve().is_relative_to(run_dir_res):
+            raise ValueError(
+                f"S02 confinement violation in {expected_node}: {rel!r} escapes {run_dir_res}"
+            )
         if forbidden_mkt in parts:
             raise ValueError(
                 f"FM-8 isolation violation in {expected_node}: found foreign market path {rel!r}"
             )
         if rel.endswith((".pt", ".pth", ".ckpt", ".safetensors")):
             weight_files.append(rel)
+
+    ok_sha, mismatches = verify_synced_manifest(run_dir, manifest["files"])
+    if not ok_sha:
+        raise RuntimeError(
+            f"SHA-256 verification FAILED for {expected_node} ({run_dir}): {mismatches}"
+        )
 
     return {
         "node": expected_node,

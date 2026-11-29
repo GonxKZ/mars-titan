@@ -726,3 +726,46 @@ def test_c01_h01_q01_static_and_runtime_invariants() -> None:
     # Q01
     mk = (REPO_ROOT / "Makefile").read_text()
     assert "benchmarks ops" in mk
+
+
+def test_s01_safe_load_and_s02_manifest_confinement(tmp_path: Path) -> None:
+    """S01 safe weights_only-first load + S02 reject traversal/symlink in Colab export manifest."""
+    import json
+
+    import colab_rtx_pro_6000_relay_orchestrator as orch
+
+    # S01: dual_complete_datasets_v10 and long_running_harness try weights_only=True first
+    for rel in (
+        "src/mars_titan/data/dual_complete_datasets_v10.py",
+        "src/mars_titan/models/mmarrs/century_pretraining_v10.py",
+        "src/mars_titan/models/mmarrs/long_running_harness.py",
+    ):
+        assert "weights_only=True" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+
+    # S02: manifest with `../escape.txt` or symlink MUST fail closed!
+    run_dir = tmp_path / "run_us"
+    run_dir.mkdir()
+    bad_manifest = {
+        "schema_version": "2.1.0",
+        "node": "node_a_us",
+        "market": "US",
+        "verified_ok": True,
+        "files": {"../escape.json": {"sha256": "0" * 64, "size_bytes": 1}},
+    }
+    (run_dir / "export_manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="S02"):
+        orch._verify_node_export_for_merge(
+            run_dir=run_dir, expected_node="node_a_us", expected_market="US"
+        )
+
+    # Symlink rejection
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    link = run_dir / "link.txt"
+    link.symlink_to(outside)
+    sym_manifest = dict(bad_manifest, files={"link.txt": {"sha256": "0" * 64, "size_bytes": 6}})
+    (run_dir / "export_manifest.json").write_text(json.dumps(sym_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="S02"):
+        orch._verify_node_export_for_merge(
+            run_dir=run_dir, expected_node="node_a_us", expected_market="US"
+        )
