@@ -1,0 +1,31 @@
+{
+  "hardware": "NVIDIA GB10 (sm_121, 121.63 GB unified, PyTorch 2.14.0+cu130, strict FP32 allow_tf32=False autocast=False)",
+  "stage1_500m_1b_sha256": "48fc872f295ea2816fa547ea2c3b1a5ef0280e14629126f85b18434bf734ee0a",
+  "stage1_records": 6,
+  "stage1_telemetry": {
+    "gpu_power_max_w": 90.72,
+    "gpu_temp_max_c": 88.0,
+    "gpu_util_max_pct": 96.0,
+    "gpu_util_median_pct": 96.0,
+    "host_ram_avail_min_gib": 36.29,
+    "samples": 1056,
+    "ts_end_utc": "2026-11-29T07:34:05.412797+00:00",
+    "ts_start_utc": "2026-11-29T01:41:03.237754+00:00",
+    "vram_peak_alloc_mb_max": 20959.79,
+    "vram_peak_reserved_mb_max": 21212.0
+  },
+  "stage2_5fam_omni_sha256": "8deec53e4941a90097958a282737cdcc9421e1cda1c8dc8223cb469d63a34141",
+  "stage2_records": 8,
+  "stage2_telemetry": {
+    "gpu_power_max_w": 39.77,
+    "gpu_temp_max_c": 68.0,
+    "gpu_util_max_pct": 90.0,
+    "gpu_util_median_pct": 62.0,
+    "host_ram_avail_min_gib": 66.89,
+    "samples": 855,
+    "ts_end_utc": "2026-11-29T12:09:39.957614+00:00",
+    "ts_start_utc": "2026-11-29T01:30:41.128034+00:00",
+    "vram_peak_alloc_mb_max": 6461.59,
+    "vram_peak_reserved_mb_max": 7182.0
+  }
+}

@@ -193,3 +193,21 @@
 - **Suite adversaria de regresión:** [`tests/models/test_astra_audit_closure_regressions.py`](../../tests/models/test_astra_audit_closure_regressions.py) (`100%` PASS junto con `test_blackwell_baremetal_adversarial_v11.py` `-m cuda` `30/30`, `test_omni_5family_grand_synthesis_sota.py`, `test_sota_certification_harness.py`, `test_granular_evaluator.py`, `test_row_identity.py`, `test_comparison_integrity.py`, `test_colab_rtx_pro_6000_relay_orchestrator.py`, `test_rl_paradigm_frontier_arena_v8_sota.py` y `site/tests/modules.test.mjs` `25/25`; `ruff = 0`).
 - **Benchmarks GB10 comparables (`FP32` estricto):** [`docs/research/traces/gb10_astra_closure_kernel_benchmarks_fp32.json`](traces/gb10_astra_closure_kernel_benchmarks_fp32.json) — `K6` **`26.74×`** (`-36.4%` VRAM), `K8` **`6.43×`** (`-62.9%` VRAM), `K3` **`1.69×`** (`max_diff=0.0`), `K7` **`1.31×`** (`fullgraph=True`, `G01/G02` exactos).
 - **Campaña Real DGX 10h:** [`scripts/run_dgx_10h_full_dataset_large_models_fp32.py`](../../scripts/run_dgx_10h_full_dataset_large_models_fp32.py) — entrena campeones representativos de las 5 familias + `MARS_TITAN_OMNI_5FAM_APEX` (`#37`) sobre los datasets completos `2000+` y `1926+` sin recortar con auto-dimensionado VRAM + `muP`, convergencia adaptativa, pares preentrenamiento+postentrenamiento y monitorización continua de VRAM real + millones de parámetros.
+
+
+---
+
+## §22.12 Campaña Real DGX GB10 10.17h — `550M`/`1.10B` + `F5`/`OMNI`/`F3` sobre 100% Sesiones (`FP32` Estricto, Pre-Entrenamiento vs. Post-Entrenamiento Alineado)
+
+- **Ejecución verificada (`task-8589`, salida `0`, `10.17 h` totales):**
+  - Etapa 1 (`5.577 h`, `6` registros, `1.056` muestras telemetría `20 s`, `GPU med/max 96%`, `VRAM pico max 20.960/21.212 MB`): [`docs/research/traces/dgx_500m_1b_all_sessions_fp32_results.jsonl.gz`](traces/dgx_500m_1b_all_sessions_fp32_results.jsonl.gz) (`sha256=48fc872f295ea2816fa547ea2c3b1a5ef0280e14629126f85b18434bf734ee0a`).
+  - Etapa 2 (`4.591 h`, `8` registros, `855` muestras telemetría `20 s`, `GPU med/max 62%/90%`, `VRAM pico max 6.462/7.182 MB`): [`docs/research/traces/dgx_10h_full_large_fp32_results.jsonl.gz`](traces/dgx_10h_full_large_fp32_results.jsonl.gz) (`sha256=8deec53e4941a90097958a282737cdcc9421e1cda1c8dc8223cb469d63a34141`).
+  - Resumen telemetría: [`docs/research/traces/dgx_10h_campaign_telemetry_summary.json`](traces/dgx_10h_campaign_telemetry_summary.json).
+- **Resultados pareados clave (`ev_raw_nan_count=0`, `gross_floor_passed=True`, sello `< 2024`):**
+  - **CN `F3_apex_synthesis` (`D=512`, `27.041M`, `6.462 MB` VRAM):** pretrain `IC +0.03456 / SR1x +2.546 / SR2x -0.756` → **posttrain alineado `SR1x +3.880` (`Δ=+1.334`), `SR2x +2.316`, `MaxDD 1.41%`, `TO 0.2238`, `SessMAE 0.012136`**.
+  - **CN `F5_apex_synthesis` (`D=512`, `28.897M`, `4.267 MB` VRAM):** pretrain `IC +0.04440 / SR1x +1.068` → **posttrain alineado `IC +0.04350`, `SR1x +3.753` (`Δ=+2.685`), `SR2x +1.286`, `F1 0.5176`, `MCC +0.0238`, `SessMAE 0.012123`**; control `jepa=0` `IC +0.04480 / SR1x +1.147` (ablación JEPA neutra/negativa `-0.00040` documentada honestamente).
+  - **CN `MARS_TITAN_OMNI_5FAM_APEX` (`D=384`, `3.666M`, `1.083 MB` VRAM):** pretrain `IC +0.04219 / SR1x -0.467` → **posttrain alineado `IC +0.04058`, `SR1x +2.950` (`Δ=+3.417`), `MCC +0.0252`, `SessMAE 0.012120`**; control `jepa=0` `IC +0.04425 / ICIR 0.4094`.
+  - **CN `MARS_TITAN_500M_FP32` (`550.198M`, `10.559 MB` VRAM, `1.606` sesiones):** pretrain `IC +0.04080 / SR1x +1.418` → **posttrain alineado `IC +0.03977`, `SR1x +2.946` (`Δ=+1.528`), `SR2x +1.322`, `MCC +0.0240`, `SessMAE 0.012132`**.
+  - **CN `MARS_TITAN_1B_FP32` (`1.095,478M`, `20.960 MB` VRAM, `1.606` sesiones):** pretrain `IC +0.03235 / SR1x -2.208` → **posttrain alineado `IC +0.03737` (`Δ=+0.00502`), `SR1x +0.105` (`Δ=+2.313`), `SessMAE 0.012120`**.
+  - **US `MARS_TITAN_500M_FP32` (`550.187M`, `11.160 MB` VRAM, `1.607` sesiones × `4.213` tickers):** pretrain `IC +0.02227 / SR1x -1.784` → **posttrain alineado `SR1x +2.932` (`Δ=+4.716`), `SR2x +0.326`, `MaxDD 2.74%`, `SessMAE 0.013615` (`-7.46%` vs `Zero` E2 `0.01471181`)**.
+- **Pendiente explícito por presupuesto de 10 h (reanudable vía `record_id`):** `US 1.10B`, brazos `v10_continuo_1926`, y `F1/F2/F4` + `US` de Etapa 2 (todos validados en pre-flight `ALL_PREFLIGHT_OK`).
