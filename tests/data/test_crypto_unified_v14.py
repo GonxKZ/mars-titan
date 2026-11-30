@@ -20,11 +20,20 @@ for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
 from build_crypto_24x7_v14 import build_crypto_24x7_store_and_blocks_v14  # noqa: E402
 from merge_crypto_into_v14 import merge_crypto_into_market_v14  # noqa: E402
 
-from mars_titan.data.crypto_context_v2_v14 import MS_PER_DAY, MS_PER_HOUR  # noqa: E402
+from mars_titan.data.crypto_context_v2_v14 import (  # noqa: E402
+    MS_PER_DAY,
+    MS_PER_HOUR,
+    WEEKEND_GAP_CONTEXT_CHANNELS,
+    build_aligned_panel_from_arrays,
+    compute_crypto_context_v2,
+)
 from mars_titan.data.crypto_context_v13 import PRE_2024_EPOCH_DAY, SealViolationError  # noqa: E402
 from mars_titan.data.crypto_unified_v14 import (  # noqa: E402
     CRYPTO_ASSET_DERIVS_BLOCK_NAME,
     CRYPTO_ASSET_DERIVS_NUM_FEATURES,
+    CRYPTO_INTRADAY_6TF_FLAT_NAMES,
+    CRYPTO_QUANT34_EQUITY_ONLY_COLS,
+    CRYPTO_TA_STAT_EQUITY_ONLY_COLS,
     CRYPTO_TRAJ_SLICES_BY_MARKET,
     build_unified_crypto_panel_from_arrays,
     compute_crypto_asset_derivs_v14,
@@ -734,49 +743,572 @@ def test_atomic_merge_preserves_equity_bit_exact_and_adds_crypto(
 
 
 def test_build_crypto_24x7_store_and_blocks(tmp_path: Path) -> None:
-    d0 = _iso_day("2023-03-01")
-    # 90 consecutive 24/7 calendar days including Sat-Sun!
-    cal_days = np.arange(d0, d0 + 90, dtype=np.int64)
-    streams = _make_synthetic_crypto_streams(d0 - 2, 95, seed=314)
-    panel = build_unified_crypto_panel_from_arrays(
-        market="CRYPTO", session_epochs=cal_days, **streams
+    import fit_block_scalers_v13 as fbs
+    import mark_block_verified_v13 as mbv
+    import validate_dataset_v14 as vd14
+
+    from mars_titan.data.dataset_v13 import (
+        SCALER_FILE,
+        VERIFIED_MARKER,
+        FeatureBlock,
+        build_block_transforms,
+        grid_tickers_sha256,
+        load_grid,
     )
 
+    # 860 consecutive 24/7 calendar days (2021-08-01..2023-12-08) so after split_bounds
+    # (N_VAL+N_CAL+N_EVAL=504) there are >350 train sessions and ALL 252d & 1y horizons warm up!
+    d0 = _iso_day("2021-08-01")
+    cal_days = np.arange(d0, d0 + 860, dtype=np.int64)
+    rng = np.random.default_rng(314)
+    n_t = int(cal_days.size)
+    # Vectorized synthetic 1h streams (12 spot coins so top10_vol_conc varies, 4 perps + derivs)
+    spot_specs = [
+        ("BTCUSDT", 25_000.0, 9e8),
+        ("ETHUSDT", 1_600.0, 5e8),
+        ("SOLUSDT", 35.0, 2e8),
+        ("BNBUSDT", 280.0, 2e8),
+        ("XRPUSDT", 0.45, 1.5e8),
+        ("ADAUSDT", 0.40, 1.2e8),
+        ("DOGEUSDT", 0.07, 1.1e8),
+        ("DOTUSDT", 6.5, 9e7),
+        ("AVAXUSDT", 18.0, 8e7),
+        ("MATICUSDT", 0.85, 7e7),
+        ("LINKUSDT", 7.0, 6e7),
+        ("SHIBUSDT", 0.000011, 5e7),
+    ]
+    n_hr = (n_t + 4) * 24
+    base_ms = (d0 - 2) * MS_PER_DAY
+    hr_starts = base_ms + np.arange(n_hr, dtype=np.int64) * MS_PER_HOUR
+    hr_ends = hr_starts + MS_PER_HOUR - 1
+    day_idx = np.arange(n_hr) // 24
+
+    s_parts: dict[str, list[np.ndarray]] = {
+        k: []
+        for k in (
+            "symbol",
+            "bar_start_ts_ms",
+            "bar_end_ts_ms",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+            "taker_buy_quote_volume",
+        )
+    }
+    spot_close_map: dict[str, np.ndarray] = {}
+    for s_i, (sym, px0, qv_d) in enumerate(spot_specs):
+        steps = rng.normal(0.00005, 0.0045, size=n_hr)
+        # Inject occasional sharp selloffs so tail_crash_frac_1d is non-constant
+        if s_i in (2, 4, 5):
+            steps[(day_idx % 29 == 0) & ((np.arange(n_hr) % 24) == 6)] -= 0.14
+        c = px0 * np.exp(np.cumsum(steps))
+        o = np.empty_like(c)
+        o[0] = px0
+        o[1:] = c[:-1]
+        h = np.maximum(o, c) * rng.uniform(1.001, 1.012, size=n_hr)
+        lo = np.minimum(o, c) * rng.uniform(0.988, 0.999, size=n_hr)
+        qv = (qv_d / 24.0) * rng.uniform(0.6, 1.5, size=n_hr)
+        tb = qv * rng.uniform(0.35, 0.65, size=n_hr)
+        spot_close_map[sym] = c
+        # Delist last coin inside train so spot_active_count_log_chg_21d varies in train!
+        sl_keep = slice(0, 200 * 24) if s_i == len(spot_specs) - 1 else slice(None)
+        s_parts["symbol"].append(np.full(hr_starts[sl_keep].size, sym))
+        s_parts["bar_start_ts_ms"].append(hr_starts[sl_keep])
+        s_parts["bar_end_ts_ms"].append(hr_ends[sl_keep])
+        s_parts["open"].append(o[sl_keep])
+        s_parts["high"].append(h[sl_keep])
+        s_parts["low"].append(lo[sl_keep])
+        s_parts["close"].append(c[sl_keep])
+        s_parts["volume"].append((qv / c)[sl_keep])
+        s_parts["quote_volume"].append(qv[sl_keep])
+        s_parts["taker_buy_quote_volume"].append(tb[sl_keep])
+
+    perp_syms = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
+    p_parts: dict[str, list[np.ndarray]] = {
+        k: []
+        for k in (
+            "symbol",
+            "bar_start_ts_ms",
+            "bar_end_ts_ms",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+        )
+    }
+    f_sym, f_ts, f_rate = [], [], []
+    pr_sym, pr_ts, pr_cls = [], [], []
+    m_sym, m_ts, m_oi, m_tt, m_tk = [], [], [], [], []
+    f_mask = (np.arange(n_hr) % 8) == 0
+    f_starts = hr_starts[f_mask]
+    f_days = day_idx[f_mask]
+    for sym in perp_syms:
+        sc_arr = spot_close_map[sym]
+        basis = rng.normal(0.0004, 0.003, size=n_hr)
+        pc = sc_arr * np.exp(basis)
+        po = np.empty_like(pc)
+        po[0] = pc[0]
+        po[1:] = pc[:-1]
+        ph = np.maximum(po, pc) * 1.005
+        pl = np.minimum(po, pc) * 0.995
+        pqv = (3e8 / 24.0) * rng.uniform(0.7, 1.3, size=n_hr)
+        p_parts["symbol"].append(np.full(n_hr, sym))
+        p_parts["bar_start_ts_ms"].append(hr_starts)
+        p_parts["bar_end_ts_ms"].append(hr_ends)
+        p_parts["open"].append(po)
+        p_parts["high"].append(ph)
+        p_parts["low"].append(pl)
+        p_parts["close"].append(pc)
+        p_parts["volume"].append(pqv / pc)
+        p_parts["quote_volume"].append(pqv)
+
+        pr_sym.append(np.full(n_hr, sym))
+        pr_ts.append(hr_ends)
+        pr_cls.append(basis + rng.normal(0.0, 0.0005, size=n_hr))
+
+        oi = 2e8 * np.exp(np.cumsum(rng.normal(0.0001, 0.004, size=n_hr)))
+        m_sym.append(np.full(n_hr, sym))
+        m_ts.append(hr_ends)
+        m_oi.append(oi)
+        m_tt.append(rng.uniform(0.7, 1.8, size=n_hr))
+        m_tk.append(rng.uniform(0.6, 1.6, size=n_hr))
+
+        fr = rng.normal(0.0001, 0.00015, size=f_starts.size)
+        fr[(f_days % 13) == 0] = 0.00045
+        fr[(f_days % 17) == 0] = -0.00025
+        f_sym.append(np.full(f_starts.size, sym))
+        f_ts.append(f_starts)
+        f_rate.append(fr)
+
+    panel = build_unified_crypto_panel_from_arrays(
+        market="CRYPTO",
+        session_epochs=cal_days,
+        spot_1h={k: np.concatenate(v) for k, v in s_parts.items()},
+        perp_1h={k: np.concatenate(v) for k, v in p_parts.items()},
+        funding={
+            "symbol": np.concatenate(f_sym),
+            "funding_ts_ms": np.concatenate(f_ts),
+            "funding_rate": np.concatenate(f_rate),
+        },
+        derivs_prem={
+            "symbol": np.concatenate(pr_sym),
+            "close_time_ms": np.concatenate(pr_ts),
+            "close": np.concatenate(pr_cls),
+        },
+        derivs_metrics={
+            "symbol": np.concatenate(m_sym),
+            "ts_end_ms": np.concatenate(m_ts),
+            "open_interest_value": np.concatenate(m_oi),
+            "toptrader_ls_pos": np.concatenate(m_tt),
+            "taker_ls_vol_ratio": np.concatenate(m_tk),
+        },
+    )
+
+    # Strict default: allow_dead_on_per_asset=False, allow_dead_on_context=False, derivs=False!
     rep = build_crypto_24x7_store_and_blocks_v14(
         panel=panel,
         out_root=tmp_path,
         min_traded_assets=2,
         device="cpu",
-        allow_dead_on_derivs=False,
-        allow_dead_on_context=False,
     )
     assert rep["periods_per_year"] == 365
-    assert rep["modern"]["sessions"] == 90
+    assert rep["modern"]["sessions"] == n_t
     assert rep["modern"]["last_day"] < PRE_2024_EPOCH_DAY
-    # Dead/constant channels pruned cleanly on 24/7 calendar -> 0 dead/constant cols retained!
-    ctx_dir = tmp_path / "blocks" / "CRYPTO" / "crypto_context_v2"
-    ctx_man = json.loads((ctx_dir / "manifest.json").read_text())
-    assert int(ctx_man["shape"][1]) > 0
-    assert float(ctx_man["observed_fraction"]) > 0.0
-    ctx_feat = np.load(ctx_dir / "features.npy")
-    ctx_mask = np.load(ctx_dir / "mask.npy")
-    assert np.isfinite(ctx_feat).all()
-    for j in range(ctx_feat.shape[1]):
-        obs = ctx_mask[:, j] > 0.5
-        assert bool(obs.any()), f"dead column retained at idx {j}"
-        assert float(np.std(ctx_feat[obs, j])) > 1e-12, f"constant column retained at idx {j}"
+
+    # Exact clean zero-dead channel schemas across ALL 6/6 CRYPTO blocks!
+    expected_blocks = {
+        "crypto_context_v2": [n_t, 48],
+        "quant34_v2": [n_t, len(spot_specs), 32],
+        "ta_stat_factor_v14": [n_t, len(spot_specs), 67],
+        "intraday_10tf_v2": [n_t, len(spot_specs), 6, 16],
+        "intraday_traj_v2": [n_t, len(spot_specs), 12, 6],
+        CRYPTO_ASSET_DERIVS_BLOCK_NAME: [n_t, len(spot_specs), 8],
+    }
+    for bname, exp_shape in expected_blocks.items():
+        bdir = tmp_path / "blocks" / "CRYPTO" / bname
+        man = json.loads((bdir / "manifest.json").read_text())
+        assert man["shape"] == exp_shape, f"{bname} shape {man['shape']} != {exp_shape}"
+        assert man.get("dead_columns", []) == [], f"{bname} has dead cols"
+        assert man.get("constant_columns", []) == [], f"{bname} has const cols"
+
+    ctx_man = json.loads(
+        (tmp_path / "blocks" / "CRYPTO" / "crypto_context_v2" / "manifest.json").read_text()
+    )
+    for wg in WEEKEND_GAP_CONTEXT_CHANNELS:
+        assert wg not in ctx_man["feature_names"]
+    q34_man = json.loads(
+        (tmp_path / "blocks" / "CRYPTO" / "quant34_v2" / "manifest.json").read_text()
+    )
+    for col in CRYPTO_QUANT34_EQUITY_ONLY_COLS:
+        assert col not in q34_man["feature_names"]
+    ta_man = json.loads(
+        (tmp_path / "blocks" / "CRYPTO" / "ta_stat_factor_v14" / "manifest.json").read_text()
+    )
+    for col in CRYPTO_TA_STAT_EQUITY_ONLY_COLS:
+        assert col not in ta_man["feature_names"]
+    tf_man = json.loads(
+        (tmp_path / "blocks" / "CRYPTO" / "intraday_10tf_v2" / "manifest.json").read_text()
+    )
+    assert tuple(tf_man["feature_names"]) == CRYPTO_INTRADAY_6TF_FLAT_NAMES
+    assert tf_man["mask_shape"] == [6]
 
     st = SessionStore(tmp_path / "store" / "CRYPTO" / "modern")
     assert st.verify_files() > 0
     s_last = st.get(-1)
     assert bool(s_last["is_crypto"].all())
     assert int(s_last["day_int"].item()) < PRE_2024_EPOCH_DAY
-    deriv_man_path = (
-        tmp_path / "blocks" / "CRYPTO" / CRYPTO_ASSET_DERIVS_BLOCK_NAME / "manifest.json"
+
+    # P0-7: ALL 3 data CLIs accept `--market CRYPTO` cleanly end-to-end!
+    # 1. fit_block_scalers_v13 --market CRYPTO
+    assert fbs.main(["--market", "CRYPTO", "--data-root", str(tmp_path), "--blocks", "all"]) == 0
+    for bname in expected_blocks:
+        assert (tmp_path / "blocks" / "CRYPTO" / bname / SCALER_FILE).is_file()
+
+    # BlockAugmenter loads all 6/6 CRYPTO blocks cleanly -> exact 576 physics_dim!
+    aug = build_block_transforms("CRYPTO", tmp_path, list(expected_blocks.keys()))[0]
+    s_aug = aug(st.get(n_t - 1))
+    assert int(s_aug["physics_v4"].shape[1]) == 80 + (48 * 2) + (32 * 2) + (96 + 6) + (72 + 12) + (
+        67 * 2
+    ) + (8 * 2)
+    assert int(s_aug["physics_v4"].shape[1]) == 576
+    assert bool(torch.isfinite(s_aug["physics_v4"]).all())
+
+    # 2. validate_dataset_v14 --market CRYPTO --write-verified (strict 0-dead blocks & is_crypto!)
+    assert (
+        vd14.main(
+            [
+                "--market",
+                "CRYPTO",
+                "--data-root",
+                str(tmp_path),
+                "--max-abs-corr",
+                "0.35",
+                "--write-verified",
+            ]
+        )
+        == 0
     )
-    assert deriv_man_path.is_file()
-    deriv_man = json.loads(deriv_man_path.read_text())
-    assert deriv_man["dead_columns"] == []
+    for bname in expected_blocks:
+        v_p = tmp_path / "blocks" / "CRYPTO" / bname / VERIFIED_MARKER
+        assert v_p.is_file()
+        v_obj = json.loads(v_p.read_text())
+        assert v_obj["dead_cols"] == [] and v_obj["const_cols"] == []
+
+    # 3. mark_block_verified_v13 --market CRYPTO (with tickers_subset CSR block!)
+    epochs_g, tickers_g = load_grid(tmp_path, "CRYPTO")
+    der_dir = tmp_path / "blocks" / "CRYPTO" / CRYPTO_ASSET_DERIVS_BLOCK_NAME
+    der_blk = FeatureBlock(
+        der_dir,
+        grid_epochs=epochs_g,
+        n_assets=len(tickers_g),
+        grid_tickers_sha=grid_tickers_sha256(tmp_path, "CRYPTO"),
+        grid_tickers=tickers_g,
+    )
+    der_blk.load_scaler()
+    screen_p = tmp_path / "screen_crypto_derivs.json"
+    screen_payload = {
+        "market": "CRYPTO",
+        "blocks": [CRYPTO_ASSET_DERIVS_BLOCK_NAME],
+        "part": "train",
+        "sessions_used": 100,
+        "rows_used": 1000,
+        "leak_threshold": 0.10,
+        "dataset_sha256": "abc123",
+        "block_files": {
+            CRYPTO_ASSET_DERIVS_BLOCK_NAME: {
+                "features_sha256": der_blk.sha256["features.npy"],
+                "mask_sha256": der_blk.sha256["mask.npy"],
+                "scaler_sha256": der_blk.scaler_sha256,
+            }
+        },
+        "modalities": {
+            "physics_v4": [
+                {
+                    "name": f"{CRYPTO_ASSET_DERIVS_BLOCK_NAME}:ch_{k}",
+                    "leakage_flag": False,
+                    "ts_leakage_flag": False,
+                    "nonfinite_cells": 0,
+                    "ic_days": 80,
+                    "ic_mean": 0.01,
+                    "ts_sessions": 0,
+                    "ts_corr_next_mean_label": 0.0,
+                }
+                for k in range(CRYPTO_ASSET_DERIVS_NUM_FEATURES)
+            ]
+        },
+    }
+    screen_p.write_text(json.dumps(screen_payload), encoding="utf-8")
+    assert (
+        mbv.main(
+            [
+                "--market",
+                "CRYPTO",
+                "--block",
+                CRYPTO_ASSET_DERIVS_BLOCK_NAME,
+                "--data-root",
+                str(tmp_path),
+                "--screen-json",
+                str(screen_p),
+            ]
+        )
+        == 0
+    )
+    v_mbv = json.loads((der_dir / VERIFIED_MARKER).read_text())
+    assert v_mbv["schema"] == "block_verified_v13" and v_mbv["market"] == "CRYPTO"
+
+
+def test_p0_1_pre2017_btc_fallback_has_zero_phantom_alpha_subtraction() -> None:
+    """P0-1: Pre-2017 <5-coin BTC fallback emits raw tradable r_b[t+1] (ZERO -mu_b subtraction!)."""
+    d0 = _iso_day("2015-01-01")
+    n_t = 90
+    cal_days = np.arange(d0, d0 + n_t, dtype=np.int64)
+    # 2-coin panel (BTCUSDT + ETHUSDT -> cnt < 5 on every session!) with constant +2%/day drift
+    drift = 0.02
+    s_sym, s_b0, s_b1, s_o, s_h, s_l, s_c, s_v, s_qv = ([] for _ in range(9))
+    for sym, p0 in (("BTCUSDT", 300.0), ("ETHUSDT", 5.0)):
+        px = p0
+        for d in range(d0 - 2, d0 + n_t + 2):
+            c_day = px * (1.0 + drift) if sym == "BTCUSDT" else px * 1.005
+            s_sym.append(sym)
+            s_b0.append(d * MS_PER_DAY)
+            s_b1.append((d + 1) * MS_PER_DAY - 1)
+            s_o.append(px)
+            s_h.append(max(px, c_day) * 1.002)
+            s_l.append(min(px, c_day) * 0.998)
+            s_c.append(c_day)
+            s_v.append(1e4)
+            s_qv.append(1e7)
+            px = c_day
+    # Pass only BTCUSDT + single alt via spot_v11_1d (2 coins -> < 5 coins, cnt == 2!)
+    panel = build_unified_crypto_panel_from_arrays(
+        market="CRYPTO",
+        session_epochs=cal_days,
+        spot_v11_1d={
+            "symbol": np.asarray(s_sym),
+            "bar_start_ts_ms": np.asarray(s_b0, dtype=np.int64),
+            "bar_end_ts_ms": np.asarray(s_b1, dtype=np.int64),
+            "open": np.asarray(s_o, dtype=np.float64),
+            "high": np.asarray(s_h, dtype=np.float64),
+            "low": np.asarray(s_l, dtype=np.float64),
+            "close": np.asarray(s_c, dtype=np.float64),
+            "volume": np.asarray(s_v, dtype=np.float64),
+            "quote_volume": np.asarray(s_qv, dtype=np.float64),
+        },
+    )
+    # Remove ETHUSDT so BTCUSDT has 0 peers (ew_ex_btc is all-NaN -> forces early <5-coin fallback!)
+    btc_only_panel = build_unified_crypto_panel_from_arrays(
+        market="CRYPTO",
+        session_epochs=cal_days,
+        spot_v11_1d={
+            k: v[np.asarray(s_sym) == "BTCUSDT"]
+            for k, v in {
+                "symbol": np.asarray(s_sym),
+                "bar_start_ts_ms": np.asarray(s_b0, dtype=np.int64),
+                "bar_end_ts_ms": np.asarray(s_b1, dtype=np.int64),
+                "open": np.asarray(s_o, dtype=np.float64),
+                "high": np.asarray(s_h, dtype=np.float64),
+                "low": np.asarray(s_l, dtype=np.float64),
+                "close": np.asarray(s_c, dtype=np.float64),
+                "volume": np.asarray(s_v, dtype=np.float64),
+                "quote_volume": np.asarray(s_qv, dtype=np.float64),
+            }.items()
+        },
+    )
+    assert len(btc_only_panel.symbols) == 1 and len(panel.symbols) == 2
+    res = compute_crypto_causal_targets(btc_only_panel, history=252, minimum=20)
+    tv = res["target_valid_mask"][:, 0]
+    assert int(tv.sum()) == n_t - 21  # sessions [20 .. n_t-2] valid; last session has no t+1
+    # Previously `r_b - mu_b` collapsed constant +2% drift to 0.0! Now it preserves exact +0.02!
+    np.testing.assert_allclose(res["target_y"][tv, 0], np.float32(drift), rtol=0.0, atol=1e-6)
+
+
+def test_p0_5_crypto_context_v2_24x7_pruning_asinh_and_iqr_floor() -> None:
+    """P0-5/P1-4: 24/7 weekend-gap pruning, 1940s NYSE Sat safety, asinh & point-mass IQR floor."""
+    import fit_block_scalers_v13 as fbs
+
+    # 1. Direct unit check of point-mass MAD collapse -> IQR promotion
+    rng = np.random.default_rng(19)
+    point_mass = np.concatenate([np.full(520, 0.30), rng.uniform(0.35, 1.50, size=480)])
+    med_pm, sc_pm, how_pm = fbs.robust_center_scale(point_mass)
+    assert how_pm == "iqr" and sc_pm > 0.2 and abs(med_pm - 0.30) < 1e-6
+    _, _, how_norm = fbs.robust_center_scale(rng.normal(0.0, 2.0, size=2000))
+    assert how_norm == "mad"
+
+    # 2. Build synthetic crypto streams with realistic Binance 0.03%/24h funding floor,
+    # zero-inflated crash days, and 6x bull->bear OI/vol regime shift
+    d0 = _iso_day("2022-09-01")
+    n_days = 260
+    last_day = d0 + n_days - 1
+    spot_syms = [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "XRPUSDT",
+        "ADAUSDT",
+        "DOGEUSDT",
+        "DOTUSDT",
+        "AVAXUSDT",
+        "MATICUSDT",
+        "LINKUSDT",
+    ]
+    perp_syms = spot_syms[:4]
+    hrs = np.array([0, 6, 12, 18], dtype=np.int64)
+    day_grid = np.repeat(np.arange(d0, d0 + n_days, dtype=np.int64), hrs.size)
+    hr_grid = np.tile(hrs, n_days)
+    t_s = day_grid * MS_PER_DAY + hr_grid * MS_PER_HOUR
+    t_e = t_s + MS_PER_HOUR - 1
+    n_rows = int(t_s.size)
+
+    s_sym, s_st, s_en, s_o, s_h, s_l, s_c, s_qv, s_tb = ([] for _ in range(9))
+    spot_c_map: dict[str, np.ndarray] = {}
+    for j, sym in enumerate(spot_syms):
+        r = rng.normal(0.0, 0.015, size=n_rows)
+        # Crash days on ~15% of days (zero-inflated tail_crash_frac!)
+        if j >= 2:
+            r[((day_grid - d0) % 7 == 0) & (hr_grid == 6)] -= 0.18
+        c = (20_000.0 if j == 0 else 100.0) * np.exp(np.cumsum(r))
+        o = np.concatenate([[c[0]], c[:-1]])
+        qv = rng.uniform(1e7, 4e7, size=n_rows) * (8.0 if j == 0 else 1.0)
+        spot_c_map[sym] = c
+        # Simulate realistic delisting on the last coin so spot_active_count_log_chg_21d varies!
+        keep = (day_grid < d0 + n_days - 50) if j == len(spot_syms) - 1 else np.ones(n_rows, bool)
+        s_sym.append(np.full(int(keep.sum()), sym))
+        s_st.append(t_s[keep])
+        s_en.append(t_e[keep])
+        s_o.append(o[keep])
+        s_h.append((np.maximum(o, c) * 1.01)[keep])
+        s_l.append((np.minimum(o, c) * 0.99)[keep])
+        s_c.append(c[keep])
+        s_qv.append(qv[keep])
+        s_tb.append((qv * rng.uniform(0.35, 0.65, size=n_rows))[keep])
+
+    p_sym, p_st, p_en, p_o, p_h, p_l, p_c, p_qv = ([] for _ in range(8))
+    f_sym, f_ts, f_rate = [], [], []
+    pr_sym, pr_ts, pr_cls = [], [], []
+    m_sym, m_ts, m_oi, m_tt, m_tk = [], [], [], [], []
+    f_days = np.repeat(np.arange(d0, d0 + n_days, dtype=np.int64), 3)
+    f_hrs = np.tile(np.array([0, 8, 16], dtype=np.int64), n_days)
+    f_t = f_days * MS_PER_DAY + f_hrs * MS_PER_HOUR
+    # Shared market-wide lognormal daily volume factor + 6x bear contraction in second half
+    mkt_vol_noise = np.repeat(np.exp(rng.normal(0.0, 0.55, size=n_days)), hrs.size)
+    for sym in perp_syms:
+        pc = spot_c_map[sym] * np.exp(rng.normal(0.0003, 0.003, size=n_rows))
+        po = np.concatenate([[pc[0]], pc[:-1]])
+        vol_mult = np.where((day_grid - d0) < n_days // 2, 1.0, 0.16)
+        pqv = 3.5e7 * mkt_vol_noise * vol_mult * rng.uniform(0.85, 1.15, size=n_rows)
+        oi = rng.uniform(4e6, 7e6, size=n_rows)
+        p_sym.append(np.full(n_rows, sym))
+        p_st.append(t_s)
+        p_en.append(t_e)
+        p_o.append(po)
+        p_h.append(np.maximum(po, pc) * 1.005)
+        p_l.append(np.minimum(po, pc) * 0.995)
+        p_c.append(pc)
+        p_qv.append(pqv)
+        pr_sym.append(np.full(n_rows, sym))
+        pr_ts.append(t_e)
+        pr_cls.append(rng.normal(0.0003, 0.002, size=n_rows))
+        m_sym.append(np.full(n_rows, sym))
+        m_ts.append(t_e)
+        m_oi.append(oi)
+        m_tt.append(rng.uniform(0.7, 1.8, size=n_rows))
+        m_tk.append(rng.uniform(0.6, 1.6, size=n_rows))
+        # Mechanical 0.01%/8h floor on 55% of days + bull spikes + negative dips!
+        fr = np.full(f_t.size, 0.0001, dtype=np.float64)
+        bull = ((f_days - d0) % 5) == 0
+        bear = ((f_days - d0) % 11) == 0
+        fr[bull] = rng.uniform(0.0004, 0.0025, size=int(bull.sum()))
+        fr[bear] = rng.uniform(-0.0008, -0.00015, size=int(bear.sum()))
+        f_sym.append(np.full(f_t.size, sym))
+        f_ts.append(f_t)
+        f_rate.append(fr)
+
+    kw = {
+        "spot_1h": {
+            "symbol": np.concatenate(s_sym),
+            "bar_start_ts_ms": np.concatenate(s_st),
+            "bar_end_ts_ms": np.concatenate(s_en),
+            "open": np.concatenate(s_o),
+            "high": np.concatenate(s_h),
+            "low": np.concatenate(s_l),
+            "close": np.concatenate(s_c),
+            "quote_volume": np.concatenate(s_qv),
+            "taker_buy_quote_volume": np.concatenate(s_tb),
+        },
+        "perp_1h": {
+            "symbol": np.concatenate(p_sym),
+            "bar_start_ts_ms": np.concatenate(p_st),
+            "bar_end_ts_ms": np.concatenate(p_en),
+            "open": np.concatenate(p_o),
+            "high": np.concatenate(p_h),
+            "low": np.concatenate(p_l),
+            "close": np.concatenate(p_c),
+            "quote_volume": np.concatenate(p_qv),
+        },
+        "funding": {
+            "symbol": np.concatenate(f_sym),
+            "funding_ts_ms": np.concatenate(f_ts),
+            "funding_rate": np.concatenate(f_rate),
+        },
+        "derivs_prem": {
+            "symbol": np.concatenate(pr_sym),
+            "close_time_ms": np.concatenate(pr_ts),
+            "close": np.concatenate(pr_cls),
+        },
+        "derivs_metrics": {
+            "symbol": np.concatenate(m_sym),
+            "ts_end_ms": np.concatenate(m_ts),
+            "open_interest_value": np.concatenate(m_oi),
+            "toptrader_ls_pos": np.concatenate(m_tt),
+            "taker_ls_vol_ratio": np.concatenate(m_tk),
+        },
+    }
+
+    # US continuo calendar WITH 1940s NYSE Saturday sessions pre-2014 -> MUST keep all 50 channels!
+    sat_1945 = _iso_day("1945-01-06")  # Saturday!
+    assert ((sat_1945 + 3) % 7) == 5
+    us_sessions = np.concatenate(
+        [np.array([sat_1945, sat_1945 + 7], dtype=np.int64), _weekday_epochs(d0 + 2, 160)]
+    )
+    p_us = build_aligned_panel_from_arrays(market="US", first_day=d0, last_day=last_day, **kw)
+    f_us, m_us, n_us, meta_us = compute_crypto_context_v2(
+        us_sessions, p_us, include_optional_derivs=True, allow_dead_columns=False
+    )
+    assert len(n_us) == 50 and meta_us["pruned_weekend_gap_channels"] == []
+    for wg in WEEKEND_GAP_CONTEXT_CHANNELS:
+        assert wg in n_us
+
+    # CRYPTO 24/7 calendar -> drops 2 weekend-gap duplicates -> exact 48 live channels!
+    cr_sessions = np.arange(d0 + 2, last_day, dtype=np.int64)
+    p_cr = build_aligned_panel_from_arrays(market="US", first_day=d0, last_day=last_day, **kw)
+    f_cr, m_cr, n_cr, meta_cr = compute_crypto_context_v2(
+        cr_sessions, p_cr, include_optional_derivs=True, allow_dead_columns=False
+    )
+    assert len(n_cr) == 48
+    assert meta_cr["pruned_weekend_gap_channels"] == list(WEEKEND_GAP_CONTEXT_CHANNELS)
+    for wg in WEEKEND_GAP_CONTEXT_CHANNELS:
+        assert wg not in n_cr
+
+    # Verify <5% +-8 sigma clipping on all 4 heavy-tailed/regime channels under train-only scaling!
+    split = len(cr_sessions) // 2
+    for ch in (
+        "mkt_funding_median_24h",
+        "mkt_funding_extreme_pos_frac",
+        "spot_cs_tail_crash_frac_1d",
+        "derivs_oi_to_vol_ratio",
+    ):
+        j = n_cr.index(ch)
+        v_tr = f_cr[:split, j][m_cr[:split, j] > 0].astype(np.float64)
+        v_all = f_cr[:, j][m_cr[:, j] > 0].astype(np.float64)
+        med, sc, _ = fbs.robust_center_scale(v_tr)
+        clip_frac = float((np.abs((v_all - med) / sc) > 8.0).mean())
+        assert clip_frac < 0.05, f"{ch} clipped {clip_frac:.2%} > 5%!"
 
 
 def test_three_way_is_crypto_slice_verification() -> None:

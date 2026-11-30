@@ -6,14 +6,14 @@ Materializes a complete, fail-closed V14 dataset root for Protocol 3 Cross-Marke
     with >= ``min_traded_assets`` active coins, strictly ``day_int < 19723``).
   * ``store/CRYPTO/modern`` (``SessionStore`` with ``dedup_broadcast=True``, exact V14 session
     keys + ``is_crypto=True`` on every row, ``periods_per_year=365``).
-  * ``blocks/CRYPTO/``:
-      - ``crypto_context_v2``       (48 live market-wide channels on 24/7 calendar; weekend-gap
-                                     channels structurally absent on 24/7 are cleanly pruned)
+  * ``blocks/CRYPTO/`` (strict 0 dead / 0 constant / 0 duplicate channels across ALL 6/6 blocks):
+      - ``crypto_context_v2``       (48 live market-wide channels on 24/7 calendar; exact-1.0
+                                     weekend-gap duplicates cleanly pruned)
       - ``crypto_asset_derivs_v14`` (8 per-coin derivatives channels, bit-packed CSR, 0 dead)
-      - ``quant34_v2``              (34 per-coin quant channels, bit-packed CSR)
-      - ``ta_stat_factor_v14``      (74 per-coin TA/Stat/Risk/Factor channels, bit-packed CSR)
-      - ``intraday_10tf_v2``        (10x16 multiresolution CSR, 6/10 live TFs ``1h..1y``)
-      - ``intraday_traj_v2``        (12x6 24h trajectory CSR, bit-packed CSR)
+      - ``quant34_v2``              (32 live per-coin quant channels; 2 equity-macro cols pruned)
+      - ``ta_stat_factor_v14``      (67 live per-coin TA/Stat/Risk/Factor channels; 7 GAAP pruned)
+      - ``intraday_10tf_v2``        (6x16=96 live multiresolution CSR ``1h..1y``; sub-1h pruned)
+      - ``intraday_traj_v2``        (12x6=72 24h trajectory CSR, bit-packed CSR, 0 dead)
 """
 
 from __future__ import annotations
@@ -49,6 +49,10 @@ from mars_titan.data.crypto_context_v13 import (  # noqa: E402
 )
 from mars_titan.data.crypto_unified_v14 import (  # noqa: E402
     CRYPTO_ASSET_DERIVS_BLOCK_NAME,
+    CRYPTO_INTRADAY_6TF_FLAT_NAMES,
+    CRYPTO_LIVE_TF_INDICES_6,
+    CRYPTO_QUANT34_EQUITY_ONLY_COLS,
+    CRYPTO_TA_STAT_EQUITY_ONLY_COLS,
     CRYPTO_TRAJ_SLICES_BY_MARKET,
     UnifiedCryptoPanel,
     compute_crypto_base_tensors,
@@ -59,7 +63,6 @@ from mars_titan.data.crypto_unified_v14 import (  # noqa: E402
 from mars_titan.data.csr_block_v14 import write_csr_feature_block  # noqa: E402
 from mars_titan.data.multires_10tf_vectorized_v13 import TRAJ_FEATURES_6  # noqa: E402
 from mars_titan.data.quant34_and_10tf_v14 import (  # noqa: E402
-    INTRADAY_10TF_V2_FLAT_NAMES,
     QUANT34_FEATURE_NAMES,
     dense_panel_to_csr,
 )
@@ -210,7 +213,7 @@ def build_crypto_24x7_store_and_blocks_v14(
     min_adv_usd: float = 100_000.0,
     allow_dead_on_derivs: bool = False,
     allow_dead_on_context: bool = False,
-    allow_dead_on_per_asset: bool = True,
+    allow_dead_on_per_asset: bool = False,
 ) -> dict[str, Any]:
     """Materialize standalone V14 ``CRYPTO/modern`` store, grid, and all applicable blocks."""
     t0 = time.monotonic()
@@ -344,17 +347,18 @@ def build_crypto_24x7_store_and_blocks_v14(
     b_root.mkdir(parents=True, exist_ok=True)
     block_reports: dict[str, Any] = {}
 
-    # 3a. Session-level crypto_context_v2 (prune 2 structurally absent weekend-gap cols on 24/7)
+    # 3a. Session-level crypto_context_v2 (drops 2 exact-1.0 weekend-gap duplicates on 24/7!)
     ctx_panel = _panel_to_crypto_v2_context_panel(panel)
     c_f, c_m, c_names, c_meta = compute_crypto_context_v2(
         kept_epochs,
         ctx_panel,
         include_optional_derivs=True,
         allow_dead_columns=True,
+        drop_weekend_gap_on_24x7=True,
     )
-    # Drop structurally dead/constant channels (e.g. weekend_gap_ret on 24/7 calendar) cleanly
+    # Drop any remaining structurally dead/constant channels cleanly (0 dead on live data)
     live_cols: list[int] = []
-    pruned_cols: list[str] = []
+    pruned_cols: list[str] = list(c_meta.get("pruned_weekend_gap_channels", []))
     for j, nm in enumerate(c_names):
         obs_j = c_m[:, j] > 0
         if bool(obs_j.any()) and (float(c_f[obs_j, j].max()) - float(c_f[obs_j, j].min())) > 1e-12:
@@ -384,20 +388,58 @@ def build_crypto_24x7_store_and_blocks_v14(
             "pruned_channels": pruned_cols,
         }
 
-    # 3b. Per-coin CSR blocks
+    # 3b. Per-coin CSR blocks (standalone CRYPTO ONLY: prune structurally unobserved equity-GAAP,
+    # equity-macro & sub-1h TF slots so ALL 6/6 blocks pass strict zero-dead-column validation!)
     s_cnt = CRYPTO_TRAJ_SLICES_BY_MARKET["CRYPTO"]
     traj_names = tuple(f"s{s:02d}:{ch}" for s in range(s_cnt) for ch in TRAJ_FEATURES_6)
-    csr_specs: list[tuple[str, tuple[str, ...], bool]] = [
-        ("quant34_v2", QUANT34_FEATURE_NAMES, allow_dead_on_per_asset),
-        ("ta_stat_factor_v14", TA_STAT_FACTOR_NAMES, allow_dead_on_per_asset),
-        ("intraday_10tf_v2", INTRADAY_10TF_V2_FLAT_NAMES, allow_dead_on_per_asset),
-        ("intraday_traj_v2", traj_names, allow_dead_on_per_asset),
+    q34_keep_idx = [
+        j for j, nm in enumerate(QUANT34_FEATURE_NAMES) if nm not in CRYPTO_QUANT34_EQUITY_ONLY_COLS
     ]
-    for bname, fnames, allow_dead in csr_specs:
+    q34_live_names = tuple(QUANT34_FEATURE_NAMES[j] for j in q34_keep_idx)
+    ta_keep_idx = [
+        j for j, nm in enumerate(TA_STAT_FACTOR_NAMES) if nm not in CRYPTO_TA_STAT_EQUITY_ONLY_COLS
+    ]
+    ta_live_names = tuple(TA_STAT_FACTOR_NAMES[j] for j in ta_keep_idx)
+    tf6_idx = np.asarray(CRYPTO_LIVE_TF_INDICES_6, dtype=np.int64)
+
+    csr_specs: list[tuple[str, tuple[str, ...], list[str], bool]] = [
+        (
+            "quant34_v2",
+            q34_live_names,
+            list(CRYPTO_QUANT34_EQUITY_ONLY_COLS),
+            allow_dead_on_per_asset,
+        ),
+        (
+            "ta_stat_factor_v14",
+            ta_live_names,
+            list(CRYPTO_TA_STAT_EQUITY_ONLY_COLS),
+            allow_dead_on_per_asset,
+        ),
+        (
+            "intraday_10tf_v2",
+            CRYPTO_INTRADAY_6TF_FLAT_NAMES,
+            ["1m", "5m", "15m", "30m"],
+            allow_dead_on_per_asset,
+        ),
+        ("intraday_traj_v2", traj_names, [], allow_dead_on_per_asset),
+    ]
+    for bname, fnames, pruned_meta, allow_dead in csr_specs:
         f_arr, m_arr = blk_tensors[bname]
         f_sub = np.ascontiguousarray(f_arr[keep_s])
         m_sub = np.ascontiguousarray(m_arr[keep_s])
+        if bname == "quant34_v2":
+            f_sub = np.ascontiguousarray(f_sub[..., q34_keep_idx])
+            m_sub = np.ascontiguousarray(m_sub[..., q34_keep_idx])
+        elif bname == "ta_stat_factor_v14":
+            f_sub = np.ascontiguousarray(f_sub[..., ta_keep_idx])
+            m_sub = np.ascontiguousarray(m_sub[..., ta_keep_idx])
+        elif bname == "intraday_10tf_v2":
+            f_sub = np.ascontiguousarray(f_sub[:, :, tf6_idx, :])
+            m_sub = np.ascontiguousarray(m_sub[:, :, tf6_idx])
         indptr, aids, f_csr, m_csr = dense_panel_to_csr(f_sub, m_sub)
+        extra_meta: dict[str, Any] = {"block": bname, "market": "CRYPTO"}
+        if pruned_meta:
+            extra_meta["pruned_equity_only_channels"] = pruned_meta
         man = write_csr_feature_block(
             b_root / bname,
             indptr=indptr,
@@ -409,10 +451,14 @@ def build_crypto_24x7_store_and_blocks_v14(
             n_assets=len(panel.symbols),
             bitpack_mask=True,
             tickers=panel.symbols,
-            extra={"block": bname, "market": "CRYPTO"},
+            extra=extra_meta,
             allow_dead_columns=allow_dead,
         )
-        block_reports[bname] = {"nnz": man["nnz"], "shape": man["shape"]}
+        block_reports[bname] = {
+            "nnz": man["nnz"],
+            "shape": man["shape"],
+            "pruned_channels": pruned_meta,
+        }
 
     # 3c. Standalone per-coin crypto_asset_derivs_v14 (8 channels, strict allow_dead_on_derivs)
     df, dm = blk_tensors[CRYPTO_ASSET_DERIVS_BLOCK_NAME]

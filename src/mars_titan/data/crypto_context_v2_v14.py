@@ -53,6 +53,7 @@ __all__ = [
     "LEVERAGED_TOKEN_SUFFIXES",
     "OPTIONAL_DERIVS_FEATURE_NAMES",
     "PRE_2024_EPOCH_DAY",
+    "WEEKEND_GAP_CONTEXT_CHANNELS",
     "CryptoV2AlignedPanel",
     "assert_no_dead_or_constant_columns",
     "build_aligned_panel_from_arrays",
@@ -138,6 +139,10 @@ OPTIONAL_DERIVS_FEATURE_NAMES: tuple[str, ...] = (
     "derivs_oi_to_vol_ratio",
     "derivs_toptrader_ls_ratio_med",
     "derivs_taker_ls_vol_ratio_med",
+)
+WEEKEND_GAP_CONTEXT_CHANNELS: tuple[str, ...] = (
+    "btc_weekend_gap_ret",
+    "spot_cs_weekend_gap_ret_ew",
 )
 
 _PARKINSON_DENOM: float = 4.0 * math.log(2.0)
@@ -1329,6 +1334,7 @@ def compute_crypto_context_v2(
     min_perp_pairs: int = 2,
     include_optional_derivs: bool = True,
     allow_dead_columns: bool = False,
+    drop_weekend_gap_on_24x7: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, tuple[str, ...], dict[str, Any]]:
     """Compute ``[T, K]`` float32 crypto context v2 and ``[T, K]`` uint8 mask on ``session_epochs``.
 
@@ -1601,6 +1607,15 @@ def compute_crypto_context_v2(
     n_tb, mkt_tb_mean, _, _ = _masked_moments_skew(s_imb, ok_s_tb)
     mkt_taker_imb = np.where(n_tb >= int(min_spot_pairs), mkt_tb_mean, np.nan)
 
+    # Parameter-free, strictly causal asinh compression for zero-inflated / point-mass
+    # heavy-tailed channels (prevents >15% +-8 sigma clipping under train-only robust scaling;
+    # linear f_med is preserved upstream for f_cum7 and f_carry_z30).
+    cs_tail_crash_comp = np.where(
+        np.isfinite(cs_tail_crash), np.arcsinh(cs_tail_crash / 0.005), np.nan
+    )
+    f_med_comp = np.where(np.isfinite(f_med), np.arcsinh((f_med - 0.3) / 0.05), np.nan)
+    f_ext_pos_comp = np.where(np.isfinite(f_ext_pos), np.arcsinh(f_ext_pos / 0.02), np.nan)
+
     # Assemble 44 core aligned channels
     core_map: dict[str, np.ndarray] = {
         "btc_ret_1d": _align(btc_r1),
@@ -1626,7 +1641,7 @@ def compute_crypto_context_v2(
         "spot_cs_breadth_1d": _align(cs_breadth),
         "spot_cs_dispersion_1d": _align(np.where(enough_s, cs_disp, np.nan)),
         "spot_cs_skew_1d": _align(np.where(enough_s, cs_skew, np.nan)),
-        "spot_cs_tail_crash_frac_1d": _align(cs_tail_crash),
+        "spot_cs_tail_crash_frac_1d": _align(cs_tail_crash_comp),
         "spot_cs_top10_vol_conc_1d": _align(top10_conc),
         "spot_active_count_log_chg_21d": _align(active_log_chg),
         "btc_vol_dominance_share": _align(btc_dom),
@@ -1635,10 +1650,10 @@ def compute_crypto_context_v2(
         "spot_cs_weekend_gap_ret_ew": cs_gap_ew,
         "btc_funding_24h": _align(btc_fund),
         "eth_funding_24h": _align(eth_fund),
-        "mkt_funding_median_24h": _align(f_med),
+        "mkt_funding_median_24h": _align(f_med_comp),
         "mkt_funding_cum_7d": _align(f_cum7),
         "mkt_funding_disp_24h": _align(f_disp),
-        "mkt_funding_extreme_pos_frac": _align(f_ext_pos),
+        "mkt_funding_extreme_pos_frac": _align(f_ext_pos_comp),
         "mkt_funding_extreme_neg_frac": _align(f_ext_neg),
         "funding_carry_zscore_30d": _align(f_carry_z30),
         "btc_perp_spot_ret_spread_1d": _align(btc_ps_spread),
@@ -1666,8 +1681,12 @@ def compute_crypto_context_v2(
             oi_v = panel.derivs_oi_val_total
             opt_candidates["derivs_oi_log_chg_1d"] = _align(_rolling_log_return(oi_v, 1))
             ok_oiv = np.isfinite(oi_v) & (oi_v > 0.0) & (tot_perp_qv > 0.0)
+            # Scale-invariant log-ratio (unlike log1p which stays linear for ratios << 1 and
+            # clips >15% across bull/bear volume regime shifts).
             oi_ratio = np.where(
-                ok_oiv, np.clip(np.log1p(oi_v / np.maximum(tot_perp_qv, 1.0)), 0.0, 10.0), np.nan
+                ok_oiv,
+                np.clip(np.log(np.maximum(oi_v / np.maximum(tot_perp_qv, 1.0), 1e-6)), -10.0, 5.0),
+                np.nan,
             )
             opt_candidates["derivs_oi_to_vol_ratio"] = _align(oi_ratio)
         if panel.derivs_toptrader_ls_med is not None:
@@ -1693,7 +1712,22 @@ def compute_crypto_context_v2(
     else:
         omitted_opt = list(OPTIONAL_DERIVS_FEATURE_NAMES)
 
-    feature_names = tuple(CORE_CRYPTO_V2_FEATURE_NAMES) + tuple(included_opt)
+    # On 24/7 crypto calendars (Sat-Sun active inside the crypto grid), inter-session weekend-gap
+    # returns are exact 1.0 duplicates of 1d returns; drop them cleanly while keeping all 50
+    # channels on Mon-Fri US/CN equity calendars (immune to pre-2014 1926-1952 NYSE Saturdays!).
+    is_24x7_calendar = panel.market.strip().upper() == "CRYPTO" or (
+        bool(in_grid.any()) and bool(np.any(((se[in_grid] + 3) % 7) > 4))
+    )
+    if drop_weekend_gap_on_24x7 and is_24x7_calendar:
+        core_names = tuple(
+            n for n in CORE_CRYPTO_V2_FEATURE_NAMES if n not in WEEKEND_GAP_CONTEXT_CHANNELS
+        )
+        pruned_weekend = list(WEEKEND_GAP_CONTEXT_CHANNELS)
+    else:
+        core_names = tuple(CORE_CRYPTO_V2_FEATURE_NAMES)
+        pruned_weekend = []
+
+    feature_names = core_names + tuple(included_opt)
     vals = np.column_stack([core_map[name] for name in feature_names])
     mask_bool = np.isfinite(vals)
     features = np.where(mask_bool, vals, 0.0).astype(np.float32)
@@ -1706,7 +1740,13 @@ def compute_crypto_context_v2(
 
     meta = {
         "market": panel.market,
-        "n_core_channels": len(CORE_CRYPTO_V2_FEATURE_NAMES),
+        "n_core_channels": len(core_names),
+        "pruned_weekend_gap_channels": pruned_weekend,
+        "asinh_compressed_channels": [
+            "spot_cs_tail_crash_frac_1d",
+            "mkt_funding_median_24h",
+            "mkt_funding_extreme_pos_frac",
+        ],
         "optional_derivs_included": included_opt,
         "optional_derivs_omitted": omitted_opt,
         "n_total_channels": len(feature_names),

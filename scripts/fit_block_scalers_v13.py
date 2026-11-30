@@ -44,13 +44,18 @@ def first_validation_day(data_root: Path, market: str) -> int:
 
 
 def robust_center_scale(values: np.ndarray) -> tuple[float, float, str]:
-    """Median and a positive robust scale of a 1-D sample (MAD, then IQR, then std, then 1)."""
+    """Median and a positive robust scale of a 1-D sample (MAD, then IQR, then std, then 1).
+
+    When a channel has a large point mass at its median (e.g. a mechanical floor or zero-inflated
+    fraction), MAD can collapse near zero while IQR captures the true interquartile spread;
+    whenever ``iqr > 4.0 * mad`` we promote the scale to ``iqr`` to prevent >15% clipping.
+    """
     med = float(np.median(values))
     mad = float(np.median(np.abs(values - med))) * MAD_TO_SIGMA
-    if mad > 1e-12:
-        return med, mad, "mad"
     q25, q75 = np.quantile(values, [0.25, 0.75])
     iqr = float(q75 - q25) / 1.349
+    if mad > 1e-12 and (iqr <= 1e-12 or iqr <= 4.0 * mad):
+        return med, mad, "mad"
     if iqr > 1e-12:
         return med, iqr, "iqr"
     sd = float(np.std(values))
@@ -119,7 +124,7 @@ def fit_block_scaler(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fit train-only scalers of v13 feature blocks")
-    ap.add_argument("--market", required=True, choices=("US", "CN"))
+    ap.add_argument("--market", required=True, choices=("US", "CN", "CRYPTO"))
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--blocks", default="all")
     ap.add_argument("--max-sessions", type=int, default=600)

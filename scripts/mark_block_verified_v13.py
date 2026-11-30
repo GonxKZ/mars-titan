@@ -32,7 +32,7 @@ from mars_titan.data.dataset_v13 import (  # noqa: E402
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Mark a v13 block as verified")
-    ap.add_argument("--market", required=True, choices=("US", "CN"))
+    ap.add_argument("--market", required=True, choices=("US", "CN", "CRYPTO"))
     ap.add_argument("--block", required=True)
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--screen-json", action="append", default=[], help="validate_features output")
@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         grid_epochs=epochs,
         n_assets=len(tickers),
         grid_tickers_sha=grid_tickers_sha256(root, ns.market),
+        grid_tickers=tickers,
     )
     n_files = blk.verify_files()
     blk.load_scaler()

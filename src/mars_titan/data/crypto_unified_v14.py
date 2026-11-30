@@ -110,6 +110,11 @@ __all__ = [
     "CRYPTO_ASSET_DERIVS_FEATURE_NAMES",
     "CRYPTO_ASSET_DERIVS_NUM_FEATURES",
     "CRYPTO_EXPECTED_BARS_PER_TF",
+    "CRYPTO_INTRADAY_6TF_FLAT_NAMES",
+    "CRYPTO_LIVE_TF_INDICES_6",
+    "CRYPTO_LIVE_TIMEFRAMES_6",
+    "CRYPTO_QUANT34_EQUITY_ONLY_COLS",
+    "CRYPTO_TA_STAT_EQUITY_ONLY_COLS",
     "CRYPTO_TRAJ_SLICES_BY_MARKET",
     "LEVERAGED_TOKEN_SUFFIXES",
     "PRE_2024_EPOCH_DAY",
@@ -132,6 +137,36 @@ __all__ = [
     "summarize_three_way_slices",
     "write_crypto_asset_derivs_csr",
 ]
+
+# Standalone CRYPTO/modern (24/7) structural schema subsets: drop strictly unobserved
+# sub-1h timeframes & equity-GAAP/equity-macro channels on standalone CRYPTO ONLY
+# (unified US/CN panels keep full schemas so equity & crypto rows share one tensor layout!).
+CRYPTO_LIVE_TIMEFRAMES_6: tuple[str, ...] = ("1h", "4h", "1d", "1w", "1mo", "1y")
+CRYPTO_LIVE_TF_INDICES_6: tuple[int, ...] = tuple(
+    TIMEFRAMES_10.index(tf) for tf in CRYPTO_LIVE_TIMEFRAMES_6
+)
+assert CRYPTO_LIVE_TF_INDICES_6 == (4, 5, 6, 7, 8, 9)
+CRYPTO_INTRADAY_6TF_FLAT_NAMES: tuple[str, ...] = tuple(
+    INTRADAY_10TF_V2_FLAT_NAMES[tf_i * 16 + ch_i]
+    for tf_i in CRYPTO_LIVE_TF_INDICES_6
+    for ch_i in range(16)
+)
+assert len(CRYPTO_INTRADAY_6TF_FLAT_NAMES) == 96
+CRYPTO_QUANT34_EQUITY_ONLY_COLS: tuple[str, ...] = (
+    "macro_yield_credit_regime",
+    "macro_m2_liquidity_vix_regime",
+)
+assert all(c in QUANT34_FEATURE_NAMES for c in CRYPTO_QUANT34_EQUITY_ONLY_COLS)
+CRYPTO_TA_STAT_EQUITY_ONLY_COLS: tuple[str, ...] = (
+    "fac_div_yield_12m",
+    "fac_shareholder_yield_12m",
+    "fac_earnings_yield_ep",
+    "fac_book_to_market_bp",
+    "fac_sales_to_price_sp",
+    "fac_cashflow_yield_cfp",
+    "fac_q_investment_pit",
+)
+assert all(c in TA_STAT_FACTOR_NAMES for c in CRYPTO_TA_STAT_EQUITY_ONLY_COLS)
 
 # 10 pure USD-pegged stablecoins (std ~0.0007..0.0047, pegged to $1.00).
 # Explicitly KEEPS USTUSDT & USTCUSDT so historical depeg crashes remain survivorship-free!
@@ -1480,10 +1515,12 @@ def compute_crypto_causal_targets(
       (true 24/7 PnL across overnights & weekends).
     * Quarantines every ``v11 -> binance_1h`` clock-stitch transition (``source[t] == 0`` &
       ``source[t + 1] != 0``) and extreme corrupt prints (``|r_cc| > max_raw_abs_ret``).
-    * Residualizes non-BTC coins against ``f_crypto = 0.5 * r_BTC + 0.5 * r_EW_crypto``
-      (``r_BTC`` fallback when ``< 5`` coins active), and residualizes ``BTCUSDT`` itself against
-      leave-one-out ``r_EW_ex_BTC`` when ``>= 5`` coins are active (no self-regression;
-      trailing-mean demeaned return when ``< 5`` coins active).
+    * Residualizes non-BTC coins via strictly tradable ``r_cc[t + 1] - beta_t * f_crypto[t + 1]``
+      against ``f_crypto = 0.5 * r_BTC + 0.5 * r_EW_crypto`` (``r_BTC`` fallback when ``< 5``
+      coins active; no ``-alpha_t`` intercept subtraction), and residualizes ``BTCUSDT`` itself
+      against leave-one-out ``r_EW_ex_BTC`` when ``>= 5`` coins are active (no self-regression;
+      unmodified tradable ``r_cc[t + 1]`` when ``< 5`` coins active so zero phantom ``-mu_b``
+      alpha is ever injected).
     """
     c = np.asarray(panel.close_p, dtype=np.float64)
     src = np.asarray(panel.source_code, dtype=np.int8)
@@ -1525,7 +1562,7 @@ def compute_crypto_causal_targets(
         f_non_btc = ew_all
         ew_ex_btc = ew_all
 
-    # Vectorized causal OLS for all coins against f_non_btc (open_adj=c_prev -> r_oc == r_cc!)
+    # Vectorized causal OLS for all coins against f_non_btc (pass crypto max_raw_abs_ret=3.0!)
     res_all = compute_causal_residual_targets_v14(
         c_prev,
         c,
@@ -1533,10 +1570,11 @@ def compute_crypto_causal_targets(
         history=history,
         minimum=minimum,
         quarantine_mask=quarantine,
+        max_raw_abs_ret=max_raw_abs_ret,
     )
     target_y = res_all["target_y"].copy()
 
-    # Override BTCUSDT with leave-one-out EW residual (or causal demeaned return when <5 coins)
+    # Override BTCUSDT with leave-one-out EW residual (or raw tradable return when <5 coins)
     if btc_idx >= 0 and n_t > 1:
         res_btc_loo = compute_causal_residual_targets_v14(
             c_prev[:, btc_idx : btc_idx + 1],
@@ -1545,25 +1583,24 @@ def compute_crypto_causal_targets(
             history=history,
             minimum=minimum,
             quarantine_mask=quarantine[:, btc_idx : btc_idx + 1],
+            max_raw_abs_ret=max_raw_abs_ret,
         )["target_y"][:, 0]
-        # Causal trailing-mean fallback strictly for early pre-Binance <5 coin days (2014-2017)
+        # Strictly tradable pre-Binance <5-coin fallback (2014-2017): NO trailing-mean (-mu_b)
+        # subtraction, which would inject phantom alpha into future returns!
         r_b = r_cc[:, btc_idx]
         b_fin = np.isfinite(r_b)
-        cs_v = np.cumsum(np.where(b_fin, r_b, 0.0))
         cs_c = np.cumsum(b_fin.astype(np.float64))
-        w_v, w_c = cs_v.copy(), cs_c.copy()
+        w_c = cs_c.copy()
         if n_t > history:
-            w_v[history:] -= cs_v[:-history]
             w_c[history:] -= cs_c[:-history]
-        mu_b = np.where(w_c >= float(minimum), w_v / np.maximum(w_c, 1.0), np.nan)
         btc_early = np.full(n_t, np.nan, dtype=np.float32)
         ok_early = (
             (cnt[:-1] < 5)
-            & np.isfinite(mu_b[:-1])
+            & (w_c[:-1] >= float(minimum))
             & np.isfinite(r_b[1:])
             & (~quarantine[:-1, btc_idx])
         )
-        btc_early[:-1] = np.where(ok_early, r_b[1:] - mu_b[:-1], np.nan).astype(np.float32)
+        btc_early[:-1] = np.where(ok_early, r_b[1:], np.nan).astype(np.float32)
         target_y[:, btc_idx] = np.where(np.isfinite(res_btc_loo), res_btc_loo, btc_early)
 
     target_valid_mask = traded & np.isfinite(target_y) & (~quarantine)
@@ -2314,6 +2351,10 @@ def compute_crypto_intraday_10tf_v2(
     comp_1d = compute_causal_session_completeness(valid_d, window=21)
     comp_ent_1d = np.clip(0.5 * comp_1d + 0.5 * ent_1d, 0.0, 1.0)
 
+    r5d_ref = np.zeros((n_t, n_c), dtype=np.float64)
+    v5d_ref = np.zeros((n_t, n_c), dtype=np.float64)
+    obs_5d = np.zeros((n_t, n_c), dtype=bool)
+
     si_d, ti_d = np.nonzero(valid_d)
     if si_d.size:
         vw_d = np.where(
@@ -2346,13 +2387,11 @@ def compute_crypto_intraday_10tf_v2(
         feats[si_d, ti_d, IDX_1D, :] = f1d
         mask[si_d, ti_d, IDX_1D] = 1
 
-        # Causal 5-session coherence on 1d
+        # Causal 5-session coherence reference (reused by 1d, 1h & 4h so 1h/4h never compare
+        # against the identical 24h bar open-to-close return & rv_1h -> eliminates 99.2% == 1.0!)
         r1d_mat = feats[:, :, IDX_1D, 0].astype(np.float64)
         v1d_mat = feats[:, :, IDX_1D, 1].astype(np.float64)
         m1d_mat = mask[:, :, IDX_1D] > 0
-        r5d_ref = np.zeros((n_t, n_c), dtype=np.float64)
-        v5d_ref = np.zeros((n_t, n_c), dtype=np.float64)
-        obs_5d = np.zeros((n_t, n_c), dtype=bool)
         for t in range(1, n_t):
             lo_w = max(0, t - 5)
             cnt_v = m1d_mat[lo_w:t].sum(axis=0)
@@ -2484,9 +2523,9 @@ def compute_crypto_intraday_10tf_v2(
             apply_cross_scale(
                 tf,
                 f_tf,
-                r1d_grid[g_si, g_ti],
-                v1d_grid[g_si, g_ti],
-                obs1d_grid[g_si, g_ti],
+                r5d_ref[g_si, g_ti],
+                v5d_ref[g_si, g_ti],
+                obs_5d[g_si, g_ti],
             )
             feats[g_si, g_ti, tf_idx, :] = np.nan_to_num(f_tf, nan=0.0, posinf=0.0, neginf=0.0)
             mask[g_si, g_ti, tf_idx] = 1

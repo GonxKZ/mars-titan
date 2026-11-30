@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed end-to-end validator for Dataset V14 Complete (`dataset_v14_complete`).
 
-Verifies every V14 scientific & structural invariant for a market (`US` or `CN`):
+Verifies every V14 scientific & structural invariant for a market (`US`, `CN`, or `CRYPTO`):
   1. Strict `< 2024-01-01` (`day_int < 19723`) seal across grid, stores, and every block.
   2. SHA-256 integrity of every chunk file in `modern` (+ `century` if present) and every block.
   3. Causal mask contract: `target_valid_mask`, `horizon_mask[:, 0] == target_valid_mask.float()`,
@@ -80,6 +80,7 @@ def validate_store_v14(
     *,
     max_sessions_scan: int = 200,
     check_zero_dead_base: bool = True,
+    require_all_crypto: bool = False,
 ) -> dict[str, Any]:
     """Validate SHA-256 hashes, seal, causal masks, finiteness & zero dead cols of a V14 store."""
     st = SessionStore(refuse_sealed_path(store_dir))
@@ -100,6 +101,7 @@ def validate_store_v14(
     n_rows_scanned = 0
     n_tv_true = 0
     n_inv_true = 0
+    n_crypto_true = 0
 
     for idx in picks:
         sess = st.get(idx)
@@ -121,6 +123,15 @@ def validate_store_v14(
             raise ValueError(f"non-zero target_returns where target_valid_mask=False at {idx}")
         n_tv_true += int(tv.sum())
         n_inv_true += int(sess["is_investable_liq"].numpy().astype(bool).sum())
+        if "is_crypto" in sess:
+            ic_arr = sess["is_crypto"].numpy().astype(bool)
+            if require_all_crypto and not bool(ic_arr.all()):
+                raise ValueError(
+                    f"store {store_dir} session {idx} has non-crypto rows under CRYPTO validation"
+                )
+            n_crypto_true += int(ic_arr.sum())
+        elif require_all_crypto:
+            raise ValueError(f"store {store_dir} session {idx} missing required 'is_crypto' tensor")
 
         fd = sess["fundamentals"].numpy().astype(np.float64)
         ph = sess["physics_v4"].numpy().astype(np.float64)
@@ -154,6 +165,7 @@ def validate_store_v14(
         "rows_scanned": n_rows_scanned,
         "target_valid_scanned": n_tv_true,
         "investable_scanned": n_inv_true,
+        "crypto_rows_scanned": n_crypto_true,
         "dead_fund_cols": dead_fund,
         "dead_phys_cols": dead_phys,
     }
@@ -316,10 +328,14 @@ def validate_dataset_v14(
     tk_sha = grid_tickers_sha256(root, mkt)
 
     modern_dir = root / "store" / mkt / "modern"
+    # Standalone CRYPTO skips equity-only base fundamentals/equity-macro slots while enforcing
+    # full SHA-256, <2024 seal, finiteness, target_valid_mask, is_crypto.all() & 0-dead blocks!
+    is_standalone_crypto = mkt == "CRYPTO"
     modern_rep = validate_store_v14(
         modern_dir,
         max_sessions_scan=max_sessions_scan,
-        check_zero_dead_base=check_zero_dead_base,
+        check_zero_dead_base=check_zero_dead_base and not is_standalone_crypto,
+        require_all_crypto=is_standalone_crypto,
     )
     modern_store = SessionStore(modern_dir)
     if fit_before_day is not None:
@@ -392,7 +408,7 @@ def validate_dataset_v14(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Validate Dataset V14 Complete (fail-closed)")
     ap.add_argument("--data-root", required=True)
-    ap.add_argument("--market", required=True, choices=("US", "CN"))
+    ap.add_argument("--market", required=True, choices=("US", "CN", "CRYPTO"))
     ap.add_argument("--blocks", default="")
     ap.add_argument("--max-abs-corr", type=float, default=0.10)
     ap.add_argument("--max-sessions-scan", type=int, default=200)
