@@ -289,18 +289,65 @@ def adjust_dolt_ohlcv_causal(
     cum_split = np.ones(t_len, dtype=np.float64)
     cum_div = np.ones(t_len, dtype=np.float64)
     quarantine_prev = np.zeros(t_len, dtype=bool)
+    bad_tick_mask = np.zeros(t_len, dtype=bool)
     snapped_count = 0
+    ping_pong_count = 0
 
+    clean_split_log_ratios = tuple(
+        math.log(r) for r in (2.0, 3.0, 4.0, 5.0, 10.0, 0.5, 1.0 / 3.0, 0.25, 0.2, 0.1)
+    )
     log_jump_lim = math.log(max(1.5, float(unrecorded_jump_ratio)))
+    log_bad_tick_lim = math.log(1.40)
+    log_micro_vol_lim = 0.12
+    log_unrec_split_lim = math.log(1.75)
     f_sp = 1.0
     f_dv = 1.0
     last_valid_c = math.nan
+    last_o = math.nan
+    last_h = math.nan
+    last_lo = math.nan
+    last_v = math.nan
     last_valid_idx = -1
+    prev_raw_lr = 0.0
+    vol_win: list[float] = []
 
     for t in range(t_len):
         c_t = c[t]
         valid_t = math.isfinite(c_t) and c_t > 0.0
         step_ratio = 1.0
+
+        # Guard D & E (causal): reject impossible OHLC rows (verbatim stale duplicate bars like
+        # AGQ 2011-05-05 / AEHR 2014-10-24, or stale close outside [low, high] like 2018-11-01!).
+        if valid_t:
+            o_t, h_t, lo_t = o[t], h[t], lo[t]
+            is_ohlc_broken = (
+                math.isfinite(h_t)
+                and math.isfinite(lo_t)
+                and h_t >= lo_t > 0.0
+                and (c_t < lo_t * 0.995 or c_t > h_t * 1.005)
+            )
+            is_verbatim_dup = (
+                math.isfinite(last_valid_c)
+                and math.isfinite(o_t)
+                and math.isfinite(h_t)
+                and math.isfinite(lo_t)
+                and math.isfinite(v[t])
+                and v[t] > 0.0
+                and h_t > lo_t
+                and o_t == last_o
+                and h_t == last_h
+                and lo_t == last_lo
+                and c_t == last_valid_c
+                and v[t] == last_v
+            )
+            if is_ohlc_broken or is_verbatim_dup:
+                bad_tick_mask[t] = True
+                if last_valid_idx >= 0:
+                    quarantine_prev[last_valid_idx] = True
+                quarantine_prev[t] = True
+                cum_split[t] = f_sp
+                cum_div[t] = f_dv
+                continue
 
         # P0-5: strictly causal split evaluation at day t — NEVER peek at splits with s_idx > t!
         # Checks unconsumed splits whose recorded index lies in [t - snap_trading_days .. t],
@@ -334,6 +381,22 @@ def adjust_dolt_ohlcv_causal(
                         consumed[si] = True
                         raw_lr = adj_lr
 
+            # Guard A (causal): drop single-day low-vol bad ticks (e.g. AAP vol=280..327 vs 625k)
+            if step_ratio == 1.0 and abs(raw_lr) > log_micro_vol_lim and len(vol_win) >= 5:
+                med_v = sorted(vol_win)[len(vol_win) // 2]
+                v_t = v[t]
+                bad_micro = (abs(raw_lr) > log_bad_tick_lim and v_t < 0.05 * med_v) or (
+                    v_t < 0.01 * med_v
+                )
+                if med_v > 0.0 and ((not math.isfinite(v_t)) or bad_micro):
+                    bad_tick_mask[t] = True
+                    if last_valid_idx >= 0:
+                        quarantine_prev[last_valid_idx] = True
+                    quarantine_prev[t] = True
+                    cum_split[t] = f_sp
+                    cum_div[t] = f_dv
+                    continue
+
             f_sp *= step_ratio
 
             # Causal dividend reinvestment factor (uses only close_raw[t-1] and div[t]!)
@@ -344,6 +407,38 @@ def adjust_dolt_ohlcv_causal(
                 if eff_prev > 0.0 and div_amt < 0.50 * eff_prev:
                     f_dv *= 1.0 + (div_amt / eff_prev)
 
+            # Guard B (causal): quarantine ping-pong >40% opposite-sign reversals (dual-venue)
+            if (
+                step_ratio == 1.0
+                and abs(raw_lr) > log_bad_tick_lim
+                and abs(prev_raw_lr) > log_bad_tick_lim
+                and raw_lr * prev_raw_lr < 0.0
+            ):
+                if last_valid_idx >= 0:
+                    quarantine_prev[last_valid_idx] = True
+                quarantine_prev[t] = True
+                ping_pong_count += 1
+
+            # Guard C (causal): quarantine unrecorded clean overnight split (2:1, 3:1, 1:2...)
+            if (
+                step_ratio == 1.0
+                and abs(raw_lr) > log_unrec_split_lim
+                and math.isfinite(o[t])
+                and o[t] > 0.0
+            ):
+                gap_lr = math.log(o[t] / last_valid_c)
+                intr_lr = abs(math.log(c_t / o[t]))
+                hl_r = (
+                    (h[t] - lo[t]) / max(o[t], 1e-6)
+                    if (math.isfinite(h[t]) and math.isfinite(lo[t]))
+                    else 0.0
+                )
+                min_sp_err = min(abs(gap_lr - tr) for tr in clean_split_log_ratios)
+                if min_sp_err < 0.07 and intr_lr < 0.08 and hl_r < 0.12:
+                    if last_valid_idx >= 0:
+                        quarantine_prev[last_valid_idx] = True
+                    quarantine_prev[t] = True
+
             # TRAP #3 Guard 3: quarantine unrecorded corporate-action/reverse-split jump
             if abs(raw_lr) > log_jump_lim and last_valid_idx >= 0:
                 quarantine_prev[last_valid_idx] = True
@@ -351,20 +446,33 @@ def adjust_dolt_ohlcv_causal(
                 if abs(raw_lr) > math.log(5.0):
                     quarantine_prev[t] = True
 
+            prev_raw_lr = raw_lr
+        elif valid_t:
+            prev_raw_lr = 0.0
+
         cum_split[t] = f_sp
         cum_div[t] = f_dv
         if valid_t:
             last_valid_c = c_t
+            last_o = o[t]
+            last_h = h[t]
+            last_lo = lo[t]
+            last_v = v[t]
             last_valid_idx = t
+            if math.isfinite(v[t]) and v[t] > 0.0:
+                vol_win.append(float(v[t]))
+                if len(vol_win) > 20:
+                    vol_win.pop(0)
 
     total_fac = cum_split * cum_div
-    o_adj = np.where(np.isfinite(o) & (o > 0.0), o * total_fac, np.nan).astype(np.float32)
-    h_adj = np.where(np.isfinite(h) & (h > 0.0), h * total_fac, np.nan).astype(np.float32)
-    l_adj = np.where(np.isfinite(lo) & (lo > 0.0), lo * total_fac, np.nan).astype(np.float32)
-    c_adj = np.where(np.isfinite(c) & (c > 0.0), c * total_fac, np.nan).astype(np.float32)
-    v_adj = np.where(np.isfinite(v) & (v > 0.0), v / np.maximum(cum_split, 1e-12), 0.0).astype(
-        np.float32
-    )
+    keep = ~bad_tick_mask
+    o_adj = np.where(keep & np.isfinite(o) & (o > 0.0), o * total_fac, np.nan).astype(np.float32)
+    h_adj = np.where(keep & np.isfinite(h) & (h > 0.0), h * total_fac, np.nan).astype(np.float32)
+    l_adj = np.where(keep & np.isfinite(lo) & (lo > 0.0), lo * total_fac, np.nan).astype(np.float32)
+    c_adj = np.where(keep & np.isfinite(c) & (c > 0.0), c * total_fac, np.nan).astype(np.float32)
+    v_adj = np.where(
+        keep & np.isfinite(v) & (v > 0.0), v / np.maximum(cum_split, 1e-12), 0.0
+    ).astype(np.float32)
 
     return {
         "open_adj": o_adj,
@@ -375,7 +483,9 @@ def adjust_dolt_ohlcv_causal(
         "cum_split_factor": cum_split.astype(np.float32),
         "cum_div_factor": cum_div.astype(np.float32),
         "quarantine_mask": quarantine_prev,
+        "bad_tick_mask": bad_tick_mask,
         "snapped_splits": np.asarray(snapped_count, dtype=np.int64),
+        "ping_pong_count": np.asarray(ping_pong_count, dtype=np.int64),
     }
 
 
@@ -907,14 +1017,17 @@ def stitch_us_delisted_panel(
         existing_map = {str(t).strip().upper(): j for j, t in enumerate(existing_tickers)}
         ov_src: list[np.ndarray] = []
         ov_ref: list[np.ndarray] = []
+        ov_ticker_corrs: list[float] = []
+        ov_recycled: list[str] = []
         ov_checked = 0
+        dolt_pingpong_rejected = 0
 
         for sym, grp in df_d.groupby("symbol", sort=False):
             if clean_dolt_syms is not None and sym not in clean_dolt_syms:
                 continue
             if not is_valid_us_common_symbol(sym):
                 continue
-            grp_s = grp.sort_values("date")
+            grp_s = grp.sort_values("date").drop_duplicates("date")
             ti = np.asarray([d2t[d] for d in grp_s["date"].tolist()], dtype=np.int64)
             if ti.size < int(min_obs_days):
                 continue
@@ -928,25 +1041,40 @@ def stitch_us_delisted_panel(
                 splits=all_splits.get(sym, ()),
                 dividends=dolt_divs.get(sym, ()),
             )
+            # Reject dual-venue oscillating corrupt symbols (e.g. AMPY >=4 ping-pong reversals!)
+            if int(adj["ping_pong_count"]) >= 4:
+                dolt_pingpong_rejected += 1
+                continue
             if sym in existing_set:
-                # Sample up to 64 overlapping tickers to enforce the fail-closed parity gate!
-                if existing_close_adj is not None and ov_checked < 64 and ti.size >= 100:
+                # Sample up to 128 overlapping tickers to enforce the fail-closed parity gate!
+                if existing_close_adj is not None and ov_checked < 128 and ti.size >= 100:
                     j_ref = existing_map[sym]
-                    c_src = adj["close_adj"]
+                    c_src = adj["close_adj"].astype(np.float64)
                     c_ref = np.asarray(existing_close_adj[ti, j_ref], dtype=np.float64)
+                    qm = adj["quarantine_mask"]
                     ok = (
-                        np.isfinite(c_src[1:])
+                        ((ti[1:] - ti[:-1]) <= 5)
+                        & np.isfinite(c_src[1:])
                         & np.isfinite(c_src[:-1])
-                        & (c_src[:-1] > 0)
+                        & (c_src[:-1] >= 1.0)
                         & np.isfinite(c_ref[1:])
                         & np.isfinite(c_ref[:-1])
-                        & (c_ref[:-1] > 0)
-                        & (~adj["quarantine_mask"][:-1])
+                        & (c_ref[:-1] >= 1.0)
+                        & (~qm[:-1])
+                        & (~qm[1:])
                     )
                     if int(ok.sum()) >= 50:
-                        ov_src.append(c_src[1:][ok] / c_src[:-1][ok] - 1.0)
-                        ov_ref.append(c_ref[1:][ok] / c_ref[:-1][ok] - 1.0)
-                        ov_checked += 1
+                        sr_tk = c_src[1:][ok] / c_src[:-1][ok] - 1.0
+                        rr_tk = c_ref[1:][ok] / c_ref[:-1][ok] - 1.0
+                        if float(np.std(sr_tk)) > 1e-12 and float(np.std(rr_tk)) > 1e-12:
+                            c_tk = float(np.corrcoef(sr_tk, rr_tk)[0, 1])
+                            ov_ticker_corrs.append(c_tk)
+                            ov_checked += 1
+                            if c_tk >= 0.90:
+                                ov_src.append(sr_tk)
+                                ov_ref.append(rr_tk)
+                            else:
+                                ov_recycled.append(sym)
                 continue
 
             slot = _ensure(sym)
@@ -977,13 +1105,26 @@ def stitch_us_delisted_panel(
                 if 0 <= pos < t_len and int(epochs[pos]) == int(ex_d):
                     slot["div_cash"][pos] = float(amt)
 
+        parity_stats["dolt_pingpong_rejected"] = dolt_pingpong_rejected
         if existing_close_adj is not None and ov_src:
-            parity_stats["dolt_vs_baseline"] = verify_return_parity_gate(
+            med_tk_corr = float(np.median(ov_ticker_corrs))
+            recycled_frac = float(len(ov_recycled)) / float(max(len(ov_ticker_corrs), 1))
+            if recycled_frac > 0.10 or med_tk_corr < float(min_parity_corr):
+                raise ValueError(
+                    f"dolt_vs_baseline: per-ticker parity gate FAILED "
+                    f"(median_corr={med_tk_corr:.6f}, "
+                    f"recycled={len(ov_recycled)}/{len(ov_ticker_corrs)})"
+                )
+            gate = verify_return_parity_gate(
                 np.concatenate(ov_src),
                 np.concatenate(ov_ref),
                 min_corr=min_parity_corr,
                 label="dolt_vs_baseline",
             )
+            gate["median_ticker_corr"] = med_tk_corr
+            gate["n_tickers_checked"] = len(ov_ticker_corrs)
+            gate["recycled_excluded"] = ov_recycled
+            parity_stats["dolt_vs_baseline"] = gate
 
     # 3. Boris/Stooq 2017 fallback (fills pre-2018 delisted tickers absent from baseline/WIKI/Dolt)
     boris_pq = derived / "boris_stooq_2017.parquet"

@@ -1091,3 +1091,63 @@ def test_p0_4_baostock_causal_gap_splice_no_6x_jump() -> None:
     )
     assert np.array_equal(c_s[3:13], c_s_m[3:13])
     assert np.array_equal(v_s[3:13], v_s_m[3:13])
+
+
+def test_dolt_causal_bad_tick_pingpong_and_unrecorded_split_guards() -> None:
+    """Causal DoltHub hygiene: low-vol bad tick, ping-pong, unrec split, dup bar & OHLC bounds."""
+    from mars_titan.data.us_delisted_parity_v14 import adjust_dolt_ohlcv_causal
+
+    t_len = 50
+    ep = np.arange(18_500, 18_500 + t_len, dtype=np.int64)
+    c = 100.0 + 0.05 * np.arange(t_len, dtype=np.float64)
+    o = c - 0.1
+    h = c + 1.0
+    lo = c - 1.0
+    v = 500_000.0 + 1000.0 * np.arange(t_len, dtype=np.float64)
+
+    # Guard A: single-day low-volume bad tick at t=15 (like AAP 2016-02-25: vol=300 vs 500k)
+    o[15] = h[15] = lo[15] = c[15] = 56.0
+    v[15] = 300.0
+
+    # Guard D: verbatim stale-duplicate OHLCV row at t=18 (like AGQ 2011-05-05 / AEHR 2014-10-24)
+    o[18], h[18], lo[18], c[18], v[18] = o[17], h[17], lo[17], c[17], v[17]
+
+    # Guard E: broken OHLC close < low at t=22 (like DoltHub 2018-11-01 AFMD/ACAD stale close!)
+    o[22], h[22], lo[22], c[22] = 105.0, 108.0, 104.0, 101.0
+
+    # Guard B: dual-venue ping-pong oscillation at t=25..26 (full volume, +70% then -41%)
+    o[25] = h[25] = lo[25] = c[25] = 170.0
+    o[26] = h[26] = lo[26] = c[26] = 100.0
+
+    # Guard C: unrecorded clean overnight 2:1 split at t=35 (open/prev_close = 0.50, quiet day)
+    c_prev34 = c[34]
+    o[35:] = 0.5 * c_prev34
+    h[35:] = 0.5 * c_prev34 + 0.5
+    lo[35:] = 0.5 * c_prev34 - 0.5
+    c[35:] = 0.5 * c_prev34 + 0.2
+
+    res = adjust_dolt_ohlcv_causal(ep, o, h, lo, c, v, splits=[], dividends=[])
+    assert bool(res["bad_tick_mask"][15]) and np.isnan(res["close_adj"][15])
+    assert bool(res["bad_tick_mask"][18]) and np.isnan(res["close_adj"][18])
+    assert bool(res["bad_tick_mask"][22]) and np.isnan(res["close_adj"][22])
+    assert bool(res["quarantine_mask"][14]) and bool(res["quarantine_mask"][15])
+    assert abs(float(res["close_adj"][16]) - c[16]) < 1e-4  # smoothly bridges t=14 -> t=16!
+    assert int(res["ping_pong_count"]) >= 1
+    assert bool(res["quarantine_mask"][25]) and bool(res["quarantine_mask"][26])
+    assert bool(res["quarantine_mask"][34]) and bool(res["quarantine_mask"][35])
+
+    # Strict causality: mutating > t_cut=20 produces EXACT 0.0 diff on [:21]
+    c_m, o_m, h_m, lo_m, v_m = (x.copy() for x in (c, o, h, lo, v))
+    c_m[21:] *= 4.0
+    o_m[21:] *= 4.0
+    h_m[21:] *= 4.0
+    lo_m[21:] *= 4.0
+    v_m[21:] *= 0.01
+    res_m = adjust_dolt_ohlcv_causal(ep, o_m, h_m, lo_m, c_m, v_m, splits=[], dividends=[])
+    ok = np.isfinite(res["close_adj"][:21])
+    assert np.array_equal(ok, np.isfinite(res_m["close_adj"][:21]))
+    assert float(np.max(np.abs(res["close_adj"][:21][ok] - res_m["close_adj"][:21][ok]))) == 0.0
+    assert np.array_equal(res["bad_tick_mask"][:21], res_m["bad_tick_mask"][:21])
+    # quarantine_mask[t] masks target r_{t -> t+1}, so [:20] is identical and [20] flips True
+    assert np.array_equal(res["quarantine_mask"][:20], res_m["quarantine_mask"][:20])
+    assert bool(res_m["quarantine_mask"][20])
