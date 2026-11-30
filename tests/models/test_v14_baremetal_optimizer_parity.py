@@ -459,3 +459,398 @@ def test_factored_cautious_adamw_multigroup_parity_zero_sync_and_found_inf(
 
     for pf, pr in zip(ps_fast, ps_ref, strict=True):
         torch.testing.assert_close(pf.detach(), pr.detach(), atol=1e-6, rtol=1e-6)
+
+
+def test_fused_opt_triton_static_zero_host_syncs_and_zero_torch_tensor() -> None:
+    """`fused_opt_triton_fp32.py` must have 0 static host syncs and 0 `torch.tensor(...)` calls."""
+    import ast
+    from pathlib import Path
+
+    from mars_titan.models.mmarrs.blackwell_kernels import audit_zero_host_syncs
+
+    src_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "mars_titan"
+        / "models"
+        / "mmarrs"
+        / "fused_opt_triton_fp32.py"
+    )
+    rep = audit_zero_host_syncs(src_path)
+    assert rep["clean"] is True and rep["total_findings"] == 0, f"Host sync hits: {rep}"
+
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+    bad_calls = [
+        int(node.lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "torch"
+        and node.func.attr == "tensor"
+    ]
+    assert bad_calls == [], f"Forbidden torch.tensor() lines: {bad_calls}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton opt parity")
+@pytest.mark.parametrize(
+    ("use_ortho", "use_caut", "caut_wd"),
+    [(True, True, True), (True, True, False), (False, True, True), (True, False, True)],
+)
+def test_cuda_triton_cog_multigroup_parity_dynamic_grads_and_overflow_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    use_ortho: bool,
+    use_caut: bool,
+    caut_wd: bool,
+) -> None:
+    """Fused multi-tensor Triton CautiousOrthoGrad: `< 1e-6` parity, dynamic ptr/LR, overflow."""
+    import mars_titan.models.mmarrs.fused_opt_triton_fp32 as fot
+
+    assert fot.HAS_FUSED_OPT_TRITON
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(701)
+
+    shapes = [(64, 128), (128, 64), (64, 64), (32, 48), (64,), (32,)]
+    ps_ref = [nn.Parameter(torch.randn(s, device="cuda", dtype=torch.float32)) for s in shapes]
+    ps_tri = [nn.Parameter(p.detach().clone()) for p in ps_ref]
+
+    def _mk_groups(ps: list[nn.Parameter]) -> list[dict[str, Any]]:
+        return [
+            dict(params=[ps[0], ps[1]], lr=1e-3, weight_decay=1e-2, use_orthograd=use_ortho),
+            dict(params=[ps[2], ps[3]], lr=5e-4, weight_decay=0.0, use_orthograd=use_ortho),
+            dict(params=[ps[4], ps[5]], lr=1e-3, weight_decay=0.0, use_orthograd=False),
+        ]
+
+    opt_ref = CautiousOrthoGradOptimizerWrapper(
+        _mk_groups(ps_ref),
+        use_orthograd=use_ortho,
+        use_cautious=use_caut,
+        cautious_wd=caut_wd,
+        warmup_steps=4,
+    )
+    opt_tri = CautiousOrthoGradOptimizerWrapper(
+        _mk_groups(ps_tri),
+        use_orthograd=use_ortho,
+        use_cautious=use_caut,
+        cautious_wd=caut_wd,
+        warmup_steps=4,
+    )
+
+    # 3 clean steps with fresh grad allocations (zero_grad(set_to_none=True)) + changing LR
+    for step_i in range(3):
+        for g_r, g_t in zip(opt_ref.param_groups, opt_tri.param_groups, strict=True):
+            new_lr = float(g_r["lr"]) * (1.0 + 0.05 * step_i)
+            g_r["lr"] = new_lr
+            g_t["lr"] = new_lr
+        for pr, pt in zip(ps_ref, ps_tri, strict=True):
+            gr = torch.randn_like(pr) * 0.1
+            pr.grad = gr.clone()
+            pt.grad = gr.clone()  # distinct data_ptr every step!
+        with monkeypatch.context() as mp:
+            mp.setattr(fot, "HAS_FUSED_OPT_TRITON", False)
+            opt_ref.step()
+        opt_tri.step()
+
+    torch.cuda.synchronize()
+    for pr, pt in zip(ps_ref, ps_tri, strict=True):
+        torch.testing.assert_close(pt.detach(), pr.detach(), atol=1e-6, rtol=1e-6)
+        for k in ("exp_avg", "exp_avg_sq", "z", "x", "step", "lr_sum"):
+            torch.testing.assert_close(
+                opt_tri.state[pt][k], opt_ref.state[pr][k], atol=1e-6, rtol=1e-6
+            )
+
+    # Adversarial rollback: (a) 3e18 * 8192 elems (norm^2 > FLT_MAX), (b) NaN, (c) found_inf
+    for mode in ("norm_overflow", "nan", "found_inf"):
+        snap_p = [p.detach().clone() for p in ps_tri]
+        snap_st = [{k: v.clone() for k, v in opt_tri.state[p].items()} for p in ps_tri]
+        for idx, pt in enumerate(ps_tri):
+            gr = torch.randn_like(pt) * 0.1
+            if mode == "norm_overflow" and idx == 0:
+                gr.fill_(3.0e18)  # each element^2=9e36 finite, sum=7.37e40 > FLT_MAX!
+            elif mode == "nan" and idx == 5:
+                gr[0] = float("nan")
+            pt.grad = gr
+        opt_tri.step(
+            found_inf=torch.ones((), device="cuda", dtype=torch.float32)
+            if mode == "found_inf"
+            else None
+        )
+        torch.cuda.synchronize()
+        for pt, p0, st0 in zip(ps_tri, snap_p, snap_st, strict=True):
+            assert torch.equal(pt.detach(), p0), f"COG Triton mutated weight on {mode}"
+            for k, v0 in st0.items():
+                assert torch.equal(opt_tri.state[pt][k], v0), f"COG Triton mutated {k} on {mode}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton opt parity")
+def test_cuda_triton_cog_multibucket_and_fcaw_large_factored_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-bucket `ext_global_ok` rollback in COG + >BLOCK_V (1536x1536) FCAW parity."""
+    import mars_titan.models.mmarrs.fused_opt_triton_fp32 as fot
+
+    assert fot.HAS_FUSED_OPT_TRITON
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(808)
+
+    # 1. Multi-bucket COG (g0 use_cautious=True, g1 use_cautious=False): NaN in g1 rolls back g0!
+    p0 = nn.Parameter(torch.randn(32, 32, device="cuda", dtype=torch.float32))
+    p1 = nn.Parameter(torch.randn(32, device="cuda", dtype=torch.float32))
+    opt_mb = CautiousOrthoGradOptimizerWrapper(
+        [
+            dict(params=[p0], lr=1e-3, weight_decay=1e-2, use_orthograd=True, use_cautious=True),
+            dict(params=[p1], lr=1e-3, weight_decay=0.0, use_orthograd=False, use_cautious=False),
+        ]
+    )
+    p0.grad = torch.randn_like(p0) * 0.05
+    p1.grad = torch.randn_like(p1) * 0.05
+    opt_mb.step()  # clean step
+    p0_snap = p0.detach().clone()
+    p1_snap = p1.detach().clone()
+    p0.grad = torch.randn_like(p0) * 0.05
+    p1.grad = torch.full_like(p1, float("nan"))
+    opt_mb.step()  # cross-bucket poison must roll back BOTH buckets bit-exact
+    torch.cuda.synchronize()
+    assert torch.equal(p0.detach(), p0_snap)
+    assert torch.equal(p1.detach(), p1_snap)
+
+    # 2. FCAW large factored 2D (1536x1536 > BLOCK_V) + dense + per-param NaN/overflow isolation
+    ps_ref = [
+        nn.Parameter(torch.randn(1536, 1536, device="cuda", dtype=torch.float32)),  # > BLOCK_V!
+        nn.Parameter(torch.randn(64, 48, device="cuda", dtype=torch.float32)),  # factored 2D
+        nn.Parameter(torch.randn(128, device="cuda", dtype=torch.float32)),  # dense 1D
+    ]
+    ps_tri = [nn.Parameter(p.detach().clone()) for p in ps_ref]
+    opt_ref = FactoredCautiousAdamWFP32(
+        [
+            {"params": ps_ref[:2], "lr": 1e-3, "weight_decay": 1e-2},
+            {"params": ps_ref[2:], "lr": 5e-4, "weight_decay": 0.0},
+        ]
+    )
+    opt_tri = FactoredCautiousAdamWFP32(
+        [
+            {"params": ps_tri[:2], "lr": 1e-3, "weight_decay": 1e-2},
+            {"params": ps_tri[2:], "lr": 5e-4, "weight_decay": 0.0},
+        ]
+    )
+    for step_i in range(3):
+        for idx, (pr, pt) in enumerate(zip(ps_ref, ps_tri, strict=True)):
+            gr = torch.randn_like(pr) * 0.05
+            if step_i == 1 and idx == 1:
+                gr.fill_(3.0e18)  # norm overflow only on param 1 -> params 0 & 2 MUST step!
+            if step_i == 2 and idx == 2:
+                gr[0] = float("nan")  # NaN only on param 2 -> params 0 & 1 MUST step!
+            pr.grad = gr.clone()
+            pt.grad = gr.clone()
+        with monkeypatch.context() as mp:
+            mp.setattr(fot, "HAS_FUSED_OPT_TRITON", False)
+            opt_ref.step()
+        opt_tri.step()
+
+    torch.cuda.synchronize()
+    for pr, pt in zip(ps_ref, ps_tri, strict=True):
+        torch.testing.assert_close(pt.detach(), pr.detach(), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(opt_tri.state[pt]["step"], opt_ref.state[pr]["step"])
+        torch.testing.assert_close(
+            opt_tri.state[pt]["exp_avg"], opt_ref.state[pr]["exp_avg"], atol=1e-6, rtol=1e-6
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton launch audit")
+def test_cuda_triton_optimizers_under_20_launches_and_zero_mallocs() -> None:
+    """Verify multi-tensor Triton path hits `< 20` CUDA launches and `0` `cudaMalloc` per step."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(909)
+
+    shapes = [(128, 128)] * 20 + [(128,)] * 20
+    for name, make_fn in [
+        (
+            "COG",
+            lambda ps: CautiousOrthoGradOptimizerWrapper(
+                [
+                    {"params": ps[:20], "lr": 5e-4, "weight_decay": 1e-2, "use_orthograd": True},
+                    {"params": ps[20:], "lr": 1e-3, "weight_decay": 0.0, "use_orthograd": False},
+                ],
+                use_orthograd=True,
+                use_cautious=True,
+                cautious_wd=True,
+            ),
+        ),
+        (
+            "FCAW",
+            lambda ps: FactoredCautiousAdamWFP32(
+                [
+                    {"params": ps[:20], "lr": 5e-4, "weight_decay": 1e-2},
+                    {"params": ps[20:], "lr": 1e-3, "weight_decay": 0.0},
+                ]
+            ),
+        ),
+    ]:
+        ps = [nn.Parameter(torch.randn(s, device="cuda", dtype=torch.float32)) for s in shapes]
+        opt = make_fn(ps)
+        for _ in range(3):
+            for p in ps:
+                p.grad = torch.randn_like(p) * 0.05
+            opt.step()
+        torch.cuda.synchronize()
+        for p in ps:
+            p.grad = torch.randn_like(p) * 0.05
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            opt.step()
+            torch.cuda.synchronize()
+        ka = prof.key_averages()
+        launches = sum(
+            e.count for e in ka if "cudaLaunchKernel" in e.key or "cuLaunchKernel" in e.key
+        )
+        mallocs = sum(e.count for e in ka if "cudaMalloc" in e.key)
+        assert launches <= 20, f"{name} exceeded 20 launches: {launches}"
+        assert mallocs == 0, f"{name} performed {mallocs} per-step cudaMallocs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for async DMA ring test")
+def test_cuda_triton_async_backlog_zero_sync_no_dma_ring_corruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """16 zero-sync steps behind GPU GEMMs with changing grad ptrs + lr/wd must match < 1e-6."""
+    import mars_titan.models.mmarrs.fused_opt_triton_fp32 as fot
+
+    assert fot.HAS_FUSED_OPT_TRITON
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(2026)
+
+    shapes = [(128, 128)] * 16 + [(64, 64)] * 8 + [(128,)] * 16
+    a_gemm = torch.randn(1024, 1024, device="cuda", dtype=torch.float32)
+    b_gemm = torch.randn(1024, 1024, device="cuda", dtype=torch.float32)
+
+    def _forbid_sync(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Forbidden host sync during async backlog optimizer steps!")
+
+    def _mk_opt(kind: str, ps: list[nn.Parameter]) -> Any:
+        if kind == "COG":
+            return CautiousOrthoGradOptimizerWrapper(
+                [
+                    {
+                        "params": ps[:16],
+                        "lr": 1e-3,
+                        "weight_decay": 1e-2,
+                        "use_orthograd": True,
+                    },
+                    {
+                        "params": ps[16:24],
+                        "lr": 5e-4,
+                        "weight_decay": 5e-3,
+                        "use_orthograd": True,
+                    },
+                    {
+                        "params": ps[24:],
+                        "lr": 2e-3,
+                        "weight_decay": 0.0,
+                        "use_orthograd": False,
+                    },
+                ],
+                use_orthograd=True,
+                use_cautious=True,
+                cautious_wd=True,
+                warmup_steps=4,
+            )
+        return FactoredCautiousAdamWFP32(
+            [
+                {"params": ps[:16], "lr": 1e-3, "weight_decay": 1e-2},
+                {"params": ps[16:24], "lr": 5e-4, "weight_decay": 5e-3},
+                {"params": ps[24:], "lr": 2e-3, "weight_decay": 0.0},
+            ]
+        )
+
+    for kind in ("COG", "FCAW"):
+        ps_sync = [nn.Parameter(torch.randn(s, device="cuda", dtype=torch.float32)) for s in shapes]
+        ps_async = [nn.Parameter(p.detach().clone()) for p in ps_sync]
+
+        opt_sync = _mk_opt(kind, ps_sync)
+        opt_async = _mk_opt(kind, ps_async)
+
+        # Pre-generate 16 distinct gradient sets (simulating zero_grad(set_to_none=True) ptr churn)
+        grad_steps = [[torch.randn_like(p) * 0.05 for p in ps_sync] for _ in range(16)]
+
+        # 1. Step-synced ground truth (with CUDA sync after every single step)
+        for k in range(16):
+            opt_sync.zero_grad(set_to_none=True)
+            for gi, grp in enumerate(opt_sync.param_groups):
+                grp["lr"] = 1e-3 * (1.0 + 0.15 * k + 0.05 * gi)
+                if gi < 2:
+                    grp["weight_decay"] = 1e-2 * (1.0 + 0.1 * k)
+            for p, g_t in zip(ps_sync, grad_steps[k], strict=True):
+                p.grad = g_t.clone()
+            opt_sync.step()
+            torch.cuda.synchronize()
+
+        # 2. Zero-sync async backlog: queue heavy GPU GEMMs before each of 16 steps without syncing!
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "item", _forbid_sync)
+            mp.setattr(torch.Tensor, "tolist", _forbid_sync)
+            mp.setattr(torch.cuda, "synchronize", _forbid_sync)
+            for k in range(16):
+                _ = torch.mm(a_gemm, b_gemm)
+                _ = torch.mm(a_gemm, b_gemm)
+                opt_async.zero_grad(set_to_none=True)
+                for gi, grp in enumerate(opt_async.param_groups):
+                    grp["lr"] = 1e-3 * (1.0 + 0.15 * k + 0.05 * gi)
+                    if gi < 2:
+                        grp["weight_decay"] = 1e-2 * (1.0 + 0.1 * k)
+                for p, g_t in zip(ps_async, grad_steps[k], strict=True):
+                    p.grad = g_t.clone()
+                opt_async.step()
+        torch.cuda.synchronize()
+
+        max_diff = max(
+            (pa - ps).abs().max().item() for pa, ps in zip(ps_async, ps_sync, strict=True)
+        )
+        assert max_diff < 1e-6, f"{kind} async backlog DMA corruption: max_diff={max_diff:.3e}"
+        for pa, ps in zip(ps_async, ps_sync, strict=True):
+            torch.testing.assert_close(
+                opt_async.state[pa]["exp_avg"],
+                opt_sync.state[ps]["exp_avg"],
+                atol=1e-6,
+                rtol=1e-6,
+            )
+            torch.testing.assert_close(opt_async.state[pa]["step"], opt_sync.state[ps]["step"])
+
+        # 3. Exercise topology cache eviction (>8 active-grad subsets) under async GEMM load
+        evict_batches: list[list[tuple[int, torch.Tensor]]] = []
+        for evict_i in range(10):
+            active_idx = [j for j in range(len(ps_async)) if (j % 10) != evict_i]
+            evict_batches.append([(j, torch.randn_like(ps_sync[j]) * 0.03) for j in active_idx])
+        for batch in evict_batches:
+            opt_sync.zero_grad(set_to_none=True)
+            for j, g_ev in batch:
+                ps_sync[j].grad = g_ev.clone()
+            opt_sync.step()
+            torch.cuda.synchronize()
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "item", _forbid_sync)
+            mp.setattr(torch.Tensor, "tolist", _forbid_sync)
+            mp.setattr(torch.cuda, "synchronize", _forbid_sync)
+            for batch in evict_batches:
+                _ = torch.mm(a_gemm, b_gemm)
+                opt_async.zero_grad(set_to_none=True)
+                for j, g_ev in batch:
+                    ps_async[j].grad = g_ev.clone()
+                opt_async.step()
+        torch.cuda.synchronize()
+        evict_diff = max(
+            (pa - ps).abs().max().item() for pa, ps in zip(ps_async, ps_sync, strict=True)
+        )
+        assert evict_diff < 1e-6, f"{kind} cache eviction DMA corruption: {evict_diff:.3e}"
+
+    # 4. Verify 0-element parameter safely falls back without division-by-zero
+    p_empty = nn.Parameter(torch.empty((0, 64), device="cuda", dtype=torch.float32))
+    p_empty.grad = torch.empty_like(p_empty)
+    FactoredCautiousAdamWFP32([p_empty]).step()
+    CautiousOrthoGradOptimizerWrapper([p_empty]).step()
+    torch.cuda.synchronize()

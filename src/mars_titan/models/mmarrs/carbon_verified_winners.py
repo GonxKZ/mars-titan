@@ -937,6 +937,7 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         )
         super().__init__(param_groups, defaults)
         self._vec_cache: dict[tuple[Any, ...], Tensor] = {}
+        self._triton_topo_cache: dict[Any, Any] = {}
 
     def _cached_1d_vec(
         self,
@@ -1304,32 +1305,13 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        grads_by_dev: dict[torch.device, list[Tensor]] = {}
-        ref_dev: torch.device | None = None
-        for group in self.param_groups:
-            if not group.get("train_mode", True):
-                raise RuntimeError(
-                    "CautiousOrthoGradOptimizerWrapper.step() requires train() mode; "
-                    "call opt.train()."
-                )
-            for p in group["params"]:
-                if p.grad is not None:
-                    dev = p.grad.device
-                    if ref_dev is None:
-                        ref_dev = dev
-                    grads_by_dev.setdefault(dev, []).append(p.grad.detach())
-        if not grads_by_dev or ref_dev is None:
-            return loss
-        grad_flags = [
-            torch.isfinite(torch.stack(torch._foreach_norm(g_list))).all().to(device=ref_dev)
-            for g_list in grads_by_dev.values()
-        ]
-        global_ok = torch.stack(grad_flags).all()
-        if found_inf is not None:
-            global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool))
+        from mars_titan.models.mmarrs.fused_opt_triton_fp32 import (
+            HAS_FUSED_OPT_TRITON,
+            fused_cautious_orthograd_step_triton,
+        )
 
         # Cross-group mega-bucketing merges all muP param groups sharing hyperparameters into
-        # ONE batched `torch._foreach_*` pass (cutting ~10,000 tiny CUDA launches to ~200!).
+        # ONE fused multi-tensor Triton dispatch (~5 launches on CUDA) or `_foreach_*` pass.
         mega_buckets: dict[
             tuple[
                 torch.device,
@@ -1344,21 +1326,35 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 float,
             ],
             tuple[
-                list[Tensor],  # ps_b
-                list[dict[str, Tensor]],  # sts_b
-                list[Tensor],  # gs_raw
-                list[Tensor],  # ms_prev
-                list[Tensor],  # vs_prev
-                list[Tensor],  # zs_prev
-                list[Tensor],  # xs_prev
-                list[float],  # lrs_b
-                list[float],  # wds_b
-                list[float],  # warmups_b
-                list[int],  # ortho_indices
+                list[Tensor],  # 0: ps_b
+                list[dict[str, Tensor]],  # 1: sts_b
+                list[Tensor],  # 2: gs_raw
+                list[Tensor],  # 3: ms_prev
+                list[Tensor],  # 4: vs_prev
+                list[Tensor],  # 5: zs_prev
+                list[Tensor],  # 6: xs_prev
+                list[float],  # 7: lrs_b
+                list[float],  # 8: wds_b
+                list[float],  # 9: warmups_b
+                list[int],  # 10: ortho_indices
+                list[int],  # 11: ortho_flags
+                list[int],  # 12: group_ids_b
+                list[float],  # 13: group_lrs
+                list[float],  # 14: group_wds
+                list[float],  # 15: group_warmups
+                dict[int, int],  # 16: local_gid_map
             ],
         ] = {}
 
-        for group in self.param_groups:
+        grads_by_dev: dict[torch.device, list[Tensor]] = {}
+        ref_dev: torch.device | None = None
+
+        for g_idx, group in enumerate(self.param_groups):
+            if not group.get("train_mode", True):
+                raise RuntimeError(
+                    "CautiousOrthoGradOptimizerWrapper.step() requires train() mode; "
+                    "call opt.train()."
+                )
             beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
             beta_m = float(group["momentum_beta"])
             lr = float(group["lr"])
@@ -1373,6 +1369,12 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
+                g_det = p.grad.detach()
+                dev_g = g_det.device
+                if ref_dev is None:
+                    ref_dev = dev_g
+                grads_by_dev.setdefault(dev_g, []).append(g_det)
+
                 st = self._ensure_param_state(p)
                 calc_dt = _calc_dtype(p.dtype)
                 same_dt = p.dtype == calc_dt
@@ -1390,12 +1392,18 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 )
                 bt = mega_buckets.get(mkey)
                 if bt is None:
-                    bt = ([], [], [], [], [], [], [], [], [], [], [])
+                    bt = ([], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], {})
                     mega_buckets[mkey] = bt
                 idx_in_b = len(bt[0])
+                local_gid = bt[16].get(g_idx)
+                if local_gid is None:
+                    local_gid = len(bt[13])
+                    bt[16][g_idx] = local_gid
+                    bt[13].append(lr)
+                    bt[14].append(wd)
+                    bt[15].append(warmup)
                 bt[0].append(p)
                 bt[1].append(st)
-                g_det = p.grad.detach()
                 bt[2].append(g_det if g_det.dtype == calc_dt else g_det.to(dtype=calc_dt))
                 bt[3].append(st["exp_avg"] if same_dt else st["exp_avg"].to(dtype=calc_dt))
                 bt[4].append(st["exp_avg_sq"] if same_dt else st["exp_avg_sq"].to(dtype=calc_dt))
@@ -1404,8 +1412,108 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 bt[7].append(lr)
                 bt[8].append(wd)
                 bt[9].append(warmup)
-                if use_ortho and p.ndim >= 2 and min(p.shape) >= 2:
+                is_o = 1 if (use_ortho and p.ndim >= 2 and min(p.shape) >= 2) else 0
+                if is_o:
                     bt[10].append(idx_in_b)
+                bt[11].append(is_o)
+                bt[12].append(local_gid)
+
+        if not mega_buckets or ref_dev is None:
+            return loss
+
+        def _is_triton_cog_eligible(
+            dev_b: torch.device,
+            calc_dt_b: torch.dtype,
+            same_dt_b: bool,
+            ps_l: list[Tensor],
+            sts_l: list[dict[str, Tensor]],
+            gs_l: list[Tensor],
+            ms_l: list[Tensor],
+            vs_l: list[Tensor],
+            zs_l: list[Tensor],
+            xs_l: list[Tensor],
+        ) -> bool:
+            if not (
+                HAS_FUSED_OPT_TRITON
+                and dev_b.type == "cuda"
+                and calc_dt_b == torch.float32
+                and same_dt_b
+            ):
+                return False
+            for p_i, st_i, g_i, m_i, v_i, z_i, x_i in zip(
+                ps_l, sts_l, gs_l, ms_l, vs_l, zs_l, xs_l, strict=True
+            ):
+                if not (
+                    p_i.numel() > 0
+                    and p_i.is_contiguous()
+                    and g_i.is_contiguous()
+                    and m_i.is_contiguous()
+                    and v_i.is_contiguous()
+                    and z_i.is_contiguous()
+                    and x_i.is_contiguous()
+                    and st_i["step"].is_cuda
+                    and st_i["step"].dtype == torch.float32
+                    and st_i["lr_sum"].is_cuda
+                    and st_i["lr_sum"].dtype == torch.float32
+                ):
+                    return False
+            return True
+
+        # Ultra-fast single-bucket CUDA path: fuses global finiteness into Pass 1 (5 launches!)
+        if len(mega_buckets) == 1:
+            (
+                (
+                    dev,
+                    calc_dt,
+                    same_dt,
+                    beta1,
+                    beta2,
+                    beta_m,
+                    eps,
+                    use_caut,
+                    cautious_wd,
+                    max_scale,
+                ),
+                bt,
+            ) = next(iter(mega_buckets.items()))
+            if _is_triton_cog_eligible(
+                dev, calc_dt, same_dt, bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6]
+            ):
+                with _autocast_disabled(dev):
+                    fused_cautious_orthograd_step_triton(
+                        self._triton_topo_cache,
+                        dev=dev,
+                        ps=bt[0],
+                        sts=bt[1],
+                        gs=bt[2],
+                        ms=bt[3],
+                        vs=bt[4],
+                        zs=bt[5],
+                        xs=bt[6],
+                        ortho_flags=bt[11],
+                        group_ids=bt[12],
+                        group_lrs=bt[13],
+                        group_wds=bt[14],
+                        group_warmups=bt[15],
+                        beta1=beta1,
+                        beta2=beta2,
+                        beta_m=beta_m,
+                        eps=eps,
+                        use_cautious=use_caut,
+                        cautious_wd=cautious_wd,
+                        max_scale=max_scale,
+                        found_inf=found_inf,
+                        ext_global_ok=None,
+                    )
+                return loss
+
+        grad_flags = [
+            torch.isfinite(torch.stack(torch._foreach_norm(g_list))).all().to(device=ref_dev)
+            for g_list in grads_by_dev.values()
+        ]
+        global_ok = torch.stack(grad_flags).all()
+        if found_inf is not None:
+            global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool))
 
         for (
             dev,
@@ -1430,7 +1538,43 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             wds_b,
             warmups_b,
             ortho_idx,
+            ortho_flags_b,
+            group_ids_b,
+            group_lrs_b,
+            group_wds_b,
+            group_warmups_b,
+            _lgid_map,
         ) in mega_buckets.items():
+            if _is_triton_cog_eligible(
+                dev, calc_dt, same_dt, ps_b, sts_b, gs_raw, ms_prev, vs_prev, zs_prev, xs_prev
+            ):
+                with _autocast_disabled(dev):
+                    fused_cautious_orthograd_step_triton(
+                        self._triton_topo_cache,
+                        dev=dev,
+                        ps=ps_b,
+                        sts=sts_b,
+                        gs=gs_raw,
+                        ms=ms_prev,
+                        vs=vs_prev,
+                        zs=zs_prev,
+                        xs=xs_prev,
+                        ortho_flags=ortho_flags_b,
+                        group_ids=group_ids_b,
+                        group_lrs=group_lrs_b,
+                        group_wds=group_wds_b,
+                        group_warmups=group_warmups_b,
+                        beta1=beta1,
+                        beta2=beta2,
+                        beta_m=beta_m,
+                        eps=eps,
+                        use_cautious=use_caut,
+                        cautious_wd=cautious_wd,
+                        max_scale=max_scale,
+                        found_inf=None,
+                        ext_global_ok=global_ok,
+                    )
+                continue
             n_b = len(ps_b)
             with _autocast_disabled(dev):
                 g_ok = global_ok.to(device=dev)

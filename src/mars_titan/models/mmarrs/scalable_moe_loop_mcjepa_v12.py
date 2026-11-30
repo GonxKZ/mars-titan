@@ -689,6 +689,7 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self._vec_cache: dict[tuple[Any, ...], torch.Tensor] = {}
+        self._triton_topo_cache: dict[Any, Any] = {}
 
     def _cached_1d_vec(self, vals: tuple[float, ...], *, device: torch.device) -> torch.Tensor:
         key = (device, vals)
@@ -791,16 +792,21 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        from mars_titan.models.mmarrs.fused_opt_triton_fp32 import (
+            HAS_FUSED_OPT_TRITON,
+            fused_factored_cautious_adamw_step_triton,
+        )
+
         # Zero-host-sync bare-metal path: mega-bucket across param_groups sharing
-        # (device, b1, b2, eps) into byte-bounded ~8M-elem (~32 MiB) _foreach chunks
-        # so transient workspace stays <=128 MiB even for 1B-7B strict-FP32 models,
-        # while per-parameter finiteness + optional found_inf gate updates 100% on-device.
+        # (device, b1, b2, eps). Eligible CUDA FP32 contiguous dense + 2D factored tensors run
+        # through a single 6–7 launch multi-tensor Triton pipeline (0 cudaMalloc, 0 host syncs);
+        # CPU / non-contiguous / 3D+ factored tensors use byte-bounded ~8M-elem _foreach chunks.
         chunk_max_elems = 8_000_000
         buckets: dict[
             tuple[torch.device, float, float, float],
-            list[tuple[torch.Tensor, torch.Tensor, float, float]],
+            list[tuple[torch.Tensor, torch.Tensor, float, float, int]],
         ] = {}
-        for group in self.param_groups:
+        for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             b1, b2 = float(group["betas"][0]), float(group["betas"][1])
             eps = float(group["eps"])
@@ -814,7 +820,7 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
                         p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, found_inf=found_inf
                     )
                     continue
-                buckets.setdefault((p.device, b1, b2, eps), []).append((p, g, lr, wd))
+                buckets.setdefault((p.device, b1, b2, eps), []).append((p, g, lr, wd, g_idx))
 
         if not buckets:
             return loss
@@ -823,6 +829,68 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
         zero_cache: dict[torch.device, torch.Tensor] = {}
 
         for (dev, b1, b2, eps), items in buckets.items():
+            # Multi-tensor Triton fast path on CUDA for contiguous dense + 2D factored FP32 params
+            fallback_items = items
+            if HAS_FUSED_OPT_TRITON and _HAS_TRITON_OPT and dev.type == "cuda":
+                tr_ps: list[torch.Tensor] = []
+                tr_gs: list[torch.Tensor] = []
+                tr_sts: list[dict[str, Any]] = []
+                tr_gids: list[int] = []
+                tr_lrs: list[float] = []
+                tr_wds: list[float] = []
+                lgid_map: dict[int, int] = {}
+                rem_items: list[tuple[torch.Tensor, torch.Tensor, float, float, int]] = []
+                for p, g, lr, wd, g_idx in items:
+                    st = self._init_param_state(p)
+                    fact_ok = (
+                        (
+                            p.ndim == 2
+                            and st["v_row"].is_contiguous()
+                            and st["v_col"].is_contiguous()
+                        )
+                        if st["factored"]
+                        else st["exp_avg_sq"].is_contiguous()
+                    )
+                    if (
+                        p.numel() > 0
+                        and p.is_contiguous()
+                        and g.is_contiguous()
+                        and st["exp_avg"].is_contiguous()
+                        and fact_ok
+                        and st["step"].is_cuda
+                        and st["step"].dtype == torch.float32
+                    ):
+                        lgid = lgid_map.get(g_idx)
+                        if lgid is None:
+                            lgid = len(tr_lrs)
+                            lgid_map[g_idx] = lgid
+                            tr_lrs.append(lr)
+                            tr_wds.append(wd)
+                        tr_ps.append(p)
+                        tr_gs.append(g)
+                        tr_sts.append(st)
+                        tr_gids.append(lgid)
+                    else:
+                        rem_items.append((p, g, lr, wd, g_idx))
+                if tr_ps:
+                    fused_factored_cautious_adamw_step_triton(
+                        self._triton_topo_cache,
+                        dev=dev,
+                        ps=tr_ps,
+                        gs=tr_gs,
+                        sts=tr_sts,
+                        group_ids=tr_gids,
+                        group_lrs=tr_lrs,
+                        group_wds=tr_wds,
+                        b1=b1,
+                        b2=b2,
+                        eps=eps,
+                        found_inf=found_inf,
+                    )
+                fallback_items = rem_items
+            if not fallback_items:
+                continue
+
             zero_s = zero_cache.get(dev)
             if zero_s is None:
                 zero_s = torch.zeros((), device=dev, dtype=torch.float32)
@@ -843,7 +911,7 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
             cur_lr: list[float] = []
             cur_wd: list[float] = []
             cur_elems = 0
-            for p, g, lr, wd in items:
+            for p, g, lr, wd, _g_idx in fallback_items:
                 ne = int(p.numel())
                 if cur_p and cur_elems + ne > chunk_max_elems:
                     chunks.append((cur_p, cur_g, cur_lr, cur_wd))
