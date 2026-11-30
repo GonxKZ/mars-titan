@@ -173,7 +173,19 @@ def _train_one_dualpath(
     seed: int = 42,
     max_epochs: int = 8,
     pool_sessions: int = 8,
+    splits: dict[str, Any] | None = None,
+    cfg: CompletePScalingLawConfig | None = None,
+    min_epochs: int = 3,
+    patience: int = 3,
+    hooks: Any | None = None,
 ) -> dict[str, Any]:
+    """Train the V12.6 dual-path net and write its pre and post-training prediction files.
+
+    splits, cfg, min_epochs, patience and hooks are optional and leave the default path
+    unchanged: without them the sessions come from phase2_dir, the size is the D=256 reference
+    and the run stops as before. hooks is the campaign object (see
+    mars_titan.training.campaign_v13.v12.V12Hooks) for telemetry, checkpoints and clean pauses.
+    """
     import train_and_certify_5families_fp32 as s6
 
     rid = f"v12_6__DUALPATH_ORTHO_SYMP__{market}__{dataset_arm}__s{seed}"
@@ -182,9 +194,10 @@ def _train_one_dualpath(
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
 
-    splits = _load_full_unreduced_splits(
-        market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
-    )
+    if splits is None:
+        splits = _load_full_unreduced_splits(
+            market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
+        )
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
@@ -196,18 +209,19 @@ def _train_one_dualpath(
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
-    cfg = CompletePScalingLawConfig(
-        d_model=256,
-        d_ff_shared=384,
-        d_ff_expert=384,
-        n_layers=3,
-        n_loops=2,
-        n_shared_experts=1,
-        n_routed_experts=8,
-        top_k=2,
-        use_symplectic_loop=True,
-        use_fisher_shrinkage=True,
-    )
+    if cfg is None:
+        cfg = CompletePScalingLawConfig(
+            d_model=256,
+            d_ff_shared=384,
+            d_ff_expert=384,
+            n_layers=3,
+            n_loops=2,
+            n_shared_experts=1,
+            n_routed_experts=8,
+            top_k=2,
+            use_symplectic_loop=True,
+            use_fisher_shrinkage=True,
+        )
     model = OrthogonalDualPathSymplecticNet(
         d_in=d_in, d_macro=d_macro, cfg=cfg, d_mem_proj=32, drop_path=0.04
     ).to(device=device, dtype=torch.float32)
@@ -226,8 +240,18 @@ def _train_one_dualpath(
     best_val_ic = -1e9
     best_ep = 0
     no_imp = 0
+    start_ep = 1
+    stop_reason = "max_epochs"
+    if hooks is not None:
+        hooks.on_model(model, rid=rid, diag={"total_params_m": tot_p / 1e6})
+        resumed = hooks.on_train_start(model, opt, famo)
+        if resumed:
+            start_ep = int(resumed["next_epoch"])
+            best_val_ic = float(resumed["best_val_ic"])
+            best_ep = int(resumed["best_epoch"])
+            no_imp = int(resumed["no_improve"])
 
-    for ep in range(1, max_epochs + 1):
+    for ep in range(start_ep, max_epochs + 1):
         model.train()
         bank = model.init_memory_bank()
         ep_t0 = time.monotonic()
@@ -249,6 +273,12 @@ def _train_one_dualpath(
             tl = crit(out, y1, mask=y_ok)
             lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1, mask=y_ok)
             loss = famo.combine_losses(tl) + 0.65 * lin_aux + 0.005 * out["gib_loss"]
+            if hooks is not None:
+                hooks.on_loss(
+                    "train",
+                    loss,
+                    {"task_losses": tl, "linear_aux": lin_aux, "gib_loss": out["gib_loss"]},
+                )
             if not torch.isfinite(loss):
                 continue
             (loss / float(pool_sessions)).backward()
@@ -279,7 +309,23 @@ def _train_one_dualpath(
             os.replace(tmp, ckpt_p)
         else:
             no_imp += 1
-        if ep >= 3 and no_imp >= 3:
+        converged = ep >= min_epochs and no_imp >= patience
+        pause = hooks is not None and hooks.on_epoch_end(
+            epoch=ep,
+            val_ic=val_ic,
+            best_val_ic=best_val_ic,
+            best_epoch=best_ep,
+            no_improve=no_imp,
+            converged=converged,
+            model=model,
+            optimizer=opt,
+            famo=famo,
+        )
+        if converged:
+            stop_reason = "patience"
+            break
+        if pause:
+            stop_reason = "paused"
             break
 
     if ckpt_p.is_file():
@@ -330,6 +376,11 @@ def _train_one_dualpath(
         "pre_npz_sha256": _sha256_file(pre_npz),
         "post_npz_sha256": post_res["npz_sha256"],
     }
+    if hooks is not None:
+        rec["stop_reason"] = stop_reason
+        rec["pre_npz_path"] = str(pre_npz)
+        rec["post_npz_path"] = str(post_res["npz_path"])
+        rec["ckpt_path"] = str(ckpt_p)
     del model, opt, splits
     gc.collect()
     if device.type == "cuda":
@@ -347,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         default="/home/gpic/.gemini/antigravity-cli/brain/3882526e-a6ad-45d5-9f09-259264c1db62/scratch/phase2_lab/v12_6_dualpath_fp32",
     )
+    p.add_argument(
+        "--hardware",
+        default="dgx_gb10",
+        choices=("dgx_gb10", "rtx_pro_6000"),
+        help="strict-FP32 hardware profile applied when a GPU is present",
+    )
     ns = p.parse_args(argv)
     phase2_dir = Path(ns.phase2_dir)
     out_dir = Path(ns.out_dir)
@@ -356,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     bw = build_blackwell_profile(
-        "dgx_gb10" if dev.type == "cuda" else "cpu", precision="fp32_strict"
+        ns.hardware if dev.type == "cuda" else "cpu", precision="fp32_strict"
     )
     apply_blackwell_fp32_profile(bw)
 

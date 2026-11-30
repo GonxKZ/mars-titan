@@ -159,17 +159,26 @@ def _train_one_v12_5(
     splits: dict[str, Any],
     out_dir: Path,
     device: torch.device,
+    seed: int = 42,
+    hooks: Any | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    """Train one V12.5 configuration and write its pre and post-training prediction files.
+
+    seed and hooks are optional and leave the default path unchanged. hooks is the campaign
+    object (mars_titan.training.campaign_v13.v12.V12Hooks): it receives the model, every loss
+    with its components, each finished epoch (to checkpoint, pause or stop) and restores a
+    paused run. With hooks, mcjepa_epochs is a ceiling and the hooks end pre-training.
+    """
     import train_and_certify_5families_fp32 as s6
 
-    rid = f"v12_5__{tag}__{market}__{dataset_arm}__jepa{mcjepa_epochs}__s42"
+    rid = f"v12_5__{tag}__{market}__{dataset_arm}__jepa{mcjepa_epochs}__s{seed}"
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
 
     # Automatic fail-safe resume: reuse already-completed canonical NPZs from prior run
-    if pre_npz.is_file() and post_npz.is_file():
+    if hooks is None and pre_npz.is_file() and post_npz.is_file():
         pre_m = _audit_full_metrics(pre_npz, market=market)
         post_m = _audit_full_metrics(post_npz, market=market)
         print(
@@ -194,11 +203,16 @@ def _train_one_v12_5(
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
     d_macro = int(mac0.shape[-1]) if mac0 is not None else 0
-    n_obs = sum(int(s["target_returns"].shape[0]) for s in splits["train"])
+    n_rows = getattr(splits["train"], "n_rows", None)  # lazy stores know it without a data pass
+    n_obs = (
+        int(n_rows())
+        if callable(n_rows)
+        else sum(int(s["target_returns"].shape[0]) for s in splits["train"])
+    )
 
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     if device.type == "cuda":
-        torch.cuda.manual_seed_all(42)
+        torch.cuda.manual_seed_all(seed)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
@@ -211,6 +225,8 @@ def _train_one_v12_5(
         d_in=d_in, d_macro=d_macro, cfg=cfg, drop_path=reg["drop_path"]
     ).to(device=device, dtype=torch.float32)
     groups, p_diag = compute_completep_param_groups(model, n_train_obs=n_obs)
+    if hooks is not None:
+        hooks.on_model(model, rid=rid, diag=p_diag)
 
     print(
         f"[V12.5][START] {rid} | total={p_diag['total_params_m']}M "
@@ -222,7 +238,7 @@ def _train_one_v12_5(
 
     # Stage A: Zero-label, zero-test-leakage MC-JEPA + FactorGCL Self-Supervised Pre-Training!
     jepa_losses_log: list[float] = []
-    if mcjepa_epochs > 0:
+    if mcjepa_epochs > 0 and not (hooks is not None and hooks.skip_pretrain(model)):
         pretrainer = MCJEPAPretrainerV12(model, k_factors=12, mask_ratio=0.25).to(device)
         pre_opt = FactoredCautiousAdamWFP32(
             [p for p in pretrainer.parameters() if p.requires_grad],
@@ -242,6 +258,8 @@ def _train_one_v12_5(
                 mac = _extract_macro(sess, device)
                 p_out = pretrainer.forward_pretrain_step(x, macro=mac)
                 loss_j = p_out["total_loss"]
+                if hooks is not None:
+                    hooks.on_loss("pretrain", loss_j, p_out)
                 if not torch.isfinite(loss_j):
                     continue
                 (loss_j / float(pool_sessions)).backward()
@@ -262,10 +280,14 @@ def _train_one_v12_5(
                 f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
                 flush=True,
             )
+            if hooks is not None and hooks.on_pretrain_epoch(jep, mean_jl, pretrainer, model):
+                break
         del pretrainer, pre_opt
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        if hooks is not None:
+            hooks.on_pretrain_end(model, jepa_losses_log)
 
     # Stage B: Multi-Task Strict-FP32 Supervised Fine-Tuning with FinanceFAMO + FactoredCautious
     opt = FactoredCautiousAdamWFP32(groups, lr=cfg.base_lr)
@@ -277,8 +299,18 @@ def _train_one_v12_5(
     no_imp = 0
     epochs_ran = 0
     train_s = splits["train"]
+    start_ep = 1
+    stop_reason = "max_epochs"
+    if hooks is not None:
+        resumed = hooks.on_train_start(model, opt, famo)
+        if resumed:
+            start_ep = int(resumed["next_epoch"])
+            best_val_ic = float(resumed["best_val_ic"])
+            best_ep = int(resumed["best_epoch"])
+            no_imp = int(resumed["no_improve"])
+            epochs_ran = start_ep - 1
 
-    for ep in range(1, max_epochs + 1):
+    for ep in range(start_ep, max_epochs + 1):
         model.train()
         ep_t0 = time.monotonic()
         opt.zero_grad(set_to_none=True)
@@ -296,6 +328,8 @@ def _train_one_v12_5(
             out = model(x, macro=mac)
             tl = crit(out, y1, mask=y_ok)
             loss = famo.combine_losses(tl) + 0.005 * out["gib_loss"]
+            if hooks is not None:
+                hooks.on_loss("train", loss, {"task_losses": tl, "gib_loss": out["gib_loss"]})
             if not torch.isfinite(loss):
                 continue
             (loss / float(pool_sessions)).backward()
@@ -326,7 +360,23 @@ def _train_one_v12_5(
             os.replace(tmp, ckpt_p)
         else:
             no_imp += 1
-        if ep >= min_epochs and no_imp >= patience:
+        converged = ep >= min_epochs and no_imp >= patience
+        pause = hooks is not None and hooks.on_epoch_end(
+            epoch=ep,
+            val_ic=val_ic,
+            best_val_ic=best_val_ic,
+            best_epoch=best_ep,
+            no_improve=no_imp,
+            converged=converged,
+            model=model,
+            optimizer=opt,
+            famo=famo,
+        )
+        if converged:
+            stop_reason = "patience"
+            break
+        if pause:
+            stop_reason = "paused"
             break
 
     if ckpt_p.is_file():
@@ -376,6 +426,12 @@ def _train_one_v12_5(
         "post_npz_sha256": post_res["npz_sha256"],
         "ckpt_sha256": _sha256_file(ckpt_p),
     }
+    if hooks is not None:
+        rec["seed"] = seed
+        rec["stop_reason"] = stop_reason
+        rec["pre_npz_path"] = str(pre_npz)
+        rec["post_npz_path"] = str(post_res["npz_path"])
+        rec["ckpt_path"] = str(ckpt_p)
     pm = post_res["metrics"]
     print(
         f"[V12.5][DONE] {rid} | PRE: IC={pre_m['oos_rank_ic']} F1={pre_m['oos_f1_pos']} "
@@ -401,6 +457,12 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         default="/home/gpic/.gemini/antigravity-cli/brain/3882526e-a6ad-45d5-9f09-259264c1db62/scratch/phase2_lab/v12_5_mcjepa_moe_loop_fp32",
     )
+    p.add_argument(
+        "--hardware",
+        default="dgx_gb10",
+        choices=("dgx_gb10", "rtx_pro_6000"),
+        help="strict-FP32 hardware profile applied when a GPU is present",
+    )
     ns = p.parse_args(argv)
     phase2_dir = Path(ns.phase2_dir)
     out_dir = Path(ns.out_dir)
@@ -410,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     bw = build_blackwell_profile(
-        "dgx_gb10" if dev.type == "cuda" else "cpu", precision="fp32_strict"
+        ns.hardware if dev.type == "cuda" else "cpu", precision="fp32_strict"
     )
     apply_blackwell_fp32_profile(bw)
 

@@ -64,6 +64,14 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
     build_blackwell_profile,
 )
 
+_V13_ARM = {"v10_modern_2000": "v13_moderno_2000", "v10_continuo_1926": "v13_continuo_1926"}
+_DEFAULT_TRIALS: tuple[tuple[str, str, str], ...] = (
+    ("PARETO_APEX", "CN", "v10_modern_2000"),
+    ("SYMP_MOE", "CN", "v10_modern_2000"),
+    ("PARETO_APEX", "CN", "v10_continuo_1926"),
+    ("PARETO_APEX", "US", "v10_modern_2000"),
+)
+
 
 def _train_dfl_model(
     *,
@@ -76,23 +84,58 @@ def _train_dfl_model(
     window_sessions: int = 12,
     max_epochs: int = 10,
     seed: int = 42,
+    data_root: Path | None = None,
+    blocks: str = "verified",
+    min_epochs: int = 4,
+    patience: int = 3,
+    splits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     import train_and_certify_5families_fp32 as s6
 
-    rid = f"v12_7__DFL_SHARPE_{arch}__{market}__{dataset_arm}__s{seed}"
+    # v13: every session of the full history, read lazily from the session store; the arm names
+    # of the reference loader map one to one onto the v13 arms.
+    arm_tag = dataset_arm
+    if splits is not None:
+        arm_tag = str(splits.get("dataset_arm", dataset_arm))
+    elif data_root is not None:
+        arm_tag = _V13_ARM.get(dataset_arm, dataset_arm)
+    rid = f"v12_7__DFL_SHARPE_{arch}__{market}__{arm_tag}__s{seed}"
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
-    ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+    rec_p = out_dir / "records" / f"{rid}.json"
+    tel_p = out_dir / "telemetry" / f"{rid}.jsonl"
+    for d_mk in (ckpt_p.parent, rec_p.parent, tel_p.parent):
+        d_mk.mkdir(parents=True, exist_ok=True)
+    if rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
+        print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
+        return json.loads(rec_p.read_text(encoding="utf-8"))
 
-    splits = _load_full_unreduced_splits(
-        market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
-    )
+    if splits is not None:
+        pass  # sessions already loaded and fingerprinted by the caller (campaign launcher)
+    elif data_root is not None:
+        from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
+
+        if blocks == "none":
+            transforms: list[Any] = []
+        elif blocks == "verified":
+            transforms = list(build_block_transforms(market, data_root))
+        else:
+            names = [b.strip() for b in blocks.split(",") if b.strip()]
+            transforms = list(build_block_transforms(market, data_root, names))
+        splits = load_v13_splits(market, arm_tag, data_root, transforms=transforms)
+    else:
+        splits = _load_full_unreduced_splits(
+            market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
+        )
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
     d_macro = int(mac0.shape[-1]) if mac0 is not None else 0
-    n_obs = sum(int(s["target_returns"].shape[0]) for s in splits["train"])
+    if hasattr(splits["train"], "n_rows"):
+        n_obs = int(splits["train"].n_rows())
+    else:
+        n_obs = sum(int(s["target_returns"].shape[0]) for s in splits["train"])
 
     torch.manual_seed(seed)
     if device.type == "cuda":
@@ -148,9 +191,14 @@ def _train_dfl_model(
     train_s = splits["train"]
     n_tr = len(train_s)
 
-    for ep in range(1, max_epochs + 1):
+    ep_cap = int(max_epochs) if int(max_epochs) > 0 else 1_000_000  # <= 0: patience decides
+    for ep in range(1, ep_cap + 1):
         model.train()
         ep_t0 = time.monotonic()
+        ep_loss: list[float] = []
+        ep_dfl: list[float] = []
+        ep_gnorm: list[float] = []
+        ep_skipped = 0
         # Process strictly chronological contiguous windows so turnover t-1 -> t is EXACT!
         for start in range(0, n_tr, window_sessions):
             chunk = train_s[start : start + window_sessions]
@@ -196,10 +244,14 @@ def _train_dfl_model(
                 + 0.005 * torch.stack(gib_acc).mean()
             )
             if not torch.isfinite(loss_tot):
+                ep_skipped += 1
                 continue
             loss_tot.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            g_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            ep_loss.append(float(loss_tot.detach()))
+            ep_dfl.append(float(dfl_out["loss"].detach()))
+            ep_gnorm.append(float(g_norm))
             if hasattr(model, "step_moe_load_biases"):
                 model.step_moe_load_biases()
             famo.update_logits(mean_tl.detach())
@@ -236,7 +288,8 @@ def _train_dfl_model(
             f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
             flush=True,
         )
-        if val_score > best_val_score:
+        improved = val_score > best_val_score
+        if improved:
             best_val_score = val_score
             best_val_ic = val_ic
             no_imp = 0
@@ -245,7 +298,32 @@ def _train_dfl_model(
             os.replace(tmp, ckpt_p)
         else:
             no_imp += 1
-        if ep >= 4 and no_imp >= 3:
+        with tel_p.open("a", encoding="utf-8") as tel_fh:
+            tel_fh.write(
+                json.dumps(
+                    {
+                        "record_id": rid,
+                        "epoch": ep,
+                        "steps": len(ep_loss),
+                        "steps_skipped_nonfinite": ep_skipped,
+                        "train_loss_mean": float(np.mean(ep_loss)) if ep_loss else None,
+                        "train_dfl_loss_mean": float(np.mean(ep_dfl)) if ep_dfl else None,
+                        "grad_norm_mean": float(np.mean(ep_gnorm)) if ep_gnorm else None,
+                        "grad_norm_p95": float(np.quantile(ep_gnorm, 0.95)) if ep_gnorm else None,
+                        "grad_norm_max": float(np.max(ep_gnorm)) if ep_gnorm else None,
+                        "val_rank_ic": val_ic,
+                        "val_net_sharpe": val_sr,
+                        "val_score": val_score,
+                        "improved": bool(improved),
+                        "epochs_without_improvement": no_imp,
+                        "epoch_wall_sec": round(time.monotonic() - ep_t0, 2),
+                        "vram_peak_alloc_mb": vs["vram_peak_alloc_mb"],
+                        "vram_peak_reserved_mb": vs["vram_peak_reserved_mb"],
+                    }
+                )
+                + "\n"
+            )
+        if ep >= int(min_epochs) and no_imp >= int(patience):
             break
 
     if ckpt_p.is_file():
@@ -288,12 +366,23 @@ def _train_dfl_model(
         "dataset_arm": dataset_arm,
         "params_m": n_params_m,
         "best_val_ic": round(best_val_ic, 5),
+        "epochs_run": int(ep),
+        "train_sessions": int(n_tr),
+        "train_rows": int(n_obs),
+        "input_dim": int(d_in),
+        "dataset_sha256": str(splits.get("dataset_sha256", "")),
+        "enrichment_mode": str(splits.get("enrichment_mode", "")),
+        "blocks": sorted((splits.get("block_layout") or {}).keys()),
+        "purge_sessions": splits.get("purge_sessions"),
         "wall_sec": round(time.monotonic() - t0, 2),
         "pretrain_metrics": pre_m,
         "posttrain_metrics": pm,
         "pre_npz_sha256": _sha256_file(pre_npz),
         "post_npz_sha256": post_res["npz_sha256"],
     }
+    tmp_rec = rec_p.with_suffix(".json.tmp")
+    tmp_rec.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_rec, rec_p)
     del model, opt, splits
     gc.collect()
     if device.type == "cuda":
@@ -311,26 +400,52 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         default="/home/gpic/.gemini/antigravity-cli/brain/3882526e-a6ad-45d5-9f09-259264c1db62/scratch/phase2_lab/v12_7_dfl_sharpe_fp32",
     )
+    p.add_argument(
+        "--data-root",
+        default="",
+        help="v13 dataset root (store/, blocks/, grid/); empty = reference 2.100-session panels",
+    )
+    p.add_argument("--blocks", default="verified", help="verified | none | comma list")
+    p.add_argument(
+        "--trials",
+        default="",
+        help="comma list ARCH:MARKET:ARM (default: the four trials of the original script)",
+    )
+    p.add_argument("--max-epochs", type=int, default=10, help="<= 0: no cap, patience decides")
+    p.add_argument("--min-epochs", type=int, default=4)
+    p.add_argument("--patience", type=int, default=3)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--hardware", default="auto", choices=("auto", "dgx_gb10", "rtx_pro_6000", "cpu")
+    )
     ns = p.parse_args(argv)
     phase2_dir = Path(ns.phase2_dir)
     out_dir = Path(ns.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    data_root = Path(ns.data_root) if ns.data_root else None
+    trials = (
+        tuple(tuple(t.strip().split(":")) for t in ns.trials.split(",") if t.strip())
+        if ns.trials
+        else _DEFAULT_TRIALS
+    )
+    for t in trials:
+        if len(t) != 3 or t[0] not in ("PARETO_APEX", "SYMP_MOE") or t[1] not in ("CN", "US"):
+            raise SystemExit(f"invalid trial {t!r}; expected ARCH:MARKET:ARM")
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    bw = build_blackwell_profile(
-        "dgx_gb10" if dev.type == "cuda" else "cpu", precision="fp32_strict"
-    )
+    if ns.hardware != "auto":
+        hw = ns.hardware
+    elif dev.type != "cuda":
+        hw = "cpu"
+    else:
+        hw = "rtx_pro_6000" if "RTX" in torch.cuda.get_device_name(0).upper() else "dgx_gb10"
+    bw = build_blackwell_profile(hw, precision="fp32_strict")
     apply_blackwell_fp32_profile(bw)
 
     recs = []
-    for arch, mkt, arm in (
-        ("PARETO_APEX", "CN", "v10_modern_2000"),
-        ("SYMP_MOE", "CN", "v10_modern_2000"),
-        ("PARETO_APEX", "CN", "v10_continuo_1926"),
-        ("PARETO_APEX", "US", "v10_modern_2000"),
-    ):
+    for arch, mkt, arm in trials:
         recs.append(
             _train_dfl_model(
                 arch=arch,
@@ -340,13 +455,18 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=out_dir,
                 device=dev,
                 window_sessions=12,
-                max_epochs=10,
-                seed=42,
+                max_epochs=ns.max_epochs,
+                seed=ns.seed,
+                data_root=data_root,
+                blocks=ns.blocks,
+                min_epochs=ns.min_epochs,
+                patience=ns.patience,
             )
         )
 
     out_gz = out_dir / "v12_7_dfl_sharpe_results_fp32.json.gz"
-    with gzip.open(out_gz, "wt", encoding="utf-8") as fh:
+    tmp_gz = out_dir / "v12_7_dfl_sharpe_results_fp32.json.gz.tmp"
+    with gzip.open(tmp_gz, "wt", encoding="utf-8") as fh:
         json.dump(
             {
                 "ts_utc": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -357,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             indent=2,
             sort_keys=True,
         )
+    os.replace(tmp_gz, out_gz)
     print(f"[V12.7-DFL][COMPLETE] saved={out_gz}", flush=True)
     return 0
 
