@@ -1912,3 +1912,29 @@ Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, 
 
 - A la vista de la medida de 22.13.30 (7,27B no cabe en 96 GB en FP32 estricto), Gonzalo decide: **«lo hacemos sin 7B aún y dejamos hasta 4B»**. La sesión `f2` entrena la escalera **17 M → 135 M → 1,1B → 4B** (`--ladder-sizes S_17M,M_135M,L_1_1B,XL_4B`, opción nueva con test); el tamaño de 7,27B sigue definido en el código para cuando haya una GPU o un optimizador que lo permita.
 - Código definitivo en Drive para el lanzamiento: commit `14398d8d`, SHA-256 `5e72e0926596…` (sustituye al anotado en 22.13.33).
+
+### 22.13.35 Lo que cambió entre las 08:50 y las 10:00: límite de sesiones, escasez de G4, memoria real y pruebas (30-nov)
+
+- **La cuenta admite 2 sesiones con GPU a la vez.** Medido dos veces con T4 (la tercera se rechaza al instante con «precondition failed / too many active sessions»), sin otras peticiones en curso. El plan de 4 G4 simultáneas no es posible.
+- **Escasez de G4 (informe de búsqueda con fuentes, 30-nov):** Google no garantiza disponibilidad ni publica límites; desde el 22–23 de noviembre hay una oleada de `503` al pedir G4/H100/A100/L4 en cuentas de pago, con rachas de horas o días; quien lo ha medido solo recupera máquinas reintentando cada ~30 min; otros usuarios informan del mismo límite de ~2 sesiones; hay cuentas Pro+ **bloqueadas por «actividad sospechosa» tras bucles de reintentos**. Consecuencia: los reintentos pasan a ritmo lento y constante (una sola petición por intento, cada 7,5 min alternando las dos sesiones; en el vigilante, cada 15 min) y la máquina que se consiga no se suelta. Hoy: concedida a las 05:06 tras 35 min; desde las 08:52 ninguna (11 rechazos hasta las 10:02).
+- **Decisiones de Gonzalo (09:00–09:45):** escalera hasta 4B, sin 7B; **solo RTX PRO 6000 / Blackwell** (nada de A100 ni L4); **solo Google Colab** (descartado Google Cloud directo, 4,50 $/h por `g4-standard-48`).
+- **Reparto rehecho para 2 G4, por mercado** (comprobado con el planificador real: 504 trabajos distintos, ninguna dependencia fuera de su sesión):
+
+| Sesión | Qué entrena | Procesos | Notas |
+|---|---|---:|---|
+| `f1` «EE. UU.» | las 5 familias + línea V12 en US 2000+ y US 1926+ (252 trabajos) | 4 (20,8 GiB cada uno) | ancho máximo 640 y límite por tramo 10 h (ver abajo) |
+| `f5` «China» | las 5 familias + línea V12 en CN 2006+ y CN 1992+ (252 trabajos) | 8 (10,4 GiB cada uno) | escalera de anchos completa |
+
+- **Por qué esos límites en EE. UU. (medido en la DGX con una sesión de 4.158 valores, un paso adelante + atrás, memoria asignada):**
+
+| Modelo | D = 512 | D = 1280 | D = 2048 |
+|---|---:|---:|---:|
+| `F1_apex_synthesis` | 4,1 GB | 9,4 GB | 15,0 GB |
+| `F5_apex_synthesis` | — | 20,8 GB | 33,6 GB |
+| `F2_holonic_apex` | — | — | 34,9 GB |
+| `F4_apex_synthesis` | — | — | 26,4 GB |
+
+  Con 8 procesos cada uno tiene 10,4 GiB: los anchos grandes no caben en EE. UU. Además, **la regla «un tamaño que no completa su tramo en 2 h se descarta» habría descartado todos los tamaños en US 1926+** (25.155 sesiones por época) y esos trabajos habrían fallado con «ningún tamaño entrenable»: en la sesión de EE. UU. el límite sube a 10 h. Los valores definitivos se fijan con la medida en la G4 antes de arrancar.
+- **Guarda de aprendizaje del repositorio:** de 15 fallos en esas pruebas, 13 ya existían en el commit anterior a esta sesión (comprobado en un árbol limpio) y **2 eran nuevos, causados por el trabajador de la campaña** (comprobaba la protección después de importar el entrenador y no figuraba en el inventario). Corregido: la comprueba lo primero y otra vez antes de cada trabajo; dos pruebas de rechazo nuevas; quedan los 13 previos.
+- **Prueba de todos los modelos por el entrenador real** (los 42 identificadores de modelo + la escalera, ciclo completo: pre-entrenamiento, entrenamiento, predicciones, alineación y recibo; datos reales con los seis bloques; pocas sesiones y una época porque es una comprobación de funcionamiento, no un entrenamiento): **CN moderno 43/43 correctos**; US moderno y los brazos largos, en curso.
+- **Adopción de máquinas:** una máquina de Colab creada fuera de la línea de órdenes (por ejemplo desde la web) se puede adoptar con nombre y manejar igual (probado con una T4). El conector MCP de Colab necesita que alguien acepte la conexión en el navegador de la DGX; sin esa confirmación no enlaza.
