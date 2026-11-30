@@ -42,7 +42,7 @@ from mars_titan.training.campaign_v13.oom_guard import (
     run_with_oom_guard,
 )
 from mars_titan.training.campaign_v13.receipts import REPO_ROOT, file_record
-from mars_titan.training.campaign_v13.sessions import plan_sessions
+from mars_titan.training.campaign_v13.sessions import plan_sessions, worst_case_session
 from mars_titan.training.campaign_v13.worker import JobOutcome, JobPaused
 
 if TYPE_CHECKING:
@@ -353,8 +353,11 @@ class FamilyRunner:
             host_list_max_gb=ctx.host_list_budget_gb(),
             gpu_preload_max_fraction=float(ctx.knob("gpu_preload_max_fraction")),
             prefetch_depth=int(ctx.knob("prefetch_depth")),
+            workers=int(ctx.cfg.workers),
+            on_load_ms=getattr(ctx.steps, "record_data_load", None),
         )
-        self.sample_session = splits["eval"][-1]
+        # Probe on the true worst-case cross-section (argmax rows across all splits) for OOM safety
+        self.sample_session = worst_case_session(splits)
         self.n_assets = int(self.sample_session["target_returns"].shape[0])
         self.attempt_sessions = 0
 
@@ -404,7 +407,7 @@ class FamilyRunner:
                 market=self.job.market,
                 dataset_version="v10_continuo" if self.job.arm == ARM_CONTINUOUS else "v10",
                 champion_id=self.champion,
-                hardware_target=target if target in ("sm_120", "sm_121") else "sm_120",
+                hardware_target=target if target in ("sm_120", "sm_121", "sm_90") else "sm_120",
                 usable_vram_gb=ctx.vram_budget_gb(),
                 tabm_k=int(params.get("tabm_k", 16)),
                 modern_sessions=total - n_pre,

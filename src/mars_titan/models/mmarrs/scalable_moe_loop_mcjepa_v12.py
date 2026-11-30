@@ -47,6 +47,50 @@ from mars_titan.models.mmarrs.pareto_v12_sota import (
     DecomposedFactorAlphaHead,
 )
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON_OPT = True
+except Exception:  # pragma: no cover - CPU-only fallback
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON_OPT = False
+
+if _HAS_TRITON_OPT:  # pragma: no cover - CUDA-only fused strict-FP32 cautious factored update
+
+    @triton.jit
+    def _factored_cautious_update_2d_kernel(
+        p_ptr,
+        m_ptr,
+        g_ptr,
+        vr_s_ptr,
+        vc_s_ptr,
+        c_scale_ptr,
+        n_total,
+        n_cols,
+        wd_factor,
+        neg_lr_bc1,
+        eps,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_total
+        r = offs // n_cols
+        c = offs - r * n_cols
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        vr_s = tl.load(vr_s_ptr + r, mask=mask, other=0.0).to(tl.float32)
+        vc_s = tl.load(vc_s_ptr + c, mask=mask, other=0.0).to(tl.float32)
+        c_scale = tl.load(c_scale_ptr).to(tl.float32)
+        p_dec = p * wd_factor
+        pos = (m * g) > 0.0
+        denom = (vr_s * vc_s + eps) * c_scale
+        upd = tl.where(pos, (neg_lr_bc1 * m) / denom, 0.0)
+        tl.store(p_ptr + offs, p_dec + upd, mask=mask)
+
 
 @dataclass(frozen=True)
 class CompletePScalingLawConfig:
@@ -202,37 +246,55 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
 
     def forward(self, x: torch.Tensor, *, update_bias: bool = True) -> torch.Tensor:
         xf = x.float()
+        n_tokens = int(xf.shape[0])
         # 1. Shared always-on expert path (guarantees dense baseline gradient flow)
-        h_shared = torch.zeros_like(xf)
-        for s_exp in self.shared_experts:
+        h_shared = self.shared_experts[0](xf)
+        for s_exp in self.shared_experts[1:]:
             h_shared = h_shared + s_exp(xf)
 
         # 2. Sparse top-k routed regime experts with DeepSeek-V3 aux-loss-free load balancing
         logits = self.router(xf)  # [N, E]
-        scores_for_route = torch.sigmoid(logits) + self.expert_bias.unsqueeze(0)
+        raw_probs = torch.sigmoid(logits)
+        scores_for_route = raw_probs + self.expert_bias.unsqueeze(0)
         topk_idx = torch.topk(scores_for_route, k=self.top_k, dim=-1).indices  # [N, k]
         # True routing weights come ONLY from unbiased logits (zero aux-loss distortion!)
-        raw_probs = torch.sigmoid(logits)
         topk_w = torch.gather(raw_probs, dim=-1, index=topk_idx)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
 
         h_routed = torch.zeros_like(xf)
-        load_counts = torch.zeros(self.n_routed, device=xf.device, dtype=torch.float32)
-        for e_id, exp_mod in enumerate(self.routed_experts):
-            sel_mask = topk_idx == e_id  # [N, k]
-            if not bool(sel_mask.any()):
-                continue
-            token_idx, slot_idx = torch.nonzero(sel_mask, as_tuple=True)
-            load_counts[e_id] = float(token_idx.numel())
-            exp_out = exp_mod(xf[token_idx])
-            w_tok = topk_w[token_idx, slot_idx].unsqueeze(-1)
-            h_routed.index_add_(0, token_idx, exp_out * w_tok)
+        if n_tokens > 0:
+            # Batched token-dispatch: 1 sort + 1 bincount + 1 gather + 1 scatter (no 2*E syncs)
+            flat_experts = topk_idx.reshape(-1)
+            flat_tokens = (
+                torch.arange(n_tokens, device=xf.device, dtype=torch.long)
+                .unsqueeze(1)
+                .expand(-1, self.top_k)
+                .reshape(-1)
+            )
+            flat_weights = topk_w.reshape(-1, 1)
+            order = torch.argsort(flat_experts, stable=True)
+            sorted_tokens = flat_tokens[order]
+            sorted_weights = flat_weights[order]
+            counts = torch.bincount(flat_experts, minlength=self.n_routed)
+            load_counts = counts.to(dtype=torch.float32)
+            sorted_x = xf.index_select(0, sorted_tokens)
+            sorted_out = torch.empty_like(sorted_x)
+            offset = 0
+            for e_id, cnt in enumerate(counts.tolist()):
+                if cnt == 0:
+                    continue
+                end = offset + cnt
+                sorted_out[offset:end] = self.routed_experts[e_id](sorted_x[offset:end])
+                offset = end
+            h_routed.index_add_(0, sorted_tokens, sorted_out * sorted_weights)
+        else:
+            load_counts = torch.zeros(self.n_routed, device=xf.device, dtype=torch.float32)
 
         # Record detached load fraction; mutate `expert_bias` in-place ONLY when not under grad_ckpt
         # (under grad_ckpt, call `model.step_moe_load_biases()` once per optimizer step!).
-        if self.training and xf.shape[0] > 0:
+        if self.training and n_tokens > 0:
             with torch.no_grad():
-                frac = load_counts / max(float(xf.shape[0] * self.top_k), 1.0)
+                frac = load_counts / max(float(n_tokens * self.top_k), 1.0)
                 self.last_load_frac.copy_(frac)
                 if update_bias:
                     target = 1.0 / float(self.n_routed)
@@ -247,10 +309,9 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         delta = h_shared + h_routed
         if self.training and self.drop_path > 0.0:
             keep = 1.0 - self.drop_path
-            if torch.rand((), device=xf.device).item() > keep:
-                delta = torch.zeros_like(delta)
-            else:
-                delta = delta / keep
+            # Zero-sync stochastic depth mask
+            keep_mask = (torch.rand((), device=xf.device) <= keep).to(dtype=delta.dtype) / keep
+            delta = delta * keep_mask
         return fused_residual_add_rmsnorm_fp32(xf, delta, self.gamma, eps=1e-6)
 
     @torch.no_grad()
@@ -514,20 +575,24 @@ class MCJEPAPretrainerV12(nn.Module):
 
     @torch.no_grad()
     def update_ema(self) -> None:
-        m = self.ema_momentum
-        for p_o, p_t in zip(
-            self.online_net.in_proj.parameters(), self.target_in_proj.parameters(), strict=True
-        ):
-            p_t.data.mul_(m).add_(p_o.data, alpha=1.0 - m)
-        for p_o, p_t in zip(
-            self.online_net.in_norm.parameters(), self.target_in_norm.parameters(), strict=True
-        ):
-            p_t.data.mul_(m).add_(p_o.data, alpha=1.0 - m)
-        for p_o, p_t in zip(
-            self.online_net.layers.parameters(), self.target_layers.parameters(), strict=True
-        ):
-            p_t.data.mul_(m).add_(p_o.data, alpha=1.0 - m)
-        self.target_loop_embeds.data.mul_(m).add_(self.online_net.loop_embeds.data, alpha=1.0 - m)
+        alpha = 1.0 - self.ema_momentum
+        src_params = [
+            *(p.data for p in self.online_net.in_proj.parameters()),
+            *(p.data for p in self.online_net.in_norm.parameters()),
+            *(p.data for p in self.online_net.layers.parameters()),
+            self.online_net.loop_embeds.data,
+        ]
+        tgt_params = [
+            *(p.data for p in self.target_in_proj.parameters()),
+            *(p.data for p in self.target_in_norm.parameters()),
+            *(p.data for p in self.target_layers.parameters()),
+            self.target_loop_embeds.data,
+        ]
+        safe_src = [
+            torch.where(torch.isfinite(ps), ps, pt)
+            for pt, ps in zip(tgt_params, src_params, strict=True)
+        ]
+        torch._foreach_lerp_(tgt_params, safe_src, alpha)
 
     @torch.no_grad()
     def _encode_target(self, x: torch.Tensor) -> torch.Tensor:
@@ -550,10 +615,9 @@ class MCJEPAPretrainerV12(nn.Module):
             z0 = torch.tensor(0.0, device=xf.device, dtype=torch.float32, requires_grad=True)
             return {"total_loss": z0, "mc_jepa_loss": z0, "denoise_loss": z0, "infonce_loss": z0}
 
-        # 1. Corrupt random subset of input features (strictly within session t, zero labels!)
-        f_mask = (torch.rand_like(xf) < self.mask_ratio).float()
-        noise = torch.randn_like(xf) * 0.15
-        x_corrupt = xf * (1.0 - f_mask) + noise * f_mask
+        # 1. Corrupt random subset of input features (bool mask saves 75% mask VRAM & halves allocs)
+        f_mask_b = torch.rand_like(xf) < self.mask_ratio
+        x_corrupt = torch.where(f_mask_b, torch.randn_like(xf).mul_(0.15), xf)
 
         # 2. Online masked encoding vs EMA unmasked target encoding
         z_online = self.online_net.encode_trunk(x_corrupt)  # [N, D]
@@ -582,7 +646,9 @@ class MCJEPAPretrainerV12(nn.Module):
 
         # 5. Masked-feature denoising loss on corrupted channels
         x_rec = self.denoise_head(z_online)
-        denoise_loss = ((x_rec - xf).square() * f_mask).sum() / f_mask.sum().clamp_min(1.0)
+        denoise_loss = torch.where(f_mask_b, (x_rec - xf).square(), 0.0).sum() / f_mask_b.sum().to(
+            dtype=torch.float32
+        ).clamp_min(1.0)
 
         # 6. FactorGCL cross-stock residual InfoNCE (online residual vs target residual, K<=256)
         c_on = self.online_net.cascade(z_online, exo=macro)["e_alpha"]
@@ -621,66 +687,246 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
 
+    def _init_param_state(self, p: torch.Tensor) -> dict[str, Any]:
+        st = self.state[p]
+        if not st:
+            st["step"] = 0
+            st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+            if p.ndim >= 2 and min(p.shape) >= 32:
+                st["factored"] = True
+                st["v_row"] = torch.zeros(p.shape[:-1], device=p.device, dtype=torch.float32)
+                st["v_col"] = torch.zeros(
+                    p.shape[:-2] + (p.shape[-1],), device=p.device, dtype=torch.float32
+                )
+            else:
+                st["factored"] = False
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+        return st
+
+    def _step_single(
+        self,
+        p: torch.Tensor,
+        g: torch.Tensor,
+        *,
+        lr: float,
+        b1: float,
+        b2: float,
+        eps: float,
+        wd: float,
+    ) -> None:
+        st = self._init_param_state(p)
+        st["step"] += 1
+        step_i = int(st["step"])
+        m = st["exp_avg"]
+        m.lerp_(g, 1.0 - b1)
+
+        pos = (m * g) > 0.0
+        c_scale = (
+            pos.sum().to(dtype=torch.float32).div_(float(max(pos.numel(), 1))).clamp_min_(1e-3)
+        )
+        m_caut = torch.where(pos, m, 0.0)
+
+        bc1 = 1.0 - b1**step_i
+        bc2 = 1.0 - b2**step_i
+        g2 = g.square()
+        if st["factored"]:
+            vr = st["v_row"]
+            vc = st["v_col"]
+            vr.lerp_(g2.mean(dim=-1), 1.0 - b2)
+            vc.lerp_(g2.mean(dim=-2), 1.0 - b2)
+            r_mean = vr.mean(dim=-1, keepdim=True).clamp_min(1e-12)
+            # Factor sqrt across 1D vectors instead of 2D matrix: sqrt(vr*vc/(r_mean*bc2))
+            vr_s = (vr / (r_mean * bc2)).sqrt()
+            vc_s = vc.sqrt()
+            denom = (vr_s.unsqueeze(-1) * vc_s.unsqueeze(-2)).add_(eps).mul_(c_scale)
+        else:
+            v = st["exp_avg_sq"]
+            v.lerp_(g2, 1.0 - b2)
+            denom = (v / bc2).sqrt().add_(eps).mul_(c_scale)
+
+        if wd > 0.0:
+            p.mul_(1.0 - lr * wd)
+        p.addcdiv_(m_caut, denom, value=-lr / bc1)
+
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+
+        # Gather all active (group, p, g) once and verify finiteness with 1 fused _foreach_norm
+        active_groups: list[tuple[dict[str, Any], list[torch.Tensor], list[torch.Tensor]]] = []
+        all_grads: list[torch.Tensor] = []
         for group in self.param_groups:
+            ps: list[torch.Tensor] = []
+            gs: list[torch.Tensor] = []
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                ps.append(p)
+                g = p.grad if p.grad.dtype == torch.float32 else p.grad.float()
+                gs.append(g)
+            if ps:
+                active_groups.append((group, ps, gs))
+                all_grads.extend(gs)
+
+        if not all_grads:
+            return loss
+
+        # Single multi-tensor norm check replaces 135-400 per-parameter CUDA syncs!
+        g_norms = torch._foreach_norm(all_grads)
+        all_fin = bool(torch.isfinite(torch.stack(g_norms)).all().item())
+        if not all_fin:
+            # Rare non-finite gradient path: skip only poisoned tensors cleanly
+            fin_list = torch.isfinite(torch.stack(g_norms)).tolist()
+            cursor = 0
+            for group, ps, gs in active_groups:
+                lr = float(group["lr"])
+                b1, b2 = group["betas"]
+                eps = float(group["eps"])
+                wd = float(group["weight_decay"])
+                for p, g in zip(ps, gs, strict=True):
+                    ok = fin_list[cursor]
+                    cursor += 1
+                    if ok:
+                        self._step_single(p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd)
+            return loss
+
+        # Fast bare-metal path: all grads finite -> byte-bounded _foreach chunks + factored-sqrt.
+        # Chunking at ~8M elements (~32 MiB) preserves _foreach speed while capping transient
+        # workspace at <=128 MiB even for 1B-7B strict-FP32 models!
+        chunk_max_elems = 8_000_000
+        for group, ps, gs in active_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
             eps = float(group["eps"])
             wd = float(group["weight_decay"])
-            for p in group["params"]:
-                if p.grad is None:
+
+            # Group into same-device/fp32 byte-bounded chunks
+            chunks: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
+            cur_p: list[torch.Tensor] = []
+            cur_g: list[torch.Tensor] = []
+            cur_elems = 0
+            cur_dev: torch.device | None = None
+            for p, g in zip(ps, gs, strict=True):
+                if p.dtype != torch.float32:
+                    self._step_single(p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd)
                     continue
-                g = p.grad.float()
-                if not torch.isfinite(g).all():
-                    continue
-                st = self.state[p]
-                if not st:
-                    st["step"] = 0
-                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                    if p.ndim >= 2 and min(p.shape) >= 32:
-                        st["factored"] = True
-                        st["v_row"] = torch.zeros(
-                            p.shape[:-1], device=p.device, dtype=torch.float32
-                        )
-                        st["v_col"] = torch.zeros(
-                            p.shape[:-2] + (p.shape[-1],), device=p.device, dtype=torch.float32
-                        )
+                ne = int(p.numel())
+                if cur_p and (cur_dev != p.device or cur_elems + ne > chunk_max_elems):
+                    chunks.append((cur_p, cur_g))
+                    cur_p, cur_g, cur_elems = [], [], 0
+                cur_p.append(p)
+                cur_g.append(g)
+                cur_elems += ne
+                cur_dev = p.device
+            if cur_p:
+                chunks.append((cur_p, cur_g))
+
+            for c_ps, c_gs in chunks:
+                ms: list[torch.Tensor] = []
+                sts: list[dict[str, Any]] = []
+                for p in c_ps:
+                    st = self._init_param_state(p)
+                    st["step"] += 1
+                    sts.append(st)
+                    ms.append(st["exp_avg"])
+
+                torch._foreach_lerp_(ms, c_gs, 1.0 - b1)
+
+                # Faster than _foreach_pow(2.0): exact x * x multiply
+                g2s = torch._foreach_mul(c_gs, c_gs)
+                dense_vs: list[torch.Tensor] = []
+                dense_g2s: list[torch.Tensor] = []
+                fact_vrs: list[torch.Tensor] = []
+                fact_vcs: list[torch.Tensor] = []
+                fact_grs: list[torch.Tensor] = []
+                fact_gcs: list[torch.Tensor] = []
+                for st, g2 in zip(sts, g2s, strict=True):
+                    if st["factored"]:
+                        fact_vrs.append(st["v_row"])
+                        fact_vcs.append(st["v_col"])
+                        fact_grs.append(g2.mean(dim=-1))
+                        fact_gcs.append(g2.mean(dim=-2))
                     else:
-                        st["factored"] = False
-                        st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                        dense_vs.append(st["exp_avg_sq"])
+                        dense_g2s.append(g2)
+                del g2s
+                if dense_vs:
+                    torch._foreach_lerp_(dense_vs, dense_g2s, 1.0 - b2)
+                if fact_vrs:
+                    torch._foreach_lerp_(fact_vrs, fact_grs, 1.0 - b2)
+                    torch._foreach_lerp_(fact_vcs, fact_gcs, 1.0 - b2)
+                del dense_g2s, fact_grs, fact_gcs
 
-                st["step"] += 1
-                step_i = int(st["step"])
-                m = st["exp_avg"]
-                m.mul_(b1).add_(g, alpha=1.0 - b1)
+                wd_factor = (1.0 - lr * wd) if wd > 0.0 else 1.0
+                by_step: dict[
+                    int, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]
+                ] = {}
+                dense_wd_ps: list[torch.Tensor] = []
+                for p, g, m, st in zip(c_ps, c_gs, ms, sts, strict=True):
+                    step_i = int(st["step"])
+                    bc1 = 1.0 - b1**step_i
+                    bc2 = 1.0 - b2**step_i
+                    pos = (m * g) > 0.0
+                    c_scale = (
+                        pos.sum()
+                        .to(dtype=torch.float32)
+                        .div_(float(max(pos.numel(), 1)))
+                        .clamp_min_(1e-3)
+                    )
+                    if st["factored"]:
+                        vr = st["v_row"]
+                        vc = st["v_col"]
+                        r_mean = vr.mean(dim=-1, keepdim=True).clamp_min(1e-12)
+                        vr_s = (vr / (r_mean * bc2)).sqrt()
+                        vc_s = vc.sqrt()
+                        if (
+                            _HAS_TRITON_OPT
+                            and p.is_cuda
+                            and p.ndim == 2
+                            and p.is_contiguous()
+                            and m.is_contiguous()
+                            and g.is_contiguous()
+                        ):
+                            n_rows, n_cols = int(p.shape[0]), int(p.shape[1])
+                            n_total = n_rows * n_cols
+                            block = 1024
+                            grid = ((n_total + block - 1) // block,)
+                            _factored_cautious_update_2d_kernel[grid](
+                                p,
+                                m,
+                                g,
+                                vr_s.contiguous(),
+                                vc_s.contiguous(),
+                                c_scale,
+                                n_total,
+                                n_cols,
+                                wd_factor,
+                                -lr / bc1,
+                                eps,
+                                BLOCK=block,
+                                num_warps=4,
+                            )
+                            continue
+                        m_caut = torch.where(pos, m, 0.0)
+                        denom = (vr_s.unsqueeze(-1) * vc_s.unsqueeze(-2)).add_(eps).mul_(c_scale)
+                    else:
+                        m_caut = torch.where(pos, m, 0.0)
+                        denom = (st["exp_avg_sq"] / bc2).sqrt().add_(eps).mul_(c_scale)
+                    if wd > 0.0:
+                        dense_wd_ps.append(p)
+                    bucket = by_step.setdefault(step_i, ([], [], []))
+                    bucket[0].append(p)
+                    bucket[1].append(m_caut)
+                    bucket[2].append(denom)
 
-                # Cautious sign-aligned update mask (Liang et al. 2024)
-                c_mask = (m * g > 0.0).float()
-                c_scale = c_mask.mean().clamp_min(1e-3)
-                m_caut = m * (c_mask / c_scale)
+                if dense_wd_ps:
+                    torch._foreach_mul_(dense_wd_ps, wd_factor)
+                for step_i, (b_ps, b_nums, b_dens) in by_step.items():
+                    bc1 = 1.0 - b1**step_i
+                    torch._foreach_addcdiv_(b_ps, b_nums, b_dens, value=-lr / bc1)
+                del by_step
 
-                g2 = g.square()
-                if st["factored"]:
-                    vr = st["v_row"]
-                    vc = st["v_col"]
-                    vr.mul_(b2).add_(g2.mean(dim=-1), alpha=1.0 - b2)
-                    vc.mul_(b2).add_(g2.mean(dim=-2), alpha=1.0 - b2)
-                    r_mean = vr.mean(dim=-1, keepdim=True).clamp_min(1e-12)
-                    v_hat = (vr.unsqueeze(-1) * vc.unsqueeze(-2)) / r_mean.unsqueeze(-1)
-                else:
-                    v = st["exp_avg_sq"]
-                    v.mul_(b2).add_(g2, alpha=1.0 - b2)
-                    v_hat = v
-
-                bc1 = 1.0 - b1**step_i
-                bc2 = 1.0 - b2**step_i
-                denom = (v_hat / bc2).sqrt().add_(eps)
-                if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.addcdiv_(m_caut, denom, value=-lr / bc1)
         return loss

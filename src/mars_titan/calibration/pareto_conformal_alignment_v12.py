@@ -23,6 +23,7 @@ to FP32 outputs):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,584 @@ from mars_titan.models.baselines.master_cross_stock_sota import (
     QUANTILE_LEVELS_9,
     _average_ranks_np,
 )
+
+
+def _fast_average_ranks_f32(values: np.ndarray) -> np.ndarray:
+    """Bit-exact average ranks in FP32 using SIMD quicksort (ties receive identical mid-ranks)."""
+    arr = np.asarray(values, dtype=np.float32)
+    count = arr.size
+    if count == 0:
+        return np.empty(0, dtype=np.float32)
+    # Quicksort (SIMD vqsort) is 2.5-4x faster than mergesort and produces bit-exact mid-ranks
+    # on all finite arrays (every tied element receives identical average rank). When non-finite
+    # values (NaNs) are present, fall back to stable mergesort to match `_average_ranks_np` exactly.
+    kind = "quicksort" if bool(np.isfinite(arr).all()) else "mergesort"
+    order = np.argsort(arr, kind=kind)
+    ordered = arr[order]
+    ranks = np.empty(count, dtype=np.float32)
+    if count == 1 or bool(np.all(ordered[1:] != ordered[:-1])):
+        ranks[order] = np.arange(1, count + 1, dtype=np.float32)
+        return ranks
+    first = np.empty(count, dtype=bool)
+    first[0] = True
+    first[1:] = ordered[1:] != ordered[:-1]
+    starts = np.flatnonzero(first)
+    ends = np.empty(len(starts), dtype=np.int64)
+    ends[:-1] = starts[1:]
+    ends[-1:] = count
+    ranks[order] = (((starts + 1 + ends) / 2.0)[np.cumsum(first) - 1]).astype(np.float32)
+    return ranks
+
+
+def _fast_rank_ic_prepped(prediction: np.ndarray, ly: np.ndarray, n_y: float) -> float:
+    """Bit-exact mirror of `online_aggregator._rank_ic_prepped` using `_fast_average_ranks_f32`."""
+    pred = np.asarray(prediction, dtype=np.float32)
+    if pred.size < 2 or pred.size != ly.size or n_y <= 0.0:
+        return float("nan")
+    r_p = _fast_average_ranks_f32(pred)
+    lp = r_p - np.float32(np.mean(r_p, dtype=np.float32))
+    n_p = float(np.sum(lp * lp, dtype=np.float32))
+    denom = math.sqrt(n_p * n_y)
+    if denom <= 0.0 or not math.isfinite(denom):
+        return float("nan")
+    num = float(np.sum(lp * ly, dtype=np.float32))
+    val = num / denom
+    return float(max(-1.0, min(1.0, val))) if math.isfinite(val) else float("nan")
+
+
+def _normalize_adv_usd_fast(liquidity: np.ndarray | None, n: int) -> np.ndarray:
+    """Exact pure-NumPy mirror of `granular_evaluator._normalize_adv_usd` (avoids scipy import)."""
+    if liquidity is None:
+        return np.full(n, 1e7, dtype=np.float64)
+    l_raw = np.nan_to_num(np.asarray(liquidity, dtype=np.float64), nan=0.0)
+    l_med = float(np.median(l_raw)) if len(l_raw) else 0.0
+    if l_med > 50.0:
+        return np.clip(l_raw, 1e4, 1e12)
+    if l_med >= 6.0:
+        return np.exp(np.clip(l_raw, 8.0, 25.0))
+    return 1e7 * np.exp(np.clip(l_raw, -4.0, 4.0))
+
+
+def _weighted_quantiles_1d(
+    values: np.ndarray, weights: np.ndarray, qs: Sequence[float]
+) -> list[float]:
+    """Exact finite-sample weighted quantiles in FP64 with a single mergesort across all `qs`."""
+    v = np.asarray(values, dtype=np.float64).reshape(-1)
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    fin = np.isfinite(v) & np.isfinite(w) & (w > 0.0)
+    if not np.any(fin):
+        return [0.0 for _ in qs]
+    v = v[fin]
+    w = w[fin]
+    order = np.argsort(v, kind="mergesort")
+    v_s = v[order]
+    w_s = w[order]
+    cdf = np.cumsum(w_s)
+    total = float(cdf[-1])
+    if total <= 0.0:
+        med = float(np.median(v_s))
+        return [med for _ in qs]
+    cdf = cdf / total
+    n_m1 = len(v_s) - 1
+    out: list[float] = []
+    for q in qs:
+        q_c = float(np.clip(q, 1e-4, 1.0 - 1e-4))
+        idx = int(np.searchsorted(cdf, q_c, side="left"))
+        idx = min(max(idx, 0), n_m1)
+        out.append(float(v_s[idx]))
+    return out
+
+
+def _compact_asset_codes(
+    aid: np.ndarray,
+    bounds: Sequence[tuple[int, int]],
+) -> tuple[np.ndarray, int, bool]:
+    """Map arbitrary int64 asset_ids to compact [0..U-1] codes and detect per-session uniqueness."""
+    if len(aid) == 0:
+        return np.empty(0, dtype=np.int64), 0, True
+    _, codes = np.unique(aid, return_inverse=True)
+    codes = np.asarray(codes, dtype=np.int64)
+    n_unique = int(codes.max()) + 1
+    unique_per_sess = True
+    stamp = np.full(n_unique, -1, dtype=np.int32)
+    for s_idx, (lo, hi) in enumerate(bounds):
+        if hi <= lo + 1:
+            continue
+        cs = codes[lo:hi]
+        # Fast O(N) C check for strictly sorted unique IDs (true for >99% of real sessions)
+        if bool(np.all(cs[1:] > cs[:-1])):
+            continue
+        # General O(N) duplicate check without sorting
+        stamp[cs] = s_idx
+        if int(np.count_nonzero(stamp == s_idx)) != (hi - lo):
+            unique_per_sess = False
+            break
+    return codes, n_unique, unique_per_sess
+
+
+class _PrecomputedCSPanel:
+    """Reusable per-session statistics for fast exact 72-config Pareto grid search."""
+
+    def __init__(self, arr: Mapping[str, np.ndarray]) -> None:
+        from mars_titan.evaluation import factor_neutralization as fn
+
+        self.pred = np.asarray(arr["pred"], dtype=np.float64)
+        self.vol = np.maximum(np.asarray(arr["vol"], dtype=np.float64), 1e-4)
+        self.adv = np.maximum(np.asarray(arr["adv"], dtype=np.float64), 1.0)
+        self.aid = np.asarray(arr["aid"], dtype=np.int64)
+        self.bounds = [(int(r[0]), int(r[1])) for r in np.asarray(arr["bounds"], dtype=np.int64)]
+        self.n_rows = len(self.pred)
+        self.aid_codes, self.n_unique, self.unique_per_sess = _compact_asset_codes(
+            self.aid, self.bounds
+        )
+        self.pred_clean = np.nan_to_num(self.pred, nan=0.0, posinf=0.0, neginf=0.0)
+        self.raw_means = np.zeros(len(self.bounds), dtype=np.float64)
+        self.v_rel: list[np.ndarray] = []
+        self.a_rel: list[np.ndarray] = []
+        self.inv_sqrt_v_rel: list[np.ndarray] = []
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            if hi <= lo:
+                empty = np.empty(0, dtype=np.float64)
+                self.v_rel.append(empty)
+                self.a_rel.append(empty)
+                self.inv_sqrt_v_rel.append(empty)
+                continue
+            self.raw_means[s_idx] = float(np.mean(self.pred_clean[lo:hi]))
+            vs = self.vol[lo:hi]
+            as_ = self.adv[lo:hi]
+            vr = np.clip(vs / max(float(np.median(vs)), 1e-4), 0.25, 4.0)
+            ar = np.clip(as_ / max(float(np.median(as_)), 1.0), 0.1, 10.0)
+            self.v_rel.append(vr)
+            self.a_rel.append(ar)
+            self.inv_sqrt_v_rel.append(1.0 / np.sqrt(vr))
+
+        self._exp_arr: np.ndarray | None = None
+        if "exp" in arr and arr["exp"] is not None:
+            exp_arr = np.asarray(arr["exp"], dtype=np.float64)
+            if exp_arr.ndim == 2 and exp_arr.shape[0] == self.n_rows:
+                self._exp_arr = exp_arr
+        self._fn = fn
+        # Cache per-gamma_neut: list of (p_z, r_z_scaled) per session
+        self._by_gamma: dict[float, list[tuple[np.ndarray, np.ndarray]]] = {}
+        # Cache per-(psi_adv, psi_vol): list of speed_factor per session
+        self._by_psi: dict[tuple[float, float], list[np.ndarray]] = {}
+
+    def _get_gamma_slices(self, gamma_neut: float) -> list[tuple[np.ndarray, np.ndarray]]:
+        key = float(gamma_neut)
+        cached = self._by_gamma.get(key)
+        if cached is not None:
+            return cached
+        if key > 0.0 and self._exp_arr is not None:
+            pred_work = self._fn.neutralize_sessions(
+                self.pred_clean, self._exp_arr, self.bounds, ridge_lambda=1.0, gamma=key
+            )
+            pred_work = np.nan_to_num(pred_work, nan=0.0, posinf=0.0, neginf=0.0)
+        else:
+            pred_work = self.pred_clean
+        slices: list[tuple[np.ndarray, np.ndarray]] = []
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            if hi <= lo:
+                empty = np.empty(0, dtype=np.float64)
+                slices.append((empty, empty))
+                continue
+            ps = pred_work[lo:hi]
+            sd_p = float(np.std(ps))
+            p_z = (ps - float(np.mean(ps))) / max(sd_p, 1e-8)
+            r = _average_ranks_np(ps)
+            r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
+            slices.append((p_z, r_z * self.inv_sqrt_v_rel[s_idx]))
+        self._by_gamma[key] = slices
+        return slices
+
+    def _get_psi_factors(self, psi_adv: float, psi_vol: float) -> list[np.ndarray]:
+        key = (float(psi_adv), float(psi_vol))
+        cached = self._by_psi.get(key)
+        if cached is not None:
+            return cached
+        factors: list[np.ndarray] = []
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            if hi <= lo:
+                factors.append(np.empty(0, dtype=np.float64))
+                continue
+            if psi_adv == 0.0 and psi_vol == 0.0:
+                factors.append(np.ones(hi - lo, dtype=np.float64))
+            else:
+                factors.append((self.a_rel[s_idx] ** psi_adv) * (self.v_rel[s_idx] ** (-psi_vol)))
+        self._by_psi[key] = factors
+        return factors
+
+    def transform_cs(
+        self,
+        *,
+        mix_rank: float,
+        alpha0: float,
+        psi_adv: float,
+        psi_vol: float,
+        deadband: float,
+        gamma_neut: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact FP64 vectorized causal inertia + L1 deadband (0.0 ULP vs dict loop)."""
+        out = np.zeros(self.n_rows, dtype=np.float64)
+        gamma_slices = self._get_gamma_slices(gamma_neut)
+        psi_factors = self._get_psi_factors(psi_adv, psi_vol)
+        one_minus_mix = 1.0 - float(mix_rank)
+        mr = float(mix_rank)
+        a0 = float(alpha0)
+        db = float(deadband)
+
+        if self.unique_per_sess:
+            prev_arr = np.full(self.n_unique, np.nan, dtype=np.float64)
+            for s_idx, (lo, hi) in enumerate(self.bounds):
+                if hi <= lo:
+                    continue
+                p_z, r_z_v = gamma_slices[s_idx]
+                if mr == 0.0:
+                    target = p_z
+                else:
+                    target = one_minus_mix * p_z + mr * r_z_v
+                speed = np.clip(a0 * psi_factors[s_idx], 0.12, 1.0)
+                codes_s = self.aid_codes[lo:hi]
+                pv = prev_arr[codes_s]
+                has_prev = ~np.isnan(pv)
+                pv_safe = np.where(has_prev, pv, 0.0)
+                step = speed * (target - pv_safe)
+                if db > 0.0:
+                    step = np.sign(step) * np.maximum(np.abs(step) - db, 0.0)
+                smoothed = np.where(has_prev, pv_safe + step, target)
+                prev_arr[codes_s] = smoothed
+                out[lo:hi] = smoothed - float(np.mean(smoothed))
+            return out, self.raw_means.copy()
+
+        # Fallback for degenerate duplicate asset_ids within a single session
+        prev_score: dict[int, float] = {}
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            if hi <= lo:
+                continue
+            p_z, r_z_v = gamma_slices[s_idx]
+            target = p_z if mr == 0.0 else (one_minus_mix * p_z + mr * r_z_v)
+            speed = np.clip(a0 * psi_factors[s_idx], 0.12, 1.0)
+            ids = self.aid[lo:hi].tolist()
+            smoothed = np.empty_like(target)
+            for idx_i, k_id in enumerate(ids):
+                pv_f = prev_score.get(int(k_id))
+                if pv_f is None:
+                    val = float(target[idx_i])
+                else:
+                    step_f = float(speed[idx_i]) * (float(target[idx_i]) - pv_f)
+                    if db > 0.0:
+                        step_f = float(np.sign(step_f) * max(abs(step_f) - db, 0.0))
+                    val = pv_f + step_f
+                smoothed[idx_i] = val
+                prev_score[int(k_id)] = val
+            out[lo:hi] = smoothed - float(np.mean(smoothed))
+        return out, self.raw_means.copy()
+
+
+class _FastParetoGridEvaluator:
+    """Exact FP64 vectorized Dim2 RankIC + Dim6 Net Sharpe/MaxDD scorer for `fit()` grid search.
+
+    Reproduces `evaluate_granular_six_dimensions` (`rank_ic_mean`, `net_sharpe_1x`,
+    `net_sharpe_2x`, `max_drawdown_1x`) bit-for-bit while precomputing target ranks,
+    normalized ADV/vol, compact asset IDs, and exited-asset transitions ONCE instead of 72x.
+    """
+
+    def __init__(
+        self,
+        *,
+        y: np.ndarray,
+        bounds: list[tuple[int, int]],
+        volatility: np.ndarray,
+        liquidity: np.ndarray,
+        aid_codes: np.ndarray,
+        n_unique: int,
+        unique_per_sess: bool,
+        market: str,
+    ) -> None:
+        from mars_titan.evaluation import online_aggregator as oa
+
+        self._oa = oa
+        self.y = np.asarray(y, dtype=np.float64)
+        self.bounds = bounds
+        self.n_rows = len(self.y)
+        self.aid_codes = aid_codes
+        self.n_unique = n_unique
+        self.unique_per_sess = unique_per_sess
+        self.market = market
+
+        # Precompute target ranks ONCE for every session with hi - lo >= 10
+        self.prepped_targets: list[tuple[int, int, np.ndarray, float]] = []
+        for lo, hi in bounds:
+            if hi - lo >= 10:
+                ly, n_y = oa._prep_target_ranks(self.y[lo:hi])
+                self.prepped_targets.append((lo, hi, ly, n_y))
+
+        # Exact vol_all & adv_usd matching granular_evaluator.py:829-839
+        v_raw = np.nan_to_num(np.asarray(volatility, dtype=np.float64), nan=0.02)
+        if self.n_rows > 0 and (float(np.min(v_raw)) < 0.0 or float(np.median(v_raw)) > 0.25):
+            self.vol_all = 0.02 * np.exp(0.5 * np.clip(v_raw, -3.0, 3.0))
+        else:
+            self.vol_all = np.clip(v_raw, 0.003, 0.25)
+        self.adv_usd = np.maximum(_normalize_adv_usd_fast(liquidity, self.n_rows), 1e4)
+
+        self.spread_rate = 5.0 * 1e-4
+        self.impact_eta = 0.15
+        self.aum_usd = 50.0 * 1e6
+        self.stamp_rate = (10.0 * 1e-4) if market == "CN" else 0.0
+        self.lock_slip_rate = (50.0 * 1e-4) if market == "CN" else 0.0
+        self.locked_slices: list[np.ndarray | None] = [
+            (np.abs(self.y[lo:hi]) >= 0.098) if market == "CN" else None for lo, hi in bounds
+        ]
+        # Precompute per-session target/cost arrays & prepped target ranks ONCE
+        self.y_slices = [self.y[lo:hi] for lo, hi in bounds]
+        self.codes_slices = [aid_codes[lo:hi] for lo, hi in bounds]
+        self.aum_over_adv_slices = [self.aum_usd / self.adv_usd[lo:hi] for lo, hi in bounds]
+        self.eta_vol_slices = [self.impact_eta * self.vol_all[lo:hi] for lo, hi in bounds]
+        self.prepped_by_sess: list[tuple[np.ndarray, float] | None] = []
+        for lo, hi in bounds:
+            if hi - lo >= 10:
+                self.prepped_by_sess.append(oa._prep_target_ranks(self.y[lo:hi]))
+            else:
+                self.prepped_by_sess.append(None)
+
+        # Precompute exact exited-asset transitions (depends ONLY on aid & bounds!)
+        self.exited_info: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
+        if unique_per_sess and n_unique > 0:
+            prev_active = np.zeros(n_unique, dtype=bool)
+            prev_codes = np.empty(0, dtype=np.int64)
+            prev_vol = np.full(n_unique, 0.02, dtype=np.float64)
+            prev_adv = np.full(n_unique, 1e7, dtype=np.float64)
+            cur_flag = np.zeros(n_unique, dtype=bool)
+            for lo, hi in bounds:
+                codes_s = aid_codes[lo:hi]
+                if len(prev_codes) > 0:
+                    cur_flag[codes_s] = True
+                    ex_mask = ~cur_flag[prev_codes]
+                    if np.any(ex_mask):
+                        ex_c = prev_codes[ex_mask].copy()
+                        self.exited_info.append(
+                            (
+                                ex_c,
+                                (self.impact_eta * prev_vol[ex_c]).copy(),
+                                (self.aum_usd / prev_adv[ex_c]).copy(),
+                            )
+                        )
+                    else:
+                        self.exited_info.append(None)
+                    cur_flag[codes_s] = False
+                    prev_active[prev_codes] = False
+                else:
+                    self.exited_info.append(None)
+                prev_codes = codes_s
+                if len(codes_s) > 0:
+                    prev_active[codes_s] = True
+                    prev_vol[codes_s] = self.vol_all[lo:hi]
+                    prev_adv[codes_s] = self.adv_usd[lo:hi]
+
+    def rank_ic_mean(self, pred: np.ndarray) -> float:
+        ics: list[float] = []
+        for lo, hi, ly, n_y in self.prepped_targets:
+            ric = _fast_rank_ic_prepped(pred[lo:hi], ly, n_y)
+            if math.isfinite(ric):
+                ics.append(ric)
+        return float(np.mean(ics)) if ics else 0.0
+
+    def score_candidate(self, pred: np.ndarray) -> tuple[float, float, float, float]:
+        """Return exact (rank_ic_mean, net_sharpe_1x, net_sharpe_2x, max_drawdown_1x)."""
+        n_sess = len(self.bounds)
+        if n_sess == 0:
+            return 0.0, 0.0, 0.0, 0.0
+
+        ics: list[float] = []
+        g_arr = np.empty(n_sess, dtype=np.float64)
+        c_arr = np.empty(n_sess, dtype=np.float64)
+        prev_w = np.zeros(self.n_unique, dtype=np.float64)
+        spread_rate = self.spread_rate
+        stamp_rate = self.stamp_rate
+        lock_slip_rate = self.lock_slip_rate
+
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            ps = pred[lo:hi]
+            prep = self.prepped_by_sess[s_idx]
+            if prep is not None:
+                ric = _fast_rank_ic_prepped(ps, prep[0], prep[1])
+                if math.isfinite(ric):
+                    ics.append(ric)
+            if hi > lo:
+                z = ps - np.mean(ps)
+                s_abs = float(np.sum(np.abs(z)))
+                wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
+            else:
+                wt = np.empty(0, dtype=np.float64)
+            yt = self.y_slices[s_idx]
+            codes_s = self.codes_slices[s_idx]
+
+            g_arr[s_idx] = float(np.dot(wt, yt))
+            w_prev_al = prev_w[codes_s]
+            dw_act = np.abs(wt - w_prev_al)
+
+            ex_rec = self.exited_info[s_idx]
+            if ex_rec is not None:
+                ex_c, ex_eta_vol, ex_aum_over_adv = ex_rec
+                ex_w = prev_w[ex_c]
+                ex_dw = np.abs(ex_w)
+                ex_part = np.clip(ex_dw * ex_aum_over_adv, 0.0, 1.0)
+                ex_c_spread = float(np.sum(ex_dw)) * spread_rate
+                ex_c_stamp = (
+                    float(np.sum(np.maximum(ex_w, 0.0))) * stamp_rate if stamp_rate > 0.0 else 0.0
+                )
+                ex_c_imp = float(np.sum(ex_dw * ex_eta_vol * np.sqrt(ex_part)))
+                prev_w[ex_c] = 0.0
+            else:
+                ex_c_spread = 0.0
+                ex_c_stamp = 0.0
+                ex_c_imp = 0.0
+
+            prev_w[codes_s] = wt
+
+            part = np.clip(dw_act * self.aum_over_adv_slices[s_idx], 0.0, 1.0)
+            c_spread = float(np.sum(dw_act)) * spread_rate + ex_c_spread
+            if stamp_rate > 0.0:
+                c_stamp = float(np.sum(np.maximum(w_prev_al - wt, 0.0))) * stamp_rate + ex_c_stamp
+            else:
+                c_stamp = 0.0
+            locked = self.locked_slices[s_idx]
+            c_lock = (
+                float(np.sum(dw_act[locked])) * lock_slip_rate
+                if (locked is not None and lock_slip_rate > 0.0)
+                else 0.0
+            )
+            c_imp = float(np.sum(dw_act * self.eta_vol_slices[s_idx] * np.sqrt(part))) + ex_c_imp
+            c_arr[s_idx] = c_spread + c_stamp + c_lock + c_imp
+
+        ric_mean = float(np.mean(ics)) if ics else 0.0
+        net1 = g_arr - c_arr
+        net2 = g_arr - 2.0 * c_arr
+        sqrt_ppy = math.sqrt(252.0)
+
+        def _sr(r_s: np.ndarray) -> float:
+            sd = float(np.std(r_s, ddof=1)) if len(r_s) > 1 else 0.0
+            return float(np.mean(r_s) / sd * sqrt_ppy) if sd > 1e-12 else 0.0
+
+        eq = np.cumsum(net1)
+        peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
+        dd = peak - eq
+        max_dd = float(dd.max()) if len(dd) else 0.0
+        return ric_mean, _sr(net1), _sr(net2), max_dd
+
+    def score_cs_fused(
+        self,
+        panel: _PrecomputedCSPanel,
+        *,
+        mix_rank: float,
+        alpha0: float,
+        psi_adv: float,
+        psi_vol: float,
+        deadband: float,
+        gamma_neut: float,
+    ) -> tuple[float, float, float, float]:
+        """Single-pass fused CS transform + Dim2/Dim6 exact scoring (zero full-panel alloc!)."""
+        n_sess = len(self.bounds)
+        if n_sess == 0:
+            return 0.0, 0.0, 0.0, 0.0
+        gamma_slices = panel._get_gamma_slices(gamma_neut)
+        psi_factors = panel._get_psi_factors(psi_adv, psi_vol)
+        mr = float(mix_rank)
+        one_minus_mix = 1.0 - mr
+        a0 = float(alpha0)
+        db = float(deadband)
+        no_smooth = a0 == 1.0 and psi_adv == 0.0 and psi_vol == 0.0 and db == 0.0
+
+        ics: list[float] = []
+        g_arr = np.empty(n_sess, dtype=np.float64)
+        c_arr = np.empty(n_sess, dtype=np.float64)
+        prev_arr = np.full(self.n_unique, np.nan, dtype=np.float64) if not no_smooth else None
+        prev_w = np.zeros(self.n_unique, dtype=np.float64)
+        spread_rate = self.spread_rate
+        stamp_rate = self.stamp_rate
+        lock_slip_rate = self.lock_slip_rate
+
+        for s_idx, (lo, hi) in enumerate(self.bounds):
+            codes_s = self.codes_slices[s_idx]
+            yt = self.y_slices[s_idx]
+            if hi > lo:
+                p_z, r_z_v = gamma_slices[s_idx]
+                target = p_z if mr == 0.0 else (one_minus_mix * p_z + mr * r_z_v)
+                if prev_arr is None:
+                    ps = target - float(np.mean(target))
+                else:
+                    speed = np.clip(a0 * psi_factors[s_idx], 0.12, 1.0)
+                    pv = prev_arr[codes_s]
+                    has_prev = ~np.isnan(pv)
+                    pv_safe = np.where(has_prev, pv, 0.0)
+                    step = speed * (target - pv_safe)
+                    if db > 0.0:
+                        step = np.sign(step) * np.maximum(np.abs(step) - db, 0.0)
+                    smoothed = np.where(has_prev, pv_safe + step, target)
+                    prev_arr[codes_s] = smoothed
+                    ps = smoothed - float(np.mean(smoothed))
+                prep = self.prepped_by_sess[s_idx]
+                if prep is not None:
+                    ric = _fast_rank_ic_prepped(ps, prep[0], prep[1])
+                    if math.isfinite(ric):
+                        ics.append(ric)
+                z = ps - np.mean(ps)
+                s_abs = float(np.sum(np.abs(z)))
+                wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
+            else:
+                wt = np.empty(0, dtype=np.float64)
+
+            g_arr[s_idx] = float(np.dot(wt, yt))
+            w_prev_al = prev_w[codes_s]
+            dw_act = np.abs(wt - w_prev_al)
+
+            ex_rec = self.exited_info[s_idx]
+            if ex_rec is not None:
+                ex_c, ex_eta_vol, ex_aum_over_adv = ex_rec
+                ex_w = prev_w[ex_c]
+                ex_dw = np.abs(ex_w)
+                ex_part = np.clip(ex_dw * ex_aum_over_adv, 0.0, 1.0)
+                ex_c_spread = float(np.sum(ex_dw)) * spread_rate
+                ex_c_stamp = (
+                    float(np.sum(np.maximum(ex_w, 0.0))) * stamp_rate if stamp_rate > 0.0 else 0.0
+                )
+                ex_c_imp = float(np.sum(ex_dw * ex_eta_vol * np.sqrt(ex_part)))
+                prev_w[ex_c] = 0.0
+            else:
+                ex_c_spread = 0.0
+                ex_c_stamp = 0.0
+                ex_c_imp = 0.0
+
+            prev_w[codes_s] = wt
+
+            part = np.clip(dw_act * self.aum_over_adv_slices[s_idx], 0.0, 1.0)
+            c_spread = float(np.sum(dw_act)) * spread_rate + ex_c_spread
+            if stamp_rate > 0.0:
+                c_stamp = float(np.sum(np.maximum(w_prev_al - wt, 0.0))) * stamp_rate + ex_c_stamp
+            else:
+                c_stamp = 0.0
+            locked = self.locked_slices[s_idx]
+            c_lock = (
+                float(np.sum(dw_act[locked])) * lock_slip_rate
+                if (locked is not None and lock_slip_rate > 0.0)
+                else 0.0
+            )
+            c_imp = float(np.sum(dw_act * self.eta_vol_slices[s_idx] * np.sqrt(part))) + ex_c_imp
+            c_arr[s_idx] = c_spread + c_stamp + c_lock + c_imp
+
+        ric_mean = float(np.mean(ics)) if ics else 0.0
+        net1 = g_arr - c_arr
+        net2 = g_arr - 2.0 * c_arr
+        sqrt_ppy = math.sqrt(252.0)
+
+        def _sr(r_s: np.ndarray) -> float:
+            sd = float(np.std(r_s, ddof=1)) if len(r_s) > 1 else 0.0
+            return float(np.mean(r_s) / sd * sqrt_ppy) if sd > 1e-12 else 0.0
+
+        eq = np.cumsum(net1)
+        peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
+        dd = peak - eq
+        max_dd = float(dd.max()) if len(dd) else 0.0
+        return ric_mean, _sr(net1), _sr(net2), max_dd
 
 
 def _weighted_quantile_1d(values: np.ndarray, weights: np.ndarray, q: float) -> float:
@@ -110,19 +689,21 @@ def _fit_newton_platt_2d(
         return 0.0, 0.0
     zf = np.clip(zf[fin], -12.0, 12.0)
     yb = yb[fin]
+    zf2 = zf * zf
     p_bar = float(np.clip(np.mean(yb), 1e-4, 1.0 - 1e-4))
     a = 0.05
     b = float(np.log(p_bar / (1.0 - p_bar)))
-    n = float(len(zf))
+    inv_n = 1.0 / float(len(zf))
     for _ in range(max_iter):
         eta = np.clip(a * zf + b, -30.0, 30.0)
         p = 1.0 / (1.0 + np.exp(-eta))
         w = np.maximum(p * (1.0 - p), 1e-9)
-        g_a = float(np.dot(p - yb, zf) / n) + l2_a * a
-        g_b = float(np.mean(p - yb))
-        h_aa = float(np.dot(w, zf * zf) / n) + l2_a + 1e-8
-        h_ab = float(np.dot(w, zf) / n)
-        h_bb = float(np.mean(w)) + 1e-8
+        diff = p - yb
+        g_a = float(np.dot(diff, zf)) * inv_n + l2_a * a
+        g_b = float(np.sum(diff)) * inv_n
+        h_aa = float(np.dot(w, zf2)) * inv_n + l2_a + 1e-8
+        h_ab = float(np.dot(w, zf)) * inv_n
+        h_bb = float(np.sum(w)) * inv_n + 1e-8
         det = h_aa * h_bb - h_ab * h_ab
         if abs(det) < 1e-18:
             break
@@ -323,64 +904,15 @@ class ParetoConformalPostTrainingAligner:
         gamma_neut: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Causal factor-neutral + GP liquidity/vol-adaptive inertia + L1 no-trade band."""
-        from mars_titan.evaluation import factor_neutralization as fn
-
-        pred = np.asarray(arr["pred"], dtype=np.float64)
-        vol = np.maximum(np.asarray(arr["vol"], dtype=np.float64), 1e-4)
-        adv = np.maximum(np.asarray(arr["adv"], dtype=np.float64), 1.0)
-        aid = np.asarray(arr["aid"], dtype=np.int64)
-        bounds = [(int(r[0]), int(r[1])) for r in np.asarray(arr["bounds"], dtype=np.int64)]
-        out = np.zeros_like(pred)
-        raw_means = np.zeros(len(bounds), dtype=np.float64)
-        prev_score: dict[int, float] = {}
-
-        # Strictly causal time-t cross-sectional factor neutralization (zero lookahead!)
-        pred_work = pred
-        if gamma_neut > 0.0 and "exp" in arr and arr["exp"] is not None:
-            exp_arr = np.asarray(arr["exp"], dtype=np.float64)
-            if exp_arr.ndim == 2 and exp_arr.shape[0] == len(pred):
-                pred_work = fn.neutralize_sessions(
-                    np.nan_to_num(pred, nan=0.0, posinf=0.0, neginf=0.0),
-                    exp_arr,
-                    bounds,
-                    ridge_lambda=1.0,
-                    gamma=float(gamma_neut),
-                )
-
-        for s_idx, (lo, hi) in enumerate(bounds):
-            if hi <= lo:
-                continue
-            ps_raw = np.nan_to_num(pred[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
-            raw_means[s_idx] = float(np.mean(ps_raw))
-            ps = np.nan_to_num(pred_work[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
-            vs = vol[lo:hi]
-            as_ = adv[lo:hi]
-            ids = aid[lo:hi].tolist()
-            sd_p = float(np.std(ps))
-            p_z = (ps - float(np.mean(ps))) / max(sd_p, 1e-8)
-            r = _average_ranks_np(ps)
-            r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
-            v_rel = np.clip(vs / max(float(np.median(vs)), 1e-4), 0.25, 4.0)
-            a_rel = np.clip(as_ / max(float(np.median(as_)), 1.0), 0.1, 10.0)
-            target = (1.0 - mix_rank) * p_z + mix_rank * (r_z / np.sqrt(v_rel))
-            # GP asset-specific speed: liquid low-vol stocks react faster, illiquid high-vol slower
-            speed = np.clip(alpha0 * (a_rel**psi_adv) * (v_rel ** (-psi_vol)), 0.12, 1.0)
-
-            smoothed = np.empty_like(target)
-            for idx_i, k_id in enumerate(ids):
-                pv = prev_score.get(int(k_id))
-                if pv is None:
-                    val = float(target[idx_i])
-                else:
-                    step = float(speed[idx_i]) * (float(target[idx_i]) - pv)
-                    if deadband > 0.0:
-                        step = float(np.sign(step) * max(abs(step) - deadband, 0.0))
-                    val = pv + step
-                smoothed[idx_i] = val
-                prev_score[int(k_id)] = val
-            # Strictly zero-mean cross-sectional alpha per session
-            out[lo:hi] = smoothed - float(np.mean(smoothed))
-        return out, raw_means
+        panel = _PrecomputedCSPanel(arr)
+        return panel.transform_cs(
+            mix_rank=mix_rank,
+            alpha0=alpha0,
+            psi_adv=psi_adv,
+            psi_vol=psi_vol,
+            deadband=deadband,
+            gamma_neut=gamma_neut,
+        )
 
     @staticmethod
     def _build_causal_market_features(
@@ -450,8 +982,6 @@ class ParetoConformalPostTrainingAligner:
 
     def fit(self, cal_arr: Mapping[str, np.ndarray]) -> ParetoConformalPostTrainingAligner:
         """Fit all Pareto alignment, drift, conformal quantile, and Platt parameters on `cal`."""
-        from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
-
         cal_y = np.asarray(cal_arr["y"], dtype=np.float64)
         cal_vol = np.asarray(cal_arr["vol"], dtype=np.float64)
         cal_adv = np.asarray(cal_arr["adv"], dtype=np.float64)
@@ -462,19 +992,41 @@ class ParetoConformalPostTrainingAligner:
         # Map CRYPTO -> US for granular_evaluator cost model (0 CN stamp duty / limit-lock)
         eval_mkt = "CN" if self.market == "CN" else "US"
 
-        # 1. Measure baseline raw RankIC on `cal` to enforce hard Pareto RankIC preservation
-        raw_rep = evaluate_granular_six_dimensions(
-            y=cal_y,
-            pred=np.asarray(cal_arr["pred"], dtype=np.float64),
-            bounds=cal_bounds,
-            volatility=cal_vol,
-            liquidity=cal_adv,
-            exposures=cal_exp,
-            asset_ids=cal_aid,
-            market=eval_mkt,  # type: ignore[arg-type]
-            n_trials=1,
+        # Precompute reusable cross-sectional stats + Dim2/Dim6 exact fast scorer ONCE (not 72x!)
+        panel = _PrecomputedCSPanel(cal_arr)
+        fast_eval = (
+            _FastParetoGridEvaluator(
+                y=cal_y,
+                bounds=cal_bounds,
+                volatility=cal_vol,
+                liquidity=cal_adv,
+                aid_codes=panel.aid_codes,
+                n_unique=panel.n_unique,
+                unique_per_sess=panel.unique_per_sess,
+                market=eval_mkt,
+            )
+            if panel.unique_per_sess
+            else None
         )
-        raw_cal_ic = float(raw_rep["dim2_ranking"]["rank_ic_mean"])
+
+        # 1. Measure baseline raw RankIC on `cal` to enforce hard Pareto RankIC preservation
+        if fast_eval is not None:
+            raw_cal_ic = fast_eval.rank_ic_mean(np.asarray(cal_arr["pred"], dtype=np.float64))
+        else:
+            from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
+
+            raw_rep = evaluate_granular_six_dimensions(
+                y=cal_y,
+                pred=np.asarray(cal_arr["pred"], dtype=np.float64),
+                bounds=cal_bounds,
+                volatility=cal_vol,
+                liquidity=cal_adv,
+                exposures=cal_exp,
+                asset_ids=cal_aid,
+                market=eval_mkt,  # type: ignore[arg-type]
+                n_trials=1,
+            )
+            raw_cal_ic = float(raw_rep["dim2_ranking"]["rank_ic_mean"])
 
         # 2. Grid-search causal factor-neut + GP liquidity/vol-adaptive speed + L1 deadband on `cal`
         best_score = -1e12
@@ -489,43 +1041,71 @@ class ParetoConformalPostTrainingAligner:
             for (p_adv, p_vol) in ((0.0, 0.0), (0.15, 0.15))
             for db in (0.0, 0.08)
         ]
-        for mix_r, a0, p_adv, p_vol, db, g_n in cand_grid:
-            u_cand, rm_cand = self._transform_cs_signal(
-                cal_arr,
-                mix_rank=mix_r,
-                alpha0=a0,
-                psi_adv=p_adv,
-                psi_vol=p_vol,
-                deadband=db,
-                gamma_neut=g_n,
-            )
-            rep = evaluate_granular_six_dimensions(
-                y=cal_y,
-                pred=u_cand,
-                bounds=cal_bounds,
-                volatility=cal_vol,
-                liquidity=cal_adv,
-                exposures=cal_exp,
-                asset_ids=cal_aid,
-                market=eval_mkt,  # type: ignore[arg-type]
-                n_trials=1,
-            )
-            c_ic = float(rep["dim2_ranking"]["rank_ic_mean"])
-            c_sr1 = float(rep["dim6_economics"]["net_sharpe_1x"])
-            c_sr2 = float(rep["dim6_economics"]["net_sharpe_2x"])
-            c_dd = float(rep["dim6_economics"]["max_drawdown_1x"])
-            # Pareto penalty if smoothing sacrifices more than pareto_ic_tol of raw IC
-            ic_pen = 0.0
-            if raw_cal_ic > 0.0 and c_ic < raw_cal_ic * (1.0 - self.pareto_ic_tol):
-                ic_pen = 60.0 * (raw_cal_ic * (1.0 - self.pareto_ic_tol) - c_ic)
-            score = 0.60 * c_sr1 + 0.40 * c_sr2 + 25.0 * c_ic - 4.0 * c_dd - ic_pen
-            if score > best_score:
-                best_score = score
-                best_cfg = (mix_r, a0, p_adv, p_vol, db, g_n)
-                best_u = u_cand
-                best_raw_means = rm_cand
 
-        mix_b, a0_b, pa_b, pv_b, db_b, gn_b = best_cfg
+        if fast_eval is not None:
+            ic_floor = raw_cal_ic * (1.0 - self.pareto_ic_tol)
+            for cfg_t in cand_grid:
+                mix_r, a0, p_adv, p_vol, db, g_n = cfg_t
+                c_ic, c_sr1, c_sr2, c_dd = fast_eval.score_cs_fused(
+                    panel,
+                    mix_rank=mix_r,
+                    alpha0=a0,
+                    psi_adv=p_adv,
+                    psi_vol=p_vol,
+                    deadband=db,
+                    gamma_neut=g_n,
+                )
+                ic_pen = 60.0 * (ic_floor - c_ic) if (raw_cal_ic > 0.0 and c_ic < ic_floor) else 0.0
+                sc = 0.60 * c_sr1 + 0.40 * c_sr2 + 25.0 * c_ic - 4.0 * c_dd - ic_pen
+                if sc > best_score:
+                    best_score = sc
+                    best_cfg = cfg_t
+            mix_b, a0_b, pa_b, pv_b, db_b, gn_b = best_cfg
+            best_u, best_raw_means = panel.transform_cs(
+                mix_rank=mix_b,
+                alpha0=a0_b,
+                psi_adv=pa_b,
+                psi_vol=pv_b,
+                deadband=db_b,
+                gamma_neut=gn_b,
+            )
+        else:
+            from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
+
+            for mix_r, a0, p_adv, p_vol, db, g_n in cand_grid:
+                u_cand, rm_cand = panel.transform_cs(
+                    mix_rank=mix_r,
+                    alpha0=a0,
+                    psi_adv=p_adv,
+                    psi_vol=p_vol,
+                    deadband=db,
+                    gamma_neut=g_n,
+                )
+                rep = evaluate_granular_six_dimensions(
+                    y=cal_y,
+                    pred=u_cand,
+                    bounds=cal_bounds,
+                    volatility=cal_vol,
+                    liquidity=cal_adv,
+                    exposures=cal_exp,
+                    asset_ids=cal_aid,
+                    market=eval_mkt,  # type: ignore[arg-type]
+                    n_trials=1,
+                )
+                c_ic = float(rep["dim2_ranking"]["rank_ic_mean"])
+                c_sr1 = float(rep["dim6_economics"]["net_sharpe_1x"])
+                c_sr2 = float(rep["dim6_economics"]["net_sharpe_2x"])
+                c_dd = float(rep["dim6_economics"]["max_drawdown_1x"])
+                ic_pen = 0.0
+                if raw_cal_ic > 0.0 and c_ic < raw_cal_ic * (1.0 - self.pareto_ic_tol):
+                    ic_pen = 60.0 * (raw_cal_ic * (1.0 - self.pareto_ic_tol) - c_ic)
+                score = 0.60 * c_sr1 + 0.40 * c_sr2 + 25.0 * c_ic - 4.0 * c_dd - ic_pen
+                if score > best_score:
+                    best_score = score
+                    best_cfg = (mix_r, a0, p_adv, p_vol, db, g_n)
+                    best_u = u_cand
+                    best_raw_means = rm_cand
+            mix_b, a0_b, pa_b, pv_b, db_b, gn_b = best_cfg
 
         # 3. Fit positive scalar amplitude beta_cs > 0 on demeaned `cal` returns (rank-preserving)
         y_dm = np.empty_like(cal_y)
@@ -647,7 +1227,16 @@ class ParetoConformalPostTrainingAligner:
                 )
                 s_v_all = self._hybrid_scale(cal_arr, gamma_vol, q_beta=0.0, use_iqr_hybrid=False)
                 q_va_q = np.empty((len(cal_y) - cut_q, 9), dtype=np.float64)
-                q_va_v = np.empty((len(cal_y) - cut_q, 9), dtype=np.float64)
+                # Single sort for all 9 vol-scaled quantiles (9x fewer mergesorts!)
+                c_tr_v_all = _weighted_quantiles_1d(
+                    (cal_y[:cut_q] - y_hat_cal[:cut_q]) / s_v_all[:cut_q],
+                    row_w[:cut_q],
+                    QUANTILE_LEVELS_9,
+                )
+                q_va_v = (
+                    y_hat_cal[cut_q:, None]
+                    + np.asarray(c_tr_v_all, dtype=np.float64)[None, :] * s_v_all[cut_q:, None]
+                )
                 for k_i, tau in enumerate(QUANTILE_LEVELS_9):
                     b_tr_q = y_hat_cal[:cut_q] + q_beta * raw_spread[:cut_q, k_i]
                     c_tr_q = _weighted_quantile_1d(
@@ -658,10 +1247,6 @@ class ParetoConformalPostTrainingAligner:
                         + q_beta * raw_spread[cut_q:, k_i]
                         + c_tr_q * s_q_all[cut_q:]
                     )
-                    c_tr_v = _weighted_quantile_1d(
-                        (cal_y[:cut_q] - y_hat_cal[:cut_q]) / s_v_all[:cut_q], row_w[:cut_q], tau
-                    )
-                    q_va_v[:, k_i] = y_hat_cal[cut_q:] + c_tr_v * s_v_all[cut_q:]
                 crps_q = _pinball_crps_fast(q_va_q, cal_y[cut_q:])
                 crps_v = _pinball_crps_fast(q_va_v, cal_y[cut_q:])
                 if crps_v + 1e-6 < crps_q:
@@ -679,14 +1264,21 @@ class ParetoConformalPostTrainingAligner:
             cal_arr, gamma_scale, q_beta=q_beta, use_iqr_hybrid=use_iqr_hybrid
         )
 
-        c_levels: list[float] = []
-        q_cal_post = np.empty((len(cal_y), 9), dtype=np.float64)
-        for k_i, tau in enumerate(QUANTILE_LEVELS_9):
-            base_k = y_hat_cal + q_beta * raw_spread[:, k_i]
-            resid_k = (cal_y - base_k) / s_cal
-            c_k = _weighted_quantile_1d(resid_k, row_w, tau)
-            c_levels.append(c_k)
-            q_cal_post[:, k_i] = base_k + c_k * s_cal
+        if q_beta <= 0.0:
+            c_levels = _weighted_quantiles_1d((cal_y - y_hat_cal) / s_cal, row_w, QUANTILE_LEVELS_9)
+            q_cal_post = (
+                y_hat_cal[:, None]
+                + np.asarray(c_levels, dtype=np.float64)[None, :] * s_cal[:, None]
+            )
+        else:
+            c_levels = []
+            q_cal_post = np.empty((len(cal_y), 9), dtype=np.float64)
+            for k_i, tau in enumerate(QUANTILE_LEVELS_9):
+                base_k = y_hat_cal + q_beta * raw_spread[:, k_i]
+                resid_k = (cal_y - base_k) / s_cal
+                c_k = _weighted_quantile_1d(resid_k, row_w, tau)
+                c_levels.append(c_k)
+                q_cal_post[:, k_i] = base_k + c_k * s_cal
         # Exact Chernozhukov Monotonic Rearrangement
         q_cal_post = np.sort(q_cal_post, axis=-1)
 
@@ -868,34 +1460,30 @@ class ParetoConformalPostTrainingAligner:
         c_vec = np.asarray(p.c_levels, dtype=np.float64)
 
         # Static (pre-PID) calibrated quantiles match `fit()` bit-for-bit (no PID drift!)
-        q_static = np.sort(
-            y_hat[:, None] + p.q_beta * raw_spread + c_vec[None, :] * s_scale[:, None],
-            axis=-1,
-        )
+        base_q = y_hat[:, None] + p.q_beta * raw_spread
+        q_static = np.sort(base_q + c_vec[None, :] * s_scale[:, None], axis=-1)
 
-        q_out = np.empty((len(y_hat), 9), dtype=np.float64)
         y_real = np.asarray(arr["y"], dtype=np.float64) if "y" in arr else None
-
-        delta_pid = np.zeros(9, dtype=np.float64)
-        int_err = np.zeros(9, dtype=np.float64)
-        taus = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
         run_pid = bool(use_online_pid and self.enable_online_pid and y_real is not None)
 
-        for lo, hi in bounds:
-            if hi <= lo:
-                continue
-            for k_i in range(9):
-                q_out[lo:hi, k_i] = (
-                    y_hat[lo:hi]
-                    + p.q_beta * raw_spread[lo:hi, k_i]
-                    + (c_vec[k_i] + delta_pid[k_i]) * s_scale[lo:hi]
-                )
-            # Monotonic rearrangement BEFORE measuring matured coverage error
-            q_out[lo:hi, :] = np.sort(q_out[lo:hi, :], axis=-1)
-            # Strictly causal update: occurs AFTER predicting session [lo:hi] for NEXT session!
-            if run_pid and y_real is not None:
+        if not run_pid:
+            q_out = q_static.copy()
+        else:
+            assert y_real is not None
+            q_out = np.empty((len(y_hat), 9), dtype=np.float64)
+            delta_pid = np.zeros(9, dtype=np.float64)
+            int_err = np.zeros(9, dtype=np.float64)
+            taus = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
+            for lo, hi in bounds:
+                if hi <= lo:
+                    continue
+                q_blk = base_q[lo:hi, :] + (c_vec + delta_pid)[None, :] * s_scale[lo:hi, None]
+                # Monotonic rearrangement BEFORE measuring matured coverage error
+                q_blk = np.sort(q_blk, axis=-1)
+                q_out[lo:hi, :] = q_blk
+                # Strictly causal update: occurs AFTER predicting session [lo:hi] for NEXT session!
                 ys = y_real[lo:hi]
-                cov_err = np.mean(ys[:, None] <= q_out[lo:hi, :], axis=0) - taus
+                cov_err = np.mean(ys[:, None] <= q_blk, axis=0) - taus
                 int_err = 0.92 * int_err + cov_err
                 delta_pid = np.clip(
                     delta_pid - p.pid_kp * cov_err - p.pid_ki * np.tanh(0.8 * int_err),
@@ -965,12 +1553,12 @@ class GPAlphaDecayEnsembleStacker:
     def _session_standardized_and_autocorr(
         self,
         arr: Mapping[str, np.ndarray],
+        *,
+        compute_stats: bool = True,
     ) -> tuple[np.ndarray, float, np.ndarray]:
         from mars_titan.evaluation import factor_neutralization as fn
 
         pred = np.asarray(arr["pred"], dtype=np.float64)
-        y = np.asarray(arr["y"], dtype=np.float64)
-        aid = np.asarray(arr["aid"], dtype=np.int64)
         bounds = [(int(r[0]), int(r[1])) for r in np.asarray(arr["bounds"], dtype=np.int64)]
         if self.neutralize_exp and "exp" in arr and arr["exp"] is not None:
             exp_arr = np.asarray(arr["exp"], dtype=np.float64)
@@ -983,13 +1571,87 @@ class GPAlphaDecayEnsembleStacker:
                     gamma=1.0,
                 )
         z_out = np.zeros_like(pred)
+        if not compute_stats:
+            for lo, hi in bounds:
+                if hi <= lo:
+                    continue
+                ps = np.nan_to_num(pred[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
+                r = _average_ranks_np(ps)
+                r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
+                p_z = (ps - float(np.mean(ps))) / max(float(np.std(ps)), 1e-8)
+                sc = 0.5 * p_z + 0.5 * r_z
+                z_out[lo:hi] = sc - float(np.mean(sc))
+            return z_out, 0.5, np.zeros((2, len(bounds)), dtype=np.float64)
+
+        y = np.asarray(arr["y"], dtype=np.float64)
+        aid = np.asarray(arr["aid"], dtype=np.int64)
+        aid_codes, n_unique, unique_per_sess = _compact_asset_codes(aid, bounds)
         ics = np.zeros(len(bounds), dtype=np.float64)
         pnls = np.zeros(len(bounds), dtype=np.float64)
         ac_vals: list[float] = []
-        prev_map: dict[int, float] = {}
-        prev_w: dict[int, float] = {}
         cost_1x = 0.0020 if self.market == "CN" else 0.0012
 
+        if unique_per_sess and n_unique > 0:
+            prev_sc = np.zeros(n_unique, dtype=np.float64)
+            prev_w = np.zeros(n_unique, dtype=np.float64)
+            prev_present = np.zeros(n_unique, dtype=bool)
+            prev_codes = np.empty(0, dtype=np.int64)
+            cur_flag = np.zeros(n_unique, dtype=bool)
+
+            for s_idx, (lo, hi) in enumerate(bounds):
+                if hi <= lo:
+                    continue
+                ps = np.nan_to_num(pred[lo:hi], nan=0.0, posinf=0.0, neginf=0.0)
+                ys = y[lo:hi]
+                codes_s = aid_codes[lo:hi]
+                r = _average_ranks_np(ps)
+                r_z = (r - float(np.mean(r))) / max(float(np.std(r)), 1e-8)
+                p_z = (ps - float(np.mean(ps))) / max(float(np.std(ps)), 1e-8)
+                sc = 0.5 * p_z + 0.5 * r_z
+                sc = sc - float(np.mean(sc))
+                z_out[lo:hi] = sc
+
+                # Cross-sectional RankIC
+                ry = _average_ranks_np(ys)
+                ry_z = (ry - float(np.mean(ry))) / max(float(np.std(ry)), 1e-8)
+                ics[s_idx] = float(np.mean(r_z * ry_z))
+
+                # Vectorized asset-aligned lag-1 autocorrelation (alpha persistence)
+                if len(prev_codes) > 0:
+                    ov = prev_present[codes_s]
+                    if int(np.count_nonzero(ov)) >= 20:
+                        va = prev_sc[codes_s[ov]]
+                        vb = sc[ov]
+                        if float(np.std(va)) > 1e-8 and float(np.std(vb)) > 1e-8:
+                            ac_vals.append(float(np.corrcoef(va, vb)[0, 1]))
+
+                # Vectorized exact two-way turnover & net-2x-cost daily PnL
+                l1 = float(np.sum(np.abs(sc)))
+                w_now = sc / max(l1, 1e-8)
+                to = float(np.sum(np.abs(w_now - prev_w[codes_s])))
+                if len(prev_codes) > 0:
+                    cur_flag[codes_s] = True
+                    ex_mask = ~cur_flag[prev_codes]
+                    if np.any(ex_mask):
+                        to += float(np.sum(np.abs(prev_w[prev_codes[ex_mask]])))
+                    cur_flag[codes_s] = False
+                    # Clear previous session entries (O(N_prev), not O(U))
+                    prev_present[prev_codes] = False
+                    prev_w[prev_codes] = 0.0
+                    prev_sc[prev_codes] = 0.0
+                pnls[s_idx] = float(np.dot(w_now, ys)) - 2.0 * cost_1x * to
+
+                prev_codes = codes_s
+                prev_present[codes_s] = True
+                prev_sc[codes_s] = sc
+                prev_w[codes_s] = w_now
+
+            phi = float(np.clip(1.0 - (float(np.mean(ac_vals)) if ac_vals else 0.5), 0.02, 0.98))
+            return z_out, phi, np.vstack([ics, pnls])
+
+        # Fallback for degenerate duplicate asset_ids within a session
+        prev_map: dict[int, float] = {}
+        prev_w_d: dict[int, float] = {}
         for s_idx, (lo, hi) in enumerate(bounds):
             if hi <= lo:
                 continue
@@ -1003,12 +1665,10 @@ class GPAlphaDecayEnsembleStacker:
             sc = sc - float(np.mean(sc))
             z_out[lo:hi] = sc
 
-            # Cross-sectional RankIC
             ry = _average_ranks_np(ys)
             ry_z = (ry - float(np.mean(ry))) / max(float(np.std(ry)), 1e-8)
             ics[s_idx] = float(np.mean(r_z * ry_z))
 
-            # Asset-aligned lag-1 autocorrelation (alpha persistence)
             if prev_map:
                 pairs_a, pairs_b = [], []
                 for idx_i, k_id in enumerate(ids):
@@ -1021,14 +1681,13 @@ class GPAlphaDecayEnsembleStacker:
                         ac_vals.append(float(np.corrcoef(va, vb)[0, 1]))
             prev_map = {int(k_id): float(sc[idx_i]) for idx_i, k_id in enumerate(ids)}
 
-            # Approximate net-2x-cost daily PnL for time-series PnL covariance
             l1 = float(np.sum(np.abs(sc)))
             w_now = sc / max(l1, 1e-8)
             curr_w = {int(k_id): float(w_now[idx_i]) for idx_i, k_id in enumerate(ids)}
-            all_ids = set(curr_w.keys()) | set(prev_w.keys())
-            to = sum(abs(curr_w.get(k, 0.0) - prev_w.get(k, 0.0)) for k in all_ids)
+            all_ids = set(curr_w.keys()) | set(prev_w_d.keys())
+            to = sum(abs(curr_w.get(k, 0.0) - prev_w_d.get(k, 0.0)) for k in all_ids)
             pnls[s_idx] = float(np.dot(w_now, ys)) - 2.0 * cost_1x * to
-            prev_w = curr_w
+            prev_w_d = curr_w
 
         phi = float(np.clip(1.0 - (float(np.mean(ac_vals)) if ac_vals else 0.5), 0.02, 0.98))
         return z_out, phi, np.vstack([ics, pnls])
@@ -1139,7 +1798,9 @@ class GPAlphaDecayEnsembleStacker:
                 if z_pre is not None:
                     zi = z_pre[i]
                 else:
-                    zi, _, _ = self._session_standardized_and_autocorr(models_map[nm])
+                    zi, _, _ = self._session_standardized_and_autocorr(
+                        models_map[nm], compute_stats=False
+                    )
                 pred_acc += wi * zi
                 q_san = np.nan_to_num(
                     np.asarray(models_map[nm]["q"], dtype=np.float64),

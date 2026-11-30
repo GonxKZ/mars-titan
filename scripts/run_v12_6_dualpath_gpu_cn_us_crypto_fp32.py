@@ -278,21 +278,33 @@ def _train_one_dualpath(
         opt.zero_grad(set_to_none=True)
         buf_tl: list[torch.Tensor] = []
 
-        for s_idx, sess in enumerate(splits["train"]):
+        from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
+            _V12_H2D_KEYS,
+            _iter_v12_sessions_h2d,
+        )
+
+        v126_keys = (*_V12_H2D_KEYS, "asset_ids")
+        for sess in _iter_v12_sessions_h2d(splits["train"], device, keys=v126_keys, min_valid=16):
             x = _extract_session_x(sess, device)
             mac = _extract_macro(sess, device)
-            aid = sess["asset_ids"].to(device=device)
-            y1 = sess["target_returns"][:, 0].to(device=device, dtype=torch.float32)
-            hm = sess.get("horizon_mask")
-            y_ok = torch.isfinite(y1)
-            if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
-                y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
-            tv_m = sess.get("target_valid_mask")
-            if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
-                y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
-            if int(y_ok.sum()) < 16:
-                continue
-            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
+            aid = sess["asset_ids"].to(device=device, non_blocking=True)
+            y1 = sess["target_returns"][:, 0].to(
+                device=device, dtype=torch.float32, non_blocking=True
+            )
+            y_ok = sess.get("_precomputed_y_ok")
+            if not isinstance(y_ok, torch.Tensor):
+                hm = sess.get("horizon_mask")
+                y_ok = torch.isfinite(y1)
+                if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
+                    y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
+                tv_m = sess.get("target_valid_mask")
+                if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                    y_ok = y_ok & tv_m.to(
+                        device=device, dtype=torch.bool, non_blocking=True
+                    ).reshape(-1)
+                if int(y_ok.sum()) < 16:
+                    continue
+            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
             out = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
             tl = crit(out, y1_tr, mask=y_ok)
             lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1_tr, mask=y_ok)
@@ -303,16 +315,24 @@ def _train_one_dualpath(
                     loss,
                     {"task_losses": tl, "linear_aux": lin_aux, "gib_loss": out["gib_loss"]},
                 )
-            if not torch.isfinite(loss):
-                continue
             (loss / float(pool_sessions)).backward()
             buf_tl.append(tl.detach())
-            if len(buf_tl) >= pool_sessions or (s_idx + 1) == len(splits["train"]):
+            if len(buf_tl) >= pool_sessions:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
-                famo.update_logits(torch.stack(buf_tl).mean(dim=0))
+                mean_tl = torch.stack(buf_tl).mean(dim=0)
+                if bool(torch.isfinite(mean_tl).all()):
+                    famo.update_logits(mean_tl)
                 buf_tl.clear()
+        if buf_tl:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            mean_tl = torch.stack(buf_tl).mean(dim=0)
+            if bool(torch.isfinite(mean_tl).all()):
+                famo.update_logits(mean_tl)
+            buf_tl.clear()
 
         val_r = _eval_dualpath_split(
             model, splits["val"], device=device, warmup_sessions=splits["train"]

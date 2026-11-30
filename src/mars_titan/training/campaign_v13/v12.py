@@ -40,7 +40,7 @@ from mars_titan.training.campaign_v13.oom_guard import (
     run_with_oom_guard,
 )
 from mars_titan.training.campaign_v13.receipts import file_record
-from mars_titan.training.campaign_v13.sessions import plan_sessions
+from mars_titan.training.campaign_v13.sessions import plan_sessions, worst_case_session
 from mars_titan.training.campaign_v13.worker import JobOutcome, JobPaused
 
 if TYPE_CHECKING:
@@ -378,8 +378,10 @@ class V12Runner:
             host_list_max_gb=ctx.host_list_budget_gb(),
             prefetch_depth=int(ctx.knob("prefetch_depth")),
             allow_gpu_preload=False,  # these trainers read one session at a time
+            workers=int(ctx.cfg.workers),
+            on_load_ms=getattr(ctx.steps, "record_data_load", None),
         )
-        self.sample_session = splits["eval"][-1]
+        self.sample_session = worst_case_session(splits)
         self.n_assets = int(self.sample_session["target_returns"].shape[0])
         self.attempt_sessions = 0
         custom = dict(self.job.params.get("size_configs") or {})
@@ -866,12 +868,14 @@ def run_v12_6_job(ctx: JobContext) -> JobOutcome:
         host_list_max_gb=ctx.host_list_budget_gb(),
         prefetch_depth=int(ctx.knob("prefetch_depth")),
         allow_gpu_preload=False,
+        workers=int(ctx.cfg.workers),
+        on_load_ms=getattr(ctx.steps, "record_data_load", None),
     )
     custom = job.params.get("cfg")
     cfg = _config_class()(**custom) if custom else None
     d_model = int(cfg.d_model) if cfg is not None else 256
     n_train = len(splits["train"])
-    n_assets = int(splits["eval"][-1]["target_returns"].shape[0])
+    n_assets = int(worst_case_session(splits)["target_returns"].shape[0])
     ctx.kernels.gate(
         n=n_assets,
         d=d_model,
@@ -961,11 +965,13 @@ def run_v12_7_job(ctx: JobContext) -> JobOutcome:
         host_list_max_gb=ctx.host_list_budget_gb(),
         prefetch_depth=int(ctx.knob("prefetch_depth")),
         allow_gpu_preload=False,
+        workers=int(ctx.cfg.workers),
+        on_load_ms=getattr(ctx.steps, "record_data_load", None),
     )
     fn = v127._train_dfl_model
     accepted = inspect.signature(fn).parameters
     n_train = len(splits["train"])
-    n_assets = int(splits["eval"][-1]["target_returns"].shape[0])
+    n_assets = int(worst_case_session(splits)["target_returns"].shape[0])
     ctx.kernels.gate(
         n=n_assets,
         d=384,

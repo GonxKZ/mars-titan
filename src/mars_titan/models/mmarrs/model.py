@@ -141,11 +141,22 @@ class _TabMTechnicalSkip(nn.Module):
         self.skip_scale = nn.Parameter(torch.full((), 0.15, dtype=torch.float32))
 
     def forward(self, tech_x: torch.Tensor) -> torch.Tensor:
-        # [N, F] -> [N, K, F] mediante adaptadores BatchEnsemble de rango 1
+        # Factored BatchEnsemble GEMM: evita materializar [N, K, F] (~1.5-2.7 GiB en V14)
+        # y aplica linealidad de fc2: mean_k(fc2(h_k)) == fc2(mean_k(h_k)) (K x menos FLOPs).
         xn = self.in_norm(tech_x)
-        x_k = xn.unsqueeze(1) * self.r_in.to(dtype=xn.dtype).unsqueeze(0)
-        h_k = F.silu(self.fc1(x_k)) * self.s_mid.to(dtype=xn.dtype).unsqueeze(0)
-        out = self.fc2(h_k).mean(dim=1)
+        lead_shape = xn.shape[:-1]
+        in_dim = xn.shape[-1]
+        k_m = self.n_members
+        w1 = self.fc1.weight.to(dtype=xn.dtype)  # [M, F]
+        r_in = self.r_in.to(dtype=xn.dtype)  # [K, F]
+        mid = w1.shape[0]
+        w_eff = (w1.unsqueeze(0) * r_in.unsqueeze(1)).reshape(k_m * mid, in_dim)
+        b1 = self.fc1.bias
+        b_eff = b1.to(dtype=xn.dtype).repeat(k_m) if b1 is not None else None
+        xn_2d = xn.reshape(-1, in_dim)
+        pre = F.linear(xn_2d, w_eff, b_eff).view(-1, k_m, mid)
+        h_mean = (F.silu(pre) * self.s_mid.to(dtype=xn.dtype).unsqueeze(0)).mean(dim=1)
+        out = self.fc2(h_mean).view(*lead_shape, self.fc2.out_features)
         return self.skip_scale.to(dtype=xn.dtype) * out
 
 
@@ -445,6 +456,21 @@ class MMARRSTitan(nn.Module):
         matched = (pos < p_sorted.shape[0]) & (p_sorted[pos_safe] == c_ids)
         return torch.where(matched, v_sorted[pos_safe], torch.zeros_like(v_sorted[pos_safe]))
 
+    def set_physics_rank_cols(
+        self, cols: torch.Tensor | list[int] | tuple[int, ...] | None
+    ) -> None:
+        """Register static non-broadcast `physics_v4` column indices to skip constant-col sorts."""
+        if cols is None:
+            self.register_buffer("_physics_rank_cols", None, persistent=False)
+            return
+        dev = next(self.parameters()).device
+        t = (
+            cols.to(device=dev, dtype=torch.long).reshape(-1)
+            if isinstance(cols, torch.Tensor)
+            else torch.tensor([int(i) for i in cols], device=dev, dtype=torch.long)
+        )
+        self.register_buffer("_physics_rank_cols", t, persistent=False)
+
     def _preprocess_cross_section(
         self,
         x: torch.Tensor,
@@ -452,6 +478,7 @@ class MMARRSTitan(nn.Module):
         apply_gaussian_rank: bool,
         preserve_nonfinite: bool = False,
         present_row_mask: torch.Tensor | None = None,
+        active_cols: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Higiene transversal sin syncs: canal dual [z, g_rank] v2 o rango gaussiano/zscore v1."""
         is_fin = torch.isfinite(x)
@@ -464,13 +491,17 @@ class MMARRSTitan(nn.Module):
         clean = torch.where(valid_mask, x, torch.zeros_like(x))
         if apply_gaussian_rank and self.config.use_dual_level_rank_input:
             clipped_z = torch.where(valid_mask, clean.clamp(-8.0, 8.0), torch.zeros_like(clean))
-            g_rank = gaussian_rank_features(clean, mask=valid_mask, clip_val=8.0)
+            g_rank = gaussian_rank_features(
+                clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
+            )
             if preserve_nonfinite:
                 keep_nf = ((~is_fin) & row_m) if row_m is not None else (~is_fin)
                 clipped_z = torch.where(keep_nf, x, clipped_z)
             return torch.cat([clipped_z, g_rank], dim=-1)
         if apply_gaussian_rank and self.config.use_gaussian_ranks and clean.shape[0] >= 3:
-            clean = gaussian_rank_features(clean, mask=valid_mask, clip_val=8.0)
+            clean = gaussian_rank_features(
+                clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
+            )
         elif self.config.use_fused_blackwell_kernels and clean.shape[0] >= 2:
             clean = fused_cross_sectional_zscore_clip(clean, clip_val=8.0, use_triton=True)
             if row_m is not None:
@@ -578,8 +609,13 @@ class MMARRSTitan(nn.Module):
                 else phys_zeros
             )
         else:
+            p_cols = batch.get("physics_rank_cols")
+            if not isinstance(p_cols, torch.Tensor):
+                p_cols = getattr(self, "_physics_rank_cols", None)
             phys_in = self._preprocess_cross_section(
-                phys_raw.to(device=device, dtype=dtype), apply_gaussian_rank=True
+                phys_raw.to(device=device, dtype=dtype),
+                apply_gaussian_rank=True,
+                active_cols=p_cols,
             )
         phys_emb = self.enc_physics(phys_in)
 

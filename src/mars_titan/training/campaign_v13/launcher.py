@@ -35,6 +35,7 @@ from typing import Any
 from mars_titan.training.campaign_v13.budget import CcuLedger, RelayBudget
 from mars_titan.training.campaign_v13.jobs import (
     ABLATION_TIER,
+    ARM_CONTINUOUS,
     ARMS,
     DEFAULT_EXTRA_SEEDS,
     DEFAULT_SEED,
@@ -77,14 +78,18 @@ from mars_titan.training.campaign_v13.worker import (
     CampaignPaths,
     WorkerConfig,
     ensure_kernel_decision,
-    market_rows,
+    market_shape_stats,
     missing_store_parts,
     run_worker,
     verified_blocks,
 )
 
-DEFAULT_CCU_RATE: dict[str, float] = {"rtx_pro_6000": 13.08, "dgx_gb10": 0.0}
-DEFAULT_WORKERS: dict[str, int] = {"rtx_pro_6000": 2, "dgx_gb10": 1}
+DEFAULT_CCU_RATE: dict[str, float] = {
+    "rtx_pro_6000": 13.08,
+    "dgx_gb10": 0.0,
+    "h100_80gb": 18.05,
+}
+DEFAULT_WORKERS: dict[str, int] = {"rtx_pro_6000": 2, "dgx_gb10": 1, "h100_80gb": 2}
 WORKER_FLAG = "--worker-config"
 KERNEL_FLAG = "--kernel-decision-request"
 # Widths the size calibrator can recommend (full_dataset_autosize_hpo_fp32.DEFAULT_WIDTH_LADDER;
@@ -430,18 +435,39 @@ def job_widths(job: JobSpec, knobs: Mapping[str, Any]) -> set[int]:
 def planned_kernel_shapes(
     jobs: Sequence[JobSpec], knobs: Mapping[str, Any], data_root: str, *, dry_run: bool = False
 ) -> list[tuple[int, int]]:
-    """(N, D) pairs the planned jobs gate: the last cross-section of each market by every width."""
+    """(N, D) pairs gated by planned jobs, dynamically spanning real `(N_med, N_p95, N_max)`."""
     widths: dict[str, set[int]] = {}
+    has_continuous: dict[str, bool] = {}
     for job in jobs:
         found = widths.setdefault(job.market, set())
         found |= job_widths(job, knobs)
+        if getattr(job, "arm", None) == ARM_CONTINUOUS:
+            has_continuous[job.market] = True
         if dry_run:
             found.add(512)  # the synthetic stand-in of a dry run gates at D = 512
-    return [
-        (market_rows(data_root, market), width)
-        for market in sorted(widths)
-        for width in sorted(widths[market])
-    ]
+    out: list[tuple[int, int]] = []
+    for market in sorted(widths):
+        stats = market_shape_stats(
+            data_root, market, include_century=bool(has_continuous.get(market, False))
+        )
+        n_max = int(stats["n_max"])
+        if int(stats["n_sessions"]) >= 20:
+            rep_ns: list[int] = []
+            for cand in (int(stats["n_median"]), int(stats["n_p95"]), n_max):
+                if cand <= 0:
+                    continue
+                if not rep_ns or all(
+                    abs(cand - prev) / float(max(prev, 1)) >= 0.25 for prev in rep_ns
+                ):
+                    rep_ns.append(cand)
+            if n_max not in rep_ns:
+                rep_ns.append(n_max)
+        else:
+            rep_ns = [n_max]
+        for n_val in rep_ns:
+            for width in sorted(widths[market]):
+                out.append((n_val, width))
+    return out
 
 
 def _cuda_available() -> bool:

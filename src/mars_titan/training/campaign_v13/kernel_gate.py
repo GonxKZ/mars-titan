@@ -49,6 +49,7 @@ FAST = "mars_titan.memory._fast_kernels"
 HARDWARE_PROFILE: dict[str, str] = {
     "rtx_pro_6000": "RTX_PRO_6000_SM120",
     "dgx_gb10": "GB10_SM121",
+    "h100_80gb": "H100_SM90",
 }
 # Kernels each trainer is known to call (the monitor adds whatever else it sees at run time).
 EXPECTED_BY_KIND: dict[str, tuple[str, ...]] = {
@@ -65,7 +66,7 @@ BENCH_REPEATS = 9  # interleaved (reference, fused) timing pairs per kernel and 
 BENCH_ALPHA = 0.025  # one-sided level of each confidence bound of the median speed-up
 BENCH_MIN_REPEAT_MS = 15.0  # every timed repeat lasts at least this long
 BENCH_MAX_ITERS = 200
-MAX_ROWS, MAX_WIDTH = 6000, 2048  # largest harness shape (the kernel tests go up to N = 6 000)
+MAX_ROWS, MAX_WIDTH = 12288, 4096  # covers V14 US century (N_max=9854) & wide models (D<=4096)
 DECISION_SCHEMA = 1
 OFF_STATUSES: tuple[str, ...] = ("disabled_slower", "parity_fail", "error")
 
@@ -264,7 +265,7 @@ def _run_k5(mod: Any, t: dict[str, Any], use_triton: bool) -> Sequence[torch.Ten
 
 
 def _build_zscore(device: torch.device, n: int, d: int) -> dict[str, Any]:
-    cols = max(4, min(int(d), 256))
+    cols = max(4, min(int(d), MAX_WIDTH))
     x = _randn((n, cols), device, 25)
     if x.numel() > 2:  # two outliers so that the clip really acts, as in the kernel tests
         x.view(-1)[0] = 500.0
@@ -1453,8 +1454,50 @@ def kernel_code_fingerprint() -> dict[str, Any]:
     return dict(sha256=combined, files=files)
 
 
-def decision_key(hardware: str, device: torch.device) -> dict[str, Any]:
-    """What a stored decision must match to be reused: hardware, kernel code and software."""
+def arch_tag_for_device(hardware: str, device: torch.device) -> str:
+    """Canonical architecture tag (`sm_120`, `sm_121`, `sm_90`, or `cpu`) for caches & tables."""
+    if device.type == "cuda":
+        with contextlib.suppress(Exception):
+            maj, minor = torch.cuda.get_device_capability(device)
+            return f"sm_{int(maj)}{int(minor)}"
+    hw_map = {
+        "rtx_pro_6000": "sm_120",
+        "dgx_gb10": "sm_121",
+        "h100_80gb": "sm_90",
+    }
+    return hw_map.get(str(hardware), "cpu")
+
+
+def configure_persistent_triton_cache(
+    base_dir: str | os.PathLike[str],
+    hardware: str,
+    device: torch.device,
+) -> str:
+    """Ensure `TRITON_CACHE_DIR` is persisted & keyed by `(gpu_arch, triton_version)`."""
+    existing = os.environ.get("TRITON_CACHE_DIR")
+    if existing:
+        os.makedirs(existing, exist_ok=True)
+        return existing
+    triton_ver = "none"
+    with contextlib.suppress(Exception):
+        import triton
+
+        triton_ver = str(getattr(triton, "__version__", "unknown")).replace("/", "_")
+    arch = arch_tag_for_device(hardware, device)
+    cache_dir = os.path.join(os.fspath(base_dir), f"{arch}_triton{triton_ver}")
+    os.makedirs(cache_dir, exist_ok=True)
+    os.environ["TRITON_CACHE_DIR"] = cache_dir
+    return cache_dir
+
+
+def decision_key(
+    hardware: str,
+    device: torch.device,
+    *,
+    physics_dim: int | None = None,
+    shape_signature: str | None = None,
+) -> dict[str, Any]:
+    """What a stored decision must match to be reused: hardware, code, software & V14 dims."""
     key: dict[str, Any] = dict(
         hardware=hardware,
         kernel_code_sha256=kernel_code_fingerprint()["sha256"],
@@ -1471,6 +1514,10 @@ def decision_key(hardware: str, device: torch.device) -> dict[str, Any]:
         with contextlib.suppress(Exception):
             key["gpu_name"] = str(torch.cuda.get_device_name(device))
             key["gpu_capability"] = list(torch.cuda.get_device_capability(device))
+    if physics_dim is not None:
+        key["physics_dim"] = int(physics_dim)
+    if shape_signature is not None:
+        key["shape_signature"] = str(shape_signature)
     return key
 
 

@@ -80,9 +80,13 @@ class WindowTorchRival(Rival):
         )
 
     def build_optimizer(self) -> torch.optim.Optimizer:
-        return torch.optim.AdamW(
-            self.model.parameters(), lr=self.base_lr, weight_decay=self.weight_decay
-        )
+        kwargs: dict[str, Any] = dict(lr=self.base_lr, weight_decay=self.weight_decay)
+        if self.device.type == "cuda":
+            try:
+                return torch.optim.AdamW(self.model.parameters(), fused=True, **kwargs)
+            except (RuntimeError, TypeError):
+                pass
+        return torch.optim.AdamW(self.model.parameters(), **kwargs)
 
     def n_parameters(self) -> int:
         return common.count_parameters(self.model)
@@ -112,8 +116,9 @@ class WindowTorchRival(Rival):
         """Causal window of a session on the device: x [T, N, F + 1], ctx [T, M], labels."""
         feats = self.ctx.source.get(index)
         batch = self.builder.window_tensors(index)
-        batch["y"] = torch.from_numpy(feats.y).to(self.device)
-        batch["valid"] = torch.from_numpy(feats.valid).to(self.device)
+        nb = self.device.type == "cuda"
+        batch["y"] = torch.from_numpy(feats.y).to(self.device, non_blocking=nb)
+        batch["valid"] = torch.from_numpy(feats.valid).to(self.device, non_blocking=nb)
         return batch
 
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -123,16 +128,42 @@ class WindowTorchRival(Rival):
     def loss(
         self, out: Mapping[str, torch.Tensor], batch: Mapping[str, torch.Tensor]
     ) -> torch.Tensor:
-        from mars_titan.models.baselines.master_cross_stock_sota import huber_rank_loss
+        # Zero-sync masked Huber + cross-sectional correlation + 9-quantile pinball loss
+        ok = batch["valid"].to(dtype=torch.bool).reshape(-1)
+        ok_f = ok.to(dtype=torch.float32)
+        cnt = ok_f.sum()
+        denom = cnt.clamp_min(1.0)
 
-        ok = batch["valid"]
-        y = batch["y"][ok]
-        loss = huber_rank_loss(
-            out["pred"][ok], y, huber_delta=self.huber_delta, rank_weight=self.rank_weight
+        p = torch.nan_to_num(out["pred"].float(), nan=0.0, posinf=0.0, neginf=0.0)
+        y = torch.nan_to_num(batch["y"].float(), nan=0.0, posinf=0.0, neginf=0.0)
+        p_m = torch.where(ok, p, 0.0)
+        y_m = torch.where(ok, y, 0.0)
+        huber_el = torch.nn.functional.huber_loss(
+            p_m, y_m, reduction="none", delta=float(self.huber_delta)
         )
-        diff = y.unsqueeze(-1) - out["q"][ok]
-        pinball = torch.maximum(self._taus * diff, (self._taus - 1.0) * diff).mean()
-        return loss + self.pinball_weight * pinball
+        huber = torch.where(ok, huber_el, 0.0).sum() / denom
+
+        if float(self.rank_weight) > 0.0:
+            p_mean = p_m.sum() / denom
+            y_mean = y_m.sum() / denom
+            pc = torch.where(ok, p_m - p_mean, 0.0)
+            yc = torch.where(ok, y_m - y_mean, 0.0)
+            corr = (pc * yc).sum() / (
+                torch.sqrt((pc * pc).sum() + 1e-10) * torch.sqrt((yc * yc).sum() + 1e-10)
+            )
+            rank_term = torch.where(
+                cnt >= 3.0, float(self.rank_weight) * (1.0 - corr), p.new_zeros(())
+            )
+            base_loss = huber + rank_term
+        else:
+            base_loss = huber
+
+        ok_q = ok.unsqueeze(-1)
+        q_pred = torch.where(ok_q, out["q"].float(), 0.0)
+        diff = y_m.unsqueeze(-1) - q_pred
+        pb_el = torch.maximum(self._taus * diff, (self._taus - 1.0) * diff)
+        pinball = torch.where(ok_q, pb_el, 0.0).sum() / (denom * float(self._taus.numel()))
+        return base_loss + self.pinball_weight * pinball
 
     # ---- training
     def units_per_epoch(self) -> int:

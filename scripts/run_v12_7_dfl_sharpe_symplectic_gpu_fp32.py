@@ -195,9 +195,15 @@ def _train_dfl_model(
     for ep in range(1, ep_cap + 1):
         model.train()
         ep_t0 = time.monotonic()
-        ep_loss: list[float] = []
-        ep_dfl: list[float] = []
-        ep_gnorm: list[float] = []
+        from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
+            _V12_H2D_KEYS,
+            _iter_v12_sessions_h2d,
+        )
+
+        v127_keys = (*_V12_H2D_KEYS, "asset_ids", "exposures")
+        ep_loss_t: list[torch.Tensor] = []
+        ep_dfl_t: list[torch.Tensor] = []
+        ep_gnorm_t: list[torch.Tensor] = []
         ep_skipped = 0
         # Process strictly chronological contiguous windows so turnover t-1 -> t is EXACT!
         for start in range(0, n_tr, window_sessions):
@@ -210,30 +216,40 @@ def _train_dfl_model(
             gib_acc = []
             huber_acc = []
 
-            for sess in chunk:
+            for sess in _iter_v12_sessions_h2d(chunk, device, keys=v127_keys, min_valid=16):
                 x = _extract_session_x(sess, device)
                 mac = _extract_macro(sess, device)
-                y1 = sess["target_returns"][:, 0].to(device=device, dtype=torch.float32)
-                hm = sess.get("horizon_mask")
-                y_ok = torch.isfinite(y1)
-                if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
-                    y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
-                tv_m = sess.get("target_valid_mask")
-                if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
-                    y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
-                if int(y_ok.sum()) < 16:
-                    continue
-                y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
+                y1 = sess["target_returns"][:, 0].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
+                y_ok = sess.get("_precomputed_y_ok")
+                if not isinstance(y_ok, torch.Tensor):
+                    hm = sess.get("horizon_mask")
+                    y_ok = torch.isfinite(y1)
+                    if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
+                        y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
+                    tv_m = sess.get("target_valid_mask")
+                    if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                        y_ok = y_ok & tv_m.to(
+                            device=device, dtype=torch.bool, non_blocking=True
+                        ).reshape(-1)
+                    if int(y_ok.sum()) < 16:
+                        continue
+                y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
                 out = model(x, macro=mac)
                 tl = crit(out, y1_tr, mask=y_ok)
                 tl_acc.append(tl)
                 gib_acc.append(out["gib_loss"])
-                # Explicit magnitude-aligned Huber anchor keeping MAE/RMSE/R2 razor sharp!
-                huber_acc.append(F.huber_loss(out["y_hat"][y_ok], y1_tr[y_ok], delta=0.02))
+                # Zero-sync masked Huber anchor matching F.huber_loss(y_hat[y_ok], y1_tr[y_ok])
+                y_ok_f = y_ok.to(dtype=torch.float32)
+                huber_el = F.huber_loss(out["y_hat"], y1_tr, reduction="none", delta=0.02)
+                huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
                 w_preds.append(out["y_hat"])
                 w_ys.append(y1_tr)
-                w_aids.append(sess["asset_ids"].to(device=device))
-                w_exps.append(sess["exposures"].to(device=device, dtype=torch.float32))
+                w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
+                w_exps.append(
+                    sess["exposures"].to(device=device, dtype=torch.float32, non_blocking=True)
+                )
                 w_masks.append(y_ok)
 
             if len(w_preds) < 3:
@@ -247,18 +263,29 @@ def _train_dfl_model(
                 + 2.0 * torch.stack(huber_acc).mean()
                 + 0.005 * torch.stack(gib_acc).mean()
             )
-            if not torch.isfinite(loss_tot):
-                ep_skipped += 1
-                continue
             loss_tot.backward()
             g_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            ep_loss.append(float(loss_tot.detach()))
-            ep_dfl.append(float(dfl_out["loss"].detach()))
-            ep_gnorm.append(float(g_norm))
+            ep_loss_t.append(loss_tot.detach().float())
+            ep_dfl_t.append(dfl_out["loss"].detach().float())
+            ep_gnorm_t.append(g_norm.detach().float())
             if hasattr(model, "step_moe_load_biases"):
                 model.step_moe_load_biases()
-            famo.update_logits(mean_tl.detach())
+            mean_tl_det = mean_tl.detach()
+            if bool(torch.isfinite(mean_tl_det).all()):
+                famo.update_logits(mean_tl_det)
+
+        # Single epoch-end transfer for telemetry lists (eliminates 3*n_windows host syncs/epoch!)
+        if ep_loss_t:
+            l_vals = torch.stack(ep_loss_t).cpu().tolist()
+            d_vals = torch.stack(ep_dfl_t).cpu().tolist()
+            g_vals = torch.stack(ep_gnorm_t).cpu().tolist()
+            ep_loss = [v for v in l_vals if np.isfinite(v)]
+            ep_dfl = [v for v in d_vals if np.isfinite(v)]
+            ep_gnorm = [v for v in g_vals if np.isfinite(v)]
+            ep_skipped = len(l_vals) - len(ep_loss)
+        else:
+            ep_loss, ep_dfl, ep_gnorm = [], [], []
 
         # Evaluate strictly on `val` (combined Rank-IC + DFL Net-Sharpe validation score!)
         val_r = _eval_v12_split(model, splits["val"], device=device)

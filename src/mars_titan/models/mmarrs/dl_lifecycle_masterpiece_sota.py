@@ -469,15 +469,16 @@ class HiddenRankFloorRegularizer(nn.Module):
         std_d = torch.sqrt(var_d.clamp_min(0.0) + self.eps)
         var_loss_raw = F.relu(self.std_floor - std_d).mean()
 
-        # O(N*D^2) / O(D^2) feature covariance (ZERO N x N matrix!)
+        # O(N*D^2) / O(D^2) feature covariance (ZERO N x N matrix, zero eye_mask alloc!)
         cov = (h_c.transpose(0, 1) @ h_c) / denom
-        eye_mask = torch.eye(dim, device=dev, dtype=torch.bool)
-        cov_off = torch.where(eye_mask, torch.zeros_like(cov), cov)
-        cov_loss_raw = cov_off.square().sum() / float(max(dim, 1))
+        diag = cov.diagonal()
+        cov_sq_sum = cov.square().sum()
+        cov_off_sq = (cov_sq_sum - diag.square().sum()).clamp_min(0.0)
+        cov_loss_raw = cov_off_sq / float(max(dim, 1))
 
         # Zero-sync spectral participation rank: (sum lambda_i)^2 / (sum lambda_i^2) in [1, D]
-        tr_c = cov.diagonal().clamp_min(0.0).sum()
-        tr_c2 = cov.square().sum().clamp_min(1e-12)
+        tr_c = diag.clamp_min(0.0).sum()
+        tr_c2 = cov_sq_sum.clamp_min(1e-12)
         part_rank = torch.where(has_enough, (tr_c * tr_c) / tr_c2, zero)
 
         var_loss = torch.where(has_enough, var_loss_raw, zero)
@@ -525,15 +526,11 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
         self.mod_projs = nn.ModuleList(
             [nn.Linear(max(1, d_in), self.hidden_dim, bias=True) for d_in in self.modality_dims]
         )
-        self.mod_norms = nn.ModuleList(
-            [RMSNormSOTA(self.hidden_dim) for _ in self.modality_dims]
-        )
+        self.mod_norms = nn.ModuleList([RMSNormSOTA(self.hidden_dim) for _ in self.modality_dims])
         self.mod_embs = nn.Parameter(
             torch.randn(self.n_modalities, self.hidden_dim, dtype=torch.float32) * 0.02
         )
-        self.mask_token = nn.Parameter(
-            torch.zeros(1, self.hidden_dim, dtype=torch.float32)
-        )
+        self.mask_token = nn.Parameter(torch.zeros(1, self.hidden_dim, dtype=torch.float32))
 
         # O(N * L * D) induced cross-sectional context exchange (ZERO N x N matrix!)
         self.landmarks = nn.Parameter(
@@ -582,9 +579,10 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
             xm_f = x_m.float()
             fin_m = torch.isfinite(xm_f).all(dim=-1)
             valid_m = mm[:, m_idx] & fin_m
-            xm_safe = torch.where(valid_m.unsqueeze(-1), xm_f, torch.zeros_like(xm_f))
+            v_col = valid_m.unsqueeze(-1)
+            xm_safe = torch.where(v_col, xm_f, 0.0)
             enc_m = norm(proj(xm_safe)) + self.mod_embs[m_idx]
-            h_sum = h_sum + torch.where(valid_m.unsqueeze(-1), enc_m, torch.zeros_like(enc_m))
+            h_sum = h_sum + torch.where(v_col, enc_m, 0.0)
             m_cnt = m_cnt + valid_m.to(dtype=torch.float32).unsqueeze(-1)
 
         has_any = m_cnt > 0.0
@@ -598,12 +596,15 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
             h_base = torch.where(am, self.mask_token.expand(n_assets, -1), h_base)
 
         # Induced multi-head cross-asset gather (landmarks <- peers) & broadcast
+        # Fuse q/k/v projections on h_n into 1 GEMM (preserves exact state_dict & FP32 parity)
         h_n = self.norm_pre(h_base)
         n_h = self.n_heads
         d_h = self.hidden_dim // n_h
         scale = 1.0 / math.sqrt(float(d_h))
-        k_a = self.k_proj(h_n).view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
-        v_a = self.v_proj(h_n).view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
+        w_qkv = torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0)
+        q_a_raw, k_a_raw, v_a_raw = F.linear(h_n, w_qkv).chunk(3, dim=-1)
+        k_a = k_a_raw.view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
+        v_a = v_a_raw.view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
         q_l = (
             self.q_proj(self.landmarks).view(self.n_landmarks, n_h, d_h).transpose(0, 1)
         )  # [H, L, Dh]
@@ -615,26 +616,29 @@ class _InducedCrossAssetJEPAEncoder(nn.Module):
             peer_ok = has_any.squeeze(-1)
 
         logits_la = torch.matmul(q_l, k_a.transpose(-1, -2)) * scale  # [H, L, N]
-        neg_big = torch.full_like(logits_la, -1e9)
-        logits_la_m = torch.where(peer_ok.view(1, 1, n_assets), logits_la, neg_big)
+        logits_la_m = torch.where(peer_ok.view(1, 1, n_assets), logits_la, -1e9)
         any_peer = peer_ok.any()
         attn_la = torch.softmax(logits_la_m, dim=-1)
-        attn_la = torch.where(any_peer, attn_la, torch.zeros_like(attn_la))
+        attn_la = torch.where(any_peer, attn_la, 0.0)
         l_ctx = (
             torch.matmul(attn_la, v_a).transpose(0, 1).reshape(self.n_landmarks, self.hidden_dim)
         )
 
-        q_a = self.q_proj(h_n).view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
-        k_l = self.k_proj(l_ctx).view(self.n_landmarks, n_h, d_h).transpose(0, 1)  # [H, L, Dh]
-        v_l = self.v_proj(l_ctx).view(self.n_landmarks, n_h, d_h).transpose(0, 1)  # [H, L, Dh]
+        q_a = q_a_raw.view(n_assets, n_h, d_h).transpose(0, 1)  # [H, N, Dh]
+        w_kv = torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0)
+        k_l_raw, v_l_raw = F.linear(l_ctx, w_kv).chunk(2, dim=-1)
+        k_l = k_l_raw.view(self.n_landmarks, n_h, d_h).transpose(0, 1)  # [H, L, Dh]
+        v_l = v_l_raw.view(self.n_landmarks, n_h, d_h).transpose(0, 1)  # [H, L, Dh]
         logits_al = torch.matmul(q_a, k_l.transpose(-1, -2)) * scale  # [H, N, L]
         attn_al = torch.softmax(logits_al, dim=-1)
         x_ctx_mh = torch.matmul(attn_al, v_l).transpose(0, 1).reshape(n_assets, self.hidden_dim)
         x_ctx = self.o_proj(x_ctx_mh)
-        h_mid = h_base + torch.where(any_peer, x_ctx, torch.zeros_like(x_ctx))
+        h_mid = h_base + torch.where(any_peer, x_ctx, 0.0)
 
         h_f = self.norm_ffn(h_mid)
-        h_out = h_mid + self.w_down(F.silu(self.w_gate(h_f)) * self.w_up(h_f))
+        w_gu = torch.cat((self.w_gate.weight, self.w_up.weight), dim=0)
+        g_ff, u_ff = F.linear(h_f, w_gu).chunk(2, dim=-1)
+        h_out = h_mid + self.w_down(F.silu(g_ff) * u_ff)
         return self.norm_out(h_out)
 
 
@@ -696,12 +700,24 @@ class CrossSectionalJEPAPretrainer(nn.Module):
         """Zero-sync FP32 EMA update of target encoder from online context encoder."""
         m = self.ema_momentum if momentum is None else float(momentum)
         alpha = 1.0 - max(0.0, min(0.99999, m))
-        for p_t, p_c in zip(
-            self.target_encoder.parameters(), self.context_encoder.parameters(), strict=True
+        tgt_params = [p.data for p in self.target_encoder.parameters()]
+        ctx_params = [p.detach() for p in self.context_encoder.parameters()]
+        if tgt_params and all(
+            pt.dtype == pc.dtype == torch.float32 and pt.device == pc.device
+            for pt, pc in zip(tgt_params, ctx_params, strict=True)
         ):
-            p_c_f = p_c.detach().float()
-            p_safe = torch.where(torch.isfinite(p_c_f), p_c_f, p_t.data)
-            p_t.data.lerp_(p_safe.to(dtype=p_t.dtype), alpha)
+            # Zero-sync NaN-safe fused multi-tensor EMA update: non-finite context weights
+            # leave target elements untouched rather than poisoning target_encoder.
+            safe_ctx = [
+                torch.where(torch.isfinite(pc), pc, pt)
+                for pt, pc in zip(tgt_params, ctx_params, strict=True)
+            ]
+            torch._foreach_lerp_(tgt_params, safe_ctx, alpha)
+            return
+        for p_t, p_c in zip(tgt_params, ctx_params, strict=True):
+            p_c_f = p_c.float()
+            p_safe = torch.where(torch.isfinite(p_c_f), p_c_f, p_t)
+            p_t.lerp_(p_safe.to(dtype=p_t.dtype), alpha)
 
     def encode_context(
         self,
@@ -755,12 +771,12 @@ class CrossSectionalJEPAPretrainer(nn.Module):
 
         z_ctx = self.context_encoder(modality_tensors, modality_mask=ctx_mm, asset_mask=asset_drop)
         z_pred_in = self.pred_norm(z_ctx)
-        z_pred = z_ctx + self.pred_down(F.silu(self.pred_gate(z_pred_in)) * self.pred_up(z_pred_in))
+        w_pgu = torch.cat((self.pred_gate.weight, self.pred_up.weight), dim=0)
+        pg, pu = F.linear(z_pred_in, w_pgu).chunk(2, dim=-1)
+        z_pred = z_ctx + self.pred_down(F.silu(pg) * pu)
 
         with torch.no_grad():
-            z_tgt_raw = self.target_encoder(
-                modality_tensors, modality_mask=obs_mm, asset_mask=None
-            )
+            z_tgt_raw = self.target_encoder(modality_tensors, modality_mask=obs_mm, asset_mask=None)
             z_tgt = self.target_norm(z_tgt_raw).detach()
 
         # Predict target latents on masked assets OR assets that had >=1 observed modality dropped
@@ -929,9 +945,7 @@ class MultiHorizonCausalTargetBuilder:
 
             if causal_vol is not None:
                 denom_v = causal_vol[:max_t] * math.sqrt(float(h))
-                raw_r = (raw_r / denom_v.clamp_min(self.vol_floor)).clamp(
-                    -self.clip_z, self.clip_z
-                )
+                raw_r = (raw_r / denom_v.clamp_min(self.vol_floor)).clamp(-self.clip_z, self.clip_z)
 
             if cross_sectional_demean:
                 ok_f = ok.to(dtype=torch.float64)
@@ -989,8 +1003,10 @@ class MultiHorizonCausalTargetBuilder:
             if h_int not in h_to_idx:
                 continue
             hi = h_to_idx[h_int]
-            p_h = p_in[:, :, hi] if (p_in.ndim == 3 and int(p_in.shape[-1]) > hi) else (
-                p_in[:, :, 0] if p_in.ndim == 3 else p_in
+            p_h = (
+                p_in[:, :, hi]
+                if (p_in.ndim == 3 and int(p_in.shape[-1]) > hi)
+                else (p_in[:, :, 0] if p_in.ndim == 3 else p_in)
             )
             y_h = y_in[:, :, hi]
             ic_s, act_s = _cross_sectional_rank_ic_tensor(p_h, y_h)
@@ -998,9 +1014,7 @@ class MultiHorizonCausalTargetBuilder:
             cnt = af.sum()
             mean_ic = torch.where(cnt > 0.0, (ic_s * af).sum() / cnt.clamp_min(1.0), zero)
             diff = torch.where(act_s, ic_s - mean_ic, torch.zeros_like(ic_s))
-            std_ic = torch.sqrt(
-                (diff * diff).sum() / (cnt - 1.0).clamp_min(1.0)
-            )
+            std_ic = torch.sqrt((diff * diff).sum() / (cnt - 1.0).clamp_min(1.0))
             icir = torch.where(
                 (cnt >= 2.0) & (std_ic > 1e-8),
                 mean_ic / std_ic.clamp_min(1e-8),
@@ -1064,9 +1078,7 @@ def _session_orthogonalize_against_size(
             torch.zeros_like(denom),
         )
         c_perp = torch.where(valid, dc - beta * ds, torch.zeros_like(dc))
-        sd = torch.sqrt(
-            (c_perp * c_perp).sum(dim=-1, keepdim=True) / (cnt - 1.0).clamp_min(1.0)
-        )
+        sd = torch.sqrt((c_perp * c_perp).sum(dim=-1, keepdim=True) / (cnt - 1.0).clamp_min(1.0))
         z_perp = torch.where(
             valid & (sd > 1e-8), c_perp / sd.clamp_min(1e-8), torch.zeros_like(c_perp)
         )
@@ -1094,9 +1106,10 @@ def _finite_sample_conformal_quantile(scores: torch.Tensor, alpha: float) -> tor
     s_sorted, _ = torch.sort(torch.where(fin, s, big))
     n_ok = fin.sum().to(dtype=torch.long)
     # idx = ceil((1 - alpha) * (n + 1)) - 1 clamped to [0, max(n - 1, 0)]
-    q_rank = torch.ceil((1.0 - float(alpha)) * (n_ok.to(dtype=torch.float64) + 1.0)).to(
-        dtype=torch.long
-    ) - 1
+    q_rank = (
+        torch.ceil((1.0 - float(alpha)) * (n_ok.to(dtype=torch.float64) + 1.0)).to(dtype=torch.long)
+        - 1
+    )
     idx = torch.minimum(torch.clamp(q_rank, min=0), torch.clamp(n_ok - 1, min=0))
     val = torch.gather(s_sorted, 0, idx.reshape(1)).squeeze(0)
     return torch.where(n_ok > 0, val, torch.zeros((), device=dev, dtype=torch.float32))
@@ -1308,8 +1321,8 @@ class CausalPostTrainingCalibrator(nn.Module):
                 v_t = b2 * v_t + (1.0 - b2) * (g_t * g_t)
                 m_b = b1 * m_b + (1.0 - b1) * g_b
                 v_b = b2 * v_b + (1.0 - b2) * (g_b * g_b)
-                bc1 = 1.0 - (b1 ** step_i)
-                bc2 = 1.0 - (b2 ** step_i)
+                bc1 = 1.0 - (b1**step_i)
+                bc2 = 1.0 - (b2**step_i)
                 log_t = (log_t - lr_t * (m_t / bc1) / (torch.sqrt(v_t / bc2) + eps_a)).clamp(
                     -2.3, 3.0
                 )
@@ -1327,9 +1340,7 @@ class CausalPostTrainingCalibrator(nn.Module):
                     else None
                 ),
                 adv_or_size=(
-                    cal_adv_or_size.detach().to(device=dev)
-                    if cal_adv_or_size is not None
-                    else None
+                    cal_adv_or_size.detach().to(device=dev) if cal_adv_or_size is not None else None
                 ),
                 session_bounds=cal_bounds,
                 fit_stats=True,
@@ -1513,8 +1524,7 @@ class CausalTestTimeShiftAdapter(nn.Module):
         # Diagnostic covariate-shift magnitude (pre-step z-RMS, 0 syncs)
         mf = m.to(dtype=torch.float32)
         shift_rms = torch.sqrt(
-            (torch.where(m, z_raw * z_raw, torch.zeros_like(z_raw))).sum()
-            / mf.sum().clamp_min(1.0)
+            (torch.where(m, z_raw * z_raw, torch.zeros_like(z_raw))).sum() / mf.sum().clamp_min(1.0)
         ).detach()
 
         if update_state:
@@ -1652,9 +1662,7 @@ class TurnoverAwareAlphaShaper(nn.Module):
         if update_state:
             with torch.no_grad():
                 write_ok = id_valid & fin
-                write_ids = torch.where(
-                    write_ok, ids, torch.full_like(ids, self.max_asset_table)
-                )
+                write_ids = torch.where(write_ok, ids, torch.full_like(ids, self.max_asset_table))
                 self.prev_alpha_table.scatter_(0, write_ids, z_out.detach())
                 step_val = torch.full((n_assets,), 0, device=dev, dtype=torch.long) + self.cur_step
                 # Write -1 into dummy slot so dummy slot is never treated as surviving
@@ -1946,8 +1954,10 @@ class AdaptiveLearningConvergenceController:
 
         # Compute train - val generalization gap (positive = train outperforms val)
         gap_val: float | None = None
-        if train_rank_ic is not None and math.isfinite(float(train_rank_ic)) and math.isfinite(
-            float(val_rank_ic)
+        if (
+            train_rank_ic is not None
+            and math.isfinite(float(train_rank_ic))
+            and math.isfinite(float(val_rank_ic))
         ):
             gap_val = float(train_rank_ic) - float(val_rank_ic)
         elif (
@@ -2219,9 +2229,7 @@ class JEPAPretrainConvergenceController:
     still underfit or rank-collapsed!), bounded by safety ceiling `max_pretrain_epochs`.
     """
 
-    VALID_STOP_REASONS: frozenset[str] = frozenset(
-        {"jepa_converged", "jepa_max_epochs_safety_cap"}
-    )
+    VALID_STOP_REASONS: frozenset[str] = frozenset({"jepa_converged", "jepa_max_epochs_safety_cap"})
 
     def __init__(
         self,
@@ -2320,9 +2328,7 @@ class JEPAPretrainConvergenceController:
 
         deferred_low_erank = False
         converged_ready = (
-            vl_ok
-            and ep >= self.effective_min_epochs
-            and self.stagnant_epochs >= cfg.patience
+            vl_ok and ep >= self.effective_min_epochs and self.stagnant_epochs >= cfg.patience
         )
         if converged_ready:
             if erank_healthy:

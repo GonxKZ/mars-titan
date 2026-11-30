@@ -2496,6 +2496,78 @@ def _session_to_dev(s_cpu: Mapping[str, Any], dev: torch.device) -> dict[str, to
     return _normalize_dev_batch(out)
 
 
+def _iter_lazy_pinned_h2d(
+    sessions: Sequence[dict[str, torch.Tensor]],
+    dev: torch.device,
+) -> Any:
+    """Lazy O(2-session) double-buffered pinned H2D prefetcher (never calls `list(sessions)`)."""
+    it = iter(sessions)
+    try:
+        first = next(it)
+    except StopIteration:
+        return
+    stream = torch.cuda.Stream(device=dev)
+    staging_slabs: list[dict[tuple[str, torch.dtype], torch.Tensor]] = [{}, {}]
+    slot_events = [torch.cuda.Event(), torch.cuda.Event()]
+    slot_in_flight = [False, False]
+
+    def _stage(batch: Mapping[str, Any], slot: int) -> dict[str, Any]:
+        if slot_in_flight[slot]:
+            slot_events[slot].synchronize()
+            slot_in_flight[slot] = False
+        out_gpu: dict[str, Any] = {}
+        slabs = staging_slabs[slot]
+        for k, v in batch.items():
+            if isinstance(v, torch.Tensor):
+                if not v.is_cuda:
+                    need = int(v.numel())
+                    skey = (k, v.dtype)
+                    slab = slabs.get(skey)
+                    if slab is None or int(slab.numel()) < need:
+                        cap = max(need, int(math.ceil(float(need) * 1.25)), 1)
+                        slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
+                        slabs[skey] = slab
+                    view = slab[:need].view(v.shape)
+                    view.copy_(v, non_blocking=False)
+                    out_gpu[k] = view.to(dev, non_blocking=True)
+                else:
+                    out_gpu[k] = v.to(dev, non_blocking=True)
+            else:
+                out_gpu[k] = v
+        slot_events[slot].record(stream)
+        slot_in_flight[slot] = True
+        return out_gpu
+
+    try:
+        with torch.cuda.stream(stream):
+            nxt = _stage(first, 0)
+        idx = 0
+        while True:
+            cur_stream = torch.cuda.current_stream(dev)
+            cur_stream.wait_stream(stream)
+            cur = nxt
+            for v in cur.values():
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(cur_stream)
+            try:
+                following = next(it)
+            except StopIteration:
+                yield cur
+                return
+            idx += 1
+            with torch.cuda.stream(stream):
+                nxt = _stage(following, idx & 1)
+            yield cur
+    finally:
+        # Drain in-flight async H2D DMA on early break / JobPaused / OOM before
+        # pinned `staging_slabs` are garbage-collected (prevents CUDA use-after-free).
+        for s in (0, 1):
+            if slot_in_flight[s]:
+                slot_events[s].synchronize()
+                slot_in_flight[s] = False
+        stream.synchronize()
+
+
 def _iter_dev_sessions(
     sessions: Sequence[dict[str, torch.Tensor]],
     dev: torch.device,
@@ -2509,7 +2581,7 @@ def _iter_dev_sessions(
         return
     use_pinned = (
         dev.type == "cuda"
-        and str(getattr(bw_profile, "target", "")) == "sm_120"
+        and str(getattr(bw_profile, "target", "")) in ("sm_120", "sm_90")
         and bool(getattr(bw_profile, "use_pinned_prefetch", True))
     )
     if use_pinned:
@@ -2519,10 +2591,10 @@ def _iter_dev_sessions(
             for b_gpu in iter_sessions_h2d(sessions, dev, use_pinned=True):
                 yield _normalize_dev_batch(b_gpu)
         else:
-            # Lazy memmap sequence (e.g. LazyMemmapSessionSequence): stream 1 session at a time
-            # instead of calling list(sessions) (~19.5 GB/worker eager host-RAM spike on US v9!).
-            for s_cpu in sessions:
-                yield _session_to_dev(s_cpu, dev)
+            # Lazy memmap/prefetch sequence: stream via O(2-session) double-buffered pinned H2D
+            # without ever calling list(sessions) (~19.5 GB host-RAM spike eliminated!).
+            for b_gpu in _iter_lazy_pinned_h2d(sessions, dev):
+                yield _normalize_dev_batch(b_gpu)
     else:
         for s_cpu in sessions:
             yield _session_to_dev(s_cpu, dev)
@@ -3525,13 +3597,20 @@ def _run_causal_jepa_pretraining(
         n_landmarks=n_landmarks,
         n_heads=n_heads,
     ).to(dev)
-    jepa_opt = torch.optim.AdamW(
-        [p for p in jepa.parameters() if p.requires_grad],
+    jepa_params = [p for p in jepa.parameters() if p.requires_grad]
+    jepa_opt_kwargs: dict[str, Any] = dict(
         lr=1.5e-3,
         weight_decay=1e-2,
         betas=(0.9, 0.95),
         eps=1e-10,
     )
+    if dev.type == "cuda":
+        try:
+            jepa_opt = torch.optim.AdamW(jepa_params, fused=True, **jepa_opt_kwargs)
+        except (RuntimeError, TypeError):
+            jepa_opt = torch.optim.AdamW(jepa_params, **jepa_opt_kwargs)
+    else:
+        jepa_opt = torch.optim.AdamW(jepa_params, **jepa_opt_kwargs)
     min_erank_floor = min(8.0, max(2.0, 0.15 * float(d)))
     j_ctrl = JEPAPretrainConvergenceController(
         JEPAConvergenceConfig(
@@ -4548,14 +4627,14 @@ def run_super_champion_trial(
                 if isinstance(a_det_m, torch.Tensor):
                     p0_m = a_det_m.detach().float()
                     p0_1d = p0_m[:, 0] if p0_m.ndim == 2 else p0_m.reshape(-1)
-                    if int(tv_row.sum()) >= 2:
-                        ic_v, act_v = _cross_sectional_rank_ic_tensor(
-                            p0_1d[tv_row].unsqueeze(0),
-                            y_ret[tv_row, 0].detach().float().unsqueeze(0),
-                        )
-                        act_f = act_v.to(dtype=torch.float32).sum()
-                        ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                        ic_cnt_t = ic_cnt_t + act_f
+                    ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                        p0_1d.unsqueeze(0),
+                        y_ret[:, 0].detach().float().unsqueeze(0),
+                        valid_mask=tv_row.unsqueeze(0),
+                    )
+                    act_f = act_v.to(dtype=torch.float32).sum()
+                    ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                    ic_cnt_t = ic_cnt_t + act_f
                 if fh_t is not None and fh_t.ndim >= 2 and int(fh_t.shape[0]) >= 4:
                     er_v = rprobe(fh_t.detach())["participation_rank"]
                     er_ok = torch.isfinite(er_v) & (er_v > 0.0)

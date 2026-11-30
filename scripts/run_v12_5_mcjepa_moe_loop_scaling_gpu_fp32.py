@@ -67,6 +67,146 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
     build_blackwell_profile,
 )
 
+_V12_H2D_KEYS: tuple[str, ...] = (
+    "prices",
+    "fundamentals",
+    "macro",
+    "news",
+    "charts",
+    "physics_v4",
+    "modality_mask",
+    "target_returns",
+    "horizon_mask",
+    "target_valid_mask",
+)
+
+
+def _v12_cpu_y_ok(sess: dict[str, Any]) -> tuple[torch.Tensor | None, int]:
+    """Compute target validity mask on CPU (0 GPU syncs) before staging H2D."""
+    tr = sess.get("target_returns")
+    if not isinstance(tr, torch.Tensor) or tr.ndim < 2 or tr.is_cuda:
+        return None, -1
+    y1 = tr[:, 0]
+    y_ok = torch.isfinite(y1)
+    hm = sess.get("horizon_mask")
+    if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]) and not hm.is_cuda:
+        y_ok = y_ok & (hm[:, 0] > 0.5)
+    tv_m = sess.get("target_valid_mask")
+    if (
+        isinstance(tv_m, torch.Tensor)
+        and int(tv_m.numel()) == int(y1.shape[0])
+        and not tv_m.is_cuda
+    ):
+        y_ok = y_ok & tv_m.to(dtype=torch.bool).reshape(-1)
+    return y_ok, int(y_ok.sum().item())
+
+
+def _iter_v12_sessions_h2d(
+    sessions: Any,
+    device: torch.device,
+    *,
+    keys: tuple[str, ...] = _V12_H2D_KEYS,
+    min_valid: int = 0,
+) -> Any:
+    """Lazy O(2-session) double-buffered pinned H2D streamer for V12 loops (never materializes)."""
+    if device.type != "cuda":
+        for sess in sessions:
+            if min_valid > 0:
+                y_ok_c, n_ok = _v12_cpu_y_ok(sess)
+                if n_ok >= 0 and n_ok < min_valid:
+                    continue
+                if y_ok_c is not None:
+                    out = dict(sess)
+                    out["_precomputed_y_ok"] = y_ok_c
+                    yield out
+                    continue
+            yield sess
+        return
+
+    def _filtered_iter() -> Any:
+        for sess in sessions:
+            if min_valid > 0:
+                y_ok_c, n_ok = _v12_cpu_y_ok(sess)
+                if n_ok >= 0 and n_ok < min_valid:
+                    continue
+                if y_ok_c is not None:
+                    out = dict(sess)
+                    out["_precomputed_y_ok"] = y_ok_c
+                    yield out
+                    continue
+            yield sess
+
+    it = _filtered_iter()
+    try:
+        first = next(it)
+    except StopIteration:
+        return
+
+    stream = torch.cuda.Stream(device=device)
+    staging_slabs: list[dict[tuple[str, torch.dtype], torch.Tensor]] = [{}, {}]
+    slot_events = [torch.cuda.Event(), torch.cuda.Event()]
+    slot_in_flight = [False, False]
+    use_keys = (*keys, "_precomputed_y_ok")
+
+    def _stage(batch: dict[str, Any], slot: int) -> dict[str, Any]:
+        if slot_in_flight[slot]:
+            slot_events[slot].synchronize()
+            slot_in_flight[slot] = False
+        out_gpu: dict[str, Any] = {}
+        slabs = staging_slabs[slot]
+        for k in use_keys:
+            v = batch.get(k)
+            if v is None:
+                continue
+            if isinstance(v, torch.Tensor):
+                if not v.is_cuda:
+                    need = int(v.numel())
+                    skey = (k, v.dtype)
+                    slab = slabs.get(skey)
+                    if slab is None or int(slab.numel()) < need:
+                        cap = max(need, int(need * 1.25) + 1, 1)
+                        slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
+                        slabs[skey] = slab
+                    view = slab[:need].view(v.shape)
+                    view.copy_(v, non_blocking=False)
+                    out_gpu[k] = view.to(device, non_blocking=True)
+                else:
+                    out_gpu[k] = v.to(device, non_blocking=True)
+            else:
+                out_gpu[k] = v
+        slot_events[slot].record(stream)
+        slot_in_flight[slot] = True
+        return out_gpu
+
+    try:
+        with torch.cuda.stream(stream):
+            nxt = _stage(first, 0)
+        idx = 0
+        while True:
+            cur_stream = torch.cuda.current_stream(device)
+            cur_stream.wait_stream(stream)
+            cur = nxt
+            for v in cur.values():
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(cur_stream)
+            try:
+                following = next(it)
+            except StopIteration:
+                yield cur
+                return
+            idx += 1
+            with torch.cuda.stream(stream):
+                nxt = _stage(following, idx & 1)
+            yield cur
+    finally:
+        # Drain in-flight async H2D DMA on early break / JobPaused / exception before
+        # pinned `staging_slabs` are garbage-collected (prevents CUDA use-after-free).
+        for s in (0, 1):
+            if slot_in_flight[s]:
+                slot_events[s].synchronize()
+                slot_in_flight[s] = False
+        stream.synchronize()
+
 
 def _eval_moe_split(
     model: MarsTitanScalableMoELoopNet,
@@ -267,31 +407,50 @@ def _train_one_v12_5(
         )
         # Purge last 5 sessions of train from InfoNCE boundary for strict embargo hygiene
         jepa_sess = splits["train"][:-5] if len(splits["train"]) > 20 else splits["train"]
+        jepa_keys = (
+            "prices",
+            "fundamentals",
+            "macro",
+            "news",
+            "charts",
+            "physics_v4",
+            "modality_mask",
+        )
         for jep in range(1, mcjepa_epochs + 1):
             pretrainer.train()
             ep_t0 = time.monotonic()
             pre_opt.zero_grad(set_to_none=True)
-            acc_l = 0.0
-            n_ok = 0
-            for idx_s, sess in enumerate(jepa_sess):
+            acc_l_t = torch.zeros((), device=device, dtype=torch.float32)
+            n_ok_t = torch.zeros((), device=device, dtype=torch.float32)
+            pooled_n = 0
+            for sess in _iter_v12_sessions_h2d(jepa_sess, device, keys=jepa_keys):
                 x = _extract_session_x(sess, device)
                 mac = _extract_macro(sess, device)
                 p_out = pretrainer.forward_pretrain_step(x, macro=mac)
                 loss_j = p_out["total_loss"]
                 if hooks is not None:
                     hooks.on_loss("pretrain", loss_j, p_out)
-                if not torch.isfinite(loss_j):
-                    continue
+                # Zero per-session host syncs: FactoredCautiousAdamWFP32 guards nonfinite grads
                 (loss_j / float(pool_sessions)).backward()
-                acc_l += float(loss_j.detach().item())
-                n_ok += 1
-                if (idx_s + 1) % pool_sessions == 0 or (idx_s + 1) == len(jepa_sess):
+                l_det = loss_j.detach().float()
+                l_ok = torch.isfinite(l_det)
+                acc_l_t = acc_l_t + torch.where(l_ok, l_det, 0.0)
+                n_ok_t = n_ok_t + l_ok.to(dtype=torch.float32)
+                pooled_n += 1
+                if pooled_n >= pool_sessions:
                     torch.nn.utils.clip_grad_norm_(pretrainer.parameters(), 1.0)
                     pre_opt.step()
                     pre_opt.zero_grad(set_to_none=True)
                     model.step_moe_load_biases()
                     pretrainer.update_ema()
-            mean_jl = acc_l / max(n_ok, 1)
+                    pooled_n = 0
+            if pooled_n > 0:
+                torch.nn.utils.clip_grad_norm_(pretrainer.parameters(), 1.0)
+                pre_opt.step()
+                pre_opt.zero_grad(set_to_none=True)
+                model.step_moe_load_biases()
+                pretrainer.update_ema()
+            mean_jl = float((acc_l_t / n_ok_t.clamp_min(1.0)).item())
             jepa_losses_log.append(round(mean_jl, 5))
             vs = _snapshot_gpu_vram(device)
             print(
@@ -335,36 +494,51 @@ def _train_one_v12_5(
         ep_t0 = time.monotonic()
         opt.zero_grad(set_to_none=True)
         buf_tl: list[torch.Tensor] = []
-        for s_idx, sess in enumerate(train_s):
+        for sess in _iter_v12_sessions_h2d(train_s, device, min_valid=16):
             x = _extract_session_x(sess, device)
             mac = _extract_macro(sess, device)
-            y1 = sess["target_returns"][:, 0].to(device=device, dtype=torch.float32)
-            hm = sess.get("horizon_mask")
-            y_ok = torch.isfinite(y1)
-            if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
-                y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
-            tv_m = sess.get("target_valid_mask")
-            if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
-                y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
-            if int(y_ok.sum()) < 16:
-                continue
-            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
+            y1 = sess["target_returns"][:, 0].to(
+                device=device, dtype=torch.float32, non_blocking=True
+            )
+            y_ok = sess.get("_precomputed_y_ok")
+            if not isinstance(y_ok, torch.Tensor):
+                hm = sess.get("horizon_mask")
+                y_ok = torch.isfinite(y1)
+                if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
+                    y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
+                tv_m = sess.get("target_valid_mask")
+                if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                    y_ok = y_ok & tv_m.to(
+                        device=device, dtype=torch.bool, non_blocking=True
+                    ).reshape(-1)
+                if int(y_ok.sum()) < 16:
+                    continue
+            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
             out = model(x, macro=mac)
             tl = crit(out, y1_tr, mask=y_ok)
             loss = famo.combine_losses(tl) + 0.005 * out["gib_loss"]
             if hooks is not None:
                 hooks.on_loss("train", loss, {"task_losses": tl, "gib_loss": out["gib_loss"]})
-            if not torch.isfinite(loss):
-                continue
             (loss / float(pool_sessions)).backward()
             buf_tl.append(tl.detach())
-            if len(buf_tl) >= pool_sessions or (s_idx + 1) == len(train_s):
+            if len(buf_tl) >= pool_sessions:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 model.step_moe_load_biases()
-                famo.update_logits(torch.stack(buf_tl).mean(dim=0))
+                mean_tl = torch.stack(buf_tl).mean(dim=0)
+                if bool(torch.isfinite(mean_tl).all()):
+                    famo.update_logits(mean_tl)
                 buf_tl.clear()
+        if buf_tl:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            model.step_moe_load_biases()
+            mean_tl = torch.stack(buf_tl).mean(dim=0)
+            if bool(torch.isfinite(mean_tl).all()):
+                famo.update_logits(mean_tl)
+            buf_tl.clear()
 
         epochs_ran = ep
         val_r = _eval_moe_split(model, splits["val"], device=device)

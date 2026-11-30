@@ -176,6 +176,118 @@ def _resolve_class(spec: Any) -> type | None:
         return None
 
 
+def _batched_l2_norms(
+    tensors: list[torch.Tensor],
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """Compute per-tensor FP32 L2 norms using fused `torch._foreach_norm` when homogeneous."""
+    if not tensors:
+        return []
+    f32 = [t if t.dtype == torch.float32 else t.float() for t in tensors]
+    dev0 = f32[0].device
+    if len(f32) >= 2 and all(t.device == dev0 and not t.is_sparse for t in f32):
+        norms = list(torch._foreach_norm(f32))
+        return [n if n.device == device else n.to(device) for n in norms]
+    return [torch.linalg.vector_norm(t).to(device) for t in f32]
+
+
+class PhaseProfiler:
+    """Zero-extra-sync phase timer (data_load / h2d / fwd / bwd / opt) sampled every N steps.
+
+    Records CUDA events ONLY on sampled steps (0 overhead on unsampled steps) and reads
+    `elapsed_time()` strictly AFTER StepTelemetry's single `packed.tolist()` sync so ZERO
+    additional host synchronization is ever introduced.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.perf_counter) -> None:
+        self._clock = clock
+        self._data_load_sum_ms = 0.0
+        self._data_load_count = 0
+        self._active_cuda = False
+        self._cuda_events: dict[str, tuple[Any, Any]] = {}
+        self._cpu_ms: dict[str, float] = {}
+        self._cpu_starts: dict[str, float] = {}
+        self._pending_start_ev: dict[str, Any] = {}
+
+    def record_data_load(self, ms: float) -> None:
+        val = float(ms)
+        if math.isfinite(val) and val >= 0.0:
+            self._data_load_sum_ms += val
+            self._data_load_count += 1
+
+    def begin_phase(self, name: str, *, use_cuda_event: bool) -> None:
+        if use_cuda_event and torch.cuda.is_available():
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self._pending_start_ev[name] = ev
+            self._active_cuda = True
+        else:
+            self._cpu_starts[name] = float(self._clock())
+
+    def end_phase(self, name: str, *, use_cuda_event: bool) -> None:
+        if use_cuda_event and name in self._pending_start_ev:
+            ev0 = self._pending_start_ev.pop(name)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev1.record()
+            self._cuda_events[name] = (ev0, ev1)
+        elif name in self._cpu_starts:
+            t0 = self._cpu_starts.pop(name)
+            self._cpu_ms[name] = self._cpu_ms.get(name, 0.0) + max(
+                0.0, (float(self._clock()) - t0) * 1000.0
+            )
+
+    def harvest(self, *, window_elapsed_s: float, window_steps: int) -> dict[str, Any]:
+        """Collect timings (called strictly AFTER StepTelemetry's single stream sync)."""
+        data_load_ms = (
+            self._data_load_sum_ms / float(self._data_load_count)
+            if self._data_load_count > 0
+            else None
+        )
+        self._data_load_sum_ms = 0.0
+        self._data_load_count = 0
+
+        phases: dict[str, float | None] = {
+            "data_load_ms": round(data_load_ms, 3) if data_load_ms is not None else None,
+            "h2d_ms": None,
+            "fwd_ms": None,
+            "bwd_ms": None,
+            "opt_ms": None,
+        }
+        for key in ("h2d", "fwd", "bwd", "opt"):
+            ms_val: float | None = None
+            if key in self._cuda_events:
+                ev0, ev1 = self._cuda_events[key]
+                with contextlib.suppress(RuntimeError):
+                    if ev1.query():
+                        ms_val = max(0.0, float(ev0.elapsed_time(ev1)))
+            elif key in self._cpu_ms:
+                ms_val = max(0.0, float(self._cpu_ms[key]))
+            if ms_val is not None:
+                phases[f"{key}_ms"] = round(ms_val, 3)
+
+        self._cuda_events.clear()
+        self._cpu_ms.clear()
+        self._cpu_starts.clear()
+        self._pending_start_ev.clear()
+        self._active_cuda = False
+
+        compute_parts = [
+            float(phases[k]) for k in ("fwd_ms", "bwd_ms", "opt_ms") if phases[k] is not None
+        ]
+        step_wall_ms = (
+            (window_elapsed_s * 1000.0 / float(max(window_steps, 1)))
+            if window_elapsed_s > 0.0
+            else 0.0
+        )
+        if compute_parts and step_wall_ms > 0.0:
+            phases["gpu_compute_pct"] = round(
+                min(100.0, 100.0 * sum(compute_parts) / step_wall_ms), 2
+            )
+        else:
+            phases["gpu_compute_pct"] = None
+        return phases
+
+
 class StepTelemetry:
     """Per-step training telemetry driven only by optimizer and module hooks."""
 
@@ -219,6 +331,31 @@ class StepTelemetry:
         self._totals = dict(clip_calls=0, clip_events=0)
         self._nonfinite_total = dict(grad_tensors=0, weight_tensors=0, preclip_norms=0, loss=0)
         self.model_info: dict[str, Any] = {}
+        self.profiler = PhaseProfiler(clock=clock)
+
+    def record_data_load(self, ms: float) -> None:
+        """Record CPU data-loading wait time in milliseconds (zero GPU sync)."""
+        self.profiler.record_data_load(ms)
+
+    def _next_step_is_sampled(self) -> bool:
+        nxt = self.global_step + 1
+        return nxt == 1 or nxt % self.every_n_steps == 0
+
+    def mark_h2d_start(self) -> None:
+        if self._installed and self._next_step_is_sampled():
+            self.profiler.begin_phase("h2d", use_cuda_event=torch.cuda.is_available())
+
+    def mark_h2d_end(self) -> None:
+        if self._installed:
+            self.profiler.end_phase("h2d", use_cuda_event=torch.cuda.is_available())
+
+    def mark_bwd_start(self) -> None:
+        if self._installed and self._next_step_is_sampled():
+            self.profiler.begin_phase("bwd", use_cuda_event=torch.cuda.is_available())
+
+    def mark_bwd_end(self) -> None:
+        if self._installed:
+            self.profiler.end_phase("bwd", use_cuda_event=torch.cuda.is_available())
 
     # ------------------------------------------------------------------ lifecycle
     def __enter__(self) -> StepTelemetry:
@@ -302,8 +439,15 @@ class StepTelemetry:
 
         def count_forward(module: nn.Module, _args: Any) -> None:
             self._forwards["train" if module.training else "eval"] += 1
+            if module.training and self._installed and self._next_step_is_sampled():
+                self.profiler.begin_phase("fwd", use_cuda_event=torch.cuda.is_available())
+
+        def after_forward(module: nn.Module, _args: Any, _out: Any) -> None:
+            if module.training and self._installed:
+                self.profiler.end_phase("fwd", use_cuda_event=torch.cuda.is_available())
 
         self._model_handles.append(model.register_forward_pre_hook(count_forward))
+        self._model_handles.append(model.register_forward_hook(after_forward))
 
     def _name_blocks(self, model: nn.Module, named: list[tuple[str, Any]]) -> dict[int, str]:
         # Skip wrapper levels that hold a single parameterised child and no parameter of their own.
@@ -499,8 +643,8 @@ class StepTelemetry:
             return None
         self._ensure_blocks(optimizer, state)
         assert state.block_names is not None and state.sample is not None
-        grad_norms: list[torch.Tensor] = []
-        weight_norms: list[torch.Tensor] = []
+        grad_tensors: list[torch.Tensor] = []
+        weight_tensors: list[torch.Tensor] = []
         blocks: list[int] = []
         device: torch.device | None = None
         with torch.no_grad():
@@ -513,12 +657,16 @@ class StepTelemetry:
                         grad = grad.coalesce().values()
                     if device is None:
                         device = p.device
-                    grad_norms.append(torch.linalg.vector_norm(grad.detach().float()).to(device))
-                    weight_norms.append(torch.linalg.vector_norm(p.detach().float()).to(device))
+                    grad_tensors.append(grad.detach())
+                    weight_tensors.append(p.detach())
                     blocks.append(state.block_of[id(p)])
+            dev_eff = device or torch.device("cpu")
+            grad_norms = _batched_l2_norms(grad_tensors, dev_eff)
+            weight_norms = _batched_l2_norms(weight_tensors, dev_eff)
             olds = [p.detach().reshape(-1)[:take].float().clone() for p, take, _ in state.sample]
         lrs = [float(g["lr"]) for g in optimizer.param_groups if "lr" in g]
         wds = [float(g["weight_decay"]) for g in optimizer.param_groups if "weight_decay" in g]
+        self.profiler.begin_phase("opt", use_cuda_event=(dev_eff.type == "cuda"))
         state.pending = dict(
             grad_norms=grad_norms,
             weight_norms=weight_norms,
@@ -538,6 +686,7 @@ class StepTelemetry:
         assert state.block_names is not None and state.sample is not None
         n_blocks = len(state.block_names)
         device = pending["device"] or torch.device("cpu")
+        self.profiler.end_phase("opt", use_cuda_event=(device.type == "cuda"))
         f64 = torch.float64
         with torch.no_grad():
             zeros_b = torch.zeros(n_blocks, dtype=f64, device=device)
@@ -557,17 +706,12 @@ class StepTelemetry:
                 s_idx = torch.tensor(
                     [b for _, _, b in state.sample], dtype=torch.long, device=device
                 )
-                deltas = torch.stack(
-                    [
-                        torch.linalg.vector_norm(p.detach().reshape(-1)[:take].float() - old).to(
-                            device
-                        )
-                        for (p, take, _), old in zip(state.sample, pending["olds"], strict=True)
-                    ]
-                ).to(dtype=f64)
-                bases = torch.stack(
-                    [torch.linalg.vector_norm(old).to(device) for old in pending["olds"]]
-                ).to(dtype=f64)
+                diff_tensors = [
+                    p.detach().reshape(-1)[:take].float() - old
+                    for (p, take, _), old in zip(state.sample, pending["olds"], strict=True)
+                ]
+                deltas = torch.stack(_batched_l2_norms(diff_tensors, device)).to(dtype=f64)
+                bases = torch.stack(_batched_l2_norms(pending["olds"], device)).to(dtype=f64)
                 d_blocks = zeros_b.index_add(0, s_idx, deltas.square())
                 o_blocks = zeros_b.index_add(0, s_idx, bases.square())
             else:
@@ -669,6 +813,9 @@ class StepTelemetry:
             forwards_per_s=((forwards - state.last_forwards) / elapsed) if elapsed > 0 else None,
             train_forwards=forwards,
             eval_forwards=self._forwards["eval"],
+            phase_profile=self.profiler.harvest(
+                window_elapsed_s=elapsed, window_steps=window_steps
+            ),
         )
         if torch.cuda.is_available():
             mb = 1024.0**2

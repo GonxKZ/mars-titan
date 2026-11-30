@@ -299,9 +299,9 @@ class UnitaryFHRRPhaseBinder(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        base = (
-            self.role_med_emb if timescale == "medium" else self.role_slow_emb
-        ).to(device=device, dtype=dtype)
+        base = (self.role_med_emb if timescale == "medium" else self.role_slow_emb).to(
+            device=device, dtype=dtype
+        )
         if self.regime_phase_proj is not None and regime_vec is not None:
             calc_dt = _calc_dtype(dtype)
             with _autocast_disabled(device):
@@ -503,10 +503,7 @@ class EpistemicPrecisionWriteGate(nn.Module):
 
             # Inverse-variance precision damping (strictly monotonic decreasing in noise/epist/miss)
             pi_stat_sess = 1.0 / (
-                1.0
-                + b_noise_ord * excess_noise
-                + b_epist_ord * ep_sess
-                + beta_miss * miss_sess
+                1.0 + b_noise_ord * excess_noise + b_epist_ord * ep_sess + beta_miss * miss_sess
             )
             pi_sess = pi_min + (1.0 - pi_min) * pi_stat_sess * g_sess
 
@@ -670,13 +667,9 @@ class CausalThreeMemoryBank(nn.Module):
 
         # Frontier 2025-2026 3-Memory Core Upgrades (pure DL/neural-memory theory, 0 syncs):
         # Upgrade A: Gated DeltaNet Selective Erasure + Yaad fat-tail damping
-        self.register_buffer(
-            "_delta_cap", torch.tensor([0.85, 0.55, 0.28], dtype=torch.float32)
-        )
+        self.register_buffer("_delta_cap", torch.tensor([0.85, 0.55, 0.28], dtype=torch.float32))
         if self.use_3mem_delta_erasure:
-            self.router_delta_gate: nn.Linear | None = nn.Linear(
-                self.hidden_dim, 3 * self.n_heads
-            )
+            self.router_delta_gate: nn.Linear | None = nn.Linear(self.hidden_dim, 3 * self.n_heads)
             nn.init.normal_(self.router_delta_gate.weight, std=0.05)
             nn.init.constant_(self.router_delta_gate.bias, 0.4)
             self.router_asset_delta_raw: nn.Parameter | None = nn.Parameter(
@@ -1618,9 +1611,7 @@ class CausalThreeMemoryBank(nn.Module):
             beta_a3 = 0.25 * torch.sigmoid(b_a_raw[2]) * write_gate_a * pi_a_dt[:, 2:3]
             ds_h = 0.35 * self.huber_delta
             ss_n = torch.sqrt((surp_slow_raw * surp_slow_raw).sum(dim=-1, keepdim=True) + 1e-12)
-            yaad_s = torch.clamp(ds_h / ss_n, max=1.0) / (
-                1.0 + (ss_n / max(ds_h, 1e-4)).pow(2)
-            )
+            yaad_s = torch.clamp(ds_h / ss_n, max=1.0) / (1.0 + (ss_n / max(ds_h, 1e-4)).pow(2))
             surp_slow = surp_slow_raw * yaad_s
             b_slow_base = cur_banks["B_slow"] - beta_a3 * read_pred_slow
             slow_delta_write = beta_a3 * (read_pred_slow + surp_slow)
@@ -2013,9 +2004,7 @@ class CompactQuantToolAdapter(nn.Module):
         # Soft top-k router (`router_` prefix -> 1.0x LR in muP) + DeepSeek Aux-Loss-Free bias
         self.tool_router_h_norm = RMSNormSOTA(self.hidden_dim, eps=eps)
         self.tool_router_ctx_norm = RMSNormSOTA(max(1, self.context_dim), eps=eps)
-        self.tool_router_proj = nn.Linear(
-            self.hidden_dim + max(1, self.context_dim), self.n_tools
-        )
+        self.tool_router_proj = nn.Linear(self.hidden_dim + max(1, self.context_dim), self.n_tools)
         nn.init.normal_(self.tool_router_proj.weight, std=0.05 / math.sqrt(self.hidden_dim))
         nn.init.zeros_(self.tool_router_proj.bias)
         self.register_buffer("tool_balance_bias", torch.zeros(self.n_tools, dtype=torch.float32))
@@ -2568,10 +2557,21 @@ class _TabMSkipBranch(nn.Module):
         self.skip_scale = nn.Parameter(torch.full((), 0.15, dtype=torch.float32))
 
     def forward(self, tech_x: torch.Tensor) -> torch.Tensor:
+        # Factored BatchEnsemble GEMM: avoids [N, K, F] (~1.5-2.7 GiB at V14) + K x fewer fc2 FLOPs.
         xn = self.in_norm(tech_x)
-        x_k = xn.unsqueeze(1) * self.r_in.to(dtype=xn.dtype).unsqueeze(0)
-        h_k = F.silu(self.fc1(x_k)) * self.s_mid.to(dtype=xn.dtype).unsqueeze(0)
-        out = self.fc2(h_k).mean(dim=1)
+        lead_shape = xn.shape[:-1]
+        in_dim = xn.shape[-1]
+        k_m = self.n_members
+        w1 = self.fc1.weight.to(dtype=xn.dtype)  # [M, F]
+        r_in = self.r_in.to(dtype=xn.dtype)  # [K, F]
+        mid = w1.shape[0]
+        w_eff = (w1.unsqueeze(0) * r_in.unsqueeze(1)).reshape(k_m * mid, in_dim)
+        b1 = self.fc1.bias
+        b_eff = b1.to(dtype=xn.dtype).repeat(k_m) if b1 is not None else None
+        xn_2d = xn.reshape(-1, in_dim)
+        pre = F.linear(xn_2d, w_eff, b_eff).view(-1, k_m, mid)
+        h_mean = (F.silu(pre) * self.s_mid.to(dtype=xn.dtype).unsqueeze(0)).mean(dim=1)
+        out = self.fc2(h_mean).view(*lead_shape, self.fc2.out_features)
         return self.skip_scale.to(dtype=xn.dtype) * out
 
 
@@ -2845,12 +2845,28 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 out[k] = v
         return out
 
+    def set_physics_rank_cols(
+        self, cols: torch.Tensor | list[int] | tuple[int, ...] | None
+    ) -> None:
+        """Register static non-broadcast `physics_v4` column indices to skip constant-col sorts."""
+        if cols is None:
+            self.register_buffer("_physics_rank_cols", None, persistent=False)
+            return
+        dev = next(self.parameters()).device
+        t = (
+            cols.to(device=dev, dtype=torch.long).reshape(-1)
+            if isinstance(cols, torch.Tensor)
+            else torch.tensor([int(i) for i in cols], device=dev, dtype=torch.long)
+        )
+        self.register_buffer("_physics_rank_cols", t, persistent=False)
+
     def _preprocess_cross_section(
         self,
         x: torch.Tensor,
         *,
         apply_gaussian_rank: bool,
         present_row_mask: torch.Tensor | None = None,
+        active_cols: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Zero-sync NaN-isolated preprocessing: dual `[clipped_z, gaussian_rank]` or z-score."""
         is_fin = torch.isfinite(x)
@@ -2863,13 +2879,17 @@ class MarsTitanThreeMemoryV3(nn.Module):
         if apply_gaussian_rank and self.config.use_dual_level_rank_input:
             clipped_z = torch.where(valid, clean.clamp(-8.0, 8.0), torch.zeros_like(clean))
             g_rank = (
-                gaussian_rank_features(clean, mask=valid, clip_val=8.0).to(dtype=x.dtype)
+                gaussian_rank_features(clean, mask=valid, clip_val=8.0, active_cols=active_cols).to(
+                    dtype=x.dtype
+                )
                 if clean.shape[0] >= 2
                 else torch.zeros_like(clean)
             )
             return torch.cat([clipped_z, g_rank], dim=-1)
         if apply_gaussian_rank and clean.shape[0] >= 3:
-            return gaussian_rank_features(clean, mask=valid, clip_val=8.0).to(dtype=x.dtype)
+            return gaussian_rank_features(
+                clean, mask=valid, clip_val=8.0, active_cols=active_cols
+            ).to(dtype=x.dtype)
         if clean.shape[0] >= 2:
             return fused_cross_sectional_zscore_clip(
                 clean,
@@ -2934,10 +2954,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 else:
                     f_obs = mask_bool[:, 1:2].expand(-1, c.fundamentals_dim) & torch.isfinite(f_t)
                     raw_f_om = batch.get("fundamentals_obs_mask")
-                    if (
-                        isinstance(raw_f_om, torch.Tensor)
-                        and raw_f_om.shape == f_t.shape
-                    ):
+                    if isinstance(raw_f_om, torch.Tensor) and raw_f_om.shape == f_t.shape:
                         f_om_t = raw_f_om.to(device=device)
                         f_obs = f_obs & torch.isfinite(f_om_t) & (f_om_t > 0.5)
                     f_safe = torch.where(f_obs, f_t.clamp(-8.0, 8.0), torch.zeros_like(f_t))
@@ -2972,10 +2989,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 else:
                     m_obs = mask_bool[:, 2:3].expand(-1, c.macro_dim) & torch.isfinite(m_t)
                     raw_m_om = batch.get("macro_obs_mask")
-                    if (
-                        isinstance(raw_m_om, torch.Tensor)
-                        and raw_m_om.shape == m_t.shape
-                    ):
+                    if isinstance(raw_m_om, torch.Tensor) and raw_m_om.shape == m_t.shape:
                         m_om_t = raw_m_om.to(device=device)
                         m_obs = m_obs & torch.isfinite(m_om_t) & (m_om_t > 0.5)
                     m_safe = torch.where(m_obs, m_t.clamp(-8.0, 8.0), torch.zeros_like(m_t))
@@ -3081,8 +3095,13 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 else phys_zeros
             )
         else:
+            p_cols = batch.get("physics_rank_cols")
+            if not isinstance(p_cols, torch.Tensor):
+                p_cols = getattr(self, "_physics_rank_cols", None)
             phys_in = self._preprocess_cross_section(
-                phys_raw.to(device=device, dtype=dtype), apply_gaussian_rank=True
+                phys_raw.to(device=device, dtype=dtype),
+                apply_gaussian_rank=True,
+                active_cols=p_cols,
             )
         phys_emb = self.enc_physics(phys_in)
 
@@ -3096,9 +3115,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
         regime_raw = batch.get("regime_vec")
         if isinstance(regime_raw, torch.Tensor):
             rv = regime_raw.to(device=device, dtype=dtype).reshape(-1)
-            regime_vec = torch.where(
-                torch.isfinite(rv), rv.clamp(-8.0, 8.0), torch.zeros_like(rv)
-            )
+            regime_vec = torch.where(torch.isfinite(rv), rv.clamp(-8.0, 8.0), torch.zeros_like(rv))
         else:
             regime_vec = ctx.mean(dim=0)
 
@@ -3180,7 +3197,9 @@ class MarsTitanThreeMemoryV3(nn.Module):
             wp_ids = st.get("last_tool_w_prev_ids")
             if asset_ids is not None and isinstance(wp_ids, torch.Tensor):
                 w_prev_aligned = _align_vector_by_asset_ids(
-                    asset_ids, wp_ids, wp_st.to(device=device, dtype=dtype)  # type: ignore[arg-type]
+                    asset_ids,
+                    wp_ids,
+                    wp_st.to(device=device, dtype=dtype),  # type: ignore[arg-type]
                 )
             elif wp_st.shape[0] == n_assets:  # type: ignore[union-attr]
                 w_prev_aligned = wp_st.to(device=device, dtype=dtype)  # type: ignore[union-attr]
@@ -3373,8 +3392,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
             pred_final = step_outputs[-1]
             if self.cf_sim is not None and e_cf_k0 is not None and e_cf_last is not None:
                 cf_fragility_loss = (
-                    F.relu(e_cf_last - e_cf_k0.detach()).mean()
-                    + 0.1 * e_cf_last.mean()
+                    F.relu(e_cf_last - e_cf_k0.detach()).mean() + 0.1 * e_cf_last.mean()
                 ).to(dtype=dtype)
             loop_diag = dict(
                 mhc_row_err_max=torch.stack(mhc_row_errs).max(),

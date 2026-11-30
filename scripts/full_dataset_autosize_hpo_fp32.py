@@ -87,6 +87,8 @@ VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 HARD_GROSS_FLOOR_MIN: float = 0.65
 SM120_TOTAL_VRAM_GB: float = 96.0
 SM120_SAFE_VRAM_CEILING_GB: float = 84.0
+SM90_TOTAL_VRAM_GB: float = 80.0
+SM90_SAFE_VRAM_CEILING_GB: float = 72.0  # <= 90% of 80 GiB H100 HBM3 (Colab fallback)
 SM121_TOTAL_UNIFIED_RAM_GB: float = 121.0
 SM121_SAFE_VRAM_CEILING_GB: float = 54.0  # <= 45% of 121 GiB DGX GB10 unified RAM (never swaps OS)
 ZERO_COPY_STREAMING_VRAM_GB: float = 0.02  # 8.33 MiB US / 1.66 MiB CN double-buffered
@@ -733,6 +735,8 @@ def compute_autosize_vram_guard(
     eff_phys_dim = resolve_phys_dim(market=mkt_u, dataset_version=ver, phys_dim=phys_dim)
     if hw_s == "sm_120":
         eff_cap = min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
+    elif hw_s == "sm_90":
+        eff_cap = min(float(usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
     elif is_gb10:
         eff_cap = min(float(usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
     else:
@@ -831,9 +835,7 @@ def validate_adaptive_learning_and_anticheat_contract(
             f"got {precision!r}"
         )
     if int(min_epochs) < 2:
-        raise ValueError(
-            f"Anti-underfitting guard requires min_epochs >= 2, got {min_epochs}"
-        )
+        raise ValueError(f"Anti-underfitting guard requires min_epochs >= 2, got {min_epochs}")
     if int(max_epochs_safety) < max(50, int(min_epochs) + int(warmdown_epochs)):
         raise ValueError(
             f"Uncapped adaptive convergence requires high safety ceiling max_epochs_safety >= 50, "
@@ -1091,7 +1093,11 @@ class UnbiasedFullDatasetScalingCalibrator:
         default_cap = (
             SM121_SAFE_VRAM_CEILING_GB
             if self.hardware_target == "sm_121"
-            else SM120_SAFE_VRAM_CEILING_GB
+            else (
+                SM90_SAFE_VRAM_CEILING_GB
+                if self.hardware_target == "sm_90"
+                else SM120_SAFE_VRAM_CEILING_GB
+            )
         )
         self.usable_vram_gb = min(
             default_cap,
@@ -1178,7 +1184,9 @@ class UnbiasedFullDatasetScalingCalibrator:
                 if math.isfinite(v_r):
                     obs_val_by_dl[(d_r, l_r)] = v_r
 
-        max_hw_workers = 1 if self.hardware_target == "sm_121" else 8
+        max_hw_workers = (
+            1 if self.hardware_target == "sm_121" else (6 if self.hardware_target == "sm_90" else 8)
+        )
         grid_table: list[dict[str, Any]] = []
         for d_raw in sorted({int(w) for w in widths if int(w) >= 128}):
             for l_raw in sorted({max(1, int(lv)) for lv in depths}):
@@ -1204,14 +1212,14 @@ class UnbiasedFullDatasetScalingCalibrator:
                 if not vg["fits_vram_guard"]:
                     max_safe_w = 0
                 else:
-                    max_safe_w = max(
-                        1, min(max_hw_workers, int(self.usable_vram_gb // per_w_gb))
-                    )
-                    if self.hardware_target == "sm_120" and self.market == "US":
+                    max_safe_w = max(1, min(max_hw_workers, int(self.usable_vram_gb // per_w_gb)))
+                    if self.hardware_target in ("sm_120", "sm_90") and self.market == "US":
                         if d_raw >= 1536:
                             max_safe_w = min(max_safe_w, 2 if eff_assets <= 4500 else 1)
                         elif d_raw >= 1280:
-                            max_safe_w = min(max_safe_w, 3)
+                            max_safe_w = min(
+                                max_safe_w, 3 if self.hardware_target == "sm_120" else 2
+                            )
 
                 # Multi-era effective-rank saturation curve
                 eff_capacity_dim = float(d_raw) * (1.0 + 0.18 * float(l_raw - 2))
@@ -1222,13 +1230,12 @@ class UnbiasedFullDatasetScalingCalibrator:
                 erank_utilization_ratio = predicted_erank / float(d_raw)
 
                 # Effective statistical complexity vs full-dataset N_eff (bias-variance trade-off)
-                eff_params = (
-                    (24.0 * float(l_raw) + 6.0 * float(num_experts)) * float(d_raw * d_raw)
-                    + (4.0 + 0.5 * float(tabm_k)) * float(eff_phys) * float(d_raw)
-                )
+                eff_params = (24.0 * float(l_raw) + 6.0 * float(num_experts)) * float(
+                    d_raw * d_raw
+                ) + (4.0 + 0.5 * float(tabm_k)) * float(eff_phys) * float(d_raw)
                 # Regularized effective DOF under AdamW + weight decay + OrthoGrad grows ~ P^0.42
                 variance_penalty = (
-                    0.065 * fam_var_mult * ((eff_params ** 0.42) / math.sqrt(max(1.0, n_eff_total)))
+                    0.065 * fam_var_mult * ((eff_params**0.42) / math.sqrt(max(1.0, n_eff_total)))
                 )
                 # Mild depth-ratio regularization against ultra-thin deep towers
                 aspect_penalty = 0.015 * max(0.0, 64.0 - (float(d_raw) / float(l_raw))) / 64.0
@@ -1898,7 +1905,11 @@ def run_autosize_and_micro_hpo_for_champion(
     eff_cap_vram = (
         min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
         if str(hardware_target) == "sm_120"
-        else float(usable_vram_gb)
+        else (
+            min(float(usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
+            if str(hardware_target) == "sm_90"
+            else float(usable_vram_gb)
+        )
     )
     eff_k_grid = tuple(int(x) for x in (tabm_k_grid or lad["tabm_k"])) or (int(tabm_k),)
     eff_e_grid = tuple(int(x) for x in (num_experts_grid or lad["num_experts"])) or (
@@ -1940,9 +1951,7 @@ def run_autosize_and_micro_hpo_for_champion(
         enable_completedp=bool(enable_completedp and not innovations_off),
         completedp_depth_alpha=float(completedp_depth_alpha),
         enable_10tf_fusion=bool(enable_10tf_fusion and not innovations_off),
-        enable_obsessive_quant_toolkit=bool(
-            enable_obsessive_quant_toolkit and not innovations_off
-        ),
+        enable_obsessive_quant_toolkit=bool(enable_obsessive_quant_toolkit and not innovations_off),
         gross_floor=float(gross_floor),
         node_id=str(node_id),
         innovations_off=bool(innovations_off),
@@ -2509,9 +2518,7 @@ def build_locked_manifest(
                 res.get("enable_apex_synthesis", False) and not innovations_off
             ),
             enable_completedp=bool(res.get("enable_completedp", False) and not innovations_off),
-            completedp_depth_alpha=float(
-                res.get("completedp_depth_alpha", completedp_depth_alpha)
-            ),
+            completedp_depth_alpha=float(res.get("completedp_depth_alpha", completedp_depth_alpha)),
             gradient_checkpointing=bool(res["gradient_checkpointing"]),
             gpu_preload_sessions=bool(res.get("gpu_preload_sessions", False)),
             session_streaming_backend=str(
@@ -2602,9 +2609,7 @@ def build_locked_manifest(
         max_epochs_safety=int(max_epochs_safety),
         anti_cheat_gates_count=ANTI_CHEAT_GATES_COUNT,
         unbiased_scaling_calibration=(
-            dict(unbiased_scaling_calibration)
-            if unbiased_scaling_calibration is not None
-            else None
+            dict(unbiased_scaling_calibration) if unbiased_scaling_calibration is not None else None
         ),
         full_history_depth_audit=(
             dict(history_depth_audit)
@@ -4149,9 +4154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         min(float(args.usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
         if str(args.hardware_target) == "sm_120"
         else (
-            min(float(args.usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
-            if str(args.hardware_target) == "sm_121"
-            else float(args.usable_vram_gb)
+            min(float(args.usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
+            if str(args.hardware_target) == "sm_90"
+            else (
+                min(float(args.usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
+                if str(args.hardware_target) == "sm_121"
+                else float(args.usable_vram_gb)
+            )
         )
     )
 

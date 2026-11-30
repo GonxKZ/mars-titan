@@ -40,7 +40,9 @@ from mars_titan.training.campaign_v13.kernel_gate import (
     KernelMonitor,
     KernelSession,
     activate_custom_kernels,
+    arch_tag_for_device,
     clamp_shape,
+    configure_persistent_triton_cache,
     decide_activation,
     decision_key,
     decision_mismatch,
@@ -76,7 +78,7 @@ SEALED_NAME = "holdout_2024"
 # Pauses decided by a trainer itself (not by the relay budget): the job waits for the next relay
 # and the worker goes on with the rest of the queue.
 JOB_LEVEL_PAUSES: tuple[str, ...] = ("command_paused",)
-HARDWARE_CHOICES: tuple[str, ...] = ("rtx_pro_6000", "dgx_gb10")
+HARDWARE_CHOICES: tuple[str, ...] = ("rtx_pro_6000", "dgx_gb10", "h100_80gb")
 # Loss modules whose forward output is recorded per component (hooked at construction).
 LOSS_CLASSES: tuple[str, ...] = (
     "mars_titan.models.mmarrs.granular_heads:MMARRSMultiTaskLoss",
@@ -555,6 +557,10 @@ def setup_runtime(cfg: WorkerConfig) -> tuple[Any, Any, dict[str, Any]]:
     if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
         raise RuntimeError("strict FP32 violated: TF32 is enabled after applying the profile")
     if device.type == "cuda":
+        cache_root = (
+            Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mars_titan" / "triton"
+        )
+        configure_persistent_triton_cache(cache_root, cfg.hardware, device)
         fraction = resolve_gpu_fraction(cfg, profile)
         if fraction is not None:
             torch.cuda.set_per_process_memory_fraction(float(fraction), 0)
@@ -566,15 +572,84 @@ def setup_runtime(cfg: WorkerConfig) -> tuple[Any, Any, dict[str, Any]]:
 NOMINAL_ROWS: dict[str, int] = {"CN": 810, "US": 4158}
 
 
-def market_rows(data_root: str | Path, market: str) -> int:
-    """Assets in the last modern session of a market: the N a job hands to the kernel gate."""
-    manifest = Path(data_root) / "store" / str(market) / "modern" / "manifest.json"
-    rows = 0
-    with contextlib.suppress(OSError, ValueError, KeyError, IndexError, TypeError):
-        sessions = json.loads(manifest.read_text(encoding="utf-8"))["sessions"]
-        _chunk, start, stop, _day = sessions[-1]
-        rows = int(stop) - int(start)
-    return rows if rows > 0 else NOMINAL_ROWS.get(str(market), 810)
+def market_shape_stats(
+    data_root: str | Path,
+    market: str,
+    *,
+    include_century: bool = False,
+) -> dict[str, Any]:
+    """Read real per-session row distribution and physics_dim from store + block manifests."""
+    root = Path(data_root)
+    counts: list[int] = []
+    n_last = 0
+    base_phys_dim: int | None = None
+    kinds = ("modern", "century") if include_century else ("modern",)
+    for kind in kinds:
+        manifest_path = root / "store" / str(market) / kind / "manifest.json"
+        with contextlib.suppress(OSError, ValueError, KeyError, IndexError, TypeError):
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            sessions = raw.get("sessions") or []
+            kind_counts = [max(0, int(s[2]) - int(s[1])) for s in sessions if len(s) >= 3]
+            if kind_counts:
+                counts.extend(kind_counts)
+                if kind == "modern":
+                    n_last = kind_counts[-1]
+            if base_phys_dim is None:
+                dims = raw.get("dims") or {}
+                if dims.get("physics_dim"):
+                    base_phys_dim = int(dims["physics_dim"])
+    # Add verified feature-block physics widths if present under store/<market>/blocks/
+    extra_phys = 0
+    blocks_dir = root / "store" / str(market) / "blocks"
+    if blocks_dir.is_dir():
+        for bdir in sorted(blocks_dir.iterdir()):
+            bman = bdir / "manifest.json"
+            if not bman.is_file():
+                continue
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                bm = json.loads(bman.read_text(encoding="utf-8"))
+                if bm.get("verified") is False:
+                    continue
+                if bm.get("join_mode", "physics_concat") != "physics_concat":
+                    continue
+                fw = int(bm.get("feature_width") or bm.get("width") or 0)
+                mw = int(bm.get("mask_width") or 0)
+                extra_phys += fw + mw
+    physics_dim = (base_phys_dim + extra_phys) if base_phys_dim is not None else None
+    if not counts:
+        nom = NOMINAL_ROWS.get(str(market), 810)
+        return dict(
+            n_last=nom,
+            n_median=nom,
+            n_p95=nom,
+            n_max=nom,
+            n_sessions=0,
+            physics_dim=physics_dim,
+        )
+    s_counts = sorted(counts)
+    n_s = len(s_counts)
+    n_med = s_counts[n_s // 2]
+    n_p95 = s_counts[min(n_s - 1, int(0.95 * (n_s - 1)))]
+    n_max = s_counts[-1]
+    return dict(
+        n_last=n_last if n_last > 0 else n_max,
+        n_median=n_med,
+        n_p95=n_p95,
+        n_max=n_max,
+        n_sessions=n_s,
+        physics_dim=physics_dim,
+    )
+
+
+def market_rows(
+    data_root: str | Path,
+    market: str,
+    *,
+    include_century: bool = False,
+) -> int:
+    """Maximum cross-section N of a market from store manifests (falls back to nominal)."""
+    stats = market_shape_stats(data_root, market, include_century=include_century)
+    return int(stats["n_max"])
 
 
 def _utc_stamp() -> str:
@@ -606,6 +681,8 @@ def ensure_kernel_decision(
     if not gpu:
         return None
     path = paths.kernels_dir / "decision.json"
+    arch_tag = arch_tag_for_device(cfg.hardware, device)
+    arch_path = paths.kernels_dir / f"decision_{arch_tag}.json"
     key = decision_key(cfg.hardware, device)
     policy = str(cfg.knob("kernel_policy"))
     wanted: list[tuple[int, int]] = []
@@ -613,7 +690,20 @@ def ensure_kernel_decision(
         shape = clamp_shape(int(n), int(d))
         if shape not in wanted:
             wanted.append(shape)
-    stored = read_json(path, default=None)
+    # Keep both decision.json (active) and decision_<sm>.json (per-arch cache across G4 <-> H100).
+    # If decision.json belongs to the current hardware, treat it as authoritative so external
+    # invalidation/edits trigger re-measurement; otherwise fall back to the cached per-arch table.
+    stored_arch = read_json(arch_path, default=None)
+    stored_main = read_json(path, default=None)
+    main_hw = (
+        str(stored_main.get("hardware") or dict(stored_main.get("key") or {}).get("hardware") or "")
+        if isinstance(stored_main, dict)
+        else ""
+    )
+    if stored_main is not None and (main_hw == cfg.hardware or stored_arch is None):
+        stored = stored_main
+    else:
+        stored = stored_arch if stored_arch is not None else stored_main
     problem: str | None = None
     if stored is not None:
         problem = (
@@ -626,8 +716,15 @@ def ensure_kernel_decision(
         have = {(int(row["n"]), int(row["d"])) for row in decision["rows"]}
         missing = [shape for shape in wanted if shape not in have]
         if not missing:
+            # Keep active decision.json & per-arch decision_<sm>.json synchronized on relay switch
+            if stored_main is None or decision_mismatch(
+                stored_main, campaign_id=cfg.campaign_id, key=key
+            ):
+                write_json_atomic(path, decision)
+            if stored_arch is None:
+                write_json_atomic(arch_path, decision)
             log(
-                f"[V13][KERNELS] reusing {path} (measured {decision.get('measured_utc')}, "
+                f"[V13][KERNELS] reusing {arch_path} (measured {decision.get('measured_utc')}, "
                 f"{len(decision['rows'])} shapes): nothing is measured again"
             )
             return decision
@@ -727,10 +824,13 @@ def ensure_kernel_decision(
     )
     decision.setdefault("measured_utc", stamp)
     decision["updated_utc"] = stamp
+    decision["arch_tag"] = arch_tag
+    decision["arch_path"] = str(arch_path)
+    write_json_atomic(arch_path, decision)
     write_json_atomic(path, decision)
     decision = read_json(path, default=decision)  # exactly what later readers will see
     log(
-        f"[V13][KERNELS] table written to {path} (GPU exclusive: {exclusive})\n"
+        f"[V13][KERNELS] table written to {arch_path} & {path} (GPU exclusive: {exclusive})\n"
         + format_decision(decision, policy=policy)
     )
     return decision

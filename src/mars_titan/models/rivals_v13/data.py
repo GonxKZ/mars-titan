@@ -326,6 +326,7 @@ class CausalWindowBuilder:
         lookback: int,
         *,
         device: torch.device | str = "cpu",
+        max_device_cache_mb: float = 512.0,
     ) -> None:
         self.source = source
         self.lookback = max(1, int(lookback))
@@ -334,31 +335,48 @@ class CausalWindowBuilder:
         self.input_dim = source.feature_dim + 1
         self.device = torch.device(device)
         self._on_device: OrderedDict[int, tuple[torch.Tensor, ...]] = OrderedDict()
+        self._on_device_bytes: OrderedDict[int, int] = OrderedDict()
+        self._cached_bytes = 0
         self._device_cap = source.cache_capacity
+        self._max_device_bytes = (
+            int(max(float(max_device_cache_mb), 0.0) * 1024.0 * 1024.0)
+            if self.device.type == "cuda"
+            else 0
+        )
 
     def _device_session(self, index: int) -> tuple[torch.Tensor, ...]:
         """`(ids, sorted ids, order, features + presence 1, context)` of a session on the device."""
         hit = self._on_device.get(index)
         if hit is not None:
             self._on_device.move_to_end(index)
+            self._on_device_bytes.move_to_end(index)
             return hit
         feats = self.source.get(index)
         padded = torch.ones((feats.n_assets, self.input_dim), dtype=torch.float32)
         padded[:, : self.feature_dim] = torch.from_numpy(feats.x)
+        nb = self.device.type == "cuda"
         entry = (
-            torch.from_numpy(feats.ids).to(self.device),
-            torch.from_numpy(feats.sorted_ids).to(self.device),
-            torch.from_numpy(feats.order).to(self.device),
-            padded.to(self.device),
-            torch.from_numpy(feats.ctx).to(self.device),
+            torch.from_numpy(feats.ids).to(self.device, non_blocking=nb),
+            torch.from_numpy(feats.sorted_ids).to(self.device, non_blocking=nb),
+            torch.from_numpy(feats.order).to(self.device, non_blocking=nb),
+            padded.to(self.device, non_blocking=nb),
+            torch.from_numpy(feats.ctx).to(self.device, non_blocking=nb),
         )
+        nbytes = sum(int(t.numel()) * int(t.element_size()) for t in entry)
         self._on_device[index] = entry
-        while len(self._on_device) > self._device_cap:
-            self._on_device.popitem(last=False)
+        self._on_device_bytes[index] = nbytes
+        self._cached_bytes += nbytes
+        while len(self._on_device) > self._device_cap or (
+            self._max_device_bytes > 0
+            and self._cached_bytes > self._max_device_bytes
+            and len(self._on_device) > self.lookback
+        ):
+            evicted_k, _ = self._on_device.popitem(last=False)
+            self._cached_bytes -= self._on_device_bytes.pop(evicted_k, 0)
         return entry
 
     def window_tensors(self, index: int) -> dict[str, torch.Tensor]:
-        """The same window as :meth:`window`, built on the device and time-major.
+        """The same window as :meth:`window`, built on the device and time-major (0 host syncs).
 
         Returns `x` as `[T, N, F + 1]` (presence flag in the last channel) and `ctx` as
         `[T, M]`. Sessions stay cached on the device, so on GPU the alignment costs no host
@@ -367,23 +385,31 @@ class CausalWindowBuilder:
         i = int(index)
         cur_ids, _, _, cur_x, cur_ctx = self._device_session(i)
         n, t_len = int(cur_x.shape[0]), self.lookback
-        x = torch.zeros((t_len, n, self.input_dim), dtype=torch.float32, device=self.device)
+        # Allocate uninitialized output and zero only unused leading pad slots (halves HBM writes!)
+        x = torch.empty((t_len, n, self.input_dim), dtype=torch.float32, device=self.device)
         ctx = torch.zeros((t_len, self.context_dim), dtype=torch.float32, device=self.device)
-        x[t_len - 1] = cur_x
-        ctx[t_len - 1] = cur_ctx
+        zero_s = x.new_zeros(())
+        x[t_len - 1].copy_(cur_x)
+        ctx[t_len - 1].copy_(cur_ctx)
+        filled_lo = t_len - 1
         for k in range(1, t_len):
             j = i - k
             if j < 0:
                 break
+            slot = t_len - 1 - k
+            filled_lo = slot
             _, prev_sorted, prev_order, prev_x, prev_ctx = self._device_session(j)
-            ctx[t_len - 1 - k] = prev_ctx
+            ctx[slot].copy_(prev_ctx)
             if int(prev_x.shape[0]) == 0 or n == 0:
+                x[slot].zero_()
                 continue
             pos = torch.searchsorted(prev_sorted, cur_ids).clamp_(max=int(prev_sorted.shape[0]) - 1)
-            rows = (prev_sorted[pos] == cur_ids).nonzero(as_tuple=True)[0]
-            if int(rows.numel()) == 0:
-                continue
-            x[t_len - 1 - k].index_copy_(0, rows, prev_x.index_select(0, prev_order[pos[rows]]))
+            hit = prev_sorted[pos] == cur_ids
+            dst = x[slot]
+            torch.index_select(prev_x, 0, prev_order[pos], out=dst)
+            torch.where(hit.unsqueeze(-1), dst, zero_s, out=dst)
+        if filled_lo > 0:
+            x[:filled_lo].zero_()
         return dict(x=x, ctx=ctx)
 
     def window(self, index: int) -> Window:

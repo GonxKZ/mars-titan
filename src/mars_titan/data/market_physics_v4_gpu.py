@@ -430,12 +430,17 @@ def gaussian_rank_features(
     *,
     mask: torch.Tensor | None = None,
     clip_val: float = LIMIT,
+    active_cols: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Rangos gaussianos transversales por sesión `Phi^{-1}((r_i - 0.5) / n)` sin syncs host.
 
     Replica `session_ranks.gaussian_ranks` (Beasley-Erickson-Allison / Gu-Kelly-Xiu) con
     empates promediados. Acepta `[N, F]` (sección cruzada en dim 0) o `[T, N, F]` (en dim 1
     de forma independiente por sesión `t`, 100% causal). Valores ausentes/no finitos -> `0.0`.
+
+    Si `active_cols` (LongTensor 1D de índices de columna) se provee, sólo ordena/rankea esas
+    columnas (p. ej. omitiendo bloques broadcast constantes por sesión cuya transformación
+    gaussiana exacta es idénticamente `0.0`) con 0 syncs host y paridad bit-a-bit.
     """
     if x.ndim not in (2, 3):
         raise ValueError(f"Se espera tensor 2D [N, F] o 3D [T, N, F]; recibido ndim={x.ndim}")
@@ -452,20 +457,38 @@ def gaussian_rank_features(
         out_empty = torch.zeros_like(vals, dtype=x.dtype)
         return out_empty.squeeze(0) if squeeze_2d else out_empty
 
-    # Mover eje de activos N a la última dimensión: [T, F, N]
-    vals_tfn = vals.transpose(1, 2).contiguous()
-    pres_tfn = present.transpose(1, 2).contiguous()
+    col_idx: torch.Tensor | None = None
+    if active_cols is not None:
+        col_idx = active_cols.to(device=vals.device, dtype=torch.long).reshape(-1)
+        if col_idx.numel() == 0:
+            out_zero = torch.zeros_like(x3)
+            return out_zero.squeeze(0) if squeeze_2d else out_zero
+        vals_work = vals.index_select(2, col_idx)
+        pres_work = present.index_select(2, col_idx)
+    else:
+        vals_work = vals
+        pres_work = present
+
+    # Mover eje de activos N a la última dimensión: [T, F_act, N]
+    vals_tfn = vals_work.transpose(1, 2).contiguous()
+    pres_tfn = pres_work.transpose(1, 2).contiguous()
     masked = torch.where(pres_tfn, vals_tfn, float("inf"))
     ordered = masked.sort(dim=-1).values
-    lower = torch.searchsorted(ordered, masked, right=False)
-    upper = torch.searchsorted(ordered, masked, right=True)
-    rank = (lower + upper + 1).to(calc_dtype) * 0.5
+    use_i32 = int(vals_tfn.shape[-1]) < 1_000_000_000
+    lower = torch.searchsorted(ordered, masked, right=False, out_int32=use_i32)
+    upper = torch.searchsorted(ordered, masked, right=True, out_int32=use_i32)
+    rank = lower.add_(upper).add_(1).to(calc_dtype).mul_(0.5)
     count = pres_tfn.sum(dim=-1, keepdim=True).to(calc_dtype).clamp_min(1.0)
-    prob = (rank - 0.5) / count
-    safe_prob = torch.where(pres_tfn, prob, 0.5)
-    gauss = torch.special.ndtri(safe_prob).clamp(-clip_val, clip_val)
+    rank.sub_(0.5).div_(count)
+    safe_prob = torch.where(pres_tfn, rank, 0.5)
+    gauss = torch.special.ndtri(safe_prob).clamp_(-clip_val, clip_val)
     gauss = torch.where(pres_tfn, gauss, 0.0)
-    out = gauss.transpose(1, 2).to(dtype=x.dtype)
+    out_work = gauss.transpose(1, 2).to(dtype=x.dtype)
+    if col_idx is not None:
+        out = torch.zeros_like(x3)
+        out.index_copy_(2, col_idx, out_work)
+    else:
+        out = out_work
     return out.squeeze(0) if squeeze_2d else out
 
 
@@ -616,9 +639,9 @@ def batched_asset_microstructure_v4_torch(
     eta_mid_p = 0.5 * (log_h_p + log_l_p)
     ar_sq_raw = torch.zeros_like(log_c)
     if t_len > 1:
-        ar_sq_raw[1:] = (
-            4.0 * (log_c_p[:-1] - eta_mid_p[:-1]) * (log_c_p[:-1] - eta_mid_p[1:])
-        ).to(dtype=compute_dtype)
+        ar_sq_raw[1:] = (4.0 * (log_c_p[:-1] - eta_mid_p[:-1]) * (log_c_p[:-1] - eta_mid_p[1:])).to(
+            dtype=compute_dtype
+        )
     ar_sq = torch.where(traded, ar_sq_raw, float("nan"))
     ar_21 = torch.log1p(torch.sqrt(_rolling_mean_2d(ar_sq, 21).clamp_min(0.0)) * 100.0)
 
@@ -860,9 +883,9 @@ def _rmt_dual_gram_path(
         )
         xu = torch.bmm(x.transpose(1, 2), u_vecs)  # [B, N, W]
         clean_corr = torch.bmm(xu * w_mode.unsqueeze(1), xu.transpose(1, 2))
-        clean_corr[:, diag_idx, diag_idx] = (
-            clean_corr[:, diag_idx, diag_idx] + noise_mean.unsqueeze(-1)
-        )
+        clean_corr[:, diag_idx, diag_idx] = clean_corr[
+            :, diag_idx, diag_idx
+        ] + noise_mean.unsqueeze(-1)
         clean_corr = 0.5 * (clean_corr + clean_corr.transpose(1, 2))
         diag_sqrt = torch.sqrt(torch.diagonal(clean_corr, dim1=1, dim2=2).clamp_min(1e-8))
         clean_corr = clean_corr / (diag_sqrt.unsqueeze(2) * diag_sqrt.unsqueeze(1))
@@ -952,12 +975,12 @@ def _rmt_full_nxn_path(
             assert raw_out is not None and clean_out is not None
             noise_mask2 = ~signal_mask
             noise_cnt2 = noise_mask2.sum(dim=-1).clamp_min(1).to(dtype)
-            noise_mean = (
-                (eigvals * noise_mask2.to(dtype)).sum(dim=-1) / noise_cnt2
-            ).clamp_min(1e-4)
-            cleaned_eigs = torch.where(
-                noise_mask2, noise_mean.unsqueeze(-1), eigvals
-            ).clamp_min(1e-4)
+            noise_mean = ((eigvals * noise_mask2.to(dtype)).sum(dim=-1) / noise_cnt2).clamp_min(
+                1e-4
+            )
+            cleaned_eigs = torch.where(noise_mask2, noise_mean.unsqueeze(-1), eigvals).clamp_min(
+                1e-4
+            )
             clean_corr = torch.bmm(eigvecs * cleaned_eigs.unsqueeze(1), eigvecs.transpose(1, 2))
             clean_corr = 0.5 * (clean_corr + clean_corr.transpose(1, 2))
             diag_sqrt = torch.sqrt(torch.diagonal(clean_corr, dim1=1, dim2=2).clamp_min(1e-8))
@@ -1051,9 +1074,9 @@ def _rmt_batch_core(
                     top_k=top_k,
                     return_clean_corr=return_clean_corr,
                 )
-            dual_ok = (w_lens_t >= 3.0) & (
-                (~active) | (cnt_raw == w_lens_t.unsqueeze(1))
-            ).all(dim=1)
+            dual_ok = (w_lens_t >= 3.0) & ((~active) | (cnt_raw == w_lens_t.unsqueeze(1))).all(
+                dim=1
+            )
             if bool(dual_ok.all()):
                 return _rmt_dual_gram_path(
                     z,
@@ -1207,20 +1230,12 @@ def batched_causal_wasserstein_shift_torch(
     dev = r.device
     out = torch.zeros(t_len, dtype=compute_dtype, device=dev)
     t_first = maturity_lag - 1 + short_window + long_window
-    if (
-        short_window <= 0
-        or long_window <= 0
-        or n_assets == 0
-        or t_first >= t_len
-        or t_first < 0
-    ):
+    if short_window <= 0 or long_window <= 0 or n_assets == 0 or t_first >= t_len or t_first < 0:
         return out.to(torch.float32)
 
     grid = torch.linspace(0.01, 0.99, n_quantiles, dtype=compute_dtype, device=dev)
     b_total = t_len - t_first
-    chunk_b = max(
-        1, min(b_total, _l2_chunk_elems(compute_dtype) // max(long_window * n_assets, 1))
-    )
+    chunk_b = max(1, min(b_total, _l2_chunk_elems(compute_dtype) // max(long_window * n_assets, 1)))
 
     end_long_max = b_total - 1 + long_window
     end_short_max = end_long_max + short_window
@@ -1319,9 +1334,7 @@ def batched_causal_lead_lag_spillover_torch(
 
         signal = shrink * beta * (lead_cur[b0:b1] - xm).unsqueeze(1)
         signal = torch.where(var_x_col > 1e-12, signal, 0.0)
-        out[t_start + b0 : t_start + b1] = torch.nan_to_num(
-            signal, nan=0.0, posinf=0.0, neginf=0.0
-        )
+        out[t_start + b0 : t_start + b1] = torch.nan_to_num(signal, nan=0.0, posinf=0.0, neginf=0.0)
     return out.to(torch.float32)
 
 
@@ -1418,9 +1431,7 @@ def batched_macro_surprises_and_betas_torch(
         )
         rhs = p_xy[e_idx] - p_xy[s_idx]  # [B, K, nc]
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            gram_reg = (
-                gram if ridge_lambda > 0.0 else (gram + 1e-8 * eye_unit.unsqueeze(0))
-            )
+            gram_reg = gram if ridge_lambda > 0.0 else (gram + 1e-8 * eye_unit.unsqueeze(0))
             sol, _ = torch.linalg.solve_ex(gram_reg, rhs, check_errors=False)
             sol = torch.where(torch.isfinite(sol), sol, torch.zeros_like(sol))
         betas[valid_t, n0:n1, :] = sol.transpose(1, 2).clamp(-LIMIT, LIMIT)
@@ -1839,15 +1850,11 @@ def batched_multimodal_fusion_v4_torch(
             m_norm = torch.linalg.vector_norm(mem_prev, dim=-1)
             cos = (ne_tail * mem_prev).sum(dim=-1) / (n_norm * m_norm).clamp_min(1e-8)
             nov_raw = 1.0 - cos.clamp(-1.0, 1.0)
-            novelty[1:, n0:n1] = torch.where(
-                np_c[1:] & (m_norm > 1e-8), nov_raw, np_f[1:, n0:n1]
-            )
+            novelty[1:, n0:n1] = torch.where(np_c[1:] & (m_norm > 1e-8), nov_raw, np_f[1:, n0:n1])
 
     last_news = torch.cummax(torch.where(np_t, t_idx, -253), dim=0).values
     news_age = (t_idx - last_news).clamp(max=252).to(compute_dtype)
-    news_int = _causal_affine_scan(
-        torch.full_like(np_f, decay), (1.0 - decay) * np_f, init=0.0
-    )
+    news_int = _causal_affine_scan(torch.full_like(np_f, decay), (1.0 - decay) * np_f, init=0.0)
 
     # 2) Deriva visual de gráficos (decay escalar [T, nc, 1], chunked sobre N)
     c_drift = torch.zeros((t_len, n_assets), dtype=compute_dtype, device=dev)
@@ -1884,9 +1891,7 @@ def batched_multimodal_fusion_v4_torch(
         )
         pf_c = prev_fp[:, n0:n1]
         gather_idx = pf_c.clamp_min(0).unsqueeze(-1).expand(t_len, n1 - n0, d_fund)
-        fmem_before = torch.where(
-            (pf_c >= 0).unsqueeze(-1), torch.gather(fv_c, 0, gather_idx), 0.0
-        )
+        fmem_before = torch.where((pf_c >= 0).unsqueeze(-1), torch.gather(fv_c, 0, gather_idx), 0.0)
         f_dist = torch.linalg.vector_norm(fv_c - fmem_before, dim=-1) * inv_sqrt_df
         f_delta[:, n0:n1] = torch.where(fp_t[:, n0:n1], f_dist, 0.0)
 
@@ -2192,8 +2197,7 @@ class ZeroCopySessionStore:
             )
         assert offsets is not None
         chunks = [
-            np.arange(int(offsets[s_i + 1] - offsets[s_i]), dtype=np.int64)
-            for s_i in range(t_len)
+            np.arange(int(offsets[s_i + 1] - offsets[s_i]), dtype=np.int64) for s_i in range(t_len)
         ]
         return np.ascontiguousarray(np.concatenate(chunks) if chunks else np.empty(0, np.int64))
 
@@ -2348,9 +2352,7 @@ class ZeroCopySessionStore:
         offsets: np.ndarray | None = None
         if uniform:
             for key in first_keys:
-                packed[key] = np.stack(
-                    [_to_numpy_contiguous(s[key]) for s in sessions], axis=0
-                )
+                packed[key] = np.stack([_to_numpy_contiguous(s[key]) for s in sessions], axis=0)
         else:
             offsets = np.concatenate([[0], np.cumsum(np.asarray(counts, dtype=np.int64))])
             for key in first_keys:
@@ -2394,8 +2396,7 @@ class ZeroCopySessionStore:
         offsets_path = in_dir / "session_offsets.npy"
         offsets = np.load(offsets_path, mmap_mode=mmap_mode) if offsets_path.exists() else None
         arrays = {
-            key: np.load(in_dir / f"{key}.npy", mmap_mode=mmap_mode)
-            for key in manifest["keys"]
+            key: np.load(in_dir / f"{key}.npy", mmap_mode=mmap_mode) for key in manifest["keys"]
         }
         session_arrays = {
             skey: np.load(in_dir / f"{skey}.npy", mmap_mode=mmap_mode)
@@ -2604,9 +2605,7 @@ class ZeroCopySessionStore:
         years = np.asarray(self.session_years, dtype=np.int64)
         train_idx = np.flatnonzero((years >= train_start_year) & (years <= train_end_year))
         val_idx = np.flatnonzero(
-            (years > train_end_year)
-            & (years <= val_year)
-            & (years < sealed_test_start_year)
+            (years > train_end_year) & (years <= val_year) & (years < sealed_test_start_year)
         )
         sealed_idx = np.flatnonzero(years >= sealed_test_start_year)
 
@@ -2615,9 +2614,7 @@ class ZeroCopySessionStore:
                 train_idx[:-eff_purge] if len(train_idx) > eff_purge else np.empty(0, np.int64)
             )
         if eff_embargo > 0:
-            val_idx = (
-                val_idx[eff_embargo:] if len(val_idx) > eff_embargo else np.empty(0, np.int64)
-            )
+            val_idx = val_idx[eff_embargo:] if len(val_idx) > eff_embargo else np.empty(0, np.int64)
 
         if allow_sealed_test:
             exposed_sealed = sealed_idx
@@ -2825,24 +2822,18 @@ class ZeroCopySessionStore:
         """Staging contiguo por slabs pre-fijados con copia CPU solapada en hilo secundario."""
         n_total = s1 - s0
         if self.layout == "dense":
-            span_bytes = sum(
-                int(arr[s0:s1].nbytes) for arr in self._arrays.values()
-            )
+            span_bytes = sum(int(arr[s0:s1].nbytes) for arr in self._arrays.values())
         else:
             assert self.session_offsets is not None
             r_start = int(self.session_offsets[s0])
             r_stop = int(self.session_offsets[s1])
-            span_bytes = sum(
-                int(arr[r_start:r_stop].nbytes) for arr in self._arrays.values()
-            )
+            span_bytes = sum(int(arr[r_start:r_stop].nbytes) for arr in self._arrays.values())
         avg_sess_bytes = max(1, span_bytes // max(n_total, 1))
         eff_slab = max(
             1,
             min(int(slab_sessions), n_total, max(1, int(slab_max_bytes // avg_sess_bytes))),
         )
-        slab_ranges = [
-            (a0, min(a0 + eff_slab, s1)) for a0 in range(s0, s1, eff_slab)
-        ]
+        slab_ranges = [(a0, min(a0 + eff_slab, s1)) for a0 in range(s0, s1, eff_slab)]
 
         # Preasignar / reusar búferes high-water para el tamaño máximo de slab
         if use_pinned:
@@ -3559,12 +3550,8 @@ def enrich_session_store_sota(
         l_t = torch.from_numpy(np.array(l_p, dtype=np.float32, copy=True)).to(device=dev)
         c_t = torch.from_numpy(np.array(c_p, dtype=np.float32, copy=True)).to(device=dev)
         v_t = torch.from_numpy(np.array(v_p, dtype=np.float32, copy=True)).to(device=dev)
-        enriched_panel_t = des.enrich_full_dataset_sota_torch(
-            o_t, h_t, l_t, c_t, v_t, **mod_kw
-        )
-        base_enriched_panel = (
-            enriched_panel_t.detach().cpu().numpy().astype(np.float32, copy=False)
-        )
+        enriched_panel_t = des.enrich_full_dataset_sota_torch(o_t, h_t, l_t, c_t, v_t, **mod_kw)
+        base_enriched_panel = enriched_panel_t.detach().cpu().numpy().astype(np.float32, copy=False)
         if include_market_macro_indices:
             assert mims is not None
             mims_out = mims.compute_market_indices_and_macro_sota_torch(
@@ -3579,9 +3566,7 @@ def enrich_session_store_sota(
                 staleness_halflife_days=staleness_halflife_days,
             )
             keep_asset_np = (
-                mims.select_keep_asset_index_macro_features(
-                    mims_out["asset_index_macro_features"]
-                )
+                mims.select_keep_asset_index_macro_features(mims_out["asset_index_macro_features"])
                 .detach()
                 .cpu()
                 .numpy()
@@ -3793,6 +3778,7 @@ def enrich_session_store_sota(
                     np.nan,
                 )
         if include_market_macro_indices and mims is not None:
+
             def _combined_causality_fn() -> tuple[torch.Tensor, torch.Tensor, int]:
                 t_cut = max(1, (2 * t_len) // 3)
                 o0 = torch.from_numpy(np.array(o_p, dtype=np.float32, copy=True))
