@@ -304,6 +304,7 @@ class SplitPredictions:
     bounds: np.ndarray  # [sessions, 2]
     nonfinite_pred: int
     nonfinite_y: int
+    investable: np.ndarray | None = None  # [rows] bool: causal investability mask (V14)
 
     def ic(self, candidate: str) -> dict[str, Any]:
         pred = self.preds[candidate]
@@ -376,7 +377,7 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
             if ctx.save_due():
                 ctx.save_state(key, progress(i + 1))
 
-    ys, valids, vols, advs, exps, aids, days = [], [], [], [], [], [], []
+    ys, valids, invs, vols, advs, exps, aids, days = [], [], [], [], [], [], [], []
     bounds: list[tuple[int, int]] = []
     cursor = 0
     nonfinite_y = 0
@@ -385,6 +386,7 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
         n = feats.n_assets
         ys.append(feats.y)
         valids.append(feats.valid)
+        invs.append(feats.investable if feats.investable is not None else np.ones(n, dtype=bool))
         vols.append(feats.vol)
         advs.append(feats.adv)
         exps.append(feats.exp)
@@ -413,6 +415,7 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
         bounds=np.asarray(bounds, dtype=np.int64).reshape(-1, 2),
         nonfinite_pred=int(nonfinite),
         nonfinite_y=int(nonfinite_y),
+        investable=np.concatenate(invs) if invs else np.zeros(0, dtype=bool),
     )
 
 
@@ -445,6 +448,11 @@ def canonical_arrays(
         z9 = np.asarray(common.Z9_FALLBACK, dtype=np.float32)
         q = pred[:, None] + split.vol[:, None] * z9[None, :]
     conf = split.conf if split.conf is not None else np.ones_like(pred, dtype=np.float32)
+    inv = (
+        split.investable.astype(bool)
+        if split.investable is not None
+        else np.ones_like(split.valid, dtype=bool)
+    )
     return dict(
         pred=pred,
         y=split.y.astype(np.float32),
@@ -456,6 +464,8 @@ def canonical_arrays(
         day=split.day.astype(np.int64),
         bounds=split.bounds.astype(np.int64),
         conf=conf.astype(np.float32),
+        target_valid=split.valid.astype(bool),
+        investable=inv,
         raw_nan_count=int(split.nonfinite_pred),
     )
 

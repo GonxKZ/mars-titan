@@ -23,6 +23,10 @@ from typing import Any
 import numpy as np
 import torch
 
+from mars_titan.data.csr_block_v14 import (
+    CSR_BLOCK_SCHEMA_VERSION,
+    unpack_mask_bits,
+)
 from mars_titan.data.session_store_v13 import (
     SessionSequence,
     SessionStore,
@@ -65,6 +69,7 @@ def iter_continuous_century_sessions(
     daily_v9_dims: Sequence[int] | None,
     daily_v9_regime_names: Sequence[str] | None,
     max_assets_per_session: int = 0,
+    keep_unlabeled_traded: bool = False,
 ) -> Iterator[dict[str, torch.Tensor]]:
     """Stream historical sessions in the modern tensor layout, one at a time.
 
@@ -124,6 +129,10 @@ def iter_continuous_century_sessions(
     has_mod_present = "modality_present" in first_modern_session
     has_high_snr = "high_snr_context" in first_modern_session
     has_ctx = "context" in first_modern_session
+    has_tv_mask = bool(keep_unlabeled_traded)
+    has_quality_flags = bool(keep_unlabeled_traded) and (
+        "is_investable_liq" in first_modern_session
+    )
 
     tick_to_id: dict[str, int] = {str(t): i for i, t in enumerate(modern_tickers)}
     next_hist_id = max(10_000, len(tick_to_id) + 100)
@@ -170,19 +179,31 @@ def iter_continuous_century_sessions(
             s["y"].numpy() if isinstance(s["y"], torch.Tensor) else s["y"], dtype=np.float32
         )
         fin = np.isfinite(y_np)
-        if int(fin.sum()) < 16:
-            continue
-        x_np = np.clip(x_np[fin], -8.0, 8.0)
-        y_np = np.clip(y_np[fin], -0.5, 0.5)
+        if keep_unlabeled_traded:
+            if int(x_np.shape[0]) < 16:
+                continue
+            x_np = np.clip(x_np, -8.0, 8.0)
+            y_valid = fin.copy()
+            y_np = np.where(y_valid, np.clip(y_np, -0.5, 0.5), 0.0).astype(np.float32)
+        else:
+            if int(fin.sum()) < 16:
+                continue
+            x_np = np.clip(x_np[fin], -8.0, 8.0)
+            y_np = np.clip(y_np[fin], -0.5, 0.5)
+            y_valid = np.ones(len(y_np), dtype=bool)
 
         raw_assets = s.get("assets")
         if isinstance(raw_assets, list) and len(raw_assets) == len(fin):
-            act_assets = [str(raw_assets[k]) for k in np.nonzero(fin)[0].tolist()]
+            if keep_unlabeled_traded:
+                act_assets = [str(tk) for tk in raw_assets]
+            else:
+                act_assets = [str(raw_assets[k]) for k in np.nonzero(fin)[0].tolist()]
             if cap_assets > 0 and len(act_assets) > cap_assets:
                 det_pairs = sorted((tk, idx) for idx, tk in enumerate(act_assets))
                 keep_idx = sorted(idx for _, idx in det_pairs[:cap_assets])
                 x_np = x_np[keep_idx]
                 y_np = y_np[keep_idx]
+                y_valid = y_valid[keep_idx]
                 act_assets = [act_assets[idx] for idx in keep_idx]
             n_a, in_d = x_np.shape
             aids = np.empty(n_a, dtype=np.int64)
@@ -197,6 +218,7 @@ def iter_continuous_century_sessions(
             if cap_assets > 0 and len(x_np) > cap_assets:
                 x_np = x_np[:cap_assets]
                 y_np = y_np[:cap_assets]
+                y_valid = y_valid[:cap_assets]
             n_a, in_d = x_np.shape
             aids = np.arange(10_000, 10_000 + n_a, dtype=np.int64)
 
@@ -236,7 +258,7 @@ def iter_continuous_century_sessions(
         y6 = np.zeros((n_a, 6), dtype=np.float32)
         y6[:, 0] = y_np.astype(np.float32)
         h_mask = np.zeros((n_a, 6), dtype=np.float32)
-        h_mask[:, 0] = 1.0
+        h_mask[:, 0] = y_valid.astype(np.float32)
         ctx_t = torch.from_numpy(ctx)
         sess: dict[str, torch.Tensor] = {
             "day_int": torch.tensor(d_int, dtype=torch.int64),
@@ -256,6 +278,14 @@ def iter_continuous_century_sessions(
             "target_returns": torch.from_numpy(y6),
             "horizon_mask": torch.from_numpy(h_mask),
         }
+        if has_tv_mask:
+            sess["target_valid_mask"] = torch.from_numpy(y_valid.astype(bool))
+        if has_quality_flags:
+            sess["price_raw"] = torch.zeros((n_a,), dtype=torch.float32)
+            sess["vol_raw"] = torch.zeros((n_a,), dtype=torch.float32)
+            sess["dollar_vol_raw"] = torch.zeros((n_a,), dtype=torch.float32)
+            sess["is_investable_liq"] = torch.ones((n_a,), dtype=torch.bool)
+            sess["is_microcap_spike_flag"] = torch.zeros((n_a,), dtype=torch.bool)
         if has_high_snr:
             sess["high_snr_context"] = ctx_t
         if has_ctx:
@@ -271,17 +301,29 @@ def iter_continuous_century_sessions(
 
 BLOCK_ORDER: tuple[str, ...] = (
     "crypto_context",
+    "crypto_context_v2",
     "quant40",
+    "quant34_v2",
     "intraday_10tf",
+    "intraday_10tf_v2",
     "intraday_traj",
+    "intraday_traj_v2",
     "quantmind",
+    "quantmind_v2",
     "century_regime",
+    "century_regime_v2",
+    "ta_stat_factor_v14",
+    "macro_global_v14",
 )
 BLOCK_ADAPTER_KEYS: dict[str, tuple[str, str]] = {
     "quant40": ("obsessive_quant_features", "obsessive_quant_mask"),
+    "quant34_v2": ("obsessive_quant_features", "obsessive_quant_mask"),
     "intraday_10tf": ("multires_10tf_features", "multires_10tf_observed_mask"),
+    "intraday_10tf_v2": ("multires_10tf_features", "multires_10tf_observed_mask"),
     "intraday_traj": ("traj_features", "traj_mask"),
+    "intraday_traj_v2": ("traj_features", "traj_mask"),
     "quantmind": ("quantmind_features", "quantmind_mask"),
+    "quantmind_v2": ("quantmind_features", "quantmind_mask"),
 }
 VERIFIED_MARKER = "VERIFIED.json"
 SCALER_FILE = "scaler_train.json"
@@ -313,12 +355,13 @@ def grid_tickers_sha256(data_root: Path | str, market: str) -> str:
 
 
 class FeatureBlock:
-    """One block directory: features.npy (float32), mask.npy (uint8), manifest.json.
+    """One block directory: dense `[T, (N,) *shape]` (v13) or sparse CSR `v14_csr_block_1`.
 
-    Session-level blocks are [T, K]; per-asset blocks are [T, N, ...] in the panel asset order.
-    Rows are joined by epoch day through the block's own calendar (its `session_epochs.npy`, the
-    list in the manifest, or the panel grid), always checked against the manifest digest.
-    Files are opened lazily as read-only memory maps (safe to pickle to worker processes).
+    Session-level blocks are `[T, K]`; per-asset blocks are either dense `[T, N, ...]` or CSR
+    (`indptr.npy`, `asset_ids.npy`, `features.npy`, `mask.npy` with optional bit-packed mask and
+    optional `tickers_subset.json` indirection). Rows are joined by epoch day through the block's
+    own calendar, always checked against the manifest digest. Files are opened lazily as read-only
+    memory maps (safe to pickle to worker processes).
     """
 
     def __init__(
@@ -328,6 +371,7 @@ class FeatureBlock:
         grid_epochs: np.ndarray,
         n_assets: int,
         grid_tickers_sha: str | None = None,
+        grid_tickers: Sequence[str] | None = None,
     ) -> None:
         self.root = Path(root)
         self.name = self.root.name
@@ -351,32 +395,107 @@ class FeatureBlock:
             raise RuntimeError(f"seal violation in block {self.name}")
         self.on_panel_grid = bool(np.array_equal(blk_epochs, np.asarray(grid_epochs)))
         self._day_to_row = {int(d): i for i, d in enumerate(blk_epochs.tolist())}
+        self.is_csr = (
+            str(self.manifest.get("storage_format", "")).lower() == "csr"
+            or str(self.manifest.get("schema_version", "")) == CSR_BLOCK_SCHEMA_VERSION
+        )
+        self.bitpack_mask = bool(self.manifest.get("bitpack_mask", False))
         self._features: np.ndarray | None = None
         self._mask: np.ndarray | None = None
-        feat, mask = self._open()
+        self._indptr: np.ndarray | None = None
+        self._csr_aids: np.ndarray | None = None
+        self._panel_to_block_id: np.ndarray | None = None
         t_len = int(blk_epochs.size)
-        if feat.dtype != np.float32 or mask.dtype != np.uint8:
-            raise ValueError(f"block {self.name}: features must be float32 and mask uint8")
-        if int(feat.shape[0]) != t_len or int(mask.shape[0]) != t_len:
-            raise ValueError(f"block {self.name}: {feat.shape[0]} rows, calendar has {t_len}")
-        self.per_asset = feat.ndim >= 3 and int(feat.shape[1]) == int(n_assets)
-        lead = 2 if self.per_asset else 1
-        if self.per_asset and int(mask.shape[1]) != int(n_assets):
-            raise ValueError(f"block {self.name}: mask is not on the asset grid")
-        if self.per_asset:
-            blk_tk = self.manifest.get("tickers_sha256")
-            if blk_tk is not None and grid_tickers_sha is not None:
-                if str(blk_tk) != str(grid_tickers_sha):
-                    raise ValueError(f"block {self.name}: asset order differs from the panel")
-            elif not self.on_panel_grid:
-                raise ValueError(
-                    f"block {self.name}: per-asset block with unverifiable asset order"
-                )
         self.n_assets = int(n_assets)
-        self.feat_shape = tuple(int(d) for d in feat.shape[lead:])
-        self.mask_shape = tuple(int(d) for d in mask.shape[lead:])
-        self.feat_width = int(np.prod(self.feat_shape)) if self.feat_shape else 1
-        self.mask_width = int(np.prod(self.mask_shape)) if self.mask_shape else 1
+
+        if self.is_csr:
+            feat, mask, indptr, csr_aids = self._open_csr()
+            if feat.dtype != np.float32 or mask.dtype != np.uint8:
+                raise ValueError(f"block {self.name}: features must be float32 and mask uint8")
+            if indptr.dtype != np.int64 or indptr.shape != (t_len + 1,):
+                raise ValueError(
+                    f"block {self.name}: indptr shape {indptr.shape} != ({t_len + 1},)"
+                )
+            nnz = int(indptr[-1])
+            if (
+                int(indptr[0]) != 0
+                or int(feat.shape[0]) != nnz
+                or int(mask.shape[0]) != nnz
+                or int(csr_aids.shape[0]) != nnz
+            ):
+                raise ValueError(f"block {self.name}: CSR nnz mismatch across arrays")
+            self.per_asset = True
+            self.feat_shape = tuple(int(d) for d in self.manifest["feat_shape"])
+            self.mask_shape = tuple(int(d) for d in self.manifest["mask_shape"])
+            if tuple(int(d) for d in feat.shape[1:]) != self.feat_shape:
+                raise ValueError(
+                    f"block {self.name}: features shape {feat.shape[1:]} != {self.feat_shape}"
+                )
+            self.feat_width = int(np.prod(self.feat_shape)) if self.feat_shape else 1
+            self.mask_width = int(np.prod(self.mask_shape)) if self.mask_shape else 1
+            if self.bitpack_mask:
+                want_bytes = (self.mask_width + 7) // 8
+                if mask.shape != (nnz, want_bytes):
+                    raise ValueError(
+                        f"block {self.name}: packed mask shape {mask.shape} != {(nnz, want_bytes)}"
+                    )
+            elif tuple(int(d) for d in mask.shape[1:]) != self.mask_shape:
+                raise ValueError(
+                    f"block {self.name}: mask trailing shape {mask.shape[1:]} != {self.mask_shape}"
+                )
+            self.block_n_assets = int(self.manifest.get("n_assets", n_assets))
+        else:
+            feat, mask = self._open()
+            if feat.dtype != np.float32 or mask.dtype != np.uint8:
+                raise ValueError(f"block {self.name}: features must be float32 and mask uint8")
+            if int(feat.shape[0]) != t_len or int(mask.shape[0]) != t_len:
+                raise ValueError(f"block {self.name}: {feat.shape[0]} rows, calendar has {t_len}")
+            self.per_asset = feat.ndim >= 3 and int(feat.shape[1]) == int(n_assets)
+            lead = 2 if self.per_asset else 1
+            if self.per_asset and int(mask.shape[1]) != int(n_assets):
+                raise ValueError(f"block {self.name}: mask is not on the asset grid")
+            self.feat_shape = tuple(int(d) for d in feat.shape[lead:])
+            self.mask_shape = tuple(int(d) for d in mask.shape[lead:])
+            self.feat_width = int(np.prod(self.feat_shape)) if self.feat_shape else 1
+            self.mask_width = int(np.prod(self.mask_shape)) if self.mask_shape else 1
+            self.block_n_assets = int(n_assets)
+
+        if self.per_asset:
+            sub_fname = self.manifest.get("tickers_subset_file")
+            if sub_fname:
+                sub_path = self.root / str(sub_fname)
+                if not sub_path.is_file():
+                    raise FileNotFoundError(f"block {self.name}: missing {sub_fname}")
+                sub_tickers = [str(t) for t in json.loads(sub_path.read_text(encoding="utf-8"))]
+                sub_sha = self.manifest.get("tickers_subset_sha256")
+                if sub_sha is not None:
+                    got_sha = hashlib.sha256(json.dumps(sub_tickers).encode("utf-8")).hexdigest()
+                    if got_sha != str(sub_sha):
+                        raise ValueError(f"block {self.name}: tickers_subset digest mismatch")
+                if len(sub_tickers) != self.block_n_assets:
+                    raise ValueError(
+                        f"block {self.name}: subset len {len(sub_tickers)} != {self.block_n_assets}"
+                    )
+                if grid_tickers is None:
+                    raise ValueError(
+                        f"block {self.name}: grid_tickers required to map tickers_subset"
+                    )
+                sub_to_id = {tk: i for i, tk in enumerate(sub_tickers)}
+                lut = np.full(int(n_assets), -1, dtype=np.int32)
+                for pid, tk in enumerate(grid_tickers):
+                    bid = sub_to_id.get(str(tk))
+                    if bid is not None:
+                        lut[pid] = bid
+                self._panel_to_block_id = lut
+            else:
+                blk_tk = self.manifest.get("tickers_sha256")
+                if blk_tk is not None and grid_tickers_sha is not None:
+                    if str(blk_tk) != str(grid_tickers_sha):
+                        raise ValueError(f"block {self.name}: asset order differs from the panel")
+                elif not self.on_panel_grid:
+                    raise ValueError(
+                        f"block {self.name}: per-asset block with unverifiable asset order"
+                    )
         files = self.manifest.get("files") or {}
         self.sha256 = {k: str(v.get("sha256", "")) for k, v in files.items()}
         self.feature_names = [str(n) for n in self.manifest.get("feature_names") or []]
@@ -422,11 +541,44 @@ class FeatureBlock:
             self._mask = np.load(self.root / "mask.npy", mmap_mode="r")
         return self._features, self._mask
 
+    def _open_csr(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        feat, mask = self._open()
+        if self._indptr is None or self._csr_aids is None:
+            self._indptr = np.load(self.root / "indptr.npy", mmap_mode="r")
+            self._csr_aids = np.load(self.root / "asset_ids.npy", mmap_mode="r")
+        return feat, mask, self._indptr, self._csr_aids
+
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         state["_features"] = None
         state["_mask"] = None
+        state["_indptr"] = None
+        state["_csr_aids"] = None
         return state
+
+    def raw_session_rows(self, row: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return stored `(features [M, F], mask [M, K])` (float32) for session row `row`."""
+        r = int(row)
+        if self.is_csr:
+            feat, mask, indptr, _aids = self._open_csr()
+            lo, hi = int(indptr[r]), int(indptr[r + 1])
+            if hi <= lo:
+                return (
+                    np.zeros((0, self.feat_width), dtype=np.float32),
+                    np.zeros((0, self.mask_width), dtype=np.float32),
+                )
+            f_row = np.asarray(feat[lo:hi], dtype=np.float32).reshape(hi - lo, self.feat_width)
+            m_raw = np.asarray(mask[lo:hi], dtype=np.uint8)
+            m_unp = (
+                unpack_mask_bits(m_raw, self.mask_width)
+                if self.bitpack_mask
+                else m_raw.reshape(hi - lo, self.mask_width)
+            )
+            return f_row, m_unp.astype(np.float32)
+        feat, mask = self._open()
+        f_row = np.asarray(feat[r], dtype=np.float32).reshape(-1, self.feat_width)
+        m_row = np.asarray(mask[r], dtype=np.float32).reshape(f_row.shape[0], self.mask_width)
+        return f_row, m_row
 
     def rows(self, day: int, asset_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Features [n, feat_width] and mask [n, mask_width] (float32) for the session of `day`.
@@ -439,6 +591,44 @@ class FeatureBlock:
         m_out = np.zeros((n, self.mask_width), dtype=np.float32)
         row = self._day_to_row.get(int(day), -1)
         if row < 0 or n == 0:
+            return f_out, m_out
+        if self.is_csr:
+            feat, mask, indptr, csr_aids = self._open_csr()
+            lo, hi = int(indptr[row]), int(indptr[row + 1])
+            if hi <= lo:
+                return f_out, m_out
+            in_panel = (asset_ids >= 0) & (asset_ids < self.n_assets)
+            if not bool(in_panel.any()):
+                return f_out, m_out
+            if self._panel_to_block_id is not None:
+                mapped = np.full(n, -1, dtype=np.int64)
+                mapped[in_panel] = self._panel_to_block_id[asset_ids[in_panel]]
+                ok = mapped >= 0
+                q_aids = mapped[ok]
+            else:
+                ok = in_panel & (asset_ids < self.block_n_assets)
+                q_aids = asset_ids[ok].astype(np.int64, copy=False)
+            if q_aids.size == 0:
+                return f_out, m_out
+            row_aids = np.asarray(csr_aids[lo:hi], dtype=np.int64)
+            pos = np.searchsorted(row_aids, q_aids)
+            in_b = pos < row_aids.size
+            hit = np.zeros(q_aids.size, dtype=bool)
+            hit[in_b] = row_aids[pos[in_b]] == q_aids[in_b]
+            if bool(hit.any()):
+                ok_idx = np.nonzero(ok)[0]
+                dst_idx = ok_idx[hit]
+                csr_idx = lo + pos[hit]
+                f_out[dst_idx] = np.asarray(feat[csr_idx], dtype=np.float32).reshape(
+                    -1, self.feat_width
+                )
+                m_raw = np.asarray(mask[csr_idx], dtype=np.uint8)
+                m_unp = (
+                    unpack_mask_bits(m_raw, self.mask_width)
+                    if self.bitpack_mask
+                    else m_raw.reshape(-1, self.mask_width)
+                )
+                m_out[dst_idx] = m_unp.astype(np.float32)
             return f_out, m_out
         feat, mask = self._open()
         if not self.per_asset:
@@ -505,7 +695,11 @@ class BlockAugmenter:
         root = Path(data_root) / "blocks" / self.market
         self.blocks = [
             FeatureBlock(
-                root / name, grid_epochs=epochs, n_assets=len(tickers), grid_tickers_sha=tk_sha
+                root / name,
+                grid_epochs=epochs,
+                n_assets=len(tickers),
+                grid_tickers_sha=tk_sha,
+                grid_tickers=tickers,
             )
             for name in blocks
         ]

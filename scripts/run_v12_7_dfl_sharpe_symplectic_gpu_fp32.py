@@ -218,16 +218,20 @@ def _train_dfl_model(
                 y_ok = torch.isfinite(y1)
                 if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
                     y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
+                tv_m = sess.get("target_valid_mask")
+                if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                    y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
                 if int(y_ok.sum()) < 16:
                     continue
+                y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
                 out = model(x, macro=mac)
-                tl = crit(out, y1, mask=y_ok)
+                tl = crit(out, y1_tr, mask=y_ok)
                 tl_acc.append(tl)
                 gib_acc.append(out["gib_loss"])
                 # Explicit magnitude-aligned Huber anchor keeping MAE/RMSE/R2 razor sharp!
-                huber_acc.append(F.huber_loss(out["y_hat"][y_ok], y1[y_ok], delta=0.02))
+                huber_acc.append(F.huber_loss(out["y_hat"][y_ok], y1_tr[y_ok], delta=0.02))
                 w_preds.append(out["y_hat"])
-                w_ys.append(y1)
+                w_ys.append(y1_tr)
                 w_aids.append(sess["asset_ids"].to(device=device))
                 w_exps.append(sess["exposures"].to(device=device, dtype=torch.float32))
                 w_masks.append(y_ok)
@@ -262,12 +266,20 @@ def _train_dfl_model(
         # Quick causal `val` net-1x Sharpe proxy for val selection (ZERO test leakage!)
         va = val_r["arr"]
         p_v, y_v, aid_v, bd_v = va["pred"], va["y"], va["aid"], va["bounds"]
+        tv_v = va.get("target_valid")
         rets_v = []
         prev_w: dict[int, float] = {}
         for lo, hi in bd_v:
             ps = p_v[lo:hi].astype(np.float64)
             ys = y_v[lo:hi].astype(np.float64)
             ids = aid_v[lo:hi].tolist()
+            if tv_v is not None:
+                m_s = np.asarray(tv_v[lo:hi], dtype=bool)
+                if int(m_s.sum()) < 2:
+                    continue
+                ps = ps[m_s]
+                ys = ys[m_s]
+                ids = [ids[k] for k in np.nonzero(m_s)[0].tolist()]
             z = ps - float(np.mean(ps))
             l1 = float(np.sum(np.abs(z)))
             w = z / l1 if l1 > 1e-12 else np.zeros_like(z)

@@ -59,6 +59,7 @@ __all__ = [
     "NOISE_PURITY_GROUPS",
     "NOISE_PURITY_LIMIT",
     "NOISE_PURITY_NAMES",
+    "NOISE_PURITY_NAMES_V14_US",
     "NOISE_PURITY_SCHEMA_VERSION",
     "PRE_2024_DATE_LIMIT",
     "PRE_2024_EPOCH_DAY_LIMIT",
@@ -115,6 +116,10 @@ NOISE_PURITY_GROUPS: dict[str, tuple[str, ...]] = {
 
 NOISE_PURITY_NAMES: tuple[str, ...] = tuple(
     name for group_names in NOISE_PURITY_GROUPS.values() for name in group_names
+)
+NOISE_PURITY_NAMES_V14_US: tuple[str, ...] = tuple(
+    "np_us_luld_gap_shock_noise_21d" if name == "np_cn_limit_lock_noise_21d" else name
+    for name in NOISE_PURITY_NAMES
 )
 NOISE_PURITY_DIM: int = len(NOISE_PURITY_NAMES)
 
@@ -438,6 +443,7 @@ def compute_noise_purity_features_torch(
     global_t_offset: int = 0,
     fft_asset_chunk: int = 1024,
     compute_dtype: torch.dtype = torch.float32,
+    us_luld_gap_noise: bool = False,
 ) -> torch.Tensor:
     """Compute the 16 orthogonal causal Noise-Purity & Signal-Clarity features (`[T, N, 16]` FP32).
 
@@ -610,7 +616,9 @@ def compute_noise_purity_features_torch(
             torch.log1p(5.0 * st_mu), traded & (st_c >= 10.0)
         )
 
-        # FM-8 CN-only daily limit-lock noise indicator (±10% main board, ±5% ST, one-word seal)
+        # FM-8 CN daily limit-lock noise (±10% main board, ±5% ST, one-word seal);
+        # in US, strictly 0.0 under v13 (`us_luld_gap_noise=False`) or causal US LULD / gap-shock
+        # noise frequency (`us_luld_gap_noise=True`, v14 zero-dead-column mode).
         if mkt == "CN":
             lim_hit = pair_ok & ((r_cc.abs() >= 0.095) | ((r_cc.abs() >= 0.048) & (hl <= 0.005)))
             lim_seal = lim_hit & (hl <= 0.005)
@@ -618,6 +626,14 @@ def compute_noise_purity_features_torch(
             lim_mu, lim_c = _rolling_mean_cnt_exact_2d(lim_score, pair_ok, 21)
             np_cn_limit_lock_noise_21d = _cs_center_if_multi(
                 torch.log1p(5.0 * lim_mu), traded & (lim_c >= 10.0)
+            )
+        elif us_luld_gap_noise:
+            shock_hit = pair_ok & ((r_cc.abs() >= 0.12) | (r_on.abs() >= 0.08) | (hl >= 0.15))
+            shock_ext = shock_hit & ((r_cc.abs() >= 0.20) | (hl >= 0.25))
+            shock_score = shock_hit.to(torch.float64) + shock_ext.to(torch.float64)
+            sh_mu, sh_c = _rolling_mean_cnt_exact_2d(shock_score, pair_ok, 21)
+            np_cn_limit_lock_noise_21d = _cs_center_if_multi(
+                torch.log1p(5.0 * sh_mu), traded & (sh_c >= 10.0)
             )
         else:
             np_cn_limit_lock_noise_21d = torch.zeros((t_len, n_a), dtype=torch.float64, device=dev)
@@ -779,6 +795,7 @@ class NoisePurityStreamingState:
         mp_stride: int = 5,
         mp_z_window: int = 63,
         device: str | torch.device = "cpu",
+        us_luld_gap_noise: bool = False,
     ) -> None:
         self.market: Literal["US", "CN"] = _validate_market_fm8(market)
         self.n_assets = int(n_assets)
@@ -793,6 +810,7 @@ class NoisePurityStreamingState:
         self.mp_stride = max(1, int(mp_stride))
         self.mp_z_window = int(mp_z_window)
         self.device = torch.device(device)
+        self.us_luld_gap_noise = bool(us_luld_gap_noise)
 
         self._t_processed: int = 0
         self._buf_len: int = 0
@@ -886,6 +904,7 @@ class NoisePurityStreamingState:
                 mp_stride=self.mp_stride,
                 mp_z_window=self.mp_z_window,
                 global_t_offset=global_start,
+                us_luld_gap_noise=self.us_luld_gap_noise,
             )
 
         out = feats_all[-s_len:].contiguous()
@@ -955,6 +974,7 @@ class StreamingNoisePurityMaterializer:
         max_ram_gb: float = 4.0,
         mp_stride: int = 5,
         device: str | torch.device = "cpu",
+        us_luld_gap_noise: bool = False,
     ) -> None:
         self.market: Literal["US", "CN"] = _validate_market_fm8(market)
         if int(overlap_sessions) < 135:
@@ -968,6 +988,7 @@ class StreamingNoisePurityMaterializer:
         self.max_ram_gb = float(max_ram_gb)
         self.mp_stride = max(1, int(mp_stride))
         self.device = torch.device(device)
+        self.us_luld_gap_noise = bool(us_luld_gap_noise)
 
     def estimate_slab_ram_gb(self, n_assets: int, slab_t: int) -> float:
         """Conservative upper bound on live RAM for one `[slab_t + overlap, N]` FP64/FP32 slab."""
@@ -1043,11 +1064,17 @@ class StreamingNoisePurityMaterializer:
             max_history=self.overlap_sessions,
             mp_stride=self.mp_stride,
             device=self.device,
+            us_luld_gap_noise=self.us_luld_gap_noise,
+        )
+        eff_names = (
+            NOISE_PURITY_NAMES_V14_US
+            if (self.market == "US" and self.us_luld_gap_noise)
+            else NOISE_PURITY_NAMES
         )
 
         h_ctx = hashlib.sha256()
         h_ctx.update(f"{NOISE_PURITY_SCHEMA_VERSION}|{self.market}|".encode())
-        h_ctx.update(json.dumps(list(NOISE_PURITY_NAMES)).encode("utf-8"))
+        h_ctx.update(json.dumps(list(eff_names)).encode("utf-8"))
         h_ctx.update(json.dumps(list(session_dates)).encode("utf-8"))
         n_slabs = 0
 
@@ -1094,7 +1121,7 @@ class StreamingNoisePurityMaterializer:
             np.savez(
                 npz_path,
                 noise_purity_features=np.asarray(mm_ro),
-                feature_names=np.asarray(NOISE_PURITY_NAMES, dtype="U64"),
+                feature_names=np.asarray(eff_names, dtype="U64"),
                 schema_version=np.asarray(NOISE_PURITY_SCHEMA_VERSION, dtype="U64"),
                 session_epochs=sess_epochs,
                 session_dates=np.asarray(session_dates, dtype="U10"),
@@ -1110,7 +1137,7 @@ class StreamingNoisePurityMaterializer:
             n_sessions=t_len,
             n_assets=n_a,
             n_features=NOISE_PURITY_DIM,
-            feature_names=list(NOISE_PURITY_NAMES),
+            feature_names=list(eff_names),
             feature_groups={k: list(v) for k, v in NOISE_PURITY_GROUPS.items()},
             output_dtype=str(out_np_dt),
             slab_sessions=int(eff_slab_t),
@@ -1155,6 +1182,7 @@ def materialize_noise_purity_memmap(
     device: str | torch.device = "cpu",
     output_dtype: np.dtype | type = np.float32,
     export_npz: bool = False,
+    us_luld_gap_noise: bool = False,
 ) -> dict[str, Any]:
     """Functional wrapper around `StreamingNoisePurityMaterializer.materialize_panel`."""
     mat = StreamingNoisePurityMaterializer(
@@ -1164,6 +1192,7 @@ def materialize_noise_purity_memmap(
         max_ram_gb=max_ram_gb,
         mp_stride=mp_stride,
         device=device,
+        us_luld_gap_noise=us_luld_gap_noise,
     )
     return mat.materialize_panel(
         output_dir=output_dir,

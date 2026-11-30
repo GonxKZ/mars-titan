@@ -95,6 +95,7 @@ def _eval_dualpath_split(
             [],
             [],
         )
+        tvs, invs = [], []
         bounds: list[tuple[int, int]] = []
         ics: list[float] = []
         off = 0
@@ -123,8 +124,24 @@ def _eval_dualpath_split(
             c_np = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
             y_np = s["target_returns"][:, 0].numpy().astype(np.float32)
             n = len(p_np)
+            tv_np = np.isfinite(y_np)
+            hm_s = s.get("horizon_mask")
+            if isinstance(hm_s, torch.Tensor) and hm_s.ndim >= 2 and int(hm_s.shape[0]) == n:
+                tv_np &= hm_s[:, 0].detach().cpu().numpy() > 0.5
+            tv_s = s.get("target_valid_mask")
+            if isinstance(tv_s, torch.Tensor) and int(tv_s.numel()) == n:
+                tv_np &= tv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+            inv_s = s.get("is_investable_liq")
+            inv_np = (
+                inv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == n
+                else np.ones(n, dtype=bool)
+            )
+            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds.append(p_np)
-            ys.append(y_np)
+            ys.append(y_clean)
+            tvs.append(tv_np)
+            invs.append(inv_np)
             qs.append(q_np)
             probs.append(pr_np)
             vols.append(s["realized_vol"].numpy().astype(np.float32))
@@ -140,7 +157,8 @@ def _eval_dualpath_split(
             confs.append(c_np)
             bounds.append((off, off + n))
             off += n
-            ics.append(_rank_ic_np(p_np, y_np))
+            if int(tv_np.sum()) >= 2:
+                ics.append(_rank_ic_np(p_np[tv_np], y_clean[tv_np]))
 
     return {
         "rank_ic": float(np.mean(ics)) if ics else 0.0,
@@ -157,6 +175,8 @@ def _eval_dualpath_split(
             "day": np.concatenate(days),
             "bounds": np.asarray(bounds, dtype=np.int64),
             "conf": np.concatenate(confs),
+            "target_valid": np.concatenate(tvs),
+            "investable": np.concatenate(invs),
             "raw_nan_count": raw_nan_count,
             "quantile_levels": QUANTILE_LEVELS_9,
         },
@@ -267,11 +287,15 @@ def _train_one_dualpath(
             y_ok = torch.isfinite(y1)
             if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
                 y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
+            tv_m = sess.get("target_valid_mask")
+            if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
             if int(y_ok.sum()) < 16:
                 continue
+            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
             out = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
-            tl = crit(out, y1, mask=y_ok)
-            lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1, mask=y_ok)
+            tl = crit(out, y1_tr, mask=y_ok)
+            lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1_tr, mask=y_ok)
             loss = famo.combine_losses(tl) + 0.65 * lin_aux + 0.005 * out["gib_loss"]
             if hooks is not None:
                 hooks.on_loss(

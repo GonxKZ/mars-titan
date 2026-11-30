@@ -115,6 +115,7 @@ class SessionFeatures:
     sorted_ids: np.ndarray  # ids in increasing order
     order: np.ndarray  # argsort of ids
     nonfinite_y: int
+    investable: np.ndarray | None = None  # [N] bool: causal investability mask (V14)
 
     @property
     def n_assets(self) -> int:
@@ -145,6 +146,11 @@ def extract_features(session: Mapping[str, Any], index: int) -> SessionFeatures:
     tv = session.get("target_valid_mask")
     if isinstance(tv, torch.Tensor) and int(tv.numel()) == ids.shape[0]:
         valid &= tv.detach().cpu().numpy().astype(bool).reshape(-1)
+    inv_t = session.get("is_investable_liq")
+    if isinstance(inv_t, torch.Tensor) and int(inv_t.numel()) == ids.shape[0]:
+        inv = inv_t.detach().cpu().numpy().astype(bool).reshape(-1)
+    else:
+        inv = np.ones(ids.shape[0], dtype=bool)
     order = np.argsort(ids, kind="stable")
     if ids.size > 1 and bool(np.any(np.diff(ids[order]) == 0)):
         raise ValueError(f"session {index}: repeated asset_ids, windows cannot be aligned")
@@ -162,6 +168,7 @@ def extract_features(session: Mapping[str, Any], index: int) -> SessionFeatures:
         sorted_ids=ids[order],
         order=order,
         nonfinite_y=nonfinite,
+        investable=inv,
     )
 
 

@@ -74,12 +74,12 @@ def fit_block_scaler(
     # evenly in time (deterministic stride, no random numbers)
     stride = max(1, int(np.ceil(rows.size / max(1, int(max_sessions))))) if block.per_asset else 1
     rows = rows[::stride]
-    feat, mask = block._open()  # noqa: SLF001 - read-only memory maps of the block
     width = block.feat_width
     samples: list[list[np.ndarray]] = [[] for _ in range(width)]
     for r in rows.tolist():
-        f_row = np.asarray(feat[r], dtype=np.float32).reshape(-1, width)
-        m_row = np.asarray(mask[r], dtype=np.float32).reshape(f_row.shape[0], block.mask_width)
+        f_row, m_row = block.raw_session_rows(r)
+        if f_row.shape[0] == 0:
+            continue
         obs = block.expand_mask(m_row) > 0
         for j in range(width):
             vals = f_row[obs[:, j], j]
@@ -137,7 +137,13 @@ def main(argv: list[str] | None = None) -> int:
     for name in names:
         t0 = time.time()
         bdir = root / "blocks" / mkt / name
-        blk = FeatureBlock(bdir, grid_epochs=epochs, n_assets=len(tickers), grid_tickers_sha=tk_sha)
+        blk = FeatureBlock(
+            bdir,
+            grid_epochs=epochs,
+            n_assets=len(tickers),
+            grid_tickers_sha=tk_sha,
+            grid_tickers=tickers,
+        )
         blk_epochs = np.asarray(sorted(blk._day_to_row), dtype=np.int64)  # noqa: SLF001
         res = fit_block_scaler(
             blk, blk_epochs, fit_before_day=fit_before, max_sessions=ns.max_sessions

@@ -64,15 +64,15 @@ from mars_titan.models.mmarrs.blackwell_fp32_kernels_v2 import (  # noqa: E402
 from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (  # noqa: E402
     ForeachCautiousOrthoAdamW,
 )
-from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
-    apply_blackwell_fp32_profile,
-    build_blackwell_profile,
-)
 from mars_titan.models.mmarrs.pareto_v12_sota import (  # noqa: E402
     CausalMarketAwareFactorCascade,
     DecomposedFactorAlphaHead,
     FinanceFAMO,
     StrictFP32MultiTaskLosses,
+)
+from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
+    apply_blackwell_fp32_profile,
+    build_blackwell_profile,
 )
 
 
@@ -146,6 +146,7 @@ def _eval_v12_split(
     model.eval()
     preds_l, ys_l, qs_l, probs_l = [], [], [], []
     vols_l, advs_l, exps_l, aids_l, days_l, confs_l = [], [], [], [], [], []
+    tvs_l, invs_l = [], []
     bounds_l: list[tuple[int, int]] = []
     ics: list[float] = []
     offset = 0
@@ -174,8 +175,24 @@ def _eval_v12_split(
             c_np = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
             y_np = s["target_returns"][:, 0].numpy().astype(np.float32)
             n = len(p_np)
+            tv_np = np.isfinite(y_np)
+            hm_s = s.get("horizon_mask")
+            if isinstance(hm_s, torch.Tensor) and hm_s.ndim >= 2 and int(hm_s.shape[0]) == n:
+                tv_np &= hm_s[:, 0].detach().cpu().numpy() > 0.5
+            tv_s = s.get("target_valid_mask")
+            if isinstance(tv_s, torch.Tensor) and int(tv_s.numel()) == n:
+                tv_np &= tv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+            inv_s = s.get("is_investable_liq")
+            inv_np = (
+                inv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == n
+                else np.ones(n, dtype=bool)
+            )
+            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
-            ys_l.append(y_np)
+            ys_l.append(y_clean)
+            tvs_l.append(tv_np)
+            invs_l.append(inv_np)
             qs_l.append(q_np)
             probs_l.append(pr_np)
             vols_l.append(s["realized_vol"].numpy().astype(np.float32))
@@ -191,7 +208,8 @@ def _eval_v12_split(
             confs_l.append(c_np)
             bounds_l.append((offset, offset + n))
             offset += n
-            ics.append(_rank_ic_np(p_np, y_np))
+            if int(tv_np.sum()) >= 2:
+                ics.append(_rank_ic_np(p_np[tv_np], y_clean[tv_np]))
 
     return {
         "rank_ic": float(np.mean(ics)) if ics else 0.0,
@@ -208,6 +226,8 @@ def _eval_v12_split(
             "day": np.concatenate(days_l),
             "bounds": np.asarray(bounds_l, dtype=np.int64),
             "conf": np.concatenate(confs_l),
+            "target_valid": np.concatenate(tvs_l),
+            "investable": np.concatenate(invs_l),
             "raw_nan_count": raw_nan_count,
             "quantile_levels": QUANTILE_LEVELS_9,
         },
@@ -294,11 +314,15 @@ def _train_v12_model_on_arm(
             y_ok = torch.isfinite(y1)
             if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
                 y_ok = y_ok & (hm[:, 0].to(device=device) > 0.5)
+            tv_m = sess.get("target_valid_mask")
+            if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                y_ok = y_ok & tv_m.to(device=device, dtype=torch.bool).reshape(-1)
             if int(y_ok.sum()) < 16:
                 continue
+            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), torch.zeros_like(y1))
 
             out = model(x, macro=mac)
-            task_losses = crit(out, y1, mask=y_ok)
+            task_losses = crit(out, y1_tr, mask=y_ok)
             # Replace single-session directional loss by pooled multi-session below on flush
             base_loss = famo.combine_losses(task_losses) + 0.005 * out["gib_loss"]
             if not torch.isfinite(base_loss):
@@ -306,7 +330,7 @@ def _train_v12_model_on_arm(
             (base_loss / float(pool_sessions)).backward()
             buf_losses.append(task_losses.detach())
             buf_logits.append(out["dir_logit"][y_ok].detach())
-            buf_y.append(y1[y_ok].detach())
+            buf_y.append(y1_tr[y_ok].detach())
             buf_sig.append(out["sigma"][y_ok].detach())
 
             if len(buf_losses) >= pool_sessions or (s_idx + 1) == len(train_s):

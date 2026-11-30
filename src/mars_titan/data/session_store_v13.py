@@ -76,6 +76,32 @@ def _schema_of(session: Mapping[str, Any]) -> tuple[tuple[str, str, str, tuple[i
     return tuple(sig)
 
 
+def _broadcast_mask_per_session(
+    flat: np.ndarray, offsets: np.ndarray, cols: np.ndarray
+) -> np.ndarray:
+    """Bit-exact mask of columns in `cols` that are constant within every session of a chunk."""
+    n_cols = int(cols.size)
+    if n_cols == 0 or offsets.size < 2:
+        return np.zeros(n_cols, dtype=bool)
+    n_sessions = int(offsets.size) - 1
+    has_multi_row = False
+    sub = np.ascontiguousarray(flat[:, cols])
+    itemsize = int(sub.dtype.itemsize)
+    raw = sub.view(np.uint8).reshape(int(sub.shape[0]), n_cols, itemsize)
+    is_bcast = np.ones(n_cols, dtype=bool)
+    for i in range(n_sessions):
+        lo, hi = int(offsets[i]), int(offsets[i + 1])
+        if hi - lo > 1:
+            has_multi_row = True
+            same = np.all(raw[lo:hi] == raw[lo : lo + 1], axis=(0, 2))
+            is_bcast &= same
+            if not bool(is_bcast.any()):
+                return is_bcast
+    if not has_multi_row:
+        return np.zeros(n_cols, dtype=bool)
+    return is_bcast
+
+
 class SessionStoreWriter:
     """Append sessions in chronological order; call :meth:`close` to write the manifest."""
 
@@ -85,6 +111,7 @@ class SessionStoreWriter:
         *,
         chunk_rows: int = 400_000,
         meta: Mapping[str, Any] | None = None,
+        dedup_broadcast: bool = False,
     ) -> None:
         self.root = Path(root)
         if (self.root / "manifest.json").exists():
@@ -93,6 +120,7 @@ class SessionStoreWriter:
         self.chunk_rows = int(chunk_rows)
         if self.chunk_rows <= 0:
             raise ValueError("chunk_rows must be positive")
+        self.dedup_broadcast = bool(dedup_broadcast)
         self._meta = dict(meta or {})
         self._buf: list[dict[str, Any]] = []
         self._buf_rows = 0
@@ -144,15 +172,42 @@ class SessionStoreWriter:
                 flat = np.concatenate([a.reshape(a.shape[0], width) for a in arrs], axis=0)
                 sup = _support_mask(flat)
                 cols = np.nonzero(sup)[0].astype(np.int32)
-                data = np.ascontiguousarray(flat[:, cols])
-                np.save(cdir / f"{key}.npy", data)
-                keys_meta[key] = {
-                    "kind": "asset",
-                    "dtype": dtype_str,
-                    "trailing_shape": list(tshape),
-                    "width": width,
-                    "support": cols.tolist() if len(cols) < width else "all",
-                }
+                bcast_mask = (
+                    _broadcast_mask_per_session(flat, offsets, cols)
+                    if (self.dedup_broadcast and key != ASSET_ID_KEY and cols.size > 0)
+                    else np.zeros(cols.size, dtype=bool)
+                )
+                if bool(bcast_mask.any()):
+                    bcast_cols = cols[bcast_mask]
+                    asset_cols = cols[~bcast_mask]
+                    data = np.ascontiguousarray(flat[:, asset_cols])
+                    np.save(cdir / f"{key}.npy", data)
+                    bcast_data = np.zeros((len(self._buf), int(bcast_cols.size)), dtype=flat.dtype)
+                    for si in range(len(self._buf)):
+                        lo_s, hi_s = int(offsets[si]), int(offsets[si + 1])
+                        if hi_s > lo_s:
+                            bcast_data[si] = flat[lo_s, bcast_cols]
+                    np.save(cdir / f"{key}__bcast.npy", bcast_data)
+                    files[f"{key}__bcast.npy"] = _sha256_file(cdir / f"{key}__bcast.npy")
+                    keys_meta[key] = {
+                        "kind": "asset",
+                        "dtype": dtype_str,
+                        "trailing_shape": list(tshape),
+                        "width": width,
+                        "support": cols.tolist() if len(cols) < width else "all",
+                        "asset_cols": asset_cols.tolist(),
+                        "broadcast_cols": bcast_cols.tolist(),
+                    }
+                else:
+                    data = np.ascontiguousarray(flat[:, cols])
+                    np.save(cdir / f"{key}.npy", data)
+                    keys_meta[key] = {
+                        "kind": "asset",
+                        "dtype": dtype_str,
+                        "trailing_shape": list(tshape),
+                        "width": width,
+                        "support": cols.tolist() if len(cols) < width else "all",
+                    }
             else:
                 data = np.stack(arrs, axis=0)
                 np.save(cdir / f"{key}.npy", data)
@@ -252,11 +307,13 @@ class SessionStore:
             return hit
         cmeta = self._chunks[cid]
         cdir = self.root / cmeta["dir"]
-        loaded: dict[str, Any] = {"meta": cmeta, "arrays": {}, "json": {}}
+        loaded: dict[str, Any] = {"meta": cmeta, "arrays": {}, "bcast": {}, "json": {}}
         for key, km in cmeta["keys"].items():
             if km["kind"] == "json":
                 continue
             loaded["arrays"][key] = np.load(str(cdir / f"{key}.npy"), mmap_mode="r")
+            if km.get("broadcast_cols"):
+                loaded["bcast"][key] = np.load(str(cdir / f"{key}__bcast.npy"), mmap_mode="r")
         if (cdir / "json_values.json").is_file():
             loaded["json"] = json.loads((cdir / "json_values.json").read_text(encoding="utf-8"))
         self._open[cid] = loaded
@@ -287,14 +344,23 @@ class SessionStore:
                 continue
             dtype = np.dtype(km["dtype"])
             width = int(km["width"])
-            block = arr[lo:hi]
-            if km["support"] == "all":
-                full = np.array(block, dtype=dtype, copy=True)
-            else:
+            if "broadcast_cols" in km:
                 full = np.zeros((hi - lo, width), dtype=dtype)
-                cols = np.asarray(km["support"], dtype=np.int64)
-                if cols.size:
-                    full[:, cols] = block
+                a_cols = np.asarray(km["asset_cols"], dtype=np.int64)
+                if a_cols.size:
+                    full[:, a_cols] = arr[lo:hi]
+                b_cols = np.asarray(km["broadcast_cols"], dtype=np.int64)
+                if b_cols.size and hi > lo:
+                    full[:, b_cols] = ch["bcast"][key][pos : pos + 1]
+            else:
+                block = arr[lo:hi]
+                if km["support"] == "all":
+                    full = np.array(block, dtype=dtype, copy=True)
+                else:
+                    full = np.zeros((hi - lo, width), dtype=dtype)
+                    cols = np.asarray(km["support"], dtype=np.int64)
+                    if cols.size:
+                        full[:, cols] = block
             tshape = tuple(int(d) for d in km["trailing_shape"])
             out[key] = torch.from_numpy(full.reshape((hi - lo, *tshape)))
         return out

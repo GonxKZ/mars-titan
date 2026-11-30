@@ -725,6 +725,38 @@ def diebold_mariano_hac(
     }
 
 
+def _filter_eval_dict_by_target_valid(arr: dict[str, Any]) -> dict[str, Any]:
+    """Filter per-session arrays strictly on optional `target_valid` bool mask (100% v13-compat)."""
+    tv = arr.get("target_valid")
+    if tv is None:
+        return arr
+    tv_b = np.asarray(tv, dtype=bool).reshape(-1)
+    pred = np.asarray(arr["pred"])
+    if tv_b.shape[0] != pred.shape[0] or bool(tv_b.all()):
+        return arr
+    bounds = list(arr["bounds"])
+    sel_parts: list[np.ndarray] = []
+    new_bounds: list[tuple[int, int]] = []
+    off = 0
+    for lo, hi in bounds:
+        idx_s = np.nonzero(tv_b[lo:hi])[0] + int(lo)
+        if idx_s.size >= 2:
+            sel_parts.append(idx_s)
+            new_bounds.append((off, off + int(idx_s.size)))
+            off += int(idx_s.size)
+    idx = np.concatenate(sel_parts) if sel_parts else np.zeros(0, dtype=np.int64)
+    n_tot = int(pred.shape[0])
+    out: dict[str, Any] = {}
+    for k, v in arr.items():
+        if k == "bounds":
+            out[k] = new_bounds
+        elif isinstance(v, np.ndarray) and v.ndim >= 1 and int(v.shape[0]) == n_tot:
+            out[k] = v[idx]
+        else:
+            out[k] = v
+    return out
+
+
 def load_canonical_eval_arrays(npz_path: Path) -> dict[str, Any]:
     """Load canonical `ev_*` arrays from an NPZ with fail-closed `< 2024` seal check."""
     with np.load(str(npz_path), allow_pickle=False) as z:
@@ -738,7 +770,7 @@ def load_canonical_eval_arrays(npz_path: Path) -> dict[str, Any]:
         nan_count = int(np.sum(~np.isfinite(pred))) + int(np.sum(~np.isfinite(y)))
         bounds_raw = np.asarray(z["ev_bounds"], dtype=np.int64)
         bounds = [(int(r[0]), int(r[1])) for r in bounds_raw]
-        return {
+        out: dict[str, Any] = {
             "pred": np.nan_to_num(pred, nan=0.0, posinf=0.0, neginf=0.0),
             "y": np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0),
             "q": np.asarray(z["ev_q"], dtype=np.float64) if "ev_q" in z.files else None,
@@ -754,6 +786,11 @@ def load_canonical_eval_arrays(npz_path: Path) -> dict[str, Any]:
             "nan_count": nan_count,
             "max_day": int(np.max(days)) if days.size else -1,
         }
+        if "ev_target_valid" in z.files:
+            out["target_valid"] = np.asarray(z["ev_target_valid"], dtype=bool)
+        if "ev_investable" in z.files:
+            out["investable"] = np.asarray(z["ev_investable"], dtype=bool)
+        return _filter_eval_dict_by_target_valid(out)
 
 
 def audit_model_full_38metrics_and_robustness(
@@ -766,6 +803,7 @@ def audit_model_full_38metrics_and_robustness(
     var_cov_mode: str = "auto",
 ) -> dict[str, Any]:
     """Run FULL 42-metric audit + Walk-Forward, Regime, Stress, Cost Sensitivity & Perturbation."""
+    arr = _filter_eval_dict_by_target_valid(dict(arr))
     pred = np.asarray(arr["pred"], dtype=np.float64)
     y = np.asarray(arr["y"], dtype=np.float64)
     q = None if arr.get("q") is None else np.asarray(arr["q"], dtype=np.float64)

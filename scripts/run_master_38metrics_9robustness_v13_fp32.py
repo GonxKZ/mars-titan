@@ -353,6 +353,37 @@ def discover_v13_npzs(
     return {k: v for k, v in grouped.items() if k[0] in mkt_set and k[1] in arm_set}
 
 
+def _filter_split_target_valid(arr: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Filter optional `target_valid` bool mask on V14 NPZ splits (exact no-op on v13 NPZs)."""
+    tv = arr.get("target_valid")
+    if tv is None:
+        return arr
+    tv_b = np.asarray(tv, dtype=bool).reshape(-1)
+    bounds = np.asarray(arr["bounds"], dtype=np.int64)
+    n_tot = int(arr["pred"].shape[0])
+    if tv_b.shape[0] != n_tot or bool(tv_b.all()):
+        return arr
+    sel_parts: list[np.ndarray] = []
+    new_b: list[tuple[int, int]] = []
+    off = 0
+    for lo, hi in bounds:
+        idx_s = np.nonzero(tv_b[int(lo) : int(hi)])[0] + int(lo)
+        if idx_s.size >= 2:
+            sel_parts.append(idx_s)
+            new_b.append((off, off + int(idx_s.size)))
+            off += int(idx_s.size)
+    idx = np.concatenate(sel_parts) if sel_parts else np.zeros(0, dtype=np.int64)
+    out: dict[str, np.ndarray] = {}
+    for k, v in arr.items():
+        if k == "bounds":
+            out[k] = np.asarray(new_b, dtype=np.int64).reshape(-1, 2)
+        elif isinstance(v, np.ndarray) and v.ndim >= 1 and int(v.shape[0]) == n_tot:
+            out[k] = v[idx]
+        else:
+            out[k] = v
+    return out
+
+
 def load_and_verify_sealed_npz(
     npz_path: Path,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, int]]:
@@ -376,6 +407,8 @@ def load_and_verify_sealed_npz(
             f"max_cal_day={max_cal_day}, max_ev_day={max_ev_day} >= {SEALED_HOLDOUT_EPOCH_DAY}"
         )
 
+    cal = _filter_split_target_valid(cal)
+    ev = _filter_split_target_valid(ev)
     nan_cal = int(np.sum(~np.isfinite(cal["pred"]))) + int(np.sum(~np.isfinite(cal["y"])))
     nan_ev = int(np.sum(~np.isfinite(ev["pred"]))) + int(np.sum(~np.isfinite(ev["y"])))
     meta = {

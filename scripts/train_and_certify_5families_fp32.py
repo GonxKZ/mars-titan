@@ -2901,6 +2901,8 @@ def _eval_split_and_collect_arrays(
 
     preds_l: list[np.ndarray] = []
     y_l: list[np.ndarray] = []
+    tv_l: list[np.ndarray] = []
+    inv_l: list[np.ndarray] = []
     q_l: list[np.ndarray] = []
     vol_l: list[np.ndarray] = []
     adv_l: list[np.ndarray] = []
@@ -2941,17 +2943,17 @@ def _eval_split_and_collect_arrays(
                 b = featurize_batch_preserving_slot_masks(featurizer, b)
             y_ret = b["target_returns"]
             inferred_hm = infer_horizon_mask(y_ret, 6)
-            if (
-                isinstance(b.get("horizon_mask"), torch.Tensor)
-                and b["horizon_mask"].shape == inferred_hm.shape
-            ):
-                b["horizon_mask"] = (
-                    b["horizon_mask"].to(device=inferred_hm.device, dtype=inferred_hm.dtype)
-                    * inferred_hm
+            raw_hm = b.get("horizon_mask")
+            if isinstance(raw_hm, torch.Tensor) and raw_hm.shape == inferred_hm.shape:
+                causal_hm = (
+                    raw_hm.to(device=inferred_hm.device, dtype=inferred_hm.dtype) * inferred_hm
                 )
             else:
-                b["horizon_mask"] = inferred_hm
-            out = _forward_model(model, b, state)
+                causal_hm = inferred_hm
+            # P0-1: NEVER leak t+1 target_returns or target_valid_mask into eval _forward_model()!
+            b_fwd = {k: v for k, v in b.items() if k not in ("target_valid_mask", "target_returns")}
+            b_fwd["horizon_mask"] = causal_hm
+            out = _forward_model(model, b_fwd, state)
             alpha = out["alpha"].detach().float()
             p0 = alpha[:, 0] if alpha.ndim == 2 else alpha
             nan_count_t = nan_count_t + (~torch.isfinite(p0)).sum()
@@ -2959,8 +2961,28 @@ def _eval_split_and_collect_arrays(
             p_np = p_clean.cpu().numpy().astype(np.float32)
             y_np = s_cpu["target_returns"][:, 0].numpy().astype(np.float32)
             n_i = len(p_np)
+            tv_np = np.isfinite(y_np)
+            hm_cpu = s_cpu.get("horizon_mask")
+            if (
+                isinstance(hm_cpu, torch.Tensor)
+                and hm_cpu.ndim >= 2
+                and int(hm_cpu.shape[0]) == n_i
+            ):
+                tv_np &= hm_cpu[:, 0].detach().cpu().numpy() > 0.5
+            tv_cpu = s_cpu.get("target_valid_mask")
+            if isinstance(tv_cpu, torch.Tensor) and int(tv_cpu.numel()) == n_i:
+                tv_np &= tv_cpu.detach().cpu().numpy().astype(bool).reshape(-1)
+            inv_cpu = s_cpu.get("is_investable_liq")
+            inv_np = (
+                inv_cpu.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(inv_cpu, torch.Tensor) and int(inv_cpu.numel()) == n_i
+                else np.ones(n_i, dtype=bool)
+            )
+            y_np_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
-            y_l.append(y_np)
+            y_l.append(y_np_clean)
+            tv_l.append(tv_np)
+            inv_l.append(inv_np)
             bounds_l.append((offset, offset + n_i))
             offset += n_i
 
@@ -2994,7 +3016,7 @@ def _eval_split_and_collect_arrays(
                 if int(q_h0_val.shape[-1]) == 9:
                     q_np_cached = q_h0_val.cpu().numpy().astype(np.float32)
                     q_np_v = q_np_cached.astype(np.float64)
-                    fin_q = np.isfinite(y_np) & np.isfinite(q_np_v).all(axis=-1)
+                    fin_q = tv_np & np.isfinite(y_np) & np.isfinite(q_np_v).all(axis=-1)
                     if np.any(fin_q):
                         diff_q = y_np[fin_q].astype(np.float64)[:, None] - q_np_v[fin_q]
                         pb_v = np.maximum(
@@ -3108,7 +3130,17 @@ def _eval_split_and_collect_arrays(
                 z_noise_l.append(zn_np)
                 gate_w_l.append((1.0 - 0.5 * pn_np).astype(np.float32))
 
-            state = _step_model_matured(model, out, batch=b, y_ret=y_ret, keep_grad=False)
+            tv_dev = torch.as_tensor(tv_np, device=y_ret.device, dtype=torch.bool)
+            y_matured = (
+                torch.where(
+                    tv_dev.unsqueeze(-1),
+                    y_ret,
+                    torch.full_like(y_ret, float("nan")),
+                )
+                if y_ret.ndim == 2
+                else torch.where(tv_dev, y_ret, torch.full_like(y_ret, float("nan")))
+            )
+            state = _step_model_matured(model, out, batch=b_fwd, y_ret=y_matured, keep_grad=False)
 
     def _drain_finite_mean(ts: list[torch.Tensor]) -> float | None:
         if not ts:
@@ -3120,8 +3152,15 @@ def _eval_split_and_collect_arrays(
     nan_count = int(nan_count_t.item())
     pred_all = np.concatenate(preds_l) if preds_l else np.zeros(0, dtype=np.float32)
     y_all = np.concatenate(y_l) if y_l else np.zeros(0, dtype=np.float32)
-    ics = [_safe_session_rank_ic(pred_all[lo:hi], y_all[lo:hi]) for lo, hi in bounds_l]
-    ics = [x for x in ics if math.isfinite(x)]
+    tv_all = np.concatenate(tv_l) if tv_l else np.zeros(0, dtype=bool)
+    inv_all = np.concatenate(inv_l) if inv_l else np.zeros(0, dtype=bool)
+    ics: list[float] = []
+    for lo, hi in bounds_l:
+        m_s = tv_all[lo:hi]
+        if int(m_s.sum()) >= 2:
+            ic_s = _safe_session_rank_ic(pred_all[lo:hi][m_s], y_all[lo:hi][m_s])
+            if math.isfinite(ic_s):
+                ics.append(ic_s)
     ic_m = float(np.mean(ics)) if ics else 0.0
     ic_sd = float(np.std(ics)) if len(ics) > 1 else 1.0
     mean_gross = float(np.mean(gross_l)) if gross_l else 0.0
@@ -3159,62 +3198,99 @@ def _eval_split_and_collect_arrays(
             p_noise=np.concatenate(p_noise_l, axis=0),
             z_noise_energy=np.concatenate(z_noise_l, axis=0),
             gate_weight=np.concatenate(gate_w_l, axis=0),
+            target_valid=tv_all,
+            investable=inv_all,
         )
 
     if full_six_dim and preds_l:
         q_cat = np.concatenate(q_l, axis=0)
+        exp_cat = np.concatenate(exp_l, axis=0)
+        vol_cat = np.concatenate(vol_l, axis=0)
+        adv_cat = np.concatenate(adv_l, axis=0)
+        aid_cat = np.concatenate(aid_l, axis=0)
+        # P0-1: score ONLY target_valid rows in 6-dim & PhD observability (never fake y=0.0!)
+        if bool(tv_all.all()):
+            y_ev, pred_ev, q_ev = y_all, pred_all, q_cat
+            exp_ev, vol_ev, adv_ev, aid_ev = exp_cat, vol_cat, adv_cat, aid_cat
+            bounds_ev = bounds_l
+        else:
+            sel_parts: list[np.ndarray] = []
+            bounds_ev = []
+            off_ev = 0
+            for lo, hi in bounds_l:
+                idx_s = np.nonzero(tv_all[lo:hi])[0] + lo
+                if idx_s.size >= 2:
+                    sel_parts.append(idx_s)
+                    bounds_ev.append((off_ev, off_ev + int(idx_s.size)))
+                    off_ev += int(idx_s.size)
+            if sel_parts:
+                sel_idx = np.concatenate(sel_parts)
+                y_ev = y_all[sel_idx]
+                pred_ev = pred_all[sel_idx]
+                q_ev = q_cat[sel_idx]
+                exp_ev = exp_cat[sel_idx]
+                vol_ev = vol_cat[sel_idx]
+                adv_ev = adv_cat[sel_idx]
+                aid_ev = aid_cat[sel_idx]
+            else:
+                y_ev, pred_ev, q_ev = y_all[:0], pred_all[:0], q_cat[:0]
+                exp_ev, vol_ev, adv_ev, aid_ev = exp_cat[:0], vol_cat[:0], adv_cat[:0], aid_cat[:0]
+                bounds_ev = []
         mkt_u = str(market).strip().upper()
         eval_mkt: Literal["US", "CN"] = "CN" if mkt_u == "CN" else "US"
         eff_ppy = float(MARKET_MECHANICS.get(mkt_u, MARKET_MECHANICS["US"])["periods_per_year"])
-        rep = evaluate_granular_six_dimensions(
-            y=y_all,
-            pred=pred_all,
-            bounds=bounds_l,
-            quantiles=q_cat,
-            exposures=np.concatenate(exp_l, axis=0),
-            volatility=np.concatenate(vol_l, axis=0),
-            liquidity=np.concatenate(adv_l, axis=0),
-            asset_ids=np.concatenate(aid_l, axis=0),
-            market=eval_mkt,
-            n_trials=max(1, int(n_trials)),
-        )
-        d1, d2, d4, d6 = (
-            rep["dim1_value"],
-            rep["dim2_ranking"],
-            rep["dim4_uncertainty"],
-            rep["dim6_economics"],
-        )
-        from mars_titan.models.mmarrs.negative_aware_learning_sota import (
-            compute_audited_economics_metrics,
-        )
+        if bounds_ev:
+            rep = evaluate_granular_six_dimensions(
+                y=y_ev,
+                pred=pred_ev,
+                bounds=bounds_ev,
+                quantiles=q_ev,
+                exposures=exp_ev,
+                volatility=vol_ev,
+                liquidity=adv_ev,
+                asset_ids=aid_ev,
+                market=eval_mkt,
+                n_trials=max(1, int(n_trials)),
+            )
+            d1, d2, d4, d6 = (
+                rep["dim1_value"],
+                rep["dim2_ranking"],
+                rep["dim4_uncertainty"],
+                rep["dim6_economics"],
+            )
+            from mars_titan.models.mmarrs.negative_aware_learning_sota import (
+                compute_audited_economics_metrics,
+            )
 
-        aud_ec = compute_audited_economics_metrics(d4, d6)
-        result.update(
-            rank_ic=float(d2["rank_ic_mean"]),
-            icir=float(d2["rank_icir"]),
-            t_nw=float(d2["rank_ic_t_nw"]),
-            mae_bps=float(d1["mae_bps"]),
-            crps=float(d4.get("crps", float("nan"))),
-            ece=float(aud_ec["oos_ece"]),
-            net_sharpe_1x=float(d6["net_sharpe_1x"]),
-            net_sharpe_2x=float(d6["net_sharpe_2x"]),
-            turnover=float(d6["turnover_mean"]),
-            max_dd=float(d6["max_drawdown_1x"]),
-            max_dd_1x=float(aud_ec["oos_max_dd_1x"]),
-            max_dd_2x=float(aud_ec["oos_max_dd_2x"]),
-            sr1x_minus_sr2x_gap=float(aud_ec["sr1x_minus_sr2x_gap"]),
-            friction_survival_ratio_2x_over_1x=float(aud_ec["friction_survival_ratio_2x_over_1x"]),
-            dsr=float(d6["dsr"]),
-            phd_observability=_compute_phd_observability(
-                y_all=y_all,
-                pred_all=pred_all,
-                q_all=q_cat,
-                bounds_l=bounds_l,
-                ics=ics,
-                rep_six_dim=rep,
-                periods_per_year=eff_ppy,
-            ),
-        )
+            aud_ec = compute_audited_economics_metrics(d4, d6)
+            result.update(
+                rank_ic=float(d2["rank_ic_mean"]),
+                icir=float(d2["rank_icir"]),
+                t_nw=float(d2["rank_ic_t_nw"]),
+                mae_bps=float(d1["mae_bps"]),
+                crps=float(d4.get("crps", float("nan"))),
+                ece=float(aud_ec["oos_ece"]),
+                net_sharpe_1x=float(d6["net_sharpe_1x"]),
+                net_sharpe_2x=float(d6["net_sharpe_2x"]),
+                turnover=float(d6["turnover_mean"]),
+                max_dd=float(d6["max_drawdown_1x"]),
+                max_dd_1x=float(aud_ec["oos_max_dd_1x"]),
+                max_dd_2x=float(aud_ec["oos_max_dd_2x"]),
+                sr1x_minus_sr2x_gap=float(aud_ec["sr1x_minus_sr2x_gap"]),
+                friction_survival_ratio_2x_over_1x=float(
+                    aud_ec["friction_survival_ratio_2x_over_1x"]
+                ),
+                dsr=float(d6["dsr"]),
+                phd_observability=_compute_phd_observability(
+                    y_all=y_ev,
+                    pred_all=pred_ev,
+                    q_all=q_ev,
+                    bounds_l=bounds_ev,
+                    ics=ics,
+                    rep_six_dim=rep,
+                    periods_per_year=eff_ppy,
+                ),
+            )
     return result
 
 
@@ -3292,6 +3368,12 @@ def save_canonical_20key_npz(
                 payload[out_k] = np.nan_to_num(
                     np.asarray(arr_map[opt_k], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
                 )
+        for mask_k, out_mk in (
+            ("target_valid", f"{pref}_target_valid"),
+            ("investable", f"{pref}_investable"),
+        ):
+            if mask_k in arr_map:
+                payload[out_mk] = np.asarray(arr_map[mask_k], dtype=bool)
     if "ev_p_noise" in payload:
         payload["ev_noise_prob"] = payload["ev_p_noise"]
         payload["ev_trap_prob"] = payload["ev_p_noise"]
@@ -4297,7 +4379,33 @@ def run_super_champion_trial(
             y_ret = b_in["target_returns"]
             cur_ids = b_in.get("asset_ids")
             wp_al = _align_w_prev_ids(cur_ids, wp_ids_cur, wp_cur, y_ret.shape[0])
-            b_step = dict(b_in)
+            # P0-1: strip target_valid_mask & per-asset 2-D mask before _forward_model()!
+            tv_row_in = b_in.get("_loss_tv_row")
+            hm_2d_in = b_in.get("_loss_hm_2d")
+            y_f = y_ret.float()
+            tv_row = (
+                tv_row_in.to(device=dev, dtype=torch.bool)
+                if isinstance(tv_row_in, torch.Tensor)
+                else (torch.isfinite(y_f[:, 0]) if y_f.ndim == 2 else torch.isfinite(y_f))
+            )
+            if y_f.ndim == 2:
+                cell_ok = torch.isfinite(y_f) & tv_row.unsqueeze(-1)
+                if isinstance(hm_2d_in, torch.Tensor) and hm_2d_in.shape == y_f.shape:
+                    cell_ok = cell_ok & (hm_2d_in.to(device=dev) > 0.5)
+            else:
+                cell_ok = torch.isfinite(y_f) & tv_row
+            y_train = torch.where(
+                cell_ok,
+                torch.nan_to_num(y_f, nan=0.0).clamp(-0.50, 0.50),
+                torch.full_like(y_f, float("nan")),
+            )
+            b_step = {
+                k: v
+                for k, v in b_in.items()
+                if k not in ("target_valid_mask", "_loss_tv_row", "_loss_hm_2d")
+            }
+            # Mask invalid target_valid_mask cells as NaN for internal training-only aux losses too
+            b_step["target_returns"] = y_train
             if wp_al is not None:
                 b_step["w_prev"] = wp_al.detach()
 
@@ -4305,7 +4413,7 @@ def run_super_champion_trial(
                 o_step = _forward_model(mod, b_step, st_cur)
 
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                aux = _collect_aux_losses(o_step, mod, y_ret, horizon_mask=b_step["horizon_mask"])
+                aux = _collect_aux_losses(o_step, mod, y_train, horizon_mask=b_step["horizon_mask"])
                 cm_l = o_step.get("cm_align_loss")
                 if isinstance(cm_l, torch.Tensor):
                     aux["cm_align"] = cm_l.float()
@@ -4338,7 +4446,7 @@ def run_super_champion_trial(
                 if tail_mono_fn is not None and isinstance(o_step.get("alpha"), torch.Tensor):
                     tm_res = tail_mono_fn(
                         o_step["alpha"].float(),
-                        y_ret.float(),
+                        y_train,
                         epistemic_logvar=(
                             o_step["epistemic_logvar"].float()
                             if isinstance(o_step.get("epistemic_logvar"), torch.Tensor)
@@ -4359,7 +4467,7 @@ def run_super_champion_trial(
                 if spec.use_grpo_loto_loss:
                     loto_l = compute_grpo_loto_router_loss(
                         o_step,
-                        y_ret[:, 0].float(),
+                        y_train[:, 0],
                         exposures=b_step["exposures"].float(),
                         liquidity_weights=liq_w,
                     )
@@ -4377,7 +4485,7 @@ def run_super_champion_trial(
                     )
                     na_l = neg_aux.compute_training_loss(
                         o_step,
-                        y_ret=y_ret.float(),
+                        y_ret=y_train,
                         realized_vol=b_step.get("realized_vol"),
                         adv_usd=b_step.get("adv_usd"),
                         prev_alpha=pa_aligned,
@@ -4393,7 +4501,7 @@ def run_super_champion_trial(
                         fh_w7 = o_step.get("final_hidden")
                         dz_l = wave7_dz_mod(
                             o_step["alpha"].float(),
-                            y_ret.float(),
+                            y_train,
                             h=fh_w7.float() if isinstance(fh_w7, torch.Tensor) else None,
                             realized_vol=b_step.get("realized_vol"),
                             adv_usd=b_step.get("adv_usd"),
@@ -4419,7 +4527,7 @@ def run_super_champion_trial(
                 fh_t = fh_raw.float() if isinstance(fh_raw, torch.Tensor) else None
                 ld = lfn(
                     step_outputs=step_outs,
-                    targets=dict(returns=y_ret.float()),
+                    targets=dict(returns=y_train),
                     exposures=b_step["exposures"].float(),
                     energy_total=en_t,
                     w_prev=wp_al.float() if wp_al is not None else None,
@@ -4440,12 +4548,14 @@ def run_super_champion_trial(
                 if isinstance(a_det_m, torch.Tensor):
                     p0_m = a_det_m.detach().float()
                     p0_1d = p0_m[:, 0] if p0_m.ndim == 2 else p0_m.reshape(-1)
-                    ic_v, act_v = _cross_sectional_rank_ic_tensor(
-                        p0_1d.unsqueeze(0), y_ret[:, 0].detach().float().unsqueeze(0)
-                    )
-                    act_f = act_v.to(dtype=torch.float32).sum()
-                    ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                    ic_cnt_t = ic_cnt_t + act_f
+                    if int(tv_row.sum()) >= 2:
+                        ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                            p0_1d[tv_row].unsqueeze(0),
+                            y_ret[tv_row, 0].detach().float().unsqueeze(0),
+                        )
+                        act_f = act_v.to(dtype=torch.float32).sum()
+                        ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                        ic_cnt_t = ic_cnt_t + act_f
                 if fh_t is not None and fh_t.ndim >= 2 and int(fh_t.shape[0]) >= 4:
                     er_v = rprobe(fh_t.detach())["participation_rank"]
                     er_ok = torch.isfinite(er_v) & (er_v > 0.0)
@@ -4463,7 +4573,7 @@ def run_super_champion_trial(
                 pa_ids_cur = cur_ids.detach() if cur_ids is not None else None
             is_last = idx_c + 1 == n_c
             st_cur = _step_model_matured(
-                mod, o_step, batch=b_step, y_ret=y_ret, keep_grad=not is_last
+                mod, o_step, batch=b_step, y_ret=y_train, keep_grad=not is_last
             )
 
         assert tot_loss is not None
@@ -4583,14 +4693,26 @@ def run_super_champion_trial(
                     else b_raw
                 )
                 b_in = _apply_structured_modality_dropout(b_feat, 0.1, drop_gen)
-                inferred_hm = infer_horizon_mask(b_in["target_returns"], 6)
+                y_in = b_in["target_returns"]
+                inferred_hm = infer_horizon_mask(y_in, 6)
+                raw_hm = b_in.get("horizon_mask")
+                tv_row_b = torch.isfinite(y_in[:, 0]) if y_in.ndim == 2 else torch.isfinite(y_in)
                 if (
-                    isinstance(b_in.get("horizon_mask"), torch.Tensor)
-                    and b_in["horizon_mask"].shape == inferred_hm.shape
+                    isinstance(raw_hm, torch.Tensor)
+                    and raw_hm.ndim == 2
+                    and int(raw_hm.shape[0]) == int(y_in.shape[0])
                 ):
+                    b_in["_loss_hm_2d"] = raw_hm.to(device=inferred_hm.device)
+                    tv_row_b = tv_row_b & (raw_hm[:, 0].to(device=inferred_hm.device) > 0.5)
+                tv_in = b_in.get("target_valid_mask")
+                if isinstance(tv_in, torch.Tensor) and int(tv_in.numel()) == int(y_in.shape[0]):
+                    tv_row_b = tv_row_b & tv_in.to(
+                        device=inferred_hm.device, dtype=torch.bool
+                    ).reshape(-1)
+                b_in["_loss_tv_row"] = tv_row_b
+                if isinstance(raw_hm, torch.Tensor) and raw_hm.shape == inferred_hm.shape:
                     b_in["horizon_mask"] = (
-                        b_in["horizon_mask"].to(device=inferred_hm.device, dtype=inferred_hm.dtype)
-                        * inferred_hm
+                        raw_hm.to(device=inferred_hm.device, dtype=inferred_hm.dtype) * inferred_hm
                     )
                 else:
                     b_in["horizon_mask"] = inferred_hm
