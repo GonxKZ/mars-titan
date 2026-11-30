@@ -645,8 +645,9 @@ def resolve_preload_gb(
     dataset_version: str = "v9",
     *,
     n_assets: int | None = None,
+    phys_dim: int | None = None,
 ) -> float:
-    """Resolve eager full-history GPU preload footprint (GB/worker) for v8/v9/v10/v10_continuo."""
+    """Resolve eager full-history GPU preload footprint (GB/worker) with V14 asset/phys scaling."""
     ver = str(dataset_version).strip().lower()
     if ver not in FULL_HISTORY_PRELOAD_GB_BY_VERSION:
         raise ValueError(
@@ -655,12 +656,24 @@ def resolve_preload_gb(
         )
     mkt = str(market).strip().upper()
     if mkt == "CRYPTO":
-        return 2.2
-    base = FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver].get(
-        mkt, FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver]["US"]
-    )
-    if mkt == "US" and n_assets is not None and int(n_assets) > 4213:
-        return round(base * (float(n_assets) / 4213.0), 2)
+        base = 2.2
+        ref_assets = 250.0
+        ref_phys = 80.0
+    else:
+        base = float(
+            FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver].get(
+                mkt, FULL_HISTORY_PRELOAD_GB_BY_VERSION[ver]["US"]
+            )
+        )
+        ref_assets = 4213.0 if mkt == "US" else 810.0
+        ref_phys = float(PHYS_DIM_BY_VERSION[ver].get(mkt, PHYS_DIM_BY_VERSION[ver]["US"]))
+    scale = 1.0
+    if n_assets is not None and float(n_assets) > ref_assets:
+        scale *= float(n_assets) / ref_assets
+    if phys_dim is not None and float(phys_dim) > ref_phys:
+        scale *= float(phys_dim) / ref_phys
+    if scale > 1.0:
+        return round(base * scale, 2)
     return float(base)
 
 
@@ -769,7 +782,9 @@ def compute_autosize_vram_guard(
         market=mkt_u,
         dataset_version=ver,
     )
-    preload_gb = resolve_preload_gb(market=mkt_u, dataset_version=ver, n_assets=n_assets)
+    preload_gb = resolve_preload_gb(
+        market=mkt_u, dataset_version=ver, n_assets=n_assets, phys_dim=eff_phys_dim
+    )
     use_zero_copy = is_gb10 or (int(hidden_dim) >= 768) or ((eff_vram + preload_gb) > eff_cap)
     session_buf_gb = ZERO_COPY_STREAMING_VRAM_GB if use_zero_copy else preload_gb
     total_est_gb = round(eff_vram + session_buf_gb, 2)
@@ -1018,8 +1033,9 @@ def compute_effective_sample_size(
     )
     short_to_full_ratio = n_eff_total / max(1.0, n_eff_short_3y)
 
-    modern_years = round(float(eff_mod_s) / 252.0, 2)
-    century_years = round(float(eff_pre_s) / 252.0, 2)
+    ppy = 365.0 if mkt == "CRYPTO" else 252.0
+    modern_years = round(float(eff_mod_s) / ppy, 2)
+    century_years = round(float(eff_pre_s) / ppy, 2)
     total_span_years = round(modern_years + century_years, 2)
     # Distinct historical macro/volatility regimes spanned
     base_regimes = 6.0 if mkt == "US" else 5.0

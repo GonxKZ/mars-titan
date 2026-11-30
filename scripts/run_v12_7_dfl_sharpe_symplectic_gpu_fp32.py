@@ -370,7 +370,7 @@ def _train_dfl_model(
 
     cal_r = _eval_v12_split(model, splits["cal"], device=device)
     ev_r = _eval_v12_split(model, splits["eval"], device=device)
-    regime = "CN_2013" if market == "CN" else "US_2013"
+    regime = "CN_2013" if market == "CN" else ("CRYPTO_2017" if market == "CRYPTO" else "US_2013")
     s6.save_canonical_20key_npz(
         pre_npz,
         cal_arr=cal_r["arr"],

@@ -35,6 +35,8 @@ from typing import Any
 from mars_titan.training.campaign_v13.budget import CcuLedger, RelayBudget
 from mars_titan.training.campaign_v13.jobs import (
     ABLATION_TIER,
+    ALL_ARMS,
+    ALL_MARKETS,
     ARM_CONTINUOUS,
     ARMS,
     DEFAULT_EXTRA_SEEDS,
@@ -161,7 +163,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--lr-ab-epochs", type=int, default=3, help="equal stretch of both arms")
     p.add_argument("--lr-ab-width", type=int, default=None, help="width of both arms")
-    p.add_argument("--lr-ab-market", choices=("CN", "US"), default="CN")
+    p.add_argument("--lr-ab-market", choices=ALL_MARKETS, default="CN")
     p.add_argument("--no-ladder", action="store_true", help="train only the recommended size")
     p.add_argument("--ladder-candidates", type=int, default=None)
     p.add_argument("--ladder-stretch-epochs", type=int, default=None)
@@ -177,7 +179,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         metavar="ARM=NAME",
-        help=f"loader name of an arm ({'|'.join(ARMS)})",
+        help=f"loader name of an arm ({'|'.join(ALL_ARMS)})",
     )
     p.add_argument("--kernel-policy", choices=("measured", "always"), default=None)
     p.add_argument(
@@ -193,8 +195,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="add one job per feature block: CHAMPION trained with that block zeroed",
     )
     p.add_argument("--ablate-list", default=None, help="blocks to ablate (default: --blocks)")
-    p.add_argument("--ablate-market", choices=("CN", "US"), default="CN")
-    p.add_argument("--ablate-arm", choices=ARMS, default=ARMS[0])
+    p.add_argument("--ablate-market", choices=ALL_MARKETS, default="CN")
+    p.add_argument("--ablate-arm", choices=ALL_ARMS, default=ARMS[0])
     p.add_argument("--ablate-tier", type=int, default=ABLATION_TIER, help="priority tier (0-4)")
     p.add_argument(
         "--ablate-only", action="store_true", help="queue only the baseline and its ablations"
@@ -241,8 +243,10 @@ def build_knobs(ns: argparse.Namespace, stored: dict[str, Any] | None) -> dict[s
         arms = dict(knobs.get("arm_datasets") or DEFAULT_KNOBS["arm_datasets"])
         for item in ns.arm_dataset:
             arm, _, name = str(item).partition("=")
-            if arm not in ARMS or not name:
-                raise ValueError(f"--arm-dataset expects ARM=NAME with ARM in {ARMS}, got {item!r}")
+            if arm not in ALL_ARMS or not name:
+                raise ValueError(
+                    f"--arm-dataset expects ARM=NAME with ARM in {ALL_ARMS}, got {item!r}"
+                )
             arms[arm] = name
         knobs["arm_datasets"] = arms
     if ns.kernel_policy:
@@ -662,16 +666,18 @@ def preflight_checks(cfg: WorkerConfig) -> list[dict[str, Any]]:
 
         _need_params(dataset_v13.load_v13_splits, ("market", "dataset_arm", "data_root"))
         arms = dict(cfg.knob("arm_datasets"))
-        unknown = [v for v in arms.values() if v not in dataset_v13.DATASET_ARMS]
+        valid_arm_names = tuple(dict.fromkeys((*dataset_v13.DATASET_ARMS, "v14_crypto_24x7")))
+        unknown = [v for v in arms.values() if v not in valid_arm_names]
         if unknown:
-            raise ValueError(
-                f"arm names {unknown} are not in DATASET_ARMS={dataset_v13.DATASET_ARMS}"
-            )
+            raise ValueError(f"arm names {unknown} are not in DATASET_ARMS={valid_arm_names}")
         found = []
         for market in ("CN", "US"):
             for part in ("modern", "century"):
                 manifest = Path(cfg.data_root) / "store" / market / part / "manifest.json"
                 found.append(f"{market}/{part}={'yes' if manifest.is_file() else 'MISSING'}")
+        crypto_manifest = Path(cfg.data_root) / "store" / "CRYPTO" / "modern" / "manifest.json"
+        if crypto_manifest.is_file():
+            found.append("CRYPTO/modern=yes")
         return "store manifests: " + ", ".join(found)
 
     def blocks() -> str:

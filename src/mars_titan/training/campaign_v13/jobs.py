@@ -23,18 +23,22 @@ PRE_2024_DAY_LIMIT = 19723  # 2024-01-01 as an epoch day: every session must be 
 NODES: tuple[str, ...] = ("f1", "f2", "f3", "f4", "f5", "dgx")
 ARM_MODERN = "moderno"
 ARM_CONTINUOUS = "continuo"
+ARM_CRYPTO = "crypto_24x7"
 ARMS: tuple[str, ...] = (ARM_MODERN, ARM_CONTINUOUS)
+ALL_ARMS: tuple[str, ...] = (ARM_MODERN, ARM_CONTINUOUS, ARM_CRYPTO)
 MARKETS: tuple[str, ...] = ("CN", "US")
+ALL_MARKETS: tuple[str, ...] = ("CN", "US", "CRYPTO")
 FOUR_ARMS: tuple[tuple[str, str], ...] = (
     ("CN", ARM_MODERN),
     ("CN", ARM_CONTINUOUS),
     ("US", ARM_MODERN),
     ("US", ARM_CONTINUOUS),
 )
-# Name each arm has in mars_titan.data.dataset_v13.DATASET_ARMS (overridable from the CLI).
+# Name each arm has in mars_titan.data.dataset_v13 (overridable from the CLI).
 DEFAULT_ARM_DATASETS: dict[str, str] = {
     ARM_MODERN: "v13_moderno_2000",
     ARM_CONTINUOUS: "v13_continuo_1926",
+    ARM_CRYPTO: "v14_crypto_24x7",
 }
 DEFAULT_SEED = 42
 DEFAULT_EXTRA_SEEDS: tuple[int, ...] = (101, 7)
@@ -291,11 +295,11 @@ def _entry_from_raw(raw: Mapping[str, Any]) -> ModelEntry:
     markets = tuple(str(m).upper() for m in raw.get("markets", MARKETS))
     arms = tuple(str(a) for a in raw.get("arms", ARMS))
     for market in markets:
-        if market not in MARKETS:
-            raise ValueError(f"unknown market {market!r} for {model_id}; valid: {MARKETS}")
+        if market not in ALL_MARKETS:
+            raise ValueError(f"unknown market {market!r} for {model_id}; valid: {ALL_MARKETS}")
     for arm in arms:
-        if arm not in ARMS:
-            raise ValueError(f"unknown arm {arm!r} for {model_id}; valid: {ARMS}")
+        if arm not in ALL_ARMS:
+            raise ValueError(f"unknown arm {arm!r} for {model_id}; valid: {ALL_ARMS}")
     return ModelEntry(
         kind,
         model_id,
@@ -359,8 +363,13 @@ def build_node_queue(
         if market in entry.markets and arm in entry.arms:
             planned.append((tier, entry, market, arm, job_seed))
 
+    all_pairs: tuple[tuple[str, str], ...] = (
+        *FOUR_ARMS,
+        ("CRYPTO", ARM_CRYPTO),
+        ("CRYPTO", ARM_MODERN),
+    )
     champion, variations = models[0], models[1:]
-    for market, arm in FOUR_ARMS:
+    for market, arm in all_pairs:
         add(0, champion, market, arm, seed)
     early_seed_jobs: set[tuple[str, str, int]] = set()
     if champion_cn_seeds_first and champion.extra_seeds:
@@ -370,9 +379,13 @@ def build_node_queue(
             for arm in ARMS:
                 add(1, champion, "CN", arm, int(extra))
                 early_seed_jobs.add(("CN", arm, int(extra)))
-    for tier, market in ((1, "CN"), (2, "US")):
+    for tier, market, market_arms in (
+        (1, "CN", ARMS),
+        (2, "US", ARMS),
+        (2, "CRYPTO", (ARM_CRYPTO, ARM_MODERN)),
+    ):
         for entry in variations:
-            for arm in ARMS:
+            for arm in market_arms:
                 add(tier, entry, market, arm, seed)
     for extra in extra_seeds:
         if int(extra) == int(seed):
@@ -380,7 +393,7 @@ def build_node_queue(
         for entry in models:
             if not entry.extra_seeds:
                 continue
-            for market, arm in FOUR_ARMS:
+            for market, arm in all_pairs:
                 if entry is champion and (market, arm, int(extra)) in early_seed_jobs:
                     continue
                 add(3, entry, market, arm, int(extra))

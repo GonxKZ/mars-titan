@@ -354,7 +354,8 @@ def _load_full_unreduced_splits(
 
     from mars_titan.data.dual_complete_datasets_v10 import prepend_continuous_century_to_splits
 
-    mkt = "CN" if market.upper() == "CN" else "US"
+    mkt_u = str(market).strip().upper()
+    mkt = mkt_u if mkt_u in ("CN", "US", "CRYPTO") else "US"
     panel_pt = phase2_dir / "multiyear_cache" / f"multiyear_panel_{mkt}_a0_s2100.pt"
     d3_mkt = phase2_dir / "full_d3_noise_purity" / mkt
     ext_dir = phase2_dir / "external_multimodal_data"
@@ -416,7 +417,9 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
 
     from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
 
-    mkt = "CN" if market.upper() == "CN" else "US"
+    mkt_u = str(market).strip().upper()
+    mkt = mkt_u if mkt_u in ("CN", "US", "CRYPTO") else "US"
+    ppy = 365.0 if mkt == "CRYPTO" else 252.0
     with np.load(str(npz_path), allow_pickle=False) as z:
         ev_pred = np.asarray(z["ev_pred"], dtype=np.float32)
         ev_y = np.asarray(z["ev_y"], dtype=np.float32)
@@ -426,9 +429,7 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
         ev_exp = np.asarray(z["ev_exp"], dtype=np.float32)
         ev_aid = np.asarray(z["ev_aid"], dtype=np.int64)
         ev_bounds = [(int(r[0]), int(r[1])) for r in np.asarray(z["ev_bounds"], dtype=np.int64)]
-        ev_prob = (
-            np.asarray(z["ev_prob_up"], dtype=np.float32) if "ev_prob_up" in z.files else None
-        )
+        ev_prob = np.asarray(z["ev_prob_up"], dtype=np.float32) if "ev_prob_up" in z.files else None
         raw_nan_cnt = int(z["ev_raw_nan_count"]) if "ev_raw_nan_count" in z.files else 0
 
     q_crossings = int(np.sum(np.diff(ev_q, axis=-1) < -1e-6)) if ev_q.ndim == 2 else 0
@@ -444,6 +445,7 @@ def _audit_full_metrics(npz_path: Path, *, market: str) -> dict[str, Any]:
         asset_ids=ev_aid,
         market=mkt,
         n_trials=1,
+        periods_per_year=ppy,
     )
     d1, d2, d4, d6 = (
         rep["dim1_value"],

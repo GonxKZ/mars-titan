@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import json
 import math
 import os
 import sys
@@ -48,7 +49,36 @@ from mars_titan.training.campaign_v13.worker import JobOutcome, JobPaused
 if TYPE_CHECKING:
     from mars_titan.training.campaign_v13.worker import JobContext
 
-REGIMES: dict[str, str] = {"CN": "CN_2013", "US": "US_2013"}
+REGIMES: dict[str, str] = {"CN": "CN_2013", "US": "US_2013", "CRYPTO": "CRYPTO_2017"}
+
+
+def _resolve_cumulative_n_trials(ctx: JobContext, job: Any) -> int:
+    """Count cumulative unique market trials in the campaign for honest Deflated Sharpe Ratio."""
+    explicit = job.params.get("n_trials_dsr")
+    if explicit is not None:
+        return max(1, int(explicit))
+    mkt = str(job.market).upper()
+    seen: set[str] = {str(job.job_id)}
+    with contextlib.suppress(Exception):
+        for q_job in ctx.queue.jobs():
+            if str(q_job.market).upper() != mkt:
+                continue
+            st = ctx.queue.state(q_job.job_id)
+            status = str(st.get("status") or "")
+            if status in ("done", "running", "paused") or q_job.job_id == job.job_id:
+                seen.add(str(q_job.job_id))
+    with contextlib.suppress(Exception):
+        receipts_path = ctx.paths.receipts_path
+        if receipts_path.is_file():
+            for line in receipts_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if str(rec.get("market", "")).upper() == mkt and rec.get("job_id"):
+                    seen.add(str(rec["job_id"]))
+    return max(1, len(seen))
+
+
 WRAPPED_NAMES: tuple[str, ...] = (
     "build_super_champion_model",
     "_run_causal_jepa_pretraining",
@@ -610,7 +640,7 @@ class FamilyRunner:
                 hidden_dim=int(width),
                 epochs=max_epochs,
                 seed=int(job.seed),
-                n_trials_dsr=1,
+                n_trials_dsr=_resolve_cumulative_n_trials(ctx, job),
                 jsonl_path=None,
                 npz_dir=ctx.paths.npz_dir / job.market,
                 tabm_k=int(job.params.get("tabm_k", 16)),

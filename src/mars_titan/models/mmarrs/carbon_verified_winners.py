@@ -936,6 +936,24 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             train_mode=True,
         )
         super().__init__(param_groups, defaults)
+        self._vec_cache: dict[tuple[Any, ...], Tensor] = {}
+
+    def _cached_1d_vec(
+        self,
+        vals: tuple[float, ...],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        key = (device, dtype, vals)
+        cached = self._vec_cache.get(key)
+        if cached is not None:
+            return cached
+        t = torch.as_tensor(vals, dtype=dtype, device=device)
+        if len(self._vec_cache) > 64:
+            self._vec_cache.clear()
+        self._vec_cache[key] = t
+        return t
 
     @property
     def is_wrapper_mode(self) -> bool:
@@ -1171,7 +1189,10 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
 
     @torch.no_grad()
     def _step_wrapped(
-        self, closure: Callable[[], Tensor] | None = None
+        self,
+        closure: Callable[[], Tensor] | None = None,
+        *,
+        found_inf: Tensor | None = None,
     ) -> Tensor | None:
         assert self._base_optimizer is not None
         loss: Tensor | None = None
@@ -1179,24 +1200,32 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        grad_flags: list[Tensor] = []
+        grads_by_dev: dict[torch.device, list[Tensor]] = {}
         ref_dev: torch.device | None = None
         active_params: list[Tensor] = []
         for group in self.param_groups:
             for p in group["params"]:
                 if p.grad is not None:
                     active_params.append(p)
+                    dev = p.grad.device
                     if ref_dev is None:
-                        ref_dev = p.grad.device
-                    grad_flags.append(torch.isfinite(p.grad).all().to(device=ref_dev))
-        if not grad_flags:
+                        ref_dev = dev
+                    grads_by_dev.setdefault(dev, []).append(p.grad.detach())
+        if not grads_by_dev or ref_dev is None:
             return loss
+        grad_flags = [
+            torch.isfinite(torch.stack(torch._foreach_norm(g_list))).all().to(device=ref_dev)
+            for g_list in grads_by_dev.values()
+        ]
         global_ok = torch.stack(grad_flags).all()
+        if found_inf is not None:
+            global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool))
 
         # Snapshot weights, tensor optimizer state, and sanitized/OrthoGrad gradients (0 syncs)
         p_prev_map: dict[int, Tensor] = {}
         state_prev_map: dict[int, dict[str, Tensor]] = {}
         g_eff_map: dict[int, Tensor] = {}
+        zero_by_key: dict[tuple[torch.device, torch.dtype], Tensor] = {}
 
         for p in active_params:
             assert p.grad is not None
@@ -1209,11 +1238,14 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 }
 
             calc_dt = _calc_dtype(p.dtype)
+            zkey = (p.device, calc_dt)
+            zero_s = zero_by_key.get(zkey)
+            if zero_s is None:
+                zero_s = torch.zeros((), device=p.device, dtype=calc_dt)
+                zero_by_key[zkey] = zero_s
             with _autocast_disabled(p.device):
                 g_ok = global_ok.to(device=p.device)
-                g_c = torch.where(
-                    g_ok, p.grad.detach().to(dtype=calc_dt), torch.zeros_like(p.grad, dtype=calc_dt)
-                )
+                g_c = torch.where(g_ok, p.grad.detach().to(dtype=calc_dt), zero_s)
                 if self.use_orthograd and pid in self._wrapped_ortho_ids:
                     w_f = p.detach().to(dtype=calc_dt).reshape(-1)
                     gf = g_c.reshape(-1)
@@ -1239,9 +1271,9 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     u_step = prev_c - post_c
                     g_c = g_eff_map[pid]
                     phi = ((u_step * g_c) > 0.0).to(dtype=calc_dt)
-                    scale_phi = (
-                        float(g_c.numel()) / phi.sum().clamp_min(1.0)
-                    ).clamp_max(self.max_cautious_scale)
+                    scale_phi = (float(g_c.numel()) / phi.sum().clamp_min(1.0)).clamp_max(
+                        self.max_cautious_scale
+                    )
                     p_cand = (prev_c - u_step * phi * scale_phi).to(dtype=p.dtype)
                     p.data.copy_(torch.where(g_ok, p_cand, p_prev))
                 else:
@@ -1258,9 +1290,14 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         return loss
 
     @torch.no_grad()
-    def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+    def step(
+        self,
+        closure: Callable[[], Tensor] | None = None,
+        *,
+        found_inf: Tensor | None = None,
+    ) -> Tensor | None:
         if self._base_optimizer is not None:
-            return self._step_wrapped(closure=closure)
+            return self._step_wrapped(closure=closure, found_inf=found_inf)
 
         loss: Tensor | None = None
         if closure is not None:
@@ -1288,158 +1325,253 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             for g_list in grads_by_dev.values()
         ]
         global_ok = torch.stack(grad_flags).all()
+        if found_inf is not None:
+            global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool))
+
+        # Cross-group mega-bucketing merges all muP param groups sharing hyperparameters into
+        # ONE batched `torch._foreach_*` pass (cutting ~10,000 tiny CUDA launches to ~200!).
+        mega_buckets: dict[
+            tuple[
+                torch.device,
+                torch.dtype,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                bool,
+                bool,
+                float,
+            ],
+            tuple[
+                list[Tensor],  # ps_b
+                list[dict[str, Tensor]],  # sts_b
+                list[Tensor],  # gs_raw
+                list[Tensor],  # ms_prev
+                list[Tensor],  # vs_prev
+                list[Tensor],  # zs_prev
+                list[Tensor],  # xs_prev
+                list[float],  # lrs_b
+                list[float],  # wds_b
+                list[float],  # warmups_b
+                list[int],  # ortho_indices
+            ],
+        ] = {}
 
         for group in self.param_groups:
             beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
             beta_m = float(group["momentum_beta"])
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
-            warmup = int(group["warmup_steps"])
+            warmup = float(int(group["warmup_steps"]))
             eps = float(group["eps"])
             use_ortho = bool(group.get("use_orthograd", False))
             use_caut = bool(group.get("use_cautious", True))
             cautious_wd = bool(group.get("cautious_wd", True))
             max_scale = float(group.get("max_cautious_scale", 3.0))
 
-            buckets: dict[
-                tuple[torch.device, torch.dtype],
-                tuple[
-                    list[Tensor],
-                    list[dict[str, Tensor]],
-                    list[Tensor],
-                    list[Tensor],
-                    list[Tensor],
-                    list[Tensor],
-                    list[Tensor],
-                ],
-            ] = {}
             for p in group["params"]:
                 if p.grad is None:
                     continue
                 st = self._ensure_param_state(p)
                 calc_dt = _calc_dtype(p.dtype)
-                b_tup = buckets.setdefault((p.device, calc_dt), ([], [], [], [], [], [], []))
-                b_tup[0].append(p)
-                b_tup[1].append(st)
-                b_tup[2].append(p.grad.detach().to(dtype=calc_dt))
-                b_tup[3].append(st["exp_avg"].to(dtype=calc_dt))
-                b_tup[4].append(st["exp_avg_sq"].to(dtype=calc_dt))
-                b_tup[5].append(st["z"].to(dtype=calc_dt))
-                b_tup[6].append(st["x"].to(dtype=calc_dt))
+                same_dt = p.dtype == calc_dt
+                mkey = (
+                    p.device,
+                    calc_dt,
+                    same_dt,
+                    beta1,
+                    beta2,
+                    beta_m,
+                    eps,
+                    use_caut,
+                    cautious_wd,
+                    max_scale,
+                )
+                bt = mega_buckets.get(mkey)
+                if bt is None:
+                    bt = ([], [], [], [], [], [], [], [], [], [], [])
+                    mega_buckets[mkey] = bt
+                idx_in_b = len(bt[0])
+                bt[0].append(p)
+                bt[1].append(st)
+                g_det = p.grad.detach()
+                bt[2].append(g_det if g_det.dtype == calc_dt else g_det.to(dtype=calc_dt))
+                bt[3].append(st["exp_avg"] if same_dt else st["exp_avg"].to(dtype=calc_dt))
+                bt[4].append(st["exp_avg_sq"] if same_dt else st["exp_avg_sq"].to(dtype=calc_dt))
+                bt[5].append(st["z"] if same_dt else st["z"].to(dtype=calc_dt))
+                bt[6].append(st["x"] if same_dt else st["x"].to(dtype=calc_dt))
+                bt[7].append(lr)
+                bt[8].append(wd)
+                bt[9].append(warmup)
+                if use_ortho and p.ndim >= 2 and min(p.shape) >= 2:
+                    bt[10].append(idx_in_b)
 
-            for (dev, calc_dt), (ps_b, sts_b, gs_raw, ms_prev, vs_prev, zs_prev, xs_prev) in (
-                buckets.items()
-            ):
-                with _autocast_disabled(dev):
-                    g_ok = global_ok.to(device=dev)
-                    g_ok_f = g_ok.to(dtype=calc_dt)
-                    gs_c = [
-                        torch.where(g_ok, g_r, torch.zeros_like(g_r)) for g_r in gs_raw
+        for (
+            dev,
+            calc_dt,
+            same_dt,
+            beta1,
+            beta2,
+            beta_m,
+            eps,
+            use_caut,
+            cautious_wd,
+            max_scale,
+        ), (
+            ps_b,
+            sts_b,
+            gs_raw,
+            ms_prev,
+            vs_prev,
+            zs_prev,
+            xs_prev,
+            lrs_b,
+            wds_b,
+            warmups_b,
+            ortho_idx,
+        ) in mega_buckets.items():
+            n_b = len(ps_b)
+            with _autocast_disabled(dev):
+                g_ok = global_ok.to(device=dev)
+                g_ok_f = g_ok.to(dtype=calc_dt)
+                zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+
+                # IEEE NaN-safe zero-allocation grad sanitization (NEVER `g * g_ok_f`!)
+                gs_c = [torch.where(g_ok, g_r, zero_s) for g_r in gs_raw]
+
+                # 1. Batched OrthoGrad projection via `torch._foreach_*`
+                if ortho_idx:
+                    ew = [
+                        ps_b[i].detach() if same_dt else ps_b[i].detach().to(dtype=calc_dt)
+                        for i in ortho_idx
                     ]
+                    eg = [gs_c[i] for i in ortho_idx]
+                    w_norms_o = torch._foreach_norm(ew)
+                    g_norms_o = torch._foreach_norm(eg)
+                    gw_prods = torch._foreach_mul(eg, ew)
+                    gw_dots = torch.stack([gw.sum() for gw in gw_prods])
+                    w_sq_vec = torch.stack(w_norms_o).square().clamp_min(1e-12)
+                    proj_coeffs = list((-(gw_dots / w_sq_vec)).unbind(0))
+                    g_orth_raw = torch._foreach_add(eg, torch._foreach_mul(ew, proj_coeffs))
+                    orth_norms_o = torch._foreach_norm(g_orth_raw)
+                    renorm_vec = (
+                        torch.stack(g_norms_o) / torch.stack(orth_norms_o).clamp_min(1e-12)
+                    ).clamp_max(2.0)
+                    g_orth_scaled = torch._foreach_mul(g_orth_raw, list(renorm_vec.unbind(0)))
+                    for pos_o, idx_o in enumerate(ortho_idx):
+                        gs_c[idx_o] = g_orth_scaled[pos_o]
 
-                    if use_ortho:
-                        for i_p, p in enumerate(ps_b):
-                            if p.ndim >= 2 and min(p.shape) >= 2:
-                                w_f = p.detach().to(dtype=calc_dt).reshape(-1)
-                                gf = gs_c[i_p].reshape(-1)
-                                w_sq = torch.dot(w_f, w_f).clamp_min(1e-12)
-                                gf_orth = gf - (torch.dot(gf, w_f) / w_sq) * w_f
-                                orig_n = torch.linalg.vector_norm(gf)
-                                orth_n = torch.linalg.vector_norm(gf_orth).clamp_min(1e-12)
-                                gs_c[i_p] = (
-                                    gf_orth * (orig_n / orth_n).clamp_max(2.0)
-                                ).view_as(gs_c[i_p])
+                # 2. Vectorized Schedule-Free scalar math across ALL tensors in ONE 1D vector
+                step_ts = [st["step"] for st in sts_b]
+                lrsum_ts = [st["lr_sum"] for st in sts_b]
+                steps_vec = torch.stack(step_ts).to(dtype=calc_dt)
+                lrsums_vec = torch.stack(lrsum_ts).to(dtype=calc_dt)
+                lr_base_vec = self._cached_1d_vec(tuple(lrs_b), device=dev, dtype=calc_dt)
+                wu_vec = self._cached_1d_vec(tuple(warmups_b), device=dev, dtype=calc_dt)
 
-                    # Batched _foreach AdamW + Schedule-Free updates (0 syncs, <1e-6 parity!)
-                    ms_cand = list(torch._foreach_mul(ms_prev, beta_m))
-                    torch._foreach_add_(ms_cand, gs_c, alpha=1.0 - beta_m)
+                steps_next = torch.where(g_ok, steps_vec + 1.0, steps_vec)
+                t_safe = steps_next.clamp_min(1.0)
+                sched_vec = torch.where(
+                    wu_vec > 0.0,
+                    (t_safe / wu_vec.clamp_min(1.0)).clamp_max(1.0),
+                    torch.ones_like(t_safe),
+                )
+                lr_vec = lr_base_vec * sched_vec
+                bc_m_inv = 1.0 / (1.0 - (beta_m**t_safe)).clamp_min(1e-8)
+                bc_v_sqrt_inv = 1.0 / torch.sqrt((1.0 - (beta2**t_safe)).clamp_min(1e-8))
+                lr_sq_vec = lr_vec * lr_vec
+                lrsums_cand = lrsums_vec + lr_sq_vec
+                lrsums_next = torch.where(g_ok, lrsums_cand, lrsums_vec)
+                c_vec = (lr_sq_vec / lrsums_cand.clamp_min(1e-20)).clamp(0.0, 1.0)
 
-                    gs_sq = list(torch._foreach_mul(gs_c, gs_c))
-                    vs_cand = list(torch._foreach_mul(vs_prev, beta2))
-                    torch._foreach_add_(vs_cand, gs_sq, alpha=1.0 - beta2)
+                # 3. Batched AdamW moment & direction computation (`torch._foreach_*`)
+                ms_cand = list(torch._foreach_mul(ms_prev, beta_m))
+                torch._foreach_add_(ms_cand, gs_c, alpha=1.0 - beta_m)
 
-                    vs_sqrt = list(torch._foreach_sqrt(vs_cand))
+                vs_cand = list(torch._foreach_mul(vs_prev, beta2))
+                torch._foreach_addcmul_(vs_cand, gs_c, gs_c, value=1.0 - beta2)
 
-                    steps_next: list[Tensor] = []
-                    lr_ts: list[Tensor] = []
-                    lr_sums_cand: list[Tensor] = []
-                    c_ts: list[Tensor] = []
-                    us_raw: list[Tensor] = []
-                    for st, m_c, v_s in zip(sts_b, ms_cand, vs_sqrt, strict=True):
-                        step_next = torch.where(g_ok, st["step"] + 1.0, st["step"])
-                        t_safe = step_next.clamp_min(1.0)
-                        sched = (
-                            (t_safe / float(warmup)).clamp_max(1.0)
-                            if warmup > 0
-                            else torch.ones_like(t_safe)
-                        )
-                        lr_t = lr * sched
-                        bc_m = (1.0 - (beta_m**t_safe)).clamp_min(1e-8)
-                        bc_v_sqrt = torch.sqrt((1.0 - (beta2**t_safe)).clamp_min(1e-8))
-                        u_r = (m_c / bc_m) / (v_s / bc_v_sqrt + eps)
-                        lr_sq = lr_t * lr_t
-                        lr_sum_c = st["lr_sum"] + lr_sq
-                        c_t = (lr_sq / lr_sum_c.clamp_min(1e-20)).clamp(0.0, 1.0)
-                        steps_next.append(step_next)
-                        lr_ts.append(lr_t)
-                        lr_sums_cand.append(lr_sum_c)
-                        c_ts.append(c_t)
-                        us_raw.append(u_r)
+                m_hat = torch._foreach_mul(ms_cand, list(bc_m_inv.unbind(0)))
+                denom = list(torch._foreach_sqrt(vs_cand))
+                torch._foreach_mul_(denom, list(bc_v_sqrt_inv.unbind(0)))
+                torch._foreach_add_(denom, eps)
+                us_raw = list(torch._foreach_div(m_hat, denom))
 
-                    if use_caut:
-                        us_eff: list[Tensor] = []
-                        prods = list(torch._foreach_mul(us_raw, gs_c))
-                        for u_r, prod, g_c in zip(us_raw, prods, gs_c, strict=True):
-                            phi = (prod > 0.0).to(dtype=calc_dt)
-                            scale_phi = (
-                                float(g_c.numel()) / phi.sum().clamp_min(1.0)
-                            ).clamp_max(max_scale)
-                            us_eff.append(u_r * phi * scale_phi)
+                # 4. Batched Cautious sign mask (bit-exact `(u * g > 0)` via `_foreach_sign`!)
+                if use_caut:
+                    prods = torch._foreach_mul(us_raw, gs_c)
+                    phis = list(torch._foreach_sign(prods))
+                    torch._foreach_clamp_min_(phis, 0.0)
+                    phi_sums = torch.stack(torch._foreach_norm(phis, ord=1))
+                    numels_vec = self._cached_1d_vec(
+                        tuple(float(g_i.numel()) for g_i in gs_c), device=dev, dtype=calc_dt
+                    )
+                    scale_phi_vec = (numels_vec / phi_sums.clamp_min(1.0)).clamp_max(max_scale)
+                    us_eff = list(torch._foreach_mul(us_raw, phis))
+                    torch._foreach_mul_(us_eff, list(scale_phi_vec.unbind(0)))
+                else:
+                    us_eff = us_raw
+
+                # 5. Batched decoupled / cautious weight decay (only on `wd > 0` subset!)
+                wd_idx = [i for i, w_val in enumerate(wds_b) if w_val > 0.0]
+                if wd_idx:
+                    wd_zs = [zs_prev[i] for i in wd_idx]
+                    wd_vals_ts = list(
+                        self._cached_1d_vec(
+                            tuple(wds_b[i] for i in wd_idx), device=dev, dtype=calc_dt
+                        ).unbind(0)
+                    )
+                    if cautious_wd:
+                        wd_us = [us_eff[i] for i in wd_idx]
+                        uz_s = list(torch._foreach_sign(torch._foreach_mul(wd_us, wd_zs)))
+                        # Exact `(uz >= 0.0)` in 2 multi-tensor ops: sign in {-1,0,1} -> +1 -> <=1
+                        torch._foreach_add_(uz_s, 1.0)
+                        torch._foreach_clamp_max_(uz_s, 1.0)
+                        torch._foreach_mul_(uz_s, wd_vals_ts)
+                        wd_terms = torch._foreach_mul(uz_s, wd_zs)
                     else:
-                        us_eff = us_raw
+                        wd_terms = torch._foreach_mul(wd_zs, wd_vals_ts)
+                    wd_us_dst = [us_eff[i] for i in wd_idx]
+                    torch._foreach_add_(wd_us_dst, wd_terms)
 
-                    if wd > 0.0:
-                        if cautious_wd:
-                            uz_prods = list(torch._foreach_mul(us_eff, zs_prev))
-                            wds = [
-                                (wd * (uz >= 0.0).to(dtype=calc_dt)) * z_p
-                                for uz, z_p in zip(uz_prods, zs_prev, strict=True)
-                            ]
-                        else:
-                            wds = list(torch._foreach_mul(zs_prev, wd))
-                        tot_dirs = list(torch._foreach_add(us_eff, wds))
-                    else:
-                        tot_dirs = us_eff
+                # 6. Batched Schedule-Free Polyak `(x, y, z)` update + 0-sync atomic rollback
+                z_cand = torch._foreach_add(
+                    zs_prev, torch._foreach_mul(us_eff, list((-lr_vec).unbind(0)))
+                )
+                x_cand = torch._foreach_lerp(xs_prev, z_cand, list(c_vec.unbind(0)))
+                y_cand = torch._foreach_lerp(z_cand, x_cand, beta1)
 
-                    for p, st, s_n, lr_t, lrs_c, c_t, m_p, m_c, v_p, v_c, z_p, x_p, u_d in zip(
-                        ps_b,
-                        sts_b,
-                        steps_next,
-                        lr_ts,
-                        lr_sums_cand,
-                        c_ts,
-                        ms_prev,
-                        ms_cand,
-                        vs_prev,
-                        vs_cand,
-                        zs_prev,
-                        xs_prev,
-                        tot_dirs,
-                        strict=True,
+                # Commit scalar counters (`step`, `lr_sum`) via 2 `_foreach_copy_` calls
+                if step_ts[0].dtype == calc_dt:
+                    torch._foreach_copy_(step_ts, list(steps_next.unbind(0)))
+                    torch._foreach_copy_(lrsum_ts, list(lrsums_next.unbind(0)))
+                else:
+                    torch._foreach_copy_(
+                        step_ts, list(steps_next.to(dtype=step_ts[0].dtype).unbind(0))
+                    )
+                    torch._foreach_copy_(
+                        lrsum_ts, list(lrsums_next.to(dtype=lrsum_ts[0].dtype).unbind(0))
+                    )
+
+                if same_dt:
+                    # Bit-exact in-place conditional commit via `_foreach_lerp_` (0 temp copies!)
+                    g_ok_list = [g_ok_f] * n_b
+                    torch._foreach_lerp_(ms_prev, ms_cand, g_ok_list)
+                    torch._foreach_lerp_(vs_prev, vs_cand, g_ok_list)
+                    torch._foreach_lerp_(zs_prev, z_cand, g_ok_list)
+                    torch._foreach_lerp_(xs_prev, x_cand, g_ok_list)
+                    torch._foreach_lerp_([p.data for p in ps_b], y_cand, g_ok_list)
+                else:
+                    for p, st, m_c, v_c, z_c, x_c, y_c in zip(
+                        ps_b, sts_b, ms_cand, vs_cand, z_cand, x_cand, y_cand, strict=True
                     ):
-                        z_c = z_p - lr_t * u_d
-                        x_c = (1.0 - c_t) * x_p + c_t * z_c
-                        y_c = (1.0 - beta1) * z_c + beta1 * x_c
-                        st["step"].copy_(s_n)
-                        st["lr_sum"].copy_(torch.where(g_ok, lrs_c, st["lr_sum"]))
-                        st["exp_avg"].copy_(
-                            (g_ok_f * m_c + (1.0 - g_ok_f) * m_p).to(dtype=p.dtype)
-                        )
+                        st["exp_avg"].copy_(torch.where(g_ok, m_c.to(dtype=p.dtype), st["exp_avg"]))
                         st["exp_avg_sq"].copy_(
-                            (g_ok_f * v_c + (1.0 - g_ok_f) * v_p).to(dtype=p.dtype)
+                            torch.where(g_ok, v_c.to(dtype=p.dtype), st["exp_avg_sq"])
                         )
-                        st["z"].copy_((g_ok_f * z_c + (1.0 - g_ok_f) * z_p).to(dtype=p.dtype))
-                        st["x"].copy_((g_ok_f * x_c + (1.0 - g_ok_f) * x_p).to(dtype=p.dtype))
+                        st["z"].copy_(torch.where(g_ok, z_c.to(dtype=p.dtype), st["z"]))
+                        st["x"].copy_(torch.where(g_ok, x_c.to(dtype=p.dtype), st["x"]))
                         p.data.copy_(torch.where(g_ok, y_c.to(dtype=p.dtype), p.data))
         return loss
 
@@ -1501,11 +1633,7 @@ class FisherWeightedModelSoup:
         f_dev: dict[str, Tensor] = {}
         for name, p in model.named_parameters():
             st = optimizer.state.get(p, {}) if optimizer is not None else {}
-            src_w = (
-                st["x"]
-                if (self.use_polyak_iterate and isinstance(st.get("x"), Tensor))
-                else p
-            )
+            src_w = st["x"] if (self.use_polyak_iterate and isinstance(st.get("x"), Tensor)) else p
             p_dev[name] = src_w.detach()
 
             raw_f: Tensor | None = None
@@ -1874,9 +2002,7 @@ class GHRRSpectralMixAdapter(nn.Module):
 
         self.in_norm = RMSNormSOTA(self.hidden_dim)
         self.ctx_norm = RMSNormSOTA(max(self.context_dim, 1))
-        self.role_bind_base = nn.Parameter(
-            _build_ortho_ensemble_basis(1, self.hidden_dim, 0.8)[0]
-        )
+        self.role_bind_base = nn.Parameter(_build_ortho_ensemble_basis(1, self.hidden_dim, 0.8)[0])
         self.role_unbind_base = nn.Parameter(
             _build_ortho_ensemble_basis(1, self.hidden_dim, 0.8)[0]
         )
@@ -1921,9 +2047,7 @@ class GHRRSpectralMixAdapter(nn.Module):
                         ctx_safe = torch.cat([ctx_safe, pad], dim=-1)
                 c_rms = torch.rsqrt(ctx_safe.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
                 cn = ctx_safe * c_rms * self.ctx_norm.weight.to(device=device, dtype=calc_dt)
-                dr = F.linear(
-                    cn, self.ctx_role_proj.weight.to(device=device, dtype=calc_dt), None
-                )
+                dr = F.linear(cn, self.ctx_role_proj.weight.to(device=device, dtype=calc_dt), None)
                 dr_bind, dr_unbind = dr.chunk(2, dim=-1)
             else:
                 dr_bind = torch.zeros_like(hn)
@@ -2218,9 +2342,7 @@ class _F2PCCycleAlgebraicWrapper(nn.Module):
         *,
         cached_weights: Any = None,
     ) -> tuple[Tensor, Tensor]:
-        h_cand, pc_err = self.orig_pc_cycle(
-            x0, h_in, precision_pi, cached_weights=cached_weights
-        )
+        h_cand, pc_err = self.orig_pc_cycle(x0, h_in, precision_pi, cached_weights=cached_weights)
         ctx = self._active_ctx
         diag: dict[str, Tensor] = {}
         if self.ghrr_adapter is not None:
@@ -2500,21 +2622,13 @@ class SigmoidLossFreeFactorMoE(nn.Module):
         # Batched 3D SwiGLU shared + routed expert weights (`0` Python expert loops)
         s_std = 1.0 / math.sqrt(float(self.hidden_dim))
         d_std = 0.05 / math.sqrt(float(d_ff))
-        self.shared_w_gate = nn.Parameter(
-            torch.randn(self.n_shared, self.hidden_dim, d_ff) * s_std
-        )
+        self.shared_w_gate = nn.Parameter(torch.randn(self.n_shared, self.hidden_dim, d_ff) * s_std)
         self.shared_w_up = nn.Parameter(torch.randn(self.n_shared, self.hidden_dim, d_ff) * s_std)
-        self.shared_w_down = nn.Parameter(
-            torch.randn(self.n_shared, d_ff, self.hidden_dim) * d_std
-        )
+        self.shared_w_down = nn.Parameter(torch.randn(self.n_shared, d_ff, self.hidden_dim) * d_std)
 
-        self.routed_w_gate = nn.Parameter(
-            torch.randn(self.n_routed, self.hidden_dim, d_ff) * s_std
-        )
+        self.routed_w_gate = nn.Parameter(torch.randn(self.n_routed, self.hidden_dim, d_ff) * s_std)
         self.routed_w_up = nn.Parameter(torch.randn(self.n_routed, self.hidden_dim, d_ff) * s_std)
-        self.routed_w_down = nn.Parameter(
-            torch.randn(self.n_routed, d_ff, self.hidden_dim) * d_std
-        )
+        self.routed_w_down = nn.Parameter(torch.randn(self.n_routed, d_ff, self.hidden_dim) * d_std)
 
     @staticmethod
     def _dispatch_sparse_topk(
@@ -2591,9 +2705,7 @@ class SigmoidLossFreeFactorMoE(nn.Module):
                     n_assets, exposures, rmt_loadings, device=device, dtype=calc_dt
                 )
             )
-            lat_r = F.linear(
-                h, self.router_lat_proj.weight.to(device=device, dtype=calc_dt), None
-            )
+            lat_r = F.linear(h, self.router_lat_proj.weight.to(device=device, dtype=calc_dt), None)
             ctx_c = _sanitize_tensor(context.to(device=device, dtype=calc_dt), clip_val=8.0)
             if ctx_c.shape[-1] != self.context_dim:
                 if ctx_c.shape[-1] > self.context_dim:
@@ -2652,9 +2764,7 @@ class SigmoidLossFreeFactorMoE(nn.Module):
             rw_d = self.routed_w_down.to(device=device, dtype=calc_dt)
             if self.use_sparse_dispatch:
                 topk_weights = torch.gather(weights_c, 1, topk_idx)
-                r_combined = self._dispatch_sparse_topk(
-                    h, topk_idx, topk_weights, rw_g, rw_u, rw_d
-                )
+                r_combined = self._dispatch_sparse_topk(h, topk_idx, topk_weights, rw_g, rw_u, rw_d)
             else:
                 r_gate = F.silu(torch.einsum("nd,edf->nef", h, rw_g))
                 r_up = torch.einsum("nd,edf->nef", h, rw_u)
@@ -3251,12 +3361,8 @@ class LeadLagSVDSpilloverOperator(nn.Module):
                 self.lag_query.weight.to(device=device, dtype=calc_dt),
                 None,
             )
-            k_lead_cur = F.linear(
-                hn, self.lead_key.weight.to(device=device, dtype=calc_dt), None
-            )
-            v_lead_cur = F.linear(
-                hn, self.lead_val.weight.to(device=device, dtype=calc_dt), None
-            )
+            k_lead_cur = F.linear(hn, self.lead_key.weight.to(device=device, dtype=calc_dt), None)
+            v_lead_cur = F.linear(hn, self.lead_val.weight.to(device=device, dtype=calc_dt), None)
 
             ctx_c = _sanitize_tensor(
                 context.detach().to(device=device, dtype=calc_dt), clip_val=6.0
@@ -3980,9 +4086,9 @@ class CognitiveToolsV3Expansion(nn.Module):
                     mix_alpha = self._probe_scalar_alpha(h_mix, head=head, exposures=exposures)
 
                     # Parallel single-tool & Leave-One-Tool-Out counterfactual rollouts (O(N*M*D))
-                    cand_h = (
-                        h_base.unsqueeze(1) + t_det * probe_scale.unsqueeze(1)
-                    ).reshape(n_assets * 4, self.hidden_dim)
+                    cand_h = (h_base.unsqueeze(1) + t_det * probe_scale.unsqueeze(1)).reshape(
+                        n_assets * 4, self.hidden_dim
+                    )
                     exp_rep = (
                         exposures.unsqueeze(1).expand(n_assets, 4, -1).reshape(n_assets * 4, -1)
                         if (exposures is not None and exposures.ndim == 2)
@@ -3992,12 +4098,12 @@ class CognitiveToolsV3Expansion(nn.Module):
                         cand_h.to(dtype=orig_dtype), head=head, exposures=exp_rep
                     ).view(n_assets, 4)
 
-                    loto_msg = (
-                        mix_det.unsqueeze(1) - w_det.unsqueeze(-1) * t_det
-                    ) / (1.0 - w_det).clamp_min(1e-3).unsqueeze(-1)
-                    loto_h = (
-                        h_base.unsqueeze(1) + loto_msg * probe_scale.unsqueeze(1)
-                    ).reshape(n_assets * 4, self.hidden_dim)
+                    loto_msg = (mix_det.unsqueeze(1) - w_det.unsqueeze(-1) * t_det) / (
+                        1.0 - w_det
+                    ).clamp_min(1e-3).unsqueeze(-1)
+                    loto_h = (h_base.unsqueeze(1) + loto_msg * probe_scale.unsqueeze(1)).reshape(
+                        n_assets * 4, self.hidden_dim
+                    )
                     loto_alpha = self._probe_scalar_alpha(
                         loto_h.to(dtype=orig_dtype), head=head, exposures=exp_rep
                     ).view(n_assets, 4)

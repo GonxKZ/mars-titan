@@ -389,7 +389,7 @@ def _train_one_dualpath(
 
     cal_r = _eval_dualpath_split(model, splits["cal"], device=device, warmup_sessions=splits["val"])
     ev_r = _eval_dualpath_split(model, splits["eval"], device=device, warmup_sessions=splits["cal"])
-    regime = "CN_2013" if market == "CN" else "US_2013"
+    regime = "CN_2013" if market == "CN" else ("CRYPTO_2017" if market == "CRYPTO" else "US_2013")
     s6.save_canonical_20key_npz(
         pre_npz,
         cal_arr=cal_r["arr"],

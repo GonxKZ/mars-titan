@@ -67,10 +67,10 @@ if _HAS_TRITON_OPT:  # pragma: no cover - CUDA-only fused strict-FP32 cautious f
         vr_s_ptr,
         vc_s_ptr,
         c_scale_ptr,
+        wd_factor_ptr,
+        neg_lr_bc1_ptr,
         n_total,
         n_cols,
-        wd_factor,
-        neg_lr_bc1,
         eps,
         BLOCK: tl.constexpr,
     ):
@@ -85,6 +85,8 @@ if _HAS_TRITON_OPT:  # pragma: no cover - CUDA-only fused strict-FP32 cautious f
         vr_s = tl.load(vr_s_ptr + r, mask=mask, other=0.0).to(tl.float32)
         vc_s = tl.load(vc_s_ptr + c, mask=mask, other=0.0).to(tl.float32)
         c_scale = tl.load(c_scale_ptr).to(tl.float32)
+        wd_factor = tl.load(wd_factor_ptr).to(tl.float32)
+        neg_lr_bc1 = tl.load(neg_lr_bc1_ptr).to(tl.float32)
         p_dec = p * wd_factor
         pos = (m * g) > 0.0
         denom = (vr_s * vc_s + eps) * c_scale
@@ -686,11 +688,23 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
     ) -> None:
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
+        self._vec_cache: dict[tuple[Any, ...], torch.Tensor] = {}
+
+    def _cached_1d_vec(self, vals: tuple[float, ...], *, device: torch.device) -> torch.Tensor:
+        key = (device, vals)
+        cached = self._vec_cache.get(key)
+        if cached is not None:
+            return cached
+        t = torch.as_tensor(vals, dtype=torch.float32, device=device)
+        if len(self._vec_cache) > 64:
+            self._vec_cache.clear()
+        self._vec_cache[key] = t
+        return t
 
     def _init_param_state(self, p: torch.Tensor) -> dict[str, Any]:
         st = self.state[p]
         if not st:
-            st["step"] = 0
+            st["step"] = torch.zeros((), device=p.device, dtype=torch.float32)
             st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
             if p.ndim >= 2 and min(p.shape) >= 32:
                 st["factored"] = True
@@ -701,6 +715,12 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
             else:
                 st["factored"] = False
                 st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+        else:
+            step_val = st.get("step", 0.0)
+            if not isinstance(step_val, torch.Tensor):
+                st["step"] = torch.tensor(float(step_val), device=p.device, dtype=torch.float32)
+            elif step_val.device != p.device or step_val.dtype != torch.float32:
+                st["step"] = step_val.to(device=p.device, dtype=torch.float32)
         return st
 
     def _step_single(
@@ -713,27 +733,38 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
         b2: float,
         eps: float,
         wd: float,
+        found_inf: torch.Tensor | None = None,
     ) -> None:
         st = self._init_param_state(p)
-        st["step"] += 1
-        step_i = int(st["step"])
-        m = st["exp_avg"]
-        m.lerp_(g, 1.0 - b1)
+        dev = p.device
+        zero_s = torch.zeros((), device=dev, dtype=torch.float32)
+        p_ok = torch.isfinite(g).all()
+        if found_inf is not None:
+            p_ok = p_ok & (found_inf.to(device=dev, dtype=torch.float32).reshape(()) == 0.0)
+        p_ok_f = p_ok.to(dtype=torch.float32)
+        step_next = st["step"] + p_ok_f
+        st["step"].copy_(step_next)
+        t_safe = step_next.clamp_min(1.0)
+        g_c = torch.where(p_ok, g, zero_s)
 
-        pos = (m * g) > 0.0
+        m = st["exp_avg"]
+        m_cand = torch.lerp(m, g_c, 1.0 - b1)
+        m.lerp_(m_cand, p_ok_f)
+
+        pos = (m * g_c) > 0.0
         c_scale = (
             pos.sum().to(dtype=torch.float32).div_(float(max(pos.numel(), 1))).clamp_min_(1e-3)
         )
-        m_caut = torch.where(pos, m, 0.0)
+        m_caut = torch.where(pos, m, zero_s)
 
-        bc1 = 1.0 - b1**step_i
-        bc2 = 1.0 - b2**step_i
-        g2 = g.square()
+        bc1 = 1.0 - torch.pow(b1, t_safe)
+        bc2 = 1.0 - torch.pow(b2, t_safe)
+        g2 = g_c.square()
         if st["factored"]:
             vr = st["v_row"]
             vc = st["v_col"]
-            vr.lerp_(g2.mean(dim=-1), 1.0 - b2)
-            vc.lerp_(g2.mean(dim=-2), 1.0 - b2)
+            vr.lerp_(torch.lerp(vr, g2.mean(dim=-1), 1.0 - b2), p_ok_f)
+            vc.lerp_(torch.lerp(vc, g2.mean(dim=-2), 1.0 - b2), p_ok_f)
             r_mean = vr.mean(dim=-1, keepdim=True).clamp_min(1e-12)
             # Factor sqrt across 1D vectors instead of 2D matrix: sqrt(vr*vc/(r_mean*bc2))
             vr_s = (vr / (r_mean * bc2)).sqrt()
@@ -741,192 +772,297 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
             denom = (vr_s.unsqueeze(-1) * vc_s.unsqueeze(-2)).add_(eps).mul_(c_scale)
         else:
             v = st["exp_avg_sq"]
-            v.lerp_(g2, 1.0 - b2)
+            v.lerp_(torch.lerp(v, g2, 1.0 - b2), p_ok_f)
             denom = (v / bc2).sqrt().add_(eps).mul_(c_scale)
 
+        p_f = p.float() if p.dtype != torch.float32 else p
         if wd > 0.0:
-            p.mul_(1.0 - lr * wd)
-        p.addcdiv_(m_caut, denom, value=-lr / bc1)
+            p_f = p_f * (1.0 - p_ok_f * (lr * wd))
+        p_f = p_f + (m_caut * (p_ok_f * (-lr / bc1))) / denom
+        if p.dtype != torch.float32:
+            p.copy_(p_f.to(dtype=p.dtype))
+        else:
+            p.copy_(p_f)
 
     @torch.no_grad()
-    def step(self, closure: Any = None) -> Any:
+    def step(self, closure: Any = None, *, found_inf: torch.Tensor | None = None) -> Any:
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
-        # Gather all active (group, p, g) once and verify finiteness with 1 fused _foreach_norm
-        active_groups: list[tuple[dict[str, Any], list[torch.Tensor], list[torch.Tensor]]] = []
-        all_grads: list[torch.Tensor] = []
+        # Zero-host-sync bare-metal path: mega-bucket across param_groups sharing
+        # (device, b1, b2, eps) into byte-bounded ~8M-elem (~32 MiB) _foreach chunks
+        # so transient workspace stays <=128 MiB even for 1B-7B strict-FP32 models,
+        # while per-parameter finiteness + optional found_inf gate updates 100% on-device.
+        chunk_max_elems = 8_000_000
+        buckets: dict[
+            tuple[torch.device, float, float, float],
+            list[tuple[torch.Tensor, torch.Tensor, float, float]],
+        ] = {}
         for group in self.param_groups:
-            ps: list[torch.Tensor] = []
-            gs: list[torch.Tensor] = []
+            lr = float(group["lr"])
+            b1, b2 = float(group["betas"][0]), float(group["betas"][1])
+            eps = float(group["eps"])
+            wd = float(group["weight_decay"])
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                ps.append(p)
                 g = p.grad if p.grad.dtype == torch.float32 else p.grad.float()
-                gs.append(g)
-            if ps:
-                active_groups.append((group, ps, gs))
-                all_grads.extend(gs)
+                if p.dtype != torch.float32:
+                    self._step_single(
+                        p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, found_inf=found_inf
+                    )
+                    continue
+                buckets.setdefault((p.device, b1, b2, eps), []).append((p, g, lr, wd))
 
-        if not all_grads:
+        if not buckets:
             return loss
 
-        # Single multi-tensor norm check replaces 135-400 per-parameter CUDA syncs!
-        g_norms = torch._foreach_norm(all_grads)
-        all_fin = bool(torch.isfinite(torch.stack(g_norms)).all().item())
-        if not all_fin:
-            # Rare non-finite gradient path: skip only poisoned tensors cleanly
-            fin_list = torch.isfinite(torch.stack(g_norms)).tolist()
-            cursor = 0
-            for group, ps, gs in active_groups:
-                lr = float(group["lr"])
-                b1, b2 = group["betas"]
-                eps = float(group["eps"])
-                wd = float(group["weight_decay"])
-                for p, g in zip(ps, gs, strict=True):
-                    ok = fin_list[cursor]
-                    cursor += 1
-                    if ok:
-                        self._step_single(p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd)
-            return loss
+        global_ok_cache: dict[torch.device, torch.Tensor] = {}
+        zero_cache: dict[torch.device, torch.Tensor] = {}
 
-        # Fast bare-metal path: all grads finite -> byte-bounded _foreach chunks + factored-sqrt.
-        # Chunking at ~8M elements (~32 MiB) preserves _foreach speed while capping transient
-        # workspace at <=128 MiB even for 1B-7B strict-FP32 models!
-        chunk_max_elems = 8_000_000
-        for group, ps, gs in active_groups:
-            lr = float(group["lr"])
-            b1, b2 = group["betas"]
-            eps = float(group["eps"])
-            wd = float(group["weight_decay"])
+        for (dev, b1, b2, eps), items in buckets.items():
+            zero_s = zero_cache.get(dev)
+            if zero_s is None:
+                zero_s = torch.zeros((), device=dev, dtype=torch.float32)
+                zero_cache[dev] = zero_s
+            global_ok: torch.Tensor | None = None
+            if found_inf is not None:
+                global_ok = global_ok_cache.get(dev)
+                if global_ok is None:
+                    global_ok = found_inf.to(device=dev, dtype=torch.float32).reshape(()) == 0.0
+                    global_ok_cache[dev] = global_ok
 
-            # Group into same-device/fp32 byte-bounded chunks
-            chunks: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
+            # Partition into byte-bounded chunks on the same device
+            chunks: list[
+                tuple[list[torch.Tensor], list[torch.Tensor], list[float], list[float]]
+            ] = []
             cur_p: list[torch.Tensor] = []
             cur_g: list[torch.Tensor] = []
+            cur_lr: list[float] = []
+            cur_wd: list[float] = []
             cur_elems = 0
-            cur_dev: torch.device | None = None
-            for p, g in zip(ps, gs, strict=True):
-                if p.dtype != torch.float32:
-                    self._step_single(p, g, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd)
-                    continue
+            for p, g, lr, wd in items:
                 ne = int(p.numel())
-                if cur_p and (cur_dev != p.device or cur_elems + ne > chunk_max_elems):
-                    chunks.append((cur_p, cur_g))
-                    cur_p, cur_g, cur_elems = [], [], 0
+                if cur_p and cur_elems + ne > chunk_max_elems:
+                    chunks.append((cur_p, cur_g, cur_lr, cur_wd))
+                    cur_p, cur_g, cur_lr, cur_wd, cur_elems = [], [], [], [], 0
                 cur_p.append(p)
                 cur_g.append(g)
+                cur_lr.append(lr)
+                cur_wd.append(wd)
                 cur_elems += ne
-                cur_dev = p.device
             if cur_p:
-                chunks.append((cur_p, cur_g))
+                chunks.append((cur_p, cur_g, cur_lr, cur_wd))
 
-            for c_ps, c_gs in chunks:
-                ms: list[torch.Tensor] = []
+            one_minus_b1 = 1.0 - b1
+            one_minus_b2 = 1.0 - b2
+
+            for c_ps, c_gs, c_lrs, c_wds in chunks:
+                # 1. Per-parameter finiteness check via 1 fused _foreach_norm (0 host syncs!)
+                g_norms = torch._foreach_norm(c_gs)
+                p_ok_vec = torch.isfinite(torch.stack(g_norms))
+                if global_ok is not None:
+                    p_ok_vec = p_ok_vec & global_ok
+                p_ok_f_vec = p_ok_vec.to(dtype=torch.float32)
+                p_ok_list = list(p_ok_vec.unbind(0))
+                p_ok_f_list = list(p_ok_f_vec.unbind(0))
+
+                # 2. Vectorized per-parameter step increment & bias corrections
                 sts: list[dict[str, Any]] = []
+                ms: list[torch.Tensor] = []
+                steps_t: list[torch.Tensor] = []
                 for p in c_ps:
                     st = self._init_param_state(p)
-                    st["step"] += 1
                     sts.append(st)
                     ms.append(st["exp_avg"])
+                    steps_t.append(st["step"])
+                steps_next = torch.stack(steps_t) + p_ok_f_vec
+                torch._foreach_copy_(steps_t, list(steps_next.unbind(0)))
+                t_safe = steps_next.clamp_min(1.0)
+                bc1_vec = 1.0 - torch.pow(b1, t_safe)
+                bc2_vec = 1.0 - torch.pow(b2, t_safe)
+                bc2_list = list(bc2_vec.unbind(0))
 
-                torch._foreach_lerp_(ms, c_gs, 1.0 - b1)
+                # 3. IEEE NaN-safe zeroing for poisoned grads & conditional first-moment EMA
+                g_clean = [
+                    torch.where(ok_i, g_i, zero_s)
+                    for ok_i, g_i in zip(p_ok_list, c_gs, strict=True)
+                ]
+                m_cand = torch._foreach_lerp(ms, g_clean, one_minus_b1)
+                torch._foreach_lerp_(ms, m_cand, p_ok_f_list)
+                del m_cand
 
-                # Faster than _foreach_pow(2.0): exact x * x multiply
-                g2s = torch._foreach_mul(c_gs, c_gs)
+                # 4. Batched Cautious mask & scale via _foreach_sign + _foreach_norm(ord=1)
+                mg_prods = torch._foreach_mul(ms, g_clean)
+                pos_f = torch._foreach_sign(mg_prods)
+                torch._foreach_clamp_min_(pos_f, 0.0)
+                del mg_prods
+                pos_sums = torch._foreach_norm(pos_f, ord=1)
+                numels_t = self._cached_1d_vec(
+                    tuple(float(max(p.numel(), 1)) for p in c_ps), device=dev
+                )
+                c_scales_vec = (torch.stack(pos_sums) / numels_t).clamp_min(1e-3)
+                c_scales_list = list(c_scales_vec.unbind(0))
+
+                # 5. Conditional second-moment EMA (dense & factored)
+                g2s = torch._foreach_mul(g_clean, g_clean)
                 dense_vs: list[torch.Tensor] = []
                 dense_g2s: list[torch.Tensor] = []
+                dense_ok_f: list[torch.Tensor] = []
                 fact_vrs: list[torch.Tensor] = []
                 fact_vcs: list[torch.Tensor] = []
                 fact_grs: list[torch.Tensor] = []
                 fact_gcs: list[torch.Tensor] = []
-                for st, g2 in zip(sts, g2s, strict=True):
+                fact_ok_f: list[torch.Tensor] = []
+                for st, g2, ok_f in zip(sts, g2s, p_ok_f_list, strict=True):
                     if st["factored"]:
                         fact_vrs.append(st["v_row"])
                         fact_vcs.append(st["v_col"])
                         fact_grs.append(g2.mean(dim=-1))
                         fact_gcs.append(g2.mean(dim=-2))
+                        fact_ok_f.append(ok_f)
                     else:
                         dense_vs.append(st["exp_avg_sq"])
                         dense_g2s.append(g2)
+                        dense_ok_f.append(ok_f)
                 del g2s
                 if dense_vs:
-                    torch._foreach_lerp_(dense_vs, dense_g2s, 1.0 - b2)
+                    dv_cand = torch._foreach_lerp(dense_vs, dense_g2s, one_minus_b2)
+                    torch._foreach_lerp_(dense_vs, dv_cand, dense_ok_f)
+                    del dv_cand
                 if fact_vrs:
-                    torch._foreach_lerp_(fact_vrs, fact_grs, 1.0 - b2)
-                    torch._foreach_lerp_(fact_vcs, fact_gcs, 1.0 - b2)
+                    fvr_cand = torch._foreach_lerp(fact_vrs, fact_grs, one_minus_b2)
+                    fvc_cand = torch._foreach_lerp(fact_vcs, fact_gcs, one_minus_b2)
+                    torch._foreach_lerp_(fact_vrs, fvr_cand, fact_ok_f)
+                    torch._foreach_lerp_(fact_vcs, fvc_cand, fact_ok_f)
+                    del fvr_cand, fvc_cand
                 del dense_g2s, fact_grs, fact_gcs
 
-                wd_factor = (1.0 - lr * wd) if wd > 0.0 else 1.0
-                by_step: dict[
-                    int, tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]
-                ] = {}
-                dense_wd_ps: list[torch.Tensor] = []
-                for p, g, m, st in zip(c_ps, c_gs, ms, sts, strict=True):
-                    step_i = int(st["step"])
-                    bc1 = 1.0 - b1**step_i
-                    bc2 = 1.0 - b2**step_i
-                    pos = (m * g) > 0.0
-                    c_scale = (
-                        pos.sum()
-                        .to(dtype=torch.float32)
-                        .div_(float(max(pos.numel(), 1)))
-                        .clamp_min_(1e-3)
-                    )
+                # 6. Vectorized lr/wd schedule tensors (exact no-op when p_ok == False)
+                lrs_vec = self._cached_1d_vec(tuple(c_lrs), device=dev)
+                wds_vec = self._cached_1d_vec(tuple(c_wds), device=dev)
+                wd_factors_vec = 1.0 - p_ok_f_vec * (lrs_vec * wds_vec)
+                neg_lr_bc1_vec = p_ok_f_vec * (-lrs_vec / bc1_vec)
+                wd_factors_list = list(wd_factors_vec.unbind(0))
+                neg_lr_bc1_list = list(neg_lr_bc1_vec.unbind(0))
+
+                # 7. Dispatch fused Triton 2D factored kernel (CUDA) + batched _foreach updates
+                triton_idxs: list[int] = []
+                triton_vrs: list[torch.Tensor] = []
+                triton_vcs: list[torch.Tensor] = []
+                triton_bc2s: list[torch.Tensor] = []
+
+                rem_fact_idxs: list[int] = []
+                rem_fact_vrs: list[torch.Tensor] = []
+                rem_fact_vcs: list[torch.Tensor] = []
+                rem_fact_bc2s: list[torch.Tensor] = []
+
+                rem_dense_idxs: list[int] = []
+                rem_dense_vs: list[torch.Tensor] = []
+                rem_dense_bc2s: list[torch.Tensor] = []
+
+                for idx, (p, m, g_c, st, bc2_i) in enumerate(
+                    zip(c_ps, ms, g_clean, sts, bc2_list, strict=True)
+                ):
                     if st["factored"]:
-                        vr = st["v_row"]
-                        vc = st["v_col"]
-                        r_mean = vr.mean(dim=-1, keepdim=True).clamp_min(1e-12)
-                        vr_s = (vr / (r_mean * bc2)).sqrt()
-                        vc_s = vc.sqrt()
                         if (
                             _HAS_TRITON_OPT
                             and p.is_cuda
                             and p.ndim == 2
                             and p.is_contiguous()
                             and m.is_contiguous()
-                            and g.is_contiguous()
+                            and g_c.is_contiguous()
                         ):
-                            n_rows, n_cols = int(p.shape[0]), int(p.shape[1])
-                            n_total = n_rows * n_cols
-                            block = 1024
-                            grid = ((n_total + block - 1) // block,)
-                            _factored_cautious_update_2d_kernel[grid](
-                                p,
-                                m,
-                                g,
-                                vr_s.contiguous(),
-                                vc_s.contiguous(),
-                                c_scale,
-                                n_total,
-                                n_cols,
-                                wd_factor,
-                                -lr / bc1,
-                                eps,
-                                BLOCK=block,
-                                num_warps=4,
-                            )
-                            continue
-                        m_caut = torch.where(pos, m, 0.0)
-                        denom = (vr_s.unsqueeze(-1) * vc_s.unsqueeze(-2)).add_(eps).mul_(c_scale)
+                            triton_idxs.append(idx)
+                            triton_vrs.append(st["v_row"])
+                            triton_vcs.append(st["v_col"])
+                            triton_bc2s.append(bc2_i)
+                        else:
+                            rem_fact_idxs.append(idx)
+                            rem_fact_vrs.append(st["v_row"])
+                            rem_fact_vcs.append(st["v_col"])
+                            rem_fact_bc2s.append(bc2_i)
                     else:
-                        m_caut = torch.where(pos, m, 0.0)
-                        denom = (st["exp_avg_sq"] / bc2).sqrt().add_(eps).mul_(c_scale)
-                    if wd > 0.0:
-                        dense_wd_ps.append(p)
-                    bucket = by_step.setdefault(step_i, ([], [], []))
-                    bucket[0].append(p)
-                    bucket[1].append(m_caut)
-                    bucket[2].append(denom)
+                        rem_dense_idxs.append(idx)
+                        rem_dense_vs.append(st["exp_avg_sq"])
+                        rem_dense_bc2s.append(bc2_i)
 
-                if dense_wd_ps:
-                    torch._foreach_mul_(dense_wd_ps, wd_factor)
-                for step_i, (b_ps, b_nums, b_dens) in by_step.items():
-                    bc1 = 1.0 - b1**step_i
-                    torch._foreach_addcdiv_(b_ps, b_nums, b_dens, value=-lr / bc1)
-                del by_step
+                if triton_idxs:
+                    tr_r_means = [
+                        vr.mean(dim=-1, keepdim=True).clamp_min(1e-12) for vr in triton_vrs
+                    ]
+                    tr_r_denoms = torch._foreach_mul(tr_r_means, triton_bc2s)
+                    tr_vr_s = torch._foreach_sqrt(torch._foreach_div(triton_vrs, tr_r_denoms))
+                    tr_vc_s = torch._foreach_sqrt(triton_vcs)
+                    for idx, vr_s, vc_s in zip(triton_idxs, tr_vr_s, tr_vc_s, strict=True):
+                        p = c_ps[idx]
+                        m = ms[idx]
+                        g_c = g_clean[idx]
+                        n_rows, n_cols = int(p.shape[0]), int(p.shape[1])
+                        n_total = n_rows * n_cols
+                        block = 1024
+                        grid = ((n_total + block - 1) // block,)
+                        _factored_cautious_update_2d_kernel[grid](
+                            p,
+                            m,
+                            g_c,
+                            vr_s.contiguous(),
+                            vc_s.contiguous(),
+                            c_scales_vec[idx],
+                            wd_factors_vec[idx],
+                            neg_lr_bc1_vec[idx],
+                            n_total,
+                            n_cols,
+                            eps,
+                            BLOCK=block,
+                            num_warps=4,
+                        )
+
+                rem_ps: list[torch.Tensor] = []
+                rem_ms: list[torch.Tensor] = []
+                rem_pos_f: list[torch.Tensor] = []
+                rem_denoms: list[torch.Tensor] = []
+                rem_c_scales: list[torch.Tensor] = []
+                rem_wds: list[torch.Tensor] = []
+                rem_neg_lr_bc1s: list[torch.Tensor] = []
+
+                if rem_fact_idxs:
+                    rf_r_means = [
+                        vr.mean(dim=-1, keepdim=True).clamp_min(1e-12) for vr in rem_fact_vrs
+                    ]
+                    rf_r_denoms = torch._foreach_mul(rf_r_means, rem_fact_bc2s)
+                    rf_vr_s = torch._foreach_sqrt(torch._foreach_div(rem_fact_vrs, rf_r_denoms))
+                    rf_vc_s = torch._foreach_sqrt(rem_fact_vcs)
+                    for idx, vr_s, vc_s in zip(rem_fact_idxs, rf_vr_s, rf_vc_s, strict=True):
+                        rem_ps.append(c_ps[idx])
+                        rem_ms.append(ms[idx])
+                        rem_pos_f.append(pos_f[idx])
+                        rem_denoms.append(vr_s.unsqueeze(-1) * vc_s.unsqueeze(-2))
+                        rem_c_scales.append(c_scales_list[idx])
+                        rem_wds.append(wd_factors_list[idx])
+                        rem_neg_lr_bc1s.append(neg_lr_bc1_list[idx])
+
+                if rem_dense_idxs:
+                    rd_bases = torch._foreach_sqrt(torch._foreach_div(rem_dense_vs, rem_dense_bc2s))
+                    for idx, d_base in zip(rem_dense_idxs, rd_bases, strict=True):
+                        rem_ps.append(c_ps[idx])
+                        rem_ms.append(ms[idx])
+                        rem_pos_f.append(pos_f[idx])
+                        rem_denoms.append(d_base)
+                        rem_c_scales.append(c_scales_list[idx])
+                        rem_wds.append(wd_factors_list[idx])
+                        rem_neg_lr_bc1s.append(neg_lr_bc1_list[idx])
+
+                if rem_ps:
+                    torch._foreach_add_(rem_denoms, eps)
+                    torch._foreach_mul_(rem_denoms, rem_c_scales)
+                    rem_m_caut = torch._foreach_mul(rem_ms, rem_pos_f)
+                    torch._foreach_mul_(rem_m_caut, rem_neg_lr_bc1s)
+                    torch._foreach_mul_(rem_ps, rem_wds)
+                    torch._foreach_addcdiv_(rem_ps, rem_m_caut, rem_denoms, value=1.0)
+                    del rem_m_caut
+                del rem_denoms, pos_f, g_clean
 
         return loss

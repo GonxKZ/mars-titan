@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import threading
@@ -569,7 +570,45 @@ def setup_runtime(cfg: WorkerConfig) -> tuple[Any, Any, dict[str, Any]]:
 
 
 # Assets of the last modern session when the store manifest cannot be read.
-NOMINAL_ROWS: dict[str, int] = {"CN": 810, "US": 4158}
+NOMINAL_ROWS: dict[str, int] = {"CN": 810, "US": 4158, "CRYPTO": 431}
+
+
+def _block_feature_mask_widths(bdir: Path, bm: Mapping[str, Any]) -> tuple[int, int]:
+    """Read `(feat_width, mask_width)` for a V13/V14 feature block (CSR or dense)."""
+    lead = 2 if bm.get("per_asset") else 1
+    feat_shape = bm.get("feat_shape")
+    if isinstance(feat_shape, list | tuple) and feat_shape:
+        fw = int(math.prod(int(x) for x in feat_shape))
+    else:
+        shape = bm.get("shape")
+        if isinstance(shape, list | tuple) and len(shape) > lead:
+            fw = int(math.prod(int(x) for x in shape[lead:]))
+        else:
+            fw = int(
+                bm.get("feature_width") or bm.get("width") or len(bm.get("feature_names") or ())
+            )
+
+    mask_shape = bm.get("mask_shape")
+    if isinstance(mask_shape, list | tuple) and mask_shape:
+        mw = int(math.prod(int(x) for x in mask_shape))
+    elif bm.get("mask_width") is not None:
+        mw = int(bm["mask_width"])
+    else:
+        mask_file = bdir / "mask.npy"
+        mw = -1
+        if mask_file.is_file():
+            with contextlib.suppress(Exception):
+                import numpy as np
+
+                m_arr = np.load(mask_file, mmap_mode="r")
+                mw = (
+                    int(math.prod(int(x) for x in m_arr.shape[lead:]))
+                    if len(m_arr.shape) > lead
+                    else 1
+                )
+        if mw < 0:
+            mw = fw if bm.get("dtype_mask") else 0
+    return max(0, fw), max(0, mw)
 
 
 def market_shape_stats(
@@ -595,14 +634,24 @@ def market_shape_stats(
                 if kind == "modern":
                     n_last = kind_counts[-1]
             if base_phys_dim is None:
-                dims = raw.get("dims") or {}
+                dims = (
+                    raw.get("dims")
+                    or (raw.get("meta") or {}).get("splits_meta", {}).get("dims")
+                    or {}
+                )
                 if dims.get("physics_dim"):
                     base_phys_dim = int(dims["physics_dim"])
-    # Add verified feature-block physics widths if present under store/<market>/blocks/
+    # Add verified feature-block physics widths (V14 canonical `<root>/blocks/<market>/`
+    # with fallback to legacy `<root>/store/<market>/blocks/`).
     extra_phys = 0
-    blocks_dir = root / "store" / str(market) / "blocks"
+    primary_blocks_dir = root / "blocks" / str(market)
+    legacy_blocks_dir = root / "store" / str(market) / "blocks"
+    use_primary = primary_blocks_dir.is_dir()
+    blocks_dir = primary_blocks_dir if use_primary else legacy_blocks_dir
     if blocks_dir.is_dir():
         for bdir in sorted(blocks_dir.iterdir()):
+            if not bdir.is_dir():
+                continue
             bman = bdir / "manifest.json"
             if not bman.is_file():
                 continue
@@ -610,14 +659,17 @@ def market_shape_stats(
                 bm = json.loads(bman.read_text(encoding="utf-8"))
                 if bm.get("verified") is False:
                     continue
+                if use_primary and not (
+                    (bdir / "VERIFIED.json").is_file() or bm.get("verified") is True
+                ):
+                    continue
                 if bm.get("join_mode", "physics_concat") != "physics_concat":
                     continue
-                fw = int(bm.get("feature_width") or bm.get("width") or 0)
-                mw = int(bm.get("mask_width") or 0)
+                fw, mw = _block_feature_mask_widths(bdir, bm)
                 extra_phys += fw + mw
     physics_dim = (base_phys_dim + extra_phys) if base_phys_dim is not None else None
     if not counts:
-        nom = NOMINAL_ROWS.get(str(market), 810)
+        nom = NOMINAL_ROWS.get(str(market).upper(), 810)
         return dict(
             n_last=nom,
             n_median=nom,
@@ -639,6 +691,23 @@ def market_shape_stats(
         n_sessions=n_s,
         physics_dim=physics_dim,
     )
+
+
+def resolve_data_physics_signature(
+    data_root: str | Path,
+    markets: Sequence[str] = ("CN", "US", "CRYPTO"),
+) -> tuple[int | None, str | None]:
+    """Return `(max_physics_dim, per_market_signature)` across available store markets."""
+    dims: dict[str, int] = {}
+    for mkt in markets:
+        stats = market_shape_stats(data_root, str(mkt))
+        pdim = stats.get("physics_dim")
+        if pdim is not None and int(pdim) > 0:
+            dims[str(mkt).upper()] = int(pdim)
+    if not dims:
+        return None, None
+    sig = ",".join(f"{m}:{dims[m]}" for m in sorted(dims))
+    return max(dims.values()), sig
 
 
 def market_rows(
@@ -666,6 +735,8 @@ def ensure_kernel_decision(
     on_gpu: bool | None = None,
     contention: Callable[..., dict[str, Any]] | None = None,
     min_repeat_ms: float = BENCH_MIN_REPEAT_MS,
+    physics_dim: int | None = None,
+    shape_signature: str | None = None,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any] | None:
     """Measure the custom kernels once for this campaign and GPU, or reuse the stored table.
@@ -683,7 +754,16 @@ def ensure_kernel_decision(
     path = paths.kernels_dir / "decision.json"
     arch_tag = arch_tag_for_device(cfg.hardware, device)
     arch_path = paths.kernels_dir / f"decision_{arch_tag}.json"
-    key = decision_key(cfg.hardware, device)
+    eff_phys_dim = physics_dim
+    eff_shape_sig = shape_signature
+    if eff_phys_dim is None and eff_shape_sig is None:
+        eff_phys_dim, eff_shape_sig = resolve_data_physics_signature(cfg.data_root)
+    key = decision_key(
+        cfg.hardware,
+        device,
+        physics_dim=eff_phys_dim,
+        shape_signature=eff_shape_sig,
+    )
     policy = str(cfg.knob("kernel_policy"))
     wanted: list[tuple[int, int]] = []
     for n, d in shapes:
@@ -836,13 +916,30 @@ def ensure_kernel_decision(
     return decision
 
 
-def load_kernel_decision(cfg: WorkerConfig, device: Any) -> dict[str, Any] | None:
+def load_kernel_decision(
+    cfg: WorkerConfig,
+    device: Any,
+    *,
+    physics_dim: int | None = None,
+    shape_signature: str | None = None,
+) -> dict[str, Any] | None:
     """The kernel table of the campaign for this worker (None when the launcher made none)."""
     if not cfg.kernel_decision:
         return None
     decision = read_json(Path(cfg.kernel_decision), default=None)
+    eff_phys_dim = physics_dim
+    eff_shape_sig = shape_signature
+    if eff_phys_dim is None and eff_shape_sig is None:
+        eff_phys_dim, eff_shape_sig = resolve_data_physics_signature(cfg.data_root)
     problem = decision_mismatch(
-        decision, campaign_id=cfg.campaign_id, key=decision_key(cfg.hardware, device)
+        decision,
+        campaign_id=cfg.campaign_id,
+        key=decision_key(
+            cfg.hardware,
+            device,
+            physics_dim=eff_phys_dim,
+            shape_signature=eff_shape_sig,
+        ),
     )
     if problem is not None:
         raise RuntimeError(

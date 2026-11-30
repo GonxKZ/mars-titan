@@ -207,9 +207,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
         if sinkhorn_iters < 1:
             raise ValueError(f"sinkhorn_iters must be >= 1; got {sinkhorn_iters}")
         if sinkhorn_logit_cap is not None and sinkhorn_logit_cap <= 0.0:
-            raise ValueError(
-                f"sinkhorn_logit_cap must be > 0 or None; got {sinkhorn_logit_cap}"
-            )
+            raise ValueError(f"sinkhorn_logit_cap must be > 0 or None; got {sinkhorn_logit_cap}")
         if not (0.0 < alpha_post <= 0.90):
             raise ValueError(
                 f"alpha_post must be in (0.0, 0.90] for contractive injection; got {alpha_post}"
@@ -267,9 +265,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
             self.router_proj: nn.Linear | None = nn.Linear(
                 self.hidden_dim, self.n_streams + 2, bias=False
             )
-            nn.init.normal_(
-                self.router_proj.weight, std=0.02 / math.sqrt(float(self.hidden_dim))
-            )
+            nn.init.normal_(self.router_proj.weight, std=0.02 / math.sqrt(float(self.hidden_dim)))
             self.router_dyn_scale: nn.Parameter | None = nn.Parameter(
                 torch.full((3,), float(dynamic_scale_init), dtype=torch.float32)
             )
@@ -330,8 +326,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
         """Collapse `[..., S, D]` back to `[..., D]` via learned convex softmax readout."""
         if x.ndim < 2 or x.shape[-2] != self.n_streams or x.shape[-1] != self.hidden_dim:
             raise ValueError(
-                f"Expected x shape [..., {self.n_streams}, {self.hidden_dim}]; "
-                f"got {tuple(x.shape)}"
+                f"Expected x shape [..., {self.n_streams}, {self.hidden_dim}]; got {tuple(x.shape)}"
             )
         orig_dtype = x.dtype
         device = x.device
@@ -387,9 +382,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
                     logits_for_sk = cap * torch.tanh(logits_res / cap)
                 else:
                     logits_for_sk = logits_res
-                h_res = log_sinkhorn_doubly_stochastic(
-                    logits_for_sk, iters=self.sinkhorn_iters
-                )
+                h_res = log_sinkhorn_doubly_stochastic(logits_for_sk, iters=self.sinkhorn_iters)
 
             h_pre = torch.softmax(logits_pre, dim=-1)
             h_post = self.alpha_post * torch.sigmoid(logits_post)
@@ -423,9 +416,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
 
         with _autocast_disabled(device):
             delta_raw = delta.to(device=device, dtype=calc_dt)
-            delta_c = torch.where(
-                torch.isfinite(delta_raw), delta_raw, torch.zeros_like(delta_raw)
-            )
+            delta_c = torch.where(torch.isfinite(delta_raw), delta_raw, torch.zeros_like(delta_raw))
             if h_res.ndim == 2:
                 x_res = torch.einsum("ij,...jd->...id", h_res, x_c)
             else:
@@ -1287,7 +1278,13 @@ class PeriodicASAMController:
     ) -> torch.Tensor:
         if not grads:
             return torch.ones((), device=device, dtype=torch.bool)
-        flags = [torch.isfinite(g).all().to(device=device) for g in grads]
+        by_dev: dict[torch.device, list[torch.Tensor]] = {}
+        for g in grads:
+            by_dev.setdefault(g.device, []).append(g)
+        flags = [
+            torch.isfinite(torch.stack(torch._foreach_norm(g_list))).all().to(device=device)
+            for g_list in by_dev.values()
+        ]
         return torch.stack(flags).all()
 
     @staticmethod
@@ -1356,10 +1353,8 @@ class PeriodicASAMController:
                 sq_parts: list[torch.Tensor] = []
                 for (dev, calc_dt), (ps_b, ws_b, gs_b) in buckets.items():
                     with _autocast_disabled(dev):
-                        g_safe = [
-                            torch.where(torch.isfinite(g_c), g_c, torch.zeros_like(g_c))
-                            for g_c in gs_b
-                        ]
+                        zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                        g_safe = [torch.where(torch.isfinite(g_c), g_c, zero_s) for g_c in gs_b]
                         t_w = list(torch._foreach_abs(ws_b))
                         if self.eta > 0.0:
                             torch._foreach_add_(t_w, self.eta)
@@ -1436,14 +1431,21 @@ class PeriodicASAMController:
             all_finite = is_finite_1.to(device=primary_dev) & is_finite_2
             found_inf = ~all_finite
 
-        # Fast-path 1: native 0-sync, 0-clone `found_inf` optimizer (e.g. ScheduleFreeMuonOptimizer)
+        # Fast-path 1: native 0-sync, 0-clone `found_inf` optimizer (e.g. ScheduleFreeMuonOptimizer
+        # and CautiousOrthoGradOptimizerWrapper).
         if self._supports_native_found_inf:
             with _autocast_disabled(primary_dev):
+                zero_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
                 for p in all_ps:
                     if p.grad is not None:
                         af_dev = all_finite.to(device=p.device)
                         g = p.grad
-                        g.copy_(torch.where(af_dev & torch.isfinite(g), g, torch.zeros_like(g)))
+                        zkey = (g.device, g.dtype)
+                        zero_s = zero_cache.get(zkey)
+                        if zero_s is None:
+                            zero_s = torch.zeros((), device=g.device, dtype=g.dtype)
+                            zero_cache[zkey] = zero_s
+                        g.copy_(torch.where(af_dev & torch.isfinite(g), g, zero_s))
             try:
                 self.optimizer.step(found_inf=found_inf)  # type: ignore[call-arg]
             except Exception:
@@ -1463,9 +1465,7 @@ class PeriodicASAMController:
                         if p.grad is not None:
                             af_dev = all_finite.to(device=p.device)
                             g = p.grad
-                            g.copy_(
-                                torch.where(af_dev & torch.isfinite(g), g, torch.zeros_like(g))
-                            )
+                            g.copy_(torch.where(af_dev & torch.isfinite(g), g, torch.zeros_like(g)))
 
                 saved_state_tensors: list[tuple[torch.Tensor, torch.Tensor]] = []
                 pre_state_keys: dict[int, set[str]] = {}

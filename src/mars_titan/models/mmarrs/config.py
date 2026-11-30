@@ -23,7 +23,7 @@ MMARRS_FAMILIES: tuple[str, ...] = (
     "titans_cognitive_core",
 )
 
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 
 MMARRS_VARIATIONS: tuple[str, ...] = (
     "v00_dense_baseline",
@@ -718,7 +718,7 @@ class MMARRSConfig:
     family: Literal[
         "titans_original", "holographic_brain", "mmarrs_titan", "titans_cognitive_core"
     ] = "mmarrs_titan"
-    market: Literal["US", "CN"] = "US"
+    market: Literal["US", "CN", "CRYPTO"] = "US"
     matched_control: str | None = None
     # Dimensiones de todas las modalidades de entrada + física v4 + contexto alto SNR
     prices_dim: int = 46
