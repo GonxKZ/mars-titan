@@ -44,6 +44,8 @@ __all__ = [
     "finalize_csr_feature_block",
     "pack_mask_bits",
     "unpack_mask_bits",
+    "unpack_mask_bits_f32",
+    "unpack_mask_bits_view",
     "write_csr_feature_block",
 ]
 
@@ -60,8 +62,8 @@ def pack_mask_bits(mask: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.packbits(arr, axis=1, bitorder="little"))
 
 
-def unpack_mask_bits(packed: np.ndarray, mask_width: int) -> np.ndarray:
-    """Unpack little-endian ``uint8 [NNZ, ceil(M/8)]`` back to ``uint8 [NNZ, M]`` (0/1)."""
+def unpack_mask_bits_view(packed: np.ndarray, mask_width: int) -> np.ndarray:
+    """SIMD-unpack little-endian ``uint8 [NNZ, ceil(M/8)]`` to ``uint8 [NNZ, M]`` view."""
     w = int(mask_width)
     arr = np.asarray(packed, dtype=np.uint8)
     if arr.ndim != 2:
@@ -71,7 +73,24 @@ def unpack_mask_bits(packed: np.ndarray, mask_width: int) -> np.ndarray:
     unpacked = np.unpackbits(arr, axis=1, bitorder="little")
     if unpacked.shape[1] < w:
         raise ValueError(f"packed mask has {unpacked.shape[1]} bits < expected {w}")
-    return np.ascontiguousarray(unpacked[:, :w])
+    return unpacked if unpacked.shape[1] == w else unpacked[:, :w]
+
+
+def unpack_mask_bits(packed: np.ndarray, mask_width: int) -> np.ndarray:
+    """Unpack little-endian ``uint8 [NNZ, ceil(M/8)]`` back to contiguous ``uint8 [NNZ, M]``."""
+    view = unpack_mask_bits_view(packed, mask_width)
+    return view if view.flags.c_contiguous else np.ascontiguousarray(view)
+
+
+def unpack_mask_bits_f32(
+    packed: np.ndarray, mask_width: int, *, out: np.ndarray | None = None
+) -> np.ndarray:
+    """SIMD-unpack little-endian packed bits straight into float32 ``[NNZ, M]`` (0.0/1.0)."""
+    view = unpack_mask_bits_view(packed, mask_width)
+    if out is not None:
+        np.copyto(out, view, casting="unsafe")
+        return out
+    return view.astype(np.float32)
 
 
 def expand_mask_flat(
@@ -194,7 +213,7 @@ def finalize_csr_feature_block(
             raise ValueError(f"non-finite values in CSR features rows [{lo}:{hi})")
         mc_raw = np.asarray(mask[lo:hi], dtype=np.uint8)
         if bitpack_mask:
-            mc_2d = unpack_mask_bits(mc_raw, m_width)
+            mc_2d = unpack_mask_bits_view(mc_raw, m_width)
         else:
             mc_2d = mc_raw.reshape(hi - lo, m_width)
             if mc_2d.size and int(mc_2d.max()) > 1:
@@ -203,16 +222,10 @@ def finalize_csr_feature_block(
         if bool(np.any(fc[~obs] != 0.0)):
             raise ValueError(f"non-zero feature where mask==0 in rows [{lo}:{hi})")
         obs_per_feat += obs.sum(axis=0, dtype=np.int64)
-        for j in range(f_width):
-            col_obs = obs[:, j]
-            if bool(col_obs.any()):
-                vals = fc[col_obs, j]
-                vmin = float(vals.min())
-                vmax = float(vals.max())
-                if vmin < min_per_feat[j]:
-                    min_per_feat[j] = vmin
-                if vmax > max_per_feat[j]:
-                    max_per_feat[j] = vmax
+        c_min = np.where(obs, fc, np.float32(np.inf)).min(axis=0).astype(np.float64)
+        c_max = np.where(obs, fc, np.float32(-np.inf)).max(axis=0).astype(np.float64)
+        np.minimum(min_per_feat, c_min, out=min_per_feat)
+        np.maximum(max_per_feat, c_max, out=max_per_feat)
 
     dead_cols: list[str] = []
     const_cols: list[str] = []

@@ -25,12 +25,14 @@ import torch
 
 from mars_titan.data.csr_block_v14 import (
     CSR_BLOCK_SCHEMA_VERSION,
-    unpack_mask_bits,
+    unpack_mask_bits_f32,
+    unpack_mask_bits_view,
 )
 from mars_titan.data.session_store_v13 import (
     SessionSequence,
     SessionStore,
     SessionTransform,
+    _SlabPool,
 )
 
 PRE_2024_EPOCH_DAY = 19723
@@ -314,6 +316,7 @@ BLOCK_ORDER: tuple[str, ...] = (
     "century_regime_v2",
     "ta_stat_factor_v14",
     "macro_global_v14",
+    "crypto_asset_derivs_v14",
 )
 BLOCK_ADAPTER_KEYS: dict[str, tuple[str, str]] = {
     "quant40": ("obsessive_quant_features", "obsessive_quant_mask"),
@@ -394,6 +397,7 @@ class FeatureBlock:
         if blk_epochs.size and int(blk_epochs[-1]) >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation in block {self.name}")
         self.on_panel_grid = bool(np.array_equal(blk_epochs, np.asarray(grid_epochs)))
+        self._epochs = blk_epochs
         self._day_to_row = {int(d): i for i, d in enumerate(blk_epochs.tolist())}
         self.is_csr = (
             str(self.manifest.get("storage_format", "")).lower() == "csr"
@@ -405,6 +409,8 @@ class FeatureBlock:
         self._indptr: np.ndarray | None = None
         self._csr_aids: np.ndarray | None = None
         self._panel_to_block_id: np.ndarray | None = None
+        self._overlays: list[FeatureBlock] = []
+        self._overlay_manifest_sha: dict[str, str] = {}
         t_len = int(blk_epochs.size)
         self.n_assets = int(n_assets)
 
@@ -460,6 +466,15 @@ class FeatureBlock:
             self.mask_width = int(np.prod(self.mask_shape)) if self.mask_shape else 1
             self.block_n_assets = int(n_assets)
 
+        if self.mask_width == self.feat_width:
+            self._mask_rep = 0
+        elif self.mask_width == 1:
+            self._mask_rep = -1
+        elif self.feat_shape[:-1] == self.mask_shape and len(self.feat_shape) >= 2:
+            self._mask_rep = int(self.feat_shape[-1])
+        else:
+            self._mask_rep = -2
+
         if self.per_asset:
             sub_fname = self.manifest.get("tickers_subset_file")
             if sub_fname:
@@ -496,6 +511,95 @@ class FeatureBlock:
                     raise ValueError(
                         f"block {self.name}: per-asset block with unverifiable asset order"
                     )
+
+            # Option-1 CSR overlay sub-blocks (e.g. `overlay_dir: "crypto_overlay"`):
+            # zero-spike disjoint asset overlays merged into `rows()` & `raw_session_rows()`.
+            ov_names: list[str] = []
+            ov_single = self.manifest.get("overlay_dir")
+            if isinstance(ov_single, str) and ov_single:
+                ov_names.append(ov_single)
+            ov_list = self.manifest.get("overlay_dirs")
+            if isinstance(ov_list, list):
+                for item in ov_list:
+                    s_item = str(item)
+                    if s_item and s_item not in ov_names:
+                        ov_names.append(s_item)
+            if ov_names:
+                if not self.is_csr:
+                    raise ValueError(f"block {self.name}: CSR overlays require a CSR parent block")
+                root_resolved = self.root.resolve()
+                seen_ov_roots: set[Path] = set()
+                covered = (
+                    (self._panel_to_block_id >= 0).copy()
+                    if self._panel_to_block_id is not None
+                    else (np.arange(self.n_assets) < self.block_n_assets)
+                )
+                for ov_rel in ov_names:
+                    rel_p = Path(ov_rel)
+                    if rel_p.is_absolute() or ".." in rel_p.parts:
+                        raise ValueError(f"block {self.name}: unsafe overlay path {ov_rel!r}")
+                    ov_root = (self.root / rel_p).resolve()
+                    if ov_root == root_resolved or not ov_root.is_relative_to(root_resolved):
+                        raise ValueError(
+                            f"block {self.name}: overlay must be a strict subdirectory: {ov_rel!r}"
+                        )
+                    if ov_root in seen_ov_roots:
+                        raise ValueError(
+                            f"block {self.name}: duplicate overlay directory {ov_rel!r}"
+                        )
+                    seen_ov_roots.add(ov_root)
+                    ov_man_p = ov_root / "manifest.json"
+                    if not ov_man_p.is_file():
+                        raise FileNotFoundError(
+                            f"block {self.name}: missing overlay manifest {ov_man_p}"
+                        )
+                    ov_man_sha = hashlib.sha256(ov_man_p.read_bytes()).hexdigest()
+                    if (
+                        ov_rel == ov_single
+                        and self.manifest.get("overlay_manifest_sha256") is not None
+                        and ov_man_sha != str(self.manifest["overlay_manifest_sha256"])
+                    ):
+                        raise ValueError(
+                            f"block {self.name}: overlay {ov_rel!r} manifest sha256 mismatch"
+                        )
+                    ov_blk = FeatureBlock(
+                        ov_root,
+                        grid_epochs=grid_epochs,
+                        n_assets=self.n_assets,
+                        grid_tickers_sha=grid_tickers_sha,
+                        grid_tickers=grid_tickers,
+                    )
+                    if not ov_blk.is_csr:
+                        raise ValueError(
+                            f"block {self.name}: overlay {ov_rel!r} must be a CSR block"
+                        )
+                    if ov_blk._overlays:
+                        raise ValueError(
+                            f"block {self.name}: nested overlays are not supported in {ov_rel!r}"
+                        )
+                    if not ov_blk.per_asset:
+                        raise ValueError(
+                            f"block {self.name}: overlay {ov_rel!r} must be a per-asset block"
+                        )
+                    if ov_blk.feat_shape != self.feat_shape or ov_blk.mask_shape != self.mask_shape:
+                        raise ValueError(
+                            f"block {self.name}: overlay {ov_rel!r} shape mismatch "
+                            f"{ov_blk.feat_shape}/{ov_blk.mask_shape} != "
+                            f"{self.feat_shape}/{self.mask_shape}"
+                        )
+                    ov_cov = (
+                        ov_blk._panel_to_block_id >= 0
+                        if ov_blk._panel_to_block_id is not None
+                        else (np.arange(self.n_assets) < ov_blk.block_n_assets)
+                    )
+                    if bool((covered & ov_cov).any()):
+                        raise ValueError(
+                            f"block {self.name}: overlay {ov_rel!r} overlaps existing assets"
+                        )
+                    covered |= ov_cov
+                    self._overlays.append(ov_blk)
+                    self._overlay_manifest_sha[ov_rel] = ov_man_sha
+
         files = self.manifest.get("files") or {}
         self.sha256 = {k: str(v.get("sha256", "")) for k, v in files.items()}
         self.feature_names = [str(n) for n in self.manifest.get("feature_names") or []]
@@ -524,13 +628,12 @@ class FeatureBlock:
     def expand_mask(self, m_out: np.ndarray) -> np.ndarray:
         """Per-feature observed mask [n, feat_width] from the stored mask layout."""
         n = int(m_out.shape[0])
-        if self.mask_width == self.feat_width:
+        if self._mask_rep == 0:
             return m_out
-        if self.mask_width == 1:
+        if self._mask_rep == -1:
             return np.broadcast_to(m_out, (n, self.feat_width))
-        if self.feat_shape[:-1] == self.mask_shape and len(self.feat_shape) >= 2:
-            rep = int(self.feat_shape[-1])
-            return np.repeat(m_out.reshape((n, *self.mask_shape)), rep, axis=-1).reshape(
+        if self._mask_rep > 0:
+            return np.repeat(m_out.reshape((n, *self.mask_shape)), self._mask_rep, axis=-1).reshape(
                 n, self.feat_width
             )
         raise ValueError(f"block {self.name}: cannot align mask {self.mask_shape} to features")
@@ -556,29 +659,344 @@ class FeatureBlock:
         state["_csr_aids"] = None
         return state
 
+    def _scale_hit_inplace(
+        self,
+        f_buf: np.ndarray,
+        m_u8: np.ndarray,
+        center: np.ndarray | None,
+        scale: np.ndarray | None,
+    ) -> None:
+        """In-place bit-exact IEEE FP32 robust scaling on `M <= N` hit rows (zero `np.repeat`)."""
+        if center is None or scale is None or f_buf.shape[0] == 0:
+            return
+        np.subtract(f_buf, center, out=f_buf)
+        np.divide(f_buf, scale, out=f_buf)
+        z0 = np.float32(0.0)
+        if self._mask_rep == 0:
+            np.copyto(f_buf, z0, where=(m_u8 == 0))
+        elif self._mask_rep == -1:
+            z_rows = m_u8[:, 0] == 0
+            if bool(z_rows.any()):
+                f_buf[z_rows] = z0
+        elif self._mask_rep > 0:
+            m_hits = int(f_buf.shape[0])
+            np.copyto(
+                f_buf.reshape((m_hits, *self.mask_shape, self._mask_rep)),
+                z0,
+                where=(m_u8.reshape((m_hits, *self.mask_shape, 1)) == 0),
+            )
+        else:
+            obs = self.expand_mask(m_u8) > 0
+            np.copyto(f_buf, z0, where=~obs)
+
+    def _scaled_session_row_1d(
+        self,
+        day: int,
+        *,
+        center: np.ndarray | None,
+        scale: np.ndarray | None,
+    ) -> np.ndarray | None:
+        """Return contiguous `[feat_width + mask_width]` float32 1-D row for session blocks."""
+        row = self._day_to_row.get(int(day), -1)
+        if row < 0:
+            return None
+        feat, mask = self._open()
+        fw, mw = self.feat_width, self.mask_width
+        buf = np.empty(fw + mw, dtype=np.float32)
+        f1 = buf[:fw]
+        m1 = buf[fw:]
+        np.copyto(f1, np.asarray(feat[row], dtype=np.float32).reshape(fw))
+        m_u8 = np.asarray(mask[row], dtype=np.uint8).reshape(mw)
+        np.copyto(m1, m_u8, casting="unsafe")
+        if center is not None and scale is not None:
+            self._scale_hit_inplace(f1.reshape(1, fw), m_u8.reshape(1, mw), center, scale)
+        return buf
+
+    def _fill_csr_layer_into(
+        self,
+        day: int,
+        aids_i64: np.ndarray,
+        aids_i32: np.ndarray | None,
+        in_panel: np.ndarray,
+        all_in_panel: bool,
+        out_f: np.ndarray,
+        out_m: np.ndarray,
+        *,
+        center: np.ndarray | None,
+        scale: np.ndarray | None,
+        zero_first: bool,
+        out_np_slice: np.ndarray | None = None,
+    ) -> bool:
+        """Zero-copy CSR scatter + in-place hit-only scaling into `(out_f, out_m)`."""
+        n = int(aids_i64.shape[0])
+        row = self._day_to_row.get(int(day), -1)
+        if row < 0 or n == 0:
+            if zero_first:
+                if out_np_slice is not None:
+                    out_np_slice.fill(0.0)
+                else:
+                    out_f.fill(0.0)
+                    out_m.fill(0.0)
+            return False
+        feat, mask, indptr, csr_aids = self._open_csr()
+        lo, hi = int(indptr[row]), int(indptr[row + 1])
+        m_len = hi - lo
+        if m_len <= 0:
+            if zero_first:
+                if out_np_slice is not None:
+                    out_np_slice.fill(0.0)
+                else:
+                    out_f.fill(0.0)
+                    out_m.fill(0.0)
+            return False
+
+        # Fast path #1: exact 1:1 session asset alignment (skips zero(), searchsorted & scatter!)
+        if (
+            zero_first
+            and all_in_panel
+            and self._panel_to_block_id is None
+            and self.block_n_assets == self.n_assets
+            and m_len == n
+            and aids_i32 is not None
+            and csr_aids.dtype == np.int32
+            and bool(np.array_equal(csr_aids[lo:hi], aids_i32))
+        ):
+            if self.bitpack_mask:
+                m_u8 = unpack_mask_bits_view(mask[lo:hi], self.mask_width)
+            else:
+                m_u8 = np.asarray(mask[lo:hi], dtype=np.uint8).reshape(n, self.mask_width)
+            if center is not None and scale is not None:
+                # Scale contiguously in L2 cache (1 DRAM write to strided `out_f` instead of 3!)
+                f_hit = np.array(feat[lo:hi], dtype=np.float32, copy=True).reshape(
+                    n, self.feat_width
+                )
+                self._scale_hit_inplace(f_hit, m_u8, center, scale)
+                np.copyto(out_f, f_hit)
+            else:
+                np.copyto(
+                    out_f, np.asarray(feat[lo:hi], dtype=np.float32).reshape(n, self.feat_width)
+                )
+            np.copyto(out_m, m_u8, casting="unsafe")
+            return True
+
+        # General sparse/subset CSR path
+        if zero_first:
+            if out_np_slice is not None:
+                out_np_slice.fill(0.0)
+            else:
+                out_f.fill(0.0)
+                out_m.fill(0.0)
+        if not all_in_panel and not bool(in_panel.any()):
+            return False
+
+        row_aids = csr_aids[lo:hi]
+        aid_dtype = row_aids.dtype
+        ok: np.ndarray | None
+        if self._panel_to_block_id is not None:
+            if all_in_panel:
+                mapped = self._panel_to_block_id[aids_i64]
+            else:
+                mapped = np.full(n, -1, dtype=np.int32)
+                mapped[in_panel] = self._panel_to_block_id[aids_i64[in_panel]]
+            ok = mapped >= 0
+            q_aids = mapped[ok]
+        elif all_in_panel and self.block_n_assets >= self.n_assets:
+            ok = None
+            q_aids = aids_i32 if (aids_i32 is not None and aid_dtype == np.int32) else aids_i64
+        else:
+            ok = in_panel & (aids_i64 < self.block_n_assets)
+            q_aids = aids_i64[ok]
+        if q_aids.size == 0:
+            return False
+        if q_aids.dtype != aid_dtype:
+            q_aids = q_aids.astype(aid_dtype, copy=False)
+
+        pos = np.searchsorted(row_aids, q_aids)
+        in_b = pos < m_len
+        if bool(in_b.all()):
+            hit = row_aids[pos] == q_aids
+        else:
+            hit = np.zeros(q_aids.size, dtype=bool)
+            hit[in_b] = row_aids[pos[in_b]] == q_aids[in_b]
+        n_hit = int(np.count_nonzero(hit))
+        if n_hit == 0:
+            return False
+
+        local_pos = pos[hit]
+        dst_idx: np.ndarray | None
+        if ok is None:
+            dst_idx = None if n_hit == n else np.flatnonzero(hit)
+        else:
+            dst_idx = np.flatnonzero(ok)[hit]
+
+        # Contiguous sequential slice from mmap when dense (>=50% of session CSR rows hit)
+        if (
+            n_hit == m_len
+            and int(local_pos[0]) == 0
+            and int(local_pos[-1]) == m_len - 1
+            and (m_len <= 1 or bool(np.all(np.diff(local_pos) == 1)))
+        ):
+            f_hit = np.array(feat[lo:hi], dtype=np.float32, copy=True).reshape(
+                n_hit, self.feat_width
+            )
+            m_raw = np.asarray(mask[lo:hi], dtype=np.uint8)
+        elif n_hit * 2 >= m_len:
+            f_chunk = np.asarray(feat[lo:hi], dtype=np.float32).reshape(m_len, self.feat_width)
+            f_hit = f_chunk[local_pos]
+            m_chunk = np.asarray(mask[lo:hi], dtype=np.uint8)
+            m_raw = m_chunk[local_pos]
+        else:
+            csr_idx = lo + local_pos
+            f_hit = feat[csr_idx].reshape(n_hit, self.feat_width)
+            if f_hit.dtype != np.float32:
+                f_hit = f_hit.astype(np.float32)
+            m_raw = np.asarray(mask[csr_idx], dtype=np.uint8)
+
+        m_u8 = (
+            unpack_mask_bits_view(m_raw, self.mask_width)
+            if self.bitpack_mask
+            else m_raw.reshape(n_hit, self.mask_width)
+        )
+        self._scale_hit_inplace(f_hit, m_u8, center, scale)
+        if dst_idx is None:
+            np.copyto(out_f, f_hit)
+            np.copyto(out_m, m_u8, casting="unsafe")
+        else:
+            out_f[dst_idx] = f_hit
+            out_m[dst_idx] = m_u8
+        return True
+
+    def _fill_into(
+        self,
+        day: int,
+        aids_i64: np.ndarray,
+        aids_i32: np.ndarray | None,
+        in_panel: np.ndarray,
+        all_in_panel: bool,
+        out_f: np.ndarray,
+        out_m: np.ndarray,
+        *,
+        scaled: bool,
+        out_np_slice: np.ndarray | None = None,
+    ) -> None:
+        """Write this block (plus any Option-1 CSR overlays) directly into `(out_f, out_m)`."""
+        center = self._center if scaled else None
+        scale = self._scale if scaled else None
+        n = int(aids_i64.shape[0])
+        if not self.per_asset:
+            row_1d = self._scaled_session_row_1d(day, center=center, scale=scale)
+            if row_1d is None or n == 0:
+                if out_np_slice is not None:
+                    out_np_slice.fill(0.0)
+                else:
+                    out_f.fill(0.0)
+                    out_m.fill(0.0)
+                return
+            if out_np_slice is not None:
+                out_np_slice[:] = row_1d
+            else:
+                out_f[:] = row_1d[: self.feat_width]
+                out_m[:] = row_1d[self.feat_width :]
+            return
+
+        if self.is_csr:
+            self._fill_csr_layer_into(
+                day,
+                aids_i64,
+                aids_i32,
+                in_panel,
+                all_in_panel,
+                out_f,
+                out_m,
+                center=center,
+                scale=scale,
+                zero_first=True,
+                out_np_slice=out_np_slice,
+            )
+            for ov in self._overlays:
+                ov._fill_csr_layer_into(
+                    day,
+                    aids_i64,
+                    aids_i32,
+                    in_panel,
+                    all_in_panel,
+                    out_f,
+                    out_m,
+                    center=center,
+                    scale=scale,
+                    zero_first=False,
+                    out_np_slice=None,
+                )
+            return
+
+        # Dense per-asset v13 block
+        if out_np_slice is not None:
+            out_np_slice.fill(0.0)
+        else:
+            out_f.fill(0.0)
+            out_m.fill(0.0)
+        row = self._day_to_row.get(int(day), -1)
+        if row < 0 or n == 0:
+            return
+        if all_in_panel or bool(in_panel.any()):
+            feat, mask = self._open()
+            cols = aids_i64 if all_in_panel else aids_i64[in_panel]
+            f_row = np.asarray(feat[row]).reshape(self.n_assets, self.feat_width)
+            m_row = np.asarray(mask[row]).reshape(self.n_assets, self.mask_width)
+            f_hit = np.array(f_row[cols], dtype=np.float32, copy=True)
+            m_u8 = np.asarray(m_row[cols], dtype=np.uint8)
+            self._scale_hit_inplace(f_hit, m_u8, center, scale)
+            if all_in_panel:
+                np.copyto(out_f, f_hit)
+                np.copyto(out_m, m_u8, casting="unsafe")
+            else:
+                out_f[in_panel] = f_hit
+                out_m[in_panel] = m_u8
+
     def raw_session_rows(self, row: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return stored `(features [M, F], mask [M, K])` (float32) for session row `row`."""
+        """Return stored `(features [M, F], mask [M, K])` (float32) for session row `row`.
+
+        Includes rows from any registered Option-1 CSR overlays for the matching epoch day.
+        """
         r = int(row)
         if self.is_csr:
             feat, mask, indptr, _aids = self._open_csr()
             lo, hi = int(indptr[r]), int(indptr[r + 1])
             if hi <= lo:
-                return (
-                    np.zeros((0, self.feat_width), dtype=np.float32),
-                    np.zeros((0, self.mask_width), dtype=np.float32),
+                f_row = np.zeros((0, self.feat_width), dtype=np.float32)
+                m_row = np.zeros((0, self.mask_width), dtype=np.float32)
+            else:
+                f_row = np.asarray(feat[lo:hi], dtype=np.float32).reshape(hi - lo, self.feat_width)
+                m_raw = np.asarray(mask[lo:hi], dtype=np.uint8)
+                m_row = (
+                    unpack_mask_bits_f32(m_raw, self.mask_width)
+                    if self.bitpack_mask
+                    else m_raw.reshape(hi - lo, self.mask_width).astype(np.float32)
                 )
-            f_row = np.asarray(feat[lo:hi], dtype=np.float32).reshape(hi - lo, self.feat_width)
-            m_raw = np.asarray(mask[lo:hi], dtype=np.uint8)
-            m_unp = (
-                unpack_mask_bits(m_raw, self.mask_width)
-                if self.bitpack_mask
-                else m_raw.reshape(hi - lo, self.mask_width)
+        else:
+            feat, mask = self._open()
+            f_row = np.asarray(feat[r], dtype=np.float32).reshape(-1, self.feat_width)
+            m_row = np.asarray(mask[r], dtype=np.float32).reshape(f_row.shape[0], self.mask_width)
+        if not self._overlays:
+            return f_row, m_row
+        day = int(self._epochs[r])
+        f_parts = [f_row] if f_row.shape[0] > 0 else []
+        m_parts = [m_row] if m_row.shape[0] > 0 else []
+        for ov in self._overlays:
+            ov_r = ov._day_to_row.get(day, -1)
+            if ov_r >= 0:
+                of, om = ov.raw_session_rows(ov_r)
+                if of.shape[0] > 0:
+                    f_parts.append(of)
+                    m_parts.append(om)
+        if not f_parts:
+            return (
+                np.zeros((0, self.feat_width), dtype=np.float32),
+                np.zeros((0, self.mask_width), dtype=np.float32),
             )
-            return f_row, m_unp.astype(np.float32)
-        feat, mask = self._open()
-        f_row = np.asarray(feat[r], dtype=np.float32).reshape(-1, self.feat_width)
-        m_row = np.asarray(mask[r], dtype=np.float32).reshape(f_row.shape[0], self.mask_width)
-        return f_row, m_row
+        if len(f_parts) == 1:
+            return f_parts[0], m_parts[0]
+        return np.concatenate(f_parts, axis=0), np.concatenate(m_parts, axis=0)
 
     def rows(self, day: int, asset_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Features [n, feat_width] and mask [n, mask_width] (float32) for the session of `day`.
@@ -586,62 +1004,25 @@ class FeatureBlock:
         A day outside the block calendar and asset ids outside the panel give exact zeros with
         mask 0.
         """
-        n = int(asset_ids.shape[0])
-        f_out = np.zeros((n, self.feat_width), dtype=np.float32)
-        m_out = np.zeros((n, self.mask_width), dtype=np.float32)
-        row = self._day_to_row.get(int(day), -1)
-        if row < 0 or n == 0:
+        aids_i64 = np.asarray(asset_ids, dtype=np.int64)
+        n = int(aids_i64.shape[0])
+        f_out = np.empty((n, self.feat_width), dtype=np.float32)
+        m_out = np.empty((n, self.mask_width), dtype=np.float32)
+        if n == 0:
             return f_out, m_out
-        if self.is_csr:
-            feat, mask, indptr, csr_aids = self._open_csr()
-            lo, hi = int(indptr[row]), int(indptr[row + 1])
-            if hi <= lo:
-                return f_out, m_out
-            in_panel = (asset_ids >= 0) & (asset_ids < self.n_assets)
-            if not bool(in_panel.any()):
-                return f_out, m_out
-            if self._panel_to_block_id is not None:
-                mapped = np.full(n, -1, dtype=np.int64)
-                mapped[in_panel] = self._panel_to_block_id[asset_ids[in_panel]]
-                ok = mapped >= 0
-                q_aids = mapped[ok]
-            else:
-                ok = in_panel & (asset_ids < self.block_n_assets)
-                q_aids = asset_ids[ok].astype(np.int64, copy=False)
-            if q_aids.size == 0:
-                return f_out, m_out
-            row_aids = np.asarray(csr_aids[lo:hi], dtype=np.int64)
-            pos = np.searchsorted(row_aids, q_aids)
-            in_b = pos < row_aids.size
-            hit = np.zeros(q_aids.size, dtype=bool)
-            hit[in_b] = row_aids[pos[in_b]] == q_aids[in_b]
-            if bool(hit.any()):
-                ok_idx = np.nonzero(ok)[0]
-                dst_idx = ok_idx[hit]
-                csr_idx = lo + pos[hit]
-                f_out[dst_idx] = np.asarray(feat[csr_idx], dtype=np.float32).reshape(
-                    -1, self.feat_width
-                )
-                m_raw = np.asarray(mask[csr_idx], dtype=np.uint8)
-                m_unp = (
-                    unpack_mask_bits(m_raw, self.mask_width)
-                    if self.bitpack_mask
-                    else m_raw.reshape(-1, self.mask_width)
-                )
-                m_out[dst_idx] = m_unp.astype(np.float32)
-            return f_out, m_out
-        feat, mask = self._open()
-        if not self.per_asset:
-            f_out[:] = np.asarray(feat[row], dtype=np.float32).reshape(1, self.feat_width)
-            m_out[:] = np.asarray(mask[row], dtype=np.float32).reshape(1, self.mask_width)
-            return f_out, m_out
-        ok = (asset_ids >= 0) & (asset_ids < self.n_assets)
-        if bool(ok.any()):
-            cols = asset_ids[ok]
-            f_row = np.asarray(feat[row]).reshape(self.n_assets, self.feat_width)
-            m_row = np.asarray(mask[row]).reshape(self.n_assets, self.mask_width)
-            f_out[ok] = f_row[cols]
-            m_out[ok] = m_row[cols].astype(np.float32)
+        in_panel = (aids_i64 >= 0) & (aids_i64 < self.n_assets)
+        all_in = bool(in_panel.all())
+        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+        self._fill_into(
+            int(day),
+            aids_i64,
+            aids_i32,
+            in_panel,
+            all_in,
+            f_out,
+            m_out,
+            scaled=False,
+        )
         return f_out, m_out
 
     def scaled(self, f_out: np.ndarray, m_out: np.ndarray) -> np.ndarray:
@@ -662,7 +1043,68 @@ class FeatureBlock:
             if h.hexdigest() != want:
                 raise RuntimeError(f"block {self.name}: hash mismatch in {fname}")
             n_ok += 1
+        ov_single = self.manifest.get("overlay_dir")
+        ov_want = self.manifest.get("overlay_manifest_sha256")
+        if isinstance(ov_single, str) and ov_single and ov_want is not None:
+            got_ov = hashlib.sha256(
+                (self.root / ov_single / "manifest.json").read_bytes()
+            ).hexdigest()
+            if got_ov != str(ov_want):
+                raise RuntimeError(f"block {self.name}: hash mismatch in {ov_single}/manifest.json")
+            n_ok += 1
+        for ov in self._overlays:
+            n_ok += ov.verify_files()
         return n_ok
+
+
+def materialize_physics_v4(
+    sess: Mapping[str, Any],
+    block_layout: Mapping[str, Mapping[str, Any]],
+) -> torch.Tensor:
+    """Reconstruct canonical `[N, full_phys]` from `physics_v4` + `physics_v4_bcast` (CPU or GPU).
+
+    When `sess` does not contain `physics_v4_bcast`, returns `sess["physics_v4"]` unchanged.
+    Matches `BlockAugmenter(..., separate_broadcast=False)` bit-for-bit (`torch.equal == True`).
+    """
+    phys = sess["physics_v4"]
+    bcast = sess.get("physics_v4_bcast")
+    if bcast is None:
+        return phys
+    n = int(phys.shape[0])
+    packed_dim = int(phys.shape[-1])
+    bcast_dim = int(bcast.shape[-1])
+    full_dim = packed_dim + bcast_dim
+    # Determine base_dim from the smallest per-asset or bcast canonical offset
+    phys_entries = [e for e in block_layout.values() if "physics_offset" in e]
+    if not phys_entries:
+        return phys
+    pa_total = sum(
+        int(e["physics_feature_width"]) + int(e["physics_mask_width"])
+        for e in phys_entries
+        if e.get("per_asset", True)
+    )
+    base_dim = packed_dim - pa_total
+    if base_dim < 0:
+        raise ValueError(
+            f"physics_v4 width {packed_dim} smaller than per-asset block width {pa_total}"
+        )
+    min_off = min(int(e["physics_offset"]) for e in phys_entries)
+    offset_delta = base_dim - min_off
+    out = phys.new_empty((n, full_dim))
+    if base_dim > 0:
+        out[:, :base_dim] = phys[:, :base_dim]
+    pa_cur = base_dim
+    bc_cur = 0
+    for entry in sorted(phys_entries, key=lambda e: int(e["physics_offset"])):
+        off = int(entry["physics_offset"]) + offset_delta
+        w = int(entry["physics_feature_width"]) + int(entry["physics_mask_width"])
+        if entry.get("per_asset", True):
+            out[:, off : off + w] = phys[:, pa_cur : pa_cur + w]
+            pa_cur += w
+        else:
+            out[:, off : off + w] = bcast[:, bc_cur : bc_cur + w]
+            bc_cur += w
+    return out
 
 
 class BlockAugmenter:
@@ -671,7 +1113,9 @@ class BlockAugmenter:
     `mode='physics'` appends, per block and in order, `[features | mask]` to `physics_v4` so every
     model (and every rival) receives exactly the same information. `mode='keys'` emits the
     adapter keys of `BLOCK_ADAPTER_KEYS` instead (session-level blocks always go to physics).
-    Sessions outside the grid (historical tape) and assets outside the panel get zeros, mask 0.
+    When `separate_broadcast=True`, session-level blocks are emitted once per session in
+    `sess['physics_v4_bcast']` (`[1, B]`) rather than replicated `N` times on CPU (reconstruct
+    on GPU via :func:`materialize_physics_v4`).
     """
 
     def __init__(
@@ -682,6 +1126,7 @@ class BlockAugmenter:
         *,
         mode: str = "physics",
         scale: str = "train_robust",
+        separate_broadcast: bool = False,
     ) -> None:
         if mode not in ("physics", "keys"):
             raise ValueError(f"unknown block mode {mode!r}")
@@ -690,7 +1135,9 @@ class BlockAugmenter:
         self.market = str(market).strip().upper()
         self.mode = mode
         self.scale = scale
+        self.separate_broadcast = bool(separate_broadcast)
         epochs, tickers = load_grid(data_root, self.market)
+        self._n_grid_assets = len(tickers)
         tk_sha = grid_tickers_sha256(data_root, self.market)
         root = Path(data_root) / "blocks" / self.market
         self.blocks = [
@@ -704,7 +1151,12 @@ class BlockAugmenter:
             for name in blocks
         ]
         self.layout: dict[str, dict[str, Any]] = {}
+        self._phys_plan: list[tuple[FeatureBlock, int, int, int]] = []
+        self._bcast_plan: list[tuple[FeatureBlock, int, int, int]] = []
+        self._key_plan: list[tuple[FeatureBlock, str, str]] = []
         offset = 0
+        pa_offset = 0
+        bc_offset = 0
         for blk in self.blocks:
             as_keys = mode == "keys" and blk.per_asset and blk.name in BLOCK_ADAPTER_KEYS
             entry: dict[str, Any] = {
@@ -715,9 +1167,13 @@ class BlockAugmenter:
                 "sha256": dict(blk.sha256),
                 "feature_names": list(blk.feature_names),
             }
+            if blk._overlay_manifest_sha:
+                entry["overlays"] = dict(blk._overlay_manifest_sha)
             if as_keys:
-                entry["keys"] = list(BLOCK_ADAPTER_KEYS[blk.name])
+                k_feat, k_mask = BLOCK_ADAPTER_KEYS[blk.name]
+                entry["keys"] = [k_feat, k_mask]
                 entry["scaler_sha256"] = ""  # adapters receive raw values and compress them
+                self._key_plan.append((blk, k_feat, k_mask))
             else:
                 if scale == "train_robust":
                     blk.load_scaler()
@@ -725,34 +1181,136 @@ class BlockAugmenter:
                 entry["physics_offset"] = offset
                 entry["physics_feature_width"] = blk.feat_width
                 entry["physics_mask_width"] = blk.mask_width
-                offset += blk.feat_width + blk.mask_width
+                w = blk.feat_width + blk.mask_width
+                if self.separate_broadcast and not blk.per_asset:
+                    self._bcast_plan.append((blk, bc_offset, blk.feat_width, blk.mask_width))
+                    bc_offset += w
+                else:
+                    self._phys_plan.append((blk, pa_offset, blk.feat_width, blk.mask_width))
+                    pa_offset += w
+                offset += w
             self.layout[blk.name] = entry
         self.extra_physics_dim = offset
+        self.per_asset_extra_physics_dim = pa_offset
+        self.bcast_extra_physics_dim = bc_offset
+        self._slab_pool: _SlabPool | None = _SlabPool(max_slabs=3)
+        self._can_prealloc_physics = self.per_asset_extra_physics_dim > 0
+
+    def _get_slab_pool(self) -> _SlabPool:
+        if self._slab_pool is None:
+            self._slab_pool = _SlabPool(max_slabs=3)
+        return self._slab_pool
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_slab_pool"] = None
+        return state
 
     def fingerprint(self) -> str:
-        blob = json.dumps({"mode": self.mode, "layout": self.layout}, sort_keys=True)
+        payload: dict[str, Any] = {"mode": self.mode, "layout": self.layout}
+        if self.separate_broadcast:
+            payload["separate_broadcast"] = True
+        blob = json.dumps(payload, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def _fill_blocks_into(
+        self,
+        sess: dict[str, Any],
+        day: int,
+        aids_i64: np.ndarray,
+        aids_i32: np.ndarray | None,
+        in_panel: np.ndarray,
+        all_in: bool,
+        out_np: np.ndarray | None,
+        out_t: torch.Tensor | None,
+        base_dim: int,
+    ) -> dict[str, Any]:
+        do_scale = self.scale == "train_robust"
+        n = int(aids_i64.shape[0])
+        for blk, k_feat, k_mask in self._key_plan:
+            f_blk = np.empty((n, blk.feat_width), dtype=np.float32)
+            m_blk = np.empty((n, blk.mask_width), dtype=np.float32)
+            blk._fill_into(day, aids_i64, aids_i32, in_panel, all_in, f_blk, m_blk, scaled=False)
+            sess[k_feat] = torch.from_numpy(f_blk.reshape((n, *blk.feat_shape)))
+            sess[k_mask] = torch.from_numpy(m_blk.reshape((n, *blk.mask_shape)))
+
+        if self._phys_plan and out_np is not None:
+            for blk, rel_off, fw, mw in self._phys_plan:
+                c0 = base_dim + rel_off
+                c_mid = c0 + fw
+                c1 = c_mid + mw
+                blk._fill_into(
+                    day,
+                    aids_i64,
+                    aids_i32,
+                    in_panel,
+                    all_in,
+                    out_np[:, c0:c_mid],
+                    out_np[:, c_mid:c1],
+                    scaled=do_scale,
+                    out_np_slice=out_np[:, c0:c1],
+                )
+
+        if self._bcast_plan:
+            bcast_np = np.zeros((1, self.bcast_extra_physics_dim), dtype=np.float32)
+            for blk, rel_off, fw, mw in self._bcast_plan:
+                row_1d = blk._scaled_session_row_1d(
+                    day,
+                    center=blk._center if do_scale else None,
+                    scale=blk._scale if do_scale else None,
+                )
+                if row_1d is not None:
+                    bcast_np[0, rel_off : rel_off + fw + mw] = row_1d
+            sess["physics_v4_bcast"] = torch.from_numpy(bcast_np)
+        return sess
+
+    def _augment_preallocated(self, sess: dict[str, Any], base_dim: int) -> dict[str, Any]:
+        """Fast path invoked by `SessionSequence` with pre-allocated full-width `physics_v4`."""
+        raw_d = sess["day_int"]
+        day = int(raw_d.item()) if isinstance(raw_d, torch.Tensor) else int(raw_d)
+        aids_i64 = sess["asset_ids"].detach().cpu().numpy().astype(np.int64, copy=False)
+        in_panel = (aids_i64 >= 0) & (aids_i64 < self._n_grid_assets)
+        all_in = bool(in_panel.all())
+        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+        out_t = sess["physics_v4"]
+        out_np = out_t.numpy()
+        return self._fill_blocks_into(
+            sess, day, aids_i64, aids_i32, in_panel, all_in, out_np, out_t, base_dim
+        )
 
     def __call__(self, sess: dict[str, Any]) -> dict[str, Any]:
         raw_d = sess["day_int"]
         day = int(raw_d.item()) if isinstance(raw_d, torch.Tensor) else int(raw_d)
-        aids = sess["asset_ids"].detach().cpu().numpy().astype(np.int64)
-        parts: list[np.ndarray] = []
-        for blk in self.blocks:
-            f_blk, m_blk = blk.rows(day, aids)
-            entry = self.layout[blk.name]
-            if "keys" in entry:
-                k_feat, k_mask = entry["keys"]
-                n = int(aids.shape[0])
-                sess[k_feat] = torch.from_numpy(f_blk.reshape((n, *blk.feat_shape)))
-                sess[k_mask] = torch.from_numpy(m_blk.reshape((n, *blk.mask_shape)))
-            else:
-                parts.append(blk.scaled(f_blk, m_blk))
-                parts.append(m_blk)
-        if parts:
+        aids_i64 = sess["asset_ids"].detach().cpu().numpy().astype(np.int64, copy=False)
+        in_panel = (aids_i64 >= 0) & (aids_i64 < self._n_grid_assets)
+        all_in = bool(in_panel.all())
+        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+
+        out_np: np.ndarray | None = None
+        out_t: torch.Tensor | None = None
+        base_dim = 0
+        orig_dtype: torch.dtype | None = None
+        if self._phys_plan:
             phys = sess["physics_v4"]
-            extra = torch.from_numpy(np.concatenate(parts, axis=1)).to(dtype=phys.dtype)
-            sess["physics_v4"] = torch.cat((phys, extra), dim=-1)
+            orig_dtype = phys.dtype
+            n = int(aids_i64.shape[0])
+            base_dim = int(phys.shape[-1])
+            total_w = base_dim + self.per_asset_extra_physics_dim
+            out_np, out_t = self._get_slab_pool().acquire_f32((n, total_w))
+            if base_dim > 0 and n > 0:
+                phys_np = phys.detach().cpu().numpy()
+                if phys_np.dtype != np.float32:
+                    phys_np = phys_np.astype(np.float32)
+                np.copyto(out_np[:, :base_dim], phys_np)
+        self._fill_blocks_into(
+            sess, day, aids_i64, aids_i32, in_panel, all_in, out_np, out_t, base_dim
+        )
+        if out_t is not None:
+            sess["physics_v4"] = (
+                out_t
+                if (orig_dtype is None or orig_dtype == torch.float32)
+                else out_t.to(dtype=orig_dtype)
+            )
         return sess
 
 
@@ -779,6 +1337,7 @@ def build_block_transforms(
     *,
     mode: str = "physics",
     scale: str = "train_robust",
+    separate_broadcast: bool = False,
 ) -> list[BlockAugmenter]:
     """Transforms that join feature blocks; `blocks=None` means every verified block.
 
@@ -792,7 +1351,16 @@ def build_block_transforms(
     names = [n for n in BLOCK_ORDER if n in names]
     if not names:
         return []
-    return [BlockAugmenter(market, data_root, names, mode=mode, scale=scale)]
+    return [
+        BlockAugmenter(
+            market,
+            data_root,
+            names,
+            mode=mode,
+            scale=scale,
+            separate_broadcast=separate_broadcast,
+        )
+    ]
 
 
 def load_v13_splits(
@@ -815,10 +1383,11 @@ def load_v13_splits(
     if purge < 0:
         raise ValueError("purge_sessions must be >= 0")
     mkt = str(market).strip().upper()
-    if mkt not in ("US", "CN"):
+    if mkt not in ("US", "CN", "CRYPTO"):
         raise ValueError(f"unsupported market {market!r}")
-    if dataset_arm not in DATASET_ARMS:
-        raise ValueError(f"unknown dataset arm {dataset_arm!r}; valid: {DATASET_ARMS}")
+    valid_arms = ("v13_moderno_2000", "v14_crypto_24x7") if mkt == "CRYPTO" else DATASET_ARMS
+    if dataset_arm not in valid_arms:
+        raise ValueError(f"unknown dataset arm {dataset_arm!r}; valid: {valid_arms}")
     root = Path(data_root) / "store" / mkt
     modern = SessionStore(root / "modern")
     meta = modern.meta

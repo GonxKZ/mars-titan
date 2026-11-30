@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,157 @@ DAY_KEY = "day_int"
 
 SessionDict = dict[str, Any]
 SessionTransform = Callable[[SessionDict], SessionDict]
+
+
+class _SlabView(np.ndarray):
+    """NumPy view that recycles its backing pre-faulted buffer ONLY once all refs/views die."""
+
+    _raw_slab: np.ndarray | None
+    _pool_ref: weakref.ref[_SlabPool] | None
+
+    def __new__(
+        cls,
+        raw_slab: np.ndarray,
+        shape: tuple[int, ...],
+        pool_ref: weakref.ref[_SlabPool],
+    ) -> _SlabView:
+        n_elem = int(np.prod(shape)) if shape else 1
+        obj = raw_slab[:n_elem].reshape(shape).view(cls)
+        obj._raw_slab = raw_slab
+        obj._pool_ref = pool_ref
+        return obj
+
+    def __array_finalize__(self, obj: Any) -> None:
+        if obj is None:
+            return
+        # Derived views hold a NumPy `base` ref to the root `_SlabView`, keeping it alive
+        # until the last slice/tensor view is freed; only the root recycles the backing slab.
+        self._raw_slab = None
+        self._pool_ref = None
+
+    def __del__(self) -> None:
+        slab = getattr(self, "_raw_slab", None)
+        pref = getattr(self, "_pool_ref", None)
+        if slab is None or pref is None:
+            return
+        pool = pref()
+        if pool is not None:
+            pool._release(slab)
+
+
+class _SlabPool:
+    """Thread-safe refcount-verified pool of pre-faulted float32 buffers (zero aliasing).
+
+    Eliminates Linux `mmap`/`munmap` + minor page-fault cliffs on large (>32 MiB) per-session
+    feature tensors while guaranteeing 0 aliasing across both single-thread loops and cross-thread
+    producer/consumer prefetchers (`PrefetchSessions`): a slab is only returned to the free list
+    inside `_SlabView.__del__` once every `torch.Tensor` and slice view referencing it is dead.
+    """
+
+    def __init__(self, *, max_slabs: int = 3, max_slab_bytes: int = 256 * 1024 * 1024) -> None:
+        self._max_slabs = max(1, int(max_slabs))
+        self._max_floats = max(1, int(max_slab_bytes) // 4)
+        self._lock = threading.Lock()
+        self._free: list[np.ndarray] = []
+        self._self_ref: weakref.ref[_SlabPool] = weakref.ref(self)
+
+    def _release(self, slab: np.ndarray) -> None:
+        with self._lock:
+            if len(self._free) < self._max_slabs:
+                self._free.append(slab)
+
+    def _free_list(self) -> list[np.ndarray]:
+        with self._lock:
+            return list(self._free)
+
+    def acquire_f32(self, shape: tuple[int, ...]) -> tuple[np.ndarray, torch.Tensor]:
+        """Return `(np_view, torch_tensor)` sharing a pre-faulted float32 slab."""
+        n_floats = int(np.prod(shape)) if shape else 1
+        if n_floats <= 0 or n_floats > self._max_floats:
+            arr = np.empty(shape, dtype=np.float32)
+            return arr, torch.from_numpy(arr)
+        raw: np.ndarray | None = None
+        with self._lock:
+            best_i = -1
+            best_sz = 1 << 62
+            for i, cand in enumerate(self._free):
+                sz = int(cand.size)
+                if sz >= n_floats and sz < best_sz:
+                    best_sz = sz
+                    best_i = i
+            if best_i >= 0:
+                raw = self._free.pop(best_i)
+        if raw is None:
+            cap = min(self._max_floats, max(n_floats, int(n_floats * 1.15) + 4096))
+            raw = np.empty(cap, dtype=np.float32)
+        owned = _SlabView(raw, shape, self._self_ref)
+        tensor = torch.from_numpy(owned)
+        # Expose plain ndarray view for fast C-contiguous NumPy indexing (root `owned` stays
+        # alive via `tensor`'s storage owner reference).
+        plain = tensor.numpy()
+        return plain, tensor
+
+
+def _compile_col_runs(cols: np.ndarray) -> tuple[tuple[int, int, int, int], ...] | None:
+    """Compile strictly ascending column indices into `(dst_lo, dst_hi, src_lo, src_hi)` runs."""
+    n = int(cols.size)
+    if n == 0:
+        return ()
+    if n > 1 and bool(np.any(np.diff(cols) <= 0)):
+        return None
+    runs: list[tuple[int, int, int, int]] = []
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and int(cols[end]) == int(cols[end - 1]) + 1:
+            end += 1
+        d0 = int(cols[start])
+        runs.append((d0, d0 + (end - start), start, end))
+        start = end
+    return tuple(runs)
+
+
+def _compile_zero_runs(width: int, active_cols: np.ndarray) -> tuple[tuple[int, int], ...]:
+    """Contiguous column intervals in `[0, width)` that are identically zero."""
+    if width <= 0:
+        return ()
+    if active_cols.size == width:
+        return ()
+    present = np.zeros(width, dtype=bool)
+    if active_cols.size:
+        present[active_cols] = True
+    z_idx = np.flatnonzero(~present)
+    if z_idx.size == 0:
+        return ()
+    runs: list[tuple[int, int]] = []
+    start = 0
+    n = int(z_idx.size)
+    while start < n:
+        end = start + 1
+        while end < n and int(z_idx[end]) == int(z_idx[end - 1]) + 1:
+            end += 1
+        runs.append((int(z_idx[start]), int(z_idx[end - 1]) + 1))
+        start = end
+    return tuple(runs)
+
+
+@dataclass(frozen=True)
+class _CompiledKeySpec:
+    key: str
+    kind: str
+    dtype: np.dtype[Any] | None = None
+    width: int = 0
+    tshape: tuple[int, ...] = ()
+    is_all: bool = False
+    has_bcast: bool = False
+    is_full_bcast: bool = False
+    a_cols: np.ndarray | None = None
+    b_cols: np.ndarray | None = None
+    s_cols: np.ndarray | None = None
+    a_runs: tuple[tuple[int, int, int, int], ...] | None = None
+    b_runs: tuple[tuple[int, int, int, int], ...] | None = None
+    s_runs: tuple[tuple[int, int, int, int], ...] | None = None
+    z_runs: tuple[tuple[int, int], ...] = ()
 
 
 def _support_mask(arr2d: np.ndarray) -> np.ndarray:
@@ -268,6 +422,13 @@ class SessionStore:
         if self._sessions.size and int(self._sessions[:, 3].max()) >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation in store {self.root}")
         self._chunks = self.manifest["chunks"]
+        n_chunks = len(self._chunks)
+        chunk_first = np.zeros(n_chunks, dtype=np.int64)
+        if self._sessions.size:
+            cids = self._sessions[:, 0]
+            for cid in range(n_chunks):
+                chunk_first[cid] = int(np.searchsorted(cids, cid, side="left"))
+        self._chunk_first = chunk_first
         self._max_open = max(1, int(max_open_chunks))
         self._open: OrderedDict[int, dict[str, Any]] = OrderedDict()
 
@@ -307,63 +468,210 @@ class SessionStore:
             return hit
         cmeta = self._chunks[cid]
         cdir = self.root / cmeta["dir"]
-        loaded: dict[str, Any] = {"meta": cmeta, "arrays": {}, "bcast": {}, "json": {}}
+        arrays: dict[str, np.ndarray] = {}
+        bcast: dict[str, np.ndarray] = {}
+        specs: list[_CompiledKeySpec] = []
         for key, km in cmeta["keys"].items():
-            if km["kind"] == "json":
+            kind = str(km["kind"])
+            if kind == "json":
+                specs.append(_CompiledKeySpec(key=key, kind="json"))
                 continue
-            loaded["arrays"][key] = np.load(str(cdir / f"{key}.npy"), mmap_mode="r")
-            if km.get("broadcast_cols"):
-                loaded["bcast"][key] = np.load(str(cdir / f"{key}__bcast.npy"), mmap_mode="r")
-        if (cdir / "json_values.json").is_file():
-            loaded["json"] = json.loads((cdir / "json_values.json").read_text(encoding="utf-8"))
+            arrays[key] = np.load(str(cdir / f"{key}.npy"), mmap_mode="r")
+            if kind == "session":
+                specs.append(_CompiledKeySpec(key=key, kind="session"))
+                continue
+            dtype = np.dtype(km["dtype"])
+            width = int(km["width"])
+            tshape = tuple(int(d) for d in km["trailing_shape"])
+            if "broadcast_cols" in km:
+                a_cols = np.asarray(km["asset_cols"], dtype=np.int64)
+                b_cols = np.asarray(km["broadcast_cols"], dtype=np.int64)
+                if b_cols.size:
+                    bcast[key] = np.load(str(cdir / f"{key}__bcast.npy"), mmap_mode="r")
+                active = (
+                    np.concatenate((a_cols, b_cols))
+                    if (a_cols.size and b_cols.size)
+                    else (a_cols if a_cols.size else b_cols)
+                )
+                a_runs = _compile_col_runs(a_cols)
+                b_runs = _compile_col_runs(b_cols)
+                z_runs = _compile_zero_runs(width, active)
+                is_full_bcast = (
+                    a_cols.size == 0
+                    and b_cols.size == width
+                    and b_runs is not None
+                    and len(b_runs) == 1
+                    and b_runs[0] == (0, width, 0, width)
+                )
+                specs.append(
+                    _CompiledKeySpec(
+                        key=key,
+                        kind="asset",
+                        dtype=dtype,
+                        width=width,
+                        tshape=tshape,
+                        has_bcast=True,
+                        is_full_bcast=is_full_bcast,
+                        a_cols=a_cols,
+                        b_cols=b_cols,
+                        a_runs=a_runs,
+                        b_runs=b_runs,
+                        z_runs=z_runs,
+                    )
+                )
+            elif km["support"] == "all":
+                specs.append(
+                    _CompiledKeySpec(
+                        key=key,
+                        kind="asset",
+                        dtype=dtype,
+                        width=width,
+                        tshape=tshape,
+                        is_all=True,
+                    )
+                )
+            else:
+                s_cols = np.asarray(km["support"], dtype=np.int64)
+                specs.append(
+                    _CompiledKeySpec(
+                        key=key,
+                        kind="asset",
+                        dtype=dtype,
+                        width=width,
+                        tshape=tshape,
+                        s_cols=s_cols,
+                        s_runs=_compile_col_runs(s_cols),
+                        z_runs=_compile_zero_runs(width, s_cols),
+                    )
+                )
+        loaded: dict[str, Any] = {
+            "meta": cmeta,
+            "arrays": arrays,
+            "bcast": bcast,
+            "specs": tuple(specs),
+            "json": (
+                json.loads((cdir / "json_values.json").read_text(encoding="utf-8"))
+                if (cdir / "json_values.json").is_file()
+                else {}
+            ),
+        }
         self._open[cid] = loaded
         while len(self._open) > self._max_open:
             self._open.popitem(last=False)
         return loaded
 
-    def get(self, index: int) -> SessionDict:
+    @staticmethod
+    def _fill_asset_2d(
+        spec: _CompiledKeySpec,
+        dst: np.ndarray,
+        arr: np.ndarray,
+        bcast_arr: np.ndarray | None,
+        lo: int,
+        hi: int,
+        pos: int,
+    ) -> None:
+        """Write a single asset key's columns `[0:spec.width]` into `dst` (bit-exact)."""
+        n_rows = hi - lo
+        if n_rows <= 0:
+            return
+        for z0, z1 in spec.z_runs:
+            dst[:, z0:z1] = 0
+        if spec.has_bcast:
+            if spec.a_cols is not None and spec.a_cols.size:
+                block = arr[lo:hi]
+                if spec.a_runs is not None:
+                    for d0, d1, s0, s1 in spec.a_runs:
+                        dst[:, d0:d1] = block[:, s0:s1]
+                else:
+                    dst[:, spec.a_cols] = block
+            if spec.b_cols is not None and spec.b_cols.size and bcast_arr is not None:
+                brow = bcast_arr[pos : pos + 1]
+                if spec.b_runs is not None:
+                    for d0, d1, s0, s1 in spec.b_runs:
+                        dst[:, d0:d1] = brow[:, s0:s1]
+                else:
+                    dst[:, spec.b_cols] = brow
+        elif spec.is_all:
+            np.copyto(dst[:, : spec.width], arr[lo:hi])
+        elif spec.s_cols is not None and spec.s_cols.size:
+            block = arr[lo:hi]
+            if spec.s_runs is not None:
+                for d0, d1, s0, s1 in spec.s_runs:
+                    dst[:, d0:d1] = block[:, s0:s1]
+            else:
+                dst[:, spec.s_cols] = block
+
+    def _get_impl(
+        self,
+        index: int,
+        *,
+        extra_physics_cols: int = 0,
+        physics_slab_pool: _SlabPool | None = None,
+    ) -> tuple[SessionDict, int]:
         n = len(self)
         i = int(index)
         if i < 0:
             i += n
         if not 0 <= i < n:
             raise IndexError(f"session index {index} out of range [0, {n})")
-        cid, lo, hi, _day = (int(v) for v in self._sessions[i])
+        srow = self._sessions[i]
+        cid, lo, hi = int(srow[0]), int(srow[1]), int(srow[2])
+        n_rows = hi - lo
         ch = self._chunk(cid)
-        first_in_chunk = int(np.searchsorted(self._sessions[:, 0], cid, side="left"))
-        pos = i - first_in_chunk
+        pos = i - int(self._chunk_first[cid])
+        arrays = ch["arrays"]
+        bcasts = ch["bcast"]
+        json_map = ch["json"]
         out: SessionDict = {}
-        for key, km in ch["meta"]["keys"].items():
-            kind = km["kind"]
+        phys_base_dim = -1
+        for spec in ch["specs"]:
+            key = spec.key
+            kind = spec.kind
             if kind == "json":
-                out[key] = ch["json"][key][pos]
+                out[key] = json_map[key][pos]
                 continue
-            arr = ch["arrays"][key]
+            arr = arrays[key]
             if kind == "session":
                 out[key] = torch.from_numpy(np.array(arr[pos], copy=True))
                 continue
-            dtype = np.dtype(km["dtype"])
-            width = int(km["width"])
-            if "broadcast_cols" in km:
-                full = np.zeros((hi - lo, width), dtype=dtype)
-                a_cols = np.asarray(km["asset_cols"], dtype=np.int64)
-                if a_cols.size:
-                    full[:, a_cols] = arr[lo:hi]
-                b_cols = np.asarray(km["broadcast_cols"], dtype=np.int64)
-                if b_cols.size and hi > lo:
-                    full[:, b_cols] = ch["bcast"][key][pos : pos + 1]
+            dtype = spec.dtype
+            width = spec.width
+            assert dtype is not None
+            if (
+                extra_physics_cols > 0
+                and physics_slab_pool is not None
+                and key == "physics_v4"
+                and dtype == np.float32
+                and spec.tshape == (width,)
+            ):
+                full_np, full_t = physics_slab_pool.acquire_f32(
+                    (n_rows, width + extra_physics_cols)
+                )
+                self._fill_asset_2d(spec, full_np, arr, bcasts.get(key), lo, hi, pos)
+                out[key] = full_t
+                phys_base_dim = width
+                continue
+            if spec.is_all and not spec.has_bcast:
+                full = np.array(arr[lo:hi], dtype=dtype, copy=True)
+            elif spec.is_full_bcast and n_rows > 0:
+                full = np.empty((n_rows, width), dtype=dtype)
+                full[:] = bcasts[key][pos : pos + 1]
             else:
-                block = arr[lo:hi]
-                if km["support"] == "all":
-                    full = np.array(block, dtype=dtype, copy=True)
-                else:
-                    full = np.zeros((hi - lo, width), dtype=dtype)
-                    cols = np.asarray(km["support"], dtype=np.int64)
-                    if cols.size:
-                        full[:, cols] = block
-            tshape = tuple(int(d) for d in km["trailing_shape"])
-            out[key] = torch.from_numpy(full.reshape((hi - lo, *tshape)))
-        return out
+                full = np.empty((n_rows, width), dtype=dtype)
+                self._fill_asset_2d(spec, full, arr, bcasts.get(key), lo, hi, pos)
+            out[key] = torch.from_numpy(full.reshape((n_rows, *spec.tshape)))
+        return out, phys_base_dim
+
+    def get(self, index: int) -> SessionDict:
+        sess, _ = self._get_impl(index)
+        return sess
+
+    def _get_for_augmenter(
+        self, index: int, *, extra_physics_cols: int, slab_pool: _SlabPool
+    ) -> tuple[SessionDict, int]:
+        return self._get_impl(
+            index, extra_physics_cols=extra_physics_cols, physics_slab_pool=slab_pool
+        )
 
     def verify_files(self) -> int:
         """Recompute every chunk file hash; returns the number of files checked."""
@@ -428,6 +736,24 @@ class SessionSequence(Sequence[SessionDict]):
         if not 0 <= i < n:
             raise IndexError(f"session index {item} out of range [0, {n})")
         store, sidx = self._locate(i)
+        if self._transforms:
+            fn0 = self._transforms[0]
+            if getattr(fn0, "_can_prealloc_physics", False):
+                sess, base_dim = store._get_for_augmenter(
+                    sidx,
+                    extra_physics_cols=int(
+                        getattr(fn0, "per_asset_extra_physics_dim", fn0.extra_physics_dim)  # type: ignore[attr-defined]
+                    ),
+                    slab_pool=fn0._get_slab_pool(),  # type: ignore[attr-defined]
+                )
+                if base_dim >= 0:
+                    sess = fn0._augment_preallocated(sess, base_dim)  # type: ignore[attr-defined]
+                    for fn in self._transforms[1:]:
+                        sess = fn(sess)
+                    return sess
+                for fn in self._transforms:
+                    sess = fn(sess)
+                return sess
         sess = store.get(sidx)
         for fn in self._transforms:
             sess = fn(sess)
