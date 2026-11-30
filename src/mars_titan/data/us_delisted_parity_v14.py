@@ -833,7 +833,7 @@ def normalize_cn_ticker(code: str) -> str:
 def load_baostock_trade_dates(
     baostock_root: Path | str,
     *,
-    start_date: str = "2006-01-01",
+    start_date: str = "2000-01-01",
     end_date_exclusive: str = PRE_2024_DATE_LIMIT,
 ) -> tuple[list[str], np.ndarray]:
     """Read official SSE/SZSE trading dates strictly `< end_date_exclusive` from BaoStock."""

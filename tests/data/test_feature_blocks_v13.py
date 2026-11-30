@@ -945,18 +945,18 @@ def test_century_calendar_is_historical_trading_days_plus_the_modern_grid() -> N
 
     # Source rows after the historical cut are not calendar days by themselves: from the cut
     # on, the calendar is exactly the modern master grid.
-    modern = _weekdays("2006-01-04", "2006-02-28")
-    late_days = _weekdays("2005-12-01", "2006-03-31")
+    modern = _weekdays("2000-01-04", "2000-02-29")
+    late_days = _weekdays("1999-12-01", "2000-03-31")
     cn_long = {
         **cn,
         "sse_close": fb.DatedSeries(late_days, np.linspace(1000.0, 1100.0, late_days.size)),
     }
     full = fb.century_calendar("CN", cn_long, modern[::2])
-    historical = late_days[late_days < _day("2006-01-01")]
+    historical = late_days[late_days < _day("2000-01-01")]
     assert np.array_equal(full, np.concatenate([historical, modern[::2]]))
     assert bool(np.all(np.diff(full) > 0))
     with pytest.raises(ValueError, match="cut"):
-        fb.century_calendar("CN", cn_long, _weekdays("2005-12-26", "2006-01-10"))
+        fb.century_calendar("CN", cn_long, _weekdays("1999-12-27", "2000-01-10"))
 
 
 def test_splice_uses_the_early_source_before_the_switch_and_reports_the_overlap() -> None:
@@ -976,14 +976,14 @@ def test_splice_uses_the_early_source_before_the_switch_and_reports_the_overlap(
 def _raw_spliced_inputs(
     seed: int = 9,
 ) -> tuple[dict[str, fb.DatedSeries], dict[str, fb.DatedSeries]]:
-    """CN-style inputs around the 2006 cut: century index files and a later download."""
+    """CN-style inputs around the 2000 cut: century index files and a later download."""
     rng = np.random.default_rng(seed)
-    days = _weekdays("2003-06-02", "2007-11-30")
-    cut = _day("2006-01-01")
+    days = _weekdays("1997-06-02", "2001-11-30")
+    cut = _day("2000-01-01")
     close = 1500.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.015, size=days.size)))
     szse = 3000.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.017, size=days.size)))
     early_sel = days < cut
-    late_sel = days >= _day("2005-03-01")  # the later download overlaps the century file
+    late_sel = days >= _day("1999-03-01")  # the later download overlaps the century file
     early = {
         "sse_close": fb.DatedSeries(days[early_sel], close[early_sel]),
         "sse_high": fb.DatedSeries(days[early_sel], close[early_sel] * 1.01),
@@ -996,8 +996,8 @@ def _raw_spliced_inputs(
         "sse_low": fb.DatedSeries(days[late_sel], close[late_sel] * 0.99),
         "szse_close": fb.DatedSeries(days[late_sel], szse[late_sel]),
     }
-    us_days = _weekdays("2003-01-02", "2007-11-30")
-    months = _month_starts("2002-01-01", "2007-11-30")
+    us_days = _weekdays("1997-01-02", "2001-11-30")
+    months = _month_starts("1996-01-01", "2001-11-30")
     shared = {
         "mkt_excess": fb.DatedSeries(us_days, rng.normal(0.0003, 0.01, size=us_days.size)),
         "rf_daily": fb.DatedSeries(us_days, np.full(us_days.size, 0.0001)),
@@ -1013,7 +1013,7 @@ def _raw_spliced_inputs(
 def _assemble_cn(
     raw: dict[str, fb.DatedSeries], late: dict[str, fb.DatedSeries]
 ) -> dict[str, fb.DatedSeries]:
-    cut = _day("2006-01-01")
+    cut = _day("2000-01-01")
     src = {k: v for k, v in raw.items() if not k.startswith("early:")}
     for key, late_series in late.items():
         src[key], _ = fb.splice_series(raw[f"early:{key}"], late_series, cut)
@@ -1022,16 +1022,16 @@ def _assemble_cn(
 
 def test_century_regime_value_of_a_day_does_not_change_when_later_data_is_added() -> None:
     raw, late = _raw_spliced_inputs()
-    modern_grid = _weekdays("2006-01-04", "2007-11-30")[::1]
+    modern_grid = _weekdays("2000-01-04", "2001-11-30")[::1]
     full_src = _assemble_cn(raw, late)
     calendar = fb.century_calendar("CN", full_src, modern_grid)
-    assert calendar[0] < _day("2006-01-01") < calendar[-1]
+    assert calendar[0] < _day("2000-01-01") < calendar[-1]
     full_f, full_m = fb.compute_century_regime("CN", calendar, full_src)
     names = fb.century_regime_feature_names("CN")
     assert "cn_sse_turnover_surge_21d_252d" not in names
     # Every channel of the default block is alive on both sides of the historical cut.
-    modern_rows = calendar >= _day("2007-06-01")
-    hist_rows = (calendar >= _day("2005-06-01")) & (calendar < _day("2006-01-01"))
+    modern_rows = calendar >= _day("2001-06-01")
+    hist_rows = (calendar >= _day("1999-06-01")) & (calendar < _day("2000-01-01"))
     assert int(full_m[modern_rows].min()) == 1 and int(full_m[hist_rows].min()) == 1
 
     def as_of(day: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1042,7 +1042,7 @@ def test_century_regime_value_of_a_day_does_not_change_when_later_data_is_added(
         f, m = fb.compute_century_regime("CN", sessions, _assemble_cn(cut_raw, cut_late))
         return sessions, f, m
 
-    for iso in ("2005-09-15", "2005-12-30", "2006-01-04", "2006-01-05", "2006-06-30", "2007-03-09"):
+    for iso in ("1999-09-15", "1999-12-30", "2000-01-04", "2000-01-05", "2000-06-30", "2001-03-09"):
         sessions, f, m = as_of(_day(iso))
         n = sessions.size
         assert sessions[-1] == _day(iso)

@@ -56,7 +56,7 @@ from mars_titan.data.multimodal_gap_filler_v8_sota import validate_market_fm8
 
 SEAL_DATE = "2024-01-01"
 SEAL_EPOCH_DAY = 19723
-CUT_DATES: dict[str, str] = {"US": "2000-01-01", "CN": "2006-01-01"}
+CUT_DATES: dict[str, str] = {"US": "2000-01-01", "CN": "2000-01-01"}
 
 TIER_CRSP = "crsp_zero_survivorship_1926"
 TIER_US62 = "us_individual_1962_1999"
@@ -187,9 +187,10 @@ class CenturyTapeConfig:
     bridge_max_abs_splice_return: float = 0.35
     bridge_max_raw_anchor_gap_days: int = 10
     beta_hedge_targets: bool = False
+    cut_date: str | None = None
 
     @classmethod
-    def reference(cls) -> CenturyTapeConfig:
+    def reference(cls, *, cut_date: str | None = None) -> CenturyTapeConfig:
         """Every correction off: reproduces the reference builder bit for bit."""
         return cls(
             keep_invalid_as_absent=False,
@@ -198,6 +199,7 @@ class CenturyTapeConfig:
             max_assets_per_session=0,
             bridge=False,
             beta_hedge_targets=False,
+            cut_date=cut_date,
         )
 
     @property
@@ -1123,7 +1125,7 @@ def build_century_tape_v13(
     out_dir = Path(out_dir)
     cent_root = lake_v10_dir / "century_pre2000"
     out_dir.mkdir(parents=True, exist_ok=True)
-    cut_date = CUT_DATES[mkt]
+    cut_date = str(cfg.cut_date) if cfg.cut_date else CUT_DATES[mkt]
     if cfg.bridge and bridge_inputs is None:
         raise ValueError("config.bridge is on but no bridge_inputs were given")
     stats: dict[str, Any] = {}
@@ -1249,7 +1251,7 @@ def build_century_tape_v13(
     dates_sorted = sorted(comb["date"].unique().tolist())
     reg_df = _regime_frame(dates_sorted, lake_v10_dir, mkt, stats, out_dir)
     comb = comb.merge(reg_df, on="date", how="left")
-    era_name = "century_pre2000" if mkt == "US" else "century_pre2006"
+    era_name = "century_pre2000" if cut_date == "2000-01-01" else "century_pre2006"
     if cfg.bridge:
         comb["era"] = np.where((comb["date"] < cut_date).to_numpy(), era_name, "bridge_to_modern")
     else:
@@ -1415,8 +1417,8 @@ ERAS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("bridge", "2000-01-01", SEAL_DATE),
     ),
     "CN": (
-        ("1990-2005", "1990-01-01", "2006-01-01"),
-        ("bridge", "2006-01-01", SEAL_DATE),
+        ("1990-1999", "1990-01-01", "2000-01-01"),
+        ("bridge", "2000-01-01", SEAL_DATE),
     ),
 }
 

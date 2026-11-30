@@ -39,7 +39,7 @@ REAL_DATA = os.environ.get("MARS_TITAN_CENTURY_REAL_DATA", "") == "1" and REAL_L
 real_data = pytest.mark.skipif(not REAL_DATA, reason="set MARS_TITAN_CENTURY_REAL_DATA=1")
 
 US_DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("1998-06-01", "1999-12-31")]
-CN_DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2004-09-01", "2005-12-30")]
+CN_DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("1998-09-01", "1999-12-30")]
 SPLIT_DAY = US_DATES[200]
 CRASH_DAY = US_DATES[210]
 GAP_DAY = US_DATES[150]
@@ -223,7 +223,7 @@ def make_cn_tables(seed: int = 11) -> dict[str, pd.DataFrame]:
     hit = (cn["ticker"] == "000004.SZ") & (cn["session_date"] >= CN_DATES[140])
     cn.loc[hit, "adj_close"] = cn.loc[hit, "adj_close"] * 1.7  # +70 %: over the 50 % limit
     stray = pd.DataFrame(
-        {"ticker": ["000006.SZ"], "session_date": ["2005-06-18"], "adj_close": [9.0]}
+        {"ticker": ["000006.SZ"], "session_date": ["1999-06-19"], "adj_close": [9.0]}
     )  # a Saturday with a single row: not a market session
     cn = pd.concat([cn, stray], ignore_index=True)
     out = {k: v for k, v in base.items() if k not in ("us62", "tape", "port25")}
@@ -386,7 +386,8 @@ def test_all_switches_off_is_bit_identical_to_reference(
 ) -> None:
     lake = us_lake[0] if market == "US" else cn_lake[0]
     ref = build_century_pre2000_panel_v10(lake, tmp_path / "ref", market)
-    new = build_century_tape_v13(lake, tmp_path / "new", market, CenturyTapeConfig.reference())
+    ref_cfg = CenturyTapeConfig.reference(cut_date="2006-01-01" if market == "CN" else None)
+    new = build_century_tape_v13(lake, tmp_path / "new", market, ref_cfg)
     assert ref["sessions"] > 300
     assert sha256_file(Path(new["pt_path"])) == sha256_file(Path(ref["pt_path"]))
     assert sha256_file(Path(new["parquet_path"])) == sha256_file(Path(ref["parquet_path"]))
@@ -516,8 +517,8 @@ def test_cn_calendar_ignores_stray_date_and_long_holidays_keep_target(
 ) -> None:
     man = build_century_tape_v13(cn_lake[0], tmp_path / "cn", "CN", NO_BRIDGE)
     panel = pd.read_parquet(man["parquet_path"])
-    assert "2005-06-18" in man["stats"]["calendar"]["thin_dates_sample"]
-    friday = panel.loc[panel["date"] == "2005-06-17"]
+    assert "1999-06-19" in man["stats"]["calendar"]["thin_dates_sample"]
+    friday = panel.loc[panel["date"] == "1999-06-18"]
     others = friday.loc[friday["asset"] != "000006.SZ"]
     assert len(others) == 19 and bool(np.isfinite(others["target_next_ret_1d"]).all())
     assert np.isnan(friday.loc[friday["asset"] == "000006.SZ", "target_next_ret_1d"].iloc[0])
@@ -973,7 +974,7 @@ def test_bridge_cn(tmp_path: Path) -> None:
         lake, tmp_path / "out", "CN", CenturyTapeConfig(), bridge_inputs=bridge
     )
     payload = _load(Path(man["pt_path"]))
-    assert payload["cut_date"] == "2006-01-01"
+    assert payload["cut_date"] == "2000-01-01"
     assert payload["tape_end_exclusive"] == bridge.first_modern_valid_date
     assert payload["n_bridge_sessions"] == len(bridge.sessions) == 25
     st = man["stats"]["bridge"]["splice_status"]

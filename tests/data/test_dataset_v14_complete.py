@@ -1684,3 +1684,85 @@ def test_colab_bootstrap_dataset_expectations_v14_csr_and_overlay(tmp_path: Path
     (par_dir / "manifest.json").write_text(json.dumps(bad_trav), encoding="utf-8")
     _, trav_probs = dataset_expectations(str(tmp_path), known, 19723)
     assert any("unsafe overlay_dir" in p for p in trav_probs)
+
+
+def test_cn_modern_2000_baostock_direct_prices_zero_gap_zero_jump_causal(tmp_path: Path) -> None:
+    """CN moderno 2000-01-04: zero 2000-2005 NaN gap, zero 2006 scale jump, strict 0.0 leak."""
+    from mars_titan.data.century_tape_v13 import CUT_DATES
+    from mars_titan.data.us_delisted_parity_v14 import load_baostock_trade_dates
+    from scripts.build_modern_panel_v14 import apply_baostock_cn_prices_causal
+    from scripts.materialize_feature_blocks_v13 import CENTURY_CUT_DATE
+
+    # 1. Symmetric 2000-01-01 cut dates across US & CN
+    assert CUT_DATES["CN"] == "2000-01-01"
+    assert CENTURY_CUT_DATE["CN"] == "2000-01-01"
+
+    # 2. BaoStock trade-dates loader defaults to 2000-01-01 (includes 2000-01-04, excludes 1999)
+    bs_raw = tmp_path / "raw"
+    bs_raw.mkdir(parents=True, exist_ok=True)
+    (bs_raw / "trade_dates.csv").write_text(
+        "calendar_date,is_trading_day\n"
+        "1999-12-30,1\n"
+        "2000-01-04,1\n"
+        "2005-12-30,1\n"
+        "2006-01-04,1\n"
+        "2023-12-29,1\n"
+        "2024-01-02,1\n",
+        encoding="utf-8",
+    )
+    dates, _ = load_baostock_trade_dates(tmp_path)
+    assert dates == ["2000-01-04", "2005-12-30", "2006-01-04", "2023-12-29"]
+
+    # 3. Baseline CN blue-chip missing 2000-2005 (indices 0..19) + 6.44x QFQ/HFQ offset on 2006+
+    rng = np.random.default_rng(2000)
+    t_len = 40
+    rets = rng.normal(0.0005, 0.015, size=t_len)
+    true_c = (10.0 * np.exp(np.cumsum(rets))).astype(np.float32)
+    true_o = (true_c * 0.997).astype(np.float32)
+    true_h = (true_c * 1.018).astype(np.float32)
+    true_l = (true_c * 0.982).astype(np.float32)
+    true_v = np.full(t_len, 2_000_000.0, dtype=np.float32)
+
+    hfq = np.float32(6.44)
+    o_bs, h_bs, l_bs, c_bs = true_o * hfq, true_h * hfq, true_l * hfq, true_c * hfq
+    v_bs = true_v / hfq
+    # Also simulate a rare post-2006 interior BaoStock gap at t=30..31
+    o_bs[30:32] = h_bs[30:32] = l_bs[30:32] = c_bs[30:32] = np.nan
+    v_bs[30:32] = 0.0
+
+    # Baseline prepared-v3.1/CN only starts at t=20 (2006-01-04) on QFQ scale (1/6.44x)
+    o_b, h_b, l_b, c_b, v_b = (x.copy() for x in (true_o, true_h, true_l, true_c, true_v))
+    o_b[:20] = h_b[:20] = l_b[:20] = c_b[:20] = np.nan
+    v_b[:20] = 0.0
+
+    o_out, h_out, l_out, c_out, v_out = apply_baostock_cn_prices_causal(
+        o_b, h_b, l_b, c_b, v_b, o_bs, h_bs, l_bs, c_bs, v_bs
+    )
+    # Zero 2000-2005 NaN gap AND zero interior gap!
+    assert np.isfinite(c_out).all()
+    assert np.isfinite(o_out).all() and np.isfinite(h_out).all() and np.isfinite(l_out).all()
+    # Zero 2006-01-04 scale jump & exact log-return parity vs true series!
+    got_lr = np.diff(np.log(c_out.astype(np.float64)))
+    exp_lr = np.diff(np.log(true_c.astype(np.float64)))
+    assert float(np.max(np.abs(got_lr - exp_lr))) < 1e-4
+    # Dollar volume c * v preserved across interior baseline-filled gap t=30..31!
+    assert (
+        float(np.max(np.abs(c_out[30:32] * v_out[30:32] - true_c[30:32] * true_v[30:32]))) < 100.0
+    )
+
+    # 4. Strict 0.0 causality: mutating future t >= 31 cannot affect t <= 30
+    c_b_m, c_bs_m = c_b.copy(), c_bs.copy()
+    c_b_m[31:] *= 5.0
+    c_bs_m[31:] *= 3.0
+    _, _, _, c_out_m, _ = apply_baostock_cn_prices_causal(
+        o_b, h_b, l_b, c_b_m, v_b, o_bs, h_bs, l_bs, c_bs_m, v_bs
+    )
+    assert np.array_equal(c_out[:31], c_out_m[:31])
+
+    # 5. Fallback when ticker is absent from BaoStock (all NaN) preserves baseline unchanged
+    nan_arr = np.full(t_len, np.nan, dtype=np.float32)
+    _, _, _, c_fb, v_fb = apply_baostock_cn_prices_causal(
+        o_b, h_b, l_b, c_b, v_b, nan_arr, nan_arr, nan_arr, nan_arr, np.zeros_like(v_b)
+    )
+    assert np.array_equal(c_fb[20:], c_b[20:])
+    assert np.array_equal(v_fb[20:], v_b[20:])

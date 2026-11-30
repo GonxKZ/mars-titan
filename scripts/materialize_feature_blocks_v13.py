@@ -1248,7 +1248,7 @@ def rescale_invariance_report(
 # Century regime block (historical sessions that precede the modern master index)
 # ---------------------------------------------------------------------------
 
-CENTURY_CUT_DATE: dict[str, str] = {"US": "2000-01-01", "CN": "2006-01-01"}
+CENTURY_CUT_DATE: dict[str, str] = {"US": "2000-01-01", "CN": "2000-01-01"}
 _LEVEL_SUFFIXES: tuple[str, ...] = (
     "ret_1d",
     "ret_5d",
@@ -1414,17 +1414,21 @@ def load_century_sessions(pt_path: Path | str, market: str) -> np.ndarray:
 
     p = refuse_sealed_path(pt_path)
     mkt = str(market).strip().upper()
-    cut = CENTURY_CUT_DATE[mkt]
+    default_cut = CENTURY_CUT_DATE[mkt]
     payload = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
     try:
         if str(payload.get("market", "")).strip().upper() != mkt:
             raise ValueError(f"market mismatch in {p}: {payload.get('market')!r} != {mkt!r}")
+        raw_cut = payload.get("cut_date")
+        cut = str(raw_cut)[:10] if raw_cut else default_cut
         dates = [str(s["date"])[:10] for s in payload["sessions"]]
         day_ints = [s.get("day_int") for s in payload["sessions"]]
     finally:
         del payload
         gc.collect()
-    if any(d >= cut for d in dates):
+    if cut >= PRE_2024_DATE:
+        raise SealViolationError(f"cut_date={cut!r} is on or after {PRE_2024_DATE} in {p}")
+    if any(d >= cut or d >= PRE_2024_DATE for d in dates):
         raise SealViolationError(f"historical session on or after the {cut} cut in {p}")
     epochs = _validate_sessions(iso_dates_to_epoch_days(np.asarray(dates)))
     stored = np.asarray([e if d is None else int(d) for d, e in zip(day_ints, epochs, strict=True)])
@@ -1930,7 +1934,7 @@ def materialize_century_regime(market: str, paths: BlockPaths) -> dict[str, Any]
     checks: dict[str, int] = {}
     as_of_dates = {
         "US": ("1962-06-29", "1989-12-29", "1999-12-31", "2008-10-10", "2020-03-16"),
-        "CN": ("1996-12-16", "2005-12-30", "2006-01-04", "2015-07-08", "2020-02-03"),
+        "CN": ("1996-12-16", "1999-12-30", "2000-01-04", "2015-07-08", "2020-02-03"),
     }[mkt]
     for iso in as_of_dates:
         as_of = int(iso_dates_to_epoch_days([iso])[0])
