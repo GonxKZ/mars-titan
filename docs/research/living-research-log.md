@@ -1579,3 +1579,316 @@ Bajo aislamiento estricto de subproceso nuevo por ensayo (`scripts/run_wave9_ab_
 1. **Alineación post-entrenamiento desde idéntico checkpoint/NPZ padre (`6/6` pares positivos):** en los 6 pares (`500M CN/US`, `1.10B CN`, `F5 CN`, `OMNI CN`, `F3 CN`), el post-entrenamiento causal ajustado estrictamente en `cal` disparó el Sharpe neto 1x en **`+1.334` a `+4.716`**, redujo el `turnover` en **`-40%` a `-57%`**, desplomó el `Session-MAE` por debajo de `Zero` del Entregable 2 (`0.01471181`) en **ambos mercados** (`0.012120` CN, `0.013615` US), y produjo **Sharpe neto 2× positivo** en 4 arquitecturas (`F3 +2.316`, `500M CN +1.322`, `F5 CN +1.286`, `500M US +0.326`).
 2. **Ablación causal JEPA (`M09/M17`, hallazgo honesto negativo/neutro en `CN modern_2000`):** en `F5_apex_synthesis` (`D=512`) y `MARS_TITAN_OMNI` (`D=384`) sobre `CN v10_modern_2000`, el control supervisado `jepa=0` igualó o superó ligeramente en `OOS RankIC` crudo al modelo con JEPA (`+0.04480 vs +0.04440` en `F5`; `+0.04425 vs +0.04219` en `OMNI`). Se registra sin maquillar: el beneficio neto en `CN` provino de la escala (`D=384..512`, `550M`) y de la alineación post-entrenamiento causal, no de JEPA de 3–6 épocas en `CN modern`.
 3. **Límite de presupuesto de 10 h (cobertura pendiente registrada con transparencia):** la ventana de `10.17 h` completó `CN` (`500M`, `1.10B`, `F5`, `OMNI`, `F3`) y `US` (`500M`) sobre `v10_modern_2000` (100% sesiones). Quedan en cola reanudable por `record_id` (`US 1.10B`, brazos `v10_continuo_1926`, y `F1/F2/F4` + `US` de Etapa 2), todos ya validados en pre-flight `ALL_PREFLIGHT_OK`.
+
+
+---
+
+## §22.13 Continuación de la sesión `3882526e` — Dataset v13 completo para el lanzamiento en Colab G4 (2026-11-29, noche)
+
+> Quién escribe: Claude (Fable 5.2), que continúa el trabajo de la sesión de Gemini `3882526e-a6ad-45d5-9f09-259264c1db62` cuando esta se quedó sin cuota. Regla de esta sección: solo hechos comprobados con un comando en esta misma noche; lo que no está comprobado se marca **(pendiente)**. No se borra ni se reescribe nada de las secciones anteriores; las correcciones a lo que la memoria daba por hecho van aquí, con su evidencia.
+
+### 22.13.1 Correcciones a lo que la memoria daba por integrado (comprobado en código y en disco)
+
+1. **«Desde 2000» era en realidad 2015→2023.** Todos los entrenamientos «`v10_modern_2000`» de §22.10–§22.12 leían `multiyear_panel_{MKT}_a0_s2100.pt`, es decir, las últimas 2.100 sesiones (train = 1.606/1.607). En disco había mucho más y se descartaba: US 6.037 sesiones (2000-01-03→2023-12-29) × 4.213 valores; CN 4.372 sesiones (2006-01-04→2023-12-29) × 810. En el brazo «`v10_continuo_1926`» quedaba además un hueco de 16 años (1999→2015).
+2. **Bloques descargados que el entrenamiento nunca leyó:** puentes de cripto (12 columnas BTC/ETH escritas en los dos datasets), barras intradía (60 GB; el adaptador de 10 marcos temporales recibía ceros), la «batería de 40 canales» y QuantMind (figuraban como integrados; no existían como ficheros ni llegaban a ningún modelo).
+3. **Fichero histórico anterior a su propia corrección.** `century_pre2000_sessions_{US,CN}.pt` es del 27-nov; la corrección D01 del constructor (no eliminar las filas sin objetivo antes de normalizar por sesión) entró el 29-nov (commit `6fa1a1ed`). Comprobado en el fichero de CN: 0 claves `y_valid` y 0 filas con objetivo ausente. Todo lo entrenado con el brazo continuo usó, por tanto, un universo diario elegido mirando si la acción tenía precio al día siguiente.
+4. **Rivales en desventaja:** 360 sesiones y 3 épocas fijas frente a 1.606 sesiones nuestras. Se reentrenarán con el mismo dataset completo y la misma regla de parada (22.13.9).
+5. **Memoria del optimizador:** `FactoredCautiousAdamWFP32` guarda `exp_avg` completo: 12 bytes por parámetro (no 8,5). Un modelo de 7,27B necesita ≈ 87 GB solo de parámetros + optimizador.
+
+### 22.13.2 Panel completo v13 (todas las sesiones, todos los valores)
+
+- **Constructor:** `scripts/build_full_history_panel_v13.py`. No modifica el constructor de Gemini (`build_multiyear_panel_from_disk_ro`): lo llama por tramos de tiempo con solape y junta las filas. Motivo: en una sola pasada US necesita ≈ 53 GB de memoria (medido: 17,7 GB de pico para un tramo de 2.005 sesiones × 4.213 valores), inviable con la máquina compartida.
+- **US:** 5 tramos (1.244 sesiones nuevas + 756 de calentamiento + 5 de cola), **T = 6.037 × N = 4.213**, 2.252 s. **CN:** una sola pasada (exacta), T = 4.372 × N = 810, 284 s.
+- **Validación del método por tramos (CN, tramos frente a una pasada, las 4.372 sesiones):** idénticos **bit a bit** `active_mask`, `target_y`, `mod_mask`, `adv_usd`, `realized_vol`, `fund_compact`, `news_compact`, `charts_compact`, `exposures`, `rmt_loadings` y `v2_full_33`. Difieren solo rasgos con memoria larga: 9 de 24 en `base_prices`, 14 de 31 en `d2_asset_31` y 12 de 18 en `d2_regime_18`; diferencia media absoluta entre 1e-6 y 3,7e-4 sobre rasgos de desviación ≈ 1, correlación ≥ 0,999992 en todos. Causas (leídas en `dataset_enrichment_sota.py`): ventanas calculadas con sumas acumuladas (el redondeo depende de dónde empieza la serie y se guarda en `float16`) y estados sin límite de memoria (medias exponenciales, z expansivo, «ha cotizado alguna vez», «desde la última suspensión»).
+- **Decisión declarada:** CN usa el panel de una pasada. US usa el panel por tramos; en esos rasgos concretos no es idéntico bit a bit a una hipotética pasada única (sí lo es en máscaras, objetivos y rasgos de ventana corta). Si la memoria de la máquina lo permite se hará la pasada única de US y se comparará **(pendiente)**.
+
+### 22.13.3 Almacén de sesiones v13 (lo que leerán la DGX y las G4)
+
+- **Código:** `src/mars_titan/data/session_store_v13.py` (almacén), `src/mars_titan/data/dataset_v13.py` (cortes, tramo histórico en flujo, bloques) y `scripts/build_session_store_v13.py` (construcción y verificación). Las sesiones se generan con las funciones de Gemini sin tocarlas (`build_full_history_splits_from_panel` + `attach_external_multimodal_to_splits` + `attach_master_v8_to_splits`), por ventanas, y se guardan en ficheros `.npy` que se leen sin cargarlos en memoria; las columnas que son todo ceros en un tramo no se escriben. Cada sesión se reconstruye idéntica al leerla.
+- **Verificación CN (todas las sesiones, contra el código de referencia ejecutado en una sola pasada):** 4.245 sesiones modernas → **76.410 tensores idénticos byte a byte**; 3.124 sesiones históricas → **53.108 tensores idénticos byte a byte**. Tamaño: 3,4 GB + 172 MB. Lectura medida: 6.456 sesiones/s.
+- **Verificación US:** en curso mientras se escribe esto **(pendiente; ver 22.13.10)**.
+- **Cortes:** los mismos de Gemini (evaluación = últimas 252 sesiones válidas; calibración = 120 anteriores; validación = 120 anteriores). Añadido: **purga de 1 sesión** antes de cada frontera (el objetivo del día t se conoce al cierre de t+1), que no cambia ninguna sesión de evaluación. `purge_sessions=0` reproduce los cortes originales.
+
+### 22.13.4 Hueco de medio año al principio de cada mercado (hallazgo)
+
+- En la materialización original cada acción necesita 63 sesiones de calentamiento de rasgos y 63 del objetivo. Resultado: **las primeras 125 sesiones no tienen ningún objetivo** y se descartan: US 2000-01-03→2000-06-29 (≈ 1.226 valores cotizando, 0 con objetivo; primera sesión válida 2000-06-30) y CN 2006-01-04→2006-07-13 (≈ 392 cotizando; primera válida 2006-07-14). También se descarta 2023-12-29 (su objetivo cae en 2024, sellado) y, en CN, 2019-04-26 (falta la sesión siguiente en la fuente).
+- Sesiones modernas válidas: **US 5.911, CN 4.245** (antes: 2.100 por mercado).
+- El brazo continuo quedaría con ese hueco entre la cinta histórica (que corta el 1-ene de 2000/2006) y la primera sesión válida. Solución en curso: prolongar la cinta histórica, con sus mismos rasgos y objetivo, hasta la víspera de la primera sesión válida **(pendiente)**.
+
+### 22.13.5 Bloques nuevos unidos a cada sesión (cripto dentro de los dos datasets, no aparte)
+
+- Formato común: `blocks/{MKT}/{bloque}/features.npy` (float32), `mask.npy` (uint8), `manifest.json` con calendario y huellas. Se unen por día (y por acción) al leer; lo que no existe llega como 0 con máscara 0, nunca rellenado. Por defecto se añaden a `physics_v4` como `[rasgos | máscara]`, de modo que **todos los modelos y también los rivales reciben exactamente la misma información**; alternativa: claves de los adaptadores de Gemini (`obsessive_quant_features`, `multires_10tf_features`, `quantmind_features`).
+- Materializados esta noche: `crypto_context` (23 canales de mercado cripto: BTC/ETH, amplitud y dispersión de 80 pares, financiación; solo velas con fecha ≤ d−1) y `quant40` (40 indicadores por acción) en US y CN. En cálculo: `intraday_10tf` (10 marcos × 16 medidas por acción y sesión), `quantmind` (14 canales de noticias) y `century_regime`.
+- Comprobación con datos reales (CN): `physics_v4` pasa de 258 a 384 columnas con cripto + 40 indicadores; 13 sesiones de todos los cortes comparadas byte a byte con los ficheros de los bloques; en las sesiones históricas y antes de 2014 el bloque de cripto llega a cero con máscara 0.
+- Un bloque solo se carga en entrenamiento si tiene `VERIFIED.json` (pruebas de causalidad del bloque + cribado de fugas).
+
+### 22.13.6 Cribado de fugas de información, rasgo a rasgo (solo sesiones de entrenamiento)
+
+- Herramienta: `scripts/validate_features_v13.py` (IC de rangos diario de cada canal contra el objetivo de la sesión siguiente, estabilidad por trimestres, cobertura, valores no finitos; nunca lee las sesiones de evaluación).
+- **CN, 3.752 sesiones modernas de entrenamiento, 2.273.216 filas, 469 canales:** **0 canales con |IC| > 0,10** y 0 valores no finitos. Los más fuertes tienen explicación económica conocida y son estables: compuesto de momento a varios horizontes −0,057 (reversión, negativo en el 97 % de los trimestres) y volatilidades realizadas ≈ −0,04 (anomalía de baja volatilidad).
+- **Hallazgo:** la entrada `fundamentals [N, 19]` llega **toda a cero en CN** (la materialización v3.1 apenas tenía fundamentales chinos: 0,71 %). Los fundamentales reales de China (Master v10, 99,89 % de cobertura) sí llegan, pero dentro de `physics_v4`. Se deja como estaba para no alterar los modelos; queda anotado.
+
+### 22.13.7 Cinta histórica 1926–1999 (US) y 1990–2005 (CN): problemas medidos
+
+- Regenerada con el código corregido (D01) en carpeta nueva. CN: 3.207 sesiones desde 1990-12-20 (3.124 con ≥ 16 objetivos), 437 acciones. US: 19.610 sesiones, 26.102 acciones, 20.547.665 filas (pico de memoria 20,1 GB).
+- La cinta 1992–1999 de US (17,1 millones de filas, 26.497 símbolos, incluidas las desaparecidas) usa **precios crudos**. Medido: (a) el filtro de |rentabilidad| ≥ 35 % quita los desdoblamientos 2:1 y 3:1, pero deja pasar como rentabilidades falsas los 3:2, 4:3 y 5:4; (b) al borrar la fila filtrada, el objetivo del día anterior pasa a ser la rentabilidad de dos o más días después; (c) el 23 % de las filas son acciones con cierre previo < 5 $ (saltos ≥ 10 % en el 14 % de los días entre 1 y 5 $ y en el 37 % por debajo de 1 $, por el tamaño mínimo de precio de la época), y el filtro del 35 % es asimétrico para ellas (4,7 % de subidas eliminadas frente a 2,0 % de bajadas por debajo de 1 $).
+- En curso: versión corregida de la cinta (objetivo siempre de la sesión siguiente o ausente; desdoblamientos detectados por hueco de apertura + volumen normal y marcados como ausentes; sin recortar acciones; bandera de calidad por fila) **(pendiente)**.
+
+### 22.13.8 Lo último de los procesos de Gemini (seguían vivos al retomarlo)
+
+- `v12_5__MOE_LOOP_M_MCJEPA__US__v10_modern_2000__jepa2__s42` (135 M de parámetros, 10 épocas de ≈ 15 min, 3,3 GB de memoria de GPU): IC de validación por época 0,0148 / 0,0105 / 0,0153 / 0,0113 / 0,0080 / 0,0164 / 0,0032 / 0,0025 / −0,0040. Resultado en evaluación: modelo pre-entrenado IC = 0,02992, F1 = 0,4612, MCC = 0,0177; con post-entrenamiento alineado IC = 0,03061, F1 = 0,5855, MCC = 0,0171, ECE = 0,04265, CRPS = 0,007598, Sharpe 1x = 2,158. Lectura honesta: el IC de validación cae a partir de la época 6 (sobreajuste); el modelo de 135 M no mejora al de 6–17 M de §22.12 en este recorte de datos.
+- Arena de cripto (CPU), parcial: MASTER 0,0687, iTransformer 0,0530, CompactTransformer 0,0506, PatchTST 0,0483 (IC en evaluación); faltaban TimeMixer y MambaStock.
+
+### 22.13.9 Almacén de EE. UU. verificado y brazo continuo sin hueco (añadido a las 21:45)
+
+- **US moderno:** 5.911 sesiones (2000-06-30→2023-12-28), 15.240.113 filas, 21 GB, construido en 1.040 s por ventanas de 256 sesiones. **Verificación de TODAS las sesiones** contra el código de referencia recalculado en 6 pasadas largas cuyas fronteras no coinciden con las de construcción: **106.398 tensores idénticos byte a byte**; 684 ficheros con huella SHA-256 comprobada.
+- **US histórico (función original con D01, sin tope de acciones):** 19.610 sesiones, 20.265.299 filas, hasta 10.164 acciones en una sesión (antes: tope de 4.213 por orden alfabético). Comprobado contra `prepend_continuous_century_to_splits`: las primeras 13.000 sesiones idénticas byte a byte (221.000 tensores) y las últimas 400 (las más anchas) idénticas en 6.400 tensores; identificadores de las acciones modernas iguales.
+- **Cinta histórica corregida (modo `v13`, `src/mars_titan/data/century_tape_v13.py`), ya montada como `store/{MKT}/century`** (la versión solo-D01 se conserva en `century_gemini_d01`): objetivo = rentabilidad de la **siguiente sesión de mercado** o ausente; desdoblamientos detectados en la cinta cruda marcados como ausentes; sin recortar acciones; y **puente de 125 sesiones** que prolonga la cinta hasta la víspera de la primera sesión moderna válida. Resultado: US 19.737 sesiones (1926-07-01→2000-06-29), 19.677.547 filas con objetivo, hasta 9.854 acciones por sesión; CN 3.277 sesiones (1993-02-09→2006-07-13), 823.512 filas. **El hueco entre la cinta y la primera sesión moderna pasa de 183 días naturales (US) y 197 (CN) a 1 día.** Todas las filas del puente llevan el identificador de la acción moderna.
+- **Tamaño real de los cuatro brazos (sesiones de entrenamiento / validación / calibración / evaluación, con purga de 1 sesión):**
+
+| Brazo | Entrenamiento | Val | Cal | Eval | Filas de entrenamiento |
+|---|---:|---:|---:|---:|---:|
+| CN `v13_moderno_2000` (2006-07→2023) | 3.752 | 119 | 119 | 252 | 2.273.216 |
+| CN `v13_continuo_1926` (1993→2023) | 7.029 | 119 | 119 | 252 | 3.096.728 |
+| US `v13_moderno_2000` (2000-06→2023) | 5.418 | 119 | 119 | 252 | — |
+| US `v13_continuo_1926` (1926→2023) | 25.155 | 119 | 119 | 252 | 32.872.405 |
+
+  Referencia de lo anterior: 1.606/1.607 sesiones de entrenamiento en los brazos «modernos» y 4.730 / 21.217 en los «continuos» (con hueco 1999→2015 y tope de 4.213 acciones).
+
+### 22.13.10 Normalización de los bloques ajustada solo con entrenamiento
+
+- Los canales de los bloques nuevos venían en escalas muy distintas (p. ej. iliquidez de Amihud con desviación 0,002 frente a puntuaciones z con desviación 1). En modo `physics` cada canal se normaliza con **mediana y escala robusta (MAD) calculadas únicamente con sesiones anteriores a la primera de validación** (`scripts/fit_block_scalers_v13.py` → `scaler_train.json` dentro del bloque, atado al SHA-256 del fichero de rasgos: si el bloque cambia, el lector falla cerrado hasta reajustar). Las celdas sin dato siguen siendo 0 exacto con máscara 0. Tests: cambiar cualquier valor desde la frontera en adelante no cambia el normalizador.
+- CN: `crypto_context` 23 canales (22 por MAD, 1 por rango intercuartílico; 3.879 sesiones), `quant40` 34 canales por MAD + 6 sin observaciones (los 6 canales «cripto» del conjunto de 40 solo existen para criptoactivos), `century_regime` 21 canales por MAD.
+
+### 22.13.11 Más controles de fuga, y una fuga real encontrada y corregida
+
+- **Canales de mercado (iguales para todas las acciones del día):** no tienen IC transversal, así que se criban en el tiempo (correlación de rangos entre el canal y la media del objetivo de la sesión siguiente). CN, 148 canales: máximo 0,120 (`macro[1]`), por debajo del umbral de 0,15; los más altos son rentabilidades recientes del índice (continuación diaria del mercado chino), con el mismo signo en el bloque nuevo `century_regime` (`cn_sse_ret_1d` +0,081).
+- **Fuga real en `quant40` (detectada por el agente del bloque al auditarlo):** el volumen del lago está ajustado por desdoblamientos **futuros** (AAPL: ×28), y `kyle_lambda_proxy_21` dependía del nivel del volumen en acciones, así que llevaba dentro los desdoblamientos posteriores. Además, los regularizadores absolutos del conjunto de indicadores «veían» el nivel del precio retroajustado en 7 canales. Corrección sin tocar el código de Gemini: cada acción se rebasa a 100 en su primer cierre y el volumen se escala al revés (el efectivo negociado no cambia); el bloque se regeneró en CN y US. Prueba sobre el bloque final (CN, 280 acciones reales, precio ×7 y volumen ÷7): 0 discrepancias de máscara; 37 canales con diferencia ≤ 3e-8 y el resto solo en un puñado de celdas degeneradas (ventanas de 21 sesiones sin volumen). Con un factor exacto (×2) la diferencia es 0,0 en los 40 canales.
+- **La misma prueba aplicada a los rasgos base de Gemini (D2, muestra real US de 756 sesiones × 111 valores):** ningún rasgo codifica directamente el nivel del precio; con precio ×7 y volumen ÷7 solo se mueven `rank_vel_5_21` y `rank_accel_5_21_63` (≤ 0,25 sobre desviación 1–1,5; efecto de segundo orden de los rangos) y, muy poco, `stock_breadth_x_mom_21` y `stock_vol_term_x_bab`. **Limitación que queda declarada:** el efectivo negociado se calcula con precios retroajustados también por dividendos, de modo que en los años antiguos está algo rebajado en las empresas que después pagaron muchos dividendos; afecta a los rasgos de liquidez (rango de `log_dvol`, Amihud, reversión condicionada a liquidez, pesos del índice). En 2023 (evaluación) el factor es ≈ 1, así que no infla las métricas de evaluación; se corregirá con el efectivo crudo de las barras intradía en la segunda tanda.
+
+### 22.13.12 Defecto encontrado en la campaña anterior: la tasa de aprendizaje se reducía dos veces en los modelos anchos
+
+- `run_dgx_10h_full_dataset_large_models_fp32.py:330` calcula `mup_lr = base_lr_128 · 128/D` y lo pasa como `base_lr_override`; el entrenador lo toma como `base_lr` y `apply_mup_init_and_param_groups(base_width=128, width=D, …)` vuelve a multiplicar por `128/D`. Resultado: las matrices ocultas se entrenaron con LR ∝ (128/D)² (D = 512 → 1/16 de la base en vez de 1/4). **Esto pone en duda la conclusión «más grande no es mejor» de §22.12 para los modelos de familia**: los anchos estaban infra-entrenados por construcción. En el lanzador nuevo la política por defecto aplica la escala una sola vez (`--lr-policy spec`); la antigua queda como `--lr-policy dgx10h` solo para reproducir. A/B de las dos políticas en el ensayo de esta noche **(pendiente)**.
+- Aclaración de tamaños: la configuración etiquetada «7,27B» en la auditoría maestra (d = 2560, 24 expertos) tiene en realidad 9,85B de parámetros; los 7,27B corresponden a d = 2048, L = 12, 22 expertos enrutados (y 4,05B a d = 2048, L = 8, 18 enrutados). La escalera usa estos últimos.
+
+### 22.13.13 V12.7 (lo último que dejó escrito Gemini, nunca ejecutado) ya entrena con el dataset completo
+
+- `scripts/run_v12_7_dfl_sharpe_symplectic_gpu_fp32.py` ampliado sin cambiar su comportamiento por defecto: `--data-root` (lee el almacén v13), `--trials`, parada por paciencia sin tope de épocas (`--max-epochs 0`), reanudación por ensayo, escritura atómica y telemetría por época (pérdida, norma del gradiente media/p95/máx, IC y Sharpe neto de validación, memoria).
+- Lanzado a las 21:41 en la GPU de la DGX (liberada al terminar el proceso de Gemini) con 4 ensayos sobre los brazos modernos v13 sin bloques. Primer dato: `PARETO_APEX` CN (6,125 M de parámetros, 3.752 sesiones de entrenamiento frente a 1.606 antes), época 1: IC de validación 0,04768, Sharpe neto de validación +3,87, 192 s por época, 1,2 GB de memoria de GPU. Resultados finales **(pendiente)**.
+- Nota: el proceso de la arena de cripto de Gemini (PID 653041) está en estado «detenido» desde las 18:54 (su registro no avanza desde PatchTST); no lo he tocado. Sus dos rivales pendientes (TimeMixer, MambaStock) se entrenarán con el lanzador de rivales nuevo.
+
+### 22.13.14 Cinta histórica corregida: cifras antes → después (añadido a las 22:10)
+
+- Código: `src/mars_titan/data/century_tape_v13.py`, `scripts/build_century_tape_v13.py`, 32 tests. Con todos los interruptores apagados reproduce **bit a bit** la función original (SHA-256 idéntico del `.pt` y del parquet en CN entero y en US entero).
+- **Objetivo alineado (corrección 1).** US 1992–1999: 16.558.772 objetivos idénticos, 0 cambian de valor y **818.639 dejan de existir**: 782.557 porque la acción no cotiza en la sesión siguiente (antes recibían la rentabilidad de dos o más sesiones) y 36.082 porque la rentabilidad siguiente es inválida. Los que se pierden eran mucho más ruidosos (desviación 7,52 % y 12,6 % de días con |r| ≥ 10 %, frente a 4,52 % y 4,43 % en los que se conservan). Comprobación independiente: de 19.677.547 objetivos de US, 19.676.238 coinciden exactamente con la rentabilidad de la siguiente sesión del calendario; los 1.309 restantes son la última sesión del puente, comprobados contra los precios modernos (error máximo 1e-8).
+- **Desdoblamientos (corrección 2).** Regla: hueco apertura / cierre previo dentro de −2 %/+5 % de una razón (2:1, 3:1, 4:1, 5:2, 3:2 e inversas), volumen en dólares ≤ 3× la mediana de 21 filas, movimiento dentro del día ≤ 8 %, cierre previo ≥ 5 $ y ≥ 5 barras de 1 minuto. **2.656 eventos marcados** (1.483 de 2:1, 1.008 de 3:2, 101 de 3:1…), de los que 1.756 ya eran inválidos por el filtro del 35 % y **900 son rentabilidades falsas nuevas que se retiran** (todas 3:2). Calibración con verdad-terreno propia (534 símbolos presentes a la vez en la cinta cruda y en el fichero ajustado: 414 desdoblamientos reales): de los 126 que son 3:2 se marcan 99 (79 %) con 1 falso positivo; precisión estimada en toda la cinta ≈ 96 %. De 48 fechas comprobadas contra fuentes públicas (MSFT, CSCO, INTC, AIG, HD, ORCL, DELL, PAYX, YHOO) se marcan 38, y ninguno de 14 desplomes reales verificados (su volumen es 5–29 veces la mediana).
+- **No resuelto y declarado:** las razones 4:3, 5:4, 6:5 y los dividendos en acciones no se distinguen de huecos reales con precio y volumen (precisión 2–8 %), así que quedan como rentabilidades falsas (del orden de cientos); alrededor del 20 % de los 3:2 reales tampoco se marca.
+- **Sin recorte de acciones (corrección 4):** hasta 10.370 acciones en una sesión; las 2.022 sesiones de 1992–1999 superan el antiguo tope de 4.213. De 15,78 millones de filas con precio crudo, el 23,9 % tiene cierre previo < 5 $ (30,1 % de días con |r| ≥ 10 % por debajo de 1 $; 13,6 % entre 1 y 5 $; 2,4 % entre 5 y 20 $; 0,8 % por encima de 20 $): se conservan con bandera de calidad en el parquet.
+- **Puente (corrección 5):** 125 sesiones por mercado; US 161.606 filas (1.163 acciones empalman sus ventanas con la cinta, 53 nuevas, 95 reinician por escala incompatible); CN 55.291 filas (414 / 8 / 23).
+- Construcción de US: 128 s y 19,0 GiB de pico.
+
+### 22.13.15 Bloque intradía de 10 marcos temporales (por primera vez con datos reales)
+
+- `blocks/{MKT}/intraday_10tf`: `features.npy` float32 [T, N, 10, 16] (marcos 1 min, 5 min, 15 min, 30 min, 1 h, 4 h, 1 día, 1 semana, 1 mes, 1 año × 16 medidas) y máscara por marco [T, N, 10]; US 16,28 GB, CN 2,27 GB. Calculador vectorizado nuevo (`src/mars_titan/data/multires_10tf_vectorized_v13.py`), comprobado contra el constructor de referencia de Gemini: **330 pares (acción, sesión) repartidos por todos los años → 52.800 valores idénticos bit a bit**, 0 discrepancias de máscara; 31 tests.
+- Cobertura: CN 72 % de las celdas (18–24 % en 2006–2009, > 70 % desde 2010, 100 % en 2023); US 59 % (33 % en 2000 → 97 % en 2023).
+- **Cuatro desviaciones deliberadas respecto al constructor de referencia, todas para cerrar fugas:** (1) el marco de 1 minuto usa solo la sesión regular; (2) en los 52 cierres anticipados de NYSE (13:00) el lago etiquetaba 13:00–16:00 como sesión regular: se cortan y se reagregan todos los marcos; (3) los marcos de 1 semana, 1 mes y 1 año solo se usan desde el último día laborable del periodo (la referencia usaba la última fecha negociada del valor, lo que delataba suspensiones y el periodo en curso); (4) el VWAP diario se pasa a unidades ajustadas (la referencia mezclaba VWAP crudo con precios ajustados y el canal acababa codificando el factor de ajuste futuro).
+- Cribado: CN 160 canales, máximo |IC| 0,038 (los más fuertes, medidas de volatilidad y rango en marcos largos), 0 banderas; marcado como verificado en CN. US en curso **(pendiente)**. En preparación: trayectorias dentro de la sesión (13 tramos en US, 8 en CN) como bloque `intraday_traj`.
+
+### 22.13.16 Bloque QuantMind (noticias) con datos reales, y dos fallos corregidos en el módulo
+
+- `blocks/{MKT}/quantmind`: 14 canales por acción y sesión (intensidad y signo de seis categorías de evento, tono neto y ráfaga) a partir de 3.188.982 eventos US (FNSPID 2009–2023 y llamadas de resultados 2005–2023) y 45.477 informes de bróker CN (2017–2023). Regla temporal del módulo: una noticia publicada durante la sesión t entra en t+1; fuera de horario, en t+2. Las fichas se validan con el modelo `News` del QuantMind instalado (2.000 + 2.000 fichas reales, 0 diferencias). QuantMind solo aporta el formato de ficha: los 14 números salen del clasificador por palabras clave del proyecto (sin LLM).
+- **Fallos reales del módulo, corregidos con test:** (a) el ticker «ALL» (Allstate) se leía como «todas las acciones» y repartía sus noticias a todo el mercado; (b) las palabras clave saltaban a mitad de palabra («eps» en «PepsiCo», «strike» en «CrowdStrike», «sued» en «Issued»): el 12,6 % de los aciertos de «regulatorio» y el 11,1 % de «conflicto» en 200.000 titulares reales eran falsos.
+- Cobertura: US 6,07 % de todas las celdas (10,1 % de las activas; 0 antes de 2005, 9–21 % entre 2011 y 2019); CN 0,86 % (solo 2017–2023). Celdas que aporta y la máscara de noticias anterior no tenía: US 469.227, CN 15.511.
+- **Lectura honesta del cribado:** 0 fugas, pero los 14 canales casi no predicen nada por sí solos (máximo |IC| 0,0042 en CN y 0,0016 en US). Riesgos anotados: en 2023 el proveedor cambia (muchos más tickers por artículo desde mediados de año y corte el 16-dic), el tono en CN es casi constante (96 % de recomendaciones positivas) y los cables Bloomberg/Reuters 2006–2013 no llevan ticker (552.121 titulares sin usar).
+
+### 22.13.17 Bloques sellados como verificados (estado a las 22:10)
+
+| Bloque | US | CN | Evidencia |
+|---|---|---|---|
+| `crypto_context` (23 canales de mercado) | verificado | verificado | 7 tests de causalidad; truncar el cripto en tres fechas reales no cambia el pasado; coincide con los puentes de Gemini (dif. máx. 5,3e-14); cribado temporal máx. 0,090 / 0,061 |
+| `quant40` (34 canales vivos + 6 solo-cripto apagados) | verificado | verificado | 13 tests; historia truncada y troceo = 0 celdas distintas; invariancia al reescalado; máx. \|IC\| 0,034 / 0,057 |
+| `century_regime` (32 / 21 canales, 1926/1990→2023) | verificado | verificado | 11 tests; recalcular con lo que existía en 5 fechas reales por mercado = 0 celdas distintas; cribado temporal máx. 0,089 / 0,094 |
+| `quantmind` (14 canales) | verificado | verificado | 66 tests; causalidad con datos reales en dos cortes; máx. \|IC\| 0,0016 / 0,0042 |
+| `intraday_10tf` (160 canales) | en curso | verificado | 31 tests; 52.800 valores bit a bit; máx. \|IC\| 0,038 (CN) |
+
+  Las 111 pruebas de los bloques las he repetido yo además de los agentes (111 passed). Cada `VERIFIED.json` guarda las huellas de los ficheros, del normalizador y el resultado del cribado; si un fichero cambia, el sello deja de valer.
+- `physics_v4` con los cuatro primeros bloques: CN 258 → 426 columnas; US 253 → 443.
+
+### 22.13.18 Lanzador único y kernels propios en la GPU de la DGX (primer ensayo)
+
+- `scripts/run_family_campaign_v13_fp32.py` + `src/mars_titan/training/campaign_v13/` (86 tests): colas por nodo (f1–f5 y DGX), recibos por intento, relevo con parada al final de época, contador de CCU, recuperación ante falta de memoria, escalera de tamaño, telemetría por pasos (pérdida y componentes, gradientes, pesos, tasa de aprendizaje, memoria) y puerta de kernels. Ensayo en seco en la GPU real (sm_121): sale con 0; 136 trabajos planificados para el nodo F3.
+- **Tabla de kernels propios medida en la DGX (N = 810, D = 512):** activos con paridad correcta `k1_assoc_delta_scan` (62×), `k2_unitary_rotor` (14,5×), `k3_xsec_robust_loss` (13,4×), `k5_birkhoff_attnres_mix` (3,6×), `k7_residual_add_rmsnorm` (1,7×), `bk_neuromod_update` (3,1×), `bk_soft_moe_combine` (1,2×) y `bk_pinball_crps` (1,1×). Fuera: `k4_rmsnorm_silu_gate` (error máximo 5,7e-6 frente a un umbral absoluto de 5e-6, con error relativo 9,5e-8: es el umbral, en revisión), `bk_zscore_clip` (error relativo 0,176: en investigación; mientras tanto se usa la ruta de referencia), `k6_rmsnorm_fp32` y `hw_pt1_huber_update` (medidos más lentos). **Aviso de método:** estas aceleraciones se midieron con otro entrenamiento ocupando la GPU y cambian mucho entre repeticiones (p. ej. k1 62× → 34×, `bk_pinball` 1,1× → 8,1×); la puerta se está cambiando para medir una sola vez por campaña con la GPU en exclusiva y reutilizar la decisión. Las cifras definitivas serán las de la prueba en la G4.
+- La puerta funciona en modo fallo cerrado: el primer intento del A/B de tasa de aprendizaje no arrancó porque `bk_zscore_clip` no pasaba la paridad; relanzado con `--allow-kernel-fallback` (queda en el recibo).
+
+### 22.13.19 V12.7 con todas las sesiones: primer resultado completo
+
+- `v12_7__DFL_SHARPE_PARETO_APEX__CN__v13_moderno_2000__s42` (6,125 M de parámetros, 3.752 sesiones de entrenamiento, sin bloques, parada por paciencia en la época 5, mejor época 2): **modelo pre-entrenado IC = 0,04273 y Sharpe neto 1x = 4,992; con post-entrenamiento alineado IC = 0,04201, F1 = 0,4789, MCC = 0,0231, ECE = 0,03212, CRPS = 0,006157, Sharpe 1x = 5,341, Sharpe con coste doble = 4,07, caída máxima 2,71 %, MAE por sesión 0,012117.**
+- Comparación con lo anterior en CN (mismas 252 sesiones de evaluación): el mejor Sharpe 1x alineado de §22.12 era 3,88 (`F3_apex_synthesis`) y con coste doble 2,32. Cautelas: una sola semilla y 252 días (el error típico de un Sharpe anual de 5 con un año de datos es ≈ 1), y el IC (0,042) sigue por debajo del de MASTER en CN (0,062–0,064 medido por Gemini con otro recorte de datos); la comparación limpia llegará con los rivales reentrenados sobre el mismo dataset.
+- Nota para la tabla de 22.13.9: el brazo US `v13_moderno_2000` tiene 13.194.858 filas de entrenamiento.
+
+### 22.13.20 Sexto bloque, intento de pasada única y manifiesto de subida (añadido a las 22:55)
+
+- **`intraday_traj` (trayectorias dentro de la sesión):** [T, N, S, 6] con S = 13 tramos de 30 min en US y 8 en CN (rentabilidad, rango, desviación del VWAP, cuota de volumen, desequilibrio y saltos por tramo); el último tramo que entra es el que termina en el cierre (15:30–16:00 en US, sin la subasta; 14:30–15:00 en CN). 18.390 valores idénticos a la referencia en 330 pares reales; mutar o truncar el futuro no cambia el pasado. Cribado: máx. |IC| 0,028 (CN) y 0,016 (US), 0 banderas. **Con esto son seis los bloques verificados en los dos mercados**; `physics_v4` pasa a 719 columnas en US y 667 en CN.
+- **Comprobación independiente desde las velas crudas:** `btc_preopen_ret_1d` de la sesión d coincide con la rentabilidad logarítmica de la vela de BTC del día d−1 en 12 sesiones al azar (error máximo 6,4e-10); nunca con la del propio día.
+- **Pasada única del panel de US (para tener también idénticos bit a bit los rasgos de memoria larga):** intentada a las 22:02 con vigilante de memoria. Completó el cálculo de los rasgos D2 sobre las 6.037 × 4.213 celdas en 1.418 s (mínimo 21 GB libres en la máquina), pero al guardar el fichero intermedio la memoria libre bajó a 6 GB y el vigilante la detuvo, como estaba previsto. No se perdió nada más que ese intento. El constructor ya no escribe ese fichero intermedio (`--skip-chunk-pt`) y queda armado un reintento que solo arranca si hay ≥ 80 GB libres durante 3 minutos antes de las 02:30. **Mientras tanto el panel vigente de US es el de tramos (22.13.2), con su diferencia declarada.**
+- **Manifiesto de subida a Drive:** 1.772 ficheros, 60,47 GiB (almacenes moderno e histórico de US y CN, seis bloques por mercado y rejilla), cada uno con su SHA-256. Velocidad de subida medida de la conexión: ≈ 26 MB/s. La subida espera la autorización de Drive del usuario.
+
+### 22.13.21 Datos externos: qué se ha bajado y qué significa (segunda tanda)
+
+- **FinMultiTime (lo pidió el usuario) ya estaba dentro:** los 20.414 ficheros fuente que declara la base del proyecto (`prepared-v3.1`) son idénticos byte a byte a los de FinMultiTime descargados ahora de HuggingFace. Integrarlo de nuevo sube la cobertura en 0. La cobertura de noticias por empresa del panel (6,57 % de los días-acción en US) es exactamente la de FinMultiTime; uniendo el FNSPID del lago (que es lo que usa el bloque `quantmind`) sube al 10,87 %.
+- **Defecto de la fuente ya usada:** en 93 tickers de US (de «A» a «AFG») el 62 % de las noticias de FinMultiTime llevan un cuerpo de texto que no corresponde a su titular, y el 37 % de esos textos citan un año al menos dos posterior. **Prueba dirigida de fuga** sobre las 181.889 filas de entrenamiento afectadas con noticia observada: el IC de los 17 canales derivados de noticias frente al objetivo del día siguiente es como máximo 0,008 (error típico 0,0023), igual que en las 6,4 millones de filas limpias (máximo 0,007). No hay fuga medible; se deja como está y queda en la lista de limpieza (sustituir por FNSPID).
+- **Empresas desaparecidas de US:** gratis y sin cuenta solo se cubren las bajas de 2014 a 2023: WIKI Prices (dominio público, 3.199 símbolos hasta 2018-03, 736 desaparecidos fuera de nuestro universo) y DoltHub `stocks` (CC BY-SA, 16.099 símbolos 2011–2023, 5.050 desaparecidos, sin ajustar). **Para 2000–2013 no hay nada gratuito** (Lehman, Bear Stearns, Enron, WorldCom… no están en ninguna fuente abierta; de 428 salidas del S&P 500 entre 1996 y 2013, 228 no tienen precios). Hace falta WRDS/CRSP o una clave de Tiingo.
+- **Cripto:** Binance Vision completo y verificado contra sus sumas (47.220 ficheros, 0 fallos): 476 pares al contado y 265 perpetuos, diario y 1 hora, más financiación, hasta 2023-12. Permite rehacer los agregados de `crypto_context` con todos los pares vivos en cada fecha (hoy usan 80 pares elegidos por estar vivos a finales de 2023: sesgo de supervivencia declarado).
+- **China:** BaoStock da las 5.333 acciones A (236 excluidas de bolsa entre 1999 y 2023) con diario desde 1990; la descarga va a 10 KB/s y tardará alrededor de un día (servicio `external-v13-baostock`). Control con nuestros 810 valores: 99,92 % de las rentabilidades coinciden a menos de 5 puntos básicos.
+- Nada de esto entra en el dataset de lanzamiento; las especificaciones de ingesta están en el informe del agente y los datos en `external_v13/` (11,7 GB).
+
+### 22.13.22 Auditoría maestra ejecutada sobre resultados anteriores + V12.7 nuevo (comprobación de que la cadena funciona)
+
+- `run_master_38metrics_9robustness_and_7b_probe_fp32.py --skip-7b-probe` sobre una carpeta que reúne los resultados de Gemini y los NPZ nuevos de V12.7: termina con código 0. US: 27 modelos nuestros frente a 12 rivales, 240 sesiones de evaluación (995.956 observaciones): marcador 38/41 (3 empates, 0 derrotas); conjunto apilado IC = 0,04491, F1 = 0,543, MCC = 0,0289, ECE = 0,0266, CRPS = 0,007225, Sharpe 1x = 6,19, 2x = 5,49. CN: 37 modelos (incluye los dos V12.7 nuevos) frente a 12 rivales (194.235 observaciones): marcador 27/41 (2 empates, 12 derrotas); IC = 0,06938, F1 = 0,456, MCC = 0,0351, ECE = 0,0042, CRPS = 0,006156, Sharpe 1x = 5,54, 2x = 4,67. Cripto: 23/41 con Sharpe 1x = −2,01 (negativo) y ECE = 0,215.
+- **Cómo leerlo sin engañarse:** el «marcador» compara un conjunto apilado de decenas de modelos nuestros con cada rival por separado, y los rivales están entrenados con 360 sesiones y 3 épocas. No es todavía una comparación equitativa. La auditoría de cierre añadirá el mejor modelo individual (elegido en validación) contra cada rival, el conjunto de rivales, la lista de modelos descartados por no alinear y la corrección por número de ensayos, con rivales reentrenados sobre el dataset v13.
+- **V12.7 `SYMP_MOE` CN (16,8 M, v13 moderno, sin bloques):** pre-entrenado IC = 0,04123, Sharpe 1x = 4,18; alineado IC = 0,03987, F1 = 0,487, MCC = 0,0221, ECE = 0,0342, CRPS = 0,006265, Sharpe 1x = 4,56, 2x = 3,47, caída máxima 2,53 %. Mejor época la primera (IC de validación 0,049 → 0,046 → 0,042 → 0,016).
+- **V12.7 `PARETO_APEX` US (6,1 M, 5.418 sesiones de entrenamiento), en curso:** IC de validación por época 0,0291 / 0,0327 / 0,0317; Sharpe neto de validación 7,09 / 8,79 / 5,96; 6–10 min por época con la GPU compartida.
+
+### 22.13.23 V12.7 en US y una cautela de fondo sobre todos los Sharpe del proyecto (añadido a las 23:05)
+
+- **V12.7 `PARETO_APEX` US (6,1 M, 5.418 sesiones de entrenamiento, sin bloques, 5 épocas, mejor la 2):** modelo pre-entrenado IC = 0,02853, Sharpe 1x = 0,399, 2x = −12,6, rotación diaria 0,695, ECE = 0,215; con post-entrenamiento alineado IC = 0,01832, F1 = 0,5955, MCC = 0,0006, ECE = 0,0323, CRPS = 0,007529, **Sharpe 1x = 8,80, 2x = 5,96**, caída máxima 1,4 %, rotación 0,175, MAE por sesión 0,013614. El cuarto ensayo (`SYMP_MOE` US) se aplazó para dejar la GPU a la cola de ensayos del lanzador.
+- **Lectura honesta de ese 8,8:** la alineación sube el Sharpe casi solo por recortar la rotación un 75 % (el modelo sin alinear pierde con coste doble), mientras el IC baja de 0,029 a 0,018 y el MCC queda en cero. Un Sharpe diario por encima de 2 es señal de alarma por definición y exige explicación; la explicación está en cómo se mide (punto siguiente), no en una fuga detectada.
+- **Qué se predice exactamente (comprobado contra los precios, 5 valores):** el objetivo es la rentabilidad **residual de apertura a cierre de la sesión siguiente** (correlación 0,70–0,83 con apertura→cierre de t+1, ≈ 0 con el hueco nocturno; media ≈ 0; para SPY vale exactamente 0, es decir, en US se descuenta el propio SPY). Es ejecutable (se entra en la apertura), pero:
+  1. La «rentabilidad de cartera» que usan todas las métricas es Σ pesos × residual intradía: la parte de mercado está quitada por construcción (cobertura gratuita) y **la rentabilidad nocturna de las posiciones no se cuenta**.
+  2. El coste se cobra solo sobre el cambio de pesos entre días (10 puntos básicos en US, 20 en CN). Eso corresponde a mantener las posiciones de un día para otro; si en cambio se abriera y cerrara cada día, el coste real sería el doble de la exposición bruta diaria (≈ 20 pb/día en US), que se come cualquier ventaja de este tamaño.
+  3. Por tanto los Sharpe de 4–9 de esta sección y de las anteriores **no son Sharpe invertibles**; valen para comparar modelos y rivales entre sí con la misma vara. En la evaluación del miércoles se añadirán dos lecturas más duras para todos los modelos y rivales: (a) coste de ida y vuelta diario, y (b) posiciones mantenidas con la rentabilidad residual nocturna incluida.
+- **Rivales con el dataset v13 (primeras cifras reales, CPU, semilla 42):** Ridge en US moderno con 4 bloques: IC val/cal/eval = 0,0343 / 0,0308 / **0,0498**; Ridge CN: 0,0573 / 0,0424 / 0,0314; LightGBM CN (regla de parada completa): 0,0639 / 0,0522 / 0,0391; DLinear CN (2 épocas): 0,0499 / 0,0401 / 0,0398. **Aviso:** con todos los datos y los bloques nuevos los rivales también suben (el Ridge de US supera en IC de evaluación al mejor modelo individual anterior, 0,0413); ganarles exigirá más que antes. Kronos (modelo fundacional de velas) se entrenó con datos hasta junio de 2024, incluidos NASDAQ y Shanghái: ha visto nuestro periodo de evaluación y la comparación con él no es limpia (le favorece).
+- Lanzador de rivales: `scripts/run_rivals_v13_fp32.py` (17 rivales: Zero, Ridge, boosting, LightGBM, XGBoost, DLinear, LSTM, GRU, Transformer, MASTER propio, iTransformer, PatchTST, TimeMixer, MambaStock, **MASTER oficial** y **Kronos** sin ajuste y con ajuste fino), misma regla de parada para todos, mismos bloques y mismo formato de salida que nuestros modelos; 47 tests. Ruta de GPU sin probar todavía.
+
+### 22.13.24 Almacén de EE. UU. exacto (panel de una sola pasada) — sustituye al de tramos (30-nov, 03:45)
+
+- A las 23:55, con 80 GB libres, se lanzó sola la pasada única del panel de US (sin el fichero intermedio que había agotado la memoria en el primer intento): **T = 6.037 × N = 4.213 en 675 s**, código de salida 0.
+- **Comparación pasada única (referencia) frente a tramos, las 6.037 sesiones:** idénticos bit a bit `active_mask`, `target_y`, `mod_mask`, `adv_usd`, `realized_vol`, `fund_compact`, `news_compact`, `charts_compact`, `exposures`, `rmt_loadings` y `v2_full_33`. Distintos solo los rasgos de memoria larga, igual que en CN: 10 de 24 en `base_prices` (diferencia media 1e-5…6e-4; el peor, el índice 16, con el 12,7 % de celdas por encima de 1e-3), 18 de 31 en `d2_asset_31` (media ≤ 3,7e-4) y 12 de 18 en `d2_regime_18`. Las diferencias empiezan en la sesión 1.244 (primer límite de tramo); las 1.244 primeras son idénticas.
+- **Almacén moderno de US reconstruido desde la pasada única** y verificado otra vez entero contra el código de referencia: 5.911 sesiones, **106.398 tensores idénticos byte a byte**, 684 ficheros con huella comprobada. Respecto al almacén por tramos solo cambian 4 claves (`prices`, `physics_v4`, `macro`, `high_snr_context`) en 35 de 38 trozos; el resto de ficheros tiene la misma huella. Los metadatos (dimensiones, tickers, rejilla) son idénticos, así que el tramo histórico y los seis bloques no cambian.
+- **Desde las 03:45 el dataset de lanzamiento usa el almacén exacto en los dos mercados**; el de tramos se conserva aparte (`store/US/modern_chunked_w756`, `panels/US_chunked_w756`). Cribado de fugas repetido sobre el almacén exacto de US con los seis bloques: 0 banderas; bloques vueltos a sellar. Única consecuencia sobre resultados ya anotados: el V12.7 `PARETO_APEX` US de 22.13.23 se entrenó con el almacén por tramos (se repetirá en la campaña).
+
+### 22.13.25 Ensayo general nocturno en la DGX con el lanzador único (resultados reales, una GPU compartida con otros trabajos)
+
+| Trabajo (CN moderno, v13) | Semilla | Épocas | IC pre → alineado | Sharpe 1x pre → alineado | Notas |
+|---|---|---:|---|---|---|
+| `F5_apex_synthesis` D=512, LR «spec» (muP una vez) | 42 | 3 | 0,0311 → 0,0348 | −1,80 → 3,09 | validación 0,1434; 30,5 M parámetros; 4 bloques |
+| `F5_apex_synthesis` D=512, LR «dgx10h» (doble escala) | 42 | 3 | 0,0284 → 0,0351 | −1,20 → 3,50 | validación 0,1325 |
+| `V12_6_DUALPATH` (8,6 M) | 42 / 101 / 7 | 1 | 0,0425 / 0,0211 / 0,0468 → 0,0561 / 0,0212 / 0,0546 | → 3,32 / 1,19 / 2,65 | 6 bloques; tope de tiempo del ensayo |
+| `V12_7_DFL_PARETO_APEX` (6,3 M) | 42 / 101 / 7 | 4–5 | 0,0563 / 0,0213 / 0,0444 → 0,0533 / 0,0214 / 0,0466 | 5,51 / 4,12 / 5,03 → 7,05 / 4,79 / 7,78 | 6 bloques |
+| `F1_apex_synthesis` D=1280 (96,8 M) | 42 | 1 | 0,0318 → 0,0372 | 1,35 → 5,09 | pausa a mitad y reanudación correctas |
+| `V12_5_SYMPLECTIC_FISHER_MCJEPA` S (17 M) | 42 | — | — | — | no pasó del pre-entrenamiento en 1,8 h (GPU compartida; ver 22.13.26) |
+
+Lectura honesta:
+1. **A/B de la tasa de aprendizaje** (mismo modelo, semilla, datos y 3 épocas): la política corregida gana en validación (0,1434 frente a 0,1325) y en IC del modelo pre-entrenado (0,0311 frente a 0,0284, +9,4 %); tras la alineación quedan empatadas. Con una semilla y 3 épocas (ninguna convergió) la ventaja es modesta: se mantiene la corregida por defecto y el A/B se repetirá con más épocas en la campaña.
+2. **La semilla manda más que casi todo lo demás:** con el mismo modelo y datos, el IC va de 0,021 a 0,056 según la semilla (y la semilla 101 sale mal en dos arquitecturas distintas). Ninguna comparación de esta memoria con una sola semilla distingue diferencias menores que eso. La campaña entrena 3 semillas por modelo y la evaluación usará medias e intervalos.
+3. **Los bloques nuevos parecen ayudar** (misma semilla 42, `PARETO_APEX` CN, 1 época): IC de validación 0,0654 con los seis bloques frente a 0,0477 sin ellos; IC en evaluación 0,0563 frente a 0,0457. Es una semilla: la ablación por bloque con 3 semillas está en la cola.
+4. **El pre-entrenamiento JEPA de `F1` a D=1280 colapsó** (rango efectivo 8,6 sobre 1.280; en `F5` D=512 fue 248): el ancho que propone la fórmula de calibración de Gemini para el dataset completo (1.280–2.048 en todas las familias; 97–490 M de parámetros) es probablemente excesivo para CN. Cambio: la escalera de tamaños prueba ahora **el ancho recomendado, la mitad y la cuarta parte** (p. ej. 1.280 / 640 / 256) y decide la validación, en vez de tres anchos vecinos del recomendado.
+5. El punto de control de gradiente (ahorra memoria a cambio de tiempo, mismos gradientes) estaba activo por defecto desde D=384 con picos de memoria de solo 4–8 GB: ahora empieza apagado y solo lo enciende la guarda de memoria si un paso no cabe.
+
+### 22.13.26 Comprobación de que no se pierden los tiempos de Gemini (misma máquina, mismo modelo)
+
+- **Camino de datos** (`PARETO_APEX` 6,1 M, CN, una época, seguidos): cargador de Gemini (1.606 sesiones en memoria) 60,8 s → **35,2 ms por sesión**; almacén v13 en disco sin bloques (3.752 sesiones) 135,7 s → **35,1 ms por sesión**; almacén v13 con los seis bloques 96,5 s → 24,9 ms por sesión (la carga de la máquina bajó entre medias: la variación por carga es mayor que cualquier diferencia entre caminos). El almacén en disco y la unión de bloques no añaden coste medible.
+- **V12.5 S (17 M) por el lanzador, GPU en exclusiva:** 1,63–1,70 pasos/s en el pre-entrenamiento MC-JEPA en CN (8 sesiones por paso; una época de 3.752 sesiones ≈ 281 s). Referencia de Gemini con el mismo modelo en US (sesiones seis veces más anchas): 171–180 s por época de 1.607 sesiones = 1,14 pasos/s. Coherente: no hay regresión.
+- **Causa de la lentitud del ensayo nocturno (0,37–0,49 pasos/s, 3–4 veces menos):** dos entrenamientos compartían la GPU sin pasar por el servicio CUDA MPS del proyecto (`mars-titan-mps.service`, ya instalado). Sin MPS los procesos se turnan la GPU y cada cambio de contexto cuesta. **Regla desde ahora:** en la DGX todo proceso de GPU va por ese MPS (o solo); en las G4 el arranque exige MPS si hay más de un proceso por GPU.
+- Coste por paso de las familias (para planificar): `F5` D=512 0,87–1,18 s por paso de 2 sesiones (GPU compartida); `F1` D=1280 0,66 s por paso; son modelos gobernados por Python (≈ 700 lanzamientos de kernel por paso), así que el rendimiento en la G4 saldrá de varios procesos por GPU con MPS, a medir en la prueba.
+
+### 22.13.27 Kernels propios medidos con la GPU en exclusiva (DGX, sm_121, 18 formas: N = 810 y 4.158; D = 256…2.048)
+
+| Kernel | Activo en | Aceleración mín / mediana / máx |
+|---|---|---|
+| `k1_assoc_delta_scan` | 18/18 | 35,4× |
+| `k2_unitary_rotor` | 18/18 | 9,2 / 24,6 / 34,5× |
+| `k3_xsec_robust_loss` | 18/18 | 1,8 / 6,4 / 11,0× |
+| `k4_rmsnorm_silu_gate` | 17/18 | 0,63 / 1,44 / 2,23× (apagado solo en 810×256, donde es más lento) |
+| `k5_birkhoff_attnres_mix` | 18/18 | 2,6 / 4,7 / 7,1× |
+| `k6_rmsnorm_fp32` | 18/18 | 1,1 / 1,9 / 2,8× |
+| `k7_residual_add_rmsnorm` | 18/18 | 0,89 / 1,34 / 1,74× |
+| `bk_zscore_clip`, `bk_soft_moe_combine`, `bk_pinball_crps`, `bk_neuromod_update` | 18/18 | 1,0–1,3× (hasta 3,7× el último) |
+| `hw_pt1_huber_update` | 1/18 | 0,67–0,79×: en esta GPU es más lento que la referencia, se usa la referencia |
+
+Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, que no se habían ejecutado antes en GPU). Los dos «fallos de paridad» de la primera tabla (22.13.18) eran del arnés de medida, no de los kernels: un umbral absoluto demasiado justo en `k4` y una comparación mal condicionada en `bk_zscore_clip`; corregidos con test. La decisión se mide una vez por campaña con la GPU libre y la reutilizan todos los procesos y relevos. En la G4 se medirá su propia tabla.
+
+### 22.13.28 Inicio de la campaña real en la DGX y estado de la subida (04:10)
+
+- **Rivales con el dataset completo (nodo DGX, 160 trabajos, 3 procesos por MPS, hasta el miércoles 14:00):** Ridge, MASTER oficial y propio, GRU, LSTM, Transformer, DLinear, iTransformer, PatchTST, TimeMixer, MambaStock, LightGBM, XGBoost, Kronos (sin ajuste y con ajuste fino) y Zero; los cuatro brazos; mismos seis bloques, misma purga y misma regla de parada que nuestros modelos; semillas 42, 101 y 7 en los neuronales. Primeros datos: prueba de GRU en GPU (CN, 1 época) IC de validación 0,0591; pausa y reanudación correctas.
+- **Sesiones iniciadas por el usuario** (Drive con permiso mínimo y CLI de Colab); saldo leído: 3.016,65 unidades de cómputo (el tope de la campaña sigue siendo 2.000). Subida a Drive en curso a ≈ 40 MB/s; el manifiesto (1.772 ficheros, 60,47 GiB, SHA-256 de cada uno) se sube el último, tras comprobar todo con `rclone check`.
+
+### 22.13.29 Subida del dataset a Drive: límite del cliente compartido de rclone, causa y solución (30-nov, 04:20–06:23)
+
+- **Síntoma.** La subida fichero a fichero (1.772 ficheros, 60,47 GiB) pasó de 28–40 MiB/s a menos de 1 MiB/s hacia las 04:30, con 806 ficheros (38,35 GiB) ya en Drive.
+- **Causa medida.** Google responde `403 Quota exceeded for quota metric 'Queries' … per minute per project` al identificador de cliente compartido de rclone (lo usan todos los usuarios de rclone del mundo; rclone avisa de que se retira en 2026). No depende de nuestro tráfico. Medidas de las 05:20–06:02: 8 de 24 listados pasan a la primera (≈ 60 % por petición); un fichero mínimo tarda 20 s con 5 reintentos; el **cierre de una subida troceada** falla de forma sistemática (14 reintentos seguidos en 107 s para un paquete de 1,4 GiB cuyos trozos intermedios subían a 42 MiB/s), y la **subida en una sola petición** pasa: 150 MiB en 9 s sin reintentos. rclone reintenta como mucho cada 16 s por proceso.
+- **Solución aplicada.**
+  1. El dataset viaja en **32 paquetes tar + zstd** (`scripts/pack_dataset_bundles_v13.py`): 60,47 GiB → 25,92 GiB (×2,33; las matrices float32 comprimen ×1,9–2,5 y las máscaras y bloques dispersos ×15 a más de ×100), agrupados por unidad (`store/US/modern`, `blocks/CN/quant40`, …) para poder pedir solo una parte. Empaquetar: 2 min 43 s. Verificación de cada miembro de cada paquete, byte a byte, contra `MANIFEST.v3.sha256`: 0 problemas (4 min).
+  2. Subidas siempre en una sola petición (`--drive-upload-cutoff` mayor que el fichero), también las de resultados de los nodos (`RCLONE_DRIVE_UPLOAD_CUTOFF=4G` en el arranque), y varios procesos rclone en paralelo.
+  3. El arranque de Colab detecta `BUNDLES.json`, baja solo los paquetes pedidos (`V13_DATA_GROUPS`), comprueba el SHA-256 de cada paquete, extrae en paralelo y **vuelve a calcular el SHA-256 de cada fichero contra el manifiesto**: los paquetes son solo transporte. Un paquete ya presente en la caché de la VM (empujado por ssh desde la DGX; 5,9 MiB/s medido) no se vuelve a bajar, y aun así se comprueba.
+- **Estado final (06:23):** 32/32 paquetes en Drive, `rclone check` sin diferencias; manifiesto e índice publicados (el manifiesto v3 solo difiere del v2 en los 6 sellos `VERIFIED.json` de US). El árbol fichero a fichero, incompleto (806 ficheros), queda en Drive sin uso.
+- **Riesgo que queda:** las subidas de resultados de los nodos siguen pasando por ese cliente compartido. Recomendación pendiente de decidir por Gonzalo: crear un identificador de cliente de Google Drive propio (5–10 min en la consola de Google Cloud) para tener cuota propia.
+
+### 22.13.30 Prueba real en una G4 de Colab (05:06–06:35; 17,2 CCU contando la T4 de sondeo)
+
+- **Concesión:** `503 Service Unavailable` en seis intentos seguidos durante 35 min (04:30–05:05) y concedida al séptimo; una T4 se concedía al instante, así que era falta de G4 libres, no la cuenta. El vigilante reintenta desde ahora cada 5 min como máximo.
+- **Máquina:** 48 vCPU (AMD EPYC 9B45), 176 GiB de RAM, 236 GB de disco, RTX PRO 6000 Blackwell Server Edition (97.887 MiB, sm_120, controlador 580.82.07). **Tarifa leída: 11,20 CCU/h** (las referencias eran 6,4–8,7).
+- **Arranque completo de un nodo nuevo con el dataset entero: 11 min 11 s.** Credencial, cesión y código 53 s; entorno (`uv sync --locked`, torch 2.14.0+cu130, triton 3.8.0) 27 s; descarga de 25,92 GiB y extracción a 60,47 GiB 7 min 16 s (la extracción, 171 s; un paquete llegó tarde a Drive y costó un reintento de 43 s); SHA-256 de los 1.772 ficheros en 9 s con 48 hilos, 0 problemas; FP32 estricto comprobado; librería nativa restaurada de Drive (compilada la primera vez en 65 s); MPS arrancado.
+- **Kernels propios en sm_120** (GPU sola, 18 formas: N = 810 y 4.158; D = 256…2.048; todas las paridades pasan):
+
+| Kernel | Activo en | Aceleración mín / mediana / máx |
+|---|---|---|
+| `k1_assoc_delta_scan` | 18/18 | 20,3× |
+| `k2_unitary_rotor` | 18/18 | 7,9 / 8,9 / 24,1× |
+| `k3_xsec_robust_loss` | 18/18 | 1,7 / 6,1 / 10,4× |
+| `k4_rmsnorm_silu_gate` | 16/18 | 0,90 / 0,98 / 1,94× (apagado en 810×1024 y 810×1280) |
+| `k5_birkhoff_attnres_mix` | 18/18 | 1,9 / 2,0 / 4,8× |
+| `k6_rmsnorm_fp32` | 18/18 | 1,4 / 1,6 / 2,5× |
+| `k7_residual_add_rmsnorm` | 18/18 | 1,29 / 1,43 / 1,46× |
+| `bk_pinball_crps`, `bk_soft_moe_combine` | 18/18 | 1,11–1,17× y 0,98–0,99× |
+| `bk_zscore_clip`, `bk_neuromod_update` | 9/18 y 8/18 | 0,88–0,93× y 0,93–1,11×: apagados donde son más lentos |
+| `hw_pt1_huber_update` | 0/18 | 0,67–0,81×: más lento que la referencia en esta GPU, se usa la referencia |
+
+- **Caudal con varios procesos por GPU (MPS, CN moderno, modelos reales, pasos por segundo de cada proceso):**
+
+| Trabajo | 8 procesos | 19 procesos |
+|---|---:|---:|
+| `V12_5_BASE_NO_INNOV` (17 M, 8 sesiones por paso) | 2,20 | 1,14 |
+| `V12_5_SYMPLECTIC_FISHER` | 2,04 | 1,00 |
+| `V12_5_…_MCJEPA`, pre-entrenamiento | 1,67 | 0,74 |
+| `V12_6_DUALPATH` | 1,67 | 0,86 |
+| `V12_7_DFL_PARETO_APEX` | 4,25 | 1,76 |
+| `V12_7_DFL_SYMP_MOE` | 1,33 | 0,55 |
+| `F3_apex_synthesis`, pre-entrenamiento JEPA | 35,7 | 15,7 |
+
+  Lectura: con 2,4 veces más procesos cada uno va al 45 %, es decir, **el caudal total no sube: la GPU se satura con unos 8 entrenamientos** (son modelos de muchos kernels pequeños; la GPU marca 100 % de uso con 225–260 W de 600). Con 8 a la vez, cada uno va igual o más rápido que uno solo en la DGX con la GPU en exclusiva (1,63–1,70 pasos/s el MC-JEPA), así que **una G4 equivale a unas 8–10 DGX en exclusiva** para estos modelos. Los 48 vCPU no son el límite.
+- **EE. UU. frente a China (8 procesos):** la línea V12.5 va a 1,5–2,4 pasos/s también en US moderno y continuo (sesiones cinco veces más anchas): el coste es de lanzamiento de kernels, no de cálculo. Una época de V12.5 S ≈ 3,5 min en CN moderno, ≈ 6 min en US moderno y ≈ 26 min en US continuo.
+- **Escalera de tamaños V12.5 (GPU sola, CN moderno, pre-entrenamiento MC-JEPA):**
+
+| Tamaño | Parámetros totales / activos | Pasos/s | Memoria reservada | Fase de pre-entrenamiento (8 épocas), proyección |
+|---|---|---:|---:|---:|
+| `S_17M` | 17,0 M / 6,4 M | 2,38 | 0,6 GiB | 0,44 h |
+| `M_135M` | 135,6 M / 41,2 M | 0,96 | 2,8 GiB | 1,09 h |
+| `L_1_1B` | 1.031,5 M / 238,8 M | ≈ 0,30 | 16 GiB en los primeros pasos | 3,31 h |
+| `XL_4B` | 4.047,8 M / 826,5 M | ≈ 0,15 | 62,6 GiB en los primeros pasos, 78 GiB en régimen | 6,56 h |
+| `XXL_7_27B` | 7.269,2 M / 1.229,4 M | — | **no cabe**: pesos 27,1 + gradientes 27,1 + primer momento del optimizador 27,1 = 81,2 GiB, un paso reservó 78,9 GiB (más del 90 % del presupuesto de 83,1 GiB) | — |
+
+  Lectura honesta: **el modelo de 7,27B no se puede entrenar en FP32 estricto en una GPU de 96 GB con este optimizador**; 4B cabe justo y cuesta unas 7 h solo de pre-entrenamiento en el brazo más pequeño. La escalera completa de 17 M a 4B se entrena en una G4 dedicada sobre CN moderno (22.13.31); en los demás brazos no cabe en 48 h.
+- **Parada pedida por el operador:** los trabajos de la línea V12 pausaron en su frontera de época y los cortos terminaron (`V12_6_DUALPATH` 1 época en 461 s; `V12_7_DFL_PARETO_APEX` 4 épocas en 488 s); los de familia no llegaron a su frontera en los 10 min de gracia y se cortaron. No se pierde nada guardado: reanudan desde el último punto de control (el pre-entrenamiento JEPA se guarda entero al terminar y cada época supervisada al cerrarse). Límite conocido: en cada relevo, un trabajo de familia puede perder la época o el pre-entrenamiento en curso.
+- **Subida periódica de resultados durante la saturación de Drive:** 79 ficheros confirmados en 86 s y 156 en la segunda (funciona, más lento).
+- **Fallos encontrados en la prueba y corregidos con test:** (1) la puerta de kernels contaba el servidor MPS como «otro proceso» y por eso no apagaba los kernels más lentos que la referencia: ahora lo ignora, y el umbral pasa de 5 % a 3 % más lento con el intervalo entero por debajo; (2) una escalera reanudada sin candidatos vivos daba `list index out of range`: ahora falla limpio; (3) la orden por ssh con un proceso en segundo plano deja ocupado el único canal ssh de la sesión (Colab solo admite una conexión ssh por máquina): las órdenes largas van por fichero de guion con `nohup`.
+
+### 22.13.31 Reparto de la campaña con la tarifa real (decidido el 30-nov a las 07:00 con lo medido)
+
+- **Cuentas:** 2.000 CCU de tope − 18 gastadas en las pruebas = 1.982. A 11,20 CCU/h son 177 horas de G4: **no caben 5 G4 × 48 h (2.688 CCU)**. Regla del plan aplicada: tantas G4 como quepan 48 h completas (3 = 1.613 CCU) y el resto en una G4 parcial.
+- **Tres G4 de 48 h, 8 procesos cada una, con las cinco familias** (una G4 aloja las colas de dos familias en una sola cola: niveles de prioridad estrictos y familias alternadas, opción `--extra-nodes`): G4-1 = F1 Titans + F2 Holográfico (132 trabajos); G4-2 = F3 MMARRS + línea V12 + F4 Cognitivo (204); G4-3 = F5 Apex + 3MEM + OMNI (144). Orden dentro de cada cola, sin cambios: campeón en los cuatro brazos → semillas del campeón en CN → variaciones en CN → variaciones en US → resto de semillas.
+- **Una cuarta G4, parcial (≈ 27 h, ≈ 300 CCU), dedicada a la escalera de tamaños 17 M → 135 M → 1,1B → 4B** en CN moderno, con la GPU sola y el límite por tramo subido a 9 h para que 4B no quede descartado por lento; 7,27B queda anotado como «no cabe». En la G4-2 la escalera se excluye (`--skip`) para no duplicarla.
+- **DGX:** sigue con los rivales sobre el dataset completo (a las 06:14, los 11 tipos de rival ya entrenados en CN moderno con la semilla 42, y Ridge en los cuatro brazos).
+- **Lo que no cabe, dicho con números:** 480 trabajos de familia en 3 × 8 = 24 huecos durante 48 h son 1.152 horas-hueco; solo los brazos de US continuo (25.155 sesiones por época) piden varias horas por trabajo. Se completarán los campeones y, por orden, las variaciones que quepan; lo demás queda guardado para reanudar.
+
+### 22.13.32 Ensayo del vigilante con Colab real, correcciones y puertas (30-nov, 06:47–08:40)
+
+- **Tres ensayos completos con el vigilante real y una T4 (1,7 CCU en total).** Colab negó la L4 y la T4 de memoria alta (`Service Unavailable`) y concedió la T4 estándar: el vigilante registró el rechazo, reintentó y siguió. Lo que quedó comprobado con el servicio real y no solo con dobles: crear la sesión, subir arranque y credencial, preparar (código, entorno, datos de China en paquetes verificados, FP32 estricto, caché de Triton, librería nativa recompilada porque la guardada era de la G4, MPS), lanzar, latidos, subidas periódicas, **relevo** (petición de parada a las 0,53 h, resultados confirmados en Drive, sesión cerrada y segunda sesión creada), **restauración en la segunda sesión: 48 ficheros, 0 faltan, 0 cambiados**, continuación con el gasto anterior ya contado, parada pedida por el operador y cierre de todas las sesiones. El vigilante leyó además la tarifa real (1,24 CCU/h la T4) y avisó de que no coincidía con la configurada; el tope por gasto real leído de la cuenta está activo.
+- **Fallos que sacó el ensayo y su corrección (con test):**
+  1. Con una GPU que no es la del perfil, la puerta de kernels rechaza todos los trabajos (correcto: no se entrena sin los kernels propios), pero el nodo se daba por «completado». Ahora, si no se ha entrenado nada y hay fallos, el estado es `all_jobs_failed` y el vigilante lo trata como fallo del nodo.
+  2. Al ser relevada por otra sesión, la máquina anunciaba «relevada» antes de borrar la credencial, y el seguimiento podía rearrancar el supervisor justo cuando terminaba: reordenado y cerrado (6 repeticiones seguidas sin fallo).
+  3. El lanzador se reserva un margen de dos horas de gasto: un ensayo con tope muy bajo para solo, sin gastar (anotado para futuros ensayos).
+- **Puertas ejecutadas sobre el trabajo de v13:** `ruff check` limpio; `ruff format` limpio en todo lo nuevo (el único fichero que no lo cumple, `quantmind_knowledge_enrichment_v11.py`, ya no lo cumplía en HEAD y no se ha reformateado por ser de Gemini); `bash -n` del arranque; pruebas: datos v13 277 (3 omitidas), lanzador de campaña 104, familia + rivales 60, vigilante + arranque 61 (1 omitida: falta el módulo `zstandard` en el Python del sistema de la DGX; ese camino se ejercitó de verdad en Colab), batería final tras los últimos cambios 129 (1 omitida); `node --test site/tests/modules.test.mjs` correcto. No hay pruebas marcadas `cuda` en estas suites. Las pruebas de campaña están pensadas para ejecutarse con la GPU oculta (`CUDA_VISIBLE_DEVICES=""`); con la GPU de la DGX a la vista 17 fallan porque piden el perfil de la G4. **No se ha ejecutado la suite completa del repositorio en esta ronda** (en HEAD ya fallaban 2 pruebas de `test_learning_hold_guard.py` y varios módulos de `tests/data` no se importan por faltar `protego` en este intérprete).
+- **Commits locales (sin subir a GitHub):** `5030e635` datos v13 y paquetes, `3653684f` datos externos, `366aef23` rivales, `2cef6f36` entrenadores V12, `c2abd274` lanzador de campaña, `6506053a` vigilante, arranque y cuadernos.
+- **Lo que hay en Drive para el lanzamiento:** código `code/v13-20261130/repo.tar.gz` (SHA-256 `2961bac2e7b2…`), `MANIFEST.sha256`, `BUNDLES.json` y 32 paquetes (25,92 GiB), todo comprobado con `rclone check`.
+- **Gasto de pruebas y ensayos:** 18,95 CCU (saldo 3.016,65 → 2.997,70).

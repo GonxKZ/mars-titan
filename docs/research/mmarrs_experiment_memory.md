@@ -211,3 +211,35 @@
   - **CN `MARS_TITAN_1B_FP32` (`1.095,478M`, `20.960 MB` VRAM, `1.606` sesiones):** pretrain `IC +0.03235 / SR1x -2.208` → **posttrain alineado `IC +0.03737` (`Δ=+0.00502`), `SR1x +0.105` (`Δ=+2.313`), `SessMAE 0.012120`**.
   - **US `MARS_TITAN_500M_FP32` (`550.187M`, `11.160 MB` VRAM, `1.607` sesiones × `4.213` tickers):** pretrain `IC +0.02227 / SR1x -1.784` → **posttrain alineado `SR1x +2.932` (`Δ=+4.716`), `SR2x +0.326`, `MaxDD 2.74%`, `SessMAE 0.013615` (`-7.46%` vs `Zero` E2 `0.01471181`)**.
 - **Pendiente explícito por presupuesto de 10 h (reanudable vía `record_id`):** `US 1.10B`, brazos `v10_continuo_1926`, y `F1/F2/F4` + `US` de Etapa 2 (todos validados en pre-flight `ALL_PREFLIGHT_OK`).
+
+
+---
+
+## §22.13 Dataset v13 completo y continuación de V12.7 (`2026-11-29`, noche; detalle en `living-research-log.md` §22.13)
+
+- **Dataset v13 (lo que entrenan la DGX y las G4):** todas las sesiones y todos los valores, verificado byte a byte contra el código de referencia. US moderno 5.911 sesiones × hasta 4.171 valores (2000-06-30→2023-12-28, 15,24 M de filas; 106.398 tensores idénticos) e histórico 19.737 sesiones (1926→2000-06-29, hasta 9.854 valores por sesión, sin tope); CN moderno 4.245 sesiones (76.410 tensores idénticos) e histórico 3.277 (1993→2006-07-13). Brazos: `v13_moderno_2000` y `v13_continuo_1926` (sin hueco entre cinta y panel: 1 día). Antes: 2.100 sesiones por mercado (2015→2023) y hueco 1999→2015.
+- **Bloques nuevos, unidos por día a cada sesión con máscara y normalización ajustada solo con entrenamiento:** `crypto_context` (23), `quant40` (34 vivos), `century_regime` (32 US / 21 CN, 1926/1990→2023), `quantmind` (14), `intraday_10tf` (10 marcos × 16). Todos con pruebas de causalidad y cribado de fugas (0 canales con |IC| > 0,10; 0 canales de mercado con correlación temporal > 0,15).
+- **Código:** `scripts/build_full_history_panel_v13.py`, `scripts/build_session_store_v13.py`, `src/mars_titan/data/{session_store_v13,dataset_v13,century_tape_v13,crypto_context_v13,multires_10tf_vectorized_v13,quantmind_block_v13}.py`, `scripts/{fit_block_scalers,validate_features,mark_block_verified,report_dataset_coverage}_v13.py`, lanzador `scripts/run_family_campaign_v13_fp32.py`.
+- **V12.7 (pérdida orientada a la decisión, Sharpe neto) con todas las sesiones, CN `PARETO_APEX` 6,1 M:** pre-entrenado `IC +0.04273 / SR1x +4.992` → alineado `IC +0.04201 / SR1x +5.341 / SR2x +4.07 / MaxDD 2.71% / F1 0.4789 / MCC +0.0231 / ECE 0.0321 / CRPS 0.006157 / SessMAE 0.012117` (una semilla; rivales pendientes de reentrenar con el mismo dataset).
+- **Lo último de la sesión anterior:** `v12_5 MOE_LOOP_M` US 135 M: pre `IC +0.02992`, alineado `IC +0.03061 / F1 0.5855 / SR1x +2.158`; el IC de validación cae desde la época 6.
+
+### Añadidos al cementerio de errores (causa raíz, para no repetir)
+
+- **Entrenar «desde 2000» con un panel de 2.100 sesiones:** el nombre del brazo no garantiza el contenido; comprobar siempre primera y última fecha y nº de sesiones del propio split.
+- **Escala muP aplicada dos veces** (`base_lr_override = base·128/D` + `apply_mup_init_and_param_groups`): los modelos anchos entrenaron con LR ∝ (128/D)²; cualquier comparación de tamaños hecha así no vale.
+- **Fichero de datos anterior a la corrección del código que lo genera** (cinta histórica del 27-nov frente a D01 del 29-nov): regenerar siempre tras corregir y guardar la huella del código en el manifiesto.
+- **Objetivo calculado tras borrar filas inválidas** (`shift(-1)` sobre filas filtradas): el «día siguiente» pasa a ser varios días después; marcar como ausente, no borrar.
+- **Precios crudos como si fueran ajustados** (cinta 1992–1999): los desdoblamientos 3:2, 4:3 y 5:4 pasan el filtro del 35 % como rentabilidades falsas.
+- **Rasgos que dependen del nivel de precio o de volumen retroajustado** (volumen ×28 en AAPL por desdoblamientos futuros; VWAP crudo con OHLC ajustado; regularizadores absolutos): probar siempre la invariancia a reescalar precio ×k y volumen ÷k.
+- **Palabras reservadas en datos reales** («ALL» como comodín frente al ticker de Allstate) y palabras clave a mitad de palabra en clasificadores de noticias.
+- **Medir aceleraciones de kernels con la GPU compartida:** el microbenchmark cambia varias veces de valor entre repeticiones; medir en exclusiva y reutilizar la decisión.
+
+### Hipótesis abiertas que deja esta sesión
+
+1. Con la tasa de aprendizaje corregida, ¿los modelos anchos (D ≥ 512) superan a los de D = 128–256? (A/B en curso con `F5_apex_synthesis` D = 512 en CN.)
+2. ¿Cuánto aporta cada bloque nuevo? (ablación por bloque con el mismo modelo y semilla; el cribado sugiere que intradía y los 40 indicadores aportan señal y QuantMind casi ninguna por sí solo.)
+3. ¿El tramo histórico corregido y sin tope ayuda o perjudica frente al brazo moderno, a igualdad de fechas de evaluación?
+4. ¿El Sharpe de V12.7 se mantiene con más semillas, en US y con coste doble, y frente a los rivales entrenados con el mismo dataset?
+5. Segunda tanda de datos: efectivo negociado crudo (sin el factor de dividendos futuros), empresas desaparecidas 2000–2023, todas las acciones A de China y todos los pares de cripto.
+
+- **30-nov, madrugada (detalle en `living-research-log.md` §22.13.29–22.13.32).** Dataset v13 en Drive como 32 paquetes tar+zstd (60,47 → 25,92 GiB), verificados byte a byte contra el manifiesto por fichero; causa del atasco de subida: cupo del cliente compartido de rclone (se resuelve con subidas en una sola petición). Prueba real en G4: 11,20 CCU/h, 48 vCPU, 176 GiB; arranque completo de nodo en 11 min; la GPU se satura con ~8 entrenamientos (una G4 ≈ 8–10 DGX en exclusiva para estos modelos); EE. UU. va a la misma velocidad por paso que China en la línea V12; escalera V12.5: 17 M, 135 M, 1,1B y 4B caben (4B ≈ 78 GiB), **7,27B no cabe en 96 GB en FP32 estricto**. Reparto decidido: 3 G4 × 48 h con las cinco familias (F1+F2, F3+V12+F4, F5+3MEM+OMNI) y una G4 parcial para la escalera en CN moderno. Ensayo real del vigilante con relevo y restauración correcto.
