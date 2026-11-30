@@ -35,6 +35,9 @@ _REGENERATION = node(
     "training/test_prediction_regeneration.py",
     "test_regeneration_stops_while_the_learning_hold_blocks",
 )
+_RIVAL_UNITS = node(
+    "models/test_rivals_v13.py", "test_fitting_units_refuse_under_the_learning_hold"
+)
 
 GUARDS = {
     "scripts.run_window_variant:main": (
@@ -124,6 +127,18 @@ GUARDS = {
         "qlib_native_validation",
     ),
     "mars_titan.models.baselines.session_ridge:fit": ("session_ridge",),
+    # Rivales V13 (#rivals_v13): lanzador, motor común y unidades de ajuste de cada familia.
+    "scripts.run_rivals_v13_fp32:main": (
+        node("models/test_rivals_v13.py", "test_the_launcher_refuses_under_the_learning_hold"),
+    ),
+    "mars_titan.models.rivals_v13.engine:run_rival": (
+        node("models/test_rivals_v13.py", "test_run_rival_refuses_under_the_learning_hold"),
+    ),
+    "mars_titan.models.rivals_v13.torch_rivals:WindowTorchRival.train_unit": (_RIVAL_UNITS,),
+    "mars_titan.models.rivals_v13.master_official:MasterOfficialRival.train_unit": (_RIVAL_UNITS,),
+    "mars_titan.models.rivals_v13.tabular:RidgeRival.fit_once": (_RIVAL_UNITS,),
+    "mars_titan.models.rivals_v13.tabular:BoostingRival.train_unit": (_RIVAL_UNITS,),
+    "mars_titan.models.rivals_v13.kronos:KronosFineTuneRival.train_unit": (_RIVAL_UNITS,),
     # Corpus, búsquedas y campañas de referencia.
     "mars_titan.training.reference_run:run_reference_case": ("reference_run",),
     "mars_titan.training.reference_search:run_search": ("reference_search",),
