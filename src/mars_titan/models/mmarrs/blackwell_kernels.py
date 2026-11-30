@@ -146,9 +146,9 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         SAVE_STATS: tl.constexpr,
         ACC_DTYPE: tl.constexpr,
     ):
-        """Normalización transversal 2D-coalescida `(BLOCK_N, BLOCK_F)` con Welford de Chan."""
-        pid_f = tl.program_id(0)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        """Normalización transversal 2D `(BLOCK_N, BLOCK_F)` con Welford rápido (1 launch)."""
+        pid_f = tl.program_id(0).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
@@ -157,7 +157,7 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         mean = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
         m2 = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
         for n_start in range(0, n_rows, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < n_rows
             mask = n_mask[:, None] & f_mask[None, :]
             x_raw = tl.load(
@@ -166,21 +166,18 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
                 other=0.0,
             )
             x = x_raw.to(ACC_DTYPE)
-            cnt_b = tl.sum(n_mask.to(ACC_DTYPE), axis=0)
-            safe_cb = tl.where(cnt_b > zero, cnt_b, one)
-            mean_b = tl.sum(tl.where(mask, x, zero), axis=0) / safe_cb
+            cnt_b = tl.minimum(BLOCK_N, n_rows - n_start).to(ACC_DTYPE)
+            inv_cb = one / tl.where(cnt_b > zero, cnt_b, one)
+            mean_b = tl.sum(tl.where(mask, x, zero), axis=0) * inv_cb
             diff_b = tl.where(mask, x - mean_b[None, :], zero)
             m2_b = tl.sum(diff_b * diff_b, axis=0)
 
             new_cnt = cnt + cnt_b
-            safe_nc = tl.where(new_cnt > zero, new_cnt, one)
+            inv_nc = one / tl.where(new_cnt > zero, new_cnt, one)
             delta = mean_b - mean
-            mean = tl.where(cnt_b > zero, mean + delta * (cnt_b / safe_nc), mean)
-            m2 = tl.where(
-                cnt_b > zero,
-                m2 + m2_b + delta * delta * (cnt * cnt_b / safe_nc),
-                m2,
-            )
+            w_b = cnt_b * inv_nc
+            mean = tl.where(cnt_b > zero, mean + delta * w_b, mean)
+            m2 = tl.where(cnt_b > zero, m2 + m2_b + delta * delta * (cnt * w_b), m2)
             cnt = new_cnt
 
         safe_cnt = tl.where(cnt > zero, cnt, one)
@@ -188,20 +185,24 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         x = mean
         eps_s = tl.full([], eps, x.dtype)
         clip_t = tl.full([], clip_val, x.dtype)
-        inv_std_s = one / tl.sqrt(var + eps_s)
+        if ACC_DTYPE == tl.float64:
+            inv_std_s = one / tl.sqrt(var + eps_s)
+        else:
+            inv_std_s = tl.rsqrt(var + eps_s)
         if SAVE_STATS:
             tl.store(mean_ptr + f_offs, mean, mask=f_mask)
             tl.store(inv_std_ptr + f_offs, inv_std_s, mask=f_mask)
 
         # Pasada 2: reutiliza `inv_std_s` izado fuera del bucle (cero sqrt redundante)
         for n_start in range(0, n_rows, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < n_rows
             mask = n_mask[:, None] & f_mask[None, :]
             x_raw = tl.load(
                 x_ptr + n_offs[:, None] * stride_n + f_offs[None, :] * stride_f,
                 mask=mask,
                 other=0.0,
+                eviction_policy="evict_first",
             )
             x_tile = x_raw.to(ACC_DTYPE)
             z = (x_tile - mean[None, :]) * inv_std_s[None, :]
@@ -227,10 +228,10 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         BLOCK_F: tl.constexpr,
         ACC_DTYPE: tl.constexpr,
     ):
-        """Split-N Pasada 1: estadísticas parciales Chan-Welford 2D-coalescidas (`>=188` CTAs)."""
-        pid_f = tl.program_id(0)
-        pid_s = tl.program_id(1)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        """Split-N Pasada 1: estadísticas parciales Chan-Welford rápidas 2D-coalescidas."""
+        pid_f = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(1).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         s_start = pid_s * rows_per_split
         s_end = tl.minimum(s_start + rows_per_split, n_rows)
@@ -241,7 +242,7 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         mean = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
         m2 = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
         for n_start in range(s_start, s_end, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < s_end
             mask = n_mask[:, None] & f_mask[None, :]
             x = tl.load(
@@ -249,43 +250,47 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
                 mask=mask,
                 other=0.0,
             ).to(ACC_DTYPE)
-            cnt_b = tl.sum(n_mask.to(ACC_DTYPE), axis=0)
-            safe_cb = tl.where(cnt_b > zero, cnt_b, one)
-            mean_b = tl.sum(tl.where(mask, x, zero), axis=0) / safe_cb
+            cnt_b = tl.minimum(BLOCK_N, s_end - n_start).to(ACC_DTYPE)
+            inv_cb = one / tl.where(cnt_b > zero, cnt_b, one)
+            mean_b = tl.sum(tl.where(mask, x, zero), axis=0) * inv_cb
             diff_b = tl.where(mask, x - mean_b[None, :], zero)
             m2_b = tl.sum(diff_b * diff_b, axis=0)
 
             new_cnt = cnt + cnt_b
-            safe_nc = tl.where(new_cnt > zero, new_cnt, one)
+            inv_nc = one / tl.where(new_cnt > zero, new_cnt, one)
             delta = mean_b - mean
-            mean = tl.where(cnt_b > zero, mean + delta * (cnt_b / safe_nc), mean)
-            m2 = tl.where(
-                cnt_b > zero,
-                m2 + m2_b + delta * delta * (cnt * cnt_b / safe_nc),
-                m2,
-            )
+            w_b = cnt_b * inv_nc
+            mean = tl.where(cnt_b > zero, mean + delta * w_b, mean)
+            m2 = tl.where(cnt_b > zero, m2 + m2_b + delta * delta * (cnt * w_b), m2)
             cnt = new_cnt
 
         tl.store(part_mean_ptr + pid_s * n_cols + f_offs, mean, mask=f_mask)
         tl.store(part_m2_ptr + pid_s * n_cols + f_offs, m2, mask=f_mask)
 
     @triton.jit
-    def _cross_sectional_zscore_merge_stats_kernel(
+    def _cross_sectional_zscore_apply_kernel(
+        x_ptr,
+        out_ptr,
         part_mean_ptr,
         part_m2_ptr,
         mean_ptr,
         inv_std_ptr,
         n_rows,
         n_cols,
+        stride_n,
+        stride_f,
         rows_per_split,
         n_splits,
+        clip_val: tl.constexpr,
         eps: tl.constexpr,
+        BLOCK_N: tl.constexpr,
         BLOCK_F: tl.constexpr,
         ACC_DTYPE: tl.constexpr,
     ):
-        """Split-N Fusión: combina `n_splits` parciales en `mean` e `inv_std` exactos (1x/col)."""
-        pid_f = tl.program_id(0)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        """Split-N Pasada 2 fusionada: fusiona `n_splits` parciales en registros + normaliza."""
+        pid_f = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(1).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
@@ -300,58 +305,36 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
             pm = tl.load(part_mean_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
             pm2 = tl.load(part_m2_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
             new_cnt = cnt + cnt_s
-            safe_nc = tl.where(new_cnt > zero, new_cnt, one)
+            inv_nc = one / tl.where(new_cnt > zero, new_cnt, one)
             delta = pm - mean
-            mean = tl.where(cnt_s > zero, mean + delta * (cnt_s / safe_nc), mean)
-            m2 = tl.where(
-                cnt_s > zero,
-                m2 + pm2 + delta * delta * (cnt * cnt_s / safe_nc),
-                m2,
-            )
+            w_s = cnt_s * inv_nc
+            mean = tl.where(cnt_s > zero, mean + delta * w_s, mean)
+            m2 = tl.where(cnt_s > zero, m2 + pm2 + delta * delta * (cnt * w_s), m2)
             cnt = new_cnt
 
         safe_cnt = tl.where(cnt > zero, cnt, one)
         var = m2 / safe_cnt
         eps_s = tl.full([], eps, ACC_DTYPE)
-        inv_std_s = one / tl.sqrt(var + eps_s)
-        tl.store(mean_ptr + f_offs, mean, mask=f_mask)
-        tl.store(inv_std_ptr + f_offs, inv_std_s, mask=f_mask)
+        if ACC_DTYPE == tl.float64:
+            inv_std = one / tl.sqrt(var + eps_s)
+        else:
+            inv_std = tl.rsqrt(var + eps_s)
+        if pid_s == 0:
+            tl.store(mean_ptr + f_offs, mean, mask=f_mask)
+            tl.store(inv_std_ptr + f_offs, inv_std, mask=f_mask)
 
-    @triton.jit
-    def _cross_sectional_zscore_apply_kernel(
-        x_ptr,
-        out_ptr,
-        mean_ptr,
-        inv_std_ptr,
-        n_rows,
-        n_cols,
-        stride_n,
-        stride_f,
-        rows_per_split,
-        clip_val: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        BLOCK_F: tl.constexpr,
-        ACC_DTYPE: tl.constexpr,
-    ):
-        """Split-N Pasada 2: normalización + recorte 2D-coalescidos con `inv_std` izado."""
-        pid_f = tl.program_id(0)
-        pid_s = tl.program_id(1)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
-        f_mask = f_offs < n_cols
-        mean = tl.load(mean_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
-        inv_std = tl.load(inv_std_ptr + f_offs, mask=f_mask, other=1.0).to(ACC_DTYPE)
         clip_t = tl.full([], clip_val, ACC_DTYPE)
-
         s_start = pid_s * rows_per_split
         s_end = tl.minimum(s_start + rows_per_split, n_rows)
         for n_start in range(s_start, s_end, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < s_end
             mask = n_mask[:, None] & f_mask[None, :]
             x_raw = tl.load(
                 x_ptr + n_offs[:, None] * stride_n + f_offs[None, :] * stride_f,
                 mask=mask,
                 other=0.0,
+                eviction_policy="evict_first",
             )
             x = x_raw.to(ACC_DTYPE)
             z = (x - mean[None, :]) * inv_std[None, :]
@@ -379,21 +362,21 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         BLOCK_F: tl.constexpr,
         ACC_DTYPE: tl.constexpr,
     ):
-        """Backward analítico 2D-coalescido de `zscore + clip` para `n_splits == 1`."""
-        pid_f = tl.program_id(0)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        """Backward analítico 2D-coalescido de `zscore + clip` para `n_splits == 1` (1 launch)."""
+        pid_f = tl.program_id(0).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         mean = tl.load(mean_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
         inv_std = tl.load(inv_std_ptr + f_offs, mask=f_mask, other=1.0).to(ACC_DTYPE)
         clip_t = tl.full([], clip_val, ACC_DTYPE)
+        inv_n = one / tl.maximum(tl.full([], n_rows, ACC_DTYPE), one)
 
         sum_u = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
         sum_uz = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
-        cnt = zero
         for n_start in range(0, n_rows, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < n_rows
             mask = n_mask[:, None] & f_mask[None, :]
             idx = n_offs[:, None] * stride_n + f_offs[None, :] * stride_f
@@ -404,20 +387,20 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
             u = tl.where(mask & in_bounds, dy, zero)
             sum_u = sum_u + tl.sum(u, axis=0)
             sum_uz = sum_uz + tl.sum(u * z, axis=0)
-            cnt = cnt + tl.sum(n_mask.to(ACC_DTYPE), axis=0)
 
-        safe_cnt = tl.where(cnt > zero, cnt, one)
-        mean_u = sum_u / safe_cnt
-        mean_uz = sum_uz / safe_cnt
+        mean_u = sum_u * inv_n
+        mean_uz = sum_uz * inv_n
 
         for n_start in range(0, n_rows, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < n_rows
             mask = n_mask[:, None] & f_mask[None, :]
             idx = n_offs[:, None] * stride_n + f_offs[None, :] * stride_f
-            x_raw = tl.load(x_ptr + idx, mask=mask, other=0.0)
+            x_raw = tl.load(x_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first")
             x = x_raw.to(ACC_DTYPE)
-            dy = tl.load(grad_out_ptr + idx, mask=mask, other=0.0).to(ACC_DTYPE)
+            dy = tl.load(
+                grad_out_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(ACC_DTYPE)
             z = (x - mean[None, :]) * inv_std[None, :]
             in_bounds = (z > -clip_t) & (z < clip_t)
             u = tl.where(in_bounds, dy, zero)
@@ -448,9 +431,9 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         ACC_DTYPE: tl.constexpr,
     ):
         """Split-N Backward Pasada 1: sumas parciales `u` y `u*z` 2D-coalescidas."""
-        pid_f = tl.program_id(0)
-        pid_s = tl.program_id(1)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        pid_f = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(1).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         zero = tl.full([], 0.0, ACC_DTYPE)
         mean = tl.load(mean_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
@@ -462,7 +445,7 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         s_start = pid_s * rows_per_split
         s_end = tl.minimum(s_start + rows_per_split, n_rows)
         for n_start in range(s_start, s_end, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < s_end
             mask = n_mask[:, None] & f_mask[None, :]
             idx = n_offs[:, None] * stride_n + f_offs[None, :] * stride_f
@@ -478,77 +461,61 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         tl.store(part_uz_ptr + pid_s * n_cols + f_offs, sum_uz, mask=f_mask)
 
     @triton.jit
-    def _cross_sectional_zscore_bwd_merge_kernel(
-        part_u_ptr,
-        part_uz_ptr,
-        mean_u_ptr,
-        mean_uz_ptr,
-        n_rows,
-        n_cols,
-        n_splits,
-        BLOCK_F: tl.constexpr,
-        ACC_DTYPE: tl.constexpr,
-    ):
-        """Split-N Backward Fusión: reduce `part_u`/`part_uz` en `mean_u`/`mean_uz`."""
-        pid_f = tl.program_id(0)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
-        f_mask = f_offs < n_cols
-        sum_u = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
-        sum_uz = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
-        for s in range(0, n_splits):
-            sum_u = sum_u + tl.load(part_u_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0).to(
-                ACC_DTYPE
-            )
-            sum_uz = sum_uz + tl.load(
-                part_uz_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0
-            ).to(ACC_DTYPE)
-        inv_n = tl.full([], 1.0, ACC_DTYPE) / tl.maximum(
-            n_rows.to(ACC_DTYPE), tl.full([], 1.0, ACC_DTYPE)
-        )
-        tl.store(mean_u_ptr + f_offs, sum_u * inv_n, mask=f_mask)
-        tl.store(mean_uz_ptr + f_offs, sum_uz * inv_n, mask=f_mask)
-
-    @triton.jit
     def _cross_sectional_zscore_bwd_apply_kernel(
         x_ptr,
         grad_out_ptr,
         mean_ptr,
         inv_std_ptr,
-        mean_u_ptr,
-        mean_uz_ptr,
+        part_u_ptr,
+        part_uz_ptr,
         grad_x_ptr,
         n_rows,
         n_cols,
         stride_n,
         stride_f,
         rows_per_split,
+        n_splits,
         clip_val: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_F: tl.constexpr,
         ACC_DTYPE: tl.constexpr,
     ):
-        """Split-N Backward Pasada 2: escribe `grad_x` 2D-coalescido (`>=188` CTAs)."""
-        pid_f = tl.program_id(0)
-        pid_s = tl.program_id(1)
-        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        """Split-N Backward Pasada 2 fusionada: fusiona `part_u`/`part_uz` y escribe `grad_x`."""
+        pid_f = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(1).to(tl.int64)
+        f_offs = pid_f * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
         f_mask = f_offs < n_cols
         zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
         mean = tl.load(mean_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
         inv_std = tl.load(inv_std_ptr + f_offs, mask=f_mask, other=1.0).to(ACC_DTYPE)
-        mean_u = tl.load(mean_u_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
-        mean_uz = tl.load(mean_uz_ptr + f_offs, mask=f_mask, other=0.0).to(ACC_DTYPE)
         clip_t = tl.full([], clip_val, ACC_DTYPE)
+
+        sum_u = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
+        sum_uz = tl.zeros([BLOCK_F], dtype=ACC_DTYPE)
+        for s in range(0, n_splits):
+            sum_u = sum_u + tl.load(part_u_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0).to(
+                ACC_DTYPE
+            )
+            sum_uz = sum_uz + tl.load(part_uz_ptr + s * n_cols + f_offs, mask=f_mask, other=0.0).to(
+                ACC_DTYPE
+            )
+        inv_n = one / tl.maximum(tl.full([], n_rows, ACC_DTYPE), one)
+        mean_u = sum_u * inv_n
+        mean_uz = sum_uz * inv_n
 
         s_start = pid_s * rows_per_split
         s_end = tl.minimum(s_start + rows_per_split, n_rows)
         for n_start in range(s_start, s_end, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < s_end
             mask = n_mask[:, None] & f_mask[None, :]
             idx = n_offs[:, None] * stride_n + f_offs[None, :] * stride_f
-            x_raw = tl.load(x_ptr + idx, mask=mask, other=0.0)
+            x_raw = tl.load(x_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first")
             x = x_raw.to(ACC_DTYPE)
-            dy = tl.load(grad_out_ptr + idx, mask=mask, other=0.0).to(ACC_DTYPE)
+            dy = tl.load(
+                grad_out_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(ACC_DTYPE)
             z = (x - mean[None, :]) * inv_std[None, :]
             in_bounds = (z > -clip_t) & (z < clip_t)
             u = tl.where(in_bounds, dy, zero)
@@ -797,9 +764,7 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
 
-        y_raw = tl.load(
-            y_ptr + m_offs, mask=m_mask, other=0.0, eviction_policy="evict_first"
-        )
+        y_raw = tl.load(y_ptr + m_offs, mask=m_mask, other=0.0, eviction_policy="evict_first")
         y_val = y_raw.to(ACC_DTYPE)
         row_acc = tl.zeros([BLOCK_M], dtype=ACC_DTYPE)
 
@@ -861,9 +826,7 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         half = tl.full([], 0.5, ACC_DTYPE)
         scale_t = tl.full([], scale_over_q, ACC_DTYPE)
 
-        y_raw = tl.load(
-            y_ptr + m_offs, mask=m_mask, other=0.0, eviction_policy="evict_first"
-        )
+        y_raw = tl.load(y_ptr + m_offs, mask=m_mask, other=0.0, eviction_policy="evict_first")
         y_val = y_raw.to(ACC_DTYPE)
         if IS_SCALAR_GRAD:
             go_val = tl.load(grad_out_ptr).to(ACC_DTYPE)
@@ -1238,17 +1201,57 @@ def _unbroadcast_grad(grad: torch.Tensor, target_shape: tuple[int, ...]) -> torc
     return g.reshape(target_shape)
 
 
+_ZSCORE_L2_SINGLE_LAUNCH_BYTES: int = 2 * 1024 * 1024  # 2 MiB: 1-launch even on narrow F
+_ZSCORE_L2_RESIDENT_BYTES: int = 32 * 1024 * 1024  # 32 MiB: cap splits (<=8) w/ fused merge-apply
+_ZSCORE_DEVICE_SM_CACHE: dict[int, int] = {}
+
+
+def _zscore_device_sm_count(device: torch.device | None) -> int:
+    if device is None or device.type != "cuda":
+        return SM120_SMS
+    idx = 0 if device.index is None else int(device.index)
+    cached = _ZSCORE_DEVICE_SM_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        sms = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+    except Exception:
+        sms = SM120_SMS
+    _ZSCORE_DEVICE_SM_CACHE[idx] = sms
+    return sms
+
+
 def _zscore_split_params(
-    n_rows: int, n_cols: int, dtype: torch.dtype
+    n_rows: int,
+    n_cols: int,
+    dtype: torch.dtype,
+    *,
+    sm_count: int | None = None,
 ) -> tuple[int, int, int, int]:
-    """Calcula `(block_n, block_f, n_splits, rows_per_split)` para saturar `>=188` CTAs `sm_120`."""
+    """Calcula `(block_n, block_f, n_splits, rows_per_split)` evitando el overhead de 6 launches.
+
+    - Tensores pequeños (`<= 2 MiB` o `n_rows <= 1024`) o anchos (`n_f_tiles >= sm_count`, p. ej.
+      V14 `F=2,135` en GB10): `n_splits = 1` (1 solo launch fwd + 1 launch bwd, 0 buffers temp).
+    - Tensores residentes en L2 (`<= 32 MiB`, p. ej. `4158x256`): splits acotados (`<= 8`) con
+      fusión merge+apply en 2 launches (sin kernel `merge` ni `mean_u`/`mean_uz`).
+    - Tensores grandes (`> 32 MiB` con `n_f_tiles < sm_count`, p. ej. V14 `F=2,135` en `sm_120`):
+      split-N ligero (`<= 16`) con fusión merge+apply en 2 launches.
+    """
+    elem_bytes = (
+        8 if dtype == torch.float64 else (2 if dtype in (torch.float16, torch.bfloat16) else 4)
+    )
     block_f = 64 if (n_cols >= 64 and dtype in (torch.float16, torch.bfloat16)) else 32
     block_n = 64 if dtype == torch.float64 else 128
     n_f_tiles = (n_cols + block_f - 1) // block_f
-    if n_rows <= block_n:
+    tensor_bytes = n_rows * n_cols * elem_bytes
+    target_sms = SM120_SMS if sm_count is None else max(1, int(sm_count))
+
+    if n_rows <= 1024 or tensor_bytes <= _ZSCORE_L2_SINGLE_LAUNCH_BYTES or n_f_tiles >= target_sms:
         return block_n, block_f, 1, max(n_rows, 1)
-    target_splits = (SM120_SMS + n_f_tiles - 1) // n_f_tiles
-    max_splits = min(32, max(1, (n_rows + 63) // 64))
+
+    target_splits = (target_sms + n_f_tiles - 1) // n_f_tiles
+    cap_splits = 8 if tensor_bytes <= _ZSCORE_L2_RESIDENT_BYTES else 16
+    max_splits = min(cap_splits, max(1, (n_rows + 255) // 256))
     n_splits = max(1, min(target_splits, max_splits))
     rows_per_split = (n_rows + n_splits - 1) // n_splits
     return block_n, block_f, n_splits, rows_per_split
@@ -1273,13 +1276,16 @@ def _zscore_clip_fwd_op(
             torch.ones((n_cols,), device=x.device, dtype=acc_dtype),
         )
 
-    if use_triton and _HAS_TRITON and x.is_cuda:  # pragma: no cover - ruta GPU sm_120
+    if use_triton and _HAS_TRITON and x.is_cuda:  # pragma: no cover - ruta GPU sm_120/sm_121
         x_c = x_2d.contiguous()
         out_2d = torch.empty_like(x_c)
         mean_buf = torch.empty((n_cols,), device=x.device, dtype=acc_dtype)
         inv_std_buf = torch.empty((n_cols,), device=x.device, dtype=acc_dtype)
         tl_acc = tl.float64 if x.dtype == torch.float64 else tl.float32
-        block_n, block_f, n_splits, rps = _zscore_split_params(n_rows, n_cols, x.dtype)
+        sm_count = _zscore_device_sm_count(x.device)
+        block_n, block_f, n_splits, rps = _zscore_split_params(
+            n_rows, n_cols, x.dtype, sm_count=sm_count
+        )
         n_f_tiles = (n_cols + block_f - 1) // block_f
         if n_splits == 1:
             _cross_sectional_zscore_clip_kernel[(n_f_tiles,)](
@@ -1319,24 +1325,11 @@ def _zscore_clip_fwd_op(
                 num_warps=4,
                 num_stages=2,
             )
-            _cross_sectional_zscore_merge_stats_kernel[(n_f_tiles,)](
-                part_mean,
-                part_m2,
-                mean_buf,
-                inv_std_buf,
-                n_rows,
-                n_cols,
-                rps,
-                n_splits,
-                eps=float(eps),
-                BLOCK_F=block_f,
-                ACC_DTYPE=tl_acc,
-                num_warps=2,
-                num_stages=2,
-            )
             _cross_sectional_zscore_apply_kernel[grid_2d](
                 x_c,
                 out_2d,
+                part_mean,
+                part_m2,
                 mean_buf,
                 inv_std_buf,
                 n_rows,
@@ -1344,7 +1337,9 @@ def _zscore_clip_fwd_op(
                 x_c.stride(0),
                 x_c.stride(1),
                 rps,
+                n_splits,
                 clip_val=float(clip_val),
+                eps=float(eps),
                 BLOCK_N=block_n,
                 BLOCK_F=block_f,
                 ACC_DTYPE=tl_acc,
@@ -1403,7 +1398,10 @@ def _zscore_clip_bwd_op(
         gx_2d = torch.empty_like(x_c)
         acc_dtype = mean_1d.dtype
         tl_acc = tl.float64 if x_c.dtype == torch.float64 else tl.float32
-        block_n, block_f, n_splits, rps = _zscore_split_params(n_rows, n_cols, x_c.dtype)
+        sm_count = _zscore_device_sm_count(x.device)
+        block_n, block_f, n_splits, rps = _zscore_split_params(
+            n_rows, n_cols, x_c.dtype, sm_count=sm_count
+        )
         n_f_tiles = (n_cols + block_f - 1) // block_f
         if n_splits == 1:
             _cross_sectional_zscore_clip_bwd_kernel[(n_f_tiles,)](
@@ -1426,8 +1424,6 @@ def _zscore_clip_bwd_op(
         else:
             part_u = torch.empty((n_splits, n_cols), device=x.device, dtype=acc_dtype)
             part_uz = torch.empty((n_splits, n_cols), device=x.device, dtype=acc_dtype)
-            mean_u = torch.empty((n_cols,), device=x.device, dtype=acc_dtype)
-            mean_uz = torch.empty((n_cols,), device=x.device, dtype=acc_dtype)
             grid_2d = (n_f_tiles, n_splits)
             _cross_sectional_zscore_bwd_split_kernel[grid_2d](
                 x_c,
@@ -1448,32 +1444,20 @@ def _zscore_clip_bwd_op(
                 num_warps=4,
                 num_stages=2,
             )
-            _cross_sectional_zscore_bwd_merge_kernel[(n_f_tiles,)](
-                part_u,
-                part_uz,
-                mean_u,
-                mean_uz,
-                n_rows,
-                n_cols,
-                n_splits,
-                BLOCK_F=block_f,
-                ACC_DTYPE=tl_acc,
-                num_warps=2,
-                num_stages=2,
-            )
             _cross_sectional_zscore_bwd_apply_kernel[grid_2d](
                 x_c,
                 go_c,
                 mean_1d,
                 inv_std_1d,
-                mean_u,
-                mean_uz,
+                part_u,
+                part_uz,
                 gx_2d,
                 n_rows,
                 n_cols,
                 x_c.stride(0),
                 x_c.stride(1),
                 rps,
+                n_splits,
                 clip_val=float(clip_val),
                 BLOCK_N=block_n,
                 BLOCK_F=block_f,
@@ -1738,24 +1722,18 @@ def _soft_moe_combine_bwd_op(
             num_stages=2,
         )
         if need_probs:
-            gp_acc = (
-                grad_probs_part.squeeze(1) if n_d_tiles == 1 else grad_probs_part.sum(dim=1)
-            )
+            gp_acc = grad_probs_part.squeeze(1) if n_d_tiles == 1 else grad_probs_part.sum(dim=1)
             grad_probs = gp_acc.to(dtype=router_probs.dtype).contiguous()
         else:
             grad_probs = torch.empty((0,), device=device, dtype=router_probs.dtype)
 
         if need_gate:
             if gate_reduce_d:
-                gg_n = (
-                    grad_gate_part.squeeze(1) if n_d_tiles == 1 else grad_gate_part.sum(dim=1)
-                )
+                gg_n = grad_gate_part.squeeze(1) if n_d_tiles == 1 else grad_gate_part.sum(dim=1)
                 gg_2d = gg_n.sum().reshape(1, 1) if stride_gn == 0 else gg_n.reshape(n_assets, 1)
             else:
                 gg_2d = (
-                    grad_gate_part.sum(dim=0, keepdim=True)
-                    if stride_gn == 0
-                    else grad_gate_part
+                    grad_gate_part.sum(dim=0, keepdim=True) if stride_gn == 0 else grad_gate_part
                 )
             grad_gate = gg_2d.reshape(gate_orig_shape).to(dtype=mix_gate.dtype).contiguous()
         else:
@@ -2590,9 +2568,7 @@ class FusedCrossSectionalZScoreClipFunction(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(
-        ctx: Any, grad_out: torch.Tensor
-    ) -> tuple[torch.Tensor | None, None, None, None]:
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, None, None, None]:
         if not ctx.needs_input_grad[0]:
             return None, None, None, None
         x, mean_1d, inv_std_1d = ctx.saved_tensors
@@ -2823,9 +2799,7 @@ def fused_pinball_crps_loss(
         else _get_cached_taus_tensor(taus, device=device, dtype=dtype)
     )
     if taus_t.numel() != n_q:
-        raise ValueError(
-            f"Longitud de taus ({taus_t.numel()}) != dimensión cuantil Q ({n_q})"
-        )
+        raise ValueError(f"Longitud de taus ({taus_t.numel()}) != dimensión cuantil Q ({n_q})")
 
     expected_item_shape = quantiles.shape[:-1]
     y_t = targets.to(device=device, dtype=dtype)
@@ -2962,9 +2936,7 @@ class CUDAGraphSessionRunner:
         return {name: buf.detach().clone() for name, buf in mod.named_buffers()}
 
     @staticmethod
-    def _restore_module_buffers(
-        mod: nn.Module | None, snapshot: dict[str, torch.Tensor]
-    ) -> None:
+    def _restore_module_buffers(mod: nn.Module | None, snapshot: dict[str, torch.Tensor]) -> None:
         if mod is None or not snapshot:
             return
         with torch.no_grad():
@@ -3038,9 +3010,7 @@ class CUDAGraphSessionRunner:
                 elif k in self.non_asset_keys:
                     padded[k] = v.clone() if force_clone else v
                 else:
-                    padded[k] = self._pad_tensor(
-                        v, n_assets, bucket_n, force_clone=force_clone
-                    )
+                    padded[k] = self._pad_tensor(v, n_assets, bucket_n, force_clone=force_clone)
             if self.pad_mask_key is not None:
                 mask = torch.zeros((bucket_n,), device=device, dtype=dtype)
                 mask[:n_assets] = 1.0
@@ -3060,9 +3030,7 @@ class CUDAGraphSessionRunner:
                     buf.zero_()
                     buf[:n_assets] = 1.0
                 elif (
-                    k in inp
-                    and isinstance(buf, torch.Tensor)
-                    and isinstance(inp[k], torch.Tensor)
+                    k in inp and isinstance(buf, torch.Tensor) and isinstance(inp[k], torch.Tensor)
                 ):
                     src = inp[k]
                     is_asset = (
@@ -3108,9 +3076,7 @@ class CUDAGraphSessionRunner:
                 v = inp[k]
                 if isinstance(v, torch.Tensor):
                     is_asset = (
-                        k not in self.non_asset_keys
-                        and v.ndim >= 1
-                        and v.shape[0] == n_assets
+                        k not in self.non_asset_keys and v.ndim >= 1 and v.shape[0] == n_assets
                     )
                     tail = tuple(v.shape[1:]) if is_asset else tuple(v.shape)
                     sig.append((k, is_asset, tail, v.dtype, str(v.device)))
@@ -3477,9 +3443,7 @@ def _sdpa_module_cost(
 
     # 2) Cerebro Holográfico 3L / Atención entre áreas corticales + ranuras ocultas
     if hasattr(mod, "n_cortical_areas") and hasattr(mod, "n_hidden_slots"):
-        n_nodes = int(
-            getattr(mod, "n_nodes", int(mod.n_cortical_areas) + int(mod.n_hidden_slots))
-        )
+        n_nodes = int(getattr(mod, "n_nodes", int(mod.n_cortical_areas) + int(mod.n_hidden_slots)))
         d_h = int(getattr(mod, "hidden_dim", 128))
         n_heads = int(getattr(mod, "n_heads", getattr(mod, "num_heads", 4)))
         flops = 4 * n_assets * n_nodes * n_nodes * d_h + 5 * n_assets * n_heads * n_nodes * n_nodes
@@ -3672,9 +3636,7 @@ def blackwell_roofline_audit(
       - Cresta TF32: `146.5 FLOP/byte` (`234 TFLOPS / 1,597 GB/s`).
     """
     if precision_mode not in PRECISION_MODES:
-        raise ValueError(
-            f"precision_mode inválido {precision_mode!r}; válidos: {PRECISION_MODES}"
-        )
+        raise ValueError(f"precision_mode inválido {precision_mode!r}; válidos: {PRECISION_MODES}")
     if n_assets < 1:
         raise ValueError(f"n_assets debe ser >= 1; recibido {n_assets}")
     if not (0.1 <= safety_headroom <= 0.98):
@@ -3733,9 +3695,7 @@ def blackwell_roofline_audit(
     optimizer_mib = optimizer_bytes / mib
     activations_mib = activations_bytes / mib
     cuda_context_mib = 650.0  # Contexto CUDA/cuBLAS/asignador por cliente MPS
-    total_worker_mib = (
-        weights_mib + grads_mib + optimizer_mib + activations_mib + cuda_context_mib
-    )
+    total_worker_mib = weights_mib + grads_mib + optimizer_mib + activations_mib + cuda_context_mib
     total_worker_gb = total_worker_mib / 1024.0
 
     vram_gb_total = float(BLACKWELL_SPECS["vram_gb"])
@@ -3854,9 +3814,7 @@ def generate_rtx_pro_6000_mps_script(
     if workers < 1:
         raise ValueError(f"workers debe ser >= 1; recibido {workers}")
     if precision_mode not in PRECISION_MODES:
-        raise ValueError(
-            f"precision_mode inválido {precision_mode!r}; válidos: {PRECISION_MODES}"
-        )
+        raise ValueError(f"precision_mode inválido {precision_mode!r}; válidos: {PRECISION_MODES}")
     if market not in VALID_MARKETS:
         raise ValueError(
             f"market inválido {market!r}; válidos (FM-8 estrictamente separados): {VALID_MARKETS}"
@@ -3891,9 +3849,7 @@ def generate_rtx_pro_6000_mps_script(
     quoted_entry = shlex.quote(entry)
     quoted_market = shlex.quote(market)
     quoted_family = shlex.quote(family_str)
-    extra_str = (
-        " " + " ".join(shlex.quote(str(a)) for a in extra_args) if extra_args else ""
-    )
+    extra_str = " " + " ".join(shlex.quote(str(a)) for a in extra_args) if extra_args else ""
 
     lines: list[str] = [
         "#!/usr/bin/env bash",
@@ -3908,7 +3864,7 @@ def generate_rtx_pro_6000_mps_script(
         "# =============================================================================",
         "",
         f"OUT_DIR={quoted_out}",
-        f"PYTHON_BIN=\"${{PYTHON_BIN:-{quoted_py}}}\"",
+        f'PYTHON_BIN="${{PYTHON_BIN:-{quoted_py}}}"',
         'export TORCH_CUDA_ARCH_LIST="12.0"',
         'export CMAKE_CUDA_ARCHITECTURES="120"',
         'export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,max_split_size_mb:256"',
@@ -3929,7 +3885,7 @@ def generate_rtx_pro_6000_mps_script(
         'mkdir -p "$OUT_DIR" "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"',
         "",
         "cleanup_mps() {",
-        '    echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true',
+        "    echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true",
         "}",
         "trap cleanup_mps EXIT",
         "",
@@ -3950,8 +3906,10 @@ def generate_rtx_pro_6000_mps_script(
             q_var = shlex.quote(var)
             var_out = f'"$OUT_DIR"/{q_var}'
             log_file = f'"$OUT_DIR"/{q_var}.log'
-            runner_prefix = f'"$PYTHON_BIN" -m {quoted_entry}' if is_module_entry else (
-                f'"$PYTHON_BIN" {quoted_entry}'
+            runner_prefix = (
+                f'"$PYTHON_BIN" -m {quoted_entry}'
+                if is_module_entry
+                else (f'"$PYTHON_BIN" {quoted_entry}')
             )
             cmd = (
                 f"{runner_prefix} "

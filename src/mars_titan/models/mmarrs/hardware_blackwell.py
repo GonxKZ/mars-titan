@@ -85,15 +85,19 @@ def sdpa_math_context(
     precision: str | BlackwellRuntimeConfig = "fp32_strict",
 ) -> contextlib.AbstractContextManager[Any]:
     """Fuerza `SDPBackend.MATH` en `fp32_strict` (bloquea Flash/cuDNN no determinista)."""
-    mode = precision.precision_mode if isinstance(precision, BlackwellRuntimeConfig) else str(
-        precision
+    mode = (
+        precision.precision_mode
+        if isinstance(precision, BlackwellRuntimeConfig)
+        else str(precision)
     )
     if mode not in PRECISION_MODES:
         raise ValueError(f"precision_mode inválido {mode!r}; válidos: {PRECISION_MODES}")
     if mode == "fp32_strict":
         attn_mod = getattr(torch.nn, "attention", None)
-        if attn_mod is not None and hasattr(attn_mod, "sdpa_kernel") and hasattr(
-            attn_mod, "SDPBackend"
+        if (
+            attn_mod is not None
+            and hasattr(attn_mod, "sdpa_kernel")
+            and hasattr(attn_mod, "SDPBackend")
         ):
             return attn_mod.sdpa_kernel(attn_mod.SDPBackend.MATH)
     return contextlib.nullcontext()
@@ -133,9 +137,8 @@ def configure_blackwell_runtime(
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
-    req_cuda = (
-        (isinstance(device, torch.device) and device.type == "cuda")
-        or (isinstance(device, str) and device.startswith("cuda"))
+    req_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (
+        isinstance(device, str) and device.startswith("cuda")
     )
     cuda_ok = torch.cuda.is_available() and (device is None or req_cuda)
     dev_name = "cpu"
@@ -143,11 +146,7 @@ def configure_blackwell_runtime(
     is_blackwell = False
     vram_gb = 0.0
     if cuda_ok:
-        idx = (
-            device.index or 0
-            if isinstance(device, torch.device) and device.type == "cuda"
-            else 0
-        )
+        idx = device.index or 0 if isinstance(device, torch.device) and device.type == "cuda" else 0
         props = torch.cuda.get_device_properties(idx)
         dev_name = props.name
         cc = (props.major, props.minor)
@@ -276,7 +275,7 @@ def maybe_compile_model(
 
 
 class AsyncSessionPrefetcher:
-    """Pre-cargador seguro sin carreras DMA: doble búfer fijado + `Event` + `record_stream`."""
+    """Pre-cargador perezoso sin carreras DMA: doble búfer fijado + `Event` + `record_stream`."""
 
     def __init__(
         self,
@@ -285,7 +284,8 @@ class AsyncSessionPrefetcher:
         *,
         use_pinned: bool = True,
     ) -> None:
-        self.sessions = list(sessions)
+        # Conserva el iterable perezoso original sin materializar `list(sessions)` en RAM
+        self.sessions = sessions
         self.device = device
         self.use_pinned = bool(use_pinned and device.type == "cuda")
 
@@ -299,8 +299,13 @@ class AsyncSessionPrefetcher:
         return out
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
-        if self.device.type != "cuda" or not self.sessions:
-            for b in self.sessions:
+        it = iter(self.sessions)
+        first = next(it, None)
+        if first is None:
+            return
+        if self.device.type != "cuda":
+            yield self._to_device_sync(first)
+            for b in it:
                 yield self._to_device_sync(b)
             return
         # Ruta CUDA Blackwell libre de carreras DMA y sin re-asignación `cudaHostAlloc` por sesión
@@ -341,19 +346,32 @@ class AsyncSessionPrefetcher:
                 slot_in_flight[slot] = True
             return out_gpu
 
+        slot = 0  # pragma: no cover
         with torch.cuda.stream(stream):  # pragma: no cover
-            nxt = _stage(self.sessions[0], 0)
-        for idx in range(len(self.sessions)):  # pragma: no cover
-            cur_stream = torch.cuda.current_stream(self.device)
-            cur_stream.wait_stream(stream)
-            cur = nxt
-            for v in cur.values():
-                if isinstance(v, torch.Tensor):
-                    v.record_stream(cur_stream)
-            if idx + 1 < len(self.sessions):
-                with torch.cuda.stream(stream):
-                    nxt = _stage(self.sessions[idx + 1], (idx + 1) & 1)
-            yield cur
+            nxt = _stage(first, slot)
+        try:  # pragma: no cover
+            while True:
+                cur_stream = torch.cuda.current_stream(self.device)
+                cur_stream.wait_stream(stream)
+                cur = nxt
+                for v in cur.values():
+                    if isinstance(v, torch.Tensor):
+                        v.record_stream(cur_stream)
+                next_batch = next(it, None)
+                if next_batch is not None:
+                    slot ^= 1
+                    with torch.cuda.stream(stream):
+                        nxt = _stage(next_batch, slot)
+                yield cur
+                if next_batch is None:
+                    break
+        finally:  # pragma: no cover
+            # Si el consumidor detiene la iteración antes de acabar, drena DMA sobre slabs fijados
+            if self.use_pinned:
+                for s_idx in (0, 1):
+                    if slot_in_flight[s_idx]:
+                        slot_events[s_idx].synchronize()
+                        slot_in_flight[s_idx] = False
 
 
 def iter_sessions_h2d(
@@ -372,7 +390,7 @@ def iter_sessions_h2d(
     return iter(AsyncSessionPrefetcher(sessions_or_store, device, use_pinned=use_pinned))
 
 
-# --- Kernel Triton `sm_120` para actualización fusionada PT1 + Huber + Cascada ---
+# --- Kernel Triton `sm_120`/`sm_121` 2D strided para actualización fusionada PT1 + Huber ---
 if _HAS_TRITON:  # pragma: no cover - compilado únicamente en GPU CUDA con Triton
 
     @triton.jit
@@ -385,27 +403,147 @@ if _HAS_TRITON:  # pragma: no cover - compilado únicamente en GPU CUDA con Trit
         theta_ptr,
         out_state_ptr,
         out_mom_ptr,
-        n_elements,
+        n_rows,
+        n_cols,
+        stride_sn,
+        stride_sd,
+        stride_an,
+        stride_ad,
+        stride_etn,
+        stride_etd,
+        stride_thn,
+        stride_thd,
         huber_delta,
-        BLOCK: tl.constexpr,
+        A_BCAST_N: tl.constexpr,
+        A_BCAST_D: tl.constexpr,
+        ET_BCAST_N: tl.constexpr,
+        ET_BCAST_D: tl.constexpr,
+        TH_BCAST_N: tl.constexpr,
+        TH_BCAST_D: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n_elements
-        s = tl.load(state_ptr + offs, mask=mask, other=0.0)
-        m = tl.load(mom_ptr + offs, mask=mask, other=0.0)
-        e = tl.load(err_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first")
-        a = tl.load(alpha_ptr + offs, mask=mask, other=0.1)
-        et = tl.load(eta_ptr + offs, mask=mask, other=0.5)
-        th = tl.load(theta_ptr + offs, mask=mask, other=0.1)
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+        n_mask = n_offs < n_rows
+        d_mask = d_offs < n_cols
+        mask = n_mask[:, None] & d_mask[None, :]
+        idx = n_offs[:, None] * stride_sn + d_offs[None, :] * stride_sd
+
+        s = tl.load(state_ptr + idx, mask=mask, other=0.0)
+        m = tl.load(mom_ptr + idx, mask=mask, other=0.0)
+        e = tl.load(err_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first")
+
+        if A_BCAST_N and A_BCAST_D:
+            a = tl.load(alpha_ptr)
+        elif A_BCAST_D:
+            a = tl.load(
+                alpha_ptr + n_offs * stride_an,
+                mask=n_mask,
+                other=0.1,
+                eviction_policy="evict_last",
+            )[:, None]
+        elif A_BCAST_N:
+            a = tl.load(
+                alpha_ptr + d_offs * stride_ad,
+                mask=d_mask,
+                other=0.1,
+                eviction_policy="evict_last",
+            )[None, :]
+        else:
+            a = tl.load(
+                alpha_ptr + n_offs[:, None] * stride_an + d_offs[None, :] * stride_ad,
+                mask=mask,
+                other=0.1,
+                eviction_policy="evict_first",
+            )
+
+        if ET_BCAST_N and ET_BCAST_D:
+            et = tl.load(eta_ptr)
+        elif ET_BCAST_D:
+            et = tl.load(
+                eta_ptr + n_offs * stride_etn,
+                mask=n_mask,
+                other=0.5,
+                eviction_policy="evict_last",
+            )[:, None]
+        elif ET_BCAST_N:
+            et = tl.load(
+                eta_ptr + d_offs * stride_etd,
+                mask=d_mask,
+                other=0.5,
+                eviction_policy="evict_last",
+            )[None, :]
+        else:
+            et = tl.load(
+                eta_ptr + n_offs[:, None] * stride_etn + d_offs[None, :] * stride_etd,
+                mask=mask,
+                other=0.5,
+                eviction_policy="evict_first",
+            )
+
+        if TH_BCAST_N and TH_BCAST_D:
+            th = tl.load(theta_ptr)
+        elif TH_BCAST_D:
+            th = tl.load(
+                theta_ptr + n_offs * stride_thn,
+                mask=n_mask,
+                other=0.1,
+                eviction_policy="evict_last",
+            )[:, None]
+        elif TH_BCAST_N:
+            th = tl.load(
+                theta_ptr + d_offs * stride_thd,
+                mask=d_mask,
+                other=0.1,
+                eviction_policy="evict_last",
+            )[None, :]
+        else:
+            th = tl.load(
+                theta_ptr + n_offs[:, None] * stride_thn + d_offs[None, :] * stride_thd,
+                mask=mask,
+                other=0.1,
+                eviction_policy="evict_first",
+            )
+
         # Recorte Huber tipado explícitamente al dtype de entrada (sin truncar FP64/FP32)
         d_typed = tl.full([], huber_delta, e.dtype)
         e_clip = tl.minimum(tl.maximum(e, -d_typed), d_typed)
         m_new = et * m + th * e_clip
         one = tl.full([], 1.0, s.dtype)
         s_new = (one - a) * s + m_new
-        tl.store(out_state_ptr + offs, s_new, mask=mask)
-        tl.store(out_mom_ptr + offs, m_new, mask=mask)
+        tl.store(out_state_ptr + idx, s_new, mask=mask, eviction_policy="evict_first")
+        tl.store(out_mom_ptr + idx, m_new, mask=mask, eviction_policy="evict_first")
+
+
+def _pt1_gate_2d_strided(
+    gate: torch.Tensor,
+    orig_shape: tuple[int, ...],
+    n_rows: int,
+    n_cols: int,
+) -> tuple[torch.Tensor, int, int]:
+    """Devuelve `(tensor_base, stride_n, stride_d)` sin copias `.expand_as().contiguous()`."""
+    if gate.numel() == 1:
+        return gate, 0, 0
+    ndim = len(orig_shape)
+    if ndim == 2:
+        g_exp = gate.expand(n_rows, n_cols)
+        return g_exp, int(g_exp.stride(0)), int(g_exp.stride(1))
+    if ndim == 1:
+        g_exp = gate.expand(n_cols)
+        return g_exp, 0, int(g_exp.stride(0))
+    if gate.shape == orig_shape[:-1] + (1,) and gate.is_contiguous():
+        return gate, 1, 0
+    if gate.ndim == 1 and gate.shape[0] == n_cols:
+        return gate, 0, int(gate.stride(0))
+    if gate.shape == (1,) * (ndim - 1) + (n_cols,):
+        return gate, 0, int(gate.stride(-1))
+    if gate.shape == orig_shape and gate.is_contiguous():
+        return gate, n_cols, 1
+    g_c = gate.expand(orig_shape).contiguous().reshape(n_rows, n_cols)
+    return g_c, int(g_c.stride(0)), int(g_c.stride(1))
 
 
 def fused_pt1_huber_gate_update(
@@ -419,18 +557,29 @@ def fused_pt1_huber_gate_update(
     huber_delta: float = 1.0,
     use_triton: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Actualización contractiva PT1 + gradiente Huber en 1 sola pasada de memoria.
+    """Actualización contractiva PT1 + gradiente Huber en 1 sola pasada 2D strided (0 copias).
 
-    En GPU CUDA sin autograd (macro-bucle causal / inferencia) dispara el kernel Triton
-    ajustado a `sm_120` (`num_stages=2`, `BLOCK=256`, `eviction_policy="evict_first"`);
-    en CPU o bajo autograd usa el camino vectorial exacto de PyTorch.
+    En GPU CUDA sin autograd (macro-bucle causal / inferencia) dispara el kernel Triton 2D
+    strided ajustado a `sm_120`/`sm_121` eliminando las 3 copias `.expand_as().contiguous()`
+    sobre `alpha`/`eta`/`theta`; en CPU o bajo autograd usa el camino vectorial exacto PyTorch.
     """
     can_triton = (
         use_triton
         and _HAS_TRITON
         and state.is_cuda
+        and state.ndim >= 1
+        and state.numel() > 0
+        and state.shape == momentum.shape
+        and state.shape == error.shape
+        and state.dtype in (torch.float32, torch.float64)
+        and momentum.dtype == state.dtype
+        and error.dtype == state.dtype
+        and alpha.dtype == state.dtype
+        and eta.dtype == state.dtype
+        and theta.dtype == state.dtype
         and not (
             state.requires_grad
+            or momentum.requires_grad
             or error.requires_grad
             or alpha.requires_grad
             or eta.requires_grad
@@ -438,33 +587,63 @@ def fused_pt1_huber_gate_update(
         )
     )
     if can_triton:  # pragma: no cover - ruta exclusiva CUDA Blackwell
-        s_c = state.contiguous()
-        m_c = momentum.contiguous()
-        e_c = error.contiguous()
-        a_c = alpha.expand_as(s_c).contiguous()
-        et_c = eta.expand_as(s_c).contiguous()
-        th_c = theta.expand_as(s_c).contiguous()
+        orig_shape = tuple(int(d) for d in state.shape)
+        n_cols = orig_shape[-1]
+        n_rows = int(state.numel()) // n_cols
+        s_c = state.contiguous().reshape(n_rows, n_cols)
+        m_c = momentum.contiguous().reshape(n_rows, n_cols)
+        e_c = error.contiguous().reshape(n_rows, n_cols)
+        a_t, s_an, s_ad = _pt1_gate_2d_strided(alpha, orig_shape, n_rows, n_cols)
+        et_t, s_etn, s_etd = _pt1_gate_2d_strided(eta, orig_shape, n_rows, n_cols)
+        th_t, s_thn, s_thd = _pt1_gate_2d_strided(theta, orig_shape, n_rows, n_cols)
         out_s = torch.empty_like(s_c)
         out_m = torch.empty_like(m_c)
-        n_el = s_c.numel()
-        block = 256
-        grid = ((n_el + block - 1) // block,)
+
+        raw_d = 1 << (max(1, min(n_cols, 512)) - 1).bit_length()
+        block_d = max(64, min(raw_d, 256 if state.dtype == torch.float64 else 512))
+        if n_cols <= 128 and n_rows >= 512:
+            block_n = 4
+        elif 256 < n_cols <= 384 and n_rows >= 1024 and state.dtype != torch.float64:
+            block_n = 2
+        else:
+            block_n = 1
+        num_warps = 8 if (block_d >= 512 and block_n == 1 and n_rows >= 2048) else 4
+        grid = (
+            (n_rows + block_n - 1) // block_n,
+            (n_cols + block_d - 1) // block_d,
+        )
         _pt1_huber_update_kernel[grid](
             s_c,
             m_c,
             e_c,
-            a_c,
-            et_c,
-            th_c,
+            a_t,
+            et_t,
+            th_t,
             out_s,
             out_m,
-            n_el,
+            n_rows,
+            n_cols,
+            int(s_c.stride(0)),
+            int(s_c.stride(1)),
+            s_an,
+            s_ad,
+            s_etn,
+            s_etd,
+            s_thn,
+            s_thd,
             float(huber_delta),
-            BLOCK=block,
-            num_warps=4,
+            A_BCAST_N=(s_an == 0),
+            A_BCAST_D=(s_ad == 0),
+            ET_BCAST_N=(s_etn == 0),
+            ET_BCAST_D=(s_etd == 0),
+            TH_BCAST_N=(s_thn == 0),
+            TH_BCAST_D=(s_thd == 0),
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
             num_stages=2,
         )
-        return out_s, out_m
+        return out_s.reshape(orig_shape), out_m.reshape(orig_shape)
 
     e_clip = torch.clamp(error, min=-huber_delta, max=huber_delta)
     m_new = eta * momentum + theta * e_clip

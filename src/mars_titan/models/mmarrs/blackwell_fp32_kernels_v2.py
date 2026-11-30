@@ -116,6 +116,21 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         forbid_expandable_segments=False,
         recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
     ),
+    "H100_SM90": CarbonHardwareSpec(
+        profile_name="H100_SM90",
+        arch_tag="sm_90",
+        compute_capability=(9, 0),
+        sm_count=132,
+        max_dynamic_smem_bytes=227 * 1024,
+        l2_cache_mb=50.0,
+        memory_gb=80.0,
+        bandwidth_gbs=3350.0,
+        fp32_ieee_tflops=67.0,
+        fp32_ridge_flop_per_byte=20.0,
+        unified_memory=False,
+        forbid_expandable_segments=False,
+        recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
+    ),
     "GENERIC_CUDA": CarbonHardwareSpec(
         profile_name="GENERIC_CUDA",
         arch_tag="sm_80_plus",
@@ -188,7 +203,7 @@ def detect_carbon_hardware_profile(
     *,
     override_profile: str | None = None,
 ) -> str:
-    """Detecta automáticamente `GB10_SM121`, `RTX_PRO_6000_SM120`, `GENERIC_CUDA` o `CPU_EXACT`."""
+    """Detecta `GB10_SM121`, `RTX_PRO_6000_SM120`, `H100_SM90`, `GENERIC_CUDA` o `CPU_EXACT`."""
     explicit = override_profile or os.environ.get("CARBON_BLACKWELL_PROFILE")
     if explicit is not None:
         if explicit not in CARBON_HARDWARE_PROFILES:
@@ -220,6 +235,8 @@ def detect_carbon_hardware_profile(
         or (cc[0] == 12 and props.multi_processor_count >= 120)
     ):
         return "RTX_PRO_6000_SM120"
+    if cc == (9, 0) or "H100" in dev_name:
+        return "H100_SM90"
     return "GENERIC_CUDA"
 
 
@@ -248,8 +265,12 @@ def configure_dual_blackwell_fidelity(
     raw_alloc = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", spec.recommended_alloc_conf)
     safe_alloc = sanitize_allocator_conf_for_profile(raw_alloc, resolved_profile)
 
-    if apply_env and spec.arch_tag.startswith("sm_12"):
-        arch_num = "12.1" if resolved_profile == "GB10_SM121" else "12.0"
+    if apply_env and (spec.arch_tag.startswith("sm_12") or spec.arch_tag == "sm_90"):
+        arch_num = (
+            "12.1"
+            if resolved_profile == "GB10_SM121"
+            else ("9.0" if resolved_profile == "H100_SM90" else "12.0")
+        )
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch_num)
         os.environ.setdefault("CMAKE_CUDA_ARCHITECTURES", arch_num.replace(".", ""))
         if resolved_profile == "GB10_SM121":
@@ -338,6 +359,10 @@ class DualBlackwellHardwareDispatcher:
         return self.profile_name == "RTX_PRO_6000_SM120"
 
     @property
+    def is_h100(self) -> bool:
+        return self.profile_name == "H100_SM90"
+
+    @property
     def compensated_fp32(self) -> bool:
         return self.fidelity in _STRICT_FP32_ALIASES
 
@@ -348,9 +373,10 @@ class DualBlackwellHardwareDispatcher:
         val_dim: int,
         dtype: torch.dtype = torch.float32,
     ) -> CarbonKernelLaunchConfig:
-        """Configuración para Kernel 1 (recurrencia asociativa delta sin spills en sm_120/121)."""
+        """Configuración Kernel 1 (recurrencia asociativa delta sin spills en sm_90/120/121)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         block_k = _next_pow2(key_dim, minimum=16)
+        smem_cap = self.spec.max_dynamic_smem_bytes or MAX_DYNAMIC_SMEM_BYTES_SM12X
         if self.is_gb10:
             # En GB10 (273 GB/s LPDDR5x, 48 SMs), mantener 0 spills ptxas-blackwell:
             # w=8 cuando block_k * block_v >= 1024 elimina el spill de 40 B en bwd K=64,V=16!
@@ -368,6 +394,14 @@ class DualBlackwellHardwareDispatcher:
             num_stages = 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
+        elif self.is_h100:
+            # En H100 SM90 (132 SMs, 227 KB SMEM/CTA, 3.35 TB/s HBM3): 3 etapas para ocultar HBM3
+            target_bv = 16 if (block_k >= 128 or dtype == torch.float64) else 32
+            block_v = min(_next_pow2(val_dim, minimum=16), target_bv)
+            num_warps = 8 if (block_k * block_v >= 1024 or dtype == torch.float64) else 4
+            num_stages = 3
+            stream_evict = "evict_first"
+            reuse_evict = "evict_last"
         else:
             block_v = min(_next_pow2(val_dim, minimum=16), 16)
             num_warps = 8 if block_k * block_v >= 1024 else 4
@@ -376,7 +410,7 @@ class DualBlackwellHardwareDispatcher:
             reuse_evict = "evict_last"
 
         smem_est = min(
-            MAX_DYNAMIC_SMEM_BYTES_SM12X,
+            smem_cap,
             (block_k + block_v) * elem_bytes * num_stages * 2,
         )
         return CarbonKernelLaunchConfig(
@@ -405,21 +439,21 @@ class DualBlackwellHardwareDispatcher:
         n_pairs = max(1, dim // 2)
         block_p = min(_next_pow2(n_pairs, minimum=16), 1024)
         block_m = _next_pow2(n_modalities, minimum=16)
+        smem_cap = self.spec.max_dynamic_smem_bytes or MAX_DYNAMIC_SMEM_BYTES_SM12X
         if self.is_gb10:
             num_warps = 8 if dim >= 256 else 4
             num_stages = 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
-        elif self.is_rtx_pro_6000:
-            # D in {256, 384, 512, 768, 1024} -> 8 warps; wide D >= 1280 (BLOCK_P=1024) -> 16 warps
-            # (baja regs bwd de 128 -> 40 en sm_120, 3x ocupación y 0 spills!)
+        elif self.is_rtx_pro_6000 or self.is_h100:
+            # D in {256..1024} -> 8 warps; wide D >= 1280 (BLOCK_P=1024) -> 16 warps (0 spills!)
             if dim >= 1280 and dtype != torch.float64:
                 num_warps = 16
             elif dim >= 256:
                 num_warps = 8
             else:
                 num_warps = 4
-            num_stages = 2
+            num_stages = 3 if self.is_h100 else 2
             stream_evict = "evict_first"
             reuse_evict = "evict_last"
         else:
@@ -429,7 +463,7 @@ class DualBlackwellHardwareDispatcher:
             reuse_evict = "evict_last"
 
         smem_est = (block_p * 4 + block_m * 2) * elem_bytes * num_stages
-        if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
+        if smem_est > smem_cap:
             num_stages = 1
             smem_est = (block_p * 4 + block_m * 2) * elem_bytes
         return CarbonKernelLaunchConfig(
@@ -455,6 +489,7 @@ class DualBlackwellHardwareDispatcher:
         """Configuración para Kernel 3 (estadísticos robustos y pérdida cross-seccional)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         raw_pow2 = _next_pow2(n_assets, minimum=64)
+        smem_cap = self.spec.max_dynamic_smem_bytes or MAX_DYNAMIC_SMEM_BYTES_SM12X
         if self.is_gb10:
             # Tesela contenida en registros para no expulsar caché L2 de 32 MB en GB10 (0 spills)
             block_n = min(raw_pow2, 512 if dtype == torch.float64 else 1024)
@@ -469,6 +504,13 @@ class DualBlackwellHardwareDispatcher:
             num_stages = 2
             stream_evict = "evict_last"
             reuse_evict = "evict_last"
+        elif self.is_h100:
+            # En H100 SM90 (132 SMs, 50 MB L2, 227 KB SMEM/CTA): BLOCK_N<=2048, 3 etapas HBM3
+            block_n = min(raw_pow2, 1024 if dtype == torch.float64 else 2048)
+            num_warps = 8 if block_n >= 512 else 4
+            num_stages = 3
+            stream_evict = "evict_first"
+            reuse_evict = "evict_last"
         else:
             block_n = min(raw_pow2, 1024)
             num_warps = 8 if block_n >= 1024 else 4
@@ -477,7 +519,7 @@ class DualBlackwellHardwareDispatcher:
             reuse_evict = "evict_last"
 
         smem_est = block_n * 4 * elem_bytes * num_stages
-        if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
+        if smem_est > smem_cap:
             num_stages = 1
             smem_est = block_n * 4 * elem_bytes
         return CarbonKernelLaunchConfig(
@@ -503,16 +545,17 @@ class DualBlackwellHardwareDispatcher:
         """Configuración para Kernel 4 (RMSNorm + SiLU-Gate fusionado estricto FP32, D<=2048)."""
         elem_bytes = 8 if dtype == torch.float64 else 4
         block_d = min(_next_pow2(dim, minimum=64), 2048)
-        if self.is_rtx_pro_6000 and dim >= 1280 and dtype != torch.float64:
-            # BLOCK_D=2048: w=16 reduce regs bwd 96 -> 36 en sm_120 con 0 spills
+        smem_cap = self.spec.max_dynamic_smem_bytes or MAX_DYNAMIC_SMEM_BYTES_SM12X
+        if (self.is_rtx_pro_6000 or self.is_h100) and dim >= 1280 and dtype != torch.float64:
+            # BLOCK_D=2048: w=16 reduce regs bwd 96 -> 36 en sm_120/sm_90 con 0 spills
             num_warps = 16
         elif dim >= 256:
             num_warps = 8
         else:
             num_warps = 4
-        num_stages = 2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1
+        num_stages = 3 if self.is_h100 else (2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1)
         smem_est = block_d * 3 * elem_bytes * num_stages
-        if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
+        if smem_est > smem_cap:
             num_stages = 1
             smem_est = block_d * 3 * elem_bytes
         return CarbonKernelLaunchConfig(
@@ -540,15 +583,16 @@ class DualBlackwellHardwareDispatcher:
         elem_bytes = 8 if dtype == torch.float64 else 4
         block_d = min(_next_pow2(dim, minimum=64), 2048)
         block_s = min(_next_pow2(max(n_streams, 1), minimum=16), 16)
-        if self.is_rtx_pro_6000 and dim >= 1280 and dtype != torch.float64:
+        smem_cap = self.spec.max_dynamic_smem_bytes or MAX_DYNAMIC_SMEM_BYTES_SM12X
+        if (self.is_rtx_pro_6000 or self.is_h100) and dim >= 1280 and dtype != torch.float64:
             num_warps = 16
         elif dim >= 256:
             num_warps = 8
         else:
             num_warps = 4
-        num_stages = 2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1
+        num_stages = 3 if self.is_h100 else (2 if (self.is_gb10 or self.is_rtx_pro_6000) else 1)
         smem_est = (block_d * 3 + block_s * 4) * elem_bytes * num_stages
-        if smem_est > MAX_DYNAMIC_SMEM_BYTES_SM12X:
+        if smem_est > smem_cap:
             num_stages = 1
             smem_est = (block_d * 3 + block_s * 4) * elem_bytes
         return CarbonKernelLaunchConfig(
@@ -5599,7 +5643,7 @@ def _launch_xsec_robust_loss_fwd(
     disp = get_dual_blackwell_dispatcher(pred.device, profile=profile)
     cfg = disp.select_xsec_loss_config(n_assets=n_cols, dtype=pred.dtype)
     acc_dtype = torch.float64 if pred.dtype == torch.float64 else torch.float32
-    target_ctas = 96 if disp.is_gb10 else 188
+    target_ctas = 96 if disp.is_gb10 else (132 if disp.is_h100 else 188)
     split_block_n = 128
     split_n = compute_xsec_split_n(n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n)
 
@@ -5904,7 +5948,7 @@ def _launch_xsec_robust_loss_bwd(
     disp = get_dual_blackwell_dispatcher(pred.device, profile=profile)
     cfg = disp.select_xsec_loss_config(n_assets=n_cols, dtype=pred.dtype)
     acc_dtype = torch.float64 if pred.dtype == torch.float64 else torch.float32
-    target_ctas = 96 if disp.is_gb10 else 188
+    target_ctas = 96 if disp.is_gb10 else (132 if disp.is_h100 else 188)
     split_block_n = 128
     split_n = compute_xsec_split_n(n_slices, n_cols, target_ctas=target_ctas, block_n=split_block_n)
 
@@ -6584,8 +6628,8 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
-        eps_t = eps.to(ACC_DTYPE)
-        dim_f = dim.to(ACC_DTYPE)
+        eps_t = tl.full([], eps, ACC_DTYPE)
+        dim_f = tl.full([], dim, ACC_DTYPE)
 
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < dim
@@ -6665,7 +6709,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
-        dim_f = dim.to(ACC_DTYPE)
+        dim_f = tl.full([], dim, ACC_DTYPE)
 
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < dim
@@ -6734,22 +6778,286 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             eviction_policy="evict_first",
         )
 
+    @triton.jit
+    def _rmsnorm_silu_gate_fwd_multirow_kernel(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        y_ptr,
+        rstd_ptr,
+        n_rows,
+        n_rows_bucket,
+        dim,
+        eps,
+        HAS_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Multi-row CTA fused `y = RMSNorm(silu(gate) * up, gamma, eps)` (0 `h_hat` HBM write)."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        pid = tl.program_id(0).to(tl.int64)
+        m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_mask = m_offs < n_rows
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        d_mask = d_offs < dim
+        mask = m_mask[:, None] & d_mask[None, :]
+        ptrs_off = m_offs[:, None] * dim + d_offs[None, :]
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
+        eps_t = tl.full([], eps, ACC_DTYPE)
+        dim_f = tl.full([], dim, ACC_DTYPE)
+
+        g = tl.load(
+            gate_ptr + ptrs_off,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(ACC_DTYPE)
+        u = tl.load(
+            up_ptr + ptrs_off,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(ACC_DTYPE)
+
+        g_pos = g >= zero
+        exp_arg = tl.where(g_pos, -g, g)
+        e_val = tl.exp(exp_arg)
+        sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
+        h = tl.where(mask, (g * sig) * u, zero)
+
+        mean_sq = tl.sum(h * h, axis=1) / dim_f
+        if IS_FP64:
+            rstd = one / tl.sqrt(mean_sq + eps_t)
+        else:
+            rstd = tl.rsqrt(mean_sq + eps_t)
+        h_hat = h * rstd[:, None]
+
+        if HAS_GAMMA:
+            gam = tl.load(
+                gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+            y_val = h_hat * gam[None, :]
+        else:
+            y_val = h_hat
+
+        tl.store(
+            y_ptr + ptrs_off,
+            y_val,
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+        if SAVE_BWD:
+            tl.store(rstd_ptr + m_offs, rstd, mask=m_mask)
+
+    @triton.jit
+    def _rmsnorm_silu_gate_bwd_multirow_kernel(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        rstd_ptr,
+        dy_ptr,
+        dgate_ptr,
+        dup_ptr,
+        part_dgamma_ptr,
+        n_rows,
+        n_rows_bucket,
+        dim,
+        rows_per_split,
+        HAS_GAMMA: tl.constexpr,
+        NEED_DGATE: tl.constexpr,
+        NEED_DUP: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Multi-row CTA backward recomputing `h_hat` in regs + fused split-N Kahan `dgamma`."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        pid = tl.program_id(0).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        d_mask = d_offs < dim
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
+        dim_f = tl.full([], dim, ACC_DTYPE)
+
+        if HAS_GAMMA:
+            gam = tl.load(
+                gamma_ptr + d_offs,
+                mask=d_mask,
+                other=1.0,
+                eviction_policy="evict_last",
+            ).to(ACC_DTYPE)
+
+        if not NEED_DGAMMA:
+            m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+            m_mask = m_offs < n_rows
+            mask = m_mask[:, None] & d_mask[None, :]
+            ptrs_off = m_offs[:, None] * dim + d_offs[None, :]
+
+            g = tl.load(
+                gate_ptr + ptrs_off,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            u = tl.load(
+                up_ptr + ptrs_off,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            dy = tl.load(
+                dy_ptr + ptrs_off,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(ACC_DTYPE)
+            rstd = tl.load(rstd_ptr + m_offs, mask=m_mask, other=0.0).to(ACC_DTYPE)
+
+            g_pos = g >= zero
+            exp_arg = tl.where(g_pos, -g, g)
+            e_val = tl.exp(exp_arg)
+            sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
+            silu_g = g * sig
+            hh = tl.where(mask, (silu_g * u) * rstd[:, None], zero)
+
+            if HAS_GAMMA:
+                gh = tl.where(mask, dy * gam[None, :], zero)
+            else:
+                gh = tl.where(mask, dy, zero)
+
+            mean_proj = tl.sum(gh * hh, axis=1) / dim_f
+            dh = rstd[:, None] * (gh - hh * mean_proj[:, None])
+
+            if NEED_DGATE:
+                dsilu_g = sig * (one + g * (one - sig))
+                dgate = tl.where(mask, dh * u * dsilu_g, zero)
+                tl.store(
+                    dgate_ptr + ptrs_off,
+                    dgate,
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+            if NEED_DUP:
+                dup = tl.where(mask, dh * silu_g, zero)
+                tl.store(
+                    dup_ptr + ptrs_off,
+                    dup,
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+        else:
+            base_rows = n_rows // rows_per_split
+            rem_rows = n_rows % rows_per_split
+            row_start = pid * base_rows + tl.minimum(pid, rem_rows)
+            row_end = row_start + base_rows + tl.where(pid < rem_rows, 1, 0)
+            acc_dg = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+            comp_dg = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+
+            for r_base in range(row_start, row_end, BLOCK_M):
+                m_offs = r_base + tl.arange(0, BLOCK_M).to(tl.int64)
+                m_mask = m_offs < row_end
+                mask = m_mask[:, None] & d_mask[None, :]
+                ptrs_off = m_offs[:, None] * dim + d_offs[None, :]
+
+                g = tl.load(
+                    gate_ptr + ptrs_off,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(ACC_DTYPE)
+                u = tl.load(
+                    up_ptr + ptrs_off,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(ACC_DTYPE)
+                dy = tl.load(
+                    dy_ptr + ptrs_off,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(ACC_DTYPE)
+                rstd = tl.load(rstd_ptr + m_offs, mask=m_mask, other=0.0).to(ACC_DTYPE)
+
+                g_pos = g >= zero
+                exp_arg = tl.where(g_pos, -g, g)
+                e_val = tl.exp(exp_arg)
+                sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
+                silu_g = g * sig
+                hh = tl.where(mask, (silu_g * u) * rstd[:, None], zero)
+
+                row_dg = tl.sum(tl.where(mask, dy * hh, zero), axis=0)
+                if not IS_FP64:
+                    y_k = row_dg - comp_dg
+                    t_k = acc_dg + y_k
+                    comp_dg = (t_k - acc_dg) - y_k
+                    acc_dg = t_k
+                else:
+                    acc_dg = acc_dg + row_dg
+
+                if NEED_DGATE or NEED_DUP:
+                    if HAS_GAMMA:
+                        gh = tl.where(mask, dy * gam[None, :], zero)
+                    else:
+                        gh = tl.where(mask, dy, zero)
+                    mean_proj = tl.sum(gh * hh, axis=1) / dim_f
+                    dh = rstd[:, None] * (gh - hh * mean_proj[:, None])
+                    if NEED_DGATE:
+                        dsilu_g = sig * (one + g * (one - sig))
+                        dgate = tl.where(mask, dh * u * dsilu_g, zero)
+                        tl.store(
+                            dgate_ptr + ptrs_off,
+                            dgate,
+                            mask=mask,
+                            eviction_policy="evict_first",
+                        )
+                    if NEED_DUP:
+                        dup = tl.where(mask, dh * silu_g, zero)
+                        tl.store(
+                            dup_ptr + ptrs_off,
+                            dup,
+                            mask=mask,
+                            eviction_policy="evict_first",
+                        )
+
+            tl.store(part_dgamma_ptr + pid * dim + d_offs, acc_dg, mask=d_mask)
+
     _K4_BLACKWELL_AUTOTUNE_CONFIGS = [
-        triton.Config({}, num_warps=4, num_stages=2),
-        triton.Config({}, num_warps=8, num_stages=2),
-        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_M": 1}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 2}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 4}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 2}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 4}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 4}, num_warps=8, num_stages=3),
     ]
-    # Wide D=768..2048 (BLOCK_D=1024..2048): w=8 & w=16 drop bwd regs 96->36 with 0 spills!
+    _K4_MID_BLACKWELL_AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_M": 1}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 2}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 2}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_M": 1}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_M": 1}, num_warps=16, num_stages=2),
+    ]
+    # Wide D=1025..2048 (BLOCK_D=2048): w=8 & w=16 drop bwd regs 96->36 with 0 spills!
     _K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS = [
-        triton.Config({}, num_warps=8, num_stages=2),
-        triton.Config({}, num_warps=8, num_stages=3),
-        triton.Config({}, num_warps=16, num_stages=2),
-        triton.Config({}, num_warps=16, num_stages=3),
+        triton.Config({"BLOCK_M": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 1}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_M": 1}, num_warps=16, num_stages=2),
+        triton.Config({"BLOCK_M": 1}, num_warps=16, num_stages=3),
     ]
 
     @triton.autotune(
         configs=_K4_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["dim"],
+        key=["n_rows_bucket", "dim"],
     )
     @triton.jit
     def _rmsnorm_silu_gate_fwd_autotuned(
@@ -6757,35 +7065,75 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         up_ptr,
         gamma_ptr,
         y_ptr,
-        h_hat_ptr,
         rstd_ptr,
         n_rows,
+        n_rows_bucket,
         dim,
         eps,
         HAS_GAMMA: tl.constexpr,
         SAVE_BWD: tl.constexpr,
         IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        _rmsnorm_silu_gate_fwd_kernel(
+        _rmsnorm_silu_gate_fwd_multirow_kernel(
             gate_ptr,
             up_ptr,
             gamma_ptr,
             y_ptr,
-            h_hat_ptr,
             rstd_ptr,
             n_rows,
+            n_rows_bucket,
             dim,
             eps,
             HAS_GAMMA=HAS_GAMMA,
             SAVE_BWD=SAVE_BWD,
             IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
+            BLOCK_D=BLOCK_D,
+        )
+
+    @triton.autotune(
+        configs=_K4_MID_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows_bucket", "dim"],
+    )
+    @triton.jit
+    def _rmsnorm_silu_gate_fwd_mid_autotuned(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        y_ptr,
+        rstd_ptr,
+        n_rows,
+        n_rows_bucket,
+        dim,
+        eps,
+        HAS_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        _rmsnorm_silu_gate_fwd_multirow_kernel(
+            gate_ptr,
+            up_ptr,
+            gamma_ptr,
+            y_ptr,
+            rstd_ptr,
+            n_rows,
+            n_rows_bucket,
+            dim,
+            eps,
+            HAS_GAMMA=HAS_GAMMA,
+            SAVE_BWD=SAVE_BWD,
+            IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
             BLOCK_D=BLOCK_D,
         )
 
     @triton.autotune(
         configs=_K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["dim"],
+        key=["n_rows_bucket", "dim"],
     )
     @triton.jit
     def _rmsnorm_silu_gate_fwd_wide_autotuned(
@@ -6793,103 +7141,188 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         up_ptr,
         gamma_ptr,
         y_ptr,
-        h_hat_ptr,
         rstd_ptr,
         n_rows,
+        n_rows_bucket,
         dim,
         eps,
         HAS_GAMMA: tl.constexpr,
         SAVE_BWD: tl.constexpr,
         IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        _rmsnorm_silu_gate_fwd_kernel(
+        _rmsnorm_silu_gate_fwd_multirow_kernel(
             gate_ptr,
             up_ptr,
             gamma_ptr,
             y_ptr,
-            h_hat_ptr,
             rstd_ptr,
             n_rows,
+            n_rows_bucket,
             dim,
             eps,
             HAS_GAMMA=HAS_GAMMA,
             SAVE_BWD=SAVE_BWD,
             IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
             BLOCK_D=BLOCK_D,
         )
 
     @triton.autotune(
         configs=_K4_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["dim"],
+        key=["n_rows_bucket", "dim"],
     )
     @triton.jit
     def _rmsnorm_silu_gate_bwd_autotuned(
         gate_ptr,
         up_ptr,
         gamma_ptr,
-        h_hat_ptr,
         rstd_ptr,
         dy_ptr,
         dgate_ptr,
         dup_ptr,
+        part_dgamma_ptr,
         n_rows,
+        n_rows_bucket,
         dim,
+        rows_per_split,
         HAS_GAMMA: tl.constexpr,
+        NEED_DGATE: tl.constexpr,
+        NEED_DUP: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
         IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        _rmsnorm_silu_gate_bwd_kernel(
+        _rmsnorm_silu_gate_bwd_multirow_kernel(
             gate_ptr,
             up_ptr,
             gamma_ptr,
-            h_hat_ptr,
             rstd_ptr,
             dy_ptr,
             dgate_ptr,
             dup_ptr,
+            part_dgamma_ptr,
             n_rows,
+            n_rows_bucket,
             dim,
+            rows_per_split,
             HAS_GAMMA=HAS_GAMMA,
+            NEED_DGATE=NEED_DGATE,
+            NEED_DUP=NEED_DUP,
+            NEED_DGAMMA=NEED_DGAMMA,
             IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
+            BLOCK_D=BLOCK_D,
+        )
+
+    @triton.autotune(
+        configs=_K4_MID_BLACKWELL_AUTOTUNE_CONFIGS,
+        key=["n_rows_bucket", "dim"],
+    )
+    @triton.jit
+    def _rmsnorm_silu_gate_bwd_mid_autotuned(
+        gate_ptr,
+        up_ptr,
+        gamma_ptr,
+        rstd_ptr,
+        dy_ptr,
+        dgate_ptr,
+        dup_ptr,
+        part_dgamma_ptr,
+        n_rows,
+        n_rows_bucket,
+        dim,
+        rows_per_split,
+        HAS_GAMMA: tl.constexpr,
+        NEED_DGATE: tl.constexpr,
+        NEED_DUP: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        _rmsnorm_silu_gate_bwd_multirow_kernel(
+            gate_ptr,
+            up_ptr,
+            gamma_ptr,
+            rstd_ptr,
+            dy_ptr,
+            dgate_ptr,
+            dup_ptr,
+            part_dgamma_ptr,
+            n_rows,
+            n_rows_bucket,
+            dim,
+            rows_per_split,
+            HAS_GAMMA=HAS_GAMMA,
+            NEED_DGATE=NEED_DGATE,
+            NEED_DUP=NEED_DUP,
+            NEED_DGAMMA=NEED_DGAMMA,
+            IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
             BLOCK_D=BLOCK_D,
         )
 
     @triton.autotune(
         configs=_K4_WIDE_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["dim"],
+        key=["n_rows_bucket", "dim"],
     )
     @triton.jit
     def _rmsnorm_silu_gate_bwd_wide_autotuned(
         gate_ptr,
         up_ptr,
         gamma_ptr,
-        h_hat_ptr,
         rstd_ptr,
         dy_ptr,
         dgate_ptr,
         dup_ptr,
+        part_dgamma_ptr,
         n_rows,
+        n_rows_bucket,
         dim,
+        rows_per_split,
         HAS_GAMMA: tl.constexpr,
+        NEED_DGATE: tl.constexpr,
+        NEED_DUP: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
         IS_FP64: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        _rmsnorm_silu_gate_bwd_kernel(
+        _rmsnorm_silu_gate_bwd_multirow_kernel(
             gate_ptr,
             up_ptr,
             gamma_ptr,
-            h_hat_ptr,
             rstd_ptr,
             dy_ptr,
             dgate_ptr,
             dup_ptr,
+            part_dgamma_ptr,
             n_rows,
+            n_rows_bucket,
             dim,
+            rows_per_split,
             HAS_GAMMA=HAS_GAMMA,
+            NEED_DGATE=NEED_DGATE,
+            NEED_DUP=NEED_DUP,
+            NEED_DGAMMA=NEED_DGAMMA,
             IS_FP64=IS_FP64,
+            BLOCK_M=BLOCK_M,
             BLOCK_D=BLOCK_D,
         )
+
+
+def _k4_nrows_bucket(n_rows: int) -> int:
+    """Coarse `n_rows` bucket for Triton autotune cache (zero re-tune stalls on variable `N_t`)."""
+    if n_rows <= 256:
+        return 256
+    if n_rows <= 1536:
+        return 1024
+    if n_rows <= 6144:
+        return 4096
+    return 8192
 
 
 def _rmsnorm_silu_gate_differentiable_ref(
@@ -6928,7 +7361,9 @@ def _launch_rmsnorm_silu_gate_fwd(
     n_rows, dim = gate_2d.shape
     can_triton = use_triton and _HAS_TRITON and gate_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
     if not can_triton:
-        return _rmsnorm_silu_gate_differentiable_ref(gate_2d, up_2d, gamma, eps=eps)
+        y_ref, _, rstd_ref = _rmsnorm_silu_gate_differentiable_ref(gate_2d, up_2d, gamma, eps=eps)
+        acc_dtype = torch.float64 if gate_2d.dtype == torch.float64 else torch.float32
+        return y_ref, torch.empty((0,), dtype=acc_dtype, device=gate_2d.device), rstd_ref
 
     disp = get_dual_blackwell_dispatcher(gate_2d.device, profile=profile)
     cfg = disp.select_rmsnorm_silu_gate_config(dim=dim, dtype=gate_2d.dtype)
@@ -6940,28 +7375,29 @@ def _launch_rmsnorm_silu_gate_fwd(
     gam_c = gamma.contiguous() if has_gamma and gamma is not None else g_c
 
     y = torch.empty((n_rows, dim), dtype=gate_2d.dtype, device=gate_2d.device)
+    # Zero `h_hat [N, D]` HBM write: backward recomputes `h_hat = silu(g) * u * rstd` in registers!
+    h_hat = torch.empty((0,), dtype=acc_dtype, device=gate_2d.device)
     if save_bwd:
-        h_hat = torch.empty((n_rows, dim), dtype=acc_dtype, device=gate_2d.device)
         rstd = torch.empty((n_rows,), dtype=acc_dtype, device=gate_2d.device)
     else:
-        h_hat = torch.empty((1,), dtype=acc_dtype, device=gate_2d.device)
         rstd = h_hat
 
-    grid = (n_rows,)
-    if dim >= 256 and gate_2d.dtype != torch.float64:
-        k4_fwd_fn = (
-            _rmsnorm_silu_gate_fwd_wide_autotuned
-            if dim >= 768
-            else _rmsnorm_silu_gate_fwd_autotuned
-        )
-        k4_fwd_fn[grid](
+    n_bucket = _k4_nrows_bucket(n_rows)
+    if dim >= 128 and gate_2d.dtype != torch.float64:
+        if dim > 1024:
+            k4_fwd_fn = _rmsnorm_silu_gate_fwd_wide_autotuned
+        elif dim > 512:
+            k4_fwd_fn = _rmsnorm_silu_gate_fwd_mid_autotuned
+        else:
+            k4_fwd_fn = _rmsnorm_silu_gate_fwd_autotuned
+        k4_fwd_fn[lambda meta: (triton.cdiv(n_rows, meta["BLOCK_M"]),)](
             g_c,
             u_c,
             gam_c,
             y,
-            h_hat,
             rstd,
             n_rows,
+            n_bucket,
             dim,
             float(eps),
             HAS_GAMMA=has_gamma,
@@ -6970,19 +7406,22 @@ def _launch_rmsnorm_silu_gate_fwd(
             BLOCK_D=cfg.block_primary,
         )
     else:
-        _rmsnorm_silu_gate_fwd_kernel[grid](
+        block_m = 4 if (dim <= 256 and gate_2d.dtype != torch.float64 and n_rows >= 256) else 1
+        grid = (triton.cdiv(n_rows, block_m),)
+        _rmsnorm_silu_gate_fwd_multirow_kernel[grid](
             g_c,
             u_c,
             gam_c,
             y,
-            h_hat,
             rstd,
             n_rows,
+            n_bucket,
             dim,
             float(eps),
             HAS_GAMMA=has_gamma,
             SAVE_BWD=save_bwd,
             IS_FP64=(gate_2d.dtype == torch.float64),
+            BLOCK_M=block_m,
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
@@ -7001,25 +7440,32 @@ def _launch_rmsnorm_silu_gate_bwd(
     need_dgamma: bool,
     use_triton: bool,
     profile: str | None = None,
+    need_dgate: bool = True,
+    need_dup: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     n_rows, dim = gate_2d.shape
     acc_dtype = torch.float64 if gate_2d.dtype == torch.float64 else torch.float32
     can_triton = use_triton and _HAS_TRITON and gate_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
 
-    dgamma: torch.Tensor | None = None
-    if need_dgamma and gamma is not None:
-        # FP64 dim=0 reduction eliminates N=5,600+ FP32 summation drift (< 1e-5 abs & rel!)
-        dgamma = (dy_2d.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(gamma.dtype)
-
     if not can_triton:
         g_acc = gate_2d.to(acc_dtype)
         u_acc = up_2d.to(acc_dtype)
         dy_acc = dy_2d.to(acc_dtype)
-        gh = dy_acc * gamma.to(acc_dtype) if gamma is not None else dy_acc
-        mean_proj = (gh * h_hat).mean(dim=-1, keepdim=True)
-        dh = rstd.unsqueeze(-1) * (gh - h_hat * mean_proj)
         sig = torch.sigmoid(g_acc)
         silu_g = g_acc * sig
+        h_hat_acc = (
+            h_hat.to(acc_dtype)
+            if h_hat.shape == gate_2d.shape
+            else (silu_g * u_acc) * rstd.unsqueeze(-1)
+        )
+        dgamma: torch.Tensor | None = None
+        if need_dgamma and gamma is not None:
+            dgamma = (
+                (dy_acc.to(torch.float64) * h_hat_acc.to(torch.float64)).sum(dim=0).to(gamma.dtype)
+            )
+        gh = dy_acc * gamma.to(acc_dtype) if gamma is not None else dy_acc
+        mean_proj = (gh * h_hat_acc).mean(dim=-1, keepdim=True)
+        dh = rstd.unsqueeze(-1) * (gh - h_hat_acc * mean_proj)
         dsilu_g = sig * (1.0 + g_acc * (1.0 - sig))
         dup = (dh * silu_g).to(up_2d.dtype)
         dgate = (dh * u_acc * dsilu_g).to(gate_2d.dtype)
@@ -7033,51 +7479,91 @@ def _launch_rmsnorm_silu_gate_bwd(
     has_gamma = gamma is not None
     gam_c = gamma.contiguous() if has_gamma and gamma is not None else g_c
     dy_c = dy_2d.contiguous()
+    rstd_c = rstd.contiguous()
+    want_dgamma = bool(need_dgamma and has_gamma and gamma is not None)
 
-    dgate = torch.empty((n_rows, dim), dtype=gate_2d.dtype, device=gate_2d.device)
-    dup = torch.empty((n_rows, dim), dtype=up_2d.dtype, device=up_2d.device)
+    dgate = (
+        torch.empty((n_rows, dim), dtype=gate_2d.dtype, device=gate_2d.device)
+        if need_dgate
+        else g_c
+    )
+    dup = torch.empty((n_rows, dim), dtype=up_2d.dtype, device=up_2d.device) if need_dup else u_c
 
-    grid = (n_rows,)
-    if dim >= 256 and gate_2d.dtype != torch.float64:
-        k4_bwd_fn = (
-            _rmsnorm_silu_gate_bwd_wide_autotuned
-            if dim >= 768
-            else _rmsnorm_silu_gate_bwd_autotuned
+    if want_dgamma:
+        # Split-N Kahan FP32 block partials -> single-pass FP64 merge (avoids [N, D] FP64 cast!)
+        target_splits = 96 if disp.is_gb10 else (264 if disp.is_h100 else 376)
+        n_splits = max(1, min(target_splits, n_rows))
+        rows_per_split = n_splits
+        part_dgamma = torch.empty((n_splits, dim), dtype=acc_dtype, device=gate_2d.device)
+    else:
+        n_splits = 1
+        rows_per_split = 1
+        part_dgamma = rstd_c
+
+    n_bucket = _k4_nrows_bucket(n_rows)
+    if dim >= 128 and gate_2d.dtype != torch.float64:
+        if dim > 1024:
+            k4_bwd_fn = _rmsnorm_silu_gate_bwd_wide_autotuned
+        elif dim > 512:
+            k4_bwd_fn = _rmsnorm_silu_gate_bwd_mid_autotuned
+        else:
+            k4_bwd_fn = _rmsnorm_silu_gate_bwd_autotuned
+        grid_fn = (
+            (lambda _meta: (n_splits,))
+            if want_dgamma
+            else (lambda meta: (triton.cdiv(n_rows, meta["BLOCK_M"]),))
         )
-        k4_bwd_fn[grid](
+        k4_bwd_fn[grid_fn](
             g_c,
             u_c,
             gam_c,
-            h_hat.contiguous(),
-            rstd.contiguous(),
+            rstd_c,
             dy_c,
             dgate,
             dup,
+            part_dgamma,
             n_rows,
+            n_bucket,
             dim,
+            rows_per_split,
             HAS_GAMMA=has_gamma,
+            NEED_DGATE=need_dgate,
+            NEED_DUP=need_dup,
+            NEED_DGAMMA=want_dgamma,
             IS_FP64=False,
             BLOCK_D=cfg.block_primary,
         )
     else:
-        _rmsnorm_silu_gate_bwd_kernel[grid](
+        block_m = 4 if (dim <= 256 and gate_2d.dtype != torch.float64 and n_rows >= 256) else 1
+        grid = (n_splits,) if want_dgamma else (triton.cdiv(n_rows, block_m),)
+        _rmsnorm_silu_gate_bwd_multirow_kernel[grid](
             g_c,
             u_c,
             gam_c,
-            h_hat.contiguous(),
-            rstd.contiguous(),
+            rstd_c,
             dy_c,
             dgate,
             dup,
+            part_dgamma,
             n_rows,
+            n_bucket,
             dim,
+            rows_per_split,
             HAS_GAMMA=has_gamma,
+            NEED_DGATE=need_dgate,
+            NEED_DUP=need_dup,
+            NEED_DGAMMA=want_dgamma,
             IS_FP64=(gate_2d.dtype == torch.float64),
+            BLOCK_M=block_m,
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
         )
-    return dgate, dup, dgamma
+
+    dgamma_out: torch.Tensor | None = None
+    if want_dgamma and gamma is not None:
+        dgamma_out = part_dgamma.sum(dim=0, dtype=torch.float64).to(gamma.dtype)
+    return dgate, dup, dgamma_out
 
 
 @torch.library.custom_op("mars_titan_fp32_v2::rmsnorm_silu_gate", mutates_args=())
@@ -7113,7 +7599,7 @@ def _carbon_rmsnorm_silu_gate_fake(
     n_rows, dim = gate_2d.shape
     acc_dtype = torch.float64 if gate_2d.dtype == torch.float64 else torch.float32
     y = gate_2d.new_empty((n_rows, dim))
-    h_hat = gate_2d.new_empty((n_rows, dim), dtype=acc_dtype)
+    h_hat = gate_2d.new_empty((0,), dtype=acc_dtype)
     rstd = gate_2d.new_empty((n_rows,), dtype=acc_dtype)
     return y, h_hat, rstd
 
@@ -7172,6 +7658,8 @@ def _carbon_rmsnorm_silu_gate_bwd_bridge(
         need_dgamma=rg[2],
         use_triton=ctx.use_triton,
         profile=prof,
+        need_dgate=rg[0],
+        need_dup=rg[1],
     )
     return (
         dgate if rg[0] else None,
@@ -7320,8 +7808,8 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
-        eps_t = eps.to(ACC_DTYPE)
-        dim_f = dim.to(ACC_DTYPE)
+        eps_t = tl.full([], eps, ACC_DTYPE)
+        dim_f = tl.full([], dim, ACC_DTYPE)
 
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < dim
@@ -8524,8 +9012,8 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         x_ptr,
         gamma_ptr,
         y_ptr,
-        h_hat_ptr,
-        rstd_ptr,
+        scale_ptr,
+        rstd_s_ptr,
         n_rows,
         dim,
         eps,
@@ -8534,11 +9022,11 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         IS_FP64: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        """Single-pass SRAM overflow-proof & NaN-safe strict-FP32/FP64 RMSNorm (0 spills)."""
+        """Single-pass SRAM overflow-proof & NaN-safe strict-FP32/FP64 RMSNorm (0 `h_hat` write)."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
         INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
         row = tl.program_id(0).to(tl.int64)
-        offs = tl.arange(0, BLOCK_D)
+        offs = tl.arange(0, BLOCK_D).to(tl.int64)
         mask = offs < dim
         base = row * dim + offs
 
@@ -8557,9 +9045,11 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         xs = x_clean / row_scale
         eps_s = (eps_t / row_scale) / row_scale
         mean_sq = tl.sum(xs * xs, axis=0) * inv_dim
-        rstd_s = tl.rsqrt(mean_sq + eps_s)
+        if IS_FP64:
+            rstd_s = one / tl.sqrt(mean_sq + eps_s)
+        else:
+            rstd_s = tl.rsqrt(mean_sq + eps_s)
         h_hat = xs * rstd_s
-        rstd_eff = rstd_s / row_scale
 
         if HAS_GAMMA:
             gam = tl.load(gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last").to(
@@ -8571,58 +9061,322 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         tl.store(y_ptr + base, y_val.to(x_raw.dtype), mask=mask, eviction_policy="evict_first")
         if SAVE_BWD:
-            tl.store(h_hat_ptr + base, h_hat, mask=mask, eviction_policy="evict_first")
-            tl.store(rstd_ptr + row, rstd_eff)
+            tl.store(scale_ptr + row, row_scale)
+            tl.store(rstd_s_ptr + row, rstd_s)
+
+    @triton.jit
+    def _rmsnorm_fp32_fwd_tiled_kernel(
+        x_ptr,
+        gamma_ptr,
+        y_ptr,
+        scale_ptr,
+        rstd_s_ptr,
+        n_rows,
+        dim,
+        eps,
+        HAS_GAMMA: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Tiled overflow-proof & NaN-safe strict-FP32/FP64 RMSNorm (`2048 < dim <= 8192`)."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
+        row = tl.program_id(0).to(tl.int64)
+        row_base = row * dim
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
+        eps_t = tl.full([], eps, ACC_DTYPE)
+        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
+        inv_dim = one / tl.full([], dim, ACC_DTYPE)
+
+        # Pass 1: online max-rescaled sum-of-squares (single scan, 100% overflow-proof)
+        row_scale = one
+        sum_sq = zero
+        for d_start in range(0, dim, BLOCK_D):
+            offs = d_start + tl.arange(0, BLOCK_D).to(tl.int64)
+            mask = offs < dim
+            x_raw = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0)
+            x_acc = x_raw.to(ACC_DTYPE)
+            is_fin = tl.abs(x_acc) < lim_t
+            x_clean = tl.where(mask & is_fin, x_acc, zero)
+            tile_max = tl.max(tl.abs(x_clean), axis=0)
+            new_scale = tl.maximum(row_scale, tile_max)
+            ratio = row_scale / new_scale
+            sum_sq = sum_sq * (ratio * ratio)
+            xs = x_clean / new_scale
+            sum_sq = sum_sq + tl.sum(xs * xs, axis=0)
+            row_scale = new_scale
+
+        mean_sq = sum_sq * inv_dim
+        eps_s = (eps_t / row_scale) / row_scale
+        if IS_FP64:
+            rstd_s = one / tl.sqrt(mean_sq + eps_s)
+        else:
+            rstd_s = tl.rsqrt(mean_sq + eps_s)
+
+        if SAVE_BWD:
+            tl.store(scale_ptr + row, row_scale)
+            tl.store(rstd_s_ptr + row, rstd_s)
+
+        # Pass 2: normalize from L1/L2-hot row and stream output
+        for d_start in range(0, dim, BLOCK_D):
+            offs = d_start + tl.arange(0, BLOCK_D).to(tl.int64)
+            mask = offs < dim
+            x_raw = tl.load(
+                x_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+            )
+            x_acc = x_raw.to(ACC_DTYPE)
+            is_fin = tl.abs(x_acc) < lim_t
+            x_clean = tl.where(mask & is_fin, x_acc, zero)
+            h_hat = (x_clean / row_scale) * rstd_s
+            if HAS_GAMMA:
+                gam = tl.load(
+                    gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last"
+                ).to(ACC_DTYPE)
+                y_val = h_hat * gam
+            else:
+                y_val = h_hat
+            tl.store(
+                y_ptr + row_base + offs,
+                y_val.to(x_raw.dtype),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
     @triton.jit
     def _rmsnorm_fp32_bwd_kernel(
         x_ptr,
         gamma_ptr,
-        h_hat_ptr,
-        rstd_ptr,
+        scale_ptr,
+        rstd_s_ptr,
         dy_ptr,
         dx_ptr,
+        part_dgamma_ptr,
         n_rows,
         dim,
+        n_splits,
         HAS_GAMMA: tl.constexpr,
+        NEED_DX: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
         IS_FP64: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        """Single-pass SRAM exact strict-FP32/FP64 RMSNorm backward with NaN-safe mask."""
+        """Single-pass SRAM exact strict-FP32/FP64 RMSNorm bwd (reg `h_hat` + Kahan `dgamma`)."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
         INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
-        row = tl.program_id(0).to(tl.int64)
-        offs = tl.arange(0, BLOCK_D)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D).to(tl.int64)
         mask = offs < dim
-        base = row * dim + offs
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         lim_t = tl.full([], INF_LIM, ACC_DTYPE)
         inv_dim = one / tl.full([], dim, ACC_DTYPE)
 
-        x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
-        x_acc = x_raw.to(ACC_DTYPE)
-        is_fin = tl.abs(x_acc) < lim_t
-        dy_acc = tl.load(dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
-            ACC_DTYPE
-        )
-        h_hat = tl.load(h_hat_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
-            ACC_DTYPE
-        )
-        rstd_eff = tl.load(rstd_ptr + row).to(ACC_DTYPE)
-
         if HAS_GAMMA:
             gam = tl.load(gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last").to(
                 ACC_DTYPE
             )
-            gh = tl.where(mask, dy_acc * gam, zero)
-        else:
-            gh = tl.where(mask, dy_acc, zero)
 
-        proj = tl.sum(gh * h_hat, axis=0) * inv_dim
-        dx_acc = tl.where(mask & is_fin, rstd_eff * (gh - h_hat * proj), zero)
-        tl.store(dx_ptr + base, dx_acc.to(x_raw.dtype), mask=mask, eviction_policy="evict_first")
+        if not NEED_DGAMMA:
+            row = pid
+            base = row * dim + offs
+            x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
+            x_acc = x_raw.to(ACC_DTYPE)
+            is_fin = tl.abs(x_acc) < lim_t
+            x_clean = tl.where(mask & is_fin, x_acc, zero)
+            dy_acc = tl.load(dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                ACC_DTYPE
+            )
+            row_scale = tl.load(scale_ptr + row).to(ACC_DTYPE)
+            rstd_s = tl.load(rstd_s_ptr + row).to(ACC_DTYPE)
+            h_hat = (x_clean / row_scale) * rstd_s
+            rstd_eff = rstd_s / row_scale
+
+            if HAS_GAMMA:
+                gh = tl.where(mask, dy_acc * gam, zero)
+            else:
+                gh = tl.where(mask, dy_acc, zero)
+
+            proj = tl.sum(gh * h_hat, axis=0) * inv_dim
+            dx_acc = tl.where(mask & is_fin, rstd_eff * (gh - h_hat * proj), zero)
+            if NEED_DX:
+                tl.store(
+                    dx_ptr + base, dx_acc.to(x_raw.dtype), mask=mask, eviction_policy="evict_first"
+                )
+        else:
+            base_rows = n_rows // n_splits
+            rem_rows = n_rows % n_splits
+            row_start = pid * base_rows + tl.minimum(pid, rem_rows)
+            row_end = row_start + base_rows + tl.where(pid < rem_rows, 1, 0)
+            acc_dg = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+            comp_dg = tl.zeros([BLOCK_D], dtype=ACC_DTYPE)
+
+            for row in range(row_start, row_end):
+                base = row * dim + offs
+                x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
+                x_acc = x_raw.to(ACC_DTYPE)
+                is_fin = tl.abs(x_acc) < lim_t
+                x_clean = tl.where(mask & is_fin, x_acc, zero)
+                dy_acc = tl.load(
+                    dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first"
+                ).to(ACC_DTYPE)
+                row_scale = tl.load(scale_ptr + row).to(ACC_DTYPE)
+                rstd_s = tl.load(rstd_s_ptr + row).to(ACC_DTYPE)
+                h_hat = (x_clean / row_scale) * rstd_s
+
+                term_dg = tl.where(mask, dy_acc * h_hat, zero)
+                if not IS_FP64:
+                    y_k = term_dg - comp_dg
+                    t_k = acc_dg + y_k
+                    comp_dg = (t_k - acc_dg) - y_k
+                    acc_dg = t_k
+                else:
+                    acc_dg = acc_dg + term_dg
+
+                if NEED_DX:
+                    rstd_eff = rstd_s / row_scale
+                    if HAS_GAMMA:
+                        gh = tl.where(mask, dy_acc * gam, zero)
+                    else:
+                        gh = tl.where(mask, dy_acc, zero)
+                    proj = tl.sum(gh * h_hat, axis=0) * inv_dim
+                    dx_acc = tl.where(mask & is_fin, rstd_eff * (gh - h_hat * proj), zero)
+                    tl.store(
+                        dx_ptr + base,
+                        dx_acc.to(x_raw.dtype),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
+
+            tl.store(part_dgamma_ptr + pid * dim + offs, acc_dg, mask=mask)
+
+    @triton.jit
+    def _rmsnorm_fp32_bwd_tiled_kernel(
+        x_ptr,
+        gamma_ptr,
+        scale_ptr,
+        rstd_s_ptr,
+        dy_ptr,
+        dx_ptr,
+        part_dgamma_ptr,
+        part_comp_ptr,
+        n_rows,
+        dim,
+        n_splits,
+        HAS_GAMMA: tl.constexpr,
+        NEED_DX: tl.constexpr,
+        NEED_DGAMMA: tl.constexpr,
+        IS_FP64: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Tiled strict-FP32/FP64 RMSNorm backward for `2048 < dim <= 8192` + L1 Kahan `dgamma`."""
+        ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
+        pid = tl.program_id(0).to(tl.int64)
+
+        zero = tl.full([], 0.0, ACC_DTYPE)
+        one = tl.full([], 1.0, ACC_DTYPE)
+        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
+        inv_dim = one / tl.full([], dim, ACC_DTYPE)
+
+        if not NEED_DGAMMA:
+            row_start = pid
+            row_end = pid + 1
+        else:
+            base_rows = n_rows // n_splits
+            rem_rows = n_rows % n_splits
+            row_start = pid * base_rows + tl.minimum(pid, rem_rows)
+            row_end = row_start + base_rows + tl.where(pid < rem_rows, 1, 0)
+
+        part_base = pid * dim
+        for row in range(row_start, row_end):
+            row_base = row * dim
+            row_scale = tl.load(scale_ptr + row).to(ACC_DTYPE)
+            rstd_s = tl.load(rstd_s_ptr + row).to(ACC_DTYPE)
+            rstd_eff = rstd_s / row_scale
+
+            proj = zero
+            if NEED_DX:
+                for d_start in range(0, dim, BLOCK_D):
+                    offs = d_start + tl.arange(0, BLOCK_D).to(tl.int64)
+                    mask = offs < dim
+                    x_raw = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0)
+                    x_acc = x_raw.to(ACC_DTYPE)
+                    is_fin = tl.abs(x_acc) < lim_t
+                    x_clean = tl.where(mask & is_fin, x_acc, zero)
+                    dy_acc = tl.load(dy_ptr + row_base + offs, mask=mask, other=0.0).to(ACC_DTYPE)
+                    h_hat = (x_clean / row_scale) * rstd_s
+                    if HAS_GAMMA:
+                        gam = tl.load(
+                            gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last"
+                        ).to(ACC_DTYPE)
+                        gh = tl.where(mask, dy_acc * gam, zero)
+                    else:
+                        gh = tl.where(mask, dy_acc, zero)
+                    proj = proj + tl.sum(gh * h_hat, axis=0)
+                proj = proj * inv_dim
+
+            is_first = row == row_start
+            for d_start in range(0, dim, BLOCK_D):
+                offs = d_start + tl.arange(0, BLOCK_D).to(tl.int64)
+                mask = offs < dim
+                x_raw = tl.load(
+                    x_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+                )
+                x_acc = x_raw.to(ACC_DTYPE)
+                is_fin = tl.abs(x_acc) < lim_t
+                x_clean = tl.where(mask & is_fin, x_acc, zero)
+                dy_acc = tl.load(
+                    dy_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+                ).to(ACC_DTYPE)
+                h_hat = (x_clean / row_scale) * rstd_s
+
+                if NEED_DX:
+                    if HAS_GAMMA:
+                        gam = tl.load(
+                            gamma_ptr + offs, mask=mask, other=1.0, eviction_policy="evict_last"
+                        ).to(ACC_DTYPE)
+                        gh = tl.where(mask, dy_acc * gam, zero)
+                    else:
+                        gh = tl.where(mask, dy_acc, zero)
+                    dx_acc = tl.where(mask & is_fin, rstd_eff * (gh - h_hat * proj), zero)
+                    tl.store(
+                        dx_ptr + row_base + offs,
+                        dx_acc.to(x_raw.dtype),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
+
+                if NEED_DGAMMA:
+                    term_dg = tl.where(mask, dy_acc * h_hat, zero)
+                    if is_first:
+                        tl.store(part_dgamma_ptr + part_base + offs, term_dg, mask=mask)
+                        if not IS_FP64:
+                            tl.store(
+                                part_comp_ptr + part_base + offs,
+                                tl.zeros([BLOCK_D], dtype=ACC_DTYPE),
+                                mask=mask,
+                            )
+                    else:
+                        acc_prev = tl.load(
+                            part_dgamma_ptr + part_base + offs, mask=mask, other=0.0
+                        ).to(ACC_DTYPE)
+                        if not IS_FP64:
+                            comp_prev = tl.load(
+                                part_comp_ptr + part_base + offs, mask=mask, other=0.0
+                            ).to(ACC_DTYPE)
+                            y_k = term_dg - comp_prev
+                            t_k = acc_prev + y_k
+                            comp_new = (t_k - acc_prev) - y_k
+                            tl.store(part_dgamma_ptr + part_base + offs, t_k, mask=mask)
+                            tl.store(part_comp_ptr + part_base + offs, comp_new, mask=mask)
+                        else:
+                            tl.store(
+                                part_dgamma_ptr + part_base + offs, acc_prev + term_dg, mask=mask
+                            )
 
 
 def _rmsnorm_fp32_differentiable_ref(
@@ -8640,12 +9394,11 @@ def _rmsnorm_fp32_differentiable_ref(
     eps_s = (float(eps) / scale) / scale
     rstd_s = torch.rsqrt((xs * xs).mean(dim=-1, keepdim=True) + eps_s)
     h_hat = xs * rstd_s
-    rstd_eff = (rstd_s / scale).squeeze(-1)
     if gamma is not None:
         y = (h_hat * gamma.to(acc_dtype)).to(x_2d.dtype)
     else:
         y = h_hat.to(x_2d.dtype).clone()
-    return y, h_hat, rstd_eff
+    return y, scale.squeeze(-1), rstd_s.squeeze(-1)
 
 
 def _launch_rmsnorm_fp32_fwd(
@@ -8658,93 +9411,189 @@ def _launch_rmsnorm_fp32_fwd(
     profile: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n_rows, dim = x_2d.shape
-    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
+    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 8192 and n_rows >= 1
     if not can_triton:
         return _rmsnorm_fp32_differentiable_ref(x_2d, gamma, eps=eps)
 
     disp = get_dual_blackwell_dispatcher(x_2d.device, profile=profile)
-    cfg = disp.select_rmsnorm_silu_gate_config(dim=dim, dtype=x_2d.dtype)
     acc_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
+    is_fp64 = x_2d.dtype == torch.float64
 
     x_c = x_2d.contiguous()
     has_gamma = gamma is not None
     gam_c = gamma.contiguous() if has_gamma and gamma is not None else x_c
     y = torch.empty((n_rows, dim), dtype=x_2d.dtype, device=x_2d.device)
     if save_bwd:
-        h_hat = torch.empty((n_rows, dim), dtype=acc_dtype, device=x_2d.device)
-        rstd = torch.empty((n_rows,), dtype=acc_dtype, device=x_2d.device)
+        row_scale = torch.empty((n_rows,), dtype=acc_dtype, device=x_2d.device)
+        rstd_s = torch.empty((n_rows,), dtype=acc_dtype, device=x_2d.device)
     else:
-        h_hat = torch.empty((1,), dtype=acc_dtype, device=x_2d.device)
-        rstd = h_hat
+        row_scale = torch.empty((1,), dtype=acc_dtype, device=x_2d.device)
+        rstd_s = row_scale
 
-    _rmsnorm_fp32_fwd_kernel[(n_rows,)](
-        x_c,
-        gam_c,
-        y,
-        h_hat,
-        rstd,
-        n_rows,
-        dim,
-        float(eps),
-        HAS_GAMMA=has_gamma,
-        SAVE_BWD=save_bwd,
-        IS_FP64=(x_2d.dtype == torch.float64),
-        BLOCK_D=cfg.block_primary,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
-    return y, h_hat, rstd
+    if dim <= 2048:
+        cfg = disp.select_rmsnorm_silu_gate_config(dim=dim, dtype=x_2d.dtype)
+        _rmsnorm_fp32_fwd_kernel[(n_rows,)](
+            x_c,
+            gam_c,
+            y,
+            row_scale,
+            rstd_s,
+            n_rows,
+            dim,
+            float(eps),
+            HAS_GAMMA=has_gamma,
+            SAVE_BWD=save_bwd,
+            IS_FP64=is_fp64,
+            BLOCK_D=cfg.block_primary,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
+    else:
+        block_d = 512 if is_fp64 else 1024
+        num_warps = 8
+        num_stages = 3 if disp.is_h100 else (2 if (disp.is_gb10 or disp.is_rtx_pro_6000) else 1)
+        _rmsnorm_fp32_fwd_tiled_kernel[(n_rows,)](
+            x_c,
+            gam_c,
+            y,
+            row_scale,
+            rstd_s,
+            n_rows,
+            dim,
+            float(eps),
+            HAS_GAMMA=has_gamma,
+            SAVE_BWD=save_bwd,
+            IS_FP64=is_fp64,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    return y, row_scale, rstd_s
 
 
 def _launch_rmsnorm_fp32_bwd(
     x_2d: torch.Tensor,
     gamma: torch.Tensor | None,
-    h_hat: torch.Tensor,
-    rstd: torch.Tensor,
+    row_scale: torch.Tensor,
+    rstd_s: torch.Tensor,
     dy_2d: torch.Tensor,
     *,
     need_dgamma: bool,
     use_triton: bool,
     profile: str | None = None,
+    need_dx: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     n_rows, dim = x_2d.shape
     acc_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
-    dgamma: torch.Tensor | None = None
-    if need_dgamma and gamma is not None:
-        dgamma = (dy_2d.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(gamma.dtype)
+    is_fp64 = x_2d.dtype == torch.float64
+    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 8192 and n_rows >= 1
 
-    can_triton = use_triton and _HAS_TRITON and x_2d.is_cuda and 1 <= dim <= 2048 and n_rows >= 1
     if not can_triton:
         x_acc = x_2d.to(acc_dtype)
         is_fin = torch.isfinite(x_acc)
+        x_clean = torch.where(is_fin, x_acc, torch.zeros_like(x_acc))
         dy_acc = dy_2d.to(acc_dtype)
+        if row_scale.ndim == 2 and row_scale.shape == x_2d.shape:
+            # Backward-compatibility path if a caller passes legacy 2D `(h_hat, rstd_eff)`
+            h_hat = row_scale.to(acc_dtype)
+            rstd_eff = rstd_s.to(acc_dtype).unsqueeze(-1)
+        else:
+            sc = row_scale.to(acc_dtype).unsqueeze(-1)
+            rs = rstd_s.to(acc_dtype).unsqueeze(-1)
+            h_hat = (x_clean / sc) * rs
+            rstd_eff = rs / sc
+        dgamma: torch.Tensor | None = None
+        if need_dgamma and gamma is not None:
+            dgamma = (dy_acc.to(torch.float64) * h_hat.to(torch.float64)).sum(dim=0).to(gamma.dtype)
         gh = dy_acc * gamma.to(acc_dtype) if gamma is not None else dy_acc
         proj = (gh * h_hat).mean(dim=-1, keepdim=True)
-        dx = torch.where(is_fin, rstd.unsqueeze(-1) * (gh - h_hat * proj), torch.zeros_like(gh))
+        dx = torch.where(is_fin, rstd_eff * (gh - h_hat * proj), torch.zeros_like(gh))
         return dx.to(x_2d.dtype), dgamma
 
     disp = get_dual_blackwell_dispatcher(x_2d.device, profile=profile)
-    cfg = disp.select_rmsnorm_silu_gate_config(dim=dim, dtype=x_2d.dtype)
     x_c = x_2d.contiguous()
+    dy_c = dy_2d.contiguous()
     has_gamma = gamma is not None
     gam_c = gamma.contiguous() if has_gamma and gamma is not None else x_c
-    dx = torch.empty((n_rows, dim), dtype=x_2d.dtype, device=x_2d.device)
-    _rmsnorm_fp32_bwd_kernel[(n_rows,)](
-        x_c,
-        gam_c,
-        h_hat.contiguous(),
-        rstd.contiguous(),
-        dy_2d.contiguous(),
-        dx,
-        n_rows,
-        dim,
-        HAS_GAMMA=has_gamma,
-        IS_FP64=(x_2d.dtype == torch.float64),
-        BLOCK_D=cfg.block_primary,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
-    return dx, dgamma
+    scale_c = row_scale.contiguous()
+    rstd_c = rstd_s.contiguous()
+    want_dgamma = bool(need_dgamma and has_gamma and gamma is not None)
+    dx = torch.empty((n_rows, dim), dtype=x_2d.dtype, device=x_2d.device) if need_dx else x_c
+
+    if dim <= 2048:
+        cfg = disp.select_rmsnorm_silu_gate_config(dim=dim, dtype=x_2d.dtype)
+        if want_dgamma:
+            target_splits = 96 if disp.is_gb10 else (264 if disp.is_h100 else 376)
+            n_splits = max(1, min(n_rows, target_splits))
+            part_dgamma = torch.empty((n_splits, dim), dtype=acc_dtype, device=x_2d.device)
+            grid = (n_splits,)
+        else:
+            n_splits = 1
+            part_dgamma = rstd_c
+            grid = (n_rows,)
+        _rmsnorm_fp32_bwd_kernel[grid](
+            x_c,
+            gam_c,
+            scale_c,
+            rstd_c,
+            dy_c,
+            dx,
+            part_dgamma,
+            n_rows,
+            dim,
+            n_splits,
+            HAS_GAMMA=has_gamma,
+            NEED_DX=need_dx,
+            NEED_DGAMMA=want_dgamma,
+            IS_FP64=is_fp64,
+            BLOCK_D=cfg.block_primary,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+        )
+    else:
+        block_d = 512 if is_fp64 else 1024
+        num_warps = 8
+        num_stages = 3 if disp.is_h100 else (2 if (disp.is_gb10 or disp.is_rtx_pro_6000) else 1)
+        if want_dgamma:
+            target_splits = 96 if disp.is_gb10 else (132 if disp.is_h100 else 188)
+            n_splits = max(1, min(n_rows, target_splits))
+            part_dgamma = torch.empty((n_splits, dim), dtype=acc_dtype, device=x_2d.device)
+            part_comp = (
+                torch.empty((n_splits, dim), dtype=acc_dtype, device=x_2d.device)
+                if not is_fp64
+                else part_dgamma
+            )
+            grid = (n_splits,)
+        else:
+            n_splits = 1
+            part_dgamma = rstd_c
+            part_comp = rstd_c
+            grid = (n_rows,)
+        _rmsnorm_fp32_bwd_tiled_kernel[grid](
+            x_c,
+            gam_c,
+            scale_c,
+            rstd_c,
+            dy_c,
+            dx,
+            part_dgamma,
+            part_comp,
+            n_rows,
+            dim,
+            n_splits,
+            HAS_GAMMA=has_gamma,
+            NEED_DX=need_dx,
+            NEED_DGAMMA=want_dgamma,
+            IS_FP64=is_fp64,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+
+    dgamma_out: torch.Tensor | None = None
+    if want_dgamma and gamma is not None:
+        dgamma_out = part_dgamma.sum(dim=0, dtype=torch.float64).to(gamma.dtype)
+    return dx, dgamma_out
 
 
 @torch.library.custom_op("mars_titan_fp32_v2::rmsnorm_fp32", mutates_args=())
@@ -8773,7 +9622,7 @@ def _carbon_rmsnorm_fp32_fake(
     acc_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
     return (
         x_2d.new_empty((n_rows, dim)),
-        x_2d.new_empty((n_rows, dim), dtype=acc_dtype),
+        x_2d.new_empty((n_rows,), dtype=acc_dtype),
         x_2d.new_empty((n_rows,), dtype=acc_dtype),
     )
 
@@ -8782,7 +9631,7 @@ def _carbon_rmsnorm_fp32_setup_ctx(
     ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]
 ) -> None:
     x_2d, gamma, eps, use_triton, profile_code = inputs
-    _, h_hat, rstd = output
+    _, row_scale, rstd_s = output
     ctx.has_gamma = gamma is not None
     ctx.eps = float(eps)
     ctx.use_triton = bool(use_triton)
@@ -8791,17 +9640,17 @@ def _carbon_rmsnorm_fp32_setup_ctx(
         bool(x_2d.requires_grad),
         bool(gamma.requires_grad) if gamma is not None else False,
     )
-    saved: list[torch.Tensor] = [x_2d, h_hat, rstd]
+    saved: list[torch.Tensor] = [x_2d, row_scale, rstd_s]
     if gamma is not None:
         saved.append(gamma)
     ctx.save_for_backward(*saved)
 
 
 def _carbon_rmsnorm_fp32_bwd_bridge(
-    ctx: Any, grad_y: torch.Tensor, _grad_h_hat: torch.Tensor, _grad_rstd: torch.Tensor
+    ctx: Any, grad_y: torch.Tensor, _grad_scale: torch.Tensor, _grad_rstd: torch.Tensor
 ) -> tuple[Any, ...]:
     saved = list(ctx.saved_tensors)
-    x_2d, h_hat, rstd = saved[:3]
+    x_2d, row_scale, rstd_s = saved[:3]
     gamma = saved[3] if ctx.has_gamma else None
     if torch.is_grad_enabled():
         with torch.enable_grad():
@@ -8817,12 +9666,13 @@ def _carbon_rmsnorm_fp32_bwd_bridge(
     dx, dgamma = _launch_rmsnorm_fp32_bwd(
         x_2d,
         gamma,
-        h_hat,
-        rstd,
+        row_scale,
+        rstd_s,
         grad_y,
         need_dgamma=rg[1],
         use_triton=ctx.use_triton,
         profile=prof,
+        need_dx=rg[0],
     )
     return dx if rg[0] else None, dgamma if rg[1] else None, None, None, None
 
@@ -9148,7 +9998,7 @@ def _launch_residual_add_rmsnorm_fp32_fwd(
         block_d = _next_pow2(dim, minimum=16)
         num_warps = 4 if block_d <= 512 else (8 if block_d <= 2048 else 16)
         prof_name = detect_carbon_hardware_profile(xc.device, override_profile=profile)
-        num_stages = 3 if prof_name == "RTX_PRO_6000_SM120" else 2
+        num_stages = 3 if prof_name in ("RTX_PRO_6000_SM120", "H100_SM90") else 2
         _residual_add_rmsnorm_fp32_fwd_kernel[(n_rows,)](
             xc,
             rc,
@@ -9222,7 +10072,7 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
             block_d = _next_pow2(dim, minimum=16)
             num_warps = 4 if block_d <= 512 else (8 if block_d <= 2048 else 16)
             prof_name = detect_carbon_hardware_profile(hc.device, override_profile=profile)
-            num_stages = 3 if prof_name == "RTX_PRO_6000_SM120" else 2
+            num_stages = 3 if prof_name in ("RTX_PRO_6000_SM120", "H100_SM90") else 2
             _residual_add_rmsnorm_fp32_bwd_kernel[(n_rows,)](
                 xc,
                 rc,
