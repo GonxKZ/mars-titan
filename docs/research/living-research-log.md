@@ -1892,3 +1892,18 @@ Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, 
 - **Commits locales (sin subir a GitHub):** `5030e635` datos v13 y paquetes, `3653684f` datos externos, `366aef23` rivales, `2cef6f36` entrenadores V12, `c2abd274` lanzador de campaña, `6506053a` vigilante, arranque y cuadernos.
 - **Lo que hay en Drive para el lanzamiento:** código `code/v13-20261130/repo.tar.gz` (SHA-256 `2961bac2e7b2…`), `MANIFEST.sha256`, `BUNDLES.json` y 32 paquetes (25,92 GiB), todo comprobado con `rclone check`.
 - **Gasto de pruebas y ensayos:** 18,95 CCU (saldo 3.016,65 → 2.997,70).
+
+### 22.13.33 Lanzamiento programado y correcciones a lo anotado antes (30-nov, 08:45)
+
+- **Corrección de 22.13.31:** la cola de F5 + 3MEM + OMNI tiene **168** trabajos, no 144; el total es 132 + 204 + 168 = **504 trabajos de familia** en 24 huecos, más el trabajo de la escalera (505 distintos, ninguno repetido entre sesiones; comprobado con el planificador real).
+- **Corrección de 22.13.32:** el código subido a Drive se volvió a empaquetar tras el último commit; el definitivo corresponde al commit `c1101be4` y su SHA-256 es `851a12f20962…` (las entradas posteriores de esta memoria son solo documentación).
+- **Sesiones de la campaña `v13-20261130` (un solo vigilante, tope 1.970 CCU, reserva 30, tope adicional por gasto real leído de la cuenta):**
+
+| Sesión | Qué entrena | Procesos | Presupuesto | Datos que baja |
+|---|---|---:|---:|---|
+| `f1` | F1 Titans + F2 Holográfico (132 trabajos) | 8 | 560 CCU (48 h + margen) | todo |
+| `f3` | F3 MMARRS + línea V12 + F4 Cognitivo (204; sin la escalera) | 8 | 560 CCU | todo |
+| `f5` | F5 Apex + 3MEM + OMNI (168) | 8 | 560 CCU | todo |
+| `f2` | Escalera de tamaños V12.5 17 M → 4B en CN moderno, GPU sola (límite por tramo 9 h) | 1 | 255 CCU (≈ 20,8 h de entrenamiento) | solo CN moderno |
+
+- **Automatización (no depende de ninguna sesión abierta):** temporizador `v13-watcher-main` el lunes 30 a las 13:45 (crea las cuatro G4, prepara ≈ 11 min y entrena hacia las 14:00; si Colab niega una G4 reintenta cada 5 min como máximo; si el vigilante cae, systemd lo rearranca y continúa desde su estado); `v13-watcher-stop` el miércoles 2 a las 13:40 (parada ordenada con subida final); `v13-watcher-status` cada 20 min (instantánea en `dataset_v13_launch/logs/watcher_main_status.log`). Relevos cada 22,5 h. Para cancelar antes de las 13:45: `systemctl --user stop v13-watcher-main.timer`.
