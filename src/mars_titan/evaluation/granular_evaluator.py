@@ -312,6 +312,7 @@ def _compute_portfolio_var05_backtest(
     factor_cov: np.ndarray | None,
     var_cov_mode: str,
     var_ewma_decay: float,
+    min_factor_rank: int | None = None,
 ) -> tuple[np.ndarray, list[float], str]:
     """Backtest causal de VaR 5 % de cartera incorporando covarianza factorial o EWMA causal."""
     exp_arr: np.ndarray | None = None
@@ -332,10 +333,15 @@ def _compute_portfolio_var05_backtest(
         resolved_mode = "independent"
     elif var_cov_mode == "ewma_portfolio":
         resolved_mode = "ewma_portfolio"
+    elif var_cov_mode == "factor_ewma" and exp_arr is not None:
+        resolved_mode = "causal_factor_ewma"
     elif exp_arr is not None and fc_arr is not None:
         resolved_mode = "explicit_factor"
     elif exp_arr is not None:
-        resolved_mode = "causal_factor_ewma"
+        if min_factor_rank is not None and exp_arr.shape[1] < int(min_factor_rank):
+            resolved_mode = "ewma_portfolio"
+        else:
+            resolved_mode = "causal_factor_ewma"
     else:
         resolved_mode = "causal_corr_ewma"
 

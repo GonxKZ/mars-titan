@@ -233,3 +233,184 @@ def test_gp_alpha_decay_ensemble_stacker_cal_only_and_fail_closed() -> None:
     ev_bad["aid"][0] = 999999
     with pytest.raises(ValueError, match="alignment mismatch"):
         stacker.fit_and_blend({"A": cal_a, "B": cal_b}, {"A": ev_a, "B": ev_bad})
+
+
+def test_p0_1_prob_up_decoupled_from_online_pid_and_cal_only_native_selection() -> None:
+    """P0-1(a): prob_up uses static pre-PID signals and cal-only native dir_logit selection."""
+    cal = _make_synthetic_panel(21, n_days=80, n_assets=60, drift_bps=5.0)
+    ev = _make_synthetic_panel(22, n_days=80, n_assets=60, drift_bps=5.0)
+
+    # Inject a strong native directional probability head (like V12.5/V12.6/V12.7 dir_logit)
+    rng = np.random.default_rng(777)
+    for split in (cal, ev):
+        y_s = split["y"].astype(np.float64)
+        logit_nat = 35.0 * y_s + rng.normal(0.0, 0.75, size=len(y_s))
+        split["prob_up"] = (1.0 / (1.0 + np.exp(-np.clip(logit_nat, -8.0, 8.0)))).astype(np.float32)
+
+    aligner = ParetoConformalPostTrainingAligner(market="CN", enable_online_pid=True).fit(cal)
+    assert aligner.params_ is not None
+    assert aligner.params_.prob_mode in ("native_prob_up", "blend_cdf_native", "blend_snr_native")
+    assert aligner.params_.prob_native_weight > 0.0
+
+    # 1. Exact decoupling from online PID: prob_up is bit-for-bit identical with vs without PID!
+    ev_pid = aligner.transform(ev, use_online_pid=True)
+    ev_nopid = aligner.transform(ev, use_online_pid=False)
+    np.testing.assert_allclose(ev_pid["prob_up"], ev_nopid["prob_up"], atol=0.0, rtol=0.0)
+    assert int(np.sum(np.diff(ev_pid["q"], axis=-1) < -1e-7)) == 0
+
+    # 2. Online PID actually moved quantiles on eval while leaving prob_up untouched
+    assert float(np.max(np.abs(ev_pid["q"] - ev_nopid["q"]))) > 1e-6
+
+    # 3. Native selection genuinely improves calibration / discrimination vs static-only on eval
+    cal_no_nat = {k: v for k, v in cal.items() if k != "prob_up"}
+    ev_no_nat = {k: v for k, v in ev.items() if k != "prob_up"}
+    al_static = ParetoConformalPostTrainingAligner(market="CN", enable_online_pid=True).fit(
+        cal_no_nat
+    )
+    ev_static = al_static.transform(ev_no_nat, use_online_pid=True)
+    yb = (ev["y"] > 0.0).astype(np.float64)
+    ll_nat = float(
+        -np.mean(
+            yb * np.log(np.clip(ev_pid["prob_up"], 1e-6, 1 - 1e-6))
+            + (1 - yb) * np.log(np.clip(1 - ev_pid["prob_up"], 1e-6, 1 - 1e-6))
+        )
+    )
+    ll_stat = float(
+        -np.mean(
+            yb * np.log(np.clip(ev_static["prob_up"], 1e-6, 1 - 1e-6))
+            + (1 - yb) * np.log(np.clip(1 - ev_static["prob_up"], 1e-6, 1 - 1e-6))
+        )
+    )
+    assert ll_nat < ll_stat
+
+    # 4. Graceful fallback if `prob_up` is absent at transform time
+    ev_fallback = aligner.transform(ev_no_nat, use_online_pid=True)
+    assert np.all(np.isfinite(ev_fallback["prob_up"]))
+    assert float(np.min(ev_fallback["prob_up"])) > 0.0
+    assert float(np.max(ev_fallback["prob_up"])) < 1.0
+
+
+def test_p0_1_hybrid_scale_falls_back_to_calibrated_vol_when_q_beta_zero() -> None:
+    """P0-1(b): scale-blown raw quantiles (`q_beta == 0`) use calibrated `vol`, not flat 0.25."""
+    cal = _make_synthetic_panel(31, n_days=60, n_assets=60, drift_bps=2.0)
+    ev = _make_synthetic_panel(32, n_days=60, n_assets=60, drift_bps=2.0)
+
+    # Strong cross-sectional heteroscedasticity in `vol` + severely scale-blown raw quantiles
+    rng = np.random.default_rng(314)
+    z_q = np.array([-2.326, -1.645, -1.282, -0.674, 0.0, 0.674, 1.282, 1.645, 2.326])
+    for split in (cal, ev):
+        n = len(split["y"])
+        vol_h = rng.uniform(0.008, 0.055, size=n).astype(np.float32)
+        split["vol"] = vol_h
+        split["y"] = (split["pred"] + vol_h * rng.standard_normal(n)).astype(np.float32)
+        # Blow up raw quantile spread 25x so q_scale_med >> 5 * y_res_iqr -> q_beta = 0.0
+        split["q"] = (split["pred"][:, None] + 0.50 * z_q[None, :]).astype(np.float32)
+
+    aligner = ParetoConformalPostTrainingAligner(market="CN", enable_online_pid=True).fit(cal)
+    assert aligner.params_ is not None
+    assert aligner.params_.q_beta == 0.0
+
+    s_ev = aligner._hybrid_scale(ev, aligner.params_.gamma_scale, q_beta=aligner.params_.q_beta)
+    # Must NOT clamp flat at 0.25; must stay strictly proportional to heteroscedastic `vol`
+    assert float(np.max(s_ev)) < 0.24
+    assert float(np.std(s_ev)) > 0.005
+    corr_vol = float(np.corrcoef(s_ev, ev["vol"].astype(np.float64))[0, 1])
+    assert corr_vol > 0.999
+
+    ev_out = aligner.transform(ev, use_online_pid=True)
+    assert int(np.sum(np.diff(ev_out["q"], axis=-1) < -1e-7)) == 0
+    assert np.all(np.isfinite(ev_out["q"]))
+    assert np.all(np.isfinite(ev_out["prob_up"]))
+
+    # Edge case: `q_beta == 0.0` + `inf`/`-inf`/`nan` in `ev["q"]` must NEVER yield `0.0*inf=NaN`
+    ev_inf = {k: v.copy() for k, v in ev.items()}
+    ev_inf["q"][0, 0] = np.inf
+    ev_inf["q"][1, -1] = -np.inf
+    ev_inf["q"][2, 4] = np.nan
+    ev_inf_out = aligner.transform(ev_inf, use_online_pid=True)
+    assert np.all(np.isfinite(ev_inf_out["q"]))
+    assert np.all(np.isfinite(ev_inf_out["prob_up"]))
+    assert int(np.sum(np.diff(ev_inf_out["q"], axis=-1) < -1e-7)) == 0
+    np.testing.assert_allclose(ev_out["q"], ev_inf_out["q"], atol=0.0, rtol=0.0)
+
+
+def test_p0_1_zero_whole_eval_peek_under_future_prob_up_q_corruption_and_small_slice() -> None:
+    """Strict row/prefix causality: future prob_up/q corruption and <20-row slices have 0.0 diff."""
+    cal = _make_synthetic_panel(41, n_days=80, n_assets=60, drift_bps=4.0)
+    ev = _make_synthetic_panel(42, n_days=80, n_assets=60, drift_bps=4.0)
+
+    # 1. Well-scaled raw quantiles (`q_beta > 0`, `use_iqr_hybrid=True`) + native prob_up
+    rng = np.random.default_rng(4242)
+    z_q = np.array([-2.326, -1.645, -1.282, -0.674, 0.0, 0.674, 1.282, 1.645, 2.326])
+    for split in (cal, ev):
+        y_s = split["y"].astype(np.float64)
+        vol_s = split["vol"].astype(np.float64)
+        split["q"] = (split["pred"][:, None] + vol_s[:, None] * z_q[None, :]).astype(np.float32)
+        logit_nat = 30.0 * y_s + rng.normal(0.0, 0.7, size=len(y_s))
+        split["prob_up"] = (1.0 / (1.0 + np.exp(-np.clip(logit_nat, -8.0, 8.0)))).astype(np.float32)
+
+    aligner = ParetoConformalPostTrainingAligner(market="CN", enable_online_pid=True).fit(cal)
+    assert aligner.params_ is not None
+    assert aligner.params_.prob_native_weight > 0.0
+    ev_base = aligner.transform(ev, use_online_pid=True)
+
+    # (a) Corrupt future `ev["prob_up"]` (`1.5`, `NaN`, `Inf`) at t >= 20 -> 0.0 diff on t < 20!
+    cut = int(ev["bounds"][20, 0])
+    ev_bad_p = {k: v.copy() for k, v in ev.items()}
+    ev_bad_p["prob_up"][-1] = 1.5
+    ev_bad_p["prob_up"][cut] = np.nan
+    ev_bad_p["prob_up"][cut + 1] = np.inf
+    ev_out_p = aligner.transform(ev_bad_p, use_online_pid=True)
+    np.testing.assert_allclose(ev_base["pred"][:cut], ev_out_p["pred"][:cut], atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(ev_base["q"][:cut], ev_out_p["q"][:cut], atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(
+        ev_base["prob_up"][:cut], ev_out_p["prob_up"][:cut], atol=0.0, rtol=0.0
+    )
+    assert np.all(np.isfinite(ev_out_p["prob_up"]))
+
+    # (b) Small `< 20`-row single-session slice must match full-eval session 0 bit-for-bit!
+    n_small = 10
+    ev_small = {
+        k: (np.array([[0, n_small]], dtype=np.int64) if k == "bounds" else v[:n_small].copy())
+        for k, v in ev.items()
+    }
+    # Use a single 10-asset full session to compare against full-eval session 0 of same width
+    ev_10 = {
+        k: (
+            np.array([[i * n_small, (i + 1) * n_small] for i in range(5)], dtype=np.int64)
+            if k == "bounds"
+            else v[: 5 * n_small].copy()
+        )
+        for k, v in ev.items()
+    }
+    out_10_full = aligner.transform(ev_10, use_online_pid=True)
+    out_10_one = aligner.transform(ev_small, use_online_pid=True)
+    np.testing.assert_allclose(
+        out_10_full["prob_up"][:n_small], out_10_one["prob_up"], atol=0.0, rtol=0.0
+    )
+
+    # (c) Force `q_beta > 0` + `use_iqr_hybrid = True` and zero ALL future `ev["q"]` at t >= 20!
+    aligner.params_.q_beta = 0.5
+    aligner.params_.use_iqr_hybrid = True
+    ev_base_q = aligner.transform(ev, use_online_pid=True)
+    ev_zero_q = {k: v.copy() for k, v in ev.items()}
+    ev_zero_q["q"][cut:] = 0.0
+    ev_out_q = aligner.transform(ev_zero_q, use_online_pid=True)
+    np.testing.assert_allclose(ev_base_q["q"][:cut], ev_out_q["q"][:cut], atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(
+        ev_base_q["prob_up"][:cut], ev_out_q["prob_up"][:cut], atol=0.0, rtol=0.0
+    )
+
+    # (d) GPAlphaDecayEnsembleStacker with sparse NaN in prob_up -> 0 NaNs + 0.0 prefix diff
+    cal_b = {k: v.copy() for k, v in cal.items()}
+    ev_b = {k: v.copy() for k, v in ev.items()}
+    cal_b["prob_up"][0] = np.nan
+    ev_b["prob_up"][0] = np.nan
+    stacker = GPAlphaDecayEnsembleStacker(market="CN")
+    c_bl, e_bl = stacker.fit_and_blend({"A": cal, "B": cal_b}, {"A": ev, "B": ev_b})
+    assert np.all(np.isfinite(c_bl["prob_up"]))
+    assert np.all(np.isfinite(e_bl["prob_up"]))
+    ev_b_fut = {k: v.copy() for k, v in ev_b.items()}
+    ev_b_fut["prob_up"][-1] = 1.5
+    _, e_bl_fut = stacker.fit_and_blend({"A": cal, "B": cal_b}, {"A": ev, "B": ev_b_fut})
+    np.testing.assert_allclose(e_bl["prob_up"][:cut], e_bl_fut["prob_up"][:cut], atol=0.0, rtol=0.0)

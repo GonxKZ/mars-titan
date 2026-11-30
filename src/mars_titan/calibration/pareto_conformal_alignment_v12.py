@@ -145,6 +145,80 @@ def _soft_thresh(u: np.ndarray, delta: float) -> np.ndarray:
     return np.sign(u) * np.maximum(np.abs(u) - delta, 0.0)
 
 
+def _safe_logit_prob(prob: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    p = np.clip(
+        np.nan_to_num(np.asarray(prob, dtype=np.float64), nan=0.5, posinf=1.0, neginf=0.0),
+        eps,
+        1.0 - eps,
+    )
+    return np.log(p / (1.0 - p))
+
+
+def _has_native_prob_column(arr: Mapping[str, np.ndarray], n_expected: int) -> bool:
+    """Structural-only check for transform() (zero whole-eval aggregation/lookahead)."""
+    if "prob_up" not in arr or arr["prob_up"] is None:
+        return False
+    raw = np.asarray(arr["prob_up"])
+    return raw.ndim == 1 and raw.shape[0] == n_expected
+
+
+def _has_valid_native_prob(arr: Mapping[str, np.ndarray], n_expected: int) -> bool:
+    """True when `cal` carries a usable, non-degenerate native directional probability vector."""
+    if not _has_native_prob_column(arr, n_expected) or n_expected < 20:
+        return False
+    raw = np.asarray(arr["prob_up"], dtype=np.float64)
+    fin = np.isfinite(raw)
+    if float(np.mean(fin)) < 0.99:
+        return False
+    vals = raw[fin]
+    if float(np.min(vals)) < -1e-4 or float(np.max(vals)) > 1.0 + 1e-4:
+        return False
+    z = _safe_logit_prob(vals)
+    return float(np.std(z)) > 1e-5
+
+
+def _fit_std_platt(z_raw: np.ndarray, y_bin: np.ndarray) -> tuple[float, float, float, float]:
+    """Standardize a 1D logit strictly on its training slice and fit damped Newton Platt."""
+    zf = np.nan_to_num(
+        np.asarray(z_raw, dtype=np.float64).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    z_mean = float(np.mean(zf))
+    z_std = max(float(np.std(zf)), 1e-4)
+    z_norm = (zf - z_mean) / z_std
+    a, b = _fit_newton_platt_2d(z_norm, y_bin)
+    return float(a), float(b), z_mean, z_std
+
+
+def _apply_std_platt(
+    z_raw: np.ndarray, a: float, b: float, z_mean: float, z_std: float
+) -> np.ndarray:
+    """Apply frozen `(a, b, z_mean, z_std)` Platt calibration with zero target leakage."""
+    zf = np.nan_to_num(
+        np.asarray(z_raw, dtype=np.float64).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    z_norm = (zf - float(z_mean)) / max(float(z_std), 1e-4)
+    eta = np.clip(float(a) * z_norm + float(b), -20.0, 20.0)
+    return np.clip(1.0 / (1.0 + np.exp(-eta)), 1e-6, 1.0 - 1e-6)
+
+
+def _proper_prob_score(y_bin: np.ndarray, prob: np.ndarray) -> float:
+    """Strict proper scoring objective (LogLoss + 2 * Brier) for causal `cal` CV selection."""
+    yb = np.asarray(y_bin, dtype=np.float64).reshape(-1)
+    pr = np.clip(np.asarray(prob, dtype=np.float64).reshape(-1), 1e-6, 1.0 - 1e-6)
+    ll = float(-np.mean(yb * np.log(pr) + (1.0 - yb) * np.log(1.0 - pr)))
+    brier = float(np.mean((pr - yb) ** 2))
+    return ll + 2.0 * brier
+
+
+def _pinball_crps_fast(q_mat: np.ndarray, y: np.ndarray) -> float:
+    """Exact discrete CRPS (2 * mean pinball) in FP64 for `cal`-only dispersion validation."""
+    q = np.sort(np.asarray(q_mat, dtype=np.float64), axis=-1)
+    taus = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
+    diff = np.asarray(y, dtype=np.float64)[:, None] - q
+    pb = np.maximum(taus[None, :] * diff, (taus[None, :] - 1.0) * diff)
+    return float(2.0 * np.mean(pb))
+
+
 @dataclass
 class ParetoAlignerParams:
     mix_rank: float
@@ -170,6 +244,17 @@ class ParetoAlignerParams:
     platt_z_mean: float
     platt_z_std: float
     cal_selection_score: float
+    prob_mode: str = "static_cdf"
+    prob_native_weight: float = 0.0
+    platt_snr_a: float = 0.0
+    platt_snr_b: float = 0.0
+    platt_snr_z_mean: float = 0.0
+    platt_snr_z_std: float = 1.0
+    platt_nat_a: float = 0.0
+    platt_nat_b: float = 0.0
+    platt_nat_z_mean: float = 0.0
+    platt_nat_z_std: float = 1.0
+    use_iqr_hybrid: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,11 +272,18 @@ class ParetoAlignerParams:
             "drift_mode": self.drift_mode,
             "gamma_scale": round(self.gamma_scale, 5),
             "q_beta": round(self.q_beta, 5),
+            "use_iqr_hybrid": bool(self.use_iqr_hybrid),
             "c_levels": [round(x, 5) for x in self.c_levels],
             "pid_kp": round(self.pid_kp, 4),
             "pid_ki": round(self.pid_ki, 4),
             "platt_a": round(self.platt_a, 6),
             "platt_b": round(self.platt_b, 6),
+            "prob_mode": self.prob_mode,
+            "prob_native_weight": round(self.prob_native_weight, 4),
+            "platt_snr_a": round(self.platt_snr_a, 6),
+            "platt_snr_b": round(self.platt_snr_b, 6),
+            "platt_nat_a": round(self.platt_nat_a, 6),
+            "platt_nat_b": round(self.platt_nat_b, 6),
             "cal_selection_score": round(self.cal_selection_score, 4),
         }
 
@@ -326,14 +418,35 @@ class ParetoConformalPostTrainingAligner:
     def _hybrid_scale(
         arr: Mapping[str, np.ndarray],
         gamma_scale: float,
+        *,
+        q_beta: float = 1.0,
+        use_iqr_hybrid: bool | None = None,
     ) -> np.ndarray:
-        vol = np.maximum(np.asarray(arr["vol"], dtype=np.float64), 1e-4)
-        q_raw = np.sort(np.asarray(arr["q"], dtype=np.float64), axis=-1)
+        vol = np.maximum(
+            np.nan_to_num(
+                np.asarray(arr["vol"], dtype=np.float64), nan=0.02, posinf=0.25, neginf=1e-4
+            ),
+            1e-4,
+        )
+        g_pos = max(float(gamma_scale), 1e-4)
+        if float(q_beta) <= 0.0 or use_iqr_hybrid is False:
+            return np.clip(g_pos * vol, 1e-3, 0.25)
+        q_raw = np.sort(
+            np.nan_to_num(
+                np.asarray(arr["q"], dtype=np.float64), nan=0.0, posinf=0.25, neginf=-0.25
+            ),
+            axis=-1,
+        )
         if q_raw.ndim == 2 and q_raw.shape[1] >= 9:
-            iqr = np.maximum(q_raw[:, 6] - q_raw[:, 2], 1e-4)
-            if float(np.median(iqr)) > 5e-4:
-                return np.clip(np.sqrt(iqr * np.maximum(gamma_scale * vol, 1e-4)), 1e-3, 0.25)
-        return np.clip(vol, 1e-3, 0.25)
+            iqr_eff = np.maximum(float(q_beta) * (q_raw[:, 6] - q_raw[:, 2]), 1e-4)
+            use_hyb = (
+                bool(use_iqr_hybrid)
+                if use_iqr_hybrid is not None
+                else bool(float(np.median(iqr_eff)) > 5e-4)
+            )
+            if use_hyb:
+                return np.clip(np.sqrt(iqr_eff * np.maximum(g_pos * vol, 1e-4)), 1e-3, 0.25)
+        return np.clip(g_pos * vol, 1e-3, 0.25)
 
     def fit(self, cal_arr: Mapping[str, np.ndarray]) -> ParetoConformalPostTrainingAligner:
         """Fit all Pareto alignment, drift, conformal quantile, and Platt parameters on `cal`."""
@@ -486,33 +599,85 @@ class ParetoConformalPostTrainingAligner:
                 y_hat_cal[lo:hi] += mu_cal_sess[s_idx]
 
         # 5. All-9-Level Asymmetric Recency-Weighted Normalized Conformal Residuals (NexCP + CQR)
-        q_raw_cal = np.sort(np.asarray(cal_arr["q"], dtype=np.float64), axis=-1)
+        q_raw_cal = np.sort(
+            np.nan_to_num(
+                np.asarray(cal_arr["q"], dtype=np.float64), nan=0.0, posinf=0.25, neginf=-0.25
+            ),
+            axis=-1,
+        )
+        y_res_iqr = float(
+            np.percentile(cal_y - y_hat_cal, 90) - np.percentile(cal_y - y_hat_cal, 10)
+        )
+        y_res_sigma = max(y_res_iqr / (2.0 * 1.2815515655446004), 1e-4)
+        vol_med = max(float(np.median(np.maximum(cal_vol, 1e-4))), 1e-4)
+        gamma_vol = float(np.clip(y_res_sigma / vol_med, 0.25, 4.0))
+
         if q_raw_cal.ndim == 2 and q_raw_cal.shape[1] >= 9:
             iqr_cal = np.maximum(q_raw_cal[:, 6] - q_raw_cal[:, 2], 1e-4)
-            gamma_scale = float(
-                np.clip(np.median(iqr_cal) / max(float(np.median(cal_vol)), 1e-4), 0.25, 8.0)
-            )
             raw_spread = q_raw_cal - q_raw_cal[:, 4:5]
             # Fit scalar dispersion shrink q_beta >= 0 minimizing normalized dispersion mismatch
             q_scale_med = max(float(np.median(iqr_cal)), 1e-5)
-            y_res_iqr = float(
-                np.percentile(cal_y - y_hat_cal, 90) - np.percentile(cal_y - y_hat_cal, 10)
-            )
             q_beta = float(np.clip(0.5 * (y_res_iqr / q_scale_med), 0.0, 1.5))
             if q_scale_med > 5.0 * max(y_res_iqr, 1e-3):
                 q_beta = 0.0  # Reject severely mis-scaled raw quantiles (e.g., 1B raw CRPS 0.09)
         else:
-            gamma_scale = 1.0
+            iqr_cal = np.zeros(len(cal_y), dtype=np.float64)
             raw_spread = np.zeros((len(cal_y), 9), dtype=np.float64)
             q_beta = 0.0
+            q_scale_med = 0.0
 
-        s_cal = self._hybrid_scale(cal_arr, gamma_scale)
         # Exponential recency weights per session (NexCP, Barber et al. Ann. Stat. 2023)
         row_w = np.ones(len(cal_y), dtype=np.float64)
         for s_idx, (lo, hi) in enumerate(cal_bounds):
             if hi > lo:
                 age = float(max(len(cal_bounds) - 1 - s_idx, 0))
                 row_w[lo:hi] = 2.0 ** (-age / max(self.half_life_sessions, 10.0))
+
+        # Strictly causal inner-`cal` OOS CRPS gate: keep raw quantiles only if they help CRPS
+        if q_beta > 0.0 and t_cal >= 20:
+            split_q = t_cal // 2
+            cut_q = cal_bounds[split_q][0]
+            if 0 < cut_q < len(cal_y):
+                gamma_q_cand = float(np.clip((q_beta * q_scale_med) / vol_med, 0.25, 4.0))
+                use_hyb_cand = bool(
+                    float(np.median(np.maximum(q_beta * iqr_cal[:cut_q], 1e-4))) > 5e-4
+                )
+                s_q_all = self._hybrid_scale(
+                    cal_arr, gamma_q_cand, q_beta=q_beta, use_iqr_hybrid=use_hyb_cand
+                )
+                s_v_all = self._hybrid_scale(cal_arr, gamma_vol, q_beta=0.0, use_iqr_hybrid=False)
+                q_va_q = np.empty((len(cal_y) - cut_q, 9), dtype=np.float64)
+                q_va_v = np.empty((len(cal_y) - cut_q, 9), dtype=np.float64)
+                for k_i, tau in enumerate(QUANTILE_LEVELS_9):
+                    b_tr_q = y_hat_cal[:cut_q] + q_beta * raw_spread[:cut_q, k_i]
+                    c_tr_q = _weighted_quantile_1d(
+                        (cal_y[:cut_q] - b_tr_q) / s_q_all[:cut_q], row_w[:cut_q], tau
+                    )
+                    q_va_q[:, k_i] = (
+                        y_hat_cal[cut_q:]
+                        + q_beta * raw_spread[cut_q:, k_i]
+                        + c_tr_q * s_q_all[cut_q:]
+                    )
+                    c_tr_v = _weighted_quantile_1d(
+                        (cal_y[:cut_q] - y_hat_cal[:cut_q]) / s_v_all[:cut_q], row_w[:cut_q], tau
+                    )
+                    q_va_v[:, k_i] = y_hat_cal[cut_q:] + c_tr_v * s_v_all[cut_q:]
+                crps_q = _pinball_crps_fast(q_va_q, cal_y[cut_q:])
+                crps_v = _pinball_crps_fast(q_va_v, cal_y[cut_q:])
+                if crps_v + 1e-6 < crps_q:
+                    q_beta = 0.0
+
+        if q_beta > 0.0:
+            gamma_scale = float(np.clip((q_beta * q_scale_med) / vol_med, 0.25, 4.0))
+            use_iqr_hybrid = bool(float(np.median(np.maximum(q_beta * iqr_cal, 1e-4))) > 5e-4)
+        else:
+            gamma_scale = gamma_vol
+            use_iqr_hybrid = False
+            raw_spread = np.zeros((len(cal_y), 9), dtype=np.float64)
+
+        s_cal = self._hybrid_scale(
+            cal_arr, gamma_scale, q_beta=q_beta, use_iqr_hybrid=use_iqr_hybrid
+        )
 
         c_levels: list[float] = []
         q_cal_post = np.empty((len(cal_y), 9), dtype=np.float64)
@@ -525,13 +690,86 @@ class ParetoConformalPostTrainingAligner:
         # Exact Chernozhukov Monotonic Rearrangement
         q_cal_post = np.sort(q_cal_post, axis=-1)
 
-        # 6. Exact 2x2 Damped Newton-Raphson Platt calibration over CDF-coherent directional logit
+        # 6. Strictly causal `cal`-CV selection & 2x2 Newton Platt over static (pre-PID) signals
+        #    and optional native `prob_up` (`V12.5/V12.6/V12.7` trained `dir_logit`).
+        y_bin_cal = (cal_y > 0.0).astype(np.float64)
         p_cdf_cal = _cdf_implied_prob_up(q_cal_post, QUANTILE_LEVELS_9)
-        z_cal_raw = np.log(p_cdf_cal / (1.0 - p_cdf_cal))
-        z_mean = float(np.mean(z_cal_raw))
-        z_std = max(float(np.std(z_cal_raw)), 1e-4)
-        z_cal = (z_cal_raw - z_mean) / z_std
-        platt_a, platt_b = _fit_newton_platt_2d(z_cal, (cal_y > 0.0).astype(np.float64))
+        z_cdf_cal = _safe_logit_prob(p_cdf_cal)
+        z_snr_cal = np.clip(y_hat_cal / np.maximum(cal_vol, 1e-4), -12.0, 12.0)
+        has_native_prob = _has_valid_native_prob(cal_arr, len(cal_y))
+        z_nat_cal = (
+            _safe_logit_prob(np.asarray(cal_arr["prob_up"], dtype=np.float64))
+            if has_native_prob
+            else None
+        )
+
+        # Build strictly chronological expanding-window OOS folds inside `cal` (ZERO eval leakage!)
+        cv_folds: list[tuple[int, int]] = []
+        if t_cal >= 30:
+            t1 = t_cal // 2
+            t2 = (2 * t_cal) // 3
+            t3 = (5 * t_cal) // 6
+            for s_lo, s_hi in ((t1, t2), (t2, t3), (t3, t_cal)):
+                if s_hi > s_lo:
+                    cv_folds.append((cal_bounds[s_lo][0], cal_bounds[s_hi - 1][1]))
+        elif t_cal >= 8:
+            t1 = t_cal // 2
+            if t_cal > t1:
+                cv_folds.append((cal_bounds[t1][0], cal_bounds[t_cal - 1][1]))
+
+        prob_mode = "static_cdf"
+        prob_native_weight = 0.0
+        if cv_folds:
+            oof_y_parts: list[np.ndarray] = []
+            oof_cdf_parts: list[np.ndarray] = []
+            oof_snr_parts: list[np.ndarray] = []
+            oof_nat_parts: list[np.ndarray] = []
+            for va_lo, va_hi in cv_folds:
+                if va_lo < 20 or va_hi <= va_lo:
+                    continue
+                tr_yb = y_bin_cal[:va_lo]
+                a_c, b_c, m_c, s_c = _fit_std_platt(z_cdf_cal[:va_lo], tr_yb)
+                a_s, b_s, m_s, s_s = _fit_std_platt(z_snr_cal[:va_lo], tr_yb)
+                oof_y_parts.append(y_bin_cal[va_lo:va_hi])
+                oof_cdf_parts.append(_apply_std_platt(z_cdf_cal[va_lo:va_hi], a_c, b_c, m_c, s_c))
+                oof_snr_parts.append(_apply_std_platt(z_snr_cal[va_lo:va_hi], a_s, b_s, m_s, s_s))
+                if z_nat_cal is not None:
+                    a_n, b_n, m_n, s_n = _fit_std_platt(z_nat_cal[:va_lo], tr_yb)
+                    oof_nat_parts.append(
+                        _apply_std_platt(z_nat_cal[va_lo:va_hi], a_n, b_n, m_n, s_n)
+                    )
+            if oof_y_parts:
+                oof_y = np.concatenate(oof_y_parts)
+                oof_cdf = np.concatenate(oof_cdf_parts)
+                oof_snr = np.concatenate(oof_snr_parts)
+                base_loss = _proper_prob_score(oof_y, oof_cdf)
+                best_loss = base_loss
+                cand_specs: list[tuple[str, float, np.ndarray]] = [
+                    ("static_snr", 0.0, oof_snr),
+                ]
+                if oof_nat_parts:
+                    oof_nat = np.concatenate(oof_nat_parts)
+                    cand_specs.append(("native_prob_up", 1.0, oof_nat))
+                    for w_nat in (0.25, 0.50, 0.75):
+                        cand_specs.append(
+                            ("blend_cdf_native", w_nat, (1.0 - w_nat) * oof_cdf + w_nat * oof_nat)
+                        )
+                        cand_specs.append(
+                            ("blend_snr_native", w_nat, (1.0 - w_nat) * oof_snr + w_nat * oof_nat)
+                        )
+                for mode_c, w_c, p_c in cand_specs:
+                    loss_c = _proper_prob_score(oof_y, p_c)
+                    if loss_c + 1e-6 < best_loss:
+                        best_loss = loss_c
+                        prob_mode = mode_c
+                        prob_native_weight = w_c
+
+        platt_a, platt_b, z_mean, z_std = _fit_std_platt(z_cdf_cal, y_bin_cal)
+        platt_snr_a, platt_snr_b, snr_mean, snr_std = _fit_std_platt(z_snr_cal, y_bin_cal)
+        if z_nat_cal is not None:
+            platt_nat_a, platt_nat_b, nat_mean, nat_std = _fit_std_platt(z_nat_cal, y_bin_cal)
+        else:
+            platt_nat_a, platt_nat_b, nat_mean, nat_std = 0.0, 0.0, 0.0, 1.0
 
         self.params_ = ParetoAlignerParams(
             mix_rank=mix_b,
@@ -557,6 +795,17 @@ class ParetoConformalPostTrainingAligner:
             platt_z_mean=z_mean,
             platt_z_std=z_std,
             cal_selection_score=best_score,
+            prob_mode=prob_mode,
+            prob_native_weight=prob_native_weight,
+            platt_snr_a=platt_snr_a,
+            platt_snr_b=platt_snr_b,
+            platt_snr_z_mean=snr_mean,
+            platt_snr_z_std=snr_std,
+            platt_nat_a=platt_nat_a,
+            platt_nat_b=platt_nat_b,
+            platt_nat_z_mean=nat_mean,
+            platt_nat_z_std=nat_std,
+            use_iqr_hybrid=use_iqr_hybrid,
         )
         return self
 
@@ -597,20 +846,38 @@ class ParetoConformalPostTrainingAligner:
             if hi > lo:
                 y_hat[lo:hi] += mu_sess[s_idx]
 
-        # Reconstruct all 9 quantiles with matured-only session-averaged Conformal PID
-        q_raw = np.sort(np.asarray(arr["q"], dtype=np.float64), axis=-1)
-        raw_spread = (
-            q_raw - q_raw[:, 4:5]
-            if (q_raw.ndim == 2 and q_raw.shape[1] >= 9)
-            else np.zeros((len(y_hat), 9), dtype=np.float64)
+        # Reconstruct all 9 quantiles with matured-only session-averaged Conformal PID.
+        # When `q_beta <= 0`, zero out `raw_spread` directly (never `0.0 * inf -> NaN`).
+        if p.q_beta <= 0.0:
+            raw_spread = np.zeros((len(y_hat), 9), dtype=np.float64)
+        else:
+            q_raw = np.sort(
+                np.nan_to_num(
+                    np.asarray(arr["q"], dtype=np.float64), nan=0.0, posinf=0.25, neginf=-0.25
+                ),
+                axis=-1,
+            )
+            raw_spread = (
+                q_raw - q_raw[:, 4:5]
+                if (q_raw.ndim == 2 and q_raw.shape[1] >= 9)
+                else np.zeros((len(y_hat), 9), dtype=np.float64)
+            )
+        s_scale = self._hybrid_scale(
+            arr, p.gamma_scale, q_beta=p.q_beta, use_iqr_hybrid=p.use_iqr_hybrid
         )
-        s_scale = self._hybrid_scale(arr, p.gamma_scale)
+        c_vec = np.asarray(p.c_levels, dtype=np.float64)
+
+        # Static (pre-PID) calibrated quantiles match `fit()` bit-for-bit (no PID drift!)
+        q_static = np.sort(
+            y_hat[:, None] + p.q_beta * raw_spread + c_vec[None, :] * s_scale[:, None],
+            axis=-1,
+        )
+
         q_out = np.empty((len(y_hat), 9), dtype=np.float64)
         y_real = np.asarray(arr["y"], dtype=np.float64) if "y" in arr else None
 
         delta_pid = np.zeros(9, dtype=np.float64)
         int_err = np.zeros(9, dtype=np.float64)
-        c_vec = np.asarray(p.c_levels, dtype=np.float64)
         taus = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
         run_pid = bool(use_online_pid and self.enable_online_pid and y_real is not None)
 
@@ -636,11 +903,41 @@ class ParetoConformalPostTrainingAligner:
                     2.5,
                 )
 
-        # Calibrated directional probability P(Y > 0 | x) via exact Newton Platt
-        p_cdf = _cdf_implied_prob_up(q_out, QUANTILE_LEVELS_9)
-        z_raw = np.log(p_cdf / (1.0 - p_cdf))
-        z_std = (z_raw - p.platt_z_mean) / p.platt_z_std
-        prob_up = 1.0 / (1.0 + np.exp(-np.clip(p.platt_a * z_std + p.platt_b, -20.0, 20.0)))
+        # Calibrated directional probability P(Y > 0 | x) from STATIC (pre-PID) quantiles/signal
+        # and optional `cal`-selected native `prob_up` — completely decoupled from online PID!
+        vol_arr = np.maximum(
+            np.nan_to_num(
+                np.asarray(arr["vol"], dtype=np.float64), nan=0.02, posinf=0.25, neginf=1e-4
+            ),
+            1e-4,
+        )
+        p_cdf_static = _cdf_implied_prob_up(q_static, QUANTILE_LEVELS_9)
+        z_cdf_raw = _safe_logit_prob(p_cdf_static)
+        p_cdf = _apply_std_platt(z_cdf_raw, p.platt_a, p.platt_b, p.platt_z_mean, p.platt_z_std)
+
+        z_snr_raw = np.clip(y_hat / vol_arr, -12.0, 12.0)
+        p_snr = _apply_std_platt(
+            z_snr_raw, p.platt_snr_a, p.platt_snr_b, p.platt_snr_z_mean, p.platt_snr_z_std
+        )
+
+        # Structural presence check ONLY (no whole-eval aggregation/lookahead); row-wise sanitize
+        use_nat = p.prob_mode in ("native_prob_up", "blend_cdf_native", "blend_snr_native")
+        if use_nat and _has_native_prob_column(arr, len(y_hat)):
+            z_nat_raw = _safe_logit_prob(np.asarray(arr["prob_up"], dtype=np.float64))
+            p_nat = _apply_std_platt(
+                z_nat_raw, p.platt_nat_a, p.platt_nat_b, p.platt_nat_z_mean, p.platt_nat_z_std
+            )
+            w_nat = float(np.clip(p.prob_native_weight, 0.0, 1.0))
+            if p.prob_mode == "native_prob_up":
+                prob_up = p_nat
+            elif p.prob_mode == "blend_cdf_native":
+                prob_up = (1.0 - w_nat) * p_cdf + w_nat * p_nat
+            else:
+                prob_up = (1.0 - w_nat) * p_snr + w_nat * p_nat
+        elif p.prob_mode == "static_snr":
+            prob_up = p_snr
+        else:
+            prob_up = p_cdf
 
         out = {k: np.asarray(v) for k, v in arr.items()}
         out["pred"] = y_hat.astype(np.float32)
@@ -816,12 +1113,25 @@ class GPAlphaDecayEnsembleStacker:
             "weights": self.weights_,
         }
 
+        cal_all_have_prob = all(
+            _has_valid_native_prob(cal_models[nm], len(ref_cal["pred"]))
+            for i, nm in enumerate(names)
+            if float(w_final[i]) > 0.0
+        )
+
         def _blend_split(
             models_map: Mapping[str, Mapping[str, np.ndarray]], z_pre: list[np.ndarray] | None
         ) -> dict[str, np.ndarray]:
             base = {k: np.asarray(v).copy() for k, v in models_map[names[0]].items()}
-            pred_acc = np.zeros(len(base["pred"]), dtype=np.float64)
+            n_rows = len(base["pred"])
+            pred_acc = np.zeros(n_rows, dtype=np.float64)
             q_acc = np.zeros_like(np.asarray(base["q"], dtype=np.float64))
+            all_have_prob = cal_all_have_prob and all(
+                _has_native_prob_column(models_map[nm], n_rows)
+                for i, nm in enumerate(names)
+                if float(w_final[i]) > 0.0
+            )
+            prob_acc = np.zeros(n_rows, dtype=np.float64) if all_have_prob else None
             for i, nm in enumerate(names):
                 wi = float(w_final[i])
                 if wi <= 0.0:
@@ -831,9 +1141,27 @@ class GPAlphaDecayEnsembleStacker:
                 else:
                     zi, _, _ = self._session_standardized_and_autocorr(models_map[nm])
                 pred_acc += wi * zi
-                q_acc += wi * np.sort(np.asarray(models_map[nm]["q"], dtype=np.float64), axis=-1)
+                q_san = np.nan_to_num(
+                    np.asarray(models_map[nm]["q"], dtype=np.float64),
+                    nan=0.0,
+                    posinf=0.25,
+                    neginf=-0.25,
+                )
+                q_acc += wi * np.sort(q_san, axis=-1)
+                if prob_acc is not None:
+                    p_san = np.nan_to_num(
+                        np.asarray(models_map[nm]["prob_up"], dtype=np.float64),
+                        nan=0.5,
+                        posinf=1.0,
+                        neginf=0.0,
+                    )
+                    prob_acc += wi * np.clip(p_san, 1e-6, 1.0 - 1e-6)
             base["pred"] = pred_acc.astype(np.float32)
             base["q"] = np.sort(q_acc, axis=-1).astype(np.float32)
+            if prob_acc is not None:
+                base["prob_up"] = np.clip(prob_acc, 1e-6, 1.0 - 1e-6).astype(np.float32)
+            else:
+                base.pop("prob_up", None)
             return base
 
         return _blend_split(cal_models, cal_z_list), _blend_split(ev_models, None)

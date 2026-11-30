@@ -34,6 +34,35 @@ from mars_titan.evaluation.granular_evaluator import (
 
 SEALED_HOLDOUT_EPOCH_DAY: int = 19723  # 2024-01-01 UTC epoch day
 VALID_MARKETS_V12: tuple[str, ...] = ("US", "CN", "CRYPTO")
+MIN_FACTOR_RANK_FOR_FACTOR_COV: int = 5  # K <= 4 misses residual cross-stock covariance -> EWMA
+
+
+def resolve_var_cov_mode(
+    exposures: np.ndarray | None,
+    *,
+    factor_cov: np.ndarray | None = None,
+    var_cov_mode: str = "auto",
+    min_factor_rank: int = MIN_FACTOR_RANK_FOR_FACTOR_COV,
+) -> str:
+    """Resolve portfolio VaR covariance mode.
+
+    When `var_cov_mode == "auto"` and `exposures` is absent or low-rank (`K < min_factor_rank`,
+    e.g. `K <= 4` in v13 panels without an explicit full-rank `factor_cov`), fall back to
+    strictly causal realized portfolio EWMA volatility (`"ewma_portfolio"`) so residual
+    cross-stock covariance outside those few factors is not silently ignored.
+    """
+    if var_cov_mode != "auto":
+        return var_cov_mode
+    if exposures is not None and factor_cov is not None:
+        return "auto"
+    if (
+        exposures is not None
+        and np.asarray(exposures).ndim == 2
+        and np.asarray(exposures).shape[1] >= int(min_factor_rank)
+    ):
+        return "auto"
+    return "ewma_portfolio"
+
 
 MARKET_EXEC_PARAMS: dict[str, dict[str, float]] = {
     "US": {
@@ -400,6 +429,7 @@ def _compute_subset_metrics(
     market: str,
     sess_slice: np.ndarray | None = None,
     precomputed_port: dict[str, np.ndarray] | None = None,
+    var_cov_mode: str = "auto",
 ) -> dict[str, Any]:
     """Compute ALL 42 institutional metrics on full eval or any session subset."""
     if market not in MARKET_EXEC_PARAMS:
@@ -585,6 +615,7 @@ def _compute_subset_metrics(
         w80 = float(np.mean(q90 - q10))
         w90 = float(np.mean(q95 - q05))
 
+        eff_var_mode = resolve_var_cov_mode(e_s, factor_cov=None, var_cov_mode=var_cov_mode)
         port_viol, _, _ = _compute_portfolio_var05_backtest(
             y_arr=y_s,
             q05=q05,
@@ -594,8 +625,9 @@ def _compute_subset_metrics(
             bounds=b_s,
             exposures=e_s,
             factor_cov=None,
-            var_cov_mode="auto",
+            var_cov_mode=eff_var_mode,
             var_ewma_decay=0.94,
+            min_factor_rank=MIN_FACTOR_RANK_FOR_FACTOR_COV,
         )
         kup = kupiec_pof_test(port_viol, 0.05)
         chr_t = christoffersen_independence_test(port_viol)
@@ -731,6 +763,7 @@ def audit_model_full_38metrics_and_robustness(
     model_id: str,
     run_robustness: bool = True,
     perturbation_seed: int = 2026,
+    var_cov_mode: str = "auto",
 ) -> dict[str, Any]:
     """Run FULL 42-metric audit + Walk-Forward, Regime, Stress, Cost Sensitivity & Perturbation."""
     pred = np.asarray(arr["pred"], dtype=np.float64)
@@ -748,6 +781,7 @@ def audit_model_full_38metrics_and_robustness(
     port = _compute_session_portfolio_series(
         pred=pred, y=y, vol=vol, adv=adv, aid=aid, bounds=bounds, market=market
     )
+    eff_var_mode = resolve_var_cov_mode(exp, factor_cov=None, var_cov_mode=var_cov_mode)
     oos_metrics = _compute_subset_metrics(
         pred=pred,
         y=y,
@@ -760,6 +794,7 @@ def audit_model_full_38metrics_and_robustness(
         bounds=bounds,
         market=market,
         precomputed_port=port,
+        var_cov_mode=var_cov_mode,
     )
     oos_metrics["nan_count"] = int(arr.get("nan_count", 0))
     oos_metrics["max_day_verified_lt_2024"] = int(arr.get("max_day", -1))
@@ -767,6 +802,7 @@ def audit_model_full_38metrics_and_robustness(
     result: dict[str, Any] = {
         "model_id": model_id,
         "market": market,
+        "var05_cov_mode": eff_var_mode,
         "metrics_42": oos_metrics,
         "_session_series": {
             "net_1x": port["net_1x"],
@@ -795,6 +831,7 @@ def audit_model_full_38metrics_and_robustness(
             market=market,
             sess_slice=q_idx,
             precomputed_port=port,
+            var_cov_mode=var_cov_mode,
         )
         wf_quarters[f"Q{qi}"] = {
             "n_sessions": qm["n_sessions"],
@@ -845,6 +882,7 @@ def audit_model_full_38metrics_and_robustness(
             market=market,
             sess_slice=idx,
             precomputed_port=port,
+            var_cov_mode=var_cov_mode,
         )
         regimes[r_name] = {
             "n_sessions": rm.get("n_sessions", 0),
@@ -879,6 +917,7 @@ def audit_model_full_38metrics_and_robustness(
             market=market,
             sess_slice=np.sort(s_idx),
             precomputed_port=port,
+            var_cov_mode=var_cov_mode,
         )
         stress[s_name] = {
             "n_sessions": sm.get("n_sessions", 0),
@@ -1047,6 +1086,8 @@ def build_sota_dominance_scoreboard(
         ("pinball_mean", False),
         ("pinaw_80", False),
         ("pinaw_90", False),
+        ("var05_kupiec_p", True),
+        ("var05_christoffersen_p", True),
     )
 
     per_metric: dict[str, Any] = {}
@@ -1104,8 +1145,8 @@ def build_sota_dominance_scoreboard(
             "status": status,
         }
 
-    # Add PICP 80% & 90% closeness-to-nominal (|PICP - target| smaller is better!)
-    for mk, target in (("picp_80", 0.80), ("picp_90", 0.90)):
+    # Add PICP 80%/90% & VaR05 closeness-to-nominal (|metric - target| smaller is better!)
+    for mk, target in (("picp_80", 0.80), ("picp_90", 0.90), ("var05_rate", 0.05)):
         o_v = [
             (str(it["model_id"]), float(it["metrics_42"][mk]))
             for it in our_audits
