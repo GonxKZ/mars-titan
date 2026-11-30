@@ -1151,3 +1151,138 @@ def test_dolt_causal_bad_tick_pingpong_and_unrecorded_split_guards() -> None:
     # quarantine_mask[t] masks target r_{t -> t+1}, so [:20] is identical and [20] flips True
     assert np.array_equal(res["quarantine_mask"][:20], res_m["quarantine_mask"][:20])
     assert bool(res_m["quarantine_mask"][20])
+
+
+def test_baostock_parallel_single_pass_parity_and_malformed_fallback(tmp_path: Path) -> None:
+    """Parallel single-pass PyArrow BaoStock loader matches 1-worker & handles malformed rows."""
+    import gzip
+
+    from mars_titan.data.us_delisted_parity_v14 import load_baostock_cn_panel
+
+    raw = tmp_path / "baostock" / "raw"
+    (raw / "daily_k" / "2023").mkdir(parents=True)
+    (raw / "adjust_factor" / "2023").mkdir(parents=True)
+    (raw / "stock_basic_sealed.csv").write_text(
+        "code,code_name,type,status\nsh.600000,PF,1,1\nsz.000001,PA,1,1\nsh.000001,IDX,2,1\n",
+        encoding="utf-8",
+    )
+    (raw / "adjust_factor" / "2023" / "2023-06-05.csv").write_text(
+        "code,dividOperateDate,backAdjustFactor\nsh.600000,2023-06-05,2.5\n",
+        encoding="utf-8",
+    )
+    dates = [f"2023-06-{d:02d}" for d in range(1, 13)]
+    for i, d in enumerate(dates):
+        lines = [
+            "date,code,open,high,low,close,volume,amount,tradestatus,peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,isST"
+        ]
+        # Valid equity 1 (.SS), valid equity 2 (.SZ), non-equity index (type=2, filtered)
+        pe_val = "BAD_NUM" if i == 5 else f"{10.0 + i:.2f}"
+        lines.append(
+            f"{d},sh.600000,{10 + i * 0.1:.2f},{10.5 + i * 0.1:.2f},{9.8 + i * 0.1:.2f},"
+            f"{10.2 + i * 0.1:.2f},100000,1020000,1,{pe_val},1.1,2.2,3.3,0.5,0"
+        )
+        ts2 = "0" if i == 3 else "1"
+        lines.append(f"{d},sz.000001,15.0,15.5,14.5,15.2,200000,,{ts2},12.0,1.4,,4.4,0.8,0")
+        lines.append(f"{d},sh.000001,3200,3250,3180,3210,500000,1600000000,1,11,1,1,1,1,0")
+        body = "\n".join(lines) + "\n"
+        if i % 2 == 0:
+            with gzip.open(raw / "daily_k" / "2023" / f"{d}.csv.gz", "wt", encoding="utf-8") as fh:
+                fh.write(body)
+        else:
+            (raw / "daily_k" / "2023" / f"{d}.csv").write_text(body, encoding="utf-8")
+
+    r1 = load_baostock_cn_panel(
+        tmp_path / "baostock", session_dates=dates, min_obs_days=5, max_workers=1
+    )
+    r4 = load_baostock_cn_panel(
+        tmp_path / "baostock", session_dates=dates, min_obs_days=5, max_workers=4
+    )
+    assert r1["tickers"] == ["000001.SZ", "600000.SS"]
+    assert r4["tickers"] == r1["tickers"]
+    for k in (
+        "open_raw",
+        "high_raw",
+        "low_raw",
+        "close_raw",
+        "vol_raw",
+        "amount_raw",
+        "open_adj",
+        "high_adj",
+        "low_adj",
+        "close_adj",
+        "vol_adj",
+        "baostock_pit6",
+    ):
+        assert np.array_equal(r1[k], r4[k], equal_nan=True), f"mismatch on {k}"
+    # Verify fallback parsed malformed peTTM on day index 5 as NaN while preserving OHLCV
+    j_sh = r4["tickers"].index("600000.SS")
+    j_sz = r4["tickers"].index("000001.SZ")
+    assert np.isnan(r4["baostock_pit6"][5, j_sh, 0])
+    assert abs(float(r4["close_raw"][5, j_sh]) - 10.7) < 1e-4
+    # Causal backAdjustFactor=2.5 activates on 2023-06-05 (idx 4), NOT idx 3
+    assert abs(float(r4["close_adj"][3, j_sh]) - float(r4["close_raw"][3, j_sh])) < 1e-4
+    assert abs(float(r4["close_adj"][4, j_sh]) - 2.5 * float(r4["close_raw"][4, j_sh])) < 1e-4
+    # Suspended day (idx 3) for 000001.SZ is NaN; empty amount falls back to close * volume
+    assert np.isnan(r4["close_raw"][3, j_sz])
+    assert abs(float(r4["amount_raw"][0, j_sz]) - (15.2 * 200000.0)) < 1.0
+
+    # Fixed-ticker mode parity
+    rf = load_baostock_cn_panel(
+        tmp_path / "baostock",
+        session_dates=dates,
+        tickers=["600000.SS"],
+        max_workers=4,
+    )
+    assert np.array_equal(rf["close_adj"][:, 0], r4["close_adj"][:, j_sh], equal_nan=True)
+
+
+def test_compute_causal_residual_targets_v14_device_and_panel_gpu_parity(tmp_path: Path) -> None:
+    """Verify causal residual targets and panel builder match CPU on GPU when CUDA is present."""
+    import pandas as pd
+    import torch
+
+    from mars_titan.data.us_delisted_parity_v14 import compute_causal_residual_targets_v14
+    from scripts.build_modern_panel_v14 import build_modern_panel_v14_from_arrays
+
+    rng = np.random.default_rng(77)
+    t_len, n_a = 180, 16
+    o = rng.uniform(10.0, 80.0, size=(t_len, n_a)).astype(np.float32)
+    c = (o * rng.uniform(0.96, 1.04, size=(t_len, n_a))).astype(np.float32)
+    q_m = np.zeros((t_len, n_a), dtype=bool)
+    q_m[140, 2] = True
+
+    cpu_r = compute_causal_residual_targets_v14(
+        o, c, history=120, minimum=60, quarantine_mask=q_m, device="cpu"
+    )
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev_r = compute_causal_residual_targets_v14(
+        o, c, history=120, minimum=60, quarantine_mask=q_m, device=dev
+    )
+    for k in ("target_y", "alpha", "beta", "r_oc", "market_oc_ret"):
+        m_c = np.isfinite(cpu_r[k])
+        assert np.array_equal(m_c, np.isfinite(dev_r[k]))
+        if m_c.any():
+            assert float(np.max(np.abs(cpu_r[k][m_c] - dev_r[k][m_c]))) <= 1e-6
+
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2023-03-01", periods=80)]
+    h = np.maximum(o[:80], c[:80]) * np.float32(1.01)
+    lo = np.minimum(o[:80], c[:80]) * np.float32(0.99)
+    v = rng.uniform(2e4, 2e5, size=(80, n_a)).astype(np.float32)
+    meta = build_modern_panel_v14_from_arrays(
+        market="US",
+        out_dir=tmp_path / "panel_dev",
+        session_dates=dates,
+        tickers=[f"T{i:02d}" for i in range(n_a)],
+        open_adj=o[:80],
+        high_adj=h,
+        low_adj=lo,
+        close_adj=c[:80],
+        vol_adj=v,
+        price_raw=c[:80],
+        vol_raw=v,
+        device=dev,
+    )
+    assert meta["n_sessions"] == 80
+    assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "d2_asset_31.npy")).all())
+    assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "v2_full_33.npy")).all())
+    assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "noise_purity_16.npy")).all())

@@ -224,6 +224,36 @@ def validate_block_v14(
                 sxy[j] += float(np.dot(xj, yj))
                 cn[j] += cnt_j
 
+    # For session-level dense blocks (T x W), scan ALL training sessions for exact dead/const
+    # verification so low-frequency policy rates (e.g. PBOC LPR) aren't falsely flagged by
+    # subsampling 128 sessions out of 5,500+.
+    if not block.per_asset and not block.is_csr:
+        feat_all, mask_all = block._open()
+        tr_rows = [
+            block._day_to_row[int(d)] for d in days[train_idx] if int(d) in block._day_to_row
+        ]
+        if tr_rows:
+            r_idx = np.asarray(tr_rows, dtype=np.int64)
+            f_tr = np.asarray(feat_all[r_idx], dtype=np.float64).reshape(r_idx.size, w)
+            m_tr_raw = np.asarray(mask_all[r_idx], dtype=np.float32).reshape(
+                r_idx.size, block.mask_width
+            )
+            obs_tr = block.expand_mask(m_tr_raw) > 0.5
+            if not bool(np.isfinite(f_tr).all()):
+                raise ValueError(f"block {block.name}: non-finite values in training sessions")
+            if bool(np.any(f_tr[~obs_tr] != 0.0)):
+                raise ValueError(
+                    f"block {block.name}: non-zero feature where mask==0 in training sessions"
+                )
+            for j in range(w):
+                oj = obs_tr[:, j]
+                cnt_tr = int(oj.sum())
+                if cnt_tr > 0:
+                    n_obs[j] = max(int(n_obs[j]), cnt_tr)
+                    vj = f_tr[oj, j]
+                    f_min[j] = min(float(f_min[j]), float(vj.min()))
+                    f_max[j] = max(float(f_max[j]), float(vj.max()))
+
     dead_cols = [j for j in range(w) if int(n_obs[j]) == 0]
     const_cols = [j for j in range(w) if int(n_obs[j]) > 0 and (f_max[j] - f_min[j]) <= 1e-12]
     if not allow_dead_columns and (dead_cols or const_cols):

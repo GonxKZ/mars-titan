@@ -19,6 +19,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import sys
 import time
@@ -28,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
+for _p in (str(REPO_ROOT), str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -260,6 +261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"[{mkt}] {QUANT34_BLOCK_NAME} DONE: nnz={man['nnz']:,} "
                 f"obs={man['observed_fraction']} ({time.monotonic() - t0:.1f}s)"
             )
+            del f34, m34
+            gc.collect()
 
         if INTRADAY_10TF_V2_BLOCK_NAME in wanted and daily is not None:
             t0 = time.monotonic()

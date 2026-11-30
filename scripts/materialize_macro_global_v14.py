@@ -38,7 +38,7 @@ from mars_titan.data.crypto_context_v13 import (  # noqa: E402
     epoch_day_to_iso,
     refuse_sealed_path,
 )
-from mars_titan.data.dataset_v13 import load_grid  # noqa: E402
+from mars_titan.data.dataset_v13 import load_grid, split_bounds  # noqa: E402
 from mars_titan.data.macro_global_v14 import (  # noqa: E402
     materialize_macro_global_v14,
 )
@@ -154,6 +154,8 @@ def materialize_macro_global_block(
     extra_macro_dirs: Sequence[Path] = (),
     out_dir: Path | None = None,
     min_observed_sessions: int = 20,
+    require_train_observed: bool = True,
+    require_train_before_day: int | None = None,
 ) -> dict[str, Any]:
     """End-to-end driver writing ``blocks/{MKT}/macro_global_v14``."""
     t0 = time.monotonic()
@@ -161,6 +163,12 @@ def materialize_macro_global_block(
     root = refuse_sealed_path(data_root)
     epochs, tickers = load_grid(root, mkt)
     assert_pre2024_days(epochs, f"grid {mkt}")
+
+    train_cut: int | None = require_train_before_day
+    if train_cut is None and require_train_observed and len(epochs) > 1:
+        i_va, _, _ = split_bounds(len(epochs))
+        if i_va > int(min_observed_sessions):
+            train_cut = int(epochs[i_va])
 
     if panel_dir is None and (root / "panels" / mkt).is_dir():
         panel_dir = root / "panels" / mkt
@@ -175,7 +183,7 @@ def materialize_macro_global_block(
     dest = refuse_sealed_path(out_dir or (root / "blocks" / mkt / "macro_global_v14"))
     _log(
         f"[{mkt}] building macro_global_v14 over {len(epochs)} sessions x {len(tickers)} assets "
-        f"(external_v14={external_v14_dir})"
+        f"(external_v14={external_v14_dir}, require_train_before_day={train_cut})"
     )
     manifest = materialize_macro_global_v14(
         dest,
@@ -186,6 +194,7 @@ def materialize_macro_global_block(
         external_v14_dir=external_v14_dir,
         extra_macro_dirs=extra_macro_dirs,
         min_observed_sessions=min_observed_sessions,
+        require_train_before_day=train_cut,
         extra={
             "panel_returns_source": ret_src,
             "elapsed_seconds": round(time.monotonic() - t0, 2),
@@ -217,6 +226,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=False,
     )
     ap.add_argument("--min-observed-sessions", type=int, default=20)
+    ap.add_argument(
+        "--require-train-observed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prune external channels unobserved/constant strictly before train/val split cutoff.",
+    )
+    ap.add_argument("--require-train-before-day", type=int, default=None)
     ap.add_argument("--out-dir", type=Path, default=None)
     ns = ap.parse_args(argv)
 
@@ -235,6 +251,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_macro_dirs=extra_dirs,
         out_dir=ns.out_dir,
         min_observed_sessions=ns.min_observed_sessions,
+        require_train_observed=bool(ns.require_train_observed),
+        require_train_before_day=ns.require_train_before_day,
     )
     print(
         json.dumps(

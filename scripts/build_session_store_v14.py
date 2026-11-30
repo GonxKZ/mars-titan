@@ -346,11 +346,26 @@ def build_market_stores_v14(
         first_session = existing.get(0)
 
     if "century" in parts and century_pt is not None and century_pt.is_file():
+        import datetime as _dt
+
         t1 = time.time()
         try:
             payload = torch.load(century_pt, map_location="cpu", weights_only=True)
         except Exception:
             payload = torch.load(century_pt, map_location="cpu", weights_only=False)
+        # V14 modern store keeps all traded sessions from 2000-01-03 (no 126d warm-up gap!), so
+        # trim any legacy V13 bridge tail (>= first_modern_day) cleanly to prevent overlap.
+        first_mod_day = int(first_session["day_int"].item())
+        first_mod_iso = (_dt.date(1970, 1, 1) + _dt.timedelta(days=first_mod_day)).isoformat()
+        raw_end = payload.get("tape_end_exclusive")
+        if raw_end is not None and str(raw_end)[:10] > first_mod_iso:
+            payload = dict(payload)
+            payload["sessions"] = [
+                s
+                for s in (payload.get("sessions") or [])
+                if str(s.get("date", ""))[:10] < first_mod_iso
+            ]
+            payload["tape_end_exclusive"] = first_mod_iso
         cw = SessionStoreWriter(root / "century", chunk_rows=chunk_rows, dedup_broadcast=True)
         n_c = 0
         for sess in iter_continuous_century_sessions(

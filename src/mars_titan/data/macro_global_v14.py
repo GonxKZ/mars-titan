@@ -1347,6 +1347,7 @@ def compute_macro_global_v14(
     extra_macro_dirs: Sequence[Path | str] = (),
     external_records: Sequence[ExternalSeriesRecord] | None = None,
     min_observed_sessions: int = 20,
+    require_train_before_day: int | None = None,
     z_window: int = 252,
     chg_lag: int = 21,
 ) -> MacroBuildResult:
@@ -1432,6 +1433,21 @@ def compute_macro_global_v14(
                     }
                 )
                 continue
+            if require_train_before_day is not None:
+                m_tr = m_bool & (se < int(require_train_before_day))
+                n_tr = int(m_tr.sum())
+                if n_tr < int(min_observed_sessions) or float(np.ptp(ch_vals[m_tr])) <= 1e-12:
+                    pruned.append(
+                        {
+                            "channel": ch_name,
+                            "group": rec.group,
+                            "reason": "unobserved_or_constant_in_train",
+                            "observed": n_obs,
+                            "observed_train": n_tr,
+                            "require_train_before_day": int(require_train_before_day),
+                        }
+                    )
+                    continue
             f32 = np.where(m_bool, ch_vals, 0.0).astype(np.float32)
             if not bool(np.isfinite(f32).all()):
                 pruned.append(
@@ -1498,6 +1514,7 @@ def materialize_macro_global_v14(
     extra_macro_dirs: Sequence[Path | str] = (),
     external_records: Sequence[ExternalSeriesRecord] | None = None,
     min_observed_sessions: int = 20,
+    require_train_before_day: int | None = None,
     allow_dead_systemic: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1515,6 +1532,7 @@ def materialize_macro_global_v14(
         extra_macro_dirs=extra_macro_dirs,
         external_records=external_records,
         min_observed_sessions=min_observed_sessions,
+        require_train_before_day=require_train_before_day,
     )
 
     # Zero-dead / zero-constant gate across ALL output channels

@@ -50,7 +50,6 @@ from mars_titan.data.dataset_enrichment_sota import (  # noqa: E402
     enrich_full_dataset_sota_torch,
 )
 from mars_titan.data.dataset_enrichment_v2_full import (  # noqa: E402
-    StreamingFullHistoryMaterializer,
     enrich_v2_full_torch,
 )
 from mars_titan.data.market_indices_macro_sota import (  # noqa: E402
@@ -302,7 +301,9 @@ def build_modern_panel_v14_from_arrays(
 
     # 2. Causal OLS residual targets (preserving baseline targets where supplied, computing for new)
     if target_y is None:
-        tgt_res = compute_causal_residual_targets_v14(o_adj, c_adj, quarantine_mask=quarantine_mask)
+        tgt_res = compute_causal_residual_targets_v14(
+            o_adj, c_adj, quarantine_mask=quarantine_mask, device=device
+        )
         tgt_y = tgt_res["target_y"]
     else:
         tgt_y = np.asarray(target_y, dtype=np.float32)
@@ -314,27 +315,34 @@ def build_modern_panel_v14_from_arrays(
     if quarantine_mask is not None:
         target_valid_mask &= ~np.asarray(quarantine_mask, dtype=bool)
 
-    # 3. Fundamentals (19/19 live in BOTH US & CN!)
-    f78 = (
-        np.asarray(fund_78, dtype=np.float32)
-        if fund_78 is not None
-        else np.zeros((t_len, n_a, 78), dtype=np.float32)
-    )
+    # 3. Fundamentals (19/19 live in BOTH US & CN!) — bounded-RAM slab-friendly helper!
     f_mask = (
-        np.asarray(fund_mask, dtype=bool)
+        np.asarray(fund_mask, dtype=bool).copy()
         if fund_mask is not None
         else np.zeros((t_len, n_a), dtype=bool)
     )
+    cn_f19: np.ndarray | None = None
+    cn_fobs: np.ndarray | None = None
+    div_y: np.ndarray | None = None
     if mkt == "CN" and baostock_pit6 is not None:
         cn_f19, cn_fobs = build_cn_pit_fund19(baostock_pit6, traded_mask)
-        f78[:, :, :19] = np.where(cn_fobs[:, :, None], cn_f19, f78[:, :, :19])
         f_mask |= cn_fobs
     elif mkt == "US" and div_cash is not None:
         div_y = compute_causal_trailing_div_yield(div_cash, p_raw, traded_mask)
-        # Replace dead col 5 of US fundamentals whenever col 5 is empty/zero
-        col5_dead = np.abs(np.nan_to_num(f78[:, :, 5], nan=0.0)) < 1e-12
-        f78[:, :, 5] = np.where(col5_dead, div_y, f78[:, :, 5])
         f_mask |= div_y > 0.0
+
+    def _build_f78_slab(s0: int, s1: int) -> np.ndarray:
+        slab = np.zeros((s1 - s0, n_a, 78), dtype=np.float32)
+        if fund_78 is not None:
+            n_src = min(int(fund_78.shape[1]), n_a)
+            slab[:, :n_src, :] = np.asarray(fund_78[s0:s1, :n_src, :], dtype=np.float32)
+        if cn_f19 is not None and cn_fobs is not None:
+            obs_sl = cn_fobs[s0:s1]
+            slab[:, :, :19] = np.where(obs_sl[:, :, None], cn_f19[s0:s1], slab[:, :, :19])
+        elif div_y is not None:
+            col5_dead = np.abs(np.nan_to_num(slab[:, :, 5], nan=0.0)) < 1e-12
+            slab[:, :, 5] = np.where(col5_dead, div_y[s0:s1], slab[:, :, 5])
+        return slab
 
     m420 = (
         np.asarray(macro_420, dtype=np.float32)
@@ -361,11 +369,6 @@ def build_modern_panel_v14_from_arrays(
         if news_mask is not None
         else np.zeros((t_len, n_a), dtype=bool)
     )
-    n_comp = (
-        np.asarray(news_compact, dtype=np.float16)
-        if news_compact is not None
-        else np.zeros((t_len, n_a, 8), dtype=np.float16)
-    )
     c_dr = (
         np.asarray(chart_dr, dtype=np.float32)
         if chart_dr is not None
@@ -376,101 +379,247 @@ def build_modern_panel_v14_from_arrays(
         if chart_mask is not None
         else np.zeros((t_len, n_a), dtype=bool)
     )
-    c_comp = (
-        np.asarray(charts_compact, dtype=np.float16)
-        if charts_compact is not None
-        else np.zeros((t_len, n_a, 16), dtype=np.float16)
+
+    # Stream fund_compact, news_compact, charts_compact directly to disk memmaps (0 GiB pad RAM!)
+    fc_mm = np.lib.format.open_memmap(
+        out_p / "fund_compact.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 19)
     )
+    nc_mm = np.lib.format.open_memmap(
+        out_p / "news_compact.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 8)
+    )
+    cc_mm = np.lib.format.open_memmap(
+        out_p / "charts_compact.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 16)
+    )
+    for t0 in range(0, t_len, 256):
+        t1 = min(t0 + 256, t_len)
+        f_sl = _build_f78_slab(t0, t1)
+        fc_mm[t0:t1] = np.nan_to_num(f_sl[:, :, :19], nan=0.0).astype(np.float16)
+        del f_sl
+        nc_sl = np.zeros((t1 - t0, n_a, 8), dtype=np.float16)
+        if news_compact is not None:
+            n_ns = min(int(news_compact.shape[1]), n_a)
+            nc_sl[:, :n_ns, :] = np.asarray(news_compact[t0:t1, :n_ns, :], dtype=np.float16)
+        nc_mm[t0:t1] = nc_sl
+        cc_sl = np.zeros((t1 - t0, n_a, 16), dtype=np.float16)
+        if charts_compact is not None:
+            n_cs = min(int(charts_compact.shape[1]), n_a)
+            cc_sl[:, :n_cs, :] = np.asarray(charts_compact[t0:t1, :n_cs, :], dtype=np.float16)
+        cc_mm[t0:t1] = cc_sl
+    fc_mm.flush()
+    nc_mm.flush()
+    cc_mm.flush()
+    del fc_mm, nc_mm, cc_mm
+    gc.collect()
 
     # 4. Compute D2 (31 + 18), D3 (33), and Wave-7B Noise Purity (16, US LULD active!) causally
+    use_streaming = t_len * n_a > 2_000_000
+    dev = torch.device(device)
+    d2_mm = np.lib.format.open_memmap(
+        out_p / "d2_asset_31.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 31)
+    )
+    d2_regime_18 = np.zeros((t_len, 18), dtype=np.float32)
+
     with torch.no_grad():
-        enr_24 = enrich_full_dataset_sota_torch(
-            o_adj,
-            h_adj,
-            l_adj,
-            c_adj,
-            v_adj,
-            fundamentals=f78,
-            fundamentals_mask=f_mask,
-            news=n_sig,
-            news_mask=n_mask,
-            charts=c_dr,
-            charts_mask=c_mask,
-            macro=m420,
-            macro_mask=m_mask,
-        )
-        mims = compute_market_indices_and_macro_sota_torch(
-            o_adj,
-            h_adj,
-            l_adj,
-            c_adj,
-            v_adj,
-            macro=m420,
-            macro_mask=m_mask,
-            macro_layout="encoded_v31_420",
-        )
-        keep_7 = select_keep_asset_index_macro_features(mims["asset_index_macro_features"])
-        d2_asset_31 = torch.cat([enr_24, keep_7], dim=-1).to(torch.float16).cpu().numpy()
-        d2_regime_18 = mims["market_regime_indices"].to(torch.float32).cpu().numpy()
-        del enr_24, mims, keep_7
+        if use_streaming:
+            t_d2 = time.time()
+            d2_slab = 256
+            d2_ov = 260
+            for t0 in range(0, t_len, d2_slab):
+                t1 = min(t0 + d2_slab, t_len)
+                s0 = max(0, t0 - d2_ov)
+                sl = slice(s0, t1)
+                o_t = torch.from_numpy(np.ascontiguousarray(o_adj[sl], dtype=np.float32)).to(dev)
+                h_t = torch.from_numpy(np.ascontiguousarray(h_adj[sl], dtype=np.float32)).to(dev)
+                l_t = torch.from_numpy(np.ascontiguousarray(l_adj[sl], dtype=np.float32)).to(dev)
+                c_t = torch.from_numpy(np.ascontiguousarray(c_adj[sl], dtype=np.float32)).to(dev)
+                v_t = torch.from_numpy(np.ascontiguousarray(v_adj[sl], dtype=np.float32)).to(dev)
+                f_t = torch.from_numpy(_build_f78_slab(s0, t1)).to(dev)
+                fm_t = torch.from_numpy(np.ascontiguousarray(f_mask[sl], dtype=bool)).to(dev)
+                ns_t = torch.from_numpy(np.ascontiguousarray(n_sig[sl], dtype=np.float32)).to(dev)
+                nm_t = torch.from_numpy(np.ascontiguousarray(n_mask[sl], dtype=bool)).to(dev)
+                cd_t = torch.from_numpy(np.ascontiguousarray(c_dr[sl], dtype=np.float32)).to(dev)
+                cm_t = torch.from_numpy(np.ascontiguousarray(c_mask[sl], dtype=bool)).to(dev)
+                mc_t = torch.from_numpy(np.ascontiguousarray(m420[sl], dtype=np.float32)).to(dev)
+                mm_t = torch.from_numpy(np.ascontiguousarray(m_mask[sl], dtype=bool)).to(dev)
+                enr_24 = enrich_full_dataset_sota_torch(
+                    o_t,
+                    h_t,
+                    l_t,
+                    c_t,
+                    v_t,
+                    fundamentals=f_t,
+                    fundamentals_mask=fm_t,
+                    news=ns_t,
+                    news_mask=nm_t,
+                    charts=cd_t,
+                    charts_mask=cm_t,
+                    macro=mc_t,
+                    macro_mask=mm_t,
+                )
+                del f_t, fm_t, ns_t, nm_t, cd_t, cm_t
+                mims = compute_market_indices_and_macro_sota_torch(
+                    o_t,
+                    h_t,
+                    l_t,
+                    c_t,
+                    v_t,
+                    macro=mc_t,
+                    macro_mask=mm_t,
+                    macro_layout="encoded_v31_420",
+                )
+                keep_7 = select_keep_asset_index_macro_features(mims["asset_index_macro_features"])
+                kl = slice(t0 - s0, t1 - s0)
+                d2_mm[t0:t1] = (
+                    torch.cat([enr_24[kl], keep_7[kl]], dim=-1).to(torch.float16).cpu().numpy()
+                )
+                d2_regime_18[t0:t1] = (
+                    mims["market_regime_indices"][kl].to(torch.float32).cpu().numpy()
+                )
+                del o_t, h_t, l_t, c_t, v_t, mc_t, mm_t, enr_24, mims, keep_7
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+            print(f"[panel-v14][{mkt}] D2 streamed in {time.time() - t_d2:.1f}s", flush=True)
+        else:
+            o_t = torch.from_numpy(np.ascontiguousarray(o_adj, dtype=np.float32)).to(dev)
+            h_t = torch.from_numpy(np.ascontiguousarray(h_adj, dtype=np.float32)).to(dev)
+            l_t = torch.from_numpy(np.ascontiguousarray(l_adj, dtype=np.float32)).to(dev)
+            c_t = torch.from_numpy(np.ascontiguousarray(c_adj, dtype=np.float32)).to(dev)
+            v_t = torch.from_numpy(np.ascontiguousarray(v_adj, dtype=np.float32)).to(dev)
+            f_t = torch.from_numpy(_build_f78_slab(0, t_len)).to(dev)
+            fm_t = torch.from_numpy(np.ascontiguousarray(f_mask, dtype=bool)).to(dev)
+            ns_t = torch.from_numpy(np.ascontiguousarray(n_sig, dtype=np.float32)).to(dev)
+            nm_t = torch.from_numpy(np.ascontiguousarray(n_mask, dtype=bool)).to(dev)
+            cd_t = torch.from_numpy(np.ascontiguousarray(c_dr, dtype=np.float32)).to(dev)
+            cm_t = torch.from_numpy(np.ascontiguousarray(c_mask, dtype=bool)).to(dev)
+            mc_t = torch.from_numpy(np.ascontiguousarray(m420, dtype=np.float32)).to(dev)
+            mm_t = torch.from_numpy(np.ascontiguousarray(m_mask, dtype=bool)).to(dev)
+            enr_24 = enrich_full_dataset_sota_torch(
+                o_t,
+                h_t,
+                l_t,
+                c_t,
+                v_t,
+                fundamentals=f_t,
+                fundamentals_mask=fm_t,
+                news=ns_t,
+                news_mask=nm_t,
+                charts=cd_t,
+                charts_mask=cm_t,
+                macro=mc_t,
+                macro_mask=mm_t,
+            )
+            del f_t, fm_t, ns_t, nm_t, cd_t, cm_t
+            mims = compute_market_indices_and_macro_sota_torch(
+                o_t,
+                h_t,
+                l_t,
+                c_t,
+                v_t,
+                macro=mc_t,
+                macro_mask=mm_t,
+                macro_layout="encoded_v31_420",
+            )
+            keep_7 = select_keep_asset_index_macro_features(mims["asset_index_macro_features"])
+            d2_mm[:] = torch.cat([enr_24, keep_7], dim=-1).to(torch.float16).cpu().numpy()
+            d2_regime_18[:] = mims["market_regime_indices"].to(torch.float32).cpu().numpy()
+            del o_t, h_t, l_t, c_t, v_t, mc_t, mm_t, enr_24, mims, keep_7
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+        d2_mm.flush()
         gc.collect()
 
-        if t_len * n_a > 2_000_000:
-            with tempfile.TemporaryDirectory(prefix=f"v14_d3_{mkt}_") as td:
-                mat_d3 = StreamingFullHistoryMaterializer(
-                    market=mkt,
-                    slab_sessions=256,
-                    overlap_sessions=160,
-                    max_ram_gb=4.0,
-                    device=device,
-                )
-                mat_d3.materialize_panel(
-                    output_dir=td,
-                    session_dates=dates,
-                    tickers=tickers,
-                    open_=o_adj,
-                    high=h_adj,
-                    low=l_adj,
-                    close=c_adj,
-                    volume=v_adj,
-                    news=n_sig,
-                    news_count=n_cnt,
-                    news_mask=n_mask,
-                    fundamentals=f78,
-                    fundamentals_mask=f_mask,
+        v2_mm = np.lib.format.open_memmap(
+            out_p / "v2_full_33.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 33)
+        )
+        if use_streaming:
+            t_d3 = time.time()
+            d3_slab = 256
+            d3_ov = 160
+            rmt_stride = 5
+            for t0 in range(0, t_len, d3_slab):
+                t1 = min(t0 + d3_slab, t_len)
+                s0 = max(0, t0 - d3_ov)
+                if s0 > 0:
+                    s0 = (s0 // rmt_stride) * rmt_stride
+                sl = slice(s0, t1)
+                o_t = torch.from_numpy(np.ascontiguousarray(o_adj[sl], dtype=np.float32)).to(dev)
+                h_t = torch.from_numpy(np.ascontiguousarray(h_adj[sl], dtype=np.float32)).to(dev)
+                l_t = torch.from_numpy(np.ascontiguousarray(l_adj[sl], dtype=np.float32)).to(dev)
+                c_t = torch.from_numpy(np.ascontiguousarray(c_adj[sl], dtype=np.float32)).to(dev)
+                v_t = torch.from_numpy(np.ascontiguousarray(v_adj[sl], dtype=np.float32)).to(dev)
+                f_t = torch.from_numpy(_build_f78_slab(s0, t1)).to(dev)
+                fm_t = torch.from_numpy(np.ascontiguousarray(f_mask[sl], dtype=bool)).to(dev)
+                ns_t = torch.from_numpy(np.ascontiguousarray(n_sig[sl], dtype=np.float32)).to(dev)
+                nc_t = torch.from_numpy(np.ascontiguousarray(n_cnt[sl], dtype=np.float32)).to(dev)
+                nm_t = torch.from_numpy(np.ascontiguousarray(n_mask[sl], dtype=bool)).to(dev)
+                cd_t = torch.from_numpy(np.ascontiguousarray(c_dr[sl], dtype=np.float32)).to(dev)
+                cm_t = torch.from_numpy(np.ascontiguousarray(c_mask[sl], dtype=bool)).to(dev)
+                slab_v2 = enrich_v2_full_torch(
+                    o_t,
+                    h_t,
+                    l_t,
+                    c_t,
+                    v_t,
+                    news=ns_t,
+                    news_count=nc_t,
+                    news_mask=nm_t,
+                    fundamentals=f_t,
+                    fundamentals_mask=fm_t,
                     fundamental_layout="encoded_v31_78",
-                    charts=c_dr,
-                    charts_mask=c_mask,
-                    output_dtype=np.float16,
-                    export_npz=False,
+                    charts=cd_t,
+                    charts_mask=cm_t,
+                    rmt_stride=rmt_stride,
+                    global_t_offset=int(s0),
                 )
-                v2_full_33 = np.asarray(
-                    np.load(Path(td) / "enriched_v2_full.npy"), dtype=np.float16
-                )
+                kl = slice(t0 - s0, t1 - s0)
+                v2_mm[t0:t1] = slab_v2[kl].to(torch.float16).cpu().numpy()
+                del o_t, h_t, l_t, c_t, v_t, f_t, fm_t, ns_t, nc_t, nm_t, cd_t, cm_t, slab_v2
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+            print(f"[panel-v14][{mkt}] D3 streamed in {time.time() - t_d3:.1f}s", flush=True)
         else:
-            v2_full_33 = (
+            o_t = torch.from_numpy(np.ascontiguousarray(o_adj, dtype=np.float32)).to(dev)
+            h_t = torch.from_numpy(np.ascontiguousarray(h_adj, dtype=np.float32)).to(dev)
+            l_t = torch.from_numpy(np.ascontiguousarray(l_adj, dtype=np.float32)).to(dev)
+            c_t = torch.from_numpy(np.ascontiguousarray(c_adj, dtype=np.float32)).to(dev)
+            v_t = torch.from_numpy(np.ascontiguousarray(v_adj, dtype=np.float32)).to(dev)
+            f_t = torch.from_numpy(_build_f78_slab(0, t_len)).to(dev)
+            fm_t = torch.from_numpy(np.ascontiguousarray(f_mask, dtype=bool)).to(dev)
+            ns_t = torch.from_numpy(np.ascontiguousarray(n_sig, dtype=np.float32)).to(dev)
+            nc_t = torch.from_numpy(np.ascontiguousarray(n_cnt, dtype=np.float32)).to(dev)
+            nm_t = torch.from_numpy(np.ascontiguousarray(n_mask, dtype=bool)).to(dev)
+            cd_t = torch.from_numpy(np.ascontiguousarray(c_dr, dtype=np.float32)).to(dev)
+            cm_t = torch.from_numpy(np.ascontiguousarray(c_mask, dtype=bool)).to(dev)
+            v2_mm[:] = (
                 enrich_v2_full_torch(
-                    o_adj,
-                    h_adj,
-                    l_adj,
-                    c_adj,
-                    v_adj,
-                    news=n_sig,
-                    news_count=n_cnt,
-                    news_mask=n_mask,
-                    fundamentals=f78,
-                    fundamentals_mask=f_mask,
+                    o_t,
+                    h_t,
+                    l_t,
+                    c_t,
+                    v_t,
+                    news=ns_t,
+                    news_count=nc_t,
+                    news_mask=nm_t,
+                    fundamentals=f_t,
+                    fundamentals_mask=fm_t,
                     fundamental_layout="encoded_v31_78",
-                    charts=c_dr,
-                    charts_mask=c_mask,
+                    charts=cd_t,
+                    charts_mask=cm_t,
                 )
                 .to(torch.float16)
                 .cpu()
                 .numpy()
             )
+            del o_t, h_t, l_t, c_t, v_t, f_t, fm_t, ns_t, nc_t, nm_t, cd_t, cm_t
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+        v2_mm.flush()
+        del v2_mm
+        gc.collect()
 
         us_luld = mkt == "US"
-        if t_len * n_a > 2_000_000:
+        if use_streaming:
+            t_np = time.time()
             mat_np = StreamingNoisePurityMaterializer(
                 market=mkt,
                 slab_sessions=256,
@@ -493,14 +642,20 @@ def build_modern_panel_v14_from_arrays(
                 write_manifest=False,
             )
             np_written_streaming = True
+            print(f"[panel-v14][{mkt}] NP16 streamed in {time.time() - t_np:.1f}s", flush=True)
         else:
+            o_t = torch.from_numpy(np.ascontiguousarray(o_adj, dtype=np.float32)).to(dev)
+            h_t = torch.from_numpy(np.ascontiguousarray(h_adj, dtype=np.float32)).to(dev)
+            l_t = torch.from_numpy(np.ascontiguousarray(l_adj, dtype=np.float32)).to(dev)
+            c_t = torch.from_numpy(np.ascontiguousarray(c_adj, dtype=np.float32)).to(dev)
+            v_t = torch.from_numpy(np.ascontiguousarray(v_adj, dtype=np.float32)).to(dev)
             np16 = (
                 compute_noise_purity_features_torch(
-                    o_adj,
-                    h_adj,
-                    l_adj,
-                    c_adj,
-                    v_adj,
+                    o_t,
+                    h_t,
+                    l_t,
+                    c_t,
+                    v_t,
                     market=mkt,
                     us_luld_gap_noise=us_luld,
                 )
@@ -508,12 +663,13 @@ def build_modern_panel_v14_from_arrays(
                 .cpu()
                 .numpy()
             )
+            del o_t, h_t, l_t, c_t, v_t
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
             np.save(out_p / "noise_purity_16.npy", np16)
             np_written_streaming = False
 
-    fund_compact = np.nan_to_num(f78[:, :, :19], nan=0.0).astype(np.float16)
-
-    # 5. Base prices [T, N, 24] ranked strictly on causal traded_mask + unfloored true ADV
+    # 5. Base prices [T, N, 24] ranked strictly on causal traded_mask + unfloored ADV (streamed!)
     c_safe = np.where(np.isfinite(c_adj) & (c_adj > 1e-6), c_adj, np.nan)
     log_c = np.log(c_safe)
     r1 = np.zeros((t_len, n_a), dtype=np.float32)
@@ -528,6 +684,7 @@ def build_modern_panel_v14_from_arrays(
         r21[21:] = np.nan_to_num(np.clip(log_c[21:] - log_c[:-21], -1.0, 1.0), nan=0.0)
     if t_len > 63:
         r63[63:] = np.nan_to_num(np.clip(log_c[63:] - log_c[:-63], -1.5, 1.5), nan=0.0)
+    del c_safe, log_c
 
     dvol_raw = flags["dollar_vol_raw"]
     log_dvol = np.log1p(np.maximum(dvol_raw, 0.0)).astype(np.float32)
@@ -537,27 +694,53 @@ def build_modern_panel_v14_from_arrays(
         s2_21[21:] = cs_r2[21:] - cs_r2[:-21]
     cnt_21 = np.minimum(np.arange(1, t_len + 1), 21)[:, None].astype(np.float64)
     vol21 = np.sqrt(np.maximum(s2_21 / cnt_21, 1e-8)).astype(np.float32)
+    del cs_r2, s2_21
     # Defect #2 FIX: true unfloored causal 21d median ADV (no artificial $50k floor!)
     adv_usd = np.where(traded_mask, np.clip(flags["adv_usd_true"], 1.0, 1e12), 0.0).astype(
         np.float32
     )
 
-    base_24 = np.zeros((t_len, n_a, 24), dtype=np.float32)
-    base_24[:, :, 0] = r1
-    base_24[:, :, 1] = r5
-    base_24[:, :, 2] = r21
-    base_24[:, :, 3] = r63
-    base_24[:, :, 4] = vol21
-    base_24[:, :, 5] = log_dvol
-    base_24[:, :, 6:12] = np.asarray(d2_asset_31[:, :, :6], dtype=np.float32)
-    base_24[:, :, 12:24] = np.asarray(d2_asset_31[:, :, 6:18], dtype=np.float32)
-    base_ranked = (
-        gaussian_rank_features(
-            torch.from_numpy(base_24), mask=torch.from_numpy(traded_mask).unsqueeze(-1)
-        )
-        .to(torch.float16)
-        .numpy()
+    bp_mm = np.lib.format.open_memmap(
+        out_p / "base_prices.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 24)
     )
+    exp_mm = np.lib.format.open_memmap(
+        out_p / "exposures.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 4)
+    )
+    rmt_mm = np.lib.format.open_memmap(
+        out_p / "rmt_loadings.npy", mode="w+", dtype=np.float16, shape=(t_len, n_a, 5)
+    )
+    with torch.no_grad():
+        for t0 in range(0, t_len, 256):
+            t1 = min(t0 + 256, t_len)
+            b_sl = np.zeros((t1 - t0, n_a, 24), dtype=np.float32)
+            b_sl[:, :, 0] = r1[t0:t1]
+            b_sl[:, :, 1] = r5[t0:t1]
+            b_sl[:, :, 2] = r21[t0:t1]
+            b_sl[:, :, 3] = r63[t0:t1]
+            b_sl[:, :, 4] = vol21[t0:t1]
+            b_sl[:, :, 5] = log_dvol[t0:t1]
+            b_sl[:, :, 6:12] = np.asarray(d2_mm[t0:t1, :, :6], dtype=np.float32)
+            b_sl[:, :, 12:24] = np.asarray(d2_mm[t0:t1, :, 6:18], dtype=np.float32)
+            rk_sl = (
+                gaussian_rank_features(
+                    torch.from_numpy(b_sl).to(dev),
+                    mask=torch.from_numpy(np.ascontiguousarray(traded_mask[t0:t1]))
+                    .to(dev)
+                    .unsqueeze(-1),
+                )
+                .to(torch.float16)
+                .cpu()
+                .numpy()
+            )
+            bp_mm[t0:t1] = rk_sl
+            exp_mm[t0:t1] = rk_sl[:, :, :4]
+            rmt_mm[t0:t1] = rk_sl[:, :, :5]
+            del b_sl, rk_sl
+    bp_mm.flush()
+    exp_mm.flush()
+    rmt_mm.flush()
+    del bp_mm, exp_mm, rmt_mm, d2_mm, r1, r5, r21, r63, log_dvol
+    gc.collect()
 
     mod_mask = np.zeros((t_len, n_a, 5), dtype=np.uint8)
     mod_mask[:, :, 0] = traded_mask.astype(np.uint8)
@@ -570,19 +753,11 @@ def build_modern_panel_v14_from_arrays(
         "active_mask": active_mask,
         "traded_mask": traded_mask,
         "target_valid_mask": target_valid_mask,
-        "base_prices": base_ranked,
-        "fund_compact": fund_compact,
-        "news_compact": n_comp,
-        "charts_compact": c_comp,
         "mod_mask": mod_mask,
-        "d2_asset_31": d2_asset_31,
         "d2_regime_18": d2_regime_18,
-        "v2_full_33": v2_full_33,
         "target_y": tgt_y.astype(np.float32),
         "realized_vol": np.clip(vol21, 0.005, 0.25).astype(np.float32),
         "adv_usd": adv_usd,
-        "exposures": base_ranked[:, :, :4],
-        "rmt_loadings": base_ranked[:, :, :5],
         # V14 causal raw OHLCV + adjusted OHLCV + microcap investability tensors
         "open_adj": o_adj,
         "high_adj": h_adj,
@@ -600,7 +775,18 @@ def build_modern_panel_v14_from_arrays(
         np.save(out_p / f"{key}.npy", arr)
     (out_p / "tickers.json").write_text(json.dumps([str(t) for t in tickers]), encoding="utf-8")
 
-    tracked = [*arrays_to_save.keys(), "noise_purity_16"]
+    streamed_keys = (
+        "base_prices",
+        "fund_compact",
+        "news_compact",
+        "charts_compact",
+        "d2_asset_31",
+        "v2_full_33",
+        "exposures",
+        "rmt_loadings",
+        "noise_purity_16",
+    )
+    tracked = [*arrays_to_save.keys(), *streamed_keys]
     sha_map = {f"{k}.npy": _sha256_file(out_p / f"{k}.npy") for k in tracked}
     meta: dict[str, Any] = {
         "schema": PANEL_V14_SCHEMA,
@@ -727,7 +913,13 @@ def build_modern_panel_v14_from_disk(
     c_b = np.full((t_len, n_base), np.nan, dtype=np.float32)
     v_b = np.zeros((t_len, n_base), dtype=np.float32)
     tgt_b = np.full((t_len, n_base), np.nan, dtype=np.float32)
-    f78_b = np.zeros((t_len, n_base, 78), dtype=np.float32)
+    tmp_mm_dir = tempfile.TemporaryDirectory(prefix=f"v14_f78_{mkt}_")
+    f78_b = np.lib.format.open_memmap(
+        Path(tmp_mm_dir.name) / "f78_base.npy",
+        mode="w+",
+        dtype=np.float32,
+        shape=(t_len, n_base, 78),
+    )
     f_mask_b = np.zeros((t_len, n_base), dtype=bool)
     m420_b = np.full((t_len, 420), np.nan, dtype=np.float32)
     m_mask_b = np.zeros((t_len, n_base), dtype=bool)
@@ -744,24 +936,31 @@ def build_modern_panel_v14_from_disk(
     n_comp_b = np.zeros((t_len, n_base, 8), dtype=np.float16)
     c_comp_b = np.zeros((t_len, n_base, 16), dtype=np.float16)
 
+    def _map_sessions(col_vals: list[Any]) -> tuple[np.ndarray, np.ndarray]:
+        n_r = len(col_vals)
+        if n_r == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty
+        mapped = np.fromiter(
+            (
+                -1
+                if sr is None or (s10 := str(sr)[:10]) >= PRE_2024_DATE_LIMIT
+                else d2t.get(s10, -1)
+                for sr in col_vals
+            ),
+            dtype=np.int64,
+            count=n_r,
+        )
+        sia = np.nonzero(mapped >= 0)[0]
+        return sia, mapped[sia]
+
     def _read_base(args: tuple[int, str]) -> int:
         j, tk = args
         pf = prep_dir / tk / "prices.parquet"
         if pf.is_file():
             pt = pq.read_table(pf, columns=["session", "open", "high", "low", "close", "volume"])
-            si, di = [], []
-            for i, sr in enumerate(pt["session"].to_pylist()):
-                if sr is None:
-                    continue
-                s10 = str(sr)[:10]
-                if s10 >= PRE_2024_DATE_LIMIT:
-                    continue
-                ti = d2t.get(s10)
-                if ti is not None:
-                    si.append(i)
-                    di.append(ti)
-            if si:
-                sia, dia = np.asarray(si, np.int64), np.asarray(di, np.int64)
+            sia, dia = _map_sessions(pt["session"].to_pylist())
+            if sia.size:
                 o_b[dia, j] = pt["open"].to_numpy(zero_copy_only=False)[sia]
                 h_b[dia, j] = pt["high"].to_numpy(zero_copy_only=False)[sia]
                 l_b[dia, j] = pt["low"].to_numpy(zero_copy_only=False)[sia]
@@ -784,21 +983,11 @@ def build_modern_panel_v14_from_disk(
                     "charts",
                 ],
             )
-            esi, edi = [], []
-            row_to_t: dict[int, int] = {}
-            for i, sr in enumerate(et["session"].to_pylist()):
-                if sr is None:
-                    continue
-                s10 = str(sr)[:10]
-                if s10 >= PRE_2024_DATE_LIMIT:
-                    continue
-                ti = d2t.get(s10)
-                if ti is not None:
-                    esi.append(i)
-                    edi.append(ti)
-                    row_to_t[i] = ti
-            if esi:
-                sia, dia = np.asarray(esi, np.int64), np.asarray(edi, np.int64)
+            n_enc_rows = int(et.num_rows)
+            sia, dia = _map_sessions(et["session"].to_pylist())
+            if sia.size:
+                row_to_t = np.full(n_enc_rows, -1, dtype=np.int64)
+                row_to_t[sia] = dia
                 pres_e = np.asarray(
                     et["presence"].combine_chunks().values.to_numpy(zero_copy_only=False),
                     dtype=bool,
@@ -862,17 +1051,24 @@ def build_modern_panel_v14_from_disk(
                 tf = tgt_dir / tk / "labels.parquet"
                 if tf.is_file():
                     tt = pq.read_table(tf, columns=["sample_row", "target", "target_available_at"])
-                    for sr, tv, av in zip(
-                        tt["sample_row"].to_numpy(zero_copy_only=False),
-                        tt["target"].to_numpy(zero_copy_only=False),
-                        tt["target_available_at"].to_pylist(),
-                        strict=True,
-                    ):
-                        if av is None or not np.isfinite(tv) or str(av)[:10] >= PRE_2024_DATE_LIMIT:
-                            continue
-                        dt = row_to_t.get(int(sr))
-                        if dt is not None:
-                            tgt_b[dt, j] = float(tv)
+                    n_tr = int(tt.num_rows)
+                    if n_tr:
+                        sr_arr = tt["sample_row"].to_numpy(zero_copy_only=False).astype(np.int64)
+                        tv_arr = tt["target"].to_numpy(zero_copy_only=False).astype(np.float32)
+                        av_ok = np.fromiter(
+                            (
+                                av is not None and str(av)[:10] < PRE_2024_DATE_LIMIT
+                                for av in tt["target_available_at"].to_pylist()
+                            ),
+                            dtype=bool,
+                            count=n_tr,
+                        )
+                        in_rng = av_ok & np.isfinite(tv_arr) & (sr_arr >= 0) & (sr_arr < n_enc_rows)
+                        if bool(in_rng.any()):
+                            dt_arr = row_to_t[sr_arr[in_rng]]
+                            dt_ok = dt_arr >= 0
+                            if bool(dt_ok.any()):
+                                tgt_b[dt_arr[dt_ok], j] = tv_arr[in_rng][dt_ok]
         return j
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
@@ -922,23 +1118,29 @@ def build_modern_panel_v14_from_disk(
             div_cash_all = np.concatenate([div_cash_all, stitched["div_cash"]], axis=1)
             # Compute causal residual targets for added delisted tickers from baseline market factor
             comp_tgt = compute_causal_residual_targets_v14(
-                o_all, c_all, quarantine_mask=quarantine_all
+                o_all, c_all, quarantine_mask=quarantine_all, device=device
             )["target_y"]
             tgt_all = np.concatenate([tgt_b, comp_tgt[:, n_base:]], axis=1)
-            # Zero-pad modality arrays cleanly for added tickers
-            f78_b = np.pad(f78_b, ((0, 0), (0, n_new), (0, 0)))
+            del comp_tgt, stitched, o_b, h_b, l_b, c_b, v_b, tgt_b
+            # Zero-pad lightweight 2D masks/signals cleanly (f78/n_comp/c_comp stay unpadded!)
             f_mask_b = np.pad(f_mask_b, ((0, 0), (0, n_new)))
             m_mask_b = np.pad(m_mask_b, ((0, 0), (0, n_new)))
             n_sig_b = np.pad(n_sig_b, ((0, 0), (0, n_new)))
             n_cnt_b = np.pad(n_cnt_b, ((0, 0), (0, n_new)))
             n_mask_b = np.pad(n_mask_b, ((0, 0), (0, n_new)))
-            n_comp_b = np.pad(n_comp_b, ((0, 0), (0, n_new), (0, 0)))
             c_dr_b = np.pad(c_dr_b, ((0, 0), (0, n_new)))
             c_mask_b = np.pad(c_mask_b, ((0, 0), (0, n_new)))
-            c_comp_b = np.pad(c_comp_b, ((0, 0), (0, n_new), (0, 0)))
+            gc.collect()
+            print(
+                f"[panel-v14][{mkt}] stitched total={len(tickers)} tickers "
+                f"(base={n_base} + delisted={n_new}) in {time.time() - t0:.1f}s",
+                flush=True,
+            )
 
     elif mkt == "CN" and baostock_root is not None and baostock_root.is_dir():
-        bs = load_baostock_cn_panel(baostock_root, session_dates=dates)
+        bs = load_baostock_cn_panel(
+            baostock_root, session_dates=dates, max_workers=max(12, int(max_workers))
+        )
         bs_map = {tk: j for j, tk in enumerate(bs["tickers"])}
         base_norm = [normalize_cn_ticker(t) for t in base_tickers]
         base_norm_set = set(base_norm)
@@ -1035,56 +1237,59 @@ def build_modern_panel_v14_from_disk(
             dvol_override[:, j_dst] = bs["amount_raw"][:, j_bs]
             baostock_pit6_all[:, j_dst] = bs["baostock_pit6"][:, j_bs]
 
-        comp_tgt = compute_causal_residual_targets_v14(o_all, c_all)["target_y"]
+        comp_tgt = compute_causal_residual_targets_v14(o_all, c_all, device=device)["target_y"]
         tgt_all = comp_tgt.copy()
         # Preserve exact baseline targets where already valid; fill gaps & new tickers from comp_tgt
         base_ok = np.isfinite(tgt_b)
         tgt_all[:, :n_base] = np.where(base_ok, tgt_b, comp_tgt[:, :n_base])
 
         if n_new > 0:
-            f78_b = np.pad(f78_b, ((0, 0), (0, n_new), (0, 0)))
+            del bs, o_b, h_b, l_b, c_b, v_b, tgt_b
             f_mask_b = np.pad(f_mask_b, ((0, 0), (0, n_new)))
             m_mask_b = np.pad(m_mask_b, ((0, 0), (0, n_new)))
             n_sig_b = np.pad(n_sig_b, ((0, 0), (0, n_new)))
             n_cnt_b = np.pad(n_cnt_b, ((0, 0), (0, n_new)))
             n_mask_b = np.pad(n_mask_b, ((0, 0), (0, n_new)))
-            n_comp_b = np.pad(n_comp_b, ((0, 0), (0, n_new), (0, 0)))
             c_dr_b = np.pad(c_dr_b, ((0, 0), (0, n_new)))
             c_mask_b = np.pad(c_mask_b, ((0, 0), (0, n_new)))
-            c_comp_b = np.pad(c_comp_b, ((0, 0), (0, n_new), (0, 0)))
+            gc.collect()
 
+    f78_b.flush()
     extra_meta["seconds_total"] = round(time.time() - t0, 1)
-    return build_modern_panel_v14_from_arrays(
-        market=mkt,
-        out_dir=out_dir,
-        session_dates=dates,
-        tickers=tickers,
-        open_adj=o_all,
-        high_adj=h_all,
-        low_adj=l_all,
-        close_adj=c_all,
-        vol_adj=v_all,
-        price_raw=p_raw_all,
-        vol_raw=v_raw_all,
-        dollar_vol_override=dvol_override,
-        target_y=tgt_all,
-        quarantine_mask=quarantine_all,
-        fund_78=f78_b,
-        fund_mask=f_mask_b,
-        baostock_pit6=baostock_pit6_all,
-        div_cash=div_cash_all if mkt == "US" else None,
-        macro_420=m420_b,
-        macro_mask=m_mask_b,
-        news_sig=n_sig_b,
-        news_cnt=n_cnt_b,
-        news_mask=n_mask_b,
-        news_compact=n_comp_b,
-        chart_dr=c_dr_b,
-        chart_mask=c_mask_b,
-        charts_compact=c_comp_b,
-        device=device,
-        extra_meta=extra_meta,
-    )
+    try:
+        return build_modern_panel_v14_from_arrays(
+            market=mkt,
+            out_dir=out_dir,
+            session_dates=dates,
+            tickers=tickers,
+            open_adj=o_all,
+            high_adj=h_all,
+            low_adj=l_all,
+            close_adj=c_all,
+            vol_adj=v_all,
+            price_raw=p_raw_all,
+            vol_raw=v_raw_all,
+            dollar_vol_override=dvol_override,
+            target_y=tgt_all,
+            quarantine_mask=quarantine_all,
+            fund_78=f78_b,
+            fund_mask=f_mask_b,
+            baostock_pit6=baostock_pit6_all,
+            div_cash=div_cash_all if mkt == "US" else None,
+            macro_420=m420_b,
+            macro_mask=m_mask_b,
+            news_sig=n_sig_b,
+            news_cnt=n_cnt_b,
+            news_mask=n_mask_b,
+            news_compact=n_comp_b,
+            chart_dr=c_dr_b,
+            chart_mask=c_mask_b,
+            charts_compact=c_comp_b,
+            device=device,
+            extra_meta=extra_meta,
+        )
+    finally:
+        tmp_mm_dir.cleanup()
 
 
 def main(argv: list[str] | None = None) -> int:

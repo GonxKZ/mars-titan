@@ -1096,3 +1096,55 @@ def test_p1_8b_no_split_confounded_dividend_yield_fallback() -> None:
     idx_div = TA_STAT_FACTOR_NAMES.index("fac_div_yield_12m")
     assert int(m[:, :, idx_div].sum()) == 0
     assert float(np.abs(f[:, :, idx_div]).max()) == 0.0
+
+
+def test_macro_global_v14_require_train_before_day_prunes_post_train_series() -> None:
+    """External series launching after train split cutoff (e.g. VIX1D) are pruned cleanly."""
+    from mars_titan.data.macro_global_v14 import ExternalSeriesRecord
+
+    syn = _make_synthetic_ohlcv(n_t=360, n_a=20, seed=91)
+    ep = syn["epochs"]
+    train_cut = int(ep[280])
+
+    # Series 1: observed across full history (kept)
+    rec_live = ExternalSeriesRecord(
+        name="fred_live_series",
+        source_path="mem://live",
+        group="macros_fred",
+        kind="rate",
+        freq="daily",
+        region="US",
+        obs_epochs=ep.copy(),
+        values=np.linspace(1.0, 5.0, ep.size, dtype=np.float64)
+        + 0.1 * np.sin(np.arange(ep.size, dtype=np.float64)),
+    )
+    # Series 2: launches strictly AFTER train_cut (like CBOE VIX1D in May 2022 -> pruned!)
+    post_ep = ep[285:]
+    rec_post = ExternalSeriesRecord(
+        name="cboe_vix1d_post_train",
+        source_path="mem://post",
+        group="macros_cboe",
+        kind="vol_index",
+        freq="daily",
+        region="US",
+        obs_epochs=post_ep.copy(),
+        values=15.0 + np.linspace(0.0, 4.0, post_ep.size, dtype=np.float64),
+    )
+
+    res = compute_macro_global_v14(
+        ep,
+        syn["returns"],
+        market="US",
+        external_records=[rec_live, rec_post],
+        min_observed_sessions=20,
+        require_train_before_day=train_cut,
+    )
+    assert any(n.startswith("fred_live_series") for n in res.feature_names)
+    assert not any(n.startswith("cboe_vix1d_post_train") for n in res.feature_names)
+    pruned_reasons = {
+        p["channel"]: p["reason"] for p in res.provenance["pruned_channels"] if "channel" in p
+    }
+    assert any(
+        ch.startswith("cboe_vix1d_post_train") and r == "unobserved_or_constant_in_train"
+        for ch, r in pruned_reasons.items()
+    )
