@@ -32,6 +32,9 @@ for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from mars_titan.data.century_tape_v13 import (  # noqa: E402
+    apply_causal_beta_hedge_to_century_sessions,
+)
 from mars_titan.data.crypto_context_v13 import (  # noqa: E402
     PRE_2024_EPOCH_DAY,
     refuse_sealed_path,
@@ -366,6 +369,16 @@ def build_market_stores_v14(
                 if str(s.get("date", ""))[:10] < first_mod_iso
             ]
             payload["tape_end_exclusive"] = first_mod_iso
+        # P0-1 FIX: ensure century sessions use the exact same causal beta-hedged close-to-close
+        # target `r_cc[t+1] - beta_t * f_cc[t+1]` (`r_cc[t+1] - f_cc[t+1]` during 63d warmup,
+        # zero `-alpha_t`) so `v13_continuo_*` has zero target distribution jump at the splice!
+        if not bool(payload.get("target_beta_hedged", False)) and payload.get("sessions"):
+            payload = dict(payload)
+            payload["sessions"] = apply_causal_beta_hedge_to_century_sessions(
+                payload["sessions"], history=252, minimum=63
+            )
+            payload["target_beta_hedged"] = True
+            payload["target_formula"] = "r_cc_next_minus_causal_beta_f_cc_no_alpha"
         cw = SessionStoreWriter(root / "century", chunk_rows=chunk_rows, dedup_broadcast=True)
         n_c = 0
         for sess in iter_continuous_century_sessions(
@@ -387,6 +400,10 @@ def build_market_stores_v14(
                 "schema": "dataset_v14_complete",
                 "dedup_broadcast": True,
                 "keep_unlabeled_traded": True,
+                "target_beta_hedged": bool(payload.get("target_beta_hedged", False)),
+                "target_formula": str(
+                    payload.get("target_formula", "r_cc_next_minus_causal_beta_f_cc_no_alpha")
+                ),
                 "century_pt": str(century_pt),
                 "century_pt_sha256": _sha256_path(century_pt),
                 "asset_cap": 0,

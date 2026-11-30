@@ -523,32 +523,40 @@ def verify_return_parity_gate(
 
 
 def compute_causal_residual_targets_v14(
-    open_adj: np.ndarray,
+    open_adj: np.ndarray | None,
     close_adj: np.ndarray,
     market_open_close_ret: np.ndarray | None = None,
     *,
     history: int = 252,
     minimum: int = 126,
     quarantine_mask: np.ndarray | None = None,
+    max_raw_abs_ret: float = 2.0,
     device: str = "cpu",
 ) -> dict[str, np.ndarray]:
-    """Vectorized causal OLS residual of next-session open-to-close return (`targets-v3.1` parity).
+    """Vectorized strictly causal beta-hedged close-to-close return target (zero `-alpha_t`).
 
-    Matches `mars_titan.data.residual_arrays.residual_targets_array` exactly:
-      - `r_oc[t, j] = close_adj[t, j] / open_adj[t, j] - 1.0`
-      - At decision day `t`, fits OLS of `r_oc[s, j]` on `f_oc[s]` over `s in [t-history+1 .. t]`
-        where both `r_oc[s, j]` and `f_oc[s]` are finite (requiring `>= minimum` pairs and
-        `var(f_oc) > eps`).
-      - Target is `r_oc[t+1, j] - alpha_t - beta_t * f_oc[t+1]` when `t+1 < T` and finite.
-      - Strictly causal: `alpha_t, beta_t` use ONLY `<= t`; final session `t = T - 1` has `NaN`.
+    V14 unified tradable convention across US/CN/CRYPTO (`close_to_close` incremental turnover):
+      - `r_cc[t, j] = close_adj[t, j] / close_adj[t-1, j] - 1.0` (`r_cc[0, :] = NaN`),
+        quarantining corrupt prints `|r_cc| > max_raw_abs_ret` (`2.0` equities / `3.0` crypto)
+        from both the rolling OLS fit and the emitted target.
+      - At decision day `t`, fits centered rolling OLS of `r_cc[s, j]` on `f_cc[s]` over
+        `s in [t-history+1 .. t]` where both are finite (`>= minimum` pairs, `var(f_cc) > eps`)
+        to obtain unbiased slope `beta_t` (`alpha_t` is returned strictly as a diagnostic and is
+        NEVER subtracted from `target_y` so zero `-alpha_t` phantom-alpha drift is injected!).
+      - Tradable target is `target_y[t, j] = r_cc[t+1, j] - beta_t * f_cc[t+1]` when `t+1 < T`
+        and finite. Strictly causal: `beta_t` uses ONLY `<= t`; final session `t = T - 1` is `NaN`.
     """
-    o = np.asarray(open_adj, dtype=np.float64)
     c = np.asarray(close_adj, dtype=np.float64)
-    if o.ndim != 2 or o.shape != c.shape:
-        raise ValueError(f"Expected 2-D matching shapes; got {o.shape} and {c.shape}")
-    t_len, n_a = o.shape
+    if c.ndim != 2:
+        raise ValueError(f"Expected 2-D close_adj; got {c.shape}")
+    if open_adj is not None:
+        o_shape = np.asarray(open_adj).shape
+        if o_shape != c.shape:
+            raise ValueError(f"Expected 2-D matching shapes; got {o_shape} and {c.shape}")
+    t_len, n_a = c.shape
     if not 2 <= int(minimum) <= int(history):
         raise ValueError("Require 2 <= minimum <= history")
+    max_abs_r = float(max_raw_abs_ret)
     if quarantine_mask is not None:
         q_m = np.asarray(quarantine_mask, dtype=bool)
         if q_m.shape != (t_len, n_a):
@@ -563,28 +571,40 @@ def compute_causal_residual_targets_v14(
         dev = torch.device(device)
         if dev.type == "cuda" and torch.cuda.is_available():
             with torch.no_grad():
-                o_t = torch.from_numpy(np.ascontiguousarray(o)).to(dev)
                 c_t = torch.from_numpy(np.ascontiguousarray(c)).to(dev)
-                ok_oc_t = torch.isfinite(o_t) & torch.isfinite(c_t) & (o_t > 0.0) & (c_t > 0.0)
                 nan_t = torch.tensor(float("nan"), dtype=torch.float64, device=dev)
-                r_oc_t = torch.where(ok_oc_t, (c_t / torch.where(ok_oc_t, o_t, 1.0)) - 1.0, nan_t)
+                c_prev_t = torch.full_like(c_t, float("nan"))
+                if t_len > 1:
+                    c_prev_t[1:] = c_t[:-1]
+                ok_raw_t = (
+                    torch.isfinite(c_prev_t) & torch.isfinite(c_t) & (c_prev_t > 0.0) & (c_t > 0.0)
+                )
+                r_raw_t = torch.where(
+                    ok_raw_t, (c_t / torch.where(ok_raw_t, c_prev_t, 1.0)) - 1.0, nan_t
+                )
+                if max_abs_r > 0.0:
+                    ok_cc_t = ok_raw_t & (torch.abs(r_raw_t) <= max_abs_r)
+                else:
+                    ok_cc_t = ok_raw_t
+                r_cc_t = torch.where(ok_cc_t, r_raw_t, nan_t)
+                del c_t, c_prev_t, ok_raw_t, r_raw_t
 
                 if market_open_close_ret is None:
-                    cnt_m_t = ok_oc_t.sum(dim=1)
-                    sum_m_t = torch.where(ok_oc_t, r_oc_t.clamp(-0.5, 0.5), 0.0).sum(dim=1)
-                    f_oc_t = torch.where(
+                    cnt_m_t = ok_cc_t.sum(dim=1)
+                    sum_m_t = torch.where(ok_cc_t, r_cc_t.clamp(-0.5, 0.5), 0.0).sum(dim=1)
+                    f_cc_t = torch.where(
                         cnt_m_t > 0, sum_m_t / cnt_m_t.clamp(min=1).to(torch.float64), nan_t
                     )
                 else:
-                    f_oc_t = torch.from_numpy(
+                    f_cc_t = torch.from_numpy(
                         np.ascontiguousarray(
                             np.asarray(market_open_close_ret, dtype=np.float64).reshape(t_len)
                         )
                     ).to(dev)
 
-                valid_t = ok_oc_t & torch.isfinite(f_oc_t).unsqueeze(1)
-                y_cl_t = torch.where(valid_t, r_oc_t, 0.0)
-                x_cl_t = torch.where(valid_t, f_oc_t.unsqueeze(1), 0.0)
+                valid_t = ok_cc_t & torch.isfinite(f_cc_t).unsqueeze(1)
+                y_cl_t = torch.where(valid_t, r_cc_t, 0.0)
+                x_cl_t = torch.where(valid_t, f_cc_t.unsqueeze(1), 0.0)
                 v_f_t = valid_t.to(torch.float64)
 
                 def _win_sum_t(arr: torch.Tensor) -> torch.Tensor:
@@ -600,7 +620,7 @@ def compute_causal_residual_targets_v14(
                 sy_t = _win_sum_t(y_cl_t)
                 sxx_t = _win_sum_t(x_cl_t * x_cl_t)
                 sxy_t = _win_sum_t(x_cl_t * y_cl_t)
-                del x_cl_t, y_cl_t, v_f_t, o_t, c_t, ok_oc_t
+                del x_cl_t, y_cl_t, v_f_t, ok_cc_t
 
                 cnt_safe_t = cnt_t.clamp(min=1.0)
                 mx_t = sx_t / cnt_safe_t
@@ -620,38 +640,51 @@ def compute_causal_residual_targets_v14(
                 target_t = torch.full((t_len, n_a), float("nan"), dtype=torch.float32, device=dev)
                 if t_len > 1:
                     next_ok_t = fit_ok_t[:-1] & valid_t[1:]
-                    raw_res_t = r_oc_t[1:] - alpha_t[:-1] - beta_t[:-1] * f_oc_t[1:].unsqueeze(1)
+                    # P0-1 FIX: tradable beta-hedged return ONLY (NO `-alpha_t` subtraction!)
+                    raw_res_t = r_cc_t[1:] - beta_t[:-1] * f_cc_t[1:].unsqueeze(1)
                     if q_m is not None:
                         q_t = torch.from_numpy(np.ascontiguousarray(q_m[:-1])).to(dev)
                         next_ok_t = next_ok_t & (~q_t)
                         del q_t
                     target_t[:-1] = torch.where(next_ok_t, raw_res_t, nan_t).to(torch.float32)
 
+                r_cc_f32 = r_cc_t.to(torch.float32).cpu().numpy()
+                f_cc_f32 = f_cc_t.to(torch.float32).cpu().numpy()
                 res = {
                     "target_y": target_t.cpu().numpy(),
                     "alpha": alpha_t.to(torch.float32).cpu().numpy(),
                     "beta": beta_t.to(torch.float32).cpu().numpy(),
-                    "r_oc": r_oc_t.to(torch.float32).cpu().numpy(),
-                    "market_oc_ret": f_oc_t.to(torch.float32).cpu().numpy(),
+                    "r_cc": r_cc_f32,
+                    "r_oc": r_cc_f32,
+                    "market_cc_ret": f_cc_f32,
+                    "market_oc_ret": f_cc_f32,
                 }
-                del target_t, alpha_t, beta_t, r_oc_t, f_oc_t, valid_t, fit_ok_t
+                del target_t, alpha_t, beta_t, r_cc_t, f_cc_t, valid_t, fit_ok_t
                 return res
 
-    ok_oc = np.isfinite(o) & np.isfinite(c) & (o > 0.0) & (c > 0.0)
-    r_oc = np.where(ok_oc, (c / np.where(ok_oc, o, 1.0)) - 1.0, np.nan)
+    c_prev = np.full_like(c, np.nan)
+    if t_len > 1:
+        c_prev[1:] = c[:-1]
+    ok_raw = np.isfinite(c_prev) & np.isfinite(c) & (c_prev > 0.0) & (c > 0.0)
+    r_raw = np.where(ok_raw, (c / np.where(ok_raw, c_prev, 1.0)) - 1.0, np.nan)
+    if max_abs_r > 0.0:
+        ok_cc = ok_raw & (np.abs(r_raw) <= max_abs_r)
+    else:
+        ok_cc = ok_raw
+    r_cc = np.where(ok_cc, r_raw, np.nan)
 
     if market_open_close_ret is None:
-        # Causal cross-sectional equal-weighted market open-to-close factor at each day t
-        cnt_m = ok_oc.sum(axis=1)
-        sum_m = np.where(ok_oc, np.clip(r_oc, -0.5, 0.5), 0.0).sum(axis=1)
-        f_oc = np.where(cnt_m > 0, sum_m / np.maximum(cnt_m, 1), np.nan)
+        # Causal cross-sectional equal-weighted market close-to-close factor at each day t
+        cnt_m = ok_cc.sum(axis=1)
+        sum_m = np.where(ok_cc, np.clip(r_cc, -0.5, 0.5), 0.0).sum(axis=1)
+        f_cc = np.where(cnt_m > 0, sum_m / np.maximum(cnt_m, 1), np.nan)
     else:
-        f_oc = np.asarray(market_open_close_ret, dtype=np.float64).reshape(t_len)
+        f_cc = np.asarray(market_open_close_ret, dtype=np.float64).reshape(t_len)
 
-    f_fin = np.isfinite(f_oc)
-    valid = ok_oc & f_fin[:, None]
-    y_clean = np.where(valid, r_oc, 0.0)
-    x_clean = np.where(valid, f_oc[:, None], 0.0)
+    f_fin = np.isfinite(f_cc)
+    valid = ok_cc & f_fin[:, None]
+    y_clean = np.where(valid, r_cc, 0.0)
+    x_clean = np.where(valid, f_cc[:, None], 0.0)
     v_f = valid.astype(np.float64)
 
     def _win_sum(arr: np.ndarray) -> np.ndarray:
@@ -682,17 +715,22 @@ def compute_causal_residual_targets_v14(
     target_y = np.full((t_len, n_a), np.nan, dtype=np.float32)
     if t_len > 1:
         next_ok = fit_ok[:-1] & valid[1:]
-        raw_res = r_oc[1:] - alpha[:-1] - beta[:-1] * f_oc[1:, None]
+        # P0-1 FIX: tradable beta-hedged return ONLY (NO `-alpha_t` subtraction!)
+        raw_res = r_cc[1:] - beta[:-1] * f_cc[1:, None]
         if q_m is not None:
             next_ok = next_ok & (~q_m[:-1])
         target_y[:-1] = np.where(next_ok, raw_res, np.nan).astype(np.float32)
 
+    r_cc_f32 = r_cc.astype(np.float32)
+    f_cc_f32 = f_cc.astype(np.float32)
     return {
         "target_y": target_y,
         "alpha": alpha.astype(np.float32),
         "beta": beta.astype(np.float32),
-        "r_oc": r_oc.astype(np.float32),
-        "market_oc_ret": f_oc.astype(np.float32),
+        "r_cc": r_cc_f32,
+        "r_oc": r_cc_f32,
+        "market_cc_ret": f_cc_f32,
+        "market_oc_ret": f_cc_f32,
     }
 
 

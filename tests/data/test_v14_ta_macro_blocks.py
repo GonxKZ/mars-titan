@@ -337,7 +337,9 @@ def test_ta_stat_factor_74_channels_integrity_and_chunk_invariance() -> None:
     assert np.array_equal(f1, f2)
     assert np.array_equal(m1, m2)
 
-    # Fallback mode (no external carry/quality): still 0 dead/constant across all 74 channels!
+    # P0-4: when PIT fundamentals are absent, even allow_causal_proxy_fallback=True MUST emit
+    # exact 0.0 with mask=0 on the 4 GAAP valuation channels (no silent price/volume proxies!),
+    # while all remaining 70 non-GAAP channels remain 0-dead / 0-constant!
     f_fb, m_fb = compute_ta_stat_factor_v14(
         syn["open"],
         syn["high"],
@@ -350,7 +352,19 @@ def test_ta_stat_factor_74_channels_integrity_and_chunk_invariance() -> None:
         asset_chunk_size=16,
         allow_causal_proxy_fallback=True,
     )
-    _assert_no_dead_or_constant(f_fb, m_fb, TA_STAT_FACTOR_NAMES)
+    gaap_missing = {
+        "fac_earnings_yield_ep",
+        "fac_book_to_market_bp",
+        "fac_sales_to_price_sp",
+        "fac_cashflow_yield_cfp",
+    }
+    for cname in gaap_missing:
+        idx_g = TA_STAT_FACTOR_NAMES.index(cname)
+        assert int(m_fb[:, :, idx_g].sum()) == 0
+        assert float(np.abs(f_fb[:, :, idx_g]).max()) == 0.0
+    keep_idx = [j for j, nm in enumerate(TA_STAT_FACTOR_NAMES) if nm not in gaap_missing]
+    keep_names = tuple(TA_STAT_FACTOR_NAMES[j] for j in keep_idx)
+    _assert_no_dead_or_constant(f_fb[:, :, keep_idx], m_fb[:, :, keep_idx], keep_names)
 
 
 # ---------------------------------------------------------------------------
@@ -1148,3 +1162,134 @@ def test_macro_global_v14_require_train_before_day_prunes_post_train_series() ->
         ch.startswith("cboe_vix1d_post_train") and r == "unobserved_or_constant_in_train"
         for ch, r in pruned_reasons.items()
     )
+
+
+def test_edgar_pit_shares_out_and_shares_basic_unlocks_all_gaap_ratios(tmp_path: Path) -> None:
+    """EDGAR `shares_out` (with `shares_basic` fallback) unlocks all 6 PIT carry + 2 quality."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from scripts.materialize_ta_stat_factor_v14 import load_pit_carry_v14
+
+    edgar = tmp_path / "edgar_xbrl_carry"
+    edgar.mkdir(parents=True)
+    # Asset 0 (CIK 1001) has `shares_out`; Asset 1 (CIK 1002) only has `shares_basic`
+    cmap = pd.DataFrame({"cik": [1001, 1002], "tickers": ['["AAA"]', '["BBB"]']})
+    pq.write_table(
+        pa.Table.from_pandas(cmap, preserve_index=False), edgar / "cik_ticker_map.parquet"
+    )
+
+    rows = []
+    for cik, sh_grp in ((1001, "shares_out"), (1002, "shares_basic")):
+        rows.extend(
+            [
+                # Prior-year assets for 252d asset growth
+                dict(
+                    cik=cik,
+                    concept_group="assets",
+                    start="2020-01-01",
+                    end="2020-12-31",
+                    filed="2021-02-15",
+                    fp="FY",
+                    val=5.0e8,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group=sh_grp,
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=1.0e7,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="dividends_per_share",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=1.50,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="net_income",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=4.0e7,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="book_equity",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=2.5e8,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="revenue",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=3.0e8,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="ocf",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=5.0e7,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="dividends_paid",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=1.5e7,
+                ),
+                dict(
+                    cik=cik,
+                    concept_group="assets",
+                    start="2021-01-01",
+                    end="2021-12-31",
+                    filed="2022-02-15",
+                    fp="FY",
+                    val=6.0e8,
+                ),
+            ]
+        )
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False),
+        edgar / "us_pit_carry_facts.parquet",
+    )
+
+    dates = pd.bdate_range("2021-02-01", periods=320)
+    epochs = np.asarray([(d - pd.Timestamp("1970-01-01")).days for d in dates], dtype=np.int64)
+    px = np.full((len(epochs), 2), 50.0, dtype=np.float32)  # mktcap = 50 * 1e7 = 5e8
+    carry, quality, prov = load_pit_carry_v14("US", epochs, ["AAA", "BBB"], px, px, tmp_path, None)
+    for k in (
+        "div_yield_12m",
+        "shareholder_yield_12m",
+        "earnings_yield_ep",
+        "book_to_market_bp",
+        "sales_to_price_sp",
+        "cashflow_yield_cfp",
+    ):
+        assert k in carry, f"missing PIT carry channel {k}"
+        # Observed strictly after 2022-02-15 for both AAA (shares_out) & BBB (shares_basic)
+        assert bool(np.isfinite(carry[k][-1, 0])) and bool(np.isfinite(carry[k][-1, 1]))
+    # Exact PIT ratio spot-checks: EP = 4e7 / 5e8 = 0.08, BP = 2.5e8 / 5e8 = 0.50
+    assert abs(float(carry["earnings_yield_ep"][-1, 0]) - 0.08) < 1e-6
+    assert abs(float(carry["book_to_market_bp"][-1, 1]) - 0.50) < 1e-6
+    assert "roe" in quality and abs(float(quality["roe"][-1, 0]) - (4.0e7 / 2.5e8)) < 1e-6
+    assert "asset_growth" in quality and abs(float(quality["asset_growth"][-1, 0]) - 0.20) < 1e-6
+    assert len(prov["pit_carry_sources"]) == 6

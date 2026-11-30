@@ -186,6 +186,7 @@ class CenturyTapeConfig:
     calendar_min_obs: int = 5
     bridge_max_abs_splice_return: float = 0.35
     bridge_max_raw_anchor_gap_days: int = 10
+    beta_hedge_targets: bool = False
 
     @classmethod
     def reference(cls) -> CenturyTapeConfig:
@@ -196,6 +197,7 @@ class CenturyTapeConfig:
             quality_flags=False,
             max_assets_per_session=0,
             bridge=False,
+            beta_hedge_targets=False,
         )
 
     @property
@@ -950,6 +952,159 @@ def _finalize_tracked_columns(
     return comb.drop(columns=drop)
 
 
+def apply_causal_beta_hedge_to_century_sessions(
+    sessions: Sequence[dict[str, Any]],
+    *,
+    history: int = 252,
+    minimum: int = 63,
+    clip_factor_ret: float = 0.50,
+    max_raw_abs_ret: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Apply strictly causal beta-hedging `r_cc[t+1] - beta_t * f_cc[t+1]` (NO `-alpha_t`).
+
+    Matches V14 modern tradable target semantics (`compute_causal_residual_targets_v14`) so
+    `US/century` (1926-1999) and `CN/century` (1990-2005) have zero target distribution jump
+    at the splice into `modern`:
+      - At session `t`, `s_t["y"]` holds raw next-session close-to-close return `r_cc[t+1]`.
+      - All realized returns strictly `<= t` (`s_0["y"] .. s_{t-1}["y"]`) populate a `history`-
+        session circular buffer (`[t-history+1 .. t]`).
+      - Unbiased centered OLS slope `beta_t = Cov(r, f) / Var(f)` is estimated strictly from `<= t`
+        when `cnt >= minimum` and `var(f) > eps`; during the first `minimum` (63d) warmup sessions
+        (or if `var(f) <= eps`), falls back to `beta_t = 1.0` -> exact `r_cc[t+1] - f_cc[t+1]`.
+      - NEVER subtracts `-alpha_t` (zero phantom-alpha drift!). Quarantines corrupt prints
+        `|r_cc| > max_raw_abs_ret` from both the OLS fit and emitted target.
+    """
+    n_sess = len(sessions)
+    if n_sess == 0:
+        return []
+    hist = int(history)
+    min_obs = int(minimum)
+    if not 2 <= min_obs <= hist:
+        raise ValueError("Require 2 <= minimum <= history")
+    clip_f = float(clip_factor_ret)
+    max_abs_r = float(max_raw_abs_ret)
+    eps_var = float(np.finfo(np.float64).eps)
+
+    # Map all asset identifiers present across sessions to dense integer IDs [0 .. n_u - 1]
+    asset_to_id: dict[str, int] = {}
+    sess_ids: list[np.ndarray] = []
+    for s in sessions:
+        raw_y = s["y"].numpy() if isinstance(s["y"], torch.Tensor) else np.asarray(s["y"])
+        n_a = int(raw_y.shape[0])
+        raw_assets = s.get("assets")
+        if isinstance(raw_assets, list | tuple) and len(raw_assets) == n_a:
+            ids = np.empty(n_a, dtype=np.int64)
+            for idx_a, tk in enumerate(raw_assets):
+                key = str(tk)
+                uid = asset_to_id.get(key)
+                if uid is None:
+                    uid = len(asset_to_id)
+                    asset_to_id[key] = uid
+                ids[idx_a] = uid
+        else:
+            ids = np.empty(n_a, dtype=np.int64)
+            for idx_a in range(n_a):
+                key = f"__idx_{idx_a}"
+                uid = asset_to_id.get(key)
+                if uid is None:
+                    uid = len(asset_to_id)
+                    asset_to_id[key] = uid
+                ids[idx_a] = uid
+        sess_ids.append(ids)
+
+    n_u = len(asset_to_id)
+    v_buf = np.zeros((hist, n_u), dtype=bool)
+    r_buf = np.zeros((hist, n_u), dtype=np.float64)
+    f_buf = np.zeros(hist, dtype=np.float64)
+
+    cnt = np.zeros(n_u, dtype=np.float64)
+    sx = np.zeros(n_u, dtype=np.float64)
+    sy = np.zeros(n_u, dtype=np.float64)
+    sxx = np.zeros(n_u, dtype=np.float64)
+    sxy = np.zeros(n_u, dtype=np.float64)
+
+    def _recompute_sums() -> None:
+        v_f = v_buf.astype(np.float64)
+        f_col = f_buf[:, None]
+        np.sum(v_f, axis=0, out=cnt)
+        np.sum(v_f * f_col, axis=0, out=sx)
+        np.sum(r_buf, axis=0, out=sy)
+        np.sum(v_f * (f_col * f_col), axis=0, out=sxx)
+        np.sum(r_buf * f_col, axis=0, out=sxy)
+
+    out_sessions: list[dict[str, Any]] = []
+    for t, (s, ids) in enumerate(zip(sessions, sess_ids, strict=True)):
+        raw_y_np = (
+            s["y"].detach().cpu().numpy().astype(np.float64, copy=False)
+            if isinstance(s["y"], torch.Tensor)
+            else np.asarray(s["y"], dtype=np.float64)
+        )
+        ok_y = np.isfinite(raw_y_np)
+        if max_abs_r > 0.0:
+            ok_y &= np.abs(raw_y_np) <= max_abs_r
+
+        # Causal equal-weighted next-session market return f_cc[t+1]
+        if bool(ok_y.any()):
+            f_nxt = float(np.mean(np.clip(raw_y_np[ok_y], -clip_f, clip_f)))
+        else:
+            f_nxt = float("nan")
+
+        # Causal OLS beta_t estimated strictly from realized returns <= t (warmup -> beta = 1.0)
+        c_i = cnt[ids]
+        c_safe = np.maximum(c_i, 1.0)
+        mx = sx[ids] / c_safe
+        my = sy[ids] / c_safe
+        var_x_sum = np.maximum(sxx[ids] - c_i * mx * mx, 0.0)
+        var_x = var_x_sum / c_safe
+        cov_xy_sum = sxy[ids] - c_i * mx * my
+        fit_ok = (c_i >= float(min_obs)) & (var_x > eps_var)
+        beta_eff = np.where(fit_ok, cov_xy_sum / np.where(fit_ok, var_x_sum, 1.0), 1.0)
+
+        if np.isfinite(f_nxt):
+            y_hedged = np.where(ok_y, raw_y_np - beta_eff * f_nxt, np.nan).astype(np.float32)
+        else:
+            y_hedged = np.full(raw_y_np.shape, np.nan, dtype=np.float32)
+
+        y_valid_new = np.isfinite(y_hedged)
+        s_out = dict(s)
+        s_out["y"] = torch.from_numpy(y_hedged)
+        s_out["y_valid"] = torch.from_numpy(y_valid_new)
+        out_sessions.append(s_out)
+
+        # Advance strictly causal window to t+1 AFTER emitting session t's target
+        slot = t % hist
+        ev = np.nonzero(v_buf[slot])[0]
+        if ev.size > 0:
+            f_old = f_buf[slot]
+            r_old = r_buf[slot, ev]
+            cnt[ev] -= 1.0
+            sx[ev] -= f_old
+            sy[ev] -= r_old
+            sxx[ev] -= f_old * f_old
+            sxy[ev] -= f_old * r_old
+            v_buf[slot, ev] = False
+            r_buf[slot, ev] = 0.0
+        if np.isfinite(f_nxt) and bool(ok_y.any()):
+            ins = ids[ok_y]
+            r_ins = raw_y_np[ok_y]
+            f_buf[slot] = f_nxt
+            v_buf[slot, ins] = True
+            r_buf[slot, ins] = r_ins
+            cnt[ins] += 1.0
+            sx[ins] += f_nxt
+            sy[ins] += r_ins
+            sxx[ins] += f_nxt * f_nxt
+            sxy[ins] += f_nxt * r_ins
+        else:
+            f_buf[slot] = 0.0
+
+        # Periodic exact recompute eliminates cumulative float64 cancellation drift over 19k+ days
+        if (t + 1) % 2048 == 0:
+            _recompute_sums()
+
+    return out_sessions
+
+
 def build_century_tape_v13(
     lake_v10_dir: Path,
     out_dir: Path,
@@ -1159,6 +1314,10 @@ def build_century_tape_v13(
                 "y_valid": torch.from_numpy(y_valid),
             }
         )
+    if cfg.beta_hedge_targets and sessions_pt:
+        sessions_pt = apply_causal_beta_hedge_to_century_sessions(
+            sessions_pt, history=252, minimum=63
+        )
     pt_dst = out_dir / f"century_pre2000_sessions_{mkt}.pt"
     payload: dict[str, Any] = {
         "market": mkt,
@@ -1168,6 +1327,9 @@ def build_century_tape_v13(
         "n_sessions": len(sessions_pt),
         "sessions": sessions_pt,
     }
+    if cfg.beta_hedge_targets:
+        payload["target_beta_hedged"] = True
+        payload["target_formula"] = "r_cc_next_minus_causal_beta_f_cc_no_alpha"
     bridge_pt: Path | None = None
     if cfg.bridge and bridge_inputs is not None:
         bridge_sessions = [s for s in sessions_pt if s["date"] >= cut_date]

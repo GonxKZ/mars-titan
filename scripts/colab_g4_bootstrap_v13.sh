@@ -621,10 +621,50 @@ def parse_sha_manifest(path):
 def dataset_expectations(data_root, known, max_epoch_day):
     """Digests and seals declared by the dataset's own manifest.json files.
 
-    Understands the v13 session store (schema session_store_v13: chunks[].sha256) and the v13
-    feature blocks (schema_version v13_feature_block_*: files{}.sha256/bytes).
+    Understands the v13/v14 session store (schema session_store_v13: chunks[].sha256), the v13
+    feature blocks (schema_version v13_feature_block_*: files{}.sha256/bytes), and the v14 CSR
+    feature blocks (schema_version v14_csr_block_*: files{}.sha256/bytes plus optional
+    overlay_dir/manifest.json -> overlay_manifest_sha256).
     """
     expected, problems = {}, []
+    visited_manifests = set()
+
+    def _check_feature_block_manifest(data, base, rel):
+        if rel in visited_manifests:
+            return
+        visited_manifests.add(rel)
+        top = data.get("max_session_epoch_day")
+        if not isinstance(top, int) or top >= max_epoch_day:
+            problems.append(
+                "%s: max_session_epoch_day=%r is not before day %d" % (rel, top, max_epoch_day))
+        if data.get("dtype_features") != "float32":
+            problems.append("%s: dtype_features=%r is not float32" % (rel, data.get("dtype_features")))
+        for name, info in (data.get("files") or {}).items():
+            info = info if isinstance(info, dict) else {}
+            expected[os.path.join(base, name)] = (info.get("sha256"), info.get("bytes"))
+        overlay_dir = data.get("overlay_dir")
+        if overlay_dir:
+            ov_str = str(overlay_dir).strip()
+            ov_parts = [p for p in ov_str.replace("\\", "/").split("/") if p]
+            if not ov_str or ov_str.startswith("/") or ".." in ov_parts or HOLDOUT_TOKEN in ov_str:
+                problems.append("%s: unsafe overlay_dir=%r" % (rel, overlay_dir))
+                return
+            ov_rel = os.path.join(base, ov_str, "manifest.json")
+            ov_sha = data.get("overlay_manifest_sha256")
+            if not isinstance(ov_sha, str) or len(ov_sha) != 64:
+                problems.append("%s: missing or invalid overlay_manifest_sha256=%r" % (rel, ov_sha))
+            else:
+                expected[ov_rel] = (ov_sha, None)
+            ov_data = read_json(os.path.join(data_root, ov_rel))
+            if not isinstance(ov_data, dict):
+                problems.append("unreadable overlay manifest: %s" % ov_rel)
+                return
+            ov_schema = str(ov_data.get("schema_version", ""))
+            if not ov_schema.startswith(("v13_feature_block", "v14_csr_block")):
+                problems.append("%s: unexpected overlay schema_version=%r" % (ov_rel, ov_schema))
+                return
+            _check_feature_block_manifest(ov_data, os.path.dirname(ov_rel), ov_rel)
+
     for rel in sorted(known):
         if os.path.basename(rel) != "manifest.json":
             continue
@@ -640,16 +680,8 @@ def dataset_expectations(data_root, known, max_epoch_day):
             for chunk in data.get("chunks") or []:
                 for name, digest in (chunk.get("sha256") or {}).items():
                     expected[os.path.join(base, str(chunk.get("dir", "")), name)] = (digest, None)
-        elif str(data.get("schema_version", "")).startswith("v13_feature_block"):
-            top = data.get("max_session_epoch_day")
-            if not isinstance(top, int) or top >= max_epoch_day:
-                problems.append(
-                    "%s: max_session_epoch_day=%r is not before day %d" % (rel, top, max_epoch_day))
-            if data.get("dtype_features") != "float32":
-                problems.append("%s: dtype_features=%r is not float32" % (rel, data.get("dtype_features")))
-            for name, info in (data.get("files") or {}).items():
-                info = info if isinstance(info, dict) else {}
-                expected[os.path.join(base, name)] = (info.get("sha256"), info.get("bytes"))
+        elif str(data.get("schema_version", "")).startswith(("v13_feature_block", "v14_csr_block")):
+            _check_feature_block_manifest(data, base, rel)
     return expected, problems
 
 

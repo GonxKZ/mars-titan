@@ -122,7 +122,28 @@ _FRED_PRICE_PREFIXES: tuple[str, ...] = (
 )
 
 _FRED_CN_TOKENS: tuple[str, ...] = ("CNM",)
+# P0-5: Non-vintage final-revised FRED monthly/weekly series dropped in favor of true PIT
+# PhilFed RTDSM + ALFRED vintages (prevents lookahead revisions & premature +15d release lag!).
+_NON_VINTAGE_REVISED_FRED_IDS: frozenset[str] = frozenset(
+    {
+        "M2SL",
+        "INDPRO",
+        "UNRATE",
+        "CPILFESL",
+        "UMCSENT",
+        "GEPUCURRENT",
+        "ICSA",
+    }
+)
+# P0-5: Exact 1.0 FRED alias of INTDSRCNM193N (same OECD/FRED China rate series)
+_EXACT_DUPLICATE_FRED_IDS: frozenset[str] = frozenset({"IRSTCI01CNM156N"})
 _DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
+
+
+def _is_non_vintage_revised_fred(sid: str) -> bool:
+    """Return True iff `sid` is one of the 8 dropped final-revised FRED monthly/weekly series."""
+    up = sid.strip().upper().removeprefix("FRED_")
+    return up in _NON_VINTAGE_REVISED_FRED_IDS or up.startswith("CHNCPI")
 
 
 @dataclass(frozen=True)
@@ -684,7 +705,8 @@ def _transform_aligned_series(
             cnt = win_ok.sum(axis=1)
             s = np.where(win_ok, win, 0.0).sum(axis=1)
             ready = ok & (cnt >= min(10, w_c))
-            cum21[ready] = np.clip(s[ready], -2.0, 2.0)
+            # P1-4: strictly causal smooth asinh compression eliminates ±8 tail saturation
+            cum21[ready] = np.arcsinh(np.clip(s[ready], -2.0, 2.0) / 0.05)
         return [(f"{name}__ret1", ret1), (f"{name}__cum21", cum21)]
 
     if kind == "price":
@@ -704,7 +726,12 @@ def _transform_aligned_series(
     chg21 = np.full(t_len, np.nan, dtype=np.float64)
     if t_len > chg_lag:
         both = ok[chg_lag:] & ok[:-chg_lag]
-        chg21[chg_lag:] = np.where(both, np.clip(v[chg_lag:] - v[:-chg_lag], -50.0, 50.0), np.nan)
+        # P1-4: strictly causal monotone asinh compression prevents ZIRP/step-series ±8 clipping
+        chg21[chg_lag:] = np.where(
+            both,
+            np.arcsinh(np.clip(v[chg_lag:] - v[:-chg_lag], -50.0, 50.0) / 0.02),
+            np.nan,
+        )
     return [(f"{name}__z252", z252), (f"{name}__chg21", chg21)]
 
 
@@ -973,10 +1000,23 @@ def _discover_wide_factor_dir(
         if p.name.startswith(".") or SEALED_NAME_TOKEN in p.name or "SignalDoc" in p.name:
             continue
         stem_low = p.stem.lower()
-        # Skip monthly duplicates of AQR daily workbooks & redundant 10-decile KF portfolio files
-        if group == "factors_aqr" and any(
-            stem_low.startswith(pref)
-            for pref in ("aqr_bab_monthly__", "aqr_qmj_monthly__", "aqr_hml_devil_monthly__")
+        # Skip monthly duplicates of AQR daily workbooks, auxiliary HML/MKT/RF/SMB/UMD tabs bundled
+        # inside `aqr_bab_daily__*` (exact 1.0 duplicates of standalone `aqr_hml_devil_daily`/KF),
+        # and redundant 10-decile KF portfolio files.
+        if group == "factors_aqr" and (
+            any(
+                stem_low.startswith(pref)
+                for pref in (
+                    "aqr_bab_monthly__",
+                    "aqr_qmj_monthly__",
+                    "aqr_hml_devil_monthly__",
+                    "aqr_bab_daily__hml_devil",
+                    "aqr_bab_daily__mkt",
+                    "aqr_bab_daily__rf",
+                    "aqr_bab_daily__smb",
+                    "aqr_bab_daily__umd",
+                )
+            )
         ):
             continue
         if group == "factors_kf" and stem_low.startswith("portfolios_formed_on_"):
@@ -1023,7 +1063,8 @@ def _discover_wide_factor_dir(
             ranked = num_cols[:max_cols_per_file]
 
         stem = _slug(p.stem)
-        is_pct = group == "factors_kf"
+        # Both Ken French (`factors_kf`) and Open Asset Pricing (`factors_oap`) store % returns
+        is_pct = group in ("factors_kf", "factors_oap")
         for col in ranked:
             vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=np.float64)
             if is_pct:
@@ -1070,7 +1111,31 @@ def discover_external_macro_series(
     if external_v14_dir is not None:
         root = refuse_sealed_path(external_v14_dir)
         if root.is_dir():
-            # 1. macros_cboe
+            # 1 & 2. macros_alfred_pit & macros_philfed_rtdsm FIRST (highest priority: true PIT!)
+            for sub_name, prefix in (
+                ("macros_alfred_pit", "alfred"),
+                ("macros_philfed_rtdsm", "philfed"),
+            ):
+                pdir = root / sub_name
+                if not pdir.is_dir():
+                    continue
+                for p in sorted(list(pdir.glob("*.parquet")) + list(pdir.glob("*.csv"))):
+                    if p.name.startswith("."):
+                        continue
+                    df = _read_table_df(p)
+                    _add(
+                        _extract_single_series_from_df(
+                            df,
+                            name=f"{prefix}_{_slug(p.stem)}",
+                            source_path=str(p),
+                            group=sub_name,
+                            kind="level",
+                            region="US",
+                            preferred_val_cols=("value", "gscpi", "close"),
+                        )
+                    )
+
+            # 3. macros_cboe
             cboe_dir = root / "macros_cboe"
             if cboe_dir.is_dir():
                 for p in sorted(list(cboe_dir.glob("*.parquet")) + list(cboe_dir.glob("*.csv"))):
@@ -1090,14 +1155,16 @@ def discover_external_macro_series(
                         )
                     )
 
-            # 2. macros_fred
+            # 4. macros_fred (skip exact 1.0 FRED alias & non-vintage revised monthly/weekly series)
             fred_dir = root / "macros_fred"
             if fred_dir.is_dir():
                 for p in sorted(list(fred_dir.glob("*.parquet")) + list(fred_dir.glob("*.csv"))):
                     if p.name.startswith("."):
                         continue
-                    df = _read_table_df(p)
                     sid = p.stem.upper()
+                    if sid in _EXACT_DUPLICATE_FRED_IDS or _is_non_vintage_revised_fred(sid):
+                        continue
+                    df = _read_table_df(p)
                     kind: SeriesKind = (
                         "price"
                         if any(sid.startswith(px) for px in _FRED_PRICE_PREFIXES)
@@ -1118,7 +1185,7 @@ def discover_external_macro_series(
                         )
                     )
 
-            # 3. macros_eastmoney
+            # 5. macros_eastmoney
             em_dir = root / "macros_eastmoney"
             if em_dir.is_dir():
                 for p in sorted(list(em_dir.glob("*.parquet")) + list(em_dir.glob("*.csv"))):
@@ -1146,35 +1213,17 @@ def discover_external_macro_series(
                         )
                     )
 
-            # 4 & 5. macros_alfred_pit & macros_philfed_rtdsm (exact PIT vintages!)
-            for sub_name, prefix in (
-                ("macros_alfred_pit", "alfred"),
-                ("macros_philfed_rtdsm", "philfed"),
-            ):
-                pdir = root / sub_name
-                if not pdir.is_dir():
-                    continue
-                for p in sorted(list(pdir.glob("*.parquet")) + list(pdir.glob("*.csv"))):
-                    if p.name.startswith("."):
-                        continue
-                    df = _read_table_df(p)
-                    _add(
-                        _extract_single_series_from_df(
-                            df,
-                            name=f"{prefix}_{_slug(p.stem)}",
-                            source_path=str(p),
-                            group=sub_name,
-                            kind="level",
-                            region="US",
-                            preferred_val_cols=("value", "gscpi", "close"),
-                        )
-                    )
-
-            # 6. macros_cn (ChinaBond CGB curve, SHIBOR, LPR, TSF, 13 NBS tables)
+            # 6. macros_cn (ChinaBond CGB curve, SHIBOR, LPR, TSF, 13 NBS tables — deduplicated!)
             cn_dir = root / "macros_cn"
             if cn_dir.is_dir():
+                has_chinabond = any(
+                    (cn_dir / f"chinabond_cgb_curve{ext}").is_file() for ext in (".parquet", ".csv")
+                )
                 for p in sorted(list(cn_dir.glob("*.parquet")) + list(cn_dir.glob("*.csv"))):
                     if p.name.startswith("."):
+                        continue
+                    # Exact 1.0 alias of ChinaBond CGB curve (`y_5y` / `y_10y`)
+                    if p.stem == "em_treasury_yield" and has_chinabond:
                         continue
                     df = _read_table_df(p)
                     if p.stem == "chinabond_cgb_curve" and "curve_name" in df.columns:
@@ -1184,6 +1233,22 @@ def discover_external_macro_series(
                             c for c in ("date", "y_1y", "y_5y", "y_10y", "y_30y") if c in df.columns
                         ]
                         df = df[keep_c]
+                    elif p.stem == "em_nbs_cpi":
+                        drop_c = [c for c in df.columns if c.upper() == "NATIONAL_BASE"]
+                        if drop_c:
+                            df = df.drop(columns=drop_c)
+                    elif p.stem == "em_nbs_ppi":
+                        drop_c = [c for c in df.columns if c.upper() == "BASE_SAME"]
+                        if drop_c:
+                            df = df.drop(columns=drop_c)
+                    elif p.stem == "em_nbs_gdp":
+                        drop_c = [
+                            c
+                            for c in df.columns
+                            if c.upper() in ("FIRST_PRODUCT_BASE", "SECOND_PRODUCT_BASE")
+                        ]
+                        if drop_c:
+                            df = df.drop(columns=drop_c)
                     elif (
                         p.stem == "em_nbs_house_price"
                         and "CITY" in df.columns
@@ -1243,8 +1308,10 @@ def discover_external_macro_series(
         for p in sorted(list(edir.glob("*.parquet")) + list(edir.glob("*.csv"))):
             if p.name.startswith(".") or SEALED_NAME_TOKEN in p.name:
                 continue
-            df = _read_table_df(p)
             sid = p.stem.upper()
+            if sid in _EXACT_DUPLICATE_FRED_IDS or _is_non_vintage_revised_fred(sid):
+                continue
+            df = _read_table_df(p)
             kind_e: SeriesKind = (
                 "price" if any(sid.startswith(px) for px in _FRED_PRICE_PREFIXES) else "level"
             )
@@ -1262,7 +1329,8 @@ def discover_external_macro_series(
                     preferred_val_cols=("value", "close"),
                 )
             )
-        # Support v13 _raw_cache FRED CSVs (*.meta.json + *.raw), sealed strictly < 2024-01-01
+        # Support v13 _raw_cache daily FRED CSVs (*.meta.json + *.raw), sealed strictly < 2024-01-01
+        # P0-5: drop the 8 non-vintage final-revised monthly/weekly FRED series in favor of PIT!
         for meta_p in sorted(edir.glob("*.meta.json")):
             if SEALED_NAME_TOKEN in meta_p.name:
                 continue
@@ -1272,6 +1340,9 @@ def discover_external_macro_series(
                 continue
             source_id = str(meta.get("source_id", "")).strip()
             if not source_id.startswith("fred_"):
+                continue
+            sid_up = source_id.removeprefix("fred_").upper()
+            if sid_up in _EXACT_DUPLICATE_FRED_IDS or _is_non_vintage_revised_fred(sid_up):
                 continue
             slug_sid = _slug(source_id)
             if slug_sid in seen_names:
@@ -1307,7 +1378,6 @@ def discover_external_macro_series(
             if int(use.sum()) < 2:
                 continue
             assert_pre2024_days(ep[use], f"v13_raw_cache:{source_id}")
-            sid_up = source_id.removeprefix("fred_").upper()
             kind_r: SeriesKind = (
                 "price" if any(sid_up.startswith(px) for px in _FRED_PRICE_PREFIXES) else "level"
             )
@@ -1337,6 +1407,70 @@ def discover_external_macro_series(
 # ---------------------------------------------------------------------------
 
 
+def _dedup_correlated_external_channels(
+    feat_cols: list[np.ndarray],
+    mask_cols: list[np.ndarray],
+    names: list[str],
+    *,
+    n_systemic: int,
+    train_mask: np.ndarray,
+    corr_threshold: float,
+    min_shared: int,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[str], list[dict[str, Any]]]:
+    """Prune redundant external channels with train-window ``|corr| >= corr_threshold``."""
+    n_tot = len(names)
+    if n_tot <= n_systemic + 1:
+        return feat_cols, mask_cols, names, []
+
+    kept_idx: list[int] = list(range(n_systemic))
+    kept_vals: list[np.ndarray] = []
+    kept_obs: list[np.ndarray] = []
+    pruned_dups: list[dict[str, Any]] = []
+
+    for j in range(n_systemic, n_tot):
+        v_j = feat_cols[j][train_mask].astype(np.float64, copy=False)
+        m_j = (mask_cols[j][train_mask] > 0) & np.isfinite(v_j)
+        dup_of: str | None = None
+        dup_corr = 0.0
+        for pos_k, idx_i in enumerate(kept_idx[n_systemic:]):
+            both = m_j & kept_obs[pos_k]
+            n_sh = int(both.sum())
+            if n_sh < min_shared:
+                continue
+            xi = kept_vals[pos_k][both]
+            xj = v_j[both]
+            di = xi - xi.mean()
+            dj = xj - xj.mean()
+            denom = float(np.sqrt((di @ di) * (dj @ dj)))
+            if denom <= 1e-12:
+                continue
+            abs_c = abs(float((di @ dj) / denom))
+            if abs_c >= corr_threshold:
+                dup_of = names[idx_i]
+                dup_corr = abs_c
+                break
+        if dup_of is not None:
+            pruned_dups.append(
+                {
+                    "channel": names[j],
+                    "reason": "duplicate_channel",
+                    "duplicate_of": dup_of,
+                    "train_abs_corr": round(dup_corr, 6),
+                }
+            )
+            continue
+        kept_idx.append(j)
+        kept_vals.append(v_j)
+        kept_obs.append(m_j)
+
+    return (
+        [feat_cols[i] for i in kept_idx],
+        [mask_cols[i] for i in kept_idx],
+        [names[i] for i in kept_idx],
+        pruned_dups,
+    )
+
+
 def compute_macro_global_v14(
     session_epochs: np.ndarray | Sequence[int],
     panel_returns: np.ndarray,
@@ -1348,6 +1482,7 @@ def compute_macro_global_v14(
     external_records: Sequence[ExternalSeriesRecord] | None = None,
     min_observed_sessions: int = 20,
     require_train_before_day: int | None = None,
+    dedup_corr_threshold: float | None = 0.995,
     z_window: int = 252,
     chg_lag: int = 21,
 ) -> MacroBuildResult:
@@ -1479,6 +1614,27 @@ def compute_macro_global_v14(
                 }
             )
 
+    if (
+        dedup_corr_threshold is not None
+        and float(dedup_corr_threshold) > 0.0
+        and require_train_before_day is not None
+    ):
+        tr_m = se < int(require_train_before_day)
+        feat_cols, mask_cols, names, dup_pruned = _dedup_correlated_external_channels(
+            feat_cols,
+            mask_cols,
+            names,
+            n_systemic=len(SYSTEMIC_RISK_FEATURE_NAMES),
+            train_mask=tr_m,
+            corr_threshold=float(dedup_corr_threshold),
+            min_shared=max(20, int(min_observed_sessions)),
+        )
+        if dup_pruned:
+            pruned.extend(dup_pruned)
+            kept_set = set(names)
+            for item in ingested_meta:
+                item["channels"] = [c for c in item["channels"] if c in kept_set]
+
     features = np.stack(feat_cols, axis=1).astype(np.float32, copy=False)
     mask = np.stack(mask_cols, axis=1).astype(np.uint8, copy=False)
     features = np.where(mask > 0, features, np.float32(0.0)).astype(np.float32, copy=False)
@@ -1490,6 +1646,9 @@ def compute_macro_global_v14(
         "n_total_channels": len(names),
         "n_ingested_series": len(ingested_meta),
         "n_pruned": len(pruned),
+        "dedup_corr_threshold": (
+            float(dedup_corr_threshold) if dedup_corr_threshold is not None else None
+        ),
         "ingested_series": ingested_meta,
         "pruned_channels": pruned,
         "min_session_date": epoch_day_to_iso(int(se[0])) if se.size else None,
@@ -1515,6 +1674,7 @@ def materialize_macro_global_v14(
     external_records: Sequence[ExternalSeriesRecord] | None = None,
     min_observed_sessions: int = 20,
     require_train_before_day: int | None = None,
+    dedup_corr_threshold: float | None = 0.995,
     allow_dead_systemic: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1533,6 +1693,7 @@ def materialize_macro_global_v14(
         external_records=external_records,
         min_observed_sessions=min_observed_sessions,
         require_train_before_day=require_train_before_day,
+        dedup_corr_threshold=dedup_corr_threshold,
     )
 
     # Zero-dead / zero-constant gate across ALL output channels

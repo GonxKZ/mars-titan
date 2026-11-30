@@ -462,57 +462,73 @@ def test_us_delisted_parity_all_three_trap3_guards_and_causality() -> None:
 
 
 def test_causal_residual_targets_matches_reference_and_microcap_flags() -> None:
-    """Vectorized OLS targets match reference; microcap flags are unfloored & strictly causal."""
-    import pandas as pd
-
-    from mars_titan.data.residual_arrays import residual_targets_array
-    from mars_titan.data.temporal import MarketClock
+    """Vectorized close-to-close beta-hedged targets (NO -alpha_t) & causal microcap flags."""
     from mars_titan.data.us_delisted_parity_v14 import (
         compute_causal_microcap_flags,
         compute_causal_residual_targets_v14,
     )
 
     rng = np.random.default_rng(17)
-    clock = MarketClock("US", "2022-01-03", "2022-09-01")
-    date_strs = [d.isoformat() for d in clock.days]
-    t_len = len(date_strs)
-    mkt_o = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.008, size=t_len)))
-    mkt_c = mkt_o * (1.0 + rng.normal(0.0002, 0.01, size=t_len))
-    stk_o = 50.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, size=t_len)))
-    stk_c = stk_o * (1.0 + 1.2 * (mkt_c / mkt_o - 1.0) + rng.normal(0.0, 0.012, size=t_len))
+    t_len = 170
+    mkt_c = 100.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.01, size=t_len)))
+    f_cc = np.full(t_len, np.nan, dtype=np.float64)
+    f_cc[1:] = mkt_c[1:] / mkt_c[:-1] - 1.0
+    # Stock with persistent positive daily drift (+35 bps/day) + beta=1.25 vs market
+    r_stk = np.zeros(t_len, dtype=np.float64)
+    r_stk[1:] = 0.0035 + 1.25 * f_cc[1:] + rng.normal(0.0, 0.012, size=t_len - 1)
+    stk_c = 50.0 * np.cumprod(1.0 + r_stk)
+    stk_o = stk_c * (1.0 + rng.normal(0.0, 0.004, size=t_len))
 
-    def _df(o: np.ndarray, c: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "session": date_strs,
-                "open": o,
-                "close": c,
-                "available_at": [pd.Timestamp(f"{d} 20:00:00+00:00") for d in date_strs],
-            }
-        )
-
-    ref_df = residual_targets_array(
-        _df(stk_o, stk_c),
-        _df(mkt_o, mkt_c),
-        clock,
-        cutoff=date_strs[-1],
-        history=120,
-        minimum=60,
-    )
     vec = compute_causal_residual_targets_v14(
         stk_o[:, None],
         stk_c[:, None],
-        market_open_close_ret=(mkt_c / mkt_o - 1.0),
+        market_open_close_ret=f_cc,
         history=120,
         minimum=60,
+        device="cpu",
     )
-    ref_t = ref_df["target"].to_numpy(dtype=np.float64)
     got_t = vec["target_y"][:, 0].astype(np.float64)
+    got_beta = vec["beta"][:, 0].astype(np.float64)
+    got_alpha = vec["alpha"][:, 0].astype(np.float64)
+
+    # Exact naive rolling OLS check: target_y[t] == r_cc[t+1] - beta_t * f_cc[t+1] (NO -alpha_t!)
+    ref_t = np.full(t_len, np.nan, dtype=np.float64)
+    for t in range(t_len - 1):
+        lo = max(1, t - 120 + 1)
+        xs = f_cc[lo : t + 1]
+        ys = r_stk[lo : t + 1]
+        ok = np.isfinite(xs) & np.isfinite(ys)
+        if int(ok.sum()) >= 60:
+            x_v, y_v = xs[ok], ys[ok]
+            vx = np.sum((x_v - x_v.mean()) ** 2)
+            if vx > 1e-15:
+                b = float(np.sum((x_v - x_v.mean()) * (y_v - y_v.mean())) / vx)
+                ref_t[t] = r_stk[t + 1] - b * f_cc[t + 1]
     fin = np.isfinite(ref_t)
     assert np.array_equal(fin, np.isfinite(got_t))
     assert int(fin.sum()) > 80
     assert float(np.max(np.abs(ref_t[fin] - got_t[fin]))) < 1e-5
+    # Verify alpha_t is diagnostic ONLY and was NOT subtracted from target_y
+    assert float(np.nanmedian(got_alpha[fin])) > 0.0005
+    assert float(np.mean(got_t[fin])) > 0.0005
+    # Subtracting alpha_t would have destroyed the positive drift
+    assert float(np.mean(got_t[fin] - got_alpha[fin])) < float(np.mean(got_t[fin])) - 0.0005
     assert not np.isfinite(got_t[-1])  # final session has no next-day target
+
+    # Corrupt print (> max_raw_abs_ret = 2.0) is quarantined from both beta_t and target_y
+    stk_bad = stk_c.copy()
+    stk_bad[100] = stk_bad[99] * 5.0  # +400% corrupt print
+    vec_bad = compute_causal_residual_targets_v14(
+        None,
+        stk_bad[:, None],
+        market_open_close_ret=f_cc,
+        history=120,
+        minimum=60,
+        max_raw_abs_ret=2.0,
+        device="cpu",
+    )
+    assert not np.isfinite(vec_bad["target_y"][99, 0])
+    assert abs(float(vec_bad["beta"][100, 0]) - float(got_beta[99])) < 0.05
 
     # Microcap quality flags: $0.001 x vol=9 must NOT be floored to $50k and is strictly causal
     p_raw = np.full((40, 3), 25.0, dtype=np.float32)
@@ -1286,3 +1302,385 @@ def test_compute_causal_residual_targets_v14_device_and_panel_gpu_parity(tmp_pat
     assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "d2_asset_31.npy")).all())
     assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "v2_full_33.npy")).all())
     assert bool(np.isfinite(np.load(tmp_path / "panel_dev" / "noise_purity_16.npy")).all())
+
+
+def test_p01_no_phantom_alpha_drift_on_modern_and_century_targets() -> None:
+    """P0-1 regression: -trailing_252d_mean gets NO phantom-alpha drift on modern or century."""
+    from mars_titan.data.century_tape_v13 import apply_causal_beta_hedge_to_century_sessions
+    from mars_titan.data.us_delisted_parity_v14 import compute_causal_residual_targets_v14
+
+    rng = np.random.default_rng(2026)
+    t_len, n_a = 420, 40
+    # True cross-sectional persistent drift [-40 bps .. +40 bps/d], zero mean reversion!
+    true_drift = np.linspace(-0.0040, 0.0040, n_a, dtype=np.float64)
+    true_beta = np.linspace(0.6, 1.4, n_a, dtype=np.float64)
+    mkt_ret = rng.normal(0.0004, 0.011, size=t_len)
+    r_cc = (
+        true_drift[None, :]
+        + mkt_ret[:, None] * true_beta[None, :]
+        + rng.normal(0.0, 0.006, size=(t_len, n_a))
+    )
+    r_cc[0, :] = 0.0
+    close_adj = 50.0 * np.cumprod(1.0 + r_cc, axis=0)
+
+    res = compute_causal_residual_targets_v14(
+        None, close_adj, history=252, minimum=126, device="cpu"
+    )
+    tgt = res["target_y"].astype(np.float64)
+    r_obs = res["r_cc"].astype(np.float64)
+
+    # Mechanical contrarian signal: -trailing_252d_mean (was SR +20.3 phantom alpha under -alpha_t!)
+    pnl_tgt: list[float] = []
+    pnl_real: list[float] = []
+    for t in range(260, t_len - 1):
+        trail_mean = np.nanmean(r_obs[t - 251 : t + 1], axis=0)
+        sig = -trail_mean
+        sig = sig - np.mean(sig)
+        w = sig / np.sum(np.abs(sig))
+        pnl_tgt.append(float(np.dot(w, tgt[t])))
+        pnl_real.append(float(np.dot(w, r_obs[t + 1])))
+    # True drift persists -> betting -trailing_mean MUST lose money on target_y just like real r_cc!
+    assert float(np.mean(pnl_tgt)) < -0.0015
+    assert float(np.mean(pnl_real)) < -0.0015
+
+    # Century beta-hedging: exact r_cc[t+1] - f_cc[t+1] during 63d warmup, causal beta after,
+    # zero future leakage, and zero phantom-alpha drift!
+    assets = [f"A{j:02d}" for j in range(n_a)]
+    raw_sessions = [
+        {
+            "date": f"1990-01-{t + 1:03d}",
+            "day_int": 7305 + t,
+            "assets": assets,
+            "x": torch.zeros((n_a, 19), dtype=torch.float32),
+            "y": torch.from_numpy(r_cc[t + 1].astype(np.float32)),
+            "y_valid": torch.ones((n_a,), dtype=torch.bool),
+        }
+        for t in range(t_len - 1)
+    ]
+    hedged = apply_causal_beta_hedge_to_century_sessions(raw_sessions, history=252, minimum=63)
+    assert len(hedged) == len(raw_sessions)
+
+    # Warmup sessions 0..62 MUST equal exact r_cc[t+1] - f_cc[t+1]
+    for t in (0, 10, 62):
+        r_nxt = r_cc[t + 1]
+        f_nxt = float(np.mean(np.clip(r_nxt, -0.5, 0.5)))
+        expected_w = (r_nxt - f_nxt).astype(np.float32)
+        got_w = hedged[t]["y"].numpy()
+        assert float(np.max(np.abs(got_w - expected_w))) < 1e-6
+
+    # Post-warmup mechanical -trailing_252d_mean MUST also get NO phantom alpha
+    c_pnl = []
+    for t in range(260, len(hedged)):
+        trail = np.mean(r_cc[t - 251 : t + 1], axis=0)
+        sig = -(trail - np.mean(trail))
+        w = sig / np.sum(np.abs(sig))
+        c_pnl.append(float(np.dot(w, hedged[t]["y"].numpy().astype(np.float64))))
+    assert float(np.mean(c_pnl)) < -0.0015
+
+    # Strict 0.0 future-mutation causality on century beta-hedging
+    t_cut = 150
+    mut_sessions = [dict(s) for s in raw_sessions]
+    for t in range(t_cut + 1, len(mut_sessions)):
+        mut_sessions[t]["y"] = mut_sessions[t]["y"] * -3.0 + 0.05
+    hedged_mut = apply_causal_beta_hedge_to_century_sessions(mut_sessions, history=252, minimum=63)
+    for t in range(t_cut + 1):
+        assert np.array_equal(hedged[t]["y"].numpy(), hedged_mut[t]["y"].numpy())
+
+
+def test_p04_ta_stat_factor_no_silent_price_proxy_fallbacks() -> None:
+    """P0-4 regression: GAAP valuation channels emit exact 0.0 with mask=0 when PIT is absent."""
+    from mars_titan.data.ta_stat_factor_v14 import TA_STAT_FACTOR_NAMES, compute_ta_stat_factor_v14
+
+    rng = np.random.default_rng(104)
+    n_t, n_a = 300, 12
+    rets = rng.normal(0.0005, 0.02, size=(n_t, n_a))
+    close_p = (30.0 * np.exp(np.cumsum(rets, axis=0))).astype(np.float32)
+    open_p = (close_p * np.exp(rng.normal(0.0, 0.005, size=(n_t, n_a)))).astype(np.float32)
+    high_p = (np.maximum(open_p, close_p) * 1.015).astype(np.float32)
+    low_p = (np.minimum(open_p, close_p) * 0.985).astype(np.float32)
+    vol_p = rng.uniform(5e4, 5e5, size=(n_t, n_a)).astype(np.float32)
+    epochs = np.arange(18_000, 18_000 + n_t, dtype=np.int64)
+
+    gaap_channels = (
+        "fac_earnings_yield_ep",
+        "fac_book_to_market_bp",
+        "fac_sales_to_price_sp",
+        "fac_cashflow_yield_cfp",
+    )
+    # Even when allow_causal_proxy_fallback=True, missing PIT fundamentals MUST emit mask=0 & 0.0
+    for allow_fb in (False, True):
+        f, m = compute_ta_stat_factor_v14(
+            open_p,
+            high_p,
+            low_p,
+            close_p,
+            vol_p,
+            session_epochs=epochs,
+            carry_fundamentals=None,
+            device="cpu",
+            allow_causal_proxy_fallback=allow_fb,
+        )
+        for cname in gaap_channels:
+            idx = TA_STAT_FACTOR_NAMES.index(cname)
+            assert int(m[:, :, idx].sum()) == 0, (
+                f"{cname} silently imputed with allow_fb={allow_fb}"
+            )
+            assert float(np.abs(f[:, :, idx]).max()) == 0.0
+
+    # When true PIT book_to_market_bp is provided for a subset, ONLY those cells have mask=1
+    pit_bp = np.full((n_t, n_a), np.nan, dtype=np.float32)
+    pit_bp[50:, :6] = 0.85
+    f_pit, m_pit = compute_ta_stat_factor_v14(
+        open_p,
+        high_p,
+        low_p,
+        close_p,
+        vol_p,
+        session_epochs=epochs,
+        carry_fundamentals={"book_to_market_bp": pit_bp},
+        device="cpu",
+        allow_causal_proxy_fallback=True,
+    )
+    idx_bp = TA_STAT_FACTOR_NAMES.index("fac_book_to_market_bp")
+    assert int(m_pit[:50, :, idx_bp].sum()) == 0
+    assert int(m_pit[:, 6:, idx_bp].sum()) == 0
+    assert int(m_pit[50:, :6, idx_bp].sum()) == (n_t - 50) * 6
+    assert float(np.max(np.abs(f_pit[50:, :6, idx_bp] - 0.85))) < 1e-6
+
+
+def test_p05_p14_macro_global_pure_pit_dedup_and_asinh_compression(tmp_path: Path) -> None:
+    """P0-5/P1-4 regression: drops 8 non-vintage FRED series, dedups 1.0 aliases, asinh-scales."""
+    import pandas as pd
+
+    from mars_titan.data.crypto_context_v13 import epoch_day_to_iso
+    from mars_titan.data.macro_global_v14 import compute_macro_global_v14
+
+    rng = np.random.default_rng(105)
+    n_t, n_a = 360, 20
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2020-01-02", periods=n_t)]
+    epochs = np.asarray(
+        [(pd.Timestamp(d) - pd.Timestamp("1970-01-01")).days for d in dates], dtype=np.int64
+    )
+    rets = rng.normal(0.0, 0.015, size=(n_t, n_a)).astype(np.float32)
+
+    ext = tmp_path / "external_v14"
+    raw_cache = tmp_path / "v13_raw_cache"
+    for sub in (
+        "macros_fred",
+        "macros_alfred_pit",
+        "macros_cn",
+        "factors_aqr",
+        "factors_oap",
+    ):
+        (ext / sub).mkdir(parents=True, exist_ok=True)
+    raw_cache.mkdir(parents=True, exist_ok=True)
+
+    # 1. Plant ALL 8 dropped non-vintage revised FRED series in v13_raw_cache + valid daily DGS10
+    dropped_sids = (
+        "M2SL",
+        "INDPRO",
+        "UNRATE",
+        "CPILFESL",
+        "UMCSENT",
+        "GEPUCURRENT",
+        "CHNCPIALLMINMEI",
+        "ICSA",
+    )
+    for k, sid in enumerate((*dropped_sids, "DGS10")):
+        (raw_cache / f"item_{k}.meta.json").write_text(
+            json.dumps({"source_id": f"fred_{sid}"}), encoding="utf-8"
+        )
+        # Stepwise ZIRP-like rate series for DGS10 (70% flat 0.05%, then sharp hikes!)
+        vals = np.full(n_t, 0.05, dtype=np.float64)
+        if sid == "DGS10":
+            vals[250:] = np.linspace(0.05, 4.25, n_t - 250) + rng.normal(0.0, 0.02, n_t - 250)
+        else:
+            vals = np.linspace(100.0, 120.0, n_t) + rng.normal(0.0, 0.5, n_t)
+        rows = ["DATE,VALUE"] + [f"{d},{v:.6f}" for d, v in zip(dates, vals, strict=True)]
+        (raw_cache / f"item_{k}.raw").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    # 2. Plant true PIT ALFRED CPILFESL vintage series (MUST be retained!)
+    pit_dates = dates[::20]
+    pd.DataFrame(
+        {
+            "obs_date": pit_dates,
+            "realtime_start": [epoch_day_to_iso(int(epochs[i]) + 14) for i in range(0, n_t, 20)],
+            "value": np.linspace(260.0, 290.0, len(pit_dates)),
+        }
+    ).to_csv(ext / "macros_alfred_pit" / "CPILFESL_pit_vintages.csv", index=False)
+
+    # 3. Plant exact-1.0 duplicates: INTDSRCNM193N == IRSTCI01CNM156N, AQR BAB HML == AQR HML,
+    #    ChinaBond == em_treasury_yield, NBS CPI/GDP duplicate cols, plus custom 1.0 pair!
+    base_sig = np.cumsum(rng.normal(0.0, 0.1, size=n_t)) + 3.0
+    for fid in ("INTDSRCNM193N", "IRSTCI01CNM156N", "CUSTOM_A", "CUSTOM_B"):
+        pd.DataFrame({"date": dates, "value": base_sig}).to_csv(
+            ext / "macros_fred" / f"{fid}.csv", index=False
+        )
+    aqr_hml = rng.normal(0.0, 0.008, size=n_t)
+    pd.DataFrame({"date": dates, "USA": aqr_hml}).to_csv(
+        ext / "factors_aqr" / "aqr_bab_daily__hml_devil.csv", index=False
+    )
+    pd.DataFrame({"date": dates, "USA": aqr_hml}).to_csv(
+        ext / "factors_aqr" / "aqr_hml_devil_daily__hml_devil.csv", index=False
+    )
+    pd.DataFrame({"date": dates, "y_5y": base_sig, "y_10y": base_sig + 0.4}).to_csv(
+        ext / "macros_cn" / "chinabond_cgb_curve.csv", index=False
+    )
+    pd.DataFrame({"date": dates, "EMM00166462": base_sig, "EMM00166466": base_sig + 0.4}).to_csv(
+        ext / "macros_cn" / "em_treasury_yield.csv", index=False
+    )
+    pd.DataFrame(
+        {
+            "date": dates,
+            "DOMESTICL_PRODUCT_BASE": base_sig * 10.0,
+            "FIRST_PRODUCT_BASE": base_sig * 10.0,
+            "SECOND_PRODUCT_BASE": base_sig * 10.0,
+        }
+    ).to_csv(ext / "macros_cn" / "em_nbs_gdp.csv", index=False)
+    # Percent-scaled Open Asset Pricing monthly returns (e.g. +2.5 = +2.5%!)
+    oap_pct = rng.normal(0.5, 2.5, size=n_t)
+    pd.DataFrame({"date": dates, "Accruals": oap_pct}).to_csv(
+        ext / "factors_oap" / "PredictorLSretWide.csv", index=False
+    )
+
+    train_cut = int(epochs[300])
+    res = compute_macro_global_v14(
+        epochs,
+        rets,
+        market="US",
+        external_v14_dir=ext,
+        extra_macro_dirs=[raw_cache],
+        require_train_before_day=train_cut,
+    )
+    names = set(res.feature_names)
+    # All 8 non-vintage revised FRED series MUST be absent (startswith avoids matching alfred_)
+    for sid in dropped_sids:
+        assert not any(nm.startswith(f"fred_{sid.lower()}") for nm in names), (
+            f"leaked non-vintage {sid}"
+        )
+    # True PIT ALFRED + daily DGS10 MUST be present
+    assert any(nm.startswith("alfred_cpilfesl_pit_vintages") for nm in names)
+    assert "fred_dgs10__chg21" in names
+    # Exact-1.0 source aliases MUST be absent
+    assert not any("irstci01cnm156n" in nm for nm in names)
+    assert not any("aqr_bab_daily_hml_devil" in nm for nm in names)
+    assert not any("em_treasury_yield" in nm for nm in names)
+    assert not any("first_product_base" in nm or "second_product_base" in nm for nm in names)
+    assert any("aqr_hml_devil_daily_hml_devil" in nm for nm in names)
+    # Layer-2 train-only correlation dedup MUST drop CUSTOM_B (exact 1.0 alias of CUSTOM_A)
+    assert any("custom_a" in nm for nm in names)
+    assert not any("custom_b" in nm for nm in names)
+    # Verify OAP percent returns converted to decimal & compressed cleanly (no ±0.5/±2.0 bang-bang)
+    j_oap_ret = res.feature_names.index("oap_predictorlsretwide_accruals__ret1")
+    assert float(np.abs(res.features[:, j_oap_ret]).max()) < 0.25
+    # Verify heavy-tailed ZIRP DGS10 __chg21 has <5% clipped at ±8 under robust MAD/IQR scaling!
+    j_dgs = res.feature_names.index("fred_dgs10__chg21")
+    ok_tr = (epochs < train_cut) & (res.mask[:, j_dgs] > 0)
+    x_tr = res.features[ok_tr, j_dgs].astype(np.float64)
+    med = float(np.median(x_tr))
+    mad = float(np.median(np.abs(x_tr - med)))
+    iqr = float(np.percentile(x_tr, 75) - np.percentile(x_tr, 25))
+    sc = max(1.4826 * mad, 0.7413 * iqr, float(np.std(x_tr)), 1e-12)
+    assert float((np.abs((x_tr - med) / sc) > 8.0).mean()) < 0.05
+
+
+def test_colab_bootstrap_dataset_expectations_v14_csr_and_overlay(tmp_path: Path) -> None:
+    """Colab bootstrap verifier validates v14_csr_block_1 + crypto_overlay/manifest.json."""
+    import hashlib
+
+    boot_src = (
+        Path(__file__).resolve().parents[2] / "scripts" / "colab_g4_bootstrap_v13.sh"
+    ).read_text(encoding="utf-8")
+    # Extract the embedded Python helper verbatim between <<'PYEOF' / <<'EOF' markers
+    start_tok = "def dataset_expectations(data_root, known, max_epoch_day):"
+    assert start_tok in boot_src
+    # Load helper functions (`read_json`, `HOLDOUT_TOKEN`, `dataset_expectations`) cleanly
+    ns: dict[str, object] = {
+        "os": __import__("os"),
+        "json": json,
+        "HOLDOUT_TOKEN": "holdout_2024",
+    }
+
+    def _read_json(path: str) -> object:
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    ns["read_json"] = _read_json
+    lo_idx = boot_src.index(start_tok)
+    hi_idx = boot_src.index("\ndef cmd_plan_data(args):", lo_idx)
+    exec(boot_src[lo_idx:hi_idx], ns)  # noqa: S102
+    dataset_expectations = ns["dataset_expectations"]
+    assert callable(dataset_expectations)
+
+    def _sha_bytes(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    # Build a valid V14 CSR block + crypto_overlay + session_store_v13
+    ov_dir = tmp_path / "blocks" / "US" / "ta_stat_factor_v14" / "crypto_overlay"
+    ov_dir.mkdir(parents=True)
+    ov_feat = b"overlay-features-fp32"
+    (ov_dir / "features.npy").write_bytes(ov_feat)
+    ov_man = {
+        "schema_version": "v14_csr_block_1",
+        "max_session_epoch_day": 19720,
+        "dtype_features": "float32",
+        "files": {"features.npy": {"sha256": _sha_bytes(ov_feat), "bytes": len(ov_feat)}},
+    }
+    ov_man_bytes = json.dumps(ov_man, sort_keys=True).encode("utf-8")
+    (ov_dir / "manifest.json").write_bytes(ov_man_bytes)
+    ov_man_sha = _sha_bytes(ov_man_bytes)
+
+    par_dir = ov_dir.parent
+    par_feat = b"parent-features-fp32"
+    (par_dir / "features.npy").write_bytes(par_feat)
+    par_man = {
+        "schema_version": "v14_csr_block_1",
+        "max_session_epoch_day": 19720,
+        "dtype_features": "float32",
+        "files": {"features.npy": {"sha256": _sha_bytes(par_feat), "bytes": len(par_feat)}},
+        "overlay_dir": "crypto_overlay",
+        "overlay_manifest_sha256": ov_man_sha,
+    }
+    (par_dir / "manifest.json").write_text(json.dumps(par_man), encoding="utf-8")
+
+    known = {
+        "blocks/US/ta_stat_factor_v14/manifest.json": "0" * 64,
+        "blocks/US/ta_stat_factor_v14/features.npy": _sha_bytes(par_feat),
+        "blocks/US/ta_stat_factor_v14/crypto_overlay/manifest.json": ov_man_sha,
+        "blocks/US/ta_stat_factor_v14/crypto_overlay/features.npy": _sha_bytes(ov_feat),
+    }
+    expected, problems = dataset_expectations(str(tmp_path), known, 19723)
+    assert problems == []
+    assert expected["blocks/US/ta_stat_factor_v14/features.npy"] == (
+        _sha_bytes(par_feat),
+        len(par_feat),
+    )
+    assert expected["blocks/US/ta_stat_factor_v14/crypto_overlay/manifest.json"] == (
+        ov_man_sha,
+        None,
+    )
+    assert expected["blocks/US/ta_stat_factor_v14/crypto_overlay/features.npy"] == (
+        _sha_bytes(ov_feat),
+        len(ov_feat),
+    )
+
+    # Seal violation (>= 19723) on overlay MUST fail closed!
+    bad_ov = dict(ov_man, max_session_epoch_day=19723)
+    (ov_dir / "manifest.json").write_text(json.dumps(bad_ov), encoding="utf-8")
+    _, bad_probs = dataset_expectations(str(tmp_path), known, 19723)
+    assert any("19723" in p for p in bad_probs)
+
+    # Non-float32 dtype on parent CSR MUST fail closed!
+    (ov_dir / "manifest.json").write_bytes(ov_man_bytes)
+    bad_par = dict(par_man, dtype_features="float16")
+    (par_dir / "manifest.json").write_text(json.dumps(bad_par), encoding="utf-8")
+    _, dtype_probs = dataset_expectations(str(tmp_path), known, 19723)
+    assert any("float32" in p for p in dtype_probs)
+
+    # Unsafe overlay_dir path traversal MUST fail closed!
+    bad_trav = dict(par_man, overlay_dir="../escape")
+    (par_dir / "manifest.json").write_text(json.dumps(bad_trav), encoding="utf-8")
+    _, trav_probs = dataset_expectations(str(tmp_path), known, 19723)
+    assert any("unsafe overlay_dir" in p for p in trav_probs)

@@ -1208,15 +1208,11 @@ def _compute_asset_chunk_ts(
     # P1-8b: NEVER infer dividends from `log(close_adj) - log(raw_close)` because corporate splits
     # confound that ratio; require explicit PIT dividend/carry arrays or mask=0!
 
-    # Causal market-derived fallback signals (ONLY used when allow_causal_proxy_fallback=True
-    # AND the supplied PIT channel has zero observed cells).
+    # Causal market-derived fallback signals (ONLY for non-GAAP carry channels when
+    # allow_causal_proxy_fallback=True; GAAP valuation yields EP/BP/SP/CFP NEVER use silent
+    # price/volume proxies — missing PIT SEC/CNINFO fundamentals emit exact 0.0 with mask=0!).
     dv63_sum, dv63_cnt = _rolling_sum_cnt(dv_clean, dv_ok, 63)
     dv63_mean = dv63_sum / dv63_cnt.clamp(min=1).to(dtype=torch.float64)
-    rev252 = torch.zeros_like(log_c)
-    rev252_ok = torch.zeros_like(valid_bar)
-    if t_len > 252:
-        rev252_ok[252:] = valid_bar[252:] & valid_bar[:-252]
-        rev252[252:] = torch.where(rev252_ok[252:], log_c[252:] - log_c[:-252], 0.0)
 
     carry_bounds: dict[str, tuple[float, float]] = {
         "div_yield_12m": (-0.05, 0.50),
@@ -1233,13 +1229,13 @@ def _compute_asset_chunk_ts(
         if src is not None:
             obs = valid_bar & torch.isfinite(src)
             _put(ch_name, src, obs, lo_b, hi_b)
-        elif allow_causal_proxy_fallback:
-            # Strictly causal real-panel structural fallback (zero fabrication, zero future info)
+        elif allow_causal_proxy_fallback and key in ("div_yield_12m", "shareholder_yield_12m"):
+            # Strictly causal carry fallback ONLY for div/shareholder carry when explicitly allowed
             if key == "div_yield_12m":
                 # Low-vol carry proxy: inverse trailing 63d volatility scaled to yield units
                 val_fb = (0.01 / (sd63 * _SQRT_252 + 0.10)).clamp(lo_b, hi_b)
                 _put(ch_name, val_fb, ok_m63, lo_b, hi_b)
-            elif key == "shareholder_yield_12m":
+            else:  # shareholder_yield_12m
                 # Liquidity contraction proxy (net supply reduction)
                 ok_fb = (
                     dv_ok
@@ -1258,27 +1254,8 @@ def _compute_asset_chunk_ts(
                     torch.zeros_like(dv21_mean),
                 )
                 _put(ch_name, val_fb, ok_fb, lo_b, hi_b)
-            elif key == "earnings_yield_ep":
-                val_fb = (mu63 * 252.0 / (sd63 * _SQRT_252 + 0.25)).clamp(lo_b, hi_b)
-                _put(ch_name, val_fb, ok_m63, lo_b, hi_b)
-            elif key == "book_to_market_bp":
-                # Long-horizon value proxy: negative 252d log-price appreciation
-                val_fb = torch.exp((-rev252).clamp(-2.0, 2.0)) - 1.0
-                _put(ch_name, val_fb, rev252_ok, lo_b, hi_b)
-            elif key == "sales_to_price_sp":
-                # Turnover intensity proxy: log1p(dollar_vol / median_scale) -> bounded positive
-                ok_fb = dv_ok & (dv63_cnt >= 32) & (dv63_mean > 0.0)
-                val_fb = torch.where(
-                    ok_fb,
-                    (dv_clean / torch.where(ok_fb, dv63_mean, torch.ones_like(dv63_mean))).clamp(
-                        0.0, 20.0
-                    ),
-                    torch.zeros_like(dv_clean),
-                )
-                _put(ch_name, val_fb, ok_fb, lo_b, hi_b)
-            else:  # cashflow_yield_cfp
-                val_fb = (cmf_20 * (1.0 - mdd63)).clamp(lo_b, hi_b)
-                _put(ch_name, val_fb, dv_ok & (cmf_cnt >= 14) & ok_dd63, lo_b, hi_b)
+        # P0-4: earnings_yield_ep, book_to_market_bp, sales_to_price_sp, cashflow_yield_cfp
+        # NEVER fall back to silent price/volume proxies -> remain exact 0.0 with mask=0.
 
     # 59-68 (10): Causal 252d Ridge FF6 Exposures + Out-of-Sample Residual Alpha/Vol/Skew/Mom
     betas, beta_ok = _rolling_ff6_ridge_ols(

@@ -445,7 +445,21 @@ def load_pit_carry_v14(
                             max_stale_days=420,
                         )
 
-                    shares = _pit_concept("shares_outstanding")
+                    # Resolve PIT share count: primary `shares_out` (balance-sheet shares
+                    # outstanding), fallback `shares_basic` (weighted avg), plus legacy alias
+                    # `shares_outstanding` for backward-compatible test fixtures.
+                    shares: np.ndarray | None = None
+                    for sh_grp in ("shares_out", "shares_basic", "shares_outstanding"):
+                        cand_sh = _pit_concept(sh_grp)
+                        if cand_sh is None:
+                            continue
+                        if shares is None:
+                            shares = cand_sh.copy()
+                        else:
+                            fill_sh = (
+                                (~np.isfinite(shares)) & np.isfinite(cand_sh) & (cand_sh > 0.0)
+                            )
+                            shares[fill_sh] = cand_sh[fill_sh]
                     mktcap = (
                         np.where(
                             valid_px & np.isfinite(shares) & (shares > 0.0), px_ref * shares, np.nan
@@ -802,7 +816,7 @@ def materialize_ta_stat_factor_block(
         **carry_prov,
         "carry_fallback_channels": [
             f"fac_{k}"
-            for k in CARRY_VALUATION_KEYS
+            for k in ("div_yield_12m", "shareholder_yield_12m")
             if k not in carry and allow_causal_proxy_fallback
         ],
     }

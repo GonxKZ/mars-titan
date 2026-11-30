@@ -877,7 +877,6 @@ def build_modern_panel_v14_from_disk(
     mkt = str(market).strip().upper()
     prep_dir = refuse_sealed_path(mat_root) / "prepared-v3.1" / "prepared" / mkt
     enc_dir = refuse_sealed_path(mat_root) / "encoded-history-v3.1" / "samples" / mkt
-    tgt_dir = refuse_sealed_path(mat_root) / "targets-v3.1" / "labels" / mkt
 
     base_tickers = sorted(p.name for p in prep_dir.iterdir() if p.is_dir())
 
@@ -912,7 +911,6 @@ def build_modern_panel_v14_from_disk(
     l_b = np.full((t_len, n_base), np.nan, dtype=np.float32)
     c_b = np.full((t_len, n_base), np.nan, dtype=np.float32)
     v_b = np.zeros((t_len, n_base), dtype=np.float32)
-    tgt_b = np.full((t_len, n_base), np.nan, dtype=np.float32)
     tmp_mm_dir = tempfile.TemporaryDirectory(prefix=f"v14_f78_{mkt}_")
     f78_b = np.lib.format.open_memmap(
         Path(tmp_mm_dir.name) / "f78_base.npy",
@@ -1048,27 +1046,6 @@ def build_modern_panel_v14_from_disk(
                         cv, _causal_embedding_drift(ct, cv, halflife=10.0), 0.0
                     )[:, 0].numpy()
                     c_mask_b[:, j] = cv[:, 0].numpy()
-                tf = tgt_dir / tk / "labels.parquet"
-                if tf.is_file():
-                    tt = pq.read_table(tf, columns=["sample_row", "target", "target_available_at"])
-                    n_tr = int(tt.num_rows)
-                    if n_tr:
-                        sr_arr = tt["sample_row"].to_numpy(zero_copy_only=False).astype(np.int64)
-                        tv_arr = tt["target"].to_numpy(zero_copy_only=False).astype(np.float32)
-                        av_ok = np.fromiter(
-                            (
-                                av is not None and str(av)[:10] < PRE_2024_DATE_LIMIT
-                                for av in tt["target_available_at"].to_pylist()
-                            ),
-                            dtype=bool,
-                            count=n_tr,
-                        )
-                        in_rng = av_ok & np.isfinite(tv_arr) & (sr_arr >= 0) & (sr_arr < n_enc_rows)
-                        if bool(in_rng.any()):
-                            dt_arr = row_to_t[sr_arr[in_rng]]
-                            dt_ok = dt_arr >= 0
-                            if bool(dt_ok.any()):
-                                tgt_b[dt_arr[dt_ok], j] = tv_arr[in_rng][dt_ok]
         return j
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
@@ -1083,7 +1060,6 @@ def build_modern_panel_v14_from_disk(
     quarantine_all = np.zeros((t_len, n_base), dtype=bool)
     div_cash_all = np.zeros((t_len, n_base), dtype=np.float32)
     baostock_pit6_all: np.ndarray | None = None
-    tgt_all = tgt_b
 
     # Merge survivorship-free external universe!
     if mkt == "US" and us_delisted_root is not None and us_delisted_root.is_dir():
@@ -1116,12 +1092,7 @@ def build_modern_panel_v14_from_disk(
             v_raw_all = np.concatenate([v_raw_all, stitched["vol_raw"]], axis=1)
             quarantine_all = np.concatenate([quarantine_all, stitched["quarantine_mask"]], axis=1)
             div_cash_all = np.concatenate([div_cash_all, stitched["div_cash"]], axis=1)
-            # Compute causal residual targets for added delisted tickers from baseline market factor
-            comp_tgt = compute_causal_residual_targets_v14(
-                o_all, c_all, quarantine_mask=quarantine_all, device=device
-            )["target_y"]
-            tgt_all = np.concatenate([tgt_b, comp_tgt[:, n_base:]], axis=1)
-            del comp_tgt, stitched, o_b, h_b, l_b, c_b, v_b, tgt_b
+            del stitched, o_b, h_b, l_b, c_b, v_b
             # Zero-pad lightweight 2D masks/signals cleanly (f78/n_comp/c_comp stay unpadded!)
             f_mask_b = np.pad(f_mask_b, ((0, 0), (0, n_new)))
             m_mask_b = np.pad(m_mask_b, ((0, 0), (0, n_new)))
@@ -1237,14 +1208,8 @@ def build_modern_panel_v14_from_disk(
             dvol_override[:, j_dst] = bs["amount_raw"][:, j_bs]
             baostock_pit6_all[:, j_dst] = bs["baostock_pit6"][:, j_bs]
 
-        comp_tgt = compute_causal_residual_targets_v14(o_all, c_all, device=device)["target_y"]
-        tgt_all = comp_tgt.copy()
-        # Preserve exact baseline targets where already valid; fill gaps & new tickers from comp_tgt
-        base_ok = np.isfinite(tgt_b)
-        tgt_all[:, :n_base] = np.where(base_ok, tgt_b, comp_tgt[:, :n_base])
-
         if n_new > 0:
-            del bs, o_b, h_b, l_b, c_b, v_b, tgt_b
+            del bs, o_b, h_b, l_b, c_b, v_b
             f_mask_b = np.pad(f_mask_b, ((0, 0), (0, n_new)))
             m_mask_b = np.pad(m_mask_b, ((0, 0), (0, n_new)))
             n_sig_b = np.pad(n_sig_b, ((0, 0), (0, n_new)))
@@ -1253,6 +1218,13 @@ def build_modern_panel_v14_from_disk(
             c_dr_b = np.pad(c_dr_b, ((0, 0), (0, n_new)))
             c_mask_b = np.pad(c_mask_b, ((0, 0), (0, n_new)))
             gc.collect()
+
+    # P0-1 FIX: ALWAYS compute unified zero-phantom-alpha tradable targets
+    # `r_cc[t+1] - beta_t * f_cc[t+1]` (NO `-alpha_t`, NO legacy `tgt_b`!) for ALL tickers.
+    tgt_all = compute_causal_residual_targets_v14(
+        o_all, c_all, quarantine_mask=quarantine_all, device=device
+    )["target_y"]
+    extra_meta["target_formula"] = "r_cc_next_minus_causal_beta_f_cc_no_alpha"
 
     f78_b.flush()
     extra_meta["seconds_total"] = round(time.time() - t0, 1)
