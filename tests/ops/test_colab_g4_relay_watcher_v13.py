@@ -124,7 +124,11 @@ def heartbeat(name, session, plan, t):
         "disk_free_gib": 200.0, "log_tail": [],
     }
     if outcome == "bootstrap_failed" and age >= prepare_s:
-        hb.update(phase="failed", step="gpu_check", error="GPU check failed: Tesla T4")
+        hb.update(
+            phase="failed",
+            step=plan.get("fail_step", "data"),
+            error=plan.get("fail_error", "data verification failed"),
+        )
         return hb
     if age < prepare_s:
         return hb
@@ -184,9 +188,18 @@ def main():
         if name in state["sessions"]:
             state["orphans"] += 1
         state["incarnations"][name] = state["incarnations"].get(name, 0) + 1
+        requested_hw = opt(args, "--gpu") or "CPU"
+        server_hw_cfg = node.get("server_hardware")
+        if isinstance(server_hw_cfg, list):
+            idx = state["incarnations"][name] - 1
+            server_hw = server_hw_cfg[idx] if idx < len(server_hw_cfg) else requested_hw
+        elif isinstance(server_hw_cfg, str):
+            server_hw = server_hw_cfg
+        else:
+            server_hw = requested_hw
         state["sessions"][name] = {
             "incarnation": state["incarnations"][name], "created": t, "anchor_started": None,
-            "stop_requested": None, "hardware": opt(args, "--gpu") or "CPU",
+            "stop_requested": None, "hardware": requested_hw, "server_hardware": server_hw,
             "high_mem": "--high-mem" in args,
         }
         save("state.json", state)
@@ -262,7 +275,8 @@ def main():
         if not state["sessions"]:
             print("[colab] No active sessions found on server.")
         for sname, sess in state["sessions"].items():
-            print(f"[{sname}] ep-{sname}-{sess['incarnation']} | Hardware: {sess['hardware']} | "
+            hw = sess.get("server_hardware", sess["hardware"])
+            print(f"[{sname}] ep-{sname}-{sess['incarnation']} | Hardware: {hw} | "
                   "Shape: Standard | Variant: GPU")
         return 0
     if cmd == "log":
@@ -771,7 +785,7 @@ def test_bootstrap_failure_is_retried_then_the_node_fails(harness: Harness) -> N
     assert watcher.run() == harness.mod.EXIT_CODES["failed"]
     node = watcher.state["nodes"]["f1"]
     assert node["phase"] == "failed"
-    assert "GPU check failed" in node["last_error"]
+    assert "data verification failed" in node["last_error"]
     assert len(harness.calls("new")) == 2
     assert harness.fake_state()["sessions"] == {}
 
@@ -817,6 +831,111 @@ def test_refused_allocations_are_retried_at_a_steady_slow_pace(harness: Harness)
     gaps = [b["epoch"] - a["epoch"] for a, b in zip(refused, refused[1:], strict=False)]
     assert all(gap >= 900.0 for gap in gaps)
     assert len(watcher.state["nodes"]["f1"]["sessions"]) == 1
+
+
+def test_server_hardware_downgrade_is_stopped_immediately_without_credentials_or_failure_budget(
+    harness: Harness,
+) -> None:
+    # Pre-existing downgraded T4 (adopted path) + two server-side downgrades (L4, CPU) where
+    # 'colab status' still reports the requested G4 while 'colab sessions' exposes the downgrade.
+    subprocess.run([str(harness.colab), "new", "-s", "f1", "--gpu", "T4"], check=True)
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {
+                    # Incarnation 1 was the pre-existing T4 above; 2=L4, 3=CPU, 4=G4.
+                    "server_hardware": ["T4", "L4", "CPU", "G4"],
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                    ],
+                }
+            }
+        }
+    )
+    watcher = harness.watcher(poll_seconds=120.0, new_retry_seconds=300.0, max_failures=1)
+    assert watcher.run() == 0
+    node = watcher.state["nodes"]["f1"]
+    assert node["phase"] == "completed"
+    assert node["failures"] == 0  # hardware downgrades never burn node failure budget
+    assert len(node["sessions"]) == 1  # only the genuine G4 entered the ledger
+    # Zero credentials or bootstrap files ever reached incarnations 1, 2, or 3.
+    for bad_inc in (1, 2, 3):
+        assert not harness.uploaded("f1", bad_inc, "/content/v13_rclone.conf").exists()
+        assert not harness.uploaded("f1", bad_inc, "/content/colab_g4_bootstrap_v13.sh").exists()
+    assert harness.uploaded("f1", 4, "/content/v13_rclone.conf").exists()
+    # All 3 downgraded sessions + the completed G4 were cleanly stopped.
+    assert len(harness.calls("stop")) == 4
+    events = [
+        json.loads(line) for line in (harness.state_dir / "events.jsonl").read_text().splitlines()
+    ]
+    wrong = [e for e in events if e.get("event") == "wrong_hardware"]
+    assert [e["got"] for e in wrong] == ["T4", "L4", "CPU"]
+
+
+def test_gpu_check_failure_does_not_burn_node_failures(harness: Harness) -> None:
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {
+                    "incarnations": [
+                        {
+                            "prepare_s": 120,
+                            "outcome": "bootstrap_failed",
+                            "fail_step": "gpu_check",
+                            "fail_error": "GPU check failed: Tesla T4",
+                        },
+                        {
+                            "prepare_s": 120,
+                            "outcome": "bootstrap_failed",
+                            "fail_step": "gpu_check",
+                            "fail_error": "GPU check failed: NVIDIA L4",
+                        },
+                        {"prepare_s": 120, "outcome": "completed", "run_s": 600},
+                    ]
+                }
+            }
+        }
+    )
+    watcher = harness.watcher(poll_seconds=120.0, new_retry_seconds=300.0, max_failures=1)
+    assert watcher.run() == 0
+    node = watcher.state["nodes"]["f1"]
+    assert node["phase"] == "completed"
+    assert node["failures"] == 0
+    assert _reasons(watcher, "f1") == ["wrong_hardware", "wrong_hardware", "completed"]
+    new_calls = [
+        json.loads(line)
+        for line in (harness.root / "calls.jsonl").read_text().splitlines()
+        if json.loads(line)["argv"][0] == "new"
+    ]
+    assert len(new_calls) == 3
+    gaps = [b["t"] - a["t"] for a, b in zip(new_calls, new_calls[1:], strict=False)]
+    assert all(gap >= 300.0 for gap in gaps)
+
+
+def test_global_new_stagger_rotates_pending_nodes_without_bursts(harness: Harness) -> None:
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {"new_refusals": 2},
+                "f5": {"new_refusals": 2},
+            },
+            "default": {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+        }
+    )
+    watcher = harness.watcher(nodes=["f1", "f5"], poll_seconds=120.0, new_retry_seconds=300.0)
+    assert watcher.run() == 0
+    new_calls = [
+        json.loads(line)
+        for line in (harness.root / "calls.jsonl").read_text().splitlines()
+        if json.loads(line)["argv"][0] == "new"
+    ]
+    names = [c["argv"][2] for c in new_calls]
+    assert names == ["f1", "f5", "f1", "f5", "f1", "f5"]
+    gaps = [b["t"] - a["t"] for a, b in zip(new_calls, new_calls[1:], strict=False)]
+    assert all(gap >= 300.0 for gap in gaps), gaps
 
 
 def test_node_env_and_session_prefix_reach_the_right_vm(harness: Harness) -> None:
@@ -1152,6 +1271,7 @@ echo "$*" >>"$FAKE_BIN_LOG/uv.calls"
 case "${1:-}" in
   --version) echo "uv 0.12.21 (fake)" ;;
   sync)
+    [[ -n "${FAKE_UV_SLEEP_S:-}" ]] && sleep "$FAKE_UV_SLEEP_S"
     mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
     echo "home = fake" >"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"
     cat >"$UV_PROJECT_ENVIRONMENT/bin/python" <<EOF
@@ -1236,7 +1356,8 @@ session = previous + 1
 cache = os.environ.get("TRITON_CACHE_DIR", "")
 keys = ("NVIDIA_TF32_OVERRIDE", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "TRITON_CACHE_DIR",
         "TORCH_CUDA_ARCH_LIST", "CMAKE_CUDA_ARCHITECTURES", "MARS_TITAN_NATIVE_LIBRARY",
-        "MARS_TITAN_EPISODIC_NATIVE", "PYTHONPATH", "CUDA_MPS_PIPE_DIRECTORY")
+        "MARS_TITAN_EPISODIC_NATIVE", "PYTHONPATH", "CUDA_MPS_PIPE_DIRECTORY",
+        "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 write(os.path.join(run, "launch_record_%d.json" % session), {
     "argv": sys.argv[1:],
     "env": {key: os.environ.get(key) for key in keys},
@@ -1642,6 +1763,85 @@ def test_bootstrap_fails_closed_on_the_wrong_gpu(
     assert not (vm["work"] / "secrets" / "rclone.conf").exists()
     assert not (vm["work"] / "state" / "launch_epoch").exists()
     assert vmd.calls("uv") == []  # nothing heavy happens on the wrong machine
+
+
+@needs_rclone
+def test_bootstrap_prepare_ticker_emits_heartbeats_during_slow_step(vmd: VmDouble) -> None:
+    vmd.set_plan(duration_s=0.5, final_state="completed")
+    vm = vmd.boot("vm_ticker", relay_index=1)
+    out = vmd.run(
+        vm,
+        command="prepare",
+        V13_HEARTBEAT_INTERVAL_S="1",
+        FAKE_UV_SLEEP_S="2.5",
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert "phase=preparing step=env" in out.stdout
+    hb = vmd.heartbeat(vm)
+    assert hb["phase"] == "preparing" and hb["step"] == "ready"
+
+
+@needs_rclone
+def test_bootstrap_exports_bounded_worker_cpu_thread_caps(
+    vmd: VmDouble, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    fake_nproc = vmd.bin / "nproc"
+    fake_nproc.write_text('#!/usr/bin/env bash\necho "${FAKE_NPROC:-48}"\n', encoding="utf-8")
+    fake_nproc.chmod(0o755)
+    vmd.set_plan(duration_s=0.4, final_state="completed")
+
+    # 48 vCPU / 8 workers -> 6 threads per worker (at upper clamp 6)
+    vm1 = vmd.boot("vm_thr1", relay_index=1)
+    out1 = vmd.run(vm1, V13_WORKERS="8", FAKE_NPROC="48")
+    assert out1.returncode == 0, out1.stdout[-2000:] + out1.stderr[-2000:]
+    env1 = json.loads((vm1["work"] / "runs" / "c1" / "f1" / "launch_record_1.json").read_text())[
+        "env"
+    ]
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        assert env1[var] == "6", f"{var}={env1[var]!r}"
+
+    # 32 vCPU / 8 workers -> 4 threads per worker; explicit OMP override preserved
+    vm2 = vmd.boot("vm_thr2", relay_index=2)
+    out2 = vmd.run(
+        vm2,
+        V13_LAUNCHER_EXTRA_ARGS="--workers=8",
+        FAKE_NPROC="32",
+        OMP_NUM_THREADS="3",
+    )
+    assert out2.returncode == 0, out2.stdout[-2000:] + out2.stderr[-2000:]
+    env2 = json.loads((vm2["work"] / "runs" / "c1" / "f1" / "launch_record_2.json").read_text())[
+        "env"
+    ]
+    assert env2["OMP_NUM_THREADS"] == "3"
+    for var in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        assert env2[var] == "4", f"{var}={env2[var]!r}"
+
+    # 12 vCPU / 8 workers -> clamped to lower bound 2
+    vm3 = vmd.boot("vm_thr3", relay_index=3)
+    out3 = vmd.run(vm3, V13_WORKERS="8", FAKE_NPROC="12")
+    assert out3.returncode == 0, out3.stdout[-2000:] + out3.stderr[-2000:]
+    env3 = json.loads((vm3["work"] / "runs" / "c1" / "f1" / "launch_record_3.json").read_text())[
+        "env"
+    ]
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        assert env3[var] == "2", f"{var}={env3[var]!r}"
 
 
 @needs_rclone

@@ -645,7 +645,7 @@ class DryRunBackend(ColabBackend):
 
     def sessions(self) -> list[tuple[str, str]] | None:
         self._announce(self._colab("sessions"), once="sessions")
-        return []
+        return [(name, self.cfg.gpu) for name in self._sessions]
 
     def rclone_conf(self, remote_name: str) -> str:
         self._announce(
@@ -771,8 +771,12 @@ class Watcher:
                 "created_epoch": self.now(),
                 "usage": None,
                 "usage_baseline": None,
+                "next_global_new_epoch": 0.0,
+                "new_cursor": 0,
                 "nodes": {},
             }
+        state.setdefault("next_global_new_epoch", 0.0)
+        state.setdefault("new_cursor", 0)
         for node in self.cfg.nodes:
             merged = _new_node_state()
             merged.update(state["nodes"].get(node, {}))
@@ -987,6 +991,14 @@ class Watcher:
             ns["phase"] = "budget_exhausted"
         elif reason == "operator":
             ns["phase"] = "stopped"
+        elif reason == "wrong_hardware":
+            ns["phase"] = "pending"
+            delay = float(self.cfg.new_retry_seconds)
+            ns["next_attempt_epoch"] = now + delay
+            self.state["next_global_new_epoch"] = max(
+                float(self.state.get("next_global_new_epoch", 0.0)), now + delay
+            )
+            self.event("wrong_hardware", node=node, detail=ns["last_error"], retry_in_s=int(delay))
         elif reason in FAILURE_REASONS:
             ns["failures"] += 1
             if ns["failures"] >= self.cfg.max_failures:
@@ -1000,6 +1012,19 @@ class Watcher:
             ns["next_attempt_epoch"] = now
             self._maybe_start_session(node, ns, now)
         return True
+
+    def _server_hardware(self, session: str) -> tuple[bool, str | None]:
+        """Query server-reported hardware via ``colab sessions`` (never local ``colab status``).
+
+        Returns ``(ok, hardware)`` where ``ok`` is False only when the CLI call itself failed.
+        """
+        listed = self.backend.sessions()
+        if listed is None:
+            return False, None
+        for sname, hw in listed:
+            if sname == session:
+                return True, hw
+        return True, None
 
     def _maybe_start_session(self, node: str, ns: dict[str, Any], now: float) -> None:
         cfg = self.cfg
@@ -1016,7 +1041,10 @@ class Watcher:
             return
         adopt = status.exists
         if not adopt:
-            if len(ns["sessions"]) >= cfg.max_sessions_per_node:
+            real_sessions = sum(
+                1 for rec in ns["sessions"] if rec.get("close_reason") != "wrong_hardware"
+            )
+            if real_sessions >= cfg.max_sessions_per_node:
                 ns["phase"] = "failed"
                 ns["last_error"] = f"more than {cfg.max_sessions_per_node} sessions were needed"
                 self.event("node_failed", node=node, error=ns["last_error"])
@@ -1026,6 +1054,10 @@ class Watcher:
                 ns["phase"] = "budget_exhausted"
                 self.event("budget_exhausted", node=node, affordable_hours=round(affordable, 2))
                 return
+            if now < float(self.state.get("next_global_new_epoch", 0.0)):
+                return
+            self.state["next_global_new_epoch"] = now + float(cfg.new_retry_seconds)
+            self.state["new_cursor"] = (cfg.nodes.index(node) + 1) % len(cfg.nodes)
             result = self.backend.new(name)
             if result.returncode != 0:
                 ns["new_attempts"] += 1
@@ -1048,6 +1080,34 @@ class Watcher:
                     return
                 adopt = True
             ns["new_attempts"] = 0
+        # Verify true server-reported hardware via 'colab sessions' (not local 'colab status',
+        # which caches the requested accelerator). Immediately release any auto-downgraded VM
+        # without uploading credentials or burning node failure budget.
+        ok, hw = self._server_hardware(name)
+        if not ok:
+            self.event("sessions_unavailable", node=node)
+            return
+        if hw is None:
+            self.event("session_missing_after_create", node=node, session=name)
+            return
+        if hw.upper() != cfg.gpu.upper():
+            stopped = self.backend.stop(name)
+            delay = float(cfg.new_retry_seconds)
+            ns["next_attempt_epoch"] = now + delay if stopped else now
+            self.state["next_global_new_epoch"] = max(
+                float(self.state.get("next_global_new_epoch", 0.0)), now + delay
+            )
+            ns["last_error"] = f"wrong hardware from Colab: got {hw}, need {cfg.gpu}"
+            self.event(
+                "wrong_hardware",
+                node=node,
+                session=name,
+                expected=cfg.gpu,
+                got=hw,
+                stopped=stopped,
+                retry_in_s=int(delay),
+            )
+            return
         lease = self.backend.drive_json(f"runs/{cfg.campaign_id}/{node}/{LEASE_FILE}") or {}
         lease_index = lease.get("relay_index") if isinstance(lease.get("relay_index"), int) else 0
         if adopt:
@@ -1101,7 +1161,8 @@ class Watcher:
         phase = hb["phase"]
         if phase == "failed":
             ns["last_error"] = f"{hb.get('step', '?')}: {hb.get('error', '')}"[:500]
-            self._close_session(node, ns, now, "bootstrap_failed", stop_remote=True)
+            reason = "wrong_hardware" if hb.get("step") == "gpu_check" else "bootstrap_failed"
+            self._close_session(node, ns, now, reason, stop_remote=True)
             return True
         if phase == "fenced":
             ns["last_error"] = "superseded by a newer relay of this node"
@@ -1327,7 +1388,10 @@ class Watcher:
         now = self.now()
         self._polls += 1
         self._probe_usage(now)
-        for node in self.cfg.nodes:
+        nodes = self.cfg.nodes
+        cursor = int(self.state.get("new_cursor", 0)) % len(nodes)
+        order = nodes[cursor:] + nodes[:cursor]
+        for node in order:
             try:
                 self._step_node(node, now)
             except Exception as exc:  # noqa: BLE001 - one node must not take the others down

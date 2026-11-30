@@ -1018,7 +1018,7 @@ hb() { # phase step error; serialised with the preparation ticker
 }
 
 start_ticker() { # keeps the heartbeat moving during long preparation steps
-  local parent=$
+  local parent=$$
   : >"$STATE/ticker.on"
   (
     while [[ -f "$STATE/ticker.on" ]] && kill -0 "$parent" 2>/dev/null; do
@@ -1823,6 +1823,7 @@ ensure_supervisor() {
 
 cmd_launch() {
   local hours waited=0 args=() extra=()
+  local cores eff_workers worker_threads arg wval next_is_workers=0
   CURRENT_STEP="launch"
   if launcher_alive; then
     log "campaign already running (pid $(launcher_pid))"
@@ -1872,17 +1873,40 @@ cmd_launch() {
     read -r -a extra <<<"$V13_LAUNCHER_EXTRA_ARGS"
     args+=("${extra[@]}")
   fi
+  if [[ "$HARDWARE" == "rtx_pro_6000" ]]; then eff_workers=4; else eff_workers=1; fi
+  for arg in "${args[@]}"; do
+    if ((next_is_workers)); then
+      if [[ "$arg" =~ ^[0-9]+$ ]] && ((arg > 0)); then eff_workers="$arg"; fi
+      next_is_workers=0
+    elif [[ "$arg" == "--workers" ]]; then
+      next_is_workers=1
+    elif [[ "$arg" == --workers=* ]]; then
+      wval="${arg#--workers=}"
+      if [[ "$wval" =~ ^[0-9]+$ ]] && ((wval > 0)); then eff_workers="$wval"; fi
+    fi
+  done
+  cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+  if ! [[ "$cores" =~ ^[0-9]+$ ]] || ((cores < 1)); then cores=4; fi
+  worker_threads=$((cores / eff_workers))
+  if ((worker_threads < 2)); then worker_threads=2; fi
+  if ((worker_threads > 6)); then worker_threads=6; fi
   load_launcher_env
   rm -f "$STATE/launcher.exit" "$STATE/launcher.pid"
   printf 'running\n' >"$STATE/launcher.state"
   printf '0\n' >"$STATE/final_push_ok"
   date +%s >"$STATE/launch_epoch"
+  log "worker CPU thread caps: OMP=${OMP_NUM_THREADS:-$worker_threads} MKL=${MKL_NUM_THREADS:-$worker_threads} OPENBLAS=${OPENBLAS_NUM_THREADS:-$worker_threads} NUMEXPR=${NUMEXPR_NUM_THREADS:-$worker_threads} (cores=$cores workers=$eff_workers)"
   log "launching: python $LAUNCHER_REL ${args[*]}"
   (
     cd "$REPO"
     export PYTHONPATH="$REPO/src:$REPO/scripts" PYTHONUNBUFFERED=1
     # Strict FP32: TF32 is disabled at library level, whatever the framework flags say.
     export NVIDIA_TF32_OVERRIDE=0 MARS_TITAN_ALLOW_TF32=0
+    # Bound per-worker CPU BLAS/OpenMP pools to prevent multi-worker thread oversubscription.
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$worker_threads}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$worker_threads}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$worker_threads}"
+    export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$worker_threads}"
     unset TORCH_ALLOW_TF32_CUBLAS_OVERRIDE
     setsid nohup bash "$SELF_COPY" _run-launcher "$VENV/bin/python" "$LAUNCHER_REL" "${args[@]}" >>"$LAUNCHER_LOG" 2>&1 </dev/null &
   )
