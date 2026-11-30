@@ -21,7 +21,8 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,14 @@ from torch import nn
 from mars_titan.training.campaign_v13.queue import write_json_atomic
 
 _PART_RE = re.compile(r"^(?P<stream>.+)-(?P<seq>\d{6})\.jsonl\.gz$")
+_ACTIVE_STEP_TELEMETRY: ContextVar[StepTelemetry | None] = ContextVar(
+    "_ACTIVE_STEP_TELEMETRY", default=None
+)
+
+
+def active_step_telemetry() -> StepTelemetry | None:
+    """Return the currently installed `StepTelemetry` in this execution context (~50 ns)."""
+    return _ACTIVE_STEP_TELEMETRY.get()
 
 
 def _json_safe(value: Any) -> Any:
@@ -194,57 +203,112 @@ def _batched_l2_norms(
 class PhaseProfiler:
     """Zero-extra-sync phase timer (data_load / h2d / fwd / bwd / opt) sampled every N steps.
 
-    Records CUDA events ONLY on sampled steps (0 overhead on unsampled steps) and reads
-    `elapsed_time()` strictly AFTER StepTelemetry's single `packed.tolist()` sync so ZERO
-    additional host synchronization is ever introduced.
+    Records CUDA events ONLY on sampled steps (0 overhead on unsampled steps), accumulates all
+    multi-microbatch / ASAM / BPTT event pairs per phase, and reads `elapsed_time()` strictly
+    AFTER StepTelemetry's single `packed.tolist()` sync so ZERO additional host synchronization
+    is ever introduced.
     """
+
+    _MAX_PAIRS_PER_PHASE = 64
 
     def __init__(self, *, clock: Callable[[], float] = time.perf_counter) -> None:
         self._clock = clock
+        self._lock = threading.Lock()
         self._data_load_sum_ms = 0.0
         self._data_load_count = 0
         self._active_cuda = False
-        self._cuda_events: dict[str, tuple[Any, Any]] = {}
+        self._cuda_events: dict[str, list[tuple[Any, Any]]] = {}
         self._cpu_ms: dict[str, float] = {}
-        self._cpu_starts: dict[str, float] = {}
-        self._pending_start_ev: dict[str, Any] = {}
+        self._cpu_starts: dict[tuple[str, int], float] = {}
+        self._pending_start_ev: dict[tuple[str, int], tuple[Any, Any]] = {}
 
     def record_data_load(self, ms: float) -> None:
         val = float(ms)
         if math.isfinite(val) and val >= 0.0:
-            self._data_load_sum_ms += val
-            self._data_load_count += 1
+            with self._lock:
+                self._data_load_sum_ms += val
+                self._data_load_count += 1
 
-    def begin_phase(self, name: str, *, use_cuda_event: bool) -> None:
+    def begin_phase(
+        self,
+        name: str,
+        *,
+        use_cuda_event: bool,
+        stream: Any | None = None,
+    ) -> None:
+        tid = threading.get_ident()
         if use_cuda_event and torch.cuda.is_available():
             ev = torch.cuda.Event(enable_timing=True)
-            ev.record()
-            self._pending_start_ev[name] = ev
-            self._active_cuda = True
+            if stream is not None:
+                ev.record(stream)
+            else:
+                ev.record()
+            with self._lock:
+                self._pending_start_ev[(name, tid)] = (ev, stream)
+                self._active_cuda = True
         else:
-            self._cpu_starts[name] = float(self._clock())
+            now = float(self._clock())
+            with self._lock:
+                self._cpu_starts[(name, tid)] = now
 
-    def end_phase(self, name: str, *, use_cuda_event: bool) -> None:
-        if use_cuda_event and name in self._pending_start_ev:
-            ev0 = self._pending_start_ev.pop(name)
-            ev1 = torch.cuda.Event(enable_timing=True)
-            ev1.record()
-            self._cuda_events[name] = (ev0, ev1)
-        elif name in self._cpu_starts:
-            t0 = self._cpu_starts.pop(name)
-            self._cpu_ms[name] = self._cpu_ms.get(name, 0.0) + max(
-                0.0, (float(self._clock()) - t0) * 1000.0
-            )
+    def end_phase(
+        self,
+        name: str,
+        *,
+        use_cuda_event: bool,
+        stream: Any | None = None,
+    ) -> None:
+        tid = threading.get_ident()
+        key = (name, tid)
+        if use_cuda_event:
+            with self._lock:
+                pending = self._pending_start_ev.pop(key, None)
+            if pending is not None:
+                ev0, st0 = pending
+                ev1 = torch.cuda.Event(enable_timing=True)
+                target_stream = stream if stream is not None else st0
+                if target_stream is not None:
+                    ev1.record(target_stream)
+                else:
+                    ev1.record()
+                with self._lock:
+                    bucket = self._cuda_events.setdefault(name, [])
+                    if len(bucket) < self._MAX_PAIRS_PER_PHASE:
+                        bucket.append((ev0, ev1))
+                return
+        with self._lock:
+            t0 = self._cpu_starts.pop(key, None)
+        if t0 is not None:
+            dt_ms = max(0.0, (float(self._clock()) - t0) * 1000.0)
+            with self._lock:
+                self._cpu_ms[name] = self._cpu_ms.get(name, 0.0) + dt_ms
+
+    def reset_pending(self) -> None:
+        """Drop unharvested per-step phase events (e.g. on phase transition pretrain -> train)."""
+        with self._lock:
+            self._cuda_events.clear()
+            self._cpu_ms.clear()
+            self._cpu_starts.clear()
+            self._pending_start_ev.clear()
+            self._active_cuda = False
 
     def harvest(self, *, window_elapsed_s: float, window_steps: int) -> dict[str, Any]:
         """Collect timings (called strictly AFTER StepTelemetry's single stream sync)."""
-        data_load_ms = (
-            self._data_load_sum_ms / float(self._data_load_count)
-            if self._data_load_count > 0
-            else None
-        )
-        self._data_load_sum_ms = 0.0
-        self._data_load_count = 0
+        with self._lock:
+            data_load_ms = (
+                self._data_load_sum_ms / float(self._data_load_count)
+                if self._data_load_count > 0
+                else None
+            )
+            self._data_load_sum_ms = 0.0
+            self._data_load_count = 0
+            cuda_events = {k: list(v) for k, v in self._cuda_events.items()}
+            cpu_ms = dict(self._cpu_ms)
+            self._cuda_events.clear()
+            self._cpu_ms.clear()
+            self._cpu_starts.clear()
+            self._pending_start_ev.clear()
+            self._active_cuda = False
 
         phases: dict[str, float | None] = {
             "data_load_ms": round(data_load_ms, 3) if data_load_ms is not None else None,
@@ -255,21 +319,21 @@ class PhaseProfiler:
         }
         for key in ("h2d", "fwd", "bwd", "opt"):
             ms_val: float | None = None
-            if key in self._cuda_events:
-                ev0, ev1 = self._cuda_events[key]
-                with contextlib.suppress(RuntimeError):
-                    if ev1.query():
-                        ms_val = max(0.0, float(ev0.elapsed_time(ev1)))
-            elif key in self._cpu_ms:
-                ms_val = max(0.0, float(self._cpu_ms[key]))
+            pairs = cuda_events.get(key)
+            if pairs:
+                total_ms = 0.0
+                completed = 0
+                for ev0, ev1 in pairs:
+                    with contextlib.suppress(RuntimeError):
+                        if ev1.query():
+                            total_ms += max(0.0, float(ev0.elapsed_time(ev1)))
+                            completed += 1
+                if completed > 0:
+                    ms_val = total_ms
+            elif key in cpu_ms:
+                ms_val = max(0.0, float(cpu_ms[key]))
             if ms_val is not None:
                 phases[f"{key}_ms"] = round(ms_val, 3)
-
-        self._cuda_events.clear()
-        self._cpu_ms.clear()
-        self._cpu_starts.clear()
-        self._pending_start_ev.clear()
-        self._active_cuda = False
 
         compute_parts = [
             float(phases[k]) for k in ("fwd_ms", "bwd_ms", "opt_ms") if phases[k] is not None
@@ -312,12 +376,17 @@ class StepTelemetry:
         self._context: dict[str, Any] = dict(context or {})
         self._loss_class_specs = tuple(loss_classes)
         self.global_step = 0
+        self._last_opt_steps = 0
         self._installed = False
         self._handles: list[Any] = []
         self._model_handles: list[Any] = []
+        self._extra_fwd_handles: dict[int, list[Any]] = {}
         self._patched_inits: list[tuple[type, bool, Any]] = []
         self._orig_clip: Any = None
         self._clip_wrapper_fn: Any = None
+        self._orig_autograd_backward: Any = None
+        self._bwd_wrapper_fn: Any = None
+        self._ctx_token: Token[StepTelemetry | None] | None = None
         self._opt_states: dict[int, _OptState] = {}
         self._param_block: dict[int, str] = {}
         self._forwards = {"train": 0, "eval": 0}
@@ -337,25 +406,31 @@ class StepTelemetry:
         """Record CPU data-loading wait time in milliseconds (zero GPU sync)."""
         self.profiler.record_data_load(ms)
 
+    def _is_step_sampled(self, step_num: int) -> bool:
+        return step_num == 1 or step_num % self.every_n_steps == 0
+
     def _next_step_is_sampled(self) -> bool:
-        nxt = self.global_step + 1
-        return nxt == 1 or nxt % self.every_n_steps == 0
+        return self._is_step_sampled(self._last_opt_steps + 1)
 
-    def mark_h2d_start(self) -> None:
+    def mark_h2d_start(self, *, stream: Any | None = None) -> None:
         if self._installed and self._next_step_is_sampled():
-            self.profiler.begin_phase("h2d", use_cuda_event=torch.cuda.is_available())
+            self.profiler.begin_phase(
+                "h2d", use_cuda_event=torch.cuda.is_available(), stream=stream
+            )
 
-    def mark_h2d_end(self) -> None:
+    def mark_h2d_end(self, *, stream: Any | None = None) -> None:
         if self._installed:
-            self.profiler.end_phase("h2d", use_cuda_event=torch.cuda.is_available())
+            self.profiler.end_phase("h2d", use_cuda_event=torch.cuda.is_available(), stream=stream)
 
-    def mark_bwd_start(self) -> None:
+    def mark_bwd_start(self, *, stream: Any | None = None) -> None:
         if self._installed and self._next_step_is_sampled():
-            self.profiler.begin_phase("bwd", use_cuda_event=torch.cuda.is_available())
+            self.profiler.begin_phase(
+                "bwd", use_cuda_event=torch.cuda.is_available(), stream=stream
+            )
 
-    def mark_bwd_end(self) -> None:
+    def mark_bwd_end(self, *, stream: Any | None = None) -> None:
         if self._installed:
-            self.profiler.end_phase("bwd", use_cuda_event=torch.cuda.is_available())
+            self.profiler.end_phase("bwd", use_cuda_event=torch.cuda.is_available(), stream=stream)
 
     # ------------------------------------------------------------------ lifecycle
     def __enter__(self) -> StepTelemetry:
@@ -388,21 +463,51 @@ class StepTelemetry:
 
         self._clip_wrapper_fn = clip_wrapper
         torch.nn.utils.clip_grad_norm_ = clip_wrapper
+
+        self._orig_autograd_backward = torch.autograd.backward
+        orig_bwd = self._orig_autograd_backward
+
+        @functools.wraps(orig_bwd)
+        def backward_wrapper(*args: Any, **kwargs: Any) -> Any:
+            if self._installed and self._next_step_is_sampled():
+                use_cuda = torch.cuda.is_available()
+                self.profiler.begin_phase("bwd", use_cuda_event=use_cuda)
+                try:
+                    return orig_bwd(*args, **kwargs)
+                finally:
+                    self.profiler.end_phase("bwd", use_cuda_event=use_cuda)
+            return orig_bwd(*args, **kwargs)
+
+        self._bwd_wrapper_fn = backward_wrapper
+        torch.autograd.backward = backward_wrapper
+
         for spec in self._loss_class_specs:
             cls = _resolve_class(spec)
             if cls is not None:
                 self._patch_loss_class(cls)
+        self._ctx_token = _ACTIVE_STEP_TELEMETRY.set(self)
         self._installed = True
 
     def remove(self) -> None:
         if not self._installed:
             return
         self._installed = False
-        for handle in self._handles + self._model_handles:
+        if self._ctx_token is not None:
+            try:
+                _ACTIVE_STEP_TELEMETRY.reset(self._ctx_token)
+            except ValueError:
+                if _ACTIVE_STEP_TELEMETRY.get() is self:
+                    _ACTIVE_STEP_TELEMETRY.set(None)
+            self._ctx_token = None
+        extra_handles = [h for hs in self._extra_fwd_handles.values() for h in hs]
+        for handle in self._handles + self._model_handles + extra_handles:
             handle.remove()
         self._handles, self._model_handles = [], []
+        self._extra_fwd_handles.clear()
         if torch.nn.utils.clip_grad_norm_ is self._clip_wrapper_fn:
             torch.nn.utils.clip_grad_norm_ = self._orig_clip
+        if torch.autograd.backward is self._bwd_wrapper_fn:
+            torch.autograd.backward = self._orig_autograd_backward
         for cls, had_own, original in reversed(self._patched_inits):
             if had_own:
                 cls.__init__ = original  # type: ignore[method-assign]
@@ -415,7 +520,44 @@ class StepTelemetry:
 
     def set_context(self, **fields: Any) -> None:
         """Fields copied into every record (job_id, phase, epoch, candidate...)."""
+        prev_phase = self._context.get("phase")
         self._context.update(fields)
+        if "phase" in fields and fields["phase"] != prev_phase:
+            self._last_opt_steps = 0
+            self.profiler.reset_pending()
+
+    def attach_extra_fwd_module(self, module: nn.Module) -> None:
+        """Attach lightweight sampled `fwd` profiling hooks to an auxiliary module (e.g. JEPA)."""
+        key = id(module)
+        self.detach_extra_fwd_module(module)
+
+        def before_fwd(mod: nn.Module, _args: Any) -> None:
+            if mod.training and self._installed and self._next_step_is_sampled():
+                self.profiler.begin_phase("fwd", use_cuda_event=torch.cuda.is_available())
+
+        def after_fwd(mod: nn.Module, _args: Any, _out: Any) -> None:
+            if mod.training and self._installed:
+                self.profiler.end_phase("fwd", use_cuda_event=torch.cuda.is_available())
+
+        self._extra_fwd_handles[key] = [
+            module.register_forward_pre_hook(before_fwd),
+            module.register_forward_hook(after_fwd),
+        ]
+
+    def detach_extra_fwd_module(self, module: nn.Module) -> None:
+        """Remove `fwd` profiling hooks previously registered via `attach_extra_fwd_module`."""
+        handles = self._extra_fwd_handles.pop(id(module), ())
+        for handle in handles:
+            handle.remove()
+
+    @contextlib.contextmanager
+    def extra_fwd_module(self, module: nn.Module) -> Iterator[None]:
+        """Context-managed `attach_extra_fwd_module` / `detach_extra_fwd_module`."""
+        self.attach_extra_fwd_module(module)
+        try:
+            yield
+        finally:
+            self.detach_extra_fwd_module(module)
 
     # ------------------------------------------------------------------ module hooks
     def attach_model(self, model: nn.Module, **info: Any) -> None:
@@ -634,12 +776,13 @@ class StepTelemetry:
             return None
         state.steps += 1
         self.global_step += 1
+        self._last_opt_steps = state.steps
         phase = str(self._context.get("phase", "unknown"))
         by_opt = self._steps_by_phase.setdefault(phase, {})
         by_opt[state.name] = by_opt.get(state.name, 0) + 1
         if state.steps == 1:
             self._describe_optimizer(optimizer, state, phase)
-        if state.steps != 1 and state.steps % self.every_n_steps != 0:
+        if not self._is_step_sampled(state.steps):
             return None
         self._ensure_blocks(optimizer, state)
         assert state.block_names is not None and state.sample is not None

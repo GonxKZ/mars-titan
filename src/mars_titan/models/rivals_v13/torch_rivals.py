@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -15,7 +16,11 @@ import torch
 from torch import nn
 
 from mars_titan.models.rivals_v13 import common
-from mars_titan.models.rivals_v13.data import CausalWindowBuilder, epoch_order
+from mars_titan.models.rivals_v13.data import (
+    CausalWindowBuilder,
+    SessionFeatures,
+    epoch_order,
+)
 from mars_titan.models.rivals_v13.engine import Rival, RunContext
 from mars_titan.training.learning_hold import require_learning_allowed
 
@@ -60,11 +65,62 @@ class WindowTorchRival(Rival):
         self.nonfinite_losses = 0
         self._order: np.ndarray | None = None
         self._order_epoch = -1
+        self._prefetch_exec: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="rivals_prefetch")
+            if self.device.type == "cuda" and hasattr(ctx.source, "extract_raw_no_cache")
+            else None
+        )
+        self._prefetch_fut: Future[dict[int, tuple[SessionFeatures, bool]]] | None = None
         self._taus = torch.tensor(
             (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99),
             device=self.device,
             dtype=torch.float32,
         )
+
+    def _drain_prefetch(self, *, apply: bool, ignore_errors: bool = False) -> None:
+        fut = self._prefetch_fut
+        self._prefetch_fut = None
+        if fut is None:
+            return
+        if ignore_errors:
+            fut.cancel()
+            try:
+                fut.result()
+            except Exception:  # noqa: BLE001 - abandoned prefetch must never leak or mask cleanup
+                pass
+            return
+        result = fut.result()
+        if apply and result:
+            self.builder.stage_prefetched(result)
+
+    def _schedule_prefetch(self, next_index: int) -> None:
+        if self._prefetch_exec is None or self._prefetch_fut is not None:
+            return
+        needed = self.builder.uncached_window_indices(next_index)
+        if not needed:
+            return
+        src = self.ctx.source
+
+        def _worker(indices: list[int]) -> dict[int, tuple[SessionFeatures, bool]]:
+            return {idx: (src.extract_raw_no_cache(idx), False) for idx in indices}
+
+        self._prefetch_fut = self._prefetch_exec.submit(_worker, needed)
+
+    def close(self) -> None:
+        try:
+            self._drain_prefetch(apply=False, ignore_errors=True)
+        finally:
+            self.builder.clear_prefetched()
+            exec_pool = self._prefetch_exec
+            self._prefetch_exec = None
+            if exec_pool is not None:
+                exec_pool.shutdown(wait=True, cancel_futures=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- construction
     def build_model(self) -> nn.Module:
@@ -114,12 +170,7 @@ class WindowTorchRival(Rival):
     # ---- data
     def tensors(self, index: int) -> dict[str, torch.Tensor]:
         """Causal window of a session on the device: x [T, N, F + 1], ctx [T, M], labels."""
-        feats = self.ctx.source.get(index)
-        batch = self.builder.window_tensors(index)
-        nb = self.device.type == "cuda"
-        batch["y"] = torch.from_numpy(feats.y).to(self.device, non_blocking=nb)
-        batch["valid"] = torch.from_numpy(feats.valid).to(self.device, non_blocking=nb)
-        return batch
+        return self.builder.window_batch(index)
 
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         out = self.model.forward_full(batch["x"], market_ctx=batch["ctx"])
@@ -170,6 +221,8 @@ class WindowTorchRival(Rival):
         return int(self.n_train)
 
     def begin_epoch(self, epoch: int) -> None:
+        self._drain_prefetch(apply=False)
+        self.builder.clear_prefetched()
         self._order = epoch_order(
             self.n_train,
             seed=self.cfg.seed,
@@ -178,6 +231,8 @@ class WindowTorchRival(Rival):
             mode=self.cfg.train_order,
         )
         self._order_epoch = int(epoch)
+        if self.n_train > 0:
+            self._schedule_prefetch(self.train_lo + int(self._order[0]))
 
     def _set_lr(self) -> float:
         warm = min(1.0, (self.steps + 1) / self.warmup_steps) if self.warmup_steps > 0 else 1.0
@@ -194,11 +249,17 @@ class WindowTorchRival(Rival):
         if self._order is None or self._order_epoch != int(epoch):
             self.begin_epoch(epoch)
         assert self._order is not None
+        self._drain_prefetch(apply=True)
         index = self.train_lo + int(self._order[pos])
-        if int(self.ctx.source.get(index).valid.sum()) < MIN_VALID_ROWS:
+        if self.builder.session_valid_count(index) < MIN_VALID_ROWS:
+            if pos + 1 < self.n_train:
+                self._schedule_prefetch(self.train_lo + int(self._order[pos + 1]))
             return None
         common.assert_no_autocast(self.device)
         batch = self.tensors(index)
+        # Overlap CPU extraction of next session/window with GPU forward + backward + opt
+        if pos + 1 < self.n_train:
+            self._schedule_prefetch(self.train_lo + int(self._order[pos + 1]))
         self.model.train()
         self._set_lr()
         self.optimizer.zero_grad(set_to_none=True)
@@ -217,6 +278,8 @@ class WindowTorchRival(Rival):
 
     def end_epoch(self, epoch: int, improved: bool) -> dict[str, Any]:
         del epoch
+        self._drain_prefetch(apply=False)
+        self.builder.clear_prefetched()
         if improved:
             self.epochs_since_best = 0
         else:
@@ -228,6 +291,7 @@ class WindowTorchRival(Rival):
 
     # ---- inference
     def predict_session(self, index: int) -> dict[str, Any]:
+        self._drain_prefetch(apply=False)
         batch = self.tensors(index)
         self.model.eval()
         with torch.no_grad():

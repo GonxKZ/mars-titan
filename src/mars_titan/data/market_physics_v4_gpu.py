@@ -2925,30 +2925,39 @@ class ZeroCopySessionStore:
                     dst.copy_(src, non_blocking=False)
             return lead
 
+        from mars_titan.training.campaign_v13.telemetry import active_step_telemetry
+
         def _enqueue_slab_h2d(a0: int, a1: int, slot: int, lead: int) -> dict[str, torch.Tensor]:
-            gpu_slab: dict[str, torch.Tensor] = {}
-            s_lead = a1 - a0
-            if use_pinned:
-                bufs = self._pinned_slab_cache[slot]
-                for key in self._arrays:
-                    gpu_slab[key] = bufs[key][:lead].to(dev, non_blocking=True)
-                for skey in self._session_arrays:
-                    gpu_slab[skey] = bufs[skey][:s_lead].to(dev, non_blocking=True)
-                slot_events[slot].record(stream)
-                slot_in_flight[slot] = True
-            else:
-                if self.layout == "dense":
-                    for key, arr in self._arrays.items():
-                        gpu_slab[key] = _zero_copy_tensor(arr[a0:a1]).to(dev, non_blocking=True)
+            tel = active_step_telemetry()
+            if tel is not None:
+                tel.mark_h2d_start(stream=stream)
+            try:
+                gpu_slab: dict[str, torch.Tensor] = {}
+                s_lead = a1 - a0
+                if use_pinned:
+                    bufs = self._pinned_slab_cache[slot]
+                    for key in self._arrays:
+                        gpu_slab[key] = bufs[key][:lead].to(dev, non_blocking=True)
+                    for skey in self._session_arrays:
+                        gpu_slab[skey] = bufs[skey][:s_lead].to(dev, non_blocking=True)
+                    slot_events[slot].record(stream)
+                    slot_in_flight[slot] = True
                 else:
-                    assert self.session_offsets is not None
-                    r0 = int(self.session_offsets[a0])
-                    r1 = int(self.session_offsets[a1])
-                    for key, arr in self._arrays.items():
-                        gpu_slab[key] = _zero_copy_tensor(arr[r0:r1]).to(dev, non_blocking=True)
-                for skey, sarr in self._session_arrays.items():
-                    gpu_slab[skey] = _zero_copy_tensor(sarr[a0:a1]).to(dev, non_blocking=True)
-            return gpu_slab
+                    if self.layout == "dense":
+                        for key, arr in self._arrays.items():
+                            gpu_slab[key] = _zero_copy_tensor(arr[a0:a1]).to(dev, non_blocking=True)
+                    else:
+                        assert self.session_offsets is not None
+                        r0 = int(self.session_offsets[a0])
+                        r1 = int(self.session_offsets[a1])
+                        for key, arr in self._arrays.items():
+                            gpu_slab[key] = _zero_copy_tensor(arr[r0:r1]).to(dev, non_blocking=True)
+                    for skey, sarr in self._session_arrays.items():
+                        gpu_slab[skey] = _zero_copy_tensor(sarr[a0:a1]).to(dev, non_blocking=True)
+                return gpu_slab
+            finally:
+                if tel is not None:
+                    tel.mark_h2d_end(stream=stream)
 
         executor: ThreadPoolExecutor | None = None
         if use_pinned and len(slab_ranges) > 1:
@@ -3153,6 +3162,8 @@ class ZeroCopySessionStore:
         slot_events = [torch.cuda.Event(), torch.cuda.Event()]
         slot_in_flight = [False, False]
 
+        from mars_titan.training.campaign_v13.telemetry import active_step_telemetry
+
         def _stage_and_send(raw_i: int, slot: int) -> dict[str, torch.Tensor]:
             if use_pinned and slot_in_flight[slot]:
                 slot_events[slot].synchronize()
@@ -3163,32 +3174,39 @@ class ZeroCopySessionStore:
                 gaussian_rank_keys=eff_rank_tuple,
                 apply_missingness_featurizer=False,
             )
-            out_gpu: dict[str, torch.Tensor] = {}
-            bufs = staging[slot]
-            for key, src in cpu_batch.items():
+            tel = active_step_telemetry()
+            if tel is not None:
+                tel.mark_h2d_start(stream=stream)
+            try:
+                out_gpu: dict[str, torch.Tensor] = {}
+                bufs = staging[slot]
+                for key, src in cpu_batch.items():
+                    if use_pinned:
+                        n_t = src.shape[0]
+                        cap_n = max(max_n, n_t)
+                        prev = bufs.get(key)
+                        if (
+                            prev is None
+                            or prev.shape[0] < n_t
+                            or prev.shape[1:] != src.shape[1:]
+                            or prev.dtype != src.dtype
+                        ):
+                            prev = torch.empty(
+                                (cap_n, *src.shape[1:]), dtype=src.dtype, pin_memory=True
+                            )
+                            bufs[key] = prev
+                        dst = prev if n_t == prev.shape[0] else prev[:n_t]
+                        dst.copy_(src, non_blocking=False)
+                        out_gpu[key] = dst.to(dev, non_blocking=True)
+                    else:
+                        out_gpu[key] = src.to(dev, non_blocking=True)
                 if use_pinned:
-                    n_t = src.shape[0]
-                    cap_n = max(max_n, n_t)
-                    prev = bufs.get(key)
-                    if (
-                        prev is None
-                        or prev.shape[0] < n_t
-                        or prev.shape[1:] != src.shape[1:]
-                        or prev.dtype != src.dtype
-                    ):
-                        prev = torch.empty(
-                            (cap_n, *src.shape[1:]), dtype=src.dtype, pin_memory=True
-                        )
-                        bufs[key] = prev
-                    dst = prev if n_t == prev.shape[0] else prev[:n_t]
-                    dst.copy_(src, non_blocking=False)
-                    out_gpu[key] = dst.to(dev, non_blocking=True)
-                else:
-                    out_gpu[key] = src.to(dev, non_blocking=True)
-            if use_pinned:
-                slot_events[slot].record(stream)
-                slot_in_flight[slot] = True
-            return out_gpu
+                    slot_events[slot].record(stream)
+                    slot_in_flight[slot] = True
+                return out_gpu
+            finally:
+                if tel is not None:
+                    tel.mark_h2d_end(stream=stream)
 
         featurizer = self._get_missingness_featurizer() if eff_feat else None
         with torch.cuda.stream(stream):

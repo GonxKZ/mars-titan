@@ -290,13 +290,22 @@ class AsyncSessionPrefetcher:
         self.use_pinned = bool(use_pinned and device.type == "cuda")
 
     def _to_device_sync(self, batch: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in batch.items():
-            if isinstance(v, torch.Tensor):
-                out[k] = v.to(self.device, non_blocking=False)
-            else:
-                out[k] = v
-        return out
+        from mars_titan.training.campaign_v13.telemetry import active_step_telemetry
+
+        tel = active_step_telemetry()
+        if tel is not None:
+            tel.mark_h2d_start()
+        try:
+            out: dict[str, Any] = {}
+            for k, v in batch.items():
+                if isinstance(v, torch.Tensor):
+                    out[k] = v.to(self.device, non_blocking=False)
+                else:
+                    out[k] = v
+            return out
+        finally:
+            if tel is not None:
+                tel.mark_h2d_end()
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         it = iter(self.sessions)
@@ -318,33 +327,42 @@ class AsyncSessionPrefetcher:
         slot_events = [torch.cuda.Event(), torch.cuda.Event()]  # pragma: no cover
         slot_in_flight = [False, False]  # pragma: no cover
 
+        from mars_titan.training.campaign_v13.telemetry import active_step_telemetry
+
         def _stage(batch: dict[str, Any], slot: int) -> dict[str, Any]:  # pragma: no cover
             if self.use_pinned and slot_in_flight[slot]:
                 slot_events[slot].synchronize()
                 slot_in_flight[slot] = False
-            out_gpu: dict[str, Any] = {}
-            slabs = staging_slabs[slot]
-            for k, v in batch.items():
-                if isinstance(v, torch.Tensor):
-                    if self.use_pinned and not v.is_cuda:
-                        need = int(v.numel())
-                        skey = (k, v.dtype)
-                        slab = slabs.get(skey)
-                        if slab is None or int(slab.numel()) < need:
-                            cap = max(need, int(math.ceil(float(need) * 1.25)), 1)
-                            slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
-                            slabs[skey] = slab
-                        view = slab[:need].view(v.shape)
-                        view.copy_(v, non_blocking=False)
-                        out_gpu[k] = view.to(self.device, non_blocking=True)
+            tel = active_step_telemetry()
+            if tel is not None:
+                tel.mark_h2d_start(stream=stream)
+            try:
+                out_gpu: dict[str, Any] = {}
+                slabs = staging_slabs[slot]
+                for k, v in batch.items():
+                    if isinstance(v, torch.Tensor):
+                        if self.use_pinned and not v.is_cuda:
+                            need = int(v.numel())
+                            skey = (k, v.dtype)
+                            slab = slabs.get(skey)
+                            if slab is None or int(slab.numel()) < need:
+                                cap = max(need, int(math.ceil(float(need) * 1.25)), 1)
+                                slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
+                                slabs[skey] = slab
+                            view = slab[:need].view(v.shape)
+                            view.copy_(v, non_blocking=False)
+                            out_gpu[k] = view.to(self.device, non_blocking=True)
+                        else:
+                            out_gpu[k] = v.to(self.device, non_blocking=True)
                     else:
-                        out_gpu[k] = v.to(self.device, non_blocking=True)
-                else:
-                    out_gpu[k] = v
-            if self.use_pinned:
-                slot_events[slot].record(stream)
-                slot_in_flight[slot] = True
-            return out_gpu
+                        out_gpu[k] = v
+                if self.use_pinned:
+                    slot_events[slot].record(stream)
+                    slot_in_flight[slot] = True
+                return out_gpu
+            finally:
+                if tel is not None:
+                    tel.mark_h2d_end(stream=stream)
 
         slot = 0  # pragma: no cover
         with torch.cuda.stream(stream):  # pragma: no cover

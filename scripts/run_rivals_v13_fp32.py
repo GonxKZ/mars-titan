@@ -34,7 +34,7 @@ for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
 EXIT_DONE = 0
 EXIT_ERROR = 1
 EXIT_PAUSED = 3
-DATASET_ARMS = ("v13_moderno_2000", "v13_continuo_1926")
+DATASET_ARMS = ("v13_moderno_2000", "v13_continuo_1926", "v14_crypto_24x7")
 
 
 def _parse_option(raw: str) -> tuple[str, Any]:
@@ -59,7 +59,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="print one line per run found under --out-root (status, epochs, IC) and exit",
     )
     p.add_argument("--rival", choices=RIVAL_NAMES)
-    p.add_argument("--market", choices=("US", "CN"))
+    p.add_argument("--market", choices=("US", "CN", "CRYPTO"))
     p.add_argument("--dataset-arm", choices=DATASET_ARMS)
     p.add_argument("--data-root", help="folder that holds store/<MARKET>/{modern,century}")
     p.add_argument("--out-root", help="folder for runs, checkpoints, telemetry and archives")
