@@ -290,7 +290,7 @@ class WatcherConfig:
     session_prefix: str = ""
     extra_env: dict[str, str] = field(default_factory=dict)
     node_env: dict[str, dict[str, str]] = field(default_factory=dict)
-    new_retry_cap_seconds: float = 300.0
+    new_retry_seconds: float = 900.0
     dry_run: bool = False
     dry_run_complete_hours: float = 48.0
     dry_run_prepare_seconds: float = 1200.0
@@ -366,8 +366,8 @@ class WatcherConfig:
             r"^[A-Za-z0-9][A-Za-z0-9-]{0,15}$", self.session_prefix
         ):
             raise ValueError("session_prefix must match [A-Za-z0-9][A-Za-z0-9-]{0,15}")
-        if self.new_retry_cap_seconds < 60:
-            raise ValueError("new_retry_cap_seconds must be at least 60")
+        if self.new_retry_seconds < 300:
+            raise ValueError("new_retry_seconds must be at least 300 (no rapid allocation retries)")
 
 
 # ---------------------------------------------------------------------------
@@ -1029,9 +1029,10 @@ class Watcher:
             result = self.backend.new(name)
             if result.returncode != 0:
                 ns["new_attempts"] += 1
-                # A refused G4 is a capacity problem that clears without notice: keep asking
-                # often (measured 2026-11-30: 503 for 35 minutes, then granted).
-                delay = min(cfg.new_retry_cap_seconds, 120.0 * 2 ** (ns["new_attempts"] - 1))
+                # A refused G4 is a capacity problem that clears without notice (2026-11-30: 503
+                # for 35 minutes, then granted), but accounts have been flagged for rapid retry
+                # loops: ask again at a steady, slow pace and never in bursts.
+                delay = float(cfg.new_retry_seconds)
                 ns["next_attempt_epoch"] = now + delay
                 ns["last_error"] = result.last_line()
                 self.event(
@@ -1595,7 +1596,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="like --set-env for one node only (wins over --set-env)",
     )
     run.add_argument("--session-prefix", default="", help="Colab session name = prefix + node")
-    run.add_argument("--new-retry-cap-seconds", type=float, default=300.0)
+    run.add_argument(
+        "--new-retry-seconds",
+        type=float,
+        default=900.0,
+        help="pause after a refused allocation (steady pace; never below 300)",
+    )
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--dry-run-complete-hours", type=float, default=48.0)
     run.add_argument("--fail-fast", action="store_true")
@@ -1655,7 +1661,7 @@ def _command_run(args: argparse.Namespace) -> int:
         extra_env=_parse_pairs(args.set_env, str),
         node_env=_parse_node_pairs(args.set_node_env),
         session_prefix=args.session_prefix,
-        new_retry_cap_seconds=args.new_retry_cap_seconds,
+        new_retry_seconds=args.new_retry_seconds,
         dry_run=args.dry_run,
         dry_run_complete_hours=args.dry_run_complete_hours,
         fail_fast=args.fail_fast,

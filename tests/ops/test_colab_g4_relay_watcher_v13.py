@@ -800,19 +800,22 @@ def test_allocation_refusal_backs_off_and_costs_nothing(harness: Harness) -> Non
     assert sessions[0]["created_epoch"] - T0 >= 360.0
 
 
-def test_refused_allocations_are_retried_at_least_every_five_minutes(harness: Harness) -> None:
+def test_refused_allocations_are_retried_at_a_steady_slow_pace(harness: Harness) -> None:
     harness.scenario(
         {
-            "nodes": {"f1": {"new_refusals": 6}},
+            "nodes": {"f1": {"new_refusals": 4}},
             "default": {"prepare_s": 300, "outcome": "completed", "run_s": 600},
         }
     )
     watcher = harness.watcher(poll_seconds=120.0)
     assert watcher.run() == 0
-    assert len(harness.calls("new")) == 7
+    assert len(harness.calls("new")) == 5
     lines = (harness.state_dir / "events.jsonl").read_text().splitlines()
     refused = [e for e in map(json.loads, lines) if e.get("event") == "session_refused"]
-    assert [e["retry_in_s"] for e in refused] == [120, 240, 300, 300, 300, 300]
+    # No bursts and no exponential ramp-up: accounts were flagged for rapid retry loops.
+    assert [e["retry_in_s"] for e in refused] == [900, 900, 900, 900]
+    gaps = [b["epoch"] - a["epoch"] for a, b in zip(refused, refused[1:], strict=False)]
+    assert all(gap >= 900.0 for gap in gaps)
     assert len(watcher.state["nodes"]["f1"]["sessions"]) == 1
 
 
@@ -838,7 +841,7 @@ def test_node_env_and_session_prefix_reach_the_right_vm(harness: Harness) -> Non
         {"node_env": {"f1": {"PATH": "/tmp"}}},
         {"node_env": {"f1": {"V13_X": "a;b"}}},
         {"session_prefix": "bad prefix"},
-        {"new_retry_cap_seconds": 5.0},
+        {"new_retry_seconds": 60.0},
     ):
         with pytest.raises(ValueError):
             harness.config(nodes=["f1", "f3"], **bad).validate()
