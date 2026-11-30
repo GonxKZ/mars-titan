@@ -1907,3 +1907,8 @@ Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, 
 | `f2` | Escalera de tamaños V12.5 17 M → 4B en CN moderno, GPU sola (límite por tramo 9 h) | 1 | 255 CCU (≈ 20,8 h de entrenamiento) | solo CN moderno |
 
 - **Automatización (no depende de ninguna sesión abierta):** temporizador `v13-watcher-main` el lunes 30 a las 13:45 (crea las cuatro G4, prepara ≈ 11 min y entrena hacia las 14:00; si Colab niega una G4 reintenta cada 5 min como máximo; si el vigilante cae, systemd lo rearranca y continúa desde su estado); `v13-watcher-stop` el miércoles 2 a las 13:40 (parada ordenada con subida final); `v13-watcher-status` cada 20 min (instantánea en `dataset_v13_launch/logs/watcher_main_status.log`). Relevos cada 22,5 h. Para cancelar antes de las 13:45: `systemctl --user stop v13-watcher-main.timer`.
+
+### 22.13.34 Decisión de Gonzalo sobre la escalera de tamaños (30-nov, 08:47)
+
+- A la vista de la medida de 22.13.30 (7,27B no cabe en 96 GB en FP32 estricto), Gonzalo decide: **«lo hacemos sin 7B aún y dejamos hasta 4B»**. La sesión `f2` entrena la escalera **17 M → 135 M → 1,1B → 4B** (`--ladder-sizes S_17M,M_135M,L_1_1B,XL_4B`, opción nueva con test); el tamaño de 7,27B sigue definido en el código para cuando haya una GPU o un optimizador que lo permita.
+- Código definitivo en Drive para el lanzamiento: commit `14398d8d`, SHA-256 `5e72e0926596…` (sustituye al anotado en 22.13.33).
