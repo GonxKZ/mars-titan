@@ -70,14 +70,69 @@ from mars_titan.evaluation.master_38metrics_robustness_audit_v12 import (  # noq
 
 DEFAULT_CAMPAIGN_ROOT = Path("/home/gpic/.local/state/mars-titan/campaign_v13")
 DEFAULT_RIVALS_ROOT = Path("/home/gpic/.local/state/mars-titan/rivals_v13/runs/npz")
-DEFAULT_DATA_ROOT = Path("/home/gpic/.local/state/mars-titan/dataset_v13_launch")
+DEFAULT_DATA_ROOT = Path("/home/gpic/.local/state/mars-titan/dataset_v14_complete")
 DEFAULT_EXCLUDE_TOKENS: tuple[str, ...] = ("smoke", "dryrun", "dry_run", "cpu_checks")
 VALID_MARKETS: tuple[str, ...] = ("CN", "US", "CRYPTO")
 VALID_ARMS: tuple[str, ...] = ("moderno", "continuo")
 
+REQUIRED_44_METRICS: tuple[str, ...] = (
+    # Group A: Point Error (6)
+    "session_mae",
+    "pooled_mae",
+    "rmse",
+    "mse",
+    "oos_r2",
+    "mase",
+    # Group B: Classification & Calibration (11)
+    "directional_accuracy",
+    "precision",
+    "recall",
+    "f1_score",
+    "macro_f1",
+    "balanced_accuracy",
+    "mcc",
+    "auc_roc",
+    "log_loss",
+    "brier_score",
+    "ece",
+    # Group C: Cross-Sectional Alpha (4)
+    "rank_ic",
+    "icir",
+    "neutralized_ic",
+    "top_quintile_spread_bps",
+    # Group D: Economics & Risk (14)
+    "sharpe_1x",
+    "sharpe_2x",
+    "sharpe_3x",
+    "max_drawdown",
+    "cagr",
+    "sortino",
+    "win_rate",
+    "expectancy_bps",
+    "calmar",
+    "profit_factor",
+    "turnover",
+    "net_return_ann",
+    "jensens_alpha_ann",
+    "cvar_95",
+    # Group E: Uncertainty & Tail Backtesting (10 -> 45 total >= 44 required)
+    "crps",
+    "pinball_mean",
+    "pinaw_80",
+    "pinaw_90",
+    "picp_80",
+    "picp_90",
+    "var05_rate",
+    "var05_kupiec_p",
+    "var05_christoffersen_p",
+    "var05_cc_p",
+)
+
 _SEED_RE = re.compile(r"(?:__|_)(s(\d+))(?:__|_|$)")
 _NO_BLOCK_RE = re.compile(r"__NO_([A-Za-z0-9_.-]+?)(?:__|$)")
-_ARM_MODERN_RE = re.compile(r"(?:__|_)((?:v13_)?moderno(?:_2000)?|v10_modern_2000)(?:__|_|$)")
+_ARM_MODERN_RE = re.compile(
+    r"(?:__|_)((?:v13_)?moderno(?:_2000)?|v10_modern_2000|(?:v14_)?crypto_24x7)(?:__|_|$)"
+)
 _ARM_CONT_RE = re.compile(r"(?:__|_)((?:v13_)?continuo(?:_1926)?|v10_continuo_1926)(?:__|_|$)")
 
 
@@ -153,7 +208,7 @@ def _parse_campaign_stem(stem: str) -> tuple[str, str, str | None]:
         for tok in tokens[1:]:
             if tok.upper() in VALID_MARKETS:
                 break
-            if tok in VALID_ARMS or tok.startswith(("v13_", "v10_")):
+            if tok in VALID_ARMS or tok.startswith(("v14_", "v13_", "v10_", "crypto_24x7")):
                 break
             if re.fullmatch(r"s\d+", tok):
                 break
@@ -514,6 +569,13 @@ def _align_ev_to_ref(
                 return None
         else:
             e_s["is_crypto"] = ref_ic.copy()
+    if "investable" in ref_ev:
+        ref_inv = np.asarray(ref_ev["investable"], dtype=bool).reshape(-1)
+        if "investable" in e_s:
+            if np.asarray(e_s["investable"], dtype=bool).reshape(-1).shape != ref_inv.shape:
+                return None
+        else:
+            e_s["investable"] = ref_inv.copy()
     return e_s
 
 
@@ -524,7 +586,7 @@ def _eval_dict_from_aligned(
     y = np.asarray(ev_base["y"], dtype=np.float64)
     bounds_arr = np.asarray(ev_base["bounds"], dtype=np.int64)
     days = np.asarray(ev_base["day"], dtype=np.int64)
-    return {
+    out: dict[str, Any] = {
         "pred": np.nan_to_num(pred, nan=0.0, posinf=0.0, neginf=0.0),
         "y": np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0),
         "q": np.asarray(aligned_ev["q"], dtype=np.float64) if "q" in aligned_ev else None,
@@ -540,6 +602,11 @@ def _eval_dict_from_aligned(
         "nan_count": int(np.sum(~np.isfinite(pred))),
         "max_day": int(np.max(days)) if days.size else -1,
     }
+    if "is_crypto" in ev_base and ev_base["is_crypto"] is not None:
+        out["is_crypto"] = np.asarray(ev_base["is_crypto"], dtype=bool).reshape(-1)
+    if "investable" in ev_base and ev_base["investable"] is not None:
+        out["investable"] = np.asarray(ev_base["investable"], dtype=bool).reshape(-1)
+    return out
 
 
 def _worker_align_and_audit(
@@ -559,6 +626,13 @@ def _worker_align_and_audit(
     is_zero = mid == "Zero" or mid.startswith("Zero__")
     if is_zero:
         e_al = {k: np.asarray(v).copy() for k, v in e_a.items()}
+        if (
+            "q" not in e_al
+            or np.asarray(e_al["q"]).ndim != 2
+            or int(np.asarray(e_al["q"]).shape[1]) != 9
+        ):
+            # Exact Dirac-delta point distribution at 0.0 for Zero control (CRPS == MAE, 0 NaNs).
+            e_al["q"] = np.zeros((int(len(e_a["y"])), 9), dtype=np.float64)
         e_dict = _eval_dict_from_aligned(e_a, e_al)
         cfg_d: dict[str, Any] = {"note": "zero_control_unmodified"}
         q_xings = (
@@ -776,12 +850,678 @@ def _build_seed_stability_summary(
     return out
 
 
+_SESSION_PERTURB_KEYS: tuple[str, ...] = (
+    "prices",
+    "fundamentals",
+    "macro",
+    "news",
+    "charts",
+    "physics_v4",
+    "high_snr_context",
+    "exposures",
+    "rmt_loadings",
+)
+
+
+def _perturb_feature_tensor(
+    x: torch.Tensor,
+    *,
+    noise_sigma: float,
+    drop_rate: float,
+    gen: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    """Apply strict-FP32 cross-sectional Gaussian noise + feature dropout to a feature tensor."""
+    xt = torch.nan_to_num(x.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if noise_sigma > 0.0 and xt.numel() > 0:
+        if xt.ndim >= 2 and int(xt.shape[0]) >= 2:
+            col_std = xt.std(dim=0, keepdim=True).clamp_min(1e-4)
+        else:
+            col_std = xt.std().clamp_min(1e-4)
+        eps = torch.randn(xt.shape, generator=gen, dtype=torch.float32).to(device)
+        xt = xt + float(noise_sigma) * col_std * eps
+    if drop_rate > 0.0 and xt.numel() > 0:
+        keep = (torch.rand(xt.shape, generator=gen, dtype=torch.float32) >= float(drop_rate)).to(
+            device=device, dtype=torch.float32
+        )
+        xt = xt * keep
+    return xt
+
+
+class _SessionDictPerturbAdapter(torch.nn.Module):
+    """Protocol 9b strict-FP32 adapter for F1..F5, 3MEM, and OMNI session-dict checkpoints."""
+
+    input_mode = "session_dict"
+
+    def __init__(
+        self,
+        inner: torch.nn.Module,
+        *,
+        dims: Mapping[str, int],
+        handles: Sequence[Any] = (),
+    ) -> None:
+        super().__init__()
+        self.inner = inner
+        self.dims = {str(k): int(v) for k, v in dims.items()}
+        self._handles = list(handles)
+        self._state: Any = None
+
+    def init_perturbation_state(self) -> None:
+        from mars_titan.models.mmarrs.full_history_train import reset_episodic_buffers
+
+        self.inner.eval()
+        reset_episodic_buffers(self.inner)
+        if hasattr(self.inner, "reset_memory"):
+            self.inner.reset_memory()
+        self._state = None
+
+    def forward_perturbed_session(
+        self,
+        sess: Mapping[str, Any],
+        *,
+        noise_sigma: float,
+        drop_rate: float,
+        gen: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        from train_and_certify_5families_fp32 import (
+            _forward_model,
+            _session_to_dev,
+            _step_model_matured,
+        )
+
+        from mars_titan.models.mmarrs.granular_heads import infer_horizon_mask
+
+        b = _session_to_dev(sess, device)
+        for k in _SESSION_PERTURB_KEYS:
+            if k in b and isinstance(b[k], torch.Tensor) and b[k].is_floating_point():
+                b[k] = _perturb_feature_tensor(
+                    b[k],
+                    noise_sigma=noise_sigma,
+                    drop_rate=drop_rate,
+                    gen=gen,
+                    device=device,
+                )
+        if "physics_v4" in b:
+            b["physics"] = b["physics_v4"]
+        if "high_snr_context" in b:
+            b["context"] = b["high_snr_context"]
+        elif "context" in b and isinstance(b["context"], torch.Tensor):
+            b["context"] = _perturb_feature_tensor(
+                b["context"],
+                noise_sigma=noise_sigma,
+                drop_rate=drop_rate,
+                gen=gen,
+                device=device,
+            )
+
+        y_ret = b.get("target_returns")
+        if isinstance(y_ret, torch.Tensor):
+            inferred_hm = infer_horizon_mask(y_ret, 6)
+            raw_hm = b.get("horizon_mask")
+            if isinstance(raw_hm, torch.Tensor) and raw_hm.shape == inferred_hm.shape:
+                causal_hm = (
+                    raw_hm.to(device=inferred_hm.device, dtype=inferred_hm.dtype) * inferred_hm
+                )
+            else:
+                causal_hm = inferred_hm
+        else:
+            causal_hm = b.get("horizon_mask")
+
+        b_fwd = {k: v for k, v in b.items() if k not in ("target_valid_mask", "target_returns")}
+        if causal_hm is not None:
+            b_fwd["horizon_mask"] = causal_hm
+        out = _forward_model(self.inner, b_fwd, self._state)
+        alpha = out["alpha"].detach().float()
+        pred = alpha[:, 0] if alpha.ndim == 2 else alpha.reshape(-1)
+        if isinstance(y_ret, torch.Tensor):
+            self._state = _step_model_matured(
+                self.inner, out, batch=b_fwd, y_ret=y_ret, keep_grad=False
+            )
+        return pred
+
+
+class _RivalWindowPerturbAdapter(torch.nn.Module):
+    """Protocol 9b strict-FP32 adapter for `rivals_v13` window-torch & `master_official` ckpts."""
+
+    input_mode = "rivals_v13"
+
+    def __init__(
+        self,
+        inner: torch.nn.Module,
+        *,
+        rival_name: str,
+        lookback: int,
+        input_dim: int,
+        market_dim: int,
+        mode: str = "window_torch",
+    ) -> None:
+        super().__init__()
+        self.inner = inner
+        self.rival_name = str(rival_name)
+        self.lookback = max(1, int(lookback))
+        self.input_dim = int(input_dim)
+        self.market_dim = int(market_dim)
+        self.mode = str(mode)
+        self._history: list[tuple[np.ndarray, torch.Tensor, torch.Tensor]] = []
+
+    def init_perturbation_state(self) -> None:
+        self.inner.eval()
+        self._history = []
+
+    def _fit_width(self, t: torch.Tensor, target_dim: int) -> torch.Tensor:
+        got = int(t.shape[-1])
+        if got == target_dim:
+            return t
+        if got > target_dim:
+            return t[..., :target_dim]
+        pad = torch.zeros((*t.shape[:-1], target_dim - got), device=t.device, dtype=t.dtype)
+        return torch.cat([t, pad], dim=-1)
+
+    def forward_perturbed_session(
+        self,
+        sess: Mapping[str, Any],
+        *,
+        noise_sigma: float,
+        drop_rate: float,
+        gen: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        from mars_titan.models.rivals_v13.data import _extract_feature_and_ctx_arrays
+
+        x_np, ctx_np = _extract_feature_and_ctx_arrays(sess)
+        x_cur = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(device)
+        ctx_cur = torch.from_numpy(np.ascontiguousarray(ctx_np, dtype=np.float32)).to(device)
+        x_cur = _perturb_feature_tensor(
+            x_cur, noise_sigma=noise_sigma, drop_rate=drop_rate, gen=gen, device=device
+        )
+        ctx_cur = _perturb_feature_tensor(
+            ctx_cur, noise_sigma=noise_sigma, drop_rate=drop_rate, gen=gen, device=device
+        )
+        n_a = int(x_cur.shape[0])
+        if "asset_ids" in sess and isinstance(sess["asset_ids"], torch.Tensor):
+            ids_cur = sess["asset_ids"].detach().cpu().numpy().astype(np.int64).reshape(-1)
+        else:
+            ids_cur = np.arange(n_a, dtype=np.int64)
+
+        self._history.append((ids_cur, x_cur, ctx_cur))
+        if len(self._history) > self.lookback:
+            self._history = self._history[-self.lookback :]
+
+        t_len = len(self._history)
+        f_raw = int(x_cur.shape[-1])
+        x_win = torch.zeros((t_len, n_a, f_raw + 1), device=device, dtype=torch.float32)
+        ctx_list: list[torch.Tensor] = []
+        id_to_pos = {int(a): i for i, a in enumerate(ids_cur.tolist())}
+        for step_i, (h_ids, h_x, h_ctx) in enumerate(self._history):
+            if step_i == t_len - 1:
+                x_win[step_i, :, :f_raw] = h_x
+                x_win[step_i, :, f_raw] = 1.0
+            else:
+                src_idx: list[int] = []
+                dst_idx: list[int] = []
+                for j, aid in enumerate(h_ids.tolist()):
+                    dst = id_to_pos.get(int(aid))
+                    if dst is not None:
+                        src_idx.append(j)
+                        dst_idx.append(dst)
+                if src_idx:
+                    s_t = torch.as_tensor(src_idx, device=device, dtype=torch.long)
+                    d_t = torch.as_tensor(dst_idx, device=device, dtype=torch.long)
+                    x_win[step_i, d_t, :f_raw] = h_x[s_t]
+                    x_win[step_i, d_t, f_raw] = 1.0
+            ctx_list.append(h_ctx.reshape(-1))
+        ctx_win = torch.stack(ctx_list, dim=0)
+        x_win = self._fit_width(x_win, self.input_dim)
+        ctx_win = self._fit_width(ctx_win, self.market_dim)
+
+        if self.mode == "master_official":
+            stock = x_win.transpose(0, 1)  # [N, T, d_feat]
+            mkt_e = ctx_win.unsqueeze(0).expand(stock.shape[0], stock.shape[1], -1)
+            pred = self.inner(torch.cat([stock, mkt_e], dim=-1))
+            return pred.reshape(-1).float()
+
+        out = self.inner.forward_full(x_win, market_ctx=ctx_win)
+        return out["pred"][-1].reshape(-1).float()
+
+
+class _RivalRidgePerturbAdapter(torch.nn.Module):
+    """Protocol 9b strict-FP32 adapter for `rivals_v13` Ridge checkpoints."""
+
+    input_mode = "rivals_v13"
+
+    def __init__(
+        self,
+        *,
+        weights: torch.Tensor,
+        intercept: float,
+        mean: torch.Tensor,
+        std: torch.Tensor,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("weights", weights.float().reshape(-1))
+        self.register_buffer("mean", mean.float().reshape(-1))
+        self.register_buffer("std", std.float().reshape(-1).clamp_min(1e-6))
+        self.intercept = float(intercept)
+        self.input_dim = int(self.weights.numel())
+
+    def init_perturbation_state(self) -> None:
+        self.eval()
+
+    def forward_perturbed_session(
+        self,
+        sess: Mapping[str, Any],
+        *,
+        noise_sigma: float,
+        drop_rate: float,
+        gen: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        from mars_titan.models.rivals_v13.data import _extract_feature_and_ctx_arrays
+
+        x_np, ctx_np = _extract_feature_and_ctx_arrays(sess)
+        x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(device)
+        ctx_t = torch.from_numpy(np.ascontiguousarray(ctx_np, dtype=np.float32)).to(device)
+        ctx_b = ctx_t.reshape(1, -1).expand(x_t.shape[0], -1)
+        row = torch.cat([x_t, ctx_b], dim=-1)
+        row = _perturb_feature_tensor(
+            row, noise_sigma=noise_sigma, drop_rate=drop_rate, gen=gen, device=device
+        )
+        d_req = int(self.weights.numel())
+        if int(row.shape[-1]) > d_req:
+            row = row[:, :d_req]
+        elif int(row.shape[-1]) < d_req:
+            pad = torch.zeros((row.shape[0], d_req - int(row.shape[-1])), device=device)
+            row = torch.cat([row, pad], dim=-1)
+        z = ((row - self.mean) / self.std).clamp(-8.0, 8.0)
+        return (z @ self.weights + self.intercept).reshape(-1).float()
+
+
+def _infer_dims_from_session(sess: Mapping[str, Any]) -> dict[str, int]:
+    """Extract canonical `dims` dictionary from a V13/V14 session mapping."""
+
+    def _w(keys: tuple[str, ...], default: int) -> int:
+        for k in keys:
+            t = sess.get(k)
+            if isinstance(t, torch.Tensor) and t.ndim >= 1:
+                return int(t.shape[-1])
+        return int(default)
+
+    return {
+        "prices_dim": _w(("prices",), 24),
+        "fundamentals_dim": _w(("fundamentals",), 19),
+        "macro_dim": _w(("macro",), 18),
+        "news_dim": _w(("news",), 8),
+        "charts_dim": _w(("charts",), 16),
+        "physics_dim": _w(("physics_v4", "physics"), 48),
+        "context_dim": _w(("high_snr_context", "context"), 8),
+        "exposures_dim": _w(("exposures",), 4),
+        "rmt_dim": _w(("rmt_loadings",), 5),
+    }
+
+
+def _infer_dims_from_super_champion_sd(sd: Mapping[str, Any]) -> dict[str, int]:
+    """Best-effort inference of modality input widths from an F1..F5/OMNI state_dict."""
+    out: dict[str, int] = {
+        "prices_dim": 24,
+        "fundamentals_dim": 19,
+        "macro_dim": 18,
+        "news_dim": 8,
+        "charts_dim": 16,
+        "physics_dim": 48,
+        "context_dim": 8,
+        "exposures_dim": 4,
+        "rmt_dim": 5,
+    }
+    patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "prices_dim",
+            ("price_enc.0.weight", "prices_proj.weight", "modal_encoders.prices.0.weight"),
+        ),
+        (
+            "fundamentals_dim",
+            (
+                "fund_enc.0.weight",
+                "fundamentals_proj.weight",
+                "modal_encoders.fundamentals.0.weight",
+            ),
+        ),
+        ("macro_dim", ("macro_enc.0.weight", "macro_proj.weight", "modal_encoders.macro.0.weight")),
+        ("news_dim", ("news_enc.0.weight", "news_proj.weight", "modal_encoders.news.0.weight")),
+        (
+            "charts_dim",
+            ("chart_enc.0.weight", "charts_proj.weight", "modal_encoders.charts.0.weight"),
+        ),
+        (
+            "physics_dim",
+            ("physics_enc.0.weight", "physics_proj.weight", "modal_encoders.physics.0.weight"),
+        ),
+        (
+            "context_dim",
+            ("context_enc.0.weight", "context_proj.weight", "modal_encoders.context.0.weight"),
+        ),
+    )
+    for d_key, suffixes in patterns:
+        for k, v in sd.items():
+            if not isinstance(v, torch.Tensor) or v.ndim != 2:
+                continue
+            if any(k.endswith(suf) for suf in suffixes):
+                out[d_key] = int(v.shape[1])
+                break
+    return out
+
+
+def _infer_rival_dims_from_sd(
+    sd: Mapping[str, Any],
+    *,
+    rival_name: str,
+    receipt: Mapping[str, Any] | None,
+    ident: Mapping[str, Any],
+) -> tuple[int, int, int, float, int]:
+    """Return `(input_dim, market_dim, d_model, dropout, lookback)` for a `rivals_v13` ckpt."""
+    model_meta = dict(receipt.get("model") or {}) if isinstance(receipt, Mapping) else {}
+    lookback = int(model_meta.get("lookback") or ident.get("lookback") or 16)
+    d_model = int(model_meta.get("d_model") or ident.get("d_model") or 128)
+    dropout = float(
+        model_meta.get("dropout")
+        if model_meta.get("dropout") is not None
+        else (ident.get("dropout") if ident.get("dropout") is not None else 0.1)
+    )
+    in_dim = model_meta.get("input_dim") or model_meta.get("d_feat")
+    mkt_dim = model_meta.get("market_dim") or model_meta.get("d_gate_input")
+
+    if in_dim is None:
+        for cand_key in (
+            "in_proj.weight",
+            "input_proj.weight",
+            "feat_proj.weight",
+            "embed.weight",
+            "patch_proj.weight",
+            "layers.0.weight",
+            "rnn.weight_ih_l0",
+            "temporal_proj.weight",
+            "trend_linear.weight",
+            "seasonal_linear.weight",
+        ):
+            if cand_key in sd and isinstance(sd[cand_key], torch.Tensor):
+                t = sd[cand_key]
+                if cand_key in ("trend_linear.weight", "seasonal_linear.weight"):
+                    continue
+                if t.ndim == 2:
+                    in_dim = int(t.shape[1])
+                    if "d_model" not in model_meta and ident.get("d_model") is None:
+                        if cand_key == "rnn.weight_ih_l0":
+                            mult = 4 if rival_name == "lstm" else 3
+                            d_model = max(1, int(t.shape[0]) // mult)
+                        else:
+                            d_model = int(t.shape[0])
+                    break
+        if in_dim is None and "feat_head.0.weight" in sd:
+            in_dim = int(sd["feat_head.0.weight"].shape[1])
+        if in_dim is None and "trend_proj.weight" in sd:
+            in_dim = int(sd["trend_proj.weight"].shape[1])
+        if in_dim is None:
+            for k, v in sd.items():
+                if (
+                    isinstance(v, torch.Tensor)
+                    and v.ndim == 2
+                    and any(tok in k for tok in ("in_proj", "input_proj", "feat_proj", "embed"))
+                ):
+                    in_dim = int(v.shape[1])
+                    break
+    if in_dim is None:
+        raise ValueError(
+            f"Cannot infer input_dim for rivals_v13 checkpoint rival={rival_name!r} "
+            f"(keys={sorted(sd.keys())[:10]})"
+        )
+    if mkt_dim is None:
+        for mk_key in (
+            "market_gate.0.weight",
+            "market_proj.weight",
+            "gate.transform.weight",
+            "ctx_proj.weight",
+        ):
+            if mk_key in sd and isinstance(sd[mk_key], torch.Tensor) and sd[mk_key].ndim == 2:
+                mkt_dim = int(sd[mk_key].shape[1])
+                break
+    return int(in_dim), int(mkt_dim or 1), int(d_model), float(dropout), int(lookback)
+
+
 def load_v13_model_from_checkpoint(
     ckpt_path: Path,
     *,
     device: torch.device,
+    config_path: Path | None = None,
+    sample_session: Mapping[str, Any] | None = None,
+    tools_dir: str | Path | None = None,
 ) -> tuple[torch.nn.Module, dict[str, Any]]:
-    """Reconstruct and load a V12.5 / V12.6 / V12.7 strict-FP32 model from its `.best.pt` file."""
+    """Reconstruct & load strict-FP32 V12.5/6/7, F1..F5, 3MEM, OMNI, OR `rivals_v13` ckpts."""
+    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+
+    # 1. `rivals_v13` checkpoint (`schema == "rivals_v13_checkpoint_v1"` or identity+rival)
+    if isinstance(raw, Mapping) and (
+        str(raw.get("schema", "")).startswith("rivals_v13_checkpoint")
+        or ("identity" in raw and ("rival" in raw or ("weights" in raw and "mean" in raw)))
+    ):
+        ident = dict(raw.get("identity") or {})
+        rival_name = str(ident.get("rival", "")).strip().lower()
+        receipt_p = ckpt_path.parent.parent / "receipt.json"
+        receipt: dict[str, Any] | None = None
+        if receipt_p.is_file():
+            try:
+                receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                receipt = None
+
+        if rival_name == "ridge" or ("weights" in raw and "mean" in raw and "std" in raw):
+            adapter_r = _RivalRidgePerturbAdapter(
+                weights=torch.as_tensor(raw["weights"], dtype=torch.float32),
+                intercept=float(raw.get("intercept", 0.0)),
+                mean=torch.as_tensor(raw["mean"], dtype=torch.float32),
+                std=torch.as_tensor(raw["std"], dtype=torch.float32),
+            )
+            adapter_r = adapter_r.to(device=device, dtype=torch.float32).eval()
+            info_r = {
+                "arch": "rivals_v13:ridge",
+                "checkpoint_family": "rivals_v13",
+                "input_mode": "rivals_v13",
+                "rival_name": "ridge",
+                "d_in": int(adapter_r.input_dim),
+                "d_macro": 0,
+                "n_params": int(adapter_r.input_dim + 1),
+                "checkpoint": str(ckpt_path),
+            }
+            return adapter_r, info_r
+
+        rival_state = raw.get("rival")
+        if not isinstance(rival_state, Mapping) or "model" not in rival_state:
+            raise ValueError(
+                f"rivals_v13 checkpoint {ckpt_path} (rival={rival_name!r}) does not contain a "
+                "PyTorch neural state_dict under rival['model']"
+            )
+        sd_riv = rival_state["model"]
+        in_dim, mkt_dim, d_model, dropout, lookback = _infer_rival_dims_from_sd(
+            sd_riv, rival_name=rival_name, receipt=receipt, ident=ident
+        )
+        if rival_name == "master_official":
+            from mars_titan.models.rivals_v13.master_official import (
+                MasterOfficialRival,
+                load_official_master,
+            )
+
+            t_dir = (
+                str(tools_dir)
+                if tools_dir is not None
+                else "/home/gpic/.local/share/mars-titan/tools"
+            )
+            official_mod, _ = load_official_master(t_dir)
+            beta = float(
+                (receipt.get("model") or {}).get("beta")
+                if isinstance(receipt, Mapping) and isinstance(receipt.get("model"), Mapping)
+                else (ident.get("options") or {}).get("beta", MasterOfficialRival.default_beta)
+            )
+            inner_m: torch.nn.Module = official_mod.MASTER(
+                d_feat=in_dim,
+                d_model=d_model,
+                t_nhead=4,
+                s_nhead=2,
+                T_dropout_rate=dropout,
+                S_dropout_rate=dropout,
+                gate_input_start_index=in_dim,
+                gate_input_end_index=in_dim + mkt_dim,
+                beta=beta,
+            )
+            inner_m.load_state_dict(sd_riv, strict=True)
+            inner_m = inner_m.to(device=device, dtype=torch.float32).eval()
+            adapter_w = _RivalWindowPerturbAdapter(
+                inner_m,
+                rival_name=rival_name,
+                lookback=lookback,
+                input_dim=in_dim,
+                market_dim=mkt_dim,
+                mode="master_official",
+            )
+        else:
+            from mars_titan.models.baselines.master_cross_stock_sota import build_external_baseline
+            from mars_titan.models.rivals_v13.registry import get_spec
+
+            spec_riv = get_spec(rival_name)
+            if spec_riv.family != "window_torch":
+                raise ValueError(
+                    f"Unsupported rivals_v13 family={spec_riv.family!r} for Protocol 9b in "
+                    f"{ckpt_path}"
+                )
+            inner_m = build_external_baseline(
+                str(spec_riv.defaults["model_name"]),
+                input_dim=in_dim,
+                market_dim=mkt_dim,
+                d_model=d_model,
+                max_seq_len=lookback,
+                dropout=dropout,
+            )
+            inner_m.load_state_dict(sd_riv, strict=True)
+            inner_m = inner_m.to(device=device, dtype=torch.float32).eval()
+            adapter_w = _RivalWindowPerturbAdapter(
+                inner_m,
+                rival_name=rival_name,
+                lookback=lookback,
+                input_dim=in_dim,
+                market_dim=mkt_dim,
+                mode="window_torch",
+            )
+        adapter_w = adapter_w.to(device=device, dtype=torch.float32).eval()
+        info_w = {
+            "arch": f"rivals_v13:{rival_name}",
+            "checkpoint_family": "rivals_v13",
+            "input_mode": "rivals_v13",
+            "rival_name": rival_name,
+            "d_in": int(in_dim),
+            "d_macro": int(mkt_dim),
+            "lookback": int(lookback),
+            "n_params": int(sum(p.numel() for p in adapter_w.parameters())),
+            "checkpoint": str(ckpt_path),
+        }
+        return adapter_w, info_w
+
+    # Extract state_dict payload for F1..F5/OMNI or V12.5/6/7
+    if isinstance(raw, Mapping) and "best_sd" in raw and isinstance(raw["best_sd"], Mapping):
+        sd = raw["best_sd"]
+    elif (
+        isinstance(raw, Mapping)
+        and "model_state_dict" in raw
+        and isinstance(raw["model_state_dict"], Mapping)
+    ):
+        sd = raw["model_state_dict"]
+    elif isinstance(raw, Mapping) and "model_state" in raw:
+        sd = raw["model_state"]
+    else:
+        sd = raw
+    if not isinstance(sd, Mapping):
+        raise ValueError(f"Unsupported checkpoint payload in {ckpt_path}: {type(sd)}")
+
+    # 2. `F1..F5` / `3MEM` / `OMNI` super-champion checkpoint (sibling `config.json`)
+    cfg_p = Path(config_path) if config_path is not None else (ckpt_path.parent / "config.json")
+    cfg_json: dict[str, Any] | None = None
+    if cfg_p.is_file():
+        try:
+            parsed_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            if isinstance(parsed_cfg, dict) and (
+                "champion_id" in parsed_cfg or "spec" in parsed_cfg
+            ):
+                cfg_json = parsed_cfg
+        except Exception:  # noqa: BLE001
+            cfg_json = None
+
+    if cfg_json is not None:
+        from dataclasses import fields as dc_fields
+
+        from train_and_certify_5families_fp32 import (
+            SuperChampionSpec,
+            build_super_champion_model,
+            resolve_champion_spec,
+        )
+
+        mkt_cfg = str(cfg_json.get("market") or _detect_market(ckpt_path) or "US").upper()
+        spec_dict = cfg_json.get("spec")
+        if isinstance(spec_dict, Mapping):
+            valid_f = {f.name for f in dc_fields(SuperChampionSpec)}
+            spec_kw = {k: v for k, v in spec_dict.items() if k in valid_f}
+            spec_obj = SuperChampionSpec(**spec_kw)
+        else:
+            cid = str(cfg_json["champion_id"])
+            reg_cfg = str(cfg_json.get("regime") or f"{mkt_cfg}_2013")
+            spec_obj = resolve_champion_spec(cid, reg_cfg, mkt_cfg)
+
+        if isinstance(cfg_json.get("dims"), Mapping):
+            dims = {str(k): int(v) for k, v in cfg_json["dims"].items()}
+        elif sample_session is not None:
+            dims = _infer_dims_from_session(sample_session)
+        else:
+            dims = _infer_dims_from_super_champion_sd(sd)
+        inner_sc, handles = build_super_champion_model(
+            spec_obj,
+            market=mkt_cfg,
+            dims=dims,
+            hidden_dim=int(cfg_json.get("hidden_dim", 64)),
+            seed=int(cfg_json.get("seed", 42)),
+            is_cuda=(device.type == "cuda"),
+            tabm_k=int(cfg_json.get("tabm_k", 0)),
+            backbone_layers=int(cfg_json.get("backbone_layers", 0)),
+            memory_heads=int(cfg_json.get("memory_heads", 0)),
+            num_experts=int(cfg_json.get("num_experts", 0)),
+            wave6a_innovations=tuple(cfg_json.get("wave6a_innovations") or ()),
+            f5_variant_override=cfg_json.get("f5_variant_override"),
+            enable_wave7_noise_rejection=bool(cfg_json.get("enable_wave7_noise_rejection", False)),
+            enable_interloop=cfg_json.get("enable_interloop"),
+            interloop_k=cfg_json.get("interloop_k"),
+            enable_conscious=cfg_json.get("enable_conscious"),
+            enable_gauge=cfg_json.get("enable_gauge"),
+            enable_apex_synthesis=cfg_json.get("enable_apex_synthesis"),
+            enable_10tf_fusion=bool(cfg_json.get("enable_10tf_fusion", False)),
+            enable_obsessive_quant_toolkit=bool(
+                cfg_json.get("enable_obsessive_quant_toolkit", False)
+            ),
+            gross_floor=float(cfg_json.get("gross_floor", 0.50)),
+        )
+        inner_sc.load_state_dict(sd, strict=True)
+        inner_sc = inner_sc.to(device=device, dtype=torch.float32).eval()
+        adapter_sc = _SessionDictPerturbAdapter(inner_sc, dims=dims, handles=handles)
+        adapter_sc = adapter_sc.to(device=device, dtype=torch.float32).eval()
+        info_sc = {
+            "arch": f"{spec_obj.family}:{spec_obj.champion_id}",
+            "checkpoint_family": str(spec_obj.family),
+            "champion_id": str(spec_obj.champion_id),
+            "input_mode": "session_dict",
+            "d_in": None,
+            "dims": dims,
+            "d_macro": int(dims.get("macro_dim", 0)),
+            "n_params": int(sum(p.numel() for p in adapter_sc.parameters())),
+            "checkpoint": str(ckpt_path),
+            "config_path": str(cfg_p),
+        }
+        return adapter_sc, info_sc
+
+    # 3. Legacy `V12.5` / `V12.6` / `V12.7` flat-X checkpoints
     from run_v12_pareto_arena_and_gpu_train_fp32 import MarsTitanV12ParetoApexNet
 
     from mars_titan.models.mmarrs.dual_path_orthogonal_symplectic_v12_6 import (
@@ -791,11 +1531,6 @@ def load_v13_model_from_checkpoint(
         CompletePScalingLawConfig,
         MarsTitanScalableMoELoopNet,
     )
-
-    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
-    sd = raw["model_state"] if isinstance(raw, dict) and "model_state" in raw else raw
-    if not isinstance(sd, Mapping):
-        raise ValueError(f"Unsupported checkpoint payload in {ckpt_path}: {type(sd)}")
 
     def _infer_moe_cfg(prefix: str) -> tuple[CompletePScalingLawConfig, int, int]:
         d_model, d_in = (int(x) for x in sd[f"{prefix}in_proj.weight"].shape)
@@ -858,6 +1593,8 @@ def load_v13_model_from_checkpoint(
     model = model.to(device=device, dtype=torch.float32).eval()
     info = {
         "arch": arch_name,
+        "checkpoint_family": "V12",
+        "input_mode": "flat_x",
         "d_in": d_in,
         "d_macro": d_macro,
         "n_params": int(sum(p.numel() for p in model.parameters())),
@@ -922,6 +1659,8 @@ def run_real_input_x_perturbation(
     Perturbs raw input feature tensors `X` BEFORE forward inference (Gaussian noise scaled to each
     feature's cross-sectional std + random feature dropout), measuring exact RankIC, Net Sharpe 1x,
     MAE, prediction correlation vs clean pass, retention %, and NaN count.
+    Supports V12.5/6/7 flat-X models, F1..F5/3MEM/OMNI session-dict adapters, and `rivals_v13`
+    window/official/ridge adapters.
     """
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -941,29 +1680,50 @@ def run_real_input_x_perturbation(
         if d_i >= SEALED_HOLDOUT_EPOCH_DAY:
             raise ValueError(f"SEALED 2024+ HOLDOUT VIOLATION in input-X session day={d_i}")
 
-    ppy = 252.0 if market in ("CN", "US") else 365.0
+    ppy = 252.0 if str(market).strip().upper() in ("CN", "US") else 365.0
+    use_session_adapter = hasattr(model, "forward_perturbed_session")
 
     def _run_pass(noise_sigma: float, drop_rate: float, run_seed: int) -> dict[str, Any]:
         gen = torch.Generator(device="cpu")
         gen.manual_seed(run_seed)
-        mem_bank = model.init_memory_bank() if hasattr(model, "init_memory_bank") else None
+        if hasattr(model, "init_perturbation_state"):
+            model.init_perturbation_state()
+        mem_bank = (
+            model.init_memory_bank()
+            if (not use_session_adapter and hasattr(model, "init_memory_bank"))
+            else None
+        )
         preds_l, ys_l, vols_l, advs_l, aids_l = [], [], [], [], []
+        ics_l: list[np.ndarray] = []
+        invs_l: list[np.ndarray] = []
+        has_any_ic = False
+        has_any_inv = False
         bounds: list[tuple[int, int]] = []
         off = 0
         nan_count = 0
         with torch.no_grad():
             for s in sess_list:
-                x, mac = _extract_input_x_and_macro(s, device)
-                if noise_sigma > 0.0:
-                    col_std = x.std(dim=0, keepdim=True).clamp_min(1e-4)
-                    eps = torch.randn(x.shape, generator=gen, dtype=torch.float32).to(device)
-                    x = x + float(noise_sigma) * col_std * eps
-                if drop_rate > 0.0:
-                    keep = (
-                        torch.rand(x.shape, generator=gen, dtype=torch.float32) >= float(drop_rate)
-                    ).to(device=device, dtype=torch.float32)
-                    x = x * keep
-                p_t = _model_forward_pred(model, x, mac, s, mem_bank)
+                if use_session_adapter:
+                    p_t = model.forward_perturbed_session(
+                        s,
+                        noise_sigma=float(noise_sigma),
+                        drop_rate=float(drop_rate),
+                        gen=gen,
+                        device=device,
+                    )
+                else:
+                    x, mac = _extract_input_x_and_macro(s, device)
+                    if noise_sigma > 0.0:
+                        col_std = x.std(dim=0, keepdim=True).clamp_min(1e-4)
+                        eps = torch.randn(x.shape, generator=gen, dtype=torch.float32).to(device)
+                        x = x + float(noise_sigma) * col_std * eps
+                    if drop_rate > 0.0:
+                        keep = (
+                            torch.rand(x.shape, generator=gen, dtype=torch.float32)
+                            >= float(drop_rate)
+                        ).to(device=device, dtype=torch.float32)
+                        x = x * keep
+                    p_t = _model_forward_pred(model, x, mac, s, mem_bank)
                 nan_count += int((~torch.isfinite(p_t)).sum().item())
                 p_np = (
                     torch.nan_to_num(p_t, nan=0.0)
@@ -998,11 +1758,40 @@ def run_real_input_x_perturbation(
                     if "asset_ids" in s
                     else np.arange(n_a, dtype=np.int64)
                 )
+                if "is_crypto" in s and s["is_crypto"] is not None:
+                    ic_raw = s["is_crypto"]
+                    ic_np = (
+                        ic_raw.detach().cpu().numpy().astype(bool).reshape(-1)
+                        if isinstance(ic_raw, torch.Tensor)
+                        else np.asarray(ic_raw, dtype=bool).reshape(-1)
+                    )
+                    if int(ic_np.size) == n_a:
+                        has_any_ic = True
+                    else:
+                        ic_np = np.zeros(n_a, dtype=bool)
+                else:
+                    ic_np = np.zeros(n_a, dtype=bool)
+                inv_raw = s.get("is_investable_liq", s.get("investable"))
+                if inv_raw is not None:
+                    inv_np = (
+                        inv_raw.detach().cpu().numpy().astype(bool).reshape(-1)
+                        if isinstance(inv_raw, torch.Tensor)
+                        else np.asarray(inv_raw, dtype=bool).reshape(-1)
+                    )
+                    if int(inv_np.size) == n_a:
+                        has_any_inv = True
+                    else:
+                        inv_np = np.ones(n_a, dtype=bool)
+                else:
+                    inv_np = np.ones(n_a, dtype=bool)
+
                 preds_l.append(p_np)
                 ys_l.append(y_np)
                 vols_l.append(v_np)
                 advs_l.append(a_np)
                 aids_l.append(id_np)
+                ics_l.append(ic_np)
+                invs_l.append(inv_np)
                 bounds.append((off, off + n_a))
                 off += n_a
 
@@ -1019,6 +1808,8 @@ def run_real_input_x_perturbation(
             aid=aid_all,
             bounds=bounds,
             market=market,
+            is_crypto=np.concatenate(ics_l) if has_any_ic else None,
+            investable=np.concatenate(invs_l) if has_any_inv else None,
         )
         ic_m = float(np.nanmean(port["sess_ic"]))
         sd_r = float(np.std(port["net_1x"], ddof=1)) if len(port["net_1x"]) >= 2 else 0.0
@@ -1089,28 +1880,188 @@ def _load_matching_v13_eval_sessions(
     market: str,
     arm: str,
     data_root: Path,
-    expected_d_in: int,
+    expected_d_in: int | None = None,
+    input_mode: str = "flat_x",
+    expected_dims: Mapping[str, int] | None = None,
 ) -> tuple[Any, str]:
-    """Load v13 eval sessions matching checkpoint `d_in` (`verified` vs `none` blocks)."""
-    from run_dgx_500m_1b_all_sessions_fp32 import _extract_session_x
-
+    """Load V13/V14 eval sessions matching checkpoint input contract (`verified` vs `none`)."""
     from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
 
-    arm_ds = "v13_moderno_2000" if arm == "moderno" else "v13_continuo_1926"
+    mkt_u = str(market).strip().upper()
+    if mkt_u == "CRYPTO":
+        arm_ds = "v14_crypto_24x7"
+    elif arm == "moderno":
+        arm_ds = "v13_moderno_2000"
+    else:
+        arm_ds = "v13_continuo_1926"
+
     for mode_label, transforms in (
-        ("verified_blocks", list(build_block_transforms(market, data_root))),
+        ("verified_blocks", list(build_block_transforms(mkt_u, data_root))),
         ("no_blocks", []),
     ):
-        splits = load_v13_splits(market, arm_ds, data_root, transforms=transforms)
+        splits = load_v13_splits(mkt_u, arm_ds, data_root, transforms=transforms)
         ev_s = splits["eval"]
         if len(ev_s) == 0:
             continue
-        d_got = int(_extract_session_x(ev_s[0], torch.device("cpu")).shape[-1])
-        if d_got == expected_d_in:
-            return ev_s, mode_label
+        s0 = ev_s[0]
+        if input_mode == "session_dict":
+            if expected_dims is not None and "physics_dim" in expected_dims:
+                got_dims = _infer_dims_from_session(s0)
+                if got_dims["physics_dim"] == int(expected_dims["physics_dim"]):
+                    return ev_s, mode_label
+            else:
+                return ev_s, mode_label
+        elif input_mode == "rivals_v13":
+            if expected_d_in is None:
+                return ev_s, mode_label
+            from mars_titan.models.rivals_v13.data import _extract_feature_and_ctx_arrays
+
+            x_np, ctx_np = _extract_feature_and_ctx_arrays(s0)
+            f_raw = int(x_np.shape[-1])
+            c_raw = int(ctx_np.shape[-1])
+            if expected_d_in in (f_raw + 1, f_raw, f_raw + c_raw):
+                return ev_s, mode_label
+        else:
+            from run_dgx_500m_1b_all_sessions_fp32 import _extract_session_x
+
+            d_got = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
+            if expected_d_in is None or d_got == int(expected_d_in):
+                return ev_s, mode_label
     raise ValueError(
-        f"Could not match checkpoint d_in={expected_d_in} for {market}/{arm} under {data_root}"
+        f"Could not match checkpoint (mode={input_mode!r}, d_in={expected_d_in}, "
+        f"dims={expected_dims}) for {mkt_u}/{arm_ds} under {data_root}"
     )
+
+
+def validate_strict_all_models_coverage(
+    market_arms_out: Mapping[str, Mapping[str, Any]],
+    discovered: Mapping[tuple[str, str], Mapping[str, Sequence[DiscoveredRun]]] | None = None,
+    *,
+    required_metrics: Sequence[str] = REQUIRED_44_METRICS,
+) -> dict[str, Any]:
+    """Fail-closed 100% 44-metric coverage validator across ALL families/models/variations/rivals.
+
+    Verifies:
+      - Zero skipped models across every discovered `(market, arm)` bucket.
+      - 100% of discovered `ours` + `rivals` runs are present in `our_models` / `external_rivals`.
+      - Every audited model has 0 NaNs, 0 quantile crossings, and 100% finite values across ALL
+        `required_metrics` (45 metrics >= 44 required).
+      - On mixed Equity+Crypto arms, ALL 3 views (`unified`, `equities_only`, `crypto_only`) cover
+        100% of audited models with 100% finite `required_metrics`.
+    """
+    violations: list[str] = []
+    per_arm_summary: dict[str, Any] = {}
+    req = tuple(required_metrics)
+
+    def _check_metrics_dict(
+        label: str,
+        m42: Mapping[str, Any],
+    ) -> int:
+        missing_or_nan: list[str] = []
+        for mk in req:
+            val = m42.get(mk)
+            if val is None or not math.isfinite(float(val)):
+                missing_or_nan.append(mk)
+        if missing_or_nan:
+            violations.append(
+                f"{label}: missing/non-finite metrics ({len(missing_or_nan)}): {missing_or_nan[:8]}"
+            )
+        return len(missing_or_nan)
+
+    if discovered is not None:
+        for (mkt, arm), buckets in sorted(discovered.items()):
+            n_exp = len(buckets.get("ours", ())) + len(buckets.get("rivals", ()))
+            arm_key = f"{mkt}__{arm}"
+            if n_exp > 0 and arm_key not in market_arms_out:
+                violations.append(
+                    f"{arm_key}: discovered {n_exp} runs but market_arm missing from output"
+                )
+
+    total_models_checked = 0
+    for arm_key, adata in sorted(market_arms_out.items()):
+        manifest = adata.get("alignment_manifest") or {}
+        skipped = list(manifest.get("skipped") or [])
+        if skipped:
+            violations.append(
+                f"{arm_key}: {len(skipped)} skipped model(s): "
+                f"{[s.get('model_id') for s in skipped[:8]]}"
+            )
+
+        ours_aud = list(adata.get("our_models") or [])
+        riv_aud = list(adata.get("external_rivals") or [])
+        all_aud = ours_aud + riv_aud
+        total_models_checked += len(all_aud)
+
+        audited_ids = {str(r["model_id"]) for r in all_aud}
+        if discovered is not None:
+            mkt_s, arm_s = str(adata.get("market", "")), str(adata.get("arm", ""))
+            disc_b = discovered.get((mkt_s, arm_s))
+            if disc_b is not None:
+                exp_ids = {
+                    str(r.model_id)
+                    for r in (list(disc_b.get("ours", ())) + list(disc_b.get("rivals", ())))
+                }
+                missing_ids = sorted(exp_ids - audited_ids)
+                if missing_ids:
+                    violations.append(
+                        f"{arm_key}: {len(missing_ids)} discovered model(s) not audited: "
+                        f"{missing_ids[:8]}"
+                    )
+
+        if int(adata.get("total_nan_count", 0)) != 0:
+            violations.append(f"{arm_key}: total_nan_count={adata.get('total_nan_count')} != 0")
+        if int(adata.get("total_quantile_crossings", 0)) != 0:
+            violations.append(
+                f"{arm_key}: total_quantile_crossings={adata.get('total_quantile_crossings')} != 0"
+            )
+
+        arm_bad_metrics = 0
+        for row in all_aud:
+            mid = str(row["model_id"])
+            m42 = row.get("metrics_42") or {}
+            arm_bad_metrics += _check_metrics_dict(f"{arm_key}/{mid}[unified]", m42)
+
+        views_checked = ["unified"]
+        acb = adata.get("asset_class_breakdown")
+        if isinstance(acb, Mapping) and acb.get("has_mixed_equity_crypto"):
+            slices = acb.get("slices") or {}
+            for sk in ("equities_only", "crypto_only"):
+                views_checked.append(sk)
+                sdata = slices.get(sk)
+                if not isinstance(sdata, Mapping):
+                    violations.append(f"{arm_key}: missing mixed-market slice {sk!r}")
+                    continue
+                s_rows = list(sdata.get("our_models") or []) + list(
+                    sdata.get("external_rivals") or []
+                )
+                s_ids = {str(r["model_id"]) for r in s_rows}
+                miss_slice = sorted(audited_ids - s_ids)
+                if miss_slice:
+                    violations.append(
+                        f"{arm_key}/{sk}: {len(miss_slice)} model(s) missing from slice: "
+                        f"{miss_slice[:8]}"
+                    )
+                for row in s_rows:
+                    arm_bad_metrics += _check_metrics_dict(
+                        f"{arm_key}/{row['model_id']}[{sk}]", row.get("metrics_42") or {}
+                    )
+
+        per_arm_summary[arm_key] = {
+            "n_models_checked": len(all_aud),
+            "n_skipped": len(skipped),
+            "n_required_metrics": len(req),
+            "n_metric_failures": arm_bad_metrics,
+            "views_checked": views_checked,
+        }
+
+    return {
+        "passed": len(violations) == 0,
+        "n_required_metrics": len(req),
+        "total_models_checked": total_models_checked,
+        "n_violations": len(violations),
+        "violations": violations,
+        "per_arm": per_arm_summary,
+    }
 
 
 def audit_v13_market_arm(
@@ -1265,6 +2216,25 @@ def audit_v13_market_arm(
         for _, _, e_item in ours_aligned + rivals_aligned:
             if "is_crypto" not in e_item:
                 e_item["is_crypto"] = canonical_ic.copy()
+
+    # Propagate canonical `investable` weighting gate mask across aligned runs on the exact same
+    # `(bounds, aid, day)` grid if `ref_ev` or a legacy rival NPZ lacked `ev_investable`.
+    canonical_inv: np.ndarray | None = None
+    if "investable" in ref_ev and ref_ev["investable"] is not None:
+        canonical_inv = np.asarray(ref_ev["investable"], dtype=bool).reshape(-1)
+    else:
+        n_ref = int(len(ref_ev["y"]))
+        for _, _, e_cand in ours_aligned + rivals_aligned:
+            if "investable" in e_cand and e_cand["investable"] is not None:
+                cand_inv = np.asarray(e_cand["investable"], dtype=bool).reshape(-1)
+                if cand_inv.shape[0] == n_ref:
+                    canonical_inv = cand_inv
+                    ref_ev["investable"] = canonical_inv.copy()
+                    break
+    if canonical_inv is not None:
+        for _, _, e_item in ours_aligned + rivals_aligned:
+            if "investable" not in e_item:
+                e_item["investable"] = canonical_inv.copy()
 
     # Deduplicate ensemble candidates by `base_model_id` (1 entry per distinct architecture)
     dedup_ens: dict[str, tuple[dict[str, np.ndarray], dict[str, np.ndarray], set[int]]] = {}
@@ -1764,12 +2734,23 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional directory to save re-aligned NPZs (never mutates original pre NPZs)",
     )
-    parser.add_argument("--markets", default="CN,US", help="Comma-separated markets (CN,US)")
+    parser.add_argument(
+        "--markets", default="CN,US", help="Comma-separated markets (CN,US[,CRYPTO])"
+    )
     parser.add_argument("--arms", default="moderno,continuo", help="Comma-separated arms")
     parser.add_argument(
         "--workers", type=int, default=6, help="CPU worker processes for re-alignment"
     )
     parser.add_argument("--run-all-robustness", action="store_true")
+    parser.add_argument(
+        "--strict-all-models",
+        action="store_true",
+        help=(
+            "Fail-closed assertion requiring 100%% of discovered families/models/variations/"
+            "V12/OMNI/rivals to audit with 0 skipped, 0 NaNs, 0 crossings, and all 44+ canonical "
+            "metrics finite across Unified + Equities-only + Crypto-only views."
+        ),
+    )
     parser.add_argument(
         "--perturb-ckpt",
         action="append",
@@ -1830,6 +2811,17 @@ def main(argv: list[str] | None = None) -> int:
         if res is not None:
             market_arms_out[f"{mkt}__{arm}"] = res
 
+    strict_coverage_audit = validate_strict_all_models_coverage(
+        market_arms_out,
+        discovered=discovered,
+    )
+    if bool(ns.strict_all_models) and not strict_coverage_audit["passed"]:
+        raise RuntimeError(
+            "FAIL-CLOSED --strict-all-models COVERAGE VIOLATION "
+            f"({strict_coverage_audit['n_violations']} issue(s)): "
+            + "; ".join(strict_coverage_audit["violations"][:10])
+        )
+
     # Protocol 3: Cross-Market & Multi-Arm Generalization Summary
     cross_market_p3: dict[str, Any] = {}
     for arm_key, adata in sorted(market_arms_out.items()):
@@ -1864,6 +2856,7 @@ def main(argv: list[str] | None = None) -> int:
             "var05_rate": m42.get("var05_rate"),
             "var05_kupiec_p": m42.get("var05_kupiec_p"),
             "var05_christoffersen_p": m42.get("var05_christoffersen_p"),
+            "var05_cc_p": m42.get("var05_cc_p"),
         }
         acb_a = adata.get("asset_class_breakdown")
         if isinstance(acb_a, Mapping) and acb_a.get("has_mixed_equity_crypto"):
@@ -1901,7 +2894,9 @@ def main(argv: list[str] | None = None) -> int:
                 market=ck_mkt,
                 arm=ck_arm,
                 data_root=data_root,
-                expected_d_in=int(info["d_in"]),
+                expected_d_in=info.get("d_in"),
+                input_mode=str(info.get("input_mode", "flat_x")),
+                expected_dims=info.get("dims"),
             )
             p9_res = run_real_input_x_perturbation(
                 model,
@@ -1929,6 +2924,7 @@ def main(argv: list[str] | None = None) -> int:
         "strict_fp32": True,
         "allow_tf32": False,
         "sealed_holdout_verified_lt_2024": True,
+        "strict_coverage_audit": strict_coverage_audit,
         "protocol_3_cross_market_generalization": cross_market_p3,
         "protocol_9b_real_input_x_perturbation": p9b_out,
         "market_arms": market_arms_out,
@@ -1946,6 +2942,7 @@ def main(argv: list[str] | None = None) -> int:
         "wall_sec": payload["wall_sec"],
         "strict_fp32": True,
         "sealed_holdout_verified_lt_2024": True,
+        "strict_coverage_audit": strict_coverage_audit,
         "protocol_3_cross_market_generalization": cross_market_p3,
         "protocol_9b_real_input_x_perturbation": p9b_out,
         "market_arm_scoreboards": {

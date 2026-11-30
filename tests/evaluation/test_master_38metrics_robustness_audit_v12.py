@@ -188,9 +188,9 @@ def test_p0_2_var05_low_rank_exposures_auto_fallback_to_ewma_portfolio() -> None
     # 4 observed exposures + 4 UNOBSERVED latent sector factors driving cross-stock correlation
     exp_k4 = rng.standard_normal((n, 4)).astype(np.float64)
     exp_k8 = rng.standard_normal((n, 8)).astype(np.float64)
-    assert resolve_var_cov_mode(exp_k4, var_cov_mode="auto") == "ewma_portfolio"
+    assert resolve_var_cov_mode(exp_k4, var_cov_mode="auto") == "causal_corr_ewma"
     assert resolve_var_cov_mode(exp_k8, var_cov_mode="auto") == "auto"
-    assert resolve_var_cov_mode(None, var_cov_mode="auto") == "ewma_portfolio"
+    assert resolve_var_cov_mode(None, var_cov_mode="auto") == "causal_corr_ewma"
 
     sectors = np.arange(n_assets) % 4
     sector_mat = np.eye(4, dtype=np.float64)[sectors]  # [N, 4] latent sector loadings
@@ -231,10 +231,19 @@ def test_p0_2_var05_low_rank_exposures_auto_fallback_to_ewma_portfolio() -> None
     assert res_fac["metrics_42"]["var05_rate"] > 0.18
     assert res_fac["metrics_42"]["var05_kupiec_p"] < 1e-6
 
-    # Default `var_cov_mode="auto"` falls back to causal `ewma_portfolio` -> calibrated ~5% VaR!
+    # Default `var_cov_mode="auto"` uses model-coupled `causal_corr_ewma` -> calibrated ~5% VaR!
     res_auto = audit_model_full_38metrics_and_robustness(
         arr, market="CN", model_id="M_AUTO", run_robustness=False, var_cov_mode="auto"
     )
-    assert res_auto["var05_cov_mode"] == "ewma_portfolio"
+    assert res_auto["var05_cov_mode"] == "causal_corr_ewma"
     assert 0.02 <= float(res_auto["metrics_42"]["var05_rate"]) <= 0.11
     assert float(res_auto["metrics_42"]["var05_kupiec_p"]) > 0.05
+    assert float(res_auto["metrics_42"]["var05_cc_p"]) > 0.05
+
+    # Model-coupled proof (P1-3): 0.35x too-narrow quantiles MUST STILL FAIL Kupiec & CC!
+    arr_bad_q = dict(arr, q=pred[:, None] + (0.35 * 0.025) * z_q[None, :])
+    res_bad = audit_model_full_38metrics_and_robustness(
+        arr_bad_q, market="CN", model_id="M_BADQ", run_robustness=False, var_cov_mode="auto"
+    )
+    assert float(res_bad["metrics_42"]["var05_kupiec_p"]) < 0.01
+    assert float(res_bad["metrics_42"]["var05_cc_p"]) < 0.01

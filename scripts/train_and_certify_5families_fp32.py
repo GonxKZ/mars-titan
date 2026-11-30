@@ -40,6 +40,7 @@ Hard Invariants:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import gc
 import gzip
@@ -2483,17 +2484,36 @@ def _normalize_dev_batch(raw: Mapping[str, Any]) -> dict[str, torch.Tensor]:
     return out
 
 
+def _get_active_step_telemetry() -> Any | None:
+    """Return active Track 2B `StepTelemetry` when installed, else `None` (zero overhead)."""
+    try:
+        from mars_titan.training.campaign_v13.telemetry import active_step_telemetry
+
+        return active_step_telemetry()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _session_to_dev(s_cpu: Mapping[str, Any], dev: torch.device) -> dict[str, torch.Tensor]:
-    out: dict[str, torch.Tensor] = {}
-    for k, v in s_cpu.items():
-        if k in ("day_int", "session_day"):
-            continue
-        if isinstance(v, torch.Tensor):
-            if v.dtype in (torch.bfloat16, torch.float16):
-                out[k] = v.to(device=dev, dtype=torch.float32, non_blocking=(dev.type == "cuda"))
-            else:
-                out[k] = v.to(device=dev, non_blocking=(dev.type == "cuda"))
-    return _normalize_dev_batch(out)
+    tel = _get_active_step_telemetry()
+    if tel is not None:
+        tel.mark_h2d_start()
+    try:
+        out: dict[str, torch.Tensor] = {}
+        for k, v in s_cpu.items():
+            if k in ("day_int", "session_day"):
+                continue
+            if isinstance(v, torch.Tensor):
+                if v.dtype in (torch.bfloat16, torch.float16):
+                    out[k] = v.to(
+                        device=dev, dtype=torch.float32, non_blocking=(dev.type == "cuda")
+                    )
+                else:
+                    out[k] = v.to(device=dev, non_blocking=(dev.type == "cuda"))
+        return _normalize_dev_batch(out)
+    finally:
+        if tel is not None:
+            tel.mark_h2d_end()
 
 
 def _iter_lazy_pinned_h2d(
@@ -2512,31 +2532,38 @@ def _iter_lazy_pinned_h2d(
     slot_in_flight = [False, False]
 
     def _stage(batch: Mapping[str, Any], slot: int) -> dict[str, Any]:
-        if slot_in_flight[slot]:
-            slot_events[slot].synchronize()
-            slot_in_flight[slot] = False
-        out_gpu: dict[str, Any] = {}
-        slabs = staging_slabs[slot]
-        for k, v in batch.items():
-            if isinstance(v, torch.Tensor):
-                if not v.is_cuda:
-                    need = int(v.numel())
-                    skey = (k, v.dtype)
-                    slab = slabs.get(skey)
-                    if slab is None or int(slab.numel()) < need:
-                        cap = max(need, int(math.ceil(float(need) * 1.25)), 1)
-                        slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
-                        slabs[skey] = slab
-                    view = slab[:need].view(v.shape)
-                    view.copy_(v, non_blocking=False)
-                    out_gpu[k] = view.to(dev, non_blocking=True)
+        tel = _get_active_step_telemetry()
+        if tel is not None:
+            tel.mark_h2d_start(stream=stream)
+        try:
+            if slot_in_flight[slot]:
+                slot_events[slot].synchronize()
+                slot_in_flight[slot] = False
+            out_gpu: dict[str, Any] = {}
+            slabs = staging_slabs[slot]
+            for k, v in batch.items():
+                if isinstance(v, torch.Tensor):
+                    if not v.is_cuda:
+                        need = int(v.numel())
+                        skey = (k, v.dtype)
+                        slab = slabs.get(skey)
+                        if slab is None or int(slab.numel()) < need:
+                            cap = max(need, int(math.ceil(float(need) * 1.25)), 1)
+                            slab = torch.empty((cap,), dtype=v.dtype, pin_memory=True)
+                            slabs[skey] = slab
+                        view = slab[:need].view(v.shape)
+                        view.copy_(v, non_blocking=False)
+                        out_gpu[k] = view.to(dev, non_blocking=True)
+                    else:
+                        out_gpu[k] = v.to(dev, non_blocking=True)
                 else:
-                    out_gpu[k] = v.to(dev, non_blocking=True)
-            else:
-                out_gpu[k] = v
-        slot_events[slot].record(stream)
-        slot_in_flight[slot] = True
-        return out_gpu
+                    out_gpu[k] = v
+            slot_events[slot].record(stream)
+            slot_in_flight[slot] = True
+            return out_gpu
+        finally:
+            if tel is not None:
+                tel.mark_h2d_end(stream=stream)
 
     try:
         with torch.cuda.stream(stream):
@@ -2897,16 +2924,17 @@ def _compute_phd_observability(
             float(np.mean([1.0 if x > 0.0 else 0.0 for x in ics])) if ics else 0.0, 4
         ),
     )
-    # Realized tail & downside risk metrics from session L/S returns (never fake 0.0!)
+    # Realized tail & downside risk metrics from session L/S returns (signed left-tail return:
+    # negative = tail loss, unified across granular_evaluator / sota_certification / master_38).
     if len(ls_sess_rets) >= 2:
         r_ls = np.asarray(ls_sess_rets, dtype=np.float64)
         losses = np.sort(-r_ls)
         k95 = max(1, int(math.ceil(0.05 * len(losses))))
         k99 = max(1, int(math.ceil(0.01 * len(losses))))
-        var_95_ls = float(losses[-k95])
-        cvar_95_ls = float(np.mean(losses[-k95:]))
-        var_99_ls = float(losses[-k99])
-        cvar_99_ls = float(np.mean(losses[-k99:]))
+        var_95_ls = float(-losses[-k95])
+        cvar_95_ls = float(-np.mean(losses[-k95:]))
+        var_99_ls = float(-losses[-k99])
+        cvar_99_ls = float(-np.mean(losses[-k99:]))
         down_rms = math.sqrt(float(np.mean(np.minimum(r_ls, 0.0) ** 2)))
         ann_sqrt = math.sqrt(max(float(periods_per_year), 1.0))
         sortino_ls = float(np.mean(r_ls) / down_rms * ann_sqrt) if down_rms > 1e-12 else 0.0
@@ -3298,6 +3326,7 @@ def _eval_split_and_collect_arrays(
         if bool(tv_all.all()):
             y_ev, pred_ev, q_ev = y_all, pred_all, q_cat
             exp_ev, vol_ev, adv_ev, aid_ev = exp_cat, vol_cat, adv_cat, aid_cat
+            inv_ev, ic_ev = inv_all, is_crypto_all
             bounds_ev = bounds_l
         else:
             sel_parts: list[np.ndarray] = []
@@ -3318,13 +3347,21 @@ def _eval_split_and_collect_arrays(
                 vol_ev = vol_cat[sel_idx]
                 adv_ev = adv_cat[sel_idx]
                 aid_ev = aid_cat[sel_idx]
+                inv_ev = inv_all[sel_idx]
+                ic_ev = is_crypto_all[sel_idx]
             else:
                 y_ev, pred_ev, q_ev = y_all[:0], pred_all[:0], q_cat[:0]
                 exp_ev, vol_ev, adv_ev, aid_ev = exp_cat[:0], vol_cat[:0], adv_cat[:0], aid_cat[:0]
+                inv_ev, ic_ev = inv_all[:0], is_crypto_all[:0]
                 bounds_ev = []
+        from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+
         mkt_u = str(market).strip().upper()
-        eval_mkt: Literal["US", "CN"] = "CN" if mkt_u == "CN" else "US"
-        eff_ppy = float(MARKET_MECHANICS.get(mkt_u, MARKET_MECHANICS["US"])["periods_per_year"])
+        eval_mkt: Literal["US", "CN", "CRYPTO"] = (
+            "CN" if mkt_u == "CN" else ("CRYPTO" if mkt_u == "CRYPTO" else "US")
+        )
+        prof = get_market_cost_profile(eval_mkt)
+        eff_ppy = float(prof["periods_per_year"])
         if bounds_ev:
             rep = evaluate_granular_six_dimensions(
                 y=y_ev,
@@ -3336,7 +3373,14 @@ def _eval_split_and_collect_arrays(
                 liquidity=adv_ev,
                 asset_ids=aid_ev,
                 market=eval_mkt,
+                periods_per_year=eff_ppy,
+                spread_bps=float(prof["spread_bps"]),
+                impact_eta=float(prof["impact_eta"]),
+                aum_musd=float(prof["aum_musd"]),
+                is_crypto=ic_ev if bool(np.any(ic_ev)) else None,
+                investable=inv_ev if not bool(np.all(inv_ev)) else None,
                 n_trials=max(1, int(n_trials)),
+                trial_sharpes=None,
             )
             d1, d2, d4, d6 = (
                 rep["dim1_value"],
@@ -3664,27 +3708,34 @@ def _run_causal_jepa_pretraining(
         jepa.train()
         tr_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
         tr_cnt = 0
-        for b_raw in _iter_dev_sessions(train_s, dev, bw_profile):
-            b_feat = (
-                featurize_batch_preserving_slot_masks(featurizer, b_raw)
-                if featurizer is not None
-                else b_raw
-            )
-            mods, mm = _extract_jepa_modalities(b_feat)
-            if len(mods) != len(mod_dims):
-                continue
-            jepa_opt.zero_grad(set_to_none=True)
-            with blackwell_precision_context(bw_profile, device=dev):
-                out_j = jepa(mods, modality_mask=mm, generator=tr_gen)
-                loss_j = out_j["total_loss"]
-            loss_j.backward()
-            torch.nn.utils.clip_grad_norm_(
-                jepa.parameters(), max_norm=2.0, error_if_nonfinite=False
-            )
-            jepa_opt.step()
-            jepa.update_target_ema()
-            tr_loss_acc = tr_loss_acc + out_j["jepa_loss"].detach().float()
-            tr_cnt += 1
+        _jepa_tel = _get_active_step_telemetry()
+        _jepa_cm = (
+            _jepa_tel.extra_fwd_module(jepa)
+            if _jepa_tel is not None and hasattr(_jepa_tel, "extra_fwd_module")
+            else contextlib.nullcontext()
+        )
+        with _jepa_cm:
+            for b_raw in _iter_dev_sessions(train_s, dev, bw_profile):
+                b_feat = (
+                    featurize_batch_preserving_slot_masks(featurizer, b_raw)
+                    if featurizer is not None
+                    else b_raw
+                )
+                mods, mm = _extract_jepa_modalities(b_feat)
+                if len(mods) != len(mod_dims):
+                    continue
+                jepa_opt.zero_grad(set_to_none=True)
+                with blackwell_precision_context(bw_profile, device=dev):
+                    out_j = jepa(mods, modality_mask=mm, generator=tr_gen)
+                    loss_j = out_j["total_loss"]
+                loss_j.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    jepa.parameters(), max_norm=2.0, error_if_nonfinite=False
+                )
+                jepa_opt.step()
+                jepa.update_target_ema()
+                tr_loss_acc = tr_loss_acc + out_j["jepa_loss"].detach().float()
+                tr_cnt += 1
 
         jepa.eval()
         val_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
@@ -5315,10 +5366,20 @@ def run_super_champion_trial(
                 max_epochs=int(eff_max_epochs),
                 enable_negative_aware=bool(run_neg_aware),
                 enable_wave7_noise_rejection=bool(run_wave7_noise),
+                enable_interloop=bool(run_interloop),
+                interloop_k=eff_interloop_k,
+                enable_conscious=bool(run_conscious),
+                enable_gauge=bool(run_gauge),
+                enable_apex_synthesis=bool(run_apex_synthesis),
+                enable_10tf_fusion=bool(run_10tf_fusion),
+                enable_obsessive_quant_toolkit=bool(run_obs_quant),
+                wave6a_innovations=list(w6a_sorted),
+                f5_variant_override=f5_variant_override,
                 gross_floor=float(gross_floor),
                 innovations_off=bool(eff_innov_off),
                 gpu_preload_sessions=bool(gpu_preload_sessions and is_cuda),
                 seed=int(seed),
+                dims={str(k): int(v) for k, v in dict(splits["dims"]).items()},
                 spec=asdict(spec),
             ),
         )
@@ -6201,23 +6262,28 @@ def run_stage6_14gate_certification(
     market: str,
     cert_out_path: Path,
     n_boot: int = 500,
-    cpcv_groups: int = 4,
+    cpcv_groups: int = 8,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run full 14-gate statistical certification via `sota_certification_harness`."""
     from mars_titan.evaluation import sota_certification_harness as cert
+    from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+
+    mkt_u = str(market).strip().upper()
+    prof = get_market_cost_profile(mkt_u)
+    eff_ppy = float(prof["periods_per_year"])
 
     traces: dict[str, cert.SessionModelTrace] = {}
     for cid, npz_p in champion_npz_map.items():
         fam = (
-            resolve_champion_spec(cid, regime, market).family
+            resolve_champion_spec(cid, regime, mkt_u).family
             if cid in EXTENDED_CHAMPION_ORDER
             else "ensemble"
         )
         traces[cid] = cert.extract_session_trace_from_npz(
             npz_p,
             model_id=cid,
-            market=market,
+            market=mkt_u,
             family=fam,
             source="stage6_super_champion",
             apply_cal_decouple=True,
@@ -6234,19 +6300,39 @@ def run_stage6_14gate_certification(
         )
 
     ledger = cert.load_cumulative_trial_ledger(phase2_dir=LAB_DIR)
-    mkt_l = market.lower()
+    mkt_l = mkt_u.lower()
     mkt_trials = max(int(ledger.get(f"n_trials_{mkt_l}", 1)), len(traces))
-    mkt_srs = list(ledger.get(f"trial_sharpes_annual_{mkt_l}", [])) or [1.0] * mkt_trials
     glob_trials = max(int(ledger.get("n_trials_global", 1)), len(traces))
-    glob_srs = list(ledger.get("trial_sharpes_annual_global", [])) or mkt_srs
+
+    def _nondegenerate_sharpes(vals: Sequence[float]) -> list[float] | None:
+        arr = [float(x) for x in vals if math.isfinite(float(x))]
+        if len(arr) >= 2 and float(np.std(arr, ddof=1)) > 1e-6:
+            return arr
+        return None
+
+    # P0-2: NEVER construct constant `[1.0] * mkt_trials` fallback (sigma_emp=0 -> zero deflation).
+    # Prefer real ledger Sharpes -> real cohort Sharpes -> None (Bailey-LdP null variance 1/(T-1)).
+    cohort_srs = [
+        float(cert.compute_annualized_sharpe(tr.session_net_ret_1x, periods_per_year=eff_ppy))
+        for tr in traces.values()
+        if len(tr.session_net_ret_1x) >= 2
+    ]
+    mkt_srs = _nondegenerate_sharpes(
+        ledger.get(f"trial_sharpes_annual_{mkt_l}", [])
+    ) or _nondegenerate_sharpes(cohort_srs)
+    glob_srs = _nondegenerate_sharpes(ledger.get("trial_sharpes_annual_global", [])) or mkt_srs
 
     baseline_id = "3MEM_M5_baseline" if "3MEM_M5_baseline" in traces else next(iter(traces.keys()))
     t_len = len(traces[baseline_id].session_net_ret_1x)
-    eff_groups = cpcv_groups if t_len >= cpcv_groups * 4 else max(4, min(6, t_len // 4))
+    eff_groups = (
+        int(cpcv_groups)
+        if t_len >= int(cpcv_groups) * 4
+        else max(4, min(int(cpcv_groups), t_len // 4))
+    )
 
     cert_report = cert.certify_market_cohort(
         traces,
-        market=market,
+        market=mkt_u,
         baseline_id=baseline_id,
         cumulative_n_trials_market=mkt_trials,
         cumulative_trial_sharpes_market=mkt_srs,
@@ -6255,6 +6341,7 @@ def run_stage6_14gate_certification(
         n_boot=int(n_boot),
         seed=int(seed),
         cpcv_groups=int(eff_groups),
+        periods_per_year=eff_ppy,
     )
     _write_json_atomic(cert_out_path, cert_report)
     return cert_report
@@ -6268,12 +6355,22 @@ def run_stage6_wave6c_post(
     gamma_grid: Sequence[float] = (0.0, 0.15, 0.30, 0.45, 0.60),
 ) -> dict[str, Any]:
     """Opt-in Wave-6C `cal`-only post-training calibration + `TurnoverAwareAlphaShaper` audit."""
-    from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
+    from mars_titan.evaluation.granular_evaluator import (
+        evaluate_granular_six_dimensions,
+        get_market_cost_profile,
+    )
     from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (
         CANONICAL_9_QUANTILES,
         CausalPostTrainingCalibrator,
         TurnoverAwareAlphaShaper,
     )
+
+    mkt_u = str(market).strip().upper()
+    prof = get_market_cost_profile(mkt_u)
+    eff_ppy = float(prof["periods_per_year"])
+    eff_spread = float(prof["spread_bps"])
+    eff_eta = float(prof["impact_eta"])
+    eff_aum = float(prof["aum_musd"])
 
     dev = torch.device(
         device_str if (device_str.startswith("cuda") and torch.cuda.is_available()) else "cpu"
@@ -6294,6 +6391,8 @@ def run_stage6_wave6c_post(
             if "cal_conf" in z
             else np.ones_like(cal_pred)
         )
+        cal_ic = np.asarray(z["cal_is_crypto"], dtype=bool) if "cal_is_crypto" in z else None
+        cal_inv = np.asarray(z["cal_investable"], dtype=bool) if "cal_investable" in z else None
 
         ev_pred = np.asarray(z["ev_pred"], dtype=np.float32)
         ev_y = np.asarray(z["ev_y"], dtype=np.float32)
@@ -6306,6 +6405,8 @@ def run_stage6_wave6c_post(
         ev_conf = (
             np.asarray(z["ev_conf"], dtype=np.float32) if "ev_conf" in z else np.ones_like(ev_pred)
         )
+        ev_ic = np.asarray(z["ev_is_crypto"], dtype=bool) if "ev_is_crypto" in z else None
+        ev_inv = np.asarray(z["ev_investable"], dtype=bool) if "ev_investable" in z else None
 
         cal_ep = np.square(np.maximum(cal_q[:, 6] - cal_q[:, 2], 1e-5) / 2.5631031).astype(
             np.float32
@@ -6385,7 +6486,13 @@ def run_stage6_wave6c_post(
                 volatility=cal_vol,
                 liquidity=cal_adv,
                 asset_ids=cal_aid,
-                market=market,
+                market=mkt_u,  # type: ignore[arg-type]
+                periods_per_year=eff_ppy,
+                spread_bps=eff_spread,
+                impact_eta=eff_eta,
+                aum_musd=eff_aum,
+                is_crypto=cal_ic,
+                investable=cal_inv,
                 n_trials=1,
             )
             sr2_g = float(rep_g["dim6_economics"]["net_sharpe_2x"])
@@ -6403,7 +6510,13 @@ def run_stage6_wave6c_post(
             volatility=ev_vol,
             liquidity=ev_adv,
             asset_ids=ev_aid,
-            market=market,
+            market=mkt_u,  # type: ignore[arg-type]
+            periods_per_year=eff_ppy,
+            spread_bps=eff_spread,
+            impact_eta=eff_eta,
+            aum_musd=eff_aum,
+            is_crypto=ev_ic,
+            investable=ev_inv,
             n_trials=1,
         )
         rep_a = evaluate_granular_six_dimensions(
@@ -6416,7 +6529,13 @@ def run_stage6_wave6c_post(
             volatility=ev_vol,
             liquidity=ev_adv,
             asset_ids=ev_aid,
-            market=market,
+            market=mkt_u,  # type: ignore[arg-type]
+            periods_per_year=eff_ppy,
+            spread_bps=eff_spread,
+            impact_eta=eff_eta,
+            aum_musd=eff_aum,
+            is_crypto=ev_ic,
+            investable=ev_inv,
             n_trials=1,
         )
         q_cross = int(np.sum((ev_q_cal[:, 1:] - ev_q_cal[:, :-1]) < -1e-6))

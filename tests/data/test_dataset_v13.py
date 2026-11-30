@@ -150,12 +150,12 @@ def test_load_v13_splits_cuts_and_prepends(tmp_path):
         wc.append(_modern_session(rng, 9_000 + k, n=16))
     wc.close()
 
-    a = load_v13_splits("US", "v13_moderno_2000", tmp_path, purge_sessions=0)
+    a = load_v13_splits("US", "v13_moderno_2000", tmp_path, purge_sessions=0, embargo_sessions=0)
     assert (len(a["train"]), len(a["val"]), len(a["cal"]), len(a["eval"])) == (108, 120, 120, 252)
     assert a["continuous_century_prepended"] == 0 and a["dims"] == DIMS
     assert int(a["eval"][-1]["day_int"]) == 11_599
 
-    b = load_v13_splits("US", "v13_continuo_1926", tmp_path, purge_sessions=0)
+    b = load_v13_splits("US", "v13_continuo_1926", tmp_path, purge_sessions=0, embargo_sessions=0)
     assert len(b["train"]) == 148 and b["continuous_century_prepended"] == 40
     days = b["train"].day_ints()
     assert np.all(np.diff(days) > 0) and int(days[0]) == 9_000 and int(days[40]) == 11_000
@@ -163,6 +163,8 @@ def test_load_v13_splits_cuts_and_prepends(tmp_path):
 
     with pytest.raises(ValueError):
         load_v13_splits("US", "v10_modern_2000", tmp_path)
+    with pytest.raises(ValueError):
+        load_v13_splits("US", "v14_crypto_24x7", tmp_path)
 
 
 def test_purge_drops_the_last_session_before_each_boundary_and_never_touches_eval(tmp_path):
@@ -173,23 +175,44 @@ def test_purge_drops_the_last_session_before_each_boundary_and_never_touches_eva
     for k in range(600):
         wm.append(_modern_session(rng, 12_000 + k, n=17))
     wm.close()
-    ref = load_v13_splits("CN", "v13_moderno_2000", tmp_path, purge_sessions=0)
-    cut = load_v13_splits("CN", "v13_moderno_2000", tmp_path)  # default: label horizon = 1
+    ref = load_v13_splits("CN", "v13_moderno_2000", tmp_path, purge_sessions=0, embargo_sessions=0)
+    cut_p1_e0 = load_v13_splits(
+        "CN", "v13_moderno_2000", tmp_path, purge_sessions=1, embargo_sessions=0
+    )
+    assert cut_p1_e0["purge_sessions"] == 1
+    assert cut_p1_e0["embargo_sessions"] == 0
+    assert (
+        len(cut_p1_e0["train"]),
+        len(cut_p1_e0["val"]),
+        len(cut_p1_e0["cal"]),
+        len(cut_p1_e0["eval"]),
+    ) == (107, 119, 119, 252)
+    assert np.array_equal(cut_p1_e0["eval"].day_ints(), ref["eval"].day_ints())
+    for name in ("train", "val", "cal"):
+        assert np.array_equal(cut_p1_e0[name].day_ints(), ref[name].day_ints()[:-1])
+
+    cut = load_v13_splits("CN", "v13_moderno_2000", tmp_path)  # default: purge=1, embargo=5
     assert cut["purge_sessions"] == 1
+    assert cut["embargo_sessions"] == 5
     assert (len(cut["train"]), len(cut["val"]), len(cut["cal"]), len(cut["eval"])) == (
-        107,
-        119,
-        119,
+        102,
+        114,
+        114,
         252,
     )
     assert np.array_equal(cut["eval"].day_ints(), ref["eval"].day_ints())
     for name in ("train", "val", "cal"):
-        assert np.array_equal(cut[name].day_ints(), ref[name].day_ints()[:-1])
-    # the label of the last kept session is realised strictly before the next split starts
-    assert int(cut["train"].day_ints()[-1]) + 1 < int(cut["val"].day_ints()[0])
+        assert np.array_equal(cut[name].day_ints(), ref[name].day_ints()[:-6])
+    # the label of the last kept session + 5-session embargo is realised strictly before next split
+    assert int(cut["train"].day_ints()[-1]) + 6 < int(cut["val"].day_ints()[0])
+    assert int(cut["val"].day_ints()[-1]) + 6 < int(cut["cal"].day_ints()[0])
+    assert int(cut["cal"].day_ints()[-1]) + 6 < int(cut["eval"].day_ints()[0])
     assert cut["dataset_sha256"] != ref["dataset_sha256"]
+    assert cut["dataset_sha256"] != cut_p1_e0["dataset_sha256"]
     with pytest.raises(ValueError):
         load_v13_splits("CN", "v13_moderno_2000", tmp_path, purge_sessions=-1)
+    with pytest.raises(ValueError):
+        load_v13_splits("CN", "v13_moderno_2000", tmp_path, embargo_sessions=-1)
 
 
 def test_bridged_tape_is_accepted_only_up_to_the_first_modern_session():

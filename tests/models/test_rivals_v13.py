@@ -353,7 +353,7 @@ def test_rival_pauses_resumes_and_writes_the_canonical_archive(
     assert set(CANONICAL_KEYS) <= set(archive)
     assert str(archive["champion_id"]) == spec.rival_id and str(archive["market"]) == "CN"
     assert str(archive["precision"]) == "fp32_strict"
-    for prefix, n_sessions in (("cal", 119), ("ev", 252)):
+    for prefix, n_sessions in (("cal", 114), ("ev", 252)):
         want = expected[prefix]
         assert archive[f"{prefix}_bounds"].shape == (n_sessions, 2)
         np.testing.assert_array_equal(archive[f"{prefix}_bounds"], want["bounds"])
@@ -445,9 +445,9 @@ def test_the_continuous_arm_trains_on_the_historical_sessions_too(data_root, tmp
     receipt = run_rival(
         _config("ridge", data_root, tmp_path, dataset_arm="v13_continuo_1926"),
     )
-    assert receipt["data"]["train"]["sessions"] == 25 and receipt["data"]["century_sessions"] == 10
+    assert receipt["data"]["train"]["sessions"] == 20 and receipt["data"]["century_sessions"] == 10
     assert receipt["data"]["train"]["first_day"] == 9_000
-    assert receipt["fit"]["train_rows"] == 25 * N_ASSETS
+    assert receipt["fit"]["train_rows"] == 20 * N_ASSETS
 
 
 def test_ridge_matches_the_in_memory_baseline_it_replaces(data_root, tmp_path):

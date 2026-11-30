@@ -42,8 +42,13 @@ from typing import Any, Literal
 import numpy as np
 from scipy import optimize, stats
 
+from mars_titan.evaluation.granular_evaluator import (
+    MARKET_COST_PROFILES,
+    get_market_cost_profile,
+)
+
 SEALED_HOLDOUT_EPOCH_DAY: int = 19723  # 2024-01-01 (UTC epoch day)
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 EULER_MASCHERONI: float = 0.5772156649015329
 QUANTILE_LEVELS_9: tuple[float, ...] = (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
 DEFAULT_COVERAGES: tuple[float, ...] = (1.00, 0.90, 0.80, 0.70)
@@ -264,23 +269,29 @@ def compute_annualized_sharpe(returns: np.ndarray, *, periods_per_year: float = 
 
 
 def compute_max_drawdown(returns: np.ndarray) -> float:
+    """Unified compounded max drawdown: max_t (1 - wealth_t / peak_t)."""
     r = np.asarray(returns, dtype=np.float64)
     r = r[np.isfinite(r)]
     if len(r) == 0:
         return 0.0
-    eq = np.cumsum(r)
-    peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
-    dd = peak - eq
+    wealth = np.r_[1.0, np.cumprod(1.0 + np.clip(r, -0.95, 5.0))]
+    peak = np.maximum.accumulate(wealth)
+    dd = (peak - wealth) / np.maximum(peak, 1e-12)
     return float(np.max(dd)) if len(dd) else 0.0
 
 
 def compute_calmar(returns: np.ndarray, *, periods_per_year: float = 252.0) -> float:
+    """Unified compounded Calmar ratio: CAGR / max(compounded_MDD, 1e-6)."""
     r = np.asarray(returns, dtype=np.float64)
     r = r[np.isfinite(r)]
     if len(r) == 0:
         return 0.0
+    wealth = np.cumprod(1.0 + np.clip(r, -0.95, 5.0))
+    final_w = float(wealth[-1])
+    years = float(len(r)) / max(float(periods_per_year), 1.0)
+    cagr = float(final_w ** (1.0 / max(years, 1e-6)) - 1.0) if final_w > 0.0 else -1.0
     mdd = compute_max_drawdown(r)
-    return float(np.mean(r) * periods_per_year / max(mdd, 1e-6))
+    return float(cagr / max(mdd, 1e-6))
 
 
 def compute_cvar(returns: np.ndarray, *, alpha: float = 0.05) -> float:
@@ -364,14 +375,33 @@ def _simulate_session_portfolio(
     bounds: np.ndarray,
     market: str,
     weights_override: np.ndarray | None = None,
-    spread_bps: float = 5.0,
-    impact_eta: float = 0.15,
-    aum_musd: float = 50.0,
-    cn_stamp_tax_bps: float = 10.0,
-    cn_limit_lock_threshold: float = 0.098,
-    cn_limit_lock_slippage_bps: float = 50.0,
+    spread_bps: float | None = None,
+    impact_eta: float | None = None,
+    aum_musd: float | None = None,
+    cn_stamp_tax_bps: float | None = None,
+    cn_limit_lock_threshold: float | None = None,
+    cn_limit_lock_slippage_bps: float | None = None,
+    is_crypto: np.ndarray | None = None,
+    investable: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Simulate dollar-neutral close-to-close portfolio with Almgren-Chriss & CN costs."""
+    """Simulate dollar-neutral portfolio with Almgren-Chriss & per-asset-class costs."""
+    mkt_u = str(market).strip().upper()
+    prof = get_market_cost_profile(mkt_u)
+    cr_prof = MARKET_COST_PROFILES["CRYPTO"]
+
+    eff_spread = float(prof["spread_bps"] if spread_bps is None else spread_bps)
+    eff_eta = float(prof["impact_eta"] if impact_eta is None else impact_eta)
+    eff_aum_musd = float(prof["aum_musd"] if aum_musd is None else aum_musd)
+    eff_stamp = float(prof["stamp_bps"] if cn_stamp_tax_bps is None else cn_stamp_tax_bps)
+    eff_lock_thr = float(
+        prof["limit_lock_thr"] if cn_limit_lock_threshold is None else cn_limit_lock_threshold
+    )
+    eff_lock_slip = float(
+        prof["limit_lock_slip_bps"]
+        if cn_limit_lock_slippage_bps is None
+        else cn_limit_lock_slippage_bps
+    )
+
     t_len = len(bounds)
     gross = np.zeros(t_len, dtype=np.float64)
     net1 = np.zeros(t_len, dtype=np.float64)
@@ -379,14 +409,29 @@ def _simulate_session_portfolio(
     net3 = np.zeros(t_len, dtype=np.float64)
     turnover = np.zeros(t_len, dtype=np.float64)
 
-    spread_rate = float(spread_bps) * 1e-4
-    stamp_rate = (float(cn_stamp_tax_bps) * 1e-4) if market == "CN" else 0.0
-    lock_slip = (float(cn_limit_lock_slippage_bps) * 1e-4) if market == "CN" else 0.0
-    aum_usd = float(aum_musd) * 1e6
+    eq_spread_rate = eff_spread * 1e-4
+    eq_stamp_rate = (eff_stamp * 1e-4) if mkt_u == "CN" else 0.0
+    eq_lock_slip = (eff_lock_slip * 1e-4) if mkt_u == "CN" else 0.0
+    cr_spread_rate = float(cr_prof["spread_bps"]) * 1e-4
+    cr_eta = float(cr_prof["impact_eta"])
+    aum_usd = eff_aum_musd * 1e6
+
+    n_rows = len(pred)
+    ic_mask = (
+        np.asarray(is_crypto, dtype=bool).reshape(-1)
+        if (is_crypto is not None and len(is_crypto) == n_rows)
+        else None
+    )
+    inv_mask = (
+        np.asarray(investable, dtype=bool).reshape(-1)
+        if (investable is not None and len(investable) == n_rows)
+        else None
+    )
 
     prev_w_by_id: dict[int, float] = {}
     prev_vol_by_id: dict[int, float] = {}
     prev_adv_by_id: dict[int, float] = {}
+    prev_ic_by_id: dict[int, bool] = {}
     prev_w_seg: np.ndarray | None = None
 
     for s_idx, (lo, hi) in enumerate(bounds):
@@ -398,10 +443,17 @@ def _simulate_session_portfolio(
         adv_t = np.maximum(adv_usd[lo_i:hi_i], 1e4)
 
         if weights_override is not None:
-            wt = weights_override[lo_i:hi_i]
+            wt = weights_override[lo_i:hi_i].copy()
+            if inv_mask is not None:
+                wt[~inv_mask[lo_i:hi_i]] = 0.0
+                s_abs = float(np.sum(np.abs(wt)))
+                if s_abs > 1e-12:
+                    wt = wt / s_abs
         else:
             pt = pred[lo_i:hi_i]
             finite_m = np.isfinite(pt) & np.isfinite(yt)
+            if inv_mask is not None:
+                finite_m = finite_m & inv_mask[lo_i:hi_i]
             wt = np.zeros(hi_i - lo_i, dtype=np.float64)
             if int(np.sum(finite_m)) >= 2:
                 z = pt[finite_m] - float(np.mean(pt[finite_m]))
@@ -411,11 +463,26 @@ def _simulate_session_portfolio(
 
         yt_clean = np.nan_to_num(yt, nan=0.0)
         g_ret = float(np.dot(wt, yt_clean))
-        locked = (
-            (np.abs(yt_clean) >= cn_limit_lock_threshold)
-            if market == "CN"
-            else np.zeros(len(yt_clean), dtype=bool)
-        )
+        if ic_mask is not None:
+            ic_s = ic_mask[lo_i:hi_i]
+            sp_vec = np.where(ic_s, cr_spread_rate, eq_spread_rate)
+            eta_vec = np.where(ic_s, cr_eta, eff_eta)
+            st_vec = np.where(ic_s, 0.0, eq_stamp_rate)
+            locked = (
+                (np.abs(yt_clean) >= eff_lock_thr) & (~ic_s)
+                if mkt_u == "CN"
+                else np.zeros(len(yt_clean), dtype=bool)
+            )
+        else:
+            ic_s = None
+            sp_vec = eq_spread_rate
+            eta_vec = eff_eta
+            st_vec = eq_stamp_rate
+            locked = (
+                (np.abs(yt_clean) >= eff_lock_thr)
+                if mkt_u == "CN"
+                else np.zeros(len(yt_clean), dtype=bool)
+            )
 
         if aids is not None:
             ids_t = aids[lo_i:hi_i].tolist()
@@ -428,17 +495,23 @@ def _simulate_session_portfolio(
                 ex_w = np.array([prev_w_by_id[a] for a in ex_ids], dtype=np.float64)
                 ex_dw = np.abs(ex_w)
                 ex_sell = np.maximum(ex_w, 0.0)
-                ex_vol = np.array(
-                    [prev_vol_by_id.get(a, 0.02) for a in ex_ids], dtype=np.float64
-                )
+                ex_vol = np.array([prev_vol_by_id.get(a, 0.02) for a in ex_ids], dtype=np.float64)
                 ex_adv = np.maximum(
                     np.array([prev_adv_by_id.get(a, 1e7) for a in ex_ids], dtype=np.float64),
                     1e4,
                 )
                 ex_part = np.clip((ex_dw * aum_usd) / ex_adv, 0.0, 1.0)
                 ex_to = float(np.sum(ex_dw))
-                ex_lin = float(np.sum(ex_dw) * spread_rate + np.sum(ex_sell) * stamp_rate)
-                ex_imp = float(np.sum(ex_dw * impact_eta * ex_vol * np.sqrt(ex_part)))
+                if ic_mask is not None:
+                    ex_ic = np.array([prev_ic_by_id.get(a, False) for a in ex_ids], dtype=bool)
+                    ex_sp = np.where(ex_ic, cr_spread_rate, eq_spread_rate)
+                    ex_eta = np.where(ex_ic, cr_eta, eff_eta)
+                    ex_st = np.where(ex_ic, 0.0, eq_stamp_rate)
+                    ex_lin = float(np.sum(ex_dw * ex_sp) + np.sum(ex_sell * ex_st))
+                    ex_imp = float(np.sum(ex_dw * ex_eta * ex_vol * np.sqrt(ex_part)))
+                else:
+                    ex_lin = float(np.sum(ex_dw) * eq_spread_rate + np.sum(ex_sell) * eq_stamp_rate)
+                    ex_imp = float(np.sum(ex_dw * eff_eta * ex_vol * np.sqrt(ex_part)))
             else:
                 ex_to = 0.0
                 ex_lin = 0.0
@@ -446,6 +519,10 @@ def _simulate_session_portfolio(
             prev_w_by_id = {int(a): float(wv) for a, wv in zip(ids_t, wt, strict=True)}
             prev_vol_by_id = {int(a): float(vv) for a, vv in zip(ids_t, vt, strict=True)}
             prev_adv_by_id = {int(a): float(av) for a, av in zip(ids_t, adv_t, strict=True)}
+            if ic_s is not None:
+                prev_ic_by_id = {
+                    int(a): bool(cv) for a, cv in zip(ids_t, ic_s.tolist(), strict=True)
+                }
         else:
             same = prev_w_seg is not None and len(prev_w_seg) == len(wt)
             w_prev_al = prev_w_seg if same else np.zeros_like(wt)
@@ -457,12 +534,12 @@ def _simulate_session_portfolio(
 
         part = np.clip((dw_act * aum_usd) / adv_t, 0.0, 1.0)
         c_lin = (
-            float(np.sum(dw_act) * spread_rate)
-            + float(np.sum(sell_act) * stamp_rate)
-            + float(np.sum(dw_act[locked]) * lock_slip)
+            float(np.sum(dw_act * sp_vec))
+            + float(np.sum(sell_act * st_vec))
+            + float(np.sum(dw_act[locked]) * eq_lock_slip)
             + ex_lin
         )
-        c_imp = float(np.sum(dw_act * impact_eta * vt * np.sqrt(part))) + ex_imp
+        c_imp = float(np.sum(dw_act * eta_vec * vt * np.sqrt(part))) + ex_imp
         c_tot = c_lin + c_imp
 
         gross[s_idx] = g_ret
@@ -483,10 +560,10 @@ def extract_session_trace_from_npz(
     family: str = "unknown",
     source: str = "disk",
     apply_cal_decouple: bool = False,
-    spread_bps: float = 5.0,
-    impact_eta: float = 0.15,
-    aum_musd: float = 50.0,
-    cn_stamp_tax_bps: float = 10.0,
+    spread_bps: float | None = None,
+    impact_eta: float | None = None,
+    aum_musd: float | None = None,
+    cn_stamp_tax_bps: float | None = None,
 ) -> SessionModelTrace:
     """Load an `.npz` prediction archive and compute exact zero-leakage session traces."""
     z = np.load(Path(npz_path), allow_pickle=False)
@@ -503,6 +580,8 @@ def extract_session_trace_from_npz(
     ev_exp = np.asarray(z["ev_exp"], dtype=np.float64) if "ev_exp" in z else None
     ev_aid = np.asarray(z["ev_aid"], dtype=np.int64) if "ev_aid" in z else None
     ev_bounds = np.asarray(z["ev_bounds"], dtype=np.int64)
+    ev_is_crypto = np.asarray(z["ev_is_crypto"], dtype=bool) if "ev_is_crypto" in z else None
+    ev_investable = np.asarray(z["ev_investable"], dtype=bool) if "ev_investable" in z else None
 
     cal_pred = np.asarray(z["cal_pred"], dtype=np.float64) if "cal_pred" in z else None
     cal_y = np.asarray(z["cal_y"], dtype=np.float64) if "cal_y" in z else None
@@ -627,6 +706,8 @@ def extract_session_trace_from_npz(
         impact_eta=impact_eta,
         aum_musd=aum_musd,
         cn_stamp_tax_bps=cn_stamp_tax_bps,
+        is_crypto=ev_is_crypto,
+        investable=ev_investable,
     )
 
     fin_m = np.isfinite(ev_pred) & np.isfinite(ev_y)
@@ -681,10 +762,10 @@ def build_cross_family_ensemble_trace(
     model_id: str,
     disagreement_kappa: float = 2.0,
     apply_cal_decouple: bool = True,
-    spread_bps: float = 5.0,
-    impact_eta: float = 0.15,
-    aum_musd: float = 50.0,
-    cn_stamp_tax_bps: float = 10.0,
+    spread_bps: float | None = None,
+    impact_eta: float | None = None,
+    aum_musd: float | None = None,
+    cn_stamp_tax_bps: float | None = None,
 ) -> SessionModelTrace:
     """Build cross-family epistemic ensemble with exact Var_f(u_f) disagreement uncertainty."""
     if len(traces) < 2:
@@ -731,9 +812,7 @@ def build_cross_family_ensemble_trace(
         epistemic_std_cal = np.sqrt(np.maximum(np.var(u_cal, axis=0, ddof=1), 1e-12))
         cal_session_unc = np.array(
             [
-                float(np.mean(epistemic_std_cal[int(lo) : int(hi)]))
-                if int(hi) > int(lo)
-                else 0.0
+                float(np.mean(epistemic_std_cal[int(lo) : int(hi)])) if int(hi) > int(lo) else 0.0
                 for lo, hi in ref.cal_bounds
             ],
             dtype=np.float64,
@@ -959,6 +1038,9 @@ def compute_purged_cpcv_pbo(
     train_fracs: list[float] = []
     purged_counts: list[int] = []
     oos_all_chosen_ann: list[float] = []
+    # Assemble de Prado continuous backtest paths: each group `g` appears in
+    # `phi = C(n_groups - 1, k_test - 1)` splits (`N - 1` paths when `k_test == 2`).
+    group_oos_segments: dict[int, list[np.ndarray]] = {g: [] for g in range(n_groups)}
 
     sqrt_ppy = math.sqrt(periods_per_year)
 
@@ -989,6 +1071,8 @@ def compute_purged_cpcv_pbo(
         sr_oos = np.where(sd_oos > 1e-12, np.mean(r_oos, axis=0) / np.maximum(sd_oos, 1e-12), 0.0)
 
         best_is = int(np.argmax(sr_is))
+        for g in test_g:
+            group_oos_segments[g].append(mat[groups[g], best_is])
         oos_score = float(sr_oos[best_is])
         n_less = float(np.sum(sr_oos < oos_score))
         n_eq = float(np.sum(sr_oos == oos_score))
@@ -1009,6 +1093,15 @@ def compute_purged_cpcv_pbo(
     oos_arr = np.asarray(chosen_oos_sr, dtype=np.float64)
     oos_ann = np.asarray(oos_all_chosen_ann, dtype=np.float64)
 
+    n_paths = min(len(group_oos_segments[g]) for g in range(n_groups))
+    path_sharpes_ann: list[float] = []
+    for p_i in range(n_paths):
+        full_path = np.concatenate([group_oos_segments[g][p_i] for g in range(n_groups)])
+        path_sharpes_ann.append(
+            compute_annualized_sharpe(full_path, periods_per_year=periods_per_year)
+        )
+    path_arr = np.asarray(path_sharpes_ann, dtype=np.float64)
+
     deg_slope, deg_intercept = (0.0, float(np.mean(oos_arr)))
     if float(np.ptp(is_arr)) > 1e-12 and len(is_arr) >= 2:
         slope, intercept = np.polyfit(is_arr, oos_arr, 1)
@@ -1027,6 +1120,10 @@ def compute_purged_cpcv_pbo(
         "oos_sharpe_ann_p05": float(np.percentile(oos_ann, 5)),
         "oos_sharpe_ann_p50": float(np.percentile(oos_ann, 50)),
         "oos_sharpe_ann_p95": float(np.percentile(oos_ann, 95)),
+        "n_backtest_paths": int(n_paths),
+        "cpcv_path_sharpe_ann_mean": float(np.mean(path_arr)) if len(path_arr) else 0.0,
+        "cpcv_path_sharpe_ann_std": (float(np.std(path_arr, ddof=1)) if len(path_arr) > 1 else 0.0),
+        "cpcv_path_sharpe_ann_min": float(np.min(path_arr)) if len(path_arr) else 0.0,
         "n_splits": len(logits),
         "n_groups": n_groups,
         "n_test_groups": k_test,
@@ -1060,16 +1157,18 @@ def load_cumulative_trial_ledger(
     phase2_dir: Path = DEFAULT_PHASE2_DIR,
     carbon_dir: Path = DEFAULT_CARBON_DIR,
 ) -> dict[str, Any]:
-    """Audit EVERY deduplicated trial across Neon XHigh + Carbon High (US/CN separate)."""
+    """Audit EVERY deduplicated trial across Neon XHigh + Carbon High (US/CN/CRYPTO separate)."""
     per_file_counts: dict[str, int] = {}
     counts_by_swarm_market: dict[str, int] = {
         "neon_US": 0,
         "neon_CN": 0,
+        "neon_CRYPTO": 0,
         "carbon_US": 0,
         "carbon_CN": 0,
+        "carbon_CRYPTO": 0,
     }
-    sr_ann_by_market: dict[str, list[float]] = {"US": [], "CN": []}
-    ic_by_market: dict[str, list[float]] = {"US": [], "CN": []}
+    sr_ann_by_market: dict[str, list[float]] = {"US": [], "CN": [], "CRYPTO": []}
+    ic_by_market: dict[str, list[float]] = {"US": [], "CN": [], "CRYPTO": []}
     nan_total = 0
 
     skip_types = {
@@ -1100,7 +1199,9 @@ def load_cumulative_trial_ledger(
             if sr is None and ic is None:
                 continue
             reg = str(r.get("regime") or r.get("market") or "").upper()
-            if "CN" in reg:
+            if "CRYPTO" in reg:
+                mkt = "CRYPTO"
+            elif "CN" in reg:
                 mkt = "CN"
             elif "US" in reg:
                 mkt = "US"
@@ -1123,7 +1224,11 @@ def load_cumulative_trial_ledger(
             if r.get("record_type") != "model_ablation_run":
                 continue
             reg = str(r.get("regime") or r.get("market") or "").upper()
-            mkt = "CN" if "CN" in reg else ("US" if "US" in reg else "")
+            mkt = (
+                "CRYPTO"
+                if "CRYPTO" in reg
+                else ("CN" if "CN" in reg else ("US" if "US" in reg else ""))
+            )
             if not mkt:
                 continue
             kept_c += 1
@@ -1139,15 +1244,18 @@ def load_cumulative_trial_ledger(
 
     n_us = counts_by_swarm_market["neon_US"] + counts_by_swarm_market["carbon_US"]
     n_cn = counts_by_swarm_market["neon_CN"] + counts_by_swarm_market["carbon_CN"]
-    all_sr = sr_ann_by_market["US"] + sr_ann_by_market["CN"]
+    n_crypto = counts_by_swarm_market["neon_CRYPTO"] + counts_by_swarm_market["carbon_CRYPTO"]
+    all_sr = sr_ann_by_market["US"] + sr_ann_by_market["CN"] + sr_ann_by_market["CRYPTO"]
     return {
         "n_trials_us": n_us,
         "n_trials_cn": n_cn,
-        "n_trials_global": n_us + n_cn,
+        "n_trials_crypto": n_crypto,
+        "n_trials_global": n_us + n_cn + n_crypto,
         "counts_by_swarm_market": counts_by_swarm_market,
         "per_file_counts": per_file_counts,
         "trial_sharpes_annual_us": sr_ann_by_market["US"],
         "trial_sharpes_annual_cn": sr_ann_by_market["CN"],
+        "trial_sharpes_annual_crypto": sr_ann_by_market["CRYPTO"],
         "trial_sharpes_annual_global": all_sr,
         "total_nan_count": nan_total,
     }
@@ -1232,7 +1340,13 @@ def compute_cumulative_ledger_dsr(
 
     bench_p = float(benchmark_sr_annual) / sqrt_ppy
     sigma_null = 1.0 / math.sqrt(max(n - 1, 1))
-    sigma_emp = float(np.std(ts_p, ddof=1)) if len(ts_p) >= 2 else sigma_null
+    # P0-2 guard: degenerate/constant trial Sharpes (e.g. [1.0]*N -> std=0) MUST fall back to
+    # analytical Bailey-LdP null variance `1/(T-1)` rather than silently producing zero deflation!
+    sigma_emp_raw = float(np.std(ts_p, ddof=1)) if len(ts_p) >= 2 else 0.0
+    sigma_emp_fallback = not (
+        len(ts_p) >= 2 and math.isfinite(sigma_emp_raw) and sigma_emp_raw > 1e-6
+    )
+    sigma_emp = sigma_null if sigma_emp_fallback else sigma_emp_raw
 
     sr_star_emp = bench_p + sigma_emp * e_max_z
     sr_star_null = bench_p + sigma_null * e_max_z
@@ -1257,6 +1371,7 @@ def compute_cumulative_ledger_dsr(
         "n_eff_trials": n_eff_ind,
         "psr_zero": psr_zero,
         "sr_std_emp_per_period": sigma_emp,
+        "sr_std_emp_fallback_used": 1.0 if sigma_emp_fallback else 0.0,
         "sr_threshold_emp_annual": sr_star_emp * sqrt_ppy,
         "dsr_empirical": dsr_emp,
         "haircut_sr_emp_annual": (sr_p - sr_star_emp) * sqrt_ppy,
@@ -1385,17 +1500,22 @@ def stationary_block_bootstrap_ci(
         )
     elif stat == "max_dd":
         point = compute_max_drawdown(x)
-        eq = np.cumsum(samples, axis=1)
-        zeros = np.zeros((n_boot, 1), dtype=np.float64)
-        peak = np.maximum.accumulate(np.concatenate([zeros, eq], axis=1), axis=1)[:, 1:]
-        b_vals = np.max(peak - eq, axis=1)
+        w = np.cumprod(1.0 + np.clip(samples, -0.95, 5.0), axis=1)
+        ones = np.ones((n_boot, 1), dtype=np.float64)
+        wc = np.concatenate([ones, w], axis=1)
+        peak = np.maximum.accumulate(wc, axis=1)
+        b_vals = np.max((peak - wc) / np.maximum(peak, 1e-12), axis=1)
     elif stat == "calmar":
         point = compute_calmar(x, periods_per_year=periods_per_year)
-        eq = np.cumsum(samples, axis=1)
-        zeros = np.zeros((n_boot, 1), dtype=np.float64)
-        peak = np.maximum.accumulate(np.concatenate([zeros, eq], axis=1), axis=1)[:, 1:]
-        mdds = np.maximum(np.max(peak - eq, axis=1), 1e-6)
-        b_vals = np.mean(samples, axis=1) * periods_per_year / mdds
+        w = np.cumprod(1.0 + np.clip(samples, -0.95, 5.0), axis=1)
+        ones = np.ones((n_boot, 1), dtype=np.float64)
+        wc = np.concatenate([ones, w], axis=1)
+        peak = np.maximum.accumulate(wc, axis=1)
+        mdds = np.maximum(np.max((peak - wc) / np.maximum(peak, 1e-12), axis=1), 1e-6)
+        years = float(n) / max(float(periods_per_year), 1.0)
+        final_w = np.maximum(w[:, -1], 1e-12)
+        cagrs = np.power(final_w, 1.0 / max(years, 1e-6)) - 1.0
+        b_vals = cagrs / mdds
     elif stat == "cvar95":
         point = compute_cvar(x, alpha=0.05)
         k_tail = max(1, int(math.ceil(0.05 * n)))
@@ -1422,8 +1542,14 @@ def compute_trace_bootstrap_cis(
     *,
     n_boot: int = 2000,
     seed: int = 42,
+    periods_per_year: float | None = None,
 ) -> dict[str, dict[str, float]]:
     """Compute Stationary Block-Bootstrap 95% CIs across all core metrics of a trace."""
+    ppy = (
+        float(periods_per_year)
+        if periods_per_year is not None
+        else float(get_market_cost_profile(trace.market)["periods_per_year"])
+    )
     return {
         "oos_rank_ic": stationary_block_bootstrap_ci(
             trace.session_rank_ic, stat="mean", n_boot=n_boot, seed=seed
@@ -1435,16 +1561,32 @@ def compute_trace_bootstrap_cis(
             trace.session_liq3_ic, stat="mean", n_boot=n_boot, seed=seed + 2
         ),
         "oos_net_sharpe_1x": stationary_block_bootstrap_ci(
-            trace.session_net_ret_1x, stat="sharpe", n_boot=n_boot, seed=seed + 3
+            trace.session_net_ret_1x,
+            stat="sharpe",
+            n_boot=n_boot,
+            periods_per_year=ppy,
+            seed=seed + 3,
         ),
         "oos_net_sharpe_2x": stationary_block_bootstrap_ci(
-            trace.session_net_ret_2x, stat="sharpe", n_boot=n_boot, seed=seed + 4
+            trace.session_net_ret_2x,
+            stat="sharpe",
+            n_boot=n_boot,
+            periods_per_year=ppy,
+            seed=seed + 4,
         ),
         "oos_net_sharpe_3x": stationary_block_bootstrap_ci(
-            trace.session_net_ret_3x, stat="sharpe", n_boot=n_boot, seed=seed + 5
+            trace.session_net_ret_3x,
+            stat="sharpe",
+            n_boot=n_boot,
+            periods_per_year=ppy,
+            seed=seed + 5,
         ),
         "oos_calmar_1x": stationary_block_bootstrap_ci(
-            trace.session_net_ret_1x, stat="calmar", n_boot=n_boot, seed=seed + 6
+            trace.session_net_ret_1x,
+            stat="calmar",
+            n_boot=n_boot,
+            periods_per_year=ppy,
+            seed=seed + 6,
         ),
         "oos_max_dd_1x": stationary_block_bootstrap_ci(
             trace.session_net_ret_1x, stat="max_dd", n_boot=n_boot, seed=seed + 7
@@ -1627,9 +1769,7 @@ def hansen_spa_and_reality_check(
         raise ValueError("Non-finite values in SPA/RC performance differentials.")
 
     names = (
-        list(candidate_names)
-        if candidate_names is not None
-        else [f"cand_{i}" for i in range(m)]
+        list(candidate_names) if candidate_names is not None else [f"cand_{i}" for i in range(m)]
     )
     d_bar = np.mean(diff, axis=0)
     omega = np.empty(m, dtype=np.float64)
@@ -1786,10 +1926,11 @@ def selective_abstention_audit(
     cal_unc: np.ndarray | None = None,
     warmup_sessions: int = 5,
     return_masks: bool = False,
-    spread_bps: float = 5.0,
-    impact_eta: float = 0.15,
-    aum_musd: float = 50.0,
-    cn_stamp_tax_bps: float = 10.0,
+    spread_bps: float | None = None,
+    impact_eta: float | None = None,
+    aum_musd: float | None = None,
+    cn_stamp_tax_bps: float | None = None,
+    periods_per_year: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate Selective Prediction / Epistemic Abstention at {100%, 90%, 80%, 70%} coverage.
 
@@ -1798,6 +1939,11 @@ def selective_abstention_audit(
     causally on the expanding prefix `unc[:t]` with safe warmup — NEVER full-eval
     `np.argsort(unc)` lookahead!) and measures OOS Rank-IC, Net Sharpe 1x/2x, MaxDD, CVaR_95.
     """
+    ppy = (
+        float(periods_per_year)
+        if periods_per_year is not None
+        else float(get_market_cost_profile(trace.market)["periods_per_year"])
+    )
     cov_list = sorted({float(c) for c in coverages}, reverse=True)
     for c in cov_list:
         if not (0.10 <= c <= 1.00):
@@ -1836,9 +1982,7 @@ def selective_abstention_audit(
             cal_net2 = np.where(keep_mask, trace.session_net_ret_2x, 0.0)
 
             rank_ic_val = (
-                float(np.nanmean(act_ic))
-                if (k_keep > 0 and np.any(np.isfinite(act_ic)))
-                else 0.0
+                float(np.nanmean(act_ic)) if (k_keep > 0 and np.any(np.isfinite(act_ic))) else 0.0
             )
             mean_unc_kept = (
                 float(np.nanmean(unc[keep_mask]))
@@ -1852,10 +1996,10 @@ def selective_abstention_audit(
                 "calibration_mode": calibration_mode,
                 "tau_cov": tau_cov,
                 "rank_ic": rank_ic_val,
-                "active_net_sr_1x": compute_annualized_sharpe(act_net1),
-                "calendar_net_sr_1x": compute_annualized_sharpe(cal_net1),
-                "active_net_sr_2x": compute_annualized_sharpe(act_net2),
-                "calendar_net_sr_2x": compute_annualized_sharpe(cal_net2),
+                "active_net_sr_1x": compute_annualized_sharpe(act_net1, periods_per_year=ppy),
+                "calendar_net_sr_1x": compute_annualized_sharpe(cal_net1, periods_per_year=ppy),
+                "active_net_sr_2x": compute_annualized_sharpe(act_net2, periods_per_year=ppy),
+                "calendar_net_sr_2x": compute_annualized_sharpe(cal_net2, periods_per_year=ppy),
                 "max_dd_1x": compute_max_drawdown(cal_net1),
                 "active_max_dd_1x": compute_max_drawdown(act_net1),
                 "cvar_95_bps": compute_cvar(cal_net1, alpha=0.05) * 1e4,
@@ -1947,10 +2091,10 @@ def selective_abstention_audit(
                     "calibration_mode": calibration_mode,
                     "tau_cov": float(np.mean(sess_taus)) if sess_taus else float("nan"),
                     "rank_ic": float(np.nanmean(s_ics)),
-                    "active_net_sr_1x": compute_annualized_sharpe(net1),
-                    "calendar_net_sr_1x": compute_annualized_sharpe(net1),
-                    "active_net_sr_2x": compute_annualized_sharpe(net2),
-                    "calendar_net_sr_2x": compute_annualized_sharpe(net2),
+                    "active_net_sr_1x": compute_annualized_sharpe(net1, periods_per_year=ppy),
+                    "calendar_net_sr_1x": compute_annualized_sharpe(net1, periods_per_year=ppy),
+                    "active_net_sr_2x": compute_annualized_sharpe(net2, periods_per_year=ppy),
+                    "calendar_net_sr_2x": compute_annualized_sharpe(net2, periods_per_year=ppy),
                     "max_dd_1x": compute_max_drawdown(net1),
                     "active_max_dd_1x": compute_max_drawdown(net1),
                     "cvar_95_bps": compute_cvar(net1, alpha=0.05) * 1e4,
@@ -2322,9 +2466,7 @@ def compute_vol_tertile_regime_slicing(
                 cal_ret = np.asarray(cal_market_returns, dtype=np.float64)
             vol_source = "market_returns"
         elif (
-            trace.ev_y is not None
-            and trace.ev_bounds is not None
-            and len(trace.ev_bounds) == t_len
+            trace.ev_y is not None and trace.ev_bounds is not None and len(trace.ev_bounds) == t_len
         ):
             cand_ev_ret = _session_cross_sectional_mean(trace.ev_y, trace.ev_bounds)
             fin_cand = cand_ev_ret[np.isfinite(cand_ev_ret)]
@@ -2417,9 +2559,7 @@ def compute_vol_tertile_regime_slicing(
             ev_hist = eval_vol[:t]
             ev_hist_fin = ev_hist[np.isfinite(ev_hist)]
             hist_fin = (
-                np.concatenate([cal_vol_fin, ev_hist_fin])
-                if cal_vol_fin.size > 0
-                else ev_hist_fin
+                np.concatenate([cal_vol_fin, ev_hist_fin]) if cal_vol_fin.size > 0 else ev_hist_fin
             )
             if hist_fin.size < eff_min_tert:
                 continue
@@ -2634,17 +2774,23 @@ def certify_market_cohort(
     market: str,
     baseline_id: str,
     cumulative_n_trials_market: int,
-    cumulative_trial_sharpes_market: Sequence[float],
+    cumulative_trial_sharpes_market: Sequence[float] | None,
     cumulative_n_trials_global: int,
-    cumulative_trial_sharpes_global: Sequence[float],
+    cumulative_trial_sharpes_global: Sequence[float] | None,
     label_horizon: int = 1,
     embargo_sessions: int = 1,
     n_boot: int = 2000,
     seed: int = 42,
     cpcv_groups: int = 8,
+    periods_per_year: float | None = None,
 ) -> dict[str, Any]:
     """Run full 6-part institutional certification on a strictly single-market cohort."""
     validate_seal_and_market(None, market)
+    ppy = (
+        float(periods_per_year)
+        if periods_per_year is not None
+        else float(get_market_cost_profile(market)["periods_per_year"])
+    )
     if baseline_id not in traces:
         raise KeyError(f"baseline_id {baseline_id!r} not in traces ({list(traces.keys())}).")
     for mid, tr in traces.items():
@@ -2670,6 +2816,7 @@ def certify_market_cohort(
         n_test_groups=cpcv_groups // 2,
         label_horizon=label_horizon,
         embargo_sessions=embargo_sessions,
+        periods_per_year=ppy,
     )
     pbo_cscv_ic = compute_purged_cpcv_pbo(
         ic_mat,
@@ -2677,6 +2824,7 @@ def certify_market_cohort(
         n_test_groups=cpcv_groups // 2,
         label_horizon=label_horizon,
         embargo_sessions=embargo_sessions,
+        periods_per_year=ppy,
     )
     cpcv_paths_net1 = compute_purged_cpcv_pbo(
         ret_mat,
@@ -2684,6 +2832,7 @@ def certify_market_cohort(
         n_test_groups=2,
         label_horizon=label_horizon,
         embargo_sessions=embargo_sessions,
+        periods_per_year=ppy,
     )
 
     cand_ids = [mid for mid in ids if mid != baseline_id]
@@ -2741,18 +2890,20 @@ def certify_market_cohort(
             tr.session_net_ret_1x,
             n_trials=cumulative_n_trials_market,
             trial_sharpes_annual=cumulative_trial_sharpes_market,
+            periods_per_year=ppy,
             strategy_returns_matrix=ret_mat,
         )
         dsr_glob = compute_cumulative_ledger_dsr(
             tr.session_net_ret_1x,
             n_trials=cumulative_n_trials_global,
             trial_sharpes_annual=cumulative_trial_sharpes_global,
+            periods_per_year=ppy,
             strategy_returns_matrix=ret_mat,
         )
-        boot_cis = compute_trace_bootstrap_cis(tr, n_boot=n_boot, seed=seed)
-        abst_sess = selective_abstention_audit(tr, mode="session")
+        boot_cis = compute_trace_bootstrap_cis(tr, n_boot=n_boot, seed=seed, periods_per_year=ppy)
+        abst_sess = selective_abstention_audit(tr, mode="session", periods_per_year=ppy)
         abst_asset = (
-            selective_abstention_audit(tr, mode="asset")
+            selective_abstention_audit(tr, mode="asset", periods_per_year=ppy)
             if tr.ev_pred is not None and tr.asset_uncertainty is not None
             else None
         )
@@ -2766,15 +2917,19 @@ def certify_market_cohort(
             tr.session_days,
             n_folds=cpcv_groups,
         )
-        vol_regimes = compute_vol_tertile_regime_slicing(tr)
+        vol_regimes = compute_vol_tertile_regime_slicing(tr, periods_per_year=ppy)
         scorecard = evaluate_reliability_scorecard(
             model_id=mid,
             market=market,
             oos_rank_ic=float(np.nanmean(tr.session_rank_ic)),
             oos_neut_ic=float(np.nanmean(tr.session_neut_ic)),
             oos_liq3_ic=float(np.nanmean(tr.session_liq3_ic)),
-            oos_net_sharpe_1x=compute_annualized_sharpe(tr.session_net_ret_1x),
-            oos_net_sharpe_2x=compute_annualized_sharpe(tr.session_net_ret_2x),
+            oos_net_sharpe_1x=compute_annualized_sharpe(
+                tr.session_net_ret_1x, periods_per_year=ppy
+            ),
+            oos_net_sharpe_2x=compute_annualized_sharpe(
+                tr.session_net_ret_2x, periods_per_year=ppy
+            ),
             oos_max_dd=compute_max_drawdown(tr.session_net_ret_1x),
             oos_crps=float(np.nanmean(tr.session_crps)),
             oos_cov80=float(np.nanmean(tr.session_cov80)),
@@ -2806,6 +2961,7 @@ def certify_market_cohort(
 
     return {
         "market": market,
+        "periods_per_year": float(ppy),
         "baseline_id": baseline_id,
         "n_models": len(ids),
         "n_sessions": t_len,
@@ -2894,11 +3050,7 @@ def run_live_disk_certification_audit(
             source="carbon_w3b_cal",
             apply_cal_decouple=apply_cal_decouple,
         )
-    f4_cb_best = (
-        "f4_carbon_full_v3"
-        if "f4_carbon_full_v3" in us_carbon_traces
-        else "f4_champ_v2"
-    )
+    f4_cb_best = "f4_carbon_full_v3" if "f4_carbon_full_v3" in us_carbon_traces else "f4_champ_v2"
     req_us_cb = (
         "f1_carbon_full_sota",
         "f2_carbon_ghrr_spectral_k1",
@@ -3098,15 +3250,10 @@ def _print_compact_report(report: Mapping[str, Any]) -> None:
             dsr = info["dsr_market_ledger"]
             dm_i = info["dm_vs_baseline_ic"]
             dm_n = info["dm_vs_baseline_net1x"]
-            dm_str = (
-                "baseline"
-                if dm_i is None
-                else f"{dm_i['p_holm']:.4f}/{dm_n['p_holm']:.4f}"
-            )
+            dm_str = "baseline" if dm_i is None else f"{dm_i['p_holm']:.4f}/{dm_n['p_holm']:.4f}"
             ab = info["selective_abstention_asset"] or info["selective_abstention_session"]
             ab_str = (
-                f"{ab['ic_lift_tight_vs_full']:+.4f}/"
-                f"{ab['maxdd_reduction_pct_tight_vs_full']:+.0%}"
+                f"{ab['ic_lift_tight_vs_full']:+.4f}/{ab['maxdd_reduction_pct_tight_vs_full']:+.0%}"
             )
             sc = info["scorecard"]
             print(

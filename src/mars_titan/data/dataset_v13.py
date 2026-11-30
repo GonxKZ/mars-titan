@@ -36,11 +36,12 @@ from mars_titan.data.session_store_v13 import (
 )
 
 PRE_2024_EPOCH_DAY = 19723
-DATASET_ARMS: tuple[str, ...] = ("v13_moderno_2000", "v13_continuo_1926")
+DATASET_ARMS: tuple[str, ...] = ("v13_moderno_2000", "v13_continuo_1926", "v14_crypto_24x7")
 N_VAL_SESSIONS = 120
 N_CAL_SESSIONS = 120
 N_EVAL_SESSIONS = 252
 LABEL_HORIZON_SESSIONS = 1
+DEFAULT_EMBARGO_SESSIONS = 5
 
 
 def split_bounds(
@@ -83,7 +84,7 @@ def iter_continuous_century_sessions(
     import datetime
 
     mkt = str(market).strip().upper()
-    cut_date = "2000-01-01" if mkt == "US" else "2006-01-01"
+    cut_date = "2000-01-01"
     if str(payload.get("market", "")).upper() != mkt:
         raise ValueError(f"FM-8 mismatch: {payload.get('market')!r} != {mkt!r}")
     raw_sessions = list(payload.get("sessions") or [])
@@ -1370,22 +1371,33 @@ def load_v13_splits(
     *,
     transforms: Sequence[SessionTransform] = (),
     purge_sessions: int = LABEL_HORIZON_SESSIONS,
+    embargo_sessions: int = DEFAULT_EMBARGO_SESSIONS,
 ) -> dict[str, Any]:
     """Return `train/val/cal/eval` as lazy sequences plus the split-level metadata.
 
     The label of session `t` is realised at the close of `t + 1`, so the last
-    `purge_sessions` sessions before each boundary (train|val, val|cal, cal|eval) are left out of
-    the earlier split: no label used for fitting, early stopping or calibration is realised
-    inside the next split. The evaluation sessions are never changed by the purge.
-    `purge_sessions=0` reproduces the reference cuts exactly.
+    `purge_sessions + embargo_sessions` sessions before each boundary (`train|val`,
+    `val|cal`, `cal|eval`) are excluded from the earlier split: `purge_sessions`
+    eliminates direct label overlap and `embargo_sessions` (default 5) buffers
+    autocorrelated rolling features across regime transitions (`ml4t-purging-embargo`).
+    The evaluation sessions are never changed. Passing `purge_sessions=0,
+    embargo_sessions=0` reproduces the raw unpurged reference cuts exactly.
     """
     purge = int(purge_sessions)
     if purge < 0:
         raise ValueError("purge_sessions must be >= 0")
+    embargo = int(embargo_sessions)
+    if embargo < 0:
+        raise ValueError("embargo_sessions must be >= 0")
+    gap = purge + embargo
     mkt = str(market).strip().upper()
     if mkt not in ("US", "CN", "CRYPTO"):
         raise ValueError(f"unsupported market {market!r}")
-    valid_arms = ("v13_moderno_2000", "v14_crypto_24x7") if mkt == "CRYPTO" else DATASET_ARMS
+    valid_arms = (
+        ("v13_moderno_2000", "v14_crypto_24x7")
+        if mkt == "CRYPTO"
+        else ("v13_moderno_2000", "v13_continuo_1926")
+    )
     if dataset_arm not in valid_arms:
         raise ValueError(f"unknown dataset arm {dataset_arm!r}; valid: {valid_arms}")
     root = Path(data_root) / "store" / mkt
@@ -1395,15 +1407,21 @@ def load_v13_splits(
         raise ValueError(f"FM-8 mismatch in store {root}: {meta.get('market')!r} != {mkt!r}")
     n = len(modern)
     i_va, i_ca, i_ev = split_bounds(n)
-    tr = SessionSequence.from_store(modern, 0, max(0, i_va - purge), transforms=transforms)
+    tr = SessionSequence.from_store(modern, 0, max(0, i_va - gap), transforms=transforms)
     splits: dict[str, Any] = dict(meta.get("splits_meta") or {})
     splits["purge_sessions"] = purge
+    splits["embargo_sessions"] = embargo
     splits["market"] = mkt
     splits["dataset_arm"] = dataset_arm
     splits["continuous_century_prepended"] = 0
     extra_phys = 0
     block_layout: dict[str, Any] = {}
-    sha_parts = [str(splits.get("dataset_sha256", "")), dataset_arm, f"purge={purge}"]
+    sha_parts = [
+        str(splits.get("dataset_sha256", "")),
+        dataset_arm,
+        f"purge={purge}",
+        f"embargo={embargo}",
+    ]
     for fn in transforms:
         if isinstance(fn, BlockAugmenter):
             if fn.market != mkt:
@@ -1439,10 +1457,10 @@ def load_v13_splits(
         splits["century_store_sha"] = century.content_sha256
     splits["train"] = tr
     splits["val"] = SessionSequence.from_store(
-        modern, i_va, max(i_va, i_ca - purge), transforms=transforms
+        modern, i_va, max(i_va, i_ca - gap), transforms=transforms
     )
     splits["cal"] = SessionSequence.from_store(
-        modern, i_ca, max(i_ca, i_ev - purge), transforms=transforms
+        modern, i_ca, max(i_ca, i_ev - gap), transforms=transforms
     )
     splits["eval"] = SessionSequence.from_store(modern, i_ev, n, transforms=transforms)
     for name in ("train", "val", "cal", "eval"):

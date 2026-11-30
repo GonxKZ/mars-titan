@@ -326,8 +326,14 @@ class _FastParetoGridEvaluator:
         n_unique: int,
         unique_per_sess: bool,
         market: str,
+        is_crypto: np.ndarray | None = None,
+        investable: np.ndarray | None = None,
     ) -> None:
         from mars_titan.evaluation import online_aggregator as oa
+        from mars_titan.evaluation.granular_evaluator import (
+            MARKET_COST_PROFILES,
+            get_market_cost_profile,
+        )
 
         self._oa = oa
         self.y = np.asarray(y, dtype=np.float64)
@@ -336,7 +342,10 @@ class _FastParetoGridEvaluator:
         self.aid_codes = aid_codes
         self.n_unique = n_unique
         self.unique_per_sess = unique_per_sess
-        self.market = market
+        self.market = str(market).strip().upper()
+        prof = get_market_cost_profile(self.market)
+        cr_prof = MARKET_COST_PROFILES["CRYPTO"]
+        self.periods_per_year = float(prof["periods_per_year"])
 
         # Precompute target ranks ONCE for every session with hi - lo >= 10
         self.prepped_targets: list[tuple[int, int, np.ndarray, float]] = []
@@ -345,7 +354,7 @@ class _FastParetoGridEvaluator:
                 ly, n_y = oa._prep_target_ranks(self.y[lo:hi])
                 self.prepped_targets.append((lo, hi, ly, n_y))
 
-        # Exact vol_all & adv_usd matching granular_evaluator.py:829-839
+        # Exact vol_all & adv_usd matching granular_evaluator.py
         v_raw = np.nan_to_num(np.asarray(volatility, dtype=np.float64), nan=0.02)
         if self.n_rows > 0 and (float(np.min(v_raw)) < 0.0 or float(np.median(v_raw)) > 0.25):
             self.vol_all = 0.02 * np.exp(0.5 * np.clip(v_raw, -3.0, 3.0))
@@ -353,19 +362,60 @@ class _FastParetoGridEvaluator:
             self.vol_all = np.clip(v_raw, 0.003, 0.25)
         self.adv_usd = np.maximum(_normalize_adv_usd_fast(liquidity, self.n_rows), 1e4)
 
-        self.spread_rate = 5.0 * 1e-4
-        self.impact_eta = 0.15
-        self.aum_usd = 50.0 * 1e6
-        self.stamp_rate = (10.0 * 1e-4) if market == "CN" else 0.0
-        self.lock_slip_rate = (50.0 * 1e-4) if market == "CN" else 0.0
-        self.locked_slices: list[np.ndarray | None] = [
-            (np.abs(self.y[lo:hi]) >= 0.098) if market == "CN" else None for lo, hi in bounds
+        self.spread_rate = float(prof["spread_bps"]) * 1e-4
+        self.impact_eta = float(prof["impact_eta"])
+        self.aum_usd = float(prof["aum_musd"]) * 1e6
+        self.stamp_rate = (float(prof["stamp_bps"]) * 1e-4) if self.market == "CN" else 0.0
+        self.lock_slip_rate = (
+            (float(prof["limit_lock_slip_bps"]) * 1e-4) if self.market == "CN" else 0.0
+        )
+        cr_spread = float(cr_prof["spread_bps"]) * 1e-4
+        cr_eta = float(cr_prof["impact_eta"])
+        lock_thr = float(prof["limit_lock_thr"])
+
+        ic_all: np.ndarray | None = None
+        if is_crypto is not None:
+            ic_c = np.asarray(is_crypto, dtype=bool).reshape(-1)
+            if ic_c.shape[0] == self.n_rows:
+                ic_all = ic_c
+        inv_all: np.ndarray | None = None
+        if investable is not None:
+            inv_c = np.asarray(investable, dtype=bool).reshape(-1)
+            if inv_c.shape[0] == self.n_rows:
+                inv_all = inv_c
+        self.inv_slices: list[np.ndarray | None] = [
+            inv_all[lo:hi] if inv_all is not None else None for lo, hi in bounds
         ]
+        self.has_per_asset_costs = ic_all is not None
+        if ic_all is not None:
+            sp_all = np.where(ic_all, cr_spread, self.spread_rate)
+            eta_all = np.where(ic_all, cr_eta, self.impact_eta)
+            st_all = np.where(ic_all, 0.0, self.stamp_rate)
+            self.spread_slices: list[np.ndarray | float] = [sp_all[lo:hi] for lo, hi in bounds]
+            self.stamp_slices: list[np.ndarray | float] = [st_all[lo:hi] for lo, hi in bounds]
+            self.eta_vol_slices = [eta_all[lo:hi] * self.vol_all[lo:hi] for lo, hi in bounds]
+            self.locked_slices = [
+                ((np.abs(self.y[lo:hi]) >= lock_thr) & (~ic_all[lo:hi]))
+                if self.market == "CN"
+                else None
+                for lo, hi in bounds
+            ]
+        else:
+            sp_all = None
+            eta_all = None
+            st_all = None
+            self.spread_slices = [self.spread_rate for _ in bounds]
+            self.stamp_slices = [self.stamp_rate for _ in bounds]
+            self.eta_vol_slices = [self.impact_eta * self.vol_all[lo:hi] for lo, hi in bounds]
+            self.locked_slices = [
+                (np.abs(self.y[lo:hi]) >= lock_thr) if self.market == "CN" else None
+                for lo, hi in bounds
+            ]
+
         # Precompute per-session target/cost arrays & prepped target ranks ONCE
         self.y_slices = [self.y[lo:hi] for lo, hi in bounds]
         self.codes_slices = [aid_codes[lo:hi] for lo, hi in bounds]
         self.aum_over_adv_slices = [self.aum_usd / self.adv_usd[lo:hi] for lo, hi in bounds]
-        self.eta_vol_slices = [self.impact_eta * self.vol_all[lo:hi] for lo, hi in bounds]
         self.prepped_by_sess: list[tuple[np.ndarray, float] | None] = []
         for lo, hi in bounds:
             if hi - lo >= 10:
@@ -374,12 +424,17 @@ class _FastParetoGridEvaluator:
                 self.prepped_by_sess.append(None)
 
         # Precompute exact exited-asset transitions (depends ONLY on aid & bounds!)
-        self.exited_info: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
+        self.exited_info: list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | float, np.ndarray | float] | None
+        ] = []
         if unique_per_sess and n_unique > 0:
             prev_active = np.zeros(n_unique, dtype=bool)
             prev_codes = np.empty(0, dtype=np.int64)
             prev_vol = np.full(n_unique, 0.02, dtype=np.float64)
             prev_adv = np.full(n_unique, 1e7, dtype=np.float64)
+            prev_sp = np.full(n_unique, self.spread_rate, dtype=np.float64)
+            prev_eta = np.full(n_unique, self.impact_eta, dtype=np.float64)
+            prev_st = np.full(n_unique, self.stamp_rate, dtype=np.float64)
             cur_flag = np.zeros(n_unique, dtype=bool)
             for lo, hi in bounds:
                 codes_s = aid_codes[lo:hi]
@@ -391,8 +446,14 @@ class _FastParetoGridEvaluator:
                         self.exited_info.append(
                             (
                                 ex_c,
-                                (self.impact_eta * prev_vol[ex_c]).copy(),
+                                (prev_eta[ex_c] * prev_vol[ex_c]).copy(),
                                 (self.aum_usd / prev_adv[ex_c]).copy(),
+                                prev_sp[ex_c].copy()
+                                if self.has_per_asset_costs
+                                else self.spread_rate,
+                                prev_st[ex_c].copy()
+                                if self.has_per_asset_costs
+                                else self.stamp_rate,
                             )
                         )
                     else:
@@ -406,6 +467,10 @@ class _FastParetoGridEvaluator:
                     prev_active[codes_s] = True
                     prev_vol[codes_s] = self.vol_all[lo:hi]
                     prev_adv[codes_s] = self.adv_usd[lo:hi]
+                    if sp_all is not None and eta_all is not None and st_all is not None:
+                        prev_sp[codes_s] = sp_all[lo:hi]
+                        prev_eta[codes_s] = eta_all[lo:hi]
+                        prev_st[codes_s] = st_all[lo:hi]
 
     def rank_ic_mean(self, pred: np.ndarray) -> float:
         ics: list[float] = []
@@ -425,7 +490,6 @@ class _FastParetoGridEvaluator:
         g_arr = np.empty(n_sess, dtype=np.float64)
         c_arr = np.empty(n_sess, dtype=np.float64)
         prev_w = np.zeros(self.n_unique, dtype=np.float64)
-        spread_rate = self.spread_rate
         stamp_rate = self.stamp_rate
         lock_slip_rate = self.lock_slip_rate
 
@@ -437,9 +501,18 @@ class _FastParetoGridEvaluator:
                 if math.isfinite(ric):
                     ics.append(ric)
             if hi > lo:
-                z = ps - np.mean(ps)
-                s_abs = float(np.sum(np.abs(z)))
-                wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
+                inv_s = self.inv_slices[s_idx]
+                if inv_s is not None:
+                    wt = np.zeros(hi - lo, dtype=np.float64)
+                    if np.any(inv_s):
+                        z_inv = ps[inv_s] - float(np.mean(ps[inv_s]))
+                        s_abs = float(np.sum(np.abs(z_inv)))
+                        if s_abs > 1e-12:
+                            wt[inv_s] = z_inv / s_abs
+                else:
+                    z = ps - np.mean(ps)
+                    s_abs = float(np.sum(np.abs(z)))
+                    wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
             else:
                 wt = np.empty(0, dtype=np.float64)
             yt = self.y_slices[s_idx]
@@ -451,13 +524,13 @@ class _FastParetoGridEvaluator:
 
             ex_rec = self.exited_info[s_idx]
             if ex_rec is not None:
-                ex_c, ex_eta_vol, ex_aum_over_adv = ex_rec
+                ex_c, ex_eta_vol, ex_aum_over_adv, ex_sp, ex_st = ex_rec
                 ex_w = prev_w[ex_c]
                 ex_dw = np.abs(ex_w)
                 ex_part = np.clip(ex_dw * ex_aum_over_adv, 0.0, 1.0)
-                ex_c_spread = float(np.sum(ex_dw)) * spread_rate
+                ex_c_spread = float(np.sum(ex_dw * ex_sp))
                 ex_c_stamp = (
-                    float(np.sum(np.maximum(ex_w, 0.0))) * stamp_rate if stamp_rate > 0.0 else 0.0
+                    float(np.sum(np.maximum(ex_w, 0.0) * ex_st)) if stamp_rate > 0.0 else 0.0
                 )
                 ex_c_imp = float(np.sum(ex_dw * ex_eta_vol * np.sqrt(ex_part)))
                 prev_w[ex_c] = 0.0
@@ -469,9 +542,12 @@ class _FastParetoGridEvaluator:
             prev_w[codes_s] = wt
 
             part = np.clip(dw_act * self.aum_over_adv_slices[s_idx], 0.0, 1.0)
-            c_spread = float(np.sum(dw_act)) * spread_rate + ex_c_spread
+            c_spread = float(np.sum(dw_act * self.spread_slices[s_idx])) + ex_c_spread
             if stamp_rate > 0.0:
-                c_stamp = float(np.sum(np.maximum(w_prev_al - wt, 0.0))) * stamp_rate + ex_c_stamp
+                c_stamp = (
+                    float(np.sum(np.maximum(w_prev_al - wt, 0.0) * self.stamp_slices[s_idx]))
+                    + ex_c_stamp
+                )
             else:
                 c_stamp = 0.0
             locked = self.locked_slices[s_idx]
@@ -486,15 +562,15 @@ class _FastParetoGridEvaluator:
         ric_mean = float(np.mean(ics)) if ics else 0.0
         net1 = g_arr - c_arr
         net2 = g_arr - 2.0 * c_arr
-        sqrt_ppy = math.sqrt(252.0)
+        sqrt_ppy = math.sqrt(self.periods_per_year)
 
         def _sr(r_s: np.ndarray) -> float:
             sd = float(np.std(r_s, ddof=1)) if len(r_s) > 1 else 0.0
             return float(np.mean(r_s) / sd * sqrt_ppy) if sd > 1e-12 else 0.0
 
-        eq = np.cumsum(net1)
-        peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
-        dd = peak - eq
+        w_c = np.r_[1.0, np.cumprod(1.0 + np.clip(net1, -0.95, 5.0))]
+        peak = np.maximum.accumulate(w_c)
+        dd = (peak - w_c) / np.maximum(peak, 1e-12)
         max_dd = float(dd.max()) if len(dd) else 0.0
         return ric_mean, _sr(net1), _sr(net2), max_dd
 
@@ -526,7 +602,6 @@ class _FastParetoGridEvaluator:
         c_arr = np.empty(n_sess, dtype=np.float64)
         prev_arr = np.full(self.n_unique, np.nan, dtype=np.float64) if not no_smooth else None
         prev_w = np.zeros(self.n_unique, dtype=np.float64)
-        spread_rate = self.spread_rate
         stamp_rate = self.stamp_rate
         lock_slip_rate = self.lock_slip_rate
 
@@ -554,9 +629,18 @@ class _FastParetoGridEvaluator:
                     ric = _fast_rank_ic_prepped(ps, prep[0], prep[1])
                     if math.isfinite(ric):
                         ics.append(ric)
-                z = ps - np.mean(ps)
-                s_abs = float(np.sum(np.abs(z)))
-                wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
+                inv_s = self.inv_slices[s_idx]
+                if inv_s is not None:
+                    wt = np.zeros(hi - lo, dtype=np.float64)
+                    if np.any(inv_s):
+                        z_inv = ps[inv_s] - float(np.mean(ps[inv_s]))
+                        s_abs = float(np.sum(np.abs(z_inv)))
+                        if s_abs > 1e-12:
+                            wt[inv_s] = z_inv / s_abs
+                else:
+                    z = ps - np.mean(ps)
+                    s_abs = float(np.sum(np.abs(z)))
+                    wt = (z / s_abs) if s_abs > 1e-12 else np.zeros(hi - lo, dtype=np.float64)
             else:
                 wt = np.empty(0, dtype=np.float64)
 
@@ -566,13 +650,13 @@ class _FastParetoGridEvaluator:
 
             ex_rec = self.exited_info[s_idx]
             if ex_rec is not None:
-                ex_c, ex_eta_vol, ex_aum_over_adv = ex_rec
+                ex_c, ex_eta_vol, ex_aum_over_adv, ex_sp, ex_st = ex_rec
                 ex_w = prev_w[ex_c]
                 ex_dw = np.abs(ex_w)
                 ex_part = np.clip(ex_dw * ex_aum_over_adv, 0.0, 1.0)
-                ex_c_spread = float(np.sum(ex_dw)) * spread_rate
+                ex_c_spread = float(np.sum(ex_dw * ex_sp))
                 ex_c_stamp = (
-                    float(np.sum(np.maximum(ex_w, 0.0))) * stamp_rate if stamp_rate > 0.0 else 0.0
+                    float(np.sum(np.maximum(ex_w, 0.0) * ex_st)) if stamp_rate > 0.0 else 0.0
                 )
                 ex_c_imp = float(np.sum(ex_dw * ex_eta_vol * np.sqrt(ex_part)))
                 prev_w[ex_c] = 0.0
@@ -584,9 +668,12 @@ class _FastParetoGridEvaluator:
             prev_w[codes_s] = wt
 
             part = np.clip(dw_act * self.aum_over_adv_slices[s_idx], 0.0, 1.0)
-            c_spread = float(np.sum(dw_act)) * spread_rate + ex_c_spread
+            c_spread = float(np.sum(dw_act * self.spread_slices[s_idx])) + ex_c_spread
             if stamp_rate > 0.0:
-                c_stamp = float(np.sum(np.maximum(w_prev_al - wt, 0.0))) * stamp_rate + ex_c_stamp
+                c_stamp = (
+                    float(np.sum(np.maximum(w_prev_al - wt, 0.0) * self.stamp_slices[s_idx]))
+                    + ex_c_stamp
+                )
             else:
                 c_stamp = 0.0
             locked = self.locked_slices[s_idx]
@@ -601,15 +688,15 @@ class _FastParetoGridEvaluator:
         ric_mean = float(np.mean(ics)) if ics else 0.0
         net1 = g_arr - c_arr
         net2 = g_arr - 2.0 * c_arr
-        sqrt_ppy = math.sqrt(252.0)
+        sqrt_ppy = math.sqrt(self.periods_per_year)
 
         def _sr(r_s: np.ndarray) -> float:
             sd = float(np.std(r_s, ddof=1)) if len(r_s) > 1 else 0.0
             return float(np.mean(r_s) / sd * sqrt_ppy) if sd > 1e-12 else 0.0
 
-        eq = np.cumsum(net1)
-        peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
-        dd = peak - eq
+        w_c = np.r_[1.0, np.cumprod(1.0 + np.clip(net1, -0.95, 5.0))]
+        peak = np.maximum.accumulate(w_c)
+        dd = (peak - w_c) / np.maximum(peak, 1e-12)
         max_dd = float(dd.max()) if len(dd) else 0.0
         return ric_mean, _sr(net1), _sr(net2), max_dd
 
@@ -989,8 +1076,18 @@ class ParetoConformalPostTrainingAligner:
         cal_aid = np.asarray(cal_arr["aid"], dtype=np.int64)
         cal_bounds = [(int(r[0]), int(r[1])) for r in np.asarray(cal_arr["bounds"], dtype=np.int64)]
 
-        # Map CRYPTO -> US for granular_evaluator cost model (0 CN stamp duty / limit-lock)
-        eval_mkt = "CN" if self.market == "CN" else "US"
+        # Native per-market cost & annualization (US=252d/5bps, CN=252d/5+10bps, CRYPTO=365d/8bps)
+        eval_mkt = self.market if self.market in ("US", "CN", "CRYPTO") else "US"
+        cal_ic = (
+            np.asarray(cal_arr["is_crypto"], dtype=bool)
+            if "is_crypto" in cal_arr and cal_arr["is_crypto"] is not None
+            else None
+        )
+        cal_inv = (
+            np.asarray(cal_arr["investable"], dtype=bool)
+            if "investable" in cal_arr and cal_arr["investable"] is not None
+            else None
+        )
 
         # Precompute reusable cross-sectional stats + Dim2/Dim6 exact fast scorer ONCE (not 72x!)
         panel = _PrecomputedCSPanel(cal_arr)
@@ -1004,6 +1101,8 @@ class ParetoConformalPostTrainingAligner:
                 n_unique=panel.n_unique,
                 unique_per_sess=panel.unique_per_sess,
                 market=eval_mkt,
+                is_crypto=cal_ic,
+                investable=cal_inv,
             )
             if panel.unique_per_sess
             else None
@@ -1023,6 +1122,8 @@ class ParetoConformalPostTrainingAligner:
                 liquidity=cal_adv,
                 exposures=cal_exp,
                 asset_ids=cal_aid,
+                is_crypto=cal_ic,
+                investable=cal_inv,
                 market=eval_mkt,  # type: ignore[arg-type]
                 n_trials=1,
             )
@@ -1089,6 +1190,8 @@ class ParetoConformalPostTrainingAligner:
                     liquidity=cal_adv,
                     exposures=cal_exp,
                     asset_ids=cal_aid,
+                    is_crypto=cal_ic,
+                    investable=cal_inv,
                     market=eval_mkt,  # type: ignore[arg-type]
                     n_trials=1,
                 )
@@ -1589,7 +1692,16 @@ class GPAlphaDecayEnsembleStacker:
         ics = np.zeros(len(bounds), dtype=np.float64)
         pnls = np.zeros(len(bounds), dtype=np.float64)
         ac_vals: list[float] = []
-        cost_1x = 0.0020 if self.market == "CN" else 0.0012
+        from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+
+        mkt_ens = self.market if self.market in ("US", "CN", "CRYPTO") else "US"
+        prof_ens = get_market_cost_profile(mkt_ens)
+        # Effective linear + impact 1x cost proxy per unit turnover (US 12, CRYPTO 16, CN 20 bps)
+        cost_1x = (
+            float(prof_ens["spread_bps"]) * 1e-4
+            + 0.5 * float(prof_ens["stamp_bps"]) * 1e-4
+            + (0.0010 if self.market == "CN" else (0.0008 if self.market == "CRYPTO" else 0.0007))
+        )
 
         if unique_per_sess and n_unique > 0:
             prev_sc = np.zeros(n_unique, dtype=np.float64)

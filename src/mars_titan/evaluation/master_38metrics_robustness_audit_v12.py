@@ -24,9 +24,11 @@ from scipy import stats
 
 from mars_titan.evaluation import factor_neutralization as fn
 from mars_titan.evaluation.granular_evaluator import (
+    MARKET_COST_PROFILES,
     QUANTILE_LEVELS_9,
     _compute_portfolio_var05_backtest,
     _normalize_adv_usd,
+    christoffersen_conditional_coverage_test,
     christoffersen_independence_test,
     discrete_crps,
     kupiec_pof_test,
@@ -34,7 +36,7 @@ from mars_titan.evaluation.granular_evaluator import (
 
 SEALED_HOLDOUT_EPOCH_DAY: int = 19723  # 2024-01-01 UTC epoch day
 VALID_MARKETS_V12: tuple[str, ...] = ("US", "CN", "CRYPTO")
-MIN_FACTOR_RANK_FOR_FACTOR_COV: int = 5  # K <= 4 misses residual cross-stock covariance -> EWMA
+MIN_FACTOR_RANK_FOR_FACTOR_COV: int = 5  # K <= 4 misses cross-stock cov -> causal_corr_ewma
 
 
 def resolve_var_cov_mode(
@@ -47,9 +49,9 @@ def resolve_var_cov_mode(
     """Resolve portfolio VaR covariance mode.
 
     When `var_cov_mode == "auto"` and `exposures` is absent or low-rank (`K < min_factor_rank`,
-    e.g. `K <= 4` in v13 panels without an explicit full-rank `factor_cov`), fall back to
-    strictly causal realized portfolio EWMA volatility (`"ewma_portfolio"`) so residual
-    cross-stock covariance outside those few factors is not silently ignored.
+    e.g. `K <= 4` in v13/v14 panels without an explicit full-rank `factor_cov`), use strictly
+    causal correlation-scaled model VaR (`"causal_corr_ewma"`) so residual cross-stock covariance
+    is captured while remaining 100% coupled to the model's own `q05`/`q50`/`q95` quantiles.
     """
     if var_cov_mode != "auto":
         return var_cov_mode
@@ -61,37 +63,13 @@ def resolve_var_cov_mode(
         and np.asarray(exposures).shape[1] >= int(min_factor_rank)
     ):
         return "auto"
-    return "ewma_portfolio"
+    return "causal_corr_ewma"
 
 
+# Single unified institutional execution & cost table shared with granular_evaluator,
+# sota_certification_harness, and pareto_conformal_alignment_v12 ($50M US/CN, $10M CRYPTO).
 MARKET_EXEC_PARAMS: dict[str, dict[str, float]] = {
-    "US": {
-        "periods_per_year": 252.0,
-        "spread_bps": 5.0,
-        "impact_eta": 0.15,
-        "aum_musd": 10.0,
-        "stamp_bps": 0.0,
-        "limit_lock_thr": 99.0,
-        "limit_lock_slip_bps": 0.0,
-    },
-    "CN": {
-        "periods_per_year": 252.0,
-        "spread_bps": 5.0,
-        "impact_eta": 0.15,
-        "aum_musd": 10.0,
-        "stamp_bps": 10.0,
-        "limit_lock_thr": 0.095,
-        "limit_lock_slip_bps": 50.0,
-    },
-    "CRYPTO": {
-        "periods_per_year": 365.0,
-        "spread_bps": 8.0,  # Realistic Binance spot taker/maker blended half-spread + fee
-        "impact_eta": 0.18,
-        "aum_musd": 5.0,
-        "stamp_bps": 0.0,
-        "limit_lock_thr": 99.0,
-        "limit_lock_slip_bps": 0.0,
-    },
+    k: dict(v) for k, v in MARKET_COST_PROFILES.items()
 }
 
 
@@ -151,18 +129,44 @@ def _compute_session_portfolio_series(
     aid: np.ndarray,
     bounds: Sequence[tuple[int, int]],
     market: str,
+    is_crypto: np.ndarray | None = None,
+    investable: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute session-by-session gross returns, Almgren-Chriss costs, market ret, and weights."""
+    """Compute session-by-session gross returns, per-asset-class Almgren-Chriss costs, and weights.
+
+    When `is_crypto` is provided on unified Equity+Crypto (or `crypto_only`) panels, equity rows
+    pay `market` equity costs (US 5 bps / CN 5 bps + 10 bps stamp + limit-lock, eta=0.15) while
+    crypto rows pay CRYPTO costs (8 bps half-spread, 0 stamp/lock, eta=0.18).
+    When `investable` is provided, non-investable rows strictly receive `weight = 0.0` before
+    dollar-neutral unit-L1 normalization.
+    """
     cfg = MARKET_EXEC_PARAMS[market]
-    spread_rate = cfg["spread_bps"] * 1e-4
-    impact_eta = cfg["impact_eta"]
+    cr_cfg = MARKET_EXEC_PARAMS["CRYPTO"]
+    eq_spread_rate = cfg["spread_bps"] * 1e-4
+    eq_impact_eta = cfg["impact_eta"]
     aum_usd = cfg["aum_musd"] * 1e6
-    stamp_rate = cfg["stamp_bps"] * 1e-4
+    eq_stamp_rate = cfg["stamp_bps"] * 1e-4
     lock_thr = cfg["limit_lock_thr"]
     lock_slip = cfg["limit_lock_slip_bps"] * 1e-4
+    cr_spread_rate = cr_cfg["spread_bps"] * 1e-4
+    cr_impact_eta = cr_cfg["impact_eta"]
 
     n_rows = len(pred)
     n_sess = len(bounds)
+    ic_mask: np.ndarray | None = None
+    if is_crypto is not None:
+        ic_cand = np.asarray(is_crypto, dtype=bool).reshape(-1)
+        if ic_cand.shape[0] == n_rows:
+            ic_mask = ic_cand
+            # Pure crypto slice on a US/CN panel trades crypto-only liquidity at CRYPTO AUM scale
+            if bool(ic_mask.all()) and market != "CRYPTO":
+                aum_usd = cr_cfg["aum_musd"] * 1e6
+    inv_mask: np.ndarray | None = None
+    if investable is not None:
+        inv_cand = np.asarray(investable, dtype=bool).reshape(-1)
+        if inv_cand.shape[0] == n_rows:
+            inv_mask = inv_cand
+
     w_all = np.zeros(n_rows, dtype=np.float64)
     gross = np.zeros(n_sess, dtype=np.float64)
     cost_1x = np.zeros(n_sess, dtype=np.float64)
@@ -179,6 +183,7 @@ def _compute_session_portfolio_series(
     prev_w: dict[int, float] = {}
     prev_v: dict[int, float] = {}
     prev_a: dict[int, float] = {}
+    prev_ic: dict[int, bool] = {}
 
     for s_idx, (lo, hi) in enumerate(bounds):
         if hi <= lo:
@@ -202,12 +207,39 @@ def _compute_session_portfolio_series(
             if np.any(hi_m) and np.any(lo_m):
                 sess_topq[s_idx] = float(np.mean(ys[hi_m]) - np.mean(ys[lo_m]))
 
-        # Dollar-neutral unit-L1 portfolio weights (strictly identical to granular_evaluator)
-        z = ps - float(np.mean(ps))
-        l1 = float(np.sum(np.abs(z)))
-        wt = (z / l1) if l1 > 1e-12 else np.zeros_like(ps)
+        # Dollar-neutral unit-L1 portfolio weights with strict `investable` weighting gate
+        if inv_mask is not None:
+            inv_s = inv_mask[lo:hi]
+            wt = np.zeros_like(ps)
+            if np.any(inv_s):
+                p_inv = ps[inv_s]
+                z_inv = p_inv - float(np.mean(p_inv))
+                l1 = float(np.sum(np.abs(z_inv)))
+                if l1 > 1e-12:
+                    wt[inv_s] = z_inv / l1
+        else:
+            z = ps - float(np.mean(ps))
+            l1 = float(np.sum(np.abs(z)))
+            wt = (z / l1) if l1 > 1e-12 else np.zeros_like(ps)
         w_all[lo:hi] = wt
         gross[s_idx] = float(np.dot(wt, ys))
+
+        if ic_mask is not None:
+            ic_s = ic_mask[lo:hi]
+            sp_vec: np.ndarray | float = np.where(ic_s, cr_spread_rate, eq_spread_rate)
+            eta_vec: np.ndarray | float = np.where(ic_s, cr_impact_eta, eq_impact_eta)
+            st_vec: np.ndarray | float = np.where(ic_s, 0.0, eq_stamp_rate)
+            locked = (
+                (np.abs(ys) >= lock_thr) & (~ic_s)
+                if market == "CN"
+                else np.zeros(len(ys), dtype=bool)
+            )
+        else:
+            ic_s = None
+            sp_vec = eq_spread_rate
+            eta_vec = eq_impact_eta
+            st_vec = eq_stamp_rate
+            locked = (np.abs(ys) >= lock_thr) if market == "CN" else np.zeros(len(ys), dtype=bool)
 
         w_prev_al = np.array([prev_w.get(int(k), 0.0) for k in ids], dtype=np.float64)
         dw_act = np.abs(wt - w_prev_al)
@@ -225,11 +257,22 @@ def _compute_session_portfolio_series(
             )
             ex_part = np.clip((ex_dw * aum_usd) / ex_adv, 0.0, 1.0)
             ex_to = float(np.sum(ex_dw))
-            ex_cost = (
-                float(np.sum(ex_dw) * spread_rate)
-                + float(np.sum(ex_sell) * stamp_rate)
-                + float(np.sum(ex_dw * impact_eta * ex_v * np.sqrt(ex_part)))
-            )
+            if ic_mask is not None:
+                ex_ic = np.array([prev_ic.get(k, False) for k in ex_ids], dtype=bool)
+                ex_sp = np.where(ex_ic, cr_spread_rate, eq_spread_rate)
+                ex_eta = np.where(ex_ic, cr_impact_eta, eq_impact_eta)
+                ex_st = np.where(ex_ic, 0.0, eq_stamp_rate)
+                ex_cost = (
+                    float(np.sum(ex_dw * ex_sp))
+                    + float(np.sum(ex_sell * ex_st))
+                    + float(np.sum(ex_dw * ex_eta * ex_v * np.sqrt(ex_part)))
+                )
+            else:
+                ex_cost = (
+                    float(np.sum(ex_dw) * eq_spread_rate)
+                    + float(np.sum(ex_sell) * eq_stamp_rate)
+                    + float(np.sum(ex_dw * eq_impact_eta * ex_v * np.sqrt(ex_part)))
+                )
         else:
             ex_to = 0.0
             ex_cost = 0.0
@@ -237,14 +280,15 @@ def _compute_session_portfolio_series(
         prev_w = {int(k): float(wv) for k, wv in zip(ids, wt, strict=True)}
         prev_v = {int(k): float(vv) for k, vv in zip(ids, vs, strict=True)}
         prev_a = {int(k): float(av) for k, av in zip(ids, adv_s, strict=True)}
+        if ic_s is not None:
+            prev_ic = {int(k): bool(cv) for k, cv in zip(ids, ic_s.tolist(), strict=True)}
 
-        locked = (np.abs(ys) >= lock_thr) if market == "CN" else np.zeros(len(ys), dtype=bool)
         part = np.clip((dw_act * aum_usd) / adv_s, 0.0, 1.0)
         c_act = (
-            float(np.sum(dw_act) * spread_rate)
-            + float(np.sum(sell_act) * stamp_rate)
+            float(np.sum(dw_act * sp_vec))
+            + float(np.sum(sell_act * st_vec))
             + float(np.sum(dw_act[locked]) * lock_slip)
-            + float(np.sum(dw_act * impact_eta * vs * np.sqrt(part)))
+            + float(np.sum(dw_act * eta_vec * vs * np.sqrt(part)))
         )
         turnover[s_idx] = float(np.sum(dw_act)) + ex_to
         cost_1x[s_idx] = c_act + ex_cost
@@ -306,13 +350,16 @@ def _econ_metrics_from_returns(
         sd = float(np.std(r, ddof=1))
         return float(np.mean(r) / sd * math.sqrt(periods_per_year)) if sd > 1e-12 else 0.0
 
-    # Additive drawdown (exact match with granular_evaluator) + compounded equity for CAGR
+    # Compounded equity & compounded MDD (unified with CAGR, Calmar, granular_evaluator & harness)
     eq_add = np.cumsum(r1)
     peak_add = np.maximum.accumulate(np.r_[0.0, eq_add])[1:]
     mdd_add = float(np.max(peak_add - eq_add)) if n else 0.0
 
     r1_safe = np.clip(r1, -0.95, 5.0)
     wealth = np.cumprod(1.0 + r1_safe)
+    wealth_curve = np.r_[1.0, wealth]
+    peak_w = np.maximum.accumulate(wealth_curve)
+    mdd_comp = float(np.max((peak_w - wealth_curve) / np.maximum(peak_w, 1e-12))) if n else 0.0
     final_wealth = float(wealth[-1])
     years = float(n) / periods_per_year
     cagr = float(final_wealth ** (1.0 / max(years, 1e-6)) - 1.0) if final_wealth > 0.0 else -1.0
@@ -340,7 +387,7 @@ def _econ_metrics_from_returns(
     else:
         profit_factor = 999.0 if sum_pos > 0.0 else 0.0
 
-    calmar = float(cagr / max(mdd_add, 1e-4))
+    calmar = float(cagr / max(mdd_comp, 1e-4))
 
     # Jensen's Alpha: OLS r_p = alpha + beta * r_m + eps (with Newey-West lag-3 t-stat)
     rm = np.asarray(mkt_ret, dtype=np.float64)
@@ -372,7 +419,8 @@ def _econ_metrics_from_returns(
         "sharpe_1x": round(_safe_float(_sr(r1)), 4),
         "sharpe_2x": round(_safe_float(_sr(r2)), 4),
         "sharpe_3x": round(_safe_float(_sr(r3)), 4),
-        "max_drawdown": round(_safe_float(mdd_add), 6),
+        "max_drawdown": round(_safe_float(mdd_comp), 6),
+        "max_drawdown_additive": round(_safe_float(mdd_add), 6),
         "cagr": round(_safe_float(cagr), 6),
         "sortino": round(_safe_float(sortino), 4),
         "win_rate": round(_safe_float(win_rate), 5),
@@ -430,8 +478,10 @@ def _compute_subset_metrics(
     sess_slice: np.ndarray | None = None,
     precomputed_port: dict[str, np.ndarray] | None = None,
     var_cov_mode: str = "auto",
+    is_crypto: np.ndarray | None = None,
+    investable: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute ALL 42 institutional metrics on full eval or any session subset."""
+    """Compute ALL 44+ institutional metrics on full eval or any session subset."""
     if market not in MARKET_EXEC_PARAMS:
         raise ValueError(f"Unsupported market {market!r}; must be in {VALID_MARKETS_V12}")
     cfg = MARKET_EXEC_PARAMS[market]
@@ -457,6 +507,8 @@ def _compute_subset_metrics(
         a_s = adv[row_idx]
         e_s = exp[row_idx] if exp is not None else None
         id_s = aid[row_idx]
+        ic_s = is_crypto[row_idx] if is_crypto is not None else None
+        inv_s = investable[row_idx] if investable is not None else None
         b_s = new_bounds
         if precomputed_port is not None:
             port = {
@@ -475,10 +527,18 @@ def _compute_subset_metrics(
             }
         else:
             port = _compute_session_portfolio_series(
-                pred=p_s, y=y_s, vol=v_s, adv=a_s, aid=id_s, bounds=b_s, market=market
+                pred=p_s,
+                y=y_s,
+                vol=v_s,
+                adv=a_s,
+                aid=id_s,
+                bounds=b_s,
+                market=market,
+                is_crypto=ic_s,
+                investable=inv_s,
             )
     else:
-        p_s, y_s, q_s, pr_s, v_s, a_s, e_s, id_s, b_s = (
+        p_s, y_s, q_s, pr_s, v_s, a_s, e_s, id_s, b_s, ic_s, inv_s = (
             pred,
             y,
             q,
@@ -488,12 +548,22 @@ def _compute_subset_metrics(
             exp,
             aid,
             bounds,
+            is_crypto,
+            investable,
         )
         port = (
             precomputed_port
             if precomputed_port is not None
             else _compute_session_portfolio_series(
-                pred=p_s, y=y_s, vol=v_s, adv=a_s, aid=id_s, bounds=b_s, market=market
+                pred=p_s,
+                y=y_s,
+                vol=v_s,
+                adv=a_s,
+                aid=id_s,
+                bounds=b_s,
+                market=market,
+                is_crypto=ic_s,
+                investable=inv_s,
             )
         )
 
@@ -595,8 +665,11 @@ def _compute_subset_metrics(
         "width_80_raw": float("nan"),
         "width_90_raw": float("nan"),
         "var05_rate": float("nan"),
+        "var05_n_violations": 0.0,
         "var05_kupiec_p": float("nan"),
         "var05_christoffersen_p": float("nan"),
+        "var05_cc_p": float("nan"),
+        "var05_calibration_pass": 0.0,
     }
     if q_s is not None and q_s.ndim == 2 and q_s.shape[1] == len(QUANTILE_LEVELS_9):
         q_sorted = np.sort(np.asarray(q_s, dtype=np.float64), axis=1)
@@ -628,9 +701,12 @@ def _compute_subset_metrics(
             var_cov_mode=eff_var_mode,
             var_ewma_decay=0.94,
             min_factor_rank=MIN_FACTOR_RANK_FOR_FACTOR_COV,
+            session_costs=port["cost_1x"],
+            tail_adjust=True,
         )
         kup = kupiec_pof_test(port_viol, 0.05)
         chr_t = christoffersen_independence_test(port_viol)
+        cc_t = christoffersen_conditional_coverage_test(port_viol, 0.05)
         unc = {
             "crps": round(float(crps_d["crps"]), 6),
             "pinball_mean": round(float(crps_d["pinball_mean"]), 6),
@@ -641,8 +717,11 @@ def _compute_subset_metrics(
             "width_80_raw": round(w80, 6),
             "width_90_raw": round(w90, 6),
             "var05_rate": round(float(kup["rate"]), 5),
+            "var05_n_violations": int(kup["n_violations"]),
             "var05_kupiec_p": round(float(kup["p_value"]), 5),
             "var05_christoffersen_p": round(float(chr_t["p_value"]), 5),
+            "var05_cc_p": round(float(cc_t["p_value"]), 5),
+            "var05_calibration_pass": float(cc_t["passed"]),
         }
 
     return {
@@ -790,6 +869,8 @@ def load_canonical_eval_arrays(npz_path: Path) -> dict[str, Any]:
             out["target_valid"] = np.asarray(z["ev_target_valid"], dtype=bool)
         if "ev_investable" in z.files:
             out["investable"] = np.asarray(z["ev_investable"], dtype=bool)
+        if "ev_is_crypto" in z.files:
+            out["is_crypto"] = np.asarray(z["ev_is_crypto"], dtype=bool)
         return _filter_eval_dict_by_target_valid(out)
 
 
@@ -802,7 +883,7 @@ def audit_model_full_38metrics_and_robustness(
     perturbation_seed: int = 2026,
     var_cov_mode: str = "auto",
 ) -> dict[str, Any]:
-    """Run FULL 42-metric audit + Walk-Forward, Regime, Stress, Cost Sensitivity & Perturbation."""
+    """Run FULL 44-metric audit + Walk-Forward, Regime, Stress, Cost Sensitivity & Perturbation."""
     arr = _filter_eval_dict_by_target_valid(dict(arr))
     pred = np.asarray(arr["pred"], dtype=np.float64)
     y = np.asarray(arr["y"], dtype=np.float64)
@@ -812,12 +893,24 @@ def audit_model_full_38metrics_and_robustness(
     adv = np.asarray(arr["adv"], dtype=np.float64)
     exp = None if arr.get("exp") is None else np.asarray(arr["exp"], dtype=np.float64)
     aid = np.asarray(arr["aid"], dtype=np.int64)
+    is_crypto = None if arr.get("is_crypto") is None else np.asarray(arr["is_crypto"], dtype=bool)
+    investable = (
+        None if arr.get("investable") is None else np.asarray(arr["investable"], dtype=bool)
+    )
     bounds = list(arr["bounds"])
     n_sess = len(bounds)
     ppy = MARKET_EXEC_PARAMS[market]["periods_per_year"]
 
     port = _compute_session_portfolio_series(
-        pred=pred, y=y, vol=vol, adv=adv, aid=aid, bounds=bounds, market=market
+        pred=pred,
+        y=y,
+        vol=vol,
+        adv=adv,
+        aid=aid,
+        bounds=bounds,
+        market=market,
+        is_crypto=is_crypto,
+        investable=investable,
     )
     eff_var_mode = resolve_var_cov_mode(exp, factor_cov=None, var_cov_mode=var_cov_mode)
     oos_metrics = _compute_subset_metrics(
@@ -833,6 +926,8 @@ def audit_model_full_38metrics_and_robustness(
         market=market,
         precomputed_port=port,
         var_cov_mode=var_cov_mode,
+        is_crypto=is_crypto,
+        investable=investable,
     )
     oos_metrics["nan_count"] = int(arr.get("nan_count", 0))
     oos_metrics["max_day_verified_lt_2024"] = int(arr.get("max_day", -1))
@@ -998,7 +1093,15 @@ def audit_model_full_38metrics_and_robustness(
     for gamma in (0.01, 0.05, 0.10):
         p_noisy = pred + rng.normal(0.0, gamma * p_std, size=pred.shape)
         pt_n = _compute_session_portfolio_series(
-            pred=p_noisy, y=y, vol=vol, adv=adv, aid=aid, bounds=bounds, market=market
+            pred=p_noisy,
+            y=y,
+            vol=vol,
+            adv=adv,
+            aid=aid,
+            bounds=bounds,
+            market=market,
+            is_crypto=is_crypto,
+            investable=investable,
         )
         ic_n = float(np.nanmean(pt_n["sess_ic"]))
         sd_n = float(np.std(pt_n["net_1x"], ddof=1))
@@ -1017,7 +1120,15 @@ def audit_model_full_38metrics_and_robustness(
     drop_mask = rng.random(size=pred.shape) < 0.10
     p_drop = np.where(drop_mask, 0.0, pred)
     pt_d = _compute_session_portfolio_series(
-        pred=p_drop, y=y, vol=vol, adv=adv, aid=aid, bounds=bounds, market=market
+        pred=p_drop,
+        y=y,
+        vol=vol,
+        adv=adv,
+        aid=aid,
+        bounds=bounds,
+        market=market,
+        is_crypto=is_crypto,
+        investable=investable,
     )
     ic_d = float(np.nanmean(pt_d["sess_ic"]))
     sd_d = float(np.std(pt_d["net_1x"], ddof=1))
@@ -1124,8 +1235,6 @@ def build_sota_dominance_scoreboard(
         ("pinball_mean", False),
         ("pinaw_80", False),
         ("pinaw_90", False),
-        ("var05_kupiec_p", True),
-        ("var05_christoffersen_p", True),
     )
 
     per_metric: dict[str, Any] = {}
@@ -1212,6 +1321,68 @@ def build_sota_dominance_scoreboard(
                 "advantage": round(adv, 5),
                 "status": status,
             }
+
+    # P1-3: Treat Kupiec POF, Christoffersen Independence, and Conditional Coverage LR_cc as
+    # binary calibration pass/fail gates (p >= 0.05 & n_viol > 0), NEVER invalid higher-is-better
+    # rank-ordering of Uniform(0, 1) p-values under H0!
+    def _eval_var_gate(
+        items: Sequence[Mapping[str, Any]],
+        key: str,
+    ) -> tuple[bool, tuple[str, float]] | None:
+        cands: list[tuple[bool, float, str, float]] = []
+        for it in items:
+            m42 = it["metrics_42"]
+            v = m42.get(key)
+            if v is None or not math.isfinite(float(v)):
+                continue
+            pv = float(v)
+            rate = float(m42.get("var05_rate", 0.0))
+            n_viol_raw = m42.get("var05_n_violations")
+            n_viol = (
+                int(n_viol_raw)
+                if n_viol_raw is not None and math.isfinite(float(n_viol_raw))
+                else (1 if rate > 0.0 else 0)
+            )
+            passed = (pv >= 0.05) and (n_viol > 0)
+            dist = abs(rate - 0.05) if math.isfinite(rate) else 1.0
+            cands.append((passed, dist, str(it["model_id"]), pv))
+        if not cands:
+            return None
+        passing = [c for c in cands if c[0]]
+        if passing:
+            best = min(passing, key=lambda c: c[1])
+            return True, (best[2], best[3])
+        best_fail = min(cands, key=lambda c: (c[1], -c[3]))
+        return False, (best_fail[2], best_fail[3])
+
+    for mk in ("var05_kupiec_p", "var05_christoffersen_p", "var05_cc_p"):
+        o_gate = _eval_var_gate(our_audits, mk)
+        r_gate = _eval_var_gate(active_rivals or rival_audits, mk)
+        if o_gate is None or r_gate is None:
+            continue
+        our_pass, best_o = o_gate
+        riv_pass, best_r = r_gate
+        if our_pass and not riv_pass:
+            status = "WIN"
+            wins += 1
+        elif riv_pass and not our_pass:
+            status = "LOSS"
+            losses += 1
+        else:
+            status = "TIE"
+            ties += 1
+        per_metric[mk] = {
+            "higher_is_better": "calibration_gate_p>=0.05_and_n_viol>0",
+            "gate_threshold": 0.05,
+            "our_passed": bool(our_pass),
+            "rival_passed": bool(riv_pass),
+            "best_mars_titan_model": best_o[0],
+            "best_mars_titan_val": round(best_o[1], 6),
+            "best_rival_model": best_r[0],
+            "best_rival_val": round(best_r[1], 6),
+            "advantage": round(float(int(our_pass) - int(riv_pass)), 6),
+            "status": status,
+        }
 
     return {
         "total_metrics_compared": wins + ties + losses,

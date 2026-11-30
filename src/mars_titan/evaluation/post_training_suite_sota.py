@@ -55,6 +55,7 @@ from mars_titan.evaluation.enhanced_posttraining import (
 from mars_titan.evaluation.granular_evaluator import (
     QUANTILE_LEVELS_9,
     evaluate_granular_six_dimensions,
+    get_market_cost_profile,
 )
 from mars_titan.evaluation.metacognitive_agent import (
     ConvexPortfolioOptimizerPPlus,
@@ -100,7 +101,7 @@ _STANDARD_Z9 = np.array(
 )
 _BLEND_MODES: tuple[str, ...] = ("oas_icir_rp", "oas_icir", "risk_parity", "equal")
 _POINT_LOSSES: tuple[str, ...] = ("huber", "lad")
-_STAGE2_MARKETS: tuple[str, ...] = ("US", "CN")
+_STAGE2_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 
 
 def _utc_now_iso() -> str:
@@ -397,9 +398,10 @@ class Stage2Config:
     disagreement_kappa: float = 0.0
     cka_weights: tuple[float, ...] | None = None
     cka_matrix: tuple[tuple[float, ...], ...] | None = None
-    spread_bps: float = 5.0
-    impact_eta: float = 0.15
-    aum_musd: float = 50.0
+    spread_bps: float | None = None
+    impact_eta: float | None = None
+    aum_musd: float | None = None
+    periods_per_year: float | None = None
     market: str = "US"
     device: str = "cpu"
     min_assets_per_session: int = 10
@@ -409,11 +411,22 @@ class Stage2Config:
             raise ValueError(f"point_loss inválido {self.point_loss!r}")
         if self.blend_mode not in _BLEND_MODES:
             raise ValueError(f"blend_mode inválido {self.blend_mode!r}; válidos: {_BLEND_MODES}")
+        mkt_norm = str(self.market).strip().upper()
+        object.__setattr__(self, "market", mkt_norm)
         if self.market not in _STAGE2_MARKETS:
             raise ValueError(
                 f"market inválido {self.market!r}; válidos: {_STAGE2_MARKETS} "
                 "(FM-8 prohíbe mezclar mercados)"
             )
+        prof = get_market_cost_profile(self.market)
+        if self.spread_bps is None:
+            object.__setattr__(self, "spread_bps", float(prof["spread_bps"]))
+        if self.impact_eta is None:
+            object.__setattr__(self, "impact_eta", float(prof["impact_eta"]))
+        if self.aum_musd is None:
+            object.__setattr__(self, "aum_musd", float(prof["aum_musd"]))
+        if self.periods_per_year is None:
+            object.__setattr__(self, "periods_per_year", float(prof["periods_per_year"]))
         if self.n_vol_strata < 1 or self.n_vol_strata > 20:
             raise ValueError("n_vol_strata debe estar en [1, 20]")
         if not (0.0 <= self.risk_parity_mix <= 1.0):
@@ -517,9 +530,7 @@ def run_cross_family_disagreement_stack(
         impact_cost=impact_cost,
         gross_limit=gross_limit,
     )
-    w_t = opt_p.solve_torch(
-        signal_t, vol=vol_t, exposures=exp_t, w_prev=w_prev_t, pos_cap=pos_cap
-    )
+    w_t = opt_p.solve_torch(signal_t, vol=vol_t, exposures=exp_t, w_prev=w_prev_t, pos_cap=pos_cap)
     w_np = w_t.detach().cpu().numpy().astype(np.float64)
     ratio = sigma_eff_1d / np.maximum(real_vol_1d, 1e-6)
     return dict(
@@ -686,9 +697,10 @@ def _compute_session_net1_series(
                     abs_ow = abs(old_w)
                     exit_to += abs_ow
                     part_ex = min(max(abs_ow * (aum_musd * 1e6) / max(old_adv, 1e4), 0.0), 1.0)
-                    exit_cost += abs_ow * (
-                        spread_rate + impact_eta * old_v * math.sqrt(part_ex)
-                    ) + max(old_w, 0.0) * stamp_rate
+                    exit_cost += (
+                        abs_ow * (spread_rate + impact_eta * old_v * math.sqrt(part_ex))
+                        + max(old_w, 0.0) * stamp_rate
+                    )
             prev_map = {
                 cur_ids[i]: (float(wt[i]), float(vt[i]), float(advt[i]))
                 for i in range(len(cur_ids))
@@ -977,9 +989,7 @@ class Stage2PostTrainingPipeline:
         return dict(
             families=families,
             reference_family=ref_family,
-            cal_family_mean_ic={
-                fam: float(cal_mean_ic[i]) for i, fam in enumerate(families)
-            },
+            cal_family_mean_ic={fam: float(cal_mean_ic[i]) for i, fam in enumerate(families)},
             z_cal=z_cal,
             z_eval=z_eval,
             cal_ics=cal_ics,
@@ -1306,10 +1316,7 @@ class Stage2PostTrainingPipeline:
             # Encolar ICs maduros de la sesión actual para madurar únicamente en t >= matures_at
             y_seg = y_ev[lo:hi]
             sess_ics = np.array(
-                [
-                    oa.rank_ic_vector(spec_seg[:, j], y_seg)
-                    for j in range(n_fam)
-                ],
+                [oa.rank_ic_vector(spec_seg[:, j], y_seg) for j in range(n_fam)],
                 dtype=np.float64,
             )
             sess_ics = np.nan_to_num(sess_ics, nan=0.0)
@@ -1344,6 +1351,7 @@ class Stage2PostTrainingPipeline:
                 exposures=eval_split.exposures,
                 asset_ids=eval_split.asset_ids,
                 n_trials=max(1, n_fam),
+                periods_per_year=cfg.periods_per_year,
                 spread_bps=cfg.spread_bps,
                 impact_eta=cfg.impact_eta,
                 aum_musd=cfg.aum_musd,
@@ -1366,6 +1374,7 @@ class Stage2PostTrainingPipeline:
             portfolio_weights=stage2_weights,
             asset_ids=eval_split.asset_ids,
             n_trials=max(1, n_fam),
+            periods_per_year=cfg.periods_per_year,
             spread_bps=cfg.spread_bps,
             impact_eta=cfg.impact_eta,
             aum_musd=cfg.aum_musd,
@@ -1481,18 +1490,14 @@ class Stage2PostTrainingPipeline:
             delta_dsr=float(s2_d6["dsr"]) - float(s1_d6["dsr"]),
         )
 
-        mean_blend_w = {
-            fam: float(blend["w_eval"][:, i].mean()) for i, fam in enumerate(cal_fams)
-        }
+        mean_blend_w = {fam: float(blend["w_eval"][:, i].mean()) for i, fam in enumerate(cal_fams)}
         epistemic_disagreement = dict(
             disagreement_kappa=float(cfg.disagreement_kappa),
             enabled=bool(cfg.disagreement_kappa > 0.0 and n_fam >= 2),
             mean_sigma_inflation_ratio=(
                 float(np.mean(disagreement_ratios)) if disagreement_ratios else 1.0
             ),
-            mean_disagreement_var=(
-                float(np.mean(disagreement_vars)) if disagreement_vars else 0.0
-            ),
+            mean_disagreement_var=(float(np.mean(disagreement_vars)) if disagreement_vars else 0.0),
         )
         return dict(
             config=cfg.to_dict(),
@@ -1622,9 +1627,7 @@ def _aggregate_telemetry_records(records: Sequence[Mapping[str, Any]]) -> dict[s
                 if fv is not None:
                     tool_acc.setdefault(str(t_name), []).append(fv)
     mean_tool_usage = {k: sum(v) / len(v) for k, v in tool_acc.items() if v}
-    top_tool = (
-        max(mean_tool_usage.items(), key=lambda kv: kv[1])[0] if mean_tool_usage else None
-    )
+    top_tool = max(mean_tool_usage.items(), key=lambda kv: kv[1])[0] if mean_tool_usage else None
 
     # Neuro-plasticidad desde `domain` o `extra` (Titans PT1 + Neuro-Brain 3-factor/replay)
     def _mean_dom_or_extra(key: str) -> float | None:
@@ -1774,8 +1777,8 @@ class TFMTraceAndTableExporter:
         self._telemetry_by_run: dict[str, list[dict[str, Any]]] = {}
         if isinstance(telemetry_paths, str | Path):
             p_tel = Path(telemetry_paths)
-            recs = _read_jsonl_optional(p_tel) if _is_gzip_file(p_tel) else read_telemetry_jsonl(
-                p_tel
+            recs = (
+                _read_jsonl_optional(p_tel) if _is_gzip_file(p_tel) else read_telemetry_jsonl(p_tel)
             )
             if recs:
                 self._telemetry_by_run["default"] = recs
@@ -1912,9 +1915,7 @@ class TFMTraceAndTableExporter:
             n_ctrl = len(vd.get("controls_evaluated", []))
             verdict_str = str(vd.get("verdict", "REJECT"))
             label = _latex_escape(name) if latex else name
-            v_cell = (
-                rf"\textbf{{{_latex_escape(verdict_str)}}}" if latex else f"**{verdict_str}**"
-            )
+            v_cell = rf"\textbf{{{_latex_escape(verdict_str)}}}" if latex else f"**{verdict_str}**"
             rows.append(
                 [
                     label,
@@ -2078,9 +2079,7 @@ class TFMTraceAndTableExporter:
             rows.append([placeholder] * len(headers))
         return headers, rows
 
-    def export_markdown_tables(
-        self, *, out_dir: str | Path | None = None
-    ) -> dict[str, str]:
+    def export_markdown_tables(self, *, out_dir: str | Path | None = None) -> dict[str, str]:
         """Exporta las 4 tablas TFM en Markdown GFM (y opcionalmente las escribe a disco)."""
         specs = (
             (
@@ -2120,9 +2119,7 @@ class TFMTraceAndTableExporter:
                 _atomic_write_text(base / fname, content)
         return tables
 
-    def export_latex_tables(
-        self, *, out_dir: str | Path | None = None
-    ) -> dict[str, str]:
+    def export_latex_tables(self, *, out_dir: str | Path | None = None) -> dict[str, str]:
         """Exporta las 4 tablas TFM en LaTeX `booktabs` (y opcionalmente las escribe a disco)."""
         specs = (
             (
