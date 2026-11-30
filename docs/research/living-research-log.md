@@ -2021,3 +2021,72 @@ Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, 
 #### 7. Sincronización del paquete de escritorio (`/home/gpic/Desktop/MARS-TITAN-Cuadernos-y-Documentos/`)
 
 - Sincronizados en raíz y subcarpetas `living-research-log.md` (hasta `§22.13.36`) y `mmarrs_experiment_memory.md`, añadidos `colab_g4_v13_runbook.md` y los `5` cuadernos de campaña `colab_g4_v13_{f1_titans,f2_holografico,f3_mmarrs_v12,f4_cognitivo,f5_apex_3mem_omni}.ipynb`, reconstruido `investigaciones_realizadas_verificadas.zip` y regenerado + comprobado `SHA256SUMS.txt` (`sha256sum -c` OK).
+
+### 22.13.37 Construcción del dataset canónico `dataset_v14_complete`, auditoría cuantitativa `ml4t-*`, aceleración bare-metal triple arquitectura y optimizadores Triton multi-tensor (30-nov, 13:00–23:50 CET)
+
+**Resumen en claro:** Tras pausar el lanzamiento v13 a las `13:01 CET` para construir un único dataset canónico sin huecos, sin sesgo de supervivencia y sin defectos estadísticos (`dataset_v14_complete`), se aterrizaron **`17` commits locales** verificados independientemente en `mmarrs-titan` (`685644ad..739cfcdb`, sin subir a GitHub). Se cerró la auditoría cuantitativa `ml4t-*` al 100 % (eliminando el espejismo `phantom-alpha` de `-alpha_t`, desbloqueando los fundamentales reales PIT de SEC EDGAR sin proxies sintéticos, purgando las 8 series FRED con revisión retrospectiva y blindando DSR/CPCV/VaR05/Protocolo 9b), se certificó `US/modern` (`9/9` bloques `VERIFIED.json`, `physics_dim=2.031`, `32.008.619` filas incluyendo `431` criptoactivos sin sesgo de supervivencia, `max |corr|=0,0958 < 0,10`, `0` columnas muertas/constantes), se alineó simétricamente `CN moderno` a `2000-01-04` con precios causales directos de BaoStock, y se multiplicó el rendimiento bare-metal en `sm_90`/`sm_120`/`sm_121` en FP32 estricto (`allow_tf32=False`) culminando con optimizadores Triton multi-tensor protegidos por eventos CUDA (**`CautiousOrthoGrad 1,787 ms` = `46,6×`**, **`FactoredCautiousAdamW 0,971 ms` = `67,3×`**).
+
+#### 1. Secuencia de commits aterrizados en `mmarrs-titan` desde `4c51d80a` (`17` commits locales)
+
+| Commit | Fecha | Alcance verificado |
+|---|---|---|
+| `685644ad` | 2026-11-30 | Alineación probabilística conformal causal, respaldo de covarianza `VaR05` y corredor de robustez de 44 métricas v13 |
+| `91a720ad` | 2026-11-30 | Cosechadores externos v14 pre-2024: macro ALFRED/FRED, factores OAP/JKP, SEC EDGAR PIT, noticias y CNINFO |
+| `aa85fbdf` | 2026-11-30 | Constructores `dataset_v14_complete` cero-huecos (`active_mask` vs `target_valid_mask`), bloques nuevos y alineación de máscaras |
+| `b50eab74` | 2026-11-30 | Guardas causales de higiene DoltHub (cotas OHLC, duplicados estancados, bajo volumen y splits no registrados) |
+| `88c7d0b1` | 2026-11-30 | Respaldo automático bare-metal Colab `G4 → H100`, caché de kernels por `sm_90`/`sm_120` y libro CCU multi-tarifa |
+| `ac2ddb25` | 2026-11-30 | Optimización de kernels Triton FP32 portables `sm_90`/`sm_120`/`sm_121` y precargador H2D fijado asíncrono |
+| `3243216e` | 2026-11-30 | Optimización bare-metal de preentrenamiento/entrenamiento/postentrenamiento, perfilado dinámico y `PhaseProfiler` |
+| `f450796f` | 2026-11-30 | Cargador paralelo BaoStock CN (`12–15×`), objetivos residuales en GPU y endurecimiento fail-closed de validación v14 |
+| `668b2aba` | 2026-11-30 | Integración unificada de `431` criptoactivos sin sesgo de supervivencia, almacén `CRYPTO` 24/7 y evaluación 3-vías de 44 métricas |
+| `2a481c1c` | 2026-11-30 | Almacén `SessionStore` zero-copy con `_SlabPool`, `BlockAugmenter` CSR rápido y lector de superposición `crypto_overlay` |
+| `f88a9d4f` | 2026-11-30 | Eliminación de `-alpha_t` en objetivo residual, fundamentales EDGAR/macro 100 % PIT y verificación CSR/overlay en Colab |
+| `bed298ef` | 2026-11-30 | Eliminación de deriva pre-2017 BTC, poda de canales muertos en `CRYPTO`, compresión `asinh` de colas pesadas y CLI `CRYPTO` |
+| `7839149e` | 2026-11-30 | Telemetría `PhaseProfiler` completa de 5 fases (`bwd_ms`/`h2d_ms` incluidos) y tubería GPU de datos `rivals_v13` |
+| `98436510` | 2026-11-30 | Preparación v14 en `campaign_v13`/V12/autosize (`physics_dim` en `decision_key`, DSR acumulado, `CRYPTO` 365 d) y base zero-sync |
+| `41f76489` | 2026-11-30 | Rigor cuantitativo `ml4t-*` (`embargo=5`, DSR nulo, costes por clase `is_crypto`, `investable`, CPCV 8, `VaR05`/`LR_cc`, Protocolo 9b multi-familia y `--strict-all-models`) |
+| `bf3815cc` | 2026-11-30 | Alineación simétrica `CN moderno 2000-01-04` con precios directos causales `backAdjustFactor` de BaoStock y cinta `1990–1999` |
+| `739cfcdb` | 2026-11-30 | Fusión de `CautiousOrthoGrad` y `FactoredCautiousAdamW` en kernels Triton multi-tensor FP32 protegidos por eventos CUDA |
+
+#### 2. Ingesta externa v14 pre-2024 (Etapas 1+2 cerradas; Etapa 3 CN en curso sin errores)
+
+- **Etapas 1 y 2 completas (`91a720ad`):** **`234/234` ficheros verificados con SHA-256** y **`89,51M` filas reales pre-2024** (`ALFRED` vintage macro, `OpenAssetPricing`, factores diarios `JKP`, `SEC EDGAR` PIT GAAP `19M` filas, noticias y transcripciones de resultados).
+- **Etapa 3 CN en ejecución estable (`23:48 CET`, `0` reinicios):**
+  - `external-v13-baostock.service`: **`6.847 / 8.070` sesiones (`84,85 %`)**, **`100,00 %` de `2000–2023` completado (`5.816/5.816`)**, alcanzado `1995-10-13`, `~14,94M` filas, `NRestarts=0` (ETA `100 %` `1990–2023`: `~01:15–01:25 CET`).
+  - `external-v14-cninfo.service` (`6w / 0,35 s`): **`95 / 216` meses (`43,98 %`)**, alcanzado `2015-11-02`, **`4.212.174` filas totales** (`4.088.481` consolidadas + `123.693` en staging), con **`403=0`, `429=0`, `backoff=0`, `Retry=0`, `ERROR=0`** sostenidos durante `2,56 h` continuas (ETA vol-adj `~02:20–03:20 CET`).
+
+#### 3. Cierre integral de la auditoría cuantitativa `ml4t-*` (`#1062` / `#1066`)
+
+- **P0-1 — Eliminación del espejismo `phantom-alpha` (`-alpha_t`) y empalme continuo `1926–2023` (`f88a9d4f`, `bed298ef`):** sustituido el objetivo legacy por el retorno tradable cierre-a-cierre cubierto por beta causal **`r_cc[t+1] - beta_t * f_cc[t+1]`** (sin restar intercepto `-alpha_t`, con cuarentena `max_raw_abs_ret=2.0` en renta variable y `3.0` en cripto, aplicado de forma unificada a `modern`, `century` y `CRYPTO`). Verificado en vivo sobre `US/modern` train (`5.293` sesiones, `investable & target_valid`): la regla mecánica `-trailing_252d_mean(r_cc)` desploma su Sharpe artificial de **`+20+` → `+0,297` (`+0,821 bps/día`)**, y el empalme `US/century (1999) → US/modern (2000)` elimina el salto de distribución (**`std 0,0459 → 0,0449`**, `mean -0,00000 → +0,00017`).
+- **P0-4 — Fundamentales SEC EDGAR 100 % PIT reales sin proxies (`f88a9d4f`):** eliminados los 4 respaldos silenciosos por precio/volumen (`EP, BP, SP, CFP`) y corregida la clave de acciones (`shares_out`/`shares_basic`) en `materialize_ta_stat_factor_v14.py`. En la regeneración de `US/ta_stat_factor_v14` (`74/74` canales vivos, `0` muertos/constantes, `carry_fallback_channels=[]`, `31.728.619` NNZ): **`corr(ta_cmf_20, fac_cashflow_yield_cfp)` cayó de `0,9887` → `+0,03908` winsor (`+0,04492` bruto, `n=248.383`)**, con cobertura PIT real de `BP 8,05M (25,38 %)`, `Investment 7,93M (24,98 %)`, `EP 7,77M (24,50 %)`, `CFP 7,72M (24,34 %)`, `SP 7,08M (22,31 %)`, `Shareholder Yield 5,76M (18,16 %)` y `Div Yield 3,31M (10,42 %)`.
+- **P0-5 y P1-4 — Macro 100 % PIT y compresión `asinh` sin saturación (`f88a9d4f`, `bed298ef`):** descartadas las `8` series FRED no-vintage con revisión retrospectiva (`M2SL, INDPRO, UNRATE, CPILFESL, UMCSENT, GEPUCURRENT, CHNCPI*, ICSA`), corregida la escala porcentual de `factors_oap`, añadida deduplicación en dos capas (alias + correlación solo-train `0,995`) y compresión causal `asinh` en canales de colas pesadas: **`0/548` canales `>10 %` recortados** en `US/macro_global_v14` (`[6037, 548]`), **`0/50`** en `US/crypto_context_v2` (`[25648, 50]`), **`0/48`** en `CRYPTO/crypto_context_v2` (`[3393, 48]`), y `CN/macro_global_v14` (`[4374, 547]`, `0` FRED prohibidas) + `CN/crypto_context_v2` (`[8070, 50]`).
+- **P0-2, P0-3, P1-1, P1-2, P1-3 y cobertura fail-closed de 44 métricas + Protocolo 9b (`41f76489`, `250/250` pruebas CPU):**
+  - `DEFAULT_EMBARGO_SESSIONS = 5` en `dataset_v13.py` entre `train|val`, `val|cal` y `cal|eval`.
+  - DSR con guardia `sigma_emp > 1e-6` y caída exacta a la varianza nula de Bailey–López de Prado `1/(T-1)` (eliminado `[1.0]*N`); conteo acumulado real por mercado en `family.py` (`98436510`).
+  - Perfiles únicos `MARKET_COST_PROFILES` (`US $50M / 5 bps / 252d`; `CN $50M / 5+10 bps timbre + 50 bps bloqueo / 252d`; `CRYPTO $10M / 8 bps / 365d`) compartidos por los 4 evaluadores (**`0,00e+00`** de divergencia en Net Sharpe 1x), costes diferenciados por `is_crypto` (eximiendo filas cripto en CN del timbre chino, incluidas salidas) y puerta `investable` (`weights[~investable] = 0`).
+  - `cpcv_groups = 8` (`C(8,2)=28` particiones, `7` trayectorias OOS continuas con purga y embargo), `VaR05` sobre retornos netos con Cornish-Fisher + `causal_corr_ewma` + test condicional de Christoffersen `LR_cc` (`var05_cc_p`), puertas binarias de calibración (`p >= 0,05 & n_viol > 0`) en el marcador (en lugar de ordenar p-valores uniformes), MDD compuesto unificado y CVaR95 negativo de cola izquierda.
+  - `load_v13_model_from_checkpoint` ampliado a **`V12.5/6/7`, `F1..F5`/`3MEM`/`OMNI` y `rivals_v13`** para Protocolo 9b real sobre `X`, más `--strict-all-models` (`REQUIRED_44_METRICS` = `45` métricas, `0` NaN, `0` cruces en `unified`, `equities_only` y `crypto_only`).
+
+#### 4. Cuatro universos oficiales unificados (`+431` criptoactivos) y certificación `dataset_v14_complete`
+
+- **Decisión cerrada de arquitectura de universos:** los **4 universos oficiales de campaña** son **`US continuo (1926–2023)` + 431 Crypto**, **`US moderno (2000–2023)` + 431 Crypto**, **`CN continuo (1990–2023)` + 431 Crypto** y **`CN moderno (2000–2023)` + 431 Crypto**. Mediante `bf3815cc` (`77/77` pruebas CPU), `CN moderno` arranca simétricamente en **`2000-01-04`** usando directamente el OHLCV `backAdjustFactor` forward-cumulative de BaoStock para los tickers presentes (evitando el hueco `NaN` `2000–2005` y cualquier salto `6,44×` en `2006-01-04` en los `810` valores base, con `0,0` fuga) y `CN/century` cubre `1990–1999` (con solape real verificado `1999-01-04..1999-12-30` en `yf_000001_ss`/`yf_399001_sz`).
+- **Certificación fail-closed completada en disco (`dataset_v14_complete`, `68 GiB` actuales, sello `< 19723`):**
+
+| Almacén | Sesiones y rango (`day_int`) | Activos y filas | Bloques `VERIFIED.json` | Muertas / Const. | Máx `\|corr\|` train (`<0,10`) | `physics_dim` vivo |
+|---|---|---|---:|---:|---:|---:|
+| **`US/modern` (+ 431 Crypto)** | `6.037` (`10959..19720`) | `15.731` (`15.300` eq + `431` cr) / **`32.008.619`** (`31.728.619` eq + `280.000` cr) | **`9/9`** | **`0 / 0`** | **`0,095771`** | **`2.031`** |
+| **`US/century`** | `19.611` (`-15890..10955`) | `20.644.429` filas (`0` cripto) | rejilla continua US | **`0 / 0`** | — | **`2.031`** |
+| **`CRYPTO/modern (24/7)`** | `3.393` (`16330..19722`) | `431` monedas / `406.722` filas (`100 %` cripto) | **`6/6`** | **`0 / 0`** | **`0,081708`** | **`576`** |
+
+#### 5. Aceleración bare-metal triple arquitectura (`sm_90`/`sm_120`/`sm_121`, FP32 estricto)
+
+- **Kernels Triton y tubería de datos (`ac2ddb25`, `3243216e`, `2a481c1c`, `7839149e`):** `k6` **`13,17×`**, `k4` **`8,73×`**, TabM **`-84,6 %` VRAM**, alineador Stage 3 **`8,02×`**; cargador CSR zero-copy `7,5–15×` (`21,60 ms/ses` US moderno, `20,70 ms/ses` US continuo, `2,37 ms/ses` CRYPTO en GB10); telemetría `PhaseProfiler` completa de 5 fases (`data_load_ms`, `h2d_ms`, `fwd_ms`, `bwd_ms`, `opt_ms`, `49/49` CUDA PASS) y `rivals_v13` con `RobustScaler` en GPU y ajuste float64 por bloques de 128 columnas (eliminando el pico de `37,29 GiB` RSS → `~6–8 GiB`, `0,000e+00` paridad).
+- **Optimizadores Triton multi-tensor FP32 con anillo fijado protegido por eventos CUDA (`98436510`, `739cfcdb`, `160` tensores / `4,057M` params FP32 en `sm_121` con `grad.data_ptr()` y `lr` dinámicos):**
+  - **`CautiousOrthoGrad(ortho=T, caut=T)`:** **`1,787 ms`** p50 (**`46,6×`** frente a `83,3 ms` ref; `3` lanzamientos CUDA, `0` `cudaMalloc`, `0` host syncs, `max_abs_diff = 4,768e-07`).
+  - **`FactoredCautiousAdamWFP32`:** **`0,971 ms`** p50 (**`67,3×`** frente a `65,4 ms` ref; `5` lanzamientos CUDA, `0` `cudaMalloc`, `0` host syncs, `max_abs_diff = 2,384e-07`).
+  - **Cero corrupción DMA asíncrona:** la auditoría en vivo (`#1131`) detectó sobrescritura de anillo fijado de 4 ranuras bajo ráfagas de GEMMs sin sincronizar (`max_diff = 0,475` / `1,347`); `_PinnedStagingRing` con eventos `torch.cuda.Event` por ranura y crecimiento acotado hasta 64 ranuras (`< 85 KB`) verificó **`0,000e+00`** de diferencia exacta en ráfagas de `12` y **`72` pasos consecutivos** (`67/67` pruebas CUDA+CPU PASS).
+
+#### 6. Plan operativo Colab (`G4 → H100`, `gdrive2:mars-titan-v14` y techo `2.900 CCU`)
+
+- Respaldo automático **`--gpu-priority G4,H100`** (`G4 11,20 CCU/h`, `H100 18,05 CCU/h`, `--refine-ccu-rate-from-usage`, caché `decision_<sm>.json` con invalidación automática por `physics_dim`/`shape_signature`), manteniendo **`XL_4B` estrictamente bloqueado a G4 `96 GiB`** (`--node-gpu-priority <nodo>=G4`).
+- Subida y publicación en **`gdrive2:mars-titan-v14/data/dataset_v14_complete/`** incluyendo únicamente los 4 universos oficiales (`US + CN`, excluyendo `store/CRYPTO` y `blocks/CRYPTO` independientes para `0` CCU desperdiciadas) con techo duro actualizado de **`2.900 CCU`** (`--ccu-cap 2900 --ccu-reserve 40`, reservando **`~97 CCU`** intactas para pruebas sobre `2.997,65 CCU`).
