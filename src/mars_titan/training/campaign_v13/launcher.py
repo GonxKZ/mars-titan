@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +113,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="plan, preflight, synthetic jobs")
     p.add_argument("--only", default=None, help="job id substring or glob")
     p.add_argument("--skip", default=None, help="job ids to leave out: substrings or globs, a,b")
+    p.add_argument(
+        "--ladder-sizes",
+        default=None,
+        help="rungs of the V12.5 size ladder to train, e.g. S_17M,M_135M,L_1_1B,XL_4B",
+    )
     p.add_argument("--max-job-hours", type=float, default=None, help="soft cap per job")
     p.add_argument("--queue-file", default=None, help="JSON queue (required for --node dgx)")
     p.add_argument(
@@ -300,7 +306,34 @@ def plan_jobs(ns: argparse.Namespace) -> list[JobSpec]:
             )
     if ns.ablate_blocks:
         jobs = _with_block_ablations(ns, jobs, queue_file)
+    jobs = limit_ladder_sizes(jobs, getattr(ns, "ladder_sizes", None))
     return drop_skipped(jobs, getattr(ns, "skip", None))
+
+
+def limit_ladder_sizes(jobs: list[JobSpec], sizes: str | None) -> list[JobSpec]:
+    """Keep only the listed rungs of the V12.5 size ladder (--ladder-sizes), in ladder order.
+
+    Measured on the 96 GB RTX PRO 6000 (2026-11-30): 17 M to 4 B fit, 7.27 B does not at strict
+    FP32, so a campaign can leave that rung out instead of probing it again.
+    """
+    wanted = [part.strip() for part in str(sizes or "").split(",") if part.strip()]
+    if not wanted:
+        return jobs
+    unknown = [name for name in wanted if name not in V12_5_SIZE_CONFIGS]
+    if unknown or len(set(wanted)) != len(wanted):
+        raise ValueError(
+            f"--ladder-sizes: unknown or repeated size(s) {unknown or wanted}; "
+            f"valid: {list(V12_5_SIZE_CONFIGS)}"
+        )
+    limited: list[JobSpec] = []
+    for job in jobs:
+        if job.kind == KIND_V12_5_LADDER:
+            kept = [name for name in job.params.get("sizes", []) if name in wanted]
+            if not kept:
+                raise ValueError(f"--ladder-sizes leaves no size for {job.job_id!r}")
+            job = replace(job, params={**job.params, "sizes": kept})
+        limited.append(job)
+    return limited
 
 
 def drop_skipped(jobs: list[JobSpec], skip: str | None) -> list[JobSpec]:

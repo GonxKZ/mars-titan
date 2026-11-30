@@ -339,6 +339,37 @@ def test_a_node_where_every_job_failed_is_not_reported_as_complete() -> None:
     assert '"all_jobs_failed": "failed"' in bootstrap  # the watcher sees a failure, not an end
 
 
+def test_ladder_sizes_can_leave_out_the_rung_that_does_not_fit(tmp_path: Path) -> None:
+    from mars_titan.training.campaign_v13 import jobs as J
+    from mars_titan.training.campaign_v13 import launcher as L
+
+    f3 = _base(tmp_path, "f3")
+    up_to_4b = "S_17M,M_135M,L_1_1B,XL_4B"
+    plain = L.plan_jobs(L.parse_args(f3))
+    limited = L.plan_jobs(L.parse_args([*f3, "--ladder-sizes", up_to_4b]))
+    assert [job.job_id for job in limited] == [job.job_id for job in plain]
+    ladders = [job for job in limited if job.kind == J.KIND_V12_5_LADDER]
+    assert ladders and all(job.params["sizes"] == up_to_4b.split(",") for job in ladders)
+    assert all(job.exclusive for job in ladders)
+    for before, after in zip(plain, limited, strict=True):
+        if before.kind != J.KIND_V12_5_LADDER:
+            assert after == before  # nothing else changes
+        else:
+            assert before.params["sizes"] == list(J.V12_5_SCALE_LADDER)  # 7.27 B stays defined
+            assert {k: v for k, v in after.params.items() if k != "sizes"} == {
+                k: v for k, v in before.params.items() if k != "sizes"
+            }
+    # The order of the ladder is kept whatever the order of the flag.
+    shuffled = L.plan_jobs(L.parse_args([*f3, "--ladder-sizes", "XL_4B,S_17M"]))
+    assert [j.params["sizes"] for j in shuffled if j.kind == J.KIND_V12_5_LADDER][0] == [
+        "S_17M",
+        "XL_4B",
+    ]
+    for bad in ("XXXL_70B", "S_17M,S_17M"):
+        with pytest.raises(ValueError, match="ladder-sizes"):
+            L.plan_jobs(L.parse_args([*f3, "--ladder-sizes", bad]))
+
+
 def test_hosted_nodes_and_skipped_jobs_shape_the_plan(tmp_path: Path) -> None:
     from mars_titan.training.campaign_v13 import launcher as L
 
