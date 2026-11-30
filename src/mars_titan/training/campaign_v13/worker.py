@@ -794,6 +794,22 @@ def run_worker(
     budget: RelayBudget | None = None,
 ) -> dict[str, Any]:
     """Run jobs of the node queue until it is empty or the budget asks to stop."""
+    if not cfg.dry_run:
+        try:
+            # First thing, before anything that can fit is even imported: with the training hold
+            # on, the worker claims nothing and writes nothing. It is checked again per job.
+            require_learning_allowed("la campaña V13")
+        except LearningHoldError:
+            return dict(
+                done=0,
+                paused=0,
+                failed=0,
+                interrupted=0,
+                deferred=0,
+                worker=f"w{cfg.worker_index}",
+                stop_reason="learning_hold",
+                budget=budget.snapshot() if budget is not None else None,
+            )
     paths = CampaignPaths.from_config(cfg)
     for folder in (paths.telemetry_dir, paths.checkpoints_dir, paths.npz_dir, paths.workers_dir):
         folder.mkdir(parents=True, exist_ok=True)

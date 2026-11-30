@@ -87,6 +87,49 @@ def _launch(tmp_path: Path, session: str, clock: Clock, jobs: list[J.JobSpec], *
     return summary, paths, queue
 
 
+def test_the_worker_refuses_under_the_learning_hold(learning_hold: Any, tmp_path: Path) -> None:
+    learning_hold(False)
+    summary, paths, queue = _launch(tmp_path, "s1", Clock(), _jobs(2))
+    assert summary["stop_reason"] == "learning_hold"
+    assert (summary["done"], summary["failed"], summary["paused"]) == (0, 0, 0)
+    assert set(queue.counts()) == {"pending"} and sum(queue.counts().values()) == 2
+    assert not paths.receipts_path.exists()  # nothing was claimed, trained or written
+    assert not paths.telemetry_dir.exists() and not paths.checkpoints_dir.exists()
+
+
+def test_the_worker_stops_claiming_when_the_learning_hold_appears(
+    learning_hold: Any, tmp_path: Path
+) -> None:
+    from mars_titan.training.campaign_v13.adapters import run_job
+
+    hold = learning_hold(True)
+    clock = Clock()
+    cfg = _config(tmp_path, "s1", clock)
+    paths = CampaignPaths.from_config(cfg)
+    queue = JobQueue(paths.queue_dir, session_id="s1")
+    queue.sync(_jobs(3))
+
+    def runner(ctx: Any) -> Any:
+        outcome = run_job(ctx)
+        hold.write_text(json.dumps({"training_allowed": False}), encoding="utf-8")
+        return outcome
+
+    budget = RelayBudget(
+        session_start=cfg.session_start,
+        relay_hours=cfg.relay_hours,
+        max_job_hours=cfg.max_job_hours,
+        ccu_rate=cfg.ccu_rate,
+        ccu_budget=cfg.ccu_budget,
+        stop_margin_s=cfg.stop_margin_s,
+        clock=clock,
+    )
+    summary = run_worker(cfg, runner=runner, budget=budget)
+    # The job that was running finishes and is committed; the next one is never claimed.
+    assert summary["stop_reason"] == "learning_hold" and summary["done"] == 1
+    assert queue.counts() == {"done": 1, "pending": 2}
+    assert [r["status"] for r in read_jsonl(paths.receipts_path)] == ["done"]
+
+
 def test_synthetic_jobs_run_end_to_end_with_real_steps_and_receipts(tmp_path: Path) -> None:
     clock = Clock()
     summary, paths, queue = _launch(tmp_path, "s1", clock, _jobs(2))

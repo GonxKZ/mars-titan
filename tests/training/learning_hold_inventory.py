@@ -139,6 +139,18 @@ GUARDS = {
     "mars_titan.models.rivals_v13.tabular:RidgeRival.fit_once": (_RIVAL_UNITS,),
     "mars_titan.models.rivals_v13.tabular:BoostingRival.train_unit": (_RIVAL_UNITS,),
     "mars_titan.models.rivals_v13.kronos:KronosFineTuneRival.train_unit": (_RIVAL_UNITS,),
+    # Campaña V13 (#campaign_v13): el trabajador comprueba la protección al arrancar, antes de
+    # importar nada que ajuste, y otra vez antes de reclamar cada trabajo.
+    "mars_titan.training.campaign_v13.worker:run_worker": (
+        node(
+            "training/test_campaign_v13_worker.py",
+            "test_the_worker_refuses_under_the_learning_hold",
+        ),
+        node(
+            "training/test_campaign_v13_worker.py",
+            "test_the_worker_stops_claiming_when_the_learning_hold_appears",
+        ),
+    ),
     # Corpus, búsquedas y campañas de referencia.
     "mars_titan.training.reference_run:run_reference_case": ("reference_run",),
     "mars_titan.training.reference_search:run_search": ("reference_search",),
