@@ -72,7 +72,7 @@ DEFAULT_CAMPAIGN_ROOT = Path("/home/gpic/.local/state/mars-titan/campaign_v13")
 DEFAULT_RIVALS_ROOT = Path("/home/gpic/.local/state/mars-titan/rivals_v13/runs/npz")
 DEFAULT_DATA_ROOT = Path("/home/gpic/.local/state/mars-titan/dataset_v13_launch")
 DEFAULT_EXCLUDE_TOKENS: tuple[str, ...] = ("smoke", "dryrun", "dry_run", "cpu_checks")
-VALID_MARKETS: tuple[str, ...] = ("CN", "US")
+VALID_MARKETS: tuple[str, ...] = ("CN", "US", "CRYPTO")
 VALID_ARMS: tuple[str, ...] = ("moderno", "continuo")
 
 _SEED_RE = re.compile(r"(?:__|_)(s(\d+))(?:__|_|$)")
@@ -445,6 +445,55 @@ def _slice_by_days(arr: dict[str, np.ndarray], keep_days: set[int]) -> dict[str,
     return out
 
 
+def _has_mixed_equity_and_crypto(arr: Mapping[str, np.ndarray]) -> bool:
+    """True iff `is_crypto` exists, aligns with `pred`, and contains both equity & crypto rows."""
+    ic = arr.get("is_crypto")
+    if ic is None or "pred" not in arr:
+        return False
+    ic_b = np.asarray(ic, dtype=bool).reshape(-1)
+    n_tot = int(np.asarray(arr["pred"]).shape[0])
+    if ic_b.shape[0] != n_tot or n_tot == 0:
+        return False
+    n_c = int(ic_b.sum())
+    return 0 < n_c < n_tot
+
+
+def _slice_split_by_row_mask(
+    arr: Mapping[str, np.ndarray],
+    row_mask: np.ndarray,
+    *,
+    min_assets_per_session: int = 2,
+    min_sessions: int = 2,
+) -> dict[str, np.ndarray] | None:
+    """Slice a canonical split dict by a row-level bool mask, preserving valid session bounds."""
+    mask_b = np.asarray(row_mask, dtype=bool).reshape(-1)
+    bounds = np.asarray(arr["bounds"], dtype=np.int64)
+    n_tot = int(np.asarray(arr["pred"]).shape[0])
+    if mask_b.shape[0] != n_tot or bounds.size == 0:
+        return None
+    sel_parts: list[np.ndarray] = []
+    new_b: list[tuple[int, int]] = []
+    off = 0
+    for lo, hi in bounds:
+        idx_s = np.nonzero(mask_b[int(lo) : int(hi)])[0] + int(lo)
+        if int(idx_s.size) >= int(min_assets_per_session):
+            sel_parts.append(idx_s)
+            new_b.append((off, off + int(idx_s.size)))
+            off += int(idx_s.size)
+    if len(new_b) < int(min_sessions):
+        return None
+    idx = np.concatenate(sel_parts)
+    out: dict[str, np.ndarray] = {}
+    for k, v in arr.items():
+        if k == "bounds":
+            out[k] = np.asarray(new_b, dtype=np.int64).reshape(-1, 2)
+        elif isinstance(v, np.ndarray) and v.ndim >= 1 and int(v.shape[0]) == n_tot:
+            out[k] = v[idx]
+        else:
+            out[k] = v
+    return out
+
+
 def _align_ev_to_ref(
     ev_a: dict[str, np.ndarray], ref_ev: dict[str, np.ndarray]
 ) -> dict[str, np.ndarray] | None:
@@ -458,6 +507,13 @@ def _align_ev_to_ref(
         and np.array_equal(e_s["day"], ref_ev["day"])
     ):
         return None
+    if "is_crypto" in ref_ev:
+        ref_ic = np.asarray(ref_ev["is_crypto"], dtype=bool).reshape(-1)
+        if "is_crypto" in e_s:
+            if not np.array_equal(np.asarray(e_s["is_crypto"], dtype=bool).reshape(-1), ref_ic):
+                return None
+        else:
+            e_s["is_crypto"] = ref_ic.copy()
     return e_s
 
 
@@ -537,6 +593,36 @@ def _worker_align_and_audit(
     aud["quantile_crossings"] = q_xings
     aud["aligner_cfg"] = cfg_d
     aud.update(meta_extra)
+
+    # 3-Way Asset-Class Breakdown (ONLY when mixed equity + crypto rows exist; zero-cost no-op on
+    # legacy equity-only or pure 24/7 CRYPTO panels!)
+    if _has_mixed_equity_and_crypto(e_a):
+        ic_b = np.asarray(e_a["is_crypto"], dtype=bool).reshape(-1)
+        sub_slices: dict[str, Any] = {}
+        for sk, rmask in (("equities_only", ~ic_b), ("crypto_only", ic_b)):
+            e_a_sub = _slice_split_by_row_mask(e_a, rmask)
+            e_al_sub = _slice_split_by_row_mask(e_al, rmask)
+            if e_a_sub is None or e_al_sub is None:
+                continue
+            e_dict_sub = _eval_dict_from_aligned(e_a_sub, e_al_sub)
+            sub_aud = audit_model_full_38metrics_and_robustness(
+                e_dict_sub,
+                market=market,
+                model_id=f"{mid}__{sk}",
+                run_robustness=False,
+            )
+            sub_slices[sk] = {
+                "n_sessions": int(e_a_sub["bounds"].shape[0]),
+                "n_obs": int(len(e_a_sub["y"])),
+                "metrics_42": sub_aud["metrics_42"],
+            }
+        aud["asset_class_breakdown"] = {
+            "has_mixed_equity_crypto": True,
+            "n_unified_obs": int(ic_b.size),
+            "n_equity_obs": int((~ic_b).sum()),
+            "n_crypto_obs": int(ic_b.sum()),
+            "slices": sub_slices,
+        }
     return aud
 
 
@@ -1164,6 +1250,22 @@ def audit_v13_market_arm(
     if not ours_aligned and not rivals_aligned:
         return None
 
+    # Propagate canonical mixed `is_crypto` tag across any aligned run on the exact same
+    # `(bounds, aid, day)` grid if `ref_ev` itself lacked `ev_is_crypto` (legacy rival NPZ).
+    canonical_ic: np.ndarray | None = None
+    if _has_mixed_equity_and_crypto(ref_ev):
+        canonical_ic = np.asarray(ref_ev["is_crypto"], dtype=bool).reshape(-1)
+    else:
+        for _, _, e_cand in ours_aligned + rivals_aligned:
+            if _has_mixed_equity_and_crypto(e_cand):
+                canonical_ic = np.asarray(e_cand["is_crypto"], dtype=bool).reshape(-1)
+                ref_ev["is_crypto"] = canonical_ic.copy()
+                break
+    if canonical_ic is not None:
+        for _, _, e_item in ours_aligned + rivals_aligned:
+            if "is_crypto" not in e_item:
+                e_item["is_crypto"] = canonical_ic.copy()
+
     # Deduplicate ensemble candidates by `base_model_id` (1 entry per distinct architecture)
     dedup_ens: dict[str, tuple[dict[str, np.ndarray], dict[str, np.ndarray], set[int]]] = {}
     for run, c_a, e_s, c_days in ensemble_candidates:
@@ -1384,7 +1486,89 @@ def audit_v13_market_arm(
             flush=True,
         )
 
-    return {
+    # 3-Way Asset-Class Breakdown (Unified + Equities-Only + Crypto-Only) ONLY when mixed!
+    asset_class_breakdown: dict[str, Any] | None = None
+    if _has_mixed_equity_and_crypto(ref_ev):
+        ref_ic = np.asarray(ref_ev["is_crypto"], dtype=bool).reshape(-1)
+        slices_out: dict[str, Any] = {
+            "unified": {
+                "n_sessions": int(ref_ev["bounds"].shape[0]),
+                "n_obs": int(len(ref_ev["y"])),
+                "dominance_scoreboard": scoreboard_all,
+                "dominance_scoreboard_clean_pre2024": scoreboard_clean,
+            }
+        }
+        for sk in ("equities_only", "crypto_only"):
+            sub_ours: list[dict[str, Any]] = []
+            sub_rivals: list[dict[str, Any]] = []
+            n_sess_sk = 0
+            n_obs_sk = 0
+            for r in our_audits:
+                sk_d = (r.get("asset_class_breakdown") or {}).get("slices", {}).get(sk)
+                if sk_d is None:
+                    continue
+                n_sess_sk = int(sk_d["n_sessions"])
+                n_obs_sk = int(sk_d["n_obs"])
+                sub_ours.append(
+                    {
+                        "model_id": r["model_id"],
+                        "group": r["group"],
+                        "metrics_42": sk_d["metrics_42"],
+                    }
+                )
+            for r in rival_audits:
+                sk_d = (r.get("asset_class_breakdown") or {}).get("slices", {}).get(sk)
+                if sk_d is None:
+                    continue
+                n_sess_sk = n_sess_sk or int(sk_d["n_sessions"])
+                n_obs_sk = n_obs_sk or int(sk_d["n_obs"])
+                sub_rivals.append(
+                    {
+                        "model_id": r["model_id"],
+                        "group": r["group"],
+                        "temporal_disclosure": r.get("temporal_disclosure"),
+                        "metrics_42": sk_d["metrics_42"],
+                    }
+                )
+            if not sub_ours and not sub_rivals:
+                continue
+            sb_sk_all: dict[str, Any] = {}
+            sb_sk_clean: dict[str, Any] = {}
+            if sub_ours and sub_rivals:
+                sb_sk_all = build_sota_dominance_scoreboard(
+                    our_audits=sub_ours, rival_audits=sub_rivals
+                )
+                clean_sk = [r for r in sub_rivals if not r.get("temporal_disclosure")]
+                if clean_sk and len(clean_sk) < len(sub_rivals):
+                    sb_sk_clean = build_sota_dominance_scoreboard(
+                        our_audits=sub_ours, rival_audits=clean_sk
+                    )
+                else:
+                    sb_sk_clean = sb_sk_all
+                print(
+                    f"[V13-MASTER-AUDIT][{market}/{arm}][{sk.upper()}] SCOREBOARD "
+                    f"(clean pre-2024): {sb_sk_clean['wins']}/"
+                    f"{sb_sk_clean['total_metrics_compared']} WINS "
+                    f"({sb_sk_clean['win_rate_pct']}%) | sess={n_sess_sk} obs={n_obs_sk:,}",
+                    flush=True,
+                )
+            slices_out[sk] = {
+                "n_sessions": n_sess_sk,
+                "n_obs": n_obs_sk,
+                "dominance_scoreboard": sb_sk_all,
+                "dominance_scoreboard_clean_pre2024": sb_sk_clean,
+                "our_models": sub_ours,
+                "external_rivals": sub_rivals,
+            }
+        asset_class_breakdown = {
+            "has_mixed_equity_crypto": True,
+            "n_unified_obs": int(ref_ic.size),
+            "n_equity_obs": int((~ref_ic).sum()),
+            "n_crypto_obs": int(ref_ic.sum()),
+            "slices": slices_out,
+        }
+
+    out_arm: dict[str, Any] = {
         "market": market,
         "arm": arm,
         "n_our_models": len(our_audits),
@@ -1407,6 +1591,9 @@ def audit_v13_market_arm(
         "our_models": _strip(our_audits),
         "external_rivals": _strip(rival_audits),
     }
+    if asset_class_breakdown is not None:
+        out_arm["asset_class_breakdown"] = asset_class_breakdown
+    return out_arm
 
 
 def _render_markdown_summary(payload: Mapping[str, Any]) -> str:
@@ -1463,6 +1650,53 @@ def _render_markdown_summary(payload: Mapping[str, Any]) -> str:
                 f"{m.get('var05_kupiec_p', 0.0):.4f} | {m.get('var05_christoffersen_p', 0.0):.4f} |"
             )
         lines.append("")
+        acb = arm_data.get("asset_class_breakdown")
+        if isinstance(acb, Mapping) and acb.get("has_mixed_equity_crypto"):
+            n_u = acb.get("n_unified_obs", 0)
+            n_e = acb.get("n_equity_obs", 0)
+            n_c = acb.get("n_crypto_obs", 0)
+            lines.append(
+                f"### Asset-Class Breakdown (Unified `{n_u:,}` = "
+                f"Equities `{n_e:,}` + Crypto `{n_c:,}`)"
+            )
+            for sk, title in (("equities_only", "Equities-Only"), ("crypto_only", "Crypto-Only")):
+                sdata = (acb.get("slices") or {}).get(sk)
+                if not sdata:
+                    continue
+                s_sb = (
+                    sdata.get("dominance_scoreboard_clean_pre2024")
+                    or sdata.get("dominance_scoreboard")
+                    or {}
+                )
+                lines.append(
+                    f"- **{title}** (`sess={sdata.get('n_sessions', 0)}`, "
+                    f"`obs={sdata.get('n_obs', 0):,}`)"
+                    + (
+                        f": **{s_sb.get('wins', 0)}/{s_sb.get('total_metrics_compared', 0)} WINS "
+                        f"({s_sb.get('win_rate_pct', 0.0)}%)**"
+                        if s_sb
+                        else ""
+                    )
+                )
+                lines.append("")
+                lines.append("| Model | Group | RankIC | SR1x | SR2x | MDD | AUC | ECE | CRPS |")
+                lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+                s_rows = list(sdata.get("our_models", [])) + list(sdata.get("external_rivals", []))
+                s_rows.sort(key=lambda r: -float(r["metrics_42"].get("sharpe_1x", -999.0)))
+                for row in s_rows:
+                    m = row["metrics_42"]
+                    grp = (
+                        "ENS"
+                        if row["group"] == "MARS_TITAN_GRAND_ENSEMBLE"
+                        else ("OURS" if row["group"] == "MARS_TITAN_MODEL" else "RIVAL")
+                    )
+                    lines.append(
+                        f"| `{row['model_id']}` | {grp} | {m.get('rank_ic', 0.0):.5f} | "
+                        f"{m.get('sharpe_1x', 0.0):+.2f} | {m.get('sharpe_2x', 0.0):+.2f} | "
+                        f"{m.get('max_drawdown', 0.0):.4f} | {m.get('auc_roc', 0.0):.4f} | "
+                        f"{m.get('ece', 0.0):.5f} | {m.get('crps', 0.0):.6f} |"
+                    )
+                lines.append("")
         p8 = arm_data.get("protocol_8_seed_stability", {})
         if p8:
             lines.append("### Protocol 8 — Seed Stability")
@@ -1610,7 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
             ours_list[0] if ours_list else None,
         )
         m42 = ref_m["metrics_42"] if ref_m else {}
-        cross_market_p3[arm_key] = {
+        p3_entry: dict[str, Any] = {
             "reference_model": ref_m["model_id"] if ref_m else None,
             "n_our_models": adata["n_our_models"],
             "n_external_rivals": adata["n_external_rivals"],
@@ -1631,6 +1865,26 @@ def main(argv: list[str] | None = None) -> int:
             "var05_kupiec_p": m42.get("var05_kupiec_p"),
             "var05_christoffersen_p": m42.get("var05_christoffersen_p"),
         }
+        acb_a = adata.get("asset_class_breakdown")
+        if isinstance(acb_a, Mapping) and acb_a.get("has_mixed_equity_crypto"):
+            p3_slices: dict[str, Any] = {}
+            for sk in ("equities_only", "crypto_only"):
+                sd = (acb_a.get("slices") or {}).get(sk)
+                if sd:
+                    sb_sk = (
+                        sd.get("dominance_scoreboard_clean_pre2024")
+                        or sd.get("dominance_scoreboard")
+                        or {}
+                    )
+                    p3_slices[sk] = {
+                        "n_sessions": sd.get("n_sessions", 0),
+                        "n_obs": sd.get("n_obs", 0),
+                        "scoreboard_wins": sb_sk.get("wins", 0),
+                        "scoreboard_total": sb_sk.get("total_metrics_compared", 0),
+                        "scoreboard_win_rate_pct": sb_sk.get("win_rate_pct", 0.0),
+                    }
+            p3_entry["asset_class_breakdown"] = p3_slices
+        cross_market_p3[arm_key] = p3_entry
 
     # Protocol 9b: Real Input-`X` Feature Perturbation via Checkpoint Forward Inference
     p9b_out: dict[str, Any] = {}
@@ -1706,6 +1960,27 @@ def main(argv: list[str] | None = None) -> int:
                 "n_skipped": len(v["alignment_manifest"]["skipped"]),
                 "total_nan_count": v["total_nan_count"],
                 "total_quantile_crossings": v["total_quantile_crossings"],
+                **(
+                    {
+                        "asset_class_breakdown": {
+                            "n_unified_obs": v["asset_class_breakdown"]["n_unified_obs"],
+                            "n_equity_obs": v["asset_class_breakdown"]["n_equity_obs"],
+                            "n_crypto_obs": v["asset_class_breakdown"]["n_crypto_obs"],
+                            "slices": {
+                                sk: {
+                                    "n_sessions": sd["n_sessions"],
+                                    "n_obs": sd["n_obs"],
+                                    "dominance_scoreboard_clean_pre2024": sd.get(
+                                        "dominance_scoreboard_clean_pre2024"
+                                    ),
+                                }
+                                for sk, sd in v["asset_class_breakdown"]["slices"].items()
+                            },
+                        }
+                    }
+                    if "asset_class_breakdown" in v
+                    else {}
+                ),
             }
             for k, v in market_arms_out.items()
         },

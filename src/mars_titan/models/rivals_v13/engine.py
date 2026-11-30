@@ -305,6 +305,7 @@ class SplitPredictions:
     nonfinite_pred: int
     nonfinite_y: int
     investable: np.ndarray | None = None  # [rows] bool: causal investability mask (V14)
+    is_crypto: np.ndarray | None = None  # [rows] bool: unified crypto asset tag (V14)
 
     def ic(self, candidate: str) -> dict[str, Any]:
         pred = self.preds[candidate]
@@ -377,7 +378,17 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
             if ctx.save_due():
                 ctx.save_state(key, progress(i + 1))
 
-    ys, valids, invs, vols, advs, exps, aids, days = [], [], [], [], [], [], [], []
+    ys, valids, invs, is_cryptos, vols, advs, exps, aids, days = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
     bounds: list[tuple[int, int]] = []
     cursor = 0
     nonfinite_y = 0
@@ -387,6 +398,9 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
         ys.append(feats.y)
         valids.append(feats.valid)
         invs.append(feats.investable if feats.investable is not None else np.ones(n, dtype=bool))
+        is_cryptos.append(
+            feats.is_crypto if feats.is_crypto is not None else np.zeros(n, dtype=bool)
+        )
         vols.append(feats.vol)
         advs.append(feats.adv)
         exps.append(feats.exp)
@@ -416,6 +430,7 @@ def predict_split(ctx: RunContext, rival: Rival, name: str, *, resumable: bool) 
         nonfinite_pred=int(nonfinite),
         nonfinite_y=int(nonfinite_y),
         investable=np.concatenate(invs) if invs else np.zeros(0, dtype=bool),
+        is_crypto=np.concatenate(is_cryptos) if is_cryptos else np.zeros(0, dtype=bool),
     )
 
 
@@ -453,6 +468,11 @@ def canonical_arrays(
         if split.investable is not None
         else np.ones_like(split.valid, dtype=bool)
     )
+    ic = (
+        split.is_crypto.astype(bool)
+        if split.is_crypto is not None
+        else np.zeros_like(split.valid, dtype=bool)
+    )
     return dict(
         pred=pred,
         y=split.y.astype(np.float32),
@@ -466,6 +486,7 @@ def canonical_arrays(
         conf=conf.astype(np.float32),
         target_valid=split.valid.astype(bool),
         investable=inv,
+        is_crypto=ic,
         raw_nan_count=int(split.nonfinite_pred),
     )
 

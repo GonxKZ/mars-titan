@@ -2975,6 +2975,7 @@ def _eval_split_and_collect_arrays(
     y_l: list[np.ndarray] = []
     tv_l: list[np.ndarray] = []
     inv_l: list[np.ndarray] = []
+    is_crypto_l: list[np.ndarray] = []
     q_l: list[np.ndarray] = []
     vol_l: list[np.ndarray] = []
     adv_l: list[np.ndarray] = []
@@ -3050,11 +3051,22 @@ def _eval_split_and_collect_arrays(
                 if isinstance(inv_cpu, torch.Tensor) and int(inv_cpu.numel()) == n_i
                 else np.ones(n_i, dtype=bool)
             )
+            ic_cpu = s_cpu.get("is_crypto")
+            ic_np = (
+                ic_cpu.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(ic_cpu, torch.Tensor) and int(ic_cpu.numel()) == n_i
+                else (
+                    np.asarray(ic_cpu, dtype=bool).reshape(-1)
+                    if ic_cpu is not None and int(np.asarray(ic_cpu).size) == n_i
+                    else np.zeros(n_i, dtype=bool)
+                )
+            )
             y_np_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
             y_l.append(y_np_clean)
             tv_l.append(tv_np)
             inv_l.append(inv_np)
+            is_crypto_l.append(ic_np)
             bounds_l.append((offset, offset + n_i))
             offset += n_i
 
@@ -3226,6 +3238,7 @@ def _eval_split_and_collect_arrays(
     y_all = np.concatenate(y_l) if y_l else np.zeros(0, dtype=np.float32)
     tv_all = np.concatenate(tv_l) if tv_l else np.zeros(0, dtype=bool)
     inv_all = np.concatenate(inv_l) if inv_l else np.zeros(0, dtype=bool)
+    is_crypto_all = np.concatenate(is_crypto_l) if is_crypto_l else np.zeros(0, dtype=bool)
     ics: list[float] = []
     for lo, hi in bounds_l:
         m_s = tv_all[lo:hi]
@@ -3272,6 +3285,7 @@ def _eval_split_and_collect_arrays(
             gate_weight=np.concatenate(gate_w_l, axis=0),
             target_valid=tv_all,
             investable=inv_all,
+            is_crypto=is_crypto_all,
         )
 
     if full_six_dim and preds_l:
@@ -3446,6 +3460,16 @@ def save_canonical_20key_npz(
         ):
             if mask_k in arr_map:
                 payload[out_mk] = np.asarray(arr_map[mask_k], dtype=bool)
+        n_rows_pref = int(payload[f"{pref}_pred"].shape[0])
+        if "is_crypto" in arr_map:
+            ic_arr = np.asarray(arr_map["is_crypto"], dtype=bool).reshape(-1)
+            if int(ic_arr.shape[0]) != n_rows_pref:
+                raise ValueError(
+                    f"{pref}_is_crypto length mismatch: {ic_arr.shape[0]} vs {n_rows_pref}"
+                )
+            payload[f"{pref}_is_crypto"] = ic_arr
+        else:
+            payload[f"{pref}_is_crypto"] = np.zeros(n_rows_pref, dtype=bool)
     if "ev_p_noise" in payload:
         payload["ev_noise_prob"] = payload["ev_p_noise"]
         payload["ev_trap_prob"] = payload["ev_p_noise"]
@@ -3516,7 +3540,7 @@ def build_multiseed_champion_npz(
         avg_conf = np.mean(
             np.stack([z[f"{prefix}_conf"].astype(np.float64) for z in loaded], axis=0), axis=0
         ).astype(np.float32)
-        return dict(
+        out_split: dict[str, np.ndarray] = dict(
             pred=avg_pred,
             y=ref[f"{prefix}_y"],
             q=avg_q,
@@ -3528,6 +3552,17 @@ def build_multiseed_champion_npz(
             bounds=bounds,
             conf=avg_conf,
         )
+        for mask_k in ("target_valid", "investable", "is_crypto"):
+            full_mk = f"{prefix}_{mask_k}"
+            if full_mk in ref:
+                ref_m = np.asarray(ref[full_mk], dtype=bool).reshape(-1)
+                for idx_z, z in enumerate(loaded):
+                    if full_mk in z and not np.array_equal(
+                        np.asarray(z[full_mk], dtype=bool).reshape(-1), ref_m
+                    ):
+                        raise ValueError(f"M07 violation: seed[{idx_z}] {full_mk} mismatch")
+                out_split[mask_k] = ref_m
+        return out_split
 
     rid = f"stage6_ens_{len(loaded)}seed__{regime}__{champion_id}__{precision}"
     return save_canonical_20key_npz(

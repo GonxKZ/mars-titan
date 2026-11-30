@@ -146,7 +146,7 @@ def _eval_v12_split(
     model.eval()
     preds_l, ys_l, qs_l, probs_l = [], [], [], []
     vols_l, advs_l, exps_l, aids_l, days_l, confs_l = [], [], [], [], [], []
-    tvs_l, invs_l = [], []
+    tvs_l, invs_l, is_crypto_l = [], [], []
     bounds_l: list[tuple[int, int]] = []
     ics: list[float] = []
     offset = 0
@@ -188,11 +188,22 @@ def _eval_v12_split(
                 if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == n
                 else np.ones(n, dtype=bool)
             )
+            ic_s = s.get("is_crypto")
+            ic_np = (
+                ic_s.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(ic_s, torch.Tensor) and int(ic_s.numel()) == n
+                else (
+                    np.asarray(ic_s, dtype=bool).reshape(-1)
+                    if ic_s is not None and int(np.asarray(ic_s).size) == n
+                    else np.zeros(n, dtype=bool)
+                )
+            )
             y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
             ys_l.append(y_clean)
             tvs_l.append(tv_np)
             invs_l.append(inv_np)
+            is_crypto_l.append(ic_np)
             qs_l.append(q_np)
             probs_l.append(pr_np)
             vols_l.append(s["realized_vol"].numpy().astype(np.float32))
@@ -228,6 +239,7 @@ def _eval_v12_split(
             "conf": np.concatenate(confs_l),
             "target_valid": np.concatenate(tvs_l),
             "investable": np.concatenate(invs_l),
+            "is_crypto": np.concatenate(is_crypto_l),
             "raw_nan_count": raw_nan_count,
             "quantile_levels": QUANTILE_LEVELS_9,
         },

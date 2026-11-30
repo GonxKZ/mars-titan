@@ -116,6 +116,7 @@ class SessionFeatures:
     order: np.ndarray  # argsort of ids
     nonfinite_y: int
     investable: np.ndarray | None = None  # [N] bool: causal investability mask (V14)
+    is_crypto: np.ndarray | None = None  # [N] bool: unified crypto asset tag (V14)
 
     @property
     def n_assets(self) -> int:
@@ -151,6 +152,13 @@ def extract_features(session: Mapping[str, Any], index: int) -> SessionFeatures:
         inv = inv_t.detach().cpu().numpy().astype(bool).reshape(-1)
     else:
         inv = np.ones(ids.shape[0], dtype=bool)
+    ic_t = session.get("is_crypto")
+    if isinstance(ic_t, torch.Tensor) and int(ic_t.numel()) == ids.shape[0]:
+        is_crypto = ic_t.detach().cpu().numpy().astype(bool).reshape(-1)
+    elif ic_t is not None and int(np.asarray(ic_t).size) == ids.shape[0]:
+        is_crypto = np.asarray(ic_t, dtype=bool).reshape(-1)
+    else:
+        is_crypto = np.zeros(ids.shape[0], dtype=bool)
     order = np.argsort(ids, kind="stable")
     if ids.size > 1 and bool(np.any(np.diff(ids[order]) == 0)):
         raise ValueError(f"session {index}: repeated asset_ids, windows cannot be aligned")
@@ -169,6 +177,7 @@ def extract_features(session: Mapping[str, Any], index: int) -> SessionFeatures:
         order=order,
         nonfinite_y=nonfinite,
         investable=inv,
+        is_crypto=is_crypto,
     )
 
 

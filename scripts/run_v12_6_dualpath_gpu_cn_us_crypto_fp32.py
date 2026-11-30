@@ -95,7 +95,7 @@ def _eval_dualpath_split(
             [],
             [],
         )
-        tvs, invs = [], []
+        tvs, invs, is_cryptos = [], [], []
         bounds: list[tuple[int, int]] = []
         ics: list[float] = []
         off = 0
@@ -137,11 +137,22 @@ def _eval_dualpath_split(
                 if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == n
                 else np.ones(n, dtype=bool)
             )
+            ic_s = s.get("is_crypto")
+            ic_np = (
+                ic_s.detach().cpu().numpy().astype(bool).reshape(-1)
+                if isinstance(ic_s, torch.Tensor) and int(ic_s.numel()) == n
+                else (
+                    np.asarray(ic_s, dtype=bool).reshape(-1)
+                    if ic_s is not None and int(np.asarray(ic_s).size) == n
+                    else np.zeros(n, dtype=bool)
+                )
+            )
             y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds.append(p_np)
             ys.append(y_clean)
             tvs.append(tv_np)
             invs.append(inv_np)
+            is_cryptos.append(ic_np)
             qs.append(q_np)
             probs.append(pr_np)
             vols.append(s["realized_vol"].numpy().astype(np.float32))
@@ -177,6 +188,7 @@ def _eval_dualpath_split(
             "conf": np.concatenate(confs),
             "target_valid": np.concatenate(tvs),
             "investable": np.concatenate(invs),
+            "is_crypto": np.concatenate(is_cryptos),
             "raw_nan_count": raw_nan_count,
             "quantile_levels": QUANTILE_LEVELS_9,
         },
