@@ -1,14 +1,17 @@
-"""Dual-Blackwell Strict-FP32 Hardware Profile & Lossless Performance Configurator.
+"""Multi-GPU Strict-FP32 Hardware Profile & Lossless Performance Configurator.
 
-Supports both Blackwell production/research platforms under a single zero-quality-loss contract:
+Supports Blackwell & Hopper production/research platforms under a single zero-quality-loss contract:
   1. `sm_120` — NVIDIA RTX PRO 6000 Blackwell (`GB202`, 96 GB GDDR7 ECC, 188 SMs, 128 MB L2,
-     120 TFLOPS strict IEEE FP32, Google Colab G4 `2,000 CCU` @ `13.08 CCU/h`).
+     120 TFLOPS strict IEEE FP32, Google Colab G4 `2,000 CCU` @ `11.20–13.08 CCU/h`).
   2. `sm_121` — Local NVIDIA DGX Spark GB10 (`128 GB` unified LPDDR5X, `54.0 GB` usable cap
      reserving `>= 67 GiB` OS/desktop headroom out of `121 GiB` usable unified RAM, 48 SMs,
      strictly `W=1` with `mps_enabled=False`, `vram_fraction_per_worker=0.45`,
      `expandable_segments:True,garbage_collection_threshold:0.6`, `CUDA_MODULE_LOADING=LAZY`,
      `OMP/MKL_NUM_THREADS=2`).
-  3. `cpu` — Deterministic CPU reference fallback.
+  3. `sm_90` — NVIDIA H100 80GB HBM3 (`GH100`, Hopper `9.0`, `80.0 GiB` total / `72.0 GiB`
+     usable, `3.35 TB/s`, 132 SMs, 50 MB L2, 67 TFLOPS strict IEEE FP32, Google Colab H100
+     fallback @ `~18.05 CCU/h`, canonical hardware name `h100_80gb`).
+  4. `cpu` — Deterministic CPU reference fallback.
 
 Invariants enforced by construction:
   - Default precision is STRICT IEEE `FP32` (`precision="fp32_strict"`): `torch.float32`,
@@ -39,11 +42,11 @@ from torch.utils import checkpoint as torch_checkpoint
 
 from mars_titan.models.mmarrs.hardware_blackwell import BlackwellRuntimeConfig
 
-HardwareTarget = Literal["sm_120", "sm_121", "cpu"]
+HardwareTarget = Literal["sm_120", "sm_121", "sm_90", "cpu"]
 PrecisionMode = Literal["fp32_strict", "tf32", "bf16"]
 MarketCode = Literal["US", "CN"]
 
-VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = ("sm_120", "sm_121", "cpu")
+VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = ("sm_120", "sm_121", "sm_90", "cpu")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("fp32_strict", "tf32", "bf16")
 VALID_MARKETS: tuple[MarketCode, ...] = ("US", "CN")
 DEFAULT_CUDA_ALLOCATOR_CONF: str = "expandable_segments:True,garbage_collection_threshold:0.6"
@@ -62,6 +65,13 @@ _HARDWARE_TARGET_ALIASES: dict[str, HardwareTarget] = {
     "dgx_gb10": "sm_121",
     "gb10": "sm_121",
     "dgx_spark": "sm_121",
+    "sm_90": "sm_90",
+    "sm_90a": "sm_90",
+    "h100": "sm_90",
+    "h100_80gb": "sm_90",
+    "h100_sxm5": "sm_90",
+    "colab_h100": "sm_90",
+    "gh100": "sm_90",
     "cpu": "cpu",
 }
 
@@ -96,7 +106,7 @@ class HardwareSpec:
     name: str
     arch: str
     die: str
-    memory_topology: Literal["discrete_gddr7", "unified_lpddr5x", "host_ram"]
+    memory_topology: Literal["discrete_gddr7", "discrete_hbm3", "unified_lpddr5x", "host_ram"]
     vram_gb: float
     usable_vram_gb: float
     sms: int
@@ -158,6 +168,28 @@ HARDWARE_SPECS: dict[HardwareTarget, HardwareSpec] = {
         total_ccu_budget=0.0,
         max_mps_workers=1,  # Strictly W=1: no MPS on shared-desktop unified RAM
         fp32_speedup_vs_gb10=1.0,
+    ),
+    "sm_90": HardwareSpec(
+        target="sm_90",
+        name="NVIDIA H100 80GB HBM3 (Colab H100 / Hopper SXM5)",
+        arch="sm_90",
+        die="GH100",
+        memory_topology="discrete_hbm3",
+        vram_gb=80.0,
+        usable_vram_gb=72.0,  # Reserve 8 GB for CUDA ctx + allocator + MPS headroom
+        sms=132,
+        cuda_cores=16896,
+        smem_kb_per_sm=228,
+        max_dynamic_smem_kb_per_cta=227,
+        l2_cache_mb=50,
+        bandwidth_gbs=3350.0,
+        fp32_strict_tflops=67.0,
+        fp32_ridge_flop_per_byte=20.0,
+        bf16_tflops=989.0,
+        ccu_per_hour=18.05,
+        total_ccu_budget=2000.0,
+        max_mps_workers=6,
+        fp32_speedup_vs_gb10=2.6,
     ),
     "cpu": HardwareSpec(
         target="cpu",
@@ -337,9 +369,9 @@ class BlackwellProfile:
             env["CMAKE_CUDA_ARCHITECTURES"] = self.cuda_arch_list.replace(".", "")
             env["PYTORCH_CUDA_ALLOC_CONF"] = self.allocator_conf
             env["CUDA_MODULE_LOADING"] = self.cuda_module_loading
-            if self.target == "sm_120":
+            if self.target in ("sm_120", "sm_90"):
                 env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
-        if self.target == "sm_120" and self.mps_enabled:
+        if self.target in ("sm_120", "sm_90") and self.mps_enabled:
             env["CUDA_MPS_PIPE_DIRECTORY"] = self.mps_pipe_dir
             env["CUDA_MPS_LOG_DIRECTORY"] = self.mps_log_dir
         if self.vram_fraction_per_worker is not None:
@@ -353,7 +385,7 @@ class BlackwellProfile:
             compile_mode=self.compile_mode,
             use_triton_fused_ops=self.use_triton_fused_ops and self.target != "cpu",
             use_fused_adamw=self.use_fused_adamw and self.target != "cpu",
-            use_pinned_prefetch=self.use_pinned_prefetch and self.target == "sm_120",
+            use_pinned_prefetch=self.use_pinned_prefetch and self.target in ("sm_120", "sm_90"),
             router_lr_scale=self.router_lr_scale,
             vram_fraction_per_worker=self.vram_fraction_per_worker,
             allocator_conf=self.allocator_conf,
@@ -374,9 +406,7 @@ def detect_hardware_target(
     Optional `(device_name, compute_capability, vram_gb)` overrides allow deterministic
     simulation and unit testing on CPU-only machines without touching CUDA.
     """
-    simulating = (
-        device_name is not None or compute_capability is not None or vram_gb is not None
-    )
+    simulating = device_name is not None or compute_capability is not None or vram_gb is not None
     if simulating:
         name = str(device_name or "")
         cc = tuple(int(x) for x in compute_capability) if compute_capability is not None else (0, 0)
@@ -417,6 +447,13 @@ def detect_hardware_target(
             compute_capability=cc_pair if cc_pair != (0, 0) else (12, 0),
             vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_120"].vram_gb,
             is_native_blackwell=True,
+        )
+    if cc_pair == (9, 0) or "h100" in lname or "gh100" in lname:
+        return "sm_90", dict(
+            device_name=name or HARDWARE_SPECS["sm_90"].name,
+            compute_capability=cc_pair if cc_pair != (0, 0) else (9, 0),
+            vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_90"].vram_gb,
+            is_native_blackwell=False,
         )
     # Non-Blackwell discrete CUDA fallback uses discrete sm_120 memory discipline with flag=False
     is_bw = cc_pair >= (12, 0)
@@ -464,10 +501,15 @@ def build_blackwell_profile(
             )
         resolved = resolved_alias
         spec = HARDWARE_SPECS[resolved]
+        default_cc = {
+            "sm_120": (12, 0),
+            "sm_121": (12, 1),
+            "sm_90": (9, 0),
+            "cpu": (0, 0),
+        }[resolved]
         det = dict(
             device_name=device_name or spec.name,
-            compute_capability=compute_capability
-            or ((12, 0) if resolved == "sm_120" else ((12, 1) if resolved == "sm_121" else (0, 0))),
+            compute_capability=compute_capability or default_cc,
             vram_gb=float(vram_gb) if vram_gb is not None else spec.vram_gb,
             is_native_blackwell=resolved in ("sm_120", "sm_121"),
         )
@@ -495,6 +537,33 @@ def build_blackwell_profile(
             mps_enabled=True,
             vram_fraction_per_worker=vram_fraction_per_worker,
             is_native_blackwell=bool(det["is_native_blackwell"]),
+            detected_device_name=str(det["device_name"]),
+            detected_compute_capability=tuple(det["compute_capability"]),  # type: ignore[arg-type]
+            detected_vram_gb=float(det["vram_gb"]),
+        )
+    if resolved == "sm_90":
+        return BlackwellProfile(
+            target="sm_90",
+            precision=prec,
+            deterministic=deterministic,
+            compile_mode=validated_compile,
+            compile_dynamic=compile_dynamic,
+            use_triton_fused_ops=True,
+            use_fused_adamw=True,
+            use_pinned_prefetch=True,
+            non_blocking_h2d=True,
+            gc_freeze_after_step0=(
+                True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
+            ),
+            session_store_mode="gpu_resident",
+            allocator_conf=DEFAULT_CUDA_ALLOCATOR_CONF,
+            cuda_arch_list="9.0",
+            cuda_module_loading="LAZY",
+            omp_num_threads=4,
+            mkl_num_threads=4,
+            mps_enabled=True,
+            vram_fraction_per_worker=vram_fraction_per_worker,
+            is_native_blackwell=False,
             detected_device_name=str(det["device_name"]),
             detected_compute_capability=tuple(det["compute_capability"]),  # type: ignore[arg-type]
             detected_vram_gb=float(det["vram_gb"]),
@@ -629,15 +698,16 @@ def apply_blackwell_fp32_profile(
             torch.backends.cudnn.benchmark = False
 
     det_enabled = False
-    if prof.deterministic and prof.precision == "fp32_strict" and hasattr(
-        torch, "use_deterministic_algorithms"
+    if (
+        prof.deterministic
+        and prof.precision == "fp32_strict"
+        and hasattr(torch, "use_deterministic_algorithms")
     ):
         torch.use_deterministic_algorithms(True, warn_only=True)
         det_enabled = True
 
-    req_cuda = (
-        (isinstance(device, torch.device) and device.type == "cuda")
-        or (isinstance(device, str) and device.startswith("cuda"))
+    req_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (
+        isinstance(device, str) and device.startswith("cuda")
     )
     if (
         prof.vram_fraction_per_worker is not None
@@ -1118,9 +1188,7 @@ def estimate_strict_fp32_vram_gb(
         + 4 * d3_f
     )
     act_scale = (
-        min(max(float(checkpoint_act_retention), 0.10), 1.0)
-        if gradient_checkpointing
-        else 1.0
+        min(max(float(checkpoint_act_retention), 0.10), 1.0) if gradient_checkpointing else 1.0
     )
     act_bytes = elems_per_asset_step * act_elem_bytes * float(n_a) * float(bptt) * act_scale
 
@@ -1130,8 +1198,8 @@ def estimate_strict_fp32_vram_gb(
     bank_bytes = float(cap * d * n_banks * 4)
 
     # 1.35x allocator/fragmentation headroom + CUDA/cuBLAS context overhead
-    total_bytes = weights_opt_bytes + (act_bytes + bank_bytes) * 1.35 + context_overhead_gb * (
-        1024.0**3
+    total_bytes = (
+        weights_opt_bytes + (act_bytes + bank_bytes) * 1.35 + context_overhead_gb * (1024.0**3)
     )
     return round(total_bytes / (1024.0**3), 2)
 
@@ -1251,9 +1319,7 @@ def budget_full_universe_fp32(
     eta_h_single = ((total_sessions * ms_per_session / 1000.0) / 3600.0) * 1.15
 
     eff_par = float(mps_mkt["effective_parallel_speedup"])
-    eta_h_campaign = (
-        (eta_h_single * float(n_seeds)) / eff_par if eff_par > 0.0 else float("inf")
-    )
+    eta_h_campaign = (eta_h_single * float(n_seeds)) / eff_par if eff_par > 0.0 else float("inf")
     ccu_single = eta_h_single * prof.spec.ccu_per_hour
     ccu_campaign = eta_h_campaign * prof.spec.ccu_per_hour
 
@@ -1416,12 +1482,12 @@ def render_launcher_env_and_plan(
     env = prof.env_dict()
     export_lines = [f"export {k}='{v}'" for k, v in env.items()]
     mps_start_cmd: str | None = None
-    if target == "sm_120" and prof.mps_enabled:
+    if prof.target in ("sm_120", "sm_90") and prof.mps_enabled:
         mps_start_cmd = (
             f"mkdir -p '{prof.mps_pipe_dir}' '{prof.mps_log_dir}' && nvidia-cuda-mps-control -d"
         )
     return dict(
-        target=target,
+        target=prof.target,
         precision=prec,
         env=env,
         shell_exports="\n".join(export_lines),
@@ -1532,7 +1598,9 @@ def build_inductor_cache_key(
         root_str = str(Path(cache_root))
     else:
         default_root = (
-            "/content/work/inductor_cache" if arch == "sm_120" else "/tmp/mars_titan_inductor_cache"
+            "/content/work/inductor_cache"
+            if arch in ("sm_120", "sm_90")
+            else "/tmp/mars_titan_inductor_cache"
         )
         root_str = os.environ.get("MARS_TITAN_INDUCTOR_CACHE_ROOT", default_root)
     inductor_dir = os.path.join(root_str, "inductor", cache_key)
@@ -1683,6 +1751,8 @@ class WideModelActivationAndVRAMController:
     def min_headroom_gb(self) -> float:
         if self.target == "sm_120":
             return 12.0
+        if self.target == "sm_90":
+            return 8.0  # 80.0 - 72.0 GB
         if self.target == "sm_121":
             return 74.0  # 128.0 - 54.0 GB (>= 67 GiB OS/desktop headroom out of 121 GiB RAM)
         return 0.0
@@ -1911,8 +1981,10 @@ class WideModelActivationAndVRAMController:
         else:
             use_ckpt = False
 
-        if use_ckpt and torch.is_grad_enabled() and (
-            _any_tensor_requires_grad(args) or _any_tensor_requires_grad(kwargs)
+        if (
+            use_ckpt
+            and torch.is_grad_enabled()
+            and (_any_tensor_requires_grad(args) or _any_tensor_requires_grad(kwargs))
         ):
             return torch_checkpoint.checkpoint(fn, *args, use_reentrant=False, **kwargs)
         return fn(*args, **kwargs)
@@ -1948,9 +2020,7 @@ class WideModelActivationAndVRAMController:
         d_val = max(16, int(hidden_dim))
         n_a = int(n_assets) if n_assets is not None else int(h_spec.full_universe_assets)
         eff_params = (
-            int(n_params)
-            if n_params is not None
-            else estimate_scaled_param_count(m_spec, d_val)
+            int(n_params) if n_params is not None else estimate_scaled_param_count(m_spec, d_val)
         )
         eff_layers = int(backbone_layers) if backbone_layers is not None else m_spec.backbone_layers
         eff_loops = int(max_loops) if max_loops is not None else m_spec.max_loops
@@ -1994,13 +2064,15 @@ class WideModelActivationAndVRAMController:
         )
 
         full_preload_gb = self.estimate_session_preload_gb(market=market, n_assets=n_a)
-        default_req_w = 5 if self.target == "sm_120" else 1
+        default_req_w = 5 if self.target == "sm_120" else (3 if self.target == "sm_90" else 1)
         req_w = max(
             1, int(requested_mps_workers if requested_mps_workers is not None else default_req_w)
         )
 
         raw_preload_gb = (
-            full_preload_gb if (gpu_preload_sessions and self.target == "sm_120") else 0.0
+            full_preload_gb
+            if (gpu_preload_sessions and self.target in ("sm_120", "sm_90"))
+            else 0.0
         )
         est_peak_no_ckpt = raw_preload_gb + float(req_w) * v_no_ckpt
         use_ckpt, ckpt_reason = self.should_enable_selective_checkpoint(
@@ -2011,9 +2083,9 @@ class WideModelActivationAndVRAMController:
 
         # ZeroCopySessionStore vs --gpu-preload-sessions crossover:
         # - sm_121 (unified memory) & cpu NEVER preload duplicate GPU session copies.
-        # - sm_120 disables preload -> ZeroCopySessionStore whenever D >= 1024 (US) or
-        #   preload + req_w * worker > usable_vram_gb (84.0 GB).
-        if self.target == "sm_120" and gpu_preload_sessions:
+        # - sm_120/sm_90 disable preload -> ZeroCopySessionStore whenever D >= crossover_dim or
+        #   preload + req_w * worker > usable_vram_gb (84.0 GB on sm_120, 72.0 GB on sm_90).
+        if self.target in ("sm_120", "sm_90") and gpu_preload_sessions:
             crossover_dim = 1024 if market == "US" else 1536
             fits_preload = (d_val < crossover_dim) and (
                 full_preload_gb + eff_worker_gb * float(req_w) <= self.spec.usable_vram_gb
@@ -2115,14 +2187,14 @@ class WideModelActivationAndVRAMController:
                     hidden_dim=int(d_val),
                     market=mkt,
                     model_key=model_key,
-                    gpu_preload_sessions=(self.target == "sm_120"),
+                    gpu_preload_sessions=(self.target in ("sm_120", "sm_90")),
                 )
                 p_6k = self.plan_runtime(
                     hidden_dim=int(d_val),
                     n_assets=stress_n_assets,
                     market=mkt,
                     model_key=model_key,
-                    gpu_preload_sessions=(self.target == "sm_120"),
+                    gpu_preload_sessions=(self.target in ("sm_120", "sm_90")),
                 )
                 rows[f"D{int(d_val)}"] = dict(
                     hidden_dim=int(d_val),

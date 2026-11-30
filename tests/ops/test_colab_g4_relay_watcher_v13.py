@@ -175,11 +175,17 @@ def main():
                 print("[colab] Pruned 1 stale local session(s).")
     if cmd == "new":
         node = scenario.get("nodes", {}).get(name, {})
+        requested_hw = opt(args, "--gpu") or "CPU"
         attempts = state.setdefault("new_attempts", {})
         attempts[name] = attempts.get(name, 0) + 1
+        by_gpu = state.setdefault("new_attempts_by_gpu", {})
+        gpu_key = f"{name}:{requested_hw}"
+        by_gpu[gpu_key] = by_gpu.get(gpu_key, 0) + 1
         save("state.json", state)
         print(f"[colab] Creating session '{name}'...")
-        if attempts[name] <= node.get("new_refusals", 0):
+        refuse_gpus = node.get("refuse_gpus", {})
+        refused_by_gpu = by_gpu[gpu_key] <= refuse_gpus.get(requested_hw, 0)
+        if attempts[name] <= node.get("new_refusals", 0) or refused_by_gpu:
             print("[colab] Allocation refused (precondition failed). This can mean too many "
                   "active sessions, or a temporary usage or capacity limit for the requested "
                   "runtime. Run `colab stop` to free up a session, wait and retry, or try a "
@@ -188,7 +194,6 @@ def main():
         if name in state["sessions"]:
             state["orphans"] += 1
         state["incarnations"][name] = state["incarnations"].get(name, 0) + 1
-        requested_hw = opt(args, "--gpu") or "CPU"
         server_hw_cfg = node.get("server_hardware")
         if isinstance(server_hw_cfg, list):
             idx = state["incarnations"][name] - 1
@@ -267,9 +272,19 @@ def main():
         t0 = state.setdefault("usage_t0", t)
         save("state.json", state)
         balance = usage["balance"] - usage.get("burn_per_hour", 0.0) * (t - t0) / 3600.0
+        rate_by_gpu = usage.get("rate_by_gpu")
+        if isinstance(rate_by_gpu, dict):
+            rate = sum(
+                float(rate_by_gpu.get(s.get("server_hardware", s["hardware"]), 0.0))
+                for s in state["sessions"].values()
+            )
+            assignments = usage.get("assignments", len(state["sessions"]))
+        else:
+            rate = float(usage["rate"])
+            assignments = usage.get("assignments", len(state["sessions"]))
         print(f"Current balance: {balance:.2f} compute units")
-        print(f"Usage rate: {usage['rate']:.2f}/hr")
-        print(f"Active assignments: {usage.get('assignments', len(state['sessions']))}")
+        print(f"Usage rate: {rate:.2f}/hr")
+        print(f"Active assignments: {assignments}")
         return 0
     if cmd == "sessions":
         if not state["sessions"]:
@@ -1278,6 +1293,7 @@ case "${1:-}" in
 #!/bin/bash
 # Test double of the project interpreter: the real Python, except for the CUDA-only check.
 if [[ "\${2:-}" == "verify-env" ]]; then
+  echo "\$*" >>"\$FAKE_BIN_LOG/verify_env.calls"
   out=""
   while [[ \$# -gt 0 ]]; do [[ "\$1" == "--out" ]] && out="\$2"; shift; done
   echo '{"ok": true, "checks": [], "double": true}' >"\$out"
@@ -2682,3 +2698,586 @@ def test_bootstrap_uses_bundles_already_pushed_to_the_cache(vmd: VmDouble, pack_
     out = vmd.run(vm, "prepare", V13_DATA_STEP_RETRIES="1")
     assert out.returncode == 3
     assert "differs from BUNDLES.json" in vmd.heartbeat(vm)["error"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-GPU G4 -> H100 priority fallback, strict rejection, mixed ledger & sm_90 bootstrap
+# ---------------------------------------------------------------------------
+
+
+def test_blackwell_fp32_profile_registers_h100_80gb_sm90_strict_fp32() -> None:
+    from mars_titan.ops.blackwell_fp32_profile import (
+        HARDWARE_SPECS,
+        VALID_HARDWARE_TARGETS,
+        WideModelActivationAndVRAMController,
+        build_blackwell_profile,
+        detect_hardware_target,
+        render_launcher_env_and_plan,
+    )
+
+    assert "sm_90" in VALID_HARDWARE_TARGETS
+    spec = HARDWARE_SPECS["sm_90"]
+    assert spec.arch == "sm_90"
+    assert spec.vram_gb == pytest.approx(80.0)
+    assert spec.usable_vram_gb == pytest.approx(72.0)
+    assert spec.bandwidth_gbs == pytest.approx(3350.0)
+    assert spec.ccu_per_hour == pytest.approx(18.05)
+
+    prof = build_blackwell_profile("h100_80gb", precision="fp32_strict")
+    assert prof.target == "sm_90"
+    assert prof.precision == "fp32_strict"
+    assert prof.allow_tf32 is False
+    assert prof.autocast_enabled is False
+    assert prof.matmul_precision == "highest"
+    assert prof.cuda_arch_list == "9.0"
+    assert prof.detected_compute_capability == (9, 0)
+    assert prof.detected_vram_gb == pytest.approx(80.0)
+    assert prof.mps_enabled is True
+    assert prof.use_pinned_prefetch is True
+    env = prof.env_dict()
+    assert env["TORCH_CUDA_ARCH_LIST"] == "9.0"
+    assert env["CMAKE_CUDA_ARCHITECTURES"] == "90"
+    assert env["NVIDIA_TF32_OVERRIDE"] == "0"
+    assert env["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert "CUDA_MPS_PIPE_DIRECTORY" in env
+
+    det_target, det_info = detect_hardware_target(
+        device_name="NVIDIA H100 80GB HBM3", compute_capability=(9, 0), vram_gb=80.0
+    )
+    assert det_target == "sm_90"
+    assert det_info["compute_capability"] == (9, 0)
+    assert det_info["is_native_blackwell"] is False
+
+    plan = render_launcher_env_and_plan("h100_80gb", precision="fp32_strict", workers=3)
+    assert plan["target"] == "sm_90"
+    assert plan["mps_start_cmd"] is not None
+
+    ctrl = WideModelActivationAndVRAMController("h100_80gb")
+    assert ctrl.target == "sm_90"
+    assert ctrl.spec.usable_vram_gb == pytest.approx(72.0)
+    assert ctrl.min_headroom_gb == pytest.approx(8.0)
+
+
+def test_g4_to_h100_fallback_walks_priority_with_strict_slow_global_pacing(
+    harness: Harness, watcher_mod: Any
+) -> None:
+    # G4 hits 503 on both f1 and f5 on relay 1 -> walks cleanly to H100 at >= 300s global spacing
+    # (zero burst), auto-scales workers (f1=3, f5=6) and passes --hardware h100_80gb.
+    # On relay 2 of f1, G4 recovers and f1 returns to primary G4 (rtx_pro_6000, workers=4).
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {
+                    "refuse_gpus": {"G4": 1},
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "relay_timeout", "run_s": 1800},
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 1800},
+                    ],
+                },
+                "f5": {
+                    "refuse_gpus": {"G4": 1},
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 1800},
+                    ],
+                },
+            }
+        }
+    )
+    watcher = harness.watcher(
+        nodes=["f1", "f5"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        poll_seconds=120.0,
+        new_retry_seconds=300.0,
+    )
+    assert watcher.backend._env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+    assert watcher.run() == 0
+
+    new_calls = [
+        json.loads(line)
+        for line in (harness.root / "calls.jsonl").read_text().splitlines()
+        if json.loads(line)["argv"][0] == "new"
+    ]
+    seq = [(c["argv"][2], c["argv"][4]) for c in new_calls]
+    assert seq == [
+        ("f1", "G4"),
+        ("f5", "G4"),
+        ("f1", "H100"),
+        ("f5", "H100"),
+        ("f1", "G4"),
+    ]
+    gaps = [b["t"] - a["t"] for a, b in zip(new_calls, new_calls[1:], strict=False)]
+    assert all(gap >= 300.0 for gap in gaps), gaps
+
+    f1_r1 = harness.uploaded("f1", 1, "/content/v13_node.env").read_text()
+    assert "V13_HARDWARE=h100_80gb\n" in f1_r1
+    assert "V13_GPU_TYPE=H100\n" in f1_r1
+    assert "V13_ALLOWED_GPUS=G4,H100\n" in f1_r1
+    assert "V13_WORKERS=3\n" in f1_r1
+    assert "V13_CCU_RATE=18.05\n" in f1_r1
+
+    f5_r1 = harness.uploaded("f5", 1, "/content/v13_node.env").read_text()
+    assert "V13_HARDWARE=h100_80gb\n" in f5_r1
+    assert "V13_GPU_TYPE=H100\n" in f5_r1
+    assert "V13_WORKERS=6\n" in f5_r1
+    assert "V13_CCU_RATE=18.05\n" in f5_r1
+
+    f1_r2 = harness.uploaded("f1", 2, "/content/v13_node.env").read_text()
+    assert "V13_HARDWARE=rtx_pro_6000\n" in f1_r2
+    assert "V13_GPU_TYPE=G4\n" in f1_r2
+    assert "V13_WORKERS=4\n" in f1_r2
+    assert "V13_CCU_RATE=11.2\n" in f1_r2
+
+    # Custom --h100-workers parser & config override (both scalar and per-node)
+    assert watcher_mod._parse_h100_workers("2") == 2
+    assert watcher_mod._parse_h100_workers("f1=2,f5=5") == {"f1": 2, "f5": 5}
+    cfg_custom = harness.config(
+        nodes=["f1", "f5"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        h100_workers={"f1": 2, "f5": 5},
+        node_env={"f5": {"V13_WORKERS": "8"}},
+    )
+    assert cfg_custom.workers_for("f1", "G4") == 4
+    assert cfg_custom.workers_for("f5", "G4") == 8
+    assert cfg_custom.workers_for("f1", "H100") == 2
+    assert cfg_custom.workers_for("f5", "H100") == 5
+
+
+def test_disallowed_gpus_a100_l4_t4_cpu_rejected_with_zero_creds_and_zero_failure_burn(
+    harness: Harness,
+) -> None:
+    # Config validation strictly forbids A100/L4/T4/CPU across all GPU selection flags.
+    for bad in (
+        {"gpu": "A100"},
+        {"gpu": "L4"},
+        {"gpu": "T4"},
+        {"gpu": "CPU"},
+        {"gpu_priority": ["G4", "A100"]},
+        {"gpu_priority": ["G4", "L4"]},
+        {"gpu_priority": ["G4", "T4"]},
+        {"gpu_priority": ["G4", "CPU"]},
+        {"node_gpu_priority": {"f1": ["A100"]}},
+    ):
+        with pytest.raises(ValueError):
+            harness.config(**bad).validate()
+
+    # Runtime server-side hardware gate: pre-existing A100 + downgraded L4, T4, CPU -> all stopped
+    # immediately with 0 credentials uploaded, 0 failure burn, then genuine H100 accepted.
+    subprocess.run([str(harness.colab), "new", "-s", "f1", "--gpu", "A100"], check=True)
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {
+                    "server_hardware": ["A100", "L4", "T4", "CPU", "H100"],
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                    ]
+                    * 5,
+                }
+            }
+        }
+    )
+    watcher = harness.watcher(
+        nodes=["f1"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        poll_seconds=120.0,
+        new_retry_seconds=300.0,
+        max_failures=1,
+    )
+    assert watcher.run() == 0
+    node = watcher.state["nodes"]["f1"]
+    assert node["phase"] == "completed"
+    assert node["failures"] == 0
+    assert len(node["sessions"]) == 1
+    assert node["sessions"][0]["gpu_type"] == "H100"
+    assert node["sessions"][0]["ccu_rate"] == pytest.approx(18.05)
+
+    for bad_inc in (1, 2, 3, 4):
+        assert not harness.uploaded("f1", bad_inc, "/content/v13_rclone.conf").exists()
+        assert not harness.uploaded("f1", bad_inc, "/content/colab_g4_bootstrap_v13.sh").exists()
+    assert harness.uploaded("f1", 5, "/content/v13_rclone.conf").exists()
+    assert len(harness.calls("stop")) == 5
+
+    events = [
+        json.loads(line) for line in (harness.state_dir / "events.jsonl").read_text().splitlines()
+    ]
+    wrong = [e for e in events if e.get("event") == "wrong_hardware"]
+    assert [e["got"] for e in wrong] == ["A100", "L4", "T4", "CPU"]
+
+
+def test_mixed_g4_and_h100_ccu_ledger_accounting_and_live_usage_refinement(
+    harness: Harness, watcher_mod: Any, tmp_path: Path
+) -> None:
+    # 1. Pure ledger verification: 10h G4 (11.20) + 5h H100 (18.05) = 202.25 CCU exact.
+    ledger = watcher_mod.CcuLedger(
+        rate=11.20, cap=2000.0, reserve=40.0, budgets={"f1": 980.0, "f5": 980.0}
+    )
+    ledger.open("f1", 0.0, gpu_type="G4", ccu_rate=11.20)
+    ledger.close("f1", 10.0 * 3600.0, "relay_timeout")
+    ledger.open("f1", 10.0 * 3600.0, gpu_type="H100", ccu_rate=18.05)
+    ledger.close("f1", 15.0 * 3600.0, "completed")
+    assert ledger.spent_node("f1", 20.0 * 3600.0) == pytest.approx(10.0 * 11.20 + 5.0 * 18.05)
+    ledger.open("f5", 15.0 * 3600.0, gpu_type="H100", ccu_rate=18.05)
+    assert ledger.active_rate("f5") == pytest.approx(18.05)
+    assert ledger.active_rate_total() == pytest.approx(18.05)
+    # Hard cap check at 2,000 CCU (usable 1,960): H100 hours remaining reflects 18.05/h rate.
+    expected_f5_h = (980.0) / 18.05
+    assert ledger.hours_affordable("f5", 15.0 * 3600.0, rate=18.05) == pytest.approx(expected_f5_h)
+    assert ledger.hours_affordable("f5", 15.0 * 3600.0, rate=11.20) == pytest.approx(980.0 / 11.20)
+
+    # 2. Full E2E mixed G4 + H100 run enforcing hard cap strictly <= cap - reserve.
+    harness.scenario(
+        {
+            "usage": {
+                "balance": 2500.0,
+                "rate_by_gpu": {"G4": 11.20, "H100": 18.05},
+            },
+            "nodes": {
+                "f1": {
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "overrun", "stop_delay_s": 120},
+                    ]
+                },
+                "f5": {
+                    "refuse_gpus": {"G4": 99},
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "overrun", "stop_delay_s": 120},
+                    ],
+                },
+            },
+        }
+    )
+    watcher = harness.watcher(
+        nodes=["f1", "f5"],
+        ccu_rate=11.20,
+        ccu_cap=200.0,
+        ccu_reserve=20.0,
+        gpu_priority=["G4", "H100"],
+        poll_seconds=120.0,
+        new_retry_seconds=300.0,
+    )
+    assert watcher.run() == harness.mod.EXIT_CODES["budget_exhausted"]
+    s_f1 = watcher.state["nodes"]["f1"]["sessions"][0]
+    s_f5 = watcher.state["nodes"]["f5"]["sessions"][0]
+    assert s_f1["gpu_type"] == "G4" and s_f1["ccu_rate"] == pytest.approx(11.20)
+    assert s_f5["gpu_type"] == "H100" and s_f5["ccu_rate"] == pytest.approx(18.05)
+    expected_f1 = (s_f1["closed_epoch"] - s_f1["created_epoch"]) / 3600.0 * 11.20
+    expected_f5 = (s_f5["closed_epoch"] - s_f5["created_epoch"]) / 3600.0 * 18.05
+    total = watcher.ledger.spent_total(harness.clock.now)
+    assert total == pytest.approx(expected_f1 + expected_f5)
+    assert total <= 180.0 + 1e-6  # never above cap - reserve
+    assert total > 140.0
+    # Combined rate 29.25/h matches G4 (11.20) + H100 (18.05) -> no spurious mismatch alert!
+    events = [
+        json.loads(line) for line in (harness.state_dir / "events.jsonl").read_text().splitlines()
+    ]
+    assert not any(e["event"] == "ccu_rate_mismatch" for e in events)
+
+    # 3. Optional live 'colab usage' hourly rate refinement on H100 (18.05 est -> 19.40 live).
+    live_root = tmp_path / "live_refine"
+    live_root.mkdir()
+    h2 = Harness(live_root, watcher_mod)
+    h2.scenario(
+        {
+            "usage": {"balance": 2000.0, "rate_by_gpu": {"H100": 19.40}},
+            "nodes": {
+                "f1": {
+                    "refuse_gpus": {"G4": 99},
+                    "incarnations": [{"prepare_s": 300, "outcome": "completed", "run_s": 3600}],
+                }
+            },
+        }
+    )
+    w2 = h2.watcher(
+        nodes=["f1"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        refine_ccu_rate_from_usage=True,
+        poll_seconds=120.0,
+        new_retry_seconds=300.0,
+    )
+    assert w2.run() == 0
+    rec = w2.state["nodes"]["f1"]["sessions"][0]
+    assert rec["gpu_type"] == "H100"
+    assert rec["ccu_rate"] == pytest.approx(19.40)
+    assert rec["ccu_rate_source"] == "colab_usage"
+    assert w2.state["live_gpu_ccu_rates"]["H100"] == pytest.approx(19.40)
+    env_text = h2.uploaded("f1", 1, "/content/v13_node.env").read_text()
+    assert "V13_CCU_RATE=19.4\n" in env_text
+    hours = (rec["closed_epoch"] - rec["created_epoch"]) / 3600.0
+    assert w2.ledger.spent_node("f1", h2.clock.now) == pytest.approx(hours * 19.40)
+
+
+def test_4b_ladder_node_is_strictly_locked_to_g4_only(harness: Harness) -> None:
+    # Explicit H100 override on an XL_4B / scale-ladder node is forbidden at validation time.
+    with pytest.raises(ValueError, match="G4-only"):
+        harness.config(
+            nodes=["f3"],
+            ccu_rate=11.20,
+            node_gpu_priority={"f3": ["G4", "H100"]},
+            node_env={
+                "f3": {
+                    "V13_LAUNCHER_EXTRA_ARGS": (
+                        "--only V12_5_SCALE_LADDER__CN__moderno__s42 --ladder-sizes S_17M,XL_4B"
+                    )
+                }
+            },
+        ).validate()
+
+    # Global G4,H100 with f1 allowed H100 fallback + f3 locked to G4 (both explicit
+    # node_gpu_priority and automatic XL_4B guard): f3 NEVER requests H100 and rejects any H100.
+    subprocess.run([str(harness.colab), "new", "-s", "f3", "--gpu", "H100"], check=True)
+    harness.scenario(
+        {
+            "nodes": {
+                "f1": {
+                    "refuse_gpus": {"G4": 1},
+                    "incarnations": [{"prepare_s": 300, "outcome": "completed", "run_s": 600}],
+                },
+                "f3": {
+                    "refuse_gpus": {"G4": 1},
+                    "server_hardware": ["H100", "G4"],
+                    "incarnations": [
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                        {"prepare_s": 300, "outcome": "completed", "run_s": 600},
+                    ],
+                },
+            }
+        }
+    )
+    watcher = harness.watcher(
+        nodes=["f1", "f3"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        node_gpu_priority={"f3": ["G4"]},
+        node_env={
+            "f3": {
+                "V13_LAUNCHER_EXTRA_ARGS": (
+                    "--only V12_5_SCALE_LADDER__CN__moderno__s42 --ladder-sizes XL_4B"
+                )
+            }
+        },
+        poll_seconds=120.0,
+        new_retry_seconds=300.0,
+        max_failures=1,
+    )
+    assert watcher.cfg.gpu_priority_for("f1") == ["G4", "H100"]
+    assert watcher.cfg.gpu_priority_for("f3") == ["G4"]
+    assert watcher.run() == 0
+
+    # Even without explicit node_gpu_priority, XL_4B ladder node auto-locks to ["G4"].
+    auto_cfg = harness.config(
+        nodes=["f1", "f3"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        node_env={
+            "f3": {
+                "V13_LAUNCHER_EXTRA_ARGS": (
+                    "--only V12_5_SCALE_LADDER__CN__moderno__s42 --ladder-sizes XL_4B"
+                )
+            }
+        },
+    )
+    auto_cfg.validate()
+    assert auto_cfg.gpu_priority_for("f3") == ["G4"]
+    # Meanwhile a node with --skip V12_5_SCALE_LADDER still gets H100 fallback.
+    skip_cfg = harness.config(
+        nodes=["f3"],
+        ccu_rate=11.20,
+        gpu_priority=["G4", "H100"],
+        node_env={"f3": {"V13_LAUNCHER_EXTRA_ARGS": "--blocks quant40 --skip V12_5_SCALE_LADDER"}},
+    )
+    skip_cfg.validate()
+    assert skip_cfg.gpu_priority_for("f3") == ["G4", "H100"]
+
+    # Every 'colab new' issued by the watcher for f3 requested G4 (never H100).
+    watcher_f3_news = [c for c in harness.calls("new")[1:] if c[2] == "f3"]
+    assert watcher_f3_news and all(c[4] == "G4" for c in watcher_f3_news)
+    # Pre-existing H100 on f3 (incarnation 1) received 0 credentials and was stopped immediately.
+    assert not harness.uploaded("f3", 1, "/content/v13_rclone.conf").exists()
+    assert watcher.state["nodes"]["f3"]["failures"] == 0
+    assert watcher.state["nodes"]["f3"]["sessions"][0]["gpu_type"] == "G4"
+    assert watcher.state["nodes"]["f1"]["sessions"][0]["gpu_type"] == "H100"
+    f3_env = harness.uploaded("f3", 2, "/content/v13_node.env").read_text()
+    assert "V13_HARDWARE=rtx_pro_6000\n" in f3_env
+    assert "V13_ALLOWED_GPUS=G4\n" in f3_env
+
+
+@needs_rclone
+def test_bootstrap_h100_sm90_detection_kernel_cache_and_auto_scaled_workers(
+    vmd: VmDouble, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    fake_nproc = vmd.bin / "nproc"
+    fake_nproc.write_text('#!/usr/bin/env bash\necho "${FAKE_NPROC:-26}"\n', encoding="utf-8")
+    fake_nproc.chmod(0o755)
+
+    h100_gpu = {
+        "FAKE_GPU_NAME": "NVIDIA H100 80GB HBM3",
+        "FAKE_GPU_CAP": "9.0",
+        "FAKE_GPU_MEM_MIB": "81559",
+    }
+
+    # --- H100 relay 1 on f1: compiles sm_90 native + Triton, caches to Drive, workers=3 ---
+    vmd.set_plan(duration_s=1.5, final_state="relay_timeout")
+    vm1 = vmd.boot(
+        "vm_h100_r1",
+        relay_index=1,
+        V13_NODE="f1",
+        V13_ALLOWED_GPUS="G4,H100",
+        V13_CCU_RATE="18.05",
+    )
+    out1 = vmd.run(vm1, FAKE_NPROC="26", **h100_gpu)
+    assert out1.returncode == 0, out1.stdout[-3000:] + out1.stderr[-2000:]
+
+    hw1 = json.loads((vm1["work"] / "state" / "hardware.json").read_text())
+    assert hw1["gpu_type"] == "H100"
+    assert hw1["hardware"] == "h100_80gb"
+    assert hw1["sm_arch"] == "sm_90"
+    assert hw1["gpu_memory_gib"] == 79
+
+    verify_calls = vmd.calls("verify_env")
+    assert (
+        verify_calls and "--gpu-pattern H100 --capability 9.0 --min-vram-gib 76" in verify_calls[0]
+    )
+
+    rec1 = json.loads((vm1["work"] / "runs" / "c1" / "f1" / "launch_record_1.json").read_text())
+    argv1 = rec1["argv"]
+    assert argv1[argv1.index("--hardware") + 1] == "h100_80gb"
+    assert argv1[argv1.index("--workers") + 1] == "3"  # auto-scaled H100 f1=3
+    env1 = rec1["env"]
+    assert env1["TORCH_CUDA_ARCH_LIST"] == "9.0"
+    assert env1["CMAKE_CUDA_ARCHITECTURES"] == "90"
+    assert env1["NVIDIA_TF32_OVERRIDE"] == "0"
+    # 26 vCPU / 3 workers = 8 -> clamped to upper bound 6
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        assert env1[var] == "6", f"{var}={env1[var]!r}"
+
+    configure = next(c for c in vmd.calls("cmake") if c.startswith("-S"))
+    assert "-DCMAKE_CUDA_ARCHITECTURES=90" in configure
+    assert len(list((vmd.remote_root / "kernels" / "native").glob("sm_90-*.tar.gz"))) == 1
+    assert len(list((vmd.remote_root / "kernels" / "triton").glob("sm_90-*-f1.tar.gz"))) == 1
+    assert not (vm1["work"] / "secrets" / "rclone.conf").exists()
+    assert not (vm1["boot"] / "v13_rclone.conf").exists()
+
+    # --- H100 relay 2 on a brand new VM: restores sm_90 native + Triton caches with 0 rebuild ---
+    cmake_calls_before = len(vmd.calls("cmake"))
+    vmd.set_plan(duration_s=0.8, final_state="campaign_complete")
+    vm2 = vmd.boot(
+        "vm_h100_r2",
+        relay_index=2,
+        V13_NODE="f1",
+        V13_ALLOWED_GPUS="G4,H100",
+        V13_GPU_TYPE="H100",
+        V13_HARDWARE="h100_80gb",
+        V13_CCU_RATE="18.05",
+    )
+    out2 = vmd.run(vm2, FAKE_NPROC="26", **h100_gpu)
+    assert out2.returncode == 0, out2.stdout[-3000:] + out2.stderr[-2000:]
+    rec2 = json.loads((vm2["work"] / "runs" / "c1" / "f1" / "launch_record_2.json").read_text())
+    assert rec2["resumed_sessions"] == 1
+    assert rec2["triton_cache_before"] == ["kernel_1.cubin"]
+    assert rec2["native_exists"] is True
+    assert len(vmd.calls("cmake")) == cmake_calls_before
+
+    # --- H100 f5 auto-scales to 6 workers (26 vCPU / 6 = 4 threads/worker) ---
+    vmd.set_plan(duration_s=0.5, final_state="campaign_complete")
+    vm_f5 = vmd.boot(
+        "vm_h100_f5",
+        relay_index=1,
+        V13_NODE="f5",
+        V13_ALLOWED_GPUS="G4,H100",
+        V13_CCU_RATE="18.05",
+    )
+    out_f5 = vmd.run(vm_f5, FAKE_NPROC="26", **h100_gpu)
+    assert out_f5.returncode == 0, out_f5.stdout[-3000:] + out_f5.stderr[-2000:]
+    rec_f5 = json.loads((vm_f5["work"] / "runs" / "c1" / "f5" / "launch_record_1.json").read_text())
+    assert rec_f5["argv"][rec_f5["argv"].index("--hardware") + 1] == "h100_80gb"
+    assert rec_f5["argv"][rec_f5["argv"].index("--workers") + 1] == "6"
+    assert rec_f5["env"]["OMP_NUM_THREADS"] == "4"
+
+
+@needs_rclone
+@pytest.mark.parametrize(
+    ("env_lines", "gpu_overrides", "needle"),
+    [
+        # H100 < 76 GiB strictly rejected
+        (
+            {"V13_ALLOWED_GPUS": "G4,H100"},
+            {
+                "FAKE_GPU_NAME": "NVIDIA H100 80GB HBM3",
+                "FAKE_GPU_CAP": "9.0",
+                "FAKE_GPU_MEM_MIB": "76800",  # 75 GiB < 76 GiB
+            },
+            "76",
+        ),
+        # G4 < 88 GiB strictly rejected
+        (
+            {"V13_ALLOWED_GPUS": "G4,H100"},
+            {
+                "FAKE_GPU_NAME": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                "FAKE_GPU_CAP": "12.0",
+                "FAKE_GPU_MEM_MIB": "89088",  # 87 GiB < 88 GiB
+            },
+            "88",
+        ),
+        # A100 80GB / 40GB / L4 / T4 strictly rejected even when G4,H100 allowed
+        (
+            {"V13_ALLOWED_GPUS": "G4,H100"},
+            {
+                "FAKE_GPU_NAME": "NVIDIA A100-SXM4-80GB",
+                "FAKE_GPU_CAP": "8.0",
+                "FAKE_GPU_MEM_MIB": "81920",
+            },
+            "A100-SXM4-80GB",
+        ),
+        (
+            {"V13_ALLOWED_GPUS": "G4,H100"},
+            {
+                "FAKE_GPU_NAME": "NVIDIA L4",
+                "FAKE_GPU_CAP": "8.9",
+                "FAKE_GPU_MEM_MIB": "23034",
+            },
+            "NVIDIA L4",
+        ),
+        # H100 rejected on G4-only (4B ladder) node
+        (
+            {"V13_ALLOWED_GPUS": "G4"},
+            {
+                "FAKE_GPU_NAME": "NVIDIA H100 80GB HBM3",
+                "FAKE_GPU_CAP": "9.0",
+                "FAKE_GPU_MEM_MIB": "81559",
+            },
+            "H100",
+        ),
+    ],
+)
+def test_bootstrap_multi_gpu_strictly_rejects_under_vram_and_disallowed_gpus(
+    vmd: VmDouble,
+    env_lines: dict[str, str],
+    gpu_overrides: dict[str, str],
+    needle: str,
+) -> None:
+    vmd.set_plan(duration_s=0.5, final_state="completed")
+    vm = vmd.boot("vm_rej", relay_index=1, **env_lines)
+    out = vmd.run(vm, **gpu_overrides)
+    assert out.returncode == 3
+    hb = vmd.heartbeat(vm)
+    assert hb["phase"] == "failed" and hb["step"] == "gpu_check"
+    assert "GPU check failed" in hb["error"] and needle in hb["error"]
+    assert not (vm["boot"] / "v13_rclone.conf").exists()
+    assert not (vm["work"] / "secrets" / "rclone.conf").exists()
+    assert vmd.calls("uv") == []

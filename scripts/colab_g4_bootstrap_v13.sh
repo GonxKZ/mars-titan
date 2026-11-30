@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Colab G4 (NVIDIA RTX PRO 6000, 96 GB) node bootstrap for the v13 campaign.
+# Colab G4 (RTX PRO 6000 96 GB, sm_120) / H100 (80 GB HBM3, sm_90) node bootstrap for v13.
 #
 # Runs INSIDE the Colab VM. It checks the hardware, installs rclone and uv from pinned,
 # SHA-256 verified binaries, brings the code archive, the data blocks and the previous
@@ -70,6 +70,36 @@ load_env_file() {
   done <"$ENV_FILE"
 }
 
+load_gpu_profile() {
+  local file="$STATE/gpu_profile.env" line key value
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      DETECTED_GPU_TYPE | HARDWARE | GPU_PATTERN | GPU_CAPABILITY | MIN_VRAM_GIB | GPU_ARCH_DOT | GPU_ARCH_NUM | GPU_SM)
+        printf -v "$key" '%s' "$value"
+        ;;
+    esac
+  done <"$file"
+}
+
+save_gpu_profile() {
+  local tmp="$STATE/gpu_profile.env.tmp.$$"
+  cat >"$tmp" <<EOF
+DETECTED_GPU_TYPE=$DETECTED_GPU_TYPE
+HARDWARE=$HARDWARE
+GPU_PATTERN=$GPU_PATTERN
+GPU_CAPABILITY=$GPU_CAPABILITY
+MIN_VRAM_GIB=$MIN_VRAM_GIB
+GPU_ARCH_DOT=$GPU_ARCH_DOT
+GPU_ARCH_NUM=$GPU_ARCH_NUM
+GPU_SM=$GPU_SM
+EOF
+  mv -f "$tmp" "$STATE/gpu_profile.env"
+}
+
 load_settings() {
   load_env_file
   NODE="${V13_NODE:-}"
@@ -81,7 +111,34 @@ load_settings() {
   DRIVE_REMOTE="${V13_DRIVE_REMOTE:-gdrive:mars-titan-v13}"
   CODE_ARCHIVE="${V13_CODE_ARCHIVE:-code/${CAMPAIGN}/repo.tar.gz}"
   DATA_REMOTE_DIR="${V13_DATA_REMOTE_DIR:-data/dataset_v13_launch}"
-  HARDWARE="${V13_HARDWARE:-rtx_pro_6000}"
+  HARDWARE_EXPLICIT="${V13_HARDWARE:-}"
+  REQUESTED_GPU_TYPE="$(printf '%s' "${V13_GPU_TYPE:-}" | tr '[:lower:]' '[:upper:]' | tr -d ' ')"
+  ALLOWED_GPUS="$(printf '%s' "${V13_ALLOWED_GPUS:-}" | tr '[:lower:]' '[:upper:]' | tr -d ' ')"
+  if [[ -z "$ALLOWED_GPUS" ]]; then
+    if [[ -n "$REQUESTED_GPU_TYPE" ]]; then
+      ALLOWED_GPUS="$REQUESTED_GPU_TYPE"
+    elif [[ "$HARDWARE_EXPLICIT" == "h100_80gb" ]]; then
+      ALLOWED_GPUS="H100"
+    else
+      ALLOWED_GPUS="G4"
+    fi
+  fi
+  if [[ "$REQUESTED_GPU_TYPE" == "H100" ]] || { [[ -z "$REQUESTED_GPU_TYPE" ]] && [[ "$HARDWARE_EXPLICIT" == "h100_80gb" ]]; }; then
+    DETECTED_GPU_TYPE="H100"
+    HARDWARE="${HARDWARE_EXPLICIT:-h100_80gb}"
+    GPU_PATTERN="${V13_GPU_NAME_PATTERN:-H100}"
+    GPU_CAPABILITY="${V13_COMPUTE_CAP:-9.0}"
+    MIN_VRAM_GIB="${V13_MIN_VRAM_GIB:-76}"
+  else
+    DETECTED_GPU_TYPE="G4"
+    HARDWARE="${HARDWARE_EXPLICIT:-rtx_pro_6000}"
+    GPU_PATTERN="${V13_GPU_NAME_PATTERN:-RTX PRO 6000}"
+    GPU_CAPABILITY="${V13_COMPUTE_CAP:-12.0}"
+    MIN_VRAM_GIB="${V13_MIN_VRAM_GIB:-88}"
+  fi
+  GPU_ARCH_DOT="$GPU_CAPABILITY"
+  GPU_ARCH_NUM="${GPU_CAPABILITY//./}"
+  GPU_SM="sm_${GPU_ARCH_NUM}"
   RELAY_HOURS="${V13_RELAY_HOURS:-22.5}"
   MIN_LAUNCH_HOURS="${V13_MIN_LAUNCH_HOURS:-0.25}"
   PUSH_INTERVAL_S="${V13_PUSH_INTERVAL_S:-300}"
@@ -91,9 +148,6 @@ load_settings() {
   STOP_GRACE_S="${V13_STOP_GRACE_S:-600}"
   FINAL_PUSH_RETRY_S="${V13_FINAL_PUSH_RETRY_S:-60}"
   SELF_UNASSIGN_DELAY_S="${V13_SELF_UNASSIGN_DELAY_S:-900}"
-  GPU_PATTERN="${V13_GPU_NAME_PATTERN:-RTX PRO 6000}"
-  GPU_CAPABILITY="${V13_COMPUTE_CAP:-12.0}"
-  MIN_VRAM_GIB="${V13_MIN_VRAM_GIB:-88}"
   MIN_DISK_GIB="${V13_MIN_DISK_GIB:-60}"
   MIN_RAM_GIB="${V13_MIN_RAM_GIB:-24}"
   MIN_CORES="${V13_MIN_CORES:-4}"
@@ -130,6 +184,7 @@ load_settings() {
   LAUNCHER_LOG="$LOGS/launcher.log"
   mkdir -p "$STATE" "$LOGS" "$SECRETS" "$BIN" "$CODE_ROOT" "$RUN_DIR" "$WORK/cache"
   chmod 700 "$SECRETS"
+  load_gpu_profile
   export PATH="$BIN:$PATH"
   export RCLONE_CONFIG="$RCLONE_CONF"
   # Drive throttles the request that closes a chunked (resumable) upload of the shared rclone
@@ -1094,6 +1149,8 @@ rclone_quiet() { # logfile args...
 
 step_gpu() {
   local line name mem_mib cap mem_gib disk_gib ram_gib cores
+  local allowed_list=() check_list=() tok in_allowed=0 matched=0
+  local pat req_cap req_vram req_hw
   if ! command -v nvidia-smi >/dev/null 2>&1; then
     STEP_ERROR="nvidia-smi not found: this is not a GPU runtime"
     return 1
@@ -1108,21 +1165,86 @@ step_gpu() {
   disk_gib=$(($(df -Pk "$WORK" | awk 'NR==2 {print $4}') / 1048576))
   ram_gib=$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1048576))
   cores="$(nproc --all)"
-  printf '{"gpu_name": "%s", "gpu_memory_gib": %s, "compute_capability": "%s", "disk_free_gib": %s, "ram_gib": %s, "cores": %s}\n' \
-    "$name" "$mem_gib" "$cap" "$disk_gib" "$ram_gib" "$cores" >"$STATE/hardware.json"
-  log "hardware: GPU '$name' cap $cap, $mem_gib GiB VRAM; disk free $disk_gib GiB; RAM $ram_gib GiB; $cores cores"
-  if [[ "$name" != *"$GPU_PATTERN"* ]]; then
-    STEP_ERROR="GPU check failed: found '$name', need '$GPU_PATTERN'"
+
+  IFS=',' read -r -a allowed_list <<<"$ALLOWED_GPUS"
+  if ((${#allowed_list[@]} == 0)); then
+    STEP_ERROR="GPU check failed: V13_ALLOWED_GPUS is empty"
     return 1
   fi
-  if [[ "$cap" != "$GPU_CAPABILITY" ]]; then
-    STEP_ERROR="GPU check failed: compute capability '$cap', need $GPU_CAPABILITY"
+  for tok in "${allowed_list[@]}"; do
+    case "$tok" in
+      G4 | H100) ;;
+      *)
+        STEP_ERROR="GPU check failed: disallowed GPU '$tok' in V13_ALLOWED_GPUS ($ALLOWED_GPUS); only G4 and H100 are supported"
+        return 1
+        ;;
+    esac
+  done
+  if [[ -n "$REQUESTED_GPU_TYPE" ]]; then
+    case "$REQUESTED_GPU_TYPE" in
+      G4 | H100) ;;
+      *)
+        STEP_ERROR="GPU check failed: disallowed V13_GPU_TYPE '$REQUESTED_GPU_TYPE'; only G4 and H100 are supported"
+        return 1
+        ;;
+    esac
+    for tok in "${allowed_list[@]}"; do
+      [[ "$tok" == "$REQUESTED_GPU_TYPE" ]] && in_allowed=1
+    done
+    if ((in_allowed == 0)); then
+      STEP_ERROR="GPU check failed: V13_GPU_TYPE '$REQUESTED_GPU_TYPE' is not in allowed GPUs [$ALLOWED_GPUS]"
+      return 1
+    fi
+    check_list=("$REQUESTED_GPU_TYPE")
+  else
+    check_list=("${allowed_list[@]}")
+  fi
+
+  for tok in "${check_list[@]}"; do
+    if [[ "$tok" == "G4" ]]; then
+      pat="${V13_GPU_NAME_PATTERN:-RTX PRO 6000}"
+      req_cap="${V13_COMPUTE_CAP:-12.0}"
+      req_vram="${V13_MIN_VRAM_GIB:-88}"
+      req_hw="rtx_pro_6000"
+    else
+      pat="${V13_GPU_NAME_PATTERN:-H100}"
+      req_cap="${V13_COMPUTE_CAP:-9.0}"
+      req_vram="${V13_MIN_VRAM_GIB:-76}"
+      req_hw="h100_80gb"
+    fi
+    if [[ "$name" == *"$pat"* ]]; then
+      matched=1
+      if [[ "$cap" != "$req_cap" ]]; then
+        STEP_ERROR="GPU check failed: compute capability '$cap', need $req_cap (for $tok)"
+        return 1
+      fi
+      if ((mem_gib < req_vram)); then
+        STEP_ERROR="GPU check failed: $mem_gib GiB of VRAM, need >= $req_vram (for $tok)"
+        return 1
+      fi
+      if [[ -n "$HARDWARE_EXPLICIT" && "$HARDWARE_EXPLICIT" != "$req_hw" ]]; then
+        STEP_ERROR="GPU check failed: V13_HARDWARE '$HARDWARE_EXPLICIT' mismatches detected $tok ($req_hw)"
+        return 1
+      fi
+      DETECTED_GPU_TYPE="$tok"
+      HARDWARE="$req_hw"
+      GPU_PATTERN="$pat"
+      GPU_CAPABILITY="$req_cap"
+      MIN_VRAM_GIB="$req_vram"
+      GPU_ARCH_DOT="$req_cap"
+      GPU_ARCH_NUM="${req_cap//./}"
+      GPU_SM="sm_${GPU_ARCH_NUM}"
+      break
+    fi
+  done
+  if ((matched == 0)); then
+    STEP_ERROR="GPU check failed: found '$name' (cap $cap, $mem_gib GiB), allowed GPUs [$ALLOWED_GPUS]"
     return 1
   fi
-  if ((mem_gib < MIN_VRAM_GIB)); then
-    STEP_ERROR="GPU check failed: $mem_gib GiB of VRAM, need >= $MIN_VRAM_GIB"
-    return 1
-  fi
+  save_gpu_profile
+  printf '{"gpu_name": "%s", "gpu_type": "%s", "hardware": "%s", "sm_arch": "%s", "gpu_memory_gib": %s, "compute_capability": "%s", "disk_free_gib": %s, "ram_gib": %s, "cores": %s}\n' \
+    "$name" "$DETECTED_GPU_TYPE" "$HARDWARE" "$GPU_SM" "$mem_gib" "$cap" "$disk_gib" "$ram_gib" "$cores" >"$STATE/hardware.json"
+  log "hardware: GPU '$name' ($DETECTED_GPU_TYPE / $HARDWARE / $GPU_SM) cap $cap, $mem_gib GiB VRAM; disk free $disk_gib GiB; RAM $ram_gib GiB; $cores cores"
   if ((disk_gib < MIN_DISK_GIB)); then
     STEP_ERROR="disk check failed: $disk_gib GiB free under $WORK, need >= $MIN_DISK_GIB"
     return 1
@@ -1523,7 +1645,7 @@ set_launcher_env() { # KEY VALUE  (persisted for cmd_launch and for the notebook
 kernel_names() {
   KERNEL_ROOT="$WORK/kernels"
   TRITON_CACHE="$KERNEL_ROOT/triton"
-  TRITON_PREFIX="sm_120-$(uname -m)-torch${TORCH_VERSION}-triton${TRITON_VERSION}"
+  TRITON_PREFIX="${GPU_SM}-$(uname -m)-torch${TORCH_VERSION}-triton${TRITON_VERSION}"
   TRITON_KEY="${TRITON_PREFIX}-code$(read_state done.code unknown | cut -c1-12)-${NODE}"
   TRITON_REMOTE="$DRIVE_REMOTE/kernels/triton"
   mkdir -p "$TRITON_CACHE" "$WORK/native"
@@ -1533,9 +1655,9 @@ step_triton_cache() {
   local archive latest source="none"
   kernel_names
   set_launcher_env TRITON_CACHE_DIR "$TRITON_CACHE"
-  set_launcher_env TORCH_CUDA_ARCH_LIST "12.0"
-  set_launcher_env CMAKE_CUDA_ARCHITECTURES "120"
-  set_launcher_env CUDAARCHS "120"
+  set_launcher_env TORCH_CUDA_ARCH_LIST "$GPU_ARCH_DOT"
+  set_launcher_env CMAKE_CUDA_ARCHITECTURES "$GPU_ARCH_NUM"
+  set_launcher_env CUDAARCHS "$GPU_ARCH_NUM"
   if [[ "$(read_state done.triton_restore "")" == "$TRITON_KEY" ]]; then
     return 0
   fi
@@ -1645,7 +1767,7 @@ native_build() { # build_dir out_dir soabi
     cmake --version | head -n 1
     cmake -S "$REPO/native" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
       -DMARS_TITAN_BUILD_SIMULATION=ON -DMARS_TITAN_BUILD_EPISODIC_PYTHON=ON \
-      -DMARS_TITAN_TORCH_ENVIRONMENT="$VENV" -DCMAKE_CUDA_ARCHITECTURES=120 "${extra[@]}" &&
+      -DMARS_TITAN_TORCH_ENVIRONMENT="$VENV" -DCMAKE_CUDA_ARCHITECTURES="$GPU_ARCH_NUM" "${extra[@]}" &&
       cmake --build "$build" --target mars_titan_simulation _episodic_native -j "$jobs"
   } >>"$LOGS/native_build.log" 2>&1; then
     STEP_ERROR="native build FAILED (logs/native_build.log): $(tail -n 6 "$LOGS/native_build.log" | tr '\n' ' ' | cut -c1-600)"
@@ -1659,9 +1781,9 @@ native_build() { # build_dir out_dir soabi
   install -m 755 "$build/libmars_titan_simulation.so" "$out/libmars_titan_simulation.so"
   install -m 755 "$build/_episodic_native.$soabi.so" "$out/_episodic_native.$soabi.so"
   (cd "$out" && sha256sum libmars_titan_simulation.so "_episodic_native.$soabi.so" >SHA256SUMS)
-  printf '{"key": "%s", "built_utc": "%s", "compiler": "%s", "cmake": "%s", "cuda_arch": "120"}\n' \
+  printf '{"key": "%s", "built_utc": "%s", "compiler": "%s", "cmake": "%s", "cuda_arch": "%s"}\n' \
     "$NATIVE_KEY" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(c++ --version | head -n 1 | tr -d '"')" \
-    "$(cmake --version | head -n 1)" >"$out/BUILD_INFO.json"
+    "$(cmake --version | head -n 1)" "$GPU_ARCH_NUM" >"$out/BUILD_INFO.json"
 }
 
 step_native() {
@@ -1677,7 +1799,7 @@ step_native() {
   fi
   soabi="$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI"))')"
   source_hash="$(tool tree-hash "$REPO/native" --salt "${V13_NATIVE_CMAKE_ARGS:-}" | cut -c1-16)"
-  NATIVE_KEY="sm_120-$(uname -m)-${soabi}-torch${TORCH_VERSION}-src${source_hash}"
+  NATIVE_KEY="${GPU_SM}-$(uname -m)-${soabi}-torch${TORCH_VERSION}-src${source_hash}"
   dir="$WORK/native/$NATIVE_KEY"
   lib="$dir/libmars_titan_simulation.so"
   ext="$dir/_episodic_native.$soabi.so"
@@ -1823,7 +1945,8 @@ ensure_supervisor() {
 
 cmd_launch() {
   local hours waited=0 args=() extra=()
-  local cores eff_workers worker_threads arg wval next_is_workers=0
+  local cores default_workers eff_workers launch_workers="" worker_threads arg wval
+  local next_is_workers=0 has_extra_workers=0
   CURRENT_STEP="launch"
   if launcher_alive; then
     log "campaign already running (pid $(launcher_pid))"
@@ -1863,17 +1986,47 @@ cmd_launch() {
     return 0
   fi
   printf '%s\n' "$hours" >"$STATE/relay_hours"
+  case "$HARDWARE" in
+    rtx_pro_6000)
+      if [[ "$NODE" == "f5" ]]; then default_workers=8; else default_workers=4; fi
+      ;;
+    h100_80gb)
+      if [[ "$NODE" == "f5" ]]; then default_workers=6; else default_workers=3; fi
+      ;;
+    *) default_workers=1 ;;
+  esac
+  if [[ -n "${V13_LAUNCHER_EXTRA_ARGS:-}" ]]; then
+    read -r -a extra <<<"$V13_LAUNCHER_EXTRA_ARGS"
+    for arg in "${extra[@]}"; do
+      if [[ "$arg" == "--workers" || "$arg" == --workers=* ]]; then
+        has_extra_workers=1
+        break
+      fi
+    done
+  fi
+  if [[ "$HARDWARE" == "h100_80gb" ]]; then
+    if [[ -n "${V13_H100_WORKERS:-}" ]]; then
+      launch_workers="$V13_H100_WORKERS"
+    elif [[ -n "${V13_WORKERS:-}" ]]; then
+      launch_workers="$V13_WORKERS"
+    elif ((has_extra_workers == 0)) && [[ "$NODE" == "f1" || "$NODE" == "f5" ]]; then
+      launch_workers="$default_workers"
+    fi
+  elif [[ -n "${V13_WORKERS:-}" ]]; then
+    launch_workers="$V13_WORKERS"
+  fi
   args=(--node "$NODE" --hardware "$HARDWARE" --data-root "$DATA_ROOT" --out-root "$OUT_ROOT"
     --campaign-id "$CAMPAIGN" --relay-hours "$hours")
-  [[ -n "${V13_WORKERS:-}" ]] && args+=(--workers "$V13_WORKERS")
+  if [[ -n "$launch_workers" ]] && ((has_extra_workers == 0)); then
+    args+=(--workers "$launch_workers")
+  fi
   if [[ -n "${V13_CCU_RATE:-}" && -n "${V13_CCU_BUDGET:-}" ]]; then
     args+=(--ccu-rate "$V13_CCU_RATE" --ccu-budget "$V13_CCU_BUDGET")
   fi
-  if [[ -n "${V13_LAUNCHER_EXTRA_ARGS:-}" ]]; then
-    read -r -a extra <<<"$V13_LAUNCHER_EXTRA_ARGS"
+  if ((${#extra[@]} > 0)); then
     args+=("${extra[@]}")
   fi
-  if [[ "$HARDWARE" == "rtx_pro_6000" ]]; then eff_workers=4; else eff_workers=1; fi
+  eff_workers="$default_workers"
   for arg in "${args[@]}"; do
     if ((next_is_workers)); then
       if [[ "$arg" =~ ^[0-9]+$ ]] && ((arg > 0)); then eff_workers="$arg"; fi

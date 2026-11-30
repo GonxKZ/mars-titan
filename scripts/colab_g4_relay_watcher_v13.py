@@ -41,6 +41,19 @@ STATE_SCHEMA = "colab_g4_v13_watcher_state/1"
 HEARTBEAT_SCHEMA = "colab_g4_v13_heartbeat/1"
 HOLDOUT_TOKEN = "holdout_2024"
 VALID_NODES = ("f1", "f2", "f3", "f4", "f5")
+ALLOWED_PRIORITY_GPUS = ("G4", "H100")
+GPU_HARDWARE_MAP: dict[str, str] = {
+    "G4": "rtx_pro_6000",
+    "H100": "h100_80gb",
+}
+DEFAULT_GPU_CCU_RATES: dict[str, float] = {
+    "G4": 11.20,
+    "H100": 18.05,
+}
+DEFAULT_GPU_NODE_WORKERS: dict[str, dict[str, int]] = {
+    "G4": {"f1": 4, "f5": 8},
+    "H100": {"f1": 3, "f5": 6},
+}
 REMOTE_BOOTSTRAP = "/content/colab_g4_bootstrap_v13.sh"
 REMOTE_ENV = "/content/v13_node.env"
 REMOTE_RCLONE_CONF = "/content/v13_rclone.conf"
@@ -153,7 +166,7 @@ def parse_usage_output(text: str) -> UsageInfo | None:
 
 
 class CcuLedger:
-    """Compute units spent = elapsed session hours x configured rate."""
+    """Compute units spent = sum over sessions of (elapsed hours x per-session CCU rate)."""
 
     def __init__(
         self,
@@ -173,17 +186,26 @@ class CcuLedger:
     def usable(self) -> float:
         return self.cap - self.reserve
 
+    def _session_rate(self, record: dict[str, Any]) -> float:
+        raw = record.get("ccu_rate")
+        return float(raw) if isinstance(raw, int | float) and raw > 0 else self.rate
+
     def sessions(self, node: str) -> list[dict[str, Any]]:
         return self._sessions[node]
 
     def open(self, node: str, epoch: float, **extra: Any) -> dict[str, Any]:
         if self.open_session(node) is not None:
             raise RuntimeError(f"node {node} already has an open session")
+        raw_rate = extra.pop("ccu_rate", None)
+        session_rate = (
+            float(raw_rate) if isinstance(raw_rate, int | float) and raw_rate > 0 else self.rate
+        )
         record = {
             "index": len(self._sessions[node]) + 1,
             "created_epoch": float(epoch),
             "closed_epoch": None,
             "close_reason": None,
+            "ccu_rate": session_rate,
             **extra,
         }
         self._sessions[node].append(record)
@@ -212,13 +234,30 @@ class CcuLedger:
         return total
 
     def spent_node(self, node: str, now: float) -> float:
-        return self.hours_node(node, now) * self.rate
+        total = 0.0
+        for record in self._sessions[node]:
+            end = record["closed_epoch"] if record["closed_epoch"] is not None else now
+            hours = max(0.0, end - record["created_epoch"]) / 3600.0
+            total += hours * self._session_rate(record)
+        return total
 
     def spent_total(self, now: float) -> float:
         return sum(self.spent_node(node, now) for node in self._sessions)
 
     def active_count(self) -> int:
         return sum(1 for node in self._sessions if self.open_session(node) is not None)
+
+    def active_rate(self, node: str) -> float:
+        rec = self.open_session(node)
+        return self._session_rate(rec) if rec is not None else self.rate
+
+    def active_rate_total(self) -> float:
+        total = 0.0
+        for node in self._sessions:
+            rec = self.open_session(node)
+            if rec is not None:
+                total += self._session_rate(rec)
+        return total
 
     def hard_exceeded(self, now: float) -> bool:
         return self.spent_total(now) >= self.usable - _EPS
@@ -227,19 +266,23 @@ class CcuLedger:
         return self.spent_node(node, now) >= self.budgets[node] - _EPS
 
     def node_needs_graceful_stop(self, node: str, now: float, grace_hours: float) -> bool:
-        if self.open_session(node) is None:
+        rec = self.open_session(node)
+        if rec is None:
             return False
-        projected = self.spent_node(node, now) + self.rate * grace_hours
+        projected = self.spent_node(node, now) + self._session_rate(rec) * grace_hours
         return projected >= self.budgets[node] - _EPS
 
     def global_needs_graceful_stop(self, now: float, grace_hours: float) -> bool:
-        projected = self.spent_total(now) + self.rate * self.active_count() * grace_hours
+        projected = self.spent_total(now) + self.active_rate_total() * grace_hours
         return projected >= self.usable - _EPS
 
-    def hours_affordable(self, node: str, now: float) -> float:
+    def hours_affordable(self, node: str, now: float, rate: float | None = None) -> float:
+        eff_rate = (
+            float(rate) if isinstance(rate, int | float) and rate > 0 else self.active_rate(node)
+        )
         node_left = self.budgets[node] - self.spent_node(node, now)
         global_left = self.usable - self.spent_total(now)
-        return max(0.0, min(node_left, global_left)) / self.rate
+        return max(0.0, min(node_left, global_left)) / eff_rate
 
 
 # ---------------------------------------------------------------------------
@@ -278,8 +321,13 @@ class WatcherConfig:
     command_timeout_seconds: float = 180.0
     new_timeout_seconds: float = 900.0
     workers: int | None = None
+    h100_workers: int | dict[str, int] | None = None
     hardware: str = "rtx_pro_6000"
     gpu: str = "G4"
+    gpu_priority: list[str] | None = None
+    node_gpu_priority: dict[str, list[str]] = field(default_factory=dict)
+    gpu_ccu_rates: dict[str, float] = field(default_factory=dict)
+    refine_ccu_rate_from_usage: bool = False
     high_mem: bool = False
     colab_bin: str = "colab"
     rclone_bin: str = "rclone"
@@ -299,6 +347,18 @@ class WatcherConfig:
     def __post_init__(self) -> None:
         self.state_dir = Path(self.state_dir)
         self.bootstrap_script = Path(self.bootstrap_script)
+        self.gpu = str(self.gpu).strip().upper()
+        if self.gpu_priority is not None:
+            self.gpu_priority = [
+                str(g).strip().upper() for g in self.gpu_priority if str(g).strip()
+            ]
+        self.node_gpu_priority = {
+            node: [str(g).strip().upper() for g in gpus if str(g).strip()]
+            for node, gpus in self.node_gpu_priority.items()
+        }
+        self.gpu_ccu_rates = {
+            str(g).strip().upper(): float(rate) for g, rate in self.gpu_ccu_rates.items()
+        }
         if not self.code_archive:
             self.code_archive = f"code/{self.campaign_id}/repo.tar.gz"
 
@@ -311,12 +371,133 @@ class WatcherConfig:
         given = self.node_budgets or {}
         return {node: float(given.get(node, share)) for node in self.nodes}
 
+    def _is_4b_ladder_node(self, node: str) -> bool:
+        extra = self.node_env.get(node, {}).get(
+            "V13_LAUNCHER_EXTRA_ARGS", self.extra_env.get("V13_LAUNCHER_EXTRA_ARGS", "")
+        )
+        tokens = str(extra).split()
+        for idx, tok in enumerate(tokens):
+            if "XL_4B" in tok:
+                return True
+            if "SCALE_LADDER" in tok:
+                prev = tokens[idx - 1] if idx > 0 else ""
+                if prev != "--skip" and not tok.startswith("--skip="):
+                    return True
+        return False
+
+    def gpu_priority_for(self, node: str) -> list[str]:
+        if node in self.node_gpu_priority:
+            return list(self.node_gpu_priority[node])
+        base = list(self.gpu_priority) if self.gpu_priority is not None else [self.gpu]
+        if self._is_4b_ladder_node(node):
+            return [g for g in base if g == "G4"]
+        return base
+
+    def hardware_for(self, gpu: str) -> str:
+        key = str(gpu).strip().upper()
+        if key == self.gpu and self.hardware and self.hardware != GPU_HARDWARE_MAP.get(key):
+            return self.hardware
+        if key in GPU_HARDWARE_MAP:
+            return GPU_HARDWARE_MAP[key]
+        return self.hardware
+
+    def ccu_rate_for(self, gpu: str) -> float:
+        key = str(gpu).strip().upper()
+        if key in self.gpu_ccu_rates:
+            return float(self.gpu_ccu_rates[key])
+        if key == self.gpu:
+            return float(self.ccu_rate)
+        if key in DEFAULT_GPU_CCU_RATES:
+            return float(DEFAULT_GPU_CCU_RATES[key])
+        return float(self.ccu_rate)
+
+    def workers_for(self, node: str, gpu: str) -> int | None:
+        key = str(gpu).strip().upper()
+        node_vars = self.node_env.get(node, {})
+        env_w_raw = node_vars.get("V13_WORKERS") or self.extra_env.get("V13_WORKERS")
+        env_h100_raw = node_vars.get("V13_H100_WORKERS") or self.extra_env.get("V13_H100_WORKERS")
+        if key == "H100":
+            if isinstance(self.h100_workers, int):
+                return self.h100_workers
+            if isinstance(self.h100_workers, dict) and node in self.h100_workers:
+                return int(self.h100_workers[node])
+            if env_h100_raw:
+                return int(env_h100_raw)
+            default_h100 = DEFAULT_GPU_NODE_WORKERS["H100"].get(node)
+            explicit_raw = int(env_w_raw) if env_w_raw else self.workers
+            if default_h100 is not None:
+                if explicit_raw is not None and explicit_raw < default_h100:
+                    return int(explicit_raw)
+                return default_h100
+            if explicit_raw is not None:
+                return max(1, int(explicit_raw) - 1) if int(explicit_raw) > 1 else 1
+            return None
+        if env_w_raw:
+            return int(env_w_raw)
+        if self.workers is not None:
+            return int(self.workers)
+        return DEFAULT_GPU_NODE_WORKERS.get(key, {}).get(node)
+
     def validate(self) -> None:
         if not self.nodes or len(set(self.nodes)) != len(self.nodes):
             raise ValueError("nodes must be a non-empty list of distinct node names")
         unknown = [n for n in self.nodes if n not in VALID_NODES]
         if unknown:
             raise ValueError(f"unknown node(s) {unknown}; valid: {', '.join(VALID_NODES)}")
+        if self.gpu not in ALLOWED_PRIORITY_GPUS:
+            raise ValueError(
+                f"unsupported gpu {self.gpu!r}; allowed: {', '.join(ALLOWED_PRIORITY_GPUS)} "
+                "(A100/L4/T4/CPU are strictly rejected)"
+            )
+        if self.gpu_priority is not None:
+            if not self.gpu_priority or len(set(self.gpu_priority)) != len(self.gpu_priority):
+                raise ValueError("gpu_priority must be a non-empty list of distinct GPU types")
+            bad = [g for g in self.gpu_priority if g not in ALLOWED_PRIORITY_GPUS]
+            if bad:
+                raise ValueError(
+                    f"disallowed GPU(s) in gpu_priority {bad}; "
+                    f"allowed: {', '.join(ALLOWED_PRIORITY_GPUS)} (A100/L4/T4/CPU rejected)"
+                )
+        stray_prio = set(self.node_gpu_priority) - set(self.nodes)
+        if stray_prio:
+            raise ValueError(f"node_gpu_priority given for unknown node(s) {sorted(stray_prio)}")
+        for node, gpus in self.node_gpu_priority.items():
+            if not gpus or len(set(gpus)) != len(gpus):
+                raise ValueError(f"node_gpu_priority for {node} must be non-empty distinct GPUs")
+            bad = [g for g in gpus if g not in ALLOWED_PRIORITY_GPUS]
+            if bad:
+                raise ValueError(
+                    f"disallowed GPU(s) {bad} in node_gpu_priority for {node}; "
+                    f"allowed: {', '.join(ALLOWED_PRIORITY_GPUS)}"
+                )
+            if self._is_4b_ladder_node(node) and any(g != "G4" for g in gpus):
+                raise ValueError(
+                    f"node {node} runs the XL_4B / scale-ladder workload and is strictly G4-only"
+                )
+        for node in self.nodes:
+            if not self.gpu_priority_for(node):
+                raise ValueError(
+                    f"node {node} has no allowed GPUs (XL_4B / scale-ladder requires G4)"
+                )
+        for gpu, rate in self.gpu_ccu_rates.items():
+            if gpu not in ALLOWED_PRIORITY_GPUS:
+                raise ValueError(
+                    f"unsupported gpu {gpu!r} in gpu_ccu_rates; "
+                    f"allowed: {', '.join(ALLOWED_PRIORITY_GPUS)}"
+                )
+            if not rate > 0:
+                raise ValueError(f"gpu_ccu_rates[{gpu!r}] must be positive")
+        if self.workers is not None and self.workers < 1:
+            raise ValueError("workers must be at least 1")
+        if isinstance(self.h100_workers, int):
+            if self.h100_workers < 1:
+                raise ValueError("h100_workers must be at least 1")
+        elif isinstance(self.h100_workers, dict):
+            stray_w = set(self.h100_workers) - set(self.nodes)
+            if stray_w:
+                raise ValueError(f"h100_workers given for unknown node(s) {sorted(stray_w)}")
+            if any(int(v) < 1 for v in self.h100_workers.values()):
+                raise ValueError("h100_workers values must be at least 1")
         if not _SAFE_ID.match(self.campaign_id) or HOLDOUT_TOKEN in self.campaign_id:
             raise ValueError("campaign_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         if not _SAFE_REMOTE.match(self.drive_remote) or HOLDOUT_TOKEN in self.drive_remote:
@@ -331,7 +512,10 @@ class WatcherConfig:
             raise ValueError("ccu_rate must be positive (read it from 'colab usage')")
         if self.ccu_reserve < 0 or self.ccu_cap <= self.ccu_reserve:
             raise ValueError("ccu_cap must be larger than the reserve and the reserve >= 0")
-        overshoot = 2.0 * self.ccu_rate * len(self.nodes) * self.poll_seconds / 3600.0
+        max_rate = max(
+            self.ccu_rate_for(g) for node in self.nodes for g in self.gpu_priority_for(node)
+        )
+        overshoot = 2.0 * max_rate * len(self.nodes) * self.poll_seconds / 3600.0
         if self.ccu_reserve < overshoot:
             raise ValueError(
                 f"reserve {self.ccu_reserve:g} CCU is below twice the worst-case poll overshoot "
@@ -418,6 +602,7 @@ class ColabBackend:
     def __init__(self, cfg: WatcherConfig) -> None:
         self.cfg = cfg
         self._env = dict(os.environ, NO_COLOR="1", TERM="dumb", COLUMNS="200")
+        self._env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
 
     def _colab(self, *args: str) -> list[str]:
         return [self.cfg.colab_bin, *args]
@@ -445,8 +630,9 @@ class ColabBackend:
     def _session_missing(self, result: CommandResult, session: str) -> bool:
         return f"ession '{session}' not found" in result.text
 
-    def new(self, session: str) -> CommandResult:
-        argv = self._colab("new", "-s", session, "--gpu", self.cfg.gpu)
+    def new(self, session: str, gpu: str | None = None) -> CommandResult:
+        target_gpu = (gpu or self.cfg.gpu).upper()
+        argv = self._colab("new", "-s", session, "--gpu", target_gpu)
         if self.cfg.high_mem:
             argv.append("--high-mem")
         result = self._run(argv, timeout=self.cfg.new_timeout_seconds)
@@ -565,17 +751,24 @@ class DryRunBackend(ColabBackend):
         end = min(end, sim["created"] + self.cfg.relay_hours * 3600.0)
         return max(0.0, end - sim["created"] - self.cfg.dry_run_prepare_seconds) / 3600.0
 
-    def new(self, session: str) -> CommandResult:
-        argv = self._colab("new", "-s", session, "--gpu", self.cfg.gpu)
+    def new(self, session: str, gpu: str | None = None) -> CommandResult:
+        target_gpu = (gpu or self.cfg.gpu).upper()
+        argv = self._colab("new", "-s", session, "--gpu", target_gpu)
         if self.cfg.high_mem:
             argv.append("--high-mem")
         self._announce(argv)
-        self._sessions[session] = {"created": self._clock(), "anchor": None, "stop": None}
+        self._sessions[session] = {
+            "created": self._clock(),
+            "anchor": None,
+            "stop": None,
+            "gpu": target_gpu,
+        }
         return CommandResult(argv, 0, "[colab] Session READY.")
 
     def status(self, session: str) -> SessionStatus | None:
         self._announce(self._colab("status", "-s", session), once=f"status:{session}")
-        return SessionStatus(session in self._sessions, self.cfg.gpu, False)
+        sim = self._sessions.get(session)
+        return SessionStatus(sim is not None, sim["gpu"] if sim else self.cfg.gpu, False)
 
     def stop(self, session: str) -> bool:
         self._announce(self._colab("stop", "-s", session))
@@ -645,7 +838,7 @@ class DryRunBackend(ColabBackend):
 
     def sessions(self) -> list[tuple[str, str]] | None:
         self._announce(self._colab("sessions"), once="sessions")
-        return [(name, self.cfg.gpu) for name in self._sessions]
+        return [(name, sim["gpu"]) for name, sim in self._sessions.items()]
 
     def rclone_conf(self, remote_name: str) -> str:
         self._announce(
@@ -671,6 +864,7 @@ def _new_node_state() -> dict[str, Any]:
         "sessions": [],
         "failures": 0,
         "new_attempts": 0,
+        "gpu_cursor": 0,
         "next_attempt_epoch": 0.0,
         "stop_request": None,
         "boot_ready": False,
@@ -771,10 +965,12 @@ class Watcher:
                 "created_epoch": self.now(),
                 "usage": None,
                 "usage_baseline": None,
+                "live_gpu_ccu_rates": {},
                 "next_global_new_epoch": 0.0,
                 "new_cursor": 0,
                 "nodes": {},
             }
+        state.setdefault("live_gpu_ccu_rates", {})
         state.setdefault("next_global_new_epoch", 0.0)
         state.setdefault("new_cursor", 0)
         for node in self.cfg.nodes:
@@ -787,6 +983,9 @@ class Watcher:
             "ccu_reserve": self.cfg.ccu_reserve,
             "budgets": self.cfg.budgets(),
             "drive_remote": self.cfg.drive_remote,
+            "gpu_priority": self.cfg.gpu_priority or [self.cfg.gpu],
+            "node_gpu_priority": {n: self.cfg.gpu_priority_for(n) for n in self.cfg.nodes},
+            "gpu_ccu_rates": {g: self.cfg.ccu_rate_for(g) for g in ALLOWED_PRIORITY_GPUS},
         }
         return state
 
@@ -880,11 +1079,22 @@ class Watcher:
 
     # -- boot files ----------------------------------------------------------
 
+    def _effective_ccu_rate(self, gpu: str) -> float:
+        key = str(gpu).strip().upper()
+        if self.cfg.refine_ccu_rate_from_usage:
+            live = self.state.get("live_gpu_ccu_rates") or {}
+            if key in live and isinstance(live[key], int | float) and live[key] > 0:
+                return float(live[key])
+        return self.cfg.ccu_rate_for(key)
+
     def _node_env(self, node: str, ns: dict[str, Any], session: dict[str, Any]) -> str:
         cfg = self.cfg
+        gpu = str(session.get("gpu_type") or cfg.gpu).upper()
+        hardware = str(session.get("hardware") or cfg.hardware_for(gpu))
+        session_rate = self.ledger._session_rate(session)
         margin = cfg.launcher_budget_margin
         if margin is None:
-            margin = 2.0 * cfg.ccu_rate
+            margin = 2.0 * session_rate
         values: dict[str, Any] = {
             "V13_NODE": node,
             "V13_CAMPAIGN_ID": cfg.campaign_id,
@@ -892,17 +1102,25 @@ class Watcher:
             "V13_DRIVE_REMOTE": cfg.drive_remote,
             "V13_CODE_ARCHIVE": cfg.code_archive,
             "V13_DATA_REMOTE_DIR": cfg.data_remote_dir,
-            "V13_HARDWARE": cfg.hardware,
+            "V13_HARDWARE": hardware,
+            "V13_GPU_TYPE": gpu,
+            "V13_ALLOWED_GPUS": ",".join(cfg.gpu_priority_for(node)),
             "V13_RELAY_HOURS": f"{cfg.relay_hours:g}",
-            "V13_CCU_RATE": f"{cfg.ccu_rate:g}",
+            "V13_CCU_RATE": f"{session_rate:g}",
             "V13_CCU_BUDGET": f"{max(0.0, self.ledger.budgets[node] - margin):.2f}",
         }
         if not session.get("adopted"):
             values["V13_SESSION_START_EPOCH"] = int(session["created_epoch"])
-        if cfg.workers is not None:
-            values["V13_WORKERS"] = int(cfg.workers)
         values.update(cfg.extra_env)
         values.update(cfg.node_env.get(node, {}))  # a node can host other families
+        # Keep hardware identity and GPU-appropriate worker count aligned with actual VM silicon.
+        values["V13_HARDWARE"] = hardware
+        values["V13_GPU_TYPE"] = gpu
+        values["V13_ALLOWED_GPUS"] = ",".join(cfg.gpu_priority_for(node))
+        values["V13_CCU_RATE"] = f"{session_rate:g}"
+        resolved_workers = cfg.workers_for(node, gpu)
+        if resolved_workers is not None:
+            values["V13_WORKERS"] = int(resolved_workers)
         return "".join(f"{key}={value}\n" for key, value in values.items())
 
     def _push_boot_files(self, node: str, ns: dict[str, Any], session: dict[str, Any]) -> bool:
@@ -974,13 +1192,16 @@ class Watcher:
         self._kill_anchor(node)
         record = self.ledger.close(node, now, reason, forced=forced)
         hours = (record["closed_epoch"] - record["created_epoch"]) / 3600.0
+        session_rate = self.ledger._session_rate(record)
         self.event(
             "session_closed",
             node=node,
+            gpu=record.get("gpu_type", self.cfg.gpu),
             reason=reason,
             forced=forced,
             hours=round(hours, 3),
-            ccu=round(hours * self.cfg.ccu_rate, 2),
+            ccu_rate=round(session_rate, 3),
+            ccu=round(hours * session_rate, 2),
         )
         ns["stop_request"] = None
         ns["boot_ready"] = False
@@ -993,6 +1214,9 @@ class Watcher:
             ns["phase"] = "stopped"
         elif reason == "wrong_hardware":
             ns["phase"] = "pending"
+            allowed_gpus = self.cfg.gpu_priority_for(node)
+            if len(allowed_gpus) > 1:
+                ns["gpu_cursor"] = (int(ns.get("gpu_cursor", 0)) + 1) % len(allowed_gpus)
             delay = float(self.cfg.new_retry_seconds)
             ns["next_attempt_epoch"] = now + delay
             self.state["next_global_new_epoch"] = max(
@@ -1040,6 +1264,7 @@ class Watcher:
             self.event("status_unavailable", node=node)
             return
         adopt = status.exists
+        allowed_gpus = cfg.gpu_priority_for(node)
         if not adopt:
             real_sessions = sum(
                 1 for rec in ns["sessions"] if rec.get("close_reason") != "wrong_hardware"
@@ -1049,27 +1274,40 @@ class Watcher:
                 ns["last_error"] = f"more than {cfg.max_sessions_per_node} sessions were needed"
                 self.event("node_failed", node=node, error=ns["last_error"])
                 return
-            affordable = self.ledger.hours_affordable(node, now)
-            if affordable < cfg.min_session_hours:
+            affordable_gpus = [
+                g
+                for g in allowed_gpus
+                if self.ledger.hours_affordable(node, now, rate=self._effective_ccu_rate(g))
+                >= cfg.min_session_hours
+            ]
+            if not affordable_gpus:
+                min_rate = min(self._effective_ccu_rate(g) for g in allowed_gpus)
+                affordable = self.ledger.hours_affordable(node, now, rate=min_rate)
                 ns["phase"] = "budget_exhausted"
                 self.event("budget_exhausted", node=node, affordable_hours=round(affordable, 2))
                 return
             if now < float(self.state.get("next_global_new_epoch", 0.0)):
                 return
+            gpu_idx = int(ns.get("gpu_cursor", 0)) % len(affordable_gpus)
+            requested_gpu = affordable_gpus[gpu_idx]
             self.state["next_global_new_epoch"] = now + float(cfg.new_retry_seconds)
             self.state["new_cursor"] = (cfg.nodes.index(node) + 1) % len(cfg.nodes)
-            result = self.backend.new(name)
+            result = self.backend.new(name, gpu=requested_gpu)
             if result.returncode != 0:
                 ns["new_attempts"] += 1
-                # A refused G4 is a capacity problem that clears without notice (2026-11-30: 503
-                # for 35 minutes, then granted), but accounts have been flagged for rapid retry
-                # loops: ask again at a steady, slow pace and never in bursts.
+                next_idx = (gpu_idx + 1) % len(affordable_gpus)
+                ns["gpu_cursor"] = next_idx
+                # A refused G4/H100 is a capacity problem that clears without notice, but
+                # accounts have been flagged for rapid retry loops: walk GPU priority cleanly
+                # at a steady, slow pace (>= new_retry_seconds) and never in bursts.
                 delay = float(cfg.new_retry_seconds)
                 ns["next_attempt_epoch"] = now + delay
                 ns["last_error"] = result.last_line()
                 self.event(
                     "session_refused",
                     node=node,
+                    gpu=requested_gpu,
+                    next_gpu=affordable_gpus[next_idx],
                     attempt=ns["new_attempts"],
                     retry_in_s=int(delay),
                     detail=ns["last_error"],
@@ -1081,8 +1319,9 @@ class Watcher:
                 adopt = True
             ns["new_attempts"] = 0
         # Verify true server-reported hardware via 'colab sessions' (not local 'colab status',
-        # which caches the requested accelerator). Immediately release any auto-downgraded VM
-        # without uploading credentials or burning node failure budget.
+        # which caches the requested accelerator). Immediately release any auto-downgraded or
+        # disallowed VM (A100/L4/T4/CPU, or H100 on a G4-only 4B ladder node) without uploading
+        # credentials or burning node failure budget.
         ok, hw = self._server_hardware(name)
         if not ok:
             self.event("sessions_unavailable", node=node)
@@ -1090,31 +1329,55 @@ class Watcher:
         if hw is None:
             self.event("session_missing_after_create", node=node, session=name)
             return
-        if hw.upper() != cfg.gpu.upper():
+        actual_gpu = hw.strip().upper()
+        if actual_gpu not in allowed_gpus:
             stopped = self.backend.stop(name)
+            if not adopt and len(allowed_gpus) > 1:
+                ns["gpu_cursor"] = (int(ns.get("gpu_cursor", 0)) + 1) % len(allowed_gpus)
             delay = float(cfg.new_retry_seconds)
             ns["next_attempt_epoch"] = now + delay if stopped else now
             self.state["next_global_new_epoch"] = max(
                 float(self.state.get("next_global_new_epoch", 0.0)), now + delay
             )
-            ns["last_error"] = f"wrong hardware from Colab: got {hw}, need {cfg.gpu}"
+            expected_label = ",".join(allowed_gpus)
+            ns["last_error"] = f"wrong hardware from Colab: got {hw}, allowed {expected_label}"
             self.event(
                 "wrong_hardware",
                 node=node,
                 session=name,
-                expected=cfg.gpu,
+                expected=expected_label,
                 got=hw,
                 stopped=stopped,
                 retry_in_s=int(delay),
             )
             return
+        ns["gpu_cursor"] = 0
         lease = self.backend.drive_json(f"runs/{cfg.campaign_id}/{node}/{LEASE_FILE}") or {}
         lease_index = lease.get("relay_index") if isinstance(lease.get("relay_index"), int) else 0
         if adopt:
             ns["relay_index"] = max(ns["relay_index"], lease_index, 1)
         else:
             ns["relay_index"] = max(ns["relay_index"], lease_index) + 1
-        self.ledger.open(node, now, adopted=adopt, relay_index=ns["relay_index"])
+        session_rate = self._effective_ccu_rate(actual_gpu)
+        session_hw = cfg.hardware_for(actual_gpu)
+        live_rates = self.state.get("live_gpu_ccu_rates") or {}
+        rate_source = (
+            "live_cache"
+            if (cfg.refine_ccu_rate_from_usage and actual_gpu in live_rates)
+            else "configured"
+        )
+        session = self.ledger.open(
+            node,
+            now,
+            adopted=adopt,
+            relay_index=ns["relay_index"],
+            gpu_type=actual_gpu,
+            hardware=session_hw,
+            ccu_rate=session_rate,
+            ccu_rate_source=rate_source,
+        )
+        if cfg.refine_ccu_rate_from_usage:
+            self._probe_usage(now)
         ns.update(
             phase="bootstrapping",
             stop_request=None,
@@ -1128,6 +1391,9 @@ class Watcher:
             "session_adopted" if adopt else "session_created",
             node=node,
             session=name,
+            gpu=actual_gpu,
+            hardware=session_hw,
+            ccu_rate=round(self.ledger._session_rate(session), 3),
             relay_index=ns["relay_index"],
         )
         self._ensure_running_anchor(node, ns, now)
@@ -1353,18 +1619,75 @@ class Watcher:
             self.state["real_cap_hit"] = True
             self.event("ccu_real_cap", real_spent=round(real_spent, 2), usable=self.ledger.usable)
         if active > 0 and usage.assignments == active:
+            if self.cfg.refine_ccu_rate_from_usage and usage.rate_hourly > 0:
+                self._refine_active_rates_from_usage(usage.rate_hourly)
+            expected_total = self.ledger.active_rate_total()
             measured = usage.rate_hourly / active
-            note = f"rate:{measured:.2f}"
-            if abs(measured - self.cfg.ccu_rate) > 0.05 * self.cfg.ccu_rate and note not in notes:
+            note = f"rate:{usage.rate_hourly:.2f}/{expected_total:.2f}"
+            if (
+                abs(usage.rate_hourly - expected_total) > 0.05 * expected_total
+                and note not in notes
+            ):
                 notes.append(note)
                 self.event(
                     "ccu_rate_mismatch",
-                    configured=self.cfg.ccu_rate,
+                    configured=round(expected_total / active, 3),
+                    expected_total=round(expected_total, 3),
+                    measured_total=round(usage.rate_hourly, 3),
                     measured_per_session=round(measured, 3),
                 )
         elif usage.assignments > active and f"foreign:{usage.assignments}" not in notes:
             notes.append(f"foreign:{usage.assignments}")
             self.event("foreign_assignments", account=usage.assignments, watcher=active)
+
+    def _refine_active_rates_from_usage(self, total_rate_hourly: float) -> None:
+        """Refine open session CCU/h from live 'colab usage' when assignments match."""
+        by_gpu: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for node in self.cfg.nodes:
+            rec = self.ledger.open_session(node)
+            if rec is not None:
+                gpu = str(rec.get("gpu_type") or self.cfg.gpu).upper()
+                by_gpu.setdefault(gpu, []).append((node, rec))
+        if not by_gpu:
+            return
+        live_rates = self.state.setdefault("live_gpu_ccu_rates", {})
+        target_gpu: str | None = None
+        refined: float | None = None
+        if len(by_gpu) == 1:
+            target_gpu = next(iter(by_gpu))
+            refined = total_rate_hourly / len(by_gpu[target_gpu])
+        else:
+            unrefined = [
+                gpu
+                for gpu, items in by_gpu.items()
+                if all(rec.get("ccu_rate_source") == "configured" for _n, rec in items)
+            ]
+            if len(unrefined) == 1:
+                target_gpu = unrefined[0]
+                known_sum = sum(
+                    self.ledger._session_rate(rec)
+                    for gpu, items in by_gpu.items()
+                    if gpu != target_gpu
+                    for _n, rec in items
+                )
+                refined = (total_rate_hourly - known_sum) / len(by_gpu[target_gpu])
+        if target_gpu is None or refined is None or refined <= 0:
+            return
+        refined_val = round(float(refined), 4)
+        live_rates[target_gpu] = refined_val
+        for node, rec in by_gpu[target_gpu]:
+            old_rate = self.ledger._session_rate(rec)
+            changed = abs(old_rate - refined_val) > 1e-4
+            rec["ccu_rate"] = refined_val
+            rec["ccu_rate_source"] = "colab_usage"
+            if changed:
+                self.event(
+                    "ccu_rate_refined",
+                    node=node,
+                    gpu=target_gpu,
+                    previous=round(old_rate, 3),
+                    refined=refined_val,
+                )
 
     # -- main loop -----------------------------------------------------------
 
@@ -1434,7 +1757,9 @@ def format_summary(state: dict[str, Any], now: float) -> str:
     for node in config["budgets"]:
         ns = state["nodes"][node]
         hb = ns.get("last_heartbeat") or {}
-        last = f"{hb.get('phase', '-')}/{hb.get('launcher_state', '-')}"
+        last_gpu = ns["sessions"][-1].get("gpu_type", "") if ns["sessions"] else ""
+        gpu_tag = f"({last_gpu}) " if last_gpu else ""
+        last = f"{gpu_tag}{hb.get('phase', '-')}/{hb.get('launcher_state', '-')}"
         if ns.get("last_error"):
             last += f"  [{ns['last_error'][:80]}]"
         lines.append(
@@ -1624,11 +1949,57 @@ def _parse_node_pairs(items: list[str] | None) -> dict[str, dict[str, str]]:
     return pairs
 
 
+def _parse_gpu_list(raw: str) -> list[str]:
+    gpus = [tok.strip().upper() for tok in raw.split(",") if tok.strip()]
+    if not gpus:
+        raise SystemExit(f"expected comma-separated GPU list, got {raw!r}")
+    return gpus
+
+
+def _parse_node_gpu_priority(items: list[str] | None) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for item in items or []:
+        node, sep, raw = item.partition("=")
+        if not sep or not node.strip() or not raw.strip():
+            raise SystemExit(f"expected NODE=GPU1,GPU2, got {item!r}")
+        result[node.strip()] = _parse_gpu_list(raw)
+    return result
+
+
+def _parse_h100_workers(raw: str | None) -> int | dict[str, int] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if "=" not in text:
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise SystemExit(
+                f"expected integer or NODE=N,... for --h100-workers, got {raw!r}"
+            ) from exc
+    mapping: dict[str, int] = {}
+    for part in text.split(","):
+        if not part.strip():
+            continue
+        node, sep, val = part.partition("=")
+        if not sep or not node.strip():
+            raise SystemExit(f"expected NODE=N in --h100-workers, got {part!r}")
+        try:
+            mapping[node.strip()] = int(val.strip())
+        except ValueError as exc:
+            raise SystemExit(
+                f"expected integer worker count in --h100-workers, got {part!r}"
+            ) from exc
+    if not mapping:
+        raise SystemExit(f"empty --h100-workers specification: {raw!r}")
+    return mapping
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", help="create, watch, relay and stop the Colab G4 nodes")
+    run = sub.add_parser("run", help="create, watch, relay and stop the Colab G4/H100 nodes")
     run.add_argument("--nodes", default=",".join(VALID_NODES), help="comma separated node names")
     run.add_argument("--campaign-id", required=True)
     run.add_argument("--ccu-rate", type=float, required=True, help="CCU per hour of one G4 session")
@@ -1642,7 +2013,39 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-session-hours", type=float, default=23.5)
     run.add_argument("--poll-seconds", type=float, default=120.0)
     run.add_argument("--workers", type=int)
+    run.add_argument(
+        "--h100-workers",
+        default=None,
+        help="workers on H100 fallback: integer or NODE=N,... (defaults: f1=3, f5=6)",
+    )
     run.add_argument("--gpu", default="G4")
+    run.add_argument(
+        "--gpu-priority",
+        default=None,
+        help=(
+            "comma-separated GPU priority list (e.g. G4,H100; default: --gpu; "
+            "A100/L4/T4/CPU rejected)"
+        ),
+    )
+    run.add_argument(
+        "--node-gpu-priority",
+        action="append",
+        metavar="NODE=GPU1,GPU2",
+        help="per-node GPU priority override (e.g. f3=G4 to keep XL_4B ladder strictly G4-only)",
+    )
+    run.add_argument(
+        "--gpu-ccu-rate",
+        action="append",
+        metavar="GPU=RATE",
+        help="per-GPU CCU/h rate override (defaults: G4=--ccu-rate, H100=18.05)",
+    )
+    run.add_argument(
+        "--refine-ccu-rate-from-usage",
+        action="store_true",
+        help=(
+            "refine active session CCU/h from live 'colab usage' hourly rate when assignments match"
+        ),
+    )
     run.add_argument("--high-mem", action="store_true")
     run.add_argument("--colab-bin", default="colab")
     run.add_argument("--rclone-bin", default="rclone")
@@ -1713,7 +2116,14 @@ def _command_run(args: argparse.Namespace) -> int:
         max_session_hours=args.max_session_hours,
         poll_seconds=args.poll_seconds,
         workers=args.workers,
+        h100_workers=_parse_h100_workers(args.h100_workers),
         gpu=args.gpu,
+        gpu_priority=_parse_gpu_list(args.gpu_priority) if args.gpu_priority else None,
+        node_gpu_priority=_parse_node_gpu_priority(args.node_gpu_priority),
+        gpu_ccu_rates={
+            k.strip().upper(): v for k, v in _parse_pairs(args.gpu_ccu_rate, float).items()
+        },
+        refine_ccu_rate_from_usage=args.refine_ccu_rate_from_usage,
         high_mem=args.high_mem,
         colab_bin=args.colab_bin,
         rclone_bin=args.rclone_bin,
