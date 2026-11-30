@@ -48,6 +48,7 @@ __all__ = [
     "PRE_2024_EPOCH_DAY",
     "US_EXCHANGE_TEST_TICKERS",
     "adjust_dolt_ohlcv_causal",
+    "build_baostock_preclose_causal_factor",
     "compute_causal_microcap_flags",
     "compute_causal_residual_targets_v14",
     "filter_dolt_symbols",
@@ -855,6 +856,88 @@ def load_baostock_trade_dates(
     return dates, epochs
 
 
+def build_baostock_preclose_causal_factor(
+    close_raw: np.ndarray,
+    preclose_raw: np.ndarray,
+    pct_chg_raw: np.ndarray | None = None,
+    *,
+    min_rel_diff: float = 1e-5,
+    min_ratio: float = 0.05,
+    max_ratio: float = 20.0,
+    max_pct_discrepancy: float = 0.02,
+) -> np.ndarray:
+    """Compute strictly causal SSE/SZSE forward-cumulative factor from exchange `preclose`.
+
+    For each asset `j`, across its traded sessions `tr = {t : close_raw[t, j] > 0}`:
+        `ratio[k] = close_raw[tr[k - 1], j] / preclose_raw[tr[k], j]`
+        `F_causal[t, j] = prod_{tr[k] <= t} step_mult[k]`
+    where `step_mult[k] = ratio[k]` ONLY when `|ratio[k] - 1| > min_rel_diff`,
+    `min_ratio <= ratio[k] <= max_ratio`, and (when `pct_chg_raw` is finite)
+    `|(close_raw / preclose_raw - 1) - pct_chg_raw / 100| <= max_pct_discrepancy`.
+
+    Immune to upstream BaoStock `adjust_factor` rebase drops (e.g. `000001.SZ 2020-12-31`
+    `-16.21%` where `preclose == prev_close`), naturally bridges multi-day suspensions via
+    `prev_traded`, and uses ONLY observations `<= t` (0.0 future leakage).
+    """
+    c_arr = np.asarray(close_raw, dtype=np.float64)
+    p_arr = np.asarray(preclose_raw, dtype=np.float64)
+    if c_arr.shape != p_arr.shape:
+        raise ValueError(f"close_raw shape {c_arr.shape} != preclose_raw shape {p_arr.shape}")
+    pct_arr = None if pct_chg_raw is None else np.asarray(pct_chg_raw, dtype=np.float64)
+    if pct_arr is not None and pct_arr.shape != c_arr.shape:
+        raise ValueError(f"pct_chg_raw shape {pct_arr.shape} != close_raw shape {c_arr.shape}")
+
+    squeeze_1d = c_arr.ndim == 1
+    if squeeze_1d:
+        c_2d = c_arr[:, None]
+        p_2d = p_arr[:, None]
+        pct_2d = None if pct_arr is None else pct_arr[:, None]
+    elif c_arr.ndim == 2:
+        c_2d, p_2d, pct_2d = c_arr, p_arr, pct_arr
+    else:
+        raise ValueError(f"expected 1D or 2D close_raw, got shape {c_arr.shape}")
+
+    t_len, n_a = c_2d.shape
+    adj_fac = np.ones((t_len, n_a), dtype=np.float64)
+    if t_len == 0 or n_a == 0:
+        return adj_fac[:, 0] if squeeze_1d else adj_fac
+
+    t_grid = np.arange(t_len, dtype=np.int64)
+    for j in range(n_a):
+        c_col = c_2d[:, j]
+        tr = np.flatnonzero(np.isfinite(c_col) & (c_col > 0.0))
+        if tr.size <= 1:
+            continue
+        c_tr = c_col[tr]
+        pc_tr = p_2d[tr, j]
+        prev_c = c_tr[:-1]
+        pc_cur = pc_tr[1:]
+        c_cur = c_tr[1:]
+        ok_pc = np.isfinite(pc_cur) & (pc_cur > 0.0)
+        safe_pc = np.where(ok_pc, pc_cur, 1.0)
+        ratio = np.where(ok_pc, prev_c / safe_pc, 1.0)
+        apply_step = (
+            ok_pc
+            & (np.abs(ratio - 1.0) > float(min_rel_diff))
+            & (ratio >= float(min_ratio))
+            & (ratio <= float(max_ratio))
+        )
+        if pct_2d is not None:
+            pct_cur = pct_2d[tr[1:], j]
+            pct_ok = np.isfinite(pct_cur)
+            disc = np.abs((c_cur / safe_pc - 1.0) - pct_cur / 100.0)
+            apply_step &= (~pct_ok) | (disc <= float(max_pct_discrepancy))
+        if not bool(apply_step.any()):
+            continue
+        step_m = np.ones(tr.size, dtype=np.float64)
+        step_m[1:] = np.where(apply_step, ratio, 1.0)
+        fac_tr = np.cumprod(step_m)
+        pos = np.searchsorted(tr, t_grid, side="right") - 1
+        adj_fac[:, j] = np.where(pos >= 0, fac_tr[np.maximum(pos, 0)], 1.0)
+
+    return adj_fac[:, 0] if squeeze_1d else adj_fac
+
+
 def load_baostock_cn_panel(
     baostock_root: Path | str,
     *,
@@ -863,15 +946,19 @@ def load_baostock_cn_panel(
     min_obs_days: int = 20,
     max_workers: int = 12,
 ) -> dict[str, Any]:
-    """Load survivorship-free CN A-shares from BaoStock `daily_k` + `adjust_factor` (`< 2024`).
+    """Load survivorship-free CN A-shares from BaoStock `daily_k` (`< 2024`).
 
     Uses a single-pass parallel `pyarrow.csv` + `ThreadPoolExecutor` reader (with per-file
     `csv.DictReader` fallback for malformed rows) for 12x-15x faster CN materialization while
     maintaining exact bit-for-bit parity with sequential parsing.
 
-    Returns raw OHLCV, exact `amount` RMB turnover, forward-cumulative `backAdjustFactor`-adjusted
-    OHLCV (strictly causal!), and daily PIT BaoStock valuation fields
-    `[peTTM, pbMRQ, psTTM, pcfNcfTTM, turn, isST]`.
+    Computes strictly causal forward-cumulative adjusted OHLCV directly from official SSE/SZSE
+    `preclose` (`F_causal[t] = prod_{s <= t} close_raw[prev_traded] / preclose[s]`), avoiding
+    upstream BaoStock `adjust_factor` rebase corruption. Falls back to `adjust_factor/*.csv`
+    ONLY for tickers lacking any valid `preclose` column (e.g. minimal fixtures).
+
+    Returns raw OHLCV, exact `amount` RMB turnover, strictly causal adjusted OHLCV, and daily
+    PIT BaoStock valuation fields `[peTTM, pbMRQ, psTTM, pcfNcfTTM, turn, isST]`.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -895,55 +982,6 @@ def load_baostock_cn_panel(
             for row in csv.DictReader(fh):
                 if str(row.get("type", "")).strip() == "1":
                     equity_codes.add(normalize_cn_ticker(str(row.get("code", ""))))
-
-    # Parallel adjust_factor read keyed by (norm_ticker, epoch_day)
-    af_map: dict[str, list[tuple[int, float]]] = {}
-    if af_root.is_dir():
-        af_files = sorted(af_root.rglob("*.csv"))
-
-        def _read_af_file(csv_p: Path) -> list[tuple[str, int, float]]:
-            out_af: list[tuple[str, int, float]] = []
-            with csv_p.open("r", encoding="utf-8", newline="") as fh:
-                rdr = csv.reader(fh)
-                hdr = next(rdr, None)
-                if not hdr:
-                    return out_af
-                try:
-                    i_date = hdr.index("dividOperateDate")
-                    i_code = hdr.index("code")
-                    i_fac = hdr.index("backAdjustFactor")
-                except ValueError:
-                    return out_af
-                need = max(i_date, i_code, i_fac)
-                for row in rdr:
-                    if len(row) <= need:
-                        continue
-                    d_s = row[i_date][:10]
-                    if not d_s or d_s >= PRE_2024_DATE_LIMIT:
-                        continue
-                    fac_s = row[i_fac]
-                    if not fac_s:
-                        continue
-                    try:
-                        fac = float(fac_s)
-                    except ValueError:
-                        continue
-                    tk = normalize_cn_ticker(row[i_code])
-                    if tk and math.isfinite(fac) and fac > 0.0:
-                        out_af.append((tk, _iso_to_epoch(d_s), fac))
-            return out_af
-
-        if len(af_files) > 1 and n_workers > 1:
-            with ThreadPoolExecutor(max_workers=min(n_workers, len(af_files))) as ex:
-                for recs in ex.map(_read_af_file, af_files):
-                    for tk, ep_d, fac in recs:
-                        af_map.setdefault(tk, []).append((ep_d, fac))
-        else:
-            for csv_p in af_files:
-                for tk, ep_d, fac in _read_af_file(csv_p):
-                    af_map.setdefault(tk, []).append((ep_d, fac))
-    for tk in af_map:
-        af_map[tk].sort(key=lambda x: x[0])
 
     # Collect daily_k files matching requested session_dates
     date_files: list[tuple[int, Path]] = []
@@ -1005,6 +1043,8 @@ def load_baostock_cn_panel(
             "high": pa.float64(),
             "low": pa.float64(),
             "close": pa.float64(),
+            "preclose": pa.float64(),
+            "pctChg": pa.float64(),
             "volume": pa.float64(),
             "amount": pa.float64(),
             "peTTM": pa.float64(),
@@ -1034,6 +1074,8 @@ def load_baostock_cn_panel(
         h_l: list[float] = []
         l_l: list[float] = []
         c_l: list[float] = []
+        pre_l: list[float] = []
+        pct_l: list[float] = []
         v_l: list[float] = []
         a_l: list[float] = []
         p_l: list[tuple[float, float, float, float, float, float]] = []
@@ -1056,6 +1098,8 @@ def load_baostock_cn_panel(
                 h_v = _f(row.get("high"))
                 l_v = _f(row.get("low"))
                 c_v = _f(row.get("close"))
+                pre_v = _f(row.get("preclose"))
+                pct_v = _f(row.get("pctChg"))
                 v_v = _f(row.get("volume"))
                 a_v = _f(row.get("amount"))
                 if not (math.isfinite(c_v) and c_v > 0.0 and math.isfinite(v_v) and v_v > 0.0):
@@ -1065,6 +1109,8 @@ def load_baostock_cn_panel(
                 h_l.append(h_v if (math.isfinite(h_v) and h_v > 0.0) else c_v)
                 l_l.append(l_v if (math.isfinite(l_v) and l_v > 0.0) else c_v)
                 c_l.append(c_v)
+                pre_l.append(pre_v if (math.isfinite(pre_v) and pre_v > 0.0) else math.nan)
+                pct_l.append(pct_v if math.isfinite(pct_v) else math.nan)
                 v_l.append(v_v)
                 a_l.append(a_v if (math.isfinite(a_v) and a_v > 0.0) else (c_v * v_v))
                 p_l.append(tuple(_f(row.get(k)) for k in pit_cols))
@@ -1078,6 +1124,8 @@ def load_baostock_cn_panel(
             np.asarray(h_l, dtype=np.float32),
             np.asarray(l_l, dtype=np.float32),
             np.asarray(c_l, dtype=np.float32),
+            np.asarray(pre_l, dtype=np.float32),
+            np.asarray(pct_l, dtype=np.float32),
             np.asarray(v_l, dtype=np.float32),
             np.asarray(a_l, dtype=np.float32),
             np.asarray(p_l, dtype=np.float32).reshape(-1, 6)
@@ -1143,6 +1191,8 @@ def load_baostock_cn_panel(
                 empty_f,
                 empty_f,
                 empty_f,
+                empty_f,
+                empty_f,
                 np.empty((0, 6), dtype=np.float32),
             )
 
@@ -1150,6 +1200,8 @@ def load_baostock_cn_panel(
         h_v = _col_f64("high")[good]
         l_v = _col_f64("low")[good]
         c_g = c_v[good]
+        pre_v = _col_f64("preclose")[good]
+        pct_v = _col_f64("pctChg")[good]
         v_g = v_v[good]
         a_v = _col_f64("amount")[good]
 
@@ -1157,6 +1209,8 @@ def load_baostock_cn_panel(
         h_f = np.where(np.isfinite(h_v) & (h_v > 0.0), h_v, c_g).astype(np.float32)
         l_f = np.where(np.isfinite(l_v) & (l_v > 0.0), l_v, c_g).astype(np.float32)
         c_f = c_g.astype(np.float32)
+        pre_f = np.where(np.isfinite(pre_v) & (pre_v > 0.0), pre_v, np.nan).astype(np.float32)
+        pct_f = np.where(np.isfinite(pct_v), pct_v, np.nan).astype(np.float32)
         v_f = v_g.astype(np.float32)
         amt_f = np.where(np.isfinite(a_v) & (a_v > 0.0), a_v, c_g * v_g).astype(np.float32)
 
@@ -1165,7 +1219,7 @@ def load_baostock_cn_panel(
             pv = _col_f64(cname)[good]
             pit_f[:, p_k] = np.where(np.isfinite(pv), pv, np.nan).astype(np.float32)
 
-        return (ti, count_ids, sel_sids[good], o_f, h_f, l_f, c_f, v_f, amt_f, pit_f)
+        return (ti, count_ids, sel_sids[good], o_f, h_f, l_f, c_f, pre_f, pct_f, v_f, amt_f, pit_f)
 
     # Single parallel pass over all daily_k files
     if len(date_files) > 1 and n_workers > 1:
@@ -1198,13 +1252,28 @@ def load_baostock_cn_panel(
     h_raw = np.full((t_len, n_a), np.nan, dtype=np.float32)
     l_raw = np.full((t_len, n_a), np.nan, dtype=np.float32)
     c_raw = np.full((t_len, n_a), np.nan, dtype=np.float32)
+    pre_raw = np.full((t_len, n_a), np.nan, dtype=np.float32)
+    pct_raw = np.full((t_len, n_a), np.nan, dtype=np.float32)
     v_raw = np.zeros((t_len, n_a), dtype=np.float32)
     amt_raw = np.zeros((t_len, n_a), dtype=np.float32)
     # 6 direct BaoStock PIT fields: peTTM, pbMRQ, psTTM, pcfNcfTTM, turn, isST
     pit_val = np.full((t_len, n_a, 6), np.nan, dtype=np.float32)
 
     if n_a > 0:
-        for ti, _c_ids, v_ids, o_f, h_f, l_f, c_f, v_f, amt_f, pit_f in day_results:
+        for (
+            ti,
+            _c_ids,
+            v_ids,
+            o_f,
+            h_f,
+            l_f,
+            c_f,
+            pre_f,
+            pct_f,
+            v_f,
+            amt_f,
+            pit_f,
+        ) in day_results:
             if v_ids.size == 0:
                 continue
             if fixed_tickers:
@@ -1213,6 +1282,8 @@ def load_baostock_cn_panel(
                 h_raw[ti, j_arr] = h_f
                 l_raw[ti, j_arr] = l_f
                 c_raw[ti, j_arr] = c_f
+                pre_raw[ti, j_arr] = pre_f
+                pct_raw[ti, j_arr] = pct_f
                 v_raw[ti, j_arr] = v_f
                 amt_raw[ti, j_arr] = amt_f
                 pit_val[ti, j_arr] = pit_f
@@ -1226,23 +1297,88 @@ def load_baostock_cn_panel(
                 h_raw[ti, j_arr] = h_f[keep]
                 l_raw[ti, j_arr] = l_f[keep]
                 c_raw[ti, j_arr] = c_f[keep]
+                pre_raw[ti, j_arr] = pre_f[keep]
+                pct_raw[ti, j_arr] = pct_f[keep]
                 v_raw[ti, j_arr] = v_f[keep]
                 amt_raw[ti, j_arr] = amt_f[keep]
                 pit_val[ti, j_arr] = pit_f[keep]
     del day_results
 
-    # Apply strictly causal forward-cumulative backAdjustFactor (step on dividOperateDate <= t)
+    # Primary: strictly causal forward-cumulative adjustment from official SSE/SZSE `preclose`.
+    # Immune to upstream BaoStock `adjust_factor` rebase drops (e.g. `000001.SZ 2020-12-31`).
     adj_fac = np.ones((t_len, n_a), dtype=np.float64)
-    for j, tk in enumerate(out_tickers):
-        evs = af_map.get(tk)
-        if not evs:
-            continue
-        ev_days = np.asarray([e[0] for e in evs], dtype=np.int64)
-        ev_facs = np.asarray([e[1] for e in evs], dtype=np.float64)
-        idx = np.searchsorted(ev_days, epochs, side="right") - 1
-        has = idx >= 0
-        if bool(has.any()):
-            adj_fac[has, j] = ev_facs[idx[has]]
+    has_pre_ticker = (
+        np.any(np.isfinite(pre_raw) & (pre_raw > 0.0), axis=0)
+        if (t_len > 0 and n_a > 0)
+        else np.zeros(n_a, dtype=bool)
+    )
+    if bool(has_pre_ticker.any()):
+        pre_idx = np.flatnonzero(has_pre_ticker)
+        adj_fac[:, pre_idx] = build_baostock_preclose_causal_factor(
+            c_raw[:, pre_idx],
+            pre_raw[:, pre_idx],
+            pct_raw[:, pre_idx],
+        )
+
+    # Fallback ONLY for tickers lacking any `preclose` column (e.g. minimal CSV fixtures)
+    if n_a > 0 and (not bool(has_pre_ticker.all())) and af_root.is_dir():
+        af_files = sorted(af_root.rglob("*.csv"))
+        af_map: dict[str, list[tuple[int, float]]] = {}
+
+        def _read_af_file(csv_p: Path) -> list[tuple[str, int, float]]:
+            out_af: list[tuple[str, int, float]] = []
+            with csv_p.open("r", encoding="utf-8", newline="") as fh:
+                rdr = csv.reader(fh)
+                hdr = next(rdr, None)
+                if not hdr:
+                    return out_af
+                try:
+                    i_date = hdr.index("dividOperateDate")
+                    i_code = hdr.index("code")
+                    i_fac = hdr.index("backAdjustFactor")
+                except ValueError:
+                    return out_af
+                need = max(i_date, i_code, i_fac)
+                for row in rdr:
+                    if len(row) <= need:
+                        continue
+                    d_s = row[i_date][:10]
+                    if not d_s or d_s >= PRE_2024_DATE_LIMIT:
+                        continue
+                    fac_s = row[i_fac]
+                    if not fac_s:
+                        continue
+                    try:
+                        fac = float(fac_s)
+                    except ValueError:
+                        continue
+                    tk = normalize_cn_ticker(row[i_code])
+                    if tk and math.isfinite(fac) and fac > 0.0:
+                        out_af.append((tk, _iso_to_epoch(d_s), fac))
+            return out_af
+
+        if len(af_files) > 1 and n_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(af_files))) as ex:
+                for recs in ex.map(_read_af_file, af_files):
+                    for tk, ep_d, fac in recs:
+                        af_map.setdefault(tk, []).append((ep_d, fac))
+        else:
+            for csv_p in af_files:
+                for tk, ep_d, fac in _read_af_file(csv_p):
+                    af_map.setdefault(tk, []).append((ep_d, fac))
+        for tk in af_map:
+            af_map[tk].sort(key=lambda x: x[0])
+
+        for j in np.flatnonzero(~has_pre_ticker):
+            evs = af_map.get(out_tickers[int(j)])
+            if not evs:
+                continue
+            ev_days = np.asarray([e[0] for e in evs], dtype=np.int64)
+            ev_facs = np.asarray([e[1] for e in evs], dtype=np.float64)
+            idx = np.searchsorted(ev_days, epochs, side="right") - 1
+            has = idx >= 0
+            if bool(has.any()):
+                adj_fac[has, int(j)] = ev_facs[idx[has]]
 
     o_adj = (o_raw.astype(np.float64) * adj_fac).astype(np.float32)
     h_adj = (h_raw.astype(np.float64) * adj_fac).astype(np.float32)

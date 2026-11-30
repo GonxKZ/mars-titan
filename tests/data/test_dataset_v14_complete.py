@@ -1766,3 +1766,300 @@ def test_cn_modern_2000_baostock_direct_prices_zero_gap_zero_jump_causal(tmp_pat
     )
     assert np.array_equal(c_fb[20:], c_b[20:])
     assert np.array_equal(v_fb[20:], v_b[20:])
+
+
+def test_baostock_preclose_causal_factor_ignores_fake_adjust_factor_and_handles_splits_suspensions(
+    tmp_path: Path,
+) -> None:
+    """SSE/SZSE `preclose` F_causal ignores corrupt `adjust_factor` & handles splits/halts."""
+    from mars_titan.data.us_delisted_parity_v14 import (
+        build_baostock_preclose_causal_factor,
+        load_baostock_cn_panel,
+    )
+
+    raw = tmp_path / "baostock" / "raw"
+    (raw / "daily_k" / "2020").mkdir(parents=True)
+    (raw / "adjust_factor" / "2020").mkdir(parents=True)
+    (raw / "stock_basic_sealed.csv").write_text(
+        "code,code_name,type,status\nsz.000001,PA,1,1\n",
+        encoding="utf-8",
+    )
+    # Inject the EXACT upstream BaoStock rebase corruption (`000001.SZ 2020-12-31`: -16.21% drop)
+    (raw / "adjust_factor" / "2020" / "2020-12-31.csv").write_text(
+        "code,dividOperateDate,backAdjustFactor\n"
+        "sz.000001,2020-12-21,119.96\n"
+        "sz.000001,2020-12-31,99.79\n",
+        encoding="utf-8",
+    )
+
+    # 9 sessions covering split, suspension + ex-div, preclose glitch, and fake adjust_factor drop:
+    #  0: 2020-12-21 close=20.00, preclose=19.80, pctChg=+1.0101
+    #  1: 2020-12-22 2:1 stock split! preclose=10.00 (prev_c/pc = 2.0), close=10.50, pctChg=+5.00
+    #  2: 2020-12-23 normal day preclose=10.50, close=10.60, pctChg=+0.9524
+    #  3..4: 2020-12-24..25 SUSPENDED (tradestatus=0)
+    #  5: 2020-12-28 resume + 0.60 RMB ex-div across halt (pc=10.00, ratio=1.06, close=10.20)
+    #  6: 2020-12-29 corrupt preclose glitch (pc=5.00 vs pctChg=+0.9804 -> guarded & ignored!)
+    #  7: 2020-12-30 normal day preclose=10.30, close=10.40, pctChg=+0.9709
+    #  8: 2020-12-31 fake adjust_factor drop day (pc==prev_c==10.40, close=10.4758, +0.7288%)
+    rows = [
+        ("2020-12-21", 19.90, 20.10, 19.80, 20.00, 19.80, 100000, 1, 1.0101),
+        ("2020-12-22", 10.10, 10.60, 10.00, 10.50, 10.00, 200000, 1, 5.0000),
+        ("2020-12-23", 10.50, 10.70, 10.45, 10.60, 10.50, 150000, 1, 0.9524),
+        ("2020-12-24", 10.60, 10.60, 10.60, 10.60, 10.60, 0, 0, 0.0000),
+        ("2020-12-25", 10.60, 10.60, 10.60, 10.60, 10.60, 0, 0, 0.0000),
+        ("2020-12-28", 10.05, 10.30, 10.00, 10.20, 10.00, 180000, 1, 2.0000),
+        ("2020-12-29", 10.20, 10.40, 10.15, 10.30, 5.00, 160000, 1, 0.9804),
+        ("2020-12-30", 10.30, 10.45, 10.25, 10.40, 10.30, 170000, 1, 0.9709),
+        ("2020-12-31", 10.40, 10.55, 10.38, 10.4758, 10.40, 190000, 1, 0.7288),
+    ]
+    dates = [r[0] for r in rows]
+    for d, o_v, h_v, l_v, c_v, pc_v, vol_v, ts_v, pct_v in rows:
+        body = (
+            "date,code,open,high,low,close,preclose,volume,amount,tradestatus,pctChg,"
+            "peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,isST\n"
+            f"{d},sz.000001,{o_v},{h_v},{l_v},{c_v},{pc_v},{vol_v},{c_v * vol_v},{ts_v},{pct_v},"
+            "10.0,1.2,2.0,8.0,0.5,0\n"
+        )
+        (raw / "daily_k" / "2020" / f"{d}.csv").write_text(body, encoding="utf-8")
+
+    res = load_baostock_cn_panel(
+        tmp_path / "baostock", session_dates=dates, min_obs_days=5, max_workers=2
+    )
+    assert res["tickers"] == ["000001.SZ"]
+    c_adj = res["close_adj"][:, 0].astype(np.float64)
+    c_raw = res["close_raw"][:, 0].astype(np.float64)
+
+    # Day 0->1 (2:1 split): adjusted return is EXACT +5.0% (no -47.5% cliff!)
+    assert abs((c_adj[1] / c_adj[0] - 1.0) - 0.05) < 1e-5
+    # Suspended days 3..4 remain NaN
+    assert np.isnan(c_adj[3]) and np.isnan(c_adj[4])
+    # Resumption day 5 across 2-day suspension + ex-div: adjusted return vs day 2 is EXACT +2.0%
+    assert abs((c_adj[5] / c_adj[2] - 1.0) - 0.02) < 1e-5
+    # Day 6 corrupt preclose=5.00 disagrees with pctChg=+0.9804 -> guarded (no 2x fake jump!)
+    assert abs((c_adj[6] / c_adj[5] - 1.0) - (10.30 / 10.20 - 1.0)) < 1e-5
+    # Day 8 (2020-12-31 fake adjust_factor drop day): exact +0.7288% official return, NOT -16.21%!
+    assert abs((c_adj[8] / c_adj[7] - 1.0) - (10.4758 / 10.40 - 1.0)) < 1e-5
+    # Strict causality: mutating future days >= 5 cannot affect F_causal on days <= 4
+    pc_arr = np.asarray([r[5] for r in rows], dtype=np.float64)
+    pct_arr = np.asarray([r[8] for r in rows], dtype=np.float64)
+    f_orig = build_baostock_preclose_causal_factor(c_raw, pc_arr, pct_arr)
+    c_mut = c_raw.copy()
+    pc_mut = pc_arr.copy()
+    c_mut[5:] *= 3.0
+    pc_mut[5:] *= 0.25
+    f_mut = build_baostock_preclose_causal_factor(c_mut, pc_mut, pct_arr)
+    assert np.array_equal(f_orig[:5], f_mut[:5])
+
+
+def test_cn_pit_panel_carry_roe_and_buybacks_share_capital_wiring(tmp_path: Path) -> None:
+    """CN panel persists real BaoStock PIT carry/ROE & wires buybacks/share_capital (0 proxies)."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pytest
+
+    from mars_titan.data.crypto_context_v13 import SealViolationError, iso_dates_to_epoch_days
+    from mars_titan.data.ta_stat_factor_v14 import TA_STAT_FACTOR_NAMES, compute_ta_stat_factor_v14
+    from scripts.build_modern_panel_v14 import build_modern_panel_v14_from_arrays
+    from scripts.materialize_ta_stat_factor_v14 import load_pit_carry_v14
+
+    rng = np.random.default_rng(1158)
+    t_len, n_a = 160, 6
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2022-01-04", periods=t_len)]
+    se = iso_dates_to_epoch_days(np.asarray(dates))
+    tickers = ["000001.SZ", "000002.SZ", "600000.SS", "600519.SS", "000858.SZ", "601318.SS"]
+
+    rets = rng.normal(0.0005, 0.015, size=(t_len, n_a))
+    c_adj = (10.0 * np.exp(np.cumsum(rets, axis=0))).astype(np.float32)
+    o_adj = (c_adj * 0.998).astype(np.float32)
+    h_adj = (c_adj * 1.015).astype(np.float32)
+    l_adj = (c_adj * 0.985).astype(np.float32)
+    v_adj = np.full((t_len, n_a), 5_000_000.0, dtype=np.float32)
+
+    # Real BaoStock PIT6: [peTTM, pbMRQ, psTTM, pcfNcfTTM, turn, isST]
+    pit6 = np.zeros((t_len, n_a, 6), dtype=np.float32)
+    pit6[:, :, 0] = np.linspace(8.0, 20.0, n_a)[None, :]  # peTTM
+    pit6[:, :, 1] = np.linspace(1.0, 4.0, n_a)[None, :]  # pbMRQ
+    pit6[:, :, 2] = np.linspace(1.5, 6.0, n_a)[None, :]  # psTTM
+    pit6[:, :, 3] = np.linspace(6.0, 15.0, n_a)[None, :]  # pcfNcfTTM
+    pit6[:, :, 4] = 1.2
+    pit6[:, :, 5] = 0.0
+    # Zero sentinel in BaoStock psTTM on asset 0 first 10 days -> MUST emit NaN (mask=0)
+    pit6[:10, 0, 2] = 0.0
+
+    pdir = tmp_path / "panel_cn"
+    meta = build_modern_panel_v14_from_arrays(
+        market="CN",
+        out_dir=pdir,
+        session_dates=dates,
+        tickers=tickers,
+        open_adj=o_adj,
+        high_adj=h_adj,
+        low_adj=l_adj,
+        close_adj=c_adj,
+        vol_adj=v_adj,
+        price_raw=c_adj,
+        vol_raw=v_adj,
+        baostock_pit6=pit6,
+        device="cpu",
+    )
+    for fn in (
+        "pit_earnings_yield_ep.npy",
+        "pit_book_to_market_bp.npy",
+        "pit_sales_to_price_sp.npy",
+        "pit_cashflow_yield_cfp.npy",
+        "pit_roe.npy",
+    ):
+        assert (pdir / fn).is_file(), f"missing {fn}"
+        assert fn in meta["sha256"]
+    sp_arr = np.load(pdir / "pit_sales_to_price_sp.npy")
+    assert np.isnan(sp_arr[:10, 0]).all()
+    assert abs(float(sp_arr[20, 0]) - (1.0 / 1.5)) < 1e-5
+    roe_arr = np.load(pdir / "pit_roe.npy")
+    assert abs(float(roe_arr[20, 0]) - ((1.0 / 8.0) / (1.0 / 1.0))) < 1e-5
+
+    # Build temporary CN PIT carry parquets (dividends + share_capital + buybacks)
+    ext_v14 = tmp_path / "external_v14"
+    cn_dir = ext_v14 / "cn_pit_carry"
+    cn_dir.mkdir(parents=True)
+    # 1. Dividends on 000001.SZ & 600519.SS (.SH alias normalized to .SS!)
+    pq.write_table(
+        pa.table(
+            {
+                "SECUCODE": ["000001.SZ", "600519.SH"],
+                "PLAN_NOTICE_DATE": [dates[20], dates[20]],
+                "NOTICE_DATE": [dates[20], dates[20]],
+                "PRETAX_BONUS_RMB": [5.0, 10.0],  # per 10 shares -> 0.5 / 1.0 RMB/share
+            }
+        ),
+        cn_dir / "em_cn_dividends.parquet",
+    )
+    # 2. Share capital:
+    #  - 000001.SZ initial ledger at dates[10] (100M shares)
+    #  - 000001.SZ stock split (`转增股上市`) at dates[30] (+20M) -> MUST NOT count as dilution!
+    #  - 000002.SZ initial ledger at dates[10] (100M shares) + real offering (`增发A股上市`) at
+    #    END_DATE=dates[35], NOTICE_DATE=dates[40] (+10M -> -10% dilution, visible >= dates[40]!)
+    pq.write_table(
+        pa.table(
+            {
+                "SECUCODE": ["000001.SZ", "000001.SZ", "000002.SZ", "000002.SZ"],
+                "END_DATE": [dates[10], dates[30], dates[10], dates[35]],
+                "NOTICE_DATE": [dates[10], dates[30], dates[10], dates[40]],
+                "TOTAL_SHARES": [100_000_000, 120_000_000, 100_000_000, 110_000_000],
+                "TOTAL_SHARES_CHANGE": [0, 20_000_000, 0, 10_000_000],
+                "CHANGE_REASON": ["高管股份变动", "转增股上市", "高管股份变动", "增发A股上市"],
+            }
+        ),
+        cn_dir / "em_cn_share_capital.parquet",
+    )
+    # 3. Buyback on 600000.SS: plan DIM_DATE=dates[15], realized NOTICEDATE=dates[60] -> MUST NOT
+    #    leak onto dates[15..59] (only visible >= dates[60]!)
+    pq.write_table(
+        pa.table(
+            {
+                "SECUCODE": ["600000.SH"],
+                "DIM_DATE": [dates[15]],
+                "NOTICEDATE": [dates[60]],
+                "UPDATEDATE": [dates[60]],
+                "FINISHDATE": [dates[58]],
+                "REPURAMOUNT": [50_000_000.0],
+                "ZSZ": [1_000_000_000.0],
+                "ZJSZBL": [5.0],
+            }
+        ),
+        cn_dir / "em_cn_buybacks.parquet",
+    )
+
+    carry, quality, prov = load_pit_carry_v14(
+        "CN", se, tickers, c_adj.astype(np.float64), c_adj.astype(np.float64), ext_v14, pdir
+    )
+    # All 6 carry keys + roe quality present from real PIT sources
+    for k in (
+        "div_yield_12m",
+        "shareholder_yield_12m",
+        "earnings_yield_ep",
+        "book_to_market_bp",
+        "sales_to_price_sp",
+        "cashflow_yield_cfp",
+    ):
+        assert k in carry and np.isfinite(carry[k]).any(), f"missing real PIT {k}"
+    assert "roe" in quality and np.isfinite(quality["roe"]).any()
+
+    sy = carry["shareholder_yield_12m"]
+    # Stock split (`转增股上市`) on 000001.SZ at dates[30] does NOT create negative dilution
+    assert (
+        float(sy[35, 0]) > 0.0
+        and abs(float(sy[35, 0]) - float(carry["div_yield_12m"][35, 0])) < 1e-6
+    )
+    # Equity offering (`增发A股上市`) on 000002.SZ has 0.0 lookahead before NOTICE_DATE (dates[40])
+    assert abs(float(sy[39, 1])) < 1e-9
+    assert abs(float(sy[40, 1]) - (-0.10)) < 1e-6
+    # Realized buyback on 600000.SS has 0.0 lookahead at DIM_DATE (dates[15..59]), live at [60]
+    assert np.isnan(sy[59, 2])
+    assert abs(float(sy[60, 2]) - 0.05) < 1e-6
+
+    # End-to-end TA/Stat/Factor with allow_causal_proxy_fallback=False: carry + QMJ + Q-inv LIVE!
+    feats_f, mask_f = compute_ta_stat_factor_v14(
+        o_adj,
+        h_adj,
+        l_adj,
+        c_adj,
+        v_adj,
+        session_epochs=se,
+        carry_fundamentals=carry,
+        quality_fundamentals=quality,
+        allow_causal_proxy_fallback=False,
+        device="cpu",
+    )
+    assert np.isfinite(feats_f).all()
+    idx_map = {n: i for i, n in enumerate(TA_STAT_FACTOR_NAMES)}
+    for ch in (
+        "fac_div_yield_12m",
+        "fac_shareholder_yield_12m",
+        "fac_earnings_yield_ep",
+        "fac_book_to_market_bp",
+        "fac_sales_to_price_sp",
+        "fac_cashflow_yield_cfp",
+        "fac_qmj_composite_pit",
+        "fac_q_investment_pit",
+    ):
+        ci = idx_map[ch]
+        assert int(mask_f[:, :, ci].sum()) > 0, f"{ch} dead under --no-allow-causal-proxy-fallback"
+
+    # Strict < 2024-01-01 seal enforcement on em_cn_buybacks.parquet
+    pq.write_table(
+        pa.table(
+            {
+                "SECUCODE": ["600000.SH"],
+                "DIM_DATE": ["2023-11-01"],
+                "NOTICEDATE": ["2024-01-05"],
+                "REPURAMOUNT": [10_000_000.0],
+                "ZSZ": [1_000_000_000.0],
+            }
+        ),
+        cn_dir / "em_cn_buybacks.parquet",
+    )
+    with pytest.raises(SealViolationError):
+        load_pit_carry_v14(
+            "CN", se, tickers, c_adj.astype(np.float64), c_adj.astype(np.float64), ext_v14, pdir
+        )
+
+    # Strict < 2024-01-01 seal enforcement on em_cn_share_capital.parquet
+    (cn_dir / "em_cn_buybacks.parquet").unlink()
+    pq.write_table(
+        pa.table(
+            {
+                "SECUCODE": ["000001.SZ"],
+                "END_DATE": ["2023-12-31"],
+                "NOTICE_DATE": ["2024-01-02"],
+                "TOTAL_SHARES": [100_000_000],
+                "TOTAL_SHARES_CHANGE": [0],
+                "CHANGE_REASON": ["高管股份变动"],
+            }
+        ),
+        cn_dir / "em_cn_share_capital.parquet",
+    )
+    with pytest.raises(SealViolationError):
+        load_pit_carry_v14(
+            "CN", se, tickers, c_adj.astype(np.float64), c_adj.astype(np.float64), ext_v14, pdir
+        )

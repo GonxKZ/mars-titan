@@ -210,6 +210,52 @@ def build_cn_pit_fund19(
     return np.nan_to_num(f19, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32), fund_obs
 
 
+def extract_cn_pit_carry_and_roe(
+    baostock_pit6: np.ndarray,
+    traded_mask: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Extract strictly PIT CN valuation yields & ROE from BaoStock `[pe,pb,ps,pcf,turn,isST]`.
+
+    Unobserved cells or zero-sentinel BaoStock multiples (`|mult| <= 1e-3`) are emitted as
+    exact `NaN` (NEVER synthetic price proxies) so downstream `ta_stat_factor_v14` masks them
+    cleanly to `0.0` with `mask == 0`.
+    """
+    pit = np.asarray(baostock_pit6, dtype=np.float64)
+    tr = np.asarray(traded_mask, dtype=bool)
+    pe, pb, ps, pcf = pit[:, :, 0], pit[:, :, 1], pit[:, :, 2], pit[:, :, 3]
+
+    def _inv_nan(
+        mult: np.ndarray, lo: float, hi: float, *, pos_only: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        ok = tr & np.isfinite(mult) & (mult > 1e-3 if pos_only else (np.abs(mult) > 1e-3))
+        val = np.where(ok, np.clip(1.0 / np.where(ok, mult, 1.0), lo, hi), np.nan)
+        return val, ok
+
+    ep, ok_ep = _inv_nan(pe, -2.0, 2.0)
+    bp, ok_bp = _inv_nan(pb, -2.0, 10.0)
+    sp, ok_sp = _inv_nan(ps, 0.0, 20.0, pos_only=True)
+    cfp, ok_cfp = _inv_nan(pcf, -2.0, 2.0)
+
+    ok_roe = ok_ep & ok_bp & (bp > 1e-3)
+    roe = np.where(
+        ok_roe,
+        np.clip(
+            np.where(ok_roe, ep, 0.0) / np.where(ok_roe, bp, 1.0),
+            -2.0,
+            2.0,
+        ),
+        np.nan,
+    )
+    del ok_sp, ok_cfp
+    return {
+        "pit_earnings_yield_ep": ep.astype(np.float32),
+        "pit_book_to_market_bp": bp.astype(np.float32),
+        "pit_sales_to_price_sp": sp.astype(np.float32),
+        "pit_cashflow_yield_cfp": cfp.astype(np.float32),
+        "pit_roe": roe.astype(np.float32),
+    }
+
+
 def compute_causal_trailing_div_yield(
     div_cash: np.ndarray,
     price_raw: np.ndarray,
@@ -771,6 +817,15 @@ def build_modern_panel_v14_from_arrays(
         "is_microcap_spike_flag": flags["is_microcap_spike_flag"],
         "session_epochs": epochs.astype(np.int32),
     }
+    cn_pit_cov: dict[str, float] | None = None
+    if mkt == "CN" and baostock_pit6 is not None:
+        cn_pit_arrays = extract_cn_pit_carry_and_roe(baostock_pit6, traded_mask)
+        tr_cnt = max(int(traded_mask.sum()), 1)
+        cn_pit_cov = {
+            k: round(float(np.isfinite(arr).sum()) / float(tr_cnt), 6)
+            for k, arr in cn_pit_arrays.items()
+        }
+        arrays_to_save.update(cn_pit_arrays)
     for key, arr in arrays_to_save.items():
         np.save(out_p / f"{key}.npy", arr)
     (out_p / "tickers.json").write_text(json.dumps([str(t) for t in tickers]), encoding="utf-8")
@@ -808,6 +863,8 @@ def build_modern_panel_v14_from_arrays(
         "noise_purity_streaming": bool(np_written_streaming),
         "sha256": sha_map,
     }
+    if cn_pit_cov is not None:
+        meta["cn_pit_carry_coverage"] = cn_pit_cov
     if extra_meta:
         meta.update(extra_meta)
     tmp = out_p / "meta.json.tmp"
@@ -1174,7 +1231,9 @@ def build_modern_panel_v14_from_disk(
         base_norm_set = set(base_norm)
 
         # Verify CN BaoStock return parity gate on overlapping baseline tickers!
-        ov_s, ov_r = [], []
+        # Enforces BOTH per-ticker median_corr >= 0.999 AND pooled corr >= 0.995 (matching US
+        # DoltHub parity, robust against isolated upstream corrupt prints in prepared-v3.1/CN).
+        ov_s, ov_r, tk_corrs = [], [], []
         for j_b, ntk in enumerate(base_norm):
             j_bs = bs_map.get(ntk)
             if j_bs is None or len(ov_s) >= 64:
@@ -1190,15 +1249,33 @@ def build_modern_panel_v14_from_disk(
                 & (cs_bs[:-1] > 0)
             )
             if int(ok.sum()) >= 50:
-                ov_s.append(cs_bs[1:][ok] / cs_bs[:-1][ok] - 1.0)
-                ov_r.append(cs_b[1:][ok] / cs_b[:-1][ok] - 1.0)
+                rs = cs_bs[1:][ok] / cs_bs[:-1][ok] - 1.0
+                rb = cs_b[1:][ok] / cs_b[:-1][ok] - 1.0
+                ov_s.append(rs)
+                ov_r.append(rb)
+                ok_c = np.isfinite(rs) & np.isfinite(rb) & (np.abs(rs) < 1.0) & (np.abs(rb) < 1.0)
+                if int(ok_c.sum()) >= 50:
+                    xa, xb = rs[ok_c], rb[ok_c]
+                    da, db = xa - xa.mean(), xb - xb.mean()
+                    den = float(math.sqrt(max(float(da @ da) * float(db @ db), 1e-30)))
+                    if den > 1e-15:
+                        tk_corrs.append(float((da @ db) / den))
         if ov_s:
-            extra_meta["cn_baostock_parity"] = verify_return_parity_gate(
+            med_tk_corr = float(np.median(tk_corrs)) if tk_corrs else 0.0
+            if med_tk_corr < 0.999:
+                raise ValueError(
+                    f"cn_baostock_vs_baseline: per-ticker median parity gate FAILED "
+                    f"(median_corr={med_tk_corr:.6f} < 0.9990, n_tickers={len(tk_corrs)})"
+                )
+            gate = verify_return_parity_gate(
                 np.concatenate(ov_s),
                 np.concatenate(ov_r),
-                min_corr=0.999,
+                min_corr=0.995,
                 label="cn_baostock_vs_baseline",
             )
+            gate["median_ticker_corr"] = med_tk_corr
+            gate["n_tickers_checked"] = len(tk_corrs)
+            extra_meta["cn_baostock_parity"] = gate
 
         # Fill calendar gap dates (2019-04-26..30) & raw prices/PIT6 for base tickers + append new
         new_cn = [tk for tk in bs["tickers"] if tk not in base_norm_set]

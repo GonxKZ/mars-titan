@@ -535,16 +535,55 @@ def load_pit_carry_v14(
                             )
                             quality["asset_growth"] = ag
 
-    # 2. CN PIT carry tables (em_cn_dividends / em_cn_buybacks)
+    # 2. CN PIT carry tables (em_cn_dividends / em_cn_buybacks / em_cn_share_capital)
     if mkt == "CN" and external_v14_dir is not None:
         cn_dir = external_v14_dir / "cn_pit_carry"
+        # Normalize CN tickers: 600519.SH / 600519.SS / sh.600519 / 600519
+        norm_lut: dict[str, int] = {}
+        for i, tk in enumerate(tickers):
+            s = str(tk).upper()
+            norm_lut[s] = i
+            if s.endswith(".SS"):
+                norm_lut[s[:-3] + ".SH"] = i
+            elif s.endswith(".SH"):
+                norm_lut[s[:-3] + ".SS"] = i
+            digits = "".join(ch for ch in s if ch.isdigit())
+            if len(digits) == 6:
+                norm_lut.setdefault(digits, i)
+
+        def _map_cn_secucode(series: pd.Series) -> np.ndarray:
+            return (
+                series.astype(str)
+                .map(
+                    lambda s: norm_lut.get(
+                        s.upper(), norm_lut.get("".join(c for c in s if c.isdigit()), -1)
+                    )
+                )
+                .to_numpy(dtype=np.int64)
+            )
+
+        def _assert_cn_date_col_pre2024(df_chk: pd.DataFrame, col: str, src_p: Path) -> None:
+            if col not in df_chk.columns or len(df_chk) == 0:
+                return
+            vals_s = df_chk[col].dropna().astype(str).str.slice(0, 10)
+            vals_s = vals_s[vals_s.str.len() == 10]
+            if len(vals_s) and str(vals_s.max()) >= PRE_2024_ISO:
+                raise SealViolationError(f"2024 seal violation in {src_p} col {col}")
+
         div_p = cn_dir / "em_cn_dividends.parquet"
+        div_yld_cn: np.ndarray | None = None
         if div_p.is_file():
             refuse_sealed_path(div_p)
             df = pq.read_table(div_p).to_pandas()
             if "PLAN_NOTICE_DATE" in df.columns and "SECUCODE" in df.columns:
-                if len(df) and str(df["PLAN_NOTICE_DATE"].max())[:10] >= PRE_2024_ISO:
-                    raise SealViolationError(f"2024 seal violation in {div_p}")
+                for dcol in (
+                    "PLAN_NOTICE_DATE",
+                    "NOTICE_DATE",
+                    "EX_DIVIDEND_DATE",
+                    "REPORT_DATE",
+                    "PUBLISH_DATE",
+                ):
+                    _assert_cn_date_col_pre2024(df, dcol, div_p)
                 val_col = next(
                     (
                         c
@@ -554,24 +593,7 @@ def load_pit_carry_v14(
                     None,
                 )
                 if val_col is not None:
-                    # Normalize CN tickers: 600519.SH / sh.600519 / 600519
-                    norm_lut: dict[str, int] = {}
-                    for i, tk in enumerate(tickers):
-                        s = str(tk).upper()
-                        norm_lut[s] = i
-                        digits = "".join(ch for ch in s if ch.isdigit())
-                        if len(digits) == 6:
-                            norm_lut.setdefault(digits, i)
-                    aids = (
-                        df["SECUCODE"]
-                        .astype(str)
-                        .map(
-                            lambda s: norm_lut.get(
-                                s.upper(), norm_lut.get("".join(c for c in s if c.isdigit()), -1)
-                            )
-                        )
-                        .to_numpy(dtype=np.int64)
-                    )
+                    aids = _map_cn_secucode(df["SECUCODE"])
                     ep = iso_dates_to_epoch_days(
                         df["PLAN_NOTICE_DATE"].astype(str).str.slice(0, 10).to_numpy()
                     )
@@ -583,10 +605,256 @@ def load_pit_carry_v14(
                         ep, aids, vals, se, n_a, trailing_sum_days=365
                     )
                     ok_d = valid_px & np.isfinite(dps_12m) & (dps_12m >= 0.0)
-                    carry["div_yield_12m"] = np.where(
-                        ok_d, dps_12m / np.where(ok_d, px_ref, 1.0), np.nan
-                    )
+                    div_yld_cn = np.where(ok_d, dps_12m / np.where(ok_d, px_ref, 1.0), np.nan)
+                    carry["div_yield_12m"] = div_yld_cn
                     prov["div_yield_12m"] = f"cn_pit_carry/em_cn_dividends:{val_col}"
+
+        # PIT share capital ledger -> split-free net issuance / buyback cancellations + PIT mktcap
+        sc_p = cn_dir / "em_cn_share_capital.parquet"
+        mktcap_cn: np.ndarray | None = None
+        sc_iss_12m: np.ndarray | None = None
+        sc_bb_12m: np.ndarray | None = None
+        sc_obs_mask: np.ndarray | None = None
+        if sc_p.is_file():
+            refuse_sealed_path(sc_p)
+            sc_sch = set(pq.read_schema(sc_p).names)
+            sc_cols = [
+                c
+                for c in (
+                    "SECUCODE",
+                    "NOTICE_DATE",
+                    "END_DATE",
+                    "LISTING_DATE",
+                    "TOTAL_SHARES",
+                    "TOTAL_SHARES_CHANGE",
+                    "CHANGE_REASON",
+                )
+                if c in sc_sch
+            ]
+            if {"SECUCODE", "NOTICE_DATE", "END_DATE", "TOTAL_SHARES"} <= set(sc_cols):
+                sc_df = pq.read_table(sc_p, columns=sc_cols).to_pandas()
+                for dcol in ("NOTICE_DATE", "END_DATE", "LISTING_DATE"):
+                    _assert_cn_date_col_pre2024(sc_df, dcol, sc_p)
+                sc_aids = _map_cn_secucode(sc_df["SECUCODE"])
+                n_ep = _safe_iso_to_epoch_series(sc_df["NOTICE_DATE"])
+                e_ep = _safe_iso_to_epoch_series(sc_df["END_DATE"])
+                # Strictly PIT: share change is only observable once BOTH announced AND effective
+                pit_ep_f = np.fmax(n_ep, e_ep)
+                tot_sh = pd.to_numeric(sc_df["TOTAL_SHARES"], errors="coerce").to_numpy(
+                    dtype=np.float64
+                )
+                ok_sh = (
+                    (sc_aids >= 0) & np.isfinite(pit_ep_f) & np.isfinite(tot_sh) & (tot_sh > 0.0)
+                )
+                if bool(ok_sh.any()):
+                    sub_aids = sc_aids[ok_sh]
+                    sub_pit = pit_ep_f[ok_sh].astype(np.int64)
+                    sub_end = np.where(np.isfinite(e_ep[ok_sh]), e_ep[ok_sh], pit_ep_f[ok_sh])
+                    sub_tot = tot_sh[ok_sh]
+                    # Stable sort by end_date so same-day pit events keep the latest effective count
+                    ord_e = np.argsort(sub_end, kind="mergesort")
+                    shares_cn = _pivot_pit_events_to_grid(
+                        sub_pit[ord_e],
+                        sub_aids[ord_e],
+                        sub_tot[ord_e],
+                        se,
+                        n_a,
+                        max_stale_days=1095,
+                    )
+                    sc_obs_mask = np.isfinite(shares_cn) & (shares_cn > 0.0)
+                    mktcap_cn = np.where(valid_px & sc_obs_mask, px_ref * shares_cn, np.nan)
+
+                    if "TOTAL_SHARES_CHANGE" in sc_df.columns:
+                        chg_all = pd.to_numeric(
+                            sc_df["TOTAL_SHARES_CHANGE"], errors="coerce"
+                        ).to_numpy(dtype=np.float64)
+                        chg_sub = chg_all[ok_sh]
+                        # Exclude pure stock splits / bonus issues / IPO initial share counts
+                        split_tokens = (
+                            "转增",
+                            "送股",
+                            "拆股",
+                            "缩股",
+                            "首发",
+                            "上市前",
+                            "公司成立",
+                            "设立",
+                        )
+                        if "CHANGE_REASON" in sc_df.columns:
+                            reasons_sub = (
+                                sc_df["CHANGE_REASON"].iloc[np.flatnonzero(ok_sh)].astype(str)
+                            )
+                            is_split = np.fromiter(
+                                (any(tok in r for tok in split_tokens) for r in reasons_sub),
+                                dtype=bool,
+                                count=int(ok_sh.sum()),
+                            )
+                        else:
+                            is_split = np.zeros(int(ok_sh.sum()), dtype=bool)
+                        prev_sh = sub_tot - chg_sub
+                        ok_chg = (
+                            (~is_split) & np.isfinite(chg_sub) & (chg_sub != 0.0) & (prev_sh > 0.0)
+                        )
+                        if bool(ok_chg.any()):
+                            # Positive = share reduction (buyback); negative = equity issuance
+                            delta_frac = np.clip(-chg_sub[ok_chg] / prev_sh[ok_chg], -0.50, 0.50)
+                            iss_mask = delta_frac < 0.0
+                            if bool(iss_mask.any()):
+                                sc_iss_12m = _pivot_pit_events_to_grid(
+                                    sub_pit[ok_chg][iss_mask],
+                                    sub_aids[ok_chg][iss_mask],
+                                    delta_frac[iss_mask],
+                                    se,
+                                    n_a,
+                                    trailing_sum_days=365,
+                                )
+                            bb_mask = delta_frac > 0.0
+                            if bool(bb_mask.any()):
+                                sc_bb_12m = _pivot_pit_events_to_grid(
+                                    sub_pit[ok_chg][bb_mask],
+                                    sub_aids[ok_chg][bb_mask],
+                                    delta_frac[bb_mask],
+                                    se,
+                                    n_a,
+                                    trailing_sum_days=365,
+                                )
+
+        # Realized CN buyback announcements -> PIT trailing 12m buyback yield (zero lookahead!)
+        bb_p = cn_dir / "em_cn_buybacks.parquet"
+        em_bb_yld_12m: np.ndarray | None = None
+        if bb_p.is_file():
+            refuse_sealed_path(bb_p)
+            bb_sch = set(pq.read_schema(bb_p).names)
+            bb_date_cols = [
+                c
+                for c in (
+                    "NOTICEDATE",
+                    "UPDATEDATE",
+                    "FINISHDATE",
+                    "DIM_DATE",
+                    "UPD",
+                    "EDATE",
+                    "REPORTDATE",
+                    "REPURENDDATE",
+                )
+                if c in bb_sch
+            ]
+            bb_cols = [
+                c
+                for c in ("SECUCODE", "REPURAMOUNT", "ZSZ", "ZJSZBL", *bb_date_cols)
+                if c in bb_sch
+            ]
+            if "SECUCODE" in bb_cols and bb_date_cols:
+                bb_df = pq.read_table(bb_p, columns=bb_cols).to_pandas()
+                for dcol in bb_date_cols:
+                    _assert_cn_date_col_pre2024(bb_df, dcol, bb_p)
+                bb_aids = _map_cn_secucode(bb_df["SECUCODE"])
+                # Realized REPURAMOUNT must be stamped at max(disclosure/update/finish/plan dates)
+                pit_bb_f = np.full(len(bb_df), np.nan, dtype=np.float64)
+                for dcol in ("NOTICEDATE", "UPDATEDATE", "FINISHDATE", "DIM_DATE"):
+                    if dcol in bb_df.columns:
+                        pit_bb_f = np.fmax(pit_bb_f, _safe_iso_to_epoch_series(bb_df[dcol]))
+                rep_amt = (
+                    pd.to_numeric(bb_df["REPURAMOUNT"], errors="coerce").to_numpy(dtype=np.float64)
+                    if "REPURAMOUNT" in bb_df.columns
+                    else np.full(len(bb_df), np.nan, dtype=np.float64)
+                )
+                zsz = (
+                    pd.to_numeric(bb_df["ZSZ"], errors="coerce").to_numpy(dtype=np.float64)
+                    if "ZSZ" in bb_df.columns
+                    else np.full(len(bb_df), np.nan, dtype=np.float64)
+                )
+                zjszbl = (
+                    pd.to_numeric(bb_df["ZJSZBL"], errors="coerce").to_numpy(dtype=np.float64)
+                    if "ZJSZBL" in bb_df.columns
+                    else np.full(len(bb_df), np.nan, dtype=np.float64)
+                )
+                ok_bb_amt = (
+                    (bb_aids >= 0) & np.isfinite(pit_bb_f) & np.isfinite(rep_amt) & (rep_amt > 0.0)
+                )
+                bb_yld_from_mc: np.ndarray | None = None
+                if bool(ok_bb_amt.any()) and mktcap_cn is not None:
+                    rep_12m = _pivot_pit_events_to_grid(
+                        pit_bb_f[ok_bb_amt].astype(np.int64),
+                        bb_aids[ok_bb_amt],
+                        rep_amt[ok_bb_amt],
+                        se,
+                        n_a,
+                        trailing_sum_days=365,
+                    )
+                    ok_mc = np.isfinite(mktcap_cn) & (mktcap_cn > 1e4) & np.isfinite(rep_12m)
+                    bb_yld_from_mc = np.where(
+                        ok_mc,
+                        np.clip(rep_12m / np.where(ok_mc, mktcap_cn, 1.0), 0.0, 0.30),
+                        np.nan,
+                    )
+                ev_yld = np.where(
+                    np.isfinite(rep_amt) & (rep_amt > 0.0) & np.isfinite(zsz) & (zsz > 1e4),
+                    rep_amt / np.where(np.isfinite(zsz) & (zsz > 1e4), zsz, 1.0),
+                    np.where(np.isfinite(zjszbl) & (zjszbl > 0.0), zjszbl / 100.0, np.nan),
+                )
+                ok_ev_y = (
+                    (bb_aids >= 0) & np.isfinite(pit_bb_f) & np.isfinite(ev_yld) & (ev_yld > 0.0)
+                )
+                bb_yld_from_ev: np.ndarray | None = None
+                if bool(ok_ev_y.any()):
+                    bb_yld_from_ev = np.clip(
+                        _pivot_pit_events_to_grid(
+                            pit_bb_f[ok_ev_y].astype(np.int64),
+                            bb_aids[ok_ev_y],
+                            np.clip(ev_yld[ok_ev_y], 0.0, 0.30),
+                            se,
+                            n_a,
+                            trailing_sum_days=365,
+                        ),
+                        0.0,
+                        0.30,
+                    )
+                if bb_yld_from_mc is not None and bb_yld_from_ev is not None:
+                    em_bb_yld_12m = np.where(
+                        np.isfinite(bb_yld_from_mc), bb_yld_from_mc, bb_yld_from_ev
+                    )
+                elif bb_yld_from_mc is not None:
+                    em_bb_yld_12m = bb_yld_from_mc
+                else:
+                    em_bb_yld_12m = bb_yld_from_ev
+
+        # Combine real CN PIT dividend yield + buyback yield + net share issuance yield
+        sy_sources: list[str] = []
+        has_sy = np.zeros(close.shape, dtype=bool)
+        sy_acc = np.zeros(close.shape, dtype=np.float64)
+        if div_yld_cn is not None:
+            d_ok = np.isfinite(div_yld_cn)
+            sy_acc = np.where(d_ok, sy_acc + div_yld_cn, sy_acc)
+            has_sy |= d_ok
+            sy_sources.append("em_cn_dividends")
+        bb_combined: np.ndarray | None = None
+        if sc_bb_12m is not None and em_bb_yld_12m is not None:
+            bb_combined = np.fmax(sc_bb_12m, em_bb_yld_12m)
+        elif em_bb_yld_12m is not None:
+            bb_combined = em_bb_yld_12m
+        elif sc_bb_12m is not None:
+            bb_combined = sc_bb_12m
+        if bb_combined is not None:
+            b_ok = np.isfinite(bb_combined)
+            sy_acc = np.where(b_ok, sy_acc + bb_combined, sy_acc)
+            has_sy |= b_ok
+        if sc_iss_12m is not None:
+            i_ok = np.isfinite(sc_iss_12m)
+            sy_acc = np.where(i_ok, sy_acc + sc_iss_12m, sy_acc)
+            has_sy |= i_ok
+        if sc_obs_mask is not None:
+            # Share-capital ledger observed on day t -> 0.0 net issuance is a real observation
+            has_sy |= sc_obs_mask
+            sy_sources.append("em_cn_share_capital")
+        if em_bb_yld_12m is not None:
+            sy_sources.append("em_cn_buybacks")
+        ok_sy_cn = valid_px & has_sy
+        if bool(ok_sy_cn.any()):
+            carry["shareholder_yield_12m"] = np.where(
+                ok_sy_cn, np.clip(sy_acc, -0.50, 0.50), np.nan
+            )
+            prov["shareholder_yield_12m"] = f"cn_pit_carry:{'+'.join(sy_sources)}"
 
     # 3. Optional panel-level PIT carry/valuation arrays if materialized by modern panel builder
     if panel_dir is not None and panel_dir.is_dir():
