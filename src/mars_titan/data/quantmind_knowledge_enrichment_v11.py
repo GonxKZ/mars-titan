@@ -101,38 +101,47 @@ _MATERIALITY_WEIGHT: dict[str, float] = {"low": 0.5, "medium": 1.0, "high": 1.5}
 _SENTIMENT_SIGN: dict[str, float] = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
 
 # Deterministic EN + ZH financial taxonomy patterns (transparent, zero LLM hallucination)
+# A keyword only counts when it starts a word: without the guard "eps" fires inside "PepsiCo",
+# "ban " inside "Suburban ", "strike" inside "CrowdStrike" and "sued" inside "Issued".
+_WORD_START: str = r"(?<![A-Za-z])"
 _TAXONOMY_PATTERNS: dict[str, re.Pattern[str]] = {
     "earnings_surprise": re.compile(
-        r"(earnings|eps|revenue|quarter|q[1-4]|guidance|outlook|beat|miss|profit|margin|"
+        _WORD_START
+        + r"(earnings|eps|revenue|quarter|f?q[1-4]|guidance|outlook|beat|miss|profit|margin|"
         r"surprise|preliminary results|fiscal|业绩|财报|净利润|营收|超预期|预增|预亏|季报|年报)",
         re.I,
     ),
     "macro_central_bank_shock": re.compile(
-        r"(fed |federal reserve|fomc|powell|cpi|inflation|gdp|payroll|rate hike|rate cut|"
+        _WORD_START
+        + r"(fed |federal reserve|fomc|powell|cpi|inflation|gdp|payroll|rate hike|rate cut|"
         r"quantitative tightening|quantitative easing|treasury yield|ecb|boj|pboc|central bank|"
         r"央行|降准|降息|利率|货币政策|流动性|美联储|通胀|社融|mlf|lpr)",
         re.I,
     ),
     "regulatory_policy_shock": re.compile(
-        r"(sec |ftc |doj |csrc|antitrust|regulator|regulation|tariff|sanction|export control|"
+        _WORD_START
+        + r"(sec |ftc |doj |csrc|antitrust|regulator|regulation|tariff|sanction|export control|"
         r"ban |entity list|fine |penalty|probe|investigation|crackdown|subsidy|policy tighten|"
         r"监管|立案|处罚|反垄断|关税|制裁|出口管制|禁令|证监会|新规|政策收紧|集采)",
         re.I,
     ),
     "mna_distress": re.compile(
-        r"(merger|acquir|acquisition|buyout|takeover|spin[- ]?off|divest|restructur|"
+        _WORD_START
+        + r"(merger|acquir|acquisition|buyout|takeover|spin[- ]?off|divest|restructur|"
         r"bankrupt|chapter 11|default|insolvenc|delist|liquidation|distress|credit downgrade|"
         r"并购|收购|重组|兼并|剥离|破产|违约|退市|债务重组|重整|st警示)",
         re.I,
     ),
     "sector_contagion": re.compile(
-        r"(supply chain|peer|sector[- ]wide|industry[- ]wide|contagion|spillover|rival|"
+        _WORD_START
+        + r"(supply chain|peer|sector[- ]wide|industry[- ]wide|contagion|spillover|rival|"
         r"competitor|upstream|downstream|semiconductor cycle|banking crisis|systemic|"
         r"产业链|板块|同行|行业景气|传导|蔓延|上下游|全行业|系统性|联动)",
         re.I,
     ),
     "uncertainty_conflict": re.compile(
-        r"(war |conflict|geopolitic|missile|military|strike|lawsuit|sued|litigation|"
+        _WORD_START
+        + r"(war |conflict|geopolitic|missile|military|strike|lawsuit|sued|litigation|"
         r"uncertainty|volatility spike|warning|recall|cyberattack|outage|disruption|shortage|"
         r"战争|冲突|地缘|诉讼|风险|警示|不确定性|波动|召回|停产|短缺|危机)",
         re.I,
@@ -1508,11 +1517,10 @@ def extract_causal_news_factor_enrichment(
         cat_hits = classify_quantmind_news_taxonomy(headline, event_type=event_type, tags=tags)
 
         # Resolve target asset columns (firm-specific vs market-wide macro/policy broadcast)
+        # A broadcast keyword that is also an asset of the grid is that asset ("ALL" = Allstate)
         is_market_wide = (
             not ents
-            or "*" in ents
-            or "MARKET" in ents
-            or "ALL" in ents
+            or any(e in ("*", "MARKET", "ALL") and e not in asset_to_col for e in ents)
             or (
                 cat_hits["macro_central_bank_shock"] > 0.0
                 and not any(e in asset_to_col for e in ents)
