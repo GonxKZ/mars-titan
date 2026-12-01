@@ -2132,3 +2132,48 @@ Todas las paridades pasan en todas las formas (incluidas N = 4.158 y D = 2.048, 
 - **Lanzamiento simultáneo de ambas flotas sobre `dataset_v14_complete`:**
   - **Flota B (`v14-colab-watcher.service`, Colab `G4/H100`):** campaña `v14-4u-20261201`, nodos `f1..f5` (`508` trabajos en los 4 universos oficiales `US/CN moderno+continuo` +431 cripto), prioridad `G4,H100` con `f3=G4` exclusivo para la escalera hasta `XL_4B`, `--h100-workers f1=3,f2=3,f4=3,f5=6`, techo duro **`2.900 CCU`** (`--ccu-reserve 40`, preservando `~97 CCU`), `V13_MIN_DISK_GIB=140`, `V13_PUSH_INTERVAL_S=300`, `V13_STRICT_44METRICS=1`, `--blocks verificados`.
   - **Flota A (`v14-dgx-companion.service`, DGX GB10 `0 CCU`):** campaña complementaria `v14-dgx-companion` (`V12.5` + `V12.6` + `V12.7` + batería completa de `rivals_v13` con `--blocks auto` en los 4 universos oficiales, `--workers 1`, MPS, FP32 estricto, `MemoryMax=96G`).
+
+### §22.13.39 — Primeros 5 modelos V14 auditados en 3 vías (Unified/Equities/Crypto), flota `2×` Blackwell G4 (`f1`+`f3`) + DGX GB10, archivador clasificado en Drive y commits `7eb9b1df`–`7b4902a9` (`2026-12-01` mañana CET)
+
+#### 1. Tres commits locales verificados (`7eb9b1df`, `f594d406`, `7b4902a9`, 0 push)
+
+| Commit | Fecha | Alcance verificado |
+|---|---|---|
+| `7eb9b1df` | 2026-12-01 | Re-ubicación de escalares 0-D (`step`/`lr_sum`) al dispositivo del parámetro en `load_state_dict()` / `_ensure_param_state` de `CautiousOrthoGradOptimizerWrapper` (`carbon_verified_winners.py`) y `FactoredCautiousAdamWFP32` (`scalable_moe_loop_mcjepa_v12.py`) + drenaje de trabajadores hermanos para trabajos exclusivos `XL_4B` (`queue.py:188-193`, `worker.py:1371-1380`; `36/36` CUDA + `49/49` CPU PASS; verificado en vivo en `f1` reanudando `D=256/384/768` con `0` errores) |
+| `f594d406` | 2026-12-01 | Archivador seguro y clasificado `scripts/sync_and_classify_v14_drive.py` + `v14-classified-archiver.timer` hacia `gdrive2:mars-titan-v14/final_classified_models/` (enlaces duros locales, manifiestos `SHA256SUMS.txt` fail-closed, cero borrados, bloqueo `< 2024` y anti-credenciales; `1.070` ficheros verificados / `5` hojas `sha_ok=True` en Drive) |
+| `7b4902a9` | 2026-12-01 | Calibración causal `VaR05` en `granular_evaluator.py` (`ewma_cost <= t-1` sin fuga `c_lock(y_t)`, `z_asset_sq` winsorizado al `95 %` estrictamente equivariante a escala `/ _CHI2_1_WIN95_MEAN`, guarda de warmup `has_cov_est` en Cornish-Fisher — `0,0e+00` delta en las `39` métricas no-VaR05 y PASS `CC_P=0,3985` en Crypto) + `config.json` atómico independiente en `V12.5`/`V12.6`/`V12.7` + retención de `model_config` en `_v12_receipt()` (`v12.py`) + ganchos `V12Hooks` de pausa/reanudación en `V12.7` (`51/51` pytest PASS auditados independientemente por `@ml4t-quant-auditor`, `#1250`) |
+
+#### 2. Operación en vivo de flota dual (`2×` Blackwell `G4` `sm_120` + DGX GB10 `sm_121`) y archivador Drive
+
+- **Flota B Colab (`v14-colab-watcher.service`, `2× RTX PRO 6000 Blackwell 96 GiB`, `22,40 CCU/h`, `2.928,37 CCU` restantes):**
+  - **`f1` (`4w`, `100 %` GPU, `43,8/97,9 GiB`, `0` errores / `0` nonfinite):** completó los 2 primeros campeones **`F1_apex_synthesis`** (`CN moderno D=768`, `US moderno D=512`), pasando automáticamente a `F2_holonic_apex` con cola reordenada atómicamente a `80` trabajos sin solape con `f3` (`F2/F4/F5/OMNI/3MEM` `s42` primero).
+  - **`f3` (`sm_120`, arrancado directamente en `HEAD = 7b4902a9`, `64` trabajos tras deduplicar `72` duplicados DGX):** `decision_sm_120.json` con `54` formas medidas y **`627/648` ranuras activas (`96,8 %`)**; en vivo **`12/12` kernels activos** (`k1 20,68×`, `k2 13,65×`, `k5 3,10×`, `k6 1,73×`, `k3 1,72×`), ejecutando `F3_apex_synthesis` -> `V12_5_SCALE_LADDER <= XL_4B` (`0` errores, `0` nonfinite).
+  - **Auditoría de optimizadores (`#1277`):** `F1`/`F5`/`OMNI`/`3MEM` (`use_cautious_ortho=True`) corren `CautiousOrthoGradOptimizerWrapper` Triton (`opt_ms = 0,46–1,71 ms`); `F2`/`F3`/`F4` (`use_cautious_ortho=False`) corren `ScheduleFreeMuonOptimizer(use_muon=False)` `_foreach_*` (`opt_ms = 6,95–8,85 ms` en `F2`, `17,36–18,14 ms` en `F3` = `3,3–5,4 %` del paso, sin fallbacks).
+- **Flota A DGX GB10 (`v14-dgx-companion.service`, `sm_121`, `0 CCU`, `HEAD = 7b4902a9`):** `3` modelos `V12_5_SYMPLECTIC_FISHER_MCJEPA` completados (`CN moderno`, `CN continuo`, `US moderno`, todos con parada adaptativa MC-JEPA en `EP 3/8` y supervisada por paciencia), Job #4 (`US continuo s42`) en `MC-JEPA EP 2/8`, seguido por `V12.6`/`V12.7` y `rivals_v13` en cola GPU-first.
+- **Archivador clasificado (`v14-classified-archiver.timer`):** `status=0/SUCCESS`, **`1.070` ficheros verificados / `5` hojas `sha_ok=True`** en `gdrive2:mars-titan-v14/final_classified_models/` (`F1_family/F1_apex_synthesis/{CN__moderno,US__moderno}/seed_42` + `V12_5_family/V12_5_SYMPLECTIC_FISHER_MCJEPA/{CN__moderno,CN__continuo,US__moderno}/seed_42`).
+
+#### 3. Resultados OOS verificados en 3 vías (`251` sesiones OOS, sello `< 19723`, `0` NaN/Inf, `0` cruces, `45/45` métricas finitas, `VaR05` causal `7b4902a9`)
+
+*(Auditorías independientes estrictamente solo-lectura de `@ml4t-quant-auditor` en `#1211`, `#1225`, `#1246`/`#1250`, `#1261` y `#1278`; `best_model.pt`/`swa_model.pt`/`.best.pt` FP32 `0` pesos no finitos, `SHA256SUMS.txt` `100 %` PASS.)*
+
+| Modelo / Mercado (`Params`, Nodo, `Wall`) | Vista (Etapa) | RankIC | NeutIC | SR1x | SR2x | CAGR | MDD | ECE | CRPS | PICP90 | VaR05 (`nV`) / `CC_P` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`V12.5 S_17M` `CN moderno s42`** (`17,47M`, DGX, `4.261 s`) | Unified (POST) | `0,09108` | `0,08662` | `+2,388` | `+0,870` | `+10,64 %` | `3,48 %` | `0,02548` | `0,007870` | `0,89551` | `0,0996 (25)` / `0,0057` |
+| | Equities (POST) | `0,08860` | `0,08390` | `+2,035` | `+0,585` | `+9,35 %` | `3,77 %` | `0,02756` | `0,007377` | `0,89352` | `0,1036 (26)` / `0,0027` |
+| | Crypto (POST) | `0,09714` | `0,07109` | `+2,578` | `+0,791` | `+22,41 %` | `3,91 %` | `0,00624` | `0,015055` | `0,92456` | **`0,0359 (9)` / `0,3985` PASS** |
+| **`V12.5 S_17M` `CN continuo s42`** (`17,47M`, DGX, `5.164 s`) | Unified (PRE→POST) | `0,10223→0,09957` | — | `+2,590→+3,065` | `+0,431→+1,736` | `+13,52→+16,74 %` | `3,58 %` | `0,02432` | `0,007866` | `0,89552` | `0,0877 (22)` / `0,0331` |
+| | Equities (POST) | `0,09391` | — | `+2,675` | `+1,406` | `+15,08 %` | `4,06 %` | `0,02635` | `0,007373` | `0,89353` | `0,1115 (28)` / `0,0004` |
+| | Crypto (POST) | `0,10888` | — | `+2,866` | `+1,502` | `+35,51 %` | `3,28 %` | `0,00577` | `0,015046` | `0,92464` | **`0,0359 (9)` / `0,3985` PASS** |
+| **`V12.5 S_17M` `US moderno s42`** (`17,51M`, DGX, `10.192 s`) | Unified (PRE→POST) | `0,03756→0,04026` | `0,03038→0,03925` | `-3,450→+0,863` | `-8,407→-0,431` | `-23,37→+3,19 %` | `23,40→2,73 %` | `0,03414` | `0,008882` | `0,89110` | `0,1076 (27)` / `0,0009` |
+| | Equities (POST) | `0,03255` | `0,03155` | `+0,676` | `-0,594` | `+2,53 %` | `2,47 %` | `0,03726` | `0,008660` | `0,89005` | `0,0996 (25)` / `0,0058` |
+| | Crypto (POST) | `0,08031` | `0,04585` | `-0,436` | `-1,839` | `-5,25 %` | `12,10 %` | `0,04772` | `0,014712` | `0,91865` | **`0,0359 (9)` / `0,3362` PASS** |
+| **`F1_apex_synthesis` `CN moderno s42`** (`D=768`, `39,42M`, `f1`, `12.224 s`) | Unified (PRE→POST) | `0,05648→0,05635` | `0,05759→0,05674` | **`+7,629→+10,050`** | **`+1,565→+3,344`** | **`+33,80→+36,73 %`** | **`0,89→0,69 %`** | **`0,1361→0,0233`** | **`0,007692`** | **`0,89993`** | `0,1195 (30)` / `0,0001` |
+| | Equities (POST) | `0,05430` | `0,05535` | **`+9,732`** | **`+3,338`** | **`+36,79 %`** | **`0,71 %`** | `0,02558` | `0,007206` | `0,90356` | `0,1235 (31)` / `0,0000` |
+| | Crypto (PRE→POST) | `0,09307→0,07089` | `0,0607→0,0593` | `+1,72→+0,40` | `-2,22→-3,60` | `+24,1→+4,3 %` | `7,6→9,6 %` | **`0,1577→0,0107`** | `0,014770` | `0,84707` | **`0,0757 (19)` / `0,2007` PASS** |
+| **`F1_apex_synthesis` `US moderno s42`** (`D=512`, `15,75M`, `f1`, `11.755 s`) | Unified (PRE→POST) | **`0,07410→0,06486`** | `0,06010→0,05459` | **`+4,313→+6,179`** | **`-2,654→+2,399`** | **`+21,81→+32,13 %`** | **`2,67→1,59 %`** | **`0,1070→0,0281`** | **`0,008741`** | **`0,89333`** | `0,1872 (47)` / `0,0000` |
+| | Equities (POST) | **`0,06767`** | `0,05710` | **`+5,656`** | **`+2,186`** | **`+30,13 %`** | **`1,78 %`** | `0,03114` | `0,008520` | `0,89274` | `0,1872 (47)` / `0,0000` |
+| | Crypto (PRE→POST) | `0,04539→0,04583` | `0,0374→0,0377` | **`+1,02→+3,12`** | `-5,59→-1,12` | **`+11,5→+37,38 %`** | **`5,9→4,1 %`** | **`0,1504→0,0518`** | `0,014561` | `0,90889` | **`0,0558 (14)` / `0,8904` PASS** |
+
+- **Ventaja contundente de `F1_apex_synthesis` frente a `V12.5 S_17M` en ambos mercados:**
+  - **CN moderno (Unified POST):** **`SR1x +10,050 vs +2,388`**, **`SR2x +3,344 vs +0,870`**, `CAGR +36,73 % vs +10,64 %`, `MDD 0,69 % vs 3,48 %` (`Calmar 53,46`), **`PICP90 = 0,89993`** (cobertura nominal exacta `90 %`).
+  - **US moderno (Unified POST):** **`RankIC 0,06486 vs 0,04026`**, **`SR1x +6,179 vs +0,863`**, **`SR2x +2,399 vs -0,431`**, `CAGR +32,13 % vs +3,19 %`, `MDD 1,59 % vs 2,73 %` (`Calmar 20,17`). La ligera bajada `RankIC 0,07410 → 0,06486` en Stage 3 (`cal`-only `alpha0=0,65, deadband=0,08`) recortó rotación **`-43,1 %` (`0,922 → 0,525`)**, revirtiendo **`SR2x` `+5,05` puntos (`-2,654 → +2,399`)**, reduciendo `ECE -73,7 %` y llevando **US Crypto a `SR1x +3,12`, `CAGR +37,38 %` y `VaR05 = 0,0558` (`CC_P = 0,8904` PASS)**.
