@@ -273,41 +273,93 @@ def validate_block_v14(
             f"block {block.name} failed zero-dead-column gate: dead={dead_cols}, const={const_cols}"
         )
 
-    max_corr = 0.0
+    def _pearson_abs(
+        j_idx: int, c_n: int, x1: float, y1: float, x2: float, y2: float, xy: float
+    ) -> float:
+        if c_n < 50:
+            return 0.0
+        nf = float(c_n)
+        vx = max(x2 - (x1 * x1) / nf, 0.0)
+        vy = max(y2 - (y1 * y1) / nf, 0.0)
+        if vx <= 1e-12 or vy <= 1e-12:
+            return 0.0
+        return float(abs((xy - (x1 * y1) / nf) / np.sqrt(vx * vy)))
+
+    col_abs_corr = np.array(
+        [_pearson_abs(j, int(cn[j]), sx[j], sy[j], sxx[j], syy[j], sxy[j]) for j in range(w)],
+        dtype=np.float64,
+    )
+    suspect_cols = [j for j in range(w) if float(col_abs_corr[j]) >= float(max_abs_corr)]
+    sessions_checked = len(picks)
+    rescreened_cols: list[int] = []
+    if suspect_cols and len(picks) < int(train_idx.size):
+        # Re-screen flagged channels across ALL training sessions so late-onset sparse channels
+        # (e.g. Dec-2021 derivatives metrics hit on 1 strided day) are judged by exact full-train
+        # correlation rather than single-day cross-sectional noise, while true leakage still fails.
+        rescreened_cols = list(suspect_cols)
+        n_s = len(suspect_cols)
+        rsx = np.zeros(n_s, dtype=np.float64)
+        rsy = np.zeros(n_s, dtype=np.float64)
+        rsxx = np.zeros(n_s, dtype=np.float64)
+        rsyy = np.zeros(n_s, dtype=np.float64)
+        rsxy = np.zeros(n_s, dtype=np.float64)
+        rcn = np.zeros(n_s, dtype=np.int64)
+        for si in train_idx:
+            sess = modern_store.get(int(si))
+            day = int(sess["day_int"].reshape(-1)[0].item())
+            aids = sess["asset_ids"].numpy().astype(np.int64)
+            f_arr, m_arr = block.rows(day, aids)
+            obs = block.expand_mask(m_arr) > 0.5
+            tv = sess["target_valid_mask"].numpy().astype(bool)
+            y = np.clip(sess["target_returns"][:, 0].numpy().astype(np.float64), -0.5, 0.5)
+            f64 = f_arr.astype(np.float64)
+            for k_i, j in enumerate(suspect_cols):
+                ov = obs[:, j] & tv & np.isfinite(y)
+                cnt_j = int(ov.sum())
+                if cnt_j > 0:
+                    xj = f64[ov, j]
+                    yj = y[ov]
+                    rsx[k_i] += float(xj.sum())
+                    rsy[k_i] += float(yj.sum())
+                    rsxx[k_i] += float(np.dot(xj, xj))
+                    rsyy[k_i] += float(np.dot(yj, yj))
+                    rsxy[k_i] += float(np.dot(xj, yj))
+                    rcn[k_i] += cnt_j
+        for k_i, j in enumerate(suspect_cols):
+            col_abs_corr[j] = _pearson_abs(
+                j, int(rcn[k_i]), rsx[k_i], rsy[k_i], rsxx[k_i], rsyy[k_i], rsxy[k_i]
+            )
+        sessions_checked = int(train_idx.size)
+
+    max_corr = float(col_abs_corr.max()) if w > 0 else 0.0
     flagged: list[dict[str, Any]] = []
     for j in range(w):
-        if int(cn[j]) < 50:
-            continue
-        nf = float(cn[j])
-        vx = max(sxx[j] - (sx[j] * sx[j]) / nf, 0.0)
-        vy = max(syy[j] - (sy[j] * sy[j]) / nf, 0.0)
-        if vx <= 1e-12 or vy <= 1e-12:
-            continue
-        r = abs((sxy[j] - (sx[j] * sy[j]) / nf) / np.sqrt(vx * vy))
-        if r > max_corr:
-            max_corr = float(r)
+        r = float(col_abs_corr[j])
         if r >= float(max_abs_corr):
             cname = block.feature_names[j] if len(block.feature_names) == w else f"ch_{j}"
-            flagged.append({"channel": j, "name": cname, "abs_corr": round(float(r), 5)})
+            flagged.append({"channel": j, "name": cname, "abs_corr": round(r, 5)})
     if flagged:
         raise ValueError(
             f"block {block.name} FAILED train-only leakage screen (|corr| >= {max_abs_corr}): "
             f"{flagged[:10]}"
         )
 
-    return {
+    rep: dict[str, Any] = {
         "block": block.name,
         "is_csr": block.is_csr,
         "bitpack_mask": block.bitpack_mask,
         "feat_width": w,
         "mask_width": block.mask_width,
         "files_sha_verified": n_files,
-        "train_sessions_checked": len(picks),
+        "train_sessions_checked": sessions_checked,
         "dead_cols": dead_cols,
         "const_cols": const_cols,
         "max_train_abs_corr": round(max_corr, 6),
         "leakage_screen_passed": True,
     }
+    if rescreened_cols:
+        rep["exhaustive_rescreen_channels"] = rescreened_cols
+    return rep
 
 
 def validate_dataset_v14(
@@ -377,7 +429,7 @@ def validate_dataset_v14(
             modern_store,
             fit_before_day=fit_before,
             max_abs_corr=max_abs_corr,
-            max_train_sessions=min(128, max_sessions_scan),
+            max_train_sessions=max_sessions_scan,
         )
         block_reports[name] = brep
         if write_verified:

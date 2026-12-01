@@ -1760,3 +1760,161 @@ def test_master_evaluator_3way_asset_class_breakdown_and_legacy_compat(tmp_path:
     assert "asset_class_breakdown" not in payload["market_arms"]["CN__moderno"]
     assert "asset_class_breakdown" not in payload["market_arms"]["CRYPTO__moderno"]
     assert "CRYPTO__moderno" in payload["protocol_3_cross_market_generalization"]
+
+
+def test_validate_block_v14_exhaustive_rescreen_and_honors_max_sessions_scan(
+    tmp_path: Path,
+) -> None:
+    """Late-onset sparse noise triggers full-train re-screen; true leakage still fails closed."""
+    import hashlib
+
+    import validate_dataset_v14 as vd14
+
+    from mars_titan.data.dataset_v13 import (
+        FeatureBlock,
+        epochs_sha256,
+        grid_tickers_sha256,
+        load_grid,
+    )
+    from mars_titan.data.session_store_v13 import SessionStore, SessionStoreWriter
+
+    n_sessions = 180
+    n_assets = 80
+    rng = np.random.default_rng(77)
+    epochs = np.arange(18000, 18000 + n_sessions, dtype=np.int64)
+    tickers = [f"COIN{i:03d}" for i in range(n_assets)]
+
+    gdir = tmp_path / "grid" / "CN"
+    gdir.mkdir(parents=True)
+    np.save(gdir / "session_epochs.npy", epochs)
+    (gdir / "tickers.json").write_text(json.dumps(tickers), encoding="utf-8")
+
+    # Build minimal modern SessionStore with independent targets
+    y_mat = rng.normal(0.0, 0.03, size=(n_sessions, n_assets)).astype(np.float32)
+    sdir = tmp_path / "store" / "CN" / "modern"
+    w = SessionStoreWriter(sdir)
+    for t in range(n_sessions):
+        y_full = np.zeros((n_assets, 6), dtype=np.float32)
+        y_full[:, 0] = y_mat[t]
+        w.append(
+            {
+                "day_int": torch.tensor(int(epochs[t]), dtype=torch.int64),
+                "asset_ids": torch.arange(n_assets, dtype=torch.int64),
+                "prices": torch.ones((n_assets, 24), dtype=torch.float32),
+                "fundamentals": torch.ones((n_assets, 19), dtype=torch.float32),
+                "macro": torch.ones((n_assets, 18), dtype=torch.float32),
+                "news": torch.zeros((n_assets, 8), dtype=torch.float32),
+                "charts": torch.ones((n_assets, 16), dtype=torch.float32),
+                "physics_v4": torch.ones((n_assets, 258), dtype=torch.float32),
+                "exposures": torch.ones((n_assets, 4), dtype=torch.float32),
+                "rmt_loadings": torch.ones((n_assets, 5), dtype=torch.float32),
+                "high_snr_context": torch.ones((n_assets, 8), dtype=torch.float32),
+                "modality_mask": torch.ones((n_assets, 5), dtype=torch.float32),
+                "modality_age": torch.zeros((n_assets, 5), dtype=torch.float32),
+                "target_returns": torch.from_numpy(y_full),
+                "horizon_mask": torch.ones((n_assets, 6), dtype=torch.float32),
+                "target_valid_mask": torch.ones((n_assets,), dtype=torch.bool),
+                "is_investable_liq": torch.ones((n_assets,), dtype=torch.bool),
+                "is_crypto": torch.ones((n_assets,), dtype=torch.bool),
+                "realized_vol": torch.full((n_assets,), 0.02, dtype=torch.float32),
+                "adv_usd": torch.full((n_assets,), 1e7, dtype=torch.float32),
+                "price_raw": torch.full((n_assets,), 10.0, dtype=torch.float32),
+                "vol_raw": torch.full((n_assets,), 1e6, dtype=torch.float32),
+                "dollar_vol_raw": torch.full((n_assets,), 1e7, dtype=torch.float32),
+                "is_microcap_spike_flag": torch.zeros((n_assets,), dtype=torch.bool),
+            }
+        )
+    w.close()
+
+    def _write_dense_block(name: str, feats: np.ndarray, mask: np.ndarray) -> Path:
+        bdir = tmp_path / "blocks" / "CN" / name
+        bdir.mkdir(parents=True, exist_ok=True)
+        np.save(bdir / "features.npy", feats.astype(np.float32))
+        np.save(bdir / "mask.npy", mask.astype(np.uint8))
+        np.save(bdir / "session_epochs.npy", epochs)
+        files = {}
+        for fn in ("features.npy", "mask.npy", "session_epochs.npy"):
+            raw_b = (bdir / fn).read_bytes()
+            files[fn] = {"sha256": hashlib.sha256(raw_b).hexdigest(), "bytes": len(raw_b)}
+        man = {
+            "schema_version": 2,
+            "block": name,
+            "market": "CN",
+            "per_asset": True,
+            "storage_format": "dense",
+            "bitpack_mask": False,
+            "shape": list(feats.shape),
+            "feat_shape": list(feats.shape),
+            "mask_shape": list(mask.shape),
+            "feature_names": ["ch_clean", "ch_late_or_leak"],
+            "session_epochs_sha256": epochs_sha256(epochs),
+            "tickers_sha256": grid_tickers_sha256(tmp_path, "CN"),
+            "files": files,
+        }
+        (bdir / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        return bdir
+
+    # Fit before last 10 sessions -> 170 train sessions [0..169]
+    fit_before = int(epochs[170])
+    # Block A: late-onset channel active ONLY in [158..169] (12 days); last day 169 has single-day
+    # noise r ≈ +0.45 so stride-18 sample (10 picks, hitting ONLY day 169!) flags >= 0.10,
+    # whereas exact full-train across all 12 days has |r| < 0.05 -> must PASS after rescreen!
+    f_a = np.zeros((n_sessions, n_assets, 2), dtype=np.float32)
+    m_a = np.zeros((n_sessions, n_assets, 2), dtype=np.float32)
+    f_a[:, :, 0] = rng.normal(0.0, 1.0, size=(n_sessions, n_assets))
+    m_a[:, :, 0] = 1.0
+    for t in range(158, 170):
+        m_a[t, :, 1] = 1.0
+        if t == 169:
+            f_a[t, :, 1] = (18.0 * y_mat[t] + rng.normal(0.0, 0.8, size=n_assets)).astype(
+                np.float32
+            )
+        elif t == 168:
+            # Opposite sign on un-sampled day 168 cancels single-day noise across full train
+            f_a[t, :, 1] = (-18.0 * y_mat[t] + rng.normal(0.0, 0.8, size=n_assets)).astype(
+                np.float32
+            )
+        else:
+            f_a[t, :, 1] = rng.normal(0.0, 1.0, size=n_assets).astype(np.float32)
+
+    bdir_a = _write_dense_block("late_onset_clean", f_a, m_a)
+    ep_g, tk_g = load_grid(tmp_path, "CN")
+    tk_sha = grid_tickers_sha256(tmp_path, "CN")
+    st = SessionStore(sdir)
+    blk_a = FeatureBlock(
+        bdir_a, grid_epochs=ep_g, n_assets=len(tk_g), grid_tickers_sha=tk_sha, grid_tickers=tk_g
+    )
+    rep_a = vd14.validate_block_v14(
+        blk_a, st, fit_before_day=fit_before, max_abs_corr=0.10, max_train_sessions=10
+    )
+    assert rep_a["leakage_screen_passed"] is True
+    assert rep_a["train_sessions_checked"] == 170
+    assert rep_a["exhaustive_rescreen_channels"] == [1]
+    assert rep_a["max_train_abs_corr"] < 0.10
+
+    # validate_dataset_v14 honors explicit max_sessions_scan > 128 without clamping at 128
+    rep_ds = vd14.validate_dataset_v14(
+        tmp_path,
+        "CN",
+        blocks=["late_onset_clean"],
+        max_sessions_scan=160,
+        check_zero_dead_base=False,
+        fit_before_day=fit_before,
+    )
+    assert rep_ds["blocks"]["late_onset_clean"]["train_sessions_checked"] >= 160
+
+    # Block B: genuine target leakage across train -> exhaustive re-screen MUST STILL FAIL CLOSED!
+    f_b = f_a.copy()
+    m_b = m_a.copy()
+    f_b[:170, :, 1] = (20.0 * y_mat[:170] + rng.normal(0.0, 0.5, size=(170, n_assets))).astype(
+        np.float32
+    )
+    m_b[:170, :, 1] = 1.0
+    bdir_b = _write_dense_block("true_leak", f_b, m_b)
+    blk_b = FeatureBlock(
+        bdir_b, grid_epochs=ep_g, n_assets=len(tk_g), grid_tickers_sha=tk_sha, grid_tickers=tk_g
+    )
+    with pytest.raises(ValueError, match="FAILED train-only leakage screen"):
+        vd14.validate_block_v14(
+            blk_b, st, fit_before_day=fit_before, max_abs_corr=0.10, max_train_sessions=10
+        )
