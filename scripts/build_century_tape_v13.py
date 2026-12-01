@@ -59,6 +59,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--split-include-mild", action="store_true", help="also 4:3, 5:4, 6:5, 5:3")
     ap.add_argument("--modern-panel-dir", default="", help="default: <panels>/<market>")
     ap.add_argument("--prepared-root", default=str(DEFAULT_PREPARED))
+    ap.add_argument(
+        "--baostock-root",
+        default="",
+        help="optional BaoStock root for survivorship-free CN 1990-1999 equities",
+    )
     ap.add_argument("--ref-dir", default="", help="report: reference folder (default gemini_d01)")
     ap.add_argument("--new-dir", default="", help="report: v13 folder (default v13)")
     return ap.parse_args(argv)
@@ -106,7 +111,17 @@ def main(argv: list[str] | None = None) -> int:
             run["bridge_first_modern_valid_date"] = bridge_inputs.first_modern_valid_date
             run["bridge_calendar_sessions"] = len(bridge_inputs.sessions)
         run["config"] = dataclasses.asdict(cfg)
-        summary = build_century_tape_v13(lake, out_dir, ns.market, cfg, bridge_inputs=bridge_inputs)
+        bs_root = Path(ns.baostock_root) if ns.baostock_root else None
+        if bs_root is not None:
+            run["baostock_root"] = str(bs_root)
+        summary = build_century_tape_v13(
+            lake,
+            out_dir,
+            ns.market,
+            cfg,
+            bridge_inputs=bridge_inputs,
+            baostock_root=bs_root,
+        )
     run["wall_seconds"] = round(time.time() - t0, 1)
     run.update(peak_memory_bytes())
     sha = {"pt": sha256_file(Path(summary["pt_path"]))}

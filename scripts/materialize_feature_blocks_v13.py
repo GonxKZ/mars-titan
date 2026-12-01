@@ -168,6 +168,23 @@ def load_master_index(path: Path | str, market: str) -> MasterIndex:
     return MasterIndex(mkt, epochs, tickers, p, sha256_file(p))
 
 
+def load_modern_grid_index(paths: BlockPaths, market: str) -> MasterIndex:
+    """Prefer V14 ``out_root/grid/{MKT}`` (or ``panels/{MKT}``) over legacy V10 master index."""
+    mkt = str(market).strip().upper()
+    for grid_dir in (paths.out_root / "grid" / mkt, paths.panel_dir(mkt)):
+        ep_p = grid_dir / "session_epochs.npy"
+        tk_p = grid_dir / "tickers.json"
+        if ep_p.is_file() and tk_p.is_file():
+            refuse_sealed_path(ep_p)
+            refuse_sealed_path(tk_p)
+            epochs = _validate_sessions(np.load(ep_p, allow_pickle=False))
+            tickers = tuple(str(t) for t in json.loads(tk_p.read_text(encoding="utf-8")))
+            if len(set(tickers)) != len(tickers):
+                raise ValueError(f"duplicate tickers in {tk_p}")
+            return MasterIndex(mkt, epochs, tickers, ep_p, sha256_file(ep_p))
+    return load_master_index(paths.master_index(mkt), mkt)
+
+
 def lake_year_files_pre2024(lake_1d_dir: Path | str) -> list[Path]:
     """Year files ``YYYY.parquet`` with ``YYYY <= 2023``; later years are never opened."""
     root = refuse_sealed_path(lake_1d_dir)
@@ -1921,7 +1938,7 @@ def materialize_century_regime(market: str, paths: BlockPaths) -> dict[str, Any]
     """
     mkt = str(market).strip().upper()
     names = century_regime_feature_names(mkt)
-    index = load_master_index(paths.master_index(mkt), mkt)
+    index = load_modern_grid_index(paths, mkt)
     sources, provenance = load_century_sources(paths, mkt)
     sessions = century_calendar(mkt, sources, index.session_epochs)
     features, mask = compute_century_regime(mkt, sessions, sources)

@@ -865,6 +865,9 @@ def build_baostock_preclose_causal_factor(
     min_ratio: float = 0.05,
     max_ratio: float = 20.0,
     max_pct_discrepancy: float = 0.02,
+    large_ratio_tol: float = 0.25,
+    min_large_event_day_ratio: float = 0.40,
+    max_large_event_day_ratio: float = 2.50,
 ) -> np.ndarray:
     """Compute strictly causal SSE/SZSE forward-cumulative factor from exchange `preclose`.
 
@@ -872,7 +875,11 @@ def build_baostock_preclose_causal_factor(
         `ratio[k] = close_raw[tr[k - 1], j] / preclose_raw[tr[k], j]`
         `F_causal[t, j] = prod_{tr[k] <= t} step_mult[k]`
     where `step_mult[k] = ratio[k]` ONLY when `|ratio[k] - 1| > min_rel_diff`,
-    `min_ratio <= ratio[k] <= max_ratio`, and (when `pct_chg_raw` is finite)
+    `min_ratio <= ratio[k] <= max_ratio`, (for large shifts `|ratio[k] - 1| > large_ratio_tol`,
+    the same-day ratio `close_raw[tr[k]] / preclose_raw[tr[k]]` lies in
+    `[min_large_event_day_ratio, max_large_event_day_ratio]`, rejecting `preclose`-only 10x
+    decimal glitches such as `600601.SS 1991-12-09/16` while keeping every genuine split/ex-div),
+    and (when `pct_chg_raw` is finite)
     `|(close_raw / preclose_raw - 1) - pct_chg_raw / 100| <= max_pct_discrepancy`.
 
     Immune to upstream BaoStock `adjust_factor` rebase drops (e.g. `000001.SZ 2020-12-31`
@@ -916,16 +923,22 @@ def build_baostock_preclose_causal_factor(
         ok_pc = np.isfinite(pc_cur) & (pc_cur > 0.0)
         safe_pc = np.where(ok_pc, pc_cur, 1.0)
         ratio = np.where(ok_pc, prev_c / safe_pc, 1.0)
+        day_ratio = np.where(ok_pc, c_cur / safe_pc, 1.0)
+        plausible_large = (np.abs(ratio - 1.0) <= float(large_ratio_tol)) | (
+            (day_ratio >= float(min_large_event_day_ratio))
+            & (day_ratio <= float(max_large_event_day_ratio))
+        )
         apply_step = (
             ok_pc
             & (np.abs(ratio - 1.0) > float(min_rel_diff))
             & (ratio >= float(min_ratio))
             & (ratio <= float(max_ratio))
+            & plausible_large
         )
         if pct_2d is not None:
             pct_cur = pct_2d[tr[1:], j]
             pct_ok = np.isfinite(pct_cur)
-            disc = np.abs((c_cur / safe_pc - 1.0) - pct_cur / 100.0)
+            disc = np.abs((day_ratio - 1.0) - pct_cur / 100.0)
             apply_step &= (~pct_ok) | (disc <= float(max_pct_discrepancy))
         if not bool(apply_step.any()):
             continue

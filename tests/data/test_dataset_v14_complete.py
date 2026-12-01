@@ -2063,3 +2063,91 @@ def test_cn_pit_panel_carry_roe_and_buybacks_share_capital_wiring(tmp_path: Path
         load_pit_carry_v14(
             "CN", se, tickers, c_adj.astype(np.float64), c_adj.astype(np.float64), ext_v14, pdir
         )
+
+
+def test_baostock_1991_preclose_10x_glitch_guard_cn_century_and_v14_grid_index(
+    tmp_path: Path,
+) -> None:
+    """Verify 1991 10x preclose glitch guard, CN BaoStock century ingestion, and V14 grid index."""
+    import json
+    import sys
+
+    import pandas as pd
+
+    from mars_titan.data.century_tape_v13 import CenturyTapeConfig, build_century_tape_v13
+    from mars_titan.data.crypto_context_v13 import iso_dates_to_epoch_days
+    from mars_titan.data.us_delisted_parity_v14 import build_baostock_preclose_causal_factor
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import materialize_feature_blocks_v13 as mfb
+
+    # 1. Exact reproduction of 600601.SS Dec 1991 Monday 10x preclose decimal bug:
+    #    close stays 86.0 -> 86.9 (+1.05%), preclose drops 10x to 8.60, pctChg = +910.47%
+    #    AND real 2:1 split at idx 5 (prev_c=87.8 -> pc=43.9, close=44.34, pctChg=+1.00%)
+    c_raw = np.array([85.1, 86.0, 86.9, 87.8, 88.7, 44.34, 44.78], dtype=np.float64)
+    pc_raw = np.array([84.3, 85.1, 8.60, 86.9, 8.78, 44.35, 44.34], dtype=np.float64)
+    pct_raw = np.array([0.949, 1.058, 910.465, 1.036, 910.251, -0.023, 0.992], dtype=np.float64)
+    fac = build_baostock_preclose_causal_factor(c_raw, pc_raw, pct_raw)
+    c_adj = (c_raw * fac).astype(np.float32)
+    assert np.isfinite(c_adj).all()
+    # Both 10x preclose glitches (idx 2, 4) rejected -> fac stays 1.0 through idx 4!
+    assert np.allclose(fac[:5], 1.0, atol=1e-9)
+    # Real 2:1 split at idx 5 (88.7 / 44.35 == 2.0, c_cur/pc_cur = 0.9998) IS applied!
+    assert abs(float(fac[5]) - 2.0) < 1e-6
+    assert abs(float(c_adj[5] / c_adj[4] - 1.0) - (-0.000225)) < 1e-4
+
+    # 2. CN BaoStock 1990-1999 century ingestion produces survivorship-free sessions (< 2000-01-01)
+    bs_raw = tmp_path / "baostock" / "raw"
+    (bs_raw / "daily_k" / "1999").mkdir(parents=True)
+    dates_99 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("1999-10-08", periods=35)]
+    (bs_raw / "trade_dates.csv").write_text(
+        "calendar_date,is_trading_day\n" + "".join(f"{d},1\n" for d in dates_99) + "2000-01-04,1\n",
+        encoding="utf-8",
+    )
+    codes = [f"sh.6000{i:02d}" for i in range(16)]
+    (bs_raw / "stock_basic_sealed.csv").write_text(
+        "code,code_name,type,status\n" + "".join(f"{c},N{i},1,1\n" for i, c in enumerate(codes)),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(1999)
+    px_mat = 10.0 * np.exp(np.cumsum(rng.normal(0.001, 0.015, size=(len(dates_99), 16)), axis=0))
+    for ti, d in enumerate(dates_99):
+        lines = [
+            "date,code,open,high,low,close,preclose,volume,amount,tradestatus,pctChg,"
+            "peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,isST"
+        ]
+        for j, code in enumerate(codes):
+            c_v = float(px_mat[ti, j])
+            pc_v = float(px_mat[ti - 1, j]) if ti > 0 else c_v
+            pct_v = (c_v / pc_v - 1.0) * 100.0
+            lines.append(
+                f"{d},{code},{c_v:.4f},{c_v * 1.01:.4f},{c_v * 0.99:.4f},{c_v:.4f},{pc_v:.4f},"
+                f"100000,{c_v * 100000:.2f},1,{pct_v:.4f},15,2,3,10,1.0,0"
+            )
+        (bs_raw / "daily_k" / "1999" / f"{d}.csv").write_text("\n".join(lines) + "\n", "utf-8")
+
+    lake_dir = tmp_path / "empty_lake"
+    lake_dir.mkdir()
+    out_cent = tmp_path / "cent_out"
+    cfg = CenturyTapeConfig(bridge=False, beta_hedge_targets=True)
+    summary = build_century_tape_v13(
+        lake_dir, out_cent, "CN", cfg, baostock_root=tmp_path / "baostock"
+    )
+    assert summary["sessions"] >= 20
+    assert str(summary["max_date"]) < "2000-01-01"
+    assert "cn_individual_1990_2005_baostock" in summary["stats"]["sources"]
+
+    # 3. load_modern_grid_index prefers out_root/grid/{MKT} over legacy V10 master_index
+    v14_root = tmp_path / "v14_root"
+    gdir = v14_root / "grid" / "CN"
+    gdir.mkdir(parents=True)
+    ep_v14 = iso_dates_to_epoch_days(np.asarray(["2000-01-04", "2000-01-05", "2000-01-06"]))
+    np.save(gdir / "session_epochs.npy", ep_v14)
+    (gdir / "tickers.json").write_text(json.dumps(["000001.SZ", "600000.SS"]), encoding="utf-8")
+    paths = mfb.BlockPaths(lab=tmp_path / "nonexistent_lab", out_root=v14_root)
+    idx = mfb.load_modern_grid_index(paths, "CN")
+    assert idx.market == "CN"
+    assert np.array_equal(idx.session_epochs, ep_v14)
+    assert idx.tickers == ("000001.SZ", "600000.SS")

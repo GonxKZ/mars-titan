@@ -439,6 +439,70 @@ def _adjusted_equity_frame(
     return _track(out, valid=valid[keep], reason=reason[keep])
 
 
+def _baostock_cn_frame(
+    baostock_root: Path,
+    cut_date: str,
+    tier: str,
+    cfg: CenturyTapeConfig,
+    stats: dict[str, Any],
+) -> pd.DataFrame | None:
+    """Survivorship-free CN historical equities (`1990..<cut_date`) from BaoStock `daily_k`.
+
+    Uses strictly causal SSE/SZSE `preclose` forward-cumulative `close_adj` via
+    `load_baostock_cn_panel` (eliminating survivorship bias vs legacy `all_cn_pre2006_daily`).
+    Does NOT emit `adjusted_v31` bridge anchors (BaoStock `close_adj` is forward-cumulative
+    rather than backward v3.1 scale; true `adjusted_v31` anchors come from `all_cn_pre2006_daily`).
+    """
+    from mars_titan.data.us_delisted_parity_v14 import (
+        load_baostock_cn_panel,
+        load_baostock_trade_dates,
+    )
+
+    root = Path(baostock_root)
+    if not root.is_dir():
+        return None
+    dates, _ = load_baostock_trade_dates(root, start_date="1990-01-01", end_date_exclusive=cut_date)
+    if not dates:
+        return None
+    panel = load_baostock_cn_panel(root, session_dates=dates, min_obs_days=20, max_workers=12)
+    c_adj = np.asarray(panel["close_adj"], dtype=np.float64)
+    tickers = list(panel["tickers"])
+    if c_adj.size == 0 or not tickers:
+        return None
+    t_idx, j_idx = np.nonzero(np.isfinite(c_adj) & (c_adj > 0.0))
+    if t_idx.size == 0:
+        return None
+    order = np.lexsort((t_idx, j_idx))
+    t_idx, j_idx = t_idx[order], j_idx[order]
+    dates_arr = np.asarray(dates, dtype=object)
+    tks_arr = np.asarray(tickers, dtype=object)
+    df = pd.DataFrame(
+        {
+            "ticker": tks_arr[j_idx],
+            "session_date": dates_arr[t_idx],
+            "adj_close": c_adj[t_idx, j_idx],
+        }
+    )
+    assert_sealed(df["session_date"], cut_date, "CN baostock century frame")
+    limit = RETURN_LIMIT[tier]
+    prev = df.groupby("ticker", sort=False)["adj_close"].shift(1)
+    df["ret_1d"] = (df["adj_close"] / prev) - 1.0
+    valid, reason = _absent_reason(df["ret_1d"].to_numpy(), prev.to_numpy(), limit)
+    stats.setdefault("sources", {})[f"{tier}_baostock"] = _source_counts(
+        df, "adj_close", valid, reason, limit
+    )
+    has_close = np.isfinite(df["adj_close"].to_numpy(dtype=np.float64))
+    keep = has_close if cfg.keep_invalid_as_absent else valid
+    out = df.loc[keep].copy()
+    out = out.rename(columns={"session_date": "date", "ticker": "asset"})
+    out["asset_tier"] = tier
+    out = out[BASE_COLUMNS]
+    if not cfg.tracked:
+        return out
+    out["ret_1d"] = np.where(valid[keep], out["ret_1d"].to_numpy(dtype=np.float64), np.nan)
+    return _track(out, valid=valid[keep], reason=reason[keep])
+
+
 def detect_split_like_shifts(
     tape: pd.DataFrame, rule: SplitRule
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
@@ -1114,6 +1178,7 @@ def build_century_tape_v13(
     config: CenturyTapeConfig | None = None,
     *,
     bridge_inputs: BridgeInputs | None = None,
+    baostock_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build the historical tape of one market with the v13 corrections (see module docstring)."""
     cfg = config if config is not None else CenturyTapeConfig()
@@ -1151,7 +1216,11 @@ def build_century_tape_v13(
         f92 = _tape_frame(m92_dir, cut_date, cfg, stats, anchors)
         if f92 is not None:
             panel_frames.append(f92)
-    else:  # CN 1990-2005 (adjusted closes)
+    else:  # CN 1990..<cut_date> (BaoStock survivorship-free primary + lake_v10 fallback)
+        if baostock_root is not None:
+            fbs = _baostock_cn_frame(Path(baostock_root), cut_date, TIER_CN, cfg, stats)
+            if fbs is not None:
+                panel_frames.append(fbs)
         p_cn90 = cent_root / "CN" / "century_daily_1990_2005" / "all_cn_pre2006_daily.parquet"
         fcn = _adjusted_equity_frame(p_cn90, cut_date, TIER_CN, cfg, stats, anchors)
         if fcn is not None:
