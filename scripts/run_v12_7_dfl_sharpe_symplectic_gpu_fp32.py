@@ -919,6 +919,7 @@ def _train_dfl_model(
         weight_ema, swa_mode = build_v14_swa_tracker(
             model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
         )
+    if use_adaptive_wsd or hooks is not None:
         rank_probe = HiddenRankFloorRegularizer().to(device)
     is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
 
@@ -1137,7 +1138,7 @@ def _train_dfl_model(
                     y_ok_f = y_ok.to(dtype=torch.float32)
                     huber_el = crit.point_huber_loss_per_row(out["y_hat"], y1_tr, sv)
                     huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
-                    if use_adaptive_wsd:
+                    if use_adaptive_wsd or hooks is not None:
                         with torch.no_grad():
                             p_det = deployed_cross_sectional_alpha(out).detach().float()
                             ic_v, act_v = _cross_sectional_rank_ic_tensor(
@@ -1312,19 +1313,22 @@ def _train_dfl_model(
             vs = _snapshot_gpu_vram(device)
             epochs_ran = ep
 
+            ep_train_loss: float | None = float(np.mean(ep_loss)) if ep_loss else None
+            ep_gnorm_mean: float | None = float(np.mean(ep_gnorm)) if ep_gnorm else None
             ep_train_ic: float | None = None
             ep_erank: float | None = None
-            if conv_ctrl is not None:
+            if conv_ctrl is not None or hooks is not None:
                 ic_er = torch.stack([ep_ic_sum, ep_ic_cnt, ep_er_sum, ep_er_cnt]).cpu().tolist()
                 ep_train_ic = ic_er[0] / ic_er[1] if ic_er[1] > 0.0 else None
                 ep_erank = ic_er[2] / ic_er[3] if ic_er[3] > 0.0 else None
+            if conv_ctrl is not None:
                 ctrl_out = conv_ctrl.step_epoch(
                     val_rank_ic=val_ic,
                     val_icir=val_icir,
                     val_crps=val_crps,
                     train_rank_ic=ep_train_ic,
-                    train_loss=float(np.mean(ep_loss)) if ep_loss else None,
-                    grad_norm=float(np.mean(ep_gnorm)) if ep_gnorm else None,
+                    train_loss=ep_train_loss,
+                    grad_norm=ep_gnorm_mean,
                     erank=ep_erank,
                     hidden_dim=hidden_dim_val,
                     val_score_override=val_score,
@@ -1436,6 +1440,11 @@ def _train_dfl_model(
                 famo=famo,
                 val_score=val_score,
                 best_val_score=best_val_score,
+                train_loss=ep_train_loss,
+                grad_norm=ep_gnorm_mean,
+                erank=ep_erank,
+                val_crps=val_crps,
+                lr_mult=float(conv_ctrl._last_lr_mult) if conv_ctrl is not None else 1.0,
                 conv_ctrl_state=conv_ctrl.state_dict() if conv_ctrl is not None else None,
                 weight_ema_state=swa_state_dict_cpu(weight_ema),
                 extra_state=dict(
@@ -1449,15 +1458,12 @@ def _train_dfl_model(
                 ),
                 epoch_extra=dict(
                     val_icir=val_icir,
-                    val_crps=val_crps,
                     val_net_sharpe=val_sr,
                     train_rank_ic=ep_train_ic,
-                    erank=ep_erank,
                     steps_executed=int(step_in_ep),
                     dfl_to_floor_triggered=bool(dfl_to_floor_ep),
                     phase=str(conv_ctrl.phase) if conv_ctrl is not None else "fixed",
                     in_warmdown=bool(conv_ctrl.in_warmdown) if conv_ctrl is not None else False,
-                    lr_mult=float(conv_ctrl._last_lr_mult) if conv_ctrl is not None else 1.0,
                     wd_mult=float(conv_ctrl._last_wd_mult) if conv_ctrl is not None else 1.0,
                 ),
             )

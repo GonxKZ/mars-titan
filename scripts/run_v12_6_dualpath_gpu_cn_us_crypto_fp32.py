@@ -395,6 +395,7 @@ def _train_one_dualpath(
         weight_ema, swa_mode = build_v14_swa_tracker(
             model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
         )
+    if use_adaptive_wsd or hooks is not None:
         rank_probe = HiddenRankFloorRegularizer().to(device)
     is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
 
@@ -606,7 +607,7 @@ def _train_one_dualpath(
                         loss_comps["proper_prob"] = pcal["prob_loss"]
                 if hooks is not None:
                     hooks.on_loss("train", loss, loss_comps)
-                if use_adaptive_wsd:
+                if use_adaptive_wsd or hooks is not None:
                     with torch.no_grad():
                         ld = loss.detach().float()
                         l_ok = torch.isfinite(ld)
@@ -646,7 +647,7 @@ def _train_one_dualpath(
                         if isinstance(g_norm, torch.Tensor)
                         else math.isfinite(float(g_norm))
                     )
-                    if use_adaptive_wsd and isinstance(g_norm, torch.Tensor):
+                    if (use_adaptive_wsd or hooks is not None) and isinstance(g_norm, torch.Tensor):
                         gf = g_norm.detach().float()
                         g_ok = torch.isfinite(gf)
                         ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
@@ -693,7 +694,7 @@ def _train_one_dualpath(
                     if isinstance(g_norm, torch.Tensor)
                     else math.isfinite(float(g_norm))
                 )
-                if use_adaptive_wsd and isinstance(g_norm, torch.Tensor):
+                if (use_adaptive_wsd or hooks is not None) and isinstance(g_norm, torch.Tensor):
                     gf = g_norm.detach().float()
                     g_ok = torch.isfinite(gf)
                     ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
@@ -753,7 +754,11 @@ def _train_one_dualpath(
             val_crps = val_crps_raw if (not val_invalid) else None
             vs = _snapshot_gpu_vram(device)
 
-            if conv_ctrl is not None:
+            ep_train_loss: float | None = None
+            ep_train_ic: float | None = None
+            ep_erank: float | None = None
+            ep_gnorm: float | None = None
+            if conv_ctrl is not None or hooks is not None:
                 st_vec = (
                     torch.stack(
                         [
@@ -774,6 +779,8 @@ def _train_one_dualpath(
                 ep_train_ic = st_vec[2] / st_vec[3] if st_vec[3] > 0.0 else None
                 ep_erank = st_vec[4] / st_vec[5] if st_vec[5] > 0.0 else None
                 ep_gnorm = st_vec[6] / st_vec[7] if st_vec[7] > 0.0 else None
+
+            if conv_ctrl is not None:
                 ctrl_out = conv_ctrl.step_epoch(
                     val_rank_ic=val_ic,
                     val_icir=val_icir,
@@ -824,6 +831,11 @@ def _train_one_dualpath(
                     famo=famo,
                     val_score=val_score,
                     best_val_score=best_val_score,
+                    train_loss=ep_train_loss,
+                    grad_norm=ep_gnorm,
+                    erank=ep_erank,
+                    val_crps=val_crps,
+                    lr_mult=float(conv_ctrl._last_lr_mult),
                     conv_ctrl_state=conv_ctrl.state_dict(),
                     weight_ema_state=swa_state_dict_cpu(weight_ema),
                     extra_state=dict(
@@ -835,13 +847,10 @@ def _train_one_dualpath(
                     ),
                     epoch_extra=dict(
                         val_icir=val_icir,
-                        val_crps=val_crps,
                         train_rank_ic=ep_train_ic,
-                        erank=ep_erank,
                         steps_executed=int(step_in_ep),
                         phase=str(conv_ctrl.phase),
                         in_warmdown=bool(conv_ctrl.in_warmdown),
-                        lr_mult=float(conv_ctrl._last_lr_mult),
                         wd_mult=float(conv_ctrl._last_wd_mult),
                     ),
                 )
@@ -881,7 +890,18 @@ def _train_one_dualpath(
                     model=model,
                     optimizer=opt,
                     famo=famo,
+                    train_loss=ep_train_loss,
+                    grad_norm=ep_gnorm,
+                    erank=ep_erank,
+                    val_crps=val_crps,
+                    lr_mult=1.0,
                     extra_state=dict(best_ckpt_sha256=best_ckpt_sha256),
+                    epoch_extra=dict(
+                        val_icir=val_icir,
+                        train_rank_ic=ep_train_ic,
+                        steps_executed=int(step_in_ep),
+                        phase="fixed",
+                    ),
                 )
                 if converged:
                     stop_reason = "patience"

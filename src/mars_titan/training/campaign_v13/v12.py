@@ -386,6 +386,11 @@ class V12Hooks:
         famo: Any,
         val_score: float | None = None,
         best_val_score: float | None = None,
+        train_loss: float | None = None,
+        grad_norm: float | None = None,
+        erank: float | None = None,
+        val_crps: float | None = None,
+        lr_mult: float | None = None,
         conv_ctrl_state: dict[str, Any] | None = None,
         weight_ema_state: dict[str, Any] | None = None,
         extra_state: dict[str, Any] | None = None,
@@ -429,11 +434,22 @@ class V12Hooks:
         if extra_state is not None:
             payload["extra_state"] = extra_state
         self._save(self.last_path, payload)
+        ex_ep = dict(epoch_extra or {})
+        eff_train_loss = ex_ep.get("train_loss") if train_loss is None else train_loss
+        eff_grad_norm = ex_ep.get("grad_norm") if grad_norm is None else grad_norm
+        eff_erank = ex_ep.get("erank") if erank is None else erank
+        eff_val_crps = ex_ep.get("val_crps") if val_crps is None else val_crps
+        eff_lr_mult = ex_ep.get("lr_mult", 1.0) if lr_mult is None else lr_mult
         ep_kwargs: dict[str, Any] = dict(
             candidate=self.candidate,
             stage="train",
             epoch=int(epoch),
             epoch_seconds=epoch_s,
+            train_loss=float(eff_train_loss) if eff_train_loss is not None else None,
+            grad_norm=float(eff_grad_norm) if eff_grad_norm is not None else None,
+            erank=float(eff_erank) if eff_erank is not None else None,
+            val_crps=float(eff_val_crps) if eff_val_crps is not None else None,
+            lr_mult=float(eff_lr_mult) if eff_lr_mult is not None else 1.0,
             val_rank_ic=float(val_ic),
             val_score=eff_val_score,
             best_val_score=eff_best_score,
@@ -442,8 +458,8 @@ class V12Hooks:
             optimizer_steps=ctx.steps.steps_in_phase("train"),
             natural_stop=bool(converged),
         )
-        if epoch_extra:
-            for k, v in epoch_extra.items():
+        if ex_ep:
+            for k, v in ex_ep.items():
                 if k not in ep_kwargs:
                     ep_kwargs[k] = v
         ctx.epoch_record(**ep_kwargs)

@@ -269,8 +269,13 @@ def test_family_job_runs_the_real_trainer_and_reports_real_work(
     assert "recursive_core" in train_steps[-1]["grad_norm_blocks"]
     assert any(key.startswith("MMARRSMultiTaskLoss/") for key in train_steps[-1]["loss"])
     epochs = read_stream(paths.telemetry_dir, "epochs-w0")
-    assert [e["epoch"] for e in epochs] == list(range(1, rec["epochs_run"] + 1))
-    assert all(e["val_rank_ic"] is not None and e["erank"] is not None for e in epochs)
+    train_epochs = [e for e in epochs if e.get("stage", "train") == "train"]
+    pretrain_epochs = [e for e in epochs if e.get("stage") == "pretrain"]
+    assert [e["epoch"] for e in train_epochs] == list(range(1, rec["epochs_run"] + 1))
+    assert all(e["val_rank_ic"] is not None and e["erank"] is not None for e in train_epochs)
+    assert len(pretrain_epochs) >= 1 and all(
+        e.get("train_jepa_loss") is not None for e in pretrain_epochs
+    )
     assert queue.state(job.job_id)["chosen_width"] == 32
 
 
@@ -299,7 +304,11 @@ def test_family_job_pauses_at_an_epoch_boundary_and_resumes_from_its_checkpoint(
     assert second["optimizer_steps_total"] == 24
     assert second["optimizer_steps"].get("pretrain", 0) == 0  # the saved pre-training is reused
     assert second["candidates"]["32"]["jepa"]["pretrain_epochs_run"] >= 1
-    epochs = [e["epoch"] for e in read_stream(paths2.telemetry_dir, "epochs-w0")]
+    epochs = [
+        e["epoch"]
+        for e in read_stream(paths2.telemetry_dir, "epochs-w0")
+        if e.get("stage", "train") == "train"
+    ]
     assert epochs == [1, 2, 3]
 
 
@@ -531,7 +540,11 @@ def test_v12_7_pauses_at_epoch_boundary_and_resumes_from_checkpoint(
     assert {"total", "dfl_loss", "huber_anchor", "gib_loss", "task/rank_ic"} <= set(
         steps[-1]["loss"]
     )
-    epochs = [e["epoch"] for e in read_stream(paths2.telemetry_dir, "epochs-w0")]
+    epochs = [
+        e["epoch"]
+        for e in read_stream(paths2.telemetry_dir, "epochs-w0")
+        if e.get("stage", "train") == "train"
+    ]
     assert epochs == [1, 2, 3]
 
 
