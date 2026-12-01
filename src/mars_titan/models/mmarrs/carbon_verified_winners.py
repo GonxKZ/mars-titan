@@ -1129,13 +1129,29 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
 
     def _ensure_param_state(self, p: Tensor) -> dict[str, Any]:
         st = self.state[p]
+        dev = p.device
         if not st:
-            st["step"] = torch.zeros((), device=p.device, dtype=torch.float32)
+            st["step"] = torch.zeros((), device=dev, dtype=torch.float32)
             st["z"] = p.detach().clone()
             st["x"] = p.detach().clone()
             st["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
             st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-            st["lr_sum"] = torch.zeros((), device=p.device, dtype=torch.float32)
+            st["lr_sum"] = torch.zeros((), device=dev, dtype=torch.float32)
+        else:
+            # PyTorch Optimizer.load_state_dict() intentionally leaves 0-D scalar tensors on CPU;
+            # align scalar counters and any mismatched state tensors back onto `p.device`.
+            for k in ("step", "lr_sum"):
+                val = st.get(k)
+                if val is None:
+                    st[k] = torch.zeros((), device=dev, dtype=torch.float32)
+                elif not isinstance(val, Tensor):
+                    st[k] = torch.full((), float(val), device=dev, dtype=torch.float32)
+                elif val.device != dev or val.dtype != torch.float32:
+                    st[k] = val.to(device=dev, dtype=torch.float32)
+            for k in ("z", "x", "exp_avg", "exp_avg_sq"):
+                val = st.get(k)
+                if isinstance(val, Tensor) and val.device != dev:
+                    st[k] = val.to(device=dev)
         return st
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -1154,6 +1170,27 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             self._base_optimizer.load_state_dict(state_dict)
             return
         super().load_state_dict(state_dict)
+        # Re-home EVERY state tensor (including 0-D `step` / `lr_sum` left on CPU by PyTorch's
+        # Optimizer.load_state_dict) onto `p.device` and retire cached Triton pointer tables.
+        for group in self.param_groups:
+            for p in group["params"]:
+                st = self.state.get(p)
+                if not st:
+                    continue
+                dev = p.device
+                for k, v in list(st.items()):
+                    if isinstance(v, Tensor):
+                        if k in ("step", "lr_sum"):
+                            if v.device != dev or v.dtype != torch.float32:
+                                st[k] = v.to(device=dev, dtype=torch.float32)
+                        elif v.device != dev:
+                            st[k] = v.to(device=dev)
+                    elif k in ("step", "lr_sum"):
+                        st[k] = torch.full((), float(v), device=dev, dtype=torch.float32)
+        if self._triton_topo_cache:
+            from mars_titan.models.mmarrs.fused_opt_triton_fp32 import _clear_topo_cache
+
+            _clear_topo_cache(self._triton_topo_cache)
 
     @torch.no_grad()
     def eval(self) -> None:
@@ -1609,8 +1646,8 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 # 2. Vectorized Schedule-Free scalar math across ALL tensors in ONE 1D vector
                 step_ts = [st["step"] for st in sts_b]
                 lrsum_ts = [st["lr_sum"] for st in sts_b]
-                steps_vec = torch.stack(step_ts).to(dtype=calc_dt)
-                lrsums_vec = torch.stack(lrsum_ts).to(dtype=calc_dt)
+                steps_vec = torch.stack(step_ts).to(device=dev, dtype=calc_dt)
+                lrsums_vec = torch.stack(lrsum_ts).to(device=dev, dtype=calc_dt)
                 lr_base_vec = self._cached_1d_vec(tuple(lrs_b), device=dev, dtype=calc_dt)
                 wu_vec = self._cached_1d_vec(tuple(warmups_b), device=dev, dtype=calc_dt)
 

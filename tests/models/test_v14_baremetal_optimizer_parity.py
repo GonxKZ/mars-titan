@@ -854,3 +854,155 @@ def test_cuda_triton_async_backlog_zero_sync_no_dma_ring_corruption(
     FactoredCautiousAdamWFP32([p_empty]).step()
     CautiousOrthoGradOptimizerWrapper([p_empty]).step()
     torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for checkpoint resume")
+def test_cuda_triton_cpu_checkpoint_load_state_dict_resume_parity_and_asam(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU checkpoint `load_state_dict` onto CUDA must keep 0-D scalars on GPU + Triton path."""
+    import io
+
+    import mars_titan.models.mmarrs.fused_opt_triton_fp32 as fot
+    from mars_titan.models.mmarrs.wave4_innovations_sota import PeriodicASAMController
+
+    assert fot.HAS_FUSED_OPT_TRITON
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(31415)
+
+    shapes = [(64, 64), (64, 48), (64,)]
+
+    for kind in ("COG", "COG_FALLBACK", "FCAW"):
+        ps_cont = [nn.Parameter(torch.randn(s, device="cuda", dtype=torch.float32)) for s in shapes]
+        ps_res = [nn.Parameter(p.detach().clone()) for p in ps_cont]
+
+        def _make(ps: list[nn.Parameter], *, k_mode: str = kind) -> Any:
+            if k_mode in ("COG", "COG_FALLBACK"):
+                return CautiousOrthoGradOptimizerWrapper(
+                    [
+                        {"params": ps[:2], "lr": 1e-3, "weight_decay": 1e-2, "use_orthograd": True},
+                        {"params": ps[2:], "lr": 5e-4, "weight_decay": 0.0, "use_orthograd": False},
+                    ],
+                    use_orthograd=True,
+                    use_cautious=True,
+                    cautious_wd=True,
+                    warmup_steps=4,
+                )
+            return FactoredCautiousAdamWFP32(
+                [
+                    {"params": ps[:2], "lr": 1e-3, "weight_decay": 1e-2},
+                    {"params": ps[2:], "lr": 5e-4, "weight_decay": 0.0},
+                ]
+            )
+
+        opt_cont = _make(ps_cont)
+        opt_pre = _make(ps_res)
+
+        # Warm up 3 steps before saving checkpoint to CPU (simulating run_stretch / relay resume)
+        for _ in range(3):
+            for pc, pr in zip(ps_cont, ps_res, strict=True):
+                g = torch.randn_like(pc) * 0.05
+                pc.grad = g.clone()
+                pr.grad = g.clone()
+            opt_cont.step()
+            opt_pre.step()
+        torch.cuda.synchronize()
+
+        # Save model + optimizer state_dict and reload with map_location="cpu" (PyTorch leaves
+        # 0-D scalar tensors on CPU unless load_state_dict re-homes them!)
+        buf = io.BytesIO()
+        torch.save({"params": [p.detach().cpu() for p in ps_res], "opt": opt_pre.state_dict()}, buf)
+        buf.seek(0)
+        ckpt = torch.load(buf, map_location="cpu", weights_only=False)
+
+        ps_reloaded = [
+            nn.Parameter(t.to(device="cuda", dtype=torch.float32)) for t in ckpt["params"]
+        ]
+        opt_resumed = _make(ps_reloaded)
+        opt_resumed.load_state_dict(ckpt["opt"])
+
+        # 1. Every state tensor (explicitly 0-D `step` & `lr_sum`) MUST be on CUDA!
+        for p in ps_reloaded:
+            st = opt_resumed.state[p]
+            assert st["step"].is_cuda and st["step"].dtype == torch.float32
+            if "lr_sum" in st:
+                assert st["lr_sum"].is_cuda and st["lr_sum"].dtype == torch.float32
+
+        # 2. Verify Triton path stays active after resume (and fallback path also never crashes)
+        triton_calls = 0
+        with monkeypatch.context() as mp:
+            if kind == "COG":
+                orig_cog = fot.fused_cautious_orthograd_step_triton
+
+                def _spy_cog(*args: Any, _fn: Any = orig_cog, **kwargs: Any) -> None:
+                    nonlocal triton_calls
+                    triton_calls += 1
+                    _fn(*args, **kwargs)
+
+                mp.setattr(fot, "fused_cautious_orthograd_step_triton", _spy_cog)
+            elif kind == "FCAW":
+                orig_fcaw = fot.fused_factored_cautious_adamw_step_triton
+
+                def _spy_fcaw(*args: Any, _fn: Any = orig_fcaw, **kwargs: Any) -> None:
+                    nonlocal triton_calls
+                    triton_calls += 1
+                    _fn(*args, **kwargs)
+
+                mp.setattr(fot, "fused_factored_cautious_adamw_step_triton", _spy_fcaw)
+            else:
+                mp.setattr(fot, "HAS_FUSED_OPT_TRITON", False)
+
+            for k in range(5):
+                for grp_c, grp_r in zip(
+                    opt_cont.param_groups, opt_resumed.param_groups, strict=True
+                ):
+                    new_lr = float(grp_c["lr"]) * (1.0 + 0.05 * k)
+                    grp_c["lr"] = new_lr
+                    grp_r["lr"] = new_lr
+                for pc, pr in zip(ps_cont, ps_reloaded, strict=True):
+                    g = torch.randn_like(pc) * 0.05
+                    pc.grad = g.clone()
+                    pr.grad = g.clone()
+                opt_cont.step()
+                opt_resumed.step()
+
+        torch.cuda.synchronize()
+        if kind in ("COG", "FCAW"):
+            assert triton_calls == 10, (
+                f"{kind} dropped off Triton path after CPU ckpt resume: calls={triton_calls} != 10"
+            )
+        for pc, pr in zip(ps_cont, ps_reloaded, strict=True):
+            torch.testing.assert_close(pr.detach(), pc.detach(), atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(opt_resumed.state[pr]["step"], opt_cont.state[pc]["step"])
+
+    # 3. Exact production PeriodicASAMController + CautiousOrthoGrad resume smoke (f1 crash repro)
+    model = nn.Sequential(nn.Linear(32, 64), nn.SiLU(), nn.Linear(64, 16)).to("cuda")
+    opt_asam = CautiousOrthoGradOptimizerWrapper(model.parameters(), lr=1e-3, warmup_steps=2)
+    ctrl = PeriodicASAMController(opt_asam, rho=0.05, period_k=2)
+    x = torch.randn(16, 32, device="cuda", dtype=torch.float32)
+    for _ in range(2):
+        opt_asam.zero_grad(set_to_none=True)
+        model(x).square().mean().backward()
+        if ctrl.first_step():
+            opt_asam.zero_grad(set_to_none=True)
+            model(x).square().mean().backward()
+        ctrl.second_step()
+    buf_a = io.BytesIO()
+    torch.save(opt_asam.state_dict(), buf_a)
+    buf_a.seek(0)
+    opt_asam.load_state_dict(torch.load(buf_a, map_location="cpu", weights_only=False))
+    # Also simulate raw manual CPU scalar assignment to test _ensure_param_state fallback defense!
+    first_p = next(iter(model.parameters()))
+    opt_asam.state[first_p]["step"] = opt_asam.state[first_p]["step"].cpu()
+    opt_asam.state[first_p]["lr_sum"] = opt_asam.state[first_p]["lr_sum"].cpu()
+    for _ in range(3):
+        opt_asam.zero_grad(set_to_none=True)
+        model(x).square().mean().backward()
+        if ctrl.first_step():
+            opt_asam.zero_grad(set_to_none=True)
+            model(x).square().mean().backward()
+        ctrl.second_step()
+    torch.cuda.synchronize()
+    assert opt_asam.state[first_p]["step"].is_cuda
+    assert float(opt_asam.state[first_p]["step"].item()) == 5.0

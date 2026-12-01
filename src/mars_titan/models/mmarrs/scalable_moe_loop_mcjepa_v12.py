@@ -704,14 +704,15 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
 
     def _init_param_state(self, p: torch.Tensor) -> dict[str, Any]:
         st = self.state[p]
+        dev = p.device
         if not st:
-            st["step"] = torch.zeros((), device=p.device, dtype=torch.float32)
+            st["step"] = torch.zeros((), device=dev, dtype=torch.float32)
             st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
             if p.ndim >= 2 and min(p.shape) >= 32:
                 st["factored"] = True
-                st["v_row"] = torch.zeros(p.shape[:-1], device=p.device, dtype=torch.float32)
+                st["v_row"] = torch.zeros(p.shape[:-1], device=dev, dtype=torch.float32)
                 st["v_col"] = torch.zeros(
-                    p.shape[:-2] + (p.shape[-1],), device=p.device, dtype=torch.float32
+                    p.shape[:-2] + (p.shape[-1],), device=dev, dtype=torch.float32
                 )
             else:
                 st["factored"] = False
@@ -719,10 +720,38 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
         else:
             step_val = st.get("step", 0.0)
             if not isinstance(step_val, torch.Tensor):
-                st["step"] = torch.tensor(float(step_val), device=p.device, dtype=torch.float32)
-            elif step_val.device != p.device or step_val.dtype != torch.float32:
-                st["step"] = step_val.to(device=p.device, dtype=torch.float32)
+                st["step"] = torch.full((), float(step_val), device=dev, dtype=torch.float32)
+            elif step_val.device != dev or step_val.dtype != torch.float32:
+                st["step"] = step_val.to(device=dev, dtype=torch.float32)
+            for k in ("exp_avg", "exp_avg_sq", "v_row", "v_col"):
+                val = st.get(k)
+                if isinstance(val, torch.Tensor) and val.device != dev:
+                    st[k] = val.to(device=dev)
         return st
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        # Re-home EVERY state tensor (explicitly including 0-D `step` left on CPU by PyTorch's
+        # Optimizer.load_state_dict) onto `p.device` and retire cached Triton pointer tables.
+        for group in self.param_groups:
+            for p in group["params"]:
+                st = self.state.get(p)
+                if not st:
+                    continue
+                dev = p.device
+                for k, v in list(st.items()):
+                    if isinstance(v, torch.Tensor):
+                        if k == "step":
+                            if v.device != dev or v.dtype != torch.float32:
+                                st[k] = v.to(device=dev, dtype=torch.float32)
+                        elif v.device != dev:
+                            st[k] = v.to(device=dev)
+                    elif k == "step":
+                        st[k] = torch.full((), float(v), device=dev, dtype=torch.float32)
+        if self._triton_topo_cache:
+            from mars_titan.models.mmarrs.fused_opt_triton_fp32 import _clear_topo_cache
+
+            _clear_topo_cache(self._triton_topo_cache)
 
     def _step_single(
         self,

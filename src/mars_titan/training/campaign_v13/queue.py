@@ -182,11 +182,15 @@ class JobQueue:
                         continue
                     if state.get("deferred_session") == self.session_id:
                         continue  # paused by its own trainer: it continues in the next relay
-                    if job.exclusive and active:
-                        continue
                     needed = job.params.get("after")
                     if needed in by_id and self.state(needed)["status"] not in FINAL_STATUSES:
                         continue  # e.g. an ablation waits for its baseline (and its width)
+                    if job.exclusive and active:
+                        # Drain sibling workers instead of starving the highest-priority exclusive
+                        # job (e.g. L_1_1B / XL_4B scale ladder) behind lower-priority jobs!
+                        if not candidates:
+                            return None
+                        continue
                     candidates.append(job)
                 if not candidates:
                     return None

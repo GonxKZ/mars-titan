@@ -131,21 +131,27 @@ def test_only_filter_and_arm_preference_stay_inside_the_top_tier(tmp_path: Path)
 
 
 def test_exclusive_jobs_wait_for_an_idle_gpu_and_block_other_claims(tmp_path: Path) -> None:
-    jobs = _jobs(3)
-    jobs[1] = J.JobSpec(**{**jobs[1].to_dict(), "exclusive": True})
+    jobs = _jobs(4)
+    jobs[2] = J.JobSpec(**{**jobs[2].to_dict(), "exclusive": True})
     queue = JobQueue(tmp_path, session_id="s1")
     queue.sync(jobs)
+    # Jobs ahead of the exclusive job still run in parallel across workers
     first = queue.claim_next("w0")
     assert first is not None and first.order == 0
-    other = queue.claim_next("w1")
-    assert other is not None and other.order == 2  # the exclusive job is skipped while busy
+    second = queue.claim_next("w1")
+    assert second is not None and second.order == 1
+    # Once job 2 (exclusive) is the highest-priority pending job, finishing workers MUST drain
+    # (return None) instead of starving it behind lower-priority job 3!
     queue.release(first.job_id, "done")
-    assert queue.claim_next("w0") is None  # still busy with job 2
-    queue.release(other.job_id, "done")
+    assert queue.claim_next("w0") is None  # draining while w1 finishes job 1
+    queue.release(second.job_id, "done")
     exclusive = queue.claim_next("w0")
-    assert exclusive is not None and exclusive.order == 1
-    assert queue.claim_next("w1") is None
+    assert exclusive is not None and exclusive.order == 2
+    assert queue.claim_next("w1") is None  # exclusive job blocks sibling claims
     queue.release(exclusive.job_id, "done")
+    after = queue.claim_next("w1")
+    assert after is not None and after.order == 3
+    queue.release(after.job_id, "done")
 
 
 def test_failed_jobs_can_be_reopened_and_states_survive_a_new_plan(tmp_path: Path) -> None:
