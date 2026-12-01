@@ -14,6 +14,7 @@ Strict IEEE `FP32` (`allow_tf32=False, autocast=False`, `< 2024` seal), saving c
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import gc
 import gzip
@@ -224,6 +225,7 @@ def _train_one_dualpath(
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
+    cfg_p = out_dir / "checkpoints" / f"{rid}.config.json"
     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
 
     if splits is None:
@@ -282,6 +284,38 @@ def _train_one_dualpath(
             best_val_ic = float(resumed["best_val_ic"])
             best_ep = int(resumed["best_epoch"])
             no_imp = int(resumed["no_improve"])
+
+    cfg_dict = dataclasses.asdict(cfg)
+    cfg_payload = {
+        "trainer": "v12_6",
+        "record_id": rid,
+        "market": market,
+        "dataset_arm": dataset_arm,
+        "seed": int(seed),
+        "d_in": int(d_in),
+        "d_macro": int(d_macro),
+        "d_mem_proj": 32,
+        "drop_path": 0.04,
+        "base_lr": 3.5e-4,
+        "deep_wd": 5e-4,
+        "linear_wd": 2e-2,
+        "min_epochs": int(min_epochs),
+        "max_epochs": int(max_epochs),
+        "patience": int(patience),
+        "pool_sessions": int(pool_sessions),
+        "model_config": cfg_dict,
+        "precision": "fp32_strict",
+    }
+    cfg_text = json.dumps(cfg_payload, indent=2, sort_keys=True) + "\n"
+    cfg_tmp = cfg_p.with_name(cfg_p.name + ".tmp")
+    cfg_tmp.write_text(cfg_text, encoding="utf-8")
+    os.replace(cfg_tmp, cfg_p)
+    if hooks is not None and getattr(hooks, "ckpt_dir", None) is not None:
+        hook_cfg = Path(hooks.ckpt_dir) / "config.json"
+        hook_cfg.parent.mkdir(parents=True, exist_ok=True)
+        hook_tmp = hook_cfg.with_name(hook_cfg.name + ".tmp")
+        hook_tmp.write_text(cfg_text, encoding="utf-8")
+        os.replace(hook_tmp, hook_cfg)
 
     for ep in range(start_ep, max_epochs + 1):
         model.train()
@@ -431,6 +465,8 @@ def _train_one_dualpath(
         "posttrain_metrics": pm,
         "pre_npz_sha256": _sha256_file(pre_npz),
         "post_npz_sha256": post_res["npz_sha256"],
+        "config": cfg_dict,
+        "config_path": str(cfg_p),
     }
     if hooks is not None:
         rec["stop_reason"] = stop_reason

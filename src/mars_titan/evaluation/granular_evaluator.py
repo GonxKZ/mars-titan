@@ -38,6 +38,15 @@ DEFAULT_SURVIVORSHIP_DISCLOSURE = (
     "UNVERIFIED_COHORT_SURVIVORSHIP_CHECK_REQUIRED: co-gate with liquid top-third stratification."
 )
 _Z_05 = 1.6448536269514722
+# Exact analytical E[min(Z^2, chi2_{1, 0.95})] for Z ~ N(0, 1) (s = Phi^{-1}(0.975) = 1.959964).
+# Normalizes cross-sectional 95%-winsorized z_i^2 to E = 1.0 while remaining strictly
+# scale-equivariant (zero masking of narrow/wide quantile miscalibration).
+_Z_025 = 1.959963984540054
+_CHI2_1_WIN95_MEAN = (
+    0.95
+    - 2.0 * _Z_025 * math.exp(-0.5 * _Z_025 * _Z_025) / math.sqrt(2.0 * math.pi)
+    + 0.05 * _Z_025 * _Z_025
+)
 
 # Single centralized institutional market execution & cost profile shared across all evaluators,
 # certifiers, and aligners (eliminates 5x $10M vs $50M AUM mismatch and CRYPTO->US coercion).
@@ -589,6 +598,7 @@ def _compute_portfolio_var05_backtest(
 
     n_obs_port = 0
     ewma_port_var = 0.0
+    ewma_cost = 0.0
     std_resids_hist: list[float] = []
 
     port_viol_list: list[bool] = []
@@ -606,7 +616,10 @@ def _compute_portfolio_var05_backtest(
         )
         r_p = float(np.dot(wt_s, y_s)) - cost_s
         c_s = q50[lo:hi]
-        mu_p = float(np.dot(wt_s, c_s))
+        # Causal expected cost from <= t-1 EWMA state: aligns net mu_p with net r_p without
+        # lookahead from session-t realized limit-lock costs, while preserving sensitivity to
+        # unexpected cost surges (liquidity/turnover shocks).
+        mu_p = float(np.dot(wt_s, c_s)) - ewma_cost
         sd_left = np.maximum(c_s - q05[lo:hi], 1e-8) / _Z_05
         if q95 is not None:
             sd_right = np.maximum(q95[lo:hi] - c_s, 1e-8) / _Z_05
@@ -675,8 +688,16 @@ def _compute_portfolio_var05_backtest(
         if breached:
             port_excess_list.append(r_p - var05_p)
 
-        # Actualizaciones causales post-observación de sesión `s_idx`
-        if sigma_p > 1e-12 and math.isfinite(r_p - mu_p):
+        # Actualizaciones causales post-observación de sesión `s_idx`.
+        # Excluir sesión de arranque sin covarianza estimada (s=0 con kappa=1 / sigma_indep)
+        # evita contaminar skew/kurtosis de Cornish-Fisher con un outlier espurio de warmup.
+        has_cov_est = (
+            resolved_mode in ("explicit_factor", "independent")
+            or (resolved_mode == "causal_factor_ewma" and n_obs_fac > 0)
+            or (resolved_mode == "causal_corr_ewma" and n_obs_corr > 0)
+            or (resolved_mode == "ewma_portfolio" and n_obs_port > 0)
+        )
+        if has_cov_est and sigma_p > 1e-12 and math.isfinite(r_p - mu_p):
             std_resids_hist.append((r_p - mu_p) / sigma_p)
         if resolved_mode == "causal_factor_ewma" and b_aug is not None:
             e_s = y_s - c_s
@@ -706,7 +727,12 @@ def _compute_portfolio_var05_backtest(
             u_s = r_p - mu_p
             e_s = y_s - c_s
             z_p_sq = (u_s * u_s) / sigma_indep_sq
-            z_asset_sq = float(np.mean((e_s * e_s) / np.maximum(sd_dir * sd_dir, 1e-16)))
+            z_i_sq = (e_s * e_s) / np.maximum(sd_dir * sd_dir, 1e-16)
+            if z_i_sq.size >= 20:
+                z_cap = float(np.quantile(z_i_sq, 0.95))
+                z_asset_sq = float(np.mean(np.minimum(z_i_sq, z_cap))) / _CHI2_1_WIN95_MEAN
+            else:
+                z_asset_sq = float(np.mean(z_i_sq))
             alpha_w = max(1.0 - var_ewma_decay, 1.0 / float(n_obs_corr + 1))
             ewma_num = (1.0 - alpha_w) * ewma_num + alpha_w * z_p_sq
             ewma_den = (1.0 - alpha_w) * ewma_den + alpha_w * z_asset_sq
@@ -716,6 +742,8 @@ def _compute_portfolio_var05_backtest(
             alpha_w = max(1.0 - var_ewma_decay, 1.0 / float(n_obs_port + 1))
             ewma_port_var = (1.0 - alpha_w) * ewma_port_var + alpha_w * (u_s * u_s)
             n_obs_port += 1
+        if costs_arr is not None:
+            ewma_cost = var_ewma_decay * ewma_cost + (1.0 - var_ewma_decay) * cost_s
 
     return np.asarray(port_viol_list, dtype=bool), port_excess_list, resolved_mode
 

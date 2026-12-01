@@ -15,6 +15,7 @@ Trains on NVIDIA DGX GB10 (`sm_121`, `allow_tf32=False`, `autocast=False`, `< 20
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import gc
 import gzip
@@ -347,6 +348,7 @@ def _train_one_v12_5(
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
+    cfg_p = out_dir / "checkpoints" / f"{rid}.config.json"
     ckpt_p.parent.mkdir(parents=True, exist_ok=True)
 
     # Automatic fail-safe resume: reuse already-completed canonical NPZs from prior run
@@ -399,6 +401,37 @@ def _train_one_v12_5(
     groups, p_diag = compute_completep_param_groups(model, n_train_obs=n_obs)
     if hooks is not None:
         hooks.on_model(model, rid=rid, diag=p_diag)
+
+    cfg_dict = dataclasses.asdict(cfg)
+    cfg_payload = {
+        "trainer": "v12_5",
+        "record_id": rid,
+        "tag": tag,
+        "market": market,
+        "dataset_arm": dataset_arm,
+        "seed": int(seed),
+        "d_in": int(d_in),
+        "d_macro": int(d_macro),
+        "mcjepa_epochs": int(mcjepa_epochs),
+        "min_epochs": int(min_epochs),
+        "max_epochs": int(max_epochs),
+        "patience": int(patience),
+        "pool_sessions": int(pool_sessions),
+        "drop_path": float(reg["drop_path"]),
+        "model_config": cfg_dict,
+        "adaptive_regularization": {k: float(v) for k, v in reg.items()},
+        "precision": "fp32_strict",
+    }
+    cfg_text = json.dumps(cfg_payload, indent=2, sort_keys=True) + "\n"
+    cfg_tmp = cfg_p.with_name(cfg_p.name + ".tmp")
+    cfg_tmp.write_text(cfg_text, encoding="utf-8")
+    os.replace(cfg_tmp, cfg_p)
+    if hooks is not None and getattr(hooks, "ckpt_dir", None) is not None:
+        hook_cfg = Path(hooks.ckpt_dir) / "config.json"
+        hook_cfg.parent.mkdir(parents=True, exist_ok=True)
+        hook_tmp = hook_cfg.with_name(hook_cfg.name + ".tmp")
+        hook_tmp.write_text(cfg_text, encoding="utf-8")
+        os.replace(hook_tmp, hook_cfg)
 
     print(
         f"[V12.5][START] {rid} | total={p_diag['total_params_m']}M "
@@ -635,6 +668,8 @@ def _train_one_v12_5(
         "pre_npz_sha256": _sha256_file(pre_npz),
         "post_npz_sha256": post_res["npz_sha256"],
         "ckpt_sha256": _sha256_file(ckpt_p),
+        "config": cfg_dict,
+        "config_path": str(cfg_p),
     }
     if hooks is not None:
         rec["seed"] = seed

@@ -203,9 +203,7 @@ def test_p0_5_exact_empirical_dsr_parity_with_backtest_overfitting_and_pbo_safet
         skewness=st0["skewness"],
         kurtosis=st0["kurtosis"],
     )
-    ge_out = ge.deflated_sharpe_ratio(
-        ret_mat[:, 0], n_trials=n_strats, trial_sharpes=trial_srs
-    )
+    ge_out = ge.deflated_sharpe_ratio(ret_mat[:, 0], n_trials=n_strats, trial_sharpes=trial_srs)
     assert ge_out["dsr"] == pytest.approx(bo_ref["probability"], abs=1e-10)
     assert ge_out["sr_threshold_session"] == pytest.approx(bo_ref["threshold"], abs=1e-10)
 
@@ -608,6 +606,110 @@ def test_p1_5_correlated_factor_oracle_passes_kupiec_pof_without_masking_miscali
         exposures=exposures[:hi_cut],
         portfolio_weights=weights[:hi_cut],
     )
-    assert rep_pref_a["dim4_uncertainty"]["var05_rate"] == rep_pref_b["dim4_uncertainty"][
-        "var05_rate"
-    ]
+    assert (
+        rep_pref_a["dim4_uncertainty"]["var05_rate"] == rep_pref_b["dim4_uncertainty"]["var05_rate"]
+    )
+
+
+def test_var05_causal_cost_ewma_winsorization_and_warmup_guard():
+    """Causal VaR05: <=t-1 EWMA cost alignment, scale-equivariant win95, and warmup CF guard."""
+    rng = np.random.default_rng(909)
+    sessions, assets, n_factors = 240, 80, 3
+    n = sessions * assets
+    bounds = [(s * assets, (s + 1) * assets) for s in range(sessions)]
+
+    exposures = np.empty((n, n_factors), dtype=np.float64)
+    exposures[:, 0] = rng.uniform(0.6, 1.4, size=n)
+    exposures[:, 1:] = rng.standard_normal((n, n_factors - 1))
+    sigma_f_diag = np.array([0.015, 0.010, 0.008], dtype=np.float64)
+    factor_cov = np.diag(sigma_f_diag**2)
+    idio_sd = rng.uniform(0.010, 0.015, size=n)
+    pred = rng.normal(0.0004, 0.002, size=n)
+    weights = np.full(n, 1.0 / assets, dtype=np.float64)
+
+    y = np.empty(n, dtype=np.float64)
+    marg_sd = np.empty(n, dtype=np.float64)
+    for s_idx, (lo, hi) in enumerate(bounds):
+        b_s = exposures[lo:hi]
+        f_ret = sigma_f_diag * rng.standard_normal(n_factors)
+        eps = idio_sd[lo:hi] * rng.standard_normal(hi - lo)
+        y[lo:hi] = pred[lo:hi] + b_s @ f_ret + eps
+        fac_var_i = np.einsum("ij,jk,ik->i", b_s, factor_cov, b_s)
+        marg_sd[lo:hi] = np.sqrt(fac_var_i + idio_sd[lo:hi] ** 2)
+        # Inject extreme 12-sigma idiosyncratic fat-tail outliers on 2 assets (2.5%) per session
+        # AND an extreme warmup positive shock on s=0 (+10x sigma_indep) to verify CF warmup guard!
+        if s_idx == 0:
+            y[lo:hi] = pred[lo:hi] + 0.06
+        else:
+            out_idx = rng.choice(hi - lo, size=2, replace=False)
+            signs = rng.choice([-1.0, 1.0], size=2)
+            y[lo + out_idx] += signs * 12.0 * marg_sd[lo + out_idx]
+
+    z_q = stats.norm.ppf(ge.QUANTILE_LEVELS_9)
+    q_oracle = pred[:, None] + marg_sd[:, None] * z_q[None, :]
+    q_narrow_35 = pred[:, None] + (0.35 * marg_sd)[:, None] * z_q[None, :]
+    q_narrow_10 = pred[:, None] + (0.10 * marg_sd)[:, None] * z_q[None, :]
+    steady_costs = np.full(sessions, 0.0010, dtype=np.float64)  # 10 bps/day steady cost
+
+    # 1) Scale-equivariant 95%-winsorized z_asset_sq + warmup guard + causal EWMA cost keeps
+    #    the outlier-contaminated oracle calibrated (Kupiec p > 0.05) despite 2.5% 12-sigma spikes.
+    viol_ok, _, mode_ok = ge._compute_portfolio_var05_backtest(
+        y_arr=y,
+        q05=q_oracle[:, 1],
+        q50=q_oracle[:, 4],
+        q95=q_oracle[:, 7],
+        w_all=weights,
+        bounds=bounds,
+        exposures=None,
+        factor_cov=None,
+        var_cov_mode="causal_corr_ewma",
+        var_ewma_decay=0.94,
+        session_costs=steady_costs,
+        tail_adjust=True,
+    )
+    assert mode_ok == "causal_corr_ewma"
+    kup_ok = ge.kupiec_pof_test(viol_ok, 0.05)
+    assert 0.02 <= float(kup_ok["rate"]) <= 0.09
+    assert float(kup_ok["p_value"]) > 0.05
+
+    # 2) Zero masking of miscalibrated narrow quantiles at BOTH 0.35x and 0.10x!
+    for q_bad in (q_narrow_35, q_narrow_10):
+        viol_bad, _, _ = ge._compute_portfolio_var05_backtest(
+            y_arr=y,
+            q05=q_bad[:, 1],
+            q50=q_bad[:, 4],
+            q95=q_bad[:, 7],
+            w_all=weights,
+            bounds=bounds,
+            exposures=None,
+            factor_cov=None,
+            var_cov_mode="causal_corr_ewma",
+            var_ewma_decay=0.94,
+            session_costs=steady_costs,
+            tail_adjust=True,
+        )
+        assert float(ge.kupiec_pof_test(viol_bad, 0.05)["p_value"]) < 0.01
+        assert float(ge.christoffersen_conditional_coverage_test(viol_bad, 0.05)["p_value"]) < 0.01
+
+    # 3) Strict causality of expected cost EWMA: mutating future session_costs[cut:] cannot alter
+    #    any prefix violation [:cut], AND an unexpected 1-day 500 bps cost shock triggers a breach.
+    cut = 120
+    shocked_costs = steady_costs.copy()
+    shocked_costs[cut] = 0.05  # unexpected 500 bps liquidity/limit-lock shock on session `cut`
+    shocked_costs[cut + 1 :] = 0.02
+    viol_shocked, _, _ = ge._compute_portfolio_var05_backtest(
+        y_arr=y,
+        q05=q_oracle[:, 1],
+        q50=q_oracle[:, 4],
+        q95=q_oracle[:, 7],
+        w_all=weights,
+        bounds=bounds,
+        exposures=None,
+        factor_cov=None,
+        var_cov_mode="causal_corr_ewma",
+        var_ewma_decay=0.94,
+        session_costs=shocked_costs,
+        tail_adjust=True,
+    )
+    assert np.array_equal(viol_ok[:cut], viol_shocked[:cut])
+    assert bool(viol_shocked[cut]) is True

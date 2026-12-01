@@ -13,6 +13,7 @@ Directly bridges the Loss-Metric Mismatch on CN (`v10_modern_2000`, `v10_continu
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import gc
 import gzip
@@ -89,6 +90,7 @@ def _train_dfl_model(
     min_epochs: int = 4,
     patience: int = 3,
     splits: dict[str, Any] | None = None,
+    hooks: Any | None = None,
 ) -> dict[str, Any]:
     import train_and_certify_5families_fp32 as s6
 
@@ -103,11 +105,12 @@ def _train_dfl_model(
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
     ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
+    cfg_p = out_dir / "checkpoints" / f"{rid}.config.json"
     rec_p = out_dir / "records" / f"{rid}.json"
     tel_p = out_dir / "telemetry" / f"{rid}.jsonl"
     for d_mk in (ckpt_p.parent, rec_p.parent, tel_p.parent):
         d_mk.mkdir(parents=True, exist_ok=True)
-    if rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
+    if hooks is None and rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
         print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
         return json.loads(rec_p.read_text(encoding="utf-8"))
 
@@ -148,6 +151,16 @@ def _train_dfl_model(
             d_in=d_in, d_macro=d_macro, d_model=384, d_ff=1152, n_layers=4
         ).to(device=device, dtype=torch.float32)
         opt = FactoredCautiousAdamWFP32(model.parameters(), lr=2.5e-4, weight_decay=3e-4)
+        model_cfg: dict[str, Any] = {
+            "arch": "PARETO_APEX",
+            "d_in": int(d_in),
+            "d_macro": int(d_macro),
+            "d_model": 384,
+            "d_ff": 1152,
+            "n_layers": 4,
+            "lr": 2.5e-4,
+            "weight_decay": 3e-4,
+        }
     else:
         cfg = CompletePScalingLawConfig(
             d_model=384,
@@ -166,6 +179,13 @@ def _train_dfl_model(
         )
         groups, _ = compute_completep_param_groups(model, n_train_obs=n_obs)
         opt = FactoredCautiousAdamWFP32(groups, lr=cfg.base_lr)
+        model_cfg = {
+            "arch": arch,
+            "d_in": int(d_in),
+            "d_macro": int(d_macro),
+            **dataclasses.asdict(cfg),
+            "drop_path": 0.03,
+        }
 
     n_params_m = round(sum(p.numel() for p in model.parameters()) / 1e6, 3)
     crit = StrictFP32MultiTaskLosses().to(device)
@@ -178,6 +198,37 @@ def _train_dfl_model(
         neutralize_factors=True,
     ).to(device)
 
+    cfg_payload = {
+        "trainer": "v12_7",
+        "record_id": rid,
+        "arch": arch,
+        "market": market,
+        "dataset_arm": arm_tag,
+        "seed": int(seed),
+        "d_in": int(d_in),
+        "d_macro": int(d_macro),
+        "window_sessions": int(window_sessions),
+        "min_epochs": int(min_epochs),
+        "max_epochs": int(max_epochs),
+        "patience": int(patience),
+        "dfl_cost_rate": float(dfl.cost_rate),
+        "dfl_sortino_weight": 0.35,
+        "dfl_return_weight": 25.0,
+        "dfl_neutralize_factors": True,
+        "model_config": model_cfg,
+        "precision": "fp32_strict",
+    }
+    cfg_text = json.dumps(cfg_payload, indent=2, sort_keys=True) + "\n"
+    cfg_tmp = cfg_p.with_name(cfg_p.name + ".tmp")
+    cfg_tmp.write_text(cfg_text, encoding="utf-8")
+    os.replace(cfg_tmp, cfg_p)
+    if hooks is not None and getattr(hooks, "ckpt_dir", None) is not None:
+        hook_cfg = Path(hooks.ckpt_dir) / "config.json"
+        hook_cfg.parent.mkdir(parents=True, exist_ok=True)
+        hook_tmp = hook_cfg.with_name(hook_cfg.name + ".tmp")
+        hook_tmp.write_text(cfg_text, encoding="utf-8")
+        os.replace(hook_tmp, hook_cfg)
+
     print(
         f"[V12.7-DFL][START] {rid} | params={n_params_m}M train_sess={len(splits['train'])} "
         f"window={window_sessions} cost_rate={dfl.cost_rate}",
@@ -186,13 +237,27 @@ def _train_dfl_model(
     t0 = time.monotonic()
     best_val_score = -1e9
     best_val_ic = -1e9
+    best_ep = 0
     no_imp = 0
+    start_ep = 1
+    epochs_ran = 0
+    stop_reason = "max_epochs"
+    if hooks is not None:
+        hooks.on_model(model, rid=rid, diag={"total_params_m": n_params_m})
+        resumed = hooks.on_train_start(model, opt, famo)
+        if resumed:
+            start_ep = int(resumed["next_epoch"])
+            best_val_ic = float(resumed["best_val_ic"])
+            best_val_score = float(resumed.get("best_val_score", best_val_ic))
+            best_ep = int(resumed["best_epoch"])
+            no_imp = int(resumed["no_improve"])
+            epochs_ran = start_ep - 1
 
     train_s = splits["train"]
     n_tr = len(train_s)
 
     ep_cap = int(max_epochs) if int(max_epochs) > 0 else 1_000_000  # <= 0: patience decides
-    for ep in range(1, ep_cap + 1):
+    for ep in range(start_ep, ep_cap + 1):
         model.train()
         ep_t0 = time.monotonic()
         from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
@@ -257,12 +322,20 @@ def _train_dfl_model(
             dfl_out = dfl.forward_window(w_preds, w_ys, w_aids, w_exps, w_masks)
             mean_tl = torch.stack(tl_acc).mean(dim=0)
             loss_mt = famo.combine_losses(mean_tl)
-            loss_tot = (
-                loss_mt
-                + 0.45 * dfl_out["loss"]
-                + 2.0 * torch.stack(huber_acc).mean()
-                + 0.005 * torch.stack(gib_acc).mean()
-            )
+            huber_mean = torch.stack(huber_acc).mean()
+            gib_mean = torch.stack(gib_acc).mean()
+            loss_tot = loss_mt + 0.45 * dfl_out["loss"] + 2.0 * huber_mean + 0.005 * gib_mean
+            if hooks is not None:
+                hooks.on_loss(
+                    "train",
+                    loss_tot,
+                    {
+                        "task_losses": mean_tl,
+                        "dfl_loss": dfl_out["loss"],
+                        "huber_anchor": huber_mean,
+                        "gib_loss": gib_mean,
+                    },
+                )
             loss_tot.backward()
             g_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -327,10 +400,12 @@ def _train_dfl_model(
             f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
             flush=True,
         )
+        epochs_ran = ep
         improved = val_score > best_val_score
         if improved:
             best_val_score = val_score
             best_val_ic = val_ic
+            best_ep = ep
             no_imp = 0
             tmp = ckpt_p.with_suffix(".pt.tmp")
             torch.save(model.state_dict(), tmp)
@@ -362,7 +437,25 @@ def _train_dfl_model(
                 )
                 + "\n"
             )
-        if ep >= int(min_epochs) and no_imp >= int(patience):
+        converged = ep >= int(min_epochs) and no_imp >= int(patience)
+        pause = hooks is not None and hooks.on_epoch_end(
+            epoch=ep,
+            val_ic=val_ic,
+            best_val_ic=best_val_ic,
+            best_epoch=best_ep,
+            no_improve=no_imp,
+            converged=converged,
+            model=model,
+            optimizer=opt,
+            famo=famo,
+            val_score=val_score,
+            best_val_score=best_val_score,
+        )
+        if converged:
+            stop_reason = "patience"
+            break
+        if pause:
+            stop_reason = "paused"
             break
 
     if ckpt_p.is_file():
@@ -405,7 +498,10 @@ def _train_dfl_model(
         "dataset_arm": dataset_arm,
         "params_m": n_params_m,
         "best_val_ic": round(best_val_ic, 5),
-        "epochs_run": int(ep),
+        "best_val_score": round(best_val_score, 5),
+        "best_val_epoch": int(best_ep),
+        "epochs_run": int(epochs_ran),
+        "stop_reason": stop_reason,
         "train_sessions": int(n_tr),
         "train_rows": int(n_obs),
         "input_dim": int(d_in),
@@ -418,7 +514,14 @@ def _train_dfl_model(
         "posttrain_metrics": pm,
         "pre_npz_sha256": _sha256_file(pre_npz),
         "post_npz_sha256": post_res["npz_sha256"],
+        "config": model_cfg,
+        "config_path": str(cfg_p),
     }
+    if hooks is not None:
+        rec["seed"] = seed
+        rec["pre_npz_path"] = str(pre_npz)
+        rec["post_npz_path"] = str(post_res["npz_path"])
+        rec["ckpt_path"] = str(ckpt_p)
     tmp_rec = rec_p.with_suffix(".json.tmp")
     tmp_rec.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp_rec, rec_p)

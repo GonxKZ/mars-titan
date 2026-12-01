@@ -7,6 +7,7 @@ the trainers run on the lazy SessionSequence the campaign loader returns, not on
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -399,6 +400,11 @@ def test_v12_5_job_reports_loss_components_and_resumes(
     assert second["params_millions"]["active"] < second["params_millions"]["total"]
     assert second["model_config"]["d_model"] == 32 and second["model_config"]["n_loops"] <= 3
     assert Path(second["checkpoint"]["path"]).name.endswith(".best.pt")
+    v125_cfg_path = Path(second["config_file"]["path"])
+    assert v125_cfg_path.is_file() and v125_cfg_path.name.endswith(".config.json")
+    assert second["config_file"]["sha256"] == hashlib.sha256(v125_cfg_path.read_bytes()).hexdigest()
+    assert json.loads(v125_cfg_path.read_text(encoding="utf-8"))["model_config"]["d_model"] == 32
+    assert (paths2.checkpoints_dir / job.job_id / "TINY" / "config.json").is_file()
     assert (
         Path(second["npz"]["pre"]["path"]).is_file()
         and Path(second["npz"]["post"]["path"]).is_file()
@@ -468,6 +474,12 @@ def test_v12_6_and_v12_7_run_on_the_lazy_sessions(
     assert rec["trainer"].endswith("_train_one_dualpath") and 1 <= rec["epochs_run"] <= 2
     assert rec["optimizer_steps"]["train"] == 2 * rec["epochs_run"]
     assert Path(rec["npz"]["pre"]["path"]).is_file() and "oos_rank_ic" in rec["metrics_post"]
+    assert rec["model_config"]["d_model"] == 32 and rec["model_config"]["use_symplectic_loop"]
+    v126_cfg_path = Path(rec["config_file"]["path"])
+    assert v126_cfg_path.is_file() and v126_cfg_path.name.endswith(".config.json")
+    assert rec["config_file"]["sha256"] == hashlib.sha256(v126_cfg_path.read_bytes()).hexdigest()
+    assert json.loads(v126_cfg_path.read_text(encoding="utf-8"))["model_config"]["d_model"] == 32
+    assert (paths.checkpoints_dir / dual.job_id / "config.json").is_file()
     steps = [s for s in read_stream(paths.telemetry_dir, "steps-w0") if s["phase"] == "train"]
     assert {"total", "linear_aux", "task/rank_ic"} <= set(steps[-1]["loss"])
 
@@ -480,6 +492,47 @@ def test_v12_6_and_v12_7_run_on_the_lazy_sessions(
     assert rec7["trainer"].endswith("_train_dfl_model") and rec7["optimizer_steps"]["train"] >= 1
     assert Path(rec7["npz"]["pre"]["path"]).is_file() and "oos_rank_ic" in rec7["metrics_pre"]
     assert rec7["data_plan"]["train"]["mode"] == "lazy_prefetch"
+    assert rec7["model_config"]["arch"] == "SYMP_MOE" and rec7["model_config"]["d_model"] == 384
+    v127_cfg_path = Path(rec7["config_file"]["path"])
+    assert v127_cfg_path.is_file() and v127_cfg_path.name.endswith(".config.json")
+    assert rec7["config_file"]["sha256"] == hashlib.sha256(v127_cfg_path.read_bytes()).hexdigest()
+    assert (paths7.checkpoints_dir / dfl.job_id / "config.json").is_file()
+    assert Path(rec7["last_checkpoint"]["path"]).name == "last_checkpoint.pt"
+
+
+def test_v12_7_pauses_at_epoch_boundary_and_resumes_from_checkpoint(
+    tmp_path: Path, lazy_splits: dict[str, Any]
+) -> None:
+    dfl = _job(J.KIND_V12_7, "V12_7_DFL_SYMP_MOE", arch="SYMP_MOE")
+    knobs = dict(v12_7_min_epochs=3, v12_7_patience=3, v12_7_max_epochs=3, v12_7_window_sessions=4)
+    summary1, paths1, queue1 = _launch(
+        tmp_path, "s1", [dfl], lazy_splits, stop_after_epochs=1, **knobs
+    )
+    assert summary1["paused"] == 1 and summary1["stop_reason"] == "relay_deadline"
+    state1 = queue1.state(dfl.job_id)
+    assert state1["status"] == "paused" and state1["epochs_run"] == 1
+    last_ckpt = Path(state1["checkpoint"])
+    assert last_ckpt.name == "last_checkpoint.pt" and last_ckpt.is_file()
+    first = read_jsonl(paths1.receipts_path)[0]
+    assert first["status"] == "paused" and first["converged"] is False
+    assert first["resumed_from_epoch"] == 0 and first["epochs_run"] == 1
+    assert first["model_config"]["arch"] == "SYMP_MOE"
+    assert (paths1.checkpoints_dir / dfl.job_id / "config.json").is_file()
+
+    summary2, paths2, _ = _launch(tmp_path, "s2", [dfl], lazy_splits, **knobs)
+    assert summary2["done"] == 1, read_jsonl(paths2.receipts_path)[-1]["error"]
+    _, second = read_jsonl(paths2.receipts_path)
+    assert second["status"] == "done" and second["attempt"] == 2
+    assert second["resumed_from_epoch"] == 1 and second["epochs_run"] == 3
+    assert second["converged"] is True
+    assert first["optimizer_steps"]["train"] == 2 and second["optimizer_steps"]["train"] == 4
+    assert second["optimizer_steps_total"] == 6
+    steps = [s for s in read_stream(paths2.telemetry_dir, "steps-w0") if s["phase"] == "train"]
+    assert {"total", "dfl_loss", "huber_anchor", "gib_loss", "task/rank_ic"} <= set(
+        steps[-1]["loss"]
+    )
+    epochs = [e["epoch"] for e in read_stream(paths2.telemetry_dir, "epochs-w0")]
+    assert epochs == [1, 2, 3]
 
 
 def test_block_ablation_trains_the_same_model_without_the_block_after_its_baseline(

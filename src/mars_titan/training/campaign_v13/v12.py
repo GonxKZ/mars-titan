@@ -58,7 +58,7 @@ TASK_LOSS_NAMES: tuple[str, ...] = (
 
 
 class V12Hooks:
-    """Campaign hooks of the V12.5 and V12.6 trainers (see their hooks argument)."""
+    """Campaign hooks of the V12.5, V12.6, and V12.7 trainers (see their hooks argument)."""
 
     def __init__(
         self,
@@ -77,9 +77,10 @@ class V12Hooks:
         self.val_sessions = val_sessions
         self.meta = dict(meta)
         self.d_model = int(d_model)
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        self.last_path = ckpt_dir / "last_checkpoint.pt"
-        self.pretrain_path = ckpt_dir / "pretrain_done.pt"
+        self.ckpt_dir = Path(ckpt_dir)
+        self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+        self.last_path = self.ckpt_dir / "last_checkpoint.pt"
+        self.pretrain_path = self.ckpt_dir / "pretrain_done.pt"
         self.rid = ""
         self.params: dict[str, Any] = {}
         self.diag: dict[str, Any] = {}
@@ -87,6 +88,7 @@ class V12Hooks:
         self.resumed_from_epoch = 0
         self.last_epoch = 0
         self.best_val_ic = float("-inf")
+        self.best_val_score = float("-inf")
         self.best_epoch = 0
         self.epoch_seconds: list[float] = []
         self.pretrain_epochs = 0
@@ -264,10 +266,12 @@ class V12Hooks:
         self.resumed_from_epoch = int(saved["epoch"])
         self.last_epoch = int(saved["epoch"])
         self.best_val_ic = float(saved["best_val_ic"])
+        self.best_val_score = float(saved.get("best_val_score", saved["best_val_ic"]))
         self.best_epoch = int(saved["best_epoch"])
         return dict(
             next_epoch=int(saved["epoch"]) + 1,
             best_val_ic=float(saved["best_val_ic"]),
+            best_val_score=float(self.best_val_score),
             best_epoch=int(saved["best_epoch"]),
             no_improve=int(saved["no_improve"]),
         )
@@ -284,6 +288,8 @@ class V12Hooks:
         model: Any,
         optimizer: Any,
         famo: Any,
+        val_score: float | None = None,
+        best_val_score: float | None = None,
     ) -> bool:
         ctx = self.ctx
         now = time.perf_counter()
@@ -294,6 +300,9 @@ class V12Hooks:
         ctx.note_epoch_seconds(epoch_s)
         self.last_epoch = int(epoch)
         self.best_val_ic = float(best_val_ic)
+        eff_val_score = float(val_ic if val_score is None else val_score)
+        eff_best_score = float(best_val_ic if best_val_score is None else best_val_score)
+        self.best_val_score = eff_best_score
         self.best_epoch = int(best_epoch)
         prev = famo.prev_ema_log
         self._save(
@@ -302,6 +311,7 @@ class V12Hooks:
                 meta=self.meta,
                 epoch=int(epoch),
                 best_val_ic=float(best_val_ic),
+                best_val_score=eff_best_score,
                 best_epoch=int(best_epoch),
                 no_improve=int(no_improve),
                 jepa=self.jepa,
@@ -321,8 +331,8 @@ class V12Hooks:
             epoch=int(epoch),
             epoch_seconds=epoch_s,
             val_rank_ic=float(val_ic),
-            val_score=float(val_ic),
-            best_val_score=float(best_val_ic),
+            val_score=eff_val_score,
+            best_val_score=eff_best_score,
             best_val_epoch=int(best_epoch),
             no_improve_epochs=int(no_improve),
             optimizer_steps=ctx.steps.steps_in_phase("train"),
@@ -577,6 +587,7 @@ class V12Runner:
             npz_path=str(rec.get("pre_npz_path", pre_npz)),
             post_npz_path=rec.get("post_npz_path"),
             best_checkpoint=rec.get("ckpt_path"),
+            config_path=rec.get("config_path"),
             last_checkpoint=str(hooks.last_path),
             params_millions=dict(hooks.params),
             trainer_diag=dict(hooks.diag),
@@ -781,6 +792,9 @@ class V12Runner:
             jepa=summary.get("jepa"),
             record_id=summary.get("record_id"),
             model_config=summary.get("config"),
+            config_file=file_record(summary.get("config_path"))
+            if summary.get("config_path")
+            else None,
             checkpoint=file_record(summary.get("best_checkpoint")),
             last_checkpoint=file_record(summary.get("last_checkpoint")),
             npz=dict(
@@ -840,17 +854,23 @@ def _v12_receipt(ctx: JobContext, rec: dict[str, Any], hooks: V12Hooks | None) -
         rec.get("post_npz_path") or node / "npz" / ctx.job.market / f"{rid}__posttrain_aligned.npz"
     )
     best = rec.get("ckpt_path") or node / "checkpoints" / f"{rid}.best.pt"
-    return dict(
+    cfg_p = Path(rec.get("config_path") or node / "checkpoints" / f"{rid}.config.json")
+    model_cfg = rec.get("config") or rec.get("model_config")
+    out: dict[str, Any] = dict(
         record_id=rid,
         checkpoint=file_record(best),
+        config_file=file_record(cfg_p) if cfg_p.is_file() else None,
         npz=dict(pre=file_record(pre), post=file_record(post)),
         metrics_pre=rec.get("pretrain_metrics"),
         metrics_post=rec.get("posttrain_metrics"),
         best_val_epoch=rec.get("best_val_epoch", hooks.best_epoch if hooks else None),
-        best_val_score=rec.get("val_rank_ic", rec.get("best_val_ic")),
+        best_val_score=rec.get("best_val_score", rec.get("val_rank_ic", rec.get("best_val_ic"))),
         stop_reason_trainer=rec.get("stop_reason"),
         trainer_record={k: v for k, v in rec.items() if isinstance(v, int | float | str | bool)},
     )
+    if isinstance(model_cfg, dict):
+        out["model_config"] = dict(model_cfg)
+    return out
 
 
 def run_v12_6_job(ctx: JobContext) -> JobOutcome:
@@ -982,14 +1002,23 @@ def run_v12_7_job(ctx: JobContext) -> JobOutcome:
     if reason is not None and reason != "job_soft_cap":
         raise JobPaused(reason)
     hooks: V12Hooks | None = None
+    arch_name = str(job.params.get("arch", "PARETO_APEX"))
+    window_sessions = int(ctx.knob("v12_7_window_sessions"))
     if "hooks" in accepted:
         hooks = V12Hooks(
             ctx,
-            candidate=str(job.params.get("arch", "PARETO_APEX")),
+            candidate=arch_name,
             ckpt_dir=ctx.paths.checkpoints_dir / job.job_id,
             until_epoch=None,
             val_sessions=trainer_splits["val"],
-            meta=dict(job_id=job.job_id, seed=int(job.seed), n_train=n_train),
+            meta=dict(
+                job_id=job.job_id,
+                arch=arch_name,
+                seed=int(job.seed),
+                data_sha256=str(fingerprint.get("sha256")),
+                n_train=n_train,
+                window_sessions=window_sessions,
+            ),
             d_model=384,
         )
     # The trainer receives the sessions this campaign already loaded, verified and fingerprinted.
@@ -1003,13 +1032,13 @@ def run_v12_7_job(ctx: JobContext) -> JobOutcome:
     max_epochs = int(cap) if cap is not None else (0 if uncapped else 40)
     dataset = str(ctx.knob("arm_datasets").get(job.arm, job.arm))
     wanted: dict[str, Any] = dict(
-        arch=str(job.params.get("arch", "PARETO_APEX")),
+        arch=arch_name,
         market=job.market,
         dataset_arm=dataset,
         phase2_dir=Path(ctx.cfg.data_root),
         out_dir=ctx.paths.node_dir,
         device=ctx.device,
-        window_sessions=int(ctx.knob("v12_7_window_sessions")),
+        window_sessions=window_sessions,
         max_epochs=max_epochs,
         min_epochs=int(ctx.knob("v12_7_min_epochs")),
         patience=int(ctx.knob("v12_7_patience")),
@@ -1018,36 +1047,53 @@ def run_v12_7_job(ctx: JobContext) -> JobOutcome:
         hooks=hooks,
     )
     kwargs = {k: v for k, v in wanted.items() if k in accepted}
-    ctx.set_phase("train", candidate=wanted["arch"])
+    if hooks is None:
+        ctx.set_phase("train", candidate=arch_name)
     start = time.perf_counter()
     guarded = run_with_oom_guard(
         lambda _size, _gc: fn(**kwargs),
-        sizes=[wanted["arch"]],
+        sizes=[arch_name],
         grad_ckpt_initial=True,
         on_event=ctx.oom_event,
     )
     rec = dict(guarded.result)
-    ctx.add_phase_seconds("train", time.perf_counter() - start)
-    ctx.kernels.verify()
+    train_s = hooks.train_seconds() if hooks is not None else (time.perf_counter() - start)
+    ctx.add_phase_seconds("train", train_s)
+    if hooks is None or not hooks.kernels_verified:
+        ctx.kernels.verify()
     steps = ctx.steps.steps_in_phase("train")
-    window = max(1, int(wanted["window_sessions"]))
+    window = max(1, int(window_sessions))
     per_epoch = max(1, math.ceil(n_train / window))
     epochs = rec.get("epochs_ran", rec.get("epochs_run", hooks.last_epoch if hooks else None))
+    params_m = (
+        dict(hooks.params)
+        if hooks is not None and hooks.params
+        else dict(total=rec.get("params_m"), trainable=rec.get("params_m"), active=None)
+    )
     receipt = dict(
         trainer="run_v12_7_dfl_sharpe_symplectic_gpu_fp32._train_dfl_model",
         trainer_arguments=sorted(kwargs),
         sessions_given_by="splits argument",
         data_fingerprint=fingerprint,
         data_plan=data_plan,
-        size=str(wanted["arch"]),
-        params_millions=dict(total=rec.get("params_m"), trainable=rec.get("params_m"), active=None),
+        size=arch_name,
+        params_millions=params_m,
         epochs_run=int(epochs) if epochs is not None else None,
+        resumed_from_epoch=int(hooks.resumed_from_epoch) if hooks is not None else 0,
         epochs_run_estimated_from_steps=round(steps / per_epoch, 2),
         pretrain_epochs_run=0,
-        converged=True,
-        train_sessions_seen=int(steps * window),
+        converged=(hooks.forced_reason is None) if hooks is not None else True,
+        train_sessions_seen=(
+            len(hooks.epoch_seconds) * n_train if hooks is not None else int(steps * window)
+        ),
+        last_checkpoint=file_record(hooks.last_path) if hooks is not None else None,
     )
     receipt.update(_v12_receipt(ctx, rec, hooks))
-    state = dict(epochs_run=receipt["epochs_run"])
-    stop = str(rec.get("stop_reason") or "trainer_patience_or_max_epochs")
+    state: dict[str, Any] = dict(epochs_run=receipt["epochs_run"])
+    if hooks is not None:
+        state["checkpoint"] = str(hooks.last_path)
+    forced = hooks.forced_reason if hooks is not None else None
+    if forced is not None and forced != "job_soft_cap":
+        return JobOutcome("paused", receipt=receipt, state=state, stop_reason=forced)
+    stop = forced or str(rec.get("stop_reason") or "trainer_patience_or_max_epochs")
     return JobOutcome("done", receipt=receipt, state=state, stop_reason=stop)
