@@ -19,6 +19,7 @@ import datetime
 import gc
 import gzip
 import json
+import math
 import os
 import sys
 import time
@@ -47,6 +48,13 @@ from mars_titan.models.baselines.master_cross_stock_sota import (  # noqa: E402
     QUANTILE_LEVELS_9,
     _rank_ic_np,
 )
+from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (  # noqa: E402
+    AdaptiveConvergenceConfig,
+    AdaptiveLearningConvergenceController,
+    HiddenRankFloorRegularizer,
+    _cross_sectional_rank_ic_tensor,
+    compute_val_composite_score,
+)
 from mars_titan.models.mmarrs.dual_path_orthogonal_symplectic_v12_6 import (  # noqa: E402
     OrthogonalDualPathSymplecticNet,
     dualpath_linear_aux_loss,
@@ -54,7 +62,20 @@ from mars_titan.models.mmarrs.dual_path_orthogonal_symplectic_v12_6 import (  # 
 )
 from mars_titan.models.mmarrs.pareto_v12_sota import (  # noqa: E402
     FinanceFAMO,
+    MoELoadBiasAccumulator,
     StrictFP32MultiTaskLosses,
+    assert_splits_strictly_pre_2024,
+    build_v14_swa_tracker,
+    clip_grad_norm_decoupled,
+    compute_eval_icir_and_crps,
+    cosine_persistence_loss_aligned,
+    deployed_cross_sectional_alpha,
+    deployed_point_prediction,
+    extract_realized_vol_tensor,
+    load_state_dict_inplace_cpu,
+    rescale_partial_batch_grads,
+    split_pre_calibration_param_group,
+    swa_state_dict_cpu,
 )
 from mars_titan.models.mmarrs.scalable_moe_loop_mcjepa_v12 import (  # noqa: E402
     CompletePScalingLawConfig,
@@ -72,11 +93,12 @@ def _eval_dualpath_split(
     *,
     device: torch.device,
     warmup_sessions: list[dict[str, torch.Tensor]] | None = None,
+    market: str = "US",
 ) -> dict[str, Any]:
     model.eval()
     bank = model.init_memory_bank()
     # Strictly causal warmup on immediately preceding sessions (< split start)
-    with torch.no_grad():
+    with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
         if warmup_sessions:
             for s in warmup_sessions[-25:]:
                 x = _extract_session_x(s, device)
@@ -84,7 +106,8 @@ def _eval_dualpath_split(
                 aid = s["asset_ids"].to(device=device)
                 _ = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
 
-        preds, ys, qs, probs, vols, advs, exps, aids, days, confs = (
+        preds, alphas, ys, qs, probs, vols, advs, exps, aids, days, confs = (
+            [],
             [],
             [],
             [],
@@ -101,27 +124,50 @@ def _eval_dualpath_split(
         ics: list[float] = []
         off = 0
         raw_nan_count = 0
+        raw_q_nan_count = 0
+        raw_prob_nan_count = 0
+        default_is_crypto = str(market).upper() == "CRYPTO"
 
+        head_dp = model.deep_trunk.head
+        use_post_cal = bool(head_dp.pre_scale_align or head_dp.pre_proper_prob_head)
         for s in sessions:
             x = _extract_session_x(s, device)
             mac = _extract_macro(s, device)
             aid_t = s["asset_ids"].to(device=device)
             out = model(x, macro=mac, asset_ids=aid_t, mem_bank=bank)
-            p_raw = out["y_hat"]
-            raw_nan_count += int((~torch.isfinite(p_raw)).sum().item())
-            p_np = torch.nan_to_num(p_raw, nan=0.0).cpu().numpy().astype(np.float32)
-            q_np = (
-                torch.sort(torch.nan_to_num(out["quantiles"], nan=0.0), dim=-1)
-                .values.cpu()
-                .numpy()
-                .astype(np.float32)
+            y_cs_dp = (
+                torch.nn.functional.softplus(model.lin_weight) * out["y_lin"]
+                + torch.nn.functional.softplus(model.nl_weight) * out["alpha_perp"]
             )
-            pr_np = (
-                torch.sigmoid(torch.nan_to_num(out["dir_logit"], nan=0.0).clamp(-12.0, 12.0))
-                .cpu()
-                .numpy()
-                .astype(np.float32)
-            )
+            out["y_cs"] = y_cs_dp
+            if use_post_cal:
+                out = head_dp.apply_post_head_pre_calibration(out, y_cs_override=y_cs_dp)
+            p_raw = deployed_point_prediction(out)
+            a_raw = deployed_cross_sectional_alpha(out)
+            p_np = p_raw.detach().cpu().numpy().astype(np.float32)
+            a_np = a_raw.detach().cpu().numpy().astype(np.float32)
+            p_fin = np.isfinite(p_np) & np.isfinite(a_np)
+            raw_nan_count += int((~p_fin).sum())
+
+            q_raw_np = out["quantiles"].detach().cpu().numpy().astype(np.float32)
+            q_fin = np.isfinite(q_raw_np).all(axis=-1)
+            raw_q_nan_count += int((~q_fin).sum())
+            q_np = q_raw_np.copy()
+            if np.any(q_fin):
+                q_np[q_fin] = np.sort(q_np[q_fin], axis=-1)
+
+            if "prob_up" in out:
+                pr_raw = out["prob_up"].detach().float()
+            else:
+                pr_raw = torch.sigmoid(out["dir_logit"].detach().to(dtype=torch.float64)).to(
+                    dtype=torch.float32
+                )
+            pr_raw_np = pr_raw.cpu().numpy().astype(np.float32)
+            pr_ok = np.isfinite(pr_raw_np) & (pr_raw_np >= 0.0) & (pr_raw_np <= 1.0)
+            raw_prob_nan_count += int((~pr_ok).sum())
+            pr_np = np.where(
+                pr_ok, np.clip(pr_raw_np, np.float32(1e-7), np.float32(1.0 - 1e-7)), pr_raw_np
+            ).astype(np.float32)
             c_np = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
             y_np = s["target_returns"][:, 0].numpy().astype(np.float32)
             n = len(p_np)
@@ -138,6 +184,7 @@ def _eval_dualpath_split(
                 if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == n
                 else np.ones(n, dtype=bool)
             )
+            inv_np = inv_np & p_fin
             ic_s = s.get("is_crypto")
             ic_np = (
                 ic_s.detach().cpu().numpy().astype(bool).reshape(-1)
@@ -145,11 +192,12 @@ def _eval_dualpath_split(
                 else (
                     np.asarray(ic_s, dtype=bool).reshape(-1)
                     if ic_s is not None and int(np.asarray(ic_s).size) == n
-                    else np.zeros(n, dtype=bool)
+                    else np.full(n, default_is_crypto, dtype=bool)
                 )
             )
             y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds.append(p_np)
+            alphas.append(a_np)
             ys.append(y_clean)
             tvs.append(tv_np)
             invs.append(inv_np)
@@ -169,14 +217,37 @@ def _eval_dualpath_split(
             confs.append(c_np)
             bounds.append((off, off + n))
             off += n
-            if int(tv_np.sum()) >= 2:
-                ics.append(_rank_ic_np(p_np[tv_np], y_clean[tv_np]))
+            ic_ok = tv_np & p_fin
+            if int(ic_ok.sum()) >= 2:
+                ics.append(_rank_ic_np(a_np[ic_ok], y_clean[ic_ok]))
 
-    return {
-        "rank_ic": float(np.mean(ics)) if ics else 0.0,
-        "raw_nan_count": raw_nan_count,
-        "arr": {
+    icir, crps = compute_eval_icir_and_crps(ics, ys, qs, tvs)
+    n_scored_obs = int(sum(int(tv.sum()) for tv in tvs))
+    if not preds:
+        arr_out: dict[str, Any] = {
+            "pred": np.zeros(0, dtype=np.float32),
+            "alpha_cs": np.zeros(0, dtype=np.float32),
+            "y": np.zeros(0, dtype=np.float32),
+            "q": np.zeros((0, len(QUANTILE_LEVELS_9)), dtype=np.float32),
+            "prob_up": np.zeros(0, dtype=np.float32),
+            "vol": np.zeros(0, dtype=np.float32),
+            "adv": np.zeros(0, dtype=np.float32),
+            "exp": np.zeros((0, 0), dtype=np.float32),
+            "aid": np.zeros(0, dtype=np.int64),
+            "day": np.zeros(0, dtype=np.int64),
+            "bounds": np.zeros((0, 2), dtype=np.int64),
+            "conf": np.zeros(0, dtype=np.float32),
+            "target_valid": np.zeros(0, dtype=bool),
+            "investable": np.zeros(0, dtype=bool),
+            "is_crypto": np.zeros(0, dtype=bool),
+            "raw_nan_count": raw_nan_count,
+            "raw_q_nan_count": raw_q_nan_count,
+            "quantile_levels": QUANTILE_LEVELS_9,
+        }
+    else:
+        arr_out = {
             "pred": np.concatenate(preds),
+            "alpha_cs": np.concatenate(alphas),
             "y": np.concatenate(ys),
             "q": np.concatenate(qs, axis=0),
             "prob_up": np.concatenate(probs),
@@ -191,8 +262,18 @@ def _eval_dualpath_split(
             "investable": np.concatenate(invs),
             "is_crypto": np.concatenate(is_cryptos),
             "raw_nan_count": raw_nan_count,
+            "raw_q_nan_count": raw_q_nan_count,
             "quantile_levels": QUANTILE_LEVELS_9,
-        },
+        }
+    return {
+        "rank_ic": float(np.mean(ics)) if ics else 0.0,
+        "icir": icir,
+        "crps": crps,
+        "n_scored_obs": n_scored_obs,
+        "raw_nan_count": raw_nan_count,
+        "raw_q_nan_count": raw_q_nan_count,
+        "raw_prob_nan_count": raw_prob_nan_count,
+        "arr": arr_out,
     }
 
 
@@ -211,6 +292,14 @@ def _train_one_dualpath(
     min_epochs: int = 3,
     patience: int = 3,
     hooks: Any | None = None,
+    use_adaptive_wsd: bool = True,
+    warmdown_epochs: int = 3,
+    overfit_gap_patience: int = 3,
+    vol_equivariant_tail: bool = True,
+    pre_scale_align: bool = True,
+    pre_proper_prob_head: bool = True,
+    pre_churn_weight: float = 0.025,
+    gpu_ema_max_params: int = 250_000_000,
 ) -> dict[str, Any]:
     """Train the V12.6 dual-path net and write its pre and post-training prediction files.
 
@@ -232,6 +321,7 @@ def _train_one_dualpath(
         splits = _load_full_unreduced_splits(
             market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
         )
+    assert_splits_strictly_pre_2024(splits)
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
@@ -259,31 +349,127 @@ def _train_one_dualpath(
     model = OrthogonalDualPathSymplecticNet(
         d_in=d_in, d_macro=d_macro, cfg=cfg, d_mem_proj=32, drop_path=0.04
     ).to(device=device, dtype=torch.float32)
+    if pre_scale_align or pre_proper_prob_head:
+        model.deep_trunk.head.enable_pre_calibration(
+            pre_scale_align=bool(pre_scale_align),
+            pre_proper_prob_head=bool(pre_proper_prob_head),
+        )
     tot_p, act_p = model.count_total_and_active_params()
     groups = get_dualpath_param_groups(model, base_lr=3.5e-4, deep_wd=5e-4, linear_wd=2e-2)
+    if pre_scale_align or pre_proper_prob_head:
+        groups = split_pre_calibration_param_group(model, groups, cal_lr=5e-3)
     opt = FactoredCautiousAdamWFP32(groups, lr=3.5e-4)
-    crit = StrictFP32MultiTaskLosses().to(device)
+    crit = StrictFP32MultiTaskLosses(vol_equivariant_tail=bool(vol_equivariant_tail)).to(device)
     famo = FinanceFAMO(n_tasks=6, device=device, lr=0.015, ema_decay=0.90)
+
+    from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
+        _V12_H2D_KEYS,
+        _count_valid_train_sessions,
+        _iter_v12_sessions_h2d,
+    )
+
+    train_s = splits["train"]
+    max_abs_y = 5.0 if vol_equivariant_tail else None
+    n_valid_train = sum(_count_valid_train_sessions(train_s, min_valid=16, max_abs_y=max_abs_y))
+    steps_per_epoch = max(1, math.ceil(n_valid_train / max(1, int(pool_sessions))))
+    warmup_steps_ep1 = max(1, int(round(0.25 * float(steps_per_epoch))))
+
+    conv_ctrl: AdaptiveLearningConvergenceController | None = None
+    weight_ema: Any = None
+    swa_mode = "disabled"
+    rank_probe: HiddenRankFloorRegularizer | None = None
+    if use_adaptive_wsd:
+        eff_max_ep = max(1, int(max_epochs))
+        min_erank_r = min(0.03, 4.0 / float(max(int(cfg.d_model), 1)))
+        conv_ctrl = AdaptiveLearningConvergenceController(
+            AdaptiveConvergenceConfig(
+                min_epochs=max(1, int(min_epochs)),
+                max_epochs=eff_max_ep,
+                patience=max(1, int(patience)),
+                warmdown_epochs=max(0, int(warmdown_epochs)),
+                overfit_gap_patience=max(1, int(overfit_gap_patience)),
+                min_erank_ratio=min_erank_r,
+            ),
+            optimizer=opt,
+        )
+        weight_ema, swa_mode = build_v14_swa_tracker(
+            model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
+        )
+        rank_probe = HiddenRankFloorRegularizer().to(device)
+    is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
+
+    v14_flags: dict[str, Any] = {
+        "use_adaptive_wsd": bool(use_adaptive_wsd),
+        "warmdown_epochs": int(warmdown_epochs),
+        "overfit_gap_patience": int(overfit_gap_patience),
+        "warmup_epoch_frac": 0.25 if use_adaptive_wsd else 0.0,
+        "vol_equivariant_tail": bool(vol_equivariant_tail),
+        "pre_scale_align": bool(pre_scale_align),
+        "pre_proper_prob_head": bool(pre_proper_prob_head),
+        "pre_churn_weight": float(pre_churn_weight),
+        "moe_load_bias_step_enabled": True,
+        "swa_mode": swa_mode,
+    }
 
     print(
         f"[V12.6][START] {rid} | total={tot_p / 1e6:.2f}M active={act_p / 1e6:.2f}M "
-        f"train_sess={len(splits['train'])} d_in={d_in} d_macro={d_macro}",
+        f"train_sess={len(train_s)} valid_sess={n_valid_train} d_in={d_in} d_macro={d_macro} "
+        f"wsd={use_adaptive_wsd} pre_cal=({pre_scale_align},{pre_proper_prob_head}) "
+        f"vol_tail={vol_equivariant_tail} churn_w={pre_churn_weight}",
         flush=True,
     )
     t0 = time.monotonic()
     best_val_ic = -1e9
+    best_val_score = float("-inf")
     best_ep = 0
+    has_valid_best_ckpt = False
+    best_ckpt_sha256 = ""
     no_imp = 0
     start_ep = 1
+    epochs_ran = 0
     stop_reason = "max_epochs"
+    opt_steps_done = 0
+    wd_step_cur = 0
+    actual_steps_per_epoch = steps_per_epoch
+    wd_total_steps = max(1, max(1, int(warmdown_epochs)) * actual_steps_per_epoch)
     if hooks is not None:
         hooks.on_model(model, rid=rid, diag={"total_params_m": tot_p / 1e6})
         resumed = hooks.on_train_start(model, opt, famo)
         if resumed:
             start_ep = int(resumed["next_epoch"])
             best_val_ic = float(resumed["best_val_ic"])
+            best_val_score = float(resumed.get("best_val_score", best_val_ic))
             best_ep = int(resumed["best_epoch"])
             no_imp = int(resumed["no_improve"])
+            epochs_ran = start_ep - 1
+            if conv_ctrl is not None and isinstance(resumed.get("conv_ctrl_state"), dict):
+                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"])
+            w_st = resumed.get("weight_ema_state")
+            if weight_ema is not None and isinstance(w_st, dict):
+                w_kind = w_st.get("kind")
+                if w_kind is None or str(w_kind) == swa_mode:
+                    if not (
+                        swa_mode == "cpu_epoch_boundary_swa"
+                        and int(w_st.get("swa_count", 0) or 0) == 0
+                        and int(w_st.get("num_updates", 0) or 0) > 0
+                    ):
+                        weight_ema.load_state_dict(w_st)
+            saved_sha = ""
+            if isinstance(resumed.get("extra_state"), dict):
+                ex = resumed["extra_state"]
+                opt_steps_done = int(ex.get("opt_steps_done", 0))
+                wd_step_cur = int(ex.get("wd_step_cur", 0))
+                actual_steps_per_epoch = max(
+                    1, int(ex.get("actual_steps_per_epoch", actual_steps_per_epoch))
+                )
+                wd_total_steps = max(1, int(ex.get("wd_total_steps", wd_total_steps)))
+                saved_sha = str(ex.get("best_ckpt_sha256", "") or "")
+            best_ckpt_sha256 = saved_sha
+            has_valid_best_ckpt = bool(
+                best_ep > 0
+                and ckpt_p.is_file()
+                and ((not saved_sha) or _sha256_file(ckpt_p) == saved_sha)
+            )
 
     cfg_dict = dataclasses.asdict(cfg)
     cfg_payload = {
@@ -305,6 +491,7 @@ def _train_one_dualpath(
         "pool_sessions": int(pool_sessions),
         "model_config": cfg_dict,
         "precision": "fp32_strict",
+        **v14_flags,
     }
     cfg_text = json.dumps(cfg_payload, indent=2, sort_keys=True) + "\n"
     cfg_tmp = cfg_p.with_name(cfg_p.name + ".tmp")
@@ -317,112 +504,456 @@ def _train_one_dualpath(
         hook_tmp.write_text(cfg_text, encoding="utf-8")
         os.replace(hook_tmp, hook_cfg)
 
-    for ep in range(start_ep, max_epochs + 1):
-        model.train()
-        bank = model.init_memory_bank()
-        ep_t0 = time.monotonic()
-        opt.zero_grad(set_to_none=True)
-        buf_tl: list[torch.Tensor] = []
+    v126_keys = (*_V12_H2D_KEYS, "asset_ids", "realized_vol")
+    head_dp = model.deep_trunk.head
+    use_post_cal = bool(head_dp.pre_scale_align or head_dp.pre_proper_prob_head)
+    moe_acc = MoELoadBiasAccumulator(model)
 
-        from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
-            _V12_H2D_KEYS,
-            _iter_v12_sessions_h2d,
-        )
-
-        v126_keys = (*_V12_H2D_KEYS, "asset_ids")
-        for sess in _iter_v12_sessions_h2d(splits["train"], device, keys=v126_keys, min_valid=16):
-            x = _extract_session_x(sess, device)
-            mac = _extract_macro(sess, device)
-            aid = sess["asset_ids"].to(device=device, non_blocking=True)
-            y1 = sess["target_returns"][:, 0].to(
-                device=device, dtype=torch.float32, non_blocking=True
-            )
-            y_ok = sess.get("_precomputed_y_ok")
-            if not isinstance(y_ok, torch.Tensor):
-                hm = sess.get("horizon_mask")
-                y_ok = torch.isfinite(y1)
-                if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
-                    y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
-                tv_m = sess.get("target_valid_mask")
-                if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
-                    y_ok = y_ok & tv_m.to(
-                        device=device, dtype=torch.bool, non_blocking=True
-                    ).reshape(-1)
-                if int(y_ok.sum()) < 16:
-                    continue
-            y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
-            out = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
-            tl = crit(out, y1_tr, mask=y_ok)
-            lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1_tr, mask=y_ok)
-            loss = famo.combine_losses(tl) + 0.65 * lin_aux + 0.005 * out["gib_loss"]
-            if hooks is not None:
-                hooks.on_loss(
-                    "train",
-                    loss,
-                    {"task_losses": tl, "linear_aux": lin_aux, "gib_loss": out["gib_loss"]},
-                )
-            (loss / float(pool_sessions)).backward()
-            buf_tl.append(tl.detach())
-            if len(buf_tl) >= pool_sessions:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-                mean_tl = torch.stack(buf_tl).mean(dim=0)
-                if bool(torch.isfinite(mean_tl).all()):
-                    famo.update_logits(mean_tl)
-                buf_tl.clear()
-        if buf_tl:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+    try:
+        for ep in range(start_ep, max_epochs + 1):
+            model.train()
+            bank = model.init_memory_bank()
+            ep_t0 = time.monotonic()
             opt.zero_grad(set_to_none=True)
-            mean_tl = torch.stack(buf_tl).mean(dim=0)
-            if bool(torch.isfinite(mean_tl).all()):
-                famo.update_logits(mean_tl)
-            buf_tl.clear()
+            moe_acc.reset()
+            buf_tl: list[torch.Tensor] = []
+            ep_started_in_warmdown = bool(conv_ctrl is not None and conv_ctrl.in_warmdown)
+            if conv_ctrl is not None and ep >= 2 and not conv_ctrl.in_warmdown:
+                conv_ctrl.restore_base_optimizer_hyperparams(opt)
 
-        val_r = _eval_dualpath_split(
-            model, splits["val"], device=device, warmup_sessions=splits["train"]
+            step_in_ep = 0
+            prev_aid_s: torch.Tensor | None = None
+            prev_alpha_s: torch.Tensor | None = None
+            churn_w_ep = (
+                float(pre_churn_weight) if (ep >= 2 and float(pre_churn_weight) > 0.0) else 0.0
+            )
+
+            ep_loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_loss_cnt = torch.zeros((), device=device, dtype=torch.float32)
+            ep_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
+            ep_er_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
+            ep_gn_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_gn_cnt = torch.zeros((), device=device, dtype=torch.float32)
+
+            for sess in _iter_v12_sessions_h2d(
+                train_s, device, keys=v126_keys, min_valid=16, max_abs_y=max_abs_y
+            ):
+                x = _extract_session_x(sess, device)
+                mac = _extract_macro(sess, device)
+                aid = sess["asset_ids"].to(device=device, non_blocking=True)
+                y1 = sess["target_returns"][:, 0].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
+                y_ok = sess.get("_precomputed_y_ok")
+                if not isinstance(y_ok, torch.Tensor):
+                    hm = sess.get("horizon_mask")
+                    y_ok = torch.isfinite(y1)
+                    if max_abs_y is not None:
+                        y_ok = y_ok & (y1.abs() <= max_abs_y)
+                    if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
+                        y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
+                    tv_m = sess.get("target_valid_mask")
+                    if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                        y_ok = y_ok & tv_m.to(
+                            device=device, dtype=torch.bool, non_blocking=True
+                        ).reshape(-1)
+                    if int(y_ok.sum()) < 16:
+                        continue
+                y1_tr = (
+                    torch.where(y_ok, y1, 0.0)
+                    if vol_equivariant_tail
+                    else torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
+                )
+                sv = (
+                    extract_realized_vol_tensor(sess, device, expected_len=int(y1.shape[0]))
+                    if vol_equivariant_tail
+                    else None
+                )
+                with (
+                    torch.amp.autocast(device_type=device.type, enabled=False),
+                    moe_acc.capture_forward(),
+                ):
+                    out = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
+                y_cs_dp = (
+                    torch.nn.functional.softplus(model.lin_weight) * out["y_lin"]
+                    + torch.nn.functional.softplus(model.nl_weight) * out["alpha_perp"]
+                )
+                out["y_cs"] = y_cs_dp
+                if use_post_cal:
+                    out = head_dp.apply_post_head_pre_calibration(out, y_cs_override=y_cs_dp)
+                tl = crit(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                lin_aux = dualpath_linear_aux_loss(out["y_lin"], y1_tr, mask=y_ok)
+                loss = famo.combine_losses(tl) + 0.65 * lin_aux + 0.005 * out["gib_loss"]
+                loss_comps: dict[str, Any] = {
+                    "task_losses": tl,
+                    "linear_aux": lin_aux,
+                    "gib_loss": out["gib_loss"],
+                }
+                if churn_w_ep > 0.0:
+                    churn_l, prev_aid_s, prev_alpha_s = cosine_persistence_loss_aligned(
+                        y_cs_dp, aid, y_ok, prev_aid_s, prev_alpha_s
+                    )
+                    loss = loss + churn_w_ep * churn_l
+                    loss_comps["cosine_churn"] = churn_l
+                if use_post_cal:
+                    pcal = crit.pre_calibration_losses(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                    loss = loss + pcal["total"]
+                    if head_dp.pre_scale_align:
+                        loss_comps["scale_align"] = pcal["scale_loss"]
+                    if head_dp.pre_proper_prob_head:
+                        loss_comps["proper_prob"] = pcal["prob_loss"]
+                if hooks is not None:
+                    hooks.on_loss("train", loss, loss_comps)
+                if use_adaptive_wsd:
+                    with torch.no_grad():
+                        ld = loss.detach().float()
+                        l_ok = torch.isfinite(ld)
+                        ep_loss_sum = ep_loss_sum + torch.where(l_ok, ld, 0.0)
+                        ep_loss_cnt = ep_loss_cnt + l_ok.to(dtype=torch.float32)
+                        p_det = deployed_cross_sectional_alpha(out).detach().float()
+                        ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                            p_det.unsqueeze(0),
+                            y1_tr.detach().float().unsqueeze(0),
+                            valid_mask=y_ok.unsqueeze(0),
+                        )
+                        act_f = act_v.to(dtype=torch.float32).sum()
+                        ep_ic_sum = ep_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                        ep_ic_cnt = ep_ic_cnt + act_f
+                        lat_h = out.get("latent_h")
+                        if (
+                            rank_probe is not None
+                            and isinstance(lat_h, torch.Tensor)
+                            and lat_h.ndim >= 2
+                            and int(lat_h.shape[0]) >= 4
+                        ):
+                            rp_out = rank_probe(lat_h.detach(), valid_mask=y_ok)
+                            er_v = rp_out["participation_rank"]
+                            er_ok = (
+                                torch.isfinite(er_v)
+                                & (er_v >= 0.0)
+                                & (rp_out["active_rows"] >= 4.0)
+                            )
+                            ep_er_sum = ep_er_sum + torch.where(er_ok, er_v, 0.0)
+                            ep_er_cnt = ep_er_cnt + er_ok.to(dtype=torch.float32)
+                (loss / float(pool_sessions)).backward()
+                buf_tl.append(tl.detach())
+                if len(buf_tl) >= pool_sessions:
+                    g_norm = clip_grad_norm_decoupled(model, 1.0)
+                    step_ok = (
+                        bool(torch.isfinite(g_norm.detach()).item())
+                        if isinstance(g_norm, torch.Tensor)
+                        else math.isfinite(float(g_norm))
+                    )
+                    if use_adaptive_wsd and isinstance(g_norm, torch.Tensor):
+                        gf = g_norm.detach().float()
+                        g_ok = torch.isfinite(gf)
+                        ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
+                        ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
+                    if step_ok:
+                        if conv_ctrl is not None:
+                            if conv_ctrl.in_warmdown:
+                                conv_ctrl.step_warmdown_optimizer(
+                                    opt,
+                                    step_in_warmdown=wd_step_cur,
+                                    total_warmdown_steps=wd_total_steps,
+                                )
+                                wd_step_cur += 1
+                            elif ep == 1:
+                                conv_ctrl.apply_linear_warmup_to_optimizer(
+                                    opt,
+                                    step_in_warmup=step_in_ep,
+                                    total_warmup_steps=warmup_steps_ep1,
+                                )
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
+                        # Aggregated DeepSeek MoE load-bias step once per successful optimizer step!
+                        moe_acc.step_and_reset(step_ok=True)
+                        if weight_ema is not None and not is_cpu_swa:
+                            weight_ema.update(step_idx=opt_steps_done)
+                        opt_steps_done += 1
+                        step_in_ep += 1
+                        mean_tl = torch.stack(buf_tl).mean(dim=0)
+                        if bool(torch.isfinite(mean_tl).all()):
+                            famo.update_logits(mean_tl)
+                    else:
+                        opt.zero_grad(set_to_none=True)
+                        moe_acc.reset()
+                    buf_tl.clear()
+            if buf_tl:
+                rescale_partial_batch_grads(
+                    model.parameters(),
+                    batch_count=len(buf_tl),
+                    pool_sessions=pool_sessions,
+                )
+                g_norm = clip_grad_norm_decoupled(model, 1.0)
+                step_ok = (
+                    bool(torch.isfinite(g_norm.detach()).item())
+                    if isinstance(g_norm, torch.Tensor)
+                    else math.isfinite(float(g_norm))
+                )
+                if use_adaptive_wsd and isinstance(g_norm, torch.Tensor):
+                    gf = g_norm.detach().float()
+                    g_ok = torch.isfinite(gf)
+                    ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
+                    ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
+                if step_ok:
+                    if conv_ctrl is not None:
+                        if conv_ctrl.in_warmdown:
+                            conv_ctrl.step_warmdown_optimizer(
+                                opt,
+                                step_in_warmdown=wd_step_cur,
+                                total_warmdown_steps=wd_total_steps,
+                            )
+                            wd_step_cur += 1
+                        elif ep == 1:
+                            conv_ctrl.apply_linear_warmup_to_optimizer(
+                                opt,
+                                step_in_warmup=step_in_ep,
+                                total_warmup_steps=warmup_steps_ep1,
+                            )
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    moe_acc.step_and_reset(step_ok=True)
+                    if weight_ema is not None and not is_cpu_swa:
+                        weight_ema.update(step_idx=opt_steps_done)
+                    opt_steps_done += 1
+                    step_in_ep += 1
+                    mean_tl = torch.stack(buf_tl).mean(dim=0)
+                    if bool(torch.isfinite(mean_tl).all()):
+                        famo.update_logits(mean_tl)
+                else:
+                    opt.zero_grad(set_to_none=True)
+                    moe_acc.reset()
+                buf_tl.clear()
+
+            if step_in_ep > 0:
+                actual_steps_per_epoch = int(step_in_ep)
+            if is_cpu_swa and ep_started_in_warmdown and step_in_ep > 0 and weight_ema is not None:
+                weight_ema.update()
+
+            epochs_ran = ep
+            val_r = _eval_dualpath_split(
+                model, splits["val"], device=device, warmup_sessions=train_s, market=market
+            )
+            val_has_nan = (
+                int(val_r.get("raw_nan_count", 0)) > 0
+                or int(val_r.get("raw_q_nan_count", 0)) > 0
+                or int(val_r.get("raw_prob_nan_count", 0)) > 0
+            )
+            val_crps_raw = float("nan") if val_has_nan else float(val_r.get("crps", float("nan")))
+            val_invalid = (
+                val_has_nan
+                or int(val_r.get("n_scored_obs", 0)) <= 0
+                or (not math.isfinite(val_crps_raw))
+            )
+            val_ic = float("nan") if val_invalid else float(val_r["rank_ic"])
+            val_icir = 0.0 if val_invalid else float(val_r.get("icir", 0.0))
+            val_crps = val_crps_raw if (not val_invalid) else None
+            vs = _snapshot_gpu_vram(device)
+
+            if conv_ctrl is not None:
+                st_vec = (
+                    torch.stack(
+                        [
+                            ep_loss_sum,
+                            ep_loss_cnt,
+                            ep_ic_sum,
+                            ep_ic_cnt,
+                            ep_er_sum,
+                            ep_er_cnt,
+                            ep_gn_sum,
+                            ep_gn_cnt,
+                        ]
+                    )
+                    .cpu()
+                    .tolist()
+                )
+                ep_train_loss = st_vec[0] / st_vec[1] if st_vec[1] > 0.0 else None
+                ep_train_ic = st_vec[2] / st_vec[3] if st_vec[3] > 0.0 else None
+                ep_erank = st_vec[4] / st_vec[5] if st_vec[5] > 0.0 else None
+                ep_gnorm = st_vec[6] / st_vec[7] if st_vec[7] > 0.0 else None
+                ctrl_out = conv_ctrl.step_epoch(
+                    val_rank_ic=val_ic,
+                    val_icir=val_icir,
+                    val_crps=val_crps,
+                    train_rank_ic=ep_train_ic,
+                    train_loss=ep_train_loss,
+                    grad_norm=ep_gnorm,
+                    erank=ep_erank,
+                    hidden_dim=int(cfg.d_model),
+                    val_score_override=float("nan") if val_invalid else None,
+                    steps_in_epoch=step_in_ep,
+                )
+                val_score = float(ctrl_out["val_score"])
+                no_imp = int(conv_ctrl.no_improve_epochs)
+                if (not val_invalid) and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt):
+                    best_val_score = val_score
+                    best_val_ic = val_ic
+                    best_ep = ep
+                    tmp = ckpt_p.with_suffix(".pt.tmp")
+                    torch.save(model.state_dict(), tmp)
+                    os.replace(tmp, ckpt_p)
+                    best_ckpt_sha256 = _sha256_file(ckpt_p)
+                    has_valid_best_ckpt = True
+                if ctrl_out["warmdown_just_started"]:
+                    if weight_ema is not None and not is_cpu_swa:
+                        weight_ema.swa_start_step = opt_steps_done
+                    wd_total_steps = max(
+                        1, max(1, int(warmdown_epochs)) * max(1, actual_steps_per_epoch)
+                    )
+                    wd_step_cur = 0
+                print(
+                    f"[V12.6][EP {ep}] {rid} | val_IC={val_ic:.5f} score={val_score:.5f} "
+                    f"phase={conv_ctrl.phase} lr_m={conv_ctrl._last_lr_mult:.3f} "
+                    f"wall={time.monotonic() - ep_t0:.1f}s "
+                    f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
+                    flush=True,
+                )
+                converged = bool(ctrl_out["should_stop"])
+                pause = hooks is not None and hooks.on_epoch_end(
+                    epoch=ep,
+                    val_ic=val_ic,
+                    best_val_ic=best_val_ic,
+                    best_epoch=best_ep,
+                    no_improve=no_imp,
+                    converged=converged,
+                    model=model,
+                    optimizer=opt,
+                    famo=famo,
+                    val_score=val_score,
+                    best_val_score=best_val_score,
+                    conv_ctrl_state=conv_ctrl.state_dict(),
+                    weight_ema_state=swa_state_dict_cpu(weight_ema),
+                    extra_state=dict(
+                        opt_steps_done=int(opt_steps_done),
+                        wd_step_cur=int(wd_step_cur),
+                        wd_total_steps=int(wd_total_steps),
+                        actual_steps_per_epoch=int(actual_steps_per_epoch),
+                        best_ckpt_sha256=best_ckpt_sha256,
+                    ),
+                    epoch_extra=dict(
+                        val_icir=val_icir,
+                        val_crps=val_crps,
+                        train_rank_ic=ep_train_ic,
+                        erank=ep_erank,
+                        steps_executed=int(step_in_ep),
+                        phase=str(conv_ctrl.phase),
+                        in_warmdown=bool(conv_ctrl.in_warmdown),
+                        lr_mult=float(conv_ctrl._last_lr_mult),
+                        wd_mult=float(conv_ctrl._last_wd_mult),
+                    ),
+                )
+                if converged:
+                    stop_reason = str(ctrl_out["stop_reason"] or "converged_after_wsd_warmdown")
+                    break
+                if pause:
+                    stop_reason = "paused"
+                    break
+            else:
+                ep_sec = time.monotonic() - ep_t0
+                print(
+                    f"[V12.6][EP {ep}] {rid} | val_IC={val_ic:.5f} wall={ep_sec:.1f}s "
+                    f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
+                    flush=True,
+                )
+                if (not val_invalid) and val_ic > best_val_ic:
+                    best_val_ic = val_ic
+                    best_val_score = val_ic
+                    best_ep = ep
+                    no_imp = 0
+                    tmp = ckpt_p.with_suffix(".pt.tmp")
+                    torch.save(model.state_dict(), tmp)
+                    os.replace(tmp, ckpt_p)
+                    best_ckpt_sha256 = _sha256_file(ckpt_p)
+                    has_valid_best_ckpt = True
+                else:
+                    no_imp += 1
+                converged = ep >= min_epochs and no_imp >= patience
+                pause = hooks is not None and hooks.on_epoch_end(
+                    epoch=ep,
+                    val_ic=val_ic,
+                    best_val_ic=best_val_ic,
+                    best_epoch=best_ep,
+                    no_improve=no_imp,
+                    converged=converged,
+                    model=model,
+                    optimizer=opt,
+                    famo=famo,
+                    extra_state=dict(best_ckpt_sha256=best_ckpt_sha256),
+                )
+                if converged:
+                    stop_reason = "patience"
+                    break
+                if pause:
+                    stop_reason = "paused"
+                    break
+    finally:
+        moe_acc.close()
+
+    if has_valid_best_ckpt and ckpt_p.is_file():
+        load_state_dict_inplace_cpu(
+            model, ckpt_p, allow_missing_pre_cal=bool(pre_scale_align or pre_proper_prob_head)
         )
-        val_ic = float(val_r["rank_ic"])
-        vs = _snapshot_gpu_vram(device)
-        print(
-            f"[V12.6][EP {ep}] {rid} | val_IC={val_ic:.5f} wall={time.monotonic() - ep_t0:.1f}s "
-            f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
-            flush=True,
+
+    selected_weights_source = "best_val"
+    has_swa_candidate = weight_ema is not None and (
+        weight_ema.swa_count > 0
+        if swa_mode == "cpu_epoch_boundary_swa"
+        else weight_ema.num_updates > 0
+    )
+    if use_adaptive_wsd and stop_reason != "paused" and has_swa_candidate:
+        with weight_ema.average_parameters():
+            val_ema = _eval_dualpath_split(
+                model, splits["val"], device=device, warmup_sessions=train_s, market=market
+            )
+        ema_has_nan = (
+            int(val_ema.get("raw_nan_count", 0)) > 0
+            or int(val_ema.get("raw_q_nan_count", 0)) > 0
+            or int(val_ema.get("raw_prob_nan_count", 0)) > 0
         )
-        if val_ic > best_val_ic:
-            best_val_ic = val_ic
-            best_ep = ep
-            no_imp = 0
+        ema_crps_r = float("nan") if ema_has_nan else float(val_ema.get("crps", float("nan")))
+        ema_invalid = (
+            ema_has_nan
+            or int(val_ema.get("n_scored_obs", 0)) <= 0
+            or (not math.isfinite(ema_crps_r))
+        )
+        ema_score = (
+            float("nan")
+            if ema_invalid
+            else compute_val_composite_score(
+                float(val_ema["rank_ic"]),
+                val_icir=float(val_ema.get("icir", 0.0)),
+                val_crps=ema_crps_r,
+            )
+        )
+        if (
+            (not ema_invalid)
+            and math.isfinite(ema_score)
+            and (ema_score >= best_val_score or not has_valid_best_ckpt)
+        ):
+            weight_ema.swap_to_ema()
+            best_val_score = float(ema_score)
+            best_val_ic = float(val_ema["rank_ic"])
+            selected_weights_source = swa_mode
             tmp = ckpt_p.with_suffix(".pt.tmp")
             torch.save(model.state_dict(), tmp)
             os.replace(tmp, ckpt_p)
-        else:
-            no_imp += 1
-        converged = ep >= min_epochs and no_imp >= patience
-        pause = hooks is not None and hooks.on_epoch_end(
-            epoch=ep,
-            val_ic=val_ic,
-            best_val_ic=best_val_ic,
-            best_epoch=best_ep,
-            no_improve=no_imp,
-            converged=converged,
-            model=model,
-            optimizer=opt,
-            famo=famo,
+            has_valid_best_ckpt = True
+
+    if not has_valid_best_ckpt or not ckpt_p.is_file():
+        raise RuntimeError(
+            f"Zero valid finite validation checkpoints saved for {rid}; "
+            "refusing to export unvalidated live weights."
         )
-        if converged:
-            stop_reason = "patience"
-            break
-        if pause:
-            stop_reason = "paused"
-            break
 
-    if ckpt_p.is_file():
-        model.load_state_dict(torch.load(ckpt_p, map_location=device, weights_only=True))
-
-    cal_r = _eval_dualpath_split(model, splits["cal"], device=device, warmup_sessions=splits["val"])
-    ev_r = _eval_dualpath_split(model, splits["eval"], device=device, warmup_sessions=splits["cal"])
+    cal_r = _eval_dualpath_split(
+        model, splits["cal"], device=device, warmup_sessions=splits["val"], market=market
+    )
+    ev_r = _eval_dualpath_split(
+        model, splits["eval"], device=device, warmup_sessions=splits["cal"], market=market
+    )
     regime = "CN_2013" if market == "CN" else ("CRYPTO_2017" if market == "CRYPTO" else "US_2013")
     s6.save_canonical_20key_npz(
         pre_npz,
@@ -451,15 +982,24 @@ def _train_one_dualpath(
         f"SR1={pm['oos_sr_1x']} SR2={pm['oos_sr_2x']} SessMAE={pm['oos_session_mae']}",
         flush=True,
     )
-    rec = {
+    rec: dict[str, Any] = {
         "record_id": rid,
         "market": market,
         "dataset_arm": dataset_arm,
         "seed": seed,
         "total_params_m": round(tot_p / 1e6, 3),
         "active_params_m": round(act_p / 1e6, 3),
+        "epochs_ran": int(epochs_ran),
         "best_val_epoch": best_ep,
         "val_rank_ic": round(best_val_ic, 5),
+        "best_val_score": round(
+            best_val_score if math.isfinite(best_val_score) else best_val_ic, 5
+        ),
+        "selected_val_score": float(
+            best_val_score if math.isfinite(best_val_score) else best_val_ic
+        ),
+        "selected_weights_source": selected_weights_source,
+        "stop_reason": stop_reason,
         "wall_sec": round(time.monotonic() - t0, 2),
         "pretrain_metrics": pre_m,
         "posttrain_metrics": pm,
@@ -467,9 +1007,11 @@ def _train_one_dualpath(
         "post_npz_sha256": post_res["npz_sha256"],
         "config": cfg_dict,
         "config_path": str(cfg_p),
+        "v14_pre_upgrades": {**v14_flags, "selected_weights_source": selected_weights_source},
     }
+    if conv_ctrl is not None:
+        rec["convergence_telemetry"] = conv_ctrl.telemetry()
     if hooks is not None:
-        rec["stop_reason"] = stop_reason
         rec["pre_npz_path"] = str(pre_npz)
         rec["post_npz_path"] = str(post_res["npz_path"])
         rec["ckpt_path"] = str(ckpt_p)

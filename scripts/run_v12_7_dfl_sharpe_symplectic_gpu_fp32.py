@@ -18,6 +18,7 @@ import datetime
 import gc
 import gzip
 import json
+import math
 import os
 import sys
 import time
@@ -26,7 +27,6 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
@@ -49,10 +49,30 @@ from run_v12_pareto_arena_and_gpu_train_fp32 import (  # noqa: E402
 
 from mars_titan.models.mmarrs.dfl_net_sharpe_loss_v12_7 import (  # noqa: E402
     DecisionFocusedNetSharpeLoss,
+    _pad_portfolio_state,
+    _turnover_with_sorted,
+)
+from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (  # noqa: E402
+    AdaptiveConvergenceConfig,
+    AdaptiveLearningConvergenceController,
+    HiddenRankFloorRegularizer,
+    _cross_sectional_rank_ic_tensor,
+    compute_val_composite_score,
 )
 from mars_titan.models.mmarrs.pareto_v12_sota import (  # noqa: E402
     FinanceFAMO,
+    MoELoadBiasAccumulator,
     StrictFP32MultiTaskLosses,
+    assert_npz_strictly_pre_2024,
+    assert_splits_strictly_pre_2024,
+    build_v14_swa_tracker,
+    clip_grad_norm_decoupled,
+    deployed_cross_sectional_alpha,
+    differentiable_deployed_direction,
+    extract_realized_vol_tensor,
+    load_state_dict_inplace_cpu,
+    split_pre_calibration_param_group,
+    swa_state_dict_cpu,
 )
 from mars_titan.models.mmarrs.scalable_moe_loop_mcjepa_v12 import (  # noqa: E402
     CompletePScalingLawConfig,
@@ -72,6 +92,626 @@ _DEFAULT_TRIALS: tuple[tuple[str, str, str], ...] = (
     ("PARETO_APEX", "CN", "v10_continuo_1926"),
     ("PARETO_APEX", "US", "v10_modern_2000"),
 )
+_PARETO_NO_DECAY_SUBSTRS: tuple[str, ...] = (
+    "bias",
+    "norm",
+    "gamma",
+    "snr_gain",
+    "dir_bias",
+    "log_fisher_prior",
+    "exo_logit",
+    "g_cal",
+    "a_cal",
+    "b_cal",
+)
+
+
+def _build_pareto_apex_param_groups(
+    model: torch.nn.Module,
+    *,
+    lr: float = 2.5e-4,
+    weight_decay: float = 3e-4,
+) -> list[dict[str, Any]]:
+    """Split PARETO_APEX params so 1D norms/biases/scalar priors receive `weight_decay=0.0`."""
+    decay: list[torch.nn.Parameter] = []
+    no_decay: list[torch.nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim <= 1 or any(sub in name for sub in _PARETO_NO_DECAY_SUBSTRS):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups: list[dict[str, Any]] = []
+    if decay:
+        groups.append({"params": decay, "lr": float(lr), "weight_decay": float(weight_decay)})
+    if no_decay:
+        groups.append({"params": no_decay, "lr": float(lr), "weight_decay": 0.0})
+    return groups
+
+
+def _compute_dfl_epoch_schedule(
+    epoch: int,
+    *,
+    base_w_dfl: float = 0.45,
+    base_cost_rate: float = 0.0010,
+    dfl_warmup_epochs: int = 2,
+    dfl_cost_scale: float = 1.0,
+) -> tuple[float, float, float]:
+    """Delayed-warmup DFL ramp (`ep1 -> 0.0x`, `ep2 -> 0.5x`, `ep3+ -> 1.0x`) on outer `w_dfl` only.
+
+    The inner economic cost `c_eff = base_cost_rate * dfl_cost_scale` is NEVER multiplied by
+    `mult`, preventing double-ramping of turnover penalties during warmup epochs.
+    """
+    wu = max(0, int(dfl_warmup_epochs))
+    mult = 1.0 if wu == 0 else min(1.0, max(0.0, float(int(epoch) - 1) / float(wu)))
+    w_dfl_eff = float(base_w_dfl) * mult
+    c_eff = float(base_cost_rate) * float(dfl_cost_scale)
+    return float(mult), float(w_dfl_eff), float(c_eff)
+
+
+def _update_dfl_antifreeze(
+    mean_turnover: float | None,
+    *,
+    w_dfl_eff: float,
+    c_eff: float,
+    dfl_cost_scale: float,
+    turnover_floor: float = 0.15,
+) -> tuple[float, bool]:
+    """Anti-freeze turnover guard: halves next-epoch `c_eff` if active DFL turnover `< 0.15`."""
+    if (
+        float(w_dfl_eff) > 0.0
+        and float(c_eff) > 0.0
+        and mean_turnover is not None
+        and math.isfinite(float(mean_turnover))
+        and float(mean_turnover) < float(turnover_floor)
+    ):
+        return max(float(dfl_cost_scale) * 0.5, 1.0 / 32.0), True
+    return float(dfl_cost_scale), False
+
+
+_DFLCarryState = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+]
+
+
+def _factor_neutralize_fp64_torch(
+    p_clean: torch.Tensor,
+    exposures: torch.Tensor | None,
+    *,
+    mask_b: torch.Tensor | None = None,
+    ridge_lambda: float = 1.0,
+) -> torch.Tensor:
+    """Exact FP64 ridge factor neutralization with unpenalized intercept (0-sync, autograd-safe)."""
+    n = int(p_clean.shape[0])
+    if mask_b is None:
+        p_dm = p_clean - p_clean.mean()
+        if (
+            exposures is None
+            or exposures.ndim != 2
+            or int(exposures.shape[0]) != n
+            or int(exposures.shape[1]) == 0
+            or n < 8
+        ):
+            return p_dm
+        x = torch.nan_to_num(
+            exposures.to(device=p_clean.device, dtype=torch.float64),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        ones = torch.ones((n, 1), device=p_clean.device, dtype=torch.float64)
+        x_aug = torch.cat([ones, x], dim=-1)
+        k = int(x_aug.shape[1])
+        pen = float(ridge_lambda) * torch.eye(k, device=p_clean.device, dtype=torch.float64)
+        pen[0, 0] = 0.0
+        beta = torch.linalg.solve(x_aug.T @ x_aug + pen, x_aug.T @ p_dm)
+        resid = p_dm - x_aug @ beta
+        return resid - resid.mean()
+
+    m_f = mask_b.to(dtype=torch.float64)
+    cnt = m_f.sum()
+    denom = cnt.clamp_min(1.0)
+    p_mean = p_clean.sum() / denom
+    p_dm = torch.where(mask_b, p_clean - p_mean, 0.0)
+    if (
+        exposures is None
+        or exposures.ndim != 2
+        or int(exposures.shape[0]) != n
+        or int(exposures.shape[1]) == 0
+        or n < 8
+    ):
+        return p_dm
+    x = torch.nan_to_num(
+        exposures.to(device=p_clean.device, dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    m_col = m_f.unsqueeze(-1)
+    x_aug = torch.cat([m_col, x * m_col], dim=-1)
+    k = int(x_aug.shape[1])
+    pen = float(ridge_lambda) * torch.eye(k, device=p_clean.device, dtype=torch.float64)
+    has_enough = cnt >= 8.0
+    pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
+    beta = torch.linalg.solve(x_aug.T @ x_aug + pen, x_aug.T @ p_dm)
+    resid = torch.where(mask_b, p_dm - x_aug @ beta, 0.0)
+    resid_mean = resid.sum() / denom
+    return torch.where(mask_b, resid - resid_mean, 0.0)
+
+
+def _forward_dfl_window_with_carry(
+    dfl: DecisionFocusedNetSharpeLoss,
+    preds: list[torch.Tensor],
+    targets: list[torch.Tensor],
+    asset_ids: list[torch.Tensor],
+    exposures: list[torch.Tensor | None],
+    masks: list[torch.Tensor | None] | None = None,
+    *,
+    target_masks: list[torch.Tensor | None] | None = None,
+    prev_state: _DFLCarryState | None = None,
+) -> tuple[dict[str, torch.Tensor], _DFLCarryState | None]:
+    """Differentiable FP64 DFL window carrying detached pre-window holdings across windows (0-sync).
+
+    `masks` is the strictly decision-time investable mask (ZERO future target availability!).
+    `target_masks` (defaulting to `masks` when omitted) is applied strictly to realized returns
+    `y_eff` after decision-time portfolio weights `w_t` are already formed.
+    """
+    w_len = len(preds)
+    if w_len < 2:
+        zero = preds[0].new_zeros((), dtype=torch.float32) if w_len > 0 else torch.tensor(0.0)
+        return (
+            {
+                "loss": zero,
+                "window_sharpe": zero,
+                "mean_net_bps": zero,
+                "mean_turnover": zero,
+            },
+            prev_state,
+        )
+
+    net_rets: list[torch.Tensor] = []
+    turnovers: list[torch.Tensor] = []
+    valid_sessions: list[torch.Tensor] = []
+    if prev_state is not None:
+        w_prev: torch.Tensor | None = prev_state[0].detach().to(dtype=torch.float64)
+        aid_prev: torch.Tensor | None = prev_state[1].detach()
+        aid_prev_s: torch.Tensor | None = prev_state[2].detach()
+        w_prev_s: torch.Tensor | None = prev_state[3].detach().to(dtype=torch.float64)
+        has_prev: torch.Tensor | None = (
+            prev_state[4].detach() if prev_state[4] is not None else None
+        )
+    else:
+        w_prev = None
+        aid_prev = None
+        aid_prev_s = None
+        w_prev_s = None
+        has_prev = None
+
+    for i in range(w_len):
+        p = preds[i].to(dtype=torch.float64)
+        y = targets[i].to(dtype=torch.float64)
+        aid = asset_ids[i]
+        exp = exposures[i]
+        m_i = masks[i] if (masks is not None and masks[i] is not None) else None
+        tm_i = (
+            target_masks[i] if (target_masks is not None and target_masks[i] is not None) else m_i
+        )
+
+        if m_i is not None:
+            m_b = m_i.to(device=p.device, dtype=torch.bool).reshape(-1) & torch.isfinite(p)
+            m_f = m_b.to(dtype=torch.float64)
+            cnt = m_f.sum()
+            sess_ok = cnt >= 8.0
+            sentinels = -(torch.arange(aid.shape[0], device=aid.device, dtype=aid.dtype) + 1)
+            aid_eff = torch.where(m_b, aid, sentinels)
+            p_clean = torch.where(m_b, p, 0.0)
+            if dfl.neutralize_factors:
+                alpha = _factor_neutralize_fp64_torch(p_clean, exp, mask_b=m_b)
+            else:
+                p_mean = p_clean.sum() / cnt.clamp_min(1.0)
+                alpha = torch.where(m_b, p_clean - p_mean, 0.0)
+            # Strictly scale-invariant FP64 unit-L1 normalization matching validation!
+            a_abs_max = alpha.abs().amax()
+            p_abs_max = p_clean.abs().amax()
+            has_sig = (a_abs_max > 0.0) & (a_abs_max > 1e-12 * p_abs_max)
+            scale_det = torch.where(a_abs_max > 0.0, a_abs_max.detach(), p.new_ones(()))
+            alpha_s = alpha / scale_det
+            l1_s = alpha_s.abs().sum()
+            w_t_raw = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+            w_t = torch.where(sess_ok, w_t_raw, 0.0)
+        else:
+            sess_ok = p.new_ones((), dtype=torch.bool)
+            aid_eff = aid
+            p_clean = torch.where(torch.isfinite(p), p, 0.0)
+            alpha = (
+                _factor_neutralize_fp64_torch(p_clean, exp)
+                if dfl.neutralize_factors
+                else (p_clean - p_clean.mean())
+            )
+            a_abs_max = alpha.abs().amax()
+            p_abs_max = p_clean.abs().amax()
+            has_sig = (a_abs_max > 0.0) & (a_abs_max > 1e-12 * p_abs_max)
+            scale_det = torch.where(a_abs_max > 0.0, a_abs_max.detach(), p.new_ones(()))
+            alpha_s = alpha / scale_det
+            l1_s = alpha_s.abs().sum()
+            w_t = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+
+        if tm_i is not None:
+            tv_b = tm_i.to(device=y.device, dtype=torch.bool).reshape(-1) & torch.isfinite(y)
+            y_eff = torch.where(tv_b, y, 0.0)
+        else:
+            y_eff = torch.where(torch.isfinite(y), y, 0.0)
+
+        order_c = torch.argsort(aid_eff)
+        aid_c_s = aid_eff[order_c]
+        gross_t = (w_t * y_eff).sum()
+        to_first = w_t.abs().sum()
+        if w_prev is None:
+            to_t = to_first
+        else:
+            to_vs_prev = _turnover_with_sorted(
+                w_t, aid_eff, aid_c_s, w_prev, aid_prev, aid_prev_s, w_prev_s
+            )
+            to_t = (
+                torch.where(has_prev, to_vs_prev, to_first) if has_prev is not None else to_vs_prev
+            )
+        net_t = gross_t - float(dfl.cost_rate) * to_t
+        net_rets.append(net_t)
+        turnovers.append(to_t)
+        valid_sessions.append(sess_ok)
+
+        # Exact FP64 mark-to-market net-equity drift matching validation divisor `eq_mult > 1e-6`!
+        eq_mult = 1.0 + net_t
+        eq_ok = eq_mult > 1e-6
+        w_drift = torch.where(eq_ok, (w_t * (1.0 + y_eff)) / eq_mult.clamp_min(1e-6), 0.0)
+        w_drift_s = w_drift[order_c]
+
+        if m_i is None:
+            w_prev, aid_prev, aid_prev_s, w_prev_s = w_drift, aid_eff, aid_c_s, w_drift_s
+            has_prev = None
+        elif w_prev is None:
+            w_prev, aid_prev, aid_prev_s, w_prev_s = w_drift, aid_eff, aid_c_s, w_drift_s
+            has_prev = sess_ok
+        else:
+            assert aid_prev is not None and aid_prev_s is not None and w_prev_s is not None
+            n_max = max(int(w_drift.shape[0]), int(w_prev.shape[0]))
+            wc_p, ac_p, acs_p, wcs_p = _pad_portfolio_state(
+                w_drift, aid_eff, aid_c_s, w_drift_s, n_max
+            )
+            wp_p, ap_p, aps_p, wps_p = _pad_portfolio_state(
+                w_prev, aid_prev, aid_prev_s, w_prev_s, n_max
+            )
+            w_prev = torch.where(sess_ok, wc_p, wp_p)
+            aid_prev = torch.where(sess_ok, ac_p, ap_p)
+            aid_prev_s = torch.where(sess_ok, acs_p, aps_p)
+            w_prev_s = torch.where(sess_ok, wcs_p, wps_p)
+            has_prev = (has_prev | sess_ok) if has_prev is not None else None
+
+    r_vec = torch.stack(net_rets)
+    to_vec = torch.stack(turnovers)
+    v_mask = torch.stack(valid_sessions)
+    v_f = v_mask.to(dtype=torch.float64)
+    n_valid = v_f.sum()
+    enough = n_valid >= 2.0
+    denom = n_valid.clamp_min(1.0)
+
+    r_eff = torch.where(v_mask, r_vec, 0.0)
+    mu = r_eff.sum() / denom
+    diff = torch.where(v_mask, r_eff - mu, 0.0)
+    var = (diff * diff).sum() / denom
+    sd = torch.sqrt(var + 1e-8)
+    sharpe = mu / sd
+
+    down = torch.where(v_mask, torch.clamp(-r_eff, min=0.0), 0.0)
+    down_sd = torch.sqrt((down * down).sum() / denom + 1e-8)
+    sortino = mu / down_sd
+
+    raw_loss = -sharpe - float(dfl.sortino_weight) * sortino - float(dfl.return_weight) * mu
+    zero64 = r_vec.new_zeros(())
+    loss = torch.where(enough, raw_loss, zero64).to(dtype=torch.float32)
+    mean_to = torch.where(v_mask, to_vec, 0.0).sum() / denom
+
+    next_state: _DFLCarryState | None = None
+    if (
+        w_prev is not None
+        and aid_prev is not None
+        and aid_prev_s is not None
+        and w_prev_s is not None
+    ):
+        next_state = (
+            w_prev.detach(),
+            aid_prev.detach(),
+            aid_prev_s.detach(),
+            w_prev_s.detach(),
+            has_prev.detach() if has_prev is not None else None,
+        )
+    return (
+        {
+            "loss": loss,
+            "window_sharpe": torch.where(enough, sharpe, zero64).detach().to(dtype=torch.float32),
+            "mean_net_bps": torch.where(enough, mu * 1e4, zero64).detach().to(dtype=torch.float32),
+            "mean_turnover": torch.where(enough, mean_to, zero64).detach().to(dtype=torch.float32),
+        },
+        next_state,
+    )
+
+
+_FALLBACK_EXEC_PROFILES: dict[str, dict[str, float]] = {
+    "US": {"spread_bps": 5.0, "impact_eta": 0.15, "aum_musd": 50.0, "stamp_bps": 0.0},
+    "CN": {"spread_bps": 5.0, "impact_eta": 0.15, "aum_musd": 50.0, "stamp_bps": 10.0},
+    "CRYPTO": {"spread_bps": 8.0, "impact_eta": 0.18, "aum_musd": 10.0, "stamp_bps": 0.0},
+}
+
+
+def _compute_v12_7_val_net_sharpe(
+    va: dict[str, Any],
+    *,
+    market: str = "US",
+    base_cost_rate: float = 0.0010,
+    neutralize_factors: bool = True,
+    ridge_lambda: float = 1.0,
+) -> dict[str, float]:
+    """Institutional val accounting: decision-time weights, factor-neut, drift, exits & calendar."""
+    try:
+        from mars_titan.evaluation.master_38metrics_robustness_audit_v12 import MARKET_EXEC_PARAMS
+
+        exec_table = MARKET_EXEC_PARAMS
+    except Exception:
+        exec_table = _FALLBACK_EXEC_PROFILES
+
+    mkt_u = str(market).upper()
+    # Use centered `alpha_cs` when present to avoid FP32 `mu_m` mantissa cancellation!
+    p_src = va["alpha_cs"] if "alpha_cs" in va else va["pred"]
+    p_v = np.asarray(p_src, dtype=np.float64)
+    y_v = np.asarray(va["y"], dtype=np.float64)
+    aid_v = np.asarray(va["aid"], dtype=np.int64)
+    bd_v = np.asarray(va["bounds"], dtype=np.int64)
+    n_rows = int(p_v.shape[0])
+    if n_rows == 0 or bd_v.size == 0:
+        ppy0 = 365.0 if mkt_u == "CRYPTO" else 252.0
+        return {"val_sr": 0.0, "periods_per_year": ppy0, "mean_turnover": 0.0, "mean_cost": 0.0}
+
+    exp_raw = va.get("exp")
+    exp_arr: np.ndarray | None = None
+    if neutralize_factors and exp_raw is not None:
+        exp_cand = np.asarray(exp_raw, dtype=np.float64)
+        if exp_cand.ndim == 2 and int(exp_cand.shape[0]) == n_rows and int(exp_cand.shape[1]) > 0:
+            exp_arr = exp_cand
+
+    tv_raw = va.get("target_valid")
+    tv_v = (
+        np.asarray(tv_raw, dtype=bool).reshape(-1)
+        if tv_raw is not None and int(np.asarray(tv_raw).size) == n_rows
+        else np.isfinite(y_v)
+    )
+    inv_raw = va.get("investable")
+    inv_v = (
+        np.asarray(inv_raw, dtype=bool).reshape(-1)
+        if inv_raw is not None and int(np.asarray(inv_raw).size) == n_rows
+        else np.ones(n_rows, dtype=bool)
+    )
+    ic_raw = va.get("is_crypto")
+    ic_v = (
+        np.asarray(ic_raw, dtype=bool).reshape(-1)
+        if ic_raw is not None and int(np.asarray(ic_raw).size) == n_rows
+        else None
+    )
+    all_crypto = bool(ic_v is not None and n_rows > 0 and ic_v.all())
+    ppy = 365.0 if (mkt_u == "CRYPTO" or all_crypto) else 252.0
+
+    vol_raw = va.get("vol")
+    adv_raw = va.get("adv")
+    has_exec_inputs = (
+        mkt_u in exec_table
+        and vol_raw is not None
+        and adv_raw is not None
+        and int(np.asarray(vol_raw).size) == n_rows
+        and int(np.asarray(adv_raw).size) == n_rows
+    )
+    vol_arr = np.asarray(vol_raw, dtype=np.float64).reshape(-1) if has_exec_inputs else None
+    adv_arr = np.asarray(adv_raw, dtype=np.float64).reshape(-1) if has_exec_inputs else None
+    cfg = exec_table.get(mkt_u, _FALLBACK_EXEC_PROFILES["US"])
+    cr_cfg = exec_table.get("CRYPTO", _FALLBACK_EXEC_PROFILES["CRYPTO"])
+    eq_sp = float(cfg["spread_bps"]) * 1e-4
+    eq_eta = float(cfg["impact_eta"])
+    eq_st = float(cfg["stamp_bps"]) * 1e-4
+    aum_usd = float(cr_cfg["aum_musd"] if all_crypto else cfg["aum_musd"]) * 1e6
+    cr_sp = float(cr_cfg["spread_bps"]) * 1e-4
+    cr_eta = float(cr_cfg["impact_eta"])
+
+    rets_v: list[float] = []
+    tos_v: list[float] = []
+    costs_v: list[float] = []
+    # Pre-trade marked-to-market drifted holdings from the end of the previous session
+    prev_w: dict[int, float] = {}
+    prev_v: dict[int, float] = {}
+    prev_a: dict[int, float] = {}
+    prev_ic: dict[int, bool] = {}
+
+    for lo, hi in bd_v:
+        lo_i, hi_i = int(lo), int(hi)
+        if hi_i <= lo_i:
+            continue
+        ps = p_v[lo_i:hi_i]
+        ys = y_v[lo_i:hi_i]
+        ids = aid_v[lo_i:hi_i].tolist()
+        inv_s = inv_v[lo_i:hi_i] & np.isfinite(ps)
+        tv_s = tv_v[lo_i:hi_i] & np.isfinite(ys)
+
+        # Form holdings strictly on decision-time investable universe (scale-invariant, 0 lookahead)
+        w = np.zeros_like(ps, dtype=np.float64)
+        n_inv = int(inv_s.sum())
+        if n_inv >= 2:
+            p_inv = ps[inv_s]
+            z = p_inv - float(np.mean(p_inv))
+            if exp_arr is not None and n_inv >= 8:
+                x_s = np.nan_to_num(exp_arr[lo_i:hi_i][inv_s], nan=0.0, posinf=0.0, neginf=0.0)
+                x_aug = np.concatenate([np.ones((n_inv, 1), dtype=np.float64), x_s], axis=-1)
+                k_f = int(x_aug.shape[1])
+                pen = float(ridge_lambda) * np.eye(k_f, dtype=np.float64)
+                pen[0, 0] = 0.0
+                beta = np.linalg.solve(x_aug.T @ x_aug + pen, x_aug.T @ z)
+                resid = z - x_aug @ beta
+                z = resid - float(np.mean(resid))
+            a_abs_max = float(np.max(np.abs(z)))
+            p_abs_max = float(np.max(np.abs(p_inv)))
+            if a_abs_max > 0.0 and a_abs_max > 1e-12 * p_abs_max:
+                z_s = z / a_abs_max
+                l1_s = float(np.sum(np.abs(z_s)))
+                if l1_s > 0.0:
+                    w[inv_s] = z_s / l1_s
+
+        w_prev_al = np.array([prev_w.get(int(k), 0.0) for k in ids], dtype=np.float64)
+        dw_act = np.abs(w - w_prev_al)
+        sell_act = np.maximum(w_prev_al - w, 0.0)
+
+        curr_set = {int(k) for k in ids}
+        ex_ids = [k for k in prev_w if k not in curr_set]
+        ex_w = np.array([prev_w[k] for k in ex_ids], dtype=np.float64) if ex_ids else np.zeros(0)
+        ex_dw = np.abs(ex_w)
+        ex_sell = np.maximum(ex_w, 0.0)
+        to_t = float(np.sum(dw_act)) + float(np.sum(ex_dw))
+
+        if has_exec_inputs and vol_arr is not None and adv_arr is not None:
+            vs_raw = np.where(np.isfinite(vol_arr[lo_i:hi_i]), np.abs(vol_arr[lo_i:hi_i]), 0.02)
+            ic_s = ic_v[lo_i:hi_i] if ic_v is not None else None
+            # Strictly causal per-session vol unit conversion using exact asset calendar
+            # (sqrt(365) for CRYPTO 24/7 vs sqrt(252) for US/CN equities!).
+            med_v = float(np.median(vs_raw)) if vs_raw.size > 0 else 0.02
+            if med_v > 0.35:
+                if ic_s is not None:
+                    ann_div: np.ndarray | float = np.where(ic_s, np.sqrt(365.0), np.sqrt(252.0))
+                else:
+                    ann_div = np.sqrt(ppy)
+                vs = np.clip(vs_raw / ann_div, 1e-4, 0.35)
+            else:
+                vs = np.clip(vs_raw, 1e-4, 0.35)
+            adv_s = np.maximum(
+                np.where(np.isfinite(adv_arr[lo_i:hi_i]), adv_arr[lo_i:hi_i], 1e7), 1e4
+            )
+            if ic_s is not None:
+                sp_vec: np.ndarray | float = np.where(ic_s, cr_sp, eq_sp)
+                eta_vec: np.ndarray | float = np.where(ic_s, cr_eta, eq_eta)
+                st_vec: np.ndarray | float = np.where(ic_s, 0.0, eq_st)
+            else:
+                sp_vec, eta_vec, st_vec = eq_sp, eq_eta, eq_st
+            part = np.clip((dw_act * aum_usd) / adv_s, 0.0, 1.0)
+            cost_act = (
+                float(np.sum(dw_act * sp_vec))
+                + float(np.sum(sell_act * st_vec))
+                + float(np.sum(dw_act * eta_vec * vs * np.sqrt(part)))
+            )
+            if ex_ids:
+                ex_v = np.array([prev_v.get(k, 0.02) for k in ex_ids], dtype=np.float64)
+                ex_adv = np.maximum(
+                    np.array([prev_a.get(k, 1e7) for k in ex_ids], dtype=np.float64), 1e4
+                )
+                ex_part = np.clip((ex_dw * aum_usd) / ex_adv, 0.0, 1.0)
+                if ic_v is not None:
+                    ex_ic = np.array([prev_ic.get(k, False) for k in ex_ids], dtype=bool)
+                    ex_sp: np.ndarray | float = np.where(ex_ic, cr_sp, eq_sp)
+                    ex_eta: np.ndarray | float = np.where(ex_ic, cr_eta, eq_eta)
+                    ex_st: np.ndarray | float = np.where(ex_ic, 0.0, eq_st)
+                else:
+                    ex_sp, ex_eta, ex_st = eq_sp, eq_eta, eq_st
+                cost_ex = (
+                    float(np.sum(ex_dw * ex_sp))
+                    + float(np.sum(ex_sell * ex_st))
+                    + float(np.sum(ex_dw * ex_eta * ex_v * np.sqrt(ex_part)))
+                )
+            else:
+                cost_ex = 0.0
+            cost_t = cost_act + cost_ex
+        else:
+            vs = np.full(len(ids), 0.02, dtype=np.float64)
+            adv_s = np.full(len(ids), 1e7, dtype=np.float64)
+            ic_s = ic_v[lo_i:hi_i] if ic_v is not None else None
+            cost_t = float(base_cost_rate) * to_t
+
+        y_eff = np.where(tv_s, ys, 0.0)
+        gross_t = float(np.dot(w, y_eff))
+        net_t = gross_t - cost_t
+        rets_v.append(net_t)
+        tos_v.append(to_t)
+        costs_v.append(cost_t)
+
+        # Mark holdings to market divided by NET equity (`1 + gross - cost`), matching DFL carry!
+        eq_mult = 1.0 + net_t
+        if eq_mult > 1e-6:
+            w_post = w * (1.0 + y_eff) / eq_mult
+        else:
+            w_post = np.zeros_like(w)
+        prev_w = {int(k): float(wv) for k, wv in zip(ids, w_post, strict=True) if abs(wv) > 1e-15}
+        prev_v = {int(k): float(vv) for k, vv in zip(ids, vs, strict=True)}
+        prev_a = {int(k): float(av) for k, av in zip(ids, adv_s, strict=True)}
+        if ic_s is not None:
+            prev_ic = {int(k): bool(cv) for k, cv in zip(ids, ic_s.tolist(), strict=True)}
+
+    rv = np.asarray(rets_v, dtype=np.float64)
+    sd = float(np.std(rv, ddof=1)) if len(rv) >= 5 else 0.0
+    val_sr = float(np.mean(rv) / sd * np.sqrt(ppy)) if (len(rv) >= 5 and sd > 1e-12) else 0.0
+    return {
+        "val_sr": val_sr,
+        "periods_per_year": ppy,
+        "mean_turnover": float(np.mean(tos_v)) if tos_v else 0.0,
+        "mean_cost": float(np.mean(costs_v)) if costs_v else 0.0,
+    }
+
+
+def _eval_v12_7_val_metrics(
+    model: torch.nn.Module,
+    val_sessions: Any,
+    *,
+    device: torch.device,
+    base_cost_rate: float,
+    use_adaptive_wsd: bool,
+    market: str = "US",
+    neutralize_factors: bool = True,
+) -> dict[str, Any]:
+    """Evaluate strictly on `val` returning RankIC, Net-Sharpe, ICIR, CRPS & composite score."""
+    val_r = _eval_v12_split(model, val_sessions, device=device, market=market)  # type: ignore[arg-type]
+    val_has_nan = (
+        int(val_r.get("raw_nan_count", 0)) > 0
+        or int(val_r.get("raw_q_nan_count", 0)) > 0
+        or int(val_r.get("raw_prob_nan_count", 0)) > 0
+    )
+    val_crps_raw = float("nan") if val_has_nan else float(val_r.get("crps", float("nan")))
+    val_invalid = (
+        val_has_nan or int(val_r.get("n_scored_obs", 0)) <= 0 or (not math.isfinite(val_crps_raw))
+    )
+    val_ic = float("nan") if val_invalid else float(val_r["rank_ic"])
+    val_icir = 0.0 if val_invalid else float(val_r.get("icir", 0.0))
+    val_crps = val_crps_raw if (not val_invalid) else None
+    port_m = _compute_v12_7_val_net_sharpe(
+        val_r["arr"],
+        market=market,
+        base_cost_rate=base_cost_rate,
+        neutralize_factors=neutralize_factors,
+    )
+    val_sr = float("nan") if val_invalid else float(port_m["val_sr"])
+    if val_invalid:
+        val_score = float("nan")
+    elif use_adaptive_wsd:
+        base_comp = compute_val_composite_score(val_ic, val_icir=val_icir, val_crps=val_crps)
+        val_score = (
+            float(base_comp + 0.0167 * (val_sr if math.isfinite(val_sr) else 0.0))
+            if math.isfinite(base_comp)
+            else float("nan")
+        )
+    else:
+        val_score = 30.0 * val_ic + 0.5 * val_sr
+    return {
+        "val_ic": val_ic,
+        "val_sr": val_sr,
+        "val_icir": val_icir,
+        "val_crps": val_crps,
+        "val_score": val_score,
+        "val_has_nan": bool(val_invalid),
+        "val_mean_turnover": float(port_m["mean_turnover"]),
+        "periods_per_year": float(port_m["periods_per_year"]),
+    }
 
 
 def _train_dfl_model(
@@ -91,6 +731,15 @@ def _train_dfl_model(
     patience: int = 3,
     splits: dict[str, Any] | None = None,
     hooks: Any | None = None,
+    use_adaptive_wsd: bool = True,
+    warmdown_epochs: int = 3,
+    overfit_gap_patience: int = 3,
+    vol_equivariant_tail: bool = True,
+    pre_scale_align: bool = True,
+    pre_proper_prob_head: bool = True,
+    dfl_warmup_epochs: int = 2,
+    dfl_turnover_floor: float = 0.15,
+    gpu_ema_max_params: int = 250_000_000,
 ) -> dict[str, Any]:
     import train_and_certify_5families_fp32 as s6
 
@@ -104,18 +753,23 @@ def _train_dfl_model(
     rid = f"v12_7__DFL_SHARPE_{arch}__{market}__{arm_tag}__s{seed}"
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
-    ckpt_p = out_dir / "checkpoints" / f"{rid}.best.pt"
+    ckpt_p = out_dir / "checkpoints" / f"{rid}__w{int(window_sessions)}.best.pt"
     cfg_p = out_dir / "checkpoints" / f"{rid}.config.json"
     rec_p = out_dir / "records" / f"{rid}.json"
     tel_p = out_dir / "telemetry" / f"{rid}.jsonl"
     for d_mk in (ckpt_p.parent, rec_p.parent, tel_p.parent):
         d_mk.mkdir(parents=True, exist_ok=True)
+    # Enforce strict <2024 seal BEFORE any cached-NPZ early return (even when splits is None)!
+    if splits is not None:
+        assert_splits_strictly_pre_2024(splits)
     if hooks is None and rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
+        assert_npz_strictly_pre_2024(pre_npz)
+        assert_npz_strictly_pre_2024(post_npz)
         print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
         return json.loads(rec_p.read_text(encoding="utf-8"))
 
     if splits is not None:
-        pass  # sessions already loaded and fingerprinted by the caller (campaign launcher)
+        pass  # sessions already loaded, sealed, and fingerprinted by caller
     elif data_root is not None:
         from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
 
@@ -127,10 +781,12 @@ def _train_dfl_model(
             names = [b.strip() for b in blocks.split(",") if b.strip()]
             transforms = list(build_block_transforms(market, data_root, names))
         splits = load_v13_splits(market, arm_tag, data_root, transforms=transforms)
+        assert_splits_strictly_pre_2024(splits)
     else:
         splits = _load_full_unreduced_splits(
             market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
         )
+        assert_splits_strictly_pre_2024(splits)
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
@@ -148,9 +804,20 @@ def _train_dfl_model(
 
     if arch == "PARETO_APEX":
         model: torch.nn.Module = MarsTitanV12ParetoApexNet(
-            d_in=d_in, d_macro=d_macro, d_model=384, d_ff=1152, n_layers=4
+            d_in=d_in,
+            d_macro=d_macro,
+            d_model=384,
+            d_ff=1152,
+            n_layers=4,
+            pre_scale_align=bool(pre_scale_align),
+            pre_proper_prob_head=bool(pre_proper_prob_head),
         ).to(device=device, dtype=torch.float32)
-        opt = FactoredCautiousAdamWFP32(model.parameters(), lr=2.5e-4, weight_decay=3e-4)
+        # Bugfix #2: split 1D norms/biases/scalar priors to weight_decay=0.0!
+        groups = _build_pareto_apex_param_groups(model, lr=2.5e-4, weight_decay=3e-4)
+        if pre_scale_align or pre_proper_prob_head:
+            groups = split_pre_calibration_param_group(model, groups, cal_lr=5e-3)
+        opt = FactoredCautiousAdamWFP32(groups, lr=2.5e-4)
+        hidden_dim_val = 384
         model_cfg: dict[str, Any] = {
             "arch": "PARETO_APEX",
             "d_in": int(d_in),
@@ -160,6 +827,7 @@ def _train_dfl_model(
             "n_layers": 4,
             "lr": 2.5e-4,
             "weight_decay": 3e-4,
+            "pareto_apex_1d_no_decay": True,
         }
     else:
         cfg = CompletePScalingLawConfig(
@@ -177,8 +845,16 @@ def _train_dfl_model(
         model = MarsTitanScalableMoELoopNet(d_in=d_in, d_macro=d_macro, cfg=cfg, drop_path=0.03).to(
             device=device, dtype=torch.float32
         )
+        if pre_scale_align or pre_proper_prob_head:
+            model.head.enable_pre_calibration(
+                pre_scale_align=bool(pre_scale_align),
+                pre_proper_prob_head=bool(pre_proper_prob_head),
+            )
         groups, _ = compute_completep_param_groups(model, n_train_obs=n_obs)
+        if pre_scale_align or pre_proper_prob_head:
+            groups = split_pre_calibration_param_group(model, groups, cal_lr=5e-3)
         opt = FactoredCautiousAdamWFP32(groups, lr=cfg.base_lr)
+        hidden_dim_val = int(cfg.d_model)
         model_cfg = {
             "arch": arch,
             "d_in": int(d_in),
@@ -188,15 +864,77 @@ def _train_dfl_model(
         }
 
     n_params_m = round(sum(p.numel() for p in model.parameters()) / 1e6, 3)
-    crit = StrictFP32MultiTaskLosses().to(device)
+    crit = StrictFP32MultiTaskLosses(vol_equivariant_tail=bool(vol_equivariant_tail)).to(device)
     famo = FinanceFAMO(n_tasks=6, device=device, lr=0.015, ema_decay=0.90)
     # Realistic market-specific differentiable turnover cost rate (CN includes stamp duty!)
+    base_cost_rate = 0.0020 if market == "CN" else 0.0010
+    base_w_dfl = 0.45
     dfl = DecisionFocusedNetSharpeLoss(
-        cost_rate=0.0020 if market == "CN" else 0.0010,
+        cost_rate=base_cost_rate,
         sortino_weight=0.35,
         return_weight=25.0,
         neutralize_factors=True,
     ).to(device)
+
+    from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
+        _V12_H2D_KEYS,
+        _count_investable_train_sessions,
+        _iter_v12_sessions_h2d,
+    )
+
+    train_s = splits["train"]
+    n_tr = len(train_s)
+    max_abs_y = 5.0 if vol_equivariant_tail else None
+    # Decision-time investable step planning ONLY (zero future-label leakage into warmup LR!)
+    valid_flags = _count_investable_train_sessions(train_s, min_investable=16)
+    steps_per_epoch = max(
+        1,
+        sum(
+            1
+            for st_i in range(0, n_tr, max(1, int(window_sessions)))
+            if min(n_tr - st_i, int(window_sessions)) >= 4
+            and sum(valid_flags[st_i : st_i + int(window_sessions)]) >= 3
+        ),
+    )
+    warmup_steps_ep1 = max(1, int(round(0.25 * float(steps_per_epoch))))
+    ep_cap = int(max_epochs) if int(max_epochs) > 0 else (200 if use_adaptive_wsd else 1_000_000)
+
+    conv_ctrl: AdaptiveLearningConvergenceController | None = None
+    weight_ema: Any = None
+    swa_mode = "disabled"
+    rank_probe: HiddenRankFloorRegularizer | None = None
+    if use_adaptive_wsd:
+        min_erank_r = min(0.03, 4.0 / float(max(hidden_dim_val, 1)))
+        conv_ctrl = AdaptiveLearningConvergenceController(
+            AdaptiveConvergenceConfig(
+                min_epochs=max(1, int(min_epochs)),
+                max_epochs=max(1, int(ep_cap)),
+                patience=max(1, int(patience)),
+                warmdown_epochs=max(0, int(warmdown_epochs)),
+                overfit_gap_patience=max(1, int(overfit_gap_patience)),
+                min_erank_ratio=min_erank_r,
+            ),
+            optimizer=opt,
+        )
+        weight_ema, swa_mode = build_v14_swa_tracker(
+            model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
+        )
+        rank_probe = HiddenRankFloorRegularizer().to(device)
+    is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
+
+    v14_flags: dict[str, Any] = {
+        "use_adaptive_wsd": bool(use_adaptive_wsd),
+        "warmdown_epochs": int(warmdown_epochs),
+        "overfit_gap_patience": int(overfit_gap_patience),
+        "warmup_epoch_frac": 0.25 if use_adaptive_wsd else 0.0,
+        "vol_equivariant_tail": bool(vol_equivariant_tail),
+        "pre_scale_align": bool(pre_scale_align),
+        "pre_proper_prob_head": bool(pre_proper_prob_head),
+        "dfl_warmup_epochs": int(dfl_warmup_epochs),
+        "dfl_turnover_floor": float(dfl_turnover_floor),
+        "pareto_apex_1d_no_decay": True,
+        "swa_mode": swa_mode,
+    }
 
     cfg_payload = {
         "trainer": "v12_7",
@@ -211,12 +949,13 @@ def _train_dfl_model(
         "min_epochs": int(min_epochs),
         "max_epochs": int(max_epochs),
         "patience": int(patience),
-        "dfl_cost_rate": float(dfl.cost_rate),
+        "dfl_cost_rate": float(base_cost_rate),
         "dfl_sortino_weight": 0.35,
         "dfl_return_weight": 25.0,
         "dfl_neutralize_factors": True,
         "model_config": model_cfg,
         "precision": "fp32_strict",
+        **v14_flags,
     }
     cfg_text = json.dumps(cfg_payload, indent=2, sort_keys=True) + "\n"
     cfg_tmp = cfg_p.with_name(cfg_p.name + ".tmp")
@@ -230,18 +969,28 @@ def _train_dfl_model(
         os.replace(hook_tmp, hook_cfg)
 
     print(
-        f"[V12.7-DFL][START] {rid} | params={n_params_m}M train_sess={len(splits['train'])} "
-        f"window={window_sessions} cost_rate={dfl.cost_rate}",
+        f"[V12.7-DFL][START] {rid} | params={n_params_m}M train_sess={n_tr} "
+        f"window={window_sessions} valid_windows={steps_per_epoch} cost_rate={base_cost_rate} "
+        f"dfl_wu={dfl_warmup_epochs} wsd={use_adaptive_wsd} "
+        f"pre_cal=({pre_scale_align},{pre_proper_prob_head}) vol_tail={vol_equivariant_tail}",
         flush=True,
     )
     t0 = time.monotonic()
-    best_val_score = -1e9
+    best_val_score = float("-inf")
     best_val_ic = -1e9
     best_ep = 0
+    has_valid_best_ckpt = False
+    best_ckpt_sha256 = ""
     no_imp = 0
     start_ep = 1
     epochs_ran = 0
     stop_reason = "max_epochs"
+    opt_steps_done = 0
+    wd_step_cur = 0
+    actual_steps_per_epoch = steps_per_epoch
+    wd_total_steps = max(1, max(1, int(warmdown_epochs)) * actual_steps_per_epoch)
+    dfl_cost_scale = 1.0
+    dfl_to_floor_triggered_any = False
     if hooks is not None:
         hooks.on_model(model, rid=rid, diag={"total_params_m": n_params_m})
         resumed = hooks.on_train_start(model, opt, famo)
@@ -252,45 +1001,102 @@ def _train_dfl_model(
             best_ep = int(resumed["best_epoch"])
             no_imp = int(resumed["no_improve"])
             epochs_ran = start_ep - 1
-
-    train_s = splits["train"]
-    n_tr = len(train_s)
-
-    ep_cap = int(max_epochs) if int(max_epochs) > 0 else 1_000_000  # <= 0: patience decides
-    for ep in range(start_ep, ep_cap + 1):
-        model.train()
-        ep_t0 = time.monotonic()
-        from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
-            _V12_H2D_KEYS,
-            _iter_v12_sessions_h2d,
-        )
-
-        v127_keys = (*_V12_H2D_KEYS, "asset_ids", "exposures")
-        ep_loss_t: list[torch.Tensor] = []
-        ep_dfl_t: list[torch.Tensor] = []
-        ep_gnorm_t: list[torch.Tensor] = []
-        ep_skipped = 0
-        # Process strictly chronological contiguous windows so turnover t-1 -> t is EXACT!
-        for start in range(0, n_tr, window_sessions):
-            chunk = train_s[start : start + window_sessions]
-            if len(chunk) < 4:
-                continue
-            opt.zero_grad(set_to_none=True)
-            w_preds, w_ys, w_aids, w_exps, w_masks = [], [], [], [], []
-            tl_acc = []
-            gib_acc = []
-            huber_acc = []
-
-            for sess in _iter_v12_sessions_h2d(chunk, device, keys=v127_keys, min_valid=16):
-                x = _extract_session_x(sess, device)
-                mac = _extract_macro(sess, device)
-                y1 = sess["target_returns"][:, 0].to(
-                    device=device, dtype=torch.float32, non_blocking=True
+            if conv_ctrl is not None and isinstance(resumed.get("conv_ctrl_state"), dict):
+                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"])
+            w_st = resumed.get("weight_ema_state")
+            if weight_ema is not None and isinstance(w_st, dict):
+                w_kind = w_st.get("kind")
+                if w_kind is None or str(w_kind) == swa_mode:
+                    if not (
+                        swa_mode == "cpu_epoch_boundary_swa"
+                        and int(w_st.get("swa_count", 0) or 0) == 0
+                        and int(w_st.get("num_updates", 0) or 0) > 0
+                    ):
+                        weight_ema.load_state_dict(w_st)
+            saved_sha = ""
+            if isinstance(resumed.get("extra_state"), dict):
+                ex = resumed["extra_state"]
+                opt_steps_done = int(ex.get("opt_steps_done", 0))
+                wd_step_cur = int(ex.get("wd_step_cur", 0))
+                actual_steps_per_epoch = max(
+                    1, int(ex.get("actual_steps_per_epoch", actual_steps_per_epoch))
                 )
-                y_ok = sess.get("_precomputed_y_ok")
-                if not isinstance(y_ok, torch.Tensor):
+                wd_total_steps = max(1, int(ex.get("wd_total_steps", wd_total_steps)))
+                dfl_cost_scale = float(ex.get("dfl_cost_scale", 1.0))
+                dfl_to_floor_triggered_any = bool(ex.get("dfl_to_floor_triggered", False))
+                saved_sha = str(ex.get("best_ckpt_sha256", "") or "")
+            best_ckpt_sha256 = saved_sha
+            has_valid_best_ckpt = bool(
+                best_ep > 0
+                and ckpt_p.is_file()
+                and ((not saved_sha) or _sha256_file(ckpt_p) == saved_sha)
+            )
+
+    v127_keys = (*_V12_H2D_KEYS, "asset_ids", "exposures", "realized_vol", "is_investable_liq")
+    use_pre_cal = bool(pre_scale_align or pre_proper_prob_head)
+    moe_acc = MoELoadBiasAccumulator(model)
+
+    try:
+        for ep in range(start_ep, ep_cap + 1):
+            model.train()
+            ep_t0 = time.monotonic()
+            ep_started_in_warmdown = bool(conv_ctrl is not None and conv_ctrl.in_warmdown)
+            if conv_ctrl is not None and ep >= 2 and not conv_ctrl.in_warmdown:
+                conv_ctrl.restore_base_optimizer_hyperparams(opt)
+
+            dfl_mult, w_dfl_eff, c_eff = _compute_dfl_epoch_schedule(
+                ep,
+                base_w_dfl=base_w_dfl,
+                base_cost_rate=base_cost_rate,
+                dfl_warmup_epochs=dfl_warmup_epochs,
+                dfl_cost_scale=dfl_cost_scale,
+            )
+            dfl.cost_rate = float(c_eff)
+
+            ep_loss_t: list[torch.Tensor] = []
+            ep_dfl_t: list[torch.Tensor] = []
+            ep_gnorm_t: list[torch.Tensor] = []
+            ep_to_t: list[torch.Tensor] = []
+            ep_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
+            ep_er_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
+            ep_skipped = 0
+            step_in_ep = 0
+            dfl_prev_state: _DFLCarryState | None = None
+
+            # Strictly chronological contiguous windows carrying detached pre-window holdings!
+            for start in range(0, n_tr, window_sessions):
+                chunk = train_s[start : start + window_sessions]
+                if len(chunk) < 4:
+                    continue
+                opt.zero_grad(set_to_none=True)
+                moe_acc.reset()
+                w_preds, w_ys, w_aids, w_exps, w_inv_masks, w_target_masks = [], [], [], [], [], []
+                tl_acc = []
+                gib_acc = []
+                huber_acc = []
+                scale_acc = []
+                prob_acc = []
+
+                # Decision-time `min_investable=16` filter ONLY (zero future-label dropping!)
+                for sess in _iter_v12_sessions_h2d(
+                    chunk,
+                    device,
+                    keys=v127_keys,
+                    min_valid=0,
+                    min_investable=16,
+                    max_abs_y=max_abs_y,
+                ):
+                    x = _extract_session_x(sess, device)
+                    mac = _extract_macro(sess, device)
+                    y1 = sess["target_returns"][:, 0].to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
                     hm = sess.get("horizon_mask")
                     y_ok = torch.isfinite(y1)
+                    if max_abs_y is not None:
+                        y_ok = y_ok & (y1.abs() <= max_abs_y)
                     if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
                         y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
                     tv_m = sess.get("target_valid_mask")
@@ -298,171 +1104,421 @@ def _train_dfl_model(
                         y_ok = y_ok & tv_m.to(
                             device=device, dtype=torch.bool, non_blocking=True
                         ).reshape(-1)
-                    if int(y_ok.sum()) < 16:
-                        continue
-                y1_tr = torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
-                out = model(x, macro=mac)
-                tl = crit(out, y1_tr, mask=y_ok)
-                tl_acc.append(tl)
-                gib_acc.append(out["gib_loss"])
-                # Zero-sync masked Huber anchor matching F.huber_loss(y_hat[y_ok], y1_tr[y_ok])
-                y_ok_f = y_ok.to(dtype=torch.float32)
-                huber_el = F.huber_loss(out["y_hat"], y1_tr, reduction="none", delta=0.02)
-                huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
-                w_preds.append(out["y_hat"])
-                w_ys.append(y1_tr)
-                w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
-                w_exps.append(
-                    sess["exposures"].to(device=device, dtype=torch.float32, non_blocking=True)
-                )
-                w_masks.append(y_ok)
+                    inv_s = sess.get("is_investable_liq")
+                    if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == int(y1.shape[0]):
+                        inv_ok = inv_s.to(
+                            device=device, dtype=torch.bool, non_blocking=True
+                        ).reshape(-1)
+                    else:
+                        inv_ok = torch.ones_like(y_ok, dtype=torch.bool)
+                    y1_tr = (
+                        torch.where(y_ok, y1, 0.0)
+                        if vol_equivariant_tail
+                        else torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
+                    )
+                    sv = (
+                        extract_realized_vol_tensor(sess, device, expected_len=int(y1.shape[0]))
+                        if vol_equivariant_tail
+                        else None
+                    )
+                    with (
+                        torch.amp.autocast(device_type=device.type, enabled=False),
+                        moe_acc.capture_forward(),
+                    ):
+                        out = model(x, macro=mac)
+                    tl = crit(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                    tl_acc.append(tl)
+                    gib_acc.append(out["gib_loss"])
+                    if use_pre_cal:
+                        pcal = crit.pre_calibration_losses(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                        scale_acc.append(pcal["scale_loss"])
+                        prob_acc.append(pcal["prob_loss"])
+                    # Zero-sync masked Huber anchor (scale-equivariant standardized when enabled)
+                    y_ok_f = y_ok.to(dtype=torch.float32)
+                    huber_el = crit.point_huber_loss_per_row(out["y_hat"], y1_tr, sv)
+                    huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
+                    if use_adaptive_wsd:
+                        with torch.no_grad():
+                            p_det = deployed_cross_sectional_alpha(out).detach().float()
+                            ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                                p_det.unsqueeze(0),
+                                y1_tr.detach().float().unsqueeze(0),
+                                valid_mask=y_ok.unsqueeze(0),
+                            )
+                            act_f = act_v.to(dtype=torch.float32).sum()
+                            ep_ic_sum = ep_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                            ep_ic_cnt = ep_ic_cnt + act_f
+                            lat_h = out.get("latent_h")
+                            if (
+                                rank_probe is not None
+                                and isinstance(lat_h, torch.Tensor)
+                                and lat_h.ndim >= 2
+                                and int(lat_h.shape[0]) >= 4
+                            ):
+                                rp_out = rank_probe(lat_h.detach(), valid_mask=inv_ok)
+                                er_v = rp_out["participation_rank"]
+                                er_ok = (
+                                    torch.isfinite(er_v)
+                                    & (er_v >= 0.0)
+                                    & (rp_out["active_rows"] >= 4.0)
+                                )
+                                ep_er_sum = ep_er_sum + torch.where(er_ok, er_v, 0.0)
+                                ep_er_cnt = ep_er_cnt + er_ok.to(dtype=torch.float32)
+                    w_preds.append(differentiable_deployed_direction(out))
+                    w_ys.append(y1_tr)
+                    w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
+                    w_exps.append(
+                        sess["exposures"].to(device=device, dtype=torch.float32, non_blocking=True)
+                    )
+                    # Decision-time `inv_ok` forms holdings; future `y_ok` scores realized returns!
+                    w_inv_masks.append(inv_ok)
+                    w_target_masks.append(y_ok)
 
-            if len(w_preds) < 3:
-                continue
-            dfl_out = dfl.forward_window(w_preds, w_ys, w_aids, w_exps, w_masks)
-            mean_tl = torch.stack(tl_acc).mean(dim=0)
-            loss_mt = famo.combine_losses(mean_tl)
-            huber_mean = torch.stack(huber_acc).mean()
-            gib_mean = torch.stack(gib_acc).mean()
-            loss_tot = loss_mt + 0.45 * dfl_out["loss"] + 2.0 * huber_mean + 0.005 * gib_mean
-            if hooks is not None:
-                hooks.on_loss(
-                    "train",
-                    loss_tot,
-                    {
-                        "task_losses": mean_tl,
-                        "dfl_loss": dfl_out["loss"],
-                        "huber_anchor": huber_mean,
-                        "gib_loss": gib_mean,
-                    },
-                )
-            loss_tot.backward()
-            g_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            ep_loss_t.append(loss_tot.detach().float())
-            ep_dfl_t.append(dfl_out["loss"].detach().float())
-            ep_gnorm_t.append(g_norm.detach().float())
-            if hasattr(model, "step_moe_load_biases"):
-                model.step_moe_load_biases()
-            mean_tl_det = mean_tl.detach()
-            if bool(torch.isfinite(mean_tl_det).all()):
-                famo.update_logits(mean_tl_det)
-
-        # Single epoch-end transfer for telemetry lists (eliminates 3*n_windows host syncs/epoch!)
-        if ep_loss_t:
-            l_vals = torch.stack(ep_loss_t).cpu().tolist()
-            d_vals = torch.stack(ep_dfl_t).cpu().tolist()
-            g_vals = torch.stack(ep_gnorm_t).cpu().tolist()
-            ep_loss = [v for v in l_vals if np.isfinite(v)]
-            ep_dfl = [v for v in d_vals if np.isfinite(v)]
-            ep_gnorm = [v for v in g_vals if np.isfinite(v)]
-            ep_skipped = len(l_vals) - len(ep_loss)
-        else:
-            ep_loss, ep_dfl, ep_gnorm = [], [], []
-
-        # Evaluate strictly on `val` (combined Rank-IC + DFL Net-Sharpe validation score!)
-        val_r = _eval_v12_split(model, splits["val"], device=device)
-        val_ic = float(val_r["rank_ic"])
-        # Quick causal `val` net-1x Sharpe proxy for val selection (ZERO test leakage!)
-        va = val_r["arr"]
-        p_v, y_v, aid_v, bd_v = va["pred"], va["y"], va["aid"], va["bounds"]
-        tv_v = va.get("target_valid")
-        rets_v = []
-        prev_w: dict[int, float] = {}
-        for lo, hi in bd_v:
-            ps = p_v[lo:hi].astype(np.float64)
-            ys = y_v[lo:hi].astype(np.float64)
-            ids = aid_v[lo:hi].tolist()
-            if tv_v is not None:
-                m_s = np.asarray(tv_v[lo:hi], dtype=bool)
-                if int(m_s.sum()) < 2:
+                if len(w_preds) < 3:
+                    moe_acc.reset()
                     continue
-                ps = ps[m_s]
-                ys = ys[m_s]
-                ids = [ids[k] for k in np.nonzero(m_s)[0].tolist()]
-            z = ps - float(np.mean(ps))
-            l1 = float(np.sum(np.abs(z)))
-            w = z / l1 if l1 > 1e-12 else np.zeros_like(z)
-            to = sum(abs(float(w[j]) - prev_w.get(int(ids[j]), 0.0)) for j in range(len(ids)))
-            prev_w = {int(ids[j]): float(w[j]) for j in range(len(ids))}
-            rets_v.append(float(np.dot(w, ys)) - dfl.cost_rate * to)
-        rv = np.asarray(rets_v, dtype=np.float64)
-        val_sr = (
-            float(np.mean(rv) / max(float(np.std(rv, ddof=1)), 1e-8) * np.sqrt(252.0))
-            if len(rv) >= 5
-            else 0.0
+                if w_dfl_eff > 0.0:
+                    dfl_out, next_dfl_state = _forward_dfl_window_with_carry(
+                        dfl,
+                        w_preds,
+                        w_ys,
+                        w_aids,
+                        w_exps,
+                        w_inv_masks,
+                        target_masks=w_target_masks,
+                        prev_state=dfl_prev_state,
+                    )
+                else:
+                    with torch.no_grad():
+                        dfl_out, next_dfl_state = _forward_dfl_window_with_carry(
+                            dfl,
+                            w_preds,
+                            w_ys,
+                            w_aids,
+                            w_exps,
+                            w_inv_masks,
+                            target_masks=w_target_masks,
+                            prev_state=dfl_prev_state,
+                        )
+                mean_tl = torch.stack(tl_acc).mean(dim=0)
+                loss_mt = famo.combine_losses(mean_tl)
+                huber_mean = torch.stack(huber_acc).mean()
+                gib_mean = torch.stack(gib_acc).mean()
+                loss_tot = loss_mt + 2.0 * huber_mean + 0.005 * gib_mean
+                if w_dfl_eff > 0.0:
+                    loss_tot = loss_tot + w_dfl_eff * dfl_out["loss"]
+                loss_comps: dict[str, Any] = {
+                    "task_losses": mean_tl,
+                    "dfl_loss": dfl_out["loss"],
+                    "huber_anchor": huber_mean,
+                    "gib_loss": gib_mean,
+                }
+                if use_pre_cal and scale_acc:
+                    sc_mean = torch.stack(scale_acc).mean()
+                    pr_mean = torch.stack(prob_acc).mean()
+                    loss_tot = loss_tot + sc_mean + pr_mean
+                    if pre_scale_align:
+                        loss_comps["scale_align"] = sc_mean
+                    if pre_proper_prob_head:
+                        loss_comps["proper_prob"] = pr_mean
+                if hooks is not None:
+                    hooks.on_loss("train", loss_tot, loss_comps)
+                loss_tot.backward()
+                g_norm = clip_grad_norm_decoupled(model, 1.0)
+                step_ok = (
+                    bool(torch.isfinite(g_norm.detach()).item())
+                    if isinstance(g_norm, torch.Tensor)
+                    else math.isfinite(float(g_norm))
+                )
+                if step_ok:
+                    if conv_ctrl is not None:
+                        if conv_ctrl.in_warmdown:
+                            conv_ctrl.step_warmdown_optimizer(
+                                opt,
+                                step_in_warmdown=wd_step_cur,
+                                total_warmdown_steps=wd_total_steps,
+                            )
+                            wd_step_cur += 1
+                        elif ep == 1:
+                            conv_ctrl.apply_linear_warmup_to_optimizer(
+                                opt, step_in_warmup=step_in_ep, total_warmup_steps=warmup_steps_ep1
+                            )
+                    opt.step()
+                    dfl_prev_state = next_dfl_state
+                    if moe_acc.has_moe_layers:
+                        moe_acc.step_and_reset(step_ok=True)
+                    if weight_ema is not None and not is_cpu_swa:
+                        weight_ema.update(step_idx=opt_steps_done)
+                    opt_steps_done += 1
+                    step_in_ep += 1
+                    ep_loss_t.append(loss_tot.detach().float())
+                    ep_dfl_t.append(dfl_out["loss"].detach().float())
+                    ep_gnorm_t.append(g_norm.detach().float())
+                    ep_to_t.append(dfl_out["mean_turnover"].detach().float())
+                    mean_tl_det = mean_tl.detach()
+                    if bool(torch.isfinite(mean_tl_det).all()):
+                        famo.update_logits(mean_tl_det)
+                else:
+                    opt.zero_grad(set_to_none=True)
+                    if moe_acc.has_moe_layers:
+                        moe_acc.reset()
+                    ep_skipped += 1
+
+            if step_in_ep > 0:
+                actual_steps_per_epoch = int(step_in_ep)
+            if is_cpu_swa and ep_started_in_warmdown and step_in_ep > 0 and weight_ema is not None:
+                weight_ema.update()
+
+            # Single epoch-end transfer for telemetry lists + scalar stats (ZERO inner-loop syncs!)
+            if ep_loss_t:
+                l_vals = torch.stack(ep_loss_t).cpu().tolist()
+                d_vals = torch.stack(ep_dfl_t).cpu().tolist()
+                g_vals = torch.stack(ep_gnorm_t).cpu().tolist()
+                to_vals = torch.stack(ep_to_t).cpu().tolist()
+                ep_loss = [v for v in l_vals if np.isfinite(v)]
+                ep_dfl = [v for v in d_vals if np.isfinite(v)]
+                ep_gnorm = [v for v in g_vals if np.isfinite(v)]
+                ep_to = [v for v in to_vals if np.isfinite(v)]
+                ep_skipped += len(l_vals) - len(ep_loss)
+            else:
+                ep_loss, ep_dfl, ep_gnorm, ep_to = [], [], [], []
+            mean_to = float(np.mean(ep_to)) if ep_to else None
+            dfl_cost_scale, dfl_to_floor_ep = _update_dfl_antifreeze(
+                mean_to,
+                w_dfl_eff=w_dfl_eff,
+                c_eff=c_eff,
+                dfl_cost_scale=dfl_cost_scale,
+                turnover_floor=dfl_turnover_floor,
+            )
+            if dfl_to_floor_ep:
+                dfl_to_floor_triggered_any = True
+
+            # Evaluate strictly on `val` using institutional accounting & market calendar!
+            val_m = _eval_v12_7_val_metrics(
+                model,
+                splits["val"],
+                device=device,
+                base_cost_rate=base_cost_rate,
+                use_adaptive_wsd=bool(use_adaptive_wsd),
+                market=market,
+                neutralize_factors=bool(dfl.neutralize_factors),
+            )
+            val_has_nan = bool(val_m.get("val_has_nan", False))
+            val_ic = float(val_m["val_ic"])
+            val_sr = float(val_m["val_sr"])
+            val_icir = float(val_m["val_icir"])
+            val_crps = val_m["val_crps"]
+            val_score = float(val_m["val_score"])
+            vs = _snapshot_gpu_vram(device)
+            epochs_ran = ep
+
+            ep_train_ic: float | None = None
+            ep_erank: float | None = None
+            if conv_ctrl is not None:
+                ic_er = torch.stack([ep_ic_sum, ep_ic_cnt, ep_er_sum, ep_er_cnt]).cpu().tolist()
+                ep_train_ic = ic_er[0] / ic_er[1] if ic_er[1] > 0.0 else None
+                ep_erank = ic_er[2] / ic_er[3] if ic_er[3] > 0.0 else None
+                ctrl_out = conv_ctrl.step_epoch(
+                    val_rank_ic=val_ic,
+                    val_icir=val_icir,
+                    val_crps=val_crps,
+                    train_rank_ic=ep_train_ic,
+                    train_loss=float(np.mean(ep_loss)) if ep_loss else None,
+                    grad_norm=float(np.mean(ep_gnorm)) if ep_gnorm else None,
+                    erank=ep_erank,
+                    hidden_dim=hidden_dim_val,
+                    val_score_override=val_score,
+                    steps_in_epoch=step_in_ep,
+                )
+                improved = bool(
+                    (not val_has_nan) and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt)
+                )
+                no_imp = int(conv_ctrl.no_improve_epochs)
+                if improved:
+                    best_val_score = val_score
+                    best_val_ic = val_ic
+                    best_ep = ep
+                    tmp = ckpt_p.with_suffix(".pt.tmp")
+                    torch.save(model.state_dict(), tmp)
+                    os.replace(tmp, ckpt_p)
+                    best_ckpt_sha256 = _sha256_file(ckpt_p)
+                    has_valid_best_ckpt = True
+                if ctrl_out["warmdown_just_started"]:
+                    if weight_ema is not None and not is_cpu_swa:
+                        weight_ema.swa_start_step = opt_steps_done
+                    wd_total_steps = max(
+                        1, max(1, int(warmdown_epochs)) * max(1, actual_steps_per_epoch)
+                    )
+                    wd_step_cur = 0
+                converged = bool(ctrl_out["should_stop"])
+                print(
+                    f"[V12.7-DFL][EP {ep}] {rid} | val_IC={val_ic:.5f} val_SR={val_sr:+.2f} "
+                    f"score={val_score:.5f} phase={conv_ctrl.phase} dfl_m={dfl_mult:.2f} "
+                    f"to={mean_to if mean_to is not None else -1.0:.3f} "
+                    f"wall={time.monotonic() - ep_t0:.1f}s "
+                    f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
+                    flush=True,
+                )
+            else:
+                improved = bool(
+                    (not val_has_nan) and math.isfinite(val_score) and val_score > best_val_score
+                )
+                if improved:
+                    best_val_score = val_score
+                    best_val_ic = val_ic
+                    best_ep = ep
+                    no_imp = 0
+                    tmp = ckpt_p.with_suffix(".pt.tmp")
+                    torch.save(model.state_dict(), tmp)
+                    os.replace(tmp, ckpt_p)
+                    best_ckpt_sha256 = _sha256_file(ckpt_p)
+                    has_valid_best_ckpt = True
+                else:
+                    no_imp += 1
+                converged = ep >= int(min_epochs) and no_imp >= int(patience)
+                print(
+                    f"[V12.7-DFL][EP {ep}] {rid} | val_IC={val_ic:.5f} val_SR={val_sr:+.2f} "
+                    f"wall={time.monotonic() - ep_t0:.1f}s "
+                    f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
+                    flush=True,
+                )
+
+            with tel_p.open("a", encoding="utf-8") as tel_fh:
+                tel_fh.write(
+                    json.dumps(
+                        {
+                            "record_id": rid,
+                            "epoch": ep,
+                            "steps": int(step_in_ep),
+                            "steps_skipped_nonfinite": ep_skipped,
+                            "train_loss_mean": float(np.mean(ep_loss)) if ep_loss else None,
+                            "train_dfl_loss_mean": float(np.mean(ep_dfl)) if ep_dfl else None,
+                            "train_mean_turnover": mean_to,
+                            "dfl_warmup_mult": float(dfl_mult),
+                            "dfl_w_eff": float(w_dfl_eff),
+                            "dfl_cost_rate_eff": float(c_eff),
+                            "dfl_cost_scale_next": float(dfl_cost_scale),
+                            "dfl_to_floor_triggered": bool(dfl_to_floor_ep),
+                            "grad_norm_mean": float(np.mean(ep_gnorm)) if ep_gnorm else None,
+                            "grad_norm_p95": float(np.quantile(ep_gnorm, 0.95))
+                            if ep_gnorm
+                            else None,
+                            "grad_norm_max": float(np.max(ep_gnorm)) if ep_gnorm else None,
+                            "val_rank_ic": val_ic if math.isfinite(val_ic) else None,
+                            "val_icir": val_icir,
+                            "val_crps": val_crps,
+                            "val_net_sharpe": val_sr if math.isfinite(val_sr) else None,
+                            "val_score": val_score if math.isfinite(val_score) else None,
+                            "train_rank_ic": ep_train_ic,
+                            "erank": ep_erank,
+                            "phase": str(conv_ctrl.phase) if conv_ctrl is not None else "fixed",
+                            "lr_mult": float(conv_ctrl._last_lr_mult)
+                            if conv_ctrl is not None
+                            else 1.0,
+                            "improved": bool(improved),
+                            "epochs_without_improvement": no_imp,
+                            "epoch_wall_sec": round(time.monotonic() - ep_t0, 2),
+                            "vram_peak_alloc_mb": vs["vram_peak_alloc_mb"],
+                            "vram_peak_reserved_mb": vs["vram_peak_reserved_mb"],
+                        }
+                    )
+                    + "\n"
+                )
+            pause = hooks is not None and hooks.on_epoch_end(
+                epoch=ep,
+                val_ic=val_ic,
+                best_val_ic=best_val_ic,
+                best_epoch=best_ep,
+                no_improve=no_imp,
+                converged=converged,
+                model=model,
+                optimizer=opt,
+                famo=famo,
+                val_score=val_score,
+                best_val_score=best_val_score,
+                conv_ctrl_state=conv_ctrl.state_dict() if conv_ctrl is not None else None,
+                weight_ema_state=swa_state_dict_cpu(weight_ema),
+                extra_state=dict(
+                    opt_steps_done=int(opt_steps_done),
+                    wd_step_cur=int(wd_step_cur),
+                    wd_total_steps=int(wd_total_steps),
+                    actual_steps_per_epoch=int(actual_steps_per_epoch),
+                    dfl_cost_scale=float(dfl_cost_scale),
+                    dfl_to_floor_triggered=bool(dfl_to_floor_triggered_any),
+                    best_ckpt_sha256=best_ckpt_sha256,
+                ),
+                epoch_extra=dict(
+                    val_icir=val_icir,
+                    val_crps=val_crps,
+                    val_net_sharpe=val_sr,
+                    train_rank_ic=ep_train_ic,
+                    erank=ep_erank,
+                    steps_executed=int(step_in_ep),
+                    dfl_to_floor_triggered=bool(dfl_to_floor_ep),
+                    phase=str(conv_ctrl.phase) if conv_ctrl is not None else "fixed",
+                    in_warmdown=bool(conv_ctrl.in_warmdown) if conv_ctrl is not None else False,
+                    lr_mult=float(conv_ctrl._last_lr_mult) if conv_ctrl is not None else 1.0,
+                    wd_mult=float(conv_ctrl._last_wd_mult) if conv_ctrl is not None else 1.0,
+                ),
+            )
+            if converged:
+                stop_reason = (
+                    str(conv_ctrl.stop_reason or "converged_after_wsd_warmdown")
+                    if conv_ctrl is not None
+                    else "patience"
+                )
+                break
+            if pause:
+                stop_reason = "paused"
+                break
+    finally:
+        moe_acc.close()
+
+    if has_valid_best_ckpt and ckpt_p.is_file():
+        load_state_dict_inplace_cpu(
+            model, ckpt_p, allow_missing_pre_cal=bool(pre_scale_align or pre_proper_prob_head)
         )
-        val_score = 30.0 * val_ic + 0.5 * val_sr
-        vs = _snapshot_gpu_vram(device)
-        print(
-            f"[V12.7-DFL][EP {ep}] {rid} | val_IC={val_ic:.5f} val_SR={val_sr:+.2f} "
-            f"wall={time.monotonic() - ep_t0:.1f}s "
-            f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
-            flush=True,
-        )
-        epochs_ran = ep
-        improved = val_score > best_val_score
-        if improved:
-            best_val_score = val_score
-            best_val_ic = val_ic
-            best_ep = ep
-            no_imp = 0
+
+    selected_weights_source = "best_val"
+    has_swa_candidate = weight_ema is not None and (
+        weight_ema.swa_count > 0
+        if swa_mode == "cpu_epoch_boundary_swa"
+        else weight_ema.num_updates > 0
+    )
+    if use_adaptive_wsd and stop_reason != "paused" and has_swa_candidate:
+        with weight_ema.average_parameters():
+            ema_val_m = _eval_v12_7_val_metrics(
+                model,
+                splits["val"],
+                device=device,
+                base_cost_rate=base_cost_rate,
+                use_adaptive_wsd=True,
+                market=market,
+                neutralize_factors=bool(dfl.neutralize_factors),
+            )
+        ema_score = float(ema_val_m["val_score"])
+        if (
+            (not bool(ema_val_m.get("val_has_nan", False)))
+            and math.isfinite(ema_score)
+            and (ema_score >= best_val_score or not has_valid_best_ckpt)
+        ):
+            weight_ema.swap_to_ema()
+            best_val_score = ema_score
+            best_val_ic = float(ema_val_m["val_ic"])
+            selected_weights_source = swa_mode
             tmp = ckpt_p.with_suffix(".pt.tmp")
             torch.save(model.state_dict(), tmp)
             os.replace(tmp, ckpt_p)
-        else:
-            no_imp += 1
-        with tel_p.open("a", encoding="utf-8") as tel_fh:
-            tel_fh.write(
-                json.dumps(
-                    {
-                        "record_id": rid,
-                        "epoch": ep,
-                        "steps": len(ep_loss),
-                        "steps_skipped_nonfinite": ep_skipped,
-                        "train_loss_mean": float(np.mean(ep_loss)) if ep_loss else None,
-                        "train_dfl_loss_mean": float(np.mean(ep_dfl)) if ep_dfl else None,
-                        "grad_norm_mean": float(np.mean(ep_gnorm)) if ep_gnorm else None,
-                        "grad_norm_p95": float(np.quantile(ep_gnorm, 0.95)) if ep_gnorm else None,
-                        "grad_norm_max": float(np.max(ep_gnorm)) if ep_gnorm else None,
-                        "val_rank_ic": val_ic,
-                        "val_net_sharpe": val_sr,
-                        "val_score": val_score,
-                        "improved": bool(improved),
-                        "epochs_without_improvement": no_imp,
-                        "epoch_wall_sec": round(time.monotonic() - ep_t0, 2),
-                        "vram_peak_alloc_mb": vs["vram_peak_alloc_mb"],
-                        "vram_peak_reserved_mb": vs["vram_peak_reserved_mb"],
-                    }
-                )
-                + "\n"
-            )
-        converged = ep >= int(min_epochs) and no_imp >= int(patience)
-        pause = hooks is not None and hooks.on_epoch_end(
-            epoch=ep,
-            val_ic=val_ic,
-            best_val_ic=best_val_ic,
-            best_epoch=best_ep,
-            no_improve=no_imp,
-            converged=converged,
-            model=model,
-            optimizer=opt,
-            famo=famo,
-            val_score=val_score,
-            best_val_score=best_val_score,
+            has_valid_best_ckpt = True
+
+    if not has_valid_best_ckpt or not ckpt_p.is_file():
+        raise RuntimeError(
+            f"Zero valid finite validation checkpoints saved for {rid}; "
+            "refusing to export unvalidated live weights."
         )
-        if converged:
-            stop_reason = "patience"
-            break
-        if pause:
-            stop_reason = "paused"
-            break
 
-    if ckpt_p.is_file():
-        model.load_state_dict(torch.load(ckpt_p, map_location=device, weights_only=True))
-
-    cal_r = _eval_v12_split(model, splits["cal"], device=device)
-    ev_r = _eval_v12_split(model, splits["eval"], device=device)
+    cal_r = _eval_v12_split(model, splits["cal"], device=device, market=market)
+    ev_r = _eval_v12_split(model, splits["eval"], device=device, market=market)
     regime = "CN_2013" if market == "CN" else ("CRYPTO_2017" if market == "CRYPTO" else "US_2013")
     s6.save_canonical_20key_npz(
         pre_npz,
@@ -491,17 +1547,25 @@ def _train_dfl_model(
         f"SR2={pm['oos_sr_2x']} DD1={pm['oos_max_dd_1x']} SessMAE={pm['oos_session_mae']}",
         flush=True,
     )
-    rec = {
+    rec: dict[str, Any] = {
         "record_id": rid,
         "arch": arch,
         "market": market,
         "dataset_arm": dataset_arm,
         "params_m": n_params_m,
         "best_val_ic": round(best_val_ic, 5),
-        "best_val_score": round(best_val_score, 5),
+        "best_val_score": round(
+            best_val_score if math.isfinite(best_val_score) else best_val_ic, 5
+        ),
+        "selected_val_score": float(
+            best_val_score if math.isfinite(best_val_score) else best_val_ic
+        ),
         "best_val_epoch": int(best_ep),
         "epochs_run": int(epochs_ran),
         "stop_reason": stop_reason,
+        "selected_weights_source": selected_weights_source,
+        "dfl_to_floor_triggered": bool(dfl_to_floor_triggered_any),
+        "dfl_final_cost_scale": float(dfl_cost_scale),
         "train_sessions": int(n_tr),
         "train_rows": int(n_obs),
         "input_dim": int(d_in),
@@ -516,7 +1580,15 @@ def _train_dfl_model(
         "post_npz_sha256": post_res["npz_sha256"],
         "config": model_cfg,
         "config_path": str(cfg_p),
+        "v14_pre_upgrades": {
+            **v14_flags,
+            "selected_weights_source": selected_weights_source,
+            "dfl_to_floor_triggered": bool(dfl_to_floor_triggered_any),
+            "dfl_final_cost_scale": float(dfl_cost_scale),
+        },
     }
+    if conv_ctrl is not None:
+        rec["convergence_telemetry"] = conv_ctrl.telemetry()
     if hooks is not None:
         rec["seed"] = seed
         rec["pre_npz_path"] = str(pre_npz)

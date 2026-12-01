@@ -250,6 +250,8 @@ class CausalWeightEMA:
 
         self.shadow: dict[str, torch.Tensor] = {}
         self._backup: dict[str, torch.Tensor] = {}
+        self.buffer_shadow: dict[str, torch.Tensor] = {}
+        self._buffer_backup: dict[str, torch.Tensor] = {}
         self._is_swapped: bool = False
         self.num_updates: int = 0
         self.swa_count: int = 0
@@ -257,10 +259,13 @@ class CausalWeightEMA:
         for name, param in self.model.named_parameters():
             if param.requires_grad and param.is_floating_point():
                 self.shadow[name] = param.detach().to(dtype=torch.float32).clone()
+        for name, buf in self.model.named_buffers():
+            if buf.is_floating_point() and name.endswith(("expert_bias", "last_load_frac")):
+                self.buffer_shadow[name] = buf.detach().to(dtype=torch.float32).clone()
 
     @torch.no_grad()
     def update(self, step_idx: int | None = None) -> None:
-        """Update FP32 shadow weights strictly without host-device syncs (NaN-safe)."""
+        """Update FP32 shadow weights + routing buffers strictly without host syncs (NaN-safe)."""
         cur_step = self.num_updates if step_idx is None else int(step_idx)
         use_swa = self.mode == "swa" or (
             self.mode == "hybrid_wsd_swa" and cur_step >= self.swa_start_step
@@ -285,30 +290,47 @@ class CausalWeightEMA:
             sh = self.shadow[name]
             p_safe = torch.where(torch.isfinite(p_fp32), p_fp32, sh)
             sh.lerp_(p_safe, alpha)
+        for name, buf in self.model.named_buffers():
+            if name not in self.buffer_shadow:
+                continue
+            b_fp32 = buf.detach().to(dtype=torch.float32)
+            b_sh = self.buffer_shadow[name]
+            b_safe = torch.where(torch.isfinite(b_fp32), b_fp32, b_sh)
+            b_sh.lerp_(b_safe, alpha)
         self.num_updates += 1
 
     @torch.no_grad()
     def swap_to_ema(self) -> None:
-        """Swap model parameters in-place to the FP32 EMA/SWA shadow weights (saving backup)."""
+        """Swap model parameters + routing buffers in-place to FP32 EMA/SWA shadow weights."""
         if self._is_swapped:
             return
         self._backup.clear()
+        self._buffer_backup.clear()
         for name, param in self.model.named_parameters():
             if name not in self.shadow:
                 continue
             self._backup[name] = param.detach().clone()
-            param.data.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+            param.data.copy_(self.shadow[name])
+        for name, buf in self.model.named_buffers():
+            if name not in self.buffer_shadow:
+                continue
+            self._buffer_backup[name] = buf.detach().clone()
+            buf.data.copy_(self.buffer_shadow[name])
         self._is_swapped = True
 
     @torch.no_grad()
     def restore(self) -> None:
-        """Restore live training weights backed up by `swap_to_ema()`."""
+        """Restore live training weights + routing buffers backed up by `swap_to_ema()`."""
         if not self._is_swapped:
             return
         for name, param in self.model.named_parameters():
             if name in self._backup:
-                param.data.copy_(self._backup[name].to(device=param.device, dtype=param.dtype))
+                param.data.copy_(self._backup[name])
+        for name, buf in self.model.named_buffers():
+            if name in self._buffer_backup:
+                buf.data.copy_(self._buffer_backup[name])
         self._backup.clear()
+        self._buffer_backup.clear()
         self._is_swapped = False
 
     @contextlib.contextmanager
@@ -322,21 +344,117 @@ class CausalWeightEMA:
 
     def state_dict(self) -> dict[str, Any]:
         return dict(
-            num_updates=self.num_updates,
-            swa_count=self.swa_count,
-            decay=self.decay,
-            mode=self.mode,
-            swa_start_step=self.swa_start_step,
+            kind="causal_weight_ema",
+            num_updates=int(self.num_updates),
+            swa_count=int(self.swa_count),
+            decay=float(self.decay),
+            mode=str(self.mode),
+            swa_start_step=int(self.swa_start_step),
             shadow={k: v.clone() for k, v in self.shadow.items()},
+            buffer_shadow={k: v.clone() for k, v in self.buffer_shadow.items()},
         )
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        self.num_updates = int(state["num_updates"])
-        self.swa_count = int(state["swa_count"])
-        sh_in = state["shadow"]
-        for k, v in self.shadow.items():
-            if k in sh_in:
-                v.copy_(sh_in[k].to(device=v.device, dtype=torch.float32))
+        # Atomic pass 1: parse & validate ALL scalars FIRST (no partial commit on error!).
+        kind_raw = state.get("kind")
+        if kind_raw is not None and str(kind_raw) != "causal_weight_ema":
+            raise ValueError(
+                f"Mismatched tracker kind for CausalWeightEMA: {kind_raw!r} "
+                f"(expected 'causal_weight_ema')"
+            )
+        raw_nu = state["num_updates"]
+        raw_sc = state["swa_count"]
+        if isinstance(raw_nu, bool) or (isinstance(raw_nu, float) and not math.isfinite(raw_nu)):
+            raise ValueError(f"Invalid CausalWeightEMA num_updates: {raw_nu!r}")
+        if isinstance(raw_sc, bool) or (isinstance(raw_sc, float) and not math.isfinite(raw_sc)):
+            raise ValueError(f"Invalid CausalWeightEMA swa_count: {raw_sc!r}")
+        new_num_updates = int(raw_nu)
+        new_swa_count = int(raw_sc)
+        if new_num_updates < 0 or new_swa_count < 0:
+            raise ValueError(
+                f"Negative CausalWeightEMA counters: num_updates={new_num_updates}, "
+                f"swa_count={new_swa_count}"
+            )
+        new_swa_start = self.swa_start_step
+        if "swa_start_step" in state:
+            raw_ss = state["swa_start_step"]
+            if isinstance(raw_ss, bool) or (
+                isinstance(raw_ss, float) and not math.isfinite(raw_ss)
+            ):
+                raise ValueError(f"Invalid CausalWeightEMA swa_start_step: {raw_ss!r}")
+            new_swa_start = int(raw_ss)
+            if new_swa_start < 0:
+                raise ValueError(f"Negative CausalWeightEMA swa_start_step: {new_swa_start}")
+
+        sh_in = state.get("shadow")
+        if not isinstance(sh_in, Mapping):
+            raise ValueError(f"Invalid CausalWeightEMA shadow mapping: {type(sh_in).__name__}")
+        bsh_raw = state.get("buffer_shadow")
+        if bsh_raw is not None and not isinstance(bsh_raw, Mapping):
+            raise ValueError(
+                f"Invalid CausalWeightEMA buffer_shadow mapping: {type(bsh_raw).__name__}"
+            )
+        bsh_in: Mapping[str, Any] = bsh_raw or {}
+
+        # Atomic pass 2: cast to FP32 on source device and validate shape + finiteness BEFORE any
+        # H2D transfer (catches FP64 1e40 -> FP32 inf on CPU with 0 CUDA host syncs!).
+        validated_sh: list[tuple[str, torch.Tensor]] = []
+        dev_fin_flags: list[torch.Tensor] = []
+        for k, raw_t in sh_in.items():
+            if not isinstance(raw_t, torch.Tensor):
+                raise ValueError(
+                    f"Non-tensor entry in CausalWeightEMA shadow[{k!r}]: {type(raw_t).__name__}"
+                )
+            t_fp32 = raw_t.detach().to(dtype=torch.float32)
+            if t_fp32.device.type == "cpu":
+                if not bool(torch.isfinite(t_fp32).all()):
+                    raise ValueError(f"Nonfinite FP32 tensor in CausalWeightEMA shadow[{k!r}]")
+            else:
+                dev_fin_flags.append(torch.isfinite(t_fp32).all())
+            if k in self.shadow:
+                dst = self.shadow[k]
+                if tuple(t_fp32.shape) != tuple(dst.shape):
+                    raise ValueError(
+                        f"Shape mismatch in CausalWeightEMA shadow[{k!r}]: "
+                        f"{tuple(t_fp32.shape)} vs {tuple(dst.shape)}"
+                    )
+                validated_sh.append((k, t_fp32))
+
+        validated_bsh: list[tuple[str, torch.Tensor]] = []
+        for k, raw_b in bsh_in.items():
+            if not isinstance(raw_b, torch.Tensor):
+                raise ValueError(
+                    f"Non-tensor entry in CausalWeightEMA buffer_shadow[{k!r}]: "
+                    f"{type(raw_b).__name__}"
+                )
+            b_fp32 = raw_b.detach().to(dtype=torch.float32)
+            if b_fp32.device.type == "cpu":
+                if not bool(torch.isfinite(b_fp32).all()):
+                    raise ValueError(
+                        f"Nonfinite FP32 tensor in CausalWeightEMA buffer_shadow[{k!r}]"
+                    )
+            else:
+                dev_fin_flags.append(torch.isfinite(b_fp32).all())
+            if k in self.buffer_shadow:
+                dst_b = self.buffer_shadow[k]
+                if tuple(b_fp32.shape) != tuple(dst_b.shape):
+                    raise ValueError(
+                        f"Shape mismatch in CausalWeightEMA buffer_shadow[{k!r}]: "
+                        f"{tuple(b_fp32.shape)} vs {tuple(dst_b.shape)}"
+                    )
+                validated_bsh.append((k, b_fp32))
+
+        if dev_fin_flags and not bool(torch.stack(dev_fin_flags).all()):
+            raise ValueError("Nonfinite FP32 device tensor in CausalWeightEMA state")
+
+        # Atomic pass 3: commit scalars and copy validated FP32 tensors non-blocking into buffers.
+        self.num_updates = new_num_updates
+        self.swa_count = new_swa_count
+        self.swa_start_step = new_swa_start
+        for k, t_fp32 in validated_sh:
+            self.shadow[k].copy_(t_fp32, non_blocking=True)
+        for k, b_fp32 in validated_bsh:
+            self.buffer_shadow[k].copy_(b_fp32, non_blocking=True)
 
 
 # =============================================================================
@@ -439,6 +557,15 @@ class HiddenRankFloorRegularizer(nn.Module):
         self.eps = float(eps)
 
     def forward(
+        self,
+        hidden: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=hidden.device.type, enabled=False):
+            return self._forward_fp32(hidden, valid_mask=valid_mask)
+
+    def _forward_fp32(
         self,
         hidden: torch.Tensor,
         *,
@@ -834,13 +961,22 @@ def _cross_sectional_rank_ic_tensor(
     n_ok = mask.sum(dim=-1)  # [T]
     active = n_ok >= 4
 
-    # Push masked entries to +inf so valid entries receive contiguous ranks [0 .. n_ok - 1]
-    big = torch.full_like(p, 1e30)
-    p_s = torch.where(mask, p, big)
-    y_s = torch.where(mask, y, big)
+    # Exact vectorized zero-sync FP64 tie-averaged midranks: push masked entries to +inf so
+    # valid observations occupy [0 .. n_ok - 1] and equal values share identical average ranks.
+    p64 = p.to(dtype=torch.float64)
+    y64 = y.to(dtype=torch.float64)
+    pos_inf = torch.full_like(p64, float("inf"))
+    p_s = torch.where(mask, p64, pos_inf)
+    y_s = torch.where(mask, y64, pos_inf)
 
-    rp = torch.argsort(torch.argsort(p_s, dim=-1, stable=True), dim=-1).to(dtype=torch.float64)
-    ry = torch.argsort(torch.argsort(y_s, dim=-1, stable=True), dim=-1).to(dtype=torch.float64)
+    p_sorted = torch.sort(p_s, dim=-1).values
+    y_sorted = torch.sort(y_s, dim=-1).values
+    rp_l = torch.searchsorted(p_sorted, p_s, side="left")
+    rp_r = torch.searchsorted(p_sorted, p_s, side="right") - 1
+    ry_l = torch.searchsorted(y_sorted, y_s, side="left")
+    ry_r = torch.searchsorted(y_sorted, y_s, side="right") - 1
+    rp = 0.5 * (rp_l.to(dtype=torch.float64) + rp_r.to(dtype=torch.float64))
+    ry = 0.5 * (ry_l.to(dtype=torch.float64) + ry_r.to(dtype=torch.float64))
 
     mf = mask.to(dtype=torch.float64)
     cnt = mf.sum(dim=-1, keepdim=True).clamp_min(1.0)
@@ -906,7 +1042,7 @@ class MultiHorizonCausalTargetBuilder:
             mu = seg_c.sum(dim=0, keepdim=True) / cnt.clamp_min(1).to(dtype=torch.float64)
             diff = torch.where(ok, seg_c - mu, torch.zeros_like(seg_c))
             var = (diff * diff).sum(dim=0) / (cnt - 1).clamp_min(1).to(dtype=torch.float64)
-            sd = torch.sqrt(var.clamp_min(0.0)).clamp_min(self.vol_floor)
+            sd = torch.sqrt(var.clamp_min(self.vol_floor * self.vol_floor))
             vol[t] = torch.where(cnt >= 2, sd, vol[t])
         return vol
 
@@ -1212,7 +1348,7 @@ class CausalPostTrainingCalibrator(nn.Module):
             cnt = vf.sum().clamp_min(1.0)
             mu = (ep_clean.to(dtype=torch.float64) * vf).sum() / cnt
             diff = torch.where(fin_ep, ep_clean.to(dtype=torch.float64) - mu, torch.zeros_like(vf))
-            sd = torch.sqrt((diff * diff).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-6)
+            sd = torch.sqrt(((diff * diff).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-12))
             self.epist_mu.copy_(mu.to(dtype=torch.float32))
             self.epist_sd.copy_(sd.to(dtype=torch.float32))
         u_ep = (ep_clean - self.epist_mu) / self.epist_sd.clamp_min(1e-6)
@@ -1294,7 +1430,7 @@ class CausalPostTrainingCalibrator(nn.Module):
             self.cqr_delta_80.copy_(_finite_sample_conformal_quantile(e80, alpha=0.20))
 
         # 3. Temperature-scaled directional probability calibrator (strictly cal, pure-tensor Adam)
-        sd_p = torch.sqrt(var_p.clamp_min(0.0)).clamp_min(1e-6)
+        sd_p = torch.sqrt(var_p.clamp_min(1e-12))
         self.dir_score_mu.copy_(mu_p.to(dtype=torch.float32))
         self.dir_score_sd.copy_(sd_p.to(dtype=torch.float32))
         s_cal = ((p_c - mu_p) / sd_p).to(dtype=torch.float32)
@@ -1630,7 +1766,7 @@ class TurnoverAwareAlphaShaper(nn.Module):
         a0_c = torch.where(fin, a0, torch.zeros_like(a0))
         mu = a0_c.sum() / cnt
         da = torch.where(fin, a0_c - mu, torch.zeros_like(a0_c))
-        sd = torch.sqrt((da * da).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-6)
+        sd = torch.sqrt(((da * da).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-12))
         z0 = torch.where(fin, da / sd, torch.zeros_like(da))
 
         # OOB-safe asset_id lookup (dummy slot = max_asset_table)
@@ -1648,7 +1784,7 @@ class TurnoverAwareAlphaShaper(nn.Module):
         if self.renormalize_output:
             b_mu = (blended * ff).sum() / cnt
             db = torch.where(fin, blended - b_mu, torch.zeros_like(blended))
-            b_sd = torch.sqrt((db * db).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-6)
+            b_sd = torch.sqrt(((db * db).sum() / (cnt - 1.0).clamp_min(1.0)).clamp_min(1e-12))
             z_out = torch.where(fin, db / b_sd, torch.zeros_like(db))
         else:
             z_out = blended
@@ -1832,6 +1968,7 @@ class AdaptiveLearningConvergenceController:
         self.effective_min_epochs = min(int(cfg.min_epochs), int(cfg.max_epochs))
         self.epochs_run: int = 0
         self.best_val_score: float = float("-inf")
+        self._last_significant_score: float = float("-inf")
         self.best_val_epoch: int = 0
         self.no_improve_epochs: int = 0
         self.overfit_gap_strikes: int = 0
@@ -1922,6 +2059,39 @@ class AdaptiveLearningConvergenceController:
         prog = 1.0 if int(total_warmdown_steps) <= 1 else float(step_in_warmdown) / denom
         return self.apply_warmdown_to_optimizer(optimizer, progress=prog)
 
+    def apply_linear_warmup_to_optimizer(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        step_in_warmup: int,
+        total_warmup_steps: int,
+    ) -> dict[str, float]:
+        """Apply linear LR warmup `[1/W .. 1.0]` while keeping base WDs (`wd==0` stays `0.0`)."""
+        if not self._base_lrs or len(self._base_lrs) != len(optimizer.param_groups):
+            self.register_optimizer(optimizer)
+        w_tot = max(1, int(total_warmup_steps))
+        lr_m = min(1.0, max(0.0, float(int(step_in_warmup) + 1) / float(w_tot)))
+        for grp, b_lr, b_wd in zip(
+            optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
+        ):
+            grp["lr"] = b_lr * lr_m
+            grp["weight_decay"] = b_wd if b_wd > 0.0 else 0.0
+        self._last_lr_mult = lr_m
+        self._last_wd_mult = 1.0
+        return dict(lr_mult=lr_m, wd_mult=1.0)
+
+    def restore_base_optimizer_hyperparams(self, optimizer: torch.optim.Optimizer) -> None:
+        """Restore exact base LRs & WDs (`wd == 0` groups stay strictly `0.0`)."""
+        if not self._base_lrs or len(self._base_lrs) != len(optimizer.param_groups):
+            self.register_optimizer(optimizer)
+        for grp, b_lr, b_wd in zip(
+            optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
+        ):
+            grp["lr"] = b_lr
+            grp["weight_decay"] = b_wd if b_wd > 0.0 else 0.0
+        self._last_lr_mult = 1.0
+        self._last_wd_mult = 1.0
+
     def step_epoch(
         self,
         *,
@@ -1936,19 +2106,24 @@ class AdaptiveLearningConvergenceController:
         hidden_dim: int | None = None,
         erank_ratio: float | None = None,
         optimizer: torch.optim.Optimizer | None = None,
+        val_score_override: float | None = None,
+        steps_in_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Record strictly `val`-only epoch telemetry & update convergence/warmdown state."""
         self.epochs_run += 1
         ep = self.epochs_run
         cfg = self.config
 
-        val_score = compute_val_composite_score(
-            val_rank_ic,
-            val_icir=val_icir,
-            val_crps=val_crps,
-            icir_weight=cfg.icir_weight,
-            crps_weight=cfg.crps_weight,
-        )
+        if val_score_override is not None:
+            val_score = float(val_score_override)
+        else:
+            val_score = compute_val_composite_score(
+                val_rank_ic,
+                val_icir=val_icir,
+                val_crps=val_crps,
+                icir_weight=cfg.icir_weight,
+                crps_weight=cfg.crps_weight,
+            )
         score_finite = math.isfinite(val_score)
         self.val_trajectory.append(val_score if score_finite else float("nan"))
 
@@ -1997,27 +2172,26 @@ class AdaptiveLearningConvergenceController:
                     self._initial_erank = ev
                 eff_erank_ratio = ev / max(self._initial_erank or 1.0, 1e-6)
 
-        # Track best strictly-val composite score
+        # Track best checkpoint separately from the last significant (> min_delta) reference so
+        # consecutive sub-min_delta improvements that cumulatively exceed min_delta reset patience.
         is_best = False
         improved = False
         if score_finite:
-            if self.best_val_epoch == 0 or val_score > (self.best_val_score + cfg.min_delta):
+            if self.best_val_epoch == 0 or val_score > (
+                self._last_significant_score + cfg.min_delta
+            ):
                 improved = True
-                is_best = True
-                self.best_val_score = val_score
-                self.best_val_epoch = ep
+                self._last_significant_score = val_score
                 self.no_improve_epochs = 0
-                if gap_val is not None:
-                    self.gap_at_best_val = gap_val
-            elif val_score > self.best_val_score:
-                is_best = True
-                self.best_val_score = val_score
-                self.best_val_epoch = ep
-                self.no_improve_epochs += 1
-                if gap_val is not None:
-                    self.gap_at_best_val = gap_val
             else:
                 self.no_improve_epochs += 1
+
+            if self.best_val_epoch == 0 or val_score > self.best_val_score:
+                is_best = True
+                self.best_val_score = val_score
+                self.best_val_epoch = ep
+                if gap_val is not None:
+                    self.gap_at_best_val = gap_val
         else:
             self.no_improve_epochs += 1
 
@@ -2052,11 +2226,15 @@ class AdaptiveLearningConvergenceController:
         warmdown_just_started = False
 
         if self.in_warmdown:
-            self.warmdown_epochs_completed += 1
-            if optimizer is not None and cfg.warmdown_epochs > 0:
-                prog = float(self.warmdown_epochs_completed) / float(max(1, cfg.warmdown_epochs))
-                self.apply_warmdown_to_optimizer(optimizer, progress=prog)
-            if self.warmdown_epochs_completed >= cfg.warmdown_epochs:
+            had_accepted_step = steps_in_epoch is None or int(steps_in_epoch) > 0
+            if had_accepted_step:
+                self.warmdown_epochs_completed += 1
+                if optimizer is not None and cfg.warmdown_epochs > 0:
+                    prog = float(self.warmdown_epochs_completed) / float(
+                        max(1, cfg.warmdown_epochs)
+                    )
+                    self.apply_warmdown_to_optimizer(optimizer, progress=prog)
+            if had_accepted_step and self.warmdown_epochs_completed >= cfg.warmdown_epochs:
                 self.should_stop = True
                 self.phase = "stopped"
                 self.stop_reason = (
@@ -2198,6 +2376,7 @@ class AdaptiveLearningConvergenceController:
             ),
             epochs_run=int(self.epochs_run),
             warmdown_started_epoch=self.warmdown_started_epoch,
+            warmdown_epochs_completed=int(self.warmdown_epochs_completed),
             peak_train_val_gap=float(self.peak_train_val_gap),
             final_train_val_gap=float(self.final_train_val_gap),
             val_trajectory=list(self.val_trajectory),
@@ -2206,6 +2385,92 @@ class AdaptiveLearningConvergenceController:
             restore_best_val_or_ema=bool(self.should_stop),
             phase=self.phase,
         )
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize full controller state using pure Python primitives (`weights_only=True`)."""
+        return dict(
+            epochs_run=int(self.epochs_run),
+            best_val_score=float(self.best_val_score),
+            _last_significant_score=float(self._last_significant_score),
+            best_val_epoch=int(self.best_val_epoch),
+            no_improve_epochs=int(self.no_improve_epochs),
+            overfit_gap_strikes=int(self.overfit_gap_strikes),
+            erank_collapse_strikes=int(self.erank_collapse_strikes),
+            phase=str(self.phase),
+            in_warmdown=bool(self.in_warmdown),
+            warmdown_started_epoch=(
+                int(self.warmdown_started_epoch)
+                if self.warmdown_started_epoch is not None
+                else None
+            ),
+            warmdown_epochs_completed=int(self.warmdown_epochs_completed),
+            _warmdown_trigger=(
+                str(self._warmdown_trigger) if self._warmdown_trigger is not None else None
+            ),
+            stop_reason=str(self.stop_reason) if self.stop_reason is not None else None,
+            should_stop=bool(self.should_stop),
+            underfit_cleared=bool(self.underfit_cleared),
+            overfit_blocked=bool(self.overfit_blocked),
+            prev_train_loss=(
+                float(self.prev_train_loss) if self.prev_train_loss is not None else None
+            ),
+            prev_train_val_gap=(
+                float(self.prev_train_val_gap) if self.prev_train_val_gap is not None else None
+            ),
+            gap_at_best_val=float(self.gap_at_best_val),
+            peak_train_val_gap=float(self.peak_train_val_gap),
+            final_train_val_gap=float(self.final_train_val_gap),
+            _initial_erank=(
+                float(self._initial_erank) if self._initial_erank is not None else None
+            ),
+            val_trajectory=[float(v) for v in self.val_trajectory],
+            _base_lrs=[float(v) for v in self._base_lrs],
+            _base_wds=[float(v) for v in self._base_wds],
+            _last_lr_mult=float(self._last_lr_mult),
+            _last_wd_mult=float(self._last_wd_mult),
+        )
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore full controller state (preserving original `_base_lrs`/`_base_wds`)."""
+        self.epochs_run = int(state.get("epochs_run", 0))
+        self.best_val_score = float(state.get("best_val_score", float("-inf")))
+        self._last_significant_score = float(
+            state.get("_last_significant_score", self.best_val_score)
+        )
+        self.best_val_epoch = int(state.get("best_val_epoch", 0))
+        self.no_improve_epochs = int(state.get("no_improve_epochs", 0))
+        self.overfit_gap_strikes = int(state.get("overfit_gap_strikes", 0))
+        self.erank_collapse_strikes = int(state.get("erank_collapse_strikes", 0))
+        ph = str(state.get("phase", "warmup"))
+        if ph in ("warmup", "stable", "warmdown", "stopped"):
+            self.phase = ph  # type: ignore[assignment]
+        self.in_warmdown = bool(state.get("in_warmdown", False))
+        wse = state.get("warmdown_started_epoch")
+        self.warmdown_started_epoch = int(wse) if wse is not None else None
+        self.warmdown_epochs_completed = int(state.get("warmdown_epochs_completed", 0))
+        wt = state.get("_warmdown_trigger")
+        self._warmdown_trigger = str(wt) if wt is not None else None
+        sr = state.get("stop_reason")
+        self.stop_reason = str(sr) if sr is not None else None
+        self.should_stop = bool(state.get("should_stop", False))
+        self.underfit_cleared = bool(state.get("underfit_cleared", False))
+        self.overfit_blocked = bool(state.get("overfit_blocked", False))
+        ptl = state.get("prev_train_loss")
+        self.prev_train_loss = float(ptl) if ptl is not None else None
+        ptg = state.get("prev_train_val_gap")
+        self.prev_train_val_gap = float(ptg) if ptg is not None else None
+        self.gap_at_best_val = float(state.get("gap_at_best_val", 0.0))
+        self.peak_train_val_gap = float(state.get("peak_train_val_gap", 0.0))
+        self.final_train_val_gap = float(state.get("final_train_val_gap", 0.0))
+        ier = state.get("_initial_erank")
+        self._initial_erank = float(ier) if ier is not None else None
+        self.val_trajectory = [float(v) for v in (state.get("val_trajectory") or [])]
+        if state.get("_base_lrs"):
+            self._base_lrs = [float(v) for v in state["_base_lrs"]]
+        if state.get("_base_wds"):
+            self._base_wds = [float(v) for v in state["_base_wds"]]
+        self._last_lr_mult = float(state.get("_last_lr_mult", 1.0))
+        self._last_wd_mult = float(state.get("_last_wd_mult", 1.0))
 
 
 @dataclass(frozen=True)

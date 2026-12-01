@@ -26,7 +26,7 @@ from mars_titan.training.campaign_v13.family import (
     model_parameter_counts,
     scripts_on_path,
 )
-from mars_titan.training.campaign_v13.jobs import V12_5_SIZE_CONFIGS
+from mars_titan.training.campaign_v13.jobs import KIND_V12_5_LADDER, V12_5_SIZE_CONFIGS
 from mars_titan.training.campaign_v13.kernel_gate import EXPECTED_BY_KIND
 from mars_titan.training.campaign_v13.ladder import (
     LadderConfig,
@@ -137,9 +137,13 @@ class V12Hooks:
             return True  # the epoch checkpoint already contains the pre-trained weights
         if self.pretrain_path.is_file():
             with contextlib.suppress(Exception):
+                from mars_titan.models.mmarrs.pareto_v12_sota import load_state_dict_inplace_cpu
+
                 snap = torch.load(self.pretrain_path, map_location="cpu", weights_only=True)
                 if snap.get("meta") == self.meta:
-                    model.load_state_dict(snap["model_state"], strict=True)
+                    load_state_dict_inplace_cpu(
+                        model, snap["model_state"], allow_missing_pre_cal=True
+                    )
                     self.jepa = dict(snap.get("telemetry") or {})
                     self.jepa_reused = True
                     return True
@@ -249,13 +253,102 @@ class V12Hooks:
         self.ctx.add_phase_seconds("pretrain", self.t_pre1 - (self.t_pre0 or self.t_pre1))
 
     def on_train_start(self, model: Any, optimizer: Any, famo: Any) -> dict[str, Any] | None:
+        from mars_titan.models.mmarrs.pareto_v12_sota import (
+            _PRE_CAL_PARAM_NAMES,
+            load_state_dict_inplace_cpu,
+        )
+
         self.t_train0 = time.perf_counter()
         self.ctx.set_phase("train", candidate=self.candidate)
         saved = self._load_last()
         if saved is None:
             return None
-        model.load_state_dict(saved["model_state"], strict=True)
-        optimizer.load_state_dict(saved["optimizer_state"])
+        # Fail-closed CPU in-place restore: permits missing optional detached PRE calibration
+        # scalars (`g_cal`/`a_cal_raw`/`b_cal`) ONLY for authentic legacy `7b4902a9` checkpoints.
+        load_state_dict_inplace_cpu(model, saved["model_state"], allow_missing_pre_cal=True)
+        opt_state = saved["optimizer_state"]
+        saved_groups = opt_state.get("param_groups") if isinstance(opt_state, dict) else None
+        cal_param_ids = {
+            id(mp)
+            for mn, mp in model.named_parameters()
+            if mn.rsplit(".", 1)[-1] in _PRE_CAL_PARAM_NAMES
+        }
+        non_cal_named = [
+            (mn, mp)
+            for mn, mp in model.named_parameters()
+            if mp.requires_grad and id(mp) not in cal_param_ids
+        ]
+        if (
+            isinstance(saved_groups, list)
+            and len(saved_groups) + 1 == len(optimizer.param_groups)
+            and all(id(p) in cal_param_ids for p in optimizer.param_groups[-1]["params"])
+            and all(
+                len(saved_groups[i]["params"]) == len(optimizer.param_groups[i]["params"])
+                for i in range(len(saved_groups))
+            )
+        ):
+            # Legacy pre-V14 checkpoint lacks the appended detached calibration param group.
+            cal_grp = optimizer.param_groups[-1]
+            n_prev = sum(len(g["params"]) for g in saved_groups)
+            cal_ids = list(range(n_prev, n_prev + len(cal_grp["params"])))
+            patched_groups = [
+                *saved_groups,
+                {
+                    **{k: v for k, v in cal_grp.items() if k != "params"},
+                    "params": cal_ids,
+                },
+            ]
+            optimizer.load_state_dict({"state": opt_state["state"], "param_groups": patched_groups})
+        elif (
+            isinstance(saved_groups, list)
+            and len(saved_groups) == 1
+            and len(optimizer.param_groups) > 1
+            and len(saved_groups[0]["params"]) == len(non_cal_named)
+        ):
+            # Authentic legacy `7b4902a9` single-group optimizer (e.g. V12.7 PARETO_APEX)
+            # remapped into split V14 groups (decay / 1D no-decay / detached pre_cal).
+            legacy_id_of_param = {
+                id(mp): saved_groups[0]["params"][idx] for idx, (_, mp) in enumerate(non_cal_named)
+            }
+            live_non_cal_seen: set[int] = set()
+            valid_layout = True
+            for grp in optimizer.param_groups:
+                for p in grp["params"]:
+                    pid = id(p)
+                    if pid in legacy_id_of_param:
+                        if pid in live_non_cal_seen:
+                            valid_layout = False
+                            break
+                        live_non_cal_seen.add(pid)
+                    elif pid not in cal_param_ids:
+                        valid_layout = False
+                        break
+                if not valid_layout:
+                    break
+            if not valid_layout or len(live_non_cal_seen) != len(non_cal_named):
+                raise ValueError(
+                    "Legacy 1->K optimizer param-group remapping failed layout validation."
+                )
+            saved_state_map = opt_state.get("state") or {}
+            remapped_state: dict[int, Any] = {}
+            remapped_groups: list[dict[str, Any]] = []
+            next_id = 0
+            for grp in optimizer.param_groups:
+                g_ids: list[int] = []
+                for p in grp["params"]:
+                    pid = id(p)
+                    if pid in legacy_id_of_param:
+                        old_id = legacy_id_of_param[pid]
+                        if old_id in saved_state_map:
+                            remapped_state[next_id] = saved_state_map[old_id]
+                    g_ids.append(next_id)
+                    next_id += 1
+                remapped_groups.append(
+                    {**{k: v for k, v in grp.items() if k != "params"}, "params": g_ids}
+                )
+            optimizer.load_state_dict({"state": remapped_state, "param_groups": remapped_groups})
+        else:
+            optimizer.load_state_dict(opt_state)
         fam = saved["famo"]
         with torch.no_grad():
             famo.xi.copy_(fam["xi"].to(famo.xi.device))
@@ -274,6 +367,9 @@ class V12Hooks:
             best_val_score=float(self.best_val_score),
             best_epoch=int(saved["best_epoch"]),
             no_improve=int(saved["no_improve"]),
+            conv_ctrl_state=saved.get("conv_ctrl_state"),
+            weight_ema_state=saved.get("weight_ema_state"),
+            extra_state=saved.get("extra_state"),
         )
 
     def on_epoch_end(
@@ -290,6 +386,10 @@ class V12Hooks:
         famo: Any,
         val_score: float | None = None,
         best_val_score: float | None = None,
+        conv_ctrl_state: dict[str, Any] | None = None,
+        weight_ema_state: dict[str, Any] | None = None,
+        extra_state: dict[str, Any] | None = None,
+        epoch_extra: dict[str, Any] | None = None,
     ) -> bool:
         ctx = self.ctx
         now = time.perf_counter()
@@ -305,27 +405,31 @@ class V12Hooks:
         self.best_val_score = eff_best_score
         self.best_epoch = int(best_epoch)
         prev = famo.prev_ema_log
-        self._save(
-            self.last_path,
-            dict(
-                meta=self.meta,
-                epoch=int(epoch),
-                best_val_ic=float(best_val_ic),
-                best_val_score=eff_best_score,
-                best_epoch=int(best_epoch),
-                no_improve=int(no_improve),
-                jepa=self.jepa,
-                model_state={k: v.detach().cpu() for k, v in model.state_dict().items()},
-                optimizer_state=optimizer.state_dict(),
-                famo=dict(
-                    xi=famo.xi.detach().cpu(),
-                    min_losses=famo.min_losses.detach().cpu(),
-                    opt=famo.opt.state_dict(),
-                    prev_ema_log=prev.detach().cpu() if isinstance(prev, torch.Tensor) else None,
-                ),
+        payload: dict[str, Any] = dict(
+            meta=self.meta,
+            epoch=int(epoch),
+            best_val_ic=float(best_val_ic),
+            best_val_score=eff_best_score,
+            best_epoch=int(best_epoch),
+            no_improve=int(no_improve),
+            jepa=self.jepa,
+            model_state={k: v.detach().cpu() for k, v in model.state_dict().items()},
+            optimizer_state=optimizer.state_dict(),
+            famo=dict(
+                xi=famo.xi.detach().cpu(),
+                min_losses=famo.min_losses.detach().cpu(),
+                opt=famo.opt.state_dict(),
+                prev_ema_log=prev.detach().cpu() if isinstance(prev, torch.Tensor) else None,
             ),
         )
-        ctx.epoch_record(
+        if conv_ctrl_state is not None:
+            payload["conv_ctrl_state"] = conv_ctrl_state
+        if weight_ema_state is not None:
+            payload["weight_ema_state"] = weight_ema_state
+        if extra_state is not None:
+            payload["extra_state"] = extra_state
+        self._save(self.last_path, payload)
+        ep_kwargs: dict[str, Any] = dict(
             candidate=self.candidate,
             stage="train",
             epoch=int(epoch),
@@ -338,6 +442,11 @@ class V12Hooks:
             optimizer_steps=ctx.steps.steps_in_phase("train"),
             natural_stop=bool(converged),
         )
+        if epoch_extra:
+            for k, v in epoch_extra.items():
+                if k not in ep_kwargs:
+                    ep_kwargs[k] = v
+        ctx.epoch_record(**ep_kwargs)
         if not self.kernels_verified:
             self.kernels_verified = True
             ctx.kernels.verify()
@@ -545,6 +654,18 @@ class V12Runner:
                 limit_s=float(ctx.knob("ladder_max_stretch_hours")) * 3600.0,
                 stretch_epochs=int(ctx.knob("ladder_stretch_epochs")),
             )
+        # TFM Parity Boundary:
+        # - Single-size V12.5 triad keeps all V14 upgrades OFF by default (100% parity Jobs #1-#4).
+        # - V12_5_SCALE_LADDER enables ONLY use_adaptive_wsd=True + uniform CPU-SWA across all rungs
+        #   through 4B (pure scaling-law isolation, zero GPU EMA discrepancy across sizes).
+        is_ladder = job.kind == KIND_V12_5_LADDER
+        use_adaptive_wsd = bool(job.params.get("use_adaptive_wsd", is_ladder))
+        pre_scale_align = bool(job.params.get("pre_scale_align", False))
+        pre_proper_prob_head = bool(job.params.get("pre_proper_prob_head", False))
+        vol_equivariant_tail = bool(job.params.get("vol_equivariant_tail", False))
+        gpu_ema_max_params = int(
+            job.params.get("gpu_ema_max_params", 0 if is_ladder else 250_000_000)
+        )
         with slow_guard:
             pre_npz, rec = v125._train_one_v12_5(
                 tag=f"{job.model_id}__{size}",
@@ -561,6 +682,13 @@ class V12Runner:
                 device=ctx.device,
                 seed=int(job.seed),
                 hooks=hooks,
+                use_adaptive_wsd=use_adaptive_wsd,
+                warmdown_epochs=int(ctx.knob("warmdown_epochs")),
+                overfit_gap_patience=int(ctx.knob("overfit_gap_patience")),
+                pre_scale_align=pre_scale_align,
+                pre_proper_prob_head=pre_proper_prob_head,
+                vol_equivariant_tail=vol_equivariant_tail,
+                gpu_ema_max_params=gpu_ema_max_params,
             )
         end = time.perf_counter()
         if ctx.sampler is not None:
@@ -571,7 +699,13 @@ class V12Runner:
         epochs_now = len(hooks.epoch_seconds)
         sessions = epochs_now * self.n_train
         self.attempt_sessions += sessions
-        best = hooks.best_val_ic
+        rec_sel_score = rec.get("selected_val_score", rec.get("best_val_score"))
+        if rec_sel_score is not None and math.isfinite(float(rec_sel_score)):
+            best = float(rec_sel_score)
+        else:
+            best = (
+                hooks.best_val_score if math.isfinite(hooks.best_val_score) else hooks.best_val_ic
+            )
         return dict(
             status=hooks.status(),
             stop_reason=hooks.forced_reason,
@@ -596,6 +730,8 @@ class V12Runner:
             metrics_post=rec.get("posttrain_metrics"),
             posttrain_alignment=rec.get("posttrain_cfg"),
             config=dataclasses.asdict(cfg),
+            v14_pre_upgrades=rec.get("v14_pre_upgrades"),
+            convergence_telemetry=rec.get("convergence_telemetry"),
             segment=dict(
                 epochs=epochs_now,
                 train_seconds=train_s,
@@ -619,8 +755,20 @@ class V12Runner:
         score = prev.get("val_score")
         prev_score = float(score) if score is not None else float("-inf")
         if prev.get("status") == "finished" and has_npz:
+            from mars_titan.models.mmarrs.pareto_v12_sota import assert_npz_strictly_pre_2024
+
+            assert_npz_strictly_pre_2024(str(prev["npz_path"]))
+            post_p = prev.get("post_npz_path")
+            if post_p and Path(str(post_p)).is_file():
+                assert_npz_strictly_pre_2024(str(post_p))
             return StretchOutcome("finished", prev_score, done_epochs, detail=prev)
         if until_epoch is not None and has_npz and done_epochs >= int(until_epoch):
+            from mars_titan.models.mmarrs.pareto_v12_sota import assert_npz_strictly_pre_2024
+
+            assert_npz_strictly_pre_2024(str(prev["npz_path"]))
+            post_p = prev.get("post_npz_path")
+            if post_p and Path(str(post_p)).is_file():
+                assert_npz_strictly_pre_2024(str(post_p))
             return StretchOutcome("paused", prev_score, done_epochs, detail=prev)
         first_time = done_epochs == 0
         probes: list[dict[str, Any]] = []
@@ -716,6 +864,8 @@ class V12Runner:
             "pretrain_epochs_run",
             "jepa_reused_from_snapshot",
             "fit",
+            "v14_pre_upgrades",
+            "convergence_telemetry",
         )
         receipt: dict[str, Any] = dict(
             trainer="run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32._train_one_v12_5",
@@ -809,6 +959,8 @@ class V12Runner:
             if train_s
             else None,
             winner_totals=totals,
+            v14_pre_upgrades=summary.get("v14_pre_upgrades"),
+            convergence_telemetry=summary.get("convergence_telemetry"),
         )
         state = dict(
             chosen_size=key,
@@ -870,6 +1022,10 @@ def _v12_receipt(ctx: JobContext, rec: dict[str, Any], hooks: V12Hooks | None) -
     )
     if isinstance(model_cfg, dict):
         out["model_config"] = dict(model_cfg)
+    if isinstance(rec.get("v14_pre_upgrades"), dict):
+        out["v14_pre_upgrades"] = dict(rec["v14_pre_upgrades"])
+    if isinstance(rec.get("convergence_telemetry"), dict):
+        out["convergence_telemetry"] = dict(rec["convergence_telemetry"])
     return out
 
 
@@ -937,6 +1093,13 @@ def run_v12_6_job(ctx: JobContext) -> JobOutcome:
             min_epochs=int(ctx.knob("v12_min_epochs")),
             patience=int(ctx.knob("v12_patience")),
             hooks=hooks,
+            use_adaptive_wsd=bool(job.params.get("use_adaptive_wsd", True)),
+            warmdown_epochs=int(ctx.knob("warmdown_epochs")),
+            overfit_gap_patience=int(ctx.knob("overfit_gap_patience")),
+            vol_equivariant_tail=bool(job.params.get("vol_equivariant_tail", True)),
+            pre_scale_align=bool(job.params.get("pre_scale_align", True)),
+            pre_proper_prob_head=bool(job.params.get("pre_proper_prob_head", True)),
+            pre_churn_weight=float(job.params.get("pre_churn_weight", 0.025)),
         )
 
     guarded = run_with_oom_guard(
@@ -1045,6 +1208,13 @@ def run_v12_7_job(ctx: JobContext) -> JobOutcome:
         seed=int(job.seed),
         splits=trainer_splits,
         hooks=hooks,
+        use_adaptive_wsd=bool(job.params.get("use_adaptive_wsd", True)),
+        warmdown_epochs=int(ctx.knob("warmdown_epochs")),
+        overfit_gap_patience=int(ctx.knob("overfit_gap_patience")),
+        vol_equivariant_tail=bool(job.params.get("vol_equivariant_tail", True)),
+        pre_scale_align=bool(job.params.get("pre_scale_align", True)),
+        pre_proper_prob_head=bool(job.params.get("pre_proper_prob_head", True)),
+        dfl_warmup_epochs=int(job.params.get("dfl_warmup_epochs", 2)),
     )
     kwargs = {k: v for k, v in wanted.items() if k in accepted}
     if hooks is None:
