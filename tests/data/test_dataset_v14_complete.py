@@ -1024,9 +1024,14 @@ def test_p0_1_eval_split_and_master_38metrics_mask_target_valid(tmp_path: Path) 
     )
     ev_c = load_canonical_eval_arrays(npz_clean)
     ev_m = load_canonical_eval_arrays(npz_mixed)
-    assert np.array_equal(ev_c["pred"], ev_m["pred"])
-    assert np.array_equal(ev_c["y"], ev_m["y"])
-    assert ev_c["bounds"] == ev_m["bounds"]
+    # P0-2 no-pre-drop contract: load_canonical_eval_arrays preserves ALL decision-time rows
+    # (including unresolved rows and 2023-12-29) and exposes the boolean `target_valid` mask.
+    tv_m = np.asarray(ev_m["target_valid"], dtype=bool)
+    assert len(ev_m["pred"]) > len(ev_c["pred"])
+    assert int(tv_m.sum()) == len(ev_c["pred"])
+    assert np.array_equal(ev_c["pred"], ev_m["pred"][tv_m])
+    assert np.array_equal(ev_c["y"], ev_m["y"][tv_m])
+    assert len(ev_m["bounds"]) == len(ev_c["bounds"]) + 1
 
     aud_c = audit_model_full_38metrics_and_robustness(
         r_clean["split_arrays"], market="US", model_id="c", run_robustness=False
@@ -1034,7 +1039,20 @@ def test_p0_1_eval_split_and_master_38metrics_mask_target_valid(tmp_path: Path) 
     aud_m = audit_model_full_38metrics_and_robustness(
         r_mixed["split_arrays"], market="US", model_id="m", run_robustness=False
     )
-    for mk, mv in aud_c["metrics_42"].items():
+    assert aud_m["metrics_42"]["n_target_invalid_rows"] == int((~tv_m).sum())
+    assert aud_m["metrics_42"]["n_obs"] == aud_c["metrics_42"]["n_obs"]
+    for mk in (
+        "session_mae",
+        "pooled_mae",
+        "rmse",
+        "mse",
+        "oos_r2",
+        "rank_ic",
+        "crps",
+        "picp_80",
+        "picp_90",
+    ):
+        mv = aud_c["metrics_42"][mk]
         if isinstance(mv, (int, float)) and np.isfinite(mv):
             assert abs(float(mv) - float(aud_m["metrics_42"][mk])) < 1e-9, (
                 f"metrics_42[{mk}] mismatch: clean={mv} vs mixed={aud_m['metrics_42'][mk]}"
@@ -1043,8 +1061,10 @@ def test_p0_1_eval_split_and_master_38metrics_mask_target_valid(tmp_path: Path) 
     cal_s_c, ev_s_c, _ = load_and_verify_sealed_npz(npz_clean)
     cal_s_m, ev_s_m, _ = load_and_verify_sealed_npz(npz_mixed)
     assert np.array_equal(cal_s_c["y"], cal_s_m["y"])
-    assert np.array_equal(ev_s_c["pred"], ev_s_m["pred"])
-    assert np.array_equal(ev_s_c["bounds"], ev_s_m["bounds"])
+    tv_s_m = np.asarray(ev_s_m["target_valid"], dtype=bool)
+    assert len(ev_s_m["pred"]) > len(ev_s_c["pred"])
+    assert np.array_equal(ev_s_c["pred"], ev_s_m["pred"][tv_s_m])
+    assert int(ev_s_m["bounds"].shape[0]) == int(ev_s_c["bounds"].shape[0]) + 1
 
     # 4. Legacy V13 NPZ without cal_target_valid/ev_target_valid stays 100% unchanged!
     legacy_npz = tmp_path / "legacy_v13.npz"

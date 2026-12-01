@@ -22,7 +22,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -250,7 +250,88 @@ def instrument_trainer(
                     telemetry = dict(saved["telemetry"])
                     seg.jepa_reused = True
         if telemetry is None:
-            telemetry = dict(originals["_run_causal_jepa_pretraining"](model, **kwargs))
+            jepa_train_losses: list[float] = []
+            jepa_val_losses: list[float] = []
+            jepa_eranks: list[float] = []
+            orig_jepa_cls = getattr(s6, "CrossSectionalJEPAPretrainer", None)
+            orig_jepa_ctrl = getattr(s6, "JEPAPretrainConvergenceController", None)
+            jepa_ep_t = [time.perf_counter()]
+
+            if isinstance(orig_jepa_cls, type):
+
+                class _InstrumentedJEPAPretrainer(orig_jepa_cls):  # type: ignore[misc, valid-type]
+                    def forward(self, *f_args: Any, **f_kwargs: Any) -> Any:
+                        out = super().forward(*f_args, **f_kwargs)
+                        if self.training and isinstance(out, Mapping):
+                            comps = {k: v for k, v in out.items() if k != "total_loss"}
+                            ctx.steps.observe_loss(out.get("total_loss"), comps)
+                        return out
+
+                s6.CrossSectionalJEPAPretrainer = _InstrumentedJEPAPretrainer
+
+            if isinstance(orig_jepa_ctrl, type):
+
+                class _InstrumentedJEPACtrl(orig_jepa_ctrl):  # type: ignore[misc, valid-type]
+                    def step_epoch(self, *c_args: Any, **c_kwargs: Any) -> dict[str, Any]:
+                        res = super().step_epoch(*c_args, **c_kwargs)
+                        now = time.perf_counter()
+                        ep_s = max(0.0, now - jepa_ep_t[0])
+                        jepa_ep_t[0] = now
+                        val_l = c_kwargs.get("val_jepa_loss")
+                        if val_l is None and len(c_args) >= 1:
+                            val_l = c_args[0]
+                        erank_v = c_kwargs.get("participation_rank")
+                        if erank_v is None and len(c_args) >= 2:
+                            erank_v = c_args[1]
+                        tr_l = c_kwargs.get("train_jepa_loss")
+                        if tr_l is None and len(c_args) >= 3:
+                            tr_l = c_args[2]
+                        if tr_l is not None and math.isfinite(float(tr_l)):
+                            jepa_train_losses.append(round(float(tr_l), 6))
+                        if val_l is not None and math.isfinite(float(val_l)):
+                            jepa_val_losses.append(round(float(val_l), 6))
+                        if erank_v is not None and math.isfinite(float(erank_v)):
+                            jepa_eranks.append(round(float(erank_v), 4))
+                        ep_num = int(getattr(self, "epochs_run", len(jepa_val_losses)))
+                        ctx.epoch_record(
+                            candidate=str(width),
+                            stage="pretrain",
+                            epoch=ep_num,
+                            train_jepa_loss=(float(tr_l) if tr_l is not None else None),
+                            val_jepa_loss=(float(val_l) if val_l is not None else None),
+                            participation_rank=(float(erank_v) if erank_v is not None else None),
+                            epoch_seconds=ep_s,
+                            is_best_epoch=bool(res.get("is_best_epoch")),
+                            stagnant_epochs=int(res.get("stagnant_epochs", 0)),
+                            natural_stop=bool(res.get("should_stop")),
+                            stop_reason_trainer=res.get("stop_reason"),
+                        )
+                        tr_fmt = f"{float(tr_l):.6f}" if tr_l is not None else "n/a"
+                        vl_fmt = f"{float(val_l):.6f}" if val_l is not None else "n/a"
+                        er_fmt = f"{float(erank_v):.3f}" if erank_v is not None else "n/a"
+                        print(
+                            f"[JEPA-PRETRAIN][D={width}][ep={ep_num}] "
+                            f"train_loss={tr_fmt} val_loss={vl_fmt} erank={er_fmt} "
+                            f"ep_s={ep_s:.1f}s best={bool(res.get('is_best_epoch'))}",
+                            flush=True,
+                        )
+                        return res
+
+                s6.JEPAPretrainConvergenceController = _InstrumentedJEPACtrl
+
+            try:
+                telemetry = dict(originals["_run_causal_jepa_pretraining"](model, **kwargs))
+            finally:
+                if orig_jepa_cls is not None:
+                    s6.CrossSectionalJEPAPretrainer = orig_jepa_cls
+                if orig_jepa_ctrl is not None:
+                    s6.JEPAPretrainConvergenceController = orig_jepa_ctrl
+            if jepa_train_losses and "train_losses" not in telemetry:
+                telemetry["train_losses"] = jepa_train_losses
+            if jepa_val_losses and "val_losses" not in telemetry:
+                telemetry["val_losses"] = jepa_val_losses
+            if jepa_eranks and "eranks" not in telemetry:
+                telemetry["eranks"] = jepa_eranks
             snapshot.parent.mkdir(parents=True, exist_ok=True)
             tmp = snapshot.with_name(snapshot.name + ".tmp")
             state = {k: v.detach().cpu() for k, v in model.state_dict().items()}

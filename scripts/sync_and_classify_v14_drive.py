@@ -1268,6 +1268,8 @@ class DiscoveredJob:
     data_fingerprint: dict[str, Any] | None
     code_fingerprint: dict[str, Any] | None
     fp32_strict: dict[str, Any] | None
+    jepa: dict[str, Any] | None = None
+    telemetry: dict[str, Any] | None = None
     is_ladder_winner: bool = True
     # Resolved source paths on disk
     node_dir: Path | None = None
@@ -1815,6 +1817,12 @@ def _make_single_campaign_job(
             rec.get("code_fingerprint") if isinstance(rec.get("code_fingerprint"), dict) else None
         ),
         fp32_strict=rec.get("fp32_strict") if isinstance(rec.get("fp32_strict"), dict) else None,
+        jepa=(
+            dict(candidate_summary["jepa"])
+            if candidate_summary is not None and isinstance(candidate_summary.get("jepa"), dict)
+            else (dict(rec["jepa"]) if isinstance(rec.get("jepa"), dict) else None)
+        ),
+        telemetry=dict(rec["telemetry"]) if isinstance(rec.get("telemetry"), dict) else None,
         is_ladder_winner=is_ladder_winner,
         node_dir=node_dir,
         checkpoint_paths=ckpt_paths,
@@ -2420,6 +2428,8 @@ def _build_leaf_receipt(
         "best_val_epoch": job.best_val_epoch,
         "epochs_run": job.epochs_run,
         "pretrain_epochs_run": job.pretrain_epochs_run,
+        "jepa": job.jepa,
+        "telemetry": job.telemetry,
         "wall_s": job.wall_s,
         "elapsed_total_s": job.elapsed_total_s,
         "started_epoch": job.started_epoch,

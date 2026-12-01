@@ -52,6 +52,7 @@ from mars_titan.evaluation import sota_certification_harness as cert  # noqa: E4
 from mars_titan.evaluation.granular_evaluator import (  # noqa: E402
     MARKET_COST_PROFILES,
     MARKETS,
+    QUANTILE_LEVELS_9,
     _compute_portfolio_var05_backtest,
     christoffersen_conditional_coverage_test,
     christoffersen_independence_test,
@@ -130,6 +131,8 @@ def _save_canonical_npz(path: Path, cal: dict[str, np.ndarray], ev: dict[str, np
         payload[f"cal_{k}"] = v
     for k, v in ev.items():
         payload[f"ev_{k}"] = v
+    if "cal_q" in payload or "ev_q" in payload:
+        payload["quantile_levels"] = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
     np.savez(str(path), **payload)
 
 
@@ -511,8 +514,8 @@ def test_p1_3_var05_net_cornish_fisher_cc_zero_viol_and_scoreboard_gates() -> No
     c0 = christoffersen_independence_test(zeros)
     cc0 = christoffersen_conditional_coverage_test(zeros, 0.05)
     assert k0["n_violations"] == 0 and k0["p_value"] < 0.01
-    assert c0["p_value"] == 0.0 and c0["degenerate"] == 1.0
-    assert cc0["p_value"] == 0.0 and cc0["passed"] == 0.0
+    assert math.isnan(c0["p_value"]) and c0["testable"] == 0.0 and c0["degenerate"] == 1.0
+    assert math.isnan(cc0["p_value"]) and cc0["testable"] == 0.0 and cc0["passed"] == 0.0
 
     # 2. Net returns & Cornish-Fisher: higher transaction costs MUST increase net breaches
     ev = _make_synthetic_panel(n_sessions=120, n_assets=20, seed=55)
