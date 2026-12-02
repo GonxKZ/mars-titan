@@ -3281,3 +3281,52 @@ def test_bootstrap_multi_gpu_strictly_rejects_under_vram_and_disallowed_gpus(
     assert not (vm["boot"] / "v13_rclone.conf").exists()
     assert not (vm["work"] / "secrets" / "rclone.conf").exists()
     assert vmd.calls("uv") == []
+
+
+def test_acquire_window_max_active_sessions_and_23h30m_relay(
+    watcher_mod: Any, tmp_path: Path
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Europe/Madrid")
+    cfg = watcher_mod.WatcherConfig(
+        nodes=["f1", "f2", "f3", "f4", "f5"],
+        campaign_id="test-window",
+        drive_remote="gdrive2:test",
+        state_dir=tmp_path / "state",
+        ccu_rate=11.2,
+        ccu_cap=2900.0,
+        ccu_reserve=40.0,
+        relay_hours=23.5,
+        hard_relay_hours=23.7,
+        max_session_hours=23.88,
+        poll_seconds=30.0,
+        new_retry_seconds=180.0,
+        max_active_sessions=4,
+        acquire_window="00:30-11:00",
+        acquire_timezone="Europe/Madrid",
+        dry_run=True,
+    )
+    cfg.validate()
+
+    # Exact Europe/Madrid boundary checks
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 0, 29, tzinfo=tz).timestamp()) is False
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 0, 30, tzinfo=tz).timestamp()) is True
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 6, 15, tzinfo=tz).timestamp()) is True
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 10, 59, tzinfo=tz).timestamp()) is True
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 11, 0, tzinfo=tz).timestamp()) is False
+    assert cfg.in_acquire_window(datetime(2026, 12, 2, 13, 40, tzinfo=tz).timestamp()) is False
+
+    # Outside window: 0 sessions acquired
+    clock = [datetime(2026, 12, 2, 13, 40, tzinfo=tz).timestamp()]
+    w = watcher_mod.Watcher(cfg, clock=lambda: clock[0])
+    w.step()
+    assert sum(1 for n in cfg.nodes if w.ledger.open_session(n) is not None) == 0
+
+    # Inside window: cap strictly at max_active_sessions=4 across 5 nodes
+    clock[0] = datetime(2026, 12, 2, 3, 0, tzinfo=tz).timestamp()
+    for _ in range(10):
+        w.step()
+        clock[0] += 200.0
+    assert sum(1 for n in cfg.nodes if w.ledger.open_session(n) is not None) == 4

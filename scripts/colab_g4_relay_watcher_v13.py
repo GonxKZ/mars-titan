@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 STATE_SCHEMA = "colab_g4_v13_watcher_state/1"
 HEARTBEAT_SCHEMA = "colab_g4_v13_heartbeat/1"
@@ -340,6 +341,9 @@ class WatcherConfig:
     extra_env: dict[str, str] = field(default_factory=dict)
     node_env: dict[str, dict[str, str]] = field(default_factory=dict)
     new_retry_seconds: float = 900.0
+    max_active_sessions: int | None = None
+    acquire_window: str | None = None
+    acquire_timezone: str = "Europe/Madrid"
     dry_run: bool = False
     dry_run_complete_hours: float = 48.0
     dry_run_prepare_seconds: float = 1200.0
@@ -555,6 +559,40 @@ class WatcherConfig:
             raise ValueError(
                 "new_retry_seconds must be a finite number >= 180 (no rapid allocation retries)"
             )
+        if self.max_active_sessions is not None and int(self.max_active_sessions) < 1:
+            raise ValueError("max_active_sessions must be >= 1 when set")
+        if self.acquire_window is not None:
+            self._parsed_acquire_window()
+            try:
+                ZoneInfo(self.acquire_timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError(f"invalid acquire_timezone {self.acquire_timezone!r}") from exc
+
+    def _parsed_acquire_window(self) -> tuple[int, int]:
+        raw = str(self.acquire_window or "").strip()
+        m = re.match(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$", raw)
+        if not m:
+            raise ValueError(
+                f"acquire_window must match HH:MM-HH:MM (e.g. '00:30-11:00'), got {raw!r}"
+            )
+        sh, sm, eh, em = (int(g) for g in m.groups())
+        if not (0 <= sh < 24 and 0 <= sm < 60 and 0 <= eh < 24 and 0 <= em < 60):
+            raise ValueError(f"acquire_window time out of range: {raw!r}")
+        start_m = sh * 60 + sm
+        end_m = eh * 60 + em
+        if start_m == end_m:
+            raise ValueError(f"acquire_window start and end must differ: {raw!r}")
+        return start_m, end_m
+
+    def in_acquire_window(self, now_epoch: float) -> bool:
+        if self.acquire_window is None:
+            return True
+        start_m, end_m = self._parsed_acquire_window()
+        local_dt = datetime.fromtimestamp(float(now_epoch), tz=ZoneInfo(self.acquire_timezone))
+        cur_m = local_dt.hour * 60 + local_dt.minute
+        if start_m < end_m:
+            return start_m <= cur_m < end_m
+        return cur_m >= start_m or cur_m < end_m
 
 
 # ---------------------------------------------------------------------------
@@ -1269,6 +1307,25 @@ class Watcher:
         adopt = status.exists
         allowed_gpus = cfg.gpu_priority_for(node)
         if not adopt:
+            if cfg.max_active_sessions is not None:
+                active_now = sum(
+                    1 for other in cfg.nodes if self.ledger.open_session(other) is not None
+                )
+                if active_now >= int(cfg.max_active_sessions):
+                    return
+            if not cfg.in_acquire_window(now):
+                park_tag = f"{cfg.acquire_window}@{cfg.acquire_timezone}"
+                if self.state.get("window_parked_notified") != park_tag:
+                    self.state["window_parked_notified"] = park_tag
+                    self.event(
+                        "acquire_window_parked",
+                        window=cfg.acquire_window,
+                        tz=cfg.acquire_timezone,
+                        max_active=cfg.max_active_sessions,
+                    )
+                return
+            if self.state.get("window_parked_notified") is not None:
+                self.state["window_parked_notified"] = None
             real_sessions = sum(
                 1 for rec in ns["sessions"] if rec.get("close_reason") != "wrong_hardware"
             )
@@ -2072,6 +2129,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default=900.0,
         help="pause after a refused allocation (steady pace; never below 180)",
     )
+    run.add_argument(
+        "--max-active-sessions",
+        type=int,
+        default=None,
+        help="maximum number of concurrent active Colab sessions to acquire",
+    )
+    run.add_argument(
+        "--acquire-window",
+        default=None,
+        help="daily local window HH:MM-HH:MM for requesting new sessions (e.g. 00:30-11:00); "
+        "active sessions continue running and syncing outside the window",
+    )
+    run.add_argument(
+        "--acquire-timezone",
+        default="Europe/Madrid",
+        help="IANA timezone for --acquire-window (default: Europe/Madrid)",
+    )
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--dry-run-complete-hours", type=float, default=48.0)
     run.add_argument("--fail-fast", action="store_true")
@@ -2139,6 +2213,9 @@ def _command_run(args: argparse.Namespace) -> int:
         node_env=_parse_node_pairs(args.set_node_env),
         session_prefix=args.session_prefix,
         new_retry_seconds=args.new_retry_seconds,
+        max_active_sessions=args.max_active_sessions,
+        acquire_window=args.acquire_window,
+        acquire_timezone=args.acquire_timezone,
         dry_run=args.dry_run,
         dry_run_complete_hours=args.dry_run_complete_hours,
         fail_fast=args.fail_fast,
