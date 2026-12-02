@@ -55,6 +55,7 @@ Repository = "https://github.com/GonxKZ/mars-titan"
 [dependency-groups]
 dev = [
     "pytest>=8.3,<10", "ruff>=0.11,<1", "pyyaml>=6,<7", "bibtexparser>=1.4,<2",
+    "hypothesis>=6.100,<7",
     "coverage==7.16.1", "radon==6.0.1", "memray==1.20.0 ; sys_platform == 'linux'",
     "pytest-xdist==3.8.0",
 ]

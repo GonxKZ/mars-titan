@@ -42,7 +42,12 @@ from mars_titan.training.campaign_v13.oom_guard import (
     free_gpu_memory,
     run_with_oom_guard,
 )
-from mars_titan.training.campaign_v13.receipts import REPO_ROOT, file_record
+from mars_titan.training.campaign_v13.receipts import (
+    REPO_ROOT,
+    file_record,
+    is_trusted_lazy_session_store,
+    verify_npz_pre2024,
+)
 from mars_titan.training.campaign_v13.sessions import plan_sessions, worst_case_session
 from mars_titan.training.campaign_v13.worker import JobOutcome, JobPaused
 
@@ -345,11 +350,22 @@ def instrument_trainer(
     base_controller = originals["AdaptiveLearningConvergenceController"]
 
     class CampaignController(base_controller):  # type: ignore[misc, valid-type]
-        """The trainer's own controller plus a clean-stop request after a finished epoch."""
+        """The trainer's own controller plus ladder rung guard & clean-stop request."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
+            # Ladder Rung Guard (parity with V12.5): candidates pausing at rung boundaries stay at
+            # constant LR without altering record_id; ONLY the surviving winner enters warmdown!
+            if seg.until_epoch is not None:
+                self.enforce_rung_min_epochs(int(seg.until_epoch))
             seg.t_ctrl = time.perf_counter()  # built right before the supervised epochs start
+
+        def load_state_dict(self, state: Any, **kwargs: Any) -> None:
+            super().load_state_dict(state, **kwargs)
+            # Re-verify rung minimum epoch AFTER restoring checkpoint so a stale `in_warmdown=True`
+            # can NEVER bypass the current rung's minimum epoch!
+            if seg.until_epoch is not None:
+                self.enforce_rung_min_epochs(int(seg.until_epoch))
 
         def step_epoch(self, **kwargs: Any) -> dict[str, Any]:
             out = super().step_epoch(**kwargs)
@@ -357,8 +373,12 @@ def instrument_trainer(
 
     def seal(splits_arg: Any, expected_market: str) -> int:
         same = splits_arg is splits and str(splits_arg.get("market", "")).upper() == expected_market
-        if same:
-            return int(verified_max_day)  # every day was checked against the seal at load time
+        is_lazy = same and all(
+            is_trusted_lazy_session_store(splits_arg.get(k))
+            for k in ("train", "val", "cal", "eval")
+        )
+        if is_lazy:
+            return int(verified_max_day)  # lazy store index already verified strictly at load time
         return originals["_assert_pre2024_and_fm8"](splits_arg, expected_market)
 
     replacements = {
@@ -406,6 +426,7 @@ def _after_epoch(
         "is_best_epoch",
         "no_improve_epochs",
         "overfit_gap_strikes",
+        "erank_collapse_strikes",
         "lr_mult",
         "wd_mult",
     )
@@ -745,6 +766,7 @@ class FamilyRunner:
                 gpu_preload_sessions=bool(self.data_plan["gpu_preload"]),
                 record_id_prefix=job.job_id,
                 artifact_dir=job_dir,
+                reopen_false_erank_guard=bool(job.params.get("reopen_false_erank_guard", False)),
             )
         end = time.perf_counter()
         if ctx.sampler is not None:
@@ -776,6 +798,7 @@ class FamilyRunner:
             status=status,
             stop_reason=forced,
             trainer_stop_reason=str(raw.get("stop_reason", "")),
+            policy_version=2,
             val_score=seg.best_val_score if math.isfinite(seg.best_val_score) else None,
             epochs_run=int(raw.get("epochs_run", seg.ctrl_epochs)),
             best_val_epoch=int(raw.get("best_val_epoch", seg.best_val_epoch)),
@@ -822,9 +845,17 @@ class FamilyRunner:
         has_npz = bool(prev.get("npz_path")) and Path(str(prev.get("npz_path"))).is_file()
         score = prev.get("val_score")
         prev_score = float(score) if score is not None else float("-inf")
-        if prev.get("status") == "finished" and has_npz:
+        reopen_legacy = bool(ctx.job.params.get("reopen_false_erank_guard", False))
+        prev_legacy_false_erank = (
+            reopen_legacy
+            and prev.get("trainer_stop_reason") == "erank_collapse_guard"
+            and int(prev.get("policy_version", 1)) < 2
+        )
+        if prev.get("status") == "finished" and has_npz and not prev_legacy_false_erank:
+            verify_npz_pre2024(Path(str(prev["npz_path"])))
             return StretchOutcome("finished", prev_score, done_epochs, detail=prev)
         if until_epoch is not None and has_npz and done_epochs >= int(until_epoch):
+            verify_npz_pre2024(Path(str(prev["npz_path"])))
             return StretchOutcome("paused", prev_score, done_epochs, detail=prev)
         first_time = done_epochs == 0
         probes: list[dict[str, Any]] = []
@@ -975,6 +1006,7 @@ class FamilyRunner:
         ctx, job = self.ctx, self.job
         summary = dict((ctx.state.get("candidates") or {})[key])
         npz = Path(str(summary["npz_path"]))
+        verify_npz_pre2024(npz)
         with ctx.phase("audit"):
             metrics_pre = self.d10._audit_full_metrics(npz, market=job.market)
         post_npz = npz.with_name(f"{npz.stem}__posttrain_aligned.npz")

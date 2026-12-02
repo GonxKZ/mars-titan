@@ -70,6 +70,7 @@ from mars_titan.models.mmarrs.pareto_v12_sota import (  # noqa: E402
     compute_eval_icir_and_crps,
     deployed_cross_sectional_alpha,
     deployed_point_prediction,
+    extract_pre2024_session_day,
     extract_realized_vol_tensor,
     load_state_dict_inplace_cpu,
     rescale_partial_batch_grads,
@@ -439,11 +440,7 @@ def _eval_moe_split(
             advs_l.append(s["adv_usd"].numpy().astype(np.float32))
             exps_l.append(s["exposures"].numpy().astype(np.float32))
             aids_l.append(s["asset_ids"].numpy().astype(np.int64))
-            d_i = (
-                int(s["day_int"].item())
-                if isinstance(s["day_int"], torch.Tensor)
-                else int(s["day_int"])
-            )
+            d_i = extract_pre2024_session_day(s, context="v12_5_eval")
             days_l.append(np.full(n, d_i, dtype=np.int64))
             confs_l.append(c_np)
             bounds_l.append((offset, offset + n))
@@ -527,6 +524,8 @@ def _train_one_v12_5(
     use_adaptive_wsd: bool = False,
     warmdown_epochs: int = 3,
     overfit_gap_patience: int = 3,
+    min_abs_erank: float = 1.005,
+    min_erank_ratio: float = 0.0,
     pre_scale_align: bool = False,
     pre_proper_prob_head: bool = False,
     vol_equivariant_tail: bool = False,
@@ -629,6 +628,8 @@ def _train_one_v12_5(
         "use_adaptive_wsd": bool(use_adaptive_wsd),
         "warmdown_epochs": int(warmdown_epochs),
         "overfit_gap_patience": int(overfit_gap_patience),
+        "min_abs_erank": float(min_abs_erank),
+        "min_erank_ratio": float(min_erank_ratio),
         "warmup_epoch_frac": 0.25 if use_adaptive_wsd else 0.0,
         "vol_equivariant_tail": bool(vol_equivariant_tail),
         "pre_scale_align": bool(pre_scale_align),
@@ -706,6 +707,7 @@ def _train_one_v12_5(
                 jepa_moe_acc.reset()
                 acc_l_t = torch.zeros((), device=device, dtype=torch.float32)
                 n_ok_t = torch.zeros((), device=device, dtype=torch.float32)
+                win_j_loss_ok = torch.ones((), device=device, dtype=torch.bool)
                 pooled_n = 0
                 for sess in _iter_v12_sessions_h2d(jepa_sess, device, keys=jepa_keys):
                     x = _extract_session_x(sess, device)
@@ -718,20 +720,27 @@ def _train_one_v12_5(
                     loss_j = p_out["total_loss"]
                     if hooks is not None:
                         hooks.on_loss("pretrain", loss_j, p_out)
-                    # Zero per-session host syncs: FactoredCautiousAdamWFP32 guards nonfinite grads
                     (loss_j / float(pool_sessions)).backward()
                     l_det = loss_j.detach().float()
-                    l_ok = torch.isfinite(l_det)
+                    l_ok = torch.isfinite(l_det).all()
+                    if isinstance(p_out.get("mc_jepa_loss"), torch.Tensor):
+                        l_ok = l_ok & torch.isfinite(p_out["mc_jepa_loss"].detach().float()).all()
+                    win_j_loss_ok = win_j_loss_ok & l_ok
                     acc_l_t = acc_l_t + torch.where(l_ok, l_det, 0.0)
                     n_ok_t = n_ok_t + l_ok.to(dtype=torch.float32)
                     pooled_n += 1
                     if pooled_n >= pool_sessions:
-                        j_gn = torch.nn.utils.clip_grad_norm_(pretrainer.parameters(), 1.0)
-                        j_ok = (
-                            bool(torch.isfinite(j_gn.detach()).item())
-                            if isinstance(j_gn, torch.Tensor)
-                            else math.isfinite(float(j_gn))
+                        j_gn = torch.nn.utils.clip_grad_norm_(
+                            pretrainer.parameters(), 1.0, error_if_nonfinite=False
                         )
+                        j_gn_ok = (
+                            torch.isfinite(j_gn.detach()).all()
+                            if isinstance(j_gn, torch.Tensor)
+                            else torch.full(
+                                (), math.isfinite(float(j_gn)), device=device, dtype=torch.bool
+                            )
+                        )
+                        j_ok = bool((win_j_loss_ok & j_gn_ok).item())
                         if j_ok:
                             pre_opt.step()
                             pre_opt.zero_grad(set_to_none=True)
@@ -740,6 +749,7 @@ def _train_one_v12_5(
                         else:
                             pre_opt.zero_grad(set_to_none=True)
                             jepa_moe_acc.reset()
+                        win_j_loss_ok = torch.ones((), device=device, dtype=torch.bool)
                         pooled_n = 0
                 if pooled_n > 0:
                     rescale_partial_batch_grads(
@@ -747,12 +757,17 @@ def _train_one_v12_5(
                         batch_count=pooled_n,
                         pool_sessions=pool_sessions,
                     )
-                    j_gn = torch.nn.utils.clip_grad_norm_(pretrainer.parameters(), 1.0)
-                    j_ok = (
-                        bool(torch.isfinite(j_gn.detach()).item())
-                        if isinstance(j_gn, torch.Tensor)
-                        else math.isfinite(float(j_gn))
+                    j_gn = torch.nn.utils.clip_grad_norm_(
+                        pretrainer.parameters(), 1.0, error_if_nonfinite=False
                     )
+                    j_gn_ok = (
+                        torch.isfinite(j_gn.detach()).all()
+                        if isinstance(j_gn, torch.Tensor)
+                        else torch.full(
+                            (), math.isfinite(float(j_gn)), device=device, dtype=torch.bool
+                        )
+                    )
+                    j_ok = bool((win_j_loss_ok & j_gn_ok).item())
                     if j_ok:
                         pre_opt.step()
                         pre_opt.zero_grad(set_to_none=True)
@@ -761,7 +776,8 @@ def _train_one_v12_5(
                     else:
                         pre_opt.zero_grad(set_to_none=True)
                         jepa_moe_acc.reset()
-                mean_jl = float((acc_l_t / n_ok_t.clamp_min(1.0)).item())
+                n_ok_v = float(n_ok_t.item())
+                mean_jl = float(acc_l_t.item()) / n_ok_v if n_ok_v > 0.0 else float("nan")
                 jepa_losses_log.append(round(mean_jl, 5))
                 vs = _snapshot_gpu_vram(device)
                 print(
@@ -800,6 +816,7 @@ def _train_one_v12_5(
     weight_ema: Any = None
     swa_mode = "disabled"
     rank_probe: HiddenRankFloorRegularizer | None = None
+    until_ep: int | None = None
     if use_adaptive_wsd:
         until_ep = getattr(hooks, "until_epoch", None) if hooks is not None else None
         # Ladder Rung Guard: candidates pausing at rung boundaries stay at constant LR;
@@ -810,7 +827,6 @@ def _train_one_v12_5(
             else max(1, int(min_epochs))
         )
         eff_max_ep = max(1, int(max_epochs))
-        min_erank_r = min(0.03, 4.0 / float(max(int(cfg.d_model), 1)))
         conv_ctrl = AdaptiveLearningConvergenceController(
             AdaptiveConvergenceConfig(
                 min_epochs=eff_min_ep,
@@ -818,7 +834,8 @@ def _train_one_v12_5(
                 patience=max(1, int(patience)),
                 warmdown_epochs=max(0, int(warmdown_epochs)),
                 overfit_gap_patience=max(1, int(overfit_gap_patience)),
-                min_erank_ratio=min_erank_r,
+                min_abs_erank=float(min_abs_erank),
+                min_erank_ratio=float(min_erank_ratio),
             ),
             optimizer=opt,
         )
@@ -852,7 +869,17 @@ def _train_one_v12_5(
             no_imp = int(resumed["no_improve"])
             epochs_ran = start_ep - 1
             if conv_ctrl is not None and isinstance(resumed.get("conv_ctrl_state"), dict):
-                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"])
+                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"], optimizer=opt)
+                if until_ep is not None:
+                    conv_ctrl.enforce_rung_min_epochs(int(until_ep), optimizer=opt)
+                if not conv_ctrl.in_warmdown and (
+                    getattr(conv_ctrl, "_stale_warmdown_cleared", False)
+                    or conv_ctrl.epochs_run < conv_ctrl.effective_min_epochs
+                ):
+                    conv_ctrl.restore_base_optimizer_hyperparams(opt)
+                if conv_ctrl.should_stop:
+                    start_ep = max_epochs + 1
+                    stop_reason = str(conv_ctrl.stop_reason or "converged_after_wsd_warmdown")
             w_st = resumed.get("weight_ema_state")
             if weight_ema is not None and isinstance(w_st, dict):
                 w_kind = w_st.get("kind")
@@ -956,12 +983,27 @@ def _train_one_v12_5(
                         loss_comps["proper_prob"] = pcal["prob_loss"]
                 if hooks is not None:
                     hooks.on_loss("train", loss, loss_comps)
+                with torch.no_grad():
+                    ld = loss.detach().float()
+                    l_ok = (
+                        torch.isfinite(ld).all()
+                        & torch.isfinite(tl.detach()).all()
+                        & torch.isfinite(out["gib_loss"].detach()).all()
+                    )
+                    if not buf_tl:
+                        win_loss_ok = l_ok
+                        win_loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+                        win_loss_cnt = torch.zeros((), device=device, dtype=torch.float32)
+                        win_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
+                        win_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
+                        win_er_sum = torch.zeros((), device=device, dtype=torch.float32)
+                        win_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
+                    else:
+                        win_loss_ok = win_loss_ok & l_ok
                 if use_adaptive_wsd or hooks is not None:
                     with torch.no_grad():
-                        ld = loss.detach().float()
-                        l_ok = torch.isfinite(ld)
-                        ep_loss_sum = ep_loss_sum + torch.where(l_ok, ld, 0.0)
-                        ep_loss_cnt = ep_loss_cnt + l_ok.to(dtype=torch.float32)
+                        win_loss_sum = win_loss_sum + torch.where(l_ok, ld, 0.0)
+                        win_loss_cnt = win_loss_cnt + l_ok.to(dtype=torch.float32)
                         p_det = deployed_cross_sectional_alpha(out).detach().float()
                         ic_v, act_v = _cross_sectional_rank_ic_tensor(
                             p_det.unsqueeze(0),
@@ -969,8 +1011,8 @@ def _train_one_v12_5(
                             valid_mask=y_ok.unsqueeze(0),
                         )
                         act_f = act_v.to(dtype=torch.float32).sum()
-                        ep_ic_sum = ep_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                        ep_ic_cnt = ep_ic_cnt + act_f
+                        win_ic_sum = win_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                        win_ic_cnt = win_ic_cnt + act_f
                         lat_h = out.get("latent_h")
                         if (
                             rank_probe is not None
@@ -985,27 +1027,39 @@ def _train_one_v12_5(
                                 & (er_v >= 0.0)
                                 & (rp_out["active_rows"] >= 4.0)
                             )
-                            ep_er_sum = ep_er_sum + torch.where(er_ok, er_v, 0.0)
-                            ep_er_cnt = ep_er_cnt + er_ok.to(dtype=torch.float32)
+                            win_er_sum = win_er_sum + torch.where(er_ok, er_v, 0.0)
+                            win_er_cnt = win_er_cnt + er_ok.to(dtype=torch.float32)
                 (loss / float(pool_sessions)).backward()
                 buf_tl.append(tl.detach())
                 if len(buf_tl) >= pool_sessions:
                     g_norm = (
                         clip_grad_norm_decoupled(model, 1.0)
                         if (use_adaptive_wsd or pre_scale_align or pre_proper_prob_head)
-                        else torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        else torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), 1.0, error_if_nonfinite=False
+                        )
                     )
-                    step_ok = (
-                        bool(torch.isfinite(g_norm.detach()).item())
+                    g_ok_t = (
+                        torch.isfinite(g_norm.detach()).all()
                         if isinstance(g_norm, torch.Tensor)
-                        else math.isfinite(float(g_norm))
+                        else torch.full(
+                            (), math.isfinite(float(g_norm)), device=device, dtype=torch.bool
+                        )
                     )
-                    if (use_adaptive_wsd or hooks is not None) and isinstance(g_norm, torch.Tensor):
-                        gf = g_norm.detach().float()
-                        g_ok = torch.isfinite(gf)
-                        ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
-                        ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
+                    step_ok = bool((win_loss_ok & g_ok_t).item())
                     if step_ok:
+                        if use_adaptive_wsd or hooks is not None:
+                            ep_loss_sum = ep_loss_sum + win_loss_sum
+                            ep_loss_cnt = ep_loss_cnt + win_loss_cnt
+                            ep_ic_sum = ep_ic_sum + win_ic_sum
+                            ep_ic_cnt = ep_ic_cnt + win_ic_cnt
+                            ep_er_sum = ep_er_sum + win_er_sum
+                            ep_er_cnt = ep_er_cnt + win_er_cnt
+                            if isinstance(g_norm, torch.Tensor):
+                                gf = g_norm.detach().float()
+                                g_ok = torch.isfinite(gf)
+                                ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
+                                ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
                         if conv_ctrl is not None:
                             if conv_ctrl.in_warmdown:
                                 conv_ctrl.step_warmdown_optimizer(
@@ -1047,19 +1101,31 @@ def _train_one_v12_5(
                 g_norm = (
                     clip_grad_norm_decoupled(model, 1.0)
                     if (use_adaptive_wsd or pre_scale_align or pre_proper_prob_head)
-                    else torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    else torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0, error_if_nonfinite=False
+                    )
                 )
-                step_ok = (
-                    bool(torch.isfinite(g_norm.detach()).item())
+                g_ok_t = (
+                    torch.isfinite(g_norm.detach()).all()
                     if isinstance(g_norm, torch.Tensor)
-                    else math.isfinite(float(g_norm))
+                    else torch.full(
+                        (), math.isfinite(float(g_norm)), device=device, dtype=torch.bool
+                    )
                 )
-                if (use_adaptive_wsd or hooks is not None) and isinstance(g_norm, torch.Tensor):
-                    gf = g_norm.detach().float()
-                    g_ok = torch.isfinite(gf)
-                    ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
-                    ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
+                step_ok = bool((win_loss_ok & g_ok_t).item())
                 if step_ok:
+                    if use_adaptive_wsd or hooks is not None:
+                        ep_loss_sum = ep_loss_sum + win_loss_sum
+                        ep_loss_cnt = ep_loss_cnt + win_loss_cnt
+                        ep_ic_sum = ep_ic_sum + win_ic_sum
+                        ep_ic_cnt = ep_ic_cnt + win_ic_cnt
+                        ep_er_sum = ep_er_sum + win_er_sum
+                        ep_er_cnt = ep_er_cnt + win_er_cnt
+                        if isinstance(g_norm, torch.Tensor):
+                            gf = g_norm.detach().float()
+                            g_ok = torch.isfinite(gf)
+                            ep_gn_sum = ep_gn_sum + torch.where(g_ok, gf, 0.0)
+                            ep_gn_cnt = ep_gn_cnt + g_ok.to(dtype=torch.float32)
                     if conv_ctrl is not None:
                         if conv_ctrl.in_warmdown:
                             conv_ctrl.step_warmdown_optimizer(
@@ -1158,7 +1224,11 @@ def _train_one_v12_5(
                 )
                 val_score = float(ctrl_out["val_score"])
                 no_imp = int(conv_ctrl.no_improve_epochs)
-                if (not val_invalid) and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt):
+                if (
+                    (not val_invalid)
+                    and (step_in_ep > 0)
+                    and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt)
+                ):
                     best_val_score = val_score
                     best_val_ic = val_ic
                     best_ep = ep
@@ -1215,6 +1285,8 @@ def _train_one_v12_5(
                         phase=str(conv_ctrl.phase),
                         in_warmdown=bool(conv_ctrl.in_warmdown),
                         wd_mult=float(conv_ctrl._last_wd_mult),
+                        overfit_gap_strikes=int(conv_ctrl.overfit_gap_strikes),
+                        erank_collapse_strikes=int(conv_ctrl.erank_collapse_strikes),
                     ),
                 )
                 if converged:
@@ -1230,7 +1302,7 @@ def _train_one_v12_5(
                     f"VRAM={vs['vram_peak_alloc_mb']:.0f}MB/{vs['vram_peak_reserved_mb']:.0f}MB",
                     flush=True,
                 )
-                if (not val_invalid) and val_ic > best_val_ic:
+                if (not val_invalid) and (step_in_ep > 0) and val_ic > best_val_ic:
                     best_val_ic = val_ic
                     best_val_score = val_ic
                     best_ep = ep

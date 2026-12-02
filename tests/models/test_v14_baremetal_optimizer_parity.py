@@ -538,11 +538,17 @@ def test_cuda_triton_cog_multigroup_parity_dynamic_grads_and_overflow_rollback(
     )
 
     # 3 clean steps with fresh grad allocations (zero_grad(set_to_none=True)) + changing LR
+    # and explicitly distinct per-group `polyak_lr` (WSD warmdown Polyak contract!).
+    polyak_lrs = [1.5e-3, 7.5e-4, 2.0e-3]
     for step_i in range(3):
-        for g_r, g_t in zip(opt_ref.param_groups, opt_tri.param_groups, strict=True):
+        for g_idx, (g_r, g_t) in enumerate(
+            zip(opt_ref.param_groups, opt_tri.param_groups, strict=True)
+        ):
             new_lr = float(g_r["lr"]) * (1.0 + 0.05 * step_i)
             g_r["lr"] = new_lr
             g_t["lr"] = new_lr
+            g_r["polyak_lr"] = polyak_lrs[g_idx]
+            g_t["polyak_lr"] = polyak_lrs[g_idx]
         for pr, pt in zip(ps_ref, ps_tri, strict=True):
             gr = torch.randn_like(pr) * 0.1
             pr.grad = gr.clone()
@@ -615,6 +621,85 @@ def test_cuda_triton_cog_multibucket_and_fcaw_large_factored_parity(
     torch.cuda.synchronize()
     assert torch.equal(p0.detach(), p0_snap)
     assert torch.equal(p1.detach(), p1_snap)
+
+    # 1b. P1-2 CUDA Triton overflow-safe Polyak update (`x=+2e38, z=-2e38, c=0.25 -> x=+1e38`)
+    # across BOTH `use_cautious=False` (Pass 2 kernel) and `use_cautious=True` (Pass 3 kernel)!
+    for use_caut_ext in (False, True):
+        p_ext = nn.Parameter(torch.full((16,), 2.0e38, device="cuda", dtype=torch.float32))
+        opt_ext = CautiousOrthoGradOptimizerWrapper(
+            [
+                dict(
+                    params=[p_ext],
+                    lr=1.0,
+                    weight_decay=0.0,
+                    use_orthograd=False,
+                    use_cautious=use_caut_ext,
+                    warmup_steps=0,
+                )
+            ]
+        )
+        st_ext = opt_ext._ensure_param_state(p_ext)
+        st_ext["x"].fill_(2.0e38)
+        st_ext["z"].fill_(-2.0e38)
+        st_ext["lr_sum"].fill_(3.0)  # next lr_sum = 3 + 1 = 4 -> c_t = 1/4 = 0.25
+        p_ext.grad = torch.zeros_like(p_ext)
+        opt_ext.step()
+        torch.cuda.synchronize()
+        assert torch.isfinite(st_ext["x"]).all(), f"Non-finite x on use_cautious={use_caut_ext}"
+        assert torch.isfinite(p_ext.detach()).all(), f"Non-finite y on use_cautious={use_caut_ext}"
+        torch.testing.assert_close(
+            st_ext["x"],
+            torch.full_like(st_ext["x"], 1.0e38),
+            atol=1e32,
+            rtol=1e-5,
+        )
+
+    # 1c. P1-1 CUDA Triton zero-sync accepted-step warmdown parity (rejected step stays at LR=1.0)
+    from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (
+        AdaptiveConvergenceConfig,
+        AdaptiveLearningConvergenceController,
+    )
+
+    p_wd_t = nn.Parameter(torch.randn(32, 32, device="cuda", dtype=torch.float32))
+    p_wd_r = nn.Parameter(p_wd_t.detach().clone())
+    opt_wd_t = CautiousOrthoGradOptimizerWrapper(
+        [dict(params=[p_wd_t], lr=1e-2, weight_decay=1e-2, use_orthograd=True, use_cautious=True)]
+    )
+    opt_wd_r = CautiousOrthoGradOptimizerWrapper(
+        [dict(params=[p_wd_r], lr=1e-2, weight_decay=1e-2, use_orthograd=True, use_cautious=True)]
+    )
+    ctrl_wd_t = AdaptiveLearningConvergenceController(
+        AdaptiveConvergenceConfig(min_epochs=1, max_epochs=5, warmdown_epochs=1, min_lr_ratio=0.0),
+        optimizer=opt_wd_t,
+    )
+    ctrl_wd_r = AdaptiveLearningConvergenceController(
+        AdaptiveConvergenceConfig(min_epochs=1, max_epochs=5, warmdown_epochs=1, min_lr_ratio=0.0),
+        optimizer=opt_wd_r,
+    )
+    wd_step_t = torch.zeros((), device="cuda", dtype=torch.int64)
+    # Step 0 rejected (`found_inf=True`), Step 1 accepted -> MUST apply step 0 initial LR (1.0)!
+    g_wd = torch.randn_like(p_wd_t) * 0.1
+    ctrl_wd_t.step_warmdown_optimizer_zero_sync(
+        opt_wd_t, step_in_warmdown_t=wd_step_t, total_warmdown_steps=2
+    )
+    p_wd_t.grad = g_wd.clone()
+    opt_wd_t.step(found_inf=torch.ones((), device="cuda", dtype=torch.bool))
+    # Rejected step did NOT advance `wd_step_t`! Now execute accepted step:
+    ctrl_wd_t.step_warmdown_optimizer_zero_sync(
+        opt_wd_t, step_in_warmdown_t=wd_step_t, total_warmdown_steps=2
+    )
+    p_wd_t.grad = g_wd.clone()
+    opt_wd_t.step(found_inf=torch.zeros((), device="cuda", dtype=torch.bool))
+    wd_step_t.add_(1)
+
+    ctrl_wd_r.step_warmdown_optimizer(opt_wd_r, step_in_warmdown=0, total_warmdown_steps=2)
+    p_wd_r.grad = g_wd.clone()
+    with monkeypatch.context() as mp:
+        mp.setattr(fot, "HAS_FUSED_OPT_TRITON", False)
+        opt_wd_r.step()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(p_wd_t.detach(), p_wd_r.detach(), atol=1e-6, rtol=1e-6)
+    assert not torch.equal(p_wd_t.detach(), opt_wd_t.state[p_wd_t]["x"] * 0.0)
 
     # 2. FCAW large factored 2D (1536x1536 > BLOCK_V) + dense + per-param NaN/overflow isolation
     ps_ref = [

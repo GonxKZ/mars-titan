@@ -22,9 +22,291 @@ Strict IEEE FP32 (zero autocast, zero lookahead across sessions).
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
+
+
+def _apply_linear_neutralize_scaled(
+    vec: torch.Tensor,
+    *,
+    x_aug: torch.Tensor | None,
+    gram: torch.Tensor | None,
+    mask_b: torch.Tensor | None,
+    denom: torch.Tensor | None,
+    has_enough: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scale-normalized linear ridge factor neutralization (exact up to `0.95 * FLT_MAX`)."""
+    v = vec.float()
+    flt_lim = 0.95 * float(torch.finfo(torch.float32).max)
+    if mask_b is None:
+        v_max = v.detach().abs().amax()
+        v_has = torch.isfinite(v_max) & (v_max > 0.0)
+        v_scale = torch.where(v_has, v_max.clamp_min(1e-20), torch.ones_like(v_max))
+        v_s = v / v_scale
+        v_dm_s = v_s - v_s.mean()
+        if x_aug is None or gram is None:
+            r_s = v_dm_s
+        else:
+            beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
+            r_raw = v_dm_s - x_aug @ beta
+            r_s = r_raw - r_raw.mean()
+    else:
+        assert denom is not None
+        v_clean = torch.where(mask_b, v, 0.0)
+        v_max = v_clean.detach().abs().amax()
+        v_has = torch.isfinite(v_max) & (v_max > 0.0)
+        v_scale = torch.where(v_has, v_max.clamp_min(1e-20), torch.ones_like(v_max))
+        v_s = v_clean / v_scale
+        v_dm_s = torch.where(mask_b, v_s - (v_s.sum() / denom), 0.0)
+        if x_aug is None or gram is None or has_enough is None:
+            r_s = v_dm_s
+        else:
+            beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
+            r_raw = torch.where(mask_b, v_dm_s - x_aug @ beta, 0.0)
+            r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom), 0.0)
+            r_s = torch.where(has_enough, r_dm, v_dm_s)
+
+    r_max = r_s.detach().abs().amax()
+    out_scale = torch.where(
+        r_max > (flt_lim / v_scale.clamp_min(1.0)),
+        flt_lim / r_max.clamp_min(1e-20),
+        v_scale,
+    )
+    return r_s * out_scale, out_scale, v_scale
+
+
+class _SelfAdjointNeutralizeFn(torch.autograd.Function):
+    """Exact self-adjoint linear factor neutralization: overflow-proof forward & backward."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        p: torch.Tensor,
+        x_aug: torch.Tensor | None,
+        gram: torch.Tensor | None,
+        mask_b: torch.Tensor | None,
+        denom: torch.Tensor | None,
+        has_enough: torch.Tensor | None,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out, out_scale, v_scale = _apply_linear_neutralize_scaled(
+                p,
+                x_aug=x_aug,
+                gram=gram,
+                mask_b=mask_b,
+                denom=denom,
+                has_enough=has_enough,
+            )
+            ratio = out_scale / v_scale.clamp_min(1e-20)
+            capped = (v_scale > 0.0) & (out_scale < v_scale * (1.0 - 1e-6))
+            out_max = out.abs().amax().clamp_min(1e-20)
+            out_unit = out / out_max
+        ctx.has_x = x_aug is not None
+        ctx.has_m = mask_b is not None
+        to_save: list[torch.Tensor] = [ratio, capped, out_unit]
+        if x_aug is not None and gram is not None:
+            to_save.extend([x_aug, gram])
+        if mask_b is not None and denom is not None:
+            to_save.extend([mask_b, denom])
+            if has_enough is not None:
+                to_save.append(has_enough)
+        ctx.save_for_backward(*to_save)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        grad_out = grad_outputs[0]
+        saved = ctx.saved_tensors
+        ratio, capped, out_unit = saved[0], saved[1], saved[2]
+        pos = 3
+        x_aug = gram = mask_b = denom = has_enough = None
+        if ctx.has_x:
+            x_aug = saved[pos]
+            gram = saved[pos + 1]
+            pos += 2
+        if ctx.has_m:
+            mask_b = saved[pos]
+            denom = saved[pos + 1]
+            pos += 2
+            if pos < len(saved):
+                has_enough = saved[pos]
+        g_raw = grad_out.float()
+        g_clean = torch.where(torch.isfinite(g_raw), g_raw, torch.zeros_like(g_raw))
+        if mask_b is not None:
+            g_clean = torch.where(mask_b, g_clean, torch.zeros_like(g_clean))
+        g_max = g_clean.abs().amax()
+        g_has = torch.isfinite(g_max) & (g_max > 0.0)
+        g_scale = torch.where(g_has, g_max.clamp_min(1e-20), torch.ones_like(g_max))
+        g_u = g_clean / g_scale
+        peak_mask = out_unit.abs() >= (1.0 - 1e-6)
+        if mask_b is not None:
+            peak_mask = peak_mask & mask_b
+        peak_sign = torch.where(peak_mask, torch.sign(out_unit), torch.zeros_like(out_unit))
+        peak_w = peak_sign / peak_mask.float().sum().clamp_min(1.0)
+        dot_u = (g_u * out_unit).sum()
+        g_u_eff = torch.where(capped, g_u - dot_u * peak_w, g_u)
+        grad_p_u, _, _ = _apply_linear_neutralize_scaled(
+            g_u_eff,
+            x_aug=x_aug,
+            gram=gram,
+            mask_b=mask_b,
+            denom=denom,
+            has_enough=has_enough,
+        )
+        grad_p = grad_p_u * (ratio * g_scale)
+        return grad_p.to(dtype=grad_out.dtype), None, None, None, None, None
+
+
+def _unit_neutralize_with_exposures(
+    v_s: torch.Tensor,
+    exposures_f: torch.Tensor,
+    *,
+    ridge_lambda: float,
+    mask_b: torch.Tensor | None,
+) -> torch.Tensor:
+    """Unit-scale differentiable ridge neutralization w.r.t. BOTH `v_s` and `exposures`."""
+    n = int(v_s.shape[0])
+    x = torch.nan_to_num(exposures_f, nan=0.0, posinf=0.0, neginf=0.0)
+    if mask_b is None:
+        v_dm_s = v_s - v_s.mean()
+        if x.ndim == 2 and int(x.shape[0]) == n and n >= 8:
+            ones = torch.ones((n, 1), device=v_s.device, dtype=torch.float32)
+            x_aug = torch.cat([ones, x], dim=-1)
+            k = int(x_aug.shape[1])
+            pen = ridge_lambda * torch.eye(k, device=v_s.device, dtype=torch.float32)
+            pen[0, 0] = 0.0
+            gram = x_aug.T @ x_aug + pen
+            beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
+            r_raw = v_dm_s - x_aug @ beta
+            return r_raw - r_raw.mean()
+        return v_dm_s
+    m_f = mask_b.to(dtype=torch.float32)
+    cnt = m_f.sum()
+    denom = cnt.clamp_min(1.0)
+    v_clean = torch.where(mask_b, v_s, 0.0)
+    v_dm_s = torch.where(mask_b, v_clean - (v_clean.sum() / denom), 0.0)
+    if x.ndim == 2 and int(x.shape[0]) == n and n >= 8:
+        m_col = m_f.unsqueeze(-1)
+        x_aug = torch.cat([m_col, x * m_col], dim=-1)
+        k = int(x_aug.shape[1])
+        pen = ridge_lambda * torch.eye(k, device=v_s.device, dtype=torch.float32)
+        has_enough = cnt >= 8.0
+        pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
+        gram = x_aug.T @ x_aug + pen
+        beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
+        r_raw = torch.where(mask_b, v_dm_s - x_aug @ beta, 0.0)
+        r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom), 0.0)
+        return torch.where(has_enough, r_dm, v_dm_s)
+    return v_dm_s
+
+
+class _ScaledNeutralizeWithExpGradFn(torch.autograd.Function):
+    """Overflow-proof unit-scale forward & backward when `exposures.requires_grad=True`."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        p: torch.Tensor,
+        exposures: torch.Tensor,
+        ridge_lambda: float,
+        mask_b: torch.Tensor | None,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            p_raw = p.float()
+            p_f = torch.where(torch.isfinite(p_raw), p_raw, torch.zeros_like(p_raw))
+            flt_lim = 0.95 * float(torch.finfo(torch.float32).max)
+            p_eff = torch.where(mask_b, p_f, 0.0) if mask_b is not None else p_f
+            v_max = p_eff.abs().amax()
+            v_has = torch.isfinite(v_max) & (v_max > 0.0)
+            v_scale = torch.where(v_has, v_max.clamp_min(1e-20), torch.ones_like(v_max))
+            v_s = p_f / v_scale
+            r_s = _unit_neutralize_with_exposures(
+                v_s,
+                exposures.float(),
+                ridge_lambda=float(ridge_lambda),
+                mask_b=mask_b,
+            )
+            r_max = r_s.abs().amax()
+            capped = r_max > (flt_lim / v_scale.clamp_min(1.0))
+            out_scale = torch.where(
+                capped,
+                flt_lim / r_max.clamp_min(1e-20),
+                v_scale,
+            )
+            out = r_s * out_scale
+            r_unit = r_s / r_max.clamp_min(1e-20)
+        ctx.ridge_lambda = float(ridge_lambda)
+        ctx.exp_dtype = exposures.dtype
+        ctx.has_m = mask_b is not None
+        to_save: list[torch.Tensor] = [v_s, exposures.detach(), v_scale, out_scale, capped, r_unit]
+        if mask_b is not None:
+            to_save.append(mask_b)
+        ctx.save_for_backward(*to_save)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        grad_out = grad_outputs[0]
+        saved = ctx.saved_tensors
+        v_s_saved, exp_saved, v_scale, out_scale, capped, r_unit = (
+            saved[0],
+            saved[1],
+            saved[2],
+            saved[3],
+            saved[4],
+            saved[5],
+        )
+        mask_b = saved[6] if ctx.has_m else None
+
+        g_raw = grad_out.float()
+        g_clean = torch.where(torch.isfinite(g_raw), g_raw, torch.zeros_like(g_raw))
+        if mask_b is not None:
+            g_clean = torch.where(mask_b, g_clean, torch.zeros_like(g_clean))
+        g_max = g_clean.abs().amax()
+        g_has = torch.isfinite(g_max) & (g_max > 0.0)
+        g_scale = torch.where(g_has, g_max.clamp_min(1e-20), torch.ones_like(g_max))
+        g_u = g_clean / g_scale
+        peak_mask = r_unit.abs() >= (1.0 - 1e-6)
+        if mask_b is not None:
+            peak_mask = peak_mask & mask_b
+        peak_sign = torch.where(peak_mask, torch.sign(r_unit), torch.zeros_like(r_unit))
+        peak_w = peak_sign / peak_mask.float().sum().clamp_min(1.0)
+        dot_u = (g_u * r_unit).sum()
+        g_u_eff = torch.where(capped, g_u - dot_u * peak_w, g_u)
+
+        with torch.enable_grad():
+            v_s_leaf = v_s_saved.detach().requires_grad_(True)
+            exp_leaf = exp_saved.detach().float().requires_grad_(True)
+            r_s = _unit_neutralize_with_exposures(
+                v_s_leaf,
+                exp_leaf,
+                ridge_lambda=float(ctx.ridge_lambda),
+                mask_b=mask_b,
+            )
+            gp_u, gx_u = torch.autograd.grad(
+                r_s,
+                (v_s_leaf, exp_leaf),
+                grad_outputs=g_u_eff,
+                allow_unused=True,
+            )
+
+        ratio = out_scale / v_scale.clamp_min(1e-20)
+        grad_p: torch.Tensor | None = None
+        if gp_u is not None:
+            grad_p = (gp_u * (ratio * g_scale)).to(dtype=grad_out.dtype)
+        grad_exp: torch.Tensor | None = None
+        if gx_u is not None:
+            prod_og = out_scale * g_scale
+            safe_og = torch.where(torch.isfinite(prod_og), prod_og, torch.ones_like(prod_og))
+            grad_exp_f = torch.where(
+                torch.isfinite(prod_og),
+                gx_u * safe_og,
+                (gx_u * out_scale) * g_scale,
+            )
+            grad_exp = grad_exp_f.to(dtype=ctx.exp_dtype)
+        return grad_p, grad_exp, None, None
 
 
 def differentiable_factor_neutralize_fp32(
@@ -34,49 +316,69 @@ def differentiable_factor_neutralize_fp32(
     ridge_lambda: float = 1.0,
     mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Differentiable time-t ridge factor neutralization with unpenalized intercept (0-sync)."""
+    """Differentiable time-t ridge factor neutralization with unpenalized intercept (0-sync).
+
+    Factors out `p_max` BEFORE demeaning and BEFORE `X^T p` and uses exact unit-scale VJP for
+    BOTH fixed-exposure (`_SelfAdjointNeutralizeFn`) and differentiable-exposure
+    (`_ScaledNeutralizeWithExpGradFn`) paths, preserving exact FP32 residuals & gradients up
+    to `0.95 * FLT_MAX` (e.g. `2e38 * x -> 6.667e37`) with ZERO intermediate overflow!
+    """
     p = pred.float()
     n = int(p.shape[0])
-    if mask is None:
-        p_dm = p - p.mean()
-        if exposures is None or exposures.ndim != 2 or int(exposures.shape[0]) != n or n < 8:
-            return p_dm
-        x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
-        ones = torch.ones((n, 1), device=p.device, dtype=torch.float32)
-        x_aug = torch.cat([ones, x], dim=-1)  # [N, K+1]
-        k = int(x_aug.shape[1])
-        pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
-        pen[0, 0] = 0.0  # Unpenalized intercept guarantees exact shift invariance
-        gram = x_aug.T @ x_aug + pen
-        rhs = x_aug.T @ p_dm
-        beta = torch.linalg.solve(gram, rhs)
-        resid = p_dm - x_aug @ beta
-        return resid - resid.mean()
+    exp_needs_grad = bool(exposures is not None and exposures.requires_grad)
 
-    m_b = mask.to(device=p.device, dtype=torch.bool).reshape(-1)
-    m_f = m_b.to(dtype=torch.float32)
-    cnt = m_f.sum()
-    denom = cnt.clamp_min(1.0)
-    p_clean = torch.where(m_b, p, 0.0)
-    p_mean = p_clean.sum() / denom
-    p_dm = torch.where(m_b, p_clean - p_mean, 0.0)
-    if exposures is None or exposures.ndim != 2 or int(exposures.shape[0]) != n or n < 8:
-        return p_dm
-    x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
-    m_col = m_f.unsqueeze(-1)
-    x_aug = torch.cat([m_col, x * m_col], dim=-1)  # [N, K+1]; masked rows are identically 0
-    k = int(x_aug.shape[1])
-    pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
-    # Unpenalized intercept for cnt >= 8; unit diagonal only when degenerate so solve never NaNs
-    has_enough = cnt >= 8.0
-    pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
-    gram = x_aug.T @ x_aug + pen
-    rhs = x_aug.T @ p_dm
-    beta = torch.linalg.solve(gram, rhs)
-    resid = torch.where(m_b, p_dm - x_aug @ beta, 0.0)
-    r_mean = resid.sum() / denom
-    resid_dm = torch.where(m_b, resid - r_mean, 0.0)
-    return torch.where(has_enough, resid_dm, p_dm)
+    mask_b: torch.Tensor | None = (
+        mask.to(device=p.device, dtype=torch.bool).reshape(-1) if mask is not None else None
+    )
+    if exp_needs_grad and exposures is not None:
+        return _ScaledNeutralizeWithExpGradFn.apply(p, exposures, float(ridge_lambda), mask_b)
+
+    denom: torch.Tensor | None = None
+    has_enough: torch.Tensor | None = None
+    x_aug: torch.Tensor | None = None
+    gram: torch.Tensor | None = None
+
+    if mask_b is None:
+        if (
+            exposures is not None
+            and exposures.ndim == 2
+            and int(exposures.shape[0]) == n
+            and n >= 8
+        ):
+            x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
+            ones = torch.ones((n, 1), device=p.device, dtype=torch.float32)
+            x_aug = torch.cat([ones, x], dim=-1)  # [N, K+1]
+            k = int(x_aug.shape[1])
+            pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
+            pen[0, 0] = 0.0  # Unpenalized intercept guarantees exact shift invariance
+            gram = x_aug.T @ x_aug + pen
+    else:
+        m_f = mask_b.to(dtype=torch.float32)
+        cnt = m_f.sum()
+        denom = cnt.clamp_min(1.0)
+        if (
+            exposures is not None
+            and exposures.ndim == 2
+            and int(exposures.shape[0]) == n
+            and n >= 8
+        ):
+            x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
+            m_col = m_f.unsqueeze(-1)
+            x_aug = torch.cat([m_col, x * m_col], dim=-1)  # [N, K+1]; masked rows are identically 0
+            k = int(x_aug.shape[1])
+            pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
+            has_enough = cnt >= 8.0
+            pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
+            gram = x_aug.T @ x_aug + pen
+
+    return _SelfAdjointNeutralizeFn.apply(
+        p,
+        x_aug.detach() if x_aug is not None else None,
+        gram.detach() if gram is not None else None,
+        mask_b,
+        denom,
+        has_enough,
+    )
 
 
 def differentiable_unit_l1_weights(
@@ -243,21 +545,60 @@ class DecisionFocusedNetSharpeLoss(nn.Module):
                     alpha = differentiable_factor_neutralize_fp32(p, exp, mask=m_b)
                 else:
                     p_clean = torch.where(m_b, p, 0.0)
-                    p_mean = p_clean.sum() / cnt.clamp_min(1.0)
+                    p_max = p_clean.detach().abs().amax()
+                    p_max_safe = torch.where(
+                        torch.isfinite(p_max) & (p_max > 0.0), p_max.clamp_min(1e-20), 1.0
+                    )
+                    p_mean = ((p_clean / p_max_safe).sum() / cnt.clamp_min(1.0)) * p_max_safe
                     alpha = torch.where(m_b, p_clean - p_mean, 0.0)
-                # `alpha` is already strictly zero-mean on `m_b` and 0.0 outside `m_b`
-                w_t_raw = alpha / alpha.abs().sum().clamp_min(1e-6)
+                # `alpha` is already strictly zero-mean on `m_b` and 0.0 outside `m_b`.
+                # Overflow-proof scale-invariant unit-L1 forward + straight-through grad floor
+                # (0.05): factors out `a_max` BEFORE L1 sum so `[2e38, -2e38, 0, ...]` stays exact.
+                a_max = alpha.detach().abs().amax()
+                has_a = torch.isfinite(a_max) & (a_max > 0.0)
+                a_max_safe = torch.where(has_a, a_max.clamp_min(1e-20), torch.ones_like(a_max))
+                alpha_s = alpha / a_max_safe
+                l1_s = alpha_s.abs().sum()
+                a_l1 = l1_s * a_max_safe
+                denom_s = torch.where(
+                    has_a & (a_l1 >= 1e-6), l1_s.clamp_min(1e-12), 1e-6 / a_max_safe
+                )
+                w_unit = alpha_s / denom_s
+                g_damp = torch.where(
+                    a_l1 >= 0.05,
+                    torch.ones_like(a_l1),
+                    (a_l1 / 0.05).clamp(0.0, 1.0),
+                ).detach()
+                w_t_raw = w_unit.detach() + g_damp * (w_unit - w_unit.detach())
                 w_t = torch.where(sess_ok, w_t_raw, 0.0)
             else:
                 sess_ok = p.new_ones((), dtype=torch.bool)
                 aid_eff = aid
                 y_eff = y
-                alpha = (
-                    differentiable_factor_neutralize_fp32(p, exp)
-                    if self.neutralize_factors
-                    else (p - p.mean())
+                if self.neutralize_factors:
+                    alpha = differentiable_factor_neutralize_fp32(p, exp)
+                else:
+                    p_max = p.detach().abs().amax()
+                    p_max_safe = torch.where(
+                        torch.isfinite(p_max) & (p_max > 0.0), p_max.clamp_min(1e-20), 1.0
+                    )
+                    alpha = p - (p / p_max_safe).mean() * p_max_safe
+                a_max = alpha.detach().abs().amax()
+                has_a = torch.isfinite(a_max) & (a_max > 0.0)
+                a_max_safe = torch.where(has_a, a_max.clamp_min(1e-20), torch.ones_like(a_max))
+                alpha_s = alpha / a_max_safe
+                l1_s = alpha_s.abs().sum()
+                a_l1 = l1_s * a_max_safe
+                denom_s = torch.where(
+                    has_a & (a_l1 >= 1e-6), l1_s.clamp_min(1e-12), 1e-6 / a_max_safe
                 )
-                w_t = alpha / alpha.abs().sum().clamp_min(1e-6)
+                w_unit = alpha_s / denom_s
+                g_damp = torch.where(
+                    a_l1 >= 0.05,
+                    torch.ones_like(a_l1),
+                    (a_l1 / 0.05).clamp(0.0, 1.0),
+                ).detach()
+                w_t = w_unit.detach() + g_damp * (w_unit - w_unit.detach())
 
             order_c = torch.argsort(aid_eff)
             aid_c_s = aid_eff[order_c]
@@ -313,12 +654,14 @@ class DecisionFocusedNetSharpeLoss(nn.Module):
         mu = r_eff.sum() / denom
         diff = torch.where(v_mask, r_eff - mu, 0.0)
         var = (diff * diff).sum() / denom
-        sd = torch.sqrt(var + 1e-8)
-        sharpe = mu / sd
+        # Realistic 20 bps/day downside & vol floor + smooth tanh(x/10)*10 cap prevent 200x grad
+        # explosions on all-positive windows where down == 0.
+        sd = torch.sqrt(var + (2e-3) ** 2)
+        sharpe = 10.0 * torch.tanh((mu / sd) / 10.0)
 
         down = torch.where(v_mask, torch.clamp(-r_eff, min=0.0), 0.0)
-        down_sd = torch.sqrt((down * down).sum() / denom + 1e-8)
-        sortino = mu / down_sd
+        down_sd = torch.sqrt((down * down).sum() / denom + (2e-3) ** 2)
+        sortino = 10.0 * torch.tanh((mu / down_sd) / 10.0)
 
         raw_loss = -sharpe - self.sortino_weight * sortino - self.return_weight * mu
         zero = r_vec.new_zeros(())

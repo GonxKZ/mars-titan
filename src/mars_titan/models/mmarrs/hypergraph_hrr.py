@@ -205,10 +205,34 @@ class HRRModernHopfieldMemory(nn.Module):
         # 2) Prototipos selectivos M3 (positivos / negativos en retorno/sorpresa madura)
         if return_signal is not None and return_signal.shape[0] == n_assets and k_target >= 3:
             sig = return_signal.detach().to(device=k_det.device, dtype=k_det.dtype).reshape(-1)
-            sig_std = sig.std().clamp_min(1e-4)
-            z_sig = torch.clamp(sig / sig_std, -6.0, 6.0)
-            w_pos = torch.softmax(z_sig * 2.0, dim=0).unsqueeze(-1)
-            w_neg = torch.softmax(-z_sig * 2.0, dim=0).unsqueeze(-1)
+            sig_fin = torch.isfinite(sig)
+            sig_cnt = sig_fin.to(dtype=k_det.dtype).sum()
+            sig_safe = torch.where(sig_fin, sig, torch.zeros_like(sig))
+            # Scale-normalize by amax BEFORE summing/squaring so `8 * 2e38` never overflows FP32!
+            sig_max = sig_safe.abs().amax()
+            sig_scale = torch.where(sig_max > 0.0, sig_max, torch.ones_like(sig_max))
+            sig_u = sig_safe / sig_scale
+            sig_mean_u = sig_u.sum() / sig_cnt.clamp_min(1.0)
+            sig_c_u = torch.where(sig_fin, sig_u - sig_mean_u, torch.zeros_like(sig_u))
+            sig_var_u = (sig_c_u * sig_c_u).sum() / (sig_cnt - 1.0).clamp_min(1.0)
+            eps_u = ((1e-8 / sig_scale) / sig_scale).clamp_min(1e-30)
+            floor_u = (1e-4 / sig_scale).clamp_min(1e-12)
+            sig_std_u = torch.sqrt(sig_var_u.clamp_min(0.0) + eps_u).clamp_min(floor_u)
+            z_sig = torch.clamp(sig_c_u / sig_std_u, -6.0, 6.0)
+            neg_inf_fill = torch.full_like(z_sig, -1e4)
+            has_any_sig = sig_fin.any()
+            logits_pos = torch.where(
+                has_any_sig,
+                torch.where(sig_fin, z_sig * 2.0, neg_inf_fill),
+                torch.zeros_like(z_sig),
+            )
+            logits_neg = torch.where(
+                has_any_sig,
+                torch.where(sig_fin, -z_sig * 2.0, neg_inf_fill),
+                torch.zeros_like(z_sig),
+            )
+            w_pos = torch.softmax(logits_pos, dim=0).unsqueeze(-1)
+            w_neg = torch.softmax(logits_neg, dim=0).unsqueeze(-1)
             proto_k_list.append(
                 F.normalize((w_pos * k_det).sum(dim=0, keepdim=True), dim=-1, eps=1e-6)
             )
@@ -233,6 +257,45 @@ class HRRModernHopfieldMemory(nn.Module):
         v_out = torch.cat(proto_v_list, dim=0)[:k_target]
         return k_out, v_out
 
+    @staticmethod
+    def _rms_cap_val(v: torch.Tensor, max_rms: float = 2.0, eps: float = 1e-6) -> torch.Tensor:
+        """Zero-sync RMS norm cap: exact identity for RMS <= max_rms, prevents Hopfield blowup."""
+        v_clean = torch.where(torch.isfinite(v), v, torch.zeros_like(v))
+        calc_dt = torch.float64 if v_clean.dtype == torch.float64 else torch.float32
+        v_c = v_clean.to(dtype=calc_dt)
+        # Scale-normalize by max abs before squaring so extreme values (>= 1e20) never overflow FP32
+        s_max = v_c.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        v_u = v_c / s_max
+        eps_u = ((eps / s_max) / s_max).clamp_min(1e-30)
+        rms = torch.sqrt(v_u.square().mean(dim=-1, keepdim=True) + eps_u) * s_max
+        scale = (float(max_rms) / rms.clamp_min(eps)).clamp_max(1.0).to(dtype=v_clean.dtype)
+        return v_clean * scale
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Persist-heal legacy poisoned Hopfield banks on load (zero new state_dict keys!).
+        with torch.no_grad():
+            self.slot_vals.copy_(self._rms_cap_val(self.slot_vals, max_rms=2.0))
+            k_bad = ~torch.isfinite(self.slot_keys).all(dim=-1)
+            self.slot_keys.copy_(
+                torch.where(k_bad.unsqueeze(-1), torch.zeros_like(self.slot_keys), self.slot_keys)
+            )
+            self.slot_filled.copy_(self.slot_filled & (~k_bad))
+            self.traces.copy_(
+                torch.where(torch.isfinite(self.traces), self.traces, torch.zeros_like(self.traces))
+            )
+
     @torch.no_grad()
     def store(
         self,
@@ -244,27 +307,84 @@ class HRRModernHopfieldMemory(nn.Module):
         return_signal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Almacena `k_proto` prototipos comprimidos por sesión en ranuras Hopfield y trazas HRR."""
-        k_enc = self._encode_key(query.detach(), regime_key=regime_key, sector_key=sector_key)
-        v_det = value.detach().to(device=self.slot_vals.device, dtype=self.slot_vals.dtype)
+        q_det_raw = query.detach()
+        v_det_raw = value.detach()
+        q_ok_row = torch.isfinite(q_det_raw).all(dim=-1)
+        v_ok_row = torch.isfinite(v_det_raw).all(dim=-1)
+        row_ok = q_ok_row & v_ok_row
+        ctx_ok = torch.ones((), device=q_det_raw.device, dtype=torch.bool)
+        if regime_key is not None:
+            ctx_ok = ctx_ok & torch.isfinite(regime_key.detach()).all()
+        if sector_key is not None:
+            s_fin = torch.isfinite(sector_key.detach())
+            if sector_key.ndim == q_det_raw.ndim and sector_key.shape[0] == q_det_raw.shape[0]:
+                row_ok = row_ok & s_fin.all(dim=-1)
+            else:
+                ctx_ok = ctx_ok & s_fin.all()
+        if return_signal is not None:
+            ctx_ok = ctx_ok & torch.isfinite(return_signal.detach()).all()
+        batch_ok = (row_ok.all() & ctx_ok).to(device=self.slot_keys.device, dtype=torch.bool)
+
+        q_safe = torch.where(row_ok.unsqueeze(-1), q_det_raw, torch.zeros_like(q_det_raw))
+        reg_safe = (
+            torch.where(
+                torch.isfinite(regime_key.detach()),
+                regime_key.detach(),
+                torch.zeros_like(regime_key.detach()),
+            )
+            if regime_key is not None
+            else None
+        )
+        sec_safe = (
+            torch.where(
+                torch.isfinite(sector_key.detach()),
+                sector_key.detach(),
+                torch.zeros_like(sector_key.detach()),
+            )
+            if sector_key is not None
+            else None
+        )
+        k_enc = self._encode_key(q_safe, regime_key=reg_safe, sector_key=sec_safe)
+        v_det = self._rms_cap_val(
+            torch.where(row_ok.unsqueeze(-1), v_det_raw, torch.zeros_like(v_det_raw)).to(
+                device=self.slot_vals.device, dtype=self.slot_vals.dtype
+            )
+        )
         k_det = k_enc.to(device=self.slot_keys.device, dtype=self.slot_keys.dtype)
 
         k_write, v_write = self._compress_session_prototypes(
             k_det, v_det, return_signal=return_signal
         )
+        v_write = self._rms_cap_val(v_write)
         n_in = min(k_write.shape[0], self.max_slots)
 
-        # Actualizar trazas exponenciales multiescala (5d/21d/63d/252d) con prototipo medio
+        # Escritura 100% atómica por sesión (TODAS las trazas + ranuras + puntero juntos, 0 syncs!):
+        # si falla cualquier prototipo/ranura o CUALQUIER traza candidata, NADA se muta.
         proto = k_det.mean(dim=0)
-        for idx, dec in enumerate(self.trace_decays):
-            self.traces[idx].mul_(dec).add_(proto * (1.0 - dec))
+        k_in = k_write[:n_in]
+        v_in = v_write[:n_in]
+        cand_traces = [
+            self.traces[idx] * dec + proto * (1.0 - dec)
+            for idx, dec in enumerate(self.trace_decays)
+        ]
+        all_traces_ok = torch.stack([torch.isfinite(ct).all() for ct in cand_traces]).all()
+        all_ok = (
+            batch_ok
+            & torch.isfinite(proto).all()
+            & torch.isfinite(k_in).all()
+            & torch.isfinite(v_in).all()
+            & all_traces_ok
+        )
+        for idx, next_tr in enumerate(cand_traces):
+            self.traces[idx].copy_(torch.where(all_ok, next_tr, self.traces[idx]))
 
-        # Escribir en buffer circular determinista sin host-syncs (cero `.item()`)
         offsets = torch.arange(n_in, device=self.slot_keys.device, dtype=torch.long)
         indices = (offsets + self.write_ptr) % self.max_slots
-        self.slot_keys[indices] = k_write[:n_in]
-        self.slot_vals[indices] = v_write[:n_in]
-        self.slot_filled.index_fill_(0, indices, True)
-        self.write_ptr.copy_((self.write_ptr + n_in) % self.max_slots)
+        self.slot_keys[indices] = torch.where(all_ok, k_in, self.slot_keys[indices])
+        self.slot_vals[indices] = torch.where(all_ok, v_in, self.slot_vals[indices])
+        self.slot_filled[indices] = self.slot_filled[indices] | all_ok
+        next_ptr = (self.write_ptr + n_in) % self.max_slots
+        self.write_ptr.copy_(torch.where(all_ok, next_ptr, self.write_ptr))
         return self.slot_filled.sum()
 
     def retrieve(
@@ -282,7 +402,7 @@ class HRRModernHopfieldMemory(nn.Module):
         k_q = self._encode_key(query, regime_key=regime_key, sector_key=sector_key)
         filled = self.slot_filled.to(device=device)
         keys = self.slot_keys.to(device=device, dtype=calc_dtype)
-        vals = self.slot_vals.to(device=device, dtype=calc_dtype)
+        vals = self._rms_cap_val(self.slot_vals.to(device=device, dtype=calc_dtype))
         traces_d = self.traces.to(device=device, dtype=dtype)
         # En BPTT multi-sesión `store()` muta buffers entre pasos: clonar snapshot
         if torch.is_grad_enabled():
@@ -365,9 +485,7 @@ class HolographicBrain3L(nn.Module):
         self.area_v = nn.Parameter(
             torch.randn(n_cortical_areas, hidden_dim, lora_rank) / math.sqrt(hidden_dim)
         )
-        self.area_emb = nn.Parameter(
-            torch.randn(n_cortical_areas, hidden_dim) * 0.02
-        )
+        self.area_emb = nn.Parameter(torch.randn(n_cortical_areas, hidden_dim) * 0.02)
         self.slot_keys = nn.Parameter(
             torch.randn(n_hidden_slots, hidden_dim) / math.sqrt(hidden_dim)
         )
@@ -463,9 +581,7 @@ class HolographicBrain3L(nn.Module):
             attn = F.scaled_dot_product_attention(
                 q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1)
             ).squeeze(1)
-            nodes = nodes + 0.25 * (
-                gamma.unsqueeze(1) * self.bridge_out(attn) + beta.unsqueeze(1)
-            )
+            nodes = nodes + 0.25 * (gamma.unsqueeze(1) * self.bridge_out(attn) + beta.unsqueeze(1))
 
         # --- NIVEL 2: Intercambio transversal entre activos vía Hipergrafo RMT ---
         summary_in = nodes.mean(dim=1)  # [N, D]

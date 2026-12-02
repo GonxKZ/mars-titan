@@ -256,6 +256,76 @@ def _broadcast_mask_per_session(
     return is_bcast
 
 
+def _extract_strict_session_day(session: Mapping[str, Any]) -> int:
+    """Validate EVERY element of `day_int`/`session_day` strictly `< PRE_2024_EPOCH_DAY`."""
+    found: int | None = None
+    for key in (DAY_KEY, "session_day"):
+        if key not in session or session[key] is None:
+            continue
+        raw = session[key]
+        if isinstance(raw, (bool, np.bool_)):
+            raise RuntimeError(f"seal violation: boolean {key}")
+        if isinstance(raw, (int, np.integer)):
+            ints = np.asarray([int(raw)], dtype=np.int64)
+        elif isinstance(raw, (float, np.floating)):
+            fv = float(raw)
+            if not np.isfinite(fv) or fv != float(int(fv)):
+                raise RuntimeError(f"seal violation: non-integral {key}")
+            ints = np.asarray([int(fv)], dtype=np.int64)
+        else:
+            np_val = _to_numpy(raw)
+            if np_val is None:
+                if isinstance(raw, (list, tuple)):
+                    if not raw:
+                        raise RuntimeError(f"seal violation: empty {key} sequence")
+                    vals: list[int] = []
+                    for el in raw:
+                        if isinstance(el, (bool, np.bool_)):
+                            raise RuntimeError(f"seal violation: boolean {key}")
+                        if isinstance(el, (int, np.integer)):
+                            vals.append(int(el))
+                        elif isinstance(el, (float, np.floating)):
+                            fv = float(el)
+                            if not np.isfinite(fv) or fv != float(int(fv)):
+                                raise RuntimeError(f"seal violation: non-integral {key}")
+                            vals.append(int(fv))
+                        else:
+                            raise RuntimeError(f"seal violation: invalid element in {key}")
+                    ints = np.asarray(vals, dtype=np.int64)
+                else:
+                    raise RuntimeError(
+                        f"seal violation: invalid type {type(raw).__name__} for {key}"
+                    )
+            else:
+                arr = np_val.reshape(-1)
+                if arr.size == 0:
+                    raise RuntimeError(f"seal violation: empty {key} array")
+                if arr.dtype == np.bool_:
+                    raise RuntimeError(f"seal violation: boolean {key}")
+                if np.issubdtype(arr.dtype, np.integer):
+                    ints = arr.astype(np.int64, copy=False)
+                elif np.issubdtype(arr.dtype, np.floating):
+                    if not bool(np.isfinite(arr).all()) or not bool(
+                        np.array_equal(arr, np.trunc(arr))
+                    ):
+                        raise RuntimeError(f"seal violation: non-integral {key}")
+                    ints = arr.astype(np.int64)
+                else:
+                    raise RuntimeError(f"seal violation: invalid dtype {arr.dtype} for {key}")
+        d_min = int(ints.min())
+        d_max = int(ints.max())
+        if d_max >= PRE_2024_EPOCH_DAY:
+            raise RuntimeError(f"seal violation: {key} max={d_max} >= {PRE_2024_EPOCH_DAY}")
+        if d_min != d_max:
+            raise RuntimeError(f"seal violation: mixed session days in {key}: [{d_min}, {d_max}]")
+        if found is not None and found != d_max:
+            raise RuntimeError(f"seal violation: conflicting {DAY_KEY}={found} != {key}={d_max}")
+        found = d_max
+    if found is None:
+        raise ValueError(f"seal violation: session missing required {DAY_KEY}/session_day")
+    return found
+
+
 class SessionStoreWriter:
     """Append sessions in chronological order; call :meth:`close` to write the manifest."""
 
@@ -288,10 +358,10 @@ class SessionStoreWriter:
         if self._closed:
             raise RuntimeError("writer is closed")
         schema = _schema_of(session)
-        day = int(_to_numpy(session[DAY_KEY]).reshape(-1)[0]) if DAY_KEY in session else -1
+        day = _extract_strict_session_day(session)
         if day >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation: day_int={day} >= {PRE_2024_EPOCH_DAY}")
-        if self._last_day is not None and day >= 0 and day <= self._last_day:
+        if self._last_day is not None and day <= self._last_day:
             raise ValueError(
                 f"sessions must be strictly chronological: {day} after {self._last_day}"
             )
@@ -300,12 +370,14 @@ class SessionStoreWriter:
         self._buf_schema = schema
         self._buf.append(dict(session))
         self._buf_rows += int(_to_numpy(session[ASSET_ID_KEY]).shape[0])
-        if day >= 0:
-            self._last_day = day
+        self._last_day = day
 
     def _flush(self) -> None:
         if not self._buf:
             return
+        # Validate ALL buffered sessions strictly BEFORE creating chunk files or mutating
+        # `self._sessions`/`self._chunks` so a failed flush + retry can NEVER duplicate entries!
+        buf_days = [_extract_strict_session_day(s) for s in self._buf]
         cid = len(self._chunks)
         cdir = self.root / f"chunk_{cid:05d}"
         cdir.mkdir(exist_ok=True)
@@ -315,9 +387,23 @@ class SessionStoreWriter:
         keys_meta: dict[str, Any] = {}
         files: dict[str, str] = {}
         json_vals: dict[str, list[Any]] = {}
+
+        def _to_json_value(val: Any) -> Any:
+            if isinstance(val, np.bool_):
+                return bool(val)
+            if isinstance(val, np.integer):
+                return int(val)
+            if isinstance(val, np.floating):
+                return float(val)
+            if isinstance(val, dict):
+                return {str(k): _to_json_value(v) for k, v in val.items()}
+            if isinstance(val, (list, tuple)):
+                return [_to_json_value(v) for v in val]
+            return val
+
         for key, kind, dtype_str, tshape in self._buf_schema:
             if kind == "json":
-                json_vals[key] = [s[key] for s in self._buf]
+                json_vals[key] = [_to_json_value(s[key]) for s in self._buf]
                 keys_meta[key] = {"kind": "json"}
                 continue
             arrs = [_to_numpy(s[key]) for s in self._buf]
@@ -370,9 +456,8 @@ class SessionStoreWriter:
         if json_vals:
             (cdir / "json_values.json").write_text(json.dumps(json_vals), encoding="utf-8")
             files["json_values.json"] = _sha256_file(cdir / "json_values.json")
-        for i, s in enumerate(self._buf):
-            day = int(_to_numpy(s[DAY_KEY]).reshape(-1)[0]) if DAY_KEY in s else -1
-            self._sessions.append([cid, int(offsets[i]), int(offsets[i + 1]), day])
+        for i in range(len(self._buf)):
+            self._sessions.append([cid, int(offsets[i]), int(offsets[i + 1]), buf_days[i]])
         self._chunks.append(
             {
                 "dir": cdir.name,
@@ -407,6 +492,89 @@ class SessionStoreWriter:
         return manifest
 
 
+def _validate_chunk_day_array(
+    arr: np.ndarray,
+    *,
+    expected_days: np.ndarray,
+    kind: str,
+    sess_rows: np.ndarray,
+    root: Path,
+    dkey: str,
+) -> None:
+    """Verify stored chunk days are integral, uniform per session, < 2024, and match manifest."""
+    if arr.size == 0:
+        return
+    if arr.dtype == np.bool_:
+        raise RuntimeError(f"seal violation in store {root}: bool {dkey}")
+    if np.issubdtype(arr.dtype, np.integer):
+        ints_all = arr
+    elif np.issubdtype(arr.dtype, np.floating):
+        flat_f = arr.reshape(-1)
+        if not bool(np.isfinite(flat_f).all()) or not bool(
+            np.array_equal(flat_f, np.trunc(flat_f))
+        ):
+            raise RuntimeError(f"seal violation in store {root}: non-integral {dkey}")
+        ints_all = arr.astype(np.int64)
+    else:
+        raise RuntimeError(f"seal violation in store {root}: invalid {dkey} dtype={arr.dtype}")
+
+    max_v = int(ints_all.max())
+    if max_v >= PRE_2024_EPOCH_DAY:
+        raise RuntimeError(
+            f"seal violation in store {root}: {dkey} max={max_v} >= {PRE_2024_EPOCH_DAY}"
+        )
+
+    n_sess = int(expected_days.shape[0])
+    if n_sess == 0:
+        return
+    if kind == "session":
+        if int(ints_all.shape[0]) != n_sess:
+            raise RuntimeError(
+                f"seal violation in store {root}: {dkey} sessions={ints_all.shape[0]} != {n_sess}"
+            )
+        if ints_all.ndim == 1 or (ints_all.ndim == 2 and int(ints_all.shape[1]) == 1):
+            flat_s = ints_all.reshape(-1)
+            if not bool(np.array_equal(flat_s, expected_days)):
+                raise RuntimeError(f"seal violation in store {root}: {dkey} manifest mismatch")
+        else:
+            mat = ints_all.reshape(n_sess, -1)
+            row_min = mat.min(axis=1)
+            row_max = mat.max(axis=1)
+            if not bool(np.array_equal(row_min, row_max)):
+                raise RuntimeError(
+                    f"seal violation in store {root}: non-uniform per-session {dkey}"
+                )
+            if not bool(np.array_equal(row_max, expected_days)):
+                raise RuntimeError(f"seal violation in store {root}: {dkey} manifest mismatch")
+    else:
+        # Per-asset array `(n_rows, ...)` — check length, uniformity & manifest match per slice!
+        for si in range(n_sess):
+            lo, hi = int(sess_rows[si, 1]), int(sess_rows[si, 2])
+            if hi <= lo:
+                continue
+            if int(ints_all.shape[0]) < hi:
+                raise RuntimeError(
+                    f"seal violation in store {root}: truncated {dkey} rows="
+                    f"{int(ints_all.shape[0])} < {hi} for session {si}"
+                )
+            sl = ints_all[lo:hi].reshape(-1)
+            if sl.size == 0:
+                raise RuntimeError(
+                    f"seal violation in store {root}: truncated {dkey} for session {si}"
+                )
+            s_min = int(sl.min())
+            s_max = int(sl.max())
+            if s_min != s_max:
+                raise RuntimeError(
+                    f"seal violation in store {root}: non-uniform session {dkey} [{s_min}, {s_max}]"
+                )
+            if s_max != int(expected_days[si]):
+                raise RuntimeError(
+                    f"seal violation in store {root}: {dkey}={s_max} != "
+                    f"manifest {expected_days[si]}"
+                )
+
+
 class SessionStore:
     """Read-only access to a finalised store; sessions are rebuilt bit-for-bit on demand."""
 
@@ -422,6 +590,104 @@ class SessionStore:
         if self._sessions.size and int(self._sessions[:, 3].max()) >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation in store {self.root}")
         self._chunks = self.manifest["chunks"]
+        # Defense-in-depth: verify per-session day uniformity, `< 2024`, and manifest parity on
+        # EVERY chunk so tampered files or mixed `[19721, 19722]` sessions are caught on open!
+        for cid, cmeta in enumerate(self._chunks):
+            cdir = self.root / cmeta["dir"]
+            ckeys = cmeta.get("keys") or {}
+            sess_rows = (
+                self._sessions[self._sessions[:, 0] == cid]
+                if self._sessions.size
+                else np.zeros((0, 4), dtype=np.int64)
+            )
+            expected_days = sess_rows[:, 3] if sess_rows.size else np.zeros(0, dtype=np.int64)
+            json_cache: dict[str, Any] | None = None
+            json_day_cols: dict[str, list[Any]] = {}
+            has_day_key = False
+            has_array_day_key = False
+            for dkey in (DAY_KEY, "session_day"):
+                km = ckeys.get(dkey)
+                if km is None:
+                    continue
+                has_day_key = True
+                kind = str(km.get("kind"))
+                if kind == "json":
+                    if json_cache is None:
+                        jp = cdir / "json_values.json"
+                        json_cache = (
+                            json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
+                        )
+                    vals = json_cache.get(dkey)
+                    if not isinstance(vals, list) or len(vals) != int(expected_days.shape[0]):
+                        raise RuntimeError(
+                            f"seal violation in store {self.root}: json {dkey} length mismatch"
+                        )
+                    json_day_cols[dkey] = vals
+                else:
+                    if "dtype" not in km:
+                        raise RuntimeError(
+                            f"seal violation in store {self.root}: "
+                            f"missing manifest dtype for {dkey}"
+                        )
+                    manifest_dt = np.dtype(km["dtype"])
+                    arr_main = np.load(str(cdir / f"{dkey}.npy"), mmap_mode="r")
+                    if arr_main.dtype != manifest_dt:
+                        raise RuntimeError(
+                            f"seal violation in store {self.root}: {dkey}.npy dtype "
+                            f"{arr_main.dtype} != manifest {manifest_dt}"
+                        )
+                    validated_any = False
+                    if arr_main.size > 0:
+                        _validate_chunk_day_array(
+                            arr_main,
+                            expected_days=expected_days,
+                            kind=kind,
+                            sess_rows=sess_rows,
+                            root=self.root,
+                            dkey=dkey,
+                        )
+                        validated_any = True
+                    bcast_p = cdir / f"{dkey}__bcast.npy"
+                    if bcast_p.is_file():
+                        arr_bc = np.load(str(bcast_p), mmap_mode="r")
+                        if arr_bc.dtype != manifest_dt:
+                            raise RuntimeError(
+                                f"seal violation in store {self.root}: {dkey}__bcast.npy dtype "
+                                f"{arr_bc.dtype} != manifest {manifest_dt}"
+                            )
+                        if arr_bc.size > 0:
+                            _validate_chunk_day_array(
+                                arr_bc,
+                                expected_days=expected_days,
+                                kind="session",
+                                sess_rows=sess_rows,
+                                root=self.root,
+                                dkey=dkey,
+                            )
+                            validated_any = True
+                    if int(expected_days.shape[0]) > 0 and not validated_any:
+                        raise RuntimeError(
+                            f"seal violation in store {self.root}: empty {dkey} array for "
+                            f"nonempty chunk {cid}"
+                        )
+                    if validated_any:
+                        has_array_day_key = True
+            if json_day_cols:
+                for si in range(int(expected_days.shape[0])):
+                    sess_j = {k: col[si] for k, col in json_day_cols.items()}
+                    if all(v is None for v in sess_j.values()) and has_array_day_key:
+                        continue
+                    dv = _extract_strict_session_day(sess_j)
+                    if dv != int(expected_days[si]):
+                        raise RuntimeError(
+                            f"seal violation in store {self.root}: json day={dv} != "
+                            f"{int(expected_days[si])}"
+                        )
+            if int(expected_days.shape[0]) > 0 and not has_day_key:
+                raise RuntimeError(
+                    f"seal violation in store {self.root}: chunk {cid} missing "
+                    f"{DAY_KEY}/session_day"
+                )
         n_chunks = len(self._chunks)
         chunk_first = np.zeros(n_chunks, dtype=np.int64)
         if self._sessions.size:

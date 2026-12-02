@@ -246,10 +246,13 @@ def _eval_v12_split(
             advs_l.append(s["adv_usd"].numpy().astype(np.float32))
             exps_l.append(s["exposures"].numpy().astype(np.float32))
             aids_l.append(s["asset_ids"].numpy().astype(np.int64))
+            _d_raw = s.get("day_int")
+            if _d_raw is None:
+                _d_raw = s.get("session_day")
             d_i = (
-                int(s["day_int"].item())
-                if isinstance(s["day_int"], torch.Tensor)
-                else int(s["day_int"])
+                int(_d_raw.reshape(-1)[0].item())
+                if isinstance(_d_raw, torch.Tensor)
+                else int(np.asarray(_d_raw).reshape(-1)[0])
             )
             days_l.append(np.full(n, d_i, dtype=np.int64))
             confs_l.append(c_np)

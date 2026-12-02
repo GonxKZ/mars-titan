@@ -2061,34 +2061,37 @@ def test_t_codex_item6_empty_epoch_step_ok_false_and_v12_5_partial_batch_parity(
     monkeypatch.setattr(v127, "build_v14_swa_tracker", _make_empty_swa)
 
     out_empty = tmp_path / "v127_empty_ep"
-    meta_empty = v127._train_dfl_model(
-        arch="PARETO_APEX",
-        market="CN",
-        dataset_arm="v10_modern_2000",
-        phase2_dir=tmp_path,
-        out_dir=out_empty,
-        device=torch.device("cpu"),
-        splits=empty_splits,
-        max_epochs=3,
-        min_epochs=1,
-        patience=1,
-        window_sessions=4,
-        use_adaptive_wsd=True,
-        warmdown_epochs=1,
-    )
+    # Zero accepted training steps across all 3 epochs MUST fail closed (no untrained best.pt!)
+    with pytest.raises(RuntimeError, match="Zero valid finite validation checkpoints"):
+        v127._train_dfl_model(
+            arch="PARETO_APEX",
+            market="CN",
+            dataset_arm="v10_modern_2000",
+            phase2_dir=tmp_path,
+            out_dir=out_empty,
+            device=torch.device("cpu"),
+            splits=empty_splits,
+            max_epochs=3,
+            min_epochs=1,
+            patience=1,
+            window_sessions=4,
+            use_adaptive_wsd=True,
+            warmdown_epochs=1,
+        )
+    assert not list((out_empty / "checkpoints").glob("*.best.pt"))
+    tel_files = list((out_empty / "telemetry").glob("*.jsonl"))
+    assert len(tel_files) == 1
     tel_lines = [
         json.loads(line)
-        for line in (out_empty / "telemetry" / f"{meta_empty['record_id']}.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
+        for line in tel_files[0].read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     assert len(tel_lines) == 3
     assert all(int(r["steps"]) == 0 for r in tel_lines)
+    assert all(r["improved"] is False for r in tel_lines)
+    assert all(r["phase"] != "warmdown" for r in tel_lines)
     # Empty epochs NEVER add a CPU-SWA snapshot AND NEVER declare warmdown convergence!
     assert len(swa_empty_box) == 1 and swa_empty_box[0].swa_count == 0
-    assert meta_empty["stop_reason"] == "max_epochs_safety_cap"
-    assert meta_empty["convergence_telemetry"]["warmdown_epochs_completed"] == 0
 
     # 2. Rejected step (`step_ok=False` via NaN grad norm) MUST NOT advance counters or warmdown!
     nan_calls = {"n": 0}
@@ -2119,36 +2122,38 @@ def test_t_codex_item6_empty_epoch_step_ok_false_and_v12_5_partial_batch_parity(
         AdaptiveLearningConvergenceController, "step_warmdown_optimizer", _spy_wd_step
     )
     out_rej = tmp_path / "v127_rej_step"
-    meta_rej = v127._train_dfl_model(
-        arch="PARETO_APEX",
-        market="CN",
-        dataset_arm="v10_modern_2000",
-        phase2_dir=tmp_path,
-        out_dir=out_rej,
-        device=torch.device("cpu"),
-        splits=tiny_lazy_splits,
-        max_epochs=3,
-        min_epochs=1,
-        patience=1,
-        window_sessions=4,
-        use_adaptive_wsd=True,
-        warmdown_epochs=1,
-    )
+    with pytest.raises(RuntimeError, match="Zero valid finite validation checkpoints"):
+        v127._train_dfl_model(
+            arch="PARETO_APEX",
+            market="CN",
+            dataset_arm="v10_modern_2000",
+            phase2_dir=tmp_path,
+            out_dir=out_rej,
+            device=torch.device("cpu"),
+            splits=tiny_lazy_splits,
+            max_epochs=3,
+            min_epochs=1,
+            patience=1,
+            window_sessions=4,
+            use_adaptive_wsd=True,
+            warmdown_epochs=1,
+        )
+    assert not list((out_rej / "checkpoints").glob("*.best.pt"))
     assert nan_calls["n"] > 0
     assert wd_step_calls["n"] == 0
+    rej_files = list((out_rej / "telemetry").glob("*.jsonl"))
+    assert len(rej_files) == 1
     rej_lines = [
         json.loads(line)
-        for line in (out_rej / "telemetry" / f"{meta_rej['record_id']}.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
+        for line in rej_files[0].read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     assert len(rej_lines) == 3
     assert all(int(r["steps"]) == 0 for r in rej_lines)
     assert all(int(r["steps_skipped_nonfinite"]) > 0 for r in rej_lines)
+    assert all(r["improved"] is False for r in rej_lines)
+    assert all(r["phase"] != "warmdown" for r in rej_lines)
     assert len(swa_rej_box) == 1 and swa_rej_box[0].swa_count == 0
-    assert meta_rej["stop_reason"] == "max_epochs_safety_cap"
-    assert meta_rej["convergence_telemetry"]["warmdown_epochs_completed"] == 0
 
     # 3. V12.5 single-size (`use_adaptive_wsd=False`) vs ladder (`use_adaptive_wsd=True`)
     #    both rescale partial tail batch k=3 < P=8 identically (no `if use_adaptive_wsd:` gate!).
@@ -2621,7 +2626,8 @@ def test_v_codex_approve_all_seven_final_counterexamples(
             assert _roc_auc_np(np.array([0, 1]), pr_exp) == pytest.approx(1.0)
 
     # 6b. Codex #6b: 16 identical valid hidden rows give `participation_rank == 0.0`, accepted by
-    #     `er_v >= 0.0 & active_rows >= 4.0`, incrementing `conv_ctrl.erank_collapse_strikes`!
+    #     `er_v >= 0.0 & active_rows >= 4.0`, incrementing `conv_ctrl.erank_collapse_strikes` when
+    #     validation stagnates (NEVER on an improving/initial epoch)!
     probe = HiddenRankFloorRegularizer()
     rp_col = probe(torch.ones((16, 32), dtype=torch.float32))
     assert float(rp_col["participation_rank"].item()) == 0.0
@@ -2629,7 +2635,9 @@ def test_v_codex_approve_all_seven_final_counterexamples(
     ctrl_er = AdaptiveLearningConvergenceController(
         AdaptiveConvergenceConfig(min_epochs=1, max_epochs=5, min_erank_ratio=0.05)
     )
-    ctrl_er.step_epoch(val_rank_ic=0.05, erank=0.0, hidden_dim=32)
+    ctrl_er.step_epoch(val_rank_ic=0.05, erank=8.0, hidden_dim=32)
+    assert ctrl_er.erank_collapse_strikes == 0
+    ctrl_er.step_epoch(val_rank_ic=0.04, erank=0.0, hidden_dim=32)
     assert ctrl_er.erank_collapse_strikes == 1
 
     # 7a. Codex #7a: appending 240 masked rows to 16 ascending valid labels leaves rank loss

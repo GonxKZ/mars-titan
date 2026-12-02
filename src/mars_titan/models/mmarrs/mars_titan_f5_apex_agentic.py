@@ -343,7 +343,7 @@ class AgenticToolConsensusBlock(nn.Module):
         # Marginal value of tool j: A_j = IC(all) - IC(without j); GRPO group-standardized!
         raw_adv = ic_full - ic_loto
         adv_mean = raw_adv.mean()
-        adv_std = (raw_adv - adv_mean).square().mean().sqrt().clamp_min(1e-4)
+        adv_std = ((raw_adv - adv_mean).square().mean() + 1e-8).sqrt()
         grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
 
         new_bias = (
@@ -636,13 +636,13 @@ class CausalBestOfSTTCVerifier(nn.Module):
             c3 = (1.0 - mix_to) * a0 + mix_to * wp_scale.unsqueeze(-1)
 
             # Candidate 4: High-conviction outlier-trimmed & reliability-weighted candidate
-            a_std = (
-                (a0 - a0.mean(dim=0, keepdim=True))
-                .square()
-                .mean(dim=0, keepdim=True)
-                .sqrt()
-                .clamp_min(1e-4)
-            )
+            # Scale-factor before squaring so `alpha = +-1e20` never overflows to `Inf * tanh(0)`!
+            a_cen = a0 - a0.mean(dim=0, keepdim=True)
+            a_smax = a_cen.detach().abs().amax(dim=0, keepdim=True).clamp_min(1.0)
+            a_u = a_cen / a_smax
+            a_eps_u = ((1e-8 / a_smax) / a_smax).clamp_min(1e-30)
+            a_std_u = (a_u.square().mean(dim=0, keepdim=True) + a_eps_u).sqrt()
+            a_std = a_std_u * a_smax
             rel = (
                 _sanitize(tool_reliability.to(device=dev, dtype=calc_dt), fill=1.0).reshape(
                     n_assets, 1
@@ -650,7 +650,8 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 if (tool_reliability is not None and int(tool_reliability.numel()) == n_assets)
                 else torch.ones((n_assets, 1), device=dev, dtype=calc_dt)
             )
-            c4 = a_std * torch.tanh(a0 / (a_std * (0.8 + 0.5 * cs[4]))) * (0.5 + 0.5 * rel)
+            a0_arg = (a0 / a_smax) / (a_std_u * (0.8 + 0.5 * cs[4])).clamp_min(1e-6)
+            c4 = a_std.clamp_max(1e6) * torch.tanh(a0_arg) * (0.5 + 0.5 * rel)
 
             cands = torch.stack((c0, c1, c2, c3, c4), dim=0)  # [S=5, N, H]
             cands_h0 = cands[:, :, 0]  # [5, N]
@@ -683,7 +684,7 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 and int(exposures.shape[-1]) > 0
             ):
                 f_mat = _sanitize(exposures.to(device=dev, dtype=calc_dt), clip=10.0)
-                f_leak = (w_cands @ f_mat).square().mean(dim=-1).sqrt()
+                f_leak = ((w_cands @ f_mat).square().mean(dim=-1) + 1e-12).sqrt()
             else:
                 f_leak = torch.zeros(s_num, device=dev, dtype=calc_dt)
             # 4) Turnover stability penalty vs w_prev
@@ -696,18 +697,28 @@ class CausalBestOfSTTCVerifier(nn.Module):
             # Zero-mean unit-std normalization keeps softmax away from clamp saturation
             # so ttc_temp_raw and all 4 score_weights always receive clean live gradients!
             s_mean = cand_scores.mean()
-            s_std = (cand_scores - s_mean).square().mean().sqrt().clamp_min(1e-3)
+            s_std = ((cand_scores - s_mean).square().mean() + 1e-6).sqrt()
             norm_scores = (cand_scores - s_mean) / s_std
             temp = F.softplus(self.ttc_temp_raw.to(device=dev, dtype=calc_dt)) + 0.25
             ttc_w = F.softmax((temp * norm_scores).clamp(-8.0, 8.0), dim=0)  # [5]
 
             alpha_ttc = (ttc_w.view(s_num, 1, 1) * cands).sum(dim=0)  # [N, H]
-            ttc_var_nh = (ttc_w.view(s_num, 1, 1) * (cands - alpha_ttc.unsqueeze(0)).square()).sum(
-                dim=0
-            )
-            ttc_var_n = ttc_var_nh.mean(dim=-1)
+            diff_c = cands - alpha_ttc.unsqueeze(0)
+            # Per-row scale factoring (`[N]`) prevents a high-magnitude asset from leaking
+            # positive epistemic delta onto an unrelated zero/agreed asset!
+            diff_s = diff_c.detach().abs().amax(dim=(0, 2)).clamp_min(1.0)  # [N]
+            diff_u = diff_c / diff_s.view(1, n_assets, 1)
+            ttc_var_u = (ttc_w.view(s_num, 1, 1) * diff_u.square()).sum(dim=0)
+            ttc_var_u_n = ttc_var_u.mean(dim=-1)
+            ttc_var_n = ttc_var_u_n * (diff_s.clamp_max(1e15).square())
             ep_scale = F.softplus(self.ttc_epist_scale.to(device=dev, dtype=calc_dt))
-            ttc_ep_delta = ep_scale * torch.log1p(ttc_var_n / 1e-4)
+            log_small = torch.log1p(
+                (ttc_var_u_n * (diff_s.clamp_max(1e6).square()) / 1e-4).clamp_min(0.0)
+            )
+            log_large = 2.0 * torch.log(diff_s.clamp_min(1.0)) + torch.log(
+                (ttc_var_u_n / 1e-4 + (1.0 / diff_s.clamp_min(1.0)).square()).clamp_min(1e-30)
+            )
+            ttc_ep_delta = ep_scale * torch.where(diff_s > 1e6, log_large, log_small)
 
             # Counterfactual stress improvement vs unverified base candidate s=0
             w_final = self._weights_from_alpha(alpha_ttc[:, 0].unsqueeze(0))
@@ -1198,6 +1209,18 @@ class MarsTitanF5ApexAgentic(nn.Module):
             f5_ortho_loss = o_diag["ortho_reg_loss"].to(dtype=dtype)
             xattn._parameters["landmarks"] = q_eff  # type: ignore[assignment]
 
+        # Snapshot previous-session tool weights & IDs BEFORE `self.core.forward_session`
+        # overwrites `st["last_tool_w_prev"]` with current-session tool weights!
+        prev_tool_w_before_core = state.get("last_tool_w_prev") if isinstance(state, dict) else None
+        prev_tool_ids_before_core = (
+            (
+                state.get("last_f5_prev_asset_ids")
+                if isinstance(state.get("last_f5_prev_asset_ids"), Tensor)
+                else state.get("last_tool_w_prev_ids")
+            )
+            if isinstance(state, dict)
+            else None
+        )
         raw_mm = batch.get("modality_mask")
         if not isinstance(raw_mm, Tensor):
             raw_mm = batch.get("modality_present")
@@ -1238,11 +1261,57 @@ class MarsTitanF5ApexAgentic(nn.Module):
         # Pillar 3: Agentic Tool Consensus (strictly AFTER DCA+mHC loops -> 0 double-routing!)
         loop_outs: list[dict[str, Tensor]] = list(out["loop_outputs"])  # type: ignore[arg-type]
         st: dict[str, Any] = dict(out["state"])  # type: ignore[arg-type]
+        curr_aids = batch.get("asset_ids")
+        prev_saved_ids = st.get("last_f5_prev_asset_ids")
+
+        _int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+        curr_aids_valid = (
+            isinstance(curr_aids, Tensor)
+            and curr_aids.ndim == 1
+            and curr_aids.dtype in _int_dtypes
+            and int(curr_aids.shape[0]) >= n_assets
+        )
+
+        def _align_prev_by_ids(prev_val: object, prev_ids: object, target_n: int) -> Tensor | None:
+            if not isinstance(prev_val, Tensor) or target_n < 0:
+                return None
+            # Strict integral-ID alignment (0 host syncs, rejects float aliasing & bad lengths!)
+            if (
+                curr_aids_valid
+                and isinstance(curr_aids, Tensor)
+                and isinstance(prev_ids, Tensor)
+                and prev_ids.ndim == 1
+                and prev_ids.dtype in _int_dtypes
+                and int(prev_ids.shape[0]) == int(prev_val.shape[0])
+                and int(curr_aids.shape[0]) >= target_n
+            ):
+                p_ids = prev_ids.detach().to(device=prev_val.device, dtype=torch.int64)
+                c_ids = curr_aids[:target_n].detach().to(device=prev_val.device, dtype=torch.int64)
+                aligned = torch.zeros(
+                    (target_n, *prev_val.shape[1:]),
+                    device=prev_val.device,
+                    dtype=prev_val.dtype,
+                )
+                n_p = int(p_ids.shape[0])
+                if n_p > 0 and target_n > 0:
+                    order_p = torch.argsort(p_ids, stable=True)
+                    p_sorted = p_ids[order_p]
+                    pos = (torch.searchsorted(p_sorted, c_ids, right=True) - 1).clamp(0, n_p - 1)
+                    matched = p_sorted[pos] == c_ids
+                    src_idx = order_p[pos]
+                    m_view = matched.view((target_n,) + (1,) * (prev_val.ndim - 1))
+                    aligned = torch.where(m_view, prev_val[src_idx], aligned)
+                return aligned
+            if isinstance(prev_ids, Tensor) or curr_aids_valid:
+                # Asset IDs exist on one side or are malformed -> never silently mismatch row order!
+                return None
+            return prev_val if int(prev_val.shape[0]) == target_n else None
+
         w_prev_in = batch.get("w_prev")
-        if w_prev_in is None and isinstance(st.get("last_tool_w_prev"), Tensor):
-            wp_cand = st["last_tool_w_prev"]
-            if int(wp_cand.shape[0]) == n_assets:
-                w_prev_in = wp_cand
+        if w_prev_in is None:
+            w_prev_in = _align_prev_by_ids(
+                prev_tool_w_before_core, prev_tool_ids_before_core, n_assets
+            )
         adv_in = batch.get("adv_usd")
         if adv_in is None and isinstance(batch.get("liquidity_weights"), Tensor):
             lw = _sanitize(batch["liquidity_weights"].to(device=device, dtype=dtype)).clamp(
@@ -1279,43 +1348,6 @@ class MarsTitanF5ApexAgentic(nn.Module):
             out["f5_tool_global_vec"] = ag_out["tool_global_vec"]
             out["f5_tool_epistemic_var"] = ag_out["tool_epistemic_var"]
             st["last_f5_spec_alphas"] = ag_out["spec_alphas"].detach()
-
-        curr_aids = batch.get("asset_ids")
-
-        def _align_prev_by_ids(prev_val: object, prev_ids: object, target_n: int) -> Tensor | None:
-            if not isinstance(prev_val, Tensor):
-                return None
-            # M02 fix: align previous-session vectors strictly by asset_ids when available!
-            if (
-                isinstance(curr_aids, Tensor)
-                and isinstance(prev_ids, Tensor)
-                and curr_aids.ndim == 1
-                and prev_ids.ndim == 1
-                and int(prev_ids.shape[0]) == int(prev_val.shape[0])
-            ):
-                p_list = prev_ids.detach().cpu().tolist()
-                c_list = curr_aids.detach().cpu().tolist()
-                pos_map = {int(aid): idx for idx, aid in enumerate(p_list)}
-                aligned = torch.zeros(
-                    (target_n, *prev_val.shape[1:]),
-                    device=prev_val.device,
-                    dtype=prev_val.dtype,
-                )
-                src_idx: list[int] = []
-                dst_idx: list[int] = []
-                for di, aid in enumerate(c_list):
-                    si = pos_map.get(int(aid))
-                    if si is not None:
-                        src_idx.append(si)
-                        dst_idx.append(di)
-                if src_idx:
-                    idx_s = torch.tensor(src_idx, device=prev_val.device, dtype=torch.long)
-                    idx_d = torch.tensor(dst_idx, device=prev_val.device, dtype=torch.long)
-                    aligned[idx_d] = prev_val[idx_s]
-                return aligned
-            return prev_val if int(prev_val.shape[0]) == target_n else None
-
-        prev_saved_ids = st.get("last_f5_prev_asset_ids")
 
         if self.arsenal32 is not None:
             pa_prev = _align_prev_by_ids(
@@ -1468,8 +1500,10 @@ class MarsTitanF5ApexAgentic(nn.Module):
             st["last_f5_arsenal32_prev_alpha"] = alpha_cur[:, 0].detach()
         if self.extreme_vib is not None:
             st["last_f5_extreme_prev_alpha"] = alpha_cur[:, 0].detach()
-        if isinstance(curr_aids, Tensor):
-            st["last_f5_prev_asset_ids"] = curr_aids.detach()
+        if curr_aids_valid and isinstance(curr_aids, Tensor):
+            st["last_f5_prev_asset_ids"] = curr_aids[:n_assets].detach()
+        else:
+            st.pop("last_f5_prev_asset_ids", None)
         out["state"] = st
         return out
 

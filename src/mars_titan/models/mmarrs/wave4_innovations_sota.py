@@ -93,6 +93,7 @@ __all__ = [
     "PeriodicASAMController",
     "ScheduleFreeMuonOptimizer",
     "log_sinkhorn_doubly_stochastic",
+    "step_optimizer_zero_sync_guarded",
 ]
 
 
@@ -595,6 +596,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
       - Strictly 0 host-syncs (`_foreach_*` + `torch.bmm`), BF16 master FP32/FP64 states.
     """
 
+    _supports_tensor_wd_mult: bool = True
+
     def __init__(
         self,
         params: nn.Module | Iterable[torch.Tensor] | Iterable[dict[str, Any]],
@@ -742,7 +745,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     xs_b.append(x_t)
                     zs_b.append(z_t)
             for (_, _, same_dt), (ps_b, xs_b, zs_b) in buckets.items():
-                ys_b = torch._foreach_lerp(zs_b, xs_b, beta1)
+                one_m_b1 = 1.0 - beta1
+                ys_b = [one_m_b1 * z_t + beta1 * x_t for z_t, x_t in zip(zs_b, xs_b, strict=True)]
                 if same_dt:
                     torch._foreach_copy_(ps_b, ys_b)
                 else:
@@ -786,6 +790,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
         r_pow: float,
         device: torch.device,
         found_inf: torch.Tensor | None,
+        polyak_lr: float | None = None,
+        lr_mult_t: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Vectorized 0-sync Schedule-Free step/weight_sum update with native `found_inf` gate."""
         n_p = len(step_ts)
@@ -807,10 +813,21 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
             sched_vec = torch.ones_like(eff_steps)
 
         lr_vec = sched_vec * float(lr)
+        if isinstance(lr_mult_t, torch.Tensor):
+            lr_vec = lr_vec * lr_mult_t.detach().to(device=device, dtype=torch.float64).reshape(())
+        # During WSD warmdown (`polyak_lr = base_lr > lr`), keep Polyak averaging weights at
+        # `base_lr^r_pow` so decaying LR by 20x does NOT freeze `x_t` by 400x!
+        eff_polyak_lr = (
+            float(max(float(lr), float(polyak_lr))) if polyak_lr is not None else float(lr)
+        )
+        polyak_lr_vec = sched_vec * eff_polyak_lr
         if gate_f64 is not None:
             lr_vec = lr_vec * gate_f64
+            polyak_lr_vec = polyak_lr_vec * gate_f64
 
-        weight_vec = torch.where(lr_vec > 0.0, lr_vec.pow(r_pow), torch.zeros_like(lr_vec))
+        weight_vec = torch.where(
+            polyak_lr_vec > 0.0, polyak_lr_vec.pow(r_pow), torch.zeros_like(polyak_lr_vec)
+        )
         torch._foreach_add_(wsum_ts, list(weight_vec.unbind(0)))
         wsums_f64 = torch.stack(wsum_ts)
         ckp1_vec = torch.where(
@@ -968,6 +985,9 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
             moms_b,
         ) in buckets.items():
             with _autocast_disabled(dev):
+                raw_plr = group.get("polyak_lr")
+                raw_lr_m = group.get("_wd_lr_mult_t")
+                raw_wd_m = group.get("_wd_wd_mult_t")
                 lr_vec, ckp1_vec, _eff_steps, valid_b = self._compute_schedule_tensors(
                     step_ts,
                     wsum_ts,
@@ -976,14 +996,21 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     r_pow=r_pow,
                     device=dev,
                     found_inf=found_inf,
+                    polyak_lr=float(raw_plr) if raw_plr is not None else None,
+                    lr_mult_t=raw_lr_m if isinstance(raw_lr_m, torch.Tensor) else None,
                 )
+
+                if valid_b is not None:
+                    # IEEE NaN-safe sanitization: prevents `0.0 * NaN = NaN` in lerp/mul on skip!
+                    zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                    gs_b = [torch.where(valid_b & torch.isfinite(g), g, zero_s) for g in gs_b]
 
                 if moms_b is not None:
                     if valid_b is not None:
                         m_new = list(torch._foreach_mul(moms_b, muon_mom))
                         torch._foreach_add_(m_new, gs_b, alpha=1.0 - muon_mom)
-                        gate_c = valid_b.to(dtype=calc_dt)
-                        torch._foreach_lerp_(moms_b, m_new, [gate_c] * len(moms_b))
+                        for m_t, mn_t in zip(moms_b, m_new, strict=True):
+                            m_t.copy_(torch.where(valid_b & torch.isfinite(mn_t), mn_t, m_t))
                     else:
                         torch._foreach_mul_(moms_b, muon_mom)
                         torch._foreach_add_(moms_b, gs_b, alpha=1.0 - muon_mom)
@@ -1036,7 +1063,20 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
 
                 upds = [u for u in orth_scaled if u is not None]
                 if wd != 0.0:
-                    if cautious_wd:
+                    if isinstance(raw_wd_m, torch.Tensor):
+                        wd_eff_t = raw_wd_m.detach().to(device=dev, dtype=calc_dt).reshape(
+                            ()
+                        ) * float(wd)
+                        if cautious_wd:
+                            masks = [
+                                cautious_weight_decay_mask(g, y)
+                                for g, y in zip(gs_b, ys_b, strict=True)
+                            ]
+                            decays = torch._foreach_mul(torch._foreach_mul(ys_b, masks), wd_eff_t)
+                            torch._foreach_add_(upds, decays)
+                        else:
+                            torch._foreach_add_(upds, torch._foreach_mul(ys_b, wd_eff_t))
+                    elif cautious_wd:
                         masks = [
                             cautious_weight_decay_mask(g, y)
                             for g, y in zip(gs_b, ys_b, strict=True)
@@ -1046,25 +1086,40 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     else:
                         torch._foreach_add_(upds, ys_b, alpha=wd)
 
-                # Schedule-Free Polyak-Ruppert primal averaging (x_t, z_t, y_t) via 0-D tensor lists
+                # Schedule-Free Polyak-Ruppert primal averaging (x_t, z_t, y_t) via overflow-safe
+                # convex combinations + `torch.where` (NEVER `lerp_(x, z, 0)` which computes
+                # `0 * (z - x) = 0 * (-Inf) = NaN` at `x=+2e38, z=-2e38`!).
                 neg_lr_ts = list((-lr_vec).to(dtype=calc_dt).unbind(0))
                 ckp1_ts = list(ckp1_vec.to(dtype=calc_dt).unbind(0))
                 scaled_upds = torch._foreach_mul(upds, neg_lr_ts)
-                torch._foreach_add_(zs_b, scaled_upds)
-                torch._foreach_lerp_(xs_b, zs_b, ckp1_ts)
-                y_nexts = torch._foreach_lerp(zs_b, xs_b, beta1)
+                if valid_b is not None:
+                    for z_t, su_t in zip(zs_b, scaled_upds, strict=True):
+                        z_cand = z_t + su_t
+                        z_t.copy_(torch.where(valid_b & torch.isfinite(z_cand), z_cand, z_t))
+                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
+                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                        x_t.copy_(torch.where(valid_b & torch.isfinite(x_cand), x_cand, x_t))
+                else:
+                    torch._foreach_add_(zs_b, scaled_upds)
+                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
+                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                        x_t.copy_(torch.where(torch.isfinite(x_cand), x_cand, x_t))
+                one_m_b1 = 1.0 - beta1
+                y_nexts = [
+                    one_m_b1 * z_t + beta1 * x_t for z_t, x_t in zip(zs_b, xs_b, strict=True)
+                ]
 
                 if same_dt:
                     if valid_b is not None:
-                        gate_c = valid_b.to(dtype=calc_dt)
-                        torch._foreach_lerp_(ps_b, y_nexts, [gate_c] * len(ps_b))
+                        for p, y_next in zip(ps_b, y_nexts, strict=True):
+                            p.copy_(torch.where(valid_b & torch.isfinite(y_next), y_next, p))
                     else:
                         torch._foreach_copy_(ps_b, y_nexts)
                 else:
                     for p, y_next in zip(ps_b, y_nexts, strict=True):
                         yn_p = y_next.to(dtype=p.dtype)
                         if valid_b is not None:
-                            p.copy_(torch.where(valid_b, yn_p, p))
+                            p.copy_(torch.where(valid_b & torch.isfinite(yn_p), yn_p, p))
                         else:
                             p.copy_(yn_p)
 
@@ -1140,6 +1195,9 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
             wsum_ts,
         ) in sf_buckets.items():
             with _autocast_disabled(dev):
+                raw_plr = group.get("polyak_lr")
+                raw_lr_m = group.get("_wd_lr_mult_t")
+                raw_wd_m = group.get("_wd_wd_mult_t")
                 lr_vec, ckp1_vec, eff_steps, valid_b = self._compute_schedule_tensors(
                     step_ts,
                     wsum_ts,
@@ -1148,7 +1206,14 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     r_pow=r_pow,
                     device=dev,
                     found_inf=found_inf,
+                    polyak_lr=float(raw_plr) if raw_plr is not None else None,
+                    lr_mult_t=raw_lr_m if isinstance(raw_lr_m, torch.Tensor) else None,
                 )
+
+                if valid_b is not None:
+                    # IEEE NaN-safe sanitization: prevents `0.0 * NaN = NaN` in lerp/mul on skip!
+                    zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                    gs_b = [torch.where(valid_b & torch.isfinite(g), g, zero_s) for g in gs_b]
 
                 if log_b2 is not None:
                     b2_pow = torch.exp(eff_steps * log_b2)
@@ -1159,8 +1224,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 if valid_b is not None:
                     v_new = list(torch._foreach_mul(vs_b, beta2))
                     torch._foreach_addcmul_(v_new, gs_b, gs_b, value=1.0 - beta2)
-                    gate_c = valid_b.to(dtype=calc_dt)
-                    torch._foreach_lerp_(vs_b, v_new, [gate_c] * len(vs_b))
+                    for v_t, vn_t in zip(vs_b, v_new, strict=True):
+                        v_t.copy_(torch.where(valid_b & torch.isfinite(vn_t), vn_t, v_t))
                 else:
                     torch._foreach_mul_(vs_b, beta2)
                     torch._foreach_addcmul_(vs_b, gs_b, gs_b, value=1.0 - beta2)
@@ -1171,7 +1236,20 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 torch._foreach_add_(denoms, eps)
                 upds = torch._foreach_div(gs_b, denoms)
                 if wd != 0.0:
-                    if cautious_wd:
+                    if isinstance(raw_wd_m, torch.Tensor):
+                        wd_eff_t = raw_wd_m.detach().to(device=dev, dtype=calc_dt).reshape(
+                            ()
+                        ) * float(wd)
+                        if cautious_wd:
+                            masks = [
+                                cautious_weight_decay_mask(g, y)
+                                for g, y in zip(gs_b, ys_b, strict=True)
+                            ]
+                            decays = torch._foreach_mul(torch._foreach_mul(ys_b, masks), wd_eff_t)
+                            torch._foreach_add_(upds, decays)
+                        else:
+                            torch._foreach_add_(upds, torch._foreach_mul(ys_b, wd_eff_t))
+                    elif cautious_wd:
                         masks = [
                             cautious_weight_decay_mask(g, y)
                             for g, y in zip(gs_b, ys_b, strict=True)
@@ -1184,21 +1262,34 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 neg_lr_ts = list((-lr_vec).to(dtype=calc_dt).unbind(0))
                 ckp1_ts = list(ckp1_vec.to(dtype=calc_dt).unbind(0))
                 scaled_upds = torch._foreach_mul(upds, neg_lr_ts)
-                torch._foreach_add_(zs_b, scaled_upds)
-                torch._foreach_lerp_(xs_b, zs_b, ckp1_ts)
-                y_nexts = torch._foreach_lerp(zs_b, xs_b, beta1)
+                if valid_b is not None:
+                    for z_t, su_t in zip(zs_b, scaled_upds, strict=True):
+                        z_cand = z_t + su_t
+                        z_t.copy_(torch.where(valid_b & torch.isfinite(z_cand), z_cand, z_t))
+                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
+                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                        x_t.copy_(torch.where(valid_b & torch.isfinite(x_cand), x_cand, x_t))
+                else:
+                    torch._foreach_add_(zs_b, scaled_upds)
+                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
+                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                        x_t.copy_(torch.where(torch.isfinite(x_cand), x_cand, x_t))
+                one_m_b1 = 1.0 - beta1
+                y_nexts = [
+                    one_m_b1 * z_t + beta1 * x_t for z_t, x_t in zip(zs_b, xs_b, strict=True)
+                ]
 
                 if same_dt:
                     if valid_b is not None:
-                        gate_c = valid_b.to(dtype=calc_dt)
-                        torch._foreach_lerp_(ps_b, y_nexts, [gate_c] * len(ps_b))
+                        for p, y_next in zip(ps_b, y_nexts, strict=True):
+                            p.copy_(torch.where(valid_b & torch.isfinite(y_next), y_next, p))
                     else:
                         torch._foreach_copy_(ps_b, y_nexts)
                 else:
                     for p, y_next in zip(ps_b, y_nexts, strict=True):
                         yn_p = y_next.to(dtype=p.dtype)
                         if valid_b is not None:
-                            p.copy_(torch.where(valid_b, yn_p, p))
+                            p.copy_(torch.where(valid_b & torch.isfinite(yn_p), yn_p, p))
                         else:
                             p.copy_(yn_p)
 
@@ -1314,8 +1405,41 @@ class PeriodicASAMController:
         idx = self.step_count if step_idx is None else int(step_idx)
         return self.enabled and self.rho > 0.0 and (idx % self.period_k == 0)
 
+    def state_dict(self) -> dict[str, int]:
+        """Serialize periodic ASAM schedule counters for exact checkpoint resume."""
+        return dict(
+            step_count=int(self.step_count),
+            asam_steps=int(self.asam_steps),
+            regular_steps=int(self.regular_steps),
+        )
+
+    @staticmethod
+    def validate_state_dict(state: Any) -> dict[str, int]:
+        """Read-only structural validation of PeriodicASAMController state_dict."""
+        if not isinstance(state, dict):
+            raise ValueError(f"Invalid PeriodicASAMController state_dict: {type(state).__name__}")
+        parsed: dict[str, int] = {}
+        for key in ("step_count", "asam_steps", "regular_steps"):
+            raw = state.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                raise ValueError(f"Invalid PeriodicASAMController {key}={raw!r}")
+            parsed[key] = int(raw)
+        return parsed
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Atomically restore periodic ASAM schedule counters."""
+        parsed = self.validate_state_dict(state)
+        self.step_count = parsed["step_count"]
+        self.asam_steps = parsed["asam_steps"]
+        self.regular_steps = parsed["regular_steps"]
+
     @torch.no_grad()
-    def first_step(self, *, zero_grad: bool = True) -> bool:
+    def first_step(
+        self,
+        *,
+        zero_grad: bool = True,
+        found_inf: torch.Tensor | None = None,
+    ) -> bool:
         """Apply exact Kwon et al. Eq. 7 ASAM ascent `w -> w + rho * T_w^2 g / ||T_w g||_2`."""
         if not self.should_apply_asam():
             return False
@@ -1331,6 +1455,8 @@ class PeriodicASAMController:
 
         with _autocast_disabled(primary_dev):
             is_finite_1 = self._check_grads_finite(grads, primary_dev)
+            if found_inf is not None:
+                is_finite_1 = is_finite_1 & (~found_inf.to(device=primary_dev, dtype=torch.bool))
             if grad_pairs:
                 # Group by (device, calc_dt) for vectorized `_foreach_*` ASAM perturbation
                 buckets: dict[
@@ -1344,11 +1470,12 @@ class PeriodicASAMController:
                     ws_b.append(p.detach() if p.dtype == calc_dt else p.detach().to(dtype=calc_dt))
                     gs_b.append(g if g.dtype == calc_dt else g.to(dtype=calc_dt))
 
-                # Store `(ps_b, t_w_sq_g)` where `t_w = |w| + eta`, norm over `t_w * g`,
-                # numerator = `t_w * (t_w * g) = (|w| + eta)^2 * g` (exact Kwon et al. Eq. 7!)
+                # Store `(ps_b, t_w, t_w_g)` where `t_w = |w| + eta`; multiply in scale-safe order
+                # `t_w * (t_w_g * scale)` AFTER dividing by `global_norm` so extreme `p=1e20` NEVER
+                # overflows `t_w^2 * g = 1e40 = Inf -> Inf * 0.0 = NaN` on rejection!
                 numer_by_bucket: dict[
                     tuple[torch.device, torch.dtype],
-                    tuple[list[torch.Tensor], list[torch.Tensor]],
+                    tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
                 ] = {}
                 sq_parts: list[torch.Tensor] = []
                 for (dev, calc_dt), (ps_b, ws_b, gs_b) in buckets.items():
@@ -1358,38 +1485,43 @@ class PeriodicASAMController:
                         t_w = list(torch._foreach_abs(ws_b))
                         if self.eta > 0.0:
                             torch._foreach_add_(t_w, self.eta)
-                        t_w_g = list(torch._foreach_mul(t_w, g_safe))
-                        norms = torch._foreach_norm(t_w_g)
-                        b_sq = torch.stack(norms).pow(2).sum()
+                        # Compute `t_w * g` in FP64-safe norms so even `p=1e20, g=1` stays finite
+                        t_w_g = [
+                            (tw_i.to(dtype=torch.float64) * g_i.to(dtype=torch.float64))
+                            for tw_i, g_i in zip(t_w, g_safe, strict=True)
+                        ]
+                        norms_64 = [torch.linalg.vector_norm(tg) for tg in t_w_g]
+                        b_sq = torch.stack(norms_64).pow(2).sum()
                         sq_parts.append(b_sq.to(device=primary_dev, dtype=torch.float64))
-                        t_w_sq_g = list(torch._foreach_mul(t_w, t_w_g))
-                        numer_by_bucket[(dev, calc_dt)] = (ps_b, t_w_sq_g)
+                        numer_by_bucket[(dev, calc_dt)] = (ps_b, t_w, t_w_g)
 
                 total_sq = torch.stack(sq_parts).sum()
                 global_norm = torch.sqrt(total_sq.clamp_min(0.0))
+                scale_ok = is_finite_1 & torch.isfinite(global_norm) & (global_norm > self.eps)
+                denom_64 = torch.where(
+                    scale_ok,
+                    global_norm + self.eps,
+                    torch.ones_like(global_norm),
+                )
                 scale_64 = torch.where(
-                    is_finite_1 & (global_norm > self.eps),
-                    self.rho / (global_norm + self.eps),
+                    scale_ok,
+                    self.rho / denom_64,
                     torch.zeros_like(global_norm),
                 )
 
-                for (dev, calc_dt), (ps_b, t_w_sq_g) in numer_by_bucket.items():
+                for (dev, calc_dt), (ps_b, t_w, t_w_g) in numer_by_bucket.items():
                     with _autocast_disabled(dev):
-                        scale_b = scale_64.to(device=dev, dtype=calc_dt)
-                        perts = list(torch._foreach_mul(t_w_sq_g, [scale_b] * len(t_w_sq_g)))
-                        same_ps: list[torch.Tensor] = []
-                        same_perts: list[torch.Tensor] = []
-                        cast_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
-                        for p, pert in zip(ps_b, perts, strict=True):
-                            if p.dtype == calc_dt:
-                                same_ps.append(p)
-                                same_perts.append(pert)
-                            else:
-                                cast_pairs.append((p, pert))
-                        if same_ps:
-                            torch._foreach_add_(same_ps, same_perts)
-                        for p, pert in cast_pairs:
-                            p.copy_((p.detach().to(dtype=calc_dt) + pert).to(dtype=p.dtype))
+                        scale_b64 = scale_64.to(device=dev, dtype=torch.float64)
+                        ok_b = scale_ok.to(device=dev, dtype=torch.bool)
+                        for p, tw_i, tg64 in zip(ps_b, t_w, t_w_g, strict=True):
+                            # Scale-safe order: `(t_w_g * scale)` is O(rho) BEFORE multiplying `t_w`
+                            pert_c = (tw_i.to(dtype=torch.float64) * (tg64 * scale_b64)).to(
+                                dtype=calc_dt
+                            )
+                            p_c = p.detach() if p.dtype == calc_dt else p.detach().to(dtype=calc_dt)
+                            p_cand = (p_c + pert_c).to(dtype=p.dtype)
+                            # Explicit `torch.where` selection on rejection (NEVER `0 * Inf = NaN`!)
+                            p.copy_(torch.where(ok_b & torch.isfinite(p_cand), p_cand, p))
 
         self._saved_params = saved
         self._first_step_finite = is_finite_1
@@ -1400,7 +1532,12 @@ class PeriodicASAMController:
         return True
 
     @torch.no_grad()
-    def second_step(self, *, zero_grad: bool = False) -> torch.Tensor:
+    def second_step(
+        self,
+        *,
+        zero_grad: bool = False,
+        found_inf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Restore `w_orig`, guard NaN/Inf gradients (0 syncs), and invoke `optimizer.step()`."""
         all_ps = self._all_params()
         if not all_ps:
@@ -1429,7 +1566,9 @@ class PeriodicASAMController:
         with _autocast_disabled(primary_dev):
             is_finite_2 = self._check_grads_finite(cur_grads, primary_dev)
             all_finite = is_finite_1.to(device=primary_dev) & is_finite_2
-            found_inf = ~all_finite
+            if found_inf is not None:
+                all_finite = all_finite & (~found_inf.to(device=primary_dev, dtype=torch.bool))
+            eff_found_inf = ~all_finite
 
         # Fast-path 1: native 0-sync, 0-clone `found_inf` optimizer (e.g. ScheduleFreeMuonOptimizer
         # and CautiousOrthoGradOptimizerWrapper).
@@ -1447,42 +1586,75 @@ class PeriodicASAMController:
                             zero_cache[zkey] = zero_s
                         g.copy_(torch.where(af_dev & torch.isfinite(g), g, zero_s))
             try:
-                self.optimizer.step(found_inf=found_inf)  # type: ignore[call-arg]
+                self.optimizer.step(found_inf=eff_found_inf)  # type: ignore[call-arg]
             except Exception:
                 self._saved_params = None
                 self._first_step_finite = None
                 self._in_asam_step = False
                 raise
         else:
-            # Generic PyTorch optimizer path: rollback only on ASAM steps or explicit opt-in
-            need_rollback = was_asam or self.guard_non_asam_steps
+            # Generic PyTorch optimizer: rollback on ASAM, explicit guard, or external found_inf
+            need_rollback = was_asam or self.guard_non_asam_steps or (found_inf is not None)
             if need_rollback and not saved_params:
                 saved_params = [(p, p.detach().clone()) for p in all_ps]
 
             if need_rollback:
+                # Promote CUDA Adam/AdamW groups to `capturable=True` with device-resident `step`
+                # so rollback stays 100% on-device with ZERO CUDA->CPU host sync!
+                if isinstance(self.optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+                    for grp in self.optimizer.param_groups:
+                        grp_ps = [p for p in grp["params"] if isinstance(p, torch.Tensor)]
+                        if (
+                            grp_ps
+                            and all(p.is_cuda for p in grp_ps)
+                            and not grp.get("capturable", False)
+                            and not grp.get("fused", False)
+                        ):
+                            grp["capturable"] = True
+                            for p in grp_ps:
+                                st_p = self.optimizer.state.get(p)
+                                if st_p and isinstance(st_p.get("step"), torch.Tensor):
+                                    if st_p["step"].device != p.device:
+                                        st_p["step"] = st_p["step"].to(device=p.device)
+
+                saved_state_tensors: list[tuple[torch.Tensor, str, torch.Tensor, torch.Tensor]] = []
+                saved_group_tensors: list[tuple[int, str, torch.Tensor, torch.Tensor]] = []
+                pre_state_keys: dict[int, set[str]] = {}
+                pre_group_keys: dict[int, set[str]] = {}
                 with _autocast_disabled(primary_dev):
+                    zero_cache_a: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+                    for g_idx, grp in enumerate(self.optimizer.param_groups):
+                        g_tkeys: set[str] = set()
+                        for gk, gv in grp.items():
+                            if gk != "params" and isinstance(gv, torch.Tensor):
+                                g_tkeys.add(gk)
+                                saved_group_tensors.append((g_idx, gk, gv, gv.detach().clone()))
+                        pre_group_keys[g_idx] = g_tkeys
                     for p in all_ps:
                         if p.grad is not None:
                             af_dev = all_finite.to(device=p.device)
                             g = p.grad
-                            g.copy_(torch.where(af_dev & torch.isfinite(g), g, torch.zeros_like(g)))
-
-                saved_state_tensors: list[tuple[torch.Tensor, torch.Tensor]] = []
-                pre_state_keys: dict[int, set[str]] = {}
-                for p in all_ps:
-                    st = self.optimizer.state.get(p)
-                    if st:
-                        pre_state_keys[id(p)] = {
-                            k for k, v in st.items() if isinstance(v, torch.Tensor)
-                        }
-                        for val in st.values():
-                            if isinstance(val, torch.Tensor):
-                                saved_state_tensors.append((val, val.detach().clone()))
-                    else:
-                        pre_state_keys[id(p)] = set()
+                            zkey = (g.device, g.dtype)
+                            zero_s = zero_cache_a.get(zkey)
+                            if zero_s is None:
+                                zero_s = torch.zeros((), device=g.device, dtype=g.dtype)
+                                zero_cache_a[zkey] = zero_s
+                            g.copy_(torch.where(af_dev & torch.isfinite(g), g, zero_s))
+                        st = self.optimizer.state.get(p)
+                        if st:
+                            pre_state_keys[id(p)] = {
+                                k for k, v in st.items() if isinstance(v, torch.Tensor)
+                            }
+                            for sk, val in st.items():
+                                if isinstance(val, torch.Tensor):
+                                    saved_state_tensors.append((p, sk, val, val.detach().clone()))
+                        else:
+                            pre_state_keys[id(p)] = set()
             else:
                 saved_state_tensors = []
+                saved_group_tensors = []
                 pre_state_keys = {}
+                pre_group_keys = {}
 
             try:
                 self.optimizer.step()
@@ -1493,24 +1665,84 @@ class PeriodicASAMController:
                 raise
 
             if need_rollback:
-                for p, orig in saved_params:
-                    af_dev = all_finite.to(device=p.device)
-                    p.copy_(torch.where(af_dev, p, orig))
-                    st_post = self.optimizer.state.get(p)
-                    if st_post:
-                        known = pre_state_keys.get(id(p), set())
-                        for k, val in st_post.items():
-                            if isinstance(val, torch.Tensor) and k not in known:
-                                af_v = all_finite.to(device=val.device)
-                                fallback = (
-                                    orig.to(device=val.device, dtype=val.dtype)
-                                    if k in ("x", "z")
-                                    else torch.zeros_like(val)
+                with _autocast_disabled(primary_dev):
+                    for p, orig in saved_params:
+                        af_dev = all_finite.to(device=p.device)
+                        p.copy_(torch.where(af_dev, p, orig))
+                        st_post = self.optimizer.state.get(p)
+                        if st_post:
+                            known = pre_state_keys.get(id(p), set())
+                            for k, val in st_post.items():
+                                if isinstance(val, torch.Tensor) and k not in known:
+                                    af_v = all_finite.to(device=val.device)
+                                    fallback = (
+                                        orig.to(device=val.device, dtype=val.dtype)
+                                        if k in ("x", "z")
+                                        else torch.zeros_like(val)
+                                    )
+                                    val.copy_(torch.where(af_v, val, fallback))
+                    for p_s, sk, val_old, v_orig in saved_state_tensors:
+                        st_cur = self.optimizer.state.get(p_s)
+                        cur_sv = st_cur.get(sk) if st_cur is not None else None
+                        if isinstance(cur_sv, torch.Tensor):
+                            if cur_sv.dtype == v_orig.dtype and cur_sv.shape == v_orig.shape:
+                                af_dev = all_finite.to(device=cur_sv.device)
+                                cur_sv.copy_(
+                                    torch.where(af_dev, cur_sv, v_orig.to(device=cur_sv.device))
                                 )
-                                val.copy_(torch.where(af_v, val, fallback))
-                for val, v_orig in saved_state_tensors:
-                    af_dev = all_finite.to(device=val.device)
-                    val.copy_(torch.where(af_dev, val, v_orig))
+                            elif (
+                                st_cur is not None
+                                and cur_sv.shape == v_orig.shape
+                                and cur_sv.is_complex() == v_orig.is_complex()
+                            ):
+                                common_dt = torch.promote_types(cur_sv.dtype, v_orig.dtype)
+                                st_cur[sk] = torch.where(
+                                    all_finite.to(device=val_old.device),
+                                    cur_sv.to(device=val_old.device, dtype=common_dt),
+                                    v_orig.to(device=val_old.device, dtype=common_dt),
+                                )
+                            elif st_cur is not None:
+                                st_cur[sk] = v_orig.to(device=val_old.device)
+                        else:
+                            af_dev = all_finite.to(device=val_old.device)
+                            val_old.copy_(torch.where(af_dev, val_old, v_orig))
+                            if st_cur is not None:
+                                st_cur[sk] = val_old
+                    for g_idx, gk, gv_old, gv_orig in saved_group_tensors:
+                        grp = self.optimizer.param_groups[g_idx]
+                        cur_gv = grp.get(gk)
+                        if isinstance(cur_gv, torch.Tensor):
+                            if cur_gv.dtype == gv_orig.dtype and cur_gv.shape == gv_orig.shape:
+                                af_g = all_finite.to(device=cur_gv.device)
+                                cur_gv.copy_(
+                                    torch.where(af_g, cur_gv, gv_orig.to(device=cur_gv.device))
+                                )
+                            elif (
+                                cur_gv.shape == gv_orig.shape
+                                and cur_gv.is_complex() == gv_orig.is_complex()
+                            ):
+                                common_dt = torch.promote_types(cur_gv.dtype, gv_orig.dtype)
+                                grp[gk] = torch.where(
+                                    all_finite.to(device=gv_old.device),
+                                    cur_gv.to(device=gv_old.device, dtype=common_dt),
+                                    gv_orig.to(device=gv_old.device, dtype=common_dt),
+                                )
+                            else:
+                                grp[gk] = gv_orig.to(device=gv_old.device)
+                        else:
+                            af_g = all_finite.to(device=gv_old.device)
+                            gv_old.copy_(torch.where(af_g, gv_old, gv_orig))
+                            grp[gk] = gv_old
+                    for g_idx, grp in enumerate(self.optimizer.param_groups):
+                        known_g = pre_group_keys.get(g_idx, set())
+                        for gk, gv in grp.items():
+                            if (
+                                gk != "params"
+                                and isinstance(gv, torch.Tensor)
+                                and gk not in known_g
+                            ):
+                                af_g = all_finite.to(device=gv.device)
+                                gv.copy_(torch.where(af_g, gv, torch.zeros_like(gv)))
 
         self._saved_params = None
         self._first_step_finite = None
@@ -1521,11 +1753,11 @@ class PeriodicASAMController:
             self.asam_steps += 1
         else:
             self.regular_steps += 1
-        self.last_found_inf = found_inf
+        self.last_found_inf = eff_found_inf
 
         if zero_grad:
             self.optimizer.zero_grad(set_to_none=True)
-        return found_inf
+        return eff_found_inf
 
     def step(
         self,
@@ -1545,11 +1777,194 @@ class PeriodicASAMController:
             except Exception:
                 self._restore_saved_params_on_abort()
                 raise
-            self.second_step(zero_grad=False)
+            fi_closure = (
+                (~torch.isfinite(loss_2.detach()).all())
+                if isinstance(loss_2, torch.Tensor)
+                else None
+            )
+            self.second_step(zero_grad=False, found_inf=fi_closure)
             return loss_2, True
 
         self.second_step(zero_grad=False)
         return None, False
+
+
+@torch.no_grad()
+def step_optimizer_zero_sync_guarded(
+    optimizer: torch.optim.Optimizer,
+    *,
+    found_inf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-host-sync non-finite guarded optimizer step for BOTH native & generic optimizers.
+
+    - Native `found_inf` optimizers (`ScheduleFreeMuonOptimizer`, `CautiousOrthoGrad*`):
+      zero-clone, zero-sync in-place rollback via `optimizer.step(found_inf=eff_found_inf)`.
+    - Generic PyTorch optimizers (e.g. `torch.optim.AdamW`): zero-sync `torch.where` rollback of
+      parameters and on-device state tensors when any gradient or `found_inf` is non-finite.
+    """
+    all_ps: list[torch.Tensor] = [
+        p for grp in optimizer.param_groups for p in grp["params"] if isinstance(p, torch.Tensor)
+    ]
+    if not all_ps:
+        return (
+            found_inf.detach().to(dtype=torch.bool).reshape(())
+            if found_inf is not None
+            else torch.zeros((), dtype=torch.bool)
+        )
+
+    primary_dev = all_ps[0].device
+    cur_grads = [p.grad.detach() for p in all_ps if p.grad is not None]
+    with _autocast_disabled(primary_dev):
+        grads_finite = PeriodicASAMController._check_grads_finite(cur_grads, primary_dev)
+        all_finite = grads_finite
+        if found_inf is not None:
+            all_finite = all_finite & (~found_inf.to(device=primary_dev, dtype=torch.bool))
+        eff_found_inf = ~all_finite
+
+    supports_native = getattr(optimizer, "_cached_supports_found_inf", None)
+    if supports_native is None:
+        supports_native = "found_inf" in inspect.signature(optimizer.step).parameters
+        with contextlib.suppress(Exception):
+            optimizer._cached_supports_found_inf = supports_native  # type: ignore[attr-defined]
+
+    if supports_native:
+        with _autocast_disabled(primary_dev):
+            zero_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+            for p in all_ps:
+                if p.grad is not None:
+                    af_dev = all_finite.to(device=p.device)
+                    g = p.grad
+                    zkey = (g.device, g.dtype)
+                    zero_s = zero_cache.get(zkey)
+                    if zero_s is None:
+                        zero_s = torch.zeros((), device=g.device, dtype=g.dtype)
+                        zero_cache[zkey] = zero_s
+                    g.copy_(torch.where(af_dev & torch.isfinite(g), g, zero_s))
+        optimizer.step(found_inf=eff_found_inf)  # type: ignore[call-arg]
+        return eff_found_inf
+
+    # Generic optimizer (e.g. AdamW): promote CUDA Adam/AdamW groups to `capturable=True` with
+    # device-resident `state["step"]` so rollback is 100% device-local (ZERO CUDA->CPU sync!).
+    if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+        for grp in optimizer.param_groups:
+            grp_ps = [p for p in grp["params"] if isinstance(p, torch.Tensor)]
+            if (
+                grp_ps
+                and all(p.is_cuda for p in grp_ps)
+                and not grp.get("capturable", False)
+                and not grp.get("fused", False)
+            ):
+                grp["capturable"] = True
+                for p in grp_ps:
+                    st_p = optimizer.state.get(p)
+                    if st_p and isinstance(st_p.get("step"), torch.Tensor):
+                        if st_p["step"].device != p.device:
+                            st_p["step"] = st_p["step"].to(device=p.device)
+
+    saved_params = [(p, p.detach().clone()) for p in all_ps]
+    saved_state_tensors: list[tuple[torch.Tensor, str, torch.Tensor, torch.Tensor]] = []
+    saved_group_tensors: list[tuple[int, str, torch.Tensor, torch.Tensor]] = []
+    pre_state_keys: dict[int, set[str]] = {}
+    pre_group_keys: dict[int, set[str]] = {}
+    with _autocast_disabled(primary_dev):
+        zero_cache_g: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+        for g_idx, grp in enumerate(optimizer.param_groups):
+            g_tkeys: set[str] = set()
+            for gk, gv in grp.items():
+                if gk != "params" and isinstance(gv, torch.Tensor):
+                    g_tkeys.add(gk)
+                    saved_group_tensors.append((g_idx, gk, gv, gv.detach().clone()))
+            pre_group_keys[g_idx] = g_tkeys
+        for p in all_ps:
+            if p.grad is not None:
+                af_dev = all_finite.to(device=p.device)
+                g = p.grad
+                zkey = (g.device, g.dtype)
+                zero_s = zero_cache_g.get(zkey)
+                if zero_s is None:
+                    zero_s = torch.zeros((), device=g.device, dtype=g.dtype)
+                    zero_cache_g[zkey] = zero_s
+                g.copy_(torch.where(af_dev & torch.isfinite(g), g, zero_s))
+            st = optimizer.state.get(p)
+            if st:
+                pre_state_keys[id(p)] = {k for k, v in st.items() if isinstance(v, torch.Tensor)}
+                for sk, val in st.items():
+                    if isinstance(val, torch.Tensor):
+                        saved_state_tensors.append((p, sk, val, val.detach().clone()))
+            else:
+                pre_state_keys[id(p)] = set()
+
+    optimizer.step()
+
+    with _autocast_disabled(primary_dev):
+        for p, orig in saved_params:
+            af_dev = all_finite.to(device=p.device)
+            p.copy_(torch.where(af_dev, p, orig))
+            st_post = optimizer.state.get(p)
+            if st_post:
+                known = pre_state_keys.get(id(p), set())
+                for k, val in st_post.items():
+                    if isinstance(val, torch.Tensor) and k not in known:
+                        af_v = all_finite.to(device=val.device)
+                        fallback = (
+                            orig.to(device=val.device, dtype=val.dtype)
+                            if k in ("x", "z")
+                            else torch.zeros_like(val)
+                        )
+                        val.copy_(torch.where(af_v, val, fallback))
+        for p_s, sk, val_old, v_orig in saved_state_tensors:
+            st_cur = optimizer.state.get(p_s)
+            cur_sv = st_cur.get(sk) if st_cur is not None else None
+            if isinstance(cur_sv, torch.Tensor):
+                if cur_sv.dtype == v_orig.dtype and cur_sv.shape == v_orig.shape:
+                    af_v = all_finite.to(device=cur_sv.device)
+                    cur_sv.copy_(torch.where(af_v, cur_sv, v_orig.to(device=cur_sv.device)))
+                elif (
+                    st_cur is not None
+                    and cur_sv.shape == v_orig.shape
+                    and cur_sv.is_complex() == v_orig.is_complex()
+                ):
+                    common_dt = torch.promote_types(cur_sv.dtype, v_orig.dtype)
+                    st_cur[sk] = torch.where(
+                        all_finite.to(device=val_old.device),
+                        cur_sv.to(device=val_old.device, dtype=common_dt),
+                        v_orig.to(device=val_old.device, dtype=common_dt),
+                    )
+                elif st_cur is not None:
+                    st_cur[sk] = v_orig.to(device=val_old.device)
+            else:
+                af_v = all_finite.to(device=val_old.device)
+                val_old.copy_(torch.where(af_v, val_old, v_orig))
+                if st_cur is not None:
+                    st_cur[sk] = val_old
+        for g_idx, grp in enumerate(optimizer.param_groups):
+            known_g = pre_group_keys.get(g_idx, set())
+            for gk, gv in grp.items():
+                if gk != "params" and isinstance(gv, torch.Tensor) and gk not in known_g:
+                    af_g = all_finite.to(device=gv.device)
+                    gv.copy_(torch.where(af_g, gv, torch.zeros_like(gv)))
+        for g_idx, gk, gv_old, gv_orig in saved_group_tensors:
+            grp = optimizer.param_groups[g_idx]
+            cur_gv = grp.get(gk)
+            if isinstance(cur_gv, torch.Tensor):
+                if cur_gv.dtype == gv_orig.dtype and cur_gv.shape == gv_orig.shape:
+                    af_g = all_finite.to(device=cur_gv.device)
+                    cur_gv.copy_(torch.where(af_g, cur_gv, gv_orig.to(device=cur_gv.device)))
+                elif cur_gv.shape == gv_orig.shape and cur_gv.is_complex() == gv_orig.is_complex():
+                    common_dt = torch.promote_types(cur_gv.dtype, gv_orig.dtype)
+                    grp[gk] = torch.where(
+                        all_finite.to(device=gv_old.device),
+                        cur_gv.to(device=gv_old.device, dtype=common_dt),
+                        gv_orig.to(device=gv_old.device, dtype=common_dt),
+                    )
+                else:
+                    grp[gk] = gv_orig.to(device=gv_old.device)
+            else:
+                af_g = all_finite.to(device=gv_old.device)
+                gv_old.copy_(torch.where(af_g, gv_old, gv_orig))
+                grp[gk] = gv_old
+
+    return eff_found_inf
 
 
 # ---------------------------------------------------------------------------

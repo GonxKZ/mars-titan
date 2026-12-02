@@ -338,15 +338,9 @@ class LateralInhibitionCompetition(nn.Module):
         self.hidden_dim = hidden_dim
 
         # Parámetros de normalización divisiva canónica
-        self.sigma_raw = nn.Parameter(
-            torch.tensor(_inv_softplus(sigma_init), dtype=torch.float32)
-        )
-        self.alpha_feat_raw = nn.Parameter(
-            torch.tensor(_inv_softplus(0.5), dtype=torch.float32)
-        )
-        self.alpha_pop_raw = nn.Parameter(
-            torch.tensor(_inv_softplus(0.5), dtype=torch.float32)
-        )
+        self.sigma_raw = nn.Parameter(torch.tensor(_inv_softplus(sigma_init), dtype=torch.float32))
+        self.alpha_feat_raw = nn.Parameter(torch.tensor(_inv_softplus(0.5), dtype=torch.float32))
+        self.alpha_pop_raw = nn.Parameter(torch.tensor(_inv_softplus(0.5), dtype=torch.float32))
         self.beta_logit = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
         self.div_gain = nn.Parameter(torch.ones(hidden_dim, dtype=torch.float32))
 
@@ -578,10 +572,9 @@ class DendriticCompartmentLayer(nn.Module):
         coincidence = basal_act * (apical_gates * apical_mod).unsqueeze(-1)
 
         # 3) Integración somática en 1 contracción 3D: [N, D]
-        soma_delta = (
-            torch.einsum("nbk,bkd->nd", coincidence, self.soma_w.to(dtype=b_dtype))
-            + self.soma_b.to(dtype=b_dtype)
-        )
+        soma_delta = torch.einsum(
+            "nbk,bkd->nd", coincidence, self.soma_w.to(dtype=b_dtype)
+        ) + self.soma_b.to(dtype=b_dtype)
         out = x + self.soma_norm(soma_delta).to(dtype=dtype)
 
         diag = dict(
@@ -900,15 +893,15 @@ class ThreeFactorDopaminePlasticity(nn.Module):
         n_assets = float(max(u_n.shape[0], 1))
         if self.use_homeostatic_bcm:
             r = self.plasticity_rank
-            theta_prev = st.get(
-                "bcm_theta", torch.zeros((r,), device=device, dtype=calc_dtype)
-            ).to(device=device, dtype=calc_dtype)
+            theta_prev = st.get("bcm_theta", torch.zeros((r,), device=device, dtype=calc_dtype)).to(
+                device=device, dtype=calc_dtype
+            )
             bcm_init = st.get(
                 "bcm_initialized", torch.zeros((), device=device, dtype=torch.bool)
             ).to(device=device)
-            w_tag_prev = st.get(
-                "w_tag", torch.zeros((r, r), device=device, dtype=calc_dtype)
-            ).to(device=device, dtype=calc_dtype)
+            w_tag_prev = st.get("w_tag", torch.zeros((r, r), device=device, dtype=calc_dtype)).to(
+                device=device, dtype=calc_dtype
+            )
             post_rate_prev = st.get(
                 "post_rate_ema", torch.ones((r,), device=device, dtype=calc_dtype)
             ).to(device=device, dtype=calc_dtype)
@@ -919,9 +912,10 @@ class ThreeFactorDopaminePlasticity(nn.Module):
             hebb_clip = torch.clamp(hebb_outer, min=-self.huber_delta, max=self.huber_delta)
 
             dec = self.eligibility_decay
-            st["eligibility"] = dec * st["eligibility"].to(device=device, dtype=calc_dtype) + (
-                1.0 - dec
-            ) * hebb_clip
+            st["eligibility"] = (
+                dec * st["eligibility"].to(device=device, dtype=calc_dtype)
+                + (1.0 - dec) * hebb_clip
+            )
             w_tag_new = self.tag_decay * w_tag_prev + (1.0 - self.tag_decay) * hebb_clip
             tag_frob = torch.linalg.matrix_norm(w_tag_new, ord="fro")
             tag_scale = torch.clamp(self.pt1_w_max / tag_frob.clamp_min(1e-6), max=1.0)
@@ -944,15 +938,16 @@ class ThreeFactorDopaminePlasticity(nn.Module):
             hebb_outer = (u_n.T @ v_n) / n_assets  # [R, R], invariante por permutación en N!
             hebb_clip = torch.clamp(hebb_outer, min=-self.huber_delta, max=self.huber_delta)
             dec = self.eligibility_decay
-            st["eligibility"] = dec * st["eligibility"].to(device=device, dtype=calc_dtype) + (
-                1.0 - dec
-            ) * hebb_clip
+            st["eligibility"] = (
+                dec * st["eligibility"].to(device=device, dtype=calc_dtype)
+                + (1.0 - dec) * hebb_clip
+            )
             st["last_pre"] = u_n
             st["last_post"] = v_n
 
         if asset_ids is not None and asset_ids.numel() == u_n.shape[0]:
-            st["last_asset_ids"] = asset_ids.detach().to(device=device, dtype=torch.long).reshape(
-                -1
+            st["last_asset_ids"] = (
+                asset_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
             )
         else:
             st["last_asset_ids"] = torch.zeros((0,), device=device, dtype=torch.long)
@@ -1225,9 +1220,9 @@ class HippocampalSharpWaveReplay(nn.Module):
             lower_tri = torch.tril(
                 torch.ones((k_cr, k_cr), device=device, dtype=torch.bool), diagonal=-1
             )
-            intra_max = torch.where(
-                lower_tri, self_sim, torch.full_like(self_sim, -2.0)
-            ).max(dim=-1).values
+            intra_max = (
+                torch.where(lower_tri, self_sim, torch.full_like(self_sim, -2.0)).max(dim=-1).values
+            )
             is_intra_dup = intra_max >= self.dedup_cos_thresh
         else:
             is_intra_dup = torch.zeros((k_cr,), device=device, dtype=torch.bool)
@@ -1281,19 +1276,13 @@ class HippocampalSharpWaveReplay(nn.Module):
             su_write_mask = su_oh & admit_su
             su_m2 = su_write_mask.unsqueeze(-1)
             self.proto_latent[c0:c1].copy_(
-                torch.where(
-                    su_m2, lat_safe.index_select(0, su_best_1d), self.proto_latent[c0:c1]
-                )
+                torch.where(su_m2, lat_safe.index_select(0, su_best_1d), self.proto_latent[c0:c1])
             )
             self.proto_context[c0:c1].copy_(
-                torch.where(
-                    su_m2, ctx_safe.index_select(0, su_best_1d), self.proto_context[c0:c1]
-                )
+                torch.where(su_m2, ctx_safe.index_select(0, su_best_1d), self.proto_context[c0:c1])
             )
             self.proto_target[c0:c1].copy_(
-                torch.where(
-                    su_m2, tgt_safe.index_select(0, su_best_1d), self.proto_target[c0:c1]
-                )
+                torch.where(su_m2, tgt_safe.index_select(0, su_best_1d), self.proto_target[c0:c1])
             )
             self.proto_target_mask[c0:c1].copy_(
                 torch.where(
@@ -1335,9 +1324,7 @@ class HippocampalSharpWaveReplay(nn.Module):
                 torch.where(ca_m2, tgt_safe.index_select(0, ca_best_1d), self.proto_target[c1:])
             )
             self.proto_target_mask[c1:].copy_(
-                torch.where(
-                    ca_m2, tgt_fin.index_select(0, ca_best_1d), self.proto_target_mask[c1:]
-                )
+                torch.where(ca_m2, tgt_fin.index_select(0, ca_best_1d), self.proto_target_mask[c1:])
             )
             ca_prio_val = (1.0 / (1.0 + ca_rpe + ca_surp)).to(dtype=buf_dtype)
             self.proto_priority[c1:].copy_(
@@ -1350,6 +1337,27 @@ class HippocampalSharpWaveReplay(nn.Module):
         self.write_ptr.narrow(0, 2, 1).add_(1)
         return self.proto_filled.sum().to(dtype=buf_dtype)
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Persist-heal legacy poisoned replay banks on load (zero new state_dict keys!).
+        with torch.no_grad():
+            lat_bad = ~torch.isfinite(self.proto_latent).all(dim=-1)
+            self.proto_latent.copy_(
+                HRRModernHopfieldMemory._rms_cap_val(self.proto_latent, max_rms=8.0)
+            )
+            self.proto_filled.copy_(self.proto_filled & (~lat_bad))
+
     @torch.no_grad()
     def compute_surprise(self, h_session: torch.Tensor) -> torch.Tensor:
         """Sorpresa episódica `1 - max_cos_sim` de la sesión actual frente a la memoria SWR."""
@@ -1359,11 +1367,12 @@ class HippocampalSharpWaveReplay(nn.Module):
         if proto.ndim == 2:
             proto = proto.mean(dim=0)
         p_unit = F.normalize(proto.unsqueeze(0), dim=-1, eps=1e-6)  # [1, D]
-        k_unit = F.normalize(self.proto_latent.to(dtype=calc_dtype), dim=-1, eps=1e-6)  # [C, D]
-        sims = (p_unit @ k_unit.T).squeeze(0)  # [C]
-        masked_sims = torch.where(
-            self.proto_filled, sims, torch.full_like(sims, -1.0)
+        capped_lat = HRRModernHopfieldMemory._rms_cap_val(
+            self.proto_latent.to(dtype=calc_dtype), max_rms=8.0
         )
+        k_unit = F.normalize(capped_lat, dim=-1, eps=1e-6)  # [C, D]
+        sims = (p_unit @ k_unit.T).squeeze(0)  # [C]
+        masked_sims = torch.where(self.proto_filled, sims, torch.full_like(sims, -1.0))
         has_any = self.proto_filled.any()
         max_sim = masked_sims.max()
         surprise = torch.where(
@@ -1424,7 +1433,10 @@ class HippocampalSharpWaveReplay(nn.Module):
 
             tgt_safe = torch.where(tgt_fin, tgt_pad, torch.zeros_like(tgt_pad))
             lat_fin = torch.isfinite(lat_in).all(dim=-1)
-            lat_safe = torch.where(torch.isfinite(lat_in), lat_in, torch.zeros_like(lat_in))
+            lat_safe = HRRModernHopfieldMemory._rms_cap_val(
+                torch.where(torch.isfinite(lat_in), lat_in, torch.zeros_like(lat_in)),
+                max_rms=8.0,
+            )
             ctx_safe = torch.where(torch.isfinite(ctx_2d), ctx_2d, torch.zeros_like(ctx_2d))
 
             surp_in = surprise.detach().to(device=device, dtype=calc_dtype)
@@ -1447,10 +1459,9 @@ class HippocampalSharpWaveReplay(nn.Module):
             else:
                 rpe_s = rpe_in.abs().mean()
                 rpe_s = torch.where(torch.isfinite(rpe_s), rpe_s, torch.zeros_like(rpe_s))
-                tgt_mag = (
-                    tgt_safe.to(dtype=calc_dtype).abs().sum(dim=-1)
-                    / tgt_fin.to(dtype=calc_dtype).sum(dim=-1).clamp_min(1.0)
-                )
+                tgt_mag = tgt_safe.to(dtype=calc_dtype).abs().sum(dim=-1) / tgt_fin.to(
+                    dtype=calc_dtype
+                ).sum(dim=-1).clamp_min(1.0)
                 rpe_vec = rpe_s + tgt_mag * 50.0
 
             asset_valid = tgt_fin.any(dim=-1) & lat_fin
@@ -1468,14 +1479,8 @@ class HippocampalSharpWaveReplay(nn.Module):
                 )
 
             asset_prio = surp_vec + rpe_vec + 1e-3
-            sel_score = torch.where(
-                asset_valid, asset_prio, torch.full_like(asset_prio, -1e9)
-            )
-            k_req = (
-                min(4, max(1, self.capacity // 2))
-                if top_k is None
-                else max(1, int(top_k))
-            )
+            sel_score = torch.where(asset_valid, asset_prio, torch.full_like(asset_prio, -1e9))
+            k_req = min(4, max(1, self.capacity // 2)) if top_k is None else max(1, int(top_k))
             k_sel = min(k_req, n_assets, self.capacity)
             _, top_idx = torch.topk(sel_score, k=k_sel, dim=0)
 
@@ -1499,7 +1504,10 @@ class HippocampalSharpWaveReplay(nn.Module):
 
             tgt_safe = torch.where(tgt_fin, tgt_pad, torch.zeros_like(tgt_pad))
             lat_fin = torch.isfinite(lat_in).all()
-            lat_safe = torch.where(torch.isfinite(lat_in), lat_in, torch.zeros_like(lat_in))
+            lat_safe = HRRModernHopfieldMemory._rms_cap_val(
+                torch.where(torch.isfinite(lat_in), lat_in, torch.zeros_like(lat_in)),
+                max_rms=8.0,
+            )
             ctx_safe = torch.where(torch.isfinite(ctx_1d), ctx_1d, torch.zeros_like(ctx_1d))
 
             surp_s = surprise.detach().to(device=device, dtype=calc_dtype).mean()
@@ -1580,7 +1588,10 @@ class HippocampalSharpWaveReplay(nn.Module):
         # Snapshot BPTT multi-sesión: evita error in-place cuando `step_matured` muta buffers (#141)
         p_filled = self.proto_filled.clone() if torch.is_grad_enabled() else self.proto_filled
         p_prio = self.proto_priority.clone() if torch.is_grad_enabled() else self.proto_priority
-        p_lat = self.proto_latent.clone() if torch.is_grad_enabled() else self.proto_latent
+        p_lat = HRRModernHopfieldMemory._rms_cap_val(
+            self.proto_latent.clone() if torch.is_grad_enabled() else self.proto_latent,
+            max_rms=8.0,
+        )
         p_ctx = self.proto_context.clone() if torch.is_grad_enabled() else self.proto_context
         p_tgt = self.proto_target.clone() if torch.is_grad_enabled() else self.proto_target
         p_tmask = (
@@ -1714,7 +1725,9 @@ class HippocampalSharpWaveReplay(nn.Module):
         device, dtype = h.device, h.dtype
         calc_dtype = _stable_calc_dtype(dtype)
         filled = self.proto_filled.to(device=device)
-        protos = self.proto_latent.to(device=device, dtype=dtype)
+        protos = HRRModernHopfieldMemory._rms_cap_val(
+            self.proto_latent.to(device=device, dtype=dtype), max_rms=8.0
+        )
         prios = self.proto_priority.to(device=device, dtype=calc_dtype)
         # Snapshot BPTT multi-sesión: evita crash in-place cuando `step_matured` muta SWR (#141)
         if torch.is_grad_enabled():
@@ -1929,9 +1942,7 @@ def _run_holographic_3l_zero_sync(
     device, dtype = mod_tokens.device, mod_tokens.dtype
     calc_dtype = _stable_calc_dtype(dtype)
     mask_bool = modality_mask.to(device=device) > 0.5
-    present_tokens = torch.where(
-        mask_bool.unsqueeze(-1), mod_tokens, torch.zeros_like(mod_tokens)
-    )
+    present_tokens = torch.where(mask_bool.unsqueeze(-1), mod_tokens, torch.zeros_like(mod_tokens))
 
     p_ab = torch.softmax(hb.membership_logits.to(device=device, dtype=calc_dtype), dim=-1).to(
         dtype=dtype
@@ -2037,7 +2048,9 @@ def _run_hrr_lookup_zero_sync(
     k_q = _encode_hrr_key_unitary(h_in, regime_key=regime_key)
     filled = hrr.slot_filled.to(device=device)
     keys = hrr.slot_keys.to(device=device, dtype=calc_dtype)
-    vals = hrr.slot_vals.to(device=device, dtype=calc_dtype)
+    vals = HRRModernHopfieldMemory._rms_cap_val(
+        hrr.slot_vals.to(device=device, dtype=calc_dtype), max_rms=2.0
+    )
     traces_d = hrr.traces.to(device=device, dtype=h_in.dtype)
     if torch.is_grad_enabled():
         filled = filled.clone()
@@ -2085,20 +2098,52 @@ def _store_hrr_zero_sync(
     use_unitary_fhrr: bool = False,
 ) -> torch.Tensor:
     """Almacena 2 prototipos comprimidos (invariantes a `N`) por sesión sin sobrescribir todo."""
+    q_raw = query.detach()
+    v_raw = value.detach()
+    row_ok = torch.isfinite(q_raw).all(dim=-1) & torch.isfinite(v_raw).all(dim=-1)
+    ctx_ok = torch.ones((), device=q_raw.device, dtype=torch.bool)
+    if regime_key is not None:
+        ctx_ok = ctx_ok & torch.isfinite(regime_key.detach()).all()
+    if return_signal is not None and return_signal.shape[0] == q_raw.shape[0]:
+        ctx_ok = ctx_ok & torch.isfinite(return_signal.detach()).all()
+    batch_ok = (row_ok.all() & ctx_ok).to(device=hrr.slot_keys.device, dtype=torch.bool)
+
+    q_safe = torch.where(row_ok.unsqueeze(-1), q_raw, torch.zeros_like(q_raw))
+    reg_safe = (
+        torch.where(
+            torch.isfinite(regime_key.detach()),
+            regime_key.detach(),
+            torch.zeros_like(regime_key.detach()),
+        )
+        if regime_key is not None
+        else None
+    )
     k_enc = (
-        _encode_hrr_key_unitary(query.detach(), regime_key=regime_key)
+        _encode_hrr_key_unitary(q_safe, regime_key=reg_safe)
         if use_unitary_fhrr
-        else hrr._encode_key(query.detach(), regime_key=regime_key)
+        else hrr._encode_key(q_safe, regime_key=reg_safe)
     )
     k_det = k_enc.to(device=hrr.slot_keys.device, dtype=hrr.slot_keys.dtype)
-    v_det = value.detach().to(device=hrr.slot_vals.device, dtype=hrr.slot_vals.dtype)
+    v_det = HRRModernHopfieldMemory._rms_cap_val(
+        torch.where(row_ok.unsqueeze(-1), v_raw, torch.zeros_like(v_raw)).to(
+            device=hrr.slot_vals.device, dtype=hrr.slot_vals.dtype
+        ),
+        max_rms=2.0,
+    )
 
     # 2 prototipos equivariantes por sesión (evita que N=2600 borre las 64 ranuras cada día!)
     proto_k_mean = F.normalize(k_det.mean(dim=0, keepdim=True), dim=-1, eps=1e-6)
     proto_v_mean = v_det.mean(dim=0, keepdim=True)
     if return_signal is not None and return_signal.shape[0] == k_det.shape[0]:
-        sig = return_signal.detach().to(device=k_det.device, dtype=k_det.dtype)
-        w_dir = torch.softmax(sig * 20.0, dim=0).unsqueeze(-1)
+        sig_raw = return_signal.detach().to(device=k_det.device, dtype=k_det.dtype).reshape(-1)
+        sig_fin = torch.isfinite(sig_raw)
+        sig_safe = torch.where(sig_fin, sig_raw, torch.zeros_like(sig_raw))
+        # Scale-normalize extreme signals BEFORE *20.0 so `2e38 * 20.0` never overflows FP32
+        sig_max = sig_safe.abs().amax()
+        sig_scale = torch.where(sig_max > 1.0, sig_max, torch.ones_like(sig_max))
+        sig_scaled = sig_safe / sig_scale
+        logits_dir = torch.clamp(sig_scaled * 20.0, -50.0, 50.0)
+        w_dir = torch.softmax(logits_dir, dim=0).unsqueeze(-1)
         proto_k_dir = F.normalize((w_dir * k_det).sum(dim=0, keepdim=True), dim=-1, eps=1e-6)
         proto_v_dir = (w_dir * v_det).sum(dim=0, keepdim=True)
         k_write = torch.cat([proto_k_mean, proto_k_dir], dim=0)
@@ -2106,18 +2151,34 @@ def _store_hrr_zero_sync(
     else:
         k_write = proto_k_mean
         v_write = proto_v_mean
+    v_write = HRRModernHopfieldMemory._rms_cap_val(v_write, max_rms=2.0)
 
     n_in = min(k_write.shape[0], hrr.max_slots)
     proto = proto_k_mean.squeeze(0)
-    for idx, dec in enumerate(hrr.trace_decays):
-        hrr.traces[idx].mul_(dec).add_(proto * (1.0 - dec))
+    k_in = k_write[:n_in]
+    v_in = v_write[:n_in]
+    # Atomic session commit: ALL traces, ALL slots, and write_ptr succeed or skip together!
+    cand_traces = [
+        hrr.traces[idx] * dec + proto * (1.0 - dec) for idx, dec in enumerate(hrr.trace_decays)
+    ]
+    all_traces_ok = torch.stack([torch.isfinite(ct).all() for ct in cand_traces]).all()
+    all_ok = (
+        batch_ok
+        & torch.isfinite(proto).all()
+        & torch.isfinite(k_in).all()
+        & torch.isfinite(v_in).all()
+        & all_traces_ok
+    )
+    for idx, next_tr in enumerate(cand_traces):
+        hrr.traces[idx].copy_(torch.where(all_ok, next_tr, hrr.traces[idx]))
 
     offsets = torch.arange(n_in, device=hrr.slot_keys.device, dtype=torch.long)
     indices = (offsets + hrr.write_ptr) % hrr.max_slots
-    hrr.slot_keys[indices] = k_write[:n_in]
-    hrr.slot_vals[indices] = v_write[:n_in]
-    hrr.slot_filled.index_fill_(0, indices, True)
-    hrr.write_ptr.copy_((hrr.write_ptr + n_in) % hrr.max_slots)
+    hrr.slot_keys[indices] = torch.where(all_ok, k_in, hrr.slot_keys[indices])
+    hrr.slot_vals[indices] = torch.where(all_ok, v_in, hrr.slot_vals[indices])
+    hrr.slot_filled[indices] = hrr.slot_filled[indices] | all_ok
+    next_ptr = (hrr.write_ptr + n_in) % hrr.max_slots
+    hrr.write_ptr.copy_(torch.where(all_ok, next_ptr, hrr.write_ptr))
     return hrr.slot_filled.sum().to(dtype=query.dtype)
 
 
@@ -2216,9 +2277,7 @@ def _run_high_snr_moe_zero_sync(
             b_bias = b_bias.clone()
         logits = logits + b_bias.unsqueeze(0)
         probs_c = (
-            _sparsemax(logits, dim=-1)
-            if moe.mode == "sparsemax"
-            else torch.softmax(logits, dim=-1)
+            _sparsemax(logits, dim=-1) if moe.mode == "sparsemax" else torch.softmax(logits, dim=-1)
         )
 
     probs = probs_c.to(dtype=h_dtype)
@@ -2226,10 +2285,9 @@ def _run_high_snr_moe_zero_sync(
         torch.einsum("nd,edf->nef", h, moe.routed_w1.to(dtype=h_dtype))
         + moe.routed_b1.to(dtype=h_dtype).unsqueeze(0)
     )
-    r_all = (
-        torch.einsum("nef,efd->ned", r_hid, moe.routed_w2.to(dtype=h_dtype))
-        + moe.routed_b2.to(dtype=h_dtype).unsqueeze(0)
-    )
+    r_all = torch.einsum("nef,efd->ned", r_hid, moe.routed_w2.to(dtype=h_dtype)) + moe.routed_b2.to(
+        dtype=h_dtype
+    ).unsqueeze(0)
     r_out = torch.einsum("ne,ned->nd", probs, r_all)
 
     g = torch.sigmoid(moe.mix_gate.to(device=device, dtype=dtype))
@@ -2242,9 +2300,7 @@ def _run_high_snr_moe_zero_sync(
 class _ModalityEncoder(nn.Module):
     """Codificador multimodal compacto con normalización y activación SiLU."""
 
-    def __init__(
-        self, in_dim: int, hidden_dim: int, *, norm_kind: str = "layernorm"
-    ) -> None:
+    def __init__(self, in_dim: int, hidden_dim: int, *, norm_kind: str = "layernorm") -> None:
         super().__init__()
         norm_layer: nn.Module = (
             nn.LayerNorm(in_dim)
@@ -2380,16 +2436,12 @@ class StandaloneHolographicBrainModel(nn.Module):
         )
         self.fusion_proj = nn.Linear(2 * d, d)
         self.fusion_norm: nn.Module = (
-            nn.LayerNorm(d)
-            if nk == "layernorm"
-            else build_norm_layer(nk, d)  # type: ignore[arg-type]
+            nn.LayerNorm(d) if nk == "layernorm" else build_norm_layer(nk, d)  # type: ignore[arg-type]
         )
 
         # 3) Módulos Neuro-IA de Frontera gobernados por los flags de ablación
         self.dendritic = (
-            DendriticCompartmentLayer(
-                d, config.context_dim, n_branches=config.n_dendritic_branches
-            )
+            DendriticCompartmentLayer(d, config.context_dim, n_branches=config.n_dendritic_branches)
             if config.use_dendritic
             else None
         )
@@ -2453,9 +2505,7 @@ class StandaloneHolographicBrainModel(nn.Module):
         )
 
         # 5) Codificación Predictiva Contractiva weight-tied (`1..3`, tope duro `4`)
-        self.pc_cycle = _ContractivePredictiveCodingCycle(
-            d, lipschitz_bound=config.lipschitz_bound
-        )
+        self.pc_cycle = _ContractivePredictiveCodingCycle(d, lipschitz_bound=config.lipschitz_bound)
         self.register_buffer("layer_precision", torch.ones(d, dtype=torch.float32))
         self.register_buffer("pc_err_var_ema", torch.ones(d, dtype=torch.float32))
         self.register_buffer(
@@ -2782,8 +2832,8 @@ class StandaloneHolographicBrainModel(nn.Module):
         moe_loads: list[torch.Tensor] = []
 
         calc_dtype = _stable_calc_dtype(dtype)
-        pi_inv_det = (
-            1.0 / precision_pi.detach().to(device=device, dtype=calc_dtype).clamp(0.25, 1.0)
+        pi_inv_det = 1.0 / precision_pi.detach().to(device=device, dtype=calc_dtype).clamp(
+            0.25, 1.0
         )
         if pi_inv_det.ndim == 1:
             pi_inv_det = pi_inv_det.unsqueeze(0)
@@ -2802,9 +2852,7 @@ class StandaloneHolographicBrainModel(nn.Module):
                 moe_entropies.append(m_ent)
                 moe_loads.append(m_loads)
 
-            h_cand, pc_err = self.pc_cycle(
-                x0, h_in, precision_pi, cached_weights=cached_pc
-            )
+            h_cand, pc_err = self.pc_cycle(x0, h_in, precision_pi, cached_weights=cached_pc)
             pc_errors.append(pc_err.norm(dim=-1).mean())
             if self.active_inference_pi is not None:
                 raw_err = pc_err.detach().to(dtype=calc_dtype) * pi_inv_det
@@ -2901,12 +2949,8 @@ class StandaloneHolographicBrainModel(nn.Module):
         pi_diag_mean = ai_pi_diag.get(
             "pi_mean", layer_pi_snap.mean().to(device=device, dtype=dtype)
         )
-        pi_diag_min = ai_pi_diag.get(
-            "pi_min", layer_pi_snap.min().to(device=device, dtype=dtype)
-        )
-        pi_diag_max = ai_pi_diag.get(
-            "pi_max", layer_pi_snap.max().to(device=device, dtype=dtype)
-        )
+        pi_diag_min = ai_pi_diag.get("pi_min", layer_pi_snap.min().to(device=device, dtype=dtype))
+        pi_diag_max = ai_pi_diag.get("pi_max", layer_pi_snap.max().to(device=device, dtype=dtype))
         pi_diag_std = ai_pi_diag.get(
             "pi_std", layer_pi_snap.std(unbiased=False).to(device=device, dtype=dtype)
         )
@@ -3012,9 +3056,7 @@ class StandaloneHolographicBrainModel(nn.Module):
             if matured_ic is None:
                 yc = torch.where(fin_pair, y1_p - y1_p.sum() / pair_cnt, torch.zeros_like(y1))
                 pc = torch.where(fin_pair, p1_p - p1_p.sum() / pair_cnt, torch.zeros_like(p1))
-                ic_raw = (yc * pc).sum() / (
-                    yc.norm().clamp_min(1e-6) * pc.norm().clamp_min(1e-6)
-                )
+                ic_raw = (yc * pc).sum() / (yc.norm().clamp_min(1e-6) * pc.norm().clamp_min(1e-6))
                 ic_val = torch.where(
                     pair_cnt > 1.5, ic_raw, torch.zeros((), device=device, dtype=calc_dtype)
                 )
@@ -3140,9 +3182,7 @@ class StandaloneHolographicBrainModel(nn.Module):
             sq_c = last_pc_sq.detach().to(
                 device=self.pc_err_var_ema.device, dtype=self.pc_err_var_ema.dtype
             )
-            sq_safe = torch.where(
-                torch.isfinite(sq_c), sq_c.clamp(1e-6, 1e4), self.pc_err_var_ema
-            )
+            sq_safe = torch.where(torch.isfinite(sq_c), sq_c.clamp(1e-6, 1e4), self.pc_err_var_ema)
             self.pc_err_var_ema.mul_(0.9).add_(0.1 * sq_safe)
             var_ema = self.pc_err_var_ema.clamp_min(1e-6)
             from .blackwell_fp32_kernels_v2 import deterministic_median

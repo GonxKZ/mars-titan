@@ -913,6 +913,7 @@ def test_adaptive_convergence_overfit_gap_erank_collapse_and_safety_cap() -> Non
     assert float(out_ov["peak_train_val_gap"]) == pytest.approx(0.105, abs=1e-6)
 
     # (2) eRank collapse guard -> immediate erank_collapse_guard protecting pre-collapse weights
+    #     strictly when stagnant/degrading past min_epochs (NEVER while actively improving!).
     ctrl_er = AdaptiveLearningConvergenceController(
         AdaptiveConvergenceConfig(
             min_epochs=2,
@@ -924,13 +925,20 @@ def test_adaptive_convergence_overfit_gap_erank_collapse_and_safety_cap() -> Non
     )
     r1 = ctrl_er.step_epoch(val_rank_ic=0.04, erank=32.0, hidden_dim=64)
     assert r1["should_stop"] is False
+    # Improving epoch (`0.04 -> 0.05`) resets collapse strikes even with low erank_ratio!
     r2 = ctrl_er.step_epoch(val_rank_ic=0.05, erank=4.0, hidden_dim=64)
     assert r2["should_stop"] is False
+    assert ctrl_er.erank_collapse_strikes == 0
+    # Two consecutive stagnant low-rank epochs past min_epochs -> erank_collapse_guard fires!
     r3 = ctrl_er.step_epoch(val_rank_ic=0.04, erank=3.0, hidden_dim=64)
-    assert r3["should_stop"] is True
-    assert r3["stop_reason"] == "erank_collapse_guard"
-    assert r3["overfit_blocked"] is True
-    assert r3["restore_best_val_or_ema"] is True
+    assert r3["should_stop"] is False
+    assert ctrl_er.erank_collapse_strikes == 1
+    r4 = ctrl_er.step_epoch(val_rank_ic=0.03, erank=2.5, hidden_dim=64)
+    assert r4["should_stop"] is True
+    assert r4["stop_reason"] == "erank_collapse_guard"
+    assert r4["overfit_blocked"] is True
+    assert r4["restore_best_val_or_ema"] is True
+    assert r4["best_val_epoch"] == 2
 
     # (3) Continuously improving curve hits max_epochs_safety_cap + NaN safety
     ctrl_cap = AdaptiveLearningConvergenceController(

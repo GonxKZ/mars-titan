@@ -590,11 +590,11 @@ class MCJEPAPretrainerV12(nn.Module):
             *(p.data for p in self.target_layers.parameters()),
             self.target_loop_embeds.data,
         ]
-        safe_src = [
-            torch.where(torch.isfinite(ps), ps, pt)
-            for pt, ps in zip(tgt_params, src_params, strict=True)
-        ]
-        torch._foreach_lerp_(tgt_params, safe_src, alpha)
+        m_keep = float(self.ema_momentum)
+        for pt, ps in zip(tgt_params, src_params, strict=True):
+            ps_safe = torch.where(torch.isfinite(ps), ps, pt)
+            cand = m_keep * pt + alpha * ps_safe
+            pt.copy_(torch.where(torch.isfinite(cand), cand, pt))
 
     @torch.no_grad()
     def _encode_target(self, x: torch.Tensor) -> torch.Tensor:
@@ -610,6 +610,7 @@ class MCJEPAPretrainerV12(nn.Module):
         x: torch.Tensor,
         *,
         macro: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
         xf = x.float()
         n_assets = int(xf.shape[0])
@@ -618,8 +619,18 @@ class MCJEPAPretrainerV12(nn.Module):
             return {"total_loss": z0, "mc_jepa_loss": z0, "denoise_loss": z0, "infonce_loss": z0}
 
         # 1. Corrupt random subset of input features (bool mask saves 75% mask VRAM & halves allocs)
-        f_mask_b = torch.rand_like(xf) < self.mask_ratio
-        x_corrupt = torch.where(f_mask_b, torch.randn_like(xf).mul_(0.15), xf)
+        if generator is not None:
+            f_mask_b = (
+                torch.rand(xf.shape, device=xf.device, dtype=xf.dtype, generator=generator)
+                < self.mask_ratio
+            )
+            noise = torch.randn(
+                xf.shape, device=xf.device, dtype=xf.dtype, generator=generator
+            ).mul_(0.15)
+        else:
+            f_mask_b = torch.rand_like(xf) < self.mask_ratio
+            noise = torch.randn_like(xf).mul_(0.15)
+        x_corrupt = torch.where(f_mask_b, noise, xf)
 
         # 2. Online masked encoding vs EMA unmasked target encoding
         z_online = self.online_net.encode_trunk(x_corrupt)  # [N, D]
@@ -657,7 +668,10 @@ class MCJEPAPretrainerV12(nn.Module):
         with torch.no_grad():
             c_tg = self.online_net.cascade(u_target, exo=macro)["e_alpha"]
         k_sub = min(256, n_assets)
-        idx = torch.randperm(n_assets, device=xf.device)[:k_sub]
+        if generator is not None:
+            idx = torch.randperm(n_assets, device=xf.device, generator=generator)[:k_sub]
+        else:
+            idx = torch.randperm(n_assets, device=xf.device)[:k_sub]
         q_i = F.normalize(c_on[idx], dim=-1, eps=1e-6)
         k_i = F.normalize(c_tg[idx], dim=-1, eps=1e-6)
         sim = (q_i @ k_i.T) / 0.15

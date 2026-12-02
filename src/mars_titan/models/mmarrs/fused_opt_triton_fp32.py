@@ -110,8 +110,38 @@ class _PinnedStagingRing:
     def copy_i64(self, vals: Sequence[int], dst_dev: Tensor) -> None:
         idx = self._acquire_slot()
         pin = self._slots[idx]
+        expected_elems = int(pin.numel())
+        if len(vals) != expected_elems:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_i64 length mismatch: got {len(vals)}, "
+                f"expected {expected_elems}"
+            )
+        if pin.dtype != torch.int64 or dst_dev.dtype != torch.int64:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_i64 dtype mismatch: dst={dst_dev.dtype} "
+                f"vs pin={pin.dtype} (expected torch.int64)"
+            )
+        if dst_dev.shape != pin.shape:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_i64 shape mismatch: dst={tuple(dst_dev.shape)} "
+                f"vs pin={tuple(pin.shape)}"
+            )
+        expected_bytes = expected_elems * int(pin.element_size())
+        dst_bytes = int(dst_dev.numel()) * int(dst_dev.element_size())
+        if dst_bytes != expected_bytes:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_i64 dst byte-size mismatch: "
+                f"{dst_bytes} != {expected_bytes}"
+            )
         buf = array.array("Q", vals)
-        ctypes.memmove(pin.data_ptr(), buf.buffer_info()[0], len(vals) * 8)
+        buf_ptr, buf_len = buf.buffer_info()
+        src_nbytes = int(buf_len) * int(buf.itemsize)
+        if buf.itemsize != 8 or int(buf_len) != expected_elems or src_nbytes != expected_bytes:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_i64 buffer byte-size mismatch: "
+                f"src={src_nbytes} (len={buf_len}, itemsize={buf.itemsize}) != {expected_bytes}"
+            )
+        ctypes.memmove(pin.data_ptr(), buf_ptr, src_nbytes)
         stream = torch.cuda.current_stream(dst_dev.device)
         dst_dev.copy_(pin, non_blocking=True)
         self._events[idx].record(stream)
@@ -121,8 +151,38 @@ class _PinnedStagingRing:
     def copy_f32(self, vals: Sequence[float], dst_dev: Tensor) -> None:
         idx = self._acquire_slot()
         pin = self._slots[idx]
+        expected_elems = int(pin.numel())
+        if len(vals) != expected_elems:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_f32 length mismatch: got {len(vals)}, "
+                f"expected {expected_elems}"
+            )
+        if pin.dtype != torch.float32 or dst_dev.dtype != torch.float32:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_f32 dtype mismatch: dst={dst_dev.dtype} "
+                f"vs pin={pin.dtype} (expected torch.float32)"
+            )
+        if dst_dev.shape != pin.shape:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_f32 shape mismatch: dst={tuple(dst_dev.shape)} "
+                f"vs pin={tuple(pin.shape)}"
+            )
+        expected_bytes = expected_elems * int(pin.element_size())
+        dst_bytes = int(dst_dev.numel()) * int(dst_dev.element_size())
+        if dst_bytes != expected_bytes:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_f32 dst byte-size mismatch: "
+                f"{dst_bytes} != {expected_bytes}"
+            )
         buf = array.array("f", vals)
-        ctypes.memmove(pin.data_ptr(), buf.buffer_info()[0], len(vals) * 4)
+        buf_ptr, buf_len = buf.buffer_info()
+        src_nbytes = int(buf_len) * int(buf.itemsize)
+        if buf.itemsize != 4 or int(buf_len) != expected_elems or src_nbytes != expected_bytes:
+            raise ValueError(
+                f"_PinnedStagingRing.copy_f32 buffer byte-size mismatch: "
+                f"src={src_nbytes} (len={buf_len}, itemsize={buf.itemsize}) != {expected_bytes}"
+            )
+        ctypes.memmove(pin.data_ptr(), buf_ptr, src_nbytes)
         stream = torch.cuda.current_stream(dst_dev.device)
         dst_dev.copy_(pin, non_blocking=True)
         self._events[idx].record(stream)
@@ -210,6 +270,7 @@ if HAS_FUSED_OPT_TRITON:
         lrsum_ptrs_ptr,
         hp_lr_ptr,
         hp_wu_ptr,
+        hp_polyak_lr_ptr,
         red_gw_ptr,
         red_ww_ptr,
         red_gg_ptr,
@@ -281,11 +342,13 @@ if HAS_FUSED_OPT_TRITON:
 
             lr_base = tl.load(hp_lr_ptr + gid, mask=m, other=0.0)
             wu = tl.load(hp_wu_ptr + gid, mask=m, other=0.0)
+            polyak_lr_base = tl.load(hp_polyak_lr_ptr + gid, mask=m, other=0.0)
 
             step_next = step_val + 1.0
             t_safe = tl.maximum(step_next, 1.0)
             sched = tl.where(wu > 0.0, tl.minimum(t_safe / tl.maximum(wu, 1.0), 1.0), 1.0)
             lr_t = lr_base * sched
+            polyak_lr_t = tl.maximum(lr_base, polyak_lr_base) * sched
 
             t64 = t_safe.to(tl.float64)
             bc_m = tl.maximum(1.0 - tl.exp(t64 * log_beta_m_f64), 1e-8)
@@ -293,7 +356,7 @@ if HAS_FUSED_OPT_TRITON:
             bc_m_inv = (1.0 / bc_m).to(tl.float32)
             bc_v_sqrt_inv = (1.0 / tl.sqrt(bc_v)).to(tl.float32)
 
-            lr_sq = lr_t * lr_t
+            lr_sq = polyak_lr_t * polyak_lr_t
             lrsum_next = lrsum_val + lr_sq
             c_t = tl.minimum(tl.maximum(lr_sq / tl.maximum(lrsum_next, 1e-20), 0.0), 1.0)
 
@@ -391,8 +454,8 @@ if HAS_FUSED_OPT_TRITON:
                     u_eff = u_eff + wd * z_prev
 
             z_new = z_prev - lr_t * u_eff
-            x_new = x_prev + c_t * (z_new - x_prev)
-            y_new = z_new + beta1 * (x_new - z_new)
+            x_new = (1.0 - c_t) * x_prev + c_t * z_new
+            y_new = (1.0 - beta1) * z_new + beta1 * x_new
             tl.store(z_ptr + offs, z_new, mask=mask)
             tl.store(x_ptr + offs, x_new, mask=mask)
             tl.store(p_ptr + offs, y_new, mask=mask)
@@ -475,8 +538,8 @@ if HAS_FUSED_OPT_TRITON:
                 u_eff = u_eff + wd * z_prev
 
         z_new = z_prev - lr_t * u_eff
-        x_new = x_prev + c_t * (z_new - x_prev)
-        y_new = z_new + beta1 * (x_new - z_new)
+        x_new = (1.0 - c_t) * x_prev + c_t * z_new
+        y_new = (1.0 - beta1) * z_new + beta1 * x_new
         tl.store(z_ptr + offs, z_new, mask=mask)
         tl.store(x_ptr + offs, x_new, mask=mask)
         tl.store(p_ptr + offs, y_new, mask=mask)
@@ -870,7 +933,7 @@ def _build_cog_topo(
         group_ids=_i32(list(group_ids)),
         tile_tid=_i32(tile_tids),
         tile_off=_i32(tile_offs),
-        hp_dev=torch.empty((3, n_groups), dtype=torch.float32, device=dev),
+        hp_dev=torch.empty((4, n_groups), dtype=torch.float32, device=dev),
         red_f64=torch.empty((3, n_t), dtype=torch.float64, device=dev),
         phi_sum=torch.empty((n_t,), dtype=torch.float32, device=dev),
         global_bad=torch.empty((1,), dtype=torch.int32, device=dev),
@@ -878,7 +941,7 @@ def _build_cog_topo(
         dummy_scalar=torch.zeros((1,), dtype=torch.int32, device=dev),
         scalars=torch.empty((6, n_t), dtype=torch.float32, device=dev),
         g_ring=_PinnedStagingRing((n_t,), dtype=torch.int64),
-        hp_ring=_PinnedStagingRing((3, n_groups), dtype=torch.float32),
+        hp_ring=_PinnedStagingRing((4, n_groups), dtype=torch.float32),
         last_g_ptrs=tuple(g_ptrs_l),
     )
 
@@ -908,9 +971,37 @@ def fused_cautious_orthograd_step_triton(
     max_scale: float,
     found_inf: Tensor | None = None,
     ext_global_ok: Tensor | None = None,
+    group_polyak_lrs: Sequence[float] | None = None,
+    lr_mult_t: Tensor | None = None,
+    wd_mult_t: Tensor | None = None,
 ) -> None:
     """Execute full `CautiousOrthoGrad` step across all bucket tensors in 4–5 CUDA launches."""
     import math
+    import numbers
+
+    n_t = len(ps)
+    n_g = len(group_lrs)
+    if n_g <= 0:
+        raise ValueError(f"group_lrs must be non-empty, got {n_g}")
+    if len(group_wds) != n_g or len(group_warmups) != n_g:
+        raise ValueError(
+            f"Group hyperparam length mismatch: lrs={n_g}, wds={len(group_wds)}, "
+            f"warmups={len(group_warmups)}"
+        )
+    if group_polyak_lrs is not None and len(group_polyak_lrs) != n_g:
+        raise ValueError(
+            f"group_polyak_lrs length mismatch: got {len(group_polyak_lrs)}, expected {n_g}"
+        )
+    if len(group_ids) != n_t or len(ortho_flags) != n_t:
+        raise ValueError(
+            f"Per-tensor metadata length mismatch: ps={n_t}, group_ids={len(group_ids)}, "
+            f"ortho_flags={len(ortho_flags)}"
+        )
+    for gid in group_ids:
+        if isinstance(gid, bool) or not isinstance(gid, numbers.Integral):
+            raise ValueError(f"group_ids entries must be strict integers, got {gid!r}")
+        if int(gid) < 0 or int(gid) >= n_g:
+            raise ValueError(f"group_ids contains out-of-range index {gid!r} for n_groups={n_g}")
 
     topo_key = (
         dev,
@@ -952,8 +1043,9 @@ def fused_cautious_orthograd_step_triton(
         topo.g_ring.copy_i64(cur_g_ptrs, topo.g_ptrs)
         topo.last_g_ptrs = cur_g_ptrs
 
-    # Update group hyperparams only when LR / WD / warmup changed (1 single 48-byte H2D DMA!)
-    hp_flat = tuple(group_lrs) + tuple(group_wds) + tuple(group_warmups)
+    # Update group hyperparams only when LR / WD / warmup / polyak_lr changed (1 single H2D DMA!)
+    eff_polyak_lrs = tuple(group_polyak_lrs) if group_polyak_lrs is not None else tuple(group_lrs)
+    hp_flat = tuple(group_lrs) + tuple(group_wds) + tuple(group_warmups) + eff_polyak_lrs
     if hp_flat != topo.last_hparams:
         topo.hp_ring.copy_f32(hp_flat, topo.hp_dev)
         topo.last_hparams = hp_flat
@@ -980,6 +1072,18 @@ def fused_cautious_orthograd_step_triton(
         num_warps=8,
     )
 
+    # Optional 0-sync device-side WSD warmdown LR/WD multipliers (keep polyak_lr unscaled!)
+    hp_lr_eff = (
+        (topo.hp_dev[0] * lr_mult_t.detach().to(device=dev, dtype=torch.float32)).contiguous()
+        if lr_mult_t is not None
+        else topo.hp_dev[0]
+    )
+    hp_wd_eff = (
+        (topo.hp_dev[1] * wd_mult_t.detach().to(device=dev, dtype=torch.float32)).contiguous()
+        if wd_mult_t is not None
+        else topo.hp_dev[1]
+    )
+
     # Pass 1b: Global ok + OrthoGrad/Schedule-Free scalars + step/lr_sum commit (1 launch!)
     fi_t = (
         found_inf.to(device=dev, dtype=torch.float32).reshape(())
@@ -997,8 +1101,9 @@ def fused_cautious_orthograd_step_triton(
         topo.ortho_flags,
         topo.step_ptrs,
         topo.lrsum_ptrs,
-        topo.hp_dev[0],
+        hp_lr_eff,
         topo.hp_dev[2],
+        topo.hp_dev[3],
         topo.red_f64[0],
         topo.red_f64[1],
         topo.red_f64[2],
@@ -1033,7 +1138,7 @@ def fused_cautious_orthograd_step_triton(
         topo.numels,
         topo.ortho_flags,
         topo.group_ids,
-        topo.hp_dev[1],
+        hp_wd_eff,
         topo.g_ok_buf,
         topo.scalars[0],
         topo.scalars[1],
@@ -1066,7 +1171,7 @@ def fused_cautious_orthograd_step_triton(
             topo.numels,
             topo.ortho_flags,
             topo.group_ids,
-            topo.hp_dev[1],
+            hp_wd_eff,
             topo.g_ok_buf,
             topo.scalars[0],
             topo.scalars[1],
@@ -1275,6 +1380,23 @@ def fused_factored_cautious_adamw_step_triton(
 ) -> None:
     """Execute full `FactoredCautiousAdamWFP32` step across dense + 2D factored tensors."""
     import math
+    import numbers
+
+    n_t = len(ps)
+    n_g = len(group_lrs)
+    if n_g <= 0:
+        raise ValueError(f"group_lrs must be non-empty, got {n_g}")
+    if len(group_wds) != n_g:
+        raise ValueError(f"Group hyperparam length mismatch: lrs={n_g}, wds={len(group_wds)}")
+    if len(group_ids) != n_t:
+        raise ValueError(
+            f"Per-tensor metadata length mismatch: ps={n_t}, group_ids={len(group_ids)}"
+        )
+    for gid in group_ids:
+        if isinstance(gid, bool) or not isinstance(gid, numbers.Integral):
+            raise ValueError(f"group_ids entries must be strict integers, got {gid!r}")
+        if int(gid) < 0 or int(gid) >= n_g:
+            raise ValueError(f"group_ids contains out-of-range index {gid!r} for n_groups={n_g}")
 
     topo_key = (
         dev,

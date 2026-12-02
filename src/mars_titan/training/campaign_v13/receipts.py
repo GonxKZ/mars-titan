@@ -11,10 +11,13 @@ import contextlib
 import functools
 import hashlib
 import json
+import numbers
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from mars_titan.training.campaign_v13.jobs import PRE_2024_DAY_LIMIT
 from mars_titan.training.campaign_v13.telemetry import _json_safe
@@ -93,21 +96,197 @@ def code_fingerprint(repo_root: str | None = None) -> dict[str, Any]:
     return dict(sha256=combined, git_sha=git_sha, git_dirty=dirty, files=files)
 
 
+def _extract_strict_pre2024_day(raw: Any, *, label: str) -> int:
+    """Validate one strictly integral, finite, uniform pre-2024 day value across all elements."""
+    if isinstance(raw, bool):
+        raise RuntimeError(f"SEAL VIOLATION ({label}): boolean day value {raw!r}")
+    if isinstance(raw, numbers.Integral):
+        dv = int(raw)
+        if dv >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): day={dv} >= {PRE_2024_DAY_LIMIT}")
+        return dv
+    if isinstance(raw, float):
+        raise RuntimeError(f"SEAL VIOLATION ({label}): float day value {raw!r}")
+    if hasattr(raw, "detach") and hasattr(raw, "numel") and hasattr(raw, "dtype"):
+        if int(raw.numel()) == 0:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): empty tensor")
+        dt_s = str(raw.dtype)
+        if dt_s not in (
+            "torch.int64",
+            "torch.int32",
+            "torch.int16",
+            "torch.int8",
+            "torch.uint8",
+        ):
+            raise RuntimeError(f"SEAL VIOLATION ({label}): non-integral tensor dtype={dt_s}")
+        flat = raw.detach().reshape(-1)
+        dv_max = int(flat.max().item())
+        dv_min = int(flat.min().item())
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): day={dv_max} >= {PRE_2024_DAY_LIMIT}")
+        if dv_min != dv_max:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): mixed session days [{dv_min}, {dv_max}]")
+        return dv_max
+    if isinstance(raw, np.ndarray):
+        if raw.size == 0:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): empty ndarray")
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+            raise RuntimeError(f"SEAL VIOLATION ({label}): non-integral ndarray dtype={raw.dtype}")
+        dv_max = int(np.max(raw))
+        dv_min = int(np.min(raw))
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): day={dv_max} >= {PRE_2024_DAY_LIMIT}")
+        if dv_min != dv_max:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): mixed session days [{dv_min}, {dv_max}]")
+        return dv_max
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): empty sequence")
+        vals: list[int] = []
+        for elem in raw:
+            if isinstance(elem, bool) or not isinstance(elem, numbers.Integral):
+                raise RuntimeError(f"SEAL VIOLATION ({label}): non-integral element {elem!r}")
+            vals.append(int(elem))
+        dv_max = max(vals)
+        dv_min = min(vals)
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): day={dv_max} >= {PRE_2024_DAY_LIMIT}")
+        if dv_min != dv_max:
+            raise RuntimeError(f"SEAL VIOLATION ({label}): mixed session days [{dv_min}, {dv_max}]")
+        return dv_max
+    raise RuntimeError(
+        f"SEAL VIOLATION ({label}): invalid day value {raw!r} ({type(raw).__name__})"
+    )
+
+
 def _day_of(session: Mapping[str, Any]) -> int:
-    day = session.get("day_int")
-    if day is None:
-        raise RuntimeError("SEAL CHECK FAILED: a session has no day_int")
-    if hasattr(day, "reshape"):
-        return int(day.reshape(-1)[0])
-    return int(day)
+    found: int | None = None
+    for key in ("day_int", "session_day"):
+        val = session.get(key)
+        if val is not None:
+            dv = _extract_strict_pre2024_day(val, label=key)
+            if found is not None and dv != found:
+                raise RuntimeError(
+                    f"SEAL VIOLATION: conflicting day_int={found} != session_day={dv}"
+                )
+            found = dv
+    if found is None:
+        raise RuntimeError("SEAL CHECK FAILED: a session has no day_int/session_day")
+    return found
+
+
+def is_trusted_lazy_session_store(sessions: Any) -> bool:
+    """True ONLY for exact immutable mmap `SessionSequence`/`SessionStore`/`PrefetchSessions`.
+
+    Never trusts arbitrary `list` subclasses or custom objects defining `day_ints()`.
+    """
+    from mars_titan.models.mmarrs.pareto_v12_sota import _is_trusted_lazy_session_sequence
+
+    return bool(_is_trusted_lazy_session_sequence(sessions))
 
 
 def _days_of(sessions: Any) -> list[int]:
-    """Day of every session; lazy stores answer from their index without rebuilding sessions."""
-    reader = getattr(sessions, "day_ints", None)
-    if callable(reader):
-        return [int(day) for day in reader()]
+    """Day of every session; ONLY trusted immutable mmap stores may use the `day_ints` index."""
+    if is_trusted_lazy_session_store(sessions):
+        raw_attr = sessions.day_ints
+        raw_days = raw_attr() if callable(raw_attr) else raw_attr
+        out: list[int] = []
+        for d in raw_days:
+            if isinstance(d, bool) or not isinstance(d, numbers.Integral):
+                raise RuntimeError(f"SEAL VIOLATION: non-integral lazy day_int={d!r}")
+            dv = int(d)
+            if dv >= PRE_2024_DAY_LIMIT:
+                raise RuntimeError(
+                    f"SEAL VIOLATION: lazy day_int={dv} >= {PRE_2024_DAY_LIMIT} (2024-01-01)"
+                )
+            out.append(dv)
+        return out
+    if hasattr(sessions, "__len__") and hasattr(sessions, "__getitem__"):
+        return [_day_of(sessions[idx]) for idx in range(int(len(sessions)))]
     return [_day_of(s) for s in sessions]
+
+
+def verify_npz_pre2024(npz_path: Path) -> int:
+    """Fail-closed `< 2024-01-01` validation on cached canonical NPZ artifacts before reuse."""
+    p = Path(npz_path)
+    with np.load(p, allow_pickle=False) as z:
+        files = set(z.files)
+        for pred_k, day_k in (
+            ("cal_pred", "cal_day"),
+            ("ev_pred", "ev_day"),
+            ("cal_y", "cal_day"),
+            ("ev_y", "ev_day"),
+            ("pred", "day"),
+        ):
+            if pred_k in files:
+                p_arr = np.asarray(z[pred_k])
+                n_pred = int(p_arr.shape[0]) if p_arr.ndim >= 1 else int(p_arr.size)
+                if n_pred > 0:
+                    if day_k not in files:
+                        raise RuntimeError(
+                            f"SEAL VIOLATION in cached NPZ {p.name!r}: missing {day_k}"
+                        )
+                    d_arr = np.asarray(z[day_k])
+                    if d_arr.ndim != 1 or int(d_arr.shape[0]) != n_pred:
+                        raise RuntimeError(
+                            f"SEAL VIOLATION in cached NPZ {p.name!r}: "
+                            f"{day_k} shape={d_arr.shape} != {pred_k} rows={n_pred}"
+                        )
+        day_keys = [
+            k
+            for k in sorted(files)
+            if k
+            in (
+                "cal_day",
+                "ev_day",
+                "day",
+                "days",
+                "date",
+                "dates",
+                "val_day",
+                "train_day",
+                "session_dates",
+                "day_int",
+                "session_day",
+            )
+            or k.endswith(("_day", "_days", "_date", "_dates"))
+        ]
+        if not day_keys:
+            raise RuntimeError(
+                f"SEAL VIOLATION in cached NPZ {p.name!r}: missing required day array"
+            )
+        max_day = 0
+        for dk in day_keys:
+            arr = np.asarray(z[dk])
+            if arr.ndim != 1:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: non-1D shape={arr.shape}"
+                )
+            if arr.size == 0:
+                continue
+            if np.issubdtype(arr.dtype, np.datetime64):
+                if bool(np.isnat(arr).any()):
+                    raise RuntimeError(f"SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: NaT dates")
+                _dt_unit = np.datetime_data(arr.dtype)[0]
+                if _dt_unit in ("Y", "M", "W", "D") and bool(
+                    (arr >= np.datetime64("2024-01-01", _dt_unit)).any()
+                ):
+                    raise RuntimeError(
+                        f"SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: date >= 2024-01-01"
+                    )
+                arr = arr.astype("datetime64[D]").astype(np.int64)
+            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: non-integral dtype={arr.dtype}"
+                )
+            d_max = int(np.max(arr))
+            if d_max >= PRE_2024_DAY_LIMIT:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: "
+                    f"max day={d_max} >= {PRE_2024_DAY_LIMIT} (2024-01-01)"
+                )
+            max_day = max(max_day, d_max)
+        return max_day
 
 
 def verify_splits(splits: Mapping[str, Any], *, market: str) -> dict[str, Any]:
@@ -126,7 +305,16 @@ def verify_splits(splits: Mapping[str, Any], *, market: str) -> dict[str, Any]:
                 raise RuntimeError(
                     f"SEAL VIOLATION in {name}: day_int={day} >= {PRE_2024_DAY_LIMIT} (2024-01-01)"
                 )
-        for session in (sessions[0], sessions[-1]) if len(sessions) else ():
+        if len(sessions):
+            if hasattr(sessions, "__getitem__"):
+                edge_sessions = (sessions[0], sessions[-1])
+            elif callable(getattr(sessions, "get", None)):
+                edge_sessions = (sessions.get(0), sessions.get(len(sessions) - 1))
+            else:
+                edge_sessions = ()
+        else:
+            edge_sessions = ()
+        for session in edge_sessions:
             for key, value in session.items():
                 dtype = getattr(value, "dtype", None)
                 is_float = getattr(value, "is_floating_point", None)

@@ -253,8 +253,6 @@ class CausalWeightEMA:
         self.buffer_shadow: dict[str, torch.Tensor] = {}
         self._buffer_backup: dict[str, torch.Tensor] = {}
         self._is_swapped: bool = False
-        self.num_updates: int = 0
-        self.swa_count: int = 0
 
         for name, param in self.model.named_parameters():
             if param.requires_grad and param.is_floating_point():
@@ -263,41 +261,131 @@ class CausalWeightEMA:
             if buf.is_floating_point() and name.endswith(("expert_bias", "last_load_frac")):
                 self.buffer_shadow[name] = buf.detach().to(dtype=torch.float32).clone()
 
-    @torch.no_grad()
-    def update(self, step_idx: int | None = None) -> None:
-        """Update FP32 shadow weights + routing buffers strictly without host syncs (NaN-safe)."""
-        cur_step = self.num_updates if step_idx is None else int(step_idx)
-        use_swa = self.mode == "swa" or (
-            self.mode == "hybrid_wsd_swa" and cur_step >= self.swa_start_step
-        )
-
-        if use_swa:
-            alpha = 1.0 / float(self.swa_count + 1)
-            self.swa_count += 1
+        cnt_dev = torch.device("cpu")
+        for t in self.shadow.values():
+            cnt_dev = t.device
+            break
         else:
-            eff_decay = self.decay
-            if self.use_warmup_decay:
-                eff_decay = min(
-                    self.decay, float(1 + self.num_updates) / float(10 + self.num_updates)
-                )
-            alpha = 1.0 - eff_decay
+            for t in self.buffer_shadow.values():
+                cnt_dev = t.device
+                break
+        # Device-resident step counters so rejected (`found_inf=True`) steps never advance
+        # EMA warmup decay or SWA averaging counts, with ZERO inner-loop host syncs.
+        self._num_updates_t: torch.Tensor = torch.zeros((), device=cnt_dev, dtype=torch.int64)
+        self._swa_count_t: torch.Tensor = torch.zeros((), device=cnt_dev, dtype=torch.int64)
 
+    @property
+    def num_updates(self) -> int:
+        return int(self._num_updates_t)
+
+    @num_updates.setter
+    def num_updates(self, value: int) -> None:
+        self._num_updates_t.fill_(max(0, int(value)))
+
+    @property
+    def swa_count(self) -> int:
+        return int(self._swa_count_t)
+
+    @swa_count.setter
+    def swa_count(self, value: int) -> None:
+        self._swa_count_t.fill_(max(0, int(value)))
+
+    @torch.no_grad()
+    def update(
+        self,
+        step_idx: int | torch.Tensor | None = None,
+        *,
+        found_inf: torch.Tensor | None = None,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> None:
+        """Update FP32 shadow weights + routing buffers strictly without host syncs (NaN-safe).
+
+        - Optional `found_inf` 0-D bool tensor leaves shadow, buffer_shadow, AND EMA/SWA step
+          counters bit-exact unchanged on skipped non-finite steps (0 host syncs).
+        - Uses explicit convex combination `(1 - alpha) * sh + alpha * p_safe` gated by
+          `torch.where(ok_b & isfinite(cand), cand, sh)` instead of `lerp_(..., 0)` so extreme
+          finite endpoints (`±2e38`) never evaluate `0 * Inf = NaN` on rollback or update.
+        - Optional `optimizer`: for ScheduleFree optimizers (`ScheduleFreeMuonOptimizer`,
+          `CautiousOrthoGradOptimizerWrapper`) storing Polyak iterate `state[p]["x"]`, averages
+          the smooth `x_t` iterate rather than the oscillating primal training iterate `y_t`.
+        """
+        cnt_dev = self._num_updates_t.device
+        if found_inf is not None:
+            ok_cnt = (~found_inf).to(device=cnt_dev, dtype=torch.bool).reshape(())
+        else:
+            ok_cnt = torch.ones((), device=cnt_dev, dtype=torch.bool)
+
+        if step_idx is None:
+            cur_step_t = self._num_updates_t
+        elif isinstance(step_idx, torch.Tensor):
+            cur_step_t = step_idx.detach().to(device=cnt_dev, dtype=torch.int64).reshape(())
+        else:
+            cur_step_t = torch.full((), int(step_idx), device=cnt_dev, dtype=torch.int64)
+
+        if self.mode == "swa":
+            use_swa_t = torch.ones((), device=cnt_dev, dtype=torch.bool)
+        elif self.mode == "hybrid_wsd_swa":
+            use_swa_t = cur_step_t >= int(self.swa_start_step)
+        else:
+            use_swa_t = torch.zeros((), device=cnt_dev, dtype=torch.bool)
+
+        alpha_swa_t = 1.0 / (self._swa_count_t.to(dtype=torch.float32) + 1.0)
+        if self.use_warmup_decay:
+            nu_f = self._num_updates_t.to(dtype=torch.float32)
+            eff_decay_t = ((1.0 + nu_f) / (10.0 + nu_f)).clamp_max(float(self.decay))
+            alpha_ema_t = 1.0 - eff_decay_t
+        else:
+            alpha_ema_t = torch.full(
+                (), 1.0 - float(self.decay), device=cnt_dev, dtype=torch.float32
+            )
+        alpha_cnt_t = torch.where(use_swa_t, alpha_swa_t, alpha_ema_t).clamp(0.0, 1.0)
+
+        gate_by_dev: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {
+            cnt_dev: (ok_cnt, alpha_cnt_t)
+        }
+
+        def _dev_gate(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+            cached = gate_by_dev.get(dev)
+            if cached is None:
+                cached = (
+                    ok_cnt.to(device=dev, dtype=torch.bool),
+                    alpha_cnt_t.to(device=dev, dtype=torch.float32),
+                )
+                gate_by_dev[dev] = cached
+            return cached
+
+        opt_state = optimizer.state if optimizer is not None else None
         for name, param in self.model.named_parameters():
             if name not in self.shadow:
                 continue
-            p_fp32 = param.detach().to(dtype=torch.float32)
-            # Zero-sync elementwise finite guard: non-finite weights never poison shadow state!
+            src_p = param
+            if opt_state is not None:
+                st_p = opt_state.get(param)
+                if isinstance(st_p, Mapping):
+                    x_it = st_p.get("x")
+                    if isinstance(x_it, torch.Tensor) and x_it.shape == param.shape:
+                        src_p = x_it
             sh = self.shadow[name]
+            ok_d, a_d = _dev_gate(sh.device)
+            p_fp32 = src_p.detach().to(device=sh.device, dtype=torch.float32)
             p_safe = torch.where(torch.isfinite(p_fp32), p_fp32, sh)
-            sh.lerp_(p_safe, alpha)
+            # Convex combination avoids `b - a` FP32 overflow at `±2e38` and `0 * Inf` on reject.
+            cand = torch.where(a_d >= 1.0, p_safe, (1.0 - a_d) * sh + a_d * p_safe)
+            sh.copy_(torch.where(ok_d & torch.isfinite(cand), cand, sh))
         for name, buf in self.model.named_buffers():
             if name not in self.buffer_shadow:
                 continue
-            b_fp32 = buf.detach().to(dtype=torch.float32)
             b_sh = self.buffer_shadow[name]
+            ok_d, a_d = _dev_gate(b_sh.device)
+            b_fp32 = buf.detach().to(device=b_sh.device, dtype=torch.float32)
             b_safe = torch.where(torch.isfinite(b_fp32), b_fp32, b_sh)
-            b_sh.lerp_(b_safe, alpha)
-        self.num_updates += 1
+            b_cand = torch.where(a_d >= 1.0, b_safe, (1.0 - a_d) * b_sh + a_d * b_safe)
+            b_sh.copy_(torch.where(ok_d & torch.isfinite(b_cand), b_cand, b_sh))
+
+        self._swa_count_t.copy_(
+            torch.where(ok_cnt & use_swa_t, self._swa_count_t + 1, self._swa_count_t)
+        )
+        self._num_updates_t.copy_(torch.where(ok_cnt, self._num_updates_t + 1, self._num_updates_t))
 
     @torch.no_grad()
     def swap_to_ema(self) -> None:
@@ -342,7 +430,16 @@ class CausalWeightEMA:
         finally:
             self.restore()
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self, *, to_cpu: bool = False) -> dict[str, Any]:
+        if to_cpu:
+            cpu_dev = torch.device("cpu")
+            sh_out = {k: v.detach().to(device=cpu_dev, copy=True) for k, v in self.shadow.items()}
+            buf_out = {
+                k: v.detach().to(device=cpu_dev, copy=True) for k, v in self.buffer_shadow.items()
+            }
+        else:
+            sh_out = {k: v.clone() for k, v in self.shadow.items()}
+            buf_out = {k: v.clone() for k, v in self.buffer_shadow.items()}
         return dict(
             kind="causal_weight_ema",
             num_updates=int(self.num_updates),
@@ -350,8 +447,8 @@ class CausalWeightEMA:
             decay=float(self.decay),
             mode=str(self.mode),
             swa_start_step=int(self.swa_start_step),
-            shadow={k: v.clone() for k, v in self.shadow.items()},
-            buffer_shadow={k: v.clone() for k, v in self.buffer_shadow.items()},
+            shadow=sh_out,
+            buffer_shadow=buf_out,
         )
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -396,8 +493,9 @@ class CausalWeightEMA:
             )
         bsh_in: Mapping[str, Any] = bsh_raw or {}
 
-        # Atomic pass 2: cast to FP32 on source device and validate shape + finiteness BEFORE any
-        # H2D transfer (catches FP64 1e40 -> FP32 inf on CPU with 0 CUDA host syncs!).
+        # Atomic pass 2: validate dtype family (reject complex/bool/non-float BEFORE casting!)
+        # and FP32 representability + shape BEFORE any H2D transfer (0 CUDA host syncs!).
+        fp32_max = float(torch.finfo(torch.float32).max)
         validated_sh: list[tuple[str, torch.Tensor]] = []
         dev_fin_flags: list[torch.Tensor] = []
         for k, raw_t in sh_in.items():
@@ -405,6 +503,13 @@ class CausalWeightEMA:
                 raise ValueError(
                     f"Non-tensor entry in CausalWeightEMA shadow[{k!r}]: {type(raw_t).__name__}"
                 )
+            if raw_t.is_complex() or not raw_t.is_floating_point():
+                raise ValueError(f"Invalid dtype {raw_t.dtype} in CausalWeightEMA shadow[{k!r}]")
+            if raw_t.device.type == "cpu" and raw_t.numel() > 0:
+                if not bool(torch.isfinite(raw_t).all()) or bool((raw_t.abs() > fp32_max).any()):
+                    raise ValueError(
+                        f"Nonfinite or FP32-overflowing tensor in CausalWeightEMA shadow[{k!r}]"
+                    )
             t_fp32 = raw_t.detach().to(dtype=torch.float32)
             if t_fp32.device.type == "cpu":
                 if not bool(torch.isfinite(t_fp32).all()):
@@ -427,6 +532,16 @@ class CausalWeightEMA:
                     f"Non-tensor entry in CausalWeightEMA buffer_shadow[{k!r}]: "
                     f"{type(raw_b).__name__}"
                 )
+            if raw_b.is_complex() or not raw_b.is_floating_point():
+                raise ValueError(
+                    f"Invalid dtype {raw_b.dtype} in CausalWeightEMA buffer_shadow[{k!r}]"
+                )
+            if raw_b.device.type == "cpu" and raw_b.numel() > 0:
+                if not bool(torch.isfinite(raw_b).all()) or bool((raw_b.abs() > fp32_max).any()):
+                    raise ValueError(
+                        f"Nonfinite or FP32-overflowing tensor in CausalWeightEMA "
+                        f"buffer_shadow[{k!r}]"
+                    )
             b_fp32 = raw_b.detach().to(dtype=torch.float32)
             if b_fp32.device.type == "cpu":
                 if not bool(torch.isfinite(b_fp32).all()):
@@ -588,35 +703,127 @@ class HiddenRankFloorRegularizer(nn.Module):
         has_enough = n_eff >= 2.0
 
         h_clean = torch.where(m.unsqueeze(-1), h, torch.zeros_like(h))
-        mu = h_clean.sum(dim=0, keepdim=True) / n_eff.clamp_min(1.0)
-        h_c = torch.where(m.unsqueeze(-1), h_clean - mu, torch.zeros_like(h_clean))
-
         denom = (n_eff - 1.0).clamp_min(1.0)
-        var_d = (h_c * h_c).sum(dim=0) / denom
-        std_d = torch.sqrt(var_d.clamp_min(0.0) + self.eps)
-        var_loss_raw = F.relu(self.std_floor - std_d).mean()
 
-        # O(N*D^2) / O(D^2) feature covariance (ZERO N x N matrix, zero eye_mask alloc!)
-        cov = (h_c.transpose(0, 1) @ h_c) / denom
-        diag = cov.diagonal()
-        cov_sq_sum = cov.square().sum()
-        cov_off_sq = (cov_sq_sum - diag.square().sum()).clamp_min(0.0)
-        cov_loss_raw = cov_off_sq / float(max(dim, 1))
+        # Midpoint shift `h_mid = 0.5*h_min + 0.5*h_max` BEFORE scaling/centering eliminates
+        # catastrophic FP32 cancellation on large DC offsets (e.g. `2e6 + 0.5*orth`) while
+        # remaining mathematically overflow-proof even at `[-FLT_MAX, +FLT_MAX]`!
+        pos_inf = torch.full_like(h_clean, float("inf"))
+        neg_inf = torch.full_like(h_clean, float("-inf"))
+        h_min_raw = torch.where(m.unsqueeze(-1), h_clean, pos_inf).amin(dim=0)
+        h_max_raw = torch.where(m.unsqueeze(-1), h_clean, neg_inf).amax(dim=0)
+        h_min = torch.where(
+            has_enough & torch.isfinite(h_min_raw), h_min_raw, torch.zeros_like(h_min_raw)
+        )
+        h_max = torch.where(
+            has_enough & torch.isfinite(h_max_raw), h_max_raw, torch.zeros_like(h_max_raw)
+        )
+        h_mid = (h_min.detach() * 0.5 + h_max.detach() * 0.5).unsqueeze(0)
+        h_shift = torch.where(m.unsqueeze(-1), h_clean - h_mid, torch.zeros_like(h_clean))
 
-        # Zero-sync spectral participation rank: (sum lambda_i)^2 / (sum lambda_i^2) in [1, D]
-        tr_c = diag.clamp_min(0.0).sum()
-        tr_c2 = cov_sq_sum.clamp_min(1e-12)
-        part_rank = torch.where(has_enough, (tr_c * tr_c) / tr_c2, zero)
+        # Per-column normalization of shifted deviations prevents FP32 overflow at
+        # `a in [1e12, 1e38]`, underflow at `a in [1e-35, 1e-8]`, and cross-column masking!
+        s_col_raw = h_clean.detach().abs().amax(dim=0)
+        s_shift_raw = h_shift.detach().abs().amax(dim=0)
+        s_shift_safe = torch.where(s_shift_raw > 0.0, s_shift_raw, torch.ones_like(s_shift_raw))
+        h_n_col = h_shift / s_shift_safe.unsqueeze(0)
+        mu_n_col = h_n_col.sum(dim=0, keepdim=True) / n_eff.clamp_min(1.0)
+        h_cn_col = torch.where(m.unsqueeze(-1), h_n_col - mu_n_col, torch.zeros_like(h_n_col))
 
-        var_loss = torch.where(has_enough, var_loss_raw, zero)
-        cov_loss = torch.where(has_enough, cov_loss_raw, zero)
+        s_col_spread = h_cn_col.detach().abs().amax(dim=0)
+        # `0.5 * s_col_spread <= 1.0` ALWAYS (since `h_n_col in [-1, 1]`), so `col_mag_half`
+        # NEVER overflows FP32 even on asymmetric `(3e38, 3e38, 3e38, -3e38)` (`spread = 1.5`)!
+        col_mag_half = (0.5 * s_col_spread) * s_shift_safe
+        col_overflow = (~torch.isfinite(col_mag_half)) | (col_mag_half > 0.5e30)
+        col_mag = torch.where(col_overflow, torch.full_like(col_mag_half, 1e30), 2.0 * col_mag_half)
+        scale_col = col_mag.clamp_min(1.0)
+        inv_spread = torch.where(
+            s_col_spread > 0.0,
+            1.0 / s_col_spread.clamp_min(1e-30),
+            torch.zeros_like(s_col_spread),
+        )
+        col_factor = torch.where((col_mag >= 1.0) | col_overflow, inv_spread, s_shift_safe)
+        h_col = h_cn_col * col_factor.unsqueeze(0)
+
+        eps_u = ((float(self.eps) / scale_col) / scale_col).clamp_min(1e-30)
+        var_u = (h_col * h_col).sum(dim=0) / denom
+        std_u = torch.sqrt(var_u.clamp_min(0.0) + eps_u)
+        # Gate variance-floor gradient BEFORE scaling by `scale_col` so columns whose FP32 spread
+        # exceeds `std_floor` (or overflows to Inf) NEVER evaluate `0 * Inf = NaN` in backward!
+        below_floor = (~col_overflow) & ((std_u.detach() * scale_col) < float(self.std_floor))
+        scale_col_var = torch.where(below_floor, scale_col, torch.ones_like(scale_col))
+        std_d_var = std_u * scale_col_var
+        var_loss_raw = torch.where(
+            below_floor, F.relu(self.std_floor - std_d_var), torch.zeros_like(std_u)
+        ).mean()
+        std_d = torch.where(col_overflow, torch.full_like(std_u, 1e30), std_u * scale_col)
+
+        # Bounded, overflow-free O(N*D^2)/O(D^2) covariance penalty:
+        # Normalizes exploding columns by `max(std_d, 1.0)` and removes the diagonal directly
+        # via `diag_embed` (NEVER `cov_sq_sum - diag_sq_sum`, avoiding `Inf - Inf = NaN`).
+        cov_scale_u = torch.maximum(std_u.detach(), 1.0 / scale_col)
+        h_cov = h_col / cov_scale_u.unsqueeze(0)
+        cov_reg = (h_cov.transpose(0, 1) @ h_cov) / denom
+        cov_off = cov_reg - torch.diag_embed(cov_reg.diagonal())
+        cov_loss_raw = cov_off.square().sum() / float(max(dim, 1))
+
+        # Zero-sync, exact scale-invariant spectral participation rank:
+        #   PR = (tr C)^2 / ||C||_F^2 = 1 / ||C / tr(C)||_F^2 in [1, D]
+        # Mask out constant / ±1-ULP FP32 quantization-noise columns using exact per-column FP32
+        # ULP (`nextafter(s_col_raw, +inf) - s_col_raw`) compared against the TRUE overflow-free
+        # half-spread `0.5 * h_max - 0.5 * h_min` over active rows (`* 0.5` is bit-exact in
+        # IEEE-754 binary FP32 and never overflows even at `±FLT_MAX`!):
+        #   - Skewed ±1-ULP `[2e6+0.125]*7 + [2e6-0.125]`: `half_spread = 0.125 <= 1.05*0.125` -> 0!
+        #   - `2e6 + 0.25*orth` (±2 ULPs): `half_spread = 0.25 > 0.13125` -> KEPT (`PR = 2.0`)!
+        #   - `(3e38, 3e38, 3e38, -3e38)`: `half_spread = 3e38 > 1.05*col_ulp` -> KEPT (0 overflow)!
+        half_fmax = float(torch.finfo(torch.float32).max) * 0.5
+        s_ulp_in = torch.where(s_col_raw > half_fmax, s_col_raw * 0.5, s_col_raw)
+        col_ulp_base = torch.nextafter(s_ulp_in, torch.full_like(s_ulp_in, float("inf"))) - s_ulp_in
+        col_ulp = torch.where(s_col_raw > half_fmax, col_ulp_base * 2.0, col_ulp_base)
+        h_half_spread = (0.5 * h_max.detach()) - (0.5 * h_min.detach())
+        half_noise_floor = torch.maximum(1.05 * col_ulp, 0.5e-12 * s_col_raw)
+        col_active = (
+            (s_shift_raw > 0.0)
+            & torch.isfinite(h_half_spread)
+            & torch.isfinite(half_noise_floor)
+            & (h_half_spread > half_noise_floor)
+        )
+        active_shift_max = torch.where(
+            col_active, s_shift_raw, torch.zeros_like(s_shift_raw)
+        ).amax()
+        active_shift_safe = torch.where(
+            active_shift_max > 0.0, active_shift_max, torch.ones_like(active_shift_max)
+        )
+        h_cn_active = torch.where(
+            col_active.unsqueeze(0),
+            h_cn_col.detach() * (s_shift_safe / active_shift_safe).unsqueeze(0),
+            torch.zeros_like(h_cn_col),
+        )
+        s_cn = h_cn_active.abs().amax()
+        has_spread = has_enough & col_active.any() & torch.isfinite(s_cn) & (s_cn > 0.0)
+        s_cn_safe = torch.where(has_spread, s_cn, torch.ones_like(s_cn))
+        h_u = h_cn_active / s_cn_safe
+        cov_u = (h_u.transpose(0, 1) @ h_u) / denom
+        tr_u = cov_u.diagonal().clamp_min(0.0).sum()
+        has_energy = has_spread & torch.isfinite(tr_u) & (tr_u > 1e-12)
+        safe_tr_u = torch.where(has_energy, tr_u, torch.ones_like(tr_u))
+        cov_unit = cov_u / safe_tr_u
+        unit_sq_sum = cov_unit.square().sum()
+        part_rank_raw = (1.0 / unit_sq_sum.clamp_min(1e-12)).clamp(1.0, float(max(dim, 1)))
+        part_rank = torch.where(has_energy & torch.isfinite(part_rank_raw), part_rank_raw, zero)
+
+        var_loss = torch.where(has_enough & torch.isfinite(var_loss_raw), var_loss_raw, zero)
+        cov_loss = torch.where(has_enough & torch.isfinite(cov_loss_raw), cov_loss_raw, zero)
         total = self.w_var * var_loss + self.w_cov * cov_loss
+        mean_std_raw = std_d.mean()
 
         return dict(
             total=total,
             var_loss=var_loss,
             cov_loss=cov_loss,
-            mean_std=torch.where(has_enough, std_d.mean(), zero).detach(),
+            mean_std=torch.where(
+                has_enough & torch.isfinite(mean_std_raw), mean_std_raw, zero
+            ).detach(),
             participation_rank=part_rank.detach(),
             active_rows=n_eff.detach(),
             n_rows_total=torch.full((), float(n_rows), device=dev, dtype=torch.float32),
@@ -823,28 +1030,34 @@ class CrossSectionalJEPAPretrainer(nn.Module):
         )
 
     @torch.no_grad()
-    def update_target_ema(self, momentum: float | None = None) -> None:
+    def update_target_ema(
+        self,
+        momentum: float | None = None,
+        *,
+        found_inf: torch.Tensor | None = None,
+    ) -> None:
         """Zero-sync FP32 EMA update of target encoder from online context encoder."""
         m = self.ema_momentum if momentum is None else float(momentum)
         alpha = 1.0 - max(0.0, min(0.99999, m))
         tgt_params = [p.data for p in self.target_encoder.parameters()]
         ctx_params = [p.detach() for p in self.context_encoder.parameters()]
-        if tgt_params and all(
-            pt.dtype == pc.dtype == torch.float32 and pt.device == pc.device
-            for pt, pc in zip(tgt_params, ctx_params, strict=True)
-        ):
-            # Zero-sync NaN-safe fused multi-tensor EMA update: non-finite context weights
-            # leave target elements untouched rather than poisoning target_encoder.
-            safe_ctx = [
-                torch.where(torch.isfinite(pc), pc, pt)
-                for pt, pc in zip(tgt_params, ctx_params, strict=True)
-            ]
-            torch._foreach_lerp_(tgt_params, safe_ctx, alpha)
-            return
+        ok_by_dev: dict[torch.device, torch.Tensor] = {}
         for p_t, p_c in zip(tgt_params, ctx_params, strict=True):
-            p_c_f = p_c.float()
-            p_safe = torch.where(torch.isfinite(p_c_f), p_c_f, p_t)
-            p_t.lerp_(p_safe.to(dtype=p_t.dtype), alpha)
+            p_t_f = p_t.float()
+            p_c_f = p_c.to(device=p_t.device, dtype=torch.float32)
+            p_safe = torch.where(torch.isfinite(p_c_f), p_c_f, p_t_f)
+            # Explicit convex combination + `torch.where` rollback avoids `b - a` FP32 overflow
+            # and `0 * Inf = NaN` at extreme finite endpoints (`±2e38`).
+            cand = (1.0 - alpha) * p_t_f + alpha * p_safe
+            if found_inf is not None:
+                ok_b = ok_by_dev.get(p_t.device)
+                if ok_b is None:
+                    ok_b = (~found_inf).to(device=p_t.device, dtype=torch.bool).reshape(())
+                    ok_by_dev[p_t.device] = ok_b
+                upd_ok = ok_b & torch.isfinite(cand)
+            else:
+                upd_ok = torch.isfinite(cand)
+            p_t.copy_(torch.where(upd_ok, cand.to(dtype=p_t.dtype), p_t))
 
     def encode_context(
         self,
@@ -1869,7 +2082,7 @@ class AdaptiveConvergenceConfig:
     overfit_gap_patience: int = 2
     overfit_gap_tol: float = 0.025
     overfit_gap_vel_tol: float = 0.002
-    min_erank_ratio: float = 0.05
+    min_erank_ratio: float = 0.0
     erank_patience: int = 2
     icir_weight: float = 0.15
     crps_weight: float = 0.50
@@ -1877,6 +2090,8 @@ class AdaptiveConvergenceConfig:
     min_wd_ratio: float = 0.0
     decay_shape: Literal["linear", "sqrt", "cosine"] = "linear"
     decay_wd_to_zero: bool = True
+    # Appended at end to preserve positional constructor compatibility with pre-V14 callers.
+    min_abs_erank: float = 1.005
 
 
 class AdaptiveLearningConvergenceController:
@@ -1886,9 +2101,12 @@ class AdaptiveLearningConvergenceController:
       1. **Anti-Underfitting Protection:** never stops before `min_epochs`, respects a transient
          grokking grace window when training loss is still descending steeply without overfit gap
          divergence, and refuses to stop while `val` composite score is improving.
-      2. **Anti-Overfitting Gate + Representation Rank Floor:** tracks `train - val` generalization
-         gap expansion velocity (`overfit_gap_patience`, `overfit_gap_tol`) and optional spectral
-         participation rank (`eRank`) collapse floor (`min_erank_ratio`).
+      2. **Anti-Overfitting Gate + Representation Rank Floor:** tracks post-warmup `train - val`
+         generalization gap expansion velocity (`overfit_gap_patience`, `overfit_gap_tol`) and
+         dimension-invariant spectral participation rank (`eRank`) degenerate collapse floor
+         (`min_abs_erank`, plus optional relative `min_erank_ratio`), strictly gated on validation
+         stagnation (`not improved` and `not is_best`) so healthy cross-sectional Neural Collapse
+         (`erank in [1.02, 4.5]` across `D = 256..4096`) never false-stops an improving run.
       3. **Plateau / Overfit-Triggered Phase-2 WSD Warmdown:** transitions smoothly into
          `warmdown_epochs` decaying `lr -> min_lr_ratio` and `weight_decay -> 0.0` STRICTLY on
          `base_wd > 0` param groups (`wd == 0` groups stay strictly `0.0`), while accumulating
@@ -1920,7 +2138,8 @@ class AdaptiveLearningConvergenceController:
         overfit_gap_patience: int = 2,
         overfit_gap_tol: float = 0.025,
         overfit_gap_vel_tol: float = 0.002,
-        min_erank_ratio: float = 0.05,
+        min_erank_ratio: float = 0.0,
+        min_abs_erank: float = 1.005,
         erank_patience: int = 2,
         icir_weight: float = 0.15,
         crps_weight: float = 0.50,
@@ -1944,6 +2163,7 @@ class AdaptiveLearningConvergenceController:
                 overfit_gap_tol=float(overfit_gap_tol),
                 overfit_gap_vel_tol=float(overfit_gap_vel_tol),
                 min_erank_ratio=float(min_erank_ratio),
+                min_abs_erank=float(min_abs_erank),
                 erank_patience=int(erank_patience),
                 icir_weight=float(icir_weight),
                 crps_weight=float(crps_weight),
@@ -1961,6 +2181,14 @@ class AdaptiveLearningConvergenceController:
             raise ValueError(f"patience must be >= 1, got {cfg.patience}")
         if cfg.warmdown_epochs < 0:
             raise ValueError(f"warmdown_epochs must be >= 0, got {cfg.warmdown_epochs}")
+        if cfg.overfit_gap_patience < 1:
+            raise ValueError(f"overfit_gap_patience must be >= 1, got {cfg.overfit_gap_patience}")
+        if cfg.erank_patience < 1:
+            raise ValueError(f"erank_patience must be >= 1, got {cfg.erank_patience}")
+        if not math.isfinite(float(cfg.min_erank_ratio)) or float(cfg.min_erank_ratio) < 0.0:
+            raise ValueError(f"min_erank_ratio must be finite >= 0.0, got {cfg.min_erank_ratio}")
+        if not math.isfinite(float(cfg.min_abs_erank)) or float(cfg.min_abs_erank) < 0.0:
+            raise ValueError(f"min_abs_erank must be finite >= 0.0, got {cfg.min_abs_erank}")
         if cfg.decay_shape not in ("linear", "sqrt", "cosine"):
             raise ValueError(f"Unsupported decay_shape={cfg.decay_shape!r}")
 
@@ -1991,12 +2219,18 @@ class AdaptiveLearningConvergenceController:
         self.peak_train_val_gap: float = 0.0
         self.final_train_val_gap: float = 0.0
         self._initial_erank: float | None = None
+        self._policy_version: int = 2
+        self._last_erank: float | None = None
+        self._last_erank_ratio: float | None = None
+        self._last_erank_is_best: bool = False
 
         self.val_trajectory: list[float] = []
         self.epoch_history: list[dict[str, Any]] = []
 
         self._base_lrs: list[float] = []
         self._base_wds: list[float] = []
+        self._bound_optimizer: torch.optim.Optimizer | None = None
+        self._stale_warmdown_cleared: bool = False
         self._last_lr_mult: float = 1.0
         self._last_wd_mult: float = 1.0
 
@@ -2005,6 +2239,7 @@ class AdaptiveLearningConvergenceController:
 
     def register_optimizer(self, optimizer: torch.optim.Optimizer) -> None:
         """Snapshot base LRs & WDs (`wd == 0` groups stay strictly `0.0` through warmdown)."""
+        self._bound_optimizer = optimizer
         self._base_lrs = [float(g.get("lr", 1e-3)) for g in optimizer.param_groups]
         self._base_wds = [float(g.get("weight_decay", 0.0)) for g in optimizer.param_groups]
 
@@ -2025,6 +2260,34 @@ class AdaptiveLearningConvergenceController:
             wd_m = 1.0
         return float(lr_m), float(wd_m)
 
+    def compute_warmdown_multipliers_tensor(
+        self,
+        step_in_warmdown_t: torch.Tensor,
+        total_warmdown_steps: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute device-resident `(lr_mult_t, wd_mult_t)` from accepted-step tensor (0 syncs)."""
+        st_f = step_in_warmdown_t.detach().to(dtype=torch.float32).reshape(())
+        tot = int(total_warmdown_steps)
+        if tot <= 1:
+            prog = torch.ones_like(st_f)
+        else:
+            prog = (st_f / float(tot - 1)).clamp(0.0, 1.0)
+        rem = 1.0 - prog
+        if self.config.decay_shape == "sqrt":
+            raw_lr = 1.0 - torch.sqrt(prog)
+        elif self.config.decay_shape == "cosine":
+            raw_lr = 0.5 * (1.0 + torch.cos(math.pi * prog))
+        else:
+            raw_lr = rem
+        min_lr = float(self.config.min_lr_ratio)
+        lr_m_t = min_lr + (1.0 - min_lr) * raw_lr
+        if self.config.decay_wd_to_zero:
+            min_wd = float(self.config.min_wd_ratio)
+            wd_m_t = min_wd + (1.0 - min_wd) * rem
+        else:
+            wd_m_t = torch.ones_like(st_f)
+        return lr_m_t, wd_m_t
+
     def apply_warmdown_to_optimizer(
         self,
         optimizer: torch.optim.Optimizer,
@@ -2038,7 +2301,12 @@ class AdaptiveLearningConvergenceController:
         for grp, b_lr, b_wd in zip(
             optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
         ):
+            grp.pop("_wd_lr_mult_t", None)
+            grp.pop("_wd_wd_mult_t", None)
             grp["lr"] = b_lr * lr_m
+            # Keep ScheduleFree Polyak averaging weight at `b_lr` during WSD warmdown so decaying
+            # LR by 20x does not freeze `x_t` by 400x!
+            grp["polyak_lr"] = b_lr
             if b_wd > 0.0:
                 grp["weight_decay"] = b_wd * wd_m
             else:
@@ -2059,6 +2327,41 @@ class AdaptiveLearningConvergenceController:
         prog = 1.0 if int(total_warmdown_steps) <= 1 else float(step_in_warmdown) / denom
         return self.apply_warmdown_to_optimizer(optimizer, progress=prog)
 
+    def step_warmdown_optimizer_zero_sync(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        step_in_warmdown_t: torch.Tensor,
+        total_warmdown_steps: int,
+        fallback_step_in_warmdown: int = 0,
+    ) -> None:
+        """Apply exact accepted-step WSD warmdown on device with 0 host syncs.
+
+        Optimizers supporting device-side warmdown multipliers (`_supports_tensor_wd_mult = True`)
+        receive 0-D device tensors `_wd_lr_mult_t` / `_wd_wd_mult_t` driven directly by the
+        accepted-step counter `step_in_warmdown_t` (so rejected steps NEVER advance the decay!).
+        """
+        if not self._base_lrs or len(self._base_lrs) != len(optimizer.param_groups):
+            self.register_optimizer(optimizer)
+        if bool(getattr(optimizer, "_supports_tensor_wd_mult", False)):
+            lr_m_t, wd_m_t = self.compute_warmdown_multipliers_tensor(
+                step_in_warmdown_t, total_warmdown_steps
+            )
+            for grp, b_lr, b_wd in zip(
+                optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
+            ):
+                grp["lr"] = b_lr
+                grp["polyak_lr"] = b_lr
+                grp["weight_decay"] = b_wd if b_wd > 0.0 else 0.0
+                grp["_wd_lr_mult_t"] = lr_m_t
+                grp["_wd_wd_mult_t"] = wd_m_t
+            return
+        self.step_warmdown_optimizer(
+            optimizer,
+            step_in_warmdown=int(fallback_step_in_warmdown),
+            total_warmdown_steps=total_warmdown_steps,
+        )
+
     def apply_linear_warmup_to_optimizer(
         self,
         optimizer: torch.optim.Optimizer,
@@ -2074,7 +2377,10 @@ class AdaptiveLearningConvergenceController:
         for grp, b_lr, b_wd in zip(
             optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
         ):
+            grp.pop("_wd_lr_mult_t", None)
+            grp.pop("_wd_wd_mult_t", None)
             grp["lr"] = b_lr * lr_m
+            grp.pop("polyak_lr", None)
             grp["weight_decay"] = b_wd if b_wd > 0.0 else 0.0
         self._last_lr_mult = lr_m
         self._last_wd_mult = 1.0
@@ -2087,7 +2393,10 @@ class AdaptiveLearningConvergenceController:
         for grp, b_lr, b_wd in zip(
             optimizer.param_groups, self._base_lrs, self._base_wds, strict=True
         ):
+            grp.pop("_wd_lr_mult_t", None)
+            grp.pop("_wd_wd_mult_t", None)
             grp["lr"] = b_lr
+            grp.pop("polyak_lr", None)
             grp["weight_decay"] = b_wd if b_wd > 0.0 else 0.0
         self._last_lr_mult = 1.0
         self._last_wd_mult = 1.0
@@ -2159,58 +2468,104 @@ class AdaptiveLearningConvergenceController:
                 loss_rel_drop = (self.prev_train_loss - tl) / abs(self.prev_train_loss)
             self.prev_train_loss = tl
 
-        # Compute optional effective rank ratio
+        # Compute optional absolute effective rank & relative effective rank ratio
+        eff_erank: float | None = None
+        if erank is not None and math.isfinite(float(erank)):
+            eff_erank = float(erank)
+
         eff_erank_ratio: float | None = None
         if erank_ratio is not None and math.isfinite(float(erank_ratio)):
             eff_erank_ratio = float(erank_ratio)
-        elif erank is not None and math.isfinite(float(erank)):
-            ev = float(erank)
+        elif eff_erank is not None:
             if hidden_dim is not None and int(hidden_dim) > 0:
-                eff_erank_ratio = ev / float(hidden_dim)
+                eff_erank_ratio = eff_erank / float(hidden_dim)
             else:
-                if self._initial_erank is None and ev > 1e-6:
-                    self._initial_erank = ev
-                eff_erank_ratio = ev / max(self._initial_erank or 1.0, 1e-6)
+                if self._initial_erank is None and eff_erank > 1e-6:
+                    self._initial_erank = eff_erank
+                if self._initial_erank is not None:
+                    eff_erank_ratio = eff_erank / max(self._initial_erank, 1e-6)
+                else:
+                    eff_erank_ratio = 0.0 if eff_erank <= 0.0 else eff_erank
+
+        had_accepted_step = steps_in_epoch is None or int(steps_in_epoch) > 0
 
         # Track best checkpoint separately from the last significant (> min_delta) reference so
         # consecutive sub-min_delta improvements that cumulatively exceed min_delta reset patience.
+        # All-rejected epochs (`steps_in_epoch == 0`) NEVER consume or reset plateau patience,
+        # and NEVER mark `is_best` even when `best_val_epoch == 0` after a prior NaN epoch!
         is_best = False
         improved = False
-        if score_finite:
-            if self.best_val_epoch == 0 or val_score > (
-                self._last_significant_score + cfg.min_delta
-            ):
-                improved = True
-                self._last_significant_score = val_score
-                self.no_improve_epochs = 0
+        if had_accepted_step:
+            if score_finite:
+                if self.best_val_epoch == 0:
+                    improved = True
+                    self._last_significant_score = val_score
+                    self.no_improve_epochs = 0
+                elif val_score > (self._last_significant_score + cfg.min_delta):
+                    improved = True
+                    self._last_significant_score = val_score
+                    self.no_improve_epochs = 0
+                else:
+                    self.no_improve_epochs += 1
+
+                if self.best_val_epoch == 0 or val_score > self.best_val_score:
+                    is_best = True
+                    self.best_val_score = val_score
+                    self.best_val_epoch = ep
+                    if gap_val is not None:
+                        self.gap_at_best_val = gap_val
             else:
                 self.no_improve_epochs += 1
 
-            if self.best_val_epoch == 0 or val_score > self.best_val_score:
-                is_best = True
-                self.best_val_score = val_score
-                self.best_val_epoch = ep
-                if gap_val is not None:
-                    self.gap_at_best_val = gap_val
-        else:
-            self.no_improve_epochs += 1
+        if eff_erank is not None:
+            self._last_erank = eff_erank
+        if eff_erank_ratio is not None:
+            self._last_erank_ratio = eff_erank_ratio
+        self._last_erank_is_best = bool(is_best)
 
-        # Track train-val overfit gap expansion velocity
+        # Track train-val overfit gap expansion velocity (strictly post-warmup & non-improving!)
         if gap_val is not None:
             gap_expanding = (
                 gap_velocity > cfg.overfit_gap_vel_tol
                 or (gap_val - self.gap_at_best_val) > cfg.overfit_gap_tol
             )
-            if (not improved) and (gap_val > cfg.overfit_gap_tol) and gap_expanding:
-                self.overfit_gap_strikes += 1
-            elif improved or gap_val <= cfg.overfit_gap_tol:
+            if (
+                ep < self.effective_min_epochs
+                or improved
+                or is_best
+                or gap_val <= cfg.overfit_gap_tol
+            ):
                 self.overfit_gap_strikes = 0
+            elif had_accepted_step and gap_expanding:
+                self.overfit_gap_strikes += 1
             self.prev_train_val_gap = gap_val
+        elif ep < self.effective_min_epochs or improved or is_best:
+            self.overfit_gap_strikes = 0
 
-        # Track representation eRank collapse strikes
-        if eff_erank_ratio is not None and cfg.min_erank_ratio > 0.0:
-            if eff_erank_ratio < cfg.min_erank_ratio:
-                self.erank_collapse_strikes += 1
+        # Track representation eRank collapse strikes:
+        #   - NEVER accumulate during warmup (`ep < self.effective_min_epochs`),
+        #   - NEVER accumulate when validation is actively improving (`improved` or `is_best`),
+        #   - ONLY count when post-warmup, stagnant (`no_improve_epochs >= 1`), an optimizer step
+        #     actually executed, AND representation rank violates the collapse floor.
+        erank_guard_enabled = (cfg.min_abs_erank > 0.0) or (cfg.min_erank_ratio > 0.0)
+        abs_collapsed = cfg.min_abs_erank > 0.0 and (
+            (eff_erank is not None and eff_erank <= cfg.min_abs_erank)
+            or (eff_erank is None and eff_erank_ratio is not None and eff_erank_ratio <= 0.0)
+        )
+        ratio_collapsed = (
+            cfg.min_erank_ratio > 0.0
+            and eff_erank_ratio is not None
+            and eff_erank_ratio < cfg.min_erank_ratio
+        )
+        has_erank_obs = (eff_erank is not None) or (eff_erank_ratio is not None)
+        erank_collapsed = abs_collapsed or ratio_collapsed
+
+        if not erank_guard_enabled or ep < self.effective_min_epochs or improved or is_best:
+            self.erank_collapse_strikes = 0
+        elif has_erank_obs:
+            if erank_collapsed:
+                if had_accepted_step and self.no_improve_epochs >= 1:
+                    self.erank_collapse_strikes += 1
             else:
                 self.erank_collapse_strikes = 0
 
@@ -2226,7 +2581,6 @@ class AdaptiveLearningConvergenceController:
         warmdown_just_started = False
 
         if self.in_warmdown:
-            had_accepted_step = steps_in_epoch is None or int(steps_in_epoch) > 0
             if had_accepted_step:
                 self.warmdown_epochs_completed += 1
                 if optimizer is not None and cfg.warmdown_epochs > 0:
@@ -2252,10 +2606,14 @@ class AdaptiveLearningConvergenceController:
             else:
                 self.phase = "stable"
 
-            # Check immediate eRank collapse guard (past min_epochs)
+            # Check immediate eRank collapse guard (strictly past min_epochs, stagnant & collapsed!)
             if (
                 ep >= self.effective_min_epochs
-                and cfg.min_erank_ratio > 0.0
+                and erank_guard_enabled
+                and erank_collapsed
+                and (not improved)
+                and (not is_best)
+                and self.no_improve_epochs >= 1
                 and self.erank_collapse_strikes >= cfg.erank_patience
             ):
                 self.overfit_blocked = True
@@ -2265,6 +2623,8 @@ class AdaptiveLearningConvergenceController:
             # Check sustained overfit-gap divergence (past min_epochs)
             elif (
                 ep >= self.effective_min_epochs
+                and (not improved)
+                and (not is_best)
                 and self.overfit_gap_strikes >= cfg.overfit_gap_patience
             ):
                 self.overfit_blocked = True
@@ -2283,8 +2643,12 @@ class AdaptiveLearningConvergenceController:
                     self.stop_reason = "max_epochs_safety_cap"
                 else:
                     self.phase = "warmdown"
-            # Check val plateau convergence (ONLY after underfit_cleared!)
-            elif self.underfit_cleared and self.no_improve_epochs >= cfg.patience:
+            # Check val plateau convergence (ONLY after underfit_cleared & accepted step!)
+            elif (
+                had_accepted_step
+                and self.underfit_cleared
+                and self.no_improve_epochs >= cfg.patience
+            ):
                 self.in_warmdown = True
                 self._warmdown_trigger = "plateau"
                 self.warmdown_started_epoch = ep
@@ -2333,6 +2697,7 @@ class AdaptiveLearningConvergenceController:
             ),
             train_val_gap=gap_val,
             gap_velocity=gap_velocity,
+            erank=eff_erank,
             erank_ratio=eff_erank_ratio,
             is_best_epoch=is_best,
             no_improve_epochs=self.no_improve_epochs,
@@ -2382,13 +2747,104 @@ class AdaptiveLearningConvergenceController:
             val_trajectory=list(self.val_trajectory),
             underfit_cleared=bool(self.underfit_cleared),
             overfit_blocked=bool(self.overfit_blocked),
+            overfit_gap_strikes=int(self.overfit_gap_strikes),
+            erank_collapse_strikes=int(self.erank_collapse_strikes),
+            min_abs_erank=float(self.config.min_abs_erank),
+            min_erank_ratio=float(self.config.min_erank_ratio),
             restore_best_val_or_ema=bool(self.should_stop),
             phase=self.phase,
         )
 
+    def enforce_rung_min_epochs(
+        self,
+        until_epoch: int,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Ensure resumed rung cannot bypass its minimum epoch via stale `in_warmdown=True`.
+
+        Returns `True` if a stale `in_warmdown=True` flag was cleared (signaling callers to
+        restore base optimizer hyperparams after loading optimizer state).
+        """
+        target_min = min(
+            int(self.config.max_epochs),
+            max(int(self.effective_min_epochs), int(until_epoch) + 1),
+        )
+        self.effective_min_epochs = target_min
+        eff_opt = optimizer if optimizer is not None else self._bound_optimizer
+        cleared_warmdown = False
+        if self.epochs_run < self.effective_min_epochs:
+            self.overfit_gap_strikes = 0
+            self.erank_collapse_strikes = 0
+            self.underfit_cleared = False
+            if not self.should_stop:
+                if self.in_warmdown:
+                    self.in_warmdown = False
+                    self.warmdown_started_epoch = None
+                    self.warmdown_epochs_completed = 0
+                    self._warmdown_trigger = None
+                    cleared_warmdown = True
+                if eff_opt is not None and (cleared_warmdown or self._stale_warmdown_cleared):
+                    self.restore_base_optimizer_hyperparams(eff_opt)
+                self.phase = "warmup"
+        self._stale_warmdown_cleared = bool(cleared_warmdown or self._stale_warmdown_cleared)
+        return cleared_warmdown
+
+    def reopen_from_false_erank_guard(
+        self,
+        *,
+        reset_no_improve: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Re-open controller state stopped by a legacy false-positive `erank_collapse_guard`.
+
+        Refuses to reopen:
+          - active runs (`should_stop=False`) or non-`erank_collapse_guard` terminal states,
+          - post-patch (`policy_version >= 2`) genuine collapses unless `force=True`,
+          - legacy checkpoints with recorded degenerate rank (`_last_erank <= min_abs_erank`)
+            while stagnant (`not _last_erank_is_best` and `no_improve_epochs >= 1`) unless
+            `force=True`.
+        Returns `True` iff a stopped legacy false-positive `erank_collapse_guard` was reopened.
+        """
+        if not (
+            self.should_stop
+            and self.stop_reason == "erank_collapse_guard"
+            and self.epochs_run < self.config.max_epochs
+        ):
+            return False
+        if not force:
+            if self._policy_version >= 2:
+                return False
+            if (
+                self._last_erank is not None
+                and math.isfinite(self._last_erank)
+                and self.config.min_abs_erank > 0.0
+                and self._last_erank <= self.config.min_abs_erank
+                and (not self._last_erank_is_best)
+                and self.no_improve_epochs >= 1
+            ):
+                return False
+        self.should_stop = False
+        self.stop_reason = None
+        self.overfit_blocked = False
+        self.overfit_gap_strikes = 0
+        self.erank_collapse_strikes = 0
+        self.in_warmdown = False
+        self.warmdown_started_epoch = None
+        self.warmdown_epochs_completed = 0
+        self._warmdown_trigger = None
+        self._policy_version = 2
+        self.phase = "warmup" if self.epochs_run < self.effective_min_epochs else "stable"
+        if reset_no_improve:
+            self.no_improve_epochs = 0
+        return True
+
     def state_dict(self) -> dict[str, Any]:
         """Serialize full controller state using pure Python primitives (`weights_only=True`)."""
         return dict(
+            policy_version=int(self._policy_version),
+            min_abs_erank=float(self.config.min_abs_erank),
+            min_erank_ratio=float(self.config.min_erank_ratio),
             epochs_run=int(self.epochs_run),
             best_val_score=float(self.best_val_score),
             _last_significant_score=float(self._last_significant_score),
@@ -2423,6 +2879,11 @@ class AdaptiveLearningConvergenceController:
             _initial_erank=(
                 float(self._initial_erank) if self._initial_erank is not None else None
             ),
+            _last_erank=(float(self._last_erank) if self._last_erank is not None else None),
+            _last_erank_ratio=(
+                float(self._last_erank_ratio) if self._last_erank_ratio is not None else None
+            ),
+            _last_erank_is_best=bool(self._last_erank_is_best),
             val_trajectory=[float(v) for v in self.val_trajectory],
             _base_lrs=[float(v) for v in self._base_lrs],
             _base_wds=[float(v) for v in self._base_wds],
@@ -2430,13 +2891,27 @@ class AdaptiveLearningConvergenceController:
             _last_wd_mult=float(self._last_wd_mult),
         )
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore full controller state (preserving original `_base_lrs`/`_base_wds`)."""
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        reopen_false_erank_guard: bool = False,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> None:
+        """Restore full controller state (preserving original `_base_lrs`/`_base_wds`).
+
+        Safely handles legacy pre-patch checkpoints missing optional fields, clears stale
+        pre-patch warmup strikes & stale `in_warmdown=True` (automatically restoring bound
+        optimizer base LRs/WDs) when resuming before `effective_min_epochs`, and optionally
+        re-opens a legacy false-positive `erank_collapse_guard` checkpoint when requested.
+        """
+        pv = state.get("policy_version")
+        self._policy_version = int(pv) if pv is not None else 1
         self.epochs_run = int(state.get("epochs_run", 0))
-        self.best_val_score = float(state.get("best_val_score", float("-inf")))
-        self._last_significant_score = float(
-            state.get("_last_significant_score", self.best_val_score)
-        )
+        bvs = state.get("best_val_score")
+        self.best_val_score = float(bvs) if bvs is not None else float("-inf")
+        lss = state.get("_last_significant_score")
+        self._last_significant_score = float(lss) if lss is not None else self.best_val_score
         self.best_val_epoch = int(state.get("best_val_epoch", 0))
         self.no_improve_epochs = int(state.get("no_improve_epochs", 0))
         self.overfit_gap_strikes = int(state.get("overfit_gap_strikes", 0))
@@ -2464,6 +2939,11 @@ class AdaptiveLearningConvergenceController:
         self.final_train_val_gap = float(state.get("final_train_val_gap", 0.0))
         ier = state.get("_initial_erank")
         self._initial_erank = float(ier) if ier is not None else None
+        ler = state.get("_last_erank")
+        self._last_erank = float(ler) if ler is not None else None
+        lerr = state.get("_last_erank_ratio")
+        self._last_erank_ratio = float(lerr) if lerr is not None else None
+        self._last_erank_is_best = bool(state.get("_last_erank_is_best", False))
         self.val_trajectory = [float(v) for v in (state.get("val_trajectory") or [])]
         if state.get("_base_lrs"):
             self._base_lrs = [float(v) for v in state["_base_lrs"]]
@@ -2471,6 +2951,25 @@ class AdaptiveLearningConvergenceController:
             self._base_wds = [float(v) for v in state["_base_wds"]]
         self._last_lr_mult = float(state.get("_last_lr_mult", 1.0))
         self._last_wd_mult = float(state.get("_last_wd_mult", 1.0))
+        self._stale_warmdown_cleared = False
+        # Invariant: warmup epochs (`ep < effective_min_epochs`) NEVER carry stale strikes
+        # OR stale `in_warmdown=True` from a lower rung!
+        if self.epochs_run < self.effective_min_epochs:
+            self.overfit_gap_strikes = 0
+            self.erank_collapse_strikes = 0
+            self.underfit_cleared = False
+            if not self.should_stop and self.in_warmdown:
+                self.in_warmdown = False
+                self.warmdown_started_epoch = None
+                self.warmdown_epochs_completed = 0
+                self._warmdown_trigger = None
+                self.phase = "warmup"
+                self._stale_warmdown_cleared = True
+                eff_opt = optimizer if optimizer is not None else self._bound_optimizer
+                if eff_opt is not None:
+                    self.restore_base_optimizer_hyperparams(eff_opt)
+        if reopen_false_erank_guard:
+            self.reopen_from_false_erank_guard()
 
 
 @dataclass(frozen=True)
@@ -2570,25 +3069,31 @@ class JEPAPretrainConvergenceController:
         if vl_ok:
             if self.ema_val_loss is None:
                 self.ema_val_loss = vl
-                self.best_ema_val_loss = vl
-                self.best_epoch = ep
                 rel_improvement = 1.0
-                is_best = erank_healthy or self.best_epoch == 1
+                if erank_healthy or ep == 1:
+                    self.best_ema_val_loss = vl
+                    self.best_epoch = ep
+                    is_best = True
                 self.stagnant_epochs = 0
             else:
                 self.ema_val_loss = cfg.ema_alpha * vl + (1.0 - cfg.ema_alpha) * self.ema_val_loss
-                denom = max(abs(self.best_ema_val_loss), 1e-8)
-                rel_improvement = (self.best_ema_val_loss - self.ema_val_loss) / denom
+                if math.isfinite(self.best_ema_val_loss):
+                    denom = max(abs(self.best_ema_val_loss), 1e-8)
+                    rel_improvement = (self.best_ema_val_loss - self.ema_val_loss) / denom
+                else:
+                    rel_improvement = 1.0
                 if rel_improvement >= cfg.rel_tol:
                     self.best_ema_val_loss = self.ema_val_loss
                     self.best_epoch = ep
                     self.stagnant_epochs = 0
                     is_best = True
                 else:
-                    if self.ema_val_loss < self.best_ema_val_loss:
+                    # Update best_epoch & best_ema_val_loss ATOMICALLY with is_best=True so
+                    # the reported best_epoch NEVER diverges from the saved weight snapshot.
+                    if self.ema_val_loss < self.best_ema_val_loss and erank_healthy:
                         self.best_ema_val_loss = self.ema_val_loss
                         self.best_epoch = ep
-                        is_best = erank_healthy
+                        is_best = True
                     self.stagnant_epochs += 1
 
         deferred_low_erank = False

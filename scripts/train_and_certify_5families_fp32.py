@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import datetime
 import gc
 import gzip
@@ -203,6 +204,7 @@ from mars_titan.models.mmarrs.rl_frontier_sota import (  # noqa: E402
 from mars_titan.models.mmarrs.wave4_innovations_sota import (  # noqa: E402
     PeriodicASAMController,
     ScheduleFreeMuonOptimizer,
+    step_optimizer_zero_sync_guarded,
 )
 from mars_titan.models.mmarrs.wave6_frontier_innovations_sota import (  # noqa: E402
     TailMonotonicRankLoss,
@@ -637,7 +639,7 @@ def _resolve_champion_spec_on(champion_id: str, regime: str, market: str) -> Sup
             use_fisher_soup=False,
             use_periodic_asam=False,
             asam_rho=0.0,
-            agc_mode="off",
+            agc_mode="exclude_f4",
             bptt_steps=1,
             base_lr=8.0e-4,
             weight_decay=1.0e-2,
@@ -894,6 +896,82 @@ def append_record_gz(path: Path, rec: Mapping[str, Any]) -> None:
         gz_fh.flush()
 
 
+def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str) -> int:
+    """Validate one strictly integral, finite, uniform pre-2024 session day."""
+    if isinstance(raw_d, bool):
+        raise RuntimeError(f"SEAL VIOLATION in {split_name}: boolean {key_name}={raw_d!r}")
+    if isinstance(raw_d, (int, np.integer)):
+        dv = int(raw_d)
+        if dv >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: {key_name}={dv} >= {PRE_2024_DAY_LIMIT}"
+            )
+        return dv
+    if isinstance(raw_d, torch.Tensor):
+        if raw_d.numel() == 0:
+            raise RuntimeError(f"SEAL VIOLATION in {split_name}: empty tensor {key_name}")
+        if raw_d.dtype not in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8):
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: non-integral tensor "
+                f"{key_name} dtype={raw_d.dtype}"
+            )
+        flat = raw_d.detach().reshape(-1)
+        dv_max = int(flat.max().item())
+        dv_min = int(flat.min().item())
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
+            )
+        if dv_min != dv_max:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: mixed {key_name} values [{dv_min}, {dv_max}]"
+            )
+        return dv_max
+    if isinstance(raw_d, np.ndarray):
+        if raw_d.size == 0:
+            raise RuntimeError(f"SEAL VIOLATION in {split_name}: empty ndarray {key_name}")
+        if raw_d.dtype == np.bool_ or not np.issubdtype(raw_d.dtype, np.integer):
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: non-integral ndarray "
+                f"{key_name} dtype={raw_d.dtype}"
+            )
+        dv_max = int(np.max(raw_d))
+        dv_min = int(np.min(raw_d))
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
+            )
+        if dv_min != dv_max:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: mixed {key_name} values [{dv_min}, {dv_max}]"
+            )
+        return dv_max
+    if isinstance(raw_d, (list, tuple)):
+        if not raw_d:
+            raise RuntimeError(f"SEAL VIOLATION in {split_name}: empty sequence {key_name}")
+        vals: list[int] = []
+        for elem in raw_d:
+            if isinstance(elem, bool) or not isinstance(elem, (int, np.integer)):
+                raise RuntimeError(
+                    f"SEAL VIOLATION in {split_name}: non-integral element {elem!r} in {key_name}"
+                )
+            vals.append(int(elem))
+        dv_max = max(vals)
+        dv_min = min(vals)
+        if dv_max >= PRE_2024_DAY_LIMIT:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
+            )
+        if dv_min != dv_max:
+            raise RuntimeError(
+                f"SEAL VIOLATION in {split_name}: mixed {key_name} values [{dv_min}, {dv_max}]"
+            )
+        return dv_max
+    raise RuntimeError(
+        f"SEAL VIOLATION in {split_name}: invalid {key_name}={raw_d!r} ({type(raw_d).__name__})"
+    )
+
+
 def _assert_pre2024_and_fm8(splits: Mapping[str, Any], expected_market: str) -> int:
     if expected_market not in VALID_MARKETS:
         raise ValueError(f"FM-8 violation: invalid market {expected_market!r}")
@@ -904,14 +982,109 @@ def _assert_pre2024_and_fm8(splits: Mapping[str, Any], expected_market: str) -> 
     max_day = 0
     for split_name in ("train", "val", "cal", "eval"):
         for sess in splits.get(split_name, []):
-            d_t = sess.get("day_int")
-            if isinstance(d_t, torch.Tensor):
-                dv = int(d_t.reshape(-1)[0].item())
-                if dv >= PRE_2024_DAY_LIMIT:
-                    raise RuntimeError(
-                        f"SEAL VIOLATION in {split_name}: day_int={dv} >= {PRE_2024_DAY_LIMIT}"
+            has_day = False
+            sess_day: int | None = None
+            for key_name in ("day_int", "session_day"):
+                if key_name in sess and sess[key_name] is not None:
+                    dv = _extract_verified_session_day(
+                        sess[key_name], split_name=split_name, key_name=key_name
                     )
-                max_day = max(max_day, dv)
+                    if sess_day is not None and dv != sess_day:
+                        raise RuntimeError(
+                            f"SEAL VIOLATION in {split_name}: "
+                            f"day_int={sess_day} != session_day={dv}"
+                        )
+                    sess_day = dv
+                    has_day = True
+            if not has_day or sess_day is None:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in {split_name}: missing required day_int/session_day"
+                )
+            max_day = max(max_day, sess_day)
+    return max_day
+
+
+def _validate_cached_npz_pre2024(npz_path: Path) -> int:
+    """Validate strictly integral pre-2024 dates & prediction-day alignment on a cached NPZ."""
+    with np.load(npz_path, allow_pickle=False) as z:
+        files = set(z.files)
+        for req_k in ("cal_day", "ev_day"):
+            if req_k not in files:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: missing required key {req_k!r}"
+                )
+        for val_k, day_k in (
+            ("cal_pred", "cal_day"),
+            ("ev_pred", "ev_day"),
+            ("cal_y", "cal_day"),
+            ("ev_y", "ev_day"),
+            ("pred", "day"),
+        ):
+            if val_k in files:
+                if day_k not in files:
+                    raise RuntimeError(
+                        f"SEAL VIOLATION in cached NPZ {npz_path}: "
+                        f"{val_k!r} present without matching {day_k!r}"
+                    )
+                v_arr = np.asarray(z[val_k])
+                d_arr = np.asarray(z[day_k])
+                if v_arr.ndim == 0 or d_arr.ndim != 1 or int(v_arr.shape[0]) != int(d_arr.shape[0]):
+                    raise RuntimeError(
+                        f"SEAL VIOLATION in cached NPZ {npz_path}: "
+                        f"{val_k} shape={v_arr.shape} misaligned with {day_k} shape={d_arr.shape}"
+                    )
+        day_keys = [
+            k
+            for k in sorted(files)
+            if k
+            in (
+                "cal_day",
+                "ev_day",
+                "day",
+                "days",
+                "date",
+                "dates",
+                "val_day",
+                "train_day",
+                "session_dates",
+                "day_int",
+                "session_day",
+            )
+            or k.endswith(("_day", "_days", "_date", "_dates"))
+        ]
+        max_day = 0
+        for key_name in day_keys:
+            arr = np.asarray(z[key_name])
+            if arr.ndim != 1 or arr.size == 0:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: invalid {key_name} "
+                    f"(shape={arr.shape}, dtype={arr.dtype})"
+                )
+            if np.issubdtype(arr.dtype, np.datetime64):
+                if bool(np.isnat(arr).any()):
+                    raise RuntimeError(
+                        f"SEAL VIOLATION in cached NPZ {npz_path}: NaT in {key_name}"
+                    )
+                _dt_unit = np.datetime_data(arr.dtype)[0]
+                if _dt_unit in ("Y", "M", "W", "D") and bool(
+                    (arr >= np.datetime64("2024-01-01", _dt_unit)).any()
+                ):
+                    raise RuntimeError(
+                        f"SEAL VIOLATION in cached NPZ {npz_path}: {key_name} >= 2024-01-01"
+                    )
+                arr = arr.astype("datetime64[D]").astype(np.int64)
+            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: invalid {key_name} "
+                    f"(shape={arr.shape}, dtype={arr.dtype})"
+                )
+            dv = int(np.max(arr))
+            if dv >= PRE_2024_DAY_LIMIT:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: "
+                    f"{key_name}={dv} >= {PRE_2024_DAY_LIMIT}"
+                )
+            max_day = max(max_day, dv)
     return max_day
 
 
@@ -3142,7 +3315,16 @@ def _eval_split_and_collect_arrays(
                 adv_np = s_cpu["adv_usd"].numpy().astype(np.float32)
                 exp_np = s_cpu["exposures"].numpy().astype(np.float32)
                 aid_np = s_cpu["asset_ids"].numpy().astype(np.int64)
-                d_val = int(s_cpu["day_int"].reshape(-1)[0].item())
+                raw_day_exp = (
+                    s_cpu["day_int"]
+                    if s_cpu.get("day_int") is not None
+                    else s_cpu.get("session_day")
+                )
+                d_val = _extract_verified_session_day(
+                    raw_day_exp,
+                    split_name="eval_collect",
+                    key_name="day_int",
+                )
                 vol_l.append(vol_np)
                 adv_l.append(adv_np)
                 exp_l.append(exp_np)
@@ -3623,17 +3805,169 @@ def build_multiseed_champion_npz(
 
 _JEPA_MODALITY_KEYS: tuple[str, ...] = ("prices", "fundamentals", "macro", "news", "charts")
 
+_JEPA_MOD_MATCH_TOKENS: dict[str, tuple[str, ...]] = {
+    "prices": ("price", "prices"),
+    "fundamentals": ("fund", "fundamental"),
+    "macro": ("macro",),
+    "news": ("news",),
+    "charts": ("chart", "charts"),
+}
+
+_JEPA_NON_INPUT_TOKENS: tuple[str, ...] = (
+    "regime",
+    "context",
+    "ctx",
+    "head",
+    "router",
+    "gate",
+    "film",
+    "pool",
+    "out",
+    "readout",
+    "physics",
+    "tool",
+    "memory",
+    "pred",
+    "cal",
+    "fusion",
+    "meta",
+)
+
 
 def _extract_jepa_modalities(
     batch: Mapping[str, torch.Tensor],
 ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
-    mods = [batch[k].float() for k in _JEPA_MODALITY_KEYS if k in batch]
+    present_idx: list[int] = []
+    mods: list[torch.Tensor] = []
+    for idx_m, k in enumerate(_JEPA_MODALITY_KEYS):
+        if k in batch:
+            present_idx.append(idx_m)
+            mods.append(batch[k].float())
     mm = batch.get("modality_mask")
-    if isinstance(mm, torch.Tensor) and mm.ndim == 2 and int(mm.shape[-1]) >= len(mods):
-        mm_use: torch.Tensor | None = mm[:, : len(mods)].to(dtype=torch.bool)
+    if isinstance(mm, torch.Tensor) and mm.ndim == 2 and present_idx:
+        n_cols = int(mm.shape[-1])
+        if n_cols == len(_JEPA_MODALITY_KEYS):
+            # Canonical 5-column mask: gather exact columns for present modalities
+            # (e.g. prices+macro+news -> [0, 2, 3], NEVER prefix slice [0, 1, 2]!).
+            idx_t = torch.tensor(present_idx, device=mm.device, dtype=torch.long)
+            mm_use: torch.Tensor | None = mm.index_select(-1, idx_t).to(dtype=torch.bool)
+        elif n_cols == len(mods):
+            mm_use = mm.to(dtype=torch.bool)
+        else:
+            mm_use = None
     else:
         mm_use = None
     return mods, mm_use
+
+
+def _transfer_jepa_encoder_weights(
+    model: nn.Module,
+    *,
+    mod_names: Sequence[str],
+    jepa_mod_projs: Sequence[nn.Module],
+    hidden_dim: int,
+    dev: torch.device,
+) -> int:
+    """Explicit modality-keyed norm-preserving warm-start transfer (never matches `regime_proj`)."""
+    d = int(hidden_dim)
+    jepa_w_by_mod_dim: dict[tuple[str, int], torch.Tensor] = {}
+    for m_name, proj in zip(mod_names, jepa_mod_projs, strict=False):
+        if isinstance(proj, nn.Linear):
+            in_f = int(proj.in_features)
+            jepa_w_by_mod_dim[(str(m_name), in_f)] = proj.weight.detach().to(
+                device=dev, dtype=torch.float32
+            )
+
+    transferred = 0
+    seen_mod_owners: set[tuple[str, str]] = set()
+    with torch.no_grad():
+        for mod_name, sub in model.named_modules():
+            if not isinstance(sub, nn.Linear):
+                continue
+            in_f = int(sub.in_features)
+            lname = mod_name.lower()
+            parts = tuple(p for p in lname.replace("_", ".").split(".") if p)
+            is_non_input = any(bad in parts for bad in _JEPA_NON_INPUT_TOKENS)
+            dot_parts = lname.split(".")
+            w_src: torch.Tensor | None = None
+
+            # 1) Check explicitly indexed modality containers (`mod_projs.<idx>`,
+            #    `modality_projs.<idx>`) FIRST so a container's very first `nn.Linear`
+            #    (even if named e.g. `mod_projs.0.news_gate`) claims the container slot
+            #    and blocks later hidden layers (`mod_projs.0.hidden`), and out-of-range
+            #    indices (`idx >= len(mod_names)`) NEVER fall through to name matching!
+            is_indexed_container = False
+            indexed_owner: tuple[str, str] | None = None
+            for i_p, seg_p in enumerate(dot_parts[:-1]):
+                if seg_p in ("mod_projs", "modality_projs") and dot_parts[i_p + 1].isdigit():
+                    is_indexed_container = True
+                    m_idx = int(dot_parts[i_p + 1])
+                    if 0 <= m_idx < len(mod_names):
+                        indexed_owner = (str(mod_names[m_idx]), ".".join(dot_parts[: i_p + 2]))
+                    break
+
+            if is_indexed_container:
+                if indexed_owner is None:
+                    continue
+                m_key, _ = indexed_owner
+                if indexed_owner in seen_mod_owners:
+                    continue
+                seen_mod_owners.add(indexed_owner)
+                all_matched_mods = [
+                    mk
+                    for mk, toks in _JEPA_MOD_MATCH_TOKENS.items()
+                    if any(tok in lname for tok in toks)
+                ]
+                if (
+                    is_non_input
+                    or int(sub.out_features) != d
+                    or any(mk != m_key for mk in all_matched_mods)
+                ):
+                    continue
+                w_src = jepa_w_by_mod_dim.get((m_key, in_f))
+            else:
+                # 2) Otherwise walk outermost-to-innermost segments to claim the named modality
+                #    encoder prefix on its VERY FIRST `nn.Linear` BEFORE checking child tokens
+                #    (e.g. `news_gate` inside `enc_macro`), `_JEPA_NON_INPUT_TOKENS`, or `d`!
+                outer_mk: str | None = None
+                owner_prefix: str | None = None
+                for i_seg, seg_s in enumerate(dot_parts):
+                    seg_mods = [
+                        mk
+                        for mk, toks in _JEPA_MOD_MATCH_TOKENS.items()
+                        if any(tok in seg_s for tok in toks)
+                    ]
+                    if len(seg_mods) == 1:
+                        outer_mk = seg_mods[0]
+                        owner_prefix = ".".join(dot_parts[: i_seg + 1])
+                        break
+                    if len(seg_mods) > 1:
+                        break
+
+                if outer_mk is not None and owner_prefix is not None:
+                    owner_key = (outer_mk, owner_prefix)
+                    if owner_key in seen_mod_owners:
+                        continue
+                    seen_mod_owners.add(owner_key)
+                    all_matched_mods = [
+                        mk
+                        for mk, toks in _JEPA_MOD_MATCH_TOKENS.items()
+                        if any(tok in lname for tok in toks)
+                    ]
+                    if is_non_input or len(all_matched_mods) != 1 or int(sub.out_features) != d:
+                        continue
+                    w_src = jepa_w_by_mod_dim.get((outer_mk, in_f))
+            if w_src is None:
+                continue
+            w_dst = sub.weight.data.float()
+            dst_norm = torch.linalg.vector_norm(w_dst).clamp_min(1e-6)
+            src_norm = torch.linalg.vector_norm(w_src).clamp_min(1e-6)
+            w_scaled = w_src * (dst_norm / src_norm)
+            w_blend = 0.70 * w_dst + 0.30 * w_scaled
+            if torch.isfinite(w_blend).all():
+                sub.weight.data.copy_(w_blend.to(dtype=sub.weight.dtype))
+                transferred += 1
+    return transferred
 
 
 def _run_causal_jepa_pretraining(
@@ -3652,11 +3986,8 @@ def _run_causal_jepa_pretraining(
     patience: int = 3,
 ) -> dict[str, Any]:
     """Run strictly unlabeled (`0` labels, `0` eval leak) JEPA pretraining with dynamic stopping."""
-    mod_dims = tuple(
-        int(dims.get(f"{k}_dim", 0))
-        for k in _JEPA_MODALITY_KEYS
-        if int(dims.get(f"{k}_dim", 0)) > 0
-    )
+    mod_names = tuple(k for k in _JEPA_MODALITY_KEYS if int(dims.get(f"{k}_dim", 0)) > 0)
+    mod_dims = tuple(int(dims[f"{k}_dim"]) for k in mod_names)
     if not mod_dims or not train_s or not val_s:
         return dict(
             pretrain_epochs_run=0,
@@ -3687,7 +4018,10 @@ def _run_causal_jepa_pretraining(
         try:
             jepa_opt = torch.optim.AdamW(jepa_params, fused=True, **jepa_opt_kwargs)
         except (RuntimeError, TypeError):
-            jepa_opt = torch.optim.AdamW(jepa_params, **jepa_opt_kwargs)
+            try:
+                jepa_opt = torch.optim.AdamW(jepa_params, capturable=True, **jepa_opt_kwargs)
+            except (RuntimeError, TypeError):
+                jepa_opt = torch.optim.AdamW(jepa_params, **jepa_opt_kwargs)
     else:
         jepa_opt = torch.optim.AdamW(jepa_params, **jepa_opt_kwargs)
     min_erank_floor = min(8.0, max(2.0, 0.15 * float(d)))
@@ -3704,10 +4038,10 @@ def _run_causal_jepa_pretraining(
     tr_gen = torch.Generator(device=dev).manual_seed(int(seed) + 31337)
     best_ctx_sd: dict[str, torch.Tensor] | None = None
 
-    for ep_i in range(max(1, int(max_epochs))):
+    for _ep_i in range(max(1, int(max_epochs))):
         jepa.train()
         tr_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
-        tr_cnt = 0
+        tr_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
         _jepa_tel = _get_active_step_telemetry()
         _jepa_cm = (
             _jepa_tel.extra_fwd_module(jepa)
@@ -3729,19 +4063,29 @@ def _run_causal_jepa_pretraining(
                     out_j = jepa(mods, modality_mask=mm, generator=tr_gen)
                     loss_j = out_j["total_loss"]
                 loss_j.backward()
-                torch.nn.utils.clip_grad_norm_(
+                gn_j = torch.nn.utils.clip_grad_norm_(
                     jepa.parameters(), max_norm=2.0, error_if_nonfinite=False
                 )
-                jepa_opt.step()
-                jepa.update_target_ema()
-                tr_loss_acc = tr_loss_acc + out_j["jepa_loss"].detach().float()
-                tr_cnt += 1
+                loss_j_ok = torch.isfinite(loss_j.detach().float())
+                gn_j_ok = (
+                    torch.isfinite(gn_j.detach())
+                    if isinstance(gn_j, torch.Tensor)
+                    else torch.full((), math.isfinite(float(gn_j)), device=dev, dtype=torch.bool)
+                )
+                found_inf_j = (~loss_j_ok) | (~gn_j_ok)
+                eff_found_inf_j = step_optimizer_zero_sync_guarded(jepa_opt, found_inf=found_inf_j)
+                jepa.update_target_ema(found_inf=eff_found_inf_j)
+                jl_f = out_j["jepa_loss"].detach().float()
+                jl_ok = torch.isfinite(jl_f) & (~eff_found_inf_j)
+                tr_loss_acc = tr_loss_acc + torch.where(jl_ok, jl_f, torch.zeros_like(jl_f))
+                tr_cnt_t = tr_cnt_t + jl_ok.to(dtype=torch.float32)
 
         jepa.eval()
         val_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
         val_erank_acc = torch.zeros((), device=dev, dtype=torch.float32)
         val_cnt = 0
-        val_gen = torch.Generator(device=dev).manual_seed(int(seed) + 70001 + ep_i)
+        # Fixed deterministic mask seed across epochs eliminates mask variance in early stopping
+        val_gen = torch.Generator(device=dev).manual_seed(int(seed) + 70001)
         with torch.no_grad(), blackwell_precision_context(bw_profile, device=dev):
             for b_raw in _iter_dev_sessions(val_s, dev, bw_profile):
                 b_feat = (
@@ -3757,15 +4101,16 @@ def _run_causal_jepa_pretraining(
                 val_erank_acc = val_erank_acc + v_out["participation_rank"].detach().float()
                 val_cnt += 1
 
-        tr_j_val = float((tr_loss_acc / float(max(tr_cnt, 1))).item())
-        val_j_val = float((val_loss_acc / float(max(val_cnt, 1))).item())
-        val_er_val = float((val_erank_acc / float(max(val_cnt, 1))).item())
+        tr_cnt_val = float(tr_cnt_t.item())
+        tr_j_val = float(tr_loss_acc.item()) / tr_cnt_val if tr_cnt_val > 0.0 else float("nan")
+        val_j_val = float(val_loss_acc.item()) / float(val_cnt) if val_cnt > 0 else float("nan")
+        val_er_val = float(val_erank_acc.item()) / float(val_cnt) if val_cnt > 0 else float("nan")
         step_res = j_ctrl.step_epoch(
             val_jepa_loss=val_j_val,
             participation_rank=val_er_val,
             train_jepa_loss=tr_j_val,
         )
-        if step_res["is_best_epoch"] or best_ctx_sd is None:
+        if step_res["is_best_epoch"] or (best_ctx_sd is None and math.isfinite(val_j_val)):
             best_ctx_sd = {
                 k: v.detach().cpu().clone() for k, v in jepa.context_encoder.state_dict().items()
             }
@@ -3774,40 +4119,15 @@ def _run_causal_jepa_pretraining(
 
     if best_ctx_sd is not None:
         jepa.context_encoder.load_state_dict(best_ctx_sd, strict=True)
-
-    # Norm-preserving soft warm-start transfer into any shape-matched modality Linear projections
-    jepa_w_by_in: dict[int, torch.Tensor] = {}
-    for proj in jepa.context_encoder.mod_projs:
-        if isinstance(proj, nn.Linear):
-            in_f = int(proj.in_features)
-            if in_f not in jepa_w_by_in:
-                jepa_w_by_in[in_f] = proj.weight.detach().to(device=dev, dtype=torch.float32)
-
-    transferred = 0
-    with torch.no_grad():
-        for mod_name, sub in model.named_modules():
-            if not isinstance(sub, nn.Linear):
-                continue
-            if int(sub.out_features) != d:
-                continue
-            in_f = int(sub.in_features)
-            if in_f not in jepa_w_by_in:
-                continue
-            lname = mod_name.lower()
-            if not any(
-                tok in lname
-                for tok in ("price", "fund", "macro", "news", "chart", "mod", "proj", "enc")
-            ):
-                continue
-            w_src = jepa_w_by_in[in_f]
-            w_dst = sub.weight.data.float()
-            dst_norm = torch.linalg.vector_norm(w_dst).clamp_min(1e-6)
-            src_norm = torch.linalg.vector_norm(w_src).clamp_min(1e-6)
-            w_scaled = w_src * (dst_norm / src_norm)
-            w_blend = 0.70 * w_dst + 0.30 * w_scaled
-            if torch.isfinite(w_blend).all():
-                sub.weight.data.copy_(w_blend.to(dtype=sub.weight.dtype))
-                transferred += 1
+        transferred = _transfer_jepa_encoder_weights(
+            model,
+            mod_names=mod_names,
+            jepa_mod_projs=jepa.context_encoder.mod_projs,
+            hidden_dim=d,
+            dev=dev,
+        )
+    else:
+        transferred = 0
 
     j_tel = j_ctrl.telemetry()
     del jepa, jepa_opt, best_ctx_sd
@@ -3878,6 +4198,666 @@ def resolve_gradient_checkpointing(
     )
 
 
+_F4_AGC_EXCLUDE_ATTRS: tuple[str, ...] = (
+    "quant_tool_adapter",
+    "agentic_tools",
+    "toolbox",
+    "tool_router",
+    "core_cell",
+    "massive_tool_arsenal_32",
+    "arsenal32",
+)
+
+_STEP_MUTABLE_BUFFER_TOKENS: tuple[str, ...] = (
+    "slot_keys",
+    "slot_vals",
+    "slot_filled",
+    "write_ptr",
+    "proto_latent",
+    "proto_context",
+    "proto_target",
+    "proto_priority",
+    "proto_filled",
+    "proto_regime",
+    "traces",
+    "tool_balance_bias",
+    "anneal_step",
+    "expert_bias",
+    "last_load_frac",
+    "layer_precision",
+    "pc_err_var_ema",
+    "_gov_",
+    "grpo_loto_prior_bias",
+    "grpo_loto_updates",
+    "_ema",
+    "running_mean",
+    "running_var",
+    "num_batches_tracked",
+)
+
+
+def _select_agc_params(model: nn.Module, agc_mode: str) -> list[torch.nn.Parameter] | None:
+    """Select trainable parameters subject to AGC using actual module subtrees (wrapper-safe)."""
+    if agc_mode == "off":
+        return None
+    if agc_mode == "exclude_f4":
+        excluded_ids: set[int] = set()
+        exclude_set = set(_F4_AGC_EXCLUDE_ATTRS)
+        for mod_name, sub in model.named_modules():
+            parts = set(mod_name.split(".")) if mod_name else set()
+            if parts & exclude_set:
+                for p in sub.parameters():
+                    excluded_ids.add(id(p))
+                continue
+            for attr in _F4_AGC_EXCLUDE_ATTRS:
+                child = getattr(sub, attr, None)
+                if isinstance(child, nn.Module):
+                    for p in child.parameters():
+                        excluded_ids.add(id(p))
+        return [p for p in model.parameters() if p.requires_grad and id(p) not in excluded_ids]
+    return [p for p in model.parameters() if p.requires_grad]
+
+
+def _stopping_policy_fingerprint(
+    *,
+    stop_mode: str,
+    min_abs_erank: float,
+    min_erank_ratio: float,
+    overfit_gap_patience: int,
+    overfit_gap_tol: float,
+) -> str:
+    """Deterministic lossless fingerprint of stopping/guard policy for cache-reuse compatibility."""
+
+    def _fmt_f(v: float) -> str:
+        fv = float(v)
+        if fv == 0.0:
+            fv = 0.0  # canonicalize -0.0 -> 0.0
+        return f"{fv:.17g}"
+
+    payload = json.dumps(
+        {
+            "policy_version": 2,
+            "stop_mode": str(stop_mode),
+            "min_abs_erank": _fmt_f(min_abs_erank),
+            "min_erank_ratio": _fmt_f(min_erank_ratio),
+            "overfit_gap_patience": int(overfit_gap_patience),
+            "overfit_gap_tol": _fmt_f(overfit_gap_tol),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _is_step_mutable_buffer(buf_name: str) -> bool:
+    return any(tok in buf_name for tok in _STEP_MUTABLE_BUFFER_TOKENS)
+
+
+def _where_tree_step_gated(
+    ok_b: torch.Tensor,
+    new_obj: Any,
+    old_obj: Any,
+    *,
+    id_sentinel: bool = False,
+    cold_fill: float | None = None,
+) -> Any:
+    """Zero-sync recursive `torch.where(ok_b, new_obj, old_obj)` for recurrent carry rollback."""
+    if new_obj is None:
+        return old_obj if old_obj is not None else None
+    if isinstance(new_obj, torch.Tensor):
+        cond = ok_b.to(device=new_obj.device, dtype=torch.bool).reshape(())
+        if isinstance(old_obj, torch.Tensor):
+            old_t = old_obj.to(device=new_obj.device, dtype=new_obj.dtype)
+            if old_t.shape == new_obj.shape:
+                if new_obj.is_floating_point():
+                    safe_new = torch.where(torch.isfinite(new_obj), new_obj, old_t)
+                else:
+                    safe_new = new_obj
+                return torch.where(cond, safe_new, old_t)
+            # Variable asset-count carry rollback (`N_prev != N_cur`): PREFIX-pad BOTH along dim 0
+            # to `max(N_prev, N_cur)` (`-1` for asset IDs, `cold_fill`/`0` for values) so ascending
+            # sort order (e.g. `[-1, -1, 10, 20]`) is strictly preserved for direct `searchsorted`
+            # lookups (3MEM bank) AND `argsort` lookups (F5 portfolio), with ZERO host syncs!
+            if (
+                old_t.ndim == new_obj.ndim
+                and old_t.ndim >= 1
+                and old_t.shape[1:] == new_obj.shape[1:]
+            ):
+                n_old = int(old_t.shape[0])
+                n_new = int(new_obj.shape[0])
+                m_len = max(n_old, n_new)
+                if id_sentinel and not new_obj.is_floating_point():
+                    pad_fill: int | float = -1
+                elif cold_fill is not None and new_obj.is_floating_point():
+                    pad_fill = float(cold_fill)
+                else:
+                    pad_fill = 0
+                if n_old < m_len:
+                    old_pad = torch.full(
+                        (m_len, *old_t.shape[1:]),
+                        pad_fill,
+                        device=new_obj.device,
+                        dtype=new_obj.dtype,
+                    )
+                    old_pad[m_len - n_old :] = old_t
+                else:
+                    old_pad = old_t
+                if n_new < m_len:
+                    new_pad = torch.full(
+                        (m_len, *new_obj.shape[1:]),
+                        pad_fill,
+                        device=new_obj.device,
+                        dtype=new_obj.dtype,
+                    )
+                    new_pad[m_len - n_new :] = new_obj
+                else:
+                    new_pad = new_obj
+                if new_obj.is_floating_point():
+                    safe_new_p = torch.where(torch.isfinite(new_pad), new_pad, old_pad)
+                else:
+                    safe_new_p = new_pad
+                return torch.where(cond, safe_new_p, old_pad)
+        elif (
+            isinstance(old_obj, (int, float))
+            and not isinstance(old_obj, bool)
+            and new_obj.ndim == 0
+        ):
+            old_t = torch.full((), old_obj, device=new_obj.device, dtype=new_obj.dtype)
+            safe_new = (
+                torch.where(torch.isfinite(new_obj), new_obj, old_t)
+                if new_obj.is_floating_point()
+                else new_obj
+            )
+            return torch.where(cond, safe_new, old_t)
+        if new_obj.is_floating_point():
+            cold = (
+                torch.full_like(new_obj, float(cold_fill))
+                if cold_fill is not None
+                else torch.zeros_like(new_obj)
+            )
+            safe_new = torch.where(torch.isfinite(new_obj), new_obj, cold)
+            return torch.where(cond, safe_new, cold)
+        if id_sentinel:
+            return torch.where(cond, new_obj, torch.full_like(new_obj, -1))
+        return torch.where(cond, new_obj, torch.zeros_like(new_obj))
+    if isinstance(new_obj, dict):
+        old_d = old_obj if isinstance(old_obj, Mapping) else {}
+        return {
+            k: _where_tree_step_gated(
+                ok_b,
+                v,
+                old_d.get(k),
+                id_sentinel=(id_sentinel or "asset_ids" in str(k) or str(k).endswith("_ids")),
+                cold_fill=(1e-2 if str(k) == "err_var" else None),
+            )
+            for k, v in new_obj.items()
+        }
+    if isinstance(new_obj, list):
+        old_l = old_obj if isinstance(old_obj, (list, tuple)) else []
+        return [
+            _where_tree_step_gated(
+                ok_b,
+                x,
+                old_l[i] if i < len(old_l) else None,
+                id_sentinel=id_sentinel,
+                cold_fill=cold_fill,
+            )
+            for i, x in enumerate(new_obj)
+        ]
+    if isinstance(new_obj, tuple):
+        old_t = old_obj if isinstance(old_obj, (list, tuple)) else ()
+        return tuple(
+            _where_tree_step_gated(
+                ok_b,
+                x,
+                old_t[i] if i < len(old_t) else None,
+                id_sentinel=id_sentinel,
+                cold_fill=cold_fill,
+            )
+            for i, x in enumerate(new_obj)
+        )
+    # Numeric Python scalars (e.g., `state["matured_steps"]`): roll back zero-sync via 0-D tensor!
+    if isinstance(new_obj, (int, float)) and not isinstance(new_obj, bool):
+        cond = ok_b.to(dtype=torch.bool).reshape(())
+        if isinstance(old_obj, torch.Tensor) and old_obj.ndim == 0:
+            new_t = torch.full((), new_obj, device=old_obj.device, dtype=old_obj.dtype)
+            c_dev = cond.to(device=old_obj.device)
+            return torch.where(c_dev, new_t, old_obj)
+        if isinstance(old_obj, (int, float)) and not isinstance(old_obj, bool):
+            if new_obj == old_obj:
+                return old_obj
+            dt = (
+                torch.int64
+                if isinstance(new_obj, int) and isinstance(old_obj, int)
+                else torch.float32
+            )
+            new_t = torch.full((), new_obj, device=cond.device, dtype=dt)
+            old_t = torch.full((), old_obj, device=cond.device, dtype=dt)
+            return torch.where(cond, new_t, old_t)
+        if old_obj is None:
+            dt = torch.int64 if isinstance(new_obj, int) else torch.float32
+            new_t = torch.full((), new_obj, device=cond.device, dtype=dt)
+            return torch.where(cond, new_t, torch.zeros_like(new_t))
+    return new_obj
+
+
+def _tree_to_cpu_clone(obj: Any) -> Any:
+    """Recursively copy tensors onto CPU so rollback backups allocate ZERO GPU VRAM."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device="cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _tree_to_cpu_clone(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_tree_to_cpu_clone(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_tree_to_cpu_clone(v) for v in obj)
+    return copy.deepcopy(obj)
+
+
+def _snapshot_optimizer_state_cpu(opt: Any) -> dict[str, Any]:
+    """Snapshot an optimizer's `state_dict()` directly onto CPU with ZERO extra GPU clones."""
+    eff_opt = getattr(opt, "_base_optimizer", None) or opt
+    param_to_idx: dict[int, int] = {}
+    packed_groups: list[dict[str, Any]] = []
+    idx = 0
+    for grp in eff_opt.param_groups:
+        g_ids: list[int] = []
+        for p in grp["params"]:
+            pid = id(p)
+            if pid not in param_to_idx:
+                param_to_idx[pid] = idx
+                idx += 1
+            g_ids.append(param_to_idx[pid])
+        packed_g = {k: _tree_to_cpu_clone(v) for k, v in grp.items() if k != "params"}
+        packed_g["params"] = g_ids
+        packed_groups.append(packed_g)
+    packed_state: dict[int, Any] = {}
+    for p, st_v in eff_opt.state.items():
+        pid = id(p)
+        if pid in param_to_idx:
+            packed_state[param_to_idx[pid]] = _tree_to_cpu_clone(st_v)
+    return {"state": packed_state, "param_groups": packed_groups}
+
+
+def _validate_optimizer_state_dict(
+    opt: Any,
+    osd: Any,
+    *,
+    require_populated: bool,
+) -> None:
+    """Validate an optimizer `state_dict` strictly against the live concrete optimizer."""
+    from mars_titan.models.mmarrs.dl_holistic_frontier_guards import ForeachCautiousOrthoAdamW
+
+    eff_opt = getattr(opt, "_base_optimizer", None) or opt
+    if (
+        not isinstance(osd, Mapping)
+        or "state" not in osd
+        or not isinstance(osd["state"], Mapping)
+        or "param_groups" not in osd
+        or not isinstance(osd["param_groups"], list)
+        or len(osd["param_groups"]) != len(eff_opt.param_groups)
+    ):
+        raise ValueError("Missing/invalid optimizer_state_dict in checkpoint")
+
+    pid_to_live: dict[Any, tuple[torch.Tensor, Mapping[str, Any], Mapping[str, Any], int]] = {}
+    group_step_valid: list[bool] = []
+    for g_idx, (sg, lg) in enumerate(zip(osd["param_groups"], eff_opt.param_groups, strict=True)):
+        if not isinstance(sg, Mapping):
+            raise ValueError("Invalid optimizer param_group entry in checkpoint")
+        s_params = sg.get("params")
+        l_params = lg.get("params")
+        if not isinstance(s_params, (list, tuple)) or len(s_params) != len(l_params):
+            raise ValueError("Optimizer param_group parameter count mismatch in checkpoint")
+        has_valid_step_t = False
+        if "_step_t" in sg and sg["_step_t"] is not None:
+            st_g = sg["_step_t"]
+            if isinstance(st_g, torch.Tensor):
+                if st_g.numel() != 1 or not bool(torch.isfinite(st_g).all()):
+                    raise ValueError("Non-finite or malformed group _step_t in checkpoint")
+                has_valid_step_t = float(st_g.detach().reshape(()).item()) > 0.0
+            elif isinstance(eff_opt, ForeachCautiousOrthoAdamW):
+                raise ValueError(
+                    "Foreach group _step_t must be a scalar Tensor in checkpoint "
+                    f"(got {type(st_g).__name__})"
+                )
+            elif (
+                isinstance(st_g, bool)
+                or not isinstance(st_g, (int, float))
+                or not math.isfinite(float(st_g))
+            ):
+                raise ValueError("Invalid group _step_t scalar in checkpoint")
+            else:
+                has_valid_step_t = float(st_g) > 0.0
+        group_step_valid.append(has_valid_step_t)
+        for pid, lp in zip(s_params, l_params, strict=True):
+            if pid in pid_to_live:
+                raise ValueError(f"Duplicate parameter id {pid!r} in optimizer_state_dict")
+            pid_to_live[pid] = (lp, lg, sg, g_idx)
+
+    populated_entries = 0
+    populated_groups: set[int] = set()
+    for pid, sv in osd["state"].items():
+        if pid not in pid_to_live:
+            raise ValueError(f"Orphan parameter id {pid!r} in optimizer_state_dict['state']")
+        if not isinstance(sv, Mapping):
+            raise ValueError(f"Non-mapping state entry for param id {pid!r}")
+        if len(sv) == 0:
+            continue
+        populated_entries += 1
+        live_p, live_grp, saved_grp, g_idx = pid_to_live[pid]
+        populated_groups.add(g_idx)
+        if isinstance(eff_opt, ForeachCautiousOrthoAdamW):
+            req_t_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq")
+            req_s_keys: tuple[str, ...] = ()
+        elif isinstance(eff_opt, CautiousOrthoGradOptimizerWrapper):
+            req_t_keys = ("z", "x", "exp_avg", "exp_avg_sq")
+            req_s_keys = ("step", "lr_sum")
+        elif isinstance(eff_opt, ScheduleFreeMuonOptimizer):
+            eff_use_muon = bool(saved_grp.get("use_muon", live_grp.get("use_muon", False)))
+            eff_muon_mom = float(saved_grp.get("muon_momentum", live_grp.get("muon_momentum", 0.0)))
+            if eff_use_muon:
+                req_t_keys = ("z", "x", "momentum_buffer") if eff_muon_mom > 0.0 else ("z", "x")
+            else:
+                req_t_keys = ("z", "x", "exp_avg_sq")
+            req_s_keys = ("step", "weight_sum")
+        elif isinstance(eff_opt, (torch.optim.Adam, torch.optim.AdamW)):
+            eff_amsgrad = bool(live_grp.get("amsgrad", False)) or bool(
+                saved_grp.get("amsgrad", False)
+            )
+            req_t_keys = (
+                ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+                if eff_amsgrad
+                else ("exp_avg", "exp_avg_sq")
+            )
+            req_s_keys = ("step",)
+        else:
+            req_t_keys = ()
+            req_s_keys = ()
+
+        for tk in req_t_keys:
+            tv = sv.get(tk)
+            if (
+                not isinstance(tv, torch.Tensor)
+                or not tv.is_floating_point()
+                or tuple(tv.shape) != tuple(live_p.shape)
+                or not bool(torch.isfinite(tv).all())
+            ):
+                raise ValueError(
+                    f"Missing, shape-mismatched, or non-finite optimizer tensor "
+                    f"{tk!r} for param {pid!r}"
+                )
+        for sk in req_s_keys:
+            sc = sv.get(sk)
+            if isinstance(sc, torch.Tensor):
+                if sc.numel() != 1 or not bool(torch.isfinite(sc).all()):
+                    raise ValueError(f"Invalid scalar tensor {sk!r} in optimizer state for {pid!r}")
+            elif (
+                isinstance(sc, bool)
+                or not isinstance(sc, (int, float))
+                or not math.isfinite(float(sc))
+            ):
+                raise ValueError(f"Missing/invalid scalar {sk!r} in optimizer state for {pid!r}")
+        for ak, av in sv.items():
+            if isinstance(av, torch.Tensor) and av.is_floating_point():
+                if not bool(torch.isfinite(av).all()):
+                    raise ValueError(f"Non-finite optimizer tensor {ak!r} for param {pid!r}")
+                if ak in ("exp_avg_sq", "max_exp_avg_sq") and bool((av < 0.0).any()):
+                    raise ValueError(
+                        f"Negative second-moment optimizer tensor {ak!r} for param {pid!r}"
+                    )
+
+    if isinstance(eff_opt, ForeachCautiousOrthoAdamW):
+        for g_idx in populated_groups:
+            if not group_step_valid[g_idx]:
+                raise ValueError(
+                    f"Missing or non-positive Foreach group _step_t on active group {g_idx}"
+                )
+
+    if require_populated and populated_entries == 0:
+        raise ValueError("Checkpoint optimizer_state_dict has empty state despite trained progress")
+
+
+def _try_resume_five_family_checkpoint(
+    *,
+    last_ckpt_p: Path,
+    record_id: str,
+    cur_policy_fp: str,
+    reopen_false_erank_guard: bool,
+    eff_max_epochs: int,
+    model: nn.Module,
+    opt: Any,
+    conv_ctrl: Any,
+    soup: Any,
+    weight_ema: Any,
+    asam: Any,
+    drop_gen: torch.Generator,
+    defaults: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Validate and atomically restore a 5-family checkpoint with ZERO GPU clone backups.
+
+    Phase A loads on CPU and validates EVERY component read-only BEFORE taking any backup or
+    mutating any live object. Phase B snapshots live state strictly onto CPU (0 extra GPU VRAM)
+    and commits atomically with full rollback on error. Returning from this helper frame releases
+    all loaded checkpoint locals (`ck`, `msd`, `osd`, `_pre_*`) immediately.
+    """
+    try:
+        ck = torch.load(last_ckpt_p, map_location="cpu", weights_only=False)
+        if not isinstance(ck, Mapping) or str(ck.get("record_id", "")) != record_id:
+            return None
+
+        # Phase A: strict read-only validation BEFORE any backup or live mutation!
+        ck_policy_fp = ck.get("stopping_policy_fingerprint")
+        ck_ctrl_raw = ck.get("conv_ctrl_state")
+        is_true_legacy_ckpt = ck_policy_fp is None
+        allow_legacy_reopen = (
+            bool(reopen_false_erank_guard)
+            and is_true_legacy_ckpt
+            and isinstance(ck_ctrl_raw, Mapping)
+            and int(ck_ctrl_raw.get("policy_version", 1)) < 2
+            and (ck_ctrl_raw.get("should_stop") is True)
+            and ck_ctrl_raw.get("stop_reason") == "erank_collapse_guard"
+        )
+        if str(ck_policy_fp or "") != cur_policy_fp:
+            if not allow_legacy_reopen:
+                raise ValueError(
+                    f"Checkpoint stopping_policy_fingerprint missing/mismatch: "
+                    f"{ck_policy_fp!r} != {cur_policy_fp!r}"
+                )
+
+        def _check_tensor_representable(src_t: Any, dst_t: torch.Tensor, label: str) -> None:
+            if not isinstance(src_t, torch.Tensor) or tuple(src_t.shape) != tuple(dst_t.shape):
+                raise ValueError(f"Checkpoint tensor shape/type mismatch on {label!r}")
+            if (
+                src_t.is_complex() != dst_t.is_complex()
+                or src_t.is_floating_point() != dst_t.is_floating_point()
+                or (src_t.dtype == torch.bool) != (dst_t.dtype == torch.bool)
+            ):
+                raise ValueError(
+                    f"Checkpoint tensor dtype family mismatch on {label!r}: "
+                    f"{src_t.dtype} vs {dst_t.dtype}"
+                )
+            if (src_t.is_floating_point() or src_t.is_complex()) and not bool(
+                torch.isfinite(src_t).all()
+            ):
+                raise ValueError(f"Checkpoint tensor non-finite on {label!r}")
+            if dst_t.is_floating_point() and src_t.numel() > 0:
+                max_abs = float(src_t.detach().abs().amax().item())
+                if max_abs > float(torch.finfo(dst_t.dtype).max):
+                    raise ValueError(
+                        f"Checkpoint tensor overflows target dtype {dst_t.dtype} on {label!r}"
+                    )
+
+        msd = ck.get("model_state_dict")
+        if not isinstance(msd, Mapping):
+            raise ValueError("Missing/invalid model_state_dict in checkpoint")
+        cur_msd = model.state_dict()
+        if set(msd.keys()) != set(cur_msd.keys()):
+            raise ValueError("Checkpoint model_state_dict keys mismatch")
+        for _mk, _mv in cur_msd.items():
+            _check_tensor_representable(msd[_mk], _mv, _mk)
+
+        ck_epochs_run = int(ck.get("epochs_run", 0))
+        if ck_epochs_run < 0:
+            raise ValueError(f"Negative epochs_run={ck_epochs_run}")
+        ck_best_val_ic = float(ck.get("best_val_ic", defaults["best_val_ic"]))
+        ck_best_val_score = float(ck.get("best_val_score", defaults["best_val_score"]))
+        ck_best_val_epoch = int(ck.get("best_val_epoch", defaults["best_val_epoch"]))
+        ck_opt_steps_done = int(ck.get("opt_steps_done", defaults["opt_steps_done"]))
+        ck_wd_step_cur = int(ck.get("wd_step_cur", defaults["wd_step_cur"]))
+        ck_wd_total_steps = max(1, int(ck.get("wd_total_steps", defaults["wd_total_steps"])))
+        if ck_opt_steps_done < 0 or ck_wd_step_cur < 0 or ck_best_val_epoch < 0:
+            raise ValueError("Negative step/epoch counters in checkpoint")
+
+        osd = ck.get("optimizer_state_dict")
+        _validate_optimizer_state_dict(
+            opt,
+            osd,
+            require_populated=(ck_opt_steps_done > 0 or ck_best_val_epoch > 0),
+        )
+
+        ck_best_sd = ck.get("best_sd")
+        if ck_best_sd is not None:
+            if ck_opt_steps_done == 0 and ck_best_val_epoch == 0:
+                raise ValueError(
+                    "Checkpoint contains best_sd despite opt_steps_done == 0 "
+                    "and best_val_epoch == 0"
+                )
+            if not isinstance(ck_best_sd, Mapping) or set(ck_best_sd.keys()) != set(cur_msd.keys()):
+                raise ValueError("Invalid/incomplete best_sd in checkpoint")
+            for _bk, _bv in cur_msd.items():
+                _check_tensor_representable(ck_best_sd[_bk], _bv, f"best_sd.{_bk}")
+        elif ck_epochs_run > 0 and ck_best_val_epoch > 0:
+            raise ValueError("Checkpoint missing best_sd despite best_val_epoch > 0")
+
+        if soup is not None and ck.get("soup_state") is not None:
+            if not isinstance(ck["soup_state"], Mapping):
+                raise ValueError("Invalid soup_state in checkpoint")
+            expected_p_shapes = {n: tuple(p.shape) for n, p in model.named_parameters()}
+            FisherWeightedModelSoup.validate_state_dict(
+                ck["soup_state"],
+                max_snapshots=soup.max_snapshots,
+                expected_param_shapes=expected_p_shapes,
+            )
+        if conv_ctrl is not None and ck_ctrl_raw is not None:
+            if not isinstance(ck_ctrl_raw, Mapping):
+                raise ValueError("Invalid conv_ctrl_state in checkpoint")
+        if weight_ema is not None and ck.get("weight_ema_state") is not None:
+            if not isinstance(ck["weight_ema_state"], Mapping):
+                raise ValueError("Invalid weight_ema_state in checkpoint")
+
+        # NEVER exempt a current-fingerprint checkpoint from `asam_state` / `drop_gen_state`!
+        is_current_fmt_ckpt = (ck_policy_fp is not None) or (
+            isinstance(ck_ctrl_raw, Mapping) and int(ck_ctrl_raw.get("policy_version", 1)) >= 2
+        )
+        ck_asam_sd = ck.get("asam_state")
+        if asam is not None:
+            if ck_asam_sd is None:
+                if is_current_fmt_ckpt or not allow_legacy_reopen:
+                    raise ValueError("Missing asam_state in checkpoint")
+            else:
+                PeriodicASAMController.validate_state_dict(ck_asam_sd)
+        ck_dg_sd = ck.get("drop_gen_state")
+        expected_dg_shape = tuple(drop_gen.get_state().shape)
+        if ck_dg_sd is None:
+            if is_current_fmt_ckpt or not allow_legacy_reopen:
+                raise ValueError("Missing drop_gen_state in checkpoint")
+        elif (
+            not isinstance(ck_dg_sd, torch.Tensor)
+            or ck_dg_sd.dtype != torch.uint8
+            or tuple(ck_dg_sd.shape) != expected_dg_shape
+        ):
+            raise ValueError("Invalid drop_gen_state in checkpoint")
+
+        # Phase B: CPU-only rollback snapshots & `out_best_sd` clone (0 extra GPU bytes!)
+        # BEFORE mutating any live object, then atomic commit with `BaseException` rollback.
+        out_best_sd = (
+            {k: v.detach().to(device="cpu", copy=True) for k, v in ck_best_sd.items()}
+            if isinstance(ck_best_sd, Mapping)
+            else None
+        )
+        _pre_model_sd = {k: v.detach().to(device="cpu", copy=True) for k, v in cur_msd.items()}
+        _pre_opt_sd = _snapshot_optimizer_state_cpu(opt)
+        _pre_ctrl_sd = conv_ctrl.state_dict() if conv_ctrl is not None else None
+        _pre_soup_sd = _tree_to_cpu_clone(soup.state_dict()) if soup is not None else None
+        _pre_ema_sd = weight_ema.state_dict(to_cpu=True) if weight_ema is not None else None
+        _pre_asam_sd = copy.deepcopy(asam.state_dict()) if asam is not None else None
+        _pre_drop_gen_sd = drop_gen.get_state().detach().to(device="cpu", copy=True)
+        try:
+            if soup is not None and isinstance(ck.get("soup_state"), Mapping):
+                soup.load_state_dict(ck["soup_state"])
+            if weight_ema is not None and isinstance(ck.get("weight_ema_state"), Mapping):
+                weight_ema.load_state_dict(ck["weight_ema_state"])
+            if conv_ctrl is not None and isinstance(ck_ctrl_raw, Mapping):
+                conv_ctrl.load_state_dict(
+                    ck_ctrl_raw,
+                    reopen_false_erank_guard=bool(reopen_false_erank_guard),
+                )
+            model.load_state_dict(msd, strict=True)
+            opt.load_state_dict(osd)
+            if asam is not None and isinstance(ck_asam_sd, dict):
+                asam.load_state_dict(ck_asam_sd)
+            if isinstance(ck_dg_sd, torch.Tensor):
+                drop_gen.set_state(ck_dg_sd.detach().cpu())
+            # If rung guard cleared stale warmdown (or checkpoint is still pre-warmdown),
+            # restore base optimizer LRs AFTER `opt.load_state_dict` so resumed steps NEVER
+            # run at a decayed warmdown LR!
+            if conv_ctrl is not None and not conv_ctrl.in_warmdown:
+                if getattr(conv_ctrl, "_stale_warmdown_cleared", False) or (
+                    conv_ctrl.epochs_run < conv_ctrl.effective_min_epochs
+                ):
+                    conv_ctrl.restore_base_optimizer_hyperparams(opt)
+            start_epoch_out = ck_epochs_run
+            # Never re-enter training loop for a terminal checkpoint whose reopen was refused!
+            if conv_ctrl is not None and conv_ctrl.should_stop:
+                start_epoch_out = eff_max_epochs
+            return dict(
+                start_epoch_idx=start_epoch_out,
+                epochs_run=ck_epochs_run,
+                best_val_ic=ck_best_val_ic,
+                best_val_score=ck_best_val_score,
+                best_val_epoch=ck_best_val_epoch,
+                opt_steps_done=ck_opt_steps_done,
+                wd_step_cur=ck_wd_step_cur,
+                wd_total_steps=ck_wd_total_steps,
+                best_sd=out_best_sd,
+            )
+        except BaseException as _commit_err:
+            for _rb_fn in (
+                lambda: model.load_state_dict(_pre_model_sd, strict=True),
+                lambda: opt.load_state_dict(_pre_opt_sd),
+                lambda: (
+                    conv_ctrl.load_state_dict(_pre_ctrl_sd)
+                    if (conv_ctrl is not None and _pre_ctrl_sd is not None)
+                    else None
+                ),
+                lambda: (
+                    soup.load_state_dict(_pre_soup_sd)
+                    if (soup is not None and _pre_soup_sd is not None)
+                    else None
+                ),
+                lambda: (
+                    weight_ema.load_state_dict(_pre_ema_sd)
+                    if (weight_ema is not None and _pre_ema_sd is not None)
+                    else None
+                ),
+                lambda: (
+                    asam.load_state_dict(_pre_asam_sd)
+                    if (asam is not None and _pre_asam_sd is not None)
+                    else None
+                ),
+                lambda: drop_gen.set_state(_pre_drop_gen_sd),
+            ):
+                try:
+                    _rb_fn()
+                except BaseException:
+                    pass
+            if not isinstance(_commit_err, Exception):
+                raise
+            return None
+    except Exception:
+        return None
+
+
 def run_super_champion_trial(
     *,
     champion_id: str,
@@ -3911,7 +4891,9 @@ def run_super_champion_trial(
     warmdown_epochs: int = 3,
     overfit_gap_patience: int = 2,
     overfit_gap_tol: float = 0.025,
-    min_erank_ratio: float = 0.03,
+    min_erank_ratio: float = 0.0,
+    min_abs_erank: float = 1.005,
+    reopen_false_erank_guard: bool = False,
     enable_jepa_pretrain: bool | Literal["auto"] = False,
     jepa_min_epochs: int = 2,
     jepa_max_epochs: int = 15,
@@ -4376,16 +5358,7 @@ def run_super_champion_trial(
         else None
     )
 
-    if spec.agc_mode == "off":
-        agc_params: list[torch.nn.Parameter] | None = None
-    elif spec.agc_mode == "exclude_f4":
-        agc_params = [
-            p
-            for n, p in model.named_parameters()
-            if p.requires_grad and "quant_tool_adapter." not in n and "agentic_tools." not in n
-        ]
-    else:
-        agc_params = [p for p in model.parameters() if p.requires_grad]
+    agc_params = _select_agc_params(model, spec.agc_mode)
 
     loss_fn = MMARRSMultiTaskLoss(
         noic_pinball_twin=False,
@@ -4464,6 +5437,7 @@ def run_super_champion_trial(
                 overfit_gap_patience=max(1, int(overfit_gap_patience)),
                 overfit_gap_tol=float(overfit_gap_tol),
                 min_erank_ratio=float(min_erank_ratio),
+                min_abs_erank=float(min_abs_erank),
             ),
             optimizer=opt,
         )
@@ -4722,8 +5696,9 @@ def run_super_champion_trial(
                     ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
                     ic_cnt_t = ic_cnt_t + act_f
                 if fh_t is not None and fh_t.ndim >= 2 and int(fh_t.shape[0]) >= 4:
-                    er_v = rprobe(fh_t.detach())["participation_rank"]
-                    er_ok = torch.isfinite(er_v) & (er_v > 0.0)
+                    rp_out = rprobe(fh_t.detach())
+                    er_v = rp_out["participation_rank"]
+                    er_ok = torch.isfinite(er_v) & (er_v >= 0.0) & (rp_out["active_rows"] >= 4.0)
                     er_sum_t = er_sum_t + torch.where(er_ok, er_v, torch.zeros_like(er_v))
                     er_cnt_t = er_cnt_t + er_ok.to(dtype=torch.float32)
             wp_cur = ld["portfolio_weights"]
@@ -4760,7 +5735,7 @@ def run_super_champion_trial(
     t0 = time.perf_counter()
     best_val_ic = -1e9
     best_val_score = float("-inf")
-    best_val_epoch = 1
+    best_val_epoch = 0
     epochs_run = 0
     peak_train_val_gap_fixed = 0.0
     final_train_val_gap_fixed = 0.0
@@ -4780,46 +5755,61 @@ def run_super_champion_trial(
         run_art_dir.mkdir(parents=True, exist_ok=True)
     epoch_tel_gz = (run_art_dir / "epoch_telemetry.jsonl.gz") if run_art_dir is not None else None
     last_ckpt_p = (run_art_dir / "last_checkpoint.pt") if run_art_dir is not None else None
+    cur_policy_fp = _stopping_policy_fingerprint(
+        stop_mode=stop_mode,
+        min_abs_erank=min_abs_erank,
+        min_erank_ratio=min_erank_ratio,
+        overfit_gap_patience=overfit_gap_patience,
+        overfit_gap_tol=overfit_gap_tol,
+    )
     start_epoch_idx = 0
     if last_ckpt_p is not None and last_ckpt_p.is_file():
-        try:
-            ck = torch.load(last_ckpt_p, map_location="cpu", weights_only=False)
-            if isinstance(ck, Mapping) and str(ck.get("record_id", "")) == record_id:
-                model.load_state_dict(ck["model_state_dict"], strict=True)
-                if "optimizer_state_dict" in ck:
-                    opt.load_state_dict(ck["optimizer_state_dict"])
-                start_epoch_idx = int(ck.get("epochs_run", 0))
-                epochs_run = start_epoch_idx
-                best_val_ic = float(ck.get("best_val_ic", best_val_ic))
-                best_val_score = float(ck.get("best_val_score", best_val_score))
-                best_val_epoch = int(ck.get("best_val_epoch", best_val_epoch))
-                opt_steps_done = int(ck.get("opt_steps_done", opt_steps_done))
-                wd_step_cur = int(ck.get("wd_step_cur", wd_step_cur))
-                wd_total_steps = int(ck.get("wd_total_steps", wd_total_steps))
-                if isinstance(ck.get("best_sd"), dict):
-                    best_sd = ck["best_sd"]
-                if conv_ctrl is not None and isinstance(ck.get("conv_ctrl_state"), Mapping):
-                    for _k, _v in ck["conv_ctrl_state"].items():
-                        if hasattr(conv_ctrl, _k):
-                            setattr(conv_ctrl, _k, _v)
-                if weight_ema is not None and isinstance(ck.get("weight_ema_state"), Mapping):
-                    _ws = ck["weight_ema_state"]
-                    weight_ema.num_updates = int(_ws.get("num_updates", weight_ema.num_updates))
-                    weight_ema.swa_count = int(_ws.get("swa_count", weight_ema.swa_count))
-                    weight_ema.swa_start_step = int(
-                        _ws.get("swa_start_step", weight_ema.swa_start_step)
-                    )
-                    if isinstance(_ws.get("shadow"), Mapping):
-                        for _sn, _st in _ws["shadow"].items():
-                            if _sn in weight_ema.shadow:
-                                weight_ema.shadow[_sn].copy_(
-                                    _st.to(
-                                        device=weight_ema.shadow[_sn].device,
-                                        dtype=weight_ema.shadow[_sn].dtype,
-                                    )
-                                )
-        except Exception:
-            start_epoch_idx = 0
+        _resumed_ck = _try_resume_five_family_checkpoint(
+            last_ckpt_p=last_ckpt_p,
+            record_id=record_id,
+            cur_policy_fp=cur_policy_fp,
+            reopen_false_erank_guard=bool(reopen_false_erank_guard),
+            eff_max_epochs=eff_max_epochs,
+            model=model,
+            opt=opt,
+            conv_ctrl=conv_ctrl,
+            soup=soup,
+            weight_ema=weight_ema,
+            asam=asam,
+            drop_gen=drop_gen,
+            defaults=dict(
+                best_val_ic=best_val_ic,
+                best_val_score=best_val_score,
+                best_val_epoch=best_val_epoch,
+                opt_steps_done=opt_steps_done,
+                wd_step_cur=wd_step_cur,
+                wd_total_steps=wd_total_steps,
+            ),
+        )
+        if _resumed_ck is not None:
+            start_epoch_idx = int(_resumed_ck["start_epoch_idx"])
+            epochs_run = int(_resumed_ck["epochs_run"])
+            best_val_ic = float(_resumed_ck["best_val_ic"])
+            best_val_score = float(_resumed_ck["best_val_score"])
+            best_val_epoch = int(_resumed_ck["best_val_epoch"])
+            opt_steps_done = int(_resumed_ck["opt_steps_done"])
+            wd_step_cur = int(_resumed_ck["wd_step_cur"])
+            wd_total_steps = int(_resumed_ck["wd_total_steps"])
+            if isinstance(_resumed_ck.get("best_sd"), Mapping):
+                best_sd = dict(_resumed_ck["best_sd"])
+        del _resumed_ck
+
+    opt_steps_done_t = torch.full((), int(opt_steps_done), device=dev, dtype=torch.int64)
+    wd_step_cur_t = torch.full((), int(wd_step_cur), device=dev, dtype=torch.int64)
+    step_buf_refs: list[tuple[str, torch.Tensor]] = [
+        (bn, bv) for bn, bv in model.named_buffers() if _is_step_mutable_buffer(bn)
+    ]
+    spec_buf_refs: list[tuple[str, torch.Tensor]] = []
+    for _sn, _sm in model.named_modules():
+        if callable(getattr(_sm, "update_spectral_buffers", None)):
+            for _bn, _bv in _sm.named_buffers(recurse=False):
+                spec_buf_refs.append((f"{_sn}.{_bn}" if _sn else _bn, _bv))
+    loss_buf_refs: list[tuple[str, torch.Tensor]] = list(loss_fn.named_buffers())
 
     try:
         for _ep in range(start_epoch_idx, eff_max_epochs):
@@ -4840,13 +5830,15 @@ def run_super_champion_trial(
             prev_alpha_ids = None
 
             ep_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
-            ep_loss_cnt = 0
+            ep_loss_valid_cnt = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_accepted_steps = torch.zeros((), device=dev, dtype=torch.float32)
             ep_ic_sum = torch.zeros((), device=dev, dtype=torch.float32)
             ep_ic_cnt = torch.zeros((), device=dev, dtype=torch.float32)
             ep_er_sum = torch.zeros((), device=dev, dtype=torch.float32)
             ep_er_cnt = torch.zeros((), device=dev, dtype=torch.float32)
             ep_gnorm_sum = torch.zeros((), device=dev, dtype=torch.float32)
-            ep_gnorm_cnt = 0
+            ep_gnorm_cnt = torch.zeros((), device=dev, dtype=torch.float32)
+            wd_chunks_in_ep = 0
 
             dev_iter = _iter_dev_sessions(train_s, dev, bw_profile, preloaded_dev=pre_tr)
             chunk_batches: list[dict[str, torch.Tensor]] = []
@@ -4889,52 +5881,31 @@ def run_super_champion_trial(
 
                 sessions_seen += len(chunk_batches)
 
-                if conv_ctrl is not None and conv_ctrl.in_warmdown:
-                    conv_ctrl.step_warmdown_optimizer(
+                in_wd_now = conv_ctrl is not None and conv_ctrl.in_warmdown
+                if in_wd_now:
+                    assert conv_ctrl is not None
+                    # Zero-sync exact accepted-step warmdown on device (rejected steps NEVER
+                    # advance `wd_step_cur_t`, so the first accepted step receives initial LR!).
+                    conv_ctrl.step_warmdown_optimizer_zero_sync(
                         opt,
-                        step_in_warmdown=wd_step_cur,
+                        step_in_warmdown_t=wd_step_cur_t,
                         total_warmdown_steps=wd_total_steps,
+                        fallback_step_in_warmdown=wd_step_cur + wd_chunks_in_ep,
                     )
-                    wd_step_cur += 1
+                    wd_chunks_in_ep += 1
 
                 do_asam_now = asam is not None and asam.should_apply_asam()
-                st_snap = _detach_tree(state) if do_asam_now else None
-                wp_snap = w_prev.detach().clone() if (do_asam_now and w_prev is not None) else None
-                wp_ids_snap = (
-                    w_prev_ids.detach().clone()
-                    if (do_asam_now and w_prev_ids is not None)
-                    else None
-                )
-                pa_u_snap = (
-                    prev_alpha_u.detach().clone()
-                    if (do_asam_now and prev_alpha_u is not None)
-                    else None
-                )
+                # Snapshot pre-chunk recurrent carry & mutable episodic/loss buffers so a
+                # rejected chunk (`found_inf_step=True`) never poisons subsequent sessions.
+                st_snap = _detach_tree(state)
+                wp_snap = w_prev.detach().clone() if w_prev is not None else None
+                wp_ids_snap = w_prev_ids.detach().clone() if w_prev_ids is not None else None
+                pa_u_snap = prev_alpha_u.detach().clone() if prev_alpha_u is not None else None
                 pa_ids_snap = (
-                    prev_alpha_ids.detach().clone()
-                    if (do_asam_now and prev_alpha_ids is not None)
-                    else None
+                    prev_alpha_ids.detach().clone() if prev_alpha_ids is not None else None
                 )
-                loss_sd_snap = (
-                    {k: v.detach().clone() for k, v in loss_fn.state_dict().items()}
-                    if do_asam_now
-                    else None
-                )
-                qta = getattr(model, "quant_tool_adapter", None)
-                tool_bias_snap = (
-                    qta.tool_balance_bias.detach().clone()
-                    if (do_asam_now and qta is not None and hasattr(qta, "tool_balance_bias"))
-                    else None
-                )
-                trace_buf_snap = (
-                    {
-                        bn: bv.detach().clone()
-                        for bn, bv in model.named_buffers()
-                        if bn.endswith("_traces")
-                    }
-                    if do_asam_now
-                    else None
-                )
+                loss_sd_snap = {ln: lv.detach().clone() for ln, lv in loss_buf_refs}
+                step_buf_snap = {bn: bv.detach().clone() for bn, bv in step_buf_refs}
 
                 opt.zero_grad(set_to_none=True)
                 (
@@ -4957,12 +5928,8 @@ def run_super_champion_trial(
                     prev_alpha_ids,
                     chunk_weights if train_session_weights is not None else None,
                 )
-                ep_loss_sum = ep_loss_sum + loss_1.detach().float()
-                ep_loss_cnt += 1
-                ep_ic_sum = ep_ic_sum + c_ic_s
-                ep_ic_cnt = ep_ic_cnt + c_ic_n
-                ep_er_sum = ep_er_sum + c_er_s
-                ep_er_cnt = ep_er_cnt + c_er_n
+                loss_1_f = loss_1.detach().float()
+                loss_1_ok = torch.isfinite(loss_1_f)
 
                 loss_1.backward()
                 if agc_params is not None:
@@ -4972,25 +5939,35 @@ def run_super_champion_trial(
                 )
                 if isinstance(gn_t, torch.Tensor):
                     gn_f = gn_t.detach().float()
-                    ep_gnorm_sum = ep_gnorm_sum + torch.where(
-                        torch.isfinite(gn_f), gn_f, torch.zeros_like(gn_f)
+                    gn_1_ok = torch.isfinite(gn_f)
+                else:
+                    gn_f = torch.full((), float(gn_t), device=dev, dtype=torch.float32)
+                    gn_1_ok = torch.full(
+                        (), math.isfinite(float(gn_t)), device=dev, dtype=torch.bool
                     )
-                    ep_gnorm_cnt += 1
+                found_inf_1 = (~loss_1_ok) | (~gn_1_ok)
 
                 if asam is not None:
                     if do_asam_now:
-                        asam.first_step(zero_grad=True)
-                        if loss_sd_snap is not None:
-                            loss_fn.load_state_dict(loss_sd_snap, strict=True)
-                        if tool_bias_snap is not None and qta is not None:
-                            qta.tool_balance_bias.copy_(tool_bias_snap)
-                        if trace_buf_snap:
-                            with torch.no_grad():
-                                for bn, bv in model.named_buffers():
-                                    if bn in trace_buf_snap:
-                                        bv.copy_(trace_buf_snap[bn])
+                        asam.first_step(zero_grad=True, found_inf=found_inf_1)
+                        with torch.no_grad():
+                            for ln, lv in loss_buf_refs:
+                                lv.copy_(loss_sd_snap[ln])
+                            for bn, bv in step_buf_refs:
+                                bv.copy_(step_buf_snap[bn])
                         try:
-                            loss_2, _, _, _, _, _, _, _, _, _ = _run_chunk(
+                            (
+                                loss_2,
+                                state_next,
+                                wp_next,
+                                wp_ids_next,
+                                pa_u_next,
+                                pa_ids_next,
+                                _,
+                                _,
+                                _,
+                                _,
+                            ) = _run_chunk(
                                 chunk_batches,
                                 st_snap,
                                 wp_snap,
@@ -5002,44 +5979,113 @@ def run_super_champion_trial(
                             loss_2.backward()
                             if agc_params is not None:
                                 adaptive_gradient_clip_(agc_params, clip_factor=0.01)
-                            torch.nn.utils.clip_grad_norm_(
+                            gn_2 = torch.nn.utils.clip_grad_norm_(
                                 model.parameters(), max_norm=2.0, error_if_nonfinite=False
                             )
+                            gn_2_ok = (
+                                torch.isfinite(gn_2.detach())
+                                if isinstance(gn_2, torch.Tensor)
+                                else torch.full(
+                                    (), math.isfinite(float(gn_2)), device=dev, dtype=torch.bool
+                                )
+                            )
+                            found_inf_2 = (
+                                found_inf_1 | (~torch.isfinite(loss_2.detach())) | (~gn_2_ok)
+                            )
                         except Exception:
-                            if tool_bias_snap is not None and qta is not None:
-                                qta.tool_balance_bias.copy_(tool_bias_snap)
-                            if trace_buf_snap:
-                                with torch.no_grad():
-                                    for bn, bv in model.named_buffers():
-                                        if bn in trace_buf_snap:
-                                            bv.copy_(trace_buf_snap[bn])
+                            with torch.no_grad():
+                                for ln, lv in loss_buf_refs:
+                                    lv.copy_(loss_sd_snap[ln])
+                                for bn, bv in step_buf_refs:
+                                    bv.copy_(step_buf_snap[bn])
                             asam._restore_saved_params_on_abort()
                             raise
-                        asam.second_step(zero_grad=False)
+                        found_inf_step = asam.second_step(zero_grad=False, found_inf=found_inf_2)
                     else:
-                        asam.second_step(zero_grad=False)
+                        found_inf_step = asam.second_step(zero_grad=False, found_inf=found_inf_1)
                 else:
-                    opt.step()
-                _update_spectral_buffers_post_step(model)
+                    found_inf_step = step_optimizer_zero_sync_guarded(opt, found_inf=found_inf_1)
+
+                ok_step_b = (~found_inf_step).to(device=dev, dtype=torch.bool).reshape(())
+                ok_step_i64 = ok_step_b.to(dtype=torch.int64)
+                ep_accepted_steps = ep_accepted_steps + ok_step_b.to(dtype=torch.float32)
+
+                # Commit epoch telemetry ONLY for accepted optimizer steps so a rejected rank-0
+                # chunk can NEVER pollute epoch eRank or falsely trigger `erank_collapse_guard`!
+                ep_loss_sum = ep_loss_sum + torch.where(
+                    ok_step_b & loss_1_ok, loss_1_f, torch.zeros_like(loss_1_f)
+                )
+                ep_loss_valid_cnt = ep_loss_valid_cnt + (ok_step_b & loss_1_ok).to(
+                    dtype=torch.float32
+                )
+                ep_ic_sum = ep_ic_sum + torch.where(ok_step_b, c_ic_s, torch.zeros_like(c_ic_s))
+                ep_ic_cnt = ep_ic_cnt + torch.where(ok_step_b, c_ic_n, torch.zeros_like(c_ic_n))
+                ep_er_sum = ep_er_sum + torch.where(ok_step_b, c_er_s, torch.zeros_like(c_er_s))
+                ep_er_cnt = ep_er_cnt + torch.where(ok_step_b, c_er_n, torch.zeros_like(c_er_n))
+                ep_gnorm_sum = ep_gnorm_sum + torch.where(
+                    ok_step_b & gn_1_ok, gn_f, torch.zeros_like(gn_f)
+                )
+                ep_gnorm_cnt = ep_gnorm_cnt + (ok_step_b & gn_1_ok).to(dtype=torch.float32)
+
+                # Zero-sync rollback of step-mutated episodic/trace/routing/loss buffers & carry!
+                with torch.no_grad():
+                    for bn, bv in step_buf_refs:
+                        c_b = ok_step_b.to(device=bv.device)
+                        bv.copy_(torch.where(c_b, bv, step_buf_snap[bn]))
+                    for ln, lv in loss_buf_refs:
+                        c_l = ok_step_b.to(device=lv.device)
+                        lv.copy_(torch.where(c_l, lv, loss_sd_snap[ln]))
+
+                if spec_buf_refs:
+                    spec_buf_snap = {bn: bv.detach().clone() for bn, bv in spec_buf_refs}
+                    _update_spectral_buffers_post_step(model)
+                    with torch.no_grad():
+                        for bn, bv in spec_buf_refs:
+                            c_s = ok_step_b.to(device=bv.device)
+                            bv.copy_(torch.where(c_s, bv, spec_buf_snap[bn]))
+                else:
+                    _update_spectral_buffers_post_step(model)
                 if weight_ema is not None:
-                    weight_ema.update(step_idx=opt_steps_done)
-                if opt_steps_done == 0 and should_gc_freeze and not gc_frozen:
+                    weight_ema.update(
+                        step_idx=opt_steps_done_t,
+                        found_inf=found_inf_step,
+                        optimizer=opt,
+                    )
+                if should_gc_freeze and not gc_frozen:
                     gc.collect()
                     gc.freeze()
                     gc.disable()
                     gc_frozen = True
-                opt_steps_done += 1
+                opt_steps_done_t.add_(ok_step_i64)
+                if in_wd_now:
+                    wd_step_cur_t.add_(ok_step_i64)
 
-                state = state_next
-                w_prev = wp_next
-                w_prev_ids = wp_ids_next
-                prev_alpha_u = pa_u_next
-                prev_alpha_ids = pa_ids_next
+                state = _where_tree_step_gated(ok_step_b, state_next, st_snap)
+                w_prev = _where_tree_step_gated(ok_step_b, wp_next, wp_snap)
+                w_prev_ids = _where_tree_step_gated(
+                    ok_step_b, wp_ids_next, wp_ids_snap, id_sentinel=True
+                )
+                prev_alpha_u = _where_tree_step_gated(ok_step_b, pa_u_next, pa_u_snap)
+                prev_alpha_ids = _where_tree_step_gated(
+                    ok_step_b, pa_ids_next, pa_ids_snap, id_sentinel=True
+                )
                 chunk_batches = []
                 chunk_weights = []
 
-            # Single epoch-boundary telemetry read (ZERO inner-loop host syncs!)
-            ep_train_loss = float((ep_loss_sum / float(max(ep_loss_cnt, 1))).item())
+            # Single epoch-boundary telemetry & counter sync (0 inner-loop syncs!)
+            opt_steps_done = int(opt_steps_done_t.item())
+            wd_step_cur = int(wd_step_cur_t.item())
+            if conv_ctrl is not None and conv_ctrl.in_warmdown:
+                conv_ctrl.step_warmdown_optimizer(
+                    opt,
+                    step_in_warmdown=wd_step_cur,
+                    total_warmdown_steps=wd_total_steps,
+                )
+            loss_n_val = float(ep_loss_valid_cnt.item())
+            ep_train_loss = (
+                float(ep_loss_sum.item()) / loss_n_val if loss_n_val > 0.0 else float("nan")
+            )
+            ep_accepted_cnt = int(round(float(ep_accepted_steps.item())))
             ic_n_val = float(ep_ic_cnt.item())
             ep_train_ic = float(ep_ic_sum.item()) / ic_n_val if ic_n_val > 0.0 else None
             er_n_val = float(ep_er_cnt.item())
@@ -5066,11 +6112,8 @@ def run_super_champion_trial(
             v_crps_raw = float(val_m.get("crps", float("nan")))
             v_crps = v_crps_raw if math.isfinite(v_crps_raw) else None
             v_comp_ep = float(compute_val_composite_score(v_ic, val_icir=v_icir, val_crps=v_crps))
-            ep_grad_norm = (
-                float((ep_gnorm_sum / float(max(ep_gnorm_cnt, 1))).item())
-                if ep_gnorm_cnt > 0
-                else 0.0
-            )
+            gn_n_val = float(ep_gnorm_cnt.item())
+            ep_grad_norm = float(ep_gnorm_sum.item()) / gn_n_val if gn_n_val > 0.0 else 0.0
             should_stop_now = False
 
             if conv_ctrl is not None:
@@ -5083,11 +6126,16 @@ def run_super_champion_trial(
                     grad_norm=ep_grad_norm,
                     erank=ep_erank,
                     hidden_dim=int(hidden_dim),
+                    steps_in_epoch=ep_accepted_cnt,
                 )
                 v_score = float(ctrl_out["val_score"])
-                if soup is not None:
+                if soup is not None and ep_accepted_cnt > 0 and math.isfinite(v_score):
                     soup.add_snapshot(model, optimizer=opt, val_score=v_score)
-                if ctrl_out["is_best_epoch"] or best_sd is None:
+                if (
+                    ep_accepted_cnt > 0
+                    and math.isfinite(v_score)
+                    and (ctrl_out["is_best_epoch"] or best_sd is None)
+                ):
                     best_val_score = v_score
                     best_val_ic = v_ic
                     best_val_epoch = int(ctrl_out["best_val_epoch"])
@@ -5097,15 +6145,20 @@ def run_super_champion_trial(
                         weight_ema.swa_start_step = opt_steps_done
                     wd_total_steps = max(1, max(1, int(warmdown_epochs)) * steps_per_epoch)
                     wd_step_cur = 0
+                    wd_step_cur_t.zero_()
                 should_stop_now = bool(ctrl_out["should_stop"])
             else:
                 if ep_train_ic is not None and math.isfinite(v_ic):
                     gap_f = ep_train_ic - v_ic
                     final_train_val_gap_fixed = gap_f
                     peak_train_val_gap_fixed = max(peak_train_val_gap_fixed, gap_f)
-                if soup is not None:
+                if soup is not None and ep_accepted_cnt > 0 and math.isfinite(v_ic):
                     soup.add_snapshot(model, optimizer=opt, val_score=v_ic)
-                if v_ic > best_val_ic or best_sd is None:
+                if (
+                    ep_accepted_cnt > 0
+                    and math.isfinite(v_ic)
+                    and (v_ic > best_val_ic or best_sd is None)
+                ):
                     best_val_ic = v_ic
                     best_val_score = v_ic
                     best_val_epoch = epochs_run
@@ -5143,55 +6196,25 @@ def run_super_champion_trial(
                         warmdown_active=(
                             bool(conv_ctrl.in_warmdown) if conv_ctrl is not None else False
                         ),
+                        overfit_gap_strikes=(
+                            int(conv_ctrl.overfit_gap_strikes) if conv_ctrl is not None else 0
+                        ),
+                        erank_collapse_strikes=(
+                            int(conv_ctrl.erank_collapse_strikes) if conv_ctrl is not None else 0
+                        ),
                         gross_exposure=round(float(val_m.get("mean_gross_exposure", 1.0)), 4),
                     ),
                 )
             if last_ckpt_p is not None:
                 ck_tmp = last_ckpt_p.with_suffix(".pt.tmp")
-                _ctrl_state = (
-                    dict(
-                        epochs_run=int(conv_ctrl.epochs_run),
-                        best_val_score=float(conv_ctrl.best_val_score),
-                        best_val_epoch=int(conv_ctrl.best_val_epoch),
-                        no_improve_epochs=int(conv_ctrl.no_improve_epochs),
-                        overfit_gap_strikes=int(conv_ctrl.overfit_gap_strikes),
-                        erank_collapse_strikes=int(conv_ctrl.erank_collapse_strikes),
-                        phase=str(conv_ctrl.phase),
-                        in_warmdown=bool(conv_ctrl.in_warmdown),
-                        warmdown_started_epoch=conv_ctrl.warmdown_started_epoch,
-                        warmdown_epochs_completed=int(conv_ctrl.warmdown_epochs_completed),
-                        _warmdown_trigger=conv_ctrl._warmdown_trigger,
-                        stop_reason=conv_ctrl.stop_reason,
-                        should_stop=bool(conv_ctrl.should_stop),
-                        underfit_cleared=bool(conv_ctrl.underfit_cleared),
-                        overfit_blocked=bool(conv_ctrl.overfit_blocked),
-                        prev_train_loss=conv_ctrl.prev_train_loss,
-                        prev_train_val_gap=conv_ctrl.prev_train_val_gap,
-                        gap_at_best_val=float(conv_ctrl.gap_at_best_val),
-                        peak_train_val_gap=float(conv_ctrl.peak_train_val_gap),
-                        final_train_val_gap=float(conv_ctrl.final_train_val_gap),
-                        _initial_erank=conv_ctrl._initial_erank,
-                        _base_lrs=list(conv_ctrl._base_lrs),
-                        _base_wds=list(conv_ctrl._base_wds),
-                        _last_lr_mult=float(conv_ctrl._last_lr_mult),
-                        _last_wd_mult=float(conv_ctrl._last_wd_mult),
-                    )
-                    if conv_ctrl is not None
-                    else None
-                )
-                _ema_state = (
-                    dict(
-                        num_updates=int(weight_ema.num_updates),
-                        swa_count=int(weight_ema.swa_count),
-                        swa_start_step=int(weight_ema.swa_start_step),
-                        shadow={k: v.detach().cpu() for k, v in weight_ema.shadow.items()},
-                    )
-                    if weight_ema is not None
-                    else None
-                )
+                _ctrl_state = conv_ctrl.state_dict() if conv_ctrl is not None else None
+                _ema_state = weight_ema.state_dict(to_cpu=True) if weight_ema is not None else None
+                _asam_state = asam.state_dict() if asam is not None else None
+                _dg_state = drop_gen.get_state().detach().cpu()
                 torch.save(
                     dict(
                         record_id=record_id,
+                        stopping_policy_fingerprint=cur_policy_fp,
                         epochs_run=epochs_run,
                         opt_steps_done=opt_steps_done,
                         wd_step_cur=int(wd_step_cur),
@@ -5206,10 +6229,14 @@ def run_super_champion_trial(
                         best_sd=best_sd,
                         conv_ctrl_state=_ctrl_state,
                         weight_ema_state=_ema_state,
+                        asam_state=_asam_state,
+                        drop_gen_state=_dg_state,
+                        soup_state=soup.state_dict() if soup is not None else None,
                     ),
                     ck_tmp,
                 )
                 ck_tmp.replace(last_ckpt_p)
+                del _ema_state, _ctrl_state, _asam_state, _dg_state
             # Wave-9G: On sm_121 unified memory, release cached CUDA allocator blocks ONLY at
             # epoch boundaries (ZERO inner-loop host syncs!) so fragmented pages return to OS.
             if is_cuda and bw_profile.target == "sm_121":
@@ -5234,7 +6261,12 @@ def run_super_champion_trial(
     soup_selected = False
     best_sel_score = best_val_score if use_adaptive else best_val_ic
 
-    if use_adaptive and weight_ema is not None and weight_ema.num_updates > 0:
+    if (
+        best_sd is not None
+        and use_adaptive
+        and weight_ema is not None
+        and weight_ema.num_updates > 0
+    ):
         with weight_ema.average_parameters():
             val_ema = _eval_split_and_collect_arrays(
                 model,
@@ -5337,16 +6369,17 @@ def run_super_champion_trial(
     )
 
     if run_art_dir is not None:
-        torch.save(
-            {k: v.detach().cpu() for k, v in (best_sd or model.state_dict()).items()},
-            run_art_dir / "best_model.pt",
-        )
-        swa_sd = (
-            {k: v.detach().cpu() for k, v in model.state_dict().items()}
-            if (ema_selected or soup_selected)
-            else {k: v.detach().cpu() for k, v in (best_sd or model.state_dict()).items()}
-        )
-        torch.save(swa_sd, run_art_dir / "swa_model.pt")
+        if best_sd is not None:
+            torch.save(
+                {k: v.detach().cpu() for k, v in best_sd.items()},
+                run_art_dir / "best_model.pt",
+            )
+        if best_sd is not None and (ema_selected or soup_selected):
+            swa_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            torch.save(swa_sd, run_art_dir / "swa_model.pt")
+        elif best_sd is not None:
+            swa_sd = {k: v.detach().cpu() for k, v in best_sd.items()}
+            torch.save(swa_sd, run_art_dir / "swa_model.pt")
         _write_json_atomic(
             run_art_dir / "config.json",
             dict(
@@ -5364,6 +6397,8 @@ def run_super_champion_trial(
                 stop_mode=str(stop_mode),
                 min_epochs=int(eff_min_epochs),
                 max_epochs=int(eff_max_epochs),
+                min_abs_erank=float(min_abs_erank),
+                min_erank_ratio=float(min_erank_ratio),
                 enable_negative_aware=bool(run_neg_aware),
                 enable_wave7_noise_rejection=bool(run_wave7_noise),
                 enable_interloop=bool(run_interloop),
@@ -5457,6 +6492,15 @@ def run_super_champion_trial(
         epochs=int(eff_max_epochs if use_adaptive else epochs),
         stop_mode=str(stop_mode),
         stop_reason=eff_stop_reason,
+        stopping_policy_fingerprint=_stopping_policy_fingerprint(
+            stop_mode=str(stop_mode),
+            min_abs_erank=float(min_abs_erank),
+            min_erank_ratio=float(min_erank_ratio),
+            overfit_gap_patience=int(overfit_gap_patience),
+            overfit_gap_tol=float(overfit_gap_tol),
+        ),
+        min_abs_erank=float(min_abs_erank),
+        min_erank_ratio=float(min_erank_ratio),
         best_val_epoch=(
             int(conv_tel["best_val_epoch"]) if conv_tel is not None else int(best_val_epoch)
         ),
@@ -6114,9 +7158,16 @@ def run_stage6_wave6b_rl_router(
                 obs = next_obs
             loss = ep_loss / float(roll_steps)
         loss.backward()
-        ogp.record_regime_gradient(flow_params)
-        torch.nn.utils.clip_grad_norm_(router.parameters(), 2.0)
-        opt.step()
+        gn_rl1 = torch.nn.utils.clip_grad_norm_(router.parameters(), 2.0, error_if_nonfinite=False)
+        gn_rl1_ok = (
+            torch.isfinite(gn_rl1.detach())
+            if isinstance(gn_rl1, torch.Tensor)
+            else torch.full((), math.isfinite(float(gn_rl1)), device=dev, dtype=torch.bool)
+        )
+        found_inf_rl1 = (~torch.isfinite(loss.detach())) | (~gn_rl1_ok)
+        if not bool(found_inf_rl1.item()):
+            ogp.record_regime_gradient(flow_params)
+        step_optimizer_zero_sync_guarded(opt, found_inf=found_inf_rl1)
 
     # Phase 2: Multi-step curriculum episodes + OGP orthogonal projection + live curriculum update
     ogp_res_last_t = torch.zeros((), device=dev, dtype=torch.float32)
@@ -6159,15 +7210,22 @@ def run_stage6_wave6b_rl_router(
         loss.backward()
         proj_d = ogp.project_gradients_(flow_params, proj_strength=1.0)
         ogp_res_last_t = proj_d["post_orth_residual"].detach()
-        torch.nn.utils.clip_grad_norm_(router.parameters(), 2.0)
-        opt.step()
+        gn_rl2 = torch.nn.utils.clip_grad_norm_(router.parameters(), 2.0, error_if_nonfinite=False)
+        gn_rl2_ok = (
+            torch.isfinite(gn_rl2.detach())
+            if isinstance(gn_rl2, torch.Tensor)
+            else torch.full((), math.isfinite(float(gn_rl2)), device=dev, dtype=torch.bool)
+        )
+        found_inf_rl2 = (~torch.isfinite(loss.detach())) | (~gn_rl2_ok)
+        step_optimizer_zero_sync_guarded(opt, found_inf=found_inf_rl2)
 
-        # Live zero-sync adversarial curriculum update after each multi-step episode!
-        ep_dd_max = torch.stack(dd_hist, dim=0).amax(dim=0)
-        ep_losses, _ = torch.sort(-torch.stack(r1_hist, dim=0), dim=0)
-        k95 = max(1, int(math.ceil(0.05 * roll_steps)))
-        ep_cvar95 = ep_losses[-k95:, :].mean(dim=0)
-        tr_env.curriculum.update_from_episode(tr_env._scenario_ids, ep_dd_max, ep_cvar95)
+        # Live adversarial curriculum update ONLY on accepted finite episodes!
+        if not bool(found_inf_rl2.item()):
+            ep_dd_max = torch.stack(dd_hist, dim=0).amax(dim=0)
+            ep_losses, _ = torch.sort(-torch.stack(r1_hist, dim=0), dim=0)
+            k95 = max(1, int(math.ceil(0.05 * roll_steps)))
+            ep_cvar95 = ep_losses[-k95:, :].mean(dim=0)
+            tr_env.curriculum.update_from_episode(tr_env._scenario_ids, ep_dd_max, ep_cvar95)
 
     ogp_res_last = float(ogp_res_last_t.cpu())
 
@@ -7109,9 +8167,19 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     f"s6__{regime}__{cid}__{bw_profile.precision}"
                     f"__D{int(args.hidden_dim)}_s{int(sd)}_{rid_hash}"
                 )
+                want_policy_fp = _stopping_policy_fingerprint(
+                    stop_mode=stop_mode,
+                    min_abs_erank=float(getattr(args, "min_abs_erank", 1.005)),
+                    min_erank_ratio=float(getattr(args, "min_erank_ratio", 0.0)),
+                    overfit_gap_patience=int(getattr(args, "overfit_gap_patience", 2)),
+                    overfit_gap_tol=float(getattr(args, "overfit_gap_tol", 0.025)),
+                )
                 if rid in done_map and done_map[rid].get("npz_path"):
-                    p_ex = Path(str(done_map[rid]["npz_path"]))
-                    if p_ex.is_file():
+                    cached_rec = done_map[rid]
+                    p_ex = Path(str(cached_rec["npz_path"]))
+                    fp_ok = cached_rec.get("stopping_policy_fingerprint") == want_policy_fp
+                    if p_ex.is_file() and fp_ok:
+                        _validate_cached_npz_pre2024(p_ex)
                         champ_seed_npzs[cid].append(p_ex)
                         continue
                 rec = run_super_champion_trial(
@@ -7144,6 +8212,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     warmdown_epochs=eff_warmdown,
                     overfit_gap_patience=int(getattr(args, "overfit_gap_patience", 2)),
                     overfit_gap_tol=float(getattr(args, "overfit_gap_tol", 0.025)),
+                    min_abs_erank=float(getattr(args, "min_abs_erank", 1.005)),
+                    min_erank_ratio=float(getattr(args, "min_erank_ratio", 0.0)),
                     enable_jepa_pretrain=run_jepa_prod,
                     jepa_min_epochs=int(getattr(args, "jepa_min_epochs", 2)),
                     jepa_max_epochs=int(getattr(args, "jepa_max_epochs", 15)),
@@ -7336,6 +8406,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.025,
         help="Minimum train-val RankIC gap threshold before overfit guard counts strikes",
+    )
+    ap.add_argument(
+        "--min-abs-erank",
+        type=float,
+        default=1.005,
+        help=(
+            "Dimension-invariant absolute participation-rank collapse floor "
+            "(0 disables; must be >= 0)"
+        ),
+    )
+    ap.add_argument(
+        "--min-erank-ratio",
+        type=float,
+        default=0.0,
+        help="Optional relative eRank/D collapse floor (0.0 default = dimension-invariant)",
     )
     ap.add_argument(
         "--enable-jepa-pretrain",

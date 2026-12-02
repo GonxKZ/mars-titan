@@ -1311,7 +1311,10 @@ class MMARRSTitan(nn.Module):
                 st["last_specialist_ics"] = ics_t
                 self._update_governor_on_device(ics_t)
 
-        st["matured_steps"] = int(st.get("matured_steps", 0)) + 1
+        cur_ms = st.get("matured_steps", 0)
+        st["matured_steps"] = (
+            (cur_ms + 1) if isinstance(cur_ms, torch.Tensor) else (int(cur_ms) + 1)
+        )
         return st
 
     def parameter_audit(self) -> dict[str, object]:

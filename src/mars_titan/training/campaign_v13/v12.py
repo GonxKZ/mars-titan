@@ -101,6 +101,7 @@ class V12Hooks:
         self.t_train0: float | None = None
         self.t_epoch_last: float | None = None
         self._jepa_ctrl: Any = None
+        self._jepa_best_sd: dict[str, torch.Tensor] | None = None
         self._last_saved: dict[str, Any] | None = None
         self._last_checked = False
 
@@ -184,6 +185,8 @@ class V12Hooks:
 
     def _jepa_validation(self, pretrainer: Any, model: Any) -> tuple[float, float]:
         """Unlabelled latent-prediction loss and participation rank on recent validation data."""
+        import inspect
+
         from run_dgx_500m_1b_all_sessions_fp32 import _extract_session_x
         from run_v12_pareto_arena_and_gpu_train_fp32 import _extract_macro
 
@@ -198,13 +201,23 @@ class V12Hooks:
         losses: list[torch.Tensor] = []
         ranks: list[torch.Tensor] = []
         sessions = self.val_sessions[-64:] if len(self.val_sessions) > 64 else self.val_sessions
+        # Fixed deterministic seed across pretrain epochs eliminates mask variance in early stopping
+        val_seed = int(self.meta.get("seed", 42)) + 70001
+        val_gen = torch.Generator(device=device).manual_seed(val_seed)
+        accepts_gen = "generator" in inspect.signature(pretrainer.forward_pretrain_step).parameters
         with torch.no_grad():
             for sess in sessions:
                 x = _extract_session_x(sess, device)
                 if int(x.shape[0]) < 8:
                     continue
-                out = pretrainer.forward_pretrain_step(x, macro=_extract_macro(sess, device))
-                losses.append(out["mc_jepa_loss"].detach().float())
+                if accepts_gen:
+                    out = pretrainer.forward_pretrain_step(
+                        x, macro=_extract_macro(sess, device), generator=val_gen
+                    )
+                else:
+                    out = pretrainer.forward_pretrain_step(x, macro=_extract_macro(sess, device))
+                val_obj = out.get("total_loss", out["mc_jepa_loss"])
+                losses.append(val_obj.detach().float())
                 ranks.append(probe(model.encode_trunk(x))["participation_rank"].detach().float())
         pretrainer.train(was_training)
         if not losses:
@@ -215,10 +228,15 @@ class V12Hooks:
         ctx = self.ctx
         self.pretrain_epochs = int(epoch)
         val_loss, rank = self._jepa_validation(pretrainer, model)
-        monitored = val_loss if math.isfinite(val_loss) else float(mean_loss)
+        # Never fall back to training loss when validation is non-finite; update snapshot
+        # strictly atomically with finite validation `is_best_epoch`.
         result = self._jepa_ctrl.step_epoch(
-            val_jepa_loss=monitored, participation_rank=rank, train_jepa_loss=float(mean_loss)
+            val_jepa_loss=val_loss, participation_rank=rank, train_jepa_loss=float(mean_loss)
         )
+        if math.isfinite(val_loss) and result["is_best_epoch"]:
+            self._jepa_best_sd = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
         ctx.epoch_record(
             candidate=self.candidate,
             stage="pretrain",
@@ -240,6 +258,11 @@ class V12Hooks:
 
     def on_pretrain_end(self, model: torch.nn.Module, losses: list[float]) -> None:
         self.t_pre1 = time.perf_counter()
+        if self._jepa_best_sd is not None:
+            from mars_titan.models.mmarrs.pareto_v12_sota import load_state_dict_inplace_cpu
+
+            load_state_dict_inplace_cpu(model, self._jepa_best_sd, allow_missing_pre_cal=True)
+            self._jepa_best_sd = None
         ctrl = self._jepa_ctrl.telemetry() if self._jepa_ctrl is not None else {}
         self.jepa = dict(
             pretrain_epochs_run=int(self.pretrain_epochs),
@@ -371,6 +394,55 @@ class V12Hooks:
             weight_ema_state=saved.get("weight_ema_state"),
             extra_state=saved.get("extra_state"),
         )
+
+    def persist_resumed_state(
+        self,
+        *,
+        epoch: int,
+        best_val_ic: float,
+        best_epoch: int,
+        no_improve: int,
+        model: Any,
+        optimizer: Any,
+        famo: Any,
+        best_val_score: float | None = None,
+        conv_ctrl_state: dict[str, Any] | None = None,
+        weight_ema_state: dict[str, Any] | None = None,
+        extra_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist updated resume metadata (legacy rescore/invalidation) without a fake epoch."""
+        self.last_epoch = int(epoch)
+        self.best_val_ic = float(best_val_ic)
+        eff_best_score = float(best_val_ic if best_val_score is None else best_val_score)
+        self.best_val_score = eff_best_score
+        self.best_epoch = int(best_epoch)
+        prev = famo.prev_ema_log
+        payload: dict[str, Any] = dict(
+            meta=self.meta,
+            epoch=int(epoch),
+            best_val_ic=float(best_val_ic),
+            best_val_score=eff_best_score,
+            best_epoch=int(best_epoch),
+            no_improve=int(no_improve),
+            jepa=self.jepa,
+            model_state={k: v.detach().cpu() for k, v in model.state_dict().items()},
+            optimizer_state=optimizer.state_dict(),
+            famo=dict(
+                xi=famo.xi.detach().cpu(),
+                min_losses=famo.min_losses.detach().cpu(),
+                opt=famo.opt.state_dict(),
+                prev_ema_log=prev.detach().cpu() if isinstance(prev, torch.Tensor) else None,
+            ),
+        )
+        if conv_ctrl_state is not None:
+            payload["conv_ctrl_state"] = conv_ctrl_state
+        if weight_ema_state is not None:
+            payload["weight_ema_state"] = weight_ema_state
+        if extra_state is not None:
+            payload["extra_state"] = extra_state
+        self._save(self.last_path, payload)
+        self._last_saved = payload
+        self._last_checked = True
 
     def on_epoch_end(
         self,
@@ -775,7 +847,11 @@ class V12Runner:
 
             assert_npz_strictly_pre_2024(str(prev["npz_path"]))
             post_p = prev.get("post_npz_path")
-            if post_p and Path(str(post_p)).is_file():
+            if post_p is not None and str(post_p).strip():
+                if not Path(str(post_p)).is_file():
+                    raise RuntimeError(
+                        f"missing declared post_npz_path for V12.5 candidate {key!r}: {post_p}"
+                    )
                 assert_npz_strictly_pre_2024(str(post_p))
             return StretchOutcome("finished", prev_score, done_epochs, detail=prev)
         if until_epoch is not None and has_npz and done_epochs >= int(until_epoch):
@@ -783,7 +859,11 @@ class V12Runner:
 
             assert_npz_strictly_pre_2024(str(prev["npz_path"]))
             post_p = prev.get("post_npz_path")
-            if post_p and Path(str(post_p)).is_file():
+            if post_p is not None and str(post_p).strip():
+                if not Path(str(post_p)).is_file():
+                    raise RuntimeError(
+                        f"missing declared post_npz_path for V12.5 candidate {key!r}: {post_p}"
+                    )
                 assert_npz_strictly_pre_2024(str(post_p))
             return StretchOutcome("paused", prev_score, done_epochs, detail=prev)
         first_time = done_epochs == 0
@@ -942,6 +1022,18 @@ class V12Runner:
                 raise OOMExhaustedError(list(ctx.oom_events))
             raise RuntimeError(f"no V12.5 size could be trained: {ladder.losers}")
         summary = dict(candidates[key])
+        from mars_titan.models.mmarrs.pareto_v12_sota import assert_npz_strictly_pre_2024
+
+        if not summary.get("npz_path") or not Path(str(summary["npz_path"])).is_file():
+            raise RuntimeError(f"missing winner NPZ for V12.5 candidate {key!r}")
+        assert_npz_strictly_pre_2024(str(summary["npz_path"]))
+        post_npz_p = summary.get("post_npz_path")
+        if post_npz_p is not None and str(post_npz_p).strip():
+            if not Path(str(post_npz_p)).is_file():
+                raise RuntimeError(
+                    f"missing declared post_npz_path for V12.5 candidate {key!r}: {post_npz_p}"
+                )
+            assert_npz_strictly_pre_2024(str(post_npz_p))
         totals = dict(summary.get("totals") or {})
         steps = float(totals.get("optimizer_steps", 0.0))
         train_s = float(totals.get("train_seconds", 0.0))

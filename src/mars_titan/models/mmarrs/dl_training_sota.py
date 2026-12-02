@@ -142,6 +142,7 @@ def _reset_episodic_buffers(model: nn.Module) -> None:
         if any(b_name.endswith(sfx) for sfx in _EPISODIC_BUFFER_SUFFIXES):
             buf.zero_()
 
+
 _MUP_READOUT_TOKENS: tuple[str, ...] = (
     "alpha_head",
     "q_median",
@@ -197,9 +198,7 @@ def _safe_layer_norm(x: torch.Tensor, *, eps: float = 1e-6) -> torch.Tensor:
     var = centered.pow(2).mean(dim=-1, keepdim=True)
     eps_sq = float(eps) * float(eps)
     safe_var = torch.where(var > eps_sq, var, torch.ones_like(var))
-    out = torch.where(
-        var > eps_sq, centered / torch.sqrt(safe_var), torch.zeros_like(centered)
-    )
+    out = torch.where(var > eps_sq, centered / torch.sqrt(safe_var), torch.zeros_like(centered))
     return out.to(dtype=x.dtype)
 
 
@@ -373,9 +372,7 @@ class SwiGLUFFN(nn.Module):
         self.hidden_dim = (
             int(hidden_dim)
             if hidden_dim is not None
-            else compute_swiglu_hidden_dim(
-                self.dim, expansion=expansion, multiple_of=multiple_of
-            )
+            else compute_swiglu_hidden_dim(self.dim, expansion=expansion, multiple_of=multiple_of)
         )
         if self.hidden_dim < 1:
             raise ValueError(f"hidden_dim must be >= 1; got {self.hidden_dim}")
@@ -910,9 +907,7 @@ def run_mup_coordinate_check(
         probe_x = torch.randn(
             (int(batch_size), int(input_dim)), generator=probe_gen, device=dev, dtype=dtype
         )
-        probe_y = torch.randn(
-            (int(batch_size), 1), generator=probe_gen, device=dev, dtype=dtype
-        )
+        probe_y = torch.randn((int(batch_size), 1), generator=probe_gen, device=dev, dtype=dtype)
 
     b1_base, b2_base = 0.9, 0.95
     if float(batch_ratio) != float(duration_ratio):
@@ -1390,16 +1385,52 @@ def vicreg_covariance_loss(
         has_enough = n_valid >= 2.0
         h_clean = torch.where(row_valid.unsqueeze(-1), h, torch.zeros_like(h))
 
-        # Two-pass centered variance & covariance (never E[x^2] - E[x]^2)
-        mean = (h_clean * w).sum(dim=0, keepdim=True) / n_valid.clamp_min(1.0)
-        h_c = torch.where(row_valid.unsqueeze(-1), h_clean - mean, torch.zeros_like(h_clean))
+        # Per-column scale normalization BEFORE centering prevents sum overflow on identical
+        # extreme rows (e.g. `[[2e38, 0], [2e38, 0]] -> Inf - Inf = NaN`) AND prevents
+        # dead-column sqrt(0) NaN backward when another column spikes!
         denom = (n_valid - 1.0).clamp_min(1.0)
+        s_raw = h_clean.detach().abs().amax(dim=0)  # [D]
+        s_raw_safe = torch.where(s_raw > 0.0, s_raw, torch.ones_like(s_raw))
+        h_n = h_clean / s_raw_safe.unsqueeze(0)
+        mean_n = (h_n * w).sum(dim=0, keepdim=True) / n_valid.clamp_min(1.0)
+        h_cn = torch.where(row_valid.unsqueeze(-1), h_n - mean_n, torch.zeros_like(h_n))
 
-        var = (h_c.pow(2) * w).sum(dim=0) / denom
-        std = torch.sqrt(var.clamp_min(0.0) + float(eps))
-        var_loss = F.relu(float(gamma) - std).mean()
+        s_spread = h_cn.detach().abs().amax(dim=0)  # [D]
+        col_mag_raw = s_spread * s_raw_safe
+        col_overflow = ~torch.isfinite(col_mag_raw)
+        col_ge_one = col_overflow | (col_mag_raw >= 1.0)
+        s_col = torch.where(
+            col_overflow,
+            torch.full_like(col_mag_raw, 1e30),
+            col_mag_raw.clamp_min(1.0),
+        )
+        inv_spread = torch.where(
+            s_spread > 0.0,
+            1.0 / s_spread.clamp_min(1e-30),
+            torch.zeros_like(s_spread),
+        )
+        col_factor = torch.where(col_ge_one, inv_spread, s_raw_safe)
+        h_u = h_cn * col_factor.unsqueeze(0)
+        eps_u = ((float(eps) / s_col) / s_col).clamp_min(1e-30)
+        var_u = (h_u.pow(2) * w).sum(dim=0) / denom
+        std_u = torch.sqrt(var_u.clamp_min(0.0) + eps_u)
+        # Gate `std_u * s_col < gamma` BEFORE multiplying so overflowing columns (`7x +2e38, -2e38`)
+        # NEVER trigger `0 * Inf = NaN` in backward!
+        below_gamma = (~col_overflow) & ((std_u.detach() * s_col) < float(gamma))
+        s_col_var = torch.where(below_gamma, s_col, torch.ones_like(s_col))
+        var_el = torch.where(
+            below_gamma,
+            F.relu(float(gamma) - std_u * s_col_var),
+            torch.zeros_like(std_u),
+        )
+        var_loss = var_el.mean()
 
-        cov = (h_c.transpose(0, 1) @ h_c) / denom  # [D, D]
+        # Normalize ONLY columns with std > 1.0 to correlation scale so cov_loss is bounded in
+        # [0, 1] for ALL finite activations, while preserving exact covariance for std <= 1.0
+        # regardless of `gamma` (preserving non-default `gamma` contracts).
+        cov_scale_u = torch.maximum(std_u, 1.0 / s_col)
+        h_cov = (h_u / cov_scale_u.unsqueeze(0)) * w
+        cov = (h_cov.transpose(0, 1) @ h_cov) / denom  # [D, D]
         off_diag = 1.0 - torch.eye(dim, device=hidden.device, dtype=calc_dt)
         cov_loss = (cov.pow(2) * off_diag).sum() / float(dim * (dim - 1))
 
@@ -1441,9 +1472,7 @@ def cross_sectional_rank_contrastive_loss(
         y_raw = target.to(device=hidden.device, dtype=calc_dt)
         y2 = y_raw.unsqueeze(-1) if y_raw.ndim == 1 else y_raw
         if y2.shape[0] != n_assets:
-            raise ValueError(
-                f"target first dim {y2.shape[0]} != hidden first dim {n_assets}"
-            )
+            raise ValueError(f"target first dim {y2.shape[0]} != hidden first dim {n_assets}")
         n_h = y2.shape[1]
 
         h_ok = torch.isfinite(h).all(dim=-1, keepdim=True)
@@ -1560,9 +1589,7 @@ def adaptive_gradient_clip_(
     for (dev, calc_dt), plist in buckets.items():
         raw_grads = [p.grad for p in plist if p.grad is not None]
         g_calc = [g.to(dtype=calc_dt) if g.dtype != calc_dt else g for g in raw_grads]
-        w_calc = [
-            p.detach().to(dtype=calc_dt) if p.dtype != calc_dt else p.detach() for p in plist
-        ]
+        w_calc = [p.detach().to(dtype=calc_dt) if p.dtype != calc_dt else p.detach() for p in plist]
 
         g_sq = torch._foreach_mul(g_calc, g_calc)
         w_sq = torch._foreach_mul(w_calc, w_calc)
@@ -1841,9 +1868,7 @@ class StructuredModalityNoiseAugmenter(nn.Module):
                 use_session = (
                     torch.rand((1, 1), device=dev, generator=generator) < self.session_level_prob
                 )
-                keep_session = (
-                    torch.rand((1, n_mod), device=dev, generator=generator) >= eff_drop
-                )
+                keep_session = torch.rand((1, n_mod), device=dev, generator=generator) >= eff_drop
                 keep_asset = (
                     torch.rand((n_assets, n_mod), device=dev, generator=generator) >= eff_drop
                 )
@@ -1982,9 +2007,7 @@ class CausalSSLPretrainer(nn.Module):
                 clean[key] = torch.where(torch.isfinite(val), val, torch.zeros_like(val))
             elif ch_idx < mask_bool.shape[-1]:
                 present = mask_bool[:, ch_idx : ch_idx + 1].to(device=val.device)
-                clean[key] = torch.where(
-                    present & torch.isfinite(val), val, torch.zeros_like(val)
-                )
+                clean[key] = torch.where(present & torch.isfinite(val), val, torch.zeros_like(val))
         return clean
 
     @staticmethod
@@ -1998,9 +2021,9 @@ class CausalSSLPretrainer(nn.Module):
         head_mod = getattr(model, "head", None)
         hook = (
             head_mod.register_forward_pre_hook(
-                lambda _m, args: captured.append(args[0])
-                if args and isinstance(args[0], torch.Tensor)
-                else None
+                lambda _m, args: (
+                    captured.append(args[0]) if args and isinstance(args[0], torch.Tensor) else None
+                )
             )
             if isinstance(head_mod, nn.Module)
             else None
@@ -2115,9 +2138,9 @@ class CausalSSLPretrainer(nn.Module):
                 tgt_safe = torch.where(
                     row_has_mask.unsqueeze(-1), tgt_lat, torch.zeros_like(tgt_lat)
                 )
-                cos_l = 1.0 - (
-                    _safe_l2_normalize(pred_lat) * _safe_l2_normalize(tgt_safe)
-                ).sum(dim=-1)
+                cos_l = 1.0 - (_safe_l2_normalize(pred_lat) * _safe_l2_normalize(tgt_safe)).sum(
+                    dim=-1
+                )
                 pred_ln = _safe_layer_norm(pred_lat)
                 tgt_ln = _safe_layer_norm(tgt_safe)
                 tgt_ln = torch.where(row_has_mask.unsqueeze(-1), tgt_ln, torch.zeros_like(tgt_ln))
@@ -2169,9 +2192,9 @@ class CausalSSLPretrainer(nn.Module):
                 r_mean = r_safe.sum() / r_cnt.clamp_min(1.0)
                 r_c = torch.where(ret_fin, r_safe - r_mean, torch.zeros_like(r_safe))
                 r_var = r_c.pow(2).sum() / (r_cnt - 1.0).clamp_min(1.0)
-                tgt_disp = torch.log(
-                    torch.sqrt(r_var.clamp_min(0.0)) + self.vol_eps
-                ).clamp(-7.0, 1.0)
+                tgt_disp = torch.log(torch.sqrt(r_var.clamp_min(0.0)) + self.vol_eps).clamp(
+                    -7.0, 1.0
+                )
                 pred_disp = self.dispersion_head(h_f.mean(dim=0, keepdim=True)).reshape(())
                 disp_loss = torch.where(
                     r_cnt >= 2.0,

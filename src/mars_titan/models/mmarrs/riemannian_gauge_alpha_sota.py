@@ -656,6 +656,104 @@ class CausalFisherMetricTransport(nn.Module):
         self.total_var_traces.zero_()
         self.step_traces.zero_()
 
+    @staticmethod
+    def _cap_trace_vec(x: Tensor, max_rms: float = 32.0, eps: float = 1e-6) -> Tensor:
+        """Zero-sync RMS norm cap for covariance traces (identity when RMS <= max_rms)."""
+        x_c = _sanitize(x, 0.0)
+        s_max = x_c.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        x_u = x_c / s_max
+        eps_u = ((eps / s_max) / s_max).clamp_min(1e-30)
+        rms = torch.sqrt(x_u.square().mean(dim=-1, keepdim=True) + eps_u) * s_max
+        scale = (float(max_rms) / rms.clamp_min(eps)).clamp_max(1.0)
+        return x_c * scale
+
+    @staticmethod
+    def _cap_psd_cov_matrix(
+        s_mat: Tensor,
+        max_var_per_dim: float = 1024.0,
+        *,
+        target_dtype: torch.dtype | None = None,
+    ) -> Tensor:
+        """Overflow-proof PSD-projecting & trace-capped `s_cov_traces [r, r]` (0 cuSOLVER/syncs).
+
+        1. Factors out `s_max` BEFORE symmetrization (`S + S.T`) so `2e38 * I` never overflows.
+        2. Computes exact Euclidean PSD cone projection `S_+ = 0.5 * (S + |S|)` via 96-iter
+           direct FP64 polar sign iteration `X_{k+1} = 0.5 * X_k (3I - X_k^2)` across the entire
+           53-bit FP64 mantissa dynamic range (0 cuSOLVER, 0 LAPACK, 0 host syncs!).
+        3. Caps trace and Frobenius norm cleanly at `max_var_per_dim * r` and applies a tiny
+           FP32-ULP shift on projected indefinite matrices when `target_dtype == torch.float32`.
+        """
+        out_dt = s_mat.dtype if target_dtype is None else target_dtype
+        s_c = _sanitize(s_mat, 0.0).to(dtype=torch.float64)
+        s_max = s_c.abs().amax().clamp_min(1.0)
+        s_u = s_c / s_max
+        s_sym_u = 0.5 * (s_u + s_u.transpose(0, 1))
+        r_dim = max(1, int(s_sym_u.shape[-1]))
+        eye_r = torch.eye(r_dim, device=s_sym_u.device, dtype=torch.float64)
+        frob_raw = torch.linalg.matrix_norm(s_sym_u, ord="fro")
+        has_norm = torch.isfinite(frob_raw) & (frob_raw > 1e-12)
+        frob_safe = torch.where(has_norm, frob_raw, torch.ones_like(frob_raw))
+        s_unit = s_sym_u / frob_safe
+        # FP64 96-iter direct polar sign iteration (`1.5^96 ≈ 8e16 > 2^53`): exact across the
+        # entire 53-bit FP64 mantissa dynamic range (`diag(1, -2**-42)` AND `diag(-2**42, 1)`!)
+        # without squaring condition number, cuSOLVER, or host syncs.
+        x_pol = s_unit.clone()
+        for _ in range(96):
+            x_pol = 0.5 * (x_pol @ (3.0 * eye_r - x_pol @ x_pol))
+        x_pol = 0.5 * (x_pol + x_pol.transpose(0, 1))
+        abs_s_unit = 0.5 * (s_unit @ x_pol + x_pol @ s_unit)
+        abs_s_unit = 0.5 * (abs_s_unit + abs_s_unit.transpose(0, 1))
+        s_psd_unit = 0.5 * (s_unit + abs_s_unit)
+        s_psd_unit = 0.5 * (s_psd_unit + s_psd_unit.transpose(0, 1))
+        tr_unit = torch.diagonal(s_psd_unit, dim1=-2, dim2=-1).sum()
+        tr_gate = 16.0 * float(r_dim) * float(torch.finfo(torch.float64).eps)
+        has_pos_eig = has_norm & torch.isfinite(tr_unit) & (tr_unit > tr_gate)
+        s_psd_u = torch.where(has_pos_eig, s_psd_unit * frob_safe, torch.zeros_like(s_sym_u))
+        s_psd_u = 0.5 * (s_psd_u + s_psd_u.transpose(0, 1))
+        tr_cap = float(max_var_per_dim) * float(r_dim)
+        tr_u = torch.diagonal(s_psd_u, dim1=-2, dim2=-1).abs().sum().clamp_min(1e-18)
+        frob_u = torch.linalg.matrix_norm(s_psd_u, ord="fro").clamp_min(1e-18)
+        eff_scale = torch.minimum(s_max, torch.minimum(tr_cap / tr_u, tr_cap / frob_u))
+        s_out_f64 = s_psd_u * eff_scale
+        if out_dt == torch.float32:
+            frob_out = torch.linalg.matrix_norm(s_out_f64, ord="fro")
+            neg_mass = torch.diagonal(abs_s_unit - s_unit, dim1=-2, dim2=-1).sum()
+            was_indefinite = torch.isfinite(neg_mass) & (neg_mass > tr_gate)
+            ulp_shift = torch.where(
+                has_pos_eig & was_indefinite & (frob_out > 0.0),
+                (2.0 * float(torch.finfo(torch.float32).eps)) * frob_out,
+                torch.zeros_like(frob_out),
+            )
+            s_out_f64 = s_out_f64 + ulp_shift * eye_r
+        return s_out_f64.to(dtype=out_dt)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Persist-heal legacy poisoned covariance trace buffers on load (zero new keys!).
+        with torch.no_grad():
+            v_floor = float(self.config.metric_var_floor)
+            self.mean_traces.copy_(self._cap_trace_vec(self.mean_traces, max_rms=32.0))
+            self.q_basis_traces.copy_(_sanitize(self.q_basis_traces, 0.0, clip=1e4))
+            self.s_cov_traces.copy_(
+                self._cap_psd_cov_matrix(self.s_cov_traces, max_var_per_dim=1024.0)
+            )
+            self.iso_var_traces.copy_(
+                _sanitize(self.iso_var_traces, v_floor).clamp(v_floor, 1024.0)
+            )
+            self.total_var_traces.copy_(_sanitize(self.total_var_traces, 0.0).clamp(0.0, 1024.0))
+            self.step_traces.copy_(_sanitize(self.step_traces, 0.0).clamp_min(0.0))
+
     @torch.no_grad()
     def _update_causal_covariance_traces(
         self,
@@ -670,7 +768,7 @@ class CausalFisherMetricTransport(nn.Module):
         """
         dev = self.mean_traces.device
         dt = self.mean_traces.dtype  # FP32 master buffer precision
-        h_f = _sanitize(h_det.detach().to(device=dev, dtype=dt))
+        h_f = self._cap_trace_vec(h_det.detach().to(device=dev, dtype=dt), max_rms=32.0)
         w_f = _sanitize(wf.detach().to(device=dev, dtype=dt)).clamp(0.0, 1.0)
         nv = n_valid.detach().to(device=dev, dtype=dt)
         has_xsec = nv >= 2.0
@@ -684,7 +782,7 @@ class CausalFisherMetricTransport(nn.Module):
 
         # Bias-corrected causal EMA weight: alpha_t = max(1 - rho, 1 / (step + 1))
         # At step == 0: alpha_0 = 1.0, rho_0 = 0.0 -> exact unbiased first-session covariance!
-        step_prev = self.step_traces
+        step_prev = _sanitize(self.step_traces, 0.0).clamp_min(0.0)
         alpha_min = 1.0 - float(self.config.cov_ema_decay)
         alpha_t = torch.maximum(
             torch.full_like(step_prev, alpha_min),
@@ -692,15 +790,19 @@ class CausalFisherMetricTransport(nn.Module):
         )
         rho_t = 1.0 - alpha_t
 
-        mu_next = torch.where(
-            has_xsec, rho_t * self.mean_traces + alpha_t * mu_cur, self.mean_traces
+        mu_old_c = self._cap_trace_vec(self.mean_traces, max_rms=32.0)
+        mu_next = self._cap_trace_vec(
+            torch.where(has_xsec, rho_t * mu_old_c + alpha_t * mu_cur, mu_old_c),
+            max_rms=32.0,
         )
 
         # Implicit operator Sigma_new(U) = rho_t * Sigma_old(U) + alpha_t * X_hat^T (X_hat U)
         # where Sigma_old = v_old * (I - Q_old Q_old^T) + Q_old S_old Q_old^T (O(N*D*r)!)
-        q_old = self.q_basis_traces  # [D, r]
-        s_old = self.s_cov_traces  # [r, r]
-        v_old = self.iso_var_traces  # ()
+        q_old = _sanitize(self.q_basis_traces, 0.0, clip=1e4)  # [D, r]
+        s_old = self._cap_psd_cov_matrix(self.s_cov_traces, max_var_per_dim=1024.0)  # [r, r]
+        v_floor = float(self.config.metric_var_floor)
+        v_old = _sanitize(self.iso_var_traces, v_floor).clamp(v_floor, 1024.0)  # ()
+        t_old = _sanitize(self.total_var_traces, 0.0).clamp(0.0, 1024.0)  # ()
         eye_r = torch.eye(self.rank, device=dev, dtype=dt)
         probe = self.dct_probe_basis.to(device=dev, dtype=dt)
 
@@ -724,16 +826,15 @@ class CausalFisherMetricTransport(nn.Module):
 
         # Projected r x r covariance S_new = Q_new^T Sigma_new Q_new (symmetric PSD!)
         sq_mat = q_cur.transpose(0, 1) @ _apply_sigma_new(q_cur)
-        s_new = 0.5 * (sq_mat + sq_mat.transpose(0, 1))
-        s_new = _sanitize(s_new, 0.0)
+        s_new = self._cap_psd_cov_matrix(sq_mat, max_var_per_dim=1024.0)
 
         # Exact trace conservation for isotropic complement variance v_new:
         #   tr(Sigma_old) = total_var_traces * D
         #   tr(C_cur) = ||X_hat||_F^2
         tr_cur = (x_hat * x_hat).sum()
-        tr_old = self.total_var_traces * float(self.hidden_dim)
-        tr_new = rho_t * tr_old + alpha_t * tr_cur
-        total_var_new = tr_new / float(self.hidden_dim)
+        tr_old = t_old * float(self.hidden_dim)
+        tr_new = (rho_t * tr_old + alpha_t * tr_cur).clamp(0.0, 1024.0 * float(self.hidden_dim))
+        total_var_new = (tr_new / float(self.hidden_dim)).clamp(0.0, 1024.0)
 
         tr_captured = torch.diagonal(s_new, dim1=-2, dim2=-1).sum().clamp_min(0.0)
         active_rank = (q_cur * q_cur).sum().clamp(0.0, float(self.rank))
@@ -744,13 +845,13 @@ class CausalFisherMetricTransport(nn.Module):
             active_rank < float(self.hidden_dim) - 0.5,
             v_rem,
             total_var_new,
-        ).clamp_min(float(self.config.metric_var_floor))
+        ).clamp(v_floor, 1024.0)
 
         self.mean_traces.copy_(mu_next)
-        self.q_basis_traces.copy_(torch.where(has_xsec, q_cur, self.q_basis_traces))
-        self.s_cov_traces.copy_(torch.where(has_xsec, s_new, self.s_cov_traces))
-        self.iso_var_traces.copy_(torch.where(has_xsec, v_new, self.iso_var_traces))
-        self.total_var_traces.copy_(torch.where(has_xsec, total_var_new, self.total_var_traces))
+        self.q_basis_traces.copy_(torch.where(has_xsec, q_cur, q_old))
+        self.s_cov_traces.copy_(torch.where(has_xsec, s_new, s_old))
+        self.iso_var_traces.copy_(torch.where(has_xsec, v_new, v_old))
+        self.total_var_traces.copy_(torch.where(has_xsec, total_var_new, t_old))
         self.step_traces.copy_(torch.where(has_xsec, step_prev + 1.0, step_prev))
 
     def forward(
@@ -786,20 +887,25 @@ class CausalFisherMetricTransport(nn.Module):
             # Snapshot & clone strictly `< t` causal covariance state BEFORE any in-place update
             # (prevents autograd version-bump errors when `update_traces=True` in training!)
             has_hist = self.step_traces.detach().to(device=dev, dtype=dt).clone() > 0.5
-            mu_prev = self.mean_traces.detach().to(device=dev, dtype=dt).clone()
+            mu_prev = self._cap_trace_vec(
+                self.mean_traces.detach().to(device=dev, dtype=dt).clone(), max_rms=32.0
+            )
             q_prev = self.q_basis_traces.detach().to(device=dev, dtype=dt).clone()  # [D, r]
-            s_prev = self.s_cov_traces.detach().to(device=dev, dtype=dt).clone()  # [r, r]
+            s_prev = self._cap_psd_cov_matrix(
+                self.s_cov_traces.detach().to(device=dev, dtype=dt).clone(),
+                max_var_per_dim=1024.0,
+            )  # [r, r]
             v_prev = (
                 self.iso_var_traces.detach()
                 .to(device=dev, dtype=dt)
                 .clone()
-                .clamp_min(float(self.config.metric_var_floor))
+                .clamp(float(self.config.metric_var_floor), 1024.0)
             )
             tot_var_prev = (
                 self.total_var_traces.detach()
                 .to(device=dev, dtype=dt)
                 .clone()
-                .clamp_min(float(self.config.metric_var_floor))
+                .clamp(float(self.config.metric_var_floor), 1024.0)
             )
 
             # Center using strictly `< t` running mean (0 at cold start t=0 -> identity centering)
@@ -812,9 +918,9 @@ class CausalFisherMetricTransport(nn.Module):
 
             # Shrunk strictly `< t` covariance:
             #   Sigma_shrunk = v_shrunk * (I_D - Q Q^T) + Q S_shrunk Q^T
-            v_shrunk = (
-                (1.0 - beta_shrink) * v_prev + beta_shrink * tot_var_prev
-            ).clamp_min(float(self.config.metric_var_floor))
+            v_shrunk = ((1.0 - beta_shrink) * v_prev + beta_shrink * tot_var_prev).clamp_min(
+                float(self.config.metric_var_floor)
+            )
             col_sq = (q_prev * q_prev).sum(dim=0).clamp(0.0, 1.0)  # [r], 1 for active, 0 for null
             s_raw_shrunk = (1.0 - beta_shrink) * s_prev + beta_shrink * tot_var_prev * eye_r
             # Fill inactive nullspace diagonals with v_shrunk so S_eff is ALWAYS strictly SPD!
@@ -875,7 +981,8 @@ class CausalFisherMetricTransport(nn.Module):
             )
 
             # Strictly AFTER computing transport for session t, update `< t+1` causal traces!
-            if update_traces and n_assets >= 2:
+            # Always invoke even for `n_assets < 2` so poisoned buffers heal via `has_xsec=False`.
+            if update_traces:
                 self._update_causal_covariance_traces(h_clean, wf, n_valid)
 
         return h_transported.to(dtype=orig_dt), {
@@ -1078,15 +1185,10 @@ class InvariantSpuriousGaugeProjector(nn.Module):
             g_fast = self.env_fast_dir_traces.detach().to(device=dev, dtype=dt).clone()
             g_slow = self.env_slow_dir_traces.detach().to(device=dev, dtype=dt).clone()
             g_var = (
-                self.env_welford_var_traces.detach()
-                .to(device=dev, dtype=dt)
-                .clone()
-                .clamp_min(0.0)
+                self.env_welford_var_traces.detach().to(device=dev, dtype=dt).clone().clamp_min(0.0)
             )
 
-            scale_g = torch.sqrt(
-                (g_fast.square().mean() + g_slow.square().mean()) * 0.5 + self.eps
-            )
+            scale_g = torch.sqrt((g_fast.square().mean() + g_slow.square().mean()) * 0.5 + self.eps)
             gf_n = g_fast / scale_g
             gs_n = g_slow / scale_g
             # Sign-agreement (+) vs fast-slow divergence / variance (-)
@@ -1113,10 +1215,9 @@ class InvariantSpuriousGaugeProjector(nn.Module):
             spur_tail = h_spur * (h_spur * h_spur) / (1.0 + h_spur * h_spur)
             h_spur_clean = h_spur - (0.5 * spur_suppress) * spur_tail
 
-            h_filtered = (
-                (w_inv * coord_inv_boost).unsqueeze(0) * h_inv
-                + (w_spur * coord_spur_damp).unsqueeze(0) * h_spur_clean
-            )
+            h_filtered = (w_inv * coord_inv_boost).unsqueeze(0) * h_inv + (
+                w_spur * coord_spur_damp
+            ).unsqueeze(0) * h_spur_clean
             # Attenuate any residual projection onto the causal `< t` fast-vs-slow shift vector
             proj_spur = (h_filtered @ u_spur_dir).unsqueeze(-1) * u_spur_dir.unsqueeze(0)
             h_filtered = (h_filtered - (spur_suppress * spur_dir_active) * proj_spur) * wf
@@ -2025,9 +2126,7 @@ class RiemannianGaugeFamilyWrapper(nn.Module):
             last_tangent = (
                 state_in.get("gauge_last_tangent") if isinstance(state_in, Mapping) else None
             )
-            last_valid = (
-                state_in.get("gauge_last_valid") if isinstance(state_in, Mapping) else None
-            )
+            last_valid = state_in.get("gauge_last_valid") if isinstance(state_in, Mapping) else None
             if isinstance(last_tangent, Tensor) and int(last_tangent.shape[0]) == int(
                 matured_targets.shape[0]
             ):
@@ -2209,9 +2308,7 @@ def wrap_family_with_riemannian_gauge(
         eff_d = inferred_d if config.hidden_dim != inferred_d else config.hidden_dim
         eff_r = min(config.metric_rank, eff_d)
         eff_inv = (
-            min(config.inv_subspace_dim, eff_d - 1)
-            if config.inv_subspace_dim is not None
-            else None
+            min(config.inv_subspace_dim, eff_d - 1) if config.inv_subspace_dim is not None else None
         )
         resolved_cfg = replace(
             config,

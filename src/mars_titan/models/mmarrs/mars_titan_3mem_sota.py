@@ -1258,22 +1258,25 @@ class CausalThreeMemoryBank(nn.Module):
                 if matured_error is not None
                 else session_err.detach()
             )
-            prev_ema = (
-                state["err_ema"].detach().to(device=device, dtype=calc_dt)
-                if (state is not None and isinstance(state.get("err_ema"), torch.Tensor))
-                else e_cur
-            )
-            prev_var = (
-                state["err_var"].detach().to(device=device, dtype=calc_dt)
-                if (state is not None and isinstance(state.get("err_var"), torch.Tensor))
-                else torch.full((), 1e-2, device=device, dtype=calc_dt)
-            )
             prev_steps = (
                 state["err_steps"].detach().to(device=device, dtype=calc_dt)
                 if (state is not None and isinstance(state.get("err_steps"), torch.Tensor))
                 else torch.zeros((), device=device, dtype=calc_dt)
             )
             is_first = prev_steps < 0.5
+            raw_prev_ema = (
+                state["err_ema"].detach().to(device=device, dtype=calc_dt)
+                if (state is not None and isinstance(state.get("err_ema"), torch.Tensor))
+                else e_cur
+            )
+            prev_ema = torch.where(is_first, e_cur, raw_prev_ema)
+            cold_var = torch.full((), 1e-2, device=device, dtype=calc_dt)
+            raw_prev_var = (
+                state["err_var"].detach().to(device=device, dtype=calc_dt)
+                if (state is not None and isinstance(state.get("err_var"), torch.Tensor))
+                else cold_var
+            )
+            prev_var = torch.where(is_first, cold_var, raw_prev_var)
             noise_ratio = torch.where(
                 is_first,
                 torch.ones_like(e_cur),
@@ -3605,7 +3608,10 @@ class MarsTitanThreeMemoryV3(nn.Module):
             if isinstance(t_loads, torch.Tensor):
                 self.quant_tool_adapter.update_balance_bias(t_loads, lr=0.05)
 
-        st["matured_steps"] = int(st.get("matured_steps", 0)) + 1
+        cur_ms = st.get("matured_steps", 0)
+        st["matured_steps"] = (
+            (cur_ms + 1) if isinstance(cur_ms, torch.Tensor) else (int(cur_ms) + 1)
+        )
         return st
 
     def parameter_audit(self) -> dict[str, object]:

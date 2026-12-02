@@ -890,26 +890,106 @@ SEALED_HOLDOUT_EPOCH_DAY: int = 19723  # 2024-01-01 UTC epoch day (strict < 2024
 
 
 def _is_trusted_lazy_session_sequence(seq: Any) -> bool:
-    """True ONLY for exact immutable `SessionSequence` / `PrefetchingSessions` mmap stores."""
+    """True ONLY for exact immutable mmap `SessionSequence`/`SessionStore`/`PrefetchSessions`."""
     try:
-        from mars_titan.data.session_store_v13 import SessionSequence
+        from mars_titan.data.session_store_v13 import SessionSequence, SessionStore
     except Exception:
         SessionSequence = None  # type: ignore[assignment]
+        SessionStore = None  # type: ignore[assignment]
     try:
-        from mars_titan.training.campaign_v13.sessions import PrefetchingSessions
+        from mars_titan.training.campaign_v13.sessions import PrefetchSessions
     except Exception:
-        PrefetchingSessions = None  # type: ignore[assignment]
+        PrefetchSessions = None  # type: ignore[assignment]
 
+    if SessionStore is not None and type(seq) is SessionStore:
+        return True
     if SessionSequence is not None and type(seq) is SessionSequence:
-        return True
-    if (
-        PrefetchingSessions is not None
-        and SessionSequence is not None
-        and type(seq) is PrefetchingSessions
-        and type(getattr(seq, "_base", None)) is SessionSequence
-    ):
-        return True
+        parts = getattr(seq, "_parts", None)
+        return (
+            len(getattr(seq, "_transforms", ())) == 0
+            and isinstance(parts, list)
+            and all(type(st) is SessionStore for st, _ in parts)
+        )
+    if PrefetchSessions is not None and type(seq) is PrefetchSessions:
+        return _is_trusted_lazy_session_sequence(getattr(seq, "_base", None))
     return False
+
+
+def extract_pre2024_session_day(
+    sess: Any,
+    *,
+    day_limit: int = SEALED_HOLDOUT_EPOCH_DAY,
+    context: str = "session",
+) -> int:
+    """Strictly parse and enforce `< day_limit` on a session's `day_int` / `session_day`."""
+    if not isinstance(sess, Mapping):
+        raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: non-mapping session")
+    raw_di = sess.get("day_int")
+    raw_sd = sess.get("session_day")
+
+    def _parse_strict_day(val: Any, field: str) -> int:
+        if isinstance(val, (torch.Tensor, np.ndarray)):
+            arr = val.detach().cpu().numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
+            if arr.size == 0:
+                raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: empty {field}")
+            if arr.dtype == np.bool_:
+                raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: boolean {field}")
+            flat = arr.reshape(-1)
+            if np.issubdtype(flat.dtype, np.integer):
+                d_min = int(flat.min())
+                d_max = int(flat.max())
+            elif np.issubdtype(flat.dtype, np.floating):
+                if not bool(np.isfinite(flat).all()) or not bool(
+                    np.array_equal(flat, np.trunc(flat))
+                ):
+                    raise ValueError(
+                        f"STRICT <2024 SEAL VIOLATION in {context}: non-integral {field}"
+                    )
+                d_min = int(flat.min())
+                d_max = int(flat.max())
+            else:
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in {context}: invalid {field} dtype={flat.dtype}"
+                )
+            if d_min != d_max:
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in {context}: "
+                    f"non-uniform {field} [{d_min}, {d_max}]"
+                )
+            val = d_max
+        if isinstance(val, (bool, np.bool_)):
+            raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: boolean {field}={val!r}")
+        if isinstance(val, (int, np.integer)):
+            d_i = int(val)
+        elif isinstance(val, (float, np.floating)):
+            d_f = float(val)
+            if not math.isfinite(d_f) or d_f != float(int(d_f)):
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in {context}: non-integral {field}={val!r}"
+                )
+            d_i = int(d_f)
+        else:
+            raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: invalid {field}={val!r}")
+        if d_i >= int(day_limit):
+            raise ValueError(
+                f"STRICT <2024 SEAL VIOLATION in {context}: {field}={d_i} >= {int(day_limit)}"
+            )
+        return d_i
+
+    if raw_di is not None and raw_sd is not None:
+        d_di = _parse_strict_day(raw_di, "day_int")
+        d_sd = _parse_strict_day(raw_sd, "session_day")
+        if d_di != d_sd:
+            raise ValueError(
+                f"STRICT <2024 SEAL VIOLATION in {context}: "
+                f"mismatched day_int={d_di} vs session_day={d_sd}"
+            )
+        return d_di
+    if raw_di is not None:
+        return _parse_strict_day(raw_di, "day_int")
+    if raw_sd is not None:
+        return _parse_strict_day(raw_sd, "session_day")
+    raise ValueError(f"STRICT <2024 SEAL VIOLATION in {context}: missing day_int and session_day")
 
 
 def _iter_session_collection(seq: Any) -> Iterator[Any]:
@@ -938,31 +1018,88 @@ def assert_npz_strictly_pre_2024(
     p = Path(npz_path)
     with np.load(str(p), allow_pickle=False) as z:
         files = set(z.files)
-        for pred_k, day_k in (("cal_pred", "cal_day"), ("ev_pred", "ev_day")):
+        for pred_k, day_k in (
+            ("cal_pred", "cal_day"),
+            ("ev_pred", "ev_day"),
+            ("cal_y", "cal_day"),
+            ("ev_y", "ev_day"),
+            ("pred", "day"),
+        ):
             if pred_k in files:
-                n_pred = int(np.asarray(z[pred_k]).reshape(-1).shape[0])
+                p_arr = np.asarray(z[pred_k])
+                n_pred = int(p_arr.shape[0]) if p_arr.ndim >= 1 else int(p_arr.size)
                 if n_pred > 0:
                     if day_k not in files:
                         raise ValueError(
                             f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}: "
                             f"{pred_k} has {n_pred} rows but {day_k} is missing"
                         )
-                    n_day = int(np.asarray(z[day_k]).reshape(-1).shape[0])
-                    if n_day != n_pred:
+                    d_arr = np.asarray(z[day_k])
+                    if d_arr.ndim != 1 or int(d_arr.shape[0]) != n_pred:
                         raise ValueError(
                             f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}: "
-                            f"{day_k} len={n_day} != {pred_k} len={n_pred}"
+                            f"{day_k} shape={d_arr.shape} != {pred_k} rows={n_pred}"
                         )
-        day_keys = [k for k in ("cal_day", "ev_day", "day") if k in files]
+        day_keys = [
+            k
+            for k in sorted(files)
+            if k
+            in (
+                "cal_day",
+                "ev_day",
+                "day",
+                "days",
+                "date",
+                "dates",
+                "val_day",
+                "train_day",
+                "session_dates",
+                "day_int",
+                "session_day",
+            )
+            or k.endswith(("_day", "_days", "_date", "_dates"))
+        ]
         if not day_keys:
             raise ValueError(
                 f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}: missing day array"
             )
         for dk in day_keys:
-            arr = np.asarray(z[dk], dtype=np.float64).reshape(-1)
-            if not bool(np.isfinite(arr).all()):
+            raw_arr = np.asarray(z[dk])
+            if raw_arr.ndim != 1:
                 raise ValueError(
-                    f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: nonfinite days"
+                    f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: "
+                    f"non-1D day array shape={raw_arr.shape}"
+                )
+            if raw_arr.dtype == np.bool_:
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: boolean days"
+                )
+            if np.issubdtype(raw_arr.dtype, np.datetime64):
+                if bool(np.isnat(raw_arr).any()):
+                    raise ValueError(
+                        f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: NaT dates"
+                    )
+                _dt_unit = np.datetime_data(raw_arr.dtype)[0]
+                if _dt_unit in ("Y", "M", "W", "D") and bool(
+                    (raw_arr >= np.datetime64("2024-01-01", _dt_unit)).any()
+                ):
+                    raise ValueError(
+                        f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: "
+                        f"date >= 2024-01-01"
+                    )
+                raw_arr = raw_arr.astype("datetime64[D]").astype(np.int64)
+            elif not (
+                np.issubdtype(raw_arr.dtype, np.integer)
+                or np.issubdtype(raw_arr.dtype, np.floating)
+            ):
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: "
+                    f"unsupported day dtype={raw_arr.dtype}"
+                )
+            arr = raw_arr.astype(np.float64, copy=False)
+            if not bool(np.isfinite(arr).all()) or not bool(np.array_equal(arr, np.trunc(arr))):
+                raise ValueError(
+                    f"STRICT <2024 SEAL VIOLATION in cached NPZ {p.name!r}[{dk}]: non-integral days"
                 )
             if arr.size > 0 and int(np.max(arr)) >= int(day_limit):
                 raise ValueError(
@@ -981,8 +1118,8 @@ def assert_splits_strictly_pre_2024(
     for split_name, seq in splits.items():
         if seq is None:
             continue
-        day_ints_fn = getattr(seq, "day_ints", None)
-        has_day_ints = callable(day_ints_fn)
+        day_ints_attr = getattr(seq, "day_ints", None)
+        has_day_ints = callable(day_ints_attr) or isinstance(day_ints_attr, np.ndarray)
         is_indexable = hasattr(seq, "__len__") and hasattr(seq, "__getitem__")
         is_iterable = hasattr(seq, "__iter__")
         if split_name not in canonical:
@@ -998,7 +1135,8 @@ def assert_splits_strictly_pre_2024(
                     continue
                 seq = items
         if has_day_ints:
-            days_f64 = np.asarray(day_ints_fn(), dtype=np.float64).reshape(-1)
+            raw_days = day_ints_attr() if callable(day_ints_attr) else day_ints_attr
+            days_f64 = np.asarray(raw_days, dtype=np.float64).reshape(-1)
             if not bool(np.isfinite(days_f64).all()):
                 raise ValueError(
                     f"STRICT <2024 SEAL VIOLATION in split={split_name!r}: nonfinite day_ints"
@@ -1020,17 +1158,11 @@ def assert_splits_strictly_pre_2024(
             ):
                 continue
         for idx, sess in enumerate(_iter_session_collection(seq)):
-            if not isinstance(sess, Mapping) or "day_int" not in sess:
-                raise ValueError(
-                    f"STRICT <2024 SEAL VIOLATION in split={split_name!r}[{idx}]: missing day_int"
-                )
-            d_raw = sess["day_int"]
-            d_f = float(d_raw.item()) if isinstance(d_raw, torch.Tensor) else float(d_raw)
-            if not math.isfinite(d_f) or int(d_f) >= int(day_limit):
-                raise ValueError(
-                    f"STRICT <2024 SEAL VIOLATION in split={split_name!r}[{idx}]: "
-                    f"day_int={d_f} >= {int(day_limit)}"
-                )
+            extract_pre2024_session_day(
+                sess,
+                day_limit=day_limit,
+                context=f"split={split_name!r}[{idx}]",
+            )
 
 
 def deployed_point_prediction(out: Mapping[str, torch.Tensor]) -> torch.Tensor:
@@ -1649,15 +1781,27 @@ def swa_state_dict_cpu(tracker: Any | None) -> dict[str, Any] | None:
     """Serialize `CausalWeightEMA` or `CPUEpochBoundarySWA` with CPU tensors (`weights_only`)."""
     if tracker is None:
         return None
-    raw = dict(tracker.state_dict())
+    # Request `to_cpu=True` directly so GPU `CausalWeightEMA` avoids a full VRAM clone!
+    try:
+        raw = dict(tracker.state_dict(to_cpu=True))
+    except TypeError:
+        raw = dict(tracker.state_dict())
     raw["shadow"] = {
-        str(k): v.detach().to(device="cpu", dtype=torch.float32).clone()
+        str(k): (
+            v.detach()
+            if (v.device.type == "cpu" and v.dtype == torch.float32)
+            else v.detach().to(device="cpu", dtype=torch.float32).clone()
+        )
         for k, v in dict(raw.get("shadow") or {}).items()
         if isinstance(v, torch.Tensor)
     }
     if "buffer_shadow" in raw:
         raw["buffer_shadow"] = {
-            str(k): v.detach().to(device="cpu", dtype=torch.float32).clone()
+            str(k): (
+                v.detach()
+                if (v.device.type == "cpu" and v.dtype == torch.float32)
+                else v.detach().to(device="cpu", dtype=torch.float32).clone()
+            )
             for k, v in dict(raw.get("buffer_shadow") or {}).items()
             if isinstance(v, torch.Tensor)
         }

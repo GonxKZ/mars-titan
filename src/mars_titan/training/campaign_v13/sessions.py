@@ -53,11 +53,32 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
         return len(self._base)
 
     def __getitem__(self, item: int | slice) -> Any:
-        with _READ_LOCK:
-            value = self._base[item]
         if isinstance(item, slice):
+            with _READ_LOCK:
+                if hasattr(self._base, "__getitem__"):
+                    value = self._base[item]
+                else:
+                    from mars_titan.data.session_store_v13 import SessionSequence, SessionStore
+
+                    if isinstance(self._base, SessionStore):
+                        value = SessionSequence.from_store(self._base)[item]
+                    elif callable(getattr(self._base, "get", None)):
+                        value = [self._base.get(i) for i in range(*item.indices(len(self._base)))]
+                    else:
+                        raise TypeError(f"Unsupported base sequence: {type(self._base).__name__}")
             return PrefetchSessions(value, depth=self._depth, on_load_ms=self._on_load_ms)
-        return value
+        idx = int(item)
+        total = len(self._base)
+        if idx < 0:
+            idx += total
+        if not 0 <= idx < total:
+            raise IndexError(f"session index {item} out of range [0, {total})")
+        with _READ_LOCK:
+            if hasattr(self._base, "__getitem__"):
+                return self._base[idx]
+            if callable(getattr(self._base, "get", None)):
+                return self._base.get(idx)
+            raise TypeError(f"Unsupported base sequence: {type(self._base).__name__}")
 
     def __add__(self, other: Any) -> PrefetchSessions:
         if not isinstance(other, PrefetchSessions):
@@ -69,7 +90,20 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
         )
 
     def day_ints(self) -> Any:
-        return self._base.day_ints()  # type: ignore[attr-defined]
+        attr = getattr(self._base, "day_ints", None)
+        if attr is not None:
+            return attr() if callable(attr) else attr
+        import numpy as np
+
+        from mars_titan.models.mmarrs.pareto_v12_sota import extract_pre2024_session_day
+
+        return np.asarray(
+            [
+                extract_pre2024_session_day(self._base[i], context="PrefetchSessions")
+                for i in range(len(self._base))
+            ],
+            dtype=np.int64,
+        )
 
     def n_rows(self) -> int:
         return int(self._base.n_rows())  # type: ignore[attr-defined]
@@ -89,7 +123,14 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
                     if stop.is_set():
                         return
                     with _READ_LOCK:
-                        item = self._base[i]
+                        if hasattr(self._base, "__getitem__"):
+                            item = self._base[i]
+                        elif callable(getattr(self._base, "get", None)):
+                            item = self._base.get(i)
+                        else:
+                            raise TypeError(
+                                f"Unsupported base sequence: {type(self._base).__name__}"
+                            )
                     while not stop.is_set():
                         try:
                             buffer.put(item, timeout=0.2)

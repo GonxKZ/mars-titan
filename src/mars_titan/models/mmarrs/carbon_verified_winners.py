@@ -63,6 +63,7 @@ Explicitly EXCLUDED (falsified or buggy in Carbon-Swarm):
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
 import types
 from collections.abc import Callable, Iterable, Mapping
@@ -860,11 +861,18 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         self.use_cautious = bool(use_cautious)
         self.max_cautious_scale = float(max_cautious_scale)
         self._base_optimizer: torch.optim.Optimizer | None = None
+        self._base_accepts_found_inf: bool = False
         self._wrapped_ortho_ids: set[int] = set()
 
         if isinstance(params, torch.optim.Optimizer):
             # Mode B: Generic wrapper around any PyTorch / ScheduleFree optimizer
             self._base_optimizer = params
+            try:
+                self._base_accepts_found_inf = (
+                    "found_inf" in inspect.signature(params.step).parameters
+                )
+            except (TypeError, ValueError):
+                self._base_accepts_found_inf = False
             self.param_groups = params.param_groups
             self.state = params.state
             self.defaults = params.defaults
@@ -1154,6 +1162,12 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     st[k] = val.to(device=dev)
         return st
 
+    @property
+    def _supports_tensor_wd_mult(self) -> bool:
+        if self._base_optimizer is not None:
+            return bool(getattr(self._base_optimizer, "_supports_tensor_wd_mult", False))
+        return True
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self._base_optimizer is not None:
             self._base_optimizer.zero_grad(set_to_none=set_to_none)
@@ -1222,7 +1236,7 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             for p in group["params"]:
                 st = self.state.get(p)
                 if st and "z" in st and "x" in st:
-                    p.data.copy_(st["z"]).lerp_(st["x"], beta1)
+                    p.data.copy_((1.0 - beta1) * st["z"] + beta1 * st["x"])
             group["train_mode"] = True
 
     @torch.no_grad()
@@ -1259,21 +1273,55 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         if found_inf is not None:
             global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool))
 
-        # Snapshot weights, tensor optimizer state, and sanitized/OrthoGrad gradients (0 syncs)
+        # Snapshot weights, tensor optimizer state, and sanitized/OrthoGrad gradients (0 syncs).
+        # If the wrapped base optimizer natively supports `found_inf`, forward it directly (0
+        # state clones & protects per-group tensor counters such as Foreach `_step_t`!).
+        # For generic CUDA Adam/AdamW, promote `capturable=True` so `step` lives on GPU (0 sync!).
+        native_fi = bool(getattr(self, "_base_accepts_found_inf", False))
+        if not native_fi and isinstance(
+            self._base_optimizer, (torch.optim.Adam, torch.optim.AdamW)
+        ):
+            for grp in self._base_optimizer.param_groups:
+                grp_ps = [p for p in grp["params"] if isinstance(p, Tensor)]
+                if (
+                    grp_ps
+                    and all(p.is_cuda for p in grp_ps)
+                    and not grp.get("capturable", False)
+                    and not grp.get("fused", False)
+                ):
+                    grp["capturable"] = True
+                    for p in grp_ps:
+                        st_p = self._base_optimizer.state.get(p)
+                        if isinstance(st_p, dict) and isinstance(st_p.get("step"), Tensor):
+                            if st_p["step"].device != p.device:
+                                st_p["step"] = st_p["step"].to(device=p.device)
+
         p_prev_map: dict[int, Tensor] = {}
-        state_prev_map: dict[int, dict[str, Tensor]] = {}
+        state_prev_map: dict[int, dict[str, tuple[Tensor, Tensor]]] = {}
+        group_prev_tensors: list[tuple[int, str, Tensor, Tensor]] = []
+        pre_group_keys: dict[int, set[str]] = {}
         g_eff_map: dict[int, Tensor] = {}
         zero_by_key: dict[tuple[torch.device, torch.dtype], Tensor] = {}
+
+        if not native_fi:
+            for g_idx, grp in enumerate(self._base_optimizer.param_groups):
+                g_tkeys: set[str] = set()
+                for gk, gv in grp.items():
+                    if gk != "params" and isinstance(gv, Tensor):
+                        g_tkeys.add(gk)
+                        group_prev_tensors.append((g_idx, gk, gv, gv.detach().clone()))
+                pre_group_keys[g_idx] = g_tkeys
 
         for p in active_params:
             assert p.grad is not None
             pid = id(p)
             p_prev_map[pid] = p.detach().clone()
-            st_p = self._base_optimizer.state.get(p)
-            if isinstance(st_p, dict) and st_p:
-                state_prev_map[pid] = {
-                    k: v.detach().clone() for k, v in st_p.items() if isinstance(v, Tensor)
-                }
+            if not native_fi:
+                st_p = self._base_optimizer.state.get(p)
+                if isinstance(st_p, dict) and st_p:
+                    state_prev_map[pid] = {
+                        k: (v, v.detach().clone()) for k, v in st_p.items() if isinstance(v, Tensor)
+                    }
 
             calc_dt = _calc_dtype(p.dtype)
             zkey = (p.device, calc_dt)
@@ -1295,7 +1343,10 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 g_eff_map[pid] = g_c
                 p.grad.copy_(g_c.to(dtype=p.grad.dtype))
 
-        self._base_optimizer.step()
+        if native_fi:
+            self._base_optimizer.step(found_inf=~global_ok)  # type: ignore[call-arg]
+        else:
+            self._base_optimizer.step()
 
         for p in active_params:
             pid = id(p)
@@ -1317,14 +1368,80 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 else:
                     p.data.copy_(torch.where(g_ok, p.data, p_prev))
 
-                # Bit-exact device-side rollback of base-optimizer state tensors if ~global_ok
-                st_p = self._base_optimizer.state.get(p)
-                prev_st = state_prev_map.get(pid)
-                if isinstance(st_p, dict) and prev_st is not None:
-                    for k, old_t in prev_st.items():
-                        cur_t = st_p.get(k)
-                        if isinstance(cur_t, Tensor) and cur_t.shape == old_t.shape:
-                            cur_t.copy_(torch.where(g_ok.to(device=cur_t.device), cur_t, old_t))
+                if not native_fi:
+                    # Bit-exact device-side rollback of base-optimizer state tensors if ~global_ok
+                    # (handles both in-place updates AND rebound `st_p[k] = ...` entries!).
+                    st_p = self._base_optimizer.state.get(p)
+                    prev_st = state_prev_map.get(pid)
+                    if isinstance(st_p, dict):
+                        known_keys = set(prev_st.keys()) if prev_st is not None else set()
+                        if prev_st is not None:
+                            for k, (old_ref, old_t) in prev_st.items():
+                                cur_t = st_p.get(k)
+                                if isinstance(cur_t, Tensor):
+                                    if cur_t.dtype == old_t.dtype and cur_t.shape == old_t.shape:
+                                        old_d = old_t.to(device=cur_t.device)
+                                        cur_t.copy_(
+                                            torch.where(g_ok.to(device=cur_t.device), cur_t, old_d)
+                                        )
+                                    elif (
+                                        cur_t.shape == old_t.shape
+                                        and cur_t.is_complex() == old_t.is_complex()
+                                    ):
+                                        common_dt = torch.promote_types(cur_t.dtype, old_t.dtype)
+                                        st_p[k] = torch.where(
+                                            g_ok.to(device=old_ref.device),
+                                            cur_t.to(device=old_ref.device, dtype=common_dt),
+                                            old_t.to(device=old_ref.device, dtype=common_dt),
+                                        )
+                                    else:
+                                        st_p[k] = old_t.to(device=old_ref.device)
+                                else:
+                                    old_ref.copy_(
+                                        torch.where(g_ok.to(device=old_ref.device), old_ref, old_t)
+                                    )
+                                    st_p[k] = old_ref
+                        for k, cur_t in st_p.items():
+                            if k not in known_keys and isinstance(cur_t, Tensor):
+                                cur_t.copy_(
+                                    torch.where(
+                                        g_ok.to(device=cur_t.device),
+                                        cur_t,
+                                        torch.zeros_like(cur_t),
+                                    )
+                                )
+        if not native_fi:
+            for g_idx, grp in enumerate(self._base_optimizer.param_groups):
+                known_g = pre_group_keys.get(g_idx, set())
+                for gk, gv in grp.items():
+                    if gk != "params" and isinstance(gv, Tensor) and gk not in known_g:
+                        gv.copy_(
+                            torch.where(global_ok.to(device=gv.device), gv, torch.zeros_like(gv))
+                        )
+            for g_idx, gk, gv_old, gv_orig in group_prev_tensors:
+                grp = self._base_optimizer.param_groups[g_idx]
+                cur_gv = grp.get(gk)
+                if isinstance(cur_gv, Tensor):
+                    if cur_gv.dtype == gv_orig.dtype and cur_gv.shape == gv_orig.shape:
+                        gv_orig_d = gv_orig.to(device=cur_gv.device)
+                        cur_gv.copy_(
+                            torch.where(global_ok.to(device=cur_gv.device), cur_gv, gv_orig_d)
+                        )
+                    elif (
+                        cur_gv.shape == gv_orig.shape
+                        and cur_gv.is_complex() == gv_orig.is_complex()
+                    ):
+                        common_dt = torch.promote_types(cur_gv.dtype, gv_orig.dtype)
+                        grp[gk] = torch.where(
+                            global_ok.to(device=gv_old.device),
+                            cur_gv.to(device=gv_old.device, dtype=common_dt),
+                            gv_orig.to(device=gv_old.device, dtype=common_dt),
+                        )
+                    else:
+                        grp[gk] = gv_orig.to(device=gv_old.device)
+                else:
+                    gv_old.copy_(torch.where(global_ok.to(device=gv_old.device), gv_old, gv_orig))
+                    grp[gk] = gv_old
         return loss
 
     @torch.no_grad()
@@ -1380,6 +1497,10 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 list[float],  # 14: group_wds
                 list[float],  # 15: group_warmups
                 dict[int, int],  # 16: local_gid_map
+                list[float],  # 17: polyak_lrs_b
+                list[float],  # 18: group_polyak_lrs
+                list[Tensor | None],  # 19: group_lr_mults
+                list[Tensor | None],  # 20: group_wd_mults
             ],
         ] = {}
 
@@ -1395,6 +1516,12 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
             beta_m = float(group["momentum_beta"])
             lr = float(group["lr"])
+            raw_plr = group.get("polyak_lr")
+            polyak_lr = float(max(lr, float(raw_plr))) if raw_plr is not None else lr
+            raw_lr_m = group.get("_wd_lr_mult_t")
+            lr_m_g: Tensor | None = raw_lr_m if isinstance(raw_lr_m, Tensor) else None
+            raw_wd_m = group.get("_wd_wd_mult_t")
+            wd_m_g: Tensor | None = raw_wd_m if isinstance(raw_wd_m, Tensor) else None
             wd = float(group["weight_decay"])
             warmup = float(int(group["warmup_steps"]))
             eps = float(group["eps"])
@@ -1429,7 +1556,29 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 )
                 bt = mega_buckets.get(mkey)
                 if bt is None:
-                    bt = ([], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], {})
+                    bt = (
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        {},
+                        [],
+                        [],
+                        [],
+                        [],
+                    )
                     mega_buckets[mkey] = bt
                 idx_in_b = len(bt[0])
                 local_gid = bt[16].get(g_idx)
@@ -1439,6 +1588,9 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     bt[13].append(lr)
                     bt[14].append(wd)
                     bt[15].append(warmup)
+                    bt[18].append(polyak_lr)
+                    bt[19].append(lr_m_g)
+                    bt[20].append(wd_m_g)
                 bt[0].append(p)
                 bt[1].append(st)
                 bt[2].append(g_det if g_det.dtype == calc_dt else g_det.to(dtype=calc_dt))
@@ -1449,6 +1601,7 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 bt[7].append(lr)
                 bt[8].append(wd)
                 bt[9].append(warmup)
+                bt[17].append(polyak_lr)
                 is_o = 1 if (use_ortho and p.ndim >= 2 and min(p.shape) >= 2) else 0
                 if is_o:
                     bt[10].append(idx_in_b)
@@ -1496,6 +1649,22 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     return False
             return True
 
+        def _build_mult_vec(
+            mults_g: list[Tensor | None],
+            dev_b: torch.device,
+            dt_b: torch.dtype,
+        ) -> Tensor | None:
+            if not any(m is not None for m in mults_g):
+                return None
+            one_s = torch.ones((), device=dev_b, dtype=dt_b)
+            return torch.stack(
+                [
+                    m.detach().to(device=dev_b, dtype=dt_b).reshape(()) if m is not None else one_s
+                    for m in mults_g
+                ],
+                dim=0,
+            )
+
         # Ultra-fast single-bucket CUDA path: fuses global finiteness into Pass 1 (5 launches!)
         if len(mega_buckets) == 1:
             (
@@ -1541,6 +1710,9 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                         max_scale=max_scale,
                         found_inf=found_inf,
                         ext_global_ok=None,
+                        group_polyak_lrs=bt[18],
+                        lr_mult_t=_build_mult_vec(bt[19], dev, torch.float32),
+                        wd_mult_t=_build_mult_vec(bt[20], dev, torch.float32),
                     )
                 return loss
 
@@ -1581,6 +1753,10 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             group_wds_b,
             group_warmups_b,
             _lgid_map,
+            polyak_lrs_b,
+            group_polyak_lrs_b,
+            group_lr_mults_b,
+            group_wd_mults_b,
         ) in mega_buckets.items():
             if _is_triton_cog_eligible(
                 dev, calc_dt, same_dt, ps_b, sts_b, gs_raw, ms_prev, vs_prev, zs_prev, xs_prev
@@ -1610,12 +1786,13 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                         max_scale=max_scale,
                         found_inf=None,
                         ext_global_ok=global_ok,
+                        group_polyak_lrs=group_polyak_lrs_b,
+                        lr_mult_t=_build_mult_vec(group_lr_mults_b, dev, torch.float32),
+                        wd_mult_t=_build_mult_vec(group_wd_mults_b, dev, torch.float32),
                     )
                 continue
-            n_b = len(ps_b)
             with _autocast_disabled(dev):
                 g_ok = global_ok.to(device=dev)
-                g_ok_f = g_ok.to(dtype=calc_dt)
                 zero_s = torch.zeros((), device=dev, dtype=calc_dt)
 
                 # IEEE NaN-safe zero-allocation grad sanitization (NEVER `g * g_ok_f`!)
@@ -1649,6 +1826,14 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 steps_vec = torch.stack(step_ts).to(device=dev, dtype=calc_dt)
                 lrsums_vec = torch.stack(lrsum_ts).to(device=dev, dtype=calc_dt)
                 lr_base_vec = self._cached_1d_vec(tuple(lrs_b), device=dev, dtype=calc_dt)
+                lr_mult_g_vec = _build_mult_vec(group_lr_mults_b, dev, calc_dt)
+                if lr_mult_g_vec is not None:
+                    lr_base_vec = lr_base_vec * torch.stack(
+                        [lr_mult_g_vec[gid] for gid in group_ids_b], dim=0
+                    )
+                polyak_lr_base_vec = self._cached_1d_vec(
+                    tuple(polyak_lrs_b), device=dev, dtype=calc_dt
+                )
                 wu_vec = self._cached_1d_vec(tuple(warmups_b), device=dev, dtype=calc_dt)
 
                 steps_next = torch.where(g_ok, steps_vec + 1.0, steps_vec)
@@ -1659,9 +1844,10 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     torch.ones_like(t_safe),
                 )
                 lr_vec = lr_base_vec * sched_vec
+                polyak_lr_vec = torch.maximum(lr_base_vec, polyak_lr_base_vec) * sched_vec
                 bc_m_inv = 1.0 / (1.0 - (beta_m**t_safe)).clamp_min(1e-8)
                 bc_v_sqrt_inv = 1.0 / torch.sqrt((1.0 - (beta2**t_safe)).clamp_min(1e-8))
-                lr_sq_vec = lr_vec * lr_vec
+                lr_sq_vec = polyak_lr_vec * polyak_lr_vec
                 lrsums_cand = lrsums_vec + lr_sq_vec
                 lrsums_next = torch.where(g_ok, lrsums_cand, lrsums_vec)
                 c_vec = (lr_sq_vec / lrsums_cand.clamp_min(1e-20)).clamp(0.0, 1.0)
@@ -1698,11 +1884,15 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 wd_idx = [i for i, w_val in enumerate(wds_b) if w_val > 0.0]
                 if wd_idx:
                     wd_zs = [zs_prev[i] for i in wd_idx]
-                    wd_vals_ts = list(
-                        self._cached_1d_vec(
-                            tuple(wds_b[i] for i in wd_idx), device=dev, dtype=calc_dt
-                        ).unbind(0)
+                    wd_vec_raw = self._cached_1d_vec(
+                        tuple(wds_b[i] for i in wd_idx), device=dev, dtype=calc_dt
                     )
+                    wd_mult_g_vec = _build_mult_vec(group_wd_mults_b, dev, calc_dt)
+                    if wd_mult_g_vec is not None:
+                        wd_vec_raw = wd_vec_raw * torch.stack(
+                            [wd_mult_g_vec[group_ids_b[i]] for i in wd_idx], dim=0
+                        )
+                    wd_vals_ts = list(wd_vec_raw.unbind(0))
                     if cautious_wd:
                         wd_us = [us_eff[i] for i in wd_idx]
                         uz_s = list(torch._foreach_sign(torch._foreach_mul(wd_us, wd_zs)))
@@ -1717,11 +1907,19 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     torch._foreach_add_(wd_us_dst, wd_terms)
 
                 # 6. Batched Schedule-Free Polyak `(x, y, z)` update + 0-sync atomic rollback
+                # Use overflow-safe convex combinations & `torch.where` (NEVER `lerp_(a, b, 0)`!).
                 z_cand = torch._foreach_add(
                     zs_prev, torch._foreach_mul(us_eff, list((-lr_vec).unbind(0)))
                 )
-                x_cand = torch._foreach_lerp(xs_prev, z_cand, list(c_vec.unbind(0)))
-                y_cand = torch._foreach_lerp(z_cand, x_cand, beta1)
+                c_list = list(c_vec.unbind(0))
+                x_cand = [
+                    (1.0 - c_i) * x_p + c_i * z_c
+                    for x_p, z_c, c_i in zip(xs_prev, z_cand, c_list, strict=True)
+                ]
+                one_m_b1 = 1.0 - beta1
+                y_cand = [
+                    one_m_b1 * z_c + beta1 * x_c for z_c, x_c in zip(z_cand, x_cand, strict=True)
+                ]
 
                 # Commit scalar counters (`step`, `lr_sum`) via 2 `_foreach_copy_` calls
                 if step_ts[0].dtype == calc_dt:
@@ -1736,24 +1934,42 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                     )
 
                 if same_dt:
-                    # Bit-exact in-place conditional commit via `_foreach_lerp_` (0 temp copies!)
-                    g_ok_list = [g_ok_f] * n_b
-                    torch._foreach_lerp_(ms_prev, ms_cand, g_ok_list)
-                    torch._foreach_lerp_(vs_prev, vs_cand, g_ok_list)
-                    torch._foreach_lerp_(zs_prev, z_cand, g_ok_list)
-                    torch._foreach_lerp_(xs_prev, x_cand, g_ok_list)
-                    torch._foreach_lerp_([p.data for p in ps_b], y_cand, g_ok_list)
+                    for m_p, m_c, v_p, v_c, z_p, z_c, x_p, x_c, p, y_c in zip(
+                        ms_prev,
+                        ms_cand,
+                        vs_prev,
+                        vs_cand,
+                        zs_prev,
+                        z_cand,
+                        xs_prev,
+                        x_cand,
+                        ps_b,
+                        y_cand,
+                        strict=True,
+                    ):
+                        m_p.copy_(torch.where(g_ok & torch.isfinite(m_c), m_c, m_p))
+                        v_p.copy_(torch.where(g_ok & torch.isfinite(v_c), v_c, v_p))
+                        z_p.copy_(torch.where(g_ok & torch.isfinite(z_c), z_c, z_p))
+                        x_p.copy_(torch.where(g_ok & torch.isfinite(x_c), x_c, x_p))
+                        p.data.copy_(torch.where(g_ok & torch.isfinite(y_c), y_c, p.data))
                 else:
                     for p, st, m_c, v_c, z_c, x_c, y_c in zip(
                         ps_b, sts_b, ms_cand, vs_cand, z_cand, x_cand, y_cand, strict=True
                     ):
-                        st["exp_avg"].copy_(torch.where(g_ok, m_c.to(dtype=p.dtype), st["exp_avg"]))
-                        st["exp_avg_sq"].copy_(
-                            torch.where(g_ok, v_c.to(dtype=p.dtype), st["exp_avg_sq"])
+                        m_ct = m_c.to(dtype=p.dtype)
+                        v_ct = v_c.to(dtype=p.dtype)
+                        z_ct = z_c.to(dtype=p.dtype)
+                        x_ct = x_c.to(dtype=p.dtype)
+                        y_ct = y_c.to(dtype=p.dtype)
+                        st["exp_avg"].copy_(
+                            torch.where(g_ok & torch.isfinite(m_ct), m_ct, st["exp_avg"])
                         )
-                        st["z"].copy_(torch.where(g_ok, z_c.to(dtype=p.dtype), st["z"]))
-                        st["x"].copy_(torch.where(g_ok, x_c.to(dtype=p.dtype), st["x"]))
-                        p.data.copy_(torch.where(g_ok, y_c.to(dtype=p.dtype), p.data))
+                        st["exp_avg_sq"].copy_(
+                            torch.where(g_ok & torch.isfinite(v_ct), v_ct, st["exp_avg_sq"])
+                        )
+                        st["z"].copy_(torch.where(g_ok & torch.isfinite(z_ct), z_ct, st["z"]))
+                        st["x"].copy_(torch.where(g_ok & torch.isfinite(x_ct), x_ct, st["x"]))
+                        p.data.copy_(torch.where(g_ok & torch.isfinite(y_ct), y_ct, p.data))
         return loss
 
 
@@ -1857,7 +2073,8 @@ class FisherWeightedModelSoup:
         self._param_snaps.append(p_snap)
         self._fisher_snaps.append(f_snap)
         self._buffer_snaps.append(b_snap)
-        self._scores.append(s_t)
+        s_store = s_t.to(device=self._storage_device, copy=True) if self.offload_to_cpu else s_t
+        self._scores.append(s_store)
 
         if len(self._param_snaps) > self.max_snapshots:
             self._param_snaps.pop(0)
@@ -1871,7 +2088,11 @@ class FisherWeightedModelSoup:
         if not self._param_snaps:
             raise RuntimeError("FisherWeightedModelSoup has no snapshots to merge")
 
-        scores_t = torch.stack(self._scores)  # [K]
+        first_p = next(model.parameters(), None)
+        ref_dev = first_p.device if first_p is not None else self._storage_device
+        scores_t = torch.stack(
+            [s.detach().reshape(()).to(device=ref_dev, dtype=torch.float32) for s in self._scores]
+        )  # [K]
         weights_k = torch.softmax(scores_t / self.temperature, dim=0)  # [K]
         best_idx = torch.argmax(scores_t)
         k_len = len(self._param_snaps)
@@ -1903,18 +2124,250 @@ class FisherWeightedModelSoup:
                     )
                     p.data.copy_(stacked_p[best_idx.to(device=dev)])
 
-        for b_name, b in model.named_buffers():
+        def _rms_cap_buf(t: Tensor, max_rms: float, eps: float = 1e-6) -> Tensor:
+            t_clean = torch.where(torch.isfinite(t), t, torch.zeros_like(t))
+            c_dt = _calc_dtype(t_clean.dtype)
+            t_c = t_clean.to(dtype=c_dt)
+            s_max = t_c.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+            t_u = t_c / s_max
+            eps_u = ((eps / s_max) / s_max).clamp_min(1e-30)
+            rms = torch.sqrt(t_u.square().mean(dim=-1, keepdim=True) + eps_u) * s_max
+            scale = (float(max_rms) / rms.clamp_min(eps)).clamp_max(1.0).to(dtype=t_clean.dtype)
+            return t_clean * scale
+
+        bad_slot_keys_by_prefix: dict[str, Tensor] = {}
+        bad_proto_latent_by_prefix: dict[str, Tensor] = {}
+        named_bufs = list(model.named_buffers())
+        for b_name, b in named_bufs:
             if all(b_name in bs for bs in self._buffer_snaps):
                 stacked_b = torch.stack(
                     [bs[b_name].to(device=b.device) for bs in self._buffer_snaps], dim=0
                 )
-                b.data.copy_(stacked_b[best_idx.to(device=b.device)])
+                win_b = stacked_b[best_idx.to(device=b.device)]
+                leaf = b_name.rsplit(".", 1)[-1]
+                prefix = b_name.rsplit(".", 1)[0] if "." in b_name else ""
+                if win_b.is_floating_point():
+                    if leaf == "slot_vals":
+                        win_b = _rms_cap_buf(win_b, max_rms=2.0)
+                    elif leaf == "proto_latent":
+                        if win_b.ndim >= 2:
+                            p_bad = ~torch.isfinite(win_b).all(dim=-1)
+                            bad_proto_latent_by_prefix[prefix] = p_bad
+                        win_b = _rms_cap_buf(win_b, max_rms=8.0)
+                    elif leaf == "s_cov_traces" and win_b.ndim >= 2:
+                        from .riemannian_gauge_alpha_sota import CausalFisherMetricTransport
+
+                        win_b = CausalFisherMetricTransport._cap_psd_cov_matrix(
+                            win_b, max_var_per_dim=1024.0, target_dtype=b.dtype
+                        )
+                    elif leaf in ("iso_var_traces", "total_var_traces"):
+                        win_b = _sanitize_tensor(win_b).clamp(0.0, 1024.0)
+                    elif leaf == "slot_keys":
+                        k_bad = ~torch.isfinite(win_b).all(dim=-1)
+                        bad_slot_keys_by_prefix[prefix] = k_bad
+                        win_b = torch.where(k_bad.unsqueeze(-1), torch.zeros_like(win_b), win_b)
+                    elif leaf in ("traces", "mean_traces", "q_basis_traces"):
+                        win_b = _sanitize_tensor(win_b)
+                b.data.copy_(win_b)
+        if bad_slot_keys_by_prefix or bad_proto_latent_by_prefix:
+            for b_name, b in named_bufs:
+                leaf = b_name.rsplit(".", 1)[-1]
+                prefix = b_name.rsplit(".", 1)[0] if "." in b_name else ""
+                if leaf == "slot_filled":
+                    k_bad = bad_slot_keys_by_prefix.get(prefix)
+                    if k_bad is not None and k_bad.shape == b.shape:
+                        b.data.copy_(b.data & (~k_bad.to(device=b.device)))
+                elif leaf == "proto_filled":
+                    p_bad = bad_proto_latent_by_prefix.get(prefix)
+                    if p_bad is not None and p_bad.shape == b.shape:
+                        b.data.copy_(b.data & (~p_bad.to(device=b.device)))
 
         return dict(
             trajectory_weights=weights_k.detach(),
             best_score=scores_t.max().detach(),
             num_snapshots=torch.full((), float(k_len), device=scores_t.device),
         )
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize recorded Fisher soup snapshots onto CPU for checkpoint resume."""
+        dst = self._storage_device
+        return dict(
+            max_snapshots=int(self.max_snapshots),
+            temperature=float(self.temperature),
+            iso_fisher_floor=float(self.iso_fisher_floor),
+            param_snaps=[
+                {k: v.detach().to(device=dst, copy=True) for k, v in snap.items()}
+                for snap in self._param_snaps
+            ],
+            fisher_snaps=[
+                {k: v.detach().to(device=dst, copy=True) for k, v in snap.items()}
+                for snap in self._fisher_snaps
+            ],
+            buffer_snaps=[
+                {k: v.detach().to(device=dst, copy=True) for k, v in snap.items()}
+                for snap in self._buffer_snaps
+            ],
+            scores=[s.detach().to(device=dst, copy=True) for s in self._scores],
+        )
+
+    @staticmethod
+    def validate_state_dict(
+        state: Mapping[str, Any],
+        *,
+        max_snapshots: int | None = None,
+        expected_param_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    ) -> None:
+        """Validate Fisher soup checkpoint payload in-place with ZERO tensor copies."""
+        p_snaps = state.get("param_snaps")
+        f_snaps = state.get("fisher_snaps")
+        b_snaps = state.get("buffer_snaps")
+        scores = state.get("scores")
+        if not (
+            isinstance(p_snaps, list)
+            and isinstance(f_snaps, list)
+            and isinstance(b_snaps, list)
+            and isinstance(scores, list)
+            and len(p_snaps) == len(f_snaps) == len(b_snaps) == len(scores)
+        ):
+            raise ValueError("Invalid FisherWeightedModelSoup state_dict structure")
+        if max_snapshots is not None and max_snapshots >= 1:
+            p_snaps = p_snaps[-max_snapshots:]
+            f_snaps = f_snaps[-max_snapshots:]
+            b_snaps = b_snaps[-max_snapshots:]
+            scores = scores[-max_snapshots:]
+        exp_keys = set(expected_param_shapes.keys()) if expected_param_shapes is not None else None
+        for ps_i, fs_i, bs_i, sc_i in zip(p_snaps, f_snaps, b_snaps, scores, strict=True):
+            if not (
+                isinstance(ps_i, Mapping)
+                and isinstance(fs_i, Mapping)
+                and isinstance(bs_i, Mapping)
+            ):
+                raise ValueError("Invalid FisherWeightedModelSoup snapshot entry")
+            if len(ps_i) == 0:
+                raise ValueError("Empty param_snaps entry in FisherWeightedModelSoup")
+            p_keys = {str(k) for k in ps_i.keys()}
+            f_keys = {str(k) for k in fs_i.keys()}
+            if f_keys != p_keys:
+                raise ValueError(
+                    "Mismatched/missing fisher_snaps keys vs param_snaps in FisherWeightedModelSoup"
+                )
+            if exp_keys is not None and p_keys != exp_keys:
+                raise ValueError(
+                    "Mismatched param_snaps keys vs live model in FisherWeightedModelSoup"
+                )
+            for k_raw, p_v in ps_i.items():
+                ks = str(k_raw)
+                f_v = fs_i[k_raw] if k_raw in fs_i else fs_i[ks]
+                if not isinstance(p_v, Tensor) or not isinstance(f_v, Tensor):
+                    raise ValueError("Non-tensor entry in FisherWeightedModelSoup snapshot")
+                if tuple(f_v.shape) != tuple(p_v.shape):
+                    raise ValueError(
+                        f"Fisher shape mismatch on {ks!r}: {tuple(f_v.shape)} vs {tuple(p_v.shape)}"
+                    )
+                if expected_param_shapes is not None and tuple(p_v.shape) != tuple(
+                    expected_param_shapes[ks]
+                ):
+                    raise ValueError(
+                        f"Model param shape mismatch on {ks!r} in FisherWeightedModelSoup"
+                    )
+                fp32_max = float(torch.finfo(torch.float32).max)
+                if p_v.is_complex():
+                    raise ValueError(f"Complex parameter tensor on {ks!r}")
+                if p_v.is_floating_point():
+                    if not torch.isfinite(p_v).all():
+                        raise ValueError(f"Non-finite parameter tensor on {ks!r}")
+                    if p_v.numel() > 0 and (p_v.abs() > fp32_max).any():
+                        raise ValueError(f"FP32-overflowing parameter tensor on {ks!r}")
+                if not f_v.is_floating_point():
+                    raise ValueError(f"Non-floating Fisher tensor on {ks!r} (dtype={f_v.dtype})")
+                if not torch.isfinite(f_v).all():
+                    raise ValueError(f"Non-finite Fisher tensor on {ks!r}")
+                if f_v.numel() > 0 and (f_v.abs() > fp32_max).any():
+                    raise ValueError(f"FP32-overflowing Fisher tensor on {ks!r}")
+                if (f_v < 0.0).any():
+                    raise ValueError(f"Negative Fisher tensor on {ks!r}")
+            fp32_max = float(torch.finfo(torch.float32).max)
+            healable_buf_leaves = {
+                "proto_latent",
+                "slot_keys",
+                "s_cov_traces",
+                "iso_var_traces",
+                "total_var_traces",
+                "traces",
+                "mean_traces",
+                "q_basis_traces",
+            }
+            for _k, _v in bs_i.items():
+                if not isinstance(_v, Tensor):
+                    raise ValueError("Non-tensor buffer entry in FisherWeightedModelSoup snapshot")
+                if _v.is_complex():
+                    raise ValueError(f"Complex buffer tensor {_k!r} in FisherWeightedModelSoup")
+                leaf_k = str(_k).rsplit(".", 1)[-1]
+                if _v.is_floating_point() and leaf_k not in healable_buf_leaves:
+                    if not torch.isfinite(_v).all():
+                        raise ValueError(
+                            f"Non-finite buffer tensor {_k!r} in FisherWeightedModelSoup"
+                        )
+                    if _v.numel() > 0 and (_v.abs() > fp32_max).any():
+                        raise ValueError(
+                            f"FP32-overflowing buffer tensor {_k!r} in FisherWeightedModelSoup"
+                        )
+            if isinstance(sc_i, Tensor):
+                if (
+                    sc_i.numel() != 1
+                    or sc_i.is_complex()
+                    or sc_i.dtype == torch.bool
+                    or (sc_i.is_floating_point() and not torch.isfinite(sc_i).all())
+                    or (sc_i.abs() > fp32_max).any()
+                ):
+                    raise ValueError("Invalid tensor score in FisherWeightedModelSoup snapshot")
+            elif (
+                isinstance(sc_i, (bool, complex))
+                or not math.isfinite(float(sc_i))
+                or abs(float(sc_i)) > fp32_max
+            ):
+                raise ValueError("Invalid scalar score in FisherWeightedModelSoup snapshot")
+
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        expected_param_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    ) -> None:
+        """Restore Fisher soup snapshots from a checkpoint (respecting `max_snapshots`)."""
+        self.validate_state_dict(
+            state,
+            max_snapshots=self.max_snapshots,
+            expected_param_shapes=expected_param_shapes,
+        )
+        p_snaps = state["param_snaps"][-self.max_snapshots :]
+        f_snaps = state["fisher_snaps"][-self.max_snapshots :]
+        b_snaps = state["buffer_snaps"][-self.max_snapshots :]
+        scores = state["scores"][-self.max_snapshots :]
+        dst_dev = self._storage_device
+        new_p: list[dict[str, Tensor]] = []
+        new_f: list[dict[str, Tensor]] = []
+        new_b: list[dict[str, Tensor]] = []
+        new_s: list[Tensor] = []
+        for ps_i, fs_i, bs_i, sc_i in zip(p_snaps, f_snaps, b_snaps, scores, strict=True):
+            new_p.append(
+                {str(k): v.detach().to(device=dst_dev, copy=True) for k, v in ps_i.items()}
+            )
+            new_f.append(
+                {str(k): v.detach().to(device=dst_dev, copy=True) for k, v in fs_i.items()}
+            )
+            new_b.append(
+                {str(k): v.detach().to(device=dst_dev, copy=True) for k, v in bs_i.items()}
+            )
+            new_s.append(
+                sc_i.detach().reshape(()).to(device=dst_dev, dtype=torch.float32, copy=True)
+                if isinstance(sc_i, Tensor)
+                else torch.full((), float(sc_i), device=dst_dev, dtype=torch.float32)
+            )
+        self._param_snaps = new_p
+        self._fisher_snaps = new_f
+        self._buffer_snaps = new_b
+        self._scores = new_s
 
 
 # ===========================================================================

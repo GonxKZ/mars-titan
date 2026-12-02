@@ -250,6 +250,8 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         check (0 `.item()` calls, bit-exact state rollback on non-finite gradient!).
     """
 
+    _supports_tensor_wd_mult: bool = True
+
     def __init__(
         self,
         params: Iterable[Tensor] | Iterable[dict[str, Any]],
@@ -426,10 +428,7 @@ class ForeachCautiousOrthoAdamW(Optimizer):
             ortho_ok = bool(use_orthograd) and is_hidden_2d
             agc_eff = (
                 0.0
-                if any(
-                    name.startswith(pref) or f".{pref}" in name
-                    for pref in exclude_agc_prefixes
-                )
+                if any(name.startswith(pref) or f".{pref}" in name for pref in exclude_agc_prefixes)
                 else float(agc_clip_factor)
             )
 
@@ -516,18 +515,23 @@ class ForeachCautiousOrthoAdamW(Optimizer):
     @staticmethod
     def _ensure_group_counter(group: dict[str, Any], device: torch.device) -> Tensor:
         step_t = group.get("_step_t")
-        if (
-            not isinstance(step_t, Tensor)
-            or step_t.device != device
-            or step_t.dtype != torch.float64
-        ):
-            init_v = float(group.get("_step_init", 0.0))
-            step_t = torch.full((), init_v, device=device, dtype=torch.float64)
-            group["_step_t"] = step_t
+        if isinstance(step_t, Tensor):
+            if step_t.device != device or step_t.dtype != torch.float64:
+                step_t = step_t.detach().to(device=device, dtype=torch.float64)
+                group["_step_t"] = step_t
+            return step_t
+        init_v = float(group.get("_step_init", 0.0))
+        step_t = torch.full((), init_v, device=device, dtype=torch.float64)
+        group["_step_t"] = step_t
         return step_t
 
     @torch.no_grad()
-    def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+    def step(
+        self,
+        closure: Callable[[], Tensor] | None = None,
+        *,
+        found_inf: Tensor | None = None,
+    ) -> Tensor | None:
         loss: Tensor | None = None
         if closure is not None:
             with torch.enable_grad():
@@ -551,6 +555,8 @@ class ForeachCautiousOrthoAdamW(Optimizer):
             norms = torch._foreach_norm(g_list)
             dev_ok_flags.append(torch.isfinite(torch.stack(norms)).all().to(device=ref_dev))
         global_ok = torch.stack(dev_ok_flags).all()
+        if found_inf is not None:
+            global_ok = global_ok & (~found_inf.to(device=ref_dev, dtype=torch.bool).reshape(()))
 
         # 2) Vectorized batched updates per (group, device, calc_dtype) bucket
         for group in self.param_groups:
@@ -610,10 +616,19 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                         else torch.ones_like(st_f64)
                     )
                     lr_t = (lr * sched_f64).to(dtype=calc_dt)
+                    wd_lr_mult = group.get("_wd_lr_mult_t")
+                    if isinstance(wd_lr_mult, Tensor):
+                        lr_t = lr_t * wd_lr_mult.detach().to(device=dev, dtype=calc_dt).reshape(())
+                    wd_wd_mult = group.get("_wd_wd_mult_t")
+                    wd_mult_t: Tensor | None = (
+                        wd_wd_mult.detach().to(device=dev, dtype=calc_dt).reshape(())
+                        if isinstance(wd_wd_mult, Tensor)
+                        else None
+                    )
                     bc1_inv = (1.0 / (1.0 - (beta1**st_f64)).clamp_min(1e-12)).to(dtype=calc_dt)
-                    bc2_inv_sqrt = (
-                        1.0 / torch.sqrt((1.0 - (beta2**st_f64)).clamp_min(1e-12))
-                    ).to(dtype=calc_dt)
+                    bc2_inv_sqrt = (1.0 / torch.sqrt((1.0 - (beta2**st_f64)).clamp_min(1e-12))).to(
+                        dtype=calc_dt
+                    )
 
                     # Sanitize grads device-side with 0 temporary zeros_like VRAM allocations!
                     zero_s = torch.zeros((), device=dev, dtype=calc_dt)
@@ -624,9 +639,9 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                         w_norms = torch._foreach_norm(ws_b)
                         g_norms = torch._foreach_norm(g_clean)
                         agc_scales = [
-                            (
-                                (agc_clip * wn.clamp_min(agc_eps)) / gn.clamp_min(1e-12)
-                            ).clamp_max(1.0)
+                            ((agc_clip * wn.clamp_min(agc_eps)) / gn.clamp_min(1e-12)).clamp_max(
+                                1.0
+                            )
                             for wn, gn in zip(w_norms, g_norms, strict=True)
                         ]
                         g_clean = torch._foreach_mul(g_clean, agc_scales)
@@ -648,9 +663,7 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                                 -(gw.sum() / (wn * wn).clamp_min(1e-12))
                                 for gw, wn in zip(gw_prods, w_norms_o, strict=True)
                             ]
-                            g_orth_raw = torch._foreach_add(
-                                eg, torch._foreach_mul(ew, proj_coeffs)
-                            )
+                            g_orth_raw = torch._foreach_add(eg, torch._foreach_mul(ew, proj_coeffs))
                             orth_norms_o = torch._foreach_norm(g_orth_raw)
                             renorm_scales = [
                                 (gn / on.clamp_min(1e-12)).clamp_max(2.0)
@@ -663,7 +676,12 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                             g_clean = g_ortho_list
 
                     # Bare-metal single/two-pass Triton K8 path on CUDA FP32 (0 temp VRAM)
-                    if dev.type == "cuda" and calc_dt == torch.float32 and same_dt:
+                    if (
+                        dev.type == "cuda"
+                        and calc_dt == torch.float32
+                        and same_dt
+                        and not (wd > 0.0 and wd_mult_t is not None)
+                    ):
                         from .blackwell_fp32_kernels_v2 import fused_cautious_adamw_step
 
                         phi_buf = (
@@ -718,20 +736,27 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                             (float(g_i.numel()) / phi.sum().clamp_min(1.0)).clamp_max(max_scale)
                             for g_i, phi in zip(g_clean, phi_list, strict=True)
                         ]
-                        u_eff = torch._foreach_mul(
-                            torch._foreach_mul(u_eff, phi_list), s_phi_list
-                        )
+                        u_eff = torch._foreach_mul(torch._foreach_mul(u_eff, phi_list), s_phi_list)
 
                     # Batched decoupled / cautious weight decay
                     if wd > 0.0:
-                        if cautious_wd:
+                        if wd_mult_t is not None:
+                            wd_eff_t = wd_mult_t * float(wd)
+                            if cautious_wd:
+                                uw_prods = torch._foreach_mul(u_eff, ws_b)
+                                wd_masks = [(uw >= 0.0).to(dtype=calc_dt) for uw in uw_prods]
+                                wd_terms = torch._foreach_mul(
+                                    torch._foreach_mul(ws_b, wd_masks), wd_eff_t
+                                )
+                                step_dir = torch._foreach_add(u_eff, wd_terms)
+                            else:
+                                step_dir = torch._foreach_add(
+                                    u_eff, torch._foreach_mul(ws_b, wd_eff_t)
+                                )
+                        elif cautious_wd:
                             uw_prods = torch._foreach_mul(u_eff, ws_b)
-                            wd_masks = [
-                                (uw >= 0.0).to(dtype=calc_dt) for uw in uw_prods
-                            ]
-                            wd_terms = torch._foreach_mul(
-                                torch._foreach_mul(ws_b, wd_masks), wd
-                            )
+                            wd_masks = [(uw >= 0.0).to(dtype=calc_dt) for uw in uw_prods]
+                            wd_terms = torch._foreach_mul(torch._foreach_mul(ws_b, wd_masks), wd)
                             step_dir = torch._foreach_add(u_eff, wd_terms)
                         else:
                             step_dir = torch._foreach_add(u_eff, ws_b, alpha=wd)
@@ -918,9 +943,7 @@ class CrossFamilyEpistemicMetaStacker(nn.Module):
 
         # Solve shrunk_cov @ w_raw = max(mu_ic, 0) via zero-sync `solve_ex(..., check_errors=False)`
         pos_mu = mu_ic.clamp_min(0.0)
-        w_sol, _ = torch.linalg.solve_ex(
-            shrunk_cov, pos_mu.unsqueeze(-1), check_errors=False
-        )
+        w_sol, _ = torch.linalg.solve_ex(shrunk_cov, pos_mu.unsqueeze(-1), check_errors=False)
         w_raw = w_sol.squeeze(-1).clamp_min(0.0)
         has_pos = w_raw.sum() > 1e-12
         uniform = torch.full((f_num,), 1.0 / f_f, device=ref_dev, dtype=torch.float64)
@@ -1286,9 +1309,7 @@ class LiveRepresentationAndGradHealthMonitor:
         self._layer_stats: dict[str, dict[str, Tensor]] = {}
 
         candidates: list[tuple[str, nn.Module]] = [
-            (name, mod)
-            for name, mod in model.named_modules()
-            if isinstance(mod, layer_types)
+            (name, mod) for name, mod in model.named_modules() if isinstance(mod, layer_types)
         ]
         if len(candidates) > max_hooked_layers and max_hooked_layers > 0:
             stride = max(1, len(candidates) // int(max_hooked_layers))
@@ -1539,10 +1560,7 @@ class CausalFactorVolTargetResidualizer(nn.Module):
         """Hard split-boundary embargo mask `[T, H]`: True iff `t + h < n_sessions` (`0` leak)."""
         dev = device if device is not None else torch.device("cpu")
         t_idx = torch.arange(int(n_sessions), device=dev, dtype=torch.int64).unsqueeze(-1)
-        h_cols = [
-            (t_idx + int(h)) < int(n_sessions)
-            for h in horizons
-        ]
+        h_cols = [(t_idx + int(h)) < int(n_sessions) for h in horizons]
         return torch.cat(h_cols, dim=-1)
 
 

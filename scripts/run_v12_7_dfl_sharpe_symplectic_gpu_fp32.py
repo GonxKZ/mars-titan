@@ -312,14 +312,19 @@ def _forward_dfl_window_with_carry(
             else:
                 p_mean = p_clean.sum() / cnt.clamp_min(1.0)
                 alpha = torch.where(m_b, p_clean - p_mean, 0.0)
-            # Strictly scale-invariant FP64 unit-L1 normalization matching validation!
+            # Strictly scale-invariant FP64 unit-L1 normalization matching validation forward,
+            # with straight-through gradient damping below L1 floor `0.05` so tiny near-constant
+            # signals (`1e-6 * (+-+-+-+-)`) cannot explode backward derivatives (`O(1/0.05)`).
             a_abs_max = alpha.abs().amax()
             p_abs_max = p_clean.abs().amax()
             has_sig = (a_abs_max > 0.0) & (a_abs_max > 1e-12 * p_abs_max)
             scale_det = torch.where(a_abs_max > 0.0, a_abs_max.detach(), p.new_ones(()))
             alpha_s = alpha / scale_det
             l1_s = alpha_s.abs().sum()
-            w_t_raw = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+            w_unit = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+            a_l1 = (l1_s * scale_det).detach()
+            g_damp = (a_l1 / a_l1.clamp_min(0.05)).clamp(0.0, 1.0)
+            w_t_raw = w_unit.detach() + g_damp * (w_unit - w_unit.detach())
             w_t = torch.where(sess_ok, w_t_raw, 0.0)
         else:
             sess_ok = p.new_ones((), dtype=torch.bool)
@@ -336,7 +341,10 @@ def _forward_dfl_window_with_carry(
             scale_det = torch.where(a_abs_max > 0.0, a_abs_max.detach(), p.new_ones(()))
             alpha_s = alpha / scale_det
             l1_s = alpha_s.abs().sum()
-            w_t = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+            w_unit = torch.where(has_sig & (l1_s > 0.0), alpha_s / l1_s.clamp_min(1e-300), 0.0)
+            a_l1 = (l1_s * scale_det).detach()
+            g_damp = (a_l1 / a_l1.clamp_min(0.05)).clamp(0.0, 1.0)
+            w_t = w_unit.detach() + g_damp * (w_unit - w_unit.detach())
 
         if tm_i is not None:
             tv_b = tm_i.to(device=y.device, dtype=torch.bool).reshape(-1) & torch.isfinite(y)
@@ -401,12 +409,14 @@ def _forward_dfl_window_with_carry(
     mu = r_eff.sum() / denom
     diff = torch.where(v_mask, r_eff - mu, 0.0)
     var = (diff * diff).sum() / denom
-    sd = torch.sqrt(var + 1e-8)
-    sharpe = mu / sd
+    # Realistic 20 bps/day downside & vol floor + smooth tanh(x/10)*10 cap prevent 200x grad
+    # explosions on all-positive 12-session windows (where down==0 made down_sd=1e-4 -> +100!).
+    sd = torch.sqrt(var + (2e-3) ** 2)
+    sharpe = 10.0 * torch.tanh((mu / sd) / 10.0)
 
     down = torch.where(v_mask, torch.clamp(-r_eff, min=0.0), 0.0)
-    down_sd = torch.sqrt((down * down).sum() / denom + 1e-8)
-    sortino = mu / down_sd
+    down_sd = torch.sqrt((down * down).sum() / denom + (2e-3) ** 2)
+    sortino = 10.0 * torch.tanh((mu / down_sd) / 10.0)
 
     raw_loss = -sharpe - float(dfl.sortino_weight) * sortino - float(dfl.return_weight) * mu
     zero64 = r_vec.new_zeros(())
@@ -660,6 +670,47 @@ def _compute_v12_7_val_net_sharpe(
     }
 
 
+_V12_7_VAL_SCORE_FORMULA_VERSION: int = 2
+
+
+def _compute_v12_7_val_score_from_metrics(
+    *,
+    val_ic: float,
+    val_icir: float,
+    val_crps: float | None,
+    val_sr: float,
+    use_adaptive_wsd: bool,
+) -> float:
+    """Two-tier positive-IC-eligible V12.7 composite validation score (`formula_version=2`).
+
+    Tier invariant (BOTH adaptive & fixed modes):
+      - Every finite positive-IC epoch (`val_ic > 0`) scores strictly `> -100.0` (exact composite
+        score for all normal `raw_score > -50.0`).
+      - Every finite non-positive-IC epoch (`val_ic <= 0`) scores strictly `< -100.0`, preserving
+        monotone ordering within the ineligible tier.
+    """
+    if not math.isfinite(val_ic):
+        return float("nan")
+    sr_fin = float(val_sr) if math.isfinite(val_sr) else 0.0
+    sr_capped = max(-6.0, min(6.0, sr_fin))
+    ic_pos_gate = min(1.0, max(0.0, float(val_ic) / 0.02))
+    sr_gated = sr_capped * ic_pos_gate if sr_capped > 0.0 else sr_capped
+    if use_adaptive_wsd:
+        base_comp = compute_val_composite_score(val_ic, val_icir=val_icir, val_crps=val_crps)
+        if not math.isfinite(base_comp):
+            return float("nan")
+        raw_score = float(base_comp + 0.0167 * sr_gated)
+    else:
+        raw_score = float(30.0 * val_ic + 0.5 * sr_gated)
+    if not math.isfinite(raw_score):
+        return float("nan")
+    if val_ic > 0.0:
+        if raw_score > -99.0:
+            return raw_score
+        return float(max(-99.9999, -99.0 + math.tanh(raw_score + 99.0)))
+    return float(-200.0 + 50.0 * math.tanh(raw_score / 50.0))
+
+
 def _eval_v12_7_val_metrics(
     model: torch.nn.Module,
     val_sessions: Any,
@@ -691,17 +742,17 @@ def _eval_v12_7_val_metrics(
         neutralize_factors=neutralize_factors,
     )
     val_sr = float("nan") if val_invalid else float(port_m["val_sr"])
-    if val_invalid:
-        val_score = float("nan")
-    elif use_adaptive_wsd:
-        base_comp = compute_val_composite_score(val_ic, val_icir=val_icir, val_crps=val_crps)
-        val_score = (
-            float(base_comp + 0.0167 * (val_sr if math.isfinite(val_sr) else 0.0))
-            if math.isfinite(base_comp)
-            else float("nan")
+    val_score = (
+        float("nan")
+        if val_invalid
+        else _compute_v12_7_val_score_from_metrics(
+            val_ic=val_ic,
+            val_icir=val_icir,
+            val_crps=val_crps,
+            val_sr=val_sr,
+            use_adaptive_wsd=bool(use_adaptive_wsd),
         )
-    else:
-        val_score = 30.0 * val_ic + 0.5 * val_sr
+    )
     return {
         "val_ic": val_ic,
         "val_sr": val_sr,
@@ -734,6 +785,8 @@ def _train_dfl_model(
     use_adaptive_wsd: bool = True,
     warmdown_epochs: int = 3,
     overfit_gap_patience: int = 3,
+    min_abs_erank: float = 1.005,
+    min_erank_ratio: float = 0.0,
     vol_equivariant_tail: bool = True,
     pre_scale_align: bool = True,
     pre_proper_prob_head: bool = True,
@@ -765,8 +818,22 @@ def _train_dfl_model(
     if hooks is None and rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
         assert_npz_strictly_pre_2024(pre_npz)
         assert_npz_strictly_pre_2024(post_npz)
-        print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
-        return json.loads(rec_p.read_text(encoding="utf-8"))
+        cached_rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        cached_fv = int(
+            cached_rec.get(
+                "val_score_formula_version",
+                (cached_rec.get("v14_pre_upgrades") or {}).get("val_score_formula_version", 1),
+            )
+            or 1
+        )
+        if cached_fv == int(_V12_7_VAL_SCORE_FORMULA_VERSION):
+            print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
+            return cached_rec
+        print(
+            f"[V12.7-DFL][RESCORE] {rid} cached formula_v={cached_fv} != "
+            f"{_V12_7_VAL_SCORE_FORMULA_VERSION}; refusing stale legacy receipt",
+            flush=True,
+        )
 
     if splits is not None:
         pass  # sessions already loaded, sealed, and fingerprinted by caller
@@ -904,7 +971,6 @@ def _train_dfl_model(
     swa_mode = "disabled"
     rank_probe: HiddenRankFloorRegularizer | None = None
     if use_adaptive_wsd:
-        min_erank_r = min(0.03, 4.0 / float(max(hidden_dim_val, 1)))
         conv_ctrl = AdaptiveLearningConvergenceController(
             AdaptiveConvergenceConfig(
                 min_epochs=max(1, int(min_epochs)),
@@ -912,7 +978,8 @@ def _train_dfl_model(
                 patience=max(1, int(patience)),
                 warmdown_epochs=max(0, int(warmdown_epochs)),
                 overfit_gap_patience=max(1, int(overfit_gap_patience)),
-                min_erank_ratio=min_erank_r,
+                min_abs_erank=float(min_abs_erank),
+                min_erank_ratio=float(min_erank_ratio),
             ),
             optimizer=opt,
         )
@@ -927,6 +994,8 @@ def _train_dfl_model(
         "use_adaptive_wsd": bool(use_adaptive_wsd),
         "warmdown_epochs": int(warmdown_epochs),
         "overfit_gap_patience": int(overfit_gap_patience),
+        "min_abs_erank": float(min_abs_erank),
+        "min_erank_ratio": float(min_erank_ratio),
         "warmup_epoch_frac": 0.25 if use_adaptive_wsd else 0.0,
         "vol_equivariant_tail": bool(vol_equivariant_tail),
         "pre_scale_align": bool(pre_scale_align),
@@ -1003,7 +1072,15 @@ def _train_dfl_model(
             no_imp = int(resumed["no_improve"])
             epochs_ran = start_ep - 1
             if conv_ctrl is not None and isinstance(resumed.get("conv_ctrl_state"), dict):
-                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"])
+                conv_ctrl.load_state_dict(resumed["conv_ctrl_state"], optimizer=opt)
+                if not conv_ctrl.in_warmdown and (
+                    getattr(conv_ctrl, "_stale_warmdown_cleared", False)
+                    or conv_ctrl.epochs_run < conv_ctrl.effective_min_epochs
+                ):
+                    conv_ctrl.restore_base_optimizer_hyperparams(opt)
+                if conv_ctrl.should_stop:
+                    start_ep = ep_cap + 1
+                    stop_reason = str(conv_ctrl.stop_reason or "converged_after_wsd_warmdown")
             w_st = resumed.get("weight_ema_state")
             if weight_ema is not None and isinstance(w_st, dict):
                 w_kind = w_st.get("kind")
@@ -1015,6 +1092,8 @@ def _train_dfl_model(
                     ):
                         weight_ema.load_state_dict(w_st)
             saved_sha = ""
+            resumed_score_ver = 1
+            saved_has_valid_best: bool | None = None
             if isinstance(resumed.get("extra_state"), dict):
                 ex = resumed["extra_state"]
                 opt_steps_done = int(ex.get("opt_steps_done", 0))
@@ -1026,12 +1105,139 @@ def _train_dfl_model(
                 dfl_cost_scale = float(ex.get("dfl_cost_scale", 1.0))
                 dfl_to_floor_triggered_any = bool(ex.get("dfl_to_floor_triggered", False))
                 saved_sha = str(ex.get("best_ckpt_sha256", "") or "")
+                resumed_score_ver = int(ex.get("val_score_formula_version", 1))
+                if "has_valid_best_ckpt" in ex and ex["has_valid_best_ckpt"] is not None:
+                    saved_has_valid_best = bool(ex["has_valid_best_ckpt"])
+            import stat as _stat
+
+            def _is_reg_file_strict(p: Path) -> bool:
+                try:
+                    return _stat.S_ISREG(os.stat(p).st_mode)
+                except (FileNotFoundError, NotADirectoryError):
+                    return False
+
             best_ckpt_sha256 = saved_sha
             has_valid_best_ckpt = bool(
-                best_ep > 0
-                and ckpt_p.is_file()
+                (saved_has_valid_best is not False)
+                and best_ep > 0
+                and _is_reg_file_strict(ckpt_p)
                 and ((not saved_sha) or _sha256_file(ckpt_p) == saved_sha)
             )
+            # Rescore legacy (`formula_version < 2`) best checkpoint on sealed `val` before
+            # comparing new epochs so historical uncapped-Sharpe scores never distort selection!
+            if resumed_score_ver < _V12_7_VAL_SCORE_FORMULA_VERSION:
+                if has_valid_best_ckpt:
+                    import pickle
+                    import zipfile
+
+                    live_sd_backup = {
+                        k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                    }
+                    try:
+                        loaded_ok = True
+                        try:
+                            best_sd_loaded = torch.load(
+                                ckpt_p, map_location="cpu", weights_only=True
+                            )
+                            load_state_dict_inplace_cpu(
+                                model, best_sd_loaded, allow_missing_pre_cal=True
+                            )
+                        except (
+                            RuntimeError,
+                            ValueError,
+                            KeyError,
+                            TypeError,
+                            EOFError,
+                            OSError,
+                            pickle.UnpicklingError,
+                            zipfile.BadZipFile,
+                        ) as _ck_err:
+                            import errno as _errno
+
+                            if isinstance(_ck_err, (torch.OutOfMemoryError, MemoryError)) or (
+                                isinstance(_ck_err, OSError)
+                                and getattr(_ck_err, "errno", None)
+                                in (
+                                    _errno.ENOMEM,
+                                    _errno.EAGAIN,
+                                    _errno.EINTR,
+                                    _errno.EIO,
+                                    _errno.ENFILE,
+                                    _errno.EMFILE,
+                                )
+                            ):
+                                raise
+                            # Corrupt, mismatched, or wrong-shaped legacy `best.pt`: invalidate!
+                            loaded_ok = False
+                            best_val_score = float("-inf")
+                            best_val_ic = float("-inf")
+                            best_ep = 0
+                            best_ckpt_sha256 = ""
+                            has_valid_best_ckpt = False
+                        if loaded_ok:
+                            # Do NOT swallow transient OOM / runtime errors during validation eval:
+                            # propagate cleanly without persisting `has_valid_best_ckpt=False`!
+                            re_val = _eval_v12_7_val_metrics(
+                                model,
+                                splits["val"],
+                                device=device,
+                                base_cost_rate=base_cost_rate,
+                                use_adaptive_wsd=bool(use_adaptive_wsd),
+                                market=market,
+                                neutralize_factors=bool(dfl.neutralize_factors),
+                            )
+                            re_score = float(re_val["val_score"])
+                            re_ic = float(re_val["val_ic"])
+                            if (not re_val.get("val_has_nan", False)) and math.isfinite(re_score):
+                                best_val_score = re_score
+                                best_val_ic = re_ic
+                            else:
+                                best_val_score = float("-inf")
+                                best_val_ic = float("-inf")
+                                best_ep = 0
+                                best_ckpt_sha256 = ""
+                                has_valid_best_ckpt = False
+                    finally:
+                        load_state_dict_inplace_cpu(model, live_sd_backup)
+                        del live_sd_backup
+                else:
+                    best_val_score = float("-inf")
+                    best_val_ic = float("-inf")
+                    best_ep = 0
+                    best_ckpt_sha256 = ""
+                    has_valid_best_ckpt = False
+                if conv_ctrl is not None:
+                    conv_ctrl.best_val_score = best_val_score
+                    conv_ctrl._last_significant_score = best_val_score
+                    if not has_valid_best_ckpt:
+                        conv_ctrl.best_val_epoch = 0
+                # Persist upgraded `val_score_formula_version` & invalidation state immediately
+                # so terminal (`start_ep > ep_cap`) or mid-epoch resumes never repeat rescoring!
+                persist_fn = getattr(hooks, "persist_resumed_state", None)
+                if callable(persist_fn):
+                    persist_fn(
+                        epoch=epochs_ran,
+                        best_val_ic=best_val_ic,
+                        best_val_score=best_val_score,
+                        best_epoch=best_ep,
+                        no_improve=no_imp,
+                        model=model,
+                        optimizer=opt,
+                        famo=famo,
+                        conv_ctrl_state=conv_ctrl.state_dict() if conv_ctrl is not None else None,
+                        weight_ema_state=swa_state_dict_cpu(weight_ema),
+                        extra_state=dict(
+                            opt_steps_done=int(opt_steps_done),
+                            wd_step_cur=int(wd_step_cur),
+                            wd_total_steps=int(wd_total_steps),
+                            actual_steps_per_epoch=int(actual_steps_per_epoch),
+                            dfl_cost_scale=float(dfl_cost_scale),
+                            dfl_to_floor_triggered=bool(dfl_to_floor_triggered_any),
+                            best_ckpt_sha256=best_ckpt_sha256,
+                            has_valid_best_ckpt=bool(has_valid_best_ckpt),
+                            val_score_formula_version=_V12_7_VAL_SCORE_FORMULA_VERSION,
+                        ),
+                    )
 
     v127_keys = (*_V12_H2D_KEYS, "asset_ids", "exposures", "realized_vol", "is_investable_liq")
     use_pre_cal = bool(pre_scale_align or pre_proper_prob_head)
@@ -1079,6 +1285,10 @@ def _train_dfl_model(
                 huber_acc = []
                 scale_acc = []
                 prob_acc = []
+                win_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
+                win_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
+                win_er_sum = torch.zeros((), device=device, dtype=torch.float32)
+                win_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
 
                 # Decision-time `min_investable=16` filter ONLY (zero future-label dropping!)
                 for sess in _iter_v12_sessions_h2d(
@@ -1147,8 +1357,8 @@ def _train_dfl_model(
                                 valid_mask=y_ok.unsqueeze(0),
                             )
                             act_f = act_v.to(dtype=torch.float32).sum()
-                            ep_ic_sum = ep_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                            ep_ic_cnt = ep_ic_cnt + act_f
+                            win_ic_sum = win_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                            win_ic_cnt = win_ic_cnt + act_f
                             lat_h = out.get("latent_h")
                             if (
                                 rank_probe is not None
@@ -1163,8 +1373,8 @@ def _train_dfl_model(
                                     & (er_v >= 0.0)
                                     & (rp_out["active_rows"] >= 4.0)
                                 )
-                                ep_er_sum = ep_er_sum + torch.where(er_ok, er_v, 0.0)
-                                ep_er_cnt = ep_er_cnt + er_ok.to(dtype=torch.float32)
+                                win_er_sum = win_er_sum + torch.where(er_ok, er_v, 0.0)
+                                win_er_cnt = win_er_cnt + er_ok.to(dtype=torch.float32)
                     w_preds.append(differentiable_deployed_direction(out))
                     w_ys.append(y1_tr)
                     w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
@@ -1226,11 +1436,22 @@ def _train_dfl_model(
                     hooks.on_loss("train", loss_tot, loss_comps)
                 loss_tot.backward()
                 g_norm = clip_grad_norm_decoupled(model, 1.0)
-                step_ok = (
-                    bool(torch.isfinite(g_norm.detach()).item())
-                    if isinstance(g_norm, torch.Tensor)
-                    else math.isfinite(float(g_norm))
+                loss_ok_t = (
+                    torch.isfinite(loss_tot.detach()).all()
+                    & torch.isfinite(mean_tl.detach()).all()
+                    & torch.isfinite(huber_mean.detach()).all()
+                    & torch.isfinite(gib_mean.detach()).all()
                 )
+                if w_dfl_eff > 0.0:
+                    loss_ok_t = loss_ok_t & torch.isfinite(dfl_out["loss"].detach()).all()
+                g_ok_t = (
+                    torch.isfinite(g_norm.detach()).all()
+                    if isinstance(g_norm, torch.Tensor)
+                    else torch.full(
+                        (), math.isfinite(float(g_norm)), device=device, dtype=torch.bool
+                    )
+                )
+                step_ok = bool((loss_ok_t & g_ok_t).item())
                 if step_ok:
                     if conv_ctrl is not None:
                         if conv_ctrl.in_warmdown:
@@ -1252,6 +1473,11 @@ def _train_dfl_model(
                         weight_ema.update(step_idx=opt_steps_done)
                     opt_steps_done += 1
                     step_in_ep += 1
+                    if use_adaptive_wsd or hooks is not None:
+                        ep_ic_sum = ep_ic_sum + win_ic_sum
+                        ep_ic_cnt = ep_ic_cnt + win_ic_cnt
+                        ep_er_sum = ep_er_sum + win_er_sum
+                        ep_er_cnt = ep_er_cnt + win_er_cnt
                     ep_loss_t.append(loss_tot.detach().float())
                     ep_dfl_t.append(dfl_out["loss"].detach().float())
                     ep_gnorm_t.append(g_norm.detach().float())
@@ -1335,7 +1561,9 @@ def _train_dfl_model(
                     steps_in_epoch=step_in_ep,
                 )
                 improved = bool(
-                    (not val_has_nan) and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt)
+                    (not val_has_nan)
+                    and (step_in_ep > 0)
+                    and (ctrl_out["is_best_epoch"] or not has_valid_best_ckpt)
                 )
                 no_imp = int(conv_ctrl.no_improve_epochs)
                 if improved:
@@ -1365,7 +1593,10 @@ def _train_dfl_model(
                 )
             else:
                 improved = bool(
-                    (not val_has_nan) and math.isfinite(val_score) and val_score > best_val_score
+                    (not val_has_nan)
+                    and (step_in_ep > 0)
+                    and math.isfinite(val_score)
+                    and val_score > best_val_score
                 )
                 if improved:
                     best_val_score = val_score
@@ -1419,6 +1650,12 @@ def _train_dfl_model(
                             "lr_mult": float(conv_ctrl._last_lr_mult)
                             if conv_ctrl is not None
                             else 1.0,
+                            "overfit_gap_strikes": int(conv_ctrl.overfit_gap_strikes)
+                            if conv_ctrl is not None
+                            else 0,
+                            "erank_collapse_strikes": int(conv_ctrl.erank_collapse_strikes)
+                            if conv_ctrl is not None
+                            else 0,
                             "improved": bool(improved),
                             "epochs_without_improvement": no_imp,
                             "epoch_wall_sec": round(time.monotonic() - ep_t0, 2),
@@ -1455,6 +1692,8 @@ def _train_dfl_model(
                     dfl_cost_scale=float(dfl_cost_scale),
                     dfl_to_floor_triggered=bool(dfl_to_floor_triggered_any),
                     best_ckpt_sha256=best_ckpt_sha256,
+                    has_valid_best_ckpt=bool(has_valid_best_ckpt),
+                    val_score_formula_version=_V12_7_VAL_SCORE_FORMULA_VERSION,
                 ),
                 epoch_extra=dict(
                     val_icir=val_icir,
@@ -1465,6 +1704,12 @@ def _train_dfl_model(
                     phase=str(conv_ctrl.phase) if conv_ctrl is not None else "fixed",
                     in_warmdown=bool(conv_ctrl.in_warmdown) if conv_ctrl is not None else False,
                     wd_mult=float(conv_ctrl._last_wd_mult) if conv_ctrl is not None else 1.0,
+                    overfit_gap_strikes=int(conv_ctrl.overfit_gap_strikes)
+                    if conv_ctrl is not None
+                    else 0,
+                    erank_collapse_strikes=int(conv_ctrl.erank_collapse_strikes)
+                    if conv_ctrl is not None
+                    else 0,
                 ),
             )
             if converged:
@@ -1555,6 +1800,7 @@ def _train_dfl_model(
     )
     rec: dict[str, Any] = {
         "record_id": rid,
+        "val_score_formula_version": int(_V12_7_VAL_SCORE_FORMULA_VERSION),
         "arch": arch,
         "market": market,
         "dataset_arm": dataset_arm,
@@ -1588,6 +1834,7 @@ def _train_dfl_model(
         "config_path": str(cfg_p),
         "v14_pre_upgrades": {
             **v14_flags,
+            "val_score_formula_version": int(_V12_7_VAL_SCORE_FORMULA_VERSION),
             "selected_weights_source": selected_weights_source,
             "dfl_to_floor_triggered": bool(dfl_to_floor_triggered_any),
             "dfl_final_cost_scale": float(dfl_cost_scale),
