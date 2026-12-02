@@ -322,7 +322,10 @@ def verified_blocks(data_root: Path, market: str) -> list[dict[str, Any]]:
 
 
 def resolve_block_transforms(
-    cfg: WorkerConfig, market: str
+    cfg: WorkerConfig,
+    market: str,
+    *,
+    dataset_arm: str | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """Session transforms of the requested feature blocks and what the receipt says about them."""
     mode = str(cfg.knob("blocks") or "verificados").strip()
@@ -339,7 +342,7 @@ def resolve_block_transforms(
     names = None
     if mode.lower() not in ("verificados", "verified", "all", "todos"):
         names = [part.strip() for part in mode.split(",") if part.strip()]
-    transforms = tuple(builder(market, Path(cfg.data_root), blocks=names))
+    transforms = tuple(builder(market, Path(cfg.data_root), blocks=names, dataset_arm=dataset_arm))
     for fn in transforms:
         layout = getattr(fn, "layout", None)
         fingerprint = getattr(fn, "fingerprint", None)
@@ -387,7 +390,7 @@ def default_splits_loader(cfg: WorkerConfig) -> Callable[[str, str], Mapping[str
         from mars_titan.data.dataset_v13 import load_v13_splits
 
         dataset = str(cfg.knob("arm_datasets").get(arm, arm))
-        transforms, blocks = resolve_block_transforms(cfg, market)
+        transforms, blocks = resolve_block_transforms(cfg, market, dataset_arm=dataset)
         splits = dict(load_v13_splits(market, dataset, Path(cfg.data_root), transforms=transforms))
         splits["campaign_blocks"] = blocks
         return splits

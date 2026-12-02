@@ -36,12 +36,63 @@ from mars_titan.data.session_store_v13 import (
 )
 
 PRE_2024_EPOCH_DAY = 19723
-DATASET_ARMS: tuple[str, ...] = ("v13_moderno_2000", "v13_continuo_1926", "v14_crypto_24x7")
+WINDOW_2020_TRAIN_START_DAY = 18262  # 2020-01-01
+WINDOW_2020_VAL_START_DAY = 18993  # 2022-01-01
+WINDOW_2020_CAL_START_DAY = 19174  # 2022-07-01
+WINDOW_2020_EVAL_START_DAY = 19358  # 2023-01-01
+DATASET_ARMS: tuple[str, ...] = (
+    "v13_moderno_2000",
+    "v13_continuo_1926",
+    "v14_crypto_24x7",
+    "v14_window_2020_2023",
+)
 N_VAL_SESSIONS = 120
 N_CAL_SESSIONS = 120
 N_EVAL_SESSIONS = 252
 LABEL_HORIZON_SESSIONS = 1
 DEFAULT_EMBARGO_SESSIONS = 5
+
+
+def scaler_filename_for_arm(dataset_arm: str | None = None) -> str:
+    """Return the train-only scaler filename bound to `dataset_arm` (no cross-arm sharing)."""
+    if str(dataset_arm or "").strip() == "v14_window_2020_2023":
+        return "scaler_train__v14_window_2020_2023.json"
+    return SCALER_FILE
+
+
+def window_2020_2023_bounds(day_ints: np.ndarray) -> tuple[int, int, int, int, int]:
+    """Chronological slice indices `(i_tr, i_va, i_ca, i_ev, i_end)` for `v14_window_2020_2023`.
+
+    Enforces strict calendar boundaries (`2020-01-01..2021-12-31` train, `2022-01-01..2022-06-30`
+    val, `2022-07-01..2022-12-31` cal, `2023-01-01..2023-12-31` eval OOS) with fail-closed
+    strictly increasing day order (no `np.diff` wraparound, no duplicate days) and strict
+    `< 2024-01-01` (`< 19723`) holdout sealing checked in original integer representation.
+    """
+    days = np.asarray(day_ints)
+    if (
+        days.ndim != 1
+        or days.size == 0
+        or days.dtype == np.bool_
+        or not np.issubdtype(days.dtype, np.integer)
+    ):
+        raise ValueError("window_2020_2023_bounds requires a non-empty 1D integer day_ints array")
+    max_day = int(np.max(days))
+    if max_day >= PRE_2024_EPOCH_DAY:
+        raise RuntimeError(f"SEAL VIOLATION: store max day {max_day} >= {PRE_2024_EPOCH_DAY}")
+    min_day = int(np.min(days))
+    if min_day < -(1 << 63):
+        raise ValueError(f"day_ints min value {min_day} out of int64 range")
+    days_i64 = days.astype(np.int64, copy=False)
+    if days_i64.size > 1 and not bool(np.all(days_i64[1:] > days_i64[:-1])):
+        raise ValueError(
+            "day_ints must be strictly increasing (no duplicates or inversions) for window slicing"
+        )
+    i_tr = int(np.searchsorted(days_i64, WINDOW_2020_TRAIN_START_DAY, side="left"))
+    i_va = int(np.searchsorted(days_i64, WINDOW_2020_VAL_START_DAY, side="left"))
+    i_ca = int(np.searchsorted(days_i64, WINDOW_2020_CAL_START_DAY, side="left"))
+    i_ev = int(np.searchsorted(days_i64, WINDOW_2020_EVAL_START_DAY, side="left"))
+    i_end = int(np.searchsorted(days_i64, PRE_2024_EPOCH_DAY, side="left"))
+    return i_tr, i_va, i_ca, i_ev, i_end
 
 
 def split_bounds(
@@ -392,10 +443,10 @@ class FeatureBlock:
         if str(self.manifest.get("session_epochs_sha256", "")) != epochs_sha256(blk_epochs):
             raise ValueError(f"block {self.name}: session calendar does not match its manifest")
         if blk_epochs.ndim != 1 or (
-            blk_epochs.size > 1 and not bool(np.all(np.diff(blk_epochs) > 0))
+            blk_epochs.size > 1 and bool((blk_epochs[:-1] >= blk_epochs[1:]).any())
         ):
             raise ValueError(f"block {self.name}: session calendar must be strictly increasing")
-        if blk_epochs.size and int(blk_epochs[-1]) >= PRE_2024_EPOCH_DAY:
+        if blk_epochs.size and int(np.max(blk_epochs)) >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation in block {self.name}")
         self.on_panel_grid = bool(np.array_equal(blk_epochs, np.asarray(grid_epochs)))
         self._epochs = blk_epochs
@@ -605,18 +656,47 @@ class FeatureBlock:
         self.sha256 = {k: str(v.get("sha256", "")) for k, v in files.items()}
         self.feature_names = [str(n) for n in self.manifest.get("feature_names") or []]
         self.scaler_sha256 = ""
+        self.scaler_file = ""
+        self.scaler_arm = ""
+        self.scaler_meta: dict[str, Any] = {}
         self._center: np.ndarray | None = None
         self._scale: np.ndarray | None = None
 
-    def load_scaler(self) -> None:
-        """Attach the train-only robust scaler of this block (fail closed if absent or stale)."""
-        sc_p = self.root / SCALER_FILE
+    def load_scaler(self, *, dataset_arm: str | None = None) -> None:
+        """Attach the train-only robust scaler bound to `dataset_arm` (fail closed if stale)."""
+        sc_file = scaler_filename_for_arm(dataset_arm)
+        sc_p = self.root / sc_file
         if not sc_p.is_file():
-            raise FileNotFoundError(f"block {self.name}: missing {SCALER_FILE}")
+            raise FileNotFoundError(
+                f"block {self.name}: missing {sc_file} (dataset_arm={dataset_arm!r})"
+            )
         raw = sc_p.read_bytes()
         sc = json.loads(raw.decode("utf-8"))
         if str(sc.get("features_sha256", "")) != self.sha256.get("features.npy", ""):
             raise ValueError(f"block {self.name}: scaler was fitted on other feature values")
+        if str(dataset_arm or "").strip() == "v14_window_2020_2023":
+            if str(sc.get("dataset_arm", "")) != "v14_window_2020_2023":
+                raise ValueError(
+                    f"block {self.name}: {sc_file} missing dataset_arm='v14_window_2020_2023'"
+                )
+            first_d = int(sc.get("first_session_day", -1))
+            last_d = int(sc.get("last_session_day", PRE_2024_EPOCH_DAY))
+            fit_min = int(sc.get("fit_min_epoch_day", -1))
+            fit_before = int(sc.get("fit_before_epoch_day", PRE_2024_EPOCH_DAY))
+            if fit_min != WINDOW_2020_TRAIN_START_DAY or first_d < WINDOW_2020_TRAIN_START_DAY:
+                raise ValueError(
+                    f"block {self.name}: {sc_file} leaks pre-2020 data "
+                    f"(fit_min={fit_min}, first_day={first_d} < {WINDOW_2020_TRAIN_START_DAY})"
+                )
+            if last_d >= WINDOW_2020_VAL_START_DAY or fit_before > WINDOW_2020_VAL_START_DAY:
+                raise ValueError(
+                    f"block {self.name}: {sc_file} leaks 2022+ validation data "
+                    f"(last_day={last_d}, fit_before={fit_before} >= {WINDOW_2020_VAL_START_DAY})"
+                )
+            if not str(sc.get("retained_train_days_sha256", "")).strip():
+                raise ValueError(
+                    f"block {self.name}: {sc_file} missing required retained_train_days_sha256"
+                )
         center = np.asarray(sc["center"], dtype=np.float32)
         scale = np.asarray(sc["scale"], dtype=np.float32)
         if center.shape != (self.feat_width,) or scale.shape != (self.feat_width,):
@@ -625,6 +705,9 @@ class FeatureBlock:
             raise ValueError(f"block {self.name}: scaler must be finite with positive scales")
         self._center, self._scale = center, scale
         self.scaler_sha256 = hashlib.sha256(raw).hexdigest()
+        self.scaler_file = sc_file
+        self.scaler_arm = str(sc.get("dataset_arm", ""))
+        self.scaler_meta = dict(sc)
 
     def expand_mask(self, m_out: np.ndarray) -> np.ndarray:
         """Per-feature observed mask [n, feat_width] from the stored mask layout."""
@@ -1128,6 +1211,7 @@ class BlockAugmenter:
         mode: str = "physics",
         scale: str = "train_robust",
         separate_broadcast: bool = False,
+        dataset_arm: str | None = None,
     ) -> None:
         if mode not in ("physics", "keys"):
             raise ValueError(f"unknown block mode {mode!r}")
@@ -1137,6 +1221,7 @@ class BlockAugmenter:
         self.mode = mode
         self.scale = scale
         self.separate_broadcast = bool(separate_broadcast)
+        self.dataset_arm = str(dataset_arm).strip() if dataset_arm else None
         epochs, tickers = load_grid(data_root, self.market)
         self._n_grid_assets = len(tickers)
         tk_sha = grid_tickers_sha256(data_root, self.market)
@@ -1177,8 +1262,11 @@ class BlockAugmenter:
                 self._key_plan.append((blk, k_feat, k_mask))
             else:
                 if scale == "train_robust":
-                    blk.load_scaler()
+                    blk.load_scaler(dataset_arm=self.dataset_arm)
                 entry["scaler_sha256"] = blk.scaler_sha256
+                if blk.scaler_file and blk.scaler_file != SCALER_FILE:
+                    entry["scaler_file"] = blk.scaler_file
+                    entry["scaler_arm"] = blk.scaler_arm
                 entry["physics_offset"] = offset
                 entry["physics_feature_width"] = blk.feat_width
                 entry["physics_mask_width"] = blk.mask_width
@@ -1196,6 +1284,8 @@ class BlockAugmenter:
         self.bcast_extra_physics_dim = bc_offset
         self._slab_pool: _SlabPool | None = _SlabPool(max_slabs=3)
         self._can_prealloc_physics = self.per_asset_extra_physics_dim > 0
+        self._preserves_row_count = True
+        self._preserves_fp32 = True
 
     def _get_slab_pool(self) -> _SlabPool:
         if self._slab_pool is None:
@@ -1339,11 +1429,13 @@ def build_block_transforms(
     mode: str = "physics",
     scale: str = "train_robust",
     separate_broadcast: bool = False,
+    dataset_arm: str | None = None,
 ) -> list[BlockAugmenter]:
     """Transforms that join feature blocks; `blocks=None` means every verified block.
 
     In physics mode each channel is standardised with a median / robust scale fitted only on
-    sessions before the validation split (`scaler_train.json` of the block); masks are untouched.
+    sessions before the validation split (`scaler_train.json` for modern/continuo, or
+    `scaler_train__v14_window_2020_2023.json` for `v14_window_2020_2023`); masks are untouched.
     """
     names = list(blocks) if blocks is not None else available_blocks(data_root, market)
     unknown = [n for n in names if n not in BLOCK_ORDER]
@@ -1360,6 +1452,7 @@ def build_block_transforms(
             mode=mode,
             scale=scale,
             separate_broadcast=separate_broadcast,
+            dataset_arm=dataset_arm,
         )
     ]
 
@@ -1396,7 +1489,7 @@ def load_v13_splits(
     valid_arms = (
         ("v13_moderno_2000", "v14_crypto_24x7")
         if mkt == "CRYPTO"
-        else ("v13_moderno_2000", "v13_continuo_1926")
+        else ("v13_moderno_2000", "v13_continuo_1926", "v14_window_2020_2023")
     )
     if dataset_arm not in valid_arms:
         raise ValueError(f"unknown dataset arm {dataset_arm!r}; valid: {valid_arms}")
@@ -1406,8 +1499,25 @@ def load_v13_splits(
     if str(meta.get("market", "")).upper() != mkt:
         raise ValueError(f"FM-8 mismatch in store {root}: {meta.get('market')!r} != {mkt!r}")
     n = len(modern)
-    i_va, i_ca, i_ev = split_bounds(n)
-    tr = SessionSequence.from_store(modern, 0, max(0, i_va - gap), transforms=transforms)
+    if dataset_arm == "v14_window_2020_2023":
+        i_tr, i_va, i_ca, i_ev, i_end = window_2020_2023_bounds(modern.day_ints)
+        tr_end = max(i_tr, i_va - gap)
+        va_end = max(i_va, i_ca - gap)
+        ca_end = max(i_ca, i_ev - gap)
+        if min(tr_end - i_tr, va_end - i_va, ca_end - i_ca, i_end - i_ev) <= 0:
+            raise ValueError(
+                f"v14_window_2020_2023 requires non-empty train/val/cal/eval splits for {mkt} "
+                f"after gap={gap}; got counts "
+                f"({tr_end - i_tr}, {va_end - i_va}, {ca_end - i_ca}, {i_end - i_ev})"
+            )
+        tr = SessionSequence.from_store(modern, i_tr, tr_end, transforms=transforms)
+    else:
+        i_va, i_ca, i_ev = split_bounds(n)
+        i_end = n
+        tr_end = max(0, i_va - gap)
+        va_end = max(i_va, i_ca - gap)
+        ca_end = max(i_ca, i_ev - gap)
+        tr = SessionSequence.from_store(modern, 0, tr_end, transforms=transforms)
     splits: dict[str, Any] = dict(meta.get("splits_meta") or {})
     splits["purge_sessions"] = purge
     splits["embargo_sessions"] = embargo
@@ -1456,17 +1566,70 @@ def load_v13_splits(
         splits["continuous_century_max_day"] = int(century.day_ints.max())
         splits["century_store_sha"] = century.content_sha256
     splits["train"] = tr
-    splits["val"] = SessionSequence.from_store(
-        modern, i_va, max(i_va, i_ca - gap), transforms=transforms
-    )
-    splits["cal"] = SessionSequence.from_store(
-        modern, i_ca, max(i_ca, i_ev - gap), transforms=transforms
-    )
-    splits["eval"] = SessionSequence.from_store(modern, i_ev, n, transforms=transforms)
+    splits["val"] = SessionSequence.from_store(modern, i_va, va_end, transforms=transforms)
+    splits["cal"] = SessionSequence.from_store(modern, i_ca, ca_end, transforms=transforms)
+    splits["eval"] = SessionSequence.from_store(modern, i_ev, i_end, transforms=transforms)
+    if dataset_arm == "v14_window_2020_2023":
+        splits["window_start_day"] = WINDOW_2020_TRAIN_START_DAY
+        splits["window_end_day_exclusive"] = PRE_2024_EPOCH_DAY
+        tr_days = splits["train"].day_ints()
+        val_days = splits["val"].day_ints()
+        if tr_days.size == 0 or int(tr_days.min()) < WINDOW_2020_TRAIN_START_DAY:
+            raise RuntimeError("v14_window_2020_2023 train split violates 2020-01-01 lower bound")
+        tr_max_day = int(tr_days.max())
+        val_min_day = int(val_days.min())
+        tr_days_sha = hashlib.sha256(tr_days.astype(np.int64, copy=False).tobytes()).hexdigest()
+        splits["window_train_days_sha256"] = tr_days_sha
+        for fn in transforms:
+            if isinstance(fn, BlockAugmenter) and fn.scale == "train_robust":
+                if fn.dataset_arm != "v14_window_2020_2023":
+                    raise ValueError(
+                        "SCALER LEAKAGE VIOLATION: v14_window_2020_2023 requires "
+                        "build_block_transforms(..., dataset_arm='v14_window_2020_2023') "
+                        f"bound to scaler_train__v14_window_2020_2023.json; got {fn.dataset_arm!r}"
+                    )
+                for blk in fn.blocks:
+                    if not blk.scaler_sha256 or blk.scaler_arm != "v14_window_2020_2023":
+                        raise ValueError(
+                            f"SCALER LEAKAGE VIOLATION: block {blk.name!r} missing arm-bound "
+                            "v14_window_2020_2023 scaler"
+                        )
+                    s_first = int(blk.scaler_meta.get("first_session_day", -1))
+                    s_last = int(blk.scaler_meta.get("last_session_day", PRE_2024_EPOCH_DAY))
+                    s_before = int(blk.scaler_meta.get("fit_before_epoch_day", PRE_2024_EPOCH_DAY))
+                    if s_first < WINDOW_2020_TRAIN_START_DAY:
+                        raise ValueError(
+                            f"SCALER LEAKAGE VIOLATION: block {blk.name!r} scaler "
+                            f"first_session_day={s_first} < {WINDOW_2020_TRAIN_START_DAY}"
+                        )
+                    if s_last > tr_max_day or s_last >= val_min_day or s_before > val_min_day:
+                        raise ValueError(
+                            f"SCALER LEAKAGE VIOLATION: block {blk.name!r} scaler "
+                            f"last_day={s_last}/fit_before={s_before} leaks beyond retained "
+                            f"train max_day={tr_max_day} (val_min={val_min_day})"
+                        )
+                    rec_tr_sha = str(blk.scaler_meta.get("retained_train_days_sha256", "")).strip()
+                    if not rec_tr_sha or rec_tr_sha != tr_days_sha:
+                        raise ValueError(
+                            f"SCALER MISMATCH: block {blk.name!r} scaler was fitted on missing "
+                            f"or different retained train days "
+                            f"({rec_tr_sha[:12]!r} != {tr_days_sha[:12]!r})"
+                        )
     for name in ("train", "val", "cal", "eval"):
         days = splits[name].day_ints()
         if days.size and int(days.max()) >= PRE_2024_EPOCH_DAY:
             raise RuntimeError(f"seal violation in split {name}")
+    scaler_digests = [
+        f"{bname}:{entry.get('scaler_file', SCALER_FILE)}:{entry.get('scaler_sha256', '')}"
+        for bname, entry in sorted(block_layout.items())
+    ]
+    splits["scaler_sha256"] = (
+        hashlib.sha256("|".join(scaler_digests).encode("utf-8")).hexdigest()
+        if scaler_digests
+        else ""
+    )
+    if splits["scaler_sha256"]:
+        sha_parts.append(splits["scaler_sha256"])
     sha_parts.append(modern.content_sha256)
     sha_parts.append(str(splits.get("century_store_sha", "")))
     splits["base_dataset_sha256"] = str(splits.get("dataset_sha256", ""))

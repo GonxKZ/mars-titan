@@ -988,12 +988,19 @@ class SessionSequence(Sequence[SessionDict]):
     def __getitem__(self, item: int | slice) -> Any:
         if isinstance(item, slice):
             sel = np.arange(len(self), dtype=np.int64)[item]
+            if sel.size == 0:
+                return SessionSequence([], transforms=self._transforms)
+            # Preserve selected-index order across part boundaries (`[::-1]`, stepped).
+            part_ids = np.searchsorted(self._cum, sel, side="right") - 1
+            splits = np.flatnonzero(part_ids[1:] != part_ids[:-1]) + 1
+            starts = np.concatenate(([0], splits))
+            ends = np.concatenate((splits, [sel.size]))
             parts: list[tuple[SessionStore, np.ndarray]] = []
-            for p, (store, ix) in enumerate(self._parts):
-                lo, hi = int(self._cum[p]), int(self._cum[p + 1])
-                loc = sel[(sel >= lo) & (sel < hi)] - lo
-                if loc.size:
-                    parts.append((store, ix[loc]))
+            for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
+                p = int(part_ids[s0])
+                store, ix = self._parts[p]
+                loc = sel[s0:s1] - int(self._cum[p])
+                parts.append((store, ix[loc]))
             return SessionSequence(parts, transforms=self._transforms)
         n = len(self)
         i = int(item)
@@ -1043,3 +1050,13 @@ class SessionSequence(Sequence[SessionDict]):
 
     def n_rows(self) -> int:
         return int(sum(int(st.rows_per_session[ix].sum()) for st, ix in self._parts))
+
+    def rows_per_session(self) -> np.ndarray | None:
+        """Indexed per-session row counts without loading tensors (None if unknown transform)."""
+        if self._transforms and not all(
+            bool(getattr(fn, "_preserves_row_count", False)) for fn in self._transforms
+        ):
+            return None
+        if not self._parts:
+            return np.zeros(0, dtype=np.int64)
+        return np.concatenate([st.rows_per_session[ix] for st, ix in self._parts])

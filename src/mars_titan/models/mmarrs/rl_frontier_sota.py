@@ -162,9 +162,9 @@ def _normal_ppf(p: float) -> float:
     if p_c <= p_high:
         q = p_c - 0.5
         r = q * q
-        return (
-            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
-        ) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
     q = math.sqrt(-2.0 * math.log(1.0 - p_c))
     return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
         (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
@@ -266,7 +266,7 @@ if _HAS_TRITON:  # pragma: no cover
         mu = tl.sum(v_c, axis=0) / tl.maximum(n_act, one)
 
         # Alternating Safeguarded Newton + Guaranteed Bisection eliminates 2-cycle kink oscillation
-        half_iters: tl.constexpr = NEWTON_ITERS // 2
+        half_iters: tl.constexpr = 1 if NEWTON_ITERS < 2 else NEWTON_ITERS // 2
         for _ in range(half_iters):
             # Step A: Safeguarded Newton (snaps to exact root in 1 step inside active set)
             sh = v_c - mu
@@ -424,9 +424,7 @@ class _BatchedBoxNeutralProjFn(torch.autograd.Function):
         return w_f.to(dtype=orig_dtype)
 
     @staticmethod
-    def backward(
-        ctx: Any, grad_w: torch.Tensor
-    ) -> tuple[torch.Tensor | None, None, None, None]:
+    def backward(ctx: Any, grad_w: torch.Tensor) -> tuple[torch.Tensor | None, None, None, None]:
         (act_int,) = ctx.saved_tensors
         orig_dtype = grad_w.dtype
         calc_dt = _calc_dtype(orig_dtype)
@@ -467,9 +465,7 @@ class SafePortfolioProjector(nn.Module):
             torch.full_like(epistemic_uncertainty, 10.0),
         ).clamp_min(0.0)
         excess = F.relu(u - float(self.cfg.ood_threshold))
-        decay = torch.exp(
-            -float(self.cfg.ood_beta) * excess - float(self.cfg.ood_mono_eps) * u
-        )
+        decay = torch.exp(-float(self.cfg.ood_beta) * excess - float(self.cfg.ood_mono_eps) * u)
         s_min = float(self.cfg.ood_min_scale)
         return s_min + (1.0 - s_min) * decay
 
@@ -816,8 +812,8 @@ def build_synthetic_regime_market_pack(
     base_vol = (0.012 + 0.014 * torch.rand((1, n_assets), generator=g)).expand(t_steps, n_assets)
     realized_vol = (base_vol * (1.0 + 0.65 * high_vol.unsqueeze(-1))).clamp(0.005, 0.12)
     adv_usd = (
-        5e6 + 4.5e7 * torch.rand((1, n_assets), generator=g)
-    ).expand(t_steps, n_assets).clone()
+        (5e6 + 4.5e7 * torch.rand((1, n_assets), generator=g)).expand(t_steps, n_assets).clone()
+    )
 
     # Family scores observed causally at time t
     fam_scores = torch.zeros((t_steps, n_assets, n_families))
@@ -955,9 +951,9 @@ class VectorizedMarketExecutionEnv:
         var_f = ((fam - mean_f).square() * mask_f.unsqueeze(-1)).sum(
             dim=1, keepdim=True
         ) / n_act.unsqueeze(-1)
-        self._z_fam_pack = (
-            (fam - mean_f) / var_f.clamp_min(1e-6).sqrt()
-        ).clamp(-4.0, 4.0) * mask_f.unsqueeze(-1)
+        self._z_fam_pack = ((fam - mean_f) / var_f.clamp_min(1e-6).sqrt()).clamp(
+            -4.0, 4.0
+        ) * mask_f.unsqueeze(-1)
 
         # Per-asset obs: F fam scores + consensus + disagreement + unc + w_prev + log_vol + log_adv
         #                + cap + mask = F + 8
@@ -1028,11 +1024,7 @@ class VectorizedMarketExecutionEnv:
 
         n_act = mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
         cons = z_fam.mean(dim=-1)  # [B, N]
-        dis = (
-            z_fam.std(dim=-1, unbiased=False)
-            if self.n_families > 1
-            else torch.zeros_like(cons)
-        )
+        dis = z_fam.std(dim=-1, unbiased=False) if self.n_families > 1 else torch.zeros_like(cons)
         log_vol = (torch.log(vol / 0.02)).clamp(-4.0, 4.0) * mask
         log_adv = (torch.log(adv / 1e7)).clamp(-4.0, 4.0) * mask
         cap, _ = self.projector.compute_asset_caps(vol, asset_mask=mask, adv_usd=adv)
@@ -1467,9 +1459,9 @@ class VectorizedMarketExecutionEnv:
         )
         sw = float(stress_weight)
         combined_rew = (1.0 - sw) * base_econ["reward"] + sw * stress_econ["reward"]
-        combined_cost = (
-            (1.0 - sw) * base_econ["cost_cvar_signal"] + sw * stress_econ["cost_cvar_signal"]
-        )
+        combined_cost = (1.0 - sw) * base_econ["cost_cvar_signal"] + sw * stress_econ[
+            "cost_cvar_signal"
+        ]
         if return_gross:
             return (
                 combined_rew.view(bsz, grp),
@@ -1914,9 +1906,7 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
 
         # CQL OOD penalty on random actions in [-bound, bound]
         if float(self.cfg.cql_alpha) > 0.0:
-            rand_a = (
-                torch.rand_like(a) * 2.0 - 1.0
-            ) * float(self.cfg.action_bound)
+            rand_a = (torch.rand_like(a) * 2.0 - 1.0) * float(self.cfg.action_bound)
             q1_ood = self.q1(s, rand_a).mean(dim=-1)
             q2_ood = self.q2(s, rand_a).mean(dim=-1)
             cql_pen = (
@@ -1980,9 +1970,7 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
             y_var = td_target_r.var(unbiased=False).clamp_min(1e-6)
             exp_var = (1.0 - (td_target_r - q_mean).var(unbiased=False) / y_var).clamp(-1.0, 1.0)
             td_err = (td_target_r - q_mean).abs().mean()
-            nan_flag = (
-                (~torch.isfinite(critic_total)) | (~torch.isfinite(actor_loss))
-            ).float()
+            nan_flag = ((~torch.isfinite(critic_total)) | (~torch.isfinite(actor_loss))).float()
 
         return dict(
             critic_loss=critic_total.detach(),
@@ -2024,10 +2012,10 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
                 if it < warmup_iters:
                     # Diverse offline-style behavior exploration anchored around Stage-2 prior
                     eps = 0.65 * torch.randn_like(act)
-                    mix_ref = (
-                        self.ref_action.unsqueeze(0) + eps
-                    ).clamp(-self.cfg.action_bound, self.cfg.action_bound)
-                    use_ref = (torch.rand(env.num_envs, 1, device=dev, generator=gen) < 0.5)
+                    mix_ref = (self.ref_action.unsqueeze(0) + eps).clamp(
+                        -self.cfg.action_bound, self.cfg.action_bound
+                    )
+                    use_ref = torch.rand(env.num_envs, 1, device=dev, generator=gen) < 0.5
                     act = torch.where(use_ref, mix_ref, act)
                 next_obs, rew, done, info = env.step(act, epistemic_uncertainty=epi)
                 buf.add_batch(
@@ -2306,9 +2294,7 @@ class GRPOPortfolioPolicy(BaseSafeRLAgent):
                     if tgt_vol > 0.0:
                         # Causal rolling annualized vol scaled by candidate gross ratio
                         roll_vol = (
-                            (env._ema_sq_ret - env._ema_ret.square())
-                            .clamp_min(1e-8)
-                            .sqrt()
+                            (env._ema_sq_ret - env._ema_ret.square()).clamp_min(1e-8).sqrt()
                             * math.sqrt(252.0)
                         ).unsqueeze(-1)
                         prev_g = env._w_prev.abs().sum(dim=-1, keepdim=True).clamp_min(0.15)
@@ -2437,9 +2423,7 @@ class LatentTDMPC2Agent(BaseSafeRLAgent):
         self.q1_tgt.load_state_dict(self.q1.state_dict())
         self.q2_tgt.load_state_dict(self.q2.state_dict())
 
-        self.policy_prior = _GaussianPolicyHead(
-            d_z, cfg.action_dim, action_bound=cfg.action_bound
-        )
+        self.policy_prior = _GaussianPolicyHead(d_z, cfg.action_dim, action_bound=cfg.action_bound)
 
         self.wm_opt = torch.optim.AdamW(
             list(self.encoder.parameters())
@@ -2488,9 +2472,7 @@ class LatentTDMPC2Agent(BaseSafeRLAgent):
 
         # Local seeded generator guarantees bit-exact 0.0 deterministic OOS repeatability
         plan_gen = (
-            torch.Generator(device=dev).manual_seed(int(self.cfg.seed))
-            if deterministic
-            else None
+            torch.Generator(device=dev).manual_seed(int(self.cfg.seed)) if deterministic else None
         )
 
         # Roll out policy prior trajectories for warm-start seeding [B, n_pi, H, A]
@@ -2562,10 +2544,15 @@ class LatentTDMPC2Agent(BaseSafeRLAgent):
                 dim=1,
                 index=elite_idx.unsqueeze(-1).unsqueeze(-1).expand(bsz, n_elites, h_len, a_dim),
             )
-            w_mppi = F.softmax(
-                (elite_vals - elite_vals.amax(dim=-1, keepdim=True)) * float(self.cfg.plan_temp),
-                dim=-1,
-            ).unsqueeze(-1).unsqueeze(-1)
+            w_mppi = (
+                F.softmax(
+                    (elite_vals - elite_vals.amax(dim=-1, keepdim=True))
+                    * float(self.cfg.plan_temp),
+                    dim=-1,
+                )
+                .unsqueeze(-1)
+                .unsqueeze(-1)
+            )
             mu_new = (w_mppi * elite_acts).sum(dim=1)
             var_new = (w_mppi * (elite_acts - mu_new.unsqueeze(1)).square()).sum(dim=1)
             mu = 0.7 * mu_new + 0.3 * mu
@@ -2885,10 +2872,9 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
         cvar_pi = self._cvar_upper_tail(self.q_cost(s, a_pi))
         lam_safe = F.softplus(self.log_lagrange).detach().clamp(0.0, 20.0)
         kl_ref = self._kl_to_reference(mu_act, log_std_pi)
-        actor_loss = (
-            (alpha * lp_pi - q_pi + lam_safe * cvar_pi).mean()
-            + float(self.cfg.kl_ref_beta) * kl_ref.mean()
-        )
+        actor_loss = (alpha * lp_pi - q_pi + lam_safe * cvar_pi).mean() + float(
+            self.cfg.kl_ref_beta
+        ) * kl_ref.mean()
         self.actor_opt.zero_grad(set_to_none=True)
         actor_loss.backward()
         a_gn = nn.utils.clip_grad_norm_(
@@ -2958,10 +2944,9 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
             with torch.no_grad():
                 act, _, epi = self.select_action(obs, deterministic=False)
                 if it < warmup_iters:
-                    act = (
-                        self.ref_action.unsqueeze(0)
-                        + 0.70 * torch.randn_like(act)
-                    ).clamp(-self.cfg.action_bound, self.cfg.action_bound)
+                    act = (self.ref_action.unsqueeze(0) + 0.70 * torch.randn_like(act)).clamp(
+                        -self.cfg.action_bound, self.cfg.action_bound
+                    )
                 next_obs, rew, done, info = env.step(act, epistemic_uncertainty=epi)
                 buf.add_batch(
                     obs["state_vec"],
@@ -3265,11 +3250,7 @@ class RLVerificationAuditor:
         to = trace["turnover"].detach().float().reshape(-1)
         viol = trace["constraint_violations"].detach().float().reshape(-1)
         epi = trace.get("epistemic_uncertainty")
-        epi_f = (
-            epi.detach().float().reshape(-1)
-            if epi is not None
-            else torch.zeros_like(r1)
-        )
+        epi_f = epi.detach().float().reshape(-1) if epi is not None else torch.zeros_like(r1)
 
         nan_cnt = int(
             (~torch.isfinite(w)).sum()
@@ -3311,9 +3292,8 @@ class RLVerificationAuditor:
             or active_frac < self.cfg.min_active_fraction
             or (mean_to < 1e-4 and mean_gross < 0.25)
         )
-        single_asset_flag = (
-            max_abs_w > self.cfg.max_single_weight
-            or (int(w_safe.shape[-1]) >= 8 and mean_hhi > self.cfg.max_hhi)
+        single_asset_flag = max_abs_w > self.cfg.max_single_weight or (
+            int(w_safe.shape[-1]) >= 8 and mean_hhi > self.cfg.max_hhi
         )
         vol_collapse_flag = ann_vol < self.cfg.min_ann_vol
         constraint_flag = (viol_rate > 0.0) or (nan_cnt > 0)
@@ -3321,9 +3301,8 @@ class RLVerificationAuditor:
         if train_sharpe_1x is not None and math.isfinite(float(train_sharpe_1x)):
             tr_sr = float(train_sharpe_1x)
             overfit_flag = (
-                (tr_sr - sr1 > self.cfg.max_overfit_sharpe_gap and sr1 < 0.25 * tr_sr)
-                or (tr_sr > 1.5 and sr1 < 0.0)
-            )
+                tr_sr - sr1 > self.cfg.max_overfit_sharpe_gap and sr1 < 0.25 * tr_sr
+            ) or (tr_sr > 1.5 and sr1 < 0.0)
 
         flags = dict(
             zero_trade_cash_gaming=bool(zero_trade_flag),
@@ -3409,9 +3388,7 @@ class RLVerificationAuditor:
                 ood_curve["cov_70"]["net_sharpe_1x"] - ood_curve["cov_100"]["net_sharpe_1x"]
             ),
             rl_telemetry=rl_diag,
-            env_steps_per_sec=(
-                float(env_steps_per_sec) if env_steps_per_sec is not None else None
-            ),
+            env_steps_per_sec=(float(env_steps_per_sec) if env_steps_per_sec is not None else None),
             flags=flags,
             reward_hacking_detected=bool(hacking_detected),
             passed_all_gates=bool(not hacking_detected and nan_cnt == 0 and viol_rate == 0.0),

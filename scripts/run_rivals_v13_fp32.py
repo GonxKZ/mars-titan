@@ -34,7 +34,12 @@ for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
 EXIT_DONE = 0
 EXIT_ERROR = 1
 EXIT_PAUSED = 3
-DATASET_ARMS = ("v13_moderno_2000", "v13_continuo_1926", "v14_crypto_24x7")
+DATASET_ARMS = (
+    "v13_moderno_2000",
+    "v13_continuo_1926",
+    "v14_crypto_24x7",
+    "v14_window_2020_2023",
+)
 
 
 def _parse_option(raw: str) -> tuple[str, Any]:

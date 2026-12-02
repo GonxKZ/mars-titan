@@ -84,7 +84,7 @@ DEFAULT_RIVALS_ROOT = Path("/home/gpic/.local/state/mars-titan/rivals_v13/runs/n
 DEFAULT_DATA_ROOT = Path("/home/gpic/.local/state/mars-titan/dataset_v14_complete")
 DEFAULT_EXCLUDE_TOKENS: tuple[str, ...] = ("smoke", "dryrun", "dry_run", "cpu_checks")
 VALID_MARKETS: tuple[str, ...] = ("CN", "US", "CRYPTO")
-VALID_ARMS: tuple[str, ...] = ("moderno", "continuo")
+VALID_ARMS: tuple[str, ...] = ("moderno", "continuo", "window_2020_2023")
 
 REQUIRED_44_METRICS: tuple[str, ...] = (
     # Group A: Point Error (6)
@@ -141,6 +141,7 @@ REQUIRED_44_METRICS: tuple[str, ...] = (
 
 _SEED_RE = re.compile(r"(?:__|_)(s(\d+))(?:__|_|$)")
 _NO_BLOCK_RE = re.compile(r"__NO_([A-Za-z0-9_.-]+?)(?:__|$)")
+_ARM_WIN2020_RE = re.compile(r"(?:__|_)((?:v14_)?window_2020_2023)(?:__|_|$)")
 _ARM_MODERN_RE = re.compile(
     r"(?:__|_)((?:v13_)?moderno(?:_2000)?|v10_modern_2000|(?:v14_)?crypto_24x7)(?:__|_|$)"
 )
@@ -179,11 +180,52 @@ def _detect_market(path: Path) -> str | None:
 
 
 def _detect_arm(stem: str) -> tuple[str | None, bool]:
+    """Parse canonical arm from designated producer token(s); reject conflicting multi-arm tags."""
+    tokens = [t.lower() for t in stem.split("__") if t]
+    exact_map: dict[str, tuple[str, bool]] = {
+        "window_2020_2023": ("window_2020_2023", False),
+        "v14_window_2020_2023": ("window_2020_2023", False),
+        "moderno": ("moderno", False),
+        "v13_moderno_2000": ("moderno", False),
+        "moderno_2000": ("moderno", False),
+        "v10_modern_2000": ("moderno", True),
+        "crypto_24x7": ("moderno", False),
+        "v14_crypto_24x7": ("moderno", False),
+        "continuo": ("continuo", False),
+        "v13_continuo_1926": ("continuo", False),
+        "continuo_1926": ("continuo", False),
+        "v10_continuo_1926": ("continuo", True),
+    }
+    # Check BOTH exact `__`-separated tokens AND legacy regex matches BEFORE returning so
+    # conflicting stems like `legacy_US_moderno__s42__window_2020_2023` fail closed!
+    matched: list[tuple[int, str, bool]] = []
+    for idx, tok in enumerate(tokens):
+        if tok in exact_map:
+            arm_c, is_v10 = exact_map[tok]
+            matched.append((idx, arm_c, is_v10))
+    hits: list[tuple[str, bool]] = []
+    if _ARM_WIN2020_RE.search(stem):
+        hits.append(("window_2020_2023", False))
     if _ARM_MODERN_RE.search(stem):
-        return "moderno", ("v10_modern_2000" in stem)
+        hits.append(("moderno", "v10_modern_2000" in stem))
     if _ARM_CONT_RE.search(stem):
-        return "continuo", ("v10_continuo_1926" in stem)
-    return None, False
+        hits.append(("continuo", "v10_continuo_1926" in stem))
+    all_distinct = {m[1] for m in matched} | {h[0] for h in hits}
+    if len(all_distinct) > 1:
+        raise ValueError(
+            f"Conflicting dataset arm identities {sorted(all_distinct)} in stem {stem!r} "
+            "(fail-closed: tag cannot override designated arm field)"
+        )
+    if matched:
+        # For `RIVAL__<rival>__<arm>__s<seed>[__<tag>]`, verify designated field is not a tag only
+        if tokens and tokens[0] == "rival" and len(tokens) >= 3:
+            desig = tokens[2]
+            if desig in exact_map:
+                return exact_map[desig]
+            if len(tokens) >= 4 and tokens[3] in exact_map:
+                return exact_map[tokens[3]]
+        return matched[0][1], any(m[2] for m in matched)
+    return hits[0] if hits else (None, False)
 
 
 def _detect_seed(stem: str) -> int:
@@ -548,8 +590,22 @@ def load_and_verify_sealed_npz(
     if "day" not in cal or "bounds" not in cal or "pred" not in cal or "y" not in cal:
         raise ValueError(f"Missing canonical cal_* arrays in {npz_path}")
 
-    cal_days = np.asarray(cal["day"], dtype=np.int64)
-    ev_days = np.asarray(ev["day"], dtype=np.int64)
+    from mars_titan.models.mmarrs.pareto_v12_sota import coerce_strict_pre2024_epoch_days
+
+    cal_days = coerce_strict_pre2024_epoch_days(
+        cal["day"],
+        day_limit=SEALED_HOLDOUT_EPOCH_DAY,
+        exc_cls=ValueError,
+        context=f"SEALED 2024 {npz_path}:cal_day",
+    )
+    ev_days = coerce_strict_pre2024_epoch_days(
+        ev["day"],
+        day_limit=SEALED_HOLDOUT_EPOCH_DAY,
+        exc_cls=ValueError,
+        context=f"SEALED 2024 {npz_path}:ev_day",
+    )
+    cal["day"] = cal_days
+    ev["day"] = ev_days
     max_cal_day = int(np.max(cal_days)) if cal_days.size else -1
     max_ev_day = int(np.max(ev_days)) if ev_days.size else -1
     if max_cal_day >= SEALED_HOLDOUT_EPOCH_DAY or max_ev_day >= SEALED_HOLDOUT_EPOCH_DAY:
@@ -3084,6 +3140,8 @@ def _load_v13_eval_and_warmup_sessions(
     mkt_u = str(market).strip().upper()
     if mkt_u == "CRYPTO":
         arm_ds = "v14_crypto_24x7"
+    elif arm == "window_2020_2023":
+        arm_ds = "v14_window_2020_2023"
     elif arm == "moderno":
         arm_ds = "v13_moderno_2000"
     else:
@@ -3096,7 +3154,7 @@ def _load_v13_eval_and_warmup_sessions(
         return prev[-int(n_warmup) :]
 
     for mode_label, transforms in (
-        ("verified_blocks", list(build_block_transforms(mkt_u, data_root))),
+        ("verified_blocks", list(build_block_transforms(mkt_u, data_root, dataset_arm=arm_ds))),
         ("no_blocks", []),
     ):
         splits = load_v13_splits(mkt_u, arm_ds, data_root, transforms=transforms)
@@ -3431,6 +3489,37 @@ def audit_v13_market_arm(
         raise ValueError(
             "FAIL-CLOSED canonical evaluation panel structure violation: " + "; ".join(struct_probs)
         )
+    if arm == "window_2020_2023":
+        from mars_titan.data.dataset_v13 import (
+            PRE_2024_EPOCH_DAY,
+            WINDOW_2020_CAL_START_DAY,
+            WINDOW_2020_EVAL_START_DAY,
+        )
+
+        ref_cal_d = np.asarray(ref_cal["day"], dtype=np.int64)
+        ref_ev_d = np.asarray(ref_ev["day"], dtype=np.int64)
+        if (
+            ref_cal_d.size == 0
+            or int(ref_cal_d.min()) < WINDOW_2020_CAL_START_DAY
+            or int(ref_cal_d.max()) >= WINDOW_2020_EVAL_START_DAY
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED window_2020_2023 cal calendar violation in {ref_run.path}: "
+                f"expected [{WINDOW_2020_CAL_START_DAY}, {WINDOW_2020_EVAL_START_DAY}), "
+                f"got [{int(ref_cal_d.min()) if ref_cal_d.size else -1}, "
+                f"{int(ref_cal_d.max()) if ref_cal_d.size else -1}]"
+            )
+        if (
+            ref_ev_d.size == 0
+            or int(ref_ev_d.min()) < WINDOW_2020_EVAL_START_DAY
+            or int(ref_ev_d.max()) >= PRE_2024_EPOCH_DAY
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED window_2020_2023 eval calendar violation in {ref_run.path}: "
+                f"expected [{WINDOW_2020_EVAL_START_DAY}, {PRE_2024_EPOCH_DAY}), "
+                f"got [{int(ref_ev_d.min()) if ref_ev_d.size else -1}, "
+                f"{int(ref_ev_d.max()) if ref_ev_d.size else -1}]"
+            )
     min_ev_day = int(np.min(ref_ev["day"]))
     run_meta: dict[str, dict[str, Any]] = {}
 

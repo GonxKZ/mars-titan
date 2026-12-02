@@ -10,6 +10,7 @@ Unobserved cells (mask 0) never enter the statistics. The result is written next
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -25,11 +26,16 @@ for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
 
 from mars_titan.data.dataset_v13 import (  # noqa: E402
     BLOCK_ORDER,
-    SCALER_FILE,
+    DEFAULT_EMBARGO_SESSIONS,
+    LABEL_HORIZON_SESSIONS,
+    WINDOW_2020_TRAIN_START_DAY,
+    WINDOW_2020_VAL_START_DAY,
     FeatureBlock,
     grid_tickers_sha256,
     load_grid,
+    scaler_filename_for_arm,
     split_bounds,
+    window_2020_2023_bounds,
 )
 from mars_titan.data.session_store_v13 import SessionStore  # noqa: E402
 
@@ -41,6 +47,49 @@ def first_validation_day(data_root: Path, market: str) -> int:
     store = SessionStore(Path(data_root) / "store" / market.upper() / "modern")
     i_va, _i_ca, _i_ev = split_bounds(len(store))
     return int(store.day_ints[i_va])
+
+
+def retained_train_selection(
+    data_root: Path,
+    market: str,
+    *,
+    dataset_arm: str = "v13_moderno_2000",
+    purge_sessions: int = LABEL_HORIZON_SESSIONS,
+    embargo_sessions: int = DEFAULT_EMBARGO_SESSIONS,
+) -> dict[str, Any]:
+    """Return exact train-only cutoff and retained epoch days for `dataset_arm`."""
+    store = SessionStore(Path(data_root) / "store" / market.upper() / "modern")
+    days = store.day_ints
+    if dataset_arm == "v14_window_2020_2023":
+        gap = int(purge_sessions) + int(embargo_sessions)
+        i_tr, i_va, _i_ca, _i_ev, _i_end = window_2020_2023_bounds(days)
+        tr_end = max(i_tr, i_va - gap)
+        if tr_end <= i_tr:
+            raise ValueError(
+                f"v14_window_2020_2023 has 0 retained train sessions for {market} with gap={gap}"
+            )
+        retained_days = days[i_tr:tr_end].astype(np.int64, copy=True)
+        return {
+            "dataset_arm": dataset_arm,
+            "fit_min_epoch_day": int(WINDOW_2020_TRAIN_START_DAY),
+            "fit_before_epoch_day": int(WINDOW_2020_VAL_START_DAY),
+            "retained_days": retained_days,
+            "retained_train_days_sha256": hashlib.sha256(retained_days.tobytes()).hexdigest(),
+            "purge_sessions": int(purge_sessions),
+            "embargo_sessions": int(embargo_sessions),
+        }
+    if dataset_arm != "v13_moderno_2000":
+        raise ValueError(f"unsupported scaler arm {dataset_arm!r}")
+    i_va, _i_ca, _i_ev = split_bounds(len(store))
+    return {
+        "dataset_arm": dataset_arm,
+        "fit_min_epoch_day": None,
+        "fit_before_epoch_day": int(days[i_va]),
+        "retained_days": None,
+        "retained_train_days_sha256": "",
+        "purge_sessions": int(purge_sessions),
+        "embargo_sessions": int(embargo_sessions),
+    }
 
 
 def robust_center_scale(values: np.ndarray) -> tuple[float, float, str]:
@@ -69,12 +118,31 @@ def fit_block_scaler(
     block_epochs: np.ndarray,
     *,
     fit_before_day: int,
+    fit_min_day: int | None = None,
+    retained_days: np.ndarray | None = None,
+    dataset_arm: str = "v13_moderno_2000",
+    retained_train_days_sha256: str = "",
+    purge_sessions: int = LABEL_HORIZON_SESSIONS,
+    embargo_sessions: int = DEFAULT_EMBARGO_SESSIONS,
     max_sessions: int = 600,
     min_observed: int = MIN_OBSERVED,
 ) -> dict[str, Any]:
-    rows = np.nonzero(block_epochs < int(fit_before_day))[0]
+    if retained_days is not None:
+        mask_r = np.isin(block_epochs, retained_days)
+        if fit_min_day is not None:
+            mask_r &= block_epochs >= int(fit_min_day)
+        mask_r &= block_epochs < int(fit_before_day)
+        rows = np.nonzero(mask_r)[0]
+    else:
+        mask_r = block_epochs < int(fit_before_day)
+        if fit_min_day is not None:
+            mask_r &= block_epochs >= int(fit_min_day)
+        rows = np.nonzero(mask_r)[0]
     if rows.size == 0:
-        raise ValueError(f"block {block.name}: no session before day {fit_before_day}")
+        raise ValueError(
+            f"block {block.name}: no session in arm={dataset_arm!r} "
+            f"[{fit_min_day}, {fit_before_day})"
+        )
     # market-wide blocks are tiny: use every training session; per-asset blocks are subsampled
     # evenly in time (deterministic stride, no random numbers)
     stride = max(1, int(np.ceil(rows.size / max(1, int(max_sessions))))) if block.per_asset else 1
@@ -106,7 +174,7 @@ def fit_block_scaler(
             continue
         center[j], scale[j], how = robust_center_scale(vals)
         rule.append(how)
-    return {
+    payload: dict[str, Any] = {
         "schema": "block_scaler_v13",
         "block": block.name,
         "features_sha256": block.sha256.get("features.npy", ""),
@@ -120,12 +188,31 @@ def fit_block_scaler(
         "rule": rule,
         "observed_cells": n_obs,
     }
+    if dataset_arm != "v13_moderno_2000":
+        payload["dataset_arm"] = str(dataset_arm)
+        if fit_min_day is not None:
+            payload["fit_min_epoch_day"] = int(fit_min_day)
+        payload["purge_sessions"] = int(purge_sessions)
+        payload["embargo_sessions"] = int(embargo_sessions)
+        if retained_days is not None:
+            payload["retained_train_sessions"] = int(retained_days.size)
+        if retained_train_days_sha256:
+            payload["retained_train_days_sha256"] = str(retained_train_days_sha256)
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fit train-only scalers of v13 feature blocks")
     ap.add_argument("--market", required=True, choices=("US", "CN", "CRYPTO"))
     ap.add_argument("--data-root", required=True)
+    ap.add_argument(
+        "--arm",
+        default="v13_moderno_2000",
+        choices=("v13_moderno_2000", "v14_window_2020_2023"),
+        help="dataset arm whose retained training split defines the scaler fit window",
+    )
+    ap.add_argument("--purge-sessions", type=int, default=LABEL_HORIZON_SESSIONS)
+    ap.add_argument("--embargo-sessions", type=int, default=DEFAULT_EMBARGO_SESSIONS)
     ap.add_argument("--blocks", default="all")
     ap.add_argument("--max-sessions", type=int, default=600)
     ns = ap.parse_args(argv)
@@ -133,7 +220,14 @@ def main(argv: list[str] | None = None) -> int:
     mkt = ns.market
     epochs, tickers = load_grid(root, mkt)
     tk_sha = grid_tickers_sha256(root, mkt)
-    fit_before = first_validation_day(root, mkt)
+    sel = retained_train_selection(
+        root,
+        mkt,
+        dataset_arm=ns.arm,
+        purge_sessions=ns.purge_sessions,
+        embargo_sessions=ns.embargo_sessions,
+    )
+    sc_file = scaler_filename_for_arm(ns.arm)
     names = (
         [b for b in BLOCK_ORDER if (root / "blocks" / mkt / b / "manifest.json").is_file()]
         if ns.blocks == "all"
@@ -151,14 +245,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         blk_epochs = np.asarray(sorted(blk._day_to_row), dtype=np.int64)  # noqa: SLF001
         res = fit_block_scaler(
-            blk, blk_epochs, fit_before_day=fit_before, max_sessions=ns.max_sessions
+            blk,
+            blk_epochs,
+            fit_before_day=sel["fit_before_epoch_day"],
+            fit_min_day=sel["fit_min_epoch_day"],
+            retained_days=sel["retained_days"],
+            dataset_arm=ns.arm,
+            retained_train_days_sha256=sel["retained_train_days_sha256"],
+            purge_sessions=ns.purge_sessions,
+            embargo_sessions=ns.embargo_sessions,
+            max_sessions=ns.max_sessions,
         )
-        tmp = bdir / (SCALER_FILE + ".tmp")
+        tmp = bdir / (sc_file + ".tmp")
         tmp.write_text(json.dumps(res, indent=1), encoding="utf-8")
-        tmp.replace(bdir / SCALER_FILE)
+        tmp.replace(bdir / sc_file)
         rules = {r: res["rule"].count(r) for r in sorted(set(res["rule"]))}
         print(
-            f"[SCALER][{mkt}][{name}] channels={len(res['center'])} fit<day {fit_before} "
+            f"[SCALER][{mkt}][{name}] arm={ns.arm} channels={len(res['center'])} "
+            f"fit<day {sel['fit_before_epoch_day']} "
             f"sessions={res['sessions_used']} rules={rules} ({time.time() - t0:.1f}s)",
             flush=True,
         )

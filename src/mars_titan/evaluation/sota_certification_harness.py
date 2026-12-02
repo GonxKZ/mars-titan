@@ -95,22 +95,26 @@ def validate_seal_and_market(
     market: str,
     *,
     sealed_epoch_day: int = SEALED_HOLDOUT_EPOCH_DAY,
-) -> None:
-    """Enforce FM-8 market separation and strict pre-2024 holdout seal."""
+) -> np.ndarray | None:
+    """Enforce FM-8 market separation and strict pre-2024 holdout seal (fail-closed).
+
+    Returns a canonical `int64` epoch-day array when `days` is supplied, or `None` for
+    market-only checks (`days is None`).
+    """
     if market not in VALID_MARKETS:
         raise MarketSeparationViolationError(
             f"Invalid market {market!r}; must be strictly one of {VALID_MARKETS} (FM-8)."
         )
     if days is None:
-        return
-    arr = np.asarray(days, dtype=np.int64)
-    if arr.size == 0:
-        return
-    max_day = int(np.max(arr))
-    if max_day >= sealed_epoch_day:
-        raise SealedHoldoutViolationError(
-            f"Sealed 2024+ holdout violation: max epoch_day={max_day} >= {sealed_epoch_day}."
-        )
+        return None
+    from mars_titan.models.mmarrs.pareto_v12_sota import coerce_strict_pre2024_epoch_days
+
+    return coerce_strict_pre2024_epoch_days(
+        days,
+        day_limit=sealed_epoch_day,
+        exc_cls=SealedHoldoutViolationError,
+        context=f"market={market}",
+    )
 
 
 def _json_clean(obj: Any) -> Any:
@@ -567,13 +571,23 @@ def extract_session_trace_from_npz(
 ) -> SessionModelTrace:
     """Load an `.npz` prediction archive and compute exact zero-leakage session traces."""
     z = np.load(Path(npz_path), allow_pickle=False)
-    cal_day = z["cal_day"] if "cal_day" in z else None
-    ev_day = z["ev_day"] if "ev_day" in z else None
-    validate_seal_and_market(cal_day, market)
-    validate_seal_and_market(ev_day, market)
-
     ev_pred_raw = np.asarray(z["ev_pred"], dtype=np.float64)
     ev_y = np.asarray(z["ev_y"], dtype=np.float64)
+    if ev_pred_raw.ndim != 1 or ev_y.shape != ev_pred_raw.shape:
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: invalid ev_pred/ev_y shapes {ev_pred_raw.shape} / {ev_y.shape}"
+        )
+    if "ev_day" not in z:
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: missing required per-row `ev_day` array (undated archive rejected)."
+        )
+    ev_day_i64 = validate_seal_and_market(z["ev_day"], market)
+    assert ev_day_i64 is not None
+    if ev_day_i64.ndim != 1 or int(ev_day_i64.shape[0]) != int(ev_pred_raw.shape[0]):
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: `ev_day` length {ev_day_i64.shape} != ev_pred {ev_pred_raw.shape}."
+        )
+
     ev_q_raw = np.asarray(z["ev_q"], dtype=np.float64) if "ev_q" in z else None
     ev_vol = np.asarray(z["ev_vol"], dtype=np.float64) if "ev_vol" in z else None
     ev_adv = np.asarray(z["ev_adv"], dtype=np.float64) if "ev_adv" in z else None
@@ -588,6 +602,45 @@ def extract_session_trace_from_npz(
     cal_q = np.asarray(z["cal_q"], dtype=np.float64) if "cal_q" in z else None
     cal_vol = np.asarray(z["cal_vol"], dtype=np.float64) if "cal_vol" in z else None
     cal_bounds = np.asarray(z["cal_bounds"], dtype=np.int64) if "cal_bounds" in z else None
+
+    has_any_cal = any(k.startswith("cal_") for k in z.files)
+    if has_any_cal:
+        if "cal_day" not in z:
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: calibration arrays present without required `cal_day`."
+            )
+        cal_day_i64 = validate_seal_and_market(z["cal_day"], market)
+        assert cal_day_i64 is not None
+        if cal_day_i64.ndim != 1 or cal_day_i64.size == 0:
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` must be a non-empty 1-D array, got {cal_day_i64.shape}."
+            )
+        if ev_day_i64.size > 0 and int(cal_day_i64.max()) >= int(ev_day_i64.min()):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: calibration lookahead violation "
+                f"(max cal_day={int(cal_day_i64.max())} >= min ev_day={int(ev_day_i64.min())})."
+            )
+        if cal_pred is not None and int(cal_day_i64.shape[0]) != int(cal_pred.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` shape {cal_day_i64.shape} != cal_pred {cal_pred.shape}."
+            )
+        if cal_y is not None and int(cal_day_i64.shape[0]) != int(cal_y.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` shape {cal_day_i64.shape} != cal_y {cal_y.shape}."
+            )
+        if cal_bounds is not None:
+            for c_lo, c_hi in cal_bounds:
+                clo_i, chi_i = int(c_lo), int(c_hi)
+                if clo_i < 0 or chi_i < clo_i or chi_i > int(cal_day_i64.shape[0]):
+                    raise SealedHoldoutViolationError(
+                        f"{npz_path}: invalid cal_bounds ({clo_i}, {chi_i})."
+                    )
+                if chi_i > clo_i and not bool(
+                    np.all(cal_day_i64[clo_i:chi_i] == cal_day_i64[clo_i])
+                ):
+                    raise SealedHoldoutViolationError(
+                        f"{npz_path}: non-uniform cal_day within bound ({clo_i}, {chi_i})."
+                    )
 
     nan_count = int(np.sum(~np.isfinite(ev_pred_raw)))
     if ev_q_raw is not None:
@@ -667,10 +720,16 @@ def extract_session_trace_from_npz(
 
     for s_idx, (lo, hi) in enumerate(ev_bounds):
         lo_i, hi_i = int(lo), int(hi)
-        if ev_day is not None and hi_i > lo_i:
-            session_days[s_idx] = int(ev_day[lo_i])
-        else:
-            session_days[s_idx] = s_idx
+        if lo_i < 0 or hi_i <= lo_i or hi_i > int(ev_day_i64.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: invalid or empty ev_bounds[{s_idx}]=({lo_i}, {hi_i}) "
+                f"for ev_day len={ev_day_i64.shape[0]}."
+            )
+        if not bool(np.all(ev_day_i64[lo_i:hi_i] == ev_day_i64[lo_i])):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: non-uniform ev_day inside ev_bounds[{s_idx}]=({lo_i}, {hi_i})."
+            )
+        session_days[s_idx] = int(ev_day_i64[lo_i])
         ps = ev_pred[lo_i:hi_i]
         ys = ev_y[lo_i:hi_i]
         session_rank_ic[s_idx] = _rank_ic_1d(ps, ys)

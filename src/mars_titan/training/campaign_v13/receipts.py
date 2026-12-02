@@ -289,6 +289,144 @@ def verify_npz_pre2024(npz_path: Path) -> int:
         return max_day
 
 
+def _check_session_fp32(session: Mapping[str, Any], *, split_name: str, idx: int) -> None:
+    """Fail closed if any floating-point tensor/ndarray in `session` is not strict float32."""
+    for key, value in session.items():
+        dtype = getattr(value, "dtype", None)
+        is_float = getattr(value, "is_floating_point", None)
+        if callable(is_float) and is_float() and str(dtype) != "torch.float32":
+            raise RuntimeError(f"FP32 VIOLATION in {split_name}[{idx}][{key!r}]: dtype={dtype}")
+        if (
+            isinstance(value, np.ndarray)
+            and np.issubdtype(value.dtype, np.floating)
+            and value.dtype != np.float32
+        ):
+            raise RuntimeError(
+                f"FP32 VIOLATION in {split_name}[{idx}][{key!r}]: dtype={value.dtype}"
+            )
+
+
+def _read_npy_header_dtype(path: Path) -> np.dtype[Any]:
+    """Read the exact NumPy dtype from an on-disk `.npy` binary header (zero full-file read)."""
+    from numpy.lib import format as np_fmt
+
+    with path.open("rb") as fh:
+        major, minor = np_fmt.read_magic(fh)
+        if (major, minor) == (1, 0):
+            _shape, _fortran, dtype = np_fmt.read_array_header_1_0(fh)
+        elif (major, minor) in ((2, 0), (3, 0)):
+            _shape, _fortran, dtype = np_fmt.read_array_header_2_0(fh)
+        else:
+            raise RuntimeError(f"Unsupported .npy header version {(major, minor)} in {path}")
+    return np.dtype(dtype)
+
+
+def _check_trusted_store_chunks_fp32(sessions: Any, *, split_name: str) -> bool:
+    """Verify FP32 on every chunk referenced by a trusted lazy `SessionStore`/`SessionSequence`.
+
+    Inspects BOTH chunk manifest schemas AND actual on-disk `.npy` / `__bcast.npy` headers.
+    Fails closed on any non-FP32 float dtype (including `bfloat16`/unparseable manifest dtypes)
+    and returns `False` whenever transforms cannot prove FP32 preservation.
+    """
+    try:
+        from mars_titan.data.session_store_v13 import SessionSequence, SessionStore
+        from mars_titan.training.campaign_v13.sessions import AblatedSessions, PrefetchSessions
+    except Exception:
+        return False
+    unwrapped = sessions
+    while type(unwrapped) in (PrefetchSessions, AblatedSessions):
+        unwrapped = unwrapped._base
+    store_chunks: list[tuple[Any, set[int]]] = []
+    if type(unwrapped) is SessionStore:
+        store_chunks.append((unwrapped, set(range(len(getattr(unwrapped, "_chunks", ()))))))
+    elif type(unwrapped) is SessionSequence:
+        transforms = getattr(unwrapped, "_transforms", ())
+        if not all(bool(getattr(fn, "_preserves_fp32", False)) for fn in transforms):
+            return False
+        parts = getattr(unwrapped, "_parts", None)
+        if not isinstance(parts, list) or not all(
+            isinstance(part, tuple) and len(part) == 2 and type(part[0]) is SessionStore
+            for part in parts
+        ):
+            return False
+        by_store: dict[int, tuple[Any, set[int]]] = {}
+        for st, part_ix in parts:
+            sess_tbl = getattr(st, "_sessions", None)
+            if sess_tbl is None:
+                return False
+            cids = {int(sess_tbl[int(i), 0]) for i in part_ix}
+            if id(st) not in by_store:
+                by_store[id(st)] = (st, cids)
+            else:
+                by_store[id(st)][1].update(cids)
+        store_chunks = list(by_store.values())
+    else:
+        return False
+    if not store_chunks:
+        return False
+    for st, ref_cids in store_chunks:
+        chunks = getattr(st, "_chunks", ())
+        for cid in sorted(ref_cids):
+            if cid < 0 or cid >= len(chunks):
+                return False
+            cmeta = chunks[cid]
+            keys_meta = cmeta.get("keys") if isinstance(cmeta, Mapping) else None
+            cdir_rel = cmeta.get("dir") if isinstance(cmeta, Mapping) else None
+            if not isinstance(keys_meta, Mapping) or not cdir_rel:
+                return False
+            cdir = Path(st.root) / str(cdir_rel)
+            for key, km in keys_meta.items():
+                if not isinstance(km, Mapping):
+                    return False
+                if km.get("kind") == "json":
+                    continue
+                raw_dt = km.get("dtype")
+                if raw_dt is None:
+                    raise RuntimeError(
+                        f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}]: missing dtype"
+                    )
+                raw_dt_s = str(raw_dt).strip().lower()
+                if "bfloat" in raw_dt_s or "float16" in raw_dt_s or "float64" in raw_dt_s:
+                    raise RuntimeError(
+                        f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}]: dtype={raw_dt}"
+                    )
+                try:
+                    np_dt = np.dtype(str(raw_dt))
+                except TypeError as exc:
+                    raise RuntimeError(
+                        f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}]: "
+                        f"unparseable dtype={raw_dt!r}"
+                    ) from exc
+                if np.issubdtype(np_dt, np.floating) and np_dt != np.float32:
+                    raise RuntimeError(
+                        f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}]: dtype={raw_dt}"
+                    )
+                npy_p = cdir / f"{key}.npy"
+                if not npy_p.is_file():
+                    return False
+                hdr_dt = _read_npy_header_dtype(npy_p)
+                if (np_dt == np.float32 and hdr_dt != np.dtype(np.float32)) or (
+                    np.issubdtype(hdr_dt, np.floating) and hdr_dt != np.float32
+                ):
+                    raise RuntimeError(
+                        f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}]: "
+                        f"on-disk header dtype={hdr_dt} (manifest declared {raw_dt!r})"
+                    )
+                if "broadcast_cols" in km and len(km.get("broadcast_cols") or ()) > 0:
+                    bcast_p = cdir / f"{key}__bcast.npy"
+                    if not bcast_p.is_file():
+                        return False
+                    b_dt = _read_npy_header_dtype(bcast_p)
+                    if (np_dt == np.float32 and b_dt != np.dtype(np.float32)) or (
+                        np.issubdtype(b_dt, np.floating) and b_dt != np.float32
+                    ):
+                        raise RuntimeError(
+                            f"FP32 VIOLATION in {split_name} chunk={cid}[{key!r}__bcast]: "
+                            f"on-disk header dtype={b_dt}"
+                        )
+    return True
+
+
 def verify_splits(splits: Mapping[str, Any], *, market: str) -> dict[str, Any]:
     """Fail closed unless every session is before 2024-01-01 and floating data is float32."""
     if str(splits.get("market", market)).upper() != str(market).upper():
@@ -305,23 +443,27 @@ def verify_splits(splits: Mapping[str, Any], *, market: str) -> dict[str, Any]:
                 raise RuntimeError(
                     f"SEAL VIOLATION in {name}: day_int={day} >= {PRE_2024_DAY_LIMIT} (2024-01-01)"
                 )
-        if len(sessions):
-            if hasattr(sessions, "__getitem__"):
-                edge_sessions = (sessions[0], sessions[-1])
+        n_sess = len(sessions)
+        if n_sess:
+            if _check_trusted_store_chunks_fp32(sessions, split_name=name):
+                # Every chunk schema verified FP32; also verify edge materialized outputs
+                edge_idx = (0, n_sess - 1) if n_sess > 1 else (0,)
+                for idx in edge_idx:
+                    sess = (
+                        sessions[idx] if hasattr(sessions, "__getitem__") else sessions.get(idx)  # type: ignore[attr-defined]
+                    )
+                    _check_session_fp32(sess, split_name=name, idx=idx)
+            elif hasattr(sessions, "__getitem__"):
+                for idx in range(n_sess):
+                    _check_session_fp32(sessions[idx], split_name=name, idx=idx)
             elif callable(getattr(sessions, "get", None)):
-                edge_sessions = (sessions.get(0), sessions.get(len(sessions) - 1))
+                for idx in range(n_sess):
+                    _check_session_fp32(sessions.get(idx), split_name=name, idx=idx)  # type: ignore[attr-defined]
             else:
-                edge_sessions = ()
-        else:
-            edge_sessions = ()
-        for session in edge_sessions:
-            for key, value in session.items():
-                dtype = getattr(value, "dtype", None)
-                is_float = getattr(value, "is_floating_point", None)
-                if callable(is_float) and is_float() and str(dtype) != "torch.float32":
-                    raise RuntimeError(f"FP32 VIOLATION in {name}[{key!r}]: dtype={dtype}")
+                for idx, sess in enumerate(sessions):
+                    _check_session_fp32(sess, split_name=name, idx=idx)
         summary[name] = dict(
-            sessions=len(sessions),
+            sessions=n_sess,
             first_day=min(days) if days else None,
             last_day=max(days) if days else None,
         )

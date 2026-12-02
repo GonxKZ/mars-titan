@@ -241,48 +241,67 @@ def _iter_v12_sessions_h2d(
     min_valid: int = 0,
     min_investable: int = 0,
     max_abs_y: float | None = None,
+    enrich_cpu_fn: Any = None,
 ) -> Any:
     """Lazy O(2-session) double-buffered pinned H2D streamer for V12 loops (never materializes)."""
     if device.type != "cuda":
-        for sess in sessions:
-            if min_investable > 0:
-                n_inv = _v12_cpu_inv_count(sess)
-                if n_inv >= 0 and n_inv < min_investable:
-                    continue
-            if min_valid > 0:
-                y_ok_c, n_ok = _v12_cpu_y_ok(sess, max_abs_y=max_abs_y)
-                if n_ok >= 0 and n_ok < min_valid:
-                    continue
-                if y_ok_c is not None:
-                    out = dict(sess)
-                    out["_precomputed_y_ok"] = y_ok_c
-                    yield out
-                    continue
-            yield sess
+        src_it = iter(sessions)
+        try:
+            for sess in src_it:
+                if min_investable > 0:
+                    n_inv = _v12_cpu_inv_count(sess)
+                    if n_inv >= 0 and n_inv < min_investable:
+                        continue
+                out = sess
+                if min_valid > 0:
+                    y_ok_c, n_ok = _v12_cpu_y_ok(sess, max_abs_y=max_abs_y)
+                    if n_ok >= 0 and n_ok < min_valid:
+                        continue
+                    if y_ok_c is not None:
+                        out = dict(sess)
+                        out["_precomputed_y_ok"] = y_ok_c
+                if enrich_cpu_fn is not None:
+                    out = enrich_cpu_fn(out)
+                yield out
+        finally:
+            close_fn = getattr(src_it, "close", None)
+            if callable(close_fn):
+                close_fn()
         return
 
     def _filtered_iter() -> Any:
-        for sess in sessions:
-            if min_investable > 0:
-                n_inv = _v12_cpu_inv_count(sess)
-                if n_inv >= 0 and n_inv < min_investable:
-                    continue
-            if min_valid > 0:
-                y_ok_c, n_ok = _v12_cpu_y_ok(sess, max_abs_y=max_abs_y)
-                if n_ok >= 0 and n_ok < min_valid:
-                    continue
-                if y_ok_c is not None:
-                    out = dict(sess)
-                    out["_precomputed_y_ok"] = y_ok_c
-                    yield out
-                    continue
-            yield sess
+        src_it = iter(sessions)
+        try:
+            for sess in src_it:
+                if min_investable > 0:
+                    n_inv = _v12_cpu_inv_count(sess)
+                    if n_inv >= 0 and n_inv < min_investable:
+                        continue
+                out = sess
+                if min_valid > 0:
+                    y_ok_c, n_ok = _v12_cpu_y_ok(sess, max_abs_y=max_abs_y)
+                    if n_ok >= 0 and n_ok < min_valid:
+                        continue
+                    if y_ok_c is not None:
+                        out = dict(sess)
+                        out["_precomputed_y_ok"] = y_ok_c
+                if enrich_cpu_fn is not None:
+                    out = enrich_cpu_fn(out)
+                yield out
+        finally:
+            close_fn = getattr(src_it, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     it = _filtered_iter()
     try:
         first = next(it)
     except StopIteration:
+        it.close()
         return
+    except BaseException:
+        it.close()
+        raise
 
     stream = torch.cuda.Stream(device=device)
     staging_slabs: list[dict[tuple[str, torch.dtype], torch.Tensor]] = [{}, {}]
@@ -342,12 +361,15 @@ def _iter_v12_sessions_h2d(
             yield cur
     finally:
         # Drain in-flight async H2D DMA on early break / JobPaused / exception before
-        # pinned `staging_slabs` are garbage-collected (prevents CUDA use-after-free).
-        for s in (0, 1):
-            if slot_in_flight[s]:
-                slot_events[s].synchronize()
-                slot_in_flight[s] = False
-        stream.synchronize()
+        # pinned `staging_slabs` are garbage-collected AND close upstream prefetch iterator!
+        try:
+            for s in (0, 1):
+                if slot_in_flight[s]:
+                    slot_events[s].synchronize()
+                    slot_in_flight[s] = False
+            stream.synchronize()
+        finally:
+            it.close()
 
 
 def _eval_moe_split(
@@ -356,6 +378,7 @@ def _eval_moe_split(
     *,
     device: torch.device,
     market: str = "US",
+    metrics_only: bool = False,
 ) -> dict[str, Any]:
     model.eval()
     preds_l, alphas_l, ys_l, qs_l, probs_l = [], [], [], [], []
@@ -367,42 +390,85 @@ def _eval_moe_split(
     raw_nan_count = 0
     raw_q_nan_count = 0
     raw_prob_nan_count = 0
+    pb_sum = 0.0
+    obs_cnt = 0
+    crps_bad = False
+    n_scored_obs = 0
+    n_q = len(QUANTILE_LEVELS_9)
+    taus_f64 = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
     default_is_crypto = str(market).upper() == "CRYPTO"
+    d2h_buf: torch.Tensor | None = None
 
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
         for s in sessions:
             x = _extract_session_x(s, device)
             mac = _extract_macro(s, device)
             out = model(x, macro=mac)
-            p_raw = deployed_point_prediction(out)
-            a_raw = deployed_cross_sectional_alpha(out)
-            p_np = p_raw.detach().cpu().numpy().astype(np.float32)
-            a_np = a_raw.detach().cpu().numpy().astype(np.float32)
-            p_fin = np.isfinite(p_np) & np.isfinite(a_np)
-            raw_nan_count += int((~p_fin).sum())
-
-            q_raw_np = out["quantiles"].detach().cpu().numpy().astype(np.float32)
-            q_fin = np.isfinite(q_raw_np).all(axis=-1)
-            raw_q_nan_count += int((~q_fin).sum())
-            q_np = q_raw_np.copy()
-            if np.any(q_fin):
-                q_np[q_fin] = np.sort(q_np[q_fin], axis=-1)
-
+            p_raw = deployed_point_prediction(out).detach().float()
+            a_raw = deployed_cross_sectional_alpha(out).detach().float()
+            q_raw = out["quantiles"].detach().float()
+            if q_raw.ndim != 2 or int(q_raw.shape[1]) != n_q:
+                raise ValueError(
+                    f"Expected quantile head shape [N, {n_q}], got {tuple(q_raw.shape)}"
+                )
             if "prob_up" in out:
                 pr_raw = out["prob_up"].detach().float()
             else:
                 pr_raw = torch.sigmoid(out["dir_logit"].detach().to(dtype=torch.float64)).to(
                     dtype=torch.float32
                 )
-            pr_raw_np = pr_raw.cpu().numpy().astype(np.float32)
+
+            # Single coalesced D2H transfer per session (replaces 5 separate host syncs!)
+            if metrics_only:
+                packed_gpu = torch.cat(
+                    (p_raw.unsqueeze(-1), a_raw.unsqueeze(-1), pr_raw.unsqueeze(-1), q_raw), dim=-1
+                )
+            else:
+                c_raw = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).detach().float()
+                packed_gpu = torch.cat(
+                    (
+                        p_raw.unsqueeze(-1),
+                        a_raw.unsqueeze(-1),
+                        pr_raw.unsqueeze(-1),
+                        c_raw.unsqueeze(-1),
+                        q_raw,
+                    ),
+                    dim=-1,
+                )
+            n = int(packed_gpu.shape[0])
+            n_cols = int(packed_gpu.shape[1])
+            if device.type == "cuda" and n > 0:
+                if d2h_buf is None or int(d2h_buf.shape[0]) < n or int(d2h_buf.shape[1]) != n_cols:
+                    cap_n = max(n, int(n * 1.25) + 1)
+                    d2h_buf = torch.empty((cap_n, n_cols), dtype=torch.float32, pin_memory=True)
+                d2h_view = d2h_buf[:n]
+                d2h_view.copy_(packed_gpu, non_blocking=False)
+                packed_np = d2h_view.numpy()
+            else:
+                packed_np = packed_gpu.cpu().numpy().astype(np.float32, copy=False)
+
+            # Owning copies (`copy=True`) prevent reusable pinned `d2h_buf` from overwriting
+            # retained singleton (`N=1`) slices across subsequent sessions!
+            p_np = np.array(packed_np[:, 0], dtype=np.float32, copy=True, order="C")
+            a_np = np.array(packed_np[:, 1], dtype=np.float32, copy=True, order="C")
+            pr_raw_np = np.array(packed_np[:, 2], dtype=np.float32, copy=True, order="C")
+            q_off = 3 if metrics_only else 4
+            q_raw_np = np.array(
+                packed_np[:, q_off : q_off + n_q], dtype=np.float32, copy=True, order="C"
+            )
+
+            p_fin = np.isfinite(p_np) & np.isfinite(a_np)
+            raw_nan_count += int((~p_fin).sum())
+            q_fin = np.isfinite(q_raw_np).all(axis=-1)
+            raw_q_nan_count += int((~q_fin).sum())
+            q_np = q_raw_np.copy()
+            if np.any(q_fin):
+                q_np[q_fin] = np.sort(q_np[q_fin], axis=-1)
+
             pr_ok = np.isfinite(pr_raw_np) & (pr_raw_np >= 0.0) & (pr_raw_np <= 1.0)
             raw_prob_nan_count += int((~pr_ok).sum())
-            pr_np = np.where(
-                pr_ok, np.clip(pr_raw_np, np.float32(1e-7), np.float32(1.0 - 1e-7)), pr_raw_np
-            ).astype(np.float32)
-            c_np = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
+
             y_np = s["target_returns"][:, 0].numpy().astype(np.float32)
-            n = len(p_np)
             tv_np = np.isfinite(y_np)
             hm_s = s.get("horizon_mask")
             if isinstance(hm_s, torch.Tensor) and hm_s.ndim >= 2 and int(hm_s.shape[0]) == n:
@@ -410,6 +476,38 @@ def _eval_moe_split(
             tv_s = s.get("target_valid_mask")
             if isinstance(tv_s, torch.Tensor) and int(tv_s.numel()) == n:
                 tv_np &= tv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
+            d_i = extract_pre2024_session_day(s, context="v12_5_eval")
+
+            ic_ok = tv_np & p_fin
+            if int(ic_ok.sum()) >= 2:
+                ics.append(_rank_ic_np(a_np[ic_ok], y_clean[ic_ok]))
+
+            if metrics_only:
+                n_scored_obs += int(tv_np.sum())
+                if not crps_bad:
+                    q64 = np.asarray(q_np, dtype=np.float64)
+                    y64 = np.asarray(y_clean, dtype=np.float64)
+                    if q64.ndim == 2 and int(q64.shape[-1]) == n_q:
+                        scored = tv_np & np.isfinite(y64)
+                        q_fin64 = np.isfinite(q64).all(axis=-1)
+                        if np.any(scored & ~q_fin64):
+                            crps_bad = True
+                        else:
+                            n_fin = int(scored.sum())
+                            if n_fin > 0:
+                                diff = y64[scored][:, None] - q64[scored]
+                                pb = np.maximum(
+                                    taus_f64[None, :] * diff, (taus_f64[None, :] - 1.0) * diff
+                                )
+                                pb_sum += float(np.sum(np.mean(pb, axis=-1)))
+                                obs_cnt += n_fin
+                continue
+
+            pr_np = np.where(
+                pr_ok, np.clip(pr_raw_np, np.float32(1e-7), np.float32(1.0 - 1e-7)), pr_raw_np
+            ).astype(np.float32)
+            c_np = np.array(packed_np[:, 3], dtype=np.float32, copy=True, order="C")
             inv_s = s.get("is_investable_liq")
             inv_np = (
                 inv_s.detach().cpu().numpy().astype(bool).reshape(-1)
@@ -427,7 +525,6 @@ def _eval_moe_split(
                     else np.full(n, default_is_crypto, dtype=bool)
                 )
             )
-            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
             alphas_l.append(a_np)
             ys_l.append(y_clean)
@@ -440,14 +537,31 @@ def _eval_moe_split(
             advs_l.append(s["adv_usd"].numpy().astype(np.float32))
             exps_l.append(s["exposures"].numpy().astype(np.float32))
             aids_l.append(s["asset_ids"].numpy().astype(np.int64))
-            d_i = extract_pre2024_session_day(s, context="v12_5_eval")
             days_l.append(np.full(n, d_i, dtype=np.int64))
             confs_l.append(c_np)
             bounds_l.append((offset, offset + n))
             offset += n
-            ic_ok = tv_np & p_fin
-            if int(ic_ok.sum()) >= 2:
-                ics.append(_rank_ic_np(a_np[ic_ok], y_clean[ic_ok]))
+
+    if metrics_only:
+        ic_fin = [float(v) for v in ics if np.isfinite(v)]
+        ic_m = float(np.mean(ic_fin)) if ic_fin else 0.0
+        ic_sd = float(np.std(ic_fin, ddof=1)) if len(ic_fin) >= 2 else 0.0
+        icir = float(ic_m / ic_sd) if ic_sd > 1e-12 else 0.0
+        crps = (
+            float("nan")
+            if crps_bad
+            else ((2.0 * pb_sum / float(obs_cnt)) if obs_cnt > 0 else float("nan"))
+        )
+        return {
+            "rank_ic": float(np.mean(ics)) if ics else 0.0,
+            "icir": float(icir),
+            "crps": float(crps),
+            "n_scored_obs": n_scored_obs,
+            "raw_nan_count": raw_nan_count,
+            "raw_q_nan_count": raw_q_nan_count,
+            "raw_prob_nan_count": raw_prob_nan_count,
+            "arr": None,
+        }
 
     icir, crps = compute_eval_icir_and_crps(ics, ys_l, qs_l, tvs_l)
     n_scored_obs = int(sum(int(tv.sum()) for tv in tvs_l))
@@ -843,7 +957,7 @@ def _train_one_v12_5(
             model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
         )
     if use_adaptive_wsd or hooks is not None:
-        rank_probe = HiddenRankFloorRegularizer().to(device)
+        rank_probe = HiddenRankFloorRegularizer(w_var=0.0, w_cov=0.0).to(device)
     is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
 
     best_val_ic = -1e9
@@ -1020,7 +1134,7 @@ def _train_one_v12_5(
                             and lat_h.ndim >= 2
                             and int(lat_h.shape[0]) >= 4
                         ):
-                            rp_out = rank_probe(lat_h.detach(), valid_mask=y_ok)
+                            rp_out = rank_probe(lat_h.detach(), valid_mask=y_ok, rank_only=True)
                             er_v = rp_out["participation_rank"]
                             er_ok = (
                                 torch.isfinite(er_v)
@@ -1165,7 +1279,9 @@ def _train_one_v12_5(
                 weight_ema.update()
 
             epochs_ran = ep
-            val_r = _eval_moe_split(model, splits["val"], device=device, market=market)
+            val_r = _eval_moe_split(
+                model, splits["val"], device=device, market=market, metrics_only=True
+            )
             val_has_nan = (
                 int(val_r.get("raw_nan_count", 0)) > 0
                 or int(val_r.get("raw_q_nan_count", 0)) > 0
@@ -1361,7 +1477,9 @@ def _train_one_v12_5(
     )
     if use_adaptive_wsd and stop_reason != "paused" and has_swa_candidate:
         with weight_ema.average_parameters():
-            val_ema = _eval_moe_split(model, splits["val"], device=device, market=market)
+            val_ema = _eval_moe_split(
+                model, splits["val"], device=device, market=market, metrics_only=True
+            )
         ema_has_nan = (
             int(val_ema.get("raw_nan_count", 0)) > 0
             or int(val_ema.get("raw_q_nan_count", 0)) > 0

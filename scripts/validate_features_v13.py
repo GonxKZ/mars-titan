@@ -224,8 +224,10 @@ def main(argv: list[str] | None = None) -> int:
         names = available_blocks(ns.data_root, ns.market, verified_only=ns.blocks == "verified")
     else:
         names = [b.strip() for b in ns.blocks.split(",") if b.strip()]
-    transforms = build_block_transforms(ns.market, ns.data_root, names) if names else []
     arm = "v13_continuo_1926" if ns.part == "century" else ns.dataset_arm
+    transforms = (
+        build_block_transforms(ns.market, ns.data_root, names, dataset_arm=arm) if names else []
+    )
     splits = load_v13_splits(ns.market, arm, ns.data_root, transforms=transforms)
     train = splits["train"]
     n_cent = int(splits.get("continuous_century_prepended", 0))

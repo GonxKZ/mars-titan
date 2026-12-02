@@ -528,7 +528,11 @@ if _HAS_TRITON:  # pragma: no cover - compilado únicamente en GPU CUDA con Trit
 
         # Recorte Huber tipado explícitamente al dtype de entrada (sin truncar FP64/FP32)
         d_typed = tl.full([], huber_delta, e.dtype)
-        e_clip = tl.minimum(tl.maximum(e, -d_typed), d_typed)
+        e_clip = tl.minimum(
+            tl.maximum(e, -d_typed, propagate_nan=tl.PropagateNan.ALL),
+            d_typed,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
         m_new = et * m + th * e_clip
         one = tl.full([], 1.0, s.dtype)
         s_new = (one - a) * s + m_new
@@ -585,6 +589,7 @@ def fused_pt1_huber_gate_update(
         use_triton
         and _HAS_TRITON
         and state.is_cuda
+        and all(t.device == state.device for t in (momentum, error, alpha, eta, theta))
         and state.ndim >= 1
         and state.numel() > 0
         and state.shape == momentum.shape
@@ -630,37 +635,38 @@ def fused_pt1_huber_gate_update(
             (n_rows + block_n - 1) // block_n,
             (n_cols + block_d - 1) // block_d,
         )
-        _pt1_huber_update_kernel[grid](
-            s_c,
-            m_c,
-            e_c,
-            a_t,
-            et_t,
-            th_t,
-            out_s,
-            out_m,
-            n_rows,
-            n_cols,
-            int(s_c.stride(0)),
-            int(s_c.stride(1)),
-            s_an,
-            s_ad,
-            s_etn,
-            s_etd,
-            s_thn,
-            s_thd,
-            float(huber_delta),
-            A_BCAST_N=(s_an == 0),
-            A_BCAST_D=(s_ad == 0),
-            ET_BCAST_N=(s_etn == 0),
-            ET_BCAST_D=(s_etd == 0),
-            TH_BCAST_N=(s_thn == 0),
-            TH_BCAST_D=(s_thd == 0),
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            num_warps=num_warps,
-            num_stages=2,
-        )
+        with torch.cuda.device(state.device):
+            _pt1_huber_update_kernel[grid](
+                s_c,
+                m_c,
+                e_c,
+                a_t,
+                et_t,
+                th_t,
+                out_s,
+                out_m,
+                n_rows,
+                n_cols,
+                int(s_c.stride(0)),
+                int(s_c.stride(1)),
+                s_an,
+                s_ad,
+                s_etn,
+                s_etd,
+                s_thn,
+                s_thd,
+                float(huber_delta),
+                A_BCAST_N=(s_an == 0),
+                A_BCAST_D=(s_ad == 0),
+                ET_BCAST_N=(s_etn == 0),
+                ET_BCAST_D=(s_etd == 0),
+                TH_BCAST_N=(s_thn == 0),
+                TH_BCAST_D=(s_thd == 0),
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+                num_stages=2,
+            )
         return out_s.reshape(orig_shape), out_m.reshape(orig_shape)
 
     e_clip = torch.clamp(error, min=-huber_delta, max=huber_delta)

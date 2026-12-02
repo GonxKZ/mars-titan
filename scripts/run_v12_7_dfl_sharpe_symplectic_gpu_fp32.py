@@ -13,6 +13,7 @@ Directly bridges the Loss-Metric Mismatch on CN (`v10_modern_2000`, `v10_continu
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import gc
@@ -85,7 +86,12 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
     build_blackwell_profile,
 )
 
-_V13_ARM = {"v10_modern_2000": "v13_moderno_2000", "v10_continuo_1926": "v13_continuo_1926"}
+_V13_ARM = {
+    "v10_modern_2000": "v13_moderno_2000",
+    "v10_continuo_1926": "v13_continuo_1926",
+    "v14_window_2020_2023": "v14_window_2020_2023",
+    "window_2020_2023": "v14_window_2020_2023",
+}
 _DEFAULT_TRIALS: tuple[tuple[str, str, str], ...] = (
     ("PARETO_APEX", "CN", "v10_modern_2000"),
     ("SYMP_MOE", "CN", "v10_modern_2000"),
@@ -765,6 +771,78 @@ def _eval_v12_7_val_metrics(
     }
 
 
+def _iter_v12_7_epoch_windows_h2d(
+    sessions: Any,
+    device: torch.device,
+    *,
+    window_sessions: int,
+    keys: tuple[str, ...],
+    min_investable: int = 16,
+    max_abs_y: float | None = None,
+) -> Any:
+    """Epoch-lifetime persistent H2D streamer grouping sessions into exact raw windows.
+
+    Maintains a single reader thread, single CUDA copy stream, single pair of events and pinned
+    host slabs across the entire epoch (1x instead of N/window_sessions per epoch). Attaches the
+    raw window index BEFORE `min_investable` filtering and enforces the exact `< 4` raw-tail rule.
+    """
+    n_total = len(sessions)
+    win_sz = int(window_sessions)
+    if win_sz < 4:
+        return
+    tail = n_total % win_sz
+    raw_limit = n_total - tail if tail < 4 else n_total
+    if raw_limit <= 0:
+        return
+
+    def _raw_tagged() -> Any:
+        raw_it = iter(sessions)
+        try:
+            for raw_idx in range(raw_limit):
+                try:
+                    sess = next(raw_it)
+                except StopIteration:
+                    return
+                tagged = dict(sess)
+                tagged["_v127_win_id"] = raw_idx // win_sz
+                yield tagged
+        finally:
+            close_fn = getattr(raw_it, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import _iter_v12_sessions_h2d
+
+    stream_keys = (*keys, "_v127_win_id")
+    h2d_it = _iter_v12_sessions_h2d(
+        _raw_tagged(),
+        device,
+        keys=stream_keys,
+        min_valid=0,
+        min_investable=min_investable,
+        max_abs_y=max_abs_y,
+    )
+    try:
+        sentinel = object()
+        lookahead: list[Any] = [next(h2d_it, sentinel)]
+        while lookahead[0] is not sentinel:
+            cur_wid = int(lookahead[0]["_v127_win_id"])
+
+            def _one_window(_wid: int = cur_wid) -> Any:
+                while lookahead[0] is not sentinel and int(lookahead[0]["_v127_win_id"]) == _wid:
+                    item = lookahead[0]
+                    lookahead[0] = next(h2d_it, sentinel)
+                    yield item
+
+            yield cur_wid, _one_window()
+            while lookahead[0] is not sentinel and int(lookahead[0]["_v127_win_id"]) == cur_wid:
+                lookahead[0] = next(h2d_it, sentinel)
+    finally:
+        close_h2d = getattr(h2d_it, "close", None)
+        if callable(close_h2d):
+            close_h2d()
+
+
 def _train_dfl_model(
     *,
     arch: str,
@@ -798,11 +876,20 @@ def _train_dfl_model(
 
     # v13: every session of the full history, read lazily from the session store; the arm names
     # of the reference loader map one to one onto the v13 arms.
-    arm_tag = dataset_arm
+    arm_tag = _V13_ARM.get(dataset_arm, dataset_arm)
     if splits is not None:
-        arm_tag = str(splits.get("dataset_arm", dataset_arm))
-    elif data_root is not None:
-        arm_tag = _V13_ARM.get(dataset_arm, dataset_arm)
+        supplied_arm = str(splits.get("dataset_arm", arm_tag))
+        supplied_arm = _V13_ARM.get(supplied_arm, supplied_arm)
+        if arm_tag == "v14_window_2020_2023" and supplied_arm != "v14_window_2020_2023":
+            raise ValueError(
+                f"V12.7 split arm mismatch: requested {arm_tag!r}, supplied {supplied_arm!r}"
+            )
+        arm_tag = supplied_arm
+    elif arm_tag == "v14_window_2020_2023" and data_root is None:
+        raise ValueError(
+            "V12.7 fail-closed: v14_window_2020_2023 requires --data-root (v13 calendar store); "
+            "refusing legacy modern 120/120/252 fallback"
+        )
     rid = f"v12_7__DFL_SHARPE_{arch}__{market}__{arm_tag}__s{seed}"
     pre_npz = out_dir / "npz" / market / f"{rid}.npz"
     post_npz = out_dir / "npz" / market / f"{rid}__posttrain_aligned.npz"
@@ -812,9 +899,50 @@ def _train_dfl_model(
     tel_p = out_dir / "telemetry" / f"{rid}.jsonl"
     for d_mk in (ckpt_p.parent, rec_p.parent, tel_p.parent):
         d_mk.mkdir(parents=True, exist_ok=True)
-    # Enforce strict <2024 seal BEFORE any cached-NPZ early return (even when splits is None)!
+
+    # Load and seal splits BEFORE checking cached receipt so split + scaler fingerprints match!
     if splits is not None:
         assert_splits_strictly_pre_2024(splits)
+    elif data_root is not None:
+        from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
+
+        if blocks == "none":
+            transforms: list[Any] = []
+        elif blocks == "verified":
+            transforms = list(build_block_transforms(market, data_root, dataset_arm=arm_tag))
+        else:
+            names = [b.strip() for b in blocks.split(",") if b.strip()]
+            transforms = list(build_block_transforms(market, data_root, names, dataset_arm=arm_tag))
+        splits = load_v13_splits(market, arm_tag, data_root, transforms=transforms)
+        assert_splits_strictly_pre_2024(splits)
+    else:
+        splits = _load_full_unreduced_splits(
+            market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
+        )
+        assert_splits_strictly_pre_2024(splits)
+
+    if arm_tag == "v14_window_2020_2023":
+        from mars_titan.data.dataset_v13 import (
+            WINDOW_2020_TRAIN_START_DAY,
+            WINDOW_2020_VAL_START_DAY,
+        )
+
+        tr_d_attr = getattr(splits["train"], "day_ints", None)
+        tr_days_chk = (
+            np.asarray(tr_d_attr() if callable(tr_d_attr) else tr_d_attr, dtype=np.int64)
+            if tr_d_attr is not None
+            else np.asarray([int(s["day_int"]) for s in splits["train"]], dtype=np.int64)
+        )
+        if (
+            tr_days_chk.size == 0
+            or int(tr_days_chk.min()) < WINDOW_2020_TRAIN_START_DAY
+            or int(tr_days_chk.max()) >= WINDOW_2020_VAL_START_DAY
+        ):
+            raise ValueError(
+                "V12.7 fail-closed: supplied v14_window_2020_2023 train split violates "
+                f"calendar bounds [{WINDOW_2020_TRAIN_START_DAY}, {WINDOW_2020_VAL_START_DAY})"
+            )
+
     if hooks is None and rec_p.is_file() and pre_npz.is_file() and post_npz.is_file():
         assert_npz_strictly_pre_2024(pre_npz)
         assert_npz_strictly_pre_2024(post_npz)
@@ -826,34 +954,43 @@ def _train_dfl_model(
             )
             or 1
         )
-        if cached_fv == int(_V12_7_VAL_SCORE_FORMULA_VERSION):
+        cur_ds_sha = str(splits.get("dataset_sha256", "")).strip()
+        cur_sc_sha = str(splits.get("scaler_sha256", "")).strip()
+        rec_ds_sha = str(cached_rec.get("dataset_sha256", "")).strip()
+        rec_sc_sha = str(cached_rec.get("scaler_sha256", "")).strip()
+        rec_pre_sha = str(cached_rec.get("pre_npz_sha256", "")).strip()
+        rec_post_sha = str(cached_rec.get("post_npz_sha256", "")).strip()
+        cached_arm = _V13_ARM.get(
+            str(cached_rec.get("dataset_arm", "")), str(cached_rec.get("dataset_arm", ""))
+        )
+        cur_blocks = sorted((splits.get("block_layout") or {}).keys())
+        need_scaler_sha = bool(cur_blocks) or (
+            arm_tag == "v14_window_2020_2023" and str(blocks).strip().lower() != "none"
+        )
+        ds_ok = bool(cur_ds_sha) and (rec_ds_sha == cur_ds_sha)
+        sc_ok = (rec_sc_sha == cur_sc_sha) and (bool(cur_sc_sha) if need_scaler_sha else True)
+        arm_ok = cached_arm == arm_tag
+        npz_sha_ok = (
+            bool(rec_pre_sha)
+            and bool(rec_post_sha)
+            and (_sha256_file(pre_npz) == rec_pre_sha)
+            and (_sha256_file(post_npz) == rec_post_sha)
+        )
+        if (
+            cached_fv == int(_V12_7_VAL_SCORE_FORMULA_VERSION)
+            and ds_ok
+            and sc_ok
+            and arm_ok
+            and npz_sha_ok
+        ):
             print(f"[V12.7-DFL][SKIP] {rid} already complete (resume)", flush=True)
             return cached_rec
         print(
-            f"[V12.7-DFL][RESCORE] {rid} cached formula_v={cached_fv} != "
-            f"{_V12_7_VAL_SCORE_FORMULA_VERSION}; refusing stale legacy receipt",
+            f"[V12.7-DFL][RESCORE] {rid} cached mismatch (fv={cached_fv}, ds_ok={ds_ok}, "
+            f"sc_ok={sc_ok}, arm_ok={arm_ok}, npz_sha_ok={npz_sha_ok}); "
+            "refusing stale/mismatched cached receipt",
             flush=True,
         )
-
-    if splits is not None:
-        pass  # sessions already loaded, sealed, and fingerprinted by caller
-    elif data_root is not None:
-        from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
-
-        if blocks == "none":
-            transforms: list[Any] = []
-        elif blocks == "verified":
-            transforms = list(build_block_transforms(market, data_root))
-        else:
-            names = [b.strip() for b in blocks.split(",") if b.strip()]
-            transforms = list(build_block_transforms(market, data_root, names))
-        splits = load_v13_splits(market, arm_tag, data_root, transforms=transforms)
-        assert_splits_strictly_pre_2024(splits)
-    else:
-        splits = _load_full_unreduced_splits(
-            market=market, dataset_arm=dataset_arm, phase2_dir=phase2_dir
-        )
-        assert_splits_strictly_pre_2024(splits)
     s0 = splits["train"][0]
     d_in = int(_extract_session_x(s0, torch.device("cpu")).shape[-1])
     mac0 = _extract_macro(s0, torch.device("cpu"))
@@ -946,7 +1083,6 @@ def _train_dfl_model(
     from run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32 import (
         _V12_H2D_KEYS,
         _count_investable_train_sessions,
-        _iter_v12_sessions_h2d,
     )
 
     train_s = splits["train"]
@@ -987,7 +1123,7 @@ def _train_dfl_model(
             model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
         )
     if use_adaptive_wsd or hooks is not None:
-        rank_probe = HiddenRankFloorRegularizer().to(device)
+        rank_probe = HiddenRankFloorRegularizer(w_var=0.0, w_cov=0.0).to(device)
     is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
 
     v14_flags: dict[str, Any] = {
@@ -1272,135 +1408,138 @@ def _train_dfl_model(
             step_in_ep = 0
             dfl_prev_state: _DFLCarryState | None = None
 
-            # Strictly chronological contiguous windows carrying detached pre-window holdings!
-            for start in range(0, n_tr, window_sessions):
-                chunk = train_s[start : start + window_sessions]
-                if len(chunk) < 4:
-                    continue
-                opt.zero_grad(set_to_none=True)
-                moe_acc.reset()
-                w_preds, w_ys, w_aids, w_exps, w_inv_masks, w_target_masks = [], [], [], [], [], []
-                tl_acc = []
-                gib_acc = []
-                huber_acc = []
-                scale_acc = []
-                prob_acc = []
-                win_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
-                win_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
-                win_er_sum = torch.zeros((), device=device, dtype=torch.float32)
-                win_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
-
-                # Decision-time `min_investable=16` filter ONLY (zero future-label dropping!)
-                for sess in _iter_v12_sessions_h2d(
-                    chunk,
+            # Strictly chronological contiguous windows streamed via 1 epoch-lifetime H2D pipeline!
+            with contextlib.closing(
+                _iter_v12_7_epoch_windows_h2d(
+                    train_s,
                     device,
+                    window_sessions=window_sessions,
                     keys=v127_keys,
-                    min_valid=0,
                     min_investable=16,
                     max_abs_y=max_abs_y,
-                ):
-                    x = _extract_session_x(sess, device)
-                    mac = _extract_macro(sess, device)
-                    y1 = sess["target_returns"][:, 0].to(
-                        device=device, dtype=torch.float32, non_blocking=True
-                    )
-                    hm = sess.get("horizon_mask")
-                    y_ok = torch.isfinite(y1)
-                    if max_abs_y is not None:
-                        y_ok = y_ok & (y1.abs() <= max_abs_y)
-                    if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
-                        y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
-                    tv_m = sess.get("target_valid_mask")
-                    if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
-                        y_ok = y_ok & tv_m.to(
-                            device=device, dtype=torch.bool, non_blocking=True
-                        ).reshape(-1)
-                    inv_s = sess.get("is_investable_liq")
-                    if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == int(y1.shape[0]):
-                        inv_ok = inv_s.to(
-                            device=device, dtype=torch.bool, non_blocking=True
-                        ).reshape(-1)
-                    else:
-                        inv_ok = torch.ones_like(y_ok, dtype=torch.bool)
-                    y1_tr = (
-                        torch.where(y_ok, y1, 0.0)
-                        if vol_equivariant_tail
-                        else torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
-                    )
-                    sv = (
-                        extract_realized_vol_tensor(sess, device, expected_len=int(y1.shape[0]))
-                        if vol_equivariant_tail
-                        else None
-                    )
-                    with (
-                        torch.amp.autocast(device_type=device.type, enabled=False),
-                        moe_acc.capture_forward(),
-                    ):
-                        out = model(x, macro=mac)
-                    tl = crit(out, y1_tr, mask=y_ok, sigma_vol=sv)
-                    tl_acc.append(tl)
-                    gib_acc.append(out["gib_loss"])
-                    if use_pre_cal:
-                        pcal = crit.pre_calibration_losses(out, y1_tr, mask=y_ok, sigma_vol=sv)
-                        scale_acc.append(pcal["scale_loss"])
-                        prob_acc.append(pcal["prob_loss"])
-                    # Zero-sync masked Huber anchor (scale-equivariant standardized when enabled)
-                    y_ok_f = y_ok.to(dtype=torch.float32)
-                    huber_el = crit.point_huber_loss_per_row(out["y_hat"], y1_tr, sv)
-                    huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
-                    if use_adaptive_wsd or hooks is not None:
-                        with torch.no_grad():
-                            p_det = deployed_cross_sectional_alpha(out).detach().float()
-                            ic_v, act_v = _cross_sectional_rank_ic_tensor(
-                                p_det.unsqueeze(0),
-                                y1_tr.detach().float().unsqueeze(0),
-                                valid_mask=y_ok.unsqueeze(0),
-                            )
-                            act_f = act_v.to(dtype=torch.float32).sum()
-                            win_ic_sum = win_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                            win_ic_cnt = win_ic_cnt + act_f
-                            lat_h = out.get("latent_h")
-                            if (
-                                rank_probe is not None
-                                and isinstance(lat_h, torch.Tensor)
-                                and lat_h.ndim >= 2
-                                and int(lat_h.shape[0]) >= 4
-                            ):
-                                rp_out = rank_probe(lat_h.detach(), valid_mask=inv_ok)
-                                er_v = rp_out["participation_rank"]
-                                er_ok = (
-                                    torch.isfinite(er_v)
-                                    & (er_v >= 0.0)
-                                    & (rp_out["active_rows"] >= 4.0)
-                                )
-                                win_er_sum = win_er_sum + torch.where(er_ok, er_v, 0.0)
-                                win_er_cnt = win_er_cnt + er_ok.to(dtype=torch.float32)
-                    w_preds.append(differentiable_deployed_direction(out))
-                    w_ys.append(y1_tr)
-                    w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
-                    w_exps.append(
-                        sess["exposures"].to(device=device, dtype=torch.float32, non_blocking=True)
-                    )
-                    # Decision-time `inv_ok` forms holdings; future `y_ok` scores realized returns!
-                    w_inv_masks.append(inv_ok)
-                    w_target_masks.append(y_ok)
-
-                if len(w_preds) < 3:
+                )
+            ) as epoch_windows:
+                for _win_id, window_iter in epoch_windows:
+                    opt.zero_grad(set_to_none=True)
                     moe_acc.reset()
-                    continue
-                if w_dfl_eff > 0.0:
-                    dfl_out, next_dfl_state = _forward_dfl_window_with_carry(
-                        dfl,
-                        w_preds,
-                        w_ys,
-                        w_aids,
-                        w_exps,
-                        w_inv_masks,
-                        target_masks=w_target_masks,
-                        prev_state=dfl_prev_state,
+                    w_preds, w_ys, w_aids, w_exps, w_inv_masks, w_target_masks = (
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
                     )
-                else:
-                    with torch.no_grad():
+                    tl_acc = []
+                    gib_acc = []
+                    huber_acc = []
+                    scale_acc = []
+                    prob_acc = []
+                    win_ic_sum = torch.zeros((), device=device, dtype=torch.float32)
+                    win_ic_cnt = torch.zeros((), device=device, dtype=torch.float32)
+                    win_er_sum = torch.zeros((), device=device, dtype=torch.float32)
+                    win_er_cnt = torch.zeros((), device=device, dtype=torch.float32)
+
+                    # Decision-time `min_investable=16` filter ONLY (zero future-label dropping!)
+                    for sess in window_iter:
+                        x = _extract_session_x(sess, device)
+                        mac = _extract_macro(sess, device)
+                        y1 = sess["target_returns"][:, 0].to(
+                            device=device, dtype=torch.float32, non_blocking=True
+                        )
+                        hm = sess.get("horizon_mask")
+                        y_ok = torch.isfinite(y1)
+                        if max_abs_y is not None:
+                            y_ok = y_ok & (y1.abs() <= max_abs_y)
+                        if isinstance(hm, torch.Tensor) and int(hm.shape[0]) == int(y1.shape[0]):
+                            y_ok = y_ok & (hm[:, 0].to(device=device, non_blocking=True) > 0.5)
+                        tv_m = sess.get("target_valid_mask")
+                        if isinstance(tv_m, torch.Tensor) and int(tv_m.numel()) == int(y1.shape[0]):
+                            y_ok = y_ok & tv_m.to(
+                                device=device, dtype=torch.bool, non_blocking=True
+                            ).reshape(-1)
+                        inv_s = sess.get("is_investable_liq")
+                        if isinstance(inv_s, torch.Tensor) and int(inv_s.numel()) == int(
+                            y1.shape[0]
+                        ):
+                            inv_ok = inv_s.to(
+                                device=device, dtype=torch.bool, non_blocking=True
+                            ).reshape(-1)
+                        else:
+                            inv_ok = torch.ones_like(y_ok, dtype=torch.bool)
+                        y1_tr = (
+                            torch.where(y_ok, y1, 0.0)
+                            if vol_equivariant_tail
+                            else torch.where(y_ok, y1.clamp(-0.50, 0.50), 0.0)
+                        )
+                        sv = (
+                            extract_realized_vol_tensor(sess, device, expected_len=int(y1.shape[0]))
+                            if vol_equivariant_tail
+                            else None
+                        )
+                        with (
+                            torch.amp.autocast(device_type=device.type, enabled=False),
+                            moe_acc.capture_forward(),
+                        ):
+                            out = model(x, macro=mac)
+                        tl = crit(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                        tl_acc.append(tl)
+                        gib_acc.append(out["gib_loss"])
+                        if use_pre_cal:
+                            pcal = crit.pre_calibration_losses(out, y1_tr, mask=y_ok, sigma_vol=sv)
+                            scale_acc.append(pcal["scale_loss"])
+                            prob_acc.append(pcal["prob_loss"])
+                        # Zero-sync masked Huber anchor (standardized when enabled)
+                        y_ok_f = y_ok.to(dtype=torch.float32)
+                        huber_el = crit.point_huber_loss_per_row(out["y_hat"], y1_tr, sv)
+                        huber_acc.append((huber_el * y_ok_f).sum() / y_ok_f.sum().clamp_min(1.0))
+                        if use_adaptive_wsd or hooks is not None:
+                            with torch.no_grad():
+                                p_det = deployed_cross_sectional_alpha(out).detach().float()
+                                ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                                    p_det.unsqueeze(0),
+                                    y1_tr.detach().float().unsqueeze(0),
+                                    valid_mask=y_ok.unsqueeze(0),
+                                )
+                                act_f = act_v.to(dtype=torch.float32).sum()
+                                win_ic_sum = (
+                                    win_ic_sum + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                                )
+                                win_ic_cnt = win_ic_cnt + act_f
+                                lat_h = out.get("latent_h")
+                                if (
+                                    rank_probe is not None
+                                    and isinstance(lat_h, torch.Tensor)
+                                    and lat_h.ndim >= 2
+                                    and int(lat_h.shape[0]) >= 4
+                                ):
+                                    rp_out = rank_probe(
+                                        lat_h.detach(), valid_mask=inv_ok, rank_only=True
+                                    )
+                                    er_v = rp_out["participation_rank"]
+                                    er_ok = (
+                                        torch.isfinite(er_v)
+                                        & (er_v >= 0.0)
+                                        & (rp_out["active_rows"] >= 4.0)
+                                    )
+                                    win_er_sum = win_er_sum + torch.where(er_ok, er_v, 0.0)
+                                    win_er_cnt = win_er_cnt + er_ok.to(dtype=torch.float32)
+                        w_preds.append(differentiable_deployed_direction(out))
+                        w_ys.append(y1_tr)
+                        w_aids.append(sess["asset_ids"].to(device=device, non_blocking=True))
+                        w_exps.append(
+                            sess["exposures"].to(
+                                device=device, dtype=torch.float32, non_blocking=True
+                            )
+                        )
+                        # Decision-time `inv_ok` forms holdings; future `y_ok` scores returns!
+                        w_inv_masks.append(inv_ok)
+                        w_target_masks.append(y_ok)
+
+                    if len(w_preds) < 3:
+                        moe_acc.reset()
+                        continue
+                    if w_dfl_eff > 0.0:
                         dfl_out, next_dfl_state = _forward_dfl_window_with_carry(
                             dfl,
                             w_preds,
@@ -1411,85 +1550,99 @@ def _train_dfl_model(
                             target_masks=w_target_masks,
                             prev_state=dfl_prev_state,
                         )
-                mean_tl = torch.stack(tl_acc).mean(dim=0)
-                loss_mt = famo.combine_losses(mean_tl)
-                huber_mean = torch.stack(huber_acc).mean()
-                gib_mean = torch.stack(gib_acc).mean()
-                loss_tot = loss_mt + 2.0 * huber_mean + 0.005 * gib_mean
-                if w_dfl_eff > 0.0:
-                    loss_tot = loss_tot + w_dfl_eff * dfl_out["loss"]
-                loss_comps: dict[str, Any] = {
-                    "task_losses": mean_tl,
-                    "dfl_loss": dfl_out["loss"],
-                    "huber_anchor": huber_mean,
-                    "gib_loss": gib_mean,
-                }
-                if use_pre_cal and scale_acc:
-                    sc_mean = torch.stack(scale_acc).mean()
-                    pr_mean = torch.stack(prob_acc).mean()
-                    loss_tot = loss_tot + sc_mean + pr_mean
-                    if pre_scale_align:
-                        loss_comps["scale_align"] = sc_mean
-                    if pre_proper_prob_head:
-                        loss_comps["proper_prob"] = pr_mean
-                if hooks is not None:
-                    hooks.on_loss("train", loss_tot, loss_comps)
-                loss_tot.backward()
-                g_norm = clip_grad_norm_decoupled(model, 1.0)
-                loss_ok_t = (
-                    torch.isfinite(loss_tot.detach()).all()
-                    & torch.isfinite(mean_tl.detach()).all()
-                    & torch.isfinite(huber_mean.detach()).all()
-                    & torch.isfinite(gib_mean.detach()).all()
-                )
-                if w_dfl_eff > 0.0:
-                    loss_ok_t = loss_ok_t & torch.isfinite(dfl_out["loss"].detach()).all()
-                g_ok_t = (
-                    torch.isfinite(g_norm.detach()).all()
-                    if isinstance(g_norm, torch.Tensor)
-                    else torch.full(
-                        (), math.isfinite(float(g_norm)), device=device, dtype=torch.bool
+                    else:
+                        with torch.no_grad():
+                            dfl_out, next_dfl_state = _forward_dfl_window_with_carry(
+                                dfl,
+                                w_preds,
+                                w_ys,
+                                w_aids,
+                                w_exps,
+                                w_inv_masks,
+                                target_masks=w_target_masks,
+                                prev_state=dfl_prev_state,
+                            )
+                    mean_tl = torch.stack(tl_acc).mean(dim=0)
+                    loss_mt = famo.combine_losses(mean_tl)
+                    huber_mean = torch.stack(huber_acc).mean()
+                    gib_mean = torch.stack(gib_acc).mean()
+                    loss_tot = loss_mt + 2.0 * huber_mean + 0.005 * gib_mean
+                    if w_dfl_eff > 0.0:
+                        loss_tot = loss_tot + w_dfl_eff * dfl_out["loss"]
+                    loss_comps: dict[str, Any] = {
+                        "task_losses": mean_tl,
+                        "dfl_loss": dfl_out["loss"],
+                        "huber_anchor": huber_mean,
+                        "gib_loss": gib_mean,
+                    }
+                    if use_pre_cal and scale_acc:
+                        sc_mean = torch.stack(scale_acc).mean()
+                        pr_mean = torch.stack(prob_acc).mean()
+                        loss_tot = loss_tot + sc_mean + pr_mean
+                        if pre_scale_align:
+                            loss_comps["scale_align"] = sc_mean
+                        if pre_proper_prob_head:
+                            loss_comps["proper_prob"] = pr_mean
+                    if hooks is not None:
+                        hooks.on_loss("train", loss_tot, loss_comps)
+                    loss_tot.backward()
+                    g_norm = clip_grad_norm_decoupled(model, 1.0)
+                    loss_ok_t = (
+                        torch.isfinite(loss_tot.detach()).all()
+                        & torch.isfinite(mean_tl.detach()).all()
+                        & torch.isfinite(huber_mean.detach()).all()
+                        & torch.isfinite(gib_mean.detach()).all()
                     )
-                )
-                step_ok = bool((loss_ok_t & g_ok_t).item())
-                if step_ok:
-                    if conv_ctrl is not None:
-                        if conv_ctrl.in_warmdown:
-                            conv_ctrl.step_warmdown_optimizer(
-                                opt,
-                                step_in_warmdown=wd_step_cur,
-                                total_warmdown_steps=wd_total_steps,
-                            )
-                            wd_step_cur += 1
-                        elif ep == 1:
-                            conv_ctrl.apply_linear_warmup_to_optimizer(
-                                opt, step_in_warmup=step_in_ep, total_warmup_steps=warmup_steps_ep1
-                            )
-                    opt.step()
-                    dfl_prev_state = next_dfl_state
-                    if moe_acc.has_moe_layers:
-                        moe_acc.step_and_reset(step_ok=True)
-                    if weight_ema is not None and not is_cpu_swa:
-                        weight_ema.update(step_idx=opt_steps_done)
-                    opt_steps_done += 1
-                    step_in_ep += 1
-                    if use_adaptive_wsd or hooks is not None:
-                        ep_ic_sum = ep_ic_sum + win_ic_sum
-                        ep_ic_cnt = ep_ic_cnt + win_ic_cnt
-                        ep_er_sum = ep_er_sum + win_er_sum
-                        ep_er_cnt = ep_er_cnt + win_er_cnt
-                    ep_loss_t.append(loss_tot.detach().float())
-                    ep_dfl_t.append(dfl_out["loss"].detach().float())
-                    ep_gnorm_t.append(g_norm.detach().float())
-                    ep_to_t.append(dfl_out["mean_turnover"].detach().float())
-                    mean_tl_det = mean_tl.detach()
-                    if bool(torch.isfinite(mean_tl_det).all()):
-                        famo.update_logits(mean_tl_det)
-                else:
-                    opt.zero_grad(set_to_none=True)
-                    if moe_acc.has_moe_layers:
-                        moe_acc.reset()
-                    ep_skipped += 1
+                    if w_dfl_eff > 0.0:
+                        loss_ok_t = loss_ok_t & torch.isfinite(dfl_out["loss"].detach()).all()
+                    g_ok_t = (
+                        torch.isfinite(g_norm.detach()).all()
+                        if isinstance(g_norm, torch.Tensor)
+                        else torch.full(
+                            (), math.isfinite(float(g_norm)), device=device, dtype=torch.bool
+                        )
+                    )
+                    step_ok = bool((loss_ok_t & g_ok_t).item())
+                    if step_ok:
+                        if conv_ctrl is not None:
+                            if conv_ctrl.in_warmdown:
+                                conv_ctrl.step_warmdown_optimizer(
+                                    opt,
+                                    step_in_warmdown=wd_step_cur,
+                                    total_warmdown_steps=wd_total_steps,
+                                )
+                                wd_step_cur += 1
+                            elif ep == 1:
+                                conv_ctrl.apply_linear_warmup_to_optimizer(
+                                    opt,
+                                    step_in_warmup=step_in_ep,
+                                    total_warmup_steps=warmup_steps_ep1,
+                                )
+                        opt.step()
+                        dfl_prev_state = next_dfl_state
+                        if moe_acc.has_moe_layers:
+                            moe_acc.step_and_reset(step_ok=True)
+                        if weight_ema is not None and not is_cpu_swa:
+                            weight_ema.update(step_idx=opt_steps_done)
+                        opt_steps_done += 1
+                        step_in_ep += 1
+                        if use_adaptive_wsd or hooks is not None:
+                            ep_ic_sum = ep_ic_sum + win_ic_sum
+                            ep_ic_cnt = ep_ic_cnt + win_ic_cnt
+                            ep_er_sum = ep_er_sum + win_er_sum
+                            ep_er_cnt = ep_er_cnt + win_er_cnt
+                        ep_loss_t.append(loss_tot.detach().float())
+                        ep_dfl_t.append(dfl_out["loss"].detach().float())
+                        ep_gnorm_t.append(g_norm.detach().float())
+                        ep_to_t.append(dfl_out["mean_turnover"].detach().float())
+                        mean_tl_det = mean_tl.detach()
+                        if bool(torch.isfinite(mean_tl_det).all()):
+                            famo.update_logits(mean_tl_det)
+                    else:
+                        opt.zero_grad(set_to_none=True)
+                        if moe_acc.has_moe_layers:
+                            moe_acc.reset()
+                        ep_skipped += 1
 
             if step_in_ep > 0:
                 actual_steps_per_epoch = int(step_in_ep)
@@ -1803,7 +1956,7 @@ def _train_dfl_model(
         "val_score_formula_version": int(_V12_7_VAL_SCORE_FORMULA_VERSION),
         "arch": arch,
         "market": market,
-        "dataset_arm": dataset_arm,
+        "dataset_arm": arm_tag,
         "params_m": n_params_m,
         "best_val_ic": round(best_val_ic, 5),
         "best_val_score": round(
@@ -1822,6 +1975,7 @@ def _train_dfl_model(
         "train_rows": int(n_obs),
         "input_dim": int(d_in),
         "dataset_sha256": str(splits.get("dataset_sha256", "")),
+        "scaler_sha256": str(splits.get("scaler_sha256", "")),
         "enrichment_mode": str(splits.get("enrichment_mode", "")),
         "blocks": sorted((splits.get("block_layout") or {}).keys()),
         "purge_sessions": splits.get("purge_sessions"),

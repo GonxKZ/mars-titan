@@ -92,7 +92,7 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         compute_capability=(12, 1),
         sm_count=48,
         max_dynamic_smem_bytes=MAX_DYNAMIC_SMEM_BYTES_SM12X,
-        l2_cache_mb=32.0,
+        l2_cache_mb=24.0,
         memory_gb=128.0,
         bandwidth_gbs=273.0,
         fp32_ieee_tflops=31.0,
@@ -5048,7 +5048,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_split_p1a_autotuned(
@@ -5084,7 +5084,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_split_p1b_autotuned(
@@ -5122,7 +5122,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_split_p2_autotuned(
@@ -5164,7 +5164,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_split_p3_autotuned(
@@ -5206,7 +5206,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_bwd_split_p1_autotuned(
@@ -5254,7 +5254,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_bwd_split_p2_autotuned(
@@ -5312,7 +5312,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
     @triton.autotune(
         configs=_K3_SPLIT_BLACKWELL_AUTOTUNE_CONFIGS,
-        key=["n_slices", "n_cols", "split_n"],
+        key=["n_slices", "split_n"],
     )
     @triton.jit
     def _xsec_robust_bwd_split_p3_autotuned(
@@ -9024,7 +9024,6 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
     ):
         """Single-pass SRAM overflow-proof & NaN-safe strict-FP32/FP64 RMSNorm (0 `h_hat` write)."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
         row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_D).to(tl.int64)
         mask = offs < dim
@@ -9033,12 +9032,11 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         eps_t = tl.full([], eps, ACC_DTYPE)
-        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
         inv_dim = one / tl.full([], dim, ACC_DTYPE)
 
         x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
         x_acc = x_raw.to(ACC_DTYPE)
-        is_fin = tl.abs(x_acc) < lim_t
+        is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
         x_clean = tl.where(mask & is_fin, x_acc, zero)
 
         row_scale = tl.maximum(tl.max(tl.abs(x_clean), axis=0), one)
@@ -9081,14 +9079,12 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
     ):
         """Tiled overflow-proof & NaN-safe strict-FP32/FP64 RMSNorm (`2048 < dim <= 8192`)."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
         row = tl.program_id(0).to(tl.int64)
         row_base = row * dim
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         eps_t = tl.full([], eps, ACC_DTYPE)
-        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
         inv_dim = one / tl.full([], dim, ACC_DTYPE)
 
         # Pass 1: online max-rescaled sum-of-squares (single scan, 100% overflow-proof)
@@ -9099,7 +9095,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             mask = offs < dim
             x_raw = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0)
             x_acc = x_raw.to(ACC_DTYPE)
-            is_fin = tl.abs(x_acc) < lim_t
+            is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
             x_clean = tl.where(mask & is_fin, x_acc, zero)
             tile_max = tl.max(tl.abs(x_clean), axis=0)
             new_scale = tl.maximum(row_scale, tile_max)
@@ -9128,7 +9124,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                 x_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
             )
             x_acc = x_raw.to(ACC_DTYPE)
-            is_fin = tl.abs(x_acc) < lim_t
+            is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
             x_clean = tl.where(mask & is_fin, x_acc, zero)
             h_hat = (x_clean / row_scale) * rstd_s
             if HAS_GAMMA:
@@ -9165,14 +9161,12 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
     ):
         """Single-pass SRAM exact strict-FP32/FP64 RMSNorm bwd (reg `h_hat` + Kahan `dgamma`)."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
         pid = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_D).to(tl.int64)
         mask = offs < dim
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
-        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
         inv_dim = one / tl.full([], dim, ACC_DTYPE)
 
         if HAS_GAMMA:
@@ -9185,7 +9179,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             base = row * dim + offs
             x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
             x_acc = x_raw.to(ACC_DTYPE)
-            is_fin = tl.abs(x_acc) < lim_t
+            is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
             x_clean = tl.where(mask & is_fin, x_acc, zero)
             dy_acc = tl.load(dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(
                 ACC_DTYPE
@@ -9218,7 +9212,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                 base = row * dim + offs
                 x_raw = tl.load(x_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first")
                 x_acc = x_raw.to(ACC_DTYPE)
-                is_fin = tl.abs(x_acc) < lim_t
+                is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
                 x_clean = tl.where(mask & is_fin, x_acc, zero)
                 dy_acc = tl.load(
                     dy_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first"
@@ -9274,12 +9268,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
     ):
         """Tiled strict-FP32/FP64 RMSNorm backward for `2048 < dim <= 8192` + L1 Kahan `dgamma`."""
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        INF_LIM: tl.constexpr = 1.7976931e308 if IS_FP64 else 3.4028234e38
         pid = tl.program_id(0).to(tl.int64)
 
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
-        lim_t = tl.full([], INF_LIM, ACC_DTYPE)
         inv_dim = one / tl.full([], dim, ACC_DTYPE)
 
         if not NEED_DGAMMA:
@@ -9305,7 +9297,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                     mask = offs < dim
                     x_raw = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0)
                     x_acc = x_raw.to(ACC_DTYPE)
-                    is_fin = tl.abs(x_acc) < lim_t
+                    is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
                     x_clean = tl.where(mask & is_fin, x_acc, zero)
                     dy_acc = tl.load(dy_ptr + row_base + offs, mask=mask, other=0.0).to(ACC_DTYPE)
                     h_hat = (x_clean / row_scale) * rstd_s
@@ -9327,7 +9319,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                     x_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
                 )
                 x_acc = x_raw.to(ACC_DTYPE)
-                is_fin = tl.abs(x_acc) < lim_t
+                is_fin = (x_acc == x_acc) & (tl.abs(x_acc) != float("inf"))
                 x_clean = tl.where(mask & is_fin, x_acc, zero)
                 dy_acc = tl.load(
                     dy_ptr + row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"

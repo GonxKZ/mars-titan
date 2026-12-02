@@ -284,8 +284,8 @@ if HAS_FUSED_OPT_TRITON:
         sc_bcm_inv_ptr,
         sc_bcv_sqrt_inv_ptr,
         sc_c_ptr,
-        log_beta_m_f64,
-        log_beta2_f64,
+        log_beta_m_f64: tl.float64,
+        log_beta2_f64: tl.float64,
         HAS_FOUND_INF: tl.constexpr,
         HAS_EXT_OK: tl.constexpr,
         BLOCK_P: tl.constexpr,
@@ -434,7 +434,7 @@ if HAS_FUSED_OPT_TRITON:
 
         if USE_CAUTIOUS:
             phi = mask & ((u_raw * g_eff) > 0.0)
-            tl.atomic_add(phi_sum_ptr + tid, tl.sum(phi.to(tl.float32), axis=0))
+            tl.atomic_add(phi_sum_ptr + tid, tl.sum(phi.to(tl.int32), axis=0))
         else:
             p_ptr = tl.cast(tl.load(p_ptrs_ptr + tid), tl.pointer_type(tl.float32))
             z_ptr = tl.cast(tl.load(z_ptrs_ptr + tid), tl.pointer_type(tl.float32))
@@ -520,8 +520,10 @@ if HAS_FUSED_OPT_TRITON:
         bc_v_sqrt_inv = tl.load(sc_bcv_sqrt_inv_ptr + tid)
         u_raw = (m_new * bc_m_inv) / (tl.sqrt(v_new) * bc_v_sqrt_inv + eps)
 
-        phi_sum = tl.load(phi_sum_ptr + tid)
-        scale_phi = tl.minimum(n.to(tl.float32) / tl.maximum(phi_sum, 1.0), max_scale)
+        phi_sum = tl.load(phi_sum_ptr + tid).to(tl.float64)
+        scale_phi = tl.minimum(
+            (n.to(tl.float64) / tl.maximum(phi_sum, 1.0)).to(tl.float32), max_scale
+        )
         u_eff = tl.where((u_raw * g_eff) > 0.0, u_raw * scale_phi, 0.0)
 
         z_prev = tl.load(z_ptr + offs, mask=mask, other=0.0)
@@ -636,8 +638,8 @@ if HAS_FUSED_OPT_TRITON:
         sc_bc2_ptr,
         sc_wd_fac_ptr,
         sc_neg_lr_bc1_ptr,
-        log_b1_f64,
-        log_b2_f64,
+        log_b1_f64: tl.float64,
+        log_b2_f64: tl.float64,
         HAS_FOUND_INF: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ) -> None:
@@ -772,7 +774,7 @@ if HAS_FUSED_OPT_TRITON:
         tl.store(m_ptr + offs, m_new, mask=mask)
 
         pos = mask & ((m_new * g) > 0.0)
-        tl.atomic_add(pos_cnt_ptr + tid, tl.sum(pos.to(tl.float32), axis=0))
+        tl.atomic_add(pos_cnt_ptr + tid, tl.sum(pos.to(tl.int32), axis=0))
 
         if tl.load(is_fact_ptr + tid) == 0:
             v_ptr = tl.cast(tl.load(v_ptrs_ptr + tid), tl.pointer_type(tl.float32))
@@ -820,8 +822,8 @@ if HAS_FUSED_OPT_TRITON:
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
         m = tl.load(m_ptr + offs, mask=mask, other=0.0)
 
-        pos_cnt = tl.load(pos_cnt_ptr + tid)
-        c_scale = tl.maximum(pos_cnt / tl.maximum(n.to(tl.float32), 1.0), 1e-3)
+        pos_cnt = tl.load(pos_cnt_ptr + tid).to(tl.float64)
+        c_scale = tl.maximum((pos_cnt / tl.maximum(n.to(tl.float64), 1.0)).to(tl.float32), 1e-3)
         wd_fac = tl.load(sc_wd_fac_ptr + tid)
         neg_lr_bc1 = tl.load(sc_neg_lr_bc1_ptr + tid)
 
@@ -935,7 +937,7 @@ def _build_cog_topo(
         tile_off=_i32(tile_offs),
         hp_dev=torch.empty((4, n_groups), dtype=torch.float32, device=dev),
         red_f64=torch.empty((3, n_t), dtype=torch.float64, device=dev),
-        phi_sum=torch.empty((n_t,), dtype=torch.float32, device=dev),
+        phi_sum=torch.empty((n_t,), dtype=torch.int32, device=dev),
         global_bad=torch.empty((1,), dtype=torch.int32, device=dev),
         g_ok_buf=torch.empty((1,), dtype=torch.int32, device=dev),
         dummy_scalar=torch.zeros((1,), dtype=torch.int32, device=dev),
@@ -1002,6 +1004,8 @@ def fused_cautious_orthograd_step_triton(
             raise ValueError(f"group_ids entries must be strict integers, got {gid!r}")
         if int(gid) < 0 or int(gid) >= n_g:
             raise ValueError(f"group_ids contains out-of-range index {gid!r} for n_groups={n_g}")
+    if n_t == 0:
+        return
 
     topo_key = (
         dev,
@@ -1350,7 +1354,7 @@ def _build_fcaw_topo(
         p_bad=torch.empty((n_t,), dtype=torch.int32, device=dev),
         p_ok=torch.empty((n_t,), dtype=torch.int32, device=dev),
         gg_f64=torch.empty((n_t,), dtype=torch.float64, device=dev),
-        pos_cnt=torch.empty((n_t,), dtype=torch.float32, device=dev),
+        pos_cnt=torch.empty((n_t,), dtype=torch.int32, device=dev),
         scalars=torch.empty((3, n_t), dtype=torch.float32, device=dev),
         g2_row_acc=torch.empty((max(tot_m, 1),), dtype=torch.float32, device=dev),
         g2_col_acc=torch.empty((max(tot_k, 1),), dtype=torch.float32, device=dev),
@@ -1397,6 +1401,8 @@ def fused_factored_cautious_adamw_step_triton(
             raise ValueError(f"group_ids entries must be strict integers, got {gid!r}")
         if int(gid) < 0 or int(gid) >= n_g:
             raise ValueError(f"group_ids contains out-of-range index {gid!r} for n_groups={n_g}")
+    if n_t == 0:
+        return
 
     topo_key = (
         dev,

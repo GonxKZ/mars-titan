@@ -22,6 +22,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -550,8 +551,10 @@ class WatcherConfig:
             r"^[A-Za-z0-9][A-Za-z0-9-]{0,15}$", self.session_prefix
         ):
             raise ValueError("session_prefix must match [A-Za-z0-9][A-Za-z0-9-]{0,15}")
-        if self.new_retry_seconds < 300:
-            raise ValueError("new_retry_seconds must be at least 300 (no rapid allocation retries)")
+        if not math.isfinite(self.new_retry_seconds) or self.new_retry_seconds < 180:
+            raise ValueError(
+                "new_retry_seconds must be a finite number >= 180 (no rapid allocation retries)"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2067,7 +2070,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--new-retry-seconds",
         type=float,
         default=900.0,
-        help="pause after a refused allocation (steady pace; never below 300)",
+        help="pause after a refused allocation (steady pace; never below 180)",
     )
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--dry-run-complete-hours", type=float, default=48.0)

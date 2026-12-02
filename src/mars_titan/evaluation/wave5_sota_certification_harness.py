@@ -91,22 +91,22 @@ def validate_seal_and_market(
     market: str,
     *,
     sealed_epoch_day: int = SEALED_HOLDOUT_EPOCH_DAY,
-) -> None:
-    """Enforce FM-8 market separation and strict pre-2024 holdout seal."""
+) -> np.ndarray | None:
+    """Enforce FM-8 market separation and strict pre-2024 holdout seal (fail-closed)."""
     if market not in VALID_MARKETS:
         raise MarketSeparationViolationError(
             f"Invalid market {market!r}; must be strictly one of {VALID_MARKETS} (FM-8)."
         )
     if days is None:
-        return
-    arr = np.asarray(days, dtype=np.int64)
-    if arr.size == 0:
-        return
-    max_day = int(np.max(arr))
-    if max_day >= sealed_epoch_day:
-        raise SealedHoldoutViolationError(
-            f"Sealed 2024+ holdout violation: max epoch_day={max_day} >= {sealed_epoch_day}."
-        )
+        return None
+    from mars_titan.models.mmarrs.pareto_v12_sota import coerce_strict_pre2024_epoch_days
+
+    return coerce_strict_pre2024_epoch_days(
+        days,
+        day_limit=sealed_epoch_day,
+        exc_cls=SealedHoldoutViolationError,
+        context=f"market={market}",
+    )
 
 
 def _json_clean(obj: Any) -> Any:
@@ -427,9 +427,7 @@ def _simulate_session_portfolio(
                 ex_w = np.array([prev_w_by_id[a] for a in ex_ids], dtype=np.float64)
                 ex_dw = np.abs(ex_w)
                 ex_sell = np.maximum(ex_w, 0.0)
-                ex_vol = np.array(
-                    [prev_vol_by_id.get(a, 0.02) for a in ex_ids], dtype=np.float64
-                )
+                ex_vol = np.array([prev_vol_by_id.get(a, 0.02) for a in ex_ids], dtype=np.float64)
                 ex_adv = np.maximum(
                     np.array([prev_adv_by_id.get(a, 1e7) for a in ex_ids], dtype=np.float64),
                     1e4,
@@ -489,13 +487,23 @@ def extract_session_trace_from_npz(
 ) -> SessionModelTrace:
     """Load an `.npz` prediction archive and compute exact zero-leakage session traces."""
     z = np.load(Path(npz_path), allow_pickle=False)
-    cal_day = z["cal_day"] if "cal_day" in z else None
-    ev_day = z["ev_day"] if "ev_day" in z else None
-    validate_seal_and_market(cal_day, market)
-    validate_seal_and_market(ev_day, market)
-
     ev_pred_raw = np.asarray(z["ev_pred"], dtype=np.float64)
     ev_y = np.asarray(z["ev_y"], dtype=np.float64)
+    if ev_pred_raw.ndim != 1 or ev_y.shape != ev_pred_raw.shape:
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: invalid ev_pred/ev_y shapes {ev_pred_raw.shape} / {ev_y.shape}"
+        )
+    if "ev_day" not in z:
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: missing required per-row `ev_day` array (undated archive rejected)."
+        )
+    ev_day_i64 = validate_seal_and_market(z["ev_day"], market)
+    assert ev_day_i64 is not None
+    if ev_day_i64.ndim != 1 or int(ev_day_i64.shape[0]) != int(ev_pred_raw.shape[0]):
+        raise SealedHoldoutViolationError(
+            f"{npz_path}: `ev_day` length {ev_day_i64.shape} != ev_pred {ev_pred_raw.shape}."
+        )
+
     ev_q_raw = np.asarray(z["ev_q"], dtype=np.float64) if "ev_q" in z else None
     ev_vol = np.asarray(z["ev_vol"], dtype=np.float64) if "ev_vol" in z else None
     ev_adv = np.asarray(z["ev_adv"], dtype=np.float64) if "ev_adv" in z else None
@@ -508,6 +516,45 @@ def extract_session_trace_from_npz(
     cal_q = np.asarray(z["cal_q"], dtype=np.float64) if "cal_q" in z else None
     cal_vol = np.asarray(z["cal_vol"], dtype=np.float64) if "cal_vol" in z else None
     cal_bounds = np.asarray(z["cal_bounds"], dtype=np.int64) if "cal_bounds" in z else None
+
+    has_any_cal = any(k.startswith("cal_") for k in z.files)
+    if has_any_cal:
+        if "cal_day" not in z:
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: calibration arrays present without required `cal_day`."
+            )
+        cal_day_i64 = validate_seal_and_market(z["cal_day"], market)
+        assert cal_day_i64 is not None
+        if cal_day_i64.ndim != 1 or cal_day_i64.size == 0:
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` must be a non-empty 1-D array, got {cal_day_i64.shape}."
+            )
+        if ev_day_i64.size > 0 and int(cal_day_i64.max()) >= int(ev_day_i64.min()):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: calibration lookahead violation "
+                f"(max cal_day={int(cal_day_i64.max())} >= min ev_day={int(ev_day_i64.min())})."
+            )
+        if cal_pred is not None and int(cal_day_i64.shape[0]) != int(cal_pred.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` shape {cal_day_i64.shape} != cal_pred {cal_pred.shape}."
+            )
+        if cal_y is not None and int(cal_day_i64.shape[0]) != int(cal_y.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: `cal_day` shape {cal_day_i64.shape} != cal_y {cal_y.shape}."
+            )
+        if cal_bounds is not None:
+            for c_lo, c_hi in cal_bounds:
+                clo_i, chi_i = int(c_lo), int(c_hi)
+                if clo_i < 0 or chi_i < clo_i or chi_i > int(cal_day_i64.shape[0]):
+                    raise SealedHoldoutViolationError(
+                        f"{npz_path}: invalid cal_bounds ({clo_i}, {chi_i})."
+                    )
+                if chi_i > clo_i and not bool(
+                    np.all(cal_day_i64[clo_i:chi_i] == cal_day_i64[clo_i])
+                ):
+                    raise SealedHoldoutViolationError(
+                        f"{npz_path}: non-uniform cal_day within bound ({clo_i}, {chi_i})."
+                    )
 
     nan_count = int(np.sum(~np.isfinite(ev_pred_raw)))
     if ev_q_raw is not None:
@@ -587,10 +634,16 @@ def extract_session_trace_from_npz(
 
     for s_idx, (lo, hi) in enumerate(ev_bounds):
         lo_i, hi_i = int(lo), int(hi)
-        if ev_day is not None and hi_i > lo_i:
-            session_days[s_idx] = int(ev_day[lo_i])
-        else:
-            session_days[s_idx] = s_idx
+        if lo_i < 0 or hi_i <= lo_i or hi_i > int(ev_day_i64.shape[0]):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: invalid or empty ev_bounds[{s_idx}]=({lo_i}, {hi_i}) "
+                f"for ev_day len={ev_day_i64.shape[0]}."
+            )
+        if not bool(np.all(ev_day_i64[lo_i:hi_i] == ev_day_i64[lo_i])):
+            raise SealedHoldoutViolationError(
+                f"{npz_path}: non-uniform ev_day inside ev_bounds[{s_idx}]=({lo_i}, {hi_i})."
+            )
+        session_days[s_idx] = int(ev_day_i64[lo_i])
         ps = ev_pred[lo_i:hi_i]
         ys = ev_y[lo_i:hi_i]
         session_rank_ic[s_idx] = _rank_ic_1d(ps, ys)
@@ -730,9 +783,7 @@ def build_cross_family_ensemble_trace(
         epistemic_std_cal = np.sqrt(np.maximum(np.var(u_cal, axis=0, ddof=1), 1e-12))
         cal_session_unc = np.array(
             [
-                float(np.mean(epistemic_std_cal[int(lo) : int(hi)]))
-                if int(hi) > int(lo)
-                else 0.0
+                float(np.mean(epistemic_std_cal[int(lo) : int(hi)])) if int(hi) > int(lo) else 0.0
                 for lo, hi in ref.cal_bounds
             ],
             dtype=np.float64,
@@ -1626,9 +1677,7 @@ def hansen_spa_and_reality_check(
         raise ValueError("Non-finite values in SPA/RC performance differentials.")
 
     names = (
-        list(candidate_names)
-        if candidate_names is not None
-        else [f"cand_{i}" for i in range(m)]
+        list(candidate_names) if candidate_names is not None else [f"cand_{i}" for i in range(m)]
     )
     d_bar = np.mean(diff, axis=0)
     omega = np.empty(m, dtype=np.float64)
@@ -1835,9 +1884,7 @@ def selective_abstention_audit(
             cal_net2 = np.where(keep_mask, trace.session_net_ret_2x, 0.0)
 
             rank_ic_val = (
-                float(np.nanmean(act_ic))
-                if (k_keep > 0 and np.any(np.isfinite(act_ic)))
-                else 0.0
+                float(np.nanmean(act_ic)) if (k_keep > 0 and np.any(np.isfinite(act_ic))) else 0.0
             )
             mean_unc_kept = (
                 float(np.nanmean(unc[keep_mask]))
@@ -2321,9 +2368,7 @@ def compute_vol_tertile_regime_slicing(
                 cal_ret = np.asarray(cal_market_returns, dtype=np.float64)
             vol_source = "market_returns"
         elif (
-            trace.ev_y is not None
-            and trace.ev_bounds is not None
-            and len(trace.ev_bounds) == t_len
+            trace.ev_y is not None and trace.ev_bounds is not None and len(trace.ev_bounds) == t_len
         ):
             cand_ev_ret = _session_cross_sectional_mean(trace.ev_y, trace.ev_bounds)
             fin_cand = cand_ev_ret[np.isfinite(cand_ev_ret)]
@@ -2416,9 +2461,7 @@ def compute_vol_tertile_regime_slicing(
             ev_hist = eval_vol[:t]
             ev_hist_fin = ev_hist[np.isfinite(ev_hist)]
             hist_fin = (
-                np.concatenate([cal_vol_fin, ev_hist_fin])
-                if cal_vol_fin.size > 0
-                else ev_hist_fin
+                np.concatenate([cal_vol_fin, ev_hist_fin]) if cal_vol_fin.size > 0 else ev_hist_fin
             )
             if hist_fin.size < eff_min_tert:
                 continue
@@ -2893,11 +2936,7 @@ def run_live_disk_certification_audit(
             source="carbon_w3b_cal",
             apply_cal_decouple=apply_cal_decouple,
         )
-    f4_cb_best = (
-        "f4_carbon_full_v3"
-        if "f4_carbon_full_v3" in us_carbon_traces
-        else "f4_champ_v2"
-    )
+    f4_cb_best = "f4_carbon_full_v3" if "f4_carbon_full_v3" in us_carbon_traces else "f4_champ_v2"
     req_us_cb = (
         "f1_carbon_full_sota",
         "f2_carbon_ghrr_spectral_k1",
@@ -3097,15 +3136,10 @@ def _print_compact_report(report: Mapping[str, Any]) -> None:
             dsr = info["dsr_market_ledger"]
             dm_i = info["dm_vs_baseline_ic"]
             dm_n = info["dm_vs_baseline_net1x"]
-            dm_str = (
-                "baseline"
-                if dm_i is None
-                else f"{dm_i['p_holm']:.4f}/{dm_n['p_holm']:.4f}"
-            )
+            dm_str = "baseline" if dm_i is None else f"{dm_i['p_holm']:.4f}/{dm_n['p_holm']:.4f}"
             ab = info["selective_abstention_asset"] or info["selective_abstention_session"]
             ab_str = (
-                f"{ab['ic_lift_tight_vs_full']:+.4f}/"
-                f"{ab['maxdd_reduction_pct_tight_vs_full']:+.0%}"
+                f"{ab['ic_lift_tight_vs_full']:+.4f}/{ab['maxdd_reduction_pct_tight_vs_full']:+.0%}"
             )
             sc = info["scorecard"]
             print(

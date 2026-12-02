@@ -206,7 +206,11 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
             )
             x_tile = x_raw.to(ACC_DTYPE)
             z = (x_tile - mean[None, :]) * inv_std_s[None, :]
-            z_clip = tl.minimum(tl.maximum(z, -clip_t), clip_t)
+            z_clip = tl.minimum(
+                tl.maximum(z, -clip_t, propagate_nan=tl.PropagateNan.ALL),
+                clip_t,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
             tl.store(
                 out_ptr + n_offs[:, None] * stride_n + f_offs[None, :] * stride_f,
                 z_clip.to(x_raw.dtype),
@@ -338,7 +342,11 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
             )
             x = x_raw.to(ACC_DTYPE)
             z = (x - mean[None, :]) * inv_std[None, :]
-            z_clip = tl.minimum(tl.maximum(z, -clip_t), clip_t)
+            z_clip = tl.minimum(
+                tl.maximum(z, -clip_t, propagate_nan=tl.PropagateNan.ALL),
+                clip_t,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
             tl.store(
                 out_ptr + n_offs[:, None] * stride_n + f_offs[None, :] * stride_f,
                 z_clip.to(x_raw.dtype),
@@ -929,7 +937,11 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
 
         d_t = tl.full([], huber_delta, e.dtype)
         one = tl.full([], 1.0, s.dtype)
-        e_clip = tl.minimum(tl.maximum(e, -d_t), d_t)
+        e_clip = tl.minimum(
+            tl.maximum(e, -d_t, propagate_nan=tl.PropagateNan.ALL),
+            d_t,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
         m_new = et * m + th * e_clip
         s_new = (one - a) * s + m_new
         tl.store(out_s_ptr + idx, s_new.to(s_raw.dtype), mask=mask)
@@ -1032,7 +1044,11 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
                     d_e_ptr + idx, d_e.to(s_raw.dtype), mask=mask, eviction_policy="evict_first"
                 )
             if NEED_TH_GRAD:
-                e_clip = tl.minimum(tl.maximum(e, -d_t), d_t)
+                e_clip = tl.minimum(
+                    tl.maximum(e, -d_t, propagate_nan=tl.PropagateNan.ALL),
+                    d_t,
+                    propagate_nan=tl.PropagateNan.ALL,
+                )
                 d_th = tl.where(mask, e_clip * g_tot, zero)
                 if TH_MODE == 0:
                     tl.store(d_th_ptr + idx, d_th, mask=mask, eviction_policy="evict_first")

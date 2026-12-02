@@ -756,6 +756,73 @@ def _run(
         )
     previous = common.read_json(receipt_path)
     if previous is not None and previous.get("status") == STATUS_DONE and npz_path.is_file():
+        from mars_titan.models.mmarrs.pareto_v12_sota import assert_npz_strictly_pre_2024
+
+        # Fail-closed `< 2024-01-01` seal check BEFORE reusing any cached canonical NPZ
+        assert_npz_strictly_pre_2024(npz_path)
+        rec_npz = previous.get("npz")
+        rec_sha = rec_npz.get("sha256") if isinstance(rec_npz, dict) else None
+        if not rec_sha:
+            raise RuntimeError(
+                f"{run_dir}: cached receipt missing npz.sha256; refusing unverified reuse"
+            )
+        actual_sha = _sha256_file(npz_path)
+        if str(actual_sha) != str(rec_sha):
+            raise RuntimeError(
+                f"{run_dir}: cached NPZ SHA-256 mismatch ({actual_sha} != {rec_sha}); "
+                "refusing tampered or replaced archive"
+            )
+        # Fail-closed identity & dataset integrity check (even when config.json is absent)
+        if previous.get("identity") != identity:
+            raise RuntimeError(
+                f"{run_dir}: cached receipt identity mismatch or missing; refusing reuse"
+            )
+        rec_data = previous.get("data")
+        if not isinstance(rec_data, dict):
+            raise RuntimeError(
+                f"{run_dir}: cached receipt missing dataset summary (`data`); refusing reuse"
+            )
+        if stored is not None and "data" in stored and stored.get("data") != rec_data:
+            raise RuntimeError(
+                f"{run_dir}: config.json dataset summary disagrees with receipt.json; "
+                "refusing reuse"
+            )
+        wanted_c = str(cfg.blocks).strip()
+        transforms_c: list[Any] = []
+        if wanted_c != "none":
+            names_c = (
+                None
+                if wanted_c == "auto"
+                else [b.strip() for b in wanted_c.split(",") if b.strip()]
+            )
+            transforms_c = list(
+                build_block_transforms(
+                    cfg.market, cfg.data_root, names_c, dataset_arm=cfg.dataset_arm
+                )
+            )
+        splits_c = load_v13_splits(
+            cfg.market, cfg.dataset_arm, cfg.data_root, transforms=transforms_c
+        )
+        # Verify on-disk store & block file bytes match recorded SHA-256 digests
+        seen_stores: set[int] = set()
+        for sp_name in common.SPLIT_NAMES:
+            seq_c = splits_c.get(sp_name)
+            for st_part, _ in getattr(seq_c, "_parts", ()):
+                if id(st_part) not in seen_stores and callable(
+                    getattr(st_part, "verify_files", None)
+                ):
+                    seen_stores.add(id(st_part))
+                    st_part.verify_files()
+        for fn_c in transforms_c:
+            for blk_c in getattr(fn_c, "blocks", ()):
+                if callable(getattr(blk_c, "verify_files", None)):
+                    blk_c.verify_files()
+        cur_data_summary = common.json_safe(Timeline(splits_c).summary())
+        if rec_data != cur_data_summary:
+            raise RuntimeError(
+                f"{run_dir}: dataset changed since cached receipt was produced; "
+                "refusing stale cached NPZ"
+            )
         return dict(previous, already_done=True)
 
     device = _resolve_device(cfg)
@@ -770,7 +837,9 @@ def _run(
     transforms: list[Any] = []
     if wanted != "none":
         names = None if wanted == "auto" else [b.strip() for b in wanted.split(",") if b.strip()]
-        transforms = list(build_block_transforms(cfg.market, cfg.data_root, names))
+        transforms = list(
+            build_block_transforms(cfg.market, cfg.data_root, names, dataset_arm=cfg.dataset_arm)
+        )
     splits = load_v13_splits(cfg.market, cfg.dataset_arm, cfg.data_root, transforms=transforms)
     timeline = Timeline(splits)
     for name in common.SPLIT_NAMES:

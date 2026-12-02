@@ -265,7 +265,8 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
 
         h_routed = torch.zeros_like(xf)
         if n_tokens > 0:
-            # Batched token-dispatch: 1 sort + 1 bincount + 1 gather + 1 scatter (no 2*E syncs)
+            # Batched token-dispatch: 1 sort + 1 bincount + 1 gather + 1 scatter (unused experts
+            # receive `grad=None`, preventing AdamW weight-decay drift on unrouted experts).
             flat_experts = topk_idx.reshape(-1)
             flat_tokens = (
                 torch.arange(n_tokens, device=xf.device, dtype=torch.long)
@@ -426,7 +427,9 @@ class MarsTitanScalableMoELoopNet(nn.Module):
         )
 
     def encode_trunk(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.in_norm(self.in_proj(x.float()))
+        xf = x.float()
+        xf = torch.where(torch.isfinite(xf), xf, torch.zeros_like(xf)).clamp(-1e6, 1e6)
+        h = self.in_norm(self.in_proj(xf))
         for l_idx in range(self.cfg.n_loops):
             h = h + self.loop_embeds[l_idx].unsqueeze(0)
             for layer in self.layers:
@@ -446,8 +449,12 @@ class MarsTitanScalableMoELoopNet(nn.Module):
         macro: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         h = self.encode_trunk(x)
-        c_out = self.cascade(h, exo=macro)
-        h_out = self.head(c_out["h_out"], macro_feat=macro)
+        mac_safe: torch.Tensor | None = None
+        if macro is not None:
+            mf = macro.float()
+            mac_safe = torch.where(torch.isfinite(mf), mf, torch.zeros_like(mf)).clamp(-1e6, 1e6)
+        c_out = self.cascade(h, exo=mac_safe)
+        h_out = self.head(c_out["h_out"], macro_feat=mac_safe)
         h_out["gib_loss"] = c_out["gib_loss"]
         h_out["latent_h"] = h
         h_out["e_alpha"] = c_out["e_alpha"]
@@ -542,6 +549,7 @@ class MCJEPAPretrainerV12(nn.Module):
         k_factors: int = 12,
         mask_ratio: float = 0.25,
         ema_momentum: float = 0.992,
+        ema_workspace_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         super().__init__()
         self.online_net = online_net
@@ -550,6 +558,7 @@ class MCJEPAPretrainerV12(nn.Module):
         self.k_factors = int(k_factors)
         self.mask_ratio = float(mask_ratio)
         self.ema_momentum = float(ema_momentum)
+        self.ema_workspace_bytes = max(4 * 1024, int(ema_workspace_bytes))
 
         # Frozen EMA target trunk (in_proj + in_norm + loop/layers)
         self.target_in_proj = copy.deepcopy(online_net.in_proj)
@@ -576,8 +585,24 @@ class MCJEPAPretrainerV12(nn.Module):
         self.denoise_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d_in))
 
     @torch.no_grad()
-    def update_ema(self) -> None:
-        alpha = 1.0 - self.ema_momentum
+    def update_ema(self, *, max_workspace_bytes: int | None = None) -> None:
+        """Byte-bounded finite-safe EMA update preventing +15 GiB temp spikes on XL_4B.
+
+        Strictly bounds ALL live temporary tensors to `<= max_workspace_bytes`, computes two
+        separately rounded FP32 products + FP32 add (0-ULP bitwise parity with reference), and
+        tiles oversized strided/non-contiguous tensors via guaranteed writable views.
+        """
+        alpha = float(1.0 - self.ema_momentum)
+        m_keep = float(self.ema_momentum)
+        budget = max(
+            4 * 1024,
+            int(
+                max_workspace_bytes if max_workspace_bytes is not None else self.ema_workspace_bytes
+            ),
+        )
+        # Peak live temporaries per tile: `ps_fin` (B/4) + `ps_safe` (B) + `cand` (B) + `s_term` (B)
+        # == 3.25 * B <= 4 * B <= budget!
+        chunk_budget = max(4, budget // 4)
         src_params = [
             *(p.data for p in self.online_net.in_proj.parameters()),
             *(p.data for p in self.online_net.in_norm.parameters()),
@@ -590,15 +615,105 @@ class MCJEPAPretrainerV12(nn.Module):
             *(p.data for p in self.target_layers.parameters()),
             self.target_loop_embeds.data,
         ]
-        m_keep = float(self.ema_momentum)
+
+        def _flush_group(t_grp: list[torch.Tensor], s_grp: list[torch.Tensor]) -> None:
+            if not t_grp:
+                return
+            s_fin = [torch.isfinite(ps) for ps in s_grp]
+            s_safe = [
+                torch.where(fin, ps, pt) for fin, ps, pt in zip(s_fin, s_grp, t_grp, strict=True)
+            ]
+            # Two separately rounded FP32 products + FP32 add (0-ULP bitwise parity, NO FMA!)
+            cand = torch._foreach_mul(t_grp, m_keep)
+            s_term = torch._foreach_mul(s_safe, alpha)
+            del s_safe
+            torch._foreach_add_(cand, s_term)
+            del s_term
+            final = [
+                torch.where(fin & torch.isfinite(c), c, pt)
+                for fin, c, pt in zip(s_fin, cand, t_grp, strict=True)
+            ]
+            del s_fin, cand
+            torch._foreach_copy_(t_grp, final)
+            del final
+
+        def _update_tile_inplace(pt_s: torch.Tensor, ps_s: torch.Tensor) -> None:
+            ps_fin = torch.isfinite(ps_s)
+            ps_safe = torch.where(ps_fin, ps_s, pt_s)
+            cand = pt_s.mul(m_keep)
+            s_term = ps_safe.mul(alpha)
+            del ps_safe
+            cand.add_(s_term)
+            del s_term
+            ok = ps_fin & torch.isfinite(cand)
+            del ps_fin
+            pt_s.copy_(torch.where(ok, cand, pt_s))
+            del ok, cand
+
+        def _update_tensor_tiled(pt_v: torch.Tensor, ps_v: torch.Tensor, max_elems: int) -> None:
+            n_el = int(pt_v.numel())
+            if n_el == 0:
+                return
+            if n_el <= max_elems:
+                _update_tile_inplace(pt_v, ps_v)
+                return
+            if pt_v.is_contiguous() and ps_v.is_contiguous():
+                # `.view(-1)` is guaranteed zero-copy writable view on contiguous tensors
+                pt_flat = pt_v.view(-1)
+                ps_flat = ps_v.view(-1)
+                for start in range(0, n_el, max_elems):
+                    end = min(start + max_elems, n_el)
+                    _update_tile_inplace(pt_flat[start:end], ps_flat[start:end])
+                return
+            # Non-contiguous/strided: slice outer dim(s) -> ALWAYS a guaranteed writable view!
+            if pt_v.ndim == 0:
+                _update_tile_inplace(pt_v, ps_v)
+                return
+            dim0 = int(pt_v.shape[0])
+            sub_elems = n_el // max(dim0, 1)
+            if sub_elems <= max_elems:
+                step = max(1, max_elems // max(sub_elems, 1))
+                for i0 in range(0, dim0, step):
+                    i1 = min(i0 + step, dim0)
+                    _update_tile_inplace(pt_v[i0:i1], ps_v[i0:i1])
+            else:
+                for i0 in range(dim0):
+                    _update_tensor_tiled(pt_v[i0], ps_v[i0], max_elems)
+
+        t_grp: list[torch.Tensor] = []
+        s_grp: list[torch.Tensor] = []
+        grp_bytes = 0
         for pt, ps in zip(tgt_params, src_params, strict=True):
-            ps_safe = torch.where(torch.isfinite(ps), ps, pt)
-            cand = m_keep * pt + alpha * ps_safe
-            pt.copy_(torch.where(torch.isfinite(cand), cand, pt))
+            nbytes = int(pt.numel()) * int(pt.element_size())
+            if nbytes == 0:
+                continue
+            if nbytes > chunk_budget:
+                _flush_group(t_grp, s_grp)
+                t_grp.clear()
+                s_grp.clear()
+                grp_bytes = 0
+                slice_elems = max(1, chunk_budget // max(int(pt.element_size()), 1))
+                _update_tensor_tiled(pt, ps, slice_elems)
+                continue
+            if t_grp and (
+                grp_bytes + nbytes > chunk_budget
+                or pt.device != t_grp[0].device
+                or pt.dtype != t_grp[0].dtype
+            ):
+                _flush_group(t_grp, s_grp)
+                t_grp.clear()
+                s_grp.clear()
+                grp_bytes = 0
+            t_grp.append(pt)
+            s_grp.append(ps)
+            grp_bytes += nbytes
+        _flush_group(t_grp, s_grp)
 
     @torch.no_grad()
     def _encode_target(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.target_in_norm(self.target_in_proj(x.float()))
+        xf = x.float()
+        xf = torch.where(torch.isfinite(xf), xf, torch.zeros_like(xf)).clamp(-1e6, 1e6)
+        h = self.target_in_norm(self.target_in_proj(xf))
         for l_idx in range(self.online_net.cfg.n_loops):
             h = h + self.target_loop_embeds[l_idx].unsqueeze(0)
             for layer in self.target_layers:
@@ -612,7 +727,12 @@ class MCJEPAPretrainerV12(nn.Module):
         macro: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
-        xf = x.float()
+        xf_raw = x.float()
+        xf = torch.where(torch.isfinite(xf_raw), xf_raw, torch.zeros_like(xf_raw)).clamp(-1e6, 1e6)
+        mac_safe: torch.Tensor | None = None
+        if macro is not None:
+            mf = macro.float()
+            mac_safe = torch.where(torch.isfinite(mf), mf, torch.zeros_like(mf)).clamp(-1e6, 1e6)
         n_assets = int(xf.shape[0])
         if n_assets < 8:
             z0 = torch.tensor(0.0, device=xf.device, dtype=torch.float32, requires_grad=True)
@@ -664,9 +784,9 @@ class MCJEPAPretrainerV12(nn.Module):
         ).clamp_min(1.0)
 
         # 6. FactorGCL cross-stock residual InfoNCE (online residual vs target residual, K<=256)
-        c_on = self.online_net.cascade(z_online, exo=macro)["e_alpha"]
+        c_on = self.online_net.cascade(z_online, exo=mac_safe)["e_alpha"]
         with torch.no_grad():
-            c_tg = self.online_net.cascade(u_target, exo=macro)["e_alpha"]
+            c_tg = self.online_net.cascade(u_target, exo=mac_safe)["e_alpha"]
         k_sub = min(256, n_assets)
         if generator is not None:
             idx = torch.randperm(n_assets, device=xf.device, generator=generator)[:k_sub]

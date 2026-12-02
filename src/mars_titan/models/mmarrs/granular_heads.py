@@ -287,44 +287,106 @@ class MMARRSMultiTaskLoss(nn.Module):
 
             y2 = y_raw.unsqueeze(-1) if y_raw.ndim == 1 else y_raw  # [N, H]
             n_assets, k_mem, n_h = p3.shape
+            if n_assets == 0 or k_mem == 0 or n_h == 0:
+                return (p_raw.sum() * 0.0 + 1.0).to(dtype=orig_dtype)
             y2 = y2[:, :n_h]
 
+            # Joint validity over BOTH target AND prediction so NaN/Inf pred never poisons a horizon
             valid_y = torch.isfinite(y2)  # [N, H]
-            valid_f = valid_y.to(dtype=calc_dtype)
-            valid_3 = valid_y.unsqueeze(1)  # [N, 1, H]
-            v_cnt = valid_f.sum(dim=0, keepdim=True).clamp_min(1.0)  # [1, H]
-            v_cnt_3 = v_cnt.unsqueeze(1)  # [1, 1, H]
+            valid_p = torch.isfinite(p3)  # [N, K, H]
+            valid_3 = valid_y.unsqueeze(1) & valid_p  # [N, K, H]
+            v_cnt_3 = valid_3.to(dtype=calc_dtype).sum(dim=0, keepdim=True).clamp_min(1.0)
 
-            # Aislar filas NaN antes de neutralizar factores para garantizar gradiente exacto 0
-            p3 = torch.where(valid_3, p3, torch.zeros_like(p3))
+            # Isolate nonfinite rows, midpoint-shift (exact 0.0 on constant preds & no DC cancel!),
+            # and pre-scale if |x| > 1e4 to prevent overflow in sum/OLS.
+            p3_raw = torch.where(valid_3, p3, torch.zeros_like(p3))
+            p_pos_inf = torch.full_like(p3_raw, float("inf"))
+            p_neg_inf = torch.full_like(p3_raw, float("-inf"))
+            p_min = torch.where(valid_3, p3_raw.detach(), p_pos_inf).amin(dim=0, keepdim=True)
+            p_max = torch.where(valid_3, p3_raw.detach(), p_neg_inf).amax(dim=0, keepdim=True)
+            p_mid = torch.where(
+                torch.isfinite(p_min) & torch.isfinite(p_max),
+                0.5 * p_min + 0.5 * p_max,
+                torch.zeros_like(p_min),
+            )
+            p3_sh = torch.where(valid_3, p3_raw - p_mid, torch.zeros_like(p3_raw))
+            p_pre_scale = p3_sh.detach().abs().amax(dim=0, keepdim=True)
+            p_s0 = torch.where(p_pre_scale > 1e4, p_pre_scale, torch.ones_like(p_pre_scale))
+            p3 = p3_sh / p_s0
             p3 = torch.where(
                 valid_3, p3 - p3.sum(dim=0, keepdim=True) / v_cnt_3, torch.zeros_like(p3)
             )
 
             # Target gaussiano promediado en empates SOLO dentro de `_neutralized_ic_loss` (P0-6)
             if use_gaussian_rank_targets:
-                y_clean = gaussian_rank_features(y2, mask=valid_y)
+                y_rank = gaussian_rank_features(y2, mask=valid_y)
+                y_3_raw = torch.where(
+                    valid_3, y_rank.unsqueeze(1).expand_as(p3), torch.zeros_like(p3)
+                )
+                y_s0 = torch.ones((1, k_mem, n_h), device=pred.device, dtype=calc_dtype)
+                y_clean_3 = torch.where(
+                    valid_3,
+                    y_3_raw - y_3_raw.sum(dim=0, keepdim=True) / v_cnt_3,
+                    torch.zeros_like(y_3_raw),
+                )
             else:
-                y_zero = torch.where(valid_y, y2, torch.zeros_like(y2))
-                y_clean = torch.where(
-                    valid_y,
-                    y_zero - y_zero.sum(dim=0, keepdim=True) / v_cnt,
-                    torch.zeros_like(y_zero),
+                y_3_raw = torch.where(valid_3, y2.unsqueeze(1).expand_as(p3), torch.zeros_like(p3))
+                y_min = torch.where(valid_3, y_3_raw.detach(), p_pos_inf).amin(dim=0, keepdim=True)
+                y_max = torch.where(valid_3, y_3_raw.detach(), p_neg_inf).amax(dim=0, keepdim=True)
+                y_mid = torch.where(
+                    torch.isfinite(y_min) & torch.isfinite(y_max),
+                    0.5 * y_min + 0.5 * y_max,
+                    torch.zeros_like(y_min),
+                )
+                y_3_sh = torch.where(valid_3, y_3_raw - y_mid, torch.zeros_like(y_3_raw))
+                y_pre_scale = y_3_sh.detach().abs().amax(dim=0, keepdim=True)
+                y_s0 = torch.where(y_pre_scale > 1e4, y_pre_scale, torch.ones_like(y_pre_scale))
+                y_sc = y_3_sh / y_s0
+                y_clean_3 = torch.where(
+                    valid_3,
+                    y_sc - y_sc.sum(dim=0, keepdim=True) / v_cnt_3,
+                    torch.zeros_like(y_sc),
                 )
 
             has_exp = (
-                exposures is not None
-                and exposures.shape[-1] > 0
-                and n_assets > exposures.shape[-1]
+                exposures is not None and exposures.shape[-1] > 0 and n_assets > exposures.shape[-1]
             )
             if has_exp:
-                b = exposures.to(device=pred.device, dtype=calc_dtype)
-                b = torch.where(torch.isfinite(b), b, torch.zeros_like(b))
-                b = b - b.mean(dim=0, keepdim=True)
-                b_gram = b.T @ b + torch.eye(b.shape[-1], device=pred.device, dtype=calc_dtype)
-                p_flat = p3.reshape(n_assets, k_mem * n_h)
-                proj_w, _ = torch.linalg.solve_ex(b_gram, b.T @ p_flat, check_errors=False)
-                p3 = (p_flat - b @ proj_w).reshape(n_assets, k_mem, n_h)
+                b_raw = exposures.to(device=pred.device, dtype=calc_dtype)
+                b_clean = torch.where(torch.isfinite(b_raw), b_raw, torch.zeros_like(b_raw))
+                # Mask invalid `p` & `y` rows (`valid_3`) BEFORE forming each channel's exposure
+                # Gram matrix `B^T B` and `B^T p` so a `p=NaN` row with large exposure NEVER
+                # distorts neutralized IC!
+                m_ch = k_mem * n_h
+                v_m = valid_3.reshape(n_assets, m_ch)
+                v_cnt_m = v_m.to(dtype=calc_dtype).sum(dim=0).clamp_min(1.0)
+                b_valid = torch.where(
+                    v_m.unsqueeze(-1), b_clean.unsqueeze(1), torch.zeros_like(b_clean.unsqueeze(1))
+                )
+                # Pre-scale extreme exposures (>1e4) and transform ridge consistently:
+                # `B (B^T B + I)^{-1} B^T p == B_sc (B_sc^T B_sc + diag(1/s^2))^{-1} B_sc^T p`.
+                b_s0_raw = b_valid.detach().abs().amax(dim=0)  # [M, E]
+                b_s0 = torch.where(b_s0_raw > 1e4, b_s0_raw, torch.ones_like(b_s0_raw))
+                b_sc = b_valid / b_s0.unsqueeze(0)  # [N, M, E]
+                b_mean = b_sc.sum(dim=0, keepdim=True) / v_cnt_m.view(1, m_ch, 1)
+                b_sc = torch.where(v_m.unsqueeze(-1), b_sc - b_mean, torch.zeros_like(b_sc))
+                bm = b_sc.permute(1, 0, 2)  # [M, N, E]
+                ridge_diag = (1.0 / (b_s0 * b_s0)).clamp_min(1e-6)  # [M, E]
+                b_gram = torch.bmm(bm.transpose(1, 2), bm) + torch.diag_embed(ridge_diag)
+                p_flat = p3.reshape(n_assets, m_ch)
+                p_m = p_flat.transpose(0, 1).unsqueeze(-1)  # [M, N, 1]
+                rhs = torch.bmm(bm.transpose(1, 2), p_m)  # [M, E, 1]
+                proj_w, info_s = torch.linalg.solve_ex(b_gram, rhs, check_errors=False)
+                enough_m = v_cnt_m > float(b_clean.shape[-1])
+                solve_ok = enough_m & (info_s == 0) & torch.isfinite(proj_w).all(dim=(1, 2))
+                proj_w_safe = torch.where(
+                    solve_ok.view(m_ch, 1, 1), proj_w, torch.zeros_like(proj_w)
+                )
+                p_proj_raw = (p_m - torch.bmm(bm, proj_w_safe)).squeeze(-1).transpose(0, 1)
+                p_proj_ok = solve_ok & torch.isfinite(p_proj_raw).all(dim=0)
+                p3 = torch.where(p_proj_ok.unsqueeze(0), p_proj_raw, p_flat).reshape(
+                    n_assets, k_mem, n_h
+                )
                 p3 = torch.where(valid_3, p3, torch.zeros_like(p3))
                 p3 = torch.where(
                     valid_3, p3 - p3.sum(dim=0, keepdim=True) / v_cnt_3, torch.zeros_like(p3)
@@ -333,17 +395,38 @@ class MMARRSMultiTaskLoss(nn.Module):
             if liquidity_weights is not None:
                 lw = liquidity_weights.to(device=pred.device, dtype=calc_dtype).reshape(-1, 1)
                 lw = torch.where(torch.isfinite(lw), lw, torch.zeros_like(lw)).clamp_min(1e-4)
+                lw_s = lw.detach().abs().amax().clamp_min(1.0)
+                lw = lw / lw_s
                 lw = lw / lw.mean().clamp_min(1e-6)
                 sqrt_lw = torch.sqrt(lw).unsqueeze(-1)  # [N, 1, 1]
                 p_w = p3 * sqrt_lw
-                y_w = y_clean.unsqueeze(1) * sqrt_lw
+                y_w = y_clean_3 * sqrt_lw
             else:
                 p_w = p3
-                y_w = y_clean.unsqueeze(1)
+                y_w = y_clean_3
 
-            p_norm = p_w.norm(dim=0).clamp_min(1e-6)  # [K, H]
-            y_norm = y_w.norm(dim=0).clamp_min(1e-6)  # [1, H]
-            corr_kh = (p_w * y_w).sum(dim=0) / (p_norm * y_norm)  # [K, H]
+            # Scale-safe normalization + detached smooth variance gate:
+            # Preserves exact scale-invariant IC & gradients down to 1 bps (<0.25% at 1 bps,
+            # <0.01% at 5 bps) while cleanly zeroing degenerate constant-pred grad spikes!
+            p_scale = p_w.detach().abs().amax(dim=0, keepdim=True)
+            p_s = torch.where(p_scale > 1e4, p_scale, torch.ones_like(p_scale))
+            p_u = p_w / p_s
+            v_cnt_kh = v_cnt_3.squeeze(0)  # [K, H]
+            var_p_u = (p_u * p_u).sum(dim=0) / v_cnt_kh
+            p_tot_s = (p_s0 * p_s).squeeze(0)  # [K, H]
+            eps_p_u = (1e-6 / p_tot_s).clamp_min(1e-18)
+            tau_p_u = (5e-6 / p_tot_s).clamp_min(1e-17)
+            p_norm_u = torch.sqrt(v_cnt_kh * (var_p_u + eps_p_u * eps_p_u))  # [K, H]
+            var_gate_p = (var_p_u / (var_p_u + tau_p_u * tau_p_u)).detach()  # [K, H]
+
+            y_scale = y_w.detach().abs().amax(dim=0, keepdim=True)
+            y_s = torch.where(y_scale > 1e4, y_scale, torch.ones_like(y_scale))
+            y_u = y_w / y_s
+            y_tot_s = (y_s0 * y_s).squeeze(0)  # [K, H]
+            eps_y_u = (1e-6 / y_tot_s).clamp_min(1e-18)
+            y_norm_u = torch.sqrt((y_u * y_u).sum(dim=0) + v_cnt_kh * (eps_y_u * eps_y_u))  # [K, H]
+
+            corr_kh = ((p_u * y_u).sum(dim=0) / (p_norm_u * y_norm_u)) * var_gate_p  # [K, H]
             per_h = (1.0 - corr_kh).mean(dim=0)  # [H]
             if horizon_mask is not None:
                 hm_c = (
@@ -392,9 +475,7 @@ class MMARRSMultiTaskLoss(nn.Module):
 
         # Detectar PolarAlphaHead (#195 P0-1a/b/c: ranking sobre `alpha_u`, cal sobre `gamma_h`)
         is_polar = (
-            "alpha_cal_for_cal" in pred
-            and "alpha_cal_for_pplus" in pred
-            and "alpha_u" in pred
+            "alpha_cal_for_cal" in pred and "alpha_cal_for_pplus" in pred and "alpha_u" in pred
         )
 
         # 1) IC neutralizado multi-horizonte (+ Polar P0-1a/b/c o TabM K miembros + Huber crudo)
@@ -431,9 +512,7 @@ class MMARRSMultiTaskLoss(nn.Module):
                 am_h = alpha_members[:, :, :n_h]
                 f_ret = pred.get("factor_return")
                 p_members = (
-                    am_h + f_ret[:, :n_h].unsqueeze(1)
-                    if isinstance(f_ret, torch.Tensor)
-                    else am_h
+                    am_h + f_ret[:, :n_h].unsqueeze(1) if isinstance(f_ret, torch.Tensor) else am_h
                 )
                 cell_v3 = cell_valid.unsqueeze(1)  # [N, 1, H]
                 pm_safe = torch.where(cell_v3, p_members, torch.zeros_like(p_members))
@@ -448,9 +527,7 @@ class MMARRSMultiTaskLoss(nn.Module):
                 )
                 huber_elem = F.huber_loss(pm_safe, y3_safe, delta=0.03, reduction="none")
                 huber_term = (
-                    torch.where(cell_v3, huber_elem, torch.zeros_like(huber_elem))
-                    .mean(dim=1)
-                    .sum()
+                    torch.where(cell_v3, huber_elem, torch.zeros_like(huber_elem)).mean(dim=1).sum()
                     / cell_denom
                 )
                 loss_ic = ic_term + 5.0 * huber_term
@@ -535,10 +612,9 @@ class MMARRSMultiTaskLoss(nn.Module):
             y_tb.reshape(-1).clamp(0, 2),
             reduction="none",
         ).view(p_h.shape[0], n_h)
-        loss_tb = (
-            torch.where(tb_valid, tb_el, torch.zeros_like(tb_el)).sum()
-            / tb_valid.to(dtype=dtype).sum().clamp_min(1.0)
-        )
+        loss_tb = torch.where(tb_valid, tb_el, torch.zeros_like(tb_el)).sum() / tb_valid.to(
+            dtype=dtype
+        ).sum().clamp_min(1.0)
 
         if "turning" in targets and targets["turning"] is not None:
             y_turn_raw = targets["turning"]
@@ -554,10 +630,9 @@ class MMARRSMultiTaskLoss(nn.Module):
             turn_el = F.binary_cross_entropy_with_logits(
                 t_logits_safe, y_turn_safe, reduction="none"
             )
-            loss_turn = (
-                torch.where(turn_valid, turn_el, torch.zeros_like(turn_el)).sum()
-                / turn_valid.to(dtype=dtype).sum().clamp_min(1.0)
-            )
+            loss_turn = torch.where(
+                turn_valid, turn_el, torch.zeros_like(turn_el)
+            ).sum() / turn_valid.to(dtype=dtype).sum().clamp_min(1.0)
         else:
             loss_turn = torch.zeros((), device=device, dtype=dtype)
 
@@ -574,10 +649,9 @@ class MMARRSMultiTaskLoss(nn.Module):
                 vol_valid, pred["log_vol"][:, :n_h], torch.zeros_like(y_vol_t)
             )
             vol_el = F.huber_loss(log_vol_safe, torch.log(y_vol_safe), delta=0.5, reduction="none")
-            loss_vol = (
-                torch.where(vol_valid, vol_el, torch.zeros_like(vol_el)).sum()
-                / vol_valid.to(dtype=dtype).sum().clamp_min(1.0)
-            )
+            loss_vol = torch.where(
+                vol_valid, vol_el, torch.zeros_like(vol_el)
+            ).sum() / vol_valid.to(dtype=dtype).sum().clamp_min(1.0)
         else:
             loss_vol = torch.zeros((), device=device, dtype=dtype)
 
@@ -663,9 +737,7 @@ class MMARRSMultiTaskLoss(nn.Module):
             v_sel = v_raw[:, 0] if v_raw.ndim == 2 else v_raw
             v_fin = torch.isfinite(v_sel) & (v_sel > 0.0)
             asset_vol = (
-                torch.where(v_fin, v_sel, torch.full_like(v_sel, 0.02))
-                .detach()
-                .clamp_min(1e-4)
+                torch.where(v_fin, v_sel, torch.full_like(v_sel, 0.02)).detach().clamp_min(1e-4)
             )
         else:
             v_sel = final_pred["vol_pred"][:, 0].detach()
@@ -703,9 +775,9 @@ class MMARRSMultiTaskLoss(nn.Module):
         # P0-3: denominador de volatilidad de cartera (impide trampas por apalancamiento)
         port_vol = torch.sqrt((w_c * vol_c).pow(2).sum() + 1e-8)
         raw_sharpe = -net_ret / (port_vol + 1e-4)
-        loss_sharpe = torch.where(
-            y1_fin.any(), raw_sharpe, torch.zeros_like(raw_sharpe)
-        ).to(dtype=dtype)
+        loss_sharpe = torch.where(y1_fin.any(), raw_sharpe, torch.zeros_like(raw_sharpe)).to(
+            dtype=dtype
+        )
 
         # Semivarianza bajista `stab05` (P0-6): bisagra causal `0.5 * relu(ema_ic_det - rho_s)^2`
         rho_s = last_parts["rho_ic"]

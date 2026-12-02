@@ -489,8 +489,10 @@ class CausalOptimalSVShrinkage(nn.Module):
             sv_real = (sv_norm * rms_unit) * x_scale * h_scale
             noise_std_real = (noise_std_norm * rms_unit) * x_scale * h_scale
             mp_edge_real = (
-                noise_std_norm * rms_unit * torch.sqrt(n_max) * mp_edge_unit * edge_scale
-            ) * x_scale * h_scale
+                (noise_std_norm * rms_unit * torch.sqrt(n_max) * mp_edge_unit * edge_scale)
+                * x_scale
+                * h_scale
+            )
             sig_energy = (w_sv * sv_sq_norm).sum()
             e_tot_norm = (x_norm * x_norm).sum().clamp_min(1e-8)
             bulk_energy_before = (e_tot_norm - sig_energy).clamp_min(0.0)
@@ -707,6 +709,26 @@ class CausalSignalNoiseVIB(nn.Module):
             cost_mult=1.0,
         )
 
+        # Overflow-safe row RMS carrying `eps = 1e-6` in original units:
+        # ordinary rows (`1, 2, 3, 4`) retain exact RMS even when another row is `1e20`!
+        def _safe_row_rms(x: Tensor, eps: float = 1e-6) -> Tensor:
+            s_r = x.detach().abs().amax(dim=-1)
+            s_r_safe = torch.where(s_r > 1e4, s_r, torch.ones_like(s_r))
+            u = x / s_r_safe.unsqueeze(-1)
+            eps_u = ((eps / s_r_safe) / s_r_safe).clamp_min(1e-30)
+            return s_r_safe * torch.sqrt(u.square().mean(dim=-1) + eps_u)
+
+        def _safe_pos_ratio(num: Tensor, den: Tensor, max_ratio: float = 1e6) -> Tensor:
+            den_s = den.clamp_min(1e-6)
+            log_diff = torch.log(num.clamp_min(1e-30)) - torch.log(den_s)
+            too_big = log_diff > math.log(max_ratio)
+            num_safe = torch.where(too_big, torch.zeros_like(num), num)
+            return torch.where(
+                too_big,
+                torch.full_like(num, max_ratio),
+                (num_safe / den_s).clamp_max(max_ratio),
+            )
+
         # Channel 0: Dead-zone noise
         if y_ret is not None:
             y0 = y_ret[:, 0] if y_ret.ndim >= 2 else y_ret.reshape(-1)
@@ -716,11 +738,11 @@ class CausalSignalNoiseVIB(nn.Module):
             a0 = alpha_pred[:, 0] if alpha_pred.ndim >= 2 else alpha_pred.reshape(-1)
             a_abs = _sanitize(a0.to(device=dev, dtype=cd), 0.0).abs()
             a_med = _zero_sync_quantile_1d(a_abs, 0.50, valid_f).clamp_min(1e-6)
-            t_deadzone = torch.sigmoid(2.0 * (0.5 - a_abs / a_med))
+            t_deadzone = torch.sigmoid(2.0 * (0.5 - _safe_pos_ratio(a_abs, a_med)))
         else:
-            h_mag = torch.sqrt(h_clean_in.square().mean(dim=-1) + 1e-6)
+            h_mag = _safe_row_rms(h_clean_in, eps=1e-6)
             h_med = _zero_sync_quantile_1d(h_mag, 0.50, valid_f).clamp_min(1e-6)
-            t_deadzone = torch.sigmoid(2.0 * (0.5 - h_mag / h_med))
+            t_deadzone = torch.sigmoid(2.0 * (0.5 - _safe_pos_ratio(h_mag, h_med)))
 
         # Channel 1: Stale / missing-data artifact
         if modality_mask is not None:
@@ -754,11 +776,14 @@ class CausalSignalNoiseVIB(nn.Module):
             t_churn = (r_cur - r_prev).abs().clamp(0.0, 1.0)
         else:
             # High cross-sectional norm outlier / vol stress proxy
-            h_rms = torch.sqrt(h_clean_in.square().mean(dim=-1) + 1e-6)
+            h_rms = _safe_row_rms(h_clean_in, eps=1e-6)
             h_q75 = _zero_sync_quantile_1d(h_rms, 0.75, valid_f).clamp_min(1e-6)
-            t_churn = torch.sigmoid(2.0 * (h_rms / h_q75 - 1.0))
+            t_churn = torch.sigmoid(2.0 * (_safe_pos_ratio(h_rms, h_q75) - 1.0))
 
-        return torch.stack((t_deadzone, t_stale, t_churn), dim=-1) * valid_f.unsqueeze(-1)
+        raw_tgts = torch.stack((t_deadzone, t_stale, t_churn), dim=-1) * valid_f.unsqueeze(-1)
+        return torch.where(torch.isfinite(raw_tgts), raw_tgts, torch.zeros_like(raw_tgts)).clamp(
+            0.0, 1.0
+        )
 
     def forward(
         self,
@@ -824,9 +849,26 @@ class CausalSignalNoiseVIB(nn.Module):
             h_safe = torch.where(fin_row.unsqueeze(-1), hc, torch.zeros_like(hc))
             valid_f = fin_row.to(dtype=cd)
 
-            # Run linear encoders in module master dtype then promote to cd
+            # Overflow-safe midpoint-shifted LayerNorm carrying `eps` in original units:
+            # preserves exact amplitude ~1.0 on high-offset low-spread rows (`[10001, 10003]`)
+            # AND prevents `(1e20)^2` overflow!
+            h_min = h_safe.detach().amin(dim=-1, keepdim=True)
+            h_max = h_safe.detach().amax(dim=-1, keepdim=True)
+            h_mid = 0.5 * h_min + 0.5 * h_max
+            h_sh = h_safe - h_mid
+            s_h_row = h_sh.detach().abs().amax(dim=-1, keepdim=True)
+            s_h_safe = torch.where(s_h_row > 1e4, s_h_row, torch.ones_like(s_h_row))
+            h_u = h_sh / s_h_safe
+            h_u_c = h_u - h_u.mean(dim=-1, keepdim=True)
+            h_u_var = (h_u_c * h_u_c).mean(dim=-1, keepdim=True)
+            eps_h_u = ((float(self.in_norm.eps) / s_h_safe) / s_h_safe).clamp_min(1e-30)
+            h_normed_cd = h_u_c * torch.rsqrt(h_u_var + eps_h_u)
+            if self.in_norm.weight is not None:
+                h_normed_cd = h_normed_cd * self.in_norm.weight.to(device=dev, dtype=cd)
+            if self.in_norm.bias is not None:
+                h_normed_cd = h_normed_cd + self.in_norm.bias.to(device=dev, dtype=cd)
             w_dt = self.sig_enc.weight.dtype
-            h_normed = self.in_norm(h_safe.to(dtype=w_dt))
+            h_normed = h_normed_cd.to(dtype=w_dt)
             sig_params = self.sig_enc(h_normed).to(dtype=cd)
             noise_params = self.noise_enc(h_normed).to(dtype=cd)
 
@@ -888,6 +930,9 @@ class CausalSignalNoiseVIB(nn.Module):
                 modality_mask=modality_mask,
                 modality_age=modality_age,
             )
+            noise_tgts = torch.where(
+                torch.isfinite(noise_tgts), noise_tgts, torch.zeros_like(noise_tgts)
+            ).clamp(0.0, 1.0)
             v_denom = valid_f.sum().clamp_min(1.0)
             has_v = (valid_f.sum() > 0.5).to(dtype=cd)
             bce_absorb = F.binary_cross_entropy_with_logits(

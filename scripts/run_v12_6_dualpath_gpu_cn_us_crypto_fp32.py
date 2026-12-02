@@ -56,6 +56,7 @@ from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (  # noqa: E4
     compute_val_composite_score,
 )
 from mars_titan.models.mmarrs.dual_path_orthogonal_symplectic_v12_6 import (  # noqa: E402
+    CausalMultiScaleAssetMemoryBank,
     OrthogonalDualPathSymplecticNet,
     dualpath_linear_aux_loss,
     get_dualpath_param_groups,
@@ -88,6 +89,73 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
 )
 
 
+class CompactAssetSlotMapper:
+    """Strictly causal chronological CPU int64 -> compact `[0..U-1]` slot mapper (0 Python loops).
+
+    Supports arbitrary sparse, negative, INT64_MIN/MAX, newly observed, and duplicate asset IDs
+    while sizing the GPU memory bank strictly to the unique observed catalog `U` (~5.78 MiB on US).
+    """
+
+    def __init__(self) -> None:
+        self._keys_np: np.ndarray = np.empty((0,), dtype=np.int64)
+        self._slots_np: np.ndarray = np.empty((0,), dtype=np.int64)
+        self._next_slot: int = 0
+
+    @property
+    def num_slots(self) -> int:
+        return self._next_slot
+
+    def map_cpu_ids(self, asset_ids: torch.Tensor) -> tuple[torch.Tensor, int, bool]:
+        """Map raw int64 `asset_ids` on CPU to compact `(slot_ids, slot_capacity, has_dups)`."""
+        if int(asset_ids.numel()) == 0:
+            return torch.empty((0,), dtype=torch.int64), self._next_slot, False
+        aids_np = np.ascontiguousarray(asset_ids.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
+        n_cur = int(self._keys_np.size)
+        if n_cur > 0:
+            idx = np.searchsorted(self._keys_np, aids_np)
+            idx_c = np.minimum(idx, n_cur - 1)
+            hit = (idx < n_cur) & (self._keys_np[idx_c] == aids_np)
+        else:
+            idx = np.zeros(aids_np.size, dtype=np.int64)
+            hit = np.zeros(aids_np.size, dtype=bool)
+
+        if bool(hit.all()):
+            slots_np = np.ascontiguousarray(self._slots_np[idx], dtype=np.int64)
+        else:
+            new_ids = np.unique(aids_np[~hit])
+            n_new = int(new_ids.size)
+            new_slots = np.arange(self._next_slot, self._next_slot + n_new, dtype=np.int64)
+            self._next_slot += n_new
+            if n_cur == 0:
+                self._keys_np = new_ids
+                self._slots_np = new_slots
+            else:
+                merged_k = np.concatenate((self._keys_np, new_ids))
+                merged_s = np.concatenate((self._slots_np, new_slots))
+                order = np.argsort(merged_k, kind="mergesort")
+                self._keys_np = np.ascontiguousarray(merged_k[order], dtype=np.int64)
+                self._slots_np = np.ascontiguousarray(merged_s[order], dtype=np.int64)
+            idx2 = np.searchsorted(self._keys_np, aids_np)
+            slots_np = np.ascontiguousarray(self._slots_np[idx2], dtype=np.int64)
+
+        has_dups = bool(
+            slots_np.size > 1 and int(np.bincount(slots_np, minlength=self._next_slot).max()) > 1
+        )
+        return torch.from_numpy(slots_np), self._next_slot, has_dups
+
+    def attach_to_session(self, sess: dict[str, Any]) -> dict[str, Any]:
+        """Return shallow session copy enriched with compact slot metadata on CPU."""
+        aid = sess.get("asset_ids")
+        if not isinstance(aid, torch.Tensor):
+            return sess
+        slots_t, cap, has_dups = self.map_cpu_ids(aid)
+        out = dict(sess)
+        out["_asset_slots"] = slots_t
+        out["_asset_slot_cap"] = int(cap)
+        out["_asset_slot_has_dups"] = bool(has_dups)
+        return out
+
+
 def _eval_dualpath_split(
     model: OrthogonalDualPathSymplecticNet,
     sessions: list[dict[str, torch.Tensor]],
@@ -95,17 +163,36 @@ def _eval_dualpath_split(
     device: torch.device,
     warmup_sessions: list[dict[str, torch.Tensor]] | None = None,
     market: str = "US",
+    metrics_only: bool = False,
 ) -> dict[str, Any]:
     model.eval()
     bank = model.init_memory_bank()
+    use_slot_path = isinstance(bank, CausalMultiScaleAssetMemoryBank) and isinstance(
+        model, OrthogonalDualPathSymplecticNet
+    )
+    slot_mapper = CompactAssetSlotMapper() if use_slot_path else None
+    n_q = len(QUANTILE_LEVELS_9)
+    taus_f64 = np.asarray(QUANTILE_LEVELS_9, dtype=np.float64)
+
     # Strictly causal warmup on immediately preceding sessions (< split start)
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
         if warmup_sessions:
             for s in warmup_sessions[-25:]:
                 x = _extract_session_x(s, device)
-                mac = _extract_macro(s, device)
-                aid = s["asset_ids"].to(device=device)
-                _ = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
+                if use_slot_path and slot_mapper is not None:
+                    slots_cpu, slot_cap, has_dups = slot_mapper.map_cpu_ids(s["asset_ids"])
+                    slots_d = slots_cpu.to(device=device, non_blocking=(device.type == "cuda"))
+                    model.warmup_memory_bank(
+                        x,
+                        mem_bank=bank,
+                        slot_ids=slots_d,
+                        slot_capacity=slot_cap,
+                        has_duplicate_slots=has_dups,
+                    )
+                else:
+                    mac = _extract_macro(s, device)
+                    aid = s["asset_ids"].to(device=device)
+                    _ = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
 
         preds, alphas, ys, qs, probs, vols, advs, exps, aids, days, confs = (
             [],
@@ -127,15 +214,32 @@ def _eval_dualpath_split(
         raw_nan_count = 0
         raw_q_nan_count = 0
         raw_prob_nan_count = 0
+        pb_sum = 0.0
+        obs_cnt = 0
+        crps_bad = False
+        n_scored_obs = 0
         default_is_crypto = str(market).upper() == "CRYPTO"
+        d2h_buf: torch.Tensor | None = None
 
         head_dp = model.deep_trunk.head
         use_post_cal = bool(head_dp.pre_scale_align or head_dp.pre_proper_prob_head)
         for s in sessions:
             x = _extract_session_x(s, device)
             mac = _extract_macro(s, device)
-            aid_t = s["asset_ids"].to(device=device)
-            out = model(x, macro=mac, asset_ids=aid_t, mem_bank=bank)
+            if use_slot_path and slot_mapper is not None:
+                slots_cpu, slot_cap, has_dups = slot_mapper.map_cpu_ids(s["asset_ids"])
+                slots_d = slots_cpu.to(device=device, non_blocking=(device.type == "cuda"))
+                out = model(
+                    x,
+                    macro=mac,
+                    mem_bank=bank,
+                    slot_ids=slots_d,
+                    slot_capacity=slot_cap,
+                    has_duplicate_slots=has_dups,
+                )
+            else:
+                aid_t = s["asset_ids"].to(device=device)
+                out = model(x, macro=mac, asset_ids=aid_t, mem_bank=bank)
             y_cs_dp = (
                 torch.nn.functional.softplus(model.lin_weight) * out["y_lin"]
                 + torch.nn.functional.softplus(model.nl_weight) * out["alpha_perp"]
@@ -143,35 +247,71 @@ def _eval_dualpath_split(
             out["y_cs"] = y_cs_dp
             if use_post_cal:
                 out = head_dp.apply_post_head_pre_calibration(out, y_cs_override=y_cs_dp)
-            p_raw = deployed_point_prediction(out)
-            a_raw = deployed_cross_sectional_alpha(out)
-            p_np = p_raw.detach().cpu().numpy().astype(np.float32)
-            a_np = a_raw.detach().cpu().numpy().astype(np.float32)
-            p_fin = np.isfinite(p_np) & np.isfinite(a_np)
-            raw_nan_count += int((~p_fin).sum())
-
-            q_raw_np = out["quantiles"].detach().cpu().numpy().astype(np.float32)
-            q_fin = np.isfinite(q_raw_np).all(axis=-1)
-            raw_q_nan_count += int((~q_fin).sum())
-            q_np = q_raw_np.copy()
-            if np.any(q_fin):
-                q_np[q_fin] = np.sort(q_np[q_fin], axis=-1)
-
+            p_raw = deployed_point_prediction(out).detach().float()
+            a_raw = deployed_cross_sectional_alpha(out).detach().float()
+            q_raw = out["quantiles"].detach().float()
+            if q_raw.ndim != 2 or int(q_raw.shape[1]) != n_q:
+                raise ValueError(
+                    f"Expected quantile head shape [N, {n_q}], got {tuple(q_raw.shape)}"
+                )
             if "prob_up" in out:
                 pr_raw = out["prob_up"].detach().float()
             else:
                 pr_raw = torch.sigmoid(out["dir_logit"].detach().to(dtype=torch.float64)).to(
                     dtype=torch.float32
                 )
-            pr_raw_np = pr_raw.cpu().numpy().astype(np.float32)
+
+            # Single coalesced D2H transfer per session (replaces 5 separate host syncs!)
+            if metrics_only:
+                packed_gpu = torch.cat(
+                    (p_raw.unsqueeze(-1), a_raw.unsqueeze(-1), pr_raw.unsqueeze(-1), q_raw), dim=-1
+                )
+            else:
+                c_raw = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).detach().float()
+                packed_gpu = torch.cat(
+                    (
+                        p_raw.unsqueeze(-1),
+                        a_raw.unsqueeze(-1),
+                        pr_raw.unsqueeze(-1),
+                        c_raw.unsqueeze(-1),
+                        q_raw,
+                    ),
+                    dim=-1,
+                )
+            n = int(packed_gpu.shape[0])
+            n_cols = int(packed_gpu.shape[1])
+            if device.type == "cuda" and n > 0:
+                if d2h_buf is None or int(d2h_buf.shape[0]) < n or int(d2h_buf.shape[1]) != n_cols:
+                    cap_n = max(n, int(n * 1.25) + 1)
+                    d2h_buf = torch.empty((cap_n, n_cols), dtype=torch.float32, pin_memory=True)
+                d2h_view = d2h_buf[:n]
+                d2h_view.copy_(packed_gpu, non_blocking=False)
+                packed_np = d2h_view.numpy()
+            else:
+                packed_np = packed_gpu.cpu().numpy().astype(np.float32, copy=False)
+
+            # Owning copies (`copy=True`) prevent reusable pinned `d2h_buf` from overwriting
+            # retained singleton (`N=1`) slices across subsequent sessions!
+            p_np = np.array(packed_np[:, 0], dtype=np.float32, copy=True, order="C")
+            a_np = np.array(packed_np[:, 1], dtype=np.float32, copy=True, order="C")
+            pr_raw_np = np.array(packed_np[:, 2], dtype=np.float32, copy=True, order="C")
+            q_off = 3 if metrics_only else 4
+            q_raw_np = np.array(
+                packed_np[:, q_off : q_off + n_q], dtype=np.float32, copy=True, order="C"
+            )
+
+            p_fin = np.isfinite(p_np) & np.isfinite(a_np)
+            raw_nan_count += int((~p_fin).sum())
+            q_fin = np.isfinite(q_raw_np).all(axis=-1)
+            raw_q_nan_count += int((~q_fin).sum())
+            q_np = q_raw_np.copy()
+            if np.any(q_fin):
+                q_np[q_fin] = np.sort(q_np[q_fin], axis=-1)
+
             pr_ok = np.isfinite(pr_raw_np) & (pr_raw_np >= 0.0) & (pr_raw_np <= 1.0)
             raw_prob_nan_count += int((~pr_ok).sum())
-            pr_np = np.where(
-                pr_ok, np.clip(pr_raw_np, np.float32(1e-7), np.float32(1.0 - 1e-7)), pr_raw_np
-            ).astype(np.float32)
-            c_np = (1.0 - 0.5 * out["p_noise"]).clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
+
             y_np = s["target_returns"][:, 0].numpy().astype(np.float32)
-            n = len(p_np)
             tv_np = np.isfinite(y_np)
             hm_s = s.get("horizon_mask")
             if isinstance(hm_s, torch.Tensor) and hm_s.ndim >= 2 and int(hm_s.shape[0]) == n:
@@ -179,6 +319,38 @@ def _eval_dualpath_split(
             tv_s = s.get("target_valid_mask")
             if isinstance(tv_s, torch.Tensor) and int(tv_s.numel()) == n:
                 tv_np &= tv_s.detach().cpu().numpy().astype(bool).reshape(-1)
+            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
+            d_i = extract_pre2024_session_day(s, context="v12_6_eval")
+
+            ic_ok = tv_np & p_fin
+            if int(ic_ok.sum()) >= 2:
+                ics.append(_rank_ic_np(a_np[ic_ok], y_clean[ic_ok]))
+
+            if metrics_only:
+                n_scored_obs += int(tv_np.sum())
+                if not crps_bad:
+                    q64 = np.asarray(q_np, dtype=np.float64)
+                    y64 = np.asarray(y_clean, dtype=np.float64)
+                    if q64.ndim == 2 and int(q64.shape[-1]) == n_q:
+                        scored = tv_np & np.isfinite(y64)
+                        q_fin64 = np.isfinite(q64).all(axis=-1)
+                        if np.any(scored & ~q_fin64):
+                            crps_bad = True
+                        else:
+                            n_fin = int(scored.sum())
+                            if n_fin > 0:
+                                diff = y64[scored][:, None] - q64[scored]
+                                pb = np.maximum(
+                                    taus_f64[None, :] * diff, (taus_f64[None, :] - 1.0) * diff
+                                )
+                                pb_sum += float(np.sum(np.mean(pb, axis=-1)))
+                                obs_cnt += n_fin
+                continue
+
+            pr_np = np.where(
+                pr_ok, np.clip(pr_raw_np, np.float32(1e-7), np.float32(1.0 - 1e-7)), pr_raw_np
+            ).astype(np.float32)
+            c_np = np.array(packed_np[:, 3], dtype=np.float32, copy=True, order="C")
             inv_s = s.get("is_investable_liq")
             inv_np = (
                 inv_s.detach().cpu().numpy().astype(bool).reshape(-1)
@@ -196,7 +368,6 @@ def _eval_dualpath_split(
                     else np.full(n, default_is_crypto, dtype=bool)
                 )
             )
-            y_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds.append(p_np)
             alphas.append(a_np)
             ys.append(y_clean)
@@ -209,14 +380,31 @@ def _eval_dualpath_split(
             advs.append(s["adv_usd"].numpy().astype(np.float32))
             exps.append(s["exposures"].numpy().astype(np.float32))
             aids.append(s["asset_ids"].numpy().astype(np.int64))
-            d_i = extract_pre2024_session_day(s, context="v12_6_eval")
             days.append(np.full(n, d_i, dtype=np.int64))
             confs.append(c_np)
             bounds.append((off, off + n))
             off += n
-            ic_ok = tv_np & p_fin
-            if int(ic_ok.sum()) >= 2:
-                ics.append(_rank_ic_np(a_np[ic_ok], y_clean[ic_ok]))
+
+    if metrics_only:
+        ic_fin = [float(v) for v in ics if np.isfinite(v)]
+        ic_m = float(np.mean(ic_fin)) if ic_fin else 0.0
+        ic_sd = float(np.std(ic_fin, ddof=1)) if len(ic_fin) >= 2 else 0.0
+        icir = float(ic_m / ic_sd) if ic_sd > 1e-12 else 0.0
+        crps = (
+            float("nan")
+            if crps_bad
+            else ((2.0 * pb_sum / float(obs_cnt)) if obs_cnt > 0 else float("nan"))
+        )
+        return {
+            "rank_ic": float(np.mean(ics)) if ics else 0.0,
+            "icir": float(icir),
+            "crps": float(crps),
+            "n_scored_obs": n_scored_obs,
+            "raw_nan_count": raw_nan_count,
+            "raw_q_nan_count": raw_q_nan_count,
+            "raw_prob_nan_count": raw_prob_nan_count,
+            "arr": None,
+        }
 
     icir, crps = compute_eval_icir_and_crps(ics, ys, qs, tvs)
     n_scored_obs = int(sum(int(tv.sum()) for tv in tvs))
@@ -395,7 +583,7 @@ def _train_one_dualpath(
             model, gpu_ema_max_params=gpu_ema_max_params, decay=0.99
         )
     if use_adaptive_wsd or hooks is not None:
-        rank_probe = HiddenRankFloorRegularizer().to(device)
+        rank_probe = HiddenRankFloorRegularizer(w_var=0.0, w_cov=0.0).to(device)
     is_cpu_swa = swa_mode == "cpu_epoch_boundary_swa"
 
     v14_flags: dict[str, Any] = {
@@ -514,7 +702,14 @@ def _train_one_dualpath(
         hook_tmp.write_text(cfg_text, encoding="utf-8")
         os.replace(hook_tmp, hook_cfg)
 
-    v126_keys = (*_V12_H2D_KEYS, "asset_ids", "realized_vol")
+    v126_keys = (
+        *_V12_H2D_KEYS,
+        "asset_ids",
+        "realized_vol",
+        "_asset_slots",
+        "_asset_slot_cap",
+        "_asset_slot_has_dups",
+    )
     head_dp = model.deep_trunk.head
     use_post_cal = bool(head_dp.pre_scale_align or head_dp.pre_proper_prob_head)
     moe_acc = MoELoadBiasAccumulator(model)
@@ -523,6 +718,7 @@ def _train_one_dualpath(
         for ep in range(start_ep, max_epochs + 1):
             model.train()
             bank = model.init_memory_bank()
+            slot_mapper = CompactAssetSlotMapper()
             ep_t0 = time.monotonic()
             opt.zero_grad(set_to_none=True)
             moe_acc.reset()
@@ -548,11 +744,21 @@ def _train_one_dualpath(
             ep_gn_cnt = torch.zeros((), device=device, dtype=torch.float32)
 
             for sess in _iter_v12_sessions_h2d(
-                train_s, device, keys=v126_keys, min_valid=16, max_abs_y=max_abs_y
+                train_s,
+                device,
+                keys=v126_keys,
+                min_valid=16,
+                max_abs_y=max_abs_y,
+                enrich_cpu_fn=slot_mapper.attach_to_session,
             ):
                 x = _extract_session_x(sess, device)
                 mac = _extract_macro(sess, device)
                 aid = sess["asset_ids"].to(device=device, non_blocking=True)
+                slot_ids_s = sess.get("_asset_slots")
+                if isinstance(slot_ids_s, torch.Tensor):
+                    slot_ids_s = slot_ids_s.to(device=device, non_blocking=True)
+                slot_cap_s = sess.get("_asset_slot_cap")
+                slot_dups_s = sess.get("_asset_slot_has_dups")
                 y1 = sess["target_returns"][:, 0].to(
                     device=device, dtype=torch.float32, non_blocking=True
                 )
@@ -582,12 +788,9 @@ def _train_one_dualpath(
                     else None
                 )
                 if not buf_tl:
-                    # Snapshot causal memory bank & churn carry at window start so a rejected
-                    # accumulation window NEVER leaves writes in `bank._state` or epoch telemetry!
-                    win_bank_snap = {
-                        k_b: (v_b[0].clone(), v_b[1].clone(), v_b[2].clone())
-                        for k_b, v_b in bank._state.items()
-                    }
+                    # Snapshot on-device memory bank (~5.8 MiB) & churn carry at window start so a
+                    # rejected accumulation window NEVER leaves writes in `bank` or epoch telemetry!
+                    win_bank_snap = bank.snapshot()
                     win_prev_aid_snap = (
                         prev_aid_s.detach().clone() if prev_aid_s is not None else None
                     )
@@ -604,7 +807,15 @@ def _train_one_dualpath(
                     torch.amp.autocast(device_type=device.type, enabled=False),
                     moe_acc.capture_forward(),
                 ):
-                    out = model(x, macro=mac, asset_ids=aid, mem_bank=bank)
+                    out = model(
+                        x,
+                        macro=mac,
+                        asset_ids=aid,
+                        mem_bank=bank,
+                        slot_ids=slot_ids_s,
+                        slot_capacity=int(slot_cap_s) if slot_cap_s is not None else None,
+                        has_duplicate_slots=bool(slot_dups_s) if slot_dups_s is not None else None,
+                    )
                 y_cs_dp = (
                     torch.nn.functional.softplus(model.lin_weight) * out["y_lin"]
                     + torch.nn.functional.softplus(model.nl_weight) * out["alpha_perp"]
@@ -672,7 +883,7 @@ def _train_one_dualpath(
                             and lat_h.ndim >= 2
                             and int(lat_h.shape[0]) >= 4
                         ):
-                            rp_out = rank_probe(lat_h.detach(), valid_mask=y_ok)
+                            rp_out = rank_probe(lat_h.detach(), valid_mask=y_ok, rank_only=True)
                             er_v = rp_out["participation_rank"]
                             er_ok = (
                                 torch.isfinite(er_v)
@@ -734,7 +945,7 @@ def _train_one_dualpath(
                     else:
                         opt.zero_grad(set_to_none=True)
                         moe_acc.reset()
-                        bank._state = win_bank_snap
+                        bank.restore(win_bank_snap)
                         prev_aid_s = win_prev_aid_snap
                         prev_alpha_s = win_prev_alpha_snap
                     buf_tl.clear()
@@ -793,7 +1004,7 @@ def _train_one_dualpath(
                 else:
                     opt.zero_grad(set_to_none=True)
                     moe_acc.reset()
-                    bank._state = win_bank_snap
+                    bank.restore(win_bank_snap)
                     prev_aid_s = win_prev_aid_snap
                     prev_alpha_s = win_prev_alpha_snap
                 buf_tl.clear()
@@ -805,7 +1016,12 @@ def _train_one_dualpath(
 
             epochs_ran = ep
             val_r = _eval_dualpath_split(
-                model, splits["val"], device=device, warmup_sessions=train_s, market=market
+                model,
+                splits["val"],
+                device=device,
+                warmup_sessions=train_s,
+                market=market,
+                metrics_only=True,
             )
             val_has_nan = (
                 int(val_r.get("raw_nan_count", 0)) > 0
@@ -1001,7 +1217,12 @@ def _train_one_dualpath(
     if use_adaptive_wsd and stop_reason != "paused" and has_swa_candidate:
         with weight_ema.average_parameters():
             val_ema = _eval_dualpath_split(
-                model, splits["val"], device=device, warmup_sessions=train_s, market=market
+                model,
+                splits["val"],
+                device=device,
+                warmup_sessions=train_s,
+                market=market,
+                metrics_only=True,
             )
         ema_has_nan = (
             int(val_ema.get("raw_nan_count", 0)) > 0

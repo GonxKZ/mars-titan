@@ -325,16 +325,41 @@ def sanitize_segment(text: str, *, fallback: str = "unknown") -> str:
 
 
 def canonicalize_arm(raw_arm: str | None) -> str:
-    """Map dataset arm aliases (e.g. `v13_moderno_2000`) to canonical arm names."""
+    """Map exact known dataset arm aliases (e.g. `v13_moderno_2000`) to canonical arm names."""
     low = str(raw_arm or "").strip().lower()
     if not low:
         return "moderno"
+    exact_map = {
+        "crypto_24x7": "crypto_24x7",
+        "v14_crypto_24x7": "crypto_24x7",
+        "window_2020_2023": "window_2020_2023",
+        "v14_window_2020_2023": "window_2020_2023",
+        "continuo": "continuo",
+        "v13_continuo_1926": "continuo",
+        "v10_continuo_1926": "continuo",
+        "continuo_1926": "continuo",
+        "continuo_1926_2023": "continuo",
+        "moderno": "moderno",
+        "v13_moderno_2000": "moderno",
+        "v10_modern_2000": "moderno",
+        "moderno_2000": "moderno",
+        "moderno_2000_2023": "moderno",
+        "modern": "moderno",
+    }
+    if low in exact_map:
+        return exact_map[low]
+    toks = [t for t in low.split("__") if t]
+    hits: set[str] = set()
     if "crypto" in low:
-        return "crypto_24x7"
+        hits.add("crypto_24x7")
+    if any(t in {"window_2020_2023", "v14_window_2020_2023"} for t in toks):
+        hits.add("window_2020_2023")
     if "continu" in low or "1926" in low:
-        return "continuo"
+        hits.add("continuo")
     if "modern" in low or "2000" in low:
-        return "moderno"
+        hits.add("moderno")
+    if len(hits) == 1:
+        return next(iter(hits))
     return sanitize_segment(low)
 
 
@@ -3065,32 +3090,69 @@ def run_44metrics_hook(
     """Invoke `run_master_38metrics_9robustness_v13_fp32.py` against the classified archive."""
     auditor = REPO_ROOT / "scripts" / "run_master_38metrics_9robustness_v13_fp32.py"
     out_dir = staging_dir / "audit_44metrics"
-    markets = sorted({str(e["market"]).upper() for e in entries if e.get("market")}) or ["CN", "US"]
-    arms = sorted(
-        {str(e["arm"]).lower() for e in entries if e.get("arm") in ("moderno", "continuo")}
-    ) or ["moderno", "continuo"]
+    valid_audit_arms = ("moderno", "continuo", "window_2020_2023")
+    present_pairs = sorted(
+        {
+            (str(e["market"]).upper(), str(e["arm"]).lower())
+            for e in entries
+            if e.get("market") and str(e.get("arm", "")).lower() in valid_audit_arms
+        }
+    )
+    if not present_pairs:
+        markets_all = sorted({str(e["market"]).upper() for e in entries if e.get("market")}) or [
+            "CN",
+            "US",
+        ]
+        invocations: list[tuple[list[str], list[str], Path]] = [
+            (markets_all, ["moderno", "continuo"], out_dir)
+        ]
+    else:
+        all_markets = sorted({m for m, _a in present_pairs})
+        all_arms = sorted({a for _m, a in present_pairs})
+        if len(present_pairs) == len(all_markets) * len(all_arms):
+            invocations = [(all_markets, all_arms, out_dir)]
+        else:
+            # Sparse market/arm subsets: invoke strictly per present arm (NEVER Cartesian!).
+            invocations = [
+                (
+                    sorted({m for m, a in present_pairs if a == arm_k}),
+                    [arm_k],
+                    out_dir / arm_k,
+                )
+                for arm_k in all_arms
+            ]
 
-    cmd = [
-        sys.executable,
-        str(auditor),
-        "--campaign-root",
-        str(staging_dir),
-        "--out-dir",
-        str(out_dir),
-        "--markets",
-        ",".join(markets),
-        "--arms",
-        ",".join(arms),
-        "--workers",
-        str(max(1, int(workers))),
-    ]
-    if strict_all_models:
-        cmd.append("--strict-all-models")
-    if run_all_robustness:
-        cmd.append("--run-all-robustness")
+    cmds: list[list[str]] = []
+    for inv_markets, inv_arms, inv_out in invocations:
+        c = [
+            sys.executable,
+            str(auditor),
+            "--campaign-root",
+            str(staging_dir),
+            "--out-dir",
+            str(inv_out),
+            "--markets",
+            ",".join(inv_markets),
+            "--arms",
+            ",".join(inv_arms),
+            "--workers",
+            str(max(1, int(workers))),
+        ]
+        if strict_all_models:
+            c.append("--strict-all-models")
+        if run_all_robustness:
+            c.append("--run-all-robustness")
+        cmds.append(c)
 
     if dry_run:
-        return {"ran": False, "dry_run": True, "out_dir": str(out_dir), "command": cmd}
+        return {
+            "ran": False,
+            "dry_run": True,
+            "out_dir": str(out_dir),
+            "command": cmds[0],
+            "commands": cmds,
+            "pairs": present_pairs,
+        }
 
     # Build a clean transient market-keyed view of archived RIVAL__*.npz so `_detect_market`
     # always sees `/<MARKET>/RIVAL__*.npz` without renaming archived files.
@@ -3110,20 +3172,28 @@ def run_44metrics_hook(
                 if not dst.exists():
                     os.symlink(src, dst)
                 has_rivals = True
-        full_cmd = list(cmd)
-        if has_rivals:
-            full_cmd.extend(["--rivals-root", str(rivals_view)])
-        else:
-            full_cmd.extend(["--rivals-root", ""])
         env = dict(os.environ)
         env.setdefault("CUDA_VISIBLE_DEVICES", "")
-        proc = _run_cmd(full_cmd, env=env, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"44-metrics auditor failed (rc={proc.returncode}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()[-1000:]}"
-            )
-    return {"ran": True, "dry_run": False, "out_dir": str(out_dir), "command": cmd}
+        for base_cmd in cmds:
+            full_cmd = list(base_cmd)
+            if has_rivals:
+                full_cmd.extend(["--rivals-root", str(rivals_view)])
+            else:
+                full_cmd.extend(["--rivals-root", ""])
+            proc = _run_cmd(full_cmd, env=env, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"44-metrics auditor failed (rc={proc.returncode}): "
+                    f"{proc.stderr.strip() or proc.stdout.strip()[-1000:]}"
+                )
+    return {
+        "ran": True,
+        "dry_run": False,
+        "out_dir": str(out_dir),
+        "command": cmds[0],
+        "commands": cmds,
+        "pairs": present_pairs,
+    }
 
 
 # ---------------------------------------------------------------------------

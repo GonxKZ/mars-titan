@@ -24,8 +24,9 @@ NODES: tuple[str, ...] = ("f1", "f2", "f3", "f4", "f5", "dgx")
 ARM_MODERN = "moderno"
 ARM_CONTINUOUS = "continuo"
 ARM_CRYPTO = "crypto_24x7"
+ARM_WINDOW_2020 = "window_2020_2023"
 ARMS: tuple[str, ...] = (ARM_MODERN, ARM_CONTINUOUS)
-ALL_ARMS: tuple[str, ...] = (ARM_MODERN, ARM_CONTINUOUS, ARM_CRYPTO)
+ALL_ARMS: tuple[str, ...] = (ARM_MODERN, ARM_CONTINUOUS, ARM_CRYPTO, ARM_WINDOW_2020)
 MARKETS: tuple[str, ...] = ("CN", "US")
 ALL_MARKETS: tuple[str, ...] = ("CN", "US", "CRYPTO")
 FOUR_ARMS: tuple[tuple[str, str], ...] = (
@@ -39,6 +40,7 @@ DEFAULT_ARM_DATASETS: dict[str, str] = {
     ARM_MODERN: "v13_moderno_2000",
     ARM_CONTINUOUS: "v13_continuo_1926",
     ARM_CRYPTO: "v14_crypto_24x7",
+    ARM_WINDOW_2020: "v14_window_2020_2023",
 }
 DEFAULT_SEED = 42
 DEFAULT_EXTRA_SEEDS: tuple[int, ...] = (101, 7)
@@ -365,6 +367,8 @@ def build_node_queue(
 
     all_pairs: tuple[tuple[str, str], ...] = (
         *FOUR_ARMS,
+        ("CN", ARM_WINDOW_2020),
+        ("US", ARM_WINDOW_2020),
         ("CRYPTO", ARM_CRYPTO),
         ("CRYPTO", ARM_MODERN),
     )
@@ -376,12 +380,12 @@ def build_node_queue(
         for extra in extra_seeds:
             if int(extra) == int(seed):
                 continue
-            for arm in ARMS:
+            for arm in (*ARMS, ARM_WINDOW_2020):
                 add(1, champion, "CN", arm, int(extra))
                 early_seed_jobs.add(("CN", arm, int(extra)))
     for tier, market, market_arms in (
-        (1, "CN", ARMS),
-        (2, "US", ARMS),
+        (1, "CN", (*ARMS, ARM_WINDOW_2020)),
+        (2, "US", (*ARMS, ARM_WINDOW_2020)),
         (2, "CRYPTO", (ARM_CRYPTO, ARM_MODERN)),
     ):
         for entry in variations:

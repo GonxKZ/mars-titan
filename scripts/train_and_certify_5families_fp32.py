@@ -2692,13 +2692,23 @@ def _session_to_dev(s_cpu: Mapping[str, Any], dev: torch.device) -> dict[str, to
 def _iter_lazy_pinned_h2d(
     sessions: Sequence[dict[str, torch.Tensor]],
     dev: torch.device,
+    *,
+    yield_cpu: bool = False,
 ) -> Any:
     """Lazy O(2-session) double-buffered pinned H2D prefetcher (never calls `list(sessions)`)."""
     it = iter(sessions)
     try:
         first = next(it)
     except StopIteration:
+        close_fn = getattr(it, "close", None)
+        if callable(close_fn):
+            close_fn()
         return
+    except BaseException:
+        close_fn = getattr(it, "close", None)
+        if callable(close_fn):
+            close_fn()
+        raise
     stream = torch.cuda.Stream(device=dev)
     staging_slabs: list[dict[tuple[str, torch.dtype], torch.Tensor]] = [{}, {}]
     slot_events = [torch.cuda.Event(), torch.cuda.Event()]
@@ -2740,11 +2750,13 @@ def _iter_lazy_pinned_h2d(
 
     try:
         with torch.cuda.stream(stream):
+            nxt_cpu = first
             nxt = _stage(first, 0)
         idx = 0
         while True:
             cur_stream = torch.cuda.current_stream(dev)
             cur_stream.wait_stream(stream)
+            cur_cpu = nxt_cpu
             cur = nxt
             for v in cur.values():
                 if isinstance(v, torch.Tensor):
@@ -2752,20 +2764,26 @@ def _iter_lazy_pinned_h2d(
             try:
                 following = next(it)
             except StopIteration:
-                yield cur
+                yield (cur_cpu, cur) if yield_cpu else cur
                 return
             idx += 1
             with torch.cuda.stream(stream):
+                nxt_cpu = following
                 nxt = _stage(following, idx & 1)
-            yield cur
+            yield (cur_cpu, cur) if yield_cpu else cur
     finally:
         # Drain in-flight async H2D DMA on early break / JobPaused / OOM before
-        # pinned `staging_slabs` are garbage-collected (prevents CUDA use-after-free).
-        for s in (0, 1):
-            if slot_in_flight[s]:
-                slot_events[s].synchronize()
-                slot_in_flight[s] = False
-        stream.synchronize()
+        # pinned `staging_slabs` are garbage-collected AND close upstream prefetch iterator!
+        try:
+            for s in (0, 1):
+                if slot_in_flight[s]:
+                    slot_events[s].synchronize()
+                    slot_in_flight[s] = False
+            stream.synchronize()
+        finally:
+            close_fn = getattr(it, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def _iter_dev_sessions(
@@ -2793,11 +2811,57 @@ def _iter_dev_sessions(
         else:
             # Lazy memmap/prefetch sequence: stream via O(2-session) double-buffered pinned H2D
             # without ever calling list(sessions) (~19.5 GB host-RAM spike eliminated!).
-            for b_gpu in _iter_lazy_pinned_h2d(sessions, dev):
-                yield _normalize_dev_batch(b_gpu)
+            h2d_it = _iter_lazy_pinned_h2d(sessions, dev)
+            try:
+                for b_gpu in h2d_it:
+                    yield _normalize_dev_batch(b_gpu)
+            finally:
+                h2d_it.close()
     else:
-        for s_cpu in sessions:
-            yield _session_to_dev(s_cpu, dev)
+        src_it = iter(sessions)
+        try:
+            for s_cpu in src_it:
+                yield _session_to_dev(s_cpu, dev)
+        finally:
+            close_fn = getattr(src_it, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
+def _iter_cpu_and_dev_sessions(
+    sessions: Sequence[dict[str, torch.Tensor]],
+    dev: torch.device,
+    bw_profile: BlackwellProfile,
+    *,
+    preloaded_dev: Sequence[dict[str, torch.Tensor]] | None = None,
+) -> Any:
+    """Single-read evaluation streamer yielding `(s_cpu, b_dev)` with EXACTLY 1 read per session."""
+    if preloaded_dev is not None:
+        yield from zip(sessions, preloaded_dev, strict=True)
+        return
+    use_pinned = (
+        dev.type == "cuda"
+        and str(getattr(bw_profile, "target", "")) in ("sm_120", "sm_90")
+        and bool(getattr(bw_profile, "use_pinned_prefetch", True))
+    )
+    if use_pinned:
+        # Single-read double-buffered pinned H2D traversal for BOTH lazy sequences AND native
+        # `ZeroCopySessionView` (never traverses `sessions` twice via `zip(sessions, ...)`!).
+        h2d_it = _iter_lazy_pinned_h2d(sessions, dev, yield_cpu=True)
+        try:
+            for s_cpu, b_gpu in h2d_it:
+                yield s_cpu, _normalize_dev_batch(b_gpu)
+        finally:
+            h2d_it.close()
+    else:
+        src_it = iter(sessions)
+        try:
+            for s_cpu in src_it:
+                yield s_cpu, _session_to_dev(s_cpu, dev)
+        finally:
+            close_fn = getattr(src_it, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def _preload_sessions_to_dev(
@@ -3208,10 +3272,8 @@ def _eval_split_and_collect_arrays(
     )
 
     with torch.no_grad(), blackwell_precision_context(bw_profile, device=dev):
-        for s_cpu, b in zip(
-            sessions,
-            _iter_dev_sessions(sessions, dev, bw_profile, preloaded_dev=preloaded_dev),
-            strict=True,
+        for s_cpu, b in _iter_cpu_and_dev_sessions(
+            sessions, dev, bw_profile, preloaded_dev=preloaded_dev
         ):
             if featurizer is not None:
                 b = featurize_batch_preserving_slot_masks(featurizer, b)
@@ -5426,7 +5488,7 @@ def run_super_champion_trial(
             patience=int(jepa_patience),
         )
 
-    rank_probe = HiddenRankFloorRegularizer().to(dev)
+    rank_probe = HiddenRankFloorRegularizer(w_var=0.0, w_cov=0.0).to(dev)
     conv_ctrl = (
         AdaptiveLearningConvergenceController(
             AdaptiveConvergenceConfig(
@@ -5488,6 +5550,7 @@ def run_super_champion_trial(
         mod: nn.Module = model,
         lfn: nn.Module = loss_fn,
         rprobe: nn.Module = rank_probe,
+        collect_metrics: bool = True,
     ) -> tuple[
         torch.Tensor,
         Any,
@@ -5682,25 +5745,28 @@ def run_super_champion_trial(
             if chunk_weights is not None:
                 s_loss = s_loss * float(chunk_weights[idx_c])
             tot_loss = s_loss if tot_loss is None else (tot_loss + s_loss)
-            with torch.no_grad():
-                a_det_m = o_step.get("alpha")
-                if isinstance(a_det_m, torch.Tensor):
-                    p0_m = a_det_m.detach().float()
-                    p0_1d = p0_m[:, 0] if p0_m.ndim == 2 else p0_m.reshape(-1)
-                    ic_v, act_v = _cross_sectional_rank_ic_tensor(
-                        p0_1d.unsqueeze(0),
-                        y_ret[:, 0].detach().float().unsqueeze(0),
-                        valid_mask=tv_row.unsqueeze(0),
-                    )
-                    act_f = act_v.to(dtype=torch.float32).sum()
-                    ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
-                    ic_cnt_t = ic_cnt_t + act_f
-                if fh_t is not None and fh_t.ndim >= 2 and int(fh_t.shape[0]) >= 4:
-                    rp_out = rprobe(fh_t.detach())
-                    er_v = rp_out["participation_rank"]
-                    er_ok = torch.isfinite(er_v) & (er_v >= 0.0) & (rp_out["active_rows"] >= 4.0)
-                    er_sum_t = er_sum_t + torch.where(er_ok, er_v, torch.zeros_like(er_v))
-                    er_cnt_t = er_cnt_t + er_ok.to(dtype=torch.float32)
+            if collect_metrics:
+                with torch.no_grad():
+                    a_det_m = o_step.get("alpha")
+                    if isinstance(a_det_m, torch.Tensor):
+                        p0_m = a_det_m.detach().float()
+                        p0_1d = p0_m[:, 0] if p0_m.ndim == 2 else p0_m.reshape(-1)
+                        ic_v, act_v = _cross_sectional_rank_ic_tensor(
+                            p0_1d.unsqueeze(0),
+                            y_ret[:, 0].detach().float().unsqueeze(0),
+                            valid_mask=tv_row.unsqueeze(0),
+                        )
+                        act_f = act_v.to(dtype=torch.float32).sum()
+                        ic_sum_t = ic_sum_t + (ic_v * act_v.to(dtype=torch.float32)).sum()
+                        ic_cnt_t = ic_cnt_t + act_f
+                    if fh_t is not None and fh_t.ndim >= 2 and int(fh_t.shape[0]) >= 4:
+                        rp_out = rprobe(fh_t.detach(), rank_only=True)
+                        er_v = rp_out["participation_rank"]
+                        er_ok = (
+                            torch.isfinite(er_v) & (er_v >= 0.0) & (rp_out["active_rows"] >= 4.0)
+                        )
+                        er_sum_t = er_sum_t + torch.where(er_ok, er_v, torch.zeros_like(er_v))
+                        er_cnt_t = er_cnt_t + er_ok.to(dtype=torch.float32)
             wp_cur = ld["portfolio_weights"]
             wp_ids_cur = cur_ids.detach() if cur_ids is not None else None
             if float(spec.w_churn) > 0.0 or neg_aux is not None:
@@ -5975,6 +6041,7 @@ def run_super_champion_trial(
                                 pa_u_snap,
                                 pa_ids_snap,
                                 chunk_weights if train_session_weights is not None else None,
+                                collect_metrics=False,
                             )
                             loss_2.backward()
                             if agc_params is not None:

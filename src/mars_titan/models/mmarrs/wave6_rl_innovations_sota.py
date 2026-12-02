@@ -841,11 +841,10 @@ class VectorizedMarketSandboxEnv:
         # Full Almgren-Chriss temporary + permanent sqrt impact + borrow + FM-8 CN stamp tax
         trade_usd = dw * float(self.cfg.aum_usd)
         part = (trade_usd / adv.clamp_min(1e4)).clamp(0.0, 1.0)
+        part_sqrt = torch.sqrt(part + 1e-10)
         c_lin = turnover * (float(self.cfg.spread_bps) * 1e-4)
-        c_temp = (dw * float(self.cfg.temporary_impact_eta) * vol * part.sqrt()).sum(dim=-1)
-        perm_inc = (
-            float(self.cfg.permanent_impact_gamma) * vol * torch.sign(dw_signed) * part.sqrt()
-        )
+        c_temp = (dw * float(self.cfg.temporary_impact_eta) * vol * part_sqrt).sum(dim=-1)
+        perm_inc = float(self.cfg.permanent_impact_gamma) * vol * torch.sign(dw_signed) * part_sqrt
         c_perm = 0.5 * (dw * perm_inc.abs()).sum(dim=-1) + F.relu(
             (dw_signed * self._perm_impact).sum(dim=-1)
         )
@@ -1205,30 +1204,72 @@ class TurbulenceVolDrawdownTool(nn.Module):
         rf = _sanitize(regime_features.detach().to(device=self._mu.device, dtype=torch.float32))
         if rf.ndim == 1:
             rf = rf.unsqueeze(0)
+        if int(rf.shape[0]) == 0:
+            return
         # Adapt to matching slice width if needed
         r_use = min(int(rf.shape[-1]), self.regime_dim)
         rf_pad = torch.zeros((rf.shape[0], self.regime_dim), device=self._mu.device)
         rf_pad[:, :r_use] = rf[:, :r_use]
 
-        batch_mu = rf_pad.mean(dim=0)
+        # Scale-safe per-row RMS cap (`max_rms=50.0`) prevents `(1e20)^2 = Inf` cov poisoning
+        # while staying bit-exact untouched on normal regime features (`rms <= 50.0`).
+        max_rms = 50.0
+        s_rf = rf_pad.abs().amax(dim=-1, keepdim=True)
+        s_rf_safe = torch.where(s_rf > 1.0, s_rf, torch.ones_like(s_rf))
+        rf_u = rf_pad / s_rf_safe
+        rms_u = torch.sqrt((rf_u * rf_u).mean(dim=-1, keepdim=True))
+        over_cap = rms_u > (max_rms / s_rf_safe)
+        rf_capped = torch.where(over_cap, rf_u * (max_rms / rms_u.clamp_min(1e-30)), rf_pad)
+
+        eye = torch.eye(self.regime_dim, device=self._cov.device, dtype=self._cov.dtype)
+        prev_mu = torch.where(torch.isfinite(self._mu), self._mu, torch.zeros_like(self._mu))
+        prev_cov = torch.where(torch.isfinite(self._cov), self._cov, eye)
+
+        batch_mu = rf_capped.mean(dim=0)
         alpha = torch.clamp(1.0 / (self._count + 1.0), min=0.02, max=1.0)
-        delta = batch_mu - self._mu
-        new_mu = self._mu + alpha * delta
-        diff = rf_pad - new_mu.unsqueeze(0)
-        batch_cov = (diff.T @ diff) / float(max(int(rf_pad.shape[0]), 1))
-        new_cov = (1.0 - alpha) * self._cov + alpha * (
+        delta = batch_mu - prev_mu
+        new_mu = prev_mu + alpha * delta
+        diff = rf_capped - new_mu.unsqueeze(0)
+        batch_cov = (diff.T @ diff) / float(max(int(rf_capped.shape[0]), 1))
+        new_cov = (1.0 - alpha) * prev_cov + alpha * (
             batch_cov + torch.outer(delta, delta) * (1.0 - alpha)
         )
-        self._mu.copy_(new_mu)
-        self._cov.copy_(0.5 * (new_cov + new_cov.T))
-        self._count.add_(float(rf_pad.shape[0]))
+        cov_sym = 0.5 * (new_cov + new_cov.T)
+        # PSD trace cap preserves exact direction & SPD conditioning under extreme shifts
+        max_trace = 1e4 * float(self.regime_dim)
+        tr_cov = cov_sym.diagonal().clamp_min(0.0).sum()
+        cov_scale = torch.where(
+            torch.isfinite(tr_cov) & (tr_cov > max_trace),
+            max_trace / tr_cov.clamp_min(1.0),
+            torch.ones_like(tr_cov),
+        )
+        cov_safe = cov_sym * cov_scale
+        upd_ok = torch.isfinite(new_mu).all() & torch.isfinite(cov_safe).all()
+        self._mu.copy_(torch.where(upd_ok, new_mu, prev_mu))
+        self._cov.copy_(torch.where(upd_ok, cov_safe, prev_cov))
+        self._count.copy_(torch.where(upd_ok, self._count + float(rf_capped.shape[0]), self._count))
 
-        mv = _sanitize(mean_vol.detach().to(device=self._vol_hist.device, dtype=torch.float32))
-        mv_scalar = mv.mean().clamp(1e-4, 1.0)
-        idx = self._vol_ptr % self.vol_window
-        self._vol_hist.scatter_(0, idx, mv_scalar.reshape(1))
-        self._vol_ptr.copy_((self._vol_ptr + 1) % self.vol_window)
-        self._vol_filled.copy_((self._vol_filled + 1.0).clamp(max=float(self.vol_window)))
+        if int(mean_vol.numel()) > 0:
+            mv_raw = mean_vol.detach().to(device=self._vol_hist.device, dtype=torch.float32)
+            mv_fin = torch.isfinite(mv_raw)
+            mv_has_valid = mv_fin.any()
+            mv_safe = torch.where(mv_fin, mv_raw, torch.zeros_like(mv_raw))
+            mv_cnt = mv_fin.to(dtype=torch.float32).sum().clamp_min(1.0)
+            mv_scalar = (mv_safe.sum() / mv_cnt).clamp(1e-4, 1.0)
+            idx = self._vol_ptr % self.vol_window
+            old_val = self._vol_hist.gather(0, idx)
+            new_val = torch.where(mv_has_valid, mv_scalar.reshape(1), old_val)
+            self._vol_hist.scatter_(0, idx, new_val)
+            self._vol_ptr.copy_(
+                torch.where(mv_has_valid, (self._vol_ptr + 1) % self.vol_window, self._vol_ptr)
+            )
+            self._vol_filled.copy_(
+                torch.where(
+                    mv_has_valid,
+                    (self._vol_filled + 1.0).clamp(max=float(self.vol_window)),
+                    self._vol_filled,
+                )
+            )
 
     def forward(
         self,
@@ -1249,16 +1290,27 @@ class TurbulenceVolDrawdownTool(nn.Module):
             rf_pad = torch.zeros((bsz, self.regime_dim), device=rf.device, dtype=calc_dt)
             rf_pad[:, :r_use] = rf[:, :r_use]
 
-            mu = self._mu.to(device=rf.device, dtype=calc_dt)
-            cov = self._cov.to(device=rf.device, dtype=calc_dt)
             eye = torch.eye(self.regime_dim, device=rf.device, dtype=calc_dt)
+            mu_raw = self._mu.to(device=rf.device, dtype=calc_dt)
+            cov_raw = self._cov.to(device=rf.device, dtype=calc_dt)
+            mu = torch.where(torch.isfinite(mu_raw), mu_raw, torch.zeros_like(mu_raw))
+            cov = torch.where(torch.isfinite(cov_raw), cov_raw, eye)
             cov_spd = 0.5 * (cov + cov.T) + float(self.ridge) * eye
 
             diff = rf_pad - mu.unsqueeze(0)  # [B, R]
-            solved_t, _ = torch.linalg.solve_ex(cov_spd, diff.T, check_errors=False)
-            solved = solved_t.T  # [B, R]
-            mahal = (diff * solved).sum(dim=-1).clamp_min(0.0) / float(self.regime_dim)
-            log_turb = torch.log1p(mahal).clamp(0.0, 6.0)
+            s_diff = diff.detach().abs().amax(dim=-1, keepdim=True)
+            is_big = s_diff > 1e4
+            s_safe = torch.where(is_big, s_diff, torch.ones_like(s_diff))
+            diff_u = diff / s_safe
+            solved_t, _ = torch.linalg.solve_ex(cov_spd, diff_u.T, check_errors=False)
+            solved_u = solved_t.T  # [B, R]
+            mahal_u = (diff_u * solved_u).sum(dim=-1).clamp_min(0.0) / float(self.regime_dim)
+            # Overflow-proof identity: log1p(mahal_u * s^2) == softplus(log(mahal_u) + 2*log(s))
+            is_big_1d = is_big.squeeze(-1)
+            log_mahal = torch.log(mahal_u.clamp_min(1e-30)) + 2.0 * torch.log(s_safe.squeeze(-1))
+            log_turb_big = F.softplus(log_mahal).clamp(0.0, 6.0)
+            log_turb_small = torch.log1p(mahal_u).clamp(0.0, 6.0)
+            log_turb = torch.where(is_big_1d, log_turb_big, log_turb_small)
 
             mean_vol = _masked_mean(v, m, dim=-1)  # [B]
             vh = self._vol_hist.to(device=rf.device, dtype=calc_dt)

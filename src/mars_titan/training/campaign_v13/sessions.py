@@ -24,7 +24,7 @@ from typing import Any
 SPLITS: tuple[str, ...] = ("train", "val", "cal", "eval")
 DISCRETE_GPU_TARGETS: frozenset[str] = frozenset({"sm_120", "sm_90"})
 PHYSICS_KEY = "physics_v4"
-_READ_LOCK = threading.Lock()  # the session store keeps a small cache that is not thread safe
+_READ_LOCK = threading.RLock()  # reentrant: nested PrefetchSessions + worst_case_session reads
 _END = object()
 
 
@@ -122,7 +122,17 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
                 for i in range(total):
                     if stop.is_set():
                         return
-                    with _READ_LOCK:
+                    # Cancellation-aware lock acquisition prevents starting a new read after close
+                    acquired = False
+                    while not stop.is_set():
+                        if _READ_LOCK.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if not acquired or stop.is_set():
+                        if acquired:
+                            _READ_LOCK.release()
+                        return
+                    try:
                         if hasattr(self._base, "__getitem__"):
                             item = self._base[i]
                         elif callable(getattr(self._base, "get", None)):
@@ -131,15 +141,27 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
                             raise TypeError(
                                 f"Unsupported base sequence: {type(self._base).__name__}"
                             )
+                    finally:
+                        _READ_LOCK.release()
                     while not stop.is_set():
                         try:
                             buffer.put(item, timeout=0.2)
                             break
                         except queue.Full:
                             continue
-                buffer.put(_END)
+                while not stop.is_set():
+                    try:
+                        buffer.put(_END, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
             except BaseException as exc:  # noqa: BLE001 - re-raised in the consumer
-                buffer.put(exc)
+                while not stop.is_set():
+                    try:
+                        buffer.put(exc, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
 
         thread = threading.Thread(target=reader, name="campaign-v13-prefetch", daemon=True)
         thread.start()
@@ -156,21 +178,42 @@ class PrefetchSessions(Sequence):  # type: ignore[type-arg]
                 yield item
         finally:
             stop.set()
+            # Drain queued slots non-blockingly so a reader blocked on `put` exits immediately
+            while True:
+                try:
+                    buffer.get_nowait()
+                except queue.Empty:
+                    break
             thread.join(timeout=5.0)
+            if thread.is_alive():
+                import warnings
+
+                warnings.warn(
+                    "PrefetchSessions reader thread did not exit within 5.0s after close "
+                    "(underlying storage read still blocked).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
 
 def sequence_rows_per_session(sessions: Sequence[Any]) -> list[int] | None:
-    """Return per-session row counts without loading tensors when lazy metadata is present."""
+    """Return exact per-session row counts without loading tensors when lazy metadata is present."""
     if sessions is None or len(sessions) == 0:
         return []
     if isinstance(sessions, PrefetchSessions | AblatedSessions):
         return sequence_rows_per_session(sessions.base)
-    method = getattr(sessions, "rows_per_session", None)
-    if callable(method):
-        res = method()
+    # Unknown custom transforms may filter/expand rows -> fall back to inspecting actual sessions
+    transforms = getattr(sessions, "_transforms", ())
+    if transforms and not all(
+        bool(getattr(fn, "_preserves_row_count", False)) for fn in transforms
+    ):
+        return None
+    rps_attr = getattr(sessions, "rows_per_session", None)
+    if rps_attr is not None:
+        res = rps_attr() if callable(rps_attr) else rps_attr
         if res is not None:
             return [int(v) for v in res]
-    # SessionSequence stores `_store._sessions` + `_indices` (zero tensor materialization!)
+    # Legacy single-store wrapper holding `_store._sessions` + `_indices`
     store = getattr(sessions, "_store", None)
     indices = getattr(sessions, "_indices", None)
     store_sessions = getattr(store, "_sessions", None)
@@ -181,11 +224,29 @@ def sequence_rows_per_session(sessions: Sequence[Any]) -> list[int] | None:
             ]
         except (IndexError, TypeError, ValueError):
             pass
-    # Concatenated/chained sequences holding `_parts`
+    # SessionSequence `_parts`: list of `(SessionStore, indices)` pairs OR chained sub-sequences
     parts = getattr(sessions, "_parts", None)
     if isinstance(parts, list | tuple):
         out: list[int] = []
         for part in parts:
+            if isinstance(part, tuple) and len(part) == 2:
+                part_store, part_ix = part
+                part_rps = getattr(part_store, "rows_per_session", None)
+                if part_rps is not None:
+                    arr = part_rps() if callable(part_rps) else part_rps
+                    if arr is not None:
+                        out.extend(int(v) for v in arr[part_ix])
+                        continue
+                part_sess = getattr(part_store, "_sessions", None)
+                if part_sess is not None:
+                    try:
+                        out.extend(
+                            int(part_sess[int(i)][2]) - int(part_sess[int(i)][1]) for i in part_ix
+                        )
+                        continue
+                    except (IndexError, TypeError, ValueError):
+                        return None
+                return None
             sub = sequence_rows_per_session(part)
             if sub is None:
                 return None
@@ -207,21 +268,15 @@ def worst_case_session(splits: Mapping[str, Any]) -> dict[str, Any]:
         if counts is not None and len(counts) == len(seq):
             local_idx = max(range(len(counts)), key=lambda i: counts[i])
             local_rows = int(counts[local_idx])
-        elif isinstance(seq, list | tuple):
+        else:
+            # In-memory sequences or unknown transforms: inspect actual row counts (exact max!)
+            # Scope `_READ_LOCK` per individual session read so concurrent prefetchers don't starve.
             local_idx = -1
             local_rows = -1
-            for i, sess in enumerate(seq):
-                _, r = session_bytes(sess)
-                if r > local_rows:
-                    local_rows = r
-                    local_idx = i
-        else:
-            # Sample first, middle, last on opaque lazy sequences without full scan
-            probes = sorted({0, len(seq) // 2, len(seq) - 1})
-            local_idx = probes[-1]
-            local_rows = -1
-            for i in probes:
-                _, r = session_bytes(seq[i])
+            for i in range(len(seq)):
+                with _READ_LOCK:
+                    sess_i = seq[i]
+                _, r = session_bytes(sess_i)
                 if r > local_rows:
                     local_rows = r
                     local_idx = i
@@ -391,8 +446,11 @@ class AblatedSessions(Sequence):  # type: ignore[type-arg]
     def ranges(self) -> tuple[tuple[int, int], ...]:
         return self._ranges
 
+    def rows_per_session(self) -> list[int] | None:
+        return sequence_rows_per_session(self._base)
+
     def __getattr__(self, name: str) -> Any:
-        if name in ("day_ints", "n_rows", "rows_per_session"):
+        if name in ("day_ints", "n_rows"):
             return getattr(self._base, name)
         raise AttributeError(name)
 

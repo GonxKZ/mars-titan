@@ -195,7 +195,7 @@ class V12Hooks:
         )
 
         device = self.ctx.device
-        probe = HiddenRankFloorRegularizer().to(device)
+        probe = HiddenRankFloorRegularizer(w_var=0.0, w_cov=0.0).to(device)
         was_training = bool(pretrainer.training)
         pretrainer.eval()
         losses: list[torch.Tensor] = []
@@ -218,7 +218,11 @@ class V12Hooks:
                     out = pretrainer.forward_pretrain_step(x, macro=_extract_macro(sess, device))
                 val_obj = out.get("total_loss", out["mc_jepa_loss"])
                 losses.append(val_obj.detach().float())
-                ranks.append(probe(model.encode_trunk(x))["participation_rank"].detach().float())
+                ranks.append(
+                    probe(model.encode_trunk(x), rank_only=True)["participation_rank"]
+                    .detach()
+                    .float()
+                )
         pretrainer.train(was_training)
         if not losses:
             return float("nan"), float("inf")

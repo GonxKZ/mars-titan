@@ -676,15 +676,27 @@ class HiddenRankFloorRegularizer(nn.Module):
         hidden: torch.Tensor,
         *,
         valid_mask: torch.Tensor | None = None,
+        rank_only: bool = False,
     ) -> dict[str, torch.Tensor]:
         with torch.amp.autocast(device_type=hidden.device.type, enabled=False):
-            return self._forward_fp32(hidden, valid_mask=valid_mask)
+            return self._forward_fp32(hidden, valid_mask=valid_mask, rank_only=rank_only)
+
+    @torch.no_grad()
+    def compute_participation_rank(
+        self,
+        hidden: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Rank-only telemetry entry point (skips unused D x D covariance & variance passes)."""
+        return self.forward(hidden, valid_mask=valid_mask, rank_only=True)
 
     def _forward_fp32(
         self,
         hidden: torch.Tensor,
         *,
         valid_mask: torch.Tensor | None = None,
+        rank_only: bool = False,
     ) -> dict[str, torch.Tensor]:
         h = hidden.float()
         if h.ndim > 2:
@@ -692,6 +704,17 @@ class HiddenRankFloorRegularizer(nn.Module):
         n_rows, dim = int(h.shape[0]), int(h.shape[-1])
         dev = h.device
         zero = torch.zeros((), device=dev, dtype=torch.float32)
+
+        if n_rows == 0 or dim == 0:
+            return dict(
+                total=h.sum() * 0.0,
+                var_loss=zero,
+                cov_loss=zero,
+                mean_std=zero,
+                participation_rank=zero,
+                active_rows=zero,
+                n_rows_total=torch.full((), float(n_rows), device=dev, dtype=torch.float32),
+            )
 
         fin_rows = torch.isfinite(h).all(dim=-1)
         if valid_mask is not None:
@@ -729,43 +752,6 @@ class HiddenRankFloorRegularizer(nn.Module):
         h_n_col = h_shift / s_shift_safe.unsqueeze(0)
         mu_n_col = h_n_col.sum(dim=0, keepdim=True) / n_eff.clamp_min(1.0)
         h_cn_col = torch.where(m.unsqueeze(-1), h_n_col - mu_n_col, torch.zeros_like(h_n_col))
-
-        s_col_spread = h_cn_col.detach().abs().amax(dim=0)
-        # `0.5 * s_col_spread <= 1.0` ALWAYS (since `h_n_col in [-1, 1]`), so `col_mag_half`
-        # NEVER overflows FP32 even on asymmetric `(3e38, 3e38, 3e38, -3e38)` (`spread = 1.5`)!
-        col_mag_half = (0.5 * s_col_spread) * s_shift_safe
-        col_overflow = (~torch.isfinite(col_mag_half)) | (col_mag_half > 0.5e30)
-        col_mag = torch.where(col_overflow, torch.full_like(col_mag_half, 1e30), 2.0 * col_mag_half)
-        scale_col = col_mag.clamp_min(1.0)
-        inv_spread = torch.where(
-            s_col_spread > 0.0,
-            1.0 / s_col_spread.clamp_min(1e-30),
-            torch.zeros_like(s_col_spread),
-        )
-        col_factor = torch.where((col_mag >= 1.0) | col_overflow, inv_spread, s_shift_safe)
-        h_col = h_cn_col * col_factor.unsqueeze(0)
-
-        eps_u = ((float(self.eps) / scale_col) / scale_col).clamp_min(1e-30)
-        var_u = (h_col * h_col).sum(dim=0) / denom
-        std_u = torch.sqrt(var_u.clamp_min(0.0) + eps_u)
-        # Gate variance-floor gradient BEFORE scaling by `scale_col` so columns whose FP32 spread
-        # exceeds `std_floor` (or overflows to Inf) NEVER evaluate `0 * Inf = NaN` in backward!
-        below_floor = (~col_overflow) & ((std_u.detach() * scale_col) < float(self.std_floor))
-        scale_col_var = torch.where(below_floor, scale_col, torch.ones_like(scale_col))
-        std_d_var = std_u * scale_col_var
-        var_loss_raw = torch.where(
-            below_floor, F.relu(self.std_floor - std_d_var), torch.zeros_like(std_u)
-        ).mean()
-        std_d = torch.where(col_overflow, torch.full_like(std_u, 1e30), std_u * scale_col)
-
-        # Bounded, overflow-free O(N*D^2)/O(D^2) covariance penalty:
-        # Normalizes exploding columns by `max(std_d, 1.0)` and removes the diagonal directly
-        # via `diag_embed` (NEVER `cov_sq_sum - diag_sq_sum`, avoiding `Inf - Inf = NaN`).
-        cov_scale_u = torch.maximum(std_u.detach(), 1.0 / scale_col)
-        h_cov = h_col / cov_scale_u.unsqueeze(0)
-        cov_reg = (h_cov.transpose(0, 1) @ h_cov) / denom
-        cov_off = cov_reg - torch.diag_embed(cov_reg.diagonal())
-        cov_loss_raw = cov_off.square().sum() / float(max(dim, 1))
 
         # Zero-sync, exact scale-invariant spectral participation rank:
         #   PR = (tr C)^2 / ||C||_F^2 = 1 / ||C / tr(C)||_F^2 in [1, D]
@@ -812,9 +798,58 @@ class HiddenRankFloorRegularizer(nn.Module):
         part_rank_raw = (1.0 / unit_sq_sum.clamp_min(1e-12)).clamp(1.0, float(max(dim, 1)))
         part_rank = torch.where(has_energy & torch.isfinite(part_rank_raw), part_rank_raw, zero)
 
+        if rank_only:
+            return dict(
+                total=(h_clean * 0.0).sum(),
+                var_loss=zero,
+                cov_loss=zero,
+                mean_std=zero,
+                participation_rank=part_rank.detach(),
+                active_rows=n_eff.detach(),
+                n_rows_total=torch.full((), float(n_rows), device=dev, dtype=torch.float32),
+            )
+
+        s_col_spread = h_cn_col.detach().abs().amax(dim=0)
+        # `0.5 * s_col_spread <= 1.0` ALWAYS (since `h_n_col in [-1, 1]`), so `col_mag_half`
+        # NEVER overflows FP32 even on asymmetric `(3e38, 3e38, 3e38, -3e38)` (`spread = 1.5`)!
+        col_mag_half = (0.5 * s_col_spread) * s_shift_safe
+        col_overflow = (~torch.isfinite(col_mag_half)) | (col_mag_half > 0.5e30)
+        col_mag = torch.where(col_overflow, torch.full_like(col_mag_half, 1e30), 2.0 * col_mag_half)
+        scale_col = col_mag.clamp_min(1.0)
+        inv_spread = torch.where(
+            s_col_spread > 0.0,
+            1.0 / s_col_spread.clamp_min(1e-30),
+            torch.zeros_like(s_col_spread),
+        )
+        col_factor = torch.where((col_mag >= 1.0) | col_overflow, inv_spread, s_shift_safe)
+        h_col = h_cn_col * col_factor.unsqueeze(0)
+
+        eps_u = ((float(self.eps) / scale_col) / scale_col).clamp_min(1e-30)
+        var_u = (h_col * h_col).sum(dim=0) / denom
+        std_u = torch.sqrt(var_u.clamp_min(0.0) + eps_u)
+        # Gate variance-floor gradient BEFORE scaling by `scale_col` so columns whose FP32 spread
+        # exceeds `std_floor` (or overflows to Inf) NEVER evaluate `0 * Inf = NaN` in backward!
+        below_floor = (~col_overflow) & ((std_u.detach() * scale_col) < float(self.std_floor))
+        scale_col_var = torch.where(below_floor, scale_col, torch.ones_like(scale_col))
+        std_d_var = std_u * scale_col_var
+        var_loss_raw = torch.where(
+            below_floor, F.relu(self.std_floor - std_d_var), torch.zeros_like(std_u)
+        ).mean()
+        std_d = torch.where(col_overflow, torch.full_like(std_u, 1e30), std_u * scale_col)
+
+        # Bounded, overflow-free O(N*D^2)/O(D^2) covariance penalty:
+        # Preserved in the full public API (`rank_only=False`) so callers inspecting diagnostic
+        # `cov_loss`/`mean_std` with `w_cov=0` keep exact semantics; telemetry callers use
+        # `rank_only=True` (or `compute_participation_rank`) to skip this GEMM completely!
+        cov_scale_u = torch.maximum(std_u.detach(), 1.0 / scale_col)
+        h_cov = h_col / cov_scale_u.unsqueeze(0)
+        cov_reg = (h_cov.transpose(0, 1) @ h_cov) / denom
+        cov_off = cov_reg - torch.diag_embed(cov_reg.diagonal())
+        cov_loss_raw = cov_off.square().sum() / float(max(dim, 1))
+
         var_loss = torch.where(has_enough & torch.isfinite(var_loss_raw), var_loss_raw, zero)
         cov_loss = torch.where(has_enough & torch.isfinite(cov_loss_raw), cov_loss_raw, zero)
-        total = self.w_var * var_loss + self.w_cov * cov_loss
+        total = self.w_var * var_loss + self.w_cov * cov_loss + (h_clean * 0.0).sum()
         mean_std_raw = std_d.mean()
 
         return dict(
@@ -1054,9 +1089,9 @@ class CrossSectionalJEPAPretrainer(nn.Module):
                 if ok_b is None:
                     ok_b = (~found_inf).to(device=p_t.device, dtype=torch.bool).reshape(())
                     ok_by_dev[p_t.device] = ok_b
-                upd_ok = ok_b & torch.isfinite(cand)
+                upd_ok = ok_b & torch.isfinite(p_c_f) & torch.isfinite(cand)
             else:
-                upd_ok = torch.isfinite(cand)
+                upd_ok = torch.isfinite(p_c_f) & torch.isfinite(cand)
             p_t.copy_(torch.where(upd_ok, cand.to(dtype=p_t.dtype), p_t))
 
     def encode_context(

@@ -392,8 +392,16 @@ class VectorizedMarketSignalBank32(nn.Module):
         exp0 = _safe_col(exp_t, 0, n, dev, cd) if exp_t is not None else h_s[3]
         t13 = t01 - (0.5 + 0.5 * torch.tanh(exp0)) * mkt_mean  # dynamic_market_beta_resid
         anc = self.cluster_anchors.to(device=dev, dtype=cd)  # [M, D]
-        hc_u = hc * torch.rsqrt((hc * hc).sum(dim=-1, keepdim=True) + self.eps)
-        anc_u = anc * torch.rsqrt((anc * anc).sum(dim=-1, keepdim=True) + self.eps)
+        s_hc = hc.detach().abs().amax(dim=-1, keepdim=True)
+        s_hc_safe = torch.where(s_hc > 1.0, s_hc, torch.ones_like(s_hc))
+        hc_sc = hc / s_hc_safe
+        eps_hc = ((self.eps / s_hc_safe) / s_hc_safe).clamp_min(1e-30)
+        hc_u = hc_sc * torch.rsqrt((hc_sc * hc_sc).sum(dim=-1, keepdim=True) + eps_hc)
+        s_anc = anc.detach().abs().amax(dim=-1, keepdim=True)
+        s_anc_safe = torch.where(s_anc > 1.0, s_anc, torch.ones_like(s_anc))
+        anc_sc = anc / s_anc_safe
+        eps_anc = ((self.eps / s_anc_safe) / s_anc_safe).clamp_min(1e-30)
+        anc_u = anc_sc * torch.rsqrt((anc_sc * anc_sc).sum(dim=-1, keepdim=True) + eps_anc)
         c_aff = F.softmax((hc_u @ anc_u.transpose(0, 1) * 2.5).clamp(-10.0, 10.0), dim=-1)  # [N, M]
         c_w = c_aff * w_row
         c_mass = c_w.sum(dim=0, keepdim=True).clamp_min(1e-4)
@@ -666,31 +674,54 @@ class MassiveQuantToolArsenal32(nn.Module):
         dev = self.grpo_loto_prior_bias.device
         sa = _sanitize(last_spec_alphas.detach().to(device=dev, dtype=torch.float32))  # [N, 32]
         y = _sanitize(matured_targets_1d.detach().to(device=dev, dtype=torch.float32))  # [N]
-        y_c = y - y.mean()
-        y_norm = y_c.norm().clamp_min(1e-6)
 
-        full_a = sa.mean(dim=-1)
-        fa_c = full_a - full_a.mean()
-        ic_full = (fa_c * y_c).sum() / (fa_c.norm().clamp_min(1e-6) * y_norm)
+        def _safe_centered_unit(t: Tensor, dim: int = 0) -> Tensor:
+            t_min = t.amin(dim=dim, keepdim=True)
+            t_max = t.amax(dim=dim, keepdim=True)
+            t_mid = 0.5 * t_min + 0.5 * t_max
+            t_sh = t - t_mid
+            s = t_sh.abs().amax(dim=dim, keepdim=True)
+            s_safe = torch.where(s > 0.0, s, torch.ones_like(s))
+            u = t_sh / s_safe
+            u_c = u - u.mean(dim=dim, keepdim=True)
+            u_norm = torch.sqrt((u_c * u_c).sum(dim=dim, keepdim=True))
+            # Avoid `u_norm * s_safe` overflowing FP32 on alternating ±2e38 labels (`4e38 -> inf`):
+            valid = torch.isfinite(u_norm) & torch.where(
+                s_safe > 1.0,
+                u_norm > (1e-6 / s_safe),
+                (u_norm * s_safe) > 1e-6,
+            )
+            return torch.where(valid, u_c / u_norm.clamp_min(1e-12), torch.zeros_like(u_c))
+
+        y_unit = _safe_centered_unit(y, dim=0)
+        sa_scale = sa.abs().amax().clamp_min(1.0)
+        sa_sc = sa / sa_scale
+        full_a = sa_sc.mean(dim=-1)
+        fa_unit = _safe_centered_unit(full_a, dim=0)
+        ic_full = (fa_unit * y_unit).sum().clamp(-1.0, 1.0)
 
         m = float(NUM_ARSENAL_TOOLS)
-        sum_all = sa.sum(dim=-1, keepdim=True)
-        loto_a = (sum_all - sa) / max(m - 1.0, 1.0)
-        loto_c = loto_a - loto_a.mean(dim=0, keepdim=True)
-        ic_loto = (loto_c * y_c.unsqueeze(-1)).sum(dim=0) / (
-            loto_c.norm(dim=0).clamp_min(1e-6) * y_norm
-        )
+        sum_all = sa_sc.sum(dim=-1, keepdim=True)
+        loto_a = (sum_all - sa_sc) / max(m - 1.0, 1.0)
+        loto_unit = _safe_centered_unit(loto_a, dim=0)
+        ic_loto = (loto_unit * y_unit.unsqueeze(-1)).sum(dim=0).clamp(-1.0, 1.0)
 
         raw_adv = ic_full - ic_loto
         adv_mean = raw_adv.mean()
         adv_std = (raw_adv - adv_mean).square().mean().sqrt().clamp_min(1e-4)
         grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
 
-        new_bias = (
-            float(ema_decay) * self.grpo_loto_prior_bias + float(step_size) * grpo_adv
-        ).clamp(-2.0, 2.0)
-        self.grpo_loto_prior_bias.copy_(new_bias)
-        self.grpo_loto_updates.add_(1.0)
+        prev_bias = torch.where(
+            torch.isfinite(self.grpo_loto_prior_bias),
+            self.grpo_loto_prior_bias,
+            torch.zeros_like(self.grpo_loto_prior_bias),
+        )
+        new_bias = (float(ema_decay) * prev_bias + float(step_size) * grpo_adv).clamp(-2.0, 2.0)
+        upd_ok = torch.isfinite(new_bias).all()
+        self.grpo_loto_prior_bias.copy_(torch.where(upd_ok, new_bias, prev_bias))
+        self.grpo_loto_updates.copy_(
+            torch.where(upd_ok, self.grpo_loto_updates + 1.0, self.grpo_loto_updates)
+        )
         return self.grpo_loto_prior_bias
 
     @torch.no_grad()
@@ -781,7 +812,24 @@ class MassiveQuantToolArsenal32(nn.Module):
 
             # 1. Extract all 32 vectorized causal market-casuistry signals [N, 32]
             sig_32 = self.signal_bank(hc, batch=batch, prev_alpha=prev_alpha, valid_row_w=w_row)
-            h_n = self.h_norm(hc.to(dtype=self.h_norm.weight.dtype)).to(dtype=cd)
+            # Overflow-safe midpoint-shifted LayerNorm carrying `eps` in original units:
+            # preserves exact amplitude ~1.0 on high-offset low-spread rows (`[10001, 10003]`)
+            # AND prevents `(1e20)^2` overflow!
+            hc_min = hc.detach().amin(dim=-1, keepdim=True)
+            hc_max = hc.detach().amax(dim=-1, keepdim=True)
+            hc_mid = 0.5 * hc_min + 0.5 * hc_max
+            hc_sh = hc - hc_mid
+            s_hc_row = hc_sh.detach().abs().amax(dim=-1, keepdim=True)
+            s_hc_norm = torch.where(s_hc_row > 1e4, s_hc_row, torch.ones_like(s_hc_row))
+            hc_u = hc_sh / s_hc_norm
+            hc_u_c = hc_u - hc_u.mean(dim=-1, keepdim=True)
+            hc_u_var = (hc_u_c * hc_u_c).mean(dim=-1, keepdim=True)
+            eps_hc_u = ((float(self.h_norm.eps) / s_hc_norm) / s_hc_norm).clamp_min(1e-30)
+            h_n = hc_u_c * torch.rsqrt(hc_u_var + eps_hc_u)
+            if self.h_norm.weight is not None:
+                h_n = h_n * self.h_norm.weight.to(device=dev, dtype=cd)
+            if self.h_norm.bias is not None:
+                h_n = h_n + self.h_norm.bias.to(device=dev, dtype=cd)
             dom_sig = sig_32.reshape(n, NUM_ARSENAL_DOMAINS, 4).mean(dim=-1)  # [N, 8]
 
             w_denom = w_row.sum().clamp_min(1.0)
@@ -796,10 +844,22 @@ class MassiveQuantToolArsenal32(nn.Module):
             inertia_state_out: dict[str, Tensor] | None = None
             if self.use_domain_inertia:
                 assert self.domain_inertia_gate_logit is not None
-                prev_dom_ema = (
+                prev_dom_ema_raw = (
                     self.domain_logit_ema_traces.detach().clone().to(device=dev, dtype=cd)
                 )
-                dom_inited = self.domain_logit_init_traces.detach().clone().to(device=dev, dtype=cd)
+                prev_dom_ema = torch.where(
+                    torch.isfinite(prev_dom_ema_raw),
+                    prev_dom_ema_raw.clamp(-10.0, 10.0),
+                    torch.zeros_like(prev_dom_ema_raw),
+                )
+                dom_inited_raw = (
+                    self.domain_logit_init_traces.detach().clone().to(device=dev, dtype=cd)
+                )
+                dom_inited = torch.where(
+                    torch.isfinite(dom_inited_raw) & torch.isfinite(prev_dom_ema_raw).all(),
+                    dom_inited_raw.clamp(0.0, 1.0),
+                    torch.zeros_like(dom_inited_raw),
+                )
                 # Conservative learnable sigmoid gate in (0, 0.85) preserves live asset sensitivity
                 g_dom = (
                     0.85 * torch.sigmoid(self.domain_inertia_gate_logit.to(device=dev, dtype=cd))
@@ -817,16 +877,20 @@ class MassiveQuantToolArsenal32(nn.Module):
                 dom_gate_mean = g_dom.mean()
 
                 # Strictly causal post-read detached EMA update for session t+1 (0 host syncs!)
-                dom_macro_raw = (
-                    dom_logits_raw.detach() * w_row.detach()
-                ).sum(dim=0, keepdim=True) / w_denom.detach()
-                upd_dom = has_v.detach() > 0.5
+                dom_macro_raw = (dom_logits_raw.detach() * w_row.detach()).sum(
+                    dim=0, keepdim=True
+                ) / w_denom.detach()
                 ema_cand = torch.where(
                     dom_inited > 0.5,
                     self.domain_inertia_decay * prev_dom_ema
                     + (1.0 - self.domain_inertia_decay) * dom_macro_raw,
                     dom_macro_raw,
                 ).clamp(-10.0, 10.0)
+                upd_dom = (
+                    (has_v.detach() > 0.5)
+                    & torch.isfinite(dom_macro_raw).all()
+                    & torch.isfinite(ema_cand).all()
+                )
                 next_dom_ema = torch.where(upd_dom, ema_cand, prev_dom_ema)
                 next_dom_init = torch.where(upd_dom, torch.ones_like(dom_inited), dom_inited)
                 if update_domain_inertia:
