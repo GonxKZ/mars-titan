@@ -78,16 +78,22 @@ __all__ = [
     "SEAL_EPOCH_DAY",
     "TIMEFRAMES_10",
     "TRAJ_BLOCK_NAME",
+    "TRAJ_CAUSAL_FEATURES_8",
     "TRAJ_FEATURES_6",
+    "TRAJ_LEGACY_CAUSALITY_TAG",
     "TRAJ_SCHEMA_VERSION",
     "TRAJ_SLICES",
     "TRAJ_SUB_BAR_NAMES",
+    "TRAJ_V15_BLOCK_NAME",
+    "TRAJ_V15_CAUSALITY_TAG",
+    "TRAJ_V15_SCHEMA_VERSION",
     "US_EARLY_CLOSE_DATES",
     "Block",
     "MasterIndex",
     "MaterializeConfig",
     "aggregate_intraday_groups",
     "apply_cross_scale",
+    "assert_block_read_cutoff",
     "check_rollup_against_lake",
     "daily_features",
     "finalize_manifest",
@@ -116,6 +122,10 @@ BATCH_KEY_MASK = "multires_10tf_observed_mask"
 # Companion block: the sequential intra-session trajectory of the same adapter.
 TRAJ_SCHEMA_VERSION = "intraday_traj_block_v13_1"
 TRAJ_BLOCK_NAME = "intraday_traj"
+TRAJ_V15_SCHEMA_VERSION = "intraday_traj_causal_v15"
+TRAJ_V15_BLOCK_NAME = "intraday_traj_causal_v15"
+TRAJ_LEGACY_CAUSALITY_TAG = "EOD_ONLY_LEGACY"
+TRAJ_V15_CAUSALITY_TAG = "CAUSAL_PREFIX_V15_8CH"
 BATCH_KEY_TRAJ = "traj_features"
 BATCH_KEY_TRAJ_MASK = "traj_mask"
 TRAJ_SOURCE_TF = "30m"
@@ -126,6 +136,16 @@ TRAJ_FEATURES_6: tuple[str, ...] = (
     "slice_log_vol_share",
     "slice_vpin_imbalance",
     "slice_jump_ratio",
+)
+TRAJ_CAUSAL_FEATURES_8: tuple[str, ...] = (
+    "slice_log_ret",
+    "slice_hl_range",
+    "slice_vwap_spread",
+    "slice_log_cum_vol_share",
+    "slice_log_tod_vol_ratio",
+    "slice_vpin_imbalance_causal",
+    "slice_jump_ratio",
+    "slice_cofi_05",
 )
 TRAJ_SLICES: dict[str, int] = {"US": 13, "CN": 8}
 # Exchange-local clock of each 30m sub-bar (America/New_York, Asia/Shanghai).
@@ -286,6 +306,21 @@ def _i64(col: Any) -> np.ndarray:
             raise ValueError("unexpected NULL in an integer key column")
         col = col.data
     return np.asarray(col, dtype=np.int64)
+
+
+def _i64_nullable(col: Any) -> tuple[np.ndarray, np.ndarray]:
+    """DuckDB integer/epoch column to ``(int64, valid_mask)`` without aborting on SQL NULL."""
+    if isinstance(col, np.ma.MaskedArray):
+        mask = np.ma.getmaskarray(col)
+        valid = ~np.asarray(mask, dtype=bool)
+        data = np.ma.filled(col, 0).astype(np.int64, copy=False)
+        return data, valid
+    arr = np.asarray(col)
+    if np.issubdtype(arr.dtype, np.floating):
+        valid = np.isfinite(arr)
+        data = np.where(valid, arr, 0.0).astype(np.int64)
+        return data, valid
+    return arr.astype(np.int64, copy=False), np.ones(arr.shape, dtype=bool)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,6 +1058,9 @@ class MaterializeConfig:
     target_chunk_rows: int = 6_000_000
     # Optional canonical panel grid (session_epochs.npy + tickers.json) the block must equal.
     grid_dir: Path | None = None
+    # V15 causal prefix intraday volume normalization (fixes :2603 afternoon-volume leak).
+    # Default False preserves legacy v13 EOD reference parity tests; set True for causal V15!
+    causal_prefix: bool = False
 
     def __post_init__(self) -> None:
         mkt = self.market.strip().upper()
@@ -1059,6 +1097,7 @@ class MaterializeConfig:
             memory_limit_gb=self.memory_limit_gb,
             target_chunk_rows=self.target_chunk_rows,
             grid_dir=None if self.grid_dir is None else str(self.grid_dir),
+            causal_prefix=self.causal_prefix,
         )
 
 
@@ -1071,20 +1110,279 @@ class Block:
     session_epochs: np.ndarray
     tickers: np.ndarray
     progress: dict[str, Any]
+    presence_i8: np.ndarray | None = None
+    absent_reason_u8: np.ndarray | None = None
 
 
-def open_block(out_dir: Path) -> Block:
+def _is_eod_only_legacy_block(out: Path) -> bool:
+    manifest_p = out / "manifest.json"
+    meta: dict[str, Any] = {}
+    if manifest_p.is_file():
+        meta = json.loads(manifest_p.read_text(encoding="utf-8"))
+    elif (out / "progress.json").is_file():
+        meta = json.loads((out / "progress.json").read_text(encoding="utf-8"))
+    schema = str(meta.get("schema") or meta.get("schema_version") or "")
+    block_name = str(meta.get("block") or "")
+    causality_mode = str(meta.get("causality_mode") or "")
+    return bool(
+        meta.get("eod_only_legacy", False)
+        or causality_mode == TRAJ_LEGACY_CAUSALITY_TAG
+        or (
+            (schema == TRAJ_SCHEMA_VERSION or block_name == TRAJ_BLOCK_NAME)
+            and causality_mode != TRAJ_V15_CAUSALITY_TAG
+        )
+    )
+
+
+def _is_v15_causal_traj_block(out: Path) -> bool:
+    manifest_p = out / "manifest.json"
+    meta: dict[str, Any] = {}
+    if manifest_p.is_file():
+        meta = json.loads(manifest_p.read_text(encoding="utf-8"))
+    elif (out / "progress.json").is_file():
+        meta = json.loads((out / "progress.json").read_text(encoding="utf-8"))
+    schema = str(meta.get("schema") or meta.get("schema_version") or "")
+    block_name = str(meta.get("block") or "")
+    causality_mode = str(meta.get("causality_mode") or "")
+    return bool(
+        schema == TRAJ_V15_SCHEMA_VERSION
+        or block_name == TRAJ_V15_BLOCK_NAME
+        or causality_mode == TRAJ_V15_CAUSALITY_TAG
+    )
+
+
+_MIN_VALID_CLOCK_NS: int = int(np.datetime64("1900-01-01T00:00:00", "ns").astype(np.int64))
+_MAX_VALID_CLOCK_NS: int = (1 << 63) - 1
+
+
+def _validate_strict_i64_clock(name: str, val: Any, out: Path) -> int:
+    """Validate that a supplied nanosecond clock is a signed int64 in [1900-01-01Z, INT64_MAX]."""
+    if isinstance(val, (bool, np.bool_, float, np.floating, np.timedelta64, np.datetime64)):
+        raise RuntimeError(
+            f"Refusing read of block at {out}: non-integer clock {name}={val!r} "
+            f"(type={type(val).__name__}) (P1-8)."
+        )
+    if isinstance(val, np.unsignedinteger):
+        raise RuntimeError(
+            f"Refusing read of block at {out}: sentinel or out-of-range clock "
+            f"(unsigned dtype={val.dtype} forbidden): {name}={val!r} (P1-8)."
+        )
+    if not isinstance(val, (int, np.signedinteger)):
+        raise RuntimeError(
+            f"Refusing read of block at {out}: invalid clock type for {name}={val!r} "
+            f"(type={type(val).__name__}) (P1-8)."
+        )
+    ival = int(val)
+    if ival < _MIN_VALID_CLOCK_NS or ival > _MAX_VALID_CLOCK_NS:
+        raise RuntimeError(
+            f"Refusing read of block at {out}: sentinel or out-of-range clock "
+            f"{name}={ival} (allowed [{_MIN_VALID_CLOCK_NS}, {_MAX_VALID_CLOCK_NS}]) (P1-8)."
+        )
+    return ival
+
+
+def assert_block_read_cutoff(
+    out_dir: Path,
+    *,
+    decision_cutoff_ts_ns: int | None = None,
+    session_close_ts_ns: int | None = None,
+    v15_strict: bool = False,
+    allow_eod_only_legacy: bool = False,
+) -> None:
+    """Enforce §12.5 read-time clock gate: fail closed on ``EOD_ONLY_LEGACY`` & sentinel clocks.
+
+    Rejects reads whenever:
+    - EITHER supplied clock is unsigned/non-integer OR out of signed int64 range
+      ``[1900-01-01T00:00:00Z, INT64_MAX]`` (including ``INT64_MIN`` & ``UINT64_MAX``, P1-8), OR
+    - ``v15_strict=True`` and ``not allow_eod_only_legacy`` on a legacy block, OR
+    - ``v15_strict=True`` and ``allow_eod_only_legacy=True`` with EITHER clock omitted (P1-8), OR
+    - only one of ``decision_cutoff_ts_ns`` / ``session_close_ts_ns`` is passed on a legacy block,
+    - OR ``decision_cutoff_ts_ns < session_close_ts_ns`` (intraday read before session close).
+    """
     out = Path(out_dir)
+    dec_ns = (
+        _validate_strict_i64_clock("decision_cutoff_ts_ns", decision_cutoff_ts_ns, out)
+        if decision_cutoff_ts_ns is not None
+        else None
+    )
+    cls_ns = (
+        _validate_strict_i64_clock("session_close_ts_ns", session_close_ts_ns, out)
+        if session_close_ts_ns is not None
+        else None
+    )
+    if not _is_eod_only_legacy_block(out):
+        return
+    if v15_strict and not allow_eod_only_legacy:
+        raise RuntimeError(
+            f"Refusing V15 read of {TRAJ_LEGACY_CAUSALITY_TAG} block at {out}: "
+            f"strict V15 mode forbids legacy trajectory blocks (materialize "
+            f"{TRAJ_V15_BLOCK_NAME} with causal_prefix=True, or pass "
+            f"allow_eod_only_legacy=True with post-close clocks)."
+        )
+    if v15_strict and (dec_ns is None or cls_ns is None):
+        raise RuntimeError(
+            f"Refusing V15 read of {TRAJ_LEGACY_CAUSALITY_TAG} block at {out}: "
+            "allow_eod_only_legacy=True STILL requires BOTH decision_cutoff_ts_ns and "
+            "session_close_ts_ns to prove a post-close read (P1-8)."
+        )
+    if (dec_ns is None) != (cls_ns is None):
+        raise RuntimeError(
+            f"Refusing read of {TRAJ_LEGACY_CAUSALITY_TAG} block at {out}: "
+            f"incomplete clock pair (decision_cutoff_ts_ns={decision_cutoff_ts_ns}, "
+            f"session_close_ts_ns={session_close_ts_ns})."
+        )
+    if dec_ns is not None and cls_ns is not None and dec_ns < cls_ns:
+        raise RuntimeError(
+            f"Refusing intraday read of {TRAJ_LEGACY_CAUSALITY_TAG} block at {out}: "
+            f"decision_cutoff_ts_ns={dec_ns} < "
+            f"session_close_ts_ns={cls_ns}. Materialize "
+            f"{TRAJ_V15_BLOCK_NAME} (causal_prefix=True) for intraday decisions!"
+        )
+
+
+def open_block(
+    out_dir: Path,
+    *,
+    decision_cutoff_ts_ns: int | None = None,
+    session_close_ts_ns: int | None = None,
+    v15_strict: bool = False,
+    allow_eod_only_legacy: bool = False,
+) -> Block:
+    out = Path(out_dir)
+    if v15_strict or decision_cutoff_ts_ns is not None or session_close_ts_ns is not None:
+        assert_block_read_cutoff(
+            out,
+            decision_cutoff_ts_ns=decision_cutoff_ts_ns,
+            session_close_ts_ns=session_close_ts_ns,
+            v15_strict=v15_strict,
+            allow_eod_only_legacy=allow_eod_only_legacy,
+        )
     with np.load(out / "axes.npz", allow_pickle=False) as z:
         epochs = np.asarray(z["session_epochs"], dtype=np.int64)
         tickers = np.asarray(z["tickers"]).astype(str)
     progress = json.loads((out / "progress.json").read_text(encoding="utf-8"))
+    features = np.load(out / "features.npy", mmap_mode="r")
+    mask = np.load(out / "mask.npy", mmap_mode="r")
+    pres_p = out / "presence_i8.npy"
+    reas_p = out / "absent_reason_u8.npy"
+    is_v15_traj = _is_v15_causal_traj_block(out)
+    if v15_strict and is_v15_traj:
+        # P1-8: V15 causal trajectory blocks MUST fail closed if either status sidecar is missing!
+        if not pres_p.is_file():
+            raise FileNotFoundError(
+                f"V15 causal trajectory block at {out} is missing required sidecar "
+                "'presence_i8.npy'"
+            )
+        if not reas_p.is_file():
+            raise FileNotFoundError(
+                f"V15 causal trajectory block at {out} is missing required sidecar "
+                "'absent_reason_u8.npy'"
+            )
+    pres_arr = np.load(pres_p, mmap_mode="r") if pres_p.is_file() else None
+    reas_arr = np.load(reas_p, mmap_mode="r") if reas_p.is_file() else None
+    if v15_strict and is_v15_traj:
+        assert pres_arr is not None and reas_arr is not None
+        if pres_arr.shape != features.shape or pres_arr.dtype != np.int8:
+            raise ValueError(
+                f"{pres_p} has shape/dtype {pres_arr.shape}/{pres_arr.dtype}, "
+                f"expected {features.shape}/int8"
+            )
+        if reas_arr.shape != features.shape or reas_arr.dtype != np.uint8:
+            raise ValueError(
+                f"{reas_p} has shape/dtype {reas_arr.shape}/{reas_arr.dtype}, "
+                f"expected {features.shape}/uint8"
+            )
+        # 2A-P1-1 (P0): Fail closed if ANY completed trajectory unit lacks v2 TOD ring causality,
+        # OR if ANY non-v2 year (e.g. transitioned to missing_input/empty_input/pending) still
+        # contains non-zero observed bytes in mask.npy or features.npy!
+        units_map = progress.get("units", {})
+        if isinstance(units_map, dict):
+            stale_units = [
+                ukey
+                for ukey, uval in sorted(units_map.items())
+                if isinstance(uval, dict)
+                and uval.get("status") == "done"
+                and (
+                    int(uval.get("tod_ring_causality_v", 0)) < TRAJ_V15_TOD_CAUSALITY_V
+                    or (
+                        int(uval.get("stats", {}).get("observed_slices", 0))
+                        if isinstance(uval.get("stats"), dict)
+                        else 0
+                    )
+                    <= 0
+                )
+            ]
+            if stale_units:
+                raise RuntimeError(
+                    f"Refusing strict V15 read of block at {out}: completed units {stale_units} "
+                    f"have tod_ring_causality_v < {TRAJ_V15_TOD_CAUSALITY_V} or "
+                    "observed_slices <= 0 (2A-P1-1 / 3A-P1-1); "
+                    "rebuild stale years cleanly before reading."
+                )
+            # Check year slices of all non-v2 units for residual stale bytes
+            epoch0 = date(1970, 1, 1)
+            yr_of_ep = np.array(
+                [(epoch0 + timedelta(days=int(d))).year for d in epochs], dtype=np.int64
+            )
+            for yr_val in sorted({int(y) for y in yr_of_ep.tolist()}):
+                uval = units_map.get(f"traj/{yr_val}", {})
+                # 3A-P1-1: Strict opener ALSO requires observed_slices > 0 on v2 "done" units!
+                obs_slices_u = (
+                    int(uval.get("stats", {}).get("observed_slices", 0))
+                    if isinstance(uval, dict) and isinstance(uval.get("stats"), dict)
+                    else 0
+                )
+                is_v2_done = (
+                    isinstance(uval, dict)
+                    and uval.get("status") == "done"
+                    and int(uval.get("tod_ring_causality_v", 0)) >= TRAJ_V15_TOD_CAUSALITY_V
+                    and obs_slices_u > 0
+                )
+                if not is_v2_done:
+                    idx_yr = np.flatnonzero(yr_of_ep == yr_val)
+                    if idx_yr.size > 0:
+                        t0_y, t1_y = int(idx_yr[0]), int(idx_yr[-1]) + 1
+                        # 2A-P1-1: Inspect features, mask, AND presence_i8/absent_reason_u8
+                        # sidecars so residual FRESH/OK cells on a missing_input/non-v2 year fail!
+                        has_stale_feat_mask = bool(np.any(mask[t0_y:t1_y] != 0)) or bool(
+                            np.any(features[t0_y:t1_y] != 0.0)
+                        )
+                        has_stale_sidecar = (
+                            pres_arr is not None and bool(np.any(pres_arr[t0_y:t1_y] != 0))
+                        ) or (reas_arr is not None and bool(np.any(reas_arr[t0_y:t1_y] != 8)))
+                        if has_stale_feat_mask or has_stale_sidecar:
+                            raise RuntimeError(
+                                f"Refusing strict V15 read of block at {out}: non-v2 year "
+                                f"traj/{yr_val} (status={uval.get('status')!r}, "
+                                f"observed_slices={obs_slices_u}) contains stale non-zero "
+                                "feature/mask or non-(STALE_PIT=0, DATA_MISSING=8) sidecar bytes "
+                                "(2A-P1-1 / 3A-P1-1)!"
+                            )
     return Block(
-        features=np.load(out / "features.npy", mmap_mode="r"),
-        mask=np.load(out / "mask.npy", mmap_mode="r"),
+        features=features,
+        mask=mask,
         session_epochs=epochs,
         tickers=tickers,
         progress=progress,
+        presence_i8=pres_arr,
+        absent_reason_u8=reas_arr,
+    )
+
+
+def open_block_v15(
+    out_dir: Path,
+    *,
+    decision_cutoff_ts_ns: int | None = None,
+    session_close_ts_ns: int | None = None,
+    allow_eod_only_legacy: bool = False,
+) -> Block:
+    """Strict V15 block opener: fails closed on ``EOD_ONLY_LEGACY`` & missing V15 sidecars."""
+    return open_block(
+        out_dir,
+        decision_cutoff_ts_ns=decision_cutoff_ts_ns,
+        session_close_ts_ns=session_close_ts_ns,
+        v15_strict=True,
+        allow_eod_only_legacy=allow_eod_only_legacy,
     )
 
 
@@ -1099,6 +1397,16 @@ def _ensure_block(
     out = cfg.out_dir
     out.mkdir(parents=True, exist_ok=True)
     n_t, n_n = len(index.session_epochs), len(index.tickers)
+    progress_path = out / "progress.json"
+    has_completed_units = False
+    if progress_path.exists():
+        prog_existing = json.loads(progress_path.read_text(encoding="utf-8"))
+        if prog_existing.get("schema") != schema or prog_existing.get("market") != cfg.market:
+            raise ValueError(f"{progress_path} belongs to another schema or market")
+        has_completed_units = any(
+            isinstance(u, dict) and u.get("status") == "done"
+            for u in prog_existing.get("units", {}).values()
+        )
     axes = out / "axes.npz"
     if axes.exists():
         with np.load(axes, allow_pickle=False) as z:
@@ -1108,6 +1416,13 @@ def _ensure_block(
         if not same:
             raise ValueError(f"{out} was materialized against a different master index")
     else:
+        if has_completed_units:
+            # P1-8: Fail closed on resume if axes.npz is missing while completed units exist!
+            raise RuntimeError(
+                f"Refusing to resume block at {out}: progress.json already marks completed "
+                "units as done, but 'axes.npz' is missing on disk "
+                "(recreating axes.npz could silently relabel completed feature arrays; P1-8)."
+            )
         np.savez(axes, session_epochs=index.session_epochs, tickers=index.tickers)
     if specs is None:
         specs = (
@@ -1122,11 +1437,22 @@ def _ensure_block(
                 raise ValueError(f"{path} has shape {arr.shape}/{arr.dtype}, expected {shape}")
             del arr
         else:
+            if has_completed_units:
+                # P1-8: Fail closed on resume if a required array is missing while units are done!
+                raise RuntimeError(
+                    f"Refusing to resume block at {out}: progress.json already marks completed "
+                    f"units as done, but required array {name!r} is missing on disk "
+                    "(recreating a zero-filled array would silently corrupt completed years)."
+                )
             arr = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=shape)
+            # 8A-P1-1: Newly allocated absent_reason_u8.npy MUST start as DATA_MISSING (8),
+            # NOT OK (0), so partial-year --years V15 builds pass open_block_v15 cleanly!
+            if name == "absent_reason_u8.npy":
+                arr[:] = np.uint8(8)
             arr.flush()
             del arr
-    if not (out / "progress.json").exists():
-        _atomic_write_json(dict(schema=schema, market=cfg.market, units={}), out / "progress.json")
+    if not progress_path.exists():
+        _atomic_write_json(dict(schema=schema, market=cfg.market, units={}), progress_path)
 
 
 def _load_progress(cfg: MaterializeConfig, schema: str = SCHEMA_VERSION) -> dict[str, Any]:
@@ -1241,6 +1567,19 @@ ORDER BY ti, si, bar_idx
 """
 
 
+def _assert_parquet_bar_idx_is_integer(path: Path) -> None:
+    """Fail closed if physical Parquet ``bar_idx`` column is bool/float/string (3A-P1-3)."""
+    schema = pq.read_schema(path)
+    if "bar_idx" not in schema.names:
+        raise ValueError(f"{path} is missing required integer column 'bar_idx' (3A-P1-3)")
+    btype = schema.field("bar_idx").type
+    if not pa.types.is_integer(btype):
+        raise ValueError(
+            f"{path} has non-integer physical Parquet type {btype} for 'bar_idx' "
+            "(boolean/float/string slot indices are forbidden; 3A-P1-3)"
+        )
+
+
 def _count_clock(
     stats: dict[str, int], mismatch: np.ndarray, outside: np.ndarray, after: np.ndarray
 ) -> None:
@@ -1250,19 +1589,36 @@ def _count_clock(
 
 
 def _load_regular_minutes(
-    state: dict[str, Any], market: str, path: Path, where: str, stats: dict[str, int]
+    state: dict[str, Any],
+    market: str,
+    path: Path,
+    where: str,
+    stats: dict[str, int],
+    *,
+    drop_null_clock: bool = False,
 ) -> dict[str, np.ndarray]:
     """Lake-typed regular 1m bars that also pass the exchange-clock check, sorted by time."""
     sql = _MINUTE_SQL.format(path=_sql_str(path.as_posix()), seal=_sql_str(SEAL_DATE), where=where)
     raw = state["con"].execute(sql).fetchnumpy()
-    ti, si, ts_ms = _i64(raw["ti"]), _i64(raw["si"]), _i64(raw["ts_ms"])
+    ti, si = _i64(raw["ti"]), _i64(raw["si"])
     stats["rows_read"] += int(ti.shape[0])
+    if drop_null_clock:
+        ts_ms, ok_ts = _i64_nullable(raw["ts_ms"])
+        null_bad = ~ok_ts
+        if np.any(null_bad):
+            stats["rows_dropped_invalid_or_duplicated"] += int(null_bad.sum())
+    else:
+        ts_ms = _i64(raw["ts_ms"])
+        ok_ts = np.ones(ti.shape[0], dtype=bool)
     epochs = state["index"].session_epochs
     minute, mismatch, outside, after = _classify_clock(
         market, ts_ms // 60_000, epochs[si], state["utc_offset"][si], state["last_minute"][si]
     )
+    mismatch = mismatch & ok_ts
+    outside = outside & ok_ts
+    after = after & ok_ts
     _count_clock(stats, mismatch, outside, after)
-    keep = ~(mismatch | outside | after)
+    keep = ok_ts & ~(mismatch | outside | after)
     return dict(
         ti=ti[keep],
         si=si[keep],
@@ -1277,27 +1633,61 @@ def _load_regular_minutes(
 
 
 def _load_lake_bars(
-    state: dict[str, Any], market: str, path: Path, where: str, stats: dict[str, int]
+    state: dict[str, Any],
+    market: str,
+    path: Path,
+    where: str,
+    stats: dict[str, int],
+    *,
+    validate_slot_clock: bool = False,
+    tf_step_minutes: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Lake 5m..4h bars whose first and last 1m stamps pass the exchange-clock check."""
+    """Lake 5m..4h bars whose first and last 1m stamps pass the exchange-clock check.
+
+    When ``validate_slot_clock=True`` with ``tf_step_minutes`` (V15 causal 30m trajectory
+    mode, 2A-P0-1), decodes clocks & ``bar_idx`` null-safely per row (so a single afternoon
+    null ``bar_end_utc`` NEVER aborts valid morning rows!), and enforces that BOTH
+    ``bar_start_utc`` and ``bar_end_utc`` belong to the claimed physical exchange slot
+    ``bar_idx`` and satisfy ``bar_end_utc >= bar_start_utc``.
+    """
+    # 3A-P1-3: Validate physical Parquet schema of bar_idx BEFORE DuckDB BIGINT cast!
+    if validate_slot_clock:
+        _assert_parquet_bar_idx_is_integer(path)
     sql = _TF_SQL.format(path=_sql_str(path.as_posix()), seal=_sql_str(SEAL_DATE), where=where)
     raw = state["con"].execute(sql).fetchnumpy()
     ti, si = _i64(raw["ti"]), _i64(raw["si"])
     stats["rows_read"] += int(ti.shape[0])
     epochs, off, last = state["index"].session_epochs, state["utc_offset"], state["last_minute"]
-    flags = [
-        _classify_clock(market, _i64(raw[col]) // 60_000, epochs[si], off[si], last[si])[1:]
-        for col in ("t0_ms", "t1_ms")
-    ]
-    mismatch = flags[0][0] | flags[1][0]
-    outside = ~mismatch & (flags[0][1] | flags[1][1])
-    after = ~mismatch & ~outside & (flags[0][2] | flags[1][2])
+    if validate_slot_clock:
+        t0_ms, ok_t0 = _i64_nullable(raw["t0_ms"])
+        t1_ms, ok_t1 = _i64_nullable(raw["t1_ms"])
+        bar_idx, ok_bi = _i64_nullable(raw["bar_idx"])
+        ok_keys = ok_t0 & ok_t1 & ok_bi
+        if np.any(~ok_keys):
+            stats["rows_dropped_invalid_or_duplicated"] += int((~ok_keys).sum())
+    else:
+        t0_ms, t1_ms = _i64(raw["t0_ms"]), _i64(raw["t1_ms"])
+        bar_idx = _i64(raw["bar_idx"])
+        ok_keys = np.ones(ti.shape[0], dtype=bool)
+    m0, mis0, out0, aft0 = _classify_clock(market, t0_ms // 60_000, epochs[si], off[si], last[si])
+    m1, mis1, out1, aft1 = _classify_clock(market, t1_ms // 60_000, epochs[si], off[si], last[si])
+    mismatch = ok_keys & (mis0 | mis1)
+    outside = ok_keys & ~mismatch & (out0 | out1)
+    after = ok_keys & ~mismatch & ~outside & (aft0 | aft1)
     _count_clock(stats, mismatch, outside, after)
-    keep = ~(mismatch | outside | after)
+    keep = ok_keys & ~(mismatch | outside | after)
+    if validate_slot_clock and tf_step_minutes is not None and int(tf_step_minutes) > 0:
+        step = int(tf_step_minutes)
+        slot0 = _rth_minute_index(market, m0) // step
+        slot1 = _rth_minute_index(market, m1) // step
+        slot_bad = keep & ((t1_ms < t0_ms) | (slot0 != bar_idx) | (slot1 != bar_idx))
+        if np.any(slot_bad):
+            stats["rows_dropped_invalid_or_duplicated"] += int(slot_bad.sum())
+            keep = keep & ~slot_bad
     return dict(
         ti=ti[keep],
         si=si[keep],
-        key=_i64(raw["bar_idx"])[keep],
+        key=bar_idx[keep],
         o=_f64(raw["o"])[keep],
         h=_f64(raw["h"])[keep],
         l=_f64(raw["l"])[keep],
@@ -1344,6 +1734,60 @@ def _group_sessions(
     counts = np.bincount(gid, minlength=n_groups)[good]
     first = np.flatnonzero(new)[good]
     return counts, ti[first], si[first], keep
+
+
+def _group_sessions_causal_prefix(
+    bars: dict[str, np.ndarray],
+    n_slices: int,
+    stats: dict[str, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Strictly causal per-bar session grouping for ``causal_prefix=True`` (2A-P0-1).
+
+    Validates OHLCV, ``high >= low``, ``0 <= slot < n_slices``, and key uniqueness/order
+    STRICTLY BAR-BY-BAR so a corrupt, out-of-range, or duplicate afternoon bar quarantines
+    ONLY that bar and leaves every earlier morning bar ``0..s-1`` 100% untouched!
+    """
+    ti, si, key = bars["ti"], bars["si"], bars["key"]
+    n = ti.shape[0]
+    if n == 0:
+        z = np.zeros(0, dtype=np.int64)
+        return z, z, z, np.zeros(0, dtype=bool)
+    bar_ok = (
+        _valid_ohlcv(bars)
+        & (bars["h"] >= bars["l"])
+        & (key >= 0)
+        & (key < int(n_slices))
+    )
+    same_prev = np.zeros(n, dtype=bool)
+    same_prev[1:] = (ti[1:] == ti[:-1]) & (si[1:] == si[:-1])
+    same_next = np.zeros(n, dtype=bool)
+    same_next[:-1] = same_prev[1:]
+    dup_key = (same_prev & (key == np.roll(key, 1))) | (
+        same_next & (key == np.roll(key, -1))
+    )
+    out_of_order = np.zeros(n, dtype=bool)
+    if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
+        run_max = -1
+        for idx in range(n):
+            if not same_prev[idx]:
+                run_max = int(key[idx])
+            elif int(key[idx]) < run_max:
+                out_of_order[idx] = True
+            else:
+                run_max = int(key[idx])
+    keep = bar_ok & ~dup_key & ~out_of_order
+    stats["rows_dropped_invalid_or_duplicated"] += int((~keep).sum())
+    ti_k = ti[keep]
+    si_k = si[keep]
+    if ti_k.shape[0] == 0:
+        z = np.zeros(0, dtype=np.int64)
+        return z, z, z, keep
+    new_k = np.ones(ti_k.shape[0], dtype=bool)
+    new_k[1:] = (ti_k[1:] != ti_k[:-1]) | (si_k[1:] != si_k[:-1])
+    gid_k = np.cumsum(new_k) - 1
+    counts = np.bincount(gid_k)
+    first = np.flatnonzero(new_k)
+    return counts, ti_k[first], si_k[first], keep
 
 
 Cells = tuple[np.ndarray, np.ndarray, np.ndarray]  # (session_idx, ticker_idx, features [G, 16])
@@ -1451,6 +1895,45 @@ def _clean_minutes(minutes: dict[str, np.ndarray], stats: dict[str, int]) -> dic
     return {k: x[keep] for k, x in minutes.items()}
 
 
+def _clean_minutes_causal_prefix(
+    minutes: dict[str, np.ndarray], stats: dict[str, int]
+) -> dict[str, np.ndarray]:
+    """Strictly causal per-minute validation for ``causal_prefix=True`` roll-ups (2A-P0-1).
+
+    Quarantines ONLY individual corrupt (invalid OHLCV or ``h < l``), duplicate-timestamp,
+    or out-of-order 1m bars so a bad 12:30 minute on a US early-close session NEVER drops
+    earlier valid 09:30..12:29 morning bars!
+    """
+    ti, si, key = minutes["ti"], minutes["si"], minutes["key"]
+    minute_local = minutes["minute"]
+    n = ti.shape[0]
+    if n == 0:
+        return minutes
+    bar_ok = _valid_ohlcv(minutes) & (minutes["h"] >= minutes["l"])
+    same_prev = np.zeros(n, dtype=bool)
+    same_prev[1:] = (ti[1:] == ti[:-1]) & (si[1:] == si[:-1])
+    same_next = np.zeros(n, dtype=bool)
+    same_next[:-1] = same_prev[1:]
+    dup_key = (
+        same_prev & ((key == np.roll(key, 1)) | (minute_local == np.roll(minute_local, 1)))
+    ) | (
+        same_next & ((key == np.roll(key, -1)) | (minute_local == np.roll(minute_local, -1)))
+    )
+    out_of_order = np.zeros(n, dtype=bool)
+    if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
+        run_max = -1
+        for idx in range(n):
+            if not same_prev[idx]:
+                run_max = int(key[idx])
+            elif int(key[idx]) < run_max:
+                out_of_order[idx] = True
+            else:
+                run_max = int(key[idx])
+    keep = bar_ok & ~dup_key & ~out_of_order
+    stats["rows_dropped_invalid_or_duplicated"] += int((~keep).sum())
+    return {k: x[keep] for k, x in minutes.items()}
+
+
 def _intraday_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
     """Worker entry point: features of one chunk of one (timeframe, year) unit.
 
@@ -1471,7 +1954,14 @@ def _intraday_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
     elif source == "lake_tf":
         bars = _load_lake_bars(state, cfg.market, cfg.lake_file(tf, year), where, stats)
     elif source == "rollup":
-        minutes = _load_regular_minutes(state, cfg.market, cfg.lake_file("1m", year), where, stats)
+        minutes = _load_regular_minutes(
+            state,
+            cfg.market,
+            cfg.lake_file("1m", year),
+            where,
+            stats,
+            drop_null_clock=cfg.causal_prefix,
+        )
         bars = _rolled_bars(cfg.market, tf, _clean_minutes(minutes, stats))
     else:
         raise ValueError(f"unknown chunk source: {source}")
@@ -2544,6 +3034,11 @@ def finalize_manifest(
         verification=verification,
         versions=dict(numpy=np.__version__, duckdb=duckdb.__version__, pyarrow=pa.__version__),
     )
+    if cfg.causal_prefix and block.presence_i8 is not None and block.absent_reason_u8 is not None:
+        manifest["presence_shape"] = [int(x) for x in block.presence_i8.shape]
+        manifest["presence_dtype"] = str(block.presence_i8.dtype)
+        manifest["absent_reason_shape"] = [int(x) for x in block.absent_reason_u8.shape]
+        manifest["absent_reason_dtype"] = str(block.absent_reason_u8.dtype)
     _atomic_write_json(manifest, cfg.out_dir / "manifest.json")
     return manifest
 
@@ -2582,12 +3077,58 @@ def trajectory_slices(
     close_p: np.ndarray,
     volume: np.ndarray,
     vwap: np.ndarray,
+    *,
+    causal_prefix: bool = False,
+    tod_vol_ref: np.ndarray | None = None,
+    use_v15_8ch: bool = False,
+    slots: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Trajectory channels of every bar of consecutive session groups; float32 ``[B, 6]``.
+    """Trajectory channels of every bar of consecutive session groups.
 
-    Row-wise replica of the reference ``_build_session_trajectory_slices`` for slices that hold
-    exactly one bar (``counts[g] <= n_slices`` bars per session, valid OHLCV, chronological).
+    When ``causal_prefix=True`` and ``use_v15_8ch=True`` (sealed §12.5 V15 block),
+    delegates to ``build_causal_intraday_traj_v15_8ch_array`` returning ``float32 [B, 8]``
+    (separating Denominator A cumulative prefix share using physical ``slot + 1`` when
+    ``slots`` is passed, and Denominator B trailing median TOD!).
+    When ``causal_prefix=True`` and ``use_v15_8ch=False``, delegates to 6-channel
+    ``build_causal_intraday_traj_v3`` returning ``float32 [B, 6]``.
+    When ``causal_prefix=False`` (legacy ``EOD_ONLY_LEGACY`` mode), reproduces the v11
+    reference bit-for-bit for backwards-compatibility tests.
     """
+    if causal_prefix:
+        if use_v15_8ch:
+            from mars_titan.v15.data_pipeline.causal_intraday_prefix import (
+                build_causal_intraday_traj_v15_8ch_array,
+            )
+
+            return build_causal_intraday_traj_v15_8ch_array(
+                n_slices,
+                counts,
+                open_p,
+                high_p,
+                low_p,
+                close_p,
+                volume,
+                vwap,
+                slots=slots,
+                tod_vol_median_ref=tod_vol_ref,
+            )
+        from mars_titan.v15.data_pipeline.causal_intraday_prefix import (
+            build_causal_intraday_traj_v3,
+        )
+
+        return build_causal_intraday_traj_v3(
+            n_slices,
+            counts,
+            open_p,
+            high_p,
+            low_p,
+            close_p,
+            volume,
+            vwap,
+            slots=slots,
+            tod_vol_ref=tod_vol_ref,
+        )
+
     counts = np.asarray(counts, dtype=np.int64)
     out = np.zeros((int(counts.sum()), len(TRAJ_FEATURES_6)), dtype=np.float32)
     if counts.shape[0] == 0:
@@ -2628,6 +3169,35 @@ def trajectory_slices(
     return out
 
 
+def trajectory_slices_causal(
+    n_slices: int,
+    counts: np.ndarray,
+    open_p: np.ndarray,
+    high_p: np.ndarray,
+    low_p: np.ndarray,
+    close_p: np.ndarray,
+    volume: np.ndarray,
+    vwap: np.ndarray,
+    *,
+    tod_vol_ref: np.ndarray | None = None,
+    slots: np.ndarray | None = None,
+) -> np.ndarray:
+    """Strictly causal prefix intraday trajectory slices (``causal_prefix=True``)."""
+    return trajectory_slices(
+        n_slices,
+        counts,
+        open_p,
+        high_p,
+        low_p,
+        close_p,
+        volume,
+        vwap,
+        causal_prefix=True,
+        tod_vol_ref=tod_vol_ref,
+        slots=slots,
+    )
+
+
 def _trajectory_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
     """Worker entry point: trajectory cells of one chunk of 30m bars of one year."""
     cfg = MaterializeConfig(**payload["cfg"])
@@ -2637,16 +3207,71 @@ def _trajectory_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
     stats["chunks"] = 1
     if source == "lake_tf":
         path = cfg.lake_file(TRAJ_SOURCE_TF, year)
-        bars = _load_lake_bars(state, cfg.market, path, where, stats)
+        bars = _load_lake_bars(
+            state,
+            cfg.market,
+            path,
+            where,
+            stats,
+            validate_slot_clock=cfg.causal_prefix,
+            tf_step_minutes=ROLLUP_STEP_MINUTES[TRAJ_SOURCE_TF] if cfg.causal_prefix else None,
+        )
     elif source == "rollup":
-        minutes = _load_regular_minutes(state, cfg.market, cfg.lake_file("1m", year), where, stats)
-        bars = _rolled_bars(cfg.market, TRAJ_SOURCE_TF, _clean_minutes(minutes, stats))
+        minutes = _load_regular_minutes(
+            state,
+            cfg.market,
+            cfg.lake_file("1m", year),
+            where,
+            stats,
+            drop_null_clock=cfg.causal_prefix,
+        )
+        cleaned = (
+            _clean_minutes_causal_prefix(minutes, stats)
+            if cfg.causal_prefix
+            else _clean_minutes(minutes, stats)
+        )
+        bars = _rolled_bars(cfg.market, TRAJ_SOURCE_TF, cleaned)
     else:
         raise ValueError(f"unknown chunk source: {source}")
+    n_slices = TRAJ_SLICES[cfg.market]
+    if cfg.causal_prefix:
+        # 2A-P0-1: Per-bar causal grouping (afternoon corruption NEVER drops morning bars!)
+        counts, g_ti, g_si, keep = _group_sessions_causal_prefix(bars, n_slices, stats)
+        if counts.shape[0] == 0:
+            return dict(stats=stats, cells=None)
+        from mars_titan.v15.data_pipeline.causal_intraday_prefix import (
+            build_causal_intraday_traj_v15_8ch,
+        )
+
+        slot = bars["key"][keep]
+        # 3A-P1-3: pass physical exchange `slots` so Denominator A uses `slot + 1` (spec §12.5 L603)
+        res8 = build_causal_intraday_traj_v15_8ch(
+            n_slices,
+            counts,
+            bars["o"][keep],
+            bars["h"][keep],
+            bars["l"][keep],
+            bars["c"][keep],
+            bars["v"][keep],
+            bars["vw"][keep],
+            slots=slot,
+        )
+        stats["bars_used"] += int(slot.shape[0])
+        stats["observed_cells"] += int(counts.shape[0])
+        cells = (
+            np.repeat(g_si, counts),
+            np.repeat(g_ti, counts),
+            slot,
+            res8.features,
+            np.asarray(bars["v"][keep], dtype=np.float64),
+            res8.presence_i8,
+            res8.absent_reason_u8,
+        )
+        return dict(stats=stats, cells=cells)
+
     counts, g_ti, g_si, keep = _group_sessions(bars, stats)
     if counts.shape[0] == 0:
         return dict(stats=stats, cells=None)
-    n_slices = TRAJ_SLICES[cfg.market]
     slot = bars["key"][keep]
     gid = np.repeat(np.arange(counts.shape[0]), counts)
     bad = np.zeros(counts.shape[0], dtype=bool)
@@ -2663,6 +3288,8 @@ def _trajectory_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
         bars["c"][keep][rows],
         bars["v"][keep][rows],
         bars["vw"][keep][rows],
+        causal_prefix=False,
+        use_v15_8ch=False,
     )
     stats["bars_used"] += int(rows.sum())
     stats["observed_cells"] += int(good.sum())
@@ -2671,16 +3298,101 @@ def _trajectory_chunk_task(payload: dict[str, Any]) -> dict[str, Any]:
         np.repeat(g_ti[good], counts[good]),
         slot[rows],
         feats,
+        None,
+        None,
+        None,
     )
     return dict(stats=stats, cells=cells)
 
 
+def _trajectory_schema_and_features(cfg: MaterializeConfig) -> tuple[str, str, tuple[str, ...]]:
+    if cfg.causal_prefix:
+        return TRAJ_V15_SCHEMA_VERSION, TRAJ_V15_BLOCK_NAME, TRAJ_CAUSAL_FEATURES_8
+    return TRAJ_SCHEMA_VERSION, TRAJ_BLOCK_NAME, TRAJ_FEATURES_6
+
+
 def _trajectory_specs(cfg: MaterializeConfig, index: MasterIndex) -> tuple[Any, ...]:
     n_t, n_n, n_s = len(index.session_epochs), len(index.tickers), TRAJ_SLICES[cfg.market]
-    return (
-        ("features.npy", np.float32, (n_t, n_n, n_s, len(TRAJ_FEATURES_6))),
+    _, _, feat_names = _trajectory_schema_and_features(cfg)
+    specs: list[tuple[str, Any, tuple[int, ...]]] = [
+        ("features.npy", np.float32, (n_t, n_n, n_s, len(feat_names))),
         ("mask.npy", np.uint8, (n_t, n_n, n_s)),
+    ]
+    if cfg.causal_prefix:
+        specs.append(("presence_i8.npy", np.int8, (n_t, n_n, n_s, len(feat_names))))
+        specs.append(("absent_reason_u8.npy", np.uint8, (n_t, n_n, n_s, len(feat_names))))
+    return tuple(specs)
+
+
+TRAJ_V15_TOD_CAUSALITY_V: int = 2
+
+
+def _save_tod_ring_state(
+    out_dir: Path,
+    tod_vol_ring: np.ndarray,
+    tod_pos: int,
+    last_completed_year: int,
+    ring_last_session_day: int,
+) -> None:
+    tmp = out_dir / ".tod_ring_state.tmp.npz"
+    dst = out_dir / ".tod_ring_state.npz"
+    np.savez(
+        tmp,
+        tod_vol_ring=np.asarray(tod_vol_ring, dtype=np.float64),
+        tod_pos=np.asarray([int(tod_pos)], dtype=np.int64),
+        last_completed_year=np.asarray([int(last_completed_year)], dtype=np.int64),
+        ring_last_session_day=np.asarray([int(ring_last_session_day)], dtype=np.int64),
+        tod_ring_causality_v=np.asarray([int(TRAJ_V15_TOD_CAUSALITY_V)], dtype=np.int64),
     )
+    os.replace(tmp, dst)
+
+
+def _warm_start_tod_ring_from_prior_years(
+    cfg: MaterializeConfig,
+    slices: dict[int, tuple[int, int]],
+    prior_years: list[int],
+    n_n: int,
+    n_s: int,
+    tod_window: int,
+) -> tuple[np.ndarray, int]:
+    """Deterministically reconstruct trailing ``tod_window`` volume ring from prior years."""
+    ring = np.full((tod_window, n_n, n_s), np.nan, dtype=np.float64)
+    total_sessions = sum(slices[y][1] - slices[y][0] for y in prior_years)
+    if total_sessions == 0:
+        return ring, 0
+    # Only need to scan enough trailing years to cover the last `tod_window` sessions!
+    tail_years: list[int] = []
+    acc = 0
+    for y in reversed(prior_years):
+        tail_years.append(y)
+        acc += slices[y][1] - slices[y][0]
+        if acc >= tod_window:
+            break
+    tail_years.reverse()
+    pos_start = total_sessions - acc
+    pos = pos_start
+    for yr in tail_years:
+        t0, t1 = slices[yr]
+        vol_yr = np.full((t1 - t0, n_n, n_s), np.nan, dtype=np.float64)
+        mask_yr = np.zeros((t1 - t0, n_n, n_s), dtype=np.uint8)
+        for task in _intraday_tasks(cfg, TRAJ_SOURCE_TF, yr):
+            res = _trajectory_chunk_task(task)
+            if res["cells"] is not None:
+                si, ti, slot, _c, vols, _p, _r = res["cells"]
+                mask_yr[si - t0, ti, slot] = 1
+                if vols is not None:
+                    vol_yr[si - t0, ti, slot] = vols
+        for dt_i in range(t1 - t0):
+            obs_t = mask_yr[dt_i] > 0
+            # 4A-P1-3 (spec §12.5 L604): preserve observed zero volume (0.0) in TOD ring!
+            v_push = np.where(
+                obs_t & np.isfinite(vol_yr[dt_i]) & (vol_yr[dt_i] >= 0.0),
+                vol_yr[dt_i],
+                np.nan,
+            )
+            ring[pos % tod_window] = v_push
+            pos += 1
+    return ring, total_sessions
 
 
 def materialize_trajectory_block(
@@ -2690,20 +3402,77 @@ def materialize_trajectory_block(
 ) -> dict[str, Any]:
     """Materialize (or resume) the trajectory block in ``cfg.out_dir``; returns the progress.
 
-    ``features.npy`` is float32 ``[T, N, S, 6]`` and ``mask.npy`` uint8 ``[T, N, S]``, one slot
-    per 30m sub-bar of the exchange session (S = 13 US, 8 CN). Units are years
-    (``traj/<year>``); each year is assembled in memory and written once.
+    When ``cfg.causal_prefix=True``, materializes the versioned §12.5 **8-channel** causal
+    block ``intraday_traj_causal_v15`` (``[T, N, S, 8]``, including strictly lagged
+    trailing-20d MEDIAN TOD volume ratio in channel 4, per-channel ``presence_i8.npy`` &
+    ``absent_reason_u8.npy``, and persistent ``.tod_ring_state.npz`` across resumes!).
+    When ``cfg.causal_prefix=False``, materializes legacy ``EOD_ONLY_LEGACY`` ``[T, N, S, 6]``.
     """
     say = log or (lambda _msg: None)
     index = load_master_index(cfg.index_path)
-    _ensure_block(cfg, index, _trajectory_specs(cfg, index), TRAJ_SCHEMA_VERSION)
-    progress = _load_progress(cfg, TRAJ_SCHEMA_VERSION)
+    traj_schema, _, traj_feat_names = _trajectory_schema_and_features(cfg)
+    n_f = len(traj_feat_names)
+    _ensure_block(cfg, index, _trajectory_specs(cfg, index), traj_schema)
+    progress = _load_progress(cfg, traj_schema)
     slices = index.year_slices()
-    year_list = sorted(slices) if years is None else sorted(int(y) for y in years)
+    all_index_years = sorted(slices)
+    year_list = all_index_years if years is None else sorted(int(y) for y in years)
     year_list = [y for y in year_list if y in slices]
     n_n, n_s = len(index.tickers), TRAJ_SLICES[cfg.market]
     units = progress["units"]
     progress_path = cfg.out_dir / "progress.json"
+    # Strictly lagged trailing-20d volume ring buffer for causal TOD median (channel 4)
+    tod_window = 20
+    tod_vol_ring = np.full((tod_window, n_n, n_s), np.nan, dtype=np.float64)
+    tod_pos = 0
+    tod_last_year: int | None = None
+    ring_last_session_day: int | None = None
+    tod_state_path = cfg.out_dir / ".tod_ring_state.npz"
+    if cfg.causal_prefix and tod_state_path.is_file():
+        with np.load(tod_state_path, allow_pickle=False) as z:
+            r_loaded = np.asarray(z["tod_vol_ring"], dtype=np.float64)
+            ring_v = int(z["tod_ring_causality_v"][0]) if "tod_ring_causality_v" in z.files else 0
+            # 2A-P1-1 (P0): ONLY reuse persisted ring state when BOTH the ring file AND the
+            # corresponding completed unit in progress.json carry tod_ring_causality_v >= 2!
+            if (
+                r_loaded.shape == (tod_window, n_n, n_s)
+                and ring_v >= TRAJ_V15_TOD_CAUSALITY_V
+                and "last_completed_year" in z.files
+                and "ring_last_session_day" in z.files
+            ):
+                cand_yr = int(z["last_completed_year"][0])
+                cand_unit = units.get(f"traj/{cand_yr}", {})
+                cand_obs = (
+                    int(cand_unit.get("stats", {}).get("observed_slices", 0))
+                    if isinstance(cand_unit, dict) and isinstance(cand_unit.get("stats"), dict)
+                    else 0
+                )
+                if (
+                    isinstance(cand_unit, dict)
+                    and cand_unit.get("status") == "done"
+                    and int(cand_unit.get("tod_ring_causality_v", 0)) >= TRAJ_V15_TOD_CAUSALITY_V
+                    and cand_obs > 0
+                ):
+                    tod_vol_ring = r_loaded
+                    tod_pos = int(z["tod_pos"][0])
+                    tod_last_year = cand_yr
+                    ring_last_session_day = int(z["ring_last_session_day"][0])
+
+    if cfg.causal_prefix:
+        from mars_titan.v15.contracts.types import EraTag, LabelAbsentReason
+
+        tag_fresh = int(EraTag.FRESH)
+        tag_stale = int(EraTag.STALE_PIT)
+        reas_ok = int(LabelAbsentReason.OK)
+        reas_missing = int(LabelAbsentReason.DATA_MISSING)
+        reas_zero_scale = int(LabelAbsentReason.ZERO_SCALE_DEGENERATE)
+    else:
+        tag_fresh = 1
+        tag_stale = 0
+        reas_ok = 0
+        reas_missing = 8
+        reas_zero_scale = 9
+
     pool: ProcessPoolExecutor | None = None
     if cfg.workers > 1:
         pool = ProcessPoolExecutor(
@@ -2712,17 +3481,98 @@ def materialize_trajectory_block(
     try:
         for yr in year_list:
             key = f"traj/{yr}"
-            if units.get(key, {}).get("status") == "done":
+            unit_existing = units.get(key, {})
+            unit_done = unit_existing.get("status") == "done"
+            if cfg.causal_prefix:
+                # 2A-P1-1 (P0) & 3A-P1-1: Pre-fix completed causal units lacking
+                # tod_ring_causality_v >= 2 OR recording 0 observed slices MUST be rebuilt cleanly!
+                obs_existing = int(unit_existing.get("stats", {}).get("observed_slices", 0))
+                unit_done = (
+                    unit_done
+                    and int(unit_existing.get("tod_ring_causality_v", 0))
+                    >= TRAJ_V15_TOD_CAUSALITY_V
+                    and obs_existing > 0
+                )
+            if unit_done:
                 continue
-            t_start = time.monotonic()
             t0, t1 = slices[yr]
+            # 2A-P1-1 (P0): Strictly enforce ring causality for ALL resume/backfill orders!
+            # If backfilling the first index year (expected_prev is None), ALWAYS reset to an
+            # empty ring so a saved future-year ring can NEVER contaminate earlier features!
+            if cfg.causal_prefix:
+                year_first_day = int(index.session_epochs[t0])
+                prior_years = [y for y in all_index_years if y < yr]
+                expected_prev = prior_years[-1] if prior_years else None
+                if expected_prev is None:
+                    tod_vol_ring = np.full((tod_window, n_n, n_s), np.nan, dtype=np.float64)
+                    tod_pos = 0
+                    tod_last_year = None
+                    ring_last_session_day = None
+                elif (
+                    tod_last_year != expected_prev
+                    or ring_last_session_day is None
+                    or ring_last_session_day >= year_first_day
+                ):
+                    tod_vol_ring, tod_pos = _warm_start_tod_ring_from_prior_years(
+                        cfg, slices, prior_years, n_n, n_s, tod_window
+                    )
+                    tod_last_year = expected_prev
+                    ring_last_session_day = int(index.session_epochs[slices[expected_prev][1] - 1])
+            t_start = time.monotonic()
             units[key] = dict(status="running", started_at=_now_iso())
             _atomic_write_json(progress, progress_path)
-            feats = np.zeros((t1 - t0, n_n, n_s, len(TRAJ_FEATURES_6)), dtype=np.float32)
+            feats = np.zeros((t1 - t0, n_n, n_s, n_f), dtype=np.float32)
             mask = np.zeros((t1 - t0, n_n, n_s), dtype=np.uint8)
+            vol_yr = (
+                np.full((t1 - t0, n_n, n_s), np.nan, dtype=np.float64)
+                if cfg.causal_prefix
+                else None
+            )
+            pres_yr = (
+                np.full((t1 - t0, n_n, n_s, n_f), tag_stale, dtype=np.int8)
+                if cfg.causal_prefix
+                else None
+            )
+            reas_yr = (
+                np.full((t1 - t0, n_n, n_s, n_f), reas_missing, dtype=np.uint8)
+                if cfg.causal_prefix
+                else None
+            )
             stats = _new_stats()
             tasks = _intraday_tasks(cfg, TRAJ_SOURCE_TF, yr)
             stats["missing_input_file"] = int(not tasks)
+            if cfg.causal_prefix and not tasks:
+                # 2A-P1-1 & 3A-P1-1: Clear any stale pre-v2 bytes on disk BEFORE marking
+                # missing_input so stale feature/mask slices can NEVER remain readable!
+                fm = np.load(cfg.out_dir / "features.npy", mmap_mode="r+")
+                mm = np.load(cfg.out_dir / "mask.npy", mmap_mode="r+")
+                fm[t0:t1] = feats
+                mm[t0:t1] = mask
+                fm.flush()
+                mm.flush()
+                del fm, mm
+                if pres_yr is not None and reas_yr is not None:
+                    pm = np.load(cfg.out_dir / "presence_i8.npy", mmap_mode="r+")
+                    rm = np.load(cfg.out_dir / "absent_reason_u8.npy", mmap_mode="r+")
+                    pm[t0:t1] = pres_yr
+                    rm[t0:t1] = reas_yr
+                    pm.flush()
+                    rm.flush()
+                    del pm, rm
+                stats["sessions"] = t1 - t0
+                stats["observed_slices"] = 0
+                units[key] = dict(
+                    status="missing_input",
+                    finished_at=_now_iso(),
+                    year_batch_seconds=round(time.monotonic() - t_start, 3),
+                    coverage=0.0,
+                    observed_by_sub_bar=[0] * n_s,
+                    stats=stats,
+                )
+                _atomic_write_json(progress, progress_path)
+                say(f"[{cfg.market}] traj {yr} missing source lake files (status=missing_input)")
+                del feats, mask, pres_yr, reas_yr
+                continue
             results = (
                 (
                     fut.result()
@@ -2734,9 +3584,92 @@ def materialize_trajectory_block(
             for res in results:
                 _merge_stats(stats, res["stats"])
                 if res["cells"] is not None:
-                    si, ti, slot, cells = res["cells"]
+                    si, ti, slot, cells, vols, c_pres, c_reas = res["cells"]
                     feats[si - t0, ti, slot, :] = cells
                     mask[si - t0, ti, slot] = 1
+                    if vol_yr is not None and vols is not None:
+                        vol_yr[si - t0, ti, slot] = vols
+                    if pres_yr is not None and c_pres is not None:
+                        pres_yr[si - t0, ti, slot, :] = c_pres
+                    if reas_yr is not None and c_reas is not None:
+                        reas_yr[si - t0, ti, slot, :] = c_reas
+            per_slot = mask.reshape(-1, n_s).sum(axis=0, dtype=np.int64)
+            n_obs_slices = int(per_slot.sum())
+            if cfg.causal_prefix and n_obs_slices == 0:
+                # 3A-P1-1: An existing 0-row (or all-dropped) parquet MUST NOT be marked "done"
+                # nor overwrite/advance persisted TOD ring state!
+                fm = np.load(cfg.out_dir / "features.npy", mmap_mode="r+")
+                mm = np.load(cfg.out_dir / "mask.npy", mmap_mode="r+")
+                fm[t0:t1] = feats
+                mm[t0:t1] = mask
+                fm.flush()
+                mm.flush()
+                del fm, mm
+                if pres_yr is not None and reas_yr is not None:
+                    pm = np.load(cfg.out_dir / "presence_i8.npy", mmap_mode="r+")
+                    rm = np.load(cfg.out_dir / "absent_reason_u8.npy", mmap_mode="r+")
+                    pm[t0:t1] = pres_yr
+                    rm[t0:t1] = reas_yr
+                    pm.flush()
+                    rm.flush()
+                    del pm, rm
+                stats["sessions"] = t1 - t0
+                stats["observed_slices"] = 0
+                units[key] = dict(
+                    status="empty_input",
+                    finished_at=_now_iso(),
+                    year_batch_seconds=round(time.monotonic() - t_start, 3),
+                    coverage=0.0,
+                    observed_by_sub_bar=[0] * n_s,
+                    stats=stats,
+                )
+                _atomic_write_json(progress, progress_path)
+                say(
+                    f"[{cfg.market}] traj {yr} yielded 0 observed slices "
+                    "(status=empty_input; not marking done)"
+                )
+                del feats, mask, pres_yr, reas_yr
+                continue
+            if cfg.causal_prefix and vol_yr is not None:
+                # Populate channel 4 (slice_log_tod_vol_ratio) strictly from prior sessions < t!
+                for dt_i in range(t1 - t0):
+                    obs_t = mask[dt_i] > 0
+                    if np.any(obs_t):
+                        if tod_pos >= 3:
+                            hist = tod_vol_ring[: min(tod_pos, tod_window)]
+                            # 4A-P1-3 (spec §12.5 L604): count ALL finite non-negative observed
+                            # volumes (including 0.0!); zero median -> ZERO_SCALE_DEGENERATE!
+                            cnt = np.sum(np.isfinite(hist) & (hist >= 0.0), axis=0)
+                            elig_tod = obs_t & (cnt >= 3)
+                            if np.any(elig_tod):
+                                med = np.full(cnt.shape, np.nan, dtype=np.float64)
+                                med[elig_tod] = np.nanmedian(hist[:, elig_tod], axis=0)
+                                ok_tod = elig_tod & np.isfinite(med) & (med > 0.0)
+                                zero_tod = elig_tod & np.isfinite(med) & (med <= 0.0)
+                                if np.any(ok_tod):
+                                    ratio = vol_yr[dt_i][ok_tod] / med[ok_tod]
+                                    feats[dt_i, :, :, 4][ok_tod] = np.clip(
+                                        np.log1p(np.maximum(ratio, 0.0)), 0.0, 4.0
+                                    ).astype(np.float32)
+                                    if pres_yr is not None:
+                                        pres_yr[dt_i, :, :, 4][ok_tod] = tag_fresh
+                                    if reas_yr is not None:
+                                        reas_yr[dt_i, :, :, 4][ok_tod] = reas_ok
+                                if np.any(zero_tod):
+                                    feats[dt_i, :, :, 4][zero_tod] = 0.0
+                                    if pres_yr is not None:
+                                        pres_yr[dt_i, :, :, 4][zero_tod] = tag_stale
+                                    if reas_yr is not None:
+                                        reas_yr[dt_i, :, :, 4][zero_tod] = reas_zero_scale
+                    # Push session dt_i volumes AFTER computing channel 4 (strictly lagged!)
+                    # Preserve observed 0.0 volume in ring (4A-P1-3)!
+                    v_push = np.where(
+                        obs_t & np.isfinite(vol_yr[dt_i]) & (vol_yr[dt_i] >= 0.0),
+                        vol_yr[dt_i],
+                        np.nan,
+                    )
+                    tod_vol_ring[tod_pos % tod_window] = v_push
+                    tod_pos += 1
             fm = np.load(cfg.out_dir / "features.npy", mmap_mode="r+")
             mm = np.load(cfg.out_dir / "mask.npy", mmap_mode="r+")
             fm[t0:t1] = feats
@@ -2744,11 +3677,23 @@ def materialize_trajectory_block(
             fm.flush()
             mm.flush()
             del fm, mm
-            per_slot = mask.reshape(-1, n_s).sum(axis=0, dtype=np.int64)
+            if cfg.causal_prefix and pres_yr is not None and reas_yr is not None:
+                pm = np.load(cfg.out_dir / "presence_i8.npy", mmap_mode="r+")
+                rm = np.load(cfg.out_dir / "absent_reason_u8.npy", mmap_mode="r+")
+                pm[t0:t1] = pres_yr
+                rm[t0:t1] = reas_yr
+                pm.flush()
+                rm.flush()
+                del pm, rm
+                # Persist TOD ring state atomically BEFORE marking year done (2A-P1-1)!
+                yr_last_day = int(index.session_epochs[t1 - 1])
+                _save_tod_ring_state(cfg.out_dir, tod_vol_ring, tod_pos, yr, yr_last_day)
+                tod_last_year = yr
+                ring_last_session_day = yr_last_day
             stats["sessions"] = t1 - t0
-            stats["observed_slices"] = int(per_slot.sum())
+            stats["observed_slices"] = n_obs_slices
             coverage = stats["observed_cells"] / float((t1 - t0) * n_n)
-            units[key] = dict(
+            unit_rec: dict[str, Any] = dict(
                 status="done",
                 finished_at=_now_iso(),
                 year_batch_seconds=round(time.monotonic() - t_start, 3),
@@ -2756,19 +3701,341 @@ def materialize_trajectory_block(
                 observed_by_sub_bar=[int(x) for x in per_slot],
                 stats=stats,
             )
+            if cfg.causal_prefix:
+                unit_rec["tod_ring_causality_v"] = TRAJ_V15_TOD_CAUSALITY_V
+            units[key] = unit_rec
             _atomic_write_json(progress, progress_path)
             say(
                 f"[{cfg.market}] traj {yr} done in {units[key]['year_batch_seconds']:.1f}s "
                 f"rows={stats['rows_read']} sessions_with_bars={stats['observed_cells']} "
                 f"cov={coverage:.3f}"
             )
-            del feats, mask
+            del feats, mask, pres_yr, reas_yr
     finally:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
         _close_state()
         shutil.rmtree(cfg.out_dir / ".duckdb_tmp", ignore_errors=True)
     return progress
+
+
+def _fetch_causal_30m_bars_for_pairs(
+    con: duckdb.DuckDBPyConnection,
+    cfg: MaterializeConfig,
+    index: MasterIndex,
+    utc_off: np.ndarray,
+    last_min: np.ndarray,
+    year: int,
+    tickers: Sequence[str],
+    days: Sequence[str],
+) -> dict[tuple[str, str], dict[str, np.ndarray]]:
+    """Independently load per-bar causally cleaned 30m bars for selected (ticker, date) pairs."""
+    if not tickers or not days:
+        return {}
+    n_slices = TRAJ_SLICES[cfg.market]
+    step = ROLLUP_STEP_MINUTES[TRAJ_SOURCE_TF]
+    date_to_si = {d: i for i, d in enumerate(index.session_dates)}
+    tk_to_ti = {str(tk): i for i, tk in enumerate(index.tickers)}
+    t_sql = "(" + ", ".join(_sql_str(t) for t in sorted(set(tickers))) + ")"
+    early_set = set(_early_close_dates(cfg.market, year))
+    normal_days = sorted(d for d in set(days) if d not in early_set)
+    early_days = sorted(d for d in set(days) if d in early_set)
+
+    out: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+
+    def _store_cleaned(bars: dict[str, np.ndarray]) -> None:
+        stats_tmp = _new_stats()
+        counts, g_ti, g_si, keep = _group_sessions_causal_prefix(bars, n_slices, stats_tmp)
+        if counts.shape[0] == 0:
+            return
+        offs = np.concatenate(([0], np.cumsum(counts)))
+        k_sl = bars["key"][keep]
+        o_sl = bars["o"][keep]
+        h_sl = bars["h"][keep]
+        l_sl = bars["l"][keep]
+        c_sl = bars["c"][keep]
+        v_sl = bars["v"][keep]
+        vw_sl = bars["vw"][keep]
+        for g_i in range(counts.shape[0]):
+            s0, s1 = int(offs[g_i]), int(offs[g_i + 1])
+            tk_s = str(index.tickers[int(g_ti[g_i])])
+            d_s = index.session_dates[int(g_si[g_i])]
+            out[(tk_s, d_s)] = dict(
+                slot=k_sl[s0:s1],
+                o=o_sl[s0:s1],
+                h=h_sl[s0:s1],
+                l=l_sl[s0:s1],
+                c=c_sl[s0:s1],
+                v=v_sl[s0:s1],
+                vw=vw_sl[s0:s1],
+            )
+
+    p30 = cfg.lake_file(TRAJ_SOURCE_TF, year)
+    if normal_days and p30.exists():
+        # 3A-P1-3: Validate physical Parquet schema of bar_idx BEFORE DuckDB BIGINT cast!
+        _assert_parquet_bar_idx_is_integer(p30)
+        d_sql = _date_list_sql(normal_days)
+        sql = (
+            "SELECT b.ticker AS tk, CAST(b.session_date AS VARCHAR) AS sd, "
+            "CAST(b.bar_idx AS BIGINT) AS bar_idx, "
+            "epoch_ms(b.bar_start_utc) AS t0_ms, epoch_ms(b.bar_end_utc) AS t1_ms, "
+            "b.open AS o, b.high AS h, b.low AS l, b.close AS c, b.volume AS v, b.vwap AS vw "
+            f"FROM read_parquet({_sql_str(p30.as_posix())}) b "
+            f"WHERE b.session_date < {_sql_str(SEAL_DATE)} "
+            f"AND b.ticker IN {t_sql} AND b.session_date IN {d_sql} "
+            "ORDER BY b.ticker, b.session_date, bar_idx"
+        )
+        raw = con.execute(sql).fetchnumpy()
+        n = len(raw["tk"])
+        if n > 0:
+            ti = np.array([tk_to_ti[str(x)] for x in raw["tk"]], dtype=np.int64)
+            si = np.array([date_to_si[str(x)[:10]] for x in raw["sd"]], dtype=np.int64)
+            t0_ms, ok_t0 = _i64_nullable(raw["t0_ms"])
+            t1_ms, ok_t1 = _i64_nullable(raw["t1_ms"])
+            bar_idx, ok_bi = _i64_nullable(raw["bar_idx"])
+            ok_keys = ok_t0 & ok_t1 & ok_bi
+            ep = index.session_epochs[si]
+            m0, mis0, out0, aft0 = _classify_clock(
+                cfg.market, t0_ms // 60_000, ep, utc_off[si], last_min[si]
+            )
+            m1, mis1, out1, aft1 = _classify_clock(
+                cfg.market, t1_ms // 60_000, ep, utc_off[si], last_min[si]
+            )
+            keep = ok_keys & ~(mis0 | mis1 | out0 | out1 | aft0 | aft1)
+            s0 = _rth_minute_index(cfg.market, m0) // step
+            s1 = _rth_minute_index(cfg.market, m1) // step
+            keep &= (t1_ms >= t0_ms) & (s0 == bar_idx) & (s1 == bar_idx)
+            # Re-sort by (ti, si, bar_idx) to match canonical chunk ordering
+            idx_k = np.flatnonzero(keep)
+            if idx_k.size > 0:
+                ord_k = np.lexsort((bar_idx[idx_k], si[idx_k], ti[idx_k]))
+                sel = idx_k[ord_k]
+                _store_cleaned(
+                    dict(
+                        ti=ti[sel],
+                        si=si[sel],
+                        key=bar_idx[sel],
+                        o=_f64(raw["o"])[sel],
+                        h=_f64(raw["h"])[sel],
+                        l=_f64(raw["l"])[sel],
+                        c=_f64(raw["c"])[sel],
+                        v=_f64(raw["v"])[sel],
+                        vw=_f64(raw["vw"])[sel],
+                    )
+                )
+
+    p1m = cfg.lake_file("1m", year)
+    if early_days and p1m.exists():
+        d_sql = _date_list_sql(early_days)
+        sql = (
+            "SELECT b.ticker AS tk, CAST(b.session_date AS VARCHAR) AS sd, "
+            "epoch_ms(b.timestamp_utc) AS ts_ms, "
+            "b.open AS o, b.high AS h, b.low AS l, b.close AS c, b.volume AS v "
+            f"FROM read_parquet({_sql_str(p1m.as_posix())}) b "
+            f"WHERE b.session_type = 0 AND b.session_date < {_sql_str(SEAL_DATE)} "
+            f"AND b.ticker IN {t_sql} AND b.session_date IN {d_sql} "
+            "ORDER BY b.ticker, b.session_date, ts_ms"
+        )
+        raw = con.execute(sql).fetchnumpy()
+        n = len(raw["tk"])
+        if n > 0:
+            ti = np.array([tk_to_ti[str(x)] for x in raw["tk"]], dtype=np.int64)
+            si = np.array([date_to_si[str(x)[:10]] for x in raw["sd"]], dtype=np.int64)
+            ts_ms, ok_ts = _i64_nullable(raw["ts_ms"])
+            ep = index.session_epochs[si]
+            minute, mis, out_h, aft = _classify_clock(
+                cfg.market, ts_ms // 60_000, ep, utc_off[si], last_min[si]
+            )
+            keep = ok_ts & ~(mis | out_h | aft)
+            idx_k = np.flatnonzero(keep)
+            if idx_k.size > 0:
+                ord_k = np.lexsort((ts_ms[idx_k], si[idx_k], ti[idx_k]))
+                sel = idx_k[ord_k]
+                mins = dict(
+                    ti=ti[sel],
+                    si=si[sel],
+                    key=ts_ms[sel],
+                    minute=minute[sel],
+                    o=_f64(raw["o"])[sel],
+                    h=_f64(raw["h"])[sel],
+                    l=_f64(raw["l"])[sel],
+                    c=_f64(raw["c"])[sel],
+                    v=_f64(raw["v"])[sel],
+                )
+                bars = _rolled_bars(
+                    cfg.market, TRAJ_SOURCE_TF, _clean_minutes_causal_prefix(mins, _new_stats())
+                )
+                _store_cleaned(bars)
+    return out
+
+
+def _verify_causal_v15_trajectory_block(
+    cfg: MaterializeConfig,
+    index: MasterIndex,
+    block: Block,
+    chosen: list[tuple[int, int]],
+    slices: dict[int, tuple[int, int]],
+    done: set[str],
+) -> dict[str, Any]:
+    """Independent 8-channel V15 verifier for ``causal_prefix=True`` trajectory blocks (3A-P1-1)."""
+    from mars_titan.v15.contracts.types import EraTag, LabelAbsentReason
+    from mars_titan.v15.data_pipeline.causal_intraday_prefix import (
+        build_causal_intraday_traj_v15_8ch,
+    )
+
+    n_s = TRAJ_SLICES[cfg.market]
+    n_f = len(TRAJ_CAUSAL_FEATURES_8)
+    tod_window = 20
+    dates = index.session_dates
+    year_of = {t: yr for yr, (t0, t1) in slices.items() for t in range(t0, t1)}
+    tag_stale = int(EraTag.STALE_PIT)
+    reas_missing = int(LabelAbsentReason.DATA_MISSING)
+
+    valid_pairs = [(t, k) for t, k in chosen if f"traj/{year_of[t]}" in done]
+    needed_by_year: dict[int, tuple[set[str], set[str]]] = {}
+    for t, k in valid_pairs:
+        tk = str(index.tickers[k])
+        for t_req in range(max(0, t - tod_window), t + 1):
+            yr_req = year_of[t_req]
+            tks_set, ds_set = needed_by_year.setdefault(yr_req, (set(), set()))
+            tks_set.add(tk)
+            ds_set.add(dates[t_req])
+
+    report: dict[str, Any] = dict(
+        market=cfg.market,
+        schema=TRAJ_V15_SCHEMA_VERSION,
+        n_pairs=0,
+        n_pairs_with_bars=0,
+        n_full_sessions=0,
+        n_slices_compared=0,
+        n_values=0,
+        n_exact=0,
+        slot_mismatches=0,
+        nonzero_masked_pairs=0,
+        full_session_layout_mismatches=0,
+        status_mismatches=0,
+        non_finite_mismatches=0,
+        max_abs_err=0.0,
+        years=sorted({year_of[t] for t, _ in valid_pairs}),
+        worst=[],
+    )
+
+    utc_off = _utc_offset_minutes(cfg.market, index.session_epochs)
+    last_min = _last_regular_minute(cfg.market, index.session_epochs)
+    con = duckdb.connect(database=":memory:")
+    con.execute(f"SET threads={cfg.threads}")
+    con.execute(f"SET memory_limit='{max(0.5, 0.4 * cfg.memory_limit_gb):.2f}GB'")
+    bars_cache: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    try:
+        for yr_req in sorted(needed_by_year):
+            tks_set, ds_set = needed_by_year[yr_req]
+            bars_cache.update(
+                _fetch_causal_30m_bars_for_pairs(
+                    con, cfg, index, utc_off, last_min, yr_req, sorted(tks_set), sorted(ds_set)
+                )
+            )
+    finally:
+        con.close()
+
+    assert block.presence_i8 is not None and block.absent_reason_u8 is not None
+    for t, k in valid_pairs:
+        ticker, iso = str(index.tickers[k]), dates[t]
+        b = bars_cache.get((ticker, iso))
+        want = np.zeros((n_s, n_f), dtype=np.float32)
+        want_mask = np.zeros(n_s, dtype=bool)
+        want_pres = np.full((n_s, n_f), tag_stale, dtype=np.int8)
+        want_reas = np.full((n_s, n_f), reas_missing, dtype=np.uint8)
+        want_slots: list[int] = []
+        if b is not None and b["slot"].shape[0] > 0:
+            slots_t = b["slot"]
+            want_slots = [int(s) for s in slots_t.tolist()]
+            tod_ref = np.full(slots_t.shape[0], np.nan, dtype=np.float64)
+            if t >= 3:
+                for idx_s, s_val in enumerate(want_slots):
+                    hist_vols: list[float] = []
+                    for t_prev in range(max(0, t - tod_window), t):
+                        bp = bars_cache.get((ticker, dates[t_prev]))
+                        if bp is None:
+                            continue
+                        pos = np.flatnonzero(bp["slot"] == s_val)
+                        if pos.size == 1:
+                            vp = float(bp["v"][int(pos[0])])
+                            if math.isfinite(vp) and vp >= 0.0:
+                                hist_vols.append(vp)
+                    if len(hist_vols) >= 3:
+                        tod_ref[idx_s] = float(np.median(hist_vols))
+            res8 = build_causal_intraday_traj_v15_8ch(
+                n_s,
+                np.array([slots_t.shape[0]], dtype=np.int64),
+                b["o"],
+                b["h"],
+                b["l"],
+                b["c"],
+                b["v"],
+                b["vw"],
+                slots=slots_t,
+                tod_vol_median_ref=tod_ref,
+            )
+            want[slots_t] = res8.features
+            want_mask[slots_t] = True
+            want_pres[slots_t] = res8.presence_i8
+            want_reas[slots_t] = res8.absent_reason_u8
+
+        have = np.asarray(block.features[t, k])
+        have_mask = np.asarray(block.mask[t, k]) > 0
+        have_pres = np.asarray(block.presence_i8[t, k])
+        have_reas = np.asarray(block.absent_reason_u8[t, k])
+        report["n_pairs"] += 1
+        report["n_pairs_with_bars"] += int(bool(want_slots))
+        got_slots = np.flatnonzero(have_mask).tolist()
+        problem = None
+        if got_slots != want_slots:
+            report["slot_mismatches"] += 1
+            problem = f"slots {got_slots} != {want_slots}"
+        if np.any(have[~have_mask] != 0.0):
+            report["nonzero_masked_pairs"] += 1
+            problem = "non-zero value in a masked slot"
+        if not (np.array_equal(have_pres, want_pres) and np.array_equal(have_reas, want_reas)):
+            report["status_mismatches"] += 1
+            problem = "presence_i8/absent_reason_u8 mismatch"
+        if len(want_slots) == n_s:
+            report["n_full_sessions"] += 1
+            if not (
+                np.allclose(have, want, atol=1e-6, rtol=0.0)
+                and np.array_equal(have_mask, want_mask)
+            ):
+                report["full_session_layout_mismatches"] += 1
+                problem = "full session differs from causal V15 reference"
+        if len(got_slots) == len(want_slots) and len(got_slots) > 0:
+            a = have[have_mask].astype(np.float64)
+            ref_a = want[want_mask].astype(np.float64)
+            report["n_slices_compared"] += int(a.shape[0])
+            report["n_values"] += int(a.size)
+            report["n_exact"] += int(np.sum(a == ref_a))
+            if not (np.all(np.isfinite(a)) and np.all(np.isfinite(ref_a))):
+                report["non_finite_mismatches"] += 1
+                report["max_abs_err"] = float("inf")
+                problem = "non-finite value in observed trajectory slice"
+            else:
+                err = float(np.abs(a - ref_a).max(initial=0.0))
+                if not np.isfinite(err) or err > 1e-6:
+                    problem = f"max abs err {err:.3e}"
+                report["max_abs_err"] = max(report["max_abs_err"], err)
+        if problem is not None:
+            report["worst"].append(dict(ticker=ticker, session_date=iso, problem=problem))
+            report["worst"] = report["worst"][-8:]
+
+    report["passed"] = bool(
+        report["n_values"] > 0
+        and report["slot_mismatches"] == 0
+        and report["nonzero_masked_pairs"] == 0
+        and report["full_session_layout_mismatches"] == 0
+        and report["status_mismatches"] == 0
+        and report["non_finite_mismatches"] == 0
+        and np.isfinite(report["max_abs_err"])
+        and report["max_abs_err"] <= 1e-6
+    )
+    return report
 
 
 def verify_trajectory_against_reference(
@@ -2780,15 +4047,15 @@ def verify_trajectory_against_reference(
 ) -> dict[str, Any]:
     """Compare stored trajectories with the reference builder fed the same causal 30m bars.
 
-    Per (session, ticker): the observed slots must be the bar indices of the causal 30m bars,
-    masked slots must be zero, and the stored rows must equal, in chronological order, the
-    slices the reference computes. Sessions with all S bars must match the reference tensor
-    and mask position by position.
+    When ``cfg.causal_prefix=True`` (or the stored block uses ``TRAJ_V15_SCHEMA_VERSION``),
+    routes to the independent 8-channel §12.5 V15 verifier (checking all 8 channels,
+    physical ``slot + 1`` scaling, strictly lagged trailing-20d TOD median, ``presence_i8``,
+    and ``absent_reason_u8``; 3A-P1-1). Otherwise compares legacy 6-channel blocks against
+    the V11 reference builder.
     """
-    from mars_titan.data import multires_10tf_direct_fusion_v11 as ref  # imports torch
-
     index = load_master_index(cfg.index_path)
-    block = open_block(cfg.out_dir)
+    is_v15_causal = bool(cfg.causal_prefix or _is_v15_causal_traj_block(cfg.out_dir))
+    block = open_block_v15(cfg.out_dir) if is_v15_causal else open_block(cfg.out_dir)
     done = {k for k, u in block.progress["units"].items() if u.get("status") == "done"}
     slices = index.year_slices()
     n_t, n_n, n_s = len(index.session_epochs), len(index.tickers), TRAJ_SLICES[cfg.market]
@@ -2800,6 +4067,11 @@ def verify_trajectory_against_reference(
         chosen = [(int(t), int(k)) for t, k in pairs]
     else:
         chosen = _sample_pairs(block.mask, slices, n_pairs, seed)
+    if is_v15_causal:
+        return _verify_causal_v15_trajectory_block(cfg, index, block, chosen, slices, done)
+
+    from mars_titan.data import multires_10tf_direct_fusion_v11 as ref  # imports torch
+
     dates = index.session_dates
     year_of = {t: yr for yr, (t0, t1) in slices.items() for t in range(t0, t1)}
     by_year: dict[int, list[tuple[int, int]]] = {}
@@ -2892,7 +4164,7 @@ def finalize_trajectory_manifest(
     Same grid keys and fail-closed integrity rules as the 10-timeframe block manifest.
     """
     index = load_master_index(cfg.index_path)
-    block = open_block(cfg.out_dir)
+    block = open_block_v15(cfg.out_dir) if cfg.causal_prefix else open_block(cfg.out_dir)
     if not np.array_equal(block.session_epochs, index.session_epochs) or (
         block.tickers.tolist() != index.tickers.tolist()
     ):
@@ -2902,7 +4174,18 @@ def finalize_trajectory_manifest(
     slices = index.year_slices()
     names = TRAJ_SUB_BAR_NAMES[cfg.market]
     n_n = len(index.tickers)
-    done = {yr: units.get(f"traj/{yr}", {}).get("status") == "done" for yr in slices}
+    if cfg.causal_prefix:
+        done = {
+            yr: (
+                units.get(f"traj/{yr}", {}).get("status") == "done"
+                and int(units.get(f"traj/{yr}", {}).get("tod_ring_causality_v", 0))
+                >= TRAJ_V15_TOD_CAUSALITY_V
+                and int(units.get(f"traj/{yr}", {}).get("stats", {}).get("observed_slices", 0)) > 0
+            )
+            for yr in slices
+        }
+    else:
+        done = {yr: units.get(f"traj/{yr}", {}).get("status") == "done" for yr in slices}
     integrity = _scan_block(block, names, "observed_slices_by_sub_bar")
     recorded = {
         name: sum(int(units[f"traj/{yr}"]["observed_by_sub_bar"][i]) for yr in slices if done[yr])
@@ -2919,7 +4202,10 @@ def finalize_trajectory_manifest(
     ):
         raise ValueError(f"block integrity check failed for {cfg.out_dir}: {integrity}")
     files = {}
-    for name in ("features.npy", "mask.npy", "axes.npz"):
+    file_names = ["features.npy", "mask.npy", "axes.npz"]
+    if cfg.causal_prefix:
+        file_names.extend(["presence_i8.npy", "absent_reason_u8.npy"])
+    for name in file_names:
         path = cfg.out_dir / name
         files[name] = dict(bytes=int(path.stat().st_size), sha256=sha256_file(path))
     dropped: dict[str, int] = {}
@@ -2933,14 +4219,31 @@ def finalize_trajectory_manifest(
     )
     now = _now_iso()
     n_cells = float(len(epochs) * n_n)
+    traj_schema, traj_block_name, traj_feat_names = _trajectory_schema_and_features(cfg)
+    causality_mode = TRAJ_V15_CAUSALITY_TAG if cfg.causal_prefix else TRAJ_LEGACY_CAUSALITY_TAG
+    total_obs_slices = int(sum(integrity["observed_slices_by_sub_bar"].values()))
+    if cfg.causal_prefix:
+        # 3A-P1-1: V15 causal manifest is complete ONLY if all years are v2 done with >0 slices,
+        # total_obs_slices > 0, AND explicit verification was run and passed (verification=None
+        # NEVER certifies complete=True!).
+        verif_ok = bool(
+            verification is not None
+            and verification.get("passed", False) is True
+            and int(verification.get("n_values", 0)) > 0
+        )
+        is_complete = bool(all(done.values()) and verif_ok and total_obs_slices > 0)
+    else:
+        is_complete = bool(all(done.values()))
     manifest: dict[str, Any] = dict(
-        schema=TRAJ_SCHEMA_VERSION,
-        schema_version=TRAJ_SCHEMA_VERSION,
-        block=TRAJ_BLOCK_NAME,
+        schema=traj_schema,
+        schema_version=traj_schema,
+        block=traj_block_name,
+        causality_mode=causality_mode,
+        eod_only_legacy=not cfg.causal_prefix,
         market=cfg.market,
         created_at=now,
         generated_utc=now,
-        complete=bool(all(done.values())),
+        complete=is_complete,
         shape=[int(x) for x in block.features.shape],
         dtype=str(block.features.dtype),
         dtype_features=str(block.features.dtype),
@@ -2969,7 +4272,7 @@ def finalize_trajectory_manifest(
         ),
         axes=dict(order=["session", "ticker", "sub_bar", "feature"], file="axes.npz"),
         batch_keys=dict(features=BATCH_KEY_TRAJ, mask=BATCH_KEY_TRAJ_MASK),
-        feature_names=list(TRAJ_FEATURES_6),
+        feature_names=list(traj_feat_names),
         sub_bar_names=list(names),
         sub_bar_timezone=_TZ_NAME[cfg.market],
         n_sub_bars=len(names),
@@ -2980,7 +4283,10 @@ def finalize_trajectory_manifest(
             "masked. CN: sub-bar 7 (14:30-15:00) ends with the 1m bar stamped 15:00."
         ),
         normalization="none stored: raw clipped per-slice estimators; the adapter applies asinh",
-        mask_semantics="1 = the 30m sub-bar has regular-hours prints; 0 = all 6 channels are 0",
+        mask_semantics=(
+            f"1 = the 30m sub-bar has regular-hours prints; "
+            f"0 = all {len(traj_feat_names)} channels are 0"
+        ),
         seal=dict(
             seal_date=SEAL_DATE,
             max_session_epoch_day=int(epochs.max()),
@@ -3009,5 +4315,10 @@ def finalize_trajectory_manifest(
         verification=verification,
         versions=dict(numpy=np.__version__, duckdb=duckdb.__version__, pyarrow=pa.__version__),
     )
+    if cfg.causal_prefix and block.presence_i8 is not None and block.absent_reason_u8 is not None:
+        manifest["presence_shape"] = [int(x) for x in block.presence_i8.shape]
+        manifest["presence_dtype"] = str(block.presence_i8.dtype)
+        manifest["absent_reason_shape"] = [int(x) for x in block.absent_reason_u8.shape]
+        manifest["absent_reason_dtype"] = str(block.absent_reason_u8.dtype)
     _atomic_write_json(manifest, cfg.out_dir / "manifest.json")
     return manifest

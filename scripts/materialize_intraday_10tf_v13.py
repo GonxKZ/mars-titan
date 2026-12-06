@@ -32,7 +32,12 @@ from pathlib import Path
 from mars_titan.data import multires_10tf_vectorized_v13 as v13
 
 
-def _config(ns: argparse.Namespace, market: str) -> v13.MaterializeConfig:
+def _config(ns: argparse.Namespace, market: str, *, causal_prefix: bool) -> v13.MaterializeConfig:
+    out_block = (
+        v13.TRAJ_V15_BLOCK_NAME
+        if (causal_prefix and ns.block in (v13.TRAJ_BLOCK_NAME, v13.TRAJ_V15_BLOCK_NAME))
+        else ns.block
+    )
     return v13.MaterializeConfig(
         market=market,
         lake_root=Path(ns.lake_root),
@@ -42,12 +47,13 @@ def _config(ns: argparse.Namespace, market: str) -> v13.MaterializeConfig:
         / "1w"
         / "all_weeks.parquet",
         index_path=Path(ns.index_root) / market / f"universe_index_{market}.npz",
-        out_dir=Path(ns.out_root) / "blocks" / market / ns.block,
+        out_dir=Path(ns.out_root) / "blocks" / market / out_block,
         threads=ns.threads,
         workers=ns.workers,
         memory_limit_gb=ns.memory_limit_gb,
         target_chunk_rows=ns.target_chunk_rows,
         grid_dir=Path(ns.grid_root) / market if ns.grid_root else None,
+        causal_prefix=causal_prefix,
     )
 
 
@@ -61,8 +67,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--block",
         default="intraday_10tf",
-        choices=("intraday_10tf", v13.TRAJ_BLOCK_NAME),
+        choices=("intraday_10tf", v13.TRAJ_BLOCK_NAME, v13.TRAJ_V15_BLOCK_NAME),
         help="which block to materialize, verify and describe",
+    )
+    ap.add_argument(
+        "--causal-prefix",
+        action="store_true",
+        help=(
+            f"opt-in V15 §12.5 strictly causal 8-channel trajectory mode "
+            f"({v13.TRAJ_V15_BLOCK_NAME}, zero afternoon-volume leak; default preserves V14)"
+        ),
     )
     ap.add_argument("--lake-root", required=True, help="multiframe lake root holding {MKT}/{tf}/")
     ap.add_argument(
@@ -89,7 +103,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--memory-limit-gb", type=float, default=16.0)
     ap.add_argument("--target-chunk-rows", type=int, default=6_000_000)
     ap.add_argument(
-        "--verify-pairs", type=int, default=0, help="reference check on N random pairs per market"
+        "--verify-pairs",
+        type=int,
+        default=None,
+        help="reference check on N random pairs per market (defaults to 16 for V15 causal_prefix, "
+        "0 for legacy blocks)",
     )
     ap.add_argument("--verify-seed", type=int, default=20261129)
     ap.add_argument(
@@ -98,11 +116,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--skip-manifest", action="store_true")
     ns = ap.parse_args(argv)
 
+    trajectory = ns.block in (v13.TRAJ_BLOCK_NAME, v13.TRAJ_V15_BLOCK_NAME)
+    causal_prefix = bool(ns.causal_prefix or ns.block == v13.TRAJ_V15_BLOCK_NAME)
+    verify_pairs = int(ns.verify_pairs) if ns.verify_pairs is not None else (
+        16 if (trajectory and causal_prefix) else 0
+    )
+    if ns.causal_prefix and not trajectory:
+        ap.error(
+            f"--causal-prefix requires --block {v13.TRAJ_BLOCK_NAME} or {v13.TRAJ_V15_BLOCK_NAME}"
+        )
+
     markets = [m.strip().upper() for m in ns.markets.split(",") if m.strip()]
     wanted = [t.strip() for t in ns.timeframes.split(",") if t.strip()]
     years = [int(y) for y in ns.years.split(",") if y.strip()] or None
-    configs = {m: _config(ns, m) for m in markets}
-    trajectory = ns.block == v13.TRAJ_BLOCK_NAME
+    configs = {m: _config(ns, m, causal_prefix=causal_prefix) for m in markets}
 
     if not ns.skip_materialize:
         t_all = time.monotonic()
@@ -119,9 +146,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for market in markets:
         cfg = configs[market]
         verification = None
-        if ns.verify_pairs > 0 and trajectory:
+        if verify_pairs > 0 and trajectory:
             verification = v13.verify_trajectory_against_reference(
-                cfg, n_pairs=ns.verify_pairs, seed=ns.verify_seed
+                cfg, n_pairs=verify_pairs, seed=ns.verify_seed
             )
             _log(
                 f"[{market}] trajectory check: pairs={verification['n_pairs']} "
@@ -129,9 +156,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"exact={verification['n_exact']} max_abs={verification['max_abs_err']:.3e} "
                 f"slot_mismatches={verification['slot_mismatches']}"
             )
-        elif ns.verify_pairs > 0:
+        elif verify_pairs > 0:
             verification = v13.verify_block_against_reference(
-                cfg, n_pairs=ns.verify_pairs, seed=ns.verify_seed
+                cfg, n_pairs=verify_pairs, seed=ns.verify_seed
             )
             _log(
                 f"[{market}] reference check: pairs={verification['n_pairs']} "

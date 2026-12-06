@@ -293,6 +293,8 @@ def build_modern_panel_v14_from_arrays(
     dollar_vol_override: np.ndarray | None = None,
     target_y: np.ndarray | None = None,
     quarantine_mask: np.ndarray | None = None,
+    dlret_valid_mask: np.ndarray | None = None,
+    dlret_returns: np.ndarray | None = None,
     fund_78: np.ndarray | None = None,
     fund_mask: np.ndarray | None = None,
     baostock_pit6: np.ndarray | None = None,
@@ -318,7 +320,7 @@ def build_modern_panel_v14_from_arrays(
 
     dates = [str(d)[:10] for d in session_dates]
     epochs = np.asarray([_iso_to_epoch(d) for d in dates], dtype=np.int64)
-    if epochs.size == 0 or (epochs.size > 1 and bool(np.any(np.diff(epochs) <= 0))):
+    if epochs.size == 0 or (epochs.size > 1 and bool(np.any(epochs[1:] <= epochs[:-1]))):
         raise ValueError("session_dates must be non-empty and strictly increasing")
     assert_pre2024_days(epochs, f"modern panel v14 {mkt}")
     t_len, n_a = len(dates), len(tickers)
@@ -327,37 +329,73 @@ def build_modern_panel_v14_from_arrays(
     h_adj = np.asarray(high_adj, dtype=np.float32)
     l_adj = np.asarray(low_adj, dtype=np.float32)
     c_adj = np.asarray(close_adj, dtype=np.float32)
-    v_adj = np.nan_to_num(np.asarray(vol_adj, dtype=np.float32), nan=0.0)
+    v_adj = np.nan_to_num(
+        np.asarray(vol_adj, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
     p_raw = np.asarray(price_raw, dtype=np.float32)
-    v_raw = np.nan_to_num(np.asarray(vol_raw, dtype=np.float32), nan=0.0)
-    for arr in (o_adj, h_adj, l_adj, c_adj, v_adj, p_raw, v_raw):
+    # 8A-P0-2: Preserve ±inf in v_raw_in BEFORE compute_causal_microcap_flags so +inf volume
+    # is NEVER clamped to FLT_MAX (~3.4e38) by np.nan_to_num and misclassified as traded!
+    v_raw_in = np.asarray(vol_raw, dtype=np.float32)
+    for arr in (o_adj, h_adj, l_adj, c_adj, v_adj, p_raw, v_raw_in):
         if arr.shape != (t_len, n_a):
             raise ValueError(f"array shape {arr.shape} != {(t_len, n_a)}")
 
     # 1. Strictly causal microcap & investability flags (active_mask = traded_mask!)
     flags = compute_causal_microcap_flags(
         p_raw,
-        v_raw,
+        v_raw_in,
         c_adj,
         market=mkt,
         dollar_vol_override=dollar_vol_override,
     )
     traded_mask = flags["traded_mask"]
+    v_raw = np.where(traded_mask, v_raw_in, 0.0).astype(np.float32)
     active_mask = traded_mask.copy()  # Defect #1 FIX: strictly causal!
 
     # 2. Causal OLS residual targets (preserving baseline targets where supplied, computing for new)
+    # P0-3: Validate BOTH decision-day tradability (`traded_mask[t]`) AND exit-day tradability
+    # (`traded_mask[t+1]`, or finite evidenced `dlret` on exit day `t+1`; never last day `T-1`!)
+    if dlret_valid_mask is not None and dlret_returns is None:
+        raise ValueError("dlret_valid_mask requires finite evidenced dlret_returns")
+    exit_tradable = np.zeros((t_len, n_a), dtype=bool)
+    # 8A-P1-7: Persist decision-session-aligned observed DLRET evidence (`has_observed_dlret[t]`
+    # == True iff `dlret_valid_mask[t+1]` carries finite valid `dlret_returns[t+1] >= -1.0`)!
+    has_observed_dlret = np.zeros((t_len, n_a), dtype=bool)
+    if t_len > 1:
+        exit_tradable[:-1] = traded_mask[1:]
+        if dlret_valid_mask is not None and dlret_returns is not None:
+            dl_m = np.asarray(dlret_valid_mask, dtype=bool)
+            dl_r = np.asarray(dlret_returns, dtype=np.float64)
+            if dl_m.shape != (t_len, n_a) or dl_r.shape != (t_len, n_a):
+                raise ValueError(
+                    f"dlret_valid_mask/dlret_returns shape must match {(t_len, n_a)}"
+                )
+            dl_good = dl_m[1:] & np.isfinite(dl_r[1:]) & (dl_r[1:] >= -1.0)
+            has_observed_dlret[:-1] = dl_good
+            # 6A-P0-2: Flagged delisting with NaN/inf/<-1 DLRET MUST invalidate exit_tradable
+            # even when both dates traded and caller supplied target_y!
+            dl_corrupt = dl_m[1:] & (~dl_good)
+            exit_tradable[:-1] = (exit_tradable[:-1] | dl_good) & (~dl_corrupt)
+
     if target_y is None:
         tgt_res = compute_causal_residual_targets_v14(
-            o_adj, c_adj, quarantine_mask=quarantine_mask, device=device
+            o_adj,
+            c_adj,
+            quarantine_mask=quarantine_mask,
+            traded_mask=traded_mask,
+            volume=v_raw,
+            dlret_valid_mask=dlret_valid_mask,
+            dlret_returns=dlret_returns,
+            device=device,
         )
         tgt_y = tgt_res["target_y"]
     else:
-        tgt_y = np.asarray(target_y, dtype=np.float32)
+        tgt_y = np.asarray(target_y, dtype=np.float32).copy()
+        invalid_cell = ~(traded_mask & exit_tradable)
         if quarantine_mask is not None:
-            tgt_y = np.where(np.asarray(quarantine_mask, dtype=bool), np.nan, tgt_y).astype(
-                np.float32
-            )
-    target_valid_mask = traded_mask & np.isfinite(tgt_y)
+            invalid_cell |= np.asarray(quarantine_mask, dtype=bool)
+        tgt_y[invalid_cell] = np.nan
+    target_valid_mask = traded_mask & exit_tradable & np.isfinite(tgt_y)
     if quarantine_mask is not None:
         target_valid_mask &= ~np.asarray(quarantine_mask, dtype=bool)
 
@@ -799,6 +837,7 @@ def build_modern_panel_v14_from_arrays(
         "active_mask": active_mask,
         "traded_mask": traded_mask,
         "target_valid_mask": target_valid_mask,
+        "has_observed_dlret": has_observed_dlret,
         "mod_mask": mod_mask,
         "d2_regime_18": d2_regime_18,
         "target_y": tgt_y.astype(np.float32),
@@ -1010,8 +1049,9 @@ def build_modern_panel_v14_from_disk(
                 if s is not None and str(s)[:10] < PRE_2024_DATE_LIMIT
             }
 
+        # 9A-P0-3: Build disk calendar from the FULL union of ALL tickers (never sampled subset!)
         with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as ex:
-            for ds in ex.map(_scan, base_tickers[:: max(1, len(base_tickers) // 64)]):
+            for ds in ex.map(_scan, base_tickers):
                 date_set.update(ds)
         dates = sorted(date_set)
 
@@ -1078,7 +1118,10 @@ def build_modern_panel_v14_from_disk(
                 l_b[dia, j] = pt["low"].to_numpy(zero_copy_only=False)[sia]
                 c_b[dia, j] = pt["close"].to_numpy(zero_copy_only=False)[sia]
                 v_b[dia, j] = np.nan_to_num(
-                    pt["volume"].to_numpy(zero_copy_only=False)[sia], nan=0.0
+                    pt["volume"].to_numpy(zero_copy_only=False)[sia].astype(np.float32, copy=False),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
                 )
 
         ef = enc_dir / tk / "samples.parquet"
@@ -1353,10 +1396,22 @@ def build_modern_panel_v14_from_disk(
             c_mask_b = np.pad(c_mask_b, ((0, 0), (0, n_new)))
             gc.collect()
 
-    # P0-1 FIX: ALWAYS compute unified zero-phantom-alpha tradable targets
-    # `r_cc[t+1] - beta_t * f_cc[t+1]` (NO `-alpha_t`, NO legacy `tgt_b`!) for ALL tickers.
+    # P0-1 & P0-3 FIX: ALWAYS compute unified zero-phantom-alpha tradable targets with explicit
+    # `traded_mask` & `volume` (`r_cc[t+1] - beta_t * f_cc[t+1]`, NO stale carried-close targets!).
+    flags_all = compute_causal_microcap_flags(
+        p_raw_all,
+        v_raw_all,
+        c_all,
+        market=mkt,
+        dollar_vol_override=dvol_override,
+    )
     tgt_all = compute_causal_residual_targets_v14(
-        o_all, c_all, quarantine_mask=quarantine_all, device=device
+        o_all,
+        c_all,
+        quarantine_mask=quarantine_all,
+        traded_mask=flags_all["traded_mask"],
+        volume=v_raw_all,
+        device=device,
     )["target_y"]
     extra_meta["target_formula"] = "r_cc_next_minus_causal_beta_f_cc_no_alpha"
 

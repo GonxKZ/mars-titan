@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
+import sys
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -32,6 +34,8 @@ from mars_titan.data.multiframe_market_harvester_v10 import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 STATE = Path.home() / ".local" / "state" / "mars-titan"
 REAL_V13 = STATE / "dataset_v13_launch" / "blocks"
 REAL_LAKE = STATE / "multiframe_market_lake_v10"
@@ -951,6 +955,31 @@ def test_trajectory_kernel_bit_identical_to_reference_slices(market: str) -> Non
         start += m
 
 
+def test_trajectory_slices_causal_prefix_blocks_afternoon_volume_leak() -> None:
+    """V15 causal_prefix=True has literal 0.0 morning diff under 100x afternoon shock."""
+    n_slices = 13
+    counts = np.array([n_slices], dtype=np.int64)
+    o = np.linspace(100.0, 101.2, n_slices, dtype=np.float64)
+    c = o + 0.1
+    h = c + 0.2
+    lo = o - 0.2
+    v = np.ones(n_slices, dtype=np.float64)
+    vw = 0.5 * (o + c)
+
+    v_mut = v.copy()
+    v_mut[7:] *= 100.0
+
+    # Legacy EOD-only leaks afternoon volume into bar 0 channel 3 (~0.671956494)
+    leg_base = v13.trajectory_slices(n_slices, counts, o, h, lo, c, v, vw, causal_prefix=False)
+    leg_mut = v13.trajectory_slices(n_slices, counts, o, h, lo, c, v_mut, vw, causal_prefix=False)
+    assert float(abs(leg_base[0, 3] - leg_mut[0, 3])) > 0.65
+
+    # V15 causal prefix mode has exact 0.000e+00 change on morning slices 0..6
+    cau_base = v13.trajectory_slices_causal(n_slices, counts, o, h, lo, c, v, vw)
+    cau_mut = v13.trajectory_slices_causal(n_slices, counts, o, h, lo, c, v_mut, vw)
+    assert float(np.abs(cau_base[:7] - cau_mut[:7]).max()) == 0.0
+
+
 @pytest.mark.parametrize("market", ["US", "CN"])
 def test_trajectory_block_layout_and_reference_equivalence(lakes, market: str) -> None:
     info = lakes[market]
@@ -1053,6 +1082,1103 @@ def test_trajectory_cli_writes_standard_manifest(lakes, tmp_path: Path) -> None:
     block = v13.open_block(out_dir)
     np.testing.assert_array_equal(np.array(block.features), info["traj"])  # chunks, 2 workers
     np.testing.assert_array_equal(np.array(block.mask), info["traj_mask"])
+
+
+def test_p1_8_causal_traj_v15_materialization_readback_gate_a_and_legacy_guard(
+    tmp_path: Path,
+) -> None:
+    """P1-8: Full materialization + readback Gate A (0.000e+00 morning diff on 8ch V15 block)
+    AND fail-closed RuntimeError when an EOD_ONLY_LEGACY block is read before session close!
+    """
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-11-14", "2022-12-20", seed=77, n_tickers=4
+    )
+    lake_base = tmp_path / "base"
+    cfg_base = _write_lake(lake_base, "US", minute_df, daily_df, tickers, sessions)
+
+    # 1. Materialize versioned 8-channel causal V15 trajectory block (`causal_prefix=True`)
+    out_v15 = tmp_path / "traj_v15_base"
+    cfg_v15 = replace(cfg_base, out_dir=out_v15, workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_v15)
+    v13.finalize_trajectory_manifest(cfg_v15)
+
+    man_v15 = json.loads((out_v15 / "manifest.json").read_text(encoding="utf-8"))
+    assert man_v15["block"] == v13.TRAJ_V15_BLOCK_NAME == "intraday_traj_causal_v15"
+    assert man_v15["causality_mode"] == v13.TRAJ_V15_CAUSALITY_TAG
+    assert man_v15["eod_only_legacy"] is False
+    assert man_v15["shape"] == [len(sessions), len(tickers), 13, 8]
+    assert man_v15["feature_names"] == list(v13.TRAJ_CAUSAL_FEATURES_8)
+
+    # Intraday read BEFORE session close MUST succeed for causal V15 block
+    b_v15 = v13.open_block(out_v15, decision_cutoff_ts_ns=100, session_close_ts_ns=200)
+    assert b_v15.features.shape == (len(sessions), len(tickers), 13, 8)
+    assert np.isfinite(b_v15.features).all()
+
+    # 2. Mutate afternoon (bar_idx >= 7) 30m volumes by 100x on a full session -> re-materialize!
+    target_iso = "2022-12-14"
+    t_target = sessions.index(target_iso)
+    lake_mut = tmp_path / "mut"
+    shutil.copytree(lake_base, lake_mut)
+    p_30m = lake_mut / "lake" / "US" / "30m" / "2022.parquet"
+    df_30m = pq.read_table(p_30m).to_pandas()
+    aft_mask = (df_30m["session_date"] == target_iso) & (df_30m["bar_idx"] >= 7)
+    assert int(aft_mask.sum()) > 0
+    df_30m.loc[aft_mask, "volume"] = df_30m.loc[aft_mask, "volume"] * 100.0
+    _write_parquet(df_30m, p_30m)
+
+    out_v15_mut = tmp_path / "traj_v15_mut"
+    cfg_v15_mut = replace(
+        cfg_base,
+        lake_root=lake_mut / "lake",
+        out_dir=out_v15_mut,
+        workers=1,
+        causal_prefix=True,
+    )
+    v13.materialize_trajectory_block(cfg_v15_mut)
+    v13.finalize_trajectory_manifest(cfg_v15_mut)
+    b_v15_mut = v13.open_block(out_v15_mut, decision_cutoff_ts_ns=100, session_close_ts_ns=200)
+
+    # Gate A readback proof: morning slices 0..6 on target_iso have LITERAL 0.000e+00 drift!
+    morning_diff = float(
+        np.abs(b_v15.features[t_target, :, :7, :] - b_v15_mut.features[t_target, :, :7, :]).max()
+    )
+    assert morning_diff == 0.0, f"Materialized V15 morning slices drifted by {morning_diff}!"
+    # Positive control: afternoon slices on target_iso DID change under 100x afternoon volume shock
+    aft_diff = float(
+        np.abs(b_v15.features[t_target, :, 7:, :] - b_v15_mut.features[t_target, :, 7:, :]).max()
+    )
+    assert aft_diff > 0.0
+
+    # 3. Legacy 6-channel block is explicitly tagged EOD_ONLY_LEGACY and fails closed intraday!
+    out_leg = tmp_path / "traj_legacy"
+    cfg_leg = replace(cfg_base, out_dir=out_leg, workers=1, causal_prefix=False)
+    v13.materialize_trajectory_block(cfg_leg)
+    v13.finalize_trajectory_manifest(cfg_leg)
+    man_leg = json.loads((out_leg / "manifest.json").read_text(encoding="utf-8"))
+    assert man_leg["causality_mode"] == v13.TRAJ_LEGACY_CAUSALITY_TAG == "EOD_ONLY_LEGACY"
+    assert man_leg["eod_only_legacy"] is True
+
+    with pytest.raises(RuntimeError, match="EOD_ONLY_LEGACY"):
+        v13.open_block(out_leg, decision_cutoff_ts_ns=100, session_close_ts_ns=200)
+    # Reading at/after session close is permitted for EOD-only consumers
+    b_leg = v13.open_block(out_leg, decision_cutoff_ts_ns=200, session_close_ts_ns=200)
+    assert b_leg.features.shape == (len(sessions), len(tickers), 13, 6)
+
+    # P1-8 strict fail-closed: open_block_v15 rejects EOD_ONLY_LEGACY even without clocks,
+    # and open_block rejects incomplete clocks (decision_cutoff without session_close)!
+    with pytest.raises(RuntimeError, match="EOD_ONLY_LEGACY"):
+        v13.open_block_v15(out_leg)
+    with pytest.raises(RuntimeError, match="EOD_ONLY_LEGACY"):
+        v13.open_block(out_leg, decision_cutoff_ts_ns=100)
+
+    # P1-8 persisted per-channel presence_i8.npy & absent_reason_u8.npy on V15 block!
+    assert (out_v15 / "presence_i8.npy").is_file()
+    assert (out_v15 / "absent_reason_u8.npy").is_file()
+    assert "presence_i8.npy" in man_v15["files"]
+    assert "absent_reason_u8.npy" in man_v15["files"]
+    assert b_v15.presence_i8 is not None and b_v15.absent_reason_u8 is not None
+    assert b_v15.presence_i8.shape == b_v15.features.shape
+    assert b_v15.absent_reason_u8.shape == b_v15.features.shape
+    # Early session (t=0) lacks >=3 prior TOD sessions -> ch4 STALE_PIT/DATA_MISSING (0/8);
+    # Later session (t_target >= 4) has trailing TOD -> ch4 FRESH/OK (+1/0)!
+    assert int(b_v15.presence_i8[0, 0, 0, 4]) == 0
+    assert int(b_v15.absent_reason_u8[0, 0, 0, 4]) == 8
+    assert int(b_v15.presence_i8[t_target, 0, 0, 4]) == 1
+    assert int(b_v15.absent_reason_u8[t_target, 0, 0, 4]) == 0
+
+
+def test_pass2a_2a_p0_1_corrupt_and_duplicate_afternoon_bar_zero_morning_drift(
+    tmp_path: Path,
+) -> None:
+    """2A-P0-1: Corrupt (NaN/high<low) or duplicate afternoon bar leaves morning 0..6 untouched!"""
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2023-06-05", "2023-06-20", seed=401, n_tickers=3
+    )
+    lake_ok = tmp_path / "ok"
+    cfg_base = _write_lake(lake_ok, "US", minute_df, daily_df, tickers, sessions)
+
+    cfg_ok = replace(cfg_base, out_dir=tmp_path / "out_ok", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_ok)
+    v13.finalize_trajectory_manifest(cfg_ok)
+    b_ok = v13.open_block_v15(cfg_ok.out_dir)
+
+    # Pick a session that actually has BOTH morning bars (0..6) AND afternoon bar_idx == 10!
+    p30_ok = lake_ok / "lake" / "US" / "30m" / "2023.parquet"
+    df_ok = pq.read_table(p30_ok).to_pandas()
+    cand_dates = sorted(
+        df_ok.loc[df_ok["bar_idx"] == 10, "session_date"].astype(str).str.slice(0, 10).unique()
+    )
+    assert cand_dates
+    target_iso = cand_dates[0]
+    t_idx = sessions.index(target_iso)
+    assert int(b_ok.mask[t_idx, :, :7].sum()) > 0
+    assert int(b_ok.mask[t_idx, :, 10].sum()) > 0
+
+    # Case A: Corrupt afternoon bar (bar_idx == 10 set to NaN close & high < low)
+    lake_corrupt = tmp_path / "corrupt"
+    shutil.copytree(lake_ok, lake_corrupt)
+    p30_c = lake_corrupt / "lake" / "US" / "30m" / "2023.parquet"
+    df_c = pq.read_table(p30_c).to_pandas()
+    m_aft = (df_c["session_date"].astype(str).str.slice(0, 10) == target_iso) & (
+        df_c["bar_idx"] == 10
+    )
+    assert int(m_aft.sum()) > 0
+    df_c.loc[m_aft, "close"] = np.nan
+    df_c.loc[m_aft, "high"] = 1.0
+    df_c.loc[m_aft, "low"] = 999.0
+    pq.write_table(pa.Table.from_pandas(df_c, preserve_index=False), p30_c)
+
+    cfg_c = replace(
+        cfg_base,
+        lake_root=lake_corrupt / "lake",
+        out_dir=tmp_path / "out_corrupt",
+        workers=1,
+        causal_prefix=True,
+    )
+    v13.materialize_trajectory_block(cfg_c)
+    v13.finalize_trajectory_manifest(cfg_c)
+    b_c = v13.open_block_v15(cfg_c.out_dir)
+
+    np.testing.assert_array_equal(b_ok.features[t_idx, :, :7, :], b_c.features[t_idx, :, :7, :])
+    np.testing.assert_array_equal(b_ok.mask[t_idx, :, :7], b_c.mask[t_idx, :, :7])
+    assert int(b_c.mask[t_idx, :, 10].sum()) == 0  # corrupt afternoon bar 10 quarantined!
+
+    # Case B: Duplicate afternoon bar (bar_idx == 10 duplicated)
+    lake_dup = tmp_path / "dup"
+    shutil.copytree(lake_ok, lake_dup)
+    p30_d = lake_dup / "lake" / "US" / "30m" / "2023.parquet"
+    df_d = pq.read_table(p30_d).to_pandas()
+    dup_rows = df_d.loc[
+        (df_d["session_date"].astype(str).str.slice(0, 10) == target_iso)
+        & (df_d["bar_idx"] == 10)
+    ].copy()
+    df_d = pd.concat([df_d, dup_rows], ignore_index=True)
+    pq.write_table(pa.Table.from_pandas(df_d, preserve_index=False), p30_d)
+
+    cfg_d = replace(
+        cfg_base,
+        lake_root=lake_dup / "lake",
+        out_dir=tmp_path / "out_dup",
+        workers=1,
+        causal_prefix=True,
+    )
+    v13.materialize_trajectory_block(cfg_d)
+    v13.finalize_trajectory_manifest(cfg_d)
+    b_d = v13.open_block_v15(cfg_d.out_dir)
+
+    np.testing.assert_array_equal(b_ok.features[t_idx, :, :7, :], b_d.features[t_idx, :, :7, :])
+    np.testing.assert_array_equal(b_ok.mask[t_idx, :, :7], b_d.mask[t_idx, :, :7])
+    assert int(b_d.mask[t_idx, :, 10].sum()) == 0  # duplicate afternoon bar 10 quarantined!
+
+
+def test_pass2a_2a_p1_1_and_p1_8_resumed_tod_ring_parity_and_cli_causal_prefix(
+    tmp_path: Path,
+) -> None:
+    """2A-P1-1 + P1-8 CLI: Resumed multi-year TOD ring matches continuous 0.000e+00 + CLI flag!"""
+    import importlib.util
+
+    # 2-year lake spanning Dec 2022 -> Jan 2023 with constant 30m volume = 100.0
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-12-12", "2023-01-12", seed=505, n_tickers=2
+    )
+    lake_root = tmp_path / "multi"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+    t_first_2023 = next(i for i, d in enumerate(sessions) if d.startswith("2023-"))
+    assert t_first_2023 >= 5
+
+    for yr in (2022, 2023):
+        p30 = lake_root / "lake" / "US" / "30m" / f"{yr}.parquet"
+        df = pq.read_table(p30).to_pandas()
+        df["volume"] = 100.0
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), p30)
+
+    # 1. Continuous single run across 2022 + 2023
+    cfg_cont = replace(cfg_base, out_dir=tmp_path / "cont", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_cont)
+    v13.finalize_trajectory_manifest(cfg_cont)
+    b_cont = v13.open_block_v15(cfg_cont.out_dir)
+
+    # 2. Stopped after 2022 and resumed for 2023 (persisted .tod_ring_state.npz)
+    cfg_res = replace(cfg_base, out_dir=tmp_path / "resumed", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_res, years=[2022])
+    assert (cfg_res.out_dir / ".tod_ring_state.npz").is_file()
+    v13.materialize_trajectory_block(cfg_res, years=[2022, 2023])
+    v13.finalize_trajectory_manifest(cfg_res)
+    b_res = v13.open_block_v15(cfg_res.out_dir)
+
+    np.testing.assert_array_equal(b_cont.features, b_res.features)
+    assert b_cont.presence_i8 is not None and b_res.presence_i8 is not None
+    np.testing.assert_array_equal(b_cont.presence_i8, b_res.presence_i8)
+    # Exact log(2) on 2023 day 1 whenever observed!
+    obs_y2 = b_res.mask[t_first_2023] > 0
+    assert obs_y2.any()
+    np.testing.assert_allclose(
+        b_res.features[t_first_2023, :, :, 4][obs_y2], np.float32(math.log(2.0)), atol=1e-6
+    )
+
+    # 3. Warm-start fallback even when .tod_ring_state.npz is absent before resuming 2023!
+    cfg_warm = replace(cfg_base, out_dir=tmp_path / "warm", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_warm, years=[2022])
+    (cfg_warm.out_dir / ".tod_ring_state.npz").unlink()
+    v13.materialize_trajectory_block(cfg_warm, years=[2023])
+    v13.finalize_trajectory_manifest(cfg_warm)
+    b_warm = v13.open_block_v15(cfg_warm.out_dir)
+    np.testing.assert_array_equal(b_cont.features, b_warm.features)
+
+    # 4. CLI opt-in --causal-prefix writes intraday_traj_causal_v15 without breaking V14 default!
+    cli_path = Path(__file__).resolve().parents[2] / "scripts" / "materialize_intraday_10tf_v13.py"
+    spec = importlib.util.spec_from_file_location("mat_intraday_cli", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    cli_out = tmp_path / "cli_out"
+    rc = cli_mod.main(
+        [
+            "--markets",
+            "US",
+            "--block",
+            "intraday_traj",
+            "--causal-prefix",
+            "--lake-root",
+            str(lake_root / "lake"),
+            "--weekly-root",
+            str(lake_root / "weekly"),
+            "--index-root",
+            str(lake_root / "index"),
+            "--out-root",
+            str(cli_out),
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc == 0
+    v15_dir = cli_out / "blocks" / "US" / v13.TRAJ_V15_BLOCK_NAME
+    assert (v15_dir / "manifest.json").is_file()
+    man_cli = json.loads((v15_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man_cli["causality_mode"] == v13.TRAJ_V15_CAUSALITY_TAG
+    assert man_cli["shape"][-1] == 8
+
+
+# ---------------------------------------------------------------------------
+# 3C. Pass 3A-1 Surgical Closures & Deterministic Hypothesis Properties
+# ---------------------------------------------------------------------------
+
+
+def test_pass3a_2a_p0_1_early_close_1m_and_direct_30m_slot_clock_binding(tmp_path: Path) -> None:
+    """2A-P0-1: US early-close 2023-11-24 corrupt/dup 12:30 1m leaves 09:30..12:29 intact + 30m."""
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2023-11-20", "2023-11-28", seed=701, n_tickers=2
+    )
+    early_iso = "2023-11-24"
+    assert early_iso in sessions and early_iso in v13.US_EARLY_CLOSE_DATES
+    t_early = sessions.index(early_iso)
+    normal_iso = "2023-11-21"
+    t_norm = sessions.index(normal_iso)
+
+    # Guarantee clean full regular 1m coverage on 2023-11-24 for ticker 0 (09:30..12:59 ET)
+    off = _utc_offset_minutes("US", early_iso)
+    ep_day = _epoch_day(early_iso)
+    tk0 = tickers[0]
+    mins_ec = np.arange(570, 780)  # 09:30..12:59 ET (slots 0..6!)
+    ec_rows = pd.DataFrame(
+        {
+            "ticker": tk0,
+            "timestamp_utc": pd.to_datetime(
+                (ep_day * 1440 + mins_ec - off) * 60, unit="s", utc=True
+            ),
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 50.0,
+        }
+    )
+    minute_df = pd.concat(
+        [
+            minute_df.loc[
+                ~(
+                    (minute_df["ticker"] == tk0)
+                    & (
+                        minute_df["timestamp_utc"]
+                        .dt.tz_convert(TZ["US"])
+                        .dt.strftime("%Y-%m-%d")
+                        == early_iso
+                    )
+                )
+            ],
+            ec_rows,
+        ],
+        ignore_index=True,
+    )
+
+    lake_ok = tmp_path / "ok"
+    cfg_base = _write_lake(lake_ok, "US", minute_df, daily_df, tickers, sessions)
+    cfg_ok = replace(cfg_base, out_dir=tmp_path / "out_ok", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_ok)
+    v13.finalize_trajectory_manifest(cfg_ok)
+    b_ok = v13.open_block_v15(cfg_ok.out_dir)
+    assert b_ok.mask[t_early, 0, :6].all()
+
+    # Case A: Corrupt & dup 12:30 ET 1m bar on 2023-11-24 -> 09:30..12:29 (slots 0..5) 0 drift!
+    lake_ec = tmp_path / "ec_bad"
+    shutil.copytree(lake_ok, lake_ec)
+    p1m = lake_ec / "lake" / "US" / "1m" / "2023.parquet"
+    df1m = pq.read_table(p1m).to_pandas()
+    ts_1230 = pd.Timestamp((ep_day * 1440 + 750 - off) * 60, unit="s", tz="UTC")
+    is_1230 = (
+        (df1m["ticker"] == tk0)
+        & (df1m["session_date"].astype(str).str.slice(0, 10) == early_iso)
+        & (df1m["timestamp_utc"] == ts_1230)
+    )
+    assert is_1230.sum() == 1
+    dup_1230 = df1m.loc[is_1230].copy()
+    df1m.loc[is_1230, "low"] = -5.0  # corrupt negative low!
+    df1m = pd.concat([df1m, dup_1230], ignore_index=True)  # AND duplicate timestamp!
+    pq.write_table(pa.Table.from_pandas(df1m, preserve_index=False), p1m)
+
+    cfg_ec = replace(
+        cfg_base,
+        lake_root=lake_ec / "lake",
+        out_dir=tmp_path / "out_ec",
+        workers=1,
+        causal_prefix=True,
+    )
+    v13.materialize_trajectory_block(cfg_ec)
+    v13.finalize_trajectory_manifest(cfg_ec)
+    b_ec = v13.open_block_v15(cfg_ec.out_dir)
+    np.testing.assert_array_equal(
+        b_ok.features[t_early, 0, :6, :], b_ec.features[t_early, 0, :6, :]
+    )
+    np.testing.assert_array_equal(b_ok.mask[t_early, 0, :6], b_ec.mask[t_early, 0, :6])
+
+    # Case B: Direct 30m path rejects afternoon timestamp paired with morning bar_idx=0!
+    lake_spoof = tmp_path / "spoof30"
+    shutil.copytree(lake_ok, lake_spoof)
+    p30 = lake_spoof / "lake" / "US" / "30m" / "2023.parquet"
+    df30 = pq.read_table(p30).to_pandas()
+    off_n = _utc_offset_minutes("US", normal_iso)
+    ep_n = _epoch_day(normal_iso)
+    # Replace slot 0 timestamp with afternoon 14:30..14:59 ET on normal_iso!
+    sel0 = (
+        (df30["ticker"] == tk0)
+        & (df30["session_date"].astype(str).str.slice(0, 10) == normal_iso)
+        & (df30["bar_idx"] == 0)
+    )
+    if sel0.any():
+        df30.loc[sel0, "bar_start_utc"] = pd.Timestamp(
+            (ep_n * 1440 + 870 - off_n) * 60, unit="s", tz="UTC"
+        )
+        df30.loc[sel0, "bar_end_utc"] = pd.Timestamp(
+            (ep_n * 1440 + 899 - off_n) * 60, unit="s", tz="UTC"
+        )
+        pq.write_table(pa.Table.from_pandas(df30, preserve_index=False), p30)
+        cfg_sp = replace(
+            cfg_base,
+            lake_root=lake_spoof / "lake",
+            out_dir=tmp_path / "out_sp",
+            workers=1,
+            causal_prefix=True,
+        )
+        v13.materialize_trajectory_block(cfg_sp)
+        b_sp = v13.open_block_v15(cfg_sp.out_dir)
+        assert int(b_sp.mask[t_norm, 0, 0]) == 0
+
+
+def test_pass3a_2a_p1_1_backfill_2022_after_2023_zero_future_tod_leak(tmp_path: Path) -> None:
+    """2A-P1-1 (P0): Build 2023 (vol=200) first, then backfill 2022 (vol=100) -> ch4 == 0.0!"""
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-12-12", "2023-01-12", seed=702, n_tickers=2
+    )
+    lake_root = tmp_path / "backfill_lake"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+
+    # Set 2022 volumes = 100.0 and 2023 volumes = 200.0 (exact Astra witness!)
+    for yr, vol_val in ((2022, 100.0), (2023, 200.0)):
+        p30 = lake_root / "lake" / "US" / "30m" / f"{yr}.parquet"
+        df = pq.read_table(p30).to_pandas()
+        df["volume"] = vol_val
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), p30)
+
+    # Chronological reference build (2022 then 2023)
+    cfg_chrono = replace(cfg_base, out_dir=tmp_path / "chrono", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_chrono)
+    b_chrono = v13.open_block_v15(cfg_chrono.out_dir)
+
+    # Reverse backfill build: 2023 FIRST, then backfill 2022!
+    cfg_rev = replace(cfg_base, out_dir=tmp_path / "rev", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_rev, years=[2023])
+    v13.materialize_trajectory_block(cfg_rev, years=[2022])
+    v13.finalize_trajectory_manifest(cfg_rev)
+    b_rev = v13.open_block_v15(cfg_rev.out_dir)
+
+    # First 2022 session MUST emit ch4 == 0.0 (NOT log(1.5) = 0.405465!) and STALE_PIT/DATA_MISSING!
+    obs0 = b_rev.mask[0] > 0
+    assert obs0.any()
+    assert np.all(b_rev.features[0, :, :, 4][obs0] == 0.0)
+    assert b_rev.presence_i8 is not None and b_rev.absent_reason_u8 is not None
+    assert np.all(b_rev.presence_i8[0, :, :, 4][obs0] == 0)
+    assert np.all(b_rev.absent_reason_u8[0, :, :, 4][obs0] == 8)
+
+    # Entire reverse-backfilled block MUST match chronological build bit-for-bit!
+    np.testing.assert_array_equal(b_chrono.features, b_rev.features)
+    assert b_chrono.presence_i8 is not None and b_chrono.absent_reason_u8 is not None
+    np.testing.assert_array_equal(b_chrono.presence_i8, b_rev.presence_i8)
+    np.testing.assert_array_equal(b_chrono.absent_reason_u8, b_rev.absent_reason_u8)
+
+
+def test_pass3a_p1_8_and_3a_p1_1_and_3a_p1_3_strict_opener_resume_verify_and_slots(
+    tmp_path: Path,
+) -> None:
+    """P1-8 + 3A-P1-1 + 3A-P1-3: strict opener, missing sidecars, CLI --verify-pairs, slot+1."""
+    import importlib.util
+
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2023-05-01", "2023-05-12", seed=703, n_tickers=2
+    )
+    lake_root = tmp_path / "p18_lake"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+
+    # 1. Legacy block: open_block_v15(..., allow_eod_only_legacy=True) MUST fail if clocks omitted!
+    cfg_leg = replace(cfg_base, out_dir=tmp_path / "leg", workers=1, causal_prefix=False)
+    v13.materialize_trajectory_block(cfg_leg)
+    v13.finalize_trajectory_manifest(cfg_leg)
+    with pytest.raises(RuntimeError, match="BOTH decision_cutoff_ts_ns and session_close_ts_ns"):
+        v13.open_block_v15(cfg_leg.out_dir, allow_eod_only_legacy=True)
+
+    # 2. 3A-P1-1: CLI --causal-prefix --verify-pairs 2 passes end-to-end on 8-channel V15 block!
+    cli_path = Path(__file__).resolve().parents[2] / "scripts" / "materialize_intraday_10tf_v13.py"
+    spec = importlib.util.spec_from_file_location("mat_intraday_cli_3a", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    cli_out = tmp_path / "cli_v15_verified"
+    rc = cli_mod.main(
+        [
+            "--markets",
+            "US",
+            "--block",
+            "intraday_traj",
+            "--causal-prefix",
+            "--lake-root",
+            str(lake_root / "lake"),
+            "--weekly-root",
+            str(lake_root / "weekly"),
+            "--index-root",
+            str(lake_root / "index"),
+            "--out-root",
+            str(cli_out),
+            "--workers",
+            "1",
+            "--verify-pairs",
+            "4",
+        ]
+    )
+    assert rc == 0
+    v15_dir = cli_out / "blocks" / "US" / v13.TRAJ_V15_BLOCK_NAME
+    man = json.loads((v15_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["verification"]["passed"] is True
+    assert man["verification"]["status_mismatches"] == 0
+    assert man["verification"]["max_abs_err"] <= 1e-6
+
+    # 3. P1-8: Missing status sidecar fails closed in open_block_v15 AND on resume!
+    v15_copy = tmp_path / "v15_missing_sidecar"
+    shutil.copytree(v15_dir, v15_copy)
+    (v15_copy / "presence_i8.npy").unlink()
+    with pytest.raises(FileNotFoundError, match="presence_i8.npy"):
+        v13.open_block_v15(v15_copy)
+    cfg_bad_res = replace(cfg_base, out_dir=v15_copy, workers=1, causal_prefix=True)
+    with pytest.raises(RuntimeError, match="missing on disk"):
+        v13.materialize_trajectory_block(cfg_bad_res)
+
+    # 4. 3A-P1-3 on materialized disk block: sparse physical slots [0, 2] with equal volumes!
+    lake_sparse = tmp_path / "sparse_slots"
+    shutil.copytree(lake_root, lake_sparse)
+    p30_s = lake_sparse / "lake" / "US" / "30m" / "2023.parquet"
+    df_s = pq.read_table(p30_s).to_pandas()
+    tk0 = tickers[0]
+    day0 = sessions[0]
+    # Keep ONLY physical slots 0 and 2 with equal volume = 100.0 for (tk0, day0)
+    is_target = (df_s["ticker"] == tk0) & (
+        df_s["session_date"].astype(str).str.slice(0, 10) == day0
+    )
+    df_s = df_s.loc[~is_target | df_s["bar_idx"].isin([0, 2])].copy()
+    is_t2 = (df_s["ticker"] == tk0) & (df_s["session_date"].astype(str).str.slice(0, 10) == day0)
+    if is_t2.sum() == 2:
+        df_s.loc[is_t2, "volume"] = 100.0
+        pq.write_table(pa.Table.from_pandas(df_s, preserve_index=False), p30_s)
+        cfg_sp = replace(
+            cfg_base,
+            lake_root=lake_sparse / "lake",
+            out_dir=tmp_path / "out_sparse",
+            workers=1,
+            causal_prefix=True,
+        )
+        v13.materialize_trajectory_block(cfg_sp)
+        b_sp = v13.open_block_v15(cfg_sp.out_dir)
+        assert float(b_sp.features[0, 0, 0, 3]) == pytest.approx(math.log(2.0), abs=1e-6)
+        assert float(b_sp.features[0, 0, 2, 3]) == pytest.approx(math.log(2.5), abs=1e-6)
+
+
+def test_prop_2a_p0_1_and_3a_p1_3_hypothesis_causal_prefix_invariants() -> None:
+    """Deterministic Hypothesis (#1694/#1696) properties for per-bar cleaning & sparse slots."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    @settings(derandomize=True, max_examples=30, deadline=None)
+    @given(
+        good_slots=st.lists(
+            st.integers(min_value=0, max_value=6), min_size=1, max_size=5, unique=True
+        ).map(sorted),
+        bad_mode=st.sampled_from(["neg_price", "hl_inv", "dup_late", "oob_slot"]),
+        late_vol=st.floats(min_value=1.0, max_value=1e5, allow_nan=False, allow_infinity=False),
+    )
+    def _check_per_bar_and_slots(good_slots: list[int], bad_mode: str, late_vol: float) -> None:
+        m = len(good_slots)
+        base_bars = dict(
+            ti=np.zeros(m, dtype=np.int64),
+            si=np.zeros(m, dtype=np.int64),
+            key=np.array(good_slots, dtype=np.int64),
+            o=np.full(m, 100.0),
+            h=np.full(m, 101.0),
+            l=np.full(m, 99.0),
+            c=np.full(m, 100.5),
+            v=np.full(m, 100.0),
+            vw=np.full(m, 100.2),
+        )
+        c1, _, _, k1 = v13._group_sessions_causal_prefix(base_bars, 13, v13._new_stats())
+        f1 = v13.trajectory_slices(
+            13,
+            c1,
+            base_bars["o"][k1],
+            base_bars["h"][k1],
+            base_bars["l"][k1],
+            base_bars["c"][k1],
+            base_bars["v"][k1],
+            base_bars["vw"][k1],
+            causal_prefix=True,
+            use_v15_8ch=True,
+            slots=base_bars["key"][k1],
+        )
+
+        # Append a corrupt/duplicate/oob afternoon bar at slot >= 8 -> morning bars 0.000e+00 drift!
+        ext = {k: arr.copy() for k, arr in base_bars.items()}
+        if bad_mode == "dup_late":
+            add_k = np.array([10, 10], dtype=np.int64)
+            add_n = 2
+            add_h, add_l = np.full(2, 101.0), np.full(2, 99.0)
+        else:
+            add_k = np.array([15 if bad_mode == "oob_slot" else 10], dtype=np.int64)
+            add_n = 1
+            add_h = np.array([98.0 if bad_mode == "hl_inv" else 101.0])
+            add_l = np.array([-1.0 if bad_mode == "neg_price" else 99.0])
+        ext = dict(
+            ti=np.concatenate([ext["ti"], np.zeros(add_n, dtype=np.int64)]),
+            si=np.concatenate([ext["si"], np.zeros(add_n, dtype=np.int64)]),
+            key=np.concatenate([ext["key"], add_k]),
+            o=np.concatenate([ext["o"], np.full(add_n, 100.0)]),
+            h=np.concatenate([ext["h"], add_h]),
+            l=np.concatenate([ext["l"], add_l]),
+            c=np.concatenate([ext["c"], np.full(add_n, 100.5)]),
+            v=np.concatenate([ext["v"], np.full(add_n, late_vol)]),
+            vw=np.concatenate([ext["vw"], np.full(add_n, 100.2)]),
+        )
+        c2, _, _, k2 = v13._group_sessions_causal_prefix(ext, 13, v13._new_stats())
+        assert np.array_equal(ext["key"][k2], base_bars["key"][k1])
+        f2 = v13.trajectory_slices(
+            13,
+            c2,
+            ext["o"][k2],
+            ext["h"][k2],
+            ext["l"][k2],
+            ext["c"][k2],
+            ext["v"][k2],
+            ext["vw"][k2],
+            causal_prefix=True,
+            use_v15_8ch=True,
+            slots=ext["key"][k2],
+        )
+        np.testing.assert_array_equal(f1, f2)
+
+    _check_per_bar_and_slots()
+
+    # Widened 3A-P1-3 property: unordered or duplicate slots ALWAYS raise ValueError!
+    @settings(derandomize=True, max_examples=25, deadline=None)
+    @given(
+        raw_slots=st.lists(st.integers(min_value=0, max_value=12), min_size=2, max_size=6),
+    )
+    def _check_slot_ordering_guard(raw_slots: list[int]) -> None:
+        m = len(raw_slots)
+        sl = np.array(raw_slots, dtype=np.int64)
+        o = np.full(m, 100.0)
+        h = np.full(m, 101.0)
+        lo = np.full(m, 99.0)
+        c = np.full(m, 100.5)
+        v = np.full(m, 1e-13)
+        vw = np.full(m, 100.2)
+        strictly_inc = all(raw_slots[i] < raw_slots[i + 1] for i in range(m - 1))
+        if not strictly_inc:
+            with pytest.raises(ValueError, match="strictly increasing"):
+                v13.trajectory_slices(
+                    13,
+                    np.array([m]),
+                    o,
+                    h,
+                    lo,
+                    c,
+                    v,
+                    vw,
+                    causal_prefix=True,
+                    use_v15_8ch=True,
+                    slots=sl,
+                )
+        else:
+            out = v13.trajectory_slices(
+                13,
+                np.array([m]),
+                o,
+                h,
+                lo,
+                c,
+                v,
+                vw,
+                causal_prefix=True,
+                use_v15_8ch=True,
+                slots=sl,
+            )
+            assert np.all(out[:, 3] > 0.0)
+
+    _check_slot_ordering_guard()
+
+
+def test_pass4a_2a_p1_1_prefix_completed_year_rebuilt_on_resume(tmp_path: Path) -> None:
+    """2A-P1-1 [P0]: Pre-fix completed 2022 unit lacking tod_ring_causality_v=2 rebuilds cleanly."""
+    from mars_titan.v15.contracts.types import EraTag, LabelAbsentReason
+
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-12-12", "2023-01-12", seed=741, n_tickers=2
+    )
+    lake_root = tmp_path / "lake_2a"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+
+    # Chronological reference build
+    cfg_chron = replace(cfg_base, out_dir=tmp_path / "chron", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_chron)
+    b_chron = v13.open_block_v15(cfg_chron.out_dir)
+
+    # Simulate a pre-fix block where 2022 was marked done WITHOUT tod_ring_causality_v=2
+    # and session 0 ch4 was contaminated with log(1.5) = 0.405465!
+    old_dir = tmp_path / "pre_fix_backfill"
+    shutil.copytree(cfg_chron.out_dir, old_dir)
+    fm = np.load(old_dir / "features.npy", mmap_mode="r+")
+    fm[0, :, :, 4] = np.float32(math.log(1.5))
+    fm.flush()
+    del fm
+    prog_p = old_dir / "progress.json"
+    prog = json.loads(prog_p.read_text(encoding="utf-8"))
+    prog["units"]["traj/2022"].pop("tod_ring_causality_v", None)
+    prog_p.write_text(json.dumps(prog), encoding="utf-8")
+
+    # Ordinary resume MUST rebuild 2022 cleanly (NOT skip it!) and wipe contaminated log(1.5)!
+    cfg_res = replace(cfg_base, out_dir=old_dir, workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_res)
+    b_fixed = v13.open_block_v15(old_dir)
+    assert float(b_fixed.features[0, 0, 0, 4]) == 0.0
+    assert int(b_fixed.presence_i8[0, 0, 0, 4]) == int(EraTag.STALE_PIT)
+    assert int(b_fixed.absent_reason_u8[0, 0, 0, 4]) == int(LabelAbsentReason.DATA_MISSING)
+    np.testing.assert_array_equal(b_fixed.features, b_chron.features)
+    prog_after = json.loads(prog_p.read_text(encoding="utf-8"))
+    assert prog_after["units"]["traj/2022"]["tod_ring_causality_v"] == v13.TRAJ_V15_TOD_CAUSALITY_V
+
+
+def test_pass4a_2a_p0_1_p1_8_3a_p1_1_4a_p1_3_block_guards(tmp_path: Path) -> None:
+    """Pass 4A-2: null bar_end_utc, INT64_MIN/axes.npz resume, missing year/NaN verify, zero TOD."""
+    from mars_titan.v15.contracts.types import EraTag, LabelAbsentReason
+
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2023-05-01", "2023-05-12", seed=742, n_tickers=2
+    )
+    base_lake = tmp_path / "base"
+    cfg_base = _write_lake(base_lake, "US", minute_df, daily_df, tickers, sessions)
+
+    # 1. 2A-P0-1 [P1]: Afternoon bar with SQL NULL bar_end_utc does NOT abort valid morning bars!
+    lake_null = tmp_path / "null_clock_lake"
+    shutil.copytree(base_lake, lake_null)
+    p30 = lake_null / "lake" / "US" / "30m" / "2023.parquet"
+    df_p30 = pq.read_table(p30).to_pandas()
+    tk0, day0 = tickers[0], sessions[0]
+    m_aft = (
+        (df_p30["ticker"] == tk0)
+        & (df_p30["session_date"].astype(str).str.slice(0, 10) == day0)
+        & (df_p30["bar_idx"] == 10)
+    )
+    df_p30.loc[m_aft, "bar_end_utc"] = pd.NaT
+    pq.write_table(pa.Table.from_pandas(df_p30, preserve_index=False), p30)
+    cfg_null = replace(
+        cfg_base,
+        lake_root=lake_null / "lake",
+        out_dir=tmp_path / "out_null",
+        workers=1,
+        causal_prefix=True,
+    )
+    v13.materialize_trajectory_block(cfg_null)
+    b_null = v13.open_block_v15(cfg_null.out_dir)
+    assert bool(b_null.mask[0, 0, 0] == 1)  # morning bar preserved!
+    assert bool(b_null.mask[0, 0, 10] == 0)  # null-clock afternoon bar dropped!
+    rep_null = v13.verify_trajectory_against_reference(cfg_null, pairs="all")
+    assert rep_null["passed"] is True and rep_null["n_values"] > 0
+
+    # 2. P1-8: INT64_MIN legacy clocks rejected AND missing axes.npz on resume fails closed!
+    cfg_leg = replace(cfg_base, out_dir=tmp_path / "out_legacy", workers=1, causal_prefix=False)
+    v13.materialize_trajectory_block(cfg_leg)
+    int64_min = np.iinfo(np.int64).min
+    with pytest.raises(RuntimeError, match="sentinel or out-of-range clock"):
+        v13.open_block_v15(
+            cfg_leg.out_dir,
+            allow_eod_only_legacy=True,
+            decision_cutoff_ts_ns=int64_min,
+            session_close_ts_ns=int64_min,
+        )
+    axes_gone = tmp_path / "out_axes_gone"
+    shutil.copytree(cfg_null.out_dir, axes_gone)
+    (axes_gone / "axes.npz").unlink()
+    with pytest.raises(RuntimeError, match="axes.npz"):
+        v13.materialize_trajectory_block(
+            replace(cfg_null, out_dir=axes_gone, workers=1, causal_prefix=True)
+        )
+
+    # 3. 3A-P1-1: Indexed year with ZERO lake files is NOT marked done; verifier rejects 0/NaN!
+    empty_lake = tmp_path / "empty_lake"
+    empty_lake.mkdir(parents=True)
+    cfg_empty = replace(
+        cfg_base,
+        lake_root=empty_lake,
+        out_dir=tmp_path / "out_empty_year",
+        workers=1,
+        causal_prefix=True,
+    )
+    prog_e = v13.materialize_trajectory_block(cfg_empty)
+    assert prog_e["units"]["traj/2023"]["status"] == "missing_input"
+    man_e = v13.finalize_trajectory_manifest(cfg_empty)
+    assert man_e["complete"] is False
+    rep_e = v13.verify_trajectory_against_reference(cfg_empty, pairs="all")
+    assert rep_e["passed"] is False and rep_e["n_values"] == 0
+
+    # Corrupting one observed slice to NaN fails verification (never passes with max_abs_err=0!)
+    nan_dir = tmp_path / "out_nan_verify"
+    shutil.copytree(cfg_null.out_dir, nan_dir)
+    fm_n = np.load(nan_dir / "features.npy", mmap_mode="r+")
+    fm_n[0, 0, 0, 0] = np.float32("nan")
+    fm_n.flush()
+    del fm_n
+    rep_nan = v13.verify_trajectory_against_reference(
+        replace(cfg_null, out_dir=nan_dir), pairs=[(0, 0)]
+    )
+    assert rep_nan["passed"] is False and rep_nan["non_finite_mismatches"] >= 1
+
+    # 4. 4A-P1-3: 7 historical sessions [0,0,0,0,100,100,100] -> session 8 median 0.0 -> ZERO_SCALE!
+    min_z, day_z, tks_z, sess_z = _synth_market(
+        "US", "2023-05-01", "2023-05-15", seed=743, n_tickers=2
+    )
+    lake_z = tmp_path / "zero_tod_base"
+    cfg_z = _write_lake(lake_z, "US", min_z, day_z, tks_z, sess_z)
+    p30_z = lake_z / "lake" / "US" / "30m" / "2023.parquet"
+    df_z = pq.read_table(p30_z).to_pandas()
+    tk_z = tks_z[0]
+    vols_pattern = [0.0, 0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 100.0]
+    for s_idx, v_val in enumerate(vols_pattern):
+        sel = (
+            (df_z["ticker"] == tk_z)
+            & (df_z["session_date"].astype(str).str.slice(0, 10) == sess_z[s_idx])
+            & (df_z["bar_idx"] == 0)
+        )
+        df_z.loc[sel, "volume"] = v_val
+    pq.write_table(pa.Table.from_pandas(df_z, preserve_index=False), p30_z)
+    cfg_z_run = replace(cfg_z, out_dir=tmp_path / "out_zero_tod", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_z_run)
+    b_z = v13.open_block_v15(cfg_z_run.out_dir)
+    # Session index 7 has 7 prior observed volumes [0,0,0,0,100,100,100] -> median == 0.0!
+    assert float(b_z.features[7, 0, 0, 4]) == 0.0
+    assert int(b_z.presence_i8[7, 0, 0, 4]) == int(EraTag.STALE_PIT)
+    assert int(b_z.absent_reason_u8[7, 0, 0, 4]) == int(LabelAbsentReason.ZERO_SCALE_DEGENERATE)
+    rep_z = v13.verify_trajectory_against_reference(cfg_z_run, pairs=[(7, 0)])
+    assert rep_z["passed"] is True and rep_z["status_mismatches"] == 0
+
+
+def test_pass5a_2a_p1_1_p1_8_3a_p1_1_5a_p1_3_trajectory_closures(tmp_path: Path) -> None:
+    """Pass 5A-2: ring version + open_block_v15 pre-v2, UINT64_MAX clock, 0-row/failed verif."""
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-12-12", "2023-01-12", seed=751, n_tickers=2
+    )
+    lake_root = tmp_path / "lake_5a"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+
+    # 1. 2A-P1-1 [P0]: Scoped 2023 rebuild refuses unversioned Pass-4 .tod_ring_state.npz &
+    # open_block_v15 fails closed while 2022 lacks tod_ring_causality_v >= 2!
+    cfg_chron = replace(cfg_base, out_dir=tmp_path / "chron", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_chron)
+    b_chron = v13.open_block_v15(cfg_chron.out_dir)
+
+    old_dir = tmp_path / "pass4_dir"
+    shutil.copytree(cfg_chron.out_dir, old_dir)
+    # Strip tod_ring_causality_v from BOTH .tod_ring_state.npz (poisoning ring with 9e9) & 2022!
+    with np.load(old_dir / ".tod_ring_state.npz", allow_pickle=False) as z:
+        bad_ring = np.full_like(z["tod_vol_ring"], 9e9, dtype=np.float64)
+        ep_last_2022 = int(b_chron.session_epochs[0])
+    np.savez(
+        old_dir / ".tod_ring_state.npz",
+        tod_vol_ring=bad_ring,
+        tod_pos=np.asarray([10], dtype=np.int64),
+        last_completed_year=np.asarray([2022], dtype=np.int64),
+        ring_last_session_day=np.asarray([ep_last_2022], dtype=np.int64),
+    )
+    prog_p = old_dir / "progress.json"
+    prog = json.loads(prog_p.read_text(encoding="utf-8"))
+    prog["units"]["traj/2022"].pop("tod_ring_causality_v", None)
+    prog["units"]["traj/2023"]["status"] = "pending"
+    prog["units"]["traj/2023"].pop("tod_ring_causality_v", None)
+    prog_p.write_text(json.dumps(prog), encoding="utf-8")
+
+    # open_block_v15 MUST fail closed on pre-v2 completed unit 2022!
+    with pytest.raises(RuntimeError, match="tod_ring_causality_v"):
+        v13.open_block_v15(old_dir)
+
+    # Scoped rebuild of 2023 ONLY MUST ignore unversioned poisoned .tod_ring_state.npz and
+    # warm-start from raw 2022 lake data, matching chronological 2023 0.000e+00!
+    cfg_2023 = replace(cfg_base, out_dir=old_dir, workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_2023, years=[2023])
+    # 2022 is still pre-v2 -> open_block_v15 MUST STILL refuse until 2022 is rebuilt!
+    with pytest.raises(RuntimeError, match="tod_ring_causality_v"):
+        v13.open_block_v15(old_dir)
+    # Inspect raw features.npy for 2023 slices -> exact 0.000e+00 parity with chronological ref!
+    idx = v13.load_master_index(cfg_base.index_path)
+    t0_23, t1_23 = idx.year_slices()[2023]
+    feats_disk = np.load(old_dir / "features.npy")
+    np.testing.assert_array_equal(feats_disk[t0_23:t1_23], b_chron.features[t0_23:t1_23])
+
+    # Now full resume rebuilds 2022 too -> open_block_v15 succeeds & matches 0.000e+00!
+    v13.materialize_trajectory_block(cfg_2023)
+    b_rebuilt = v13.open_block_v15(old_dir)
+    np.testing.assert_array_equal(b_rebuilt.features, b_chron.features)
+
+    # 2. P1-8: Unsigned / >INT64_MAX / float / bool clocks rejected on legacy EOD override!
+    cfg_leg = replace(cfg_base, out_dir=tmp_path / "leg_clk", workers=1, causal_prefix=False)
+    v13.materialize_trajectory_block(cfg_leg)
+    uint64_max_np = np.uint64((1 << 64) - 1)
+    uint64_max_py = (1 << 64) - 1
+    for bad_clk in (uint64_max_np, uint64_max_py, 1.7e18, True):
+        with pytest.raises(RuntimeError, match="Refusing read"):
+            v13.open_block_v15(
+                cfg_leg.out_dir,
+                allow_eod_only_legacy=True,
+                decision_cutoff_ts_ns=bad_clk,  # type: ignore[arg-type]
+                session_close_ts_ns=bad_clk,  # type: ignore[arg-type]
+            )
+
+    # 3. 3A-P1-1: Existing 0-row parquet marks status="empty_input" (NOT "done") & complete=False;
+    # failed verification also forces complete=False in finalize_trajectory_manifest!
+    lake_zero = tmp_path / "lake_zero_row"
+    shutil.copytree(lake_root, lake_zero)
+    p23 = lake_zero / "lake" / "US" / "30m" / "2023.parquet"
+    tbl23 = pq.read_table(p23)
+    pq.write_table(tbl23.slice(0, 0), p23)
+    cfg_zero = replace(
+        cfg_base,
+        lake_root=lake_zero / "lake",
+        out_dir=tmp_path / "out_zero_row",
+        workers=1,
+        causal_prefix=True,
+    )
+    prog_zero = v13.materialize_trajectory_block(cfg_zero)
+    assert prog_zero["units"]["traj/2022"]["status"] == "done"
+    assert prog_zero["units"]["traj/2023"]["status"] == "empty_input"
+    assert "tod_ring_causality_v" not in prog_zero["units"]["traj/2023"]
+    man_zero = v13.finalize_trajectory_manifest(cfg_zero)
+    assert man_zero["complete"] is False
+
+    # Failed verification dict forces complete=False on an otherwise done V15 causal block!
+    man_bad_verif = v13.finalize_trajectory_manifest(cfg_chron, verification={"passed": False})
+    assert man_bad_verif["complete"] is False
+
+    # 4. 5A-P1-3: Legacy causal_prefix=False missing year preserves original V14 status="done"!
+    empty_lake = tmp_path / "empty_lake_legacy"
+    empty_lake.mkdir(parents=True)
+    cfg_leg_miss = replace(
+        cfg_base,
+        lake_root=empty_lake,
+        out_dir=tmp_path / "out_leg_miss",
+        workers=1,
+        causal_prefix=False,
+    )
+    prog_leg_miss = v13.materialize_trajectory_block(cfg_leg_miss)
+    assert prog_leg_miss["units"]["traj/2022"]["status"] == "done"
+    assert prog_leg_miss["units"]["traj/2022"]["stats"]["missing_input_file"] == 1
+    man_leg_miss = v13.finalize_trajectory_manifest(cfg_leg_miss)
+    assert man_leg_miss["complete"] is True
+
+
+def test_pass6a_2a_p1_1_3a_p1_1_3a_p1_3_closures(tmp_path: Path) -> None:
+    """Pass 6A-2: missing_input clears stale bytes, verification=None fails complete, bool slot."""
+    minute_df, daily_df, tickers, sessions = _synth_market(
+        "US", "2022-12-12", "2023-01-12", seed=761, n_tickers=2
+    )
+    lake_root = tmp_path / "lake_6a"
+    cfg_base = _write_lake(lake_root, "US", minute_df, daily_df, tickers, sessions)
+    cfg_v15 = replace(cfg_base, out_dir=tmp_path / "out_v15", workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_v15)
+
+    # 1. 3A-P1-1: verification=None NEVER certifies complete=True; real passing verification DOES!
+    man_none = v13.finalize_trajectory_manifest(cfg_v15, verification=None)
+    assert man_none["complete"] is False
+    ver_ok = v13.verify_trajectory_against_reference(cfg_v15, pairs="all")
+    assert ver_ok["passed"] is True and ver_ok["n_values"] > 0
+    man_ok = v13.finalize_trajectory_manifest(cfg_v15, verification=ver_ok)
+    assert man_ok["complete"] is True
+
+    # An older v2 "done" year with 0 observed slices is NOT skipped on resume and blocks complete!
+    zero_done_dir = tmp_path / "out_zero_done"
+    shutil.copytree(cfg_v15.out_dir, zero_done_dir)
+    zp = zero_done_dir / "progress.json"
+    zprog = json.loads(zp.read_text(encoding="utf-8"))
+    zprog["units"]["traj/2023"]["stats"]["observed_slices"] = 0
+    zprog["units"]["traj/2023"]["observed_by_sub_bar"] = [0] * 13
+    zp.write_text(json.dumps(zprog), encoding="utf-8")
+    cfg_zd = replace(cfg_base, out_dir=zero_done_dir, workers=1, causal_prefix=True)
+    # Resume MUST rebuild 2023 cleanly rather than skipping the 0-slice done record!
+    prog_zd = v13.materialize_trajectory_block(cfg_zd)
+    assert prog_zd["units"]["traj/2023"]["stats"]["observed_slices"] > 0
+
+    # 2. 2A-P1-1 [P0]: Pre-v2 year with observed bytes transitioning to missing_input clears its
+    # stale feature/mask bytes AND open_block_v15 rejects any non-v2 year with residual bytes!
+    stale_dir = tmp_path / "out_stale_missing"
+    shutil.copytree(cfg_v15.out_dir, stale_dir)
+    sp = stale_dir / "progress.json"
+    sprog = json.loads(sp.read_text(encoding="utf-8"))
+    sprog["units"]["traj/2022"].pop("tod_ring_causality_v", None)
+    sp.write_text(json.dumps(sprog), encoding="utf-8")
+    # Remove 2022 lake files (30m & 1m) -> MUST zero 2022 bytes before setting missing_input!
+    lake_no22 = tmp_path / "lake_no22"
+    shutil.copytree(lake_root, lake_no22)
+    (lake_no22 / "lake" / "US" / "30m" / "2022.parquet").unlink(missing_ok=True)
+    (lake_no22 / "lake" / "US" / "1m" / "2022.parquet").unlink(missing_ok=True)
+    cfg_no22 = replace(
+        cfg_base,
+        lake_root=lake_no22 / "lake",
+        out_dir=stale_dir,
+        workers=1,
+        causal_prefix=True,
+    )
+    prog_no22 = v13.materialize_trajectory_block(cfg_no22)
+    assert prog_no22["units"]["traj/2022"]["status"] == "missing_input"
+    idx = v13.load_master_index(cfg_base.index_path)
+    t0_22, t1_22 = idx.year_slices()[2022]
+    b_clean = v13.open_block_v15(stale_dir)
+    assert not bool(np.any(b_clean.mask[t0_22:t1_22] != 0))
+    assert not bool(np.any(b_clean.features[t0_22:t1_22] != 0.0))
+
+    # If a non-v2 missing_input year still has non-zero stale bytes, open_block_v15 FAILS CLOSED!
+    mm = np.load(stale_dir / "mask.npy", mmap_mode="r+")
+    mm[t0_22, 0, 0] = 1
+    mm.flush()
+    del mm
+    with pytest.raises(RuntimeError, match="non-v2 year.*stale"):
+        v13.open_block_v15(stale_dir)
+    # Restore mask=0, then corrupt presence_i8 / absent_reason_u8 sidecar to FRESH/OK (2A-P1-1!)
+    mm = np.load(stale_dir / "mask.npy", mmap_mode="r+")
+    mm[t0_22, 0, 0] = 0
+    mm.flush()
+    del mm
+    pm = np.load(stale_dir / "presence_i8.npy", mmap_mode="r+")
+    pm[t0_22, 0, 0] = 1  # FRESH on a missing_input year!
+    pm.flush()
+    del pm
+    with pytest.raises(RuntimeError, match="sidecar bytes"):
+        v13.open_block_v15(stale_dir)
+    pm = np.load(stale_dir / "presence_i8.npy", mmap_mode="r+")
+    pm[t0_22, 0, 0] = 0
+    pm.flush()
+    del pm
+
+    # 8A-P1-1: Partial-year --years [2022] V15 causal build initializes pending year 2023 to
+    # (presence_i8=0, absent_reason_u8=8 DATA_MISSING) so open_block_v15 SUCCEEDS cleanly!
+    partial_dir = tmp_path / "traj_partial_2022_only"
+    cfg_partial = replace(cfg_v15, out_dir=partial_dir, workers=1, causal_prefix=True)
+    prog_part = v13.materialize_trajectory_block(cfg_partial, years=[2022])
+    assert prog_part["units"]["traj/2022"]["status"] == "done"
+    assert "traj/2023" not in prog_part["units"]
+    b_part = v13.open_block_v15(partial_dir)
+    t0_23, t1_23 = idx.year_slices()[2023]
+    assert b_part.presence_i8 is not None and b_part.absent_reason_u8 is not None
+    assert not bool(np.any(b_part.presence_i8[t0_23:t1_23] != 0))
+    assert bool(np.all(b_part.absent_reason_u8[t0_23:t1_23] == 8))
+
+    # 3A-P1-1 (a): Forged v2 "done" unit with observed_slices == 0 MUST fail closed in
+    # open_block_v15 EVEN when disk arrays are clean zeroed (presence=0, reason=8)!
+    forged_clean_dir = tmp_path / "traj_forged_clean_zero_obs"
+    shutil.copytree(partial_dir, forged_clean_dir)
+    fp_j = json.loads((forged_clean_dir / "progress.json").read_text(encoding="utf-8"))
+    # Year 2023 has clean zeroed (0, 8) disk arrays, forged as v2 "done" with observed_slices=0!
+    fp_j["units"]["traj/2023"] = {
+        "status": "done",
+        "tod_ring_causality_v": v13.TRAJ_V15_TOD_CAUSALITY_V,
+        "stats": {"observed_slices": 0},
+    }
+    (forged_clean_dir / "progress.json").write_text(json.dumps(fp_j), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="observed_slices <= 0"):
+        v13.open_block_v15(forged_clean_dir)
+
+    # 3A-P1-1 (b): Saved-ring admission MUST discard a poisoned .tod_ring_state.npz whose
+    # last_completed_year (2022) has observed_slices == 0 (bit-exact match to fresh 2023 build)!
+    fresh_23_dir = tmp_path / "traj_fresh_2023_ref"
+    cfg_fresh_23 = replace(cfg_v15, out_dir=fresh_23_dir, workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_fresh_23, years=[2023])
+    b_fresh_23 = v13.open_block_v15(fresh_23_dir)
+
+    poison_ring_dir = tmp_path / "traj_poisoned_ring_zero_obs"
+    shutil.copytree(partial_dir, poison_ring_dir)
+    # Mark traj/2022 as observed_slices=0 and poison .tod_ring_state.npz with huge volumes!
+    pr_j = json.loads((poison_ring_dir / "progress.json").read_text(encoding="utf-8"))
+    pr_j["units"]["traj/2022"]["stats"]["observed_slices"] = 0
+    (poison_ring_dir / "progress.json").write_text(json.dumps(pr_j), encoding="utf-8")
+    n_s = v13.TRAJ_SLICES["US"]
+    np.savez(
+        poison_ring_dir / ".tod_ring_state.npz",
+        tod_vol_ring=np.full((20, len(idx.tickers), n_s), 1e12, dtype=np.float64),
+        tod_pos=np.array([5], dtype=np.int64),
+        tod_ring_causality_v=np.array([v13.TRAJ_V15_TOD_CAUSALITY_V], dtype=np.int64),
+        last_completed_year=np.array([2022], dtype=np.int64),
+        ring_last_session_day=np.array([int(idx.session_epochs[t0_23 - 1])], dtype=np.int64),
+    )
+    cfg_poison_23 = replace(cfg_v15, out_dir=poison_ring_dir, workers=1, causal_prefix=True)
+    v13.materialize_trajectory_block(cfg_poison_23, years=[2023])
+    b_poison_23 = v13.open_block(poison_ring_dir)
+    assert np.array_equal(
+        b_poison_23.features[t0_23:t1_23], b_fresh_23.features[t0_23:t1_23]
+    )
+
+    # 3. 3A-P1-3: Physical Parquet boolean bar_idx rejected BEFORE DuckDB BIGINT cast!
+    lake_bool = tmp_path / "lake_bool_slot"
+    shutil.copytree(lake_root, lake_bool)
+    p30_b = lake_bool / "lake" / "US" / "30m" / "2023.parquet"
+    tbl_b = pq.read_table(p30_b)
+    bi_col_idx = tbl_b.schema.get_field_index("bar_idx")
+    bool_arr = pa.array([True] * tbl_b.num_rows, type=pa.bool_())
+    tbl_b = tbl_b.set_column(bi_col_idx, "bar_idx", bool_arr)
+    pq.write_table(tbl_b, p30_b)
+    cfg_bool = replace(
+        cfg_base,
+        lake_root=lake_bool / "lake",
+        out_dir=tmp_path / "out_bool_slot",
+        workers=1,
+        causal_prefix=True,
+    )
+    with pytest.raises(ValueError, match="non-integer physical Parquet type"):
+        v13.materialize_trajectory_block(cfg_bool, years=[2023])
+    with pytest.raises(ValueError, match="non-integer physical Parquet type"):
+        v13.verify_trajectory_against_reference(
+            replace(cfg_v15, lake_root=lake_bool / "lake"), pairs=[(idx.year_slices()[2023][0], 0)]
+        )
 
 
 # ---------------------------------------------------------------------------

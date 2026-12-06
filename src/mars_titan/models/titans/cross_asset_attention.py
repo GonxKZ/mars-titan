@@ -36,6 +36,116 @@ from .state import check_finite
 CROSS_ASSET_ATTENTION = "cross_asset_attention_v1"
 MODES = ("same_session", "self_only")
 HEADS = (1, 2, 4, 8)
+TILED_ATTENTION_THRESHOLD = 2048
+TILED_ATTENTION_Q_BLOCK = 256
+TILED_ATTENTION_K_BLOCK = 512
+
+
+class _TiledFlashAttentionFn(torch.autograd.Function):
+    """Exact O(B_q * B_k) streamed FlashAttention forward + backward (zero O(N^2) peak!)."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, q_block, k_block):
+        size = query.shape[1]
+        width = query.shape[2]
+        scale = 1.0 / math.sqrt(width)
+        acc_dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+        out = torch.empty_like(query)
+        # 9B-P1-6: Store max logit m & log(denom) SEPARATELY so m + log(N) NEVER absorbs log(N)
+        # in FP32 when m ~ 2**28 (prevents 2049x gradient blowup in tiled backward!).
+        m_buf = torch.empty((query.shape[0], size, 1), dtype=acc_dtype, device=query.device)
+        log_denom = torch.empty((query.shape[0], size, 1), dtype=acc_dtype, device=query.device)
+
+        for q_start in range(0, size, q_block):
+            q_end = min(q_start + q_block, size)
+            q_i = query[:, q_start:q_end, :].to(acc_dtype)
+            m = torch.full(
+                (query.shape[0], q_end - q_start, 1),
+                -math.inf,
+                dtype=acc_dtype,
+                device=query.device,
+            )
+            denom = torch.zeros_like(m)
+            acc = torch.zeros(
+                (query.shape[0], q_end - q_start, width),
+                dtype=acc_dtype,
+                device=query.device,
+            )
+            for k_start in range(0, size, k_block):
+                k_end = min(k_start + k_block, size)
+                k_j = key[:, k_start:k_end, :].to(acc_dtype)
+                v_j = value[:, k_start:k_end, :].to(acc_dtype)
+                scores = (q_i @ k_j.transpose(-1, -2)) * scale
+                block_max = scores.amax(dim=-1, keepdim=True)
+                new_m = torch.maximum(m, block_max)
+                alpha = torch.exp(m - new_m)
+                probs = torch.exp(scores - new_m)
+                # 10B-P1-2: FlashAttention-2 running-normalized update so convex combination NEVER
+                # overflows intermediate sum (e.g. 512 * 2**120 = 2**129 > FLT_MAX)!
+                new_denom = denom * alpha + probs.sum(dim=-1, keepdim=True)
+                scale_old = (denom * alpha) / new_denom
+                acc = acc * scale_old + (probs / new_denom) @ v_j
+                denom = new_denom
+                m = new_m
+            out[:, q_start:q_end, :] = acc.to(query.dtype)
+            m_buf[:, q_start:q_end, :] = m
+            log_denom[:, q_start:q_end, :] = torch.log(denom)
+
+        ctx.save_for_backward(query, key, value, out, m_buf, log_denom)
+        ctx.q_block = q_block
+        ctx.k_block = k_block
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        query, key, value, out, m_buf, log_denom = ctx.saved_tensors
+        q_block = ctx.q_block
+        k_block = ctx.k_block
+        scale = ctx.scale
+        size = query.shape[1]
+        acc_dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+
+        g_out = grad_out.to(acc_dtype)
+        d_vec = (g_out * out.to(acc_dtype)).sum(dim=-1, keepdim=True)
+        dq = torch.zeros(query.shape, dtype=acc_dtype, device=query.device)
+        dk = torch.zeros(key.shape, dtype=acc_dtype, device=key.device)
+        dv = torch.zeros(value.shape, dtype=acc_dtype, device=value.device)
+
+        for q_start in range(0, size, q_block):
+            q_end = min(q_start + q_block, size)
+            q_i = query[:, q_start:q_end, :].to(acc_dtype)
+            do_i = g_out[:, q_start:q_end, :]
+            m_i = m_buf[:, q_start:q_end, :]
+            log_d_i = log_denom[:, q_start:q_end, :]
+            d_i = d_vec[:, q_start:q_end, :]
+            dq_i = torch.zeros_like(q_i)
+            for k_start in range(0, size, k_block):
+                k_end = min(k_start + k_block, size)
+                k_j = key[:, k_start:k_end, :].to(acc_dtype)
+                v_j = value[:, k_start:k_end, :].to(acc_dtype)
+                scores = (q_i @ k_j.transpose(-1, -2)) * scale
+                probs = torch.exp((scores - m_i) - log_d_i)
+                dv[:, k_start:k_end, :] += probs.transpose(-1, -2) @ do_i
+                dp = do_i @ v_j.transpose(-1, -2)
+                ds = probs * (dp - d_i) * scale
+                dq_i += ds @ k_j
+                dk[:, k_start:k_end, :] += ds.transpose(-1, -2) @ q_i
+            dq[:, q_start:q_end, :] = dq_i
+
+        return dq.to(query.dtype), dk.to(key.dtype), dv.to(value.dtype), None, None
+
+
+def _tiled_same_session_attention(
+    query,
+    key,
+    value,
+    *,
+    q_block=TILED_ATTENTION_Q_BLOCK,
+    k_block=TILED_ATTENTION_K_BLOCK,
+):
+    """O(B_q * B_k) FlashAttention avoiding O(N^2) forward & backward OOM."""
+    return _TiledFlashAttentionFn.apply(query, key, value, int(q_block), int(k_block))
 
 
 @dataclass(frozen=True)
@@ -141,16 +251,28 @@ class CrossAssetAttention(nn.Module):
         for members in self.groups(markets, prediction_at):
             index = torch.tensor(members, dtype=torch.int64, device=encoded.device)
             size = len(members)
-            # Con self_only se calcula la misma matriz y la máscara solo deja la diagonal.
-            allowed = (
-                torch.ones(size, size, dtype=torch.bool, device=encoded.device)
-                if self.config.mode == "same_session"
-                else torch.eye(size, dtype=torch.bool, device=encoded.device)
-            )
             query, key, value = (part.index_select(1, index) for part in (q, k, v))
-            logits = query @ key.transpose(-1, -2) / math.sqrt(width)
-            weights = torch.softmax(logits.masked_fill(~allowed, -math.inf), dim=-1)
-            part = (weights @ value).transpose(0, 1).reshape(size, self.hidden_size)
+            if size <= TILED_ATTENTION_THRESHOLD:
+                # Exact legacy dense path preserved bit-for-bit (0.00e+00 drift) for N <= 2048.
+                # Con self_only se calcula la misma matriz y la máscara solo deja la diagonal.
+                allowed = (
+                    torch.ones(size, size, dtype=torch.bool, device=encoded.device)
+                    if self.config.mode == "same_session"
+                    else torch.eye(size, dtype=torch.bool, device=encoded.device)
+                )
+                logits = query @ key.transpose(-1, -2) / math.sqrt(width)
+                weights = torch.softmax(logits.masked_fill(~allowed, -math.inf), dim=-1)
+                part = (weights @ value).transpose(0, 1).reshape(size, self.hidden_size)
+            elif self.config.mode == "self_only":
+                # Diagonal softmax weight is identically 1.0 -> zero O(N^2) allocation.
+                part = value.transpose(0, 1).reshape(size, self.hidden_size)
+            else:
+                # Tiled online-softmax path eliminates the 3.28 GiB N=10,370 materialization OOM.
+                part = (
+                    _tiled_same_session_attention(query, key, value)
+                    .transpose(0, 1)
+                    .reshape(size, self.hidden_size)
+                )
             mixed = mixed.index_copy(0, index, part)
         result = encoded + self.out(mixed)
         check_finite(result, "La representación con atención entre activos")

@@ -498,12 +498,16 @@ def _pivot_ohlcv_arrays_to_sessions(
     res["taker_buy_qv"][u_rows[has_tb], u_cols[has_tb]] = tb_sum[has_tb]
 
     if is_hourly:
-        bar_lr = np.clip(np.log(np.maximum(cl, 1e-12) / np.maximum(op, 1e-12)), -1.0, 1.0)
+        # 9A-P1-6: Apply symmetric _MIN_VALID_CRYPTO_PX floor (1e-30) on both numerator &
+        # denominator so valid low-priced coins (1e-15..2e-15) never hit artificial 1e-12 clamps!
+        cl_safe = np.maximum(cl, _MIN_VALID_CRYPTO_PX)
+        op_safe = np.maximum(op, _MIN_VALID_CRYPTO_PX)
+        bar_lr = np.clip(np.log(cl_safe / op_safe), -1.0, 1.0)
         same_g = np.zeros(key.size, dtype=bool)
         same_g[1:] = key[1:] == key[:-1]
         cc_lr = np.zeros(key.size, dtype=np.float64)
         cc_lr[1:] = np.where(
-            same_g[1:], np.clip(np.log(cl[1:] / np.maximum(cl[:-1], 1e-12)), -1.0, 1.0), 0.0
+            same_g[1:], np.clip(np.log(cl_safe[1:] / cl_safe[:-1]), -1.0, 1.0), 0.0
         )
         n_in = ends - starts
         rv_sq_cc = np.add.reduceat(cc_lr * cc_lr, starts)
@@ -905,6 +909,7 @@ def build_unified_crypto_panel_from_arrays(
             "n_symbols": n_c,
             "n_spot_symbols": len(spot_set),
             "n_um_perp_only_symbols": len(perp_only_set),
+            "um_perp_only_symbols": sorted(perp_only_set),
             "n_1000x_aliases": sum(1 for k, v in perp_alias_map.items() if k != v),
             "leveraged_tokens_excluded": sorted(lev_dropped),
             "usd_stables_excluded": sorted(stable_dropped),
@@ -926,6 +931,7 @@ def load_unified_crypto_panel(
     *,
     binance_vision_dir: Path | str,
     v11_crypto_daily_path: Path | str | None = None,
+    v11_manifest_path: Path | str | None = None,
     v11_crypto_funding_path: Path | str | None = None,
     binance_derivs_dir: Path | str | None = None,
     exclude_usd_stables: bool = True,
@@ -946,12 +952,14 @@ def load_unified_crypto_panel(
     bv_root = refuse_sealed_path(binance_vision_dir)
     derived = bv_root / "derived" if (bv_root / "derived").is_dir() else bv_root
     spot_1h_p = derived / "spot_klines_1h_pre2024.parquet"
+    spot_1d_p = derived / "spot_klines_1d_pre2024.parquet"
     perp_1h_p = derived / "um_klines_1h_pre2024.parquet"
     fund_bv_p = derived / "um_funding_pre2024.parquet"
     if not spot_1h_p.is_file():
         raise FileNotFoundError(f"missing survivorship-free spot 1h parquet: {spot_1h_p}")
 
     v11_d_p = refuse_sealed_path(v11_crypto_daily_path) if v11_crypto_daily_path else None
+    v11_m_p = refuse_sealed_path(v11_manifest_path) if v11_manifest_path else None
     v11_f_p = refuse_sealed_path(v11_crypto_funding_path) if v11_crypto_funding_path else None
     derivs_root = refuse_sealed_path(binance_derivs_dir) if binance_derivs_dir else None
 
@@ -959,13 +967,36 @@ def load_unified_crypto_panel(
     con.execute(f"SET threads={max(1, int(threads))}")
     con.execute("SET enable_progress_bar=false")
     try:
-        # 1. Discover exact survivorship-free universe
+        # 1. Discover exact survivorship-free universe (P0-1 + 5A-P0-2: union spot 1h + spot 1d +
+        #    shared canonical resolve_v11_spot_symbols BEFORE fixing perp_only_set, matching
+        #    discover_binance_um_perp_only_symbols 1:1 so zero spot/V11/UM symbols ever diverge!)
+        from mars_titan.v15.contracts.asset_uid import (
+            discover_binance_um_perp_only_symbols,
+            resolve_v11_spot_symbols,
+        )
+
         spot_raw = [
             str(r[0]).strip().upper()
             for r in con.execute(
                 f"SELECT DISTINCT UPPER(TRIM(symbol)) FROM read_parquet({_sql_str(spot_1h_p)})"
             ).fetchall()
         ]
+        if spot_1d_p.is_file():
+            spot_1d_raw = [
+                str(r[0]).strip().upper()
+                for r in con.execute(
+                    f"SELECT DISTINCT UPPER(TRIM(symbol)) FROM read_parquet({_sql_str(spot_1d_p)})"
+                ).fetchall()
+            ]
+            spot_raw = sorted(set(spot_raw) | set(spot_1d_raw))
+        v11_spot_syms, v11_eff_p = resolve_v11_spot_symbols(
+            v11_crypto_daily_path=v11_d_p,
+            v11_manifest_path=v11_m_p,
+        )
+        if v11_eff_p is not None:
+            v11_d_p = refuse_sealed_path(v11_eff_p)
+        if v11_spot_syms:
+            spot_raw = sorted(set(spot_raw) | set(v11_spot_syms))
         spot_set = {
             s
             for s in spot_raw
@@ -984,13 +1015,28 @@ def load_unified_crypto_panel(
                     f"SELECT DISTINCT UPPER(TRIM(symbol)) FROM read_parquet({_sql_str(perp_1h_p)})"
                 ).fetchall()
             ]
-            for s in perp_raw:
-                if not is_tradable_crypto_symbol(s, exclude_usd_stables=exclude_usd_stables):
-                    continue
+            tradable_perps = [
+                s
+                for s in perp_raw
+                if is_tradable_crypto_symbol(s, exclude_usd_stables=exclude_usd_stables)
+            ]
+            # 5A-P0-2: Share canonical spot+V11+UM perp-only classification with asset_uid.py!
+            canonical_perp_only = discover_binance_um_perp_only_symbols(
+                tradable_perps,
+                binance_vision_dir=bv_root,
+                v11_manifest_path=(
+                    v11_m_p if (v11_m_p is not None and v11_m_p.is_file()) else None
+                ),
+                v11_crypto_daily_path=(
+                    v11_d_p if (v11_d_p is not None and v11_d_p.is_file()) else None
+                ),
+                fail_if_no_sources=True,
+            )
+            for s in tradable_perps:
                 target = resolve_perp_to_spot_alias(s, spot_set)
                 if target in spot_set:
                     perp_alias_map[s] = target
-                elif include_um_perp_only:
+                elif include_um_perp_only and s in canonical_perp_only:
                     perp_only_set.add(s)
                     perp_alias_map[s] = s
 
@@ -1048,8 +1094,8 @@ def load_unified_crypto_panel(
                     CAST(b.high AS DOUBLE) * s.px_scale AS h,
                     CAST(b.low AS DOUBLE) * s.px_scale AS l,
                     CAST(b.close AS DOUBLE) * s.px_scale AS c,
-                    CASE WHEN isfinite(b.volume) AND b.volume >= 0
-                         THEN CAST(b.volume AS DOUBLE) / s.px_scale ELSE 0.0 END AS v,
+                    CASE WHEN isfinite(b.volume) AND b.volume > 0
+                         THEN CAST(b.volume AS DOUBLE) / s.px_scale ELSE NULL END AS v,
                     CASE WHEN isfinite(b.quote_volume) AND b.quote_volume >= 0
                          THEN CAST(b.quote_volume AS DOUBLE) ELSE 0.0 END AS qv,
                     CASE WHEN isfinite(b.taker_buy_quote_volume) AND b.taker_buy_quote_volume >= 0
@@ -1061,6 +1107,7 @@ def load_unified_crypto_panel(
                   AND b.bar_end_ts_ms < {SEAL_UTC_MS}
                   AND b.close > 0 AND b.high > 0 AND b.low > 0
                   AND isfinite(b.close) AND isfinite(b.high) AND isfinite(b.low)
+                  AND isfinite(b.volume) AND b.volume > 0
                 """
             )
             agg = con.execute(
@@ -1223,6 +1270,65 @@ def load_unified_crypto_panel(
             quote_vol[ok0] = r0["quote_vol"][ok0]
             taker_buy_qv[ok0] = r0["taker_buy_qv"][ok0]
             source_code[ok0] = 0
+
+        # Layer 0b: Binance spot 1d fallback (5A-P0-2: symbols with daily spot bars but absent
+        # from hourly spot stay covered as CRYPTO_SPOT instead of dropping out of both sets!)
+        if spot_1d_p.is_file():
+            s1d_cols = {
+                str(r[0])
+                for r in con.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet({_sql_str(spot_1d_p)})"
+                ).fetchall()
+            }
+            if {"symbol", "bar_start_ts_ms", "bar_end_ts_ms", "open", "high", "low", "close"} <= (
+                s1d_cols
+            ):
+                s1d_max = con.execute(
+                    f"SELECT MAX(bar_end_ts_ms) FROM read_parquet({_sql_str(spot_1d_p)})"
+                ).fetchone()[0]
+                if s1d_max is not None and int(s1d_max) >= SEAL_UTC_MS:
+                    raise SealViolationError(f"2024 seal violation in {spot_1d_p}")
+                tb_expr = (
+                    "taker_buy_quote_volume"
+                    if "taker_buy_quote_volume" in s1d_cols
+                    else "CAST(NULL AS DOUBLE) AS taker_buy_quote_volume"
+                )
+                v_expr = "volume" if "volume" in s1d_cols else "CAST(0.0 AS DOUBLE) AS volume"
+                qv_expr = (
+                    "quote_volume"
+                    if "quote_volume" in s1d_cols
+                    else "CAST(0.0 AS DOUBLE) AS quote_volume"
+                )
+                s1d_raw = con.execute(
+                    f"SELECT symbol, bar_start_ts_ms, bar_end_ts_ms, open, high, low, close, "
+                    f"{v_expr}, {qv_expr}, {tb_expr} "
+                    f"FROM read_parquet({_sql_str(spot_1d_p)})"
+                ).fetchnumpy()
+                r0b, _ = _pivot_ohlcv_arrays_to_sessions(
+                    symbols_arr=np.asarray(s1d_raw["symbol"]),
+                    bar_start_ms=np.asarray(s1d_raw["bar_start_ts_ms"], dtype=np.int64),
+                    bar_end_ms=np.asarray(s1d_raw["bar_end_ts_ms"], dtype=np.int64),
+                    open_p=np.asarray(s1d_raw["open"], dtype=np.float64),
+                    high_p=np.asarray(s1d_raw["high"], dtype=np.float64),
+                    low_p=np.asarray(s1d_raw["low"], dtype=np.float64),
+                    close_p=np.asarray(s1d_raw["close"], dtype=np.float64),
+                    base_vol=np.asarray(s1d_raw["volume"], dtype=np.float64),
+                    quote_vol=np.asarray(s1d_raw["quote_volume"], dtype=np.float64),
+                    taker_buy_qv=np.asarray(s1d_raw["taker_buy_quote_volume"], dtype=np.float64),
+                    sym_to_col=sym_to_col,
+                    cutoffs_ms=cutoffs_ms,
+                    is_hourly=False,
+                    collect_hourly=False,
+                )
+                ok0b = np.isfinite(r0b["close"])
+                open_p[ok0b] = r0b["open"][ok0b]
+                high_p[ok0b] = r0b["high"][ok0b]
+                low_p[ok0b] = r0b["low"][ok0b]
+                close_p[ok0b] = r0b["close"][ok0b]
+                base_vol[ok0b] = r0b["base_vol"][ok0b]
+                quote_vol[ok0b] = r0b["quote_vol"][ok0b]
+                taker_buy_qv[ok0b] = r0b["taker_buy_qv"][ok0b]
+                source_code[ok0b] = 0
 
         # Layer 1: Binance spot 1h
         spot_map = {s: (sym_to_col[s], 1.0) for s in spot_set}
@@ -1423,6 +1529,7 @@ def load_unified_crypto_panel(
                 "n_symbols": n_c,
                 "n_spot_symbols": len(spot_set),
                 "n_um_perp_only_symbols": len(perp_only_set),
+                "um_perp_only_symbols": sorted(perp_only_set),
                 "n_1000x_aliases": sum(1 for k, v in perp_alias_map.items() if k != v),
                 "leveraged_tokens_excluded": lev_dropped,
                 "usd_stables_excluded": stable_dropped,
@@ -1441,6 +1548,35 @@ def load_unified_crypto_panel(
 # ---------------------------------------------------------------------------
 
 
+_MIN_VALID_CRYPTO_PX = 1e-30
+_MAX_VALID_CRYPTO_PX = 1e30
+
+
+def _compute_crypto_traded_mask(
+    c: np.ndarray,
+    bv: np.ndarray,
+    qv: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Canonical crypto traded/validity mask shared by flags & targets (8A-P0-1 + 8A-P1-2).
+
+    Enforces finite FP32-representable close price `[1e-30, 1e30]`, finite positive quote volume
+    `(0, 1e30]`, and finite FP32-representable effective base volume `[0, 1e30]` so `vol_raw`
+    NEVER overflows to `+inf` in FP32 and flags/targets agree bit-for-bit on `traded_mask`.
+    """
+    # 9A-P0-4: Require strictly positive finite base volume `bv_eff > 0` matching the V15
+    # Fredholm execution contract (`vol_raw > 0`, fredholm_kkt.py:338)!
+    px_valid = np.isfinite(c) & (c >= _MIN_VALID_CRYPTO_PX) & (c <= _MAX_VALID_CRYPTO_PX)
+    qv_valid = np.isfinite(qv) & (qv > 0.0) & (qv <= _MAX_VALID_CRYPTO_PX)
+    bv_use_explicit = np.isfinite(bv) & (bv > 0.0) & (bv <= _MAX_VALID_CRYPTO_PX)
+    bv_use_fallback = np.isnan(bv)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        bv_fb = np.where(px_valid & qv_valid, qv / np.where(px_valid, c, 1.0), np.nan)
+    bv_eff = np.where(bv_use_explicit, bv, np.where(bv_use_fallback, bv_fb, np.nan))
+    bv_valid = np.isfinite(bv_eff) & (bv_eff > 0.0) & (bv_eff <= _MAX_VALID_CRYPTO_PX)
+    traded = px_valid & qv_valid & bv_valid
+    return traded, px_valid, bv_eff
+
+
 def compute_crypto_causal_flags(
     panel: UnifiedCryptoPanel,
     *,
@@ -1457,15 +1593,16 @@ def compute_crypto_causal_flags(
     Investability is therefore gated strictly on causal 21-session median USD quote volume.
     """
     c = np.asarray(panel.close_p, dtype=np.float64)
-    bv = np.asarray(panel.base_vol, dtype=np.float64)
+    bv_raw = getattr(panel, "base_vol", None)
+    bv = np.full_like(c, np.nan) if bv_raw is None else np.asarray(bv_raw, dtype=np.float64)
     qv = np.asarray(panel.quote_vol, dtype=np.float64)
     n_t, n_c = c.shape
 
-    traded = np.isfinite(c) & (c > 0.0) & np.isfinite(qv) & (qv > 0.0)
+    # 7A-P0-3 + 8A-P0-1 + 8A-P1-2: Shared canonical traded mask guaranteeing finite FP32
+    # `price_raw`, `vol_raw`, and `dollar_vol_raw` with identical validity in flags & targets!
+    traded, _, bv_eff = _compute_crypto_traded_mask(c, bv, qv)
     p_raw = np.where(traded, c, 0.0).astype(np.float32)
-    v_raw = np.where(
-        traded & np.isfinite(bv) & (bv >= 0.0), bv, np.where(traded, qv / np.maximum(c, 1e-12), 0.0)
-    ).astype(np.float32)
+    v_raw = np.where(traded, bv_eff, 0.0).astype(np.float32)
     dvol_raw = np.where(traded, qv, 0.0).astype(np.float32)
 
     # Strictly causal 21-session rolling median USD quote volume over traded sessions
@@ -1508,6 +1645,7 @@ def compute_crypto_causal_targets(
     minimum: int = 63,
     clip_factor_ret: float = 0.50,
     max_raw_abs_ret: float = 3.0,
+    reference_session_epochs: np.ndarray | Sequence[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute strictly causal OLS-residualized next-session close-to-close crypto targets.
 
@@ -1523,31 +1661,99 @@ def compute_crypto_causal_targets(
       alpha is ever injected).
     """
     c = np.asarray(panel.close_p, dtype=np.float64)
+    bv_raw = getattr(panel, "base_vol", None)
+    bv = np.full_like(c, np.nan) if bv_raw is None else np.asarray(bv_raw, dtype=np.float64)
+    qv = np.asarray(panel.quote_vol, dtype=np.float64)
     src = np.asarray(panel.source_code, dtype=np.int8)
     n_t, n_c = c.shape
 
-    traded = np.isfinite(c) & (c > 0.0) & np.isfinite(panel.quote_vol) & (panel.quote_vol > 0.0)
+    # 7A-P0-3 + 8A-P0-1 + 8A-P1-2: Share exact traded mask with compute_crypto_causal_flags AND
+    # explicitly quarantine intervals touching out-of-range positive finite corrupt prints!
+    traded, px_valid, _ = _compute_crypto_traded_mask(c, bv, qv)
+    corrupt_px = np.isfinite(c) & (c > 0.0) & (~px_valid)
     c_prev = np.full_like(c, np.nan)
+    entry_traded = np.zeros_like(traded)
     if n_t > 1:
         c_prev[1:] = c[:-1]
+        entry_traded[1:] = traded[:-1]
 
-    ok_cc = traded & np.isfinite(c_prev) & (c_prev > 0.0)
-    r_cc = np.where(ok_cc, (c / np.where(ok_cc, c_prev, 1.0)) - 1.0, np.nan)
+    ok_cc = traded & entry_traded & np.isfinite(c_prev) & (c_prev > 0.0)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        r_cc = np.where(ok_cc, (c / np.where(ok_cc, c_prev, 1.0)) - 1.0, np.nan)
 
-    # Quarantine v11->1h clock-stitch transitions and impossible >300% single-session data glitches
+    # Quarantine v11->1h clock-stitch transitions, >300% glitches, -99.9%+ crash prints,
+    # overflowing/underflowing positive corrupt prints, and propagating corrupt bar `t+1`!
     quarantine = np.zeros((n_t, n_c), dtype=bool)
+    bad_cc = np.zeros((n_t, n_c), dtype=bool)
     if n_t > 1:
-        quarantine[:-1] |= (src[:-1] == 0) & (src[1:] > 0)
-        quarantine[:-1] |= np.isfinite(r_cc[1:]) & (np.abs(r_cc[1:]) > float(max_raw_abs_ret))
+        stitch = (src[:-1] == 0) & (src[1:] > 0)
+        glitch = ok_cc[1:] & (
+            (~np.isfinite(r_cc[1:]))
+            | (np.abs(r_cc[1:]) > float(max_raw_abs_ret))
+            | (r_cc[1:] <= -0.999)
+        )
+        corrupt_touch = corrupt_px[:-1] | corrupt_px[1:]
+        # 8A-P0-3: Quarantine multi-session calendar gaps BEFORE factor construction, OLS, and
+        # BTC 63-obs warm-up so a gapped Mon->Wed return NEVER enters factor/OLS/warm-up history!
+        gap_step = np.zeros(n_t - 1, dtype=bool)
+        ep_raw = getattr(panel, "session_epochs", None)
+        if ep_raw is not None:
+            se = np.asarray(ep_raw, dtype=np.int64).reshape(-1)
+            if se.size == n_t:
+                if reference_session_epochs is not None:
+                    ref_ep = np.asarray(reference_session_epochs, dtype=np.int64).reshape(-1)
+                    ref_pos = {int(d): i for i, d in enumerate(ref_ep.tolist())}
+                    for t_i in range(n_t - 1):
+                        p0 = ref_pos.get(int(se[t_i]), -1)
+                        p1 = ref_pos.get(int(se[t_i + 1]), -1)
+                        if p0 < 0 or p1 != p0 + 1:
+                            gap_step[t_i] = True
+                else:
+                    mkt_p = str(getattr(panel, "market", "CRYPTO")).strip().upper()
+                    if mkt_p == "CRYPTO":
+                        gap_step = se[1:] != (se[:-1] + 1)
+                    else:
+                        from mars_titan.v15.contracts.horizon_labels import (
+                            is_cn_a_share_holiday_date,
+                            is_us_nyse_holiday_date,
+                        )
+
+                        ep0 = dt.date(1970, 1, 1)
+                        hol_fn = (
+                            is_us_nyse_holiday_date
+                            if mkt_p == "US"
+                            else is_cn_a_share_holiday_date
+                        )
+                        for t_i in range(n_t - 1):
+                            d0 = int(se[t_i])
+                            d1 = int(se[t_i + 1])
+                            if d1 <= d0:
+                                gap_step[t_i] = True
+                            elif d1 - d0 > 1:
+                                for d_mid in range(d0 + 1, d1):
+                                    dt_mid = ep0 + dt.timedelta(days=d_mid)
+                                    if dt_mid.weekday() < 5 and not hol_fn(dt_mid):
+                                        gap_step[t_i] = True
+                                        break
+        quarantine[:-1] |= stitch | glitch | corrupt_touch | gap_step[:, None]
+        bad_cc[1:] |= stitch | glitch | corrupt_touch | gap_step[:, None]
+        # Propagate corrupt glitch bar `t+1` so it cannot be reused as entry for `t+1 -> t+2`
+        if n_t > 2:
+            quarantine[1:-1] |= glitch[:-1]
+            bad_cc[2:] |= glitch[:-1]
 
     # Build strictly causal crypto market factor f_crypto[t]
-    r_cl = np.where(ok_cc, np.clip(r_cc, -float(clip_factor_ret), float(clip_factor_ret)), 0.0)
-    cnt = ok_cc.sum(axis=1)
+    # 4A-P0-2 + 5A-P0-4: Exclude quarantined/overflowing glitches & clock stitches BEFORE clipping!
+    ok_factor = ok_cc & np.isfinite(r_cc) & (~bad_cc)
+    r_cl = np.where(
+        ok_factor, np.clip(r_cc, -float(clip_factor_ret), float(clip_factor_ret)), 0.0
+    )
+    cnt = ok_factor.sum(axis=1)
     ew_all = np.where(cnt > 0, r_cl.sum(axis=1) / np.maximum(cnt, 1), np.nan)
 
     btc_idx = panel.symbols.index("BTCUSDT") if "BTCUSDT" in panel.symbols else -1
     if btc_idx >= 0:
-        btc_ok = ok_cc[:, btc_idx]
+        btc_ok = ok_factor[:, btc_idx]
         btc_r = np.where(btc_ok, r_cl[:, btc_idx], np.nan)
         f_non_btc = np.where(
             cnt >= 5,
@@ -1562,7 +1768,7 @@ def compute_crypto_causal_targets(
         f_non_btc = ew_all
         ew_ex_btc = ew_all
 
-    # Vectorized causal OLS for all coins against f_non_btc (pass crypto max_raw_abs_ret=3.0!)
+    # Vectorized causal OLS for all coins against f_non_btc (P0-3: pass explicit traded_mask!)
     res_all = compute_causal_residual_targets_v14(
         c_prev,
         c,
@@ -1570,11 +1776,13 @@ def compute_crypto_causal_targets(
         history=history,
         minimum=minimum,
         quarantine_mask=quarantine,
+        traded_mask=traded,
         max_raw_abs_ret=max_raw_abs_ret,
     )
     target_y = res_all["target_y"].copy()
 
-    # Override BTCUSDT with leave-one-out EW residual (or raw tradable return when <5 coins)
+    # Override BTCUSDT with leave-one-out EW residual (>= 5 active coins) or unmodified raw
+    # tradable return (< 5 active coins, 4A-P0-1)!
     if btc_idx >= 0 and n_t > 1:
         res_btc_loo = compute_causal_residual_targets_v14(
             c_prev[:, btc_idx : btc_idx + 1],
@@ -1583,12 +1791,13 @@ def compute_crypto_causal_targets(
             history=history,
             minimum=minimum,
             quarantine_mask=quarantine[:, btc_idx : btc_idx + 1],
+            traded_mask=traded[:, btc_idx : btc_idx + 1],
             max_raw_abs_ret=max_raw_abs_ret,
         )["target_y"][:, 0]
         # Strictly tradable pre-Binance <5-coin fallback (2014-2017): NO trailing-mean (-mu_b)
         # subtraction, which would inject phantom alpha into future returns!
         r_b = r_cc[:, btc_idx]
-        b_fin = np.isfinite(r_b)
+        b_fin = np.isfinite(r_b) & (~bad_cc[:, btc_idx])
         cs_c = np.cumsum(b_fin.astype(np.float64))
         w_c = cs_c.copy()
         if n_t > history:
@@ -1597,13 +1806,22 @@ def compute_crypto_causal_targets(
         ok_early = (
             (cnt[:-1] < 5)
             & (w_c[:-1] >= float(minimum))
+            & traded[:-1, btc_idx]
+            & traded[1:, btc_idx]
             & np.isfinite(r_b[1:])
             & (~quarantine[:-1, btc_idx])
         )
         btc_early[:-1] = np.where(ok_early, r_b[1:], np.nan).astype(np.float32)
-        target_y[:, btc_idx] = np.where(np.isfinite(res_btc_loo), res_btc_loo, btc_early)
+        use_btc_loo = np.zeros(n_t, dtype=bool)
+        use_btc_loo[:-1] = (cnt[:-1] >= 5) & np.isfinite(res_btc_loo[:-1])
+        target_y[:, btc_idx] = np.where(use_btc_loo, res_btc_loo, btc_early)
 
-    target_valid_mask = traded & np.isfinite(target_y) & (~quarantine)
+    # P0-3: Require BOTH decision-day tradability (`traded[t]`) AND exit-day (`traded[t+1]`)
+    exit_traded = np.zeros_like(traded)
+    if n_t > 1:
+        exit_traded[:-1] = traded[1:]
+    target_valid_mask = traded & exit_traded & np.isfinite(target_y) & (~quarantine)
+    target_y = np.where(target_valid_mask, target_y, np.nan).astype(np.float32)
     return {
         "target_y": target_y.astype(np.float32),
         "target_valid_mask": target_valid_mask.astype(bool),
@@ -1674,12 +1892,8 @@ def compute_crypto_asset_derivs_v14(
     if n_t == 0 or n_c == 0:
         return feats, mask
 
-    traded = (
-        np.isfinite(panel.close_p)
-        & (panel.close_p > 0.0)
-        & np.isfinite(panel.quote_vol)
-        & (panel.quote_vol > 0.0)
-    )
+    # 10A-P1-2: Use shared _compute_crypto_traded_mask across all per-asset crypto blocks!
+    traded, _, _ = _compute_crypto_traded_mask(panel.close_p, panel.base_vol, panel.quote_vol)
 
     # 0. Funding carry z-score (21d causal)
     z_f, m_f = _causal_rolling_zscore_2d(
@@ -1826,6 +2040,7 @@ def compute_crypto_base_tensors(
     min_adv_usd: float = 100_000.0,
     target_history: int = 252,
     target_minimum: int = 63,
+    reference_session_epochs: np.ndarray | Sequence[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute all V14 base panel arrays for the crypto asset slice strictly causally (FP32).
 
@@ -1839,11 +2054,16 @@ def compute_crypto_base_tensors(
     h = np.asarray(panel.high_p, dtype=np.float32)
     lo = np.asarray(panel.low_p, dtype=np.float32)
     c = np.asarray(panel.close_p, dtype=np.float32)
-    v = np.nan_to_num(np.asarray(panel.base_vol, dtype=np.float32), nan=0.0)
 
     flags = compute_crypto_causal_flags(panel, min_adv_usd=min_adv_usd)
     traded_mask = flags["traded_mask"]
-    targets = compute_crypto_causal_targets(panel, history=target_history, minimum=target_minimum)
+    v = np.where(traded_mask, flags["vol_raw"], np.float32(0.0)).astype(np.float32)
+    targets = compute_crypto_causal_targets(
+        panel,
+        history=target_history,
+        minimum=target_minimum,
+        reference_session_epochs=reference_session_epochs,
+    )
 
     d2_asset_31 = np.zeros((n_t, n_c, 31), dtype=np.float32)
     d2_regime_18 = np.zeros((n_t, 18), dtype=np.float32)
@@ -1968,8 +2188,15 @@ def compute_crypto_base_tensors(
             )
             noise_purity_16[first_active:] = np_sub[off:]
 
-    # Causal log returns & 21d realized volatility
-    c_safe = np.where(np.isfinite(c) & (c > 1e-12), c, np.nan)
+    # Causal log returns & 21d realized volatility (9A-P1-6: align price floor to 1e-30!)
+    c_safe = np.where(
+        traded_mask
+        & np.isfinite(c)
+        & (c >= _MIN_VALID_CRYPTO_PX)
+        & (c <= _MAX_VALID_CRYPTO_PX),
+        c.astype(np.float64),
+        np.nan,
+    )
     log_c = np.log(c_safe)
     r1 = np.zeros((n_t, n_c), dtype=np.float32)
     r5 = np.zeros((n_t, n_c), dtype=np.float32)
@@ -2095,7 +2322,11 @@ def _rollup_hourly_to_4h_bars(
     v_sum = np.add.reduceat(np.maximum(v, 0.0), starts)
     qv_sum = np.add.reduceat(np.maximum(qv, 0.0), starts)
     c_end = c[ends - 1]
-    vw = np.where(v_sum > 1e-12, qv_sum / np.maximum(v_sum, 1e-12), c_end)
+    vw = np.where(
+        v_sum > _MIN_VALID_CRYPTO_PX,
+        qv_sum / np.maximum(v_sum, _MIN_VALID_CRYPTO_PX),
+        c_end,
+    )
     return {
         "si": si[starts],
         "ti": ti[starts],
@@ -2140,6 +2371,66 @@ def _period_available_epoch_unified(
             raise ValueError(f"unsupported macro tf {tf!r}")
         out[i] = (end_d - _EPOCH_DATE).days
     return out
+
+
+def _scale_prices_power_of_2(
+    o: np.ndarray,
+    h: np.ndarray,
+    lo: np.ndarray,
+    c: np.ndarray,
+    vw: np.ndarray | None = None,
+    *,
+    v: np.ndarray | None = None,
+    group_counts: np.ndarray | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Scale tiny positive OHLCV/VWAP prices (`< 1e-4`) up by exact power-of-2 `ldexp` (9A-P1-6).
+
+    Preserves every mantissa bit, all homogeneous ratios (`c/o`, `h/l`, `(c-vw)/span`,
+    and cross-bar `c[k]/c[k-1]` inside each group when `group_counts` is provided), AND
+    exact dollar volume `c_s * v_s == c * v` by scaling `v` inversely (`-shift`) when provided!
+    """
+    o64 = np.asarray(o, dtype=np.float64)
+    h64 = np.asarray(h, dtype=np.float64)
+    l64 = np.asarray(lo, dtype=np.float64)
+    c64 = np.asarray(c, dtype=np.float64)
+    vw64 = None if vw is None else np.asarray(vw, dtype=np.float64)
+    v64 = None if v is None else np.asarray(v, dtype=np.float64)
+    if c64.size == 0:
+        return o64, h64, l64, c64, vw64, v64
+    # 11A P1-4: Use inclusive >= _MIN_VALID_CRYPTO_PX matching _compute_crypto_traded_mask!
+    c_pos = np.where(np.isfinite(c64) & (c64 >= _MIN_VALID_CRYPTO_PX), c64, np.nan)
+    o_pos = np.where(np.isfinite(o64) & (o64 >= _MIN_VALID_CRYPTO_PX), o64, np.nan)
+    ref = np.where(np.isfinite(c_pos), c_pos, np.where(np.isfinite(o_pos), o_pos, 1.0))
+    if group_counts is not None and group_counts.size > 0:
+        starts_g = np.concatenate(([0], np.cumsum(group_counts)[:-1]))
+        ref_g = np.minimum.reduceat(ref, starts_g)
+        need_g = ref_g < 1e-4
+        if not bool(np.any(need_g)):
+            return o64, h64, l64, c64, vw64, v64
+        _, exp_g = np.frexp(np.where(need_g, ref_g, 1.0))
+        shift_g = np.where(need_g, np.maximum(0, -exp_g + 1), 0).astype(np.int32)
+        shift = np.repeat(shift_g, group_counts)
+    else:
+        need = ref < 1e-4
+        if not bool(np.any(need)):
+            return o64, h64, l64, c64, vw64, v64
+        _, exp_r = np.frexp(np.where(need, ref, 1.0))
+        shift = np.where(need, np.maximum(0, -exp_r + 1), 0).astype(np.int32)
+    return (
+        np.ldexp(o64, shift),
+        np.ldexp(h64, shift),
+        np.ldexp(l64, shift),
+        np.ldexp(c64, shift),
+        None if vw64 is None else np.ldexp(vw64, shift),
+        None if v64 is None else np.ldexp(v64, -shift),
+    )
 
 
 def _aggregate_crypto_period_bars(
@@ -2201,7 +2492,8 @@ def _aggregate_crypto_period_bars(
             has_relv = np.isfinite(relv_s) & (relv_s > 0.0)
             relv_tot = float(relv_s[has_relv].sum()) if bool(has_relv.any()) else math.nan
             if sel.size >= 2:
-                lr = np.clip(np.log(c_s[1:] / np.maximum(c_s[:-1], 1e-12)), -2.0, 2.0)
+                c_s_safe = np.maximum(c_s, _MIN_VALID_CRYPTO_PX)
+                lr = np.clip(np.log(c_s_safe[1:] / c_s_safe[:-1]), -2.0, 2.0)
                 rvar = float(np.sum(lr * lr))
                 rv = math.sqrt(max(rvar, 0.0))
                 bvar = (
@@ -2254,29 +2546,40 @@ def _aggregate_crypto_period_bars(
         dd_arr = np.empty(m_p, dtype=np.float64)
         for k in range(m_p):
             pk = float(arr_h[max(0, k - 3) : k + 1].max())
-            dd_arr[k] = max((pk - arr_c[k]) / max(pk, 1e-8), 0.0)
+            dd_arr[k] = max((pk - arr_c[k]) / max(pk, _MIN_VALID_CRYPTO_PX), 0.0)
+        arr_c_safe = np.maximum(arr_c, _MIN_VALID_CRYPTO_PX)
+        arr_o_safe = np.maximum(arr_o, _MIN_VALID_CRYPTO_PX)
         p_rets = np.full(m_p, np.nan, dtype=np.float64)
-        p_rets[0] = math.log(max(arr_c[0], 1e-8) / max(arr_o[0], 1e-8))
+        p_rets[0] = math.log(arr_c_safe[0] / arr_o_safe[0])
         if m_p > 1:
-            p_rets[1:] = np.clip(np.log(arr_c[1:] / np.maximum(arr_c[:-1], 1e-8)), -2.0, 2.0)
+            p_rets[1:] = np.clip(np.log(arr_c_safe[1:] / arr_c_safe[:-1]), -2.0, 2.0)
         vr_p = compute_causal_rolling_vr_q4(p_rets, window=16, q=4, min_obs=6)
 
+        arr_vw = np.where(
+            np.isfinite(arr_rdv) & (arr_rdv > 0.0) & (arr_v > _MIN_VALID_CRYPTO_PX),
+            arr_rdv / np.maximum(arr_v, _MIN_VALID_CRYPTO_PX),
+            np.nan,
+        )
+        so_p, sh_p, sl_p, sc_p, svw_p, sv_p = _scale_prices_power_of_2(
+            arr_o, arr_h, arr_l, arr_c, arr_vw, v=arr_v
+        )
         feats_p = _microstructure_block(
             tf,
-            arr_o,
-            arr_h,
-            arr_l,
-            arr_c,
-            arr_v,
+            so_p,
+            sh_p,
+            sl_p,
+            sc_p,
+            sv_p if sv_p is not None else arr_v,
             arr_rv,
             n_bars=arr_ntd,
             bipower_var=arr_bvar,
             realized_var=arr_rvar,
+            vwap=svw_p,
             vr_hurst=vr_p,
             trailing_dd=dd_arr,
             sub_entropy=arr_ent,
         )
-        lr_p = _safe_clip(np.log(np.maximum(arr_c, 1e-8) / np.maximum(arr_o, 1e-8)), -5.0, 5.0)
+        lr_p = _safe_clip(np.log(arr_c_safe / arr_o_safe), -5.0, 5.0)
         ami_val, _ = compute_unadjusted_amihud(
             lr_p, arr_rdv, fallback_rel_vol=arr_relv, clip_hi=12.0
         )
@@ -2326,14 +2629,16 @@ def compute_crypto_intraday_10tf_v2(
     v_d = np.nan_to_num(np.asarray(panel.base_vol, dtype=np.float64), nan=0.0)
     rdv = np.asarray(panel.quote_vol, dtype=np.float64)
     rel_vol = _trailing_relative_volume(v_d)
-    valid_d = (
-        np.isfinite(c_d)
-        & (c_d > 0.0)
-        & np.isfinite(o_d)
-        & (o_d > 0.0)
-        & np.isfinite(rdv)
-        & (rdv > 0)
-    )
+    # 10A-P1-2: Enforce shared _compute_crypto_traded_mask (base_vol > 0 & qv <= 1e30)
+    traded_d, _, _ = _compute_crypto_traded_mask(c_d, v_d, rdv)
+    valid_d = traded_d & np.isfinite(o_d) & (o_d > 0.0)
+    # Mask untraded sessions to NaN/0.0 so macro TFs (1w/1mo/1y) never aggregate untraded bars!
+    o_d_tr = np.where(valid_d, o_d, np.nan)
+    h_d_tr = np.where(valid_d, h_d, np.nan)
+    l_d_tr = np.where(valid_d, l_d, np.nan)
+    c_d_tr = np.where(valid_d, c_d, np.nan)
+    v_d_tr = np.where(valid_d, v_d, 0.0)
+    rdv_tr = np.where(valid_d, rdv, 0.0)
     exp_map = (
         CRYPTO_EXPECTED_BARS_PER_TF if mkt == "CRYPTO" else EXPECTED_BARS_PER_TF_BY_MARKET[mkt]
     )
@@ -2358,26 +2663,39 @@ def compute_crypto_intraday_10tf_v2(
     si_d, ti_d = np.nonzero(valid_d)
     if si_d.size:
         vw_d = np.where(
-            v_d[si_d, ti_d] > 1e-12,
-            rdv[si_d, ti_d] / np.maximum(v_d[si_d, ti_d], 1e-12),
+            v_d[si_d, ti_d] > _MIN_VALID_CRYPTO_PX,
+            rdv[si_d, ti_d] / np.maximum(v_d[si_d, ti_d], _MIN_VALID_CRYPTO_PX),
             c_d[si_d, ti_d],
         )
         rv_in = panel.rv_1h[si_d, ti_d]
-        f1d = _microstructure_block(
-            "1d",
+        so_1d, sh_1d, sl_1d, sc_1d, svw_1d, sv_1d = _scale_prices_power_of_2(
             o_d[si_d, ti_d],
             h_d[si_d, ti_d],
             l_d[si_d, ti_d],
             c_d[si_d, ti_d],
-            v_d[si_d, ti_d],
+            vw_d,
+            v=v_d[si_d, ti_d],
+        )
+        f1d = _microstructure_block(
+            "1d",
+            so_1d,
+            sh_1d,
+            sl_1d,
+            sc_1d,
+            sv_1d if sv_1d is not None else v_d[si_d, ti_d],
             rv_in,
             n_bars=1.0,
-            vwap=vw_d,
+            vwap=svw_1d,
             vr_hurst=vr_1d[si_d, ti_d],
             sub_entropy=ent_1d[si_d, ti_d],
         )
         co_lr_1d = _safe_clip(
-            np.log(np.maximum(c_d[si_d, ti_d], 1e-8) / np.maximum(o_d[si_d, ti_d], 1e-8)), -5.0, 5.0
+            np.log(
+                np.maximum(c_d[si_d, ti_d], _MIN_VALID_CRYPTO_PX)
+                / np.maximum(o_d[si_d, ti_d], _MIN_VALID_CRYPTO_PX)
+            ),
+            -5.0,
+            5.0,
         )
         ami_1d, _ = compute_unadjusted_amihud(
             co_lr_1d, rdv[si_d, ti_d], fallback_rel_vol=rel_vol[si_d, ti_d], clip_hi=12.0
@@ -2416,7 +2734,11 @@ def compute_crypto_intraday_10tf_v2(
     obs1d_grid = mask[:, :, IDX_1D] > 0
     for tf in MACRO_TIMEFRAMES:
         tf_idx = TIMEFRAMES_10.index(tf)
-        fm, mm = _aggregate_crypto_period_bars(tf, se, o_d, h_d, l_d, c_d, v_d, rdv, rel_vol, mkt)
+        fm, mm = _aggregate_crypto_period_bars(
+            tf, se, o_d_tr, h_d_tr, l_d_tr, c_d_tr, v_d_tr, rdv_tr, rel_vol, mkt
+        )
+        # 10A-P1-2: Gate macro TF publication strictly on traded_d so untraded rows stay mask=0!
+        mm &= traded_d.astype(np.uint8)
         sel_s, sel_a = np.nonzero(mm > 0)
         if sel_s.size:
             f_cells = fm[sel_s, sel_a].copy()
@@ -2445,7 +2767,11 @@ def compute_crypto_intraday_10tf_v2(
                 "l": np.asarray(hb["l"], dtype=np.float64),
                 "c": b1h_c,
                 "v": b1h_v,
-                "vw": np.where(b1h_v > 1e-12, b1h_qv / np.maximum(b1h_v, 1e-12), b1h_c),
+                "vw": np.where(
+                    b1h_v > _MIN_VALID_CRYPTO_PX,
+                    b1h_qv / np.maximum(b1h_v, _MIN_VALID_CRYPTO_PX),
+                    b1h_c,
+                ),
             },
             "4h": _rollup_hourly_to_4h_bars(hb, cutoffs_ms),
         }
@@ -2455,21 +2781,37 @@ def compute_crypto_intraday_10tf_v2(
             b_si, b_ti = bars["si"], bars["ti"]
             if b_si.size == 0:
                 continue
+            # 10A-P1-2: Filter hourly/4h bars strictly to traded_d sessions!
+            keep_tr = traded_d[b_si, b_ti]
+            if not bool(keep_tr.all()):
+                if not bool(keep_tr.any()):
+                    continue
+                bars = {k_b: v_b[keep_tr] for k_b, v_b in bars.items()}
+                b_si, b_ti = bars["si"], bars["ti"]
             new_g = np.ones(b_si.size, dtype=bool)
             new_g[1:] = (b_ti[1:] != b_ti[:-1]) | (b_si[1:] != b_si[:-1])
             starts = np.flatnonzero(new_g)
             ends = np.concatenate((starts[1:], [b_si.size]))
             counts = ends - starts
             g_si, g_ti = b_si[starts], b_ti[starts]
-            f_tf = aggregate_intraday_groups(
-                tf,
-                counts,
+            so_g, sh_g, sl_g, sc_g, svw_g, sv_g = _scale_prices_power_of_2(
                 bars["o"],
                 bars["h"],
                 bars["l"],
                 bars["c"],
-                bars["v"],
                 bars["vw"],
+                v=bars["v"],
+                group_counts=counts,
+            )
+            f_tf = aggregate_intraday_groups(
+                tf,
+                counts,
+                so_g,
+                sh_g,
+                sl_g,
+                sc_g,
+                sv_g if sv_g is not None else bars["v"],
+                svw_g,
             )
             # Fix n==2 jump proxy
             need_j2 = counts == 2
@@ -2497,7 +2839,10 @@ def compute_crypto_intraday_10tf_v2(
                 if ba.size < 6:
                     continue
                 r_a = np.clip(
-                    np.log(np.maximum(bars["c"][ba], 1e-8) / np.maximum(bars["o"][ba], 1e-8)),
+                    np.log(
+                        np.maximum(bars["c"][ba], _MIN_VALID_CRYPTO_PX)
+                        / np.maximum(bars["o"][ba], _MIN_VALID_CRYPTO_PX)
+                    ),
                     -2.0,
                     2.0,
                 )
@@ -2574,6 +2919,22 @@ def compute_crypto_intraday_traj_v2(
     v = np.asarray(hb["v"], dtype=np.float64)
     qv = np.asarray(hb["qv"], dtype=np.float64)
 
+    # 10A-P1-2: Gate trajectory slices strictly to traded sessions!
+    traded_d, _, _ = _compute_crypto_traded_mask(panel.close_p, panel.base_vol, panel.quote_vol)
+    keep_tr = traded_d[si, ti]
+    if not bool(keep_tr.any()):
+        return feats, mask
+    if not bool(keep_tr.all()):
+        si, ti, ts = si[keep_tr], ti[keep_tr], ts[keep_tr]
+        o, h, lo, c, v, qv = (
+            o[keep_tr],
+            h[keep_tr],
+            lo[keep_tr],
+            c[keep_tr],
+            v[keep_tr],
+            qv[keep_tr],
+        )
+
     rel_hr = np.clip((ts - (cutoffs_ms[si] - MS_PER_DAY)) // MS_PER_HOUR, 0, 23)
     sl_idx = np.clip((rel_hr * s_cnt) // 24, 0, s_cnt - 1).astype(np.int64)
 
@@ -2596,7 +2957,11 @@ def compute_crypto_intraday_traj_v2(
     s_c = c[en_sl - 1]
     s_v = np.add.reduceat(np.maximum(v, 0.0), st_sl)
     s_qv = np.add.reduceat(np.maximum(qv, 0.0), st_sl)
-    s_vw = np.where(s_v > 1e-12, s_qv / np.maximum(s_v, 1e-12), s_c)
+    s_vw = np.where(
+        s_v > _MIN_VALID_CRYPTO_PX,
+        s_qv / np.maximum(s_v, _MIN_VALID_CRYPTO_PX),
+        s_c,
+    )
 
     # Group consecutive slices per (ti, si) session
     new_sess = np.ones(s_si.size, dtype=bool)
@@ -2605,7 +2970,13 @@ def compute_crypto_intraday_traj_v2(
     en_sess = np.concatenate((st_sess[1:], [s_si.size]))
     counts = en_sess - st_sess
 
-    traj_rows = trajectory_slices(s_cnt, counts, s_o, s_h, s_l, s_c, s_v, s_vw)
+    # 9A-P1-6: Power-of-2 per-session scaling preserves exact slice ratios for 1e-15..2e-15 coins!
+    so_t, sh_t, sl_t, sc_t, svw_t, sv_t = _scale_prices_power_of_2(
+        s_o, s_h, s_l, s_c, s_vw, v=s_v, group_counts=counts
+    )
+    traj_rows = trajectory_slices(
+        s_cnt, counts, so_t, sh_t, sl_t, sc_t, sv_t if sv_t is not None else s_v, svw_t
+    )
     traj_rows = np.nan_to_num(traj_rows, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     feats[s_si, s_ti, s_slot, :] = traj_rows
     mask[s_si, s_ti, s_slot] = 1
@@ -2631,12 +3002,8 @@ def compute_crypto_per_asset_blocks(
     mkt_q = "US" if panel.market == "CRYPTO" else panel.market
     n_t, n_c = panel.n_sessions, panel.n_assets
     dev_str = str(_resolve_torch_device(device))
-    traded = (
-        np.isfinite(panel.close_p)
-        & (panel.close_p > 0.0)
-        & np.isfinite(panel.quote_vol)
-        & (panel.quote_vol > 0.0)
-    )
+    # 10A-P1-2: Shared traded predicate across all 5 crypto per-asset feature blocks!
+    traded, _, _ = _compute_crypto_traded_mask(panel.close_p, panel.base_vol, panel.quote_vol)
     active_days = np.flatnonzero(traded.any(axis=1))
     q34_f = np.zeros((n_t, n_c, len(QUANT34_FEATURE_NAMES)), dtype=np.float32)
     q34_m = np.zeros((n_t, n_c, len(QUANT34_FEATURE_NAMES)), dtype=np.uint8)
@@ -2648,36 +3015,74 @@ def compute_crypto_per_asset_blocks(
         # 320-session leading NaN/zero pad keeps all <=252d rolling windows bit-identical
         t_pad = max(0, first_active - 320)
         off = first_active - t_pad
-        v_pad = np.nan_to_num(panel.base_vol[t_pad:], nan=0.0)
+        tr_pad = traded[t_pad:]
+        o_pad = np.where(tr_pad, panel.open_p[t_pad:], np.nan)
+        h_pad = np.where(tr_pad, panel.high_p[t_pad:], np.nan)
+        l_pad = np.where(tr_pad, panel.low_p[t_pad:], np.nan)
+        c_pad = np.where(tr_pad, panel.close_p[t_pad:], np.nan)
+        v_pad = np.where(tr_pad, np.nan_to_num(panel.base_vol[t_pad:], nan=0.0), 0.0)
+        qv_pad = np.where(tr_pad, np.nan_to_num(panel.quote_vol[t_pad:], nan=0.0), 0.0)
+        # 11A P1-4: Strictly causal per-asset power-of-2 OHLC + volume conditioning for quant34_v2
+        # using ONLY each asset's first valid bar (ZERO lookahead, exact mantissa preservation,
+        # raw_dollar_vol=qv_pad untouched!). Prevents low-price/extreme-vol clamps in quant34_v2
+        # across [1e-30, 1e30] for BOTH moderate base_vol (e.g. 1e3) and physical base_vol (1e28).
+        o_q34 = o_pad.copy()
+        h_q34 = h_pad.copy()
+        l_q34 = l_pad.copy()
+        c_q34 = c_pad.copy()
+        v_q34 = v_pad.copy()
+        for a_idx in range(n_c):
+            vc_a = np.isfinite(c_pad[:, a_idx]) & (c_pad[:, a_idx] >= _MIN_VALID_CRYPTO_PX)
+            if not bool(vc_a.any()):
+                continue
+            c0_a = float(c_pad[int(np.argmax(vc_a)), a_idx])
+            if c0_a < 1e-4 or c0_a > 1e8:
+                p_sh = int(-np.frexp(c0_a)[1] + 1)
+                o_q34[:, a_idx] = np.ldexp(o_q34[:, a_idx], p_sh)
+                h_q34[:, a_idx] = np.ldexp(h_q34[:, a_idx], p_sh)
+                l_q34[:, a_idx] = np.ldexp(l_q34[:, a_idx], p_sh)
+                c_q34[:, a_idx] = np.ldexp(c_q34[:, a_idx], p_sh)
+                c0_s = float(np.ldexp(c0_a, p_sh))
+            else:
+                c0_s = c0_a
+            vv_a = np.isfinite(v_pad[:, a_idx]) & (v_pad[:, a_idx] > 0.0)
+            if bool(vv_a.any()):
+                v0_a = float(v_pad[int(np.argmax(vv_a)), a_idx])
+                eff_v0 = v0_a * (c0_s / 100.0)
+                if math.isfinite(eff_v0) and eff_v0 > 0.0 and (eff_v0 < 1e2 or eff_v0 > 1e10):
+                    v_sh = int(18 - np.frexp(eff_v0)[1])
+                    v_q34[:, a_idx] = np.ldexp(v_q34[:, a_idx], v_sh)
         panel_dict = {
-            "open": panel.open_p[t_pad:],
-            "high": panel.high_p[t_pad:],
-            "low": panel.low_p[t_pad:],
-            "close": panel.close_p[t_pad:],
-            "volume": v_pad,
+            "open": o_q34,
+            "high": h_q34,
+            "low": l_q34,
+            "close": c_q34,
+            "volume": v_q34,
         }
         q34_sub_f, q34_sub_m = compute_quant34_v2(
             panel_dict,
             market=mkt_q,
-            raw_dollar_vol=panel.quote_vol[t_pad:],
+            raw_dollar_vol=qv_pad,
             asset_chunk=128,
         )
         q34_f[first_active:] = q34_sub_f[off:]
         q34_m[first_active:] = q34_sub_m[off:]
+        q34_m &= traded[:, :, None].astype(np.uint8)
+        q34_f = np.where(q34_m > 0, q34_f, np.float32(0.0)).astype(np.float32)
 
         # Causal 6-factor returns constructed strictly from the crypto cross-section
         crypto_fac6 = build_causal_panel_factors_6(
-            panel.close_p[t_pad:],
-            panel.quote_vol[t_pad:],
+            c_pad,
+            qv_pad,
         )
         ta_sub_f, ta_sub_m = compute_ta_stat_factor_v14(
-            panel.open_p[t_pad:],
-            panel.high_p[t_pad:],
-            panel.low_p[t_pad:],
-            panel.close_p[t_pad:],
+            o_pad,
+            h_pad,
+            l_pad,
+            c_pad,
             v_pad,
-            dollar_vol=panel.quote_vol[t_pad:],
-            raw_close=panel.close_p[t_pad:],
+            dollar_vol=qv_pad,
+            raw_close=c_pad,
             session_epochs=panel.session_epochs[t_pad:],
             factor_returns=crypto_fac6,
             device=dev_str,
@@ -2686,6 +3091,8 @@ def compute_crypto_per_asset_blocks(
         )
         ta_f[first_active:] = ta_sub_f[off:]
         ta_m[first_active:] = ta_sub_m[off:]
+        ta_m &= traded[:, :, None].astype(np.uint8)
+        ta_f = np.where(ta_m > 0, ta_f, np.float32(0.0)).astype(np.float32)
 
     tf10_f, tf10_m = compute_crypto_intraday_10tf_v2(
         panel, dst_aware=dst_aware, respect_us_early_close=respect_us_early_close
@@ -2710,6 +3117,7 @@ def write_crypto_overlay_csr_blocks(
     panel: UnifiedCryptoPanel,
     block_tensors: Mapping[str, tuple[np.ndarray, np.ndarray]],
     overlay_subdir: str = "crypto_overlay",
+    derivs_subdir: str = CRYPTO_ASSET_DERIVS_BLOCK_NAME,
     allow_dead_on_crypto_overlay: bool = True,
     allow_dead_on_derivs: bool = False,
 ) -> dict[str, dict[str, Any]]:
@@ -2762,7 +3170,7 @@ def write_crypto_overlay_csr_blocks(
     if CRYPTO_ASSET_DERIVS_BLOCK_NAME in block_tensors:
         df, dm = block_tensors[CRYPTO_ASSET_DERIVS_BLOCK_NAME]
         manifests[CRYPTO_ASSET_DERIVS_BLOCK_NAME] = write_crypto_asset_derivs_csr(
-            b_root / CRYPTO_ASSET_DERIVS_BLOCK_NAME,
+            b_root / derivs_subdir,
             features=df,
             mask=dm,
             session_epochs=se,

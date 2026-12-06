@@ -188,6 +188,22 @@ class CenturyTapeConfig:
     bridge_max_raw_anchor_gap_days: int = 10
     beta_hedge_targets: bool = False
     cut_date: str | None = None
+    # V15 PIT fix (P0-7 & 5A-P1-3): Shiller's workbook (`ie_data.xls`) carries revised historical
+    # series (interpolated quarterly earnings + revised CPI/prices). Default keeps exact legacy V14
+    # builder compatibility (`shiller_cape_pit_lag_months=1`, `include_revised_shiller_proxy=True`,
+    # explicitly tagged `shiller_cape_strict_pit_eligible=False`). Use
+    # `CenturyTapeConfig.v15_strict_pit()` for strict V15 PIT (`lag_months=4 >= 120d` & excluded).
+    shiller_cape_pit_lag_months: int = 1
+    include_revised_shiller_proxy: bool = True
+
+    @classmethod
+    def v15_strict_pit(cls, *, cut_date: str | None = None) -> CenturyTapeConfig:
+        """Strict V15 PIT config: zeroes revised Shiller CAPE proxy at century build time."""
+        return cls(
+            cut_date=cut_date,
+            shiller_cape_pit_lag_months=4,
+            include_revised_shiller_proxy=False,
+        )
 
     @classmethod
     def reference(cls, *, cut_date: str | None = None) -> CenturyTapeConfig:
@@ -200,6 +216,8 @@ class CenturyTapeConfig:
             bridge=False,
             beta_hedge_targets=False,
             cut_date=cut_date,
+            shiller_cape_pit_lag_months=1,
+            include_revised_shiller_proxy=True,
         )
 
     @property
@@ -901,8 +919,38 @@ def _rows_up_to(tb: pa.Table, date_cols: Sequence[str], limit: str) -> pa.Chunke
     return mask
 
 
+SHILLER_CAPE_MIN_PIT_LAG_DAYS: int = 120
+
+
+def shiller_cape_availability_dates(
+    month_str_series: pd.Series,
+    lag_months: int = 4,
+) -> pd.Series:
+    """Compute Shiller CAPE PIT availability timestamps (§16.4: ``month_end(M) + 120d``).
+
+    Default ``lag_months=4`` enforces ``>= 120`` calendar days strictly AFTER ``month_end(M)``
+    (e.g., ``2023-08`` -> ``2023-08-31 + 120d = 2023-12-29``; ``2023-09`` -> ``2024-01-28``),
+    preventing lookahead from Shiller's linear interpolation of quarterly corporate earnings.
+    Legacy ``lag_months=1`` is allowed solely for ``CenturyTapeConfig.reference()`` v10 parity.
+    """
+    month_start = pd.to_datetime(month_str_series.astype(str).str.slice(0, 7) + "-01")
+    lag_m = int(lag_months)
+    if lag_m <= 1:
+        return month_start + pd.offsets.MonthBegin(1)
+    month_end = month_start + pd.offsets.MonthEnd(0)
+    min_days = max(SHILLER_CAPE_MIN_PIT_LAG_DAYS, 30 * lag_m)
+    return month_end + pd.Timedelta(days=min_days)
+
+
 def _regime_frame(
-    dates_sorted: list[str], lake_v10_dir: Path, mkt: str, stats: dict[str, Any], stage_parent: Path
+    dates_sorted: list[str],
+    lake_v10_dir: Path,
+    mkt: str,
+    stats: dict[str, Any],
+    stage_parent: Path,
+    *,
+    shiller_cape_pit_lag_months: int = 1,
+    include_revised_shiller_proxy: bool = True,
 ) -> pd.DataFrame:
     """Regime and macro features by date with the reference functions, fed sealed copies.
 
@@ -927,16 +975,26 @@ def _regime_frame(
             pq.write_table(kept, dst)
             sealed[rel] = {"rows": int(tb.num_rows), "rows_kept": int(kept.num_rows)}
         macro_reg, _ = _load_v10_regime_features(dates_sorted, stage, mkt)
-    # Shiller CAPE (1871+) and FRED AAA/BAA credit spread (1919+) with a strict +1 month
-    # publication lag (the value of month M becomes available on the first day of M+1).
+    # Shiller CAPE (1871+): excluded (zeroed) by default under strict PIT (P0-7);
+    # when opted in via include_revised_shiller_proxy=True, enforces +4M (>= 120d) lag
+    # (reference() uses +1M). FRED AAA/BAA credit spread (1919+) uses +1M publication lag.
     sh_p = cent_root / "US" / "century_macro_1871" / "shiller_ie_data_1871.parquet"
     sh_cape = np.zeros(len(dates_sorted), dtype=np.float32)
-    if sh_p.exists():
+    if include_revised_shiller_proxy and sh_p.exists():
         sh_df = _read_sealed(sh_p, ["date", "cape"], "date", limit[:7], inclusive=True)
-        sh_df["avail"] = pd.to_datetime(sh_df["date"] + "-01") + pd.offsets.MonthBegin(1)
+        sh_df["avail"] = shiller_cape_availability_dates(
+            sh_df["date"], lag_months=shiller_cape_pit_lag_months
+        )
         sh_cape = causal_expanding_zscore_1d(
             _align_asof_series_to_dates(dates_sorted, sh_df, "avail", "cape")
         )
+    stats["shiller_cape_pit_lag_months"] = int(shiller_cape_pit_lag_months)
+    stats["shiller_cape_min_lag_days_from_month_end"] = (
+        SHILLER_CAPE_MIN_PIT_LAG_DAYS if int(shiller_cape_pit_lag_months) >= 4 else 1
+    )
+    stats["shiller_cape_provenance"] = "REVISED_HISTORICAL_PROXY"
+    stats["shiller_cape_strict_pit_eligible"] = False
+    stats["shiller_cape_excluded_strict_pit"] = not bool(include_revised_shiller_proxy)
     cred_spread = np.zeros(len(dates_sorted), dtype=np.float32)
     aaa_p = cent_root / "US" / "century_macro_1871" / "fred_AAA.parquet"
     baa_p = cent_root / "US" / "century_macro_1871" / "fred_BAA.parquet"
@@ -1318,7 +1376,15 @@ def build_century_tape_v13(
 
     # Attach strictly causal Century Macro / Policy / GPR features by date
     dates_sorted = sorted(comb["date"].unique().tolist())
-    reg_df = _regime_frame(dates_sorted, lake_v10_dir, mkt, stats, out_dir)
+    reg_df = _regime_frame(
+        dates_sorted,
+        lake_v10_dir,
+        mkt,
+        stats,
+        out_dir,
+        shiller_cape_pit_lag_months=cfg.shiller_cape_pit_lag_months,
+        include_revised_shiller_proxy=cfg.include_revised_shiller_proxy,
+    )
     comb = comb.merge(reg_df, on="date", how="left")
     era_name = "century_pre2000" if cut_date == "2000-01-01" else "century_pre2006"
     if cfg.bridge:

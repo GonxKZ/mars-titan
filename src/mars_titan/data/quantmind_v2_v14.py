@@ -1427,6 +1427,10 @@ def compute_quantmind_v2_csr(
     ewma_decay: float = 0.70,
     smooth_bound: float = 8.0,
     respect_us_early_close: bool = True,
+    source_scoped_flood_quarantine: bool = False,
+    max_fanout_tickers_per_headline: int = 5,
+    emit_dual_mask: bool = False,
+    use_asinh_compression: bool = False,
 ) -> QuantMindV2CSR:
     """Compute 24-channel causal ``quantmind_v2`` directly into sparse CSR (observed-only!).
 
@@ -1457,6 +1461,8 @@ def compute_quantmind_v2_csr(
     n_mapped_macro = 0
     n_out_of_range = 0
     n_flood_dropped = 0
+    n_events_quarantined = 0
+    n_primaries_preserved_in_flood = 0
 
     for ev in events:
         s_idx = assign_causal_session_index(
@@ -1487,21 +1493,94 @@ def compute_quantmind_v2_csr(
         by_asset.setdefault(aid, {}).setdefault(s_idx, []).append(ev)
         n_mapped_asset += 1
 
-    # Optional per-(ticker, session) flood guard
+    # V15 surgical fix: Source-scoped fan-out & burst quarantine preserving protected primaries
+    # (Benzinga, SEC 8-K, earnings, CNINFO, FOMC) instead of destructive `del sess_map[s_idx]`!
     if max_events_per_ticker_day is not None and int(max_events_per_ticker_day) > 0:
         cap = int(max_events_per_ticker_day)
-        for aid in list(by_asset):
-            sess_map = by_asset[aid]
-            for s_idx in list(sess_map):
-                if len(sess_map[s_idx]) > cap:
-                    n_flood_dropped += len(sess_map[s_idx])
-                    del sess_map[s_idx]
-            if not sess_map:
-                del by_asset[aid]
+        if source_scoped_flood_quarantine:
+            from mars_titan.v15.data_pipeline.quantmind_causal_v15 import (
+                PRIMARY_PROTECTED_SOURCES,
+                normalize_headline,
+            )
+
+            # Group by session first, then filter strictly ONLINE / CAUSALLY in chronological
+            # arrival order (7A-P1-6: adding a 6th later ticker NEVER retroactively reverses the
+            # first 5 admitted copies of a headline!).
+            by_session: dict[int, dict[int, list[NewsEventV2]]] = {}
+            for aid, sess_map in by_asset.items():
+                for s_idx, evs in sess_map.items():
+                    by_session.setdefault(s_idx, {})[aid] = evs
+
+            rebuilt: dict[int, dict[int, list[NewsEventV2]]] = {}
+            for s_idx, asset_buckets in by_session.items():
+                # 1. Preserve ALL protected primaries unconditionally (zero collateral loss!).
+                prot_by_aid: dict[int, list[NewsEventV2]] = {}
+                sec_stream: list[tuple[int, int, int, str, NewsEventV2]] = []
+                seq_i = 0
+                for aid, evs in asset_buckets.items():
+                    over_cap = len(evs) > cap
+                    for ev in evs:
+                        src_l = ev.source.strip().lower()
+                        is_prot = bool(
+                            ev.is_filing
+                            or src_l in PRIMARY_PROTECTED_SOURCES
+                            or ev.source in _FILING_SOURCES
+                        )
+                        if is_prot:
+                            prot_by_aid.setdefault(aid, []).append(ev)
+                            if over_cap:
+                                n_primaries_preserved_in_flood += 1
+                        else:
+                            sec_stream.append((int(ev.timestamp_us), aid, seq_i, src_l, ev))
+                            seq_i += 1
+
+                # 2. Online chronological pass over secondary events (NEVER retroactive!)
+                sec_stream.sort(key=lambda item: (item[0], item[1], item[2]))
+                hl_seen_aids: dict[str, set[int]] = {}
+                seen_nh_by_aid_src: dict[tuple[int, str], set[str]] = {}
+                raw_cnt_by_aid: dict[int, int] = {}
+                kept_cnt_by_aid_src: dict[tuple[int, str], int] = {}
+                sec_kept_by_aid: dict[int, list[NewsEventV2]] = {}
+                for _ts, aid, _seq, src_l, ev in sec_stream:
+                    raw_cnt_by_aid[aid] = raw_cnt_by_aid.get(aid, 0) + 1
+                    nh = normalize_headline(ev.headline)
+                    seen_aids = hl_seen_aids.setdefault(nh, set())
+                    if aid not in seen_aids and len(seen_aids) >= max_fanout_tickers_per_headline:
+                        n_events_quarantined += 1
+                        continue
+                    seen_aids.add(aid)
+
+                    key_as = (aid, src_l)
+                    seen_nh = seen_nh_by_aid_src.setdefault(key_as, set())
+                    cur_cnt = kept_cnt_by_aid_src.get(key_as, 0)
+                    if cur_cnt >= cap:
+                        n_events_quarantined += 1
+                        continue
+                    if raw_cnt_by_aid[aid] > cap and nh in seen_nh:
+                        n_events_quarantined += 1
+                        continue
+                    seen_nh.add(nh)
+                    kept_cnt_by_aid_src[key_as] = cur_cnt + 1
+                    sec_kept_by_aid.setdefault(aid, []).append(ev)
+
+                for aid in asset_buckets:
+                    combined = prot_by_aid.get(aid, []) + sec_kept_by_aid.get(aid, [])
+                    if combined:
+                        rebuilt.setdefault(aid, {})[s_idx] = combined
+            by_asset = rebuilt
+        else:
+            for aid in list(by_asset):
+                sess_map = by_asset[aid]
+                for s_idx in list(sess_map):
+                    if len(sess_map[s_idx]) > cap:
+                        n_flood_dropped += len(sess_map[s_idx])
+                        del sess_map[s_idx]
+                if not sess_map:
+                    del by_asset[aid]
 
     # 2. Compute 24 causal channels sparsely per asset (O(active_events) memory & time!)
-    # Store rows grouped by session_idx -> list of (asset_id, feat_vec_24)
-    rows_by_session: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(t_len)]
+    # Store rows grouped by session_idx -> list of (asset_id, feat_vec_24, is_event_day)
+    rows_by_session: list[list[tuple[int, np.ndarray, int]]] = [[] for _ in range(t_len)]
     lam_1 = 0.5
     lam_5 = math.exp(-math.log(2.0) / 5.0)
     lam_21 = math.exp(-math.log(2.0) / 21.0)
@@ -1511,6 +1590,8 @@ def compute_quantmind_v2_csr(
     def _smooth(x: float) -> float:
         if not math.isfinite(x):
             return 0.0
+        if use_asinh_compression:
+            return float(np.clip(math.asinh(x), -lim, lim))
         return float(lim * math.tanh(x / lim))
 
     n_cats = len(qm.QUANTMIND_EVENT_TAXONOMY)
@@ -1667,7 +1748,7 @@ def compute_quantmind_v2_csr(
                 vec[23] = _smooth(att_21d)
 
             if active_mask is None or bool(active_mask[cur_t, aid]):
-                rows_by_session[cur_t].append((aid, vec))
+                rows_by_session[cur_t].append((aid, vec, 1 if day_events else 0))
             cur_t += 1
 
     # 3. Assemble strictly ordered CSR arrays (asset_ids strictly increasing per session!)
@@ -1677,16 +1758,23 @@ def compute_quantmind_v2_csr(
     nnz = int(indptr[-1])
     aids = np.empty(nnz, dtype=np.int32)
     feats = np.empty((nnz, QUANTMIND_V2_NUM_FEATURES), dtype=np.float32)
-    mask = np.ones((nnz, 1), dtype=np.uint8)
+    mask = (
+        np.zeros((nnz, 2), dtype=np.uint8)
+        if emit_dual_mask
+        else np.ones((nnz, 1), dtype=np.uint8)
+    )
     pos = 0
     for t in range(t_len):
         row_items = rows_by_session[t]
         if not row_items:
             continue
         # Already iterated aid in ascending order -> strictly increasing!
-        for aid, vec in row_items:
+        for aid, vec, is_ev_day in row_items:
             aids[pos] = aid
             feats[pos] = vec
+            if emit_dual_mask:
+                mask[pos, 0] = is_ev_day
+                mask[pos, 1] = 1
             pos += 1
 
     stats = {
@@ -1694,11 +1782,16 @@ def compute_quantmind_v2_csr(
         "n_sessions": t_len,
         "n_assets": n_assets,
         "nnz": nnz,
+        "mask_shape": [2] if emit_dual_mask else [1],
         "n_events_given": len(events),
         "n_events_mapped_asset": n_mapped_asset,
         "n_events_mapped_macro": n_mapped_macro,
         "n_events_out_of_range": n_out_of_range,
         "n_events_flood_dropped": n_flood_dropped,
+        "n_events_quarantined": n_events_quarantined,
+        "n_primaries_preserved_in_flood": n_primaries_preserved_in_flood,
+        "source_scoped_flood_quarantine": bool(source_scoped_flood_quarantine),
+        "use_asinh_compression": bool(use_asinh_compression),
         "decay_carry_sessions": carry_max,
     }
     return QuantMindV2CSR(indptr=indptr, asset_ids=aids, features=feats, mask=mask, stats=stats)

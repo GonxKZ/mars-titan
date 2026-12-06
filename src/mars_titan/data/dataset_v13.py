@@ -113,6 +113,399 @@ def split_bounds(
     return i_va, i_ca, i_ev
 
 
+def remap_store_asset_ids_to_grid_slots(
+    asset_ids: np.ndarray,
+    *,
+    n_equity_tickers: int,
+    n_crypto_tickers: int,
+    crypto_id_offset: int,
+) -> np.ndarray:
+    """Remap shifted store `asset_ids` onto dense `[0 .. n_eq + n_crypto - 1]` grid slots (P0-2).
+
+    - Dense stores (`crypto_id_offset == n_equity_tickers`): identity map.
+    - Shifted legacy stores (`crypto_id_offset > n_equity_tickers`, e.g. `26845 -> 15400`):
+      * `[0, n_eq)` -> unchanged equity grid slot
+      * `[crypto_id_offset, crypto_id_offset + n_crypto)` -> `[n_eq, n_eq + n_crypto)`
+      * `[n_eq, crypto_id_offset)` and out-of-range IDs (e.g. historical-only century IDs) -> `-1`
+        so they never collide with crypto grid slots and receive exact zero features/mask.
+    """
+    n_eq = int(n_equity_tickers)
+    n_cry = int(n_crypto_tickers)
+    off = int(crypto_id_offset)
+    if n_eq < 0 or n_cry < 0 or off < n_eq:
+        raise ValueError(
+            f"invalid asset_id remap parameters: n_eq={n_eq}, n_cry={n_cry}, offset={off}"
+        )
+    aids = np.asarray(asset_ids, dtype=np.int64)
+    if off == n_eq:
+        return aids
+    out = np.full(aids.shape, -1, dtype=np.int64)
+    is_eq = (aids >= 0) & (aids < n_eq)
+    out[is_eq] = aids[is_eq]
+    if n_cry > 0:
+        is_cry = (aids >= off) & (aids < off + n_cry)
+        out[is_cry] = n_eq + (aids[is_cry] - off)
+    return out
+
+
+def _reconstruct_chunk_col_1d(
+    cdir: Path,
+    cmeta: Mapping[str, Any],
+    chunk_sessions: np.ndarray,
+    key: str,
+    dtype: Any,
+) -> np.ndarray | None:
+    """Reconstruct a 1D per-row chunk column including `dedup_broadcast` & zero-support layouts."""
+    keys = cmeta.get("keys") or {}
+    if key not in keys:
+        return None
+    km = keys[key] or {}
+    n_rows = int(cmeta.get("n_rows", 0))
+    if n_rows == 0:
+        return np.zeros(0, dtype=dtype)
+    sup = km.get("support")
+    if isinstance(sup, list) and len(sup) == 0:
+        return np.zeros(n_rows, dtype=dtype)
+    bcast_cols = km.get("broadcast_cols") or []
+    if len(bcast_cols) > 0:
+        bc_p = cdir / f"{key}__bcast.npy"
+        if not bc_p.is_file():
+            return None
+        bc_raw = np.load(bc_p, mmap_mode="r")
+        # P0-2 fail-closed: require exact (n_sessions,) or (n_sessions, 1) shape (reject (1, 2))
+        if bc_raw.ndim not in (1, 2) or (bc_raw.ndim == 2 and int(bc_raw.shape[1]) != 1):
+            return None
+        if int(bc_raw.shape[0]) != int(chunk_sessions.shape[0]):
+            return None
+        bc = np.asarray(bc_raw).reshape(-1)
+        out = np.zeros(n_rows, dtype=dtype)
+        for si in range(int(chunk_sessions.shape[0])):
+            lo_s = int(chunk_sessions[si, 1])
+            hi_s = int(chunk_sessions[si, 2])
+            out[lo_s:hi_s] = bc[si]
+        return out
+    arr_p = cdir / f"{key}.npy"
+    if not arr_p.is_file():
+        return None
+    raw = np.load(arr_p, mmap_mode="r")
+    if raw.ndim == 2 and raw.shape[1] == 0:
+        return np.zeros(n_rows, dtype=dtype)
+    return np.asarray(raw, dtype=dtype).reshape(n_rows)
+
+
+def _detect_shifted_asset_id_remap(
+    data_root: Path | str,
+    market: str,
+    n_grid_assets: int,
+) -> tuple[tuple[int, int, int] | None, bool, int | None, bool]:
+    """Inspect `store/{market}/modern/manifest.json` for shifted crypto IDs (P0-2).
+
+    Returns `(remap, dense_certified, n_equity_known, has_uncertified_crypto)` where:
+      - `remap`: `(n_eq, n_cry, offset)` if `offset > n_eq` and `n_eq + n_cry == n_grid_assets`.
+      - `dense_certified`: True iff manifest explicitly certifies dense slots aligned to the grid.
+      - `n_equity_known`: `n_equity_tickers` if declared in `splits_meta`, else None.
+      - `has_uncertified_crypto`: True iff sibling store declares crypto rows/merge WITHOUT
+        certified dense alignment or valid shifted remap metadata (fails closed in FeatureBlock!).
+    """
+    mkt = str(market).strip().upper()
+    if mkt == "CRYPTO":
+        return None, True, 0, False
+    modern_man_p = Path(data_root) / "store" / mkt / "modern" / "manifest.json"
+    if not modern_man_p.is_file():
+        return None, False, None, False
+    try:
+        mm = json.loads(modern_man_p.read_text(encoding="utf-8"))
+        if not isinstance(mm, dict):
+            return None, False, None, True
+        raw_meta = mm.get("meta")
+        meta = {} if raw_meta is None else raw_meta
+        if not isinstance(meta, dict):
+            return None, False, None, True
+        raw_sm = meta.get("splits_meta")
+        sm = {} if raw_sm is None else raw_sm
+        if not isinstance(sm, dict):
+            return None, False, None, True
+    except (OSError, ValueError, TypeError):
+        # P0-2 fail-closed: an existing but unreadable modern manifest MUST NOT clear ambiguity!
+        return None, False, None, True
+
+    # 11A P0-1: Guard all integer count metadata against non-int strings / bools (fail closed!).
+    if "n_equity_tickers" in sm:
+        raw_eq_k = sm["n_equity_tickers"]
+        if isinstance(raw_eq_k, bool) or not isinstance(raw_eq_k, int):
+            return None, False, None, True
+        n_eq_known: int | None = int(raw_eq_k)
+    else:
+        n_eq_known = None
+
+    if "n_crypto_tickers" in sm:
+        raw_cry_k = sm["n_crypto_tickers"]
+        if isinstance(raw_cry_k, bool) or not isinstance(raw_cry_k, int):
+            return None, False, None, True
+        n_cry_meta = int(raw_cry_k)
+    else:
+        n_cry_meta = 0
+
+    if "crypto_id_offset" in sm:
+        raw_off_k = sm["crypto_id_offset"]
+        if isinstance(raw_off_k, bool) or not isinstance(raw_off_k, int):
+            return None, False, None, True
+
+    raw_rows_k = meta.get("crypto_unified_rows")
+    if raw_rows_k is not None:
+        if isinstance(raw_rows_k, bool) or not isinstance(raw_rows_k, int):
+            return None, False, None, True
+        cry_rows_meta = int(raw_rows_k)
+    else:
+        cry_rows_meta = 0
+
+    has_crypto_in_store = (
+        bool(meta.get("crypto_unified_merged", False))
+        or cry_rows_meta > 0
+        or n_cry_meta > 0
+    )
+    if not has_crypto_in_store:
+        store_dir = modern_man_p.parent
+        all_sessions = np.asarray(mm.get("sessions") or [], dtype=np.int64).reshape(-1, 4)
+        saw_crypto = False
+        saw_non_crypto = False
+        out_of_range_cry = False
+        n_g_int = max(0, int(n_grid_assets))
+        seen_cry_mask = np.zeros(n_g_int, dtype=np.bool_)
+        for cid, cmeta in enumerate(mm.get("chunks") or ()):
+            n_rows_c = int(cmeta.get("n_rows", 0))
+            if n_rows_c == 0:
+                continue
+            keys = cmeta.get("keys") or {}
+            if "is_crypto" not in keys:
+                saw_non_crypto = True
+                continue
+            cdir = store_dir / str(cmeta.get("dir", ""))
+            ch_sess = (
+                all_sessions[all_sessions[:, 0] == cid]
+                if all_sessions.size > 0
+                else np.zeros((0, 4), dtype=np.int64)
+            )
+            ic_arr = _reconstruct_chunk_col_1d(cdir, cmeta, ch_sess, "is_crypto", np.bool_)
+            if ic_arr is None:
+                has_crypto_in_store = True
+                break
+            if ic_arr.size == 0:
+                continue
+            if bool((~ic_arr).any()):
+                saw_non_crypto = True
+            if bool(ic_arr.any()):
+                saw_crypto = True
+                if saw_non_crypto or n_g_int < 2 or n_eq_known is not None:
+                    has_crypto_in_store = True
+                    break
+                a_arr = _reconstruct_chunk_col_1d(cdir, cmeta, ch_sess, "asset_ids", np.int64)
+                if a_arr is None or a_arr.size != ic_arr.size:
+                    has_crypto_in_store = True
+                    break
+                c_aids = a_arr[ic_arr]
+                if bool((c_aids < 0).any() or (c_aids >= n_g_int).any()):
+                    out_of_range_cry = True
+                    has_crypto_in_store = True
+                    break
+                seen_cry_mask[c_aids] = True
+        if saw_crypto and not has_crypto_in_store:
+            # P0-2 fail-closed: only clear ambiguity on a non-CRYPTO market if ZERO non-crypto
+            # rows exist anywhere AND every single grid slot {0..n_grid_assets-1} (n>=2) is
+            # bijectively covered by observed crypto asset_ids (Pigeonhole proof that n_eq == 0).
+            is_full_bijective_pure_crypto = (
+                (not saw_non_crypto)
+                and (not out_of_range_cry)
+                and n_g_int >= 2
+                and n_eq_known is None
+                and bool(seen_cry_mask.all())
+            )
+            if is_full_bijective_pure_crypto:
+                tk_p = Path(data_root) / "grid" / mkt / "tickers.json"
+                # P0-2 fail-closed: on a non-CRYPTO market, NEVER clear uncertified crypto
+                # ambiguity when tickers.json is missing, unreadable, wrong length, or contains
+                # ANY non-crypto ticker (e.g. ["AAPL", "MSFT"] or ["AAPL", "BTC-USD"])!
+                if not tk_p.is_file():
+                    is_full_bijective_pure_crypto = False
+                else:
+                    try:
+                        tks_raw = json.loads(tk_p.read_text(encoding="utf-8"))
+                        if isinstance(tks_raw, list) and len(tks_raw) == n_g_int and n_g_int > 0:
+                            _csuf = ("USDT", "BUSD", "USDC", "FDUSD", "TUSD", "USDP", "-USD")
+
+                            def _is_pure_crypto_sym(sym: object) -> bool:
+                                u = str(sym).strip().upper()
+                                return u.endswith(_csuf) or (
+                                    u.startswith("COIN") and len(u) > 4 and u[4:].isdigit()
+                                )
+
+                            if not all(_is_pure_crypto_sym(t) for t in tks_raw):
+                                is_full_bijective_pure_crypto = False
+                        else:
+                            is_full_bijective_pure_crypto = False
+                    except (OSError, ValueError, TypeError):
+                        is_full_bijective_pure_crypto = False
+            if not is_full_bijective_pure_crypto:
+                has_crypto_in_store = True
+    # 11A P0-1: Reject ANY present dense_grid_slots_aligned value that is not literal True
+    # (e.g. False, "false", 0, None) so corrupt flags NEVER certify dense layout!
+    dense_explicit_false = (
+        "dense_grid_slots_aligned" in sm and sm["dense_grid_slots_aligned"] is not True
+    )
+    if "n_equity_tickers" in sm and "n_crypto_tickers" in sm and "crypto_id_offset" in sm:
+        raw_eq, raw_cry, raw_off = (
+            sm["n_equity_tickers"],
+            sm["n_crypto_tickers"],
+            sm["crypto_id_offset"],
+        )
+        valid_int_counts = (
+            isinstance(raw_eq, int)
+            and not isinstance(raw_eq, bool)
+            and isinstance(raw_cry, int)
+            and not isinstance(raw_cry, bool)
+            and isinstance(raw_off, int)
+            and not isinstance(raw_off, bool)
+        )
+        if not valid_int_counts:
+            return None, False, None, True
+        n_eq_m, n_cry_m, off_m = int(raw_eq), int(raw_cry), int(raw_off)
+        if (
+            n_eq_m >= 0
+            and n_cry_m > 0
+            and off_m > n_eq_m
+            and (n_eq_m + n_cry_m) == int(n_grid_assets)
+        ):
+            return (n_eq_m, n_cry_m, off_m), False, n_eq_m, False
+        if (
+            (not dense_explicit_false)
+            and n_eq_m >= 0
+            and n_cry_m >= 0
+            and off_m == n_eq_m
+            and (n_eq_m + n_cry_m) == int(n_grid_assets)
+        ):
+            return None, True, n_eq_m, False
+        return None, False, None, bool(has_crypto_in_store or n_cry_m > 0)
+    # 11A P0-1: On non-CRYPTO markets, NEVER certify dense alignment or clear ambiguity from
+    # dense_grid_slots_aligned=True without explicit valid (n_equity, n_crypto, offset) counts
+    # (strict parity with asset_uid.py:925-973)!
+    return None, False, n_eq_known, bool(has_crypto_in_store)
+
+
+def _infer_block_data_root_and_market(block_root: Path) -> tuple[Path, str] | None:
+    """Infer `(data_root, market)` from `<data_root>/blocks/<market>/<block>[/<overlay>]`."""
+    cur = block_root.resolve()
+    for parent in (cur.parent, cur.parent.parent):
+        if parent.parent.name == "blocks" and parent.name.upper() in ("US", "CN", "CRYPTO"):
+            return parent.parent.parent, parent.name.upper()
+    return None
+
+
+def zero_ineligible_shiller_cape_session(
+    sess: dict[str, Any],
+    *,
+    cape_physics_cols: Sequence[int] = (),
+) -> dict[str, Any]:
+    """Zero Shiller CAPE across macro/context/high_snr_context AND physics_v4 (5A-P0-1)."""
+    out = dict(sess)
+    raw_macro = out.get("macro")
+    macro_c0 = (
+        raw_macro[..., 0]
+        if isinstance(raw_macro, torch.Tensor) and raw_macro.ndim >= 2 and raw_macro.shape[-1] > 0
+        else None
+    )
+    phys = out.get("physics_v4")
+    if isinstance(phys, torch.Tensor) and phys.ndim >= 2 and phys.shape[-1] > 7:
+        p_dim = int(phys.shape[-1])
+        cols_to_zero = {int(c) for c in cape_physics_cols if 0 <= int(c) < p_dim}
+        if (
+            macro_c0 is not None
+            and macro_c0.shape == phys.shape[:-1]
+            and bool((macro_c0 != 0.0).any())
+        ):
+            # 10A-P2-3: Compare in physics_v4's own dtype so float16 rounded CAPE copies match!
+            macro_cmp = macro_c0.to(dtype=phys.dtype)
+            for col in range(7, p_dim):
+                if torch.equal(phys[..., col], macro_cmp):
+                    cols_to_zero.add(col)
+        if cols_to_zero:
+            phys_clean = phys.clone()
+            for col in sorted(cols_to_zero):
+                phys_clean[..., col] = 0.0
+            out["physics_v4"] = phys_clean
+    for key in ("macro", "context", "high_snr_context"):
+        t = out.get(key)
+        if isinstance(t, torch.Tensor) and t.ndim >= 2 and t.shape[-1] > 0:
+            t_clean = t.clone()
+            t_clean[..., 0] = 0.0
+            out[key] = t_clean
+    return out
+
+
+zero_ineligible_shiller_cape_session._preserves_row_count = True  # type: ignore[attr-defined]
+zero_ineligible_shiller_cape_session._preserves_fp32 = True  # type: ignore[attr-defined]
+
+
+class _StrictPitCenturyShillerZeroer:
+    """Picklable day-gated transform zeroing Shiller CAPE on century sessions only (P0-7)."""
+
+    _preserves_row_count = True
+    _preserves_fp32 = True
+
+    def __init__(
+        self,
+        century_max_day: int,
+        cape_physics_cols: Sequence[int] = (),
+    ) -> None:
+        self.century_max_day = int(century_max_day)
+        self.cape_physics_cols = tuple(sorted({int(c) for c in cape_physics_cols}))
+
+    def __call__(self, sess: dict[str, Any]) -> dict[str, Any]:
+        raw_d = sess.get("day_int")
+        if raw_d is None:
+            raw_d = sess.get("session_day")
+        if raw_d is None:
+            # 5A-P0-1 fail-closed: undated session MUST NOT bypass strict-PIT Shiller CAPE zeroing!
+            return zero_ineligible_shiller_cape_session(
+                sess, cape_physics_cols=self.cape_physics_cols
+            )
+        if isinstance(raw_d, torch.Tensor):
+            flat_d = raw_d.reshape(-1)
+            if flat_d.numel() == 0:
+                return zero_ineligible_shiller_cape_session(
+                    sess, cape_physics_cols=self.cape_physics_cols
+                )
+            day = int(flat_d[0].item())
+            if flat_d.numel() > 1 and not bool((flat_d == flat_d[0]).all()):
+                return zero_ineligible_shiller_cape_session(
+                    sess, cape_physics_cols=self.cape_physics_cols
+                )
+        elif isinstance(raw_d, np.ndarray):
+            flat_np = raw_d.reshape(-1)
+            if flat_np.size == 0:
+                return zero_ineligible_shiller_cape_session(
+                    sess, cape_physics_cols=self.cape_physics_cols
+                )
+            day = int(flat_np[0])
+            if flat_np.size > 1 and not bool((flat_np == flat_np[0]).all()):
+                return zero_ineligible_shiller_cape_session(
+                    sess, cape_physics_cols=self.cape_physics_cols
+                )
+        else:
+            day = int(raw_d)
+        if day <= self.century_max_day:
+            return zero_ineligible_shiller_cape_session(
+                sess, cape_physics_cols=self.cape_physics_cols
+            )
+        return sess
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _StrictPitCenturyShillerZeroer)
+            and self.century_max_day == other.century_max_day
+            and self.cape_physics_cols == other.cape_physics_cols
+        )
+
+
 def iter_continuous_century_sessions(
     payload: Mapping[str, Any],
     *,
@@ -124,6 +517,7 @@ def iter_continuous_century_sessions(
     daily_v9_regime_names: Sequence[str] | None,
     max_assets_per_session: int = 0,
     keep_unlabeled_traded: bool = False,
+    strict_pit: bool = False,
 ) -> Iterator[dict[str, torch.Tensor]]:
     """Stream historical sessions in the modern tensor layout, one at a time.
 
@@ -276,6 +670,16 @@ def iter_continuous_century_sessions(
             n_a, in_d = x_np.shape
             aids = np.arange(10_000, 10_000 + n_a, dtype=np.int64)
 
+        # P0-7 + 5A-P0-1 strict PIT: zero revised Shiller CAPE slot (`x[:, 7]`) BEFORE deriving
+        # `macro[:, 0]`, `context[:, 0]`, AND `physics_v4` regime-fallback columns!
+        if (
+            strict_pit
+            and in_d > 7
+            and payload.get("shiller_cape_strict_pit_eligible", False) is not True
+        ):
+            x_np = x_np.copy()
+            x_np[:, 7] = 0.0
+
         px = np.zeros((n_a, px_dim), dtype=np.float32)
         px_k = min(px_dim, min(7, in_d))
         px[:, :px_k] = x_np[:, :px_k]
@@ -427,9 +831,33 @@ class FeatureBlock:
         n_assets: int,
         grid_tickers_sha: str | None = None,
         grid_tickers: Sequence[str] | None = None,
+        asset_id_remap: tuple[int, int, int] | None = None,
     ) -> None:
         self.root = Path(root)
         self.name = self.root.name
+        self._asset_id_remap: tuple[int, int, int] | None = None
+        self._has_uncertified_crypto_store: bool = False
+        self._n_equity_tickers_known: int | None = None
+        if asset_id_remap is not None:
+            n_eq_r, n_cry_r, off_r = (
+                int(asset_id_remap[0]),
+                int(asset_id_remap[1]),
+                int(asset_id_remap[2]),
+            )
+            if n_eq_r < 0 or n_cry_r < 0 or off_r < n_eq_r:
+                raise ValueError(f"block {self.name}: invalid asset_id_remap={asset_id_remap!r}")
+            self._n_equity_tickers_known = n_eq_r
+            if off_r > n_eq_r:
+                self._asset_id_remap = (n_eq_r, n_cry_r, off_r)
+        else:
+            inferred_loc = _infer_block_data_root_and_market(self.root)
+            if inferred_loc is not None:
+                auto_remap, _, n_eq_m, has_uncert = _detect_shifted_asset_id_remap(
+                    inferred_loc[0], inferred_loc[1], int(n_assets)
+                )
+                self._asset_id_remap = auto_remap
+                self._n_equity_tickers_known = n_eq_m
+                self._has_uncertified_crypto_store = has_uncert
         man_p = self.root / "manifest.json"
         if not man_p.is_file():
             raise FileNotFoundError(f"block manifest not found: {man_p}")
@@ -1086,7 +1514,8 @@ class FeatureBlock:
         """Features [n, feat_width] and mask [n, mask_width] (float32) for the session of `day`.
 
         A day outside the block calendar and asset ids outside the panel give exact zeros with
-        mask 0.
+        mask 0. When configured with `asset_id_remap`, shifted legacy store IDs are transparently
+        mapped onto dense grid slots before CSR/dense lookup (P0-2).
         """
         aids_i64 = np.asarray(asset_ids, dtype=np.int64)
         n = int(aids_i64.shape[0])
@@ -1094,6 +1523,22 @@ class FeatureBlock:
         m_out = np.empty((n, self.mask_width), dtype=np.float32)
         if n == 0:
             return f_out, m_out
+        if self._asset_id_remap is not None:
+            n_eq_r, n_cry_r, off_r = self._asset_id_remap
+            aids_i64 = remap_store_asset_ids_to_grid_slots(
+                aids_i64,
+                n_equity_tickers=n_eq_r,
+                n_crypto_tickers=n_cry_r,
+                crypto_id_offset=off_r,
+            )
+        elif self.per_asset and self._has_uncertified_crypto_store:
+            # P0-2 fail-closed: an uncertified store with crypto rows can have legacy raw crypto
+            # IDs starting at 0 that collide with equity slots even below n_equity_tickers!
+            raise ValueError(
+                f"block {self.name}: sibling modern store contains crypto rows without "
+                "certified dense slot alignment or crypto_id_offset remap metadata; "
+                "refusing ambiguous raw asset_id lookup (pass explicit asset_id_remap, P0-2)"
+            )
         in_panel = (aids_i64 >= 0) & (aids_i64 < self.n_assets)
         all_in = bool(in_panel.all())
         aids_i32 = aids_i64.astype(np.int32) if all_in else None
@@ -1212,6 +1657,8 @@ class BlockAugmenter:
         scale: str = "train_robust",
         separate_broadcast: bool = False,
         dataset_arm: str | None = None,
+        asset_id_remap: tuple[int, int, int] | None = None,
+        fail_on_unmapped_shifted_crypto_id: bool = True,
     ) -> None:
         if mode not in ("physics", "keys"):
             raise ValueError(f"unknown block mode {mode!r}")
@@ -1222,8 +1669,34 @@ class BlockAugmenter:
         self.scale = scale
         self.separate_broadcast = bool(separate_broadcast)
         self.dataset_arm = str(dataset_arm).strip() if dataset_arm else None
+        self._fail_on_unmapped_shifted_crypto_id = bool(fail_on_unmapped_shifted_crypto_id)
         epochs, tickers = load_grid(data_root, self.market)
         self._n_grid_assets = len(tickers)
+        resolved_remap: tuple[int, int, int] | None = None
+        dense_certified = False
+        n_eq_known: int | None = None
+        if asset_id_remap is not None:
+            n_eq_r, n_cry_r, off_r = (
+                int(asset_id_remap[0]),
+                int(asset_id_remap[1]),
+                int(asset_id_remap[2]),
+            )
+            if n_eq_r < 0 or n_cry_r < 0 or off_r < n_eq_r:
+                raise ValueError(
+                    f"BlockAugmenter({self.market}): invalid asset_id_remap={asset_id_remap!r}"
+                )
+            n_eq_known = n_eq_r
+            if off_r > n_eq_r:
+                resolved_remap = (n_eq_r, n_cry_r, off_r)
+            else:
+                dense_certified = True
+        else:
+            resolved_remap, dense_certified, n_eq_known, _ = _detect_shifted_asset_id_remap(
+                data_root, self.market, self._n_grid_assets
+            )
+        self._asset_id_remap = resolved_remap
+        self._dense_crypto_slots_certified = dense_certified
+        self._n_equity_tickers_known = n_eq_known
         tk_sha = grid_tickers_sha256(data_root, self.market)
         root = Path(data_root) / "blocks" / self.market
         self.blocks = [
@@ -1233,6 +1706,7 @@ class BlockAugmenter:
                 n_assets=len(tickers),
                 grid_tickers_sha=tk_sha,
                 grid_tickers=tickers,
+                asset_id_remap=resolved_remap,
             )
             for name in blocks
         ]
@@ -1355,14 +1829,71 @@ class BlockAugmenter:
             sess["physics_v4_bcast"] = torch.from_numpy(bcast_np)
         return sess
 
+    def _resolve_session_asset_ids(
+        self, sess: Mapping[str, Any]
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, bool]:
+        raw_aids = sess["asset_ids"].detach().cpu().numpy().astype(np.int64, copy=False)
+        is_crypto_t = sess.get("is_crypto")
+        is_crypto_np = (
+            is_crypto_t.detach().cpu().numpy().astype(bool, copy=False)
+            if isinstance(is_crypto_t, torch.Tensor)
+            else None
+        )
+        if self._asset_id_remap is not None:
+            n_eq_r, n_cry_r, off_r = self._asset_id_remap
+            aids_i64 = remap_store_asset_ids_to_grid_slots(
+                raw_aids,
+                n_equity_tickers=n_eq_r,
+                n_crypto_tickers=n_cry_r,
+                crypto_id_offset=off_r,
+            )
+            if is_crypto_np is not None and bool(is_crypto_np.any()):
+                cry_mapped = aids_i64[is_crypto_np]
+                bad = (cry_mapped < n_eq_r) | (cry_mapped >= n_eq_r + n_cry_r)
+                if bool(bad.any()):
+                    raise ValueError(
+                        f"BlockAugmenter({self.market}): shifted crypto asset_ids "
+                        f"{raw_aids[is_crypto_np][bad][:8].tolist()} failed remap "
+                        f"(n_eq={n_eq_r}, n_cry={n_cry_r}, offset={off_r})"
+                    )
+        else:
+            aids_i64 = raw_aids
+            if (
+                self._fail_on_unmapped_shifted_crypto_id
+                and is_crypto_np is not None
+                and bool(is_crypto_np.any())
+            ):
+                cry_ids = aids_i64[is_crypto_np]
+                if not self._dense_crypto_slots_certified:
+                    raise ValueError(
+                        f"BlockAugmenter({self.market}): session carries is_crypto=True rows "
+                        f"(sample asset_ids={cry_ids[:8].tolist()}) without certified dense slot "
+                        "alignment or explicit asset_id_remap (prevents silent in-range aliasing "
+                        "such as offset=4 on a 5-slot grid, P0-2)"
+                    )
+                lo_cry = (
+                    self._n_equity_tickers_known
+                    if self._n_equity_tickers_known is not None
+                    else 0
+                )
+                bad = (cry_ids < lo_cry) | (cry_ids >= self._n_grid_assets)
+                if bool(bad.any()):
+                    raise ValueError(
+                        f"BlockAugmenter({self.market}): unmapped shifted crypto asset_ids "
+                        f"{cry_ids[bad][:8].tolist()} outside crypto range "
+                        f"[{lo_cry}, {self._n_grid_assets}); pass "
+                        "asset_id_remap=(n_equity, n_crypto, offset) or use dense slots"
+                    )
+        in_panel = (aids_i64 >= 0) & (aids_i64 < self._n_grid_assets)
+        all_in = bool(in_panel.all())
+        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+        return aids_i64, aids_i32, in_panel, all_in
+
     def _augment_preallocated(self, sess: dict[str, Any], base_dim: int) -> dict[str, Any]:
         """Fast path invoked by `SessionSequence` with pre-allocated full-width `physics_v4`."""
         raw_d = sess["day_int"]
         day = int(raw_d.item()) if isinstance(raw_d, torch.Tensor) else int(raw_d)
-        aids_i64 = sess["asset_ids"].detach().cpu().numpy().astype(np.int64, copy=False)
-        in_panel = (aids_i64 >= 0) & (aids_i64 < self._n_grid_assets)
-        all_in = bool(in_panel.all())
-        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+        aids_i64, aids_i32, in_panel, all_in = self._resolve_session_asset_ids(sess)
         out_t = sess["physics_v4"]
         out_np = out_t.numpy()
         return self._fill_blocks_into(
@@ -1372,10 +1903,7 @@ class BlockAugmenter:
     def __call__(self, sess: dict[str, Any]) -> dict[str, Any]:
         raw_d = sess["day_int"]
         day = int(raw_d.item()) if isinstance(raw_d, torch.Tensor) else int(raw_d)
-        aids_i64 = sess["asset_ids"].detach().cpu().numpy().astype(np.int64, copy=False)
-        in_panel = (aids_i64 >= 0) & (aids_i64 < self._n_grid_assets)
-        all_in = bool(in_panel.all())
-        aids_i32 = aids_i64.astype(np.int32) if all_in else None
+        aids_i64, aids_i32, in_panel, all_in = self._resolve_session_asset_ids(sess)
 
         out_np: np.ndarray | None = None
         out_t: torch.Tensor | None = None
@@ -1430,6 +1958,8 @@ def build_block_transforms(
     scale: str = "train_robust",
     separate_broadcast: bool = False,
     dataset_arm: str | None = None,
+    asset_id_remap: tuple[int, int, int] | None = None,
+    fail_on_unmapped_shifted_crypto_id: bool = True,
 ) -> list[BlockAugmenter]:
     """Transforms that join feature blocks; `blocks=None` means every verified block.
 
@@ -1453,6 +1983,8 @@ def build_block_transforms(
             scale=scale,
             separate_broadcast=separate_broadcast,
             dataset_arm=dataset_arm,
+            asset_id_remap=asset_id_remap,
+            fail_on_unmapped_shifted_crypto_id=fail_on_unmapped_shifted_crypto_id,
         )
     ]
 
@@ -1465,6 +1997,7 @@ def load_v13_splits(
     transforms: Sequence[SessionTransform] = (),
     purge_sessions: int = LABEL_HORIZON_SESSIONS,
     embargo_sessions: int = DEFAULT_EMBARGO_SESSIONS,
+    strict_pit: bool = False,
 ) -> dict[str, Any]:
     """Return `train/val/cal/eval` as lazy sequences plus the split-level metadata.
 
@@ -1558,13 +2091,36 @@ def load_v13_splits(
         )
     if dataset_arm == "v13_continuo_1926":
         century = SessionStore(root / "century")
-        if int(century.day_ints.max()) >= int(modern.day_ints.min()):
+        century_max_day = int(century.day_ints.max())
+        if century_max_day >= int(modern.day_ints.min()):
             raise RuntimeError("historical tape overlaps the modern sessions")
-        tr = SessionSequence.from_store(century, transforms=transforms) + tr
+        train_transforms: Sequence[SessionTransform] = transforms
+        shiller_zeroed = False
+        if strict_pit and century.meta.get("shiller_cape_strict_pit_eligible", False) is not True:
+            # P0-7 + 5A-P0-1: PREPEND zeroer BEFORE all caller transforms so NO caller transform
+            # (e.g. col_1 -= col_0) can read or copy revised Shiller CAPE before masking!
+            cape_cols_meta = tuple(
+                int(c) for c in (century.meta.get("shiller_cape_physics_cols") or ())
+            )
+            zeroer = _StrictPitCenturyShillerZeroer(
+                century_max_day, cape_physics_cols=cape_cols_meta
+            )
+            train_transforms = (zeroer, *transforms)
+            tr = SessionSequence.from_store(modern, 0, tr_end, transforms=train_transforms)
+            shiller_zeroed = True
+        tr = SessionSequence.from_store(century, transforms=train_transforms) + tr
         splits["continuous_century_prepended"] = len(century)
         splits["continuous_century_min_day"] = int(century.day_ints.min())
-        splits["continuous_century_max_day"] = int(century.day_ints.max())
+        splits["continuous_century_max_day"] = century_max_day
         splits["century_store_sha"] = century.content_sha256
+        if strict_pit:
+            splits["strict_pit"] = True
+            splits["strict_pit_shiller_cape_zeroed"] = shiller_zeroed
+            sha_parts.append(f"strict_pit=True:shiller_zeroed={int(shiller_zeroed)}")
+    elif strict_pit:
+        splits["strict_pit"] = True
+        splits["strict_pit_shiller_cape_zeroed"] = False
+        sha_parts.append("strict_pit=True")
     splits["train"] = tr
     splits["val"] = SessionSequence.from_store(modern, i_va, va_end, transforms=transforms)
     splits["cal"] = SessionSequence.from_store(modern, i_ca, ca_end, transforms=transforms)

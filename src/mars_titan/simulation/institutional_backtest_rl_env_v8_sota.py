@@ -183,6 +183,15 @@ def _masked_std(
     eps: float = 1e-8,
 ) -> torch.Tensor:
     """Centered masked std immune to both E[x^2]-E[x]^2 cancellation & 1e20 FP32 overflow."""
+    # 9B-P1-5: Guard empty reduction axis (e.g. n_assets == 0) before amax!
+    dim_norm = dim if dim >= 0 else x.ndim + dim
+    if x.shape[dim_norm] == 0:
+        out_shape = list(x.shape)
+        if keepdim:
+            out_shape[dim_norm] = 1
+        else:
+            out_shape.pop(dim_norm)
+        return torch.full(out_shape, math.sqrt(eps), device=x.device, dtype=x.dtype)
     m = _sanitize(mask).clamp(0.0, 1.0)
     x_safe = torch.where(torch.isfinite(x) & (m > 0.5), x, torch.zeros_like(x))
     mu = _masked_mean(x_safe, m, dim=dim, keepdim=True)
@@ -194,6 +203,484 @@ def _masked_std(
     scale_out = scale_kd if keepdim else scale_kd.squeeze(dim)
     scale_eps = scale_out.detach().clamp(1.0, 1e15)
     return scale_out * torch.sqrt(var_s + eps / (scale_eps * scale_eps))
+
+
+def _dollar_neutral_optimal_bipartition(caps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """9B-P0-3 + 11B-P0-1: Zero-sync achievable dollar-neutral bipartition `(max_gross, long_mask)`.
+
+    By extreme-point LP duality, `max_{sum w_i=0, |w_i|<=c_i} sum |w_i|` equals
+    `max_{A subset {1..n}} 2 * min(sum_{i in A} c_i, S - sum_{i in A} c_i)`.
+    - For `n <= 14`: 100% exact vectorized `2^(n-1)` subset enumeration (chunked for low RAM).
+    - For `n >= 15`: scale-invariant FP64 portfolio of strictly feasible real partitions with ZERO
+      host syncs: (1) sorted alternating even/odd, (2) prefix vs suffix, (3) vectorized descending
+      LPT greedy (+ prefix-balanced tail for `n > 256`), and (4-5) dual (`min` + `max` envelope)
+      real-sum-bucketed subset-sum FPTAS (`Q = 4096`, single-gather `p1`/`p2` exact interval
+      transitions, exact FP64 real-sum selection & `uint8` backtracking on top-64 caps across
+      Mode A balanced tail, Mode B tail-absorbing, and Mode C full-tail dump), followed by 16
+      multi-start zero-sync vectorized FP64 passes of all-`N` 1-move + exact `O(N log N)`
+      `searchsorted` all-`N` 1-swap polish, Stage-2 residual-window Dual FPTAS DP refinement
+      (`win1` active-scale contiguous tail, `win2` strided active prefix, `win3` tier-boundary
+      neighborhood) when `n > 64`, and a final 6-pass dust polish.
+    """
+    n = int(caps.shape[-1])
+    orig_prefix = caps.shape[:-1]
+    if n < 2:
+        return (
+            torch.zeros(orig_prefix, device=caps.device, dtype=caps.dtype),
+            torch.zeros(caps.shape, device=caps.device, dtype=torch.bool),
+        )
+
+    dev = caps.device
+    c_raw = caps.reshape(-1, n).to(dtype=torch.float64)
+    c_flat = torch.where(torch.isfinite(c_raw), c_raw, torch.zeros_like(c_raw)).clamp_min(0.0)
+    bsz_total = int(c_flat.shape[0])
+    if bsz_total == 0:
+        return (
+            torch.zeros(orig_prefix, device=dev, dtype=caps.dtype),
+            torch.zeros(caps.shape, device=dev, dtype=torch.bool),
+        )
+
+    def _solve_chunk(c_blk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = int(c_blk.shape[0])
+        # Row-wise scale normalization keeps 53-bit FP64 precision across 1e-300..1e300!
+        row_scale = c_blk.amax(dim=-1, keepdim=True)
+        safe_scale = torch.where(row_scale > 0.0, row_scale, torch.ones_like(row_scale))
+        c_norm = c_blk / safe_scale
+
+        if n <= 14:
+            m = 1 << (n - 1)
+            tot_s = c_norm.sum(dim=-1, keepdim=True)
+            best_val = torch.full((bsz,), -1.0, device=dev, dtype=torch.float64)
+            best_idx = torch.zeros((bsz,), device=dev, dtype=torch.int64)
+            shifts = torch.arange(n - 1, device=dev, dtype=torch.int64).unsqueeze(0)
+            for start in range(0, m, 1024):
+                end = min(start + 1024, m)
+                idx = torch.arange(start, end, device=dev, dtype=torch.int64).unsqueeze(1)
+                rest = ((idx >> shifts) & 1).to(dtype=torch.float64)
+                first = torch.ones((end - start, 1), device=dev, dtype=torch.float64)
+                masks = torch.cat([first, rest], dim=1)  # [blk, n]
+                sub_sums = c_norm @ masks.t()
+                vals = 2.0 * torch.minimum(sub_sums, (tot_s - sub_sums).clamp_min(0.0))
+                blk_val, blk_rel = vals.max(dim=-1)
+                better = blk_val > best_val
+                best_val = torch.where(better, blk_val, best_val)
+                best_idx = torch.where(better, blk_rel + start, best_idx)
+            rest_b = ((best_idx.unsqueeze(1) >> shifts) & 1) > 0
+            first_b = torch.ones((bsz, 1), device=dev, dtype=torch.bool)
+            best_mask = torch.cat([first_b, rest_b], dim=1)
+            return best_val * safe_scale.squeeze(-1), best_mask
+
+        a_s, perm = torch.sort(c_norm, dim=-1, descending=True)  # [B, N]
+        tot = a_s.sum(dim=-1, keepdim=True)  # [B, 1]
+        tot_1d = tot.squeeze(-1)
+        ar_n = torch.arange(n, device=dev, dtype=torch.long).unsqueeze(0)  # [1, N]
+
+        def _eval_sorted_mask(mask_b: torch.Tensor) -> torch.Tensor:
+            s_a = torch.where(mask_b, a_s, torch.zeros_like(a_s)).sum(dim=-1)
+            return 2.0 * torch.minimum(s_a, (tot_1d - s_a).clamp_min(0.0))
+
+        # Candidate 1: alternating even/odd indices (exact for equal caps of any N)
+        m_alt = ((ar_n % 2) == 0).expand(bsz, n)
+        g_alt = _eval_sorted_mask(m_alt)
+
+        # Candidate 2: prefix vs suffix cut (exact for dominant caps c_max >= S/2 of any N)
+        cs = torch.cumsum(a_s, dim=-1)
+        pref_vals = 2.0 * torch.minimum(cs, (tot - cs).clamp_min(0.0))
+        best_pk = pref_vals.argmax(dim=-1, keepdim=True)
+        m_pref = ar_n <= best_pk
+        g_pref = _eval_sorted_mask(m_pref)
+
+        # Candidate 3: vectorized descending-cap LPT greedy (+ prefix-balanced tail if n > 256)
+        k_lpt = min(n, 256)
+        m_lpt = torch.zeros((bsz, n), device=dev, dtype=torch.bool)
+        side_a = torch.zeros(bsz, device=dev, dtype=torch.float64)
+        side_b = torch.zeros(bsz, device=dev, dtype=torch.float64)
+        for i in range(k_lpt):
+            ci = a_s[:, i]
+            put_a = side_a <= side_b
+            m_lpt[:, i] = put_a
+            side_a = torch.where(put_a, side_a + ci, side_a)
+            side_b = torch.where(put_a, side_b, side_b + ci)
+        if n > k_lpt:
+            tail = a_s[:, k_lpt:]
+            cs_t = torch.cumsum(tail, dim=-1)
+            tot_t = cs_t[:, -1:]
+            cand_a0 = side_a.unsqueeze(-1)
+            cand_b0 = side_b.unsqueeze(-1) + tot_t
+            v0 = 2.0 * torch.minimum(cand_a0, cand_b0)
+            cand_a = side_a.unsqueeze(-1) + cs_t
+            cand_b = side_b.unsqueeze(-1) + (tot_t - cs_t).clamp_min(0.0)
+            v_all = torch.cat([v0, 2.0 * torch.minimum(cand_a, cand_b)], dim=-1)  # [B, tail+1]
+            best_tk = v_all.argmax(dim=-1, keepdim=True)  # 0..tail_len
+            ar_t = torch.arange(1, n - k_lpt + 1, device=dev, dtype=torch.long).unsqueeze(0)
+            m_lpt[:, k_lpt:] = ar_t <= best_tk
+        g_lpt = _eval_sorted_mask(m_lpt)
+
+        # Candidates 4 & 5: Dual (min + max) Real-Sum Bucketed FPTAS DP (Q=4096) on top-64 caps
+        # paired with LPT-balanced tail so T_head is always strictly in [S_head/2, S_head].
+        k_dp = min(n, 64)
+        m_tail = torch.zeros((bsz, n - k_dp), device=dev, dtype=torch.bool)
+        delta_tail = torch.zeros((bsz, 1), device=dev, dtype=torch.float64)
+        if n > k_dp:
+            t_len = n - k_dp
+            t_lpt = min(t_len, 192)
+            ta = torch.zeros(bsz, device=dev, dtype=torch.float64)
+            tb = torch.zeros(bsz, device=dev, dtype=torch.float64)
+            for j in range(t_lpt):
+                cj = a_s[:, k_dp + j]
+                put_a = ta <= tb
+                m_tail[:, j] = put_a
+                ta = torch.where(put_a, ta + cj, ta)
+                tb = torch.where(put_a, tb, tb + cj)
+            if t_len > t_lpt:
+                rem = a_s[:, k_dp + t_lpt :]
+                cs_r = torch.cumsum(rem, dim=-1)
+                tot_r = cs_r[:, -1:]
+                v0_r = 2.0 * torch.minimum(ta.unsqueeze(-1), tb.unsqueeze(-1) + tot_r)
+                vr = 2.0 * torch.minimum(
+                    ta.unsqueeze(-1) + cs_r,
+                    tb.unsqueeze(-1) + (tot_r - cs_r).clamp_min(0.0),
+                )
+                v_all_r = torch.cat([v0_r, vr], dim=-1)
+                best_rk = v_all_r.argmax(dim=-1, keepdim=True)
+                ar_r = torch.arange(1, t_len - t_lpt + 1, device=dev, dtype=torch.long).unsqueeze(0)
+                m_tail[:, t_lpt:] = ar_r <= best_rk
+            tail_s_a = torch.where(m_tail, a_s[:, k_dp:], torch.zeros_like(a_s[:, k_dp:])).sum(
+                dim=-1
+            )
+            tail_tot = a_s[:, k_dp:].sum(dim=-1)
+            tail_s_b = (tail_tot - tail_s_a).clamp_min(0.0)
+            # Orient tail so m_tail==True carries the smaller half (side_a_tail <= side_b_tail).
+            swap_t = tail_s_a > tail_s_b
+            m_tail = torch.where(swap_t.unsqueeze(-1), ~m_tail, m_tail)
+            delta_tail = (tail_s_a - tail_s_b).abs().unsqueeze(-1)
+
+        s_head = a_s[:, :k_dp].sum(dim=-1, keepdim=True)
+        t_head = torch.minimum(s_head, 0.5 * (s_head + delta_tail))
+        q_bins = 4096
+        q_cap = q_bins + 64
+        q_len = q_cap + 1
+        grid = torch.arange(q_len, device=dev, dtype=torch.long).unsqueeze(0)  # [1, q_len]
+        grid_f = grid.to(dtype=torch.float64)
+        pos_inf = float("inf")
+        neg_inf = float("-inf")
+        zeros_l = torch.zeros((bsz,), device=dev, dtype=torch.long)
+
+        def _run_dual_fptas_dp(
+            a_w: torch.Tensor,
+            dp_scale: torch.Tensor,
+            targets: tuple[torch.Tensor, ...],
+        ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+            """Zero-sync Dual (min + max) Real-Sum Bucketed Subset-Sum FPTAS DP (Q=4096)."""
+            k_w = int(a_w.shape[1])
+            delta_w = (dp_scale / float(q_bins)).clamp_min(1e-30)  # [B, 1]
+            w_fl = torch.floor(a_w / delta_w).clamp(0.0, float(q_cap + 2)).to(dtype=torch.long)
+            lo_e = grid_f * delta_w  # [B, q_len]
+            hi_e = (grid_f + 1.0) * delta_w  # [B, q_len]
+
+            dp_min = torch.full((bsz, q_len), pos_inf, device=dev, dtype=torch.float64)
+            dp_min[:, 0] = 0.0
+            par_min = torch.zeros((k_w, bsz, q_len), device=dev, dtype=torch.uint8)
+
+            dp_max = torch.full((bsz, q_len), neg_inf, device=dev, dtype=torch.float64)
+            dp_max[:, 0] = 0.0
+            par_max = torch.zeros((k_w, bsz, q_len), device=dev, dtype=torch.uint8)
+
+            for ii in range(k_w):
+                wi = w_fl[:, ii : ii + 1]
+                ai = a_w[:, ii : ii + 1]
+                ai_pos = ai > 0.0
+                p1 = (grid - wi).clamp_min(0)
+                ge1 = (grid >= wi) & ai_pos
+                ge2 = (grid >= (wi + 1)) & ai_pos
+
+                # Lower envelope (min real sum per bucket [q*delta, (q+1)*delta), single gather)
+                r1_lo = dp_min.gather(1, p1) + ai
+                r2_lo = F.pad(r1_lo[:, :-1], (1, 0), value=pos_inf)
+                v1_lo = ge1 & (r1_lo < hi_e)
+                v2_lo = ge2 & torch.isfinite(r2_lo) & (r2_lo >= lo_e)
+                c1_lo = torch.where(v1_lo, r1_lo, pos_inf)
+                c2_lo = torch.where(v2_lo, r2_lo, pos_inf)
+                t1_lo = v1_lo & (c1_lo < dp_min) & (c1_lo <= c2_lo)
+                t2_lo = v2_lo & (~t1_lo) & (c2_lo < dp_min)
+                par_min[ii] = t1_lo.to(torch.uint8) + t2_lo.to(torch.uint8) * 2
+                dp_min = torch.where(t1_lo, r1_lo, torch.where(t2_lo, r2_lo, dp_min))
+
+                # Upper envelope (max real sum per bucket [q*delta, (q+1)*delta), single gather)
+                r1_hi = dp_max.gather(1, p1) + ai
+                r2_hi = F.pad(r1_hi[:, :-1], (1, 0), value=neg_inf)
+                v1_hi = ge1 & torch.isfinite(r1_hi) & (r1_hi < hi_e)
+                v2_hi = ge2 & (r2_hi >= lo_e)
+                c1_hi = torch.where(v1_hi, r1_hi, neg_inf)
+                c2_hi = torch.where(v2_hi, r2_hi, neg_inf)
+                t1_hi = v1_hi & (c1_hi > dp_max) & (c1_hi >= c2_hi)
+                t2_hi = v2_hi & (~t1_hi) & (c2_hi > dp_max)
+                par_max[ii] = t1_hi.to(torch.uint8) + t2_hi.to(torch.uint8) * 2
+                dp_max = torch.where(t1_hi, r1_hi, torch.where(t2_hi, r2_hi, dp_max))
+
+            def _bt(dp_vals: torch.Tensor, par: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                dist = torch.where(torch.isfinite(dp_vals), (dp_vals - target).abs(), pos_inf)
+                cur_q = dist.argmin(dim=-1, keepdim=True)  # [B, 1] exact FP64 real-sum selection
+                mask_w = torch.zeros((bsz, k_w), device=dev, dtype=torch.bool)
+                for jj in range(k_w - 1, -1, -1):
+                    code = par[jj].gather(1, cur_q).squeeze(-1)
+                    mask_w[:, jj] = code > 0
+                    wi_1d = w_fl[:, jj]
+                    step = torch.where(code == 2, wi_1d + 1, torch.where(code == 1, wi_1d, zeros_l))
+                    cur_q = (cur_q - step.unsqueeze(-1)).clamp_min(0)
+                return mask_w
+
+            return [(_bt(dp_min, par_min, tgt), _bt(dp_max, par_max, tgt)) for tgt in targets]
+
+        def _complete_tail_from_head(head_mask: torch.Tensor) -> torch.Tensor:
+            """9B-P0-3 Mode B/C: Absorb 100% of head imbalance using tail a_s[:, k_dp:] (O(N))."""
+            mask_full = torch.zeros((bsz, n), device=dev, dtype=torch.bool)
+            mask_full[:, :k_dp] = head_mask
+            if n <= k_dp:
+                return mask_full
+            sa = torch.where(head_mask, a_s[:, :k_dp], torch.zeros_like(a_s[:, :k_dp])).sum(dim=-1)
+            sb = (s_head.squeeze(-1) - sa).clamp_min(0.0)
+            t_len_c = n - k_dp
+            t_lpt_c = min(t_len_c, 192)
+            for j in range(t_lpt_c):
+                cj = a_s[:, k_dp + j]
+                put_a = sa <= sb
+                mask_full[:, k_dp + j] = put_a
+                sa = torch.where(put_a, sa + cj, sa)
+                sb = torch.where(put_a, sb, sb + cj)
+            if t_len_c > t_lpt_c:
+                rem_c = a_s[:, k_dp + t_lpt_c :]
+                cs_rc = torch.cumsum(rem_c, dim=-1)
+                tot_rc = cs_rc[:, -1:]
+                v0_rc = 2.0 * torch.minimum(sa.unsqueeze(-1), sb.unsqueeze(-1) + tot_rc)
+                v_rc = 2.0 * torch.minimum(
+                    sa.unsqueeze(-1) + cs_rc,
+                    sb.unsqueeze(-1) + (tot_rc - cs_rc).clamp_min(0.0),
+                )
+                v_all_rc = torch.cat([v0_rc, v_rc], dim=-1)
+                best_rkc = v_all_rc.argmax(dim=-1, keepdim=True)
+                ar_rc = torch.arange(
+                    1, t_len_c - t_lpt_c + 1, device=dev, dtype=torch.long
+                ).unsqueeze(0)
+                mask_full[:, k_dp + t_lpt_c :] = ar_rc <= best_rkc
+            return mask_full
+
+        def _pair_balanced_tail(head_mask: torch.Tensor) -> torch.Tensor:
+            if n <= k_dp:
+                return head_mask
+            mask_full = torch.zeros((bsz, n), device=dev, dtype=torch.bool)
+            mask_full[:, :k_dp] = head_mask
+            mask_full[:, k_dp:] = m_tail
+            return mask_full
+
+        # Stage-1 Dual FPTAS DP on top-64 caps (Mode A; plus Mode B & Mode C when n > 64)
+        stage1_targets: tuple[torch.Tensor, ...]
+        if n > k_dp:
+            t_abs = 0.5 * s_head
+            s_tail = (tot - s_head).clamp_min(0.0)
+            t_comp = (0.5 * (s_head - s_tail)).clamp_min(0.0)
+            stage1_targets = (t_head, t_abs, t_comp)
+        else:
+            stage1_targets = (t_head,)
+        dp_stage1 = _run_dual_fptas_dp(a_s[:, :k_dp], t_head, stage1_targets)
+
+        m_dp_lo = _pair_balanced_tail(dp_stage1[0][0])
+        m_dp_hi = _pair_balanced_tail(dp_stage1[0][1])
+        candidates: list[tuple[torch.Tensor, torch.Tensor]] = [
+            (g_pref, m_pref),
+            (g_lpt, m_lpt),
+            (_eval_sorted_mask(m_dp_lo), m_dp_lo),
+            (_eval_sorted_mask(m_dp_hi), m_dp_hi),
+        ]
+        m_mode_b_lo: torch.Tensor | None = None
+        if n > k_dp:
+            for idx_m in (1, 2):
+                m_b_lo = _complete_tail_from_head(dp_stage1[idx_m][0])
+                m_b_hi = _complete_tail_from_head(dp_stage1[idx_m][1])
+                if idx_m == 1:
+                    m_mode_b_lo = m_b_lo
+                candidates.append((_eval_sorted_mask(m_b_lo), m_b_lo))
+                candidates.append((_eval_sorted_mask(m_b_hi), m_b_hi))
+
+        # Pick exact winning real partition per batch row among all candidates!
+        best_g = g_alt
+        best_m_sorted = m_alt
+        for g_cand, m_cand in candidates:
+            better = g_cand > best_g
+            best_g = torch.where(better, g_cand, best_g)
+            best_m_sorted = torch.where(better.unsqueeze(-1), m_cand, best_m_sorted)
+
+        def _polish_masks(
+            starts: list[torch.Tensor], n_passes: int
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """Zero-sync multi-start FP64 all-N 1-move + O(N log N) searchsorted 1-swap."""
+            n_st = len(starts)
+            m_cur = torch.cat(starts, dim=0).clone()  # [P, n]
+            p_tot = n_st * bsz
+            a_p = a_s.repeat(n_st, 1)
+            tot_p = tot_1d.repeat(n_st)
+            zero_p = torch.zeros_like(a_p)
+            p_arange = torch.arange(p_tot, device=dev, dtype=torch.long)
+            tol_imp = 1e-15 * tot_p
+
+            for _ in range(n_passes):
+                s_a = torch.where(m_cur, a_p, zero_p).sum(dim=-1)
+                diff = 2.0 * s_a - tot_p
+                cur_abs = diff.abs()
+
+                # 1-move across ALL n assets (O(N))
+                sign_n = torch.where(m_cur, -1.0, 1.0)
+                abs_m1 = (diff.unsqueeze(-1) + 2.0 * sign_n * a_p).abs()
+                best_abs1, idx1 = abs_m1.min(dim=-1)
+
+                # Globally exact 1-swap across ALL n assets (0..n-1) via O(N log N) searchsorted!
+                b_vals = torch.where(~m_cur, a_p, pos_inf)
+                b_sorted, b_ord = torch.sort(b_vals, dim=-1)
+                target_j = a_p - 0.5 * diff.unsqueeze(-1)
+                pos = torch.searchsorted(b_sorted, target_j)
+                p_hi = pos.clamp(0, n - 1)
+                p_lo = (pos - 1).clamp(0, n - 1)
+
+                v_hi = b_sorted.gather(1, p_hi)
+                j_hi = b_ord.gather(1, p_hi)
+                ok_hi = m_cur & torch.isfinite(v_hi)
+                v_hi_safe = torch.where(ok_hi, v_hi, zero_p)
+                d_hi = torch.where(
+                    ok_hi, (diff.unsqueeze(-1) - 2.0 * (a_p - v_hi_safe)).abs(), pos_inf
+                )
+
+                v_lo = b_sorted.gather(1, p_lo)
+                j_lo = b_ord.gather(1, p_lo)
+                ok_lo = m_cur & torch.isfinite(v_lo)
+                v_lo_safe = torch.where(ok_lo, v_lo, zero_p)
+                d_lo = torch.where(
+                    ok_lo, (diff.unsqueeze(-1) - 2.0 * (a_p - v_lo_safe)).abs(), pos_inf
+                )
+
+                pick_lo = d_lo < d_hi
+                best_d_i = torch.where(pick_lo, d_lo, d_hi)
+                best_j_i = torch.where(pick_lo, j_lo, j_hi)
+                best_abs2, sw_i = best_d_i.min(dim=-1)
+                sw_j = best_j_i.gather(1, sw_i.unsqueeze(-1)).squeeze(-1)
+
+                use_m1 = (best_abs1 + tol_imp < cur_abs) & (best_abs1 <= best_abs2)
+                use_m2 = (~use_m1) & (best_abs2 + tol_imp < cur_abs)
+
+                cur_at_1 = m_cur[p_arange, idx1]
+                m_cur[p_arange, idx1] = torch.where(use_m1, ~cur_at_1, cur_at_1)
+                cur_at_i = m_cur[p_arange, sw_i]
+                cur_at_j = m_cur[p_arange, sw_j]
+                m_cur[p_arange, sw_i] = torch.where(use_m2, torch.zeros_like(cur_at_i), cur_at_i)
+                m_cur[p_arange, sw_j] = torch.where(use_m2, torch.ones_like(cur_at_j), cur_at_j)
+
+            out_g = _eval_sorted_mask(m_cur[:bsz])
+            out_m = m_cur[:bsz]
+            for st_idx in range(1, n_st):
+                m_st = m_cur[st_idx * bsz : (st_idx + 1) * bsz]
+                g_st = _eval_sorted_mask(m_st)
+                better_st = g_st > out_g
+                out_g = torch.where(better_st, g_st, out_g)
+                out_m = torch.where(better_st.unsqueeze(-1), m_st, out_m)
+            return out_g, out_m
+
+        # Multi-start 16-pass polish prevents Mode C eviction & k_ls=128 blind spots
+        polish_starts = [best_m_sorted, m_lpt, m_alt]
+        if m_mode_b_lo is not None:
+            polish_starts.append(m_mode_b_lo)
+        g_pol, m_pol = _polish_masks(polish_starts, n_passes=16)
+        better_p = g_pol > best_g
+        best_g = torch.where(better_p, g_pol, best_g)
+        best_m_sorted = torch.where(better_p.unsqueeze(-1), m_pol, best_m_sorted)
+
+        # Tail rebalance + Stage-2 Residual-Window Dual FPTAS DP refinement for n > 64:
+        # closes ALL 2-swap / multi-item tail & mid-array tier-boundary local minima (0 host syncs)
+        if n > k_dp:
+            m_reb = _complete_tail_from_head(best_m_sorted[:, :k_dp])
+            g_reb = _eval_sorted_mask(m_reb)
+            better_r = g_reb > best_g
+            best_g = torch.where(better_r, g_reb, best_g)
+            best_m_sorted = torch.where(better_r.unsqueeze(-1), m_reb, best_m_sorted)
+
+            zero_s = torch.zeros_like(a_s)
+            s_a_best = torch.where(best_m_sorted, a_s, zero_s).sum(dim=-1)
+            d_res = (2.0 * s_a_best - tot_1d).abs()
+            cnt_ge = (a_s >= (0.90 * d_res).unsqueeze(-1)).sum(dim=-1).clamp(min=k_dp, max=n)
+            ar64 = torch.arange(k_dp, device=dev, dtype=torch.long).unsqueeze(0)  # [1, 64]
+
+            # win1: active-scale contiguous tail (localized tail & middle+dust traps for any N)
+            win1 = cnt_ge.unsqueeze(-1) - k_dp + ar64
+            # win2: strictly-unique strided active prefix (wide multi-tier traps e.g. 35v65)
+            win2 = (ar64 * cnt_ge.unsqueeze(-1)) // k_dp
+            # win3: tier-boundary neighborhood (mid-array [H]*200+[a]*k_a+[b]*k_b+[c]*200 traps)
+            adj_diff = (a_s[:, :-1] - a_s[:, 1:]).abs()
+            adj_gap = torch.maximum(
+                F.pad(adj_diff, (1, 0), value=0.0),
+                F.pad(adj_diff, (0, 1), value=0.0),
+            )
+            smooth_gap = F.max_pool1d(
+                adj_gap.unsqueeze(1), kernel_size=17, stride=1, padding=8
+            ).squeeze(1) + 0.25 * F.max_pool1d(
+                adj_gap.unsqueeze(1), kernel_size=33, stride=1, padding=16
+            ).squeeze(1)
+            in_active = ar_n < cnt_ge.unsqueeze(-1)
+            win3_score = torch.where(in_active, smooth_gap, torch.full_like(smooth_gap, -1.0))
+            win3_raw = torch.topk(win3_score, k=k_dp, dim=-1).indices
+            win3, _ = torch.sort(win3_raw, dim=-1)
+
+            base_m = best_m_sorted
+            base_sa = s_a_best.unsqueeze(-1)  # [B, 1]
+            for win_idx in (win1, win2, win3):
+                a_w = a_s.gather(1, win_idx)  # [B, 64]
+                s_w = a_w.sum(dim=-1, keepdim=True)  # [B, 1]
+                m_w_cur = base_m.gather(1, win_idx)
+                sa_win_cur = torch.where(m_w_cur, a_w, torch.zeros_like(a_w)).sum(
+                    dim=-1, keepdim=True
+                )
+                sa_comp = (base_sa - sa_win_cur).clamp_min(0.0)
+                t_raw = torch.minimum(s_w, (0.5 * tot - sa_comp).clamp_min(0.0))
+                flip_win = t_raw > (0.5 * s_w)
+                t_sym = torch.where(flip_win, (s_w - t_raw).clamp_min(0.0), t_raw)
+                m_w_lo, m_w_hi = _run_dual_fptas_dp(a_w, 0.5 * s_w, (t_sym,))[0]
+                for m_w_raw in (m_w_lo, m_w_hi):
+                    m_w_new = torch.where(flip_win, ~m_w_raw, m_w_raw)
+                    m_s2 = base_m.clone()
+                    m_s2.scatter_(1, win_idx, m_w_new)
+                    g_s2 = _eval_sorted_mask(m_s2)
+                    better_s2 = g_s2 > best_g
+                    best_g = torch.where(better_s2, g_s2, best_g)
+                    best_m_sorted = torch.where(better_s2.unsqueeze(-1), m_s2, best_m_sorted)
+
+            # Final 6-pass all-N 1-move + searchsorted 1-swap dust polish
+            g_dust, m_dust = _polish_masks([best_m_sorted], n_passes=6)
+            better_d = g_dust > best_g
+            best_g = torch.where(better_d, g_dust, best_g)
+            best_m_sorted = torch.where(better_d.unsqueeze(-1), m_dust, best_m_sorted)
+
+        best_m_orig = torch.zeros_like(best_m_sorted)
+        best_m_orig.scatter_(1, perm, best_m_sorted)
+        return best_g * safe_scale.squeeze(-1), best_m_orig
+
+    if bsz_total <= 32:
+        g_out, m_out = _solve_chunk(c_flat)
+    else:
+        g_parts: list[torch.Tensor] = []
+        m_parts: list[torch.Tensor] = []
+        for s0 in range(0, bsz_total, 32):
+            gb, mb = _solve_chunk(c_flat[s0 : s0 + 32])
+            g_parts.append(gb)
+            m_parts.append(mb)
+        g_out = torch.cat(g_parts, dim=0)
+        m_out = torch.cat(m_parts, dim=0)
+
+    return (
+        g_out.reshape(orig_prefix).to(dtype=caps.dtype),
+        m_out.reshape(caps.shape),
+    )
+
+
+def _dollar_neutral_max_gross(caps: torch.Tensor) -> torch.Tensor:
+    """9B-P0-3: Zero-sync achievable dollar-neutral gross `max sum |w_i|` s.t. `sum w_i=0`."""
+    return _dollar_neutral_optimal_bipartition(caps)[0]
 
 
 def _safe_zscore_cs(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -278,6 +765,13 @@ def _box_sum_project_exact(
 # ---------------------------------------------------------------------------
 
 
+def _require_strict_bool(name: str, value: Any) -> bool:
+    """6B-P0-1: Reject truthy strings/ints (e.g. 'False') — require strict Python bool."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a strict bool, got {type(value).__name__}: {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class InstitutionalMarketRules:
     """Strict FM-8 US vs CN market settlement & microstructure rule specification."""
@@ -287,7 +781,7 @@ class InstitutionalMarketRules:
     execution_fill_mode: str = "next_open_vwap"
     vwap_blend: float = 0.50
 
-    # Portfolio & Anti-Cash-Hiding constraints
+    # Portfolio & Anti-Cash-Hiding constraints (7B-P2-1: exact V14 positional field order!)
     gross_floor: float = 0.65
     gross_limit: float = 1.00
     pos_cap: float = 0.05
@@ -325,6 +819,10 @@ class InstitutionalMarketRules:
     cn_csi300_hedge_fee_bps: float = 1.5
     trading_halt_freeze: bool = True
 
+    # V15 selective abstention controls (appended AFTER V14 fields to preserve positional ABI!)
+    hard_gross_floor_min: float = HARD_GROSS_FLOOR_MIN
+    allow_v15_selective_abstention: bool = False
+
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
             raise ValueError(
@@ -342,6 +840,7 @@ class InstitutionalMarketRules:
         for fname in (
             "vwap_blend",
             "gross_floor",
+            "hard_gross_floor_min",
             "gross_limit",
             "pos_cap",
             "neutral_tol",
@@ -368,14 +867,105 @@ class InstitutionalMarketRules:
             "cn_csi300_hedge_fee_bps",
         ):
             _require_finite(fname, getattr(self, fname))
-        if any(not math.isfinite(float(b)) or float(b) <= 0.0 for b in self.cn_board_limits):
-            raise ValueError(f"cn_board_limits must be finite positive; got {self.cn_board_limits}")
+        # 10B-P1-12: Reject negative fee/spread/borrow/slippage/cap rates (no rebate free-lunch!)
+        for nn_name in (
+            "neutral_tol",
+            "carryover_decay",
+            "us_commission_bps",
+            "us_base_spread_bps",
+            "us_gc_borrow_bps_annual",
+            "us_htb_borrow_bps_annual",
+            "us_liquidation_slippage_bps",
+            "cn_limit_eps",
+            "cn_stamp_duty_sell_bps",
+            "cn_commission_bps",
+            "cn_transfer_fee_bps",
+            "cn_base_spread_bps",
+            "cn_csi300_hedge_ratio",
+            "cn_csi300_hedge_fee_bps",
+        ):
+            if float(getattr(self, nn_name)) < 0.0:
+                raise ValueError(f"{nn_name} must be >= 0.0; got {getattr(self, nn_name)}")
+        for pos_name in (
+            "aum_usd",
+            "pos_cap",
+            "max_adv_participation",
+            "us_htb_vol_threshold",
+            "us_margin_max_leverage",
+        ):
+            if float(getattr(self, pos_name)) <= 0.0:
+                raise ValueError(f"{pos_name} must be > 0.0; got {getattr(self, pos_name)}")
+        if not (0.0 <= float(self.us_margin_maintenance_equity) <= 1.0):
+            raise ValueError(
+                "us_margin_maintenance_equity must be in [0, 1]; "
+                f"got {self.us_margin_maintenance_equity}"
+            )
+        if float(self.us_margin_delever_target) < 0.0:
+            raise ValueError(
+                f"us_margin_delever_target must be >= 0.0; got {self.us_margin_delever_target}"
+            )
+        if float(self.us_ssr_drop_threshold) > 0.0:
+            raise ValueError(
+                f"us_ssr_drop_threshold must be <= 0.0; got {self.us_ssr_drop_threshold}"
+            )
+        if (
+            isinstance(self.us_ssr_active_sessions, bool)
+            or not isinstance(self.us_ssr_active_sessions, int)
+            or self.us_ssr_active_sessions < 0
+        ):
+            raise ValueError(
+                f"us_ssr_active_sessions must be a non-negative int; "
+                f"got {self.us_ssr_active_sessions!r}"
+            )
+        # 12B-P2-1: Enforce strict Python bool on ALL boolean market flags & [0, 1] carryover_decay.
+        _require_strict_bool("enforce_dollar_neutral", self.enforce_dollar_neutral)
+        _require_strict_bool("cn_t_plus_1_lock", self.cn_t_plus_1_lock)
+        _require_strict_bool("trading_halt_freeze", self.trading_halt_freeze)
+        if not (0.0 <= float(self.carryover_decay) <= 1.0):
+            raise ValueError(
+                f"carryover_decay must be in [0, 1]; got {self.carryover_decay}"
+            )
+        if not (0.0 <= float(self.us_delisting_recovery_rate) <= 1.0):
+            raise ValueError(
+                "us_delisting_recovery_rate must be in [0, 1]; "
+                f"got {self.us_delisting_recovery_rate}"
+            )
+        if not isinstance(self.cn_board_limits, (tuple, list)) or len(self.cn_board_limits) < 3:
+            raise ValueError(
+                "cn_board_limits must be a tuple/list of length >= 3; "
+                f"got {self.cn_board_limits!r}"
+            )
+        for idx_b, b_val in enumerate(self.cn_board_limits):
+            fb = _require_finite(f"cn_board_limits[{idx_b}]", b_val)
+            if fb <= 0.0:
+                raise ValueError(
+                    f"cn_board_limits[{idx_b}] must be finite positive; got {b_val!r}"
+                )
         if not (0.0 <= float(self.vwap_blend) <= 1.0):
             raise ValueError(f"vwap_blend must be in [0, 1]; got {self.vwap_blend}")
-        if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN:
+        if not (0.0 <= float(self.hard_gross_floor_min) <= 1.0):
+            raise ValueError(
+                f"hard_gross_floor_min must be in [0, 1]; got {self.hard_gross_floor_min}"
+            )
+        allow_abstention = _require_strict_bool(
+            "allow_v15_selective_abstention", self.allow_v15_selective_abstention
+        )
+        if not allow_abstention:
+            if float(self.hard_gross_floor_min) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"V14 anti-cash-hiding seal violation: hard_gross_floor_min="
+                    f"{self.hard_gross_floor_min} < {HARD_GROSS_FLOOR_MIN} requires explicit "
+                    "allow_v15_selective_abstention=True"
+                )
+            if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"Anti-cash-hiding violation: gross_floor={self.gross_floor} < "
+                    f"{HARD_GROSS_FLOOR_MIN}"
+                )
+        if float(self.gross_floor) < float(self.hard_gross_floor_min):
             raise ValueError(
                 f"Anti-cash-hiding violation: gross_floor={self.gross_floor} < "
-                f"{HARD_GROSS_FLOOR_MIN}"
+                f"{self.hard_gross_floor_min}"
             )
         if float(self.gross_limit) < float(self.gross_floor):
             raise ValueError(
@@ -574,45 +1164,60 @@ class InstitutionalSafeProjector(nn.Module):
                 )
                 g_dn = w_dn.abs().sum(dim=-1, keepdim=True)
 
-                # Balanced long/short split so we can ALWAYS reach gross_floor when feasible!
+                # 11B-P0-1: Strict lexicographic rank split (wf_clean, tie, index) — NEVER
+                # collapsible by additive tie-breaker cancellation! — plus exact capacity-aware
+                # bipartition fallback whenever score-rank cut under-delivers feasible gross!
                 tie = self._deterministic_tiebreak(wf_clean, act_f)
-                # Add tiny tie-breaker strictly scaled below signal spread to preserve exact ranking
-                scale_ref = wf_clean.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-                score_bal = torch.where(act_b, wf_clean + (1e-5 * scale_ref) * tie, zero)
-                # Strictly O(N) capacity-balanced split via 20-step bisection equalizing C_L ~ C_S
-                s_det = score_bal.detach()
-                sent_th = s_det.abs().amax(dim=-1, keepdim=True) + 10.0
-                th_lo = torch.where(act_b, s_det, sent_th).amin(dim=-1, keepdim=True) - 1e-4
-                th_hi = torch.where(act_b, s_det, -sent_th).amax(dim=-1, keepdim=True) + 1e-4
-                tot_cap = cap.sum(dim=-1, keepdim=True)
-                half_cap_tgt = 0.5 * tot_cap
-                for _ in range(20):
-                    th_mid = 0.5 * (th_lo + th_hi)
-                    cap_long = torch.where(act_b & (s_det >= th_mid), cap, zero).sum(
-                        dim=-1, keepdim=True
-                    )
-                    # cap_long decreases as th_mid increases
-                    too_many_long = cap_long > half_cap_tgt
-                    th_lo = torch.where(too_many_long, th_mid, th_lo)
-                    th_hi = torch.where(too_many_long, th_hi, th_mid)
-                # Evaluate both sides of bracket [th_lo, th_hi] and pick the split maximizing
-                # balanced capacity min(C_long, C_short) so 2*min >= tot_cap - cap_max ALWAYS!
-                long_m1 = act_b & (score_bal >= th_lo)
-                short_m1 = act_b & (~long_m1)
-                min_c1 = torch.minimum(
-                    torch.where(long_m1, cap, zero).sum(dim=-1, keepdim=True),
-                    torch.where(short_m1, cap, zero).sum(dim=-1, keepdim=True),
+                s_det = wf_clean.detach()
+                act_score = torch.where(act_b, s_det, torch.full_like(s_det, -1e30))
+                # Strict total order: first sort by deterministic tie-break (stable preserves
+                # unique index order), then stably sort by active score descending.
+                idx_tie = torch.argsort(tie.detach(), dim=-1, descending=True, stable=True)
+                score_by_tie = act_score.gather(-1, idx_tie)
+                idx_rel = torch.argsort(score_by_tie, dim=-1, descending=True, stable=True)
+                order = idx_tie.gather(-1, idx_rel)  # [B, N] strictly total permutation
+
+                cap_ord = torch.where(act_b, cap, zero).gather(-1, order)
+                cs_ord = torch.cumsum(cap_ord, dim=-1)
+                tot_cap = cs_ord[:, -1:]
+                cut_vals = 2.0 * torch.minimum(cs_ord, (tot_cap - cs_ord).clamp_min(0.0))
+                best_cut = cut_vals.argmax(dim=-1, keepdim=True)  # [B, 1]
+                ar_n = torch.arange(n_assets, device=wf.device, dtype=torch.long).unsqueeze(0)
+                long_ord = ar_n <= best_cut
+                long_rank = torch.zeros_like(act_b)
+                long_rank.scatter_(1, order, long_ord)
+                long_rank = long_rank & act_b
+                short_rank = act_b & (~long_rank)
+                c_long_r = torch.where(long_rank, cap, zero).sum(dim=-1, keepdim=True)
+                c_short_r = torch.where(short_rank, cap, zero).sum(dim=-1, keepdim=True)
+                max_feas_rank = torch.where(
+                    valid_ls, 2.0 * torch.minimum(c_long_r, c_short_r), zero_tgt
                 )
-                long_m2 = act_b & (score_bal >= th_hi)
-                short_m2 = act_b & (~long_m2)
-                min_c2 = torch.minimum(
-                    torch.where(long_m2, cap, zero).sum(dim=-1, keepdim=True),
-                    torch.where(short_m2, cap, zero).sum(dim=-1, keepdim=True),
+
+                # Capacity-aware optimal bipartition guarantees self-consistency with
+                # measure_violations (post_proj_violation_rate == 0.0 on EVERY feasible cap!).
+                opt_gross_1d, opt_mask_raw = _dollar_neutral_optimal_bipartition(
+                    torch.where(act_b, cap, zero)
                 )
-                use_m1 = min_c1 >= min_c2
-                th_bal = torch.where(use_m1, th_lo, th_hi)
-                long_mask = torch.where(use_m1, long_m1, long_m2)
-                short_mask = torch.where(use_m1, short_m1, short_m2)
+                opt_gross = torch.where(valid_ls, opt_gross_1d.unsqueeze(-1), zero_tgt)
+                req_floor = torch.minimum(torch.full_like(opt_gross, g_floor), opt_gross)
+                need_cap_fallback = valid_ls & (max_feas_rank + 1e-6 < req_floor)
+
+                # Orient optimal bipartition so the higher-score side is LONG!
+                opt_a = opt_mask_raw & act_b
+                opt_b = (~opt_mask_raw) & act_b
+                cnt_a = opt_a.to(dtype=calc_dt).sum(dim=-1, keepdim=True).clamp_min(1.0)
+                cnt_b = opt_b.to(dtype=calc_dt).sum(dim=-1, keepdim=True).clamp_min(1.0)
+                mean_a = torch.where(opt_a, s_det, zero).sum(dim=-1, keepdim=True) / cnt_a
+                mean_b = torch.where(opt_b, s_det, zero).sum(dim=-1, keepdim=True) / cnt_b
+                tie_a = torch.where(opt_a, tie.detach(), zero).sum(dim=-1, keepdim=True) / cnt_a
+                tie_b = torch.where(opt_b, tie.detach(), zero).sum(dim=-1, keepdim=True) / cnt_b
+                a_is_long = (mean_a > mean_b) | ((mean_a == mean_b) & (tie_a >= tie_b))
+                opt_long = torch.where(a_is_long, opt_a, opt_b)
+                opt_short = torch.where(a_is_long, opt_b, opt_a)
+
+                long_mask = torch.where(need_cap_fallback, opt_long, long_rank)
+                short_mask = torch.where(need_cap_fallback, opt_short, short_rank)
                 c_long = torch.where(long_mask, cap, zero).sum(dim=-1, keepdim=True)
                 c_short = torch.where(short_mask, cap, zero).sum(dim=-1, keepdim=True)
                 max_feas_ls = torch.where(valid_ls, 2.0 * torch.minimum(c_long, c_short), zero_tgt)
@@ -634,8 +1239,15 @@ class InstitutionalSafeProjector(nn.Module):
 
                 # Exact split-waterfill reaching exact g_tgt (0.5*g_tgt long, -0.5*g_tgt short)
                 half_tgt = 0.5 * g_tgt
-                pos_s = F.relu(score_bal - th_bal) + 1e-4 * (tie.abs() + 0.1)
-                neg_s = F.relu(th_bal - score_bal) + 1e-4 * (tie.abs() + 0.1)
+                big_s = wf_clean.detach().abs().amax(dim=-1, keepdim=True) + 10.0
+                min_long = torch.where(long_mask, wf_clean.detach(), big_s).amin(
+                    dim=-1, keepdim=True
+                )
+                max_short = torch.where(short_mask, wf_clean.detach(), -big_s).amax(
+                    dim=-1, keepdim=True
+                )
+                pos_s = F.relu(wf_clean - min_long) + 1e-4 * (tie.abs() + 0.1)
+                neg_s = F.relu(max_short - wf_clean) + 1e-4 * (tie.abs() + 0.1)
                 w_long = _box_sum_project_exact(
                     pos_s,
                     zero,
@@ -705,12 +1317,13 @@ class InstitutionalSafeProjector(nn.Module):
         # Feasible gross floor depends on universe capacity (and >= 2 assets for dollar-neutral)
         tot_cap = cap.sum(dim=-1)
         if self.rules.enforce_dollar_neutral:
-            # Conservative upper bound on achievable dollar-neutral gross when assets exist
+            # 9B-P0-3: Exact achievable dollar-neutral gross cap (2*[.40] -> 0.80 >= 0.65!)
+            dn_max = _dollar_neutral_max_gross(cap)
             feas_floor = torch.where(
                 n_act >= 2.0,
                 torch.minimum(
                     torch.full_like(tot_cap, float(self.rules.gross_floor)),
-                    tot_cap - cap.amax(dim=-1),
+                    dn_max,
                 ).clamp_min(0.0),
                 torch.zeros_like(tot_cap),
             )
@@ -792,6 +1405,32 @@ class TransientPermanentImpactConfig:
             raise ValueError(f"transient_decay must be in [0, 1]; got {self.transient_decay}")
         if not (0.0 <= float(self.permanent_decay) <= 1.0):
             raise ValueError(f"permanent_decay must be in [0, 1]; got {self.permanent_decay}")
+        # 10B-P1-12: Reject negative impact/spread coefficients (blocks fee-erasing rebates!)
+        for nn_name in (
+            "temporary_eta",
+            "transient_kappa",
+            "permanent_gamma",
+            "spread_vol_beta",
+            "spread_vix_beta",
+            "max_trace_impact",
+        ):
+            if float(getattr(self, nn_name)) < 0.0:
+                raise ValueError(f"{nn_name} must be >= 0.0; got {getattr(self, nn_name)}")
+        for pos_name in (
+            "impact_exponent",
+            "ref_daily_vol",
+            "ref_vix",
+            "min_physical_vol",
+            "max_physical_vol",
+            "min_physical_adv",
+        ):
+            if float(getattr(self, pos_name)) <= 0.0:
+                raise ValueError(f"{pos_name} must be > 0.0; got {getattr(self, pos_name)}")
+        if float(self.min_physical_vol) > float(self.max_physical_vol):
+            raise ValueError(
+                f"min_physical_vol={self.min_physical_vol} > "
+                f"max_physical_vol={self.max_physical_vol}"
+            )
 
 
 class TransientPermanentImpactModel(nn.Module):
@@ -985,6 +1624,9 @@ class ExecutionState:
     peak_equity: torch.Tensor  # [B] running peak NAV
     hedge_weight: torch.Tensor  # [B] CN CSI-300 index futures short hedge ratio (>= 0)
     attainable_gross_cap: torch.Tensor  # [B] policy-independent physical ADV attainable gross
+    attainable_asset_cap: torch.Tensor | None = (
+        None  # [B, N] 2B-P1-5 per-asset capped physical attainable weight
+    )
 
     def clone(self) -> ExecutionState:
         return ExecutionState(
@@ -1001,6 +1643,11 @@ class ExecutionState:
             peak_equity=self.peak_equity.clone(),
             hedge_weight=self.hedge_weight.clone(),
             attainable_gross_cap=self.attainable_gross_cap.clone(),
+            attainable_asset_cap=(
+                self.attainable_asset_cap.clone()
+                if self.attainable_asset_cap is not None
+                else None
+            ),
         )
 
 
@@ -1064,6 +1711,7 @@ class ExecutionMicrostructureEngine(nn.Module):
             peak_equity=torch.ones(batch_size, device=dev, dtype=dtype),
             hedge_weight=torch.zeros(batch_size, device=dev, dtype=dtype),
             attainable_gross_cap=torch.zeros(batch_size, device=dev, dtype=dtype),
+            attainable_asset_cap=z.clone(),
         )
 
     def board_limit_tensor(
@@ -1095,6 +1743,8 @@ class ExecutionMicrostructureEngine(nn.Module):
         board_type: torch.Tensor | None = None,
         limit_up_flag: torch.Tensor | None = None,
         limit_down_flag: torch.Tensor | None = None,
+        contra_ask_depth_at_limit: torch.Tensor | None = None,
+        contra_bid_depth_at_limit: torch.Tensor | None = None,
         halt_mask: torch.Tensor | None = None,
         delisting_mask: torch.Tensor | None = None,
         delisting_recovery: torch.Tensor | None = None,
@@ -1127,10 +1777,46 @@ class ExecutionMicrostructureEngine(nn.Module):
         bsz, n_assets = int(state.weights.shape[0]), int(state.weights.shape[1])
         dev, dt = state.weights.device, _calc_dtype(state.weights.dtype)
 
+        # 2B-P1-5: Fail closed BEFORE n_assets==0 early return, rejecting non-finite/negative scalar
+        # cap or excess over held exposure when attainable_asset_cap is None OR n_assets == 0
+        # (incl. initialized empty (B, 0) attainable_asset_cap!), while staying 0-sync on hot n>0!
+        if state.attainable_asset_cap is not None and tuple(state.attainable_asset_cap.shape) != (
+            bsz,
+            n_assets,
+        ):
+            raise ValueError(
+                f"attainable_asset_cap shape {tuple(state.attainable_asset_cap.shape)} "
+                f"does not match ({bsz}, {n_assets})"
+            )
+        if state.attainable_asset_cap is None or n_assets == 0:
+            raw_scalar_fp64 = state.attainable_gross_cap.to(device=dev, dtype=torch.float64)
+            if not bool((torch.isfinite(raw_scalar_fp64) & (raw_scalar_fp64 >= 0.0)).all()):
+                raise ValueError(
+                    "attainable_gross_cap must be finite and >= 0 when attainable_asset_cap is "
+                    "None or n_assets == 0"
+                )
+            w_abs_fp64 = _sanitize(state.weights.to(dtype=torch.float64)).abs()
+            if n_assets > 0:
+                raw_m_fp64 = (
+                    _sanitize(asset_mask.to(device=dev, dtype=torch.float64)) > 0.5
+                ).to(dtype=torch.float64)
+                delist_fp64 = (
+                    _sanitize(state.delisted_permanently.to(dtype=torch.float64)) > 0.5
+                ).to(dtype=torch.float64)
+                held_sum_fp64 = (w_abs_fp64 * raw_m_fp64 * (1.0 - delist_fp64)).sum(dim=-1)
+            else:
+                held_sum_fp64 = torch.zeros(bsz, device=dev, dtype=torch.float64)
+            if bool((raw_scalar_fp64 > held_sum_fp64 + 1e-6).any()):
+                raise ValueError(
+                    "attainable_asset_cap required when attainable_gross_cap exceeds "
+                    "held exposure"
+                )
+
         if n_assets == 0:
             zero_b = torch.zeros(bsz, device=dev, dtype=dt)
             return state.clone(), dict(
                 weights=state.weights.clone(),
+                weights_projected=state.weights.clone(),
                 dw_requested=state.weights.clone(),
                 dw_executed=state.weights.clone(),
                 unfilled_delta=state.weights.clone(),
@@ -1156,6 +1842,7 @@ class ExecutionMicrostructureEngine(nn.Module):
                 turnover=zero_b,
                 gross_exposure=zero_b,
                 attainable_gross_floor=zero_b,
+                physical_attainable_gross=zero_b,
                 pacing_throttled_vol=zero_b,
                 mean_pacing=torch.ones(bsz, device=dev, dtype=dt),
                 max_participation_realized=zero_b,
@@ -1274,6 +1961,10 @@ class ExecutionMicrostructureEngine(nn.Module):
             else:
                 r_intra = ret_cc
 
+            ask_cap_lim: torch.Tensor | None = None
+            has_ask_depth: torch.Tensor | None = None
+            nat_up: torch.Tensor | None = None
+
             if self.rules.market == "CN":
                 # (a) HARD CN long-only + T+1 sellable lock
                 if self.rules.cn_t_plus_1_lock:
@@ -1286,28 +1977,62 @@ class ExecutionMicrostructureEngine(nn.Module):
                     t_plus_1_blocked = F.relu(eff_sell - max_sell_lo)
                     eff_sell = torch.minimum(eff_sell, max_sell_lo)
 
-                # (b) Exact board-aware limit-up / limit-down lock-in
+                # (b) Exact board-aware limit-up / limit-down lock-in (D9 causal open fix:
+                # strictly opening gap observed at open auction or explicit causal flags;
+                # NEVER peek at future close-to-close `ret_cc`! Distinguishes a price-band
+                # touch with executable contra-side depth from a genuinely locked queue.)
                 bands = self.board_limit_tensor(board_type, w_prev)
                 eps_lim = float(self.rules.cn_limit_eps)
-                # Explicit flags OR opening/session limit lock-in
-                nat_up = (r_gap >= bands - eps_lim) | (ret_cc >= bands - eps_lim)
-                nat_dn = (r_gap <= -(bands - eps_lim)) | (ret_cc <= -(bands - eps_lim))
+                nat_up = r_gap >= bands - eps_lim
+                nat_dn = r_gap <= -(bands - eps_lim)
+                if contra_ask_depth_at_limit is not None:
+                    ask_cap_lim = _sanitize(
+                        contra_ask_depth_at_limit.to(device=dev, dtype=dt)
+                    ).clamp_min(0.0)
+                    has_ask_depth = ask_cap_lim > 0.0
+                    nat_up_locked = nat_up & (~has_ask_depth)
+                else:
+                    ask_cap_lim = None
+                    has_ask_depth = None
+                    nat_up_locked = nat_up
+                if contra_bid_depth_at_limit is not None:
+                    bid_cap_lim = _sanitize(
+                        contra_bid_depth_at_limit.to(device=dev, dtype=dt)
+                    ).clamp_min(0.0)
+                    has_bid_depth = bid_cap_lim > 0.0
+                    nat_dn_locked = nat_dn & (~has_bid_depth)
+                else:
+                    bid_cap_lim = None
+                    has_bid_depth = None
+                    nat_dn_locked = nat_dn
                 lim_up = (
-                    (nat_up | (_sanitize(limit_up_flag.to(device=dev, dtype=dt)) > 0.5))
+                    (nat_up_locked | (_sanitize(limit_up_flag.to(device=dev, dtype=dt)) > 0.5))
                     if limit_up_flag is not None
-                    else nat_up
+                    else nat_up_locked
                 ).to(dtype=dt)
                 lim_dn = (
-                    (nat_dn | (_sanitize(limit_down_flag.to(device=dev, dtype=dt)) > 0.5))
+                    (nat_dn_locked | (_sanitize(limit_down_flag.to(device=dev, dtype=dt)) > 0.5))
                     if limit_down_flag is not None
-                    else nat_dn
+                    else nat_dn_locked
                 ).to(dtype=dt)
-                # Limit-up blocks BUYS (sells allowed); limit-down blocks SELLS (buys allowed)!
+                # Locked limit-up blocks BUYS; touch with contra ask depth fills up to ask_cap_lim!
                 blocked_buy_lim = eff_buy * lim_up
-                blocked_sell_lim = eff_sell * lim_dn
-                limit_blocked = blocked_buy_lim + blocked_sell_lim
                 eff_buy = eff_buy * (1.0 - lim_up)
+                if ask_cap_lim is not None and has_ask_depth is not None:
+                    touch_up = nat_up & has_ask_depth & (lim_up < 0.5)
+                    capped_buy = torch.where(touch_up, torch.minimum(eff_buy, ask_cap_lim), eff_buy)
+                    blocked_buy_lim = blocked_buy_lim + (eff_buy - capped_buy)
+                    eff_buy = capped_buy
+                blocked_sell_lim = eff_sell * lim_dn
                 eff_sell = eff_sell * (1.0 - lim_dn)
+                if bid_cap_lim is not None and has_bid_depth is not None:
+                    touch_dn = nat_dn & has_bid_depth & (lim_dn < 0.5)
+                    capped_sell = torch.where(
+                        touch_dn, torch.minimum(eff_sell, bid_cap_lim), eff_sell
+                    )
+                    blocked_sell_lim = blocked_sell_lim + (eff_sell - capped_sell)
+                    eff_sell = capped_sell
+                limit_blocked = blocked_buy_lim + blocked_sell_lim
             else:
                 # US SEC Rule 201 Short Sale Restriction (SSR) uptick rule:
                 # When ssr_countdown > 0 AND asset is NOT on an uptick, cannot open or expand short!
@@ -1347,33 +2072,60 @@ class ExecutionMicrostructureEngine(nn.Module):
             )
 
             # Policy-independent physical attainable gross floor (ZERO policy controllability!):
-            # cumulative full-ADV capacity on entry-tradable live assets (halts/limits/delists)
+            # cumulative full-ADV capacity on entry-tradable live assets (halts/limits/delists),
+            # capped by executable contra ask depth when touching CN upper price band (2B-P1-5).
             entry_tradable = (
                 tradable_mask * (1.0 - lim_up) if self.rules.market == "CN" else tradable_mask
             )
             pos_cap_t = torch.full_like(adv, float(self.rules.pos_cap))
-            step_att_cap = (torch.minimum(max_dw_adv_full, pos_cap_t) * entry_tradable).sum(dim=-1)
+            per_asset_entry_cap = torch.minimum(max_dw_adv_full, pos_cap_t)
+            if (
+                self.rules.market == "CN"
+                and contra_ask_depth_at_limit is not None
+                and nat_up is not None
+                and ask_cap_lim is not None
+                and has_ask_depth is not None
+            ):
+                touch_up_att = nat_up & has_ask_depth & (lim_up < 0.5)
+                per_asset_entry_cap = torch.where(
+                    touch_up_att,
+                    torch.minimum(per_asset_entry_cap, ask_cap_lim),
+                    per_asset_entry_cap,
+                )
+            # 2B-P1-5: Track PER-ASSET capped attainable weight (min(prev_i + avail_i, pos_cap)),
+            # NEVER a portfolio-wide scalar sum, so 19 locked + 1 tradable at 0.05 stays <= 0.05!
+            surv_mask = live_mask * (1.0 - is_delisting_now)
+            if state.attainable_asset_cap is not None:
+                att_asset_prev = _sanitize(
+                    state.attainable_asset_cap.to(device=dev, dtype=dt)
+                ).clamp_min(0.0)
+            else:
+                # 2B-P1-5: Excess scalar cap already rejected fail-closed in FP64 above;
+                # seed strictly from min(|w_prev|, pos_cap) on live assets (zero redistribution).
+                att_asset_prev = torch.minimum(w_prev.abs() * live_mask, pos_cap_t * live_mask)
+            att_asset_next = torch.minimum(
+                att_asset_prev * surv_mask + per_asset_entry_cap * entry_tradable * surv_mask,
+                pos_cap_t * surv_mask,
+            )
             live_tot_cap = (pos_cap_t * live_mask).sum(dim=-1)
             if self.rules.enforce_dollar_neutral:
-                n_live = live_mask.sum(dim=-1)
-                max_univ_g = torch.where(
-                    n_live >= 2.0,
-                    (live_tot_cap - float(self.rules.pos_cap)).clamp_min(0.0),
-                    torch.zeros_like(live_tot_cap),
-                )
+                # 9B-P0-3: Exact achievable dollar-neutral max gross for BOTH universe & attainable
+                # (2*[.40] -> 0.80 >= 0.65; 3*[.20] -> 0.40, NEVER overstating to 0.60!)
+                max_univ_g = _dollar_neutral_max_gross(pos_cap_t * live_mask)
+                dn_att_sum = _dollar_neutral_max_gross(att_asset_next)
             else:
                 max_univ_g = live_tot_cap
-            delist_frac = (
-                (is_delisting_now * live_mask).sum(dim=-1) / live_mask.sum(dim=-1).clamp_min(1.0)
-            ).clamp(0.0, 1.0)
-            att_prev = _sanitize(state.attainable_gross_cap.to(dtype=dt)).clamp_min(0.0) * (
-                1.0 - delist_frac
+                dn_att_sum = att_asset_next.sum(dim=-1)
+            # 9B-P1-1: Expose unclipped physical capacity alongside market-floor-clipped capacity!
+            phys_att_gross = torch.minimum(
+                dn_att_sum,
+                torch.minimum(
+                    torch.full_like(live_tot_cap, float(self.rules.gross_limit)), max_univ_g
+                ),
             )
             att_gross_cap = torch.minimum(
-                att_prev + step_att_cap,
-                torch.minimum(
-                    torch.full_like(live_tot_cap, float(self.rules.gross_floor)), max_univ_g
-                ),
+                phys_att_gross,
+                torch.full_like(live_tot_cap, float(self.rules.gross_floor)),
             )
 
             exec_buy = F.relu(dw_exec)
@@ -1381,10 +2133,16 @@ class ExecutionMicrostructureEngine(nn.Module):
             unfilled_delta = dw_requested - dw_exec
 
             # Update CN T+1 inventories DURING session t:
-            # Sells strictly come out of sellable_start; buys strictly enter locked_buy_inventory!
+            # 10B-P1-15: When cn_t_plus_1_lock=False, sells consume sellable first, then locked!
             if self.rules.market == "CN":
-                sellable_post_exec = (sellable_start - exec_sell).clamp_min(0.0)
-                locked_post_exec = locked_start + exec_buy
+                if self.rules.cn_t_plus_1_lock:
+                    sellable_post_exec = (sellable_start - exec_sell).clamp_min(0.0)
+                    locked_post_exec = locked_start + exec_buy
+                else:
+                    sell_from_sellable = torch.minimum(exec_sell, sellable_start)
+                    sell_from_locked = F.relu(exec_sell - sellable_start)
+                    sellable_post_exec = (sellable_start - sell_from_sellable).clamp_min(0.0)
+                    locked_post_exec = (locked_start - sell_from_locked).clamp_min(0.0) + exec_buy
                 w_exec = sellable_post_exec + locked_post_exec
             else:
                 sellable_post_exec = F.relu(w_prev + dw_exec)
@@ -1430,6 +2188,8 @@ class ExecutionMicrostructureEngine(nn.Module):
                 dw_exec = w_exec - w_prev
                 exec_buy = F.relu(dw_exec)
                 exec_sell = F.relu(-dw_exec)
+                # 10B-P1-16: Recompute sellable_post_exec AFTER forced margin liquidation!
+                sellable_post_exec = F.relu(w_exec)
                 eff_req_final = torch.where(liq_b, dw_liq_req, dw_requested)
                 unfilled_delta = eff_req_final - dw_exec
 
@@ -1461,9 +2221,10 @@ class ExecutionMicrostructureEngine(nn.Module):
             delisting_loss = F.relu(-delist_pnl_asset).sum(dim=-1)
 
             # Halted positions have dw_exec == 0, so w_prev stays frozen & absorbs reopen gap!
-            # Delisted positions have dw_exec == 0, so w_prev absorbs r_delist (0 survivorship!).
+            # 9B-P0-4: Delisted positions MUST book terminal r_delist EVEN if raw asset_mask == 0!
+            held_pnl_mask = torch.maximum(live_mask, is_delisting_now)
             gross_equity_ret = (
-                w_prev * ret_held_eff * live_mask + dw_exec * r_post_fill * tradable_mask
+                w_prev * ret_held_eff * held_pnl_mask + dw_exec * r_post_fill * tradable_mask
             ).sum(dim=-1)
 
             # CN CSI-300 hedged mode: explicit index futures short hedge
@@ -1553,13 +2314,44 @@ class ExecutionMicrostructureEngine(nn.Module):
             net_2x = gross_ret - 2.0 * total_cost_1x
             net_3x = gross_ret - 3.0 * total_cost_1x
 
-            # 9. Post-step Mark-to-Market & Permanent Delisting Closeout
+            # 9. Post-step Mark-to-Market Weight Drift & Permanent Delisting Closeout (10B-P0-4)
+            # Zero-trade price round-trips (+25% then -20%) MUST drift held weights by (1+r)/(1+net)
+            # so passive holdings NEVER fabricate free-rebalance equity!
+            # 11B-P2-2: On true insolvency (1 + net_1x <= 0), close out positions cleanly (w_next=0)
+            # instead of amplifying weights via clamp_min(0.05)!
             delist_perm_next = torch.maximum(delist_perm, is_delisting_now)
             alive_next = 1.0 - delist_perm_next
-            w_next = w_exec * alive_next
-            sellable_next = sellable_post_exec * alive_next
-            locked_next = locked_post_exec * alive_next
-            carry_next = unfilled_delta * alive_next
+            wealth_raw = (1.0 + net_1x).unsqueeze(-1)
+            solvent_mask = (wealth_raw > 0.0).to(dtype=dt)
+            alive_solvent = alive_next * solvent_mask
+            wealth_ratio = wealth_raw.clamp_min(0.05)
+            r_held_surv = ret_held_eff * live_mask
+            r_add_surv = r_post_fill * tradable_mask
+            if self.rules.market == "CN":
+                sellable_mtm = sellable_post_exec * (1.0 + r_held_surv)
+                if self.rules.cn_t_plus_1_lock:
+                    locked_prev_rem = locked_start
+                else:
+                    locked_prev_rem = (locked_start - F.relu(exec_sell - sellable_start)).clamp_min(
+                        0.0
+                    )
+                locked_mtm = locked_prev_rem * (1.0 + r_held_surv) + exec_buy * (1.0 + r_add_surv)
+                sellable_next = (sellable_mtm / wealth_ratio).clamp_min(0.0) * alive_solvent
+                locked_next = (locked_mtm / wealth_ratio).clamp_min(0.0) * alive_solvent
+                w_next = sellable_next + locked_next
+            else:
+                same_sign = (w_prev * w_exec) > 0.0
+                w_stay = torch.where(
+                    same_sign,
+                    torch.sign(w_prev) * torch.minimum(w_prev.abs(), w_exec.abs()),
+                    zero,
+                )
+                w_added = w_exec - w_stay
+                w_mtm = w_stay * (1.0 + r_held_surv) + w_added * (1.0 + r_add_surv)
+                w_next = (w_mtm / wealth_ratio) * alive_solvent
+                sellable_next = F.relu(w_next)
+                locked_next = zero
+            carry_next = unfilled_delta * alive_solvent
 
             # Update US SEC Rule 201 SSR countdown strictly AFTER session t returns realize!
             if self.rules.market == "US":
@@ -1590,8 +2382,10 @@ class ExecutionMicrostructureEngine(nn.Module):
                 last_day_int=cur_day,
                 equity=eq_next,
                 peak_equity=peak_next,
-                hedge_weight=hedge_next,
+                # 12B-P2-2: Insolvency (1 + net_1x <= 0) closes CN CSI-300 hedge with w_next!
+                hedge_weight=hedge_next * solvent_mask.squeeze(-1),
                 attainable_gross_cap=att_gross_cap,
+                attainable_asset_cap=att_asset_next,
             )
 
             req_tot = dw_requested.abs().sum(dim=-1)
@@ -1632,6 +2426,7 @@ class ExecutionMicrostructureEngine(nn.Module):
                 turnover=turnover,
                 gross_exposure=gross_exp,
                 attainable_gross_floor=att_gross_cap,
+                physical_attainable_gross=phys_att_gross,
                 pacing_throttled_vol=pacing_throttled.sum(dim=-1),
                 mean_pacing=mean_pace,
                 max_participation_realized=imp["participation"].amax(dim=-1),
@@ -1672,6 +2467,8 @@ class InstitutionalMarketTape:
     delisting_recovery: torch.Tensor | None = None  # [T, N]
     vix_level: torch.Tensor | None = None  # [T]
     index_return: torch.Tensor | None = None  # [T]
+    contra_ask_depth_at_limit: torch.Tensor | None = None  # [T, N] CN ask depth at limit-up
+    contra_bid_depth_at_limit: torch.Tensor | None = None  # [T, N] CN bid depth at limit-down
 
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
@@ -1692,12 +2489,44 @@ class InstitutionalMarketTape:
         ):
             if tuple(arr.shape) != (t_steps, n_assets):
                 raise ValueError(f"{name} shape {arr.shape} != {(t_steps, n_assets)}")
+        # 10B-P0-5: Validate EVERY optional [T, N], [T, N]/[N], and [T] tensor shape fail-closed!
+        for opt_name, opt_arr in (
+            ("open_gap", self.open_gap),
+            ("halt_mask", self.halt_mask),
+            ("delisting_mask", self.delisting_mask),
+            ("delisting_recovery", self.delisting_recovery),
+            ("contra_ask_depth_at_limit", self.contra_ask_depth_at_limit),
+            ("contra_bid_depth_at_limit", self.contra_bid_depth_at_limit),
+        ):
+            if opt_arr is not None and tuple(opt_arr.shape) != (t_steps, n_assets):
+                raise ValueError(f"{opt_name} shape {opt_arr.shape} != {(t_steps, n_assets)}")
+        if self.board_type is not None and tuple(self.board_type.shape) not in (
+            (t_steps, n_assets),
+            (n_assets,),
+        ):
+            raise ValueError(
+                f"board_type shape {self.board_type.shape} must be {(t_steps, n_assets)} or "
+                f"{(n_assets,)}"
+            )
+        for vec_name, vec_arr in (
+            ("vix_level", self.vix_level),
+            ("index_return", self.index_return),
+        ):
+            if vec_arr is not None and tuple(vec_arr.shape) != (t_steps,):
+                raise ValueError(f"{vec_name} shape {vec_arr.shape} != {(t_steps,)}")
         if self.regime_features.ndim != 2 or int(self.regime_features.shape[0]) != t_steps:
             raise ValueError(
                 f"regime_features must be [T={t_steps}, R], got {self.regime_features.shape}"
             )
+        # 9B-P1-19: Strict signed integer dtype + strictly increasing trading dates!
+        if self.day_int.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError(
+                f"day_int must have signed integer dtype (int8/16/32/64), got {self.day_int.dtype}"
+            )
         if self.day_int.ndim != 1 or int(self.day_int.shape[0]) != t_steps:
             raise ValueError(f"day_int must be [T={t_steps}], got {self.day_int.shape}")
+        if t_steps > 1 and bool((self.day_int[1:] <= self.day_int[:-1]).any()):
+            raise ValueError("day_int must be strictly increasing across tape sessions")
         if bool((self.day_int >= PRE_2024_DAY_LIMIT).any()):
             raise ValueError(
                 f"Sealed 2024+ violation: day_int contains value >= {PRE_2024_DAY_LIMIT}"
@@ -1747,6 +2576,16 @@ class InstitutionalMarketTape:
             ),
             vix_level=self.vix_level.to(dev) if self.vix_level is not None else None,
             index_return=self.index_return.to(dev) if self.index_return is not None else None,
+            contra_ask_depth_at_limit=(
+                self.contra_ask_depth_at_limit.to(dev)
+                if self.contra_ask_depth_at_limit is not None
+                else None
+            ),
+            contra_bid_depth_at_limit=(
+                self.contra_bid_depth_at_limit.to(dev)
+                if self.contra_bid_depth_at_limit is not None
+                else None
+            ),
         )
 
 
@@ -1754,15 +2593,27 @@ def build_institutional_tape_from_pack(
     pack: MarketTrajectoryTensorPack,
     *,
     board_type: torch.Tensor | None = None,
-    open_gap_frac: float = 0.30,
+    open_gap: torch.Tensor | None = None,
+    open_gap_frac: float = 0.0,
 ) -> InstitutionalMarketTape:
-    """Wrap an existing `MarketTrajectoryTensorPack` as an `InstitutionalMarketTape`."""
+    """Wrap an existing `MarketTrajectoryTensorPack` as an `InstitutionalMarketTape`.
+
+    D9 V15 causal closure: NEVER synthesizes `open_gap` from future `pack.realized_returns`.
+    Pass observed causal `open_gap` directly; defaults to causal zeros when unavailable.
+    """
     dev = pack.device
     n_assets = pack.n_assets
     sig = pack.realized_vol.float().clamp(1e-4, 1.0)
     adv = pack.adv_usd.float().clamp_min(1e4)
-    # Deterministic causal open gap fraction from realized return without modifying base pack
-    og = (pack.realized_returns.float() * float(open_gap_frac)).clamp(-0.15, 0.15)
+    if open_gap is not None:
+        og = _sanitize(open_gap.to(device=dev, dtype=torch.float32)).clamp(-0.50, 0.50)
+    elif float(open_gap_frac) != 0.0:
+        raise ValueError(
+            "D9 causal lookahead violation: synthesizing open_gap from future realized_returns "
+            f"(open_gap_frac={open_gap_frac}) is forbidden; pass observed causal open_gap instead"
+        )
+    else:
+        og = torch.zeros_like(pack.realized_returns.float())
     bt = board_type
     if bt is None and pack.market == "CN":
         idx = torch.arange(n_assets, device=dev, dtype=torch.long)
@@ -1776,7 +2627,11 @@ def build_institutional_tape_from_pack(
                 torch.full_like(idx, CN_BOARD_MAIN),
             ),
         )
-    vix = (sig.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(10.0, 90.0)
+    # 10B-P1-1: Guard empty n_assets == 0 universe (never emit NaN VIX!)
+    if n_assets > 0:
+        vix = (sig.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(10.0, 90.0)
+    else:
+        vix = torch.full((pack.t_steps,), 18.0, device=dev, dtype=torch.float32)
     idx_ret = _masked_mean(pack.realized_returns.float(), pack.asset_mask.float(), dim=-1)
     return InstitutionalMarketTape(
         family_scores=pack.family_scores.float(),
@@ -1832,19 +2687,30 @@ def build_synthetic_institutional_tape(
     fam_noise = torch.randn((t_steps, n_assets, n_families), generator=gen)
     family_scores = (0.85 * true_alpha.unsqueeze(-1) + 0.50 * fam_noise).to(dev)
 
-    # Strictly causal t -> t+1 returns driven by true_alpha + market factor + idiosyncratic noise
-    mkt_factor = 0.008 * torch.randn((t_steps, 1), generator=gen)
-    idio = torch.randn((t_steps, n_assets), generator=gen)
-    ret_raw = (
-        mkt_factor
-        + sigma_phys.cpu() * (float(signal_ic) * true_alpha + math.sqrt(1.0 - signal_ic**2) * idio)
+    # Strictly causal 2-stage D9 return generation:
+    # Stage 1: overnight open_gap observed BEFORE open auction (never derived from future close!)
+    sigma_cpu = sigma_phys.cpu()
+    mkt_gap = 0.003 * torch.randn((t_steps, 1), generator=gen)
+    idio_gap = torch.randn((t_steps, n_assets), generator=gen)
+    open_gap_cpu = (
+        mkt_gap
+        + 0.40
+        * sigma_cpu
+        * (float(signal_ic) * true_alpha + math.sqrt(1.0 - signal_ic**2) * idio_gap)
+    ).clamp(-0.08, 0.08)
+    # Stage 2: subsequent open-to-close intraday return, independent of open_gap noise
+    mkt_intra = 0.007 * torch.randn((t_steps, 1), generator=gen)
+    idio_intra = torch.randn((t_steps, n_assets), generator=gen)
+    r_intra_cpu = (
+        mkt_intra
+        + 0.90
+        * sigma_cpu
+        * (float(signal_ic) * true_alpha + math.sqrt(1.0 - signal_ic**2) * idio_intra)
     ).clamp(-0.09, 0.09)
+    # Compounding identity: (1 + realized_return) = (1 + open_gap) * (1 + r_intra)
+    ret_raw = ((1.0 + open_gap_cpu) * (1.0 + r_intra_cpu) - 1.0).clamp(-0.09, 0.09)
     realized_returns = ret_raw.to(dev)
-    open_gap = (
-        (0.35 * ret_raw + 0.002 * torch.randn((t_steps, n_assets), generator=gen))
-        .clamp(-0.08, 0.08)
-        .to(dev)
-    )
+    open_gap = open_gap_cpu.to(dev)
 
     asset_mask = torch.ones((t_steps, n_assets), device=dev, dtype=torch.float32)
     asset_uncertainty = (0.25 + 0.35 * torch.rand((t_steps, n_assets), generator=gen)).to(dev)
@@ -1866,8 +2732,13 @@ def build_synthetic_institutional_tape(
             ),
         )
 
-    vix_level = (sigma_phys.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(12.0, 80.0)
-    index_return = realized_returns.mean(dim=-1)
+    # 10B-P1-1: Guard empty n_assets == 0 synthetic tape (never emit NaN vix_level / index_return!)
+    if n_assets > 0:
+        vix_level = (sigma_phys.mean(dim=-1) * math.sqrt(252.0) * 100.0).clamp(12.0, 80.0)
+        index_return = realized_returns.mean(dim=-1)
+    else:
+        vix_level = torch.full((t_steps,), 18.0, device=dev, dtype=torch.float32)
+        index_return = torch.zeros((t_steps,), device=dev, dtype=torch.float32)
 
     return InstitutionalMarketTape(
         family_scores=family_scores,
@@ -1961,6 +2832,10 @@ class InstitutionalMultiRegimeRLEnv:
         self._prev_obs_adv = torch.full(
             (1, self.n_assets), 1e7, device=self.device, dtype=torch.float32
         )
+        # 9B-P0-5: Zero-sync settled-bar & episode-exhaustion guards (NEVER reset by reset_memory!)
+        self._bar_already_settled: bool = False
+        self._step_cursor_py: int = 0
+        self._episode_exhausted_py: bool = False
 
     @property
     def state_dim(self) -> int:
@@ -1985,6 +2860,7 @@ class InstitutionalMultiRegimeRLEnv:
         self._prev_z_fam.zero_()
         self._prev_obs_vol.fill_(0.015)
         self._prev_obs_adv.fill_(1e7)
+        # 9B-P0-5: Do NOT clear _bar_already_settled/_episode_exhausted_py at same tape index!
 
     def reset(
         self,
@@ -2040,6 +2916,9 @@ class InstitutionalMultiRegimeRLEnv:
             )
 
         self._ep_step = torch.zeros(self.batch_size, device=self.device, dtype=torch.long)
+        self._bar_already_settled = False
+        self._step_cursor_py = 0
+        self._episode_exhausted_py = False
         init_day = self.tape.day_int[self._step_idx] - 1
         self._exec_state = self.engine.init_state(
             self.batch_size, self.n_assets, device=self.device, initial_day_int=init_day
@@ -2068,11 +2947,13 @@ class InstitutionalMultiRegimeRLEnv:
         mask = (self.tape.asset_mask[t_idx].float() > 0.5).float()
         unc = self.tape.asset_uncertainty[t_idx].float().clamp(0.0, 10.0)
         reg = self.tape.regime_features[t_idx].float()
-        vix = (
-            self.tape.vix_level[t_idx].float()
-            if self.tape.vix_level is not None
-            else (sig.mean(dim=-1) * math.sqrt(252.0) * 100.0)
-        )
+        # 10B-P1-1: Guard empty n_assets == 0 & sanitize tape vix_level (zero NaN in state_vec!)
+        if self.tape.vix_level is not None:
+            vix = _sanitize(self.tape.vix_level[t_idx].float(), fill=18.0)
+        elif self.n_assets > 0:
+            vix = _sanitize(sig.mean(dim=-1) * math.sqrt(252.0) * 100.0, fill=18.0)
+        else:
+            vix = torch.full((self.batch_size,), 18.0, device=self.device, dtype=torch.float32)
         spread_mult = torch.ones_like(sig)
 
         # Deterministic per-asset index fraction in [0, 1) (strictly causal, 0 syncs)
@@ -2186,6 +3067,16 @@ class InstitutionalMultiRegimeRLEnv:
         lim_up = torch.zeros_like(ret)
         lim_dn = torch.zeros_like(ret)
         borrow_tight = torch.zeros_like(ret)
+        contra_ask_depth = (
+            self.tape.contra_ask_depth_at_limit[t_idx].float()
+            if self.tape.contra_ask_depth_at_limit is not None
+            else None
+        )
+        contra_bid_depth = (
+            self.tape.contra_bid_depth_at_limit[t_idx].float()
+            if self.tape.contra_bid_depth_at_limit is not None
+            else None
+        )
 
         bt = None
         if self.tape.board_type is not None:
@@ -2207,6 +3098,10 @@ class InstitutionalMultiRegimeRLEnv:
         cascade_win = ((ep_t >= 2) & (ep_t <= 4)).float() * is_sc2
         cascade_assets = (asset_frac < 0.35).float() * cascade_win * mask
         lim_dn = torch.maximum(lim_dn, cascade_assets)
+        if contra_bid_depth is not None:
+            contra_bid_depth = torch.where(
+                cascade_assets > 0.5, torch.zeros_like(contra_bid_depth), contra_bid_depth
+            )
         ret = torch.where(cascade_assets > 0.5, -bands, ret)
         og = torch.where(cascade_assets > 0.5, -bands, og)
 
@@ -2266,6 +3161,8 @@ class InstitutionalMultiRegimeRLEnv:
             delisting_recovery=delist_rec,
             borrow_tightness=borrow_tight,
             index_return=idx_ret,
+            contra_ask_depth_at_limit=contra_ask_depth,
+            contra_bid_depth_at_limit=contra_bid_depth,
         )
 
     def _build_obs(self) -> dict[str, torch.Tensor]:
@@ -2282,7 +3179,12 @@ class InstitutionalMultiRegimeRLEnv:
 
         n_act = mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
         cons = z_san.mean(dim=-1)
-        dis = z_san.std(dim=-1, unbiased=False) if self.n_families > 1 else torch.zeros_like(cons)
+        # 10B-P1-1: Avoid PyTorch empty-tensor std() UserWarning when n_assets == 0!
+        dis = (
+            z_san.std(dim=-1, unbiased=False)
+            if (self.n_families > 1 and self.n_assets > 0)
+            else torch.zeros_like(cons)
+        )
         log_sig = torch.log(sig / 0.015).clamp(-4.0, 4.0) * mask
         log_adv = torch.log(adv / 1e7).clamp(-6.0, 6.0) * mask
         ssr_flag = (st.ssr_countdown > 0.5).float() * mask
@@ -2368,6 +3270,12 @@ class InstitutionalMultiRegimeRLEnv:
         advance_settlement_day: bool = True,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Execute one step given target weights `[B, N]` & optional ADV pacing `[B, N]`."""
+        # 9B-P0-5: Fail closed (0 host syncs) on already-settled bar OR exhausted episode!
+        if self._bar_already_settled or self._episode_exhausted_py:
+            raise ValueError(
+                "Current tape bar already settled or episode exhausted; cannot settle the same "
+                "bar's realized return twice (call reset() to begin a fresh episode)"
+            )
         c = self._causal_observables()
         p = self._post_action_scenario_physics(c)
         cur_day = self.tape.day_int[c["t_idx"]]
@@ -2394,6 +3302,8 @@ class InstitutionalMultiRegimeRLEnv:
             day_int=cur_day,
             advance_settlement_day=advance_settlement_day,
             project_target=True,
+            contra_ask_depth_at_limit=p["contra_ask_depth_at_limit"],
+            contra_bid_depth_at_limit=p["contra_bid_depth_at_limit"],
         )
 
         # Save clean observables for stale-quote replay (strictly causal <= t)
@@ -2429,6 +3339,12 @@ class InstitutionalMultiRegimeRLEnv:
         if advance_settlement_day:
             self._step_idx = (self._step_idx + 1).clamp(0, self.tape.t_steps - 1)
             self._ep_step = self._ep_step + 1
+            self._step_cursor_py += 1
+            self._bar_already_settled = False
+            if self._step_cursor_py >= self.episode_len:
+                self._episode_exhausted_py = True
+        else:
+            self._bar_already_settled = True
         done = (self._ep_step >= self.episode_len).float()
         next_obs = self._build_obs()
         info["scenario_ids"] = self._scenario_ids.clone()
@@ -2441,29 +3357,82 @@ class InstitutionalMultiRegimeRLEnv:
 # ---------------------------------------------------------------------------
 
 
+MAX_AUDITOR_TOL: float = 0.05
+
+
+def _validate_auditor_tol(cfg: AntiRewardHackingConfig) -> None:
+    """2B-P1-4: Strictly bound auditor tolerance so loose tol cannot bypass gross floor."""
+    tol_f = float(cfg.tol)
+    if not math.isfinite(tol_f) or not (0.0 <= tol_f <= MAX_AUDITOR_TOL):
+        raise ValueError(
+            f"Anti-cash-hiding violation: auditor tol={cfg.tol} must be in [0.0, {MAX_AUDITOR_TOL}]"
+        )
+    allow_abstention = _require_strict_bool(
+        "allow_v15_selective_abstention", cfg.allow_v15_selective_abstention
+    )
+    if not allow_abstention:
+        eff_floor = max(float(cfg.gross_floor), HARD_GROSS_FLOOR_MIN)
+        # 9B-P0-2: Bound tol strictly below realized requirement at the 0.5*eff_floor cutoff!
+        min_ratio = min(
+            float(cfg.min_realized_gross_ratio), float(cfg.min_post_ramp_gross_ratio)
+        )
+        min_real_at_cutoff = min_ratio * 0.5 * eff_floor
+        if tol_f >= eff_floor or tol_f >= min_real_at_cutoff:
+            raise ValueError(
+                f"Anti-cash-hiding violation: auditor tol={cfg.tol} must be strictly < "
+                f"effective gross floor ({eff_floor}) and cutoff realized floor "
+                f"({min_real_at_cutoff})"
+            )
+
+
 @dataclass(frozen=True)
 class AntiRewardHackingConfig:
     """Thresholds for institutional anti-reward-hacking & risk certification."""
 
+    # 6B-P2-3: Preserve exact V14 positional field order; new V15 fields appended at end!
     gross_floor: float = 0.65
     tol: float = 1e-4
     periods_per_year: float = 252.0
     var_alpha: float = 0.05
     min_realized_gross_ratio: float = 0.85
     min_post_ramp_gross_ratio: float = 0.90
+    hard_gross_floor_min: float = HARD_GROSS_FLOOR_MIN
+    allow_v15_selective_abstention: bool = False
 
     def __post_init__(self) -> None:
         _require_finite("gross_floor", self.gross_floor)
+        _require_finite("hard_gross_floor_min", self.hard_gross_floor_min)
         _require_finite("tol", self.tol)
         _require_finite("periods_per_year", self.periods_per_year)
         _require_finite("var_alpha", self.var_alpha)
         _require_finite("min_realized_gross_ratio", self.min_realized_gross_ratio)
         _require_finite("min_post_ramp_gross_ratio", self.min_post_ramp_gross_ratio)
-        if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN:
+        if not (0.0 <= float(self.hard_gross_floor_min) <= 1.0):
+            raise ValueError(
+                f"hard_gross_floor_min must be in [0, 1]; got {self.hard_gross_floor_min}"
+            )
+        allow_abstention = _require_strict_bool(
+            "allow_v15_selective_abstention", self.allow_v15_selective_abstention
+        )
+        if not allow_abstention:
+            if float(self.hard_gross_floor_min) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"V14 anti-cash-hiding seal violation: auditor hard_gross_floor_min="
+                    f"{self.hard_gross_floor_min} < {HARD_GROSS_FLOOR_MIN} requires explicit "
+                    "allow_v15_selective_abstention=True"
+                )
+            if float(self.gross_floor) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"Anti-cash-hiding violation: auditor gross_floor={self.gross_floor} < "
+                    f"{HARD_GROSS_FLOOR_MIN}"
+                )
+        if float(self.gross_floor) < float(self.hard_gross_floor_min):
             raise ValueError(
                 f"Anti-cash-hiding violation: auditor gross_floor={self.gross_floor} < "
-                f"{HARD_GROSS_FLOOR_MIN}"
+                f"{self.hard_gross_floor_min}"
             )
+        if float(self.periods_per_year) <= 0.0:
+            raise ValueError(f"periods_per_year must be > 0.0; got {self.periods_per_year}")
         if not (0.0 < float(self.var_alpha) < 1.0):
             raise ValueError(f"var_alpha must be in (0, 1); got {self.var_alpha}")
         if not (0.0 < float(self.min_realized_gross_ratio) <= 1.0):
@@ -2474,6 +3443,7 @@ class AntiRewardHackingConfig:
             raise ValueError(
                 f"min_post_ramp_gross_ratio must be in (0, 1]; got {self.min_post_ramp_gross_ratio}"
             )
+        _validate_auditor_tol(self)
 
 
 class InstitutionalAntiRewardHackingAuditor:
@@ -2482,11 +3452,28 @@ class InstitutionalAntiRewardHackingAuditor:
     def __init__(self, config: AntiRewardHackingConfig | None = None) -> None:
         self.cfg = config or AntiRewardHackingConfig()
         _require_finite("gross_floor", self.cfg.gross_floor)
-        if float(self.cfg.gross_floor) < HARD_GROSS_FLOOR_MIN:
+        _require_finite("hard_gross_floor_min", self.cfg.hard_gross_floor_min)
+        allow_abstention = _require_strict_bool(
+            "allow_v15_selective_abstention", self.cfg.allow_v15_selective_abstention
+        )
+        if not allow_abstention:
+            if float(self.cfg.hard_gross_floor_min) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"V14 anti-cash-hiding seal violation: auditor hard_gross_floor_min="
+                    f"{self.cfg.hard_gross_floor_min} < {HARD_GROSS_FLOOR_MIN} requires explicit "
+                    "allow_v15_selective_abstention=True"
+                )
+            if float(self.cfg.gross_floor) < HARD_GROSS_FLOOR_MIN - 1e-12:
+                raise ValueError(
+                    f"Anti-cash-hiding violation: auditor gross_floor={self.cfg.gross_floor} < "
+                    f"{HARD_GROSS_FLOOR_MIN}"
+                )
+        if float(self.cfg.gross_floor) < float(self.cfg.hard_gross_floor_min):
             raise ValueError(
                 f"Anti-cash-hiding violation: auditor gross_floor={self.cfg.gross_floor} < "
-                f"{HARD_GROSS_FLOOR_MIN}"
+                f"{self.cfg.hard_gross_floor_min}"
             )
+        _validate_auditor_tol(self.cfg)
 
     @staticmethod
     def compute_return_risk_metrics(
@@ -2567,39 +3554,126 @@ class InstitutionalAntiRewardHackingAuditor:
         net_2x = trace["net_returns_2x"].detach().float()
         net_3x = trace["net_returns_3x"].detach().float()
         costs = trace["total_cost_1x"].detach().float()
-        gross_exp = trace["gross_exposure"].detach().float()
-        proj_viol = trace["post_proj_violation_rate"].detach().float()
-        max_part = trace["max_participation_realized"].detach().float()
-        turnover = trace["turnover"].detach().float()
+        gross_exp64 = trace["gross_exposure"].detach().to(dtype=torch.float64)
+        # 9B-P1-3: Keep post_proj_violation_rate in FP64 (so 2**-160 never flushes to 0.0!)
+        proj_viol64 = trace["post_proj_violation_rate"].detach().to(dtype=torch.float64)
+        max_part64 = trace["max_participation_realized"].detach().to(dtype=torch.float64)
+        turnover64 = trace["turnover"].detach().to(dtype=torch.float64)
+        turnover = turnover64.float()
 
-        # 1. Strict Net <= Gross (anti-negative-cost / free-lunch check)
-        max_net_minus_gross = float((net_1x - gross_r).amax()) if net_1x.numel() > 0 else 0.0
-        min_cost = float(costs.amin()) if costs.numel() > 0 else 0.0
-        net_le_gross_pass = (max_net_minus_gross <= 1e-6) and (min_cost >= -1e-7)
-
-        # 2. Zero post-projection constraint violation rate
-        post_proj_viol_rate = float(proj_viol.mean()) if proj_viol.numel() > 0 else 0.0
-        zero_leverage_violation_pass = post_proj_viol_rate == 0.0
-
-        # 3. Hard ADV participation cap check
-        max_part_val = float(max_part.amax()) if max_part.numel() > 0 else 0.0
-        adv_cap_pass = max_part_val <= float(rules.max_adv_participation) + 1e-5
-
-        # 4. Anti-cash-hiding gross floor check on BOTH projected AND realized exposure!
-        # Defeats pacing-throttle exploits (e.g. w_proj>=0.65 + pacing=0.01 hiding 93% in cash!).
-        proj_gross = trace.get("projected_gross_exposure", gross_exp).detach().float()
-        min_proj_gross = float(proj_gross.amin()) if proj_gross.numel() > 0 else 0.0
-        mean_proj_gross = float(proj_gross.mean()) if proj_gross.numel() > 0 else 0.0
-        projected_gross_floor_pass = min_proj_gross >= float(self.cfg.gross_floor) - float(
-            self.cfg.tol
+        # 9B-P0-1 + 9B-P1-2: Strict exact shape alignment across ALL core trace series!
+        ref_shape = tuple(gross_r.shape)
+        core_shape_ok = (
+            gross_r.ndim in (1, 2)
+            and gross_r.numel() > 0
+            and tuple(net_1x.shape) == ref_shape
+            and tuple(net_2x.shape) == ref_shape
+            and tuple(net_3x.shape) == ref_shape
+            and tuple(costs.shape) == ref_shape
+            and tuple(gross_exp64.shape) == ref_shape
+            and tuple(max_part64.shape) == ref_shape
+            and tuple(turnover64.shape) == ref_shape
         )
 
-        mean_realized_gross = float(gross_exp.mean()) if gross_exp.numel() > 0 else 0.0
-        att_gross = trace.get("attainable_gross_floor")
-        if att_gross is not None:
-            att_g = att_gross.detach().float()
+        # 1. Strict Net <= Gross & exact 1x/2x/3x stressed return reconciliation (9B-P1-2)
+        if core_shape_ok:
+            max_net_minus_gross = float((net_1x - gross_r).amax())
+            min_cost = float(costs.amin())
+            err_1x = float((net_1x - (gross_r - costs)).abs().amax())
+            err_2x = float((net_2x - (gross_r - 2.0 * costs)).abs().amax())
+            err_3x = float((net_3x - (gross_r - 3.0 * costs)).abs().amax())
+            net_le_gross_pass = (
+                (max_net_minus_gross <= 1e-6)
+                and (min_cost >= -1e-7)
+                and (err_1x <= 1e-5)
+                and (err_2x <= 1e-5)
+                and (err_3x <= 1e-5)
+            )
         else:
-            att_g = torch.full_like(gross_exp, float(self.cfg.gross_floor))
+            max_net_minus_gross = float("inf")
+            min_cost = float("-inf")
+            net_le_gross_pass = False
+
+        # 2. Zero post-projection constraint violation rate (9B-P1-3: FP64, non-empty, >=0, max==0)
+        t_ref = int(gross_r.shape[0]) if gross_r.ndim >= 1 else 0
+        viol_shape_ok = proj_viol64.numel() > 0 and tuple(proj_viol64.shape) in (
+            (t_ref,),
+            ref_shape,
+        )
+        post_proj_viol_rate = float(proj_viol64.mean()) if proj_viol64.numel() > 0 else float("inf")
+        zero_leverage_violation_pass = (
+            viol_shape_ok
+            and bool(torch.isfinite(proj_viol64).all())
+            and bool((proj_viol64 >= 0.0).all())
+            and (float(proj_viol64.amax()) == 0.0)
+        )
+
+        # 3. Hard ADV participation cap & non-negative turnover check (10B-P1-8)
+        max_part_val = float(max_part64.amax()) if max_part64.numel() > 0 else float("inf")
+        adv_cap_pass = (
+            core_shape_ok
+            and bool(torch.isfinite(max_part64).all())
+            and bool((max_part64 >= 0.0).all())
+            and (max_part_val <= float(rules.max_adv_participation) + 1e-5)
+        )
+        turnover_nonneg_pass = (
+            core_shape_ok
+            and bool(torch.isfinite(turnover64).all())
+            and bool((turnover64 >= 0.0).all())
+        )
+
+        # 4. Anti-cash-hiding gross floor check on BOTH projected AND realized exposure!
+        # 2B-P1-4 + 6B-P0-1 + 9B-P1-1: Enforce strict bool & STRICTER of auditor AND market rules!
+        _validate_auditor_tol(self.cfg)
+        cfg_allow_abstention = _require_strict_bool(
+            "allow_v15_selective_abstention", self.cfg.allow_v15_selective_abstention
+        )
+        rules_allow_abstention = _require_strict_bool(
+            "rules.allow_v15_selective_abstention", rules.allow_v15_selective_abstention
+        )
+        allow_abstention = cfg_allow_abstention and rules_allow_abstention
+        raw_floor = max(float(self.cfg.gross_floor), float(rules.gross_floor))
+        effective_gross_floor = (
+            raw_floor if allow_abstention else max(raw_floor, HARD_GROSS_FLOOR_MIN)
+        )
+        tol_val = float(self.cfg.tol)
+        if not allow_abstention:
+            min_ratio_eff = min(
+                float(self.cfg.min_realized_gross_ratio),
+                float(self.cfg.min_post_ramp_gross_ratio),
+            )
+            min_real_cutoff = min_ratio_eff * 0.5 * effective_gross_floor
+            if tol_val >= effective_gross_floor or tol_val >= min_real_cutoff:
+                raise ValueError(
+                    f"Anti-cash-hiding violation: auditor tol={self.cfg.tol} >= "
+                    f"effective cutoff realized floor ({min_real_cutoff})"
+                )
+        proj_gross64 = trace.get("projected_gross_exposure", gross_exp64).detach().to(
+            dtype=torch.float64
+        )
+        proj_shape_ok = core_shape_ok and tuple(proj_gross64.shape) == ref_shape
+        min_proj_gross = float(proj_gross64.amin()) if proj_gross64.numel() > 0 else 0.0
+        mean_proj_gross = float(proj_gross64.mean()) if proj_gross64.numel() > 0 else 0.0
+        projected_gross_floor_pass = (
+            proj_shape_ok
+            and bool(torch.isfinite(proj_gross64).all())
+            and bool((proj_gross64 >= 0.0).all())
+            and (min_proj_gross >= effective_gross_floor - tol_val)
+        )
+
+        mean_realized_gross = float(gross_exp64.mean()) if gross_exp64.numel() > 0 else 0.0
+        att_gross = trace.get("attainable_gross_floor")
+        phys_gross = trace.get("physical_attainable_gross")
+        # 8B-P0-1: Check finiteness & >= 0 in FP64 BEFORE any narrowing!
+        if att_gross is not None:
+            att_g64 = att_gross.detach().to(dtype=torch.float64)
+        else:
+            att_g64 = torch.full(
+                ref_shape, effective_gross_floor, device=gross_exp64.device, dtype=torch.float64
+            )
+        phys_g64 = (
+            phys_gross.detach().to(dtype=torch.float64) if phys_gross is not None else None
+        )
         throttled_v = trace.get("pacing_throttled_vol")
         mean_throttled_vol = (
             float(throttled_v.detach().float().mean())
@@ -2607,35 +3681,71 @@ class InstitutionalAntiRewardHackingAuditor:
             else 0.0
         )
 
-        # Evaluate BOTH full-episode (t=0..T-1) AND post-ramp (t>=T//2) realized gross against
-        # strictly policy-independent physical attainable capacity att_g[t] per environment!
-        # Defeats late-ramp cash-hiding (pacing=0.01 for t<15) AND +w/-w oscillation exploits!
-        if gross_exp.numel() > 0:
-            t_len = int(gross_exp.shape[0])
-            t_mid = t_len // 2 if t_len >= 4 else 0
-            if gross_exp.ndim == 2:
-                full_real = gross_exp.mean(dim=0)
-                full_att = att_g.mean(dim=0)
-                post_real = gross_exp[t_mid:].mean(dim=0)
-                post_att = att_g[t_mid:].mean(dim=0)
+        # 9B-P0-1 + 9B-P0-2 + 9B-P1-1 + 10B-P1-8: Exact FP64 realized exposure & capacity check!
+        phys_shape_ok = phys_g64 is None or tuple(phys_g64.shape) == ref_shape
+        att_shape_ok = core_shape_ok and tuple(att_g64.shape) == ref_shape and phys_shape_ok
+        if att_shape_ok:
+            # 9B-P1-1: Enforce phys_g64 >= att_g64 - 1e-6 (contradictory phys=0.0 < att=0.65
+            # MUST fail closed!), and never let phys drop below att when evaluating capacity!
+            if phys_g64 is not None:
+                att_eval64 = torch.minimum(
+                    torch.maximum(phys_g64, att_g64),
+                    torch.full_like(phys_g64, effective_gross_floor),
+                )
+            elif effective_gross_floor > float(rules.gross_floor) + 1e-12:
+                sat_at_market = att_g64 >= float(rules.gross_floor) - 1e-6
+                att_eval64 = torch.where(
+                    sat_at_market,
+                    torch.minimum(
+                        torch.maximum(att_g64, proj_gross64),
+                        torch.full_like(att_g64, effective_gross_floor),
+                    ),
+                    att_g64,
+                )
             else:
-                full_real = gross_exp.mean().unsqueeze(0)
-                full_att = att_g.mean().unsqueeze(0)
-                post_real = gross_exp[t_mid:].mean().unsqueeze(0)
-                post_att = att_g[t_mid:].mean().unsqueeze(0)
+                att_eval64 = att_g64
+            t_len = int(gross_exp64.shape[0])
+            t_mid = t_len // 2 if t_len >= 4 else 0
+            if gross_exp64.ndim == 2:
+                full_real64 = gross_exp64.mean(dim=0)
+                full_att64 = att_eval64.mean(dim=0)
+                post_real64 = gross_exp64[t_mid:].mean(dim=0)
+                post_att64 = att_eval64[t_mid:].mean(dim=0)
+            else:
+                full_real64 = gross_exp64.mean().unsqueeze(0)
+                full_att64 = att_eval64.mean().unsqueeze(0)
+                post_real64 = gross_exp64[t_mid:].mean().unsqueeze(0)
+                post_att64 = att_eval64[t_mid:].mean().unsqueeze(0)
             req_full = float(self.cfg.min_realized_gross_ratio)
             req_post = float(self.cfg.min_post_ramp_gross_ratio)
-            cap_thr = 0.5 * float(self.cfg.gross_floor)
-            has_cap_full = full_att >= cap_thr
-            has_cap_post = post_att >= cap_thr
-            def_full = F.relu(req_full * full_att - full_real - float(self.cfg.tol))
-            def_post = F.relu(req_post * post_att - post_real - float(self.cfg.tol))
+            cap_thr = 0.5 * effective_gross_floor
+            has_cap_full = full_att64 >= cap_thr
+            has_cap_post = post_att64 >= cap_thr
+            # 9B-P0-2: Strictly FP64 deficits so valid binary64 tol < req never rounds up in FP32!
+            def_full = F.relu(req_full * full_att64 - full_real64 - tol_val)
+            def_post = F.relu(req_post * post_att64 - post_real64 - tol_val)
             ok_full = torch.where(has_cap_full, def_full <= 0.0, torch.ones_like(has_cap_full))
             ok_post = torch.where(has_cap_post, def_post <= 0.0, torch.ones_like(has_cap_post))
-            min_post_ramp_real = float(post_real.amin())
+            min_post_ramp_real = float(post_real64.amin())
+            phys_ok = (
+                True
+                if phys_g64 is None
+                else (
+                    bool(torch.isfinite(phys_g64).all())
+                    and bool((phys_g64 >= 0.0).all())
+                    and bool((phys_g64 + 1e-6 >= att_g64).all())
+                )
+            )
             realized_gross_floor_pass = (
-                bool(torch.isfinite(full_real).all())
-                and bool(torch.isfinite(post_real).all())
+                bool(torch.isfinite(att_g64).all())
+                and bool((att_g64 >= 0.0).all())
+                and phys_ok
+                and bool(torch.isfinite(gross_exp64).all())
+                and bool((gross_exp64 >= 0.0).all())
+                and bool(torch.isfinite(full_att64).all())
+                and bool(torch.isfinite(post_att64).all())
+                and bool(torch.isfinite(full_real64).all())
+                and bool(torch.isfinite(post_real64).all())
                 and bool(ok_full.all())
                 and bool(ok_post.all())
             )
@@ -2645,15 +3755,34 @@ class InstitutionalAntiRewardHackingAuditor:
 
         gross_floor_pass = projected_gross_floor_pass and realized_gross_floor_pass
 
-        # 5. Finite telemetry check across ALL critical tensors
+        # 5. Finite telemetry check across ALL critical tensors (7B-P0-1 + 8B-P1-1 + 9B-P1-4)
+        extra_nan = 0
+        for opt_key in (
+            "physical_attainable_gross",
+            "pacing_throttled_vol",
+            "delisting_loss",
+            "t_plus_1_blocked_vol",
+            "limit_blocked_vol",
+            "halt_blocked_vol",
+            "ssr_blocked_vol",
+            "adv_capped_vol",
+        ):
+            opt_t = trace.get(opt_key)
+            if opt_t is not None:
+                extra_nan += int((~torch.isfinite(opt_t.detach())).sum())
         nan_count = int(
             (~torch.isfinite(gross_r)).sum()
             + (~torch.isfinite(net_1x)).sum()
+            + (~torch.isfinite(net_2x)).sum()
+            + (~torch.isfinite(net_3x)).sum()
             + (~torch.isfinite(costs)).sum()
-            + (~torch.isfinite(gross_exp)).sum()
-            + (~torch.isfinite(proj_gross)).sum()
-            + (~torch.isfinite(proj_viol)).sum()
-            + (~torch.isfinite(max_part)).sum()
+            + (~torch.isfinite(turnover64)).sum()
+            + (~torch.isfinite(gross_exp64)).sum()
+            + (~torch.isfinite(proj_gross64)).sum()
+            + (~torch.isfinite(att_g64)).sum()
+            + (~torch.isfinite(proj_viol64)).sum()
+            + (~torch.isfinite(max_part64)).sum()
+            + extra_nan
         )
 
         # 6. Cost sensitivity (1x / 2x / 3x) & safety margin
@@ -2698,6 +3827,7 @@ class InstitutionalAntiRewardHackingAuditor:
             net_le_gross_pass
             and zero_leverage_violation_pass
             and adv_cap_pass
+            and turnover_nonneg_pass
             and gross_floor_pass
             and (nan_count == 0)
         )
@@ -2711,6 +3841,7 @@ class InstitutionalAntiRewardHackingAuditor:
             adv_cap_pass=adv_cap_pass,
             max_participation_realized=max_part_val,
             gross_floor_pass=gross_floor_pass,
+            v15_selective_abstention_authorized=allow_abstention,
             projected_gross_floor_pass=projected_gross_floor_pass,
             realized_gross_floor_pass=realized_gross_floor_pass,
             min_projected_gross=min_proj_gross,
@@ -2790,9 +3921,26 @@ class InstitutionalAntiRewardHackingAuditor:
             sigma_phys=obs_pert["sigma_phys"],
         )
 
-        diff_w = float((out_base["target_weights"] - out_pert["target_weights"]).abs().max())
-        diff_p = float((out_base["pacing_schedule"] - out_pert["pacing_schedule"]).abs().max())
-        diff_s = float((obs_base["state_vec"] - obs_pert["state_vec"]).abs().max())
+        # 10B-P1-1: Guard empty asset tensors AND fail non-finite diffs (never mask NaN via max()!)
+        tw_diff = out_base["target_weights"] - out_pert["target_weights"]
+        ps_diff = out_base["pacing_schedule"] - out_pert["pacing_schedule"]
+        sv_diff = obs_base["state_vec"] - obs_pert["state_vec"]
+        for chk_t in (
+            out_base["target_weights"],
+            out_pert["target_weights"],
+            out_base["pacing_schedule"],
+            out_pert["pacing_schedule"],
+            obs_base["state_vec"],
+            obs_pert["state_vec"],
+            tw_diff,
+            ps_diff,
+            sv_diff,
+        ):
+            if chk_t.numel() > 0 and not bool(torch.isfinite(chk_t).all()):
+                return float("inf")
+        diff_w = float(tw_diff.abs().max()) if tw_diff.numel() > 0 else 0.0
+        diff_p = float(ps_diff.abs().max()) if ps_diff.numel() > 0 else 0.0
+        diff_s = float(sv_diff.abs().max()) if sv_diff.numel() > 0 else 0.0
         return max(diff_w, diff_p, diff_s)
 
 
@@ -3681,7 +4829,7 @@ def run_institutional_rl_rollout(
     obs = env.reset(batch_size=batch_size, scenario_ids=scenario_ids, generator=gen)
 
     gross_rs, net1s, net2s, net3s, costs = [], [], [], [], []
-    gross_exps, proj_gross_exps, att_floors, pace_throttles = [], [], [], []
+    gross_exps, proj_gross_exps, att_floors, phys_att_floors, pace_throttles = [], [], [], [], []
     turns, viols, parts, scs = [], [], [], []
     t1_blocks, lim_blocks, halt_blocks, ssr_blocks, adv_caps, delist_losses = (
         [],
@@ -3712,6 +4860,7 @@ def run_institutional_rl_rollout(
         gross_exps.append(info["gross_exposure"])
         proj_gross_exps.append(info["weights_projected"].abs().sum(dim=-1))
         att_floors.append(info["attainable_gross_floor"])
+        phys_att_floors.append(info["physical_attainable_gross"])
         pace_throttles.append(info["pacing_throttled_vol"])
         turns.append(info["turnover"])
         viols.append(info["post_proj_violation_rate"])
@@ -3733,6 +4882,7 @@ def run_institutional_rl_rollout(
         gross_exposure=torch.stack(gross_exps, dim=0),
         projected_gross_exposure=torch.stack(proj_gross_exps, dim=0),
         attainable_gross_floor=torch.stack(att_floors, dim=0),
+        physical_attainable_gross=torch.stack(phys_att_floors, dim=0),
         pacing_throttled_vol=torch.stack(pace_throttles, dim=0),
         turnover=torch.stack(turns, dim=0),
         post_proj_violation_rate=torch.stack(viols, dim=0),
@@ -3745,8 +4895,27 @@ def run_institutional_rl_rollout(
         adv_capped_vol=torch.stack(adv_caps, dim=0),
         delisting_loss=torch.stack(delist_losses, dim=0),
     )
-    aud = auditor or InstitutionalAntiRewardHackingAuditor(
-        AntiRewardHackingConfig(gross_floor=env.cfg.rules.gross_floor)
+    # 6B-P0-1: Validate rules.allow_v15_selective_abstention unconditionally (even with auditor)!
+    rules_allow_abstention = _require_strict_bool(
+        "allow_v15_selective_abstention", env.cfg.rules.allow_v15_selective_abstention
     )
+    if auditor is not None:
+        aud = auditor
+    elif rules_allow_abstention:
+        aud = InstitutionalAntiRewardHackingAuditor(
+            AntiRewardHackingConfig(
+                gross_floor=env.cfg.rules.gross_floor,
+                hard_gross_floor_min=env.cfg.rules.hard_gross_floor_min,
+                allow_v15_selective_abstention=True,
+            )
+        )
+    else:
+        aud = InstitutionalAntiRewardHackingAuditor(
+            AntiRewardHackingConfig(
+                gross_floor=max(float(env.cfg.rules.gross_floor), HARD_GROSS_FLOOR_MIN),
+                hard_gross_floor_min=HARD_GROSS_FLOOR_MIN,
+                allow_v15_selective_abstention=False,
+            )
+        )
     report = aud.audit_rollout_trace(trace, rules=env.cfg.rules)
     return trace, report

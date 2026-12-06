@@ -14,10 +14,14 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
-constexpr std::size_t max_assets = 4096;
+// V15 dynamic asset sizing ceiling: removes hardcoded 4096/8192 cap (supports N=10,370..65,536+)
+// while still rejecting pathological UINT32_MAX fuzz counts safely before memory access.
+constexpr std::size_t max_assets = 1'048'576;
 constexpr std::size_t max_accounts = 32;
+constexpr std::size_t max_dynamic_accounts = 4096;
 constexpr std::size_t price_width = 5;
 constexpr std::size_t observation_width = 6;
 constexpr std::size_t close_column = 3;
@@ -107,8 +111,7 @@ bool valid_positions(std::span<const mt_position_v1> positions,
         const bool ordered = !std::isnan(position.target);
         if (currencies[index] >= accounts || !std::isfinite(lots[index]) || lots[index] <= 0 ||
             retired[index] > 1 || !nonnegative(position.quantity) ||
-            (ordered && (!nonnegative(position.target) || position.decision_at < 0 ||
-                         position.decision_at > previous_close)) ||
+            (ordered && (!nonnegative(position.target) || position.decision_at > previous_close)) ||
             (!std::isnan(position.capacity) && !nonnegative(position.capacity)) ||
             (retired[index] != 0 &&
              (position.quantity != 0 || (ordered && position.target != 0)))) {
@@ -384,13 +387,14 @@ template<std::size_t AccountCapacity> int step_accounts(
     // Una sola ejecución por sesión, posterior al cierre de decisión, sostiene T+1: lo comprado
     // en esta apertura solo puede venderse en otra apertura posterior al siguiente cierre.
     if (asset_count == 0 || asset_count > max_assets || account_count == 0 ||
-        account_count > AccountCapacity || currencies == nullptr || lots == nullptr ||
+        (AccountCapacity != 0 ? account_count > AccountCapacity
+                              : account_count > max_dynamic_accounts) || currencies == nullptr || lots == nullptr ||
         retired == nullptr || prices == nullptr || previous_positions == nullptr ||
         previous_accounts == nullptr || next_positions == nullptr || next_accounts == nullptr ||
         trades == nullptr || previous_positions == next_positions ||
         previous_accounts == next_accounts || !nonnegative(cost_rate) ||
         cost_rate > maximum_cost_rate || !std::isfinite(participation) || participation <= 0 ||
-        participation > 1 || previous_close < 0 || open_at <= previous_close ||
+        participation > 1 || open_at <= previous_close ||
         close_at <= open_at) {
         return failure(MT_SIM_INVALID_ARGUMENT,
                        "Dimensiones, tiempos o parámetros contables inválidos", error,
@@ -419,10 +423,19 @@ template<std::size_t AccountCapacity> int step_accounts(
     }
     std::copy(origin_positions.begin(), origin_positions.end(), positions.begin());
     std::copy(origin_accounts.begin(), origin_accounts.end(), accounts.begin());
-    std::array<CashMovements, AccountCapacity> movement_storage{};
-    std::array<AccurateSum, AccountCapacity> request_storage{};
-    const std::span movements{movement_storage};
-    const std::span requested{request_storage};
+    // Dynamic buffer sizing when account_count > max_accounts; zero-alloc stack path for <= 32.
+    std::array<CashMovements, AccountCapacity> movement_stack{};
+    std::array<AccurateSum, AccountCapacity> request_stack{};
+    std::vector<CashMovements> movement_heap;
+    std::vector<AccurateSum> request_heap;
+    if constexpr (AccountCapacity == 0) {
+        movement_heap.resize(account_count);
+        request_heap.resize(account_count);
+    }
+    const std::span<CashMovements> movements =
+        AccountCapacity == 0 ? std::span{movement_heap} : std::span{movement_stack};
+    const std::span<AccurateSum> requested =
+        AccountCapacity == 0 ? std::span{request_heap} : std::span{request_stack};
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
         if (!movements[currency].add(accounts[currency].cash)) {
             return failure(MT_SIM_NUMERICAL_ERROR, "El efectivo no admite una suma finita", error,
@@ -494,8 +507,13 @@ template<std::size_t AccountCapacity> int step_accounts(
             }
         }
     }
-    std::array<double, AccountCapacity> scale_storage{};
-    const std::span scales{scale_storage};
+    std::array<double, AccountCapacity> scale_stack{};
+    std::vector<double> scale_heap;
+    if constexpr (AccountCapacity == 0) {
+        scale_heap.resize(account_count, 0.0);
+    }
+    const std::span<double> scales =
+        AccountCapacity == 0 ? std::span{scale_heap} : std::span{scale_stack};
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
         const double required = requested[currency].value();
         const double available = movements[currency].reconciled();
@@ -540,10 +558,18 @@ template<std::size_t AccountCapacity> int step_accounts(
             }
         }
     }
-    std::array<AccurateSum, AccountCapacity> invested_storage{};
-    std::array<bool, AccountCapacity> unvalued_storage{};
-    const std::span invested{invested_storage};
-    const std::span unvalued{unvalued_storage};
+    std::array<AccurateSum, AccountCapacity> invested_stack{};
+    std::array<uint8_t, AccountCapacity> unvalued_stack{};
+    std::vector<AccurateSum> invested_heap;
+    std::vector<uint8_t> unvalued_heap;
+    if constexpr (AccountCapacity == 0) {
+        invested_heap.resize(account_count);
+        unvalued_heap.resize(account_count, 0U);
+    }
+    const std::span<AccurateSum> invested =
+        AccountCapacity == 0 ? std::span{invested_heap} : std::span{invested_stack};
+    const std::span<uint8_t> unvalued =
+        AccountCapacity == 0 ? std::span{unvalued_heap} : std::span{unvalued_stack};
     for (std::size_t index = 0; index < positions.size(); ++index) {
         if (positions[index].quantity == 0) {
             continue;
@@ -551,7 +577,7 @@ template<std::size_t AccountCapacity> int step_accounts(
         const auto currency = currency_view[index];
         const double close = quote_view[index * price_width + close_column];
         if (std::isnan(close)) {
-            unvalued[currency] = true;
+            unvalued[currency] = 1U;
         } else if (!invested[currency].add(positions[index].quantity * close)) {
             return failure(MT_SIM_NUMERICAL_ERROR, "La valoración excede el rango numérico", error,
                            error_capacity);
@@ -560,7 +586,7 @@ template<std::size_t AccountCapacity> int step_accounts(
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
         auto &account = accounts[currency];
         account.cash = movements[currency].reconciled();
-        account.nav = unvalued[currency]
+        account.nav = unvalued[currency] != 0U
                           ? unknown
                           : account.cash + invested[currency].value() + account.receivable;
     }
@@ -584,7 +610,13 @@ int step(uint32_t asset_count, uint32_t account_count, const uint32_t *currencie
             previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
             error_capacity);
     }
-    return step_accounts<max_accounts>(asset_count, account_count, currencies, lots, rules,
+    if (account_count <= max_accounts) {
+        return step_accounts<max_accounts>(asset_count, account_count, currencies, lots, rules,
+            retired, prices, previous_positions, previous_accounts, cost_rate, participation,
+            previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
+            error_capacity);
+    }
+    return step_accounts<0>(asset_count, account_count, currencies, lots, rules,
         retired, prices, previous_positions, previous_accounts, cost_rate, participation,
         previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
         error_capacity);

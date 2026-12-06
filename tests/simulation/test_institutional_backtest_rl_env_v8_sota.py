@@ -132,8 +132,11 @@ def test_cn_hard_t_plus_1_sellable_inventory_lock_mathematically_enforced() -> N
         advance_settlement_day=True,
         project_target=False,
     )
-    assert torch.allclose(state_t_am.weights, w_buy, atol=1e-6)
-    assert torch.allclose(state_t_am.locked_buy_inventory, w_buy, atol=1e-6)
+    # 10B-P0-4: Assert BOTH exact pre-drift executed weights AND exact MTM drifted state weights!
+    w_buy_mtm = w_buy / (1.0 + info_buy["net_return_1x"]).unsqueeze(-1)
+    assert torch.allclose(info_buy["weights"], w_buy, atol=1e-6)
+    assert torch.allclose(state_t_am.weights, w_buy_mtm, atol=1e-6)
+    assert torch.allclose(state_t_am.locked_buy_inventory, w_buy_mtm, atol=1e-6)
     assert torch.allclose(state_t_am.sellable_inventory, torch.zeros_like(w_buy), atol=1e-7)
     # Buy-only step MUST pay 0.0 sell stamp duty, > 0 commission & transfer fee!
     assert float(info_buy["c_stamp"].max()) == 0.0
@@ -155,10 +158,10 @@ def test_cn_hard_t_plus_1_sellable_inventory_lock_mathematically_enforced() -> N
     )
     # Mathematically ZERO shares sold on day t!
     assert float(info_same_day_sell["dw_executed"].abs().max()) == 0.0
-    assert torch.allclose(state_t_pm.weights, w_buy, atol=1e-6)
-    assert torch.allclose(state_t_pm.locked_buy_inventory, w_buy, atol=1e-6)
+    assert torch.allclose(state_t_pm.weights, w_buy_mtm, atol=1e-6)
+    assert torch.allclose(state_t_pm.locked_buy_inventory, w_buy_mtm, atol=1e-6)
     assert torch.allclose(
-        info_same_day_sell["t_plus_1_blocked_vol"], torch.full((bsz,), 0.80), atol=1e-5
+        info_same_day_sell["t_plus_1_blocked_vol"], w_buy_mtm.sum(dim=-1), atol=1e-5
     )
 
     # Step 3 (DAY t+1): locked_buy_inventory unlocks -> sell succeeds & pays 10 bps stamp duty!
@@ -176,8 +179,10 @@ def test_cn_hard_t_plus_1_sellable_inventory_lock_mathematically_enforced() -> N
     )
     assert torch.allclose(state_t1.weights, w_zero, atol=1e-6)
     assert float(info_sell_t1["t_plus_1_blocked_vol"].max()) == 0.0
-    # Asymmetric 10 bps sell stamp duty on 0.80 sell turnover = 0.0008
-    assert torch.allclose(info_sell_t1["c_stamp"], torch.full((bsz,), 0.80 * 10e-4), atol=1e-6)
+    # Asymmetric 10 bps sell stamp duty on executed sell turnover
+    assert torch.allclose(
+        info_sell_t1["c_stamp"], w_buy_mtm.sum(dim=-1) * 10e-4, atol=1e-6
+    )
 
 
 def test_cn_board_aware_price_limits_and_trading_halt_reopen_gap() -> None:
@@ -239,7 +244,11 @@ def test_cn_board_aware_price_limits_and_trading_halt_reopen_gap() -> None:
     assert float(info_dn["dw_executed"][0, 0]) == pytest.approx(-0.25, abs=1e-6)  # Main sold
     assert float(info_dn["dw_executed"][0, 1]) == pytest.approx(-0.25, abs=1e-6)  # ChiNext sold
     assert float(info_dn["dw_executed"][0, 2]) == 0.0  # ST ±5% limit-down blocked sell!
-    assert float(st_dn.weights[0, 2]) == pytest.approx(0.25, abs=1e-6)
+    assert float(info_dn["weights"][0, 2]) == pytest.approx(0.25, abs=1e-6)
+    # 10B-P0-4: Post-return/post-cost mark-to-market drifted weight!
+    assert float(st_dn.weights[0, 2]) == pytest.approx(
+        0.25 * (1.0 - 0.05) / (1.0 + float(info_dn["net_return_1x"][0])), abs=1e-6
+    )
 
     # 3) Trading halt freeze + reopen gap: Asset 0 halted on Day 1, reopens with -15% gap on Day 2!
     st_h0 = engine.init_state(bsz, n_assets)
@@ -435,7 +444,10 @@ def test_us_borrow_ssr_margin_liquidation_delisting_and_execution_lag() -> None:
         project_target=False,
     )
     assert float(info_ssr_up["dw_executed"][0, 0]) == pytest.approx(-0.25, abs=1e-6)
-    assert float(st_ssr_up.weights[0, 0]) == pytest.approx(-0.25, abs=1e-6)
+    assert float(info_ssr_up["weights"][0, 0]) == pytest.approx(-0.25, abs=1e-6)
+    assert float(st_ssr_up.weights[0, 0]) == pytest.approx(
+        -0.25 / (1.0 + float(info_ssr_up["net_return_1x"][0])), abs=1e-6
+    )
 
     # 4) Margin Liquidation Shock when equity falls below maintenance threshold while leveraged
     st_liq = engine.init_state(bsz, n_assets)
@@ -451,7 +463,10 @@ def test_us_borrow_ssr_margin_liquidation_delisting_and_execution_lag() -> None:
         project_target=False,
     )
     assert float(info_liq["margin_liquidation_triggered"][0]) == 1.0
-    assert float(st_liq_next.weights.abs().sum()) == pytest.approx(0.70, abs=1e-5)
+    assert float(info_liq["weights"].abs().sum()) == pytest.approx(0.70, abs=1e-5)
+    assert float(st_liq_next.weights.abs().sum()) == pytest.approx(
+        0.70 / (1.0 + float(info_liq["net_return_1x"][0])), abs=1e-5
+    )
     assert float(info_liq["c_liquidation"][0]) > 0.0
 
     # 5) Delisting Terminal Loss Accounting (-90% terminal loss, ZERO survivorship bias!)
@@ -1060,9 +1075,12 @@ def test_redteam_668_all_5_exploits_fixed_and_guarded() -> None:
         project_target=False,
     )
     assert float(info_liq["margin_liquidation_triggered"][0]) == 1.0
-    # Halted Asset 0 MUST remain 100% frozen at 0.60!
+    # Halted Asset 0 MUST remain 100% frozen at 0.60 pre-drift & exact 0.60/(1+net_1x) post-drift!
     assert float(info_liq["dw_executed"][0, 0]) == 0.0
-    assert float(st_next.weights[0, 0]) == pytest.approx(0.60, abs=1e-6)
+    assert float(info_liq["weights"][0, 0]) == pytest.approx(0.60, abs=1e-6)
+    assert float(st_next.weights[0, 0]) == pytest.approx(
+        0.60 / (1.0 + float(info_liq["net_return_1x"][0])), abs=1e-6
+    )
     # Hard 5% ADV cap MUST NOT be breached even under forced liquidation!
     assert float(info_liq["max_participation_realized"][0]) <= 0.05 + 1e-5
     # Unfilled liquidation remainder MUST enter carryover_queue cleanly!

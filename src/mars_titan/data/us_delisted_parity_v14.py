@@ -242,15 +242,17 @@ def adjust_dolt_ohlcv_causal(
     dividends: Sequence[tuple[int, float]] = (),
     snap_trading_days: int = 4,
     unrecorded_jump_ratio: float = 3.0,
+    max_div_to_prev_close: float = 0.95,
 ) -> dict[str, np.ndarray]:
     """Strictly causal CRSP-style forward-cumulative split/dividend adjustment + quarantine.
 
-    Key mathematical invariants:
-      - Forward cumulative factors `F_split(t) = prod_{s <= t} ratio_s` and
-        `F_div(t) = prod_{s <= t} (1 + div_s / close_raw(s-1))` depend **ONLY** on corporate
-        actions and prices observed at or before `t` -> exact `0.0` future-mutation diff!
-      - Adjusted daily returns `close_adj[t] / close_adj[t-1] - 1` match backward-adjusted
-        total returns to floating-point precision (`corr >= 0.999`).
+    Key mathematical invariants (V15 Tier A exact corporate-action closure):
+      - Forward cumulative factors `F_split(t) = prod_{s <= t} k_s` and
+        `F_div(t) = prod_{s <= t} (1 + d_s / P_s)` (reinvested at ex-date price `P_s`,
+        NEVER `P_{s-1}`!) depend **ONLY** on corporate actions and prices observed at or
+        before `t` -> exact `0.0` future-mutation diff, AND yield exact holding-period
+        wealth conservation `close_adj[t] / close_adj[t-1] == k_t * (P_t + d_t) / P_{t-1}`
+        (0.00e+00 error on `100 -> 90 + 10`, fixing the legacy V14 `-1%` dividend bug!).
       - TRAP #3 Guard 2: splits misdated by up to `±snap_trading_days` (payable vs ex-date)
         are causally snapped on the exact day `t` where `close_raw[t] / close_raw[t-1]` jumps
         by `~1/ratio` (once observed at `t`, never peeking at `t+1`!).
@@ -403,13 +405,19 @@ def adjust_dolt_ohlcv_causal(
 
             f_sp *= step_ratio
 
-            # Causal dividend reinvestment factor (uses only close_raw[t-1] and div[t]!)
+            # Exact causal ex-date dividend reinvestment factor (V15 Tier A P0-1 fix):
+            #   F_div(t) = F_div(t-1) * (1 + d_t / P_t)
+            # so close_adj[t] / close_adj[t-1] == k_t * (P_t + d_t) / P_{t-1} exactly
+            # (fixes legacy 1 + d_t / P_{t-1} -1% error on 100 -> 90 + 10!).
             div_amt = div_by_idx.get(t, 0.0)
             if div_amt > 0.0:
                 eff_prev = last_valid_c / step_ratio
-                # Guard against corrupt dividend larger than 50% of share price
-                if eff_prev > 0.0 and div_amt < 0.50 * eff_prev:
-                    f_dv *= 1.0 + (div_amt / eff_prev)
+                max_div_amt = float(max_div_to_prev_close) * eff_prev
+                if eff_prev > 0.0 and c_t > 0.0 and div_amt < max_div_amt:
+                    f_dv *= 1.0 + (div_amt / c_t)
+                elif eff_prev > 0.0 and last_valid_idx >= 0:
+                    # Quarantine corrupt dividend exceeding max_div_to_prev_close * eff_prev
+                    quarantine_prev[last_valid_idx] = True
 
             # Guard B (causal): quarantine ping-pong >40% opposite-sign reversals (dual-venue)
             if (
@@ -523,6 +531,151 @@ def verify_return_parity_gate(
     return {"corr": corr, "mae": mae, "n_overlap": n_ok}
 
 
+def _compute_causal_residual_targets_torch(
+    c: np.ndarray,
+    tr_m: np.ndarray,
+    q_m: np.ndarray | None,
+    dl_m: np.ndarray | None,
+    dl_r: np.ndarray | None,
+    market_open_close_ret: np.ndarray | None,
+    *,
+    history: int,
+    minimum: int,
+    max_abs_r: float,
+    dev: Any,
+) -> dict[str, np.ndarray]:
+    """Device-agnostic Torch implementation (CUDA & CPU parity) of causal residual OLS targets."""
+    import torch
+
+    t_len, n_a = c.shape
+    with torch.no_grad():
+        c_t = torch.from_numpy(np.ascontiguousarray(c)).to(dev)
+        nan_t = torch.tensor(float("nan"), dtype=torch.float64, device=dev)
+        c_prev_t = torch.full_like(c_t, float("nan"))
+        if t_len > 1:
+            c_prev_t[1:] = c_t[:-1]
+        ok_raw_t = (
+            torch.isfinite(c_prev_t) & torch.isfinite(c_t) & (c_prev_t > 0.0) & (c_t > 0.0)
+        )
+        r_raw_t = torch.where(
+            ok_raw_t, (c_t / torch.where(ok_raw_t, c_prev_t, 1.0)) - 1.0, nan_t
+        )
+        tr_t = torch.from_numpy(np.ascontiguousarray(tr_m)).to(dev)
+        entry_tr_t = torch.zeros_like(tr_t)
+        if t_len > 1:
+            entry_tr_t[1:] = tr_t[:-1]
+        if dl_m is not None:
+            assert dl_r is not None
+            dl_mt = torch.from_numpy(np.ascontiguousarray(dl_m)).to(dev)
+            dl_rt = torch.from_numpy(np.ascontiguousarray(dl_r)).to(dev)
+            dl_fin = dl_mt & torch.isfinite(dl_rt) & (dl_rt >= -1.0)
+            # 6A-P0-2: Flagged delisting with missing/invalid DLRET MUST invalidate interval!
+            dl_corrupt = dl_mt & (~dl_fin)
+            both_tr_dl = ok_raw_t & entry_tr_t & tr_t & dl_fin
+            only_dl = entry_tr_t & (~tr_t) & dl_fin
+            r_raw_t = torch.where(
+                dl_corrupt,
+                nan_t,
+                torch.where(
+                    both_tr_dl,
+                    (1.0 + r_raw_t) * (1.0 + dl_rt) - 1.0,
+                    torch.where(only_dl, dl_rt, r_raw_t),
+                ),
+            )
+            ok_raw_t = ((ok_raw_t & entry_tr_t & tr_t) | only_dl) & (~dl_corrupt)
+            del dl_mt, dl_rt, dl_fin, dl_corrupt, both_tr_dl, only_dl
+        else:
+            ok_raw_t = ok_raw_t & entry_tr_t & tr_t
+        del tr_t, entry_tr_t
+        ok_raw_t = ok_raw_t & torch.isfinite(r_raw_t)
+        if max_abs_r > 0.0:
+            ok_cc_t = ok_raw_t & (torch.abs(r_raw_t) <= max_abs_r)
+        else:
+            ok_cc_t = ok_raw_t
+        # 5A-P0-5: Exclude quarantined intervals BEFORE factor & rolling OLS accumulation!
+        if q_m is not None and t_len > 1:
+            q_ret_np = np.zeros_like(q_m)
+            q_ret_np[1:] = q_m[:-1]
+            q_ret_t = torch.from_numpy(np.ascontiguousarray(q_ret_np)).to(dev)
+            ok_cc_t = ok_cc_t & (~q_ret_t)
+            del q_ret_t
+        r_cc_t = torch.where(ok_cc_t, r_raw_t, nan_t)
+        del c_t, c_prev_t, ok_raw_t, r_raw_t
+
+        if market_open_close_ret is None:
+            cnt_m_t = ok_cc_t.sum(dim=1)
+            sum_m_t = torch.where(ok_cc_t, r_cc_t.clamp(-0.5, 0.5), 0.0).sum(dim=1)
+            f_cc_t = torch.where(
+                cnt_m_t > 0, sum_m_t / cnt_m_t.clamp(min=1).to(torch.float64), nan_t
+            )
+        else:
+            f_cc_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    np.asarray(market_open_close_ret, dtype=np.float64).reshape(t_len)
+                )
+            ).to(dev)
+
+        valid_t = ok_cc_t & torch.isfinite(f_cc_t).unsqueeze(1)
+        y_cl_t = torch.where(valid_t, r_cc_t, 0.0)
+        x_cl_t = torch.where(valid_t, f_cc_t.unsqueeze(1), 0.0)
+        v_f_t = valid_t.to(torch.float64)
+
+        def _win_sum_t(arr: torch.Tensor) -> torch.Tensor:
+            cs = torch.cumsum(arr, dim=0)
+            if t_len > history:
+                out = cs.clone()
+                out[history:] = cs[history:] - cs[:-history]
+                return out
+            return cs
+
+        cnt_t = _win_sum_t(v_f_t)
+        sx_t = _win_sum_t(x_cl_t)
+        sy_t = _win_sum_t(y_cl_t)
+        sxx_t = _win_sum_t(x_cl_t * x_cl_t)
+        sxy_t = _win_sum_t(x_cl_t * y_cl_t)
+        del x_cl_t, y_cl_t, v_f_t, ok_cc_t
+
+        cnt_safe_t = cnt_t.clamp(min=1.0)
+        mx_t = sx_t / cnt_safe_t
+        my_t = sy_t / cnt_safe_t
+        var_x_sum_t = (sxx_t - cnt_t * mx_t * mx_t).clamp(min=0.0)
+        var_x_t = var_x_sum_t / cnt_safe_t
+        cov_xy_sum_t = sxy_t - cnt_t * mx_t * my_t
+        del sx_t, sy_t, sxx_t, sxy_t
+
+        eps_var = float(np.finfo(np.float64).eps)
+        fit_ok_t = (cnt_t >= float(minimum)) & (var_x_t > eps_var)
+        beta_t = torch.where(
+            fit_ok_t, cov_xy_sum_t / torch.where(fit_ok_t, var_x_sum_t, 1.0), nan_t
+        )
+        alpha_t = torch.where(fit_ok_t, my_t - beta_t * mx_t, nan_t)
+
+        target_t = torch.full((t_len, n_a), float("nan"), dtype=torch.float32, device=dev)
+        if t_len > 1:
+            next_ok_t = fit_ok_t[:-1] & valid_t[1:]
+            # P0-1 FIX: tradable beta-hedged return ONLY (NO `-alpha_t` subtraction!)
+            raw_res_t = r_cc_t[1:] - beta_t[:-1] * f_cc_t[1:].unsqueeze(1)
+            if q_m is not None:
+                q_t = torch.from_numpy(np.ascontiguousarray(q_m[:-1])).to(dev)
+                next_ok_t = next_ok_t & (~q_t)
+                del q_t
+            target_t[:-1] = torch.where(next_ok_t, raw_res_t, nan_t).to(torch.float32)
+
+        r_cc_f32 = r_cc_t.to(torch.float32).cpu().numpy()
+        f_cc_f32 = f_cc_t.to(torch.float32).cpu().numpy()
+        res = {
+            "target_y": target_t.cpu().numpy(),
+            "alpha": alpha_t.to(torch.float32).cpu().numpy(),
+            "beta": beta_t.to(torch.float32).cpu().numpy(),
+            "r_cc": r_cc_f32,
+            "r_oc": r_cc_f32,
+            "market_cc_ret": f_cc_f32,
+            "market_oc_ret": f_cc_f32,
+        }
+        del target_t, alpha_t, beta_t, r_cc_t, f_cc_t, valid_t, fit_ok_t
+        return res
+
+
 def compute_causal_residual_targets_v14(
     open_adj: np.ndarray | None,
     close_adj: np.ndarray,
@@ -531,15 +684,29 @@ def compute_causal_residual_targets_v14(
     history: int = 252,
     minimum: int = 126,
     quarantine_mask: np.ndarray | None = None,
+    traded_mask: np.ndarray | None = None,
+    volume: np.ndarray | None = None,
+    dlret_valid_mask: np.ndarray | None = None,
+    dlret_returns: np.ndarray | None = None,
     max_raw_abs_ret: float = 2.0,
     device: str = "cpu",
 ) -> dict[str, np.ndarray]:
     """Vectorized strictly causal beta-hedged close-to-close return target (zero `-alpha_t`).
 
-    V14 unified tradable convention across US/CN/CRYPTO (`close_to_close` incremental turnover):
+    V14/V15 unified tradable convention across US/CN/CRYPTO (`close_to_close` incremental turnover):
       - `r_cc[t, j] = close_adj[t, j] / close_adj[t-1, j] - 1.0` (`r_cc[0, :] = NaN`),
         quarantining corrupt prints `|r_cc| > max_raw_abs_ret` (`2.0` equities / `3.0` crypto)
         from both the rolling OLS fit and the emitted target.
+      - V15 fail-closed stale-close anti-fabrication guard (Witness #2 `218 -> 0`, P0-3):
+        - When `traded_mask` is supplied, every return `t-1 -> t` requires `traded_mask[t-1]`
+          AND (`traded_mask[t]` OR finite evidenced `dlret_returns[t]` with `dlret_valid_mask[t]`).
+        - When `traded_mask` is omitted (e.g. legacy callers), infers causal tradability from
+          `volume > 0` (when provided) and/or rejects carried-forward stale closes
+          (`O_t <= 0 / NaN` or `O_t == C_t == C_{t-1}` when `open_adj` is given, or exact
+          repeated `C_t == C_{t-1}` when `open_adj` is None), excluding them from `f_cc`,
+          rolling OLS `beta_t`, AND `target_y`.
+        - `dlret_valid_mask` ALWAYS requires finite, evidenced `dlret_returns >= -1.0`;
+          never retains stale price return when `dlret_returns` is missing or NaN!
       - At decision day `t`, fits centered rolling OLS of `r_cc[s, j]` on `f_cc[s]` over
         `s in [t-history+1 .. t]` where both are finite (`>= minimum` pairs, `var(f_cc) > eps`)
         to obtain unbiased slope `beta_t` (`alpha_t` is returned strictly as a diagnostic and is
@@ -551,9 +718,11 @@ def compute_causal_residual_targets_v14(
     if c.ndim != 2:
         raise ValueError(f"Expected 2-D close_adj; got {c.shape}")
     if open_adj is not None:
-        o_shape = np.asarray(open_adj).shape
-        if o_shape != c.shape:
-            raise ValueError(f"Expected 2-D matching shapes; got {o_shape} and {c.shape}")
+        o_arr = np.asarray(open_adj, dtype=np.float64)
+        if o_arr.shape != c.shape:
+            raise ValueError(f"Expected 2-D matching shapes; got {o_arr.shape} and {c.shape}")
+    else:
+        o_arr = None
     t_len, n_a = c.shape
     if not 2 <= int(minimum) <= int(history):
         raise ValueError("Require 2 <= minimum <= history")
@@ -564,6 +733,46 @@ def compute_causal_residual_targets_v14(
             raise ValueError(f"quarantine_mask shape {q_m.shape} != {(t_len, n_a)}")
     else:
         q_m = None
+    if traded_mask is not None:
+        tr_m = np.asarray(traded_mask, dtype=bool)
+        if tr_m.shape != (t_len, n_a):
+            raise ValueError(f"traded_mask shape {tr_m.shape} != {(t_len, n_a)}")
+    else:
+        # P0-3 fail-closed causal tradability inference when caller omits `traded_mask`:
+        # - When `volume` is supplied, positive finite volume proves genuine trading (so genuine
+        #   positive-volume flat bars are PRESERVED while zero-volume carried closes are rejected!).
+        # - When BOTH `traded_mask` and `volume` are omitted, reject unchanged carried closes
+        #   (`c[t] == c[t-1]`, even if open differs from close!) fail-closed.
+        tr_m = np.isfinite(c) & (c > 0.0)
+        if volume is not None:
+            v_arr = np.asarray(volume, dtype=np.float64)
+            if v_arr.shape != (t_len, n_a):
+                raise ValueError(f"volume shape {v_arr.shape} != {(t_len, n_a)}")
+            tr_m &= np.isfinite(v_arr) & (v_arr > 0.0)
+            if o_arr is not None:
+                tr_m &= np.isfinite(o_arr) & (o_arr > 0.0)
+        else:
+            if o_arr is not None:
+                tr_m &= np.isfinite(o_arr) & (o_arr > 0.0)
+            if t_len > 1:
+                tr_m[1:] &= ~(c[1:] == c[:-1])
+    if dlret_valid_mask is not None:
+        dl_m = np.asarray(dlret_valid_mask, dtype=bool)
+        if dl_m.shape != (t_len, n_a):
+            raise ValueError(f"dlret_valid_mask shape {dl_m.shape} != {(t_len, n_a)}")
+        if dlret_returns is None:
+            raise ValueError(
+                "dlret_valid_mask requires finite evidenced dlret_returns "
+                "(cannot retain stale close without observed DLRET!)"
+            )
+    else:
+        dl_m = None
+    if dlret_returns is not None:
+        dl_r = np.asarray(dlret_returns, dtype=np.float64)
+        if dl_r.shape != (t_len, n_a):
+            raise ValueError(f"dlret_returns shape {dl_r.shape} != {(t_len, n_a)}")
+    else:
+        dl_r = None
 
     use_gpu = str(device).strip().lower() != "cpu"
     if use_gpu:
@@ -571,107 +780,59 @@ def compute_causal_residual_targets_v14(
 
         dev = torch.device(device)
         if dev.type == "cuda" and torch.cuda.is_available():
-            with torch.no_grad():
-                c_t = torch.from_numpy(np.ascontiguousarray(c)).to(dev)
-                nan_t = torch.tensor(float("nan"), dtype=torch.float64, device=dev)
-                c_prev_t = torch.full_like(c_t, float("nan"))
-                if t_len > 1:
-                    c_prev_t[1:] = c_t[:-1]
-                ok_raw_t = (
-                    torch.isfinite(c_prev_t) & torch.isfinite(c_t) & (c_prev_t > 0.0) & (c_t > 0.0)
-                )
-                r_raw_t = torch.where(
-                    ok_raw_t, (c_t / torch.where(ok_raw_t, c_prev_t, 1.0)) - 1.0, nan_t
-                )
-                if max_abs_r > 0.0:
-                    ok_cc_t = ok_raw_t & (torch.abs(r_raw_t) <= max_abs_r)
-                else:
-                    ok_cc_t = ok_raw_t
-                r_cc_t = torch.where(ok_cc_t, r_raw_t, nan_t)
-                del c_t, c_prev_t, ok_raw_t, r_raw_t
-
-                if market_open_close_ret is None:
-                    cnt_m_t = ok_cc_t.sum(dim=1)
-                    sum_m_t = torch.where(ok_cc_t, r_cc_t.clamp(-0.5, 0.5), 0.0).sum(dim=1)
-                    f_cc_t = torch.where(
-                        cnt_m_t > 0, sum_m_t / cnt_m_t.clamp(min=1).to(torch.float64), nan_t
-                    )
-                else:
-                    f_cc_t = torch.from_numpy(
-                        np.ascontiguousarray(
-                            np.asarray(market_open_close_ret, dtype=np.float64).reshape(t_len)
-                        )
-                    ).to(dev)
-
-                valid_t = ok_cc_t & torch.isfinite(f_cc_t).unsqueeze(1)
-                y_cl_t = torch.where(valid_t, r_cc_t, 0.0)
-                x_cl_t = torch.where(valid_t, f_cc_t.unsqueeze(1), 0.0)
-                v_f_t = valid_t.to(torch.float64)
-
-                def _win_sum_t(arr: torch.Tensor) -> torch.Tensor:
-                    cs = torch.cumsum(arr, dim=0)
-                    if t_len > history:
-                        out = cs.clone()
-                        out[history:] = cs[history:] - cs[:-history]
-                        return out
-                    return cs
-
-                cnt_t = _win_sum_t(v_f_t)
-                sx_t = _win_sum_t(x_cl_t)
-                sy_t = _win_sum_t(y_cl_t)
-                sxx_t = _win_sum_t(x_cl_t * x_cl_t)
-                sxy_t = _win_sum_t(x_cl_t * y_cl_t)
-                del x_cl_t, y_cl_t, v_f_t, ok_cc_t
-
-                cnt_safe_t = cnt_t.clamp(min=1.0)
-                mx_t = sx_t / cnt_safe_t
-                my_t = sy_t / cnt_safe_t
-                var_x_sum_t = (sxx_t - cnt_t * mx_t * mx_t).clamp(min=0.0)
-                var_x_t = var_x_sum_t / cnt_safe_t
-                cov_xy_sum_t = sxy_t - cnt_t * mx_t * my_t
-                del sx_t, sy_t, sxx_t, sxy_t
-
-                eps_var = float(np.finfo(np.float64).eps)
-                fit_ok_t = (cnt_t >= float(minimum)) & (var_x_t > eps_var)
-                beta_t = torch.where(
-                    fit_ok_t, cov_xy_sum_t / torch.where(fit_ok_t, var_x_sum_t, 1.0), nan_t
-                )
-                alpha_t = torch.where(fit_ok_t, my_t - beta_t * mx_t, nan_t)
-
-                target_t = torch.full((t_len, n_a), float("nan"), dtype=torch.float32, device=dev)
-                if t_len > 1:
-                    next_ok_t = fit_ok_t[:-1] & valid_t[1:]
-                    # P0-1 FIX: tradable beta-hedged return ONLY (NO `-alpha_t` subtraction!)
-                    raw_res_t = r_cc_t[1:] - beta_t[:-1] * f_cc_t[1:].unsqueeze(1)
-                    if q_m is not None:
-                        q_t = torch.from_numpy(np.ascontiguousarray(q_m[:-1])).to(dev)
-                        next_ok_t = next_ok_t & (~q_t)
-                        del q_t
-                    target_t[:-1] = torch.where(next_ok_t, raw_res_t, nan_t).to(torch.float32)
-
-                r_cc_f32 = r_cc_t.to(torch.float32).cpu().numpy()
-                f_cc_f32 = f_cc_t.to(torch.float32).cpu().numpy()
-                res = {
-                    "target_y": target_t.cpu().numpy(),
-                    "alpha": alpha_t.to(torch.float32).cpu().numpy(),
-                    "beta": beta_t.to(torch.float32).cpu().numpy(),
-                    "r_cc": r_cc_f32,
-                    "r_oc": r_cc_f32,
-                    "market_cc_ret": f_cc_f32,
-                    "market_oc_ret": f_cc_f32,
-                }
-                del target_t, alpha_t, beta_t, r_cc_t, f_cc_t, valid_t, fit_ok_t
-                return res
+            return _compute_causal_residual_targets_torch(
+                c,
+                tr_m,
+                q_m,
+                dl_m,
+                dl_r,
+                market_open_close_ret,
+                history=history,
+                minimum=minimum,
+                max_abs_r=max_abs_r,
+                dev=dev,
+            )
 
     c_prev = np.full_like(c, np.nan)
     if t_len > 1:
         c_prev[1:] = c[:-1]
     ok_raw = np.isfinite(c_prev) & np.isfinite(c) & (c_prev > 0.0) & (c > 0.0)
-    r_raw = np.where(ok_raw, (c / np.where(ok_raw, c_prev, 1.0)) - 1.0, np.nan)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        r_raw = np.where(ok_raw, (c / np.where(ok_raw, c_prev, 1.0)) - 1.0, np.nan)
+    entry_tr = np.zeros_like(tr_m)
+    if t_len > 1:
+        entry_tr[1:] = tr_m[:-1]
+    if dl_m is not None:
+        assert dl_r is not None
+        dl_fin = dl_m & np.isfinite(dl_r) & (dl_r >= -1.0)
+        # 6A-P0-2: Flagged delisting with missing/invalid DLRET MUST invalidate interval!
+        dl_corrupt = dl_m & (~dl_fin)
+        both_tr_dl = ok_raw & entry_tr & tr_m & dl_fin
+        only_dl = entry_tr & (~tr_m) & dl_fin
+        r_raw = np.where(
+            dl_corrupt,
+            np.nan,
+            np.where(
+                both_tr_dl,
+                (1.0 + r_raw) * (1.0 + dl_r) - 1.0,
+                np.where(only_dl, dl_r, r_raw),
+            ),
+        )
+        ok_raw = ((ok_raw & entry_tr & tr_m) | only_dl) & (~dl_corrupt)
+    else:
+        ok_raw = ok_raw & entry_tr & tr_m
+    ok_raw = ok_raw & np.isfinite(r_raw)
     if max_abs_r > 0.0:
         ok_cc = ok_raw & (np.abs(r_raw) <= max_abs_r)
     else:
         ok_cc = ok_raw
+    # 5A-P0-5: Exclude quarantined intervals (q_m[t] covers return t -> t+1 stored at index t+1)
+    # BEFORE rolling OLS sample accumulation & min_obs counting so quarantined clock transitions
+    # or glitch bars NEVER train rolling hedge beta!
+    if q_m is not None and t_len > 1:
+        q_ret = np.zeros_like(q_m)
+        q_ret[1:] = q_m[:-1]
+        ok_cc = ok_cc & (~q_ret)
     r_cc = np.where(ok_cc, r_raw, np.nan)
 
     if market_open_close_ret is None:
@@ -755,6 +916,8 @@ def compute_causal_microcap_flags(
         raise ValueError("price_raw, vol_raw, and close_adj must have identical 2-D shapes")
     t_len, n_a = p_raw.shape
 
+    with np.errstate(over="ignore", invalid="ignore"):
+        dvol_prod_ok = np.isfinite(p_raw * v_raw)
     traded = (
         np.isfinite(p_raw)
         & (p_raw > 0.0)
@@ -762,6 +925,7 @@ def compute_causal_microcap_flags(
         & (v_raw > 0.0)
         & np.isfinite(c_adj)
         & (c_adj > 0.0)
+        & dvol_prod_ok
     )
     p_clean = np.where(traded, p_raw, 0.0).astype(np.float32)
     v_clean = np.where(traded, v_raw, 0.0).astype(np.float32)
@@ -804,6 +968,8 @@ def compute_causal_microcap_flags(
         traded & ((p_clean < 1.0) | (dvol < spike_dvol) | (np.abs(r_cc) > 0.40))
     ).astype(bool)
 
+    stale_close_mask = ((~traded) & np.isfinite(c_adj) & (c_adj > 0.0)).astype(bool)
+
     return {
         "traded_mask": traded,
         "price_raw": p_clean,
@@ -812,6 +978,7 @@ def compute_causal_microcap_flags(
         "adv_usd_true": adv_med,
         "is_investable_liq": is_investable,
         "is_microcap_spike_flag": is_microcap_spike,
+        "stale_close_mask": stale_close_mask,
     }
 
 
@@ -1521,11 +1688,16 @@ def stitch_us_delisted_panel(
             slot["h_adj"][ti] = grp["adj_high"].to_numpy(dtype=np.float32)
             slot["l_adj"][ti] = grp["adj_low"].to_numpy(dtype=np.float32)
             slot["c_adj"][ti] = grp["adj_close"].to_numpy(dtype=np.float32)
-            slot["v_adj"][ti] = np.nan_to_num(grp["adj_volume"].to_numpy(dtype=np.float32), nan=0.0)
+            slot["v_adj"][ti] = np.nan_to_num(
+                grp["adj_volume"].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+            )
             slot["c_raw"][ti] = grp["close"].to_numpy(dtype=np.float32)
-            slot["v_raw"][ti] = np.nan_to_num(grp["volume"].to_numpy(dtype=np.float32), nan=0.0)
+            # 8A-P0-2: NEVER let nan_to_num clamp +inf volume to FLT_MAX (~3.4e38)!
+            slot["v_raw"][ti] = np.nan_to_num(
+                grp["volume"].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+            )
             slot["div_cash"][ti] = np.nan_to_num(
-                grp["ex_dividend"].to_numpy(dtype=np.float32), nan=0.0
+                grp["ex_dividend"].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
             )
 
     # 2. DoltHub (2011-2023-12-29) — causally split+dividend adjusted + overlap parity check
@@ -1603,38 +1775,56 @@ def stitch_us_delisted_panel(
                 continue
 
             slot = _ensure(sym)
-            # Stitch cleanly after WIKI if both present (scale DoltHub forward series onto WIKI end)
+            # 9A-P0-2 + 10A-P0-3: Strictly CAUSAL gap stitching — scale missing rows ONLY using
+            # the most recent PRIOR strictly-positive WIKI/Dolt overlap (`c_adj > 0`, `c_d > 0`).
             has_w = np.isfinite(slot["c_adj"])
             c_d = adj["close_adj"].astype(np.float64)
-            scale = 1.0
-            if bool(has_w.any()):
-                ov = has_w[ti] & np.isfinite(c_d) & (c_d > 0.0)
-                if bool(ov.any()):
-                    last_ov = int(np.nonzero(ov)[0][-1])
-                    scale = float(slot["c_adj"][ti[last_ov]]) / float(c_d[last_ov])
+            ov_idx = np.nonzero(
+                has_w[ti] & (slot["c_adj"][ti] > 0.0) & np.isfinite(c_d) & (c_d > 0.0)
+            )[0]
+            ov_scales = (
+                slot["c_adj"][ti[ov_idx]].astype(np.float64) / c_d[ov_idx]
+                if ov_idx.size > 0
+                else np.empty(0, dtype=np.float64)
+            )
+            if ov_idx.size > 0:
+                valid_sc = np.isfinite(ov_scales) & (ov_scales > 0.0)
+                ov_idx = ov_idx[valid_sc]
+                ov_scales = ov_scales[valid_sc]
             fill = ~has_w[ti]
             if bool(fill.any()):
-                ti_f = ti[fill]
-                slot["o_adj"][ti_f] = (adj["open_adj"][fill] * scale).astype(np.float32)
-                slot["h_adj"][ti_f] = (adj["high_adj"][fill] * scale).astype(np.float32)
-                slot["l_adj"][ti_f] = (adj["low_adj"][fill] * scale).astype(np.float32)
-                slot["c_adj"][ti_f] = (adj["close_adj"][fill] * scale).astype(np.float32)
-                slot["v_adj"][ti_f] = adj["vol_adj"][fill]
-                slot["c_raw"][ti_f] = grp_s["close"].to_numpy(dtype=np.float32)[fill]
+                fill_idx = np.nonzero(fill)[0]
+                if ov_idx.size > 0:
+                    prior_pos = np.searchsorted(ov_idx, fill_idx, side="right") - 1
+                    row_scale = np.where(prior_pos >= 0, ov_scales[np.maximum(prior_pos, 0)], 1.0)
+                else:
+                    row_scale = np.ones(fill_idx.size, dtype=np.float64)
+                ti_f = ti[fill_idx]
+                slot["o_adj"][ti_f] = (adj["open_adj"][fill_idx] * row_scale).astype(np.float32)
+                slot["h_adj"][ti_f] = (adj["high_adj"][fill_idx] * row_scale).astype(np.float32)
+                slot["l_adj"][ti_f] = (adj["low_adj"][fill_idx] * row_scale).astype(np.float32)
+                slot["c_adj"][ti_f] = (adj["close_adj"][fill_idx] * row_scale).astype(np.float32)
+                slot["v_adj"][ti_f] = adj["vol_adj"][fill_idx]
+                slot["c_raw"][ti_f] = grp_s["close"].to_numpy(dtype=np.float32)[fill_idx]
+                # 8A-P0-2: NEVER clamp +inf volume to FLT_MAX!
                 slot["v_raw"][ti_f] = np.nan_to_num(
-                    grp_s["volume"].to_numpy(dtype=np.float32)[fill], nan=0.0
+                    grp_s["volume"].to_numpy(dtype=np.float32)[fill_idx],
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
                 )
-                slot["quarantine"][ti_f] |= adj["quarantine_mask"][fill]
+                slot["quarantine"][ti_f] |= adj["quarantine_mask"][fill_idx]
             for ex_d, amt in dolt_divs.get(sym, ()):
                 pos = int(np.searchsorted(epochs, int(ex_d), side="left"))
                 if 0 <= pos < t_len and int(epochs[pos]) == int(ex_d):
                     slot["div_cash"][pos] = float(amt)
 
         parity_stats["dolt_pingpong_rejected"] = dolt_pingpong_rejected
-        if existing_close_adj is not None and ov_src:
+        # 9A-P1-5: Gate on ALL measured overlaps (`ov_ticker_corrs`), NEVER only passing `ov_src`!
+        if existing_close_adj is not None and ov_ticker_corrs:
             med_tk_corr = float(np.median(ov_ticker_corrs))
             recycled_frac = float(len(ov_recycled)) / float(max(len(ov_ticker_corrs), 1))
-            if recycled_frac > 0.10 or med_tk_corr < float(min_parity_corr):
+            if recycled_frac > 0.10 or med_tk_corr < float(min_parity_corr) or not ov_src:
                 raise ValueError(
                     f"dolt_vs_baseline: per-ticker parity gate FAILED "
                     f"(median_corr={med_tk_corr:.6f}, "
@@ -1684,7 +1874,10 @@ def stitch_us_delisted_panel(
             slot["h_adj"][ti] = grp["adj_high"].to_numpy(dtype=np.float32)
             slot["l_adj"][ti] = grp["adj_low"].to_numpy(dtype=np.float32)
             slot["c_adj"][ti] = grp["adj_close"].to_numpy(dtype=np.float32)
-            vol_b = np.nan_to_num(grp["volume"].to_numpy(dtype=np.float32), nan=0.0)
+            # 8A-P0-2: NEVER clamp +inf volume to FLT_MAX in Boris/Stooq loader!
+            vol_b = np.nan_to_num(
+                grp["volume"].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+            )
             slot["v_adj"][ti] = vol_b
             # Boris/Stooq provides adjusted prices only; use adj_close as conservative raw proxy
             slot["c_raw"][ti] = grp["adj_close"].to_numpy(dtype=np.float32)
@@ -1693,7 +1886,14 @@ def stitch_us_delisted_panel(
     new_tickers = sorted(
         sym
         for sym, slot in per_sym.items()
-        if int((np.isfinite(slot["c_adj"]) & (slot["c_adj"] > 0) & (slot["v_raw"] > 0)).sum())
+        if int(
+            (
+                np.isfinite(slot["c_adj"])
+                & (slot["c_adj"] > 0)
+                & np.isfinite(slot["v_raw"])
+                & (slot["v_raw"] > 0)
+            ).sum()
+        )
         >= int(min_obs_days)
     )
     n_new = len(new_tickers)
