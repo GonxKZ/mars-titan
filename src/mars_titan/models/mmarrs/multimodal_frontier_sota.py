@@ -603,9 +603,7 @@ class ContinuousStalenessModalityEncoder(nn.Module):
             clean_tok = torch.where(mask_bool.unsqueeze(-1), tok_c, torch.zeros_like(tok_c))
             basis = k_out["decay_basis"].to(dtype=calc_dt)  # [N, M, K]
             # Deviation from fresh (0.0 at age=0, negative when stale, exact 0.0 when absent)
-            stale_dev = torch.where(
-                mask_bool.unsqueeze(-1), basis - 1.0, torch.zeros_like(basis)
-            )
+            stale_dev = torch.where(mask_bool.unsqueeze(-1), basis - 1.0, torch.zeros_like(basis))
             delta = _linear_calc(stale_dev, self.staleness_proj, device=device, dtype=calc_dt)
             enriched = self.out_norm(clean_tok + delta)
             out_c = torch.where(mask_bool.unsqueeze(-1), enriched, torch.zeros_like(enriched))
@@ -741,9 +739,7 @@ class _SinglePairInteraction(nn.Module):
         # Confirmation branch: aligned `u_a * u_b` gated by alignment score
         self.router_conf_gate = nn.Linear(self.interaction_dim + 1, self.interaction_dim)
         self.out_conf = nn.Linear(self.interaction_dim, self.hidden_dim, bias=False)
-        nn.init.normal_(
-            self.out_conf.weight, std=0.10 / math.sqrt(float(self.interaction_dim))
-        )
+        nn.init.normal_(self.out_conf.weight, std=0.10 / math.sqrt(float(self.interaction_dim)))
 
         # Contradiction / surprise divergence branch: smooth `|u_a - u_b|` + asymmetric bilinear
         self.bilin_a = nn.Linear(self.interaction_dim, self.bilinear_rank, bias=False)
@@ -1284,9 +1280,10 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
                     self.router_phi_pos_raw.to(device=device, dtype=calc_dt)
                 )  # [M, K]
                 phi_bonus = ((decay_basis - 1.0) * phi_w.unsqueeze(0)).sum(dim=-1)
-                f_scale = F.softplus(
-                    self.router_freshness_scale_raw.to(device=device, dtype=calc_dt)
-                ) + 0.5  # strictly > 0.5
+                f_scale = (
+                    F.softplus(self.router_freshness_scale_raw.to(device=device, dtype=calc_dt))
+                    + 0.5
+                )  # strictly > 0.5
                 lp_raw = (lp_content + phi_bonus + f_scale * log_freshness).clamp(-20.0, cap)
                 lp_present = torch.where(mask_bool, lp_raw, zeros_nm)
                 log_prec_masked = torch.where(mask_bool, lp_present, neg_inf)
@@ -1325,10 +1322,7 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             kv_m4 = kv_mask.view(n_assets, 1, 1, m_plus_1)
             attn = _stable_masked_softmax(logits, kv_m4, dim=-1)  # [N, H, 1, M+1]
             ctx = (
-                torch.matmul(attn, v_h)
-                .transpose(1, 2)
-                .contiguous()
-                .view(n_assets, self.hidden_dim)
+                torch.matmul(attn, v_h).transpose(1, 2).contiguous().view(n_assets, self.hidden_dim)
             )
             delta_attn = _linear_calc(ctx, self.out_proj, device=device, dtype=calc_dt)
             fused_c = self.out_norm(q_i + delta_attn)
@@ -1383,9 +1377,7 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             # 8) Zero-init identity Macro / Regime FiLM conditioning
             if self.use_macro_film and self.macro_film is not None and self.macro_norm is not None:
                 macro_ok = mask_bool[:, MACRO_IDX].unsqueeze(-1)
-                m_clean = torch.where(
-                    macro_ok, clean_tok[:, MACRO_IDX], torch.zeros_like(fused_c)
-                )
+                m_clean = torch.where(macro_ok, clean_tok[:, MACRO_IDX], torch.zeros_like(fused_c))
                 film_raw = _linear_calc(
                     self.macro_norm(m_clean), self.macro_film, device=device, dtype=calc_dt
                 )
@@ -1610,9 +1602,7 @@ class CausalCrossModalContrastiveAligner(nn.Module):
                 score = torch.rand(
                     (n_assets,), device=device, dtype=torch.float32, generator=generator
                 ) + 2.0 * dual_all.to(dtype=torch.float32)
-                idx = torch.topk(
-                    score, k=self.max_nce_assets, largest=True, sorted=False
-                ).indices
+                idx = torch.topk(score, k=self.max_nce_assets, largest=True, sorted=False).indices
                 tok_c = tok_c[idx]
                 mask_bool = mask_bool[idx]
                 mf = mf_all[idx]
@@ -2354,7 +2344,10 @@ def _attach_mmarrs_family(
     restore_bypassed = _freeze_bypassed_objects(bypassed)
 
     def _wrapped_encode_modalities(
-        self_m: nn.Module, batch: dict[str, torch.Tensor]
+        self_m: nn.Module,
+        batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prices_raw = batch["prices"]
         n_assets = int(prices_raw.shape[0])
@@ -2390,11 +2383,13 @@ def _attach_mmarrs_family(
         # Prices (strictly masked & finite-isolated)
         p_t = prices_raw.to(device=device, dtype=dtype)
         p_safe = torch.where(mask_bool[:, 0:1] & torch.isfinite(p_t), p_t, torch.zeros_like(p_t))
+        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
         prices_in = self_m._preprocess_cross_section(  # type: ignore[operator]
             p_safe,
             apply_gaussian_rank=True,
             preserve_nonfinite=False,
             present_row_mask=mask_bool[:, 0],
+            **pp_kw,
         )
         m0 = self_m.enc_prices(prices_in)  # type: ignore[operator]
 
@@ -2429,7 +2424,10 @@ def _attach_mmarrs_family(
         else:
             f_clean = _get_isolated("fundamentals", int(mc.fundamentals_dim), FUND_IDX)
             f_in = self_m._preprocess_cross_section(  # type: ignore[operator]
-                f_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, FUND_IDX]
+                f_clean,
+                apply_gaussian_rank=True,
+                present_row_mask=mask_bool[:, FUND_IDX],
+                **pp_kw,
             )
             m1 = self_m.enc_fundamentals(f_in)  # type: ignore[operator]
             m2 = self_m.enc_macro(_get_isolated("macro", int(mc.macro_dim), MACRO_IDX))  # type: ignore[operator]
@@ -2448,6 +2446,7 @@ def _attach_mmarrs_family(
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        **kwargs: object,
     ) -> dict[str, object]:
         prices = batch["prices"]
         n_assets = int(prices.shape[0])
@@ -2460,7 +2459,7 @@ def _attach_mmarrs_family(
         shim._last_diag = None  # type: ignore[attr-defined]
         try:
             out = orig_forward_session(
-                clean_batch, state=state, enable_early_exit=enable_early_exit
+                clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
             )
             last_d = shim._last_diag  # type: ignore[attr-defined]
         finally:
@@ -2553,7 +2552,10 @@ def _attach_f2_neuro_brain(
         hook_handle = readback_mod.register_forward_hook(_capture_readback)
 
     def _wrapped_encode_modalities(
-        self_m: nn.Module, batch: dict[str, torch.Tensor]
+        self_m: nn.Module,
+        batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from .neuro_brain_sota import _lgn_dual_transform
 
@@ -2590,7 +2592,9 @@ def _attach_f2_neuro_brain(
 
         p_raw = _get_iso("prices", int(mc.prices_dim), PRICE_IDX)
         p_in = (
-            _lgn_dual_transform(p_raw, present_row_mask=mask_bool[:, 0])
+            _lgn_dual_transform(
+                p_raw, present_row_mask=mask_bool[:, 0], fm8_partition_ids=fm8_partition_ids
+            )
             if mc.use_lgn_dual_input
             else p_raw
         )
@@ -2626,7 +2630,9 @@ def _attach_f2_neuro_brain(
         else:
             f_raw = _get_iso("fundamentals", int(mc.fundamentals_dim), FUND_IDX)
             f_in = (
-                _lgn_dual_transform(f_raw, present_row_mask=mask_bool[:, 1])
+                _lgn_dual_transform(
+                    f_raw, present_row_mask=mask_bool[:, 1], fm8_partition_ids=fm8_partition_ids
+                )
                 if mc.use_lgn_dual_input
                 else f_raw
             )
@@ -2645,6 +2651,7 @@ def _attach_f2_neuro_brain(
         self_m: nn.Module,
         batch: dict[str, torch.Tensor],
         state: dict[str, object] | None = None,
+        **kwargs: object,
     ) -> dict[str, object]:
         prices = batch["prices"]
         n_assets = int(prices.shape[0])
@@ -2657,7 +2664,7 @@ def _attach_f2_neuro_brain(
         shim._post3l_readback = None
         shim._last_diag = None
         try:
-            out = orig_forward_session(clean_batch, state=state)
+            out = orig_forward_session(clean_batch, state=state, **kwargs)
             last_d = shim._last_diag
         finally:
             shim._stash = None
@@ -2750,7 +2757,10 @@ def _attach_3mem_v3_v4(
     state_box: dict[str, Any] = dict(in_forward=False, last_diag=None)
 
     def _wrapped_encode_modalities(
-        self_m: nn.Module, batch: dict[str, torch.Tensor]
+        self_m: nn.Module,
+        batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         prices_raw = batch["prices"]
         n_assets = int(prices_raw.shape[0])
@@ -2784,8 +2794,9 @@ def _attach_3mem_v3_v4(
             return torch.where(ok, t, torch.zeros_like(t))
 
         prices_clean = _get_clean("prices", int(mc.prices_dim), PRICE_IDX)
+        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
         prices_in = self_m._preprocess_cross_section(  # type: ignore[operator]
-            prices_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 0]
+            prices_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 0], **pp_kw
         )
         m0 = self_m.enc_prices(prices_in)  # type: ignore[operator]
 
@@ -2829,7 +2840,10 @@ def _attach_3mem_v3_v4(
         else:
             f_clean = _get_clean("fundamentals", int(mc.fundamentals_dim), FUND_IDX)
             f_in = self_m._preprocess_cross_section(  # type: ignore[operator]
-                f_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, FUND_IDX]
+                f_clean,
+                apply_gaussian_rank=True,
+                present_row_mask=mask_bool[:, FUND_IDX],
+                **pp_kw,
             )
             m1 = self_m.enc_fundamentals(f_in)  # type: ignore[operator]
             m_smooth = _smooth_compress_features(
@@ -2857,6 +2871,8 @@ def _attach_3mem_v3_v4(
     def _wrapped_encode_pre_memory(
         self_m: nn.Module,
         batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2869,7 +2885,12 @@ def _attach_3mem_v3_v4(
         device, dtype = prices_raw.device, prices_raw.dtype
         mc = self_m.config  # type: ignore[attr-defined]
 
-        mod_tokens, mod_mask, prices_in, mod_age = self_m._encode_modalities(batch)  # type: ignore[operator]
+        if fm8_partition_ids is not None:
+            mod_tokens, mod_mask, prices_in, mod_age = self_m._encode_modalities(  # type: ignore[operator]
+                batch, fm8_partition_ids=fm8_partition_ids
+            )
+        else:
+            mod_tokens, mod_mask, prices_in, mod_age = self_m._encode_modalities(batch)  # type: ignore[operator]
 
         phys_raw = batch.get("physics_v4")
         if phys_raw is None:
@@ -2878,8 +2899,11 @@ def _attach_3mem_v3_v4(
                 torch.cat([phys_z, phys_z], dim=-1) if mc.use_dual_level_rank_input else phys_z
             )
         else:
+            phys_kw = (
+                {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+            )
             phys_in = self_m._preprocess_cross_section(  # type: ignore[operator]
-                phys_raw.to(device=device, dtype=dtype), apply_gaussian_rank=True
+                phys_raw.to(device=device, dtype=dtype), apply_gaussian_rank=True, **phys_kw
             )
         phys_emb = self_m.enc_physics(phys_in)  # type: ignore[operator]
 
@@ -2914,11 +2938,30 @@ def _attach_3mem_v3_v4(
         if self_m.enc_tabm_skip is not None:
             h_raw = h_raw + self_m.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))  # type: ignore[operator]
         if n_assets >= 2:
-            h_raw = h_raw + 0.05 * fused_cross_sectional_zscore_clip(
-                h_raw,
-                clip_val=8.0,
-                use_triton=bool(mc.use_fused_blackwell_kernels and h_raw.is_cuda),
-            )
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_zscore_clip,
+                )
+
+                _z_part = fm8_partitioned_zscore_clip(
+                    h_raw,
+                    fm8_partition_ids=fm8_partition_ids,
+                    clip_val=8.0,
+                )
+                _p_dev = fm8_partition_ids.to(device=h_raw.device)
+                _p_single = (_p_dev == _p_dev[0]).all()
+                _z_single = fused_cross_sectional_zscore_clip(
+                    torch.where(_p_single, h_raw, torch.zeros_like(h_raw)),
+                    clip_val=8.0,
+                    use_triton=bool(mc.use_fused_blackwell_kernels and h_raw.is_cuda),
+                )
+                h_raw = h_raw + 0.05 * torch.where(_p_single, _z_single, _z_part)
+            else:
+                h_raw = h_raw + 0.05 * fused_cross_sectional_zscore_clip(
+                    h_raw,
+                    clip_val=8.0,
+                    use_triton=bool(mc.use_fused_blackwell_kernels and h_raw.is_cuda),
+                )
         return h_raw, mod_mask, ctx, regime_vec, f_diag
 
     def _wrapped_forward_session(
@@ -2927,6 +2970,7 @@ def _attach_3mem_v3_v4(
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        **kwargs: object,
     ) -> dict[str, object]:
         prices = batch["prices"]
         n_assets = int(prices.shape[0])
@@ -2939,7 +2983,7 @@ def _attach_3mem_v3_v4(
         state_box["last_diag"] = None
         try:
             out = orig_forward_session(
-                clean_batch, state=state, enable_early_exit=enable_early_exit
+                clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
             )
             last_d = state_box["last_diag"]
         finally:

@@ -339,18 +339,16 @@ class ContextEngineerGPU(nn.Module):
         has_any = (mask.sum(dim=-1, keepdim=True) > 0.5).to(dtype=calc_dtype)
         snr_calc = snr_logits.to(dtype=calc_dtype)
         mask_calc = mask.to(dtype=calc_dtype)
-        masked_logits = torch.where(
-            mask_calc > 0.5, snr_calc, torch.full_like(snr_calc, -1e4)
-        )
+        masked_logits = torch.where(mask_calc > 0.5, snr_calc, torch.full_like(snr_calc, -1e4))
         scaled_logits = masked_logits / self.temperature
         comp_w = (
             _sparsemax(scaled_logits, dim=-1)
             if self.use_sparsemax
             else torch.softmax(scaled_logits, dim=-1)
         )
-        salience_weights = (
-            comp_w * mask_calc * freshness.to(dtype=calc_dtype) * has_any
-        ).to(dtype=dtype)
+        salience_weights = (comp_w * mask_calc * freshness.to(dtype=calc_dtype) * has_any).to(
+            dtype=dtype
+        )
         pruned_ratio = (salience_weights < self.prune_threshold).to(dtype=dtype).mean()
 
         # 3) Fusión compacta por activo
@@ -648,9 +646,7 @@ class DifferentiableQuantToolbox(nn.Module):
         # Calibración de incertidumbre epistémica frente al error absoluto real
         e_h = epist[:, :n_h].to(dtype=calc_dtype)
         abs_err = (y_safe - p_safe.detach()).abs()
-        loss_epist = (
-            F.huber_loss(e_h, abs_err, reduction="none", delta=0.02) * fin_f
-        ).sum() / cnt
+        loss_epist = (F.huber_loss(e_h, abs_err, reduction="none", delta=0.02) * fin_f).sum() / cnt
 
         # Término IC transversal en el horizonte principal
         p0 = p_safe[:, 0]
@@ -659,9 +655,7 @@ class DifferentiableQuantToolbox(nn.Module):
         f0_cnt = f0.to(dtype=calc_dtype).sum().clamp_min(1.0)
         p0_c = torch.where(f0, p0 - p0.sum() / f0_cnt, torch.zeros_like(p0))
         y0_c = torch.where(f0, y0 - y0.sum() / f0_cnt, torch.zeros_like(y0))
-        corr = (p0_c * y0_c).sum() / (
-            p0_c.norm().clamp_min(1e-6) * y0_c.norm().clamp_min(1e-6)
-        )
+        corr = (p0_c * y0_c).sum() / (p0_c.norm().clamp_min(1e-6) * y0_c.norm().clamp_min(1e-6))
         loss_ic = torch.where(f0_cnt > 1.5, 1.0 - corr, torch.zeros_like(corr))
         return (5.0 * loss_ret + 0.5 * loss_ic + 2.0 * loss_epist).to(dtype=dtype)
 
@@ -1103,9 +1097,7 @@ class DifferentiableQuantToolbox(nn.Module):
             )
 
             eff_holding = (
-                float(layer.holding_days)
-                if holding_days is None
-                else max(float(holding_days), 1.0)
+                float(layer.holding_days) if holding_days is None else max(float(holding_days), 1.0)
             )
             if (
                 factor_cache is not None
@@ -1255,6 +1247,7 @@ class DifferentiableQuantToolbox(nn.Module):
         *,
         liq_pct: torch.Tensor | None = None,
         factor_cache: dict[str, torch.Tensor | None] | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 6 (`v2_10tools`): rangos gaussianos promediados + MAD/Huber + terciles liquidez."""
         n_assets = alpha0.shape[0]
@@ -1278,86 +1271,186 @@ class DifferentiableQuantToolbox(nn.Module):
             ).clamp_min(1e-4)
 
             # 1) Rango gaussiano exacto con empates promediados (seguro ante límites CN y NaN)
-            g_exact = gaussian_rank_features(
-                a.detach().unsqueeze(-1), mask=a_fin.unsqueeze(-1), clip_val=4.0
-            ).squeeze(-1)
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_gaussian_rank_features,
+                )
+
+                g_exact = fm8_partitioned_gaussian_rank_features(
+                    a.detach().unsqueeze(-1),
+                    fm8_partition_ids=fm8_partition_ids,
+                    mask=a_fin.unsqueeze(-1),
+                    clip_val=4.0,
+                ).squeeze(-1)
+            else:
+                g_exact = gaussian_rank_features(
+                    a.detach().unsqueeze(-1), mask=a_fin.unsqueeze(-1), clip_val=4.0
+                ).squeeze(-1)
 
             # 2) Cuartiles exactos, MAD y CDF suave diferenciable O(N * 16)
+            #    (100% particionado por FM-8 cuando `fm8_partition_ids` está activo — 0.0 bleed!)
             from .blackwell_fp32_kernels_v2 import deterministic_median
 
-            a_sorted = torch.sort(a.detach()).values
-            n_m1 = n_assets - 1
-            q25 = a_sorted[n_m1 // 4]
-            q50 = a_sorted[n_m1 // 2]
-            q75 = a_sorted[(n_m1 * 3) // 4]
-            iqr_scale = ((q75 - q25) / 1.349).clamp_min(1e-4)
-            mad_raw = deterministic_median((a.detach() - q50).abs()) * 1.4826
-            mad_scale = torch.maximum(mad_raw, iqr_scale * 0.25).clamp_min(1e-4)
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_factor_decompose,
+                    fm8_partitioned_median_and_mad,
+                    fm8_partitioned_order_stats_1d,
+                    fm8_partitioned_weighted_mean,
+                )
 
-            lm_idx = (
-                torch.linspace(0.0, float(n_m1), steps=16, device=device, dtype=calc_dtype)
-                .round()
-                .long()
-                .clamp(0, n_m1)
-            )
-            landmarks = a_sorted.index_select(0, lm_idx).detach()  # [16]
-            smooth_cdf = torch.sigmoid(
-                (a.unsqueeze(-1) - landmarks.unsqueeze(0)) / (0.25 * iqr_scale.detach())
-            ).mean(dim=-1)
-            g_smooth = math.sqrt(2.0) * torch.erfinv((2.0 * smooth_cdf - 1.0).clamp(-0.999, 0.999))
+                q25, q50, q75, mad_raw, landmarks_n, _ = fm8_partitioned_order_stats_1d(
+                    a.detach(),
+                    fm8_partition_ids=fm8_partition_ids,
+                    mask=a_fin,
+                    n_landmarks=16,
+                )
+                iqr_scale = ((q75 - q25) / 1.349).clamp_min(1e-4)
+                mad_scale = torch.maximum(mad_raw, iqr_scale * 0.25).clamp_min(1e-4)
+                smooth_cdf = torch.sigmoid(
+                    (a.unsqueeze(-1) - landmarks_n.detach())
+                    / (0.25 * iqr_scale.detach().unsqueeze(-1))
+                ).mean(dim=-1)
+                g_smooth = math.sqrt(2.0) * torch.erfinv(
+                    (2.0 * smooth_cdf - 1.0).clamp(-0.999, 0.999)
+                )
 
-            # 3) Z-score MAD robusto y winsorización Huber (delta = 2.5)
-            z_mad = ((a - q50.detach()) / mad_scale.detach()).clamp(-12.0, 12.0)
-            z_huber = 2.5 * torch.tanh(z_mad / 2.5)
-            outlier_mag = F.relu(z_mad.abs() - 2.5)
+                # 3) Z-score MAD robusto y winsorización Huber (delta = 2.5)
+                z_mad = ((a - q50.detach()) / mad_scale.detach()).clamp(-12.0, 12.0)
+                z_huber = 2.5 * torch.tanh(z_mad / 2.5)
+                outlier_mag = F.relu(z_mad.abs() - 2.5)
 
-            # 4) Rango relativo suave por terciles de liquidez (`liq_pct`)
-            if liq_pct is not None:
-                lp = torch.nan_to_num(
-                    liq_pct.detach().to(device=device, dtype=calc_dtype),
-                    nan=0.5,
-                    posinf=1.0,
-                    neginf=0.0,
-                ).clamp(0.0, 1.0)
+                # 4) Rango relativo suave por terciles de liquidez (particionado FM-8!)
+                if liq_pct is not None:
+                    lp = torch.nan_to_num(
+                        liq_pct.detach().to(device=device, dtype=calc_dtype),
+                        nan=0.5,
+                        posinf=1.0,
+                        neginf=0.0,
+                    ).clamp(0.0, 1.0)
+                else:
+                    lp = torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+                centers = self.liq_tercile_centers.to(device=device, dtype=calc_dtype)
+                tier_dist = (lp.unsqueeze(-1) - centers.unsqueeze(0)) / 0.22
+                w_tier = torch.softmax(-tier_dist.pow(2), dim=-1)  # [N, 3]
+                a_3 = a.unsqueeze(-1).expand(n_assets, 3)
+                tier_mean_n = fm8_partitioned_weighted_mean(
+                    a_3, w_tier, fm8_partition_ids=fm8_partition_ids, eps=1e-4
+                )
+                tier_diff = a_3 - tier_mean_n
+                tier_mad_n = (
+                    fm8_partitioned_weighted_mean(
+                        tier_diff.abs(), w_tier, fm8_partition_ids=fm8_partition_ids, eps=1e-4
+                    )
+                    * 1.4826
+                ).clamp_min(1e-4)
+                tier_z = (tier_diff / tier_mad_n).clamp(-10.0, 10.0)
+                z_liq_rel = (w_tier * tier_z).sum(dim=-1)
+
+                # 5) Z-score MAD neutralizado por factores (particionado FM-8!)
+                b_n_c = factor_cache.get("decomp_b_n") if factor_cache is not None else None
+                if b_n_c is not None and b_n_c.shape[0] == n_assets:
+                    _, a_neut_2d = fm8_partitioned_factor_decompose(
+                        a.unsqueeze(-1),
+                        fm8_partition_ids=fm8_partition_ids,
+                        exposures=b_n_c,
+                        ridge=1e-3,
+                    )
+                    a_neut = a_neut_2d.squeeze(-1)
+                else:
+                    a_neut = a - q50.detach()
+                neut_med, neut_mad_r = fm8_partitioned_median_and_mad(
+                    a_neut.detach(), fm8_partition_ids=fm8_partition_ids, mask=a_fin
+                )
+                z_fac_neut = ((a_neut - neut_med) / neut_mad_r.clamp_min(1e-4)).clamp(-10.0, 10.0)
+
+                # 6) Rango Sharpe ajustado por volatilidad + ratio de dispersión (FM-8 aislado!)
+                sharpe_raw = a / v
+                sh_med, sh_mad_r = fm8_partitioned_median_and_mad(
+                    sharpe_raw.detach(), fm8_partition_ids=fm8_partition_ids, mask=a_fin
+                )
+                z_vol_adj = ((sharpe_raw - sh_med) / sh_mad_r.clamp_min(1e-4)).clamp(-10.0, 10.0)
+                vol_med_p, _ = fm8_partitioned_median_and_mad(
+                    v, fm8_partition_ids=fm8_partition_ids, mask=a_fin
+                )
+                disp_ratio = torch.log1p(iqr_scale.detach() / vol_med_p.clamp_min(1e-4))
+                rank_gap = (g_smooth - g_exact).clamp(-4.0, 4.0)
             else:
-                lp = torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
-            centers = self.liq_tercile_centers.to(device=device, dtype=calc_dtype)
-            tier_dist = (lp.unsqueeze(-1) - centers.unsqueeze(0)) / 0.22
-            w_tier = torch.softmax(-tier_dist.pow(2), dim=-1)
-            tier_mass = w_tier.sum(dim=0).clamp_min(1e-4)  # [3]
-            tier_mean = (w_tier.T @ a) / tier_mass  # [3]
-            tier_diff = a.unsqueeze(-1) - tier_mean.unsqueeze(0)  # [N, 3]
-            tier_mad = (
-                ((w_tier * tier_diff.abs()).sum(dim=0) / tier_mass) * 1.4826
-            ).clamp_min(1e-4)
-            tier_z = (tier_diff / tier_mad.unsqueeze(0)).clamp(-10.0, 10.0)
-            z_liq_rel = (w_tier * tier_z).sum(dim=-1)
+                a_sorted = torch.sort(a.detach()).values
+                n_m1 = n_assets - 1
+                q25 = a_sorted[n_m1 // 4]
+                q50 = a_sorted[n_m1 // 2]
+                q75 = a_sorted[(n_m1 * 3) // 4]
+                iqr_scale = ((q75 - q25) / 1.349).clamp_min(1e-4)
+                mad_raw = deterministic_median((a.detach() - q50).abs()) * 1.4826
+                mad_scale = torch.maximum(mad_raw, iqr_scale * 0.25).clamp_min(1e-4)
 
-            # 5) Z-score MAD neutralizado por factores (reutiliza factor_cache izado)
-            b_n_c = factor_cache.get("decomp_b_n") if factor_cache is not None else None
-            proj_c = factor_cache.get("decomp_proj") if factor_cache is not None else None
-            if b_n_c is not None and proj_c is not None and b_n_c.shape[0] == n_assets:
-                a_c = a - a.mean()
-                a_neut = a_c - (b_n_c @ (proj_c @ a_c))
-            else:
-                a_neut = a - q50.detach()
-            neut_med = deterministic_median(a_neut.detach())
-            neut_mad = (
-                deterministic_median((a_neut.detach() - neut_med).abs()) * 1.4826
-            ).clamp_min(1e-4)
-            z_fac_neut = ((a_neut - neut_med) / neut_mad).clamp(-10.0, 10.0)
+                lm_idx = (
+                    torch.linspace(0.0, float(n_m1), steps=16, device=device, dtype=calc_dtype)
+                    .round()
+                    .long()
+                    .clamp(0, n_m1)
+                )
+                landmarks = a_sorted.index_select(0, lm_idx).detach()  # [16]
+                smooth_cdf = torch.sigmoid(
+                    (a.unsqueeze(-1) - landmarks.unsqueeze(0)) / (0.25 * iqr_scale.detach())
+                ).mean(dim=-1)
+                g_smooth = math.sqrt(2.0) * torch.erfinv(
+                    (2.0 * smooth_cdf - 1.0).clamp(-0.999, 0.999)
+                )
 
-            # 6) Rango Sharpe ajustado por volatilidad + ratio de dispersión anti-FM-7
-            sharpe_raw = a / v
-            sh_med = deterministic_median(sharpe_raw.detach())
-            sh_mad = (
-                deterministic_median((sharpe_raw.detach() - sh_med).abs()) * 1.4826
-            ).clamp_min(1e-4)
-            z_vol_adj = ((sharpe_raw - sh_med) / sh_mad).clamp(-10.0, 10.0)
+                # 3) Z-score MAD robusto y winsorización Huber (delta = 2.5)
+                z_mad = ((a - q50.detach()) / mad_scale.detach()).clamp(-12.0, 12.0)
+                z_huber = 2.5 * torch.tanh(z_mad / 2.5)
+                outlier_mag = F.relu(z_mad.abs() - 2.5)
 
-            vol_med = deterministic_median(v).clamp_min(1e-4)
-            disp_ratio = torch.log1p(iqr_scale.detach() / vol_med).expand(n_assets)
-            rank_gap = (g_smooth - g_exact).clamp(-4.0, 4.0)
+                # 4) Rango relativo suave por terciles de liquidez (`liq_pct`)
+                if liq_pct is not None:
+                    lp = torch.nan_to_num(
+                        liq_pct.detach().to(device=device, dtype=calc_dtype),
+                        nan=0.5,
+                        posinf=1.0,
+                        neginf=0.0,
+                    ).clamp(0.0, 1.0)
+                else:
+                    lp = torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+                centers = self.liq_tercile_centers.to(device=device, dtype=calc_dtype)
+                tier_dist = (lp.unsqueeze(-1) - centers.unsqueeze(0)) / 0.22
+                w_tier = torch.softmax(-tier_dist.pow(2), dim=-1)
+                tier_mass = w_tier.sum(dim=0).clamp_min(1e-4)  # [3]
+                tier_mean = (w_tier.T @ a) / tier_mass  # [3]
+                tier_diff = a.unsqueeze(-1) - tier_mean.unsqueeze(0)  # [N, 3]
+                tier_mad = (((w_tier * tier_diff.abs()).sum(dim=0) / tier_mass) * 1.4826).clamp_min(
+                    1e-4
+                )
+                tier_z = (tier_diff / tier_mad.unsqueeze(0)).clamp(-10.0, 10.0)
+                z_liq_rel = (w_tier * tier_z).sum(dim=-1)
+
+                # 5) Z-score MAD neutralizado por factores (reutiliza factor_cache izado)
+                b_n_c = factor_cache.get("decomp_b_n") if factor_cache is not None else None
+                proj_c = factor_cache.get("decomp_proj") if factor_cache is not None else None
+                if b_n_c is not None and proj_c is not None and b_n_c.shape[0] == n_assets:
+                    a_c = a - a.mean()
+                    a_neut = a_c - (b_n_c @ (proj_c @ a_c))
+                else:
+                    a_neut = a - q50.detach()
+                neut_med = deterministic_median(a_neut.detach())
+                neut_mad = (
+                    deterministic_median((a_neut.detach() - neut_med).abs()) * 1.4826
+                ).clamp_min(1e-4)
+                z_fac_neut = ((a_neut - neut_med) / neut_mad).clamp(-10.0, 10.0)
+
+                # 6) Rango Sharpe ajustado por volatilidad + ratio de dispersión anti-FM-7
+                sharpe_raw = a / v
+                sh_med = deterministic_median(sharpe_raw.detach())
+                sh_mad = (
+                    deterministic_median((sharpe_raw.detach() - sh_med).abs()) * 1.4826
+                ).clamp_min(1e-4)
+                z_vol_adj = ((sharpe_raw - sh_med) / sh_mad).clamp(-10.0, 10.0)
+
+                vol_med = deterministic_median(v).clamp_min(1e-4)
+                disp_ratio = torch.log1p(iqr_scale.detach() / vol_med).expand(n_assets)
+                rank_gap = (g_smooth - g_exact).clamp(-4.0, 4.0)
 
             feats = torch.stack(
                 [
@@ -1571,8 +1664,8 @@ class DifferentiableQuantToolbox(nn.Module):
         av_fresh = mod_cache["av_fresh"]
         av_votes = mod_cache["av_votes"]
         av_w = av_fresh / av_fresh.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-        hyp_contradiction = (av_w * F.relu(-alpha_dir.unsqueeze(-1) * av_votes)).sum(dim=-1).clamp(
-            0.0, 1.0
+        hyp_contradiction = (
+            (av_w * F.relu(-alpha_dir.unsqueeze(-1) * av_votes)).sum(dim=-1).clamp(0.0, 1.0)
         )
 
         overall_c = mod_cache["overall_conflict"]
@@ -1679,9 +1772,13 @@ class DifferentiableQuantToolbox(nn.Module):
         scratch_read = attn_r.to(dtype=dtype) @ v_r  # [N, D]
 
         hit_score = (
-            F.normalize(q_r.to(dtype=calc_dtype), dim=-1, eps=1e-6)
-            @ F.normalize(k_r_prev.to(dtype=calc_dtype), dim=-1, eps=1e-6).T
-        ).max(dim=-1).values
+            (
+                F.normalize(q_r.to(dtype=calc_dtype), dim=-1, eps=1e-6)
+                @ F.normalize(k_r_prev.to(dtype=calc_dtype), dim=-1, eps=1e-6).T
+            )
+            .max(dim=-1)
+            .values
+        )
         nov_asset = (attn_r @ g_nov).to(dtype=dtype)
         t9_raw = self.tool9_proj(
             torch.cat(
@@ -1713,6 +1810,7 @@ class DifferentiableQuantToolbox(nn.Module):
         mod_cache: dict[str, torch.Tensor] | None = None,
         cognitive_notes: torch.Tensor | None = None,
         cf_placebo_mode: bool | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Ejecuta las herramientas en dispositivo y proyecta salidas a `[N, T, D]`."""
         n_assets = h.shape[0]
@@ -1875,7 +1973,11 @@ class DifferentiableQuantToolbox(nn.Module):
 
         # Tool 6: calibrador de rangos transversales (gaussian_rank_features + MAD/Huber/liquidez)
         rank_feats, outlier_mag = self.calibrate_cross_sectional_ranks(
-            alpha0, vol0, liq_pct=liq_pct, factor_cache=f_cache
+            alpha0,
+            vol0,
+            liq_pct=liq_pct,
+            factor_cache=f_cache,
+            fm8_partition_ids=fm8_partition_ids,
         )
         t6 = self.tool6_proj(rank_feats)
 
@@ -2533,6 +2635,17 @@ class TitansCognitiveCore(nn.Module):
         prior_t = torch.tensor(prior_vals, dtype=torch.float32)
         self.register_buffer("halt_prior", prior_t / prior_t.sum())
 
+    def agc_excluded_param_ids(self) -> frozenset[int]:
+        """Return exact `id(param)` set for F4 cognitive router/gate AGC exclusion."""
+        excluded: set[int] = {id(p) for p in self.tool_router.parameters()}
+        halt_g = getattr(self, "halt_gate", None)
+        if isinstance(halt_g, nn.Module):
+            excluded.update(id(p) for p in halt_g.parameters())
+        tg_proj = getattr(self.core_cell, "tool_gate_proj", None)
+        if isinstance(tg_proj, nn.Module):
+            excluded.update(id(p) for p in tg_proj.parameters())
+        return frozenset(excluded)
+
     def update_spectral_buffers(self) -> None:
         """Actualiza buffers espectrales `u`/`v` fuera de `forward` (compatible CUDA Graphs)."""
         self.core_cell.update_spectral_buffers()
@@ -2566,9 +2679,7 @@ class TitansCognitiveCore(nn.Module):
             if self.context_engineer is not None
             else 0
         )
-        sp_p = (
-            self.scratchpad_init_notes.numel() if self.scratchpad_init_notes is not None else 0
-        )
+        sp_p = self.scratchpad_init_notes.numel() if self.scratchpad_init_notes is not None else 0
         return dict(
             total_params=core_p + router_p + halt_p + toolbox_p + ce_p + sp_p,
             core_params=core_p,
@@ -2668,8 +2779,39 @@ class TitansCognitiveCore(nn.Module):
         horizon_mask: torch.Tensor | None = None,
         cf_placebo_mode: bool | None = None,
         enable_early_exit: bool = True,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, object]]:
         """Ejecuta `1..thinking_steps` iteraciones con parada adaptativa y consistencia monótona."""
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            ref_t = mod_tokens if mod_tokens is not None else x0
+            assert_v15_strict_fp32_runtime(
+                ref_t,
+                high_snr_context,
+                physics_emb,
+                exposures,
+                rmt_loadings,
+                ood_energy,
+                v15_factors,
+                module=self,
+            )
         salience_weights: torch.Tensor | None = None
         state_notes = (
             state.get("cognitive_notes")
@@ -2712,6 +2854,40 @@ class TitansCognitiveCore(nn.Module):
 
         n_assets = anchor_x.shape[0]
         device, dtype = anchor_x.device, anchor_x.dtype
+        v15_diag: dict[str, object] | None = None
+        v15_fm8_ids: torch.Tensor | None = None
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                extract_v15_fm8_partition_ids,
+            )
+
+            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context)
+            anchor_x, v15_diag = v15_coupling(anchor_x, context=v15_context)  # type: ignore[operator]
+        if v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                apply_v15_optional_factor_bridge,
+                extract_v15_fm8_partition_ids,
+            )
+
+            anchor_x = apply_v15_optional_factor_bridge(
+                anchor_x,
+                v15_factor_bridge,
+                v15_factors,
+                factor_mask=v15_factor_mask,
+                fm8_partition_ids=(
+                    v15_fm8_ids
+                    if v15_fm8_ids is not None
+                    else extract_v15_fm8_partition_ids(v15_context)
+                ),
+                preserve_phase_norm=False,
+                strict_fp32=True,
+            )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            anchor_x = attach_v15_strict_fp32_backward_guard(anchor_x)
         calc_dtype = _stable_calc_dtype(dtype)
         ctx = high_snr_context.to(device=device, dtype=dtype)
         cached_weights = self.core_cell.compute_spectral_weights(update_buffers=False)
@@ -2819,6 +2995,7 @@ class TitansCognitiveCore(nn.Module):
                     rho_0 = torch.sigmoid(2.0 * (vol_p + ill_p + wass_p + 0.5 * ood_p - 1.5))
                 rho_k = rho_0
             else:
+                tb_kw = {"fm8_partition_ids": v15_fm8_ids} if v15_fm8_ids is not None else {}
                 tool_outputs, last_tool_aux = self.toolbox(
                     h,
                     exposures=exposures,
@@ -2836,6 +3013,7 @@ class TitansCognitiveCore(nn.Module):
                     mod_cache=mod_cache,
                     cognitive_notes=notes_cur,
                     cf_placebo_mode=cf_placebo_mode,
+                    **tb_kw,
                 )
                 tool_msg = torch.einsum("nt,ntd->nd", tool_weights, tool_outputs)
                 if self.is_v2 and "next_cognitive_notes" in last_tool_aux:
@@ -2956,15 +3134,11 @@ class TitansCognitiveCore(nn.Module):
                 # Actualizar estado diagnóstico de lazo cerrado para el paso k+1
                 if self.is_v2:
                     vol_ref = pred_eff["vol_pred"][:, 0].detach().clamp_min(1e-4)
-                    ep_ratio = (
-                        last_tool_aux["epistemic_uncertainty"] / vol_ref
-                    ).clamp_min(0.0)
+                    ep_ratio = (last_tool_aux["epistemic_uncertainty"] / vol_ref).clamp_min(0.0)
                     prev_diag = torch.stack(
                         [
                             torch.log1p(e_struct_cand.clamp_min(0.0)),
-                            torch.log1p(
-                                (e_cand - e_struct_cand).clamp_min(0.0) * 2.0
-                            ),
+                            torch.log1p((e_cand - e_struct_cand).clamp_min(0.0) * 2.0),
                             p_flip_eff.clamp(0.0, 1.0),
                             last_tool_aux["conflict_score"].clamp(0.0, 1.0),
                             last_tool_aux["hyp_contradiction"].clamp(0.0, 1.0),
@@ -3055,9 +3229,8 @@ class TitansCognitiveCore(nn.Module):
             p_bar = tool_usage_distribution.to(dtype=calc_dtype)
             h_bar = -(p_bar * torch.log(p_bar.clamp_min(1e-8))).sum()
             ent_floor = F.relu(0.55 * math.log(float(self.n_tools)) - h_bar)
-            cv_sq = (
-                (p_bar - (1.0 / float(self.n_tools))).pow(2).mean()
-                * float(self.n_tools * self.n_tools)
+            cv_sq = (p_bar - (1.0 / float(self.n_tools))).pow(2).mean() * float(
+                self.n_tools * self.n_tools
             )
             tool_balance_loss = (ent_floor + 0.5 * cv_sq).to(dtype=dtype)
         else:
@@ -3084,9 +3257,9 @@ class TitansCognitiveCore(nn.Module):
             tool_active_count = torch.zeros((), device=device, dtype=dtype)
         else:
             p_bar_det = tool_usage_distribution.detach().to(dtype=calc_dtype)
-            tool_load_max_min_ratio = (
-                p_bar_det.max() / p_bar_det.min().clamp_min(1e-6)
-            ).to(dtype=dtype)
+            tool_load_max_min_ratio = (p_bar_det.max() / p_bar_det.min().clamp_min(1e-6)).to(
+                dtype=dtype
+            )
             tool_active_count = (
                 (stacked_weights > 0.05).to(dtype=calc_dtype).sum(dim=-1).mean().to(dtype=dtype)
             )
@@ -3166,6 +3339,8 @@ class TitansCognitiveCore(nn.Module):
             state=next_state,
             last_tool_aux=last_tool_aux,
         )
+        if v15_diag is not None:
+            diagnostics["v15_coupling"] = v15_diag
         return h_acc, step_hiddens, diagnostics
 
 

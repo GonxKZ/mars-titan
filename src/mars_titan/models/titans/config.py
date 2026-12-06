@@ -90,7 +90,10 @@ PAPER_PROJECTIONS = "titans_mac_paper_projections_v2"
 # Un lector con cuatro refinamientos que repite una sesión entera de 4.193 activos con grafo
 # estima 1.034 MiB de trabajo: por eso el tope es de 2 GiB y no de 1.
 MAX_BLOCK_ROWS = 8192
+MAX_MEMORY_BATCH_ROWS = 16384
 MAX_STATE_BYTES = 2 * 1024**3
+# V15 full cross-section cap (e.g., N=10,370, dim=256, depth=1 -> ~10.37 GiB on 128 GiB GB10).
+MAX_MEMORY_STATE_BYTES = 16 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -403,9 +406,9 @@ class MemoryConfig(FingerprintOnce):
         if self.residual_layer_norm and self.dim < 2:
             raise ValueError("LayerNorm sobre una sola dimensión anula siempre la lectura")
         bounded_integer(self.depth, "depth", 1, 2)
-        bounded_integer(self.max_batch, "max_batch", 1, MAX_BLOCK_ROWS)
+        bounded_integer(self.max_batch, "max_batch", 1, MAX_MEMORY_BATCH_ROWS)
         bounded_integer(self.max_tokens, "max_tokens", 1, 256)
-        bounded_integer(self.max_state_bytes, "max_state_bytes", 1, MAX_STATE_BYTES)
+        bounded_integer(self.max_state_bytes, "max_state_bytes", 1, MAX_MEMORY_STATE_BYTES)
         bounded_integer(self.parameter_seed, "parameter_seed", 0, 2**63 - 1)
         if type(self.normalize_qk) is not bool:
             raise ValueError("normalize_qk debe ser booleano")
@@ -467,6 +470,23 @@ class MemoryConfig(FingerprintOnce):
     def modulation_elements(self) -> int:
         """Elementos auxiliares por flujo: una matriz y dos escalares por fila y capa."""
         return 0 if self.plasticity is None else self.depth * (self.dim**2 + 2 * self.dim)
+
+    @classmethod
+    def for_v15_cross_section(
+        cls,
+        dim: int,
+        *,
+        max_batch: int = MAX_MEMORY_BATCH_ROWS,
+        max_state_bytes: int = MAX_MEMORY_STATE_BYTES,
+        **kwargs,
+    ) -> "MemoryConfig":
+        """V15 cross-section factory supporting ``N >= 4,213`` (up to ``16,384``, ``dim<=256``)."""
+        return cls(
+            dim=dim,
+            max_batch=max_batch,
+            max_state_bytes=max_state_bytes,
+            **kwargs,
+        )
 
     @property
     def momentum_copies(self) -> int:

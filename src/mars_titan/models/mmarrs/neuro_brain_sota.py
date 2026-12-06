@@ -303,6 +303,7 @@ def _lgn_dual_transform(
     *,
     present_row_mask: torch.Tensor | None = None,
     clip_val: float = 8.0,
+    fm8_partition_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Canal dual LGN `[clipped_z, masked_gaussian_rank]` (0 syncs, `torch.where` NaN-safe)."""
     calc_dtype = _stable_calc_dtype(raw.dtype)
@@ -317,7 +318,19 @@ def _lgn_dual_transform(
     z_level = torch.where(
         valid_mask, safe_val.clamp(-clip_val, clip_val), torch.zeros_like(safe_val)
     )
-    g_rank = gaussian_rank_features(safe_val, mask=valid_mask, clip_val=clip_val)
+    if fm8_partition_ids is not None:
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+            fm8_partitioned_gaussian_rank_features,
+        )
+
+        g_rank = fm8_partitioned_gaussian_rank_features(
+            safe_val,
+            fm8_partition_ids=fm8_partition_ids,
+            mask=valid_mask,
+            clip_val=clip_val,
+        )
+    else:
+        g_rank = gaussian_rank_features(safe_val, mask=valid_mask, clip_val=clip_val)
     return torch.cat([z_level, g_rank], dim=-1).to(dtype=raw.dtype)
 
 
@@ -2526,9 +2539,19 @@ class StandaloneHolographicBrainModel(nn.Module):
             if config.use_polar_alpha_head
             else None
         )
+        # V15 F2 sphere-manifold tagging: block Euclidean shrink_and_perturb / Euclidean soup
+        self._v15_f2_sphere_family = True
+        for _p in self.holographic_3l.parameters():
+            _p._v15_sphere_manifold = True  # type: ignore[attr-defined]
+        if self.hrr_hopfield is not None:
+            for _p in self.hrr_hopfield.parameters():
+                _p._v15_sphere_manifold = True  # type: ignore[attr-defined]
 
     def _encode_modalities(
-        self, batch: dict[str, torch.Tensor]
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Codifica las 5 modalidades aislando con 0 exacto las modalidades ausentes."""
         prices = batch["prices"]
@@ -2561,8 +2584,12 @@ class StandaloneHolographicBrainModel(nn.Module):
         ch_in = _zero_absent(_get("charts", c.charts_dim), 4)
 
         if c.use_lgn_dual_input:
-            p_in = _lgn_dual_transform(p_raw, present_row_mask=mask_bool[:, 0])
-            f_in = _lgn_dual_transform(f_raw, present_row_mask=mask_bool[:, 1])
+            p_in = _lgn_dual_transform(
+                p_raw, present_row_mask=mask_bool[:, 0], fm8_partition_ids=fm8_partition_ids
+            )
+            f_in = _lgn_dual_transform(
+                f_raw, present_row_mask=mask_bool[:, 1], fm8_partition_ids=fm8_partition_ids
+            )
         else:
             p_in = p_raw
             f_in = f_raw
@@ -2677,18 +2704,71 @@ class StandaloneHolographicBrainModel(nn.Module):
         self,
         batch: dict[str, torch.Tensor],
         state: dict[str, object] | None = None,
+        *,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Alias estándar `nn.Module.forward` hacia `forward_session` (para `torch.compile`)."""
-        return self.forward_session(batch, state=state)
+        if (
+            v15_coupling is None
+            and v15_context is None
+            and v15_factor_bridge is None
+            and v15_factors is None
+            and v15_factor_mask is None
+        ):
+            return self.forward_session(batch, state=state)
+        return self.forward_session(
+            batch,
+            state=state,
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
+            v15_factor_bridge=v15_factor_bridge,
+            v15_factors=v15_factors,
+            v15_factor_mask=v15_factor_mask,
+        )
 
     def forward_session(
         self,
         batch: dict[str, torch.Tensor],
         state: dict[str, object] | None = None,
+        *,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Ejecuta una sesión causal completa de Familia 2 en GPU con cero `.item()`."""
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        v15_fm8_ids: torch.Tensor | None = None
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                with_v15_context_fm8,
+            )
+
+            assert_v15_strict_fp32_runtime(batch["prices"], v15_factors, module=self, batch=batch)
+            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, batch)
+            if v15_active and v15_fm8_ids is not None:
+                v15_context = with_v15_context_fm8(v15_context, v15_fm8_ids)
         st: dict[str, object] = {} if state is None else dict(state)
-        mod_tokens, mod_mask = self._encode_modalities(batch)
+        if v15_fm8_ids is not None:
+            mod_tokens, mod_mask = self._encode_modalities(batch, fm8_partition_ids=v15_fm8_ids)
+        else:
+            mod_tokens, mod_mask = self._encode_modalities(batch)
         n_assets = mod_tokens.shape[0]
         device, dtype = mod_tokens.device, mod_tokens.dtype
         c = self.config
@@ -2697,7 +2777,11 @@ class StandaloneHolographicBrainModel(nn.Module):
         if phys_raw is None:
             phys_raw = torch.zeros((n_assets, c.physics_dim), device=device, dtype=dtype)
         phys_t = phys_raw.to(device=device, dtype=dtype)
-        phys_in = _lgn_dual_transform(phys_t) if c.use_lgn_dual_input else phys_t
+        phys_in = (
+            _lgn_dual_transform(phys_t, fm8_partition_ids=v15_fm8_ids)
+            if c.use_lgn_dual_input
+            else phys_t
+        )
         phys_emb = self.enc_physics(phys_in)
 
         ctx = batch.get("high_snr_context")
@@ -2779,6 +2863,31 @@ class StandaloneHolographicBrainModel(nn.Module):
         replay_diag: dict[str, torch.Tensor] = {}
         if self.replay_memory is not None:
             x0, replay_diag = self.replay_memory(x0)
+
+        # V15 opt-in intra-F2 pairwise SO(2) phase coupling + optional B8 factor bridge
+        v15_diag: dict[str, object] | None = None
+        if v15_active:
+            x0, v15_diag = v15_coupling.apply_f2_phase_coupling(x0, context=v15_context)  # type: ignore[union-attr]
+        if v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                apply_v15_optional_factor_bridge,
+            )
+
+            x0 = apply_v15_optional_factor_bridge(
+                x0,
+                v15_factor_bridge,
+                v15_factors,
+                factor_mask=v15_factor_mask,
+                fm8_partition_ids=v15_fm8_ids,
+                preserve_phase_norm=bool(c.use_unitary_fhrr),
+                strict_fp32=True,
+            )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            x0 = attach_v15_strict_fp32_backward_guard(x0)
 
         # 6b) Precisión sensorial Active Inference Pi_{i,t} in [0.25, 1.0] (v2) o escalar (v1)
         ai_pi_diag: dict[str, torch.Tensor] = {}
@@ -3007,6 +3116,8 @@ class StandaloneHolographicBrainModel(nn.Module):
                 "alpha_cal_for_pplus",
             ):
                 out[p_key] = final_pred[p_key]
+        if v15_diag is not None:
+            out["v15_coupling"] = v15_diag
         return out
 
     @torch.no_grad()
@@ -3018,9 +3129,42 @@ class StandaloneHolographicBrainModel(nn.Module):
         matured_preds: torch.Tensor | None = None,
         matured_ic: torch.Tensor | None = None,
         asset_ids: torch.Tensor | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
     ) -> dict[str, object]:
         """Consolidación estrictamente causal en `t+1`: 3-factores, HRR, SWR y precisión Pi_l."""
         st: dict[str, object] = {} if state is None else dict(state)
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_fm8_isolated = False
+        v15_ks_active = False
+        v15_lr_t: torch.Tensor | None = None
+        v15_all_frozen_t: torch.Tensor | None = None
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                resolve_v15_ttt_scales,
+            )
+
+            assert_v15_strict_fp32_runtime(matured_targets, matured_preds, matured_ic, module=self)
+            v15_fm8_isolated = extract_v15_fm8_partition_ids(v15_context) is not None
+            n_m = int(matured_targets.shape[0]) if matured_targets.ndim >= 1 else None
+            ks_on, lr_t, _, frz_t, _ = resolve_v15_ttt_scales(
+                v15_coupling,
+                v15_context,
+                device=matured_targets.device,
+                dtype=_stable_calc_dtype(matured_targets.dtype),
+                n_assets=n_m,
+                require_caller_clock=True,
+            )
+            v15_ks_active = ks_on
+            if ks_on:
+                v15_lr_t = lr_t
+                v15_all_frozen_t = frz_t.all() if frz_t.ndim > 0 else frz_t
         last_h = st.get("last_h")
         if last_h is None:
             return st
@@ -3088,13 +3232,42 @@ class StandaloneHolographicBrainModel(nn.Module):
             asset_rpe_score = y1_safe.abs() * 50.0 + rpe_vec.abs() + ic_val.abs()
 
         # 1) Consolidación de 3 factores con alineación canónica `asset_ids` bajo PT1
+        #    (respetando freno TTT de KillSwitch V15 cuando está activo!)
         if self.three_factor_plasticity is not None and st.get("plasticity_state") is not None:
+            prev_plast = st["plasticity_state"]
+            eff_rpe = rpe_vec
+            eff_ic = ic_val
+            if v15_ks_active and v15_lr_t is not None:
+                lr_c = v15_lr_t.to(device=eff_rpe.device, dtype=eff_rpe.dtype)
+                eff_rpe = eff_rpe * lr_c
+                eff_ic = eff_ic * (lr_c.amin() if lr_c.ndim > 0 else lr_c)
             new_plast, plast_c_diag = self.three_factor_plasticity.consolidate(
-                st["plasticity_state"],
-                matured_rpe=rpe_vec,
-                matured_ic=ic_val,
+                prev_plast,
+                matured_rpe=eff_rpe,
+                matured_ic=eff_ic,
                 asset_ids=asset_ids,
             )
+            if (
+                v15_ks_active
+                and v15_all_frozen_t is not None
+                and isinstance(prev_plast, dict)
+                and isinstance(new_plast, dict)
+            ):
+                frz_d = v15_all_frozen_t.to(device=device)
+                merged_plast: dict[str, object] = {}
+                for pk, pv in new_plast.items():
+                    old_v = prev_plast.get(pk)
+                    if (
+                        isinstance(pv, torch.Tensor)
+                        and isinstance(old_v, torch.Tensor)
+                        and pv.shape == old_v.shape
+                    ):
+                        merged_plast[pk] = torch.where(
+                            frz_d.to(device=pv.device), old_v.to(device=pv.device), pv
+                        )
+                    else:
+                        merged_plast[pk] = pv
+                new_plast = merged_plast
             st["plasticity_state"] = new_plast
             st["last_plasticity_consolidation"] = plast_c_diag
 
@@ -3143,8 +3316,13 @@ class StandaloneHolographicBrainModel(nn.Module):
             y_store = y_store_base[:n_common]
             rpe_store = asset_rpe_score[:n_common]
 
-        # 2) Almacenamiento episódico en HRR-Modern-Hopfield (zero-sync, BF16-AMP safe)
-        if self.hrr_hopfield is not None and x0_aligned is not None and x0_aligned.shape[0] > 0:
+        # 2) Almacenamiento episódico en HRR-Modern-Hopfield (omitido bajo FM-8 cross-market)
+        if (
+            self.hrr_hopfield is not None
+            and x0_aligned is not None
+            and x0_aligned.shape[0] > 0
+            and not v15_fm8_isolated
+        ):
             reg_vec = st.get("last_regime_vec")
             proj_dtype = self.regime_proj.weight.dtype
             reg_key = (
@@ -3156,7 +3334,17 @@ class StandaloneHolographicBrainModel(nn.Module):
             val_mem = x0_mem * (
                 1.0 + torch.tanh(y1_aligned.to(dtype=proj_dtype).unsqueeze(-1) * 20.0)
             )
-            st["hrr_slots_used"] = _store_hrr_zero_sync(
+            _hrr_prev = (
+                [(b, b.detach().clone()) for _, b in self.hrr_hopfield.named_buffers()]
+                if (v15_ks_active and v15_all_frozen_t is not None)
+                else None
+            )
+            _prev_hrr_s = (
+                st.get("hrr_slots_used")
+                if (v15_ks_active and v15_all_frozen_t is not None)
+                else None
+            )
+            _new_hrr_s = _store_hrr_zero_sync(
                 self.hrr_hopfield,
                 x0_mem,
                 val_mem,
@@ -3164,46 +3352,119 @@ class StandaloneHolographicBrainModel(nn.Module):
                 return_signal=y1_aligned,
                 use_unitary_fhrr=self.config.use_unitary_fhrr,
             )
+            if _hrr_prev is not None and v15_all_frozen_t is not None:
+                with torch.no_grad():
+                    for _hb, _hp in _hrr_prev:
+                        _hb.copy_(torch.where(v15_all_frozen_t.to(device=_hb.device), _hp, _hb))
+                if isinstance(_new_hrr_s, torch.Tensor):
+                    _old_hs = (
+                        _prev_hrr_s.to(device=_new_hrr_s.device, dtype=_new_hrr_s.dtype)
+                        if isinstance(_prev_hrr_s, torch.Tensor)
+                        else torch.full_like(
+                            _new_hrr_s,
+                            float(_prev_hrr_s) if isinstance(_prev_hrr_s, (int, float)) else 0.0,
+                        )
+                    )
+                    _new_hrr_s = torch.where(
+                        v15_all_frozen_t.to(device=_new_hrr_s.device), _old_hs, _new_hrr_s
+                    )
+            st["hrr_slots_used"] = _new_hrr_s
 
-        # 3) Almacenamiento prioritario SWR: top-K activos individuales de alto |RPE| con targets!
-        if self.replay_memory is not None and h_aligned.shape[0] > 0:
+        # 3) Almacenamiento prioritario SWR: omitido bajo FM-8 cross-market; congelado si KS lr=0!
+        if self.replay_memory is not None and h_aligned.shape[0] > 0 and not v15_fm8_isolated:
+            _rep_prev = (
+                [(b, b.detach().clone()) for _, b in self.replay_memory.named_buffers()]
+                if (v15_ks_active and v15_all_frozen_t is not None)
+                else None
+            )
+            _prev_rep_s = (
+                st.get("replay_slots_used")
+                if (v15_ks_active and v15_all_frozen_t is not None)
+                else None
+            )
             surprise = self.replay_memory.compute_surprise(h_aligned)
-            st["replay_slots_used"] = self.replay_memory.store_episode(
+            _new_rep_s = self.replay_memory.store_episode(
                 h_aligned,
                 ctx_aligned,
                 y_store,
                 surprise=surprise,
                 matured_rpe=rpe_store,
             )
+            if _rep_prev is not None and v15_all_frozen_t is not None:
+                with torch.no_grad():
+                    for _rb, _rp in _rep_prev:
+                        _rb.copy_(torch.where(v15_all_frozen_t.to(device=_rb.device), _rp, _rb))
+                if isinstance(_new_rep_s, torch.Tensor):
+                    _old_rs = (
+                        _prev_rep_s.to(device=_new_rep_s.device, dtype=_new_rep_s.dtype)
+                        if isinstance(_prev_rep_s, torch.Tensor)
+                        else torch.full_like(
+                            _new_rep_s,
+                            float(_prev_rep_s) if isinstance(_prev_rep_s, (int, float)) else 0.0,
+                        )
+                    )
+                    _new_rep_s = torch.where(
+                        v15_all_frozen_t.to(device=_new_rep_s.device), _old_rs, _new_rep_s
+                    )
+            st["replay_slots_used"] = _new_rep_s
 
-        # 4) Actualización causal de precisión Pi_l en dispositivo (escala-libre en v2, 0 sync)
-        last_pc_sq = st.get("last_pc_sq_err")
-        if self.config.use_active_inference_pi and isinstance(last_pc_sq, torch.Tensor):
-            sq_c = last_pc_sq.detach().to(
-                device=self.pc_err_var_ema.device, dtype=self.pc_err_var_ema.dtype
-            )
-            sq_safe = torch.where(torch.isfinite(sq_c), sq_c.clamp(1e-6, 1e4), self.pc_err_var_ema)
-            self.pc_err_var_ema.mul_(0.9).add_(0.1 * sq_safe)
-            var_ema = self.pc_err_var_ema.clamp_min(1e-6)
-            from .blackwell_fp32_kernels_v2 import deterministic_median
+        # 4) Actualización causal de precisión Pi_l en dispositivo (omitida bajo FM-8 aislado)
+        if not v15_fm8_isolated:
+            last_pc_sq = st.get("last_pc_sq_err")
+            if self.config.use_active_inference_pi and isinstance(last_pc_sq, torch.Tensor):
+                sq_c = last_pc_sq.detach().to(
+                    device=self.pc_err_var_ema.device, dtype=self.pc_err_var_ema.dtype
+                )
+                sq_safe = torch.where(
+                    torch.isfinite(sq_c), sq_c.clamp(1e-6, 1e4), self.pc_err_var_ema
+                )
+                next_ema = self.pc_err_var_ema * 0.9 + 0.1 * sq_safe
+                if v15_ks_active and v15_all_frozen_t is not None:
+                    next_ema = torch.where(
+                        v15_all_frozen_t.to(device=next_ema.device), self.pc_err_var_ema, next_ema
+                    )
+                self.pc_err_var_ema.copy_(next_ema)
+                var_ema = self.pc_err_var_ema.clamp_min(1e-6)
+                from .blackwell_fp32_kernels_v2 import deterministic_median
 
-            pi_ch = torch.clamp(deterministic_median(var_ema) / var_ema, min=0.25, max=1.0)
-            self.layer_precision.copy_(pi_ch.to(dtype=self.layer_precision.dtype))
-        else:
-            pi_target = torch.clamp(0.02 / err_scale.clamp_min(0.005), min=0.25, max=1.0).to(
-                dtype=self.layer_precision.dtype
-            )
-            self.layer_precision.mul_(0.9).add_(0.1 * pi_target)
+                pi_ch = torch.clamp(deterministic_median(var_ema) / var_ema, min=0.25, max=1.0).to(
+                    dtype=self.layer_precision.dtype
+                )
+                if v15_ks_active and v15_all_frozen_t is not None:
+                    pi_ch = torch.where(
+                        v15_all_frozen_t.to(device=pi_ch.device), self.layer_precision, pi_ch
+                    )
+                self.layer_precision.copy_(pi_ch)
+            else:
+                pi_target = torch.clamp(0.02 / err_scale.clamp_min(0.005), min=0.25, max=1.0).to(
+                    dtype=self.layer_precision.dtype
+                )
+                next_pi = self.layer_precision * 0.9 + 0.1 * pi_target
+                if v15_ks_active and v15_all_frozen_t is not None:
+                    next_pi = torch.where(
+                        v15_all_frozen_t.to(device=next_pi.device), self.layer_precision, next_pi
+                    )
+                self.layer_precision.copy_(next_pi)
 
-        # 5) Balanceo Aux-Loss-Free del puente MoE SOLO durante training (congelado en eval()!)
+        # 5) Balanceo Aux-Loss-Free del puente MoE SOLO durante training (omitido bajo FM-8!)
         if (
             self.training
             and self.moe_bridges is not None
             and self.config.moe_mode in ("soft", "sparsemax")
+            and not v15_fm8_isolated
         ):
             loads_list = st.get("last_moe_loads") or []
             for blk, loads in zip(self.moe_bridges, loads_list, strict=False):
+                _mb_prev = (
+                    [(b, b.detach().clone()) for _, b in blk.named_buffers()]
+                    if (v15_ks_active and v15_all_frozen_t is not None)
+                    else None
+                )
                 blk.update_balance_bias(loads, lr=0.05)
+                if _mb_prev is not None and v15_all_frozen_t is not None:
+                    with torch.no_grad():
+                        for _bb, _bp in _mb_prev:
+                            _bb.copy_(torch.where(v15_all_frozen_t.to(device=_bb.device), _bp, _bb))
 
         return st
 

@@ -856,10 +856,48 @@ class CausalThreeMemoryBank(nn.Module):
         alpha_3: torch.Tensor,  # [3, H]
         theta_3: torch.Tensor,  # [3, H]
         beta_delta_3: torch.Tensor | None = None,  # [3, H] (Upgrade A: Delta-rule selective erase)
+        v15_coupling: Any | None = None,
+        killswitch_signal: Any | None = None,
+        as_of_ts_ns: Any | None = None,
+        v15_context: Any | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Single batched FP32 `solve_ex` updating all 3 cohort memories `[3*H, d_h, d_h]`."""
         device = k_3.device
         calc_dt = _calc_dtype(k_3.dtype)
+        n_tok = int(k_3.shape[-2])
+        v15_ctx_eff = v15_context
+        if v15_ctx_eff is None and killswitch_signal is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import V15CouplingContext
+
+            v15_ctx_eff = V15CouplingContext(
+                killswitch_signal=killswitch_signal, as_of_ts_ns=as_of_ts_ns
+            )
+        v15_ks_active = False
+        v15_lr_cohort: torch.Tensor | None = None
+        v15_frz_cohort: torch.Tensor | None = None
+        v15_sig_obj: Any | None = None
+        if v15_coupling is not None and v15_ctx_eff is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                is_v15_coupling_active,
+                resolve_v15_ttt_scales,
+            )
+
+            if is_v15_coupling_active(v15_coupling, v15_ctx_eff):
+                assert_v15_strict_fp32_runtime(m_prev_3, k_3, v_h, alpha_3, theta_3, module=self)
+                ks_on, lr_t, _, frz_t, sig_o = resolve_v15_ttt_scales(
+                    v15_coupling,
+                    v15_ctx_eff,
+                    device=device,
+                    dtype=calc_dt,
+                    n_assets=n_tok,
+                    require_caller_clock=True,
+                )
+                if ks_on and sig_o is not None:
+                    v15_ks_active = True
+                    v15_lr_cohort = lr_t.amin() if lr_t.ndim > 0 else lr_t
+                    v15_frz_cohort = frz_t.all() if frz_t.ndim > 0 else frz_t
+                    v15_sig_obj = sig_o
         with _autocast_disabled(device):
             bh = 3 * self.n_heads
             m_p = m_prev_3.to(device=device, dtype=calc_dt).reshape(
@@ -913,6 +951,25 @@ class CausalThreeMemoryBank(nn.Module):
             e_mean = (c_col * e_h).sum(dim=1, keepdim=True)
             e_tilde = e_h - e_mean
 
+            v15_lr_ratio: torch.Tensor | None = None
+            if v15_ks_active and v15_lr_cohort is not None and v15_frz_cohort is not None:
+                a_c = a_c * v15_lr_cohort
+                t_c = t_c * v15_lr_cohort
+                v15_lr_ratio = v15_lr_cohort
+                yaad_d = getattr(v15_sig_obj, "yaad_delta", None)
+                if yaad_d is None:
+                    yaad_d = float(
+                        getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
+                    )
+                if yaad_d is not None and float(yaad_d) > 0.0:
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        miras_yaad_clip_tensor_fp64,
+                    )
+
+                    e_tilde = miras_yaad_clip_tensor_fp64(e_tilde, delta=float(yaad_d)).to(
+                        dtype=calc_dt
+                    )
+
             # Batched proximal normal equation `(I + theta K^T C K) M^T = ...`
             c_k = k_c * c_col
             gram = torch.bmm(k_c.transpose(-1, -2), c_k)  # [3H, d_h, d_h]
@@ -923,8 +980,12 @@ class CausalThreeMemoryBank(nn.Module):
                 # Householder / Gated Delta-Rule selective erasure along weighted key subspace:
                 # erases stale `M_p k` before writing Yaad-damped `v_new`, 0 orthogonal interference
                 b_c = beta_delta_3.to(device=device, dtype=calc_dt).reshape(bh, 1, 1)
+                if v15_lr_ratio is not None:
+                    b_c = b_c * v15_lr_ratio
                 rhs = rhs + b_c * (1.0 - a_c) * torch.bmm(c_k.transpose(-1, -2), e_tilde)
             m_next_t, _ = torch.linalg.solve_ex(a_mat, rhs, check_errors=False)
+            if v15_frz_cohort is not None:
+                m_next_t = torch.where(v15_frz_cohort, m_p_t, m_next_t)
             m_next = m_next_t.transpose(-1, -2)
 
             # Contractive Frobenius norm ball projection `||M||_F <= m_max`
@@ -1111,11 +1172,43 @@ class CausalThreeMemoryBank(nn.Module):
         ctx: torch.Tensor | None = None,
         regime_vec: torch.Tensor | None = None,
         detach_state: bool = False,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Causally update all 3 memories using matured session `t` targets."""
         n_assets = x.shape[0]
         device, orig_dt = x.device, x.dtype
         calc_dt = _calc_dtype(orig_dt)
+        v15_ks_active = False
+        v15_lr_t = torch.ones((), device=device, dtype=calc_dt)
+        v15_mom_t = torch.ones((), device=device, dtype=calc_dt)
+        v15_frz_t = torch.zeros((), device=device, dtype=torch.bool)
+        v15_sig_obj: Any | None = None
+        v15_scalar_all_frozen = False
+        if v15_coupling is not None and v15_context is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                is_v15_coupling_active,
+                resolve_v15_ttt_scales,
+            )
+
+            if is_v15_coupling_active(v15_coupling, v15_context):
+                assert_v15_strict_fp32_runtime(x, target_hint, module=self)
+                v15_ks_active, v15_lr_t, v15_mom_t, v15_frz_t, v15_sig_obj = resolve_v15_ttt_scales(
+                    v15_coupling,
+                    v15_context,
+                    device=device,
+                    dtype=calc_dt,
+                    n_assets=n_assets,
+                    require_caller_clock=True,
+                )
+                if (
+                    v15_ks_active
+                    and v15_sig_obj is not None
+                    and not isinstance(v15_sig_obj.ttt_lr_scale, torch.Tensor)
+                    and float(v15_sig_obj.ttt_lr_scale) == 0.0
+                ):
+                    v15_scalar_all_frozen = True
 
         if n_assets == 0:
             base = (
@@ -1354,7 +1447,28 @@ class CausalThreeMemoryBank(nn.Module):
                 alpha_3,
                 theta_3,
                 beta_delta_3=beta_delta_3,
+                v15_coupling=v15_coupling if v15_ks_active else None,
+                v15_context=v15_context if v15_ks_active else None,
             )
+
+            v15_lr_col_o = (
+                v15_lr_t.to(dtype=orig_dt).unsqueeze(-1)
+                if v15_lr_t.ndim == 1
+                else v15_lr_t.to(dtype=orig_dt)
+            )
+            v15_mom_col_o = (
+                v15_mom_t.to(dtype=orig_dt).unsqueeze(-1)
+                if v15_mom_t.ndim == 1
+                else v15_mom_t.to(dtype=orig_dt)
+            )
+            v15_frz_col = v15_frz_t.unsqueeze(-1) if v15_frz_t.ndim == 1 else v15_frz_t
+            v15_all_frozen_t = v15_frz_t.all() if v15_frz_t.ndim > 0 else v15_frz_t
+            v15_lr_scale_f = (
+                v15_lr_t.amin().to(dtype=calc_dt)
+                if v15_lr_t.ndim > 0
+                else v15_lr_t.to(dtype=calc_dt)
+            )
+            v15_frozen_write = v15_scalar_all_frozen
 
             # Upgrade B: Hierarchical Causal Surprise Consolidation Fast -> Med -> Slow (Axis 1)
             cons_gate_fm_diag = torch.zeros((), device=device, dtype=calc_dt)
@@ -1365,6 +1479,7 @@ class CausalThreeMemoryBank(nn.Module):
                 self.use_3mem_causal_consolidation
                 and self.router_cons_beta_raw is not None
                 and self.router_cons_bias is not None
+                and not v15_frozen_write
             ):
                 beta_cons = F.softplus(
                     self.router_cons_beta_raw.to(device=device, dtype=calc_dt)
@@ -1394,7 +1509,7 @@ class CausalThreeMemoryBank(nn.Module):
                     )
                 else:
                     m_fast_in_med = m_next_3[0]
-                m_med_cons = m_next_3[1] + (0.12 * gate_fm * pi_sess[1]) * (
+                m_med_cons = m_next_3[1] + (0.12 * v15_lr_scale_f * gate_fm * pi_sess[1]) * (
                     m_fast_in_med - m_next_3[1]
                 )
                 frob_m = torch.sqrt(
@@ -1430,7 +1545,7 @@ class CausalThreeMemoryBank(nn.Module):
                     )
                 else:
                     m_med_in_slow = m_med_cons
-                m_slow_cons = m_next_3[2] + (0.04 * gate_ms * pi_sess[2]) * (
+                m_slow_cons = m_next_3[2] + (0.04 * v15_lr_scale_f * gate_ms * pi_sess[2]) * (
                     m_med_in_slow - m_next_3[2]
                 )
                 frob_s = torch.sqrt(
@@ -1445,6 +1560,9 @@ class CausalThreeMemoryBank(nn.Module):
                 new_ema_g_med = torch.where(
                     has_gm, 0.85 * prev_gm + 0.15 * g_med.detach(), g_med.detach()
                 )
+                if v15_ks_active:
+                    new_ema_g_fast = torch.where(v15_all_frozen_t, prev_gf, new_ema_g_fast)
+                    new_ema_g_med = torch.where(v15_all_frozen_t, prev_gm, new_ema_g_med)
 
         # 3) Axis 2: 3-timescale per-asset causal banks with timescale-ordered decay & Pi protection
         ag = self.router_asset_gates(x).chunk(5, dim=-1)
@@ -1474,9 +1592,31 @@ class CausalThreeMemoryBank(nn.Module):
         # Fast bank surprise update (fused Blackwell Triton kernel or Gated Delta-Rule erasure)
         read_pred_fast = (cur_banks["B_fast"] * key_unit).sum(dim=-1, keepdim=True) * key_unit
         surp_fast = target_vec - read_pred_fast
+        if v15_ks_active:
+            alpha_a1 = alpha_a1 * v15_lr_col_o
+            theta_a1 = theta_a1 * v15_lr_col_o
+            eta_a1 = eta_a1 * v15_mom_col_o
+            yaad_d_a = getattr(v15_sig_obj, "yaad_delta", None)
+            if yaad_d_a is None:
+                yaad_d_a = float(
+                    getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
+                )
+            if yaad_d_a is not None and float(yaad_d_a) > 0.0:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    miras_yaad_clip_tensor_fp64,
+                )
+
+                surp_fast = miras_yaad_clip_tensor_fp64(surp_fast, delta=float(yaad_d_a)).to(
+                    dtype=orig_dt
+                )
+            theta_a2 = theta_a2 * v15_lr_col_o
+            theta_a3 = theta_a3 * v15_lr_col_o
+
         if self.use_3mem_delta_erasure and self.router_asset_delta_raw is not None:
             b_a_raw = self.router_asset_delta_raw.to(device=device, dtype=orig_dt)
-            beta_a1 = 0.80 * torch.sigmoid(b_a_raw[0]) * write_gate_a * pi_a_dt[:, 0:1]
+            beta_a1 = (
+                0.80 * v15_lr_col_o * torch.sigmoid(b_a_raw[0]) * write_gate_a * pi_a_dt[:, 0:1]
+            )
             s_abs = surp_fast.abs()
             surp_h = torch.where(
                 s_abs <= self.huber_delta,
@@ -1488,7 +1628,9 @@ class CausalThreeMemoryBank(nn.Module):
             fast_new = (
                 (1.0 - alpha_a1) * b_fast_erased + beta_a1 * (read_pred_fast + surp_h) + mom_new
             )
-        elif self.use_fused_blackwell_kernels and x.is_cuda:
+            fast_new = 10.0 * torch.tanh(fast_new / 10.0)
+            mom_new = 5.0 * torch.tanh(mom_new / 5.0)
+        elif self.use_fused_blackwell_kernels and x.is_cuda and not v15_ks_active:
             fast_new, mom_new = fused_neuromod_update(
                 cur_banks["B_fast"],
                 cur_banks["B_fast_mom"],
@@ -1499,6 +1641,8 @@ class CausalThreeMemoryBank(nn.Module):
                 huber_delta=self.huber_delta,
                 use_triton=True,
             )
+            fast_new = 10.0 * torch.tanh(fast_new / 10.0)
+            mom_new = 5.0 * torch.tanh(mom_new / 5.0)
         else:
             s_abs = surp_fast.abs()
             surp_h = torch.where(
@@ -1508,9 +1652,11 @@ class CausalThreeMemoryBank(nn.Module):
             )
             mom_new = eta_a1 * cur_banks["B_fast_mom"] + theta_a1 * surp_h
             fast_new = (1.0 - alpha_a1) * cur_banks["B_fast"] + mom_new
-
-        fast_new = 10.0 * torch.tanh(fast_new / 10.0)
-        mom_new = 5.0 * torch.tanh(mom_new / 5.0)
+            fast_new = 10.0 * torch.tanh(fast_new / 10.0)
+            mom_new = 5.0 * torch.tanh(mom_new / 5.0)
+        if v15_ks_active:
+            fast_new = torch.where(v15_frz_col, cur_banks["B_fast"], fast_new)
+            mom_new = torch.where(v15_frz_col, cur_banks["B_fast_mom"], mom_new)
 
         # Medium & Slow banks: timescale decay + Pi/Causal-Persistence consolidation + Delta/Yaad
         if self.fhrr_binder is not None:
@@ -1558,7 +1704,10 @@ class CausalThreeMemoryBank(nn.Module):
         surp_med_raw = target_vec - read_pred_med
         if self.use_3mem_delta_erasure and self.router_asset_delta_raw is not None:
             b_a_raw = self.router_asset_delta_raw.to(device=device, dtype=orig_dt)
-            beta_a2 = 0.50 * torch.sigmoid(b_a_raw[1]) * write_gate_a * pi_a_dt[:, 1:2]
+            # P1-P2A-4: scale beta_a2 by v15_lr_col_o consistently with beta_a1/beta_a3!
+            beta_a2 = (
+                0.50 * v15_lr_col_o * torch.sigmoid(b_a_raw[1]) * write_gate_a * pi_a_dt[:, 1:2]
+            )
             dm_h = 0.60 * self.huber_delta
             sm_n = torch.sqrt((surp_med_raw * surp_med_raw).sum(dim=-1, keepdim=True) + 1e-12)
             yaad_m = torch.clamp(dm_h / sm_n, max=1.0) / (
@@ -1572,8 +1721,8 @@ class CausalThreeMemoryBank(nn.Module):
             b_med_base = cur_banks["B_med"]
             med_delta_write = torch.zeros_like(surp_med)
 
-        alpha_a2 = 0.5 * (self.alpha_med_range[0] + self.alpha_med_range[1])
-        cons_med = 0.06 * write_gate_a * pi_a_dt[:, 1:2] * cons_gate_a_fm
+        alpha_a2 = 0.5 * (self.alpha_med_range[0] + self.alpha_med_range[1]) * v15_lr_col_o
+        cons_med = 0.06 * v15_lr_col_o * write_gate_a * pi_a_dt[:, 1:2] * cons_gate_a_fm
         med_new = (
             (1.0 - alpha_a2) * b_med_base
             + med_delta_write
@@ -1581,6 +1730,8 @@ class CausalThreeMemoryBank(nn.Module):
             + theta_a2 * surp_med
         )
         med_new = 10.0 * torch.tanh(med_new / 10.0)
+        if v15_ks_active:
+            med_new = torch.where(v15_frz_col, cur_banks["B_med"], med_new)
 
         if (
             self.use_3mem_causal_consolidation
@@ -1603,15 +1754,26 @@ class CausalThreeMemoryBank(nn.Module):
                     torch.full_like(pbm_n, 0.25),
                 ).clamp(-1.0, 1.0)
                 cons_gate_a_ms = torch.sigmoid(beta_ca[1] * cos_bm + bias_ca[1]).to(dtype=orig_dt)
-                new_ema_b_med = torch.where(
+                cand_ema_bm = torch.where(
                     has_bm, 0.85 * p_bm + 0.15 * g_bm.detach(), g_bm.detach()
                 ).to(dtype=orig_dt)
+                new_ema_b_med = (
+                    torch.where(v15_frz_col, cur_banks["ema_b_med"], cand_ema_bm)
+                    if v15_ks_active
+                    else cand_ema_bm
+                )
+                if new_ema_b_fast is not None and v15_ks_active:
+                    new_ema_b_fast = torch.where(
+                        v15_frz_col, cur_banks["ema_b_fast"], new_ema_b_fast
+                    )
 
         read_pred_slow = (cur_banks["B_slow"] * k_slow_flat).sum(dim=-1, keepdim=True) * k_slow_flat
         surp_slow_raw = target_vec - read_pred_slow
         if self.use_3mem_delta_erasure and self.router_asset_delta_raw is not None:
             b_a_raw = self.router_asset_delta_raw.to(device=device, dtype=orig_dt)
-            beta_a3 = 0.25 * torch.sigmoid(b_a_raw[2]) * write_gate_a * pi_a_dt[:, 2:3]
+            beta_a3 = (
+                0.25 * v15_lr_col_o * torch.sigmoid(b_a_raw[2]) * write_gate_a * pi_a_dt[:, 2:3]
+            )
             ds_h = 0.35 * self.huber_delta
             ss_n = torch.sqrt((surp_slow_raw * surp_slow_raw).sum(dim=-1, keepdim=True) + 1e-12)
             yaad_s = torch.clamp(ds_h / ss_n, max=1.0) / (1.0 + (ss_n / max(ds_h, 1e-4)).pow(2))
@@ -1623,8 +1785,8 @@ class CausalThreeMemoryBank(nn.Module):
             b_slow_base = cur_banks["B_slow"]
             slow_delta_write = torch.zeros_like(surp_slow)
 
-        alpha_a3 = 0.5 * (self.alpha_slow_range[0] + self.alpha_slow_range[1])
-        cons_slow = 0.015 * write_gate_a * pi_a_dt[:, 2:3] * cons_gate_a_ms
+        alpha_a3 = 0.5 * (self.alpha_slow_range[0] + self.alpha_slow_range[1]) * v15_lr_col_o
+        cons_slow = 0.015 * v15_lr_col_o * write_gate_a * pi_a_dt[:, 2:3] * cons_gate_a_ms
         slow_new = (
             (1.0 - alpha_a3) * b_slow_base
             + slow_delta_write
@@ -1632,6 +1794,26 @@ class CausalThreeMemoryBank(nn.Module):
             + theta_a3 * surp_slow
         )
         slow_new = 10.0 * torch.tanh(slow_new / 10.0)
+        if v15_ks_active:
+            slow_new = torch.where(v15_frz_col, cur_banks["B_slow"], slow_new)
+
+        if v15_frozen_write and state is not None:
+            frozen_state = {
+                k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in state.items()
+            }
+            if detach_state:
+                det_f = self.detach_state(frozen_state)
+                assert det_f is not None
+                frozen_state = det_f
+            diag_frozen = dict(
+                cond_upper_bound=cond_ub,
+                tukey_zero_frac=(w_tukey.detach() <= 1e-8).to(dtype=calc_dt).mean(),
+                cons_gate_fm=cons_gate_fm_diag,
+                cons_gate_ms=cons_gate_ms_diag,
+                shock_z=shock_z.detach(),
+                **pi_diag,
+            )
+            return frozen_state, diag_frozen
 
         updated_active: dict[str, torch.Tensor] = dict(
             B_fast=fast_new, B_fast_mom=mom_new, B_med=med_new, B_slow=slow_new
@@ -1650,6 +1832,8 @@ class CausalThreeMemoryBank(nn.Module):
             if write_mask is not None
             else torch.ones((n_assets,), device=device, dtype=calc_dt)
         )
+        if v15_ks_active:
+            seen_inc = torch.where(v15_frz_t, torch.zeros_like(seen_inc), seen_inc)
         cur_seen_new = cur_banks["asset_seen_count"].detach().to(dtype=calc_dt) + seen_inc
 
         # 4) Pack canonical sorted `asset_ids` table with 0-sync LRU + sentinel compaction
@@ -1659,7 +1843,9 @@ class CausalThreeMemoryBank(nn.Module):
             if (state is not None and isinstance(state.get("table_step"), torch.Tensor))
             else torch.zeros((), device=device, dtype=torch.long)
         )
-        cur_step = prev_step + 1
+        cur_step = (
+            prev_step + (~v15_all_frozen_t).to(dtype=torch.long) if v15_ks_active else prev_step + 1
+        )
 
         if cur_ids is not None:
             if (
@@ -1800,6 +1986,19 @@ class CausalThreeMemoryBank(nn.Module):
             new_state["ema_g_fast"] = new_ema_g_fast.detach()
             new_state["ema_g_med"] = new_ema_g_med.detach()
 
+        if v15_ks_active:
+            m_next_3 = torch.where(
+                v15_all_frozen_t, m_prev_3.to(device=device, dtype=m_next_3.dtype), m_next_3
+            )
+            prev_shock_raw = (
+                state["last_shock_z"].detach().to(device=device, dtype=shock_z.dtype)
+                if (state is not None and isinstance(state.get("last_shock_z"), torch.Tensor))
+                else torch.zeros_like(shock_z)
+            )
+            new_err_ema = torch.where(v15_all_frozen_t, raw_prev_ema, new_err_ema)
+            new_err_var = torch.where(v15_all_frozen_t, raw_prev_var, new_err_var)
+            new_err_steps = torch.where(v15_all_frozen_t, prev_steps, new_err_steps)
+            shock_z = torch.where(v15_all_frozen_t, prev_shock_raw, shock_z)
         new_state["M_fast"] = m_next_3[0]
         new_state["M_med"] = m_next_3[1]
         new_state["M_slow"] = m_next_3[2]
@@ -2041,6 +2240,7 @@ class CompactQuantToolAdapter(nn.Module):
         exposures: torch.Tensor | None = None,
         rmt_loadings: torch.Tensor | None = None,
         w_prev: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Execute all 4 GPU quant tools with soft top-k routing and zero-init residual."""
         n_assets = h.shape[0]
@@ -2071,7 +2271,20 @@ class CompactQuantToolAdapter(nn.Module):
             )
             from .blackwell_fp32_kernels_v2 import deterministic_median
 
-            if n_assets >= 3:
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_gaussian_rank_features,
+                    fm8_partitioned_median_and_mad,
+                )
+
+                med0, mad0 = fm8_partitioned_median_and_mad(
+                    z0, fm8_partition_ids=fm8_partition_ids, mad_scale=1.4826
+                )
+                z_mad = ((z0 - med0) / mad0.clamp_min(1e-4)).clamp(-6.0, 6.0)
+                g_rk = fm8_partitioned_gaussian_rank_features(
+                    z0, fm8_partition_ids=fm8_partition_ids, clip_val=6.0
+                ).to(dtype=calc_dt)
+            elif n_assets >= 3:
                 med0 = deterministic_median(z0, dim=0, keepdim=True)
                 mad0 = deterministic_median((z0 - med0).abs(), dim=0, keepdim=True) * 1.4826
                 z_mad = ((z0 - med0) / mad0.clamp_min(1e-4)).clamp(-6.0, 6.0)
@@ -2111,11 +2324,36 @@ class CompactQuantToolAdapter(nn.Module):
                 if epist0 is not None
                 else torch.full((n_assets,), 0.01, device=device, dtype=calc_dt)
             )
-            v_med = deterministic_median(v_c).clamp_min(1e-4)
-            v_ratio = torch.log((v_c / v_med).clamp(0.1, 10.0))
-            a_mean = a_c.mean()
-            a_std = torch.sqrt((a_c - a_mean).pow(2).mean().clamp_min(1e-8))
-            a_z = ((a_c - a_mean) / a_std).clamp(-6.0, 6.0)
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_median_and_mad,
+                    fm8_partitioned_weighted_mean,
+                    fm8_partitioned_zscore_clip,
+                )
+
+                v_med_p, _ = fm8_partitioned_median_and_mad(
+                    v_c, fm8_partition_ids=fm8_partition_ids
+                )
+                v_med = v_med_p.clamp_min(1e-4)
+                v_ratio = torch.log((v_c / v_med).clamp(0.1, 10.0))
+                a_z = fm8_partitioned_zscore_clip(
+                    a_c, fm8_partition_ids=fm8_partition_ids, clip_val=6.0, eps=1e-4
+                )
+                ones_v = torch.ones_like(v_c)
+                v_mu_p = fm8_partitioned_weighted_mean(
+                    v_c, ones_v, fm8_partition_ids=fm8_partition_ids
+                )
+                v_var_p = fm8_partitioned_weighted_mean(
+                    (v_c - v_mu_p).pow(2), ones_v, fm8_partition_ids=fm8_partition_ids
+                )
+                v_sd_p = torch.sqrt(v_var_p.clamp_min(0.0))
+            else:
+                v_med = deterministic_median(v_c).clamp_min(1e-4)
+                v_ratio = torch.log((v_c / v_med).clamp(0.1, 10.0))
+                a_mean = a_c.mean()
+                a_std = torch.sqrt((a_c - a_mean).pow(2).mean().clamp_min(1e-8))
+                a_z = ((a_c - a_mean) / a_std).clamp(-6.0, 6.0)
+                v_sd_p = torch.full_like(v_c, 0.0) + v_c.std(unbiased=False)
             snr = torch.tanh(a_c.abs() / (e_c + 0.25 * v_c + 1e-4))
             if quantiles is not None and quantiles.shape[-1] >= 9:
                 q_raw = quantiles.detach().to(device=device, dtype=calc_dt)
@@ -2130,7 +2368,7 @@ class CompactQuantToolAdapter(nn.Module):
             else:
                 tail_skew = torch.zeros_like(v_c)
                 iqr_vol = torch.zeros_like(v_c)
-            cs_disp = torch.full_like(v_c, 0.0) + torch.log1p(v_c.std(unbiased=False) * 20.0)
+            cs_disp = torch.log1p(v_sd_p * 20.0)
             t1_feats = torch.stack([v_ratio, a_z, snr, tail_skew, iqr_vol, cs_disp], dim=-1).to(
                 dtype=orig_dt
             )
@@ -2150,10 +2388,23 @@ class CompactQuantToolAdapter(nn.Module):
                 torch.isfinite(r_raw), r_raw.clamp(-20.0, 20.0), torch.zeros_like(r_raw)
             )
 
-        # --- T2: Factor Residualizer (MAD-clipped ridge OLS via DifferentiableQuantToolbox) ---
-        h_sys, h_idio = DifferentiableQuantToolbox.decompose_factors(
-            h_clean, exposures=exp_clean, rmt_loadings=rmt_clean, ridge=1e-3
-        )
+        # --- T2: Factor Residualizer (MAD-clipped ridge OLS; FM-8 isolated if partition IDs given)
+        if fm8_partition_ids is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                fm8_partitioned_factor_decompose,
+            )
+
+            h_sys, h_idio = fm8_partitioned_factor_decompose(
+                h_clean,
+                fm8_partition_ids=fm8_partition_ids,
+                exposures=exp_clean,
+                rmt_loadings=rmt_clean,
+                ridge=1e-3,
+            )
+        else:
+            h_sys, h_idio = DifferentiableQuantToolbox.decompose_factors(
+                h_clean, exposures=exp_clean, rmt_loadings=rmt_clean, ridge=1e-3
+            )
         with _autocast_disabled(device):
             sys_n = h_sys.detach().to(dtype=calc_dt).norm(dim=-1, keepdim=True)
             tot_n = h_clean.detach().to(dtype=calc_dt).norm(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -2162,7 +2413,47 @@ class CompactQuantToolAdapter(nn.Module):
 
         # --- T3: Triton FISTA Proximal Shrinkage (fast 1-CTA Triton path with detached aux!) ---
         with _autocast_disabled(device):
-            if n_assets >= 2:
+            if n_assets >= 2 and fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_weighted_mean,
+                )
+
+                wp_d = (
+                    torch.where(
+                        torch.isfinite(w_prev.detach().to(device=device, dtype=calc_dt)),
+                        w_prev.detach().to(device=device, dtype=calc_dt),
+                        torch.zeros((n_assets,), device=device, dtype=calc_dt),
+                    )
+                    if w_prev is not None
+                    else None
+                )
+                inv_v = 1.0 / (v_c * v_c + 1e-4)
+                raw_s = a_c * inv_v
+                s_mu = fm8_partitioned_weighted_mean(
+                    raw_s, torch.ones_like(raw_s), fm8_partition_ids=fm8_partition_ids
+                )
+                s_c = raw_s - s_mu
+                # Zero-sync per-partition gross normalization & cardinality (P1-P2A-R3)
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    _validate_fm8_part_idx_1d,
+                )
+
+                _p_idx_t3 = _validate_fm8_part_idx_1d(fm8_partition_ids, n_assets, device)
+                _cnt_p_t3 = (
+                    torch.zeros((n_assets,), device=device, dtype=calc_dt)
+                    .scatter_add(
+                        0, _p_idx_t3, torch.ones((n_assets,), device=device, dtype=calc_dt)
+                    )
+                    .gather(0, _p_idx_t3)
+                    .clamp_min(1.0)
+                )
+                p_abs_mean = fm8_partitioned_weighted_mean(
+                    s_c.abs(), torch.ones_like(s_c), fm8_partition_ids=fm8_partition_ids
+                ).clamp_min(1e-6)
+                pos_cap = float(getattr(self.portfolio_layer, "pos_cap", 0.05))
+                w_opt = (s_c / (p_abs_mean * _cnt_p_t3)).clamp(-pos_cap, pos_cap)
+            elif n_assets >= 2:
+                _cnt_p_t3 = None
                 exp_d = exp_clean.to(dtype=calc_dt) if exp_clean is not None else None
                 wp_d = (
                     torch.where(
@@ -2175,10 +2466,13 @@ class CompactQuantToolAdapter(nn.Module):
                 )
                 w_opt = self.portfolio_layer(a_c, vol=v_c, exposures=exp_d, w_prev=wp_d)
             else:
+                _cnt_p_t3 = None
                 w_opt = torch.zeros((n_assets,), device=device, dtype=calc_dt)
                 wp_d = None
             dw = w_opt if wp_d is None else (w_opt - wp_d)
-            w_scale = float(n_assets)
+            if _cnt_p_t3 is not None:
+                dw = torch.where(_cnt_p_t3 > 1.0, dw, w_opt)
+            w_scale: torch.Tensor | float = _cnt_p_t3 if _cnt_p_t3 is not None else float(n_assets)
             fista_feats = torch.stack(
                 [
                     (w_opt * w_scale).clamp(-10.0, 10.0),
@@ -2870,6 +3164,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
         apply_gaussian_rank: bool,
         present_row_mask: torch.Tensor | None = None,
         active_cols: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Zero-sync NaN-isolated preprocessing: dual `[clipped_z, gaussian_rank]` or z-score."""
         is_fin = torch.isfinite(x)
@@ -2881,19 +3176,59 @@ class MarsTitanThreeMemoryV3(nn.Module):
         clean = torch.where(valid, x, torch.zeros_like(x))
         if apply_gaussian_rank and self.config.use_dual_level_rank_input:
             clipped_z = torch.where(valid, clean.clamp(-8.0, 8.0), torch.zeros_like(clean))
-            g_rank = (
-                gaussian_rank_features(clean, mask=valid, clip_val=8.0, active_cols=active_cols).to(
-                    dtype=x.dtype
-                )
-                if clean.shape[0] >= 2
-                else torch.zeros_like(clean)
-            )
+            if clean.shape[0] >= 2:
+                if fm8_partition_ids is not None:
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        fm8_partitioned_gaussian_rank_features,
+                    )
+
+                    g_rank = fm8_partitioned_gaussian_rank_features(
+                        clean,
+                        fm8_partition_ids=fm8_partition_ids,
+                        mask=valid,
+                        clip_val=8.0,
+                        active_cols=active_cols,
+                    ).to(dtype=x.dtype)
+                else:
+                    g_rank = gaussian_rank_features(
+                        clean, mask=valid, clip_val=8.0, active_cols=active_cols
+                    ).to(dtype=x.dtype)
+            else:
+                g_rank = torch.zeros_like(clean)
             return torch.cat([clipped_z, g_rank], dim=-1)
         if apply_gaussian_rank and clean.shape[0] >= 3:
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_gaussian_rank_features,
+                )
+
+                return fm8_partitioned_gaussian_rank_features(
+                    clean,
+                    fm8_partition_ids=fm8_partition_ids,
+                    mask=valid,
+                    clip_val=8.0,
+                    active_cols=active_cols,
+                ).to(dtype=x.dtype)
             return gaussian_rank_features(
                 clean, mask=valid, clip_val=8.0, active_cols=active_cols
             ).to(dtype=x.dtype)
         if clean.shape[0] >= 2:
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_zscore_clip,
+                )
+
+                _z_part = fm8_partitioned_zscore_clip(
+                    clean, fm8_partition_ids=fm8_partition_ids, mask=valid, clip_val=8.0
+                ).to(dtype=x.dtype)
+                _p_dev = fm8_partition_ids.to(device=clean.device)
+                _p_single = (_p_dev == _p_dev[0]).all()
+                _z_single = fused_cross_sectional_zscore_clip(
+                    torch.where(_p_single, clean, torch.zeros_like(clean)),
+                    clip_val=8.0,
+                    use_triton=bool(self.config.use_fused_blackwell_kernels and x.is_cuda),
+                )
+                return torch.where(_p_single, _z_single, _z_part)
             return fused_cross_sectional_zscore_clip(
                 clean,
                 clip_val=8.0,
@@ -2904,6 +3239,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
     def _encode_modalities(
         self,
         batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Encode 5 modalities with strict NaN/Inf isolation before any linear/norm op."""
         prices_raw = batch["prices"]
@@ -2936,8 +3273,9 @@ class MarsTitanThreeMemoryV3(nn.Module):
             return torch.where(ok, t, torch.zeros_like(t))
 
         prices_clean = _get_clean("prices", c.prices_dim, 0)
+        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
         prices_in = self._preprocess_cross_section(
-            prices_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 0]
+            prices_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 0], **pp_kw
         )
         m0 = self.enc_prices(prices_in)
 
@@ -2972,7 +3310,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
         else:
             f_clean = _get_clean("fundamentals", c.fundamentals_dim, 1)
             f_in = self._preprocess_cross_section(
-                f_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 1]
+                f_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 1], **pp_kw
             )
             m1 = self.enc_fundamentals(f_in)
 
@@ -3074,6 +3412,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
     def _encode_pre_memory(
         self,
         batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -3087,7 +3427,12 @@ class MarsTitanThreeMemoryV3(nn.Module):
         device, dtype = prices_raw.device, prices_raw.dtype
         c = self.config
 
-        mod_tokens, mod_mask, prices_in, mod_age = self._encode_modalities(batch)
+        if fm8_partition_ids is not None:
+            mod_tokens, mod_mask, prices_in, mod_age = self._encode_modalities(
+                batch, fm8_partition_ids=fm8_partition_ids
+            )
+        else:
+            mod_tokens, mod_mask, prices_in, mod_age = self._encode_modalities(batch)
 
         phys_raw = batch.get("physics_v4")
         if phys_raw is None:
@@ -3101,10 +3446,14 @@ class MarsTitanThreeMemoryV3(nn.Module):
             p_cols = batch.get("physics_rank_cols")
             if not isinstance(p_cols, torch.Tensor):
                 p_cols = getattr(self, "_physics_rank_cols", None)
+            phys_kw = (
+                {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+            )
             phys_in = self._preprocess_cross_section(
                 phys_raw.to(device=device, dtype=dtype),
                 apply_gaussian_rank=True,
                 active_cols=p_cols,
+                **phys_kw,
             )
         phys_emb = self.enc_physics(phys_in)
 
@@ -3143,11 +3492,28 @@ class MarsTitanThreeMemoryV3(nn.Module):
         if self.enc_tabm_skip is not None:
             h_raw = h_raw + self.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))
         if n_assets >= 2:
-            h_raw = h_raw + 0.05 * fused_cross_sectional_zscore_clip(
-                h_raw,
-                clip_val=8.0,
-                use_triton=bool(c.use_fused_blackwell_kernels and h_raw.is_cuda),
-            )
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_zscore_clip,
+                )
+
+                _z_part = fm8_partitioned_zscore_clip(
+                    h_raw, fm8_partition_ids=fm8_partition_ids, clip_val=8.0
+                )
+                _p_dev = fm8_partition_ids.to(device=h_raw.device)
+                _p_single = (_p_dev == _p_dev[0]).all()
+                _z_single = fused_cross_sectional_zscore_clip(
+                    torch.where(_p_single, h_raw, torch.zeros_like(h_raw)),
+                    clip_val=8.0,
+                    use_triton=bool(c.use_fused_blackwell_kernels and h_raw.is_cuda),
+                )
+                h_raw = h_raw + 0.05 * torch.where(_p_single, _z_single, _z_part)
+            else:
+                h_raw = h_raw + 0.05 * fused_cross_sectional_zscore_clip(
+                    h_raw,
+                    clip_val=8.0,
+                    use_triton=bool(c.use_fused_blackwell_kernels and h_raw.is_cuda),
+                )
         return h_raw, mod_mask, ctx, regime_vec, set_fusion_diag
 
     def forward_session(
@@ -3156,6 +3522,11 @@ class MarsTitanThreeMemoryV3(nn.Module):
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Strictly causal single-session forward pass (reads ONLY memory states `<= t-1`)."""
         _ = enable_early_exit  # accepted for 1:1 `MMARRSTitan` trainer signature parity
@@ -3164,12 +3535,39 @@ class MarsTitanThreeMemoryV3(nn.Module):
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
         c = self.config
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        v15_fm8_ids: torch.Tensor | None = None
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                with_v15_context_fm8,
+            )
+
+            assert_v15_strict_fp32_runtime(prices_raw, v15_factors, module=self, batch=batch)
+            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, batch)
+            if v15_active and v15_fm8_ids is not None:
+                v15_context = with_v15_context_fm8(v15_context, v15_fm8_ids)
 
         if n_assets == 0:
             return self._empty_forward_output(device=device, dtype=dtype, state=st)
 
         # 1-2) Shared pre-memory encoder (modalities + physics + context + SetFusion + TabM skip)
-        h_raw, mod_mask, ctx, regime_vec, set_fusion_diag = self._encode_pre_memory(batch)
+        if v15_fm8_ids is not None:
+            h_raw, mod_mask, ctx, regime_vec, set_fusion_diag = self._encode_pre_memory(
+                batch, fm8_partition_ids=v15_fm8_ids
+            )
+        else:
+            h_raw, mod_mask, ctx, regime_vec, set_fusion_diag = self._encode_pre_memory(batch)
 
         # Pre-sanitize exposures & rmt_loadings so NaN/Inf never leak into factor head / attention
         raw_exp = batch.get("exposures")
@@ -3249,6 +3647,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 q0 = torch.sort(draft[:, 3:12], dim=-1).values.unsqueeze(1)
             else:
                 a0, v0, e0, q0 = None, None, None, None
+            qt_kw = {"fm8_partition_ids": v15_fm8_ids} if v15_fm8_ids is not None else {}
             h_t, t_diag = self.quant_tool_adapter(
                 h_in,
                 ctx=ctx,
@@ -3259,6 +3658,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 exposures=exposures,
                 rmt_loadings=rmt_loadings,
                 w_prev=w_prev_aligned,
+                **qt_kw,
             )
             st["last_tool_loads"] = t_diag["tool_loads"].detach()
             st["last_tool_w_prev"] = t_diag["portfolio_weights"].detach()
@@ -3409,9 +3809,38 @@ class MarsTitanThreeMemoryV3(nn.Module):
         else:
             h_pre = mem_fused + 0.5 * self.trunk_ffn(self.trunk_norm(mem_fused))
             h_final, tool_aux_loss, tool_diag = _apply_quant_tools(h_pre, None)
+            if not (v15_active or v15_bridge_active):
+                pred_final = self.head(h_final, exposures=exposures)
+                pred_final["hidden"] = h_final
+                step_outputs.append(pred_final)
+
+        v15_diag: dict[str, Any] | None = None
+        if v15_active:
+            h_final, v15_diag = v15_coupling(h_final, context=v15_context)
+        if v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                apply_v15_optional_factor_bridge,
+            )
+
+            h_final = apply_v15_optional_factor_bridge(
+                h_final,
+                v15_factor_bridge,
+                v15_factors,
+                factor_mask=v15_factor_mask,
+                fm8_partition_ids=v15_fm8_ids,
+            )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            h_final = attach_v15_strict_fp32_backward_guard(h_final)
             pred_final = self.head(h_final, exposures=exposures)
             pred_final["hidden"] = h_final
-            step_outputs.append(pred_final)
+            if step_outputs:
+                step_outputs[-1] = pred_final
+            else:
+                step_outputs.append(pred_final)
 
         energy = self.verifier(
             pred_final, exposures=exposures, ood_energy=None, horizon_mask=horizon_mask
@@ -3465,6 +3894,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
             out["tool_aux_loss"] = tool_aux_loss
         if float(c.w_mem_ortho) > 0.0 and isinstance(mem_diag.get("mem_ortho_loss"), torch.Tensor):
             out["mem_ortho_loss"] = mem_diag["mem_ortho_loss"]
+        if v15_diag is not None:
+            out["v15_coupling"] = v15_diag
         return out
 
     def forward(
@@ -3473,9 +3904,31 @@ class MarsTitanThreeMemoryV3(nn.Module):
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Standard `nn.Module.forward` delegation for `torch.compile` compatibility."""
-        return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        if (
+            v15_coupling is None
+            and v15_context is None
+            and v15_factor_bridge is None
+            and v15_factors is None
+            and v15_factor_mask is None
+        ):
+            return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        return self.forward_session(
+            batch,
+            state=state,
+            enable_early_exit=enable_early_exit,
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
+            v15_factor_bridge=v15_factor_bridge,
+            v15_factors=v15_factors,
+            v15_factor_mask=v15_factor_mask,
+        )
 
     def step_matured(
         self,
@@ -3488,9 +3941,26 @@ class MarsTitanThreeMemoryV3(nn.Module):
         matured_ne: torch.Tensor | None = None,
         asset_ids: torch.Tensor | None = None,
         keep_grad: bool = False,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
     ) -> dict[str, object]:
         """Strictly causal post-maturation memory write (supports both trainer signatures)."""
         _ = (matured_ach, matured_ne)
+        v15_active = False
+        v15_fm8_ids_m: torch.Tensor | None = None
+        if v15_coupling is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                is_v15_coupling_active,
+            )
+
+            v15_active = is_v15_coupling_active(v15_coupling, v15_context)
+            if v15_active:
+                assert_v15_strict_fp32_runtime(
+                    matured_targets, matured_preds, module=self, batch=matured_batch
+                )
+                v15_fm8_ids_m = extract_v15_fm8_partition_ids(v15_context, matured_batch)
         st: dict[str, object] = {} if state is None else dict(state)
         use_grad = bool(keep_grad and self.training and torch.is_grad_enabled())
 
@@ -3518,9 +3988,14 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 # Lagged `matured_batch` (t-H) or `state=None`: run the exact shared pre-memory
                 # encoder (incl. SetModalityFusion & TabM skip) so writes never mismatch sessions!
                 with torch.set_grad_enabled(use_grad):
-                    x0_ref, reenc_mod_mask, reenc_ctx, reenc_reg, _ = self._encode_pre_memory(
-                        matured_batch
-                    )
+                    if v15_fm8_ids_m is not None:
+                        x0_ref, reenc_mod_mask, reenc_ctx, reenc_reg, _ = self._encode_pre_memory(
+                            matured_batch, fm8_partition_ids=v15_fm8_ids_m
+                        )
+                    else:
+                        x0_ref, reenc_mod_mask, reenc_ctx, reenc_reg, _ = self._encode_pre_memory(
+                            matured_batch
+                        )
                 reencoded_lagged = True
         else:
             if not isinstance(x0_cached, torch.Tensor):
@@ -3598,15 +4073,52 @@ class MarsTitanThreeMemoryV3(nn.Module):
                 ctx=eff_ctx if isinstance(eff_ctx, torch.Tensor) else None,
                 regime_vec=eff_reg if isinstance(eff_reg, torch.Tensor) else None,
                 detach_state=not use_grad,
+                v15_coupling=v15_coupling,
+                v15_context=v15_context,
             )
         st["mem_3_state"] = new_mem
         st["last_mem_update_diag"] = mem_upd_diag
 
         # Update F4 ToolRouter DeepSeek-V3 balance bias strictly in `train()`
-        if self.training and self.quant_tool_adapter is not None:
+        # (skip under FM-8 cross-market isolation; freeze via zero-sync torch.where on KS lr=0!)
+        v15_fm8_isolated = False
+        v15_all_frozen_tb: torch.Tensor | None = None
+        if (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                extract_v15_fm8_partition_ids,
+                resolve_v15_ttt_scales,
+            )
+
+            v15_fm8_isolated = extract_v15_fm8_partition_ids(v15_context, matured_batch) is not None
+            _ks_tb, _, _, _frz_tb, _ = resolve_v15_ttt_scales(
+                v15_coupling,
+                v15_context,
+                device=device,
+                dtype=torch.float32,
+                n_assets=int(x_in.shape[0]),
+                require_caller_clock=True,
+            )
+            if _ks_tb:
+                v15_all_frozen_tb = _frz_tb.all() if _frz_tb.ndim > 0 else _frz_tb
+        if self.training and self.quant_tool_adapter is not None and not v15_fm8_isolated:
             t_loads = st.get("last_tool_loads")
             if isinstance(t_loads, torch.Tensor):
+                _prev_tb = (
+                    self.quant_tool_adapter.tool_balance_bias.detach().clone()
+                    if v15_all_frozen_tb is not None
+                    else None
+                )
                 self.quant_tool_adapter.update_balance_bias(t_loads, lr=0.05)
+                if _prev_tb is not None and v15_all_frozen_tb is not None:
+                    with torch.no_grad():
+                        _tb = self.quant_tool_adapter.tool_balance_bias
+                        _tb.copy_(
+                            torch.where(v15_all_frozen_tb.to(device=_tb.device), _prev_tb, _tb)
+                        )
 
         cur_ms = st.get("matured_steps", 0)
         st["matured_steps"] = (

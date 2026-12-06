@@ -85,9 +85,7 @@ class HighSNRMoELayer(nn.Module):
             self.ctx_norm: nn.LayerNorm | None = nn.LayerNorm(context_dim)
             self.router: nn.Linear | None = nn.Linear(context_dim, n_routed_experts)
             # Sesgo dinámico Aux-Loss-Free (solo se actualiza en `train()`, congelado en `eval()`)
-            self.register_buffer(
-                "balance_bias", torch.zeros(n_routed_experts, dtype=torch.float32)
-            )
+            self.register_buffer("balance_bias", torch.zeros(n_routed_experts, dtype=torch.float32))
         else:
             self.ctx_norm = None
             self.router = None
@@ -171,8 +169,21 @@ class HighSNRMoELayer(nn.Module):
         router_override: nn.Module | None = None,
         ctx_norm_override: nn.Module | None = None,
         balance_bias_override: torch.Tensor | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
     ) -> tuple[torch.Tensor, dict[str, object]]:
         """Ejecuta `Shared + Routed` en paralelo sin bucles sobre expertos ni host-syncs GPU."""
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            assert_v15_strict_fp32_runtime(x, context, placebo_context, module=self)
         n_assets = x.shape[0]
         h = self.in_norm(x)
 
@@ -206,6 +217,24 @@ class HighSNRMoELayer(nn.Module):
                 if torch.is_grad_enabled():
                     bb = bb.clone()
                 logits = logits + bb.unsqueeze(0)
+            v15_moe_out: object | None = None
+            if v15_active and v15_coupling._hook_active(  # type: ignore[union-attr]
+                "apply_moe_regime_coupling",
+                enabled=True,
+                context_enabled=getattr(v15_context, "enabled", None),
+            ):
+                v15_moe_out = v15_coupling.apply_moe_regime_coupling(  # type: ignore[union-attr]
+                    h,
+                    router_logits=logits,
+                    macro_state=getattr(v15_context, "macro_state", None),
+                    market_ids=getattr(v15_context, "market_ids", None),
+                    instrument_types=getattr(v15_context, "instrument_types", None),
+                    fm8_partition_id=getattr(v15_context, "fm8_partition_id", None),
+                    as_of_ts_ns=getattr(v15_context, "as_of_ts_ns", None),
+                    enabled=True,
+                )
+                if v15_moe_out.router_logits is not None:  # type: ignore[attr-defined]
+                    logits = v15_moe_out.router_logits  # type: ignore[attr-defined]
             probs = (
                 _sparsemax(logits, dim=-1)
                 if self.mode == "sparsemax"
@@ -260,6 +289,18 @@ class HighSNRMoELayer(nn.Module):
             load_max_min_ratio=load_ratio,
             expert_mean_corr=mean_corr,
         )
+        if self.mode != "uniform" and v15_moe_out is not None:
+            diag["v15_moe"] = v15_moe_out
+        if (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            out = attach_v15_strict_fp32_backward_guard(out)
         return out, diag
 
 
@@ -557,12 +598,10 @@ class PCTRMRecursiveLoop(nn.Module):
 
                 assert best_pred is not None and best_energy is not None
                 best_pred = {
-                    key: torch.where(accept_step, pred_k[key], best_pred[key])
-                    for key in pred_k
+                    key: torch.where(accept_step, pred_k[key], best_pred[key]) for key in pred_k
                 }
                 best_energy = {
-                    key: torch.where(accept_step, en_k[key], best_energy[key])
-                    for key in en_k
+                    key: torch.where(accept_step, en_k[key], best_energy[key]) for key in en_k
                 }
                 best_z = torch.where(accept_step, h_k, best_z)
                 best_energy_val = torch.where(accept_step, e_val, best_energy_val)
@@ -585,9 +624,7 @@ class PCTRMRecursiveLoop(nn.Module):
                 z, pc_err = self.contractive_steps[k](x0, h_k, y_emb, pi_cur)
                 prev_pc_norm = pc_err.detach().norm(dim=-1, keepdim=True)
 
-        max_spec = torch.stack(
-            [s.max_operator_norm(pi_cur) for s in self.contractive_steps]
-        ).max()
+        max_spec = torch.stack([s.max_operator_norm(pi_cur) for s in self.contractive_steps]).max()
         de_neg_rate = torch.where(
             attempted_refines > 0.5,
             accepted_drops / attempted_refines.clamp_min(1.0),
@@ -1186,11 +1223,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 resolved_heads = (
                     int(n_attn_heads)
                     if n_attn_heads is not None
-                    else (
-                        4
-                        if self.hidden_dim % 8 == 0
-                        else (2 if self.hidden_dim % 4 == 0 else 1)
-                    )
+                    else (4 if self.hidden_dim % 8 == 0 else (2 if self.hidden_dim % 4 == 0 else 1))
                 )
                 self.cross_asset_attn = DiffInducedFactorCrossAttention(
                     self.hidden_dim,
@@ -1204,11 +1237,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 resolved_heads = (
                     int(n_attn_heads)
                     if n_attn_heads is not None
-                    else (
-                        4
-                        if self.hidden_dim % 4 == 0
-                        else (2 if self.hidden_dim % 2 == 0 else 1)
-                    )
+                    else (4 if self.hidden_dim % 4 == 0 else (2 if self.hidden_dim % 2 == 0 else 1))
                 )
                 self.cross_asset_attn = InducedFactorCrossAttention(
                     self.hidden_dim,
@@ -1259,9 +1288,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         )
 
         # Simulador contrafactual compartido (0 parámetros) + compuerta humana de parada por activo
-        self.cf_sim = CounterfactualStressSimulator(
-            pos_cap=pos_cap, placebo_mode=self.placebo_mode
-        )
+        self.cf_sim = CounterfactualStressSimulator(pos_cap=pos_cap, placebo_mode=self.placebo_mode)
         self.halt_gate = AdaptiveLoopHaltGate(
             self.hidden_dim,
             self.context_dim,
@@ -1405,8 +1432,41 @@ class LoopedCrossAssetTransformer(nn.Module):
         placebo_context: torch.Tensor | None = None,
         placebo_mode: bool | None = None,
         enable_early_exit: bool | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Ejecuta `1..max_loops` pasos weight-tied con Verify-Measure-CF-Retry y cero syncs."""
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            assert_v15_strict_fp32_runtime(
+                x0,
+                context,
+                exposures,
+                rmt_loadings,
+                ood_energy,
+                conflict,
+                w_opt,
+                regime_vec,
+                placebo_context,
+                v15_factors,
+                module=self,
+            )
         early_exit = (not self.training) if enable_early_exit is None else bool(enable_early_exit)
         eff_placebo = self.placebo_mode if placebo_mode is None else bool(placebo_mode)
         n_assets = x0.shape[0]
@@ -1464,6 +1524,39 @@ class LoopedCrossAssetTransformer(nn.Module):
             if self.use_counterfactual
             else None
         )
+        v15_diag: dict[str, object] | None = None
+        if v15_active:
+            # P1-P2A-8: when in-loop shared_moe executes apply_moe_regime_coupling on each step,
+            # skip the redundant pre-loop MoE call and aggregate all per-step `v15_moe` aux losses!
+            in_loop_moe = bool(
+                self.use_moe
+                and self.shared_moe is not None
+                and getattr(self.shared_moe, "mode", None) != "uniform"
+            )
+            x0, v15_diag = v15_coupling(  # type: ignore[operator]
+                x0, context=v15_context, skip_moe=in_loop_moe
+            )
+        if v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                apply_v15_optional_factor_bridge,
+                extract_v15_fm8_partition_ids,
+            )
+
+            x0 = apply_v15_optional_factor_bridge(
+                x0,
+                v15_factor_bridge,
+                v15_factors,
+                factor_mask=v15_factor_mask,
+                fm8_partition_ids=extract_v15_fm8_partition_ids(v15_context),
+                preserve_phase_norm=False,
+                strict_fp32=True,
+            )
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            x0 = attach_v15_strict_fp32_backward_guard(x0)
         x0_inj_vec = torch.sigmoid(self.inj_gate.to(device=device, dtype=dtype)) * self.x0_inj(x0)
 
         z = x0
@@ -1531,14 +1624,26 @@ class LoopedCrossAssetTransformer(nn.Module):
             if self.use_moe and self.shared_moe is not None:
                 ctx_route = torch.cat([ctx, prev_diag4.detach()], dim=-1)
                 step_r = self.step_routers[k]
-                h_moe, r_diag = self.shared_moe(
-                    u_attn,
-                    ctx_route,
-                    placebo_context=placebo_context,
-                    router_override=step_r.router,
-                    ctx_norm_override=step_r.ctx_norm,
-                    balance_bias_override=step_r.balance_bias,
-                )
+                if v15_active:
+                    h_moe, r_diag = self.shared_moe(
+                        u_attn,
+                        ctx_route,
+                        placebo_context=placebo_context,
+                        router_override=step_r.router,
+                        ctx_norm_override=step_r.ctx_norm,
+                        balance_bias_override=step_r.balance_bias,
+                        v15_coupling=v15_coupling,
+                        v15_context=v15_context,
+                    )
+                else:
+                    h_moe, r_diag = self.shared_moe(
+                        u_attn,
+                        ctx_route,
+                        placebo_context=placebo_context,
+                        router_override=step_r.router,
+                        ctx_norm_override=step_r.ctx_norm,
+                        balance_bias_override=step_r.balance_bias,
+                    )
                 router_diags.append(r_diag)
                 router_probs_list.append(r_diag["router_probs"].detach())  # type: ignore[union-attr]
             else:
@@ -1546,9 +1651,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 h_moe = u_attn + self.shared_ffn(u_attn)
 
             # Integración contractiva de Banach (cero mutación de buffers en `forward`)
-            z_cand = self.contractive_integrator(
-                x0, z, h_moe, fb_vec, cached_weights=cached_spec_w
-            )
+            z_cand = self.contractive_integrator(x0, z, h_moe, fb_vec, cached_weights=cached_spec_w)
 
             # Ciclo Verify -> Measure -> Counterfactual Stress-Test
             pred_cand = head(z_cand, exposures=exposures)
@@ -1651,9 +1754,7 @@ class LoopedCrossAssetTransformer(nn.Module):
 
             # Compuerta adaptativa de parada por activo (`AdaptiveLoopHaltGate`)
             if k + 1 < self.max_loops:
-                lambda_k = self.halt_gate(
-                    z_eff, ctx, step_e_raw, eff_diag4, risk_cand, worsened
-                )
+                lambda_k = self.halt_gate(z_eff, ctx, step_e_raw, eff_diag4, risk_cand, worsened)
                 p_k = remaining * lambda_k
                 remaining = remaining * (1.0 - lambda_k)
             else:
@@ -1741,9 +1842,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         cf_sign_flip_rate_final = best_p_flip.detach().mean().to(dtype=dtype)
         cf_worst_dd_final = best_scen_dd.detach().max(dim=-1).values.mean().to(dtype=dtype)
         loop_monotonic_accept_rate = (
-            torch.stack(accept_list, dim=0).detach().mean().to(dtype=dtype)
-            if accept_list
-            else one0
+            torch.stack(accept_list, dim=0).detach().mean().to(dtype=dtype) if accept_list else one0
         )
         landmark_attn_entropy = (
             torch.stack(landmark_ents, dim=0).detach().mean().to(dtype=dtype)
@@ -1790,7 +1889,7 @@ class LoopedCrossAssetTransformer(nn.Module):
             diagnostics["diff_lambda_mean"] = (
                 torch.stack(diff_lambdas, dim=0).detach().mean().to(dtype=dtype)
             )
-        return dict(
+        res: dict[str, object] = dict(
             final_pred=final_pred,
             final_hidden=final_hidden,
             step_outputs=step_outputs,
@@ -1799,6 +1898,53 @@ class LoopedCrossAssetTransformer(nn.Module):
             ponder_kl_loss=ponder_kl_loss,
             cf_fragility_loss=cf_fragility_loss,
         )
+        if v15_diag is not None:
+            v15_moe_steps = [
+                d["v15_moe"] for d in router_diags if isinstance(d, dict) and "v15_moe" in d
+            ]
+            if v15_moe_steps:
+                v15_diag_out = dict(v15_diag)
+                v15_diag_out["moe_enabled"] = True
+                v15_diag_out["v15_moe_steps"] = v15_moe_steps
+                aux_list = [
+                    m.total_aux_loss
+                    for m in v15_moe_steps
+                    if isinstance(getattr(m, "total_aux_loss", None), torch.Tensor)
+                ]
+                lb_list = [
+                    m.load_balance_loss
+                    for m in v15_moe_steps
+                    if isinstance(getattr(m, "load_balance_loss", None), torch.Tensor)
+                ]
+                orth_list = [
+                    m.orthogonality_loss
+                    for m in v15_moe_steps
+                    if isinstance(getattr(m, "orthogonality_loss", None), torch.Tensor)
+                ]
+                sim_list = [
+                    m.simbal_router_loss
+                    for m in v15_moe_steps
+                    if isinstance(getattr(m, "simbal_router_loss", None), torch.Tensor)
+                ]
+                if aux_list:
+                    v15_diag_out["moe_aux_loss"] = torch.stack(aux_list).mean()
+                if lb_list:
+                    v15_diag_out["moe_load_balance_loss"] = torch.stack(lb_list).mean()
+                if orth_list:
+                    v15_diag_out["moe_orthogonality_loss"] = torch.stack(orth_list).mean()
+                if sim_list:
+                    v15_diag_out["moe_simbal_router_loss"] = torch.stack(sim_list).mean()
+                last_m = v15_moe_steps[-1]
+                if getattr(last_m, "regime_probs", None) is not None:
+                    v15_diag_out["moe_regime_probs"] = last_m.regime_probs
+                if getattr(last_m, "router_entropy_norm", None) is not None:
+                    v15_diag_out["moe_entropy_norm"] = last_m.router_entropy_norm
+                res["v15_coupling"] = v15_diag_out
+                res["v15_moe_steps"] = v15_moe_steps
+                diagnostics["v15_moe_aux_loss"] = v15_diag_out.get("moe_aux_loss", z0)
+            else:
+                res["v15_coupling"] = v15_diag
+        return res
 
 
 __all__ = [

@@ -43,7 +43,9 @@ Performance & Hard Invariants:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
+import threading
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -69,7 +71,7 @@ __all__ = [
     "attach_massive_tool_arsenal_32_to_f4",
 ]
 
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 _US_COST_2X: float = 10.0e-4  # 2 * 5 bps
 _CN_COST_2X: float = 30.0e-4  # 2 * (5 bps + 10 bps CN A-share stamp tax)
 
@@ -212,7 +214,7 @@ class MassiveArsenal32Config:
     hidden_dim: int = 128
     context_dim: int = 12
     n_horizons: int = 6
-    market: Literal["US", "CN"] = "US"
+    market: Literal["US", "CN", "CRYPTO"] = "US"
     top_k: int = 8
     tool_rank: int = 16
     n_clusters: int = 16
@@ -257,7 +259,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         self,
         hidden_dim: int,
         *,
-        market: Literal["US", "CN"] = "US",
+        market: Literal["US", "CN", "CRYPTO"] = "US",
         n_clusters: int = 16,
         eps: float = 1e-6,
     ) -> None:
@@ -284,6 +286,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         batch: Mapping[str, Any] | None = None,
         prev_alpha: Tensor | None = None,
         valid_row_w: Tensor | None = None,
+        v15_coupling_enabled: bool = False,
     ) -> Tensor:
         """Compute all 32 normalized causal market-casuistry signals `[N, 32]` (`0` loops)."""
         dev = h.device
@@ -444,12 +447,24 @@ class VectorizedMarketSignalBank32(nn.Module):
         n_sent = (
             _safe_slice_mean(news, 0, 12, n, dev, cd) if news is not None else h_s[6]
         ) * m_news
-        c_body = (
-            _safe_slice_mean(charts, 0, 8, n, dev, cd) if charts is not None else h_s[7]
-        ) * m_chrt
-        c_wick = (
-            _safe_slice_mean(charts, 8, 16, n, dev, cd) if charts is not None else -h_s[7]
-        ) * m_chrt
+        if charts is not None:
+            if v15_coupling_enabled:
+                # CE-DENOISE-4 (#2245): read today's bar (t=63: [-8:]) vs t-1 ([-16:-8]);
+                # when ch_c <= 8 there is no distinct t-1 bar -> zero c_wick (no overlap/sign flip).
+                ch_c = int(charts.shape[-1]) if charts.ndim >= 2 else 0
+                c_body = _safe_slice_mean(charts, max(0, ch_c - 8), ch_c, n, dev, cd) * m_chrt
+                if ch_c > 8:
+                    c_wick = (
+                        _safe_slice_mean(charts, max(0, ch_c - 16), ch_c - 8, n, dev, cd) * m_chrt
+                    )
+                else:
+                    c_wick = torch.zeros(n, device=dev, dtype=cd)
+            else:
+                c_body = _safe_slice_mean(charts, 0, 8, n, dev, cd) * m_chrt
+                c_wick = _safe_slice_mean(charts, 8, 16, n, dev, cd) * m_chrt
+        else:
+            c_body = h_s[7] * m_chrt
+            c_wick = (-h_s[7]) * m_chrt
         t25 = n_sent * torch.exp(-m_age[:, 3] / 10.0)  # news_sentiment_velocity
         t26 = torch.tanh(t01) * torch.tanh(n_sent) * m_news  # price_vs_news_confirmation
         t27 = (c_body - c_wick) * m_chrt  # candle_geometry_wick_body_rejection
@@ -655,6 +670,10 @@ class MassiveQuantToolArsenal32(nn.Module):
         self.router_balance_bias.zero_()
         self.tool_usage_ema.fill_(1.0 / float(NUM_ARSENAL_TOOLS))
 
+    def agc_excluded_param_ids(self) -> frozenset[int]:
+        """Return exact `id(param)` set for `[ROI #4]` `exclude_f4` AGC router protection."""
+        return frozenset(id(p) for p in self.parameters())
+
     @torch.no_grad()
     def update_grpo_loto_prior(
         self,
@@ -663,8 +682,30 @@ class MassiveQuantToolArsenal32(nn.Module):
         *,
         ema_decay: float = 0.85,
         step_size: float = 0.15,
+        adv_std_floor: float = 0.005,
+        matured_at_ts_ns: int | None = None,
+        decision_ts_ns: int | None = None,
+        is_oof: bool | None = None,
+        require_matured: bool = False,
     ) -> Tensor:
-        """Online train-only `O(N * 32)` GRPO Leave-One-Tool-Out credit assignment (`0` syncs)."""
+        """Online train-only `O(N * 32)` Dr. GRPO Leave-One-Tool-Out credit assignment (`0` syncs).
+
+        Enforces `[ROI #2]` variance floor `adv_std.clamp_min(adv_std_floor)` (default `0.005`)
+        and strict atomic matured `< t` OOF causality validation before any state check.
+        """
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+            validate_v15_dr_grpo_oof_and_maturity,
+        )
+
+        validate_v15_dr_grpo_oof_and_maturity(
+            is_oof=True if is_oof is None else is_oof,  # type: ignore[arg-type]
+            matured_at_ts_ns=matured_at_ts_ns,
+            decision_ts_ns=decision_ts_ns,
+            require_matured=bool(require_matured),
+            adv_std_floor=adv_std_floor,
+            ema_decay=ema_decay,
+            step_size=step_size,
+        )
         if not self.training:
             return self.grpo_loto_prior_bias
         n = int(last_spec_alphas.shape[0])
@@ -708,7 +749,9 @@ class MassiveQuantToolArsenal32(nn.Module):
 
         raw_adv = ic_full - ic_loto
         adv_mean = raw_adv.mean()
-        adv_std = (raw_adv - adv_mean).square().mean().sqrt().clamp_min(1e-4)
+        adv_std = (
+            (raw_adv - adv_mean).square().mean().sqrt().clamp_min(max(float(adv_std_floor), 1e-6))
+        )
         grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
 
         prev_bias = torch.where(
@@ -755,6 +798,7 @@ class MassiveQuantToolArsenal32(nn.Module):
         update_balance_bias: bool = True,
         update_domain_inertia: bool = True,
         return_inertia_state: bool = False,
+        v15_coupling_enabled: bool = False,
     ) -> dict[str, Tensor]:
         """Run 32-tool signal extraction -> 2-stage sparse routing -> precision consensus."""
         orig_dt = h.dtype
@@ -811,7 +855,16 @@ class MassiveQuantToolArsenal32(nn.Module):
                 ctx_r = torch.zeros((n, self.context_dim), device=dev, dtype=cd)
 
             # 1. Extract all 32 vectorized causal market-casuistry signals [N, 32]
-            sig_32 = self.signal_bank(hc, batch=batch, prev_alpha=prev_alpha, valid_row_w=w_row)
+            if v15_coupling_enabled:
+                sig_32 = self.signal_bank(
+                    hc,
+                    batch=batch,
+                    prev_alpha=prev_alpha,
+                    valid_row_w=w_row,
+                    v15_coupling_enabled=True,
+                )
+            else:
+                sig_32 = self.signal_bank(hc, batch=batch, prev_alpha=prev_alpha, valid_row_w=w_row)
             # Overflow-safe midpoint-shifted LayerNorm carrying `eps` in original units:
             # preserves exact amplitude ~1.0 on high-offset low-spread rows (`[10001, 10003]`)
             # AND prevents `(1e20)^2` overflow!
@@ -1060,7 +1113,7 @@ class Arsenal32AttachmentHandle:
 def attach_massive_tool_arsenal_32_to_f4(
     model: nn.Module,
     *,
-    market: Literal["US", "CN"] = "US",
+    market: Literal["US", "CN", "CRYPTO"] = "US",
     top_k: int = 8,
     tool_rank: int = 16,
     gamma_init: float = 0.15,
@@ -1115,18 +1168,32 @@ def attach_massive_tool_arsenal_32_to_f4(
     )
     model.massive_tool_arsenal_32 = arsenal  # type: ignore[attr-defined]
 
-    step_batch_box: list[Mapping[str, Any] | None] = []
-    step_prev_box: list[Tensor | None] = []
-    step_outs: list[dict[str, Tensor]] = []
-    session_depth: list[int] = [0]
+    tls = threading.local()
+
+    def _tls_state() -> dict[str, Any]:
+        st_l: dict[str, Any] | None = getattr(tls, "state", None)
+        if st_l is None:
+            st_l = {"batch": None, "prev": None, "v15": False, "outs": [], "depth": 0}
+            tls.state = st_l
+        return st_l
+
+    def _resolve_v15_on(kw: Mapping[str, Any]) -> bool:
+        _vc = kw.get("v15_coupling")
+        if _vc is None:
+            return False
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import is_v15_coupling_active
+
+        return is_v15_coupling_active(_vc, kw.get("v15_context"))
 
     def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
         if not inputs or not isinstance(inputs[0], Tensor):
             return inputs
         h_in = inputs[0]
-        b_cur = step_batch_box[-1] if step_batch_box else None
-        pa_cur = step_prev_box[-1] if step_prev_box else None
-        in_session = session_depth[0] > 0
+        st_l = _tls_state()
+        b_cur = st_l["batch"]
+        pa_cur = st_l["prev"]
+        v15_on = bool(st_l["v15"])
+        in_session = int(st_l["depth"]) > 0
         a_res = arsenal(
             h_in,
             batch=b_cur,
@@ -1134,8 +1201,9 @@ def attach_massive_tool_arsenal_32_to_f4(
             update_balance_bias=True,
             update_domain_inertia=(not in_session),
             return_inertia_state=in_session,
+            v15_coupling_enabled=v15_on,
         )
-        step_outs.append(a_res)
+        st_l["outs"].append(a_res)
         return (a_res["h_arsenal"], *inputs[1:])
 
     hook_handle = head.register_forward_pre_hook(_head_pre_hook)
@@ -1232,8 +1300,9 @@ def attach_massive_tool_arsenal_32_to_f4(
         return out
 
     def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        is_outer = session_depth[0] == 0
-        session_depth[0] += 1
+        st_l = _tls_state()
+        is_outer = int(st_l["depth"]) == 0
+        st_l["depth"] = int(st_l["depth"]) + 1
         if is_outer:
             b_cur, s_cur = _extract_batch_state(args, kwargs)
             pa_cur = (
@@ -1244,28 +1313,29 @@ def attach_massive_tool_arsenal_32_to_f4(
                 )
                 else None
             )
-            step_batch_box.clear()
-            step_prev_box.clear()
-            step_outs.clear()
-            step_batch_box.append(b_cur)
-            step_prev_box.append(pa_cur)
+            st_l["batch"] = b_cur
+            st_l["prev"] = pa_cur
+            st_l["v15"] = _resolve_v15_on(kwargs)
+            st_l["outs"] = []
         try:
             out = orig_forward(*args, **kwargs)
-            return _finalize_out(out, step_outs) if is_outer else out
+            return _finalize_out(out, st_l["outs"]) if is_outer else out
         finally:
-            session_depth[0] -= 1
+            st_l["depth"] = int(st_l["depth"]) - 1
             if is_outer:
-                step_batch_box.clear()
-                step_prev_box.clear()
-                step_outs.clear()
+                st_l["batch"] = None
+                st_l["prev"] = None
+                st_l["v15"] = False
+                st_l["outs"] = []
 
     model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
 
     if callable(orig_forward_session):
 
         def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-            is_outer = session_depth[0] == 0
-            session_depth[0] += 1
+            st_l = _tls_state()
+            is_outer = int(st_l["depth"]) == 0
+            st_l["depth"] = int(st_l["depth"]) + 1
             if is_outer:
                 b_cur, s_cur = _extract_batch_state(args, kwargs)
                 pa_cur = (
@@ -1276,28 +1346,63 @@ def attach_massive_tool_arsenal_32_to_f4(
                     )
                     else None
                 )
-                step_batch_box.clear()
-                step_prev_box.clear()
-                step_outs.clear()
-                step_batch_box.append(b_cur)
-                step_prev_box.append(pa_cur)
+                st_l["batch"] = b_cur
+                st_l["prev"] = pa_cur
+                st_l["v15"] = _resolve_v15_on(kwargs)
+                st_l["outs"] = []
             try:
                 out = orig_forward_session(*args, **kwargs)
-                return _finalize_out(out, step_outs) if is_outer else out
+                return _finalize_out(out, st_l["outs"]) if is_outer else out
             finally:
-                session_depth[0] -= 1
+                st_l["depth"] = int(st_l["depth"]) - 1
                 if is_outer:
-                    step_batch_box.clear()
-                    step_prev_box.clear()
-                    step_outs.clear()
+                    st_l["batch"] = None
+                    st_l["prev"] = None
+                    st_l["v15"] = False
+                    st_l["outs"] = []
 
         model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
 
     if callable(orig_step_matured):
+        _orig_sm_sig = inspect.signature(orig_step_matured)
+        _orig_sm_has_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _orig_sm_sig.parameters.values()
+        )
+        _orig_sm_params = frozenset(_orig_sm_sig.parameters.keys())
+        _grpo_keys = (
+            "adv_std_floor",
+            "matured_at_ts_ns",
+            "decision_ts_ns",
+            "is_oof",
+            "require_matured",
+        )
 
         def _wrapped_step_matured(self_m: nn.Module, state: Any, *args: Any, **kwargs: Any) -> Any:
-            st_next = orig_step_matured(state, *args, **kwargs)
-            m_tgt = kwargs.get("matured_targets")
+            grpo_kw: dict[str, Any] = {}
+            call_kw = dict(kwargs)
+            for _k in _grpo_keys:
+                if _k in call_kw:
+                    grpo_kw[_k] = call_kw[_k]
+                    if not _orig_sm_has_varkw and _k not in _orig_sm_params:
+                        call_kw.pop(_k)
+            v15_on_sm = _resolve_v15_on(kwargs)
+            _raw_req = grpo_kw.get("require_matured")
+            eff_req = bool(v15_on_sm) if _raw_req is None else bool(_raw_req)
+            if v15_on_sm or eff_req or grpo_kw:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    validate_v15_dr_grpo_oof_and_maturity,
+                )
+
+                _raw_oof = grpo_kw.get("is_oof")
+                validate_v15_dr_grpo_oof_and_maturity(
+                    is_oof=True if _raw_oof is None else _raw_oof,
+                    matured_at_ts_ns=grpo_kw.get("matured_at_ts_ns"),
+                    decision_ts_ns=grpo_kw.get("decision_ts_ns"),
+                    require_matured=eff_req,
+                    adv_std_floor=grpo_kw.get("adv_std_floor", 0.005),
+                )
+            st_next = orig_step_matured(state, *args, **call_kw)
+            m_tgt = call_kw.get("matured_targets")
             if (
                 self_m.training
                 and isinstance(state, dict)
@@ -1305,7 +1410,11 @@ def attach_massive_tool_arsenal_32_to_f4(
                 and isinstance(m_tgt, Tensor)
             ):
                 y_1d = m_tgt[:, 0] if m_tgt.ndim >= 2 else m_tgt.reshape(-1)
-                arsenal.update_grpo_loto_prior(state["last_arsenal32_spec_alphas"], y_1d)
+                ars_call_kw = dict(grpo_kw)
+                ars_call_kw["require_matured"] = eff_req
+                arsenal.update_grpo_loto_prior(
+                    state["last_arsenal32_spec_alphas"], y_1d, **ars_call_kw
+                )
             return st_next
 
         model.step_matured = types.MethodType(_wrapped_step_matured, model)  # type: ignore[method-assign]

@@ -180,9 +180,7 @@ class ParamSpec:
             raise ValueError(f"ParamSpec.kind inválido: {self.kind!r}")
         if self.kind == "categorical":
             if not self.choices or len(self.choices) < 2:
-                raise ValueError(
-                    f"Parámetro categórico {self.name!r} requiere al menos 2 choices"
-                )
+                raise ValueError(f"Parámetro categórico {self.name!r} requiere al menos 2 choices")
         else:
             if self.low is None or self.high is None:
                 raise ValueError(f"Parámetro numérico {self.name!r} requiere low y high")
@@ -282,9 +280,7 @@ class SearchSpaceSpec:
                 assert p.low is not None and p.high is not None
                 fv = float(val)
                 if not math.isfinite(fv) or fv < float(p.low) - 1e-12 or fv > float(p.high) + 1e-12:
-                    raise ValueError(
-                        f"{p.name}={val!r} fuera del rango [{p.low}, {p.high}]"
-                    )
+                    raise ValueError(f"{p.name}={val!r} fuera del rango [{p.low}, {p.high}]")
                 out[p.name] = int(round(fv)) if p.kind == "int" else fv
         return out
 
@@ -547,12 +543,8 @@ def check_parameter_sensitivity_cliff(
                 ui, uj = sp_i.to_unit(center[sp_i.name]), sp_j.to_unit(center[sp_j.name])
                 for sign in (-1.0, 1.0):
                     cand = dict(center)
-                    cand[sp_i.name] = sp_i.from_unit(
-                        min(max(ui + sign * delta_frac, 0.0), 1.0)
-                    )
-                    cand[sp_j.name] = sp_j.from_unit(
-                        min(max(uj + sign * delta_frac, 0.0), 1.0)
-                    )
+                    cand[sp_i.name] = sp_i.from_unit(min(max(ui + sign * delta_frac, 0.0), 1.0))
+                    cand[sp_j.name] = sp_j.from_unit(min(max(uj + sign * delta_frac, 0.0), 1.0))
                     same_i = cand[sp_i.name] == center[sp_i.name]
                     same_j = cand[sp_j.name] == center[sp_j.name]
                     if same_i and same_j:
@@ -564,9 +556,7 @@ def check_parameter_sensitivity_cliff(
                     joint_scores.append(sc)
                     all_neighbor_scores.append(sc)
 
-    finite_all = np.asarray(
-        [s for s in all_neighbor_scores if math.isfinite(s)], dtype=np.float64
-    )
+    finite_all = np.asarray([s for s in all_neighbor_scores if math.isfinite(s)], dtype=np.float64)
     if len(finite_all) > 0 and math.isfinite(center_score):
         mean_nb = float(np.mean(finite_all))
         min_nb = float(np.min(finite_all))
@@ -961,11 +951,7 @@ class TPEHyperbandAutoTuner:
                 if isinstance(raw, Mapping):
                     score = float(raw["score"])
                     rets_raw = raw.get("returns")
-                    rets = (
-                        np.asarray(rets_raw, dtype=np.float64)
-                        if rets_raw is not None
-                        else None
-                    )
+                    rets = np.asarray(rets_raw, dtype=np.float64) if rets_raw is not None else None
                     metrics = dict(raw.get("metrics") or {})
                 else:
                     score = float(raw)
@@ -1016,9 +1002,7 @@ class TPEHyperbandAutoTuner:
         return self.summary()
 
     def _best_trial(self) -> TrialRecord | None:
-        completed = [
-            r for r in self._ledger if r.status == "completed" and r.score is not None
-        ]
+        completed = [r for r in self._ledger if r.status == "completed" and r.score is not None]
         pool = completed if completed else [r for r in self._ledger if r.score is not None]
         if not pool:
             return None
@@ -1089,9 +1073,7 @@ class TPEHyperbandAutoTuner:
         min_robustness_fraction: float = 0.60,
     ) -> dict[str, Any]:
         """Evalúa los mejores candidatos contra acantilados y rechaza picos frágiles."""
-        completed = [
-            r for r in self._ledger if r.status == "completed" and r.score is not None
-        ]
+        completed = [r for r in self._ledger if r.status == "completed" and r.score is not None]
         if not completed:
             raise ValueError("No existen ensayos completados para selección robusta")
         ranked = sorted(completed, key=lambda r: float(r.score), reverse=True)  # type: ignore[arg-type]
@@ -1114,9 +1096,7 @@ class TPEHyperbandAutoTuner:
 
         non_cliff = [(r, s) for r, s in evaluations if not s["is_cliff"]]
         pool = non_cliff if non_cliff else evaluations
-        chosen_rec, chosen_sens = max(
-            pool, key=lambda item: float(item[1]["plateau_score"])
-        )
+        chosen_rec, chosen_sens = max(pool, key=lambda item: float(item[1]["plateau_score"]))
         return dict(
             selected_trial_id=chosen_rec.trial_id,
             selected_params=dict(chosen_rec.params),
@@ -1152,18 +1132,14 @@ class TPEHyperbandAutoTuner:
             ):
                 for rec in self._ledger:
                     line = (
-                        json.dumps(
-                            rec.to_audit_dict(), sort_keys=True, separators=(",", ":")
-                        )
+                        json.dumps(rec.to_audit_dict(), sort_keys=True, separators=(",", ":"))
                         + "\n"
                     )
                     gz_fh.write(line.encode("utf-8"))
         else:
             with tmp.open("w", encoding="utf-8") as fh:
                 for rec in self._ledger:
-                    line = json.dumps(
-                        rec.to_audit_dict(), sort_keys=True, separators=(",", ":")
-                    )
+                    line = json.dumps(rec.to_audit_dict(), sort_keys=True, separators=(",", ":"))
                     fh.write(line + "\n")
         os.replace(tmp, out_path)
         return out_path
@@ -1413,9 +1389,7 @@ class OptimalFitController:
             and train_ic >= val_ic
         ):
             overfit_signals += 1
-            reasons.append(
-                f"rising_val_crps({val_crps:.5f} > {self.best_val_crps:.5f})"
-            )
+            reasons.append(f"rising_val_crps({val_crps:.5f} > {self.best_val_crps:.5f})")
 
         if (
             len(self._train_ic_history) >= 2
@@ -1428,9 +1402,7 @@ class OptimalFitController:
             reasons.append("diverging_train_up_val_down")
 
         if overfit_signals > 0:
-            actions.extend(
-                ["decay_lr", "bump_weight_decay", "early_stop_and_restore_top_k_soup"]
-            )
+            actions.extend(["decay_lr", "bump_weight_decay", "early_stop_and_restore_top_k_soup"])
             return "overfitting", reasons, actions
 
         # 2) Comprobar señales de SUBAJUSTE (underfitting)
@@ -1640,6 +1612,19 @@ def shrink_and_perturb(
     if perturb < 0.0:
         raise ValueError("perturb debe ser >= 0")
 
+    # V15 F2 sphere-manifold guard (before parameter loop -> zero in-loop syncs!)
+    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+        collect_v15_sphere_manifold_param_ids,
+    )
+
+    sphere_ids = collect_v15_sphere_manifold_param_ids(model)
+    if sphere_ids:
+        raise ValueError(
+            "F2_SPHERE_MANIFOLD_VIOLATION: Euclidean shrink_and_perturb is FORBIDDEN on "
+            f"F2 complex-phase sphere-manifold models ({len(sphere_ids)} protected params); "
+            "Euclidean contraction/noise breaks unit-circle ||z_k||_2 == 1.0."
+        )
+
     sq_before_by_dev: dict[torch.device, torch.Tensor] = {}
     sq_after_by_dev: dict[torch.device, torch.Tensor] = {}
     finite_by_dev: dict[torch.device, torch.Tensor] = {}
@@ -1706,9 +1691,11 @@ def shrink_and_perturb(
             (sq_after_by_dev[d].to(device=primary) for d in devs[1:]),
             sq_after_by_dev[primary],
         )
-        total_fin = torch.stack(
-            [finite_by_dev[d].to(device=primary) for d in devs]
-        ).all().to(dtype=torch.float64)
+        total_fin = (
+            torch.stack([finite_by_dev[d].to(device=primary) for d in devs])
+            .all()
+            .to(dtype=torch.float64)
+        )
         synced = torch.stack([total_sq_b, total_sq_a, total_fin]).cpu().tolist()
         sq_before = float(synced[0])
         sq_after = float(synced[1])
@@ -1920,13 +1907,36 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
         muon_lr_scale: float = 1.0,
         rms_match_adamw: bool = True,
         use_bf16_ns: bool = False,
+        strict_v15_fp32: bool = False,
     ) -> None:
-        if lr <= 0.0:
-            raise ValueError("lr debe ser > 0")
-        if not (0.0 <= momentum < 1.0):
+        if (
+            isinstance(lr, bool)
+            or not isinstance(lr, (int, float))
+            or not math.isfinite(float(lr))
+            or float(lr) <= 0.0
+        ):
+            raise ValueError("lr debe ser finito y > 0")
+        if (
+            isinstance(momentum, bool)
+            or not isinstance(momentum, (int, float))
+            or not math.isfinite(float(momentum))
+            or not (0.0 <= float(momentum) < 1.0)
+        ):
             raise ValueError("momentum debe pertenecer a [0, 1)")
-        if ns_steps < 1:
+        if isinstance(ns_steps, bool) or int(ns_steps) < 1:
             raise ValueError("ns_steps debe ser >= 1")
+        self.strict_v15_fp32: bool = bool(strict_v15_fp32)
+        if self.strict_v15_fp32:
+            if use_bf16_ns:
+                raise ValueError(
+                    "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer(use_bf16_ns=True) is forbidden "
+                    "under #1934 pure IEEE FP32/FP64 precision mandate"
+                )
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            assert_v15_strict_fp32_runtime(module=params if isinstance(params, nn.Module) else None)
 
         if isinstance(params, nn.Module):
             param_groups: Any = _partition_model_parameters(
@@ -1955,7 +1965,22 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
             step=0,
         )
         super().__init__(param_groups, defaults)
+        _c32 = getattr(torch, "complex32", None)
         for group in self.param_groups:
+            if self.strict_v15_fp32:
+                if bool(group.get("use_bf16_ns", False)):
+                    raise ValueError(
+                        "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer param_group "
+                        "use_bf16_ns=True is forbidden under #1934 pure IEEE FP32/FP64 mandate"
+                    )
+                for p in group["params"]:
+                    if (
+                        p.is_floating_point() and p.dtype not in (torch.float32, torch.float64)
+                    ) or (_c32 is not None and p.dtype == _c32):
+                        raise TypeError(
+                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer received "
+                            f"non-FP32/FP64 param dtype={p.dtype}"
+                        )
             if group.get("use_muon", False):
                 for p in group["params"]:
                     if p.ndim not in (2, 3):
@@ -1983,6 +2008,46 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], torch.Tensor] | None = None) -> torch.Tensor | None:
+        if bool(getattr(self, "strict_v15_fp32", False)):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            assert_v15_strict_fp32_runtime()
+            _c32 = getattr(torch, "complex32", None)
+            for group in self.param_groups:
+                if bool(group.get("use_bf16_ns", False)):
+                    raise ValueError(
+                        "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer param_group "
+                        "use_bf16_ns=True is forbidden under #1934 pure IEEE FP32/FP64 mandate"
+                    )
+                glr = group.get("lr")
+                if (
+                    isinstance(glr, bool)
+                    or not isinstance(glr, (int, float))
+                    or not math.isfinite(float(glr))
+                    or float(glr) <= 0.0
+                ):
+                    raise ValueError(f"lr debe ser finito y > 0; recibido {glr!r}")
+                for p in group["params"]:
+                    if (
+                        p.is_floating_point() and p.dtype not in (torch.float32, torch.float64)
+                    ) or (_c32 is not None and p.dtype == _c32):
+                        raise TypeError(
+                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer.step received "
+                            f"non-FP32/FP64 param dtype={p.dtype}"
+                        )
+                    if p.grad is not None and (
+                        (
+                            p.grad.is_floating_point()
+                            and p.grad.dtype not in (torch.float32, torch.float64)
+                        )
+                        or (_c32 is not None and p.grad.dtype == _c32)
+                    ):
+                        raise TypeError(
+                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer.step received "
+                            f"non-FP32/FP64 grad dtype={p.grad.dtype}"
+                        )
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -2028,9 +2093,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     torch._foreach_mul_(bufs_b, mom)
                     torch._foreach_add_(bufs_b, gs_b)
                     g_effs = (
-                        list(torch._foreach_add(gs_b, bufs_b, alpha=mom))
-                        if nesterov
-                        else bufs_b
+                        list(torch._foreach_add(gs_b, bufs_b, alpha=mom)) if nesterov else bufs_b
                     )
 
                     # Agrupar por forma matricial (rows, cols) para ortogonalización `torch.bmm`
@@ -2065,9 +2128,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                                 else:
                                     slices.append(t)
                                     counts.append(int(t.shape[0]))
-                            batched_in = (
-                                slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
-                            )
+                            batched_in = slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
                             batched_out = zeropower_via_newtonschulz5(
                                 batched_in, steps=ns_steps, use_bf16=use_bf16_ns
                             )
@@ -2078,9 +2139,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                             )
                             for idx, out_chunk in zip(idxs, split_outs, strict=True):
                                 orths[idx] = (
-                                    out_chunk.squeeze(0)
-                                    if g_effs[idx].ndim == 2
-                                    else out_chunk
+                                    out_chunk.squeeze(0) if g_effs[idx].ndim == 2 else out_chunk
                                 )
                                 alphas[idx] = alpha_val
 
@@ -2155,9 +2214,12 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     continue
                 group["step"] = max_step_in_group
 
-                for (_, calc_dt, same_dt, step_n), (ps_b, gs_b, avgs_b, sqs_b) in (
-                    adam_buckets.items()
-                ):
+                for (_, calc_dt, same_dt, step_n), (
+                    ps_b,
+                    gs_b,
+                    avgs_b,
+                    sqs_b,
+                ) in adam_buckets.items():
                     step_size = lr / (1.0 - (beta1**step_n))
                     bc2_sqrt = math.sqrt(1.0 - (beta2**step_n))
                     torch._foreach_mul_(avgs_b, beta1)
@@ -2341,9 +2403,7 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                     st["weight_sum"] = 0.0
                 p_step = int(st.get("step", 0)) + 1
                 st["step"] = p_step
-                sched = (
-                    min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
-                )
+                sched = min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
                 lr_t = lr * sched
                 weight = (lr_t**r_pow) if lr_t > 0.0 else 0.0
                 w_sum = float(st.get("weight_sum", 0.0)) + weight
@@ -2367,12 +2427,15 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
             group["step"] = max_step
             group["weight_sum"] = max_wsum
 
-            for (_, _, same_dt, p_step, w_sum), (ps_b, gs_b, ys_b, xs_b, zs_b, vs_b) in (
-                sf_buckets.items()
-            ):
-                sched = (
-                    min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
-                )
+            for (_, _, same_dt, p_step, w_sum), (
+                ps_b,
+                gs_b,
+                ys_b,
+                xs_b,
+                zs_b,
+                vs_b,
+            ) in sf_buckets.items():
+                sched = min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
                 lr_t = lr * sched
                 weight = (lr_t**r_pow) if lr_t > 0.0 else 0.0
                 ckp1 = (weight / w_sum) if w_sum > 0.0 else 0.0
@@ -2434,7 +2497,8 @@ def build_sota_optimizer(
         return build_optimizer(model, lr=lr, weight_decay=weight_decay, cfg=rt_cfg)
 
     if kind == "muon_hybrid":
-        use_bf16_ns = bool(cfg is not None and cfg.precision_mode == "bf16_amp")
+        # V15 #1934 + [ROI #4]: hard-lock pure IEEE FP32 Newton-Schulz (never BF16 NS!)
+        use_bf16_ns = False
         return MuonHybridOptimizer(
             model,
             lr=lr,
@@ -2445,6 +2509,7 @@ def build_sota_optimizer(
             muon_lr_scale=muon_lr_scale,
             rms_match_adamw=muon_rms_match_adamw,
             use_bf16_ns=use_bf16_ns,
+            strict_v15_fp32=True,
         )
 
     if kind == "schedule_free_adamw":
@@ -2457,9 +2522,7 @@ def build_sota_optimizer(
             router_lr_scale=router_lr_scale,
         )
 
-    raise ValueError(
-        f"optimizer_type inválido {optimizer_type!r}; válidos: {SOTA_OPTIMIZER_TYPES}"
-    )
+    raise ValueError(f"optimizer_type inválido {optimizer_type!r}; válidos: {SOTA_OPTIMIZER_TYPES}")
 
 
 # ---------------------------------------------------------------------------
@@ -2579,9 +2642,7 @@ def evaluate_rank_ensemble(
     """Evalúa Rank IC por semilla frente al ensemble por rangos y mide ganancia + diversidad."""
     y = _as_numpy_float64(targets)
     seeds_np = [_as_numpy_float64(p) for p in seed_predictions]
-    ens = rank_ensemble_predictions(
-        seeds_np, bounds=bounds, weights=weights, method=method
-    )
+    ens = rank_ensemble_predictions(seeds_np, bounds=bounds, weights=weights, method=method)
 
     def _mean_rank_ic(pred: np.ndarray) -> float:
         ics: list[float] = []

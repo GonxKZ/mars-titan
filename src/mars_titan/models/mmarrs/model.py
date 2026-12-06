@@ -63,7 +63,7 @@ from .neuro_brain_sota import (
     NeuroBrainConfig,
     build_neuro_brain_ablation,
 )
-from .neuromod_memory import DualAxisTitansMemory, NeuromodulatedTitansMemory
+from .neuromod_memory import _ASSET_ID_SENTINEL, DualAxisTitansMemory, NeuromodulatedTitansMemory
 from .tfm_catalog import TFM_VARIANT_ALIASES, TFM_VARIANT_CATALOG
 
 # Mapeo de los IDs canónicos de Familia 3 en `tfm_catalog.py` a `VARIATION_REGISTRY`
@@ -479,6 +479,7 @@ class MMARRSTitan(nn.Module):
         preserve_nonfinite: bool = False,
         present_row_mask: torch.Tensor | None = None,
         active_cols: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Higiene transversal sin syncs: canal dual [z, g_rank] v2 o rango gaussiano/zscore v1."""
         is_fin = torch.isfinite(x)
@@ -491,19 +492,62 @@ class MMARRSTitan(nn.Module):
         clean = torch.where(valid_mask, x, torch.zeros_like(x))
         if apply_gaussian_rank and self.config.use_dual_level_rank_input:
             clipped_z = torch.where(valid_mask, clean.clamp(-8.0, 8.0), torch.zeros_like(clean))
-            g_rank = gaussian_rank_features(
-                clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
-            )
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_gaussian_rank_features,
+                )
+
+                g_rank = fm8_partitioned_gaussian_rank_features(
+                    clean,
+                    fm8_partition_ids=fm8_partition_ids,
+                    mask=valid_mask,
+                    clip_val=8.0,
+                    active_cols=active_cols,
+                )
+            else:
+                g_rank = gaussian_rank_features(
+                    clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
+                )
             if preserve_nonfinite:
                 keep_nf = ((~is_fin) & row_m) if row_m is not None else (~is_fin)
                 clipped_z = torch.where(keep_nf, x, clipped_z)
             return torch.cat([clipped_z, g_rank], dim=-1)
         if apply_gaussian_rank and self.config.use_gaussian_ranks and clean.shape[0] >= 3:
-            clean = gaussian_rank_features(
-                clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
-            )
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_gaussian_rank_features,
+                )
+
+                clean = fm8_partitioned_gaussian_rank_features(
+                    clean,
+                    fm8_partition_ids=fm8_partition_ids,
+                    mask=valid_mask,
+                    clip_val=8.0,
+                    active_cols=active_cols,
+                )
+            else:
+                clean = gaussian_rank_features(
+                    clean, mask=valid_mask, clip_val=8.0, active_cols=active_cols
+                )
         elif self.config.use_fused_blackwell_kernels and clean.shape[0] >= 2:
-            clean = fused_cross_sectional_zscore_clip(clean, clip_val=8.0, use_triton=True)
+            if fm8_partition_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_zscore_clip,
+                )
+
+                _z_part = fm8_partitioned_zscore_clip(
+                    clean, fm8_partition_ids=fm8_partition_ids, mask=valid_mask, clip_val=8.0
+                )
+                _p_dev = fm8_partition_ids.to(device=clean.device)
+                _p_single = (_p_dev == _p_dev[0]).all()
+                _z_single = fused_cross_sectional_zscore_clip(
+                    torch.where(_p_single, clean, torch.zeros_like(clean)),
+                    clip_val=8.0,
+                    use_triton=True,
+                )
+                clean = torch.where(_p_single, _z_single, _z_part)
+            else:
+                clean = fused_cross_sectional_zscore_clip(clean, clip_val=8.0, use_triton=True)
             if row_m is not None:
                 clean = torch.where(valid_mask, clean, torch.zeros_like(clean))
         if preserve_nonfinite:
@@ -511,7 +555,10 @@ class MMARRSTitan(nn.Module):
         return clean
 
     def _encode_modalities(
-        self, batch: dict[str, torch.Tensor]
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Codifica las 5 modalidades + precios con aislamiento seguro ante ausentes."""
         prices_raw = batch["prices"]
@@ -536,11 +583,13 @@ class MMARRSTitan(nn.Module):
         # Preservar NaN en precios presentes (`SessionHealthGate`), aislando ausentes (`mask==0`)
         prices_t = prices_raw.to(device=device, dtype=dtype)
         prices_masked = torch.where(mask_bool[:, 0:1], prices_t, torch.zeros_like(prices_t))
+        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
         prices_in = self._preprocess_cross_section(
             prices_masked,
             apply_gaussian_rank=True,
             preserve_nonfinite=True,
             present_row_mask=mask_bool[:, 0] if c.use_dual_level_rank_input else None,
+            **pp_kw,
         )
         if isinstance(self.enc_fundamentals, ObservedSlotEncoder):
             f_raw = batch.get("fundamentals")
@@ -559,6 +608,7 @@ class MMARRSTitan(nn.Module):
                 fund_masked,
                 apply_gaussian_rank=True,
                 present_row_mask=mask_bool[:, 1],
+                **pp_kw,
             )
         # Macro es constante entre activos en la sesión -> NO aplicar rango gaussiano transversal
         if isinstance(self.enc_macro, ObservedSlotEncoder):
@@ -586,16 +636,54 @@ class MMARRSTitan(nn.Module):
         tokens = torch.where(mask_bool.unsqueeze(-1), tokens, torch.zeros_like(tokens))
         return tokens, mask, prices_in
 
+    def agc_excluded_param_ids(self) -> frozenset[int]:
+        """Return exact `id(param)` set for F4 cognitive router AGC exclusion."""
+        if self.cognitive_core is not None:
+            return self.cognitive_core.agc_excluded_param_ids()
+        return frozenset()
+
     def forward_session(
         self,
         batch: dict[str, torch.Tensor],
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Ejecuta una sesión completa de `N` activos (100% causal, cero host-syncs GPU)."""
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        v15_fm8_ids: torch.Tensor | None = None
+        if v15_active or v15_bridge_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                with_v15_context_fm8,
+            )
+
+            assert_v15_strict_fp32_runtime(batch["prices"], v15_factors, module=self, batch=batch)
+            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, batch)
+            if v15_active and v15_fm8_ids is not None:
+                v15_context = with_v15_context_fm8(v15_context, v15_fm8_ids)
         st: dict[str, object] = {} if state is None else dict(state)
-        mod_tokens, mod_mask, prices_in = self._encode_modalities(batch)
+        if v15_fm8_ids is not None:
+            mod_tokens, mod_mask, prices_in = self._encode_modalities(
+                batch, fm8_partition_ids=v15_fm8_ids
+            )
+        else:
+            mod_tokens, mod_mask, prices_in = self._encode_modalities(batch)
         n_assets = mod_tokens.shape[0]
         device, dtype = mod_tokens.device, mod_tokens.dtype
         c = self.config
@@ -612,10 +700,12 @@ class MMARRSTitan(nn.Module):
             p_cols = batch.get("physics_rank_cols")
             if not isinstance(p_cols, torch.Tensor):
                 p_cols = getattr(self, "_physics_rank_cols", None)
+            phys_kw = {"fm8_partition_ids": v15_fm8_ids} if v15_fm8_ids is not None else {}
             phys_in = self._preprocess_cross_section(
                 phys_raw.to(device=device, dtype=dtype),
                 apply_gaussian_rank=True,
                 active_cols=p_cols,
+                **phys_kw,
             )
         phys_emb = self.enc_physics(phys_in)
 
@@ -715,7 +805,26 @@ class MMARRSTitan(nn.Module):
         if self.enc_tabm_skip is not None:
             x0 = x0 + self.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))
         if c.use_fused_blackwell_kernels and n_assets >= 2:
-            x0 = x0 + 0.05 * fused_cross_sectional_zscore_clip(x0, clip_val=8.0, use_triton=True)
+            if v15_fm8_ids is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    fm8_partitioned_zscore_clip,
+                )
+
+                _z_part = fm8_partitioned_zscore_clip(
+                    x0, fm8_partition_ids=v15_fm8_ids, clip_val=8.0
+                )
+                _p_dev = v15_fm8_ids.to(device=x0.device)
+                _p_single = (_p_dev == _p_dev[0]).all()
+                _z_single = fused_cross_sectional_zscore_clip(
+                    torch.where(_p_single, x0, torch.zeros_like(x0)),
+                    clip_val=8.0,
+                    use_triton=True,
+                )
+                x0 = x0 + 0.05 * torch.where(_p_single, _z_single, _z_part)
+            else:
+                x0 = x0 + 0.05 * fused_cross_sectional_zscore_clip(
+                    x0, clip_val=8.0, use_triton=True
+                )
 
         x0_pre_mem = x0
 
@@ -747,9 +856,27 @@ class MMARRSTitan(nn.Module):
         weighted_ponder_loss: torch.Tensor | None = None
         cf_fragility_loss: torch.Tensor | None = None
         tool_aux_loss: torch.Tensor | None = None
+        v15_diag: dict[str, object] | None = None
         if self.cognitive_core is not None:
             reg_key_cog = self.regime_proj(regime_vec) if self.hrr_hopfield is not None else None
             cog_early_exit = True if enable_early_exit is None else bool(enable_early_exit)
+            v15_extra_kw: dict[str, object] = {}
+            if v15_active:
+                v15_extra_kw["v15_coupling"] = v15_coupling
+                v15_extra_kw["v15_context"] = v15_context
+            if v15_bridge_active:
+                v15_extra_kw["v15_factor_bridge"] = v15_factor_bridge
+                v15_extra_kw["v15_factors"] = v15_factors
+                v15_extra_kw["v15_factor_mask"] = v15_factor_mask
+                if "v15_context" not in v15_extra_kw:
+                    if v15_fm8_ids is not None:
+                        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                            with_v15_context_fm8,
+                        )
+
+                        v15_extra_kw["v15_context"] = with_v15_context_fm8(v15_context, v15_fm8_ids)
+                    elif v15_context is not None:
+                        v15_extra_kw["v15_context"] = v15_context
             if c.cognitive_use_context_engineer:
                 h_acc, step_hiddens, cog_diag = self.cognitive_core(
                     None,
@@ -770,6 +897,7 @@ class MMARRSTitan(nn.Module):
                     horizon_mask=horizon_mask,
                     cf_placebo_mode=c.cognitive_cf_placebo,
                     enable_early_exit=cog_early_exit,
+                    **v15_extra_kw,  # type: ignore[arg-type]
                 )
             else:
                 h_acc, step_hiddens, cog_diag = self.cognitive_core(
@@ -787,7 +915,10 @@ class MMARRSTitan(nn.Module):
                     horizon_mask=horizon_mask,
                     cf_placebo_mode=c.cognitive_cf_placebo,
                     enable_early_exit=cog_early_exit,
+                    **v15_extra_kw,  # type: ignore[arg-type]
                 )
+            if isinstance(cog_diag.get("v15_coupling"), dict):
+                v15_diag = cog_diag["v15_coupling"]  # type: ignore[assignment]
             # Integrar memoria Titans/HRR residual cuando ContextEngineer construyó anchor propio
             h_final = h_acc + 0.1 * (x0 - x0_pre_mem) if c.cognitive_use_context_engineer else h_acc
             if self.recursive_core is not None:
@@ -860,6 +991,25 @@ class MMARRSTitan(nn.Module):
                 cf_conflict = (
                     conflict_score if conflict_score is not None else batch.get("conflict_score")
                 )
+                v15_loop_kw: dict[str, object] = {}
+                if v15_active:
+                    v15_loop_kw["v15_coupling"] = v15_coupling
+                    v15_loop_kw["v15_context"] = v15_context
+                if v15_bridge_active:
+                    v15_loop_kw["v15_factor_bridge"] = v15_factor_bridge
+                    v15_loop_kw["v15_factors"] = v15_factors
+                    v15_loop_kw["v15_factor_mask"] = v15_factor_mask
+                    if "v15_context" not in v15_loop_kw:
+                        if v15_fm8_ids is not None:
+                            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                                with_v15_context_fm8,
+                            )
+
+                            v15_loop_kw["v15_context"] = with_v15_context_fm8(
+                                v15_context, v15_fm8_ids
+                            )
+                        elif v15_context is not None:
+                            v15_loop_kw["v15_context"] = v15_context
                 loop_out = self.recursive_core(
                     x0,
                     ctx,
@@ -875,7 +1025,10 @@ class MMARRSTitan(nn.Module):
                     placebo_context=placebo_ctx,
                     placebo_mode=c.cf_placebo_mode,
                     enable_early_exit=enable_early_exit,
+                    **v15_loop_kw,  # type: ignore[arg-type]
                 )
+                if isinstance(loop_out.get("v15_coupling"), dict):
+                    v15_diag = loop_out["v15_coupling"]  # type: ignore[assignment]
                 raw_pkl = loop_out.get("ponder_kl_loss")
                 if isinstance(raw_pkl, torch.Tensor):
                     ponder_kl_loss = raw_pkl
@@ -884,8 +1037,25 @@ class MMARRSTitan(nn.Module):
                 if isinstance(raw_cf_l, torch.Tensor):
                     cf_fragility_loss = raw_cf_l
             else:
+                x0_loop = x0
+                if v15_active:
+                    x0_loop, v15_diag = v15_coupling(x0_loop, context=v15_context)  # type: ignore[operator]
+                if v15_bridge_active:
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        apply_v15_optional_factor_bridge,
+                    )
+
+                    x0_loop = apply_v15_optional_factor_bridge(
+                        x0_loop,
+                        v15_factor_bridge,
+                        v15_factors,
+                        factor_mask=v15_factor_mask,
+                        fm8_partition_ids=v15_fm8_ids,
+                        preserve_phase_norm=False,
+                        strict_fp32=True,
+                    )
                 loop_out = self.recursive_core(
-                    x0,
+                    x0_loop,
                     ctx,
                     head=self.head,
                     verifier=self.verifier,
@@ -1045,6 +1215,8 @@ class MMARRSTitan(nn.Module):
             out["cf_fragility_loss"] = cf_fragility_loss
         if tool_aux_loss is not None:
             out["tool_aux_loss"] = tool_aux_loss
+        if v15_diag is not None:
+            out["v15_coupling"] = v15_diag
         return out
 
     def forward(
@@ -1053,9 +1225,31 @@ class MMARRSTitan(nn.Module):
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Delegación `nn.Module.forward` para `torch.compile(mode='default', dynamic=True)`."""
-        return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        if (
+            v15_coupling is None
+            and v15_context is None
+            and v15_factor_bridge is None
+            and v15_factors is None
+            and v15_factor_mask is None
+        ):
+            return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        return self.forward_session(
+            batch,
+            state=state,
+            enable_early_exit=enable_early_exit,
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
+            v15_factor_bridge=v15_factor_bridge,
+            v15_factors=v15_factors,
+            v15_factor_mask=v15_factor_mask,
+        )
 
     def _update_governor_on_device(self, ics_t: torch.Tensor) -> None:
         """Actualización Page-Hinkley/CUSUM 100% en dispositivo (cero `.cpu()/.numpy()`)."""
@@ -1098,16 +1292,65 @@ class MMARRSTitan(nn.Module):
         matured_ne: torch.Tensor | None = None,
         matured_preds: torch.Tensor | None = None,
         keep_grad: bool = False,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
     ) -> dict[str, object]:
         """Macro-bucle causal tras madurar etiquetas (soporta `keep_grad=True` para BPTT P0-2)."""
         st: dict[str, object] = {} if state is None else dict(state)
         use_grad = bool(keep_grad and self.training and torch.is_grad_enabled())
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_fm8_ids: torch.Tensor | None = None
+        v15_fm8_isolated = False
+        v15_all_frozen_t: torch.Tensor | None = None
+        v15_scalar_frozen = False
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                fm8_partitioned_zscore_clip,
+                resolve_v15_ttt_scales,
+            )
+
+            assert_v15_strict_fp32_runtime(
+                matured_targets,
+                matured_preds,
+                matured_ach,
+                matured_ne,
+                module=self,
+                batch=matured_batch,
+            )
+            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, matured_batch)
+            v15_fm8_isolated = v15_fm8_ids is not None
+            ks_on, _, _, frz_t, _ks_sig = resolve_v15_ttt_scales(
+                v15_coupling,
+                v15_context,
+                device=matured_targets.device,
+                dtype=torch.float32,
+                n_assets=int(matured_targets.shape[0]) if matured_targets.ndim >= 1 else None,
+                require_caller_clock=True,
+            )
+            if ks_on:
+                v15_all_frozen_t = frz_t.all() if frz_t.ndim > 0 else frz_t
+                v15_scalar_frozen = (
+                    _ks_sig is not None
+                    and not isinstance(_ks_sig.ttt_lr_scale, torch.Tensor)
+                    and float(_ks_sig.ttt_lr_scale) == 0.0
+                )
 
         x0_grad = st.pop("last_x0_grad", None)
         x0_ref = x0_grad if (use_grad and isinstance(x0_grad, torch.Tensor)) else st.get("last_x0")
         if not isinstance(x0_ref, torch.Tensor):
             with torch.set_grad_enabled(use_grad):
-                mod_tokens, mod_mask, _ = self._encode_modalities(matured_batch)
+                if v15_fm8_ids is not None:
+                    mod_tokens, mod_mask, _ = self._encode_modalities(
+                        matured_batch, fm8_partition_ids=v15_fm8_ids
+                    )
+                else:
+                    mod_tokens, mod_mask, _ = self._encode_modalities(matured_batch)
                 denom = mod_mask.sum(dim=1, keepdim=True).clamp_min(1.0)
                 mod_pooled = (mod_tokens * mod_mask.unsqueeze(-1)).sum(dim=1) / denom
                 phys_raw = matured_batch.get("physics_v4")
@@ -1123,10 +1366,17 @@ class MMARRSTitan(nn.Module):
                         else phys_z
                     )
                 else:
-                    phys_in = self._preprocess_cross_section(
-                        phys_raw.to(device=mod_tokens.device, dtype=mod_tokens.dtype),
-                        apply_gaussian_rank=True,
-                    )
+                    if v15_fm8_ids is not None:
+                        phys_in = self._preprocess_cross_section(
+                            phys_raw.to(device=mod_tokens.device, dtype=mod_tokens.dtype),
+                            apply_gaussian_rank=True,
+                            fm8_partition_ids=v15_fm8_ids,
+                        )
+                    else:
+                        phys_in = self._preprocess_cross_section(
+                            phys_raw.to(device=mod_tokens.device, dtype=mod_tokens.dtype),
+                            apply_gaussian_rank=True,
+                        )
                 x0_ref = self.fusion_norm(
                     self.fusion_proj(torch.cat([mod_pooled, self.enc_physics(phys_in)], dim=-1))
                 )
@@ -1146,12 +1396,40 @@ class MMARRSTitan(nn.Module):
             asset_ids = st["last_asset_ids"]  # type: ignore[assignment]
 
         # 1) Actualizar Memoria Titans Neuromodulada ACh/NE (CON gradientes si `keep_grad=True`!)
+        #    Bajo KillSwitch V15 `lr_scale == 0`, congela estado y buffers sin host-sync!
         if self.neuromod_memory is not None:
+            _prev_titans_raw = st.get("titans_state") if v15_all_frozen_t is not None else None
+            _prev_ne_ema = (
+                {
+                    k: st[k].detach().clone()
+                    for k in ("ne_ema_mean", "ne_ema_var", "ne_ema_steps", "last_ne_signal")
+                    if isinstance(st.get(k), torch.Tensor)
+                }
+                if v15_all_frozen_t is not None
+                else None
+            )
+            _prev_nm_bufs = (
+                [(b, b.detach().clone()) for _, b in self.neuromod_memory.named_buffers()]
+                if v15_all_frozen_t is not None
+                else None
+            )
             with torch.set_grad_enabled(use_grad):
                 ach = matured_ach if matured_ach is not None else matured_batch.get("ach_signal")
                 if ach is None:
-                    y_std = y_t.std().clamp_min(1e-4)
-                    ach = ((y_t - y_t.mean()).abs() / y_std).unsqueeze(-1)
+                    if v15_fm8_ids is not None:
+                        ach = (
+                            fm8_partitioned_zscore_clip(
+                                y_t,
+                                fm8_partition_ids=v15_fm8_ids,
+                                clip_val=1e6,
+                                eps=1e-4,
+                            )
+                            .abs()
+                            .unsqueeze(-1)
+                        )
+                    else:
+                        y_std = y_t.std().clamp_min(1e-4)
+                        ach = ((y_t - y_t.mean()).abs() / y_std).unsqueeze(-1)
                 ne_explicit = (
                     matured_ne if matured_ne is not None else matured_batch.get("ne_signal")
                 )
@@ -1164,55 +1442,74 @@ class MMARRSTitan(nn.Module):
                 # P0-2: target_encoder aprendido `nn.Linear(1, D)` en lugar de vector rango-1
                 hint = self.target_encoder(torch.clamp(y_t.unsqueeze(-1), -0.5, 0.5) * 10.0)
                 if isinstance(self.neuromod_memory, DualAxisTitansMemory):
-                    new_titans, titans_diag = self.neuromod_memory.update(
-                        x0_ref,
-                        st.get("titans_state"),  # type: ignore[arg-type]
-                        ach_signal=ach,
-                        ne_signal=ne_explicit,
-                        target_hint=hint,
-                        asset_ids=asset_ids,
-                        write_mask=y_fin_mask,
-                        quality_weights=matured_batch.get("liquidity_weights"),
-                        matured_error=err_vec,
-                    )
-                    if isinstance(new_titans.get("last_ne_signal"), torch.Tensor):
-                        st["last_ne_signal"] = new_titans["last_ne_signal"].detach()
+                    if v15_fm8_isolated:
+                        # P1-P2A-P3-3: DualAxisTitansMemory computes cross-asset Tukey weights,
+                        # shared M_mkt cohorts, and global matured_error.mean() — skip under FM-8!
+                        if isinstance(st.get("titans_state"), dict):
+                            new_titans = st["titans_state"]  # type: ignore[assignment]
+                        else:
+                            new_titans = self.neuromod_memory.init_state(
+                                int(x0_ref.shape[0]),
+                                device=device,
+                                dtype=dtype,
+                                asset_ids=asset_ids,
+                            )
+                        prev_diag = st.get("last_titans_diag")
+                        titans_diag = prev_diag if isinstance(prev_diag, dict) else {}
+                    else:
+                        new_titans, titans_diag = self.neuromod_memory.update(
+                            x0_ref,
+                            st.get("titans_state"),  # type: ignore[arg-type]
+                            ach_signal=ach,
+                            ne_signal=ne_explicit,
+                            target_hint=hint,
+                            asset_ids=asset_ids,
+                            write_mask=y_fin_mask,
+                            quality_weights=matured_batch.get("liquidity_weights"),
+                            matured_error=err_vec,
+                        )
+                        if isinstance(new_titans.get("last_ne_signal"), torch.Tensor):
+                            st["last_ne_signal"] = new_titans["last_ne_signal"].detach()
                 else:
                     if ne_explicit is None:
-                        # Pulso NE causal libre de escala vía EMA en estado (descongela ne_slow!)
-                        e_cur = err_vec.mean().detach().to(dtype=torch.float32)
-                        prev_mean = (
-                            st["ne_ema_mean"].detach().to(device=device, dtype=torch.float32)
-                            if isinstance(st.get("ne_ema_mean"), torch.Tensor)
-                            else e_cur
-                        )
-                        prev_var = (
-                            st["ne_ema_var"].detach().to(device=device, dtype=torch.float32)
-                            if isinstance(st.get("ne_ema_var"), torch.Tensor)
-                            else torch.full((), 1e-2, device=device, dtype=torch.float32)
-                        )
-                        prev_steps = (
-                            st["ne_ema_steps"].detach().to(device=device, dtype=torch.float32)
-                            if isinstance(st.get("ne_ema_steps"), torch.Tensor)
-                            else torch.zeros((), device=device, dtype=torch.float32)
-                        )
-                        raw_ne = torch.clamp(
-                            (e_cur - prev_mean) / (torch.sqrt(prev_var.clamp_min(1e-8)) + 1e-4),
-                            min=-4.0,
-                            max=4.0,
-                        )
-                        ne_val = torch.where(prev_steps > 0.5, raw_ne, torch.zeros_like(raw_ne))
-                        is_first = prev_steps < 0.5
-                        st["ne_ema_mean"] = torch.where(
-                            is_first, e_cur, 0.95 * prev_mean + 0.05 * e_cur
-                        ).detach()
-                        st["ne_ema_var"] = torch.where(
-                            is_first,
-                            prev_var,
-                            0.95 * prev_var + 0.05 * (e_cur - prev_mean).pow(2),
-                        ).detach()
-                        st["ne_ema_steps"] = (prev_steps + 1.0).detach()
-                        ne_for_upd = ne_val.to(dtype=dtype).unsqueeze(0)
+                        if v15_fm8_isolated:
+                            ne_val = torch.zeros((), device=device, dtype=torch.float32)
+                            ne_for_upd = torch.zeros((1,), device=device, dtype=dtype)
+                        else:
+                            # Pulso NE causal libre de escala vía EMA en estado (ne_slow)
+                            e_cur = err_vec.mean().detach().to(dtype=torch.float32)
+                            prev_mean = (
+                                st["ne_ema_mean"].detach().to(device=device, dtype=torch.float32)
+                                if isinstance(st.get("ne_ema_mean"), torch.Tensor)
+                                else e_cur
+                            )
+                            prev_var = (
+                                st["ne_ema_var"].detach().to(device=device, dtype=torch.float32)
+                                if isinstance(st.get("ne_ema_var"), torch.Tensor)
+                                else torch.full((), 1e-2, device=device, dtype=torch.float32)
+                            )
+                            prev_steps = (
+                                st["ne_ema_steps"].detach().to(device=device, dtype=torch.float32)
+                                if isinstance(st.get("ne_ema_steps"), torch.Tensor)
+                                else torch.zeros((), device=device, dtype=torch.float32)
+                            )
+                            raw_ne = torch.clamp(
+                                (e_cur - prev_mean) / (torch.sqrt(prev_var.clamp_min(1e-8)) + 1e-4),
+                                min=-4.0,
+                                max=4.0,
+                            )
+                            ne_val = torch.where(prev_steps > 0.5, raw_ne, torch.zeros_like(raw_ne))
+                            is_first = prev_steps < 0.5
+                            st["ne_ema_mean"] = torch.where(
+                                is_first, e_cur, 0.95 * prev_mean + 0.05 * e_cur
+                            ).detach()
+                            st["ne_ema_var"] = torch.where(
+                                is_first,
+                                prev_var,
+                                0.95 * prev_var + 0.05 * (e_cur - prev_mean).pow(2),
+                            ).detach()
+                            st["ne_ema_steps"] = (prev_steps + 1.0).detach()
+                            ne_for_upd = ne_val.to(dtype=dtype).unsqueeze(0)
                     else:
                         ne_for_upd = ne_explicit
                         ne_val = ne_explicit.detach().to(device=device, dtype=torch.float32).mean()
@@ -1225,15 +1522,107 @@ class MMARRSTitan(nn.Module):
                         target_hint=hint,
                         asset_ids=asset_ids,
                     )
-                st["titans_state"] = (
+                _cand_titans = (
                     new_titans if use_grad else NeuromodulatedTitansMemory.detach_state(new_titans)
                 )
+                if v15_scalar_frozen and isinstance(_prev_titans_raw, dict):
+                    _cand_titans = _prev_titans_raw
+                elif v15_all_frozen_t is not None:
+                    if isinstance(_prev_titans_raw, dict) and isinstance(_cand_titans, dict):
+                        _merged_t: dict[str, object] = {}
+                        for _tk, _tv in _cand_titans.items():
+                            _ov = _prev_titans_raw.get(_tk)
+                            if (
+                                isinstance(_tv, torch.Tensor)
+                                and isinstance(_ov, torch.Tensor)
+                                and _tv.shape == _ov.shape
+                            ):
+                                _merged_t[_tk] = torch.where(
+                                    v15_all_frozen_t.to(device=_tv.device),
+                                    _ov.to(device=_tv.device, dtype=_tv.dtype),
+                                    _tv,
+                                )
+                            elif isinstance(_tv, torch.Tensor) and isinstance(_ov, torch.Tensor):
+                                _n_old = int(_ov.shape[0])
+                                if (
+                                    _tv.ndim == _ov.ndim
+                                    and _tv.shape[1:] == _ov.shape[1:]
+                                    and int(_tv.shape[0]) >= _n_old
+                                ):
+                                    _pad_ov = (
+                                        torch.full_like(_tv, _ASSET_ID_SENTINEL)
+                                        if _tk == "asset_ids"
+                                        else torch.zeros_like(_tv)
+                                    )
+                                    _pad_ov[:_n_old] = _ov.to(device=_tv.device, dtype=_tv.dtype)
+                                    _merged_t[_tk] = torch.where(
+                                        v15_all_frozen_t.to(device=_tv.device), _pad_ov, _tv
+                                    )
+                                else:
+                                    _merged_t[_tk] = _tv
+                            else:
+                                _merged_t[_tk] = _tv
+                        _cand_titans = _merged_t
+                    elif _prev_titans_raw is None and isinstance(_cand_titans, dict):
+                        _zero_t: dict[str, object] = {}
+                        for _tk, _tv in _cand_titans.items():
+                            if isinstance(_tv, torch.Tensor) and _tv.is_floating_point():
+                                _cold_val = (
+                                    torch.full_like(_tv, 1e-2)
+                                    if _tk == "ne_ema_var"
+                                    else torch.zeros_like(_tv)
+                                )
+                                _zero_t[_tk] = torch.where(
+                                    v15_all_frozen_t.to(device=_tv.device),
+                                    _cold_val,
+                                    _tv,
+                                )
+                            elif isinstance(_tv, torch.Tensor) and _tk in (
+                                "table_step",
+                                "steps",
+                                "asset_lru_step",
+                                "asset_last_seen",
+                            ):
+                                _zero_t[_tk] = torch.where(
+                                    v15_all_frozen_t.to(device=_tv.device),
+                                    torch.zeros_like(_tv),
+                                    _tv,
+                                )
+                            else:
+                                _zero_t[_tk] = _tv
+                        _cand_titans = _zero_t
+                if v15_all_frozen_t is not None:
+                    if _prev_ne_ema is not None:
+                        for _nk in ("ne_ema_mean", "ne_ema_var", "ne_ema_steps", "last_ne_signal"):
+                            _cur_nv = st.get(_nk)
+                            if isinstance(_cur_nv, torch.Tensor):
+                                if v15_scalar_frozen and _nk not in _prev_ne_ema:
+                                    st.pop(_nk, None)
+                                else:
+                                    _default_nv = (
+                                        torch.full_like(_cur_nv, 1e-2)
+                                        if _nk == "ne_ema_var"
+                                        else torch.zeros_like(_cur_nv)
+                                    )
+                                    _old_nv = _prev_ne_ema.get(_nk, _default_nv)
+                                    st[_nk] = torch.where(
+                                        v15_all_frozen_t.to(device=_cur_nv.device),
+                                        _old_nv.to(device=_cur_nv.device, dtype=_cur_nv.dtype),
+                                        _cur_nv,
+                                    ).detach()
+                    if _prev_nm_bufs is not None:
+                        with torch.no_grad():
+                            for _nb, _np in _prev_nm_bufs:
+                                _nb.copy_(
+                                    torch.where(v15_all_frozen_t.to(device=_nb.device), _np, _nb)
+                                )
+                st["titans_state"] = _cand_titans
                 st["last_titans_diag"] = titans_diag
 
         with torch.no_grad():
             x0_det = x0_ref.detach()
-            # 2) Almacenar prototipos maduros en Memoria HRR-Modern-Hopfield (P0-2)
-            if self.hrr_hopfield is not None:
+            # 2) Almacenar prototipos maduros en Memoria HRR-Modern-Hopfield (omitido bajo FM-8!)
+            if self.hrr_hopfield is not None and not v15_fm8_isolated:
                 reg_vec = st.get("last_regime_vec")
                 reg_key = (
                     self.regime_proj(reg_vec.to(device=device, dtype=dtype))
@@ -1241,31 +1630,74 @@ class MMARRSTitan(nn.Module):
                     else None
                 )
                 val_mem = x0_det * (1.0 + torch.tanh(y_t.unsqueeze(-1) * 20.0))
+                _hrr_prev_m = (
+                    [(b, b.detach().clone()) for _, b in self.hrr_hopfield.named_buffers()]
+                    if v15_all_frozen_t is not None
+                    else None
+                )
+                _prev_hrr_slots = st.get("hrr_slots_used") if v15_all_frozen_t is not None else None
                 slots_used = self.hrr_hopfield.store(
                     x0_det,
                     val_mem,
                     regime_key=reg_key,
                     return_signal=y_t,
                 )
+                if _hrr_prev_m is not None and v15_all_frozen_t is not None:
+                    for _hb, _hp in _hrr_prev_m:
+                        _hb.copy_(torch.where(v15_all_frozen_t.to(device=_hb.device), _hp, _hb))
+                    if isinstance(slots_used, torch.Tensor):
+                        _old_hs = (
+                            _prev_hrr_slots.to(device=slots_used.device, dtype=slots_used.dtype)
+                            if isinstance(_prev_hrr_slots, torch.Tensor)
+                            else torch.full_like(
+                                slots_used,
+                                int(_prev_hrr_slots)
+                                if isinstance(_prev_hrr_slots, (int, float))
+                                else 0,
+                            )
+                        )
+                        slots_used = torch.where(
+                            v15_all_frozen_t.to(device=slots_used.device), _old_hs, slots_used
+                        )
+                    elif v15_scalar_frozen:
+                        slots_used = _prev_hrr_slots if _prev_hrr_slots is not None else 0
                 st["hrr_slots_used"] = slots_used
 
-            # 3) Actualizar precisiones Pi_l acotadas <= 1.0 (cero `.item()`, P1-3)
-            if self.recursive_core is not None and matured_preds is not None:
+            # 3) Actualizar precisiones Pi_l acotadas <= 1.0 (omitido bajo FM-8 aislado!)
+            if (
+                self.recursive_core is not None
+                and matured_preds is not None
+                and not v15_fm8_isolated
+            ):
                 p_m = matured_preds.detach().to(device=device, dtype=dtype)
                 p1 = p_m[:, 0] if p_m.ndim == 2 else p_m
                 err_scale = (y_t - p1).abs().mean()
                 pi_target = torch.clamp(0.02 / err_scale.clamp_min(0.005), min=0.25, max=1.0)
                 lp = self.recursive_core.layer_precision
-                lp.mul_(0.9).add_(0.1 * pi_target.to(device=lp.device, dtype=lp.dtype))
-                lp.clamp_(min=0.25, max=1.0)
+                next_lp = (lp * 0.9 + 0.1 * pi_target.to(device=lp.device, dtype=lp.dtype)).clamp(
+                    min=0.25, max=1.0
+                )
+                if v15_all_frozen_t is not None:
+                    next_lp = torch.where(v15_all_frozen_t.to(device=lp.device), lp, next_lp)
+                lp.copy_(next_lp)
 
-            # 4) Sesgos de equilibrio Aux-Loss-Free estrictamente en `train()` (P1-3 + F3 v2)
+            # 4) Sesgos de equilibrio Aux-Loss-Free estrictamente en `train()` (omitido bajo FM-8!)
             if (
                 self.training
                 and self.recursive_core is not None
                 and self.config.use_moe
                 and self.config.moe_mode in ("soft", "sparsemax")
+                and not v15_fm8_isolated
             ):
+                _rc_bb_prev = (
+                    [
+                        (b, b.detach().clone())
+                        for n, b in self.recursive_core.named_buffers()
+                        if "balance_bias" in n
+                    ]
+                    if v15_all_frozen_t is not None
+                    else None
+                )
                 loads_list = st.get("last_expert_loads") or []
                 if hasattr(self.recursive_core, "update_balance_biases"):
                     self.recursive_core.update_balance_biases(loads_list, lr=0.05)  # type: ignore[arg-type]
@@ -1275,25 +1707,41 @@ class MMARRSTitan(nn.Module):
                     ):
                         if hasattr(blk, "update_balance_bias"):
                             blk.update_balance_bias(loads, lr=0.05)
+                if _rc_bb_prev is not None and v15_all_frozen_t is not None:
+                    for _bb, _bp in _rc_bb_prev:
+                        _bb.copy_(torch.where(v15_all_frozen_t.to(device=_bb.device), _bp, _bb))
 
-            # 4b) Sesgo DeepSeek-V3 + calendario coseno del ToolRouter (Familia 4, solo en train()!)
+            # 4b) Sesgo DeepSeek-V3 + calendario coseno del ToolRouter (omitido bajo FM-8!)
             if (
                 self.training
                 and self.cognitive_core is not None
                 and self.config.cognitive_tool_mode in ("soft", "sparsemax")
+                and not v15_fm8_isolated
             ):
+                _tr_prev = (
+                    [
+                        (b, b.detach().clone())
+                        for _, b in self.cognitive_core.tool_router.named_buffers()
+                    ]
+                    if v15_all_frozen_t is not None
+                    else None
+                )
                 tool_loads = st.get("last_tool_loads")
                 if isinstance(tool_loads, torch.Tensor):
                     self.cognitive_core.tool_router.update_balance_bias(tool_loads, lr=0.05)
                 self.cognitive_core.step_router_schedule(1)
+                if _tr_prev is not None and v15_all_frozen_t is not None:
+                    for _tb, _tp in _tr_prev:
+                        _tb.copy_(torch.where(v15_all_frozen_t.to(device=_tb.device), _tp, _tb))
 
-            # 5) Gobernador Metacognitivo A5–A8 en dispositivo (cero sync en GPU!)
+            # 5) Gobernador Metacognitivo A5–A8 en dispositivo (omitido bajo FM-8 aislado!)
             spec_raw = st.get("last_specialist_preds")
             if (
                 self.agent_governor is not None
                 and isinstance(spec_raw, torch.Tensor)
                 and spec_raw.shape[0] == y_t.shape[0]
                 and y_t.shape[0] >= 5
+                and not v15_fm8_isolated
             ):
                 spec_f = spec_raw.to(device=device, dtype=torch.float32)
                 y_f = y_t.to(dtype=torch.float32)
@@ -1308,8 +1756,35 @@ class MMARRSTitan(nn.Module):
                     (sc * yc.unsqueeze(-1)).sum(dim=0) / denom,
                     torch.zeros_like(s_norm),
                 )
-                st["last_specialist_ics"] = ics_t
+                if v15_all_frozen_t is not None:
+                    _prev_ics = st.get("last_specialist_ics")
+                    if isinstance(_prev_ics, torch.Tensor) and _prev_ics.shape == ics_t.shape:
+                        st["last_specialist_ics"] = torch.where(
+                            v15_all_frozen_t.to(device=ics_t.device),
+                            _prev_ics.to(device=ics_t.device, dtype=ics_t.dtype),
+                            ics_t,
+                        )
+                    elif not v15_scalar_frozen:
+                        st["last_specialist_ics"] = torch.where(
+                            v15_all_frozen_t.to(device=ics_t.device),
+                            torch.zeros_like(ics_t),
+                            ics_t,
+                        )
+                else:
+                    st["last_specialist_ics"] = ics_t
+                _gov_prev = (
+                    [
+                        (b, b.detach().clone())
+                        for n, b in self.named_buffers(recurse=False)
+                        if n.startswith("_gov_")
+                    ]
+                    if v15_all_frozen_t is not None
+                    else None
+                )
                 self._update_governor_on_device(ics_t)
+                if _gov_prev is not None and v15_all_frozen_t is not None:
+                    for _gb, _gp in _gov_prev:
+                        _gb.copy_(torch.where(v15_all_frozen_t.to(device=_gb.device), _gp, _gb))
 
         cur_ms = st.get("matured_steps", 0)
         st["matured_steps"] = (

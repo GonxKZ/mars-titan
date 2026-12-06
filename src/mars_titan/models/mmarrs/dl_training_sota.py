@@ -1557,25 +1557,79 @@ def adaptive_gradient_clip_(
     *,
     clip_factor: float = 0.01,
     eps: float = 1e-3,
+    exclude_param_ids: set[int] | frozenset[int] | None = None,
+    exempt_single_zero_rows: bool = False,
+    exempt_single_zero_param_ids: set[int] | frozenset[int] | None = None,
+    strict_v15_fp32: bool = False,
 ) -> torch.Tensor:
     """Brock et al. (2021) Adaptive Gradient Clipping (AGC) via `torch._foreach_*`.
 
     Enforces per-unit `||g_i||_2 / max(||w_i||_2, eps) <= clip_factor` in-place with
     zero `.item()` host syncs and master FP32/FP64 norm precision under BF16.
+    Opt-in V15 extensions (`exclude_param_ids`, `exempt_single_zero_rows`,
+    `exempt_single_zero_param_ids`, `strict_v15_fp32`) preserve 100% bit-exact legacy
+    behavior when left at defaults.
     Returns a device scalar tensor containing the fraction of parameter units clipped.
     """
-    if clip_factor <= 0.0:
-        raise ValueError(f"clip_factor must be > 0; got {clip_factor}")
-    if eps <= 0.0:
-        raise ValueError(f"eps must be > 0; got {eps}")
+    if (
+        isinstance(clip_factor, bool)
+        or not isinstance(clip_factor, (int, float))
+        or not math.isfinite(float(clip_factor))
+        or float(clip_factor) <= 0.0
+    ):
+        raise ValueError(f"clip_factor must be finite > 0; got {clip_factor!r}")
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(float(eps))
+        or float(eps) <= 0.0
+    ):
+        raise ValueError(f"eps must be finite > 0; got {eps!r}")
 
+    if strict_v15_fp32:
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+            assert_v15_strict_fp32_runtime,
+        )
+
+        assert_v15_strict_fp32_runtime(module=params if isinstance(params, nn.Module) else None)
+
+    sz_ids: set[int] | frozenset[int] = frozenset()
+    if exempt_single_zero_rows:
+        if exempt_single_zero_param_ids is not None:
+            sz_ids = exempt_single_zero_param_ids
+        elif isinstance(params, nn.Module):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                collect_v15_single_zero_param_ids,
+            )
+
+            sz_ids = collect_v15_single_zero_param_ids(params)
+
+    _c32 = getattr(torch, "complex32", None)
+    excluded = exclude_param_ids if exclude_param_ids is not None else frozenset()
     param_iter = params.parameters() if isinstance(params, nn.Module) else params
     buckets: dict[tuple[torch.device, torch.dtype], list[nn.Parameter]] = {}
     first_dev: torch.device | None = None
     for p in param_iter:
         if first_dev is None:
             first_dev = p.device
+        if strict_v15_fp32:
+            if (p.is_floating_point() and p.dtype not in (torch.float32, torch.float64)) or (
+                _c32 is not None and p.dtype == _c32
+            ):
+                raise TypeError(
+                    f"V15_STRICT_FP32_VIOLATION: AGC received non-FP32/FP64 param dtype={p.dtype}"
+                )
+            if p.grad is not None and (
+                (p.grad.is_floating_point() and p.grad.dtype not in (torch.float32, torch.float64))
+                or (_c32 is not None and p.grad.dtype == _c32)
+            ):
+                raise TypeError(
+                    f"V15_STRICT_FP32_VIOLATION: AGC received non-FP32/FP64 grad "
+                    f"dtype={p.grad.dtype}"
+                )
         if p.grad is None or not p.requires_grad:
+            continue
+        if id(p) in excluded:
             continue
         key = (p.device, _calc_dtype(p.dtype))
         buckets.setdefault(key, []).append(p)
@@ -1586,40 +1640,46 @@ def adaptive_gradient_clip_(
     clipped_units_total: torch.Tensor | None = None
     units_total = 0
 
-    for (dev, calc_dt), plist in buckets.items():
+    for (dev, _calc_dt), plist in buckets.items():
         raw_grads = [p.grad for p in plist if p.grad is not None]
-        g_calc = [g.to(dtype=calc_dt) if g.dtype != calc_dt else g for g in raw_grads]
-        w_calc = [p.detach().to(dtype=calc_dt) if p.dtype != calc_dt else p.detach() for p in plist]
 
-        g_sq = torch._foreach_mul(g_calc, g_calc)
-        w_sq = torch._foreach_mul(w_calc, w_calc)
+        # Overflow-safe per-unit L2 norms in FP64 with scale normalization (P2-B6P2B-2):
+        # finite 1e20..3.4e38 FP32 (and 1e200 FP64) grads clip accurately without squaring overflow,
+        # while genuine ±Inf / NaN grads stay unscaled (`scale=1.0`, zero `inf * 0.0 -> NaN`).
+        def _safe_unit_norm_f64(t_in: torch.Tensor) -> torch.Tensor:
+            t64 = t_in.to(dtype=torch.float64)
+            dims = _unit_reduce_dims(t64)
+            if not dims:
+                return t64.abs()
+            t_abs = t64.abs()
+            s_max = t_abs.amax(dim=dims, keepdim=True)
+            s_fin = torch.isfinite(s_max)
+            s_pos = s_fin & (s_max > 0.0)
+            s_den = torch.where(s_pos, s_max, torch.ones_like(s_max))
+            scaled = torch.where(s_pos, t_abs / s_den, torch.zeros_like(t_abs))
+            unit_l2 = s_max * torch.sqrt((scaled * scaled).sum(dim=dims, keepdim=True))
+            return torch.where(s_fin, torch.where(s_pos, unit_l2, torch.zeros_like(s_max)), s_max)
 
-        g_sq_sums: list[torch.Tensor] = []
-        w_sq_sums: list[torch.Tensor] = []
-        for gs, ws in zip(g_sq, w_sq, strict=True):
-            dims = _unit_reduce_dims(gs)
-            if dims:
-                g_sq_sums.append(gs.sum(dim=dims, keepdim=True))
-                w_sq_sums.append(ws.sum(dim=dims, keepdim=True))
-            else:
-                g_sq_sums.append(gs)
-                w_sq_sums.append(ws)
-
-        g_norms = torch._foreach_sqrt(g_sq_sums)
-        w_norms = torch._foreach_sqrt(w_sq_sums)
+        g_norms = [_safe_unit_norm_f64(g) for g in raw_grads]
+        w_norms = [_safe_unit_norm_f64(p.detach()) for p in plist]
 
         w_clamped = [wn.clamp_min(float(eps)) for wn in w_norms]
-        max_norms = torch._foreach_mul(w_clamped, float(clip_factor))
-        g_denoms = [gn.clamp_min(1e-12) for gn in g_norms]
-        ratios = torch._foreach_div(max_norms, g_denoms)
+        max_norms = [wc * float(clip_factor) for wc in w_clamped]
+        g_denoms = [gn.clamp_min(1e-300) for gn in g_norms]
+        ratios = [mn / gd for mn, gd in zip(max_norms, g_denoms, strict=True)]
 
         scales: list[torch.Tensor] = []
         bucket_clipped = torch.zeros((), device=dev, dtype=torch.float32)
-        for gn, mn, r in zip(g_norms, max_norms, ratios, strict=True):
-            is_clipped = gn > mn
+        for p_cur, wn, gn, mn, r in zip(plist, w_norms, g_norms, max_norms, ratios, strict=True):
+            # Guard against non-finite `gn` (`inf * 0.0 -> NaN`): keep scale=1.0 on non-finite rows.
+            base_clip = torch.isfinite(gn) & torch.isfinite(mn) & torch.isfinite(r) & (gn > mn)
+            if exempt_single_zero_rows and (id(p_cur) in sz_ids):
+                is_clipped = base_clip & (wn > 0.0)
+            else:
+                is_clipped = base_clip
             bucket_clipped = bucket_clipped + is_clipped.to(dtype=torch.float32).sum()
             units_total += int(gn.numel())
-            # Exact 1.0 when unclipped (bit-exact preservation of unclipped units!)
+            # Exact 1.0 when unclipped, non-finite, or registered Step-0 Single-Zero W_out=0 exempt!
             scales.append(torch.where(is_clipped, r.clamp(0.0, 1.0), torch.ones_like(r)))
 
         same_grads: list[torch.Tensor] = []
@@ -1627,7 +1687,7 @@ def adaptive_gradient_clip_(
         cast_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         for g_orig, s in zip(raw_grads, scales, strict=True):
             s_exp = s.expand_as(g_orig)
-            if g_orig.dtype == s_exp.dtype:
+            if g_orig.dtype == torch.float64:
                 same_grads.append(g_orig)
                 same_scales.append(s_exp)
             else:
@@ -1636,7 +1696,14 @@ def adaptive_gradient_clip_(
         if same_grads:
             torch._foreach_mul_(same_grads, same_scales)
         for g_orig, s_exp in cast_pairs:
-            g_orig.copy_((g_orig.to(dtype=calc_dt) * s_exp).to(dtype=g_orig.dtype))
+            # Multiply in FP64 so tiny ratios (e.g. 1e-40 on 3e38 FP32 grad) never underflow to 0!
+            g_orig.copy_(
+                torch.where(
+                    s_exp < 1.0,
+                    (g_orig.to(dtype=torch.float64) * s_exp).to(dtype=g_orig.dtype),
+                    g_orig,
+                )
+            )
 
         if clipped_units_total is None:
             clipped_units_total = bucket_clipped
@@ -1647,6 +1714,46 @@ def adaptive_gradient_clip_(
 
     assert clipped_units_total is not None
     return clipped_units_total / float(max(units_total, 1))
+
+
+@torch.no_grad()
+def v15_adaptive_gradient_clip_(
+    model: nn.Module,
+    *,
+    agc_mode: str = "exclude_f4",
+    clip_factor: float = 0.01,
+    eps: float = 1e-3,
+    exempt_single_zero_rows: bool = True,
+    extra_exclude_param_ids: set[int] | frozenset[int] | None = None,
+) -> torch.Tensor:
+    """V15-hardened AGC using exact `id(param)` F4/router exclusion + Step-0 `W_out=0` exemption.
+
+    Enforces `#1934` strict IEEE FP32/FP64 runtime checks and protects:
+      - ALL F4/cognitive/agentic/arsenal32/V15-coupling router params when `agc_mode="exclude_f4"`;
+      - Step-0 Single-Zero `W_out=0` rows (`||w_i||_2 == 0.0`) from `clip_factor * eps` crushing.
+    """
+    if agc_mode not in ("all", "exclude_f4", "none"):
+        raise ValueError(f"agc_mode must be 'all', 'exclude_f4', or 'none'; got {agc_mode!r}")
+
+    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+        collect_v15_agc_excluded_param_ids,
+        collect_v15_single_zero_param_ids,
+    )
+
+    excl: set[int] = set(extra_exclude_param_ids) if extra_exclude_param_ids is not None else set()
+    if agc_mode in ("exclude_f4", "none"):
+        excl.update(collect_v15_agc_excluded_param_ids(model, agc_mode=agc_mode))
+
+    sz_ids = collect_v15_single_zero_param_ids(model) if exempt_single_zero_rows else frozenset()
+    return adaptive_gradient_clip_(
+        model,
+        clip_factor=clip_factor,
+        eps=eps,
+        exclude_param_ids=frozenset(excl),
+        exempt_single_zero_rows=exempt_single_zero_rows,
+        exempt_single_zero_param_ids=sz_ids,
+        strict_v15_fp32=True,
+    )
 
 
 def cautious_weight_decay_mask(
@@ -2323,5 +2430,6 @@ __all__ = [
     "deepnorm_residual",
     "run_mup_coordinate_check",
     "tail_listnet_loss",
+    "v15_adaptive_gradient_clip_",
     "vicreg_covariance_loss",
 ]

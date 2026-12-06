@@ -248,6 +248,8 @@ class CrossScaleResonanceGate(nn.Module):
             self.lead_lag_phi_hemi = nn.Parameter(
                 torch.full((self.n_pairs,), 0.15, dtype=torch.float32)
             )
+            self.lead_lag_phi_gal._v15_sphere_manifold = True  # type: ignore[attr-defined]
+            self.lead_lag_phi_hemi._v15_sphere_manifold = True  # type: ignore[attr-defined]
         else:
             self.register_parameter("lead_lag_phi_gal", None)
             self.register_parameter("lead_lag_phi_hemi", None)
@@ -540,6 +542,17 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             self.register_parameter("raw_pc_smooth_ag", None)
             self.register_parameter("raw_pc_smooth_gh", None)
 
+        # V15 F2 sphere-manifold tagging: block Euclidean shrink_and_perturb / Euclidean soup
+        # Unconditional: complex/phase prototypes live on SO(2) even if preserve_phase_norm=False.
+        for _p in (
+            self.cell_phase_theta,
+            self.galaxy_proto_re,
+            self.galaxy_proto_im,
+            self.hemi_proto_re,
+            self.hemi_proto_im,
+        ):
+            _p._v15_sphere_manifold = True  # type: ignore[attr-defined]
+
     @torch.no_grad()
     def reset_memory(self) -> None:
         """Zero all persistent multi-timescale phase & panic hysteresis buffers (0 syncs)."""
@@ -657,8 +670,26 @@ class MultiScaleHolonicPhaseTower(nn.Module):
         return_waves: bool = False,
         update_persistence: bool = True,
         return_persistence_state: bool = False,
-    ) -> tuple[Tensor, dict[str, Tensor]]:
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
+    ) -> tuple[Tensor, dict[str, Any]]:
         """Execute 4-scale bottom-up renormalization + top-down phase demodulation (`O(N*M*P)`)."""
+        v15_active = False
+        v15_bridge_active = False
+        if v15_coupling is not None or v15_factor_bridge is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                is_v15_coupling_active,
+                is_v15_factor_bridge_active,
+            )
+
+            v15_active = is_v15_coupling_active(v15_coupling, v15_context)
+            v15_bridge_active = is_v15_factor_bridge_active(v15_factor_bridge, v15_factors)
+            if v15_active or v15_bridge_active:
+                assert_v15_strict_fp32_runtime(h, modality_latents, v15_factors, module=self)
         orig_dt = h.dtype
         dev = h.device
         cd = _calc_dtype(orig_dt)
@@ -1244,7 +1275,37 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             if persist_out is not None:
                 diag.update(persist_out)
 
-            return out_full.to(dtype=orig_dt), diag
+            out_ret = out_full.to(dtype=orig_dt)
+            if v15_active:
+                if self.preserve_phase_norm:
+                    out_ret, v15_diag = v15_coupling.apply_f2_phase_coupling(
+                        out_ret, context=v15_context
+                    )
+                else:
+                    out_ret, v15_diag = v15_coupling(out_ret, context=v15_context)
+                diag["v15_coupling"] = v15_diag
+            if v15_bridge_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    apply_v15_optional_factor_bridge,
+                    extract_v15_fm8_partition_ids,
+                )
+
+                out_ret = apply_v15_optional_factor_bridge(
+                    out_ret,
+                    v15_factor_bridge,
+                    v15_factors,
+                    factor_mask=v15_factor_mask,
+                    preserve_phase_norm=self.preserve_phase_norm,
+                    fm8_partition_ids=extract_v15_fm8_partition_ids(v15_context),
+                    strict_fp32=True,
+                )
+            if v15_active or v15_bridge_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    attach_v15_strict_fp32_backward_guard,
+                )
+
+                out_ret = attach_v15_strict_fp32_backward_guard(out_ret)
+            return out_ret, diag
 
 
 @dataclass

@@ -58,9 +58,24 @@ class TitansMAC(nn.Module):
         )
         self.to(device=device)
 
-    def initial_state(self, batch_size: int, *, differentiable: bool = False) -> MACState:
+    def initial_state(
+        self,
+        batch_size: int,
+        *,
+        differentiable: bool | None = None,
+        v15_coupling=None,
+    ) -> MACState:
+        if differentiable is None:
+            eff_diff = bool(
+                v15_coupling is not None
+                and bool(getattr(v15_coupling, "enabled", False))
+                and torch.is_grad_enabled()
+            )
+        else:
+            check_differentiable(differentiable)
+            eff_diff = differentiable
         return MACState(
-            self.memory.initial_state(batch_size, differentiable=differentiable),
+            self.memory.initial_state(batch_size, differentiable=eff_diff),
             self.config.fingerprint(),
             self.memory.initial_windows(batch_size, 1),
         )
@@ -98,12 +113,44 @@ class TitansMAC(nn.Module):
         segment: Tensor,
         state: MACState,
         *,
-        differentiable: bool = False,
+        differentiable: bool | None = None,
         gate_shift: dict | None = None,
         surprise: list | None = None,
+        v15_coupling=None,
+        v15_context=None,
+        v15_factor_bridge=None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
+        v15_qk_norm: bool | None = None,
     ) -> tuple[Tensor, MACState]:
         """`gate_shift` y `surprise` llegan a la escritura de la memoria, que solo existe online."""
-        check_differentiable(differentiable)
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_qknorm_active = v15_active if v15_qk_norm is None else bool(v15_qk_norm)
+        v15_bridge_active = (
+            v15_factor_bridge is not None
+            and v15_factors is not None
+            and bool(getattr(v15_factor_bridge, "enabled", True))
+        )
+        if differentiable is None:
+            state_has_grad = any(w.requires_grad for w in state.memory.weights)
+            eff_diff = (
+                bool(torch.is_grad_enabled())
+                if (state_has_grad or v15_active or v15_bridge_active or v15_qknorm_active)
+                else False
+            )
+        else:
+            check_differentiable(differentiable)
+            eff_diff = differentiable
+        if v15_active or v15_bridge_active or v15_qknorm_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+            )
+
+            assert_v15_strict_fp32_runtime(segment, v15_factors, module=self)
         if (gate_shift is not None or surprise is not None) and self.config.memory_mode != "online":
             raise ValueError("Las puertas moduladas necesitan la memoria online")
         self._validate_state(state)
@@ -120,7 +167,7 @@ class TitansMAC(nn.Module):
         if elements > self.config.max_attention_elements:
             raise ValueError("La atención supera el presupuesto de elementos")
         windows = state.convolution
-        with torch.set_grad_enabled(differentiable):
+        with torch.set_grad_enabled(eff_diff):
             if enabled:
                 queries, window = self.memory.project(
                     self.query_projection(segment),
@@ -145,25 +192,52 @@ class TitansMAC(nn.Module):
                 # MultiheadAttention transpone antes de QKV. Hacer contigua esa vista evita
                 # que matmul elija mm o bmm según requires_grad en la proyección sin sesgo.
                 packed = packed.transpose(0, 1).contiguous().transpose(0, 1)
-            attended, _ = self.attention(packed, packed, packed, attn_mask=mask, need_weights=False)
+            if v15_qknorm_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    titans_mac_qknorm_attention,
+                )
+
+                attended = titans_mac_qknorm_attention(
+                    packed, self.attention, heads=self.config.heads, attn_mask=mask
+                )
+            else:
+                attended, _ = self.attention(
+                    packed, packed, packed, attn_mask=mask, need_weights=False
+                )
             observed = attended[:, -length:]
             if self.differential is not None:
                 # U1 resta el segundo mapa con los valores de la MHA. Con λ nulo resta cero.
                 values_weight = self.attention.in_proj_weight[2 * self.config.memory.dim :]
-                observed = observed - self.differential(
-                    packed, values_weight, self.attention.out_proj, mask, length
-                )
+                if v15_qknorm_active:
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        titans_mac_qknorm_differential,
+                    )
+
+                    observed = observed - titans_mac_qknorm_differential(
+                        packed,
+                        self.differential,
+                        values_weight,
+                        self.attention.out_proj,
+                        mask,
+                        length,
+                    )
+                else:
+                    observed = observed - self.differential(
+                        packed, values_weight, self.attention.out_proj, mask, length
+                    )
             check_finite(observed, "La salida de atención")
             if self.config.memory_mode == "online":
                 next_memory = self.memory.update(
                     observed,
                     state.memory,
-                    differentiable=differentiable,
+                    differentiable=eff_diff,
                     gate_shift=gate_shift,
                     surprise=surprise,
+                    v15_coupling=v15_coupling,
+                    v15_context=v15_context,
                 )
             else:
-                next_memory = copy_state(state.memory, differentiable=differentiable)
+                next_memory = copy_state(state.memory, differentiable=eff_diff)
             output = observed[:, -1]
             if enabled:
                 output = output * self.memory.read(output.unsqueeze(1), next_memory).squeeze(1)
@@ -171,8 +245,29 @@ class TitansMAC(nn.Module):
                 output = output.clone()
                 # Sin memoria no se calculan consultas y la ventana conserva su valor.
                 windows = tuple(window.clone() for window in windows)
+            if v15_active:
+                output, _ = v15_coupling(output, context=v15_context)
+            if v15_bridge_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    apply_v15_optional_factor_bridge,
+                    extract_v15_fm8_partition_ids,
+                )
+
+                output = apply_v15_optional_factor_bridge(
+                    output,
+                    v15_factor_bridge,
+                    v15_factors,
+                    factor_mask=v15_factor_mask,
+                    fm8_partition_ids=extract_v15_fm8_partition_ids(v15_context),
+                )
+            if v15_active or v15_bridge_active or v15_qknorm_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    attach_v15_strict_fp32_backward_guard,
+                )
+
+                output = attach_v15_strict_fp32_backward_guard(output)
             check_finite(output, "La salida de MAC")
-        if not differentiable:
+        if not eff_diff:
             output = output.detach()
         return output, MACState(next_memory, state.config_id, windows)
 

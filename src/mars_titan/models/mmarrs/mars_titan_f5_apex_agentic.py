@@ -35,7 +35,11 @@ double-routing collapse:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import math
+import sys
+import threading
+import weakref
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -101,7 +105,7 @@ __all__ = [
     "compute_f5_composite_loss",
 ]
 
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 
 
 def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -129,8 +133,161 @@ def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor
 # ---------------------------------------------------------------------------
 
 
+_F5_MOE_SCOPES: contextvars.ContextVar[dict[int, dict[str, Any]] | None] = contextvars.ContextVar(
+    "f5_moe_scopes", default=None
+)
+_F5_HEAD_SCOPES: contextvars.ContextVar[dict[int, dict[str, Any]] | None] = contextvars.ContextVar(
+    "f5_head_scopes", default=None
+)
+_F5_CKPT_RECOMP_SCOPES: weakref.WeakKeyDictionary[Any, dict[int, dict[str, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+_F5_CKPT_LOCK = threading.Lock()
+
+
+def _find_active_checkpoint_token() -> tuple[Any, bool, int | None] | None:
+    """Return `(token, is_recomp, recomp_frame_id)` for active PyTorch checkpoint or `None`.
+
+    Note: PyTorch's `torch.utils.checkpoint` exposes no public context token; this inspects
+    `checkpoint.py` frames for both reentrant (`ctx`) and non-reentrant (`_CheckpointFrame`).
+    """
+    compiler_mod = getattr(torch, "compiler", None)
+    if compiler_mod is not None and bool(compiler_mod.is_compiling()):
+        return None
+    frame = sys._getframe(1)
+    recomp_fid: int | None = None
+    try:
+        while frame is not None:
+            if frame.f_code.co_filename.endswith("checkpoint.py"):
+                fn = frame.f_code.co_name
+                loc = frame.f_locals
+                if fn in ("recompute_fn", "unpack_hook", "backward") and recomp_fid is None:
+                    recomp_fid = id(frame)
+                if fn == "forward" and "ctx" in loc:
+                    return loc["ctx"], False, None
+                if fn == "backward" and "ctx" in loc:
+                    return loc["ctx"], True, id(frame)
+                cf = loc.get("frame")
+                if cf is not None and type(cf).__name__ == "_CheckpointFrame":
+                    is_rc = recomp_fid is not None or bool(getattr(cf, "forward_completed", False))
+                    return cf, is_rc, (recomp_fid if is_rc else None)
+                for val in loc.values():
+                    if type(val).__name__ == "_CheckpointFrame":
+                        is_rc = recomp_fid is not None or bool(
+                            getattr(val, "forward_completed", False)
+                        )
+                        return val, is_rc, (recomp_fid if is_rc else None)
+                    gi = getattr(val, "gi_frame", None)
+                    if gi is not None:
+                        for gv in gi.f_locals.values():
+                            if type(gv).__name__ == "_CheckpointFrame":
+                                is_rc = recomp_fid is not None or bool(
+                                    getattr(gv, "forward_completed", False)
+                                )
+                                return gv, is_rc, (recomp_fid if is_rc else None)
+                    gen_obj = getattr(val, "gen", None)
+                    gi2 = getattr(gen_obj, "gi_frame", None) if gen_obj is not None else None
+                    if gi2 is not None:
+                        for gv in gi2.f_locals.values():
+                            if type(gv).__name__ == "_CheckpointFrame":
+                                is_rc = recomp_fid is not None or bool(
+                                    getattr(gv, "forward_completed", False)
+                                )
+                                return gv, is_rc, (recomp_fid if is_rc else None)
+            frame = frame.f_back
+    finally:
+        del frame
+    return None
+
+
+def _record_ckpt_payload(
+    owner_id: int,
+    payload: Any,
+    scope: dict[str, Any],
+    *,
+    tok: Any | None = None,
+) -> None:
+    if tok is None:
+        hit = _find_active_checkpoint_token()
+        if hit is None or hit[1]:
+            return
+        tok = hit[0]
+    try:
+        with _F5_CKPT_LOCK:
+            slot = _F5_CKPT_RECOMP_SCOPES.get(tok)
+            if slot is None:
+                slot = {}
+                _F5_CKPT_RECOMP_SCOPES[tok] = slot
+            entry = slot.get(owner_id)
+            if entry is None:
+                entry = {"items": [], "cursor": 0, "recomp_tag": None}
+                slot[owner_id] = entry
+            entry["items"].append(payload)
+        scope["_ckpt_refs"].append(weakref.ref(tok))
+    except TypeError:
+        pass
+
+
+def _lookup_ckpt_payload(
+    owner_id: int,
+    *,
+    tok: Any | None = None,
+    recomp_fid: int | None = None,
+) -> tuple[bool, Any]:
+    if tok is None:
+        hit = _find_active_checkpoint_token()
+        if hit is None:
+            return False, None
+        tok, _, recomp_fid = hit
+    try:
+        with _F5_CKPT_LOCK:
+            slot = _F5_CKPT_RECOMP_SCOPES.get(tok)
+            if slot is None:
+                return False, None
+            entry = slot.get(owner_id)
+            if entry is None:
+                return False, None
+            items = entry["items"]
+            if not items:
+                return False, None
+            if recomp_fid is not None and entry["recomp_tag"] != recomp_fid:
+                entry["cursor"] = 0
+                entry["recomp_tag"] = recomp_fid
+            idx = entry["cursor"] % len(items)
+            entry["cursor"] = idx + 1
+            return True, items[idx]
+    except TypeError:
+        return False, None
+
+
+def _clear_ckpt_refs(owner_id: int, refs: list[weakref.ReferenceType[Any]]) -> None:
+    with _F5_CKPT_LOCK:
+        for r in refs:
+            tok = r()
+            if tok is not None:
+                slot = _F5_CKPT_RECOMP_SCOPES.get(tok)
+                if slot is not None:
+                    slot.pop(owner_id, None)
+
+
+def _weak_ckpt_tok_ref() -> weakref.ReferenceType[Any] | None:
+    hit = _find_active_checkpoint_token()
+    if hit is None:
+        return None
+    try:
+        return weakref.ref(hit[0])
+    except TypeError:
+        return None
+
+
 class _F5MoETrunkWrapper(nn.Module):
-    """Bridges single-arg `trunk_ffn(u)` in 3MEM loops to `SigmoidLossFreeFactorMoE`."""
+    """Bridges single-arg `trunk_ffn(u)` in 3MEM loops to `SigmoidLossFreeFactorMoE`.
+
+    Uses module-level `contextvars.ContextVar` (deepcopy/pickle safe) plus weak-keyed
+    `torch.utils.checkpoint` frame snapshots (both `use_reentrant=False` and `True`) so live
+    autograd tensors are NEVER pinned on `self` across normal returns, exceptions, or backward
+    recomputations.
+    """
 
     def __init__(self, moe: SigmoidLossFreeFactorMoE) -> None:
         super().__init__()
@@ -138,6 +295,36 @@ class _F5MoETrunkWrapper(nn.Module):
         self._ctx_box: list[tuple[Tensor, Tensor | None, Tensor | None]] = []
         self._z_losses: list[Tensor] = []
         self._load_ratios: list[Tensor] = []
+
+    @contextlib.contextmanager
+    def step_scope(
+        self,
+        context: Tensor,
+        exposures: Tensor | None,
+        rmt_loadings: Tensor | None,
+    ):
+        payload = (context, exposures, rmt_loadings)
+        scope: dict[str, Any] = {
+            "ctx": payload,
+            "z_losses": [],
+            "load_ratios": [],
+            "_ckpt_refs": [],
+            "_enter_ckpt_ref": _weak_ckpt_tok_ref(),
+        }
+        prev = _F5_MOE_SCOPES.get()
+        nxt = {} if prev is None else dict(prev)
+        oid = id(self)
+        nxt[oid] = scope
+        token = _F5_MOE_SCOPES.set(nxt)
+        try:
+            yield scope
+        except BaseException:
+            _clear_ckpt_refs(oid, scope["_ckpt_refs"])
+            raise
+        finally:
+            _F5_MOE_SCOPES.reset(token)
+            scope["ctx"] = None
+            scope["_ckpt_refs"].clear()
 
     def set_step_context(
         self,
@@ -160,21 +347,88 @@ class _F5MoETrunkWrapper(nn.Module):
 
     def forward(self, u: Tensor) -> Tensor:
         n_assets = int(u.shape[0])
-        if self._ctx_box:
-            ctx, exp, rmt = self._ctx_box[-1]
+        oid = id(self)
+        smap = _F5_MOE_SCOPES.get()
+        scope = smap.get(oid) if smap is not None else None
+        ckpt_hit = _find_active_checkpoint_token()
+        is_recomp = False
+        pre_moe_bufs: tuple[Tensor, ...] | None = None
+        if ckpt_hit is not None and ckpt_hit[1]:
+            found_ckpt, ckpt_payload = _lookup_ckpt_payload(
+                oid, tok=ckpt_hit[0], recomp_fid=ckpt_hit[2]
+            )
+            if found_ckpt and ckpt_payload is not None:
+                is_recomp = True
+                saved_ctx, saved_exp, saved_rmt, pre_moe_bufs = ckpt_payload
+                enter_ref = scope.get("_enter_ckpt_ref") if scope is not None else None
+                same_ckpt_scope = (
+                    scope is not None
+                    and scope.get("ctx") is not None
+                    and enter_ref is not None
+                    and enter_ref() is ckpt_hit[0]
+                )
+                if same_ckpt_scope and scope is not None:
+                    ctx, exp, rmt = scope["ctx"]
+                else:
+                    ctx, exp, rmt = saved_ctx, saved_exp, saved_rmt
+            elif scope is not None and scope.get("ctx") is not None:
+                ctx, exp, rmt = scope["ctx"]
+            elif self._ctx_box:
+                ctx, exp, rmt = self._ctx_box[-1]
+            else:
+                ctx = torch.zeros((n_assets, self.moe.context_dim), device=u.device, dtype=u.dtype)
+                exp, rmt = None, None
+        elif scope is not None and scope.get("ctx") is not None:
+            ctx, exp, rmt = scope["ctx"]
+            if ckpt_hit is not None:
+                _snap = tuple(b.detach().clone() for _, b in self.moe.named_buffers())
+                _record_ckpt_payload(oid, (ctx, exp, rmt, _snap), scope, tok=ckpt_hit[0])
         else:
-            ctx = torch.zeros((n_assets, self.moe.context_dim), device=u.device, dtype=u.dtype)
-            exp, rmt = None, None
-        y, diag = self.moe(u, context=ctx, exposures=exp, rmt_loadings=rmt, residual=False)
-        self._z_losses.append(diag["router_z_loss"])
-        self._load_ratios.append(diag["load_max_min_ratio"])
-        if self.training:
+            found_ckpt, ckpt_payload = (
+                _lookup_ckpt_payload(oid, tok=ckpt_hit[0], recomp_fid=ckpt_hit[2])
+                if ckpt_hit is not None
+                else (False, None)
+            )
+            if found_ckpt and ckpt_payload is not None:
+                is_recomp = True
+                ctx, exp, rmt, pre_moe_bufs = ckpt_payload
+            elif self._ctx_box:
+                ctx, exp, rmt = self._ctx_box[-1]
+            else:
+                ctx = torch.zeros((n_assets, self.moe.context_dim), device=u.device, dtype=u.dtype)
+                exp, rmt = None, None
+        if is_recomp and pre_moe_bufs is not None:
+            _post_bufs = [(b, b.detach().clone()) for _, b in self.moe.named_buffers()]
+            with torch.no_grad():
+                for (_b, _), _pre in zip(_post_bufs, pre_moe_bufs, strict=True):
+                    _b.copy_(_pre)
+            try:
+                y, diag = self.moe(u, context=ctx, exposures=exp, rmt_loadings=rmt, residual=False)
+            finally:
+                with torch.no_grad():
+                    for _b, _post in _post_bufs:
+                        _b.copy_(_post)
+        else:
+            y, diag = self.moe(u, context=ctx, exposures=exp, rmt_loadings=rmt, residual=False)
+        if scope is not None and not is_recomp:
+            scope["z_losses"].append(diag["router_z_loss"])
+            scope["load_ratios"].append(diag["load_max_min_ratio"])
+        elif not is_recomp and self._ctx_box:
+            self._z_losses.append(diag["router_z_loss"])
+            self._load_ratios.append(diag["load_max_min_ratio"])
+        if self.training and not is_recomp:
             self.moe.update_balance_bias(diag["expert_loads"])
         return y
 
 
 class _F5PhaseDemodHead(nn.Module):
-    """Wraps `WhitenedOrthoAlphaHead` with `CrossSectionalPhaseDemodulator` or Holonic Tower."""
+    """Wraps `WhitenedOrthoAlphaHead` with `CrossSectionalPhaseDemodulator` or Holonic Tower.
+
+    Uses module-level `contextvars.ContextVar` (deepcopy/pickle safe) plus weak-keyed
+    `torch.utils.checkpoint` frame snapshots (both `use_reentrant=False` and `True`) so live
+    autograd tensors are NEVER pinned on `self` across normal returns, exceptions, or backward
+    recomputations.
+    """
 
     def __init__(
         self,
@@ -189,6 +443,30 @@ class _F5PhaseDemodHead(nn.Module):
         self._last_coherence: list[Tensor] = []
         self._holonic_diags: list[dict[str, Tensor]] = []
         self._step_mod_mask: list[Tensor | None] = []
+
+    @contextlib.contextmanager
+    def step_scope(self, mod_mask: Tensor | None):
+        scope: dict[str, Any] = {
+            "mod_mask": mod_mask,
+            "last_coherence": [],
+            "holonic_diags": [],
+            "_ckpt_refs": [],
+            "_enter_ckpt_ref": _weak_ckpt_tok_ref(),
+        }
+        prev = _F5_HEAD_SCOPES.get()
+        nxt = {} if prev is None else dict(prev)
+        oid = id(self)
+        nxt[oid] = scope
+        token = _F5_HEAD_SCOPES.set(nxt)
+        try:
+            yield scope
+        except BaseException:
+            _clear_ckpt_refs(oid, scope["_ckpt_refs"])
+            raise
+        finally:
+            _F5_HEAD_SCOPES.reset(token)
+            scope["mod_mask"] = None
+            scope["_ckpt_refs"].clear()
 
     def set_step_modality_mask(self, mod_mask: Tensor | None) -> None:
         self._step_mod_mask.clear()
@@ -209,16 +487,85 @@ class _F5PhaseDemodHead(nn.Module):
         return out
 
     def forward(self, h: Tensor, exposures: Tensor | None = None) -> dict[str, Tensor]:
+        oid = id(self)
+        smap = _F5_HEAD_SCOPES.get()
+        scope = smap.get(oid) if smap is not None else None
+        ckpt_hit = _find_active_checkpoint_token()
+        is_recomp = False
+        pre_holo_bufs: tuple[Tensor, ...] | None = None
+        if ckpt_hit is not None and ckpt_hit[1]:
+            found_ckpt, ckpt_payload = _lookup_ckpt_payload(
+                oid, tok=ckpt_hit[0], recomp_fid=ckpt_hit[2]
+            )
+            if found_ckpt and ckpt_payload is not None:
+                is_recomp = True
+                saved_mm, pre_holo_bufs = ckpt_payload
+                enter_ref = scope.get("_enter_ckpt_ref") if scope is not None else None
+                same_ckpt_scope = (
+                    scope is not None and enter_ref is not None and enter_ref() is ckpt_hit[0]
+                )
+                mm_val = scope["mod_mask"] if (same_ckpt_scope and scope is not None) else saved_mm
+            elif scope is not None:
+                mm_val = scope["mod_mask"]
+            else:
+                mm_val = self._step_mod_mask[-1] if self._step_mod_mask else None
+        elif scope is not None:
+            mm_val = scope["mod_mask"]
+            if ckpt_hit is not None:
+                _snap = (
+                    tuple(b.detach().clone() for _, b in self.holonic_tower.named_buffers())
+                    if self.holonic_tower is not None
+                    else None
+                )
+                _record_ckpt_payload(oid, (mm_val, _snap), scope, tok=ckpt_hit[0])
+        else:
+            found_ckpt, ckpt_payload = (
+                _lookup_ckpt_payload(oid, tok=ckpt_hit[0], recomp_fid=ckpt_hit[2])
+                if ckpt_hit is not None
+                else (False, None)
+            )
+            if found_ckpt and ckpt_payload is not None:
+                is_recomp = True
+                mm_val, pre_holo_bufs = ckpt_payload
+            else:
+                mm_val = self._step_mod_mask[-1] if self._step_mod_mask else None
         if self.holonic_tower is not None and int(h.shape[0]) > 0:
-            mm = self._step_mod_mask[-1] if self._step_mod_mask else None
-            h_eff, h_diag = self.holonic_tower(h, modality_mask=mm)
-            self._holonic_diags.append(h_diag)
-            self._last_coherence.clear()
-            self._last_coherence.append(h_diag["r_scale3_universe"])
+            if is_recomp:
+                if pre_holo_bufs is not None:
+                    _post_bufs = [
+                        (b, b.detach().clone()) for _, b in self.holonic_tower.named_buffers()
+                    ]
+                    with torch.no_grad():
+                        for (_b, _), _pre in zip(_post_bufs, pre_holo_bufs, strict=True):
+                            _b.copy_(_pre)
+                    try:
+                        h_eff, h_diag = self.holonic_tower(
+                            h, modality_mask=mm_val, update_persistence=False
+                        )
+                    finally:
+                        with torch.no_grad():
+                            for _b, _post in _post_bufs:
+                                _b.copy_(_post)
+                else:
+                    h_eff, h_diag = self.holonic_tower(
+                        h, modality_mask=mm_val, update_persistence=False
+                    )
+            else:
+                h_eff, h_diag = self.holonic_tower(h, modality_mask=mm_val)
+            if scope is not None and not is_recomp:
+                scope["holonic_diags"].append(h_diag)
+                scope["last_coherence"] = [h_diag["r_scale3_universe"]]
+            elif not is_recomp and self._step_mod_mask:
+                self._holonic_diags.append(h_diag)
+                self._last_coherence.clear()
+                self._last_coherence.append(h_diag["r_scale3_universe"])
         elif self.phase_demod is not None and int(h.shape[0]) > 0:
             h_eff, diag = self.phase_demod(h)
-            self._last_coherence.clear()
-            self._last_coherence.append(diag["phase_coherence_mean"])
+            if scope is not None and not is_recomp:
+                scope["last_coherence"] = [diag["phase_coherence_mean"]]
+            elif not is_recomp and self._step_mod_mask:
+                self._last_coherence.clear()
+                self._last_coherence.append(diag["phase_coherence_mean"])
         else:
             h_eff = h
         return self.whitened_head(h_eff, exposures=exposures)
@@ -245,7 +592,7 @@ class AgenticToolConsensusBlock(nn.Module):
         *,
         context_dim: int = 12,
         n_horizons: int = 6,
-        market: Literal["US", "CN"] = "US",
+        market: Literal["US", "CN", "CRYPTO"] = "US",
         aum_usd: float = 50_000_000.0,
     ) -> None:
         super().__init__()
@@ -312,8 +659,30 @@ class AgenticToolConsensusBlock(nn.Module):
         *,
         ema_decay: float = 0.85,
         step_size: float = 0.15,
+        adv_std_floor: float = 0.005,
+        matured_at_ts_ns: int | None = None,
+        decision_ts_ns: int | None = None,
+        is_oof: bool | None = None,
+        require_matured: bool = False,
     ) -> Tensor:
-        """Online train-only GRPO Leave-One-Tool-Out credit assignment (0 syncs, no-op in eval)."""
+        """Online train-only Dr. GRPO Leave-One-Tool-Out credit assignment (`0` syncs).
+
+        Enforces `[ROI #2]` variance floor `adv_std.clamp_min(adv_std_floor)` (default `0.005`)
+        and strict atomic matured `< t` OOF causality validation before any state check.
+        """
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+            validate_v15_dr_grpo_oof_and_maturity,
+        )
+
+        validate_v15_dr_grpo_oof_and_maturity(
+            is_oof=True if is_oof is None else is_oof,  # type: ignore[arg-type]
+            matured_at_ts_ns=matured_at_ts_ns,
+            decision_ts_ns=decision_ts_ns,
+            require_matured=bool(require_matured),
+            adv_std_floor=adv_std_floor,
+            ema_decay=ema_decay,
+            step_size=step_size,
+        )
         if not self.training:
             return self.grpo_loto_prior_bias
         n_assets = int(last_spec_alphas.shape[0])
@@ -340,17 +709,27 @@ class AgenticToolConsensusBlock(nn.Module):
             loto_c.norm(dim=0).clamp_min(1e-6) * y_norm
         )  # [6]
 
-        # Marginal value of tool j: A_j = IC(all) - IC(without j); GRPO group-standardized!
+        # Marginal value of tool j: A_j = IC(all) - IC(without j); Dr. GRPO floored std!
         raw_adv = ic_full - ic_loto
         adv_mean = raw_adv.mean()
-        adv_std = ((raw_adv - adv_mean).square().mean() + 1e-8).sqrt()
+        adv_std = (
+            ((raw_adv - adv_mean).square().mean() + 1e-12)
+            .sqrt()
+            .clamp_min(max(float(adv_std_floor), 1e-6))
+        )
         grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
 
-        new_bias = (
-            float(ema_decay) * self.grpo_loto_prior_bias + float(step_size) * grpo_adv
-        ).clamp(-2.0, 2.0)
-        self.grpo_loto_prior_bias.copy_(new_bias)
-        self.grpo_loto_updates.add_(1.0)
+        prev_bias = torch.where(
+            torch.isfinite(self.grpo_loto_prior_bias),
+            self.grpo_loto_prior_bias,
+            torch.zeros_like(self.grpo_loto_prior_bias),
+        )
+        new_bias = (float(ema_decay) * prev_bias + float(step_size) * grpo_adv).clamp(-2.0, 2.0)
+        upd_ok = torch.isfinite(new_bias).all()
+        self.grpo_loto_prior_bias.copy_(torch.where(upd_ok, new_bias, prev_bias))
+        self.grpo_loto_updates.copy_(
+            torch.where(upd_ok, self.grpo_loto_updates + 1.0, self.grpo_loto_updates)
+        )
         return self.grpo_loto_prior_bias
 
     def forward(
@@ -878,7 +1257,7 @@ class MarsTitanF5Config:
 
     variant: str = "F5_apex_agentic"
     family: str = "f5_apex_agentic"
-    market: Literal["US", "CN"] = "US"
+    market: Literal["US", "CN", "CRYPTO"] = "US"
     prices_dim: int = 46
     fundamentals_dim: int = 32
     macro_dim: int = 24
@@ -1137,22 +1516,87 @@ class MarsTitanF5ApexAgentic(nn.Module):
     def detach_state(state: dict[str, object] | None) -> dict[str, object] | None:
         return MarsTitanThreeMemoryV3.detach_state(state)
 
+    def agc_excluded_param_ids(self) -> frozenset[int]:
+        """Return exact `id(param)` set for `[ROI #4]` `exclude_f4` AGC router protection."""
+        excl: set[int] = set()
+        if self.agentic_tools is not None:
+            for p in self.agentic_tools.parameters():
+                excl.add(id(p))
+        if self.arsenal32 is not None:
+            for p in self.arsenal32.parameters():
+                excl.add(id(p))
+        qta = getattr(self.core, "quant_tool_adapter", None)
+        if qta is not None:
+            for p in qta.parameters():
+                excl.add(id(p))
+        for pname, p in self.core.named_parameters():
+            lname = pname.lower()
+            if "router" in lname or "quant_tool_adapter" in lname or "tool_gate" in lname:
+                excl.add(id(p))
+        for pname, p in self.moe_trunk.moe.named_parameters():
+            lname = pname.lower()
+            if "router" in lname or "gate" in lname:
+                excl.add(id(p))
+        return frozenset(excl)
+
     def forward_session(
         self,
         batch: dict[str, Tensor],
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
     ) -> dict[str, Any]:
         """Strictly causal single-session forward pass across all 5 pillars (0 syncs)."""
         prices_raw = batch["prices"]
+        v15_active = False
+        v15_bridge_active = False
+        v15_ctx_eff = v15_context
+        if (
+            v15_coupling is not None
+            or v15_factor_bridge is not None
+            or v15_unified_horizon_head is not None
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                is_v15_coupling_active,
+                is_v15_factor_bridge_active,
+                with_v15_context_fm8,
+            )
+
+            v15_active = is_v15_coupling_active(v15_coupling, v15_context)
+            v15_bridge_active = is_v15_factor_bridge_active(v15_factor_bridge, v15_factors)
+            if v15_active or v15_bridge_active or v15_unified_horizon_head is not None:
+                assert_v15_strict_fp32_runtime(prices_raw, v15_factors, module=self, batch=batch)
+            if v15_active or v15_bridge_active:
+                _fm8 = extract_v15_fm8_partition_ids(v15_context, batch)
+                if _fm8 is not None:
+                    v15_ctx_eff = with_v15_context_fm8(v15_context, _fm8)
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
 
         if n_assets == 0:
-            core_empty = self.core.forward_session(
-                batch, state=state, enable_early_exit=enable_early_exit
-            )
+            if v15_active or v15_bridge_active:
+                core_empty = self.core.forward_session(
+                    batch,
+                    state=state,
+                    enable_early_exit=enable_early_exit,
+                    v15_coupling=v15_coupling if v15_active else None,
+                    v15_context=v15_ctx_eff if (v15_active or v15_bridge_active) else None,
+                    v15_factor_bridge=v15_factor_bridge if v15_bridge_active else None,
+                    v15_factors=v15_factors if v15_bridge_active else None,
+                    v15_factor_mask=v15_factor_mask if v15_bridge_active else None,
+                )
+            else:
+                core_empty = self.core.forward_session(
+                    batch, state=state, enable_early_exit=enable_early_exit
+                )
             z0 = torch.zeros((), device=device, dtype=dtype)
             core_empty["router_z_loss"] = z0
             core_empty["f5_ortho_loss"] = z0
@@ -1170,6 +1614,37 @@ class MarsTitanF5ApexAgentic(nn.Module):
             core_empty["epistemic_logvar"] = torch.zeros(
                 (0, len(self.config.horizons)), device=device, dtype=dtype
             )
+            if v15_unified_horizon_head is not None:
+                ho_empty = v15_unified_horizon_head(core_empty["final_hidden"])
+                core_empty["v15_horizon_output"] = ho_empty
+                core_empty["quantiles"] = ho_empty.quantiles_log.to(dtype=dtype)
+                if v15_active and v15_coupling._hook_active(
+                    "compute_end_to_end_decision_head",
+                    enabled=True,
+                    context_enabled=getattr(v15_ctx_eff, "enabled", None),
+                ):
+                    dec_empty = v15_coupling.compute_end_to_end_decision_head(
+                        core_empty["final_hidden"],
+                        horizon_output=ho_empty,
+                        horizon_idx=getattr(v15_ctx_eff, "horizon_idx", None),
+                        w_prev=getattr(v15_ctx_eff, "w_prev", None),
+                        adv_ctx=getattr(v15_ctx_eff, "adv_ctx", None),
+                        killswitch_signal=getattr(v15_ctx_eff, "killswitch_signal", None),
+                        as_of_ts_ns=getattr(v15_ctx_eff, "as_of_ts_ns", None),
+                        realized_returns=getattr(v15_ctx_eff, "realized_returns", None),
+                        factor_loadings=getattr(v15_ctx_eff, "factor_loadings", None),
+                        tradable_mask=getattr(v15_ctx_eff, "tradable_mask", None),
+                        market_ids=getattr(v15_ctx_eff, "market_ids", None),
+                        instrument_types=getattr(v15_ctx_eff, "instrument_types", None),
+                        fm8_partition_id=getattr(v15_ctx_eff, "fm8_partition_id", None),
+                        partition_gross_budgets=getattr(
+                            v15_ctx_eff, "partition_gross_budgets", None
+                        ),
+                        enabled=True,
+                    )
+                    v15_d_empty = dict(core_empty.get("v15_coupling") or {})
+                    v15_d_empty["decision"] = dec_empty
+                    core_empty["v15_coupling"] = v15_d_empty
             return core_empty
 
         # Prepare strictly causal context/exposures/rmt for SigmoidLossFreeFactorMoE trunk
@@ -1190,8 +1665,6 @@ class MarsTitanF5ApexAgentic(nn.Module):
             if isinstance(raw_rmt, Tensor) and int(raw_rmt.shape[0]) == n_assets
             else None
         )
-
-        self.moe_trunk.set_step_context(ctx_t, exp_t, rmt_t)
 
         # Shadow diff_xasset_attn.landmarks with Newton-Schulz polar-orthogonalized basis
         # (works seamlessly with Google DCA `_run_xasset_attn_qkv` per #483 P0-1!)
@@ -1224,14 +1697,34 @@ class MarsTitanF5ApexAgentic(nn.Module):
         raw_mm = batch.get("modality_mask")
         if not isinstance(raw_mm, Tensor):
             raw_mm = batch.get("modality_present")
-        self.f5_head.set_step_modality_mask(raw_mm if isinstance(raw_mm, Tensor) else None)
-        try:
-            out = self.core.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
-        finally:
-            if orig_landmarks is not None and xattn is not None:
-                xattn._parameters["landmarks"] = orig_landmarks
-            z_losses, load_ratios = self.moe_trunk.pop_diagnostics()
-            hol_diags = self.f5_head.pop_holonic_diags()
+        mm_arg = raw_mm if isinstance(raw_mm, Tensor) else None
+        with (
+            self.moe_trunk.step_scope(ctx_t, exp_t, rmt_t) as moe_scope,
+            self.f5_head.step_scope(mm_arg) as head_scope,
+        ):
+            try:
+                if v15_active or v15_bridge_active:
+                    out = self.core.forward_session(
+                        batch,
+                        state=state,
+                        enable_early_exit=enable_early_exit,
+                        v15_coupling=v15_coupling if v15_active else None,
+                        v15_context=v15_ctx_eff if (v15_active or v15_bridge_active) else None,
+                        v15_factor_bridge=v15_factor_bridge if v15_bridge_active else None,
+                        v15_factors=v15_factors if v15_bridge_active else None,
+                        v15_factor_mask=v15_factor_mask if v15_bridge_active else None,
+                    )
+                else:
+                    out = self.core.forward_session(
+                        batch, state=state, enable_early_exit=enable_early_exit
+                    )
+            finally:
+                if orig_landmarks is not None and xattn is not None:
+                    xattn._parameters["landmarks"] = orig_landmarks
+                z_losses = list(moe_scope["z_losses"])
+                load_ratios = list(moe_scope["load_ratios"])
+                hol_diags = list(head_scope["holonic_diags"])
+                coh = head_scope["last_coherence"][-1] if head_scope["last_coherence"] else None
 
         router_z_loss = (
             torch.stack(z_losses).mean().to(dtype=dtype)
@@ -1242,7 +1735,6 @@ class MarsTitanF5ApexAgentic(nn.Module):
         out["f5_ortho_loss"] = f5_ortho_loss
         if load_ratios:
             out["moe_load_max_min_ratio"] = torch.stack(load_ratios).mean()
-        coh = self.f5_head.pop_coherence()
         if coh is not None:
             out["f5_phase_coherence"] = coh
         if hol_diags:
@@ -1353,12 +1845,14 @@ class MarsTitanF5ApexAgentic(nn.Module):
             pa_prev = _align_prev_by_ids(
                 st.get("last_f5_arsenal32_prev_alpha"), prev_saved_ids, n_assets
             )
+            ars_kw: dict[str, Any] = {"v15_coupling_enabled": True} if v15_active else {}
             ars_out = self.arsenal32(
                 out["final_hidden"],  # type: ignore[arg-type]
                 batch=batch,
                 context=ctx_t,
                 prev_alpha=pa_prev if isinstance(pa_prev, Tensor) else None,
                 update_balance_bias=True,
+                **ars_kw,
             )
             last_l = dict(loop_outs[-1])
             last_l["alpha"] = last_l["alpha"] + ars_out["delta_alpha"]
@@ -1505,6 +1999,47 @@ class MarsTitanF5ApexAgentic(nn.Module):
         else:
             st.pop("last_f5_prev_asset_ids", None)
         out["state"] = st
+
+        # [ROI #1] Opt-in UnifiedHorizonHead (10/12H x 19Q + ruin) + H_O2O decision bridge
+        if v15_unified_horizon_head is not None:
+            h_for_head: Tensor = out["final_hidden"]  # type: ignore[assignment]
+            ho = v15_unified_horizon_head(h_for_head)
+            out["v15_horizon_output"] = ho
+            out["quantiles"] = ho.quantiles_log.to(dtype=dtype)
+            if v15_active and v15_coupling._hook_active(
+                "compute_end_to_end_decision_head",
+                enabled=True,
+                context_enabled=getattr(v15_ctx_eff, "enabled", None),
+            ):
+                dec_out = v15_coupling.compute_end_to_end_decision_head(
+                    h_for_head,
+                    horizon_output=ho,
+                    horizon_idx=getattr(v15_ctx_eff, "horizon_idx", None),
+                    w_prev=getattr(v15_ctx_eff, "w_prev", None),
+                    adv_ctx=getattr(v15_ctx_eff, "adv_ctx", None),
+                    killswitch_signal=getattr(v15_ctx_eff, "killswitch_signal", None),
+                    as_of_ts_ns=getattr(v15_ctx_eff, "as_of_ts_ns", None),
+                    realized_returns=getattr(v15_ctx_eff, "realized_returns", None),
+                    factor_loadings=getattr(v15_ctx_eff, "factor_loadings", None),
+                    tradable_mask=getattr(v15_ctx_eff, "tradable_mask", None),
+                    market_ids=getattr(v15_ctx_eff, "market_ids", None),
+                    instrument_types=getattr(v15_ctx_eff, "instrument_types", None),
+                    fm8_partition_id=getattr(v15_ctx_eff, "fm8_partition_id", None),
+                    partition_gross_budgets=getattr(v15_ctx_eff, "partition_gross_budgets", None),
+                    enabled=True,
+                )
+                v15_d = dict(out.get("v15_coupling") or {})
+                v15_d["decision"] = dec_out
+                out["v15_coupling"] = v15_d
+        if v15_active or v15_bridge_active or v15_unified_horizon_head is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            for _gk in ("alpha", "pred_return", "quantiles", "final_hidden"):
+                _gv = out.get(_gk)
+                if isinstance(_gv, Tensor) and _gv.is_floating_point() and _gv.requires_grad:
+                    out[_gk] = attach_v15_strict_fp32_backward_guard(_gv)
         return out
 
     def forward(
@@ -1513,8 +2048,33 @@ class MarsTitanF5ApexAgentic(nn.Module):
         state: dict[str, object] | None = None,
         *,
         enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
     ) -> dict[str, Any]:
-        return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        if (
+            v15_coupling is None
+            and v15_context is None
+            and v15_unified_horizon_head is None
+            and v15_factor_bridge is None
+            and v15_factors is None
+            and v15_factor_mask is None
+        ):
+            return self.forward_session(batch, state=state, enable_early_exit=enable_early_exit)
+        return self.forward_session(
+            batch,
+            state=state,
+            enable_early_exit=enable_early_exit,
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
+            v15_unified_horizon_head=v15_unified_horizon_head,
+            v15_factor_bridge=v15_factor_bridge,
+            v15_factors=v15_factors,
+            v15_factor_mask=v15_factor_mask,
+        )
 
     def step_matured(
         self,
@@ -1527,12 +2087,54 @@ class MarsTitanF5ApexAgentic(nn.Module):
         matured_ne: Tensor | None = None,
         asset_ids: Tensor | None = None,
         keep_grad: bool = False,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        adv_std_floor: float = 0.005,
+        matured_at_ts_ns: int | None = None,
+        decision_ts_ns: int | None = None,
+        is_oof: bool | None = None,
+        require_matured: bool | None = None,
     ) -> dict[str, object]:
         """Strictly causal `< t` matured memory + online GRPO-LOTO update (works in train & eval!).
 
         In `eval()`, `keep_grad` is forced False and `GRPO-LOTO` prior mutation is a strict no-op,
         while the 3-Memory bank performs genuine causal test-time adaptation strictly from `< t`!
+        OOF & `< t` maturity causality validation runs atomically at entry BEFORE
+        `self.core.step_matured`.
         """
+        v15_active = False
+        if v15_coupling is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                is_v15_coupling_active,
+            )
+
+            v15_active = is_v15_coupling_active(v15_coupling, v15_context)
+            if v15_active:
+                assert_v15_strict_fp32_runtime(
+                    matured_targets, matured_preds, module=self, batch=matured_batch
+                )
+        eff_require_matured = bool(v15_active) if require_matured is None else bool(require_matured)
+        if (
+            v15_active
+            or eff_require_matured
+            or is_oof is not None
+            or matured_at_ts_ns is not None
+            or decision_ts_ns is not None
+            or adv_std_floor != 0.005
+            or isinstance(adv_std_floor, bool)
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                validate_v15_dr_grpo_oof_and_maturity,
+            )
+
+            validate_v15_dr_grpo_oof_and_maturity(
+                is_oof=True if is_oof is None else is_oof,  # type: ignore[arg-type]
+                matured_at_ts_ns=matured_at_ts_ns,
+                decision_ts_ns=decision_ts_ns,
+                require_matured=eff_require_matured,
+                adv_std_floor=adv_std_floor,
+            )
         st_next = self.core.step_matured(
             state,
             matured_batch=matured_batch,
@@ -1542,6 +2144,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
             matured_ne=matured_ne,
             asset_ids=asset_ids,
             keep_grad=bool(keep_grad and self.training),
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
         )
         if (
             self.training
@@ -1555,6 +2159,11 @@ class MarsTitanF5ApexAgentic(nn.Module):
             self.agentic_tools.update_grpo_loto_prior(
                 state["last_f5_spec_alphas"],  # type: ignore[arg-type]
                 y_1d,
+                adv_std_floor=adv_std_floor,
+                matured_at_ts_ns=matured_at_ts_ns,
+                decision_ts_ns=decision_ts_ns,
+                is_oof=is_oof,
+                require_matured=eff_require_matured,
             )
         if (
             self.training
@@ -1568,6 +2177,11 @@ class MarsTitanF5ApexAgentic(nn.Module):
             self.arsenal32.update_grpo_loto_prior(
                 state["last_f5_arsenal32_spec_alphas"],  # type: ignore[arg-type]
                 y_1d,
+                adv_std_floor=adv_std_floor,
+                matured_at_ts_ns=matured_at_ts_ns,
+                decision_ts_ns=decision_ts_ns,
+                is_oof=is_oof,
+                require_matured=eff_require_matured,
             )
         return st_next
 
@@ -1575,7 +2189,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
 def build_mars_titan_f5_apex_agentic(
     variant: str | MarsTitanF5Config = "F5_apex_agentic",
     *,
-    market: Literal["US", "CN"] | None = None,
+    market: Literal["US", "CN", "CRYPTO"] | None = None,
     **overrides: Any,
 ) -> MarsTitanF5ApexAgentic:
     """Factory building Official Family 5 (`F5_mars_titan_apex_agentic`) or its ablations."""

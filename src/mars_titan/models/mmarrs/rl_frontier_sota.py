@@ -86,7 +86,7 @@ __all__ = [
 ]
 
 PRE_2024_DAY_LIMIT: int = 19723  # 2024-01-01 strictly sealed holdout boundary
-VALID_MARKETS: tuple[str, ...] = ("US", "CN")
+VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 EULER_GAMMA: float = 0.5772156649015329
 _NUM_META_CONTROLS: int = 5  # gross, trade_rate, vol_power, dis_kappa, refine_gate
 

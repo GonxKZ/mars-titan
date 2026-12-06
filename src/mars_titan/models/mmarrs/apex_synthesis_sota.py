@@ -179,7 +179,7 @@ APEX_SYNTHESIS_PRESETS: dict[str, dict[str, Any]] = {
         preserve_phase_norm=False,
         residual_gate_init=0.02,
         residual_scale_init=None,
-        agc_mode="standard",
+        agc_mode="exclude_f4",
     ),
     "3MEM_M8_apex_synthesis": dict(
         sv_rank=16,
@@ -194,7 +194,7 @@ APEX_SYNTHESIS_PRESETS: dict[str, dict[str, Any]] = {
         preserve_phase_norm=True,
         residual_gate_init=0.02,
         residual_scale_init=0.08,
-        agc_mode="standard",
+        agc_mode="exclude_f4",
     ),
 }
 

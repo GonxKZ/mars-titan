@@ -429,6 +429,10 @@ class _OmniContinuumMemoryBank(nn.Module):
         precision: Tensor | None = None,
         valid_mask: Tensor | None = None,
         update_traces: bool = True,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        killswitch_signal: Any | None = None,
+        as_of_ts_ns: Any | None = None,
     ) -> tuple[Tensor, Tensor]:
         dt = _master_dtype(h)
         dev = h.device
@@ -470,6 +474,37 @@ class _OmniContinuumMemoryBank(nn.Module):
         # Strictly causal post-recall update (visible ONLY to bars > t!)
         if update_traces:
             with torch.no_grad():
+                v15_ks_active = False
+                lr_t: Tensor | None = None
+                all_frozen: Tensor | None = None
+                ks_sig: Any | None = None
+                eff_ts: Any | None = as_of_ts_ns
+                if v15_coupling is not None and (
+                    v15_context is not None or killswitch_signal is not None
+                ):
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        V15CouplingContext,
+                        resolve_v15_ttt_scales,
+                    )
+
+                    eff_ctx = (
+                        v15_context
+                        if v15_context is not None
+                        else V15CouplingContext(
+                            killswitch_signal=killswitch_signal, as_of_ts_ns=as_of_ts_ns
+                        )
+                    )
+                    eff_ts = getattr(eff_ctx, "as_of_ts_ns", as_of_ts_ns)
+                    v15_ks_active, lr_t, _mom_t, frozen_t, ks_sig = resolve_v15_ttt_scales(
+                        v15_coupling,
+                        eff_ctx,
+                        device=dev,
+                        dtype=torch.float32,
+                        n_assets=n_assets,
+                        require_caller_clock=True,
+                    )
+                    if v15_ks_active:
+                        all_frozen = frozen_t.all()
                 if valid_mask is None:
                     wf = torch.isfinite(h).all(dim=-1).to(dtype=torch.float32).unsqueeze(-1)
                 else:
@@ -487,7 +522,51 @@ class _OmniContinuumMemoryBank(nn.Module):
                 denom = wf.sum().clamp_min(1.0)
                 k_d = k_norm.detach().to(dtype=torch.float32) * wf
                 v_d = v_cur.detach().to(dtype=torch.float32)
-                # Delta-rule write: Delta = K^T (V - K W) / denom
+                # Delta-rule write: Delta = K^T (V - K W) / denom (with V15 KillSwitch TTT brake!)
+                is_scalar_ctrl = False
+                if v15_ks_active:
+                    assert lr_t is not None and ks_sig is not None
+                    is_scalar_ctrl = (
+                        lr_t.ndim == 0
+                        and not (isinstance(eff_ts, Tensor) and eff_ts.ndim >= 1)
+                        and not (
+                            isinstance(ks_sig.miras_yaad_delta, Tensor)
+                            and ks_sig.miras_yaad_delta.ndim >= 1
+                        )
+                        and not (
+                            isinstance(ks_sig.miras_yaad_damping_scale, Tensor)
+                            and ks_sig.miras_yaad_damping_scale.ndim >= 1
+                        )
+                    )
+                lr_base_t = (
+                    torch.full((), float(self.write_lr), device=dev, dtype=torch.float32)
+                    if (v15_ks_active and is_scalar_ctrl)
+                    else None
+                )
+                mom_zero_t = (
+                    torch.zeros((), device=dev, dtype=torch.float32)
+                    if (v15_ks_active and is_scalar_ctrl)
+                    else None
+                )
+                k_d_vec = k_d
+                if v15_ks_active and not is_scalar_ctrl:
+                    assert lr_t is not None and ks_sig is not None
+                    lr_row = lr_t.reshape(-1, 1) if lr_t.ndim == 1 else lr_t
+                    k_d_vec = k_d * lr_row
+                    dmp = ks_sig.miras_yaad_damping_scale
+                    if dmp is not None:
+                        if isinstance(dmp, Tensor):
+                            dmp_t = dmp.to(device=dev, dtype=torch.float32)
+                            if dmp_t.ndim > 1 or (
+                                dmp_t.ndim == 1 and int(dmp_t.shape[0]) not in (1, n_assets)
+                            ):
+                                raise ValueError(
+                                    f"miras_yaad_damping_scale shape {tuple(dmp_t.shape)} "
+                                    f"incompatible with n_assets={n_assets}"
+                                )
+                            k_d_vec = k_d_vec * (dmp_t.reshape(-1, 1) if dmp_t.ndim == 1 else dmp_t)
+                        else:
+                            k_d_vec = k_d_vec * float(dmp)
                 for decay, buf in (
                     (self.fast_decay, self.mem_fast_traces),
                     (self.med_decay, self.mem_med_traces),
@@ -495,10 +574,70 @@ class _OmniContinuumMemoryBank(nn.Module):
                 ):
                     pred_v = torch.matmul(k_norm.detach().to(dtype=torch.float32), buf)
                     err_v = (v_d - pred_v).clamp(-5.0, 5.0)
-                    delta = torch.matmul(k_d.transpose(0, 1), err_v) / denom
-                    updated = self._clip_frob(decay * buf + self.write_lr * delta)
+                    if v15_ks_active:
+                        assert lr_t is not None and all_frozen is not None and ks_sig is not None
+                        if is_scalar_ctrl:
+                            assert lr_base_t is not None and mom_zero_t is not None
+                            delta = torch.matmul(k_d.transpose(0, 1), err_v) / denom
+                            eff_lr, _, eff_delta = v15_coupling.modulate_ttt_write(
+                                lr_base_t,
+                                mom_zero_t,
+                                delta,
+                                killswitch_signal=ks_sig,
+                                as_of_ts_ns=eff_ts,
+                            )
+                            dec_t = torch.full((), float(decay), device=dev, dtype=torch.float32)
+                            eff_decay = v15_coupling.scale_retention_decay(
+                                dec_t,
+                                killswitch_signal=ks_sig,
+                                as_of_ts_ns=eff_ts,
+                            )
+                            cand = self._clip_frob(eff_decay * buf + eff_lr * eff_delta)
+                        else:
+                            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                                miras_yaad_clip_tensor_fp64,
+                            )
+
+                            delta = torch.matmul(k_d_vec.transpose(0, 1), err_v) / denom
+                            lr_mean = lr_t.mean()
+                            rad = ks_sig.miras_yaad_delta
+                            r_eff: float | Tensor | None = None
+                            if rad is not None:
+                                if isinstance(rad, Tensor):
+                                    rad_t = rad.to(device=dev, dtype=torch.float64)
+                                    if rad_t.ndim > 1 or (
+                                        rad_t.ndim == 1 and int(rad_t.shape[0]) not in (1, n_assets)
+                                    ):
+                                        raise ValueError(
+                                            f"miras_yaad_delta shape {tuple(rad_t.shape)} "
+                                            f"incompatible with n_assets={n_assets}"
+                                        )
+                                    r_eff = rad_t.amin().clamp_min(1e-12)
+                                else:
+                                    r_eff = max(float(rad), 1e-12)
+                            elif ks_sig.miras_yaad_damping_scale is None:
+                                _cfg_vc = getattr(v15_coupling, "config", None)
+                                _cfg_yd = getattr(_cfg_vc, "yaad_huber_delta", None)
+                                r_eff = max(float(_cfg_yd), 1e-12) if _cfg_yd is not None else None
+                            if ks_sig.miras_yaad_damping_scale is None and r_eff is not None:
+                                r_scaled = (r_eff * lr_mean.to(dtype=torch.float64)).clamp_min(
+                                    1e-30
+                                )
+                                delta = miras_yaad_clip_tensor_fp64(delta, delta=r_scaled).to(
+                                    dtype=torch.float32
+                                )
+                            eff_decay = (1.0 - lr_mean) + lr_mean * float(decay)
+                            cand = self._clip_frob(eff_decay * buf + float(self.write_lr) * delta)
+                        updated = torch.where(all_frozen, buf, cand)
+                    else:
+                        delta = torch.matmul(k_d.transpose(0, 1), err_v) / denom
+                        updated = self._clip_frob(decay * buf + self.write_lr * delta)
                     buf.copy_(updated)
-                self.mem_step_traces.add_(1.0)
+                if v15_ks_active:
+                    assert all_frozen is not None
+                    self.mem_step_traces.add_((~all_frozen).to(dtype=self.mem_step_traces.dtype))
+                else:
+                    self.mem_step_traces.add_(1.0)
 
         return h_mem, w_scales.mean(dim=0)
 
@@ -859,6 +998,10 @@ class MarsTitanOmni5FamilyApex(nn.Module):
     def reset_grpo_loto_prior(self) -> None:
         return None
 
+    def agc_excluded_param_ids(self) -> frozenset[int]:
+        """Return exact `id(param)` set for `[ROI #4]` `exclude_f4` AGC router protection."""
+        return frozenset(id(p) for p in self.f4_cognitive_router.parameters())
+
     def forward_latent(
         self,
         h_in: Tensor,
@@ -872,12 +1015,77 @@ class MarsTitanOmni5FamilyApex(nn.Module):
         adv_usd: Tensor | None = None,
         horizon_mask: Tensor | None = None,
         update_traces: bool = True,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
     ) -> dict[str, Any]:
         """Core strict-FP32/FP64 5-family latent synthesis (O(N*D*r), 0 syncs, 0 Dynamo breaks)."""
+        v15_active = False
+        v15_bridge_active = False
+        if (
+            v15_coupling is not None
+            or v15_factor_bridge is not None
+            or v15_unified_horizon_head is not None
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                is_v15_coupling_active,
+                is_v15_factor_bridge_active,
+            )
+
+            v15_active = is_v15_coupling_active(v15_coupling, v15_context)
+            v15_bridge_active = is_v15_factor_bridge_active(v15_factor_bridge, v15_factors)
+            if v15_active or v15_bridge_active or v15_unified_horizon_head is not None:
+                assert_v15_strict_fp32_runtime(
+                    h_in,
+                    modality_latents,
+                    modality_mask,
+                    mod_miss,
+                    target_returns,
+                    micro_noise_target,
+                    adv_usd,
+                    v15_factors,
+                    module=self,
+                )
+        v15_ks_sig = getattr(v15_context, "killswitch_signal", None) if v15_active else None
+        v15_ts_ns = getattr(v15_context, "as_of_ts_ns", None) if v15_active else None
         orig_dt = h_in.dtype
         dt = _master_dtype(h_in)
         dev = h_in.device
         n_assets = int(h_in.shape[0])
+
+        # Resolve KillSwitch gross cap & TTT freeze up front (strict caller clock even when
+        # update_traces=False; 0 host syncs; freezes non-TTT EMA traces too when lr_scale==0).
+        ks_cap_t: Tensor | None = None
+        v15_ema_all_frozen: Tensor | None = None
+        if v15_active and v15_ks_sig is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                resolve_v15_gross_cap,
+                resolve_v15_ttt_scales,
+            )
+
+            ks_cap_t = resolve_v15_gross_cap(
+                v15_coupling,
+                v15_context,
+                device=dev,
+                dtype=torch.float64,
+                n_assets=n_assets,
+                require_caller_clock=True,
+            )
+            if update_traces:
+                _ttt_on, _lr_s, _mom_s, _frz_t, _ = resolve_v15_ttt_scales(
+                    v15_coupling,
+                    v15_context,
+                    device=dev,
+                    dtype=torch.float32,
+                    n_assets=n_assets,
+                    require_caller_clock=True,
+                )
+                if _ttt_on:
+                    v15_ema_all_frozen = _frz_t.all()
 
         with _no_autocast(dev):
             hf = _sanitize(h_in.to(dtype=dt))
@@ -904,6 +1112,11 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 if modality_mask is not None
                 else wf.expand(n_assets, 5)
             )
+            _f2_prev_bufs = (
+                [(b, b.detach().clone()) for _, b in self.f2_holonic_tower.named_buffers()]
+                if v15_ema_all_frozen is not None
+                else None
+            )
             h_b2_holo_raw, holo_diag = self.f2_holonic_tower(
                 hf,
                 valid_mask=fin_row,
@@ -911,6 +1124,10 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 modality_latents=eff_mod_lat,
                 update_persistence=update_traces,
             )
+            if _f2_prev_bufs is not None and v15_ema_all_frozen is not None:
+                with torch.no_grad():
+                    for _buf, _prev in _f2_prev_bufs:
+                        _buf.copy_(torch.where(v15_ema_all_frozen, _prev, _buf))
             h_b2_holo = _sanitize(h_b2_holo_raw.to(dtype=dt))
 
             # -----------------------------------------------------------------
@@ -931,9 +1148,18 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             )
             e_bulk = (e_diff_rms / e_base_rms.clamp_min(1e-4)).clamp(0.0, 4.0)
 
+            _f3_prev_bufs = (
+                [(b, b.detach().clone()) for _, b in self.f3_gauge_transport.named_buffers()]
+                if v15_ema_all_frozen is not None
+                else None
+            )
             h_gauge_raw, gauge_diag = self.f3_gauge_transport(
                 h_sv, valid_mask=fin_row, update_traces=update_traces
             )
+            if _f3_prev_bufs is not None and v15_ema_all_frozen is not None:
+                with torch.no_grad():
+                    for _buf, _prev in _f3_prev_bufs:
+                        _buf.copy_(torch.where(v15_ema_all_frozen, _prev, _buf))
             h_gauge = _sanitize(h_gauge_raw.to(dtype=dt))
 
             # -----------------------------------------------------------------
@@ -953,6 +1179,10 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 precision=pi,
                 valid_mask=fin_row,
                 update_traces=update_traces,
+                v15_coupling=v15_coupling if v15_active else None,
+                v15_context=v15_context if v15_active else None,
+                killswitch_signal=v15_ks_sig,
+                as_of_ts_ns=v15_ts_ns,
             )
 
             # -----------------------------------------------------------------
@@ -985,6 +1215,26 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             z_loop: Tensor = loop_out["z_out"]
             step_latents: list[Tensor] = loop_out["step_latents"]
 
+            # V15 opt-in intra-OMNI deep coupling + optional B8 factor bridge
+            v15_diag: dict[str, Any] | None = None
+            if v15_active:
+                z_loop, v15_diag = v15_coupling(z_loop, context=v15_context)
+            if v15_bridge_active:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    apply_v15_optional_factor_bridge,
+                    extract_v15_fm8_partition_ids,
+                )
+
+                z_loop = apply_v15_optional_factor_bridge(
+                    z_loop,
+                    v15_factor_bridge,
+                    v15_factors,
+                    factor_mask=v15_factor_mask,
+                    preserve_phase_norm=False,
+                    fm8_partition_ids=extract_v15_fm8_partition_ids(v15_context),
+                    strict_fp32=True,
+                )
+
             # -----------------------------------------------------------------
             # BRANCH 5 (F5 + W11.3): ClosedLoopNoiseCoupledDualHead + SCRC + §22.8
             # -----------------------------------------------------------------
@@ -1015,11 +1265,48 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 loop_conflict,
                 valid_mask=fin_row,
             )
-            gf = max(float(self.config.gross_floor), HARD_GROSS_FLOOR_MIN)
-            span = max(1.0 - gf, 1e-6)
-            scrc_u = ((scrc_out["attenuation"] - gf) / span).clamp(0.0, 1.0)
-            noise_u = ((cl_out["noise_scale"] - gf) / span).clamp(0.0, 1.0)
-            attenuation = (gf + span * scrc_u * noise_u).clamp(gf, 1.0)
+            base_gf = max(float(self.config.gross_floor), HARD_GROSS_FLOOR_MIN)
+            base_span = max(1.0 - base_gf, 1e-6)
+            scrc_u = ((scrc_out["attenuation"] - base_gf) / base_span).clamp(0.0, 1.0)
+            noise_u = ((cl_out["noise_scale"] - base_gf) / base_span).clamp(0.0, 1.0)
+            gf_diag: float | Tensor
+            if ks_cap_t is not None:
+                base_gf_t = torch.full((), base_gf, device=dev, dtype=dt)
+                one_t = torch.ones((), device=dev, dtype=dt)
+                ks_cap_dt = ks_cap_t.to(dtype=dt)
+                gf_t = torch.minimum(base_gf_t, ks_cap_dt)
+                upper_cap_t = torch.minimum(one_t, ks_cap_dt)
+                span_t = (upper_cap_t - gf_t).clamp_min(0.0)
+                att_cand = torch.maximum(
+                    gf_t, torch.minimum(upper_cap_t, gf_t + span_t * scrc_u * noise_u)
+                )
+                attenuation = torch.where(
+                    upper_cap_t <= 0.0,
+                    torch.zeros_like(scrc_out["attenuation"]),
+                    torch.where(
+                        span_t > 1e-6,
+                        att_cand,
+                        gf_t.expand_as(scrc_out["attenuation"]),
+                    ),
+                )
+                _raw_cap = (
+                    v15_ks_sig.get("gross_exposure_cap", 1.0)
+                    if isinstance(v15_ks_sig, Mapping)
+                    else getattr(v15_ks_sig, "gross_exposure_cap", 1.0)
+                )
+                if not isinstance(_raw_cap, bool) and isinstance(_raw_cap, (int, float)):
+                    gf_diag = min(base_gf, max(0.0, min(1.0, float(_raw_cap))))
+                else:
+                    gf_diag = torch.minimum(
+                        torch.full((), base_gf, device=dev, dtype=torch.float64), ks_cap_t
+                    )
+            else:
+                gf_diag = base_gf
+                span = max(1.0 - base_gf, 0.0)
+                if span > 1e-6:
+                    attenuation = (base_gf + span * scrc_u * noise_u).clamp(base_gf, 1.0)
+                else:
+                    attenuation = torch.full_like(scrc_out["attenuation"], base_gf)
             gross_exposure = (
                 (attenuation * wf.squeeze(-1)).sum() / wf.sum().clamp(min=1.0)
                 if n_assets > 0
@@ -1032,12 +1319,44 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             )
             cal_pred, liq_diag = self.f5_liq_amp_head(raw_pred, adv_usd=adv_usd, valid_mask=fin_row)
             h_out_n = self.out_norm(h_clean_final)
-            q_raw = F.linear(
-                h_out_n,
-                self.quantile_head.weight.to(device=dev, dtype=dt),
-                self.quantile_head.bias.to(device=dev, dtype=dt),
-            ).view(n_assets, self.n_horizons, self.n_quantiles)
-            quantiles = torch.cummax(cal_pred.unsqueeze(-1) + 0.25 * q_raw, dim=-1).values
+            v15_ho: Any | None = None
+            if v15_unified_horizon_head is not None:
+                # [ROI #1] Replace dead torch.cummax with UnifiedHorizonHead (10/12H x 19Q + ruin)
+                v15_ho = v15_unified_horizon_head(h_out_n)
+                quantiles = v15_ho.quantiles_log.to(device=dev, dtype=dt)
+                if v15_active and v15_coupling._hook_active(
+                    "compute_end_to_end_decision_head",
+                    enabled=True,
+                    context_enabled=getattr(v15_context, "enabled", None),
+                ):
+                    dec_out = v15_coupling.compute_end_to_end_decision_head(
+                        h_out_n,
+                        horizon_output=v15_ho,
+                        horizon_idx=getattr(v15_context, "horizon_idx", None),
+                        w_prev=getattr(v15_context, "w_prev", None),
+                        adv_ctx=getattr(v15_context, "adv_ctx", None),
+                        killswitch_signal=v15_ks_sig,
+                        as_of_ts_ns=v15_ts_ns,
+                        realized_returns=getattr(v15_context, "realized_returns", None),
+                        factor_loadings=getattr(v15_context, "factor_loadings", None),
+                        tradable_mask=getattr(v15_context, "tradable_mask", None),
+                        market_ids=getattr(v15_context, "market_ids", None),
+                        instrument_types=getattr(v15_context, "instrument_types", None),
+                        fm8_partition_id=getattr(v15_context, "fm8_partition_id", None),
+                        partition_gross_budgets=getattr(
+                            v15_context, "partition_gross_budgets", None
+                        ),
+                        enabled=True,
+                    )
+                    v15_diag = dict(v15_diag or {})
+                    v15_diag["decision"] = dec_out
+            else:
+                q_raw = F.linear(
+                    h_out_n,
+                    self.quantile_head.weight.to(device=dev, dtype=dt),
+                    self.quantile_head.bias.to(device=dev, dtype=dt),
+                ).view(n_assets, self.n_horizons, self.n_quantiles)
+                quantiles = torch.cummax(cal_pred.unsqueeze(-1) + 0.25 * q_raw, dim=-1).values
             tb_logits = F.linear(
                 h_out_n,
                 self.tb_head.weight.to(device=dev, dtype=dt),
@@ -1110,7 +1429,7 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             }
             mean_prec = (pi.mean(dim=-1) * wf.squeeze(-1)).sum() / wf.sum().clamp(min=1.0)
 
-            return {
+            out_dict: dict[str, Any] = {
                 "alpha": cal_pred.to(dtype=orig_dt),
                 "pred_return": cal_pred.to(dtype=orig_dt),
                 "quantiles": quantiles.to(dtype=orig_dt),
@@ -1144,13 +1463,27 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                 "diagnostics": {
                     "omni_family": "MARS_TITAN_OMNI_5FAM_APEX",
                     "omni_market": self.market,
-                    "omni_gross_floor": gf,
+                    "omni_gross_floor": gf_diag,
                     "omni_gross_exposure": gross_exposure.to(dtype=orig_dt),
                     "omni_metric_cond": gauge_diag["metric_condition_proxy"].to(dtype=orig_dt),
                     "omni_r_universe": holo_diag["r_scale3_universe"].to(dtype=orig_dt),
                     "omni_liq_damp": liq_diag["liquidity_damp_factor"].to(dtype=orig_dt),
                 },
             }
+            if v15_diag is not None:
+                out_dict["v15_coupling"] = v15_diag
+            if v15_ho is not None:
+                out_dict["v15_horizon_output"] = v15_ho
+            if v15_active or v15_bridge_active or v15_unified_horizon_head is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    attach_v15_strict_fp32_backward_guard,
+                )
+
+                for _gk in ("alpha", "pred_return", "quantiles", "final_hidden"):
+                    _gv = out_dict.get(_gk)
+                    if isinstance(_gv, Tensor) and _gv.is_floating_point() and _gv.requires_grad:
+                        out_dict[_gk] = attach_v15_strict_fp32_backward_guard(_gv)
+            return out_dict
 
     def forward_sequence(
         self,
@@ -1158,19 +1491,71 @@ class MarsTitanOmni5FamilyApex(nn.Module):
         *,
         valid_mask_seq: Tensor | None = None,
         update_traces: bool = True,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
     ) -> list[dict[str, Any]]:
         """Run exact sequential online forward over `[T, N, D]` (`0.00e+00` online==batch)."""
         t_len = int(h_seq.shape[0])
+        has_v15 = (
+            v15_coupling is not None
+            or v15_context is not None
+            or v15_unified_horizon_head is not None
+            or v15_factor_bridge is not None
+            or v15_factors is not None
+            or v15_factor_mask is not None
+        )
+        if has_v15 and isinstance(v15_context, (list, tuple)) and len(v15_context) != t_len:
+            raise ValueError(
+                f"v15_context sequence length {len(v15_context)} != h_seq time length T={t_len}"
+            )
         outs: list[dict[str, Any]] = []
         for t in range(t_len):
             vm_t = valid_mask_seq[t] if valid_mask_seq is not None else None
-            outs.append(
-                self.forward_latent(
-                    h_seq[t],
-                    valid_mask=vm_t,
-                    update_traces=update_traces,
+            if not has_v15:
+                outs.append(
+                    self.forward_latent(
+                        h_seq[t],
+                        valid_mask=vm_t,
+                        update_traces=update_traces,
+                    )
                 )
-            )
+            else:
+                ctx_t = v15_context[t] if isinstance(v15_context, (list, tuple)) else v15_context
+                fac_t = (
+                    v15_factors[t]
+                    if (
+                        isinstance(v15_factors, Tensor)
+                        and v15_factors.ndim == 3
+                        and int(v15_factors.shape[0]) == t_len
+                    )
+                    else v15_factors
+                )
+                fmask_t = (
+                    v15_factor_mask[t]
+                    if (
+                        isinstance(v15_factor_mask, Tensor)
+                        and v15_factor_mask.ndim == 3
+                        and int(v15_factor_mask.shape[0]) == t_len
+                    )
+                    else v15_factor_mask
+                )
+                outs.append(
+                    self.forward_latent(
+                        h_seq[t],
+                        valid_mask=vm_t,
+                        update_traces=update_traces,
+                        v15_coupling=v15_coupling,
+                        v15_context=ctx_t,
+                        v15_unified_horizon_head=v15_unified_horizon_head,
+                        v15_factor_bridge=v15_factor_bridge,
+                        v15_factors=fac_t,
+                        v15_factor_mask=fmask_t,
+                    )
+                )
         return outs
 
     def forward(
@@ -1186,6 +1571,29 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             return self.forward_latent(batch, **kwargs)
         if not isinstance(batch, Mapping):
             raise TypeError(f"Expected Mapping or Tensor, got {type(batch).__name__}")
+
+        _vc = kwargs.get("v15_coupling")
+        _vctx = kwargs.get("v15_context")
+        _vuh = kwargs.get("v15_unified_horizon_head")
+        _vfb = kwargs.get("v15_factor_bridge")
+        _vf = kwargs.get("v15_factors")
+        if _vc is not None or _vfb is not None or _vuh is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                extract_v15_fm8_partition_ids,
+                is_v15_coupling_active,
+                is_v15_factor_bridge_active,
+                with_v15_context_fm8,
+            )
+
+            _on = is_v15_coupling_active(_vc, _vctx)
+            _br_on = is_v15_factor_bridge_active(_vfb, _vf)
+            if _on or _br_on or _vuh is not None:
+                assert_v15_strict_fp32_runtime(_vf, module=self, batch=batch)
+            if _on or _br_on:
+                _fm8 = extract_v15_fm8_partition_ids(_vctx, batch)
+                if _fm8 is not None:
+                    _vctx = with_v15_context_fm8(_vctx, _fm8)
 
         h_base, mod_lat, mod_mask, mod_miss, valid_row = self.mm_encoder(batch)
         target_returns = batch.get("target_returns")
@@ -1203,6 +1611,12 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             adv_usd=adv_usd if isinstance(adv_usd, Tensor) else None,
             horizon_mask=h_mask if isinstance(h_mask, Tensor) else None,
             update_traces=bool(kwargs.get("update_traces", True)),
+            v15_coupling=_vc,
+            v15_context=_vctx,
+            v15_unified_horizon_head=_vuh,
+            v15_factor_bridge=_vfb,
+            v15_factors=_vf,
+            v15_factor_mask=kwargs.get("v15_factor_mask"),
         )
 
 
