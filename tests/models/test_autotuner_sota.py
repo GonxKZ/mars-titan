@@ -22,6 +22,7 @@ import ast
 import copy
 import inspect
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -604,7 +605,7 @@ def test_muon_hybrid_optimizer_on_real_mmarrs_titan_and_sota_factory() -> None:
     torch.manual_seed(11)
     toy = nn.Sequential(nn.Linear(8, 16), nn.SiLU(), nn.Linear(16, 1))
     x_toy = torch.randn(32, 8)
-    y_toy = (x_toy[:, :1] * 0.5 - x_toy[:, 1:2] * 0.3)
+    y_toy = x_toy[:, :1] * 0.5 - x_toy[:, 1:2] * 0.3
     sf_opt = build_sota_optimizer(
         toy, optimizer_type="schedule_free_adamw", lr=2e-2, weight_decay=1e-4, sf_warmup_steps=2
     )
@@ -715,25 +716,57 @@ def test_edge_cases_9param_default_space_asha_rungs_bf16_optimizers_and_nan_safe
         if rec.status == "pruned":
             assert rec.max_resource_reached in {1, 3}
 
-    # 2) Seguridad BF16 en MuonHybridOptimizer y ScheduleFreeAdamW + state_dict roundtrip
+    # 2) Política #1934: MuonHybridOptimizer rechaza BF16 fail-closed; FP32 puro pasa + roundtrip
     torch.manual_seed(5)
     net_bf16 = nn.Sequential(nn.Linear(12, 16), nn.SiLU(), nn.Linear(16, 4)).to(torch.bfloat16)
-    x_bf = torch.randn(16, 12, dtype=torch.bfloat16)
-    y_bf = torch.randn(16, 4, dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="STRICT_FP32_POLICY_VIOLATION"):
+        build_sota_optimizer(
+            copy.deepcopy(net_bf16), optimizer_type="muon_hybrid", lr=1e-2, weight_decay=1e-3
+        )
+
+    net_fp32 = nn.Sequential(nn.Linear(12, 16), nn.SiLU(), nn.Linear(16, 4)).to(torch.float32)
+    x_fp32 = torch.randn(16, 12, dtype=torch.float32)
+    y_fp32 = torch.randn(16, 4, dtype=torch.float32)
+
+    def _assert_state_dict_bit_exact(a: Any, b: Any, path: str = "state_dict") -> None:
+        assert type(a) is type(b), f"{path}: type mismatch {type(a).__name__} != {type(b).__name__}"
+        if isinstance(a, torch.Tensor):
+            assert a.dtype == b.dtype and a.shape == b.shape, f"{path}: tensor meta mismatch"
+            assert torch.equal(a, b), f"{path}: tensor values differ after state_dict roundtrip"
+        elif isinstance(a, dict):
+            assert set(a.keys()) == set(b.keys()), f"{path}: key mismatch"
+            for k in a:
+                _assert_state_dict_bit_exact(a[k], b[k], f"{path}[{k!r}]")
+        elif isinstance(a, (list, tuple)):
+            assert len(a) == len(b), f"{path}: length mismatch"
+            for i, (va, vb) in enumerate(zip(a, b, strict=True)):
+                _assert_state_dict_bit_exact(va, vb, f"{path}[{i}]")
+        else:
+            assert a == b, f"{path}: value mismatch {a!r} != {b!r}"
+
     for opt_kind in ("muon_hybrid", "schedule_free_adamw"):
-        m_c = copy.deepcopy(net_bf16)
+        m_c = copy.deepcopy(net_fp32)
+        p0 = [p.detach().clone() for p in m_c.parameters()]
         opt_c = build_sota_optimizer(m_c, optimizer_type=opt_kind, lr=1e-2, weight_decay=1e-3)
         for _ in range(4):
             opt_c.zero_grad(set_to_none=True)
-            loss = nn.functional.mse_loss(m_c(x_bf), y_bf)
+            loss = nn.functional.mse_loss(m_c(x_fp32), y_fp32)
+            assert bool(torch.isfinite(loss).item()), f"{opt_kind}: non-finite loss {loss!r}"
             loss.backward()
             opt_c.step()
+        max_move = max(
+            float((p.detach() - q).abs().max().item())
+            for p, q in zip(m_c.parameters(), p0, strict=True)
+        )
+        assert max_move > 0.0, f"{opt_kind}: weights failed to move after 4 FP32 steps"
         if isinstance(opt_c, ScheduleFreeAdamW):
             opt_c.eval()
             opt_c.train()
-        opt_c.load_state_dict(opt_c.state_dict())
+        sd_before = copy.deepcopy(opt_c.state_dict())
+        opt_c.load_state_dict(sd_before)
+        _assert_state_dict_bit_exact(sd_before, opt_c.state_dict(), f"{opt_kind}.state_dict")
         for p in m_c.parameters():
-            assert p.dtype == torch.bfloat16
+            assert p.dtype == torch.float32
             assert torch.isfinite(p).all()
 
     # 3) OptimalFitController con auto_adjust_underfitting=True y resistencia a NaN
@@ -905,11 +938,15 @@ def test_p0_7_muon_ns5_bf16_extreme_3d_moe_batched_and_per_param_step() -> None:
             opt_gpu.zero_grad(set_to_none=True)
             xg = torch.randn(16, 16, device="cuda")
             loss_g = (
-                m_gpu.w2(m_gpu.w1(xg))
-                + torch.einsum("nd,edk->nk", xg, m_gpu.experts)
-                + m_gpu.bias_1d
-                + m_gpu.unused_1d
-            ).pow(2).mean()
+                (
+                    m_gpu.w2(m_gpu.w1(xg))
+                    + torch.einsum("nd,edk->nk", xg, m_gpu.experts)
+                    + m_gpu.bias_1d
+                    + m_gpu.unused_1d
+                )
+                .pow(2)
+                .mean()
+            )
             loss_g.backward()
             opt_gpu.step()
         for p in m_gpu.parameters():
@@ -945,7 +982,6 @@ def test_p1_5_shrink_and_perturb_single_device_sync_ast() -> None:
         rep = shrink_and_perturb(m_g, shrink=0.8, perturb=0.02, seed=99)
         assert rep["all_finite"] is True
         assert rep["norm_after"] < rep["norm_before"]
-
 
 
 def test_audit_ledger_lossless_jsonl_gz_roundtrip_append_and_size_reduction(tmp_path) -> None:
@@ -988,5 +1024,3 @@ def test_audit_ledger_lossless_jsonl_gz_roundtrip_append_and_size_reduction(tmp_
     assert reloaded[:24] == plain_rows
     assert reloaded[-1]["trial_id"] == 999
     assert reloaded[-1]["score"] == pytest.approx(0.42)
-
-

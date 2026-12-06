@@ -630,43 +630,192 @@ def build_blackwell_profile(
 # ---------------------------------------------------------------------------
 
 
+def _iter_torch_fp32_precision_nodes() -> tuple[tuple[str, Any], ...]:
+    """Return all 9 PyTorch 2.14+ ``fp32_precision`` backend nodes without calling ``hasattr``."""
+    be = getattr(torch, "backends", None)
+    cuda_be = getattr(be, "cuda", None) if be is not None else None
+    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+    mkldnn_be = getattr(be, "mkldnn", None) if be is not None else None
+    return (
+        ("backends", be),
+        ("cuda.matmul", matmul_be),
+        ("cudnn", cudnn_be),
+        ("cudnn.conv", getattr(cudnn_be, "conv", None) if cudnn_be is not None else None),
+        ("cudnn.rnn", getattr(cudnn_be, "rnn", None) if cudnn_be is not None else None),
+        ("mkldnn", mkldnn_be),
+        ("mkldnn.matmul", getattr(mkldnn_be, "matmul", None) if mkldnn_be is not None else None),
+        ("mkldnn.conv", getattr(mkldnn_be, "conv", None) if mkldnn_be is not None else None),
+        ("mkldnn.rnn", getattr(mkldnn_be, "rnn", None) if mkldnn_be is not None else None),
+    )
+
+
+def _read_fp32_precision_knobs() -> dict[str, str | None]:
+    """Safely read all 9 PyTorch 2.14+ ``fp32_precision`` knobs without ``hasattr``."""
+    out: dict[str, str | None] = {}
+    for label, node in _iter_torch_fp32_precision_nodes():
+        if node is None:
+            out[label] = None
+            continue
+        try:
+            val = getattr(node, "fp32_precision", None)
+        except (AttributeError, RuntimeError):
+            val = None
+        out[label] = None if val is None else str(val)
+    return out
+
+
+def _apply_strict_ieee_fp32_knobs() -> None:
+    """Set all 9 PyTorch 2.14+ ``fp32_precision`` knobs to ``'ieee'`` & ensure FP32/FP64 default."""
+    if torch.get_default_dtype() not in (torch.float32, torch.float64):
+        torch.set_default_dtype(torch.float32)
+    for _label, node in _iter_torch_fp32_precision_nodes():
+        if node is None:
+            continue
+        try:
+            node.fp32_precision = "ieee"
+        except (AttributeError, RuntimeError):
+            pass
+
+
+def _safe_set_legacy_precision_flags(*, matmul_precision: str, allow_tf32: bool) -> None:
+    """Apply legacy matmul/cuDNN TF32 flags gracefully under PyTorch 2.14+ mixed-API rules.
+
+    Never writes ``mkldnn.allow_tf32`` (avoids Intel-XPU ``UserWarning`` under ``-W error``).
+    """
+    set_mp = getattr(torch, "set_float32_matmul_precision", None)
+    if callable(set_mp):
+        try:
+            set_mp(str(matmul_precision))
+        except RuntimeError:
+            pass
+    be = getattr(torch, "backends", None)
+    cuda_be = getattr(be, "cuda", None) if be is not None else None
+    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    if matmul_be is not None:
+        try:
+            matmul_be.allow_tf32 = bool(allow_tf32)
+        except (AttributeError, RuntimeError):
+            pass
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+    if cudnn_be is not None:
+        try:
+            cudnn_be.allow_tf32 = bool(allow_tf32)
+        except (AttributeError, RuntimeError):
+            pass
+
+
 def _snapshot_torch_precision_flags() -> dict[str, Any]:
+    fp32_knobs = _read_fp32_precision_knobs()
+    get_mp = getattr(torch, "get_float32_matmul_precision", None)
+    matmul_prec = "highest"
+    if callable(get_mp):
+        try:
+            matmul_prec = str(get_mp())
+        except RuntimeError:
+            cm_k = (fp32_knobs.get("cuda.matmul") or "").lower()
+            matmul_prec = "high" if cm_k == "tf32" else "highest"
+
+    be = getattr(torch, "backends", None)
+    cuda_be = getattr(be, "cuda", None) if be is not None else None
+    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+
+    cuda_tf32 = False
+    if matmul_be is not None:
+        try:
+            cuda_tf32 = bool(getattr(matmul_be, "allow_tf32", False))
+        except (AttributeError, RuntimeError):
+            cuda_tf32 = (fp32_knobs.get("cuda.matmul") or "").lower() == "tf32"
+
+    cudnn_tf32 = False
+    if cudnn_be is not None:
+        try:
+            cudnn_tf32 = bool(getattr(cudnn_be, "allow_tf32", False))
+        except (AttributeError, RuntimeError):
+            cudnn_tf32 = any(
+                (fp32_knobs.get(k) or "").lower() == "tf32"
+                for k in ("cudnn", "cudnn.conv", "cudnn.rnn")
+            )
+
+    cudnn_det = False
+    cudnn_bench = False
+    if cudnn_be is not None:
+        try:
+            cudnn_det = bool(getattr(cudnn_be, "deterministic", False))
+        except (AttributeError, RuntimeError):
+            cudnn_det = False
+        try:
+            cudnn_bench = bool(getattr(cudnn_be, "benchmark", False))
+        except (AttributeError, RuntimeError):
+            cudnn_bench = False
+
+    are_det = getattr(torch, "are_deterministic_algorithms_enabled", None)
+    det_alg = bool(are_det()) if callable(are_det) else False
+
     snap: dict[str, Any] = {
-        "float32_matmul_precision": torch.get_float32_matmul_precision()
-        if hasattr(torch, "get_float32_matmul_precision")
-        else "highest",
-        "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32)
-        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul")
-        else False,
-        "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32)
-        if hasattr(torch.backends, "cudnn")
-        else False,
-        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic)
-        if hasattr(torch.backends, "cudnn")
-        else False,
-        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark)
-        if hasattr(torch.backends, "cudnn")
-        else False,
-        "deterministic_algorithms": bool(torch.are_deterministic_algorithms_enabled())
-        if hasattr(torch, "are_deterministic_algorithms_enabled")
-        else False,
+        "fp32_precision": fp32_knobs,
+        "float32_matmul_precision": matmul_prec,
+        "cuda_matmul_allow_tf32": cuda_tf32,
+        "cudnn_allow_tf32": cudnn_tf32,
+        "cudnn_deterministic": cudnn_det,
+        "cudnn_benchmark": cudnn_bench,
+        "deterministic_algorithms": det_alg,
+        "default_dtype": str(torch.get_default_dtype()),
     }
     return snap
 
 
 def _restore_torch_precision_flags(snap: Mapping[str, Any]) -> None:
-    if hasattr(torch, "set_float32_matmul_precision") and "float32_matmul_precision" in snap:
-        torch.set_float32_matmul_precision(str(snap["float32_matmul_precision"]))
-    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-        torch.backends.cuda.matmul.allow_tf32 = bool(snap.get("cuda_matmul_allow_tf32", False))
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.allow_tf32 = bool(snap.get("cudnn_allow_tf32", False))
-        torch.backends.cudnn.deterministic = bool(snap.get("cudnn_deterministic", False))
-        torch.backends.cudnn.benchmark = bool(snap.get("cudnn_benchmark", False))
-    if hasattr(torch, "use_deterministic_algorithms"):
-        torch.use_deterministic_algorithms(
-            bool(snap.get("deterministic_algorithms", False)), warn_only=True
-        )
+    _safe_set_legacy_precision_flags(
+        matmul_precision=str(snap.get("float32_matmul_precision", "highest")),
+        allow_tf32=False,
+    )
+    be = getattr(torch, "backends", None)
+    cuda_be = getattr(be, "cuda", None) if be is not None else None
+    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    if matmul_be is not None and "cuda_matmul_allow_tf32" in snap:
+        try:
+            matmul_be.allow_tf32 = bool(snap["cuda_matmul_allow_tf32"])
+        except (AttributeError, RuntimeError):
+            pass
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+    if cudnn_be is not None:
+        if "cudnn_allow_tf32" in snap:
+            try:
+                cudnn_be.allow_tf32 = bool(snap["cudnn_allow_tf32"])
+            except (AttributeError, RuntimeError):
+                pass
+        try:
+            cudnn_be.deterministic = bool(snap.get("cudnn_deterministic", False))
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            cudnn_be.benchmark = bool(snap.get("cudnn_benchmark", False))
+        except (AttributeError, RuntimeError):
+            pass
+    saved_knobs = snap.get("fp32_precision")
+    if isinstance(saved_knobs, Mapping):
+        for label, node in _iter_torch_fp32_precision_nodes():
+            if node is None or label not in saved_knobs:
+                continue
+            kval = saved_knobs[label]
+            if kval is None:
+                continue
+            try:
+                node.fp32_precision = str(kval)
+            except (AttributeError, RuntimeError):
+                pass
+    use_det = getattr(torch, "use_deterministic_algorithms", None)
+    if callable(use_det):
+        use_det(bool(snap.get("deterministic_algorithms", False)), warn_only=True)
+    saved_dt = snap.get("default_dtype")
+    if isinstance(saved_dt, torch.dtype):
+        torch.set_default_dtype(saved_dt)
+    elif isinstance(saved_dt, str) and saved_dt.startswith("torch."):
+        dt_obj = getattr(torch, saved_dt.removeprefix("torch."), None)
+        if isinstance(dt_obj, torch.dtype):
+            torch.set_default_dtype(dt_obj)
 
 
 def apply_blackwell_fp32_profile(
@@ -687,23 +836,25 @@ def apply_blackwell_fp32_profile(
                 os.environ[k] = v
                 applied_env[k] = v
 
-    if hasattr(torch, "set_float32_matmul_precision"):
-        torch.set_float32_matmul_precision(prof.matmul_precision)
-    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-        torch.backends.cuda.matmul.allow_tf32 = prof.allow_tf32
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.allow_tf32 = prof.allow_tf32
-        if prof.deterministic:
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
+    if prof.precision == "fp32_strict":
+        _apply_strict_ieee_fp32_knobs()
+    _safe_set_legacy_precision_flags(
+        matmul_precision=prof.matmul_precision,
+        allow_tf32=prof.allow_tf32,
+    )
+    be = getattr(torch, "backends", None)
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+    if cudnn_be is not None and prof.deterministic:
+        try:
+            cudnn_be.deterministic = True
+            cudnn_be.benchmark = False
+        except (AttributeError, RuntimeError):
+            pass
 
     det_enabled = False
-    if (
-        prof.deterministic
-        and prof.precision == "fp32_strict"
-        and hasattr(torch, "use_deterministic_algorithms")
-    ):
-        torch.use_deterministic_algorithms(True, warn_only=True)
+    use_det = getattr(torch, "use_deterministic_algorithms", None)
+    if prof.deterministic and prof.precision == "fp32_strict" and callable(use_det):
+        use_det(True, warn_only=True)
         det_enabled = True
 
     req_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (
@@ -760,15 +911,20 @@ def blackwell_precision_context(
 
     prev = _snapshot_torch_precision_flags()
     try:
-        if hasattr(torch, "set_float32_matmul_precision"):
-            torch.set_float32_matmul_precision("highest" if prec == "fp32_strict" else "high")
-        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-            torch.backends.cuda.matmul.allow_tf32 = prec == "tf32"
-        if hasattr(torch.backends, "cudnn"):
-            torch.backends.cudnn.allow_tf32 = prec == "tf32"
-            if det:
-                torch.backends.cudnn.deterministic = True
-                torch.backends.cudnn.benchmark = False
+        if prec == "fp32_strict":
+            _apply_strict_ieee_fp32_knobs()
+        _safe_set_legacy_precision_flags(
+            matmul_precision="highest" if prec == "fp32_strict" else "high",
+            allow_tf32=(prec == "tf32"),
+        )
+        be = getattr(torch, "backends", None)
+        cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+        if cudnn_be is not None and det:
+            try:
+                cudnn_be.deterministic = True
+                cudnn_be.benchmark = False
+            except (AttributeError, RuntimeError):
+                pass
 
         if prec == "bf16" and dev.type in ("cuda", "cpu"):
             amp_ctx: contextlib.AbstractContextManager[Any] = torch.amp.autocast(
@@ -781,8 +937,8 @@ def blackwell_precision_context(
         if (
             prec == "fp32_strict"
             and attn_mod is not None
-            and hasattr(attn_mod, "sdpa_kernel")
-            and hasattr(attn_mod, "SDPBackend")
+            and getattr(attn_mod, "sdpa_kernel", None) is not None
+            and getattr(attn_mod, "SDPBackend", None) is not None
         ):
             sdpa_ctx: contextlib.AbstractContextManager[Any] = attn_mod.sdpa_kernel(
                 attn_mod.SDPBackend.MATH
@@ -1775,14 +1931,8 @@ class WideModelActivationAndVRAMController:
             override_env=override_env,
             device=device,
         )
-        cuda_be = getattr(torch.backends, "cuda", None)
-        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-        if matmul_be is not None and hasattr(matmul_be, "fp32_precision"):
-            matmul_be.fp32_precision = "ieee"
-        cudnn_be = getattr(torch.backends, "cudnn", None)
-        cudnn_conv = getattr(cudnn_be, "conv", None) if cudnn_be is not None else None
-        if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
-            cudnn_conv.fp32_precision = "ieee"
+        _apply_strict_ieee_fp32_knobs()
+        _safe_set_legacy_precision_flags(matmul_precision="highest", allow_tf32=False)
         if apply_env:
             for k, v in (
                 ("NVIDIA_TF32_OVERRIDE", "0"),
@@ -1796,43 +1946,88 @@ class WideModelActivationAndVRAMController:
         return info
 
     def assert_strict_fp32_active(self) -> dict[str, bool]:
-        """Verify live PyTorch runtime obeys strict IEEE FP32 with zero silent autocast/TF32."""
-        matmul_prec = (
-            str(torch.get_float32_matmul_precision())
-            if hasattr(torch, "get_float32_matmul_precision")
-            else "highest"
-        )
-        cuda_tf32 = (
-            bool(torch.backends.cuda.matmul.allow_tf32)
-            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul")
-            else False
-        )
-        cudnn_tf32 = (
-            bool(torch.backends.cudnn.allow_tf32) if hasattr(torch.backends, "cudnn") else False
-        )
-        autocast_cuda = (
-            bool(torch.is_autocast_enabled("cuda"))
-            if hasattr(torch, "is_autocast_enabled")
-            else False
-        )
-        autocast_cpu = (
-            bool(torch.is_autocast_enabled("cpu"))
-            if hasattr(torch, "is_autocast_enabled")
-            else False
-        )
+        """Verify live PyTorch runtime obeys strict IEEE FP32 across all 9 PyTorch 2.14+ knobs."""
         violations: list[str] = []
-        if matmul_prec != "highest":
-            violations.append(f"float32_matmul_precision={matmul_prec!r} (expected 'highest')")
-        if cuda_tf32:
-            violations.append("torch.backends.cuda.matmul.allow_tf32=True (expected False)")
-        if cudnn_tf32:
-            violations.append("torch.backends.cudnn.allow_tf32=True (expected False)")
-        if autocast_cuda:
-            violations.append("CUDA autocast is active (silent bf16/fp16 forbidden)")
-        if autocast_cpu:
-            violations.append("CPU autocast is active (silent bf16/fp16 forbidden)")
+        fp32_nodes = _iter_torch_fp32_precision_nodes()
+        knob_vals: dict[str, str] = {}
+        for label, node in fp32_nodes:
+            if node is None:
+                continue
+            try:
+                prec = getattr(node, "fp32_precision", None)
+            except RuntimeError as exc:
+                violations.append(f"{label}.fp32_precision mixed-API error: {exc}")
+                continue
+            if prec is not None:
+                prec_l = str(prec).lower()
+                knob_vals[label] = prec_l
+                if prec_l not in ("ieee", "none"):
+                    violations.append(
+                        f"torch.backends.{label}.fp32_precision={prec!r} "
+                        "(expected 'ieee' or 'none')"
+                    )
+
+        get_mp = getattr(torch, "get_float32_matmul_precision", None)
+        if callable(get_mp):
+            try:
+                matmul_prec = str(get_mp())
+                if matmul_prec != "highest":
+                    violations.append(
+                        f"float32_matmul_precision={matmul_prec!r} (expected 'highest')"
+                    )
+            except RuntimeError as exc:
+                if knob_vals.get("cuda.matmul") != "ieee":
+                    violations.append(f"float32_matmul_precision mixed-API error: {exc}")
+
+        node_map = dict(fp32_nodes)
+        matmul_be = node_map.get("cuda.matmul")
+        if matmul_be is not None:
+            try:
+                if bool(getattr(matmul_be, "allow_tf32", False)):
+                    violations.append("torch.backends.cuda.matmul.allow_tf32=True (expected False)")
+            except RuntimeError as exc:
+                if knob_vals.get("cuda.matmul") != "ieee":
+                    violations.append(f"cuda.matmul.allow_tf32 mixed-API error: {exc}")
+
+        cudnn_be = node_map.get("cudnn")
+        cudnn_new_ieee = (
+            knob_vals.get("cudnn.conv") == "ieee" and knob_vals.get("cudnn.rnn") == "ieee"
+        )
+        if cudnn_be is not None and not cudnn_new_ieee:
+            try:
+                if bool(getattr(cudnn_be, "allow_tf32", False)):
+                    violations.append("torch.backends.cudnn.allow_tf32=True (expected False)")
+            except RuntimeError as exc:
+                violations.append(f"cudnn.allow_tf32 mixed-API error: {exc}")
+
+        mkldnn_be = node_map.get("mkldnn")
+        if mkldnn_be is not None:
+            try:
+                if bool(getattr(mkldnn_be, "allow_tf32", False)):
+                    violations.append("torch.backends.mkldnn.allow_tf32=True (expected False)")
+            except (AttributeError, RuntimeError) as exc:
+                if not all(
+                    knob_vals.get(k) == "ieee"
+                    for k in ("mkldnn.matmul", "mkldnn.conv", "mkldnn.rnn")
+                ):
+                    violations.append(f"mkldnn.allow_tf32 mixed-API error: {exc}")
+
+        default_dt = torch.get_default_dtype()
+        if default_dt not in (torch.float32, torch.float64):
+            violations.append(f"default_dtype={default_dt} (expected float32 or float64)")
+
+        ac_fn = getattr(torch, "is_autocast_enabled", None)
+        if callable(ac_fn):
+            if bool(ac_fn("cuda")):
+                violations.append("CUDA autocast is active (silent bf16/fp16 forbidden)")
+            if bool(ac_fn("cpu")):
+                violations.append("CPU autocast is active (silent bf16/fp16 forbidden)")
+
         if violations:
-            raise RuntimeError("Strict IEEE FP32 guard violated: " + "; ".join(violations))
+            raise RuntimeError(
+                "Strict IEEE FP32 guard violated [STRICT_FP32_POLICY_VIOLATION]: "
+                + "; ".join(violations)
+            )
         return dict(
             matmul_highest=True,
             tf32_disabled=True,

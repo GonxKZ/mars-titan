@@ -3756,12 +3756,17 @@ class TestPurgedScalerV15:
             assert sc.eligible_for_v15_cert is True
             assert sc.cert_receipt_ is not None and sc.cert_receipt_.ineligible_reasons == ()
 
-        # Sentinels (0, INT64_MIN/NaT, pre-1926 1920-01-01) MUST still fail closed!
+        # Sentinels (INT64_MIN/NaT, PADDING_TS_NS, pre-1926 1920-01-01) MUST fail closed!
+        # Note: 0 ns (1970-01-01T00:00:00Z) is a valid UTC timestamp per P0-XSEAM-B1-SCALER.
         pub_ok = -315_619_200_000_000_000 + sessions * day_ns
         mat_ok = -315_619_200_000_000_000 + (sessions + 5) * day_ns
         val_ok = -315_619_200_000_000_000 + val_start * day_ns
         cut_ok = -315_619_200_000_000_000 + (val_start - 1) * day_ns
-        for bad_ts in (0, -(1 << 63), -1_577_923_200_000_000_000):  # 0, NaT, 1920-01-01
+        for bad_ts in (
+            -(1 << 63) + 1,
+            -(1 << 63),
+            -1_577_923_200_000_000_000,
+        ):  # PADDING_TS_NS, NaT, 1920-01-01
             mat_bad = mat_ok.copy()
             mat_bad[0] = bad_ts
             with pytest.raises(ValueError, match="Scaler failed V15 certification boundary checks"):
@@ -4231,7 +4236,7 @@ class TestBugToPropertyAndImplicitInvariants:
     @given(
         base_days_from_1926=st.integers(0, 35_000),
         shock=st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
-        bad_sentinel=st.sampled_from([0, -(1 << 63), MIN_VALID_TS_NS - 1, 1 << 62]),
+        bad_sentinel=st.sampled_from([-(1 << 63) + 1, -(1 << 63), MIN_VALID_TS_NS - 1, 1 << 62]),
     )
     def test_prop_3b_p1_1_and_p1_10_purged_scaler_century_clocks_uint64_and_purge_iso(
         self, base_days_from_1926: int, shock: float, bad_sentinel: int

@@ -2114,6 +2114,7 @@ class FM8PartitionedScalerBank:
                 val_start_ts_ns=cert_v_ts,
                 public_available_ts_ns=None if (pub_arr is None or t_ts is None) else pub_arr[idxs],
                 train_cutoff_ts_ns=t_ts,
+                allow_pre_1926=allow_pre_1926,
             )
             assert scaler.center_ is not None and scaler.scale_ is not None
             assert scaler.retained_train_sessions_ is not None

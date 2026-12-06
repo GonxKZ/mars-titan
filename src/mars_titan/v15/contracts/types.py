@@ -14,12 +14,14 @@ from typing import Any
 __all__ = [
     "AMBIGUOUS_BARE_TOOL_IDS",
     "CASH_FEMTO_SCALE",
+    "EARLIEST_PRE_1926_TS_NS",
     "EARLIEST_VALID_TS_NS",
     "ERA_ABSENT",
     "INT64_MAX",
     "INT64_MIN",
     "INTRADAY_ERA_START_TS_NS",
     "PADDING_ASSET_UID",
+    "PADDING_TS_NS",
     "PRE_2024_EPOCH_DAY",
     "PRICE_SCALE",
     "QTY_SCALE",
@@ -65,8 +67,11 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 INT64_MIN: int = -(1 << 63)
+PADDING_TS_NS: int = INT64_MIN + 1  # Explicit padding clock distinct from INT64_MIN (NaT)
 INT64_MAX: int = (1 << 63) - 1
 
+# 1850-01-01T00:00:00Z in signed int64 UTC nanoseconds (historical macro PIT floor)
+EARLIEST_PRE_1926_TS_NS: int = -3_786_825_600_000_000_000
 # 1926-01-01T00:00:00Z in signed int64 UTC nanoseconds
 EARLIEST_VALID_TS_NS: int = -1_388_534_400_000_000_000
 # 1992-01-01T00:00:00Z in signed int64 UTC nanoseconds (first intraday era; pre-1992 => ERA_ABSENT)
@@ -362,12 +367,29 @@ def assert_utc_ns_int64(
     data_mode: DataMode | None = None,
     allow_pre_1926: bool = False,
 ) -> int:
-    """Validate that a UTC nanosecond timestamp is an exact signed int64 (no bool/float)."""
+    """Validate that a UTC nanosecond timestamp is an exact signed int64 (no bool/float).
+
+    Preserves ``0 ns`` (``1970-01-01T00:00:00Z``) as a valid UTC timestamp and reserves
+    ``INT64_MIN`` (NaT) and ``PADDING_TS_NS`` (``INT64_MIN + 1``) as forbidden sentinels.
+    When strict-bool ``allow_pre_1926=True``, accepts historical PIT timestamps down to
+    ``EARLIEST_PRE_1926_TS_NS`` (``1850-01-01T00:00:00Z``).
+    """
+    if type(allow_pre_1926) is not bool:
+        raise TypeError(f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}")
     if isinstance(ts_ns, bool) or not isinstance(ts_ns, int):
         raise TypeError(f"{name} must be exact int (signed int64 ns), got {type(ts_ns).__name__}")
     if ts_ns < INT64_MIN or ts_ns > INT64_MAX:
         raise ValueError(f"{name}={ts_ns} overflows signed int64 range")
-    if not allow_pre_1926 and ts_ns < EARLIEST_VALID_TS_NS:
+    if ts_ns == INT64_MIN or ts_ns == PADDING_TS_NS:
+        raise ValueError(
+            f"{name}={ts_ns} is a forbidden INT64_MIN/PADDING_TS_NS timestamp sentinel"
+        )
+    if allow_pre_1926:
+        if ts_ns < EARLIEST_PRE_1926_TS_NS:
+            raise ValueError(
+                f"{name}={ts_ns} precedes EARLIEST_PRE_1926_TS_NS ({EARLIEST_PRE_1926_TS_NS})"
+            )
+    elif ts_ns < EARLIEST_VALID_TS_NS:
         raise ValueError(f"{name}={ts_ns} precedes EARLIEST_VALID_TS_NS ({EARLIEST_VALID_TS_NS})")
     if data_mode is not None and not isinstance(data_mode, DataMode):
         raise TypeError(
@@ -492,8 +514,13 @@ class DataVintage:
     edition_sha256: str
     source_ledger_sha256: str
     effective_ts_ns: int | None = None
+    allow_pre_1926: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.allow_pre_1926) is not bool:
+            raise TypeError(
+                f"allow_pre_1926 must be strict bool, got {type(self.allow_pre_1926).__name__}"
+            )
         if not isinstance(self.data_mode, DataMode):
             raise TypeError(
                 f"data_mode must be DataMode enum, got {type(self.data_mode).__name__} "
@@ -506,19 +533,32 @@ class DataVintage:
             )
         # In Mode A, period_end, public_available, historical_arrival, and decision_cutoff
         # MUST all be strictly < SEAL_CUTOFF_TS_NS, whereas retrieved_at_ts_ns records the
-        # true physical download timestamp (never backdated!).
+        # true physical download timestamp (never backdated!). Historical PIT vintage clocks
+        # may precede 1926-01-01Z (>= 1850-01-01Z) ONLY when allow_pre_1926=True;
+        # decision_cutoff_ts_ns and retrieved_at_ts_ns always stay >= 1926-01-01Z.
         pe = assert_utc_ns_int64(
-            self.period_end_ts_ns, "period_end_ts_ns", data_mode=self.data_mode
+            self.period_end_ts_ns,
+            "period_end_ts_ns",
+            data_mode=self.data_mode,
+            allow_pre_1926=self.allow_pre_1926,
         )
         pa = assert_utc_ns_int64(
-            self.public_available_ts_ns, "public_available_ts_ns", data_mode=self.data_mode
+            self.public_available_ts_ns,
+            "public_available_ts_ns",
+            data_mode=self.data_mode,
+            allow_pre_1926=self.allow_pre_1926,
         )
         dc = assert_utc_ns_int64(
             self.decision_cutoff_ts_ns, "decision_cutoff_ts_ns", data_mode=self.data_mode
         )
         assert_utc_ns_int64(self.retrieved_at_ts_ns, "retrieved_at_ts_ns", data_mode=None)
         if self.effective_ts_ns is not None:
-            assert_utc_ns_int64(self.effective_ts_ns, "effective_ts_ns", data_mode=self.data_mode)
+            assert_utc_ns_int64(
+                self.effective_ts_ns,
+                "effective_ts_ns",
+                data_mode=self.data_mode,
+                allow_pre_1926=self.allow_pre_1926,
+            )
         if pe > pa:
             raise ValueError(f"period_end_ts_ns ({pe}) must be <= public_available_ts_ns ({pa})")
         if pa > dc:
@@ -530,6 +570,7 @@ class DataVintage:
                 self.historical_arrival_ts_ns,
                 "historical_arrival_ts_ns",
                 data_mode=self.data_mode,
+                allow_pre_1926=self.allow_pre_1926,
             )
             if ha < pa:
                 raise ValueError(
@@ -612,8 +653,13 @@ class TypedScalarField:
     value_fp64: float = 0.0
     data_mode: DataMode = DataMode.MODE_A_PRE2024
     schema_version: str = TYPED_SCALAR_SCHEMA_VERSION
+    allow_pre_1926: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.allow_pre_1926) is not bool:
+            raise TypeError(
+                f"allow_pre_1926 must be strict bool, got {type(self.allow_pre_1926).__name__}"
+            )
         if self.schema_version != TYPED_SCALAR_SCHEMA_VERSION:
             raise SemanticMismatchError(
                 f"unsupported schema_version={self.schema_version!r}; "
@@ -666,14 +712,22 @@ class TypedScalarField:
         ):
             raise TypeError("vintage_and_arrival_ts_ns must be (public_avail_ns, arrival_opt_ns)")
         pub_ns, arr_ns = self.vintage_and_arrival_ts_ns
-        pub_ns = assert_utc_ns_int64(pub_ns, "public_available_ts_ns", data_mode=self.data_mode)
+        pub_ns = assert_utc_ns_int64(
+            pub_ns,
+            "public_available_ts_ns",
+            data_mode=self.data_mode,
+            allow_pre_1926=self.allow_pre_1926,
+        )
         if pub_ns > dec:
             raise SemanticMismatchError(
                 f"PIT violation: public_available_ts_ns ({pub_ns}) > decision_ts_ns ({dec})"
             )
         if arr_ns is not None:
             arr_ns = assert_utc_ns_int64(
-                arr_ns, "historical_arrival_ts_ns", data_mode=self.data_mode
+                arr_ns,
+                "historical_arrival_ts_ns",
+                data_mode=self.data_mode,
+                allow_pre_1926=self.allow_pre_1926,
             )
             if arr_ns < pub_ns:
                 raise SemanticMismatchError(

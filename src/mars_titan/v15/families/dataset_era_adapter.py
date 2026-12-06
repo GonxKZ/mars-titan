@@ -26,11 +26,12 @@ Defense-in-depth guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum, StrEnum
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
@@ -134,6 +135,10 @@ LEGAL_MARKET_INSTRUMENT_PAIRS: frozenset[tuple[int, int]] = frozenset(
         (int(MarketId.CRYPTO), int(InstrumentType.CRYPTO_SPOT)),
         (int(MarketId.CRYPTO), int(InstrumentType.CRYPTO_PERP)),
     }
+)
+# Closed 9-partition canonical FM-8 code set: {17, 18, 22, 23, 35, 38, 39, 52, 53}.
+LEGAL_FM8_PARTITION_IDS: frozenset[int] = frozenset(
+    m * 16 + i for m, i in LEGAL_MARKET_INSTRUMENT_PAIRS
 )
 
 _DATASET_ERA_ALIASES: dict[str, DatasetEra] = {
@@ -310,13 +315,264 @@ def _assert_bool_tensor(tensor: Tensor, name: str) -> Tensor:
     return tensor
 
 
-def _assert_no_autocast_active(caller: str = "V15") -> None:
-    """Enforce #1934 pure IEEE FP32/FP64 policy by rejecting active ``torch.amp.autocast``."""
-    if torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu"):
-        raise RuntimeError(
-            f"{caller} violates strict IEEE FP32/FP64 policy (#1934): "
-            "active torch.amp.autocast is forbidden"
+def _iter_fp32_precision_nodes() -> tuple[tuple[str, Any], ...]:
+    """Return all 9 PyTorch 2.14+ ``fp32_precision`` backend nodes without calling ``hasattr``."""
+    be = getattr(torch, "backends", None)
+    cuda_be = getattr(be, "cuda", None) if be is not None else None
+    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    cudnn_be = getattr(be, "cudnn", None) if be is not None else None
+    mkldnn_be = getattr(be, "mkldnn", None) if be is not None else None
+    return (
+        ("backends", be),
+        ("cuda.matmul", matmul_be),
+        ("cudnn", cudnn_be),
+        ("cudnn.conv", getattr(cudnn_be, "conv", None) if cudnn_be is not None else None),
+        ("cudnn.rnn", getattr(cudnn_be, "rnn", None) if cudnn_be is not None else None),
+        ("mkldnn", mkldnn_be),
+        ("mkldnn.matmul", getattr(mkldnn_be, "matmul", None) if mkldnn_be is not None else None),
+        ("mkldnn.conv", getattr(mkldnn_be, "conv", None) if mkldnn_be is not None else None),
+        ("mkldnn.rnn", getattr(mkldnn_be, "rnn", None) if mkldnn_be is not None else None),
+    )
+
+
+def _init_default_cudnn_ieee() -> None:
+    """Clear PyTorch's default cuDNN TF32 flag strictly on a clean untouched FP32 process.
+
+    Never crashes ``import`` under PyTorch 2.14+ mixed-API ``fp32_precision`` presets, never
+    writes ``mkldnn.allow_tf32`` (avoids Intel-XPU ``UserWarning`` under ``-W error``), and
+    never masks explicit pre-import TF32/BF16 mutations.
+    """
+    try:
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            return
+        if torch.get_default_dtype() not in (torch.float32, torch.float64):
+            return
+        be = getattr(torch, "backends", None)
+        if be is None:
+            return
+        if str(getattr(be, "fp32_precision", "none")).lower() not in ("ieee", "none"):
+            return
+        mkldnn_be = getattr(be, "mkldnn", None)
+        if mkldnn_be is not None:
+            for obj in (
+                mkldnn_be,
+                getattr(mkldnn_be, "matmul", None),
+                getattr(mkldnn_be, "conv", None),
+                getattr(mkldnn_be, "rnn", None),
+            ):
+                if obj is not None and str(getattr(obj, "fp32_precision", "none")).lower() not in (
+                    "ieee",
+                    "none",
+                ):
+                    return
+            if bool(getattr(mkldnn_be, "allow_tf32", False)):
+                return
+        cuda_be = getattr(be, "cuda", None)
+        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+        if matmul_be is None:
+            return
+        if str(getattr(matmul_be, "fp32_precision", "none")).lower() not in ("ieee", "none"):
+            return
+        if bool(getattr(matmul_be, "allow_tf32", False)):
+            return
+        if torch.get_float32_matmul_precision() != "highest":
+            return
+        cudnn_be = getattr(be, "cudnn", None)
+        if cudnn_be is None:
+            return
+        if str(getattr(cudnn_be, "fp32_precision", "none")).lower() not in ("ieee", "none"):
+            return
+        conv_be = getattr(cudnn_be, "conv", None)
+        rnn_be = getattr(cudnn_be, "rnn", None)
+        if conv_be is not None and rnn_be is not None:
+            conv_p = str(getattr(conv_be, "fp32_precision", "none")).lower()
+            rnn_p = str(getattr(rnn_be, "fp32_precision", "none")).lower()
+            if conv_p != rnn_p:
+                return
+        if not bool(getattr(cudnn_be, "allow_tf32", False)):
+            return
+        cudnn_be.allow_tf32 = False
+    except (AttributeError, RuntimeError):
+        return
+
+
+_init_default_cudnn_ieee()
+
+
+def _check_strict_ieee_fp32_tensor_dtype(tensor: Tensor, label: str, caller: str) -> None:
+    """Reject reduced-precision floating (``bf16``/``fp16``/``fp8``/``fp4``) and ``complex*``."""
+    if tensor.is_complex() or (
+        tensor.is_floating_point() and tensor.dtype not in (torch.float32, torch.float64)
+    ):
+        raise TypeError(
+            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: {label} has forbidden dtype={tensor.dtype}"
         )
+
+
+def _assert_no_autocast_active(
+    caller: str = "V15",
+    *,
+    tensors: Sequence[Tensor | None] = (),
+    module: nn.Module | None = None,
+) -> None:
+    """Enforce full #1934 pure IEEE FP32/FP64 runtime policy (fail-closed, zero warnings).
+
+    Rejects:
+      - Active ``torch.amp.autocast`` on ``cuda``, ``cpu``, or any input tensor device.
+      - Any of the 9 PyTorch 2.14+ ``fp32_precision`` knobs not in ``('ieee', 'none')``
+        (read via ``getattr`` without ``hasattr`` so mixed-API ``ContextProp`` errors fail
+        closed with ``RuntimeError``).
+      - Legacy ``get_float32_matmul_precision() != 'highest'``, ``cuda.matmul.allow_tf32``,
+        ``cudnn.allow_tf32`` (unless both ``cudnn.conv`` and ``cudnn.rnn`` are ``'ieee'``),
+        and read-only ``mkldnn.allow_tf32`` (never writes ``mkldnn.allow_tf32``).
+      - ``torch.get_default_dtype()`` outside ``(float32, float64)``.
+      - Any ``bf16``/``fp16``/``fp8``/``fp4``/``complex*`` input tensor, module parameter,
+        or module buffer (``TypeError``).
+    """
+    ac_fn = getattr(torch, "is_autocast_enabled", None)
+    if callable(ac_fn):
+        try:
+            if bool(ac_fn("cuda")) or bool(ac_fn("cpu")):
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    "[STRICT_FP32_POLICY_VIOLATION]: active torch.amp.autocast is forbidden"
+                )
+        except TypeError:
+            if bool(ac_fn()):
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    "[STRICT_FP32_POLICY_VIOLATION]: active torch.amp.autocast is forbidden"
+                ) from None
+
+    fp32_nodes = _iter_fp32_precision_nodes()
+    knob_vals: dict[str, str] = {}
+    for nlabel, node in fp32_nodes:
+        if node is None:
+            continue
+        try:
+            prec = getattr(node, "fp32_precision", None)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                f"[STRICT_FP32_POLICY_VIOLATION]: {nlabel}.fp32_precision mixed-API error: {exc}"
+            ) from exc
+        if prec is not None:
+            prec_l = str(prec).lower()
+            knob_vals[nlabel] = prec_l
+            if prec_l not in ("ieee", "none"):
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    f"[STRICT_FP32_POLICY_VIOLATION]: {nlabel}.fp32_precision={prec!r} is forbidden"
+                )
+
+    node_map = dict(fp32_nodes)
+    matmul_be = node_map.get("cuda.matmul")
+    cudnn_be = node_map.get("cudnn")
+    mkldnn_be = node_map.get("mkldnn")
+    try:
+        mp_fn = getattr(torch, "get_float32_matmul_precision", None)
+        if callable(mp_fn):
+            mp_val = mp_fn()
+            if mp_val != "highest":
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    f"[STRICT_FP32_POLICY_VIOLATION]: float32_matmul_precision={mp_val!r} "
+                    "must be 'highest'"
+                )
+        if matmul_be is not None and bool(getattr(matmul_be, "allow_tf32", False)):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: cuda.matmul.allow_tf32=True is forbidden"
+            )
+        cudnn_new_ieee = (
+            knob_vals.get("cudnn.conv") == "ieee" and knob_vals.get("cudnn.rnn") == "ieee"
+        )
+        if (
+            cudnn_be is not None
+            and not cudnn_new_ieee
+            and bool(getattr(cudnn_be, "allow_tf32", False))
+        ):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: cudnn.allow_tf32=True is forbidden"
+            )
+        if mkldnn_be is not None and bool(getattr(mkldnn_be, "allow_tf32", False)):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: mkldnn.allow_tf32=True is forbidden"
+            )
+    except RuntimeError as exc:
+        if "STRICT_FP32_POLICY_VIOLATION" in str(exc):
+            raise
+        raise RuntimeError(
+            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: legacy/new precision API mismatch: {exc}"
+        ) from exc
+
+    default_dt = torch.get_default_dtype()
+    if default_dt not in (torch.float32, torch.float64):
+        raise RuntimeError(
+            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: default dtype={default_dt} "
+            "must be float32 or float64"
+        )
+
+    seen_devs: set[str] = {"cpu", "cuda"}
+    for idx, t in enumerate(tensors):
+        if isinstance(t, Tensor):
+            _check_strict_ieee_fp32_tensor_dtype(t, f"input[{idx}]", caller)
+            if callable(ac_fn) and t.device.type not in seen_devs:
+                seen_devs.add(t.device.type)
+                try:
+                    if bool(ac_fn(t.device.type)):
+                        raise RuntimeError(
+                            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                            f"[STRICT_FP32_POLICY_VIOLATION]: active autocast on "
+                            f"{t.device.type!r} is forbidden"
+                        )
+                except TypeError:
+                    pass
+
+    if module is not None:
+        for pname, p in module.named_parameters():
+            _check_strict_ieee_fp32_tensor_dtype(p, f"param '{pname}'", caller)
+        for bname, buf in module.named_buffers():
+            _check_strict_ieee_fp32_tensor_dtype(buf, f"buffer '{bname}'", caller)
+
+
+class _StrictFP32BackwardGuardFn(torch.autograd.Function):
+    """Identity forward (``0.000e+00``); enforces full ``#1934`` strict FP32 in ``.backward()``."""
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, caller: str) -> Tensor:
+        ctx.caller = caller
+        return x
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None]:
+        if grad_out is not None and not isinstance(grad_out, Tensor):
+            raise TypeError(
+                f"{ctx.caller}.backward violates strict IEEE FP32/FP64 policy (#1934) "
+                f"[STRICT_FP32_POLICY_VIOLATION]: grad_out must be torch.Tensor or None, "
+                f"got {type(grad_out).__name__}"
+            )
+        _assert_no_autocast_active(f"{ctx.caller}.backward", tensors=(grad_out,))
+        return grad_out, None
+
+
+def attach_strict_fp32_backward_guard(x: Tensor, caller: str = "V15") -> Tensor:
+    """Attach ``#1934`` pure IEEE FP32/FP64 backward guard when ``x`` requires gradients."""
+    if (
+        isinstance(x, Tensor)
+        and x.is_floating_point()
+        and x.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        out = _StrictFP32BackwardGuardFn.apply(x, caller)
+        assert isinstance(out, Tensor)
+        return out
+    return x
 
 
 def _assert_float_ieee_tensor(tensor: Tensor, name: str) -> Tensor:
@@ -324,7 +580,8 @@ def _assert_float_ieee_tensor(tensor: Tensor, name: str) -> Tensor:
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
     if tensor.dtype not in (torch.float32, torch.float64):
         raise TypeError(
-            f"{name} violates strict IEEE FP32/FP64 policy (U01): got dtype={tensor.dtype}"
+            f"{name} violates strict IEEE FP32/FP64 policy (U01) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: got dtype={tensor.dtype}"
         )
     return tensor
 
@@ -490,52 +747,97 @@ def columns_have_invariant_identity(
     listing_epoch_id: Tensor | None = None,
     valid_mask: Tensor | None = None,
 ) -> bool:
-    """Return True iff every panel column ``(b, n)`` keeps one constant identity across ``T``.
+    """Return True iff each panel column ``(b, n)`` keeps one constant unique identity across ``T``.
 
-    Checks ``(asset_uid, market_id, instrument_type, listing_epoch_id)`` over all valid timesteps
-    in each column so column swaps (e.g. US at t=0 -> CN at t=1) or listing-epoch replacements
-    return ``False``.
+    Vectorized in NumPy (zero per-column GPU/CPU host-sync loops) while preserving exact
+    parity for ``(asset_uid, market_id, instrument_type, listing_epoch_id)`` over all valid
+    timesteps, duplicate active columns within the same batch ``b``, ``NaN`` (never equal ->
+    ``False`` when active, ignored when masked out), ``±Inf``, empty/single-row inputs,
+    non-contiguous strides, and mixed dtypes.
     """
+    if asset_uid.ndim != 3:
+        raise ValueError(
+            f"asset_uid must be a 3-D (B, T, N) tensor, got shape {tuple(asset_uid.shape)}"
+        )
     b, t, n = asset_uid.shape
-    if t <= 1:
+    if valid_mask is not None:
+        _assert_bool_tensor(valid_mask, "valid_mask")
+        if tuple(valid_mask.shape) != (b, t, n):
+            raise ValueError(f"valid_mask shape {tuple(valid_mask.shape)} != expected {(b, t, n)}")
+    if tuple(market_id.shape) != (b, t, n):
+        raise ValueError(f"market_id shape {tuple(market_id.shape)} != expected {(b, t, n)}")
+    if tuple(instrument_type.shape) != (b, t, n):
+        raise ValueError(
+            f"instrument_type shape {tuple(instrument_type.shape)} != expected {(b, t, n)}"
+        )
+    if listing_epoch_id is not None and tuple(listing_epoch_id.shape) != (b, t, n):
+        raise ValueError(
+            f"listing_epoch_id shape {tuple(listing_epoch_id.shape)} != expected {(b, t, n)}"
+        )
+    if t <= 1 or b == 0 or n == 0:
         return True
-    vm = (
-        (asset_uid != PADDING_ASSET_UID)
-        if valid_mask is None
-        else _assert_bool_tensor(valid_mask, "valid_mask").to(device=asset_uid.device)
-    )
-    ep = (
-        torch.ones_like(asset_uid)
-        if listing_epoch_id is None
-        else listing_epoch_id.to(device=asset_uid.device, dtype=torch.int64)
-    )
+
+    u_np = asset_uid.detach().cpu().numpy()
+    m_np = market_id.detach().cpu().numpy()
+    i_np = instrument_type.detach().cpu().numpy()
+    e_np = listing_epoch_id.detach().cpu().numpy() if listing_epoch_id is not None else None
+    vm_np = (u_np != PADDING_ASSET_UID) if valid_mask is None else valid_mask.detach().cpu().numpy()
+
+    has_valid = vm_np.any(axis=1)  # (B, N)
+    if not bool(has_valid.any()):
+        return True
+
+    first_t = np.argmax(vm_np, axis=1)[:, None, :]  # (B, 1, N)
+    inv_vm = ~vm_np
+
+    ref_u = np.take_along_axis(u_np, first_t, axis=1)
+    if not bool(np.all((u_np == ref_u) | inv_vm)):
+        return False
+    ref_m = np.take_along_axis(m_np, first_t, axis=1)
+    if not bool(np.all((m_np == ref_m) | inv_vm)):
+        return False
+    ref_i = np.take_along_axis(i_np, first_t, axis=1)
+    if not bool(np.all((i_np == ref_i) | inv_vm)):
+        return False
+    ref_e: np.ndarray | None = None
+    if e_np is not None:
+        ref_e = np.take_along_axis(e_np, first_t, axis=1)
+        if not bool(np.all((e_np == ref_e) | inv_vm)):
+            return False
+
+    # Cross-column uniqueness within each batch slice b_i.
+    ref_u_2d = ref_u[:, 0, :]
+    ref_m_2d = ref_m[:, 0, :]
+    ref_i_2d = ref_i[:, 0, :]
+    ref_e_2d = ref_e[:, 0, :] if ref_e is not None else None
     for b_i in range(b):
-        seen_keys: set[tuple[int, int, int, int]] = set()
-        for n_i in range(n):
-            col_vm = vm[b_i, :, n_i]
-            n_valid = int(col_vm.sum().item())
-            if n_valid == 0:
-                continue
-            col_u = asset_uid[b_i, :, n_i][col_vm]
-            col_m = market_id[b_i, :, n_i][col_vm]
-            col_i = instrument_type[b_i, :, n_i][col_vm]
-            col_e = ep[b_i, :, n_i][col_vm]
-            if n_valid > 1 and (
-                not bool((col_u == col_u[0]).all().item())
-                or not bool((col_m == col_m[0]).all().item())
-                or not bool((col_i == col_i[0]).all().item())
-                or not bool((col_e == col_e[0]).all().item())
-            ):
-                return False
-            key = (
-                int(col_u[0].item()),
-                int(col_m[0].item()),
-                int(col_i[0].item()),
-                int(col_e[0].item()),
+        act = has_valid[b_i]
+        u_act = ref_u_2d[b_i, act]
+        if u_act.size <= 1:
+            continue
+        su = np.sort(u_act)
+        if bool(np.all(su[1:] != su[:-1])):
+            continue
+        m_act = ref_m_2d[b_i, act]
+        i_act = ref_i_2d[b_i, act]
+        if ref_e_2d is not None:
+            e_act = ref_e_2d[b_i, act]
+            order = np.lexsort((e_act, i_act, m_act, u_act))
+            dup = (
+                (u_act[order[1:]] == u_act[order[:-1]])
+                & (m_act[order[1:]] == m_act[order[:-1]])
+                & (i_act[order[1:]] == i_act[order[:-1]])
+                & (e_act[order[1:]] == e_act[order[:-1]])
             )
-            if key in seen_keys:
-                return False
-            seen_keys.add(key)
+        else:
+            order = np.lexsort((i_act, m_act, u_act))
+            dup = (
+                (u_act[order[1:]] == u_act[order[:-1]])
+                & (m_act[order[1:]] == m_act[order[:-1]])
+                & (i_act[order[1:]] == i_act[order[:-1]])
+            )
+        if bool(np.any(dup)):
+            return False
     return True
 
 
@@ -546,17 +848,46 @@ def compute_fm8_partition_ids(
 ) -> Tensor:
     """Compute exact deterministic ``FM-8`` partition keys ``market_id * 16 + instrument_type``.
 
-    Validates original ``market_id`` and ``instrument_type`` enum bounds BEFORE packing so
-    out-of-range tuples like ``(0, 17)`` cannot alias legal partitions.
-    Invalid/padding slots (``valid_mask == False``) receive sentinel ``-1``.
+    Validates original signed integer ``market_id`` and ``instrument_type`` enum bounds BEFORE
+    packing (rejecting ``uint*``, ``bool``, non-integers, and out-of-range enums) AND rejects
+    all 12 illegal Chimera ``(MarketId, InstrumentType)`` pairs so ONLY the 9 canonical legal
+    FM-8 partitions ``{17, 18, 22, 23, 35, 38, 39, 52, 53}`` are admitted.
+    Invalid/padding slots (``valid_mask == False``) receive sentinel ``-1`` without overflow.
     """
     validate_original_market_and_instrument(market_id, instrument_type, valid_mask)
     mkt = _assert_int_tensor(market_id, "market_id")
     inst = _assert_int_tensor(instrument_type, "instrument_type")
-    part = mkt * 16 + inst
     if valid_mask is not None:
-        vm_b = _assert_bool_tensor(valid_mask, "valid_mask").to(device=part.device)
-        part = torch.where(vm_b, part, torch.full_like(part, -1))
+        vm_b = _assert_bool_tensor(valid_mask, "valid_mask").to(device=mkt.device)
+        if vm_b.shape != mkt.shape:
+            raise ValueError(
+                f"valid_mask shape {tuple(vm_b.shape)} != market_id shape {tuple(mkt.shape)}"
+            )
+        mkt_safe = torch.where(vm_b, mkt, torch.zeros_like(mkt))
+        inst_safe = torch.where(vm_b, inst, torch.zeros_like(inst))
+        part = mkt_safe * 16 + inst_safe
+        if bool(vm_b.any().item()):
+            uniq_codes = torch.unique(part[vm_b]).tolist()
+            illegal = sorted(int(c) for c in uniq_codes if int(c) not in LEGAL_FM8_PARTITION_IDS)
+            if illegal:
+                pairs = [(c // 16, c % 16) for c in illegal]
+                raise ValueError(
+                    f"ILLEGAL_FM8_PARTITION_ID: illegal Chimera (market_id, instrument_type) "
+                    f"pair(s) {pairs} -> codes {illegal}; allowed 9 canonical FM-8 partitions = "
+                    f"{sorted(LEGAL_FM8_PARTITION_IDS)}"
+                )
+        return torch.where(vm_b, part, torch.full_like(part, -1))
+    part = mkt * 16 + inst
+    if part.numel() > 0:
+        uniq_codes = torch.unique(part).tolist()
+        illegal = sorted(int(c) for c in uniq_codes if int(c) not in LEGAL_FM8_PARTITION_IDS)
+        if illegal:
+            pairs = [(c // 16, c % 16) for c in illegal]
+            raise ValueError(
+                f"ILLEGAL_FM8_PARTITION_ID: illegal Chimera (market_id, instrument_type) "
+                f"pair(s) {pairs} -> codes {illegal}; allowed 9 canonical FM-8 partitions = "
+                f"{sorted(LEGAL_FM8_PARTITION_IDS)}"
+            )
     return part
 
 
@@ -1100,14 +1431,16 @@ class DatasetEraAdapter(nn.Module):
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> TypedEraBatch:
         """Validate and normalize raw batch tensors into a fail-closed ``TypedEraBatch``."""
-        _assert_no_autocast_active("DatasetEraAdapter.ingest")
+        _assert_no_autocast_active("DatasetEraAdapter.ingest", tensors=(features,), module=self)
         if presence_layout not in ("canonical_8", "unified_6"):
             raise ValueError(
                 f"Unsupported presence_layout={presence_layout!r}; "
                 "expected 'canonical_8' or 'unified_6'"
             )
         # Layer 1: Strict IEEE FP32/FP64 & rank lifting
-        feat_checked = _assert_float_ieee_tensor(features, "features")
+        feat_checked = attach_strict_fp32_backward_guard(
+            _assert_float_ieee_tensor(features, "features"), "DatasetEraAdapter.ingest"
+        )
         feat_4d, orig_ndim = _lift_features_to_4d(feat_checked)
         b, t, n, _f = feat_4d.shape
         dev = feat_4d.device
@@ -1844,10 +2177,12 @@ class DatasetEraAdapter(nn.Module):
         - ``enabled=True`` ALWAYS re-validates ``batch`` (Mode A seal, era, clocks, FM-8) and
           yields ``0.000e+00`` initial perturbation via Single-Zero ``w_out = 0``.
         """
-        _assert_no_autocast_active("DatasetEraAdapter.modulate_hidden")
+        _assert_no_autocast_active(
+            "DatasetEraAdapter.modulate_hidden", tensors=(hidden,), module=self
+        )
         h_checked = _assert_float_ieee_tensor(hidden, "hidden")
         if not self.enabled:
-            return h_checked
+            return attach_strict_fp32_backward_guard(h_checked, "DatasetEraAdapter.modulate_hidden")
 
         self.validate_batch(batch)
 
@@ -1898,7 +2233,9 @@ class DatasetEraAdapter(nn.Module):
         valid_f = (
             batch.valid_mask.to(device=dev, dtype=torch.bool).to(dtype=orig_dtype).unsqueeze(-1)
         )
-        out_4d = h_4d + delta * valid_f
+        out_4d = attach_strict_fp32_backward_guard(
+            h_4d + delta * valid_f, "DatasetEraAdapter.modulate_hidden"
+        )
 
         if orig_ndim == 2:
             return out_4d.squeeze(0).squeeze(0)
@@ -1931,6 +2268,7 @@ __all__ = [
     "INTRADAY_1992_START_TS_NS",
     "INTRADAY_STREAM_IDX",
     "InstrumentType",
+    "LEGAL_FM8_PARTITION_IDS",
     "LEGAL_MARKET_INSTRUMENT_PAIRS",
     "LabelAbsentReason",
     "MAX_VALID_ASSET_UID",
@@ -1947,6 +2285,7 @@ __all__ = [
     "V15_FAMILIES_SCHEMA_VERSION",
     "VALID_INSTRUMENT_TYPE_CODES",
     "VALID_MARKET_ID_CODES",
+    "attach_strict_fp32_backward_guard",
     "build_fm8_isolation_mask",
     "columns_have_invariant_identity",
     "compute_fm8_partition_ids",

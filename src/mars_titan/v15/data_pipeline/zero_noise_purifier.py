@@ -37,12 +37,14 @@ Core components (zero ``statsmodels`` and zero ``arch`` dependencies):
 
 from __future__ import annotations
 
+import array
 import datetime as dt
 import hashlib
 import hmac
 import json
 import math
 import secrets
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -60,10 +62,13 @@ from mars_titan.v15.contracts.horizon_labels import (
     normalize_horizon_code_12,
 )
 from mars_titan.v15.contracts.types import (
+    EARLIEST_PRE_1926_TS_NS,
     EARLIEST_VALID_TS_NS,
     ERA_ABSENT,
+    INT64_MIN,
     INTRADAY_ERA_START_TS_NS,
     PADDING_ASSET_UID,
+    PADDING_TS_NS,
     SEAL_CUTOFF_TS_NS,
     DataMode,
     EraTag,
@@ -327,21 +332,95 @@ def _parse_dataset_era_name(dataset_era: str) -> str:
     return aliases[raw]
 
 
+def _is_non_buffer_int_container(obj: object) -> bool:
+    return isinstance(obj, (Sequence, deque)) and not isinstance(
+        obj, (str, bytes, bytearray, memoryview, range, array.array)
+    )
+
+
+def _check_signed_int_seq_elems(obj: object, name: str, _seen: set[int] | None = None) -> None:
+    """Reject bool/unsigned/float/overflowing elements before ``np.asarray`` coerces them."""
+    if _is_non_buffer_int_container(obj):
+        seen = set() if _seen is None else _seen
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic self-referential sequence")
+        seen.add(oid)
+        try:
+            for item in obj:
+                if _is_non_buffer_int_container(item):
+                    _check_signed_int_seq_elems(item, name, seen)
+                elif isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+                    raise TypeError(
+                        f"{name} cannot contain {type(item).__name__} element ({item!r})"
+                    )
+                elif isinstance(item, np.unsignedinteger):
+                    raise TypeError(
+                        f"{name} must have signed integer dtype (rejecting unsigned "
+                        f"{type(item).__name__} wraparound)"
+                    )
+                elif isinstance(item, (int, np.signedinteger)):
+                    iv = int(item)
+                    if iv < INT64_MIN or iv >= (1 << 63):
+                        raise OverflowError(f"{name} element {iv} exceeds signed int64 bounds")
+                else:
+                    raise TypeError(
+                        f"{name} must contain signed integers (not {type(item).__name__}), "
+                        f"got {item!r}"
+                    )
+        finally:
+            seen.remove(oid)
+
+
+def _as_strict_signed_int64_np(values: object, name: str) -> np.ndarray:
+    """Convert to signed ``int64`` ndarray rejecting unsigned/bool/float/NaT/MaskedArray."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    if not isinstance(values, np.ndarray):
+        _check_signed_int_seq_elems(values, name)
+    raw = np.asarray(values)
+    if raw.dtype == np.bool_ or raw.dtype.kind in ("m", "M"):
+        raise TypeError(f"{name} cannot have boolean/timedelta/datetime dtype: {raw.dtype}")
+    if np.issubdtype(raw.dtype, np.unsignedinteger):
+        if raw.size > 0 and bool(np.any(raw > np.uint64((1 << 63) - 1))):
+            raise OverflowError(
+                f"{name} contains unsigned {raw.dtype} value > INT64_MAX "
+                "(silent two's-complement wraparound is forbidden)"
+            )
+        raise TypeError(
+            f"{name} must have signed integer dtype (rejecting unsigned {raw.dtype} wraparound)"
+        )
+    if raw.dtype.kind != "i":
+        raise TypeError(
+            f"{name} must have signed integer dtype (not float/object), got {raw.dtype}"
+        )
+    return raw.astype(np.int64, copy=False)
+
+
 def _enforce_mode_a_timestamps_np(
     timestamps_ns: np.ndarray,
     *,
     data_mode: DataMode,
     name: str = "timestamps_ns",
+    allow_pre_1926: bool = False,
 ) -> np.ndarray:
-    arr = np.asarray(timestamps_ns, dtype=np.int64)
+    if type(allow_pre_1926) is not bool:
+        raise TypeError(f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}")
+    if not isinstance(data_mode, DataMode):
+        raise TypeError(f"data_mode must be DataMode, got {type(data_mode).__name__}")
+    arr = _as_strict_signed_int64_np(timestamps_ns, name)
     if arr.size == 0:
         return arr
+    if bool(np.any((arr == INT64_MIN) | (arr == PADDING_TS_NS))):
+        raise ValueError(f"{name} contains forbidden INT64_MIN / PADDING_TS_NS sentinel")
     min_ts = int(np.min(arr))
     max_ts = int(np.max(arr))
-    if min_ts < EARLIEST_VALID_TS_NS:
-        raise ValueError(
-            f"{name} contains timestamp {min_ts} < 1926-01-01Z ({EARLIEST_VALID_TS_NS})"
-        )
+    floor_ts = EARLIEST_PRE_1926_TS_NS if allow_pre_1926 else EARLIEST_VALID_TS_NS
+    floor_label = "1850-01-01Z" if allow_pre_1926 else "1926-01-01Z"
+    if min_ts < floor_ts:
+        raise ValueError(f"{name} contains timestamp {min_ts} < {floor_label} ({floor_ts})")
     if data_mode == DataMode.MODE_A_PRE2024 and max_ts >= SEAL_CUTOFF_TS_NS:
         raise SealViolationError(
             f"MODE_A_PRE2024 seal violation in {name}: max_ts={max_ts} >= "
@@ -711,9 +790,7 @@ def rmt_mp_denoise_causal_fp64(
             lam_clean[bulk_mask] = bulk_avg
         lam_clean = _project_eigenvalues_simplex_floor_fp64(lam_clean, eig_floor)
     elif method == "rie":
-        lam_clean = _bbp_rie_eigenvalues_fp64(
-            eigvals_desc, q_ratio, sigma_sq, eig_floor=eig_floor
-        )
+        lam_clean = _bbp_rie_eigenvalues_fp64(eigvals_desc, q_ratio, sigma_sq, eig_floor=eig_floor)
     else:  # hybrid_rie
         lam_rie = _bbp_rie_eigenvalues_fp64(eigvals_desc, q_ratio, sigma_sq, eig_floor=eig_floor)
         lam_clean = lam_rie.copy()
@@ -1687,18 +1764,19 @@ def _robust_scale_1d_fp64(vals: np.ndarray, *, scale_floor: float) -> tuple[floa
 
 
 def _validate_int64_array_strict(values: np.ndarray, name: str) -> np.ndarray:
-    """Validate strict signed int64-representable integers (rejects bool, float, uint64 > max)."""
-    raw = np.asarray(values)
-    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
-        raise TypeError(f"{name} must have integer dtype (not bool/float), got {raw.dtype}")
-    if raw.dtype == np.uint64 and raw.size > 0:
+    """Validate strict signed int64-representable integers (rejects bool/float/unsigned/NaT)."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    if isinstance(values, np.ndarray) and values.dtype == np.uint64 and values.size > 0:
         max_i64 = np.uint64(np.iinfo(np.int64).max)
-        if bool(np.any(raw > max_i64)):
+        if bool(np.any(values > max_i64)):
             raise ValueError(
                 f"{name} contains uint64 values exceeding signed int64 max ({int(max_i64)}); "
                 "silent two's-complement wraparound is forbidden"
             )
-    return np.asarray(raw, dtype=np.int64)
+    return _as_strict_signed_int64_np(values, name)
 
 
 def _validate_active_asset_ids_strict(asset_ids: np.ndarray) -> np.ndarray:
@@ -1801,7 +1879,7 @@ def causal_hampel_mad_filter_fp64(
         ts_chk = _validate_int64_array_strict(timestamps_ns, "timestamps_ns")
         if ts_chk.shape != (arr.shape[0],):
             raise ValueError(f"timestamps_ns shape {ts_chk.shape} != ({arr.shape[0]},)")
-        if bool(np.any(ts_chk == int64_min)):
+        if bool(np.any((ts_chk == int64_min) | (ts_chk == PADDING_TS_NS))):
             raise ValueError("timestamps_ns contains invalid INT64_MIN / NaT sentinel")
         if ts_chk.size >= 2 and not bool(np.all(ts_chk[1:] >= ts_chk[:-1])):
             raise ValueError(
@@ -2073,12 +2151,7 @@ def estimate_roll_bid_ask_bounce_causal_fp64(
     else:
         rets = np.full((t_len, n_cols), np.nan, dtype=np.float64)
         if t_len >= 2:
-            ok = (
-                np.isfinite(x2d[:-1])
-                & np.isfinite(x2d[1:])
-                & (x2d[:-1] > 0.0)
-                & (x2d[1:] > 0.0)
-            )
+            ok = np.isfinite(x2d[:-1]) & np.isfinite(x2d[1:]) & (x2d[:-1] > 0.0) & (x2d[1:] > 0.0)
             safe_ratio = np.where(ok, x2d[1:] / np.where(ok, x2d[:-1], 1.0), 1.0)
             rets[1:] = np.where(ok, np.log(safe_ratio), np.nan)
 
@@ -2599,6 +2672,7 @@ class FeaturePurityGateV15:
         feature_builder: Callable[[np.ndarray], np.ndarray] | None = None,
         raw_inputs: np.ndarray | None = None,
         mutation_split_idx: int | None = None,
+        allow_pre_1926: bool = False,
     ) -> FeaturePurityGateResult:
         """Evaluate and filter candidate features strictly on purged + embargoed training rows.
 
@@ -2607,9 +2681,13 @@ class FeaturePurityGateV15:
         - 3D panel ``features [T, N, F]``, ``targets [T, N]``, ``session_ids [T]``,
           ``timestamps_ns [T]``.
         """
+        if type(allow_pre_1926) is not bool:
+            raise TypeError(
+                f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}"
+            )
         x = np.asarray(features, dtype=np.float64)
         y = np.asarray(targets, dtype=np.float64)
-        sess = np.asarray(session_ids, dtype=np.int64)
+        sess = _as_strict_signed_int64_np(session_ids, "session_ids")
 
         if x.ndim == 2:
             is_3d = False
@@ -2645,7 +2723,10 @@ class FeaturePurityGateV15:
         ts_arr: np.ndarray | None = None
         if timestamps_ns is not None:
             ts_arr = _enforce_mode_a_timestamps_np(
-                timestamps_ns, data_mode=self.config.data_mode, name="timestamps_ns"
+                timestamps_ns,
+                data_mode=self.config.data_mode,
+                name="timestamps_ns",
+                allow_pre_1926=allow_pre_1926,
             )
             if ts_arr.shape != (n_t,):
                 raise ValueError(f"timestamps_ns shape {ts_arr.shape} != ({n_t},)")
@@ -2780,9 +2861,7 @@ class FeaturePurityGateV15:
             if mut_drift is not None and (not math.isfinite(mut_drift) or mut_drift > 0.0):
                 reasons.append(f"FUTURE_MUTATION_LEAKAGE(drift={mut_drift:.3e})")
 
-            ic_ser, _ = self._compute_period_ic_series(
-                f_c, y_tr, sess_tr, act_c, is_3d_panel=is_3d
-            )
+            ic_ser, _ = self._compute_period_ic_series(f_c, y_tr, sess_tr, act_c, is_3d_panel=is_3d)
             n_periods = int(ic_ser.size)
             if n_periods < self.config.min_ic_periods:
                 mean_ic, ic_std, hac_t, hac_p, ic_ir = float("nan"), float("nan"), 0.0, 1.0, 0.0
@@ -2799,7 +2878,9 @@ class FeaturePurityGateV15:
                 if abs(ic_ir) < self.config.min_ic_ir:
                     reasons.append(f"LOW_IC_IR({abs(ic_ir):.4f}<{self.config.min_ic_ir:.4f})")
                 if hac_p > self.config.p_value_max:
-                    reasons.append(f"INSIGNIFICANT_HAC_P({hac_p:.4g}>{self.config.p_value_max:.4g})")
+                    reasons.append(
+                        f"INSIGNIFICANT_HAC_P({hac_p:.4g}>{self.config.p_value_max:.4g})"
+                    )
                 if math.isfinite(mean_ic) and abs(mean_ic) > self.config.max_abs_ic_leakage_hard:
                     reasons.append(
                         f"TARGET_LEAKAGE_EXCESS_IC(|IC|={abs(mean_ic):.4f}>"
@@ -3147,9 +3228,7 @@ ALL_7_ALPHA_DOMAINS: tuple[AlphaDomain, ...] = (
 
 # Intraday 6 horizons (pre-1992 MUST carry EraTag.ERA_ABSENT == -1!)
 _INTRADAY_6_HORIZON_CODES: frozenset[str] = frozenset(
-    code
-    for code in CANONICAL_12_HORIZON_CODES
-    if is_intraday_horizon(code, vocabulary="12_slot")
+    code for code in CANONICAL_12_HORIZON_CODES if is_intraday_horizon(code, vocabulary="12_slot")
 )
 _REQUIRED_2000_MARKETS: frozenset[MarketId] = frozenset(
     {MarketId.US_EQ, MarketId.CN_A, MarketId.CRYPTO_24X7}
@@ -3442,9 +3521,7 @@ def _resolve_strict_source_row_count(
     first_val = resolved[0][1]
     if any(v != first_val for _, v in resolved[1:]):
         detail = ", ".join(f"{k}={v}" for k, v in resolved)
-        raise ValueError(
-            f"Conflicting n_source_rows vs source_row_count on {context}: {detail}"
-        )
+        raise ValueError(f"Conflicting n_source_rows vs source_row_count on {context}: {detail}")
     return first_val
 
 
@@ -3528,7 +3605,7 @@ def compute_empirical_evidence_from_arrays(
     if ts.shape != (t_len,):
         raise ValueError(f"timestamps_ns shape {ts.shape} != ({t_len},)")
     int64_min = int(np.iinfo(np.int64).min)
-    if bool(np.any(ts == int64_min)):
+    if bool(np.any((ts == int64_min) | (ts == PADDING_TS_NS))):
         raise ValueError("timestamps_ns contains invalid INT64_MIN / NaT sentinel")
 
     if label_avail_ts_ns is None:
@@ -3539,7 +3616,7 @@ def compute_empirical_evidence_from_arrays(
     lbl_ts = _validate_int64_array_strict(label_avail_ts_ns, "label_avail_ts_ns")
     if lbl_ts.shape != (t_len,):
         raise ValueError(f"label_avail_ts_ns shape {lbl_ts.shape} != ({t_len},)")
-    if bool(np.any(lbl_ts == int64_min)):
+    if bool(np.any((lbl_ts == int64_min) | (lbl_ts == PADDING_TS_NS))):
         raise ValueError("label_avail_ts_ns contains invalid INT64_MIN / NaT sentinel")
     if bool(np.any(lbl_ts < ts)):
         raise ValueError("label_avail_ts_ns contains entries earlier than timestamps_ns")
@@ -3617,9 +3694,7 @@ def compute_empirical_evidence_from_arrays(
 
     # Cryptographic digest over raw little-endian observed arrays + cell identity
     hasher = hashlib.sha256()
-    hasher.update(
-        f"v15-src|{era}|{int(market_id)}|{domain.value}|{canon_h}|{arr.shape}|".encode()
-    )
+    hasher.update(f"v15-src|{era}|{int(market_id)}|{domain.value}|{canon_h}|{arr.shape}|".encode())
     hasher.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
     hasher.update(np.ascontiguousarray(ts, dtype="<i8").tobytes())
     hasher.update(np.ascontiguousarray(lbl_ts, dtype="<i8").tobytes())
@@ -4029,9 +4104,7 @@ class DualDatasetPatternCoverageMatrix:
                     else EraTag.FRESH
                 )
                 min_t = (
-                    INTRADAY_ERA_START_TS_NS
-                    if pre92 == EraTag.ERA_ABSENT
-                    else EARLIEST_VALID_TS_NS
+                    INTRADAY_ERA_START_TS_NS if pre92 == EraTag.ERA_ABSENT else EARLIEST_VALID_TS_NS
                 )
                 feats = tuple(f"{fn}__{h_code.lower()}" for fn in base_feats)
                 entries.append(
@@ -4445,8 +4518,7 @@ def verify_empirical_coverage(
     """
     if not isinstance(matrix, DualDatasetPatternCoverageMatrix):
         raise TypeError(
-            "matrix must be DualDatasetPatternCoverageMatrix, "
-            f"got {type(matrix).__name__}"
+            f"matrix must be DualDatasetPatternCoverageMatrix, got {type(matrix).__name__}"
         )
     entry_by_key: dict[tuple[str, MarketId, AlphaDomain, str], PatternCoverageEntry] = {
         (e.dataset_era, e.market_id, e.domain, e.horizon_code): e for e in matrix.entries
@@ -4633,7 +4705,7 @@ def _validate_chronological_and_identity_order(
         ts = _validate_int64_array_strict(timestamps_ns, "timestamps_ns")
         if ts.shape != (n_t,):
             raise ValueError(f"timestamps_ns shape {ts.shape} != ({n_t},)")
-        if bool(np.any(ts == int64_min)):
+        if bool(np.any((ts == int64_min) | (ts == PADDING_TS_NS))):
             raise ValueError("timestamps_ns contains invalid INT64_MIN / NaT sentinel")
         if ts.size >= 2 and not bool(np.all(ts[1:] >= ts[:-1])):
             raise ValueError(
@@ -4656,12 +4728,7 @@ def _validate_chronological_and_identity_order(
         n_assets = arr.shape[1]
         if sess is not None and sess.size >= 2 and not bool(np.all(sess[1:] > sess[:-1])):
             raise ValueError("3D panel [T, N, F] requires strictly increasing session_ids")
-        if (
-            sess is None
-            and ts is not None
-            and ts.size >= 2
-            and not bool(np.all(ts[1:] > ts[:-1]))
-        ):
+        if sess is None and ts is not None and ts.size >= 2 and not bool(np.all(ts[1:] > ts[:-1])):
             raise ValueError("3D panel [T, N, F] requires strictly increasing timestamps_ns")
         if asset_ids is None:
             if n_assets == 1 and allow_anonymous_single_asset:
@@ -4848,8 +4915,13 @@ class ZeroNoisePurifierPipelineV15:
         feature_names: Sequence[str] | None = None,
         presence_i8: np.ndarray | None = None,
         asset_ids: np.ndarray | None = None,
+        allow_pre_1926: bool = False,
     ) -> FeaturePurityGateResult:
         """Fit FFD orders and ``FeaturePurityGateV15`` strictly on chronological purged train."""
+        if type(allow_pre_1926) is not bool:
+            raise TypeError(
+                f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}"
+            )
         arr = np.asarray(features, dtype=np.float64)
         sess = _validate_int64_array_strict(session_ids, "session_ids")
         asset_ids_2d, asset_ids_3d = _validate_chronological_and_identity_order(
@@ -4927,6 +4999,7 @@ class ZeroNoisePurifierPipelineV15:
             timestamps_ns=timestamps_ns,
             feature_names=feature_names,
             presence_i8=presence_i8,
+            allow_pre_1926=allow_pre_1926,
         )
         self.ffd_orders_ = ffd_orders
         self.gate_ = gate

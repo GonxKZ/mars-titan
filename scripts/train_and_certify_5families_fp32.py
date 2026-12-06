@@ -4282,6 +4282,8 @@ _STEP_MUTABLE_BUFFER_TOKENS: tuple[str, ...] = (
     "proto_filled",
     "proto_regime",
     "traces",
+    "balance_bias",
+    "router_balance_bias",
     "tool_balance_bias",
     "anneal_step",
     "expert_bias",
@@ -4306,6 +4308,9 @@ def _select_agc_params(model: nn.Module, agc_mode: str) -> list[torch.nn.Paramet
         excluded_ids: set[int] = set()
         exclude_set = set(_F4_AGC_EXCLUDE_ATTRS)
         for mod_name, sub in model.named_modules():
+            hook_fn = getattr(sub, "agc_excluded_param_ids", None)
+            if callable(hook_fn):
+                excluded_ids.update(int(pid) for pid in hook_fn())
             parts = set(mod_name.split(".")) if mod_name else set()
             if parts & exclude_set:
                 for p in sub.parameters():
@@ -4316,6 +4321,15 @@ def _select_agc_params(model: nn.Module, agc_mode: str) -> list[torch.nn.Paramet
                 if isinstance(child, nn.Module):
                     for p in child.parameters():
                         excluded_ids.add(id(p))
+        try:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                collect_v15_agc_excluded_param_ids,
+            )
+
+            excluded_ids.update(collect_v15_agc_excluded_param_ids(model, agc_mode="exclude_f4"))
+        except ModuleNotFoundError as exc:
+            if exc.name != "mars_titan.v15.tier_b.intra_family_deep_coupling":
+                raise
         return [p for p in model.parameters() if p.requires_grad and id(p) not in excluded_ids]
     return [p for p in model.parameters() if p.requires_grad]
 

@@ -16,8 +16,11 @@ Enforces all V15 scaling & FM-8 isolation invariants (§12.6 #3, §20.3.3 #3, §
 
 from __future__ import annotations
 
+import array
 import hashlib
 import math
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,39 +37,52 @@ GATE_QM3_MAX_FALLBACK_RATE: float = 0.05
 GATE_QM3_MIN_IQR_Z: float = 0.25
 GATE_QM3_MIN_SPEARMAN: float = 0.99
 INT64_MIN_SENTINEL: int = -(1 << 63)
+PADDING_TS_NS: int = INT64_MIN_SENTINEL + 1  # Explicit padding sentinel (distinct from NaT)
 INT64_MAX_SENTINEL: int = (1 << 63) - 1
+EARLIEST_PRE_1926_TS_NS: int = -3_786_825_600_000_000_000  # 1850-01-01T00:00:00Z (macro PIT)
 MIN_VALID_TS_NS: int = -1_388_534_400_000_000_000  # 1926-01-01T00:00:00Z (V15 contract start)
 MAX_VALID_TS_NS: int = 1 << 62
 
 
-def _is_valid_ts_scalar(ts: int) -> bool:
-    """Validate V15 ns UTC timestamp in ``[1926-01-01Z, 2^62)``, rejecting NaT/INT64_MIN/0."""
-    t = int(ts)
-    return (MIN_VALID_TS_NS <= t < MAX_VALID_TS_NS) and (t != 0)
+def _require_strict_bool(val: object, name: str) -> bool:
+    if type(val) is not bool:
+        raise TypeError(f"{name} must be strict bool, got {type(val).__name__}")
+    return val
 
 
-def _valid_ts_mask(arr: np.ndarray) -> np.ndarray:
-    """Vectorized V15 ns UTC timestamp guard (1926-01-01Z..2^62; rejects NaT/INT64_MIN/0)."""
-    return (arr >= MIN_VALID_TS_NS) & (arr < MAX_VALID_TS_NS) & (arr != 0)
+def _is_non_buffer_int_container(obj: object) -> bool:
+    return isinstance(obj, (Sequence, deque)) and not isinstance(
+        obj, (str, bytes, bytearray, memoryview, range, array.array)
+    )
 
 
-def _checked_int_scalar(val: object, name: str) -> int:
-    """Validate strict integer scalar rejecting bool, float, timedelta64, and datetime64."""
-    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
-        raise TypeError(f"{name} cannot be {type(val).__name__}, got {val!r}")
-    if isinstance(val, (int, np.integer)):
-        iv = int(val)
-        if iv < -(1 << 63) or iv >= (1 << 63):
-            raise OverflowError(f"{name} value {iv} exceeds signed int64 bounds")
-        return iv
-    raise TypeError(f"{name} must be an integer (int/np.integer), got {type(val).__name__}")
+def _check_python_int_sequence(obj: object, name: str, _seen: set[int] | None = None) -> None:
+    """Reject mixed bool/unsigned/non-int elements before ``np.asarray`` silently coerces them."""
+    if _is_non_buffer_int_container(obj):
+        seen = set() if _seen is None else _seen
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic self-referential sequence")
+        seen.add(oid)
+        try:
+            for item in obj:
+                if _is_non_buffer_int_container(item):
+                    _check_python_int_sequence(item, name, seen)
+                else:
+                    _checked_int_scalar(item, name)
+        finally:
+            seen.remove(oid)
 
 
-def _as_checked_int64_1d(arr: np.ndarray, name: str) -> np.ndarray:
-    """Convert to 1-D signed ``int64`` strictly rejecting unsigned/bool/float/timedelta dtypes."""
+def _as_checked_int64_nd(arr: object, name: str) -> np.ndarray:
+    """Convert to signed ``int64`` strictly rejecting unsigned/bool/float/timedelta/MaskedArray."""
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    if not isinstance(arr, np.ndarray):
+        _check_python_int_sequence(arr, name)
     raw = np.asarray(arr)
-    if raw.ndim != 1:
-        raise ValueError(f"{name} must be a 1-D array, got shape {raw.shape}")
     if raw.dtype == np.bool_ or raw.dtype.kind in ("m", "M"):
         raise TypeError(f"{name} cannot have boolean/timedelta/datetime dtype: {raw.dtype}")
     if raw.dtype.kind == "u":
@@ -78,6 +94,62 @@ def _as_checked_int64_1d(arr: np.ndarray, name: str) -> np.ndarray:
     if raw.dtype.kind != "i":
         raise TypeError(f"{name} must have signed integer dtype, got {raw.dtype}")
     return raw.astype(np.int64, copy=False)
+
+
+def _is_valid_ts_scalar(ts: int, *, allow_pre_1926: bool = False) -> bool:
+    """Validate V15 ns UTC timestamp in ``[lo, 2^62)``, allowing valid ``0 ns`` (1970-01-01Z).
+
+    Reserves ONLY ``INT64_MIN_SENTINEL`` (NaT) and ``PADDING_TS_NS`` (``INT64_MIN + 1``)
+    as missing sentinels.
+    """
+    pre = _require_strict_bool(allow_pre_1926, "allow_pre_1926")
+    t = _checked_int_scalar(ts, "ts")
+    if t == INT64_MIN_SENTINEL or t == PADDING_TS_NS:
+        return False
+    lo = EARLIEST_PRE_1926_TS_NS if pre else MIN_VALID_TS_NS
+    return lo <= t < MAX_VALID_TS_NS
+
+
+def _valid_ts_mask(arr: np.ndarray, *, allow_pre_1926: bool = False) -> np.ndarray:
+    """Vectorized V15 ns UTC timestamp guard (allows ``0 ns``; reserves NaT/PADDING_TS_NS)."""
+    pre = _require_strict_bool(allow_pre_1926, "allow_pre_1926")
+    checked = _as_checked_int64_nd(arr, "timestamps_ns")
+    lo = EARLIEST_PRE_1926_TS_NS if pre else MIN_VALID_TS_NS
+    return (
+        (checked != INT64_MIN_SENTINEL)
+        & (checked != PADDING_TS_NS)
+        & (checked >= lo)
+        & (checked < MAX_VALID_TS_NS)
+    )
+
+
+def _checked_int_scalar(val: object, name: str) -> int:
+    """Validate strict signed integer scalar rejecting bool/unsigned/float/timedelta/datetime."""
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} cannot be {type(val).__name__}, got {val!r}")
+    if isinstance(val, np.unsignedinteger):
+        iv_u = int(val)
+        if iv_u >= (1 << 63):
+            raise OverflowError(f"{name} value {iv_u} exceeds signed int64 bounds")
+        raise TypeError(
+            f"{name} must be a signed integer (rejecting unsigned {type(val).__name__} wraparound)"
+        )
+    if isinstance(val, (int, np.signedinteger)):
+        iv = int(val)
+        if iv < -(1 << 63) or iv >= (1 << 63):
+            raise OverflowError(f"{name} value {iv} exceeds signed int64 bounds")
+        return iv
+    raise TypeError(
+        f"{name} must be an integer (signed int/np.signedinteger), got {type(val).__name__}"
+    )
+
+
+def _as_checked_int64_1d(arr: np.ndarray, name: str) -> np.ndarray:
+    """Convert to 1-D signed ``int64`` strictly rejecting unsigned/bool/float/timedelta dtypes."""
+    checked = _as_checked_int64_nd(arr, name)
+    if checked.ndim != 1:
+        raise ValueError(f"{name} must be a 1-D array, got shape {checked.shape}")
+    return checked
 
 
 def _reject_sentinel_int64_1d(arr: np.ndarray, name: str) -> np.ndarray:
@@ -496,13 +568,20 @@ class PurgedScalerV15:
         val_start_ts_ns: int | None = None,
         public_available_ts_ns: np.ndarray | None = None,
         train_cutoff_ts_ns: int | None = None,
+        allow_pre_1926: bool = False,
     ) -> PurgedScalerV15:
         """Fit active-only robust IQR/MAD scaler strictly on purged + embargoed training rows.
 
         Retains ONLY sessions strictly before ``val_start_session`` by at least
         ``purge_gap_sessions + embargo_sessions`` distinct trading sessions (and optionally
         ``matured_at_ts_ns < val_start_ts_ns`` and ``public_available_ts_ns <= train_cutoff``).
+        Valid UTC ``0 ns`` (``1970-01-01T00:00:00Z``) is accepted; ONLY ``INT64_MIN_SENTINEL``
+        and ``PADDING_TS_NS`` are reserved missing sentinels. Setting strict-bool
+        ``allow_pre_1926=True`` allows historical PIT ``public_available_ts_ns`` down to
+        ``1850-01-01T00:00:00Z`` (``EARLIEST_PRE_1926_TS_NS``) while keeping maturity and
+        cutoff clocks at ``>= 1926-01-01T00:00:00Z``.
         """
+        pre_1926 = _require_strict_bool(allow_pre_1926, "allow_pre_1926")
         arr = np.asarray(x, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             raise ValueError(f"Expected non-empty 2-D array [N, D], got {arr.shape}")
@@ -612,8 +691,10 @@ class PurgedScalerV15:
         max_ret_mat = int(np.max(mat_arr[row_keep])) if mat_arr is not None else None
         max_ret_pub = int(np.max(pub_arr[row_keep])) if pub_arr is not None else None
 
-        # P0-12 / 3B-P1-1: Reject INT64_MIN / NumPy NaT / 0 / pre-1926 / >= 2^62 sentinel
-        # timestamps across BOTH candidate pre-val rows AND retained rows + scalar cutoffs!
+        # P0-12 / 3B-P1-1 / P0-XSEAM-B1-SCALER: Reject INT64_MIN (NaT), PADDING_TS_NS,
+        # pre-floor (< 1926-01-01Z, or < 1850-01-01Z on pub when allow_pre_1926=True), and
+        # >= 2^62 sentinel timestamps across candidate rows, retained rows, and scalar cutoffs!
+        # Valid UTC 0 ns (1970-01-01T00:00:00Z) is explicitly permitted.
         mat_ts_valid = (
             (mat_arr is not None)
             and (val_start_ts_i is not None)
@@ -625,8 +706,8 @@ class PurgedScalerV15:
             (pub_arr is not None)
             and (train_cutoff_ts_i is not None)
             and _is_valid_ts_scalar(train_cutoff_ts_i)
-            and bool(np.all(_valid_ts_mask(pub_arr[cand_mask])))
-            and bool(np.all(_valid_ts_mask(pub_arr[row_keep])))
+            and bool(np.all(_valid_ts_mask(pub_arr[cand_mask], allow_pre_1926=pre_1926)))
+            and bool(np.all(_valid_ts_mask(pub_arr[row_keep], allow_pre_1926=pre_1926)))
         )
         mat_ge_pub = (
             bool(np.all(mat_arr[row_keep] >= pub_arr[row_keep]))

@@ -45,11 +45,13 @@ residual alpha:
 
 from __future__ import annotations
 
+import array
 import bisect
 import hashlib
 import math
 import struct
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Literal
@@ -234,6 +236,46 @@ def traverse_hgb_leaf_indices(model: HistGradientBoostingRegressor, x: np.ndarra
     return leaf_ids
 
 
+def _is_non_buffer_int_container_gbdt(obj: Any) -> bool:
+    return isinstance(obj, (Sequence, deque)) and not isinstance(
+        obj, (str, bytes, bytearray, memoryview, range, array.array)
+    )
+
+
+def _check_signed_int_seq_elems_gbdt(obj: Any, name: str, _seen: set[int] | None = None) -> None:
+    """Recursively reject bool, timedelta/datetime, unsigned, float, and overflowing int elems."""
+    if _is_non_buffer_int_container_gbdt(obj):
+        seen = set() if _seen is None else _seen
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic self-referential sequence")
+        seen.add(oid)
+        try:
+            for item in obj:
+                if _is_non_buffer_int_container_gbdt(item):
+                    _check_signed_int_seq_elems_gbdt(item, name, seen)
+                elif isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+                    raise TypeError(
+                        f"{name} cannot contain {type(item).__name__} element ({item!r})"
+                    )
+                elif isinstance(item, np.unsignedinteger):
+                    raise TypeError(
+                        f"{name} must have signed integer dtype (unsigned {type(item).__name__} "
+                        "rejected to prevent silent uint64 -> int64 wraparound)"
+                    )
+                elif isinstance(item, (int, np.signedinteger)):
+                    iv = int(item)
+                    if iv < -(1 << 63) or iv >= (1 << 63):
+                        raise OverflowError(f"{name} element {iv} exceeds signed int64 bounds")
+                else:
+                    raise TypeError(
+                        f"{name} must contain signed integers (not {type(item).__name__}), "
+                        f"got {item!r}"
+                    )
+        finally:
+            seen.remove(oid)
+
+
 def hash_leaf_indices_to_embedding(
     leaf_ids: np.ndarray,
     embed_dim: int,
@@ -243,16 +285,26 @@ def hash_leaf_indices_to_embedding(
     Uses ``BLAKE2b(digest_size=8)`` over ``(tree_idx, leaf_id)`` (process-invariant, zero
     cross-row leakage, zero test vocabulary leakage) normalized by ``1 / sqrt(T)``.
     """
-    if isinstance(embed_dim, (bool, Enum)) or not isinstance(embed_dim, int) or embed_dim < 4:
+    if (
+        isinstance(embed_dim, (bool, np.bool_, Enum))
+        or not isinstance(embed_dim, int)
+        or embed_dim < 4
+    ):
         raise ValueError(f"embed_dim must be int >= 4, got {embed_dim!r}")
+    if isinstance(leaf_ids, np.ma.MaskedArray):
+        raise TypeError("leaf_ids cannot be a numpy MaskedArray (silent mask stripping forbidden)")
+    if not isinstance(leaf_ids, np.ndarray):
+        _check_signed_int_seq_elems_gbdt(leaf_ids, "leaf_ids")
     lids = np.asarray(leaf_ids)
-    if lids.dtype == np.bool_ or not np.issubdtype(lids.dtype, np.integer):
-        raise TypeError(f"leaf_ids must have integer dtype, got {lids.dtype}")
+    if lids.dtype == np.bool_ or lids.dtype.kind in ("m", "M"):
+        raise TypeError(f"leaf_ids must have signed integer dtype, got {lids.dtype}")
     if np.issubdtype(lids.dtype, np.unsignedinteger):
         raise TypeError(
             f"leaf_ids must have signed integer dtype (unsigned {lids.dtype} rejected to "
             "prevent silent uint64 -> int64 wraparound)"
         )
+    if lids.dtype.kind != "i":
+        raise TypeError(f"leaf_ids must have integer dtype, got {lids.dtype}")
     lids = lids.astype(np.int64, copy=False)
     if lids.ndim != 2:
         raise ValueError(f"leaf_ids must be 2D [N, T], got shape {lids.shape}")
@@ -670,6 +722,7 @@ class PurgedGBDTResidualTeacher:
             val_start_ts_ns=cal_start_ts if mat_pre_cal is not None else None,
             public_available_ts_ns=pub_pre_cal,
             train_cutoff_ts_ns=inner_train_cutoff_ts if pub_pre_cal is not None else None,
+            allow_pre_1926=allow_pre_1926,
         )
         assert inner_scaler.retained_train_sessions_ is not None
         inner_keep = (
@@ -815,6 +868,7 @@ class PurgedGBDTResidualTeacher:
             val_start_ts_ns=cert_val_ts,
             public_available_ts_ns=pub_pre,
             train_cutoff_ts_ns=train_cutoff_ts if pub_pre is not None else None,
+            allow_pre_1926=allow_pre_1926,
         )
         assert scaler.retained_train_sessions_ is not None
         outer_keep = np.isin(sess_pre, scaler.retained_train_sessions_) & pre_dec_ok

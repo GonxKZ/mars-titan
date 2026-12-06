@@ -34,9 +34,11 @@ shared across all 5 MARS-TITAN model families (`F1`–`F5`) and all 12 canonical
 
 from __future__ import annotations
 
+import array
 import datetime as dt
 import inspect
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -3473,6 +3475,70 @@ class _PreflightedPanelRequest:
     ruin_threshold: float
 
 
+def _is_non_buffer_int_container(obj: Any) -> bool:
+    return isinstance(obj, (Sequence, deque)) and not isinstance(
+        obj, (str, bytes, bytearray, memoryview, range, array.array)
+    )
+
+
+def _check_signed_int_seq_elems_jepa(obj: Any, name: str, _seen: set[int] | None = None) -> None:
+    """Recursively reject bool, timedelta/datetime, unsigned, float, and overflowing int elems."""
+    if _is_non_buffer_int_container(obj):
+        seen = set() if _seen is None else _seen
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError(f"{name} contains a cyclic self-referential sequence")
+        seen.add(oid)
+        try:
+            for item in obj:
+                if _is_non_buffer_int_container(item):
+                    _check_signed_int_seq_elems_jepa(item, name, seen)
+                elif isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+                    raise TypeError(
+                        f"{name} must have signed integer dtype (rejecting {type(item).__name__})"
+                    )
+                elif isinstance(item, np.unsignedinteger):
+                    raise TypeError(
+                        f"{name} must have signed integer dtype "
+                        f"(rejecting unsigned {type(item).__name__} wraparound)"
+                    )
+                elif isinstance(item, (int, np.signedinteger)):
+                    iv = int(item)
+                    if iv < -(1 << 63) or iv >= (1 << 63):
+                        raise OverflowError(f"{name} value {iv} exceeds signed int64 bounds")
+                else:
+                    raise TypeError(
+                        f"{name} must contain signed integers (not {type(item).__name__}), "
+                        f"got {item!r}"
+                    )
+        finally:
+            seen.remove(oid)
+
+
+def _as_strict_signed_int64_1d(values: Any, name: str) -> np.ndarray:
+    """Convert ``values`` to 1-D signed ``int64`` rejecting bool/unsigned/float/object/NaT/mask."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    if not isinstance(values, np.ndarray):
+        _check_signed_int_seq_elems_jepa(values, name)
+    raw = np.asarray(values)
+    if raw.dtype == np.bool_ or raw.dtype.kind in ("m", "M"):
+        raise TypeError(
+            f"{name} must have signed integer dtype (rejecting bool/timedelta/datetime {raw.dtype})"
+        )
+    if np.issubdtype(raw.dtype, np.unsignedinteger):
+        raise TypeError(
+            f"{name} must have signed integer dtype (rejecting unsigned {raw.dtype} wraparound)"
+        )
+    if raw.dtype.kind != "i":
+        raise TypeError(f"{name} must have signed integer dtype, got {raw.dtype}")
+    if raw.ndim != 1:
+        raise ValueError(f"{name} must be 1-D signed integer array, got shape {raw.shape}")
+    return raw.astype(np.int64, copy=False)
+
+
 def _preflight_panel_request(
     *,
     panel_ts_ns: np.ndarray,
@@ -3509,12 +3575,9 @@ def _preflight_panel_request(
         raise ValueError(f"Unsupported bar_frequency={bar_frequency!r}")
     eff_mode = _normalize_data_mode(data_mode)
 
-    ts_raw = np.asarray(panel_ts_ns)
-    if ts_raw.ndim != 1 or ts_raw.size < 4:
-        raise ValueError(f"panel_ts_ns must be 1-D with len >= 4, got shape {ts_raw.shape}")
-    if not np.issubdtype(ts_raw.dtype, np.signedinteger):
-        raise TypeError(f"panel_ts_ns must have signed integer dtype, got {ts_raw.dtype}")
-    ts_arr = ts_raw.astype(np.int64, copy=False)
+    ts_arr = _as_strict_signed_int64_1d(panel_ts_ns, "panel_ts_ns")
+    if ts_arr.size < 4:
+        raise ValueError(f"panel_ts_ns must be 1-D with len >= 4, got shape {ts_arr.shape}")
     if bool(np.any(ts_arr == INT64_MIN)) or bool(np.any(ts_arr == PADDING_TS_NS)):
         raise ValueError("panel_ts_ns contains INT64_MIN or PADDING_TS_NS sentinel")
     if bool(np.any(ts_arr[1:] <= ts_arr[:-1])):
@@ -3522,18 +3585,15 @@ def _preflight_panel_request(
 
     open_arr: np.ndarray | None = None
     if panel_open_ts_ns is not None:
-        op_raw = np.asarray(panel_open_ts_ns)
-        if op_raw.ndim != 1 or (bar_frequency == "1d" and op_raw.size != ts_arr.size):
+        open_arr = _as_strict_signed_int64_1d(panel_open_ts_ns, "panel_open_ts_ns")
+        if bar_frequency == "1d" and open_arr.size != ts_arr.size:
             raise ValueError(
-                f"panel_open_ts_ns must be 1-D of len {ts_arr.size}, got shape {op_raw.shape}"
+                f"panel_open_ts_ns must be 1-D of len {ts_arr.size}, got shape {open_arr.shape}"
             )
-        if bar_frequency != "1d" and op_raw.size < 2:
+        if bar_frequency != "1d" and open_arr.size < 2:
             raise ValueError(
-                f"panel_open_ts_ns must have len >= 2 for intraday O2O, got shape {op_raw.shape}"
+                f"panel_open_ts_ns must have len >= 2 for intraday O2O, got shape {open_arr.shape}"
             )
-        if not np.issubdtype(op_raw.dtype, np.signedinteger):
-            raise TypeError(f"panel_open_ts_ns must have signed integer dtype, got {op_raw.dtype}")
-        open_arr = op_raw.astype(np.int64, copy=False)
         if bool(np.any(open_arr == INT64_MIN)) or bool(np.any(open_arr == PADDING_TS_NS)):
             raise ValueError("panel_open_ts_ns contains INT64_MIN or PADDING_TS_NS sentinel")
         if bool(np.any(open_arr[1:] <= open_arr[:-1])):
@@ -3551,13 +3611,23 @@ def _preflight_panel_request(
     full_n_assets = int(ret_shape[1])
     cols_sel: np.ndarray | None = None
     if _asset_col_indices is not None:
-        cols_sel = np.asarray(_asset_col_indices, dtype=np.int64)
+        cols_sel = _as_strict_signed_int64_1d(_asset_col_indices, "_asset_col_indices")
+        if cols_sel.size > 0 and (
+            bool(np.any(cols_sel < 0)) or bool(np.any(cols_sel >= full_n_assets))
+        ):
+            raise ValueError(
+                f"_asset_col_indices contains out-of-bounds index for {full_n_assets} assets"
+            )
+        if np.unique(cols_sel).size != cols_sel.size:
+            raise ValueError("_asset_col_indices must contain unique column indices")
         n_assets = int(cols_sel.size)
     else:
         n_assets = full_n_assets
     if n_assets < 2:
         raise ValueError(f"panel_returns must have N>=2 assets in partition, got {n_assets}")
-    if not (np.issubdtype(ret_dtype, np.floating) or np.issubdtype(ret_dtype, np.integer)):
+    if ret_dtype.kind in ("m", "M", "b") or not (
+        np.issubdtype(ret_dtype, np.floating) or np.issubdtype(ret_dtype, np.integer)
+    ):
         raise TypeError(f"panel_returns must be real numeric array, got {ret_dtype}")
     t_total = int(ret_shape[0])
 
@@ -3568,10 +3638,12 @@ def _preflight_panel_request(
             "single-market FM-8 homogeneity (use produce_fm8_partitioned_physics_targets for "
             "multi-market panels)"
         )
-    ap = np.asarray(asset_fm8_partition_ids)
-    if ap.ndim != 1 or ap.size != n_assets or not np.issubdtype(ap.dtype, np.integer):
-        raise ValueError(f"asset_fm8_partition_ids must be 1-D integer array of len {n_assets}")
-    if bool(np.any(ap.astype(np.int64) != expected_part_id)):
+    ap = _as_strict_signed_int64_1d(asset_fm8_partition_ids, "asset_fm8_partition_ids")
+    if ap.size != n_assets:
+        raise ValueError(
+            f"asset_fm8_partition_ids must be 1-D signed integer array of len {n_assets}"
+        )
+    if bool(np.any(ap != expected_part_id)):
         raise ValueError(
             f"FM8_MIXED_PARTITION_REJECTED: panel contains assets outside partition "
             f"{expected_part_id} ({market_id.name}/{instrument_type.name}); use "
@@ -3606,16 +3678,13 @@ def _preflight_panel_request(
 
     iv_avail_arr: np.ndarray | None = None
     if implied_var_avail_ts_ns is not None:
-        iva_raw = np.asarray(implied_var_avail_ts_ns)
-        if iva_raw.ndim != 1 or iva_raw.size < 1:
+        iv_avail_arr = _as_strict_signed_int64_1d(
+            implied_var_avail_ts_ns, "implied_var_avail_ts_ns"
+        )
+        if iv_avail_arr.size < 1:
             raise ValueError(
-                f"implied_var_avail_ts_ns must be non-empty 1-D, got shape {iva_raw.shape}"
+                f"implied_var_avail_ts_ns must be non-empty 1-D, got shape {iv_avail_arr.shape}"
             )
-        if not np.issubdtype(iva_raw.dtype, np.signedinteger):
-            raise TypeError(
-                f"implied_var_avail_ts_ns must have signed integer dtype, got {iva_raw.dtype}"
-            )
-        iv_avail_arr = iva_raw.astype(np.int64, copy=False)
         if bool(np.any(iv_avail_arr == INT64_MIN)) or bool(np.any(iv_avail_arr == PADDING_TS_NS)):
             raise ValueError("implied_var_avail_ts_ns contains INT64_MIN or PADDING_TS_NS")
         if bool(np.any(iv_avail_arr[1:] <= iv_avail_arr[:-1])):
