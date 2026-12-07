@@ -191,6 +191,13 @@ if _HAS_TRITON:
     _FE_F64_BITS_1E_30 = tl.constexpr(_f64_to_i64_bits(1e-30))
     _FE_F64_BITS_1E_290 = tl.constexpr(_f64_to_i64_bits(1e-290))
     _FE_F64_BITS_1E_300 = tl.constexpr(_f64_to_i64_bits(1e-300))
+    _FE_F64_BITS_1E20 = tl.constexpr(_f64_to_i64_bits(1e20))
+    _FE_F32_INV_SQRT2PI = tl.constexpr(
+        float(struct.unpack("<f", struct.pack("<f", 1.0 / math.sqrt(2.0 * math.pi)))[0])
+    )
+    _FE_F32_EPS_E = tl.constexpr(float(struct.unpack("<f", struct.pack("<f", 2e-7))[0]))
+    _FE_F32_EPS_U = tl.constexpr(float(struct.unpack("<f", struct.pack("<f", 1e-6))[0]))
+    _FE_F32_EPS_P = tl.constexpr(float(struct.unpack("<f", struct.pack("<f", 1e-30))[0]))
 
 
 __all__ = [
@@ -982,94 +989,161 @@ if _HAS_TRITON:
         INV_SQRT2PI_BITS: tl.int64,
         BLOCK_R: tl.constexpr,
     ) -> None:
-        pid = tl.program_id(0).to(tl.int64)
-        offs_r = pid * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        # 2D (cdiv(R, BLOCK_R), 19) grid, 1 thread/row: fast FP32 normcdf seed in dimensionless
+        # u = (x - q_ref) / sigma_f + exact FP64 erfc Newton-bisection polish with |u| >= 8.5
+        # CTA-level tail skip (0.5 * erfc(8.5 / sqrt(2)) = 9.48e-18 << 1e-15).
+        pid_r = tl.program_id(0).to(tl.int64)
+        j = tl.program_id(1)
+        offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
         r_mask = offs_r < (tl.zeros([], dtype=tl.int64) + R)
 
         valid_r = (tl.load(valid_ptr + offs_r, mask=r_mask, other=0) != 0) & r_mask
         f_std = tl.load(f_std_ptr + offs_r, mask=valid_r, other=0.0).to(tl.float64)
+        base_q = q_idio_ptr + offs_r * 19
+        q_ref = tl.load(base_q + 9, mask=valid_r, other=0.0).to(tl.float64)
 
-        offs_k = tl.arange(0, 32)
-        k_mask = offs_k < 19
-        omega_k = tl.load(omega_ptr + offs_k, mask=k_mask, other=0.0).to(tl.float64)
+        qc_min = tl.load(base_q + 0, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+        qc_max = tl.load(base_q + 18, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+        mu_c = tl.zeros([BLOCK_R], dtype=tl.float64)
+        for k in range(0, 19):
+            qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+            qc_min = tl.minimum(qc_min, qk, propagate_nan=tl.PropagateNan.ALL)
+            qc_max = tl.maximum(qc_max, qk, propagate_nan=tl.PropagateNan.ALL)
+            ok_w = tl.load(omega_ptr + k).to(tl.float64)
+            mu_c += ok_w * qk
 
-        q_atoms_raw = tl.load(
-            q_idio_ptr + offs_r[:, None] * 19 + offs_k[None, :],
-            mask=valid_r[:, None] & k_mask[None, :],
-            other=0.0,
-        ).to(tl.float64)
-        q_ref = tl.load(q_idio_ptr + offs_r * 19 + 9, mask=valid_r, other=0.0).to(tl.float64)
-        q_c = tl.where(k_mask[None, :], q_atoms_raw - q_ref[:, None], 0.0)
-
-        pos_inf = float("inf")
-        neg_inf = float("-inf")
-        qc_min = tl.min(tl.where(k_mask[None, :], q_c, pos_inf), axis=1)
-        qc_max = tl.max(tl.where(k_mask[None, :], q_c, neg_inf), axis=1)
-        span = tl.maximum(qc_max - qc_min, 0.0)
-        mu_c = tl.sum(omega_k[None, :] * q_c, axis=1)
+        span = tl.maximum(qc_max - qc_min, 0.0, propagate_nan=tl.PropagateNan.ALL)
 
         c_1e_15 = tl.full([], _FE_F64_BITS_1E_15, dtype=tl.int64).to(tl.float64, bitcast=True)
         c_1e_14 = tl.full([], _FE_F64_BITS_1E_14, dtype=tl.int64).to(tl.float64, bitcast=True)
-        c_1e_13 = tl.full([], _FE_F64_BITS_1E_13, dtype=tl.int64).to(tl.float64, bitcast=True)
         c_1e_12 = tl.full([], _FE_F64_BITS_1E_12, dtype=tl.int64).to(tl.float64, bitcast=True)
         c_1e_300 = tl.full([], _FE_F64_BITS_1E_300, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e20 = tl.full([], _FE_F64_BITS_1E20, dtype=tl.int64).to(tl.float64, bitcast=True)
 
-        is_zero_f = f_std <= tl.maximum(0.0, c_1e_15 * span)
+        is_zero_f = f_std <= tl.maximum(0.0, c_1e_15 * span, propagate_nan=tl.PropagateNan.ALL)
         safe_std = tl.where(is_zero_f, 1.0, f_std)
         inv_std = 1.0 / safe_std
 
         inv_sqrt2 = tl.full([], INV_SQRT2_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         inv_sqrt2pi = tl.full([], INV_SQRT2PI_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         pdf_scale = inv_sqrt2pi * inv_std
-        lo_base = qc_min - 8.0 * safe_std
-        hi_base = qc_max + 8.0 * safe_std
-        x_prev = lo_base
+        tau_j = tl.load(taus_ptr + j).to(tl.float64)
+        z_j = tl.load(z_grid_ptr + j).to(tl.float64)
+        qj_c = tl.load(base_q + j, mask=valid_r, other=0.0).to(tl.float64) - q_ref
 
-        for j in range(0, 19):
-            tau_j = tl.load(taus_ptr + j).to(tl.float64)
-            z_j = tl.load(z_grid_ptr + j).to(tl.float64)
-            qj_c = (
-                tl.load(q_idio_ptr + offs_r * 19 + j, mask=valid_r, other=0.0).to(tl.float64)
-                - q_ref
+        # Wide monotone FP64 outer bracket (never pinched by FP32 seed rounding).
+        lo = qc_min - 8.0 * safe_std
+        hi = qc_max + 8.0 * safe_std
+        has_nan_row = (f_std != f_std) | (q_ref != q_ref) | (qc_min != qc_min) | (qc_max != qc_max)
+        can_f32 = valid_r & (~is_zero_f) & (~has_nan_row) & ((span * inv_std) < c_1e20)
+
+        # Stage 1: Fast FP32 normcdf + exp Newton-bisection seed (~64x throughput on sm_12x).
+        tau_f32 = tau_j.to(tl.float32)
+        lo32 = (lo * inv_std).to(tl.float32)
+        hi32 = (hi * inv_std).to(tl.float32)
+        u32_init = (mu_c * inv_std + z_j).to(tl.float32)
+        u32 = tl.minimum(tl.maximum(u32_init, lo32), hi32)
+        d32 = ~can_f32
+        it32 = 0
+        while (it32 < 24) & (tl.sum((~d32).to(tl.int32)) > 0):
+            c32 = tl.zeros([BLOCK_R], dtype=tl.float32)
+            p32 = tl.zeros([BLOCK_R], dtype=tl.float32)
+            for k in range(0, 19):
+                qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+                vk = (qk * inv_std).to(tl.float32)
+                du = tl.where(d32, 0.0, u32 - vk)
+                om32 = tl.load(omega_ptr + k).to(tl.float32)
+                c32 += om32 * libdevice.normcdf(du)
+                p32 += om32 * libdevice.exp(-0.5 * du * du)
+            e32 = c32 - tau_f32
+            d32 = (
+                d32
+                | (tl.abs(e32) <= _FE_F32_EPS_E)
+                | ((hi32 - lo32) <= _FE_F32_EPS_U * tl.maximum(tl.abs(u32), 1.0))
             )
+            lo32 = tl.where((~d32) & (e32 < 0.0), u32, lo32)
+            hi32 = tl.where((~d32) & (e32 > 0.0), u32, hi32)
+            ps32 = _FE_F32_INV_SQRT2PI * p32
+            unew = u32 - e32 / tl.maximum(ps32, _FE_F32_EPS_P)
+            use_n32 = (ps32 > _FE_F32_EPS_P) & (unew > lo32) & (unew < hi32)
+            u32 = tl.where(d32, u32, tl.where(use_n32, unew, 0.5 * (lo32 + hi32)))
+            it32 += 1
 
-            # Monotonic convolved CDF => warm-start lower bracket at x_prev (minus tiny slack)
-            lo_warm = x_prev - c_1e_13 * tl.maximum(tl.abs(x_prev), safe_std)
-            lo = tl.maximum(lo_base, lo_warm) if j > 0 else lo_base
-            hi = hi_base
-            x = mu_c + safe_std * z_j
-            bracket = tl.maximum(hi - lo, 0.0)
-            x = tl.minimum(tl.maximum(x, lo + c_1e_12 * bracket), hi - c_1e_12 * bracket)
+        x_seed = u32.to(tl.float64) * safe_std
+        x_fb = mu_c + safe_std * z_j
+        x = tl.where(can_f32 & (x_seed == x_seed), x_seed, x_fb)
+        bracket = tl.maximum(hi - lo, 0.0, propagate_nan=tl.PropagateNan.ALL)
+        x = tl.minimum(
+            tl.maximum(x, lo + c_1e_12 * bracket, propagate_nan=tl.PropagateNan.ALL),
+            hi - c_1e_12 * bracket,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
 
-            done = (~valid_r) | is_zero_f
-            it = 0
-            while (it < 56) & (tl.sum((~done).to(tl.int32)) > 0):
-                u = (x[:, None] - q_c) * inv_std[:, None]
-                cdf_terms = 0.5 * libdevice.erfc(-u * inv_sqrt2)
-                cdf = tl.sum(tl.where(k_mask[None, :], omega_k[None, :] * cdf_terms, 0.0), axis=1)
-                err = cdf - tau_j
-                scale_x = tl.maximum(tl.abs(x), safe_std)
-                done = done | (tl.abs(err) <= c_1e_15) | ((hi - lo) <= c_1e_14 * scale_x)
+        # Stage 2: Exact FP64 erfc Newton-bisection polish with CTA-wide |u| >= 8.5 tail skip
+        one64 = tl.full([BLOCK_R], 1.0, dtype=tl.float64)
+        zero64 = tl.zeros([BLOCK_R], dtype=tl.float64)
+        done = (~valid_r) | is_zero_f | has_nan_row
+        it = 0
+        while (it < 56) & (tl.sum((~done).to(tl.int32)) > 0):
+            cdf = tl.zeros([BLOCK_R], dtype=tl.float64)
+            for k in range(0, 19):
+                qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+                uk = (x - qk) * inv_std
+                ok_w = tl.load(omega_ptr + k).to(tl.float64)
+                ib = (tl.abs(uk) < 8.5) & (~done)
+                tail_v = tl.where(uk >= 8.5, one64, zero64)
+                if tl.sum(ib.to(tl.int32)) > 0:
+                    ct = tl.where(
+                        ib,
+                        0.5 * libdevice.erfc(tl.where(ib, -uk * inv_sqrt2, 30.0)),
+                        tail_v,
+                    )
+                else:
+                    ct = tail_v
+                cdf += ok_w * ct
 
-                pdf_terms = libdevice.exp(-0.5 * u * u)
-                pdf = pdf_scale * tl.sum(
-                    tl.where(k_mask[None, :], omega_k[None, :] * pdf_terms, 0.0), axis=1
-                )
+            err = cdf - tau_j
+            scale_x = tl.maximum(tl.abs(x), safe_std, propagate_nan=tl.PropagateNan.ALL)
+            done = done | (tl.abs(err) <= c_1e_15) | ((hi - lo) <= c_1e_14 * scale_x)
+            if tl.sum((~done).to(tl.int32)) > 0:
+                if it < 2:
+                    # err is O(1e-7) after FP32 seed => FP32 derivative gives O(1e-14) Newton step
+                    pdf_s32 = tl.zeros([BLOCK_R], dtype=tl.float32)
+                    for k in range(0, 19):
+                        qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+                        uk = (x - qk) * inv_std
+                        ib = (tl.abs(uk) < 8.5) & (~done)
+                        uk32 = tl.where(ib, uk.to(tl.float32), 30.0)
+                        ok32 = tl.load(omega_ptr + k).to(tl.float32)
+                        pdf_s32 += ok32 * tl.where(ib, libdevice.exp(-0.5 * uk32 * uk32), 0.0)
+                    pdf = pdf_scale * pdf_s32.to(tl.float64)
+                else:
+                    pdf_s = tl.zeros([BLOCK_R], dtype=tl.float64)
+                    for k in range(0, 19):
+                        qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
+                        uk = (x - qk) * inv_std
+                        ok_w = tl.load(omega_ptr + k).to(tl.float64)
+                        ib = (tl.abs(uk) < 8.5) & (~done)
+                        if tl.sum(ib.to(tl.int32)) > 0:
+                            pdf_s += ok_w * tl.where(
+                                ib,
+                                libdevice.exp(tl.where(ib, -0.5 * uk * uk, -100.0)),
+                                zero64,
+                            )
+                    pdf = pdf_scale * pdf_s
 
                 lo = tl.where((~done) & (err < 0.0), x, lo)
                 hi = tl.where((~done) & (err > 0.0), x, hi)
                 mid = 0.5 * (lo + hi)
                 x_new = x - err / tl.maximum(pdf, c_1e_300)
                 use_newton = (pdf > c_1e_300) & (x_new > lo) & (x_new < hi)
-                x_step = tl.where(use_newton, x_new, mid)
-                x = tl.where(done, x, x_step)
-                it += 1
+                x = tl.where(done, x, tl.where(use_newton, x_new, mid))
+            it += 1
 
-            x_prev = tl.where(valid_r & (~is_zero_f), x, x_prev)
-            xc_out = tl.where(valid_r, tl.where(is_zero_f, qj_c, x), 0.0)
-            tl.store(
-                out_xc_ptr + offs_r * 19 + j, xc_out, mask=r_mask, eviction_policy="evict_first"
-            )
+        nan64 = tl.full([], _FE_F64_BITS_NAN, dtype=tl.int64).to(tl.float64, bitcast=True)
+        x_res = tl.where(has_nan_row, nan64, tl.where(is_zero_f, qj_c, x))
+        xc_out = tl.where(valid_r, x_res, 0.0)
+        tl.store(out_xc_ptr + offs_r * 19 + j, xc_out, mask=r_mask, eviction_policy="evict_first")
 
 
 # ---------------------------------------------------------------------------
@@ -4070,8 +4144,8 @@ class _ExactConv19QFn(torch.autograd.Function):
                 x_c = torch.empty(
                     (r_total, NUM_CANONICAL_QUANTILES), dtype=torch.float64, device=dev
                 )
-                block_r = 8
-                grid = ((r_total + block_r - 1) // block_r,)
+                block_r = 64
+                grid = ((r_total + block_r - 1) // block_r, NUM_CANONICAL_QUANTILES)
                 _reconstruct_19q_exact_conv_fp64_kernel[grid](
                     q_clean.contiguous(),
                     sigma_f.contiguous(),
@@ -4084,7 +4158,7 @@ class _ExactConv19QFn(torch.autograd.Function):
                     _f64_to_i64_bits(_INV_SQRT2_FP64),
                     _f64_to_i64_bits(_INV_SQRT2PI_FP64),
                     BLOCK_R=block_r,
-                    num_warps=4,
+                    num_warps=2,
                     num_stages=2,
                 )
             elif run_on_cpu and dev.type != "cpu":

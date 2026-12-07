@@ -60,12 +60,16 @@ Hard Invariants Enforced Fail-Closed:
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import hashlib
 import math
+import struct
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -121,6 +125,77 @@ from mars_titan.v15.tier_b.unified_2dataset_tape import (
 
 _VALID_FP32_PRECISIONS: frozenset[str] = frozenset({"ieee"})
 
+# Zero-sync deferred finiteness state for CUDAGraph stream capture & zero-sync GPU steps (CX-W2-01).
+_ZERO_SYNC_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "v15_pwmc_zero_sync_mode", default=False
+)
+_ZERO_SYNC_FAULT_FLAG: contextvars.ContextVar[Tensor | None] = contextvars.ContextVar(
+    "v15_pwmc_zero_sync_fault_flag", default=None
+)
+_ZERO_SYNC_RECORD_PER_TENSOR: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "v15_pwmc_zero_sync_record_per_tensor", default=False
+)
+
+
+def _is_cuda_stream_capturing() -> bool:
+    """Return True iff the current CUDA stream is actively recording a CUDAGraph (zero sync)."""
+    if not torch.cuda.is_initialized():
+        return False
+    return bool(torch.cuda.is_current_stream_capturing())
+
+
+@contextlib.contextmanager
+def strict_ieee_zero_sync_context(
+    fault_flag_i32: Tensor | None = None,
+    *,
+    record_per_tensor_faults: bool = False,
+) -> Iterator[None]:
+    """Defer CUDA ``.item()`` finiteness host syncs while keeping all ``#1934`` checks active.
+
+    All 9 ``fp32_precision == 'ieee'`` knobs, autocast guards, default-dtype checks, legacy
+    ``allow_tf32`` checks, and strict tensor/parameter/buffer dtype rejections still execute
+    synchronously on the host without touching the CUDA stream. When ``fault_flag_i32`` (a scalar
+    ``torch.int32`` tensor) is supplied with ``record_per_tensor_faults=True``, non-finite checks
+    accumulate into bit 0 via device-side ``bitwise_or_``.
+    """
+    rec_pt = _require_strict_bool(record_per_tensor_faults, "record_per_tensor_faults")
+    if fault_flag_i32 is not None:
+        if not isinstance(fault_flag_i32, Tensor) or fault_flag_i32.dtype != torch.int32:
+            raise TypeError("fault_flag_i32 must be a torch.int32 Tensor or None")
+        if fault_flag_i32.numel() != 1:
+            raise ValueError(
+                f"fault_flag_i32 must be a scalar (numel=1), got {tuple(fault_flag_i32.shape)}"
+            )
+    tok_m = _ZERO_SYNC_MODE.set(True)
+    tok_f = _ZERO_SYNC_FAULT_FLAG.set(fault_flag_i32)
+    tok_r = _ZERO_SYNC_RECORD_PER_TENSOR.set(rec_pt)
+    try:
+        yield
+    finally:
+        _ZERO_SYNC_RECORD_PER_TENSOR.reset(tok_r)
+        _ZERO_SYNC_FAULT_FLAG.reset(tok_f)
+        _ZERO_SYNC_MODE.reset(tok_m)
+
+
+def _check_cuda_or_cpu_finite(
+    t: Tensor,
+    err_msg: str,
+    *,
+    defer_cuda_sync: bool,
+    fault_flag: Tensor | None,
+    record_per_tensor: bool,
+) -> None:
+    if t.numel() == 0:
+        return
+    if t.device.type == "cuda" and defer_cuda_sync:
+        if record_per_tensor and fault_flag is not None and fault_flag.device == t.device:
+            bad = (~torch.isfinite(t).all()).to(dtype=torch.int32).reshape_as(fault_flag)
+            fault_flag.bitwise_or_(bad)
+        return
+    if not bool(torch.isfinite(t).all().item()):
+        raise ValueError(err_msg)
+
+
 # ---------------------------------------------------------------------------
 # Public Exports & Canonical Constants
 # ---------------------------------------------------------------------------
@@ -156,14 +231,18 @@ __all__ = [
     "MAEFinReconstructor",
     "MultiEraCurriculumConfig",
     "MultiEraCurriculumSampler",
+    "MultimodalSealedSSLBundle",
+    "PretrainCUDAGraphRunner",
     "PretrainStepOutput",
     "PretrainTrainStepResult",
     "PretrainWorldModelBatch",
     "PretrainWorldModelConfig",
     "PretrainWorldModelEngine",
+    "PretrainZeroSyncStepResult",
     "SNRCeilingDiagnostic",
     "StrictIEEEFP32AutogradGuard",
     "TaskLossTelemetry",
+    "apply_causal_revin_fe2_fp32",
     "apply_f1_era_boundary_memory_reset",
     "assert_strict_ieee_fp32_runtime",
     "b1_oof_residual_distillation_loss_fp64",
@@ -176,15 +255,19 @@ __all__ = [
     "get_agc_excluded_param_ids",
     "get_family_pretrain_recipe",
     "guarded_backward",
+    "load_sealed_multimodal_ssl_channels",
     "loo_mc_jepa_factor_loss_fp64",
     "project_so2_unit_pairs_fp64",
     "quantile_crps_pinball_loss_fp64",
     "resolve_pretrain_dataset_world",
     "router_entropy_kl_loss_fp64",
+    "sigreg_epps_pulley_loss_v2",
     "snr_r2_ceiling_check",
+    "so2_circular_dispersion_loss_fp64",
     "so2_geodesic_angular_loss_fp64",
     "so2_geodesic_ema_update_fp64",
     "so2_geodesic_midpoint_fp64",
+    "strict_ieee_zero_sync_context",
     "validate_canonical_family_id",
     "validate_era_tags_i8",
     "validate_fm8_partition_ids_i64",
@@ -404,6 +487,7 @@ def assert_strict_ieee_fp32_runtime(
 
     # Check all 9 new-API fp32_precision knobs BEFORE legacy getters via direct access.
     # Require strict 'ieee' — NEVER accept 'none' (CARBON-C4F-P0-2).
+    knob_vals: dict[str, str] = {}
     for label, obj in _iter_fp32_precision_backends():
         try:
             fp_prec = obj.fp32_precision
@@ -413,34 +497,54 @@ def assert_strict_ieee_fp32_runtime(
             raise RuntimeError(
                 f"V15 #1934 precision violation reading {label}.fp32_precision: {exc}"
             ) from exc
-        if fp_prec is None or str(fp_prec).lower() not in _VALID_FP32_PRECISIONS:
+        fp_low = "" if fp_prec is None else str(fp_prec).lower()
+        if fp_prec is None or fp_low not in _VALID_FP32_PRECISIONS:
             raise RuntimeError(
                 f"V15 #1934 precision violation: {label}.fp32_precision={fp_prec!r} is forbidden; "
                 "strict 'ieee' is mandatory across all 9 knobs (call enforce_strict_ieee_fp32())."
             )
+        knob_vals[label] = fp_low
+
+    cuda_mm_all_ieee = knob_vals.get("torch.backends.cuda.matmul") == "ieee"
+    cudnn_all_ieee = (
+        knob_vals.get("torch.backends.cudnn") == "ieee"
+        and knob_vals.get("torch.backends.cudnn.conv") == "ieee"
+        and knob_vals.get("torch.backends.cudnn.rnn") == "ieee"
+    )
+    mkldnn_all_ieee = (
+        knob_vals.get("torch.backends.mkldnn") == "ieee"
+        and knob_vals.get("torch.backends.mkldnn.matmul") == "ieee"
+        and knob_vals.get("torch.backends.mkldnn.conv") == "ieee"
+        and knob_vals.get("torch.backends.mkldnn.rnn") == "ieee"
+    )
 
     try:
         mm_prec = torch.get_float32_matmul_precision()
     except RuntimeError as exc:
-        raise RuntimeError(
-            f"V15 #1934 precision violation reading float32_matmul_precision: {exc}"
-        ) from exc
-    if mm_prec != "highest":
-        raise RuntimeError(
-            "V15 #1934 precision violation: float32_matmul_precision must be 'highest', "
-            f"got {mm_prec!r}."
-        )
+        if not cuda_mm_all_ieee:
+            raise RuntimeError(
+                f"V15 #1934 precision violation reading float32_matmul_precision: {exc}"
+            ) from exc
+    else:
+        if mm_prec != "highest":
+            raise RuntimeError(
+                "V15 #1934 precision violation: float32_matmul_precision must be 'highest', "
+                f"got {mm_prec!r}."
+            )
 
     cuda_be = getattr(torch.backends, "cuda", None)
     matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
     cudnn_be = getattr(torch.backends, "cudnn", None)
     mkldnn_be = getattr(torch.backends, "mkldnn", None)
-    for label, obj in (
-        ("torch.backends.cuda.matmul", matmul_be),
-        ("torch.backends.cudnn", cudnn_be),
-        ("torch.backends.mkldnn", mkldnn_be),
+    # Gate legacy allow_tf32 reads when official PyTorch 2.14 new-API knobs are all strictly
+    # 'ieee' (avoids mixed-API RuntimeError on cudnn.allow_tf32 while preserving CARBON-C4F-P0-2:
+    # flipping allow_tf32=True immediately mutates new-API knobs to 'tf32' and fails above, P2-5).
+    for label, obj, new_api_locked in (
+        ("torch.backends.cuda.matmul", matmul_be, cuda_mm_all_ieee),
+        ("torch.backends.cudnn", cudnn_be, cudnn_all_ieee),
+        ("torch.backends.mkldnn", mkldnn_be, mkldnn_all_ieee),
     ):
-        if obj is None:
+        if obj is None or new_api_locked:
             continue
         try:
             tf32_on = bool(obj.allow_tf32)
@@ -455,6 +559,10 @@ def assert_strict_ieee_fp32_runtime(
                 f"V15 #1934 precision violation: {label}.allow_tf32=True is forbidden; "
                 "pure IEEE FP32 is mandatory."
             )
+
+    defer_cuda_sync = bool(_ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing())
+    fault_flag = _ZERO_SYNC_FAULT_FLAG.get() if defer_cuda_sync else None
+    record_per_tensor = bool(_ZERO_SYNC_RECORD_PER_TENSOR.get()) if defer_cuda_sync else False
 
     allowed_t = (torch.float32, torch.float64) if allow_fp64_tensors else (torch.float32,)
     allowed_np = _ALLOWED_NP_FLOAT_DTYPES if allow_fp64_tensors else {np.dtype(np.float32)}
@@ -474,12 +582,14 @@ def assert_strict_ieee_fp32_runtime(
                         f"V15 #1934 precision violation: tensor[{idx}] has forbidden dtype "
                         f"{obj.dtype} (allowed={allowed_t})."
                     )
-                if (
-                    require_finite
-                    and obj.numel() > 0
-                    and not bool(torch.isfinite(obj).all().item())
-                ):
-                    raise ValueError(f"Non-finite values (NaN/Inf) detected in tensor[{idx}].")
+                if require_finite:
+                    _check_cuda_or_cpu_finite(
+                        obj,
+                        f"Non-finite values (NaN/Inf) detected in tensor[{idx}].",
+                        defer_cuda_sync=defer_cuda_sync,
+                        fault_flag=fault_flag,
+                        record_per_tensor=record_per_tensor,
+                    )
             elif require_float:
                 raise TypeError(
                     f"V15 #1934 precision violation: tensor[{idx}] requires IEEE float dtype "
@@ -554,12 +664,14 @@ def assert_strict_ieee_fp32_runtime(
                     f"V15 #1934 precision violation: nn.Parameter '{pname}' has dtype "
                     f"{param.dtype}; strictly torch.float32 is mandatory."
                 )
-            if (
-                require_finite
-                and param.numel() > 0
-                and not bool(torch.isfinite(param).all().item())
-            ):
-                raise ValueError(f"Non-finite nn.Parameter detected in '{pname}'.")
+            if require_finite:
+                _check_cuda_or_cpu_finite(
+                    param,
+                    f"Non-finite nn.Parameter detected in '{pname}'.",
+                    defer_cuda_sync=defer_cuda_sync,
+                    fault_flag=fault_flag,
+                    record_per_tensor=record_per_tensor,
+                )
         for bname, buf in module.named_buffers():
             if buf is None:
                 continue
@@ -575,12 +687,14 @@ def assert_strict_ieee_fp32_runtime(
                         f"V15 #1934 precision violation: buffer '{bname}' has forbidden dtype "
                         f"{buf.dtype}; strictly IEEE FP32/FP64 is mandatory."
                     )
-                if (
-                    require_finite
-                    and buf.numel() > 0
-                    and not bool(torch.isfinite(buf).all().item())
-                ):
-                    raise ValueError(f"Non-finite buffer detected in '{bname}'.")
+                if require_finite:
+                    _check_cuda_or_cpu_finite(
+                        buf,
+                        f"Non-finite buffer detected in '{bname}'.",
+                        defer_cuda_sync=defer_cuda_sync,
+                        fault_flag=fault_flag,
+                        record_per_tensor=record_per_tensor,
+                    )
 
 
 class StrictIEEEFP32AutogradGuard(torch.autograd.Function):
@@ -592,21 +706,42 @@ class StrictIEEEFP32AutogradGuard(torch.autograd.Function):
         x: Tensor,
         module_ref: nn.Module | None,
         allow_fp64_grad: bool,
+        zero_sync_flag: bool = False,
+        fault_flag: Tensor | None = None,
     ) -> Tensor:
         _require_tensor(x, "x")
         allow_fp64 = _require_strict_bool(allow_fp64_grad, "allow_fp64_grad")
+        defer_sync = bool(zero_sync_flag) or _ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing()
+        ff = fault_flag if fault_flag is not None else _ZERO_SYNC_FAULT_FLAG.get()
+        rec_pt = _ZERO_SYNC_RECORD_PER_TENSOR.get()
         assert_strict_ieee_fp32_runtime(
             x,
             module=module_ref,
             device=x.device,
             allow_fp64_tensors=allow_fp64,
+            require_finite=not (defer_sync and x.device.type == "cuda"),
         )
+        if (
+            defer_sync
+            and rec_pt
+            and x.device.type == "cuda"
+            and ff is not None
+            and ff.device == x.device
+            and x.numel() > 0
+        ):
+            bad_f = (~torch.isfinite(x).all()).to(dtype=torch.int32).reshape_as(ff)
+            ff.bitwise_or_(bad_f)
+        # Store zero-sync state directly on ctx because PyTorch executes backward() on a C++
+        # autograd worker thread that does NOT inherit Python ContextVars (P1-8).
         ctx.module_ref = module_ref
         ctx.allow_fp64_grad = allow_fp64
+        ctx.defer_cuda_sync = defer_sync
+        ctx.fault_flag = ff
+        ctx.record_per_tensor = rec_pt
         return x.view_as(x)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None, None]:
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None, None, None, None]:
         if not isinstance(grad_out, Tensor):
             raise TypeError(
                 f"V15 #1934 backward precision violation: grad_output must be Tensor, "
@@ -623,13 +758,26 @@ class StrictIEEEFP32AutogradGuard(torch.autograd.Function):
                 f"V15 #1934 backward precision violation: grad_output has forbidden dtype "
                 f"{grad_out.dtype} (allowed={expected})."
             )
+        defer_sync = bool(ctx.defer_cuda_sync) or _is_cuda_stream_capturing()
         assert_strict_ieee_fp32_runtime(
             grad_out,
             module=ctx.module_ref,
             device=grad_out.device,
             allow_fp64_tensors=allow_fp64,
+            require_finite=not (defer_sync and grad_out.device.type == "cuda"),
         )
-        return grad_out, None, None
+        ff = ctx.fault_flag
+        if (
+            defer_sync
+            and bool(ctx.record_per_tensor)
+            and grad_out.device.type == "cuda"
+            and ff is not None
+            and ff.device == grad_out.device
+            and grad_out.numel() > 0
+        ):
+            bad_b = (~torch.isfinite(grad_out).all()).to(dtype=torch.int32).reshape_as(ff)
+            ff.bitwise_or_(bad_b)
+        return grad_out, None, None, None, None
 
 
 def _guard_autograd_fp32(
@@ -637,10 +785,19 @@ def _guard_autograd_fp32(
     module: nn.Module | None = None,
     *,
     allow_fp64_grad: bool = False,
+    zero_sync: bool | None = None,
 ) -> Tensor:
     """Attach ``StrictIEEEFP32AutogradGuard`` whenever ``tensor.requires_grad``."""
     if tensor.requires_grad:
-        out: Tensor = StrictIEEEFP32AutogradGuard.apply(tensor, module, bool(allow_fp64_grad))
+        zs_flag = (
+            (_ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing())
+            if zero_sync is None
+            else bool(zero_sync)
+        )
+        ff = _ZERO_SYNC_FAULT_FLAG.get() if zs_flag else None
+        out: Tensor = StrictIEEEFP32AutogradGuard.apply(
+            tensor, module, bool(allow_fp64_grad), zs_flag, ff
+        )
         return out
     return tensor
 
@@ -701,6 +858,14 @@ def _require_strict_bool(val: Any, name: str) -> bool:
     return val
 
 
+def _fmt_safe_int(val: int) -> str:
+    """Format an arbitrary Python ``int`` without triggering CPython ``int_max_str_digits`` DoS."""
+    if val.bit_length() <= 128:
+        return str(val)
+    sign = "-" if val < 0 else "+"
+    return f"<int sign={sign} bit_length={val.bit_length()}>"
+
+
 def _require_strict_int(
     val: Any,
     name: str,
@@ -720,7 +885,9 @@ def _require_strict_int(
         raise TypeError(f"{name} must be exact integer, got {type(val).__name__}")
     iv = int(val)
     if iv < INT64_MIN or iv > INT64_MAX:
-        raise ValueError(f"{name}={iv} out of signed int64 range [{INT64_MIN}, {INT64_MAX}]")
+        raise ValueError(
+            f"{name}={_fmt_safe_int(iv)} out of signed int64 range [{INT64_MIN}, {INT64_MAX}]"
+        )
     if min_value is not None and iv < min_value:
         raise ValueError(f"{name} must be >= {min_value}, got {iv}")
     if max_value is not None and iv > max_value:
@@ -752,7 +919,8 @@ def _require_finite_float(
     except OverflowError as exc:
         raise ValueError(f"{name} overflows finite IEEE float64") from exc
     if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {val!r}")
+        disp = _fmt_safe_int(val) if type(val) is int else repr(val)
+        raise ValueError(f"{name} must be finite, got {disp}")
     if min_value is not None:
         if (strict_min and fv <= min_value) or (not strict_min and fv < min_value):
             op = ">" if strict_min else ">="
@@ -782,7 +950,7 @@ def _check_int_leaf(item: Any, name: str) -> int:
     if type(item) is int or isinstance(item, np.signedinteger):
         iv = int(item)
         if iv < INT64_MIN or iv > INT64_MAX:
-            raise ValueError(f"{name} value {iv} out of signed int64 range")
+            raise ValueError(f"{name} value {_fmt_safe_int(iv)} out of signed int64 range")
         return iv
     raise TypeError(f"{name} must contain signed integer elements, got {type(item).__name__}")
 
@@ -1430,7 +1598,9 @@ def _init_linear_isolated(
 
 
 def _fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
-    """Overflow-safe per-token RMSNorm accumulated in IEEE FP64 (returns ``float32``)."""
+    """Overflow-safe per-token RMSNorm (fused IEEE FP32 in zero-sync CUDA mode, FP64 otherwise)."""
+    if x.is_cuda and x.dtype == torch.float32 and _ZERO_SYNC_MODE.get():
+        return F.rms_norm(x, (int(x.shape[-1]),), weight, float(eps))
     x64 = x.to(dtype=torch.float64)
     scale = x64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
     x_s = x64 / scale
@@ -1608,20 +1778,33 @@ class _ProjectSO2UnitPairsFn(torch.autograd.Function):
     """Differentiable subnormal- & overflow-safe ``SO(2)`` projection onto ``(S^1)^K`` in FP64."""
 
     @staticmethod
-    def forward(ctx: Any, pairs_raw: Tensor) -> Tensor:
-        assert_strict_ieee_fp32_runtime(pairs_raw, device=pairs_raw.device, allow_fp64_tensors=True)
+    def forward(ctx: Any, pairs_raw: Tensor, zero_sync_flag: bool = False) -> Tensor:
+        defer_sync = bool(zero_sync_flag) or _ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing()
+        assert_strict_ieee_fp32_runtime(
+            pairs_raw,
+            device=pairs_raw.device,
+            allow_fp64_tensors=True,
+            require_finite=not (defer_sync and pairs_raw.device.type == "cuda"),
+        )
         p64 = pairs_raw.to(dtype=torch.float64)
         unit, r_scaled, safe_scale, is_degen = _normalize_so2_pairs_with_scale_fp64(
             p64, orig_dtype=pairs_raw.dtype
         )
         ctx.save_for_backward(unit, r_scaled, safe_scale, is_degen)
         ctx.orig_dtype = pairs_raw.dtype
+        ctx.defer_cuda_sync = defer_sync
         return unit
 
     @staticmethod
-    def backward(ctx: Any, grad_out: Tensor) -> Tensor:
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None]:
         _require_tensor(grad_out, "grad_out")
-        assert_strict_ieee_fp32_runtime(grad_out, device=grad_out.device, allow_fp64_tensors=True)
+        defer_sync = bool(ctx.defer_cuda_sync) or _is_cuda_stream_capturing()
+        assert_strict_ieee_fp32_runtime(
+            grad_out,
+            device=grad_out.device,
+            allow_fp64_tensors=True,
+            require_finite=not (defer_sync and grad_out.device.type == "cuda"),
+        )
         unit, r_scaled, safe_scale, is_degen = ctx.saved_tensors
         go64 = grad_out.to(dtype=torch.float64)
         u_perp = torch.stack([-unit[..., 1], unit[..., 0]], dim=-1)
@@ -1629,10 +1812,10 @@ class _ProjectSO2UnitPairsFn(torch.autograd.Function):
         scaled_proj = _safe_divide_so2_radius_fp64(
             proj, r_scaled, safe_scale, is_degen, orig_dtype=ctx.orig_dtype
         )
-        return (scaled_proj * u_perp).to(dtype=ctx.orig_dtype)
+        return (scaled_proj * u_perp).to(dtype=ctx.orig_dtype), None
 
 
-def project_so2_unit_pairs_fp64(x: Tensor) -> Tensor:
+def project_so2_unit_pairs_fp64(x: Tensor, *, zero_sync: bool | None = None) -> Tensor:
     """Project pure-IEEE real-pair embeddings ``(..., 2*K)`` onto ``(S^1)^K`` in FP64.
 
     Zero and subnormal pairs deterministically map to canonical unit vector ``(1.0, 0.0)``
@@ -1641,14 +1824,24 @@ def project_so2_unit_pairs_fp64(x: Tensor) -> Tensor:
     """
     if not isinstance(x, Tensor):
         raise TypeError(f"x must be torch.Tensor, got {type(x).__name__}")
-    assert_strict_ieee_fp32_runtime(x, device=x.device, allow_fp64_tensors=True)
+    defer_sync = (
+        (_ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing())
+        if zero_sync is None
+        else _require_strict_bool(zero_sync, "zero_sync")
+    )
+    assert_strict_ieee_fp32_runtime(
+        x,
+        device=x.device,
+        allow_fp64_tensors=True,
+        require_finite=not (defer_sync and x.device.type == "cuda"),
+    )
     if x.ndim < 1 or int(x.shape[-1]) < 2 or int(x.shape[-1]) % 2 != 0:
         raise ValueError(
             f"SO(2) real-pair embedding last dim must be even and >= 2, got {tuple(x.shape)}"
         )
     pairs = x.reshape(*x.shape[:-1], int(x.shape[-1]) // 2, 2)
-    unit: Tensor = _ProjectSO2UnitPairsFn.apply(pairs)
-    return _guard_autograd_fp32(unit.reshape(x.shape), allow_fp64_grad=True)
+    unit: Tensor = _ProjectSO2UnitPairsFn.apply(pairs, defer_sync)
+    return _guard_autograd_fp32(unit.reshape(x.shape), allow_fp64_grad=True, zero_sync=defer_sync)
 
 
 def so2_geodesic_midpoint_fp64(u: Tensor, v: Tensor, t: float = 0.5) -> Tensor:
@@ -1696,7 +1889,14 @@ class _SO2GeodesicCosLossFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, u_raw: Tensor, v_raw: Tensor) -> Tensor:
-        assert_strict_ieee_fp32_runtime(u_raw, v_raw, device=u_raw.device, allow_fp64_tensors=True)
+        defer_sync = _ZERO_SYNC_MODE.get() or _is_cuda_stream_capturing()
+        assert_strict_ieee_fp32_runtime(
+            u_raw,
+            v_raw,
+            device=u_raw.device,
+            allow_fp64_tensors=True,
+            require_finite=not (defer_sync and u_raw.device.type == "cuda"),
+        )
         u64 = u_raw.to(dtype=torch.float64)
         v64 = v_raw.to(dtype=torch.float64)
         u, rs_u, sc_u, is_z_u = _normalize_so2_pairs_with_scale_fp64(u64, orig_dtype=u_raw.dtype)
@@ -1707,12 +1907,19 @@ class _SO2GeodesicCosLossFn(torch.autograd.Function):
         ctx.save_for_backward(u, v, rs_u, sc_u, is_z_u, rs_v, sc_v, is_z_v, cos_d, sin_d)
         ctx.u_dtype = u_raw.dtype
         ctx.v_dtype = v_raw.dtype
+        ctx.defer_cuda_sync = defer_sync
         return loss_elem
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, Tensor | None]:
         _require_tensor(grad_out, "grad_out")
-        assert_strict_ieee_fp32_runtime(grad_out, device=grad_out.device, allow_fp64_tensors=True)
+        defer_sync = bool(ctx.defer_cuda_sync) or _is_cuda_stream_capturing()
+        assert_strict_ieee_fp32_runtime(
+            grad_out,
+            device=grad_out.device,
+            allow_fp64_tensors=True,
+            require_finite=not (defer_sync and grad_out.device.type == "cuda"),
+        )
         u, v, rs_u, sc_u, is_z_u, rs_v, sc_v, is_z_v, cos_d, sin_d = ctx.saved_tensors
         go64 = grad_out.to(dtype=torch.float64)
         antipodal = (cos_d <= -1.0 + _SO2_ANTIPODAL_EPS) & (sin_d.abs() <= _SO2_ANTIPODAL_EPS)
@@ -1785,6 +1992,485 @@ def so2_geodesic_angular_loss_fp64(
         return _guard_autograd_fp32(zero_m, allow_fp64_grad=True)
     out = torch.where(am, elem_loss, torch.zeros_like(elem_loss)).sum() / float(n_active)
     return _guard_autograd_fp32(out, allow_fp64_grad=True)
+
+
+# ---------------------------------------------------------------------------
+# FIX-11: SO(2) Circular Angular Dispersion Loss (Replaces Conflicting Euclidean VICReg)
+# U-04: Zero-Sync Per-Step GPU SIGReg v2 (256-1024 Slices, Epps-Pulley, FM-8 Buckets)
+# ---------------------------------------------------------------------------
+
+_LEGAL_FM8_SORTED: tuple[int, ...] = tuple(sorted(LEGAL_FM8_PARTITION_IDS))
+_FM8_NUM_LEGAL_BUCKETS: int = len(_LEGAL_FM8_SORTED)  # 9 canonical partitions
+_FM8_TRASH_BUCKET: int = _FM8_NUM_LEGAL_BUCKETS
+_FM8_TOTAL_BUCKETS: int = _FM8_NUM_LEGAL_BUCKETS + 1  # 10 (9 legal + 1 inactive/trash)
+_FM8_LUT_SIZE: int = 64
+_FM8_LUT_CPU_VALUES: tuple[int, ...] = tuple(
+    _LEGAL_FM8_SORTED.index(i) if i in _LEGAL_FM8_SORTED else _FM8_TRASH_BUCKET
+    for i in range(_FM8_LUT_SIZE)
+)
+
+
+_FM8_LUT_CACHE: dict[torch.device, Tensor] = {}
+_SIGREG_FIXED_SLICE_CACHE: dict[tuple[str, int, int, int, int, bool], Tensor] = {}
+_SIGREG_SLICE_CACHE_MAX: int = 64
+
+# Zero-sync device-side fault_flag_i32 bitmask constants (CX-W2-01/P1-4/P1-B/P1-C/P1-2/P2-4).
+_FAULT_BIT_NONFINITE: int = 1
+_FAULT_BIT_SEAL_VIOLATION: int = 2
+_FAULT_BIT_B1_MATURITY: int = 4
+_FAULT_BIT_NEG_PIT_WEIGHT: int = 8
+_FAULT_BIT_INVALID_LR: int = 16
+_FAULT_BIT_TEMPORAL_CAUSALITY: int = 32
+_FAULT_BIT_OBS_MATURITY: int = 64
+_FAULT_BIT_ILLEGAL_FM8: int = 128
+_FAULT_BIT_ILLEGAL_ERATAG: int = 256
+_SIGNED_TORCH_INT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _require_fp32_tensor_meta(
+    val: Any,
+    name: str,
+    *,
+    device: torch.device,
+    expected_shapes: tuple[tuple[int, ...], ...],
+) -> Tensor:
+    """Host-only zero-sync #1934 dtype, device, and shape validation for CUDA/CPU tensors."""
+    if not isinstance(val, Tensor):
+        raise TypeError(f"{name} must be torch.Tensor, got {type(val).__name__}")
+    if val.dtype != torch.float32:
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} must be torch.float32, got {val.dtype}"
+        )
+    if val.device != device:
+        raise ValueError(f"{name} device ({val.device}) != batch device ({device})")
+    if tuple(val.shape) not in expected_shapes:
+        raise ValueError(f"{name} shape {tuple(val.shape)} not in {expected_shapes}")
+    return val
+
+
+def _build_fm8_lut(device: torch.device) -> Tensor:
+    """Return cached 64-entry FM-8 lookup table with zero CUDA host syncs (cold or warm)."""
+    cached = _FM8_LUT_CACHE.get(device)
+    if cached is not None:
+        return cached
+    if device.type == "cuda":
+        # Pure on-device construction avoids unpinned CPU->CUDA H2D sync on BOTH cold eager
+        # calls and CUDAGraph capture (P1-8 / P2-C).
+        idx = torch.arange(_FM8_LUT_SIZE, dtype=torch.int64, device=device)
+        lut = torch.full((_FM8_LUT_SIZE,), _FM8_TRASH_BUCKET, dtype=torch.int64, device=device)
+        for b_idx, pid_val in enumerate(_LEGAL_FM8_SORTED):
+            lut = torch.where(idx == pid_val, b_idx, lut)
+        if not _is_cuda_stream_capturing() and len(_FM8_LUT_CACHE) < 16:
+            _FM8_LUT_CACHE[device] = lut
+        return lut
+    lut = torch.tensor(_FM8_LUT_CPU_VALUES, dtype=torch.int64, device=device)
+    if len(_FM8_LUT_CACHE) < 16:
+        _FM8_LUT_CACHE[device] = lut
+    return lut
+
+
+def _stateless_unit_gaussian_slices_f32(
+    d: int,
+    cur_m: int,
+    *,
+    seed_i64: int,
+    step_t: Tensor | None,
+    chunk_idx: int,
+    device: torch.device,
+) -> Tensor:
+    """Deterministic on-device Gaussian slices via SplitMix64 + Box-Muller (0 RNG mutation)."""
+    n_el = d * cur_m
+    idx = torch.arange(n_el, dtype=torch.int64, device=device)
+    key_base = (int(seed_i64) ^ (int(chunk_idx) * 0x9E3779B97F4A7C15)) & 0x7FFF_FFFF_FFFF_FFFF
+    h0 = idx + key_base
+    if step_t is not None:
+        # Step mixing in signed int64 wrap-around arithmetic (pure on-device, CUDAGraph-safe).
+        h0 = h0 + step_t.reshape(()) * 0x517CC1B727220A95
+    # Two decorrelated Weyl-mixed 24-bit uniform samples in (0, 1].
+    x1 = (h0 ^ torch.bitwise_right_shift(h0, 17)) * 0xBF58476D1CE4E5B
+    x1 = x1 ^ torch.bitwise_right_shift(x1, 31)
+    x2 = ((h0 + 0x243F6A8885A308D) ^ torch.bitwise_right_shift(h0 + 1, 19)) * 0x94D049BB133111E
+    x2 = x2 ^ torch.bitwise_right_shift(x2, 29)
+    mask24 = (1 << 24) - 1
+    inv24 = 1.0 / float(1 << 24)
+    u1 = ((x1 & mask24).to(dtype=torch.float32) + 0.5) * inv24
+    u2 = ((x2 & mask24).to(dtype=torch.float32) + 0.5) * inv24
+    r = torch.sqrt((-2.0 * torch.log(u1.clamp(min=1e-7))).clamp(min=0.0))
+    theta = (2.0 * math.pi) * u2
+    g = (r * torch.cos(theta)).view(d, cur_m)
+    gn = torch.linalg.vector_norm(g, dim=0, keepdim=True).clamp(min=1e-12)
+    return g / gn
+
+
+def _map_fm8_to_buckets_zero_sync(pids_i64: Tensor, lut: Tensor) -> tuple[Tensor, Tensor]:
+    """Map ``FM-8`` partition IDs to static bucket indices ``0..8`` (trash ``9``), 0 host syncs."""
+    in_range = (pids_i64 >= 0) & (pids_i64 < _FM8_LUT_SIZE)
+    safe_ids = torch.where(in_range, pids_i64, torch.zeros_like(pids_i64))
+    raw_bkt = lut.index_select(0, safe_ids)
+    trash = torch.full_like(raw_bkt, _FM8_TRASH_BUCKET)
+    bkt = torch.where(in_range, raw_bkt, trash)
+    is_legal = in_range & (raw_bkt < _FM8_NUM_LEGAL_BUCKETS)
+    return bkt, is_legal
+
+
+def _split_f64_to_f32_pair(val: float) -> tuple[float, float]:
+    """Split an exact binary64 scalar into non-overlapping binary32 ``(hi, lo)`` pair."""
+    hi = float(struct.unpack("<f", struct.pack("<f", float(val)))[0])
+    lo = float(struct.unpack("<f", struct.pack("<f", float(val) - hi))[0])
+    return hi, lo
+
+
+def so2_circular_dispersion_loss_fp64(
+    z_pairs: Tensor,
+    *,
+    active_mask: Tensor | None = None,
+    eps: float = 1e-12,
+    cov_weight: float = 0.0,
+    zero_sync: bool = False,
+) -> Tensor:
+    """Manifold-consistent ``SO(2)`` circular angular dispersion loss for Family ``F2`` (FIX-11).
+
+    Maximizes circular dispersion ``1 - |E[e^{i theta_k}]|`` on each unit-circle pair ``k`` by
+    minimizing the smooth resultant length ``mean_k(sqrt(||E[u_k]||_2^2 + eps) - sqrt(eps))``
+    (zero when phases are uniformly spread around ``S^1``; purely tangential on ``SO(2)``,
+    eliminating Euclidean ``VICReg`` radial variance conflict with geodesic ``JEPA``).
+    Optional ``cov_weight > 0`` decorrelates distinct phase pairs via off-diagonal unit-phasor
+    cross-covariance without altering pair radii.
+    """
+    _require_tensor(z_pairs, "z_pairs")
+    eps_v = _require_finite_float(eps, "eps", min_value=1e-30, strict_min=True)
+    cov_w = _require_finite_float(cov_weight, "cov_weight", min_value=0.0)
+    z_sync = _require_strict_bool(zero_sync, "zero_sync")
+    assert_strict_ieee_fp32_runtime(
+        z_pairs,
+        device=z_pairs.device,
+        allow_fp64_tensors=True,
+        require_finite=not z_sync,
+    )
+    if z_pairs.ndim != 2 or int(z_pairs.shape[1]) < 2 or int(z_pairs.shape[1]) % 2 != 0:
+        raise ValueError(
+            f"z_pairs must have 2-D shape [N, 2K] with even 2K >= 2, got {tuple(z_pairs.shape)}"
+        )
+    n, d = int(z_pairs.shape[0]), int(z_pairs.shape[1])
+    k_pairs = d // 2
+    if n < 2:
+        false_m = torch.zeros_like(z_pairs, dtype=torch.bool)
+        z_zero = torch.where(
+            false_m, z_pairs.to(dtype=torch.float64), torch.zeros_like(z_pairs, dtype=torch.float64)
+        ).sum()
+        return _guard_autograd_fp32(z_zero, allow_fp64_grad=True, zero_sync=z_sync)
+
+    if active_mask is None:
+        am_b = torch.ones((n,), dtype=torch.bool, device=z_pairs.device)
+    else:
+        if not isinstance(active_mask, Tensor) or active_mask.dtype != torch.bool:
+            raise TypeError("active_mask must be a boolean torch.Tensor")
+        if tuple(active_mask.shape) != (n,):
+            raise ValueError(f"active_mask shape {tuple(active_mask.shape)} != ({n},)")
+        am_b = active_mask.to(device=z_pairs.device)
+    am_f = am_b.to(dtype=torch.float64)
+
+    # Double-where pre-mask BEFORE project_so2_unit_pairs_fp64 so inactive NaN/Inf rows NEVER
+    # leak NaN * 0.0 = NaN in forward or backward (P1-7) and incur 0 H2D copies inside CUDAGraph.
+    unit_stub = torch.cat(
+        [
+            torch.ones((1, k_pairs, 1), dtype=z_pairs.dtype, device=z_pairs.device),
+            torch.zeros((1, k_pairs, 1), dtype=z_pairs.dtype, device=z_pairs.device),
+        ],
+        dim=-1,
+    )
+    z_safe = torch.where(am_b.view(n, 1), z_pairs, unit_stub.reshape(1, d).expand_as(z_pairs))
+    count = am_f.sum()
+    u_unit = project_so2_unit_pairs_fp64(z_safe, zero_sync=z_sync).reshape(n, k_pairs, 2)
+    u_masked = torch.where(am_b.view(n, 1, 1), u_unit, torch.zeros_like(u_unit))
+    safe_cnt = count.clamp(min=1.0)
+    mean_vec = u_masked.sum(dim=0) / safe_cnt  # (K, 2)
+    r_sq = mean_vec.pow(2).sum(dim=-1)  # (K,)
+    disp_loss = (torch.sqrt(r_sq + eps_v) - math.sqrt(eps_v)).clamp(min=0.0).mean()
+
+    if cov_w > 0.0 and k_pairs >= 2:
+        uc = torch.where(
+            am_b.view(n, 1, 1), u_unit - mean_vec.unsqueeze(0), torch.zeros_like(u_unit)
+        )
+        uc_flat = uc.reshape(n, d)
+        denom_c = (count - 1.0).clamp(min=1.0)
+        cov = (uc_flat.transpose(0, 1) @ uc_flat) / denom_c  # (2K, 2K)
+        # Zero out 2x2 diagonal blocks (within-pair cos/sin correlation stays on S^1)
+        idx_k = torch.arange(d, device=z_pairs.device) // 2
+        off_pair = (idx_k[:, None] != idx_k[None, :]).to(dtype=torch.float64)
+        off_cov_loss = (cov.pow(2) * off_pair).sum() / float(d)
+        disp_loss = disp_loss + cov_w * off_cov_loss
+
+    has_two = count >= 2.0
+    zero_t = torch.where(
+        torch.zeros_like(z_safe, dtype=torch.bool),
+        z_safe.to(dtype=torch.float64),
+        torch.zeros_like(z_safe, dtype=torch.float64),
+    ).sum()
+    out = torch.where(has_two, disp_loss, zero_t)
+    return _guard_autograd_fp32(out, allow_fp64_grad=True, zero_sync=z_sync)
+
+
+def sigreg_epps_pulley_loss_v2(
+    z: Tensor,
+    *,
+    fm8_partition_ids: Tensor,
+    active_mask: Tensor | None = None,
+    num_slices: int = 512,
+    step: int = 0,
+    seed: int = 42,
+    num_knots: int = 17,
+    t_max: float = 5.0,
+    sigma: float = 1.0,
+    chunk_size: int = 128,
+    fresh_per_step: bool = True,
+    use_orthogonal_blocks: bool = False,
+    zero_sync: bool = False,
+    fm8_lut: Tensor | None = None,
+    knots_t: Tensor | None = None,
+    knot_weights_t: Tensor | None = None,
+    cf_target_t: Tensor | None = None,
+    step_counter_i64: Tensor | None = None,
+) -> Tensor:
+    """Zero-sync, fresh per-step GPU ``SIGReg`` (LeJEPA Epps-Pulley) grouped by ``FM-8`` (U-04).
+
+    Tests isotropic ``N(0, I_D)`` via the 1-D Cramér-Wold empirical characteristic function on
+    ``num_slices`` (default ``512``; supports ``256..1024+``) fresh unit-normalized directions
+    ``U_t in R^{D x M}``, eliminating the constant 32-slice ``99.2%`` blindspot at ``D=4096``.
+    Uses 10-bucket deterministic pure-IEEE SGEMM reductions (9 legal ``FM-8`` partitions + 1 trash
+    bucket) with ZERO ``.cpu().tolist()``, ZERO ``torch.unique``, ZERO ``.item()`` host syncs,
+    and exact ``0.000e+00`` cross-partition gradient bleed.
+    """
+    _require_tensor(z, "z")
+    _require_tensor(fm8_partition_ids, "fm8_partition_ids")
+    m_slices = _require_strict_int(num_slices, "num_slices", min_value=1, max_value=8192)
+    step_i = _require_strict_int(step, "step", min_value=0)
+    seed_i = _require_strict_int(seed, "seed")
+    k_knots = _require_strict_int(num_knots, "num_knots", min_value=3, max_value=129)
+    tmax_v = _require_finite_float(t_max, "t_max", min_value=0.1, max_value=50.0)
+    sig_v = _require_finite_float(sigma, "sigma", min_value=1e-4, strict_min=True)
+    c_sz = _require_strict_int(chunk_size, "chunk_size", min_value=1, max_value=4096)
+    fresh = _require_strict_bool(fresh_per_step, "fresh_per_step")
+    orth = _require_strict_bool(use_orthogonal_blocks, "use_orthogonal_blocks")
+    z_sync = _require_strict_bool(zero_sync, "zero_sync")
+
+    assert_strict_ieee_fp32_runtime(
+        z, device=z.device, allow_fp64_tensors=False, require_finite=not z_sync
+    )
+    if z.ndim != 2:
+        raise ValueError(f"z must be 2-D [N, D], got shape {tuple(z.shape)}")
+    n, d = int(z.shape[0]), int(z.shape[1])
+    if fm8_partition_ids.ndim != 1 or int(fm8_partition_ids.shape[0]) != n:
+        raise ValueError(
+            f"fm8_partition_ids must have shape ({n},), got {tuple(fm8_partition_ids.shape)}"
+        )
+    if fm8_partition_ids.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+        raise TypeError(
+            f"fm8_partition_ids must be signed integer tensor, got {fm8_partition_ids.dtype}"
+        )
+    dev = z.device
+    if n < 2 or d < 1:
+        z_empty = torch.where(torch.zeros_like(z, dtype=torch.bool), z, torch.zeros_like(z)).sum()
+        return _guard_autograd_fp32(z_empty, allow_fp64_grad=False, zero_sync=z_sync)
+
+    lut = _build_fm8_lut(dev) if fm8_lut is None else fm8_lut
+    pids_i64 = fm8_partition_ids.to(device=dev, dtype=torch.int64)
+    bkt_raw, is_legal = _map_fm8_to_buckets_zero_sync(pids_i64, lut)
+
+    if active_mask is not None:
+        if not isinstance(active_mask, Tensor) or active_mask.dtype != torch.bool:
+            raise TypeError("active_mask must be a boolean torch.Tensor")
+        if tuple(active_mask.shape) != (n,):
+            raise ValueError(f"active_mask shape {tuple(active_mask.shape)} != ({n},)")
+        row_ok = is_legal & active_mask.to(device=dev)
+    else:
+        row_ok = is_legal
+
+    trash_t = torch.full_like(bkt_raw, _FM8_TRASH_BUCKET)
+    bkt = torch.where(row_ok, bkt_raw, trash_t)  # (N,) in [0, 9]
+    row_f = row_ok.to(dtype=torch.float32)
+
+    bkt_oh_t = (
+        F.one_hot(bkt, num_classes=_FM8_TOTAL_BUCKETS)[:, :_FM8_NUM_LEGAL_BUCKETS]
+        .to(dtype=torch.float32)
+        .transpose(0, 1)
+        .contiguous()
+    )  # (9, N) exact deterministic indicator (zero CUDA atomicAdd non-determinism!)
+    legal_counts = bkt_oh_t @ row_f
+    legal_has_two = legal_counts >= 2.0  # (9,) bool
+    inv_counts = torch.where(
+        legal_has_two, 1.0 / legal_counts.clamp(min=1.0), torch.zeros_like(legal_counts)
+    )  # (9,)
+    # Mask single-asset / inactive partitions BEFORE z_safe @ u_mat & cos() so finite 1e38 or
+    # inactive NaN rows can NEVER overflow cos(inf)=NaN and bleed into healthy partitions (P1-7)!
+    cnt_pad = torch.cat([legal_counts, torch.zeros((1,), dtype=torch.float32, device=dev)], dim=0)
+    row_eff_b = row_ok & (cnt_pad.index_select(0, bkt) >= 2.0)
+
+    if knots_t is None or knot_weights_t is None or cf_target_t is None:
+        idx_k = torch.arange(k_knots, dtype=torch.int64, device=dev)
+        dt = (2.0 * tmax_v) / float(k_knots - 1)
+        knots = -tmax_v + idx_k.to(dtype=torch.float32) * dt
+        is_end = (idx_k == 0) | (idx_k == (k_knots - 1))
+        trap = torch.where(
+            is_end,
+            torch.full((k_knots,), 0.5 * dt, dtype=torch.float32, device=dev),
+            torch.full((k_knots,), dt, dtype=torch.float32, device=dev),
+        )
+        w_g = torch.exp(-knots.pow(2) / (2.0 * sig_v * sig_v))
+        kw = trap * w_g
+        cf_tgt = torch.exp(-0.5 * knots.pow(2))
+    else:
+        knots = knots_t
+        kw = knot_weights_t
+        cf_tgt = cf_target_t
+        k_knots = int(knots.shape[0])
+
+    z_safe = torch.where(row_eff_b.unsqueeze(-1), z, torch.zeros_like(z))
+    capturing = dev.type == "cuda" and _is_cuda_stream_capturing()
+
+    step_for_hash: Tensor | None = None
+    if capturing and fresh:
+        if step_counter_i64 is not None:
+            step_for_hash = step_counter_i64
+        else:
+            step_for_hash = None
+
+    total_acc = torch.zeros((), dtype=torch.float32, device=dev)
+    for c_idx, start_m in enumerate(range(0, m_slices, c_sz)):
+        cur_m = min(c_sz, m_slices - start_m)
+        if not fresh:
+            cache_k = (str(dev), d, cur_m, seed_i, c_idx, orth)
+            cached_u = _SIGREG_FIXED_SLICE_CACHE.get(cache_k)
+            if cached_u is not None:
+                u_mat = cached_u
+            elif capturing:
+                # Deterministic constant slices keyed strictly by (seed, c_idx) inside CUDAGraph
+                # (respects fresh_per_step=False & seed with zero RNG drift across replays, P2-5).
+                u_mat = _stateless_unit_gaussian_slices_f32(
+                    d, cur_m, seed_i64=seed_i, step_t=None, chunk_idx=c_idx, device=dev
+                )
+            else:
+                seed_tag = (
+                    f"{seed_i}".encode("ascii")
+                    if seed_i.bit_length() <= 64
+                    else seed_i.to_bytes((seed_i.bit_length() + 8) // 8, "little", signed=True)
+                )
+                h_bytes = hashlib.blake2b(
+                    b"v15_sigreg_v2:" + seed_tag + f":0:{c_idx}".encode("ascii"), digest_size=8
+                ).digest()
+                c_seed = int.from_bytes(h_bytes, "little", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
+                gen = torch.Generator(device=dev).manual_seed(c_seed)
+                u_raw = torch.randn((d, cur_m), generator=gen, device=dev, dtype=torch.float32)
+                if orth and cur_m <= d:
+                    u_mat, _ = torch.linalg.qr(u_raw, mode="reduced")
+                else:
+                    u_norm = torch.linalg.vector_norm(u_raw, dim=0, keepdim=True).clamp(min=1e-12)
+                    u_mat = u_raw / u_norm
+                if len(_SIGREG_FIXED_SLICE_CACHE) < _SIGREG_SLICE_CACHE_MAX:
+                    _SIGREG_FIXED_SLICE_CACHE[cache_k] = u_mat
+        elif capturing:
+            if step_for_hash is not None:
+                # Fresh deterministic seed-keyed slices per CUDAGraph replay (P2-5).
+                u_mat = _stateless_unit_gaussian_slices_f32(
+                    d, cur_m, seed_i64=seed_i, step_t=step_for_hash, chunk_idx=c_idx, device=dev
+                )
+            else:
+                # Standalone capture without step_counter_i64: mix seed hash with Philox noise.
+                u_raw = torch.randn((d, cur_m), device=dev, dtype=torch.float32)
+                u_seed = _stateless_unit_gaussian_slices_f32(
+                    d, cur_m, seed_i64=seed_i, step_t=None, chunk_idx=c_idx, device=dev
+                )
+                u_mix = u_raw + 0.25 * u_seed
+                u_norm = torch.linalg.vector_norm(u_mix, dim=0, keepdim=True).clamp(min=1e-12)
+                u_mat = u_mix / u_norm
+        else:
+            seed_tag = (
+                f"{seed_i}".encode("ascii")
+                if seed_i.bit_length() <= 64
+                else seed_i.to_bytes((seed_i.bit_length() + 8) // 8, "little", signed=True)
+            )
+            step_tag = (
+                f"{step_i}".encode("ascii")
+                if step_i.bit_length() <= 64
+                else step_i.to_bytes((step_i.bit_length() + 8) // 8, "little", signed=True)
+            )
+            h_bytes = hashlib.blake2b(
+                b"v15_sigreg_v2:" + seed_tag + b":" + step_tag + f":{c_idx}".encode("ascii"),
+                digest_size=8,
+            ).digest()
+            c_seed = int.from_bytes(h_bytes, "little", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
+            gen = torch.Generator(device=dev).manual_seed(c_seed)
+            u_raw = torch.randn((d, cur_m), generator=gen, device=dev, dtype=torch.float32)
+            if orth and cur_m <= d:
+                u_mat, _ = torch.linalg.qr(u_raw, mode="reduced")
+            else:
+                u_norm = torch.linalg.vector_norm(u_raw, dim=0, keepdim=True).clamp(min=1e-12)
+                u_mat = u_raw / u_norm
+
+        # Pure IEEE FP32 projection: [N, D] @ [D, cur_m] -> [N, cur_m]
+        proj = z_safe @ u_mat
+        mk = cur_m * k_knots
+        angles = (proj.unsqueeze(-1) * knots.view(1, 1, k_knots)).reshape(n, mk)
+        cos_a = torch.where(row_eff_b.unsqueeze(-1), torch.cos(angles), torch.zeros_like(angles))
+        sin_a = torch.where(row_eff_b.unsqueeze(-1), torch.sin(angles), torch.zeros_like(angles))
+        sum_cos = bkt_oh_t @ cos_a
+        sum_sin = bkt_oh_t @ sin_a
+        mean_cos = (sum_cos * inv_counts.unsqueeze(-1)).view(_FM8_NUM_LEGAL_BUCKETS, cur_m, k_knots)
+        mean_sin = (sum_sin * inv_counts.unsqueeze(-1)).view(_FM8_NUM_LEGAL_BUCKETS, cur_m, k_knots)
+        diff_c = mean_cos - cf_tgt.view(1, 1, k_knots)
+        ep_per_bkt = ((diff_c.pow(2) + mean_sin.pow(2)) * kw.view(1, 1, k_knots)).sum(dim=(1, 2))
+        total_acc = (
+            total_acc + torch.where(legal_has_two, ep_per_bkt, torch.zeros_like(ep_per_bkt)).sum()
+        )
+
+    if capturing and fresh and step_counter_i64 is not None:
+        with torch.no_grad():
+            step_counter_i64.add_(1)
+
+    # Sum across active FM-8 partitions (exact 0.000e+00 cross-partition bleed!), average over M.
+    out = total_acc / float(m_slices)
+    return _guard_autograd_fp32(out, allow_fp64_grad=False, zero_sync=z_sync)
+
+
+def apply_causal_revin_fe2_fp32(
+    x: Tensor,
+    *,
+    era_tag: Tensor | None = None,
+    window: int = 20,
+    scale_mode: Literal["welford", "rms"] = "welford",
+    time_dim: int = 1,
+    eps: float = 1e-6,
+    return_scale: bool = False,
+    check_finite: bool = True,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Scale-only causal RevIN via fused Triton ``FE-2`` (ZERO ``+ mu_w`` mean re-addition).
+
+    Lazily imports ``scale_only_causal_revin_fp32`` from ``triton_v15_fe_and_targets`` to keep
+    ``pretrain_world_model_curriculum`` 100% clean-boot knob-pure at import time.
+    """
+    _require_tensor(x, "x")
+    win_i = _require_strict_int(window, "window", min_value=1)
+    td_i = _require_strict_int(time_dim, "time_dim")
+    eps_v = _require_finite_float(eps, "eps", min_value=0.0, strict_min=True)
+    ret_sc = _require_strict_bool(return_scale, "return_scale")
+    chk_fin = _require_strict_bool(check_finite, "check_finite")
+    from mars_titan.v15.kernels.triton_v15_fe_and_targets import scale_only_causal_revin_fp32
+
+    return scale_only_causal_revin_fp32(
+        x,
+        window=win_i,
+        time_dim=td_i,
+        scale_mode=scale_mode,
+        era_tag=era_tag,
+        eps_floor=eps_v,
+        return_scale=ret_sc,
+        check_finite=chk_fin,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2050,16 +2736,37 @@ def quantile_crps_pinball_loss_fp64(
     fm8_partition_ids: Any,
     era_tags: Any | None = None,
     row_valid_mask: Tensor | None = None,
+    loss_mode: Literal["pinball", "crps_mix_fz0"] = "pinball",
+    fz0_weight: float = 0.0,
+    fz0_alpha: float = 0.05,
+    fz0_c0: float = 2.0,
+    p_ruin: Tensor | None = None,
+    ruin_recovery_factor: Tensor | None = None,
+    expm1_log_clamp: float = 10.0,
+    check_finite: bool = True,
 ) -> tuple[dict[int, Tensor], int]:
-    """Compute per-``FM-8`` strictly proper 19Q ``CRPS``/pinball loss in FP64.
+    """Compute per-``FM-8`` strictly proper 19Q ``CRPS``/pinball or fused ``K3-CRPS-FZ0`` loss.
 
     Masked strictly by ``EraTag >= 0`` (``FRESH +1`` and ``STALE_PIT 0`` LIVE; ``ERA_ABSENT -1``
     literal ``0.000e+00`` loss & grad even if ``targets`` carries ``NaN``/``Inf`` on absent cells).
+    When ``loss_mode == 'crps_mix_fz0'``, lazily dispatches to ``fused_crps_mix_fz0_loss_fp32``
+    (Triton ``K3-CRPS-FZ0`` on CUDA, exact ``FP64`` oracle parity).
     """
     _require_tensor(quantiles, "quantiles")
     _require_tensor(targets, "targets")
+    if loss_mode not in ("pinball", "crps_mix_fz0"):
+        raise ValueError(f"loss_mode must be 'pinball' or 'crps_mix_fz0', got {loss_mode!r}")
+    fz0_w = _require_finite_float(fz0_weight, "fz0_weight", min_value=0.0)
+    fz0_a = _require_finite_float(
+        fz0_alpha, "fz0_alpha", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True
+    )
+    fz0_c = _require_finite_float(fz0_c0, "fz0_c0", min_value=0.0, strict_min=True)
+    clamp_v = _require_finite_float(
+        expm1_log_clamp, "expm1_log_clamp", min_value=0.1, max_value=20.0
+    )
+    chk_fin = _require_strict_bool(check_finite, "check_finite")
     assert_strict_ieee_fp32_runtime(
-        quantiles, device=quantiles.device, allow_fp64_tensors=True, require_finite=True
+        quantiles, device=quantiles.device, allow_fp64_tensors=True, require_finite=chk_fin
     )
     assert_strict_ieee_fp32_runtime(
         targets, device=targets.device, allow_fp64_tensors=True, require_finite=False
@@ -2094,8 +2801,67 @@ def quantile_crps_pinball_loss_fp64(
         act_2d = act_2d & row_valid_mask.to(device=quantiles.device).unsqueeze(-1)
 
     t64_raw = targets.to(dtype=torch.float64)
-    if bool((act_2d & (~torch.isfinite(t64_raw))).any().item()):
+    if chk_fin and bool((act_2d & (~torch.isfinite(t64_raw))).any().item()):
         raise ValueError("Non-finite active target values detected in quantile_crps_pinball_loss")
+
+    rows_by_pid: dict[int, list[int]] = {}
+    for i in range(n):
+        if rv_np is not None and not bool(rv_np[i]):
+            continue
+        pid = int(pids_np[i])
+        if pid != INACTIVE_FM8_PARTITION_ID:
+            rows_by_pid.setdefault(pid, []).append(i)
+
+    if loss_mode == "crps_mix_fz0":
+        from mars_titan.v15.kernels.triton_v15_decision_kernels import fused_crps_mix_fz0_loss_fp32
+
+        q32 = quantiles.to(dtype=torch.float32)
+        t32_safe = torch.where(
+            act_2d,
+            targets.to(dtype=torch.float32),
+            torch.zeros((n, h), dtype=torch.float32, device=quantiles.device),
+        )
+        pr_t = (
+            torch.zeros((n, h), dtype=torch.float32, device=quantiles.device)
+            if p_ruin is None
+            else _require_tensor(p_ruin, "p_ruin").to(dtype=torch.float32)
+        )
+        rec_t = (
+            torch.zeros((n, h), dtype=torch.float32, device=quantiles.device)
+            if ruin_recovery_factor is None
+            else _require_tensor(ruin_recovery_factor, "ruin_recovery_factor").to(
+                dtype=torch.float32
+            )
+        )
+        losses_k3: dict[int, Tensor] = {}
+        total_act_k3 = 0
+        for pid in sorted(rows_by_pid.keys()):
+            idx_t = torch.tensor(rows_by_pid[pid], dtype=torch.long, device=quantiles.device)
+            am_p = act_2d.index_select(0, idx_t)
+            cnt = int(am_p.sum().item())
+            qp = q32.index_select(0, idx_t)
+            if cnt == 0:
+                losses_k3[pid] = _guard_autograd_fp32(
+                    (qp.to(dtype=torch.float64) * 0.0).sum(), allow_fp64_grad=True
+                )
+                continue
+            k3_val = fused_crps_mix_fz0_loss_fp32(
+                qp,
+                pr_t.index_select(0, idx_t),
+                rec_t.index_select(0, idx_t),
+                t32_safe.index_select(0, idx_t),
+                mask_valid=am_p,
+                expm1_log_clamp=clamp_v,
+                fz0_weight=fz0_w,
+                fz0_alpha=fz0_a,
+                fz0_l_min=1.0 - fz0_c,
+                check_finite=chk_fin,
+            )
+            losses_k3[pid] = _guard_autograd_fp32(
+                k3_val.to(dtype=torch.float64), allow_fp64_grad=True
+            )
+            total_act_k3 += cnt
+        return losses_k3, total_act_k3
 
     taus = torch.tensor(CANONICAL_19Q_TAUS, dtype=torch.float64, device=quantiles.device).view(
         1, 1, _NUM_CANONICAL_19Q
@@ -2105,14 +2871,6 @@ def quantile_crps_pinball_loss_fp64(
 
     q64 = quantiles.to(dtype=torch.float64)
     t_safe = torch.where(act_2d, t64_raw, torch.zeros_like(t64_raw))
-
-    rows_by_pid: dict[int, list[int]] = {}
-    for i in range(n):
-        if rv_np is not None and not bool(rv_np[i]):
-            continue
-        pid = int(pids_np[i])
-        if pid != INACTIVE_FM8_PARTITION_ID:
-            rows_by_pid.setdefault(pid, []).append(i)
 
     losses: dict[int, Tensor] = {}
     total_active = 0
@@ -2682,13 +3440,20 @@ class CausalLatentJEPAPredictor(nn.Module):
 
         self.context_encoder = _PureFP32MLP(in_d, hid_d, lat_d, gen)
         self.target_encoder = _PureFP32MLP(in_d, hid_d, lat_d, gen)
-        # Exact copy of initial weights + stop-grad freeze on target encoder!
+        # Copy initial weights + stop-grad freeze + Kahan (hi, lo) FP32 EMA limbs (CX-W2-08)
+        ema_lo_names: list[str] = []
         with torch.no_grad():
-            for p_tgt, p_ctx in zip(
-                self.target_encoder.parameters(), self.context_encoder.parameters(), strict=True
+            for idx_p, (p_tgt, p_ctx) in enumerate(
+                zip(
+                    self.target_encoder.parameters(), self.context_encoder.parameters(), strict=True
+                )
             ):
                 p_tgt.copy_(p_ctx)
                 p_tgt.requires_grad_(False)
+                b_nm = f"_ema_lo_{idx_p}"
+                self.register_buffer(b_nm, torch.zeros_like(p_tgt, dtype=torch.float32))
+                ema_lo_names.append(b_nm)
+        self._ema_lo_names: tuple[str, ...] = tuple(ema_lo_names)
 
         with torch.random.fork_rng(devices=[]):
             self.horizon_embed = nn.Embedding(n_h, lat_d, dtype=torch.float32)
@@ -2730,22 +3495,241 @@ class CausalLatentJEPAPredictor(nn.Module):
         h_s = _require_strict_int(
             horizon_slot, "horizon_slot", min_value=0, max_value=self.num_horizons - 1
         )
-        h_idx = torch.tensor(h_s, dtype=torch.long, device=z_ctx.device)
-        h_vec = self.horizon_embed(h_idx).unsqueeze(0)
+        h_vec = self.horizon_embed.weight[h_s : h_s + 1]
         z_pred = self.predictor(z_ctx + h_vec)
         if self.is_so2_family:
             z_pred = project_so2_unit_pairs_fp64(z_pred).to(dtype=torch.float32)
         return _guard_autograd_fp32(z_pred, module=self, allow_fp64_grad=False)
 
-    def update_ema_target(self, *, step: int, total_steps: int) -> float:
-        """Update stop-grad EMA target encoder in FP64 with polar ``SO(2)`` geodesic rule.
+    def reset_ema_compensation_(self) -> None:
+        """Zero Kahan ``FP32`` low-limb compensation buffers (call after manual weight reset)."""
+        with torch.no_grad():
+            for b_nm in self._ema_lo_names:
+                buf = getattr(self, b_nm)
+                buf.zero_()
 
-        At ``momentum == 1.0``, returns immediately with **bit-exact** ``max|dW| == 0.0``.
-        For ``F2`` ``fc2.weight``, interpolates pair directions along ``SO(2)`` (preventing
-        antipodal midpoint collapse) AND EMA-interpolates pair radii so channel norms are
-        preserved smoothly with zero discontinuous jump.
+    def _get_ema_lo_buffers(self) -> list[Tensor]:
+        return [getattr(self, b_nm) for b_nm in self._ema_lo_names]
+
+    def update_ema_target_compensated_(
+        self,
+        *,
+        alpha_hi: float | Tensor,
+        alpha_lo: float | Tensor,
+        momentum_f64: float | None = None,
+        skip_mask: Tensor | None = None,
+    ) -> None:
+        """Zero-sync pure-IEEE ``FP32`` Kahan ``(hi, lo)`` compensated EMA update (CX-W2-08).
+
+        Preserves sub-ULP increments ``(1 - tau) * (p_ctx - p_tgt)`` down to ``<= 1 ULP`` even
+        at ``tau = 0.9999`` / ``0.99999`` (eliminating complete ``FP32`` rounding freeze!) using
+        batched ``torch._foreach_*`` Knuth ``TwoSum`` in ``0.25`` dyadic-scaled space so
+        ``(+FLT_MAX) - (-FLT_MAX)`` and ``alpha in [0, 1]`` (incl. ``tau < 0.5`` and ``tau = 0``)
+        NEVER overflow ``FLT_MAX`` (P1-5). For ``F2`` ``fc2.weight``, runs identical canonical
+        ``_normalize_so2_pairs_with_scale_fp64`` + antipodal ``+pi`` geodesic interpolation on
+        both eager and ``CUDAGraph`` paths (P1-6). Optional scalar bool ``skip_mask`` freezes all
+        target & compensation buffers bit-for-bit on fault steps without any host sync (P0-1).
         """
-        assert_strict_ieee_fp32_runtime(module=self)
+        euc_hi: list[Tensor] = []
+        euc_lo: list[Tensor] = []
+        euc_ctx: list[Tensor] = []
+        so2_triple: tuple[Tensor, Tensor, Tensor] | None = None
+        lo_bufs = self._get_ema_lo_buffers()
+
+        with torch.no_grad():
+            for (name, p_tgt), p_lo, p_ctx in zip(
+                self.target_encoder.named_parameters(),
+                lo_bufs,
+                self.context_encoder.parameters(),
+                strict=True,
+            ):
+                if self.is_so2_family and name == "fc2.weight" and int(p_tgt.shape[0]) % 2 == 0:
+                    so2_triple = (p_tgt, p_lo, p_ctx)
+                else:
+                    euc_hi.append(p_tgt)
+                    euc_lo.append(p_lo)
+                    euc_ctx.append(p_ctx)
+
+            if euc_hi:
+                dev_e = euc_hi[0].device
+                a_hi_eff: float | Tensor = alpha_hi
+                a_lo_eff: float | Tensor = alpha_lo
+                if skip_mask is not None:
+                    ah_t = (
+                        alpha_hi.to(device=dev_e, dtype=torch.float32).reshape(())
+                        if isinstance(alpha_hi, Tensor)
+                        else torch.full((), float(alpha_hi), dtype=torch.float32, device=dev_e)
+                    )
+                    al_t = (
+                        alpha_lo.to(device=dev_e, dtype=torch.float32).reshape(())
+                        if isinstance(alpha_lo, Tensor)
+                        else torch.full((), float(alpha_lo), dtype=torch.float32, device=dev_e)
+                    )
+                    sm_b = skip_mask.to(device=dev_e, dtype=torch.bool).reshape(())
+                    z0 = torch.zeros((), dtype=torch.float32, device=dev_e)
+                    a_hi_eff = torch.where(sm_b, z0, ah_t)
+                    a_lo_eff = torch.where(sm_b, z0, al_t)
+
+                # 0.25 dyadic-scaled Knuth TwoSum: |q_*| <= 0.25*FLT_MAX, |d_q| <= 0.5*FLT_MAX,
+                # |t_hi| <= 0.5*FLT_MAX, |s_q| <= 0.25*FLT_MAX, |v| <= 0.5*FLT_MAX for ALL
+                # alpha in [0, 1] (incl. tau < 0.5 & tau = 0.0) with 0 ULP mantissa loss! (P1-5)
+                q_ctx = torch._foreach_mul(euc_ctx, 0.25)
+                q_hi = torch._foreach_mul(euc_hi, 0.25)
+                q_lo = torch._foreach_mul(euc_lo, 0.25)
+                d_q = torch._foreach_sub(q_ctx, q_hi)
+                torch._foreach_sub_(d_q, q_lo)
+                term_hi = torch._foreach_mul(d_q, a_hi_eff)
+                term_lo = torch._foreach_mul(d_q, a_lo_eff)
+                torch._foreach_add_(term_lo, q_lo)
+                # Two-stage Knuth TwoSum: Stage 1 TwoSum(q_hi, term_hi) -> (s1, e1) preserves
+                # full 48-bit mantissa even when |term_lo| < 0.5*ulp(term_hi) (0 < tau < 2^-25,
+                # P2-D), then Stage 2 TwoSum(s1, e1 + term_lo) -> (s_q, e_q) renormalizes cleanly!
+                s1 = torch._foreach_add(q_hi, term_hi)
+                v1 = torch._foreach_sub(s1, q_hi)
+                s1_minus_v1 = torch._foreach_sub(s1, v1)
+                e1_a = torch._foreach_sub(q_hi, s1_minus_v1)
+                e1_b = torch._foreach_sub(term_hi, v1)
+                e_tot = torch._foreach_add(e1_a, e1_b)
+                torch._foreach_add_(e_tot, term_lo)
+                s_q = torch._foreach_add(s1, e_tot)
+                v2 = torch._foreach_sub(s_q, s1)
+                sq_minus_v2 = torch._foreach_sub(s_q, v2)
+                e2_a = torch._foreach_sub(s1, sq_minus_v2)
+                e2_b = torch._foreach_sub(e_tot, v2)
+                e_q = torch._foreach_add(e2_a, e2_b)
+                new_hi_list = torch._foreach_mul(s_q, 4.0)
+                new_lo_list = torch._foreach_mul(e_q, 4.0)
+
+                # Exact tau == 0.0 (alpha == 1.0, i.e. alpha_hi >= 1.0 AND alpha_lo >= 0.0)
+                # replacement + bit-exact skip_mask preservation. Checking alpha_lo >= 0.0 ensures
+                # tiny 0 < tau < 2^-25 (where alpha_hi == 1.0, alpha_lo == -tau < 0) keeps exact
+                # compensated TwoSum precision instead of dropping alpha_lo (P2-D).
+                is_rep_t = (
+                    (a_hi_eff >= 1.0) & (a_lo_eff >= 0.0)
+                    if isinstance(a_hi_eff, Tensor) or isinstance(a_lo_eff, Tensor)
+                    else (float(a_hi_eff) >= 1.0 and float(a_lo_eff) >= 0.0)
+                )
+                if isinstance(is_rep_t, bool):
+                    if is_rep_t:
+                        torch._foreach_copy_(euc_hi, euc_ctx)
+                        torch._foreach_zero_(euc_lo)
+                    elif skip_mask is not None:
+                        sm_b = skip_mask.to(device=dev_e, dtype=torch.bool).reshape(())
+                        for ph, pl, nh, nl in zip(
+                            euc_hi, euc_lo, new_hi_list, new_lo_list, strict=True
+                        ):
+                            ph.copy_(torch.where(sm_b, ph, nh))
+                            pl.copy_(torch.where(sm_b, pl, nl))
+                    else:
+                        torch._foreach_copy_(euc_hi, new_hi_list)
+                        torch._foreach_copy_(euc_lo, new_lo_list)
+                else:
+                    rep_b = is_rep_t.reshape(())
+                    sm_b = (
+                        skip_mask.to(device=dev_e, dtype=torch.bool).reshape(())
+                        if skip_mask is not None
+                        else None
+                    )
+                    for ph, pl, pc, nh, nl in zip(
+                        euc_hi, euc_lo, euc_ctx, new_hi_list, new_lo_list, strict=True
+                    ):
+                        cand_h = torch.where(rep_b, pc, nh)
+                        cand_l = torch.where(rep_b, torch.zeros_like(pl), nl)
+                        if sm_b is not None:
+                            ph.copy_(torch.where(sm_b, ph, cand_h))
+                            pl.copy_(torch.where(sm_b, pl, cand_l))
+                        else:
+                            ph.copy_(cand_h)
+                            pl.copy_(cand_l)
+
+            if so2_triple is not None:
+                p_tgt, p_lo, p_ctx = so2_triple
+                dev_s = p_tgt.device
+                if momentum_f64 is not None:
+                    mom_t = torch.full((), float(momentum_f64), dtype=torch.float64, device=dev_s)
+                else:
+                    a64 = (
+                        alpha_hi.to(dtype=torch.float64) + alpha_lo.to(dtype=torch.float64)
+                        if isinstance(alpha_hi, Tensor) and isinstance(alpha_lo, Tensor)
+                        else torch.full(
+                            (),
+                            float(alpha_hi) + float(alpha_lo),
+                            dtype=torch.float64,
+                            device=dev_s,
+                        )
+                    )
+                    mom_t = (1.0 - a64).clamp(min=0.0, max=1.0)
+                if skip_mask is not None:
+                    sm_s = skip_mask.to(device=dev_s, dtype=torch.bool).reshape(())
+                    mom_t = torch.where(
+                        sm_s, torch.ones((), dtype=torch.float64, device=dev_s), mom_t
+                    )
+                t_step = (1.0 - mom_t).clamp(min=0.0, max=1.0)
+                t64 = p_tgt.to(dtype=torch.float64) + p_lo.to(dtype=torch.float64)
+                c64 = p_ctx.to(dtype=torch.float64)
+                t_t = t64.transpose(0, 1)  # (H, 2K)
+                c_t = c64.transpose(0, 1)
+                h_dim, d_dim = int(t_t.shape[0]), int(t_t.shape[1])
+                n_k = d_dim // 2
+                t_p = t_t.reshape(h_dim, n_k, 2)
+                c_p = c_t.reshape(h_dim, n_k, 2)
+                r_t = torch.linalg.vector_norm(t_p, dim=-1, keepdim=True)
+                r_c = torch.linalg.vector_norm(c_p, dim=-1, keepdim=True)
+                r_ema = r_t + t_step * (r_c - r_t)
+                # Unified zero-sync canonical SO(2) geodesic midpoint (matches eager
+                # so2_geodesic_ema_update_fp64 identically incl. (0,0)->(x,y) & antipodes, P1-6!).
+                u_t, _, _, _ = _normalize_so2_pairs_with_scale_fp64(t_p, orig_dtype=torch.float64)
+                u_c, _, _, _ = _normalize_so2_pairs_with_scale_fp64(c_p, orig_dtype=torch.float64)
+                uc, us = u_t[..., 0], u_t[..., 1]
+                vc, vs = u_c[..., 0], u_c[..., 1]
+                cos_d = (uc * vc + us * vs).clamp(-1.0, 1.0)
+                sin_d = vs * uc - vc * us
+                antipodal = (cos_d <= -1.0 + _SO2_ANTIPODAL_EPS) & (
+                    sin_d.abs() <= _SO2_ANTIPODAL_EPS
+                )
+                delta = torch.where(
+                    antipodal, torch.full_like(cos_d, math.pi), torch.atan2(sin_d, cos_d)
+                )
+                step_ang = t_step * delta
+                ca = torch.cos(step_ang)
+                sa = torch.sin(step_ang)
+                u_rot = torch.stack([uc * ca - us * sa, us * ca + uc * sa], dim=-1)
+                u_ema, _, _, _ = _normalize_so2_pairs_with_scale_fp64(
+                    u_rot, orig_dtype=torch.float64
+                )
+                f32_max = float(torch.finfo(torch.float32).max)
+                raw_pair = u_ema * r_ema
+                pair_amax = raw_pair.abs().amax(dim=-1, keepdim=True)
+                shrink = torch.where(
+                    pair_amax > f32_max,
+                    f32_max / pair_amax.clamp(min=f32_max),
+                    torch.ones_like(pair_amax),
+                )
+                safe_pair = (raw_pair * shrink).clamp(min=-f32_max, max=f32_max)
+                same_pair = (t_p == c_p).all(dim=-1, keepdim=True)
+                final_pair = torch.where(same_pair, t_p, safe_pair)
+                updated = final_pair.reshape(h_dim, d_dim).transpose(0, 1)
+                new_hi = updated.to(dtype=torch.float32)
+                new_lo = (updated - new_hi.to(dtype=torch.float64)).to(dtype=torch.float32)
+                if skip_mask is not None:
+                    sm_s = skip_mask.to(device=dev_s, dtype=torch.bool).reshape(())
+                    p_tgt.copy_(torch.where(sm_s, p_tgt, new_hi))
+                    p_lo.copy_(torch.where(sm_s, p_lo, new_lo))
+                else:
+                    p_tgt.copy_(new_hi)
+                    p_lo.copy_(new_lo)
+
+    def update_ema_target(self, *, step: int, total_steps: int, zero_sync: bool = False) -> float:
+        """Update stop-grad EMA target encoder using Kahan ``(hi, lo)`` ``FP32`` compensation.
+
+        Closes ``CX-W2-08`` (``<= 1 ULP`` tracking at ``tau = 0.9999``, zero stagnation) and
+        eliminates per-parameter ``torch.equal`` CUDA host syncs (``CX-W2-01``). At
+        ``momentum == 1.0``, returns immediately with bit-exact ``max|dW| == 0.0``.
+        For ``F2`` ``fc2.weight``, interpolates pair directions along ``SO(2)`` (preventing
+        antipodal midpoint collapse) AND EMA-interpolates pair radii with ``(hi, lo)`` tracking.
+        """
+        z_sync = _require_strict_bool(zero_sync, "zero_sync")
+        assert_strict_ieee_fp32_runtime(module=self, require_finite=not z_sync)
         s_i = _require_strict_int(step, "step", min_value=0)
         t_i = _require_strict_int(total_steps, "total_steps", min_value=1)
         mom = recommended_ema_momentum(
@@ -2756,45 +3740,20 @@ class CausalLatentJEPAPredictor(nn.Module):
         )
         if mom == 1.0:
             return 1.0
-        with torch.no_grad():
-            for (name, p_tgt), p_ctx in zip(
-                self.target_encoder.named_parameters(),
-                self.context_encoder.parameters(),
-                strict=True,
-            ):
-                if torch.equal(p_tgt, p_ctx):
-                    continue
-                if mom == 0.0:
+        if mom == 0.0:
+            with torch.no_grad():
+                for p_tgt, p_lo, p_ctx in zip(
+                    self.target_encoder.parameters(),
+                    self._get_ema_lo_buffers(),
+                    self.context_encoder.parameters(),
+                    strict=True,
+                ):
                     p_tgt.copy_(p_ctx)
+                    p_lo.zero_()
                     p_tgt.requires_grad_(False)
-                    continue
-                t64 = p_tgt.to(dtype=torch.float64)
-                c64 = p_ctx.to(dtype=torch.float64)
-                if self.is_so2_family and name == "fc2.weight" and int(t64.shape[0]) % 2 == 0:
-                    t_t = t64.transpose(0, 1)  # (H, 2K)
-                    c_t = c64.transpose(0, 1)
-                    h_dim, d_dim = int(t_t.shape[0]), int(t_t.shape[1])
-                    n_k = d_dim // 2
-                    t_p = t_t.reshape(h_dim, n_k, 2)
-                    c_p = c_t.reshape(h_dim, n_k, 2)
-                    r_t = torch.linalg.vector_norm(t_p, dim=-1, keepdim=True)
-                    r_c = torch.linalg.vector_norm(c_p, dim=-1, keepdim=True)
-                    r_ema = mom * r_t + (1.0 - mom) * r_c
-                    u_ema = so2_geodesic_ema_update_fp64(t_t, c_t, mom).reshape(h_dim, n_k, 2)
-                    f32_max = float(torch.finfo(torch.float32).max)
-                    raw_pair = u_ema * r_ema
-                    pair_amax = raw_pair.abs().amax(dim=-1, keepdim=True)
-                    shrink = torch.where(
-                        pair_amax > f32_max,
-                        f32_max / pair_amax.clamp(min=f32_max),
-                        torch.ones_like(pair_amax),
-                    )
-                    safe_pair = (raw_pair * shrink).clamp(min=-f32_max, max=f32_max)
-                    updated = safe_pair.reshape(h_dim, d_dim).transpose(0, 1)
-                else:
-                    updated = mom * t64 + (1.0 - mom) * c64
-                p_tgt.copy_(updated.to(dtype=torch.float32))
-                p_tgt.requires_grad_(False)
+            return 0.0
+        a_hi, a_lo = _split_f64_to_f32_pair(1.0 - mom)
+        self.update_ema_target_compensated_(alpha_hi=a_hi, alpha_lo=a_lo, momentum_f64=mom)
         return float(mom)
 
 
@@ -2947,6 +3906,25 @@ class PretrainWorldModelConfig:
     seed: int = 42
     data_mode: DataMode = DataMode.MODE_A_PRE2024
     partition_nonfinite_policy: Literal["raise", "isolate"] = "raise"
+    # Wave-2 opt-in upgrades (all default False / 0 => 0.000e+00 diff on legacy configs)
+    use_sigreg_v2: bool = False
+    sigreg_num_slices: int = 512
+    sigreg_fresh_per_step: bool = True
+    sigreg_weight: float = 0.25
+    predict_innovation_residual: bool = False
+    innovation_loss_weight: float = 0.7
+    innovation_ar_rho: float | None = None
+    f2_use_so2_circular_vicreg: bool = False
+    use_k3_crps_on_cuda: bool = False
+    f5_fz0_weight: float = 0.0
+    use_fe2_revin_on_cuda: bool = False
+    fe2_revin_window: int = 20
+    overlay_dim: int = 0
+    candle_image_dim: int = 0
+    high_density_dim: int = 0
+    intraday_1m_dim: int = 0
+    nsf_dim: int = 0
+    deg_dim: int = 0
 
     def __post_init__(self) -> None:
         fid = validate_canonical_family_id(self.family_id)
@@ -3005,6 +3983,31 @@ class PretrainWorldModelConfig:
                 f"partition_nonfinite_policy must be 'raise' or 'isolate', "
                 f"got {self.partition_nonfinite_policy!r}"
             )
+        _require_strict_bool(self.use_sigreg_v2, "use_sigreg_v2")
+        _require_strict_int(
+            self.sigreg_num_slices, "sigreg_num_slices", min_value=1, max_value=8192
+        )
+        _require_strict_bool(self.sigreg_fresh_per_step, "sigreg_fresh_per_step")
+        _require_finite_float(self.sigreg_weight, "sigreg_weight", min_value=0.0)
+        _require_strict_bool(self.predict_innovation_residual, "predict_innovation_residual")
+        _require_finite_float(
+            self.innovation_loss_weight, "innovation_loss_weight", min_value=0.0, max_value=1.0
+        )
+        if self.innovation_ar_rho is not None:
+            _require_finite_float(
+                self.innovation_ar_rho, "innovation_ar_rho", min_value=0.0, max_value=1.0
+            )
+        _require_strict_bool(self.f2_use_so2_circular_vicreg, "f2_use_so2_circular_vicreg")
+        _require_strict_bool(self.use_k3_crps_on_cuda, "use_k3_crps_on_cuda")
+        _require_finite_float(self.f5_fz0_weight, "f5_fz0_weight", min_value=0.0)
+        _require_strict_bool(self.use_fe2_revin_on_cuda, "use_fe2_revin_on_cuda")
+        _require_strict_int(self.fe2_revin_window, "fe2_revin_window", min_value=2, max_value=4096)
+        _require_strict_int(self.overlay_dim, "overlay_dim", min_value=0, max_value=16384)
+        _require_strict_int(self.candle_image_dim, "candle_image_dim", min_value=0, max_value=16384)
+        _require_strict_int(self.high_density_dim, "high_density_dim", min_value=0, max_value=16384)
+        _require_strict_int(self.intraday_1m_dim, "intraday_1m_dim", min_value=0, max_value=16384)
+        _require_strict_int(self.nsf_dim, "nsf_dim", min_value=0, max_value=16384)
+        _require_strict_int(self.deg_dim, "deg_dim", min_value=0, max_value=16384)
 
 
 @dataclass(slots=True)
@@ -3031,6 +4034,20 @@ class PretrainWorldModelBatch:
     b1_teacher_matured_ts_ns: Any | None = None
     b1_teacher_era_tags: Any | None = None
     step: int = 0
+    # Wave-2 multimodal SSL channels (P1-11; all optional, exact EraTag tri-state masking)
+    overlay_features: Tensor | None = None
+    overlay_era_tags: Any | None = None
+    candle_image_features: Tensor | None = None
+    candle_image_era_tags: Any | None = None
+    purifier_pit_weights: Tensor | None = None
+    high_density_features: Tensor | None = None
+    high_density_era_tags: Any | None = None
+    intraday_1m_targets: Tensor | None = None
+    intraday_1m_era_tags: Any | None = None
+    nsf_surprise_features: Tensor | None = None
+    nsf_surprise_era_tags: Any | None = None
+    deg_neighbor_latents: Tensor | None = None
+    deg_neighbor_era_tags: Any | None = None
 
 
 @dataclass(slots=True)
@@ -3070,7 +4087,28 @@ class PretrainTrainStepResult:
     step_applied: bool = True
 
 
+@dataclass(slots=True)
+class PretrainZeroSyncStepResult:
+    """Zero-sync pure-device GPU return bundle (0 ``.item()`` / D2H host syncs per step)."""
+
+    total_loss: Tensor
+    grad_norm: Tensor
+    fault_flag_i32: Tensor
+    context_latents: Tensor
+    predicted_latents: Tensor
+    target_latents: Tensor
+
+
 _BASE_TASK_NAMES: tuple[str, ...] = ("jepa", "vicreg", "obs_physics", "mae_fin")
+
+_MULTIMODAL_CHANNEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("obs_overlay_ssl", "overlay_dim", "overlay_features", "overlay_era_tags"),
+    ("vis_candle_jepa", "candle_image_dim", "candle_image_features", "candle_image_era_tags"),
+    ("hd_surprise_ssl", "high_density_dim", "high_density_features", "high_density_era_tags"),
+    ("intraday_1m_ssl", "intraday_1m_dim", "intraday_1m_targets", "intraday_1m_era_tags"),
+    ("nsf_surprise_ssl", "nsf_dim", "nsf_surprise_features", "nsf_surprise_era_tags"),
+    ("deg_graph_ssl", "deg_dim", "deg_neighbor_latents", "deg_neighbor_era_tags"),
+)
 
 
 def _task_names_for_family(family_id: str) -> tuple[str, ...]:
@@ -3083,6 +4121,33 @@ def _task_names_for_family(family_id: str) -> tuple[str, ...]:
     if family_id == "F4":
         return (*_BASE_TASK_NAMES, "f4_router_kl", "f4_contractive")
     return (*_BASE_TASK_NAMES, "f5_crps_quantiles", "f5_b1_distill")
+
+
+def _task_names_for_config(config: PretrainWorldModelConfig) -> tuple[str, ...]:
+    names = list(_task_names_for_family(config.family_id))
+    if config.use_sigreg_v2:
+        names.append("sigreg_v2")
+    for task_nm, dim_attr, _feat_attr, _era_attr in _MULTIMODAL_CHANNEL_SPECS:
+        if int(getattr(config, dim_attr)) > 0:
+            names.append(task_nm)
+    return tuple(names)
+
+
+class _SingleZeroSSLHead(nn.Module):
+    """Pure-IEEE ``FP32`` Single-Zero (``W_out = 0``) SSL prediction head for multimodal targets."""
+
+    def __init__(
+        self, latent_dim: int, hidden_dim: int, out_dim: int, gen: torch.Generator
+    ) -> None:
+        super().__init__()
+        with torch.random.fork_rng(devices=[]):
+            self.fc_in = nn.Linear(latent_dim, hidden_dim, bias=True, dtype=torch.float32)
+            self.fc_out = nn.Linear(hidden_dim, out_dim, bias=True, dtype=torch.float32)
+        _init_linear_isolated(self.fc_in, gen, gain=1.0)
+        _init_linear_isolated(self.fc_out, gen, zero_init=True)
+
+    def forward(self, z: Tensor) -> Tensor:
+        return self.fc_out(F.silu(self.fc_in(z)))
 
 
 class PretrainWorldModelEngine(nn.Module):
@@ -3175,7 +4240,52 @@ class PretrainWorldModelEngine(nn.Module):
                     seed=config.seed + 79,
                 )
 
-        self.task_names = _task_names_for_family(config.family_id)
+        # Wave-2 opt-in U-04 innovation adapter (Single-Zero W_out=0) & P1-11 multimodal heads.
+        self.innovation_head: _SingleZeroSSLHead | None = None
+        if config.predict_innovation_residual:
+            gen_inn = torch.Generator(device="cpu").manual_seed(config.seed + 101)
+            self.innovation_head = _SingleZeroSSLHead(
+                config.latent_dim, config.hidden_dim, config.latent_dim, gen_inn
+            )
+
+        mm_heads_dict: dict[str, nn.Module] = {}
+        for idx_mm, (task_nm, dim_attr, _feat_attr, _era_attr) in enumerate(
+            _MULTIMODAL_CHANNEL_SPECS
+        ):
+            out_d = int(getattr(config, dim_attr))
+            if out_d > 0:
+                gen_mm = torch.Generator(device="cpu").manual_seed(config.seed + 131 + idx_mm * 17)
+                mm_heads_dict[task_nm] = _SingleZeroSSLHead(
+                    config.latent_dim, config.hidden_dim, out_d, gen_mm
+                )
+        self.mm_heads = nn.ModuleDict(mm_heads_dict)
+
+        # Static 64-entry FM-8 lookup table & 17-knot SIGReg buffers (zero-sync GPU execution).
+        self.register_buffer(
+            "_fm8_lut", torch.tensor(_FM8_LUT_CPU_VALUES, dtype=torch.int64), persistent=False
+        )
+        knots_17 = torch.linspace(-5.0, 5.0, 17, dtype=torch.float32)
+        dt_17 = 10.0 / 16.0
+        trap_17 = torch.full((17,), dt_17, dtype=torch.float32)
+        trap_17[0] = 0.5 * dt_17
+        trap_17[-1] = 0.5 * dt_17
+        self.register_buffer("_sigreg_knots", knots_17, persistent=False)
+        self.register_buffer(
+            "_sigreg_kw", trap_17 * torch.exp(-0.5 * knots_17.pow(2)), persistent=False
+        )
+        self.register_buffer("_sigreg_cf_tgt", torch.exp(-0.5 * knots_17.pow(2)), persistent=False)
+        self.register_buffer(
+            "_sigreg_step_i64", torch.zeros((), dtype=torch.int64), persistent=False
+        )
+        taus_19 = torch.tensor(CANONICAL_19Q_TAUS, dtype=torch.float32).view(
+            1, 1, _NUM_CANONICAL_19Q
+        )
+        w_raw_19 = torch.tensor(CANONICAL_19Q_WEIGHTS, dtype=torch.float32)
+        w_norm_19 = (w_raw_19 / w_raw_19.sum()).view(1, 1, _NUM_CANONICAL_19Q)
+        self.register_buffer("_taus_19q_f32", taus_19, persistent=False)
+        self.register_buffer("_weights_19q_norm_f32", w_norm_19, persistent=False)
+
+        self.task_names = _task_names_for_config(config)
         self.balancer = HomoscedasticUncertaintyBalancer(
             self.task_names,
             s_min=config.balancer_log_var_min,
@@ -3194,11 +4304,18 @@ class PretrainWorldModelEngine(nn.Module):
             "f4_contractive": self.recipe.default_family_aux_weight,
             "f5_crps_quantiles": self.recipe.default_family_aux_weight,
             "f5_b1_distill": 0.5 * self.recipe.default_family_aux_weight,
+            "sigreg_v2": float(config.sigreg_weight),
+            "obs_overlay_ssl": 0.25,
+            "vis_candle_jepa": 0.25,
+            "hd_surprise_ssl": 0.25,
+            "intraday_1m_ssl": 0.35,
+            "nsf_surprise_ssl": 0.20,
+            "deg_graph_ssl": 0.20,
         }
 
-    def update_ema_target(self, *, step: int, total_steps: int) -> float:
-        """Cosine EMA update for stop-grad target encoder (``SO(2)`` geodesic for ``F2``)."""
-        return self.jepa.update_ema_target(step=step, total_steps=total_steps)
+    def update_ema_target(self, *, step: int, total_steps: int, zero_sync: bool = False) -> float:
+        """Kahan ``(hi, lo)`` compensated cosine EMA update (``SO(2)`` geodesic for ``F2``)."""
+        return self.jepa.update_ema_target(step=step, total_steps=total_steps, zero_sync=zero_sync)
 
     def _f1_orthogonality_penalty_fp64(self, device: torch.device) -> Tensor:
         if self.f1_k_proj is None or self.f1_v_proj is None:
@@ -3486,6 +4603,55 @@ class PretrainWorldModelEngine(nn.Module):
             if b1_era_np is None:
                 b1_era_np = np.ones((n, self.config.num_horizons), dtype=np.int8)
 
+        # Validate optional P1-11 multimodal SSL channels & purifier PIT weights before bypass.
+        mm_era_np_map: dict[str, np.ndarray] = {}
+        mm_feat_map: dict[str, Tensor] = {}
+        for task_nm, dim_attr, feat_attr, era_attr in _MULTIMODAL_CHANNEL_SPECS:
+            exp_d = int(getattr(self.config, dim_attr))
+            feat_t = getattr(batch, feat_attr)
+            era_raw = getattr(batch, era_attr)
+            if feat_t is None and era_raw is None:
+                continue
+            if exp_d == 0:
+                raise ValueError(
+                    f"{feat_attr}/{era_attr} supplied on batch while config.{dim_attr} == 0"
+                )
+            if era_raw is not None:
+                mm_era_np_map[task_nm] = validate_era_tags_i8(
+                    era_raw, era_attr, allowed_ndims=(2,), expected_shape=(n, exp_d)
+                )
+            if feat_t is not None:
+                assert_strict_ieee_fp32_runtime(
+                    feat_t, device=dev, allow_fp64_tensors=False, require_finite=False
+                )
+                if not isinstance(feat_t, Tensor):
+                    raise TypeError(
+                        f"{feat_attr} must be torch.Tensor, got {type(feat_t).__name__}"
+                    )
+                if tuple(feat_t.shape) != (n, exp_d):
+                    raise ValueError(f"{feat_attr} shape {tuple(feat_t.shape)} != ({n}, {exp_d})")
+                mm_feat_map[task_nm] = feat_t
+                if task_nm not in mm_era_np_map:
+                    mm_era_np_map[task_nm] = np.ones((n, exp_d), dtype=np.int8)
+
+        pit_w_t: Tensor | None = None
+        if batch.purifier_pit_weights is not None:
+            pw = batch.purifier_pit_weights
+            assert_strict_ieee_fp32_runtime(
+                pw, device=dev, allow_fp64_tensors=False, require_finite=True
+            )
+            if not isinstance(pw, Tensor):
+                raise TypeError(
+                    f"purifier_pit_weights must be torch.Tensor, got {type(pw).__name__}"
+                )
+            if tuple(pw.shape) not in ((n,), (n, f_dim)):
+                raise ValueError(
+                    f"purifier_pit_weights shape {tuple(pw.shape)} must be ({n},) or ({n}, {f_dim})"
+                )
+            if pw.numel() > 0 and bool((pw < 0.0).any().item()):
+                raise ValueError("purifier_pit_weights must be non-negative (>= 0.0)")
+            pit_w_t = pw
+
         # Exact enabled=False => 0.000e+00 bypass (after ALL #1934, FM-8, Mode A & firewall checks).
         if not self.config.enabled:
             zero_s = torch.zeros((), dtype=torch.float32, device=dev)
@@ -3641,6 +4807,13 @@ class PretrainWorldModelEngine(nn.Module):
                 b1_act_chk = torch.from_numpy(b1_era_np[idx_np] >= 0).to(device=dev)
                 b1_raw_chk = batch.b1_teacher_oof_pred.index_select(0, idx_t)
                 bad_nf = bool((b1_act_chk & (~torch.isfinite(b1_raw_chk))).any().item())
+            if not bad_nf and mm_feat_map:
+                for task_nm, feat_t in mm_feat_map.items():
+                    m_act_chk = torch.from_numpy(mm_era_np_map[task_nm][idx_np] >= 0).to(device=dev)
+                    m_raw_chk = feat_t.index_select(0, idx_t)
+                    if bool((m_act_chk & (~torch.isfinite(m_raw_chk))).any().item()):
+                        bad_nf = True
+                        break
 
             if bad_nf:
                 if self.config.partition_nonfinite_policy == "raise":
@@ -3657,6 +4830,26 @@ class PretrainWorldModelEngine(nn.Module):
             # Zero out ERA_ABSENT (-1) cells BEFORE ANY arithmetic (zero NaN/garbage grad leak!).
             x_ctx_p = torch.where(c_act_p, x_ctx_raw_p, torch.zeros_like(x_ctx_raw_p))
             x_tgt_p = torch.where(t_act_p, x_tgt_raw_p, torch.zeros_like(x_tgt_raw_p))
+            if self.config.use_fe2_revin_on_cuda and np_rows >= 2:
+                c_era_t = torch.from_numpy(c_era_p_np).to(device=dev, dtype=torch.int8)
+                t_era_t = torch.from_numpy(t_era_p_np).to(device=dev, dtype=torch.int8)
+                x_ctx_revin = apply_causal_revin_fe2_fp32(
+                    x_ctx_p,
+                    era_tag=c_era_t,
+                    window=min(self.config.fe2_revin_window, np_rows),
+                    time_dim=0,
+                    check_finite=True,
+                )
+                x_tgt_revin = apply_causal_revin_fe2_fp32(
+                    x_tgt_p,
+                    era_tag=t_era_t,
+                    window=min(self.config.fe2_revin_window, np_rows),
+                    time_dim=0,
+                    check_finite=True,
+                )
+                if isinstance(x_ctx_revin, Tensor) and isinstance(x_tgt_revin, Tensor):
+                    x_ctx_p = torch.where(c_act_p, x_ctx_revin, torch.zeros_like(x_ctx_revin))
+                    x_tgt_p = torch.where(t_act_p, x_tgt_revin, torch.zeros_like(x_tgt_revin))
             row_has_ctx = c_act_p.any(dim=-1)
             row_has_tgt = t_act_p.any(dim=-1)
             row_jepa_act = row_has_ctx & row_has_tgt
@@ -3710,9 +4903,62 @@ class PretrainWorldModelEngine(nn.Module):
             part_ranks: dict[str, float] = {}
 
             # 1) Causal Latent JEPA loss (SO(2) geodesic for F2; Huber for F1/F3/F4/F5).
+            # Optional U-04 innovation residual decoupling & P1-11 purifier_pit_weights weighting.
             n_jepa = int(row_jepa_act.sum().item())
+            jepa_eff_cnt = n_jepa
             if self.recipe.preserve_unit_norm_so2:
-                l_jepa = so2_geodesic_angular_loss_fp64(z_pred_p, z_tgt_p, active_mask=row_jepa_act)
+                if pit_w_t is not None and n_jepa > 0:
+                    pw_p = pit_w_t.index_select(0, idx_t).to(dtype=torch.float64)
+                    if pw_p.ndim == 2:
+                        pw_s = torch.where(c_act_p, pw_p, torch.zeros_like(pw_p))
+                        rw_p = pw_s.sum(dim=-1) / c_act_p.to(dtype=torch.float64).sum(dim=-1).clamp(
+                            min=1.0
+                        )
+                    else:
+                        rw_p = pw_p
+                    rw_p = torch.where(row_jepa_act, rw_p, torch.zeros_like(rw_p))
+                    w_sum = rw_p.sum()
+                    if float(w_sum.detach().item()) > 0.0:
+                        kp_f2 = int(z_pred_p.shape[-1]) // 2
+                        el_so2: Tensor = _SO2GeodesicCosLossFn.apply(
+                            z_pred_p.reshape(np_rows, kp_f2, 2),
+                            z_tgt_p.reshape(np_rows, kp_f2, 2),
+                        )
+                        l_jepa = _guard_autograd_fp32(
+                            (el_so2.mean(dim=-1) * rw_p).sum() / w_sum, allow_fp64_grad=True
+                        )
+                    else:
+                        jepa_eff_cnt = 0
+                        l_jepa = _guard_autograd_fp32(
+                            (z_pred_p.to(dtype=torch.float64) * 0.0).sum(), allow_fp64_grad=True
+                        )
+                else:
+                    l_jepa = so2_geodesic_angular_loss_fp64(
+                        z_pred_p, z_tgt_p, active_mask=row_jepa_act
+                    )
+            elif pit_w_t is not None and n_jepa > 0:
+                pw_p = pit_w_t.index_select(0, idx_t).to(dtype=torch.float64)
+                if pw_p.ndim == 2:
+                    pw_s = torch.where(c_act_p, pw_p, torch.zeros_like(pw_p))
+                    rw_p = pw_s.sum(dim=-1) / c_act_p.to(dtype=torch.float64).sum(dim=-1).clamp(
+                        min=1.0
+                    )
+                else:
+                    rw_p = pw_p
+                rw_p = torch.where(row_jepa_act, rw_p, torch.zeros_like(rw_p))
+                w_sum = rw_p.sum()
+                if float(w_sum.detach().item()) > 0.0:
+                    diff_j = (
+                        z_pred_p.to(dtype=torch.float64) - z_tgt_p.to(dtype=torch.float64)
+                    ).abs()
+                    d_v = float(self.config.huber_delta)
+                    el_j = torch.where(
+                        diff_j <= d_v, 0.5 * diff_j * diff_j, d_v * (diff_j - 0.5 * d_v)
+                    )
+                    l_jepa = (el_j.mean(dim=-1) * rw_p).sum() / w_sum
+                else:
+                    jepa_eff_cnt = 0
+                    l_jepa = (z_pred_p.to(dtype=torch.float64) * 0.0).sum()
             else:
                 l_jepa, _ = _masked_huber_fp64(
                     z_pred_p,
@@ -3720,24 +4966,97 @@ class PretrainWorldModelEngine(nn.Module):
                     row_jepa_act.unsqueeze(-1).expand_as(z_pred_p),
                     delta=self.config.huber_delta,
                 )
+            if (
+                self.config.predict_innovation_residual
+                and self.innovation_head is not None
+                and n_jepa > 0
+            ):
+                jepa_eff_cnt = n_jepa
+                z_ctx_ema_p = self.jepa.encode_target_nograd(x_ctx_p).to(dtype=torch.float64)
+                z_tgt_ema_64 = z_tgt_p.detach().to(dtype=torch.float64)
+                am_j_f = row_jepa_act.to(dtype=torch.float64).unsqueeze(-1)
+                cnt_j_f = am_j_f.sum().clamp(min=1.0)
+                if self.config.innovation_ar_rho is not None:
+                    rho_h = torch.full(
+                        (1, self.config.latent_dim),
+                        float(self.config.innovation_ar_rho),
+                        dtype=torch.float64,
+                        device=dev,
+                    )
+                else:
+                    mu_c_e = (z_ctx_ema_p * am_j_f).sum(dim=0, keepdim=True) / cnt_j_f
+                    mu_t_e = (z_tgt_ema_64 * am_j_f).sum(dim=0, keepdim=True) / cnt_j_f
+                    dc_e = (z_ctx_ema_p - mu_c_e) * am_j_f
+                    dt_e = (z_tgt_ema_64 - mu_t_e) * am_j_f
+                    cov_ct = (dc_e * dt_e).sum(dim=0, keepdim=True)
+                    var_cc = (dc_e * dc_e).sum(dim=0, keepdim=True) + float(self.config.vicreg_eps)
+                    rho_h = (cov_ct / var_cc).clamp(min=0.0, max=0.99)
+                raw_dz = (z_tgt_ema_64 - rho_h * z_ctx_ema_p) * am_j_f
+                mu_dz = raw_dz.sum(dim=0, keepdim=True) / cnt_j_f
+                var_dz = (((raw_dz - mu_dz) * am_j_f).pow(2)).sum(dim=0, keepdim=True) / cnt_j_f
+                dz_tgt_p = (raw_dz / torch.sqrt(var_dz + float(self.config.vicreg_eps))).detach()
+                dz_pred_p = self.innovation_head(
+                    z_bridged_p + self.jepa.horizon_embed.weight[h_slot : h_slot + 1]
+                )
+                l_inn, _ = _masked_huber_fp64(
+                    dz_pred_p,
+                    dz_tgt_p,
+                    row_jepa_act.unsqueeze(-1).expand_as(dz_pred_p),
+                    delta=self.config.huber_delta,
+                )
+                w_inn = float(self.config.innovation_loss_weight)
+                l_jepa = w_inn * l_inn + (1.0 - w_inn) * l_jepa
             part_raw["jepa"] = l_jepa
-            part_counts["jepa"] = (n_jepa, np_rows)
+            part_counts["jepa"] = (jepa_eff_cnt, np_rows)
             part_ranks["jepa"] = eff_rank_p
 
-            # 2) Within-partition FM-8 VICReg anti-collapse loss (reusing market_physics_jepa.py).
+            # 2) Within-partition FM-8 anti-collapse loss: FIX-11 SO(2) circular dispersion option
+            # for F2 (eliminates Euclidean VICReg vs SO(2) JEPA gradient conflict cos=-0.1983!).
             pids_p_t = torch.full((np_rows,), pid, dtype=torch.int64, device=dev)
-            vic = vicreg_anticollapse_loss_fp64(
-                z_ctx_p,
-                valid_mask=row_has_ctx,
-                fm8_partition_ids=pids_p_t,
-                gamma=gamma_eff,
-                eps=self.config.vicreg_eps,
-                var_weight=self.recipe.default_vicreg_var_weight,
-                cov_weight=self.recipe.default_vicreg_cov_weight,
-            )
-            part_raw["vicreg"] = vic.total_anticollapse_loss
-            part_counts["vicreg"] = (vic.n_valid_samples if vic.active else 0, np_rows)
-            part_ranks["vicreg"] = eff_rank_p
+            if self.recipe.preserve_unit_norm_so2 and self.config.f2_use_so2_circular_vicreg:
+                n_ctx_p = int(row_has_ctx.sum().item())
+                l_vic_f2 = so2_circular_dispersion_loss_fp64(
+                    z_ctx_p,
+                    active_mask=row_has_ctx,
+                    eps=1e-12,
+                    cov_weight=self.recipe.default_vicreg_cov_weight,
+                )
+                part_raw["vicreg"] = l_vic_f2
+                part_counts["vicreg"] = (n_ctx_p if n_ctx_p >= 2 else 0, np_rows)
+                part_ranks["vicreg"] = eff_rank_p
+            else:
+                vic = vicreg_anticollapse_loss_fp64(
+                    z_ctx_p,
+                    valid_mask=row_has_ctx,
+                    fm8_partition_ids=pids_p_t,
+                    gamma=gamma_eff,
+                    eps=self.config.vicreg_eps,
+                    var_weight=self.recipe.default_vicreg_var_weight,
+                    cov_weight=self.recipe.default_vicreg_cov_weight,
+                )
+                part_raw["vicreg"] = vic.total_anticollapse_loss
+                part_counts["vicreg"] = (vic.n_valid_samples if vic.active else 0, np_rows)
+                part_ranks["vicreg"] = eff_rank_p
+
+            # Optional U-04 fresh per-step GPU SIGReg v2 (256-1024 slices, 0 .cpu().tolist()!).
+            if self.config.use_sigreg_v2:
+                n_ctx_sr = int(row_has_ctx.sum().item())
+                l_sr = sigreg_epps_pulley_loss_v2(
+                    z_ctx_p,
+                    fm8_partition_ids=pids_p_t,
+                    active_mask=row_has_ctx,
+                    num_slices=self.config.sigreg_num_slices,
+                    step=step_i,
+                    seed=self.config.seed,
+                    fresh_per_step=self.config.sigreg_fresh_per_step,
+                    fm8_lut=self._fm8_lut,
+                    knots_t=self._sigreg_knots,
+                    knot_weights_t=self._sigreg_kw,
+                    cf_target_t=self._sigreg_cf_tgt,
+                ).to(dtype=torch.float64)
+                part_raw["sigreg_v2"] = l_sr
+                part_counts["sigreg_v2"] = (n_ctx_sr if n_ctx_sr >= 2 else 0, np_rows)
+                part_ranks["sigreg_v2"] = eff_rank_p
 
             # 3) High-SNR observable forecasting loss.
             if batch.observable_targets is not None and obs_era_np is not None:
@@ -3767,16 +5086,61 @@ class PretrainWorldModelEngine(nn.Module):
             ).to(device=dev)
             mae_mask_p = mae_mask_p & c_act_p
             n_mae = int(mae_mask_p.sum().item())
+            mae_eff_cnt = n_mae
             if n_mae > 0:
                 x_rec_p = self.mae_head(x_ctx_p, mae_mask_p, self.jepa)
-                l_mae, _ = _masked_huber_fp64(
-                    x_rec_p, x_ctx_p.detach(), mae_mask_p, delta=self.config.huber_delta
-                )
+                if pit_w_t is not None:
+                    pw_m = pit_w_t.index_select(0, idx_t).to(dtype=torch.float64)
+                    if pw_m.ndim == 1:
+                        pw_m = pw_m.unsqueeze(-1).expand_as(mae_mask_p)
+                    pw_m = torch.where(mae_mask_p, pw_m, torch.zeros_like(pw_m))
+                    mw_sum = pw_m.sum()
+                    if float(mw_sum.detach().item()) > 0.0:
+                        diff_m = (
+                            x_rec_p.to(dtype=torch.float64)
+                            - x_ctx_p.detach().to(dtype=torch.float64)
+                        ).abs()
+                        d_v = float(self.config.huber_delta)
+                        el_m = torch.where(
+                            diff_m <= d_v, 0.5 * diff_m * diff_m, d_v * (diff_m - 0.5 * d_v)
+                        )
+                        l_mae = (el_m * pw_m).sum() / mw_sum
+                    else:
+                        mae_eff_cnt = 0
+                        l_mae = (x_rec_p.to(dtype=torch.float64) * 0.0).sum()
+                else:
+                    l_mae, _ = _masked_huber_fp64(
+                        x_rec_p, x_ctx_p.detach(), mae_mask_p, delta=self.config.huber_delta
+                    )
             else:
                 l_mae = (x_ctx_p.to(dtype=torch.float64) * 0.0).sum()
             part_raw["mae_fin"] = l_mae
-            part_counts["mae_fin"] = (n_mae, int(c_act_p.sum().item()))
+            part_counts["mae_fin"] = (mae_eff_cnt, int(c_act_p.sum().item()))
             part_ranks["mae_fin"] = eff_rank_p
+
+            # 4B) Optional P1-11 multimodal SSL losses (EraTag >= 0, STALE_PIT==0 ACTIVE!)
+            for task_nm, dim_attr, _feat_attr, _era_attr in _MULTIMODAL_CHANNEL_SPECS:
+                out_d = int(getattr(self.config, dim_attr))
+                if out_d <= 0:
+                    continue
+                if task_nm in mm_feat_map:
+                    mm_head = self.mm_heads[task_nm]
+                    mm_tgt_p = mm_feat_map[task_nm].index_select(0, idx_t)
+                    mm_act_p = (
+                        torch.from_numpy(mm_era_np_map[task_nm][idx_np] >= 0).to(device=dev)
+                        & rm_lat
+                    )
+                    mm_tgt_safe = torch.where(mm_act_p, mm_tgt_p, torch.zeros_like(mm_tgt_p))
+                    mm_pred_p = mm_head(z_bridged_p)
+                    l_mm, n_mm = _masked_huber_fp64(
+                        mm_pred_p, mm_tgt_safe, mm_act_p, delta=self.config.huber_delta
+                    )
+                    part_raw[task_nm] = l_mm
+                    part_counts[task_nm] = (n_mm, np_rows * out_d)
+                else:
+                    part_raw[task_nm] = (z_ctx_p.to(dtype=torch.float64) * 0.0).sum()
+                    part_counts[task_nm] = (0, np_rows * out_d)
+                part_ranks[task_nm] = eff_rank_p
 
             # 5) Family-specific auxiliary objectives (partition-local terms ONLY here;
             # weight-only F1/F4 global penalties are evaluated ONCE outside the partition loop
@@ -3858,12 +5222,19 @@ class PretrainWorldModelEngine(nn.Module):
                     torch.where(rm_lat.unsqueeze(-1), q_pred_p, torch.zeros_like(q_pred_p)),
                 )
                 if batch.f5_quantile_targets is not None and f5_q_era_np is not None:
+                    q_loss_mode: Literal["pinball", "crps_mix_fz0"] = (
+                        "crps_mix_fz0"
+                        if (self.config.use_k3_crps_on_cuda and dev.type == "cuda")
+                        else "pinball"
+                    )
                     ql_map, n_q = quantile_crps_pinball_loss_fp64(
                         q_pred_p,
                         batch.f5_quantile_targets.index_select(0, idx_t),
                         fm8_partition_ids=pids_np[idx_np],
                         era_tags=f5_q_era_np[idx_np],
                         row_valid_mask=row_has_ctx,
+                        loss_mode=q_loss_mode,
+                        fz0_weight=self.config.f5_fz0_weight,
                     )
                     part_raw["f5_crps_quantiles"] = ql_map.get(
                         pid, (q_pred_p.to(dtype=torch.float64) * 0.0).sum()
@@ -4011,6 +5382,1391 @@ class PretrainWorldModelEngine(nn.Module):
             family_id=self.config.family_id,
         )
 
+    def forward_zero_sync(
+        self,
+        batch: PretrainWorldModelBatch,
+        *,
+        step: int | None = None,
+        validate_knobs: bool = True,
+        fault_flag_i32: Tensor | None = None,
+        batch_max_train_ts_t: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Zero-sync vectorized ``FM-8`` forward pass (0 host syncs, ``CUDAGraph``-capturable!).
+
+        Requires pre-validated CUDA (or CPU) tensor fields on ``batch`` (``context_features``,
+        ``target_features``, ``fm8_partition_ids`` signed int tensor, ``context_era_tags`` int8
+        tensor). Maps all 9 canonical ``FM-8`` partition IDs to static buckets ``0..8`` (+ trash
+        bucket ``9``) via ``_fm8_lut`` and deterministic pure-IEEE SGEMM reductions with
+        ``0.000e+00`` cross-partition bleed and ZERO ``.item()`` / ``.cpu()`` / ``.tolist()``.
+        When ``fault_flag_i32`` (scalar ``int32`` device tensor) is provided, Mode-A seal
+        violations (bit 1), ``F5`` ``B1`` maturity violations (bit 2), and negative
+        ``purifier_pit_weights`` (bit 3) are recorded on-device with zero host synchronization.
+        """
+        val_k = _require_strict_bool(validate_knobs, "validate_knobs")
+        if not isinstance(batch, PretrainWorldModelBatch):
+            raise TypeError(f"batch must be PretrainWorldModelBatch, got {type(batch).__name__}")
+        ctx = _require_tensor(batch.context_features, "context_features")
+        if ctx.dtype != torch.float32:
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): context_features must be torch.float32, "
+                f"got {ctx.dtype}"
+            )
+        if ctx.ndim != 2:
+            raise ValueError(f"context_features must be 2-D [N, F], got shape {tuple(ctx.shape)}")
+        dev = ctx.device
+        n, f_dim = int(ctx.shape[0]), int(ctx.shape[1])
+        if f_dim != self.config.input_dim:
+            raise ValueError(
+                f"context_features dim {f_dim} != config.input_dim ({self.config.input_dim})"
+            )
+        tgt = _require_fp32_tensor_meta(
+            batch.target_features, "target_features", device=dev, expected_shapes=((n, f_dim),)
+        )
+        fm8_t = _require_tensor(batch.fm8_partition_ids, "fm8_partition_ids")
+        if fm8_t.dtype not in _SIGNED_TORCH_INT_DTYPES:
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): fm8_partition_ids must be signed integer "
+                f"Tensor, got {fm8_t.dtype}"
+            )
+        if fm8_t.device != dev:
+            raise ValueError(f"fm8_partition_ids device ({fm8_t.device}) != batch device ({dev})")
+        if fm8_t.ndim != 1 or int(fm8_t.shape[0]) != n:
+            raise ValueError(f"fm8_partition_ids shape {tuple(fm8_t.shape)} != ({n},)")
+        c_era_t = _require_tensor(batch.context_era_tags, "context_era_tags")
+        if c_era_t.dtype not in _SIGNED_TORCH_INT_DTYPES:
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): context_era_tags must be signed integer "
+                f"Tensor, got {c_era_t.dtype}"
+            )
+        if c_era_t.device != dev:
+            raise ValueError(f"context_era_tags device ({c_era_t.device}) != batch device ({dev})")
+        if tuple(c_era_t.shape) != (n, f_dim):
+            raise ValueError(f"context_era_tags shape {tuple(c_era_t.shape)} != ({n}, {f_dim})")
+        t_era_t = (
+            c_era_t
+            if batch.target_era_tags is None
+            else _require_tensor(batch.target_era_tags, "target_era_tags")
+        )
+        if t_era_t.dtype not in _SIGNED_TORCH_INT_DTYPES:
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): target_era_tags must be signed integer "
+                f"Tensor, got {t_era_t.dtype}"
+            )
+        if t_era_t.device != dev:
+            raise ValueError(f"target_era_tags device ({t_era_t.device}) != batch device ({dev})")
+        if tuple(t_era_t.shape) != (n, f_dim):
+            raise ValueError(f"target_era_tags shape {tuple(t_era_t.shape)} != ({n}, {f_dim})")
+        if fault_flag_i32 is not None:
+            if not isinstance(fault_flag_i32, Tensor) or fault_flag_i32.dtype != torch.int32:
+                raise TypeError("fault_flag_i32 must be a torch.int32 Tensor or None")
+            if fault_flag_i32.numel() != 1 or fault_flag_i32.device != dev:
+                raise ValueError(f"fault_flag_i32 must be a scalar (numel=1) int32 Tensor on {dev}")
+        if val_k:
+            with strict_ieee_zero_sync_context():
+                assert_strict_ieee_fp32_runtime(
+                    ctx,
+                    tgt,
+                    module=self,
+                    device=dev,
+                    allow_fp64_tensors=False,
+                    require_finite=False,
+                )
+
+        # Unconditional host-only (.dtype/.shape/.device) #1934 validation across ALL 10 optional
+        # float tensors and optional EraTag tensors (0 CUDA host syncs, Pass-5 P1-1!).
+        if batch.observable_targets is not None:
+            _require_fp32_tensor_meta(
+                batch.observable_targets,
+                "observable_targets",
+                device=dev,
+                expected_shapes=((n, self.config.num_observables),),
+            )
+        if batch.f5_quantile_targets is not None:
+            _require_fp32_tensor_meta(
+                batch.f5_quantile_targets,
+                "f5_quantile_targets",
+                device=dev,
+                expected_shapes=((n, self.config.num_horizons),),
+            )
+        if batch.b1_teacher_oof_pred is not None:
+            _require_fp32_tensor_meta(
+                batch.b1_teacher_oof_pred,
+                "b1_teacher_oof_pred",
+                device=dev,
+                expected_shapes=((n, self.config.num_horizons),),
+            )
+        if batch.purifier_pit_weights is not None:
+            _require_fp32_tensor_meta(
+                batch.purifier_pit_weights,
+                "purifier_pit_weights",
+                device=dev,
+                expected_shapes=((n,), (n, f_dim)),
+            )
+        for _task_nm, dim_attr, feat_attr, era_attr in _MULTIMODAL_CHANNEL_SPECS:
+            exp_d = int(getattr(self.config, dim_attr))
+            mm_ft = getattr(batch, feat_attr)
+            mm_et = getattr(batch, era_attr)
+            if mm_ft is None and mm_et is None:
+                continue
+            if exp_d <= 0:
+                raise ValueError(
+                    f"{feat_attr}/{era_attr} supplied on batch while config.{dim_attr} == 0"
+                )
+            if mm_ft is not None:
+                _require_fp32_tensor_meta(
+                    mm_ft, feat_attr, device=dev, expected_shapes=((n, exp_d),)
+                )
+            if mm_et is not None and isinstance(mm_et, Tensor):
+                if mm_et.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                    raise TypeError(
+                        f"STRICT_FP32_POLICY_VIOLATION (#1934): {era_attr} must be signed integer "
+                        f"Tensor, got {mm_et.dtype}"
+                    )
+                if mm_et.device != dev:
+                    raise ValueError(f"{era_attr} device ({mm_et.device}) != batch device ({dev})")
+                if tuple(mm_et.shape) != (n, exp_d):
+                    raise ValueError(f"{era_attr} shape {tuple(mm_et.shape)} != ({n}, {exp_d})")
+
+        if batch.observable_era_tags is not None and isinstance(batch.observable_era_tags, Tensor):
+            if batch.observable_era_tags.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): observable_era_tags must be signed "
+                    f"integer Tensor, got {batch.observable_era_tags.dtype}"
+                )
+            if batch.observable_era_tags.device != dev:
+                raise ValueError(
+                    f"observable_era_tags device ({batch.observable_era_tags.device}) != "
+                    f"batch device ({dev})"
+                )
+            if tuple(batch.observable_era_tags.shape) != (n, self.config.num_observables):
+                raise ValueError(
+                    f"observable_era_tags shape {tuple(batch.observable_era_tags.shape)} != "
+                    f"({n}, {self.config.num_observables})"
+                )
+        if batch.f5_quantile_era_tags is not None and isinstance(
+            batch.f5_quantile_era_tags, Tensor
+        ):
+            if batch.f5_quantile_era_tags.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): f5_quantile_era_tags must be signed "
+                    f"integer Tensor, got {batch.f5_quantile_era_tags.dtype}"
+                )
+            if batch.f5_quantile_era_tags.device != dev:
+                raise ValueError(
+                    f"f5_quantile_era_tags device ({batch.f5_quantile_era_tags.device}) != "
+                    f"batch device ({dev})"
+                )
+            if tuple(batch.f5_quantile_era_tags.shape) != (n, self.config.num_horizons):
+                raise ValueError(
+                    f"f5_quantile_era_tags shape {tuple(batch.f5_quantile_era_tags.shape)} != "
+                    f"({n}, {self.config.num_horizons})"
+                )
+        if batch.b1_teacher_era_tags is not None and isinstance(batch.b1_teacher_era_tags, Tensor):
+            if batch.b1_teacher_era_tags.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): b1_teacher_era_tags must be signed "
+                    f"integer Tensor, got {batch.b1_teacher_era_tags.dtype}"
+                )
+            if batch.b1_teacher_era_tags.device != dev:
+                raise ValueError(
+                    f"b1_teacher_era_tags device ({batch.b1_teacher_era_tags.device}) != "
+                    f"batch device ({dev})"
+                )
+            if tuple(batch.b1_teacher_era_tags.shape) != (n, self.config.num_horizons):
+                raise ValueError(
+                    f"b1_teacher_era_tags shape {tuple(batch.b1_teacher_era_tags.shape)} != "
+                    f"({n}, {self.config.num_horizons})"
+                )
+        if batch.era_reset_mask is not None:
+            if isinstance(batch.era_reset_mask, Tensor):
+                if batch.era_reset_mask.dtype != torch.bool:
+                    raise TypeError(
+                        f"era_reset_mask must be torch.bool, got {batch.era_reset_mask.dtype}"
+                    )
+                if batch.era_reset_mask.device != dev:
+                    raise ValueError(
+                        f"era_reset_mask device ({batch.era_reset_mask.device}) != "
+                        f"batch device ({dev})"
+                    )
+                if batch.era_reset_mask.ndim != 1 or int(batch.era_reset_mask.shape[0]) != n:
+                    raise ValueError(
+                        f"era_reset_mask shape {tuple(batch.era_reset_mask.shape)} != ({n},)"
+                    )
+            else:
+                _validate_bool_mask_1d(batch.era_reset_mask, "era_reset_mask", expected_len=n)
+
+        lat_d = int(self.config.latent_dim)
+
+        h_slot = _require_strict_int(
+            batch.horizon_slot,
+            "batch.horizon_slot",
+            min_value=0,
+            max_value=self.config.num_horizons - 1,
+        )
+        step_i = _require_strict_int(batch.step if step is None else step, "step", min_value=0)
+        d_val = float(self.config.huber_delta)
+
+        # Static 10-bucket FM-8 mapping (9 legal + 1 trash) & on-device Chimera / active -1
+        # firewall (Pass-5 P1-2, 0 host syncs!).
+        fm8_i64 = fm8_t.to(dtype=torch.int64)
+        bkt_raw, is_legal = _map_fm8_to_buckets_zero_sync(fm8_i64, self._fm8_lut)
+        if batch.row_valid_mask is not None:
+            if isinstance(batch.row_valid_mask, Tensor):
+                if batch.row_valid_mask.dtype != torch.bool:
+                    raise TypeError(
+                        f"row_valid_mask must be torch.bool, got {batch.row_valid_mask.dtype}"
+                    )
+                if batch.row_valid_mask.device != dev:
+                    raise ValueError(
+                        f"row_valid_mask device ({batch.row_valid_mask.device}) != "
+                        f"batch device ({dev})"
+                    )
+                if batch.row_valid_mask.ndim != 1 or int(batch.row_valid_mask.shape[0]) != n:
+                    raise ValueError(
+                        f"row_valid_mask shape {tuple(batch.row_valid_mask.shape)} != ({n},)"
+                    )
+                rvm_active = batch.row_valid_mask
+            else:
+                rvm_np = _validate_bool_mask_1d(
+                    batch.row_valid_mask, "row_valid_mask", expected_len=n
+                )
+                rvm_active = torch.from_numpy(rvm_np).to(device=dev)
+        else:
+            rvm_active = torch.ones((n,), dtype=torch.bool, device=dev)
+
+        bad_fm8 = ((fm8_i64 != INACTIVE_FM8_PARTITION_ID) & (~is_legal)) | (
+            rvm_active & (~is_legal)
+        )
+        if fault_flag_i32 is not None:
+            with torch.no_grad():
+                any_fm8_bad = bad_fm8.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                fault_flag_i32.bitwise_or_(any_fm8_bad * _FAULT_BIT_ILLEGAL_FM8)
+
+        # Zero-sync on-device Mode-A seal, INT64_MIN (NaT), pre-1926 UTC bound, temporal
+        # causality, active PADDING_TS_NS, and observable/JEPA maturity firewalls (P1-4/P1-C/P1-1).
+        # Runs BEFORE enabled=False bypass so Mode-A seal holds unconditionally like forward().
+        lo_ts = EARLIEST_PRE_1926_TS_NS if self.config.allow_pre_1926 else EARLIEST_VALID_TS_NS
+
+        def _coerce_ts_field(ts_val: Any, name: str, *, required: bool = False) -> Tensor | None:
+            if ts_val is None:
+                if required:
+                    raise ValueError(f"{name} is required (cannot be None) in forward_zero_sync")
+                return None
+            if isinstance(ts_val, Tensor):
+                if ts_val.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                    raise TypeError(f"{name} must be a signed integer Tensor, got {ts_val.dtype}")
+                if ts_val.device != dev:
+                    raise ValueError(f"{name} device ({ts_val.device}) != batch device ({dev})")
+                if ts_val.ndim != 1 or int(ts_val.shape[0]) != n:
+                    raise ValueError(f"{name} shape {tuple(ts_val.shape)} != ({n},)")
+                return ts_val.to(dtype=torch.int64)
+            # Non-Tensor sequence / np.ndarray: validate Mode-A seal fail-closed on host (P1-C).
+            arr_ts = validate_mode_a_timestamps_i64(
+                ts_val,
+                name,
+                expected_len=n,
+                allow_pre_1926=self.config.allow_pre_1926,
+                allow_padding=True,
+            )
+            return torch.from_numpy(arr_ts).to(device=dev, dtype=torch.int64)
+
+        def _coerce_era_active(era_val: Any, name: str, expected_shape: tuple[int, ...]) -> Tensor:
+            """Convert EraTag mask (None, Tensor, ndarray) to bool >= 0 & flag out-of-range."""
+            if era_val is None:
+                return torch.ones(expected_shape, dtype=torch.bool, device=dev)
+            if isinstance(era_val, Tensor):
+                if era_val.dtype not in _SIGNED_TORCH_INT_DTYPES:
+                    raise TypeError(
+                        f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} must be signed integer "
+                        f"Tensor, got {era_val.dtype}"
+                    )
+                if era_val.device != dev:
+                    raise ValueError(f"{name} device ({era_val.device}) != batch device ({dev})")
+                if tuple(era_val.shape) != expected_shape:
+                    raise ValueError(f"{name} shape {tuple(era_val.shape)} != {expected_shape}")
+                era_bad = (era_val < ERA_ABSENT) | (era_val > 1)
+                if fault_flag_i32 is not None:
+                    with torch.no_grad():
+                        any_era_bad = era_bad.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                        fault_flag_i32.bitwise_or_(any_era_bad * _FAULT_BIT_ILLEGAL_ERATAG)
+                return (era_val >= 0) & (~era_bad)
+            era_np = validate_era_tags_i8(
+                era_val,
+                name,
+                allowed_ndims=(len(expected_shape),),
+                expected_shape=expected_shape,
+            )
+            return torch.from_numpy(era_np >= 0).to(device=dev)
+
+        ctx_ts_i64 = _coerce_ts_field(batch.context_ts_ns, "context_ts_ns", required=True)
+        tgt_ts_i64 = _coerce_ts_field(batch.target_ts_ns, "target_ts_ns", required=True)
+        obs_ts_i64 = _coerce_ts_field(batch.target_obs_ts_ns, "target_obs_ts_ns")
+        b1_mat_i64 = _coerce_ts_field(batch.b1_teacher_matured_ts_ns, "b1_teacher_matured_ts_ns")
+
+        # Validate EraTag ranges on-device unconditionally (including context/target/optional
+        # tags even when enabled=False or companion target is None, Pass-5 P1-2, 0 syncs!).
+        c_era_ok = _coerce_era_active(c_era_t, "context_era_tags", (n, f_dim))
+        t_era_ok = (
+            c_era_ok
+            if batch.target_era_tags is None
+            else _coerce_era_active(t_era_t, "target_era_tags", (n, f_dim))
+        )
+        obs_era_ok: Tensor | None = None
+        if batch.observable_era_tags is not None or batch.observable_targets is not None:
+            obs_era_ok = _coerce_era_active(
+                batch.observable_era_tags, "observable_era_tags", (n, self.config.num_observables)
+            )
+        f5_q_era_ok: Tensor | None = None
+        if batch.f5_quantile_era_tags is not None or batch.f5_quantile_targets is not None:
+            f5_q_era_ok = _coerce_era_active(
+                batch.f5_quantile_era_tags, "f5_quantile_era_tags", (n, self.config.num_horizons)
+            )
+        b1_era_ok: Tensor | None = None
+        if (
+            batch.b1_teacher_era_tags is not None
+            or batch.b1_teacher_oof_pred is not None
+            or b1_mat_i64 is not None
+        ):
+            b1_era_ok = _coerce_era_active(
+                batch.b1_teacher_era_tags, "b1_teacher_era_tags", (n, self.config.num_horizons)
+            )
+        mm_era_ok_map: dict[str, Tensor] = {}
+        for task_nm, dim_attr, feat_attr, era_attr in _MULTIMODAL_CHANNEL_SPECS:
+            exp_d = int(getattr(self.config, dim_attr))
+            if exp_d <= 0:
+                continue
+            mm_ft = getattr(batch, feat_attr)
+            mm_et = getattr(batch, era_attr)
+            if mm_ft is not None or mm_et is not None:
+                mm_era_ok_map[task_nm] = _coerce_era_active(mm_et, era_attr, (n, exp_d))
+
+        b_max_t: Tensor | None = None
+        if batch_max_train_ts_t is not None:
+            if (
+                not isinstance(batch_max_train_ts_t, Tensor)
+                or batch_max_train_ts_t.dtype != torch.int64
+                or batch_max_train_ts_t.numel() != 1
+            ):
+                raise TypeError("batch_max_train_ts_t must be a scalar torch.int64 Tensor or None")
+            b_max_t = batch_max_train_ts_t.to(device=dev).reshape(())
+            if fault_flag_i32 is not None:
+                with torch.no_grad():
+                    b_max_seal_bad = (
+                        (b_max_t != PADDING_TS_NS) & (b_max_t >= SEAL_CUTOFF_TS_NS)
+                    ).to(dtype=torch.int32)
+                    b_max_range_bad = (
+                        (b_max_t == INT64_MIN) | (b_max_t == PADDING_TS_NS) | (b_max_t < lo_ts)
+                    ).to(dtype=torch.int32)
+                    fault_flag_i32.bitwise_or_(
+                        b_max_seal_bad.reshape_as(fault_flag_i32) * _FAULT_BIT_SEAL_VIOLATION
+                    )
+                    fault_flag_i32.bitwise_or_(
+                        b_max_range_bad.reshape_as(fault_flag_i32) * _FAULT_BIT_TEMPORAL_CAUSALITY
+                    )
+        elif batch.batch_max_train_ts_ns is not None:
+            b_max_arr = validate_mode_a_timestamps_i64(
+                [batch.batch_max_train_ts_ns],
+                "batch_max_train_ts_ns",
+                allow_pre_1926=self.config.allow_pre_1926,
+            )
+            b_max_t = torch.full((), int(b_max_arr[0]), dtype=torch.int64, device=dev)
+
+        if batch.observable_targets is not None:
+            if obs_ts_i64 is None:
+                raise ValueError(
+                    "OBSERVABLE_CAUSALITY_VIOLATION: target_obs_ts_ns is required when "
+                    "observable_targets is provided"
+                )
+            if b_max_t is None:
+                raise ValueError(
+                    "OBSERVABLE_MATURITY_VIOLATION: batch_max_train_ts_ns is required when "
+                    "observable_targets is provided"
+                )
+        if batch.b1_teacher_oof_pred is not None and b1_mat_i64 is None:
+            raise ValueError(
+                "B1_MATURITY_FIREWALL_VIOLATION: b1_teacher_matured_ts_ns is required when "
+                "b1_teacher_oof_pred is provided"
+            )
+
+        if n == 0:
+            z0 = torch.zeros((0, lat_d), dtype=torch.float32, device=dev)
+            return torch.zeros((), dtype=torch.float32, device=dev), z0, z0, z0
+
+        # Evaluate Mode-A seal, INT64_MIN, pre-1926, temporal causality, active PADDING_TS_NS,
+        # maturity, and B1 maturity against rvm_active BEFORE intersecting with is_legal so
+        # Chimera FM-8 rows cannot mask concurrent timestamp violations (Pass-5 P1-2 / P2-2)!
+        bad_seal_any = torch.zeros((n,), dtype=torch.bool, device=dev)
+        bad_temp = torch.zeros((n,), dtype=torch.bool, device=dev)
+        for ts_i64 in (ctx_ts_i64, tgt_ts_i64, obs_ts_i64, b1_mat_i64):
+            if ts_i64 is not None:
+                bad_seal = (ts_i64 != PADDING_TS_NS) & (ts_i64 >= SEAL_CUTOFF_TS_NS)
+                bad_seal_any = bad_seal_any | bad_seal
+                if fault_flag_i32 is not None:
+                    with torch.no_grad():
+                        any_seal_bad = (
+                            bad_seal.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                        )
+                        fault_flag_i32.bitwise_or_(any_seal_bad * _FAULT_BIT_SEAL_VIOLATION)
+                # INT64_MIN (NaT) is ALWAYS forbidden; non-padding timestamps must be >= lo_ts.
+                bad_nat_or_pre = (ts_i64 == INT64_MIN) | (
+                    (ts_i64 != PADDING_TS_NS) & (ts_i64 < lo_ts)
+                )
+                bad_temp = bad_temp | bad_nat_or_pre
+
+        row_active_ts = rvm_active & (~bad_seal_any)
+        # Temporal causality & active PADDING_TS_NS firewall (matches forward() L4322-4412, P1-1).
+        if ctx_ts_i64 is not None:
+            bad_temp = bad_temp | (row_active_ts & (ctx_ts_i64 == PADDING_TS_NS))
+        if tgt_ts_i64 is not None:
+            bad_temp = bad_temp | (row_active_ts & (tgt_ts_i64 == PADDING_TS_NS))
+        if ctx_ts_i64 is not None and tgt_ts_i64 is not None:
+            bad_temp = bad_temp | (
+                row_active_ts
+                & (ctx_ts_i64 != PADDING_TS_NS)
+                & (tgt_ts_i64 != PADDING_TS_NS)
+                & (tgt_ts_i64 <= ctx_ts_i64)
+            )
+        if obs_ts_i64 is not None:
+            bad_temp = bad_temp | (row_active_ts & (obs_ts_i64 == PADDING_TS_NS))
+            if ctx_ts_i64 is not None:
+                bad_temp = bad_temp | (
+                    row_active_ts
+                    & (ctx_ts_i64 != PADDING_TS_NS)
+                    & (obs_ts_i64 != PADDING_TS_NS)
+                    & (obs_ts_i64 <= ctx_ts_i64)
+                )
+        if fault_flag_i32 is not None:
+            with torch.no_grad():
+                any_temp_bad = bad_temp.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                fault_flag_i32.bitwise_or_(any_temp_bad * _FAULT_BIT_TEMPORAL_CAUSALITY)
+
+        # Observable & JEPA maturity firewall against batch_max_train_ts_ns (P1-C).
+        bad_mat = torch.zeros((n,), dtype=torch.bool, device=dev)
+        if b_max_t is not None:
+            row_mat_chk = row_active_ts & (~bad_temp)
+            if ctx_ts_i64 is not None:
+                bad_mat = bad_mat | (
+                    row_mat_chk & (ctx_ts_i64 != PADDING_TS_NS) & (ctx_ts_i64 > b_max_t)
+                )
+            if tgt_ts_i64 is not None:
+                bad_mat = bad_mat | (
+                    row_mat_chk & (tgt_ts_i64 != PADDING_TS_NS) & (tgt_ts_i64 > b_max_t)
+                )
+            if obs_ts_i64 is not None:
+                bad_mat = bad_mat | (
+                    row_mat_chk & (obs_ts_i64 != PADDING_TS_NS) & (obs_ts_i64 > b_max_t)
+                )
+            if fault_flag_i32 is not None:
+                with torch.no_grad():
+                    any_mat_bad = bad_mat.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                    fault_flag_i32.bitwise_or_(any_mat_bad * _FAULT_BIT_OBS_MATURITY)
+
+        # Global B1 maturity firewall evaluated against rvm_active (not row_has_ctx!) whenever
+        # b1_teacher_matured_ts_ns is supplied, matching forward() L4490-4511 (Pass-5 P2-2).
+        b1_mat_bad_all = torch.zeros((n,), dtype=torch.bool, device=dev)
+        if b1_mat_i64 is not None and ctx_ts_i64 is not None and b1_era_ok is not None:
+            b1_row_act_all = rvm_active & b1_era_ok.any(dim=-1)
+            b1_mat_bad_all = b1_row_act_all & (
+                (b1_mat_i64 == PADDING_TS_NS)
+                | (b1_mat_i64 == INT64_MIN)
+                | (b1_mat_i64 < lo_ts)
+                | (b1_mat_i64 >= ctx_ts_i64)
+            )
+            if fault_flag_i32 is not None:
+                with torch.no_grad():
+                    fault_flag_i32.bitwise_or_(
+                        b1_mat_bad_all.any().to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                        * _FAULT_BIT_B1_MATURITY
+                    )
+
+        # Global purifier_pit_weights non-finite & negative firewall evaluated BEFORE enabled=False
+        # bypass, matching forward() L4638-4655 (Pass-5 P2-2, 0 host syncs!).
+        pw_raw: Tensor | None = batch.purifier_pit_weights
+        pw_fin: Tensor | None = None
+        if pw_raw is not None:
+            pw_fin = torch.isfinite(pw_raw)
+            if fault_flag_i32 is not None:
+                with torch.no_grad():
+                    pw_nonfin_all = (~pw_fin).any()
+                    pw_neg_all = (pw_fin & (pw_raw < 0.0)).any()
+                    fault_flag_i32.bitwise_or_(
+                        pw_nonfin_all.to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                        * _FAULT_BIT_NONFINITE
+                    )
+                    fault_flag_i32.bitwise_or_(
+                        pw_neg_all.to(dtype=torch.int32).reshape_as(fault_flag_i32)
+                        * _FAULT_BIT_NEG_PIT_WEIGHT
+                    )
+
+        if not self.config.enabled:
+            z0 = torch.zeros((n, lat_d), dtype=torch.float32, device=dev)
+            return torch.zeros((), dtype=torch.float32, device=dev), z0, z0, z0
+
+        row_valid = rvm_active & is_legal & (~bad_seal_any) & (~bad_temp) & (~bad_mat)
+        c_act = c_era_ok & row_valid.unsqueeze(-1)
+        t_act = t_era_ok & row_valid.unsqueeze(-1)
+
+        zeros_in = torch.zeros_like(ctx)
+        x_ctx = torch.where(c_act, ctx, zeros_in)
+        x_tgt = torch.where(t_act, tgt, zeros_in)
+
+        # Optional zero-sync FE-2 scale-only causal RevIN grouped strictly by FM-8 partition (P2-4).
+        # Route row_valid=False rows to _FM8_TRASH_BUCKET BEFORE sorting so invalid rows never
+        # occupy causal window slots inside legal FM-8 buckets (P2-1), then pad (win_eff - 1)
+        # ERA_ABSENT (-1) gap rows between buckets (0 bleed, 0 host syncs, exact forward() parity!).
+        if self.config.use_fe2_revin_on_cuda and n >= 2:
+            from mars_titan.v15.kernels.triton_v15_fe_and_targets import (
+                scale_only_causal_revin_fp32,
+            )
+
+            f_in = int(x_ctx.shape[1])
+            bkt_fe2 = torch.where(row_valid, bkt_raw, torch.full_like(bkt_raw, _FM8_TRASH_BUCKET))
+            ord_p = torch.argsort(bkt_fe2, stable=True)
+            inv_p = torch.empty_like(ord_p)
+            inv_p.scatter_(0, ord_p, torch.arange(n, dtype=torch.int64, device=dev))
+            bkt_ord = bkt_fe2.index_select(0, ord_p)
+            win_eff = min(int(self.config.fe2_revin_window), n)
+            gap = win_eff - 1
+            pad_len = n + _FM8_TOTAL_BUCKETS * gap
+            slot_idx = torch.arange(n, dtype=torch.int64, device=dev) + bkt_ord * gap
+            absent_mat = torch.full((n, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
+            c_era_i8 = torch.where(c_act, c_era_t.to(device=dev, dtype=torch.int8), absent_mat)
+            t_era_i8 = torch.where(t_act, t_era_t.to(device=dev, dtype=torch.int8), absent_mat)
+            c_buf_x = torch.zeros((pad_len, f_in), dtype=torch.float32, device=dev).index_copy(
+                0, slot_idx, x_ctx.index_select(0, ord_p)
+            )
+            t_buf_x = torch.zeros((pad_len, f_in), dtype=torch.float32, device=dev).index_copy(
+                0, slot_idx, x_tgt.index_select(0, ord_p)
+            )
+            c_buf_e = torch.full((pad_len, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
+            t_buf_e = torch.full((pad_len, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
+            c_buf_e.index_copy_(0, slot_idx, c_era_i8.index_select(0, ord_p))
+            t_buf_e.index_copy_(0, slot_idx, t_era_i8.index_select(0, ord_p))
+            c_rev_buf = scale_only_causal_revin_fp32(
+                c_buf_x,
+                window=win_eff,
+                time_dim=0,
+                era_tag=c_buf_e,
+                check_finite=False,
+            )
+            t_rev_buf = scale_only_causal_revin_fp32(
+                t_buf_x,
+                window=win_eff,
+                time_dim=0,
+                era_tag=t_buf_e,
+                check_finite=False,
+            )
+            if isinstance(c_rev_buf, Tensor) and isinstance(t_rev_buf, Tensor):
+                raw_cnt = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.int64, device=dev)
+                raw_cnt.scatter_add_(0, bkt_fe2, row_valid.to(dtype=torch.int64))
+                apply_rev = (raw_cnt.index_select(0, bkt_fe2) >= 2).unsqueeze(-1)
+                c_rev = c_rev_buf.index_select(0, slot_idx).index_select(0, inv_p)
+                t_rev = t_rev_buf.index_select(0, slot_idx).index_select(0, inv_p)
+                x_ctx = torch.where(c_act & apply_rev, c_rev, x_ctx)
+                x_tgt = torch.where(t_act & apply_rev, t_rev, x_tgt)
+
+        row_has_ctx = c_act.any(dim=-1) & row_valid
+        row_has_tgt = t_act.any(dim=-1) & row_valid
+        row_jepa = row_has_ctx & row_has_tgt
+
+        trash_t = torch.full_like(bkt_raw, _FM8_TRASH_BUCKET)
+        bkt_ctx = torch.where(row_has_ctx, bkt_raw, trash_t)
+        bkt_jepa = torch.where(row_jepa, bkt_raw, trash_t)
+
+        cnt_ctx = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+        cnt_ctx.scatter_add_(0, bkt_ctx, row_has_ctx.to(dtype=torch.float32))
+        leg_cnt_ctx = cnt_ctx[:_FM8_NUM_LEGAL_BUCKETS]
+        leg_has_ctx = (leg_cnt_ctx >= 1.0).to(dtype=torch.float32)
+        leg_has_two = (leg_cnt_ctx >= 2.0).to(dtype=torch.float32)
+
+        cnt_jepa = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+        cnt_jepa.scatter_add_(0, bkt_jepa, row_jepa.to(dtype=torch.float32))
+        leg_cnt_jepa = cnt_jepa[:_FM8_NUM_LEGAL_BUCKETS]
+        leg_has_jepa = (leg_cnt_jepa >= 1.0).to(dtype=torch.float32)
+
+        # Single batched pure-IEEE FP32 forward across all rows (no per-partition kernel loops!).
+        with strict_ieee_zero_sync_context():
+            z_ctx = self.jepa.context_encoder(x_ctx)
+            if self.recipe.preserve_unit_norm_so2:
+                z_ctx = project_so2_unit_pairs_fp64(z_ctx).to(dtype=torch.float32)
+            aux_h = F.silu(self.aux_residual_in(z_ctx))
+            if (
+                self.config.family_id == "F1"
+                and self.f1_k_proj is not None
+                and self.f1_v_proj is not None
+            ):
+                aux_h = aux_h + torch.sigmoid(self.f1_k_proj(z_ctx)) * self.f1_v_proj(z_ctx)
+            elif self.config.family_id == "F4" and self.f4_contractive_core is not None:
+                aux_h = aux_h + F.silu(self.f4_contractive_core(z_ctx))
+            aux_r = self.aux_residual_out(aux_h)
+            z_bridged = z_ctx + aux_r
+            if self.recipe.preserve_unit_norm_so2:
+                z_bridged = project_so2_unit_pairs_fp64(z_bridged).to(dtype=torch.float32)
+
+            h_vec = self.jepa.horizon_embed.weight[h_slot : h_slot + 1]
+            z_pred = self.jepa.predictor(z_bridged + h_vec)
+            if self.recipe.preserve_unit_norm_so2:
+                z_pred = project_so2_unit_pairs_fp64(z_pred).to(dtype=torch.float32)
+            with torch.no_grad():
+                z_tgt = self.jepa.target_encoder(x_tgt)
+                if self.recipe.preserve_unit_norm_so2:
+                    z_tgt = project_so2_unit_pairs_fp64(z_tgt).to(dtype=torch.float32)
+            obs_pred = self.obs_head.net(z_bridged)
+
+        def _huber_row_f32(pred_t: Tensor, tgt_t: Tensor) -> Tensor:
+            return F.huber_loss(pred_t, tgt_t, reduction="none", delta=d_val)
+
+        # Per-bucket balancer weight helper: matches sum_{pid} (w_i * L_{i,pid} + 0.5 * s_i)
+        s_vec = self.balancer.log_vars.clamp(self.balancer.s_min, self.balancer.s_max)
+        use_unc = bool(self.config.use_uncertainty_balancer)
+
+        def _combine_bucket_task(task_nm: str, loss_bkt: Tensor, act_bkt: Tensor) -> Tensor:
+            idx_t = self.balancer._name_to_idx[task_nm]
+            if use_unc:
+                si = s_vec[idx_t]
+                wi = 0.5 * torch.exp(-si)
+                return ((wi * loss_bkt + 0.5 * si) * act_bkt).sum()
+            fw = float(self._fixed_weights.get(task_nm, 1.0))
+            return (fw * loss_bkt * act_bkt).sum()
+
+        # 1) JEPA loss per FM-8 bucket
+        if self.recipe.preserve_unit_norm_so2:
+            kp = lat_d // 2
+            pv = z_pred.view(n, kp, 2)
+            tv = z_tgt.view(n, kp, 2)
+            pn = torch.linalg.vector_norm(pv, dim=-1, keepdim=True).clamp(min=1e-12)
+            tn = torch.linalg.vector_norm(tv, dim=-1, keepdim=True).clamp(min=1e-12)
+            row_jepa_loss = (1.0 - ((pv / pn) * (tv / tn)).sum(dim=-1)).mean(dim=-1)
+        else:
+            row_jepa_loss = _huber_row_f32(z_pred, z_tgt).mean(dim=-1)
+
+        bj_oh_t = (
+            F.one_hot(bkt_jepa, num_classes=_FM8_TOTAL_BUCKETS)[:, :_FM8_NUM_LEGAL_BUCKETS]
+            .to(dtype=torch.float32)
+            .transpose(0, 1)
+            .contiguous()
+        )
+        # Sanitize purifier_pit_weights with double-where (P1-7 / P2-4 / Pass-5 P2-2); global
+        # non-finite & negative fault bits were already latched before enabled=False bypass.
+        if pw_raw is not None and pw_fin is not None:
+            if pw_raw.ndim == 2:
+                pw_active_mask = c_act
+                pw_clean_2d = torch.where(
+                    pw_active_mask & pw_fin, pw_raw.clamp(min=0.0), torch.zeros_like(pw_raw)
+                )
+                rw_safe = pw_clean_2d.sum(dim=-1) / c_act.to(dtype=torch.float32).sum(dim=-1).clamp(
+                    min=1.0
+                )
+            else:
+                rw_safe = torch.where(
+                    row_has_ctx & pw_fin, pw_raw.clamp(min=0.0), torch.zeros_like(pw_raw)
+                )
+                pw_clean_2d = rw_safe.unsqueeze(-1).expand_as(c_act)
+            rw_act = torch.where(row_jepa, rw_safe, torch.zeros_like(rw_safe))
+            j_num_leg = bj_oh_t @ torch.where(
+                row_jepa, row_jepa_loss * rw_act, torch.zeros_like(row_jepa_loss)
+            )
+            j_den_leg = bj_oh_t @ rw_act
+            l_jepa_bkt = j_num_leg / j_den_leg.clamp(min=1e-12)
+            jepa_act_bkt = (j_den_leg > 0.0).to(dtype=torch.float32)
+        else:
+            pw_clean_2d = None
+            j_num_leg = bj_oh_t @ torch.where(
+                row_jepa, row_jepa_loss, torch.zeros_like(row_jepa_loss)
+            )
+            l_jepa_bkt = j_num_leg / leg_cnt_jepa.clamp(min=1.0)
+            jepa_act_bkt = leg_has_jepa
+
+        if self.config.predict_innovation_residual and self.innovation_head is not None:
+            with torch.no_grad(), strict_ieee_zero_sync_context():
+                z_ctx_ema = self.jepa.target_encoder(x_ctx)
+                if self.recipe.preserve_unit_norm_so2:
+                    z_ctx_ema = project_so2_unit_pairs_fp64(z_ctx_ema, zero_sync=True).to(
+                        dtype=torch.float32
+                    )
+                jf = row_jepa.to(dtype=torch.float32).unsqueeze(-1)
+                z_pad_1 = torch.zeros((1, lat_d), dtype=torch.float32, device=dev)
+                inv_j_leg = (1.0 / leg_cnt_jepa.clamp(min=1.0)).unsqueeze(-1)
+                sc_e = bj_oh_t @ (z_ctx_ema * jf)
+                st_e = bj_oh_t @ (z_tgt * jf)
+                if self.config.innovation_ar_rho is not None:
+                    rho_b = torch.full(
+                        (_FM8_TOTAL_BUCKETS, lat_d),
+                        float(self.config.innovation_ar_rho),
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                else:
+                    mc_pad = torch.cat([sc_e * inv_j_leg, z_pad_1], dim=0)
+                    mt_pad = torch.cat([st_e * inv_j_leg, z_pad_1], dim=0)
+                    dc_e = (z_ctx_ema - mc_pad.index_select(0, bkt_jepa)) * jf
+                    dt_e = (z_tgt - mt_pad.index_select(0, bkt_jepa)) * jf
+                    cov_b = bj_oh_t @ (dc_e * dt_e)
+                    var_b = bj_oh_t @ (dc_e * dc_e)
+                    rho_leg = (cov_b / (var_b + float(self.config.vicreg_eps))).clamp(0.0, 0.99)
+                    rho_b = torch.cat([rho_leg, z_pad_1], dim=0)
+                raw_dz = (z_tgt - rho_b.index_select(0, bkt_jepa) * z_ctx_ema) * jf
+                sm_dz = bj_oh_t @ raw_dz
+                mdz_pad = torch.cat([sm_dz * inv_j_leg, z_pad_1], dim=0)
+                cdz = (raw_dz - mdz_pad.index_select(0, bkt_jepa)) * jf
+                vdz = bj_oh_t @ (cdz * cdz)
+                std_leg = torch.sqrt(vdz * inv_j_leg + float(self.config.vicreg_eps))
+                std_pad = torch.cat(
+                    [std_leg, torch.ones((1, lat_d), dtype=torch.float32, device=dev)], dim=0
+                )
+                dz_tgt = raw_dz / std_pad.index_select(0, bkt_jepa)
+            dz_pred = self.innovation_head(z_bridged + h_vec)
+            inn_row = _huber_row_f32(dz_pred, dz_tgt).mean(dim=-1)
+            inn_num = bj_oh_t @ (inn_row * row_jepa.to(dtype=torch.float32))
+            l_inn_bkt = inn_num / leg_cnt_jepa.clamp(min=1.0)
+            w_inn = float(self.config.innovation_loss_weight)
+            l_jepa_bkt = w_inn * l_inn_bkt + (1.0 - w_inn) * l_jepa_bkt
+            jepa_act_bkt = torch.maximum(jepa_act_bkt, leg_has_jepa)
+
+        total = _combine_bucket_task("jepa", l_jepa_bkt, jepa_act_bkt)
+
+        # 2) Vectorized FM-8 VICReg (or FIX-11 SO(2) circular dispersion for F2), 0.000e+00 bleed!
+        # Deterministic [9, N] @ [N, D] pure-IEEE SGEMM avoids atomicAdd contention on scatter_add_.
+        ctx_f = row_has_ctx.to(dtype=torch.float32).unsqueeze(-1)
+        bkt_oh_t = (
+            F.one_hot(bkt_ctx, num_classes=_FM8_TOTAL_BUCKETS)[:, :_FM8_NUM_LEGAL_BUCKETS]
+            .to(dtype=torch.float32)
+            .transpose(0, 1)
+            .contiguous()
+        )
+        z_ctx_m = z_ctx * ctx_f
+        leg_sum_z = bkt_oh_t @ z_ctx_m
+        leg_mean_z = leg_sum_z / leg_cnt_ctx.clamp(min=1.0).unsqueeze(-1)
+        if self.recipe.preserve_unit_norm_so2 and self.config.f2_use_so2_circular_vicreg:
+            mean_pairs = leg_mean_z.view(_FM8_NUM_LEGAL_BUCKETS, lat_d // 2, 2)
+            r_sq_b = mean_pairs.pow(2).sum(dim=-1)
+            disp_b = (torch.sqrt(r_sq_b + 1e-12) - 1e-6).clamp(min=0.0).mean(dim=-1)
+            cov_w_f2 = float(self.recipe.default_vicreg_cov_weight)
+            if cov_w_f2 > 0.0 and (lat_d // 2) >= 2:
+                zc = (z_ctx - (bkt_oh_t.transpose(0, 1) @ leg_mean_z)) * ctx_f
+                if n <= 2048:
+                    gram_n = zc @ zc.transpose(0, 1)
+                    same_p = (
+                        (bkt_ctx[:, None] == bkt_ctx[None, :])
+                        & row_has_ctx[:, None]
+                        & row_has_ctx[None, :]
+                    ).to(dtype=torch.float32)
+                    frob_sq = bkt_oh_t @ (gram_n.pow(2) * same_p).sum(dim=-1)
+                else:
+                    frob_sq = torch.stack(
+                        [
+                            (
+                                (zc * bkt_oh_t[bi].unsqueeze(-1)).transpose(0, 1)
+                                @ (zc * bkt_oh_t[bi].unsqueeze(-1))
+                            )
+                            .pow(2)
+                            .sum()
+                            for bi in range(_FM8_NUM_LEGAL_BUCKETS)
+                        ]
+                    )
+                zc_p = zc.view(n, lat_d // 2, 2)
+                s_diag = bkt_oh_t @ (zc * zc)
+                s_cross = bkt_oh_t @ (zc_p[..., 0] * zc_p[..., 1])
+                blk2_sq = s_diag.pow(2).sum(dim=-1) + 2.0 * s_cross.pow(2).sum(dim=-1)
+                off_pair_sq = (frob_sq - blk2_sq).clamp(min=0.0)
+                denom_c2 = (leg_cnt_ctx - 1.0).clamp(min=1.0).pow(2) * float(lat_d)
+                disp_b = disp_b + cov_w_f2 * (off_pair_sq / denom_c2)
+            l_vic_bkt = disp_b
+        else:
+            zc = (z_ctx - (bkt_oh_t.transpose(0, 1) @ leg_mean_z)) * ctx_f
+            leg_var_num = bkt_oh_t @ (zc * zc)
+            denom_v = (leg_cnt_ctx - 1.0).clamp(min=1.0).unsqueeze(-1)
+            std_b = torch.sqrt(leg_var_num / denom_v + float(self.config.vicreg_eps))
+            gamma_eff = (
+                min(self.config.vicreg_gamma, _INV_SQRT2)
+                if self.recipe.preserve_unit_norm_so2
+                else self.config.vicreg_gamma
+            )
+            var_loss_b = F.relu(float(gamma_eff) - std_b).mean(dim=-1)
+            # Dual Gram identity: ||Z_b^T Z_b||_F^2 == ||Z_b Z_b^T||_F^2 (1 single IEEE SGEMM!)
+            if n <= 2048:
+                gram_n = zc @ zc.transpose(0, 1)
+                same_p = (
+                    (bkt_ctx[:, None] == bkt_ctx[None, :])
+                    & row_has_ctx[:, None]
+                    & row_has_ctx[None, :]
+                ).to(dtype=torch.float32)
+                row_gsq = (gram_n.pow(2) * same_p).sum(dim=-1)
+                frob_sq = bkt_oh_t @ row_gsq
+                diag_sq = leg_var_num.pow(2).sum(dim=-1)
+                off_sq = (frob_sq - diag_sq).clamp(min=0.0)
+            else:
+                off_list: list[Tensor] = []
+                for bi in range(_FM8_NUM_LEGAL_BUCKETS):
+                    bm = (bkt_ctx == bi).to(dtype=torch.float32).unsqueeze(-1)
+                    zb = zc * bm
+                    cb = zb.transpose(0, 1) @ zb
+                    off_list.append((cb.pow(2).sum() - leg_var_num[bi].pow(2).sum()).clamp(min=0.0))
+                off_sq = torch.stack(off_list)
+            cov_loss_b = off_sq / ((leg_cnt_ctx - 1.0).clamp(min=1.0).pow(2) * float(lat_d))
+            l_vic_bkt = (
+                float(self.recipe.default_vicreg_var_weight) * var_loss_b
+                + float(self.recipe.default_vicreg_cov_weight) * cov_loss_b
+            )
+        total = total + _combine_bucket_task("vicreg", l_vic_bkt, leg_has_two)
+
+        # Optional U-04 fresh per-step GPU SIGReg v2 (0 host syncs, 0 .cpu().tolist()!).
+        if self.config.use_sigreg_v2:
+            with strict_ieee_zero_sync_context():
+                l_sr_all = sigreg_epps_pulley_loss_v2(
+                    z_ctx,
+                    fm8_partition_ids=fm8_t,
+                    active_mask=row_has_ctx,
+                    num_slices=self.config.sigreg_num_slices,
+                    step=step_i,
+                    seed=self.config.seed,
+                    fresh_per_step=self.config.sigreg_fresh_per_step,
+                    zero_sync=True,
+                    fm8_lut=self._fm8_lut,
+                    knots_t=self._sigreg_knots,
+                    knot_weights_t=self._sigreg_kw,
+                    cf_target_t=self._sigreg_cf_tgt,
+                    step_counter_i64=self._sigreg_step_i64,
+                )
+            any_two = (leg_has_two.sum() > 0.0).to(dtype=torch.float32)
+            idx_sr = self.balancer._name_to_idx["sigreg_v2"]
+            if use_unc:
+                si_sr = s_vec[idx_sr]
+                total = (
+                    total
+                    + (0.5 * torch.exp(-si_sr) * l_sr_all + 0.5 * si_sr * leg_has_two.sum())
+                    * any_two
+                )
+            else:
+                total = total + float(self.config.sigreg_weight) * l_sr_all
+
+        # 3) High-SNR observable physics loss per FM-8 bucket
+        if batch.observable_targets is not None and obs_era_ok is not None:
+            o_tgt = batch.observable_targets
+            o_act = obs_era_ok & row_has_ctx.unsqueeze(-1)
+            o_safe = torch.where(o_act, o_tgt, torch.zeros_like(o_tgt))
+            of = o_act.to(dtype=torch.float32)
+            o_num = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+            o_den = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+            o_num.scatter_add_(0, bkt_ctx, (_huber_row_f32(obs_pred, o_safe) * of).sum(dim=-1))
+            o_den.scatter_add_(0, bkt_ctx, of.sum(dim=-1))
+            lo_b = o_num[:_FM8_NUM_LEGAL_BUCKETS] / o_den[:_FM8_NUM_LEGAL_BUCKETS].clamp(min=1.0)
+            ao_b = (o_den[:_FM8_NUM_LEGAL_BUCKETS] > 0.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task("obs_physics", lo_b, ao_b)
+
+        # 4) MAE-Fin zero-sync GPU causal block mask & reconstruction (ERA_ABSENT never masked!)
+        if self.config.mae_mask_ratio > 0.0:
+            blk = int(self.config.mae_block_size)
+            n_blk = (f_dim + blk - 1) // blk
+            u_blk = torch.rand((n, n_blk), device=dev, dtype=torch.float32)
+            blk_m = (u_blk < float(self.config.mae_mask_ratio)).repeat_interleave(blk, dim=1)[
+                :, :f_dim
+            ]
+            mae_m = blk_m & c_act
+            tok = self.mae_head.mask_token.expand_as(x_ctx)
+            x_masked = torch.where(mae_m, tok, x_ctx)
+            with strict_ieee_zero_sync_context():
+                z_masked = self.jepa.context_encoder(x_masked)
+                if self.recipe.preserve_unit_norm_so2:
+                    z_masked = project_so2_unit_pairs_fp64(z_masked, zero_sync=True).to(
+                        dtype=torch.float32
+                    )
+                x_rec = self.mae_head.decoder(z_masked)
+            if pw_clean_2d is not None:
+                # Double-where before scaling: ERA_ABSENT NaN weights never yield 0*NaN (P1-7).
+                mf = torch.where(mae_m, pw_clean_2d, torch.zeros_like(pw_clean_2d))
+            else:
+                mf = mae_m.to(dtype=torch.float32)
+            mae_el = torch.where(mae_m, _huber_row_f32(x_rec, x_ctx.detach()), zeros_in)
+            m_num_leg = bkt_oh_t @ (mae_el * mf).sum(dim=-1)
+            m_den_leg = bkt_oh_t @ mf.sum(dim=-1)
+            lm_b = m_num_leg / m_den_leg.clamp(min=1e-12)
+            am_b = (m_den_leg > 0.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task("mae_fin", lm_b, am_b)
+
+        # 4B) Optional P1-11 multimodal SSL channels (zero-sync static-shape EraTag >= 0 gating!)
+        for task_nm, dim_attr, feat_attr, _era_attr in _MULTIMODAL_CHANNEL_SPECS:
+            if int(getattr(self.config, dim_attr)) <= 0:
+                continue
+            ft = getattr(batch, feat_attr)
+            if ft is None:
+                continue
+            m_act = mm_era_ok_map[task_nm] & row_has_ctx.unsqueeze(-1)
+            ft_safe = torch.where(m_act, ft, torch.zeros_like(ft))
+            mp = self.mm_heads[task_nm](z_bridged)
+            mmf = m_act.to(dtype=torch.float32)
+            mm_num = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+            mm_den = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.float32, device=dev)
+            mm_num.scatter_add_(0, bkt_ctx, (_huber_row_f32(mp, ft_safe) * mmf).sum(dim=-1))
+            mm_den.scatter_add_(0, bkt_ctx, mmf.sum(dim=-1))
+            lmm_b = mm_num[:_FM8_NUM_LEGAL_BUCKETS] / mm_den[:_FM8_NUM_LEGAL_BUCKETS].clamp(min=1.0)
+            amm_b = (mm_den[:_FM8_NUM_LEGAL_BUCKETS] > 0.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task(task_nm, lmm_b, amm_b)
+
+        # 5) Family-specific zero-sync auxiliary losses
+        if (
+            self.config.family_id == "F1"
+            and self.f1_k_proj is not None
+            and self.f1_v_proj is not None
+        ):
+            inv_d = 1.0 / float(lat_d)
+            wk, wv = self.f1_k_proj.weight, self.f1_v_proj.weight
+            gk = (wk.transpose(0, 1) @ wk) / (wk * wk).sum().clamp(min=1e-12)
+            gv = (wv.transpose(0, 1) @ wv) / (wv * wv).sum().clamp(min=1e-12)
+            lk_o = (gk.pow(2).sum() - (2.0 * inv_d) * gk.diagonal().sum() + inv_d).clamp(min=0.0)
+            lv_o = (gv.pow(2).sum() - (2.0 * inv_d) * gv.diagonal().sum() + inv_d).clamp(min=0.0)
+            l_ortho = 0.5 * (lk_o + lv_o)
+            any_j = (leg_has_jepa.sum() > 0.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task("f1_mem_ortho", l_ortho, any_j)
+        elif self.config.family_id == "F2":
+            mp2 = leg_mean_z.view(_FM8_NUM_LEGAL_BUCKETS, lat_d // 2, 2)
+            l_disp_b = mp2.pow(2).sum(dim=-1).mean(dim=-1)
+            total = total + _combine_bucket_task("f2_so2_dispersion", l_disp_b, leg_has_two)
+        elif (
+            self.config.family_id == "F3"
+            and self.f3_self_proj is not None
+            and self.f3_factor_proj is not None
+        ):
+            # Exact (fm8_partition_id, context_ts_ns) scoped leave-one-out centroid (zero cross-ts
+            # lookahead, exact zero diagonal dc_i/dz_i == 0, non-detached c_loo matching forward(),
+            # deterministic pure-IEEE SGEMM, 0 host syncs! P1-3).
+            if ctx_ts_i64 is None:
+                raise ValueError(
+                    "F3 forward_zero_sync requires batch.context_ts_ns for causal "
+                    "same-timestamp LOO scoping"
+                )
+            row_jepa_f3 = row_jepa & (ctx_ts_i64 != PADDING_TS_NS) & (ctx_ts_i64 != INT64_MIN)
+            zb_safe = torch.where(row_jepa_f3.unsqueeze(-1), z_bridged, torch.zeros_like(z_bridged))
+            if n <= 2048:
+                same_grp = (
+                    (bkt_jepa[:, None] == bkt_jepa[None, :])
+                    & (ctx_ts_i64[:, None] == ctx_ts_i64[None, :])
+                    & row_jepa_f3[:, None]
+                    & row_jepa_f3[None, :]
+                )
+                off_diag = ~torch.eye(n, dtype=torch.bool, device=dev)
+                loo_w = (same_grp & off_diag).to(dtype=torch.float32)
+                cnt_others = loo_w.sum(dim=-1)
+                c_loo = (loo_w @ zb_safe) / cnt_others.clamp(min=1.0).unsqueeze(-1)
+            else:
+                cnt_parts: list[Tensor] = []
+                c_parts: list[Tensor] = []
+                row_idx_all = torch.arange(n, dtype=torch.int64, device=dev)
+                for s0 in range(0, n, 1024):
+                    s1 = min(n, s0 + 1024)
+                    r_blk = row_idx_all[s0:s1]
+                    sg = (
+                        (bkt_jepa[s0:s1, None] == bkt_jepa[None, :])
+                        & (ctx_ts_i64[s0:s1, None] == ctx_ts_i64[None, :])
+                        & row_jepa_f3[s0:s1, None]
+                        & row_jepa_f3[None, :]
+                        & (r_blk[:, None] != row_idx_all[None, :])
+                    ).to(dtype=torch.float32)
+                    co = sg.sum(dim=-1)
+                    cnt_parts.append(co)
+                    c_parts.append((sg @ zb_safe) / co.clamp(min=1.0).unsqueeze(-1))
+                cnt_others = torch.cat(cnt_parts, dim=0)
+                c_loo = torch.cat(c_parts, dim=0)
+            has_loo = row_jepa_f3 & (cnt_others >= 1.0)
+            pred_loo = self.f3_self_proj(zb_safe) + self.f3_factor_proj(c_loo)
+            r_loo = _huber_row_f32(pred_loo, z_tgt.detach()).mean(dim=-1)
+            hl_f = has_loo.to(dtype=torch.float32)
+            l_num_leg = bj_oh_t @ torch.where(has_loo, r_loo, torch.zeros_like(r_loo))
+            l_den_leg = bj_oh_t @ hl_f
+            ll_b = l_num_leg / l_den_leg.clamp(min=1.0)
+            al_b = (l_den_leg >= 2.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task("f3_loo_mc_jepa", ll_b, al_b)
+        elif (
+            self.config.family_id == "F4"
+            and self.f4_tool_router is not None
+            and self.f4_contractive_core is not None
+        ):
+            rl = self.f4_tool_router(z_bridged)
+            rp = torch.softmax(rl, dim=-1)
+            nt = int(self.config.num_tools)
+            log_nt = math.log(float(nt))
+            mp_b = (bkt_oh_t @ (rp * ctx_f)) / leg_cnt_ctx.clamp(min=1.0).unsqueeze(-1)
+            ent_b = -(mp_b * torch.log(mp_b.clamp(min=1e-15))).sum(dim=-1)
+            kl_b = (log_nt - ent_b).clamp(min=0.0)
+            h_norm_b = (ent_b / log_nt).clamp(0.0, 1.0)
+            hinge_b = F.relu(float(self.config.f4_min_entropy_ratio) - h_norm_b).pow(2)
+            r_loss_b = F.relu(kl_b - float(self.config.f4_kl_tolerance)) + hinge_b
+            total = total + _combine_bucket_task("f4_router_kl", r_loss_b, leg_has_ctx)
+            wc = self.f4_contractive_core.weight
+            # Deterministic 4-step power iteration for spectral norm (no SVD host sync!)
+            u_vec = torch.ones((int(wc.shape[0]), 1), dtype=torch.float32, device=dev)
+            u_vec = u_vec / torch.linalg.vector_norm(u_vec).clamp(min=1e-12)
+            for _ in range(4):
+                v_vec = wc.transpose(0, 1) @ u_vec
+                v_vec = v_vec / torch.linalg.vector_norm(v_vec).clamp(min=1e-12)
+                u_vec = wc @ v_vec
+                u_vec = u_vec / torch.linalg.vector_norm(u_vec).clamp(min=1e-12)
+            sig_m = (u_vec.transpose(0, 1) @ (wc @ v_vec)).reshape(())
+            l_con = F.relu(sig_m - float(self.config.f4_contractive_spectral_cap)).pow(2)
+            any_c = (leg_has_ctx.sum() > 0.0).to(dtype=torch.float32)
+            total = total + _combine_bucket_task("f4_contractive", l_con, any_c)
+        elif self.config.family_id == "F5" and self.f5_quantile_head is not None:
+            raw_q = self.f5_quantile_head.proj(z_bridged).view(
+                n, self.config.num_horizons, _NUM_CANONICAL_19Q
+            )
+            q0 = raw_q[..., :1]
+            spd = F.softplus(raw_q[..., 1:])
+            sref = (q0.abs() + torch.cumsum(spd, dim=-1)).detach().clamp(min=1.0)
+            q_pred = torch.cat([q0, q0 + torch.cumsum(spd + 1e-6 * sref, dim=-1)], dim=-1)
+            if batch.f5_quantile_targets is not None and f5_q_era_ok is not None:
+                qt = batch.f5_quantile_targets
+                qa = f5_q_era_ok & row_has_ctx.unsqueeze(-1)
+                qt_safe = torch.where(qa, qt, torch.zeros_like(qt))
+                if self.config.use_k3_crps_on_cuda and dev.type == "cuda":
+                    from mars_titan.v15.kernels.triton_v15_decision_kernels import (
+                        fused_crps_mix_fz0_loss_fp32,
+                    )
+
+                    z_nh = torch.zeros_like(qt_safe)
+                    # Matches quantile_crps_pinball_loss_fp64 default fz0_c0=2.0 -> fz0_l_min=-1.0.
+                    pb_q = fused_crps_mix_fz0_loss_fp32(
+                        q_pred,
+                        z_nh,
+                        z_nh,
+                        qt_safe,
+                        fz0_weight=float(self.config.f5_fz0_weight),
+                        fz0_l_min=-1.0,
+                        reduction="none",
+                        check_finite=False,
+                    )
+                else:
+                    taus_f = self._taus_19q_f32
+                    w_f = self._weights_19q_norm_f32
+                    err_q = qt_safe.unsqueeze(-1) - q_pred
+                    pb_q = 2.0 * (torch.maximum(taus_f * err_q, (taus_f - 1.0) * err_q) * w_f).sum(
+                        dim=-1
+                    )
+                qf = qa.to(dtype=torch.float32)
+                pb_masked = torch.where(qa, pb_q, torch.zeros_like(pb_q))
+                q_num_leg = bkt_oh_t @ pb_masked.sum(dim=-1)
+                q_den_leg = bkt_oh_t @ qf.sum(dim=-1)
+                lq_b = q_num_leg / q_den_leg.clamp(min=1.0)
+                aq_b = (q_den_leg > 0.0).to(dtype=torch.float32)
+                total = total + _combine_bucket_task("f5_crps_quantiles", lq_b, aq_b)
+            if batch.b1_teacher_oof_pred is not None and b1_era_ok is not None:
+                bt = batch.b1_teacher_oof_pred
+                ba_raw = b1_era_ok & row_has_ctx.unsqueeze(-1)
+                ba = ba_raw & (~b1_mat_bad_all).unsqueeze(-1)
+                bt_safe = torch.where(ba, bt, torch.zeros_like(bt))
+                q_med = q_pred[..., _MEDIAN_19Q_IDX]
+                bf = ba.to(dtype=torch.float32)
+                b_el = torch.where(ba, _huber_row_f32(q_med, bt_safe), torch.zeros_like(bt_safe))
+                b_num_leg = bkt_oh_t @ b_el.sum(dim=-1)
+                b_den_leg = bkt_oh_t @ bf.sum(dim=-1)
+                lb_b = b_num_leg / b_den_leg.clamp(min=1.0)
+                ab_b = (b_den_leg > 0.0).to(dtype=torch.float32)
+                total = total + _combine_bucket_task("f5_b1_distill", lb_b, ab_b)
+
+        return (
+            total,
+            torch.where(row_has_ctx.unsqueeze(-1), z_ctx, torch.zeros_like(z_ctx)),
+            torch.where(row_has_ctx.unsqueeze(-1), z_pred, torch.zeros_like(z_pred)),
+            torch.where(row_has_tgt.unsqueeze(-1), z_tgt, torch.zeros_like(z_tgt)),
+        )
+
+    def train_step_zero_sync(
+        self,
+        batch: PretrainWorldModelBatch,
+        optimizer: torch.optim.Optimizer,
+        *,
+        step: int = 0,
+        total_steps: int = 1,
+        base_lr: float = 1e-4,
+        warmup_frac: float | None = None,
+        decay_frac: float | None = None,
+        min_lr_ratio: float | None = None,
+        decay_style: Literal["linear", "cosine", "sqrt"] = "linear",
+        max_grad_norm: float = 1.0,
+        fault_flag_i32: Tensor | None = None,
+        lr_tensor: Tensor | None = None,
+        ema_alpha_hi: float | Tensor | None = None,
+        ema_alpha_lo: float | Tensor | None = None,
+        validate_knobs: bool = True,
+        batch_max_train_ts_t: Tensor | None = None,
+    ) -> PretrainZeroSyncStepResult:
+        """Zero-host-sync GPU training step (``0`` CUDA syncs, ``CUDAGraph``-capturable, CX-W2-01).
+
+        Executes vectorized ``FM-8`` forward, strict ``#1934`` backward, ``_foreach`` global
+        gradient norm clip, branchless fault-guarded ``optimizer.step()`` + ``clamp_log_vars_()``
+        (``P0-1``: bit-exact rollback of weights, balancer log-vars, optimizer state, and EMA
+        buffers on any ``NaN``/``Inf``/seal/maturity/negative-weight fault!), Kahan ``(hi, lo)``
+        ``_foreach`` compensated EMA (``CX-W2-08``), and single device-side ``fault_flag_i32``
+        bitmask accumulation without a single ``.item()`` / ``cuStreamSynchronize`` stall.
+        """
+        val_k = _require_strict_bool(validate_knobs, "validate_knobs")
+        if not isinstance(batch, PretrainWorldModelBatch):
+            raise TypeError(f"batch must be PretrainWorldModelBatch, got {type(batch).__name__}")
+        if not isinstance(batch.context_features, Tensor):
+            raise TypeError(
+                "context_features must be torch.Tensor, got "
+                f"{type(batch.context_features).__name__}"
+            )
+        dev = batch.context_features.device
+        gn_cap = _require_finite_float(
+            max_grad_norm, "max_grad_norm", min_value=0.0, strict_min=True
+        )
+        ff = (
+            torch.zeros((), dtype=torch.int32, device=dev)
+            if fault_flag_i32 is None
+            else fault_flag_i32
+        )
+        if not isinstance(ff, Tensor) or ff.dtype != torch.int32 or ff.numel() != 1:
+            raise TypeError("fault_flag_i32 must be a scalar (numel=1) torch.int32 Tensor or None")
+        if ff.device != dev:
+            raise ValueError(f"fault_flag_i32 device {ff.device} != batch device {dev}")
+        if val_k:
+            with strict_ieee_zero_sync_context(fault_flag_i32=ff):
+                assert_strict_ieee_fp32_runtime(module=self, device=dev, require_finite=False)
+
+        step_ff = torch.zeros((), dtype=torch.int32, device=dev)
+        orig_sigreg_step = self._sigreg_step_i64.detach().clone()
+        lr_val_sched: float | None = None
+        safe_lr_t: Tensor | None = None
+        if lr_tensor is None:
+            s_i = _require_strict_int(step, "step", min_value=0)
+            t_i = _require_strict_int(total_steps, "total_steps", min_value=1)
+            lr_base = _require_finite_float(base_lr, "base_lr", min_value=0.0, strict_min=True)
+            wf = self.recipe.wsd_warmup_frac if warmup_frac is None else warmup_frac
+            df = self.recipe.wsd_decay_frac if decay_frac is None else decay_frac
+            mlr = self.recipe.wsd_min_lr_ratio if min_lr_ratio is None else min_lr_ratio
+            lr_val_sched = float(
+                lr_base
+                * build_wsd_lr_multiplier(
+                    s_i,
+                    t_i,
+                    warmup_frac=wf,
+                    decay_frac=df,
+                    min_lr_ratio=mlr,
+                    decay_style=decay_style,
+                )
+            )
+        else:
+            if not isinstance(lr_tensor, Tensor) or lr_tensor.dtype != torch.float32:
+                raise TypeError("lr_tensor must be a float32 Tensor when provided")
+            if lr_tensor.device != dev or lr_tensor.numel() != 1:
+                raise ValueError(
+                    "lr_tensor must be a scalar (numel=1) float32 Tensor on the batch device"
+                )
+            for group in optimizer.param_groups:
+                if not isinstance(group["lr"], Tensor):
+                    raise TypeError(
+                        "optimizer param_groups['lr'] must be a CUDA float32 Tensor when "
+                        "passing lr_tensor for CUDAGraph-safe stepping"
+                    )
+            with torch.no_grad():
+                lr_fin = torch.isfinite(lr_tensor).reshape(())
+                lr_nonfin = ~lr_fin
+                lr_neg = lr_fin & (lr_tensor.reshape(()) < 0.0)
+                lr_bad_flag = lr_nonfin | lr_neg
+                step_ff.bitwise_or_(
+                    lr_nonfin.to(dtype=torch.int32).reshape_as(step_ff) * _FAULT_BIT_NONFINITE
+                )
+                step_ff.bitwise_or_(
+                    lr_neg.to(dtype=torch.int32).reshape_as(step_ff) * _FAULT_BIT_INVALID_LR
+                )
+                safe_lr_t = torch.where(lr_bad_flag, torch.zeros_like(lr_tensor), lr_tensor)
+
+        # Validate & run forward_zero_sync BEFORE mutating optimizer.param_groups['lr'] or
+        # calling zero_grad so host TypeError/ValueError leaves optimizer state 100% untouched
+        # (Pass-6 P2-1, 0 CUDA host syncs!).
+        try:
+            with strict_ieee_zero_sync_context(fault_flag_i32=step_ff):
+                total_loss, z_ctx, z_pred, z_tgt = self.forward_zero_sync(
+                    batch,
+                    step=step,
+                    validate_knobs=False,
+                    fault_flag_i32=step_ff,
+                    batch_max_train_ts_t=batch_max_train_ts_t,
+                )
+        except BaseException:
+            with torch.no_grad():
+                self._sigreg_step_i64.copy_(orig_sigreg_step)
+            raise
+
+        if not self.config.enabled or not total_loss.requires_grad:
+            with torch.no_grad():
+                nf_early = (~torch.isfinite(total_loss)).to(dtype=torch.int32).reshape_as(step_ff)
+                step_ff.bitwise_or_(nf_early * _FAULT_BIT_NONFINITE)
+                ff.bitwise_or_(step_ff.reshape_as(ff))
+                bad_early = (step_ff != 0).reshape(())
+                self._sigreg_step_i64.copy_(
+                    torch.where(bad_early, orig_sigreg_step, self._sigreg_step_i64)
+                )
+            return PretrainZeroSyncStepResult(
+                total_loss=total_loss.detach(),
+                grad_norm=torch.zeros((), dtype=torch.float32, device=dev),
+                fault_flag_i32=ff.detach(),
+                context_latents=z_ctx.detach(),
+                predicted_latents=z_pred.detach(),
+                target_latents=z_tgt.detach(),
+            )
+
+        saved_shared_lrs: list[tuple[Tensor, Tensor]] = []
+        saved_float_lrs: list[tuple[dict[str, Any], Any]] = []
+        with torch.no_grad():
+            if lr_tensor is None:
+                lr_v = 0.0 if lr_val_sched is None else lr_val_sched
+                for group in optimizer.param_groups:
+                    g_lr = group["lr"]
+                    if isinstance(g_lr, Tensor):
+                        saved_shared_lrs.append((g_lr, g_lr.detach().clone()))
+                    elif bool(group.get("capturable", False)):
+                        # Promote float lr on capturable optimizer via pure on-device fill (0 H2D
+                        # syncs) so bad_step restores lr branchlessly with 0 host syncs (P2-1)!
+                        g_lr_t = torch.full((), float(g_lr), dtype=torch.float32, device=dev)
+                        group["lr"] = g_lr_t
+                        saved_shared_lrs.append((g_lr_t, g_lr_t.detach().clone()))
+                    else:
+                        saved_float_lrs.append((group, g_lr))
+                for g_lr, _orig_lr in saved_shared_lrs:
+                    g_lr.fill_(lr_v)
+                for group, _orig_fl in saved_float_lrs:
+                    group["lr"] = lr_v
+            else:
+                # Snapshot EVERY Tensor group['lr'] BEFORE copying safe_lr_t so aliased storage
+                # views (e.g., base_lr_t.view(())) AND separate group['lr'] tensors roll back
+                # bit-for-bit on any fault (P2-3, 0 host syncs!).
+                for group in optimizer.param_groups:
+                    g_lr = group["lr"]
+                    saved_shared_lrs.append((g_lr, g_lr.detach().clone()))
+                if safe_lr_t is not None:
+                    for g_lr, _orig_lr in saved_shared_lrs:
+                        g_lr.copy_(safe_lr_t.reshape_as(g_lr))
+
+        optimizer.zero_grad(set_to_none=True)
+        try:
+            with strict_ieee_zero_sync_context(fault_flag_i32=step_ff):
+                total_loss.backward()
+        except BaseException:
+            with torch.no_grad():
+                self._sigreg_step_i64.copy_(orig_sigreg_step)
+                for g_lr, orig_lr in saved_shared_lrs:
+                    g_lr.copy_(orig_lr)
+                for group, orig_fl in saved_float_lrs:
+                    group["lr"] = orig_fl
+            raise
+
+        grads = [p.grad for p in self.parameters() if p.requires_grad and p.grad is not None]
+        with torch.no_grad():
+            if grads:
+                p_norms = torch._foreach_norm(grads, 2.0)
+                total_norm = torch.linalg.vector_norm(torch.stack(list(p_norms)))
+            else:
+                total_norm = torch.zeros((), dtype=torch.float32, device=dev)
+            nf_step = (~torch.isfinite(total_loss)) | (~torch.isfinite(total_norm))
+            step_ff.bitwise_or_(
+                nf_step.to(dtype=torch.int32).reshape_as(step_ff) * _FAULT_BIT_NONFINITE
+            )
+            bad_step = (step_ff != 0).reshape(())
+            ff.bitwise_or_(step_ff.reshape_as(ff))
+
+            if grads:
+                safe_norm = torch.where(
+                    bad_step, torch.ones_like(total_norm), total_norm.clamp(min=1e-30)
+                )
+                clip_coef = torch.where(
+                    bad_step,
+                    torch.zeros_like(total_norm),
+                    (float(gn_cap) / safe_norm).clamp(max=1.0),
+                )
+                # Replace non-finite gradient entries with 0 BEFORE scaling so 0.0 * inf NEVER
+                # generates NaN inside optimizer.step() (P0-1)!
+                for g_t in grads:
+                    torch.nan_to_num_(g_t, nan=0.0, posinf=0.0, neginf=0.0)
+                torch._foreach_mul_(grads, clip_coef)
+
+            # Snapshot trainable params & materialized optimizer state tensors for bit-exact
+            # branchless rollback on bad_step (0 host syncs, 0 NaN/drifted weights, P0-1!).
+            seen_pids: set[int] = set()
+            tracked_params: list[Tensor] = []
+            for p_t in self.parameters():
+                if p_t.requires_grad and id(p_t) not in seen_pids:
+                    seen_pids.add(id(p_t))
+                    tracked_params.append(p_t)
+            for grp in optimizer.param_groups:
+                for p_t in grp["params"]:
+                    if isinstance(p_t, Tensor) and id(p_t) not in seen_pids:
+                        seen_pids.add(id(p_t))
+                        tracked_params.append(p_t)
+            saved_params = [p_t.detach().clone() for p_t in tracked_params]
+            saved_opt_state: dict[int, Tensor] = {}
+            for st_dict in optimizer.state.values():
+                if isinstance(st_dict, dict):
+                    for sv in st_dict.values():
+                        if isinstance(sv, Tensor):
+                            saved_opt_state[id(sv)] = sv.detach().clone()
+
+        optimizer.step()
+        self.balancer.clamp_log_vars_()
+
+        with torch.no_grad():
+            self._sigreg_step_i64.copy_(
+                torch.where(bad_step, orig_sigreg_step, self._sigreg_step_i64)
+            )
+            if saved_shared_lrs:
+                for g_lr, orig_lr in saved_shared_lrs:
+                    g_lr.copy_(torch.where(bad_step, orig_lr, g_lr))
+            for p_t, p_old in zip(tracked_params, saved_params, strict=True):
+                p_t.copy_(torch.where(bad_step, p_old, p_t))
+            cpu_opt_states: list[Tensor] = []
+            for st_dict in optimizer.state.values():
+                if isinstance(st_dict, dict):
+                    for sv in st_dict.values():
+                        if isinstance(sv, Tensor):
+                            if sv.device == dev:
+                                sv_old = saved_opt_state.get(id(sv))
+                                if sv_old is not None:
+                                    sv.copy_(torch.where(bad_step, sv_old, sv))
+                                else:
+                                    sv.copy_(torch.where(bad_step, torch.zeros_like(sv), sv))
+                            else:
+                                cpu_opt_states.append(sv)
+            # Default eager AdamW(capturable=False) stores step counters & float lr on CPU (P2-A /
+            # P2-1): restore them on bad_step without adding any sync to capturable=True/CUDAGraph.
+            if (cpu_opt_states or saved_float_lrs) and not (
+                dev.type == "cuda" and _is_cuda_stream_capturing()
+            ):
+                if bool(bad_step.item()):
+                    for sv in cpu_opt_states:
+                        sv_old = saved_opt_state.get(id(sv))
+                        if sv_old is not None:
+                            sv.copy_(sv_old)
+                        else:
+                            sv.zero_()
+                    for group, orig_fl in saved_float_lrs:
+                        group["lr"] = orig_fl
+
+        if ema_alpha_hi is not None and ema_alpha_lo is not None:
+            self.jepa.update_ema_target_compensated_(
+                alpha_hi=ema_alpha_hi, alpha_lo=ema_alpha_lo, skip_mask=bad_step
+            )
+        else:
+            mom = recommended_ema_momentum(
+                int(step),
+                int(total_steps),
+                base_momentum=self.jepa.base_momentum,
+                final_momentum=self.jepa.final_momentum,
+            )
+            if mom < 1.0:
+                ah, al = _split_f64_to_f32_pair(1.0 - mom)
+                self.jepa.update_ema_target_compensated_(
+                    alpha_hi=ah, alpha_lo=al, momentum_f64=mom, skip_mask=bad_step
+                )
+
+        return PretrainZeroSyncStepResult(
+            total_loss=total_loss.detach(),
+            grad_norm=total_norm.detach(),
+            fault_flag_i32=ff.detach(),
+            context_latents=z_ctx.detach(),
+            predicted_latents=z_pred.detach(),
+            target_latents=z_tgt.detach(),
+        )
+
     def train_step(
         self,
         batch: PretrainWorldModelBatch,
@@ -4024,8 +6780,77 @@ class PretrainWorldModelEngine(nn.Module):
         min_lr_ratio: float | None = None,
         decay_style: Literal["linear", "cosine", "sqrt"] = "linear",
         max_grad_norm: float = 1.0,
+        zero_sync: bool = False,
+        fault_flag_i32: Tensor | None = None,
     ) -> PretrainTrainStepResult:
         """Execute one deterministic pure-FP32 WSD + FP64-clipped optimizer + EMA target step."""
+        if _require_strict_bool(zero_sync, "zero_sync"):
+            zs = self.train_step_zero_sync(
+                batch,
+                optimizer,
+                step=step,
+                total_steps=total_steps,
+                base_lr=base_lr,
+                warmup_frac=warmup_frac,
+                decay_frac=decay_frac,
+                min_lr_ratio=min_lr_ratio,
+                decay_style=decay_style,
+                max_grad_norm=max_grad_norm,
+                fault_flag_i32=fault_flag_i32,
+            )
+            wf_z = self.recipe.wsd_warmup_frac if warmup_frac is None else warmup_frac
+            df_z = self.recipe.wsd_decay_frac if decay_frac is None else decay_frac
+            mlr_z = self.recipe.wsd_min_lr_ratio if min_lr_ratio is None else min_lr_ratio
+            lr_z = float(
+                base_lr
+                * build_wsd_lr_multiplier(
+                    step,
+                    total_steps,
+                    warmup_frac=wf_z,
+                    decay_frac=df_z,
+                    min_lr_ratio=mlr_z,
+                    decay_style=decay_style,
+                )
+            )
+            mom_z = recommended_ema_momentum(
+                step,
+                total_steps,
+                base_momentum=self.jepa.base_momentum,
+                final_momentum=self.jepa.final_momentum,
+            )
+            out_z = PretrainStepOutput(
+                total_loss=zs.total_loss,
+                raw_total_loss_fp64=0.0,
+                context_latents=zs.context_latents,
+                predicted_latents=zs.predicted_latents,
+                target_latents=zs.target_latents,
+                auxiliary_residual=torch.zeros_like(zs.context_latents),
+                observable_preds=torch.zeros(
+                    (int(zs.context_latents.shape[0]), self.config.num_observables),
+                    dtype=torch.float32,
+                    device=zs.context_latents.device,
+                ),
+                per_partition_losses={},
+                per_partition_effective_rank={},
+                effective_rank=0.0,
+                task_telemetry={},
+                per_partition_telemetry={},
+                router_probs=None,
+                router_entropy_by_partition={},
+                f4_contractive_sigma_max=None,
+                f5_quantiles=None,
+                f1_reset_count=0,
+                nonfinite_partition_ids=(),
+                enabled=bool(self.config.enabled),
+                family_id=self.config.family_id,
+            )
+            return PretrainTrainStepResult(
+                output=out_z,
+                lr_applied=lr_z,
+                ema_momentum_applied=float(mom_z),
+                grad_norm_fp64=0.0,
+                step_applied=bool(self.config.enabled),
+            )
         assert_strict_ieee_fp32_runtime(module=self)
         s_i = _require_strict_int(step, "step", min_value=0)
         t_i = _require_strict_int(total_steps, "total_steps", min_value=1)
@@ -4979,4 +7804,1383 @@ def snr_r2_ceiling_check(
         horizon_code=horizon_code,
         leakage_alarm=alarm,
         message=msg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave-2 CUDAGraph Zero-Sync Pre-Training Runner (CX-W2-01)
+# ---------------------------------------------------------------------------
+
+_BATCH_TENSOR_FIELDS: tuple[tuple[str, str], ...] = (
+    ("context_features", "f32"),
+    ("target_features", "f32"),
+    ("fm8_partition_ids", "i64"),
+    ("context_ts_ns", "i64"),
+    ("target_ts_ns", "i64"),
+    ("context_era_tags", "i8"),
+    ("target_era_tags", "i8"),
+    ("observable_targets", "f32"),
+    ("observable_era_tags", "i8"),
+    ("target_obs_ts_ns", "i64"),
+    ("row_valid_mask", "bool"),
+    ("era_reset_mask", "bool"),
+    ("f5_quantile_targets", "f32"),
+    ("f5_quantile_era_tags", "i8"),
+    ("b1_teacher_oof_pred", "f32"),
+    ("b1_teacher_matured_ts_ns", "i64"),
+    ("b1_teacher_era_tags", "i8"),
+    ("overlay_features", "f32"),
+    ("overlay_era_tags", "i8"),
+    ("candle_image_features", "f32"),
+    ("candle_image_era_tags", "i8"),
+    ("purifier_pit_weights", "f32"),
+    ("high_density_features", "f32"),
+    ("high_density_era_tags", "i8"),
+    ("intraday_1m_targets", "f32"),
+    ("intraday_1m_era_tags", "i8"),
+    ("nsf_surprise_features", "f32"),
+    ("nsf_surprise_era_tags", "i8"),
+    ("deg_neighbor_latents", "f32"),
+    ("deg_neighbor_era_tags", "i8"),
+)
+
+_BATCH_KIND_TO_DTYPE: dict[str, torch.dtype] = {
+    "f32": torch.float32,
+    "i64": torch.int64,
+    "i8": torch.int8,
+    "bool": torch.bool,
+}
+
+
+def _coerce_static_cuda_field(
+    val: Any,
+    name: str,
+    kind: str,
+    device: torch.device,
+    *,
+    validate_values: bool,
+    allow_pre_1926: bool = False,
+    allow_padding: bool = False,
+    active_mask: np.ndarray | None = None,
+) -> Tensor:
+    """Materialize a static contiguous CUDA slab with strict dtype validation."""
+    want_dtype = _BATCH_KIND_TO_DTYPE[kind]
+    ts_allow_pad = allow_padding or name == "b1_teacher_matured_ts_ns"
+    ts_act_mask = None if name == "b1_teacher_matured_ts_ns" else active_mask
+    if isinstance(val, Tensor):
+        if kind == "f32":
+            if val.dtype != torch.float32:
+                raise TypeError(
+                    f"CUDAGraph template {name} must be torch.float32 (#1934), got {val.dtype}"
+                )
+        elif kind == "i8":
+            if val.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+                raise TypeError(
+                    f"CUDAGraph template {name} must be signed integer, got {val.dtype}"
+                )
+            if validate_values:
+                validate_era_tags_i8(val.detach().cpu().numpy(), name)
+            # Saturate wider signed integer codes to [-2, +2] BEFORE int8 narrowing so values
+            # like int16(256) never wrap modulo-256 to int8(0) under validate_template=False
+            # (Pass-6 P2-2, 0 CUDA host syncs!).
+            if val.dtype != torch.int8:
+                val = val.detach().clamp(ERA_ABSENT - 1, 2)
+        elif kind == "i64":
+            if val.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+                raise TypeError(
+                    f"CUDAGraph template {name} must be signed integer, got {val.dtype}"
+                )
+            if validate_values and name == "fm8_partition_ids":
+                validate_fm8_partition_ids_i64(
+                    val.detach().cpu().numpy(), name, valid_mask=active_mask
+                )
+            elif validate_values and name.endswith("_ts_ns"):
+                validate_mode_a_timestamps_i64(
+                    val.detach().cpu().numpy(),
+                    name,
+                    allow_pre_1926=allow_pre_1926,
+                    allow_padding=ts_allow_pad,
+                    active_mask=ts_act_mask,
+                )
+        elif kind == "bool":
+            if val.dtype != torch.bool:
+                raise TypeError(f"CUDAGraph template {name} must be torch.bool, got {val.dtype}")
+        return val.detach().to(device=device, dtype=want_dtype).contiguous().clone()
+
+    if kind == "i8":
+        arr = validate_era_tags_i8(val, name)
+        return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.int8)).to(device=device)
+    if kind == "i64":
+        if name == "fm8_partition_ids":
+            arr64 = validate_fm8_partition_ids_i64(val, name, valid_mask=active_mask)
+        elif name.endswith("_ts_ns"):
+            arr64 = validate_mode_a_timestamps_i64(
+                val,
+                name,
+                allow_pre_1926=allow_pre_1926,
+                allow_padding=ts_allow_pad,
+                active_mask=ts_act_mask,
+            )
+        else:
+            arr64 = np.asarray(val, dtype=np.int64)
+        return torch.from_numpy(np.ascontiguousarray(arr64, dtype=np.int64)).to(device=device)
+    raise TypeError(f"CUDAGraph template {name} must be a Tensor, got {type(val).__name__}")
+
+
+class PretrainCUDAGraphRunner:
+    """Static-shape ``torch.cuda.CUDAGraph`` driver for zero-sync GPU SSL steps (``CX-W2-01``).
+
+    Pre-allocates contiguous static CUDA buffers matching ``template_batch`` (including any
+    optional Wave-2 ``P1-11`` multimodal channels and tri-state ``int8`` ``EraTag`` masks),
+    precomputes exact GPU WSD learning-rate and cosine EMA ``(alpha_hi, alpha_lo)`` double-single
+    schedule tables, captures ``engine.train_step_zero_sync`` on a dedicated side stream with
+    ``AdamW(..., capturable=True, fused=True)``, and replays every subsequent step with
+    **zero** CUDA host synchronizations.
+
+    By default ``restore_initial_state=True`` snapshots and restores ``engine`` parameters,
+    buffers (including Kahan ``_ema_lo_*`` compensation buffers), and zeros newly-created
+    optimizer state tensors in-place after warmup+capture so captured CUDA pointers remain valid
+    while step ``0`` starts cleanly from the caller's initial weights.
+    """
+
+    def __init__(
+        self,
+        engine: PretrainWorldModelEngine,
+        template_batch: PretrainWorldModelBatch,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+        total_steps: int = 1000,
+        base_lr: float = 1e-4,
+        weight_decay: float = 0.01,
+        max_grad_norm: float = 1.0,
+        warmup_frac: float | None = None,
+        decay_frac: float | None = None,
+        min_lr_ratio: float | None = None,
+        decay_style: Literal["linear", "cosine", "sqrt"] = "linear",
+        warmup_iters: int = 3,
+        pool: tuple[int, int] | None = None,
+        validate_template: bool = True,
+        restore_initial_state: bool = True,
+    ) -> None:
+        if not isinstance(engine, PretrainWorldModelEngine):
+            raise TypeError(
+                f"engine must be a PretrainWorldModelEngine, got {type(engine).__name__}"
+            )
+        if not isinstance(template_batch, PretrainWorldModelBatch):
+            raise TypeError(
+                "template_batch must be PretrainWorldModelBatch, "
+                f"got {type(template_batch).__name__}"
+            )
+        if not isinstance(template_batch.context_features, Tensor):
+            raise TypeError("template_batch.context_features must be a CUDA float32 Tensor")
+        dev = template_batch.context_features.device
+        if dev.type != "cuda":
+            raise ValueError(f"PretrainCUDAGraphRunner requires a CUDA device, got {dev}")
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for PretrainCUDAGraphRunner")
+
+        for p_nm, p_t in engine.named_parameters():
+            if p_t.device != dev:
+                raise ValueError(f"engine parameter {p_nm!r} is on {p_t.device}, expected {dev}")
+        for b_nm, b_t in engine.named_buffers():
+            if b_t.device != dev:
+                raise ValueError(f"engine buffer {b_nm!r} is on {b_t.device}, expected {dev}")
+
+        t_steps = _require_strict_int(total_steps, "total_steps", min_value=1)
+        lr_base = _require_finite_float(base_lr, "base_lr", min_value=0.0, strict_min=True)
+        wd = _require_finite_float(weight_decay, "weight_decay", min_value=0.0)
+        gn_cap = _require_finite_float(
+            max_grad_norm, "max_grad_norm", min_value=0.0, strict_min=True
+        )
+        w_iters = _require_strict_int(warmup_iters, "warmup_iters", min_value=2)
+        val_tpl = _require_strict_bool(validate_template, "validate_template")
+        restore_init = _require_strict_bool(restore_initial_state, "restore_initial_state")
+        h_slot = _require_strict_int(
+            template_batch.horizon_slot,
+            "template_batch.horizon_slot",
+            min_value=0,
+            max_value=engine.config.num_horizons - 1,
+        )
+
+        # Fail-closed #1934 verification prior to stream capture (never mutates global knobs).
+        assert_strict_ieee_fp32_runtime(module=engine, device=dev, require_finite=True)
+
+        self.engine = engine
+        self.device = dev
+        self.total_steps = t_steps
+        self.base_lr = lr_base
+        self.max_grad_norm = gn_cap
+        self.horizon_slot = h_slot
+        self._step_cursor = 0
+
+        # Allocate static input slabs matching every non-None field on template_batch.
+        b_max_tpl_val: int = SEAL_CUTOFF_TS_NS - 1
+        self._has_obs_targets: bool = template_batch.observable_targets is not None
+        if template_batch.batch_max_train_ts_ns is not None:
+            b_max_arr = validate_mode_a_timestamps_i64(
+                [template_batch.batch_max_train_ts_ns],
+                "template_batch.batch_max_train_ts_ns",
+                allow_pre_1926=engine.config.allow_pre_1926,
+            )
+            b_max_tpl_val = int(b_max_arr[0])
+        elif self._has_obs_targets:
+            raise ValueError(
+                "OBSERVABLE_MATURITY_VIOLATION: template_batch.batch_max_train_ts_ns is required "
+                "when observable_targets is provided"
+            )
+        self._batch_max_train_ts_slot = torch.full((), b_max_tpl_val, dtype=torch.int64, device=dev)
+        static_fields: dict[str, Any] = {
+            "horizon_slot": h_slot,
+            "batch_max_train_ts_ns": template_batch.batch_max_train_ts_ns,
+            "step": 0,
+        }
+        tpl_rv_np: np.ndarray | None = None
+        if template_batch.row_valid_mask is not None:
+            tpl_rv_np = _validate_bool_mask_1d(
+                template_batch.row_valid_mask,
+                "template_batch.row_valid_mask",
+                expected_len=int(template_batch.context_features.shape[0]),
+            )
+        present_specs: list[tuple[str, torch.Size, torch.dtype]] = []
+        for field_name, kind in _BATCH_TENSOR_FIELDS:
+            raw_val = getattr(template_batch, field_name)
+            if raw_val is None:
+                static_fields[field_name] = None
+                continue
+            slab = _coerce_static_cuda_field(
+                raw_val,
+                field_name,
+                kind,
+                dev,
+                validate_values=val_tpl,
+                allow_pre_1926=engine.config.allow_pre_1926,
+                allow_padding=(tpl_rv_np is not None),
+                active_mask=tpl_rv_np,
+            )
+            static_fields[field_name] = slab
+            present_specs.append((field_name, slab.shape, slab.dtype))
+        self._static_batch = PretrainWorldModelBatch(**static_fields)
+        self._present_specs: tuple[tuple[str, torch.Size, torch.dtype], ...] = tuple(present_specs)
+        self._present_names: frozenset[str] = frozenset(nm for nm, _, _ in present_specs)
+
+        # Precompute exact WSD LR & cosine EMA (alpha_hi, alpha_lo) schedule tables in FP64.
+        wf = engine.recipe.wsd_warmup_frac if warmup_frac is None else warmup_frac
+        df = engine.recipe.wsd_decay_frac if decay_frac is None else decay_frac
+        mlr = engine.recipe.wsd_min_lr_ratio if min_lr_ratio is None else min_lr_ratio
+        lr_vals = np.empty((t_steps,), dtype=np.float32)
+        ah_vals = np.empty((t_steps,), dtype=np.float32)
+        al_vals = np.empty((t_steps,), dtype=np.float32)
+        for s_idx in range(t_steps):
+            mult = build_wsd_lr_multiplier(
+                s_idx,
+                t_steps,
+                warmup_frac=wf,
+                decay_frac=df,
+                min_lr_ratio=mlr,
+                decay_style=decay_style,
+            )
+            lr_vals[s_idx] = np.float32(lr_base * float(mult))
+            mom = recommended_ema_momentum(
+                s_idx,
+                t_steps,
+                base_momentum=engine.jepa.base_momentum,
+                final_momentum=engine.jepa.final_momentum,
+            )
+            ah_f, al_f = _split_f64_to_f32_pair(max(0.0, 1.0 - float(mom)))
+            ah_vals[s_idx] = np.float32(ah_f)
+            al_vals[s_idx] = np.float32(al_f)
+
+        self._lr_table = torch.from_numpy(lr_vals).to(device=dev)
+        self._ema_alpha_hi_table = torch.from_numpy(ah_vals).to(device=dev)
+        self._ema_alpha_lo_table = torch.from_numpy(al_vals).to(device=dev)
+        self._lr_slot = self._lr_table[0].clone()
+        self._ema_alpha_hi_slot = self._ema_alpha_hi_table[0].clone()
+        self._ema_alpha_lo_slot = self._ema_alpha_lo_table[0].clone()
+        self.fault_flag_i32 = torch.zeros((), dtype=torch.int32, device=dev)
+
+        owned_optimizer = optimizer is None
+        opt_lr_snap: list[tuple[Tensor, Tensor]] = []
+        caller_float_lr_snap: list[tuple[dict[str, Any], Any]] = []
+        if optimizer is None:
+            trainable = [p for p in engine.parameters() if p.requires_grad]
+            # Keep group['lr'] distinct from staging self._lr_slot so step() never mutates
+            # optimizer.param_groups['lr'] before bad_step rollback inside the graph (Pass-5 P2-1).
+            self.optimizer: torch.optim.Optimizer = torch.optim.AdamW(
+                trainable,
+                lr=self._lr_slot.clone(),
+                weight_decay=wd,
+                capturable=True,
+                fused=True,
+            )
+            if restore_init:
+                with torch.no_grad():
+                    for group in self.optimizer.param_groups:
+                        g_lr = group["lr"]
+                        if isinstance(g_lr, Tensor):
+                            opt_lr_snap.append((g_lr, g_lr.detach().clone()))
+        else:
+            if not isinstance(optimizer, torch.optim.Optimizer):
+                raise TypeError(
+                    "optimizer must be torch.optim.Optimizer or None, "
+                    f"got {type(optimizer).__name__}"
+                )
+            for g_idx, group in enumerate(optimizer.param_groups):
+                if "capturable" in group and not bool(group["capturable"]):
+                    raise ValueError(
+                        f"optimizer.param_groups[{g_idx}] must have capturable=True for CUDAGraph"
+                    )
+                g_lr = group["lr"]
+                if isinstance(g_lr, Tensor):
+                    if g_lr.dtype != torch.float32 or g_lr.device != dev or g_lr.numel() != 1:
+                        raise ValueError(
+                            f"optimizer.param_groups[{g_idx}]['lr'] tensor must be scalar float32 "
+                            f"on {dev}"
+                        )
+            # Pass 1: Snapshot ALL caller Tensor/float LRs BEFORE mutating ANY group['lr'] so
+            # multi-param_group optimizers sharing or aliasing a single LR tensor (e.g.
+            # decay/no_decay or lr_t.view(())) never clobber earlier snapshots (Pass-7 P2-2).
+            with torch.no_grad():
+                for group in optimizer.param_groups:
+                    g_lr = group["lr"]
+                    if isinstance(g_lr, Tensor):
+                        opt_lr_snap.append((g_lr, g_lr.detach().clone()))
+                    else:
+                        caller_float_lr_snap.append((group, g_lr))
+                # Pass 2: Initialize all param_groups to self._lr_slot for warmup/capture.
+                for group in optimizer.param_groups:
+                    g_lr = group["lr"]
+                    if isinstance(g_lr, Tensor):
+                        g_lr.copy_(self._lr_slot.reshape_as(g_lr))
+                    else:
+                        orig_fl = float(g_lr)
+                        new_lr_t = self._lr_slot.clone()
+                        group["lr"] = new_lr_t
+                        orig_t = (
+                            torch.full((), orig_fl, dtype=torch.float32, device=dev)
+                            if math.isfinite(orig_fl) and orig_fl >= 0.0
+                            else new_lr_t.detach().clone()
+                        )
+                        opt_lr_snap.append((new_lr_t, orig_t))
+            self.optimizer = optimizer
+
+        # Snapshot initial parameter, buffer & optimizer state so warmup+capture do not drift
+        # either owned OR caller-supplied optimizer state under restore_initial_state=True (P2-6).
+        param_snap: list[Tensor] = []
+        buf_snap: list[Tensor] = []
+        opt_tensor_snap: dict[tuple[int, Any], Tensor] = {}
+        opt_scalar_snap: dict[tuple[int, Any], Any] = {}
+        if restore_init:
+            with torch.no_grad():
+                param_snap = [p.detach().clone() for p in engine.parameters()]
+                buf_snap = [b.detach().clone() for b in engine.buffers()]
+                for p_key, st in self.optimizer.state.items():
+                    if isinstance(st, dict):
+                        pk_id = id(p_key)
+                        for sk, sv in st.items():
+                            if isinstance(sv, Tensor):
+                                opt_tensor_snap[(pk_id, sk)] = sv.detach().clone()
+                            else:
+                                opt_scalar_snap[(pk_id, sk)] = sv
+        del owned_optimizer
+
+        def _restore_initial_snapshot(*, restore_float_types: bool = False) -> None:
+            with torch.no_grad():
+                if param_snap:
+                    for p_dst, p_src in zip(engine.parameters(), param_snap, strict=True):
+                        p_dst.copy_(p_src)
+                if buf_snap:
+                    for b_dst, b_src in zip(engine.buffers(), buf_snap, strict=True):
+                        b_dst.copy_(b_src)
+                if restore_init:
+                    for p_key, st in self.optimizer.state.items():
+                        if isinstance(st, dict):
+                            pk_id = id(p_key)
+                            for sk, sv in list(st.items()):
+                                if isinstance(sv, Tensor):
+                                    snap_t = opt_tensor_snap.get((pk_id, sk))
+                                    if snap_t is not None:
+                                        sv.copy_(snap_t)
+                                    else:
+                                        sv.zero_()
+                                elif (pk_id, sk) in opt_scalar_snap:
+                                    st[sk] = opt_scalar_snap[(pk_id, sk)]
+                for g_lr_dst, g_lr_src in opt_lr_snap:
+                    g_lr_dst.copy_(g_lr_src)
+                if restore_float_types:
+                    for grp, orig_fl in caller_float_lr_snap:
+                        grp["lr"] = orig_fl
+                self.fault_flag_i32.zero_()
+
+        # Side-stream warmup materializes optimizer state & cuBLAS workspaces before capture.
+        capture_stream = torch.cuda.Stream(device=dev)
+        capture_stream.wait_stream(torch.cuda.current_stream(device=dev))
+        try:
+            with torch.cuda.stream(capture_stream):
+                for _ in range(w_iters):
+                    self.engine.train_step_zero_sync(
+                        self._static_batch,
+                        self.optimizer,
+                        step=0,
+                        total_steps=self.total_steps,
+                        max_grad_norm=self.max_grad_norm,
+                        fault_flag_i32=self.fault_flag_i32,
+                        lr_tensor=self._lr_slot,
+                        ema_alpha_hi=self._ema_alpha_hi_slot,
+                        ema_alpha_lo=self._ema_alpha_lo_slot,
+                        validate_knobs=False,
+                        batch_max_train_ts_t=self._batch_max_train_ts_slot,
+                    )
+                self.fault_flag_i32.zero_()
+            torch.cuda.current_stream(device=dev).wait_stream(capture_stream)
+            torch.cuda.synchronize(device=dev)
+
+            # Record the single-graph training step on capture_stream.
+            self._graph = torch.cuda.CUDAGraph()
+            self._static_out: PretrainZeroSyncStepResult
+            with torch.cuda.graph(self._graph, pool=pool, stream=capture_stream):
+                self._static_out = self.engine.train_step_zero_sync(
+                    self._static_batch,
+                    self.optimizer,
+                    step=0,
+                    total_steps=self.total_steps,
+                    max_grad_norm=self.max_grad_norm,
+                    fault_flag_i32=self.fault_flag_i32,
+                    lr_tensor=self._lr_slot,
+                    ema_alpha_hi=self._ema_alpha_hi_slot,
+                    ema_alpha_lo=self._ema_alpha_lo_slot,
+                    validate_knobs=False,
+                    batch_max_train_ts_t=self._batch_max_train_ts_slot,
+                )
+            torch.cuda.current_stream(device=dev).wait_stream(capture_stream)
+        except BaseException:
+            torch.cuda.current_stream(device=dev).wait_stream(capture_stream)
+            torch.cuda.synchronize(device=dev)
+            _restore_initial_snapshot(restore_float_types=True)
+            raise
+
+        if restore_init:
+            _restore_initial_snapshot(restore_float_types=False)
+        torch.cuda.synchronize(device=dev)
+
+    @property
+    def static_batch(self) -> PretrainWorldModelBatch:
+        """Read-only accessor for the static CUDA input slabs bound to the captured graph."""
+        return self._static_batch
+
+    @property
+    def step_cursor(self) -> int:
+        """Current internal step counter incremented when ``step(step=None)`` is called."""
+        return self._step_cursor
+
+    def copy_batch_into_static_(self, batch: PretrainWorldModelBatch) -> None:
+        """Copy ``batch`` tensors asynchronously into static CUDA slabs (zero host syncs)."""
+        if not isinstance(batch, PretrainWorldModelBatch):
+            raise TypeError(f"batch must be PretrainWorldModelBatch, got {type(batch).__name__}")
+        h_in = _require_strict_int(batch.horizon_slot, "batch.horizon_slot", min_value=0)
+        if h_in != self.horizon_slot:
+            raise ValueError(
+                f"batch.horizon_slot={h_in} does not match captured "
+                f"horizon_slot={self.horizon_slot}"
+            )
+        if batch.batch_max_train_ts_ns is not None:
+            b_max_arr = validate_mode_a_timestamps_i64(
+                [batch.batch_max_train_ts_ns],
+                "batch.batch_max_train_ts_ns",
+                allow_pre_1926=self.engine.config.allow_pre_1926,
+            )
+            b_max_next = int(b_max_arr[0])
+        elif self._has_obs_targets:
+            raise ValueError(
+                "OBSERVABLE_MATURITY_VIOLATION: batch.batch_max_train_ts_ns is required "
+                "when observable_targets is present"
+            )
+        else:
+            b_max_next = SEAL_CUTOFF_TS_NS - 1
+        # Validate ALL fields atomically before mutating _batch_max_train_ts_slot or any static
+        # slab so a bad device/shape/dtype never leaves partially overwritten slabs (Pass-5 P2-2).
+        for field_name, _kind in _BATCH_TENSOR_FIELDS:
+            src = getattr(batch, field_name)
+            if field_name not in self._present_names:
+                if src is not None:
+                    raise ValueError(
+                        f"batch supplies field {field_name!r} that was None at CUDAGraph capture"
+                    )
+                continue
+        validated_copies: list[tuple[Tensor, Tensor]] = []
+        for field_name, want_shape, want_dtype in self._present_specs:
+            src = getattr(batch, field_name)
+            if not isinstance(src, Tensor):
+                raise TypeError(
+                    f"batch.{field_name} must be a Tensor matching captured static slab, "
+                    f"got {type(src).__name__}"
+                )
+            if src.device != self.device:
+                raise ValueError(
+                    f"batch.{field_name} device {src.device} != captured {self.device}"
+                )
+            if src.shape != want_shape:
+                raise ValueError(
+                    f"batch.{field_name} shape {tuple(src.shape)} != captured {tuple(want_shape)}"
+                )
+            if src.dtype != want_dtype:
+                raise TypeError(f"batch.{field_name} dtype {src.dtype} != captured {want_dtype}")
+            dst: Tensor = getattr(self._static_batch, field_name)
+            if dst is not src:
+                validated_copies.append((dst, src))
+        with torch.no_grad():
+            self._batch_max_train_ts_slot.fill_(b_max_next)
+            for dst, src in validated_copies:
+                dst.copy_(src, non_blocking=True)
+
+    def step(
+        self,
+        batch: PretrainWorldModelBatch | None = None,
+        *,
+        step: int | None = None,
+        check_fault: bool = False,
+        validate_knobs: bool = True,
+    ) -> PretrainZeroSyncStepResult:
+        """Replay the captured CUDA graph step with **0** host synchronizations.
+
+        Set ``check_fault=True`` only on amortized telemetry steps (e.g. every 50–100 steps) to
+        read ``fault_flag_i32`` back to host and raise ``FloatingPointError`` if any prior step
+        recorded a non-finite loss or gradient norm.
+        """
+        val_k = _require_strict_bool(validate_knobs, "validate_knobs")
+        if val_k:
+            assert_strict_ieee_fp32_runtime(device=self.device, require_finite=False)
+        chk_f = _require_strict_bool(check_fault, "check_fault")
+
+        prev_cursor = self._step_cursor
+        if step is None:
+            s_idx = prev_cursor
+        else:
+            s_idx = _require_strict_int(step, "step", min_value=0)
+        tbl_idx = s_idx if s_idx < self.total_steps else (self.total_steps - 1)
+
+        if batch is not None:
+            self.copy_batch_into_static_(batch)
+        with torch.no_grad():
+            self._lr_slot.copy_(self._lr_table[tbl_idx])
+            self._ema_alpha_hi_slot.copy_(self._ema_alpha_hi_table[tbl_idx])
+            self._ema_alpha_lo_slot.copy_(self._ema_alpha_lo_table[tbl_idx])
+
+        self._step_cursor = s_idx + 1
+        self._graph.replay()
+
+        if chk_f:
+            flag_val = int(self.fault_flag_i32.item())
+            if flag_val != 0:
+                self._step_cursor = prev_cursor
+                if flag_val & _FAULT_BIT_SEAL_VIOLATION:
+                    raise SealViolationError(
+                        f"CUDAGraph pre-training step recorded Mode-A SEAL_CUTOFF_TS_NS "
+                        f"violation (fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_ILLEGAL_FM8:
+                    raise ValueError(
+                        f"ILLEGAL_FM8_PARTITION_ID in CUDAGraph pre-training step "
+                        f"(fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_ILLEGAL_ERATAG:
+                    raise ValueError(
+                        f"Illegal EraTag value outside {{-1, 0, +1}} in CUDAGraph pre-training "
+                        f"step (fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_B1_MATURITY:
+                    raise ValueError(
+                        f"B1_MATURITY_FIREWALL_VIOLATION in CUDAGraph pre-training step "
+                        f"(fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_TEMPORAL_CAUSALITY:
+                    raise ValueError(
+                        f"TEMPORAL_CAUSALITY_VIOLATION / PADDING_TS_NS / INT64_MIN / pre-1926 "
+                        f"in CUDAGraph pre-training step (fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_OBS_MATURITY:
+                    raise ValueError(
+                        f"OBSERVABLE_MATURITY_VIOLATION / TEMPORAL_MATURITY_VIOLATION in "
+                        f"CUDAGraph pre-training step (fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_NEG_PIT_WEIGHT:
+                    raise ValueError(
+                        f"Negative purifier_pit_weights recorded in CUDAGraph pre-training step "
+                        f"(fault_flag_i32={flag_val})"
+                    )
+                if flag_val & _FAULT_BIT_INVALID_LR:
+                    raise ValueError(
+                        f"Negative lr_tensor recorded in CUDAGraph pre-training step "
+                        f"(fault_flag_i32={flag_val})"
+                    )
+                raise FloatingPointError(
+                    f"CUDAGraph pre-training step recorded non-finite fault_flag_i32={flag_val}"
+                )
+        return self._static_out
+
+    def read_and_reset_fault_flag(self) -> int:
+        """Synchronize once to read and clear the accumulated ``fault_flag_i32`` bitmask."""
+        val = int(self.fault_flag_i32.item())
+        self.fault_flag_i32.zero_()
+        return val
+
+
+# ---------------------------------------------------------------------------
+# Wave-2 Sealed Multimodal SSL Channel Loader (P1-11, Strict Mode A, Read-Only)
+# ---------------------------------------------------------------------------
+
+_SEALED_MISSING_TS_SENTINELS: frozenset[int] = frozenset({-1, INT64_MIN, INT64_MIN + 1})
+_SUPPORTED_SSL_MARKETS: frozenset[str] = frozenset({"US", "CN", "CRYPTO"})
+_HIGH_DENSITY_SKIP_FILENAMES: frozenset[str] = frozenset(
+    {
+        "binance_um_funding_per_symbol.parquet",
+        "finra_cnms_symbol_daily.parquet",
+    }
+)
+_HIGH_DENSITY_NON_STRICT_PIT_PACKS: frozenset[str] = frozenset({"pack3_ken_french"})
+_HIGH_DENSITY_NON_STRICT_PIT_PROVENANCES: frozenset[str] = frozenset(
+    {
+        "REVISED_HISTORICAL_PROXY",
+        "OBSERVED_EXTERNAL_BENCHMARK",
+    }
+)
+_INTRADAY_1M_META_COLS: frozenset[str] = frozenset(
+    {
+        "market",
+        "market_id",
+        "era_bucket",
+        "session_date",
+        "session_epoch_day",
+        "avail_ts_ns",
+        "close_window_avail_ts_ns",
+        "close_window_avail_flag",
+        "is_partial_session",
+        "session_status",
+        "era_tag",
+        "intraday_1m_avail",
+        "absent_reason",
+        "is_half_day",
+        "n_assets_active",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MultimodalSealedSSLBundle:
+    """Read-only Stage-1 Mode-A multimodal SSL tensors aligned strictly causally onto one grid.
+
+    Every channel preserves the exact tri-state ``EraTag`` contract:
+    - ``+1`` (``FRESH``): LIVE active on exact timestamp match; guaranteed finite in ``float32``.
+    - ``0`` (``STALE_PIT``): LIVE active causal carry-forward; guaranteed finite in ``float32``.
+    - ``-1`` (``ERA_ABSENT``): structurally absent; zeroed (``0.0``) in ``float32``.
+    """
+
+    market: str
+    data_mode: DataMode
+    grid_avail_ts_ns: Tensor  # (T,) int64, strictly sorted, < SEAL_CUTOFF_TS_NS
+    overlay_features: Tensor  # (T, D_ov) float32
+    overlay_era_tags: Tensor  # (T, D_ov) int8
+    overlay_feature_names: tuple[str, ...]
+    overlay_sources_loaded: tuple[str, ...]
+    wave2_overlay_feature_count: int
+    intraday_1m_targets: Tensor | None  # (T, D_1m) float32
+    intraday_1m_era_tags: Tensor | None  # (T, D_1m) int8
+    intraday_1m_feature_names: tuple[str, ...]
+    high_density_features: Tensor | None  # (T, D_hd) float32
+    high_density_era_tags: Tensor | None  # (T, D_hd) int8
+    high_density_feature_names: tuple[str, ...]
+    high_density_packs_loaded: tuple[str, ...]
+    sanitized_inactive_finite_count: int
+
+    @property
+    def num_rows(self) -> int:
+        return int(self.grid_avail_ts_ns.shape[0])
+
+    def to_batch_kwargs(
+        self,
+        row_slice: slice | Tensor | np.ndarray,
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, Tensor]:
+        """Slice aligned multimodal channels into kwargs for ``PretrainWorldModelBatch``."""
+        dev = torch.device(device) if device is not None else self.overlay_features.device
+        out: dict[str, Tensor] = {
+            "overlay_features": self.overlay_features[row_slice].to(
+                device=dev, dtype=torch.float32
+            ),
+            "overlay_era_tags": self.overlay_era_tags[row_slice].to(device=dev, dtype=torch.int8),
+        }
+        if self.intraday_1m_targets is not None and self.intraday_1m_era_tags is not None:
+            out["intraday_1m_targets"] = self.intraday_1m_targets[row_slice].to(
+                device=dev, dtype=torch.float32
+            )
+            out["intraday_1m_era_tags"] = self.intraday_1m_era_tags[row_slice].to(
+                device=dev, dtype=torch.int8
+            )
+        if self.high_density_features is not None and self.high_density_era_tags is not None:
+            out["high_density_features"] = self.high_density_features[row_slice].to(
+                device=dev, dtype=torch.float32
+            )
+            out["high_density_era_tags"] = self.high_density_era_tags[row_slice].to(
+                device=dev, dtype=torch.int8
+            )
+        return out
+
+
+def _read_strict_mode_a_ts_col(
+    table: Any,
+    col_name: str,
+    src_label: str,
+    *,
+    allow_sentinels: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract an ``int64`` nanosecond timestamp column and enforce ``< SEAL_CUTOFF_TS_NS``.
+
+    Uses explicit sentinel set ``{-1, INT64_MIN, INT64_MIN + 1}`` (never ``ts < 0``) so valid
+    pre-1970 negative UTC timestamps and ``0 ns`` Unix epoch are preserved cleanly.
+    """
+    col = table.column(col_name)
+    if col.null_count > 0:
+        raise ValueError(f"{src_label}.{col_name} contains {col.null_count} Arrow NULL entries")
+    arr = np.asarray(col.to_numpy(zero_copy_only=False))
+    if arr.dtype != np.int64:
+        raise TypeError(f"{src_label}.{col_name} must be int64 nanoseconds, got {arr.dtype}")
+    is_sentinel = np.isin(arr, tuple(_SEALED_MISSING_TS_SENTINELS))
+    if not allow_sentinels and bool(np.any(is_sentinel)):
+        bad_cnt = int(np.sum(is_sentinel))
+        raise ValueError(f"{src_label}.{col_name} contains {bad_cnt} missing-timestamp sentinels")
+    valid_mask = ~is_sentinel
+    valid_ts = arr[valid_mask]
+    if valid_ts.size > 0 and bool(np.any(valid_ts >= SEAL_CUTOFF_TS_NS)):
+        max_ts = int(np.max(valid_ts))
+        raise SealViolationError(
+            f"Mode A seal violation in {src_label}.{col_name}: max_ts={max_ts} >= "
+            f"SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS})"
+        )
+    return arr, valid_mask
+
+
+def _require_safe_sealed_path(
+    path: Path,
+    root: Path,
+    root_resolved: Path,
+    *,
+    expect_dir: bool = False,
+) -> Path:
+    """Reject symlinks along every relative component and enforce containment under ``root``."""
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError as exc:
+        raise ValueError(f"Path traversal outside sealed_root rejected: {path}") from exc
+    cur = root
+    if cur.is_symlink():
+        raise ValueError(f"Symlink sealed_root rejected: {cur}")
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink forbidden under sealed_root: {cur}")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Resolved path escapes sealed_root: {path} -> {resolved}")
+    if expect_dir and not resolved.is_dir():
+        raise ValueError(f"Expected directory under sealed_root, got non-directory: {path}")
+    if not expect_dir and not resolved.is_file():
+        raise ValueError(f"Expected regular file under sealed_root, got non-file: {path}")
+    return resolved
+
+
+def _read_bijective_era_table(
+    pq_mod: Any,
+    path: Path,
+    grid_ts_ns: np.ndarray,
+    *,
+    prefix: str,
+    seen_names: set[str],
+    sanitize_known_inactive_finite: bool,
+) -> tuple[np.ndarray, np.ndarray, list[str], int]:
+    """Read ``<feat>`` + ``<feat>__era_i8`` pairs from a sealed overlay Parquet causally."""
+    schema = pq_mod.read_schema(path)
+    names_set = set(schema.names)
+    if "avail_ts_ns" not in names_set:
+        raise ValueError(f"{path.name} missing required 'avail_ts_ns' column")
+
+    feat_cols: list[str] = []
+    for col_nm in schema.names:
+        if col_nm.endswith("__era_i8"):
+            base = col_nm[: -len("__era_i8")]
+            if base in names_set:
+                feat_cols.append(base)
+    t_len = int(grid_ts_ns.shape[0])
+    if not feat_cols:
+        return (
+            np.zeros((t_len, 0), dtype=np.float32),
+            np.full((t_len, 0), ERA_ABSENT, dtype=np.int8),
+            [],
+            0,
+        )
+
+    read_cols = ["avail_ts_ns"] + feat_cols + [f"{c}__era_i8" for c in feat_cols]
+    tbl = pq_mod.read_table(path, columns=read_cols)
+    src_ts, _ = _read_strict_mode_a_ts_col(tbl, "avail_ts_ns", path.name, allow_sentinels=False)
+    n_cols = len(feat_cols)
+    out_val = np.zeros((t_len, n_cols), dtype=np.float32)
+    out_era = np.full((t_len, n_cols), ERA_ABSENT, dtype=np.int8)
+    out_names: list[str] = []
+    if src_ts.size == 0:
+        for base in feat_cols:
+            out_nm = base if base not in seen_names else f"{prefix}__{base}"
+            seen_names.add(out_nm)
+            out_names.append(out_nm)
+        return out_val, out_era, out_names, 0
+
+    order = np.argsort(src_ts, kind="mergesort")
+    src_ts_s = src_ts[order]
+
+    # Causal as-of lookup: largest index with src_ts_s[idx] <= grid_ts_ns[i] (ZERO lookahead!).
+    pos = np.searchsorted(src_ts_s, grid_ts_ns, side="right") - 1
+    has_src = pos >= 0
+    pos_safe = np.where(has_src, pos, 0)
+    is_exact = has_src & (src_ts_s[pos_safe] == grid_ts_ns)
+    sanitized_cnt = 0
+
+    for j, base in enumerate(feat_cols):
+        era_col = tbl.column(f"{base}__era_i8")
+        if era_col.null_count > 0:
+            raise ValueError(f"{path.name}.{base}__era_i8 contains Arrow NULL entries")
+        era_raw = np.asarray(era_col.to_numpy(zero_copy_only=False))
+        if era_raw.dtype.kind != "i":
+            raise TypeError(f"{path.name}.{base}__era_i8 must be signed int, got {era_raw.dtype}")
+        if era_raw.size > 0:
+            emin = int(np.min(era_raw))
+            emax = int(np.max(era_raw))
+            if emin < ERA_ABSENT or emax > int(EraTag.FRESH):
+                raise ValueError(
+                    f"{path.name}.{base}__era_i8 contains invalid EraTag outside {{-1, 0, +1}}: "
+                    f"[{emin}, {emax}]"
+                )
+        era_s = era_raw.astype(np.int8, copy=False)[order]
+
+        val_raw = np.asarray(tbl.column(base).to_numpy(zero_copy_only=False), dtype=np.float64)[
+            order
+        ]
+        active_src = era_s >= 0
+        if bool(np.any(active_src & (~np.isfinite(val_raw)))):
+            raise ValueError(
+                f"{path.name}.{base} contains active_nonfinite cells (EraTag >= 0 with NaN/Inf)"
+            )
+        inact_fin = (~active_src) & np.isfinite(val_raw)
+        if bool(np.any(inact_fin)):
+            bad_n = int(np.sum(inact_fin))
+            if not sanitize_known_inactive_finite:
+                raise ValueError(
+                    f"{path.name}.{base} contains {bad_n} inactive_finite cells (EraTag == -1)"
+                )
+            sanitized_cnt += bad_n
+
+        aligned_era = np.where(has_src, era_s[pos_safe], np.int8(ERA_ABSENT)).astype(
+            np.int8, copy=False
+        )
+        # Causal carry-forward demotes FRESH (+1) to STALE_PIT (0), which stays LIVE ACTIVE!
+        aligned_era = np.where(
+            (aligned_era == np.int8(EraTag.FRESH)) & (~is_exact),
+            np.int8(EraTag.STALE_PIT),
+            aligned_era,
+        ).astype(np.int8, copy=False)
+        active_out = aligned_era >= 0
+        aligned_val64 = np.where(active_out, val_raw[pos_safe], 0.0)
+        with np.errstate(over="ignore"):
+            aligned_val32 = aligned_val64.astype(np.float32)
+        if bool(np.any(active_out & (~np.isfinite(aligned_val32)))):
+            raise ValueError(
+                f"{path.name}.{base} overflowed IEEE float32 on active cells (|val| > FLT_MAX)"
+            )
+        out_val[:, j] = np.where(active_out, aligned_val32, np.float32(0.0))
+        out_era[:, j] = aligned_era
+
+        out_nm = base if base not in seen_names else f"{prefix}__{base}"
+        seen_names.add(out_nm)
+        out_names.append(out_nm)
+
+    return out_val, out_era, out_names, sanitized_cnt
+
+
+def _align_numeric_table_causal(
+    src_ts: np.ndarray,
+    cols_f64: list[np.ndarray],
+    grid_ts_ns: np.ndarray,
+    *,
+    col_names: list[str],
+    src_label: str,
+    close_window_ts: np.ndarray | None = None,
+    close_window_valid: np.ndarray | None = None,
+    row_era_tags: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Causally align float64 cols onto ``grid_ts_ns``, honoring row ``EraTag`` & close clocks."""
+    t_len = int(grid_ts_ns.shape[0])
+    n_cols = len(cols_f64)
+    if src_ts.size == 0 or n_cols == 0:
+        return (
+            np.zeros((t_len, n_cols), dtype=np.float32),
+            np.full((t_len, n_cols), ERA_ABSENT, dtype=np.int8),
+        )
+
+    order = np.argsort(src_ts, kind="mergesort")
+    ts_s = src_ts[order]
+    mat_s = np.column_stack([c[order] for c in cols_f64])
+    cw_ts_s = close_window_ts[order] if close_window_ts is not None else None
+    cw_ok_s = close_window_valid[order] if close_window_valid is not None else None
+    rera_s = (
+        row_era_tags[order].astype(np.int8, copy=False)
+        if row_era_tags is not None
+        else np.full((ts_s.shape[0],), int(EraTag.FRESH), dtype=np.int8)
+    )
+    row_act_s = rera_s >= 0
+
+    # Deduplicate identical avail_ts_ns causally via mean over active (era >= 0) rows only,
+    # with conservative close-window aggregation: valid iff ALL contributing rows valid,
+    # avail_ts = MAX contributing close_window_avail_ts_ns (zero future leak, P2-2!).
+    uniq_ts = np.unique(ts_s)
+    if uniq_ts.size < ts_s.size:
+        n_u = int(uniq_ts.size)
+        agg = np.full((n_u, n_cols), np.nan, dtype=np.float64)
+        inv = np.searchsorted(uniq_ts, ts_s)
+        for j in range(n_cols):
+            col_j = mat_s[:, j]
+            fin = row_act_s & np.isfinite(col_j)
+            if bool(np.any(fin)):
+                sums = np.bincount(inv[fin], weights=col_j[fin], minlength=n_u)
+                cnts = np.bincount(inv[fin], minlength=n_u)
+                nz = cnts > 0
+                agg[nz, j] = sums[nz] / cnts[nz]
+        rera_agg = np.full((n_u,), ERA_ABSENT, dtype=np.int8)
+        np.maximum.at(rera_agg, inv, rera_s)
+        if cw_ts_s is not None and cw_ok_s is not None:
+            cw_ok_agg = np.ones((n_u,), dtype=bool)
+            cw_has_act = np.zeros((n_u,), dtype=bool)
+            cw_ts_agg = np.full((n_u,), INT64_MIN, dtype=np.int64)
+            act_idx = np.flatnonzero(row_act_s)
+            if act_idx.size > 0:
+                inv_a = inv[act_idx]
+                np.logical_or.at(cw_has_act, inv_a, True)
+                np.logical_and.at(cw_ok_agg, inv_a, cw_ok_s[act_idx])
+                ok_act = act_idx[cw_ok_s[act_idx]]
+                if ok_act.size > 0:
+                    np.maximum.at(cw_ts_agg, inv[ok_act], cw_ts_s[ok_act])
+            cw_ok_s = cw_ok_agg & cw_has_act
+            cw_ts_s = cw_ts_agg
+        ts_s = uniq_ts
+        mat_s = agg
+        rera_s = rera_agg
+
+    pos = np.searchsorted(ts_s, grid_ts_ns, side="right") - 1
+    has_src = pos >= 0
+    pos_safe = np.where(has_src, pos, 0)
+    is_exact = has_src & (ts_s[pos_safe] == grid_ts_ns)
+    aligned_rera = np.where(has_src, rera_s[pos_safe], np.int8(ERA_ABSENT)).astype(
+        np.int8, copy=False
+    )
+    # Exact row_era == -1 placeholder rows (e.g. pre-1m-era 0.0 rows) stay ERA_ABSENT (-1);
+    # partial-session row_era == 0 rows stay STALE_PIT (0) even on exact match; carried-forward
+    # row_era == +1 rows demote cleanly to STALE_PIT (0) (P0-2!).
+    eff_rera = np.where(
+        (aligned_rera == np.int8(EraTag.FRESH)) & (~is_exact),
+        np.int8(EraTag.STALE_PIT),
+        aligned_rera,
+    ).astype(np.int8, copy=False)
+
+    out_val = np.zeros((t_len, n_cols), dtype=np.float32)
+    out_era = np.full((t_len, n_cols), ERA_ABSENT, dtype=np.int8)
+    for j in range(n_cols):
+        v_raw = mat_s[pos_safe, j]
+        fin = has_src & (eff_rera >= 0) & np.isfinite(v_raw)
+        if cw_ts_s is not None and cw_ok_s is not None and "close" in col_names[j]:
+            fin = fin & cw_ok_s[pos_safe] & (cw_ts_s[pos_safe] <= grid_ts_ns)
+        era_j = np.where(fin, eff_rera, np.int8(ERA_ABSENT)).astype(np.int8, copy=False)
+        v_safe = np.where(fin, v_raw, 0.0)
+        with np.errstate(over="ignore"):
+            v32 = v_safe.astype(np.float32)
+        if bool(np.any(fin & (~np.isfinite(v32)))):
+            raise ValueError(f"{src_label}.{col_names[j]} overflowed IEEE float32 on active cells")
+        out_val[:, j] = np.where(fin, v32, np.float32(0.0))
+        out_era[:, j] = era_j
+    return out_val, out_era
+
+
+def load_sealed_multimodal_ssl_channels(
+    sealed_root: str | Path,
+    *,
+    market: Literal["US", "CN", "CRYPTO"] = "US",
+    include_wave2_overlays: bool = True,
+    include_intraday_1m: bool = True,
+    include_high_density: bool = True,
+    strict_pit_only: bool = True,
+    max_rows: int | None = None,
+    data_mode: DataMode = DataMode.MODE_A_PRE2024,
+    allow_missing_optional: bool = True,
+    sanitize_known_inactive_finite: bool = True,
+) -> MultimodalSealedSSLBundle:
+    """Load read-only sealed Mode-A multimodal SSL channels with ``EraTag`` masking (``P1-11``).
+
+    Reads genuine sealed Parquets under ``sealed_root`` without ever writing or mutating disk
+    (rejecting symlinks and path traversals outside ``sealed_root``):
+    1. Wave-1 ``encyclopedia_overlays/modeA_pre2024/`` (macro + FM-8 breadth + FINRA shortflow)
+    2. Optional Wave-2 ``wave2_overlays/modeA_pre2024/`` (``w2_*.parquet``)
+    3. Optional ``v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024/``
+       ``market_session_1m_rescued_fp64.parquet`` (honors row-level ``era_tag``,
+       ``intraday_1m_avail``, ``close_window_avail_flag``, and explicit
+       ``close_window_avail_ts_ns`` sentinels ``{-1, INT64_MIN, INT64_MIN + 1}`` while keeping
+       valid pre-1970 negative UTC timestamps and ``0 ns`` epoch intact)
+    4. Optional ``v15_high_density_sources/modeA_pre2024/pack{1..5}_*/`` strict-PIT market-level
+       macro tables (filtering out ``is_strict_pit_eligible == False`` and
+       ``REVISED_HISTORICAL_PROXY`` rows when ``strict_pit_only=True``).
+
+    Every non-sentinel timestamp is checked ``< SEAL_CUTOFF_TS_NS`` (``2024-01-01T00:00:00Z``);
+    any violation raises ``SealViolationError``.
+    """
+    if not isinstance(data_mode, DataMode) or data_mode is not DataMode.MODE_A_PRE2024:
+        raise SealViolationError(
+            f"Stage-1 SSL pre-training strictly requires DataMode.MODE_A_PRE2024, got {data_mode!r}"
+        )
+    if type(market) is not str or market not in _SUPPORTED_SSL_MARKETS:
+        raise ValueError(f"market must be one of {sorted(_SUPPORTED_SSL_MARKETS)}, got {market!r}")
+    inc_w2 = _require_strict_bool(include_wave2_overlays, "include_wave2_overlays")
+    inc_1m = _require_strict_bool(include_intraday_1m, "include_intraday_1m")
+    inc_hd = _require_strict_bool(include_high_density, "include_high_density")
+    strict_pit = _require_strict_bool(strict_pit_only, "strict_pit_only")
+    allow_miss = _require_strict_bool(allow_missing_optional, "allow_missing_optional")
+    san_inact = _require_strict_bool(
+        sanitize_known_inactive_finite, "sanitize_known_inactive_finite"
+    )
+    cap_rows = None if max_rows is None else _require_strict_int(max_rows, "max_rows", min_value=1)
+
+    root = Path(sealed_root)
+    if root.is_symlink():
+        raise ValueError(f"Symlink sealed_root rejected: {root}")
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"sealed_root directory does not exist: {root}")
+    root_resolved = root.resolve(strict=True)
+
+    import pyarrow.parquet as pq  # Lazy import: preserves clean-boot import purity.
+
+    w1_dir = root / "encyclopedia_overlays" / "modeA_pre2024"
+    if not w1_dir.exists() and not w1_dir.is_symlink():
+        raise FileNotFoundError(f"Missing Wave-1 overlay directory: {w1_dir}")
+    _require_safe_sealed_path(w1_dir, root, root_resolved, expect_dir=True)
+
+    primary_candidates = [
+        w1_dir / f"fm8_market_breadth_physics_encyclopedia_{market}.parquet",
+        w1_dir / "macro_curve_credit_cycle_encyclopedia.parquet",
+    ]
+    primary_path: Path | None = None
+    for cand in primary_candidates:
+        if cand.is_symlink() or cand.exists():
+            _require_safe_sealed_path(cand, root, root_resolved, expect_dir=False)
+            primary_path = cand
+            break
+    if primary_path is None:
+        raise FileNotFoundError(
+            f"No primary Wave-1 Mode-A overlay Parquet found under {w1_dir} for market={market!r}"
+        )
+
+    grid_tbl = pq.read_table(primary_path, columns=["avail_ts_ns"])
+    grid_raw, _ = _read_strict_mode_a_ts_col(
+        grid_tbl, "avail_ts_ns", primary_path.name, allow_sentinels=False
+    )
+    grid_sorted = np.unique(np.sort(grid_raw))
+    if grid_sorted.size == 0:
+        raise ValueError(f"Primary overlay table {primary_path.name} has 0 rows")
+    if cap_rows is not None and grid_sorted.size > cap_rows:
+        grid_sorted = grid_sorted[-cap_rows:]
+
+    ov_paths: list[tuple[Path, str, bool]] = []
+    macro_p = w1_dir / "macro_curve_credit_cycle_encyclopedia.parquet"
+    if macro_p.is_symlink() or macro_p.exists():
+        _require_safe_sealed_path(macro_p, root, root_resolved, expect_dir=False)
+        ov_paths.append((macro_p, "w1_macro", False))
+    mkt_p = w1_dir / f"fm8_market_breadth_physics_encyclopedia_{market}.parquet"
+    if mkt_p.is_symlink() or mkt_p.exists():
+        _require_safe_sealed_path(mkt_p, root, root_resolved, expect_dir=False)
+        ov_paths.append((mkt_p, f"w1_fm8_{market.lower()}", False))
+    finra_p = w1_dir / "finra_shortflow_market_encyclopedia.parquet"
+    if market == "US" and (finra_p.is_symlink() or finra_p.exists()):
+        _require_safe_sealed_path(finra_p, root, root_resolved, expect_dir=False)
+        ov_paths.append((finra_p, "w1_finra", False))
+
+    if inc_w2:
+        w2_dir = root / "wave2_overlays" / "modeA_pre2024"
+        if w2_dir.is_symlink() or w2_dir.exists():
+            _require_safe_sealed_path(w2_dir, root, root_resolved, expect_dir=True)
+            for entry in sorted(w2_dir.glob("*.parquet")):
+                _require_safe_sealed_path(entry, root, root_resolved, expect_dir=False)
+                if entry.name.startswith("w2_"):
+                    ov_paths.append((entry, f"w2_{entry.stem}", True))
+        elif not allow_miss:
+            raise FileNotFoundError(f"Missing Wave-2 overlay directory: {w2_dir}")
+
+    ov_vals: list[np.ndarray] = []
+    ov_eras: list[np.ndarray] = []
+    ov_names: list[str] = []
+    ov_sources: list[str] = []
+    seen_ov: set[str] = set()
+    w2_feat_count = 0
+    sanitized_total = 0
+
+    for p_item, pfx, is_w2 in ov_paths:
+        v_arr, e_arr, c_nms, s_cnt = _read_bijective_era_table(
+            pq,
+            p_item,
+            grid_sorted,
+            prefix=pfx,
+            seen_names=seen_ov,
+            sanitize_known_inactive_finite=san_inact,
+        )
+        sanitized_total += s_cnt
+        if c_nms:
+            ov_vals.append(v_arr)
+            ov_eras.append(e_arr)
+            ov_names.extend(c_nms)
+            ov_sources.append(p_item.name)
+            if is_w2:
+                w2_feat_count += len(c_nms)
+
+    t_len = int(grid_sorted.shape[0])
+    if ov_vals:
+        ov_v_cat = np.concatenate(ov_vals, axis=1)
+        ov_e_cat = np.concatenate(ov_eras, axis=1)
+    else:
+        ov_v_cat = np.zeros((t_len, 0), dtype=np.float32)
+        ov_e_cat = np.full((t_len, 0), ERA_ABSENT, dtype=np.int8)
+
+    # Optional rescued 1-minute market session channel (honors row era_tag / intraday_1m_avail /
+    # close_window_avail_flag & explicit close-window sentinels, P0-2!).
+    m1_val_t: Tensor | None = None
+    m1_era_t: Tensor | None = None
+    m1_names: tuple[str, ...] = ()
+    if inc_1m:
+        m1_path = (
+            root
+            / "v15_clean_data_layer"
+            / "intraday_1m_rescued"
+            / "modeA_pre2024"
+            / "market_session_1m_rescued_fp64.parquet"
+        )
+        if m1_path.is_symlink() or m1_path.exists():
+            _require_safe_sealed_path(m1_path, root, root_resolved, expect_dir=False)
+            sc1 = pq.read_schema(m1_path)
+            num_cols_1m = [
+                nm
+                for nm in sc1.names
+                if nm not in _INTRADAY_1M_META_COLS
+                and not nm.endswith("_ts_ns")
+                and ("double" in str(sc1.field(nm).type) or "float" in str(sc1.field(nm).type))
+            ]
+            req_cols = ["avail_ts_ns"]
+            has_mkt_col = "market" in sc1.names
+            has_cw_col = "close_window_avail_ts_ns" in sc1.names
+            has_cw_flag = "close_window_avail_flag" in sc1.names
+            has_era_col = "era_tag" in sc1.names
+            has_avail_col = "intraday_1m_avail" in sc1.names
+            for flag, cname in (
+                (has_mkt_col, "market"),
+                (has_cw_col, "close_window_avail_ts_ns"),
+                (has_cw_flag, "close_window_avail_flag"),
+                (has_era_col, "era_tag"),
+                (has_avail_col, "intraday_1m_avail"),
+            ):
+                if flag:
+                    req_cols.append(cname)
+            tbl1 = pq.read_table(m1_path, columns=req_cols + num_cols_1m)
+            ts1, _ = _read_strict_mode_a_ts_col(
+                tbl1, "avail_ts_ns", m1_path.name, allow_sentinels=False
+            )
+            cw_ts: np.ndarray | None = None
+            cw_ok: np.ndarray | None = None
+            if has_cw_col:
+                cw_ts, cw_ok = _read_strict_mode_a_ts_col(
+                    tbl1, "close_window_avail_ts_ns", m1_path.name, allow_sentinels=True
+                )
+            if has_cw_flag:
+                cwf_col = tbl1.column("close_window_avail_flag")
+                if cwf_col.null_count > 0:
+                    raise ValueError(
+                        f"{m1_path.name}.close_window_avail_flag contains Arrow NULL entries"
+                    )
+                cwf_arr = np.asarray(cwf_col.to_numpy(zero_copy_only=False))
+                cwf_ok = cwf_arr != 0
+                cw_ok = cwf_ok if cw_ok is None else (cw_ok & cwf_ok)
+                if cw_ts is None:
+                    cw_ts = ts1
+            row_era_1m = np.full((ts1.shape[0],), int(EraTag.FRESH), dtype=np.int8)
+            if has_era_col:
+                ec = tbl1.column("era_tag")
+                if ec.null_count > 0:
+                    raise ValueError(f"{m1_path.name}.era_tag contains Arrow NULL entries")
+                ea = np.asarray(ec.to_numpy(zero_copy_only=False))
+                if ea.dtype.kind != "i":
+                    raise TypeError(f"{m1_path.name}.era_tag must be signed int, got {ea.dtype}")
+                if ea.size > 0 and (int(np.min(ea)) < ERA_ABSENT or int(np.max(ea)) > 1):
+                    raise ValueError(
+                        f"{m1_path.name}.era_tag contains invalid codes outside {{-1, 0, +1}}"
+                    )
+                row_era_1m = ea.astype(np.int8, copy=True)
+            if has_avail_col:
+                ac = tbl1.column("intraday_1m_avail")
+                if ac.null_count > 0:
+                    raise ValueError(
+                        f"{m1_path.name}.intraday_1m_avail contains Arrow NULL entries"
+                    )
+                aa = np.asarray(ac.to_numpy(zero_copy_only=False))
+                row_era_1m = np.where(aa == 0, np.int8(ERA_ABSENT), row_era_1m).astype(
+                    np.int8, copy=False
+                )
+
+            if has_mkt_col:
+                m_arr = np.asarray(tbl1.column("market").to_numpy(zero_copy_only=False))
+                keep = m_arr == market
+            else:
+                keep = np.ones((ts1.shape[0],), dtype=bool)
+            cols1 = [
+                np.asarray(tbl1.column(c).to_numpy(zero_copy_only=False), dtype=np.float64)[keep]
+                for c in num_cols_1m
+            ]
+            v1, e1 = _align_numeric_table_causal(
+                ts1[keep],
+                cols1,
+                grid_sorted,
+                col_names=num_cols_1m,
+                src_label=m1_path.name,
+                close_window_ts=cw_ts[keep] if cw_ts is not None else None,
+                close_window_valid=cw_ok[keep] if cw_ok is not None else None,
+                row_era_tags=row_era_1m[keep],
+            )
+            m1_val_t = torch.from_numpy(np.ascontiguousarray(v1, dtype=np.float32))
+            m1_era_t = torch.from_numpy(np.ascontiguousarray(e1, dtype=np.int8))
+            m1_names = tuple(num_cols_1m)
+        elif not allow_miss:
+            raise FileNotFoundError(f"Missing intraday 1m rescued Parquet: {m1_path}")
+
+    # Optional 5 high-density source packs (strict-PIT market-level macro tables, skipping
+    # per-symbol dumps, NON_STRICT_PIT_FEATURE_SET bridge/factor columns, pack3_ken_french, and
+    # REVISED_HISTORICAL_PROXY / OBSERVED_EXTERNAL_BENCHMARK / is_strict_pit_eligible=False, P1-A!).
+    hd_val_t: Tensor | None = None
+    hd_era_t: Tensor | None = None
+    hd_names: list[str] = []
+    hd_packs: list[str] = []
+    if inc_hd:
+        non_strict_pit_cols: frozenset[str] = frozenset()
+        if strict_pit:
+            from mars_titan.v15.tier_b.high_density_public_sources import (
+                NON_STRICT_PIT_FEATURE_SET,
+            )
+
+            non_strict_pit_cols = NON_STRICT_PIT_FEATURE_SET
+        hd_dir = root / "v15_high_density_sources" / "modeA_pre2024"
+        if hd_dir.is_symlink() or hd_dir.exists():
+            _require_safe_sealed_path(hd_dir, root, root_resolved, expect_dir=True)
+            hd_vals: list[np.ndarray] = []
+            hd_eras: list[np.ndarray] = []
+            for pack_dir in sorted(hd_dir.iterdir()):
+                if pack_dir.is_symlink():
+                    raise ValueError(f"Symlink forbidden under sealed_root: {pack_dir}")
+                if not pack_dir.is_dir():
+                    continue
+                _require_safe_sealed_path(pack_dir, root, root_resolved, expect_dir=True)
+                pack_loaded = False
+                skip_non_strict_pack = (
+                    strict_pit and pack_dir.name in _HIGH_DENSITY_NON_STRICT_PIT_PACKS
+                )
+                for p_hd in sorted(pack_dir.glob("*.parquet")):
+                    _require_safe_sealed_path(p_hd, root, root_resolved, expect_dir=False)
+                    if skip_non_strict_pack or p_hd.name in _HIGH_DENSITY_SKIP_FILENAMES:
+                        continue
+                    sch = pq.read_schema(p_hd)
+                    if "avail_ts_ns" not in sch.names:
+                        continue
+                    fcols = [
+                        nm
+                        for nm in sch.names
+                        if not nm.endswith("_ts_ns")
+                        and not nm.endswith("__era_i8")
+                        and (not strict_pit or nm not in non_strict_pit_cols)
+                        and (
+                            "double" in str(sch.field(nm).type)
+                            or "float" in str(sch.field(nm).type)
+                        )
+                    ]
+                    if not fcols:
+                        continue
+                    extra_pit: list[str] = []
+                    has_pit_flag = "is_strict_pit_eligible" in sch.names
+                    has_vprov = "vintage_provenance" in sch.names
+                    if strict_pit and has_pit_flag:
+                        extra_pit.append("is_strict_pit_eligible")
+                    if strict_pit and has_vprov:
+                        extra_pit.append("vintage_provenance")
+                    th = pq.read_table(p_hd, columns=["avail_ts_ns"] + extra_pit + fcols)
+                    tsh, _ = _read_strict_mode_a_ts_col(
+                        th, "avail_ts_ns", f"{pack_dir.name}/{p_hd.name}", allow_sentinels=False
+                    )
+                    pit_keep = np.ones((tsh.shape[0],), dtype=bool)
+                    if strict_pit and has_pit_flag:
+                        pf_col = th.column("is_strict_pit_eligible")
+                        if pf_col.null_count > 0:
+                            raise ValueError(
+                                f"{pack_dir.name}/{p_hd.name}.is_strict_pit_eligible has NULLs"
+                            )
+                        pit_keep &= np.asarray(pf_col.to_numpy(zero_copy_only=False), dtype=bool)
+                    if strict_pit and has_vprov:
+                        vp_col = th.column("vintage_provenance")
+                        if vp_col.null_count > 0:
+                            raise ValueError(
+                                f"{pack_dir.name}/{p_hd.name}.vintage_provenance has NULLs"
+                            )
+                        vp_arr = np.asarray(vp_col.to_numpy(zero_copy_only=False))
+                        pit_keep &= ~np.isin(vp_arr, list(_HIGH_DENSITY_NON_STRICT_PIT_PROVENANCES))
+                    if not bool(np.any(pit_keep)):
+                        continue
+                    c_arrs = [
+                        np.asarray(th.column(c).to_numpy(zero_copy_only=False), dtype=np.float64)[
+                            pit_keep
+                        ]
+                        for c in fcols
+                    ]
+                    vh, eh = _align_numeric_table_causal(
+                        tsh[pit_keep],
+                        c_arrs,
+                        grid_sorted,
+                        col_names=fcols,
+                        src_label=f"{pack_dir.name}/{p_hd.name}",
+                    )
+                    hd_vals.append(vh)
+                    hd_eras.append(eh)
+                    hd_names.extend(f"{pack_dir.name}__{p_hd.stem}__{c}" for c in fcols)
+                    pack_loaded = True
+                if pack_loaded:
+                    hd_packs.append(pack_dir.name)
+            if hd_vals:
+                hd_val_t = torch.from_numpy(
+                    np.ascontiguousarray(np.concatenate(hd_vals, axis=1), dtype=np.float32)
+                )
+                hd_era_t = torch.from_numpy(
+                    np.ascontiguousarray(np.concatenate(hd_eras, axis=1), dtype=np.int8)
+                )
+        elif not allow_miss:
+            raise FileNotFoundError(f"Missing high-density sources directory: {hd_dir}")
+
+    return MultimodalSealedSSLBundle(
+        market=market,
+        data_mode=data_mode,
+        grid_avail_ts_ns=torch.from_numpy(np.ascontiguousarray(grid_sorted, dtype=np.int64)),
+        overlay_features=torch.from_numpy(np.ascontiguousarray(ov_v_cat, dtype=np.float32)),
+        overlay_era_tags=torch.from_numpy(np.ascontiguousarray(ov_e_cat, dtype=np.int8)),
+        overlay_feature_names=tuple(ov_names),
+        overlay_sources_loaded=tuple(ov_sources),
+        wave2_overlay_feature_count=w2_feat_count,
+        intraday_1m_targets=m1_val_t,
+        intraday_1m_era_tags=m1_era_t,
+        intraday_1m_feature_names=m1_names,
+        high_density_features=hd_val_t,
+        high_density_era_tags=hd_era_t,
+        high_density_feature_names=tuple(hd_names),
+        high_density_packs_loaded=tuple(hd_packs),
+        sanitized_inactive_finite_count=sanitized_total,
     )

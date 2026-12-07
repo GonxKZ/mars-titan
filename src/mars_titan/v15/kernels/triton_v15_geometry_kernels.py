@@ -64,6 +64,9 @@ _TRITON_DELTANET_MAX_DIM: int = 64
 _C_GEO = tl.constexpr if _HAS_TRITON else (lambda v: v)
 _SO2_MIN_NORM_F32: Any = _C_GEO(2.0**-104)  # Thm 4.7 subnormal guard (#2481)
 _SO2_MAX_NORM_F32: Any = _C_GEO(2.0**120)
+_GEO_F32_1E_36: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-36))[0]))
+_GEO_F32_1E_4: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-4))[0]))
+_GEO_F32_1E_2: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-2))[0]))
 
 
 def _select_adaptive_deltanet_chunk(
@@ -82,7 +85,7 @@ def _select_adaptive_deltanet_chunk(
         props = torch.cuda.get_device_properties(device)
         l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
         cc = (int(props.major), int(props.minor))
-    except Exception:
+    except (RuntimeError, ValueError, TypeError, AttributeError):
         return chunk
     # Budget ~65% of L2 for replay scratch_c (leaves headroom for Q/K/V/ckpts/vec scratch)
     if l2_bytes <= 0:
@@ -161,7 +164,7 @@ if _HAS_TRITON:
     @triton.jit
     def _dyadic_exp_f32(mx):
         """Return unbiased IEEE binary32 exponent of positive normal ``mx``."""
-        safe_mx = tl.maximum(mx, 1e-36)
+        safe_mx = tl.maximum(mx, _GEO_F32_1E_36)
         bits = safe_mx.to(tl.int32, bitcast=True)
         return ((bits >> 23) & 0xFF) - 127
 
@@ -745,6 +748,264 @@ if _HAS_TRITON:
             eviction_policy="evict_first",
         )
 
+    @triton.jit
+    def _gated_deltanet_bwd_2cta_kernel(
+        q_ptr,
+        khat_ptr,
+        v_ptr,
+        alpha_ptr,
+        beta_ptr,
+        ckpt_ptr,
+        scratch_ptr,
+        smk_ptr,
+        setilde_ptr,
+        do_ptr,
+        dfinal_ptr,
+        dq_part_ptr,
+        dkhat_part_ptr,
+        dv_ptr,
+        dalpha_part_ptr,
+        dbeta_part_ptr,
+        dinit_ptr,
+        stride_qbh,
+        stride_qt,
+        stride_qd,
+        stride_kbh,
+        stride_kt,
+        stride_kd,
+        stride_vbh,
+        stride_vt,
+        stride_vd,
+        stride_abh,
+        stride_at,
+        stride_bbh,
+        stride_bt,
+        stride_cbh,
+        stride_cc,
+        stride_cv,
+        stride_ck,
+        stride_sbh,
+        stride_ss,
+        stride_sv,
+        stride_sk,
+        stride_mk_bh,
+        stride_mk_s,
+        stride_dobh,
+        stride_dot,
+        stride_dod,
+        stride_dfbh,
+        stride_dfv,
+        stride_dfk,
+        stride_qp_tile,
+        stride_kp_tile,
+        stride_ap_tile,
+        T,
+        D_K: tl.constexpr,
+        D_V: tl.constexpr,
+        CHUNK_SIZE: tl.constexpr,
+        HAS_DFINAL: tl.constexpr,
+        BLOCK_DK: tl.constexpr,
+        BLOCK_DV: tl.constexpr,
+    ) -> None:
+        """Zero-spill, zero-cross-CTA-barrier 2-CTA BLOCK_DV=32 backward for pure DeltaNet."""
+        bh = tl.program_id(0)
+        dv_tile = tl.program_id(1)
+        offs_dk = tl.arange(0, BLOCK_DK)
+        offs_dv = dv_tile * BLOCK_DV + tl.arange(0, BLOCK_DV)
+        dk_mask = offs_dk < D_K
+        dv_mask = offs_dv < D_V
+        mat_mask = dv_mask[:, None] & dk_mask[None, :]
+
+        if HAS_DFINAL:
+            dm_mat = tl.load(
+                dfinal_ptr
+                + bh * stride_dfbh
+                + offs_dv[:, None] * stride_dfv
+                + offs_dk[None, :] * stride_dfk,
+                mask=mat_mask,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            dm_mat = tl.zeros([BLOCK_DV, BLOCK_DK], dtype=tl.float32)
+
+        n_chunks = (T + CHUNK_SIZE - 1) // CHUNK_SIZE
+        for c_rev in range(0, n_chunks):
+            c_idx = n_chunks - 1 - c_rev
+            t_start = c_idx * CHUNK_SIZE
+            c_len = tl.minimum(T, t_start + CHUNK_SIZE) - t_start
+
+            m_cur = tl.load(
+                ckpt_ptr
+                + bh * stride_cbh
+                + c_idx * stride_cc
+                + offs_dv[:, None] * stride_cv
+                + offs_dk[None, :] * stride_ck,
+                mask=mat_mask,
+                other=0.0,
+            ).to(tl.float32)
+            for s in range(0, c_len):
+                t = t_start + s
+                tl.store(
+                    scratch_ptr
+                    + bh * stride_sbh
+                    + s * stride_ss
+                    + offs_dv[:, None] * stride_sv
+                    + offs_dk[None, :] * stride_sk,
+                    m_cur,
+                    mask=mat_mask,
+                    eviction_policy="evict_last",
+                )
+                k_hat = tl.load(
+                    khat_ptr + bh * stride_kbh + t * stride_kt + offs_dk * stride_kd,
+                    mask=dk_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                v_t = tl.load(
+                    v_ptr + bh * stride_vbh + t * stride_vt + offs_dv * stride_vd,
+                    mask=dv_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                alpha_t = tl.load(alpha_ptr + bh * stride_abh + t * stride_at).to(tl.float32)
+                beta_t = tl.load(beta_ptr + bh * stride_bbh + t * stride_bt).to(tl.float32)
+                m_k = tl.sum(m_cur * k_hat[None, :], axis=1)
+                tl.store(
+                    smk_ptr + bh * stride_mk_bh + s * stride_mk_s + offs_dv,
+                    m_k,
+                    mask=dv_mask,
+                    eviction_policy="evict_last",
+                )
+                e_t = tl.where(dv_mask, alpha_t * m_k - v_t, 0.0)
+                tl.store(
+                    setilde_ptr + bh * stride_mk_bh + s * stride_mk_s + offs_dv,
+                    e_t,
+                    mask=dv_mask,
+                    eviction_policy="evict_last",
+                )
+                m_cur = tl.where(
+                    mat_mask,
+                    alpha_t * m_cur - (beta_t * e_t)[:, None] * k_hat[None, :],
+                    0.0,
+                )
+
+            _cta_global_barrier(tl.full([], 0, dtype=tl.int32))
+
+            for s_rev in range(0, c_len):
+                s = c_len - 1 - s_rev
+                t = t_start + s
+                m_prev = tl.load(
+                    scratch_ptr
+                    + bh * stride_sbh
+                    + s * stride_ss
+                    + offs_dv[:, None] * stride_sv
+                    + offs_dk[None, :] * stride_sk,
+                    mask=mat_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                q_t = tl.load(
+                    q_ptr + bh * stride_qbh + t * stride_qt + offs_dk * stride_qd,
+                    mask=dk_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                do_t = tl.load(
+                    do_ptr + bh * stride_dobh + t * stride_dot + offs_dv * stride_dod,
+                    mask=dv_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                alpha_t = tl.load(alpha_ptr + bh * stride_abh + t * stride_at).to(tl.float32)
+                beta_t = tl.load(beta_ptr + bh * stride_bbh + t * stride_bt).to(tl.float32)
+                k_hat = tl.load(
+                    khat_ptr + bh * stride_kbh + t * stride_kt + offs_dk * stride_kd,
+                    mask=dk_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                m_k = tl.load(
+                    smk_ptr + bh * stride_mk_bh + s * stride_mk_s + offs_dv,
+                    mask=dv_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                e_t = tl.load(
+                    setilde_ptr + bh * stride_mk_bh + s * stride_mk_s + offs_dv,
+                    mask=dv_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+
+                e_dot_do = tl.sum(e_t * do_t, axis=0)
+                dq_p = (
+                    alpha_t * tl.sum(m_prev * do_t[:, None], axis=0) - (beta_t * e_dot_do) * k_hat
+                )
+                dm_mat = dm_mat + do_t[:, None] * q_t[None, :]
+                u_t = tl.sum(dm_mat * k_hat[None, :], axis=1)
+                dbeta_p = -tl.sum(u_t.to(tl.float64) * e_t.to(tl.float64), axis=0)
+                de_t = tl.where(dv_mask, -beta_t * u_t, 0.0)
+                dk_hat_p = -beta_t * tl.sum(dm_mat * e_t[:, None], axis=0) + alpha_t * tl.sum(
+                    m_prev * de_t[:, None], axis=0
+                )
+                dv_t = -de_t
+                row_acc64 = tl.sum(
+                    tl.where(mat_mask, dm_mat.to(tl.float64) * m_prev.to(tl.float64), 0.0),
+                    axis=1,
+                )
+                dalpha_p = tl.sum(row_acc64, axis=0) + tl.sum(
+                    de_t.to(tl.float64) * m_k.to(tl.float64), axis=0
+                )
+                dm_mat = tl.where(
+                    mat_mask,
+                    alpha_t * dm_mat + (alpha_t * de_t)[:, None] * k_hat[None, :],
+                    0.0,
+                )
+
+                tl.store(
+                    dq_part_ptr
+                    + dv_tile * stride_qp_tile
+                    + bh * stride_qbh
+                    + t * stride_qt
+                    + offs_dk * stride_qd,
+                    dq_p,
+                    mask=dk_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dkhat_part_ptr
+                    + dv_tile * stride_kp_tile
+                    + bh * stride_kbh
+                    + t * stride_kt
+                    + offs_dk * stride_kd,
+                    dk_hat_p,
+                    mask=dk_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dv_ptr + bh * stride_vbh + t * stride_vt + offs_dv * stride_vd,
+                    dv_t,
+                    mask=dv_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dalpha_part_ptr + dv_tile * stride_ap_tile + bh * stride_abh + t * stride_at,
+                    dalpha_p,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dbeta_part_ptr + dv_tile * stride_ap_tile + bh * stride_bbh + t * stride_bt,
+                    dbeta_p,
+                    eviction_policy="evict_first",
+                )
+
+            _cta_global_barrier(tl.full([], 1, dtype=tl.int32))
+
+        tl.store(
+            dinit_ptr
+            + bh * stride_dfbh
+            + offs_dv[:, None] * stride_dfv
+            + offs_dk[None, :] * stride_dfk,
+            dm_mat,
+            mask=mat_mask,
+            eviction_policy="evict_first",
+        )
+
     # -----------------------------------------------------------------------
     # Triton Kernels: F2 Pairwise (re, im) SO(2) Unit-Norm / Sphere Retraction
     # (Aligned 2D .v2.f32 LDG.E.64/STG.E.64 + dyadic ldexp FP32 + Kahan det + rare FP64 fallback)
@@ -831,7 +1092,7 @@ if _HAS_TRITON:
                     (~d_fin)
                     | (has_d & ((mx_d < _SO2_MIN_NORM_F32) | (mx_d > _SO2_MAX_NORM_F32)))
                     | (has_h & has_d & (tl.abs(e_d - e_h) > 100))
-                    | (has_h & has_d & (tl.abs(tp_s) < 1e-4) & (mx_d > 16.0 * mx_h))
+                    | (has_h & has_d & (tl.abs(tp_s) < _GEO_F32_1E_4) & (mx_d > 16.0 * mx_h))
                 )
             )
         else:
@@ -1018,7 +1279,7 @@ if _HAS_TRITON:
                     | (has_d & ((mx_d < _SO2_MIN_NORM_F32) | (mx_d > _SO2_MAX_NORM_F32)))
                     | (has_h & has_d & (tl.abs(e_d - e_h) > 90))
                     | ((not PRESERVE_RADIUS) & has_h & has_g & (tl.abs(e_g - e_c) > 90))
-                    | (has_h & has_d & (mx_d > 16.0 * mx_h) & (tl.abs(tp_s) < 1e-2))
+                    | (has_h & has_d & (mx_d > 16.0 * mx_h) & (tl.abs(tp_s) < _GEO_F32_1E_2))
                     | (has_h & has_d & (mx_d > 64.0 * mx_h))
                 )
             )
@@ -1724,88 +1985,175 @@ class _FusedGatedDeltaNetYaadFn(torch.autograd.Function):
                 raise RuntimeError("dd_c stride mismatch vs d_c")
             c_cap = min(ctx.chunk_size, seq_len)
             scratch_c = torch.empty((bh, c_cap, d_v, d_k), device=dev, dtype=torch.float32)
-            skhat_c = torch.empty((bh, c_cap, d_k), device=dev, dtype=torch.float32)
             smk_c = torch.empty((bh, c_cap, d_v), device=dev, dtype=torch.float32)
             setilde_c = torch.empty((bh, c_cap, d_v), device=dev, dtype=torch.float32)
-            set_c = (
-                torch.empty((bh, c_cap, d_v), device=dev, dtype=torch.float32)
-                if ctx.use_yaad
-                else setilde_c
-            )
-            sscal_c = torch.empty((bh, c_cap, 4), device=dev, dtype=torch.float64)
-            _gated_deltanet_yaad_bwd_kernel[(bh,)](
-                q_c,
-                k_c,
-                v_c,
-                a_c,
-                b_c,
-                d_c,
-                ckpt_c,
-                scratch_c,
-                skhat_c,
-                smk_c,
-                set_c,
-                setilde_c,
-                sscal_c,
-                do_c,
-                df_c,
-                dq_c,
-                dk_c,
-                dv_c,
-                da_c,
-                db_c,
-                dd_c,
-                dinit_c,
-                q_c.stride(0),
-                q_c.stride(1),
-                q_c.stride(2),
-                k_c.stride(0),
-                k_c.stride(1),
-                k_c.stride(2),
-                v_c.stride(0),
-                v_c.stride(1),
-                v_c.stride(2),
-                a_c.stride(0),
-                a_c.stride(1),
-                b_c.stride(0),
-                b_c.stride(1),
-                d_c.stride(0) if ctx.delta_is_tensor else 0,
-                d_c.stride(1) if ctx.delta_is_tensor else 0,
-                ckpt_c.stride(0),
-                ckpt_c.stride(1),
-                ckpt_c.stride(2),
-                ckpt_c.stride(3),
-                scratch_c.stride(0),
-                scratch_c.stride(1),
-                scratch_c.stride(2),
-                scratch_c.stride(3),
-                skhat_c.stride(0),
-                skhat_c.stride(1),
-                smk_c.stride(0),
-                smk_c.stride(1),
-                sscal_c.stride(0),
-                sscal_c.stride(1),
-                do_c.stride(0),
-                do_c.stride(1),
-                do_c.stride(2),
-                df_c.stride(0),
-                df_c.stride(1),
-                df_c.stride(2),
-                T=seq_len,
-                D_K=d_k,
-                D_V=d_v,
-                CHUNK_SIZE=ctx.chunk_size,
-                K_EPS_BITS=_f64_to_i64_bits(ctx.k_eps),
-                DELTA_SCALAR_BITS=_f64_to_i64_bits(ctx.delta_scalar),
-                HAS_DFINAL=has_dfinal,
-                NORMALIZE_K=ctx.normalize_k,
-                USE_YAAD=ctx.use_yaad,
-                DELTA_IS_TENSOR=ctx.delta_is_tensor,
-                BLOCK_DK=ctx.block_dk,
-                BLOCK_DV=ctx.block_dv,
-                num_warps=ctx.num_warps,
-                num_stages=2,
-            )
+            if (not ctx.use_yaad) and d_v > 32 and ctx.block_dv == 64 and ctx.block_dk <= 64:
+                # 2-CTA BLOCK_DV=32 split (0 cross-CTA barriers => 0 deadlock at >=2048 CTAs!)
+                if ctx.normalize_k:
+                    k64_all = k_c.to(dtype=torch.float64)
+                    norm_k_all = torch.sqrt(
+                        (k64_all * k64_all).sum(dim=-1, keepdim=True) + ctx.k_eps
+                    )
+                    khat_all = (k64_all / norm_k_all).to(dtype=torch.float32).contiguous()
+                else:
+                    khat_all = k_c
+                    norm_k_all = None
+                dq_part = torch.empty((2, bh, seq_len, d_k), device=dev, dtype=torch.float32)
+                dkhat_part = torch.empty((2, bh, seq_len, d_k), device=dev, dtype=torch.float32)
+                da_part = torch.empty((2, bh, seq_len), device=dev, dtype=torch.float64)
+                db_part = torch.empty((2, bh, seq_len), device=dev, dtype=torch.float64)
+                _gated_deltanet_bwd_2cta_kernel[(bh, 2)](
+                    q_c,
+                    khat_all,
+                    v_c,
+                    a_c,
+                    b_c,
+                    ckpt_c,
+                    scratch_c,
+                    smk_c,
+                    setilde_c,
+                    do_c,
+                    df_c,
+                    dq_part,
+                    dkhat_part,
+                    dv_c,
+                    da_part,
+                    db_part,
+                    dinit_c,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    khat_all.stride(0),
+                    khat_all.stride(1),
+                    khat_all.stride(2),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    a_c.stride(0),
+                    a_c.stride(1),
+                    b_c.stride(0),
+                    b_c.stride(1),
+                    ckpt_c.stride(0),
+                    ckpt_c.stride(1),
+                    ckpt_c.stride(2),
+                    ckpt_c.stride(3),
+                    scratch_c.stride(0),
+                    scratch_c.stride(1),
+                    scratch_c.stride(2),
+                    scratch_c.stride(3),
+                    smk_c.stride(0),
+                    smk_c.stride(1),
+                    do_c.stride(0),
+                    do_c.stride(1),
+                    do_c.stride(2),
+                    df_c.stride(0),
+                    df_c.stride(1),
+                    df_c.stride(2),
+                    dq_part.stride(0),
+                    dkhat_part.stride(0),
+                    da_part.stride(0),
+                    T=seq_len,
+                    D_K=d_k,
+                    D_V=d_v,
+                    CHUNK_SIZE=ctx.chunk_size,
+                    HAS_DFINAL=has_dfinal,
+                    BLOCK_DK=ctx.block_dk,
+                    BLOCK_DV=32,
+                    num_warps=4,
+                    num_stages=1,
+                )
+                dq_c = dq_part[0] + dq_part[1]
+                dk_hat_tot = dkhat_part[0] + dkhat_part[1]
+                if ctx.normalize_k and norm_k_all is not None:
+                    k_hat64 = khat_all.to(dtype=torch.float64)
+                    dk_hat64 = dk_hat_tot.to(dtype=torch.float64)
+                    proj_k = (dk_hat64 * k_hat64).sum(dim=-1, keepdim=True)
+                    dk_c = ((dk_hat64 - proj_k * k_hat64) / norm_k_all).to(dtype=torch.float32)
+                else:
+                    dk_c = dk_hat_tot
+                da_c = (da_part[0] + da_part[1]).to(dtype=torch.float32)
+                db_c = (db_part[0] + db_part[1]).to(dtype=torch.float32)
+            else:
+                skhat_c = torch.empty((bh, c_cap, d_k), device=dev, dtype=torch.float32)
+                set_c = (
+                    torch.empty((bh, c_cap, d_v), device=dev, dtype=torch.float32)
+                    if ctx.use_yaad
+                    else setilde_c
+                )
+                sscal_c = torch.empty((bh, c_cap, 4), device=dev, dtype=torch.float64)
+                _gated_deltanet_yaad_bwd_kernel[(bh,)](
+                    q_c,
+                    k_c,
+                    v_c,
+                    a_c,
+                    b_c,
+                    d_c,
+                    ckpt_c,
+                    scratch_c,
+                    skhat_c,
+                    smk_c,
+                    set_c,
+                    setilde_c,
+                    sscal_c,
+                    do_c,
+                    df_c,
+                    dq_c,
+                    dk_c,
+                    dv_c,
+                    da_c,
+                    db_c,
+                    dd_c,
+                    dinit_c,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    a_c.stride(0),
+                    a_c.stride(1),
+                    b_c.stride(0),
+                    b_c.stride(1),
+                    d_c.stride(0) if ctx.delta_is_tensor else 0,
+                    d_c.stride(1) if ctx.delta_is_tensor else 0,
+                    ckpt_c.stride(0),
+                    ckpt_c.stride(1),
+                    ckpt_c.stride(2),
+                    ckpt_c.stride(3),
+                    scratch_c.stride(0),
+                    scratch_c.stride(1),
+                    scratch_c.stride(2),
+                    scratch_c.stride(3),
+                    skhat_c.stride(0),
+                    skhat_c.stride(1),
+                    smk_c.stride(0),
+                    smk_c.stride(1),
+                    sscal_c.stride(0),
+                    sscal_c.stride(1),
+                    do_c.stride(0),
+                    do_c.stride(1),
+                    do_c.stride(2),
+                    df_c.stride(0),
+                    df_c.stride(1),
+                    df_c.stride(2),
+                    T=seq_len,
+                    D_K=d_k,
+                    D_V=d_v,
+                    CHUNK_SIZE=ctx.chunk_size,
+                    K_EPS_BITS=_f64_to_i64_bits(ctx.k_eps),
+                    DELTA_SCALAR_BITS=_f64_to_i64_bits(ctx.delta_scalar),
+                    HAS_DFINAL=has_dfinal,
+                    NORMALIZE_K=ctx.normalize_k,
+                    USE_YAAD=ctx.use_yaad,
+                    DELTA_IS_TENSOR=ctx.delta_is_tensor,
+                    BLOCK_DK=ctx.block_dk,
+                    BLOCK_DV=ctx.block_dv,
+                    num_warps=ctx.num_warps,
+                    num_stages=2,
+                )
         elif bh > 0:
             dq_c.zero_()
             dk_c.zero_()

@@ -343,7 +343,25 @@ _DS_MAX_ABS_Q: Any = _C(8.5)
 _DS_MAX_ABS_Y_REC: Any = _C(4096.0)
 _DS_MIN_POS_P: Any = _C(2.0**-60)  # ~8.6736e-19
 _DS_MIN_POS_VAL: Any = _C(2.0**-40)  # ~9.0949e-13 -> e_p + e_x >= -100 > -103 (Thm 4.7!)
-_DS_MIN_FZ0_ES: Any = _C(1e-4)
+_DS_MIN_FZ0_ES: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-4))[0]))
+_DS_ONE_M_1E4_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1.0 - 1e-4))[0]))
+_DS_LOG_MIN_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-20))[0]))
+_DS_LOG_MAX_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e20))[0]))
+_DS_SMALL_U_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 0.02))[0]))
+_DS_SENTINEL_1E30_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e30))[0]))
+_DS_NEG_SENTINEL_1E30_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", -1e30))[0]))
+_DS_EPS_V_HI_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-6))[0]))
+_DS_EPS_V_LO_F32: Any = _C(
+    float(
+        struct.unpack(
+            "<f",
+            struct.pack("<f", 1e-6 - float(struct.unpack("<f", struct.pack("<f", 1e-6))[0])),
+        )[0]
+    )
+)
+_DS_NEAR_1E10_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-10))[0]))
+_DS_NEAR_1E11_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-11))[0]))
+_DS_NEAR_1E13_F32: Any = _C(float(struct.unpack("<f", struct.pack("<f", 1e-13))[0]))
 
 
 def _raise_kkt_error_bits(bits: int) -> None:
@@ -596,7 +614,7 @@ if _HAS_TRITON:
         z0 = tl.zeros_like(xh)
         one = z0 + 1.0
         half = z0 + 0.5
-        ok = (xh > 1e-20) & (xh < 1e20)
+        ok = (xh > _DS_LOG_MIN_F32) & (xh < _DS_LOG_MAX_F32)
         xhs = tl.where(ok, xh, one)
         xls = tl.where(ok, xl, z0)
 
@@ -629,7 +647,7 @@ if _HAS_TRITON:
         # e_s >= v_s > 0 => diff = e_s - v_s >= 0, u = diff / v_s >= 0
         diff_h, diff_l = _ds_sub(e_sh, e_sl, v_sh, v_sl)
         uh, ul = _ds_div(diff_h, diff_l, v_sh, v_sl)
-        small_u = uh <= 0.02
+        small_u = uh <= _DS_SMALL_U_F32
 
         # When u <= 0.02: log(v_s) + phi(u), phi(u) = u^2 * sum (-1)^m (m+1)/(m+2) u^m
         dvh, dvl = _ds_sub(v_sh, v_sl, one, z0)
@@ -754,8 +772,8 @@ if _HAS_TRITON:
         if USE_FZ0:
             ds_safe = ds_safe & (
                 (tl.abs(FZ0_C0_HI) <= 4096.0)
-                & (FZ0_A_HI >= 1e-4)
-                & (FZ0_A_HI <= 1.0 - 1e-4)
+                & (FZ0_A_HI >= _DS_MIN_FZ0_ES)
+                & (FZ0_A_HI <= _DS_ONE_M_1E4_F32)
                 & (FZ0_W_HI <= 4096.0)
             )
 
@@ -781,7 +799,7 @@ if _HAS_TRITON:
         sm_l = z0
         smx_h = z0
         smx_l = z0
-        q_prev_c = tl.full([BLOCK_R], -1e30, dtype=tl.float32)
+        q_prev_c = tl.full([BLOCK_R], _DS_NEG_SENTINEL_1E30_F32, dtype=tl.float32)
 
         # Streaming O(1)-register FZ0 state (exact stable lexicographic merge of atom 0)
         fz0_a_h = z0 + FZ0_A_HI
@@ -859,14 +877,16 @@ if _HAS_TRITON:
                 ins_now = (~ruin_ins) & _ds_le(x0_h, x0_l, xk_h, xk_l)
                 # Guard ultra-near tie between x_0 and x_k to avoid order flip vs FP64
                 dx0k = tl.abs(_f32_sub_rn(x0_h, xk_h))
-                near_x0k = (~ruin_ins) & (dx0k < 1e-10) & (~_ds_eq(x0_h, x0_l, xk_h, xk_l))
+                near_x0k = (
+                    (~ruin_ins) & (dx0k < _DS_NEAR_1E10_F32) & (~_ds_eq(x0_h, x0_l, xk_h, xk_l))
+                )
                 ds_safe = ds_safe & (~near_x0k)
 
                 c_le0_h, c_le0_l = _ds_add(cdf_h, cdf_l, p_cs, z0)
                 da0_h, _da0_l = _ds_sub(c_le0_h, c_le0_l, fz0_a_h, fz0_a_l)
                 d10_h, _d10_l = _ds_sub(c_le0_h, c_le0_l, one_m_eps_h, one_m_eps_l)
-                near_a0 = (~found_star) & (tl.abs(da0_h) < 1e-11)
-                near_10 = (~found_star) & (tl.abs(d10_h) < 1e-13)
+                near_a0 = (~found_star) & (tl.abs(da0_h) < _DS_NEAR_1E11_F32)
+                near_10 = (~found_star) & (tl.abs(d10_h) < _DS_NEAR_1E13_F32)
                 ds_safe = ds_safe & (~(ins_now & (near_a0 | near_10)))
                 cand0 = (
                     ins_now
@@ -897,8 +917,8 @@ if _HAS_TRITON:
                 c_lek_h, c_lek_l = _ds_add(cdf_h, cdf_l, mk_h, mk_l)
                 dak_h, _dak_l = _ds_sub(c_lek_h, c_lek_l, fz0_a_h, fz0_a_l)
                 d1k_h, _d1k_l = _ds_sub(c_lek_h, c_lek_l, one_m_eps_h, one_m_eps_l)
-                near_ak = (~found_star) & (tl.abs(dak_h) < 1e-11)
-                near_1k = (~found_star) & (tl.abs(d1k_h) < 1e-13)
+                near_ak = (~found_star) & (tl.abs(dak_h) < _DS_NEAR_1E11_F32)
+                near_1k = (~found_star) & (tl.abs(d1k_h) < _DS_NEAR_1E13_F32)
                 ds_safe = ds_safe & (~(near_ak | near_1k))
                 candk = (~found_star) & (
                     _ds_le(fz0_a_h, fz0_a_l, c_lek_h, c_lek_l)
@@ -951,8 +971,8 @@ if _HAS_TRITON:
             c0_l = z0 + FZ0_C0_LO
             v_raw_h, v_raw_l = _ds_add(var_h, var_l, c0_h, c0_l)
             e_raw_h, e_raw_l = _ds_add(es_h, es_l, c0_h, c0_l)
-            eps_v_h = z0 + 9.999999974752427e-07
-            eps_v_l = z0 + 2.524757292488635e-15
+            eps_v_h = z0 + _DS_EPS_V_HI_F32
+            eps_v_l = z0 + _DS_EPS_V_LO_F32
             v_ok_c = _ds_gt(v_raw_h, v_raw_l, eps_v_h, eps_v_l)
             v_sh = tl.where(v_ok_c, v_raw_h, eps_v_h)
             v_sl = tl.where(v_ok_c, v_raw_l, eps_v_l)
@@ -961,7 +981,7 @@ if _HAS_TRITON:
             e_sl = tl.where(e_gt_v, e_raw_l, v_sl)
 
             # Exact #2481 guard: e_s >= 1e-4 (and safe non-zero denominators on bad lanes)
-            ds_safe = ds_safe & (e_sh >= _DS_MIN_FZ0_ES) & (v_sh >= 1e-6)
+            ds_safe = ds_safe & (e_sh >= _DS_MIN_FZ0_ES) & (v_sh >= _DS_EPS_V_HI_F32)
             v_sh_s = tl.where(ds_safe, v_sh, one)
             v_sl_s = tl.where(ds_safe, v_sl, z0)
             e_sh_s = tl.where(ds_safe, e_sh, one)
@@ -969,7 +989,7 @@ if _HAS_TRITON:
 
             ls_h, ls_l = _ds_add(-tl.where(ds_safe, y_raw, z0), z0, c0_h, c0_l)
             l_m_v_h, l_m_v_l = _ds_sub(ls_h, ls_l, v_sh_s, v_sl_s)
-            near_lv = tl.abs(l_m_v_h) < 1e-10
+            near_lv = tl.abs(l_m_v_h) < _DS_NEAR_1E10_F32
             ds_safe = ds_safe & (~near_lv)
             exceed = _ds_le(v_sh_s, v_sl_s, ls_h, ls_l)
             ae_h, ae_l = _ds_mul(fz0_a_h, fz0_a_l, e_sh_s, e_sl_s)
@@ -1089,8 +1109,8 @@ if _HAS_TRITON:
         if USE_FZ0:
             ds_safe = ds_safe & (
                 (tl.abs(FZ0_C0_HI) <= 4096.0)
-                & (FZ0_A_HI >= 1e-4)
-                & (FZ0_A_HI <= 1.0 - 1e-4)
+                & (FZ0_A_HI >= _DS_MIN_FZ0_ES)
+                & (FZ0_A_HI <= _DS_ONE_M_1E4_F32)
                 & (FZ0_W_HI <= 4096.0)
             )
 
@@ -1125,7 +1145,7 @@ if _HAS_TRITON:
         sm_l = z0
         smx_tot_h = z0
         smx_tot_l = z0
-        q_prev_c = tl.full([BLOCK_R], -1e30, dtype=tl.float32)
+        q_prev_c = tl.full([BLOCK_R], _DS_NEG_SENTINEL_1E30_F32, dtype=tl.float32)
         has_tie = tl.zeros([BLOCK_R], dtype=tl.int1)
 
         fz0_a_h = z0 + FZ0_A_HI
@@ -1175,7 +1195,7 @@ if _HAS_TRITON:
             xkc_h, xkc_l = _ds_sub(xk_h, xk_l, xref_h, xref_l)
 
             dky_h, dky_l = _ds_sub(xkc_h, xkc_l, yc_h, yc_l)
-            near_ky = (tl.abs(dky_h) < 1e-11) & (
+            near_ky = (tl.abs(dky_h) < _DS_NEAR_1E11_F32) & (
                 ~_ds_eq(xk_h, xk_l, tl.where(ds_safe, y_raw, z0), z0)
             )
             ds_safe = ds_safe & (~near_ky)
@@ -1184,7 +1204,7 @@ if _HAS_TRITON:
             t1_h, t1_l = _ds_add(t1_h, t1_l, mt1_h, mt1_l)
 
             dk0_h, dk0_l = _ds_sub(xkc_h, xkc_l, x0c_h, x0c_l)
-            near_k0 = (tl.abs(dk0_h) < 1e-11) & (~_ds_eq(xk_h, xk_l, x0_h, x0_l))
+            near_k0 = (tl.abs(dk0_h) < _DS_NEAR_1E11_F32) & (~_ds_eq(xk_h, xk_l, x0_h, x0_l))
             ds_safe = ds_safe & (~near_k0)
             absk0_h, absk0_l = _ds_abs(dk0_h, dk0_l)
             ea0_h, ea0_l = _ds_mul(mk_h, mk_l, absk0_h, absk0_l)
@@ -1209,13 +1229,15 @@ if _HAS_TRITON:
             if USE_FZ0:
                 ins_now = (~ruin_ins) & _ds_le(x0_h, x0_l, xk_h, xk_l)
                 dx0k = tl.abs(_f32_sub_rn(x0_h, xk_h))
-                near_x0k = (~ruin_ins) & (dx0k < 1e-10) & (~_ds_eq(x0_h, x0_l, xk_h, xk_l))
+                near_x0k = (
+                    (~ruin_ins) & (dx0k < _DS_NEAR_1E10_F32) & (~_ds_eq(x0_h, x0_l, xk_h, xk_l))
+                )
                 ds_safe = ds_safe & (~near_x0k)
                 c_le0_h, c_le0_l = _ds_add(cdf_h, cdf_l, p_cs, z0)
                 da0_h, _da0_l = _ds_sub(c_le0_h, c_le0_l, fz0_a_h, fz0_a_l)
                 d10_h, _d10_l = _ds_sub(c_le0_h, c_le0_l, one_m_eps_h, one_m_eps_l)
-                near_a0 = (~found_star) & (tl.abs(da0_h) < 1e-11)
-                near_10 = (~found_star) & (tl.abs(d10_h) < 1e-13)
+                near_a0 = (~found_star) & (tl.abs(da0_h) < _DS_NEAR_1E11_F32)
+                near_10 = (~found_star) & (tl.abs(d10_h) < _DS_NEAR_1E13_F32)
                 ds_safe = ds_safe & (~(ins_now & (near_a0 | near_10)))
                 cand0 = (
                     ins_now
@@ -1246,8 +1268,8 @@ if _HAS_TRITON:
                 c_lek_h, c_lek_l = _ds_add(cdf_h, cdf_l, mk_h, mk_l)
                 dak_h, _dak_l = _ds_sub(c_lek_h, c_lek_l, fz0_a_h, fz0_a_l)
                 d1k_h, _d1k_l = _ds_sub(c_lek_h, c_lek_l, one_m_eps_h, one_m_eps_l)
-                near_ak = (~found_star) & (tl.abs(dak_h) < 1e-11)
-                near_1k = (~found_star) & (tl.abs(d1k_h) < 1e-13)
+                near_ak = (~found_star) & (tl.abs(dak_h) < _DS_NEAR_1E11_F32)
+                near_1k = (~found_star) & (tl.abs(d1k_h) < _DS_NEAR_1E13_F32)
                 ds_safe = ds_safe & (~(near_ak | near_1k))
                 candk = (~found_star) & (
                     _ds_le(fz0_a_h, fz0_a_l, c_lek_h, c_lek_l)
@@ -1269,7 +1291,9 @@ if _HAS_TRITON:
         pr_h, pr_l = _ds_mul(p_cs, z0, e_abs0_h, e_abs0_l)
         t2_h, t2_l = _ds_add(pr_h, pr_l, t2s_h, t2s_l)
         crps_raw_h, crps_raw_l = _ds_sub(t1_h, t1_l, t2_h, t2_l)
-        near_crps0 = (tl.abs(crps_raw_h) < 1e-11) & (~_ds_eq(crps_raw_h, crps_raw_l, z0, z0))
+        near_crps0 = (tl.abs(crps_raw_h) < _DS_NEAR_1E11_F32) & (
+            ~_ds_eq(crps_raw_h, crps_raw_l, z0, z0)
+        )
         ds_safe = ds_safe & (~near_crps0)
         crps_pos = _ds_gt(crps_raw_h, crps_raw_l, z0, z0)
 
@@ -1306,19 +1330,21 @@ if _HAS_TRITON:
             c0_l = z0 + FZ0_C0_LO
             v_raw_h, v_raw_l = _ds_add(var_h, var_l, c0_h, c0_l)
             e_raw_h, e_raw_l = _ds_add(es_h, es_l, c0_h, c0_l)
-            eps_v_h = z0 + 9.999999974752427e-07
-            eps_v_l = z0 + 2.524757292488635e-15
-            ds_safe = ds_safe & (tl.abs(_f32_sub_rn(v_raw_h, eps_v_h)) > 1e-10)
+            eps_v_h = z0 + _DS_EPS_V_HI_F32
+            eps_v_l = z0 + _DS_EPS_V_LO_F32
+            ds_safe = ds_safe & (tl.abs(_f32_sub_rn(v_raw_h, eps_v_h)) > _DS_NEAR_1E10_F32)
             v_unclamped = _ds_gt(v_raw_h, v_raw_l, eps_v_h, eps_v_l)
             v_sh = tl.where(v_unclamped, v_raw_h, eps_v_h)
             v_sl = tl.where(v_unclamped, v_raw_l, eps_v_l)
             er_mv_h, er_mv_l = _ds_sub(e_raw_h, e_raw_l, v_sh, v_sl)
-            ds_safe = ds_safe & ((tl.abs(er_mv_h) > 1e-10) | _ds_eq(e_raw_h, e_raw_l, v_sh, v_sl))
+            ds_safe = ds_safe & (
+                (tl.abs(er_mv_h) > _DS_NEAR_1E10_F32) | _ds_eq(e_raw_h, e_raw_l, v_sh, v_sl)
+            )
             e_gt_v = _ds_gt(e_raw_h, e_raw_l, v_sh, v_sl)
             e_sh = tl.where(e_gt_v, e_raw_h, v_sh)
             e_sl = tl.where(e_gt_v, e_raw_l, v_sl)
 
-            ds_safe = ds_safe & (e_sh >= _DS_MIN_FZ0_ES) & (v_sh >= 1e-6)
+            ds_safe = ds_safe & (e_sh >= _DS_MIN_FZ0_ES) & (v_sh >= _DS_EPS_V_HI_F32)
             v_sh_s = tl.where(ds_safe, v_sh, one)
             v_sl_s = tl.where(ds_safe, v_sl, z0)
             e_sh_s = tl.where(ds_safe, e_sh, one)
@@ -1326,7 +1352,7 @@ if _HAS_TRITON:
 
             ls_h, ls_l = _ds_add(-tl.where(ds_safe, y_raw, z0), z0, c0_h, c0_l)
             l_m_v_h, l_m_v_l = _ds_sub(ls_h, ls_l, v_sh_s, v_sl_s)
-            ds_safe = ds_safe & (tl.abs(l_m_v_h) > 1e-10)
+            ds_safe = ds_safe & (tl.abs(l_m_v_h) > _DS_NEAR_1E10_F32)
             exceed = _ds_le(v_sh_s, v_sl_s, ls_h, ls_l)
 
             inv_a_h, inv_a_l = _ds_div(one, z0, fz0_a_h, fz0_a_l)
@@ -1339,7 +1365,9 @@ if _HAS_TRITON:
             ext_h, ext_l = _ds_mul(lmv_a_h, lmv_a_l, inv_e_h, inv_e_l)
             core_h, core_l = _ds_fz0_core(v_sh_s, v_sl_s, e_sh_s, e_sl_s)
             fz_raw_h, fz_raw_l = _ds_add(ext_h, ext_l, core_h, core_l)
-            ds_safe = ds_safe & ((tl.abs(fz_raw_h) > 1e-10) | _ds_eq(fz_raw_h, fz_raw_l, z0, z0))
+            ds_safe = ds_safe & (
+                (tl.abs(fz_raw_h) > _DS_NEAR_1E10_F32) | _ds_eq(fz_raw_h, fz_raw_l, z0, z0)
+            )
             fz_pos = _ds_gt(fz_raw_h, fz_raw_l, z0, z0)
 
             ind_a_h = tl.where(exceed, inv_a_h, z0)
@@ -1444,7 +1472,9 @@ if _HAS_TRITON:
                     adv = need_scan & (r_e < 18)
                     while tl.sum(adv.to(tl.int32), axis=0) > 0:
                         qn_raw = tl.load(
-                            q_ptr + base_q + (r_e + 1).to(tl.int64), mask=adv, other=1e30
+                            q_ptr + base_q + (r_e + 1).to(tl.int64),
+                            mask=adv,
+                            other=_DS_SENTINEL_1E30_F32,
                         ).to(tl.float32)
                         qn_c = tl.minimum(tl.maximum(qn_raw, -clamp_hi), clamp_hi)
                         same = adv & (qn_c == qk_c)
@@ -3727,10 +3757,13 @@ def fused_box_neutral_kkt_proj_fp32(
                     raise ValueError("Infeasible box bounds: lo > hi")
                 raise ValueError("gross_cap must be >= 0")
 
+    # Pass FP64 views to the exact reference solver (which widens to float64 internally
+    # anyway) so CUDA FP32 auto-dispatch inside ``project_box_neutral_gross_exact``
+    # cannot re-enter ``fused_box_neutral_kkt_proj_fp32`` on large-N (N > 4096) fallbacks.
     out_ref = project_box_neutral_gross_exact(
-        z2d,
-        lo2d,
-        hi2d,
+        z2d.to(dtype=torch.float64),
+        lo2d.to(dtype=torch.float64),
+        hi2d.to(dtype=torch.float64),
         market_neutral=bool(market_neutral),
         target_sum=tgt_fb,
         gross_cap=gcap_fb,
