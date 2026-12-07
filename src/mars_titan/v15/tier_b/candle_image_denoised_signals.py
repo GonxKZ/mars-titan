@@ -348,12 +348,38 @@ def _require_strict_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _safe_int_repr_cids(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
+def _safe_val_repr_cids(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return _safe_int_repr_cids(val)
+    return repr(val)
+
+
 def _require_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(value, (int, np.signedinteger)):
-        raise TypeError(f"{name} must be strict int, got {type(value).__name__} ({value!r})")
-    iv = int(value)
+    if type(value) is int:
+        iv = value
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
+    ):
+        iv = int(value)
+    else:
+        raise TypeError(
+            f"{name} must be strict int, got {type(value).__name__} ({_safe_val_repr_cids(value)})"
+        )
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr_cids(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr_cids(iv)}")
     return iv
 
 
@@ -365,13 +391,35 @@ def _require_finite_float(
     strictly_positive: bool = False,
     max_value: float | None = None,
 ) -> float:
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
+    if type(value) is float:
+        fv = value
+    elif type(value) is int:
+        if value.bit_length() > 1024:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_cids(value)})")
+        try:
+            fv = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_cids(value)})") from exc
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
     ):
-        raise TypeError(f"{name} must be finite float, got {type(value).__name__} ({value!r})")
-    fv = float(value)
+        fv = float(value)
+    elif isinstance(value, np.floating):
+        if value.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} rejects forbidden float dtype "
+                f"{value.dtype}"
+            )
+        fv = float(value)
+    else:
+        raise TypeError(
+            f"{name} must be finite float, got {type(value).__name__} "
+            f"({_safe_val_repr_cids(value)})"
+        )
     if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got {fv!r}")
     if strictly_positive and fv <= 0.0:
         raise ValueError(f"{name} must be > 0, got {fv}")
     if min_value is not None and fv < min_value:
@@ -386,18 +434,20 @@ def _coerce_data_mode(value: DataMode | Enum | str | int) -> DataMode:
         return value
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"data_mode must not be bool, got {value!r}")
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        raise TypeError(f"Unsupported data_mode type {type(value).__name__}")
     if isinstance(value, Enum):
         raise TypeError(
             f"Foreign Enum {type(value).__name__}.{value.name} rejected for data_mode; "
             "pass mars_titan.v15.contracts.types.DataMode"
         )
-    if isinstance(value, (int, np.signedinteger)):
+    if type(value) is int or (isinstance(value, np.signedinteger) and value.dtype.kind == "i"):
         iv = int(value)
         if iv == int(DataMode.MODE_A_PRE2024):
             return DataMode.MODE_A_PRE2024
         if iv == int(DataMode.MODE_B_LIVE_T0):
             return DataMode.MODE_B_LIVE_T0
-        raise ValueError(f"Invalid integer data_mode={iv}; expected 0 or 1")
+        raise ValueError(f"Invalid integer data_mode={_safe_int_repr_cids(iv)}; expected 0 or 1")
     if type(value) is str:
         norm = value.strip().upper()
         if norm in ("MODE_A_PRE2024", "MODE_A", "RESEARCH_HISTORICAL"):
@@ -432,7 +482,14 @@ def _coerce_ieee_float_tensor(
     if isinstance(data, Tensor):
         t = _assert_ieee_fp32_or_fp64_tensor(data, name)
         return t if device is None else t.to(device=device)
+    if isinstance(data, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     if isinstance(data, np.ndarray):
+        if type(data) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(data).__name__}"
+            )
         if data.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
             raise TypeError(
                 f"{name} violates V15 #1934 strict IEEE FP32/FP64 policy: got dtype={data.dtype}"
@@ -1308,7 +1365,8 @@ def _fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
             out_empty.register_hook(_guard_empty_grad)
         return out_empty
     out = _FP64SafeRMSNormFn.apply(x, weight, eps_f)
-    assert isinstance(out, Tensor)
+    if not isinstance(out, Tensor):
+        raise TypeError(f"Expected Tensor from _FP64SafeRMSNormFn, got {type(out).__name__}")
     return out
 
 
@@ -1448,6 +1506,47 @@ def compute_causal_savitzky_golay_kernels_fp64(
     return np.ascontiguousarray(h_mat, dtype=np.float64)
 
 
+_SG_CONV_KERNEL_CACHE: dict[tuple[str, int, int, float], tuple[Tensor, Tensor, Tensor]] = {}
+_SG_CONV_CACHE_MAXSIZE: int = 256
+
+
+def _get_cached_sg_conv_kernels_fp64(
+    device: torch.device,
+    window: int,
+    poly_order: int,
+    exp_decay: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return cached ``(fir_w [3,1,W], moment_w [5,1,W], rhs_w [3,1,W])`` in FP64 on ``device``."""
+    key = (str(device), int(window), int(poly_order), float(exp_decay))
+    cached = _SG_CONV_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    p_eff = min(int(poly_order), int(window) - 1)
+    h_np = compute_causal_savitzky_golay_kernels_fp64(window, poly_order=p_eff, exp_decay=exp_decay)
+    h_pad = np.zeros((3, window), dtype=np.float64)
+    h_pad[: h_np.shape[0], :] = h_np
+    fir_w = torch.from_numpy(h_pad).to(device=device, dtype=torch.float64).unsqueeze(1)
+
+    l_scale = float(max(window - 1, 1))
+    tau = np.arange(-(window - 1), 1, dtype=np.float64)
+    u = tau / l_scale
+    if exp_decay >= 1.0:
+        w_vec = np.ones(window, dtype=np.float64)
+    else:
+        lag = np.arange(window - 1, -1, -1, dtype=np.float64)
+        w_vec = np.exp(math.log(exp_decay) * lag)
+    u2 = u * u
+    m_np = np.stack((w_vec, w_vec * u, w_vec * u2, w_vec * u2 * u, w_vec * u2 * u2), axis=0)
+    r_np = np.stack((w_vec, w_vec * u, w_vec * u2), axis=0)
+    moment_w = torch.from_numpy(np.ascontiguousarray(m_np)).to(device=device, dtype=torch.float64)
+    rhs_w = torch.from_numpy(np.ascontiguousarray(r_np)).to(device=device, dtype=torch.float64)
+    val = (fir_w, moment_w.unsqueeze(1), rhs_w.unsqueeze(1))
+    if len(_SG_CONV_KERNEL_CACHE) >= _SG_CONV_CACHE_MAXSIZE:
+        _SG_CONV_KERNEL_CACHE.pop(next(iter(_SG_CONV_KERNEL_CACHE)))
+    _SG_CONV_KERNEL_CACHE[key] = val
+    return val
+
+
 def _apply_causal_sg_bank_fp64(
     y: Tensor,
     valid: Tensor,
@@ -1458,107 +1557,224 @@ def _apply_causal_sg_bank_fp64(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Apply exact causal one-sided Savitzky-Golay filter bank to ``(M, T)`` in FP64.
 
-    Uses exact tap-ordered sums (guaranteed ``0.000e+00`` prefix-truncation & future-mutation
-    invariance!) with exact prefix-window kernels for ``t < window - 1`` and exact masked WLS
-    when any bar inside a window is ``ERA_ABSENT``.
+    Zero-sync vectorized ``F.conv1d`` FIR bank + analytical scaled-Vandermonde ``3x3``/``2x2``/
+    ``1x1`` Cramer masked WLS solver (with exact shifted-QR fallback only for extreme exponential
+    weight underflow or near-singular masked patterns). Preserves strict causality, ``0.000e+00``
+    cross-row FM-8 isolation, and double-``where`` finite autograd on every masked/absent bar.
 
     Returns ``(level, slope, curvature)`` each of shape ``(M, T)`` in ``torch.float64``.
     """
     m_batch, t_len = y.shape
     device = y.device
+    if m_batch == 0 or t_len == 0:
+        z = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
+        return z, z.clone(), z.clone()
+
+    y_clean = torch.where(valid, y, torch.zeros_like(y))
+    w_eff_len = int(window)
+    p_eff = min(int(poly_order), 2)
+    extreme_decay = exp_decay < 1.0 and ((w_eff_len - 1) * (-math.log(exp_decay)) >= 300.0)
+
+    if not extreme_decay:
+        fir_w, moment_w, rhs_w = _get_cached_sg_conv_kernels_fp64(
+            device, w_eff_len, p_eff, float(exp_decay)
+        )
+        pad_l = w_eff_len - 1
+        y_pad = F.pad(y_clean.unsqueeze(1), (pad_l, 0), value=0.0)
+
+        # Steady-state exact precomputed QR FIR weights (t >= W - 1) via single fused F.conv1d
+        with torch.no_grad():
+            v_f64 = valid.to(dtype=torch.float64)
+            v_pad = F.pad(v_f64.unsqueeze(1), (pad_l, 0), value=0.0)
+            cnt_all = F.conv1d(
+                v_pad,
+                torch.ones((1, 1, w_eff_len), dtype=torch.float64, device=device),
+            ).squeeze(1)
+            full_win = cnt_all >= float(w_eff_len) - 0.5
+            # Check if every steady-state bar is full-valid without sync on capturing CUDA stream
+            is_capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+        # Check all-valid fast path on steady-state + analytical Cramer for prefix/incomplete bars
+        if not is_capturing and bool(valid.all().item()):
+            # Exact FIR steady-state + exact QR prefix kernels for 0-ULP drift even at large offsets
+            level = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
+            slope = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
+            curv = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
+            prefix_end = min(t_len, w_eff_len - 1)
+            for t_idx in range(prefix_end):
+                l_cur = t_idx + 1
+                h_k, _, _ = _get_cached_sg_conv_kernels_fp64(
+                    device, l_cur, min(p_eff, l_cur - 1), float(exp_decay)
+                )
+                h2 = h_k.squeeze(1)  # (3, l_cur)
+                y_seg = y_clean[:, :l_cur]
+                out_p = torch.matmul(y_seg, h2.t())  # (M, 3)
+                level[:, t_idx] = out_p[:, 0]
+                slope[:, t_idx] = out_p[:, 1]
+                curv[:, t_idx] = out_p[:, 2]
+            if t_len >= w_eff_len:
+                fir_out = F.conv1d(y_clean.unsqueeze(1), fir_w)  # (M, 3, t_steady)
+                level[:, w_eff_len - 1 :] = fir_out[:, 0, :]
+                slope[:, w_eff_len - 1 :] = fir_out[:, 1, :]
+                curv[:, w_eff_len - 1 :] = fir_out[:, 2, :]
+            return level, slope, curv
+
+        # General masked / prefix / capturing path: 2 fused F.conv1d calls + zero-sync 3x3 Cramer!
+        with torch.no_grad():
+            mom = F.conv1d(v_pad, moment_w)  # (M, 5, T)
+            m0, m1, m2, m3, m4 = mom[:, 0], mom[:, 1], mom[:, 2], mom[:, 3], mom[:, 4]
+            ones = torch.ones_like(m0)
+            zeros = torch.zeros_like(m0)
+            l_scale = float(max(w_eff_len - 1, 1))
+            inv_l = 1.0 / l_scale
+            inv_l2 = 2.0 / (l_scale * l_scale)
+
+            # Symmetric 3x3 cofactors (scale-invariant conditioning ratio det3 / (m0*m2*m4))
+            c00 = m2 * m4 - m3 * m3
+            c01 = m2 * m3 - m1 * m4
+            c02 = m1 * m3 - m2 * m2
+            c11 = m0 * m4 - m2 * m2
+            c12 = m1 * m2 - m0 * m3
+            c22 = m0 * m2 - m1 * m1
+            det3 = m0 * c00 + m1 * c01 + m2 * c02
+            scale3 = (m0 * m2 * m4).clamp(min=1e-300)
+            ok3 = (
+                (cnt_all >= 2.5)
+                & (p_eff >= 2)
+                & (m0 > 1e-250)
+                & (m2 > 0.0)
+                & (m4 > 0.0)
+                & (det3.abs() > 1e-10 * scale3)
+                & torch.isfinite(det3)
+            )
+            inv_d3 = torch.where(ok3, ones / torch.where(ok3, det3, ones), zeros)
+
+            # Symmetric 2x2 cofactors (deg = 1 linear fallback)
+            det2 = c22
+            scale2 = (m0 * m2).clamp(min=1e-300)
+            ok2 = (
+                (~ok3)
+                & (cnt_all >= 1.5)
+                & (p_eff >= 1)
+                & (m0 > 1e-250)
+                & (m2 > 0.0)
+                & (det2.abs() > 1e-10 * scale2)
+                & torch.isfinite(det2)
+            )
+            inv_d2 = torch.where(ok2, ones / torch.where(ok2, det2, ones), zeros)
+
+            # Deg = 0 weighted constant fallback
+            ok1 = (~ok3) & (~ok2) & (cnt_all >= 0.5) & (m0 > 1e-300)
+            inv_m0 = torch.where(ok1, ones / torch.where(ok1, m0, ones), zeros)
+
+            # Exact linear combiner weights over (b0, b1, b2) -> (level, slope, curv)
+            w_l0 = torch.where(ok3, c00 * inv_d3, torch.where(ok2, m2 * inv_d2, inv_m0))
+            w_l1 = torch.where(ok3, c01 * inv_d3, torch.where(ok2, -m1 * inv_d2, zeros))
+            w_l2 = torch.where(ok3, c02 * inv_d3, zeros)
+
+            w_s0 = torch.where(
+                ok3, (c01 * inv_d3) * inv_l, torch.where(ok2, (-m1 * inv_d2) * inv_l, zeros)
+            )
+            w_s1 = torch.where(
+                ok3, (c11 * inv_d3) * inv_l, torch.where(ok2, (m0 * inv_d2) * inv_l, zeros)
+            )
+            w_s2 = torch.where(ok3, (c12 * inv_d3) * inv_l, zeros)
+
+            w_c0 = torch.where(ok3, (c02 * inv_d3) * inv_l2, zeros)
+            w_c1 = torch.where(ok3, (c12 * inv_d3) * inv_l2, zeros)
+            w_c2 = torch.where(ok3, (c22 * inv_d3) * inv_l2, zeros)
+
+        rhs = F.conv1d(y_pad, rhs_w)  # (M, 3, T) — linear in y_clean!
+        b0, b1, b2 = rhs[:, 0], rhs[:, 1], rhs[:, 2]
+        level = w_l0 * b0 + w_l1 * b1 + w_l2 * b2
+        slope = w_s0 * b0 + w_s1 * b1 + w_s2 * b2
+        curv = w_c0 * b0 + w_c1 * b1 + w_c2 * b2
+
+        # Blend exact precomputed QR prefix & steady-state FIR weights on every full-valid
+        # causal window so every row executes the EXACT same arithmetic path regardless of
+        # whether sibling rows in the batch carry NaN/gaps (0.000e+00 cross-row FM-8 grads!).
+        prefix_end = min(t_len, w_eff_len - 1)
+        if prefix_end > 0:
+            pref_l: list[Tensor] = []
+            pref_s: list[Tensor] = []
+            pref_c: list[Tensor] = []
+            for t_idx in range(prefix_end):
+                l_cur = t_idx + 1
+                h_k, _, _ = _get_cached_sg_conv_kernels_fp64(
+                    device, l_cur, min(p_eff, l_cur - 1), float(exp_decay)
+                )
+                h2 = h_k.squeeze(1)  # (3, l_cur)
+                out_p = torch.matmul(y_clean[:, :l_cur], h2.t())  # (M, 3)
+                p_ok = cnt_all[:, t_idx] >= float(l_cur) - 0.5
+                pref_l.append(torch.where(p_ok, out_p[:, 0], level[:, t_idx]))
+                pref_s.append(torch.where(p_ok, out_p[:, 1], slope[:, t_idx]))
+                pref_c.append(torch.where(p_ok, out_p[:, 2], curv[:, t_idx]))
+            lv_pre = torch.stack(pref_l, dim=-1)
+            sl_pre = torch.stack(pref_s, dim=-1)
+            cv_pre = torch.stack(pref_c, dim=-1)
+        else:
+            lv_pre = sl_pre = cv_pre = None
+
+        if t_len >= w_eff_len:
+            fir_out = F.conv1d(y_clean.unsqueeze(1), fir_w)  # (M, 3, t_steady)
+            fw_s = full_win[:, w_eff_len - 1 :]
+            lv_s = torch.where(fw_s, fir_out[:, 0, :], level[:, w_eff_len - 1 :])
+            sl_s = torch.where(fw_s, fir_out[:, 1, :], slope[:, w_eff_len - 1 :])
+            cv_s = torch.where(fw_s, fir_out[:, 2, :], curv[:, w_eff_len - 1 :])
+            if lv_pre is not None and sl_pre is not None and cv_pre is not None:
+                level = torch.cat((lv_pre, lv_s), dim=-1)
+                slope = torch.cat((sl_pre, sl_s), dim=-1)
+                curv = torch.cat((cv_pre, cv_s), dim=-1)
+            else:
+                level, slope, curv = lv_s, sl_s, cv_s
+        elif lv_pre is not None and sl_pre is not None and cv_pre is not None:
+            level, slope, curv = lv_pre, sl_pre, cv_pre
+
+        # Rare ill-conditioned / near-underflow masked window fallback to exact shifted-QR
+        if not is_capturing:
+            need_qr = (
+                valid
+                & (~full_win)
+                & (
+                    ((cnt_all >= 2.5) & (p_eff >= 2) & (~ok3))
+                    | ((cnt_all >= 1.5) & (p_eff >= 1) & (~ok3) & (~ok2))
+                    | (m0 <= 1e-250)
+                )
+            )
+            if bool(need_qr.any().item()):
+                y_u = y_pad.squeeze(1).unfold(-1, w_eff_len, 1)  # (M, T, W)
+                v_u = v_pad.squeeze(1).unfold(-1, w_eff_len, 1) > 0.5
+                lv_q, sl_q, cv_q = _masked_sg_wls_batch_fp64(
+                    y_u[need_qr], v_u[need_qr], poly_order=p_eff, exp_decay=exp_decay
+                )
+                level = level.clone()
+                slope = slope.clone()
+                curv = curv.clone()
+                level[need_qr] = lv_q
+                slope[need_qr] = sl_q
+                curv[need_qr] = cv_q
+
+        z0 = torch.zeros_like(level)
+        return (
+            torch.where(valid, level, z0),
+            torch.where(valid, slope, z0),
+            torch.where(valid, curv, z0),
+        )
+
+    # Extreme exponential decay ((W-1)*(-log(exp_decay)) >= 300): exact shifted-QR path
     level = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
     slope = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
     curv = torch.zeros((m_batch, t_len), dtype=torch.float64, device=device)
-    if m_batch == 0 or t_len == 0:
-        return level, slope, curv
-
-    # Precompute exact causal kernels for full window & warmup prefix lengths 1..window-1
-    full_l = min(window, t_len)
-    h_prefix: dict[int, Tensor] = {}
-    for l_cur in range(1, full_l + 1):
-        p_cur = min(poly_order, l_cur - 1)
-        h_np = compute_causal_savitzky_golay_kernels_fp64(
-            l_cur, poly_order=p_cur, exp_decay=exp_decay
+    pad_l = w_eff_len - 1
+    y_pad_e = F.pad(y_clean, (pad_l, 0), value=0.0).unfold(-1, w_eff_len, 1)
+    v_pad_e = F.pad(valid, (pad_l, 0), value=False).unfold(-1, w_eff_len, 1)
+    if bool(valid.any().item()):
+        lv_e, sl_e, cv_e = _masked_sg_wls_batch_fp64(
+            y_pad_e[valid], v_pad_e[valid], poly_order=p_eff, exp_decay=exp_decay
         )
-        h_prefix[l_cur] = torch.from_numpy(h_np).to(device=device, dtype=torch.float64)
-
-    all_valid = bool(valid.all().item())
-
-    y_clean = torch.where(valid, y, torch.zeros_like(y))
-
-    # Exact prefix bars t = 0 .. full_l - 2 (per-row incomplete mask => 0.000e+00 FP64 FM-8!)
-    prefix_end = min(t_len, window - 1)
-    for t_idx in range(prefix_end):
-        l_cur = t_idx + 1
-        y_seg = y_clean[:, :l_cur]
-        v_seg = valid[:, :l_cur]
-        h_k = h_prefix[l_cur]
-        lv = (y_seg * h_k[0].unsqueeze(0)).sum(dim=-1)
-        sl = (
-            (y_seg * h_k[1].unsqueeze(0)).sum(dim=-1) if h_k.shape[0] >= 2 else torch.zeros_like(lv)
-        )
-        cv = (
-            (y_seg * h_k[2].unsqueeze(0)).sum(dim=-1) if h_k.shape[0] >= 3 else torch.zeros_like(lv)
-        )
-        if not all_valid:
-            incomplete_p = ~v_seg.all(dim=-1)
-            if bool(incomplete_p.any().item()):
-                lv_i, sl_i, cv_i = _masked_sg_wls_batch_fp64(
-                    y_seg[incomplete_p],
-                    v_seg[incomplete_p],
-                    poly_order=min(poly_order, l_cur - 1),
-                    exp_decay=exp_decay,
-                )
-                lv = lv.clone()
-                sl = sl.clone()
-                cv = cv.clone()
-                lv[incomplete_p] = lv_i
-                sl[incomplete_p] = sl_i
-                cv[incomplete_p] = cv_i
-        level[:, t_idx] = lv
-        slope[:, t_idx] = sl
-        curv[:, t_idx] = cv
-
-    # Steady-state bars t = window - 1 .. T - 1 via exact tap-ordered sums (0.000e+00 prefix drift!)
-    if t_len >= window:
-        h_full = h_prefix[window]
-        t_steady = t_len - window + 1
-        lv_s = torch.zeros((m_batch, t_steady), dtype=torch.float64, device=device)
-        sl_s = torch.zeros((m_batch, t_steady), dtype=torch.float64, device=device)
-        cv_s = torch.zeros((m_batch, t_steady), dtype=torch.float64, device=device)
-        for k in range(window):
-            y_tap = y_clean[:, k : k + t_steady]
-            lv_s = lv_s + h_full[0, k] * y_tap
-            if h_full.shape[0] >= 2:
-                sl_s = sl_s + h_full[1, k] * y_tap
-            if h_full.shape[0] >= 3:
-                cv_s = cv_s + h_full[2, k] * y_tap
-
-        if not all_valid:
-            y_win = y_clean.unfold(-1, window, 1)  # (M, t_steady, window)
-            v_win = valid.unfold(-1, window, 1)
-            incomplete = ~v_win.all(dim=-1)
-            if bool(incomplete.any().item()):
-                y_inc = y_win[incomplete]
-                v_inc = v_win[incomplete]
-                lv_i, sl_i, cv_i = _masked_sg_wls_batch_fp64(
-                    y_inc, v_inc, poly_order=poly_order, exp_decay=exp_decay
-                )
-                lv_s = lv_s.clone()
-                sl_s = sl_s.clone()
-                cv_s = cv_s.clone()
-                lv_s[incomplete] = lv_i
-                sl_s[incomplete] = sl_i
-                cv_s[incomplete] = cv_i
-
-        level[:, window - 1 :] = lv_s
-        slope[:, window - 1 :] = sl_s
-        curv[:, window - 1 :] = cv_s
-
-    # Zero out absent target bars cleanly
-    level = torch.where(valid, level, torch.zeros_like(level))
-    slope = torch.where(valid, slope, torch.zeros_like(slope))
-    curv = torch.where(valid, curv, torch.zeros_like(curv))
+        level[valid] = lv_e
+        slope[valid] = sl_e
+        curv[valid] = cv_e
     return level, slope, curv
 
 

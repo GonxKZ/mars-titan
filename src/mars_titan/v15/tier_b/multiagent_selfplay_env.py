@@ -24,7 +24,6 @@ import hashlib
 import inspect
 import math
 import os
-import pickle
 import struct
 import subprocess
 import sys
@@ -108,7 +107,9 @@ __all__ = [
     "V15_MA_DIV_BY_ZERO",
     "V15_MA_INVALID_ARGUMENT",
     "V15_MA_NUM_POPS",
+    "V15_MA_OBS_FEATURES",
     "V15_MA_OK",
+    "V15_MA_ROLLOUT_MAX_THREADS",
     "CausalMaObservation",
     "DFLOutput",
     "DifferentiableDFLPortfolioLayer",
@@ -118,6 +119,7 @@ __all__ = [
     "MaAccountStatePy",
     "MaAssetStatePy",
     "MaBarInputPy",
+    "MaSoaRolloutResult",
     "MaStepConfigPy",
     "MaStepOutputPy",
     "MaStepReceipt",
@@ -127,7 +129,9 @@ __all__ = [
     "build_v15_multiagent_library",
     "compute_jpc_metric",
     "dual_cvar_regret_weights",
+    "enforce_strict_ieee_fp32_ma",
     "philox4x32_10_ma_py",
+    "philox_symmetric_jitter_py",
     "sha256_ma_state_digest_py",
     "step_multiagent_py",
 ]
@@ -136,7 +140,11 @@ __all__ = [
 # Canonical Constants Matching native/include/v15_multiagent_sim.hpp
 # ---------------------------------------------------------------------------
 I128_MIN: int = -(1 << 127)
+I64_PAD_SENTINEL: int = I64_MIN + 1
 V15_MA_NUM_POPS: int = 5
+V15_MA_OBS_FEATURES: int = 16
+V15_MA_ROLLOUT_MAX_THREADS: int = 4096
+_LEGAL_MARKET_IDS: tuple[int, int, int] = (1, 2, 3)
 POP_MM: int = 0
 POP_PREDATOR: int = 1
 POP_MOMENTUM: int = 2
@@ -251,6 +259,69 @@ def _ewma_update_i64_checked(prev_val: int, new_val: int, decay_q32: int) -> tup
     return narrow_i128_to_i64(total)
 
 
+def _is_ts_sentinel_i64(ts: int) -> bool:
+    return ts == I64_MIN or ts == I64_PAD_SENTINEL
+
+
+def _philox_symmetric_jitter_unbiased(
+    world_seed: int,
+    episode_id: int,
+    step_idx: int,
+    asset_uid: int,
+    pop_id: int,
+    draw0: tuple[int, int, int, int],
+    max_jitter_ppb: int,
+) -> tuple[int, int]:
+    """Exact 64-bit Lemire rejection sampler matching C++20 `philox_symmetric_jitter_unbiased`."""
+    if max_jitter_ppb <= 0:
+        return V15_MA_OK, 0
+    span = 2 * max_jitter_ppb + 1
+    x = ((draw0[1] & U32_MASK) << 32) | (draw0[0] & U32_MASK)
+    m = x * span
+    lo = m & U64_MAX
+    if lo < span:
+        thresh = ((1 << 64) - span) % span
+        use_hi_half = True
+        next_ord = 1
+        cur_draw = draw0
+        while lo < thresh:
+            if use_hi_half:
+                x = ((cur_draw[3] & U32_MASK) << 32) | (cur_draw[2] & U32_MASK)
+                use_hi_half = False
+            else:
+                st, cur_draw = philox4x32_10_ma_py(
+                    world_seed, episode_id, step_idx, asset_uid, pop_id, next_ord
+                )
+                if st != V15_MA_OK:
+                    return st, 0
+                next_ord += 1
+                x = ((cur_draw[1] & U32_MASK) << 32) | (cur_draw[0] & U32_MASK)
+                use_hi_half = True
+            m = x * span
+            lo = m & U64_MAX
+    idx = m >> 64
+    return V15_MA_OK, idx - max_jitter_ppb
+
+
+def philox_symmetric_jitter_py(
+    world_seed: int,
+    episode_id: int,
+    step_idx: int,
+    asset_uid: int,
+    pop_id: int,
+    max_jitter_ppb: int,
+) -> tuple[int, int]:
+    """Unbiased deterministic Philox symmetric jitter in `[-max_jitter_ppb, +max_jitter_ppb]`."""
+    if max_jitter_ppb < 0 or max_jitter_ppb > RATE_PPB_SCALE:
+        return V15_MA_INVALID_ARGUMENT, 0
+    st, draw0 = philox4x32_10_ma_py(world_seed, episode_id, step_idx, asset_uid, pop_id, 0)
+    if st != V15_MA_OK:
+        return st, 0
+    return _philox_symmetric_jitter_unbiased(
+        world_seed, episode_id, step_idx, asset_uid, pop_id, draw0, max_jitter_ppb
+    )
+
+
 def _philox_symmetric_jitter(word: int, max_jitter_ppb: int) -> int:
     if max_jitter_ppb <= 0:
         return 0
@@ -260,7 +331,11 @@ def _philox_symmetric_jitter(word: int, max_jitter_ppb: int) -> int:
 
 
 def _in_int_range(v: int, lo: int, hi: int) -> bool:
-    return (not isinstance(v, bool)) and isinstance(v, int) and (lo <= v <= hi)
+    return (
+        not isinstance(v, (bool, np.bool_, np.timedelta64, np.datetime64))
+        and isinstance(v, int)
+        and (lo <= v <= hi)
+    )
 
 
 def _validate_ma_wire_ranges(
@@ -611,6 +686,16 @@ def step_multiagent_py(
     if cfg.step_idx != prev_account.next_step_idx:
         return _rollback(V15_MA_CLOCK_NON_MONOTONIC)
 
+    if (
+        _is_ts_sentinel_i64(cfg.step_ts_ns)
+        or _is_ts_sentinel_i64(cfg.bar_open_ts_ns)
+        or _is_ts_sentinel_i64(cfg.bar_close_ts_ns)
+        or (
+            prev_account.has_committed_ts != 0
+            and _is_ts_sentinel_i64(prev_account.last_committed_ts_ns)
+        )
+    ):
+        return _rollback(V15_MA_CLOCK_NON_MONOTONIC)
     if prev_account.has_committed_ts != 0 and cfg.step_ts_ns < prev_account.last_committed_ts_ns:
         return _rollback(V15_MA_CLOCK_NON_MONOTONIC)
     if cfg.bar_open_ts_ns < cfg.step_ts_ns or cfg.bar_close_ts_ns < cfg.bar_open_ts_ns:
@@ -672,32 +757,33 @@ def step_multiagent_py(
         clk_flags, t_ts, pc_ts, adv_ts, sig_ts = _bar_clock_wire_fields(bar)
         if (clk_flags & ~V15_MA_CLK_ALL_PRESENT) != 0:
             return _rollback(V15_MA_INVALID_ARGUMENT)
-        # P0-B4-2: Explicit execution-time provenance matching C++20 0-bit identically!
+        # P0-B4-2 + S1-P1-15: Explicit provenance rejecting both INT64_MIN and INT64_MIN+1!
         if (clk_flags & V15_MA_CLK_TAPE_PRESENT) != 0:
-            if t_ts == I64_MIN or t_ts > cfg.bar_open_ts_ns:
+            if _is_ts_sentinel_i64(t_ts) or t_ts > cfg.bar_open_ts_ns:
                 return _rollback(V15_MA_CAUSALITY_VIOLATION)
         elif bar.tape_ofi_micro != 0:
             return _rollback(V15_MA_CAUSALITY_VIOLATION)
         if (
             (clk_flags & V15_MA_CLK_PREV_CLOSE_PRESENT) == 0
-            or pc_ts == I64_MIN
+            or _is_ts_sentinel_i64(pc_ts)
             or pc_ts > cfg.bar_open_ts_ns
         ):
             return _rollback(V15_MA_CAUSALITY_VIOLATION)
         if (
             (clk_flags & V15_MA_CLK_ADV_PRESENT) == 0
-            or adv_ts == I64_MIN
+            or _is_ts_sentinel_i64(adv_ts)
             or adv_ts > cfg.bar_open_ts_ns
         ):
             return _rollback(V15_MA_CAUSALITY_VIOLATION)
         if (
             (clk_flags & V15_MA_CLK_SIGMA_PRESENT) == 0
-            or sig_ts == I64_MIN
+            or _is_ts_sentinel_i64(sig_ts)
             or sig_ts > cfg.bar_open_ts_ns
         ):
             return _rollback(V15_MA_CAUSALITY_VIOLATION)
         if (
-            (bar.bar_tradability_bits & TRAD_BITS_RESERVED_MASK) != 0
+            asset.market_id not in _LEGAL_MARKET_IDS
+            or (bar.bar_tradability_bits & TRAD_BITS_RESERVED_MASK) != 0
             or (asset.tradability_bits & TRAD_BITS_RESERVED_MASK) != 0
             or (asset.active_pop_mask & ~POP_MASK_ALL) != 0
             or asset.last_order_sign < -1
@@ -827,7 +913,17 @@ def step_multiagent_py(
             if not ok_rs or raw_skew == I64_MIN:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
             mm_skew_ppb = -raw_skew
-            j0 = _philox_symmetric_jitter(pop_prng[POP_MM][0], cfg.prng_jitter_ppb)
+            jst0, j0 = _philox_symmetric_jitter_unbiased(
+                cfg.world_seed,
+                cfg.episode_id,
+                cfg.step_idx,
+                asset.asset_uid,
+                POP_MM,
+                pop_prng[POP_MM],
+                cfg.prng_jitter_ppb,
+            )
+            if jst0 != V15_MA_OK:
+                return _rollback(jst0)
             ok_j, total_jitter_ppb = checked_add_i64(total_jitter_ppb, j0)
             if not ok_j:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
@@ -870,7 +966,17 @@ def step_multiagent_py(
                 if not ok_mf:
                     return _rollback(V15_MA_ARITH_OVERFLOW)
                 pred_frontrun_ppb = mag_fr if cur_sign > 0 else -mag_fr
-            j1 = _philox_symmetric_jitter(pop_prng[POP_PREDATOR][0], cfg.prng_jitter_ppb)
+            jst1, j1 = _philox_symmetric_jitter_unbiased(
+                cfg.world_seed,
+                cfg.episode_id,
+                cfg.step_idx,
+                asset.asset_uid,
+                POP_PREDATOR,
+                pop_prng[POP_PREDATOR],
+                cfg.prng_jitter_ppb,
+            )
+            if jst1 != V15_MA_OK:
+                return _rollback(jst1)
             ok_j, total_jitter_ppb = checked_add_i64(total_jitter_ppb, j1)
             if not ok_j:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
@@ -894,7 +1000,17 @@ def step_multiagent_py(
                 if not ok_mm:
                     return _rollback(V15_MA_ARITH_OVERFLOW)
                 mom_crowd_ppb = mag_mom if mom_dir > 0 else -mag_mom
-            j2 = _philox_symmetric_jitter(pop_prng[POP_MOMENTUM][0], cfg.prng_jitter_ppb)
+            jst2, j2 = _philox_symmetric_jitter_unbiased(
+                cfg.world_seed,
+                cfg.episode_id,
+                cfg.step_idx,
+                asset.asset_uid,
+                POP_MOMENTUM,
+                pop_prng[POP_MOMENTUM],
+                cfg.prng_jitter_ppb,
+            )
+            if jst2 != V15_MA_OK:
+                return _rollback(jst2)
             ok_j, total_jitter_ppb = checked_add_i64(total_jitter_ppb, j2)
             if not ok_j:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
@@ -932,7 +1048,17 @@ def step_multiagent_py(
                     if cur_sign != 0 and cur_sign == -fade_dir:
                         take = min(abs_exec_u, headroom)
                         meanrev_inv_delta = take if fade_dir > 0 else -take
-            j3 = _philox_symmetric_jitter(pop_prng[POP_MEANREV][0], cfg.prng_jitter_ppb)
+            jst3, j3 = _philox_symmetric_jitter_unbiased(
+                cfg.world_seed,
+                cfg.episode_id,
+                cfg.step_idx,
+                asset.asset_uid,
+                POP_MEANREV,
+                pop_prng[POP_MEANREV],
+                cfg.prng_jitter_ppb,
+            )
+            if jst3 != V15_MA_OK:
+                return _rollback(jst3)
             ok_j, total_jitter_ppb = checked_add_i64(total_jitter_ppb, j3)
             if not ok_j:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
@@ -956,7 +1082,17 @@ def step_multiagent_py(
                 cascade_mag = min(cascade_mag, cfg.liq_max_cascade_ppb)
                 liq_cascade_ppb = -cascade_mag
                 liq_spread_add_ppb = cascade_mag // 2
-            j4 = _philox_symmetric_jitter(pop_prng[POP_LIQUIDATOR][0], cfg.prng_jitter_ppb)
+            jst4, j4 = _philox_symmetric_jitter_unbiased(
+                cfg.world_seed,
+                cfg.episode_id,
+                cfg.step_idx,
+                asset.asset_uid,
+                POP_LIQUIDATOR,
+                pop_prng[POP_LIQUIDATOR],
+                cfg.prng_jitter_ppb,
+            )
+            if jst4 != V15_MA_OK:
+                return _rollback(jst4)
             ok_j, total_jitter_ppb = checked_add_i64(total_jitter_ppb, j4)
             if not ok_j:
                 return _rollback(V15_MA_ARITH_OVERFLOW)
@@ -1154,7 +1290,17 @@ def sha256_ma_state_digest_py(
     h = hashlib.sha256()
     h.update(b"V15_MA_DGST1")
     n_assets = len(assets)
-    h.update(struct.pack("<IB", n_assets, 1 if account is not None else 0))
+    assets_present = 1 if assets is not None else 0
+    outputs_present = 1 if (outputs is not None and (len(outputs) > 0 or n_assets == 0)) else 0
+    h.update(
+        struct.pack(
+            "<IBBB",
+            n_assets,
+            1 if account is not None else 0,
+            assets_present,
+            outputs_present,
+        )
+    )
 
     def _pack_i128(v: int) -> bytes:
         lo, hi = i128_to_wire(v)
@@ -1365,12 +1511,103 @@ class _CTypesMaAbiLayout(ct.Structure):
     ]
 
 
-assert ct.sizeof(_CTypesMaAssetState) == 112 and ct.alignment(_CTypesMaAssetState) == 8
-assert ct.sizeof(_CTypesMaBarInput) == 128 and ct.alignment(_CTypesMaBarInput) == 8
-assert ct.sizeof(_CTypesMaAccountState) == 120 and ct.alignment(_CTypesMaAccountState) == 8
-assert ct.sizeof(_CTypesMaStepOutput) == 152 and ct.alignment(_CTypesMaStepOutput) == 8
-assert ct.sizeof(_CTypesMaStepConfig) == 208 and ct.alignment(_CTypesMaStepConfig) == 8
-assert ct.sizeof(_CTypesMaAbiLayout) == 128 and ct.alignment(_CTypesMaAbiLayout) == 8
+class _CTypesMaRolloutSoATape(ct.Structure):
+    _fields_ = [
+        ("n_worlds", ct.c_uint32),
+        ("n_steps", ct.c_uint32),
+        ("n_assets", ct.c_uint32),
+        ("num_threads", ct.c_uint32),
+        ("shared_clocks", ct.c_uint8),
+        ("shared_bars", ct.c_uint8),
+        ("per_world_actions", ct.c_uint8),
+        ("digest_mode", ct.c_uint8),
+        ("emit_obs_fp32", ct.c_uint8),
+        ("shared_config", ct.c_uint8),
+        ("reserved", ct.c_uint8 * 2),
+        ("base_configs", ct.c_void_p),
+        ("step_ts_ns", ct.c_void_p),
+        ("bar_open_ts_ns", ct.c_void_p),
+        ("bar_close_ts_ns", ct.c_void_p),
+        ("prev_close_px_i64", ct.c_void_p),
+        ("open_px_i64", ct.c_void_p),
+        ("close_px_i64", ct.c_void_p),
+        ("adv_micro", ct.c_void_p),
+        ("sigma_q32", ct.c_void_p),
+        ("base_half_spread_ppb", ct.c_void_p),
+        ("commission_ppb", ct.c_void_p),
+        ("prev_close_avail_ts_ns", ct.c_void_p),
+        ("adv_avail_ts_ns", ct.c_void_p),
+        ("sigma_avail_ts_ns", ct.c_void_p),
+        ("agent_order_qty_micro", ct.c_void_p),
+        ("tape_ofi_micro", ct.c_void_p),
+        ("tape_avail_ts_ns", ct.c_void_p),
+        ("max_part_qty_micro", ct.c_void_p),
+        ("clock_presence_flags", ct.c_void_p),
+        ("bar_tradability_bits", ct.c_void_p),
+        ("io_asset_state", ct.c_void_p),
+        ("io_account_state", ct.c_void_p),
+        ("out_nav_fp64", ct.c_void_p),
+        ("out_net_pnl_fp64", ct.c_void_p),
+        ("out_exec_qty_micro", ct.c_void_p),
+        ("out_exec_px_i64", ct.c_void_p),
+        ("out_obs_fp32", ct.c_void_p),
+        ("out_last_outputs", ct.c_void_p),
+        ("out_sha256_per_world", ct.c_void_p),
+        ("out_world_status", ct.c_void_p),
+    ]
+
+
+class _CTypesMaSoaAbiLayout(ct.Structure):
+    _fields_ = [
+        ("sizeof_tape", ct.c_uint64),
+        ("alignof_tape", ct.c_uint64),
+        ("offsetof_base_configs", ct.c_uint64),
+        ("offsetof_io_asset_state", ct.c_uint64),
+        ("offsetof_out_obs_fp32", ct.c_uint64),
+        ("offsetof_out_sha256", ct.c_uint64),
+        ("obs_features", ct.c_uint32),
+        ("openmp_enabled", ct.c_uint32),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class MaSoaRolloutResult:
+    """Zero-copy batched SoA multi-agent rollout outputs (`0`-bit parity vs step-by-step AoS)."""
+
+    status: int
+    world_status: np.ndarray  # int32 [B]
+    sha256_per_world: np.ndarray  # uint8 [B, 32]
+    nav_fp64: np.ndarray | None  # float64 [B, T]
+    net_pnl_fp64: np.ndarray | None  # float64 [B, T]
+    exec_qty_micro: np.ndarray | None  # int64 [B, T, N]
+    exec_px_i64: np.ndarray | None  # int64 [B, T, N]
+    obs_fp32: np.ndarray | None  # float32 [B, T, N, 16] (strict IEEE FP32)
+    final_assets_buf: ct.Array[Any]  # _CTypesMaAssetState * (B * N)
+    final_accounts_buf: ct.Array[Any]  # _CTypesMaAccountState * B
+    last_outputs_buf: ct.Array[Any] | None  # _CTypesMaStepOutput * (B * N)
+
+
+for _abi_name, _abi_cls, _abi_sz, _abi_al in (
+    ("_CTypesMaAssetState", _CTypesMaAssetState, 112, 8),
+    ("_CTypesMaBarInput", _CTypesMaBarInput, 128, 8),
+    ("_CTypesMaAccountState", _CTypesMaAccountState, 120, 8),
+    ("_CTypesMaStepOutput", _CTypesMaStepOutput, 152, 8),
+    ("_CTypesMaStepConfig", _CTypesMaStepConfig, 208, 8),
+    ("_CTypesMaAbiLayout", _CTypesMaAbiLayout, 128, 8),
+    (
+        "_CTypesMaRolloutSoATape",
+        _CTypesMaRolloutSoATape,
+        24 + 30 * ct.sizeof(ct.c_void_p),
+        ct.alignment(ct.c_void_p),
+    ),
+    ("_CTypesMaSoaAbiLayout", _CTypesMaSoaAbiLayout, 56, 8),
+):
+    if ct.sizeof(_abi_cls) != _abi_sz or ct.alignment(_abi_cls) != _abi_al:
+        raise RuntimeError(
+            f"C ABI layout mismatch for {_abi_name}: "
+            f"got ({ct.sizeof(_abi_cls)}, {ct.alignment(_abi_cls)}), "
+            f"expected ({_abi_sz}, {_abi_al})"
+        )
 
 
 def _assert_aligned_ptr(obj: ct._CData, align: int, label: str) -> None:
@@ -1407,7 +1644,7 @@ def build_v15_multiagent_library(
         exact_hdr.read_bytes()
         + ma_hdr.read_bytes()
         + ma_src.read_bytes()
-        + (b"ubsan" if sanitize_ubsan else b"o3")
+        + (b"ubsan_fpcontract_off_v2" if sanitize_ubsan else b"o3_omp_fpcontract_off_v2")
     ).hexdigest()
     # P2-B4-New2: Content-addressed .so filename eliminates cross-worktree publication races!
     so_path = build_dir / f"libv15_multiagent_sim{suffix}_{src_hash[:16]}.so"
@@ -1429,6 +1666,7 @@ def build_v15_multiagent_library(
             "-Wextra",
             "-Werror",
             "-fno-fast-math",
+            "-ffp-contract=off",
             "-fsanitize=alignment,undefined",
             "-fno-sanitize-recover=all",
             "-fPIC",
@@ -1439,16 +1677,18 @@ def build_v15_multiagent_library(
             str(tmp_so),
             "-lubsan",
         ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     else:
-        cmd = [
+        cmd_omp = [
             "g++",
             "-O3",
             "-std=c++20",
-            "-march=native",
+            "-fopenmp",
             "-Wall",
             "-Wextra",
             "-Werror",
             "-fno-fast-math",
+            "-ffp-contract=off",
             "-fPIC",
             "-shared",
             f"-I{inc_dir}",
@@ -1456,7 +1696,10 @@ def build_v15_multiagent_library(
             "-o",
             str(tmp_so),
         ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd_omp, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            cmd_no_omp = [c for c in cmd_omp if c != "-fopenmp"]
+            res = subprocess.run(cmd_no_omp, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         if tmp_so.exists():
             tmp_so.unlink(missing_ok=True)
@@ -1607,6 +1850,9 @@ class V15MultiAgentNativeBridge:
         self.lib.v15_ma_get_abi_layout.argtypes = [ct.POINTER(_CTypesMaAbiLayout)]
         self.lib.v15_ma_get_abi_layout.restype = None
 
+        self.lib.v15_ma_get_soa_abi_layout.argtypes = [ct.POINTER(_CTypesMaSoaAbiLayout)]
+        self.lib.v15_ma_get_soa_abi_layout.restype = None
+
         self.lib.v15_ma_philox4x32_10.argtypes = [
             ct.c_uint32,
             ct.c_uint32,
@@ -1618,6 +1864,17 @@ class V15MultiAgentNativeBridge:
         ]
         self.lib.v15_ma_philox4x32_10.restype = ct.c_int32
 
+        self.lib.v15_ma_philox_symmetric_jitter.argtypes = [
+            ct.c_uint32,
+            ct.c_uint32,
+            ct.c_uint32,
+            ct.c_int64,
+            ct.c_uint8,
+            ct.c_int64,
+            ct.POINTER(ct.c_int64),
+        ]
+        self.lib.v15_ma_philox_symmetric_jitter.restype = ct.c_int32
+
         self.lib.v15_ma_step_multiagent.argtypes = [
             ct.POINTER(_CTypesMaStepConfig),
             ct.POINTER(_CTypesMaAssetState),
@@ -1628,6 +1885,9 @@ class V15MultiAgentNativeBridge:
             ct.POINTER(_CTypesMaStepOutput),
         ]
         self.lib.v15_ma_step_multiagent.restype = ct.c_int32
+
+        self.lib.v15_ma_rollout_soa_execute.argtypes = [ct.POINTER(_CTypesMaRolloutSoATape)]
+        self.lib.v15_ma_rollout_soa_execute.restype = ct.c_int32
 
         self.lib.v15_ma_sha256_state_digest.argtypes = [
             ct.c_uint32,
@@ -1707,7 +1967,367 @@ class V15MultiAgentNativeBridge:
         for fname, py_off, cpp_off in offset_checks:
             if int(py_off) != int(cpp_off):
                 raise RuntimeError(f"ABI offset mismatch for {fname}: py={py_off} vs cpp={cpp_off}")
-        return {name: int(getattr(lay, name)) for name, _ in _CTypesMaAbiLayout._fields_}
+        slay = _CTypesMaSoaAbiLayout()
+        _assert_aligned_ptr(slay, 8, "_CTypesMaSoaAbiLayout")
+        self.lib.v15_ma_get_soa_abi_layout(ct.byref(slay))
+        if (
+            ct.sizeof(_CTypesMaRolloutSoATape) != int(slay.sizeof_tape)
+            or ct.alignment(_CTypesMaRolloutSoATape) != int(slay.alignof_tape)
+            or int(_CTypesMaRolloutSoATape.base_configs.offset) != int(slay.offsetof_base_configs)
+            or int(_CTypesMaRolloutSoATape.io_asset_state.offset)
+            != int(slay.offsetof_io_asset_state)
+            or int(_CTypesMaRolloutSoATape.out_obs_fp32.offset) != int(slay.offsetof_out_obs_fp32)
+            or int(_CTypesMaRolloutSoATape.out_sha256_per_world.offset)
+            != int(slay.offsetof_out_sha256)
+            or int(slay.obs_features) != V15_MA_OBS_FEATURES
+        ):
+            raise RuntimeError(
+                f"Multi-agent SoA tape ABI mismatch: py=({ct.sizeof(_CTypesMaRolloutSoATape)}, "
+                f"{ct.alignment(_CTypesMaRolloutSoATape)}) vs "
+                f"cpp=({slay.sizeof_tape}, {slay.alignof_tape})"
+            )
+        out_dict = {name: int(getattr(lay, name)) for name, _ in _CTypesMaAbiLayout._fields_}
+        out_dict["soa_sizeof_tape"] = int(slay.sizeof_tape)
+        out_dict["soa_openmp_enabled"] = int(slay.openmp_enabled)
+        return out_dict
+
+    @staticmethod
+    def pack_configs(configs: Sequence[MaStepConfigPy], n_assets: int) -> ct.Array[Any]:
+        """Pack `MaStepConfigPy` sequence once into an aligned contiguous C array."""
+        arr_t = _CTypesMaStepConfig * len(configs)
+        return arr_t(
+            *(
+                _CTypesMaStepConfig(
+                    step_ts_ns=c.step_ts_ns,
+                    bar_open_ts_ns=c.bar_open_ts_ns,
+                    bar_close_ts_ns=c.bar_close_ts_ns,
+                    rho_ow_step_q32=c.rho_ow_step_q32 & U64_MAX,
+                    ow_lambda_q32=c.ow_lambda_q32 & U64_MAX,
+                    ewma_decay_q32=c.ewma_decay_q32 & U64_MAX,
+                    mm_inv_decay_q32=c.mm_inv_decay_q32 & U64_MAX,
+                    mm_toxicity_k_ppb=c.mm_toxicity_k_ppb,
+                    mm_inv_skew_k_ppb=c.mm_inv_skew_k_ppb,
+                    pred_impact_k_ppb=c.pred_impact_k_ppb,
+                    pred_sqrt_mult_q32=c.pred_sqrt_mult_q32,
+                    pred_detect_thresh_q32=c.pred_detect_thresh_q32,
+                    mom_breakout_thresh_ppb=c.mom_breakout_thresh_ppb,
+                    mom_chase_gain_ppb=c.mom_chase_gain_ppb,
+                    mom_crowd_mult_ppb=c.mom_crowd_mult_ppb,
+                    meanrev_overshoot_thresh_ppb=c.meanrev_overshoot_thresh_ppb,
+                    meanrev_fade_gain_ppb=c.meanrev_fade_gain_ppb,
+                    meanrev_max_rebate_ppb=c.meanrev_max_rebate_ppb,
+                    meanrev_inv_limit_micro=c.meanrev_inv_limit_micro,
+                    liq_drawdown_trigger_ppb=c.liq_drawdown_trigger_ppb,
+                    liq_linear_gain_ppb=c.liq_linear_gain_ppb,
+                    liq_quad_gain_ppb=c.liq_quad_gain_ppb,
+                    liq_max_cascade_ppb=c.liq_max_cascade_ppb,
+                    prng_jitter_ppb=c.prng_jitter_ppb,
+                    world_seed=c.world_seed & U32_MASK,
+                    episode_id=c.episode_id & U32_MASK,
+                    step_idx=c.step_idx & U32_MASK,
+                    n_assets=n_assets & U32_MASK,
+                )
+                for c in configs
+            )
+        )
+
+    @staticmethod
+    def pack_assets(assets_flat: Sequence[MaAssetStatePy]) -> ct.Array[Any]:
+        """Pack `[B * N]` `MaAssetStatePy` sequence once into an aligned contiguous C array."""
+        return (_CTypesMaAssetState * len(assets_flat))(*(_py_asset_to_ct(a) for a in assets_flat))
+
+    @staticmethod
+    def pack_accounts(accounts: Sequence[MaAccountStatePy]) -> ct.Array[Any]:
+        """Pack `[B]` `MaAccountStatePy` sequence once into an aligned contiguous C array."""
+        return (_CTypesMaAccountState * len(accounts))(*(_py_account_to_ct(a) for a in accounts))
+
+    def philox_symmetric_jitter(
+        self,
+        world_seed: int,
+        episode_id: int,
+        step_idx: int,
+        asset_uid: int,
+        pop_id: int,
+        max_jitter_ppb: int,
+    ) -> tuple[int, int]:
+        if not (
+            _in_int_range(world_seed, 0, U32_MASK)
+            and _in_int_range(episode_id, 0, U32_MASK)
+            and _in_int_range(step_idx, 0, U32_MASK)
+            and _in_int_range(asset_uid, I64_MIN, I64_MAX)
+            and _in_int_range(pop_id, 0, 0xFF)
+            and _in_int_range(max_jitter_ppb, 0, RATE_PPB_SCALE)
+        ):
+            return V15_MA_INVALID_ARGUMENT, 0
+        out_j = ct.c_int64(0)
+        st = int(
+            self.lib.v15_ma_philox_symmetric_jitter(
+                world_seed, episode_id, step_idx, asset_uid, pop_id, max_jitter_ppb, ct.byref(out_j)
+            )
+        )
+        return st, int(out_j.value)
+
+    def rollout_soa(
+        self,
+        *,
+        n_worlds: int,
+        n_steps: int,
+        n_assets: int,
+        base_configs: ct.Array[Any] | Sequence[MaStepConfigPy],
+        io_asset_state: ct.Array[Any] | Sequence[MaAssetStatePy],
+        io_account_state: ct.Array[Any] | Sequence[MaAccountStatePy],
+        step_ts_ns: np.ndarray,
+        bar_open_ts_ns: np.ndarray,
+        bar_close_ts_ns: np.ndarray,
+        prev_close_px_i64: np.ndarray,
+        open_px_i64: np.ndarray,
+        close_px_i64: np.ndarray,
+        adv_micro: np.ndarray,
+        sigma_q32: np.ndarray,
+        base_half_spread_ppb: np.ndarray,
+        commission_ppb: np.ndarray,
+        prev_close_avail_ts_ns: np.ndarray,
+        adv_avail_ts_ns: np.ndarray,
+        sigma_avail_ts_ns: np.ndarray,
+        agent_order_qty_micro: np.ndarray,
+        tape_ofi_micro: np.ndarray | None = None,
+        tape_avail_ts_ns: np.ndarray | None = None,
+        max_part_qty_micro: np.ndarray | None = None,
+        clock_presence_flags: np.ndarray | None = None,
+        bar_tradability_bits: np.ndarray | None = None,
+        shared_clocks: bool = False,
+        shared_bars: bool = False,
+        per_world_actions: bool = True,
+        shared_config: bool = False,
+        digest_mode: int = 0,
+        emit_obs_fp32: bool = False,
+        emit_nav_fp64: bool = False,
+        emit_net_pnl_fp64: bool = False,
+        emit_exec_qty_micro: bool = False,
+        emit_exec_px_i64: bool = False,
+        emit_last_outputs: bool = False,
+        num_threads: int = 0,
+        out_nav_fp64: np.ndarray | None = None,
+        out_net_pnl_fp64: np.ndarray | None = None,
+        out_exec_qty_micro: np.ndarray | None = None,
+        out_exec_px_i64: np.ndarray | None = None,
+        out_obs_fp32: np.ndarray | None = None,
+        out_last_outputs: ct.Array[Any] | None = None,
+        out_sha256_per_world: np.ndarray | None = None,
+        out_world_status: np.ndarray | None = None,
+    ) -> MaSoaRolloutResult:
+        """Execute `B × T × N` multi-agent steps in a single zero-copy C++20/OpenMP call."""
+        if not (
+            _in_int_range(n_worlds, 1, U32_MASK)
+            and _in_int_range(n_steps, 1, U32_MASK)
+            and _in_int_range(n_assets, 1, U32_MASK)
+            and _in_int_range(num_threads, 0, V15_MA_ROLLOUT_MAX_THREADS)
+            and digest_mode in (0, 1)
+        ):
+            raise ValueError(
+                f"Invalid rollout_soa dimensions/options: B={n_worlds}, T={n_steps}, N={n_assets}, "
+                f"num_threads={num_threads}, digest_mode={digest_mode}"
+            )
+        b_i, t_i, n_i = int(n_worlds), int(n_steps), int(n_assets)
+
+        def _req_arr(
+            arr: np.ndarray,
+            expected_shape: tuple[int, ...],
+            expected_dtype: np.dtype[Any],
+            name: str,
+        ) -> np.ndarray:
+            if isinstance(arr, np.ma.MaskedArray) or type(arr) is not np.ndarray:
+                raise TypeError(f"{name} must be a strict unmasked numpy.ndarray")
+            if arr.dtype != expected_dtype:
+                raise TypeError(f"{name} must have dtype {expected_dtype}, got {arr.dtype}")
+            if arr.shape != expected_shape:
+                raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
+            if not arr.flags.c_contiguous or not arr.flags.aligned:
+                raise ValueError(f"{name} must be C-contiguous and naturally aligned")
+            return arr
+
+        i64_dt = np.dtype(np.int64)
+        u32_dt = np.dtype(np.uint32)
+        u16_dt = np.dtype(np.uint16)
+        f64_dt = np.dtype(np.float64)
+        f32_dt = np.dtype(np.float32)
+
+        clk_shape = (t_i,) if shared_clocks else (b_i, t_i)
+        bar_shape = (t_i, n_i) if shared_bars else (b_i, t_i, n_i)
+        act_shape = (t_i, n_i) if (shared_bars and not per_world_actions) else (b_i, t_i, n_i)
+
+        _req_arr(step_ts_ns, clk_shape, i64_dt, "step_ts_ns")
+        _req_arr(bar_open_ts_ns, clk_shape, i64_dt, "bar_open_ts_ns")
+        _req_arr(bar_close_ts_ns, clk_shape, i64_dt, "bar_close_ts_ns")
+        _req_arr(prev_close_px_i64, bar_shape, i64_dt, "prev_close_px_i64")
+        _req_arr(open_px_i64, bar_shape, i64_dt, "open_px_i64")
+        _req_arr(close_px_i64, bar_shape, i64_dt, "close_px_i64")
+        _req_arr(adv_micro, bar_shape, i64_dt, "adv_micro")
+        _req_arr(sigma_q32, bar_shape, i64_dt, "sigma_q32")
+        _req_arr(base_half_spread_ppb, bar_shape, i64_dt, "base_half_spread_ppb")
+        _req_arr(commission_ppb, bar_shape, i64_dt, "commission_ppb")
+        _req_arr(prev_close_avail_ts_ns, bar_shape, i64_dt, "prev_close_avail_ts_ns")
+        _req_arr(adv_avail_ts_ns, bar_shape, i64_dt, "adv_avail_ts_ns")
+        _req_arr(sigma_avail_ts_ns, bar_shape, i64_dt, "sigma_avail_ts_ns")
+        _req_arr(agent_order_qty_micro, act_shape, i64_dt, "agent_order_qty_micro")
+        if tape_ofi_micro is not None:
+            _req_arr(tape_ofi_micro, bar_shape, i64_dt, "tape_ofi_micro")
+        if tape_avail_ts_ns is not None:
+            _req_arr(tape_avail_ts_ns, bar_shape, i64_dt, "tape_avail_ts_ns")
+        if max_part_qty_micro is not None:
+            _req_arr(max_part_qty_micro, bar_shape, i64_dt, "max_part_qty_micro")
+        if clock_presence_flags is not None:
+            _req_arr(clock_presence_flags, bar_shape, u32_dt, "clock_presence_flags")
+        if bar_tradability_bits is not None:
+            _req_arr(bar_tradability_bits, bar_shape, u16_dt, "bar_tradability_bits")
+
+        exp_cfgs = 1 if shared_config else b_i
+        if isinstance(base_configs, ct.Array) and base_configs._type_ is _CTypesMaStepConfig:
+            if len(base_configs) != exp_cfgs:
+                raise ValueError(f"base_configs len {len(base_configs)} != {exp_cfgs}")
+            c_cfgs = base_configs
+        else:
+            if len(base_configs) != exp_cfgs:
+                raise ValueError(f"base_configs len {len(base_configs)} != {exp_cfgs}")
+            c_cfgs = self.pack_configs(base_configs, n_i)
+
+        exp_assets = b_i * n_i
+        if isinstance(io_asset_state, ct.Array) and io_asset_state._type_ is _CTypesMaAssetState:
+            if len(io_asset_state) != exp_assets:
+                raise ValueError(f"io_asset_state len {len(io_asset_state)} != {exp_assets}")
+            c_assets = io_asset_state
+        else:
+            if len(io_asset_state) != exp_assets:
+                raise ValueError(f"io_asset_state len {len(io_asset_state)} != {exp_assets}")
+            c_assets = self.pack_assets(io_asset_state)
+
+        if (
+            isinstance(io_account_state, ct.Array)
+            and io_account_state._type_ is _CTypesMaAccountState
+        ):
+            if len(io_account_state) != b_i:
+                raise ValueError(f"io_account_state len {len(io_account_state)} != {b_i}")
+            c_accts = io_account_state
+        else:
+            if len(io_account_state) != b_i:
+                raise ValueError(f"io_account_state len {len(io_account_state)} != {b_i}")
+            c_accts = self.pack_accounts(io_account_state)
+
+        nav_out = (
+            _req_arr(out_nav_fp64, (b_i, t_i), f64_dt, "out_nav_fp64")
+            if out_nav_fp64 is not None
+            else (np.empty((b_i, t_i), dtype=np.float64) if emit_nav_fp64 else None)
+        )
+        pnl_out = (
+            _req_arr(out_net_pnl_fp64, (b_i, t_i), f64_dt, "out_net_pnl_fp64")
+            if out_net_pnl_fp64 is not None
+            else (np.empty((b_i, t_i), dtype=np.float64) if emit_net_pnl_fp64 else None)
+        )
+        eq_out = (
+            _req_arr(out_exec_qty_micro, (b_i, t_i, n_i), i64_dt, "out_exec_qty_micro")
+            if out_exec_qty_micro is not None
+            else (np.empty((b_i, t_i, n_i), dtype=np.int64) if emit_exec_qty_micro else None)
+        )
+        ep_out = (
+            _req_arr(out_exec_px_i64, (b_i, t_i, n_i), i64_dt, "out_exec_px_i64")
+            if out_exec_px_i64 is not None
+            else (np.empty((b_i, t_i, n_i), dtype=np.int64) if emit_exec_px_i64 else None)
+        )
+        obs_out = (
+            _req_arr(out_obs_fp32, (b_i, t_i, n_i, V15_MA_OBS_FEATURES), f32_dt, "out_obs_fp32")
+            if out_obs_fp32 is not None
+            else (
+                np.empty((b_i, t_i, n_i, V15_MA_OBS_FEATURES), dtype=np.float32)
+                if emit_obs_fp32
+                else None
+            )
+        )
+        if out_last_outputs is not None:
+            if not (
+                isinstance(out_last_outputs, ct.Array)
+                and out_last_outputs._type_ is _CTypesMaStepOutput
+                and len(out_last_outputs) == exp_assets
+            ):
+                raise ValueError("out_last_outputs must be _CTypesMaStepOutput * (B * N)")
+            lo_buf: ct.Array[Any] | None = out_last_outputs
+        elif emit_last_outputs:
+            lo_buf = (_CTypesMaStepOutput * exp_assets)()
+        else:
+            lo_buf = None
+
+        sha_out = (
+            _req_arr(out_sha256_per_world, (b_i, 32), np.dtype(np.uint8), "out_sha256_per_world")
+            if out_sha256_per_world is not None
+            else np.empty((b_i, 32), dtype=np.uint8)
+        )
+        wst_out = (
+            _req_arr(out_world_status, (b_i,), np.dtype(np.int32), "out_world_status")
+            if out_world_status is not None
+            else np.empty((b_i,), dtype=np.int32)
+        )
+
+        tape = _CTypesMaRolloutSoATape(
+            n_worlds=b_i,
+            n_steps=t_i,
+            n_assets=n_i,
+            num_threads=int(num_threads),
+            shared_clocks=1 if shared_clocks else 0,
+            shared_bars=1 if shared_bars else 0,
+            per_world_actions=1 if per_world_actions else 0,
+            digest_mode=int(digest_mode),
+            emit_obs_fp32=1 if obs_out is not None else 0,
+            shared_config=1 if shared_config else 0,
+            base_configs=ct.addressof(c_cfgs),
+            step_ts_ns=step_ts_ns.ctypes.data,
+            bar_open_ts_ns=bar_open_ts_ns.ctypes.data,
+            bar_close_ts_ns=bar_close_ts_ns.ctypes.data,
+            prev_close_px_i64=prev_close_px_i64.ctypes.data,
+            open_px_i64=open_px_i64.ctypes.data,
+            close_px_i64=close_px_i64.ctypes.data,
+            adv_micro=adv_micro.ctypes.data,
+            sigma_q32=sigma_q32.ctypes.data,
+            base_half_spread_ppb=base_half_spread_ppb.ctypes.data,
+            commission_ppb=commission_ppb.ctypes.data,
+            prev_close_avail_ts_ns=prev_close_avail_ts_ns.ctypes.data,
+            adv_avail_ts_ns=adv_avail_ts_ns.ctypes.data,
+            sigma_avail_ts_ns=sigma_avail_ts_ns.ctypes.data,
+            agent_order_qty_micro=agent_order_qty_micro.ctypes.data,
+            tape_ofi_micro=tape_ofi_micro.ctypes.data if tape_ofi_micro is not None else 0,
+            tape_avail_ts_ns=tape_avail_ts_ns.ctypes.data if tape_avail_ts_ns is not None else 0,
+            max_part_qty_micro=(
+                max_part_qty_micro.ctypes.data if max_part_qty_micro is not None else 0
+            ),
+            clock_presence_flags=(
+                clock_presence_flags.ctypes.data if clock_presence_flags is not None else 0
+            ),
+            bar_tradability_bits=(
+                bar_tradability_bits.ctypes.data if bar_tradability_bits is not None else 0
+            ),
+            io_asset_state=ct.addressof(c_assets),
+            io_account_state=ct.addressof(c_accts),
+            out_nav_fp64=nav_out.ctypes.data if nav_out is not None else 0,
+            out_net_pnl_fp64=pnl_out.ctypes.data if pnl_out is not None else 0,
+            out_exec_qty_micro=eq_out.ctypes.data if eq_out is not None else 0,
+            out_exec_px_i64=ep_out.ctypes.data if ep_out is not None else 0,
+            out_obs_fp32=obs_out.ctypes.data if obs_out is not None else 0,
+            out_last_outputs=ct.addressof(lo_buf) if lo_buf is not None else 0,
+            out_sha256_per_world=sha_out.ctypes.data,
+            out_world_status=wst_out.ctypes.data,
+        )
+        rc = int(self.lib.v15_ma_rollout_soa_execute(ct.byref(tape)))
+        return MaSoaRolloutResult(
+            status=rc,
+            world_status=wst_out,
+            sha256_per_world=sha_out,
+            nav_fp64=nav_out,
+            net_pnl_fp64=pnl_out,
+            exec_qty_micro=eq_out,
+            exec_px_i64=ep_out,
+            obs_fp32=obs_out,
+            final_assets_buf=c_assets,
+            final_accounts_buf=c_accts,
+            last_outputs_buf=lo_buf,
+        )
 
     def philox4x32_10_ma(
         self,
@@ -2021,13 +2641,17 @@ class MultiAgentMarketEnv:
         """
         if len(bars) != len(self.assets):
             raise ValueError(f"Expected {len(self.assets)} bars, got {len(bars)}")
-        if not _in_int_range(step_ts_ns, I64_MIN, I64_MAX) or not _in_int_range(
-            bar_open_ts_ns, I64_MIN, I64_MAX
+        if not _in_int_range(step_ts_ns, I64_MIN + 2, I64_MAX) or not _in_int_range(
+            bar_open_ts_ns, I64_MIN + 2, I64_MAX
         ):
-            raise ValueError("Clock violation in observation: timestamp out of int64 wire range")
-        if bar_close_ts_ns is not None and not _in_int_range(bar_close_ts_ns, I64_MIN, I64_MAX):
             raise ValueError(
-                "Clock violation in observation: bar_close_ts_ns out of int64 wire range"
+                "Clock violation in observation: timestamp is reserved INT64_MIN/INT64_MIN+1 "
+                "sentinel or out of int64 wire range"
+            )
+        if bar_close_ts_ns is not None and not _in_int_range(bar_close_ts_ns, I64_MIN + 2, I64_MAX):
+            raise ValueError(
+                "Clock violation in observation: bar_close_ts_ns is reserved sentinel or "
+                "out of int64 wire range"
             )
         if bar_open_ts_ns < step_ts_ns:
             raise ValueError(
@@ -2052,10 +2676,10 @@ class MultiAgentMarketEnv:
                 ("sigma_avail_ts_ns", bar.sigma_avail_ts_ns),
             ):
                 if ts_val is not None:
-                    if not _in_int_range(ts_val, I64_MIN + 1, I64_MAX):
+                    if not _in_int_range(ts_val, I64_MIN + 2, I64_MAX):
                         raise ValueError(
                             f"Causal violation in observation: {field_name}={ts_val} is reserved "
-                            "INT64_MIN sentinel or out of int64 range"
+                            "INT64_MIN/INT64_MIN+1 sentinel or out of int64 range"
                         )
                     if ts_val > bar_open_ts_ns:
                         raise ValueError(
@@ -2157,14 +2781,16 @@ class MultiAgentMarketEnv:
                 raise RuntimeError(f"MultiAgentMarketEnv python step failed with status {st}")
             step_digest = sha256_ma_state_digest_py(next_assets, next_acc, outs)
         elif self.backend == "cpp":
-            assert self._bridge is not None
+            if self._bridge is None:
+                raise RuntimeError("MultiAgentMarketEnv native C++20 bridge is not initialized")
             st, next_assets, next_acc, outs, step_digest = self._bridge.step_multiagent(
                 cfg, self.assets, bars, self.account
             )
             if st != V15_MA_OK:
                 raise RuntimeError(f"MultiAgentMarketEnv C++20 step failed with status {st}")
         else:
-            assert self._bridge is not None
+            if self._bridge is None:
+                raise RuntimeError("MultiAgentMarketEnv native C++20 bridge is not initialized")
             st_py, assets_py, acc_py, outs_py = step_multiagent_py(
                 cfg, self.assets, bars, self.account
             )
@@ -2207,13 +2833,57 @@ class MultiAgentMarketEnv:
 PolicyFn = Callable[[CausalMaObservation], Sequence[int]]
 
 
-def _hash_canonical_obj(h: Any, obj: Any, seen: dict[int, int]) -> None:
+def _hash_exact_int_bytes(h: Any, val: int) -> None:
+    """Hash arbitrary-precision Python `int` via exact binary encoding (no `int_max_str_digits`)."""
+    sign_b = b"-" if val < 0 else b"+"
+    mag = -val if val < 0 else val
+    n_bytes = (mag.bit_length() + 7) // 8
+    h.update(b"int:")
+    h.update(sign_b)
+    h.update(struct.pack("<Q", n_bytes))
+    if n_bytes:
+        h.update(mag.to_bytes(n_bytes, "big"))
+    h.update(b"|")
+
+
+def _canonical_sort_digest(obj: Any, _depth: int = 0) -> bytes:
+    """Deterministic `int_max_str_digits`-safe sort key for unordered sets and mapping keys."""
+    kh = hashlib.sha256(b"V15-SORT-KEY")
+    _hash_canonical_obj(kh, obj, {}, _depth)
+    return kh.digest()
+
+
+def _hash_code_consts(
+    h: Any, consts: tuple[Any, ...], seen: dict[int, int], _depth: int = 0
+) -> None:
+    """Hash `code.co_consts` recursively without `repr()` (safe on `10**5000` constants)."""
+    h.update(f"CONSTS[{len(consts)}]:".encode())
+    for c in consts:
+        if isinstance(c, types.CodeType):
+            h.update(b"CODE:")
+            h.update(c.co_code)
+            h.update(b"|CNAMES|")
+            for nm in c.co_names:
+                h.update(nm.encode("utf-8"))
+                h.update(b"\x00")
+            _hash_code_consts(h, c.co_consts, seen, _depth)
+        else:
+            _hash_canonical_obj(h, c, seen, _depth)
+
+
+def _hash_canonical_obj(h: Any, obj: Any, seen: dict[int, int], _depth: int = 0) -> None:
     """Recursively hash Python value, closure cells, numpy/torch tensors, and object attributes."""
-    if obj is None or type(obj) in (bool, int, float, str, bytes, bytearray, complex):
+    if type(obj) is int:
+        _hash_exact_int_bytes(h, obj)
+        return
+    if obj is None or type(obj) in (bool, float, str, bytes, bytearray, complex):
         h.update(f"{type(obj).__qualname__}:{obj!r}|".encode())
         return
+    if isinstance(obj, types.CodeType):
+        _hash_code_consts(h, (obj,), seen, _depth)
+        return
     if isinstance(obj, (type, types.ModuleType)) or inspect.isfunction(obj):
-        _hash_global_binding(h, obj, seen)
+        _hash_global_binding(h, obj, seen, _depth)
         return
     oid = id(obj)
     if oid in seen:
@@ -2234,43 +2904,45 @@ def _hash_canonical_obj(h: Any, obj: Any, seen: dict[int, int]) -> None:
     elif isinstance(obj, (tuple, list, collections.deque)):
         h.update(f"{type(obj).__name__}[{len(obj)}]:".encode())
         if type(obj) not in (tuple, list, collections.deque):
-            _hash_class_metadata(h, type(obj), seen)
+            _hash_class_metadata(h, type(obj), seen, _depth)
         for item in obj:
-            _hash_canonical_obj(h, item, seen)
+            _hash_canonical_obj(h, item, seen, _depth)
         if hasattr(obj, "__dict__"):
             for dk in sorted(vars(obj).keys()):
                 h.update(f".{dk}=".encode())
-                _hash_canonical_obj(h, vars(obj)[dk], seen)
+                _hash_canonical_obj(h, vars(obj)[dk], seen, _depth)
         for sname in sorted(set(_expected_copyreg_slotnames(type(obj)))):
             if hasattr(obj, sname):
                 h.update(f"@{sname}=".encode())
-                _hash_canonical_obj(h, getattr(obj, sname), seen)
+                _hash_canonical_obj(h, getattr(obj, sname), seen, _depth)
     elif isinstance(obj, (set, frozenset)):
         h.update(f"{type(obj).__name__}[{len(obj)}]:".encode())
         if not _is_true_builtin_type(type(obj)):
-            _hash_class_metadata(h, type(obj), seen)
-        for item in sorted((repr(x), x) for x in obj):
-            _hash_canonical_obj(h, item[1], seen)
+            _hash_class_metadata(h, type(obj), seen, _depth)
+        for _, item in sorted(
+            ((_canonical_sort_digest(x, _depth), x) for x in obj), key=lambda pair: pair[0]
+        ):
+            _hash_canonical_obj(h, item, seen, _depth)
         if hasattr(obj, "__dict__"):
             for dk in sorted(vars(obj).keys()):
                 h.update(f".{dk}=".encode())
-                _hash_canonical_obj(h, vars(obj)[dk], seen)
+                _hash_canonical_obj(h, vars(obj)[dk], seen, _depth)
         for sname in sorted(set(_expected_copyreg_slotnames(type(obj)))):
             if hasattr(obj, sname):
                 h.update(f"@{sname}=".encode())
-                _hash_canonical_obj(h, getattr(obj, sname), seen)
+                _hash_canonical_obj(h, getattr(obj, sname), seen, _depth)
     elif isinstance(obj, functools.partial):
         h.update(b"PARTIAL:")
-        _hash_global_binding(h, obj.func, seen)
+        _hash_global_binding(h, obj.func, seen, _depth)
         h.update(b"|PARGS|")
-        _hash_canonical_obj(h, obj.args, seen)
+        _hash_canonical_obj(h, obj.args, seen, _depth)
         h.update(b"|PKW|")
-        _hash_canonical_obj(h, obj.keywords, seen)
+        _hash_canonical_obj(h, obj.keywords, seen, _depth)
     elif isinstance(obj, types.MethodType):
         h.update(b"METHOD:")
-        _hash_global_binding(h, obj.__func__, seen)
+        _hash_global_binding(h, obj.__func__, seen, _depth)
         h.update(b"|MSELF|")
-        _hash_canonical_obj(h, obj.__self__, seen)
+        _hash_canonical_obj(h, obj.__self__, seen, _depth)
     elif isinstance(obj, Mapping):
         h.update(f"{type(obj).__name__}[{len(obj)}]:".encode())
         if type(obj) not in (
@@ -2281,29 +2953,30 @@ def _hash_canonical_obj(h: Any, obj: Any, seen: dict[int, int]) -> None:
             collections.ChainMap,
             types.MappingProxyType,
         ):
-            _hash_class_metadata(h, type(obj), seen)
+            _hash_class_metadata(h, type(obj), seen, _depth)
         if isinstance(obj, collections.defaultdict):
             h.update(b".default_factory=")
-            _hash_canonical_obj(h, obj.default_factory, seen)
-        for k in sorted(obj.keys(), key=repr):
-            _hash_canonical_obj(h, k, seen)
+            _hash_canonical_obj(h, obj.default_factory, seen, _depth)
+        for k in sorted(obj.keys(), key=lambda key_obj: _canonical_sort_digest(key_obj, _depth)):
+            _hash_canonical_obj(h, k, seen, _depth)
             h.update(b"=>")
-            _hash_canonical_obj(h, obj[k], seen)
+            _hash_canonical_obj(h, obj[k], seen, _depth)
         if hasattr(obj, "__dict__"):
             for dk in sorted(vars(obj).keys()):
                 h.update(f".{dk}=".encode())
-                _hash_canonical_obj(h, vars(obj)[dk], seen)
+                _hash_canonical_obj(h, vars(obj)[dk], seen, _depth)
         for sname in sorted(set(_expected_copyreg_slotnames(type(obj)))):
             if hasattr(obj, sname):
                 h.update(f"@{sname}=".encode())
-                _hash_canonical_obj(h, getattr(obj, sname), seen)
+                _hash_canonical_obj(h, getattr(obj, sname), seen, _depth)
     else:
         cls_obj = type(obj)
         h.update(f"OBJ:{cls_obj.__module__}.{cls_obj.__qualname__}|".encode())
         if not _is_true_builtin_type(cls_obj):
-            _hash_class_metadata(h, cls_obj, seen)
+            _hash_class_metadata(h, cls_obj, seen, _depth)
         if isinstance(obj, int):
-            h.update(f"VAL_INT:{int.__repr__(obj)}|".encode())
+            h.update(b"VAL_INT:")
+            _hash_exact_int_bytes(h, int(obj))
         elif isinstance(obj, float):
             h.update(f"VAL_FLOAT:{float.__repr__(obj)}|".encode())
         elif isinstance(obj, complex):
@@ -2318,12 +2991,12 @@ def _hash_canonical_obj(h: Any, obj: Any, seen: dict[int, int]) -> None:
             d = vars(obj)
             for k in sorted(d.keys()):
                 h.update(f".{k}=".encode())
-                _hash_canonical_obj(h, d[k], seen)
+                _hash_canonical_obj(h, d[k], seen, _depth)
         # Capture ALL __slots__ (including name-mangled __priv slots) across MRO!
         for sname in sorted(set(_expected_copyreg_slotnames(cls_obj))):
             if hasattr(obj, sname):
                 h.update(f"@{sname}=".encode())
-                _hash_canonical_obj(h, getattr(obj, sname), seen)
+                _hash_canonical_obj(h, getattr(obj, sname), seen, _depth)
 
 
 _SAFE_CLASS_META_DUNDERS: frozenset[str] = frozenset(
@@ -2434,7 +3107,7 @@ def _is_skipped_framework_base(base: type) -> bool:
     )
 
 
-def _hash_class_metadata(h: Any, cls_obj: type, seen: dict[int, int]) -> None:
+def _hash_class_metadata(h: Any, cls_obj: type, seen: dict[int, int], _depth: int = 0) -> None:
     """Hash ALL class attrs, metadata dunders, metaclass attrs, & MRO callables (O(V+E))."""
     meta_key = -id(cls_obj)
     if meta_key in seen:
@@ -2443,7 +3116,7 @@ def _hash_class_metadata(h: Any, cls_obj: type, seen: dict[int, int]) -> None:
     seen[meta_key] = len(seen)
     for ak, av in sorted(_class_mutable_data_attrs(cls_obj).items()):
         h.update(f"C:{ak}=".encode())
-        _hash_canonical_obj(h, av, seen)
+        _hash_canonical_obj(h, av, seen, _depth)
     for base_c in reversed(cls_obj.__mro__):
         if _is_skipped_framework_base(base_c):
             continue
@@ -2451,14 +3124,14 @@ def _hash_class_metadata(h: Any, cls_obj: type, seen: dict[int, int]) -> None:
         for dk in _HASHED_CLASS_META_DUNDERS:
             if dk in b_dict:
                 h.update(f"DM:{base_c.__qualname__}.{dk}=".encode())
-                _hash_canonical_obj(h, b_dict[dk], seen)
+                _hash_canonical_obj(h, b_dict[dk], seen, _depth)
         if type(base_c) is not type:
             for mak, mav in sorted(_class_mutable_data_attrs(type(base_c)).items()):
                 h.update(f"MC:{mak}=".encode())
-                _hash_canonical_obj(h, mav, seen)
+                _hash_canonical_obj(h, mav, seen, _depth)
     for mk, mv in sorted(_class_mro_callables(cls_obj).items()):
         h.update(f"M:{mk}=".encode())
-        _hash_global_binding(h, mv, seen)
+        _hash_global_binding(h, mv, seen, _depth)
 
 
 def _collect_all_co_names(code: types.CodeType) -> set[str]:
@@ -2753,33 +3426,108 @@ def _assert_no_live_class_or_module_refs(obj: Any, seen: set[int]) -> None:
                 _assert_no_live_class_or_module_refs(getattr(obj, sname), seen)
 
 
-def _hash_global_binding(h: Any, val: Any, seen: dict[int, int]) -> None:
-    if isinstance(val, (types.ModuleType, type)) or inspect.isfunction(val):
+_STDLIB_IMMUTABLE_MOD_ROOTS: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
+    {
+        "builtins",
+        "numpy",
+        "torch",
+        "scipy",
+        "pandas",
+        "pyarrow",
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "hypothesis",
+        "pydantic",
+        "numba",
+    }
+)
+_MAX_GLOBAL_BINDING_DEPTH: int = 12
+
+
+def _is_verified_framework_module(mod: types.ModuleType) -> bool:
+    """Return True only when `mod` is genuinely registered as a stdlib/framework module."""
+    mod_name = str(getattr(mod, "__name__", ""))
+    if not mod_name or sys.modules.get(mod_name) is not mod:
+        return False
+    mod_root = mod_name.split(".", 1)[0]
+    return mod_name in sys.builtin_module_names or mod_root in _STDLIB_IMMUTABLE_MOD_ROOTS
+
+
+def _is_verified_framework_type(cls: type) -> bool:
+    """Return True only for genuine immutable builtin/stdlib/framework types."""
+    if _is_skipped_framework_base(cls):
+        return True
+    mod_name = str(getattr(cls, "__module__", ""))
+    mod_root = mod_name.split(".", 1)[0]
+    if mod_name in sys.builtin_module_names or mod_root in _STDLIB_IMMUTABLE_MOD_ROOTS:
+        return _is_true_framework_type(cls, mod_root)
+    return False
+
+
+def _is_verified_framework_routine(fn: Any) -> bool:
+    """Return True only for genuine unbound stdlib/framework functions or builtins."""
+    if isinstance(fn, types.MethodType):
+        return False
+    if inspect.isfunction(fn):
+        globs = fn.__globals__
+        gmod_name = str(globs.get("__name__", ""))
+        gmod = sys.modules.get(gmod_name)
+        if gmod is None or not _is_verified_framework_module(gmod):
+            return False
+        return vars(gmod) is globs and getattr(gmod, fn.__name__, None) is fn
+    if inspect.isbuiltin(fn):
+        bself = getattr(fn, "__self__", None)
+        return bself is None or (
+            isinstance(bself, types.ModuleType) and _is_verified_framework_module(bself)
+        )
+    return False
+
+
+def _hash_global_binding(h: Any, val: Any, seen: dict[int, int], _depth: int = 0) -> None:
+    if _depth >= _MAX_GLOBAL_BINDING_DEPTH:
+        h.update(b"<GDEPTH_LIMIT>|")
+        return
+    if isinstance(val, (types.ModuleType, type)) or inspect.isroutine(val):
         oid = id(val)
         if oid in seen:
             h.update(f"<GREF:{seen[oid]}>|".encode())
             return
         seen[oid] = len(seen)
     if isinstance(val, types.ModuleType):
-        h.update(f"MOD:{val.__name__}|".encode())
+        mod_name = str(getattr(val, "__name__", ""))
+        is_fw_mod = _is_verified_framework_module(val)
+        h.update(f"MOD:{mod_name}|".encode())
         for mk in sorted(vars(val).keys()):
             if mk.startswith("__") and mk.endswith("__"):
                 continue
             mv = vars(val)[mk]
-            if type(mv) in (bool, int, float, str, bytes, bytearray):
+            if type(mv) in (bool, int, float, str, bytes, bytearray, complex, type(None)):
                 h.update(f"M:{mk}=".encode())
-                _hash_canonical_obj(h, mv, seen)
+                _hash_canonical_obj(h, mv, seen, _depth)
+            elif not is_fw_mod:
+                # C1-P1-3 / P1-3: Transitively hash mutable data bindings, non-framework classes
+                # (class __dict__ mutable attrs), helper routines (globals/closure/defaults), and
+                # non-framework submodules (cycle-safe via `seen` + bounded `_depth`).
+                h.update(f"M:{mk}=".encode())
+                if isinstance(mv, (types.ModuleType, type)) or inspect.isroutine(mv):
+                    _hash_global_binding(h, mv, seen, _depth + 1)
+                else:
+                    _hash_canonical_obj(h, mv, seen, _depth + 1)
     elif isinstance(val, type):
         h.update(f"TYPE:{val.__module__}.{val.__qualname__}|".encode())
-        if not _is_skipped_framework_base(val):
-            _hash_class_metadata(h, val, seen)
+        if not _is_verified_framework_type(val):
+            _hash_class_metadata(h, val, seen, _depth + 1)
     elif inspect.isfunction(val):
+        if _is_verified_framework_routine(val):
+            h.update(f"FW_FN:{val.__module__}.{val.__qualname__}|".encode())
+            return
         h.update(b"REF_FN:")
         h.update(val.__code__.co_code)
-        h.update(repr(val.__code__.co_consts).encode("utf-8"))
+        _hash_code_consts(h, val.__code__.co_consts, seen, _depth + 1)
         for gk, gv in _collect_referenced_globals(val.__code__, val.__globals__).items():
             h.update(f"G:{gk}=".encode())
-            _hash_global_binding(h, gv, seen)
+            _hash_global_binding(h, gv, seen, _depth + 1)
         if val.__closure__ is not None:
             for cell in val.__closure__:
                 h.update(b"|RCELL|")
@@ -2788,13 +3536,33 @@ def _hash_global_binding(h: Any, val: Any, seen: dict[int, int]) -> None:
                 except ValueError:
                     h.update(b"EMPTY_CELL")
                     continue
-                _hash_canonical_obj(h, cc, seen)
+                _hash_canonical_obj(h, cc, seen, _depth + 1)
         if val.__defaults__ is not None:
-            _hash_canonical_obj(h, val.__defaults__, seen)
+            _hash_canonical_obj(h, val.__defaults__, seen, _depth + 1)
         if val.__kwdefaults__ is not None:
-            _hash_canonical_obj(h, val.__kwdefaults__, seen)
+            _hash_canonical_obj(h, val.__kwdefaults__, seen, _depth + 1)
+        fn_dict = getattr(val, "__dict__", None)
+        if fn_dict:
+            for fk in sorted(fn_dict.keys()):
+                h.update(f"|FATTR:{fk}=".encode())
+                _hash_canonical_obj(h, fn_dict[fk], seen, _depth + 1)
+    elif isinstance(val, types.MethodType):
+        h.update(b"REF_METHOD:")
+        _hash_global_binding(h, val.__func__, seen, _depth + 1)
+        h.update(b"|RMSELF|")
+        _hash_canonical_obj(h, val.__self__, seen, _depth + 1)
+    elif inspect.isroutine(val):
+        r_mod = str(getattr(val, "__module__", ""))
+        r_name = str(getattr(val, "__qualname__", getattr(val, "__name__", "")))
+        h.update(f"REF_ROUTINE:{r_mod}.{r_name}|".encode())
+        bself = getattr(val, "__self__", None)
+        if bself is not None and not (
+            isinstance(bself, types.ModuleType) and _is_verified_framework_module(bself)
+        ):
+            h.update(b"|RRSELF|")
+            _hash_canonical_obj(h, bself, seen, _depth + 1)
     else:
-        _hash_canonical_obj(h, val, seen)
+        _hash_canonical_obj(h, val, seen, _depth + 1)
 
 
 def _freeze_function_snapshot(fn: types.FunctionType) -> types.FunctionType:
@@ -3209,7 +3977,7 @@ def _compute_policy_state_digest(
     if code is not None:
         h.update(b"FN:")
         h.update(code.co_code)
-        h.update(repr(code.co_consts).encode("utf-8"))
+        _hash_code_consts(h, code.co_consts, seen)
         h.update(repr(code.co_varnames).encode("utf-8"))
         h.update(repr(code.co_freevars).encode("utf-8"))
         globs = getattr(policy_fn, "__globals__", None)
@@ -3239,7 +4007,7 @@ def _compute_policy_state_digest(
         call_code = getattr(call_fn, "__code__", None)
         if call_code is not None:
             h.update(call_code.co_code)
-            h.update(repr(call_code.co_consts).encode("utf-8"))
+            _hash_code_consts(h, call_code.co_consts, seen)
             call_globs = getattr(call_fn, "__globals__", None)
             if isinstance(call_globs, dict):
                 for gk, gv in _collect_referenced_globals(call_code, call_globs).items():
@@ -3266,6 +4034,16 @@ class LeagueAgentSnapshot:
     policy_factory: Callable[[bytes], PolicyFn] | None = None
     pickled_policy_bytes: bytes = b""
     frozen_exec_fn: PolicyFn | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.frozen) is not bool:
+            raise TypeError(f"frozen must be strict bool, got {type(self.frozen).__name__}")
+        if self.pickled_policy_bytes:
+            raise RuntimeError(
+                f"UNTRUSTED_PICKLE_FORBIDDEN: snapshot {self.snapshot_id!r} carries "
+                "unauthenticated pickled_policy_bytes; pickle.loads is disabled fail-closed "
+                "(pass (policy_factory, policy_state_bytes) instead)"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3406,6 +4184,8 @@ class SelfPlayLeagueManager:
             raise ValueError(f"Duplicate snapshot_id: {sid!r}")
         if family_name not in ("F1", "F2", "F3", "F4", "F5"):
             raise ValueError(f"family_name must be one of F1..F5, got {family_name!r}")
+        if type(frozen) is not bool:
+            raise TypeError(f"frozen must be strict bool, got {type(frozen).__name__}")
 
         if policy_state_bytes is not None and policy_factory is None:
             raise ValueError(
@@ -3427,7 +4207,7 @@ class SelfPlayLeagueManager:
                 family_name=family_name,
                 generation=int(generation),
                 policy_sha256=pol_sha,
-                frozen=bool(frozen),
+                frozen=frozen,
                 policy_fn=exec_fn,
                 policy_state_bytes=state_b,
                 policy_factory=policy_factory,
@@ -3482,27 +4262,21 @@ class SelfPlayLeagueManager:
                         )
                     _assert_no_live_class_or_module_refs(policy_fn, set())
                     try:
-                        pickled_b = pickle.dumps(policy_fn, protocol=pickle.HIGHEST_PROTOCOL)
-                        frozen_exec = pickle.loads(pickled_b)
+                        frozen_exec = _freeze_callable_wrapper(policy_fn)
                         if frozen_exec is policy_fn:
-                            raise TypeError("pickle returned identical live handle")
-                    except Exception:
-                        try:
-                            frozen_exec = _freeze_callable_wrapper(policy_fn)
-                            if frozen_exec is policy_fn:
-                                raise TypeError("deepcopy returned same mutable handle")
-                        except Exception as exc:
-                            raise TypeError(
-                                f"FROZEN_POLICY_NOT_RECONSTRUCTIBLE: frozen callable {sid!r} "
-                                "is neither picklable nor deep-copyable; pass "
-                                "(policy_factory, policy_state_bytes)"
-                            ) from exc
+                            raise TypeError("deepcopy returned same mutable handle")
+                    except Exception as exc:
+                        raise TypeError(
+                            f"FROZEN_POLICY_NOT_RECONSTRUCTIBLE: frozen callable {sid!r} "
+                            "is not safely deep-copyable; pass "
+                            "(policy_factory, policy_state_bytes)"
+                        ) from exc
             snap = LeagueAgentSnapshot(
                 snapshot_id=sid,
                 family_name=family_name,
                 generation=int(generation),
                 policy_sha256=pol_sha,
-                frozen=bool(frozen),
+                frozen=frozen,
                 policy_fn=policy_fn,
                 policy_state_bytes=state_b,
                 policy_factory=None,
@@ -3516,6 +4290,14 @@ class SelfPlayLeagueManager:
     @staticmethod
     def _resolve_verified_policy(snap: LeagueAgentSnapshot) -> PolicyFn:
         """Verify frozen snapshot integrity and return an immutable executable policy handle."""
+        # C1-P1-3: Fail-closed on pickled_policy_bytes unconditionally (even if frozen=False
+        # or policy_factory is provided, or if __post_init__ was bypassed via object.__setattr__).
+        if snap.pickled_policy_bytes:
+            raise RuntimeError(
+                f"UNTRUSTED_PICKLE_FORBIDDEN: snapshot {snap.snapshot_id!r} carries "
+                "unauthenticated pickled_policy_bytes; pickle.loads is disabled fail-closed "
+                "(pass (policy_factory, policy_state_bytes) instead)"
+            )
         if not snap.frozen:
             return snap.policy_fn
         if snap.policy_factory is not None:
@@ -3539,11 +4321,6 @@ class SelfPlayLeagueManager:
                 f"Frozen snapshot {snap.snapshot_id!r} mutated after registration: "
                 f"expected {snap.policy_sha256}, got {cur_sha}"
             )
-        if snap.pickled_policy_bytes:
-            unpickled = pickle.loads(snap.pickled_policy_bytes)
-            if _contains_callable_wrapper(unpickled, set()):
-                return _freeze_callable_wrapper(unpickled)
-            return _freeze_isolated_callable_instance(unpickled)
         if snap.frozen_exec_fn is None:
             raise RuntimeError(
                 f"FROZEN_POLICY_NOT_RECONSTRUCTIBLE: snapshot {snap.snapshot_id!r} has no "
@@ -3778,7 +4555,11 @@ class SelfPlayLeagueManager:
                     b.bar_tradability_bits,
                     exec_px_valid=(fill_px > 0),
                 )
-                assert fill_l + fill_o == mo.exec_qty_micro  # Conservation invariant!
+                if fill_l + fill_o != mo.exec_qty_micro:
+                    raise RuntimeError(
+                        "CONSERVATION_VIOLATION: apportioned fills "
+                        f"{fill_l} + {fill_o} != exec_qty_micro {mo.exec_qty_micro}"
+                    )
                 # P1-B4-New6: Carry valid internal execution price as fallback mark when shared
                 # net book stayed flat (no close & no prior mark) so internal crosses NEVER book
                 # fictitious +/-100% P&L!
@@ -4114,6 +4895,199 @@ def compute_jpc_metric(payoff_matrix: np.ndarray, *, eps: float = 1e-12) -> floa
 
 
 _PURE_IEEE_FLOAT_DTYPES: tuple[torch.dtype, torch.dtype] = (torch.float32, torch.float64)
+
+
+def _iter_fp32_precision_nodes_ma() -> list[tuple[str, Any]]:
+    """Enumerate all 9 PyTorch 2.14+ fp32_precision backend nodes without `hasattr(ContextProp)`."""
+    nodes: list[tuple[str, Any]] = []
+    backends = getattr(torch, "backends", None)
+    if backends is None:
+        return nodes
+    nodes.append(("backends", backends))
+    cuda_be = getattr(backends, "cuda", None)
+    if cuda_be is not None:
+        nodes.append(("cuda.matmul", getattr(cuda_be, "matmul", None)))
+    cudnn_be = getattr(backends, "cudnn", None)
+    if cudnn_be is not None:
+        nodes.append(("cudnn", cudnn_be))
+        nodes.append(("cudnn.conv", getattr(cudnn_be, "conv", None)))
+        nodes.append(("cudnn.rnn", getattr(cudnn_be, "rnn", None)))
+    mkldnn_be = getattr(backends, "mkldnn", None)
+    if mkldnn_be is not None:
+        nodes.append(("mkldnn", mkldnn_be))
+        nodes.append(("mkldnn.matmul", getattr(mkldnn_be, "matmul", None)))
+        nodes.append(("mkldnn.conv", getattr(mkldnn_be, "conv", None)))
+        nodes.append(("mkldnn.rnn", getattr(mkldnn_be, "rnn", None)))
+    return [(lbl, node) for lbl, node in nodes if node is not None]
+
+
+def enforce_strict_ieee_fp32_ma() -> dict[str, str]:
+    """Explicit opt-in `#1934` setter locking all 9 PyTorch `fp32_precision` knobs to `'ieee'`."""
+    applied: dict[str, str] = {}
+    for lbl, node in _iter_fp32_precision_nodes_ma():
+        try:
+            if getattr(node, "fp32_precision", None) is not None:
+                node.fp32_precision = "ieee"
+                applied[lbl] = str(node.fp32_precision)
+        except (AttributeError, RuntimeError):
+            pass
+    set_mp = getattr(torch, "set_float32_matmul_precision", None)
+    if callable(set_mp):
+        try:
+            set_mp("highest")
+        except RuntimeError:
+            pass
+    if torch.get_default_dtype() not in _PURE_IEEE_FLOAT_DTYPES:
+        torch.set_default_dtype(torch.float32)
+    return applied
+
+
+def _assert_strict_ieee_fp32_runtime_ma(
+    caller: str,
+    *,
+    tensors: Sequence[torch.Tensor | None] = (),
+    module: nn.Module | None = None,
+    require_all_ieee: bool = False,
+) -> None:
+    """Side-effect-free `#1934` runtime guard rejecting autocast(bf16/fp16) & TF32/BF16 knobs."""
+    ac_fn = getattr(torch, "is_autocast_enabled", None)
+    check_devs: list[str] = ["cpu", "cuda"]
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and t.device.type not in check_devs:
+            check_devs.append(t.device.type)
+    if module is not None:
+        for p in module.parameters():
+            if p.device.type not in check_devs:
+                check_devs.append(p.device.type)
+    if callable(ac_fn):
+        for dev in check_devs:
+            try:
+                if bool(ac_fn(dev)):
+                    raise RuntimeError(
+                        f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                        "[STRICT_FP32_POLICY_VIOLATION]: "
+                        f"active torch.amp.autocast({dev!r}) is forbidden"
+                    )
+            except TypeError:
+                if bool(ac_fn()):
+                    raise RuntimeError(
+                        f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                        "[STRICT_FP32_POLICY_VIOLATION]: active torch.amp.autocast is forbidden"
+                    ) from None
+
+    allowed_vals = ("ieee",) if require_all_ieee else ("ieee", "none")
+    knob_vals: dict[str, str] = {}
+    node_map: dict[str, Any] = {}
+    for lbl, node in _iter_fp32_precision_nodes_ma():
+        node_map[lbl] = node
+        try:
+            prec = getattr(node, "fp32_precision", None)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                f"[STRICT_FP32_POLICY_VIOLATION]: {lbl}.fp32_precision mixed-API error: {exc}"
+            ) from exc
+        if prec is not None:
+            pl = str(prec).lower()
+            knob_vals[lbl] = pl
+            if pl not in allowed_vals:
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    f"[STRICT_FP32_POLICY_VIOLATION]: {lbl}.fp32_precision={prec!r} is forbidden"
+                )
+
+    try:
+        mp_fn = getattr(torch, "get_float32_matmul_precision", None)
+        if callable(mp_fn):
+            mp_val = mp_fn()
+            if mp_val != "highest":
+                raise RuntimeError(
+                    f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                    "[STRICT_FP32_POLICY_VIOLATION]: "
+                    f"float32_matmul_precision={mp_val!r} must be 'highest'"
+                )
+        matmul_be = node_map.get("cuda.matmul")
+        if (
+            matmul_be is not None
+            and knob_vals.get("cuda.matmul") != "ieee"
+            and bool(getattr(matmul_be, "allow_tf32", False))
+        ):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: cuda.matmul.allow_tf32=True is forbidden"
+            )
+        cudnn_be = node_map.get("cudnn")
+        cudnn_new_ieee = (
+            knob_vals.get("cudnn.conv") == "ieee" and knob_vals.get("cudnn.rnn") == "ieee"
+        )
+        if (
+            cudnn_be is not None
+            and not cudnn_new_ieee
+            and bool(getattr(cudnn_be, "allow_tf32", False))
+        ):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: cudnn.allow_tf32=True is forbidden"
+            )
+        mkldnn_be = node_map.get("mkldnn")
+        mkldnn_new_ieee = (
+            knob_vals.get("mkldnn.matmul") == "ieee"
+            and knob_vals.get("mkldnn.conv") == "ieee"
+            and knob_vals.get("mkldnn.rnn") == "ieee"
+        )
+        if (
+            mkldnn_be is not None
+            and not mkldnn_new_ieee
+            and bool(getattr(mkldnn_be, "allow_tf32", False))
+        ):
+            raise RuntimeError(
+                f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+                "[STRICT_FP32_POLICY_VIOLATION]: mkldnn.allow_tf32=True is forbidden"
+            )
+    except RuntimeError as exc:
+        if "STRICT_FP32_POLICY_VIOLATION" in str(exc):
+            raise
+        raise RuntimeError(
+            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: legacy/new precision API mismatch: {exc}"
+        ) from exc
+
+    default_dt = torch.get_default_dtype()
+    if default_dt not in _PURE_IEEE_FLOAT_DTYPES:
+        raise RuntimeError(
+            f"{caller} violates strict IEEE FP32/FP64 policy (#1934) "
+            f"[STRICT_FP32_POLICY_VIOLATION]: default dtype={default_dt} must be float32 or float64"
+        )
+
+    for idx, t in enumerate(tensors):
+        if isinstance(t, torch.Tensor) and t.is_floating_point():
+            _assert_pure_fp32_or_fp64(t, f"tensor[{idx}]")
+
+
+class _StrictFP32BackwardGuardFn(torch.autograd.Function):
+    """Identity forward (0.0 ULP); enforces `#1934` strict IEEE FP32/FP64 during `.backward()`."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, caller: str) -> torch.Tensor:
+        ctx.caller = caller
+        return x
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+        _assert_strict_ieee_fp32_runtime_ma(
+            f"{ctx.caller}.backward",
+            tensors=(grad_out,) if isinstance(grad_out, torch.Tensor) else (),
+        )
+        return grad_out, None
+
+
+def _attach_strict_fp32_bwd_guard(x: torch.Tensor, caller: str) -> torch.Tensor:
+    if isinstance(x, torch.Tensor) and x.is_floating_point() and x.requires_grad:
+        guarded = _StrictFP32BackwardGuardFn.apply(x, caller)
+        if not isinstance(guarded, torch.Tensor):
+            raise RuntimeError(f"{caller} backward guard returned unexpected type")
+        return guarded
+    return x
 
 
 def _assert_pure_fp32_or_fp64(tensor: torch.Tensor, name: str) -> None:
@@ -4934,7 +5908,16 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
         if not math.isfinite(init_output_gate):
             raise ValueError("init_output_gate must be finite")
 
-        self.market_neutral = bool(market_neutral)
+        for _bname, _bval in (
+            ("market_neutral", market_neutral),
+            ("use_dual_cvar_regret_weights", use_dual_cvar_regret_weights),
+            ("project_infeasible_warm_start", project_infeasible_warm_start),
+            ("enabled", enabled),
+        ):
+            if type(_bval) is not bool:
+                raise TypeError(f"{_bname} must be strict bool, got {type(_bval).__name__}")
+
+        self.market_neutral = market_neutral
         self.max_weight = float(max_weight)
         self.gross_cap = float(gross_cap)
         self.turnover_smoothing_eps = float(turnover_smoothing_eps)
@@ -4949,11 +5932,11 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
         self.ow_lambda = float(ow_lambda)
         self.ow_decay = float(ow_decay)
         self.ow_self_impact_lambda = float(ow_self_impact_lambda)
-        self.use_dual_cvar_regret_weights = bool(use_dual_cvar_regret_weights)
+        self.use_dual_cvar_regret_weights = use_dual_cvar_regret_weights
         self.regret_alpha = float(regret_alpha)
         self.regret_beta = float(regret_beta)
-        self.project_infeasible_warm_start = bool(project_infeasible_warm_start)
-        self.enabled = bool(enabled)
+        self.project_infeasible_warm_start = project_infeasible_warm_start
+        self.enabled = enabled
 
         # Learnable log-temperature scaling raw family scores into risk-budgeted target positions
         self.log_score_scale = nn.Parameter(torch.zeros((), dtype=torch.float32))
@@ -5325,7 +6308,12 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
         tradable_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float, float, float]:
         """Project scores `[B, T, N]` onto exact joint KKT constraints with implicit diff."""
-        # NEW-P1-1 (#1934): Strictly enforce IEEE-754 float32/float64 on all float inputs & params!
+        # NEW-P1-1 + W2 P0-1 (#1934): Enforce strict IEEE FP32/FP64 runtime (autocast & TF32 knobs)!
+        _assert_strict_ieee_fp32_runtime_ma(
+            "DifferentiableDFLPortfolioLayer.project_weights",
+            tensors=(scores, asset_vol, prev_weights),
+            module=self,
+        )
         _assert_pure_fp32_or_fp64(scores, "scores")
         _assert_pure_fp32_or_fp64(self.log_score_scale, "log_score_scale")
         _assert_pure_fp32_or_fp64(self.w_out_gate, "w_out_gate")
@@ -5535,8 +6523,12 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
                     f"gross={max_gross_res:.3e} (tol={gross_tol:.3e})"
                 )
 
+        w_ret = w_out.squeeze(0) if squeeze_b else w_out
+        w_ret = _attach_strict_fp32_bwd_guard(
+            w_ret, "DifferentiableDFLPortfolioLayer.project_weights"
+        )
         return (
-            (w_out.squeeze(0) if squeeze_b else w_out),
+            w_ret,
             max_neut_res,
             max_box_res,
             max_gross_res,
@@ -5554,6 +6546,18 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
         tradable_mask: torch.Tensor | None = None,
     ) -> DFLOutput:
         """Compute KKT-projected weights and differentiable Decision-Focused Loss."""
+        _assert_strict_ieee_fp32_runtime_ma(
+            "DifferentiableDFLPortfolioLayer.forward",
+            tensors=(
+                scores,
+                realized_returns,
+                asset_vol,
+                prev_weights,
+                linear_cost_rate if isinstance(linear_cost_rate, torch.Tensor) else None,
+                impact_kappa if isinstance(impact_kappa, torch.Tensor) else None,
+            ),
+            module=self,
+        )
         _assert_pure_fp32_or_fp64(scores, "scores")
         _assert_pure_fp32_or_fp64(realized_returns, "realized_returns")
         if asset_vol is not None:
@@ -5728,16 +6732,17 @@ class DifferentiableDFLPortfolioLayer(nn.Module):
         else:
             total_loss64 = per_batch_loss.mean()
         out_dtype = sc_3d.dtype
+        _bwd_tag = "DifferentiableDFLPortfolioLayer.forward"
         return DFLOutput(
-            weights=w,
-            trades=trades64.to(dtype=out_dtype),
-            net_returns=net_ret.to(dtype=out_dtype),
-            net_sharpe=net_sharpe.to(dtype=out_dtype),
-            smooth_cvar=smooth_cvar.to(dtype=out_dtype),
-            mean_turnover=mean_turn.to(dtype=out_dtype),
-            total_loss=total_loss64.to(dtype=out_dtype),
+            weights=_attach_strict_fp32_bwd_guard(w, _bwd_tag),
+            trades=_attach_strict_fp32_bwd_guard(trades64.to(dtype=out_dtype), _bwd_tag),
+            net_returns=_attach_strict_fp32_bwd_guard(net_ret.to(dtype=out_dtype), _bwd_tag),
+            net_sharpe=_attach_strict_fp32_bwd_guard(net_sharpe.to(dtype=out_dtype), _bwd_tag),
+            smooth_cvar=_attach_strict_fp32_bwd_guard(smooth_cvar.to(dtype=out_dtype), _bwd_tag),
+            mean_turnover=_attach_strict_fp32_bwd_guard(mean_turn.to(dtype=out_dtype), _bwd_tag),
+            total_loss=_attach_strict_fp32_bwd_guard(total_loss64.to(dtype=out_dtype), _bwd_tag),
             max_neutrality_residual=neut_res,
             max_box_residual=box_res,
             max_gross_residual=gross_res,
-            ow_lagged_cost=ow_lagged_t.to(dtype=out_dtype),
+            ow_lagged_cost=_attach_strict_fp32_bwd_guard(ow_lagged_t.to(dtype=out_dtype), _bwd_tag),
         )

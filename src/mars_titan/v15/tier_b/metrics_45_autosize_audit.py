@@ -260,20 +260,29 @@ def _assert_canonical_family(family_id: Any) -> str:
     return family_id
 
 
+def _safe_int_repr_m45(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _coerce_data_mode(value: DataMode | str | int) -> DataMode:
     if type(value) is DataMode:
         return value
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"data_mode cannot be bool, got {value!r}")
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        raise TypeError(f"Unsupported data_mode type {type(value).__name__}")
     if isinstance(value, Enum):
         raise TypeError(f"Foreign Enum {type(value).__name__} rejected for data_mode")
-    if isinstance(value, (int, np.signedinteger)):
+    if type(value) is int or (isinstance(value, np.signedinteger) and value.dtype.kind == "i"):
         iv = int(value)
         if iv == int(DataMode.MODE_A_PRE2024):
             return DataMode.MODE_A_PRE2024
         if iv == int(DataMode.MODE_B_LIVE_T0):
             return DataMode.MODE_B_LIVE_T0
-        raise ValueError(f"Invalid integer data_mode={iv}")
+        raise ValueError(f"Invalid integer data_mode={_safe_int_repr_m45(iv)}")
     if type(value) is str:
         norm = value.strip().upper()
         if norm in ("MODE_A_PRE2024", "MODE_A", "RESEARCH_HISTORICAL"):
@@ -402,15 +411,24 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(val, (bool, np.bool_, Enum, np.unsignedinteger, np.timedelta64)):
+    if type(val) is int:
+        iv = val
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
+    ):
+        iv = int(val)
+    else:
         raise TypeError(f"{name} must be strict signed int, got {type(val).__name__}")
-    if not isinstance(val, (int, np.signedinteger)):
-        raise TypeError(f"{name} must be strict signed int, got {type(val).__name__}")
-    iv = int(val)
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr_m45(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr_m45(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr_m45(iv)}")
     return iv
 
 
@@ -426,15 +444,22 @@ def _as_strict_signed_int64_1d(arr: Any, name: str) -> np.ndarray:
     """Convert to contiguous 1-D signed int64 rejecting bool, uint64, float, timedelta, non-1D."""
     if isinstance(arr, (str, bytes)):
         raise TypeError(f"{name} must be a 1-D signed integer sequence/array, got str/bytes")
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     if isinstance(arr, np.ndarray):
+        if type(arr) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(arr).__name__}"
+            )
         if arr.ndim != 1:
             raise ValueError(f"{name} must be 1-D, got shape {arr.shape}")
-        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.signedinteger):
+        if arr.dtype.kind != "i":
             raise TypeError(f"{name} must have signed integer dtype, got {arr.dtype}")
         return np.ascontiguousarray(arr.astype(np.int64, copy=False))
-    if not isinstance(arr, Sequence):
+    if type(arr) not in (list, tuple):
         raise TypeError(
-            f"{name} must be 1-D signed integer sequence/array, got {type(arr).__name__}"
+            f"{name} must be 1-D signed integer list/tuple/ndarray, got {type(arr).__name__}"
         )
     out_vals = [
         _require_strict_int(x, f"{name}[{idx}]", min_value=INT64_MIN, max_value=INT64_MAX)
@@ -474,9 +499,11 @@ def _assert_strict_ieee_fp32_policy(precision_policy: Any) -> Literal["strict_ie
 
 
 def _as_strict_float64_nd(arr: Any, name: str, *, ndim: int | None = 1) -> np.ndarray:
-    """Convert to contiguous N-D float64 rejecting sub-FP32 floats, bool/object/str & wrong ndim."""
+    """Convert to contiguous N-D float64 rejecting sub-FP32, MaskedArray, subclasses & cycles."""
     if isinstance(arr, (str, bytes)):
         raise TypeError(f"{name} must be numeric {ndim}-D array, got str/bytes")
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     if type(arr).__module__.split(".")[0] == "torch" and hasattr(arr, "dtype"):
         dt_str = str(arr.dtype)
         lay_str = str(getattr(arr, "layout", "torch.strided"))
@@ -487,38 +514,79 @@ def _as_strict_float64_nd(arr: Any, name: str, *, ndim: int | None = 1) -> np.nd
             )
         raw = arr.detach().cpu().numpy()
     elif isinstance(arr, np.ndarray):
+        if type(arr) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(arr).__name__}"
+            )
         raw = arr
-    else:
-        # Guard Python sequences containing bool, sub-FP32 float, or forbidden torch scalars!
-        def _reject_forbidden_elem(obj: Any) -> None:
+    elif type(arr) in (list, tuple):
+        seen: set[int] = set()
+
+        def _reject_forbidden_elem(obj: Any, depth: int = 0) -> None:
+            if depth > 64:
+                raise ValueError(f"{name} exceeds maximum nesting depth (64)")
             if isinstance(obj, (bool, np.bool_)):
                 raise TypeError(f"{name} cannot contain bool elements")
-            if isinstance(obj, np.floating) and obj.dtype.itemsize < 4:
+            if isinstance(obj, (np.timedelta64, np.datetime64, Enum)):
+                raise TypeError(f"{name} contains forbidden element type {type(obj).__name__}")
+            if isinstance(obj, np.ma.MaskedArray):
+                raise TypeError(f"{name} must not contain numpy.ma.MaskedArray")
+            if isinstance(obj, np.ndarray) and type(obj) is not np.ndarray:
+                raise TypeError(f"{name} must not contain ndarray subclass {type(obj).__name__}")
+            if isinstance(obj, np.floating) and obj.dtype not in (
+                np.dtype(np.float32),
+                np.dtype(np.float64),
+            ):
                 raise TypeError(
-                    f"PRECISION_POLICY_VIOLATION: {name} contains sub-FP32 float {obj.dtype}"
+                    f"PRECISION_POLICY_VIOLATION: {name} contains unsupported float {obj.dtype}"
                 )
+            if type(obj) is int and obj.bit_length() > 1024:
+                raise ValueError(f"{name} integer overflows IEEE FP64 ({_safe_int_repr_m45(obj)})")
             if type(obj).__module__.split(".")[0] == "torch" and hasattr(obj, "dtype"):
                 if str(obj.dtype) not in _ALLOWED_TORCH_DTYPES:
                     raise TypeError(
                         f"PRECISION_POLICY_VIOLATION: {name} contains unsupported torch scalar "
                         f"{obj.dtype}"
                     )
-            if isinstance(obj, (list, tuple)):
-                for item in obj:
-                    _reject_forbidden_elem(item)
+                return
+            if type(obj) in (list, tuple):
+                oid = id(obj)
+                if oid in seen:
+                    raise ValueError(f"CYCLIC_CONTAINER: {name} contains a cyclic self-reference")
+                seen.add(oid)
+                try:
+                    for item in obj:
+                        _reject_forbidden_elem(item, depth + 1)
+                finally:
+                    seen.remove(oid)
+                return
+            if isinstance(obj, np.unsignedinteger):
+                raise TypeError(f"{name} cannot contain unsigned integer {type(obj).__name__}")
+            if not (
+                type(obj) in (int, float)
+                or (isinstance(obj, np.signedinteger) and obj.dtype.kind == "i")
+                or isinstance(obj, (np.floating, np.ndarray))
+            ):
+                raise TypeError(
+                    f"{name} contains unsupported container/element {type(obj).__name__}"
+                )
 
         _reject_forbidden_elem(arr)
         raw = np.asarray(arr)
+    else:
+        raise TypeError(
+            f"{name} must be exact numpy.ndarray, torch.Tensor, list, or tuple; "
+            f"got {type(arr).__name__}"
+        )
     if ndim is not None and raw.ndim != ndim:
         raise ValueError(f"{name} must be {ndim}-D, got shape {raw.shape}")
-    if raw.dtype == np.bool_ or not (
-        np.issubdtype(raw.dtype, np.floating) or np.issubdtype(raw.dtype, np.signedinteger)
-    ):
+    if raw.dtype.kind not in ("f", "i"):
         raise TypeError(f"{name} must have floating or signed integer dtype, got {raw.dtype}")
-    if np.issubdtype(raw.dtype, np.floating) and raw.dtype.itemsize < 4:
+    if raw.dtype.kind == "f" and raw.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
         raise TypeError(
-            f"PRECISION_POLICY_VIOLATION: {name} has forbidden sub-FP32 dtype {raw.dtype}; "
-            "strictly IEEE float32/float64 only"
+            f"PRECISION_POLICY_VIOLATION: {name} has forbidden sub-FP32/extended dtype "
+            f"{raw.dtype}; strictly IEEE float32/float64 only"
         )
     return np.ascontiguousarray(raw.astype(np.float64, copy=False))
 
@@ -554,17 +622,32 @@ def _validate_bounds_1d(bounds: Sequence[tuple[int, int]], n_rows: int) -> list[
 
 
 def _assert_finite_float(val: Any, name: str) -> float:
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(
-        val, (int, float, np.integer, np.floating)
+    if type(val) is float:
+        fv = val
+    elif type(val) is int:
+        if val.bit_length() > 1024:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_m45(val)})")
+        try:
+            fv = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_m45(val)})") from exc
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
     ):
+        fv = float(val)
+    elif isinstance(val, np.floating):
+        if val.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"PRECISION_POLICY_VIOLATION: {name} has forbidden sub-FP32/extended float "
+                f"scalar {val.dtype}"
+            )
+        fv = float(val)
+    else:
         raise TypeError(f"{name} must be finite float, got {type(val).__name__}")
-    if isinstance(val, np.floating) and val.dtype.itemsize < 4:
-        raise TypeError(
-            f"PRECISION_POLICY_VIOLATION: {name} has forbidden sub-FP32 float scalar {val.dtype}"
-        )
-    fv = float(val)
     if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {val!r}")
+        raise ValueError(f"{name} must be finite, got {fv!r}")
     return fv
 
 
@@ -1616,8 +1699,11 @@ CANONICAL_45_METRIC_NAMES: tuple[str, ...] = tuple(s.name for s in CANONICAL_45_
 _METRIC_SPEC_BY_NAME: Mapping[str, MetricDefinitionSpec] = {
     s.name: s for s in CANONICAL_45_METRIC_SPECS
 }
-assert len(CANONICAL_45_METRIC_NAMES) == 45
-assert len(set(CANONICAL_45_METRIC_NAMES)) == 45
+if len(CANONICAL_45_METRIC_NAMES) != 45 or len(set(CANONICAL_45_METRIC_NAMES)) != 45:
+    raise RuntimeError(
+        "CANONICAL_45_METRIC_NAMES must contain 45 unique names, "
+        f"got {len(CANONICAL_45_METRIC_NAMES)}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1826,7 +1912,9 @@ def _scale_safe_factor_neutralize_session(
     # Exact radix-2 shift (0 rounding error, eliminates any scale cliff across 2**-1000..1e308!)
     p_sc = _ldexp_array(p, -exp_p)
 
-    # Exact parity with `factor_neutralization._standardize_exposures` + full dyadic invariance
+    # Exact parity with `factor_neutralization._standardize_exposures` + full affine-intercept
+    # invariance (CX-W2-03: center by median anchor BEFORE dyadic prescaling so B + 1e13 never
+    # shrinks std below 1e-12!).
     k_raw = int(b.shape[1])
     b_std = np.zeros((n, k_raw), dtype=np.float64)
     for j in range(k_raw):
@@ -1835,18 +1923,33 @@ def _scale_safe_factor_neutralize_session(
         if not np.any(fin):
             continue
         fin_vals = col[fin]
-        mx_c, exp_c = _dyadic_max_exp(fin_vals)
+        mx_raw, exp_raw = _dyadic_max_exp(fin_vals)
+        if mx_raw == 0.0 or not math.isfinite(mx_raw):
+            continue
+        # Shift by exact radix-2 -1 only when near DBL_MAX so (fin_vals - med) cannot overflow.
+        pre_shift = 1 if exp_raw >= 1022 else 0
+        fin_safe = _ldexp_array(fin_vals, -pre_shift) if pre_shift else fin_vals
+        med = float(np.median(fin_safe))
+        delta_fin = fin_safe - med
+        mx_d, exp_d = _dyadic_max_exp(delta_fin)
+        if mx_d == 0.0 or not math.isfinite(mx_d):
+            continue
+        col_safe = np.where(
+            fin,
+            _ldexp_array(np.where(fin, col, 0.0), -pre_shift) if pre_shift else col,
+            med,
+        )
+        delta_filled = np.where(fin, col_safe - med, 0.0)
+        delta_sc = _ldexp_array(delta_filled, -exp_d)
+        mean_sc = math.fsum(delta_sc.tolist()) / float(n)
+        centered = delta_sc - mean_sc
+        mx_c, exp_c = _dyadic_max_exp(centered)
         if mx_c == 0.0 or not math.isfinite(mx_c):
             continue
-        fin_sc = _ldexp_array(fin_vals, -exp_c)
-        col_sc = np.where(fin, _ldexp_array(np.where(fin, col, 0.0), -exp_c), np.nan)
-        med = float(np.median(fin_sc))
-        filled = np.where(fin, col_sc, med)
-        mean = float(np.mean(filled))
-        centered = filled - mean
-        std = float(np.std(centered))
-        if std > 1e-12:
-            b_std[:, j] = np.clip(centered / std, -5.0, 5.0)
+        c_unit = _ldexp_array(centered, -exp_c)
+        std_unit = math.sqrt(math.fsum((c_unit * c_unit).tolist()) / float(n))
+        if std_unit > 0.0 and math.isfinite(std_unit):
+            b_std[:, j] = np.clip(c_unit / std_unit, -5.0, 5.0)
 
     keep_cols = np.any(b_std != 0.0, axis=0)
     if not np.any(keep_cols):
@@ -1855,17 +1958,47 @@ def _scale_safe_factor_neutralize_session(
     if include_intercept:
         b_mat = np.column_stack([np.ones(n, dtype=np.float64), b_mat])
     p_dim = int(b_mat.shape[1])
-    gram = b_mat.T @ b_mat
-    rhs = b_mat.T @ p_sc
-    if ridge_lambda > 0.0:
-        pen = np.eye(p_dim, dtype=np.float64) * (float(ridge_lambda) * float(n) / 100.0)
+    # Rank #7 / P2-6: Solve augmented system via SVD/Householder lstsq (gelsd) instead of normal
+    # equations (B^T B) so condition number stays kappa(B), NEVER kappa(B)^2!
+    # CN-P2-07: Compute sqrt(ridge_lambda * n / 100) in log-space so ridge_lambda=1e308 never
+    # overflows lam_eff -> +inf (which caused np.eye * inf NaN off-diagonals / LAPACK failure).
+    lam_raw = float(ridge_lambda)
+    if math.isnan(lam_raw) or lam_raw < 0.0:
+        raise ValueError(f"ridge_lambda must be non-negative, got {ridge_lambda!r}")
+    if lam_raw > 0.0:
+        b_frob_ub = max(25.0 * float(n) * float(max(p_dim, 1)), 1.0)
+        limit_log_sqrt = 0.5 * math.log(b_frob_ub) + 40.0
+        if math.isinf(lam_raw):
+            dominates = True
+            sqrt_lam = 0.0
+        else:
+            log_sqrt_lam = 0.5 * (math.log(lam_raw) + math.log(float(n)) - math.log(100.0))
+            dominates = log_sqrt_lam > limit_log_sqrt
+            sqrt_lam = 0.0 if dominates else math.exp(log_sqrt_lam)
+        if dominates:
+            # Exact ridge shrinkage limit beta_pen -> 0 (< 2^-115 relative contribution in FP64)
+            if include_intercept:
+                resid_sc = p_sc - (math.fsum(p_sc.tolist()) / float(n))
+            else:
+                resid_sc = p_sc
+            return _ldexp_array(resid_sc, exp_p)
         if include_intercept:
-            pen[0, 0] = 0.0
-        gram = gram + pen
-    try:
-        beta = np.linalg.solve(gram, rhs)
-    except np.linalg.LinAlgError:
-        beta = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+            k_pen = p_dim - 1
+            if k_pen > 0:
+                pen_block = np.zeros((k_pen, p_dim), dtype=np.float64)
+                pen_block[:, 1:] = np.eye(k_pen, dtype=np.float64) * sqrt_lam
+                a_aug = np.vstack([b_mat, pen_block])
+                rhs_aug = np.concatenate([p_sc, np.zeros(k_pen, dtype=np.float64)])
+            else:
+                a_aug = b_mat
+                rhs_aug = p_sc
+        else:
+            pen_block = np.eye(p_dim, dtype=np.float64) * sqrt_lam
+            a_aug = np.vstack([b_mat, pen_block])
+            rhs_aug = np.concatenate([p_sc, np.zeros(p_dim, dtype=np.float64)])
+        beta = np.linalg.lstsq(a_aug, rhs_aug, rcond=None)[0]
+    else:
+        beta = np.linalg.lstsq(b_mat, p_sc, rcond=None)[0]
     resid_sc = p_sc - b_mat @ beta
     return _ldexp_array(resid_sc, exp_p)
 
@@ -3595,9 +3728,11 @@ class V15Canonical45MetricsEngine:
                                 na_reason="UNTESTABLE_CHRISTOFFERSEN_CC_DEGENERATE_TRANSITIONS",
                             )
 
-        assert tuple(out.keys()) == CANONICAL_45_METRIC_NAMES or set(out.keys()) == set(
-            CANONICAL_45_METRIC_NAMES
-        )
+        if not (
+            tuple(out.keys()) == CANONICAL_45_METRIC_NAMES
+            or set(out.keys()) == set(CANONICAL_45_METRIC_NAMES)
+        ):
+            raise RuntimeError("Computed metric keys do not match CANONICAL_45_METRIC_NAMES")
         return {name: out[name] for name in CANONICAL_45_METRIC_NAMES}
 
     @staticmethod
@@ -5196,14 +5331,14 @@ class KnowledgeCutoffRegistry:
                     ),
                     repo_location=(
                         "src/mars_titan/data/embeddings.py:15-16;"
-                        "configs/encoders/pretraining-free-sensitivity.json:10,15-19"
+                        "archived-pre-c5:configs/encoders/pretraining-free-sensitivity.json:10,15-19"
                     ),
                     training_cutoff_ts_ns=_utc_date_to_ts_ns(dt.date(2021, 7, 1), end_of_day=True),
                     has_pretrained_weights=True,
                     domain="multilingual_text",
                     evidence_citation=(
                         "Weights published 2021-06-23 (commit e62509716f); declared cutoff "
-                        "2021-07-01 in configs/encoders/pretraining-free-sensitivity.json:15-19"
+                        "2021-07-01 (archived pre-C5 prune: pretraining-free-sensitivity.json)"
                     ),
                 ),
                 PretrainedComponentRecord(
@@ -5211,7 +5346,7 @@ class KnowledgeCutoffRegistry:
                     source_model="torchvision.models.resnet18(ResNet18_Weights.IMAGENET1K_V1)",
                     repo_location=(
                         "src/mars_titan/data/embeddings.py:256;"
-                        "configs/encoders/pretraining-free-sensitivity.json:11,17"
+                        "archived-pre-c5:configs/encoders/pretraining-free-sensitivity.json:11,17"
                     ),
                     training_cutoff_ts_ns=_utc_date_to_ts_ns(
                         dt.date(2012, 12, 31), end_of_day=True
@@ -5220,7 +5355,7 @@ class KnowledgeCutoffRegistry:
                     domain="natural_images",
                     evidence_citation=(
                         "Trained on ILSVRC 2012 (ImageNet-1K natural images, non-financial); "
-                        "disclosed in src/mars_titan/data/pretraining_free_encoders.py:3-4"
+                        "disclosed in archived pre-C5 pretraining_free_encoders.py (Commit-5 prune)"
                     ),
                 ),
                 PretrainedComponentRecord(
@@ -5241,7 +5376,9 @@ class KnowledgeCutoffRegistry:
                 PretrainedComponentRecord(
                     artifact_id="pretraining_free_control_v1",
                     source_model="HashingVectorizer(char_wb 2-4, 384d) + 14px R/G ink (512d)",
-                    repo_location="src/mars_titan/data/pretraining_free_encoders.py:35-51",
+                    repo_location=(
+                        "archived-pre-c5:src/mars_titan/data/pretraining_free_encoders.py:35-51"
+                    ),
                     training_cutoff_ts_ns=None,
                     has_pretrained_weights=False,
                     domain="deterministic_lexicon",
@@ -5427,7 +5564,8 @@ class V15KnowledgeCutoffAndOverlapAuditor:
                 )
                 clean_ids.append(rec.artifact_id)
             else:
-                assert rec.training_cutoff_ts_ns is not None
+                if rec.training_cutoff_ts_ns is None:
+                    raise RuntimeError("training_cutoff_ts_ns unexpectedly None")
                 overlap_ns = max(0, rec.training_cutoff_ts_ns - t0)
                 overlap_days = float(overlap_ns) / float(NS_PER_DAY)
                 if rec.domain in ("financial_ohlcv", "fitted_scaler"):
@@ -6154,7 +6292,7 @@ class V15FiveStageCurriculumOrchestrator:
                 med_payload[j] = round(m_sc, 12) + 0.0
                 rep_payload[:, j] = np.round(c_sc - m_sc, 12) + 0.0
         h_rep = hashlib.sha256()
-        h_rep.update(json.dumps(col_exps, separators=(",", ":")).encode("ascii"))
+        h_rep.update(json.dumps(col_exps, separators=(",", ":"), allow_nan=False).encode("ascii"))
         h_rep.update(med_payload.tobytes())
         h_rep.update(rep_payload.tobytes())
         return h_rep.hexdigest()

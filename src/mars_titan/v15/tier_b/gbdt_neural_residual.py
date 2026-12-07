@@ -63,6 +63,10 @@ from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegr
 from sklearn.linear_model import Ridge
 from torch import Tensor, nn
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
     INT64_MIN,
@@ -376,7 +380,8 @@ class _FittedPartitionModel:
             if lids.ndim == 3:
                 lids = lids[:, :, 0]
         else:
-            assert self.ridge_bin_edges is not None
+            if self.ridge_bin_edges is None:
+                raise RuntimeError("ridge_bin_edges unexpectedly None")
             n_rows, n_feat = x_sc.shape
             lids = np.zeros((n_rows, n_feat), dtype=np.int64)
             for c in range(n_feat):
@@ -416,6 +421,13 @@ class PurgedGBDTTeacherConfig:
     seed: int = 42
 
     def __post_init__(self) -> None:
+        for _bname in ("calibrate_oof", "require_cert_clocks"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"PurgedGBDTTeacherConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
         mode = coerce_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         _resolve_backend(self.backend)
@@ -724,7 +736,8 @@ class PurgedGBDTResidualTeacher:
             train_cutoff_ts_ns=inner_train_cutoff_ts if pub_pre_cal is not None else None,
             allow_pre_1926=allow_pre_1926,
         )
-        assert inner_scaler.retained_train_sessions_ is not None
+        if inner_scaler.retained_train_sessions_ is None:
+            raise RuntimeError("inner_scaler.retained_train_sessions_ unexpectedly None")
         inner_keep = (
             np.isin(sess_train[pre_cal_mask], inner_scaler.retained_train_sessions_)
             & pre_cal_dec_ok
@@ -870,7 +883,8 @@ class PurgedGBDTResidualTeacher:
             train_cutoff_ts_ns=train_cutoff_ts if pub_pre is not None else None,
             allow_pre_1926=allow_pre_1926,
         )
-        assert scaler.retained_train_sessions_ is not None
+        if scaler.retained_train_sessions_ is None:
+            raise RuntimeError("scaler.retained_train_sessions_ unexpectedly None")
         outer_keep = np.isin(sess_pre, scaler.retained_train_sessions_) & pre_dec_ok
         if mat_pre is not None:
             outer_keep = outer_keep & (mat_pre < int(val_start_ts_ns))
@@ -1255,7 +1269,8 @@ class PurgedGBDTResidualTeacher:
             presence_i8=presence_i8,
             allow_pre_1926=allow_pre_1926,
         )
-        assert y_arr is not None
+        if y_arr is None:
+            raise RuntimeError("y_arr unexpectedly None")
         n_rows, n_feat = arr.shape
         cfg = self.config
 
@@ -1345,7 +1360,8 @@ class PurgedGBDTResidualTeacher:
                         require_cert_clocks=cfg.require_cert_clocks,
                         crypto_midnight_event=crypto_midnight_event,
                     )
-                    assert bnd.eff_val_ts is not None
+                    if bnd.eff_val_ts is None:
+                        raise RuntimeError("bnd.eff_val_ts unexpectedly None")
                     val_start_sess = cfg_b_sess
                     val_start_ts = int(bnd.eff_val_ts)
                     boundary_auth = bnd.boundary_authenticated
@@ -1374,7 +1390,8 @@ class PurgedGBDTResidualTeacher:
                             require_cert_clocks=cfg.require_cert_clocks,
                             crypto_midnight_event=crypto_midnight_event,
                         )
-                        assert bnd.eff_val_ts is not None
+                        if bnd.eff_val_ts is None:
+                            raise RuntimeError("bnd.eff_val_ts unexpectedly None")
                         val_start_ts = int(bnd.eff_val_ts)
                         boundary_auth = bnd.boundary_authenticated
                     else:
@@ -1434,17 +1451,49 @@ class PurgedGBDTResidualTeacher:
                     leaf_emb[global_val_idxs] = val_emb
                     oof_valid[global_val_idxs] = True
                     va_res = y_p[eligible_val_p] - val_preds
-                    va_r_var = float(np.var(va_res))
                 else:
-                    va_r_var = 0.0
+                    va_res = np.empty(0, dtype=np.float64)
 
-                # Residual-starvation diagnostic (train vs causally eligible OOF residual variance)
+                # Residual-starvation diagnostic (dyadic scale-safe ratio; avoids 1e200 overflow!)
                 tr_preds_diag, _ = fitted_fold.predict_and_embed(
                     x_p[pre_mask_p][train_mask_pre], pres_p[pre_mask_p][train_mask_pre]
                 )
                 tr_res = y_p[pre_mask_p][train_mask_pre] - tr_preds_diag
-                tr_r_var = float(np.var(tr_res)) if tr_res.size > 0 else 0.0
-                res_ratio = va_r_var / max(tr_r_var, 1e-12)
+                va_mx = float(np.max(np.abs(va_res))) if va_res.size > 0 else 0.0
+                tr_mx = float(np.max(np.abs(tr_res))) if tr_res.size > 0 else 0.0
+                joint_mx = max(va_mx, tr_mx)
+                if joint_mx == 0.0 or not math.isfinite(joint_mx):
+                    tr_r_var = 0.0
+                    va_r_var = 0.0
+                    res_ratio = 0.0
+                else:
+                    _, j_exp = math.frexp(joint_mx)
+                    va_sc = np.ldexp(va_res, -j_exp) if va_res.size > 0 else va_res
+                    tr_sc = np.ldexp(tr_res, -j_exp) if tr_res.size > 0 else tr_res
+                    if va_sc.size > 0:
+                        vd = va_sc - float(va_sc[0])
+                        vd = vd - math.fsum(vd.tolist()) / float(vd.size)
+                        va_v_sc = math.fsum((vd * vd).tolist()) / float(vd.size)
+                    else:
+                        va_v_sc = 0.0
+                    if tr_sc.size > 0:
+                        td = tr_sc - float(tr_sc[0])
+                        td = td - math.fsum(td.tolist()) / float(td.size)
+                        tr_v_sc = math.fsum((td * td).tolist()) / float(td.size)
+                    else:
+                        tr_v_sc = 0.0
+                    try:
+                        va_r_var = math.ldexp(va_v_sc, 2 * j_exp) if va_v_sc > 0.0 else 0.0
+                    except OverflowError:
+                        va_r_var = float("inf")
+                    try:
+                        tr_r_var = math.ldexp(tr_v_sc, 2 * j_exp) if tr_v_sc > 0.0 else 0.0
+                    except OverflowError:
+                        tr_r_var = float("inf")
+                    if tr_v_sc > 0.0:
+                        res_ratio = float(va_v_sc / tr_v_sc)
+                    else:
+                        res_ratio = float(va_v_sc / 1e-24) if va_v_sc > 0.0 else 0.0
 
                 sess_tr = sess_p[pre_mask_p][train_mask_pre]
                 pub_tr = None if pub_p is None else pub_p[pre_mask_p][train_mask_pre]
@@ -2275,17 +2324,20 @@ def fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
     """
     if x.dtype not in (torch.float32, torch.float64):
         raise TypeError(f"fp64_safe_rmsnorm requires IEEE FP32/FP64, got {x.dtype}")
-    if not math.isfinite(eps) or eps < 1e-30:
-        raise ValueError(f"eps must be finite >= 1e-30, got {eps}")
-    x64 = x.to(dtype=torch.float64)
-    w64 = weight.to(dtype=torch.float64)
-    r_eps = math.sqrt(float(eps))
-    s = torch.clamp(x64.abs().amax(dim=-1, keepdim=True).detach(), min=r_eps)
-    x_s = x64 / s
-    eps_s = (r_eps / s).pow(2)
-    rms_s = torch.sqrt(x_s.pow(2).mean(dim=-1, keepdim=True) + eps_s)
-    normed = x_s / rms_s
-    return (normed * w64).to(dtype=x.dtype)
+    if weight.dtype not in (torch.float32, torch.float64):
+        raise TypeError(f"fp64_safe_rmsnorm weight requires IEEE FP32/FP64, got {weight.dtype}")
+    if isinstance(eps, bool) or not isinstance(eps, (int, float, np.floating)):
+        raise TypeError(f"eps must be float, got {type(eps).__name__}")
+    if isinstance(eps, np.floating) and eps.dtype not in (np.float32, np.float64):
+        raise TypeError(f"eps must be IEEE FP32/FP64, got {eps.dtype}")
+    eps_f = float(eps)
+    if not math.isfinite(eps_f) or eps_f < 1e-30:
+        raise ValueError(f"eps must be finite >= 1e-30, got {eps_f}")
+    from mars_titan.v15.tier_b.narrative_surprise_fusion import (
+        _fp64_safe_rmsnorm as _nsf_fp64_safe_rmsnorm,
+    )
+
+    return _nsf_fp64_safe_rmsnorm(x, weight, eps=eps_f).to(dtype=x.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -2609,9 +2661,10 @@ class DifferentiableObliviousTreeBranch(nn.Module):
         return_aux: bool = False,
     ) -> Tensor | tuple[Tensor, ObliviousTreeAux]:
         """Inject differentiable oblivious decision tree residual into ``hidden``."""
-        if enabled is not None and not isinstance(enabled, bool):
+        assert_strict_ieee_fp32_runtime_policy(device=hidden.device)
+        if enabled is not None and type(enabled) is not bool:
             raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
-        if not isinstance(return_aux, bool):
+        if type(return_aux) is not bool:
             raise TypeError(f"return_aux must be strict bool, got {type(return_aux).__name__}")
         is_enabled = self.enabled if enabled is None else enabled
         # P1-B1-New4 & P2-3 (Pass 8A): validate IEEE FP32/FP64 dtype, finiteness & shapes on ALL
@@ -2759,8 +2812,8 @@ class DifferentiableObliviousTreeBranch(nn.Module):
         )
         w_out_64 = self.w_out.weight.to(dtype=torch.float64)
         delta_64 = F.linear(branch_norm, w_out_64)
-        delta = delta_64.to(dtype=orig_dtype)
-        out = hidden + delta
+        delta = attach_strict_ieee_fp32_backward_guard(delta_64.to(dtype=orig_dtype))
+        out = attach_strict_ieee_fp32_backward_guard(hidden + delta)
 
         if return_aux:
             return out, ObliviousTreeAux(
@@ -2918,6 +2971,7 @@ class TabularNeuralResidualModel(nn.Module):
         gbdt_leaf_embedding: Tensor | None = None,
         gbdt_valid_mask: Tensor | None = None,
     ) -> Tensor:
+        assert_strict_ieee_fp32_runtime_policy(device=tabular_features.device)
         if tabular_features.dtype not in (torch.float32, torch.float64):
             raise TypeError(f"Expected IEEE FP32/FP64 features, got {tabular_features.dtype}")
         if tabular_features.ndim < 2 or tabular_features.shape[-1] != self.tabular_dim:
@@ -2996,5 +3050,5 @@ class TabularNeuralResidualModel(nn.Module):
                 raise ValueError(
                     "NON-FINITE active gbdt_oof_pred after narrowing to destination dtype"
                 )
-            return anchor + resid
-        return resid
+            return attach_strict_ieee_fp32_backward_guard(anchor + resid)
+        return attach_strict_ieee_fp32_backward_guard(resid)

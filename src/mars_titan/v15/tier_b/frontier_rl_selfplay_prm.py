@@ -100,57 +100,8 @@ from mars_titan.v15.tier_b.regime_killswitch_ttt import (
     KillSwitchDecision,
 )
 
-
-# Align PyTorch's default cuDNN TF32 flag to False strictly when the process is still at clean
-# default FP32 settings (never masking an explicit caller TF32/fp32_precision mutation or
-# crashing import under PyTorch 2.14 mixed-API errors!).
-def _bootstrap_clean_cudnn_tf32() -> None:
-    try:
-        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
-            return
-        if torch.get_default_dtype() not in (torch.float32, torch.float64):
-            return
-        be = torch.backends
-        probe_objs: list[Any] = [be]
-        for attr, subs in (
-            ("mkldnn", ("matmul", "conv", "rnn")),
-            # Skip cudnn.conv / cudnn.rnn here: untouched PyTorch 2.14 defaults both to 'tf32'
-            # before the first toggle. Divergent caller edits (conv != rnn) raise RuntimeError
-            # on bool(cudnn_be.allow_tf32) below and stay untouched without wiping caller intent!
-            ("cudnn", ()),
-        ):
-            parent = getattr(be, attr, None)
-            if parent is not None:
-                probe_objs.append(parent)
-                for sub in subs:
-                    child = getattr(parent, sub, None)
-                    if child is not None:
-                        probe_objs.append(child)
-        cuda_be = getattr(be, "cuda", None)
-        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-        if matmul_be is not None:
-            probe_objs.append(matmul_be)
-        for obj in probe_objs:
-            try:
-                fp = obj.fp32_precision
-            except AttributeError:
-                continue
-            if fp is not None and str(fp).lower() not in ("ieee", "none"):
-                return
-        cudnn_be = getattr(be, "cudnn", None)
-        if cudnn_be is None or matmul_be is None:
-            return
-        if bool(matmul_be.allow_tf32):
-            return
-        if torch.get_float32_matmul_precision() != "highest":
-            return
-        if bool(cudnn_be.allow_tf32):
-            cudnn_be.allow_tf32 = False
-    except (AttributeError, RuntimeError):
-        return
-
-
-_bootstrap_clean_cudnn_tf32()
+# P0-5: Do NOT mutate torch.backends.cudnn.allow_tf32 at module import time; callers invoke
+# enforce_strict_ieee_fp32() explicitly at runtime entrypoints.
 
 __all__ = [
     "CANONICAL_FIVE_FAMILIES",
@@ -278,6 +229,13 @@ def _require_strict_bool(val: Any, name: str) -> bool:
     return val
 
 
+def _safe_int_repr(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _require_strict_int(
     val: Any,
     name: str,
@@ -285,13 +243,24 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
-        raise TypeError(f"{name} must be exact integer, got {type(val).__name__}")
-    ival = int(val)
+    if type(val) is int:
+        ival = val
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
+    ):
+        ival = int(val)
+    else:
+        raise TypeError(f"{name} must be exact integer (signed), got {type(val).__name__}")
+    if ival.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr(ival)})"
+        )
     if min_value is not None and ival < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {ival}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr(ival)}")
     if max_value is not None and ival > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {ival}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr(ival)}")
     return ival
 
 
@@ -309,14 +278,33 @@ def _require_finite_float(
             f"{name} violates V15 #1934 scalar contract: expected real scalar, "
             f"got Tensor(dtype={val.dtype})"
         )
-    if isinstance(val, (bool, np.bool_)) or not isinstance(
-        val, (int, float, np.integer, np.floating)
+    if type(val) is float:
+        fval = val
+    elif type(val) is int:
+        if val.bit_length() > 1024:
+            raise ValueError(f"{name} overflows finite IEEE float64 ({_safe_int_repr(val)})")
+        try:
+            fval = float(val)
+        except OverflowError as exc:
+            raise ValueError(
+                f"{name} overflows finite IEEE float64 ({_safe_int_repr(val)})"
+            ) from exc
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
     ):
-        raise TypeError(f"{name} must be a real scalar, got {type(val).__name__}")
-    if isinstance(val, np.floating) and val.dtype not in _ALLOWED_NP_FLOAT_DTYPES:
-        raise TypeError(f"{name} violates V15 #1934 strict IEEE FP32/FP64 policy: got {val.dtype}")
-    try:
         fval = float(val)
+    elif isinstance(val, np.floating):
+        if val.dtype not in _ALLOWED_NP_FLOAT_DTYPES:
+            raise TypeError(
+                f"{name} violates V15 #1934 strict IEEE FP32/FP64 policy: got {val.dtype}"
+            )
+        fval = float(val)
+    else:
+        raise TypeError(f"{name} must be a real scalar, got {type(val).__name__}")
+    try:
+        fval = float(fval)
     except OverflowError as exc:
         raise ValueError(f"{name} overflows finite IEEE float64") from exc
     if not math.isfinite(fval):
@@ -435,6 +423,7 @@ def assert_strict_ieee_fp32_runtime(
         )
     # Inspect all 9 new-API fp32_precision knobs BEFORE legacy getters to avoid raw mixed-API
     # RuntimeErrors and catch mkldnn.{conv,rnn} mutations cleanly!
+    knob_vals: dict[str, str] = {}
     for label, obj in _iter_fp32_precision_backends():
         try:
             fp32_prec = obj.fp32_precision
@@ -444,45 +433,88 @@ def assert_strict_ieee_fp32_runtime(
             raise RuntimeError(
                 f"V15 #1934 precision violation reading {label}.fp32_precision: {exc}"
             ) from exc
-        if fp32_prec is not None and str(fp32_prec).lower() not in ("ieee", "none"):
-            raise RuntimeError(
-                f"V15 #1934 precision violation: {label}.fp32_precision={fp32_prec!r} is forbidden."
-            )
+        if fp32_prec is not None:
+            prec_l = str(fp32_prec).lower()
+            knob_vals[label] = prec_l
+            if prec_l not in ("ieee", "none"):
+                raise RuntimeError(
+                    f"V15 #1934 precision violation: {label}.fp32_precision={fp32_prec!r} "
+                    "is forbidden."
+                )
+
+    cuda_matmul_ieee = knob_vals.get("cuda.matmul") == "ieee"
     try:
         matmul_prec = torch.get_float32_matmul_precision()
     except RuntimeError as exc:
-        raise RuntimeError(
-            f"V15 #1934 precision violation: inconsistent float32 matmul precision API ({exc})."
-        ) from exc
-    if matmul_prec != "highest":
-        raise RuntimeError(
-            "V15 #1934 precision violation: float32_matmul_precision must be 'highest', "
-            f"got {matmul_prec!r}."
-        )
+        if not cuda_matmul_ieee:
+            raise RuntimeError(
+                f"V15 #1934 precision violation: inconsistent float32 matmul precision API ({exc})."
+            ) from exc
+    else:
+        if matmul_prec != "highest":
+            raise RuntimeError(
+                "V15 #1934 precision violation: float32_matmul_precision must be 'highest', "
+                f"got {matmul_prec!r}."
+            )
+
     cuda_be = getattr(torch.backends, "cuda", None)
     matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-    cudnn_be = getattr(torch.backends, "cudnn", None)
-    mkldnn_be = getattr(torch.backends, "mkldnn", None)
-    for label, obj in (
-        ("torch.backends.cuda.matmul", matmul_be),
-        ("torch.backends.cudnn", cudnn_be),
-        ("torch.backends.mkldnn", mkldnn_be),
-    ):
-        if obj is None:
-            continue
+    if matmul_be is not None:
         try:
-            tf32_on = bool(obj.allow_tf32)
-        except AttributeError:
-            continue
+            if getattr(matmul_be, "allow_tf32", False) is True:
+                raise RuntimeError(
+                    "V15 #1934 precision violation: torch.backends.cuda.matmul.allow_tf32=True "
+                    "is forbidden; pure IEEE FP32 is mandatory."
+                )
         except RuntimeError as exc:
+            if "V15 #1934 precision violation" in str(exc):
+                raise
+            if not cuda_matmul_ieee:
+                raise RuntimeError(
+                    "V15 #1934 precision violation reading torch.backends.cuda.matmul.allow_tf32: "
+                    f"{exc}"
+                ) from exc
+
+    cudnn_be = getattr(torch.backends, "cudnn", None)
+    cudnn_all_ieee = (
+        knob_vals.get("cudnn") == "ieee"
+        and knob_vals.get("cudnn.conv") == "ieee"
+        and knob_vals.get("cudnn.rnn") == "ieee"
+    )
+    if cudnn_be is not None and not cudnn_all_ieee:
+        try:
+            if getattr(cudnn_be, "allow_tf32", False) is True:
+                raise RuntimeError(
+                    "V15 #1934 precision violation: torch.backends.cudnn.allow_tf32=True "
+                    "is forbidden; pure IEEE FP32 is mandatory."
+                )
+        except RuntimeError as exc:
+            if "V15 #1934 precision violation" in str(exc):
+                raise
             raise RuntimeError(
-                f"V15 #1934 precision violation reading {label}.allow_tf32: {exc}"
+                f"V15 #1934 precision violation reading torch.backends.cudnn.allow_tf32: {exc}"
             ) from exc
-        if tf32_on:
+
+    mkldnn_be = getattr(torch.backends, "mkldnn", None)
+    mkldnn_all_ieee = (
+        knob_vals.get("mkldnn") == "ieee"
+        and knob_vals.get("mkldnn.matmul") == "ieee"
+        and knob_vals.get("mkldnn.conv") == "ieee"
+        and knob_vals.get("mkldnn.rnn") == "ieee"
+    )
+    if mkldnn_be is not None and not mkldnn_all_ieee:
+        try:
+            if getattr(mkldnn_be, "allow_tf32", None) is True:
+                raise RuntimeError(
+                    "V15 #1934 precision violation: torch.backends.mkldnn.allow_tf32=True "
+                    "is forbidden; pure IEEE FP32 is mandatory."
+                )
+        except RuntimeError as exc:
+            if "V15 #1934 precision violation" in str(exc):
+                raise
             raise RuntimeError(
-                f"V15 #1934 precision violation: {label}.allow_tf32=True is forbidden; "
-                "pure IEEE FP32 is mandatory."
-            )
+                f"V15 #1934 precision violation reading torch.backends.mkldnn.allow_tf32: {exc}"
+            ) from exc
 
     allowed_t_dtypes = (torch.float32, torch.float64) if allow_fp64_tensors else (torch.float32,)
     for idx, obj in enumerate(objs):
@@ -785,8 +817,15 @@ def _require_signed_int_ndarray(
         return (
             obj.detach().to(device="cpu").numpy() if allow_non_cpu_torch else obj.detach().numpy()
         )
+    if isinstance(obj, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy MaskedArray")
     if isinstance(obj, np.ndarray):
-        if obj.dtype == np.bool_ or not np.issubdtype(obj.dtype, np.signedinteger):
+        if type(obj) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(obj).__name__}"
+            )
+        if obj.dtype.kind != "i":
             raise TypeError(
                 f"{name} must have strict signed-integer dtype "
                 f"(int8/int16/int32/int64), got {obj.dtype}"
@@ -800,10 +839,20 @@ def _validate_float_sequence_leaves(obj: Any, name: str, *, _seen: set[int] | No
     """Recursively ensure every leaf of a Python sequence is strict finite IEEE float32/float64."""
     if isinstance(obj, (str, bytes, bytearray)):
         raise TypeError(f"V15 #1934 precision violation: {name} cannot be {type(obj).__name__}.")
-    if isinstance(obj, (Tensor, np.ndarray)):
+    if isinstance(obj, np.ma.MaskedArray):
+        raise TypeError(f"V15 #1934 precision violation: {name} cannot be numpy MaskedArray.")
+    if isinstance(obj, Tensor):
         assert_strict_ieee_fp32_runtime(obj, require_float=True, require_finite=True)
         return
-    if isinstance(obj, Sequence):
+    if isinstance(obj, np.ndarray):
+        if type(obj) is not np.ndarray:
+            raise TypeError(
+                f"V15 #1934 precision violation: {name} rejects ndarray subclass "
+                f"{type(obj).__name__}."
+            )
+        assert_strict_ieee_fp32_runtime(obj, require_float=True, require_finite=True)
+        return
+    if type(obj) in (list, tuple):
         seen = set() if _seen is None else _seen
         oid = id(obj)
         if oid in seen:
@@ -847,14 +896,17 @@ def _coerce_strict_ieee_float64_nd(
             raise TypeError(f"{name} must be numpy.ndarray (not torch.Tensor)")
         assert_strict_ieee_fp32_runtime(obj, device=obj.device, require_float=True)
         return np.ascontiguousarray(obj.detach().to(device="cpu").numpy(), dtype=np.float64)
+    if isinstance(obj, np.ma.MaskedArray):
+        raise TypeError(f"V15 #1934 precision violation: {name} cannot be numpy MaskedArray.")
     if isinstance(obj, np.ndarray):
+        if type(obj) is not np.ndarray:
+            raise TypeError(
+                f"V15 #1934 precision violation: {name} rejects ndarray subclass "
+                f"{type(obj).__name__}."
+            )
         assert_strict_ieee_fp32_runtime(obj, require_float=True)
         return np.ascontiguousarray(obj, dtype=np.float64)
-    if (
-        allow_sequence
-        and isinstance(obj, Sequence)
-        and not isinstance(obj, (str, bytes, bytearray))
-    ):
+    if allow_sequence and type(obj) in (list, tuple):
         _validate_float_sequence_leaves(obj, name)
         arr = np.asarray(obj, dtype=np.float64)
         if arr.size > 0 and not bool(np.isfinite(arr).all()):

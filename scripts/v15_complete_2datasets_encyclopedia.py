@@ -907,7 +907,7 @@ def audit_and_purify_century_store(
 ) -> tuple[dict[str, Any], pa.Table]:
     """Full-scan audit, causal repair (if needed), and atomic hardlink of a century store."""
     man_path = src_dir / "manifest.json"
-    man = json.loads(man_path.read_text(encoding="utf-8"))
+    man = json.loads(man_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite)
     chunks = man["chunks"]
     sessions = man["sessions"]
 
@@ -1963,7 +1963,10 @@ def harvest_fred_mode_b(
     existing_audit_p = dst_dir / "fred_harvest_audit.json"
     existing_moodys_p = dst_dir / "moodys_baa_aaa_spread_pct_modeB.parquet"
     if skip_network and existing_audit_p.is_file() and existing_moodys_p.is_file():
-        return json.loads(existing_audit_p.read_text(encoding="utf-8"))
+        return json.loads(
+            existing_audit_p.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
 
     retrieved_ns = time.time_ns()
     results: list[dict[str, Any]] = []
@@ -2119,7 +2122,7 @@ def harvest_fred_mode_b(
     }
     safe_write_bytes(
         dst_dir / "fred_harvest_audit.json",
-        json.dumps(audit, indent=2).encode("utf-8"),
+        json.dumps(audit, indent=2, allow_nan=False).encode("utf-8"),
         sealed_root,
         forbidden_roots,
     )
@@ -2132,8 +2135,133 @@ def harvest_fred_mode_b(
 
 
 _STRICT_NP_SINT_TYPES = (np.int8, np.int16, np.int32, np.int64, np.longlong)
-_STRICT_NP_FLOAT_TYPES = (np.float16, np.float32, np.float64)
+_STRICT_NP_FLOAT_TYPES = (np.float32, np.float64)
 _PLAIN_ARRAY_TYPES = (np.ndarray, np.memmap)
+
+
+def _reject_json_nonfinite(tok: str) -> Any:
+    """Reject non-RFC-8259 JSON constants (NaN, Infinity, -Infinity) fail-closed."""
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {tok!r}")
+
+
+def _safe_int_repr(iv: int) -> str:
+    """Format an integer safely without triggering ``sys.int_max_str_digits`` DoS."""
+    return f"<int bit_length={iv.bit_length()}>" if iv.bit_length() > 128 else str(iv)
+
+
+def _fast_pow2_scale(arr: np.ndarray, exp: int) -> np.ndarray:
+    """Exact 0-ULP radix-2 scaling using SIMD multiply for normal powers of two."""
+    if exp == 0:
+        return arr
+    if -1022 <= exp <= 1023:
+        return arr * math.ldexp(1.0, exp)
+    return np.ldexp(arr, exp)
+
+
+def _dyadic_center_scale_1d(fv: np.ndarray) -> tuple[float, int, int, float, np.ndarray]:
+    """Anchor-shift & radix-2 prescale a non-empty finite 1-D FP64 array.
+
+    Returns ``(anchor_pre, pre_shift, e_d, u_mean, u_centered)`` where ``fv`` equals
+    ``ldexp(anchor_pre + ldexp(u_mean + u_centered, e_d), -pre_shift)`` with zero
+    intermediate overflow or underflow across ``[2**-1074, 2**1023]``.
+    """
+    vmin = float(fv.min())
+    vmax = float(fv.max())
+    if vmin == vmax:
+        return vmin, 0, 0, 0.0, np.zeros(fv.size, dtype=np.float64)
+    max_abs = max(abs(vmin), abs(vmax))
+    _, e_abs = math.frexp(max_abs)
+    pre_shift = -1 if e_abs >= 1022 else 0
+    fvs = _fast_pow2_scale(fv, pre_shift) if pre_shift else fv
+    # C2-P1-5: Anchor on median (never fvs[0]) so isolated spikes at index 0 cannot quantize bulk!
+    anchor = float(np.median(fvs))
+    d0 = fvs - anchor
+    dmin = float(d0.min())
+    dmax = max(abs(dmin), abs(float(d0.max())))
+    if dmax == 0.0:
+        return anchor, pre_shift, 0, 0.0, np.zeros(fv.size, dtype=np.float64)
+    _, e_d = math.frexp(dmax)
+    u = _fast_pow2_scale(d0, -e_d)
+    if fv.size <= 64:
+        u_mean = math.fsum(u.tolist()) / float(fv.size)
+        uc = u - u_mean
+    else:
+        m0 = float(u.mean())
+        uc = u - m0
+        corr = float(uc.mean())
+        if corr != 0.0:
+            uc -= corr
+            u_mean = m0 + corr
+        else:
+            u_mean = m0
+    return anchor, pre_shift, e_d, u_mean, uc
+
+
+def _safe_mean_std_1d(fv: np.ndarray, *, ddof: int = 1) -> tuple[float, float]:
+    """Scale-invariant anchor-shifted dyadic FP64 mean and std (overflow/underflow-proof)."""
+    n = int(fv.size)
+    if n == 0:
+        return math.nan, math.nan
+    anchor, pre_shift, e_d, u_mean, uc = _dyadic_center_scale_1d(fv)
+    mu_pre = anchor + math.ldexp(u_mean, e_d)
+    try:
+        mu = math.ldexp(mu_pre, -pre_shift) if pre_shift else mu_pre
+    except OverflowError:
+        mu = math.copysign(math.inf, mu_pre)
+    if n <= ddof:
+        return mu, math.nan
+    ss = math.fsum((uc * uc).tolist()) if n <= 64 else float(np.dot(uc, uc))
+    if ss <= 0.0:
+        return mu, 0.0
+    sd_u = math.sqrt(ss / float(n - ddof))
+    try:
+        sd = math.ldexp(sd_u, e_d - pre_shift)
+    except OverflowError:
+        sd = math.inf
+    return mu, sd
+
+
+def _safe_zscore_1d(xt: float, fv: np.ndarray, *, ddof: int = 1) -> float:
+    """Scale-invariant ``(xt - mean(fv)) / std(fv)`` evaluated in radix-2 prescaled frame."""
+    n = int(fv.size)
+    if n <= ddof:
+        return math.nan
+    anchor, pre_shift, e_d, u_mean, uc = _dyadic_center_scale_1d(fv)
+    ss = math.fsum((uc * uc).tolist()) if n <= 64 else float(np.dot(uc, uc))
+    if ss <= 0.0:
+        return math.nan
+    sd_u = math.sqrt(ss / float(n - ddof))
+    if sd_u <= 0.0:
+        return math.nan
+    xt_pre = math.ldexp(xt, pre_shift) if pre_shift else xt
+    dx_t = xt_pre - anchor
+    if not math.isfinite(dx_t):
+        dx_t_h = 0.5 * xt_pre - 0.5 * anchor
+        num_u = math.ldexp(dx_t_h, 1 - e_d) - u_mean
+    else:
+        num_u = math.ldexp(dx_t, -e_d) - u_mean
+    return num_u / sd_u
+
+
+def _safe_pearson_1d(xv: np.ndarray, yv: np.ndarray) -> float:
+    """Scale-invariant anchor-shifted dyadic FP64 Pearson correlation in ``[-1, 1]``."""
+    if xv.size < 2 or yv.size != xv.size:
+        return math.nan
+    _, _, _, _, ux = _dyadic_center_scale_1d(xv)
+    _, _, _, _, uy = _dyadic_center_scale_1d(yv)
+    nx2 = math.fsum((ux * ux).tolist()) if ux.size <= 64 else float(np.dot(ux, ux))
+    ny2 = math.fsum((uy * uy).tolist()) if uy.size <= 64 else float(np.dot(uy, uy))
+    if nx2 <= 0.0 or ny2 <= 0.0:
+        return math.nan
+    # Multiply sqrt(nx2) * sqrt(ny2) separately — NEVER sqrt(nx2 * ny2)!
+    denom = math.sqrt(nx2) * math.sqrt(ny2)
+    if denom <= 0.0 or not math.isfinite(denom):
+        return math.nan
+    cov = math.fsum((ux * uy).tolist()) if ux.size <= 64 else float(np.dot(ux, uy))
+    r = cov / denom
+    if not math.isfinite(r):
+        return math.nan
+    return max(-1.0, min(1.0, r))
 
 
 def _is_strict_signed_int_scalar(val: Any) -> bool:
@@ -2154,9 +2282,9 @@ def _require_strict_int(
         raise TypeError(f"{name} must be a strict signed integer, got {type(val).__name__}")
     iv = int(val)
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr(iv)}")
     return iv
 
 
@@ -2203,13 +2331,21 @@ def _require_strict_numeric_1d(arr: Any, name: str) -> np.ndarray:
             raise ValueError(f"{name}: expected 1D array, got shape {arr.shape}")
         if arr.dtype.kind not in ("f", "i"):
             raise TypeError(f"{name}: expected strict float or signed int dtype, got {arr.dtype!r}")
+        if arr.dtype.kind == "f" and arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"{name}: expected IEEE float32/float64 dtype (reduced/extended precision "
+                f"forbidden), got {arr.dtype!r}"
+            )
         return arr.astype(np.float64, copy=False)
     if ta in (list, tuple):
         out_vals: list[float] = []
         for elem in arr:
             te = type(elem)
             if te is float or te in _STRICT_NP_FLOAT_TYPES or _is_strict_signed_int_scalar(elem):
-                out_vals.append(float(elem))
+                try:
+                    out_vals.append(float(elem))
+                except OverflowError as exc:
+                    raise ValueError(f"{name}: integer element overflows IEEE float64") from exc
             else:
                 raise TypeError(f"{name}: expected float or signed int elements, got {te.__name__}")
         return np.array(out_vals, dtype=np.float64)
@@ -2412,12 +2548,9 @@ def causal_rolling_zscore_past(
         fv = sl[np.isfinite(sl)]
         if fv.size < min_i:
             continue
-        mu = float(np.mean(fv))
-        dx = fv - mu
-        var = float(np.dot(dx, dx)) / float(fv.size - 1)
-        if var <= eps * eps:
-            continue
-        out[t] = (xt - mu) / math.sqrt(var)
+        zv = _safe_zscore_1d(float(xt), fv, ddof=1)
+        if math.isfinite(zv):
+            out[t] = zv
     return out
 
 
@@ -2462,9 +2595,8 @@ def causal_rolling_std(
         fv = sl[np.isfinite(sl)]
         if fv.size < mo:
             continue
-        mu = float(np.mean(fv))
-        dx = fv - mu
-        out[t] = math.sqrt(max(0.0, float(np.dot(dx, dx)) / float(fv.size - ddof)))
+        _, sd = _safe_mean_std_1d(fv, ddof=ddof)
+        out[t] = sd
     return out
 
 
@@ -2486,7 +2618,8 @@ def causal_rolling_mean(
         fv = sl[np.isfinite(sl)]
         if fv.size < mo:
             continue
-        out[t] = float(np.mean(fv))
+        mu, _ = _safe_mean_std_1d(fv, ddof=0)
+        out[t] = mu
     return out
 
 
@@ -2590,32 +2723,60 @@ def causal_rolling_corr(
         ok = np.isfinite(sx) & np.isfinite(sy)
         if int(np.sum(ok)) < min_obs:
             continue
-        xv = sx[ok]
-        yv = sy[ok]
-        dx = xv - float(np.mean(xv))
-        dy = yv - float(np.mean(yv))
-        vx = float(np.dot(dx, dx))
-        vy = float(np.dot(dy, dy))
-        if vx <= eps * eps or vy <= eps * eps:
-            continue
-        r = float(np.dot(dx, dy)) / math.sqrt(vx * vy)
-        out[t] = max(-1.0, min(1.0, r))
+        r = _safe_pearson_1d(sx[ok], sy[ok])
+        if math.isfinite(r):
+            out[t] = r
     return out
 
 
 def compute_variance_ratio(x: np.ndarray, k: int = 5) -> float:
-    """Compute Lo-MacKinlay variance ratio ``Var(x_t - x_{t-k}) / (k * Var(x_t - x_{t-1}))``."""
-    fv = np.asarray(x, dtype=np.float64)
-    fv = fv[np.isfinite(fv)]
-    if fv.size < max(30, 3 * k):
+    """Compute Lo-MacKinlay variance ratio ``Var(x_t - x_{t-k}) / (k * Var(x_t - x_{t-1}))``.
+
+    Rejects reduced/extended floats (``float16``/``longdouble``), ``MaskedArray``, subclasses,
+    and non-1D inputs (CN-P2-09). Requires ALL ``k`` constituent 1-step returns inside
+    ``[t, t + k]`` to be finite (CN-P1-04) so interior ``NaN`` gaps are NEVER straddled!
+    Dyadically prescaled for exact positive homogeneity across ``[1e-300, 1e308]``.
+    """
+    arr = _require_strict_numeric_1d(x, "x")
+    k_i = _require_strict_int(k, "k", min_value=1)
+    if arr.size < max(30, 3 * k_i):
         return math.nan
-    d1 = np.diff(fv)
-    dk = fv[k:] - fv[:-k]
-    v1 = float(np.var(d1, ddof=1))
-    if v1 <= 1e-24:
+    fin_mask = np.isfinite(arr)
+    if int(np.count_nonzero(fin_mask)) < max(30, 3 * k_i):
         return math.nan
-    vk = float(np.var(dk, ddof=1))
-    return vk / (float(k) * v1)
+    max_abs = float(np.max(np.abs(arr[fin_mask])))
+    if max_abs == 0.0:
+        return math.nan
+    _, e_abs = math.frexp(max_abs)
+    arr_s = np.ldexp(arr, -1) if e_abs >= 1022 else arr
+    # Cumulative non-finite count ensures [t .. t + k] has zero interior NaN/±Inf straddling!
+    csum_bad = np.empty(arr.size + 1, dtype=np.int64)
+    csum_bad[0] = 0
+    np.cumsum(~fin_mask, dtype=np.int64, out=csum_bad[1:])
+    valid_1 = fin_mask[1:] & fin_mask[:-1]
+    valid_k = (csum_bad[k_i + 1 :] - csum_bad[: -k_i - 1]) == 0
+    d1_raw = arr_s[1:] - arr_s[:-1]
+    dk_raw = arr_s[k_i:] - arr_s[:-k_i]
+    d1 = d1_raw[valid_1 & np.isfinite(d1_raw)]
+    dk = dk_raw[valid_k & np.isfinite(dk_raw)]
+    if d1.size < max(2, min(29, 3 * k_i - 1)) or dk.size < 2:
+        return math.nan
+    _, pre1, e1, _, u1 = _dyadic_center_scale_1d(d1)
+    _, prek, ek, _, uk = _dyadic_center_scale_1d(dk)
+    ss1 = math.fsum((u1 * u1).tolist()) if u1.size <= 64 else float(np.dot(u1, u1))
+    if ss1 <= 0.0:
+        return math.nan
+    ssk = math.fsum((uk * uk).tolist()) if uk.size <= 64 else float(np.dot(uk, uk))
+    if ssk <= 0.0:
+        return 0.0
+    v1_u = ss1 / float(d1.size - 1)
+    vk_u = ssk / float(dk.size - 1)
+    ratio_u = vk_u / (float(k_i) * v1_u)
+    exp_diff = 2 * ((ek - prek) - (e1 - pre1))
+    try:
+        return math.ldexp(ratio_u, exp_diff)
+    except OverflowError:
+        return math.nan
 
 
 def compute_sahm_rule_monthly(unrate_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -2755,14 +2916,29 @@ def compute_bvc_bar_imbalance(
             "bvc_extreme_buy_frac": math.nan,
         }
     hv, lv, cv, dv = h[ok], lo[ok], c[ok], dvol[ok]
-    rng = hv - lv
-    clv = np.zeros_like(cv, dtype=np.float64)
-    pos_r = rng > 1e-18
+    px_max = float(np.max(hv))
+    _, e_px = math.frexp(px_max) if px_max > 0.0 else (0.0, 0)
+    if e_px >= 1022:
+        hv_s = np.ldexp(hv, -1)
+        lv_s = np.ldexp(lv, -1)
+        cv_s = np.ldexp(cv, -1)
+    else:
+        hv_s, lv_s, cv_s = hv, lv, cv
+    rng = hv_s - lv_s
+    clv = np.zeros_like(cv_s, dtype=np.float64)
+    pos_r = rng > (1e-15 * np.maximum(hv_s, lv_s))
     clv[pos_r] = np.clip(
-        ((cv[pos_r] - lv[pos_r]) - (hv[pos_r] - cv[pos_r])) / rng[pos_r], -1.0, 1.0
+        ((cv_s[pos_r] - lv_s[pos_r]) - (hv_s[pos_r] - cv_s[pos_r])) / rng[pos_r], -1.0, 1.0
     )
-    tot_dv = float(np.sum(dv))
-    agg = float(np.dot(dv, clv) / tot_dv) if tot_dv > 0.0 else math.nan
+    dv_max = float(np.max(dv))
+    if dv_max > 0.0:
+        _, e_dv = math.frexp(dv_max)
+        dv_u = np.ldexp(dv, -e_dv)
+        tot_dv = math.fsum(dv_u.tolist()) if dv_u.size <= 4096 else float(np.sum(dv_u))
+        num_dv = math.fsum((dv_u * clv).tolist()) if dv_u.size <= 4096 else float(np.dot(dv_u, clv))
+        agg = (num_dv / tot_dv) if tot_dv > 0.0 else math.nan
+    else:
+        agg = math.nan
     med = float(np.median(clv))
     if clv.size >= 2:
         q75, q25 = np.percentile(clv, [75.0, 25.0])
@@ -2821,16 +2997,15 @@ def forward_chain_holdout_ohlc_causal(
     ):
         raise ValueError("Invalid non-positive anchor or adj_factor[0] for causal forward-chaining")
     base_scale = prev_close_adj / prev_close_raw
-    # Step-by-step ratio product cancels any constant terminal rescaling of adj_factor,
-    # carrying last_valid_af causally across any internal NaN / non-positive gap!
+    # Direct anchor ratio af[i] / af[0] cancels any constant terminal rescaling of adj_factor
+    # without O(T) multiplicative rounding drift, carrying cur_step across NaN/non-positive gaps!
     step = np.ones(af.size, dtype=np.float64)
-    last_valid_af = float(af[0])
+    af0 = float(af[0])
     cur_step = 1.0
     for i in range(1, af.size):
         afi = float(af[i])
         if math.isfinite(afi) and afi > 0.0:
-            cur_step *= afi / last_valid_af
-            last_valid_af = afi
+            cur_step = afi / af0
         step[i] = cur_step
     mult = base_scale * step
     return (
@@ -2863,29 +3038,44 @@ def compute_long_short_quintile_factor(
     lo_idx = order[:q_n]
     hi_idx = order[-q_n:]
     ls_ret = float(np.mean(rv[hi_idx]) - np.mean(rv[lo_idx]))
-    # Crowding / signal dispersion normalized by IQR (scale-invariant!)
-    q75, q25 = np.percentile(sv, [75.0, 25.0])
+    # Crowding / signal dispersion normalized by IQR (exact scale-invariant!)
+    sv_max = float(np.max(np.abs(sv)))
+    _, e_sv = math.frexp(sv_max) if sv_max > 0.0 else (0.0, 0)
+    sv_s = np.ldexp(sv, -1) if e_sv >= 1022 else sv
+    q75, q25 = np.percentile(sv_s, [75.0, 25.0])
     iqr = float(q75 - q25)
-    spread = float(np.mean(sv[hi_idx]) - np.mean(sv[lo_idx]))
-    crowd = (spread / iqr) if iqr > 1e-12 else math.nan
+    mu_hi, _ = _safe_mean_std_1d(sv_s[hi_idx], ddof=0)
+    mu_lo, _ = _safe_mean_std_1d(sv_s[lo_idx], ddof=0)
+    spread = mu_hi - mu_lo
+    iqr_scale = max(abs(float(q75)), abs(float(q25)))
+    crowd = (spread / iqr) if (iqr > 0.0 and iqr > 1e-15 * iqr_scale) else math.nan
     return (ls_ret, crowd)
 
 
 def compute_cross_sectional_var_entropy(r: np.ndarray) -> tuple[float, float]:
     """Normalized Shannon entropy & participation-ratio effective rank of ``r_i^2`` shares."""
-    fv = r[np.isfinite(r)]
+    fv = np.asarray(r, dtype=np.float64)
+    fv = fv[np.isfinite(fv)]
     n = fv.size
     if n < 2:
         return (math.nan, math.nan)
-    v = fv * fv
-    tot = float(np.sum(v))
-    if tot <= 1e-24:
+    rmax = float(np.max(np.abs(fv)))
+    if rmax == 0.0:
+        return (math.nan, math.nan)
+    _, er = math.frexp(rmax)
+    u = np.ldexp(fv, -er)
+    v = u * u
+    tot = math.fsum(v.tolist()) if n <= 4096 else float(np.sum(v))
+    if tot <= 0.0:
         return (math.nan, math.nan)
     p = v / tot
-    pp = p[p > 1e-30]
-    ent = -float(np.sum(pp * np.log(pp))) / math.log(float(n))
-    p2 = float(np.dot(p, p))
-    eff_ratio = (1.0 / p2) / float(n) if p2 > 1e-24 else math.nan
+    pp = p[p > 0.0]
+    ent_num = (
+        math.fsum((pp * np.log(pp)).tolist()) if pp.size <= 4096 else float(np.sum(pp * np.log(pp)))
+    )
+    ent = -ent_num / math.log(float(n))
+    p2 = math.fsum((p * p).tolist()) if n <= 4096 else float(np.dot(p, p))
+    eff_ratio = (1.0 / p2) / float(n) if p2 > 0.0 else math.nan
     return (max(0.0, min(1.0, ent)), eff_ratio)
 
 
@@ -2937,7 +3127,10 @@ def audit_overlay_active_nonfinite(
     if presence_map is not None:
         p_map = dict(presence_map)
     elif b"v15_feature_presence_map_json" in meta:
-        p_map = json.loads(meta[b"v15_feature_presence_map_json"].decode("utf-8"))
+        p_map = json.loads(
+            meta[b"v15_feature_presence_map_json"].decode("utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
     else:
         raise ValueError(
             "Overlay table missing v15_feature_presence_map_json metadata and no presence_map given"
@@ -2945,7 +3138,10 @@ def audit_overlay_active_nonfinite(
     if feature_cols is not None:
         f_cols = list(feature_cols)
     elif b"v15_feature_cols_json" in meta:
-        f_cols = json.loads(meta[b"v15_feature_cols_json"].decode("utf-8"))
+        f_cols = json.loads(
+            meta[b"v15_feature_cols_json"].decode("utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
     else:
         f_cols = list(p_map.keys())
 
@@ -2985,27 +3181,59 @@ def load_overlay_feature_matrix_with_era_tags(
     meta = table.schema.metadata or {}
     if b"v15_feature_presence_map_json" not in meta:
         raise ValueError("Overlay table missing v15_feature_presence_map_json Arrow metadata")
-    p_map: dict[str, str] = json.loads(meta[b"v15_feature_presence_map_json"].decode("utf-8"))
+    p_map: dict[str, str] = json.loads(
+        meta[b"v15_feature_presence_map_json"].decode("utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     if feature_cols is None:
         cols = (
-            json.loads(meta[b"v15_feature_cols_json"].decode("utf-8"))
+            json.loads(
+                meta[b"v15_feature_cols_json"].decode("utf-8"),
+                parse_constant=_reject_json_nonfinite,
+            )
             if b"v15_feature_cols_json" in meta
             else list(p_map.keys())
         )
     else:
         cols = list(feature_cols)
-    rep = audit_overlay_active_nonfinite(table, feature_cols=cols, presence_map=p_map)
-    if rep["total_active_nonfinite"] != 0:
-        raise ValueError(
-            f"Active non-finite cells detected in overlay matrix: {rep['bad_columns'][:5]}"
-        )
+    # Single-pass extraction + inline active-nonfinite / EraTag validation (avoids 2x Arrow->NumPy)
+    schema = table.schema
+    col_set = set(schema.names)
     n = table.num_rows
     d = len(cols)
-    x = np.empty((n, d), dtype=np.float64)
-    e = np.empty((n, d), dtype=np.int8)
-    for j, c in enumerate(cols):
-        x[:, j] = table[c].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        e[:, j] = table[p_map[c]].to_numpy(zero_copy_only=False).astype(np.int8, copy=False)
+    x = np.empty((n, d), dtype=np.float64, order="F")
+    e = np.empty((n, d), dtype=np.int8, order="F")
+    bad_cols: list[dict[str, Any]] = []
+    pv_cache: dict[str, np.ndarray] = {}
+    for j, fc in enumerate(cols):
+        pc_name = p_map.get(fc)
+        if pc_name is None or pc_name not in col_set:
+            raise ValueError(f"Missing mapped presence column {pc_name!r} for feature {fc!r}")
+        p_fld = schema.field(pc_name)
+        if not pa.types.is_int8(p_fld.type):
+            raise TypeError(f"Presence column {pc_name!r} must be int8, got {p_fld.type}")
+        f_col = table[fc]
+        p_col = table[pc_name]
+        if p_col.null_count != 0 or f_col.null_count != 0:
+            raise ValueError(f"Unexpected Arrow nulls in feature {fc!r} or presence {pc_name!r}")
+        pv = pv_cache.get(pc_name)
+        if pv is None:
+            pv = p_col.to_numpy(zero_copy_only=False).astype(np.int8, copy=False)
+            if n > 0 and (int(pv.min()) < -1 or int(pv.max()) > 1):
+                illegal = int(np.count_nonzero((pv < -1) | (pv > 1)))
+                raise ValueError(
+                    f"Illegal EraTag outside {{-1,0,+1}} in {pc_name!r}: count={illegal}"
+                )
+            pv_cache[pc_name] = pv
+        xv = f_col.to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        n_bad = int(np.count_nonzero((pv >= 0) & (~np.isfinite(xv))))
+        if n_bad != 0:
+            bad_cols.append({"feature": fc, "presence_col": pc_name, "active_nonfinite": n_bad})
+            continue
+        x[:, j] = xv
+        e[:, j] = pv
+    if bad_cols:
+        raise ValueError(f"Active non-finite cells detected in overlay matrix: {bad_cols[:5]}")
     return x, e, cols
 
 
@@ -3015,16 +3243,30 @@ def _attach_per_feature_era_tags(
     group_presence_map: Mapping[str, str],
 ) -> tuple[pa.Table, dict[str, str]]:
     """Append exact per-feature ``<feat>__era_i8`` columns gated by ``np.isfinite(feat)``."""
-    out = table
+    names = list(table.schema.names)
+    arrays: list[Any] = list(table.columns)
+    gp_cache: dict[str, np.ndarray] = {}
     exact_map: dict[str, str] = {}
+    absent_i8 = np.int8(PRESENCE_ERA_ABSENT)
     for fc in feature_cols:
         grp_p = group_presence_map[fc]
+        gp = gp_cache.get(grp_p)
+        if gp is None:
+            gp = table[grp_p].to_numpy(zero_copy_only=False).astype(np.int8, copy=False)
+            gp_cache[grp_p] = gp
         xv = table[fc].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        gp = table[grp_p].to_numpy(zero_copy_only=False).astype(np.int8, copy=False)
-        era = np.where(np.isfinite(xv), gp, PRESENCE_ERA_ABSENT).astype(np.int8)
+        fin = np.isfinite(xv)
+        if bool(fin.all()):
+            era = gp
+        else:
+            era = np.where(fin, gp, absent_i8)
         ec = per_feature_era_col(fc)
-        out = out.append_column(ec, pa.array(era, type=pa.int8()))
+        names.append(ec)
+        arrays.append(pa.array(era, type=pa.int8()))
         exact_map[fc] = ec
+    out = pa.table(arrays, names=names)
+    if table.schema.metadata:
+        out = out.replace_schema_metadata(table.schema.metadata)
     return out, exact_map
 
 
@@ -3045,28 +3287,45 @@ def run_mode_a_anti_noise_gate(
     """Audit & prune features STRICTLY on Mode A (``< 2024-01-01Z``); apply same drop list to B.
 
     NEVER inspects Mode B values when selecting or computing diagnostics!
+    Uses anchor-shifted radix-2 dyadic prescaling + BLAS DGEMM pairwise correlation with
+    exact pairwise cancellation fallback so zero-variance and collinearity checks are
+    100% scale-invariant across ``[1e-300, 1e308]``.
     """
     _validate_gate_avail_ts_ns(table_mode_a, table_name=table_name, is_mode_a=True)
     _validate_gate_avail_ts_ns(table_mode_b, table_name=table_name, is_mode_a=False)
 
     n_a = table_mode_a.num_rows
     mat_a: dict[str, np.ndarray] = {}
+    fin_a: dict[str, np.ndarray | None] = {}
+    nf_a: dict[str, int] = {}
+    stats_a: dict[str, tuple[float, float, float, float]] = {}
     dropped: list[dict[str, Any]] = []
     candidate_cols: list[str] = []
+    cand_z: list[np.ndarray | None] = []
+    cand_is_full: list[bool] = []
 
     for col in feature_cols:
         arr = table_mode_a[col].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        n_inf = int(np.sum(np.isinf(arr)))
-        if n_inf != 0:
-            raise RuntimeError(
-                f"Anti-noise gate FAIL: {table_name}.{col} has {n_inf} ±Inf in Mode A"
-            )
+        fin = np.isfinite(arr)
+        nf = int(np.count_nonzero(fin))
+        if nf < n_a:
+            n_inf = int(np.count_nonzero(np.isinf(arr)))
+            if n_inf != 0:
+                raise RuntimeError(
+                    f"Anti-noise gate FAIL: {table_name}.{col} has {n_inf} ±Inf in Mode A"
+                )
+            fin_a[col] = fin
+        else:
+            fin_a[col] = None
         mat_a[col] = arr
-        fv = arr[np.isfinite(arr)]
-        if col in preserve_mode_b_only and fv.size == 0:
+        nf_a[col] = nf
+        if col in preserve_mode_b_only and nf == 0:
             candidate_cols.append(col)
+            cand_z.append(None)
+            cand_is_full.append(False)
+            stats_a[col] = (math.nan, math.nan, math.nan, math.nan)
             continue
-        if fv.size == 0:
+        if nf == 0:
             dropped.append(
                 {
                     "dropped_col": col,
@@ -3076,7 +3335,10 @@ def run_mode_a_anti_noise_gate(
                 }
             )
             continue
-        if fv.size >= min_obs and float(np.std(fv, ddof=1)) <= 1e-18:
+        fv = arr if nf == n_a else arr[fin]
+        vmin = float(fv.min())
+        vmax = float(fv.max())
+        if nf >= min_obs and vmin == vmax:
             dropped.append(
                 {
                     "dropped_col": col,
@@ -3086,63 +3348,237 @@ def run_mode_a_anti_noise_gate(
                 }
             )
             continue
+        anchor, pre_shift, e_d, u_mean, uc = _dyadic_center_scale_1d(fv)
+        mu_pre = anchor + math.ldexp(u_mean, e_d)
+        try:
+            mu_v = math.ldexp(mu_pre, -pre_shift) if pre_shift else mu_pre
+        except OverflowError:
+            mu_v = math.copysign(math.inf, mu_pre)
+        ss = float(np.dot(uc, uc)) if nf >= 2 else 0.0
+        if nf >= 2:
+            sd_u = math.sqrt(ss / float(nf - 1)) if ss > 0.0 else 0.0
+            try:
+                sd_v = math.ldexp(sd_u, e_d - pre_shift) if sd_u > 0.0 else 0.0
+            except OverflowError:
+                sd_v = math.inf
+        else:
+            sd_u = 0.0
+            sd_v = math.nan
+        stats_a[col] = (mu_v, sd_v, vmin, vmax)
+        z_col: np.ndarray | None = None
+        if nf >= min_obs:
+            # Scale-invariant relative zero-variance check: keeps 1e-20 * sin(t), drops constants!
+            if ss <= 0.0:
+                dropped.append(
+                    {
+                        "dropped_col": col,
+                        "kept_col": None,
+                        "abs_corr": None,
+                        "reason": "ZERO_VARIANCE_CONSTANT_MODE_A",
+                    }
+                )
+                continue
+            if abs(anchor) > 0.0 and math.ldexp(sd_u, e_d) <= 1e-15 * abs(anchor):
+                if vmin == vmax or (vmax - vmin) <= 4.0 * math.ulp(max(abs(vmin), abs(vmax))):
+                    dropped.append(
+                        {
+                            "dropped_col": col,
+                            "kept_col": None,
+                            "abs_corr": None,
+                            "reason": "ZERO_VARIANCE_CONSTANT_MODE_A",
+                        }
+                    )
+                    continue
+            z_fin = uc * (1.0 / math.sqrt(ss))
+            if nf == n_a:
+                z_col = z_fin
+            else:
+                z_col = np.zeros(n_a, dtype=np.float64)
+                z_col[fin] = z_fin
         candidate_cols.append(col)
+        cand_z.append(z_col)
+        cand_is_full.append(nf == n_a and z_col is not None)
 
-    # Pairwise |corr| > corr_thresh deterministic pruning (keeps earlier canonical column!)
+    # Vectorized BLAS DGEMM pairwise |corr| matrix with exact pairwise cancellation fallback
+    # followed by O(C^2) vectorized greedy pruning (strictly keeps earlier canonical column!).
+    n_cand = len(candidate_cols)
+    valid_pos = [i for i in range(n_cand) if cand_z[i] is not None]
+    n_val = len(valid_pos)
+    pos_to_v = [-1] * n_cand
+    for vi, ci in enumerate(valid_pos):
+        pos_to_v[ci] = vi
+
+    r_mat: np.ndarray | None = None
+    cnt_mat: np.ndarray | None = None
+    if n_val >= 2 and n_a > 0:
+        z_mat = np.empty((n_a, n_val), dtype=np.float64, order="F")
+        partial_v: list[int] = []
+        full_v: list[int] = []
+        for vi, ci in enumerate(valid_pos):
+            zc = cand_z[ci]
+            if zc is None:
+                raise RuntimeError("cand_z unexpectedly None for valid candidate index")
+            z_mat[:, vi] = zc
+            if cand_is_full[ci]:
+                full_v.append(vi)
+            else:
+                partial_v.append(vi)
+        gram = z_mat.T @ z_mat
+        r_mat = np.minimum(1.0, np.abs(gram))
+        cnt_mat = np.full((n_val, n_val), n_a, dtype=np.int64)
+        if partial_v:
+            p_arr = np.asarray(partial_v, dtype=np.intp)
+            n_p = len(partial_v)
+            m_p = np.empty((n_a, n_p), dtype=np.float64, order="F")
+            z_p = z_mat[:, p_arr]
+            nf_p = np.empty(n_p, dtype=np.float64)
+            for pi, vi in enumerate(partial_v):
+                col_p = candidate_cols[valid_pos[vi]]
+                fm = fin_a[col_p]
+                if fm is None:
+                    raise RuntimeError("Partial candidate mask unexpectedly None")
+                m_p[:, pi] = fm
+                nf_p[pi] = float(nf_a[col_p])
+            if full_v:
+                f_arr = np.asarray(full_v, dtype=np.intp)
+                z_f = z_mat[:, f_arr]
+                sy = m_p.T @ z_f
+                sy2 = m_p.T @ (z_f * z_f)
+                vy = sy2 - (sy * sy) / nf_p[:, None]
+                # C2-P1-5: Also detect overlap-energy loss (e.g. [+1e16, -1e16, *sig] masked out
+                # on non-overlapping rows leaves sy2 << nf_p / n_a even when sy ~= 0)!
+                exp_energy_pf = nf_p[:, None] / float(n_a)
+                cancel_pf = (sy2 <= 1e-12) | (sy2 < 1e-2 * exp_energy_pf) | (vy <= 1e-6 * sy2)
+                safe_vy = np.where(cancel_pf, 1.0, vy)
+                g_pf = gram[np.ix_(p_arr, f_arr)]
+                r_pf = np.minimum(1.0, np.abs(g_pf) / np.sqrt(safe_vy))
+                too_few_pf = nf_p[:, None] < float(min_obs)
+                r_pf = np.where(too_few_pf, -1.0, r_pf)
+                near_thresh_pf = (~too_few_pf) & (np.abs(r_pf - corr_thresh) <= 1e-4)
+                fb_pf = (cancel_pf & (~too_few_pf)) | near_thresh_pf
+                if bool(np.any(fb_pf)):
+                    bad_pi, bad_fi = np.nonzero(fb_pf)
+                    for bpi, bfi in zip(bad_pi.tolist(), bad_fi.tolist(), strict=True):
+                        c_p = candidate_cols[valid_pos[partial_v[bpi]]]
+                        c_f = candidate_cols[valid_pos[full_v[bfi]]]
+                        fm = fin_a[c_p]
+                        r_ex = _safe_pearson_1d(mat_a[c_p][fm], mat_a[c_f][fm])  # type: ignore[index]
+                        r_pf[bpi, bfi] = abs(r_ex) if math.isfinite(r_ex) else -1.0
+                r_mat[np.ix_(p_arr, f_arr)] = r_pf
+                r_mat[np.ix_(f_arr, p_arr)] = r_pf.T
+                cnt_pf = np.broadcast_to(nf_p.astype(np.int64)[:, None], r_pf.shape)
+                cnt_mat[np.ix_(p_arr, f_arr)] = cnt_pf
+                cnt_mat[np.ix_(f_arr, p_arr)] = cnt_pf.T
+            cnt_pp_f = m_p.T @ m_p
+            cnt_pp = np.rint(cnt_pp_f).astype(np.int64)
+            sx_pp = z_p.T @ m_p
+            sx2_pp = (z_p * z_p).T @ m_p
+            ok_cnt = cnt_pp >= min_obs
+            inv_cnt = np.where(ok_cnt, 1.0 / np.maximum(cnt_pp_f, 1.0), 0.0)
+            vx_pp = sx2_pp - sx_pp * sx_pp * inv_cnt
+            vy_pp = vx_pp.T
+            exp_energy_pp = cnt_pp_f / np.maximum(nf_p[:, None], 1.0)
+            cancel_pp = (
+                (sx2_pp <= 1e-12)
+                | (sx2_pp.T <= 1e-12)
+                | (sx2_pp < 1e-2 * exp_energy_pp)
+                | (sx2_pp.T < 1e-2 * exp_energy_pp.T)
+                | (vx_pp <= 1e-6 * sx2_pp)
+                | (vy_pp <= 1e-6 * sx2_pp.T)
+            )
+            safe_vx = np.where(cancel_pp | (~ok_cnt), 1.0, vx_pp)
+            safe_vy = np.where(cancel_pp | (~ok_cnt), 1.0, vy_pp)
+            g_pp = gram[np.ix_(p_arr, p_arr)]
+            cov_pp = g_pp - sx_pp * sx_pp.T * inv_cnt
+            r_pp = np.minimum(1.0, np.abs(cov_pp) / (np.sqrt(safe_vx) * np.sqrt(safe_vy)))
+            r_pp = np.where(ok_cnt, r_pp, -1.0)
+            near_thresh_pp = ok_cnt & (np.abs(r_pp - corr_thresh) <= 1e-4)
+            need_fb = np.triu((cancel_pp & ok_cnt) | near_thresh_pp, k=1)
+            if bool(np.any(need_fb)):
+                bi_list, bj_list = np.nonzero(need_fb)
+                for bpi, bpj in zip(bi_list.tolist(), bj_list.tolist(), strict=True):
+                    c_i = candidate_cols[valid_pos[partial_v[bpi]]]
+                    c_j = candidate_cols[valid_pos[partial_v[bpj]]]
+                    ok_m = fin_a[c_i] & fin_a[c_j]  # type: ignore[operator]
+                    r_ex = _safe_pearson_1d(mat_a[c_i][ok_m], mat_a[c_j][ok_m])
+                    rv = abs(r_ex) if math.isfinite(r_ex) else -1.0
+                    r_pp[bpi, bpj] = rv
+                    r_pp[bpj, bpi] = rv
+            r_mat[np.ix_(p_arr, p_arr)] = r_pp
+            cnt_mat[np.ix_(p_arr, p_arr)] = cnt_pp
+
     kept_cols: list[str] = []
+    kept_v_list: list[int] = []
+    kept_v_names: list[str] = []
     max_corr_kept: dict[str, float] = {}
-    for col in candidate_cols:
-        xc = mat_a[col]
+    for ci, col in enumerate(candidate_cols):
+        vi = pos_to_v[ci]
         is_dup = False
         best_r = 0.0
-        for kc in kept_cols:
-            yk = mat_a[kc]
-            ok = np.isfinite(xc) & np.isfinite(yk)
-            cnt = int(np.sum(ok))
-            if cnt < min_obs:
-                continue
-            xv = xc[ok]
-            yv = yk[ok]
-            dx = xv - float(np.mean(xv))
-            dy = yv - float(np.mean(yv))
-            vx = float(np.dot(dx, dx))
-            vy = float(np.dot(dy, dy))
-            if vx <= 1e-24 or vy <= 1e-24:
-                continue
-            r = abs(float(np.dot(dx, dy)) / math.sqrt(vx * vy))
-            if r > corr_thresh:
+        if vi >= 0 and r_mat is not None and cnt_mat is not None and kept_v_list:
+            row_r = r_mat[vi, kept_v_list]
+            hit_mask = row_r > corr_thresh
+            if bool(hit_mask.any()):
+                first_hit = int(np.argmax(hit_mask))
+                kc = kept_v_names[first_hit]
+                vj = kept_v_list[first_hit]
                 dropped.append(
                     {
                         "dropped_col": col,
                         "kept_col": kc,
-                        "abs_corr": round(r, 6),
-                        "joint_obs": cnt,
+                        "abs_corr": round(float(row_r[first_hit]), 6),
+                        "joint_obs": int(cnt_mat[vi, vj]),
                         "reason": f"COLLINEAR_ABS_CORR_GT_{corr_thresh}",
                     }
                 )
                 is_dup = True
-                break
-            if r > best_r:
-                best_r = r
-            if r > max_corr_kept.get(kc, 0.0):
-                max_corr_kept[kc] = r
+            else:
+                rmax_i = float(row_r.max())
+                best_r = rmax_i if rmax_i > 0.0 else 0.0
+                for kp, rv in enumerate(row_r.tolist()):
+                    if rv > 0.0:
+                        kn = kept_v_names[kp]
+                        if rv > max_corr_kept[kn]:
+                            max_corr_kept[kn] = rv
         if not is_dup:
             kept_cols.append(col)
             max_corr_kept[col] = best_r
+            if vi >= 0:
+                kept_v_list.append(vi)
+                kept_v_names.append(col)
 
-    # Compute detailed Mode A diagnostics for kept columns
+    # Compute detailed Mode A diagnostics for kept columns (reuses cached pass-1 stats!)
     diagnostics: list[dict[str, Any]] = []
     vr5_flagged: list[str] = []
+    pa_cache: dict[str, np.ndarray] = {}
+    pa_full_counts: dict[str, tuple[int, int]] = {}
+    schema_names_a = set(table_mode_a.schema.names)
     for col in kept_cols:
         arr = mat_a[col]
-        fin = np.isfinite(arr)
-        nf = int(np.sum(fin))
+        fin_opt = fin_a[col]
+        nf = nf_a[col]
         p_col = presence_map.get(col)
-        if p_col is not None and p_col in table_mode_a.schema.names and n_a > 0:
-            pa_arr = table_mode_a[p_col].to_numpy(zero_copy_only=False)
-            # Combine group presence with actual feature finiteness (rolling warm-up = ERA_ABSENT)
-            eff_fresh = int(np.sum(fin & (pa_arr == int(PRESENCE_FRESH))))
-            eff_stale = int(np.sum(fin & (pa_arr == int(PRESENCE_STALE_PIT))))
+        if p_col is not None and p_col in schema_names_a and n_a > 0:
+            if fin_opt is None:
+                fc_pair = pa_full_counts.get(p_col)
+                if fc_pair is None:
+                    pa_arr = pa_cache.get(p_col)
+                    if pa_arr is None:
+                        pa_arr = table_mode_a[p_col].to_numpy(zero_copy_only=False)
+                        pa_cache[p_col] = pa_arr
+                    fc_pair = (
+                        int(np.count_nonzero(pa_arr == int(PRESENCE_FRESH))),
+                        int(np.count_nonzero(pa_arr == int(PRESENCE_STALE_PIT))),
+                    )
+                    pa_full_counts[p_col] = fc_pair
+                eff_fresh, eff_stale = fc_pair
+            else:
+                pa_arr = pa_cache.get(p_col)
+                if pa_arr is None:
+                    pa_arr = table_mode_a[p_col].to_numpy(zero_copy_only=False)
+                    pa_cache[p_col] = pa_arr
+                eff_fresh = int(np.count_nonzero(fin_opt & (pa_arr == int(PRESENCE_FRESH))))
+                eff_stale = int(np.count_nonzero(fin_opt & (pa_arr == int(PRESENCE_STALE_PIT))))
             eff_absent = n_a - eff_fresh - eff_stale
         else:
             eff_fresh = nf
@@ -3152,7 +3588,7 @@ def run_mode_a_anti_noise_gate(
         vflag = bool(math.isfinite(vr5) and vr5 > vr5_thresh)
         if vflag:
             vr5_flagged.append(col)
-        fv = arr[fin]
+        mu_v, sd_v, min_v, max_v = stats_a[col]
         diagnostics.append(
             {
                 "feature": col,
@@ -3162,10 +3598,10 @@ def run_mode_a_anti_noise_gate(
                 "pct_stale_pit": round(100.0 * eff_stale / n_a, 2) if n_a else 0.0,
                 "pct_era_absent": round(100.0 * eff_absent / n_a, 2) if n_a else 0.0,
                 "n_inf": 0,
-                "mean": round(float(np.mean(fv)), 6) if nf else None,
-                "std": round(float(np.std(fv, ddof=1)), 6) if nf >= 2 else None,
-                "min": round(float(np.min(fv)), 6) if nf else None,
-                "max": round(float(np.max(fv)), 6) if nf else None,
+                "mean": round(mu_v, 6) if (nf and math.isfinite(mu_v)) else None,
+                "std": round(sd_v, 6) if (nf >= 2 and math.isfinite(sd_v)) else None,
+                "min": round(min_v, 6) if (nf and math.isfinite(min_v)) else None,
+                "max": round(max_v, 6) if (nf and math.isfinite(max_v)) else None,
                 "vr5": round(vr5, 4) if math.isfinite(vr5) else None,
                 "vr5_smooth_flag": vflag,
                 "max_abs_corr_with_kept": round(max_corr_kept.get(col, 0.0), 5),
@@ -3205,9 +3641,13 @@ def run_mode_a_anti_noise_gate(
                 )
         extra_meta = {
             b"v15_schema_version": ENCYCLOPEDIA_SCHEMA_VERSION.encode("utf-8"),
-            b"v15_feature_cols_json": json.dumps(kept_cols).encode("utf-8"),
-            b"v15_feature_presence_map_json": json.dumps(kept_pmap).encode("utf-8"),
-            b"v15_feature_group_presence_map_json": json.dumps(kept_gmap).encode("utf-8"),
+            b"v15_feature_cols_json": json.dumps(kept_cols, allow_nan=False).encode("utf-8"),
+            b"v15_feature_presence_map_json": json.dumps(kept_pmap, allow_nan=False).encode(
+                "utf-8"
+            ),
+            b"v15_feature_group_presence_map_json": json.dumps(kept_gmap, allow_nan=False).encode(
+                "utf-8"
+            ),
         }
         base_ma = dict(out_a.schema.metadata or {})
         base_ma.update(extra_meta)
@@ -5213,9 +5653,9 @@ def compute_panel_breadth_physics_core(
         sl = ar_k3_63_arr[max(0, t - 252) : t]
         fv = sl[np.isfinite(sl)]
         if fv.size >= 40:
-            sd = float(np.std(fv, ddof=1))
-            if sd > 1e-12:
-                out["absorption_ratio_delta_21_63"][t] = (cur - float(np.mean(fv))) / sd
+            zv = _safe_zscore_1d(float(cur), fv, ddof=1)
+            if math.isfinite(zv):
+                out["absorption_ratio_delta_21_63"][t] = zv
 
     # #2512 BVC cumulative 5d / 21d signed dollar-volume flows
     out["bvc_dvol_flow_cum_5d"] = causal_rolling_sum(out["bvc_dvol_imb_agg"], 5, min_obs=3)
@@ -5339,7 +5779,10 @@ def _build_us_century_rows(
     eff_arr = np.full(n, np.nan, dtype=np.float64)
 
     # Stream scale-invariant tail & entropy stats from store/US/century prices[:, 0] (ret_1d_z)
-    man = json.loads((century_us_dir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (century_us_dir / "manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     sess_by_chunk: dict[int, list[tuple[int, int, int]]] = {}
     for s_ci, s0, s1, sday in man["sessions"]:
         sess_by_chunk.setdefault(int(s_ci), []).append((int(s0), int(s1), int(sday)))
@@ -5742,22 +6185,26 @@ def _build_cn_century_rows(
     for t in range(20, n):
         sl = mr[t - 20 : t + 1]
         if bool(np.all(np.isfinite(sl))):
-            rv_s = float(np.dot(sl, sl))
-            if rv_s > 1e-20:
-                bv = (
-                    (math.pi / 2.0)
-                    * (21.0 / 20.0)
-                    * float(np.sum(np.abs(sl[1:]) * np.abs(sl[:-1])))
-                )
-                out["bv_jump_share_21d"][t] = max(0.0, rv_s - bv) / rv_s
+            smax = float(np.max(np.abs(sl)))
+            if smax > 0.0:
+                _, e_sl = math.frexp(smax)
+                sl_u = np.ldexp(sl, -e_sl)
+                rv_s = math.fsum((sl_u * sl_u).tolist())
+                if rv_s > 0.0:
+                    bv = (
+                        (math.pi / 2.0)
+                        * (21.0 / 20.0)
+                        * math.fsum((np.abs(sl_u[1:]) * np.abs(sl_u[:-1])).tolist())
+                    )
+                    out["bv_jump_share_21d"][t] = max(0.0, rv_s - bv) / rv_s
     for t in range(60, n):
         if math.isfinite(ar_k3_21[t]):
             sl = ar_k3_63[max(0, t - 252) : t]
             fv = sl[np.isfinite(sl)]
             if fv.size >= 40:
-                sd = float(np.std(fv, ddof=1))
-                if sd > 1e-12:
-                    out["absorption_ratio_delta_21_63"][t] = (ar_k3_21[t] - float(np.mean(fv))) / sd
+                zv = _safe_zscore_1d(float(ar_k3_21[t]), fv, ddof=1)
+                if math.isfinite(zv):
+                    out["absorption_ratio_delta_21_63"][t] = zv
     s252 = math.sqrt(252.0)
     for fn in ("mom_12_1", "rev_1m", "rev_5d", "low_vol_63d"):
         fr = out[f"fac_{fn}_ret"]
@@ -6497,7 +6944,10 @@ def _build_chained_equity_arrays(
     dict[str, Any],
 ]:
     """Load purified Mode A panel + causally forward-chained Mode B 2024 holdout 1d bars."""
-    tks = json.loads((panel_dir / "tickers.json").read_text(encoding="utf-8"))
+    tks = json.loads(
+        (panel_dir / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     tk_to_col = {str(t): i for i, t in enumerate(tks)}
     se_a = np.load(panel_dir / "session_epochs.npy").astype(np.int32)
     t_a = int(se_a.shape[0])
@@ -6729,8 +7179,14 @@ def build_fm8_breadth_physics_us(
 
     # Strictly causal pre-2000 Y2K warmup prefix (520 sessions < 2000-01-01) from frozen
     # pre-2024 survivorship-free archives (Quandl WIKI 2018-03-27 + Stooq 2017-11-10; ZERO Mode B!)
-    us_tks = json.loads((us_panel_dir / "tickers.json").read_text(encoding="utf-8"))
-    us_meta = json.loads((us_panel_dir / "meta.json").read_text(encoding="utf-8"))
+    us_tks = json.loads(
+        (us_panel_dir / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
+    us_meta = json.loads(
+        (us_panel_dir / "meta.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     us_base_cut = int(us_meta["base_tickers"])
     us_tk_map = {str(t): i for i, t in enumerate(us_tks)}
     us_derived_dir = base_dir / "external_v13/us_delisted/derived"
@@ -6901,7 +7357,10 @@ def build_fm8_breadth_physics_cn(
     av_m = np.asarray([session_close_avail_ts_ns("CN", d) for d in dates_m], dtype=np.int64)
 
     # Strictly causal pre-2000 Y2K warmup prefix (520 Baostock sessions < 2000-01-01)
-    cn_tks = json.loads((cn_panel_dir / "tickers.json").read_text(encoding="utf-8"))
+    cn_tks = json.loads(
+        (cn_panel_dir / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     cn_tk_map = {str(t): i for i, t in enumerate(cn_tks)}
     bs_dir = base_dir / "external_v13/baostock/raw/daily_k"
     dates_w, _ep_w, ow, hw, lw, cw, vw, dvw, trw, y2k_prov = _load_cn_y2k_warmup_arrays(
@@ -7006,7 +7465,10 @@ def build_fm8_breadth_physics_crypto(
 ) -> tuple[pa.Table, pa.Table, dict[str, Any]]:
     """Build FM-8 isolated CRYPTO breadth/physics encyclopedia (``2014-09-17 -> 2024-12-31``)."""
     sc_dir = sealed_root / "dataset_v14_complete/store/CRYPTO/modern"
-    man = json.loads((sc_dir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (sc_dir / "manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     tks_a = [str(x) for x in man["meta"]["splits_meta"]["tickers"]]
     h_df = pq.read_table(
         holdout_crypto_1d,
@@ -7306,7 +7768,10 @@ def build_finra_shortflow_market_encyclopedia(
 
     # Load US panel price_raw lookup for exact Mode A dollar-volume-weighted short ratio!
     us_panel = sealed_root / "dataset_v14_complete/panels/US"
-    us_tks = json.loads((us_panel / "tickers.json").read_text(encoding="utf-8"))
+    us_tks = json.loads(
+        (us_panel / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     tk_to_col = {str(t): i for i, t in enumerate(us_tks)}
     us_epochs = np.load(us_panel / "session_epochs.npy")
     date_to_row = {epoch_day_to_iso(int(e)): i for i, e in enumerate(us_epochs)}
@@ -7499,7 +7964,9 @@ def verify_unified_manifest(
     check_mode_timestamps: bool = True,
 ) -> dict[str, Any]:
     """Independently verify every entry's existence, non-symlink, size, SHA-256 & Mode firewall."""
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = json.loads(
+        manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+    )
     entries = data["entries"]
     if len(entries) != int(data["n_entries"]):
         raise ValueError(
@@ -7791,8 +8258,8 @@ def build_and_seal_unified_manifests(
     """Create & independently verify BOTH top-level unified autonomous SHA-256 manifests."""
     man_a_p = sealed_root / "manifests/manifest_modeA_pre2024_sha256.json"
     man_b_p = sealed_root / "manifests/manifest_modeB_2024plus_sha256.json"
-    base_a = json.loads(man_a_p.read_text(encoding="utf-8"))
-    base_b = json.loads(man_b_p.read_text(encoding="utf-8"))
+    base_a = json.loads(man_a_p.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite)
+    base_b = json.loads(man_b_p.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite)
     parent_shas = {
         "manifest_modeA_pre2024_sha256.json": sha256_file(man_a_p),
         "manifest_modeB_2024plus_sha256.json": sha256_file(man_b_p),
@@ -8093,10 +8560,16 @@ def build_and_seal_unified_manifests(
     p_ds1 = sealed_root / "manifests/V15_DATASET_1_CENTURY_1926_HOY_manifest_sha256.json"
     p_ds2 = sealed_root / "manifests/V15_DATASET_2_MODERN_2000_HOY_manifest_sha256.json"
     safe_write_bytes(
-        p_ds1, json.dumps(ds1_doc, indent=2).encode("utf-8"), sealed_root, forbidden_roots
+        p_ds1,
+        json.dumps(ds1_doc, indent=2, allow_nan=False).encode("utf-8"),
+        sealed_root,
+        forbidden_roots,
     )
     safe_write_bytes(
-        p_ds2, json.dumps(ds2_doc, indent=2).encode("utf-8"), sealed_root, forbidden_roots
+        p_ds2,
+        json.dumps(ds2_doc, indent=2, allow_nan=False).encode("utf-8"),
+        sealed_root,
+        forbidden_roots,
     )
 
     ver1 = verify_unified_manifest(sealed_root, p_ds1, check_mode_timestamps=True)
@@ -8190,7 +8663,7 @@ def run_complete_encyclopedia(
     century_audit = {"US": c_us_audit, "CN": c_cn_audit}
     safe_write_bytes(
         sealed / "century_purified/century_forensic_audit.json",
-        json.dumps(century_audit, indent=2).encode("utf-8"),
+        json.dumps(century_audit, indent=2, allow_nan=False).encode("utf-8"),
         sealed,
         forbidden,
     )
@@ -8216,7 +8689,7 @@ def run_complete_encyclopedia(
     )
     safe_write_bytes(
         sealed / "holdout_2024_purified/holdout_2024_forensic_audit.json",
-        json.dumps(holdout_audit, indent=2).encode("utf-8"),
+        json.dumps(holdout_audit, indent=2, allow_nan=False).encode("utf-8"),
         sealed,
         forbidden,
     )
@@ -8242,7 +8715,7 @@ def run_complete_encyclopedia(
     ext_inv = build_external_modalities_inventory_readonly(paths.base_dir)
     safe_write_bytes(
         sealed / "encyclopedia_overlays/external_modalities_inventory_readonly.json",
-        json.dumps(ext_inv, indent=2).encode("utf-8"),
+        json.dumps(ext_inv, indent=2, allow_nan=False).encode("utf-8"),
         sealed,
         forbidden,
     )
@@ -8471,7 +8944,7 @@ def run_complete_encyclopedia(
     }
     safe_write_bytes(
         ov_a / "anti_noise_redundancy_gate_modeA.json",
-        json.dumps(gate_summary, indent=2).encode("utf-8"),
+        json.dumps(gate_summary, indent=2, allow_nan=False).encode("utf-8"),
         sealed,
         forbidden,
     )
@@ -8561,7 +9034,7 @@ def run_complete_encyclopedia(
         "fred_harvest_ok": fred_audit["series_harvested_ok"],
         "moodys_modeB": fred_audit["moodys_baa_aaa_modeB"],
     }
-    print(json.dumps(summary, indent=2), flush=True)
+    print(json.dumps(summary, indent=2, allow_nan=False), flush=True)
     return summary
 
 
@@ -8609,21 +9082,28 @@ def rebuild_fm8_us_and_reseal_manifests(
     protected_before = {str(p): sha256_file(p) for p in protected_watch}
 
     century_audit = json.loads(
-        (sealed / "century_purified/century_forensic_audit.json").read_text(encoding="utf-8")
+        (sealed / "century_purified/century_forensic_audit.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
     )
     holdout_audit = json.loads(
         (sealed / "holdout_2024_purified/holdout_2024_forensic_audit.json").read_text(
             encoding="utf-8"
-        )
+        ),
+        parse_constant=_reject_json_nonfinite,
     )
-    fred_audit = json.loads((fred_b_dir / "fred_harvest_audit.json").read_text(encoding="utf-8"))
+    fred_audit = json.loads(
+        (fred_b_dir / "fred_harvest_audit.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
+    )
     prev_gate = json.loads(
-        (ov_a / "anti_noise_redundancy_gate_modeA.json").read_text(encoding="utf-8")
+        (ov_a / "anti_noise_redundancy_gate_modeA.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
     )
     prev_ds1 = json.loads(
         (sealed / "manifests/V15_DATASET_1_CENTURY_1926_HOY_manifest_sha256.json").read_text(
             encoding="utf-8"
-        )
+        ),
+        parse_constant=_reject_json_nonfinite,
     )
     extra_1m_audit = {"total_rows": int(prev_ds1["extra_1m_rescued_rows"])}
 
@@ -8724,7 +9204,7 @@ def rebuild_fm8_us_and_reseal_manifests(
     }
     safe_write_bytes(
         ov_a / "anti_noise_redundancy_gate_modeA.json",
-        json.dumps(gate_summary, indent=2).encode("utf-8"),
+        json.dumps(gate_summary, indent=2, allow_nan=False).encode("utf-8"),
         sealed,
         forbidden,
     )
@@ -8800,7 +9280,7 @@ def rebuild_fm8_us_and_reseal_manifests(
         "us_y2k_warmup_provenance": y2k_map["US"],
         "feature_counts": gate_summary["kept_counts"],
     }
-    print(json.dumps(summary, indent=2), flush=True)
+    print(json.dumps(summary, indent=2, allow_nan=False), flush=True)
     return summary
 
 
@@ -8855,7 +9335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "orig_mode_b": vb,
             "all_ok": bool(v1["ok"] and v2["ok"] and va["ok"] and vb["ok"]),
         }
-        print(json.dumps(out, indent=2))
+        print(json.dumps(out, indent=2, allow_nan=False))
         return 0 if out["all_ok"] else 1
 
     paths = RunPaths(

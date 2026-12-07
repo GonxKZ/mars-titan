@@ -526,9 +526,7 @@ def reconstruct_asset_loo_from_sufficient_stats(
     mu_cent = np.where(in_sup, mu_arr - (w_i * (r_i - mu_arr)) / w_ex_safe, mu_arr)
     mu_direct = np.where(in_sup, (swr_arr - w_i * r_i) / w_ex_safe, mu_arr)
     mu_ex = np.where(ok, np.where(dominant, mu_direct, mu_cent), np.nan)
-    subject_m2_contrib = np.where(
-        in_sup & ok, w_i * (r_i - mu_arr) * (r_i - mu_ex), 0.0
-    )
+    subject_m2_contrib = np.where(in_sup & ok, w_i * (r_i - mu_arr) * (r_i - mu_ex), 0.0)
     m2_ex_raw = np.where(in_sup, m2_arr - subject_m2_contrib, m2_arr)
     m2_ex = np.where(ok, np.maximum(0.0, m2_ex_raw), np.nan)
     bessel = np.where(c_ex > 1, c_ex / np.maximum(c_ex - 1.0, 1.0), 1.0)
@@ -557,9 +555,7 @@ def reconstruct_asset_loo_from_sufficient_stats(
     ):
         pr = np.asarray(peer_returns, dtype=np.float64)
         pw = (
-            np.ones_like(pr)
-            if peer_weights is None
-            else np.asarray(peer_weights, dtype=np.float64)
+            np.ones_like(pr) if peer_weights is None else np.asarray(peer_weights, dtype=np.float64)
         )
         pv = np.isfinite(pr) if peer_valid is None else np.asarray(peer_valid, dtype=bool)
         f_r, f_v, f_st = compute_loo_return_and_vol_1d(
@@ -569,9 +565,7 @@ def reconstruct_asset_loo_from_sufficient_stats(
         vol_ex[0] = f_v[subject_index]
         pres[0] = f_st[subject_index]
         reas[0] = (
-            ABSENT_OK
-            if f_st[subject_index] == PRESENCE_FRESH
-            else ABSENT_DEGENERATE_OR_HALTED
+            ABSENT_OK if f_st[subject_index] == PRESENCE_FRESH else ABSENT_DEGENERATE_OR_HALTED
         )
         unresolved[0] = False
     elif (
@@ -582,9 +576,7 @@ def reconstruct_asset_loo_from_sufficient_stats(
     ):
         pr = np.asarray(peer_returns, dtype=np.float64)
         pw = (
-            np.ones_like(pr)
-            if peer_weights is None
-            else np.asarray(peer_weights, dtype=np.float64)
+            np.ones_like(pr) if peer_weights is None else np.asarray(peer_weights, dtype=np.float64)
         )
         pv = np.isfinite(pr) if peer_valid is None else np.asarray(peer_valid, dtype=bool)
         f_r, f_v, f_st = compute_loo_return_and_vol_1d(
@@ -848,15 +840,9 @@ def compute_market_breadth(
             # (fixes Astra Pass 1A P1-16: repeating yesterday's high is NOT a new high!).
             px_nan = np.where(vp_c, px_c, np.nan)
             df_c = pd.DataFrame(px_nan)
-            prev_max = (
-                df_c.rolling(nhnl_window, min_periods=nhnl_window).max().shift(1).to_numpy()
-            )
-            prev_min = (
-                df_c.rolling(nhnl_window, min_periods=nhnl_window).min().shift(1).to_numpy()
-            )
-            elig_hl = (
-                vp_c & np.isfinite(prev_max) & np.isfinite(prev_min) & (prev_min > 0.0)
-            )
+            prev_max = df_c.rolling(nhnl_window, min_periods=nhnl_window).max().shift(1).to_numpy()
+            prev_min = df_c.rolling(nhnl_window, min_periods=nhnl_window).min().shift(1).to_numpy()
+            elig_hl = vp_c & np.isfinite(prev_max) & np.isfinite(prev_min) & (prev_min > 0.0)
             is_nh = elig_hl & (px_c > prev_max)
             is_nl = elig_hl & (px_c < prev_min)
             nh_cnt += is_nh.sum(axis=1)
@@ -1133,9 +1119,7 @@ def compute_corwin_schultz_spread(
                 gamma = g_log * g_log
 
                 # Exact Eq. (18): sqrt(2*beta) - sqrt(beta) (both terms under sqrt!)
-                a_p = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_DENOM - np.sqrt(
-                    gamma / _CS_DENOM
-                )
+                a_p = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_DENOM - np.sqrt(gamma / _CS_DENOM)
                 # Overflow-free exact identity: 2*(exp(a)-1)/(1+exp(a)) == 2*tanh(a/2)
                 alpha_v[pos_ok] = a_p
                 s_cs_v[pos_ok] = 2.0 * np.maximum(0.0, np.tanh(0.5 * a_p))
@@ -1169,9 +1153,7 @@ def compute_corwin_schultz_spread(
     idx_lo = np.maximum(0, idx_hi - window)
     cnt_win = cs_c[idx_hi] - cs_c[idx_lo]
     ok_win = cnt_win >= min_obs
-    spread_roll = np.where(
-        ok_win, (cs_s[idx_hi] - cs_s[idx_lo]) / np.maximum(cnt_win, 1), np.nan
-    )
+    spread_roll = np.where(ok_win, (cs_s[idx_hi] - cs_s[idx_lo]) / np.maximum(cnt_win, 1), np.nan)
     roll_status = np.where(ok_win, PRESENCE_FRESH, PRESENCE_STALE_PIT).astype(np.int8)
     roll_reason = np.where(ok_win, ABSENT_OK, ABSENT_DEGENERATE_OR_HALTED).astype(np.uint8)
 
@@ -1543,9 +1525,7 @@ def qis_shrink_eigenvalues_fp64(
 
     # Smooth bandwidth h = min(c^2, 1/c^2)^0.35 / p^0.35 (Ledoit-Wolf 2022 Eq. 4.6)
     c_ratio = float(p) / float(n_eff)
-    h = min(c_ratio * c_ratio, 1.0 / max(c_ratio * c_ratio, 1e-12)) ** 0.35 / (
-        float(p) ** 0.35
-    )
+    h = min(c_ratio * c_ratio, 1.0 / max(c_ratio * c_ratio, 1e-12)) ** 0.35 / (float(p) ** 0.35)
     h = max(h, 1e-4)
 
     # Inverse eigenvalues for positive spectrum (rank <= min(n_eff, p))
@@ -1572,9 +1552,7 @@ def qis_shrink_eigenvalues_fp64(
         # P1-12 exact §13.3 L823: mean over n_pos=n_eff already incorporates c/p = 1/n_eff!
         delta_pos = 1.0 / np.maximum(inv_lam * a_sq, 1e-30)
         delta_null = 1.0 / max((c_ratio - 1.0) * float(np.mean(inv_lam)), 1e-30)
-        delta_raw = np.concatenate(
-            [np.full(p - n_pos, delta_null, dtype=np.float64), delta_pos]
-        )
+        delta_raw = np.concatenate([np.full(p - n_pos, delta_null, dtype=np.float64), delta_pos])
 
     # Exact PAVA isotonic monotonicity (non-decreasing in sample eigenvalues)
     delta_iso = _pava_nondecreasing_fp64(delta_raw)
@@ -1582,9 +1560,7 @@ def qis_shrink_eigenvalues_fp64(
         delta_iso = lam.copy()
 
     # Exact §13.3: direct Euclidean projection onto {d_i >= eig_floor, sum d_i == tr_sample}
-    delta_proj = _project_eigenvalues_simplex_floor(
-        delta_iso, eig_floor, target_trace=tr_sample
-    )
+    delta_proj = _project_eigenvalues_simplex_floor(delta_iso, eig_floor, target_trace=tr_sample)
     if return_raw:
         return delta_proj, delta_raw
     return delta_proj
@@ -1683,15 +1659,16 @@ def compute_covariance_absorption_ratio(
     centered = sub - mu[None, :]
     if use_qis:
         cov_res = qis_covariance_fp64(centered, eig_floor=eig_floor, return_status=True)
-        assert isinstance(cov_res, tuple)
+        if not isinstance(cov_res, tuple):
+            raise RuntimeError(
+                "Expected (cov, status) tuple from qis_covariance_fp64(..., return_status=True)"
+            )
         cov, qis_status = cov_res
     else:
         cov = (centered.T @ centered) / float(t_w - 1)
         cov = 0.5 * (cov + cov.T)
         tr_raw = float(np.sum(np.maximum(np.linalg.eigvalsh(cov), 0.0), dtype=np.float64))
-        qis_status = (
-            "QIS_DEGENERATE_LOW_TRACE" if tr_raw < float(k) * float(eig_floor) else "OK"
-        )
+        qis_status = "QIS_DEGENERATE_LOW_TRACE" if tr_raw < float(k) * float(eig_floor) else "OK"
 
     if qis_status != "OK":
         return {
@@ -1778,7 +1755,10 @@ def compute_mahalanobis_turbulence(
 
         if shrinkage_method == "qis":
             cov_res = qis_covariance_fp64(centered, eig_floor=eig_floor, return_status=True)
-            assert isinstance(cov_res, tuple)
+            if not isinstance(cov_res, tuple):
+                raise RuntimeError(
+                    "Expected (cov, status) tuple from qis_covariance_fp64(..., return_status=True)"
+                )
             cov_spd, qis_status = cov_res
             if qis_status != "OK":
                 continue
@@ -2036,9 +2016,7 @@ def compute_vrp_and_vol_term_structure(
 
     # P1-17: Propagate stale/undated VIX into VRP so stale VIX NEVER publishes finite vrp!
     vix_stale = (
-        np.asarray(stale_vix, dtype=bool)
-        if stale_vix is not None
-        else np.zeros(n_t, dtype=bool)
+        np.asarray(stale_vix, dtype=bool) if stale_vix is not None else np.zeros(n_t, dtype=bool)
     )
     iv = np.where(np.isfinite(vix_a) & (vix_a > 0.0) & (~vix_stale), vix_a / 100.0, np.nan)
     rv = np.where(np.isfinite(rv_a) & (rv_a >= 0.0), rv_a, np.nan)
@@ -2593,6 +2571,8 @@ def _parse_strict_bool_series(series: pd.Series, *, default: bool = False) -> pd
             out[i] = default
         elif isinstance(val, (bool, np.bool_)):
             out[i] = bool(val)
+        elif isinstance(val, (np.timedelta64, np.datetime64)):
+            out[i] = default
         elif isinstance(val, (int, np.integer, float, np.floating)):
             if float(val) == 1.0:
                 out[i] = True
@@ -3221,12 +3201,8 @@ def compute_panel_causal_derived_indices(
     ar_med = np.full(t_len, np.nan, dtype=np.float64)
     liq_presence = np.full(t_len, PRESENCE_STALE_PIT, dtype=np.int8)
     liq_absent_reason = np.full(t_len, ABSENT_DATA_MISSING, dtype=np.uint8)
-    panel_real_deflated = (cpi_aligned is not None) and (
-        mkt == "US" or fx_aligned is not None
-    )
-    panel_real_label = (
-        "REAL_CPI_FX_DEFLATED" if fx_aligned is not None else "REAL_CPI_DEFLATED"
-    )
+    panel_real_deflated = (cpi_aligned is not None) and (mkt == "US" or fx_aligned is not None)
+    panel_real_label = "REAL_CPI_FX_DEFLATED" if fx_aligned is not None else "REAL_CPI_DEFLATED"
     # P1-14: Never mislabel partial CPI-only or FX-only deflation as NOMINAL_UNDEFLATED!
     if panel_real_deflated:
         partial_basis_label = panel_real_label
@@ -3864,6 +3840,11 @@ def _classify_century_instrument_type(asset_tier_series: pd.Series, market: str)
                 f"FM-8 stratum isolation violation (P0-9): boolean token {raw_v!r} in "
                 "century 'asset_tier' / 'instrument_type'"
             )
+        if isinstance(raw_v, (np.timedelta64, np.datetime64)):
+            raise ValueError(
+                f"FM-8 stratum isolation violation (P0-9): temporal token {raw_v!r} in "
+                "century 'asset_tier' / 'instrument_type'"
+            )
         if isinstance(raw_v, (int, np.integer)):
             iv = int(raw_v)
             if iv in (us_code, kf_code, cn_code):
@@ -3956,9 +3937,7 @@ def _select_causal_turbulence_columns(
     max_k: int = 16,
     window: int = 252,
     min_obs: int = 63,
-) -> tuple[
-    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
-]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute strictly causal QIS Turbulence & Covariance Absorption (6A-P0-2 zero future drift).
 
     NEVER switches branches globally based on future column names (closing 6A-P0-2!).
@@ -4037,7 +4016,10 @@ def _select_causal_turbulence_columns(
         mu = np.mean(sub, axis=0, dtype=np.float64)
         cen = sub - mu[None, :]
         cov_res = qis_covariance_fp64(cen, eig_floor=1e-6, return_status=True)
-        assert isinstance(cov_res, tuple)
+        if not isinstance(cov_res, tuple):
+            raise RuntimeError(
+                "Expected (cov, status) tuple from qis_covariance_fp64(..., return_status=True)"
+            )
         cov_spd, qis_status = cov_res
         if qis_status == "OK":
             chol = np.linalg.cholesky(cov_spd)
@@ -4201,9 +4183,7 @@ def compute_century_parquet_causal_derived_indices(
             t_idx = int(ad_s[a0])
             seg_i = ai_s[a0:a1]
             session_inst_id[t_idx] = (
-                int(stock_inst_enum)
-                if np.any(seg_i == int(stock_inst_enum))
-                else int(kf_inst_enum)
+                int(stock_inst_enum) if np.any(seg_i == int(stock_inst_enum)) else int(kf_inst_enum)
             )
     n_kf_rows_excluded_on_stock_dates = 0
 
@@ -4355,15 +4335,15 @@ def compute_century_parquet_causal_derived_indices(
     cs_med = np.full(t_len, np.nan, dtype=np.float64)
     ar_med = np.full(t_len, np.nan, dtype=np.float64)
     ohlcv_supported_era = (mkt == "US") & (session_inst_id == int(stock_inst_enum))
-    liq_presence = np.where(
-        ohlcv_supported_era, PRESENCE_STALE_PIT, PRESENCE_ERA_ABSENT
-    ).astype(np.int8)
+    liq_presence = np.where(ohlcv_supported_era, PRESENCE_STALE_PIT, PRESENCE_ERA_ABSENT).astype(
+        np.int8
+    )
     liq_absent_reason = np.where(
         ohlcv_supported_era, ABSENT_DATA_MISSING, ABSENT_ERA_ABSENT
     ).astype(np.uint8)
-    amihud_currency_basis = np.where(
-        ohlcv_supported_era, "DATA_MISSING", "ERA_ABSENT"
-    ).astype(object)
+    amihud_currency_basis = np.where(ohlcv_supported_era, "DATA_MISSING", "ERA_ABSENT").astype(
+        object
+    )
     vol_pk = np.full(t_len, np.nan, dtype=np.float64)
     vol_gk = np.full(t_len, np.nan, dtype=np.float64)
     vol_rs = np.full(t_len, np.nan, dtype=np.float64)
@@ -4452,7 +4432,7 @@ def compute_century_parquet_causal_derived_indices(
                     seg_d = d_idx[g0:g1]
                     seg_fin = am_fin[g0:g1]
                     seg_val = np.where(seg_fin, am_raw[g0:g1], 0.0)
-                    pad_d = np.full(seg_len + 20, -10**9, dtype=np.int64)
+                    pad_d = np.full(seg_len + 20, -(10**9), dtype=np.int64)
                     pad_d[20:] = seg_d
                     pad_v = np.zeros(seg_len + 20, dtype=np.float64)
                     pad_v[20:] = seg_val
@@ -4553,9 +4533,9 @@ def compute_century_parquet_causal_derived_indices(
         # 2A-P0-3: Strictly causal chained OHLCV vol starting at the FIRST finite OHLCV session
         # (ZERO global `obs_t.size >= 30` future-count check — compute_volatility_suite already
         # emits NaN until sufficient trailing bars exist!).
-        rc_valid_idx = meds.index[
-            np.isfinite(meds["rc"].to_numpy(dtype=np.float64))
-        ].to_numpy(dtype=np.int64)
+        rc_valid_idx = meds.index[np.isfinite(meds["rc"].to_numpy(dtype=np.float64))].to_numpy(
+            dtype=np.int64
+        )
         if rc_valid_idx.size >= 1:
             t0_obs = int(rc_valid_idx[0])
             c_idx = np.ones(t_len, dtype=np.float64) * 100.0
@@ -4599,9 +4579,7 @@ def compute_century_parquet_causal_derived_indices(
         hurst_q1[s0:s1] = h_seg["hurst_q1"]
         hurst_pres[s0:s1] = h_seg["presence_i8"]
         hurst_reas[s0:s1] = h_seg["absent_reason_u8"]
-        amihud_z252[s0:s1] = causal_rolling_zscore_1d(
-            amihud_med[s0:s1], window=252, min_obs=21
-        )
+        amihud_z252[s0:s1] = causal_rolling_zscore_1d(amihud_med[s0:s1], window=252, min_obs=21)
     hurst_out = {
         "hurst_q2": hurst_q2,
         "hurst_q1": hurst_q1,
@@ -4765,8 +4743,7 @@ def compute_crypto_daily_causal_derived_indices(
         d_first = dt.date.fromisoformat(obs_dates[0])
         d_last = dt.date.fromisoformat(obs_dates[-1])
         dates = [
-            (d_first + dt.timedelta(days=k)).isoformat()
-            for k in range((d_last - d_first).days + 1)
+            (d_first + dt.timedelta(days=k)).isoformat() for k in range((d_last - d_first).days + 1)
         ]
     else:
         dates = []
@@ -4807,9 +4784,7 @@ def compute_crypto_daily_causal_derived_indices(
         consec_day = (date_ord[1:] - date_ord[:-1]) == 1
         ok_pair = consec_day[:, None] & tm[:-1] & tm[1:]
         with np.errstate(divide="ignore", invalid="ignore"):
-            r_raw = np.where(
-                ok_pair, c_mat[1:] / np.where(ok_pair, c_mat[:-1], 1.0) - 1.0, np.nan
-            )
+            r_raw = np.where(ok_pair, c_mat[1:] / np.where(ok_pair, c_mat[:-1], 1.0) - 1.0, np.nan)
         ret[1:] = np.where(ok_pair & np.isfinite(r_raw) & (np.abs(r_raw) < 5.0), r_raw, np.nan)
     r_valid = tm & np.isfinite(ret)
 
@@ -4829,9 +4804,7 @@ def compute_crypto_daily_causal_derived_indices(
     )
     if cpi_pit_frame is not None and cpi_aligned is None:
         cpi_aligned = np.full(t_len, np.nan, dtype=np.float64)
-    breadth_df = compute_market_breadth(
-        ret, c_mat, tm, ma_windows=(20, 50, 200), nhnl_window=365
-    )
+    breadth_df = compute_market_breadth(ret, c_mat, tm, ma_windows=(20, 50, 200), nhnl_window=365)
     am_out = compute_amihud_illiquidity(
         ret, qv_mat, tm, window=21, cpi_pit=cpi_aligned, cpi_ref=cpi_ref
     )
@@ -5014,9 +4987,7 @@ def compute_crypto_daily_causal_derived_indices(
                 prev_ref_c = btc_c[t]
                 prev_chosen_idx = ci0
             elif act_t.size >= 2:
-                pair_act = (
-                    act_t[ohlc_valid[t - 1, act_t]] if t > 0 else np.empty(0, dtype=np.int64)
-                )
+                pair_act = act_t[ohlc_valid[t - 1, act_t]] if t > 0 else np.empty(0, dtype=np.int64)
                 if pair_act.size >= 1:
                     pc = c_mat[t - 1, pair_act]
                     ro = float(np.median(o_mat[t, pair_act] / pc))

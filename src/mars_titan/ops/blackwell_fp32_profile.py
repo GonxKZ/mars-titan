@@ -338,6 +338,22 @@ class BlackwellProfile:
     detected_vram_gb: float = 96.0
 
     def __post_init__(self) -> None:
+        for _bname in (
+            "deterministic",
+            "compile_dynamic",
+            "use_triton_fused_ops",
+            "use_fused_adamw",
+            "use_pinned_prefetch",
+            "non_blocking_h2d",
+            "gc_freeze_after_step0",
+            "mps_enabled",
+            "is_native_blackwell",
+        ):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"BlackwellProfile.{_bname} must be strict bool, got {type(_bval).__name__}"
+                )
         if self.target not in VALID_HARDWARE_TARGETS:
             raise ValueError(
                 f"Invalid hardware target {self.target!r}; valid: {VALID_HARDWARE_TARGETS}"
@@ -743,10 +759,19 @@ def _read_fp32_precision_knobs() -> dict[str, str | None]:
 
 
 def _apply_strict_ieee_fp32_knobs() -> None:
-    """Set all 9 PyTorch 2.14+ ``fp32_precision`` knobs to ``'ieee'`` & ensure FP32/FP64 default."""
+    """Set all 9 PyTorch 2.14+ ``fp32_precision`` knobs to ``'ieee'`` without mixed-API errors."""
     if torch.get_default_dtype() not in (torch.float32, torch.float64):
         torch.set_default_dtype(torch.float32)
-    for _label, node in _iter_torch_fp32_precision_nodes():
+    nodes = _iter_torch_fp32_precision_nodes()
+    for _label, node in nodes:
+        if node is None:
+            continue
+        try:
+            node.fp32_precision = "none"
+        except (AttributeError, RuntimeError):
+            pass
+    _safe_set_legacy_precision_flags(matmul_precision="highest", allow_tf32=False)
+    for _label, node in nodes:
         if node is None:
             continue
         try:
@@ -829,6 +854,8 @@ def _snapshot_torch_precision_flags() -> dict[str, Any]:
 
     are_det = getattr(torch, "are_deterministic_algorithms_enabled", None)
     det_alg = bool(are_det()) if callable(are_det) else False
+    det_warn_fn = getattr(torch, "is_deterministic_algorithms_warn_only_enabled", None)
+    det_warn_only = bool(det_warn_fn()) if callable(det_warn_fn) else False
 
     snap: dict[str, Any] = {
         "fp32_precision": fp32_knobs,
@@ -838,6 +865,7 @@ def _snapshot_torch_precision_flags() -> dict[str, Any]:
         "cudnn_deterministic": cudnn_det,
         "cudnn_benchmark": cudnn_bench,
         "deterministic_algorithms": det_alg,
+        "deterministic_algorithms_warn_only": det_warn_only,
         "default_dtype": str(torch.get_default_dtype()),
     }
     return snap
@@ -885,7 +913,10 @@ def _restore_torch_precision_flags(snap: Mapping[str, Any]) -> None:
                 pass
     use_det = getattr(torch, "use_deterministic_algorithms", None)
     if callable(use_det):
-        use_det(bool(snap.get("deterministic_algorithms", False)), warn_only=True)
+        use_det(
+            bool(snap.get("deterministic_algorithms", False)),
+            warn_only=bool(snap.get("deterministic_algorithms_warn_only", False)),
+        )
     saved_dt = snap.get("default_dtype")
     if isinstance(saved_dt, torch.dtype):
         torch.set_default_dtype(saved_dt)
@@ -990,10 +1021,11 @@ def blackwell_precision_context(
     try:
         if prec == "fp32_strict":
             _apply_strict_ieee_fp32_knobs()
-        _safe_set_legacy_precision_flags(
-            matmul_precision="highest" if prec == "fp32_strict" else "high",
-            allow_tf32=(prec == "tf32"),
-        )
+        else:
+            _safe_set_legacy_precision_flags(
+                matmul_precision="high",
+                allow_tf32=(prec == "tf32"),
+            )
         be = getattr(torch, "backends", None)
         cudnn_be = getattr(be, "cudnn", None) if be is not None else None
         if cudnn_be is not None and det:
@@ -1003,27 +1035,27 @@ def blackwell_precision_context(
             except (AttributeError, RuntimeError):
                 pass
 
-        if prec == "bf16" and dev.type in ("cuda", "cpu"):
-            amp_ctx: contextlib.AbstractContextManager[Any] = torch.amp.autocast(
-                device_type=dev.type, dtype=torch.bfloat16, enabled=True
-            )
-        else:
-            amp_ctx = torch.amp.autocast(device_type=dev.type, enabled=False)
+        with contextlib.ExitStack() as stack:
+            if prec == "bf16" and dev.type in ("cuda", "cpu"):
+                stack.enter_context(
+                    torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=True)
+                )
+            elif prec == "fp32_strict":
+                stack.enter_context(torch.amp.autocast(device_type="cpu", enabled=False))
+                stack.enter_context(torch.amp.autocast(device_type="cuda", enabled=False))
+                if dev.type not in ("cpu", "cuda"):
+                    stack.enter_context(torch.amp.autocast(device_type=dev.type, enabled=False))
+            else:
+                stack.enter_context(torch.amp.autocast(device_type=dev.type, enabled=False))
 
-        attn_mod = getattr(torch.nn, "attention", None)
-        if (
-            prec == "fp32_strict"
-            and attn_mod is not None
-            and getattr(attn_mod, "sdpa_kernel", None) is not None
-            and getattr(attn_mod, "SDPBackend", None) is not None
-        ):
-            sdpa_ctx: contextlib.AbstractContextManager[Any] = attn_mod.sdpa_kernel(
-                attn_mod.SDPBackend.MATH
-            )
-        else:
-            sdpa_ctx = contextlib.nullcontext()
-
-        with amp_ctx, sdpa_ctx:
+            attn_mod = getattr(torch.nn, "attention", None)
+            if (
+                prec == "fp32_strict"
+                and attn_mod is not None
+                and getattr(attn_mod, "sdpa_kernel", None) is not None
+                and getattr(attn_mod, "SDPBackend", None) is not None
+            ):
+                stack.enter_context(attn_mod.sdpa_kernel(attn_mod.SDPBackend.MATH))
             yield
     finally:
         _restore_torch_precision_flags(prev)

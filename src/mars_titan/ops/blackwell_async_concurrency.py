@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import warnings
 import weakref
@@ -57,8 +58,11 @@ from mars_titan.ops.blackwell_fp32_profile import (
 )
 
 __all__ = [
+    "CANONICAL_FAMILY_EFFECTIVE_DEPTH",
+    "CANONICAL_FAMILY_PARAM_POLYNOMIALS",
     "CANONICAL_WIDTH_LADDER",
     "MEMORY_POOL_SPECS",
+    "OPTIMIZER_STATE_BYTES_PER_PARAM",
     "PYTORCH_FP32_PRECISION_KNOB_NAMES",
     "SM120_MAX_DYNAMIC_MPS_WORKERS",
     "SM121_MIN_OS_HEADROOM_GIB",
@@ -84,11 +88,16 @@ __all__ = [
     "SlotPausedFailClosedError",
     "StrictFP32ViolationError",
     "TensorStaticSpec",
+    "UltraWideFeasibilityVerdict",
     "WaveSchedulePlan",
     "WorkerSlotAssignment",
     "assert_strict_ieee_fp32_knobs",
+    "assert_strict_ieee_fp32_runtime_policy",
+    "attach_strict_ieee_fp32_backward_guard",
     "compute_oom_proof_concurrency_plan",
     "enforce_strict_ieee_fp32_knobs",
+    "evaluate_ultrawide_family_feasibility",
+    "exact_family_param_count",
     "get_memory_pool_spec",
     "normalize_hardware_target",
     "pack_oom_proof_waves",
@@ -96,6 +105,8 @@ __all__ = [
     "strict_ieee_fp32_guard",
     "validate_strict_fp32_tensor",
 ]
+
+_logger = logging.getLogger(__name__)
 
 ConcurrencyPolicy = Literal["rung3_strict_cap2", "dynamic_mps_oom_proof"]
 
@@ -133,6 +144,44 @@ CANONICAL_WIDTH_LADDER: tuple[int, ...] = (
     3072,
     3584,
     4096,
+    5120,
+    6144,
+    7168,
+    8192,
+)
+
+# Exact rational parameter polynomials P_f(D) = a2 * D^2 + a1 * D + a0 (0-param error across
+# D in {128, 256, 512, 768} on canonical Super-Champion F1..F5 architectures; strictly 5 families).
+CANONICAL_FAMILY_PARAM_POLYNOMIALS: Mapping[str, tuple[Fraction, Fraction, Fraction]] = (
+    MappingProxyType(
+        {
+            "F1": (Fraction(687, 16), Fraction(1153, 2), Fraction(1729, 1)),
+            "F2": (Fraction(839, 16), Fraction(935, 1), Fraction(2578, 1)),
+            "F3": (Fraction(1399, 16), Fraction(4223, 4), Fraction(4601, 1)),
+            "F4": (Fraction(1047, 16), Fraction(4285, 4), Fraction(7601, 1)),
+            "F5": (Fraction(1519, 16), Fraction(3457, 4), Fraction(3030, 1)),
+        }
+    )
+)
+
+CANONICAL_FAMILY_EFFECTIVE_DEPTH: Mapping[str, int] = MappingProxyType(
+    {
+        "F1": 4,
+        "F2": 4,
+        "F3": 6,
+        "F4": 5,
+        "F5": 6,
+    }
+)
+
+# Pure-IEEE-FP32 (vram_bytes_per_param, host_offload_bytes_per_param) optimizer layouts.
+OPTIMIZER_STATE_BYTES_PER_PARAM: Mapping[str, tuple[int, int]] = MappingProxyType(
+    {
+        "adamw_16b": (16, 0),
+        "adamw_cpu_offload_8b": (8, 8),
+        "muon_12b": (12, 0),
+        "muon_cpu_offload_8b": (8, 4),
+    }
 )
 
 SM120_MAX_DYNAMIC_MPS_WORKERS: int = 8
@@ -624,6 +673,233 @@ def get_memory_pool_spec(target: str) -> BlackwellMemoryPoolSpec:
     return MEMORY_POOL_SPECS[normalize_hardware_target(target)]
 
 
+@dataclass(frozen=True, slots=True)
+class UltraWideFeasibilityVerdict:
+    """Exact ``Fraction`` OOM feasibility verdict for canonical ``F1..F5`` up to ``D <= 8192``."""
+
+    family_id: str
+    width: int
+    target: HardwareTarget
+    optimizer_mode: str
+    grad_ckpt: bool
+    batch_rows: int
+    param_count: int
+    is_unified_memory: bool
+    feasible: bool
+    max_safe_workers: int
+    vram_bytes_exact: Fraction
+    host_offload_bytes_exact: Fraction
+    required_pool_gib_exact: Fraction
+    pool_limit_gib_exact: Fraction
+    vram_req_gib_exact: Fraction
+    host_req_gib_exact: Fraction
+    unified_req_gib_exact: Fraction | None
+    cpu_offload_vram_saved_bytes_exact: Fraction
+    bottleneck_resource: Literal["vram", "host_ram", "unified_memory", "policy_cap"]
+    remediations: tuple[str, ...]
+
+
+def exact_family_param_count(family_id: str, width: int) -> int:
+    """Return exact integer trainable parameter count ``P_f(D)`` for canonical ``F1..F5``."""
+    fid = _require_nonempty_id(family_id, "family_id")
+    if fid not in CANONICAL_FAMILY_PARAM_POLYNOMIALS:
+        raise ValueError(
+            f"family_id must be one of {tuple(CANONICAL_FAMILY_PARAM_POLYNOMIALS)}, got {fid!r}"
+        )
+    d_int = _require_strict_int(width, "width", min_value=64, max_value=8192)
+    if d_int % 4 != 0:
+        raise ValueError(f"width must be divisible by 4 for exact rational polynomial, got {d_int}")
+    a2, a1, a0 = CANONICAL_FAMILY_PARAM_POLYNOMIALS[fid]
+    total = a2 * (d_int * d_int) + a1 * d_int + a0
+    if total.denominator != 1:
+        raise ValueError(
+            f"Non-integer parameter polynomial value {total} for family={fid!r}, width={d_int}"
+        )
+    return int(total.numerator)
+
+
+def evaluate_ultrawide_family_feasibility(
+    family_id: str,
+    width: int,
+    *,
+    target: str = "sm_120",
+    batch_rows: int = 4096,
+    grad_ckpt: bool = True,
+    optimizer_mode: str = "adamw_16b",
+    shared_slab_gib: float | int | Fraction = Fraction(2, 1),
+    extra_worker_host_ram_gib: float | int | Fraction = Fraction(0, 1),
+    extra_state_bytes_per_param: int = 0,
+    policy: ConcurrencyPolicy = "dynamic_mps_oom_proof",
+    usable_vram_gib: float | int | Fraction | None = None,
+    usable_host_ram_gib: float | int | Fraction | None = None,
+) -> UltraWideFeasibilityVerdict:
+    """Prove exact-``Fraction`` OOM feasibility for ``F1..F5`` at ``D <= 8192``.
+
+    Accurately models the hardware asymmetry between unified ``sm_121`` (``54 GiB`` single pool,
+    where CPU optimizer offload saves exactly ``0`` bytes and ``D = 8192`` is strictly infeasible
+    for all canonical families under default ``adamw_16b``, whereas ``F1`` fits under
+    ``muon_12b`` at ``45.87 GiB <= 54.0 GiB``) and discrete ``sm_120`` (``84 GiB`` VRAM +
+    ``80 GiB`` usable host RAM, where ``adamw_cpu_offload_8b`` and ``muon_12b`` /
+    ``muon_cpu_offload_8b`` unlock ``D = 8192``).
+    """
+    grad_ckpt_b = _require_strict_bool(grad_ckpt, "grad_ckpt")
+    opt_key = _require_nonempty_id(optimizer_mode, "optimizer_mode")
+    if opt_key not in OPTIMIZER_STATE_BYTES_PER_PARAM:
+        raise ValueError(
+            f"optimizer_mode must be one of {tuple(OPTIMIZER_STATE_BYTES_PER_PARAM)}, "
+            f"got {opt_key!r}"
+        )
+    rows_i = _require_strict_int(batch_rows, "batch_rows", min_value=1)
+    extra_bpp = _require_strict_int(
+        extra_state_bytes_per_param, "extra_state_bytes_per_param", min_value=0
+    )
+    p_cnt = exact_family_param_count(family_id, width)
+    d_int = int(width)
+    d_eff = CANONICAL_FAMILY_EFFECTIVE_DEPTH[family_id]
+    vram_bpp, host_bpp = OPTIMIZER_STATE_BYTES_PER_PARAM[opt_key]
+
+    ckpt_factor = _SELECTIVE_CKPT_ACT_FACTOR if grad_ckpt_b else Fraction(1, 1)
+    act_bytes = Fraction(9, 2) * d_eff * rows_i * d_int * 4 * ckpt_factor + Fraction(
+        rows_i * (12 * 20 * 8 + 286 * 4), 1
+    )
+    model_vram_bytes = Fraction(p_cnt * (vram_bpp + extra_bpp), 1)
+    host_offload_bytes = Fraction(p_cnt * host_bpp, 1)
+    total_vram_bytes = model_vram_bytes + act_bytes
+
+    extra_host_f = _require_rational(
+        extra_worker_host_ram_gib, "extra_worker_host_ram_gib", allow_zero=True
+    )
+    vram_gib_f = total_vram_bytes / _BYTES_PER_GIB
+    host_priv_gib_f = host_offload_bytes / _BYTES_PER_GIB + extra_host_f
+
+    params = _resolve_budget_params(
+        target=target,
+        policy=policy,
+        shared_slab_gib=shared_slab_gib,
+        safety_mult=None,
+        cuda_ctx_overhead_gib=None,
+        allocator_reserve_gib=None,
+        usable_vram_gib=usable_vram_gib,
+        usable_host_ram_gib=usable_host_ram_gib,
+        max_workers=None,
+    )
+    spec = params.spec
+    saved_bytes = Fraction(0, 1) if spec.is_unified_memory else host_offload_bytes
+    job_tmpl = ConcurrencyJobSpec(
+        job_id=f"{family_id}_d{d_int}",
+        peak_vram_gib=vram_gib_f,
+        worker_private_ram_gib=host_priv_gib_f,
+        estimated_duration_s=1.0,
+        width=d_int,
+        grad_ckpt=grad_ckpt_b,
+        microbatch_size=rows_i,
+    )
+    v1, h1, u1 = _wave_totals_exact((job_tmpl,), params)
+    ok1, reason1 = _wave_fits_exact((job_tmpl,), params)
+    if not ok1:
+        if spec.is_unified_memory:
+            pool_name = "unified_memory"
+            req_pool = u1 if u1 is not None else v1
+            lim_pool = params.usable_vram_gib
+            avail_raw = (
+                lim_pool
+                - params.shared_slab_gib
+                - params.cuda_ctx_overhead_gib
+                - params.allocator_reserve_gib
+            ) / params.safety_mult - host_priv_gib_f
+            bn: Literal["vram", "host_ram", "unified_memory", "policy_cap"] = "unified_memory"
+        elif reason1 == "host_ram" or spec.target == "cpu":
+            pool_name = "host_ram"
+            req_pool = h1
+            lim_pool = params.usable_host_ram_gib
+            avail_raw = (lim_pool - params.shared_slab_gib) / params.safety_mult
+            bn = "host_ram"
+        else:
+            pool_name = "vram"
+            req_pool = v1
+            lim_pool = params.usable_vram_gib
+            avail_raw = (
+                lim_pool - params.cuda_ctx_overhead_gib - params.allocator_reserve_gib
+            ) / params.safety_mult
+            bn = "vram"
+        recs = _recommend_remediations(
+            job=job_tmpl,
+            params=params,
+            pool_name=pool_name,
+            available_for_job_raw_gib=avail_raw,
+        )
+        return UltraWideFeasibilityVerdict(
+            family_id=family_id,
+            width=d_int,
+            target=spec.target,
+            optimizer_mode=opt_key,
+            grad_ckpt=grad_ckpt_b,
+            batch_rows=rows_i,
+            param_count=p_cnt,
+            is_unified_memory=spec.is_unified_memory,
+            feasible=False,
+            max_safe_workers=0,
+            vram_bytes_exact=total_vram_bytes,
+            host_offload_bytes_exact=host_offload_bytes,
+            required_pool_gib_exact=req_pool,
+            pool_limit_gib_exact=lim_pool,
+            vram_req_gib_exact=v1,
+            host_req_gib_exact=h1,
+            unified_req_gib_exact=u1,
+            cpu_offload_vram_saved_bytes_exact=saved_bytes,
+            bottleneck_resource=bn,
+            remediations=recs,
+        )
+
+    plan = compute_oom_proof_concurrency_plan(
+        vram_gib_f,
+        target=spec.target,
+        worker_private_ram_gib=host_priv_gib_f,
+        shared_slab_gib=params.shared_slab_gib,
+        policy=params.policy,
+        usable_vram_gib=params.usable_vram_gib,
+        usable_host_ram_gib=params.usable_host_ram_gib,
+        width=d_int,
+        grad_ckpt=grad_ckpt_b,
+        microbatch_size=rows_i,
+    )
+    vw, hw, uw = _wave_totals_exact(
+        tuple(job_tmpl for _ in range(plan.max_safe_workers)),
+        params,
+    )
+    if spec.is_unified_memory:
+        req_pool_w = uw if uw is not None else vw
+        lim_pool_w = params.usable_vram_gib
+    elif spec.target == "cpu":
+        req_pool_w = hw
+        lim_pool_w = params.usable_host_ram_gib
+    else:
+        req_pool_w = vw
+        lim_pool_w = params.usable_vram_gib
+    return UltraWideFeasibilityVerdict(
+        family_id=family_id,
+        width=d_int,
+        target=spec.target,
+        optimizer_mode=opt_key,
+        grad_ckpt=grad_ckpt_b,
+        batch_rows=rows_i,
+        param_count=p_cnt,
+        is_unified_memory=spec.is_unified_memory,
+        feasible=True,
+        max_safe_workers=plan.max_safe_workers,
+        vram_bytes_exact=total_vram_bytes,
+        host_offload_bytes_exact=host_offload_bytes,
+        required_pool_gib_exact=req_pool_w,
+        pool_limit_gib_exact=lim_pool_w,
+        vram_req_gib_exact=vw,
+        host_req_gib_exact=hw,
+        unified_req_gib_exact=uw,
+        cpu_offload_vram_saved_bytes_exact=saved_bytes,
+        bottleneck_resource=plan.bottleneck_resource,
+        remediations=(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Strict Pure IEEE-754 FP32 Enforcement (All 9 PyTorch 2.14+ Knobs, #1934)
 # ---------------------------------------------------------------------------
@@ -667,11 +943,22 @@ def read_fp32_precision_knobs() -> dict[str, str | None]:
 def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
     """Set legacy CUDA/cuDNN TF32 flags off and all 9 ``fp32_precision`` knobs to ``'ieee'``.
 
+    Follows the 3-step PyTorch 2.14+ transition (``'none'`` -> legacy ``allow_tf32=False`` /
+    ``'highest'`` -> ``'ieee'``) so subsequent legacy reads never hit mixed-API ``RuntimeError``.
     Never calls ``hasattr`` on ``ContextProp`` and never writes ``mkldnn.allow_tf32`` (avoiding
     Intel-XPU ``UserWarning`` under ``pytest -W error``).
     """
     if torch.get_default_dtype() not in (torch.float32, torch.float64):
         torch.set_default_dtype(torch.float32)
+
+    nodes = _iter_fp32_precision_nodes()
+    for _label, node in nodes:
+        if node is None:
+            continue
+        try:
+            node.fp32_precision = "none"
+        except (AttributeError, RuntimeError):
+            pass
 
     set_mp = getattr(torch, "set_float32_matmul_precision", None)
     if callable(set_mp):
@@ -680,7 +967,7 @@ def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
         except RuntimeError:
             pass
 
-    node_map = dict(_iter_fp32_precision_nodes())
+    node_map = dict(nodes)
     matmul_be = node_map.get("cuda.matmul")
     if matmul_be is not None:
         try:
@@ -694,7 +981,7 @@ def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
         except (AttributeError, RuntimeError):
             pass
 
-    for _label, node in _iter_fp32_precision_nodes():
+    for _label, node in nodes:
         if node is None:
             continue
         try:
@@ -703,6 +990,150 @@ def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
             pass
 
     return read_fp32_precision_knobs()
+
+
+def assert_strict_ieee_fp32_runtime_policy(
+    *,
+    require_explicit_ieee: bool = False,
+    device: torch.device | None = None,
+) -> dict[str, str]:
+    """Fail closed on active autocast, TF32/BF16 across all 9 PyTorch 2.14+ knobs, or sub-FP32.
+
+    When ``require_explicit_ieee=True``, delegates to ``assert_strict_ieee_fp32_knobs()``. When
+    ``False``, accepts ``'ieee'`` and ``'none'`` while rejecting ``'tf32'``/``'bf16'``/``'fp16'``,
+    ``allow_tf32=True``, non-``'highest'`` matmul precision, sub-FP32 default dtype, and active
+    CPU/CUDA/device autocast. Zero ``hasattr`` on ``ContextProp`` and zero CUDA syncs.
+    """
+    if require_explicit_ieee:
+        return assert_strict_ieee_fp32_knobs()
+
+    violations: list[str] = []
+    is_ac = getattr(torch, "is_autocast_enabled", None)
+    if callable(is_ac):
+        ac_devs: list[str] = ["cuda", "cpu"]
+        if device is not None and device.type not in ("cuda", "cpu"):
+            ac_devs.append(device.type)
+        for ac_dev in ac_devs:
+            try:
+                if bool(is_ac(ac_dev)):
+                    violations.append(f"torch.is_autocast_enabled({ac_dev!r})=True (forbidden)")
+            except RuntimeError:
+                pass
+
+    default_dt = torch.get_default_dtype()
+    if default_dt not in (torch.float32, torch.float64):
+        violations.append(
+            f"torch default dtype={default_dt} (expected torch.float32 or torch.float64)"
+        )
+
+    nodes = _iter_fp32_precision_nodes()
+    knob_vals: dict[str, str] = {}
+    for label, node in nodes:
+        fqn = "torch.backends" if label == "backends" else f"torch.backends.{label}"
+        if node is None:
+            continue
+        try:
+            prec = getattr(node, "fp32_precision", None)
+        except (AttributeError, RuntimeError) as exc:
+            violations.append(f"{fqn}.fp32_precision mixed-API error: {exc}")
+            continue
+        if prec is None:
+            continue
+        prec_l = str(prec).lower()
+        knob_vals[label] = prec_l
+        if prec_l not in ("ieee", "none"):
+            extra = " (cudnn.allow_tf32)" if label.startswith("cudnn") else ""
+            violations.append(
+                f"{fqn}.fp32_precision={prec!r} forbidden{extra} (expected 'ieee' or 'none')"
+            )
+
+    get_mp = getattr(torch, "get_float32_matmul_precision", None)
+    if callable(get_mp):
+        try:
+            mp = str(get_mp())
+            if mp != "highest":
+                violations.append(f"torch.get_float32_matmul_precision()={mp!r} != 'highest'")
+        except RuntimeError as exc:
+            if knob_vals.get("cuda.matmul") != "ieee":
+                violations.append(f"float32_matmul_precision mixed-API error: {exc}")
+
+    node_map = dict(nodes)
+    matmul_be = node_map.get("cuda.matmul")
+    if matmul_be is not None:
+        try:
+            if getattr(matmul_be, "allow_tf32", False) is True:
+                violations.append("torch.backends.cuda.matmul.allow_tf32=True (expected False)")
+        except (AttributeError, RuntimeError) as exc:
+            if knob_vals.get("cuda.matmul") != "ieee":
+                violations.append(f"cuda.matmul.allow_tf32 mixed-API error: {exc}")
+
+    cudnn_be = node_map.get("cudnn")
+    cudnn_all_ieee = (
+        knob_vals.get("cudnn") == "ieee"
+        and knob_vals.get("cudnn.conv") == "ieee"
+        and knob_vals.get("cudnn.rnn") == "ieee"
+    )
+    if cudnn_be is not None and not cudnn_all_ieee:
+        try:
+            if getattr(cudnn_be, "allow_tf32", False) is True:
+                violations.append("torch.backends.cudnn.allow_tf32=True (expected False)")
+        except (AttributeError, RuntimeError) as exc:
+            violations.append(f"cudnn.allow_tf32 mixed-API error: {exc}")
+
+    mkldnn_be = node_map.get("mkldnn")
+    mkldnn_all_ieee = (
+        knob_vals.get("mkldnn") == "ieee"
+        and knob_vals.get("mkldnn.matmul") == "ieee"
+        and knob_vals.get("mkldnn.conv") == "ieee"
+        and knob_vals.get("mkldnn.rnn") == "ieee"
+    )
+    if mkldnn_be is not None and not mkldnn_all_ieee:
+        try:
+            if getattr(mkldnn_be, "allow_tf32", None) is True:
+                violations.append("torch.backends.mkldnn.allow_tf32=True (expected not True)")
+        except (AttributeError, RuntimeError) as exc:
+            violations.append(f"mkldnn.allow_tf32 mixed-API error: {exc}")
+
+    if violations:
+        raise StrictFP32ViolationError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): " + "; ".join(violations),
+            violations=violations,
+        )
+    return knob_vals
+
+
+class _StrictIEEEFP32BackwardGuardFn(torch.autograd.Function):
+    """Identity pass-through enforcing strict IEEE FP32/FP64 during autograd backward."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, require_explicit_ieee: bool) -> torch.Tensor:
+        ctx.require_explicit_ieee = require_explicit_ieee
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        assert_strict_ieee_fp32_runtime_policy(
+            require_explicit_ieee=bool(ctx.require_explicit_ieee),
+            device=grad_output.device,
+        )
+        if grad_output.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): backward grad dtype {grad_output.dtype} "
+                "forbidden; expected torch.float32 or torch.float64"
+            )
+        return grad_output, None
+
+
+def attach_strict_ieee_fp32_backward_guard(
+    tensor: torch.Tensor,
+    *,
+    require_explicit_ieee: bool = False,
+) -> torch.Tensor:
+    """Attach backward-pass `#1934` strict IEEE FP32/FP64 guard when autograd tracks ``tensor``."""
+    if torch.is_grad_enabled() and tensor.requires_grad and tensor.is_floating_point():
+        guarded: torch.Tensor = _StrictIEEEFP32BackwardGuardFn.apply(tensor, require_explicit_ieee)
+        return guarded
+    return tensor
 
 
 def assert_strict_ieee_fp32_knobs() -> dict[str, str]:
@@ -1480,7 +1911,7 @@ def _build_verified_wave(
         "exact_proof_fractions": exact_fracs,
     }
     cert_sha = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
 
     cert = OOMProofCertificate(
@@ -1711,6 +2142,7 @@ def pack_oom_proof_waves(
                 {"target": params.spec.target, "policy": params.policy, "waves": []},
                 sort_keys=True,
                 separators=(",", ":"),
+                allow_nan=False,
             ).encode("utf-8")
         ).hexdigest()
         return WaveSchedulePlan(
@@ -1783,7 +2215,9 @@ def pack_oom_proof_waves(
         "wave_certificates": [w.certificate.certificate_sha256 for w in planned_waves],
     }
     sched_sha = hashlib.sha256(
-        json.dumps(sched_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(sched_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
     ).hexdigest()
 
     return WaveSchedulePlan(
@@ -3385,15 +3819,15 @@ class PureFP32CUDAGraphRunner:
         if self._capture_stream is not None:
             try:
                 self._capture_stream.synchronize()
-            except BaseException:  # pragma: no cover - hardware cleanup
-                pass
+            except Exception as exc:  # pragma: no cover - hardware cleanup
+                _logger.debug("Ignoring capture_stream.synchronize() error during cleanup: %s", exc)
         if self._graph is not None:
             reset_fn = getattr(self._graph, "reset", None)
             if callable(reset_fn):
                 try:
                     reset_fn()
-                except BaseException:  # pragma: no cover - hardware cleanup
-                    pass
+                except Exception as exc:  # pragma: no cover - hardware cleanup
+                    _logger.debug("Ignoring graph.reset() error during cleanup: %s", exc)
         self._graph = None
         self._capture_stream = None
         self._static_flat_inputs = ()

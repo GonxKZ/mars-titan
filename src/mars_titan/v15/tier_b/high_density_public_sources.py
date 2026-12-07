@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import bisect
 import calendar
+import contextlib
 import datetime as dt
 import functools
 import hashlib
@@ -60,6 +61,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -590,17 +592,32 @@ class HarvestReceipt:
 # ---------------------------------------------------------------------------
 
 
+def _reject_json_nonfinite(token: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
+
 def validate_public_source_url(url: str) -> str:
-    """Fail-closed HTTPS + strict official-host allowlist validation (SSRF protection)."""
-    if not isinstance(url, str) or not url.strip():
+    """Fail-closed HTTPS + strict official-host allowlist validation (SSRF & glob protection)."""
+    if type(url) is not str or not url.strip():
         raise ValueError("URL must be a non-empty string")
-    if any(ch in url for ch in ("\r", "\n", "\x00", " ")):
+    if any(
+        ord(ch) <= 0x20 or ord(ch) == 0x7F or (0x80 <= ord(ch) <= 0x9F) or ch.isspace()
+        for ch in url
+    ):
         raise ValueError(f"URL contains forbidden whitespace/control chars: {url!r}")
+    if any(ch in "{}[]" for ch in url):
+        raise ValueError(f"URL contains forbidden curl glob characters: {url!r}")
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"Only HTTPS URLs are permitted, got scheme {parsed.scheme!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL credentials/userinfo are forbidden")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"URL contains invalid port: {url!r}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Only default HTTPS port 443 is permitted, got port {port}")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_PUBLIC_HOSTS:
         raise ValueError(
@@ -664,6 +681,48 @@ def curl_fetch_https_ipv4(
 ) -> tuple[int, bytes, str]:
     """Fetch allowlisted HTTPS public URL via ``curl -4`` with hop-by-hop redirect SSRF guards."""
     validate_public_source_url(url)
+    # CN-P2-08: Validate strict non-bool finite positive timeout & non-negative int retry bounds.
+    if isinstance(timeout, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(
+            f"timeout must be finite positive real scalar, got {type(timeout).__name__}"
+        )
+    if type(timeout) is int:
+        if timeout.bit_length() > 64:
+            raise ValueError(f"timeout out of range (<int bit_length={timeout.bit_length()}>)")
+        timeout_f = float(timeout)
+    elif type(timeout) is float:
+        timeout_f = timeout
+    elif isinstance(timeout, np.signedinteger) and timeout.dtype.kind == "i":
+        timeout_f = float(timeout)
+    elif isinstance(timeout, np.floating) and timeout.dtype in (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    ):
+        timeout_f = float(timeout)
+    else:
+        raise TypeError(
+            f"timeout must be finite positive real scalar, got {type(timeout).__name__}"
+        )
+    if not math.isfinite(timeout_f) or timeout_f <= 0.0 or timeout_f > 86400.0:
+        raise ValueError(f"timeout must be finite in (0, 86400], got {timeout_f!r}")
+
+    def _req_nonneg_int(val: Any, name: str, *, max_val: int) -> int:
+        if not (type(val) is int or (isinstance(val, np.signedinteger) and val.dtype.kind == "i")):
+            raise TypeError(f"{name} must be strict signed int, got {type(val).__name__}")
+        iv = int(val)
+        if iv < 0 or iv > max_val:
+            vr = f"<int bit_length={iv.bit_length()}>" if iv.bit_length() > 128 else str(iv)
+            raise ValueError(f"{name} must be in [0, {max_val}], got {vr}")
+        return iv
+
+    retries_i = _req_nonneg_int(retries, "retries", max_val=100)
+    max_redirects_i = _req_nonneg_int(max_redirects, "max_redirects", max_val=50)
+    if type(use_research_ua) is not bool:
+        raise TypeError(
+            f"use_research_ua must be strict bool, got {type(use_research_ua).__name__}"
+        )
+    retries = retries_i
+    max_redirects = max_redirects_i
     code_marker = b"\n__V15_HD_HTTP_CODE__:"
     redir_marker = b"\n__V15_HD_REDIR_URL__:"
     eff_marker = b"\n__V15_HD_EFF_URL__:"
@@ -687,7 +746,9 @@ def curl_fetch_https_ipv4(
             cmd = [
                 "curl",
                 "-4",
+                "-g",
                 "-sS",
+                "--tlsv1.2",
                 "--proto",
                 "=https",
                 "--max-filesize",
@@ -697,7 +758,7 @@ def curl_fetch_https_ipv4(
             ]
             if use_research_ua:
                 cmd.extend(["-A", _RESEARCH_UA])
-            cmd.extend(["-w", write_out, cur_url])
+            cmd.extend(["-w", write_out, "--", cur_url])
             try:
                 proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
             except subprocess.TimeoutExpired:
@@ -731,7 +792,7 @@ def curl_fetch_https_ipv4(
             except ValueError as exc:
                 return 403, b"", f"redirect_ssrf_blocked:{exc}"
 
-            if code in (301, 302, 303, 307, 308):
+            if proc.returncode == 0 and code in (301, 302, 303, 307, 308):
                 if not redir_url:
                     return code, b"", "redirect_missing_location"
                 next_url = urllib.parse.urljoin(cur_url, redir_url)
@@ -831,22 +892,54 @@ def write_parquet_zstd_atomic(
     compression_level: int = 9,
     dictionary_cols: Sequence[str] | None = None,
 ) -> tuple[str, int]:
-    """Write ZSTD-compressed Parquet atomically and return ``(sha256, size_bytes)``."""
+    """Write ZSTD-compressed Parquet atomically and return ``(sha256, size_bytes)``.
+
+    Uses an exclusive ``O_CREAT|O_EXCL|O_NOFOLLOW`` ``uuid4`` temp file, flushes + ``os.fsync``s
+    the temp file, hashes & stats ``tmp`` **before** ``os.replace`` (zero post-replace TOCTOU),
+    cleans up orphan ``.tmp`` files on any error, and best-effort ``fsync``s the parent dir.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     table = pa.Table.from_pandas(df, preserve_index=False)
     use_dict: bool | list[str] = True
     if dictionary_cols is not None:
         use_dict = [c for c in dictionary_cols if c in df.columns]
-    pq.write_table(
-        table,
-        tmp,
-        compression="zstd",
-        compression_level=int(compression_level),
-        use_dictionary=use_dict,
-    )
-    os.replace(tmp, path)
-    return sha256_file(path), int(path.stat().st_size)
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, open_flags, 0o600)
+    replaced = False
+    try:
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                pq.write_table(
+                    table,
+                    fh,
+                    compression="zstd",
+                    compression_level=int(compression_level),
+                    use_dictionary=use_dict,
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        digest = sha256_file(tmp)
+        size_bytes = int(tmp.stat().st_size)
+        os.replace(tmp, path)
+        replaced = True
+    except BaseException:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        raise
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    with contextlib.suppress(OSError):
+        dir_fd = os.open(path.parent, dir_flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    return digest, size_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -3372,7 +3465,8 @@ def harvest_finra_regsho_pack5(
         rec_sym.mode_a_bytes = sz_a
         uniq_a = int(s_a["symbol"].nunique())
         rec_sym.extra["unique_symbols_mode_a"] = uniq_a
-        assert rec_sym.extra_mode_a is not None
+        if rec_sym.extra_mode_a is None:
+            raise RuntimeError("Missing required rec_sym.extra_mode_a metadata")
         rec_sym.extra_mode_a["unique_symbols_mode_a"] = uniq_a
         del s_a
     sym_frames_a.clear()
@@ -3507,7 +3601,12 @@ class HighDensitySourceBundle:
                     f"{tag} manifest sidecar SHA-256 mismatch: "
                     f"expected {expected_mf_sha}, got {actual_mf_sha}"
                 )
-            return dict(json.loads(mf_path.read_text(encoding="utf-8")).get("files", {}))
+            return dict(
+                json.loads(
+                    mf_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_nonfinite,
+                ).get("files", {})
+            )
 
         manifest_a: dict[str, Any] = {}
         if verify_hashes:

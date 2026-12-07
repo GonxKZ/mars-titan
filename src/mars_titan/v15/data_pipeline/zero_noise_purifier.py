@@ -52,7 +52,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import optimize, stats
+from numpy.lib.stride_tricks import sliding_window_view
+from scipy import ndimage, optimize, stats
 
 from mars_titan.v15.contracts.horizon_labels import (
     CANONICAL_12_HORIZON_CODES,
@@ -198,9 +199,18 @@ _KPSS_CRITICAL_VALUES: dict[str, dict[float, float]] = {
 # ---------------------------------------------------------------------------
 
 
+def _as_strict_float64_np(values: Any, name: str = "values") -> np.ndarray:
+    """Convert to FP64 ndarray while rejecting ``np.ma.MaskedArray`` (S1-P1-13)."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    return np.asarray(values, dtype=np.float64)
+
+
 def _neumaier_mean_var_1d_fp64(values: np.ndarray, *, ddof: int = 1) -> tuple[int, float, float]:
     """Cancellation-free FP64 mean and variance via Neumaier two-pass centering."""
-    arr = np.asarray(values, dtype=np.float64).ravel()
+    arr = _as_strict_float64_np(values, "values").ravel()
     fin = arr[np.isfinite(arr)]
     n = int(fin.size)
     if n == 0:
@@ -215,7 +225,7 @@ def _neumaier_mean_var_1d_fp64(values: np.ndarray, *, ddof: int = 1) -> tuple[in
 
 def _project_eigenvalues_simplex_floor_fp64(eigvals: np.ndarray, eps: float) -> np.ndarray:
     """Exact Euclidean projection onto ``{d_i >= eps, sum(d_i) == tr}`` in FP64."""
-    lam = np.asarray(eigvals, dtype=np.float64)
+    lam = _as_strict_float64_np(eigvals, "eigvals")
     k = int(lam.size)
     if k == 0:
         return lam.copy()
@@ -240,7 +250,7 @@ def _project_eigenvalues_simplex_floor_fp64(eigvals: np.ndarray, eps: float) -> 
 
 def _pava_nonincreasing_fp64(values: np.ndarray) -> np.ndarray:
     """Exact Pool-Adjacent-Violators Algorithm (PAVA) enforcing non-increasing order."""
-    arr = np.asarray(values, dtype=np.float64).ravel()
+    arr = _as_strict_float64_np(values, "values").ravel()
     n = int(arr.size)
     if n <= 1:
         return arr.copy()
@@ -269,8 +279,8 @@ def _pava_nonincreasing_fp64(values: np.ndarray) -> np.ndarray:
 
 def _spearman_corr_1d_fp64(x: np.ndarray, y: np.ndarray) -> float:
     """Fast tie-aware Spearman rank correlation in FP64 on finite pairs."""
-    a = np.asarray(x, dtype=np.float64).ravel()
-    b = np.asarray(y, dtype=np.float64).ravel()
+    a = _as_strict_float64_np(x, "x").ravel()
+    b = _as_strict_float64_np(y, "y").ravel()
     ok = np.isfinite(a) & np.isfinite(b)
     n = int(np.sum(ok))
     if n < 3:
@@ -295,8 +305,8 @@ def _spearman_corr_1d_fp64(x: np.ndarray, y: np.ndarray) -> float:
 
 def _pearson_corr_1d_fp64(x: np.ndarray, y: np.ndarray) -> float:
     """Cancellation-free Pearson correlation in FP64 on finite pairs."""
-    a = np.asarray(x, dtype=np.float64).ravel()
-    b = np.asarray(y, dtype=np.float64).ravel()
+    a = _as_strict_float64_np(x, "x").ravel()
+    b = _as_strict_float64_np(y, "y").ravel()
     ok = np.isfinite(a) & np.isfinite(b)
     n = int(np.sum(ok))
     if n < 3:
@@ -383,7 +393,7 @@ def _as_strict_signed_int64_np(values: object, name: str) -> np.ndarray:
     raw = np.asarray(values)
     if raw.dtype == np.bool_ or raw.dtype.kind in ("m", "M"):
         raise TypeError(f"{name} cannot have boolean/timedelta/datetime dtype: {raw.dtype}")
-    if np.issubdtype(raw.dtype, np.unsignedinteger):
+    if raw.dtype.kind == "u":
         if raw.size > 0 and bool(np.any(raw > np.uint64((1 << 63) - 1))):
             raise OverflowError(
                 f"{name} contains unsigned {raw.dtype} value > INT64_MAX "
@@ -528,7 +538,7 @@ def _fit_mp_bulk_sigma_sq_fp64(
     For ``q > 1``, separates the structural zero-eigenvalue point mass ``1 - 1/q`` from the
     positive continuous spectrum on ``[sigma^2*(1-sqrt(q))^2, sigma^2*(1+sqrt(q))^2]``.
     """
-    lam = np.asarray(eigvals_desc, dtype=np.float64)
+    lam = _as_strict_float64_np(eigvals_desc, "eigvals_desc")
     n = int(lam.size)
     if q_ratio <= 1e-12:
         return 1.0, 1.0, 1.0, 0.0, lam > 1.0
@@ -586,7 +596,7 @@ def _bbp_rie_eigenvalues_fp64(
     eig_floor: float = 1e-10,
 ) -> np.ndarray:
     """Bun-Bouchaud-Potters (2017) leave-one-out Stieltjes-transform RIE eigenvalues in FP64."""
-    lam = np.asarray(eigvals_desc, dtype=np.float64)
+    lam = _as_strict_float64_np(eigvals_desc, "eigvals_desc")
     n = int(lam.size)
     if n == 0:
         return lam.copy()
@@ -669,7 +679,7 @@ def rmt_mp_denoise_causal_fp64(
     ddof : int
         Degrees of freedom for sample covariance (default ``1``).
     """
-    arr = np.asarray(returns, dtype=np.float64)
+    arr = _as_strict_float64_np(returns, "returns")
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array [T, N], got shape {arr.shape}")
     t_total, n_assets = arr.shape
@@ -905,7 +915,7 @@ def rmt_mp_denoise_rolling_causal_fp64(
     eig_floor: float = 1e-10,
 ) -> dict[int, RMTDenoiseResult]:
     """Run strictly causal trailing-window RMT denoising across rolling decision indices."""
-    arr = np.asarray(returns, dtype=np.float64)
+    arr = _as_strict_float64_np(returns, "returns")
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D [T, N], got {arr.shape}")
     if window < 4 or step < 1:
@@ -945,7 +955,7 @@ def rmt_denoise_feature_matrix_causal_fp64(
     which passes signal factors (``lambda_i > lambda_+``) intact while shrinking ONLY the
     Marchenko-Pastur noise bulk eigenvalues.
     """
-    arr = np.asarray(x, dtype=np.float64)
+    arr = _as_strict_float64_np(x, "x")
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D [T, F], got shape {arr.shape}")
     t_len, n_feat = arr.shape
@@ -1119,7 +1129,7 @@ def fracdiff_ffd_causal_fp64(
     element access -> guaranteed literal ``0.000e+00`` future-mutation invariance!).
     Supports 1D ``[T]`` or 2D ``[T, N]`` arrays along axis 0.
     """
-    arr = np.asarray(series, dtype=np.float64)
+    arr = _as_strict_float64_np(series, "series")
     if arr.ndim not in (1, 2):
         raise ValueError(f"Expected 1D [T] or 2D [T, N] array, got shape {arr.shape}")
     squeeze = arr.ndim == 1
@@ -1275,7 +1285,7 @@ def _rescale_power_of_two_fp64(arr: np.ndarray, exp_shift: int) -> np.ndarray:
     the smallest binary64 subnormal ``2**-1074`` (requiring ``exp_shift = +1074 > 1023``) scales
     to ``O(1)`` with 0 ULP mantissa distortion and ZERO intermediate overflow.
     """
-    out = np.asarray(arr, dtype=np.float64)
+    out = _as_strict_float64_np(arr, "arr")
     rem = int(exp_shift)
     while rem != 0:
         step = max(-512, min(512, rem))
@@ -1339,7 +1349,7 @@ def adf_test_fp64(
     """
     if regression not in _MACKINNON_CV_COEFFS:
         raise ValueError(f"Unsupported regression={regression!r}; expected 'n', 'c', or 'ct'")
-    raw = np.asarray(series, dtype=np.float64).ravel()
+    raw = _as_strict_float64_np(series, "series").ravel()
     y_raw = raw[np.isfinite(raw)]
     n = int(y_raw.size)
     if n < 12:
@@ -1449,7 +1459,7 @@ def kpss_test_fp64(
     """Clean-room, 100% scale-invariant IEEE FP64 KPSS test (H0: level/trend stationary)."""
     if regression not in _KPSS_CRITICAL_VALUES:
         raise ValueError(f"Unsupported regression={regression!r}; expected 'c' or 'ct'")
-    raw = np.asarray(series, dtype=np.float64).ravel()
+    raw = _as_strict_float64_np(series, "series").ravel()
     y_raw = raw[np.isfinite(raw)]
     n = int(y_raw.size)
     if n < 12:
@@ -1564,7 +1574,7 @@ def find_min_d_purged_fp64(
     - Explicitly distinguishes ``stationarity_criterion="adf_only"`` (default) from
       ``stationarity_criterion="adf_and_kpss"`` (when ``require_kpss_confirmation=True``).
     """
-    arr = np.asarray(series, dtype=np.float64).ravel()
+    arr = _as_strict_float64_np(series, "series").ravel()
     t_total = int(arr.size)
     if train_end_idx <= 0 or train_end_idx > t_total:
         raise ValueError(f"train_end_idx={train_end_idx} out of range (0, {t_total}]")
@@ -1585,7 +1595,7 @@ def find_min_d_purged_fp64(
     grid = (
         np.round(np.linspace(0.0, 1.0, 21), 4)
         if d_grid is None
-        else np.sort(np.asarray(d_grid, dtype=np.float64).ravel())
+        else np.sort(_as_strict_float64_np(d_grid, "d_grid").ravel())
     )
     if grid.size == 0 or float(grid[0]) < 0.0 or float(grid[-1]) > 2.0:
         raise ValueError("d_grid must be non-empty with values in [0.0, 2.0]")
@@ -1746,21 +1756,213 @@ class RollBounceNoiseResult:
     is_bounce_regime: np.ndarray
 
 
+_HAMPEL_UNIT_DUST_FLOOR: float = math.ldexp(1.0, -50)
+_HAMPEL_SMALL_SORT_THRESHOLD: int = 32
+_HAMPEL_CHUNK_ELEMS: int = 131_072
+_SMALLEST_SUBNORMAL_F64: float = float(np.finfo(np.float64).smallest_subnormal)
+
+
+def _ldexp_scalar_safe_fp64(val: float, exp_shift: int) -> float:
+    """Apply exact IEEE-754 power-of-2 scaling ``val * 2**exp_shift`` safely for subnormals."""
+    out = float(val)
+    rem = int(exp_shift)
+    while rem != 0 and out != 0.0:
+        step = max(-512, min(512, rem))
+        try:
+            out = math.ldexp(out, step)
+        except OverflowError:
+            return math.copysign(math.inf, out)
+        rem -= step
+    return out
+
+
+def _dyadic_scale_floor_in_unit_frame(exp: int, scale_floor: float) -> float:
+    """Scale ``scale_floor`` into the ``2**(-exp)`` dyadically normalized window frame (CX-W2-07).
+
+    For small physical scales (``exp < 0``, i.e. ``max(|win|) < 0.5``), keeps ``scale_floor`` in
+    the normalized frame so the effective floor ``scale_floor * 2**exp`` preserves exact positive
+    scale homogeneity down to binary64 subnormals (e.g. ``1e-12 * [1,-1,2,-2,1.5,-1.5,50]``).
+    For ``O(1)+`` scales (``exp >= 0``), preserves explicit absolute ``scale_floor`` on
+    affine-shifted inputs while staying above FP64 rounding dust (``2**-50`` in unit frame).
+    """
+    if exp < 0:
+        return scale_floor
+    return min(
+        scale_floor, max(_ldexp_scalar_safe_fp64(scale_floor, -exp), _HAMPEL_UNIT_DUST_FLOOR)
+    )
+
+
+def _fast_sorted_median_list(s: list[float]) -> float:
+    n = len(s)
+    mid = n >> 1
+    if n & 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _robust_scale_1d_scaled_fp64(
+    vals: np.ndarray, *, scale_floor: float
+) -> tuple[float, float, int]:
+    """Return ``(med_s, sigma_s, exp)`` with exact 0-ULP dyadic ``frexp``/``ldexp`` prescaling.
+
+    Caller recovers unscaled values via ``_ldexp_scalar_safe_fp64(med_s, exp)`` and
+    ``_ldexp_scalar_safe_fp64(sigma_s, exp)``, and computes ``z`` inside the normalized frame to
+    avoid overflow/underflow near ``DBL_MAX`` or binary64 subnormals.
+    """
+    n = int(vals.size)
+    if n <= _HAMPEL_SMALL_SORT_THRESHOLD:
+        raw_list = vals.tolist()
+        max_abs = max((abs(v) for v in raw_list), default=0.0)
+        if max_abs == 0.0:
+            return 0.0, scale_floor, 0
+        _, exp = math.frexp(max_abs)
+        if abs(exp) <= 512:
+            inv_pow = math.ldexp(1.0, -exp)
+            scaled_list = [v * inv_pow for v in raw_list]
+        else:
+            scaled_list = [_ldexp_scalar_safe_fp64(v, -exp) for v in raw_list]
+        scaled_list.sort()
+        med_s = _fast_sorted_median_list(scaled_list)
+        devs = [abs(v - med_s) for v in scaled_list]
+        devs.sort()
+        mad_sigma_s = _fast_sorted_median_list(devs) * MAD_TO_SIGMA
+        floor_s = _dyadic_scale_floor_in_unit_frame(exp, scale_floor)
+        if mad_sigma_s > floor_s:
+            return med_s, mad_sigma_s, exp
+        vals_s = np.asarray(scaled_list, dtype=np.float64)
+    else:
+        max_abs = float(np.max(np.abs(vals)))
+        if max_abs == 0.0:
+            return 0.0, scale_floor, 0
+        _, exp = math.frexp(max_abs)
+        vals_s = _rescale_power_of_two_fp64(vals, -exp)
+        med_s = float(np.median(vals_s))
+        mad_sigma_s = float(np.median(np.abs(vals_s - med_s))) * MAD_TO_SIGMA
+        floor_s = _dyadic_scale_floor_in_unit_frame(exp, scale_floor)
+        if mad_sigma_s > floor_s:
+            return med_s, mad_sigma_s, exp
+
+    q25_s, q75_s = np.quantile(vals_s, [0.25, 0.75])
+    iqr_sigma_s = float(q75_s - q25_s) / IQR_TO_SIGMA
+    if iqr_sigma_s > floor_s:
+        return med_s, iqr_sigma_s, exp
+
+    centered = vals_s - med_s
+    c_max = float(np.max(np.abs(centered)))
+    if c_max > 0.0:
+        _, c_exp = math.frexp(c_max)
+        c_norm = _rescale_power_of_two_fp64(centered, -c_exp)
+        _, _, var_n = _neumaier_mean_var_1d_fp64(c_norm, ddof=1)
+        sd_s = (
+            _ldexp_scalar_safe_fp64(math.sqrt(var_n), c_exp)
+            if (math.isfinite(var_n) and var_n > 0.0)
+            else 0.0
+        )
+        if sd_s > floor_s:
+            return med_s, sd_s, exp
+    return med_s, floor_s, exp
+
+
 def _robust_scale_1d_fp64(vals: np.ndarray, *, scale_floor: float) -> tuple[float, float]:
-    """Return ``(median, robust_sigma)`` with MAD -> IQR -> Welford std -> floor fallback."""
-    med = float(np.median(vals))
-    mad_sigma = float(np.median(np.abs(vals - med))) * MAD_TO_SIGMA
-    if mad_sigma > scale_floor:
-        return med, mad_sigma
-    q25, q75 = np.quantile(vals, [0.25, 0.75])
-    iqr_sigma = float(q75 - q25) / IQR_TO_SIGMA
-    if iqr_sigma > scale_floor:
-        return med, iqr_sigma
-    _, _, var = _neumaier_mean_var_1d_fp64(vals, ddof=1)
-    sd = math.sqrt(var) if (math.isfinite(var) and var > 0.0) else 0.0
-    if sd > scale_floor:
-        return med, sd
-    return med, scale_floor
+    """Return ``(median, robust_sigma)`` with dyadic ``frexp``/``ldexp`` MAD->IQR->std->floor."""
+    med_s, sig_s, exp = _robust_scale_1d_scaled_fp64(vals, scale_floor=scale_floor)
+    med = _ldexp_scalar_safe_fp64(med_s, exp)
+    sig = max(_ldexp_scalar_safe_fp64(sig_s, exp), _SMALLEST_SUBNORMAL_F64)
+    return med, sig
+
+
+def _rolling_med_mad_all_finite_1d(src: np.ndarray, window: int) -> tuple[np.ndarray, np.ndarray]:
+    """Exact bit-identical FP64 rolling median & MAD-sigma on an all-finite 1D array.
+
+    Requires ``src.ndim == 1``, ``src.size >= window >= 2``, all elements finite, and
+    ``max(|src|) <= 1e150`` so neither ``0.5*(a+b)`` nor ``|x - med| * MAD_TO_SIGMA`` overflows.
+    Uses ``scipy.ndimage`` 1D C rank/median filter + L2-chunked in-place ``np.partition``.
+    """
+    n_win = int(src.size) - int(window) + 1
+    mid = int(window) >> 1
+    if window & 1:
+        med = ndimage.median_filter(src, size=window, mode="nearest")[mid : src.size - mid]
+        kth: int | tuple[int, int] = mid
+    else:
+        lo_r = ndimage.rank_filter(src, rank=mid - 1, size=window, mode="nearest")[
+            mid : src.size - mid + 1
+        ]
+        hi_r = ndimage.rank_filter(src, rank=mid, size=window, mode="nearest")[
+            mid : src.size - mid + 1
+        ]
+        med = 0.5 * (lo_r + hi_r)
+        kth = (mid - 1, mid)
+
+    vw = sliding_window_view(src, window)
+    if n_win * window <= _HAMPEL_CHUNK_ELEMS:
+        buf = np.subtract(vw, med[:, None])
+        np.abs(buf, out=buf)
+        buf.partition(kth, axis=1)
+        if window & 1:
+            mad_sig = buf[:, mid] * MAD_TO_SIGMA
+        else:
+            mad_sig = (0.5 * (buf[:, mid - 1] + buf[:, mid])) * MAD_TO_SIGMA
+        return med, mad_sig
+
+    chunk_n = max(1, _HAMPEL_CHUNK_ELEMS // window)
+    mad_sig = np.empty(n_win, dtype=np.float64)
+    buf = np.empty((min(chunk_n, n_win), window), dtype=np.float64)
+    for start in range(0, n_win, chunk_n):
+        stop = min(start + chunk_n, n_win)
+        k = stop - start
+        b = buf[:k]
+        np.subtract(vw[start:stop], med[start:stop, None], out=b)
+        np.abs(b, out=b)
+        b.partition(kth, axis=1)
+        if window & 1:
+            np.multiply(b[:, mid], MAD_TO_SIGMA, out=mad_sig[start:stop])
+        else:
+            np.add(b[:, mid - 1], b[:, mid], out=mad_sig[start:stop])
+            mad_sig[start:stop] *= 0.5 * MAD_TO_SIGMA
+    return med, mad_sig
+
+
+def _apply_hampel_scalar_point(
+    t: int,
+    xt: float,
+    fin: np.ndarray,
+    *,
+    n_sigma: float,
+    quarantine_mode: str,
+    soft_slack: float,
+    scale_floor: float,
+    filtered: np.ndarray,
+    roll_med: np.ndarray,
+    roll_scale: np.ndarray,
+    robust_z: np.ndarray,
+    outlier_mask: np.ndarray,
+) -> None:
+    med_s, sig_s, exp = _robust_scale_1d_scaled_fp64(fin, scale_floor=scale_floor)
+    med = _ldexp_scalar_safe_fp64(med_s, exp)
+    sig = max(_ldexp_scalar_safe_fp64(sig_s, exp), _SMALLEST_SUBNORMAL_F64)
+    roll_med[t] = med
+    roll_scale[t] = sig
+    xt_s = _ldexp_scalar_safe_fp64(xt, -exp)
+    if math.isfinite(xt_s):
+        try:
+            z_val = (xt_s - med_s) / sig_s
+        except OverflowError:
+            z_val = math.copysign(math.inf, xt_s - med_s)
+    else:
+        z_val = math.copysign(math.inf, xt - med)
+    robust_z[t] = z_val
+    az = abs(z_val)
+    if az > n_sigma:
+        outlier_mask[t] = True
+        if quarantine_mode == "median":
+            filtered[t] = med
+        elif quarantine_mode == "nan":
+            filtered[t] = float("nan")
+        else:
+            sign = 1.0 if z_val > 0.0 else -1.0
+            excess = az - n_sigma
+            capped_z = n_sigma + soft_slack * math.tanh(excess / soft_slack)
+            filtered[t] = _ldexp_scalar_safe_fp64(med_s + sign * capped_z * sig_s, exp)
 
 
 def _validate_int64_array_strict(values: np.ndarray, name: str) -> np.ndarray:
@@ -1805,42 +2007,262 @@ def _hampel_filter_1d_track_fp64(
     recursive_clean: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run strictly one-sided causal Hampel/MAD filter on a single contiguous 1D asset track."""
-    t_len = int(track.size)
-    filtered = track.copy()
+    trk = np.ascontiguousarray(track, dtype=np.float64)
+    t_len = int(trk.size)
+    filtered = trk.copy()
     roll_med = np.full(t_len, np.nan, dtype=np.float64)
     roll_scale = np.full(t_len, np.nan, dtype=np.float64)
     robust_z = np.full(t_len, np.nan, dtype=np.float64)
     outlier_mask = np.zeros(t_len, dtype=bool)
-    source = filtered if recursive_clean else track
+    w_i = int(window)
+    off = 1 if exclude_current else 0
 
-    for t in range(t_len):
+    if recursive_clean or t_len < w_i + off:
+        source = filtered if recursive_clean else trk
+        for t in range(t_len):
+            stop = t if exclude_current else (t + 1)
+            lo = max(0, stop - w_i)
+            if stop - lo < req:
+                continue
+            xt = float(trk[t])
+            if not math.isfinite(xt):
+                continue
+            hist = source[lo:stop]
+            fin = hist[np.isfinite(hist)]
+            if int(fin.size) < req:
+                continue
+            _apply_hampel_scalar_point(
+                t,
+                xt,
+                fin,
+                n_sigma=n_sigma,
+                quarantine_mode=quarantine_mode,
+                soft_slack=soft_slack,
+                scale_floor=scale_floor,
+                filtered=filtered,
+                roll_med=roll_med,
+                roll_scale=roll_scale,
+                robust_z=robust_z,
+                outlier_mask=outlier_mask,
+            )
+        return filtered, roll_med, roll_scale, robust_z, outlier_mask
+
+    # 1. Warmup prefix (window size < w_i): strictly one-sided exact scalar path.
+    start_full = w_i if exclude_current else (w_i - 1)
+    first_t = req if exclude_current else (req - 1)
+    for t in range(first_t, min(start_full, t_len)):
         stop = t if exclude_current else (t + 1)
-        lo = max(0, stop - int(window))
-        if stop - lo < req:
-            continue
-        xt = float(track[t])
+        xt = float(trk[t])
         if not math.isfinite(xt):
             continue
-        hist = source[lo:stop]
+        hist = trk[:stop]
         fin = hist[np.isfinite(hist)]
         if int(fin.size) < req:
             continue
-        med, sig = _robust_scale_1d_fp64(fin, scale_floor=scale_floor)
-        roll_med[t] = med
-        roll_scale[t] = sig
-        z_val = (xt - med) / sig
-        robust_z[t] = z_val
-        if abs(z_val) > n_sigma:
-            outlier_mask[t] = True
-            if quarantine_mode == "median":
-                filtered[t] = med
-            elif quarantine_mode == "nan":
-                filtered[t] = float("nan")
-            else:
-                sign = 1.0 if z_val > 0.0 else -1.0
-                excess = abs(z_val) - n_sigma
-                capped_z = n_sigma + soft_slack * math.tanh(excess / soft_slack)
-                filtered[t] = med + sign * capped_z * sig
+        _apply_hampel_scalar_point(
+            t,
+            xt,
+            fin,
+            n_sigma=n_sigma,
+            quarantine_mode=quarantine_mode,
+            soft_slack=soft_slack,
+            scale_floor=scale_floor,
+            filtered=filtered,
+            roll_med=roll_med,
+            roll_scale=roll_scale,
+            robust_z=robust_z,
+            outlier_mask=outlier_mask,
+        )
+
+    # 2. Full-window interior [start_full, t_len): fast vectorized 0-ULP median/MAD on
+    #    contiguous all-finite runs with dyadic track prescaling & exact per-row fallback
+    #    for zero-MAD / tiny-scale / NaN-touching windows.
+    src_full = trk[:-1] if exclude_current else trk
+    src_fin = np.isfinite(src_full)
+
+    def _process_finite_run(r_lo: int, r_hi: int) -> None:
+        seg = src_full[r_lo:r_hi]
+        n_win = (r_hi - r_lo) - w_i + 1
+        t_start = r_lo + w_i - 1 + off
+        t_end = t_start + n_win
+        if t_end > t_len:
+            n_win = t_len - t_start
+            t_end = t_len
+            if n_win <= 0:
+                return
+            seg = src_full[r_lo : r_lo + n_win + w_i - 1]
+
+        seg_max = float(np.max(np.abs(seg)))
+        if seg_max == 0.0:
+            t_vals = trk[t_start:t_end]
+            t_ok = np.isfinite(t_vals)
+            roll_med[t_start:t_end] = np.where(t_ok, 0.0, np.nan)
+            roll_scale[t_start:t_end] = np.where(t_ok, scale_floor, np.nan)
+            with np.errstate(over="ignore", invalid="ignore"):
+                zv = np.where(t_ok, t_vals / scale_floor, np.nan)
+            robust_z[t_start:t_end] = zv
+            out_local = np.flatnonzero(t_ok & (np.abs(zv) > n_sigma))
+            for k in out_local.tolist():
+                tk = t_start + k
+                outlier_mask[tk] = True
+                if quarantine_mode == "median":
+                    filtered[tk] = 0.0
+                elif quarantine_mode == "nan":
+                    filtered[tk] = float("nan")
+                else:
+                    zk = float(zv[k])
+                    sign = 1.0 if zk > 0.0 else -1.0
+                    cz = n_sigma + soft_slack * math.tanh((abs(zk) - n_sigma) / soft_slack)
+                    filtered[tk] = sign * cz * scale_floor
+            return
+
+        # Dyadically prescale the entire run when outside the safe normal FP64 envelope so even
+        # 1e-12 or 1e+250 matrices execute on the full vectorized fast path with 0 ULP error.
+        if seg_max < 0.5 or seg_max > 1e150:
+            _, run_exp = math.frexp(seg_max)
+            seg_work = _rescale_power_of_two_fp64(seg, -run_exp)
+            safe_thresh = max(
+                _dyadic_scale_floor_in_unit_frame(run_exp, scale_floor),
+                scale_floor if run_exp < 0 else _HAMPEL_UNIT_DUST_FLOOR,
+                1e-150,
+            )
+            prescaled = True
+        else:
+            run_exp = 0
+            seg_work = seg
+            safe_thresh = max(scale_floor, seg_max * (_HAMPEL_UNIT_DUST_FLOOR * 2.0), 1e-150)
+            prescaled = False
+
+        med_w, sig_w = _rolling_med_mad_all_finite_1d(seg_work, w_i)
+        need_fb = sig_w <= safe_thresh
+        t_vals = trk[t_start:t_end]
+        t_ok = np.isfinite(t_vals) if exclude_current else np.ones(n_win, dtype=bool)
+        fast_ok = t_ok & (~need_fb)
+
+        if prescaled:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                med_u = _rescale_power_of_two_fp64(med_w, run_exp)
+                sig_u = np.maximum(
+                    _rescale_power_of_two_fp64(sig_w, run_exp), _SMALLEST_SUBNORMAL_F64
+                )
+                t_work = _rescale_power_of_two_fp64(t_vals, -run_exp)
+        else:
+            med_u = med_w
+            sig_u = sig_w
+            t_work = t_vals
+
+        if bool(np.all(fast_ok)):
+            roll_med[t_start:t_end] = med_u
+            roll_scale[t_start:t_end] = sig_u
+            with np.errstate(over="ignore", invalid="ignore"):
+                zv = (t_work - med_w) / sig_w
+            robust_z[t_start:t_end] = zv
+            out_local = np.flatnonzero(np.abs(zv) > n_sigma)
+            if out_local.size > 0:
+                outlier_mask[t_start + out_local] = True
+                if quarantine_mode == "median":
+                    filtered[t_start + out_local] = med_u[out_local]
+                elif quarantine_mode == "nan":
+                    filtered[t_start + out_local] = float("nan")
+                else:
+                    for k in out_local.tolist():
+                        zk = float(zv[k])
+                        sign = 1.0 if zk > 0.0 else -1.0
+                        cz = n_sigma + soft_slack * math.tanh((abs(zk) - n_sigma) / soft_slack)
+                        val_w = float(med_w[k]) + sign * cz * float(sig_w[k])
+                        filtered[t_start + k] = (
+                            _ldexp_scalar_safe_fp64(val_w, run_exp) if prescaled else val_w
+                        )
+            return
+
+        if bool(np.any(fast_ok)):
+            fi = np.flatnonzero(fast_ok)
+            tf = t_start + fi
+            roll_med[tf] = med_u[fi]
+            roll_scale[tf] = sig_u[fi]
+            with np.errstate(over="ignore", invalid="ignore"):
+                zv_f = (t_work[fi] - med_w[fi]) / sig_w[fi]
+            robust_z[tf] = zv_f
+            out_sub = np.flatnonzero(np.abs(zv_f) > n_sigma)
+            if out_sub.size > 0:
+                oi = fi[out_sub]
+                to = t_start + oi
+                outlier_mask[to] = True
+                if quarantine_mode == "median":
+                    filtered[to] = med_u[oi]
+                elif quarantine_mode == "nan":
+                    filtered[to] = float("nan")
+                else:
+                    for idx_s, k in zip(out_sub.tolist(), oi.tolist(), strict=True):
+                        zk = float(zv_f[idx_s])
+                        sign = 1.0 if zk > 0.0 else -1.0
+                        cz = n_sigma + soft_slack * math.tanh((abs(zk) - n_sigma) / soft_slack)
+                        val_w = float(med_w[k]) + sign * cz * float(sig_w[k])
+                        filtered[t_start + k] = (
+                            _ldexp_scalar_safe_fp64(val_w, run_exp) if prescaled else val_w
+                        )
+
+        fb_idx = np.flatnonzero(t_ok & need_fb)
+        for k in fb_idx.tolist():
+            tk = t_start + k
+            lo_k = r_lo + k
+            _apply_hampel_scalar_point(
+                tk,
+                float(trk[tk]),
+                src_full[lo_k : lo_k + w_i],
+                n_sigma=n_sigma,
+                quarantine_mode=quarantine_mode,
+                soft_slack=soft_slack,
+                scale_floor=scale_floor,
+                filtered=filtered,
+                roll_med=roll_med,
+                roll_scale=roll_scale,
+                robust_z=robust_z,
+                outlier_mask=outlier_mask,
+            )
+
+    if bool(np.all(src_fin)):
+        _process_finite_run(0, int(src_full.size))
+        return filtered, roll_med, roll_scale, robust_z, outlier_mask
+
+    # Partial non-finite track: vectorize every contiguous all-finite run >= w_i and
+    # evaluate only NaN/Inf-touching windows via exact scalar helper (never pass NaN to ndimage).
+    bad_pos = np.flatnonzero(~src_fin)
+    bounds = np.concatenate(([-1], bad_pos, [int(src_full.size)]))
+    handled = np.zeros(t_len, dtype=bool)
+    for b_i in range(int(bounds.size) - 1):
+        r_lo = int(bounds[b_i]) + 1
+        r_hi = int(bounds[b_i + 1])
+        if r_hi - r_lo >= w_i:
+            _process_finite_run(r_lo, r_hi)
+            ts = r_lo + w_i - 1 + off
+            te = min(t_len, r_hi + off)
+            handled[ts:te] = True
+
+    rem_idx = np.flatnonzero(~handled[start_full:]) + start_full
+    for t in rem_idx.tolist():
+        xt = float(trk[t])
+        if not math.isfinite(xt):
+            continue
+        stop = t if exclude_current else (t + 1)
+        hist = trk[stop - w_i : stop]
+        fin = hist[np.isfinite(hist)]
+        if int(fin.size) < req:
+            continue
+        _apply_hampel_scalar_point(
+            t,
+            xt,
+            fin,
+            n_sigma=n_sigma,
+            quarantine_mode=quarantine_mode,
+            soft_slack=soft_slack,
+            scale_floor=scale_floor,
+            filtered=filtered,
+            roll_med=roll_med,
+            roll_scale=roll_scale,
+            robust_z=robust_z,
+            outlier_mask=outlier_mask,
+        )
     return filtered, roll_med, roll_scale, robust_z, outlier_mask
 
 
@@ -1870,7 +2292,7 @@ def causal_hampel_mad_filter_fp64(
     When ``asset_ids`` are provided (1D ``[T]`` or 2D ``[T, N]``), Hampel rolling history strictly
     resets whenever an asset identity changes so a replacement asset NEVER inherits prior history.
     """
-    arr = np.asarray(series, dtype=np.float64)
+    arr = _as_strict_float64_np(series, "series")
     if arr.ndim not in (1, 2):
         raise ValueError(f"Expected 1D [T] or 2D [T, N] array, got shape {arr.shape}")
     int64_min = int(np.iinfo(np.int64).min)
@@ -2044,7 +2466,7 @@ def centered_hampel_positive_control_leaky_fp64(
     verify that the leak detector genuinely flags two-sided centered filters as FAIL.
     MUST NEVER be used in production pipelines.
     """
-    arr = np.asarray(series, dtype=np.float64).ravel()
+    arr = _as_strict_float64_np(series, "series").ravel()
     t_len = int(arr.size)
     out = arr.copy()
     for t in range(t_len):
@@ -2075,7 +2497,7 @@ def detect_stale_quotes_and_flatlines_causal_fp64(
     Marks bar ``t`` as stale whenever price has remained unchanged (within ``abs_tol + rel_tol *
     |p_{t-1}|``) for at least ``min_stale_run`` consecutive steps (or unchanged with zero volume).
     """
-    arr = np.asarray(prices, dtype=np.float64)
+    arr = _as_strict_float64_np(prices, "prices")
     if arr.ndim not in (1, 2):
         raise ValueError(f"Expected 1D [T] or 2D [T, N], got shape {arr.shape}")
     if min_stale_run < 1:
@@ -2086,7 +2508,7 @@ def detect_stale_quotes_and_flatlines_causal_fp64(
     t_len, n_cols = p2d.shape
     v2d: np.ndarray | None = None
     if volume is not None:
-        v_raw = np.asarray(volume, dtype=np.float64)
+        v_raw = _as_strict_float64_np(volume, "volume")
         v2d = v_raw[:, None] if squeeze else v_raw
         if v2d.shape != p2d.shape:
             raise ValueError(f"volume shape {v2d.shape} != prices shape {p2d.shape}")
@@ -2136,7 +2558,7 @@ def estimate_roll_bid_ask_bounce_causal_fp64(
     - ``bounce_half_spread = sqrt(max(0, -gamma_1))``
     - ``noise_variance_share = min(1, 2 * max(0, -gamma_1) / gamma_0)``
     """
-    arr = np.asarray(prices_or_returns, dtype=np.float64)
+    arr = _as_strict_float64_np(prices_or_returns, "prices_or_returns")
     if arr.ndim not in (1, 2):
         raise ValueError(f"Expected 1D [T] or 2D [T, N], got shape {arr.shape}")
     if window < 4:
@@ -2227,7 +2649,7 @@ def newey_west_hac_mean_test_fp64(
 
     Returns ``(mean, std, hac_se, hac_t_stat, hac_p_value)``.
     """
-    raw = np.asarray(series, dtype=np.float64).ravel()
+    raw = _as_strict_float64_np(series, "series").ravel()
     x = raw[np.isfinite(raw)]
     m = int(x.size)
     if m < 3:
@@ -2267,7 +2689,7 @@ def newey_west_hac_mean_test_fp64(
 
 def _benjamini_hochberg_fdr(p_values: np.ndarray) -> np.ndarray:
     """Compute Benjamini-Hochberg adjusted q-values preserving input order."""
-    p = np.asarray(p_values, dtype=np.float64).ravel()
+    p = _as_strict_float64_np(p_values, "p_values").ravel()
     m = int(p.size)
     if m == 0:
         return np.empty(0, dtype=np.float64)
@@ -2620,17 +3042,17 @@ class FeaturePurityGateV15:
         n_features: int,
     ) -> np.ndarray:
         """Mutate ``raw_inputs`` strictly for ``t > split_idx`` and measure drift on past."""
-        raw = np.asarray(raw_inputs, dtype=np.float64)
+        raw = _as_strict_float64_np(raw_inputs, "raw_inputs")
         if raw.shape[0] <= split_idx + 1:
             raise ValueError(
                 f"raw_inputs length {raw.shape[0]} must be > split_idx + 1 ({split_idx + 1}) "
                 "for future-mutation leakage probe"
             )
-        base_out = np.asarray(feature_builder(raw.copy()), dtype=np.float64)
+        base_out = _as_strict_float64_np(feature_builder(raw.copy()), "feature_builder(raw)")
         mut_raw = raw.copy()
         # Deterministic large adversarial shock strictly in the future t > split_idx
         mut_raw[split_idx + 1 :] = mut_raw[split_idx + 1 :] * (-17.3) + 1337.0
-        mut_out = np.asarray(feature_builder(mut_raw), dtype=np.float64)
+        mut_out = _as_strict_float64_np(feature_builder(mut_raw), "feature_builder(mut_raw)")
         if base_out.shape != mut_out.shape or base_out.shape[-1] != n_features:
             raise ValueError(
                 f"feature_builder output shape mismatch: base={base_out.shape}, "
@@ -2685,8 +3107,8 @@ class FeaturePurityGateV15:
             raise TypeError(
                 f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}"
             )
-        x = np.asarray(features, dtype=np.float64)
-        y = np.asarray(targets, dtype=np.float64)
+        x = _as_strict_float64_np(features, "features")
+        y = _as_strict_float64_np(targets, "targets")
         sess = _as_strict_signed_int64_np(session_ids, "session_ids")
 
         if x.ndim == 2:
@@ -2760,6 +3182,10 @@ class FeaturePurityGateV15:
 
         # Build ERA_ABSENT exclusion mask (honest pre-1992 / pre-2000 structural absence!)
         if presence_i8 is not None:
+            if isinstance(presence_i8, np.ma.MaskedArray):
+                raise TypeError(
+                    "presence_i8 cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+                )
             pres = np.asarray(presence_i8, dtype=np.int8)
             if is_3d:
                 if pres.shape == (n_t, n_assets):
@@ -3145,7 +3571,7 @@ class FeaturePurityGateV15:
         """
         if self._last_result is None:
             raise RuntimeError("FeaturePurityGateV15.evaluate() must be called before transform()")
-        arr = np.asarray(features, dtype=np.float64)
+        arr = _as_strict_float64_np(features, "features")
         if arr.shape[-1] != self._last_result.n_candidates:
             raise ValueError(
                 f"Expected last dim {self._last_result.n_candidates}, got shape {arr.shape}"
@@ -3297,7 +3723,9 @@ def _compute_canonical_evidence_sha256(
         "source_data_sha256": str(source_data_sha256).strip().lower(),
         "evidence_source": str(evidence_source),
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -3482,19 +3910,24 @@ def _compute_max_offdiag_corr_fp64(mat_2d: np.ndarray) -> float:
 
 
 def _extract_strict_scalar_int(value: Any, name: str) -> int:
-    """Extract a strict scalar signed int64 (rejects bool, float, non-scalar, uint64 > max)."""
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be int, not bool")
+    """Extract a strict scalar signed int64 (rejects bool, timedelta64, datetime64, float)."""
+    if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be int, not {type(value).__name__}")
+    if isinstance(value, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
     if isinstance(value, np.ndarray):
         if value.size != 1 or value.ndim > 1:
             raise ValueError(f"{name} must be a scalar integer, got array shape {value.shape}")
-        if value.dtype == np.bool_ or not np.issubdtype(value.dtype, np.integer):
-            raise TypeError(f"{name} must have integer dtype (not bool/float), got {value.dtype}")
+        if value.dtype.kind not in ("i", "u"):
+            raise TypeError(
+                f"{name} must have integer dtype (not bool/float/timedelta/datetime), "
+                f"got {value.dtype}"
+            )
         if value.dtype == np.uint64 and int(value.reshape(-1)[0]) > np.iinfo(np.int64).max:
             raise ValueError(f"{name} uint64 value exceeds signed int64 max")
         return int(value.reshape(-1)[0])
-    if isinstance(value, np.bool_):
-        raise TypeError(f"{name} must be int, not bool")
     if isinstance(value, (int, np.integer)):
         v = int(value)
         if v > np.iinfo(np.int64).max or v < np.iinfo(np.int64).min:
@@ -3592,7 +4025,7 @@ def compute_empirical_evidence_from_arrays(
         )
     _, canon_h = _normalize_canonical_horizon_code_12(horizon_code)
 
-    arr = np.asarray(features, dtype=np.float64)
+    arr = _as_strict_float64_np(features, "features")
     if arr.ndim not in (2, 3):
         raise ValueError(f"features must be 2D [T, F] or 3D [T, N, F], got shape {arr.shape}")
     t_len = int(arr.shape[0])
@@ -4269,7 +4702,8 @@ class DualDatasetPatternCoverageMatrix:
             if ent.evidence_status == CoverageEvidenceStatus.EMPIRICAL_VERIFIED:
                 n_emp += 1
                 ev = ent.empirical_evidence
-                assert ev is not None
+                if ev is None:
+                    raise RuntimeError(f"EMPIRICAL_VERIFIED entry {key} missing empirical_evidence")
                 if not ev.is_verifier_authenticated(expected_key=key):
                     empirical_violations.append(
                         f"Unauthenticated or tampered empirical evidence on {key}"
@@ -4396,7 +4830,9 @@ class DualDatasetPatternCoverageMatrix:
             for e in self.entries
         ]
         schema_sha = hashlib.sha256(
-            json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                canonical_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
         ).hexdigest()
 
         all_cells_empirical = len(self.entries) > 0 and n_emp == len(self.entries)
@@ -4578,7 +5014,7 @@ def verify_empirical_coverage(
                         f"NPZ archive {npz_file} for {norm_key} must contain "
                         "'features', 'timestamps_ns', and explicit 'label_avail_ts_ns'"
                     )
-                feats = np.asarray(data["features"], dtype=np.float64)
+                feats = _as_strict_float64_np(data["features"], "features")
                 ts_ns = _validate_int64_array_strict(data["timestamps_ns"], "timestamps_ns")
                 lbl_ns = _validate_int64_array_strict(
                     data["label_avail_ts_ns"], "label_avail_ts_ns"
@@ -4870,7 +5306,7 @@ class ZeroNoisePurifierPipelineV15:
         asset_ids_3d: np.ndarray | None = None,
     ) -> np.ndarray:
         """Apply causal stages respecting per-asset identity boundaries & resets for 2D or 3D."""
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_strict_float64_np(x, "x")
         if arr.ndim == 2:
             if asset_ids_2d is None:
                 return self._apply_single_track_causal_stages(arr, ffd_orders)
@@ -4922,7 +5358,7 @@ class ZeroNoisePurifierPipelineV15:
             raise TypeError(
                 f"allow_pre_1926 must be strict bool, got {type(allow_pre_1926).__name__}"
             )
-        arr = np.asarray(features, dtype=np.float64)
+        arr = _as_strict_float64_np(features, "features")
         sess = _validate_int64_array_strict(session_ids, "session_ids")
         asset_ids_2d, asset_ids_3d = _validate_chronological_and_identity_order(
             arr,
@@ -5028,7 +5464,7 @@ class ZeroNoisePurifierPipelineV15:
             raise RuntimeError(
                 "ZeroNoisePurifierPipelineV15.fit_purged() must be called before transform_causal()"
             )
-        arr = np.asarray(features, dtype=np.float64)
+        arr = _as_strict_float64_np(features, "features")
         asset_ids_2d, asset_ids_3d = _validate_chronological_and_identity_order(
             arr,
             session_ids=session_ids,
@@ -5065,7 +5501,7 @@ class ZeroNoisePurifierPipelineV15:
                 "ZeroNoisePurifierPipelineV15.fit_purged() must be called before "
                 "transform_causal_with_tags()"
             )
-        arr = np.asarray(features, dtype=np.float64)
+        arr = _as_strict_float64_np(features, "features")
         asset_ids_2d, asset_ids_3d = _validate_chronological_and_identity_order(
             arr,
             session_ids=session_ids,

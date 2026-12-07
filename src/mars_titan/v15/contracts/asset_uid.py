@@ -30,8 +30,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import struct
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +42,33 @@ from typing import Any
 import numpy as np
 
 from mars_titan.v15.contracts.types import PADDING_ASSET_UID, InstrumentType, MarketId
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    """Best-effort POSIX directory fsync after atomic ``os.replace``."""
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _sha256_path(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 
 __all__ = [
     "ASSET_UID_MASK_62",
@@ -192,7 +221,10 @@ def compute_asset_uid(
     )
     digest_8 = hashlib.blake2b(preimage, digest_size=8, key=b"", salt=b"", person=b"").digest()
     uid = struct.unpack("<Q", digest_8)[0] & ASSET_UID_MASK_62
-    assert uid != PADDING_ASSET_UID
+    if uid == PADDING_ASSET_UID:
+        raise RuntimeError(
+            "compute_asset_uid invariant violated: uid collided with PADDING_ASSET_UID"
+        )
     return int(uid)
 
 
@@ -386,11 +418,11 @@ def resolve_v11_spot_symbols(
     if v11_manifest_path is not None:
         mp = Path(v11_manifest_path)
         if mp.is_file():
-            v11_man = json.loads(mp.read_text(encoding="utf-8"))
+            v11_man = json.loads(
+                mp.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+            )
             syms = frozenset(
-                str(s).strip().upper()
-                for s in (v11_man.get("symbol_coverage") or {}).keys()
-                if s
+                str(s).strip().upper() for s in (v11_man.get("symbol_coverage") or {}).keys() if s
             )
             return syms, None
     return frozenset(), None
@@ -608,21 +640,46 @@ class AssetRegistryV15:
         return rows
 
     def save_json(self, path: Path | str) -> Path:
-        """Persist canonical descriptor registry to JSON for cross-producer identity sharing."""
+        """Persist canonical descriptor registry to JSON atomically (O_EXCL|O_NOFOLLOW)."""
         out_p = Path(path)
+        if out_p.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {out_p}")
         payload = {
             "schema_version": "v15.asset_descriptor_registry.1",
             "n_records": len(self._by_uid),
             "records": self.to_records_payload(),
         }
+        data = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+        expected_sha = hashlib.sha256(data).hexdigest()
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp = out_p.with_name(f".{out_p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if _sha256_path(tmp) != expected_sha:
+                raise OSError(f"Pre-replace SHA-256 verification failed for {tmp}")
+            if out_p.is_symlink():
+                raise PermissionError(f"Refusing to overwrite symlink destination: {out_p}")
+            os.replace(tmp, out_p)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        _fsync_dir_best_effort(out_p.parent)
         return out_p
 
     @classmethod
     def load_json(cls, path: Path | str) -> AssetRegistryV15:
         """Load persisted descriptor registry and re-verify every preimage & UID byte-for-byte."""
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(
+            Path(path).read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
         reg = cls()
         for row in raw.get("records", []):
             desc = build_canonical_asset_descriptor(
@@ -781,8 +838,10 @@ def extract_canonical_crypto_listing_dates_from_store(
     man_p = c_store / "manifest.json"
     if not (man_p.is_file() and c_tks_p.is_file()):
         return {}
-    cry_tickers: list[str] = json.loads(c_tks_p.read_text(encoding="utf-8"))
-    man = json.loads(man_p.read_text(encoding="utf-8"))
+    cry_tickers: list[str] = json.loads(
+        c_tks_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+    )
+    man = json.loads(man_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     sessions = np.asarray(man.get("sessions") or [], dtype=np.int64).reshape(-1, 4)
     if sessions.size == 0 or not cry_tickers:
         return {}
@@ -906,9 +965,16 @@ def audit_v14_century_crypto_collisions(
     mkt = str(market).strip().upper()
     cen_dir = root / "store" / mkt / "century"
     mod_dir = root / "store" / mkt / "modern"
-    tickers: list[str] = json.loads((root / "grid" / mkt / "tickers.json").read_text("utf-8"))
-    man_cen: dict[str, Any] = json.loads((cen_dir / "manifest.json").read_text("utf-8"))
-    man_mod: dict[str, Any] = json.loads((mod_dir / "manifest.json").read_text("utf-8"))
+    tickers: list[str] = json.loads(
+        (root / "grid" / mkt / "tickers.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    man_cen: dict[str, Any] = json.loads(
+        (cen_dir / "manifest.json").read_text("utf-8"), parse_constant=_reject_json_constant
+    )
+    man_mod: dict[str, Any] = json.loads(
+        (mod_dir / "manifest.json").read_text("utf-8"), parse_constant=_reject_json_constant
+    )
 
     # Auto-discover sibling binance_vision & v11 manifest read-only for exact CRYPTO_PERP typing
     bv_dir = (

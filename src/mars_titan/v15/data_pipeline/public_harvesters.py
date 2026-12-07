@@ -26,14 +26,20 @@ import calendar
 import datetime as dt
 import hashlib
 import io
+import ipaddress
 import math
 import os
 import re
+import socket
+import struct
 import subprocess
 import threading
 import time
 import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -45,6 +51,7 @@ import numpy as np
 import openpyxl
 import pandas as pd
 import xlrd
+from openpyxl.utils.exceptions import InvalidFileException
 
 SEAL_DATE_ISO: str = "2024-01-01"
 SEAL_TS_NS: int = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
@@ -158,10 +165,9 @@ WB_CMO_FALLBACK_XLSX_URL: str = (
     "74e8be41ceb20fa0da750cda2f6b9e4e-0050012026/related/CMO-Historical-Data-Monthly.xlsx"
 )
 SHILLER_PRIMARY_URL: str = (
-    "https://img1.wsimg.com/blobby/go/"
-    "e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls"
+    "https://img1.wsimg.com/blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls"
 )
-SHILLER_YALE_FALLBACK_URL: str = "http://www.econ.yale.edu/~shiller/data/ie_data.xls"
+SHILLER_YALE_FALLBACK_URL: str = "https://www.econ.yale.edu/~shiller/data/ie_data.xls"
 
 _CHALLENGE_MARKERS: tuple[bytes, ...] = (
     b"cf-chl-",
@@ -282,6 +288,124 @@ def is_challenge_page(body: bytes) -> bool:
 FetchFn = Callable[[str], tuple[int, bytes, str]]
 
 
+_DEFAULT_MAX_FETCH_BYTES: int = 64 * 1024 * 1024
+_DEFAULT_MAX_REDIRECTS: int = 5
+_CURL_MAX_FILESIZE_CLI: int = (1 << 63) - 1
+_SAFE_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_YM_TOKEN_RE = re.compile(r"^\d{4}-\d{2}$")
+_WORLD_BANK_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {
+        "www.worldbank.org",
+        "thedocs.worldbank.org",
+        "pubdocs.worldbank.org",
+        "documents.worldbank.org",
+        "documents1.worldbank.org",
+    }
+)
+
+
+def _fmt_int_safe(val: int) -> str:
+    """Format arbitrarily large ints without tripping CPython ``int_max_str_digits``."""
+    return f"<int bit_length={val.bit_length()}>" if val.bit_length() > 128 else str(val)
+
+
+def _validate_safe_token(token: str, label: str) -> str:
+    """Reject path traversal / query injection / control chars in series IDs & symbols."""
+    if not isinstance(token, str):
+        raise ValueError(f"{label} must be str, got {type(token).__name__}")
+    tok = token.strip()
+    if (
+        not _SAFE_URL_TOKEN_RE.fullmatch(tok)
+        or ".." in tok
+        or tok.startswith((".", "-"))
+        or tok.endswith(".")
+    ):
+        raise ValueError(f"Invalid {label} token rejected: {token!r}")
+    return tok
+
+
+def _validate_public_https_url(url: str, *, allowed_hosts: frozenset[str] | None = None) -> str:
+    """Strictly validate a public HTTPS URL before handing it to ``curl`` (S1-P0-01/CN-P1-02)."""
+    if not isinstance(url, str):
+        raise ValueError(f"URL must be str, got {type(url).__name__}")
+    if not url:
+        raise ValueError("URL must be non-empty")
+    if url.startswith("-"):
+        raise ValueError(f"URL must not start with '-' (CLI option injection rejected): {url!r}")
+    if any(ord(c) < 0x20 or (0x7F <= ord(c) <= 0x9F) or c.isspace() for c in url):
+        raise ValueError("URL must not contain control characters or whitespace")
+    if any(c in "{}[]" for c in url):
+        raise ValueError("URL must not contain curl glob characters ('{}[]')")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Only HTTPS URLs are permitted, got scheme {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL credentials/userinfo are forbidden")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL must include a non-empty hostname")
+    # C12-FIN-P1-1: Fail-closed on ANY non-ASCII hostname/netloc BEFORE hostname/IP checks so
+    # RFC 3490 label separators (U+3002/U+FF0E/U+FF61) and UTS-46 fullwidth labels cannot bypass
+    # SSRF validation when curl/libidn2 normalizes them to ASCII.
+    if not host.isascii() or not parsed.netloc.isascii():
+        raise ValueError(f"Non-ASCII hostname rejected (RFC 3490/UTS-46 SSRF guard): {host!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL port in {url!r}: {exc}") from exc
+    if port is not None and port != 443:
+        raise ValueError(f"Only default HTTPS port 443 is permitted, got explicit port {port}")
+    host_l = host.rstrip(".").lower()
+    if not host_l or host.endswith(".."):
+        raise ValueError(f"Local/internal hostname rejected: {host!r}")
+    if ":" in host_l:
+        try:
+            ipaddress.IPv6Address(host_l)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ASCII hostname rejected: {host!r}") from exc
+    elif (
+        not re.fullmatch(r"[a-z0-9.-]+", host_l)
+        or ".." in host_l
+        or host_l.startswith((".", "-"))
+        or host_l.endswith("-")
+    ):
+        raise ValueError(f"Invalid ASCII hostname rejected: {host!r}")
+    if (
+        host_l == "localhost"
+        or host_l.endswith(".localhost")
+        or host_l.endswith(".local")
+        or host_l.endswith(".internal")
+    ):
+        raise ValueError(f"Local/internal hostname rejected: {host!r}")
+    # Reject non-canonical inet_aton IPv4 literals (e.g. 127.1, 127.0.1, 2130706433,
+    # 0x7f000001, 0177.0.0.1, 0) resolved natively by glibc/curl.
+    try:
+        aton_bytes = socket.inet_aton(host_l)
+    except OSError:
+        aton_bytes = None
+    if aton_bytes is not None:
+        canonical_v4 = str(ipaddress.IPv4Address(aton_bytes))
+        if host_l != canonical_v4:
+            raise ValueError(f"Non-canonical IPv4 literal rejected: {host!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host_l)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"Non-public IP literal rejected: {host!r}")
+    if allowed_hosts is not None and host_l not in allowed_hosts:
+        raise ValueError(f"Hostname {host_l!r} is not in the allowlist")
+    return url
+
+
 def curl_fetch_ipv4(
     url: str,
     *,
@@ -289,67 +413,194 @@ def curl_fetch_ipv4(
     retries: int = 3,
     rate_limiter: HostRateLimiter | None = None,
     expect_html: bool = False,
+    max_bytes: int = _DEFAULT_MAX_FETCH_BYTES,
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> tuple[int, bytes, str]:
-    """Fetch public URL strictly via ``curl -4`` (IPv4 + HTTP/2) with polite retries."""
-    marker = b"\n__V15_HTTP_CODE__:"
-    cmd = [
-        "curl",
-        "-4",
-        "-sSL",
-        "-m",
-        str(timeout),
-        "-w",
-        "\n__V15_HTTP_CODE__:%{http_code}",
-        url,
-    ]
+    """Fetch public HTTPS URL via ``curl -4`` with hop-by-hop validated redirects (no ``-L``)."""
+    _validate_public_https_url(url, allowed_hosts=allowed_hosts)
+    if type(expect_html) is not bool:
+        raise TypeError(f"expect_html must be strict bool, got {type(expect_html).__name__}")
+    if isinstance(max_bytes, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        max_bytes, (int, np.integer)
+    ):
+        raise ValueError(f"max_bytes must be a positive integer, got {type(max_bytes).__name__}")
+    max_bytes_i = int(max_bytes)
+    if max_bytes_i <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {_fmt_int_safe(max_bytes_i)}")
+    if (
+        isinstance(timeout, (bool, np.bool_, np.timedelta64, np.datetime64))
+        or not isinstance(timeout, (int, float, np.integer, np.floating))
+        or (isinstance(timeout, np.floating) and timeout.dtype in (np.float16, np.longdouble))
+    ):
+        raise ValueError(f"timeout must be positive finite, got {type(timeout).__name__}")
+    try:
+        timeout_f = float(timeout)
+    except OverflowError as exc:
+        raise ValueError("timeout overflows finite float64") from exc
+    if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+        raise ValueError(f"timeout must be positive finite, got {timeout_f!r}")
+    if isinstance(retries, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        retries, (int, np.integer)
+    ):
+        raise ValueError(f"retries must be a non-negative integer, got {type(retries).__name__}")
+    retries_i = int(retries)
+    if retries_i < 0:
+        raise ValueError(f"retries must be a non-negative integer, got {_fmt_int_safe(retries_i)}")
+    if isinstance(max_redirects, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        max_redirects, (int, np.integer)
+    ):
+        raise ValueError(
+            f"max_redirects must be a non-negative integer, got {type(max_redirects).__name__}"
+        )
+    max_redirects_i = int(max_redirects)
+    if max_redirects_i < 0 or max_redirects_i > 50:
+        raise ValueError(f"max_redirects must be in [0, 50], got {_fmt_int_safe(max_redirects_i)}")
+
+    code_marker = b"\n__V15_HTTP_CODE__:"
+    redir_marker = b"\n__V15_REDIR_URL__:"
+    eff_marker = b"\n__V15_EFF_URL__:"
+    write_out = (
+        "\n__V15_HTTP_CODE__:%{http_code}"
+        "\n__V15_REDIR_URL__:%{redirect_url}"
+        "\n__V15_EFF_URL__:%{url_effective}"
+    )
+    cli_max_filesize = str(min(max_bytes_i, _CURL_MAX_FILESIZE_CLI))
+    cli_timeout = str(timeout_f)
     last_code = 0
     last_err = ""
-    for attempt in range(retries + 1):
-        if rate_limiter is not None:
-            rate_limiter.wait(url)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
-        except subprocess.TimeoutExpired:
-            last_code = 0
-            last_err = "timeout"
-            if attempt < retries:
-                time.sleep(min(1.5 * (2**attempt), 12.0))
-            continue
-
-        raw = proc.stdout
-        if marker in raw:
-            body, code_raw = raw.rsplit(marker, 1)
+    for attempt in range(retries_i + 1):
+        cur_url = url
+        transient_fail = False
+        for _hop in range(max_redirects_i + 1):
+            _validate_public_https_url(cur_url, allowed_hosts=allowed_hosts)
+            if rate_limiter is not None:
+                rate_limiter.wait(cur_url)
+            # Deliberately NO -L: re-validate every 3xx redirect hop before curl dials it.
+            cmd = [
+                "curl",
+                "-4",
+                "-sS",
+                "-g",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--max-filesize",
+                cli_max_filesize,
+                "-m",
+                cli_timeout,
+                "-w",
+                write_out,
+                "--",
+                cur_url,
+            ]
             try:
-                code = int(code_raw.strip())
-            except ValueError:
+                proc = subprocess.run(cmd, capture_output=True, timeout=timeout_f + 10.0)
+            except subprocess.TimeoutExpired:
+                last_code = 0
+                last_err = "timeout"
+                transient_fail = True
+                break
+
+            raw = proc.stdout
+            redir_url = ""
+            if code_marker in raw and redir_marker in raw and eff_marker in raw:
+                body, tail = raw.rsplit(code_marker, 1)
+                code_part, rest = tail.split(redir_marker, 1)
+                redir_part, eff_part = rest.split(eff_marker, 1)
+                try:
+                    code = int(code_part.strip())
+                except ValueError:
+                    code = 0
+                redir_url = redir_part.decode("utf-8", "replace").strip()
+                eff_url = eff_part.decode("utf-8", "replace").strip()
+                if eff_url:
+                    _validate_public_https_url(eff_url, allowed_hosts=allowed_hosts)
+            elif code_marker in raw:
+                body, code_raw = raw.rsplit(code_marker, 1)
+                try:
+                    code = int(code_raw.strip())
+                except ValueError:
+                    code = 0
+            else:
+                body = raw
                 code = 0
-        else:
-            body = raw
-            code = 0
 
-        if not expect_html and is_challenge_page(body):
-            return 403, b"", "blocked_by_challenge"
+            if len(body) > max_bytes_i:
+                return 413, b"", f"response_exceeds_max_bytes:{_fmt_int_safe(max_bytes_i)}"
 
-        if code == 200 and proc.returncode == 0:
-            return 200, body, ""
-        if code in (400, 401, 403, 404, 410):
-            return code, b"", proc.stderr.decode("utf-8", "replace").strip() or f"http_{code}"
+            if code in (301, 302, 303, 307, 308):
+                if proc.returncode != 0:
+                    last_code = code
+                    stderr_txt = proc.stderr.decode("utf-8", "replace").strip()
+                    last_err = stderr_txt or f"redirect_rc_{proc.returncode}"
+                    transient_fail = True
+                    break
+                if not redir_url:
+                    return code, b"", "redirect_missing_location"
+                if _hop >= max_redirects_i:
+                    return code, b"", f"too_many_redirects:{max_redirects_i}"
+                next_url = urllib.parse.urljoin(cur_url, redir_url)
+                _validate_public_https_url(next_url, allowed_hosts=allowed_hosts)
+                cur_url = next_url
+                continue
 
-        last_code = code
-        stderr_txt = proc.stderr.decode("utf-8", "replace").strip()
-        last_err = stderr_txt or f"http_{code}_rc_{proc.returncode}"
-        if attempt < retries:
+            if not expect_html and is_challenge_page(body):
+                return 403, b"", "blocked_by_challenge"
+
+            if code == 200 and proc.returncode == 0:
+                return 200, body, ""
+            if code in (400, 401, 403, 404, 410):
+                return code, b"", proc.stderr.decode("utf-8", "replace").strip() or f"http_{code}"
+
+            last_code = code
+            stderr_txt = proc.stderr.decode("utf-8", "replace").strip()
+            last_err = stderr_txt or f"http_{code}_rc_{proc.returncode}"
+            transient_fail = True
+            break
+        if transient_fail and attempt < retries_i:
             time.sleep(min(1.5 * (2**attempt), 12.0))
     return last_code, b"", last_err
 
 
+def _fsync_dir_best_effort(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def write_parquet_atomic(df: pd.DataFrame, path: Path) -> tuple[str, int]:
-    """Write zstd-compressed Parquet atomically and return ``(sha256, size_bytes)``."""
+    """Write zstd-compressed Parquet atomically via ``O_EXCL|O_NOFOLLOW`` + pre-replace hash."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    df.to_parquet(tmp, index=False, compression="zstd")
-    os.replace(tmp, path)
-    return sha256_file(path), int(path.stat().st_size)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                df.to_parquet(fh, index=False, compression="zstd")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            raise
+        digest = sha256_file(tmp)
+        size_b = int(tmp.stat().st_size)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return digest, size_b
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +757,10 @@ def compute_shiller_cape_avail_date(obs_year: int, obs_month: int, lag_months: i
     obs_end = month_end_date(obs_year, obs_month)
     min_days = max(SHILLER_MIN_PIT_LAG_DAYS, 30 * int(lag_months))
     avail = obs_end + dt.timedelta(days=min_days)
-    assert (avail - obs_end).days >= SHILLER_MIN_PIT_LAG_DAYS
+    if (avail - obs_end).days < SHILLER_MIN_PIT_LAG_DAYS:
+        raise RuntimeError(
+            f"Shiller CAPE PIT lag violation: {(avail - obs_end).days} < {SHILLER_MIN_PIT_LAG_DAYS}"
+        )
     return avail
 
 
@@ -573,9 +827,7 @@ def assert_mode_a_sealed(
         max_v = int(arr_i64.max())
         min_v = int(arr_i64.min())
         if max_v >= seal_ts_ns:
-            raise SealViolationError(
-                f"Mode A seal violated on {tcol}: max={max_v} >= {seal_ts_ns}"
-            )
+            raise SealViolationError(f"Mode A seal violated on {tcol}: max={max_v} >= {seal_ts_ns}")
         if min_v < min_valid_ns:
             raise SealViolationError(
                 f"Mode A seal violated on {tcol}: invalid sentinel/clock min={min_v} "
@@ -624,12 +876,8 @@ def assert_mode_a_sealed(
         od_fmt = od_s.str.match(r"^\d{4}-\d{2}-\d{2}$")
         if bool(od_fmt.any()):
             od_valid = od_s[od_fmt]
-            od_day_arr = np.array(
-                [_iso_to_epoch_day(d) for d in od_valid.tolist()], dtype=np.int64
-            )
-            av_day_sub = (
-                df.loc[od_valid.index, avail_col].to_numpy(dtype=np.int64) // _NS_PER_DAY
-            )
+            od_day_arr = np.array([_iso_to_epoch_day(d) for d in od_valid.tolist()], dtype=np.int64)
+            av_day_sub = df.loc[od_valid.index, avail_col].to_numpy(dtype=np.int64) // _NS_PER_DAY
             bad_obs_av = av_day_sub < od_day_arr
             if bool(bad_obs_av.any()):
                 raise SealViolationError(
@@ -799,17 +1047,28 @@ def harvest_world_bank_gold(
     rl = rate_limiter or HostRateLimiter(0.25)
 
     def _fetch(u: str, expect_html: bool = False) -> tuple[int, bytes, str]:
+        _validate_public_https_url(u, allowed_hosts=_WORLD_BANK_ALLOWED_HOSTS)
         if fetch_fn is not None:
             return fetch_fn(u)
-        return curl_fetch_ipv4(u, rate_limiter=rl, expect_html=expect_html)
+        return curl_fetch_ipv4(
+            u,
+            rate_limiter=rl,
+            expect_html=expect_html,
+            allowed_hosts=_WORLD_BANK_ALLOWED_HOSTS,
+        )
 
     xlsx_url = WB_CMO_FALLBACK_XLSX_URL
     code_p, html_bytes, _ = _fetch(WB_CMO_PAGE_URL, expect_html=True)
     if code_p == 200 and html_bytes:
         html_txt = html_bytes.decode("utf-8", "replace")
         found = re.findall(r"https://[^\"'<> ]*CMO-Historical-Data-Monthly\.xlsx", html_txt)
-        if found:
-            xlsx_url = found[0]
+        for cand in found:
+            try:
+                _validate_public_https_url(cand, allowed_hosts=_WORLD_BANK_ALLOWED_HOSTS)
+                xlsx_url = cand
+                break
+            except ValueError:
+                continue
 
     code, body, err = _fetch(xlsx_url, expect_html=False)
     if code != 200 or not body:
@@ -824,7 +1083,20 @@ def harvest_world_bank_gold(
 
     try:
         df = parse_world_bank_pink_sheet_gold(body)
-    except Exception as exc:
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        OSError,
+        EOFError,
+        zipfile.BadZipFile,
+        InvalidFileException,
+        ET.ParseError,
+        UnicodeDecodeError,
+        OverflowError,
+        zlib.error,
+    ) as exc:
         return HarvestRecord(
             group="world_bank",
             series_id="WB_GOLD_USD_OZ",
@@ -964,7 +1236,9 @@ def harvest_fred_series_suite(
     rl = rate_limiter or HostRateLimiter(0.15)
 
     def _one(sid: str) -> HarvestRecord:
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+        sid_safe = _validate_safe_token(sid, "FRED series_id")
+        sid_q = urllib.parse.quote(sid_safe, safe="")
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid_q}"
         code, body, err = (
             fetch_fn(url) if fetch_fn is not None else curl_fetch_ipv4(url, rate_limiter=rl)
         )
@@ -972,22 +1246,22 @@ def harvest_fred_series_suite(
             status = "blocked_by_challenge" if err == "blocked_by_challenge" else "unavailable"
             return HarvestRecord(
                 group="fred",
-                series_id=sid,
+                series_id=sid_safe,
                 status=status,
                 url=url,
                 notes=f"FRED fetch failed (http={code}, err={err})",
             )
-        df = parse_fred_csv(body, sid)
+        df = parse_fred_csv(body, sid_safe)
         if len(df) == 0:
             return HarvestRecord(
                 group="fred",
-                series_id=sid,
+                series_id=sid_safe,
                 status="error",
                 url=url,
                 notes="parsed 0 valid rows",
             )
         notes = ""
-        if sid in ("BAMLH0A0HYM2", "BAMLC0A0CM"):
+        if sid_safe in ("BAMLH0A0HYM2", "BAMLC0A0CM"):
             notes = (
                 "ICE BofA FRED public window exposes rolling ~3-year history "
                 "(honestly documented; full 1986+ credit spread covered by DBAA-DAAA)"
@@ -996,9 +1270,9 @@ def harvest_fred_series_suite(
             df,
             mode_a_root=mode_a_root,
             mode_b_root=mode_b_root,
-            rel_path=f"macro_fred/{sid}.parquet",
+            rel_path=f"macro_fred/{sid_safe}.parquet",
             group="fred",
-            series_id=sid,
+            series_id=sid_safe,
             url=url,
             notes=notes,
             extra={"raw_csv_sha256": sha256_bytes(body)},
@@ -1070,13 +1344,19 @@ def harvest_alfred_pit_vintages(
     unharvested_spec18 = [s for s in ALFRED_SPEC_18_SERIES if s not in set(series_ids)]
 
     for sid in series_ids:
+        sid = _validate_safe_token(sid, "ALFRED series_id")
         vdates = build_alfred_vintage_schedule(sid, today=eff_today)
         frames: list[pd.DataFrame] = []
         n_ok = 0
         missed_dates: list[str] = []
 
         def _fetch_v(vd: str, _sid: str = sid) -> tuple[str, pd.DataFrame | None]:
-            url = f"https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={_sid}&vintage_date={vd}"
+            sid_q = urllib.parse.quote(_sid, safe="")
+            vd_q = urllib.parse.quote(_validate_safe_token(vd, "vintage_date"), safe="")
+            url = (
+                f"https://alfred.stlouisfed.org/graph/alfredgraph.csv"
+                f"?id={sid_q}&vintage_date={vd_q}"
+            )
             code, body, _err = (
                 fetch_fn(url) if fetch_fn is not None else curl_fetch_ipv4(url, rate_limiter=rl)
             )
@@ -1207,9 +1487,7 @@ def parse_cboe_csv(csv_bytes: bytes, symbol: str) -> pd.DataFrame:
 
     # Pass #5 / Pass 1A P0-8: VIX1D live launch was 2023-04-24; prior rows are CBOE back-calculated
     # and MUST carry canonical EraTag.ERA_ABSENT (-1) + LabelAbsentReason.ERA_ABSENT (6)!
-    is_backcalc = [
-        bool(sym_u == "VIX1D" and d < VIX1D_LIVE_INCEPTION_ISO) for d in dates_iso
-    ]
+    is_backcalc = [bool(sym_u == "VIX1D" and d < VIX1D_LIVE_INCEPTION_ISO) for d in dates_iso]
     ret_ts = now_utc_ns()
 
     out = pd.DataFrame(
@@ -1255,8 +1533,9 @@ def harvest_cboe_vol_surface(
     rl = rate_limiter or HostRateLimiter(0.15)
     out: list[HarvestRecord] = []
     for sym in symbols:
-        sym_u = sym.strip().upper()
-        url = f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{sym_u}_History.csv"
+        sym_u = _validate_safe_token(sym, "CBOE symbol").upper()
+        sym_q = urllib.parse.quote(sym_u, safe="")
+        url = f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{sym_q}_History.csv"
         code, body, err = (
             fetch_fn(url) if fetch_fn is not None else curl_fetch_ipv4(url, rate_limiter=rl)
         )
@@ -1370,11 +1649,19 @@ def parse_shiller_ie_xls(xls_bytes: bytes, *, cape_pit_lag_months: int = 4) -> p
         avail_cpi_d = period_end_d + dt.timedelta(days=21)
 
         lag_days = (avail_cape_d - period_end_d).days
-        assert lag_days >= SHILLER_MIN_PIT_LAG_DAYS, f"Shiller PIT lag violation: {lag_days} < 120"
+        if lag_days < SHILLER_MIN_PIT_LAG_DAYS:
+            raise RuntimeError(
+                f"Shiller PIT lag violation: {lag_days} < {SHILLER_MIN_PIT_LAG_DAYS}"
+            )
         # Exact elapsed-nanosecond PIT lag >= 120 * 86400s (P0-7: never 119d 00h 01m!)
         period_end_ts_ns = iso_to_utc_ns(period_end_d.isoformat(), 23, 59)
         avail_ts_ns = period_end_ts_ns + int(lag_days) * 86_400 * 1_000_000_000
-        assert avail_ts_ns - period_end_ts_ns >= SHILLER_MIN_PIT_LAG_DAYS * 86_400 * 1_000_000_000
+        min_lag_ns = SHILLER_MIN_PIT_LAG_DAYS * 86_400 * 1_000_000_000
+        if avail_ts_ns - period_end_ts_ns < min_lag_ns:
+            raise RuntimeError(
+                f"Shiller PIT nanosecond lag violation: "
+                f"{avail_ts_ns - period_end_ts_ns} < {min_lag_ns}"
+            )
 
         rows.append(
             {
@@ -1449,7 +1736,20 @@ def harvest_shiller_ie_data(
 
     try:
         df = parse_shiller_ie_xls(body, cape_pit_lag_months=4)
-    except Exception as exc:
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        OSError,
+        EOFError,
+        xlrd.biffh.XLRDError,
+        zipfile.BadZipFile,
+        struct.error,
+        UnicodeDecodeError,
+        OverflowError,
+        zlib.error,
+    ) as exc:
         return HarvestRecord(
             group="shiller",
             series_id="SHILLER_IE_DATA",
@@ -1568,12 +1868,8 @@ def _parse_binance_spot_1d_zip(zip_bytes: bytes, symbol: str) -> pd.DataFrame:
     ot_ns = ot_ns_all[order_ok]
     ct_ns = ct_ns_all[order_ok]
 
-    obs_dates = [
-        dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ot_ns
-    ]
-    av_dates = [
-        dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ct_ns
-    ]
+    obs_dates = [dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ot_ns]
+    av_dates = [dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ct_ns]
     return pd.DataFrame(
         {
             "symbol": symbol,
@@ -1609,9 +1905,7 @@ def _parse_binance_funding_zip(zip_bytes: bytes, symbol: str) -> pd.DataFrame:
     ct_ms = ct_s.loc[valid].to_numpy(dtype=np.int64)
     fr = fr_s.loc[valid].to_numpy(dtype=np.float64)
     ts_ns = (ct_ms * 1_000_000).astype(np.int64)
-    dates_iso = [
-        dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ts_ns
-    ]
+    dates_iso = [dt.datetime.fromtimestamp(ts / 1e9, tz=dt.UTC).date().isoformat() for ts in ts_ns]
     return pd.DataFrame(
         {
             "symbol": symbol,
@@ -1653,10 +1947,18 @@ def harvest_binance_vision_sample(
     fund_verified = 0
     fund_failed = 0
 
-    for sym in symbols:
-        for ym in months:
+    for sym_raw in symbols:
+        sym = _validate_safe_token(sym_raw, "Binance symbol").upper()
+        sym_q = urllib.parse.quote(sym, safe="")
+        for ym_raw in months:
+            if not isinstance(ym_raw, str) or not _SAFE_YM_TOKEN_RE.fullmatch(ym_raw.strip()):
+                raise ValueError(f"Invalid Binance YYYY-MM token rejected: {ym_raw!r}")
+            ym = ym_raw.strip()
             # 1. Spot daily klines + .CHECKSUM
-            s_url = f"https://data.binance.vision/data/spot/monthly/klines/{sym}/1d/{sym}-1d-{ym}.zip"
+            s_url = (
+                f"https://data.binance.vision/data/spot/monthly/klines/"
+                f"{sym_q}/1d/{sym_q}-1d-{ym}.zip"
+            )
             c_z, b_z, _ = _get(s_url)
             c_c, b_c, _ = _get(s_url + ".CHECKSUM")
             if c_z == 200 and c_c == 200 and b_z and b_c:
@@ -1669,7 +1971,7 @@ def harvest_binance_vision_sample(
             # 2. USD-M perpetual funding rate + .CHECKSUM
             f_url = (
                 f"https://data.binance.vision/data/futures/um/monthly/fundingRate/"
-                f"{sym}/{sym}-fundingRate-{ym}.zip"
+                f"{sym_q}/{sym_q}-fundingRate-{ym}.zip"
             )
             cf_z, bf_z, _ = _get(f_url)
             cf_c, bf_c, _ = _get(f_url + ".CHECKSUM")

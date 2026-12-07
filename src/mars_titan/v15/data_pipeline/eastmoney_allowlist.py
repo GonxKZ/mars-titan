@@ -35,6 +35,8 @@ import datetime as dt
 import hashlib
 import os
 import re
+import unicodedata
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +44,23 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    """Best-effort POSIX directory fsync after atomic ``os.replace``."""
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
 
 SEAL_DATE_ISO: str = "2024-01-01"
 SEAL_TS_NS: int = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
@@ -379,7 +397,8 @@ class EastmoneyValidationReport:
 
 def match_denylist_reason(col_name: str, *, table_kind: str | None = None) -> str | None:
     """Return the denylist rule name if ``col_name`` is forbidden, else ``None``."""
-    col = str(col_name).strip()
+    norm = unicodedata.normalize("NFKC", str(col_name))
+    col = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").strip()
     for rule_name, pattern in DENYLIST_REGEXES:
         if pattern.search(col):
             return rule_name
@@ -399,9 +418,7 @@ def validate_columns(
     kind = table_kind.strip().lower()
     if kind not in TABLE_ALLOWLISTS:
         allowed = sorted(TABLE_ALLOWLISTS)
-        raise ValueError(
-            f"Unknown Eastmoney table_kind {table_kind!r}; expected one of {allowed}"
-        )
+        raise ValueError(f"Unknown Eastmoney table_kind {table_kind!r}; expected one of {allowed}")
     allow = TABLE_ALLOWLISTS[kind] | CANONICAL_CLOCK_COLUMNS
     in_cols = tuple(str(c) for c in columns)
     kept: list[str] = []
@@ -576,10 +593,7 @@ def _apply_clock_validation_and_mode_seal(
     # Conservative T+1 CN session open (09:30 CST = 01:30 UTC) availability clock
     av_dates = [_next_weekday_iso(d) for d in ann_ok]
     av_ts = np.array(
-        [
-            int(dt.datetime.fromisoformat(f"{d}T01:30:00+00:00").timestamp() * 1e9)
-            for d in av_dates
-        ],
+        [int(dt.datetime.fromisoformat(f"{d}T01:30:00+00:00").timestamp() * 1e9) for d in av_dates],
         dtype=np.int64,
     )
     work["announcement_date"] = pd.Series(ann_ok, index=work.index, dtype="string")
@@ -591,9 +605,7 @@ def _apply_clock_validation_and_mode_seal(
         return work.reset_index(drop=True), 0, n_undated, n_unparseable
 
     if mode == "modeA_pre2024":
-        seal_ts_ns = int(
-            dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9
-        )
+        seal_ts_ns = int(dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9)
         keep = pd.Series(
             work["avail_ts_ns"].to_numpy(dtype=np.int64) < seal_ts_ns,
             index=work.index,
@@ -682,9 +694,7 @@ def sanitize_eastmoney_dataframe(
     )
 
     if mode == "modeA_pre2024" and len(sealed_df) > 0:
-        seal_ts_ns = int(
-            dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9
-        )
+        seal_ts_ns = int(dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9)
         if int(sealed_df["avail_ts_ns"].max()) >= seal_ts_ns:
             raise EastmoneyLeakageError("Mode A seal violation after filter on avail_ts_ns")
         for col in (*TABLE_DATE_COLUMNS[col_report.table_kind], "announcement_date", "avail_date"):
@@ -761,17 +771,36 @@ def sanitize_eastmoney_parquet(
         table_kind=col_report.table_kind if strict_allowlist else None,
     )
 
+    if dst.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink destination: {dst}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-    sealed_df.to_parquet(tmp, index=False, compression="zstd")
-    os.replace(tmp, dst)
-
-    # Re-verify written parquet schema on disk (fail-closed)
-    written_cols = pq.read_schema(dst).names
-    assert_no_lookahead_columns(
-        written_cols,
-        table_kind=col_report.table_kind if strict_allowlist else None,
-    )
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        pa_tbl = pa.Table.from_pandas(sealed_df, preserve_index=False)
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            pq.write_table(pa_tbl, fh, compression="zstd")
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Re-verify written parquet schema, size, and SHA-256 on tmp BEFORE atomic replace!
+        written_cols = pq.read_schema(tmp).names
+        assert_no_lookahead_columns(
+            written_cols,
+            table_kind=col_report.table_kind if strict_allowlist else None,
+        )
+        size_bytes = int(tmp.stat().st_size)
+        sha256_hex = _sha256_file(tmp)
+        if dst.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {dst}")
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(dst.parent)
 
     full_report = EastmoneyValidationReport(
         table_kind=col_report.table_kind,
@@ -792,8 +821,8 @@ def sanitize_eastmoney_parquet(
     out = full_report.to_dict()
     out["src_path"] = str(src)
     out["dst_path"] = str(dst)
-    out["size_bytes"] = int(dst.stat().st_size)
-    out["sha256"] = _sha256_file(dst)
+    out["size_bytes"] = size_bytes
+    out["sha256"] = sha256_hex
     return out
 
 

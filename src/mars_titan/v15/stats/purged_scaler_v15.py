@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
-from scipy import stats
 
+from mars_titan.v15.contracts.types import _fmt_safe_int, is_strict_int
 from mars_titan.v15.kernels.exact_numerics import neumaier_sum_fp64
 
 IQR_TO_SIGMA: float = 1.3489795003921634
@@ -130,14 +130,14 @@ def _checked_int_scalar(val: object, name: str) -> int:
     if isinstance(val, np.unsignedinteger):
         iv_u = int(val)
         if iv_u >= (1 << 63):
-            raise OverflowError(f"{name} value {iv_u} exceeds signed int64 bounds")
+            raise OverflowError(f"{name} value {_fmt_safe_int(iv_u)} exceeds signed int64 bounds")
         raise TypeError(
             f"{name} must be a signed integer (rejecting unsigned {type(val).__name__} wraparound)"
         )
     if isinstance(val, (int, np.signedinteger)):
         iv = int(val)
         if iv < -(1 << 63) or iv >= (1 << 63):
-            raise OverflowError(f"{name} value {iv} exceeds signed int64 bounds")
+            raise OverflowError(f"{name} value {_fmt_safe_int(iv)} exceeds signed int64 bounds")
         return iv
     raise TypeError(
         f"{name} must be an integer (signed int/np.signedinteger), got {type(val).__name__}"
@@ -170,17 +170,278 @@ def _reject_sentinel_int_scalar(val: int, name: str) -> int:
     return val
 
 
-def _safe_std_fp64(vals: np.ndarray) -> float:
-    """Overflow-safe FP64 standard deviation (Pass 12B P2-2: zero RuntimeWarning on [M, -M])."""
-    if vals.size == 0:
+def _as_unmasked_f64(arr: object, name: str) -> np.ndarray:
+    """Coerce ``arr`` to float64 ndarray rejecting MaskedArray and timedelta64/datetime64."""
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(
+            f"{name} cannot be a numpy MaskedArray (silent mask stripping is forbidden)"
+        )
+    raw = np.asarray(arr)
+    if raw.dtype.kind in ("m", "M", "c", "U", "S", "V"):
+        raise TypeError(f"{name} requires real numeric dtype, got {raw.dtype}")
+    if raw.dtype in (np.dtype(np.float16), np.dtype(np.longdouble)):
+        raise TypeError(f"{name} forbids reduced/extended float dtype {raw.dtype} (#1934)")
+    return np.asarray(raw, dtype=np.float64)
+
+
+def _compensated_sum_1d(a: np.ndarray) -> float:
+    """Compensated 1-D sum: exact ``math.fsum`` for small ``n``, SIMD Knuth TwoSum + fsum."""
+    n = a.size
+    if n == 0:
+        return 0.0
+    if n <= 256:
+        return math.fsum(a.tolist())
+    width = 256
+    n_full = (n // width) * width
+    # Vectorized 2-stage SIMD Knuth TwoSum (4096 -> 256 -> math.fsum) avoids Python list boxing.
+    if n >= 8192:
+        w1 = 4096
+        n1 = (n // w1) * w1
+        m1 = a[:n1].reshape(-1, w1)
+        s1 = m1[0].copy()
+        c1 = np.zeros(w1, dtype=np.float64)
+        for row in m1[1:]:
+            t = s1 + row
+            v = t - s1
+            c1 += (s1 - (t - v)) + (row - v)
+            s1 = t
+        m2 = s1.reshape(16, 256)
+        s = m2[0].copy()
+        c = np.sum(c1.reshape(16, 256), axis=0)
+        for row in m2[1:]:
+            t = s + row
+            v = t - s
+            c += (s - (t - v)) + (row - v)
+            s = t
+        if n1 < n:
+            tail_rem = _compensated_sum_1d(a[n1:])
+            return math.fsum(s.tolist() + c.tolist() + [tail_rem])
+        return math.fsum(s.tolist() + c.tolist())
+    mat = a[:n_full].reshape(-1, width)
+    s = mat[0].copy()
+    c = np.zeros(width, dtype=np.float64)
+    for row in mat[1:]:
+        t = s + row
+        v = t - s
+        c += (s - (t - v)) + (row - v)
+        s = t
+    if n_full < n:
+        return math.fsum(s.tolist() + c.tolist() + a[n_full:].tolist())
+    return math.fsum(s.tolist() + c.tolist())
+
+
+def _safe_std_fp64(vals: np.ndarray, *, known_mag: float | None = None) -> float:
+    """Overflow/cancellation-safe FP64 population std via exact 0-ULP dyadic frexp/ldexp."""
+    if vals.size <= 1:
+        return 0.0
+    flat = vals.ravel()
+    mag = float(np.max(np.abs(flat))) if known_mag is None else known_mag
+    if mag == 0.0:
+        return 0.0
+    if not math.isfinite(mag):
+        return float("inf")
+    if 1e-100 <= mag <= 1e100:
+        exp2 = 0
+        s = flat
+    else:
+        _, exp2 = math.frexp(mag)
+        s = np.ldexp(flat, -exp2)
+    anchor = float(s[0])
+    sh = s - anchor
+    n_f = float(s.size)
+    dm = _compensated_sum_1d(sh) / n_f
+    dev = sh - dm
+    d_mag = float(np.max(np.abs(dev)))
+    if d_mag == 0.0:
+        return 0.0
+    if 1e-100 <= d_mag <= 1e100:
+        d_exp = 0
+        u = dev
+    else:
+        _, d_exp = math.frexp(d_mag)
+        u = np.ldexp(dev, -d_exp)
+    var_u = float(np.dot(u, u)) / n_f if u.size > 1024 else math.fsum((u * u).tolist()) / n_f
+    tot_exp = exp2 + d_exp
+    if tot_exp == 0:
+        return math.sqrt(max(var_u, 0.0))
+    try:
+        return math.ldexp(math.sqrt(max(var_u, 0.0)), tot_exp)
+    except OverflowError:
+        return float(np.finfo(np.float64).max)
+
+
+def _fast_iqr_1d(vals: np.ndarray) -> float:
+    """O(N) anchored, overflow-safe interquartile range via in-place ``np.partition``."""
+    n = vals.size
+    if n <= 1:
         return 0.0
     mag = float(np.max(np.abs(vals)))
     if mag == 0.0:
         return 0.0
     if not math.isfinite(mag):
         return float("inf")
-    with np.errstate(over="ignore"):
-        return float(np.std(vals / mag)) * mag
+    if 1e-100 <= mag <= 1e100:
+        exp2 = 0
+        buf = np.array(vals, dtype=np.float64, copy=True)
+    else:
+        _, exp2 = math.frexp(mag)
+        buf = np.ldexp(vals, -exp2)
+    p25 = 0.25 * float(n - 1)
+    p75 = 0.75 * float(n - 1)
+    i25_0, i25_1 = int(math.floor(p25)), int(math.ceil(p25))
+    i75_0, i75_1 = int(math.floor(p75)), int(math.ceil(p75))
+    buf.partition(sorted({i25_0, i25_1, i75_0, i75_1}))
+    anchor = float(buf[i25_0])
+    f25 = p25 - float(i25_0)
+    f75 = p75 - float(i75_0)
+    q25_off = 0.0 if i25_0 == i25_1 else f25 * (float(buf[i25_1]) - anchor)
+    d75_0 = float(buf[i75_0]) - anchor
+    q75_off = d75_0 if i75_0 == i75_1 else d75_0 + f75 * (float(buf[i75_1]) - anchor - d75_0)
+    iqr_off = q75_off - q25_off
+    if exp2 == 0:
+        return iqr_off
+    try:
+        return math.ldexp(iqr_off, exp2)
+    except OverflowError:
+        return float("inf")
+
+
+def _avg_ranks_sorted_1d(sorted_a: np.ndarray) -> np.ndarray:
+    """Return 0-based average ranks (in sorted order), handling ties identically to SciPy."""
+    n = sorted_a.size
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+    diff_mask = sorted_a[1:] != sorted_a[:-1]
+    if bool(diff_mask.all()):
+        return np.arange(n, dtype=np.float64)
+    obs = np.empty(n + 1, dtype=np.bool_)
+    obs[0] = True
+    obs[1:n] = diff_mask
+    obs[n] = True
+    edges = np.flatnonzero(obs)
+    avg = 0.5 * (edges[:-1] + edges[1:] - 1)
+    return np.repeat(avg, np.diff(edges))
+
+
+def _iqr_from_sorted_1d(sorted_a: np.ndarray) -> float:
+    """O(1) anchored, overflow-safe interquartile range from an already-sorted 1-D array."""
+    n = sorted_a.size
+    if n <= 1:
+        return 0.0
+    mag = max(abs(float(sorted_a[0])), abs(float(sorted_a[-1])))
+    if mag == 0.0:
+        return 0.0
+    if not math.isfinite(mag):
+        return float("inf")
+    _, exp2 = math.frexp(mag)
+    p25 = 0.25 * float(n - 1)
+    p75 = 0.75 * float(n - 1)
+    i25_0, i25_1 = int(math.floor(p25)), int(math.ceil(p25))
+    i75_0, i75_1 = int(math.floor(p75)), int(math.ceil(p75))
+    a0 = math.ldexp(float(sorted_a[i25_0]), -exp2)
+    f25 = p25 - float(i25_0)
+    f75 = p75 - float(i75_0)
+    q25_off = 0.0 if i25_0 == i25_1 else f25 * (math.ldexp(float(sorted_a[i25_1]), -exp2) - a0)
+    d75_0 = math.ldexp(float(sorted_a[i75_0]), -exp2) - a0
+    q75_off = (
+        d75_0
+        if i75_0 == i75_1
+        else d75_0 + f75 * (math.ldexp(float(sorted_a[i75_1]), -exp2) - a0 - d75_0)
+    )
+    try:
+        return math.ldexp(q75_off - q25_off, exp2)
+    except OverflowError:
+        return float("inf")
+
+
+def _spearman_monotone_sorted_1d(sx: np.ndarray, sz: np.ndarray) -> float:
+    """Exact tie-aware Spearman for monotonically non-decreasing ``z = f(x)``."""
+    n = sx.size
+    if n < 2:
+        return 0.0
+    diff_x = sx[1:] != sx[:-1]
+    if not bool(diff_x.any()):
+        return 0.0
+    diff_z = sz[1:] != sz[:-1]
+    if not bool(diff_z.any()):
+        return 0.0
+    no_ties_x = bool(diff_x.all())
+    if no_ties_x and bool(diff_z.all()):
+        return 1.0
+    rx_s = np.arange(n, dtype=np.float64) if no_ties_x else _avg_ranks_sorted_1d(sx)
+    rz_s = _avg_ranks_sorted_1d(sz)
+    mu = 0.5 * float(n - 1)
+    dx = rx_s - mu
+    dz = rz_s - mu
+    nx = math.sqrt(float(np.dot(dx, dx)))
+    nz = math.sqrt(float(np.dot(dz, dz)))
+    if nx == 0.0 or nz == 0.0:
+        return 0.0
+    rho = float(np.dot(dx, dz)) / (nx * nz)
+    if not math.isfinite(rho):
+        return 0.0
+    return max(-1.0, min(1.0, rho))
+
+
+def _fast_spearman_1d(x_c: np.ndarray, z_c: np.ndarray) -> float:
+    """Exact tie-aware Spearman rank correlation (fast path for monotone transforms)."""
+    n = x_c.size
+    if n < 2:
+        return 0.0
+    ox = np.argsort(x_c, kind="quicksort")
+    sx = x_c[ox]
+    sz = z_c[ox]
+    diff_x = sx[1:] != sx[:-1]
+    if not bool(diff_x.any()):
+        return 0.0
+    no_ties_x = bool(diff_x.all())
+    if bool(np.all(sz[1:] >= sz[:-1])):
+        diff_z = sz[1:] != sz[:-1]
+        if not bool(diff_z.any()):
+            return 0.0
+        if no_ties_x and bool(diff_z.all()):
+            return 1.0
+        rx_s = np.arange(n, dtype=np.float64) if no_ties_x else _avg_ranks_sorted_1d(sx)
+        rz_s = _avg_ranks_sorted_1d(sz)
+        mu = 0.5 * float(n - 1)
+        dx = rx_s - mu
+        dz = rz_s - mu
+    else:
+        rx_s = np.arange(n, dtype=np.float64) if no_ties_x else _avg_ranks_sorted_1d(sx)
+        rx = np.empty(n, dtype=np.float64)
+        rx[ox] = rx_s
+        oz = np.argsort(z_c, kind="quicksort")
+        sz_true = z_c[oz]
+        if not bool(np.any(sz_true[1:] != sz_true[:-1])):
+            return 0.0
+        rz = np.empty(n, dtype=np.float64)
+        rz[oz] = _avg_ranks_sorted_1d(sz_true)
+        mu = 0.5 * float(n - 1)
+        dx = rx - mu
+        dz = rz - mu
+    nx = math.sqrt(float(np.dot(dx, dx)))
+    nz = math.sqrt(float(np.dot(dz, dz)))
+    if nx == 0.0 or nz == 0.0:
+        return 0.0
+    rho = float(np.dot(dx, dz)) / (nx * nz)
+    if not math.isfinite(rho):
+        return 0.0
+    return max(-1.0, min(1.0, rho))
+
+
+def _checked_real_scalar(val: object, name: str) -> float:
+    """Validate finite real scalar rejecting bool/np.bool_/timedelta64/datetime64."""
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        val, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be finite real number, got {type(val).__name__}")
+    try:
+        fv = float(val)
+    except OverflowError:
+        raise ValueError(f"{name} overflows float64: {_fmt_safe_int(val)}") from None
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {fv!r}")
+    return fv
 
 
 @dataclass(frozen=True)
@@ -195,13 +456,30 @@ class FM8TierASplitSpec:
     cross_market_weight: float = 0.0
 
     def __post_init__(self) -> None:
-        if not math.isclose(self.train_frac + self.val_frac, 1.0, abs_tol=1e-12):
+        if not is_strict_int(self.market_id):
+            raise TypeError(
+                f"market_id must be strict int in (1, 2, 3), got {type(self.market_id).__name__}"
+            )
+        if int(self.market_id) not in (1, 2, 3):
+            raise ValueError(f"market_id must be in (1, 2, 3), got {_fmt_safe_int(self.market_id)}")
+        tf = _checked_real_scalar(self.train_frac, "train_frac")
+        vf = _checked_real_scalar(self.val_frac, "val_frac")
+        cw = _checked_real_scalar(self.century_weight, "century_weight")
+        mw = _checked_real_scalar(self.modern_weight, "modern_weight")
+        cmw = _checked_real_scalar(self.cross_market_weight, "cross_market_weight")
+        if not (0.0 < tf < 1.0):
+            raise ValueError(f"train_frac must lie in (0, 1), got {tf}")
+        if not (0.0 < vf < 1.0):
+            raise ValueError(f"val_frac must lie in (0, 1), got {vf}")
+        if not (0.0 <= cw <= 1.0):
+            raise ValueError(f"century_weight must lie in [0, 1], got {cw}")
+        if not (0.0 <= mw <= 1.0):
+            raise ValueError(f"modern_weight must lie in [0, 1], got {mw}")
+        if not math.isclose(tf + vf, 1.0, abs_tol=1e-12):
             raise ValueError("train_frac + val_frac must sum to 1.0")
-        if not math.isclose(
-            self.century_weight + self.modern_weight + self.cross_market_weight, 1.0, abs_tol=1e-12
-        ):
+        if not math.isclose(cw + mw + cmw, 1.0, abs_tol=1e-12):
             raise ValueError("Tier A epoch weights must sum to 1.0")
-        if self.cross_market_weight != 0.0:
+        if cmw != 0.0:
             raise ValueError("Tier A FM-8 requires cross_market_weight == 0.0")
 
 
@@ -554,13 +832,21 @@ class PurgedScalerV15:
                 f"got {zero_train_coverage_policy!r}"
             )
 
+        for _bname, _bval in (
+            ("allow_zero_purge_ablation", allow_zero_purge_ablation),
+            ("require_cert_clocks", require_cert_clocks),
+            ("strict_single_market", strict_single_market),
+        ):
+            if type(_bval) is not bool:
+                raise TypeError(f"{_bname} must be strict bool, got {type(_bval).__name__}")
+
         self.market_id = int(market_id)
         self.max_horizon_sessions = int(max_horizon_sessions)
         self.purge_gap_sessions = int(purge_gap_sessions)
         self.embargo_sessions = int(embargo_sessions)
-        self.allow_zero_purge_ablation = bool(allow_zero_purge_ablation)
-        self.require_cert_clocks = bool(require_cert_clocks)
-        self.strict_single_market = bool(strict_single_market)
+        self.allow_zero_purge_ablation = allow_zero_purge_ablation
+        self.require_cert_clocks = require_cert_clocks
+        self.strict_single_market = strict_single_market
         self.scale_min = float(scale_min)
         self.clip_limit = float(clip_limit)
         self.carry_active_eps = float(carry_active_eps)
@@ -692,7 +978,7 @@ class PurgedScalerV15:
         cutoff clocks at ``>= 1926-01-01T00:00:00Z``.
         """
         pre_1926 = _require_strict_bool(allow_pre_1926, "allow_pre_1926")
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_unmasked_f64(x, "x")
         if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             raise ValueError(f"Expected non-empty 2-D array [N, D], got {arr.shape}")
         n_rows, n_feat = arr.shape
@@ -898,9 +1184,14 @@ class PurgedScalerV15:
         counts = np.zeros(n_feat, dtype=np.int64)
         statuses: list[str] = []
 
+        dbl_max = float(np.finfo(np.float64).max)
+        n_rows_fit = arr.shape[0]
+        arr_f = np.asfortranarray(arr) if n_feat > 1 else arr
+        act_f = np.asfortranarray(active_mat) if n_feat > 1 else active_mat
+        col_counts = np.sum(act_f, axis=0)
+
         for c in range(n_feat):
-            vals = arr[active_mat[:, c], c]
-            cnt = int(vals.size)
+            cnt = int(col_counts[c])
             counts[c] = cnt
             if cnt < self.min_active_samples:
                 centers[c] = 0.0
@@ -908,75 +1199,141 @@ class PurgedScalerV15:
                 statuses.append("fallback_too_few")
                 continue
 
-            # Overflow-safe FP64 order-statistic interpolation (Pass 8B #19): avoids NumPy's
-            # (a + b) / 2 overflow on finite [DBL_MAX, DBL_MAX] active samples!
-            vals_s = np.sort(vals)
-
-            def _safe_q(arr_s: np.ndarray, q_p: float) -> float:
-                pos = q_p * float(arr_s.size - 1)
-                i0 = int(math.floor(pos))
-                i1 = int(math.ceil(pos))
-                if i0 == i1:
-                    return float(arr_s[i0])
-                f = pos - float(i0)
-                return float((1.0 - f) * float(arr_s[i0]) + f * float(arr_s[i1]))
-
-            med = _safe_q(vals_s, 0.5)
-            q25 = _safe_q(vals_s, 0.25)
-            q75 = _safe_q(vals_s, 0.75)
-            iqr_half = 0.5 * q75 - 0.5 * q25
-            iqr_s = 2.0 * (iqr_half / IQR_TO_SIGMA)
-            if not math.isfinite(iqr_s):
-                iqr_s = float(np.finfo(np.float64).max)
-
-            abs_dev_h = np.sort(np.abs(0.5 * vals_s - 0.5 * med))
-            mad_half = _safe_q(abs_dev_h, 0.5)
-            mad_s = 2.0 * (mad_half * MAD_TO_SIGMA)
-            if not math.isfinite(mad_s):
-                mad_s = float(np.finfo(np.float64).max)
-
-            # Pass 9B P1 #16: Prescale by max magnitude before shifting/summing so [-M, 0*9]
-            # computes exact population SD 0.3*M via frexp/ldexp without overflowing neumaier_sum!
-            val_mag = max(abs(float(vals_s[0])), abs(float(vals_s[-1])))
+            vals = arr_f[:, c] if cnt == n_rows_fit else arr_f[act_f[:, c], c]
+            val_mag = float(np.max(np.abs(vals)))
             if val_mag == 0.0:
-                sd_v = 0.0
-            else:
-                v_unit = vals_s / val_mag
-                v_shift = v_unit - v_unit[0]
-                dm_u = float(neumaier_sum_fp64(v_shift)) / float(cnt)
-                diff_u = v_shift - dm_u
-                max_du = float(np.max(np.abs(diff_u)))
-                if max_du == 0.0:
-                    sd_v = 0.0
-                else:
-                    u_n = diff_u / max_du
-                    sd_u = max_du * math.sqrt(
-                        max(float(neumaier_sum_fp64(u_n * u_n)) / float(cnt), 0.0)
-                    )
-                    m_u, e_u = math.frexp(sd_u)
-                    m_v, e_v = math.frexp(val_mag)
-                    try:
-                        sd_v = math.ldexp(m_u * m_v, e_u + e_v)
-                    except OverflowError:
-                        sd_v = float(np.finfo(np.float64).max)
-
-            if iqr_s <= 1e-12 and mad_s <= 1e-12 and sd_v <= 1e-12:
-                centers[c] = med
+                centers[c] = 0.0
                 scales[c] = 1.0
                 statuses.append("ZERO_SCALE_DEGENERATE")
+                continue
+
+            # Partition in raw units first (comparisons never overflow or underflow!).
+            # Then dyadically prescale using core quartile magnitude (`q25..q75`), NOT `max|vals|`,
+            # so a single extreme outlier (e.g. 1e119..1e307 alongside O(1) bulk) neither underflows
+            # bulk values nor inflates `core_deg_tol_s` into a false fallback to `'std'` (P1-B1-4).
+            buf_raw = np.array(vals, dtype=np.float64, copy=True)
+            p25 = 0.25 * float(cnt - 1)
+            p50 = 0.5 * float(cnt - 1)
+            p75 = 0.75 * float(cnt - 1)
+            i25_0, i25_1 = int(math.floor(p25)), int(math.ceil(p25))
+            i50_0, i50_1 = int(math.floor(p50)), int(math.ceil(p50))
+            i75_0, i75_1 = int(math.floor(p75)), int(math.ceil(p75))
+            buf_raw.partition(sorted({i25_0, i25_1, i50_0, i50_1, i75_0, i75_1}))
+
+            core_mag = max(
+                abs(float(buf_raw[i25_0])),
+                abs(float(buf_raw[i25_1])),
+                abs(float(buf_raw[i50_0])),
+                abs(float(buf_raw[i50_1])),
+                abs(float(buf_raw[i75_0])),
+                abs(float(buf_raw[i75_1])),
+            )
+            # C1-P1-4: 4 * eps_f64 (~8.88e-16) relative tolerance rejects genuinely constant
+            # channels while preserving low-vol high-offset signals such as 1e9 + 1e-5 * N(0, 1)
+            # (where IQR/1.349 ~ 8.3e-6 >> 8.88e-7 = 4 * eps_f64 * 1e9).
+            _rel_deg_eps = 4.0 * float(np.finfo(np.float64).eps)
+            if core_mag == 0.0 or (1e-100 <= core_mag <= 1e100):
+                exp2 = 0
+                buf_c = buf_raw
+                core_deg_tol_s = _rel_deg_eps * core_mag
             else:
-                if iqr_s > 1e-12:
-                    raw_s = max(iqr_s, mad_s)
-                    rule = "iqr_mad"
-                elif mad_s > 1e-12:
-                    raw_s = mad_s
-                    rule = "mad"
-                else:
-                    raw_s = sd_v
-                    rule = "std"
+                _, exp2 = math.frexp(core_mag)
+                with np.errstate(over="ignore", under="ignore"):
+                    buf_c = np.ldexp(buf_raw, -exp2)
+                core_deg_tol_s = _rel_deg_eps * math.ldexp(core_mag, -exp2)
+
+            # Subtract anchor = buf_c[i50_0] (lower median) before a + f*(b-a) interpolation
+            # to eliminate cancellation on high-offset low-vol inputs (e.g. 1e9 + 1e-5*u).
+            anchor_s = float(buf_c[i50_0])
+            f25 = p25 - float(i25_0)
+            f50 = p50 - float(i50_0)
+            f75 = p75 - float(i75_0)
+
+            d25_0 = float(buf_c[i25_0]) - anchor_s
+            q25_off = (
+                d25_0 if i25_0 == i25_1 else d25_0 + f25 * (float(buf_c[i25_1]) - anchor_s - d25_0)
+            )
+            med_off = 0.0 if i50_0 == i50_1 else f50 * (float(buf_c[i50_1]) - anchor_s)
+            d75_0 = float(buf_c[i75_0]) - anchor_s
+            q75_off = (
+                d75_0 if i75_0 == i75_1 else d75_0 + f75 * (float(buf_c[i75_1]) - anchor_s - d75_0)
+            )
+
+            try:
+                med = math.ldexp(anchor_s + med_off, exp2)
+            except OverflowError:
+                med = math.copysign(dbl_max, anchor_s)
+
+            iqr_scaled = (q75_off - q25_off) / IQR_TO_SIGMA
+            try:
+                iqr_s = math.ldexp(iqr_scaled, exp2)
+            except OverflowError:
+                iqr_s = dbl_max
+
+            # O(N) partition MAD (0 extra full sorts; extreme tail overflows rank above median).
+            with np.errstate(over="ignore", invalid="ignore"):
+                sh_c = buf_c - anchor_s
+                dev_abs = np.abs(sh_c - med_off)
+            dev_abs.partition([i50_0] if i50_0 == i50_1 else [i50_0, i50_1])
+            m0 = float(dev_abs[i50_0])
+            m1 = float(dev_abs[i50_1])
+            mad_half_s = (
+                m0 if i50_0 == i50_1 else (m0 + f50 * (m1 - m0) if math.isfinite(m1) else m1)
+            )
+            mad_scaled = mad_half_s * MAD_TO_SIGMA if math.isfinite(mad_half_s) else math.inf
+            if math.isfinite(mad_scaled):
+                try:
+                    mad_s = math.ldexp(mad_scaled, exp2)
+                except OverflowError:
+                    mad_s = dbl_max
+            else:
+                mad_s = dbl_max
+
+            if iqr_scaled > core_deg_tol_s:
+                raw_s = max(iqr_s, mad_s)
                 centers[c] = med
-                scales[c] = min(max(raw_s, self.scale_min), float(np.finfo(np.float64).max))
-                statuses.append(rule)
+                scales[c] = min(max(raw_s, self.scale_min), dbl_max)
+                statuses.append("iqr_mad")
+            elif mad_scaled > core_deg_tol_s:
+                centers[c] = med
+                scales[c] = min(max(mad_s, self.scale_min), dbl_max)
+                statuses.append("mad")
+            else:
+                # Only compute compensated shifted population SD when IQR & MAD are degenerate.
+                # Prescale by global val_mag here so extreme outliers never overflow sh_s.
+                if 1e-100 <= val_mag <= 1e100:
+                    exp_sd = 0
+                    buf_sd = buf_raw
+                    sd_deg_tol = _rel_deg_eps * val_mag
+                else:
+                    _, exp_sd = math.frexp(val_mag)
+                    buf_sd = np.ldexp(buf_raw, -exp_sd)
+                    sd_deg_tol = _rel_deg_eps * math.ldexp(val_mag, -exp_sd)
+                sh_sd = buf_sd - float(buf_sd[i50_0])
+                dm_u = math.fsum(sh_sd.tolist()) / float(cnt)
+                diff_u = sh_sd - dm_u
+                max_du = float(np.max(np.abs(diff_u)))
+                if max_du == 0.0:
+                    sd_scaled = 0.0
+                    sd_v = 0.0
+                else:
+                    _, e_du = math.frexp(max_du)
+                    u_n = np.ldexp(diff_u, -e_du)
+                    sd_scaled = math.ldexp(
+                        math.sqrt(max(math.fsum((u_n * u_n).tolist()) / float(cnt), 0.0)), e_du
+                    )
+                    try:
+                        sd_v = math.ldexp(sd_scaled, exp_sd)
+                    except OverflowError:
+                        sd_v = dbl_max
+                if sd_scaled <= sd_deg_tol:
+                    centers[c] = med
+                    scales[c] = 1.0
+                    statuses.append("ZERO_SCALE_DEGENERATE")
+                else:
+                    centers[c] = med
+                    scales[c] = min(max(sd_v, self.scale_min), dbl_max)
+                    statuses.append("std")
 
         if not (np.isfinite(centers).all() and np.isfinite(scales).all() and (scales > 0.0).all()):
             raise RuntimeError("PurgedScalerV15 fit produced non-finite or non-positive parameters")
@@ -1023,24 +1380,31 @@ class PurgedScalerV15:
         safe_x = np.where(active_mat, arr, c_row)
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             diff_raw = safe_x - c_row
-            diff_h = 0.5 * safe_x - 0.5 * c_row
-            half_ratio = diff_h / (0.5 * s_row)
-            ratio = np.where(np.isfinite(diff_raw), diff_raw / s_row, half_ratio)
+            if bool(np.isfinite(diff_raw).all()):
+                ratio = diff_raw / s_row
+                diff_h: np.ndarray | None = None
+            else:
+                diff_h = 0.5 * safe_x - 0.5 * c_row
+                half_ratio = diff_h / (0.5 * s_row)
+                ratio = np.where(np.isfinite(diff_raw), diff_raw / s_row, half_ratio)
             z_raw = np.arcsinh(ratio)
             # Pass 10B P2-4: For finite diffs whose ratio overflows (e.g. x=DBL_MAX, s=0.05 with
             # clip_limit > 714), compute exact asymptotic asinh(diff/s) via frexp without overflow!
-            ov_mask = (~np.isfinite(ratio)) & np.isfinite(diff_h) & (diff_h != 0.0)
-            if bool(ov_mask.any()):
-                ln2 = math.log(2.0)
-                use_raw_d = np.isfinite(diff_raw) & (diff_raw != 0.0)
-                eff_d = np.where(use_raw_d, diff_raw, diff_h)
-                extra_ln2 = np.where(use_raw_d, ln2, 2.0 * ln2)
-                m_d, e_d = np.frexp(np.where(ov_mask, np.abs(eff_d), 1.0))
-                m_s, e_s = np.frexp(np.broadcast_to(s_row, safe_x.shape))
-                asinh_ov = np.sign(eff_d) * (
-                    extra_ln2 + np.log(m_d / m_s) + (e_d - e_s).astype(np.float64) * ln2
-                )
-                z_raw = np.where(ov_mask, asinh_ov, z_raw)
+            if not bool(np.isfinite(ratio).all()):
+                if diff_h is None:
+                    diff_h = 0.5 * safe_x - 0.5 * c_row
+                ov_mask = (~np.isfinite(ratio)) & np.isfinite(diff_h) & (diff_h != 0.0)
+                if bool(ov_mask.any()):
+                    ln2 = math.log(2.0)
+                    use_raw_d = np.isfinite(diff_raw) & (diff_raw != 0.0)
+                    eff_d = np.where(use_raw_d, diff_raw, diff_h)
+                    extra_ln2 = np.where(use_raw_d, ln2, 2.0 * ln2)
+                    m_d, e_d = np.frexp(np.where(ov_mask, np.abs(eff_d), 1.0))
+                    m_s, e_s = np.frexp(np.broadcast_to(s_row, safe_x.shape))
+                    asinh_ov = np.sign(eff_d) * (
+                        extra_ln2 + np.log(m_d / m_s) + (e_d - e_s).astype(np.float64) * ln2
+                    )
+                    z_raw = np.where(ov_mask, asinh_ov, z_raw)
         z_clipped = np.clip(z_raw, -self.clip_limit, self.clip_limit)
         return np.where(active_mat, z_raw, 0.0), np.where(active_mat, z_clipped, 0.0), active_mat
 
@@ -1052,7 +1416,7 @@ class PurgedScalerV15:
         presence_i8: np.ndarray | None = None,
     ) -> np.ndarray:
         """Apply ``clip(asinh((x - c_0) / s_0), -clip_limit, clip_limit)`` to active cells."""
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_unmasked_f64(x, "x")
         _, z_clipped, _ = self._transform_raw_and_clipped(arr, mask=mask, presence_i8=presence_i8)
         return z_clipped
 
@@ -1064,7 +1428,7 @@ class PurgedScalerV15:
         presence_i8: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(z_clipped, out_presence_i8)``; untrained cols -> ``ERA_ABSENT (-1)``."""
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_unmasked_f64(x, "x")
         _, z_clipped, active_mat = self._transform_raw_and_clipped(
             arr, mask=mask, presence_i8=presence_i8
         )
@@ -1090,7 +1454,7 @@ class PurgedScalerV15:
         """Exact inverse ``c_0 + s_0 * sinh(z)`` for unclipped active coordinates."""
         if not self.is_fitted or self.center_ is None or self.scale_ is None:
             raise RuntimeError("PurgedScalerV15 must be fitted before calling inverse_transform()")
-        arr = np.asarray(z, dtype=np.float64)
+        arr = _as_unmasked_f64(z, "z")
         if arr.ndim != 2 or arr.shape[1] != self.n_features:
             raise ValueError(f"Expected [N, {self.n_features}], got {arr.shape}")
         return self.center_[None, :] + self.scale_[None, :] * np.sinh(arr)
@@ -1153,7 +1517,7 @@ class PurgedScalerV15:
         if not math.isfinite(min_era_coverage) or min_era_coverage < 0.0:
             raise ValueError(f"min_era_coverage must be finite and >= 0.0, got {min_era_coverage}")
 
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_unmasked_f64(x, "x")
         z_raw_all, z, active = self._transform_raw_and_clipped(
             arr, mask=mask, presence_i8=presence_i8
         )
@@ -1168,8 +1532,15 @@ class PurgedScalerV15:
         nondeg_ch_rhos: list[float] = []
         ch_vars: list[float] = []
 
-        total_act = int(np.sum(active))
-        total_sat = 0
+        arr_f = np.asfortranarray(arr) if n_feat > 1 else arr
+        z_f = np.asfortranarray(z) if n_feat > 1 else z
+        act_f = np.asfortranarray(active) if n_feat > 1 else active
+        # Pass 9B #26: Measure |z| >= 8.0 saturation BEFORE clip_limit once across matrix.
+        sat_mask = active & (np.abs(z_raw_all) >= 8.0)
+        col_counts = np.sum(act_f, axis=0)
+        col_sats = np.sum(sat_mask, axis=0)
+        total_act = int(np.sum(col_counts))
+        total_sat = int(np.sum(col_sats))
         n_degenerate = 0
         n_empty = 0
         failed_ch_indices: set[int] = set()
@@ -1177,38 +1548,52 @@ class PurgedScalerV15:
         for c in range(n_feat):
             if self.channel_status_[c] in ("fallback_too_few", "ZERO_SCALE_DEGENERATE"):
                 failed_ch_indices.add(c)
-            a_c = active[:, c]
-            n_c = int(np.sum(a_c))
+            n_c = int(col_counts[c])
             if n_c == 0:
                 n_empty += 1
                 failed_ch_indices.add(c)
                 per_ch_iqr[c] = 0.0
                 per_ch_rho[c] = 0.0
                 continue
-            z_c = z[a_c, c]
-            z_raw_c = z_raw_all[a_c, c]
-            x_c = arr[a_c, c]
-            # Pass 9B #26: Measure |z| >= 8.0 saturation BEFORE clip_limit so clip_limit < 8
-            # can NEVER hide tail saturation from Gate_QM_3!
-            sat_c = int(np.sum(np.abs(z_raw_c) >= 8.0))
-            total_sat += sat_c
-            per_ch_sat[c] = float(sat_c) / float(n_c)
+            if n_c == n_rows:
+                z_c = z_f[:, c]
+                x_c = arr_f[:, c]
+            else:
+                a_c = act_f[:, c]
+                z_c = z_f[a_c, c]
+                x_c = arr_f[a_c, c]
+            per_ch_sat[c] = float(col_sats[c]) / float(n_c)
 
+            sz_c = np.sort(z_c)
+            z_mag = max(abs(float(sz_c[0])), abs(float(sz_c[-1])))
+            iqr_z = _iqr_from_sorted_1d(sz_c)
+            std_z = _safe_std_fp64(z_c, known_mag=z_mag)
             with np.errstate(over="ignore"):
-                q25, q75 = np.quantile(z_c, [0.25, 0.75])
-                iqr_z = float(q75 - q25)
-                std_z = _safe_std_fp64(z_c)
                 var_z = float(std_z * std_z)
             per_ch_iqr[c] = iqr_z
             ch_vars.append(var_z)
 
-            if _safe_std_fp64(x_c) <= 1e-12 or std_z <= 1e-12:
+            x_mag = float(np.max(np.abs(x_c)))
+            std_x = _safe_std_fp64(x_c, known_mag=x_mag)
+            _rel_deg_audit = 4.0 * float(np.finfo(np.float64).eps)
+            if (
+                x_mag == 0.0
+                or z_mag == 0.0
+                or std_x <= _rel_deg_audit * x_mag
+                or std_z <= _rel_deg_audit * z_mag
+            ):
                 # Constant / collapsed channel MUST NOT be omitted (P1-10)!
                 n_degenerate += 1
                 failed_ch_indices.add(c)
                 per_ch_rho[c] = 0.0
             else:
-                rho_val = float(stats.spearmanr(x_c, z_c).statistic)
+                # clip(asinh((x - center) / scale)) with scale > 0 is IEEE monotonically
+                # non-decreasing: if sorted z_c is strictly increasing (zero ties), x_c MUST
+                # also have zero ties so exact Spearman rho == 1.0 without sorting x_c!
+                if sz_c.size >= 2 and bool((sz_c[1:] != sz_c[:-1]).all()):
+                    rho_val = 1.0
+                else:
+                    rho_val = _spearman_monotone_sorted_1d(np.sort(x_c), sz_c)
                 per_ch_rho[c] = 0.0 if math.isnan(rho_val) else rho_val
                 nondeg_ch_iqrs.append(iqr_z)
                 nondeg_ch_rhos.append(per_ch_rho[c])
@@ -1249,7 +1634,7 @@ class PurgedScalerV15:
         bad_sat_chs = [
             c
             for c in range(n_feat)
-            if int(np.sum(active[:, c])) > 0 and per_ch_sat[c] >= float(max_saturation_rate)
+            if int(col_counts[c]) > 0 and per_ch_sat[c] >= float(max_saturation_rate)
         ]
         if bad_sat_chs:
             failures.append(f"CHANNEL_SATURATION_GE_LIMIT(channels={bad_sat_chs})")
@@ -1278,11 +1663,13 @@ class PurgedScalerV15:
                 raise ValueError(f"era_ids shape {eras.shape} != ({n_rows},)")
             for e_val in sorted(set(eras.tolist())):
                 e_mask = eras == e_val
-                act_e = active[e_mask]
-                z_e = z[e_mask]
-                z_raw_e = z_raw_all[e_mask]
-                n_act_e = int(np.sum(act_e))
-                cov_e = float(n_act_e) / float(max(1, act_e.size))
+                n_e_rows = int(np.sum(e_mask))
+                act_e = np.asfortranarray(act_f[e_mask]) if n_feat > 1 else act_f[e_mask]
+                sat_e_mat = sat_mask[e_mask]
+                col_cnt_e = np.sum(act_e, axis=0)
+                col_sat_e = np.sum(sat_e_mat, axis=0)
+                n_act_e = int(np.sum(col_cnt_e))
+                cov_e = float(n_act_e) / float(max(1, n_e_rows * n_feat))
                 per_era_cov[int(e_val)] = cov_e
                 if n_act_e == 0:
                     per_era_sat[int(e_val)] = 1.0
@@ -1290,24 +1677,22 @@ class PurgedScalerV15:
                     per_era_iqr[int(e_val)] = 0.0
                     failures.append(f"ERA_{e_val}_ZERO_ACTIVE_COVERAGE")
                     continue
-                sat_e = float(np.sum(np.abs(z_raw_e[act_e]) >= 8.0)) / float(n_act_e)
+                z_e = np.asfortranarray(z_f[e_mask]) if n_feat > 1 else z_f[e_mask]
+                sat_e = float(np.sum(col_sat_e)) / float(n_act_e)
                 per_era_sat[int(e_val)] = sat_e
                 era_ch_iqrs: list[float] = []
                 max_ch_sat_e = 0.0
                 bad_era_sat_chs: list[int] = []
                 for c in range(n_feat):
-                    ac_e = act_e[:, c]
-                    n_ce = int(np.sum(ac_e))
+                    n_ce = int(col_cnt_e[c])
                     if n_ce > 0:
-                        z_ec = z_e[ac_e, c]
-                        z_raw_ec = z_raw_e[ac_e, c]
-                        sat_ec = float(np.sum(np.abs(z_raw_ec) >= 8.0)) / float(n_ce)
+                        sat_ec = float(col_sat_e[c]) / float(n_ce)
                         if sat_ec > max_ch_sat_e:
                             max_ch_sat_e = sat_ec
                         if sat_ec >= float(max_saturation_rate):
                             bad_era_sat_chs.append(c)
-                        qe25, qe75 = np.quantile(z_ec, [0.25, 0.75])
-                        era_ch_iqrs.append(float(qe75 - qe25))
+                        z_ec = z_e[:, c] if n_ce == n_e_rows else z_e[act_e[:, c], c]
+                        era_ch_iqrs.append(_fast_iqr_1d(z_ec))
                 per_era_max_ch_sat[int(e_val)] = max_ch_sat_e
                 min_iqr_e = min(era_ch_iqrs) if era_ch_iqrs else 0.0
                 per_era_iqr[int(e_val)] = min_iqr_e
@@ -1354,7 +1739,8 @@ class PurgedScalerV15:
         """Serialize scaler metadata, fitted parameters, and certification boundary receipt."""
         if not self.is_fitted or self.center_ is None or self.scale_ is None:
             raise RuntimeError("Cannot serialize unfitted PurgedScalerV15")
-        assert self.retained_train_sessions_ is not None and self.active_counts_ is not None
+        if self.retained_train_sessions_ is None or self.active_counts_ is None:
+            raise RuntimeError("PurgedScalerV15 internal state incomplete during serialization")
         return {
             "scaler_version": "v15_purged_asinh",
             "market_id": self.market_id,

@@ -42,6 +42,10 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.asset_uid import ASSET_UID_MASK_62
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
@@ -224,23 +228,40 @@ def _parse_instrument_alias_for_market(mkt: MarketId, raw: str, orig_value: Any)
     raise ValueError(f"Unsupported instrument_type={orig_value!r} for market={mkt.name}")
 
 
+def _safe_int_repr_nsf(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def resolve_data_mode(value: DataMode | Enum | str | int) -> DataMode:
     """Normalize any V15 ``DataMode`` enum, integer, or alias fail-closed."""
     if isinstance(value, DataMode):
         return value
-    if isinstance(value, bool):
-        raise TypeError("data_mode cannot be bool")
+    if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"data_mode cannot be {type(value).__name__}")
     if isinstance(value, Enum):
         norm = str(value.name).strip().lower()
         if norm in _DATA_MODE_NAME_MAP:
             return _DATA_MODE_NAME_MAP[norm]
         raise ValueError(f"Unsupported DataMode enum {value!r}")
-    if isinstance(value, int):
+    if type(value) is int:
+        if value.bit_length() > 64:
+            raise ValueError(f"Unsupported integer data_mode={_safe_int_repr_nsf(value)}")
         try:
-            return DataMode(int(value))
+            return DataMode(value)
         except ValueError as exc:
-            raise ValueError(f"Unsupported integer data_mode={value!r}") from exc
-    norm = str(value).strip().lower()
+            raise ValueError(f"Unsupported integer data_mode={_safe_int_repr_nsf(value)}") from exc
+    if isinstance(value, np.signedinteger) and value.dtype.kind == "i":
+        iv = int(value)
+        try:
+            return DataMode(iv)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported integer data_mode={iv}") from exc
+    if type(value) is not str:
+        raise TypeError(f"Unsupported data_mode type {type(value).__name__}")
+    norm = value.strip().lower()
     if norm not in _DATA_MODE_NAME_MAP:
         raise ValueError(
             f"Unsupported data_mode={value!r}; expected MODE_A_PRE2024 or MODE_B_LIVE_T0"
@@ -301,16 +322,96 @@ def _validate_asset_uid(uid: Any, *, allow_zero_macro: bool = False) -> int:
     return int(uid)
 
 
+def _validate_raw_numeric_seq_nsf(obj: Any, name: str, seen: set[int] | None = None) -> None:
+    if seen is None:
+        seen = set()
+    oid = id(obj)
+    if oid in seen:
+        raise ValueError(f"{name} contains a cyclic container reference")
+    seen.add(oid)
+    try:
+        for item in obj:
+            if type(item) in (list, tuple):
+                _validate_raw_numeric_seq_nsf(item, name, seen)
+            elif isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64, Enum)):
+                raise TypeError(f"{name} contains forbidden scalar type {type(item).__name__}")
+            elif isinstance(item, np.floating):
+                if item.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+                    raise TypeError(
+                        f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} rejects dtype {item.dtype}"
+                    )
+            elif type(item) is float:
+                continue
+            elif type(item) is int:
+                if item.bit_length() > 1024:
+                    raise ValueError(
+                        f"{name} integer overflows IEEE FP64 ({_safe_int_repr_nsf(item)})"
+                    )
+            elif isinstance(item, np.signedinteger) and item.dtype.kind == "i":
+                continue
+            else:
+                raise TypeError(f"{name} contains unsupported element type {type(item).__name__}")
+    finally:
+        seen.remove(oid)
+
+
 def _freeze_ndarray_immutable(arr: np.ndarray) -> np.ndarray:
     """Return a contiguous read-only view backed by immutable ``bytes`` (cannot re-enable write)."""
-    contig = np.ascontiguousarray(arr)
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError("numpy.ma.MaskedArray is forbidden (silent unmasking prevented)")
+    if isinstance(arr, np.ndarray):
+        if type(arr) is not np.ndarray:
+            raise TypeError(
+                f"Expected exact numpy.ndarray (subclasses rejected), got {type(arr).__name__}"
+            )
+        if arr.dtype.kind == "f" and arr.dtype not in (
+            np.dtype(np.float32),
+            np.dtype(np.float64),
+        ):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden float dtype {arr.dtype}"
+            )
+        if arr.dtype.kind in ("m", "M"):
+            raise TypeError(f"Forbidden temporal/timedelta dtype {arr.dtype}")
+        contig = np.ascontiguousarray(arr)
+    elif type(arr) in (list, tuple):
+        _validate_raw_numeric_seq_nsf(arr, "arr")
+        contig = np.ascontiguousarray(arr)
+    else:
+        raise TypeError(f"Expected exact numpy.ndarray, list, or tuple; got {type(arr).__name__}")
     view = np.frombuffer(contig.tobytes(), dtype=contig.dtype).reshape(contig.shape)
     view.setflags(write=False)
     return view
 
 
 def _as_finite_fp64_vec(vec: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
-    arr = np.asarray(vec, dtype=np.float64)
+    if isinstance(vec, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
+    if isinstance(vec, np.ndarray):
+        if type(vec) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(vec).__name__}"
+            )
+        if vec.dtype.kind in ("m", "M", "b", "c", "O", "U", "S", "V"):
+            raise TypeError(f"{name} has forbidden dtype {vec.dtype}")
+        if vec.dtype.kind == "f" and vec.dtype not in (
+            np.dtype(np.float32),
+            np.dtype(np.float64),
+        ):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} rejects float dtype {vec.dtype}"
+            )
+        if vec.dtype.kind == "u":
+            raise TypeError(f"{name} rejects unsigned integer dtype {vec.dtype}")
+        arr = np.asarray(vec, dtype=np.float64)
+    elif type(vec) in (list, tuple):
+        _validate_raw_numeric_seq_nsf(vec, name)
+        arr = np.asarray(vec, dtype=np.float64)
+    else:
+        raise TypeError(
+            f"{name} must be exact numpy.ndarray, list, or tuple; got {type(vec).__name__}"
+        )
     if arr.ndim != 1 or arr.shape[0] < 1:
         raise ValueError(f"{name} must be a non-empty 1-D vector, got shape {arr.shape}")
     if not bool(np.isfinite(arr).all()):
@@ -797,14 +898,115 @@ def _dgks_orthogonal_decomposition_fp64(
     return projected, residual, novelty_ratio, cosine
 
 
+class _ExactRadialEpsRMSNormFP64Fn(torch.autograd.Function):
+    """Overflow-safe FP64 RMSNorm with exact radial-``eps`` VJP (fixes CX-W2-12).
+
+    Decomposes ``dL/dx = (u - (u·x / ||x||^2) x) / r + (eps * (u·x) / (||x||^2 * r^3)) x``
+    when ``eps < mean(x^2)`` so ``1/r - x^2/r^3`` NEVER suffers catastrophic cancellation
+    (e.g. ``x=[1e10], w=[1e30], eps=1.0`` yields exact ``grad = 1.0``, NOT ``0.0``!).
+    """
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, weight: Tensor, eps_f: float) -> Tensor:
+        x64 = x.to(dtype=torch.float64)
+        w64 = weight.to(device=x.device, dtype=torch.float64)
+        scale = x64.abs().amax(dim=-1, keepdim=True)
+        has_x = scale > 0.0
+        safe_s = torch.where(has_x, scale, torch.ones_like(scale))
+        x_s = torch.where(has_x, x64 / safe_s, torch.zeros_like(x64))
+        ms_s = (x_s * x_s).mean(dim=-1, keepdim=True)
+        # Dyadic-safe r = sqrt(mean(x^2) + eps) avoiding eps/scale^2 underflow distortion
+        rms_x = safe_s * torch.sqrt(ms_s)
+        eps_sqrt = math.sqrt(eps_f) if eps_f > 0.0 else 0.0
+        r = torch.hypot(rms_x, torch.full_like(rms_x, eps_sqrt))
+        has_r = r > 0.0
+        safe_r = torch.where(has_r, r, torch.ones_like(r))
+        normed = torch.where(has_x & has_r, (x_s * (safe_s / safe_r)), torch.zeros_like(x64))
+        ctx.save_for_backward(x64, w64, r, x_s, safe_s)
+        ctx.eps_f = float(eps_f)
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.w_device = weight.device
+        return normed * w64
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, Tensor | None, None]:
+        x64, w64, r, x_s, safe_s = ctx.saved_tensors
+        eps_f: float = ctx.eps_f
+        g64 = grad_out.to(device=x64.device, dtype=torch.float64)
+        d_int = int(x64.shape[-1])
+        has_r = r > 0.0
+        safe_r = torch.where(has_r, r, torch.ones_like(r))
+        has_x = (x_s.abs().amax(dim=-1, keepdim=True)) > 0.0
+
+        grad_x: Tensor | None = None
+        grad_w: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            # Scale u = g * w by max(|u|) to prevent overflow when w = 1e30, x = 1e10!
+            u_raw = g64 * w64
+            u_sc = u_raw.abs().amax(dim=-1, keepdim=True)
+            has_u = u_sc > 0.0
+            safe_u = torch.where(has_u, u_sc, torch.ones_like(u_sc))
+            u = torch.where(has_u, u_raw / safe_u, torch.zeros_like(u_raw))
+
+            nsq_s = (x_s * x_s).sum(dim=-1, keepdim=True)
+            safe_nsq = torch.where(has_x, nsq_s, torch.ones_like(nsq_s))
+            dot_s = (u * x_s).sum(dim=-1, keepdim=True)
+            # Orthogonal component: (u - (u·x_s / ||x_s||^2) x_s) * (safe_u / safe_r)
+            proj_s = torch.where(has_x, (dot_s / safe_nsq) * x_s, torch.zeros_like(x_s))
+            perp = (u - proj_s) * (safe_u / safe_r)
+            if d_int == 1:
+                perp = torch.where(has_x, torch.zeros_like(perp), u * (safe_u / safe_r))
+
+            if eps_f > 0.0:
+                # Radial component via log/ldexp-safe ratio:
+                # (eps * (u_raw · x)) / (||x||^2 * r^3) * x
+                # = ((dot_s / safe_nsq) * x_s) * (eps * (safe_u / safe_r) / (safe_r * safe_r))
+                q1 = safe_u / safe_r
+                q2 = eps_f / safe_r
+                rad_scale = (q1 / safe_r) * q2
+                rad = torch.where(
+                    has_x, (dot_s / safe_nsq) * x_s * rad_scale, torch.zeros_like(x_s)
+                )
+                gx_split = perp + rad
+                # When eps >= mean(x^2), direct u/r - (u·x)x/(D r^3) avoids perp+rad cancellation
+                mean_sq = (safe_s * safe_s) * (nsq_s / float(d_int))
+                eps_dom = (~has_x) | (eps_f >= mean_sq)
+                direct = u * (safe_u / safe_r)
+                sub_t = (
+                    ((dot_s / float(d_int)) * x_s) * ((safe_s / safe_r) ** 2) * (safe_u / safe_r)
+                )
+                gx_dom = direct - sub_t
+                gx64 = torch.where(eps_dom, gx_dom, gx_split)
+            else:
+                gx64 = perp
+            gx64 = torch.where(has_r & has_u, gx64, torch.zeros_like(x64))
+            grad_x = gx64.to(dtype=ctx.x_dtype)
+
+        if ctx.needs_input_grad[1]:
+            normed = torch.where(has_x & has_r, x_s * (safe_s / safe_r), torch.zeros_like(x64))
+            gw_row = g64 * normed
+            if gw_row.ndim > 1:
+                gw64 = gw_row.sum(dim=tuple(range(gw_row.ndim - 1)))
+            else:
+                gw64 = gw_row
+            grad_w = gw64.to(device=ctx.w_device, dtype=ctx.w_dtype)
+
+        return grad_x, grad_w, None
+
+
 def _fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
-    """Overflow-safe FP64 RMSNorm along the last dimension (autograd-smooth via detached scale)."""
-    x64 = x.to(dtype=torch.float64)
-    scale = x64.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
-    x_scaled = x64 / scale
-    rms_scaled = torch.sqrt(x_scaled.pow(2).mean(dim=-1, keepdim=True) + (eps / (scale * scale)))
-    normed = x_scaled / rms_scaled
-    return normed * weight.to(device=x.device, dtype=torch.float64)
+    """Overflow-safe FP64 RMSNorm along the last dimension with exact radial-``eps`` VJP."""
+    if x.numel() == 0:
+        return (x.to(dtype=torch.float64) * 0.0) + (
+            weight.to(device=x.device, dtype=torch.float64).sum() * 0.0
+        )
+    out = _ExactRadialEpsRMSNormFP64Fn.apply(x, weight, float(eps))
+    if not isinstance(out, Tensor):
+        raise TypeError(
+            f"Expected Tensor from _ExactRadialEpsRMSNormFP64Fn, got {type(out).__name__}"
+        )
+    return out
 
 
 def _safe_masked_softmax_fp64_torch(logits_64: Tensor, valid_mask: Tensor, dim: int = -1) -> Tensor:
@@ -1043,12 +1245,18 @@ class _SmoothOrthogonalSurpriseFn(torch.autograd.Function):
         grad_e: Tensor | None = None
         if ctx.needs_input_grad[0]:
             ge = _SmoothOrthogonalSurpriseFn.apply(g64, p64, eps_f)
-            assert isinstance(ge, Tensor)
+            if not isinstance(ge, Tensor):
+                raise TypeError(
+                    f"Expected Tensor from _SmoothOrthogonalSurpriseFn, got {type(ge).__name__}"
+                )
             grad_e = ge
         grad_p: Tensor | None = None
         if ctx.needs_input_grad[1]:
             gp = _SmoothOrthogonalGradPFn.apply(e64, p64, g64, eps_f)
-            assert isinstance(gp, Tensor)
+            if not isinstance(gp, Tensor):
+                raise TypeError(
+                    f"Expected Tensor from _SmoothOrthogonalGradPFn, got {type(gp).__name__}"
+                )
             grad_p = gp
         return grad_e, grad_p, None
 
@@ -1090,11 +1298,15 @@ class _ScaledAttnGradQFn(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             zero_eb = torch.zeros(k_64.shape[:-1], dtype=torch.float64, device=k_64.device)
             gg = _ScaledAttentionLogitsFn.apply(u64, k_64, zero_eb, inv_sqrt_d)
-            assert isinstance(gg, Tensor)
+            if not isinstance(gg, Tensor):
+                raise TypeError(
+                    f"Expected Tensor from _ScaledAttentionLogitsFn, got {type(gg).__name__}"
+                )
             grad_g = gg
         if ctx.needs_input_grad[1]:
             gk = _ScaledAttnGradKFn.apply(g64, u64, inv_sqrt_d)
-            assert isinstance(gk, Tensor)
+            if not isinstance(gk, Tensor):
+                raise TypeError(f"Expected Tensor from _ScaledAttnGradKFn, got {type(gk).__name__}")
             grad_k = gk
         return grad_g, grad_k, None
 
@@ -1135,11 +1347,15 @@ class _ScaledAttnGradKFn(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             zero_eb = torch.zeros(v64.shape[:-1], dtype=torch.float64, device=q_64.device)
             gg = _ScaledAttentionLogitsFn.apply(q_64, v64, zero_eb, inv_sqrt_d)
-            assert isinstance(gg, Tensor)
+            if not isinstance(gg, Tensor):
+                raise TypeError(
+                    f"Expected Tensor from _ScaledAttentionLogitsFn, got {type(gg).__name__}"
+                )
             grad_g = gg
         if ctx.needs_input_grad[1]:
             gq = _ScaledAttnGradQFn.apply(g64, v64, inv_sqrt_d)
-            assert isinstance(gq, Tensor)
+            if not isinstance(gq, Tensor):
+                raise TypeError(f"Expected Tensor from _ScaledAttnGradQFn, got {type(gq).__name__}")
             grad_q = gq
         return grad_g, grad_q, None
 
@@ -1191,11 +1407,13 @@ class _ScaledAttentionLogitsFn(torch.autograd.Function):
         grad_eb: Tensor | None = g64 if ctx.needs_input_grad[2] else None
         if ctx.needs_input_grad[0]:
             gq = _ScaledAttnGradQFn.apply(g64, k_64, inv_sqrt_d)
-            assert isinstance(gq, Tensor)
+            if not isinstance(gq, Tensor):
+                raise TypeError(f"Expected Tensor from _ScaledAttnGradQFn, got {type(gq).__name__}")
             grad_q = gq
         if ctx.needs_input_grad[1]:
             gk = _ScaledAttnGradKFn.apply(g64, q_64, inv_sqrt_d)
-            assert isinstance(gk, Tensor)
+            if not isinstance(gk, Tensor):
+                raise TypeError(f"Expected Tensor from _ScaledAttnGradKFn, got {type(gk).__name__}")
             grad_k = gk
         return grad_q, grad_k, grad_eb, None
 
@@ -1213,7 +1431,8 @@ def _scaled_attention_logits_fp64_torch(
         else eb_64
     )
     out = _ScaledAttentionLogitsFn.apply(q_64, k_64, eb, float(inv_sqrt_d))
-    assert isinstance(out, Tensor)
+    if not isinstance(out, Tensor):
+        raise TypeError(f"Expected Tensor from _ScaledAttentionLogitsFn, got {type(out).__name__}")
     return out
 
 
@@ -1250,7 +1469,10 @@ def smooth_orthogonal_surprise_torch(
     e64 = event_emb.to(dtype=torch.float64)
     p64 = prior_emb.to(dtype=torch.float64)
     r64 = _SmoothOrthogonalSurpriseFn.apply(e64, p64, eps_f)
-    assert isinstance(r64, Tensor)
+    if not isinstance(r64, Tensor):
+        raise TypeError(
+            f"Expected Tensor from _SmoothOrthogonalSurpriseFn, got {type(r64).__name__}"
+        )
     out = r64.to(dtype=event_emb.dtype)
     if not bool(torch.isfinite(out).all().item()):
         raise OverflowError(
@@ -1399,6 +1621,10 @@ def _assert_int64_ts_tensor(
         sel = ts.reshape(-1)
     else:
         am = active_mask.to(device=ts.device, dtype=torch.bool)
+        if ts.shape != am.shape:
+            raise ValueError(
+                f"{name} shape {tuple(ts.shape)} must match active_mask shape {tuple(am.shape)}"
+            )
         if not bool(am.any().item()):
             return ts
         sel = ts[am]
@@ -2029,7 +2255,8 @@ class SurpriseResidualDecomposer:
             cons = latest.macro_consensus
             mom20 = latest.momentum_20d
             opt_pres = latest.options_presence
-            assert opt_pres is not None
+            if opt_pres is None:
+                raise RuntimeError("latest.options_presence unexpectedly None")
         else:
             has_obs = False
             p_run = 0.0
@@ -2328,7 +2555,8 @@ class SurpriseResidualDecomposer:
                     f"SurpriseDecompositionResult.{s_name} is non-finite ({s_val!r})"
                 )
 
-        assert event.instrument_type is not None
+        if event.instrument_type is None:
+            raise ValueError("event.instrument_type must not be None")
         return SurpriseDecompositionResult(
             event_id=event.event_id,
             asset_uid=event.asset_uid,
@@ -2597,6 +2825,11 @@ class NarrativeMicrostructureFuserConfig:
     init_seed: int | None = 15031
 
     def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError(
+                f"NarrativeMicrostructureFuserConfig.enabled must be strict bool, "
+                f"got {type(self.enabled).__name__}"
+            )
         mode = resolve_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         for name in ("d_model", "surprise_dim", "scalar_dim", "micro_dim", "n_heads"):
@@ -2738,7 +2971,14 @@ class CausalNarrativeMicrostructureFuser(nn.Module):
         return_diagnostics: bool = False,
     ) -> Tensor | tuple[Tensor, NarrativeMicrostructureFusionDiagnostics]:
         """Fuse narrative surprise with strictly causal post-arrival ``1m/5m/15m`` bars."""
-        is_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        if type(return_diagnostics) is not bool:
+            raise TypeError(
+                f"return_diagnostics must be strict bool, got {type(return_diagnostics).__name__}"
+            )
+        assert_strict_ieee_fp32_runtime_policy(device=hidden.device)
+        is_enabled = self.enabled if enabled is None else enabled
         if not is_enabled:
             if return_diagnostics:
                 return hidden, NarrativeMicrostructureFusionDiagnostics(
@@ -3070,7 +3310,7 @@ class CausalNarrativeMicrostructureFuser(nn.Module):
             raise ValueError(
                 f"Final fused residual sum overflowed finite range of dtype {orig_dtype}"
             )
-        out = out_flat.reshape(*lead_shape, self.d_model)
+        out = attach_strict_ieee_fp32_backward_guard(out_flat.reshape(*lead_shape, self.d_model))
 
         if return_diagnostics:
             gate_mean = float(g_micro_64.detach().mean().item()) if g_micro_64.numel() > 0 else 0.0

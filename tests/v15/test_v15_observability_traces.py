@@ -2664,11 +2664,29 @@ def test_pass3_p0_1_enforce_legacy_resets_and_asymmetric_cudnn_import() -> None:
         assert proc.returncode == 0, f"code={code!r}\nstdout={proc.stdout}\nstderr={proc.stderr}"
         return proc.stdout.strip()
 
-    # 1. Fresh untouched startup boots compliant=True with zero warnings
+    # 1. Option A (#2657): bare import leaves all 9 PyTorch fp32_precision knobs unmutated (pure)
+    #    with zero warnings; explicit enforce_strict_ieee_fp32() brings all 9 knobs to compliance.
     out_clean = _run(
+        "import torch\n"
+        "_snap = lambda: (\n"
+        "    torch.backends.fp32_precision,\n"
+        "    torch.backends.cuda.matmul.fp32_precision,\n"
+        "    torch.backends.cudnn.fp32_precision,\n"
+        "    torch.backends.cudnn.conv.fp32_precision,\n"
+        "    torch.backends.cudnn.rnn.fp32_precision,\n"
+        "    torch.backends.mkldnn.fp32_precision,\n"
+        "    torch.backends.mkldnn.matmul.fp32_precision,\n"
+        "    torch.backends.mkldnn.conv.fp32_precision,\n"
+        "    torch.backends.mkldnn.rnn.fp32_precision,\n"
+        ")\n"
+        "pre = _snap()\n"
         "from mars_titan.v15.tier_b import v15_observability_traces as m\n"
+        "assert _snap() == pre, f'Import mutated knobs: {pre} -> {_snap()}'\n"
+        "m.enforce_strict_ieee_fp32()\n"
         "p = m.snapshot_precision_policy_1934()\n"
         "assert p['compliant'] is True, p\n"
+        "assert _snap() == ('ieee',) * 9, _snap()\n"
+        "m.assert_strict_ieee_fp32_runtime()\n"
         "print('CLEAN_OK')"
     )
     assert out_clean == "CLEAN_OK"

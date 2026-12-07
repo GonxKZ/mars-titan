@@ -42,6 +42,7 @@ import math
 import os
 import re
 import time
+import uuid
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -163,9 +164,7 @@ __all__ = [
 ]
 
 DEFAULT_STATE_ROOT: Path = Path("/home/gpic/.local/state/mars-titan")
-DEFAULT_OVERLAY_ROOT: Path = (
-    DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
-)
+DEFAULT_OVERLAY_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
 DEFAULT_OVERLAY_BUDGET_BYTES: int = 300 * 1024 * 1024  # 300 MiB strict ceiling
 
 EPOCH_ORIGIN: dt.date = dt.date(1970, 1, 1)
@@ -336,30 +335,79 @@ def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    data = (
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    size_b = len(data)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
     return {
         "path": str(path),
-        "bytes": int(path.stat().st_size),
-        "sha256": _sha256_file(path),
+        "bytes": size_b,
+        "sha256": digest,
     }
 
 
 def _atomic_write_parquet(path: Path, table: pa.Table) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    pq.write_table(table, tmp, compression="zstd", compression_level=6)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            pq.write_table(table, fh, compression="zstd", compression_level=6)
+            fh.flush()
+            os.fsync(fh.fileno())
+        digest = _sha256_file(tmp)
+        size_b = int(tmp.stat().st_size)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
     return {
         "path": str(path),
-        "bytes": int(path.stat().st_size),
+        "bytes": size_b,
         "rows": int(table.num_rows),
         "columns": list(table.column_names),
-        "sha256": _sha256_file(path),
+        "sha256": digest,
     }
 
 
@@ -368,9 +416,7 @@ def _assert_not_holdout_path(path: Path) -> None:
     low = str(path).lower()
     for token in ("holdout_2024", "lake_2024_sealed"):
         if token in low:
-            raise SealViolationError(
-                f"Mode A reader refused sealed Mode B holdout path: {path}"
-            )
+            raise SealViolationError(f"Mode A reader refused sealed Mode B holdout path: {path}")
 
 
 def _format_stat_date(val: Any, col_name: str) -> str | None:
@@ -426,7 +472,9 @@ def _format_stat_date(val: Any, col_name: str) -> str | None:
                 except ValueError:
                     continue
         return None
-    if isinstance(val, (int, np.integer)):
+    if isinstance(val, (int, np.integer)) and not isinstance(
+        val, (bool, np.bool_, np.timedelta64, np.datetime64)
+    ):
         iv = int(val)
         low = col_name.lower()
         if low == "year" and 1800 <= iv <= 2100:
@@ -462,7 +510,7 @@ def _is_lexicographically_orderable_date_stat(val: Any) -> bool:
     if isinstance(val, (bytes, bytearray)):
         try:
             val = val.decode("utf-8", errors="ignore")
-        except Exception:
+        except (UnicodeError, TypeError):
             return False
     if isinstance(val, str):
         s = val.strip()
@@ -630,9 +678,7 @@ def _inspect_parquet_metadata(
     for col in names:
         cl = col.lower()
         if col not in candidates and (
-            ("date" in cl and not cl.startswith("rows_with_"))
-            or "time" in cl
-            or cl in {"dt", "ym"}
+            ("date" in cl and not cl.startswith("rows_with_")) or "time" in cl or cl in {"dt", "ym"}
         ):
             candidates.append(col)
 
@@ -826,9 +872,7 @@ def _inspect_parquet_metadata(
     }
 
 
-def _scan_float_array_nonfinite(
-    arr: np.ndarray, slice_rows: int = 100_000
-) -> tuple[int, int, int]:
+def _scan_float_array_nonfinite(arr: np.ndarray, slice_rows: int = 100_000) -> tuple[int, int, int]:
     """Stream-scan 100% of a float memmap array returning (total_elements, n_nan, n_inf)."""
     n_elems = int(arr.size)
     if n_elems == 0:
@@ -1041,7 +1085,9 @@ def verify_bcast_chunks_against_session_store(
 ) -> dict[str, Any]:
     """Independently cross-verify broadcast chunk counts via ``SessionStore`` decoder."""
     sdir = v14_root / "store" / store_rel
-    man = json.loads((sdir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (sdir / "manifest.json").read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+    )
     sessions = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
     store = SessionStore(sdir, max_open_chunks=2)
     out: dict[str, Any] = {}
@@ -1103,7 +1149,9 @@ def audit_v14_complete_172_chunks(
             raise FileNotFoundError(f"Missing store manifest: {man_path}")
         man_sha = _sha256_file(man_path)
         index_metadata_sha256[f"store/{store_key}/manifest.json"] = man_sha
-        man: dict[str, Any] = json.loads(man_path.read_text(encoding="utf-8"))
+        man: dict[str, Any] = json.loads(
+            man_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
         chunks_meta: list[dict[str, Any]] = list(man["chunks"])
         sessions_arr = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
 
@@ -1152,9 +1200,7 @@ def audit_v14_complete_172_chunks(
         s_tv = sum(r["n_target_valid"] for r in chunk_results)
         s_drift_chunks = sum(1 for r in chunk_results if r["structural_schema_drift"])
         s_5of6 = sum(
-            1
-            for r in chunk_results
-            if r["horizon_width"] == 6 and r["horizon_empty_slots"] == 5
+            1 for r in chunk_results if r["horizon_width"] == 6 and r["horizon_empty_slots"] == 5
         )
         s_min_day = min(r["min_day_int"] for r in chunk_results)
         s_max_day = max(r["max_day_int"] for r in chunk_results)
@@ -1180,9 +1226,7 @@ def audit_v14_complete_172_chunks(
             "row_count_matches_manifest": bool(s_rows == int(man.get("n_rows", -1))),
             "n_sessions": s_sessions,
             "manifest_n_sessions": int(man.get("n_sessions", -1)),
-            "session_count_matches_manifest": bool(
-                s_sessions == int(man.get("n_sessions", -1))
-            ),
+            "session_count_matches_manifest": bool(s_sessions == int(man.get("n_sessions", -1))),
             "first_day_int": s_min_day,
             "last_day_int": s_max_day,
             "first_date": _epoch_day_to_iso(s_min_day),
@@ -1241,9 +1285,7 @@ def audit_v14_complete_172_chunks(
         v14_root, store_rel="US/century", chunk_ids=(1, 5)
     )
     for c_key, xinfo in bcast_xcheck.items():
-        cmatch = next(
-            c for c in stores_out["US/century"]["chunks_summary"] if c["dir"] == c_key
-        )
+        cmatch = next(c for c in stores_out["US/century"]["chunks_summary"] if c["dir"] == c_key)
         if cmatch["n_target_valid"] != xinfo["session_store_target_valid"]:
             raise RuntimeError(
                 f"Broadcast target_valid mismatch on US/century/{c_key}: "
@@ -1259,7 +1301,7 @@ def audit_v14_complete_172_chunks(
         tks_p = gd / "tickers.json"
         se_p = gd / "session_epochs.npy"
         cse_p = gd / "century_session_epochs.npy"
-        tks = json.loads(tks_p.read_text(encoding="utf-8"))
+        tks = json.loads(tks_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         se = np.load(se_p)
         index_metadata_sha256[f"grid/{mkt}/tickers.json"] = _sha256_file(tks_p)
         index_metadata_sha256[f"grid/{mkt}/session_epochs.npy"] = _sha256_file(se_p)
@@ -1274,9 +1316,7 @@ def audit_v14_complete_172_chunks(
         }
         if cse_p.is_file():
             cse = np.load(cse_p)
-            index_metadata_sha256[f"grid/{mkt}/century_session_epochs.npy"] = _sha256_file(
-                cse_p
-            )
+            index_metadata_sha256[f"grid/{mkt}/century_session_epochs.npy"] = _sha256_file(cse_p)
             entry["n_century_sessions"] = int(cse.size)
             entry["century_first_date"] = _epoch_day_to_iso(int(cse[0]))
             entry["century_last_date"] = _epoch_day_to_iso(int(cse[-1]))
@@ -1295,7 +1335,11 @@ def audit_v14_complete_172_chunks(
         meta_p = pd_dir / "meta.json"
         if meta_p.is_file():
             index_metadata_sha256[f"panels/{mkt}/meta.json"] = _sha256_file(meta_p)
-        meta_j = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+        meta_j = (
+            json.loads(meta_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            if meta_p.is_file()
+            else {}
+        )
         arrays_info: dict[str, Any] = {}
         p_bytes = 0
         p_float_elems = 0
@@ -1347,7 +1391,11 @@ def audit_v14_complete_172_chunks(
             blocks_total_bytes += b_bytes
             man_p = bdir / "manifest.json"
             ver_p = bdir / "VERIFIED.json"
-            man_data = json.loads(man_p.read_text(encoding="utf-8")) if man_p.is_file() else {}
+            man_data = (
+                json.loads(man_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+                if man_p.is_file()
+                else {}
+            )
             if man_p.is_file():
                 index_metadata_sha256[f"blocks/{mkt}/{bdir.name}/manifest.json"] = _sha256_file(
                     man_p
@@ -1374,10 +1422,12 @@ def audit_v14_complete_172_chunks(
             }
             co_man = bdir / "crypto_overlay" / "manifest.json"
             if co_man.is_file():
-                co_data = json.loads(co_man.read_text(encoding="utf-8"))
-                index_metadata_sha256[
-                    f"blocks/{mkt}/{bdir.name}/crypto_overlay/manifest.json"
-                ] = _sha256_file(co_man)
+                co_data = json.loads(
+                    co_man.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+                )
+                index_metadata_sha256[f"blocks/{mkt}/{bdir.name}/crypto_overlay/manifest.json"] = (
+                    _sha256_file(co_man)
+                )
                 b_entry["crypto_overlay"] = {
                     "nnz": co_data.get("nnz"),
                     "n_assets": co_data.get("n_assets"),
@@ -1548,12 +1598,7 @@ def _load_us_exchange_and_sec_metadata(
     exchange_map: dict[str, str] = {}
 
     dolt_sym = (
-        state_root
-        / "external_v13"
-        / "us_delisted"
-        / "raw"
-        / "dolt_stocks"
-        / "symbol_sealed.csv"
+        state_root / "external_v13" / "us_delisted" / "raw" / "dolt_stocks" / "symbol_sealed.csv"
     )
     if dolt_sym.is_file():
         _assert_not_holdout_path(dolt_sym)
@@ -1573,9 +1618,7 @@ def _load_us_exchange_and_sec_metadata(
         _assert_not_holdout_path(ent_p)
         ent_schema = set(pq.read_schema(ent_p).names)
         read_cols = [
-            c
-            for c in ("cik", "ticker", "exchange", "valid_from", "valid_to")
-            if c in ent_schema
+            c for c in ("cik", "ticker", "exchange", "valid_from", "valid_to") if c in ent_schema
         ]
         tbl_e = pq.read_table(ent_p, columns=read_cols)
         n_ent = tbl_e.num_rows
@@ -1692,7 +1735,10 @@ def discover_crypto_um_perp_only_symbols(state_root: Path) -> set[str]:
     v14 = state_root / "dataset_v14_complete"
     cry_tks = [
         str(t).strip().upper()
-        for t in json.loads((v14 / "grid" / "CRYPTO" / "tickers.json").read_text("utf-8"))
+        for t in json.loads(
+            (v14 / "grid" / "CRYPTO" / "tickers.json").read_text("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
     ]
     bv_dir = state_root / "external_v13" / "binance_vision"
     v11_mp = state_root / "dataset_v11_crypto_24x7_pre2024" / "CRYPTO_MANIFEST.json"
@@ -1714,7 +1760,10 @@ def _scan_store_asset_lifespans(
     crypto_only: bool | None = None,
 ) -> dict[int, tuple[int, int, int]]:
     """Scan all chunks of a store returning aid -> (first_day, last_day, n_sessions_observed)."""
-    man = json.loads((store_dir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (store_dir / "manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     sessions = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
     first_d: dict[int, int] = {}
     last_d: dict[int, int] = {}
@@ -1787,29 +1836,34 @@ def build_canonical_asset_uid_master_map(
     um_perp_only_syms = discover_crypto_um_perp_only_symbols(config.state_root)
 
     us_cen_life = _scan_store_asset_lifespans(v14 / "store" / "US" / "century")
-    us_mod_eq_life = _scan_store_asset_lifespans(
-        v14 / "store" / "US" / "modern", crypto_only=False
-    )
-    us_mod_cry_life = _scan_store_asset_lifespans(
-        v14 / "store" / "US" / "modern", crypto_only=True
-    )
+    us_mod_eq_life = _scan_store_asset_lifespans(v14 / "store" / "US" / "modern", crypto_only=False)
+    us_mod_cry_life = _scan_store_asset_lifespans(v14 / "store" / "US" / "modern", crypto_only=True)
     cn_cen_life = _scan_store_asset_lifespans(v14 / "store" / "CN" / "century")
-    cn_mod_eq_life = _scan_store_asset_lifespans(
-        v14 / "store" / "CN" / "modern", crypto_only=False
-    )
-    cn_mod_cry_life = _scan_store_asset_lifespans(
-        v14 / "store" / "CN" / "modern", crypto_only=True
-    )
+    cn_mod_eq_life = _scan_store_asset_lifespans(v14 / "store" / "CN" / "modern", crypto_only=False)
+    cn_mod_cry_life = _scan_store_asset_lifespans(v14 / "store" / "CN" / "modern", crypto_only=True)
     cry_mod_life = _scan_store_asset_lifespans(v14 / "store" / "CRYPTO" / "modern")
     canonical_cry_dates = extract_canonical_crypto_listing_dates_from_store(v14)
 
-    us_tickers: list[str] = json.loads((v14 / "grid" / "US" / "tickers.json").read_text("utf-8"))
-    cn_tickers: list[str] = json.loads((v14 / "grid" / "CN" / "tickers.json").read_text("utf-8"))
-    cry_tickers: list[str] = json.loads(
-        (v14 / "grid" / "CRYPTO" / "tickers.json").read_text("utf-8")
+    us_tickers: list[str] = json.loads(
+        (v14 / "grid" / "US" / "tickers.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
     )
-    us_mod_man = json.loads((v14 / "store" / "US" / "modern" / "manifest.json").read_text("utf-8"))
-    cn_mod_man = json.loads((v14 / "store" / "CN" / "modern" / "manifest.json").read_text("utf-8"))
+    cn_tickers: list[str] = json.loads(
+        (v14 / "grid" / "CN" / "tickers.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    cry_tickers: list[str] = json.loads(
+        (v14 / "grid" / "CRYPTO" / "tickers.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    us_mod_man = json.loads(
+        (v14 / "store" / "US" / "modern" / "manifest.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    cn_mod_man = json.loads(
+        (v14 / "store" / "CN" / "modern" / "manifest.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     n_us_eq = int(us_mod_man["meta"]["splits_meta"]["n_equity_tickers"])
     n_cn_eq = int(cn_mod_man["meta"]["splits_meta"]["n_equity_tickers"])
 
@@ -1828,15 +1882,9 @@ def build_canonical_asset_uid_master_map(
     out_of_range_cn_crypto = [
         aid for aid in sorted(cn_mod_cry_life) if not (n_cn_eq <= aid < len(cn_tickers))
     ]
-    out_of_range_us_eq = [
-        aid for aid in sorted(us_mod_eq_life) if not (0 <= aid < n_us_eq)
-    ]
-    out_of_range_cn_eq = [
-        aid for aid in sorted(cn_mod_eq_life) if not (0 <= aid < n_cn_eq)
-    ]
-    out_of_range_cry = [
-        aid for aid in sorted(cry_mod_life) if not (0 <= aid < len(cry_tickers))
-    ]
+    out_of_range_us_eq = [aid for aid in sorted(us_mod_eq_life) if not (0 <= aid < n_us_eq)]
+    out_of_range_cn_eq = [aid for aid in sorted(cn_mod_eq_life) if not (0 <= aid < n_cn_eq)]
+    out_of_range_cry = [aid for aid in sorted(cry_mod_life) if not (0 <= aid < len(cry_tickers))]
     if (
         out_of_range_us_crypto
         or out_of_range_cn_crypto
@@ -2129,7 +2177,9 @@ def build_canonical_asset_uid_master_map(
     extra_v11_crypto = 0
     v11_man_p = config.state_root / "dataset_v11_crypto_24x7_pre2024" / "CRYPTO_MANIFEST.json"
     if v11_man_p.is_file():
-        v11_man = json.loads(v11_man_p.read_text(encoding="utf-8"))
+        v11_man = json.loads(
+            v11_man_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
         for sym, cov in sorted(v11_man.get("symbol_coverage", {}).items()):
             sym_u = str(sym).strip().upper()
             if int(cov.get("pre2024_days", 0)) <= 0 or sym_u in cry_uid_by_symbol:
@@ -2219,12 +2269,17 @@ def build_canonical_asset_uid_master_map(
 
     gv_a = compute_asset_uid(MarketId.US_EQ, InstrumentType.SINGLE_STOCK_US, "A", 1)
     gv_kf = compute_asset_uid(MarketId.US_EQ, InstrumentType.CRSP_PORTFOLIO_1926, "KF_PORT_1540", 1)
-    gv_combo = compute_asset_uid(
-        MarketId.CRYPTO_24X7, InstrumentType.CRYPTO_PERP, "COMBOUSDT", 1
-    )
-    assert gv_a == GOLDEN_UID_A
-    assert gv_kf == GOLDEN_UID_KF_PORT_1540
-    assert gv_combo == GOLDEN_UID_COMBOUSDT_PERP
+    gv_combo = compute_asset_uid(MarketId.CRYPTO_24X7, InstrumentType.CRYPTO_PERP, "COMBOUSDT", 1)
+    if gv_a != GOLDEN_UID_A:
+        raise RuntimeError(f"Golden UID mismatch for 'A': {gv_a:#x} != {GOLDEN_UID_A:#x}")
+    if gv_kf != GOLDEN_UID_KF_PORT_1540:
+        raise RuntimeError(
+            f"Golden UID mismatch for 'KF_PORT_1540': {gv_kf:#x} != {GOLDEN_UID_KF_PORT_1540:#x}"
+        )
+    if gv_combo != GOLDEN_UID_COMBOUSDT_PERP:
+        raise RuntimeError(
+            f"Golden UID mismatch for 'COMBOUSDT': {gv_combo:#x} != {GOLDEN_UID_COMBOUSDT_PERP:#x}"
+        )
 
     w1_cen_row = next(
         (r for r in rows if r["universe"] == "US_1926_CENTURY" and r["legacy_asset_id"] == 15400),
@@ -2374,12 +2429,16 @@ def _scan_modern_store_stale_closes(
         lookahead!).
     """
     mod_dir = v14_root / "store" / market / "modern"
-    man = json.loads((mod_dir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (mod_dir / "manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     sessions = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
     t_len = int(sessions.shape[0])
     splits_meta = man.get("meta", {}).get("splits_meta", {})
     tickers: list[str] = json.loads(
-        (v14_root / "grid" / market / "tickers.json").read_text(encoding="utf-8")
+        (v14_root / "grid" / market / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
     )
     n_eq = len(tickers) if market == "CRYPTO" else int(splits_meta["n_equity_tickers"])
     if quarantine_uids_by_session is not None and (
@@ -2773,9 +2832,7 @@ def audit_stale_close_overlay_roundtrip_reader(
         "n_unknown_mask_uids": n_unknown_mask_uids,
         "n_excess_quarantine_tradable_cells": int(scan["n_excess_quarantine_tradable_cells"]),
         "n_excess_quarantine_already_invalid": int(scan["n_excess_quarantine_already_invalid"]),
-        "n_excess_quarantine_absent_at_session": int(
-            scan["n_excess_quarantine_absent_at_session"]
-        ),
+        "n_excess_quarantine_absent_at_session": int(scan["n_excess_quarantine_absent_at_session"]),
         "n_mask_duplicate_entries": int(scan["n_mask_duplicate_entries"]),
         "n_excess_quarantine_cells": int(scan["n_excess_quarantine_cells"]),
         "n_exited_margin_20": int(scan["exited_margin"].sum()),
@@ -2790,9 +2847,7 @@ def audit_stale_close_overlay_roundtrip_reader(
         "per_asset_terminal_stale_remaining": scan["stale_strict"],
         "per_asset_interior_stale_remaining": scan["pure_interior_stale_counts"],
         "episode_stale_remaining_by_key": scan["episode_stale_remaining_by_key"],
-        "episode_interior_stale_remaining_by_key": scan[
-            "episode_interior_stale_remaining_by_key"
-        ],
+        "episode_interior_stale_remaining_by_key": scan["episode_interior_stale_remaining_by_key"],
     }
 
 
@@ -2873,6 +2928,16 @@ def build_causal_delisting_at_exit_and_followup_records(
         for r in sec_rec.get(code, ()):
             f_day = int(r["filing_day"])
             f_avail = int(r["filing_avail_ts_ns"])
+            if f_avail in (INT64_MIN_SENTINEL, INT64_MIN_SENTINEL + 1):
+                raise ValueError(
+                    f"SEC filing_avail_ts_ns contains reserved sentinel value {f_avail}"
+                )
+            if "effective_ts_ns" in r:
+                f_eff = int(r["effective_ts_ns"])
+                if f_eff in (INT64_MIN_SENTINEL, INT64_MIN_SENTINEL + 1):
+                    raise ValueError(
+                        f"SEC effective_ts_ns contains reserved sentinel value {f_eff}"
+                    )
             if not (win_lo_day <= f_day <= win_hi_day) or f_avail >= SEAL_CUTOFF_TS_NS:
                 continue
             if f_avail <= confirm_ns:
@@ -2891,18 +2956,18 @@ def build_causal_delisting_at_exit_and_followup_records(
     has_301_at_exit = bool(at_301)
     has_201_at_exit = bool(at_201)
 
-    sec_103_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_103), default=-1)
-    sec_301_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_301), default=-1)
-    sec_201_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_201), default=-1)
+    sec_103_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_103), default=None)
+    sec_301_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_301), default=None)
+    sec_201_at_exit_avail_ns = max((int(r["filing_avail_ts_ns"]) for r in at_201), default=None)
     all_at_exit_hits = [*at_103, *at_301, *at_201]
-    sec_at_exit_max_avail_ns = max(
-        (int(r["filing_avail_ts_ns"]) for r in all_at_exit_hits), default=-1
+    sec_at_exit_max_avail_ns = (
+        max(int(r["filing_avail_ts_ns"]) for r in all_at_exit_hits) if all_at_exit_hits else None
     )
     primary_at_exit = (
         at_103[0] if at_103 else (at_301[0] if at_301 else (at_201[0] if at_201 else None))
     )
     sec_at_exit_eff_ns = (
-        int(primary_at_exit["effective_ts_ns"]) if primary_at_exit is not None else -1
+        int(primary_at_exit["effective_ts_ns"]) if primary_at_exit is not None else None
     )
 
     eff_exch_at_exit = (
@@ -2916,9 +2981,7 @@ def build_causal_delisting_at_exit_and_followup_records(
         last_traded_price=safe_px,
         is_cn_market=False,
         is_bankruptcy_8k_103=has_103_at_exit,
-        filing_public_available_ts_ns=(
-            sec_at_exit_max_avail_ns if sec_at_exit_max_avail_ns > 0 else None
-        ),
+        filing_public_available_ts_ns=sec_at_exit_max_avail_ns,
         delist_exit_ts_ns=confirm_ns,
     )
     res_at_exit = resolve_delisting_return(ev_at_exit, eps_ruin=DEFAULT_EPS_RUIN)
@@ -2970,11 +3033,29 @@ def build_causal_delisting_at_exit_and_followup_records(
         "has_sec_8k_103_at_exit": has_103_at_exit,
         "has_sec_8k_301_at_exit": has_301_at_exit,
         "has_sec_8k_201_at_exit": has_201_at_exit,
-        "sec_8k_103_avail_ts_ns": int(sec_103_at_exit_avail_ns),
-        "sec_8k_301_avail_ts_ns": int(sec_301_at_exit_avail_ns),
-        "sec_8k_201_avail_ts_ns": int(sec_201_at_exit_avail_ns),
-        "sec_effective_ts_ns": int(sec_at_exit_eff_ns),
-        "sec_filing_avail_ts_ns": int(sec_at_exit_max_avail_ns),
+        "sec_8k_103_avail_ts_ns": (
+            int(sec_103_at_exit_avail_ns)
+            if sec_103_at_exit_avail_ns is not None
+            else INT64_MIN_SENTINEL
+        ),
+        "sec_8k_301_avail_ts_ns": (
+            int(sec_301_at_exit_avail_ns)
+            if sec_301_at_exit_avail_ns is not None
+            else INT64_MIN_SENTINEL
+        ),
+        "sec_8k_201_avail_ts_ns": (
+            int(sec_201_at_exit_avail_ns)
+            if sec_201_at_exit_avail_ns is not None
+            else INT64_MIN_SENTINEL
+        ),
+        "sec_effective_ts_ns": (
+            int(sec_at_exit_eff_ns) if sec_at_exit_eff_ns is not None else INT64_MIN_SENTINEL
+        ),
+        "sec_filing_avail_ts_ns": (
+            int(sec_at_exit_max_avail_ns)
+            if sec_at_exit_max_avail_ns is not None
+            else INT64_MIN_SENTINEL
+        ),
         "dlret_tier": int(res_at_exit.tier),
         "dlret_tier_name": res_at_exit.tier.name,
         "dlret_provenance": int(res_at_exit.provenance),
@@ -3048,9 +3129,7 @@ def build_causal_delisting_at_exit_and_followup_records(
                 "cumulative_has_sec_8k_103": cum_103,
                 "cumulative_has_sec_8k_301": cum_301,
                 "cumulative_has_sec_8k_201": cum_201,
-                "revised_effective_exchange_tier": (
-                    "BANKRUPTCY_8K_103" if cum_103 else rev_exch
-                ),
+                "revised_effective_exchange_tier": ("BANKRUPTCY_8K_103" if cum_103 else rev_exch),
                 "revised_dlret_tier": int(res_rev.tier),
                 "revised_dlret_tier_name": res_rev.tier.name,
                 "revised_dlret_calibrated_prior": float(res_rev.dlret_fp64),
@@ -3061,18 +3140,21 @@ def build_causal_delisting_at_exit_and_followup_records(
     eff_exch_with_followups = (
         mapped_exchange if mapped_exchange != "UNKNOWN" else ("OTC" if cum_301 else "UNKNOWN")
     )
-    max_all_avail = max(
-        [sec_at_exit_max_avail_ns, *(int(r["followup_avail_ts_ns"]) for r in followup_rows)],
-        default=-1,
-    )
+    all_avail_candidates = [
+        *([] if sec_at_exit_max_avail_ns is None else [sec_at_exit_max_avail_ns]),
+        *(int(r["followup_avail_ts_ns"]) for r in followup_rows),
+    ]
+    max_all_avail = max(all_avail_candidates) if all_avail_candidates else None
     ev_with_followups = DelistingEvent(
         asset_uid=int(asset_uid),
         exchange=eff_exch_with_followups,
         last_traded_price=safe_px,
         is_cn_market=False,
         is_bankruptcy_8k_103=cum_103,
-        filing_public_available_ts_ns=max_all_avail if max_all_avail > 0 else None,
-        delist_exit_ts_ns=max(confirm_ns, max_all_avail) if max_all_avail > 0 else confirm_ns,
+        filing_public_available_ts_ns=max_all_avail,
+        delist_exit_ts_ns=(
+            max(confirm_ns, max_all_avail) if max_all_avail is not None else confirm_ns
+        ),
     )
     return at_exit_row, followup_rows, ev_at_exit, ev_with_followups
 
@@ -3267,9 +3349,7 @@ def build_us_delisting_quarantine_overlay(
     t0 = time.monotonic()
     v14 = config.state_root / "dataset_v14_complete"
     if exchange_map is None or sec_events_by_ticker is None:
-        exchange_map, sec_events_by_ticker = _load_us_exchange_and_sec_metadata(
-            config.state_root
-        )
+        exchange_map, sec_events_by_ticker = _load_us_exchange_and_sec_metadata(config.state_root)
 
     us_scan = _scan_modern_store_stale_closes(
         v14,
@@ -3527,9 +3607,7 @@ def build_us_delisting_quarantine_overlay(
                     "exit_confirmed_session_idx": r["exit_confirmed_session_idx"],
                     "exit_confirmed_date": r["exit_confirmed_date"],
                     "fabricated_target_return_before": r["fabricated_target_return_before"],
-                    "stale_close_remaining_after_overlay": r[
-                        "stale_close_remaining_after_overlay"
-                    ],
+                    "stale_close_remaining_after_overlay": r["stale_close_remaining_after_overlay"],
                     "effective_exchange_tier": r["effective_exchange_tier"],
                     "dlret_tier_name": r["dlret_tier_name"],
                     "delist_evidence_matured_ts_ns": r["delist_evidence_matured_ts_ns"],
@@ -3846,9 +3924,7 @@ def _build_h1y_eval_settlement_traces(
                 else:
                     t_code, m_ns = int(DlretTier.TIER3_RUIN_OR_UNOBSERVED), INT64_MIN_SENTINEL
                 has_valid_mat = (
-                    m_ns != INT64_MIN_SENTINEL
-                    and m_ns <= ex0_obs_ts
-                    and m_ns < SEAL_CUTOFF_TS_NS
+                    m_ns != INT64_MIN_SENTINEL and m_ns <= ex0_obs_ts and m_ns < SEAL_CUTOFF_TS_NS
                 )
                 cls_name = (
                     "delisted_dlret_tier2_imputed_matured"
@@ -3871,8 +3947,7 @@ def _build_h1y_eval_settlement_traces(
                         "label_avail_ts_ns": (
                             m_ns
                             if (
-                                has_valid_mat
-                                and cls_name != "delisted_unobserved_settlement_tier3"
+                                has_valid_mat and cls_name != "delisted_unobserved_settlement_tier3"
                             )
                             else None
                         ),
@@ -3974,12 +4049,16 @@ def _compute_real_per_asset_h1y_maturity(
     if settlement_lag_ns < 0:
         raise ValueError(f"settlement_lag_ns must be >= 0, got {settlement_lag_ns}")
     mod_dir = v14_root / "store" / market / "modern"
-    man = json.loads((mod_dir / "manifest.json").read_text(encoding="utf-8"))
+    man = json.loads(
+        (mod_dir / "manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     sessions = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
     t_len = int(sessions.shape[0])
     splits_meta = man.get("meta", {}).get("splits_meta", {})
     tickers: list[str] = json.loads(
-        (v14_root / "grid" / market / "tickers.json").read_text(encoding="utf-8")
+        (v14_root / "grid" / market / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
     )
     n_eq = len(tickers) if market == "CRYPTO" else int(splits_meta["n_equity_tickers"])
     mkt_enum = (
@@ -4007,10 +4086,7 @@ def _compute_real_per_asset_h1y_maturity(
         < SEAL_CUTOFF_TS_NS
     ):
         trace_sessions.add(eval_start + shift)
-    if (
-        _exit_obs_ts_ns(int(s_days[eval_end + shift])) + int(settlement_lag_ns)
-        < SEAL_CUTOFF_TS_NS
-    ):
+    if _exit_obs_ts_ns(int(s_days[eval_end + shift])) + int(settlement_lag_ns) < SEAL_CUTOFF_TS_NS:
         trace_sessions.add(eval_end + shift)
     trace_px_by_sess: dict[int, dict[int, float]] = {}
 
@@ -4092,9 +4168,7 @@ def _compute_real_per_asset_h1y_maturity(
             if bool(not_surv.any()):
                 # Purely causal exit confirmation as of exit_t (P1-1!):
                 confirmed_early = (
-                    not_surv
-                    & (causal_last_seen >= 0)
-                    & ((exit_t - causal_last_seen) >= k_margin)
+                    not_surv & (causal_last_seen >= 0) & ((exit_t - causal_last_seen) >= k_margin)
                 )
                 unconfirmed_at_exit = not_surv & (~confirmed_early)
                 n_untr_exit_gap += int(unconfirmed_at_exit.sum())
@@ -4129,7 +4203,8 @@ def _compute_real_per_asset_h1y_maturity(
                                 n_t3 += 1
 
         accounted = n_surv + n_untr_entry + n_untr_exit_gap + n_t1 + n_t2 + n_t3 + n_imm
-        assert accounted == n_total, f"{market}/{p.name} H_1Y accounting {accounted} != {n_total}"
+        if accounted != n_total:
+            raise RuntimeError(f"{market}/{p.name} H_1Y accounting {accounted} != {n_total}")
         max_avail_candidates = [x for x in (max_surv_ts, max_delist_ts) if x is not None]
         max_realized_avail = max(max_avail_candidates) if max_avail_candidates else None
         phases_out[p.name] = {
@@ -4473,9 +4548,7 @@ def audit_all_eastmoney_cn_parquets(config: FullDatasetAuditConfig) -> dict[str,
             continue
         sdf = pq.read_table(sp).to_pandas()
         assert_no_lookahead_columns(sdf.columns, table_kind=kind)
-        surv_s = [
-            c for c in sdf.columns if match_denylist_reason(c, table_kind=kind) is not None
-        ]
+        surv_s = [c for c in sdf.columns if match_denylist_reason(c, table_kind=kind) is not None]
         total_surviving_forbidden_cols += len(surv_s)
         av_s = sdf["avail_date"].astype("string").str.strip().str.slice(0, 10)
         ann_s = sdf["announcement_date"].astype("string").str.strip().str.slice(0, 10)
@@ -4882,7 +4955,10 @@ def _run_fast_exact_v15_causal_filter(
                     n_primaries_kept += 1
                 continue
 
-            assert ev.ticker is not None
+            if ev.ticker is None:
+                raise RuntimeError(
+                    f"Non-macro event {ev.event_id!r} missing required ticker after scope guard"
+                )
             tk = ev.ticker.strip().upper()
             # Pass 3A-2 P1-4: Key primary & secondary entity dedup/rate/fanout strictly by
             # permanent asset_uid when available (preventing reused-ticker cross-suppression!),
@@ -5020,7 +5096,8 @@ def _run_fast_exact_v15_causal_filter(
     total_acc = (
         n_primaries_kept + n_emitted_news + n_dedup_with_lineage + n_quarantined + n_rejected
     )
-    assert total_acc == n_in, f"QuantMind V15 accounting mismatch: {total_acc} != {n_in}"
+    if total_acc != n_in:
+        raise RuntimeError(f"QuantMind V15 accounting mismatch: {total_acc} != {n_in}")
     return (
         accepted,
         accounting,
@@ -5067,9 +5144,7 @@ def _build_v15_dual_mask_csr_from_events(
     if session_cutoff_ts_ns is not None:
         row_cutoffs_ns = np.asarray(session_cutoff_ts_ns, dtype=np.int64)
         if row_cutoffs_ns.shape != (t_len,):
-            raise ValueError(
-                f"session_cutoff_ts_ns shape {row_cutoffs_ns.shape} != ({t_len},)"
-            )
+            raise ValueError(f"session_cutoff_ts_ns shape {row_cutoffs_ns.shape} != ({t_len},)")
         if t_len > 1 and bool(np.any(np.diff(row_cutoffs_ns) < 0)):
             raise ValueError("session_cutoff_ts_ns must be monotonically non-decreasing")
         tz_mkt = _TZ_MAP.get(mkt, dt.UTC)
@@ -5080,7 +5155,10 @@ def _build_v15_dual_mask_csr_from_events(
             local_end = dt.datetime(d_next.year, d_next.month, d_next.day, 0, 0, 0, tzinfo=tz_mkt)
             day_start_ns = _to_utc_ns(local_start)
             day_end_ns = _to_utc_ns(local_end)
-            assert day_start_ns is not None and day_end_ns is not None
+            if day_start_ns is None or day_end_ns is None:
+                raise RuntimeError(
+                    f"Failed to compute UTC day bounds for civil date {d_civ.isoformat()}"
+                )
             c_i = int(row_cutoffs_ns[t_i])
             if c_i < day_start_ns or c_i >= day_end_ns:
                 raise ValueError(
@@ -5103,8 +5181,8 @@ def _build_v15_dual_mask_csr_from_events(
             return True
         return seal_epoch_day is not None and int(se[t_idx]) >= seal_epoch_day
 
-    default_itype = "SINGLE_STOCK_US" if mkt == "US" else (
-        "SINGLE_STOCK_CN" if mkt == "CN" else "CRYPTO_SPOT"
+    default_itype = (
+        "SINGLE_STOCK_US" if mkt == "US" else ("SINGLE_STOCK_CN" if mkt == "CN" else "CRYPTO_SPOT")
     )
     itype_list = (
         [_canonical_instrument_type_key(mkt, str(it)) for it in instrument_types]
@@ -5148,9 +5226,7 @@ def _build_v15_dual_mask_csr_from_events(
         scope = classify_event_scope(ev)
         if scope == EventScope.QUARANTINED_AMBIGUOUS:
             continue
-        s_idx = _assign_v15_causal_session_preserving_civil_date(
-            ev, session_epochs=se, market=mkt
-        )
+        s_idx = _assign_v15_causal_session_preserving_civil_date(ev, session_epochs=se, market=mkt)
         if s_idx < 0:
             n_out_of_grid += 1
             continue
@@ -5181,7 +5257,10 @@ def _build_v15_dual_mask_csr_from_events(
         if ev.asset_uid is not None:
             aid = uid_to_slot.get((mkt, ev_itype, int(ev.asset_uid)))
         else:
-            assert ev.ticker is not None
+            if ev.ticker is None:
+                raise RuntimeError(
+                    f"Non-macro event {ev.event_id!r} missing both asset_uid and ticker"
+                )
             cand_slots = key_to_slots.get((mkt, ev_itype, ev.ticker.strip().upper()))
             if cand_slots is None:
                 aid = None
@@ -5597,9 +5676,7 @@ def _evaluate_gate_qm3_on_v15_csr(
             beats_const_active = bool(
                 spearman_fit >= _QM_STRICT_SPEARMAN_FLOOR and mad_fit > 0.0 and iqr_fit > 0.0
             )
-            beats_const_nonzero = bool(
-                spearman_nz >= _QM_STRICT_SPEARMAN_FLOOR and mad_nz > 0.0
-            )
+            beats_const_nonzero = bool(spearman_nz >= _QM_STRICT_SPEARMAN_FLOOR and mad_nz > 0.0)
             sat_ok = sat_fit < _QM_STRICT_SAT_LIMIT
             iqr_ok = iqr_fit >= _QM_STRICT_IQR_FLOOR
             is_dense_core = ch in _QM_DENSE_CORE_CHANNELS
@@ -5979,8 +6056,12 @@ def _audit_quantmind_v14_block_before(
     """Measure legacy V14 `blocks/{market}/quantmind_v2` `|z|>=8` saturation BEFORE V15."""
     qd = v14_root / "blocks" / market / "quantmind_v2"
     feats = np.load(qd / "features.npy", mmap_mode="r")
-    sc_v14 = json.loads((qd / "scaler_train.json").read_text(encoding="utf-8"))
-    man = json.loads((qd / "manifest.json").read_text(encoding="utf-8"))
+    sc_v14 = json.loads(
+        (qd / "scaler_train.json").read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+    )
+    man = json.loads(
+        (qd / "manifest.json").read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+    )
     n_rows = int(feats.shape[0])
     c_old = np.asarray(sc_v14["center"], dtype=np.float64)
     s_old = np.maximum(np.asarray(sc_v14["scale"], dtype=np.float64), 1e-12)
@@ -6021,12 +6102,7 @@ def _normalize_cik_key(raw_cik: Any) -> str | None:
 def _load_us_etf_symbols(state_root: Path) -> set[str]:
     """Load canonical US ETF symbols (``is_etf == 1``) from sealed Dolt symbol catalog (P1-4)."""
     sym_csv = (
-        state_root
-        / "external_v13"
-        / "us_delisted"
-        / "raw"
-        / "dolt_stocks"
-        / "symbol_sealed.csv"
+        state_root / "external_v13" / "us_delisted" / "raw" / "dolt_stocks" / "symbol_sealed.csv"
     )
     if not sym_csv.is_file():
         return set()
@@ -6496,7 +6572,9 @@ def _load_cn_cninfo_causal_v15(
             ts_raw = tms_col[i]
             if ts_raw is None:
                 continue
-            if isinstance(ts_raw, (int, np.integer)) and not isinstance(ts_raw, bool):
+            if isinstance(ts_raw, (int, np.integer)) and not isinstance(
+                ts_raw, (bool, np.bool_, np.timedelta64, np.datetime64)
+            ):
                 pub_ns = int(ts_raw) * 1_000_000
                 loc_dt = dt.datetime.fromtimestamp(pub_ns / 1e9, tz=dt.UTC).astimezone(cn_tz)
                 utc_dt = dt.datetime.fromtimestamp(pub_ns / 1e9, tz=dt.UTC)
@@ -6669,7 +6747,8 @@ def _audit_quantmind_v15_replay_market(
     )
     sub_p = v14 / "blocks" / market / "quantmind_v2" / "tickers_subset.json"
     tickers: list[str] = json.loads(
-        (sub_p if sub_p.is_file() else (v14 / "grid" / market / "tickers.json")).read_text("utf-8")
+        (sub_p if sub_p.is_file() else (v14 / "grid" / market / "tickers.json")).read_text("utf-8"),
+        parse_constant=_reject_json_constant,
     )
     v14_before = _audit_quantmind_v14_block_before(v14, market)
 
@@ -6836,14 +6915,10 @@ def _audit_quantmind_v15_replay_market(
         # P1-18: NEVER fabricate arrival_ts_ns = pub_ts_ns when no distinct arrival clock exists!
         arr_ns: int | None = None
         civil_d: str | None = (
-            None
-            if ev.has_exact_time
-            else _infer_source_civil_date_iso(pub_ns, market)
+            None if ev.has_exact_time else _infer_source_civil_date_iso(pub_ns, market)
         )
         ev_id = f"{ev.source}|{idx}"
-        is_prim_src = bool(
-            ev.is_filing or ev.source.strip().lower() in PRIMARY_PROTECTED_SOURCES
-        )
+        is_prim_src = bool(ev.is_filing or ev.source.strip().lower() in PRIMARY_PROTECTED_SOURCES)
         acc_id = (
             _extract_canonical_accession_id(
                 ev.source,
@@ -7036,9 +7111,7 @@ def _audit_quantmind_v15_replay_market(
     )
 
     # Evaluate strict honest Gate_QM_3 across 100% of V15 dual-mask CSR rows + per era!
-    qm3 = _evaluate_gate_qm3_on_v15_csr(
-        raw_f, dual_m, s_idx_col, epochs, v15_scaler
-    )
+    qm3 = _evaluate_gate_qm3_on_v15_csr(raw_f, dual_m, s_idx_col, epochs, v15_scaler)
 
     # Persist compact real multi-era + flood-session V15 dual-mask CSR and verify round-trip read!
     csr_pq_path = config.overlay_root / f"quantmind_v15_dual_mask_csr_{market}.parquet"
@@ -7297,9 +7370,7 @@ def audit_quantmind_full_disk_antiflood_and_saturation(
         "n_cells_failed": int(
             us_v["n_era_channel_cells_failed"] + cn_v["n_era_channel_cells_failed"]
         ),
-        "n_dense_core_failures": int(
-            us_v["n_dense_core_failures"] + cn_v["n_dense_core_failures"]
-        ),
+        "n_dense_core_failures": int(us_v["n_dense_core_failures"] + cn_v["n_dense_core_failures"]),
         "all_markets_eras_sat_lt_0_5pct": bool(
             us_v["all_era_sat_lt_0_5pct"] and cn_v["all_era_sat_lt_0_5pct"]
         ),
@@ -7383,9 +7454,7 @@ def _audit_directory_tree(
         st["bytes"] += sz
 
         if p.suffix.lower() == ".json" and (
-            "manifest" in p.name.lower()
-            or p.name == "INDEX.json"
-            or "summary" in p.name.lower()
+            "manifest" in p.name.lower() or p.name == "INDEX.json" or "summary" in p.name.lower()
         ):
             manifests_sha256[str(rel_root)] = _sha256_file(p)
         elif p.suffix.lower() == ".parquet":
@@ -7459,7 +7528,11 @@ def audit_full_disk_mode_a_inventory(config: FullDatasetAuditConfig) -> dict[str
         if dname == "v14_classified_archive":
             idx_p = dpath / "INDEX.json"
             idx_sha = _sha256_file(idx_p) if idx_p.is_file() else None
-            idx_j = json.loads(idx_p.read_text(encoding="utf-8")) if idx_p.is_file() else {}
+            idx_j = (
+                json.loads(idx_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+                if idx_p.is_file()
+                else {}
+            )
             subdirs = (
                 sorted(p.name for p in dpath.iterdir() if p.is_dir()) if dpath.is_dir() else []
             )
@@ -7493,7 +7566,7 @@ def audit_full_disk_mode_a_inventory(config: FullDatasetAuditConfig) -> dict[str
     stage1_skips: dict[str, Any] = {}
     if skips_dir.is_dir():
         for sp in sorted(skips_dir.glob("skips_*.json")):
-            raw = json.loads(sp.read_text(encoding="utf-8"))
+            raw = json.loads(sp.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             stage1_skips[sp.stem] = len(raw) if isinstance(raw, (list, dict)) else 0
 
     agg_status: Counter[str] = Counter()
@@ -7615,9 +7688,7 @@ def run_full_dataset_streaming_audit(
     )
 
     # (b) Canonical BLAKE2b(digest_size=8) asset_uid Master Map (P0-1 alignment)
-    uid_table, uid_audit = build_canonical_asset_uid_master_map(
-        cfg, exchange_map=exchange_map
-    )
+    uid_table, uid_audit = build_canonical_asset_uid_master_map(cfg, exchange_map=exchange_map)
     written_files["asset_uid_master_map.parquet"] = _atomic_write_parquet(
         cfg.overlay_root / "asset_uid_master_map.parquet", uid_table
     )
@@ -7820,7 +7891,9 @@ def reverify_quantmind_csr_parquets_on_disk(
 ) -> dict[str, Any]:
     """Re-read BOTH physical US & CN QuantMind CSR parquets LIVE and refresh receipts (P1-6)."""
     ov = config.overlay_root
-    updated = json.loads(json.dumps(qm_audit))
+    updated = json.loads(
+        json.dumps(qm_audit, allow_nan=False), parse_constant=_reject_json_constant
+    )
     us_etf_syms = _load_us_etf_symbols(config.state_root)
     us_tks_p = (
         config.state_root
@@ -7832,7 +7905,9 @@ def reverify_quantmind_csr_parquets_on_disk(
     )
     us_etf_slot_ids: set[int] = set()
     if us_tks_p.is_file() and us_etf_syms:
-        us_tks = json.loads(us_tks_p.read_text(encoding="utf-8"))
+        us_tks = json.loads(
+            us_tks_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
         us_etf_slot_ids = {
             i for i, tk in enumerate(us_tks) if str(tk).strip().upper() in us_etf_syms
         }
@@ -7863,17 +7938,13 @@ def reverify_quantmind_csr_parquets_on_disk(
             ),
             "readback_ch0_17_z_carry_only_violations": int(rb["ch0_17_z_carry_only_violations"]),
             "readback_ch18_inactive_z_violations": int(rb["ch18_inactive_z_violations"]),
-            "readback_ch19_23_raw_inactive_violations": int(
-                rb["ch19_23_raw_inactive_violations"]
-            ),
+            "readback_ch19_23_raw_inactive_violations": int(rb["ch19_23_raw_inactive_violations"]),
             "readback_ch19_23_inactive_z_violations": int(rb["ch19_23_inactive_z_violations"]),
             "readback_all_24ch_inactive_z_violations": int(rb["all_24ch_inactive_z_violations"]),
             "readback_ch18_macro_nonzero_on_carry_only_rows": int(
                 rb["ch18_macro_nonzero_on_carry_only_rows"]
             ),
-            "readback_ch19_nonzero_on_double_bit_rows": int(
-                rb["ch19_nonzero_on_double_bit_rows"]
-            ),
+            "readback_ch19_nonzero_on_double_bit_rows": int(rb["ch19_nonzero_on_double_bit_rows"]),
         }
         if mkt == "US" and us_etf_slot_ids:
             etf_row_m = np.isin(rb["asset_ids"], list(us_etf_slot_ids))
@@ -8010,7 +8081,9 @@ def reverify_stale_close_mask_on_disk(
         and cry_after["n_excess_quarantine_cells"] == 0
     )
 
-    updated = json.loads(json.dumps(delist_audit))
+    updated = json.loads(
+        json.dumps(delist_audit, allow_nan=False), parse_constant=_reject_json_constant
+    )
     updated["stale_close_mask_overlay_rows"] = int(mask_receipt["rows"])
     updated["n_unrecognized_or_inactive_mask_rows"] = n_unrecognized_or_inactive_mask_rows
     updated["mask_file_receipt"] = mask_receipt
@@ -8030,16 +8103,15 @@ def reverify_stale_close_mask_on_disk(
     us_m["n_mask_uid_mismatches"] = int(us_after["n_mask_uid_mismatches"])
     us_m["n_unknown_mask_uids"] = int(us_after["n_unknown_mask_uids"])
     us_m["n_excess_quarantine_cells"] = int(us_after["n_excess_quarantine_cells"])
-    us_m["n_excess_quarantine_tradable_cells"] = int(
-        us_after["n_excess_quarantine_tradable_cells"]
-    )
+    us_m["n_excess_quarantine_tradable_cells"] = int(us_after["n_excess_quarantine_tradable_cells"])
     us_m["reader_roundtrip_verified"] = verified
     us_m["reader_verified_mask_sha256"] = mask_sha
 
     term_rem = us_after["per_asset_terminal_stale_remaining"]
     ep_rem_map = us_after["episode_stale_remaining_by_key"]
     us_tickers: list[str] = json.loads(
-        (v14 / "grid" / "US" / "tickers.json").read_text(encoding="utf-8")
+        (v14 / "grid" / "US" / "tickers.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
     )
     tk_to_aid = {str(t).strip().upper(): i for i, t in enumerate(us_tickers)}
     for w in us_m.get("named_witnesses", []):
@@ -8111,7 +8183,10 @@ def refresh_inventory_and_load_audit_result(
     # P0-2 / P1-7: Live-verify stale_close_quarantine_mask.parquet SHA-256 & permanent-key roundtrip
     mask_pq = ov / "stale_close_quarantine_mask.parquet"
     cur_mask_sha = _sha256_file(mask_pq)
-    delist_audit = json.loads((ov / "delisting_quarantine_audit.json").read_text("utf-8"))
+    delist_audit = json.loads(
+        (ov / "delisting_quarantine_audit.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     cached_mask_sha = delist_audit.get("reader_verified_mask_sha256")
     if always_reverify_stale_close_mask or cached_mask_sha != cur_mask_sha:
         delist_audit = reverify_stale_close_mask_on_disk(cfg, delist_audit)
@@ -8122,7 +8197,10 @@ def refresh_inventory_and_load_audit_result(
     _atomic_write_json(ov / "eastmoney_clean_schema_audit.json", em_audit)
 
     # P1-6 / P1-8: Live-verify BOTH US & CN QuantMind CSR Parquets on disk!
-    qm_audit = json.loads((ov / "quantmind_antiflood_overlay_audit.json").read_text("utf-8"))
+    qm_audit = json.loads(
+        (ov / "quantmind_antiflood_overlay_audit.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     qm_audit = reverify_quantmind_csr_parquets_on_disk(cfg, qm_audit)
     _atomic_write_json(ov / "quantmind_antiflood_overlay_audit.json", qm_audit)
 
@@ -8169,7 +8247,11 @@ def refresh_inventory_and_load_audit_result(
         )
     prev_man_p = ov / "overlays_manifest_sha256.json"
     prev_elapsed = (
-        float(json.loads(prev_man_p.read_text(encoding="utf-8")).get("elapsed_seconds", 0.0))
+        float(
+            json.loads(
+                prev_man_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+            ).get("elapsed_seconds", 0.0)
+        )
         if prev_man_p.is_file()
         else round(time.monotonic() - t_start, 2)
     )
@@ -8193,10 +8275,19 @@ def refresh_inventory_and_load_audit_result(
         "overlay_root": str(ov),
         "total_overlay_bytes": total_bytes,
         "total_overlay_mib": round(total_bytes / (1024 * 1024), 3),
-        "v14_census": json.loads((ov / "v14_complete_172_chunk_census.json").read_text("utf-8")),
-        "uid_audit": json.loads((ov / "asset_uid_master_map_audit.json").read_text("utf-8")),
+        "v14_census": json.loads(
+            (ov / "v14_complete_172_chunk_census.json").read_text("utf-8"),
+            parse_constant=_reject_json_constant,
+        ),
+        "uid_audit": json.loads(
+            (ov / "asset_uid_master_map_audit.json").read_text("utf-8"),
+            parse_constant=_reject_json_constant,
+        ),
         "delist_audit": delist_audit,
-        "h1y_calendars": json.loads((ov / "shifted_h1y_calendars.json").read_text("utf-8")),
+        "h1y_calendars": json.loads(
+            (ov / "shifted_h1y_calendars.json").read_text("utf-8"),
+            parse_constant=_reject_json_constant,
+        ),
         "eastmoney_audit": em_audit,
         "quantmind_audit": qm_audit,
         "mode_a_inventory": mode_a_inv,

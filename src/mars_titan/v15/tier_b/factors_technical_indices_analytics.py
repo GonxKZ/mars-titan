@@ -289,24 +289,33 @@ class AnalyticsPathMode(StrEnum):
 # ---------------------------------------------------------------------------
 
 
+def _safe_int_repr_fac(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _coerce_data_mode(value: DataMode | Enum | str | int) -> DataMode:
-    """Coerce ``DataMode`` fail-closed, rejecting booleans and foreign ``Enum`` subclasses."""
+    """Coerce ``DataMode`` fail-closed, rejecting booleans, timedeltas & foreign ``Enum``."""
     if type(value) is DataMode:
         return value
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"data_mode cannot be bool, got {value!r}")
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        raise TypeError(f"Unsupported data_mode type {type(value).__name__}")
     if isinstance(value, Enum):
         raise TypeError(
             f"Foreign Enum {type(value).__name__}.{value.name} rejected for data_mode; "
             "pass mars_titan.v15.contracts.types.DataMode"
         )
-    if isinstance(value, (int, np.signedinteger)):
+    if type(value) is int or (isinstance(value, np.signedinteger) and value.dtype.kind == "i"):
         iv = int(value)
         if iv == int(DataMode.MODE_A_PRE2024):
             return DataMode.MODE_A_PRE2024
         if iv == int(DataMode.MODE_B_LIVE_T0):
             return DataMode.MODE_B_LIVE_T0
-        raise ValueError(f"Invalid integer data_mode={iv}; expected 0 or 1")
+        raise ValueError(f"Invalid integer data_mode={_safe_int_repr_fac(iv)}; expected 0 or 1")
     if type(value) is str:
         norm = value.strip().upper()
         if norm in ("MODE_A_PRE2024", "MODE_A", "RESEARCH_HISTORICAL"):
@@ -542,22 +551,52 @@ def _validate_asset_uid(uid: Any, name: str = "asset_uid") -> int:
 
 
 def _validate_finite_float(val: Any, name: str) -> float:
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(
-        val, (int, float, np.integer, np.floating)
+    if type(val) is float:
+        fv = val
+    elif type(val) is int:
+        if val.bit_length() > 1024:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_fac(val)})")
+        try:
+            fv = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_fac(val)})") from exc
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
     ):
+        fv = float(val)
+    elif isinstance(val, np.floating):
+        if val.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} rejects forbidden float dtype "
+                f"{val.dtype}"
+            )
+        fv = float(val)
+    else:
         raise TypeError(f"{name} must be finite real number, got {type(val).__name__}")
-    fv = float(val)
     if not math.isfinite(fv):
         raise ValueError(f"{name} must be finite, got {fv!r}")
     return 0.0 if fv == 0.0 else fv
 
 
 def _validate_pos_int(val: Any, name: str, *, min_val: int = 1) -> int:
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(val, (int, np.integer)):
+    if type(val) is int:
+        iv = val
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
+    ):
+        iv = int(val)
+    else:
         raise TypeError(f"{name} must be exact integer, got {type(val).__name__}")
-    iv = int(val)
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr_fac(iv)})"
+        )
     if iv < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_val}, got {_safe_int_repr_fac(iv)}")
     return iv
 
 
@@ -6298,15 +6337,12 @@ def _assert_ieee_fp32_or_fp64_tensor(tensor: Tensor, name: str) -> Tensor:
 
 
 def _fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
-    """Overflow/underflow-safe RMSNorm computed via upward FP64 promotion (smooth gradcheck)."""
-    x64 = x.to(dtype=torch.float64)
-    w64 = weight.to(device=x.device, dtype=torch.float64)
-    # Rescale by detached per-token max magnitude so x^2 never overflows/underflows FP64!
-    scale = x64.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
-    xs = x64 / scale
-    eps_scaled = (math.sqrt(float(eps)) / scale).square()
-    rms = torch.sqrt(xs.square().mean(dim=-1, keepdim=True) + eps_scaled)
-    return (xs / rms) * w64
+    """Overflow/underflow-safe RMSNorm with exact radial-``eps`` VJP (fixes CX-W2-12)."""
+    from mars_titan.v15.tier_b.narrative_surprise_fusion import (
+        _fp64_safe_rmsnorm as _radial_rmsnorm_fp64,
+    )
+
+    return _radial_rmsnorm_fp64(x, weight, eps=float(eps))
 
 
 class FactorConditionedProjectionBridge(nn.Module):
@@ -6390,9 +6426,8 @@ class FactorConditionedProjectionBridge(nn.Module):
         if not is_enabled:
             return hidden
 
-        # Enforce #1934 pure IEEE FP32/FP64 runtime (autocast, TF32, PyTorch 2.14 fp32_precision,
-        # float32_matmul_precision == "highest", default dtype, inputs, params, and buffers).
-        assert_v15_strict_fp32_runtime()
+        # Validate explicit IEEE FP32/FP64 dtypes first (preserves contract regex), then enforce
+        # #1934 runtime knobs once (P2-8: deduplicated double call).
         _assert_ieee_fp32_or_fp64_tensor(hidden, "hidden")
         _assert_ieee_fp32_or_fp64_tensor(factor_features, "factor_features")
         for p_name, param in self.named_parameters():

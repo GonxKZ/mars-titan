@@ -50,6 +50,10 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.horizon_labels import (
     CANONICAL_12_HORIZON_CODES,
     CANONICAL_12_HORIZONS,
@@ -435,7 +439,8 @@ def derive_market_calendar_target_end_ts_ns(
                     )
                 row_markets.append(mkt_i)
     else:
-        assert market_id is not None
+        if market_id is None:
+            raise RuntimeError("market_id unexpectedly None")
         row_markets = [market_id] * n_rows
 
     sched_cache: dict[
@@ -1301,7 +1306,8 @@ def summarize_tail_shape_from_19q_fp64(
 
     def _exact_mant_exp_ratio(num_v: Tensor, den_v: Tensor, shift: Tensor) -> Tensor:
         res = _ExactMantExpRatioFn.apply(num_v, den_v, shift)
-        assert isinstance(res, Tensor)
+        if not isinstance(res, Tensor):
+            raise TypeError(f"Expected Tensor from _ExactMantExpRatioFn, got {type(res).__name__}")
         return res
 
     (q10_s, q50_s, q90_s), shift_skew = _prescale_overflow_guard(
@@ -1525,7 +1531,8 @@ def _vicreg_single_partition_fp64(
     var_safe = (zc_safe * zc_safe).sum(dim=0) / denom
     std_safe = torch.sqrt(var_safe + float(eps))
     std_huge = _ScaledHugeStdFn.apply(z_active, feat_exp, denom)
-    assert isinstance(std_huge, Tensor)
+    if not isinstance(std_huge, Tensor):
+        raise TypeError(f"Expected Tensor from _ScaledHugeStdFn, got {type(std_huge).__name__}")
     std64 = torch.where(is_huge_nonzero, std_huge, std_safe)
     zero_loss = (z_active * 0.0).sum()
     if float(var_weight) > 0.0:
@@ -1876,6 +1883,13 @@ class MarketPhysicsJEPAConfig:
     isolate_init_rng: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("require_post1992_for_ofi_vpin", "enabled", "isolate_init_rng"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"MarketPhysicsJEPAConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
         mode = _normalize_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         for name in (
@@ -2027,6 +2041,7 @@ class _PhysicsLatentEncoder(nn.Module):
                 nn.init.xavier_uniform_(self.skip.weight)
 
     def forward(self, x: Tensor) -> Tensor:
+        assert_strict_ieee_fp32_runtime_policy(device=x.device)
         _assert_ieee_float_tensor(self.fc1.weight, "encoder.fc1.weight")
         _assert_ieee_float_tensor(self.fc2.weight, "encoder.fc2.weight")
         _assert_ieee_float_tensor(self.in_norm_w, "encoder.in_norm_w")
@@ -2039,7 +2054,7 @@ class _PhysicsLatentEncoder(nn.Module):
         h = nn.functional.silu(self.fc1(x_norm))
         h = _fp64_safe_rmsnorm(h, self.mid_norm_w).to(dtype=param_dtype)
         out = self.fc2(h) + self.skip(x_norm)
-        return out.to(dtype=orig_dtype)
+        return attach_strict_ieee_fp32_backward_guard(out.to(dtype=orig_dtype))
 
 
 class _MultiHorizonLatentPredictor(nn.Module):
@@ -2069,6 +2084,7 @@ class _MultiHorizonLatentPredictor(nn.Module):
 
     def forward(self, z_ctx: Tensor, horizon_indices: Tensor) -> Tensor:
         """Predict future latent market-physics states ``(..., H, D_latent)``."""
+        assert_strict_ieee_fp32_runtime_policy(device=z_ctx.device)
         _assert_ieee_float_tensor(self.fc1.weight, "predictor.fc1.weight")
         _assert_ieee_float_tensor(self.fc2.weight, "predictor.fc2.weight")
         _assert_ieee_float_tensor(self.horizon_embeddings.weight, "predictor.horizon_embeddings")
@@ -2091,7 +2107,7 @@ class _MultiHorizonLatentPredictor(nn.Module):
         hid = _fp64_safe_rmsnorm(hid, self.mid_norm_w).to(dtype=param_dtype)
         delta = self.fc2(hid)
         out = z_exp + delta
-        return out.to(dtype=orig_dtype)
+        return attach_strict_ieee_fp32_backward_guard(out.to(dtype=orig_dtype))
 
 
 # ---------------------------------------------------------------------------
@@ -2311,6 +2327,7 @@ class MarketPhysicsJEPA(nn.Module):
 
     def encode_context(self, context_x: Tensor) -> Tensor:
         """Encode context observation(s) ``(..., input_dim)`` into latent physics state."""
+        assert_strict_ieee_fp32_runtime_policy(device=context_x.device)
         _assert_ieee_float_tensor(context_x, "context_x")
         if int(context_x.shape[-1]) != self.input_dim:
             raise ValueError(
@@ -2322,6 +2339,7 @@ class MarketPhysicsJEPA(nn.Module):
 
     def encode_target_nograd(self, target_x: Tensor) -> Tensor:
         """Encode future observation(s) strictly under ``torch.no_grad()`` + ``.detach()``."""
+        assert_strict_ieee_fp32_runtime_policy(device=target_x.device)
         _assert_ieee_float_tensor(target_x, "target_x")
         if int(target_x.shape[-1]) != self.input_dim:
             raise ValueError(
@@ -2385,7 +2403,10 @@ class MarketPhysicsJEPA(nn.Module):
         - ``enabled=True`` at init: exact ``0.000e+00`` initial residual perturbation with live
           non-zero ``dL/dW_out`` at step 0 and full encoder gradients from step 1 onward.
         """
-        is_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        assert_strict_ieee_fp32_runtime_policy(device=hidden.device)
+        is_enabled = self.enabled if enabled is None else enabled
         if not is_enabled:
             return hidden
 
@@ -2420,7 +2441,7 @@ class MarketPhysicsJEPA(nn.Module):
                     f"hidden prefix {tuple(hidden.shape[:-1])}"
                 )
             delta = torch.where(vm.unsqueeze(-1), delta, torch.zeros_like(delta))
-        return hidden + delta
+        return attach_strict_ieee_fp32_backward_guard(hidden + delta)
 
     def forward(
         self,
@@ -2628,7 +2649,8 @@ class MarketPhysicsJEPA(nn.Module):
             )
             eff_part_prefix = eff_part_flat.view(prefix_shape)
         else:
-            assert market_id is not None and instrument_type is not None
+            if market_id is None or instrument_type is None:
+                raise ValueError("market_id and instrument_type must both be provided")
             homog_pid = encode_fm8_partition_id(market_id, instrument_type)
             eff_part_prefix = torch.where(
                 vm_prefix,
@@ -2742,7 +2764,10 @@ class MarketPhysicsJEPA(nn.Module):
             data_mode=eff_mode,
         )
 
-        is_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        assert_strict_ieee_fp32_runtime_policy(device=dev)
+        is_enabled = self.enabled if enabled is None else enabled
         if not is_enabled:
             zero = torch.zeros((), dtype=torch.float64, device=dev)
             z_zero_ctx = torch.zeros(
@@ -3083,8 +3108,48 @@ def produce_vol_jump_vrp_target_fp64(
 
     Returns FP64 array ``[delta_log_rv, jump_var_share_tgt, delta_vrp_or_bv, vol_of_vol_shift]``.
     """
-    ctx = np.asarray(context_returns, dtype=np.float64)
-    tgt = np.asarray(target_returns, dtype=np.float64)
+
+    def _coerce_strict_fp64_ret(raw: Any, label: str) -> np.ndarray:
+        if isinstance(raw, np.ma.MaskedArray):
+            raise TypeError(f"{label} must not be a numpy.ma.MaskedArray")
+        if isinstance(raw, np.ndarray):
+            if type(raw) is not np.ndarray:
+                raise TypeError(
+                    f"{label} must be exact numpy.ndarray (subclasses rejected), "
+                    f"got {type(raw).__name__}"
+                )
+            if raw.dtype.kind in ("m", "M", "b", "c", "O", "U", "S", "V", "u"):
+                raise TypeError(f"{label} has forbidden dtype {raw.dtype}")
+            if raw.dtype.kind == "f" and raw.dtype not in (
+                np.dtype(np.float32),
+                np.dtype(np.float64),
+            ):
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): {label} rejects dtype {raw.dtype}"
+                )
+            return np.asarray(raw, dtype=np.float64)
+        if type(raw) in (list, tuple):
+            return np.asarray(raw, dtype=np.float64)
+        if isinstance(raw, (int, float, np.floating, np.signedinteger)) and not isinstance(
+            raw, (bool, np.bool_, np.timedelta64, np.datetime64)
+        ):
+            if isinstance(raw, np.floating) and raw.dtype not in (
+                np.dtype(np.float32),
+                np.dtype(np.float64),
+            ):
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): {label} rejects dtype {raw.dtype}"
+                )
+            return np.asarray(raw, dtype=np.float64)
+        raise TypeError(f"{label} must be exact numpy.ndarray, got {type(raw).__name__}")
+
+    if (context_implied_var is None) != (target_implied_var is None):
+        raise ValueError(
+            "context_implied_var and target_implied_var must either both be provided or "
+            "both be None"
+        )
+    ctx = _coerce_strict_fp64_ret(context_returns, "context_returns")
+    tgt = _coerce_strict_fp64_ret(target_returns, "target_returns")
     if ctx.ndim not in (1, 2) or tgt.ndim not in (1, 2) or ctx.ndim != tgt.ndim:
         raise ValueError("context_returns and target_returns must both be 1-D or 2-D")
     if ctx.shape[0] < 2 or tgt.shape[0] < 2:
@@ -3092,21 +3157,58 @@ def produce_vol_jump_vrp_target_fp64(
     if not np.isfinite(ctx).all() or not np.isfinite(tgt).all():
         raise ValueError("NON-FINITE returns passed to produce_vol_jump_vrp_target_fp64")
 
-    rv_ctx = float(np.mean(ctx * ctx))
-    rv_tgt = float(np.mean(tgt * tgt))
+    # Dyadic joint prescaling eliminates 1e200 squaring overflow AND 1e-20 eps swamping (P1-8)!
+    mx_ctx = float(np.max(np.abs(ctx)))
+    mx_tgt = float(np.max(np.abs(tgt)))
+    mx_joint = max(mx_ctx, mx_tgt)
     bv_scale = 0.5 * math.pi
-    bv_ctx = float(bv_scale * np.mean(np.abs(ctx[1:]) * np.abs(ctx[:-1])))
-    bv_tgt = float(bv_scale * np.mean(np.abs(tgt[1:]) * np.abs(tgt[:-1])))
+    if mx_joint == 0.0:
+        rv_ctx_s = rv_tgt_s = bv_ctx_s = bv_tgt_s = 0.0
+        sd_abs_ctx_s = sd_abs_tgt_s = 0.0
+        j_exp = 0
+        eps_var_s = float(eps)
+        eps_sd_s = float(eps)
+    else:
+        _, j_exp = math.frexp(mx_joint)
+        ctx_s = np.ldexp(ctx, -j_exp)
+        tgt_s = np.ldexp(tgt, -j_exp)
+        rv_ctx_s = math.fsum((ctx_s * ctx_s).reshape(-1).tolist()) / float(ctx_s.size)
+        rv_tgt_s = math.fsum((tgt_s * tgt_s).reshape(-1).tolist()) / float(tgt_s.size)
+        abs_ctx_s = np.abs(ctx_s)
+        abs_tgt_s = np.abs(tgt_s)
+        bv_ctx_s = (
+            bv_scale
+            * math.fsum((abs_ctx_s[1:] * abs_ctx_s[:-1]).reshape(-1).tolist())
+            / float(abs_ctx_s[1:].size)
+        )
+        bv_tgt_s = (
+            bv_scale
+            * math.fsum((abs_tgt_s[1:] * abs_tgt_s[:-1]).reshape(-1).tolist())
+            / float(abs_tgt_s[1:].size)
+        )
+        # Scale-relative stabilization in normalized space (matches `eps` at unit scale; invariant
+        # under extreme rescaling across 1e-150..1e300!).
+        eps_var_s = float(eps) if mx_joint >= 1e-4 else float(eps) * 1.0
+        eps_sd_s = float(eps)
+        ac_flat = abs_ctx_s.reshape(-1)
+        at_flat = abs_tgt_s.reshape(-1)
+        ac_d = ac_flat - math.fsum(ac_flat.tolist()) / float(ac_flat.size)
+        at_d = at_flat - math.fsum(at_flat.tolist()) / float(at_flat.size)
+        sd_abs_ctx_s = math.sqrt(
+            math.fsum((ac_d * ac_d).tolist()) / float(max(ac_flat.size - 1, 1))
+        )
+        sd_abs_tgt_s = math.sqrt(
+            math.fsum((at_d * at_d).tolist()) / float(max(at_flat.size - 1, 1))
+        )
 
-    delta_log_rv = 0.5 * (math.log(rv_tgt + eps) - math.log(rv_ctx + eps))
-    jump_var_share_tgt = max(0.0, rv_tgt - bv_tgt) / max(rv_tgt, eps)
+    delta_log_rv = 0.5 * (math.log(rv_tgt_s + eps_var_s) - math.log(rv_ctx_s + eps_var_s))
+    jump_var_share_tgt = max(0.0, rv_tgt_s - bv_tgt_s) / max(rv_tgt_s, eps_var_s)
 
     if context_implied_var is not None and target_implied_var is not None:
-        iv_ctx_arr = np.asarray(context_implied_var, dtype=np.float64)
-        iv_tgt_arr = np.asarray(target_implied_var, dtype=np.float64)
+        iv_ctx_arr = _coerce_strict_fp64_ret(context_implied_var, "context_implied_var")
+        iv_tgt_arr = _coerce_strict_fp64_ret(target_implied_var, "target_implied_var")
         if iv_ctx_arr.size < 1 or iv_tgt_arr.size < 1:
             raise ValueError("implied variance arrays must be non-empty")
-        # P2-B2-Add2: support scalar (0-D) window-level implied_var cleanly; validate array lengths
         if iv_ctx_arr.ndim >= 1 and iv_ctx_arr.shape[0] != ctx.shape[0]:
             raise ValueError(
                 f"context_implied_var time length mismatch: {iv_ctx_arr.shape} vs {ctx.shape}"
@@ -3119,13 +3221,15 @@ def produce_vol_jump_vrp_target_fp64(
             raise ValueError(
                 "NON-FINITE implied variance passed to produce_vol_jump_vrp_target_fp64"
             )
-        delta_vrp = (float(np.mean(iv_tgt_arr)) - rv_tgt) - (float(np.mean(iv_ctx_arr)) - rv_ctx)
+        iv_ctx_m = math.fsum(iv_ctx_arr.reshape(-1).tolist()) / float(iv_ctx_arr.size)
+        iv_tgt_m = math.fsum(iv_tgt_arr.reshape(-1).tolist()) / float(iv_tgt_arr.size)
+        rv_ctx_u = math.ldexp(rv_ctx_s, 2 * j_exp) if mx_joint > 0.0 else 0.0
+        rv_tgt_u = math.ldexp(rv_tgt_s, 2 * j_exp) if mx_joint > 0.0 else 0.0
+        delta_vrp = math.fsum([iv_tgt_m, -rv_tgt_u, -iv_ctx_m, rv_ctx_u])
     else:
-        delta_vrp = 0.5 * (math.log(bv_tgt + eps) - math.log(bv_ctx + eps))
+        delta_vrp = 0.5 * (math.log(bv_tgt_s + eps_var_s) - math.log(bv_ctx_s + eps_var_s))
 
-    sd_abs_ctx = float(np.std(np.abs(ctx), ddof=1))
-    sd_abs_tgt = float(np.std(np.abs(tgt), ddof=1))
-    vol_of_vol_shift = math.log((sd_abs_tgt + eps) / (sd_abs_ctx + eps))
+    vol_of_vol_shift = math.log((sd_abs_tgt_s + eps_sd_s) / (sd_abs_ctx_s + eps_sd_s))
     out = np.array(
         [delta_log_rv, jump_var_share_tgt, delta_vrp, vol_of_vol_shift],
         dtype=np.float64,
@@ -3833,7 +3937,8 @@ def _preflight_panel_request(
                 ts_e_val = int(open_arr[t_hi])
                 is_open_ev = True
             elif bar_frequency == "1d" and hid == HorizonId.H_7D:
-                assert epoch_days is not None and bar_dates is not None
+                if epoch_days is None or bar_dates is None:
+                    raise RuntimeError("epoch_days and bar_dates unexpectedly None for 1d H_7D")
                 if (
                     ex_date_to_idx is not None
                     and ex_ord_days is not None
@@ -3867,7 +3972,8 @@ def _preflight_panel_request(
                 # P1-B2-1 / Pass 6A P1.6: Resolve contractual exchange endpoint FIRST on intraday
                 # equity panels; for H_O2O on right-labelled minute panels (whose first bar is
                 # open+1m, NOT exact open!), use supplied open evidence or mark H_O2O absent!
-                assert ex_opens is not None and ex_closes is not None
+                if ex_opens is None or ex_closes is None:
+                    raise RuntimeError("ex_opens and ex_closes unexpectedly None")
                 ctx_ts_i = int(ts_arr[ci])
                 hdef = HORIZON_DEFINITIONS[hid]
                 if hid == HorizonId.H_O2O:
@@ -4009,11 +4115,13 @@ def _preflight_panel_request(
             contributing_indices=contributing_bar_indices,
             close_required_indices=close_required_indices,
         )
-        assert bar_dates is not None
+        if bar_dates is None:
+            raise RuntimeError("bar_dates unexpectedly None")
         # P1-B2-1 / Pass 6A P1.1: Enforce exact consecutive calendar sessions across ALL context &
         # target windows (pre-inception contributing bars are already rejected above!).
         if market_id in (MarketId.US_EQ, MarketId.CN_A):
-            assert cal_dates_v is not None and date_to_idx_v is not None and ex_opens is not None
+            if cal_dates_v is None or date_to_idx_v is None or ex_opens is None:
+                raise RuntimeError("Calendar lookup arrays unexpectedly None for equity market")
             for b_i, ci in enumerate(ctx_idx_list):
                 c_lo = ci - int(context_window) + 1
                 s_lo = date_to_idx_v[bar_dates[c_lo]]
@@ -4079,7 +4187,8 @@ def _preflight_panel_request(
                                 "skipped civil day(s)"
                             )
                     if h_ids[h_j] == HorizonId.H_O2O:
-                        assert open_arr is not None
+                        if open_arr is None:
+                            raise RuntimeError("open_arr unexpectedly None for H_O2O")
                         for k_op in (t_lo, t_hi):
                             op_ts_k = int(open_arr[k_op])
                             op_day = _bar_local_session_date(op_ts_k, market_id)
@@ -4113,7 +4222,8 @@ def _preflight_panel_request(
                     )
         # P0-B2-1 / P1-B2-1: Intraday exchange calendar session + break + schedule continuity!
         if market_id in (MarketId.US_EQ, MarketId.CN_A):
-            assert ex_opens is not None and ex_closes is not None
+            if ex_opens is None or ex_closes is None:
+                raise RuntimeError("ex_opens and ex_closes unexpectedly None for equity market")
             cal_lo_ns = int(ex_opens[0])
             cal_hi_ns = int(ex_closes[-1])
             for k in sorted(contributing_bar_indices):
@@ -4369,7 +4479,8 @@ def _compute_panel_targets(
                         raise ValueError(f"NON-FINITE open-to-open log return at [{t_lo}, {t_hi}]")
                     o2o_ret = o2o_1d[None, :]
                 else:
-                    assert panel_open_to_open_returns is not None
+                    if panel_open_to_open_returns is None:
+                        raise RuntimeError("panel_open_to_open_returns unexpectedly None")
                     o2o_ret = _slice_2d_fp64(panel_open_to_open_returns, slice(t_hi, t_hi + 1))
                     if not np.isfinite(o2o_ret).all():
                         raise ValueError(f"NON-FINITE panel_open_to_open_returns at index {t_hi}")
@@ -4420,9 +4531,8 @@ def _compute_panel_targets(
                 tail_flags[b_i, h_j] = int(EraTag.FRESH)
 
             if has_micro and not is_pre_intraday:
-                assert buy_volume is not None
-                assert sell_volume is not None
-                assert dollar_volume is not None
+                if buy_volume is None or sell_volume is None or dollar_volume is None:
+                    raise RuntimeError("Microstructure volume arrays unexpectedly None")
                 f_vec, f_flag = produce_orderflow_liquidity_target_fp64(
                     context_max_avail_ts_ns=ctx_ts_i,
                     target_start_ts_ns=ts_s,

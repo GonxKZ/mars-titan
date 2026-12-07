@@ -472,8 +472,23 @@ def _matches_split_ratio(ratio: float, tol: float) -> bool:
     return bool(np.any(rel <= tol))
 
 
+def _reject_json_nonfinite(tok: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {tok!r}")
+
+
 def epoch_day_to_iso(day_int: int) -> str:
-    return (EPOCH_1970 + timedelta(days=int(day_int))).isoformat()
+    if not (
+        type(day_int) is int
+        or (isinstance(day_int, np.signedinteger) and day_int.dtype.kind == "i")
+    ):
+        raise TypeError(f"day_int must be a signed integer, got {type(day_int).__name__}")
+    iv = int(day_int)
+    min_ord_day = date.min.toordinal() - EPOCH_1970.toordinal()
+    max_ord_day = date.max.toordinal() - EPOCH_1970.toordinal()
+    if iv < min_ord_day or iv > max_ord_day:
+        iv_repr = f"<int bit_length={iv.bit_length()}>" if iv.bit_length() > 128 else str(iv)
+        raise ValueError(f"day_int {iv_repr} out of ISO date range [{min_ord_day}, {max_ord_day}]")
+    return (EPOCH_1970 + timedelta(days=iv)).isoformat()
 
 
 def epoch_day_to_ns(day_int: int) -> int:
@@ -484,8 +499,9 @@ def epoch_day_to_ns(day_int: int) -> int:
         raise TypeError(f"day_int must be a signed integer, got {type(day_int).__name__}")
     iv = int(day_int)
     if iv < -MAX_SAFE_EPOCH_DAY or iv > MAX_SAFE_EPOCH_DAY:
+        iv_repr = f"<int bit_length={iv.bit_length()}>" if iv.bit_length() > 128 else str(iv)
         raise ValueError(
-            f"day_int {iv} overflows int64 nanoseconds "
+            f"day_int {iv_repr} overflows int64 nanoseconds "
             f"(allowed [-{MAX_SAFE_EPOCH_DAY}, {MAX_SAFE_EPOCH_DAY}])"
         )
     return iv * NS_PER_DAY
@@ -1230,7 +1246,7 @@ def materialize_us_panel_streaming(
     assert_safe_output_path(dst_us_dir, forbidden_roots)
     dst_us_dir.mkdir(parents=True, exist_ok=True)
     with open(src_us_dir / "tickers.json", encoding="utf-8") as fh:
-        tickers: list[str] = json.load(fh)
+        tickers: list[str] = json.load(fh, parse_constant=_reject_json_nonfinite)
     epochs = np.load(src_us_dir / "session_epochs.npy")
     ts_ns = _strict_epoch_days_to_ns(epochs, context="panels/US/session_epochs")
     validate_pit_timestamps_ns(
@@ -2204,7 +2220,9 @@ def verify_sealed_manifest(
     rejecting non-``int64`` types (e.g. ``bool``, ``uint64``, ``duration``) and all-null /
     all-``INT64_MIN`` non-empty timestamp columns.
     """
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = json.loads(
+        manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+    )
     entries: list[dict[str, Any]] = data["entries"]
     checked = 0
     parquets_checked = 0
@@ -2722,7 +2740,9 @@ def materialize_all(
     # Large store read-only audit (NOT cloned!)
     large_audit = audit_large_stores_readonly(v14_dir)
     dst_large = output_dir / "manifests/large_stores_readonly_audit.json"
-    atomic_write_bytes(dst_large, json.dumps(large_audit, indent=2).encode("utf-8"), forbidden)
+    atomic_write_bytes(
+        dst_large, json.dumps(large_audit, indent=2, allow_nan=False).encode("utf-8"), forbidden
+    )
 
     # 6. Post-materialization re-scan + bit-exact reversibility + source read-only SHA-256 proof!
     print("[6/7] Running post-repair invariant re-scan & bit-exact inverse proof...", flush=True)
@@ -2818,6 +2838,7 @@ def materialize_all(
                 "entries": sorted(entries_mode_a, key=lambda e: e["rel_path"]),
             },
             indent=2,
+            allow_nan=False,
         ).encode("utf-8"),
         forbidden,
     )
@@ -2834,10 +2855,13 @@ def materialize_all(
                 "entries": sorted(entries_mode_b, key=lambda e: e["rel_path"]),
             },
             indent=2,
+            allow_nan=False,
         ).encode("utf-8"),
         forbidden,
     )
-    atomic_write_bytes(src_proof_path, json.dumps(src_proof, indent=2).encode("utf-8"), forbidden)
+    atomic_write_bytes(
+        src_proof_path, json.dumps(src_proof, indent=2, allow_nan=False).encode("utf-8"), forbidden
+    )
 
     physical_bytes = compute_real_disk_bytes(output_dir)
     free_after = shutil.disk_usage(output_dir).free
@@ -2905,7 +2929,9 @@ def materialize_all(
         },
     }
     readme_path = output_dir / "README_SEAL.json"
-    atomic_write_bytes(readme_path, json.dumps(summary, indent=2).encode("utf-8"), forbidden)
+    atomic_write_bytes(
+        readme_path, json.dumps(summary, indent=2, allow_nan=False).encode("utf-8"), forbidden
+    )
     print(
         f"SEALED OK in {summary['elapsed_s']}s | size={summary['physical_gib']:.3f} GiB "
         f"| free={summary['disk_free_after_gib']:.2f} GiB "
@@ -3261,7 +3287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.verify_only:
         va = verify_sealed_manifest(args.output_dir, man_a, expected_mode=DataMode.MODE_A_PRE2024)
         vb = verify_sealed_manifest(args.output_dir, man_b, expected_mode=DataMode.MODE_B_LIVE_T0)
-        print(json.dumps({"mode_a": va, "mode_b": vb}, indent=2))
+        print(json.dumps({"mode_a": va, "mode_b": vb}, indent=2, allow_nan=False))
         return 0 if (va["ok"] and vb["ok"]) else 1
 
     if args.standalone is not None:
@@ -3295,7 +3321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         st_res["mode_a_verified_entries"] = va["entries_checked"]
         st_res["mode_b_verified_entries"] = vb["entries_checked"]
         st_res["disk_free_after_gib"] = round(free_after / (1024**3), 2)
-        print(json.dumps(st_res, indent=2))
+        print(json.dumps(st_res, indent=2, allow_nan=False))
         return 0
 
     cfg = CausalRepairConfig(row_chunk=args.row_chunk)

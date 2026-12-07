@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
+from mars_titan.v15.contracts.types import is_strict_int
+
 # ---------------------------------------------------------------------------
 # Canonical V15 Fixed-Point & Ledger Constants (§12.2 & §17.5.1)
 # ---------------------------------------------------------------------------
@@ -98,6 +100,8 @@ V15_SIM_COUNTER_EXHAUSTED: int = 4
 V15_SIM_DEPL_TABLE_OVERFLOW: int = 5
 V15_SIM_INFEASIBLE: int = 6
 V15_SIM_UNVALUED_HOLDING: int = 7
+V15_SIM_ALLOC_FAILED: int = 8
+V15_SIM_INTERNAL_ERROR: int = 9
 
 # Execution Reason Codes
 V15_EXEC_OK: int = 0
@@ -1245,18 +1249,26 @@ def cn_causal_fen_limits_checked_py(
     prev_close_px_i64: int, board_type: int
 ) -> tuple[bool, int, int]:
     """Checked exact CN price limits; returns `(False, 0, 0)` on `int64_t` overflow."""
-    if prev_close_px_i64 <= 0 or board_type == V15_CN_BOARD_IPO_UNLIMITED:
+    if not is_strict_int(prev_close_px_i64):
+        raise TypeError(
+            f"prev_close_px_i64 must be strict integer, got {type(prev_close_px_i64).__name__}"
+        )
+    if not is_strict_int(board_type):
+        raise TypeError(f"board_type must be strict integer, got {type(board_type).__name__}")
+    prev_px = int(prev_close_px_i64)
+    btype = int(board_type)
+    if prev_px <= 0 or btype == V15_CN_BOARD_IPO_UNLIMITED:
         return True, I64_MAX, 0
     pct = 10
-    if board_type in (V15_CN_BOARD_CHINEXT, V15_CN_BOARD_STAR):
+    if btype in (V15_CN_BOARD_CHINEXT, V15_CN_BOARD_STAR):
         pct = 20
-    elif board_type == V15_CN_BOARD_ST:
+    elif btype == V15_CN_BOARD_ST:
         pct = 5
     fen_tick = 10_000_000
     den = 100 * fen_tick
     half = 50 * fen_tick
-    up_fen = (prev_close_px_i64 * (100 + pct) + half) // den
-    dn_fen = (prev_close_px_i64 * (100 - pct) + half) // den
+    up_fen = (prev_px * (100 + pct) + half) // den
+    dn_fen = (prev_px * (100 - pct) + half) // den
     up_px = up_fen * fen_tick
     dn_px = dn_fen * fen_tick
     if up_px > I64_MAX or dn_px > I64_MAX:
@@ -1618,9 +1630,7 @@ def _corp_event_record_is_settled_py(asset: AssetStateV3Py, rec: CorpEventRecord
     return (rec.kind_flags & settled_flags) != 0
 
 
-def _find_corp_event_py(
-    asset: AssetStateV3Py, ev_id: int, ccy: int
-) -> CorpEventRecordPy | None:
+def _find_corp_event_py(asset: AssetStateV3Py, ev_id: int, ccy: int) -> CorpEventRecordPy | None:
     cnt = min(asset.corp_event_history_count, CORP_EVENT_HISTORY_SLOTS)
     for j in range(cnt):
         rec = asset.corp_event_history[j]
@@ -1650,9 +1660,7 @@ def _cascade_absorb_settled_range_py(asset: AssetStateV3Py) -> None:
                 asset.settled_range_hi < U64_MAX
                 and cand.corp_event_id == asset.settled_range_hi + 1
             )
-            adj_lo = (
-                asset.settled_range_lo > 1 and cand.corp_event_id == asset.settled_range_lo - 1
-            )
+            adj_lo = asset.settled_range_lo > 1 and cand.corp_event_id == asset.settled_range_lo - 1
             if not (inside or adj_hi or adj_lo):
                 j += 1
                 continue
@@ -1912,7 +1920,14 @@ def step_world_v3_py(
     if wire_st != V15_SIM_OK:
         return wire_st, [a._rollback_copy() for a in prev_assets], prev_account.clone(), []
     if (
-        cfg.open_ts_ns < cfg.decision_ts_ns
+        cfg.decision_ts_ns in (I64_MIN, I64_MIN + 1)
+        or cfg.open_ts_ns in (I64_MIN, I64_MIN + 1)
+        or cfg.close_ts_ns in (I64_MIN, I64_MIN + 1)
+        or (
+            prev_account.has_committed_avail_ts != 0
+            and prev_account.last_committed_avail_ts_ns in (I64_MIN, I64_MIN + 1)
+        )
+        or cfg.open_ts_ns < cfg.decision_ts_ns
         or cfg.close_ts_ns < cfg.open_ts_ns
         or cfg.step_idx < prev_account.next_philox_step_idx
         or (
@@ -1968,6 +1983,7 @@ def step_world_v3_py(
             or bar.sigma_q32 < 0
             or bar.dividend_px_i64 < 0
             or bar.pay_dividend_px_i64 < 0
+            or bar.delist_recovery_px_i64 < 0
             or bar.borrow_rate_ppb < 0
             or bar.buy_tax_ppb < 0
             or bar.sell_tax_ppb < 0
@@ -2900,19 +2916,24 @@ class CTypesAbiLayout(ct.Structure):
 
 
 # Compile-time ABI size + natural 8-byte alignment verification (LP64 x86-64 & ARM64)
-assert ct.sizeof(CTypesI128Wire) == 16 and ct.alignment(CTypesI128Wire) == 8
-assert (
-    ct.sizeof(CTypesDividendReceivableSlot) == 48
-    and ct.alignment(CTypesDividendReceivableSlot) == 8
-)
-assert ct.sizeof(CTypesCorpEventRecord) == 16 and ct.alignment(CTypesCorpEventRecord) == 8
-assert ct.sizeof(CTypesFlatBookL2) == 1176 and ct.alignment(CTypesFlatBookL2) == 8
-assert ct.sizeof(CTypesAssetStateV3) == 1520 and ct.alignment(CTypesAssetStateV3) == 8
-assert ct.sizeof(CTypesBarInputV3) == 152 and ct.alignment(CTypesBarInputV3) == 8
-assert ct.sizeof(CTypesAccountStateV3) == 160 and ct.alignment(CTypesAccountStateV3) == 8
-assert ct.sizeof(CTypesTradeOutputV3) == 56 and ct.alignment(CTypesTradeOutputV3) == 8
-assert ct.sizeof(CTypesStepConfigV3) == 80 and ct.alignment(CTypesStepConfigV3) == 8
-assert ct.sizeof(CTypesAbiLayout) == 112 and ct.alignment(CTypesAbiLayout) == 4
+for _abi_cls, _exp_size, _exp_align in (
+    (CTypesI128Wire, 16, 8),
+    (CTypesDividendReceivableSlot, 48, 8),
+    (CTypesCorpEventRecord, 16, 8),
+    (CTypesFlatBookL2, 1176, 8),
+    (CTypesAssetStateV3, 1520, 8),
+    (CTypesBarInputV3, 152, 8),
+    (CTypesAccountStateV3, 160, 8),
+    (CTypesTradeOutputV3, 56, 8),
+    (CTypesStepConfigV3, 80, 8),
+    (CTypesAbiLayout, 112, 4),
+):
+    if ct.sizeof(_abi_cls) != _exp_size or ct.alignment(_abi_cls) != _exp_align:
+        raise RuntimeError(
+            f"C ABI layout mismatch for {_abi_cls.__name__}: "
+            f"sizeof={ct.sizeof(_abi_cls)} (expected {_exp_size}), "
+            f"align={ct.alignment(_abi_cls)} (expected {_exp_align})"
+        )
 
 
 def _assert_aligned_ptr(obj: ct._CData, align: int, label: str) -> None:
@@ -2951,7 +2972,7 @@ def build_v15_native_library(
     hdr_bytes = hdr.read_bytes()
     src_bytes = src.read_bytes()
     src_hash = hashlib.sha256(
-        hdr_bytes + src_bytes + (b"ubsan" if sanitize_ubsan else b"o3")
+        hdr_bytes + src_bytes + (b"ubsan_fpco" if sanitize_ubsan else b"o3_fpco")
     ).hexdigest()
     so_path = build_dir / f"libv15_world_sim_core{suffix}_{src_hash[:16]}.so"
     if not force_rebuild and so_path.exists():
@@ -2982,6 +3003,7 @@ def build_v15_native_library(
                 "-Wextra",
                 "-Werror",
                 "-fno-fast-math",
+                "-ffp-contract=off",
                 "-fsanitize=alignment,undefined",
                 "-fno-sanitize-recover=all",
                 "-fPIC",
@@ -2997,11 +3019,11 @@ def build_v15_native_library(
                 "g++",
                 "-O3",
                 "-std=c++20",
-                "-march=native",
                 "-Wall",
                 "-Wextra",
                 "-Werror",
                 "-fno-fast-math",
+                "-ffp-contract=off",
                 "-fPIC",
                 "-shared",
                 f"-I{stage_inc}",
@@ -3030,9 +3052,7 @@ def _py_asset_to_ct(a: AssetStateV3Py) -> CTypesAssetStateV3:
         ow_perm_q32=_check_i64(a.ow_perm_q32, "asset.ow_perm_q32"),
         lot_size_micro=_check_i64(a.lot_size_micro, "asset.lot_size_micro"),
         min_order_micro=_check_i64(a.min_order_micro, "asset.min_order_micro"),
-        last_valid_mark_px_i64=_check_i64(
-            a.last_valid_mark_px_i64, "asset.last_valid_mark_px_i64"
-        ),
+        last_valid_mark_px_i64=_check_i64(a.last_valid_mark_px_i64, "asset.last_valid_mark_px_i64"),
         listing_epoch_id=_check_u64(a.listing_epoch_id, "asset.listing_epoch_id"),
         settled_range_lo=_check_u64(a.settled_range_lo, "asset.settled_range_lo"),
         settled_range_hi=_check_u64(a.settled_range_hi, "asset.settled_range_hi"),
@@ -3045,9 +3065,7 @@ def _py_asset_to_ct(a: AssetStateV3Py) -> CTypesAssetStateV3:
         board_type=_check_u8(a.board_type, "asset.board_type"),
         odd_lot_exit=_check_u8_flag(a.odd_lot_exit, "asset.odd_lot_exit"),
         ssr_countdown=_check_u8(a.ssr_countdown, "asset.ssr_countdown"),
-        delisted_permanently=_check_u8_flag(
-            a.delisted_permanently, "asset.delisted_permanently"
-        ),
+        delisted_permanently=_check_u8_flag(a.delisted_permanently, "asset.delisted_permanently"),
         mark_is_stale=_check_u8_flag(a.mark_is_stale, "asset.mark_is_stale"),
     )
     for k in range(DIV_RECEIVABLE_SLOTS):
@@ -3166,9 +3184,7 @@ def _py_account_to_ct(acc: AccountStateV3Py) -> CTypesAccountStateV3:
         cfg_ow_lambda_trans_q32=_check_u64(
             acc.cfg_ow_lambda_trans_q32, "acc.cfg_ow_lambda_trans_q32"
         ),
-        cfg_ow_lambda_perm_q32=_check_u64(
-            acc.cfg_ow_lambda_perm_q32, "acc.cfg_ow_lambda_perm_q32"
-        ),
+        cfg_ow_lambda_perm_q32=_check_u64(acc.cfg_ow_lambda_perm_q32, "acc.cfg_ow_lambda_perm_q32"),
         cfg_world_seed=_check_u32(acc.cfg_world_seed, "acc.cfg_world_seed"),
         cfg_env_id=_check_u32(acc.cfg_env_id, "acc.cfg_env_id"),
         cfg_strict_depl_overflow=_check_u8_flag(

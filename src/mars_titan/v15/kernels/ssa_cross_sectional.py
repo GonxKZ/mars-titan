@@ -32,6 +32,8 @@ from mars_titan.v15.kernels.ssa_temporal import (
     _assert_ieee_float_tensor,
     _assert_no_mixed_precision_context,
     _assert_strict_fp32_parameters,
+    _attach_strict_fp32_backward_guard,
+    _is_cuda_stream_capturing,
     dense_masked_attention_fp64_reference,
     gathered_attention_fp64_reference,
     tiled_fp32_fp64_softmax_twosum_attn,
@@ -49,6 +51,33 @@ _SIGNED_INT_TORCH_DTYPES: tuple[torch.dtype, ...] = (
     torch.int32,
     torch.int64,
 )
+
+
+def _canonical_nonneg_fm8_pair_ids(mkts_i64: torch.Tensor, insts_i64: torch.Tensor) -> torch.Tensor:
+    """Zero-host-sync collision-free non-negative ID mapping over full ``(int64, int64)`` pairs.
+
+    Uses two-pass stable lexicographic ``argsort`` + ``cumsum`` so:
+      - Zero upper-32-bit truncation collisions (handles arbitrary 64-bit IDs like ``(1<<32)+1``).
+      - Always non-negative ``0..P-1`` (``market_id < 0`` rows stay valid and strictly isolated).
+      - Zero host synchronization (safe inside CUDA Graph capture).
+    """
+    m_f = mkts_i64.reshape(-1)
+    i_f = insts_i64.reshape(-1)
+    n_el = int(m_f.numel())
+    if n_el == 0:
+        return torch.empty_like(mkts_i64, dtype=torch.int64)
+    o1 = torch.argsort(i_f, stable=True)
+    o2 = torch.argsort(m_f.index_select(0, o1), stable=True)
+    perm = o1.index_select(0, o2)
+    m_s = m_f.index_select(0, perm)
+    i_s = i_f.index_select(0, perm)
+    is_new = torch.zeros_like(m_s, dtype=torch.int64)
+    if n_el > 1:
+        is_new[1:] = ((m_s[1:] != m_s[:-1]) | (i_s[1:] != i_s[:-1])).to(torch.int64)
+    sorted_ids = torch.cumsum(is_new, dim=0)
+    inv = torch.empty_like(sorted_ids)
+    inv.scatter_(0, perm, sorted_ids)
+    return inv.reshape(mkts_i64.shape)
 
 
 def _as_checked_signed_int64_tensor(
@@ -551,6 +580,7 @@ class CrossSectionalSSA(nn.Module):
         n_lags: int = 3,
         enabled: bool = True,
         max_balance_blocks: int = 2048,
+        use_fused_triton_csssa: bool = False,
     ) -> None:
         super().__init__()
         if d_model <= 0 or n_heads <= 0 or d_model % n_heads != 0:
@@ -576,7 +606,13 @@ class CrossSectionalSSA(nn.Module):
                 f"1 <= n_struct < n_landmarks={n_landmarks}"
             )
 
+        if type(use_fused_triton_csssa) is not bool:
+            raise TypeError(
+                "use_fused_triton_csssa must be a strict bool, "
+                f"got {type(use_fused_triton_csssa).__name__}"
+            )
         self.d_model = int(d_model)
+        self.use_fused_triton_csssa = use_fused_triton_csssa
         self.n_heads = int(n_heads)
         self.head_dim = self.d_model // self.n_heads
         self.n_landmarks = int(n_landmarks)
@@ -1398,6 +1434,7 @@ class CrossSectionalSSA(nn.Module):
         enabled: bool | None = None,
         force_sparse: bool = False,
         return_trace: bool = False,
+        use_fused_triton_csssa: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, CrossSectionalSSATrace]:
         """Forward pass for ``CS-SSA`` over a cross-sectional panel ``[N, D]``."""
         # Pass 12B P1-1 (#1934): Enforce strict IEEE FP32/FP64 dtypes, FP32 params, and
@@ -1413,9 +1450,10 @@ class CrossSectionalSSA(nn.Module):
 
         is_enabled = self.enabled if enabled is None else bool(enabled)
         if not is_enabled:
+            x_g = _attach_strict_fp32_backward_guard(x, "CrossSectionalSSA.forward")
             if return_trace:
-                return x, CrossSectionalSSATrace(mode="disabled")
-            return x
+                return x_g, CrossSectionalSSATrace(mode="disabled")
+            return x_g
 
         if x.ndim != 2:
             raise ValueError(f"Expected 2D panel [N, D], got shape {tuple(x.shape)}")
@@ -1425,9 +1463,10 @@ class CrossSectionalSSA(nn.Module):
         x = x.to(torch.float32)
         device = x.device
         if n_total == 0:
+            x_empty = _attach_strict_fp32_backward_guard(x.clone(), "CrossSectionalSSA.forward")
             if return_trace:
-                return x.clone(), CrossSectionalSSATrace(mode="active")
-            return x.clone()
+                return x_empty, CrossSectionalSSATrace(mode="active")
+            return x_empty
         cur_sess_i = _checked_scalar_clock_int(current_session_idx, "current_session_idx")
 
         # Pass 11B P1-2: Strict signed-integer validation rejects float/bool/uint UIDs & markets!
@@ -1491,10 +1530,58 @@ class CrossSectionalSSA(nn.Module):
             else None
         )
 
+        # Opt-in K2-CSSSA certified single-pass FM-8 masked kernel (zero .tolist() dict bucketing!)
+        eff_fused_cs = (
+            self.use_fused_triton_csssa
+            if use_fused_triton_csssa is None
+            else bool(use_fused_triton_csssa)
+        )
+        if (
+            eff_fused_cs
+            and lead_ring is None
+            and macro_tokens_by_partition is None
+            and not has_clocks
+            and not force_sparse
+            and not return_trace
+            and n_total <= self.dense_threshold
+            and self.head_dim <= 256
+        ):
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_fm8_csssa_fp32
+
+            capturing = _is_cuda_stream_capturing(device)
+            eff_mask = base_valid & row_avail
+            x_clean = torch.where(eff_mask.unsqueeze(-1), x, torch.zeros_like(x))
+            q_f = self.w_q(x_clean).view(1, n_total, self.n_heads, self.head_dim).transpose(1, 2)
+            k_f = self.w_k(x_clean).view(1, n_total, self.n_heads, self.head_dim).transpose(1, 2)
+            v_f = self.w_v(x_clean).view(1, n_total, self.n_heads, self.head_dim).transpose(1, 2)
+            # Collision-free non-negative dense IDs over full 128-bit (market_id, inst) (#2700 #8)
+            fm8_id = _canonical_nonneg_fm8_pair_ids(mkts, insts)
+            o_f = fused_fm8_csssa_fp32(
+                q_f,
+                k_f,
+                v_f,
+                fm8_id.unsqueeze(0),
+                valid_mask=eff_mask.unsqueeze(0),
+                temperature=1.0,
+                softcap=self.softcap,
+                check_finite=not capturing,
+                assume_finite_inputs=capturing,
+            )
+            if isinstance(o_f, tuple):
+                o_f = o_f[0]
+            o_cat = o_f.transpose(1, 2).contiguous().view(n_total, self.d_model)
+            delta_f = torch.where(eff_mask.unsqueeze(-1), self.w_out(o_cat), torch.zeros_like(x))
+            return _attach_strict_fp32_backward_guard(
+                (x_res.to(torch.float64) + delta_f.to(torch.float64)).to(torch.float32),
+                "CrossSectionalSSA.forward",
+            )
+
         # Hard FM-8 pre-summary partitioning by (market_id, instrument_type).
         valid_indices = torch.nonzero(base_valid, as_tuple=False).squeeze(-1)
         if valid_indices.numel() == 0:
-            out_empty = x_res.clone()
+            out_empty = _attach_strict_fp32_backward_guard(
+                x_res.clone(), "CrossSectionalSSA.forward"
+            )
             if return_trace:
                 return out_empty, CrossSectionalSSATrace(mode="active")
             return out_empty
@@ -1767,7 +1854,8 @@ class CrossSectionalSSA(nn.Module):
                 delta_out = delta_out.index_copy(0, q_orig, grp_delta64)
 
                 if return_trace:
-                    assert gates_out is not None
+                    if gates_out is None:
+                        raise RuntimeError("Internal invariant violation: gates_out is None")
                     gates_out[q_orig] = (
                         torch.cat([g_land64, g_lead64, g_peer64], dim=-1).to(torch.float32).detach()
                     )
@@ -1800,7 +1888,10 @@ class CrossSectionalSSA(nn.Module):
                 )
                 trace.block_usage_counts[part_key] = part_usage_total.detach()
 
-        h_out = (x_res.to(torch.float64) + delta_out).to(torch.float32)
+        h_out = _attach_strict_fp32_backward_guard(
+            (x_res.to(torch.float64) + delta_out).to(torch.float32),
+            "CrossSectionalSSA.forward",
+        )
         if return_trace:
             trace.branch_gates = gates_out
             return h_out, trace

@@ -26,12 +26,84 @@
 
 namespace {
 
-inline double clamp_d(double x, double lo, double hi) {
+thread_local int32_t g_pareto_last_error = 0;
+
+inline void set_pareto_error(int32_t code) noexcept {
+    g_pareto_last_error = code;
+}
+
+inline double clamp_d(double x, double lo, double hi) noexcept {
+    if (std::isnan(x)) return x;
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+inline bool total_lt_f64(double a, double b) noexcept {
+    const bool an = std::isnan(a);
+    const bool bn = std::isnan(b);
+    if (an || bn) return !an && bn;
+    return a < b;
+}
+
+inline double safe_midpoint_f64(double a, double b) noexcept {
+    if (std::fabs(a) > 1e300 || std::fabs(b) > 1e300) {
+        return 0.5 * a + 0.5 * b;
+    }
+    return 0.5 * (a + b);
+}
+
+inline double cdf_straddle_frac_f64(double q_lo, double q_hi) noexcept {
+    // C12-FIN-P2-1: Half-scale extreme straddling quantiles (e.g. [-1e308, +1e308]) so
+    // q_hi - q_lo never overflows binary64 to +inf (which collapsed frac to 0.0).
+    if (std::fabs(q_lo) > 1e300 || std::fabs(q_hi) > 1e300) {
+        const double h_lo = 0.5 * q_lo;
+        const double h_hi = 0.5 * q_hi;
+        const double span = std::max(h_hi - h_lo, 1e-30);
+        return clamp_d((0.0 - h_lo) / span, 0.0, 1.0);
+    }
+    const double span = std::max(q_hi - q_lo, 1e-30);
+    return clamp_d((0.0 - q_lo) / span, 0.0, 1.0);
+}
+
+inline double kahan_det2_f64(double a, double b, double c, double d) noexcept {
+    const double cd = c * d;
+    const double err = std::fma(-c, d, cd);
+    return std::fma(a, b, -cd) + err;
+}
+
+inline bool valid_disjoint_bounds(const int64_t* bounds, int64_t n_sess, int64_t n_rows) noexcept {
+    if (n_rows < 0 || n_sess < 0) return false;
+    if (n_sess == 0) return true;
+    if (bounds == nullptr) return false;
+    int64_t prev_hi = 0;
+    for (int64_t s = 0; s < n_sess; ++s) {
+        const int64_t lo = bounds[2 * s];
+        const int64_t hi = bounds[2 * s + 1];
+        if (lo < 0 || hi < lo || hi > n_rows) return false;
+        if (s > 0 && lo < prev_hi) return false;
+        prev_hi = hi;
+    }
+    return true;
+}
+
+inline bool safe_mul_i64_fits_size(int64_t a, int64_t b) noexcept {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) return true;
+    const uint64_t ua = static_cast<uint64_t>(a);
+    const uint64_t ub = static_cast<uint64_t>(b);
+    const uint64_t lim_i64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    const uint64_t lim_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    const uint64_t lim = (lim_i64 < lim_sz) ? lim_i64 : lim_sz;
+    return ua <= lim / ub;
+}
+
 inline int effective_threads(int n_threads) {
-    return n_threads < 1 ? 1 : n_threads;
+#ifdef _OPENMP
+    const int max_t = std::max(1, omp_get_max_threads());
+#else
+    const int max_t = 1;
+#endif
+    if (n_threads < 1) return 1;
+    return n_threads > max_t ? max_t : n_threads;
 }
 
 /* Overflow-safe balanced chunk range for fixed-order deterministic reductions. */
@@ -46,6 +118,7 @@ inline void chunk_bounds(int64_t n_rows, int n_chunks, int ch, int64_t& lo, int6
 /* Exact Peter J. Acklam inverse standard normal CDF + 1 Halley polish
  * for full IEEE FP64 accuracy (< 1e-14 error across [1e-12, 1 - 1e-12]). */
 inline double acklam_norm_ppf_scalar(double p) {
+    if (std::isnan(p)) return p;
     if (!(p > 0.0)) return -37.519379;
     if (!(p < 1.0)) return 37.519379;
 
@@ -108,22 +181,29 @@ inline double acklam_norm_ppf_scalar(double p) {
 
 inline double sorted_quantile_lin(const double* s, int64_t n, double q) {
     if (n <= 0) return 0.0;
+    if (std::isnan(q)) return std::numeric_limits<double>::quiet_NaN();
     if (n == 1) return s[0];
     double pos = q * static_cast<double>(n - 1);
     int64_t lo = static_cast<int64_t>(std::floor(pos));
     int64_t hi = static_cast<int64_t>(std::ceil(pos));
     if (lo < 0) lo = 0;
     if (hi >= n) hi = n - 1;
+    if (lo == hi || s[lo] == s[hi]) return s[lo];
     double frac = pos - static_cast<double>(lo);
-    return s[lo] + frac * (s[hi] - s[lo]);
+    double diff = s[hi] - s[lo];
+    if (!std::isfinite(diff)) {
+        return (1.0 - frac) * s[lo] + frac * s[hi];
+    }
+    return s[lo] + frac * diff;
 }
 
-#define CSWAP_D(arr, i, j)            \
-    do {                              \
-        double _u = (arr)[(i)];       \
-        double _v = (arr)[(j)];       \
-        (arr)[(i)] = _u < _v ? _u : _v; \
-        (arr)[(j)] = _u < _v ? _v : _u; \
+#define CSWAP_D(arr, i, j)                       \
+    do {                                         \
+        double _u = (arr)[(i)];                  \
+        double _v = (arr)[(j)];                  \
+        const bool _lt = total_lt_f64(_u, _v);   \
+        (arr)[(i)] = _lt ? _u : _v;              \
+        (arr)[(j)] = _lt ? _v : _u;              \
     } while (0)
 
 /* Optimal 4-element in-register sorting network (5 compare-swaps). */
@@ -165,41 +245,120 @@ inline void project_monotone_fixed_q50(double q[9]) {
 
 #undef CSWAP_D
 
-bool solve_dense_linear(int p_in, double* A, double* b, double* x) {
-    if (p_in <= 0 || A == nullptr || b == nullptr || x == nullptr) return false;
-    const size_t p = static_cast<size_t>(p_in);
-    for (size_t col = 0; col < p; ++col) {
-        size_t piv = col;
-        double max_abs = std::fabs(A[col * p + col]);
-        for (size_t row = col + 1; row < p; ++row) {
-            double v = std::fabs(A[row * p + col]);
-            if (v > max_abs) {
-                max_abs = v;
-                piv = row;
+/* Column-pivoted Householder QR least-squares solver for A (m x p, col-major) * x = y (m).
+ * Avoids normal equations B^T B (no condition-number squaring cond(B) -> cond(B)^2) and uses
+ * dyadic scale-safe column norms + relative numerical rank threshold. */
+inline void solve_ls_pivoted_qr(
+    size_t m,
+    size_t p,
+    std::vector<double>& a_col,
+    std::vector<double>& y_rhs,
+    std::vector<double>& v_buf,
+    std::vector<size_t>& perm,
+    std::vector<double>& z_buf,
+    std::vector<double>& x_out
+) {
+    x_out.assign(p, 0.0);
+    if (m == 0 || p == 0) return;
+    perm.resize(p);
+    for (size_t j = 0; j < p; ++j) perm[j] = j;
+    v_buf.resize(m);
+
+    auto col_norm_from = [&](size_t col, size_t start_row) noexcept -> double {
+        const double* cptr = a_col.data() + col * m;
+        double scale = 0.0;
+        for (size_t i = start_row; i < m; ++i) {
+            double av = std::fabs(cptr[i]);
+            if (av > scale) scale = av;
+        }
+        if (!(scale > 0.0) || !std::isfinite(scale)) return scale;
+        int exp_s = 0;
+        std::frexp(scale, &exp_s);
+        double ss = 0.0;
+        for (size_t i = start_row; i < m; ++i) {
+            double d = std::ldexp(cptr[i], -exp_s);
+            ss += d * d;
+        }
+        return std::ldexp(std::sqrt(ss), exp_s);
+    };
+
+    const size_t k_lim = std::min(m, p);
+    for (size_t k = 0; k < k_lim; ++k) {
+        size_t piv = k;
+        double best_norm = col_norm_from(k, k);
+        for (size_t j = k + 1; j < p; ++j) {
+            double cn = col_norm_from(j, k);
+            if (cn > best_norm) {
+                best_norm = cn;
+                piv = j;
             }
         }
-        if (max_abs < 1e-14 || !std::isfinite(max_abs)) return false;
-        if (piv != col) {
-            for (size_t k = col; k < p; ++k) std::swap(A[col * p + k], A[piv * p + k]);
-            std::swap(b[col], b[piv]);
+        if (piv != k) {
+            double* ck = a_col.data() + k * m;
+            double* cp = a_col.data() + piv * m;
+            for (size_t i = 0; i < m; ++i) std::swap(ck[i], cp[i]);
+            std::swap(perm[k], perm[piv]);
         }
-        double diag = A[col * p + col];
-        for (size_t row = col + 1; row < p; ++row) {
-            double factor = A[row * p + col] / diag;
-            A[row * p + col] = 0.0;
-            for (size_t k = col + 1; k < p; ++k) A[row * p + k] -= factor * A[col * p + k];
-            b[row] -= factor * b[col];
+        if (!(best_norm > 0.0) || !std::isfinite(best_norm)) {
+            a_col[k * m + k] = 0.0;
+            continue;
         }
+        double* ck = a_col.data() + k * m;
+        const double x0 = ck[k];
+        const double alpha = (x0 >= 0.0) ? -best_norm : best_norm;
+        const double v0 = x0 - alpha;
+        if (v0 == 0.0 || !std::isfinite(v0)) {
+            ck[k] = alpha;
+            continue;
+        }
+        const size_t sub_len = m - k;
+        v_buf[0] = 1.0;
+        for (size_t r = 1; r < sub_len; ++r) {
+            v_buf[r] = ck[k + r] / v0;
+        }
+        const double tau = -v0 / alpha;
+        ck[k] = alpha;
+        for (size_t r = 1; r < sub_len; ++r) ck[k + r] = 0.0;
+
+        for (size_t j = k + 1; j < p; ++j) {
+            double* cj = a_col.data() + j * m;
+            double dot = cj[k];
+            for (size_t r = 1; r < sub_len; ++r) dot += v_buf[r] * cj[k + r];
+            const double s = tau * dot;
+            cj[k] -= s;
+            for (size_t r = 1; r < sub_len; ++r) cj[k + r] -= s * v_buf[r];
+        }
+        double ydot = y_rhs[k];
+        for (size_t r = 1; r < sub_len; ++r) ydot += v_buf[r] * y_rhs[k + r];
+        const double ys = tau * ydot;
+        y_rhs[k] -= ys;
+        for (size_t r = 1; r < sub_len; ++r) y_rhs[k + r] -= ys * v_buf[r];
     }
-    for (int64_t row_s = static_cast<int64_t>(p) - 1; row_s >= 0; --row_s) {
-        size_t row = static_cast<size_t>(row_s);
-        double sum = b[row];
-        for (size_t k = row + 1; k < p; ++k) sum -= A[row * p + k] * x[k];
-        double diag = A[row * p + row];
-        if (std::fabs(diag) < 1e-14 || !std::isfinite(diag)) return false;
-        x[row] = sum / diag;
+
+    const double max_diag = std::fabs(a_col[0]);
+    if (!(max_diag > 0.0) || !std::isfinite(max_diag)) return;
+    const double tol = static_cast<double>(std::max(m, p)) *
+                       std::numeric_limits<double>::epsilon() * max_diag;
+    size_t rk = 0;
+    while (rk < k_lim && std::isfinite(a_col[rk * m + rk]) &&
+           std::fabs(a_col[rk * m + rk]) > tol) {
+        ++rk;
     }
-    return true;
+    if (rk == 0) return;
+
+    z_buf.assign(p, 0.0);
+    for (size_t step = rk; step-- > 0;) {
+        double sum = y_rhs[step];
+        for (size_t j = step + 1; j < rk; ++j) {
+            sum -= a_col[j * m + step] * z_buf[j];
+        }
+        const double diag = a_col[step * m + step];
+        const double val = sum / diag;
+        z_buf[step] = std::isfinite(val) ? val : 0.0;
+    }
+    for (size_t j = 0; j < rk; ++j) {
+        x_out[perm[j]] = z_buf[j];
+    }
 }
 
 /* Exact IEEE-754 0.0-ULP parity with Python `argsort(v, kind="mergesort") + cumsum(w_s)`:
@@ -212,7 +371,7 @@ struct VW {
 
 inline void prepare_sorted_weighted_cdf(std::vector<VW>& vw, std::vector<double>& cdf_norm, double& total_w) {
     std::stable_sort(vw.begin(), vw.end(), [](const VW& a, const VW& b) {
-        return a.v < b.v;
+        return total_lt_f64(a.v, b.v);
     });
     const size_t n = vw.size();
     cdf_norm.resize(n);
@@ -246,6 +405,7 @@ inline double lookup_weighted_quantile_sorted(
     const std::vector<double>& cdf_norm,
     double qc
 ) {
+    if (std::isnan(qc)) return std::numeric_limits<double>::quiet_NaN();
     if (vw.empty()) return 0.0;
     auto it = std::lower_bound(cdf_norm.begin(), cdf_norm.end(), qc);
     size_t idx = static_cast<size_t>(it - cdf_norm.begin());
@@ -317,7 +477,7 @@ inline double fast_rank_ic_prepped_cpp(
         dot += cx * ly[k];
         ss += cx * cx;
     }
-    double denom = std::sqrt(ss * n_y);
+    double denom = std::sqrt(ss) * std::sqrt(n_y);
     if (denom <= 0.0 || !std::isfinite(denom)) return std::numeric_limits<double>::quiet_NaN();
     double val = dot / denom;
     return std::isfinite(val) ? clamp_d(val, -1.0, 1.0) : std::numeric_limits<double>::quiet_NaN();
@@ -335,8 +495,16 @@ int pareto_has_openmp(void) {
 #endif
 }
 
+int32_t pareto_last_error_code(void) {
+    return g_pareto_last_error;
+}
+
 void acklam_norm_ppf_array_f64(int64_t n, const double* p, double* out, int n_threads) {
-    if (n <= 0 || p == nullptr || out == nullptr) return;
+    set_pareto_error(0);
+    if (n <= 0 || p == nullptr || out == nullptr) {
+        if (n < 0 || (n > 0 && (p == nullptr || out == nullptr))) set_pareto_error(1);
+        return;
+    }
     int nt = effective_threads(n_threads);
     #pragma omp parallel for schedule(static) num_threads(nt) if (n >= 4096 && nt > 1)
     for (int64_t i = 0; i < n; ++i) {
@@ -354,8 +522,13 @@ void wns_geo_session_transform_f64(
     double* out_z_blom,
     int n_threads
 ) {
+    set_pareto_error(0);
     if (n_rows <= 0 || n_sess <= 0 || bounds == nullptr || pred == nullptr ||
-        out_h_geo == nullptr || out_z_blom == nullptr) {
+        out_h_geo == nullptr || out_z_blom == nullptr ||
+        !valid_disjoint_bounds(bounds, n_sess, n_rows)) {
+        if (n_rows < 0 || n_sess < 0 || (n_sess > 0 && !valid_disjoint_bounds(bounds, n_sess, n_rows))) {
+            set_pareto_error(1);
+        }
         return;
     }
     if (!(c_tanh > 0.0) || !std::isfinite(c_tanh)) c_tanh = 3.0;
@@ -408,36 +581,73 @@ void wns_geo_session_transform_f64(
 
                 svals.resize(static_cast<size_t>(n));
                 for (int64_t i = 0; i < n; ++i) svals[static_cast<size_t>(i)] = pairs[static_cast<size_t>(i)].val;
-                double m = sorted_quantile_lin(svals.data(), n, 0.5);
-                double q25 = sorted_quantile_lin(svals.data(), n, 0.25);
-                double q75 = sorted_quantile_lin(svals.data(), n, 0.75);
+                double m_raw = sorted_quantile_lin(svals.data(), n, 0.5);
+                double q25_raw = sorted_quantile_lin(svals.data(), n, 0.25);
+                double q75_raw = sorted_quantile_lin(svals.data(), n, 0.75);
+                // C1-P2-1: Dyadically prescale when core quartiles exceed 1e100 (e.g. +-1e308)
+                // so q75 - q25, svals - m, and variance sums never overflow to +inf / NaN.
+                double core_max = std::max(
+                    std::fabs(m_raw), std::max(std::fabs(q25_raw), std::fabs(q75_raw))
+                );
+                int exp_w = 0;
+                if (core_max > 1e100) {
+                    std::frexp(core_max, &exp_w);
+                }
+                double m = (exp_w == 0) ? m_raw : std::ldexp(m_raw, -exp_w);
+                double q25 = (exp_w == 0) ? q25_raw : std::ldexp(q25_raw, -exp_w);
+                double q75 = (exp_w == 0) ? q75_raw : std::ldexp(q75_raw, -exp_w);
                 double iqr = q75 - q25;
 
                 abs_dev.resize(static_cast<size_t>(n));
-                for (int64_t i = 0; i < n; ++i) abs_dev[static_cast<size_t>(i)] = std::fabs(svals[static_cast<size_t>(i)] - m);
-                std::sort(abs_dev.begin(), abs_dev.end());
+                for (int64_t i = 0; i < n; ++i) {
+                    double sv = (exp_w == 0) ? svals[static_cast<size_t>(i)]
+                                             : std::ldexp(svals[static_cast<size_t>(i)], -exp_w);
+                    abs_dev[static_cast<size_t>(i)] = std::fabs(sv - m);
+                }
+                std::sort(abs_dev.begin(), abs_dev.end(), total_lt_f64);
                 double mad = sorted_quantile_lin(abs_dev.data(), n, 0.5);
 
                 double sig = std::max(1.4826 * mad, iqr / 1.3489795003921634);
-                if (sig <= 1e-8) {
-                    double mu = 0.0;
-                    for (int64_t i = 0; i < n; ++i) mu += clean[static_cast<size_t>(i)];
-                    mu /= static_cast<double>(n);
+                const double tol_1e8 = (exp_w == 0) ? 1e-8 : std::ldexp(1e-8, -exp_w);
+                const double tol_1e12 = (exp_w == 0) ? 1e-12 : std::ldexp(1e-12, -exp_w);
+                if (sig <= tol_1e8) {
+                    double max_c = std::max(std::fabs(svals.front()), std::fabs(svals.back()));
+                    int exp_sd = 0;
+                    if (max_c > 1e100) {
+                        std::frexp(max_c, &exp_sd);
+                    }
+                    double mu_off = 0.0;
+                    double m_sd = (exp_sd == 0) ? m_raw : std::ldexp(m_raw, -exp_sd);
+                    for (int64_t i = 0; i < n; ++i) {
+                        double cv = (exp_sd == 0) ? clean[static_cast<size_t>(i)]
+                                                  : std::ldexp(clean[static_cast<size_t>(i)], -exp_sd);
+                        mu_off += (cv - m_sd);
+                    }
+                    mu_off /= static_cast<double>(n);
                     double vv = 0.0;
                     for (int64_t i = 0; i < n; ++i) {
-                        double d = clean[static_cast<size_t>(i)] - mu;
+                        double cv = (exp_sd == 0) ? clean[static_cast<size_t>(i)]
+                                                  : std::ldexp(clean[static_cast<size_t>(i)], -exp_sd);
+                        double d = (cv - m_sd) - mu_off;
                         vv += d * d;
                     }
-                    sig = std::sqrt(vv / static_cast<double>(n));
+                    double sig_sd = std::sqrt(vv / static_cast<double>(n));
+                    exp_w = exp_sd;
+                    m = m_sd;
+                    sig = sig_sd;
                 }
+                const double eff_tol_1e12 = (exp_w == 0) ? 1e-12 : std::ldexp(1e-12, -exp_w);
+                (void)tol_1e12;
 
-                if (sig <= 1e-12) {
+                if (!(sig > eff_tol_1e12) || !std::isfinite(sig)) {
                     for (int64_t i = 0; i < n; ++i) out_h_geo[lo + i] = 0.0;
                 } else {
-                    double inv_sc = 1.0 / (sig * c_tanh);
                     double h_sum = 0.0;
                     for (int64_t i = 0; i < n; ++i) {
-                        double hv = c_tanh * std::tanh((clean[static_cast<size_t>(i)] - m) * inv_sc);
+                        double cv = (exp_w == 0) ? clean[static_cast<size_t>(i)]
+                                                 : std::ldexp(clean[static_cast<size_t>(i)], -exp_w);
+                        double arg = ((cv - m) / sig) / c_tanh;
+                        double hv = c_tanh * std::tanh(arg);
                         out_h_geo[lo + i] = hv;
                         h_sum += hv;
                     }
@@ -510,7 +720,12 @@ void neutralize_sessions_f64(
     double* out,
     int n_threads
 ) {
-    if (n_rows <= 0 || n_sess <= 0 || bounds == nullptr || score == nullptr || out == nullptr) {
+    set_pareto_error(0);
+    if (n_rows <= 0 || n_sess <= 0 || n_exp < 0 || bounds == nullptr || score == nullptr ||
+        out == nullptr || !std::isfinite(gamma) || !std::isfinite(ridge_lambda) ||
+        ridge_lambda < 0.0 || !valid_disjoint_bounds(bounds, n_sess, n_rows) ||
+        (n_exp > 0 && !safe_mul_i64_fits_size(n_rows, n_exp))) {
+        set_pareto_error(1);
         return;
     }
     int nt = effective_threads(n_threads);
@@ -520,10 +735,11 @@ void neutralize_sessions_f64(
         std::vector<double> s_seg;
         std::vector<double> col_fin;
         std::vector<double> b_mat;
-        std::vector<double> gram;
-        std::vector<double> rhs;
-        std::vector<double> gram_copy;
-        std::vector<double> rhs_copy;
+        std::vector<double> qr_a;
+        std::vector<double> qr_y;
+        std::vector<double> qr_v;
+        std::vector<size_t> qr_perm;
+        std::vector<double> qr_z;
         std::vector<double> beta;
         std::vector<double> s_perp;
 
@@ -565,27 +781,58 @@ void neutralize_sessions_f64(
                     if (col_fin.empty()) continue;
                     std::sort(col_fin.begin(), col_fin.end());
                     double med = sorted_quantile_lin(col_fin.data(), static_cast<int64_t>(col_fin.size()), 0.5);
+                    // C1-P2-1: Dyadic prescaling of extreme finite columns (e.g. +-1e308) prevents
+                    // fv - med overflow to +-inf -> NaN before standardization.
+                    double col_max = std::max(std::fabs(col_fin.front()), std::fabs(col_fin.back()));
+                    int exp_col = 0;
+                    if (col_max > 1e100) {
+                        std::frexp(col_max, &exp_col);
+                    }
+                    const double med_s = (exp_col == 0) ? med : std::ldexp(med, -exp_col);
 
-                    double mean = 0.0;
+                    double mean_off = 0.0;
                     for (int64_t i = 0; i < n; ++i) {
                         double v = exposures[(lo + i) * n_exp + j];
-                        mean += std::isfinite(v) ? v : med;
+                        double fv = std::isfinite(v) ? v : med;
+                        double fv_s = (exp_col == 0) ? fv : std::ldexp(fv, -exp_col);
+                        mean_off += (fv_s - med_s);
                     }
-                    mean /= static_cast<double>(n);
+                    mean_off /= static_cast<double>(n);
 
-                    double ss = 0.0;
+                    double max_dev = 0.0;
                     for (int64_t i = 0; i < n; ++i) {
                         double v = exposures[(lo + i) * n_exp + j];
-                        double d = (std::isfinite(v) ? v : med) - mean;
-                        ss += d * d;
+                        double fv = std::isfinite(v) ? v : med;
+                        double fv_s = (exp_col == 0) ? fv : std::ldexp(fv, -exp_col);
+                        double ad = std::fabs((fv_s - med_s) - mean_off);
+                        if (ad > max_dev) max_dev = ad;
                     }
-                    double sd = std::sqrt(ss / static_cast<double>(n));
-                    if (sd > 1e-12) {
-                        double inv_sd = 1.0 / sd;
+                    double sd = 0.0;
+                    if (max_dev > 0.0 && std::isfinite(max_dev)) {
+                        int exp_d = 0;
+                        std::frexp(max_dev, &exp_d);
+                        double ss = 0.0;
+                        for (int64_t i = 0; i < n; ++i) {
+                            double v = exposures[(lo + i) * n_exp + j];
+                            double fv = std::isfinite(v) ? v : med;
+                            double fv_s = (exp_col == 0) ? fv : std::ldexp(fv, -exp_col);
+                            double d = std::ldexp((fv_s - med_s) - mean_off, -exp_d);
+                            ss += d * d;
+                        }
+                        sd = std::ldexp(std::sqrt(ss / static_cast<double>(n)), exp_d);
+                    }
+                    const double sd_tol = (exp_col == 0) ? 1e-12 : std::ldexp(1e-12, -exp_col);
+                    if (sd > sd_tol && std::isfinite(sd)) {
+                        int exp_sd = 0;
+                        std::frexp(sd, &exp_sd);
+                        const double inv_sd_scaled = 1.0 / std::ldexp(sd, -exp_sd);
                         bool any_nz = false;
                         for (int64_t i = 0; i < n; ++i) {
                             double v = exposures[(lo + i) * n_exp + j];
-                            double z = clamp_d(((std::isfinite(v) ? v : med) - mean) * inv_sd, -5.0, 5.0);
+                            double fv = std::isfinite(v) ? v : med;
+                            double fv_s = (exp_col == 0) ? fv : std::ldexp(fv, -exp_col);
+                            double d = std::ldexp((fv_s - med_s) - mean_off, -exp_sd);
+                            double z = clamp_d(d * inv_sd_scaled, -5.0, 5.0);
                             b_mat[static_cast<size_t>(i) * max_p + p] = z;
                             if (z != 0.0) any_nz = true;
                         }
@@ -601,75 +848,150 @@ void neutralize_sessions_f64(
                     continue;
                 }
 
-                gram.assign(static_cast<size_t>(p) * static_cast<size_t>(p), 0.0);
-                rhs.assign(static_cast<size_t>(p), 0.0);
-                for (int64_t i = 0; i < n; ++i) {
-                    const double* bi = &b_mat[static_cast<size_t>(i) * max_p];
-                    double si = s_seg[static_cast<size_t>(i)];
-                    for (int r = 0; r < p; ++r) {
-                        double br = bi[r];
-                        rhs[static_cast<size_t>(r)] += br * si;
-                        for (int c = r; c < p; ++c) gram[static_cast<size_t>(r) * p + c] += br * bi[c];
-                    }
+                const size_t pu = static_cast<size_t>(p);
+                const size_t nu = static_cast<size_t>(n);
+
+                // C12-FIN-P1-2: Dyadically prescale s_seg (exact 0-ULP radix-2 shift) before
+                // QR Householder dot products, residual subtraction, and 0 < gamma < 1 variance
+                // blending so finite |score| across [2^-1000, DBL_MAX] never overflows/underflows.
+                double score_max = 0.0;
+                for (size_t i = 0; i < nu; ++i) {
+                    double av = std::fabs(s_seg[i]);
+                    if (av > score_max) score_max = av;
                 }
-                for (int r = 0; r < p; ++r) {
-                    for (int c = 0; c < r; ++c) gram[static_cast<size_t>(r) * p + c] = gram[static_cast<size_t>(c) * p + r];
+                if (!(score_max > 0.0) || !std::isfinite(score_max)) {
+                    std::memset(out + lo, 0, nu * sizeof(double));
+                    continue;
                 }
-                if (ridge_lambda > 0.0) {
-                    double pen = ridge_lambda * static_cast<double>(n) / 100.0;
-                    int start_pen = include_intercept ? 1 : 0;
-                    for (int r = start_pen; r < p; ++r) gram[static_cast<size_t>(r) * p + r] += pen;
+                int exp_s = 0;
+                std::frexp(score_max, &exp_s);
+                for (size_t i = 0; i < nu; ++i) {
+                    s_seg[i] = std::ldexp(s_seg[i], -exp_s);
                 }
 
-                beta.assign(static_cast<size_t>(p), 0.0);
-                gram_copy = gram;
-                rhs_copy = rhs;
-                if (!solve_dense_linear(p, gram_copy.data(), rhs_copy.data(), beta.data())) {
-                    gram_copy = gram;
-                    rhs_copy = rhs;
-                    for (int r = 0; r < p; ++r) gram_copy[static_cast<size_t>(r) * p + r] += 1e-10;
-                    if (!solve_dense_linear(p, gram_copy.data(), rhs_copy.data(), beta.data())) {
-                        beta.assign(static_cast<size_t>(p), 0.0);
+                const size_t start_pen = include_intercept ? 1u : 0u;
+                const bool use_ridge = (ridge_lambda > 0.0 && pu > start_pen);
+                const size_t n_pen = use_ridge ? (pu - start_pen) : 0u;
+                const size_t m_aug = nu + n_pen;
+                // CN-P2-02: Compute sqrt_pen without multiplying ridge_lambda * n (avoids +inf at
+                // ridge=1e308, n=10); in the asymptotic ridge limit (sqrt_pen > 1e40 vs |b|<=5),
+                // penalized slopes shrink to < 1e-76 (exact 0.0 in FP64) while intercept stays exact.
+                const double sqrt_pen =
+                    use_ridge ? (std::sqrt(ridge_lambda) * std::sqrt(static_cast<double>(n) / 100.0))
+                              : 0.0;
+                if (use_ridge && (!std::isfinite(sqrt_pen) || sqrt_pen > 1e40)) {
+                    beta.assign(pu, 0.0);
+                    if (include_intercept) {
+                        double ssum = 0.0;
+                        for (size_t i = 0; i < nu; ++i) {
+                            ssum += s_seg[i];
+                        }
+                        beta[0] = ssum / static_cast<double>(n);
                     }
+                } else {
+                    qr_a.assign(m_aug * pu, 0.0);
+                    qr_y.assign(m_aug, 0.0);
+                    for (size_t i = 0; i < nu; ++i) {
+                        qr_y[i] = s_seg[i];
+                        const double* bi = &b_mat[i * max_p];
+                        for (size_t c = 0; c < pu; ++c) {
+                            qr_a[c * m_aug + i] = bi[c];
+                        }
+                    }
+                    if (use_ridge) {
+                        for (size_t k = 0; k < n_pen; ++k) {
+                            const size_t col = start_pen + k;
+                            qr_a[col * m_aug + (nu + k)] = sqrt_pen;
+                        }
+                    }
+                    solve_ls_pivoted_qr(m_aug, pu, qr_a, qr_y, qr_v, qr_perm, qr_z, beta);
                 }
 
-                s_perp.resize(static_cast<size_t>(n));
+                s_perp.resize(nu);
+                double max_abs_perp = 0.0;
                 for (int64_t i = 0; i < n; ++i) {
                     const double* bi = &b_mat[static_cast<size_t>(i) * max_p];
                     double fit = 0.0;
                     for (int r = 0; r < p; ++r) fit += bi[r] * beta[static_cast<size_t>(r)];
-                    s_perp[static_cast<size_t>(i)] = s_seg[static_cast<size_t>(i)] - fit;
+                    const double rp = s_seg[static_cast<size_t>(i)] - fit;
+                    s_perp[static_cast<size_t>(i)] = rp;
+                    const double ar = std::fabs(rp);
+                    if (ar > max_abs_perp) max_abs_perp = ar;
                 }
 
                 if (gamma >= 1.0) {
-                    std::memcpy(out + lo, s_perp.data(), static_cast<size_t>(n) * sizeof(double));
+                    // Rescale exact 0-ULP radix-2 shift back to score units. If a mathematical
+                    // residual exceeds DBL_MAX (e.g. [-1.5e308 - 0.75e308 = -2.25e308]), apply
+                    // the minimal uniform dyadic back-off shift so every output stays finite while
+                    // preserving exact zero-mean orthogonality and cross-sectional ratios.
+                    int eff_exp = exp_s;
+                    if (max_abs_perp > 0.0 && std::isfinite(max_abs_perp)) {
+                        while (eff_exp > -1074 && !std::isfinite(std::ldexp(max_abs_perp, eff_exp))) {
+                            --eff_exp;
+                        }
+                    }
+                    for (size_t i = 0; i < nu; ++i) {
+                        out[lo + static_cast<int64_t>(i)] = std::ldexp(s_perp[i], eff_exp);
+                    }
                 } else {
                     double mb = 0.0, mp = 0.0;
-                    for (int64_t i = 0; i < n; ++i) {
-                        mb += s_seg[static_cast<size_t>(i)];
-                        mp += s_perp[static_cast<size_t>(i)];
+                    for (size_t i = 0; i < nu; ++i) {
+                        mb += s_seg[i];
+                        mp += s_perp[i];
                     }
                     mb /= static_cast<double>(n);
                     mp /= static_cast<double>(n);
-                    double vb = 0.0, vp = 0.0;
-                    for (int64_t i = 0; i < n; ++i) {
-                        double db = s_seg[static_cast<size_t>(i)] - mb;
-                        double dp = s_perp[static_cast<size_t>(i)] - mp;
-                        vb += db * db;
-                        vp += dp * dp;
+                    double max_db = 0.0, max_dp = 0.0;
+                    for (size_t i = 0; i < nu; ++i) {
+                        double adb = std::fabs(s_seg[i] - mb);
+                        double adp = std::fabs(s_perp[i] - mp);
+                        if (adb > max_db) max_db = adb;
+                        if (adp > max_dp) max_dp = adp;
                     }
-                    double sdb = std::sqrt(vb / static_cast<double>(n));
-                    double sdp = std::sqrt(vp / static_cast<double>(n));
-                    if (sdb > 1e-12 && sdp > 1e-12) {
+                    double sdb = 0.0, sdp = 0.0;
+                    if (max_db > 0.0 && std::isfinite(max_db)) {
+                        int eb = 0;
+                        std::frexp(max_db, &eb);
+                        double vb = 0.0;
+                        for (size_t i = 0; i < nu; ++i) {
+                            double d = std::ldexp(s_seg[i] - mb, -eb);
+                            vb += d * d;
+                        }
+                        sdb = std::ldexp(std::sqrt(vb / static_cast<double>(n)), eb);
+                    }
+                    if (max_dp > 0.0 && std::isfinite(max_dp)) {
+                        int ep = 0;
+                        std::frexp(max_dp, &ep);
+                        double vp = 0.0;
+                        for (size_t i = 0; i < nu; ++i) {
+                            double d = std::ldexp(s_perp[i] - mp, -ep);
+                            vp += d * d;
+                        }
+                        sdp = std::ldexp(std::sqrt(vp / static_cast<double>(n)), ep);
+                    }
+                    if (sdb > 1e-12 && sdp > 1e-12 && std::isfinite(sdb) && std::isfinite(sdp)) {
+                        // Scale-invariant standardized blend (exp_s cancels identically).
                         double w1 = (1.0 - gamma) / sdb;
                         double w2 = gamma / sdp;
-                        for (int64_t i = 0; i < n; ++i) {
-                            out[lo + i] = w1 * s_seg[static_cast<size_t>(i)] + w2 * s_perp[static_cast<size_t>(i)];
+                        for (size_t i = 0; i < nu; ++i) {
+                            out[lo + static_cast<int64_t>(i)] = w1 * s_seg[i] + w2 * s_perp[i];
                         }
                     } else {
-                        for (int64_t i = 0; i < n; ++i) {
-                            out[lo + i] = (1.0 - gamma) * s_seg[static_cast<size_t>(i)] +
-                                          gamma * s_perp[static_cast<size_t>(i)];
+                        double max_bl = 0.0;
+                        for (size_t i = 0; i < nu; ++i) {
+                            double bval = (1.0 - gamma) * s_seg[i] + gamma * s_perp[i];
+                            s_perp[i] = bval;
+                            double ab = std::fabs(bval);
+                            if (ab > max_bl) max_bl = ab;
+                        }
+                        int eff_exp = exp_s;
+                        if (max_bl > 0.0 && std::isfinite(max_bl)) {
+                            while (eff_exp > -1074 && !std::isfinite(std::ldexp(max_bl, eff_exp))) {
+                                --eff_exp;
+                            }
+                        }
+                        for (size_t i = 0; i < nu; ++i) {
+                            out[lo + static_cast<int64_t>(i)] = std::ldexp(s_perp[i], eff_exp);
                         }
                     }
                 }
@@ -719,23 +1041,67 @@ void score_pareto_grid_batch_f64(
     double* out_metrics,
     int n_threads
 ) {
-    if (n_cfg <= 0 || out_metrics == nullptr || cfgs == nullptr) return;
-    if (n_sess <= 0 || n_rows <= 0 || bounds == nullptr || aid_codes == nullptr ||
+    set_pareto_error(0);
+    if (n_cfg <= 0 || out_metrics == nullptr || cfgs == nullptr) {
+        if (n_cfg < 0 || (n_cfg > 0 && (out_metrics == nullptr || cfgs == nullptr))) {
+            set_pareto_error(1);
+        }
+        return;
+    }
+    if (!safe_mul_i64_fits_size(n_cfg, 6)) {
+        set_pareto_error(2);
+        return;
+    }
+    if (n_sess <= 0 || n_rows <= 0 || n_unique <= 0 || bounds == nullptr || aid_codes == nullptr ||
         raw_std == nullptr || rnk_std == nullptr || v_rel == nullptr || a_rel == nullptr ||
         y == nullptr || ly == nullptr || n_y == nullptr || aum_over_adv == nullptr ||
-        eta_vol == nullptr || ex_offsets == nullptr) {
+        eta_vol == nullptr || ex_offsets == nullptr || !std::isfinite(periods_per_year) ||
+        periods_per_year < 0.0 || !valid_disjoint_bounds(bounds, n_sess, n_rows)) {
+        set_pareto_error(1);
         std::memset(out_metrics, 0, static_cast<size_t>(n_cfg) * 4 * sizeof(double));
         return;
+    }
+    int64_t max_sess_n = 0;
+    for (int64_t s = 0; s < n_sess; ++s) {
+        const int64_t lo = bounds[2 * s];
+        const int64_t hi = bounds[2 * s + 1];
+        const int64_t len = hi - lo;
+        if (len > max_sess_n) max_sess_n = len;
+        for (int64_t i = lo; i < hi; ++i) {
+            const int64_t code = aid_codes[i];
+            if (code < 0 || code >= n_unique) {
+                set_pareto_error(1);
+                std::memset(out_metrics, 0, static_cast<size_t>(n_cfg) * 4 * sizeof(double));
+                return;
+            }
+        }
+        const int64_t ex_lo = ex_offsets[s];
+        const int64_t ex_hi = ex_offsets[s + 1];
+        if (ex_lo < 0 || ex_hi < ex_lo) {
+            set_pareto_error(1);
+            std::memset(out_metrics, 0, static_cast<size_t>(n_cfg) * 4 * sizeof(double));
+            return;
+        }
+        if (ex_hi > ex_lo) {
+            if (ex_codes == nullptr || ex_eta_vol == nullptr || ex_aum_over_adv == nullptr ||
+                ex_spread == nullptr || (stamp_scalar > 0.0 && ex_stamp == nullptr)) {
+                set_pareto_error(1);
+                std::memset(out_metrics, 0, static_cast<size_t>(n_cfg) * 4 * sizeof(double));
+                return;
+            }
+            for (int64_t e = ex_lo; e < ex_hi; ++e) {
+                const int64_t ec = ex_codes[e];
+                if (ec < 0 || ec >= n_unique) {
+                    set_pareto_error(1);
+                    std::memset(out_metrics, 0, static_cast<size_t>(n_cfg) * 4 * sizeof(double));
+                    return;
+                }
+            }
+        }
     }
     int nt = effective_threads(n_threads);
     const double sqrt_ppy = std::sqrt(periods_per_year);
     const bool has_neut = (neut_std != nullptr && neut_rnk_std != nullptr);
-
-    int64_t max_sess_n = 0;
-    for (int64_t s = 0; s < n_sess; ++s) {
-        int64_t len = bounds[2 * s + 1] - bounds[2 * s];
-        if (len > max_sess_n) max_sess_n = len;
-    }
 
     #pragma omp parallel num_threads(nt) if (n_cfg >= 2 && nt > 1)
     {
@@ -960,12 +1326,22 @@ void score_pareto_grid_batch_f64(
                 if (sd2 > 1e-12) sr2 = (m2 / sd2) * sqrt_ppy;
             }
 
-            double w_c = 1.0, peak = 1.0, max_dd = 0.0;
+            double log_w = 0.0, log_w_comp = 0.0, peak_log_w = 0.0, max_dd = 0.0;
             for (int64_t s = 0; s < n_sess; ++s) {
-                double r1 = clamp_d(g_arr[static_cast<size_t>(s)] - c_arr[static_cast<size_t>(s)], -0.95, 5.0);
-                w_c *= (1.0 + r1);
-                if (w_c > peak) peak = w_c;
-                double dd = (peak - w_c) / std::max(peak, 1e-12);
+                double r1_raw = g_arr[static_cast<size_t>(s)] - c_arr[static_cast<size_t>(s)];
+                if (!std::isfinite(r1_raw)) r1_raw = 0.0;
+                double r1 = clamp_d(r1_raw, -0.95, 5.0);
+                double dlw = std::log1p(r1);
+                double t_sum = log_w + dlw;
+                if (std::fabs(log_w) >= std::fabs(dlw)) {
+                    log_w_comp += (log_w - t_sum) + dlw;
+                } else {
+                    log_w_comp += (dlw - t_sum) + log_w;
+                }
+                log_w = t_sum;
+                double cur_lw = log_w + log_w_comp;
+                if (cur_lw > peak_log_w) peak_log_w = cur_lw;
+                double dd = -std::expm1(cur_lw - peak_log_w);
                 if (dd > max_dd) max_dd = dd;
             }
 
@@ -992,8 +1368,10 @@ void weighted_quantiles_batch_f64(
     double* out_q,
     int n_threads
 ) {
+    set_pareto_error(0);
     if (n_cols <= 0 || out_q == nullptr) return;
-    if (n_rows <= 0 || vals_mat == nullptr || weights == nullptr || q_levels == nullptr) {
+    if (n_rows <= 0 || vals_mat == nullptr || weights == nullptr || q_levels == nullptr ||
+        !safe_mul_i64_fits_size(n_cols, n_rows)) {
         std::memset(out_q, 0, static_cast<size_t>(n_cols) * sizeof(double));
         return;
     }
@@ -1019,9 +1397,13 @@ void weighted_quantiles_batch_f64(
             double total_w = 0.0;
             prepare_sorted_weighted_cdf(vw, cdf_norm, total_w);
             double qc = clamp_d(q_levels[k], 1e-4, 1.0 - 1e-4);
+            if (std::isnan(qc)) {
+                out_q[k] = std::numeric_limits<double>::quiet_NaN();
+                continue;
+            }
             if (!(total_w > 0.0)) {
                 size_t m = vw.size();
-                out_q[k] = (m % 2 == 1) ? vw[m / 2].v : 0.5 * (vw[m / 2 - 1].v + vw[m / 2].v);
+                out_q[k] = (m % 2 == 1) ? vw[m / 2].v : safe_midpoint_f64(vw[m / 2 - 1].v, vw[m / 2].v);
                 continue;
             }
             out_q[k] = lookup_weighted_quantile_sorted(vw, cdf_norm, qc);
@@ -1040,6 +1422,7 @@ void weighted_quantiles_1d_multi_f64(
     double* out_q,
     int n_threads
 ) {
+    set_pareto_error(0);
     if (n_q <= 0 || out_q == nullptr) return;
     if (n_rows <= 0 || vals == nullptr || weights == nullptr || q_levels == nullptr) {
         std::memset(out_q, 0, static_cast<size_t>(n_q) * sizeof(double));
@@ -1068,8 +1451,10 @@ void weighted_quantiles_1d_multi_f64(
     }
     if (!(total_w > 0.0)) {
         size_t m = vw.size();
-        double med = (m % 2 == 1) ? vw[m / 2].v : 0.5 * (vw[m / 2 - 1].v + vw[m / 2].v);
-        for (int64_t k = 0; k < n_q; ++k) out_q[k] = med;
+        double med = (m % 2 == 1) ? vw[m / 2].v : safe_midpoint_f64(vw[m / 2 - 1].v, vw[m / 2].v);
+        for (int64_t k = 0; k < n_q; ++k) {
+            out_q[k] = std::isnan(q_levels[k]) ? std::numeric_limits<double>::quiet_NaN() : med;
+        }
         return;
     }
     int nt = effective_threads(n_threads);
@@ -1089,7 +1474,9 @@ void cdf_implied_prob_up_sorted_f64(
     double* out_prob,
     int n_threads
 ) {
-    if (n_rows <= 0 || n_levels < 2 || q_mat == nullptr || taus == nullptr || out_prob == nullptr) {
+    set_pareto_error(0);
+    if (n_rows <= 0 || n_levels < 2 || q_mat == nullptr || taus == nullptr || out_prob == nullptr ||
+        !safe_mul_i64_fits_size(n_rows, n_levels)) {
         return;
     }
     int nt = effective_threads(n_threads);
@@ -1120,12 +1507,12 @@ void cdf_implied_prob_up_sorted_f64(
                     if (n_levels == 9) {
                         sort9_in_register(q_local);
                     } else {
-                        std::sort(q_local, q_local + n_levels);
+                        std::sort(q_local, q_local + n_levels, total_lt_f64);
                     }
                     q = q_local;
                 } else {
                     for (int64_t k = 0; k < n_levels; ++k) q_dyn[static_cast<size_t>(k)] = row_ptr[k];
-                    std::sort(q_dyn.begin(), q_dyn.end());
+                    std::sort(q_dyn.begin(), q_dyn.end(), total_lt_f64);
                     q = q_dyn.data();
                 }
             }
@@ -1137,8 +1524,7 @@ void cdf_implied_prob_up_sorted_f64(
             if (cnt >= 1 && cnt < n_levels) {
                 double q_lo = q[cnt - 1];
                 double q_hi = q[cnt];
-                double span = std::max(q_hi - q_lo, 1e-30);
-                double frac = clamp_d((0.0 - q_lo) / span, 0.0, 1.0);
+                double frac = cdf_straddle_frac_f64(q_lo, q_hi);
                 f0 = taus[cnt - 1] + frac * (taus[cnt] - taus[cnt - 1]);
             } else if (cnt == 0) {
                 double slope = (taus[1] - taus[0]) / std::max(q[1] - q[0], 1e-30);
@@ -1165,14 +1551,48 @@ void fit_newton_platt_2d_f64(
     double* out_b,
     int n_threads
 ) {
+    set_pareto_error(0);
     if (out_a == nullptr || out_b == nullptr) return;
-    if (n_rows < 20 || z == nullptr || y_bin == nullptr) {
+    if (n_rows < 20 || z == nullptr || y_bin == nullptr ||
+        !std::isfinite(l2_a) || l2_a < 0.0 || max_iter <= 0) {
         *out_a = 0.0;
         *out_b = 0.0;
+        if (!std::isfinite(l2_a) || l2_a < 0.0) {
+            set_pareto_error(1);
+        }
         return;
     }
     int nt = effective_threads(n_threads);
     const int n_chunks = 32;
+
+    double c_wmax[32] = {0.0};
+    #pragma omp parallel for schedule(static) num_threads(nt) if (n_rows >= 8192 && nt > 1)
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        int64_t lo = 0, hi = 0;
+        chunk_bounds(n_rows, n_chunks, ch, lo, hi);
+        double lm = 0.0;
+        for (int64_t i = lo; i < hi; ++i) {
+            double zi = z[i];
+            double yi = y_bin[i];
+            double wi = (weights != nullptr) ? weights[i] : 1.0;
+            if (std::isfinite(zi) && std::isfinite(yi) && std::isfinite(wi) && wi > lm) {
+                lm = wi;
+            }
+        }
+        c_wmax[static_cast<size_t>(ch)] = lm;
+    }
+    double max_w = 0.0;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        if (c_wmax[static_cast<size_t>(ch)] > max_w) max_w = c_wmax[static_cast<size_t>(ch)];
+    }
+    if (!(max_w > 0.0) || !std::isfinite(max_w)) {
+        *out_a = 0.0;
+        *out_b = 0.0;
+        return;
+    }
+    int exp_w = 0;
+    std::frexp(max_w, &exp_w);
+    const int w_shift = -exp_w;
 
     int64_t c_cnt[32] = {0};
     double c_wsum[32] = {0.0};
@@ -1187,8 +1607,9 @@ void fit_newton_platt_2d_f64(
         for (int64_t i = lo; i < hi; ++i) {
             double zi = z[i];
             double yi = y_bin[i];
-            double wi = (weights != nullptr) ? weights[i] : 1.0;
-            if (std::isfinite(zi) && std::isfinite(yi) && std::isfinite(wi) && wi > 0.0) {
+            double wi_raw = (weights != nullptr) ? weights[i] : 1.0;
+            if (std::isfinite(zi) && std::isfinite(yi) && std::isfinite(wi_raw) && wi_raw > 0.0) {
+                double wi = std::ldexp(wi_raw, w_shift);
                 ++lc;
                 lw += wi;
                 ly += wi * yi;
@@ -1206,7 +1627,7 @@ void fit_newton_platt_2d_f64(
         sum_w += c_wsum[static_cast<size_t>(ch)];
         sum_y += c_ysum[static_cast<size_t>(ch)];
     }
-    if (n_fin < 20 || !(sum_w > 0.0)) {
+    if (n_fin < 20 || !(sum_w > 0.0) || !std::isfinite(sum_w) || !std::isfinite(sum_y)) {
         *out_a = 0.0;
         *out_b = 0.0;
         return;
@@ -1227,8 +1648,9 @@ void fit_newton_platt_2d_f64(
             for (int64_t i = lo; i < hi; ++i) {
                 double zi = z[i];
                 double yi = y_bin[i];
-                double wi = (weights != nullptr) ? weights[i] : 1.0;
-                if (std::isfinite(zi) && std::isfinite(yi) && std::isfinite(wi) && wi > 0.0) {
+                double wi_raw = (weights != nullptr) ? weights[i] : 1.0;
+                if (std::isfinite(zi) && std::isfinite(yi) && std::isfinite(wi_raw) && wi_raw > 0.0) {
+                    double wi = std::ldexp(wi_raw, w_shift);
                     double zc = clamp_d(zi, -12.0, 12.0);
                     double eta = clamp_d(a * zc + b, -30.0, 30.0);
                     double p = 1.0 / (1.0 + std::exp(-eta));
@@ -1256,10 +1678,11 @@ void fit_newton_platt_2d_f64(
         double h_aa = s_haa * inv_w + l2_a + 1e-8;
         double h_ab = s_hab * inv_w;
         double h_bb = s_hbb * inv_w + 1e-8;
-        double det = h_aa * h_bb - h_ab * h_ab;
-        if (std::fabs(det) < 1e-18) break;
-        double da = (h_bb * g_a - h_ab * g_b) / det;
-        double db = (-h_ab * g_a + h_aa * g_b) / det;
+        double det = kahan_det2_f64(h_aa, h_bb, h_ab, h_ab);
+        if (!std::isfinite(det) || std::fabs(det) < 1e-18) break;
+        double da = kahan_det2_f64(h_bb, g_a, h_ab, g_b) / det;
+        double db = kahan_det2_f64(h_aa, g_b, h_ab, g_a) / det;
+        if (!std::isfinite(da) || !std::isfinite(db)) break;
         a -= clamp_d(da, -2.0, 2.0);
         b -= clamp_d(db, -2.0, 2.0);
         if (std::fabs(da) < 1e-10 && std::fabs(db) < 1e-10) break;
@@ -1302,9 +1725,20 @@ void online_pid_conformal_f64(
     double* out_q,                 /* [n_rows, 9] */
     int n_threads
 ) {
-    if (out_q == nullptr) return;
-    if (n_rows <= 0 || n_sess <= 0 || bounds == nullptr || base_q == nullptr || scale == nullptr ||
-        c_levels == nullptr || taus == nullptr) {
+    set_pareto_error(0);
+    if (out_q == nullptr) {
+        set_pareto_error(1);
+        return;
+    }
+    if (n_rows < 0 || !safe_mul_i64_fits_size(n_rows, 9)) {
+        set_pareto_error(2);
+        return;
+    }
+    if (n_rows == 0 || n_sess <= 0 || bounds == nullptr || base_q == nullptr || scale == nullptr ||
+        c_levels == nullptr || taus == nullptr || !valid_disjoint_bounds(bounds, n_sess, n_rows)) {
+        if (n_sess < 0 || (n_sess > 0 && !valid_disjoint_bounds(bounds, n_sess, n_rows))) {
+            set_pareto_error(1);
+        }
         if (n_rows > 0) {
             int nt0 = effective_threads(n_threads);
             #pragma omp parallel for schedule(static) num_threads(nt0) if (n_rows >= 4096 && nt0 > 1)
@@ -1381,7 +1815,8 @@ void online_pid_conformal_f64(
         }
 
         if (use_pid && y != nullptr) {
-            const double gain = (shift_mult != nullptr) ? clamp_d(shift_mult[s], 0.5, 4.0) : 1.0;
+            const double sm_raw = (shift_mult != nullptr) ? shift_mult[s] : 1.0;
+            const double gain = std::isfinite(sm_raw) ? clamp_d(sm_raw, 0.5, 4.0) : 1.0;
             const double kp_eff = pid_kp * gain;
             const double ki_eff = pid_ki * gain;
 
@@ -1399,11 +1834,13 @@ void online_pid_conformal_f64(
                 for (int k = 0; k < 9; ++k) {
                     if (yi <= qo[k]) ++below_cnt[k];
                 }
-                if (use_var_target) {
+                if (use_var_target && std::isfinite(scale[i]) && std::isfinite(qo[4])) {
                     double si = std::max(scale[i], 1e-5);
                     double z = (yi - qo[4]) / si;
-                    r2_sum += std::min(z * z, 25.0);
-                    ++r2_cnt;
+                    if (std::isfinite(z)) {
+                        r2_sum += std::min(z * z, 25.0);
+                        ++r2_cnt;
+                    }
                 }
             }
 
@@ -1442,7 +1879,8 @@ void clean_and_sort_q9_f64(
     int fixed_q50,
     int n_threads
 ) {
-    if (n_rows <= 0 || q_in == nullptr || q_out == nullptr) return;
+    set_pareto_error(0);
+    if (n_rows <= 0 || !safe_mul_i64_fits_size(n_rows, 9) || q_in == nullptr || q_out == nullptr) return;
     int nt = effective_threads(n_threads);
     #pragma omp parallel for schedule(static) num_threads(nt) if (n_rows >= 4096 && nt > 1)
     for (int64_t i = 0; i < n_rows; ++i) {
@@ -1479,7 +1917,8 @@ double pinball_crps_q9_f64(
     int already_sorted,
     int n_threads
 ) {
-    if (n_rows <= 0 || q_mat == nullptr || y == nullptr || taus == nullptr) return 0.0;
+    set_pareto_error(0);
+    if (n_rows <= 0 || !safe_mul_i64_fits_size(n_rows, 9) || q_mat == nullptr || y == nullptr || taus == nullptr) return 0.0;
     int nt = effective_threads(n_threads);
     const int n_chunks = 32;
     double chunk_sum[32] = {0.0};
@@ -1541,6 +1980,7 @@ void weighted_quantiles_resid_q9_f64(
     double* out_c9,              /* [9] */
     int n_threads
 ) {
+    set_pareto_error(0);
     if (out_c9 == nullptr) return;
     if (n_rows <= 0 || y == nullptr || q50_anchor == nullptr || scale == nullptr ||
         weights == nullptr || taus == nullptr) {
@@ -1548,7 +1988,12 @@ void weighted_quantiles_resid_q9_f64(
         return;
     }
     int nt = effective_threads(n_threads);
-    const bool use_raw = (q_beta > 0.0 && q_raw_sorted != nullptr);
+    const bool use_raw = (std::isfinite(q_beta) && q_beta > 0.0 && q_raw_sorted != nullptr);
+    if (use_raw && !safe_mul_i64_fits_size(n_rows, 9)) {
+        set_pareto_error(2);
+        std::memset(out_c9, 0, 9 * sizeof(double));
+        return;
+    }
 
     if (!use_raw) {
         /* Single residual vector shared across wings; optional s_med for k == 4. */
@@ -1596,7 +2041,7 @@ void weighted_quantiles_resid_q9_f64(
                         prepare_sorted_weighted_cdf(vw_m, cdf_m, tw);
                         if (!(tw > 0.0)) {
                             size_t m = vw_m.size();
-                            out_c9[k] = (m % 2 == 1) ? vw_m[m / 2].v : 0.5 * (vw_m[m / 2 - 1].v + vw_m[m / 2].v);
+                            out_c9[k] = (m % 2 == 1) ? vw_m[m / 2].v : safe_midpoint_f64(vw_m[m / 2 - 1].v, vw_m[m / 2].v);
                         } else {
                             out_c9[k] = lookup_weighted_quantile_sorted(vw_m, cdf_m, qc);
                         }
@@ -1605,7 +2050,7 @@ void weighted_quantiles_resid_q9_f64(
                     out_c9[k] = 0.0;
                 } else if (!(total_w > 0.0)) {
                     size_t m = vw_main.size();
-                    out_c9[k] = (m % 2 == 1) ? vw_main[m / 2].v : 0.5 * (vw_main[m / 2 - 1].v + vw_main[m / 2].v);
+                    out_c9[k] = (m % 2 == 1) ? vw_main[m / 2].v : safe_midpoint_f64(vw_main[m / 2 - 1].v, vw_main[m / 2].v);
                 } else {
                     out_c9[k] = lookup_weighted_quantile_sorted(vw_main, cdf_main, qc);
                 }
@@ -1653,7 +2098,7 @@ void weighted_quantiles_resid_q9_f64(
             double qc = clamp_d(taus[k], 1e-4, 1.0 - 1e-4);
             if (!(total_w > 0.0)) {
                 size_t m = vw.size();
-                out_c9[k] = (m % 2 == 1) ? vw[m / 2].v : 0.5 * (vw[m / 2 - 1].v + vw[m / 2].v);
+                out_c9[k] = (m % 2 == 1) ? vw[m / 2].v : safe_midpoint_f64(vw[m / 2 - 1].v, vw[m / 2].v);
                 continue;
             }
             out_c9[k] = lookup_weighted_quantile_sorted(vw, cdf_norm, qc);
@@ -1679,12 +2124,13 @@ double eval_conformal_crps_q9_f64(
     int fixed_q50,
     int n_threads
 ) {
-    if (n_rows <= 0 || y == nullptr || q50_anchor == nullptr || scale == nullptr ||
-        c_levels == nullptr || taus == nullptr) {
+    set_pareto_error(0);
+    if (n_rows <= 0 || !safe_mul_i64_fits_size(n_rows, 9) || y == nullptr || q50_anchor == nullptr ||
+        scale == nullptr || c_levels == nullptr || taus == nullptr) {
         return 0.0;
     }
     int nt = effective_threads(n_threads);
-    const bool use_raw = (q_beta > 0.0 && q_raw_sorted != nullptr);
+    const bool use_raw = (std::isfinite(q_beta) && q_beta > 0.0 && q_raw_sorted != nullptr);
     const int n_chunks = 32;
     double chunk_sum[32] = {0.0};
     int64_t chunk_cnt[32] = {0};
@@ -1759,12 +2205,14 @@ void conformal_cdf_prob_up_q9_f64(
     double* out_prob,            /* [n_rows] */
     int n_threads
 ) {
-    if (n_rows <= 0 || q50_anchor == nullptr || scale == nullptr || s_med == nullptr ||
-        c_levels == nullptr || taus == nullptr || out_prob == nullptr) {
+    set_pareto_error(0);
+    if (n_rows <= 0 || !safe_mul_i64_fits_size(n_rows, 9) || q50_anchor == nullptr ||
+        scale == nullptr || s_med == nullptr || c_levels == nullptr || taus == nullptr ||
+        out_prob == nullptr) {
         return;
     }
     int nt = effective_threads(n_threads);
-    const bool use_raw = (q_beta > 0.0 && q_raw_sorted != nullptr);
+    const bool use_raw = (std::isfinite(q_beta) && q_beta > 0.0 && q_raw_sorted != nullptr);
 
     #pragma omp parallel for schedule(static) num_threads(nt) if (n_rows >= 4096 && nt > 1)
     for (int64_t i = 0; i < n_rows; ++i) {
@@ -1795,8 +2243,7 @@ void conformal_cdf_prob_up_q9_f64(
         if (cnt >= 1 && cnt < 9) {
             double q_lo = qv[cnt - 1];
             double q_hi = qv[cnt];
-            double span = std::max(q_hi - q_lo, 1e-30);
-            double frac = clamp_d((0.0 - q_lo) / span, 0.0, 1.0);
+            double frac = cdf_straddle_frac_f64(q_lo, q_hi);
             f0 = taus[cnt - 1] + frac * (taus[cnt] - taus[cnt - 1]);
         } else if (cnt == 0) {
             double slope = (taus[1] - taus[0]) / std::max(qv[1] - qv[0], 1e-30);
@@ -1824,12 +2271,14 @@ void build_base_and_static_q9_f64(
     double* out_q_static,        /* [n_rows, 9], nullable */
     int n_threads
 ) {
-    if (n_rows <= 0 || q50_base == nullptr || scale == nullptr || s_med == nullptr ||
-        c_levels == nullptr || out_base_q_shifted == nullptr) {
+    set_pareto_error(0);
+    if (n_rows <= 0 || !safe_mul_i64_fits_size(n_rows, 9) || q50_base == nullptr ||
+        scale == nullptr || s_med == nullptr || c_levels == nullptr ||
+        out_base_q_shifted == nullptr) {
         return;
     }
     int nt = effective_threads(n_threads);
-    const bool use_raw = (q_beta > 0.0 && q_raw_sorted != nullptr);
+    const bool use_raw = (std::isfinite(q_beta) && q_beta > 0.0 && q_raw_sorted != nullptr);
 
     #pragma omp parallel for schedule(static) num_threads(nt) if (n_rows >= 4096 && nt > 1)
     for (int64_t i = 0; i < n_rows; ++i) {
@@ -1884,6 +2333,7 @@ void venn_abers_predict_minimax_f64(
     double* out_p_minimax,
     int n_threads
 ) {
+    set_pareto_error(0);
     if (n_rows <= 0 || u_count <= 0 || unique_x == nullptr || gap_p0 == nullptr ||
         gap_p1 == nullptr || tie_p0 == nullptr || tie_p1 == nullptr || scores == nullptr ||
         out_p_minimax == nullptr) {
@@ -1895,6 +2345,10 @@ void venn_abers_predict_minimax_f64(
     #pragma omp parallel for schedule(static) num_threads(nt) if (n_rows >= 4096 && nt > 1)
     for (int64_t i = 0; i < n_rows; ++i) {
         double x = scores[i];
+        if (!std::isfinite(x)) {
+            out_p_minimax[i] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+        }
         const double* it = std::lower_bound(unique_x, ux_end, x);
         int64_t pos = static_cast<int64_t>(it - unique_x);
         double p0, p1;
@@ -1905,10 +2359,15 @@ void venn_abers_predict_minimax_f64(
             p0 = gap_p0[pos];
             p1 = gap_p1[pos];
         }
+        if (std::isnan(p0) || std::isnan(p1)) {
+            out_p_minimax[i] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+        }
         p0 = clamp_d(p0, 0.0, 1.0);
         p1 = clamp_d(p1 < p0 ? p0 : p1, 0.0, 1.0);
         double denom = 1.0 - p0 + p1;
-        out_p_minimax[i] = (denom > 0.0) ? (p1 / denom) : 0.5;
+        out_p_minimax[i] = std::isnan(denom) ? std::numeric_limits<double>::quiet_NaN()
+                                             : ((denom > 0.0) ? (p1 / denom) : 0.5);
     }
 }
 

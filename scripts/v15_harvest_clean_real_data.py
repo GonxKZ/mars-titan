@@ -49,6 +49,7 @@ import re
 import shutil
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -149,9 +150,7 @@ CANONICAL_MODE_A_REQUIRED_ALL_PARQUETS: tuple[str, ...] = (
 )
 
 # 3A-P2-1: Strict ISO-8601 UTC instant regex (rejects date-only strings & naive local datetimes!)
-_STRICT_UTC_ISO8601_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$"
-)
+_STRICT_UTC_ISO8601_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
 
 
 def _log(msg: str) -> None:
@@ -159,24 +158,68 @@ def _log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
-def _write_json_atomic(path: Path, payload: Any) -> str:
+def _reject_json_nonfinite(tok: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {tok!r}")
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _write_text_atomic(path: Path, text: str) -> str:
+    """Atomically write UTF-8 text (`O_EXCL|O_NOFOLLOW`, UUID temp, fsync, pre-replace SHA)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+    data = text.encode("utf-8")
+    expected_sha = hashlib.sha256(data).hexdigest()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if sha256_file(tmp) != expected_sha:
+            raise OSError(f"Pre-replace SHA-256 verification failed for {tmp}")
+        if path.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return expected_sha
+
+
+def _write_json_atomic(path: Path, payload: Any) -> str:
+    text = (
+        json.dumps(
+            payload, ensure_ascii=False, indent=2, sort_keys=True, default=str, allow_nan=False
+        )
+        + "\n"
     )
-    os.replace(tmp, path)
-    return sha256_file(path)
+    return _write_text_atomic(path, text)
 
 
 def _write_json_with_sha256_sidecar(path: Path, payload: Any) -> str:
     """Atomically write JSON and its companion ``<stem>.sha256`` verification digest."""
     digest = _write_json_atomic(path, payload)
     sidecar = path.with_suffix(".sha256")
-    tmp_s = sidecar.with_name(f".{sidecar.name}.{os.getpid()}.tmp")
-    tmp_s.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    os.replace(tmp_s, sidecar)
+    _write_text_atomic(sidecar, f"{digest}  {path.name}\n")
     return digest
 
 
@@ -330,7 +373,7 @@ def compute_mode_b_signoff_hmac(
         "gate_evidence_digests": att.get("gate_evidence_digests"),
     }
     msg = json.dumps(
-        canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")
     return hmac.new(key_b, msg, hashlib.sha256).hexdigest()
 
@@ -379,7 +422,7 @@ def validate_mode_b_activation_gate(
         raise PermissionError(f"MODE B BLOCKED (§21.4): Sign-off file does not exist: {sp}")
 
     try:
-        att = json.loads(sp.read_text(encoding="utf-8"))
+        att = json.loads(sp.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite)
     except Exception as exc:
         raise PermissionError(
             f"MODE B BLOCKED (§21.4): Invalid JSON in sign-off file: {exc}"
@@ -420,7 +463,9 @@ def validate_mode_b_activation_gate(
             f"MODE B BLOCKED (§21.4): Frozen Mode A manifest not found at {mode_a_manifest_p}"
         )
     try:
-        mode_a_meta = json.loads(mode_a_manifest_p.read_text(encoding="utf-8"))
+        mode_a_meta = json.loads(
+            mode_a_manifest_p.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+        )
     except Exception as exc:
         raise PermissionError(
             f"MODE B BLOCKED (§21.4): Unreadable Mode A manifest at {mode_a_manifest_p}: {exc}"
@@ -521,7 +566,9 @@ def _reconcile_external_v14(
     stage1_skips_before: list[dict[str, Any]] = []
     if stage1_path.is_file():
         try:
-            s1 = json.loads(stage1_path.read_text(encoding="utf-8"))
+            s1 = json.loads(
+                stage1_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+            )
             stage1_skips_before = list(s1.get("skips", []))
         except Exception:
             stage1_skips_before = []
@@ -1476,9 +1523,7 @@ def run_mode_a_certification_pipeline(
         gen_root_man = gen_dir / "root_manifest_sha256.json"
         root_man_sha = _write_json_atomic(gen_root_man, master_manifest)
         root_man_sidecar = gen_dir / "root_manifest_sha256.sha256"
-        tmp_rms = root_man_sidecar.with_name(f".{root_man_sidecar.name}.{os.getpid()}.tmp")
-        tmp_rms.write_text(f"{root_man_sha}  manifest_sha256.json\n", encoding="utf-8")
-        os.replace(tmp_rms, root_man_sidecar)
+        _write_text_atomic(root_man_sidecar, f"{root_man_sha}  manifest_sha256.json\n")
 
         audit_summary = {
             "schema": "v15_clean_data_layer_audit_v2",
@@ -1664,7 +1709,8 @@ def run_mode_b_live_pipeline(
     # Verify EVERY Mode A parquet referenced by pinned manifest matches its exact SHA-256,
     # and bind downstream reads strictly to this verified manifest path set (7A-P1-1)!
     pinned_manifest = json.loads(
-        (pinned_mode_a / "manifest_sha256.json").read_text(encoding="utf-8")
+        (pinned_mode_a / "manifest_sha256.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_nonfinite,
     )
     pinned_files = pinned_manifest.get("files")
     if not isinstance(pinned_files, dict) or len(pinned_files) == 0:
@@ -1699,9 +1745,7 @@ def run_mode_b_live_pipeline(
             mode_b_root=live_root,
         )
 
-    ser_a, vin_a = load_harvested_mode_frames(
-        pinned_mode_a, allowed_rel_paths=verified_mode_a_rels
-    )
+    ser_a, vin_a = load_harvested_mode_frames(pinned_mode_a, allowed_rel_paths=verified_mode_a_rels)
     ser_b_only, vin_b_only = load_harvested_mode_frames(live_root)
     derived_b: dict[str, Any] = {}
     if ser_b_only:

@@ -16,10 +16,12 @@ Example:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,57 @@ from mars_titan.v15.data_pipeline.full_dataset_streaming_auditor import (  # noq
 )
 
 DEFAULT_REPORT_PATH: Path = REPO_ROOT / "reports" / "v15_full_dataset_1926_2026_audit.md"
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _sha256_path(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_text_atomic(path: Path, text: str) -> str:
+    """Atomically write UTF-8 text (`O_EXCL|O_NOFOLLOW`, UUID temp, fsync, pre-replace SHA)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+    data = text.encode("utf-8")
+    expected_sha = hashlib.sha256(data).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if _sha256_path(tmp) != expected_sha:
+            raise OSError(f"Pre-replace SHA-256 verification failed for {tmp}")
+        if path.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return expected_sha
 
 
 def _fmt_gb(n_bytes: int) -> str:
@@ -567,9 +620,7 @@ def render_full_dataset_audit_markdown(result: Mapping[str, Any]) -> str:
     )
     lines.append("|---|---:|---:|---:|---:|---:|---|---|")
     for kind, tbl in sorted(em["core_pit_carry_tables"].items()):
-        q_cnt = tbl.get("rows_quarantined_undated", 0) + tbl.get(
-            "rows_quarantined_unparseable", 0
-        )
+        q_cnt = tbl.get("rows_quarantined_undated", 0) + tbl.get("rows_quarantined_unparseable", 0)
         denied_n = len(tbl["stripped_denylisted"])
         denied_sample = ", ".join(f"`{c}`" for c in tbl["stripped_denylisted"][:8])
         if denied_n > 8:
@@ -720,8 +771,7 @@ def render_full_dataset_audit_markdown(result: Mapping[str, Any]) -> str:
         f"stream scan of `dataset_v14_complete/store/` (`{v14_tot['n_store_rows']:,}` rows, "
         f"`{v14_tot['store_float_elements']:,}` floats). Date-bound verification breakdown: "
         + ", ".join(
-            f"`{k}` = `{v:,}`"
-            for k, v in sorted(ma["totals"]["date_bound_status_counts"].items())
+            f"`{k}` = `{v:,}`" for k, v in sorted(ma["totals"]["date_bound_status_counts"].items())
         )
         + f"; **`{ma['totals']['n_unverified_bound_parquets']}` unverified-bound parquets**, "
         f"`{ma['totals']['n_undated_static_reference_tables']}` undated static reference tables."
@@ -867,12 +917,8 @@ def render_full_dataset_audit_markdown(result: Mapping[str, Any]) -> str:
                     n_fail_other += 1
     n_cells_tot = int(qm_comb.get("n_cells_total", 144))
     n_measurable = n_cells_tot - n_fail_zero_support
-    zero_ex_str = (
-        f" ({', '.join(zero_support_examples)})" if zero_support_examples else ""
-    )
-    const_ex_str = (
-        "; e.g. " + ", ".join(const_only_examples) if const_only_examples else ""
-    )
+    zero_ex_str = f" ({', '.join(zero_support_examples)})" if zero_support_examples else ""
+    const_ex_str = "; e.g. " + ", ".join(const_only_examples) if const_only_examples else ""
     other_str = f", and `{n_fail_other}` other-gate cells" if n_fail_other else ""
     lines.append(
         "4. **Strict `Gate_QM_3` Measured Failure-Reason Breakdown:** Across all "
@@ -1019,9 +1065,7 @@ def evaluate_domain3_certification_gates(result: Mapping[str, Any]) -> dict[str,
         )
 
     h1y_realized_ok = all(_h1y_market_ok(m) for m in required_h1y_mkts)
-    gate_h1y = bool(
-        h1y.get("all_calendars_120_120_252_verified") is True and h1y_realized_ok
-    )
+    gate_h1y = bool(h1y.get("all_calendars_120_120_252_verified") is True and h1y_realized_ok)
 
     required_em_phys = ("dividends", "buybacks", "buybacks_outcome", "share_capital")
     mat_san = em.get("materialized_sanitized_parquets")
@@ -1079,9 +1123,9 @@ def evaluate_domain3_certification_gates(result: Mapping[str, Any]) -> dict[str,
         if not isinstance(rb, Mapping):
             return False
         # P1-6 & Pass 5A-FDA P0-1: Cryptographically bind non-empty physical CSR parquet SHA-256!
-        manifest_csr_sha = written.get(
-            f"quantmind_v15_dual_mask_csr_{mkt_k}.parquet", {}
-        ).get("sha256")
+        manifest_csr_sha = written.get(f"quantmind_v15_dual_mask_csr_{mkt_k}.parquet", {}).get(
+            "sha256"
+        )
         rb_sha = rb.get("readback_verified_sha256")
         csr_sha_bound = bool(
             isinstance(rb_sha, str)
@@ -1287,10 +1331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     report_md = render_full_dataset_audit_markdown(result)
-    args.report_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = args.report_path.with_name(f".{args.report_path.name}.{os.getpid()}.tmp")
-    tmp.write_text(report_md, encoding="utf-8")
-    os.replace(tmp, args.report_path)
+    _write_text_atomic(args.report_path, report_md)
 
     qm_us = result["quantmind_audit"]["US"]
     qm_comb = result["quantmind_audit"].get("combined_strict_gate_qm3_verdict", {})
@@ -1367,7 +1408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result["mode_a_inventory"]["totals"]["n_unverified_bound_parquets"]
         ),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 1 if cert_status == "FAIL" else 0
 
 

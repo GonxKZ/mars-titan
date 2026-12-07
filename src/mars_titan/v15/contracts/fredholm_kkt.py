@@ -36,7 +36,45 @@ from typing import Literal
 import numpy as np
 from scipy.optimize import linprog
 
-from mars_titan.v15.contracts.types import TradabilityBit
+from mars_titan.v15.contracts.types import TradabilityBit, _fmt_safe_int, is_strict_int
+
+
+def _as_strict_f64(val: object, name: str) -> np.ndarray:
+    """Coerce ``val`` to float64 ndarray, rejecting MaskedArray and bool/timedelta64/datetime64."""
+    if isinstance(val, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray (masked entries forbidden)")
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be real numeric, got {type(val).__name__}")
+    raw = np.asarray(val)
+    if raw.dtype.kind in ("m", "M", "c", "U", "S", "V"):
+        raise TypeError(f"{name} requires real numeric dtype, got {raw.dtype}")
+    if raw.dtype in (np.dtype(np.float16), np.dtype(np.longdouble)):
+        raise TypeError(f"{name} forbids reduced/extended float dtype {raw.dtype} (#1934)")
+    return np.asarray(raw, dtype=np.float64)
+
+
+def _dyadic_prescale_f64(arr: np.ndarray) -> np.ndarray:
+    """Exact 0-ULP power-of-2 prescaling to prevent overflow/underflow in QR."""
+    if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+        return arr
+    mag = float(np.max(np.abs(arr)))
+    if mag == 0.0:
+        return arr
+    _, exp2 = math.frexp(mag)
+    return np.ldexp(arr, -exp2)
+
+
+def _fro_norm_scaled(arr: np.ndarray) -> float:
+    """Underflow/overflow-safe compensated Frobenius norm via dyadic prescaling."""
+    if arr.size == 0:
+        return 0.0
+    mag = float(np.max(np.abs(arr)))
+    if not math.isfinite(mag) or mag == 0.0:
+        return mag
+    _, exp2 = math.frexp(mag)
+    scaled = np.ldexp(arr, -exp2).ravel()
+    return math.ldexp(math.sqrt(math.fsum((scaled * scaled).tolist())), exp2)
+
 
 __all__ = [
     "FarkasCertificate",
@@ -152,20 +190,32 @@ class FredholmProblem:
             raise TypeError(
                 f"enforce_neutrality must be bool, got {type(self.enforce_neutrality).__name__}"
             )
-        if (
-            isinstance(self.lambda_risk, bool)
-            or not isinstance(self.lambda_risk, (int, float, np.floating, np.integer))
-            or not math.isfinite(float(self.lambda_risk))
-            or float(self.lambda_risk) < 0.0
-        ):
+        if isinstance(
+            self.lambda_risk, (bool, np.bool_, np.timedelta64, np.datetime64)
+        ) or not isinstance(self.lambda_risk, (int, float, np.floating, np.integer)):
+            raise ValueError(
+                "lambda_risk must be finite >= 0.0, "
+                f"got {_fmt_safe_int(self.lambda_risk)} (10A-P1-6)"
+            )
+        try:
+            lr_f = float(self.lambda_risk)
+        except OverflowError:
+            raise ValueError(
+                f"lambda_risk overflows float64: {_fmt_safe_int(self.lambda_risk)} (10A-P1-6)"
+            ) from None
+        if not math.isfinite(lr_f) or lr_f < 0.0:
             raise ValueError(
                 f"lambda_risk must be finite >= 0.0, got {self.lambda_risk!r} (10A-P1-6)"
             )
-        if (
-            isinstance(self.p_tail, bool)
-            or not math.isfinite(float(self.p_tail))
-            or not (0.0 < float(self.p_tail) < 1.0)
-        ):
+        if isinstance(
+            self.p_tail, (bool, np.bool_, np.timedelta64, np.datetime64)
+        ) or not isinstance(self.p_tail, (int, float, np.floating, np.integer)):
+            raise ValueError(f"p_tail must be finite in (0, 1), got {_fmt_safe_int(self.p_tail)}")
+        try:
+            pt_f = float(self.p_tail)
+        except OverflowError:
+            raise ValueError(f"p_tail overflows float64: {_fmt_safe_int(self.p_tail)}") from None
+        if not math.isfinite(pt_f) or not (0.0 < pt_f < 1.0):
             raise ValueError(f"p_tail must be finite in (0, 1), got {self.p_tail!r}")
 
         for name, val in (
@@ -181,38 +231,32 @@ class FredholmProblem:
             ("a_cvar", self.a_cvar),
         ):
             if val is not None:
-                arr = np.asarray(val, dtype=np.float64)
+                arr = _as_strict_f64(val, f"FredholmProblem.{name}")
                 if not bool(np.all(np.isfinite(arr))):
                     raise ValueError(
                         f"FredholmProblem.{name} must contain only finite values (10A-P0-1)"
                     )
 
-        u_lo = np.asarray(self.u_min, dtype=np.float64)
-        u_hi = np.asarray(self.u_max, dtype=np.float64)
+        u_lo = _as_strict_f64(self.u_min, "FredholmProblem.u_min")
+        u_hi = _as_strict_f64(self.u_max, "FredholmProblem.u_max")
         if bool(np.any(np.isnan(u_lo))) or bool(np.any(np.isposinf(u_lo))):
-            raise ValueError(
-                "FredholmProblem.u_min must not contain NaN or +inf (10A-P0-1)"
-            )
+            raise ValueError("FredholmProblem.u_min must not contain NaN or +inf (10A-P0-1)")
         if bool(np.any(np.isnan(u_hi))) or bool(np.any(np.isneginf(u_hi))):
-            raise ValueError(
-                "FredholmProblem.u_max must not contain NaN or -inf (10A-P0-1)"
-            )
+            raise ValueError("FredholmProblem.u_max must not contain NaN or -inf (10A-P0-1)")
         for name, val in (
             ("eps_factor", self.eps_factor),
             ("gross_l1_max", self.gross_l1_max),
         ):
             if val is not None:
-                arr = np.asarray(val, dtype=np.float64)
+                arr = _as_strict_f64(val, f"FredholmProblem.{name}")
                 if bool(np.any(np.isnan(arr))) or bool(np.any(arr < 0.0)):
                     raise ValueError(
                         f"FredholmProblem.{name} must be >= 0 (or +inf) with no NaN (10A-P0-1)"
                     )
         if self.cvar_max is not None:
-            cm_arr = np.asarray(self.cvar_max, dtype=np.float64)
+            cm_arr = _as_strict_f64(self.cvar_max, "FredholmProblem.cvar_max")
             if bool(np.any(np.isnan(cm_arr))) or bool(np.any(np.isneginf(cm_arr))):
-                raise ValueError(
-                    "FredholmProblem.cvar_max must not contain NaN or -inf (10A-P0-1)"
-                )
+                raise ValueError("FredholmProblem.cvar_max must not contain NaN or -inf (10A-P0-1)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,7 +361,7 @@ def _expand_G_sym_full(G_sym: np.ndarray | None, H: int, N: int) -> np.ndarray:
     hn = H * N
     if G_sym is None:
         return np.zeros((hn, hn), dtype=np.float64)
-    g = np.asarray(G_sym, dtype=np.float64)
+    g = _as_strict_f64(G_sym, "G_sym")
     if not bool(np.all(np.isfinite(g))):
         raise ValueError("G_sym must contain only finite values (9A-P1-7)")
     if g.ndim == 0:
@@ -339,7 +383,7 @@ def _expand_G_sym_full(G_sym: np.ndarray | None, H: int, N: int) -> np.ndarray:
 def _expand_sigma_3d(sigma: np.ndarray | None, H: int, N: int) -> np.ndarray:
     if sigma is None:
         return np.zeros((H, N, N), dtype=np.float64)
-    s = np.asarray(sigma, dtype=np.float64)
+    s = _as_strict_f64(sigma, "sigma")
     if not bool(np.all(np.isfinite(s))):
         raise ValueError("sigma must contain only finite values (9A-P1-7)")
     if s.shape == (N, N):
@@ -406,21 +450,38 @@ def rot_invariant_factor_grad(
     `B_t (Sigma_drv_t (B_t^T w)) - B_{t-1} (Sigma_drv_{t-1} (B_{t-1}^T w))`.
     Invariant to simultaneous basis rotation `(B -> B R, Sigma -> R^T Sigma R)` to ~1e-16 FP64.
     """
-    Bt = np.asarray(B_t, dtype=np.float64)
-    St = np.asarray(sigma_drv_t, dtype=np.float64)
-    Bp = np.asarray(B_prev, dtype=np.float64)
-    Sp = np.asarray(sigma_drv_prev, dtype=np.float64)
-    wp = np.asarray(w_prev, dtype=np.float64)
+    Bt = _as_strict_f64(B_t, "B_t")
+    St = _as_strict_f64(sigma_drv_t, "sigma_drv_t")
+    Bp = _as_strict_f64(B_prev, "B_prev")
+    Sp = _as_strict_f64(sigma_drv_prev, "sigma_drv_prev")
+    wp = _as_strict_f64(w_prev, "w_prev")
     return Bt @ (St @ (Bt.T @ wp)) - Bp @ (Sp @ (Bp.T @ wp))
 
 
 def grassmann_subspace_distance(B_t: np.ndarray, B_prev: np.ndarray) -> float:
-    """Grassmann projection distance `||P_t - P_{t-1}||_F = sqrt(2K - 2||Q_t^T Q_{t-1}||_F^2)`."""
-    Qt, _ = np.linalg.qr(np.asarray(B_t, dtype=np.float64), mode="reduced")
-    Qp, _ = np.linalg.qr(np.asarray(B_prev, dtype=np.float64), mode="reduced")
-    k = Qt.shape[1]
-    overlap_sq = float(np.sum((Qt.T @ Qp) ** 2))
-    return math.sqrt(max(0.0, 2.0 * k - 2.0 * overlap_sq))
+    """Grassmann projection distance `||P_t - P_{t-1}||_F = sqrt(2 * sum_i sin^2(theta_i))`.
+
+    Uses Björck–Golub orthogonal residual `res = Q_p - Q_t (Q_t^T Q_p)` with one
+    re-orthogonalization step when `||res||_F < 0.5` and 0-ULP dyadic prescaling
+    to avoid catastrophic cancellation for small principal angles.
+    """
+    Bt = _dyadic_prescale_f64(_as_strict_f64(B_t, "B_t"))
+    Bp = _dyadic_prescale_f64(_as_strict_f64(B_prev, "B_prev"))
+    Qt, _ = np.linalg.qr(Bt, mode="reduced")
+    Qp, _ = np.linalg.qr(Bp, mode="reduced")
+    kt = Qt.shape[1]
+    kp = Qp.shape[1]
+    if kt < kp:
+        Qt, Qp = Qp, Qt
+        kt, kp = kp, kt
+    res = Qp - Qt @ (Qt.T @ Qp)
+    r_norm = _fro_norm_scaled(res)
+    if r_norm < 0.5:
+        res = res - Qt @ (Qt.T @ res)
+        r_norm = _fro_norm_scaled(res)
+    if kt == kp:
+        return math.sqrt(2.0) * r_norm
+    return math.hypot(math.sqrt(float(kt - kp)), math.sqrt(2.0) * r_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -447,17 +508,19 @@ def build_box_constraints_v15(
       (where `w_total_before_order` is TOTAL inventory immediately before the order, so
       100 settled + 10 bought today -> sellable_start = 100 -> 100 legal, 101 blocked!)
     """
-    w_tot = np.asarray(w_total_before_order, dtype=np.float64).reshape(-1)
+    w_tot = _as_strict_f64(w_total_before_order, "w_total_before_order").reshape(-1)
     n = w_tot.size
+    if isinstance(tradability_bits, np.ma.MaskedArray):
+        raise TypeError("tradability_bits must not be a numpy.ma.MaskedArray")
     bits = np.asarray(tradability_bits, dtype=np.uint32).reshape(n)
-    u_lo = np.broadcast_to(np.asarray(base_u_min, dtype=np.float64), (n,)).copy()
-    u_hi = np.broadcast_to(np.asarray(base_u_max, dtype=np.float64), (n,)).copy()
+    u_lo = np.broadcast_to(_as_strict_f64(base_u_min, "base_u_min"), (n,)).copy()
+    u_hi = np.broadcast_to(_as_strict_f64(base_u_max, "base_u_max"), (n,)).copy()
 
     # CN T+1 sellable settled inventory bound
     locked = (
         np.zeros(n, dtype=np.float64)
         if w_locked_buy_today is None
-        else np.asarray(w_locked_buy_today, dtype=np.float64).reshape(n)
+        else _as_strict_f64(w_locked_buy_today, "w_locked_buy_today").reshape(n)
     )
     t1_mask = np.ones(n, dtype=bool) if is_cn_t1 else ((bits & int(TradabilityBit.CN_T1_LOCK)) != 0)
     if bool(t1_mask.any()):
@@ -473,7 +536,7 @@ def build_box_constraints_v15(
     # Bilateral halt / zero-volume lock (blocks BOTH buys and sells!)
     halted = (bits & int(TradabilityBit.HALTED)) != 0
     if vol_raw is not None:
-        v_r = np.asarray(vol_raw, dtype=np.float64).reshape(n)
+        v_r = _as_strict_f64(vol_raw, "vol_raw").reshape(n)
         halted = halted | (~np.isfinite(v_r)) | (v_r <= 0.0)
     u_lo = np.where(halted, 0.0, u_lo)
     u_hi = np.where(halted, 0.0, u_hi)
@@ -501,17 +564,17 @@ def prox_32_box(
     Uses explicit convention `kappa = (3/2) * kappa_raw` (§12.8 L679).
     Returns `(u_prox, d_prox_dz)` where `d_prox_dz` is the exact active derivative.
     """
-    zv = np.asarray(z, dtype=np.float64)
-    if isinstance(alpha, bool):
-        raise TypeError(f"alpha must be finite float > 0, got bool ({alpha!r})")
+    zv = _as_strict_f64(z, "z")
+    if isinstance(alpha, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"alpha must be finite float > 0, got {type(alpha).__name__} ({alpha!r})")
     al = float(alpha)
     if (not math.isfinite(al)) or al <= 0.0:
         raise ValueError(f"alpha must be finite and > 0, got {al}")
-    c = np.broadcast_to(np.asarray(c_l1, dtype=np.float64), zv.shape)
-    gam = np.broadcast_to(np.asarray(gamma_l2, dtype=np.float64), zv.shape)
-    kr = np.broadcast_to(np.asarray(kappa_raw, dtype=np.float64), zv.shape)
-    lo = np.broadcast_to(np.asarray(u_min, dtype=np.float64), zv.shape)
-    hi = np.broadcast_to(np.asarray(u_max, dtype=np.float64), zv.shape)
+    c = np.broadcast_to(_as_strict_f64(c_l1, "c_l1"), zv.shape)
+    gam = np.broadcast_to(_as_strict_f64(gamma_l2, "gamma_l2"), zv.shape)
+    kr = np.broadcast_to(_as_strict_f64(kappa_raw, "kappa_raw"), zv.shape)
+    lo = np.broadcast_to(_as_strict_f64(u_min, "u_min"), zv.shape)
+    hi = np.broadcast_to(_as_strict_f64(u_max, "u_max"), zv.shape)
     if (
         not bool(np.all(np.isfinite(zv)))
         or not bool(np.all(np.isfinite(c)))
@@ -580,33 +643,33 @@ def solve_neutral_prox_step(
         box feasibility, and first-order subgradient stationarity ALL satisfy `kkt_res <= tol`
         (11A P0-2).
     """
-    if isinstance(alpha, bool):
-        raise TypeError(f"alpha must be finite float > 0, got bool ({alpha!r})")
+    if isinstance(alpha, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"alpha must be finite float > 0, got {type(alpha).__name__} ({alpha!r})")
     al = float(alpha)
     if (not math.isfinite(al)) or al <= 0.0:
         raise ValueError(f"alpha must be finite and > 0, got {al}")
-    if isinstance(tol, bool):
-        raise TypeError(f"tol must be finite float >= 0, got bool ({tol!r})")
+    if isinstance(tol, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"tol must be finite float >= 0, got {type(tol).__name__} ({tol!r})")
     tol_f = float(tol)
     if (not math.isfinite(tol_f)) or tol_f < 0.0:
         raise ValueError(f"tol must be finite and >= 0, got {tol_f}")
-    if isinstance(max_iter, bool) or not isinstance(max_iter, int):
-        raise TypeError(f"max_iter must be non-bool int >= 1, got {max_iter!r}")
+    if not is_strict_int(max_iter):
+        raise TypeError(f"max_iter must be non-bool int >= 1, got {_fmt_safe_int(max_iter)}")
     if max_iter < 1:
-        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
+        raise ValueError(f"max_iter must be >= 1, got {_fmt_safe_int(max_iter)}")
 
-    vv = np.asarray(v, dtype=np.float64).reshape(-1)
-    w0v = np.asarray(w0, dtype=np.float64).reshape(-1)
+    vv = _as_strict_f64(v, "v").reshape(-1)
+    w0v = _as_strict_f64(w0, "w0").reshape(-1)
     if vv.size == 0 or vv.size != w0v.size:
         raise ValueError(
             f"v and w0 must be non-empty with equal size, got {vv.size} and {w0v.size}"
         )
     n = vv.size
-    lo = np.broadcast_to(np.asarray(u_min, dtype=np.float64), (n,)).copy()
-    hi = np.broadcast_to(np.asarray(u_max, dtype=np.float64), (n,)).copy()
-    c_arr = np.broadcast_to(np.asarray(c_l1, dtype=np.float64), (n,))
-    g_arr = np.broadcast_to(np.asarray(gamma_l2, dtype=np.float64), (n,))
-    k_arr = np.broadcast_to(np.asarray(kappa_raw, dtype=np.float64), (n,))
+    lo = np.broadcast_to(_as_strict_f64(u_min, "u_min"), (n,)).copy()
+    hi = np.broadcast_to(_as_strict_f64(u_max, "u_max"), (n,)).copy()
+    c_arr = np.broadcast_to(_as_strict_f64(c_l1, "c_l1"), (n,))
+    g_arr = np.broadcast_to(_as_strict_f64(gamma_l2, "gamma_l2"), (n,))
+    k_arr = np.broadcast_to(_as_strict_f64(kappa_raw, "kappa_raw"), (n,))
     if (
         not bool(np.all(np.isfinite(vv)))
         or not bool(np.all(np.isfinite(w0v)))
@@ -754,9 +817,7 @@ def solve_neutral_prox_step(
     # 11A P0-2: Unified post-FP64 certification across BOTH f0==0 and Newton/bisection exits!
     w_sol = w0v + u_cur
     if not (
-        math.isfinite(mu)
-        and bool(np.all(np.isfinite(u_cur)))
-        and bool(np.all(np.isfinite(w_sol)))
+        math.isfinite(mu) and bool(np.all(np.isfinite(u_cur))) and bool(np.all(np.isfinite(w_sol)))
     ):
         return (
             FredholmStatus.NUMERICAL_INCONCLUSIVE,
@@ -1351,12 +1412,12 @@ def validate_farkas_certificate(
         requires exact `rhs < min_{x in box} r^T x` (so `rhs + ||r||_1 * R_box < 0` in exact
         arithmetic!), giving a 100% mathematically airtight infeasibility proof!
     """
-    A_eq_a = np.asarray(A_eq, dtype=np.float64)
-    b_eq_a = np.asarray(b_eq, dtype=np.float64)
-    A_ub_a = np.asarray(A_ub, dtype=np.float64)
-    b_ub_a = np.asarray(b_ub, dtype=np.float64)
-    ye = np.asarray(y_eq, dtype=np.float64)
-    yu = np.asarray(y_ub, dtype=np.float64)
+    A_eq_a = _as_strict_f64(A_eq, "A_eq")
+    b_eq_a = _as_strict_f64(b_eq, "b_eq")
+    A_ub_a = _as_strict_f64(A_ub, "A_ub")
+    b_ub_a = _as_strict_f64(b_ub, "b_ub")
+    ye = _as_strict_f64(y_eq, "y_eq")
+    yu = _as_strict_f64(y_ub, "y_ub")
 
     # 6A-P1-1: Validate STRICT matrix (ndim==2) and vector (ndim==1) ranks BEFORE any flatten/use!
     if A_eq_a.ndim != 2:
@@ -1482,12 +1543,8 @@ def _derive_implied_primal_box_exact(
         for i in range(N):
             ulo = _f2q(float(u_lo_mat[h, i]))
             uhi = _f2q(float(u_hi_mat[h, i]))
-            cum_lo[i] = (
-                None if (cum_lo[i] is None or ulo is None) else (cum_lo[i] + ulo)
-            )
-            cum_hi[i] = (
-                None if (cum_hi[i] is None or uhi is None) else (cum_hi[i] + uhi)
-            )
+            cum_lo[i] = None if (cum_lo[i] is None or ulo is None) else (cum_lo[i] + ulo)
+            cum_hi[i] = None if (cum_hi[i] is None or uhi is None) else (cum_hi[i] + uhi)
             w_lo_i = cum_lo[i]
             w_hi_i = cum_hi[i]
             if g_info is not None:
@@ -1679,9 +1736,7 @@ def _check_joint_feasibility_and_farkas(
 
     for max_den in (10_000, 10**9):
         ye_q = [
-            Fraction(0)
-            if abs(float(v)) < 1e-13
-            else Fraction(float(v)).limit_denominator(max_den)
+            Fraction(0) if abs(float(v)) < 1e-13 else Fraction(float(v)).limit_denominator(max_den)
             for v in y_eq
         ]
         yu_q = [
@@ -1841,15 +1896,15 @@ def verify_kkt_residuals(
     """Independent verifier computing all 4 KKT residual blocks directly from §12.8 L688-691."""
     sys = _compile_problem(prob)
     H, N, M = sys.H, sys.N, sys.M
-    W2 = np.asarray(W, dtype=np.float64).reshape(H, N)
-    U2 = np.asarray(U, dtype=np.float64).reshape(H, N)
+    W2 = _as_strict_f64(W, "W").reshape(H, N)
+    U2 = _as_strict_f64(U, "U").reshape(H, N)
     # 8A-P1-3: Fail closed on ANY NaN/Inf in primal variables or dual multipliers (never let
     # Python `max(0.0, nan)` silently swallow a non-finite stationarity or dual entry!).
     check_arrays: list[np.ndarray | None] = [
         W2,
         U2,
-        None if zeta is None else np.asarray(zeta, dtype=np.float64),
-        None if s is None else np.asarray(s, dtype=np.float64),
+        None if zeta is None else _as_strict_f64(zeta, "zeta"),
+        None if s is None else _as_strict_f64(s, "s"),
         duals.Y_dyn,
         duals.mu_neutral,
         duals.lam_u_lo,
@@ -1905,9 +1960,10 @@ def verify_kkt_residuals(
                 p_gross = max(p_gross, max(0.0, float(np.sum(np.abs(W2[h]))) - float(raw_gmax[h])))
     p_cvar = 0.0
     if sys.has_cvar and sys.scenarios is not None:
-        assert zeta is not None and s is not None
-        z_v = np.asarray(zeta, dtype=np.float64).reshape(H)
-        s_m = np.asarray(s, dtype=np.float64).reshape(H, M)
+        if zeta is None or s is None:
+            raise ValueError("verify_kkt_residuals requires zeta and s when problem has CVaR")
+        z_v = _as_strict_f64(zeta, "zeta").reshape(H)
+        s_m = _as_strict_f64(s, "s").reshape(H, M)
         p_cvar = max(p_cvar, float(np.max(np.maximum(-s_m, 0.0))))
         inv_pm = 1.0 / (sys.p_tail * float(M))
         for h in range(H):
@@ -2038,7 +2094,10 @@ def verify_kkt_residuals(
     if bool(inf_u_hi_mask.any()):
         comp = max(comp, float(np.max(np.abs(lam_hi_flat[inf_u_hi_mask]))))
     if sys.has_factors and sys.B_3d is not None and sys.eps_fac_2d is not None:
-        assert duals.lam_fac_lo is not None and duals.lam_fac_hi is not None
+        if duals.lam_fac_lo is None or duals.lam_fac_hi is None:
+            raise ValueError(
+                "verify_kkt_residuals requires lam_fac_lo and lam_fac_hi when problem has factors"
+            )
         for h in range(H):
             bw = sys.B_3d[h].T @ W2[h]
             eps_h = sys.eps_fac_2d[h]
@@ -2087,10 +2146,14 @@ def verify_kkt_residuals(
                     if not math.isfinite(float(sys.gross_max_vec[h])):
                         comp = max(comp, float(np.max(np.abs(w_abs_dual[h]))))
     if sys.has_cvar and sys.scenarios is not None:
-        assert zeta is not None and s is not None
-        assert duals.nu_scen is not None and duals.q_slack is not None
-        z_v = np.asarray(zeta, dtype=np.float64).reshape(H)
-        s_m = np.asarray(s, dtype=np.float64).reshape(H, M)
+        if zeta is None or s is None:
+            raise ValueError("verify_kkt_residuals requires zeta and s when problem has CVaR")
+        if duals.nu_scen is None or duals.q_slack is None:
+            raise ValueError(
+                "verify_kkt_residuals requires nu_scen and q_slack when problem has CVaR"
+            )
+        z_v = _as_strict_f64(zeta, "zeta").reshape(H)
+        s_m = _as_strict_f64(s, "s").reshape(H, M)
         inv_pm = 1.0 / (sys.p_tail * float(M))
         for h in range(H):
             ep_sl = s_m[h] + sys.scenarios @ W2[h] + z_v[h]

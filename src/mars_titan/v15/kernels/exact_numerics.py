@@ -14,9 +14,11 @@ Clean-room V15 Tier A implementation (zero third-party quant dependencies):
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -24,10 +26,47 @@ import torch
 
 # Exact IEEE binary64 Veltkamp splitter: 2^27 + 1 (53-bit significand -> 26+27 split).
 _VELTKAMP_SPLIT_F64: float = float((1 << 27) + 1)
-# Threshold above which Veltkamp split can overflow (~2^996); rescale when exceeded.
-_VELTKAMP_OVERFLOW_THRESH: float = float(2.0**996)
-_VELTKAMP_RESCALE_DOWN: float = float(2.0**-28)
-_VELTKAMP_RESCALE_UP: float = float(2.0**28)
+_MATH_FMA: Any = getattr(math, "fma", None)
+
+
+_FORBIDDEN_FLOAT_DTYPES: tuple[np.dtype[Any], ...] = (
+    np.dtype(np.float16),
+    np.dtype(np.longdouble),
+)
+
+
+def _as_strict_f64_array(x: Any, name: str = "values") -> np.ndarray:
+    """Convert ``x`` to ``float64`` rejecting MaskedArray/bool/timedelta/float16/longdouble/etc."""
+    if isinstance(x, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
+    if isinstance(x, (collections.UserList, collections.deque)):
+        raise TypeError(f"{name} forbids non-standard container {type(x).__name__}")
+    if isinstance(x, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be real numeric, got {type(x).__name__}")
+    if isinstance(x, np.floating) and x.dtype in _FORBIDDEN_FLOAT_DTYPES:
+        raise TypeError(f"{name} forbids reduced/extended float dtype {x.dtype} (#1934)")
+    if isinstance(x, np.uint64) and int(x) >= (1 << 63):
+        raise ValueError(f"{name} uint64 scalar >= 2^63 overflows signed int64 range")
+    arr = np.asarray(x)
+    if arr.dtype.kind in ("b", "m", "M", "c", "U", "S", "V"):
+        raise TypeError(f"{name} must be real numeric, got dtype={arr.dtype}")
+    if arr.dtype in _FORBIDDEN_FLOAT_DTYPES:
+        raise TypeError(f"{name} forbids reduced/extended float dtype {arr.dtype} (#1934)")
+    if arr.dtype == np.dtype(np.uint64) and arr.size > 0 and bool((arr >= (1 << 63)).any()):
+        raise ValueError(f"{name} contains uint64 >= 2^63 (out of valid signed int64 range)")
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _validate_ddof(ddof: int) -> int:
+    """Validate non-negative integer ``ddof``, rejecting bool and timedelta64."""
+    if isinstance(ddof, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        ddof, (int, np.integer)
+    ):
+        raise ValueError(f"ddof must be a non-negative integer, got {ddof!r}")
+    d = int(ddof)
+    if d < 0:
+        raise ValueError(f"ddof must be >= 0, got {d}")
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -50,37 +89,41 @@ def two_sum(a: float | np.ndarray, b: float | np.ndarray) -> tuple[Any, Any]:
 def two_prod_f64(a: float, b: float) -> tuple[float, float]:
     """Exact IEEE binary64 ``TwoProd`` returning ``(p, e)`` with ``a * b == p + e``.
 
-    Uses ``math.fma`` when available (Python >= 3.13) and exact Veltkamp/Dekker
-    splitting with overflow rescaling in Python 3.12 (100% portable across ARM64/x86-64).
+    Uses ``math.fma`` when available (Python >= 3.13), fast Veltkamp/Dekker splitting in
+    the safe normal exponent band, and exact ``fractions.Fraction`` fallback near the
+    binary64 overflow (``e_a + e_b > 995``) and subnormal (``e_a + e_b < -915``) boundaries.
     """
+    for _lbl, _val in (("a", a), ("b", b)):
+        if isinstance(_val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+            raise TypeError(f"{_lbl} must be real numeric, got {type(_val).__name__}")
+        if isinstance(_val, np.floating) and _val.dtype in _FORBIDDEN_FLOAT_DTYPES:
+            raise TypeError(f"{_lbl} forbids reduced/extended float dtype {_val.dtype} (#1934)")
+        if isinstance(_val, np.uint64) and int(_val) >= (1 << 63):
+            raise ValueError(f"{_lbl} uint64 scalar >= 2^63 overflows signed int64 range")
     a_f = float(a)
     b_f = float(b)
     p = a_f * b_f
-    if not math.isfinite(p):
+    if not math.isfinite(p) or a_f == 0.0 or b_f == 0.0:
         return p, 0.0
-    if hasattr(math, "fma"):
-        return p, float(math.fma(a_f, b_f, -p))  # type: ignore[attr-defined]
+    if _MATH_FMA is not None:
+        return p, float(_MATH_FMA(a_f, b_f, -p))
 
-    scale = 1.0
-    a_s, b_s = a_f, b_f
-    if abs(a_s) > _VELTKAMP_OVERFLOW_THRESH:
-        a_s *= _VELTKAMP_RESCALE_DOWN
-        scale *= _VELTKAMP_RESCALE_UP
-    if abs(b_s) > _VELTKAMP_OVERFLOW_THRESH:
-        b_s *= _VELTKAMP_RESCALE_DOWN
-        scale *= _VELTKAMP_RESCALE_UP
+    _, e_a = math.frexp(a_f)
+    _, e_b = math.frexp(b_f)
+    e_sum = e_a + e_b
+    if e_a > 995 or e_b > 995 or e_a < -968 or e_b < -968 or e_sum > 995 or e_sum < -915:
+        return p, float(Fraction(a_f) * Fraction(b_f) - Fraction(p))
 
-    ca = _VELTKAMP_SPLIT_F64 * a_s
-    a_hi = ca - (ca - a_s)
-    a_lo = a_s - a_hi
+    ca = _VELTKAMP_SPLIT_F64 * a_f
+    a_hi = ca - (ca - a_f)
+    a_lo = a_f - a_hi
 
-    cb = _VELTKAMP_SPLIT_F64 * b_s
-    b_hi = cb - (cb - b_s)
-    b_lo = b_s - b_hi
+    cb = _VELTKAMP_SPLIT_F64 * b_f
+    b_hi = cb - (cb - b_f)
+    b_lo = b_f - b_hi
 
-    p_s = a_s * b_s
-    err_s = ((a_hi * b_hi - p_s) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
-    return p, err_s * scale
+    err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    return p, err
 
 
 def dd64_add(hi: float, lo: float, x: float) -> tuple[float, float]:
@@ -109,7 +152,7 @@ def _reduce_1d_axis(
     *,
     keepdims: bool = False,
 ) -> np.ndarray | float:
-    x = np.asarray(arr, dtype=np.float64)
+    x = _as_strict_f64_array(arr, "values")
     if axis is None:
         val = float(reducer_1d(x.ravel()))
         if keepdims:
@@ -132,65 +175,63 @@ def _reduce_1d_axis(
     return res
 
 
-def _neumaier_1d(seq: np.ndarray) -> float:
-    total = 0.0
-    comp = 0.0
+def _exact_sum_1d(seq: np.ndarray) -> float:
+    """Correctly rounded 0-ULP IEEE binary64 sum via Shewchuk ``math.fsum``.
+
+    Preserves IEEE NaN / ``±inf`` propagation and falls back to exact dyadic ``ldexp``
+    prescaling (or exact ``Fraction`` when mixed with subnormal-adjacent magnitudes) if an
+    intermediate partial sum crosses ``DBL_MAX`` (e.g. ``[1e308, 1e308, -1e308, -1e308]``).
+    """
     n = seq.shape[0]
-    for idx in range(n):
-        v = float(seq[idx])
-        if math.isnan(v):
+    if n == 0:
+        return 0.0
+    if not bool(np.isfinite(seq).all()):
+        if bool(np.isnan(seq).any()):
             return math.nan
-        t = total + v
-        if not math.isfinite(t):
-            # Continue IEEE propagation on remaining items so (+inf, -inf) or (+inf, NaN) => NaN.
-            acc = t
-            for j in range(idx + 1, n):
-                acc = acc + float(seq[j])
-            return acc
-        if abs(total) >= abs(v):
-            comp += (total - t) + v
-        else:
-            comp += (v - t) + total
-        total = t
-    return total + comp
+        has_pos = bool(np.isposinf(seq).any())
+        has_neg = bool(np.isneginf(seq).any())
+        if has_pos and has_neg:
+            return math.nan
+        return math.inf if has_pos else -math.inf
+    vals = seq.tolist()
+    try:
+        return float(math.fsum(vals))
+    except OverflowError:
+        max_abs = float(np.max(np.abs(seq)))
+        _, e_max = math.frexp(max_abs)
+        shift = max(1, e_max - 900 + int(n).bit_length())
+        under_exp = shift - 1021
+        under_bound = math.ldexp(1.0, under_exp) if under_exp > -1074 else 0.0
+        if under_bound > 0.0 and bool(((seq != 0.0) & (np.abs(seq) < under_bound)).any()):
+            exact_total = sum((Fraction(float(v)) for v in vals), Fraction(0))
+            try:
+                return float(exact_total)
+            except OverflowError:
+                return math.inf if exact_total > 0 else -math.inf
+        s_scaled = math.fsum(np.ldexp(seq, -shift).tolist())
+        try:
+            return float(math.ldexp(s_scaled, shift))
+        except OverflowError:
+            return math.inf if s_scaled > 0.0 else -math.inf
+
+
+def _neumaier_1d(seq: np.ndarray) -> float:
+    return _exact_sum_1d(seq)
 
 
 def _kahan_1d(seq: np.ndarray) -> float:
-    total = 0.0
-    comp = 0.0
-    n = seq.shape[0]
-    for idx in range(n):
-        v = float(seq[idx])
-        if math.isnan(v):
-            return math.nan
-        y = v - comp
-        t = total + y
-        if not math.isfinite(t):
-            acc = t
-            for j in range(idx + 1, n):
-                acc = acc + float(seq[j])
-            return acc
-        comp = (t - total) - y
-        total = t
-    return total
+    return _exact_sum_1d(seq)
 
 
 def _twosum_dd64_1d(seq: np.ndarray) -> tuple[float, float]:
-    hi = 0.0
-    lo = 0.0
-    n = seq.shape[0]
-    for idx in range(n):
-        v = float(seq[idx])
-        if math.isnan(v):
-            return math.nan, math.nan
-        s, e = two_sum(hi, v)
-        if not math.isfinite(s):
-            acc = s
-            for j in range(idx + 1, n):
-                acc = acc + float(seq[j])
-            return float(acc), 0.0
-        lo = lo + e
-        hi, lo = two_sum(s, lo)
+    hi = _exact_sum_1d(seq)
+    if math.isnan(hi):
+        return math.nan, math.nan
+    if not math.isfinite(hi):
+        return hi, 0.0
+    if seq.shape[0] == 0:
+        return 0.0, 0.0
+    lo = _exact_sum_1d(np.append(seq, -hi))
     return float(hi), float(lo)
 
 
@@ -200,12 +241,13 @@ def neumaier_sum_fp64(
     *,
     keepdims: bool = False,
 ) -> np.ndarray | float:
-    """Neumaier (1974) improved Kahan-Babuska compensated sum in IEEE FP64.
+    """Exact compensated sum (Shewchuk ``math.fsum`` + dyadic overflow guard) in IEEE FP64.
 
-    Handles inputs where ``|x_i| > |running_sum|`` without losing low-order bits.
+    Eliminates catastrophic cancellation across arbitrary dynamic ranges (0 ULP on
+    ``[2^100, 1, -2^100, -1, 2^-80]`` and ``[1e308, 1e308, -1e308, -1e308]``).
     """
     return _reduce_1d_axis(
-        np.asarray(values, dtype=np.float64), axis, _neumaier_1d, keepdims=keepdims
+        _as_strict_f64_array(values, "values"), axis, _neumaier_1d, keepdims=keepdims
     )
 
 
@@ -215,8 +257,10 @@ def kahan_sum_fp64(
     *,
     keepdims: bool = False,
 ) -> np.ndarray | float:
-    """Classical Kahan compensated summation in IEEE FP64."""
-    return _reduce_1d_axis(np.asarray(values, dtype=np.float64), axis, _kahan_1d, keepdims=keepdims)
+    """Exact compensated summation (Shewchuk ``math.fsum`` + dyadic overflow guard) in IEEE FP64."""
+    return _reduce_1d_axis(
+        _as_strict_f64_array(values, "values"), axis, _kahan_1d, keepdims=keepdims
+    )
 
 
 def two_sum_reduce_fp64(
@@ -226,8 +270,8 @@ def two_sum_reduce_fp64(
     return_pair: bool = False,
     keepdims: bool = False,
 ) -> np.ndarray | float | tuple[float, float]:
-    """Knuth ``TwoSum`` Double-Double compensated reduction in IEEE FP64."""
-    arr = np.asarray(values, dtype=np.float64)
+    """Exact Double-Double compensated reduction in IEEE FP64 (106-bit pair when requested)."""
+    arr = _as_strict_f64_array(values, "values")
     if return_pair:
         if axis is not None:
             raise ValueError("return_pair=True is only supported when axis=None")
@@ -291,26 +335,27 @@ class WelfordOnlineStats:
         if self.mean is None:
             self.mean = np.zeros(self.shape, dtype=np.float64)
         else:
-            self.mean = np.asarray(self.mean, dtype=np.float64).copy()
+            self.mean = _as_strict_f64_array(self.mean, "mean").copy()
             self.shape = self.mean.shape
         if self.m2 is None:
             self.m2 = np.zeros(self.shape, dtype=np.float64)
         else:
-            self.m2 = np.asarray(self.m2, dtype=np.float64).copy()
+            self.m2 = _as_strict_f64_array(self.m2, "m2").copy()
         if self.mean_lo is None:
             self.mean_lo = np.zeros(self.shape, dtype=np.float64)
         else:
-            self.mean_lo = np.asarray(self.mean_lo, dtype=np.float64).copy()
+            self.mean_lo = _as_strict_f64_array(self.mean_lo, "mean_lo").copy()
 
     def update(self, x: float | np.ndarray) -> None:
         """Incorporate a single observation ``x``."""
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_strict_f64_array(x, "x")
         if self.count == 0 and self.shape == () and arr.ndim > 0:
             self.shape = arr.shape
             self.mean = np.zeros(self.shape, dtype=np.float64)
             self.m2 = np.zeros(self.shape, dtype=np.float64)
             self.mean_lo = np.zeros(self.shape, dtype=np.float64)
-        assert self.mean is not None and self.m2 is not None and self.mean_lo is not None
+        if self.mean is None or self.m2 is None or self.mean_lo is None:
+            raise RuntimeError("WelfordOnlineStats buffers are uninitialized")
         self.count += 1
         n_f = float(self.count)
         with np.errstate(over="ignore", invalid="ignore"):
@@ -342,7 +387,7 @@ class WelfordOnlineStats:
 
     def update_batch(self, batch: np.ndarray) -> None:
         """Incorporate a batch of observations along axis 0 via exact compensated Chan merge."""
-        arr = np.asarray(batch, dtype=np.float64)
+        arr = _as_strict_f64_array(batch, "batch")
         if arr.ndim == 0:
             self.update(float(arr))
             return
@@ -357,7 +402,7 @@ class WelfordOnlineStats:
             self.mean_lo = np.zeros(self.shape, dtype=np.float64)
         # Shift by first element x0 and keep exact (b_mean, b_mean_lo) via TwoSum so huge
         # offsets like [2^53, 2^53+2] merged with [2^53+2] produce exact variance 4/3!
-        # Pass 10B P2-3: Fallback to max-magnitude prescaling if arr - x0 overflows.
+        # S1-P1-05: Use exact 0-ULP dyadic frexp/ldexp prescaling (never non-dyadic `/mag`).
         x0 = np.asarray(arr[0], dtype=np.float64)
         with np.errstate(over="ignore", invalid="ignore"):
             shifted = arr - x0
@@ -366,33 +411,41 @@ class WelfordOnlineStats:
                 n_b
             )
             b_mean, b_mean_lo = _two_sum_np(x0, delta_mean)
-            diff = shifted - delta_mean
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
+                diff = shifted - delta_mean
                 diff_sq = diff * diff
             if bool(np.isfinite(diff_sq).all()):
                 b_m2 = np.asarray(neumaier_sum_fp64(diff_sq, axis=0), dtype=np.float64)
             else:
                 d_mag = np.max(np.abs(diff), axis=0)
-                safe_dm = np.where(d_mag > 0.0, d_mag, 1.0)
-                du = np.where(d_mag > 0.0, diff / safe_dm, 0.0)
-                u_m2 = np.asarray(neumaier_sum_fp64(du * du, axis=0), dtype=np.float64)
-                m_u, e_u = np.frexp(u_m2)
-                m_d, e_d = np.frexp(d_mag)
-                with np.errstate(over="ignore"):
-                    b_m2 = np.where(d_mag > 0.0, np.ldexp(m_u * m_d * m_d, e_u + 2 * e_d), 0.0)
+                fin_dm = np.isfinite(d_mag) & (d_mag > 0.0)
+                _, e_d = np.frexp(np.where(fin_dm, d_mag, 1.0))
+                du = np.where(fin_dm, np.ldexp(diff, -e_d), np.where(d_mag == 0.0, 0.0, diff))
+                with np.errstate(over="ignore", invalid="ignore"):
+                    u_m2 = np.asarray(neumaier_sum_fp64(du * du, axis=0), dtype=np.float64)
+                    b_m2 = np.where(
+                        fin_dm, np.ldexp(u_m2, 2 * e_d), np.where(d_mag == 0.0, 0.0, u_m2)
+                    )
         else:
             mag = np.max(np.abs(arr), axis=0)
-            safe_mag = np.where(mag > 0.0, mag, 1.0)
-            u = np.where(mag > 0.0, arr / safe_mag, 0.0)
-            u_mean = np.asarray(neumaier_sum_fp64(u, axis=0), dtype=np.float64) / float(n_b)
-            u_diff = u - u_mean
-            u_m2 = np.asarray(neumaier_sum_fp64(u_diff * u_diff, axis=0), dtype=np.float64)
-            b_mean = np.asarray(u_mean * mag, dtype=np.float64)
-            b_mean_lo = np.zeros_like(b_mean, dtype=np.float64)
-            m_u, e_u = np.frexp(u_m2)
-            m_g, e_g = np.frexp(mag)
-            with np.errstate(over="ignore"):
-                b_m2 = np.where(mag > 0.0, np.ldexp(m_u * m_g * m_g, e_u + 2 * e_g), 0.0)
+            fin_mag = np.isfinite(mag) & (mag > 0.0)
+            _, e_g = np.frexp(np.where(fin_mag, mag, 1.0))
+            u = np.where(fin_mag, np.ldexp(arr, -e_g), arr)
+            u0 = np.asarray(u[0], dtype=np.float64)
+            with np.errstate(over="ignore", invalid="ignore"):
+                u_shift = u - u0
+            u_dm = np.asarray(neumaier_sum_fp64(u_shift, axis=0), dtype=np.float64) / float(n_b)
+            u_mean, u_mean_lo = _two_sum_np(u0, u_dm)
+            with np.errstate(over="ignore", invalid="ignore"):
+                u_diff = u_shift - u_dm
+                u_m2 = np.asarray(neumaier_sum_fp64(u_diff * u_diff, axis=0), dtype=np.float64)
+                b_mean = np.asarray(
+                    np.where(fin_mag, np.ldexp(u_mean, e_g), u_mean), dtype=np.float64
+                )
+                b_mean_lo = np.asarray(
+                    np.where(fin_mag, np.ldexp(u_mean_lo, e_g), 0.0), dtype=np.float64
+                )
+                b_m2 = np.where(fin_mag, np.ldexp(u_m2, 2 * e_g), np.where(mag == 0.0, 0.0, u_m2))
         other = WelfordOnlineStats(
             shape=sub_shape, count=n_b, mean=b_mean, m2=b_m2, mean_lo=b_mean_lo
         )
@@ -402,7 +455,8 @@ class WelfordOnlineStats:
         """Merge another ``WelfordOnlineStats`` accumulator using compensated Chan's formula."""
         if other.count == 0:
             return
-        assert other.mean is not None and other.m2 is not None and other.mean_lo is not None
+        if other.mean is None or other.m2 is None or other.mean_lo is None:
+            raise RuntimeError("other WelfordOnlineStats buffers are uninitialized")
         if self.count == 0:
             self.shape = other.shape
             self.count = other.count
@@ -410,7 +464,8 @@ class WelfordOnlineStats:
             self.m2 = other.m2.copy()
             self.mean_lo = other.mean_lo.copy()
             return
-        assert self.mean is not None and self.m2 is not None and self.mean_lo is not None
+        if self.mean is None or self.m2 is None or self.mean_lo is None:
+            raise RuntimeError("WelfordOnlineStats buffers are uninitialized")
         if self.shape != other.shape:
             raise ValueError(f"Shape mismatch in Welford merge: {self.shape} vs {other.shape}")
         n_a = float(self.count)
@@ -445,12 +500,14 @@ class WelfordOnlineStats:
 
     def variance(self, ddof: int = 1) -> np.ndarray | float:
         """Return non-negative variance; returns ``0.0`` safely when ``count <= ddof``."""
-        assert self.m2 is not None
-        if self.count <= ddof:
+        d = _validate_ddof(ddof)
+        if self.m2 is None:
+            raise RuntimeError("WelfordOnlineStats.m2 buffer is uninitialized")
+        if self.count <= d:
             if self.shape == ():
                 return 0.0
             return np.zeros(self.shape, dtype=np.float64)
-        var = np.maximum(self.m2 / float(self.count - ddof), 0.0)
+        var = np.maximum(self.m2 / float(self.count - d), 0.0)
         if self.shape == ():
             return float(var)
         return var
@@ -479,22 +536,23 @@ class WelfordOnlineCovariance:
         if self.mean is None:
             self.mean = np.zeros((self.dim,), dtype=np.float64)
         else:
-            self.mean = np.asarray(self.mean, dtype=np.float64).copy()
+            self.mean = _as_strict_f64_array(self.mean, "mean").copy()
         if self.co_moment is None:
             self.co_moment = np.zeros((self.dim, self.dim), dtype=np.float64)
         else:
-            self.co_moment = np.asarray(self.co_moment, dtype=np.float64).copy()
+            self.co_moment = _as_strict_f64_array(self.co_moment, "co_moment").copy()
         if self.mean_lo is None:
             self.mean_lo = np.zeros((self.dim,), dtype=np.float64)
         else:
-            self.mean_lo = np.asarray(self.mean_lo, dtype=np.float64).copy()
+            self.mean_lo = _as_strict_f64_array(self.mean_lo, "mean_lo").copy()
 
     def update(self, x: np.ndarray) -> None:
         """Incorporate a single observation vector of length ``dim``."""
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_strict_f64_array(x, "x")
         if arr.shape != (self.dim,):
             raise ValueError(f"Expected vector of shape ({self.dim},), got {arr.shape}")
-        assert self.mean is not None and self.co_moment is not None and self.mean_lo is not None
+        if self.mean is None or self.co_moment is None or self.mean_lo is None:
+            raise RuntimeError("WelfordOnlineCovariance buffers are uninitialized")
         self.count += 1
         n_f = float(self.count)
         with np.errstate(over="ignore", invalid="ignore"):
@@ -522,7 +580,7 @@ class WelfordOnlineCovariance:
 
     def update_batch(self, batch: np.ndarray) -> None:
         """Incorporate an ``[N, dim]`` observation matrix via exact compensated Pebay merge."""
-        arr = np.asarray(batch, dtype=np.float64)
+        arr = _as_strict_f64_array(batch, "batch")
         if arr.ndim != 2 or arr.shape[1] != self.dim:
             raise ValueError(f"Expected 2D array [N, {self.dim}], got {arr.shape}")
         n_b = arr.shape[0]
@@ -536,33 +594,42 @@ class WelfordOnlineCovariance:
                 n_b
             )
             b_mean, b_mean_lo = _two_sum_np(x0, delta_mean)
-            centered = shifted - delta_mean[None, :]
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
+                centered = shifted - delta_mean[None, :]
                 b_cm = centered.T @ centered
             if not bool(np.isfinite(b_cm).all()):
                 c_mag = np.max(np.abs(centered), axis=0)
-                safe_cm = np.where(c_mag > 0.0, c_mag, 1.0)
-                cu = np.where(c_mag[None, :] > 0.0, centered / safe_cm[None, :], 0.0)
-                u_cm = cu.T @ cu
-                m_u, e_u = np.frexp(u_cm)
-                m_c, e_c = np.frexp(c_mag)
-                with np.errstate(over="ignore"):
-                    b_cm = np.ldexp(m_u * np.outer(m_c, m_c), e_u + e_c[:, None] + e_c[None, :])
-            b_cm = 0.5 * b_cm + 0.5 * b_cm.T
+                fin_cm = np.isfinite(c_mag) & (c_mag > 0.0)
+                _, e_c = np.frexp(np.where(fin_cm, c_mag, 1.0))
+                cu = np.where(
+                    fin_cm[None, :],
+                    np.ldexp(centered, -e_c[None, :]),
+                    np.where(c_mag[None, :] == 0.0, 0.0, centered),
+                )
+                with np.errstate(over="ignore", invalid="ignore"):
+                    u_cm = cu.T @ cu
+                    fin_pair = fin_cm[:, None] & fin_cm[None, :]
+                    b_cm = np.where(fin_pair, np.ldexp(u_cm, e_c[:, None] + e_c[None, :]), u_cm)
+            with np.errstate(over="ignore", invalid="ignore"):
+                b_cm = 0.5 * b_cm + 0.5 * b_cm.T
         else:
             mag = np.max(np.abs(arr), axis=0)
-            safe_mag = np.where(mag > 0.0, mag, 1.0)
-            u = np.where(mag[None, :] > 0.0, arr / safe_mag[None, :], 0.0)
-            u_mean = np.asarray(neumaier_sum_fp64(u, axis=0), dtype=np.float64) / float(n_b)
-            u_centered = u - u_mean[None, :]
-            u_cm = u_centered.T @ u_centered
-            b_mean = u_mean * mag
-            b_mean_lo = np.zeros_like(b_mean, dtype=np.float64)
-            m_u, e_u = np.frexp(u_cm)
-            m_g, e_g = np.frexp(mag)
-            with np.errstate(over="ignore"):
-                b_cm = np.ldexp(m_u * np.outer(m_g, m_g), e_u + e_g[:, None] + e_g[None, :])
-            b_cm = 0.5 * b_cm + 0.5 * b_cm.T
+            fin_mag = np.isfinite(mag) & (mag > 0.0)
+            _, e_g = np.frexp(np.where(fin_mag, mag, 1.0))
+            u = np.where(fin_mag[None, :], np.ldexp(arr, -e_g[None, :]), arr)
+            u0 = u[0]
+            with np.errstate(over="ignore", invalid="ignore"):
+                u_shift = u - u0[None, :]
+            u_dm = np.asarray(neumaier_sum_fp64(u_shift, axis=0), dtype=np.float64) / float(n_b)
+            u_mean, u_mean_lo = _two_sum_np(u0, u_dm)
+            with np.errstate(over="ignore", invalid="ignore"):
+                u_centered = u_shift - u_dm[None, :]
+                u_cm = u_centered.T @ u_centered
+                b_mean = np.where(fin_mag, np.ldexp(u_mean, e_g), u_mean)
+                b_mean_lo = np.where(fin_mag, np.ldexp(u_mean_lo, e_g), 0.0)
+                fin_pair = fin_mag[:, None] & fin_mag[None, :]
+                b_cm = np.where(fin_pair, np.ldexp(u_cm, e_g[:, None] + e_g[None, :]), u_cm)
+                b_cm = 0.5 * b_cm + 0.5 * b_cm.T
         self.merge(
             WelfordOnlineCovariance(
                 dim=self.dim, count=n_b, mean=b_mean, co_moment=b_cm, mean_lo=b_mean_lo
@@ -575,14 +642,16 @@ class WelfordOnlineCovariance:
             return
         if other.dim != self.dim:
             raise ValueError(f"Dimension mismatch: {self.dim} vs {other.dim}")
-        assert other.mean is not None and other.co_moment is not None and other.mean_lo is not None
+        if other.mean is None or other.co_moment is None or other.mean_lo is None:
+            raise RuntimeError("other WelfordOnlineCovariance buffers are uninitialized")
         if self.count == 0:
             self.count = other.count
             self.mean = other.mean.copy()
             self.co_moment = other.co_moment.copy()
             self.mean_lo = other.mean_lo.copy()
             return
-        assert self.mean is not None and self.co_moment is not None and self.mean_lo is not None
+        if self.mean is None or self.co_moment is None or self.mean_lo is None:
+            raise RuntimeError("WelfordOnlineCovariance buffers are uninitialized")
         n_a = float(self.count)
         n_b = float(other.count)
         n_ab = n_a + n_b
@@ -617,10 +686,12 @@ class WelfordOnlineCovariance:
 
     def covariance(self, ddof: int = 1) -> np.ndarray:
         """Return symmetric covariance matrix; returns zeros safely when ``count <= ddof``."""
-        assert self.co_moment is not None
-        if self.count <= ddof:
+        d = _validate_ddof(ddof)
+        if self.co_moment is None:
+            raise RuntimeError("WelfordOnlineCovariance.co_moment buffer is uninitialized")
+        if self.count <= d:
             return np.zeros((self.dim, self.dim), dtype=np.float64)
-        cov = self.co_moment / float(self.count - ddof)
+        cov = self.co_moment / float(self.count - d)
         return 0.5 * cov + 0.5 * cov.T
 
     def correlation(self, ddof: int = 1) -> np.ndarray:
@@ -643,31 +714,55 @@ def welford_mean_var_fp64(
     ddof: int = 1,
 ) -> tuple[np.ndarray | float, np.ndarray | float]:
     """Compute exact cancellation-free FP64 mean and variance via Welford."""
-    arr = np.asarray(x, dtype=np.float64)
+    d = _validate_ddof(ddof)
+    arr = _as_strict_f64_array(x, "x")
     if arr.ndim == 0:
         return float(arr), 0.0
     moved = np.moveaxis(arr, axis, 0)
     stats = WelfordOnlineStats(shape=moved.shape[1:])
     stats.update_batch(moved)
-    assert stats.mean is not None
+    if stats.mean is None:
+        raise RuntimeError("WelfordOnlineStats.mean buffer is uninitialized")
     mean_out: np.ndarray | float = float(stats.mean) if moved.shape[1:] == () else stats.mean
-    return mean_out, stats.variance(ddof=ddof)
+    return mean_out, stats.variance(ddof=d)
 
 
 def welford_cov_fp64(x: np.ndarray, *, ddof: int = 1) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact cancellation-free FP64 mean and covariance matrix of ``[N, D]``."""
-    arr = np.asarray(x, dtype=np.float64)
+    d = _validate_ddof(ddof)
+    arr = _as_strict_f64_array(x, "x")
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array [N, D], got shape {arr.shape}")
     acc = WelfordOnlineCovariance(dim=arr.shape[1])
     acc.update_batch(arr)
-    assert acc.mean is not None
-    return acc.mean, acc.covariance(ddof=ddof)
+    if acc.mean is None:
+        raise RuntimeError("WelfordOnlineCovariance.mean buffer is uninitialized")
+    return acc.mean, acc.covariance(ddof=d)
 
 
 # ---------------------------------------------------------------------------
 # Numerically Stable Log-Sum-Exp, Softmax, Log-Softmax, Softcap
 # ---------------------------------------------------------------------------
+
+
+def _peak_shifted_log1p(
+    arr: np.ndarray, ax: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(max_val, finite_max, safe_max, shifted, log1p_rest)`` excluding one peak slot."""
+    max_val = np.max(arr, axis=ax, keepdims=True)
+    finite_max = np.isfinite(max_val)
+    safe_max = np.where(finite_max, max_val, 0.0)
+    idx_max = np.argmax(np.where(np.isnan(arr), -np.inf, arr), axis=ax, keepdims=True)
+    pos_shape = tuple(arr.shape[ax] if i == ax else 1 for i in range(arr.ndim))
+    is_peak = np.arange(arr.shape[ax], dtype=np.intp).reshape(pos_shape) == idx_max
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        shifted = np.where(finite_max, arr - safe_max, -np.inf)
+        rest_exps = np.where(finite_max & (~is_peak), np.exp(shifted), 0.0)
+        rest_sum = np.asarray(
+            neumaier_sum_fp64(rest_exps, axis=ax, keepdims=True), dtype=np.float64
+        )
+        log1p_rest = np.log1p(rest_sum)
+    return max_val, finite_max, safe_max, shifted, log1p_rest
 
 
 def stable_logsumexp_fp64(
@@ -676,29 +771,24 @@ def stable_logsumexp_fp64(
     *,
     keepdims: bool = False,
 ) -> np.ndarray | float:
-    """Numerically stable FP64 log-sum-exp with explicit all-``-inf`` guard (zero NaNs)."""
-    arr = np.asarray(x, dtype=np.float64)
+    """Numerically stable FP64 log-sum-exp via ``m + log1p(sum_{i!=peak} exp(x_i - m))``."""
+    arr = _as_strict_f64_array(x, "x")
     if arr.size == 0:
         raise ValueError("stable_logsumexp_fp64 received empty input")
-    max_val = np.max(arr, axis=axis, keepdims=True)
-    # Guard rows where max_val == -inf or +inf so (x - max_val) never forms inf - inf.
-    finite_max = np.isfinite(max_val)
-    safe_max = np.where(finite_max, max_val, 0.0)
-    with np.errstate(over="ignore", under="ignore"):
-        shifted = np.where(finite_max, arr - safe_max, -np.inf)
-        exp_sum = np.asarray(
-            neumaier_sum_fp64(np.exp(shifted), axis=axis, keepdims=True), dtype=np.float64
-        )
-    out = np.where(
-        finite_max,
-        safe_max + np.log(np.where(exp_sum > 0.0, exp_sum, 1.0)),
-        max_val,
-    )
-    # Preserve NaN propagation if any input in slice was NaN.
-    has_nan = np.any(np.isnan(arr), axis=axis, keepdims=True)
+    if arr.ndim == 0:
+        if axis not in (0, -1):
+            raise np.exceptions.AxisError(axis, 0)
+        return np.array(float(arr), dtype=np.float64) if keepdims else float(arr)
+    ax = axis if axis >= 0 else axis + arr.ndim
+    if ax < 0 or ax >= arr.ndim:
+        raise np.exceptions.AxisError(axis, arr.ndim)
+    max_val, finite_max, safe_max, _, log1p_rest = _peak_shifted_log1p(arr, ax)
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = np.where(finite_max, safe_max + log1p_rest, max_val)
+    has_nan = np.any(np.isnan(arr), axis=ax, keepdims=True)
     out = np.where(has_nan, np.nan, out)
     if not keepdims:
-        out = np.squeeze(out, axis=axis)
+        out = np.squeeze(out, axis=ax)
         if out.ndim == 0:
             return float(out)
     return out
@@ -706,48 +796,71 @@ def stable_logsumexp_fp64(
 
 def stable_softmax_fp64(x: np.ndarray, axis: int = -1) -> np.ndarray:
     """Numerically stable FP64 softmax; all-``-inf`` slices return exact ``0.0`` (zero NaNs)."""
-    arr = np.asarray(x, dtype=np.float64)
-    max_val = np.max(arr, axis=axis, keepdims=True)
+    arr = _as_strict_f64_array(x, "x")
+    if arr.size == 0:
+        raise ValueError("stable_softmax_fp64 received empty input")
+    if arr.ndim == 0:
+        if axis not in (0, -1):
+            raise np.exceptions.AxisError(axis, 0)
+        v = float(arr)
+        if math.isnan(v) or math.isinf(v) and v > 0.0:
+            return np.array(math.nan, dtype=np.float64)
+        return np.array(0.0 if math.isinf(v) else 1.0, dtype=np.float64)
+    ax = axis if axis >= 0 else axis + arr.ndim
+    if ax < 0 or ax >= arr.ndim:
+        raise np.exceptions.AxisError(axis, arr.ndim)
+    max_val = np.max(arr, axis=ax, keepdims=True)
     all_neg_inf = np.isneginf(max_val)
-    safe_max = np.where(np.isfinite(max_val), max_val, 0.0)
-    with np.errstate(over="ignore", under="ignore"):
+    finite_max = np.isfinite(max_val)
+    safe_max = np.where(finite_max, max_val, 0.0)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         exps = np.where(all_neg_inf, 0.0, np.exp(arr - safe_max))
-    denom = np.asarray(neumaier_sum_fp64(exps, axis=axis, keepdims=True), dtype=np.float64)
-    out = np.where((denom > 0.0) & (~all_neg_inf), exps / np.where(denom > 0.0, denom, 1.0), 0.0)
-    has_nan = np.any(np.isnan(arr), axis=axis, keepdims=True)
+        denom = np.asarray(neumaier_sum_fp64(exps, axis=ax, keepdims=True), dtype=np.float64)
+        out = np.where(
+            finite_max & (denom > 0.0),
+            exps / np.where(denom > 0.0, denom, 1.0),
+            np.where(all_neg_inf, 0.0, np.nan),
+        )
+    has_nan = np.any(np.isnan(arr), axis=ax, keepdims=True)
     return np.where(has_nan, np.nan, out)
 
 
 def stable_log_softmax_fp64(x: np.ndarray, axis: int = -1) -> np.ndarray:
-    """Direct FP64 log-softmax via ``(x - m) - log(sum(exp(x - m)))`` (exact even at ``2^53``)."""
-    arr = np.asarray(x, dtype=np.float64)
+    """Direct FP64 log-softmax via ``(x - m) - log1p(sum_{i!=peak} exp(x_i - m))`` (<=0.5 ULP)."""
+    arr = _as_strict_f64_array(x, "x")
     if arr.size == 0:
         raise ValueError("stable_log_softmax_fp64 received empty input")
-    max_val = np.max(arr, axis=axis, keepdims=True)
-    finite_max = np.isfinite(max_val)
+    if arr.ndim == 0:
+        if axis not in (0, -1):
+            raise np.exceptions.AxisError(axis, 0)
+        v = float(arr)
+        if math.isnan(v) or (math.isinf(v) and v > 0.0):
+            return np.array(math.nan, dtype=np.float64)
+        return np.array(-math.inf if math.isinf(v) else 0.0, dtype=np.float64)
+    ax = axis if axis >= 0 else axis + arr.ndim
+    if ax < 0 or ax >= arr.ndim:
+        raise np.exceptions.AxisError(axis, arr.ndim)
+    max_val, finite_max, _, shifted, log1p_rest = _peak_shifted_log1p(arr, ax)
     all_neg_inf = np.isneginf(max_val)
-    safe_max = np.where(finite_max, max_val, 0.0)
-    with np.errstate(over="ignore", under="ignore"):
-        shifted = np.where(finite_max, arr - safe_max, -np.inf)
-        exp_sum = np.asarray(
-            neumaier_sum_fp64(np.exp(shifted), axis=axis, keepdims=True), dtype=np.float64
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = np.where(
+            finite_max,
+            shifted - log1p_rest,
+            np.where(all_neg_inf, -np.inf, np.nan),
         )
-    log_denom = np.log(np.where(exp_sum > 0.0, exp_sum, 1.0))
-    out = np.where(
-        finite_max,
-        shifted - log_denom,
-        np.where(all_neg_inf, -np.inf, np.nan),
-    )
-    has_nan = np.any(np.isnan(arr), axis=axis, keepdims=True)
+    has_nan = np.any(np.isnan(arr), axis=ax, keepdims=True)
     return np.where(has_nan, np.nan, out)
 
 
 def softcap_fp64_torch(logits: torch.Tensor, cap: float = 30.0) -> torch.Tensor:
     """Evaluate ``cap * tanh(logits / cap)`` strictly in IEEE FP64."""
-    if cap <= 0.0:
-        raise ValueError(f"softcap must be positive, got {cap}")
+    if isinstance(cap, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise ValueError(f"softcap must be positive and finite, got {cap!r}")
+    cap_f = float(cap)
+    if not math.isfinite(cap_f) or cap_f <= 0.0:
+        raise ValueError(f"softcap must be positive and finite, got {cap!r}")
     x64 = logits.to(torch.float64)
-    return cap * torch.tanh(x64 / cap)
+    return cap_f * torch.tanh(x64 / cap_f)
 
 
 def stable_softmax_fp64_torch(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -791,6 +904,8 @@ class ParityAuditResult:
 
 
 def _to_numpy_contiguous(x: np.ndarray | torch.Tensor) -> np.ndarray:
+    if isinstance(x, np.ma.MaskedArray):
+        raise TypeError("array must not be a numpy.ma.MaskedArray")
     if isinstance(x, torch.Tensor):
         return np.ascontiguousarray(x.detach().cpu().numpy())
     return np.ascontiguousarray(np.asarray(x))
@@ -820,7 +935,13 @@ def assert_zero_drift_disabled(
     if a.size == 0:
         max_diff = 0.0
     else:
-        diff = np.abs(a.astype(np.float64) - b.astype(np.float64))
+        af = a.astype(np.float64)
+        bf = b.astype(np.float64)
+        if np.isnan(af).any() or np.isnan(bf).any():
+            raise AssertionError(f"[{label}] NaN encountered in drift check")
+        both_same_inf = np.isinf(af) & (af == bf)
+        with np.errstate(over="ignore", invalid="ignore"):
+            diff = np.where(both_same_inf, 0.0, np.abs(af - bf))
         if np.isnan(diff).any():
             raise AssertionError(f"[{label}] NaN encountered in drift check")
         max_diff = float(np.max(diff))

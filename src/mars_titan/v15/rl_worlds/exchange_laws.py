@@ -94,7 +94,10 @@ US_NYSE_HALF_DAYS_52: frozenset[str] = frozenset(
         "2023-11-24",
     }
 )
-assert len(US_NYSE_HALF_DAYS_52) == 52
+if len(US_NYSE_HALF_DAYS_52) != 52:
+    raise RuntimeError(
+        f"US_NYSE_HALF_DAYS_52 invariant violated: got {len(US_NYSE_HALF_DAYS_52)} entries"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -530,13 +533,9 @@ class USEquityExchangeLaw:
         """Exact `i128` daily short borrow fee accrual (ACT/360 convention)."""
         # 11B-P2-3: Fail closed on negative/non-finite/bool borrow inputs (never clamp to 0!)
         if isinstance(short_notional_femto, bool) or not isinstance(short_notional_femto, int):
-            raise ValueError(
-                f"short_notional_femto must be int, got {short_notional_femto!r}"
-            )
+            raise ValueError(f"short_notional_femto must be int, got {short_notional_femto!r}")
         if short_notional_femto < 0:
-            raise ValueError(
-                f"short_notional_femto must be >= 0, got {short_notional_femto}"
-            )
+            raise ValueError(f"short_notional_femto must be >= 0, got {short_notional_femto}")
         if isinstance(calendar_days, bool) or not isinstance(calendar_days, int):
             raise ValueError(f"calendar_days must be int, got {calendar_days!r}")
         if calendar_days < 0:

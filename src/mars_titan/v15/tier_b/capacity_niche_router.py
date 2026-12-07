@@ -22,6 +22,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+import numpy as np
+
 from mars_titan.v15.contracts.asset_uid import ASSET_UID_MASK_62
 from mars_titan.v15.contracts.indifference import (
     HedgeLegSpec,
@@ -131,22 +133,41 @@ def classify_cpi_deflated_adv_tier(
     """
     if liquidity_origin != LiquidityOrigin.REAL_DOLLAR_VOL:
         return LiquidityTier.INDETERMINATE, 0.0
-    if adv_21d_nominal is None or isinstance(adv_21d_nominal, bool):
+    if adv_21d_nominal is None or isinstance(adv_21d_nominal, (bool, np.bool_)):
         return LiquidityTier.INDETERMINATE, 0.0
-    if not isinstance(adv_21d_nominal, (int, float)) or not math.isfinite(float(adv_21d_nominal)):
+    if isinstance(adv_21d_nominal, np.floating) and adv_21d_nominal.dtype not in (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    ):
+        raise TypeError(f"adv_21d_nominal must be IEEE FP32/FP64, got {adv_21d_nominal.dtype}")
+    if isinstance(adv_21d_nominal, (np.timedelta64, np.datetime64)):
         return LiquidityTier.INDETERMINATE, 0.0
-    adv_nom = float(adv_21d_nominal)
-    if adv_nom <= 0.0:
+    if not isinstance(adv_21d_nominal, (int, float)):
+        return LiquidityTier.INDETERMINATE, 0.0
+    try:
+        adv_nom = float(adv_21d_nominal)
+    except OverflowError:
+        return LiquidityTier.INDETERMINATE, 0.0
+    if not math.isfinite(adv_nom) or adv_nom <= 0.0:
         return LiquidityTier.INDETERMINATE, 0.0
 
-    if (
-        cpi_as_of is None
-        or isinstance(cpi_as_of, bool)
-        or not isinstance(cpi_as_of, (int, float))
-        or not math.isfinite(float(cpi_as_of))
-    ):
+    if cpi_as_of is None or isinstance(cpi_as_of, (bool, np.bool_)):
         return LiquidityTier.INDETERMINATE, 0.0
-    cpi_cur = float(cpi_as_of)
+    if isinstance(cpi_as_of, np.floating) and cpi_as_of.dtype not in (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    ):
+        raise TypeError(f"cpi_as_of must be IEEE FP32/FP64, got {cpi_as_of.dtype}")
+    if isinstance(cpi_as_of, (np.timedelta64, np.datetime64)):
+        return LiquidityTier.INDETERMINATE, 0.0
+    if not isinstance(cpi_as_of, (int, float)):
+        return LiquidityTier.INDETERMINATE, 0.0
+    try:
+        cpi_cur = float(cpi_as_of)
+    except OverflowError:
+        return LiquidityTier.INDETERMINATE, 0.0
+    if not math.isfinite(cpi_cur):
+        return LiquidityTier.INDETERMINATE, 0.0
     cpi_ref = assert_finite_fp64(cpi_reference_base, "cpi_reference_base")
     if cpi_cur <= 0.0 or cpi_ref <= 0.0:
         return LiquidityTier.INDETERMINATE, 0.0
@@ -217,11 +238,80 @@ class CapacityCandidateAsset:
     def __post_init__(self) -> None:
         # P1-B4-11: Enforce canonical 62-bit integer UID at admission (reject bool/str/out-of-range)
         uid = self.asset_uid
-        if isinstance(uid, bool) or not isinstance(uid, int) or uid < 0 or uid > ASSET_UID_MASK_62:
+        if (
+            isinstance(uid, (bool, np.bool_, np.timedelta64, np.datetime64))
+            or type(uid) is not int
+            or uid < 0
+            or uid > ASSET_UID_MASK_62
+        ):
+            if isinstance(uid, int) and not isinstance(uid, bool) and uid.bit_length() > 128:
+                uid_repr = f"<int bit_length={uid.bit_length()}>"
+            else:
+                uid_repr = repr(uid)
             raise ValueError(
                 f"INVALID_ASSET_UID: asset_uid must be a canonical 62-bit int in "
-                f"[0, {ASSET_UID_MASK_62}], got {uid!r} ({type(uid).__name__})"
+                f"[0, {ASSET_UID_MASK_62}], got {uid_repr} ({type(uid).__name__})"
             )
+        # Strict bool enforcement on admission flags (reject truthy strings like "false")
+        if type(self.is_intraday_order) is not bool:
+            raise TypeError(
+                f"is_intraday_order must be strict bool, "
+                f"got {type(self.is_intraday_order).__name__}"
+            )
+        if type(self.has_l1_l2_book) is not bool:
+            raise TypeError(
+                f"has_l1_l2_book must be strict bool, got {type(self.has_l1_l2_book).__name__}"
+            )
+        # #1934: Fail-closed TypeError on reduced/extended precision float or timedelta64 scalars
+        for f_name, f_val in (
+            ("p_mid_primary", self.p_mid_primary),
+            ("r_hat_cons_long", self.r_hat_cons_long),
+            ("r_hat_cons_short", self.r_hat_cons_short),
+            ("adv_21d_nominal", self.adv_21d_nominal),
+            ("sigma_daily", self.sigma_daily),
+            ("cpi_as_of", self.cpi_as_of),
+            ("c_entry_spread", self.c_entry_spread),
+            ("c_exit_spread", self.c_exit_spread),
+            ("c_exit_impact", self.c_exit_impact),
+            ("c_fixed_fee", self.c_fixed_fee),
+            ("delta_hurdle", self.delta_hurdle),
+            ("y_impact", self.y_impact),
+            ("eta_quad", self.eta_quad),
+            ("phi_max", self.phi_max),
+            ("holding_years", self.holding_years),
+            ("stock_borrow_rate_annual", self.stock_borrow_rate_annual),
+            ("perp_funding_rate_annual", self.perp_funding_rate_annual),
+            ("q_book_cap", self.q_book_cap),
+            ("q_risk_cap", self.q_risk_cap),
+            ("fx_in_primary", self.fx_in_primary),
+            ("fx_out_scen_primary", self.fx_out_scen_primary),
+            ("beta_t", self.beta_t),
+        ):
+            if f_val is None:
+                continue
+            if isinstance(f_val, (np.timedelta64, np.datetime64, np.complexfloating, complex)):
+                raise TypeError(
+                    f"{f_name} must be IEEE FP32/FP64 scalar, got {type(f_val).__name__}"
+                )
+            if isinstance(f_val, np.floating) and f_val.dtype not in (
+                np.dtype(np.float32),
+                np.dtype(np.float64),
+            ):
+                raise TypeError(
+                    f"{f_name} must be IEEE FP32/FP64 scalar (reduced/extended precision "
+                    f"forbidden), got {f_val.dtype}"
+                )
+            if type(f_val).__name__ in ("bfloat16", "float8_e4m3fn", "float8_e5m2"):
+                raise TypeError(
+                    f"{f_name} must be IEEE FP32/FP64 scalar, got {type(f_val).__name__}"
+                )
+            if isinstance(f_val, int) and not isinstance(f_val, bool):
+                try:
+                    float(f_val)
+                except OverflowError as exc:
+                    raise ValueError(
+                        f"{f_name} overflows IEEE FP64 (<int bit_length={f_val.bit_length()}>)"
+                    ) from exc
         # P1-B4-New1: Enforce canonical market_id x instrument_type legality at admission!
         if type(self.market_id) is not MarketId or type(self.instrument_type) is not InstrumentType:
             raise ValueError(

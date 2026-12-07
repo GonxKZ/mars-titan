@@ -23,7 +23,9 @@ from typing import Literal
 
 import numpy as np
 
+from mars_titan.v15.contracts.types import _fmt_safe_int
 from mars_titan.v15.stats.certification_v15 import StatCertificationEngineV15
+from mars_titan.v15.stats.purged_scaler_v15 import _safe_std_fp64
 
 from .exact_math_py import (
     FEMTO_SCALE,
@@ -64,8 +66,10 @@ class WorldRolloutCertificationDecision:
 
 
 def _require_strict_int(val: object, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be a strict int (not bool/float/NaN), got {val!r}")
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(val, int):
+        raise ValueError(
+            f"{name} must be a strict int (not bool/float/NaN), got {_fmt_safe_int(val)}"
+        )
     return val
 
 
@@ -488,7 +492,8 @@ class WorldStepperV3:
                 raise RuntimeError(f"WorldStepperV3 python step failed with status {st}")
             step_digest = sha256_state_digest_py(next_assets, next_acc, trades, self.books)
         elif self.config.backend == "cpp":
-            assert self._bridge is not None
+            if self._bridge is None:
+                raise RuntimeError("WorldStepperV3 C++20 bridge is not initialized")
             st, next_assets, next_acc, trades, step_digest = self._bridge.step_world_v3(
                 step_cfg, self.assets, bars, self.account, self.books
             )
@@ -496,7 +501,8 @@ class WorldStepperV3:
                 raise RuntimeError(f"WorldStepperV3 C++20 step failed with status {st}")
         else:
             # Literal 0-bit parity lockstep mode: run BOTH C++20 and Python and verify SHA-256!
-            assert self._bridge is not None
+            if self._bridge is None:
+                raise RuntimeError("WorldStepperV3 C++20 bridge is not initialized for parity mode")
             books_py = [b.clone() for b in self.books] if self.books is not None else None
             books_cc = [b.clone() for b in self.books] if self.books is not None else None
 
@@ -598,23 +604,43 @@ class WorldStepperV3:
         n_trials_i = _require_strict_int(n_trials, "n_trials")
         min_eff_i = _require_strict_int(min_effective_samples, "min_effective_samples")
         if n_trials_i < 1:
-            raise ValueError(f"n_trials must be >= 1, got {n_trials!r}")
+            raise ValueError(f"n_trials must be >= 1, got {_fmt_safe_int(n_trials)}")
         if min_eff_i < 1:
-            raise ValueError(f"min_effective_samples must be >= 1, got {min_effective_samples!r}")
-        if (
-            isinstance(dsr_threshold, bool)
-            or not isinstance(dsr_threshold, (int, float))
-            or not math.isfinite(float(dsr_threshold))
-            or not (0.0 < float(dsr_threshold) <= 1.0)
-        ):
-            raise ValueError(f"dsr_threshold must be finite in (0, 1], got {dsr_threshold!r}")
-        if (
-            isinstance(periods_per_year, bool)
-            or not isinstance(periods_per_year, (int, float))
-            or not math.isfinite(float(periods_per_year))
-            or float(periods_per_year) < 1.0
-        ):
-            raise ValueError(f"periods_per_year must be finite >= 1.0, got {periods_per_year!r}")
+            raise ValueError(
+                f"min_effective_samples must be >= 1, got {_fmt_safe_int(min_effective_samples)}"
+            )
+        if isinstance(
+            dsr_threshold, (bool, np.bool_, np.timedelta64, np.datetime64)
+        ) or not isinstance(dsr_threshold, (int, float)):
+            raise ValueError(
+                f"dsr_threshold must be finite in (0, 1], got {_fmt_safe_int(dsr_threshold)}"
+            )
+        try:
+            dsr_thr_f = float(dsr_threshold)
+        except OverflowError:
+            raise ValueError(
+                f"dsr_threshold must be finite in (0, 1], got {_fmt_safe_int(dsr_threshold)}"
+            ) from None
+        if not math.isfinite(dsr_thr_f) or not (0.0 < dsr_thr_f <= 1.0):
+            raise ValueError(
+                f"dsr_threshold must be finite in (0, 1], got {_fmt_safe_int(dsr_threshold)}"
+            )
+        if isinstance(
+            periods_per_year, (bool, np.bool_, np.timedelta64, np.datetime64)
+        ) or not isinstance(periods_per_year, (int, float)):
+            raise ValueError(
+                f"periods_per_year must be finite >= 1.0, got {_fmt_safe_int(periods_per_year)}"
+            )
+        try:
+            ppy_f = float(periods_per_year)
+        except OverflowError:
+            raise ValueError(
+                f"periods_per_year must be finite >= 1.0, got {_fmt_safe_int(periods_per_year)}"
+            ) from None
+        if not math.isfinite(ppy_f) or ppy_f < 1.0:
+            raise ValueError(
+                f"periods_per_year must be finite >= 1.0, got {_fmt_safe_int(periods_per_year)}"
+            )
 
         # 10B-P0-1: Evaluate strictly on distinct UTC sessions (intraday bars coalesce)!
         rets = np.asarray(self.pnl_tracker.session_returns_fp64(), dtype=np.float64)
@@ -637,9 +663,9 @@ class WorldStepperV3:
         n_eff = int(np.sum(active_mask))
         cert_engine = StatCertificationEngineV15(seed=seed)
 
-        has_nonzero_var = n_sessions >= 3 and float(np.std(rets, ddof=1)) > 1e-15
+        has_nonzero_var = n_sessions >= 3 and _safe_std_fp64(rets) > 0.0
         if has_nonzero_var:
-            lo_res = cert_engine.lo_sharpe(rets, q=int(round(periods_per_year)))
+            lo_res = cert_engine.lo_sharpe(rets, q=int(round(ppy_f)))
             sr_daily = float(lo_res.sr_per_period)
             naive_ann = float(lo_res.sharpe_naive)
             lo_ann = float(lo_res.sharpe_lo)
@@ -651,7 +677,7 @@ class WorldStepperV3:
             se_hac_all = float("inf")
 
         # Effective-sample SE floor prevents zero-padded abstention rows from shrinking SE!
-        se_neff_floor = math.sqrt((1.0 + 0.5 * sr_daily * sr_daily) / float(max(n_eff, 1)))
+        se_neff_floor = math.hypot(1.0, math.sqrt(0.5) * sr_daily) / math.sqrt(float(max(n_eff, 1)))
         sr_se_eff = max(se_hac_all, se_neff_floor)
         neff_ok = n_eff >= min_eff_i
         finite_se_ok = (

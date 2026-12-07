@@ -54,10 +54,10 @@ import secrets
 import shutil
 import tempfile
 import threading
+import warnings
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -67,19 +67,12 @@ import torch
 from scipy import stats
 from torch import Tensor, nn
 
-# Initialize PyTorch's default cuDNN TF32 knob to False strictly when the process is still
-# at clean default FP32 settings (never masking an explicit caller TF32/matmul-precision mutation!).
-if (
-    hasattr(torch.backends, "cudnn")
-    and hasattr(torch.backends, "cuda")
-    and hasattr(torch.backends.cuda, "matmul")
-    and not bool(torch.backends.cuda.matmul.allow_tf32)
-    and torch.get_float32_matmul_precision() == "highest"
-    and torch.get_default_dtype() in (torch.float32, torch.float64)
-):
-    torch.backends.cudnn.allow_tf32 = False
-
 from mars_titan.evaluation.predictive_ability import model_confidence_set
+from mars_titan.ops.blackwell_async_concurrency import (
+    StrictFP32ViolationError,
+    assert_strict_ieee_fp32_runtime_policy,
+    enforce_strict_ieee_fp32_knobs,
+)
 from mars_titan.ops.blackwell_fp32_profile import HARDWARE_SPECS, BlackwellProfile
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
@@ -338,6 +331,13 @@ def _require_strict_bool(val: Any, name: str) -> bool:
     return val
 
 
+def _safe_int_repr(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _require_strict_int(
     val: Any,
     name: str,
@@ -345,13 +345,24 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(val, (int, np.integer)):
-        raise TypeError(f"{name} must be strict int, got {type(val).__name__}")
-    iv = int(val)
+    if type(val) is int:
+        iv = val
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
+    ):
+        iv = int(val)
+    else:
+        raise TypeError(f"{name} must be strict int (signed), got {type(val).__name__}")
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr(iv)}")
     return iv
 
 
@@ -362,15 +373,29 @@ def _require_finite_float(
     min_value: float | None = None,
     max_value: float | None = None,
 ) -> float:
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(
-        val, (int, float, np.integer, np.floating)
+    if type(val) is float:
+        fv = val
+    elif type(val) is int:
+        if val.bit_length() > 1024:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr(val)})")
+        try:
+            fv = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr(val)})") from exc
+    elif (
+        isinstance(val, np.signedinteger)
+        and not isinstance(val, (np.timedelta64, np.datetime64, np.bool_))
+        and val.dtype.kind == "i"
     ):
+        fv = float(val)
+    elif isinstance(val, np.floating):
+        if val.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise PrecisionPolicyViolationError(
+                f"PRECISION_POLICY_VIOLATION: {name} uses forbidden float dtype {val.dtype}"
+            )
+        fv = float(val)
+    else:
         raise TypeError(f"{name} must be finite float, got {type(val).__name__}")
-    if isinstance(val, np.floating) and val.dtype.itemsize < 4:
-        raise PrecisionPolicyViolationError(
-            f"PRECISION_POLICY_VIOLATION: {name} uses forbidden sub-FP32 dtype {val.dtype}"
-        )
-    fv = float(val)
     if not math.isfinite(fv):
         raise ValueError(f"{name} must be finite, got {fv!r}")
     if min_value is not None and fv < min_value:
@@ -482,34 +507,26 @@ def assert_pure_ieee_fp32_policy(
             "ONLY strict IEEE-754 FP32 ('strict_ieee_fp32') / upward FP64 is allowed!"
         )
     if check_torch_runtime:
-        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+        try:
+            assert_strict_ieee_fp32_runtime_policy(require_explicit_ieee=False)
+        except StrictFP32ViolationError as exc:
             raise PrecisionPolicyViolationError(
-                "PRECISION_POLICY_VIOLATION (#1934): active torch.amp.autocast context detected!"
-            )
-        if torch.get_default_dtype() not in (torch.float32, torch.float64):
-            raise PrecisionPolicyViolationError(
-                "PRECISION_POLICY_VIOLATION (#1934): torch default dtype is "
-                f"{torch.get_default_dtype()}, expected torch.float32 or torch.float64!"
-            )
-        cuda_tf32 = bool(
-            hasattr(torch.backends, "cuda")
-            and hasattr(torch.backends.cuda, "matmul")
-            and torch.backends.cuda.matmul.allow_tf32
-        )
-        cudnn_tf32 = bool(hasattr(torch.backends, "cudnn") and torch.backends.cudnn.allow_tf32)
-        matmul_prec = torch.get_float32_matmul_precision()
-        if cuda_tf32 or cudnn_tf32 or matmul_prec != "highest":
-            raise PrecisionPolicyViolationError(
-                "PRECISION_POLICY_VIOLATION (#1934): TF32 / reduced matmul precision detected "
-                f"(cuda.matmul.allow_tf32={cuda_tf32}, cudnn.allow_tf32={cudnn_tf32}, "
-                f"float32_matmul_precision={matmul_prec!r} != 'highest')!"
-            )
+                f"PRECISION_POLICY_VIOLATION (#1934): {exc}"
+            ) from exc
     return STRICT_FP32_PRECISION_POLICY
 
 
 def assert_tensor_or_array_fp32_or_fp64(obj: Any, name: str = "array") -> None:
-    """Reject any sub-FP32 floating tensor or array (`bf16`/`fp16`/`fp8`) fail-closed."""
+    """Reject any sub-FP32 / extended / complex32 floating tensor or array fail-closed."""
+    if isinstance(obj, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy MaskedArray")
     if isinstance(obj, Tensor):
+        _c32 = getattr(torch, "complex32", None)
+        if _c32 is not None and obj.dtype == _c32:
+            raise PrecisionPolicyViolationError(
+                f"PRECISION_POLICY_VIOLATION (#1934): {name} has forbidden dtype {obj.dtype}; "
+                "must be torch.float32 or torch.float64"
+            )
         if obj.is_floating_point() and obj.dtype not in (torch.float32, torch.float64):
             raise PrecisionPolicyViolationError(
                 f"PRECISION_POLICY_VIOLATION (#1934): {name} has forbidden dtype {obj.dtype}; "
@@ -517,7 +534,12 @@ def assert_tensor_or_array_fp32_or_fp64(obj: Any, name: str = "array") -> None:
             )
         return
     if isinstance(obj, np.ndarray):
-        if np.issubdtype(obj.dtype, np.floating) and obj.dtype not in (
+        if type(obj) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(obj).__name__}"
+            )
+        if obj.dtype.kind == "f" and obj.dtype not in (
             np.dtype(np.float32),
             np.dtype(np.float64),
         ):
@@ -526,23 +548,22 @@ def assert_tensor_or_array_fp32_or_fp64(obj: Any, name: str = "array") -> None:
                 "must be float32 or float64"
             )
         return
-    if isinstance(obj, np.floating) and obj.dtype.itemsize < 4:
+    if isinstance(obj, np.floating) and obj.dtype not in (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    ):
         raise PrecisionPolicyViolationError(
             f"PRECISION_POLICY_VIOLATION (#1934): {name} has forbidden scalar dtype {obj.dtype}"
         )
 
 
 def enforce_pure_ieee_fp32_runtime() -> dict[str, Any]:
-    """Enforce pure IEEE FP32 runtime flags on PyTorch and verify zero active autocast."""
+    """Enforce all 9 PyTorch 2.14+ pure IEEE ``FP32`` knobs and verify zero active autocast."""
     if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
         raise PrecisionPolicyViolationError(
             "PRECISION_POLICY_VIOLATION (#1934): cannot enforce FP32 inside active autocast!"
         )
-    torch.set_float32_matmul_precision("highest")
-    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-        torch.backends.cuda.matmul.allow_tf32 = False
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.allow_tf32 = False
+    knobs = enforce_strict_ieee_fp32_knobs()
     assert_pure_ieee_fp32_policy(STRICT_FP32_PRECISION_POLICY, check_torch_runtime=True)
     return {
         "precision_policy": STRICT_FP32_PRECISION_POLICY,
@@ -551,6 +572,7 @@ def enforce_pure_ieee_fp32_runtime() -> dict[str, Any]:
         "matmul_precision": "highest",
         "cpu_autocast_active": bool(torch.is_autocast_enabled("cpu")),
         "cuda_autocast_active": bool(torch.is_autocast_enabled("cuda")),
+        "fp32_precision_knobs": knobs,
     }
 
 
@@ -588,14 +610,55 @@ def _assert_mode_a_epoch_days(days: np.ndarray, *, data_mode: DataMode, name: st
                 )
 
 
+def _check_nested_no_cycle_seq(obj: Any, name: str, seen: set[int] | None = None) -> None:
+    if seen is None:
+        seen = set()
+    oid = id(obj)
+    if oid in seen:
+        raise ValueError(f"{name} contains a cyclic container reference")
+    seen.add(oid)
+    try:
+        for item in obj:
+            if type(item) in (list, tuple):
+                _check_nested_no_cycle_seq(item, name, seen)
+            elif isinstance(item, np.ma.MaskedArray):
+                raise TypeError(f"{name} must not contain numpy MaskedArray")
+            elif isinstance(item, np.ndarray) and type(item) is not np.ndarray:
+                raise TypeError(f"{name} must not contain ndarray subclass {type(item).__name__}")
+            elif isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+                raise TypeError(f"{name} contains forbidden scalar type {type(item).__name__}")
+            elif isinstance(item, np.floating) and item.dtype not in (
+                np.dtype(np.float32),
+                np.dtype(np.float64),
+            ):
+                raise PrecisionPolicyViolationError(
+                    f"PRECISION_POLICY_VIOLATION (#1934): {name} contains forbidden dtype "
+                    f"{item.dtype}"
+                )
+            elif not isinstance(item, (int, float, np.integer, np.floating, np.ndarray)):
+                raise TypeError(f"{name} contains unsupported element type {type(item).__name__}")
+    finally:
+        seen.remove(oid)
+
+
 def _validate_module_dtype_and_array(arr: Any, name: str, *, ndim: int | None = None) -> np.ndarray:
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy MaskedArray")
     assert_tensor_or_array_fp32_or_fp64(arr, name)
     if isinstance(arr, Tensor):
         arr_np = arr.detach().cpu().numpy()
-    else:
+    elif type(arr) is np.ndarray:
+        arr_np = arr
+    elif type(arr) in (list, tuple):
+        _check_nested_no_cycle_seq(arr, name)
         arr_np = np.asarray(arr)
+    else:
+        raise TypeError(
+            f"{name} must be torch.Tensor, exact numpy.ndarray, list, or tuple; "
+            f"got {type(arr).__name__}"
+        )
     assert_tensor_or_array_fp32_or_fp64(arr_np, name)
-    if not np.issubdtype(arr_np.dtype, np.floating):
+    if arr_np.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
         raise TypeError(f"{name} must be floating-point FP32/FP64 array, got dtype {arr_np.dtype}")
     if ndim is not None and arr_np.ndim != ndim:
         raise ValueError(f"{name} must have ndim={ndim}, got shape {arr_np.shape}")
@@ -2002,6 +2065,11 @@ class ZeroCopySessionStore:
             )
 
         self._slabs: list[_StoredSessionSlab] = []
+        self._slab_tensor_cache: list[dict[str, Tensor]] = []
+        self._sorted_index_cache: dict[
+            tuple[int | None, int | None, bool],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        ] = {}
         self._resident_bytes: int = 0
         self._total_rows: int = 0
         self._feature_dim: int | None = None
@@ -2047,6 +2115,8 @@ class ZeroCopySessionStore:
     def close(self) -> None:
         """Release any temporary ``mmap_zero_copy`` backing directory cleanly."""
         self._slabs.clear()
+        self._slab_tensor_cache.clear()
+        self._sorted_index_cache.clear()
         self._resident_bytes = 0
         self._total_rows = 0
         if self._mmap_finalizer is not None and self._mmap_finalizer.alive:
@@ -2511,6 +2581,8 @@ class ZeroCopySessionStore:
                 slab_bytes=exact_slab_bytes,
             )
         )
+        self._slab_tensor_cache.append({})
+        self._sorted_index_cache.clear()
         self._resident_bytes += exact_slab_bytes
         self._total_rows += n_rows
         return exact_slab_bytes
@@ -2588,6 +2660,11 @@ class ZeroCopySessionStore:
             max_decision_ts_ns=max_decision_ts_ns,
             require_matured_labels=require_matured_labels,
         )
+        cache_key = (fm8_filter, max_ts, req_mat)
+        cached = self._sorted_index_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         slab_id_parts: list[np.ndarray] = []
         row_id_parts: list[np.ndarray] = []
         dec_parts: list[np.ndarray] = []
@@ -2599,20 +2676,37 @@ class ZeroCopySessionStore:
             mask = self._build_slab_mask(
                 slab, fm8_filter=fm8_filter, max_ts=max_ts, req_mat=req_mat
             )
-            rows = np.nonzero(mask)[0].astype(np.int64, copy=False)
-            if rows.size == 0:
+            n_slab = int(slab.decision_ts_ns.shape[0])
+            if bool(np.all(mask)):
+                rows = np.arange(n_slab, dtype=np.int32)
+                slab_id_parts.append(np.full(n_slab, s_idx, dtype=np.int32))
+                row_id_parts.append(rows)
+                dec_parts.append(slab.decision_ts_ns)
+                sess_parts.append(slab.session_id)
+                fm8_parts.append(slab.fm8_partition_id)
+                uid_parts.append(slab.asset_uid)
                 continue
-            slab_id_parts.append(np.full(rows.size, s_idx, dtype=np.int32))
-            row_id_parts.append(rows.astype(np.int32, copy=False))
-            dec_parts.append(slab.decision_ts_ns[rows])
-            sess_parts.append(slab.session_id[rows])
-            fm8_parts.append(slab.fm8_partition_id[rows])
-            uid_parts.append(slab.asset_uid[rows])
+            rows_nz = np.nonzero(mask)[0]
+            if rows_nz.size == 0:
+                continue
+            rows_i32 = rows_nz.astype(np.int32, copy=False)
+            slab_id_parts.append(np.full(rows_i32.size, s_idx, dtype=np.int32))
+            row_id_parts.append(rows_i32)
+            dec_parts.append(slab.decision_ts_ns[rows_i32])
+            sess_parts.append(slab.session_id[rows_i32])
+            fm8_parts.append(slab.fm8_partition_id[rows_i32])
+            uid_parts.append(slab.asset_uid[rows_i32])
 
         if not row_id_parts:
             empty_i32 = np.empty(0, dtype=np.int32)
             empty_i64 = np.empty(0, dtype=np.int64)
-            return empty_i32, empty_i32, empty_i64, empty_i64
+            empty_i32.setflags(write=False)
+            empty_i64.setflags(write=False)
+            res_empty = (empty_i32, empty_i32, empty_i64, empty_i64)
+            if len(self._sorted_index_cache) >= 16:
+                self._sorted_index_cache.pop(next(iter(self._sorted_index_cache)))
+            self._sorted_index_cache[cache_key] = res_empty
+            return res_empty
 
         if len(row_id_parts) == 1:
             slab_ids = slab_id_parts[0]
@@ -2629,8 +2723,82 @@ class ZeroCopySessionStore:
             fm8_k = np.concatenate(fm8_parts, axis=0)
             uid_k = np.concatenate(uid_parts, axis=0)
 
-        order = np.lexsort((uid_k, fm8_k, sess_k, dec_k))
-        return slab_ids[order], local_rows[order], dec_k[order], sess_k[order]
+        already_sorted = dec_k.size <= 1
+        if not already_sorted:
+            d_lt = dec_k[:-1] < dec_k[1:]
+            d_eq = dec_k[:-1] == dec_k[1:]
+            s_lt = sess_k[:-1] < sess_k[1:]
+            s_eq = sess_k[:-1] == sess_k[1:]
+            f_lt = fm8_k[:-1] < fm8_k[1:]
+            f_eq = fm8_k[:-1] == fm8_k[1:]
+            u_le = uid_k[:-1] <= uid_k[1:]
+            already_sorted = bool(np.all(d_lt | (d_eq & (s_lt | (s_eq & (f_lt | (f_eq & u_le)))))))
+        if already_sorted:
+            s_out, r_out, d_out, se_out = slab_ids, local_rows, dec_k, sess_k
+        else:
+            order = np.lexsort((uid_k, fm8_k, sess_k, dec_k))
+            s_out, r_out, d_out, se_out = (
+                slab_ids[order],
+                local_rows[order],
+                dec_k[order],
+                sess_k[order],
+            )
+        # C2-P1-1: Freeze cached sorted index arrays read-only so callers can never corrupt cache!
+        for _arr in (s_out, r_out, d_out, se_out):
+            if _arr.flags.writeable:
+                _arr.setflags(write=False)
+        res = (s_out, r_out, d_out, se_out)
+        if len(self._sorted_index_cache) >= 16:
+            self._sorted_index_cache.pop(next(iter(self._sorted_index_cache)))
+        self._sorted_index_cache[cache_key] = res
+        return res
+
+    @staticmethod
+    def _as_contiguous_slab_span(
+        slab_ids: np.ndarray, local_rows: np.ndarray
+    ) -> tuple[int, int, int] | None:
+        m = int(local_rows.size)
+        if m == 0:
+            return None
+        s0 = int(slab_ids[0])
+        if s0 != int(slab_ids[-1]) or (m > 2 and not bool(np.all(slab_ids == s0))):
+            return None
+        r0 = int(local_rows[0])
+        if int(local_rows[-1]) - r0 != m - 1:
+            return None
+        if m > 2 and not bool(np.all(np.diff(local_rows) == 1)):
+            return None
+        return s0, r0, m
+
+    def _get_slab_tensor(self, slab_idx: int, field_name: str) -> Tensor | None:
+        tcache = self._slab_tensor_cache[slab_idx]
+        cached = tcache.get(field_name)
+        if cached is not None:
+            return cached
+        arr = getattr(self._slabs[slab_idx], field_name)
+        if arr is None:
+            return None
+        c_arr = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The given NumPy array is not writable",
+                category=UserWarning,
+            )
+            t = torch.from_numpy(c_arr)
+        tcache[field_name] = t
+        return t
+
+    @staticmethod
+    def _wrap_numpy_readonly_safe(arr: np.ndarray) -> Tensor:
+        c_arr = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The given NumPy array is not writable",
+                category=UserWarning,
+            )
+            return torch.from_numpy(c_arr)
 
     def _gather_field_block(
         self, field_name: str, slab_ids: np.ndarray, local_rows: np.ndarray
@@ -2642,6 +2810,12 @@ class ZeroCopySessionStore:
         m = int(local_rows.size)
         if m == 0:
             return np.empty((0, *first_arr.shape[1:]), dtype=first_arr.dtype)
+        span = self._as_contiguous_slab_span(slab_ids, local_rows)
+        if span is not None:
+            s0, r0, m_len = span
+            src = getattr(self._slabs[s0], field_name)
+            view = src[r0 : r0 + m_len]
+            return view if view.flags.c_contiguous else np.ascontiguousarray(view)
         s0 = int(slab_ids[0])
         if bool(np.all(slab_ids == s0)):
             src = getattr(self._slabs[s0], field_name)
@@ -2700,7 +2874,8 @@ class ZeroCopySessionStore:
             for pos0 in range(0, n_total, block_rows):
                 pos1 = min(pos0 + block_rows, n_total)
                 blk = self._gather_field_block(k, slab_ids[pos0:pos1], local_rows[pos0:pos1])
-                assert blk is not None
+                if blk is None:
+                    raise RuntimeError(f"ZeroCopySessionStore missing required field block {k!r}")
                 h.update(np.ascontiguousarray(blk).tobytes())
         return h.hexdigest()
 
@@ -2818,7 +2993,15 @@ class ZeroCopySessionStore:
 
         can_pin = self._should_pin_host_memory(pin_b)
         slot_events: list[Any] = [None, None]
-        # Strict 2-slot pre-allocated double buffer ring (pure IEEE torch.float32!)
+        chunk_spans = [
+            self._as_contiguous_slab_span(slab_ids[lo:hi], local_rows[lo:hi])
+            for lo, hi in chunk_bounds
+        ]
+        # C2-P1-1: ALWAYS stage core tensors into the writable 2-slot double-buffered ring and
+        # clone identity/timestamp/mask/target slices so callers can NEVER mutate immutable
+        # writeable=False MODE_A slabs or SIGSEGV PROT_READ mmap_zero_copy mappings even when
+        # copy_out=False and can_pin=False (CPU & unified GB10 sm_121), while keeping the fast
+        # cached contiguous-slab slice copy_ path (zero intermediate NumPy gather allocations!).
         ring_feats = [
             torch.empty((max_rows, n_feat), dtype=torch.float32, pin_memory=can_pin)
             for _ in range(2)
@@ -2843,83 +3026,157 @@ class ZeroCopySessionStore:
             t.numel() * t.element_size() for t in (*ring_feats, *ring_ctx, *ring_law)
         ) + (0 if ring_b9 is None else sum(t.numel() * t.element_size() for t in ring_b9))
 
+        cuda_avail = torch.cuda.is_available()
         for c_idx, (lo, hi) in enumerate(chunk_bounds):
             slot = c_idx % 2
             m = hi - lo
             # When yielding zero-copy slot views (`copy_out=False`) on CUDA, fence reuse against
-            # the previous yield's stream event so async H2D transfers never race host overwrites.
+            # the previous yield's stream event so async H2D/unified reads never race overwrites.
             if (not copy_b) and slot_events[slot] is not None:
                 slot_events[slot].synchronize()
                 slot_events[slot] = None
-            s_blk = slab_ids[lo:hi]
-            r_blk = local_rows[lo:hi]
 
-            f_blk = self._gather_field_block("features_fp32", s_blk, r_blk)
-            c_blk = self._gather_field_block("context_fp32", s_blk, r_blk)
-            l_blk = self._gather_field_block("law_fp32", s_blk, r_blk)
-            if f_blk is None or c_blk is None or l_blk is None:
-                raise RuntimeError(
-                    "ZeroCopySessionStore missing required core field block "
-                    "(features_fp32/context_fp32/law_fp32)"
-                )
-            ring_feats[slot][:m].copy_(torch.from_numpy(f_blk))
-            ring_ctx[slot][:m].copy_(torch.from_numpy(c_blk))
-            ring_law[slot][:m].copy_(torch.from_numpy(l_blk))
-
-            f_out = self._materialize_chunk_tensor(
-                ring_feats[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
-            )
-            c_out = self._materialize_chunk_tensor(
-                ring_ctx[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
-            )
-            l_out = self._materialize_chunk_tensor(
-                ring_law[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
-            )
-
-            b9_out: Tensor | None = None
-            b9_p_out: Tensor | None = None
-            if ring_b9 is not None:
-                b9_blk = self._gather_field_block("b9_features_fp32", s_blk, r_blk)
-                b9p_blk = self._gather_field_block("b9_presence_i8", s_blk, r_blk)
-                if b9_blk is None or b9p_blk is None:
+            span = chunk_spans[c_idx]
+            if span is not None:
+                s0, r0, m_len = span
+                r1 = r0 + m_len
+                f_slab = self._get_slab_tensor(s0, "features_fp32")
+                c_slab = self._get_slab_tensor(s0, "context_fp32")
+                l_slab = self._get_slab_tensor(s0, "law_fp32")
+                uid_slab = self._get_slab_tensor(s0, "asset_uid")
+                mkt_slab = self._get_slab_tensor(s0, "market_id")
+                inst_slab = self._get_slab_tensor(s0, "instrument_type")
+                sess_slab = self._get_slab_tensor(s0, "session_id")
+                dec_slab = self._get_slab_tensor(s0, "decision_ts_ns")
+                fm8_slab = self._get_slab_tensor(s0, "fm8_partition_id")
+                fpres_slab = self._get_slab_tensor(s0, "feature_presence_i8")
+                act_slab = self._get_slab_tensor(s0, "active_mask")
+                if (
+                    f_slab is None
+                    or c_slab is None
+                    or l_slab is None
+                    or uid_slab is None
+                    or mkt_slab is None
+                    or inst_slab is None
+                    or sess_slab is None
+                    or dec_slab is None
+                    or fm8_slab is None
+                    or fpres_slab is None
+                    or act_slab is None
+                ):
                     raise RuntimeError(
-                        "ZeroCopySessionStore missing required b9 field block "
-                        "(b9_features_fp32/b9_presence_i8)"
+                        "ZeroCopySessionStore missing required core/identity slab tensor"
                     )
-                ring_b9[slot][:m].copy_(torch.from_numpy(b9_blk))
-                b9_out = self._materialize_chunk_tensor(
-                    ring_b9[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                ring_feats[slot][:m].copy_(f_slab[r0:r1])
+                ring_ctx[slot][:m].copy_(c_slab[r0:r1])
+                ring_law[slot][:m].copy_(l_slab[r0:r1])
+                f_out = self._materialize_chunk_tensor(
+                    ring_feats[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
                 )
-                b9_p_out = torch.from_numpy(b9p_blk).clone()
+                c_out = self._materialize_chunk_tensor(
+                    ring_ctx[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                )
+                l_out = self._materialize_chunk_tensor(
+                    ring_law[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                )
+                if ring_b9 is not None:
+                    b9_slab = self._get_slab_tensor(s0, "b9_features_fp32")
+                    b9p_slab = self._get_slab_tensor(s0, "b9_presence_i8")
+                    if b9_slab is None or b9p_slab is None:
+                        raise RuntimeError(
+                            "ZeroCopySessionStore missing required b9 field block "
+                            "(b9_features_fp32/b9_presence_i8)"
+                        )
+                    ring_b9[slot][:m].copy_(b9_slab[r0:r1])
+                    b9_out: Tensor | None = self._materialize_chunk_tensor(
+                        ring_b9[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                    )
+                    b9_p_out: Tensor | None = b9p_slab[r0:r1].clone()
+                else:
+                    b9_out = None
+                    b9_p_out = None
+                tgt_slab = self._get_slab_tensor(s0, "targets_fp32")
+                tgt_out: Tensor | None = None if tgt_slab is None else tgt_slab[r0:r1].clone()
+                uid_t = uid_slab[r0:r1].clone()
+                mkt_t = mkt_slab[r0:r1].clone()
+                inst_t = inst_slab[r0:r1].clone()
+                sess_t = sess_slab[r0:r1].clone()
+                dec_t = dec_slab[r0:r1].clone()
+                fm8_t = fm8_slab[r0:r1].clone()
+                f_pres_t = fpres_slab[r0:r1].clone()
+                act_t = act_slab[r0:r1].clone()
+            else:
+                s_blk = slab_ids[lo:hi]
+                r_blk = local_rows[lo:hi]
 
-            tgt_blk = self._gather_field_block("targets_fp32", s_blk, r_blk)
-            tgt_out = None if tgt_blk is None else torch.from_numpy(tgt_blk).clone()
-            uid_blk = self._gather_field_block("asset_uid", s_blk, r_blk)
-            mkt_blk = self._gather_field_block("market_id", s_blk, r_blk)
-            inst_blk = self._gather_field_block("instrument_type", s_blk, r_blk)
-            fm8_blk = self._gather_field_block("fm8_partition_id", s_blk, r_blk)
-            fpres_blk = self._gather_field_block("feature_presence_i8", s_blk, r_blk)
-            act_blk = self._gather_field_block("active_mask", s_blk, r_blk)
-            if (
-                uid_blk is None
-                or mkt_blk is None
-                or inst_blk is None
-                or fm8_blk is None
-                or fpres_blk is None
-                or act_blk is None
-            ):
-                raise RuntimeError(
-                    "ZeroCopySessionStore missing required identity/mask field block"
+                f_blk = self._gather_field_block("features_fp32", s_blk, r_blk)
+                c_blk = self._gather_field_block("context_fp32", s_blk, r_blk)
+                l_blk = self._gather_field_block("law_fp32", s_blk, r_blk)
+                if f_blk is None or c_blk is None or l_blk is None:
+                    raise RuntimeError(
+                        "ZeroCopySessionStore missing required core field block "
+                        "(features_fp32/context_fp32/law_fp32)"
+                    )
+                ring_feats[slot][:m].copy_(self._wrap_numpy_readonly_safe(f_blk))
+                ring_ctx[slot][:m].copy_(self._wrap_numpy_readonly_safe(c_blk))
+                ring_law[slot][:m].copy_(self._wrap_numpy_readonly_safe(l_blk))
+
+                f_out = self._materialize_chunk_tensor(
+                    ring_feats[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                )
+                c_out = self._materialize_chunk_tensor(
+                    ring_ctx[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                )
+                l_out = self._materialize_chunk_tensor(
+                    ring_law[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
                 )
 
-            uid_t = torch.from_numpy(uid_blk).clone()
-            mkt_t = torch.from_numpy(mkt_blk).clone()
-            inst_t = torch.from_numpy(inst_blk).clone()
-            sess_t = torch.from_numpy(np.ascontiguousarray(sess_s[lo:hi])).clone()
-            dec_t = torch.from_numpy(np.ascontiguousarray(dec_s[lo:hi])).clone()
-            fm8_t = torch.from_numpy(fm8_blk).clone()
-            f_pres_t = torch.from_numpy(fpres_blk).clone()
-            act_t = torch.from_numpy(act_blk).clone()
+                b9_out = None
+                b9_p_out = None
+                if ring_b9 is not None:
+                    b9_blk = self._gather_field_block("b9_features_fp32", s_blk, r_blk)
+                    b9p_blk = self._gather_field_block("b9_presence_i8", s_blk, r_blk)
+                    if b9_blk is None or b9p_blk is None:
+                        raise RuntimeError(
+                            "ZeroCopySessionStore missing required b9 field block "
+                            "(b9_features_fp32/b9_presence_i8)"
+                        )
+                    ring_b9[slot][:m].copy_(self._wrap_numpy_readonly_safe(b9_blk))
+                    b9_out = self._materialize_chunk_tensor(
+                        ring_b9[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                    )
+                    b9_p_out = self._wrap_numpy_readonly_safe(b9p_blk).clone()
+
+                tgt_blk = self._gather_field_block("targets_fp32", s_blk, r_blk)
+                tgt_out = (
+                    None if tgt_blk is None else self._wrap_numpy_readonly_safe(tgt_blk).clone()
+                )
+                uid_blk = self._gather_field_block("asset_uid", s_blk, r_blk)
+                mkt_blk = self._gather_field_block("market_id", s_blk, r_blk)
+                inst_blk = self._gather_field_block("instrument_type", s_blk, r_blk)
+                fm8_blk = self._gather_field_block("fm8_partition_id", s_blk, r_blk)
+                fpres_blk = self._gather_field_block("feature_presence_i8", s_blk, r_blk)
+                act_blk = self._gather_field_block("active_mask", s_blk, r_blk)
+                if (
+                    uid_blk is None
+                    or mkt_blk is None
+                    or inst_blk is None
+                    or fm8_blk is None
+                    or fpres_blk is None
+                    or act_blk is None
+                ):
+                    raise RuntimeError(
+                        "ZeroCopySessionStore missing required identity/mask field block"
+                    )
+
+                uid_t = self._wrap_numpy_readonly_safe(uid_blk).clone()
+                mkt_t = self._wrap_numpy_readonly_safe(mkt_blk).clone()
+                inst_t = self._wrap_numpy_readonly_safe(inst_blk).clone()
+                sess_t = self._wrap_numpy_readonly_safe(sess_s[lo:hi]).clone()
+                dec_t = self._wrap_numpy_readonly_safe(dec_s[lo:hi]).clone()
+                fm8_t = self._wrap_numpy_readonly_safe(fm8_blk).clone()
+                f_pres_t = self._wrap_numpy_readonly_safe(fpres_blk).clone()
+                act_t = self._wrap_numpy_readonly_safe(act_blk).clone()
 
             tensors_for_size: tuple[Tensor | None, ...] = (
                 f_out,
@@ -2941,7 +3198,7 @@ class ZeroCopySessionStore:
                 sum(t.numel() * t.element_size() for t in tensors_for_size if t is not None)
             )
             core_staged = (f_out, c_out, l_out) + ((b9_out,) if b9_out is not None else ())
-            pinned_actual = bool(all(t.is_pinned() for t in core_staged))
+            pinned_actual = bool(can_pin and all(t.is_pinned() for t in core_staged))
             yield SessionChunkBatch(
                 chunk_index=c_idx,
                 staging_slot_id=slot,
@@ -2965,11 +3222,9 @@ class ZeroCopySessionStore:
                 double_buffer_ring_bytes=int(ring_bytes),
                 pinned_actual=pinned_actual,
             )
-            if (
-                (not copy_b)
-                and (consumer_stream is not None or can_pin)
-                and torch.cuda.is_available()
-            ):
+            # CX-W2-02: ALWAYS record slot event on CUDA when copy_out=False — including unified
+            # memory GB10 (sm_121, can_pin=False) with default consumer_stream=None!
+            if (not copy_b) and cuda_avail:
                 ev = torch.cuda.Event()
                 target_stream = (
                     consumer_stream if consumer_stream is not None else torch.cuda.current_stream()
@@ -3138,19 +3393,117 @@ class CSCVPBOResult:
     n_overfit_splits: int
 
 
-def _sharpe_col_fp64(mat: np.ndarray) -> np.ndarray:
-    """Per-period Sharpe ratio per column with zero-variance & overflow protection."""
-    n_obs = mat.shape[0]
+def _safe_dyadic_mean_std_1d_fp64(col: np.ndarray, *, ddof: int = 1) -> tuple[float, float, int]:
+    """Return ``(mean_unscaled_f64, std_unscaled_f64, exp)`` safely via dyadic shift.
+
+    Computes exact Shewchuk ``math.fsum`` mean and anchor-shifted rescaled std without
+    overflowing at ``1e308``, underflowing at ``1e-310``, or losing digits on ``1e15 + [-1,0,1]``.
+    """
+    n_obs = int(col.size)
+    if n_obs == 0:
+        return 0.0, 0.0, 0
+    mx = float(np.max(np.abs(col)))
+    if not math.isfinite(mx) or mx == 0.0:
+        return 0.0, 0.0, 0
+    _, exp_x = math.frexp(mx)
+    x_sc = np.ldexp(col, -exp_x)
+    mu_sc = math.fsum(x_sc.tolist()) / float(n_obs)
+    if n_obs <= ddof:
+        return math.ldexp(mu_sc, exp_x), 0.0, exp_x
+    anchor = float(x_sc[0])
+    d0 = x_sc - anchor
+    d0_mu = math.fsum(d0.tolist()) / float(n_obs)
+    dev = d0 - d0_mu
+    mx_d = float(np.max(np.abs(dev)))
+    if not math.isfinite(mx_d) or mx_d == 0.0:
+        return math.ldexp(mu_sc, exp_x), 0.0, exp_x
+    _, exp_d = math.frexp(mx_d)
+    dev_s = np.ldexp(dev, -exp_d)
+    ss = math.fsum((dev_s * dev_s).tolist())
+    sd_s = math.sqrt(ss / float(n_obs - ddof))
+    return math.ldexp(mu_sc, exp_x), math.ldexp(sd_s, exp_x + exp_d), exp_x
+
+
+def _sharpe_1d_fp64(col: np.ndarray) -> float:
+    """Exact dyadic-prescaled, anchor-shifted, compensated-sum per-period Sharpe (CX-W2-09)."""
+    n_obs = int(col.size)
     if n_obs < 2:
-        return np.zeros(mat.shape[1], dtype=np.float64)
-    col_scale = np.max(np.abs(mat), axis=0)
-    nz = col_scale > 0.0
-    safe_s = np.where(nz, col_scale, 1.0)
-    scaled = np.where(nz[None, :], mat / safe_s[None, :], 0.0)
-    mu = np.mean(scaled, axis=0)
-    sd = np.std(scaled, axis=0, ddof=1)
-    valid = (np.ptp(scaled, axis=0) > 0.0) & (sd > 1e-15)
-    return np.where(valid, mu / np.where(valid, sd, 1.0), 0.0)
+        return 0.0
+    mx = float(np.max(np.abs(col)))
+    if not math.isfinite(mx) or mx == 0.0:
+        return 0.0
+    _, exp_x = math.frexp(mx)
+    x_sc = np.ldexp(col, -exp_x)
+    mu_sc = math.fsum(x_sc.tolist()) / float(n_obs)
+    anchor = float(x_sc[0])
+    d0 = x_sc - anchor
+    d0_mu = math.fsum(d0.tolist()) / float(n_obs)
+    dev = d0 - d0_mu
+    mx_d = float(np.max(np.abs(dev)))
+    if not math.isfinite(mx_d) or mx_d == 0.0:
+        return 0.0
+    _, exp_d = math.frexp(mx_d)
+    dev_s = np.ldexp(dev, -exp_d)
+    ss = math.fsum((dev_s * dev_s).tolist())
+    if ss <= 0.0 or not math.isfinite(ss):
+        return 0.0
+    sd_s = math.sqrt(ss / float(n_obs - 1))
+    if sd_s == 0.0:
+        return 0.0
+    try:
+        sr = math.ldexp(mu_sc / sd_s, -exp_d)
+    except OverflowError:
+        return math.copysign(float("inf"), mu_sc)
+    return float(sr) if math.isfinite(sr) else 0.0
+
+
+def _scale_safe_corrcoef_fp64(mat: np.ndarray) -> np.ndarray:
+    """Scale/shift-safe FP64 correlation matrix across ``[1e-300, 1e300]`` (fixes P1-8)."""
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim == 1:
+        return np.ones((1, 1), dtype=np.float64)
+    n_obs, n_cols = int(arr.shape[0]), int(arr.shape[1])
+    if n_cols == 0:
+        return np.empty((0, 0), dtype=np.float64)
+    if n_obs < 2:
+        return np.eye(n_cols, dtype=np.float64)
+    z = np.zeros((n_obs, n_cols), dtype=np.float64)
+    for j in range(n_cols):
+        col = arr[:, j]
+        if not bool(np.all(np.isfinite(col))):
+            continue
+        mx = float(np.max(np.abs(col)))
+        if mx == 0.0:
+            continue
+        _, exp_x = math.frexp(mx)
+        x_sc = np.ldexp(col, -exp_x)
+        d0 = x_sc - float(x_sc[0])
+        dev = d0 - math.fsum(d0.tolist()) / float(n_obs)
+        mx_d = float(np.max(np.abs(dev)))
+        if mx_d == 0.0:
+            continue
+        _, exp_d = math.frexp(mx_d)
+        dev_s = np.ldexp(dev, -exp_d)
+        nrm = math.sqrt(math.fsum((dev_s * dev_s).tolist()))
+        if nrm > 0.0 and math.isfinite(nrm):
+            z[:, j] = dev_s / nrm
+    corr = np.clip(z.T @ z, -1.0, 1.0)
+    corr = np.where(np.isfinite(corr), corr, 0.0)
+    np.fill_diagonal(corr, 1.0)
+    return corr
+
+
+def _sharpe_col_fp64(mat: np.ndarray) -> np.ndarray:
+    """Per-period Sharpe ratio per column with dyadic shift & compensated-sum accuracy."""
+    arr = np.asarray(mat, dtype=np.float64)
+    n_obs = int(arr.shape[0])
+    n_cols = int(arr.shape[1])
+    if n_obs < 2:
+        return np.zeros(n_cols, dtype=np.float64)
+    out = np.empty(n_cols, dtype=np.float64)
+    for j in range(n_cols):
+        out[j] = _sharpe_1d_fp64(arr[:, j])
+    return out
 
 
 def compute_cscv_pbo_fp64(
@@ -3366,10 +3719,11 @@ def evaluate_nine_robustness_protocols(
     def _ann_sr(r: np.ndarray) -> float:
         if r.size < 2:
             return 0.0
-        sd = float(np.std(r, ddof=1))
-        if sd <= 1e-12 or not math.isfinite(sd):
+        sr = _sharpe_1d_fp64(r)
+        if not math.isfinite(sr):
             return 0.0
-        return float(np.mean(r) / sd * math.sqrt(ppy))
+        val = sr * math.sqrt(ppy)
+        return float(val) if math.isfinite(val) else 0.0
 
     # Protocol 1: Walk-Forward Analysis (Q1..Q4)
     q_splits = np.array_split(np.arange(n_sess, dtype=np.int64), 4)
@@ -3426,8 +3780,7 @@ def evaluate_nine_robustness_protocols(
     eff_sr_1x = _ann_sr(net_1x) if base_sr_1x is None else base_sr_1x
     if seed_sharpes_1x is not None and len(seed_sharpes_1x) >= 2:
         ss = np.asarray([float(v) for v in seed_sharpes_1x], dtype=np.float64)
-        seed_mean = float(np.mean(ss))
-        seed_std = float(np.std(ss, ddof=1))
+        seed_mean, seed_std, _ = _safe_dyadic_mean_std_1d_fp64(ss, ddof=1)
         seed_cv = float(seed_std / max(abs(seed_mean), 1e-6))
     else:
         seed_mean = eff_sr_1x
@@ -5244,7 +5597,8 @@ class ThreeRungCampaignOrchestrator:
                 gbdt_leaf_embedding=g_leaf,
                 return_aux=False,
             )
-        assert isinstance(h_out, Tensor)
+        if not isinstance(h_out, Tensor):
+            raise TypeError(f"Expected Tensor h_out, got {type(h_out).__name__}")
         off_diff = float(torch.max(torch.abs(h_out - h_in)).item())
         checks.append(
             Rung1EngineeringCheckResult(
@@ -5655,7 +6009,8 @@ class ThreeRungCampaignOrchestrator:
             assert_canonical_family_or_b1_control(spec.family_id, allow_b1=(spec.bracket_id == 0))
             inputs_by_id[inp.arm_id] = inp
 
-        assert n_sess_common is not None
+        if n_sess_common is None:
+            raise ValueError("No arm inputs provided; n_sess_common is undefined")
         if req_all_b:
             missing = [aid for aid in self.registry.arm_ids if aid not in inputs_by_id]
             if missing:
@@ -5850,10 +6205,7 @@ class ThreeRungCampaignOrchestrator:
         b1_floor_crps = min(crps_by_arm["B1_ARM_A"], crps_by_arm["B1_ARM_B"])
 
         # 2. Exact K-Adjusted DSR (Conservative min(dsr_ls, dsr_blp) + SE-floored sr_std + Boot)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            corr = np.corrcoef(ret_1x_mat, rowvar=False)
-        corr = np.where(np.isfinite(corr), corr, 0.0)
-        np.fill_diagonal(corr, 1.0)
+        corr = _scale_safe_corrcoef_fp64(ret_1x_mat)
         k_eff = float(effective_trials_from_correlation(corr))
         if n_eval < k_honest:
             k_eff = min(float(k_honest), max(k_eff, float(k_honest) * (k_eff / float(n_eval))))
@@ -6154,7 +6506,8 @@ class ThreeRungCampaignOrchestrator:
                 # Stage-4 RL 6-Gate Kill Check (Bracket 4 vs RL-Arm A host across ALL exact seeds!)
                 if spec.is_stage4_rl_arm and spec.control_reference_arm_id in inputs_by_id:
                     ctrl_id = spec.control_reference_arm_id
-                    assert ctrl_id is not None
+                    if ctrl_id is None:
+                        raise RuntimeError(f"Missing control_reference_arm_id for {spec.arm_id!r}")
                     ctrl_inp = inputs_by_id[ctrl_id]
                     ctrl_crps = crps_by_arm[ctrl_id]
                     ctrl_s1 = per_arm_seed_sr1[ctrl_id]
@@ -6187,7 +6540,8 @@ class ThreeRungCampaignOrchestrator:
                     and spec.control_reference_arm_id in inputs_by_id
                 ):
                     ctrl_id = spec.control_reference_arm_id
-                    assert ctrl_id is not None
+                    if ctrl_id is None:
+                        raise RuntimeError(f"Missing control_reference_arm_id for {spec.arm_id!r}")
                     ctrl_sr2 = lo_sr2_by_arm[ctrl_id]
                     ctrl_crps = crps_by_arm[ctrl_id]
                     rel_crps_imp = 100.0 * (ctrl_crps - crps_arm) / max(abs(ctrl_crps), 1e-12)
@@ -6216,7 +6570,10 @@ class ThreeRungCampaignOrchestrator:
                 if spec.bracket_id == 3:
                     if spec.control_reference_arm_id in inputs_by_id:
                         ctrl_id = spec.control_reference_arm_id
-                        assert ctrl_id is not None
+                        if ctrl_id is None:
+                            raise RuntimeError(
+                                f"Missing control_reference_arm_id for {spec.arm_id!r}"
+                            )
                         ctrl_sr2 = lo_sr2_by_arm[ctrl_id]
                         ctrl_crps = crps_by_arm[ctrl_id]
                         crps_drift_pct = 100.0 * (crps_arm - ctrl_crps) / max(abs(ctrl_crps), 1e-12)
@@ -6251,7 +6608,8 @@ class ThreeRungCampaignOrchestrator:
                 # Bracket 5 OPT gate vs OPT-Arm B reference (using ctrl's own ppy!)
                 if spec.bracket_id == 5 and spec.control_reference_arm_id in inputs_by_id:
                     ctrl_id = spec.control_reference_arm_id
-                    assert ctrl_id is not None
+                    if ctrl_id is None:
+                        raise RuntimeError(f"Missing control_reference_arm_id for {spec.arm_id!r}")
                     ctrl_sr2 = lo_sr2_by_arm[ctrl_id]
                     ctrl_crps = crps_by_arm[ctrl_id]
                     if sr2_lo <= ctrl_sr2 or crps_arm >= ctrl_crps:

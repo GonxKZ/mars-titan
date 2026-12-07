@@ -346,8 +346,11 @@ def test_witness_1_asset_uid_15400_kf_vs_combousdt_and_golden_vectors() -> None:
 
 def test_witness_1_real_dataset_v14_complete_331_to_0_readonly() -> None:
     """Real read-only disk witness on dataset_v14_complete proving exact 331 -> 0 collisions."""
-    if not (DATASET_V14_ROOT / "store" / "US" / "century" / "manifest.json").is_file():
-        pytest.skip("dataset_v14_complete not mounted on disk")
+    if (
+        not (DATASET_V14_ROOT / "store" / "US" / "century" / "manifest.json").is_file()
+        or not (DATASET_V14_ROOT / "store" / "US" / "modern" / "manifest.json").is_file()
+    ):
+        pytest.skip("dataset_v14_complete legacy store/US/{century,modern} manifests not on disk")
     rep = audit_v14_century_crypto_collisions(
         DATASET_V14_ROOT, market="US", allow_uncertified_legacy_layout=True
     )
@@ -3045,8 +3048,7 @@ def test_pass3a_p01_market_independent_perp_only_uid_us_vs_cn() -> None:
     t0_ms = (
         int(
             (
-                dt.datetime(2023, 11, 21, 0, tzinfo=dt.UTC)
-                - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+                dt.datetime(2023, 11, 21, 0, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
             ).total_seconds()
         )
         * 1000
@@ -3154,8 +3156,7 @@ def test_prop_p01_market_independent_perp_only_uid(
     t0_ms = (
         int(
             (
-                dt.datetime(2023, 11, 20, 0, tzinfo=dt.UTC)
-                - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+                dt.datetime(2023, 11, 20, 0, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
             ).total_seconds()
         )
         * 1000
@@ -4359,8 +4360,7 @@ def test_pass4a_p01_fail_closed_empty_meta_and_disk_v11_spot_discovery(tmp_path:
     t0_ms = (
         int(
             (
-                dt.datetime(2023, 11, 22, 0, tzinfo=dt.UTC)
-                - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+                dt.datetime(2023, 11, 22, 0, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
             ).total_seconds()
         )
         * 1000
@@ -5256,8 +5256,7 @@ def test_pass5a_5a_p02_shared_canonical_perp_discovery_audit_matches_merger(
     t0_ms = (
         int(
             (
-                dt.datetime(2023, 11, 22, 0, tzinfo=dt.UTC)
-                - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+                dt.datetime(2023, 11, 22, 0, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
             ).total_seconds()
         )
         * 1000
@@ -5959,9 +5958,12 @@ def test_pass6a_5a_p02_and_6a_p01_strict_nonexistent_spot1d_and_shifted_audit(
     )
     assert rep.n_legacy_id_collisions == 2
     assert rep.n_v15_uid_collisions == 0
-    assert rep.crypto_uid_map[4] == build_crypto_asset_descriptor(
-        "BTCUSDT", listing_date_iso=UNKNOWN_LISTING_DATE_TOKEN, is_perp_only=False
-    ).asset_uid
+    assert (
+        rep.crypto_uid_map[4]
+        == build_crypto_asset_descriptor(
+            "BTCUSDT", listing_date_iso=UNKNOWN_LISTING_DATE_TOKEN, is_perp_only=False
+        ).asset_uid
+    )
     assert rep.crypto_uid_map[5] == 0x2BDB0035E7A527EF
 
 
@@ -7132,9 +7134,7 @@ def test_pass8a_p0_6a_p01_asset_uid_auditor_guards(tmp_path: Path) -> None:
     }
     mod_man_p.write_text(json.dumps(man_neg))
     with pytest.raises(ValueError, match="refusing ambiguous raw asset_id"):
-        audit_v14_century_crypto_collisions(
-            root, market="US", allow_missing_binance_sources=True
-        )
+        audit_v14_century_crypto_collisions(root, market="US", allow_missing_binance_sources=True)
 
     # 3. Missing asset_ids key on chunk with confirmed crypto rows MUST raise ValueError!
     man_no_aids = json.loads(json.dumps(man_orig))
@@ -7142,9 +7142,7 @@ def test_pass8a_p0_6a_p01_asset_uid_auditor_guards(tmp_path: Path) -> None:
     del man_no_aids["chunks"][0]["keys"]["asset_ids"]
     mod_man_p.write_text(json.dumps(man_no_aids))
     with pytest.raises(ValueError, match="asset_ids is missing"):
-        audit_v14_century_crypto_collisions(
-            root, market="US", allow_missing_binance_sources=True
-        )
+        audit_v14_century_crypto_collisions(root, market="US", allow_missing_binance_sources=True)
 
     # 4. Shape (1, 2) broadcast sidecar for 2 sessions MUST raise ValueError!
     man_bad_bc = json.loads(json.dumps(man_orig))
@@ -7154,9 +7152,7 @@ def test_pass8a_p0_6a_p01_asset_uid_auditor_guards(tmp_path: Path) -> None:
     np.save(cdir / "is_crypto__bcast.npy", np.array([[True, True]], dtype=np.bool_))
     mod_man_p.write_text(json.dumps(man_bad_bc))
     with pytest.raises(ValueError, match="must be \\(n_sessions,\\)"):
-        audit_v14_century_crypto_collisions(
-            root, market="US", allow_missing_binance_sources=True
-        )
+        audit_v14_century_crypto_collisions(root, market="US", allow_missing_binance_sources=True)
 
 
 def test_pass8a_p0_crypto_qv_bv_quarantine_and_equity_inf_vol(tmp_path: Path) -> None:
@@ -8120,11 +8116,15 @@ def test_pass9a_p0_equity_disk_stitch_parity_crypto_vol_and_gap(
     for j in range(128):
         tdir = prep_us / f"T{j:03d}"
         tdir.mkdir(parents=True)
-        sess_j = ["2023-05-01", "2023-05-03"] if (j % 2 == 0) else [
-            "2023-05-01",
-            "2023-05-02",
-            "2023-05-03",
-        ]
+        sess_j = (
+            ["2023-05-01", "2023-05-03"]
+            if (j % 2 == 0)
+            else [
+                "2023-05-01",
+                "2023-05-02",
+                "2023-05-03",
+            ]
+        )
         vols_j = [np.inf if (j == 0 and k == 0) else 1000.0 for k in range(len(sess_j))]
         pq.write_table(
             pa.table(
@@ -8250,11 +8250,18 @@ def test_pass9a_p0_contracts_mt15_corp_horizon_fredholm_registry(tmp_path: Path)
     tr_ok = np.ones((ep_us.size, 1), dtype=bool)
     with pytest.raises(TypeError, match="data_mode"):
         evaluate_per_asset_h1y_maturity(
-            cal_us, ep_us, tr_ok, allow_theoretical_survivor_clock=True, data_mode="0"  # type: ignore[arg-type]
+            cal_us,
+            ep_us,
+            tr_ok,
+            allow_theoretical_survivor_clock=True,
+            data_mode="0",  # type: ignore[arg-type]
         )
     with pytest.raises(TypeError, match="allow_theoretical_survivor_clock"):
         evaluate_per_asset_h1y_maturity(
-            cal_us, ep_us, tr_ok, allow_theoretical_survivor_clock="false"  # type: ignore[arg-type]
+            cal_us,
+            ep_us,
+            tr_ok,
+            allow_theoretical_survivor_clock="false",  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError, match="session_epochs_sha256"):
         evaluate_per_asset_h1y_maturity(
@@ -8693,13 +8700,13 @@ def test_pass10a_p0_p02_6ap01_fredholm_and_wiki_zero_overlap(tmp_path: Path) -> 
     wm1.close()
     with pytest.raises(TypeError, match="allow_missing_binance_sources"):
         audit_v14_century_crypto_collisions(
-            a_r, market="US", allow_missing_binance_sources="false"  # type: ignore[arg-type]
+            a_r,
+            market="US",
+            allow_missing_binance_sources="false",  # type: ignore[arg-type]
         )
     # dense_grid_slots_aligned=True WITHOUT counts MUST fail closed (never map aid=0 -> AAPL)!
     with pytest.raises(ValueError, match="refusing ambiguous raw asset_id"):
-        audit_v14_century_crypto_collisions(
-            a_r, market="US", allow_missing_binance_sources=True
-        )
+        audit_v14_century_crypto_collisions(a_r, market="US", allow_missing_binance_sources=True)
     # Explicit dense_grid_slots_aligned=False with (1,1,1) counts MUST NOT certify!
     mod_man_p = a_r / "store" / "US" / "modern" / "manifest.json"
     mm_d = json.loads(mod_man_p.read_text(encoding="utf-8"))
@@ -8711,9 +8718,7 @@ def test_pass10a_p0_p02_6ap01_fredholm_and_wiki_zero_overlap(tmp_path: Path) -> 
     }
     mod_man_p.write_text(json.dumps(mm_d), encoding="utf-8")
     with pytest.raises(ValueError, match="refusing ambiguous raw asset_id"):
-        audit_v14_century_crypto_collisions(
-            a_r, market="US", allow_missing_binance_sources=True
-        )
+        audit_v14_century_crypto_collisions(a_r, market="US", allow_missing_binance_sources=True)
 
     # P1-6 (9A-P1-3): CRYPTO_SPOT + CRYPTO_PERP same symbol/epoch compare independently & order-free
     d_sp = AssetDescriptor(
@@ -9001,7 +9006,9 @@ def test_pass10a_p1_mt15_indiff_corp_horizon_crypto_and_merge_retries(tmp_path: 
     ep_us = np.arange(15000, 19723, dtype=np.int64)
     with pytest.raises(TypeError, match="execution_clock"):
         build_shifted_h1y_pre2024_calendar(
-            ep_us, MarketId.US_EQ, execution_clock="NEXT_OPEN"  # type: ignore[arg-type]
+            ep_us,
+            MarketId.US_EQ,
+            execution_clock="NEXT_OPEN",  # type: ignore[arg-type]
         )
     ev_un = DelistingEvent(asset_uid=1, exchange="NYSE", last_traded_price=10.0)
     with pytest.raises(TypeError, match="fallback_unobserved_to_ruin"):
@@ -9737,9 +9744,9 @@ def test_pass11a_p1_3_and_p2_2_overlay_5_retry_and_pure_step5d_barrier(
             allow_dead_on_derivs=True,
             prune_old_generations=False,
         )
-        ov_cur = json.loads(
-            (r5 / "blocks" / "US" / "quant34_v2" / "manifest.json").read_text()
-        )["overlay_dir"]
+        ov_cur = json.loads((r5 / "blocks" / "US" / "quant34_v2" / "manifest.json").read_text())[
+            "overlay_dir"
+        ]
         seen_ovs.append(ov_cur)
         if attempt == 1:
             gen2_sentinel = r5 / "blocks" / "US" / "quant34_v2" / ov_cur / ".sentinel"
@@ -10015,6 +10022,3 @@ def test_prop_11a_prox_certification_and_capacity_wire_finiteness(
         assert cap.q_breakeven_wire == 0.0
     if cap.cap_kind_marg == CapKind.UNBOUNDED_ZERO_IMPACT:
         assert cap.q_marg_wire == 0.0
-
-
-

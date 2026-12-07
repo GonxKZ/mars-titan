@@ -19,9 +19,120 @@ namespace mars_titan::v15::rollout {
 namespace {
 
 inline constexpr double FEMTO_SCALE_F64 = 1'000'000'000'000'000.0; // Exact in IEEE-754 double (< 2^53)
-inline constexpr double PRICE_SCALE_F64 = 1'000'000'000.0;
-inline constexpr double QTY_SCALE_F64 = 1'000'000.0;
 inline constexpr double MAX_SAFE_QTY_MICRO_F64 = 4'500'000'000'000'000.0; // < 2^52 (exact integer double)
+
+struct PartAssetEntry {
+    uint64_t key;
+    uint32_t idx;
+};
+
+// Compensated double-double accumulator (Knuth TwoSum + exact std::fma TwoProd).
+// Requires `-fno-fast-math -ffp-contract=off` for cross-ISA IEEE-754 determinism.
+struct DD64 {
+    double hi = 0.0;
+    double lo = 0.0;
+
+    inline void add(double b) noexcept {
+        const double s = hi + b;
+        const double bb = s - hi;
+        const double err = (hi - (s - bb)) + (b - bb);
+        const double t = lo + err;
+        const double nh = s + t;
+        lo = t - (nh - s);
+        hi = nh;
+    }
+
+    inline void add_prod(double a, double b) noexcept {
+        const double p = a * b;
+        const double e = std::fma(a, b, -p);
+        add(p);
+        add(e);
+    }
+
+    inline double to_double() const noexcept { return hi + lo; }
+};
+
+inline bool dd64_dot_checked(double bias, const double *feat, const double *pw, uint32_t n_feat,
+                             double &out) noexcept {
+    if (!std::isfinite(bias)) {
+        return false;
+    }
+    int max_exp = 0;
+    bool have_nz = (bias != 0.0);
+    if (have_nz) {
+        std::frexp(bias, &max_exp);
+    }
+    for (uint32_t f = 0U; f < n_feat; ++f) {
+        const double xf = feat[f];
+        const double wf = pw[f];
+        if (!std::isfinite(xf) || !std::isfinite(wf)) {
+            return false;
+        }
+        if (xf != 0.0 && wf != 0.0) {
+            int ex = 0;
+            int ew = 0;
+            std::frexp(xf, &ex);
+            std::frexp(wf, &ew);
+            const int pe = ex + ew;
+            if (!have_nz || pe > max_exp) {
+                max_exp = pe;
+                have_nz = true;
+            }
+        }
+    }
+    if (!have_nz) {
+        out = 0.0;
+        return true;
+    }
+    // Dyadic prescale only when products approach overflow/underflow boundaries.
+    if (max_exp <= 900 && max_exp >= -900) {
+        DD64 acc{};
+        acc.add(bias);
+        for (uint32_t f = 0U; f < n_feat; ++f) {
+            acc.add_prod(feat[f], pw[f]);
+        }
+        const double val = acc.to_double();
+        if (!std::isfinite(val)) {
+            return false;
+        }
+        out = val;
+        return true;
+    }
+    const int half_shift = max_exp / 2;
+    const int total_shift = 2 * half_shift;
+    DD64 acc{};
+    acc.add(std::ldexp(bias, -total_shift));
+    for (uint32_t f = 0U; f < n_feat; ++f) {
+        const double xf = feat[f];
+        const double wf = pw[f];
+        if (xf == 0.0 || wf == 0.0) {
+            continue;
+        }
+        int ex = 0;
+        int ew = 0;
+        const double mx = std::frexp(xf, &ex);
+        const double mw = std::frexp(wf, &ew);
+        const int rel_exp = (ex + ew) - total_shift;
+        const int sx = rel_exp / 2;
+        const int sw = rel_exp - sx;
+        acc.add_prod(std::ldexp(mx, sx), std::ldexp(mw, sw));
+    }
+    const double val = std::ldexp(acc.to_double(), total_shift);
+    if (!std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+inline bool is_all_zero_bytes(const uint8_t *buf, std::size_t n) noexcept {
+    for (std::size_t i = 0U; i < n; ++i) {
+        if (buf[i] != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct BufferSpan {
     const void *ptr;
@@ -104,14 +215,15 @@ inline int32_t compute_causal_nav_i128(const std::vector<V15AssetStateV3> &cur_a
     return V15_SIM_OK;
 }
 
-// P0-1 + P0-2: Strictly causal weight/linear policy sizing & (market_id, fm8_pid) FM-8 isolation.
+// P0-1 + P0-2 + S1-P0-06 + S1-P1-16: Strictly causal weight/linear policy sizing & FM-8 isolation.
+// Zero heap allocations inside noexcept (caller pre-sizes work_weights, work_orig_weights, work_parts to N).
 inline int32_t apply_causal_policy_actions(
     uint32_t world_idx, uint32_t step_t, uint32_t n_steps, uint32_t n_assets,
     int64_t decision_ts_ns, int64_t open_ts_ns, const V15RolloutWorldConfig &wcfg,
     const V15RolloutPolicyViews &pol, const std::vector<V15AssetStateV3> &cur_assets,
     const V15AccountStateV3 &cur_acc, std::vector<V15BarInputV3> &step_bars,
-    std::vector<double> &work_weights, std::vector<uint64_t> &work_part_keys,
-    std::vector<uint64_t> &distinct_parts) noexcept {
+    std::vector<double> &work_weights, std::vector<double> &work_orig_weights,
+    std::vector<PartAssetEntry> &work_parts) noexcept {
     const double max_w = wcfg.max_abs_weight_f64;
     const double gross_cap = wcfg.gross_leverage_cap_f64;
     const bool open_avail = (open_ts_ns <= decision_ts_ns);
@@ -150,12 +262,8 @@ inline int32_t apply_causal_policy_actions(
         for (uint32_t i = 0U; i < n_assets; ++i) {
             const double *feat =
                 pol.features_f64 + feat_step_base + static_cast<std::size_t>(i) * f_stride;
-            double acc = bias;
-            for (uint32_t f = 0U; f < n_feat; ++f) {
-                const double prod = feat[f] * pw[f];
-                acc = acc + prod;
-            }
-            if (!std::isfinite(acc)) {
+            double acc = 0.0;
+            if (!dd64_dot_checked(bias, feat, pw, n_feat, acc)) {
                 return V15_ROLLOUT_NONFINITE_INPUT;
             }
             if (pol.use_softsign != 0U) {
@@ -170,47 +278,136 @@ inline int32_t apply_causal_policy_actions(
         }
     }
 
-    // P0-2: Strict FM-8 per-(market_id, partition_id) L1 gross leverage cap (defense-in-depth!).
+    // P0-2 + S1-P0-06 + S1-P1-16: Strict FM-8 per-(market_id, partition_id) L1 gross leverage cap.
+    // Supports arbitrarily many partitions (all 9+ canonical FM-8 IDs) in O(N log N) with zero allocs.
     if (gross_cap > 0.0) {
-        distinct_parts.clear();
         const std::size_t part_base =
             static_cast<std::size_t>(world_idx) * static_cast<std::size_t>(n_assets);
+        bool all_same = true;
+        uint64_t first_key = 0ULL;
         for (uint32_t i = 0U; i < n_assets; ++i) {
             const int32_t pid = (pol.fm8_partition_ids != nullptr)
                                     ? pol.fm8_partition_ids[part_base + i]
                                     : static_cast<int32_t>(cur_assets[i].market_id);
             const uint64_t pkey = (static_cast<uint64_t>(cur_assets[i].market_id) << 32U) |
                                   static_cast<uint64_t>(static_cast<uint32_t>(pid));
-            work_part_keys[i] = pkey;
-            bool seen = false;
-            for (const uint64_t existing : distinct_parts) {
-                if (existing == pkey) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                distinct_parts.push_back(pkey);
+            work_parts[i] = PartAssetEntry{pkey, i};
+            if (i == 0U) {
+                first_key = pkey;
+            } else if (pkey != first_key) {
+                all_same = false;
             }
         }
-        for (const uint64_t pkey : distinct_parts) {
-            double gross = 0.0;
-            for (uint32_t i = 0U; i < n_assets; ++i) {
-                if (work_part_keys[i] == pkey) {
-                    gross = gross + std::fabs(work_weights[i]);
+        if (!all_same) {
+            std::sort(work_parts.begin(), work_parts.begin() + static_cast<std::ptrdiff_t>(n_assets),
+                      [](const PartAssetEntry &a, const PartAssetEntry &b) noexcept {
+                          if (a.key != b.key) {
+                              return a.key < b.key;
+                          }
+                          return a.idx < b.idx;
+                      });
+        }
+        uint32_t run_lo = 0U;
+        while (run_lo < n_assets) {
+            const uint64_t pkey = work_parts[run_lo].key;
+            uint32_t run_hi = run_lo + 1U;
+            while (run_hi < n_assets && work_parts[run_hi].key == pkey) {
+                ++run_hi;
+            }
+            double max_abs_w = 0.0;
+            for (uint32_t r = run_lo; r < run_hi; ++r) {
+                const double aw = std::fabs(work_weights[work_parts[r].idx]);
+                if (!std::isfinite(aw)) {
+                    return V15_ROLLOUT_NONFINITE_INPUT;
+                }
+                if (aw > max_abs_w) {
+                    max_abs_w = aw;
                 }
             }
-            if (!std::isfinite(gross)) {
-                return V15_ROLLOUT_NONFINITE_INPUT;
-            }
-            if (gross > gross_cap) {
-                const double scale = gross_cap / gross;
-                for (uint32_t i = 0U; i < n_assets; ++i) {
-                    if (work_part_keys[i] == pkey) {
-                        work_weights[i] = work_weights[i] * scale;
+            if (max_abs_w > 0.0) {
+                int w_exp = 0;
+                std::frexp(max_abs_w, &w_exp);
+                if (w_exp > 900 || w_exp < -900) {
+                    // CN-P2-06: Exact 0-ULP dyadic prescaling prevents gross_dd overflow/underflow
+                    // (e.g. w = [1e308, 1e308], max_w = 1e308, gross_cap = 1.0 -> [0.5, 0.5]).
+                    DD64 gross_s_dd{};
+                    for (uint32_t r = run_lo; r < run_hi; ++r) {
+                        const uint32_t idx = work_parts[r].idx;
+                        gross_s_dd.add(std::ldexp(std::fabs(work_weights[idx]), -w_exp));
+                    }
+                    const double gross_s = gross_s_dd.to_double();
+                    if (!std::isfinite(gross_s) || gross_s <= 0.0) {
+                        return V15_ROLLOUT_NONFINITE_INPUT;
+                    }
+                    int gs_exp = 0;
+                    const double gs_m = std::frexp(gross_s, &gs_exp);
+                    int cap_exp = 0;
+                    const double cap_m = std::frexp(gross_cap, &cap_exp);
+                    const int gross_tot_exp = gs_exp + w_exp;
+                    const bool exceeds =
+                        (gross_cap <= 0.0) || (gross_tot_exp > cap_exp) ||
+                        (gross_tot_exp == cap_exp && gs_m > cap_m);
+                    if (exceeds) {
+                        if (gross_cap <= 0.0) {
+                            for (uint32_t r = run_lo; r < run_hi; ++r) {
+                                work_weights[work_parts[r].idx] = 0.0;
+                            }
+                        } else {
+                            for (uint32_t r = run_lo; r < run_hi; ++r) {
+                                const uint32_t idx = work_parts[r].idx;
+                                work_orig_weights[idx] = std::ldexp(work_weights[idx], -w_exp);
+                            }
+                            double sw_m = cap_m / gs_m;
+                            const int sw_exp = cap_exp - gs_exp;
+                            for (int adj = 0; adj < 8; ++adj) {
+                                DD64 scaled_s_dd{};
+                                for (uint32_t r = run_lo; r < run_hi; ++r) {
+                                    const uint32_t idx = work_parts[r].idx;
+                                    const double sw =
+                                        std::ldexp(work_orig_weights[idx] * sw_m, sw_exp);
+                                    work_weights[idx] = sw;
+                                    scaled_s_dd.add(std::ldexp(std::fabs(sw), -cap_exp));
+                                }
+                                if (scaled_s_dd.to_double() <= cap_m || sw_m <= 0.0) {
+                                    break;
+                                }
+                                sw_m = std::nextafter(sw_m, 0.0);
+                            }
+                        }
+                    }
+                } else {
+                    DD64 gross_dd{};
+                    for (uint32_t r = run_lo; r < run_hi; ++r) {
+                        const uint32_t idx = work_parts[r].idx;
+                        gross_dd.add(std::fabs(work_weights[idx]));
+                    }
+                    const double gross = gross_dd.to_double();
+                    if (!std::isfinite(gross)) {
+                        return V15_ROLLOUT_NONFINITE_INPUT;
+                    }
+                    if (gross > gross_cap) {
+                        for (uint32_t r = run_lo; r < run_hi; ++r) {
+                            const uint32_t idx = work_parts[r].idx;
+                            work_orig_weights[idx] = work_weights[idx];
+                        }
+                        double scale = gross_cap / gross;
+                        for (int adj = 0; adj < 8; ++adj) {
+                            DD64 scaled_dd{};
+                            for (uint32_t r = run_lo; r < run_hi; ++r) {
+                                const uint32_t idx = work_parts[r].idx;
+                                const double sw = work_orig_weights[idx] * scale;
+                                work_weights[idx] = sw;
+                                scaled_dd.add(std::fabs(sw));
+                            }
+                            if (scaled_dd.to_double() <= gross_cap || scale <= 0.0) {
+                                break;
+                            }
+                            scale = std::nextafter(scale, 0.0);
+                        }
                     }
                 }
             }
+            run_lo = run_hi;
         }
     }
 
@@ -241,10 +438,16 @@ inline int32_t apply_causal_policy_actions(
             continue;
         }
         int64_t target_qty_micro = 0LL;
-        if (causal_nav_f64 > 0.0) {
-            const double sizing_px_f64 = static_cast<double>(sizing_px_i64) / PRICE_SCALE_F64;
-            const double target_notional = work_weights[i] * causal_nav_f64;
-            const double target_qty_f64 = (target_notional / sizing_px_f64) * QTY_SCALE_F64;
+        if (causal_nav_i128 > 0) {
+            // S1-P1-16: Exact algebraic cancellation (1e-15 / 1e-9) * 1e6 == 1.0 using __int128 div.
+            const u128 nav_u = static_cast<u128>(causal_nav_i128);
+            const u128 px_u = static_cast<u128>(sizing_px_i64);
+            const u128 q_u = nav_u / px_u;
+            const u128 r_u = nav_u % px_u;
+            const double shares_per_unit_w =
+                static_cast<double>(q_u) +
+                static_cast<double>(r_u) / static_cast<double>(sizing_px_i64);
+            const double target_qty_f64 = work_weights[i] * shares_per_unit_w;
             if (!std::isfinite(target_qty_f64) ||
                 std::fabs(target_qty_f64) > MAX_SAFE_QTY_MICRO_F64) {
                 return V15_SIM_ARITH_OVERFLOW;
@@ -350,10 +553,11 @@ int32_t v15_rollout_soa_execute(
     const uint32_t B = params->n_worlds;
     const uint32_t T = params->n_steps;
     const uint32_t N = params->n_assets;
-    // P0-3: Reject unbounded num_threads (prevents signed wraparound & libgomp pthread SIGSEGV!)
+    // P0-3 + S1-P1-16: Reject unbounded num_threads & non-zero reserved wire padding!
     if (B == 0U || T == 0U || N == 0U || params->num_threads > V15_ROLLOUT_MAX_THREADS ||
         params->shared_clocks > 1U || params->shared_bars > 1U ||
-        params->per_world_actions > 1U || params->book_update_last_ts > 1U) {
+        params->per_world_actions > 1U || params->book_update_last_ts > 1U ||
+        !is_all_zero_bytes(params->reserved, sizeof(params->reserved))) {
         return V15_SIM_INVALID_ARGUMENT;
     }
 
@@ -437,7 +641,8 @@ int32_t v15_rollout_soa_execute(
             !is_aligned_ptr(policy->fm8_partition_ids, alignof(int32_t))) {
             return V15_ROLLOUT_MISALIGNED_POINTER;
         }
-        if (policy->use_softsign > 1U || policy->shared_features > 1U) {
+        if (policy->use_softsign > 1U || policy->shared_features > 1U ||
+            !is_all_zero_bytes(policy->reserved, sizeof(policy->reserved))) {
             return V15_SIM_INVALID_ARGUMENT;
         }
         if (policy->n_features > 0U) {
@@ -868,12 +1073,12 @@ int32_t v15_rollout_soa_execute(
             }
 
             std::vector<double> work_weights;
-            std::vector<uint64_t> work_part_keys;
-            std::vector<uint64_t> distinct_parts;
+            std::vector<double> work_orig_weights;
+            std::vector<PartAssetEntry> work_parts;
             if (wcfg.action_mode != V15_ROLLOUT_ACTION_DIRECT_QTY_MICRO) {
                 work_weights.resize(N);
-                work_part_keys.resize(N);
-                distinct_parts.reserve(8U);
+                work_orig_weights.resize(N);
+                work_parts.resize(N);
             }
 
             V15AccountStateV3 cur_acc = initial_accounts[w];
@@ -964,7 +1169,7 @@ int32_t v15_rollout_soa_execute(
                 if (wcfg.action_mode != V15_ROLLOUT_ACTION_DIRECT_QTY_MICRO) {
                     const int32_t pol_st = apply_causal_policy_actions(
                         w, t, T, N, cfg.decision_ts_ns, cfg.open_ts_ns, wcfg, *policy, cur_assets,
-                        cur_acc, step_bars, work_weights, work_part_keys, distinct_parts);
+                        cur_acc, step_bars, work_weights, work_orig_weights, work_parts);
                     if (pol_st != V15_SIM_OK) {
                         w_status = pol_st;
                         break;
@@ -992,6 +1197,7 @@ int32_t v15_rollout_soa_execute(
                         bk.ask_qty_i64[0] = bars->book_top_ask_qty_i64[bi];
                         if (params->book_update_last_ts != 0U) {
                             bk.last_ts_ns = cfg.open_ts_ns;
+                            bk.has_committed_ts = 1U;
                         } else if (was_unset) {
                             bk.last_ts_ns = std::numeric_limits<int64_t>::min();
                         }

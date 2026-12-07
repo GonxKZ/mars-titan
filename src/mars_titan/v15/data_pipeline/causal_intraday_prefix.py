@@ -234,9 +234,7 @@ def build_causal_intraday_traj_v15_8ch(
     total_bars = int(counts_i.sum())
     out_dtype = np.float64 if return_fp64 else np.float32
     feats = np.zeros((total_bars, len(TRAJ_CAUSAL_FEATURES_8)), dtype=out_dtype)
-    pres = np.full(
-        (total_bars, len(TRAJ_CAUSAL_FEATURES_8)), int(EraTag.FRESH), dtype=np.int8
-    )
+    pres = np.full((total_bars, len(TRAJ_CAUSAL_FEATURES_8)), int(EraTag.FRESH), dtype=np.int8)
     reason = np.full(
         (total_bars, len(TRAJ_CAUSAL_FEATURES_8)), int(LabelAbsentReason.OK), dtype=np.uint8
     )
@@ -426,9 +424,7 @@ def build_causal_intraday_traj_v15_8ch(
                 no_prior_scale = ~np.isfinite(sc_arr)
             sc_ok = ofi_fin & np.isfinite(sc_arr) & (sc_arr > 0.0)
             safe_sc = np.where(sc_ok, sc_arr, 1.0)
-            ch7_cofi = _safe_clip_fp64(
-                np.where(sc_ok, signed_rt / safe_sc, 0.0), -4.0, 4.0
-            )
+            ch7_cofi = _safe_clip_fp64(np.where(sc_ok, signed_rt / safe_sc, 0.0), -4.0, 4.0)
             miss_ofi = (~ofi_fin) | no_prior_scale
             zero_sc = ofi_fin & (~no_prior_scale) & (~sc_ok)
             pres[miss_ofi, 7] = int(EraTag.STALE_PIT)
@@ -673,7 +669,19 @@ def run_gate_a_positive_control_detector(
     counts = np.array([n_slices], dtype=np.int64)
     base_o = np.linspace(100.0, 100.0 + 0.1 * (n_slices - 1), n_slices, dtype=np.float64)
     canonical_13 = [
-        0.15, -0.10, 0.25, -0.05, 0.30, 0.10, -0.20, 0.05, -0.15, 0.20, -0.10, 0.15, 0.10
+        0.15,
+        -0.10,
+        0.25,
+        -0.05,
+        0.30,
+        0.10,
+        -0.20,
+        0.05,
+        -0.15,
+        0.20,
+        -0.10,
+        0.15,
+        0.10,
     ]
     if n_slices <= len(canonical_13):
         offsets = np.array(canonical_13[:n_slices], dtype=np.float64)

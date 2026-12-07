@@ -168,11 +168,63 @@ def _save_worker_cache_json_gz(cp: Path, cache_key: str, res: dict[str, Any]) ->
         },
     }
     _ensure_secure_cache_dir(cp.parent)
-    tmp_cp = cp.with_name(f".{cp.name}.{os.getpid()}.tmp")
-    with gzip.open(tmp_cp, "wt", encoding="utf-8", compresslevel=4) as fh:
-        json.dump(payload, fh, separators=(",", ":"))
-    os.chmod(tmp_cp, 0o600)
-    os.replace(tmp_cp, cp)
+    raw_json = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    gz_bytes = gzip.compress(raw_json, compresslevel=4, mtime=0)
+    _write_bytes_atomic(cp, gz_bytes)
+
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _sha256_path(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> str:
+    """Atomically write bytes (`O_EXCL|O_NOFOLLOW`, UUID temp, fsync, pre-replace SHA)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+    expected_sha = hashlib.sha256(data).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if _sha256_path(tmp) != expected_sha:
+            raise OSError(f"Pre-replace SHA-256 verification failed for {tmp}")
+        if path.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return expected_sha
+
+
+def _reject_json_nonfinite(tok: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {tok!r}")
 
 
 def _load_worker_cache_json_gz(cp: Path, expected_key: str) -> dict[str, Any] | None:
@@ -183,7 +235,7 @@ def _load_worker_cache_json_gz(cp: Path, expected_key: str) -> dict[str, Any] | 
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
         raise PermissionError(f"Refusing untrusted cache file: {cp}")
     with gzip.open(cp, "rt", encoding="utf-8") as fh:
-        raw = json.load(fh)
+        raw = json.loads(fh.read(), parse_constant=_reject_json_nonfinite)
     if not isinstance(raw, dict) or raw.get("cache_key") != expected_key:
         return None
     day_slot_tod = {(int(r[0]), int(r[1])): [float(x) for x in r[2]] for r in raw["day_slot_tod"]}
@@ -281,7 +333,8 @@ def _load_prior_year_causal_cohort(
                         df["dv"] = df["close"].astype(np.float64) * df["volume"].astype(np.float64)
                         top = df.groupby("ticker")["dv"].sum().nlargest(top_k).index.tolist()
                         return frozenset(str(x) for x in top)
-                except Exception:
+                except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
+                    _log(f"WARN: failed reading pre-2000 daily cohort {p_daily}: {exc}")
                     return None
     elif market == "CN":
         if prev_yr >= 2006:
@@ -301,7 +354,8 @@ def _load_prior_year_causal_cohort(
                 )
                 top = df.groupby("ticker")["dv"].sum().nlargest(top_k).index.tolist()
                 return frozenset(str(x) for x in top)
-            except Exception:
+            except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
+                _log(f"WARN: failed reading prior-year cohort {p}: {exc}")
                 continue
     return None
 
@@ -1319,7 +1373,7 @@ def _finalize_manifest_exact_bytes(
     all_artifact_hashes: dict[str, dict[str, Any]] = {}
     bytes_excl = 0
     for p in sorted(out_root.rglob("*")):
-        if not p.is_file() or p.resolve() == man_res:
+        if p.is_symlink() or not p.is_file() or p.resolve() == man_res:
             continue
         rel_p = p.relative_to(out_root).as_posix()
         sz_p = int(p.stat().st_size)
@@ -1328,7 +1382,11 @@ def _finalize_manifest_exact_bytes(
             "sha256": sha256_file(p),
         }
         bytes_excl += sz_p
-    assert sum(int(v["size_bytes"]) for v in all_artifact_hashes.values()) == bytes_excl
+    summed_bytes = sum(int(v["size_bytes"]) for v in all_artifact_hashes.values())
+    if summed_bytes != bytes_excl:
+        raise RuntimeError(
+            f"Manifest artifact size mismatch: summed={summed_bytes} != bytes_excl={bytes_excl}"
+        )
     master_manifest["all_artifact_hashes"] = all_artifact_hashes
     master_manifest["total_bytes_excluding_manifest"] = bytes_excl
     master_manifest["disk_budget"]["total_bytes_excluding_manifest"] = bytes_excl
@@ -1350,6 +1408,11 @@ def _finalize_manifest_exact_bytes(
     else:
         final_sha = write_json_atomic(man_path, master_manifest)
         final_bytes = bytes_excl + int(man_path.stat().st_size)
+        if master_manifest.get("total_written_bytes") != final_bytes:
+            raise RuntimeError(
+                f"Manifest fixed-point byte size failed to converge after 5 iterations: "
+                f"recorded={master_manifest.get('total_written_bytes')} != actual={final_bytes}"
+            )
 
     if final_bytes >= HARD_MAX_WRITTEN_BYTES:
         raise RuntimeError(
@@ -1667,10 +1730,7 @@ def _generate_markdown_report(
         ]
     )
 
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
-    tmp.write_text("\n".join(lines), encoding="utf-8")
-    os.replace(tmp, report_path)
+    _write_bytes_atomic(report_path, "\n".join(lines).encode("utf-8"))
 
 
 def _atomic_promote_staged_modes(out_root: Path, stage_dir: Path, run_id: str) -> None:
@@ -1875,8 +1935,8 @@ def _run_rescue_pipeline_staged(
             try:
                 sym_col = pq.read_table(arc["path"], columns=["symbol"])["symbol"]
                 crypto_syms_all.update(str(s).strip().upper() for s in set(sym_col.to_pylist()))
-            except Exception:
-                pass
+            except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
+                _log(f"WARN: failed reading crypto symbol column from {arc['path']}: {exc}")
     perp_only_symbols = discover_binance_um_perp_only_symbols(
         crypto_syms_all,
         binance_vision_dir=bv_dir if bv_dir.is_dir() else None,
@@ -2876,7 +2936,9 @@ def refresh_canonical_uids_and_crypto(
     if not man_path.is_file():
         raise FileNotFoundError(f"Cannot refresh UIDs before initial full rescue: {man_path}")
 
-    prev_manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    prev_manifest = json.loads(
+        man_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+    )
     disk_before = shutil.disk_usage("/")
     master_uid_index = load_canonical_asset_uid_master_epochs(state_root, mode_a_only=True)
     catalog = discover_intraday_archives(

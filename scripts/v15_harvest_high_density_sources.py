@@ -25,12 +25,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -67,23 +69,63 @@ def _log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
-def _write_json_atomic(path: Path, payload: Any) -> str:
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _write_text_atomic(path: Path, text: str) -> str:
+    """Atomically write UTF-8 text (`O_EXCL|O_NOFOLLOW`, UUID temp, fsync, pre-replace SHA)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+    data = text.encode("utf-8")
+    expected_sha = hashlib.sha256(data).hexdigest()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if sha256_file(tmp) != expected_sha:
+            raise OSError(f"Pre-replace SHA-256 verification failed for {tmp}")
+        if path.is_symlink():
+            raise PermissionError(f"Refusing to overwrite symlink destination: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return expected_sha
+
+
+def _write_json_atomic(path: Path, payload: Any) -> str:
+    text = (
+        json.dumps(
+            payload, ensure_ascii=False, indent=2, sort_keys=True, default=str, allow_nan=False
+        )
+        + "\n"
     )
-    os.replace(tmp, path)
-    return sha256_file(path)
+    return _write_text_atomic(path, text)
 
 
 def _write_json_with_sha256_sidecar(path: Path, payload: Any) -> str:
     digest = _write_json_atomic(path, payload)
     sidecar = path.with_suffix(".sha256")
-    tmp_s = sidecar.with_name(f".{sidecar.name}.{os.getpid()}.tmp")
-    tmp_s.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    os.replace(tmp_s, sidecar)
+    _write_text_atomic(sidecar, f"{digest}  {path.name}\n")
     return digest
 
 
@@ -99,7 +141,7 @@ def _dir_du_sb_bytes(root: Path) -> int:
     """Measure exact apparent on-disk footprint via ``du -sb`` (matches POSIX audit check)."""
     try:
         proc = subprocess.run(
-            ["du", "-sb", str(root)],
+            ["du", "-sb", "--", str(root)],
             capture_output=True,
             text=True,
             check=True,
@@ -747,10 +789,7 @@ def run_high_density_harvest(
             regular_file_bytes=regular_file_bytes,
             elapsed_sec=elapsed,
         )
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_rep = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
-        tmp_rep.write_text(report_md, encoding="utf-8")
-        os.replace(tmp_rep, report_path)
+        _write_text_atomic(report_path, report_md)
 
         _log(
             f"HARVEST COMPLETE in {elapsed:.1f}s! "

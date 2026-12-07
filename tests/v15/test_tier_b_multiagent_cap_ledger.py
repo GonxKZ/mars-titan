@@ -121,7 +121,9 @@ from mars_titan.v15.tier_b.preopen_audit_ledger import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CANONICAL_500STEP_SHA256 = "f6759ab2e8e0b29d15883f2cb53d297cd3d17bf8c28e9ca5ef5a41528a447b1b"
+# Updated after S1-P1-15 (unbiased Lemire Philox jitter) + S1-P2-13 (SHA-256 presence bytes);
+# 0-bit verified across C++20 -O3, C++20 UBSan, and Python step_multiagent_py (500 steps).
+CANONICAL_500STEP_SHA256 = "2a999bfca585052551b879db76c549da6f5b6f5aade04acb818f98be02d12456"
 
 
 # ---------------------------------------------------------------------------

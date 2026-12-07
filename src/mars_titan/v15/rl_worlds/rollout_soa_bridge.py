@@ -217,9 +217,17 @@ class CTypesRolloutAbiLayout(ct.Structure):
     ]
 
 
-assert ct.sizeof(CTypesRolloutWorldConfig) == 64 and ct.alignment(CTypesRolloutWorldConfig) == 8
-assert ct.sizeof(CTypesRolloutExecParams) == 24 and ct.alignment(CTypesRolloutExecParams) == 4
-assert ct.sizeof(CTypesRolloutAbiLayout) == 72 and ct.alignment(CTypesRolloutAbiLayout) == 4
+for _abi_cls, _exp_sz, _exp_al in (
+    (CTypesRolloutWorldConfig, 64, 8),
+    (CTypesRolloutExecParams, 24, 4),
+    (CTypesRolloutAbiLayout, 72, 4),
+):
+    if ct.sizeof(_abi_cls) != _exp_sz or ct.alignment(_abi_cls) != _exp_al:
+        raise RuntimeError(
+            f"C ABI layout mismatch for {_abi_cls.__name__}: "
+            f"sizeof={ct.sizeof(_abi_cls)} (expected {_exp_sz}), "
+            f"align={ct.alignment(_abi_cls)} (expected {_exp_al})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -248,22 +256,25 @@ def _is_torch_tensor(obj: Any) -> bool:
 
 
 def _require_strict_int(val: Any, name: str) -> int:
-    """Reject bool/float/non-integer scalars fail-closed before C ABI packing."""
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+    """Reject bool/timedelta64/datetime64/float/non-int scalars fail-closed before C packing."""
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+        val, (int, np.integer)
+    ):
         raise TypeError(
-            f"{name} must be an exact integer (not bool/float), got {type(val).__name__}"
+            f"{name} must be an exact integer (not bool/float/timedelta64), "
+            f"got {type(val).__name__}"
         )
     return int(val)
 
 
 def _validate_ieee_scalar_f64(val: Any, name: str, *, allow_negative: bool = False) -> float:
-    """Validate pure IEEE FP32/FP64/int real scalar (#1934), rejecting bool/sub-FP32/non-finite."""
+    """Validate pure IEEE FP32/FP64/int real scalar (#1934), rejecting bool/timedelta64/sub-FP32."""
     if _is_torch_tensor(val):
         raise TypeError(
             f"{name} violates strict IEEE FP32/FP64 scalar policy (#1934): "
             f"got torch.Tensor(dtype={val.dtype})"
         )
-    if isinstance(val, (bool, np.bool_)) or (
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)) or (
         isinstance(val, np.floating) and val.dtype not in _ALLOWED_NP_FLOAT_DTYPES
     ):
         raise TypeError(
@@ -271,7 +282,12 @@ def _validate_ieee_scalar_f64(val: Any, name: str, *, allow_negative: bool = Fal
         )
     if not isinstance(val, (int, float, np.floating, np.integer)):
         raise TypeError(f"{name} must be a real scalar, got {type(val).__name__}")
-    fv = float(val)
+    try:
+        fv = float(val)
+    except OverflowError:
+        bit_len = val.bit_length() if isinstance(val, int) else -1
+        desc = f"<int bit_length={bit_len}>" if bit_len > 128 else repr(val)
+        raise ValueError(f"{name} overflows IEEE binary64 float, got {desc}") from None
     if not math.isfinite(fv) or (not allow_negative and fv < 0.0):
         bound_desc = "finite" if allow_negative else "finite >= 0"
         raise ValueError(f"{name} must be {bound_desc}, got {val!r}")
@@ -335,6 +351,8 @@ def _coerce_ieee_float64_array(
         if arr.device.type != "cpu":
             raise ValueError(f"{name} must reside on CPU for zero-copy C++20 SoA, got {arr.device}")
         np_arr = arr.detach().numpy()
+    elif isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     elif isinstance(arr, np.ndarray):
         if arr.dtype not in _ALLOWED_NP_FLOAT_DTYPES:
             raise TypeError(
@@ -374,8 +392,10 @@ def _coerce_exact_int_array(
         if arr.device.type != "cpu":
             raise ValueError(f"{name} must reside on CPU for zero-copy C++20 SoA, got {arr.device}")
         np_arr = arr.detach().numpy()
+    elif isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     elif isinstance(arr, np.ndarray):
-        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype.kind not in ("i", "u"):
             raise TypeError(f"{name} requires exact integer dtype {target_dtype}, got {arr.dtype}")
         np_arr = arr
     else:
@@ -971,10 +991,10 @@ class WorldStepperV3SoA:
         # Normalize opening mark prices (strict int64, supports 1D/2D ndarray & sequences!)
         per_world_marks: list[list[int] | None] = [None] * b_count
         if initial_mark_prices_i64 is not None:
+            if isinstance(initial_mark_prices_i64, np.ma.MaskedArray):
+                raise TypeError("initial_mark_prices_i64 must not be a numpy.ma.MaskedArray")
             if isinstance(initial_mark_prices_i64, np.ndarray):
-                if initial_mark_prices_i64.dtype == np.bool_ or not np.issubdtype(
-                    initial_mark_prices_i64.dtype, np.integer
-                ):
+                if initial_mark_prices_i64.dtype.kind not in ("i", "u"):
                     raise TypeError(
                         "initial_mark_prices_i64 ndarray must have exact integer dtype, "
                         f"got {initial_mark_prices_i64.dtype}"
@@ -1012,9 +1032,12 @@ class WorldStepperV3SoA:
                 if len(initial_mark_prices_i64) == 0:
                     raise ValueError("initial_mark_prices_i64 cannot be empty when provided")
                 first_m = initial_mark_prices_i64[0]
-                if isinstance(first_m, (bool, np.bool_, float, np.floating)):
+                if isinstance(
+                    first_m, (bool, np.bool_, np.timedelta64, np.datetime64, float, np.floating)
+                ):
                     raise TypeError(
-                        "initial_mark_prices_i64 elements must be exact integers (not bool/float)"
+                        "initial_mark_prices_i64 elements must be exact integers "
+                        "(not bool/float/timedelta64)"
                     )
                 if isinstance(first_m, (int, np.integer)):
                     if len(initial_mark_prices_i64) != n_assets:
@@ -1073,17 +1096,21 @@ class WorldStepperV3SoA:
         else:
             if initial_cash_femto is None:
                 raise ValueError("Either initial_cash_femto or initial_accounts must be provided")
-            if isinstance(initial_cash_femto, (bool, np.bool_, float, np.floating)):
+            if isinstance(
+                initial_cash_femto,
+                (bool, np.bool_, np.timedelta64, np.datetime64, float, np.floating),
+            ):
                 raise TypeError(
-                    "initial_cash_femto must be exact int or Sequence[int] (not bool/float)"
+                    "initial_cash_femto must be exact int or Sequence[int] "
+                    "(not bool/float/timedelta64)"
                 )
+            if isinstance(initial_cash_femto, np.ma.MaskedArray):
+                raise TypeError("initial_cash_femto must not be a numpy.ma.MaskedArray")
             if isinstance(initial_cash_femto, (int, np.integer)):
                 cash_val = _check_i128(int(initial_cash_femto), "initial_cash_femto")
                 cash_list = [cash_val] * b_count
             elif isinstance(initial_cash_femto, np.ndarray):
-                if initial_cash_femto.dtype == np.bool_ or not np.issubdtype(
-                    initial_cash_femto.dtype, np.integer
-                ):
+                if initial_cash_femto.dtype.kind not in ("i", "u"):
                     raise TypeError(
                         "initial_cash_femto ndarray must have exact integer dtype, "
                         f"got {initial_cash_femto.dtype}"
@@ -1551,8 +1578,12 @@ class WorldStepperV3SoA:
                 _check_u32(int(acc.next_philox_step_idx), f"next_philox_step_idx[{w}]")
                 for w, acc in enumerate(self.initial_accounts)
             ]
-        elif isinstance(initial_step_idx, (bool, np.bool_, float, np.floating)):
-            raise TypeError("initial_step_idx must be exact int or Sequence[int] (not bool/float)")
+        elif isinstance(
+            initial_step_idx, (bool, np.bool_, np.timedelta64, np.datetime64, float, np.floating)
+        ):
+            raise TypeError(
+                "initial_step_idx must be exact int or Sequence[int] (not bool/float/timedelta64)"
+            )
         elif isinstance(initial_step_idx, (int, np.integer)):
             step_idx_list = [_check_u32(int(initial_step_idx), "initial_step_idx")] * b_cnt
         else:
@@ -1725,7 +1756,11 @@ class WorldStepperV3SoA:
         final_accounts_py: list[AccountStateV3Py] | None = None
         final_books_py: list[list[FlatBookL2Py]] | None = None
         if st == V15_SIM_OK and return_final_states:
-            assert c_final_assets is not None and c_final_accounts is not None
+            if c_final_assets is None or c_final_accounts is None:
+                raise RuntimeError(
+                    "SoA rollout completed with return_final_states=True "
+                    "but output buffers were None"
+                )
             final_assets_py = [
                 [_ct_asset_to_py(c_final_assets[w * n_cnt + i]) for i in range(n_cnt)]
                 for w in range(b_cnt)

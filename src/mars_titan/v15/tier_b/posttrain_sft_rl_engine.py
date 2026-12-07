@@ -73,7 +73,7 @@ import math
 import time
 from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Any, Literal
 
 import numpy as np
@@ -171,7 +171,8 @@ def _init_default_cudnn_ieee() -> None:
         return
 
 
-_init_default_cudnn_ieee()
+# NOTE (F-08 / P0-5): Never mutate global PyTorch precision knobs at import time!
+# Keep ``def _init_default_cudnn_ieee()`` exported for explicit callers/tests.
 
 __all__ = [
     "CANONICAL_FIVE_FAMILIES",
@@ -274,12 +275,28 @@ def _require_strict_bool(val: Any, name: str) -> bool:
     return val
 
 
+def _safe_scalar_repr(val: Any) -> str:
+    """Format scalar safely without tripping CPython's 4300-digit ``int_max_str_digits``."""
+    if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > 128:
+        return f"<int bit_length={val.bit_length()}>"
+    return repr(val)
+
+
+def _is_strict_signed_int_ndarray(arr: Any) -> bool:
+    """Reject ``MaskedArray``, ``bool``, unsigned ints, ``timedelta64``, ``datetime64``, floats."""
+    if not isinstance(arr, np.ndarray) or isinstance(arr, np.ma.MaskedArray):
+        return False
+    return bool(arr.dtype.kind == "i" and arr.dtype.itemsize in (1, 2, 4, 8))
+
+
 def _require_strict_int(val: Any, name: str, *, min_value: int | None = None) -> int:
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
-        raise TypeError(f"{name} must be exact integer, got {type(val).__name__}")
+    if isinstance(val, (bool, np.bool_, Enum, np.timedelta64, np.datetime64, np.unsignedinteger)):
+        raise TypeError(f"{name} must be exact signed integer, got {type(val).__name__}")
+    if not (type(val) is int or isinstance(val, np.signedinteger)):
+        raise TypeError(f"{name} must be exact signed integer, got {type(val).__name__}")
     ival = int(val)
     if min_value is not None and ival < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {ival}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_scalar_repr(ival)}")
     return ival
 
 
@@ -292,15 +309,25 @@ def _require_finite_float(
     strict_min: bool = False,
     strict_max: bool = False,
 ) -> float:
-    if isinstance(val, (bool, np.bool_)) or not isinstance(
-        val, (int, float, np.integer, np.floating)
-    ):
-        raise TypeError(f"{name} must be a real scalar, got {type(val).__name__}")
-    if isinstance(val, np.floating) and val.dtype not in _ALLOWED_NP_FLOAT_DTYPES:
-        raise TypeError(f"{name} violates V15 #1934 strict IEEE FP32/FP64 policy: got {val.dtype}")
-    fval = float(val)
+    if isinstance(val, (bool, np.bool_, Enum, np.timedelta64, np.datetime64, np.unsignedinteger)):
+        raise TypeError(f"{name} must be a strict real scalar, got {type(val).__name__}")
+    if isinstance(val, np.floating):
+        if val.dtype not in _ALLOWED_NP_FLOAT_DTYPES:
+            raise TypeError(
+                f"{name} violates V15 #1934 strict IEEE FP32/FP64 policy: got {val.dtype}"
+            )
+    elif isinstance(val, np.signedinteger):
+        pass
+    elif type(val) not in (int, float):
+        raise TypeError(f"{name} must be a strict real scalar, got {type(val).__name__}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} overflows IEEE FP64 finite range: {_safe_scalar_repr(val)}"
+        ) from exc
     if not math.isfinite(fval):
-        raise ValueError(f"{name} must be finite, got {val!r}")
+        raise ValueError(f"{name} must be finite, got {_safe_scalar_repr(val)}")
     if min_value is not None:
         if (strict_min and fval <= min_value) or (not strict_min and fval < min_value):
             op = ">" if strict_min else ">="
@@ -1063,6 +1090,8 @@ def compute_20atom_crps_fz0_loss_fp64(
     w_pinball: float = 0.05,
     w_ruin_bce: float = 0.25,
     horizon_index: int | str | HorizonId | None = None,
+    w_crps: float = 1.0,
+    use_fused_kernel: bool | None = None,
 ) -> dict[str, Tensor]:
     """Exact differentiable 20-atom `CRPS_mix + FZ0 + Pinball + RuinBCE` in upward FP64.
 
@@ -1086,9 +1115,12 @@ def compute_20atom_crps_fz0_loss_fp64(
         max_value=float(output.quantile_levels[-1]),
     )
     l_min_f = _require_finite_float(l_min, "l_min", max_value=0.0)
+    w_crps_f = _require_finite_float(w_crps, "w_crps", min_value=0.25)
     w_fz0_f = _require_finite_float(w_fz0, "w_fz0", min_value=0.0)
     w_pin_f = _require_finite_float(w_pinball, "w_pinball", min_value=0.0)
     w_ruin_f = _require_finite_float(w_ruin_bce, "w_ruin_bce", min_value=0.0)
+    if use_fused_kernel is not None:
+        _require_strict_bool(use_fused_kernel, "use_fused_kernel")
 
     if horizon_index is not None:
         h_idx = _resolve_horizon_slot(
@@ -1124,15 +1156,26 @@ def compute_20atom_crps_fz0_loss_fp64(
     else:
         m_bool = torch.ones_like(y_simp, dtype=torch.bool)
 
-    # 1. Exact 20-atom CRPS_mix in FP64 (frozen UnifiedHorizonHead primitive)
+    # 1. Exact 20-atom CRPS_mix in FP64 (dispatches K3-CRPS-FZ0 on FP32 CUDA or fused=True)
+    y_for_crps = (
+        target_simple.to(device=q_log.device)
+        if (
+            q_log.dtype == torch.float32
+            and target_simple.dtype == torch.float32
+            and (q_log.device.type == "cuda" or use_fused_kernel is True)
+            and use_fused_kernel is not False
+        )
+        else y_simp
+    )
     crps_loss = crps_mix_loss_fp64(
         q_log,
         p_ruin,
         g_rec,
-        y_simp,
+        y_for_crps,
         mask_valid=m_bool,
         quantile_levels=output.quantile_levels,
         expm1_log_clamp=output.expm1_log_clamp,
+        use_fused_kernel=use_fused_kernel,
     )
 
     # 2. Exact coherent 20-atom (VaR_{p_tail}, ES_{p_tail}) and differentiable FZ0 in FP64
@@ -1222,7 +1265,7 @@ def compute_20atom_crps_fz0_loss_fp64(
     else:
         ruin_bce = (ruin_bce_elem * mf).sum() / denom
 
-    total = crps_loss + w_fz0_f * fz0_term + w_pin_f * pin_loss + w_ruin_f * ruin_bce
+    total = w_crps_f * crps_loss + w_fz0_f * fz0_term + w_pin_f * pin_loss + w_ruin_f * ruin_bce
     return {
         "total_loss": _guard_autograd_fp32(total),
         "crps_mix_loss": _guard_autograd_fp32(crps_loss),
@@ -1382,7 +1425,8 @@ def solve_analytical_cagrad_2task_fp64(
     elif u1 is not None:
         e1 = u1
     else:
-        assert u2 is not None
+        if u2 is None:
+            raise RuntimeError("Internal invariant violation: u2 is None in CAGrad basis")
         e1 = u2
 
     # Size isolated Decimal precision adaptively from exponent span inside a FRESH Context
@@ -1501,7 +1545,8 @@ def solve_analytical_cagrad_2task_fp64(
                 best_gwx = gwx
                 best_gwy = gwy
                 best_gw_norm = gwn
-        assert best_f is not None
+        if best_f is None:
+            raise RuntimeError("Internal invariant violation: best_f is None in CAGrad solver")
 
         if phi == zero:
             dx_dec, dy_dec = g0x, g0y
@@ -2103,6 +2148,7 @@ class DifferentiableKKTDecisionHead(nn.Module):
         cvar_weight: float = 0.5,
         cvar_p_tail: float = 0.10,
         market_neutral_non_cn: bool = True,
+        soft_box_ste_weight: float = 0.0,
     ) -> None:
         super().__init__()
         assert_strict_ieee_fp32_runtime()
@@ -2127,6 +2173,10 @@ class DifferentiableKKTDecisionHead(nn.Module):
         )
         self.market_neutral_non_cn = _require_strict_bool(
             market_neutral_non_cn, "market_neutral_non_cn"
+        )
+        # FIX-06: opt-in per-FM-8-partition soft-box STE backward surrogate (0.0 => 0.000e+00)
+        self.soft_box_ste_weight = _require_finite_float(
+            soft_box_ste_weight, "soft_box_ste_weight", min_value=0.0, max_value=1.0
         )
 
         # Low-dimensional Stage-3 DFL decision parameters (strictly IEEE FP32!)
@@ -2193,6 +2243,55 @@ class DifferentiableKKTDecisionHead(nn.Module):
             cn_t1_locked=cn_t1_locked_weights,
             market_neutral_non_cn=self.market_neutral_non_cn,
         )
+        if self.soft_box_ste_weight > 0.0 and z_cand.requires_grad:
+            # FIX-06 + #2695 P2-3 + #2700 #13: Branchless zero-host-sync 128-bucket vectorized
+            # soft-box STE (0 torch.unique / .tolist(), 0.000e+00 primal drift, 0.000e+00 FM-8
+            # bleed, and exact 0.000e+00 grad on KillSwitch-halted eff_cap == 0.0 rows!).
+            orig_s = z_cand.shape
+            n_col = int(orig_s[-1])
+            z_2d = z_cand.reshape(-1, n_col)
+            n_row = int(z_2d.shape[0])
+            dev_z = z_2d.device
+            fm8_2d = (
+                torch.broadcast_to(fm8_t.to(device=dev_z, dtype=torch.int64), orig_s).reshape(
+                    n_row, n_col
+                )
+                if fm8_t.ndim > 1
+                else fm8_t.to(device=dev_z, dtype=torch.int64)
+                .reshape(1, n_col)
+                .expand(n_row, n_col)
+            )
+            n_buckets = 128
+            # Legal FM-8 codes validated by validate_fm8_partition_ids lie in [0, 127].
+            b_idx = fm8_2d.clamp(0, n_buckets - 1)
+            scale_box = max(float(self.max_abs_weight), 1e-6)
+            z_abs_det = z_2d.detach().abs()
+            z_max_b = torch.full(
+                (n_row, n_buckets), scale_box, device=dev_z, dtype=torch.float64
+            ).scatter_reduce_(1, b_idx, z_abs_det, reduce="amax", include_self=True)
+            z_max_row = z_max_b.gather(1, b_idx)
+
+            is_cn = (fm8_2d // FM8_INSTRUMENT_STRIDE) == int(MarketId.CN_A)
+            u_neu = scale_box * torch.tanh(z_2d / z_max_row)
+            ones_rn = torch.ones((n_row, n_col), device=dev_z, dtype=torch.float64)
+            cnt_b = torch.zeros((n_row, n_buckets), device=dev_z, dtype=torch.float64).scatter_add(
+                1, b_idx, ones_rn
+            )
+            sum_b = torch.zeros((n_row, n_buckets), device=dev_z, dtype=torch.float64).scatter_add(
+                1, b_idx, u_neu
+            )
+            cnt_row = cnt_b.gather(1, b_idx).clamp_min(1.0)
+            mean_row = sum_b.gather(1, b_idx) / cnt_row
+            surr_neu = torch.where(cnt_row > 1.0, u_neu - mean_row, u_neu)
+            surr_lo = 0.5 * scale_box * (1.0 + torch.tanh(z_2d / z_max_row))
+            w_soft_2d = torch.where((~is_cn) & bool(self.market_neutral_non_cn), surr_neu, surr_lo)
+            cap_2d = torch.broadcast_to(
+                eff_cap.to(device=dev_z, dtype=torch.float64), orig_s[:-1]
+            ).reshape(n_row, 1)
+            w_soft_2d = torch.where(cap_2d > 0.0, w_soft_2d, torch.zeros_like(w_soft_2d))
+            w_soft_64 = w_soft_2d.reshape(orig_s)
+            alpha_ste = float(self.soft_box_ste_weight)
+            w_proj_64 = w_proj_64 + alpha_ste * (w_soft_64 - w_soft_64.detach())
         return _guard_autograd_fp32(w_proj_64.to(dtype=torch.float32), self)
 
     def compute_dfl_loss_fp64(
@@ -2260,6 +2359,7 @@ class PostTrainSFTConfig:
     enabled: bool = True
     cagrad_c: float = 0.15
     cagrad_anchor_mode: Literal["crps_anchored", "liu2021_mean"] = "crps_anchored"
+    w_crps: float = 1.0
     w_fz0: float = 0.25
     w_pinball: float = 0.05
     w_ruin_bce: float = 0.25
@@ -2276,6 +2376,7 @@ class PostTrainSFTConfig:
     turnover_cost_bps: float = 10.0
     impact_coeff: float = 0.02
     cvar_weight: float = 0.5
+    soft_box_ste_weight: float = 0.0
     data_mode: DataMode = DataMode.MODE_A_PRE2024
 
     def __post_init__(self) -> None:
@@ -2291,6 +2392,11 @@ class PostTrainSFTConfig:
             "liu2021_mean",
         ):
             raise ValueError(f"Invalid cagrad_anchor_mode={self.cagrad_anchor_mode!r}")
+        # FIX-06 anchor guard: prevent proper scoring rule collapse by enforcing w_crps >= 0.25
+        _require_finite_float(self.w_crps, "w_crps", min_value=0.25)
+        _require_finite_float(
+            self.soft_box_ste_weight, "soft_box_ste_weight", min_value=0.0, max_value=1.0
+        )
         for fname in (
             "w_fz0",
             "w_pinball",
@@ -2377,6 +2483,7 @@ class PostTrainSFTEngine:
                 turnover_cost_bps=self.config.turnover_cost_bps,
                 impact_coeff=self.config.impact_coeff,
                 cvar_weight=self.config.cvar_weight,
+                soft_box_ste_weight=self.config.soft_box_ste_weight,
             )
         )
         assert_strict_ieee_fp32_runtime(module=self.decision_head)
@@ -2553,6 +2660,7 @@ class PostTrainSFTEngine:
         dist_res = compute_20atom_crps_fz0_loss_fp64(
             out,
             target_simple,
+            w_crps=self.config.w_crps,
             w_fz0=self.config.w_fz0,
             w_pinball=self.config.w_pinball,
             w_ruin_bce=self.config.w_ruin_bce,
@@ -2670,9 +2778,11 @@ class PostTrainSFTEngine:
                 data_mode=self.config.data_mode,
             )
             conftr_loss_t = conftr_res["conftr_loss"]
-            assert isinstance(conftr_loss_t, Tensor)
+            if not isinstance(conftr_loss_t, Tensor):
+                raise TypeError(f"Expected conftr_loss Tensor, got {type(conftr_loss_t).__name__}")
             lambda_hat_t = conftr_res["lambda_hat"]
-            assert isinstance(lambda_hat_t, Tensor)
+            if not isinstance(lambda_hat_t, Tensor):
+                raise TypeError(f"Expected lambda_hat Tensor, got {type(lambda_hat_t).__name__}")
             total_sft_c = dist_res["total_loss"] + self.config.w_conftr * conftr_loss_t
             total_sft_c.backward()
             belief_gnorm = self._clip_grad_norm_fp64(
@@ -3193,11 +3303,12 @@ class ModeARolloutTape:
             ("open_px_i64", self.open_px_i64),
             ("close_px_i64", self.close_px_i64),
         ):
-            if not isinstance(arr, np.ndarray):
-                raise TypeError(f"{nm} must be int64 numpy.ndarray, got {type(arr).__name__}")
-            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.signedinteger):
+            if not _is_strict_signed_int_ndarray(arr):
+                got_d = getattr(arr, "dtype", type(arr).__name__)
                 raise TypeError(
-                    f"{nm} must have signed integer dtype (unsigned rejected), got {arr.dtype}"
+                    f"{nm} must be unmasked signed integer numpy.ndarray "
+                    "(unsigned/timedelta64/MaskedArray rejected), "
+                    f"got {type(arr).__name__}({got_d})"
                 )
             if arr.shape != (t_cnt, n_cnt):
                 raise ValueError(f"{nm} must have shape ({t_cnt}, {n_cnt}), got {arr.shape}")
@@ -3215,11 +3326,12 @@ class ModeARolloutTape:
         ):
             if arr is None:
                 continue
-            if not isinstance(arr, np.ndarray):
-                raise TypeError(f"{nm} must be signed int numpy.ndarray, got {type(arr).__name__}")
-            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.signedinteger):
+            if not _is_strict_signed_int_ndarray(arr):
+                got_d = getattr(arr, "dtype", type(arr).__name__)
                 raise TypeError(
-                    f"{nm} must have signed integer dtype (unsigned rejected), got {arr.dtype}"
+                    f"{nm} must be unmasked signed integer numpy.ndarray "
+                    "(unsigned/timedelta64/MaskedArray rejected), "
+                    f"got {type(arr).__name__}({got_d})"
                 )
             if arr.shape != (t_cnt, n_cnt):
                 raise ValueError(f"{nm} must have shape ({t_cnt}, {n_cnt}), got {arr.shape}")
@@ -3574,6 +3686,8 @@ def compute_verifiable_episodic_reward_fp64(
             )
         pos = raw_pos.detach().cpu().numpy().astype(np.float64, copy=False)
     elif isinstance(raw_pos, np.ndarray):
+        if isinstance(raw_pos, np.ma.MaskedArray):
+            raise TypeError("rollout.out_positions rejects numpy.ma.MaskedArray")
         if np.issubdtype(raw_pos.dtype, np.complexfloating):
             raise TypeError(
                 "V15 #1934 precision violation: rollout.out_positions has complex dtype "
@@ -3581,7 +3695,7 @@ def compute_verifiable_episodic_reward_fp64(
             )
         if np.issubdtype(raw_pos.dtype, np.floating):
             assert_strict_ieee_fp32_runtime(raw_pos, require_float=True)
-        elif raw_pos.dtype == np.bool_ or not np.issubdtype(raw_pos.dtype, np.signedinteger):
+        elif not _is_strict_signed_int_ndarray(raw_pos):
             raise TypeError(
                 f"rollout.out_positions must be signed integer or IEEE FP32/FP64 ndarray, "
                 f"got {raw_pos.dtype}"
@@ -3619,14 +3733,12 @@ def compute_verifiable_episodic_reward_fp64(
     if bool((nav_init <= 0.0).any()) or not bool(np.isfinite(nav_init).all()):
         raise ValueError("initial_nav_f64 must be finite and strictly positive")
 
-    if not isinstance(close_px_i64, np.ndarray):
+    if not _is_strict_signed_int_ndarray(close_px_i64):
+        got_d = getattr(close_px_i64, "dtype", type(close_px_i64).__name__)
         raise TypeError(
-            f"close_px_i64 must be signed int ndarray, got {type(close_px_i64).__name__}"
-        )
-    if close_px_i64.dtype == np.bool_ or not np.issubdtype(close_px_i64.dtype, np.signedinteger):
-        raise TypeError(
-            f"close_px_i64 must have signed integer dtype (unsigned rejected), "
-            f"got {close_px_i64.dtype}"
+            "close_px_i64 must be unmasked signed integer ndarray "
+            "(unsigned/timedelta64/MaskedArray rejected), "
+            f"got {type(close_px_i64).__name__}({got_d})"
         )
     if close_px_i64.shape not in ((t_cnt, n_cnt), (b_cnt, t_cnt, n_cnt)):
         raise ValueError(
@@ -3839,14 +3951,55 @@ def compute_verifiable_episodic_reward_fp64(
 
 
 def _annualized_sharpe_fp64(step_returns: np.ndarray, *, periods_per_year: float = 252.0) -> float:
+    """Overflow/underflow/cancellation-safe annualized Sharpe in exact ``FP64`` (``P1-8``).
+
+    Uses two-step exact dyadic ``frexp``/``ldexp`` prescaling (0-ULP mantissa preservation across
+    ``[2^-1074, DBL_MAX]``), Shewchuk ``math.fsum`` mean (immune to ``[1e16, 1.0, -1e16]``
+    catastrophic cancellation), anchor-shifted ``d = r - r[0]`` variance with second dyadic
+    rescaling (zero overflow on ``[1e308, 1e308, 1.5e308]`` / ``1e200``), and scale-free zero
+    variance detection (no arbitrary ``1e-12`` cliff erasing ``1e-40`` / ``1e-310`` signals).
+    """
     r = np.asarray(step_returns, dtype=np.float64).ravel()
-    if r.size < 2:
+    n = int(r.size)
+    if n < 2:
         return 0.0
-    mu = float(np.mean(r))
-    sd = float(np.std(r, ddof=1))
-    if sd <= 1e-12:
+    if not bool(np.isfinite(r).all()):
+        return float("nan")
+    py = _require_finite_float(periods_per_year, "periods_per_year", min_value=0.0, strict_min=True)
+    max_abs = float(np.max(np.abs(r)))
+    if max_abs == 0.0:
         return 0.0
-    return (mu / sd) * math.sqrt(periods_per_year)
+    _, exp_m = math.frexp(max_abs)
+    shift = -exp_m
+    half_s = shift // 2
+    rem_s = shift - half_s
+    r_list = [math.ldexp(math.ldexp(float(v), half_s), rem_s) for v in r]
+    anchor = r_list[0]
+    if all(v == anchor for v in r_list):
+        return 0.0
+    mu_s = math.fsum(r_list) / float(n)
+    shifted = [v - anchor for v in r_list]
+    mu_shift = math.fsum(shifted) / float(n)
+    d0 = [x - mu_shift for x in shifted]
+    max_d = max(abs(x) for x in d0)
+    if max_d == 0.0:
+        return 0.0
+    _, exp_d = math.frexp(max_d)
+    sd_shift = -exp_d
+    hs_d = sd_shift // 2
+    rs_d = sd_shift - hs_d
+    d_scaled = [math.ldexp(math.ldexp(x, hs_d), rs_d) for x in d0]
+    ss_scaled = math.fsum(x * x for x in d_scaled)
+    if ss_scaled <= 0.0:
+        return 0.0
+    sd_unit = math.sqrt(ss_scaled / float(n - 1))
+    if mu_s == 0.0:
+        return 0.0
+    try:
+        ratio = math.ldexp(mu_s / sd_unit, -exp_d)
+    except OverflowError:
+        return math.copysign(float("inf"), mu_s)
+    return float(ratio * math.sqrt(py))
 
 
 # ---------------------------------------------------------------------------

@@ -46,7 +46,8 @@ La huella de fuentes incluye `accurate_sum.hpp` y los módulos de CMake que prep
 | `native-static-analysis` | clang-tidy y analizador de rutas de Clang. |
 | `native-fuzz` | libFuzzer con ASan y UBSan, entradas y tiempo acotados. |
 | `native-coverage` | Cobertura LLVM de líneas y ramas, separada de Release y los sanitizadores. |
-| `native-gcc-debug`, `native-gcc-release` | Compilación alternativa con GCC. |
+| `native-gcc-debug`, `native-gcc-release` | Compilación alternativa con GCC (`-fno-fast-math -ffp-contract=off`). |
+| `native-gcc-asan-ubsan` | AddressSanitizer + UndefinedBehaviorSanitizer con GCC (`MARS_TITAN_SANITIZER=address-undefined`, `-fno-sanitize-recover=all`, `-ffp-contract=off`). |
 | `native-gcc-analysis` | Analizador de rutas de GCC mediante `-fanalyzer`. |
 | `native-profile` | RelWithDebInfo con símbolos y punteros de pila. |
 

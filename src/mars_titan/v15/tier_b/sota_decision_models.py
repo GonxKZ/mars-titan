@@ -55,6 +55,7 @@ import decimal
 import enum
 import hashlib
 import math
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -69,6 +70,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.fredholm_kkt import (
     build_box_constraints_v15,
     build_difference_operator,
@@ -384,7 +389,7 @@ def validate_timestamp_array_ns(
             if not bool(np.all(out[1:] >= out[:-1])):
                 raise ValueError(f"{name} must be non-decreasing")
         return out
-    if not np.issubdtype(raw_arr.dtype, np.integer):
+    if raw_arr.dtype.kind not in ("i", "u"):
         raise TypeError(f"{name} must have integer dtype, got {raw_arr.dtype}")
 
     if raw_arr.size == 0:
@@ -3352,7 +3357,8 @@ class _SelfAdjointNeutralizeFn(torch.autograd.Function):
             gb_list: list[Tensor] = []
             for bi in range(bsz):
                 ex_c = exact_cache_batch[bi]
-                assert ex_c is not None
+                if ex_c is None:
+                    raise RuntimeError(f"exact_cache_batch[{bi}] unexpectedly None")
                 gs_bi, gb_bi = _exact_dfn_backward_dec(g_clean[bi], ex_c)
                 gs_list.append(gs_bi)
                 gb_list.append(gb_bi)
@@ -3997,6 +4003,9 @@ def _project_box_neutral_gross_nosync(
     )
 
 
+_K4_DISPATCH_TLS = threading.local()
+
+
 def project_box_neutral_gross_exact(
     z: Tensor,
     lo: Tensor,
@@ -4009,6 +4018,7 @@ def project_box_neutral_gross_exact(
     strict_feasibility: bool = True,
     n_inner_iters: int = 44,
     n_outer_iters: int = 56,
+    use_fused_k4: bool | None = None,
 ) -> Tensor:
     """Exact differentiable joint Euclidean projection onto box + neutral + gross-L1 KKT cone.
 
@@ -4025,6 +4035,43 @@ def project_box_neutral_gross_exact(
     _assert_ieee_fp32_or_fp64(z, "z")
     _assert_ieee_fp32_or_fp64(lo, "lo")
     _assert_ieee_fp32_or_fp64(hi, "hi")
+    if use_fused_k4 is not None and type(use_fused_k4) is not bool:
+        raise TypeError(
+            f"use_fused_k4 must be strict bool or None, got {type(use_fused_k4).__name__}"
+        )
+    _in_k4 = bool(getattr(_K4_DISPATCH_TLS, "active", False))
+    _n_last = int(z.shape[-1]) if z.ndim >= 1 else 0
+    _k4_shape_ok = 1 <= _n_last <= 4096
+    _k4_dtype_ok = (
+        z.dtype == torch.float32 and lo.dtype == torch.float32 and hi.dtype == torch.float32
+    )
+    _dispatch_k4 = (
+        (use_fused_k4 if use_fused_k4 is not None else (z.is_cuda and _k4_shape_ok))
+        and _k4_dtype_ok
+        and _k4_shape_ok
+        and not _in_k4
+    )
+    if _dispatch_k4:
+        from mars_titan.v15.kernels.triton_v15_decision_kernels import (
+            fused_box_neutral_kkt_proj_fp32,
+        )
+
+        is_capturing = z.is_cuda and torch.cuda.is_current_stream_capturing()
+        _K4_DISPATCH_TLS.active = True
+        try:
+            return fused_box_neutral_kkt_proj_fp32(
+                z,
+                lo,
+                hi,
+                market_neutral=market_neutral,
+                target_sum=target_sum,
+                gross_cap=gross_cap,
+                tradable_mask=tradable_mask,
+                strict_feasibility=strict_feasibility,
+                check_finite=not is_capturing,
+            )
+        finally:
+            _K4_DISPATCH_TLS.active = False
     if not (z.shape == lo.shape == hi.shape):
         raise ValueError(
             f"z, lo, hi must share identical shape, got {z.shape}, {lo.shape}, {hi.shape}"
@@ -4244,6 +4291,11 @@ class SpectralKellyConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError(
+                "SpectralKellyConfig.enabled must be strict bool, "
+                f"got {type(self.enabled).__name__}"
+            )
         if self.hidden_dim < 1:
             raise ValueError(f"hidden_dim must be >= 1, got {self.hidden_dim}")
         for nm in (
@@ -4345,9 +4397,12 @@ class DistributionalSpectralKellyHead(nn.Module):
         raw = torch.exp(-gamma * (taus - tau0))
         z_norm = (omegas * raw).sum()
         phi_taus = raw / z_norm
-        # Continuous normalized exponential density value at u=0: gamma / (1 - exp(-gamma))
-        denom_cont = -torch.expm1(-gamma)
-        phi_zero = torch.where(gamma > 1e-8, gamma / denom_cont, 1.0 + 0.5 * gamma)
+        # Continuous normalized exponential density value at u=0: gamma / (1 - exp(-gamma)).
+        # P0-4: double-torch.where eliminates 0.0 * NaN backward leak at subnormal gamma=1e-310!
+        use_exact = gamma > 1e-8
+        safe_gamma = torch.where(use_exact, gamma, torch.ones_like(gamma))
+        safe_denom = -torch.expm1(-safe_gamma)
+        phi_zero = torch.where(use_exact, safe_gamma / safe_denom, 1.0 + 0.5 * gamma)
         return phi_taus, phi_zero
 
     def forward(
@@ -4363,6 +4418,7 @@ class DistributionalSpectralKellyHead(nn.Module):
         expm1_log_clamp: float | None = None,
     ) -> SpectralKellyOutput:
         """Compute coherent 19Q SRM, DRO Fractional Kelly score, and Single-Zero residual."""
+        assert_strict_ieee_fp32_runtime_policy(device=base_score.device)
         _assert_ieee_fp32_or_fp64(quantiles_log, "quantiles_log")
         _assert_ieee_fp32_or_fp64(base_score, "base_score")
 
@@ -4502,10 +4558,14 @@ class DistributionalSpectralKellyHead(nn.Module):
         masses_sorted = torch.gather(masses, dim=-1, index=sort_idx)
         cum_hi = torch.cumsum(masses_sorted, dim=-1)
         cum_lo = torch.cat((torch.zeros_like(masses_sorted[..., :1]), cum_hi[..., :-1]), dim=-1)
-        denom_srm = -torch.expm1(-gamma)
+        use_exact_srm = gamma > 1e-8
+        safe_gamma_srm = torch.where(use_exact_srm, gamma, torch.ones_like(gamma))
+        safe_denom_srm = -torch.expm1(-safe_gamma_srm)
         w_spec_raw = torch.where(
-            gamma > 1e-8,
-            torch.exp(-gamma * cum_lo) * (-torch.expm1(-gamma * masses_sorted)) / denom_srm,
+            use_exact_srm,
+            torch.exp(-safe_gamma_srm * cum_lo)
+            * (-torch.expm1(-safe_gamma_srm * masses_sorted))
+            / safe_denom_srm,
             masses_sorted,
         )
         w_spec_sum = w_spec_raw.sum(dim=-1, keepdim=True)
@@ -4590,15 +4650,15 @@ class DistributionalSpectralKellyHead(nn.Module):
         score_out = b64 + delta
 
         return SpectralKellyOutput(
-            score_out=score_out.to(dtype=out_dtype),
-            delta_score=delta.to(dtype=out_dtype),
-            f_kelly=f_kelly.to(dtype=out_dtype),
-            expected_return=mu_hat.to(dtype=out_dtype),
-            spectral_risk=srm.to(dtype=out_dtype),
-            dist_variance=dist_var.to(dtype=out_dtype),
-            epistemic_std=sigma_epi.to(dtype=out_dtype),
-            spectral_density=phi_taus.to(dtype=out_dtype),
-            tail_features=feats.to(dtype=out_dtype),
+            score_out=attach_strict_ieee_fp32_backward_guard(score_out.to(dtype=out_dtype)),
+            delta_score=attach_strict_ieee_fp32_backward_guard(delta.to(dtype=out_dtype)),
+            f_kelly=attach_strict_ieee_fp32_backward_guard(f_kelly.to(dtype=out_dtype)),
+            expected_return=attach_strict_ieee_fp32_backward_guard(mu_hat.to(dtype=out_dtype)),
+            spectral_risk=attach_strict_ieee_fp32_backward_guard(srm.to(dtype=out_dtype)),
+            dist_variance=attach_strict_ieee_fp32_backward_guard(dist_var.to(dtype=out_dtype)),
+            epistemic_std=attach_strict_ieee_fp32_backward_guard(sigma_epi.to(dtype=out_dtype)),
+            spectral_density=attach_strict_ieee_fp32_backward_guard(phi_taus.to(dtype=out_dtype)),
+            tail_features=attach_strict_ieee_fp32_backward_guard(feats.to(dtype=out_dtype)),
         )
 
     def forward_from_horizon_output(
@@ -4710,6 +4770,10 @@ class AdaHedgeConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError(
+                f"AdaHedgeConfig.enabled must be strict bool, got {type(self.enabled).__name__}"
+            )
         mode = coerce_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         names = tuple(str(n).strip() for n in self.member_names)
@@ -5340,6 +5404,7 @@ class AdaHedgeFusionBridge(nn.Module):
 
     def forward(self, member_scores: Tensor, weights: Tensor) -> AdaHedgeFusionOutput:
         """Fuse ``member_scores [..., K]`` with simplex ``weights [..., K]`` or ``[K]``."""
+        assert_strict_ieee_fp32_runtime_policy(device=member_scores.device)
         _assert_ieee_fp32_or_fp64(member_scores, "member_scores")
         _assert_ieee_fp32_or_fp64(weights, "weights")
         if member_scores.ndim < 2:
@@ -5405,10 +5470,10 @@ class AdaHedgeFusionBridge(nn.Module):
         delta_nat = delta.to(dtype=prom_dtype)
         fused_nat = base_nat + delta_nat
         return AdaHedgeFusionOutput(
-            fused_score=fused_nat,
-            base_fused=base_nat,
-            delta_score=delta_nat,
-            disagreement_std=dis_std.to(dtype=prom_dtype),
+            fused_score=attach_strict_ieee_fp32_backward_guard(fused_nat),
+            base_fused=attach_strict_ieee_fp32_backward_guard(base_nat),
+            delta_score=attach_strict_ieee_fp32_backward_guard(delta_nat),
+            disagreement_std=attach_strict_ieee_fp32_backward_guard(dis_std.to(dtype=prom_dtype)),
         )
 
 
@@ -5470,7 +5535,12 @@ class SmoothPreTradeStressScreener(nn.Module):
         self.cvar_tau = ct_f
         self.smooth_eps = se_f
         self.softmin_beta = sb_f
-        self.enabled = bool(enabled)
+        if type(enabled) is not bool:
+            raise TypeError(
+                f"SmoothPreTradeStressScreener.enabled must be strict bool, "
+                f"got {type(enabled).__name__}"
+            )
+        self.enabled = enabled
 
     def forward(
         self,
@@ -5482,6 +5552,7 @@ class SmoothPreTradeStressScreener(nn.Module):
         asset_mask: Tensor | None = None,
     ) -> PreTradeStressOutput:
         """Evaluate ``S=5`` strictly causal pre-trade shocks with C^inf Envelope CVaR."""
+        assert_strict_ieee_fp32_runtime_policy(device=w_cand.device)
         _assert_ieee_fp32_or_fp64(w_cand, "w_cand")
         _assert_ieee_fp32_or_fp64(w_prev, "w_prev")
         _assert_ieee_fp32_or_fp64(alpha_scores, "alpha_scores")
@@ -5581,10 +5652,18 @@ class SmoothPreTradeStressScreener(nn.Module):
             torch.clamp(self.stress_budget - stress_cvar, min=-1e6, max=1e6) * 40.0
         )
         return PreTradeStressOutput(
-            scenario_pnls=scenario_pnls.to(dtype=orig_dtype),
-            worst_case_pnl=worst_case_pnl.to(dtype=orig_dtype),
-            expected_stress_cvar=stress_cvar.to(dtype=orig_dtype),
-            stress_pass_score=stress_pass.to(dtype=orig_dtype),
+            scenario_pnls=attach_strict_ieee_fp32_backward_guard(
+                scenario_pnls.to(dtype=orig_dtype)
+            ),
+            worst_case_pnl=attach_strict_ieee_fp32_backward_guard(
+                worst_case_pnl.to(dtype=orig_dtype)
+            ),
+            expected_stress_cvar=attach_strict_ieee_fp32_backward_guard(
+                stress_cvar.to(dtype=orig_dtype)
+            ),
+            stress_pass_score=attach_strict_ieee_fp32_backward_guard(
+                stress_pass.to(dtype=orig_dtype)
+            ),
         )
 
 
@@ -5775,6 +5854,12 @@ class ProximalDFLConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("market_neutral", "strip_passive_beta", "enabled"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"ProximalDFLConfig.{_bname} must be strict bool, got {type(_bval).__name__}"
+                )
         # NEW-P2-1: Enforce finite & domain bounds on EVERY public config float (reject NaN/Inf!)
         mw = assert_finite_fp64(self.max_weight, "max_weight")
         gc = assert_finite_fp64(self.gross_cap, "gross_cap")
@@ -6357,7 +6442,8 @@ class SmoothProximalFactorNeutralDFLLayer(nn.Module):
         )
 
         def _call_base_dfl_partition(idxs: list[int], budget_p: float) -> Tensor:
-            assert self.base_dfl is not None
+            if self.base_dfl is None:
+                raise RuntimeError("base_dfl unexpectedly None")
             idx_t = torch.tensor(idxs, device=device, dtype=torch.long)
             bw_p, _b_nr, _b_br, _b_gr = self.base_dfl.project_weights(
                 sc_parent_3d.index_select(2, idx_t),
@@ -6849,6 +6935,7 @@ class SmoothProximalFactorNeutralDFLLayer(nn.Module):
         """Execute additive factor-neutral proximal DFL forward + loss."""
         m_id = coerce_market_id(market_id)
         inst_id = coerce_instrument_type(instrument_type)
+        assert_strict_ieee_fp32_runtime_policy(device=scores.device)
         _assert_ieee_fp32_or_fp64(scores, "scores")
         _assert_ieee_fp32_or_fp64(realized_returns, "realized_returns")
 
@@ -7293,27 +7380,29 @@ class SmoothProximalFactorNeutralDFLLayer(nn.Module):
             pub_ccca_res = (recon_pub - net_ret_pub.to(torch.float64)).abs().amax()
 
         return ProximalDFLOutput(
-            weights=w_pub,
-            trades=trades64.to(dtype=out_dtype),
-            neutralized_scores=neut_sc.to(dtype=out_dtype),
-            net_returns=net_ret_pub,
-            net_alpha_returns=ccca["net_alpha_return"].to(dtype=out_dtype),
-            r_alpha=r_alpha_pub,
-            r_beta=r_beta_pub,
-            r_impact=r_impact_pub,
-            r_shadow=r_shadow_pub,
+            weights=attach_strict_ieee_fp32_backward_guard(w_pub),
+            trades=attach_strict_ieee_fp32_backward_guard(trades64.to(dtype=out_dtype)),
+            neutralized_scores=attach_strict_ieee_fp32_backward_guard(neut_sc.to(dtype=out_dtype)),
+            net_returns=attach_strict_ieee_fp32_backward_guard(net_ret_pub),
+            net_alpha_returns=attach_strict_ieee_fp32_backward_guard(
+                ccca["net_alpha_return"].to(dtype=out_dtype)
+            ),
+            r_alpha=attach_strict_ieee_fp32_backward_guard(r_alpha_pub),
+            r_beta=attach_strict_ieee_fp32_backward_guard(r_beta_pub),
+            r_impact=attach_strict_ieee_fp32_backward_guard(r_impact_pub),
+            r_shadow=attach_strict_ieee_fp32_backward_guard(r_shadow_pub),
             ccca_max_residual=pub_ccca_res,
-            net_sharpe=net_sharpe.to(dtype=out_dtype),
-            smooth_cvar=smooth_cvar.to(dtype=out_dtype),
-            stress_cvar=stress_cvar.to(dtype=out_dtype),
-            mean_turnover=mean_turn.to(dtype=out_dtype),
-            pfyl_loss=pfyl_val.to(dtype=out_dtype),
-            total_loss=total_loss64.to(dtype=out_dtype),
+            net_sharpe=attach_strict_ieee_fp32_backward_guard(net_sharpe.to(dtype=out_dtype)),
+            smooth_cvar=attach_strict_ieee_fp32_backward_guard(smooth_cvar.to(dtype=out_dtype)),
+            stress_cvar=attach_strict_ieee_fp32_backward_guard(stress_cvar.to(dtype=out_dtype)),
+            mean_turnover=attach_strict_ieee_fp32_backward_guard(mean_turn.to(dtype=out_dtype)),
+            pfyl_loss=attach_strict_ieee_fp32_backward_guard(pfyl_val.to(dtype=out_dtype)),
+            total_loss=attach_strict_ieee_fp32_backward_guard(total_loss64.to(dtype=out_dtype)),
             max_neutrality_residual=neut_res,
             max_box_residual=box_res,
             max_gross_residual=gross_res,
-            r_alpha_comp=r_alpha_comp_pub,
-            ow_lagged_cost=ow_lagged_t.to(dtype=out_dtype),
+            r_alpha_comp=attach_strict_ieee_fp32_backward_guard(r_alpha_comp_pub),
+            ow_lagged_cost=attach_strict_ieee_fp32_backward_guard(ow_lagged_t.to(dtype=out_dtype)),
         )
 
 
@@ -8391,7 +8480,8 @@ def _polish_ow_qp_collapsed_single(
         if market_neutral:
             pv = max(pv, float(x_hn.sum(dim=-1).abs().amax()))
         if has_tail:
-            assert tl_bi is not None and th_bi is not None
+            if tl_bi is None or th_bi is None:
+                raise RuntimeError("Tail bounds tl_bi/th_bi unexpectedly None")
             du_c = x_hn[1:] - x_hn[:-1]
             pv = max(
                 pv,
@@ -8404,7 +8494,8 @@ def _polish_ow_qp_collapsed_single(
     def _snap_mandatory_holds_exact(x_hn: Tensor) -> Tensor:
         if not has_tail:
             return x_hn
-        assert tl_bi is not None and th_bi is not None
+        if tl_bi is None or th_bi is None:
+            raise RuntimeError("Tail bounds tl_bi/th_bi unexpectedly None")
         out_hn = x_hn.clone()
         if hold_eq_m is not None and bool(hold_eq_m.any()):
             h_cpu = hold_eq_m.detach().cpu().tolist()
@@ -8491,7 +8582,8 @@ def _polish_ow_qp_collapsed_single(
                     _p[rb] = ra
 
             if has_tail:
-                assert tl_bi is not None and th_bi is not None
+                if tl_bi is None or th_bi is None:
+                    raise RuntimeError("Tail bounds tl_bi/th_bi unexpectedly None")
                 for h_i in range(1, h_len):
                     for n_i in range(n_assets):
                         idx_p = (h_i - 1) * n_assets + n_i
@@ -8548,7 +8640,8 @@ def _polish_ow_qp_collapsed_single(
                     C_red, _ca_unused, b_red_sel = _select_independent_rows_fp64(
                         C_red_nz, None, b_red_nz
                     )
-                    assert b_red_sel is not None
+                    if b_red_sel is None:
+                        raise RuntimeError("b_red_sel unexpectedly None")
                     b_red = b_red_sel
                     m_red = int(C_red.shape[0])
                 else:
@@ -8613,7 +8706,8 @@ def _polish_ow_qp_collapsed_single(
                 elif dv < -1e-15 and xv + dv < float(lo_bi[h_i, n_i]):
                     alpha_step = min(alpha_step, max(0.0, (float(lo_bi[h_i, n_i]) - xv) / dv))
         if has_tail:
-            assert tl_bi is not None and th_bi is not None
+            if tl_bi is None or th_bi is None:
+                raise RuntimeError("Tail bounds tl_bi/th_bi unexpectedly None")
             du_cur = x_cur[1:] - x_cur[:-1]
             du_dir = d_hn[1:] - d_hn[:-1]
             for h_i in range(h_len - 1):
@@ -8878,7 +8972,8 @@ def _extract_qp_active_system(
         C_a = torch.stack(C_a_rows, dim=0)
         b_f = torch.stack(b_rows, dim=0)
         C_f, C_a_sel, b_f_sel = _select_independent_rows_fp64(C_f, C_a, b_f)
-        assert C_a_sel is not None and b_f_sel is not None
+        if C_a_sel is None or b_f_sel is None:
+            raise RuntimeError("C_a_sel / b_f_sel unexpectedly None")
         C_a, b_f = C_a_sel, b_f_sel
     else:
         C_f = torch.zeros((0, n_free), device=device, dtype=torch.float64)
@@ -9477,6 +9572,12 @@ class MultiHorizonOWConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("enforce_neutrality", "long_only", "apply_box_projection", "enabled"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"MultiHorizonOWConfig.{_bname} must be strict bool, got {type(_bval).__name__}"
+                )
         if assert_finite_fp64(self.lambda_risk, "lambda_risk") < 0.0:
             raise ValueError("lambda_risk must be >= 0")
         if assert_finite_fp64(self.max_weight, "max_weight") <= 0.0:
@@ -9541,6 +9642,40 @@ def _helmert_orthonormal_basis_fp64(n_assets: int, device: torch.device) -> Tens
         z_mat[:m, j] = inv_norm
         z_mat[m, j] = -float(m) * inv_norm
     return z_mat
+
+
+def estimate_qis_covariance_fp64(
+    returns: Tensor,
+    *,
+    fm8_partition_id: Tensor | None = None,
+    asset_vol: Tensor | None = None,
+    valid_mask: Tensor | None = None,
+    era_tag: Tensor | None = None,
+    eig_floor: float = 1e-6,
+    row_devolatilize: bool = False,
+    demean: bool = False,
+    check_finite: bool = True,
+) -> Tensor:
+    """Wire certified ``FE-3`` ``devolatilized_ledoit_wolf_qis_fp64`` for portfolio risk/OW.
+
+    Defaults ``row_devolatilize=False, demean=False`` for exact parity with ``qis_covariance_fp64``;
+    enable ``row_devolatilize=True`` with ``fm8_partition_id`` for multi-regime FM-8 isolation.
+    """
+    from mars_titan.v15.kernels.triton_v15_fe_and_targets import (
+        devolatilized_ledoit_wolf_qis_fp64,
+    )
+
+    return devolatilized_ledoit_wolf_qis_fp64(
+        returns,
+        fm8_partition_id=fm8_partition_id,
+        asset_vol=asset_vol,
+        valid_mask=valid_mask,
+        era_tag=era_tag,
+        row_devolatilize=row_devolatilize,
+        eig_floor=eig_floor,
+        demean=demean,
+        check_finite=check_finite,
+    )
 
 
 def _factorize_psd_scaled_fp64(
@@ -11189,7 +11324,8 @@ class _ExactWhitenedFactorSolveFn(torch.autograd.Function):
                 r_tilde,
             )
 
-        assert z_mat is not None
+        if z_mat is None:
+            raise RuntimeError("z_mat unexpectedly None")
         m_dim = int(z_mat.shape[1])
         vec_hn = vec_nh.transpose(0, 1)  # [H, N]
         if not bool(torch.isfinite(vec_hn).all()):
@@ -12793,7 +12929,8 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
 
         if use_coupled:
             if sigma_eff_full is None:
-                assert sigma_diag is not None
+                if sigma_diag is None:
+                    raise RuntimeError("sigma_diag unexpectedly None")
                 sigma_eff_full = torch.diag_embed(sigma_diag)
             # P1-B5-14: Fold factor_B @ factor_F @ factor_B^T into coupled sigma_eff_full!
             if fb64 is not None and ff64 is not None:
@@ -12804,7 +12941,8 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
             )
             w_unc = self._solve_lq_coupled_from_qr(Q_dense, rhs_dense, h_len, n_assets)
         else:
-            assert sigma_diag is not None
+            if sigma_diag is None:
+                raise RuntimeError("sigma_diag unexpectedly None")
             w_unc = self._solve_lq_diagonal_or_woodbury(
                 mu_eff, w064, i_prior, sigma_diag, lam64, rho64, gam64, D, fb64, ff64
             )
@@ -12971,7 +13109,8 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
             else:
                 # P1-B5-15: Exact joint HN-D Hessian-metric constrained OW QP!
                 if Q_dense is None or rhs_dense is None:
-                    assert sigma_diag is not None
+                    if sigma_diag is None:
+                        raise RuntimeError("sigma_diag unexpectedly None")
                     s_full_qp = torch.diag_embed(sigma_diag)
                     if fb64 is not None and ff64 is not None:
                         fac_cov = torch.einsum("bnk,bkl,bml->bnm", fb64, ff64, fb64)
@@ -13196,7 +13335,8 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
                 * torch.einsum("bhi,bhij,bhj->b", w_proj, sigma_eff_full, w_proj)
             )
         else:
-            assert sigma_diag is not None
+            if sigma_diag is None:
+                raise RuntimeError("sigma_diag unexpectedly None")
             risk_term = (
                 0.5 * float(cfg.lambda_risk) * (w_proj * w_proj * sigma_diag).sum(dim=(-2, -1))
             )
@@ -13269,6 +13409,7 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
         partition_gross_budgets: Mapping[int, float] | None = None,
     ) -> MultiHorizonOWOutput:
         """Compute exact multi-horizon OW execution schedule ``w_{1..H}, u_{1..H}``."""
+        assert_strict_ieee_fp32_runtime_policy(device=mu_hat.device)
         _assert_ieee_fp32_or_fp64(mu_hat, "mu_hat")
         _assert_ieee_fp32_or_fp64(w0, "w0")
         if mu_hat.ndim == 2:
@@ -13922,16 +14063,18 @@ class DifferentiableMultiHorizonOWScheduler(nn.Module):
             econ_obj = econ_obj.squeeze(0)
 
         return MultiHorizonOWOutput(
-            weights=w_pub,
-            trades=trades_pub,
-            unconstrained_weights=w_unc.to(dtype=out_dtype),
-            ow_impact_trajectory=ow_traj.to(dtype=out_dtype),
-            expected_objective=exp_obj.to(dtype=out_dtype),
+            weights=attach_strict_ieee_fp32_backward_guard(w_pub),
+            trades=attach_strict_ieee_fp32_backward_guard(trades_pub),
+            unconstrained_weights=attach_strict_ieee_fp32_backward_guard(w_unc.to(dtype=out_dtype)),
+            ow_impact_trajectory=attach_strict_ieee_fp32_backward_guard(
+                ow_traj.to(dtype=out_dtype)
+            ),
+            expected_objective=attach_strict_ieee_fp32_backward_guard(exp_obj.to(dtype=out_dtype)),
             max_neutrality_residual=neut_res,
             max_box_residual=box_res,
             max_gross_residual=gross_res,
             kkt_stationarity_residual=kkt_res,
-            economic_objective=econ_obj.to(dtype=out_dtype),
+            economic_objective=attach_strict_ieee_fp32_backward_guard(econ_obj.to(dtype=out_dtype)),
         )
 
 
@@ -14050,6 +14193,13 @@ class ConformalEValueConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("require_upstream_cap", "enabled"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"ConformalEValueConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
         mode = coerce_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         eps = assert_finite_fp64(self.target_risk_epsilon, "target_risk_epsilon")
@@ -14970,6 +15120,12 @@ class PDCFRPlusConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("allow_relative_only", "enable_support_polish", "enabled"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"PDCFRPlusConfig.{_bname} must be strict bool, got {type(_bval).__name__}"
+                )
         object.__setattr__(self, "data_mode", coerce_data_mode(self.data_mode))
         if assert_finite_fp64(self.alpha_pos, "alpha_pos") <= 0.0:
             raise ValueError("alpha_pos must be > 0")
@@ -15492,7 +15648,7 @@ def _support_indifference_polish(
                 sx_fr = _solve_linear_exact_fraction(ax_fr, rhs_fr)[:m]
                 ys = np.array([float(v) for v in sy_fr], dtype=np.float64)
                 xs = np.array([float(v) for v in sx_fr], dtype=np.float64)
-            except Exception:
+            except (ZeroDivisionError, ValueError, ArithmeticError):
                 return False
         else:
             sub_s = sub / s_sub
@@ -16609,6 +16765,7 @@ class DifferentiableEntropicNashLayer(nn.Module):
         baseline_col: Tensor | None = None,
     ) -> EntropicNashOutput:
         """Compute differentiable entropic Nash strategies ``(row_strategy, col_strategy)``."""
+        assert_strict_ieee_fp32_runtime_policy(device=payoff_matrix.device)
         _assert_ieee_fp32_or_fp64(payoff_matrix, "payoff_matrix")
         if payoff_matrix.ndim == 2:
             m3 = payoff_matrix.unsqueeze(0)
@@ -16729,9 +16886,15 @@ class DifferentiableEntropicNashLayer(nn.Module):
         gv = _compute_game_value(x64, y64)
 
         return EntropicNashOutput(
-            row_strategy=x_s.squeeze(0) if squeeze_b else x_s,
-            col_strategy=y_s.squeeze(0) if squeeze_b else y_s,
-            game_value=(gv.squeeze(0) if squeeze_b else gv).to(dtype=out_dtype),
+            row_strategy=attach_strict_ieee_fp32_backward_guard(
+                x_s.squeeze(0) if squeeze_b else x_s
+            ),
+            col_strategy=attach_strict_ieee_fp32_backward_guard(
+                y_s.squeeze(0) if squeeze_b else y_s
+            ),
+            game_value=attach_strict_ieee_fp32_backward_guard(
+                (gv.squeeze(0) if squeeze_b else gv).to(dtype=out_dtype)
+            ),
             fixed_point_residual=fp_res,
             is_baseline_decision=has_baseline,
             equilibrium_certified=eq_cert,
@@ -16756,6 +16919,18 @@ class V15SotaDecisionStackConfig:
     entropic_nash_tau: float = 0.5
     entropic_nash_enabled: bool = True
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        for _bname in ("entropic_nash_enabled", "enabled"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"V15SotaDecisionStackConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
+        tau_v = assert_finite_fp64(self.entropic_nash_tau, "entropic_nash_tau")
+        if tau_v <= 0.0:
+            raise ValueError(f"entropic_nash_tau must be > 0, got {tau_v}")
 
 
 class V15SotaDecisionStack(nn.Module):

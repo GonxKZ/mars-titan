@@ -55,6 +55,10 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.horizon_labels import NS_PER_DAY
 from mars_titan.v15.contracts.types import (
     INT64_MAX,
@@ -968,13 +972,30 @@ def _validate_strict_nonneg_int64(value: Any, name: str) -> int:
     return iv
 
 
+def _safe_int_repr_rkt(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _validate_strict_int64_scalar(value: Any, name: str) -> int:
-    """Validate signed int64 scalar strictly excluding bool, Enum, INT64_MIN, and out-of-range."""
-    if isinstance(value, (bool, Enum)) or not isinstance(value, (int, np.integer)):
+    """Validate signed int64 scalar (excludes bool, Enum, timedelta64, uint64, out-of-range)."""
+    if type(value) is int:
+        iv = value
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
+    ):
+        iv = int(value)
+    else:
         raise TypeError(f"{name} must be signed int64, got {type(value).__name__}")
-    iv = int(value)
     if iv == INT64_MIN or iv < INT64_MIN or iv > INT64_MAX:
-        raise ValueError(f"{name}={iv} out of valid signed int64 range ({INT64_MIN}, {INT64_MAX}]")
+        raise ValueError(
+            f"{name}={_safe_int_repr_rkt(iv)} out of valid signed int64 range "
+            f"({INT64_MIN}, {INT64_MAX}]"
+        )
     return iv
 
 
@@ -1019,7 +1040,8 @@ class _DisjointIntervalTree:
     @classmethod
     def _rot_left(cls, z: _IntervalAVLNode) -> _IntervalAVLNode:
         y = z.right
-        assert y is not None
+        if y is None:
+            raise RuntimeError("AVL left-rotate invariant violated: z.right is None")
         z.right = y.left
         y.left = z
         cls._update_h(z)
@@ -1029,7 +1051,8 @@ class _DisjointIntervalTree:
     @classmethod
     def _rot_right(cls, z: _IntervalAVLNode) -> _IntervalAVLNode:
         y = z.left
-        assert y is not None
+        if y is None:
+            raise RuntimeError("AVL right-rotate invariant violated: z.left is None")
         z.left = y.right
         y.right = z
         cls._update_h(z)
@@ -1041,12 +1064,14 @@ class _DisjointIntervalTree:
         cls._update_h(node)
         bal = cls._h(node.left) - cls._h(node.right)
         if bal > 1:
-            assert node.left is not None
+            if node.left is None:
+                raise RuntimeError("AVL rebalance invariant violated: node.left is None")
             if cls._h(node.left.left) < cls._h(node.left.right):
                 node.left = cls._rot_left(node.left)
             return cls._rot_right(node)
         if bal < -1:
-            assert node.right is not None
+            if node.right is None:
+                raise RuntimeError("AVL rebalance invariant violated: node.right is None")
             if cls._h(node.right.right) < cls._h(node.right.left):
                 node.right = cls._rot_right(node.right)
             return cls._rot_left(node)
@@ -1838,7 +1863,8 @@ class RegimeShiftKillSwitch:
                 )
         else:
             if is_live_emission and self._last_conf_emit_day_bucket is not None:
-                assert self._last_conf_emit_session_id is not None
+                if self._last_conf_emit_session_id is None:
+                    raise RuntimeError("_last_conf_emit_session_id unexpectedly None")
                 if (
                     day_bucket == self._last_conf_emit_day_bucket
                     and sess_val != self._last_conf_emit_session_id
@@ -2815,7 +2841,8 @@ class RegimeShiftKillSwitch:
                 return None, 0.0, ready, True
 
             if self._turb_log_stats.count >= cfg.turb_z_min_obs:
-                assert self._turb_log_stats.mean is not None
+                if self._turb_log_stats.mean is None:
+                    raise RuntimeError("_turb_log_stats.mean unexpectedly None")
                 mu_log = float(self._turb_log_stats.mean)
                 sd_log = max(float(self._turb_log_stats.std(ddof=1)), float(cfg.turb_z_eps))
                 z_t = (y_t - mu_log) / sd_log
@@ -3293,7 +3320,8 @@ class RegimeShiftKillSwitch:
 
         self._last_conf_invalidated = False
 
-        assert cfg.conformal_min_ready_blocks is not None
+        if cfg.conformal_min_ready_blocks is None:
+            raise RuntimeError("conformal_min_ready_blocks unexpectedly None")
         if min_phase_blocks < cfg.conformal_min_ready_blocks:
             self._last_conf_stream_ucb = None
             self._last_conf_ready = False
@@ -4054,13 +4082,14 @@ class RegimeShiftKillSwitch:
             # P1-B2-New / Pass 5A P1.7: Bind same-emission feedback strictly to newly minted ID
             # AFTER selection (defaulting omitted maturity to earliest_mat_out)!
             if is_same_emission_conf and dec_id_out is not None and pi_obs_ok:
-                assert (
-                    dec_sel_out is not None
-                    and dec_pi_out is not None
-                    and emit_sess_out is not None
-                    and emit_bucket_out is not None
-                    and earliest_mat_out is not None
-                )
+                if (
+                    dec_sel_out is None
+                    or dec_pi_out is None
+                    or emit_sess_out is None
+                    or emit_bucket_out is None
+                    or earliest_mat_out is None
+                ):
+                    raise RuntimeError("Same-emission conformal state fields unexpectedly None")
                 c_mat_same = (
                     self._validate_ts(conformal_matured_ts_ns, "conformal_matured_ts_ns")
                     if conformal_matured_ts_ns is not None
@@ -4579,6 +4608,13 @@ class OrthogonalRegimeMoEConfig:
     isolate_init_rng: bool = True
 
     def __post_init__(self) -> None:
+        for _bname in ("enabled", "isolate_init_rng"):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"OrthogonalRegimeMoEConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
         if (
             isinstance(self.hidden_dim, bool)
             or not isinstance(self.hidden_dim, int)
@@ -4701,9 +4737,12 @@ class _RegimeSpecialistExpert(nn.Module):
         )
 
     def forward(self, x_norm_32: Tensor) -> Tensor:
+        assert_strict_ieee_fp32_runtime_policy(device=x_norm_32.device)
         _assert_ieee_float_tensor(self.w_up.weight, "expert.w_up.weight")
         _assert_ieee_float_tensor(self.w_down.weight, "expert.w_down.weight")
-        return self.w_down(nn.functional.silu(self.w_up(x_norm_32)))
+        return attach_strict_ieee_fp32_backward_guard(
+            self.w_down(nn.functional.silu(self.w_up(x_norm_32)))
+        )
 
 
 def _coerce_moe_int64_tensor(
@@ -4714,12 +4753,15 @@ def _coerce_moe_int64_tensor(
     device: torch.device,
 ) -> Tensor:
     """Validate signed int64 scalar or tensor broadcastable to ``prefix``."""
-    if isinstance(value, (bool, Enum)):
+    if isinstance(value, (bool, np.bool_, Enum, np.timedelta64, np.datetime64)):
         raise TypeError(f"{name} must be signed int64, got {type(value).__name__}")
+    if isinstance(value, np.unsignedinteger):
+        raise TypeError(f"{name} must be signed int64, got unsigned {type(value).__name__}")
     if isinstance(value, (int, np.integer)):
         iv = int(value)
         if iv == INT64_MIN or iv < INT64_MIN or iv > INT64_MAX:
-            raise ValueError(f"{name}={iv} out of valid signed int64 range")
+            val_repr = f"<int bit_length={iv.bit_length()}>" if iv.bit_length() > 128 else str(iv)
+            raise ValueError(f"{name}={val_repr} out of valid signed int64 range")
         return torch.full(prefix, iv, dtype=torch.int64, device=device)
     if not isinstance(value, Tensor):
         raise TypeError(f"{name} must be signed int64 Tensor or int, got {type(value).__name__}")
@@ -5388,7 +5430,10 @@ class OrthogonalRegimeMoERouter(nn.Module):
         eps = float(self.config.ortho_eps)
         cols: list[Tensor] = []
         for expert in self.experts:
-            assert isinstance(expert, _RegimeSpecialistExpert)
+            if not isinstance(expert, _RegimeSpecialistExpert):
+                raise TypeError(
+                    f"expert must be _RegimeSpecialistExpert, got {type(expert).__name__}"
+                )
             v = expert.flat_signature_fp64()
             norm = torch.sqrt((v * v).sum() + eps)
             cols.append(v / norm)
@@ -5452,7 +5497,8 @@ class OrthogonalRegimeMoERouter(nn.Module):
             )
             return zero_bias, unif_loads, part_t
 
-        assert part_t is not None
+        if part_t is None:
+            raise RuntimeError("part_t unexpectedly None")
         ts_t = _coerce_moe_int64_tensor(
             decision_ts_ns, name="decision_ts_ns", prefix=prefix, device=device
         )
@@ -5502,7 +5548,14 @@ class OrthogonalRegimeMoERouter(nn.Module):
           the total loss is additive across partitions, inserting, removing, perturbing, or masking
           foreign-market tokens induces literal ``0.000e+00`` drift on local-partition gradients.
         """
-        is_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        if type(return_details) is not bool:
+            raise TypeError(
+                f"return_details must be strict bool, got {type(return_details).__name__}"
+            )
+        assert_strict_ieee_fp32_runtime_policy(device=hidden.device)
+        is_enabled = self.enabled if enabled is None else enabled
         if not is_enabled:
             if not return_details:
                 return hidden
@@ -5673,7 +5726,8 @@ class OrthogonalRegimeMoERouter(nn.Module):
                 else:
                     load_balance_loss = tok_lb.mean()
             elif lb_mode == "partition_pooled":
-                assert part_t is not None
+                if part_t is None:
+                    raise RuntimeError("part_t unexpectedly None for partition_pooled mode")
                 f_active = dispatch_frac_per_tok.reshape(-1, self.n_experts)[vm_flat]
                 parts_active = part_t.reshape(-1)[vm_flat]
                 uniq_parts = sorted(int(v) for v in torch.unique(parts_active).tolist())
@@ -5699,18 +5753,23 @@ class OrthogonalRegimeMoERouter(nn.Module):
             + float(self.config.lambda_simbal_router) * simbal_loss
         )
 
+        out = attach_strict_ieee_fp32_backward_guard(out)
         if not return_details:
             return out
 
         return OrthogonalRegimeMoEOutput(
             output=out,
-            router_probs=router_probs_64.to(dtype=orig_dtype),
-            router_full_probs=soft_probs_64.to(dtype=orig_dtype),
+            router_probs=attach_strict_ieee_fp32_backward_guard(
+                router_probs_64.to(dtype=orig_dtype)
+            ),
+            router_full_probs=attach_strict_ieee_fp32_backward_guard(
+                soft_probs_64.to(dtype=orig_dtype)
+            ),
             router_entropy_norm=router_entropy_norm,
-            load_balance_loss=load_balance_loss,
-            orthogonality_loss=ortho_loss,
-            simbal_router_ortho_loss=simbal_loss,
-            total_aux_loss=total_aux,
+            load_balance_loss=attach_strict_ieee_fp32_backward_guard(load_balance_loss),
+            orthogonality_loss=attach_strict_ieee_fp32_backward_guard(ortho_loss),
+            simbal_router_ortho_loss=attach_strict_ieee_fp32_backward_guard(simbal_loss),
+            total_aux_loss=attach_strict_ieee_fp32_backward_guard(total_aux),
             expert_gram_matrix=gram_mat,
             max_offdiag_abs_cos=max_off,
             regime_names=self.regime_names,

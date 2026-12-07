@@ -1412,6 +1412,135 @@ void test_pass2_audit_regressions() {
     ++g_tests_passed;
 }
 
+void test_w2_9plus_fm8_partitions_dd64_and_reserved() {
+    // S1-P0-06 + S1-P1-16: 12 assets spanning all 9 canonical FM-8 partitions (exceeds old reserve(8)!)
+    // plus DD64 compensated linear policy dot [1e16, 1.0, -1e16] -> 1.0, reserved rejection, INT64_MIN+1.
+    constexpr uint32_t B = 1U;
+    constexpr uint32_t T = 2U;
+    constexpr uint32_t N = 9U;
+    constexpr uint32_t F = 3U;
+    const int32_t fm8_9[N] = {17, 18, 22, 23, 35, 38, 39, 52, 53};
+    const uint8_t mkt_9[N] = {1, 1, 1, 1, 2, 2, 2, 3, 3};
+
+    std::vector<V15AssetStateV3> init_assets(N);
+    for (uint32_t i = 0U; i < N; ++i) {
+        init_assets[i] = V15AssetStateV3{};
+        init_assets[i].asset_uid = 500LL + static_cast<int64_t>(i);
+        init_assets[i].market_id = mkt_9[i];
+        init_assets[i].lot_size_micro = QTY_MICRO_SCALE;
+        init_assets[i].tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        init_assets[i].last_valid_mark_px_i64 = 100LL * PRICE_TICK_SCALE;
+    }
+    V15AccountStateV3 init_acc{};
+    init_acc.cash_femto =
+        V15I128Wire::from_i128(static_cast<i128>(1'000'000LL) * static_cast<i128>(1'000'000'000'000'000LL));
+    init_acc.nav_femto = init_acc.cash_femto;
+
+    V15RolloutWorldConfig wcfg{};
+    wcfg.max_abs_weight_f64 = 1.0;
+    wcfg.gross_leverage_cap_f64 = 0.5;
+    wcfg.action_mode = V15_ROLLOUT_ACTION_LINEAR_POLICY;
+    wcfg.world_seed = 77U;
+    wcfg.env_id = 1U;
+
+    V15RolloutExecParams params{};
+    params.n_worlds = B;
+    params.n_steps = T;
+    params.n_assets = N;
+    params.shared_clocks = 1U;
+    params.shared_bars = 1U;
+    params.book_update_last_ts = 1U;
+
+    const int64_t d_ts[T] = {1'600'000'000'000'000'000LL, 1'600'086'400'000'000'000LL};
+    const int64_t o_ts[T] = {d_ts[0], d_ts[1]};
+    const int64_t c_ts[T] = {d_ts[0] + 3'600'000'000'000LL, d_ts[1] + 3'600'000'000'000LL};
+    std::vector<int64_t> px(T * N, 100LL * PRICE_TICK_SCALE);
+    std::vector<int64_t> adv(T * N, 1'000'000LL * QTY_MICRO_SCALE);
+    std::vector<double> feats(T * N * F, 0.0);
+    for (uint32_t ti = 0U; ti < T; ++ti) {
+        for (uint32_t i = 0U; i < N; ++i) {
+            const std::size_t off = (static_cast<std::size_t>(ti) * N + i) * F;
+            feats[off + 0U] = 1e16;
+            feats[off + 1U] = 0.25;
+            feats[off + 2U] = -1e16;
+        }
+    }
+    const double pw[F] = {1.0, 1.0, 1.0};
+
+    V15RolloutSoABarViews bv{};
+    bv.decision_ts_ns = d_ts;
+    bv.open_ts_ns = o_ts;
+    bv.close_ts_ns = c_ts;
+    bv.prev_close_px_i64 = px.data();
+    bv.open_px_i64 = px.data();
+    bv.close_px_i64 = px.data();
+    bv.adv_micro = adv.data();
+
+    V15RolloutPolicyViews pv{};
+    pv.features_f64 = feats.data();
+    pv.policy_weights_f64 = pw;
+    pv.fm8_partition_ids = fm8_9;
+    pv.n_features = F;
+
+    std::vector<int64_t> exec_q(T * N, 0LL);
+    V15RolloutSoAOutputs outs{};
+    outs.out_exec_qty_micro = exec_q.data();
+
+    require(v15_rollout_soa_execute(&params, &wcfg, init_assets.data(), &init_acc, nullptr, &bv,
+                                    &pv, &outs) == V15_SIM_OK,
+            "W2 S1-P0-06: 9 canonical FM-8 partitions succeed without noexcept abort");
+    // DD64 dot yields 0.25 (naive dot cancels to 0.0!) => target_qty = 0.25 * 1e6 / 100 = 2500 shares!
+    require(exec_q[0] == 2500LL * QTY_MICRO_SCALE,
+            "W2 S1-P1-16: DD64 dot preserves 0.25 amidst +/-1e16 cancellation");
+
+    // Non-zero params.reserved & policy.reserved fail closed
+    auto bad_params = params;
+    bad_params.reserved[0] = 1U;
+    require(v15_rollout_soa_execute(&bad_params, &wcfg, init_assets.data(), &init_acc, nullptr, &bv,
+                                    &pv, &outs) == V15_SIM_INVALID_ARGUMENT,
+            "W2 S1-P1-16: non-zero params.reserved rejected");
+    auto bad_pv = pv;
+    bad_pv.reserved[1] = 2U;
+    require(v15_rollout_soa_execute(&params, &wcfg, init_assets.data(), &init_acc, nullptr, &bv,
+                                    &bad_pv, &outs) == V15_SIM_INVALID_ARGUMENT,
+            "W2 S1-P1-16: non-zero policy.reserved rejected");
+
+    // INT64_MIN+1 clock sentinel rejected fail-closed
+    int64_t bad_d_ts[T] = {std::numeric_limits<int64_t>::min() + 1LL, d_ts[1]};
+    auto bad_bv = bv;
+    bad_bv.decision_ts_ns = bad_d_ts;
+    require(v15_rollout_soa_execute(&params, &wcfg, init_assets.data(), &init_acc, nullptr, &bad_bv,
+                                    &pv, &outs) == V15_SIM_INVALID_ARGUMENT,
+            "W2 S1-P2-13: INT64_MIN+1 decision_ts_ns rejected");
+
+    // book_update_last_ts=1 sets has_committed_ts=1
+    std::vector<V15FlatBookL2> init_books(N);
+    std::vector<V15FlatBookL2> final_books(N);
+    std::vector<uint8_t> has_l2(T * N, 1U);
+    std::vector<int64_t> bpx(T * N, 99LL * PRICE_TICK_SCALE);
+    std::vector<int64_t> apx(T * N, 100LL * PRICE_TICK_SCALE);
+    std::vector<int64_t> bqty(T * N, 50'000LL * QTY_MICRO_SCALE);
+    for (auto &bk : init_books) {
+        bk.last_ts_ns = std::numeric_limits<int64_t>::min();
+        bk.has_committed_ts = 0U;
+    }
+    auto bv_bk = bv;
+    bv_bk.has_book_l2 = has_l2.data();
+    bv_bk.book_top_bid_px_i64 = bpx.data();
+    bv_bk.book_top_bid_qty_i64 = bqty.data();
+    bv_bk.book_top_ask_px_i64 = apx.data();
+    bv_bk.book_top_ask_qty_i64 = bqty.data();
+    outs.out_final_books = final_books.data();
+    require(v15_rollout_soa_execute(&params, &wcfg, init_assets.data(), &init_acc, init_books.data(),
+                                    &bv_bk, &pv, &outs) == V15_SIM_OK,
+            "W2 S1-P1-16: book_update_last_ts ok");
+    require(final_books[0].has_committed_ts == 1U && final_books[0].last_ts_ns == o_ts[1],
+            "W2 S1-P1-16: has_committed_ts set to 1 on top-book ts update");
+
+    std::cout << "[PASS] W2 9+ FM-8 partitions, DD64 dot, reserved[], INT64_MIN+1, & has_committed_ts\n";
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -1421,6 +1550,7 @@ int main() {
     test_causality_and_fm8_zero_bleed();
     test_fail_closed_guards_and_atomic_rollback();
     test_pass2_audit_regressions();
+    test_w2_9plus_fm8_partitions_dd64_and_reserved();
     test_throughput_t252_b16();
     std::cout << "ALL " << g_tests_passed << " C++20 SoA ROLLOUT TESTS PASSED!\n";
     return 0;

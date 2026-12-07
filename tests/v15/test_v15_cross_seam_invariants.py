@@ -956,7 +956,15 @@ def test_dataset_era_adapter_clean_boot_subprocess_no_warnings() -> None:
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["CUDA_VISIBLE_DEVICES"] = ""
     code = (
+        "import torch;"
+        "b = (torch.backends.cudnn.allow_tf32, torch.backends.cudnn.conv.fp32_precision, "
+        "torch.backends.cudnn.rnn.fp32_precision);"
         "from mars_titan.v15.families.dataset_era_adapter import _assert_no_autocast_active;"
+        "a = (torch.backends.cudnn.allow_tf32, torch.backends.cudnn.conv.fp32_precision, "
+        "torch.backends.cudnn.rnn.fp32_precision);"
+        "assert a == b, f'import mutated cudnn: {b!r} -> {a!r}';"
+        "from mars_titan.ops.blackwell_async_concurrency import enforce_strict_ieee_fp32_knobs;"
+        "enforce_strict_ieee_fp32_knobs();"
         "_assert_no_autocast_active('fresh_boot')"
     )
     proc = subprocess.run(

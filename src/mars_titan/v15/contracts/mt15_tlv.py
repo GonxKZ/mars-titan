@@ -289,9 +289,7 @@ class FxAndCurrencyPayload:
         if assert_finite_fp64(self.fx_in_prim, "fx_in_prim") <= 0.0:
             raise ValueError(f"fx_in_prim must be > 0, got {self.fx_in_prim} (9A-P0-6)")
         if assert_finite_fp64(self.fx_out_scen_prim, "fx_out_scen_prim") <= 0.0:
-            raise ValueError(
-                f"fx_out_scen_prim must be > 0, got {self.fx_out_scen_prim} (9A-P0-6)"
-            )
+            raise ValueError(f"fx_out_scen_prim must be > 0, got {self.fx_out_scen_prim} (9A-P0-6)")
         if self.fx_in_hedge_opt is not None:
             if assert_finite_fp64(self.fx_in_hedge_opt, "fx_in_hedge_opt") <= 0.0:
                 raise ValueError(
@@ -954,7 +952,14 @@ class MarketDecisionTicket:
         # 1. Verify wire bytes round-trip cleanly & match this ticket
         try:
             decoded = decode_mt15_ticket(msg)
-        except Exception as exc:
+        except (
+            MT15DecodeError,
+            ValueError,
+            TypeError,
+            struct.error,
+            UnicodeDecodeError,
+            OverflowError,
+        ) as exc:
             return TicketVerificationResult(
                 ok=False,
                 verdict=PermissibilityVerdict.REJECT_INVARIANT_VIOLATION,
@@ -1105,7 +1110,10 @@ def encode_mt15_ticket(ticket: MarketDecisionTicket) -> bytes:
         ticket.key_id,
         16,
     )
-    assert len(header) == MT15_HEADER_BYTES
+    if len(header) != MT15_HEADER_BYTES:
+        raise RuntimeError(
+            f"encoded MT15 header length {len(header)} != expected {MT15_HEADER_BYTES}"
+        )
     return header + body
 
 

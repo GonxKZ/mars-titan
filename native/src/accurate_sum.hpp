@@ -21,10 +21,10 @@ class AccurateSum {
         if (!std::isfinite(value)) {
             return false;
         }
+        std::array<double, partial_capacity> next_partials{};
         std::size_t retained = 0;
-        const std::span partials{partials_};
         for (std::size_t index = 0; index < count_; ++index) {
-            double other = partials[index];
+            double other = partials_[index];
             if (std::abs(value) < std::abs(other)) {
                 std::swap(value, other);
             }
@@ -34,17 +34,18 @@ class AccurateSum {
                 return false;
             }
             if (low != 0) {
-                partials[retained++] = low;
+                next_partials[retained++] = low;
             }
             value = high;
         }
-        count_ = retained;
         if (value != 0) {
-            if (count_ == partials_.size()) {
+            if (retained == next_partials.size()) {
                 return false;
             }
-            partials[count_++] = value;
+            next_partials[retained++] = value;
         }
+        partials_ = next_partials;
+        count_ = retained;
         return true;
     }
 
@@ -87,7 +88,14 @@ struct CashMovements {
     AccurateSum magnitude;
 
     [[nodiscard]] bool add(double value) noexcept {
-        return balance.add(value) && magnitude.add(std::abs(value));
+        AccurateSum next_balance = balance;
+        AccurateSum next_magnitude = magnitude;
+        if (!next_balance.add(value) || !next_magnitude.add(std::abs(value))) {
+            return false;
+        }
+        balance = next_balance;
+        magnitude = next_magnitude;
+        return true;
     }
 
     [[nodiscard]] double reconciled() const noexcept {

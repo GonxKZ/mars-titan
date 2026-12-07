@@ -122,53 +122,8 @@ def assert_canonical_family_id(family_id: Any) -> str:
     return family_id
 
 
-# Initialize PyTorch's default cuDNN TF32 knob to False strictly when the process is still
-# at clean default FP32 settings (matching sibling tier_b modules; never masking an explicit
-# caller TF32/precision mutation or single-subknob cudnn.{conv,rnn}='tf32' toggle!).
-def _init_default_cudnn_ieee() -> None:
-    try:
-        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
-            return
-        if torch.get_default_dtype() not in (torch.float32, torch.float64):
-            return
-        if str(getattr(torch.backends, "fp32_precision", "none")).lower() not in ("ieee", "none"):
-            return
-        mkldnn_be = getattr(torch.backends, "mkldnn", None)
-        if mkldnn_be is not None:
-            for obj in (
-                mkldnn_be,
-                getattr(mkldnn_be, "matmul", None),
-                getattr(mkldnn_be, "conv", None),
-                getattr(mkldnn_be, "rnn", None),
-            ):
-                if obj is not None and str(getattr(obj, "fp32_precision", "none")).lower() not in (
-                    "ieee",
-                    "none",
-                ):
-                    return
-        cuda_be = getattr(torch.backends, "cuda", None)
-        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-        if matmul_be is None or bool(getattr(matmul_be, "allow_tf32", False)):
-            return
-        if str(getattr(matmul_be, "fp32_precision", "none")).lower() not in ("ieee", "none"):
-            return
-        if torch.get_float32_matmul_precision() != "highest":
-            return
-        cudnn_be = getattr(torch.backends, "cudnn", None)
-        if cudnn_be is not None and str(getattr(cudnn_be, "fp32_precision", "none")).lower() in (
-            "ieee",
-            "none",
-        ):
-            # Guard against masking explicit single-subknob cudnn.{conv,rnn}='tf32' mutations
-            # (conv != rnn raises mixed-API RuntimeError here and returns untouched!).
-            if not bool(cudnn_be.allow_tf32):
-                return
-            cudnn_be.allow_tf32 = False
-    except RuntimeError:
-        return
-
-
-_init_default_cudnn_ieee()
+# P0-5: Do NOT mutate torch.backends.cudnn.allow_tf32 at module import time; callers invoke
+# enforce_strict_ieee_fp32() explicitly at runtime entrypoints.
 
 
 __all__ = [
@@ -563,6 +518,19 @@ def _require_strict_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _safe_int_repr_asp(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
+def _safe_val_repr_asp(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return _safe_int_repr_asp(val)
+    return repr(val)
+
+
 def _require_strict_int(
     value: Any,
     name: str,
@@ -570,13 +538,27 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(value, (int, np.signedinteger)):
-        raise TypeError(f"{name} must be strict signed int, got {type(value).__name__} ({value!r})")
-    iv = int(value)
+    if type(value) is int:
+        iv = value
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
+    ):
+        iv = int(value)
+    else:
+        raise TypeError(
+            f"{name} must be strict signed int, got {type(value).__name__} "
+            f"({_safe_val_repr_asp(value)})"
+        )
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr_asp(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr_asp(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr_asp(iv)}")
     return iv
 
 
@@ -607,9 +589,14 @@ def _require_finite_float(
         raise TypeError(
             f"{name} violates V15 #1934 pure IEEE FP32/FP64 policy: got dtype={value.dtype}"
         )
-    fv = float(value)
+    if type(value) is int and value.bit_length() > 1024:
+        raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr_asp(value)})")
+    try:
+        fv = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows IEEE FP64 ({_safe_val_repr_asp(value)})") from exc
     if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got {fv!r}")
     if strictly_positive and fv <= 0.0:
         raise ValueError(f"{name} must be > 0, got {fv}")
     if min_value is not None and fv < min_value:
@@ -628,13 +615,15 @@ def _coerce_data_mode(mode: DataMode | str | int) -> DataMode:
         raise TypeError(
             f"data_mode must be mars_titan.v15.contracts.types.DataMode, got {type(mode).__name__}"
         )
-    if isinstance(mode, (int, np.signedinteger)):
+    if isinstance(mode, (np.timedelta64, np.datetime64)):
+        raise TypeError(f"Unsupported data_mode type {type(mode).__name__}")
+    if type(mode) is int or (isinstance(mode, np.signedinteger) and mode.dtype.kind == "i"):
         iv = int(mode)
         if iv == int(DataMode.MODE_A_PRE2024):
             return DataMode.MODE_A_PRE2024
         if iv == int(DataMode.MODE_B_LIVE_T0):
             return DataMode.MODE_B_LIVE_T0
-        raise ValueError(f"Invalid data_mode int {iv}; expected 0 or 1")
+        raise ValueError(f"Invalid data_mode int {_safe_int_repr_asp(iv)}; expected 0 or 1")
     if type(mode) is str:
         norm = mode.strip().upper()
         if norm in ("MODE_A", "MODE_A_PRE2024", "RESEARCH_HISTORICAL"):
@@ -726,16 +715,23 @@ def _as_checked_int64_array(
         if raw.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
             raise TypeError(f"{name} torch.Tensor must be signed integer dtype, got {raw.dtype}")
         arr = raw.detach().cpu().numpy().astype(np.int64, copy=True)
+    elif isinstance(raw, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     elif isinstance(raw, np.ndarray):
-        if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.floating):
+        if type(raw) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(raw).__name__}"
+            )
+        if raw.dtype == np.bool_ or raw.dtype.kind in ("f", "m", "M"):
             raise TypeError(f"{name} must be exact signed integer array, got dtype={raw.dtype}")
-        if np.issubdtype(raw.dtype, np.unsignedinteger):
+        if raw.dtype.kind == "u":
             if raw.size > 0 and int(np.max(raw)) > INT64_MAX:
                 raise ValueError(f"{name} unsigned integer overflows signed int64")
             raise TypeError(
                 f"{name} must be exact signed integer array, got unsigned dtype={raw.dtype}"
             )
-        if np.issubdtype(raw.dtype, np.signedinteger):
+        if raw.dtype.kind == "i":
             arr = raw.astype(np.int64, copy=True)
         elif raw.dtype == np.object_:
             flat = raw.ravel().tolist()
@@ -876,7 +872,14 @@ def _as_fp64_reject_reduced(raw: Any, name: str) -> np.ndarray:
                 f"{name} violates V15 #1934 pure IEEE FP32/FP64 policy: got torch dtype={raw.dtype}"
             )
         return raw.detach().cpu().numpy().astype(np.float64, copy=True)
+    if isinstance(raw, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray (silent unmasking prevented)")
     if isinstance(raw, np.ndarray):
+        if type(raw) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(raw).__name__}"
+            )
         if raw.dtype in (np.float32, np.float64):
             return raw.astype(np.float64, copy=True)
         if raw.dtype == np.object_:
@@ -1979,6 +1982,36 @@ class CausalPerAssetFFD:
             ffd_orders_used=MappingProxyType(orders_used),
             burnin_masked_count=burnin_masked,
         )
+
+
+def purify_scale_only_causal_revin_fp32(
+    x: Tensor,
+    *,
+    window: int = 20,
+    scale_mode: Literal["welford", "mad", "rms"] = "welford",
+    valid_mask: Tensor | None = None,
+    era_tag: Tensor | None = None,
+    fm8_partition_id: Tensor | None = None,
+    time_dim: int = 1,
+    eps_floor: float = 1e-6,
+    return_scale: bool = True,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Wire certified ``FE-2`` ``scale_only_causal_revin_fp32`` (ZERO ``+mu_w`` mean re-add)."""
+    from mars_titan.v15.kernels.triton_v15_fe_and_targets import scale_only_causal_revin_fp32
+
+    is_capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    return scale_only_causal_revin_fp32(
+        x,
+        window=window,
+        scale_mode=scale_mode,
+        valid_mask=valid_mask,
+        era_tag=era_tag,
+        fm8_partition_id=fm8_partition_id,
+        time_dim=time_dim,
+        eps_floor=eps_floor,
+        return_scale=return_scale,
+        check_finite=not is_capturing,
+    )
 
 
 def _validate_unique_asset_ids(

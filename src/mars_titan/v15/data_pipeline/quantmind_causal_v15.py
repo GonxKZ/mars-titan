@@ -407,8 +407,37 @@ def compute_event_asset_uid(
             listing_epoch_id=listing_epoch_id,
         )
     uid = int(desc.asset_uid)
-    assert 0 <= uid <= ASSET_UID_MASK_62 and uid != SO_A_PADDING_ASSET_UID
+    if not (0 <= uid <= ASSET_UID_MASK_62 and uid != SO_A_PADDING_ASSET_UID):
+        raise RuntimeError(
+            f"Derived asset_uid {uid:#x} outside valid 62-bit non-padding contract "
+            f"[0, {ASSET_UID_MASK_62:#x}]"
+        )
     return uid
+
+
+def _safe_std_fp64(vals: Sequence[float], *, ddof: int = 0) -> float:
+    """Overflow- and cancellation-free FP64 std via 0-ULP dyadic frexp/ldexp + anchor shift."""
+    arr = np.asarray(vals, dtype=np.float64).ravel()
+    n = int(arr.size)
+    if n == 0 or n <= ddof:
+        return 0.0
+    if not bool(np.all(np.isfinite(arr))):
+        return float("nan")
+    mag = float(np.max(np.abs(arr)))
+    if mag == 0.0:
+        return 0.0
+    _, exp = math.frexp(mag)
+    xs = np.ldexp(arr, -exp)
+    shifted = xs - float(xs[0])
+    d_mean = math.fsum(shifted.tolist()) / float(n)
+    resid = shifted - d_mean
+    r_max = float(np.max(np.abs(resid)))
+    if r_max == 0.0:
+        return 0.0
+    _, r_exp = math.frexp(r_max)
+    rn = np.ldexp(resid, -r_exp)
+    ss = math.fsum((rn * rn).tolist())
+    return math.ldexp(math.sqrt(ss / float(n - ddof)), exp + r_exp)
 
 
 def compute_session_decision_cutoffs_ns(
@@ -667,7 +696,10 @@ def filter_and_quarantine_events_causal(
                     n_primaries_kept += 1
                 continue
 
-            assert ev.ticker is not None
+            if ev.ticker is None:
+                raise RuntimeError(
+                    f"Non-macro event {ev.event_id!r} missing required ticker after scope guard"
+                )
             tk = ev.ticker.strip().upper()
             # P1-19 & Pass 4A-FDA P1-4 parity: key BOTH dedup & cross-entity fan-out strictly by
             # permanent asset_uid when present so reused tickers with distinct UIDs NEVER collide!
@@ -782,7 +814,8 @@ def filter_and_quarantine_events_causal(
         + accounting["n_quarantined"]
         + accounting["n_rejected_causality"]
     )
-    assert total_accounted == n_in, f"Accounting mismatch: {total_accounted} != {n_in}"
+    if total_accounted != n_in:
+        raise RuntimeError(f"Accounting mismatch: {total_accounted} != {n_in}")
 
     return QuarantineResult(
         accepted_events=tuple(accepted),
@@ -977,9 +1010,7 @@ def compute_quantmind_causal_v15_csr(
     if session_cutoff_ts_ns is not None:
         row_cutoffs_ns = np.asarray(session_cutoff_ts_ns, dtype=np.int64)
         if row_cutoffs_ns.shape != (t_len,):
-            raise ValueError(
-                f"session_cutoff_ts_ns shape {row_cutoffs_ns.shape} != ({t_len},)"
-            )
+            raise ValueError(f"session_cutoff_ts_ns shape {row_cutoffs_ns.shape} != ({t_len},)")
         if t_len > 1 and bool(np.any(np.diff(row_cutoffs_ns) < 0)):
             raise ValueError("session_cutoff_ts_ns must be monotonically non-decreasing")
         # P1-18: cross-check EVERY custom cutoff against exact local market-timezone civil date!
@@ -1057,9 +1088,7 @@ def compute_quantmind_causal_v15_csr(
     if seal_ts_ns is not None and seal_epoch_day is not None:
         pre_mask = (row_cutoffs_ns < seal_ts_ns) & (se < seal_epoch_day)
         valid_cutoffs = row_cutoffs_ns[pre_mask]
-        pre_cutoff_ns = (
-            int(valid_cutoffs.max()) if valid_cutoffs.size > 0 else int(seal_ts_ns) - 1
-        )
+        pre_cutoff_ns = int(valid_cutoffs.max()) if valid_cutoffs.size > 0 else int(seal_ts_ns) - 1
     else:
         pre_cutoff_ns = int(row_cutoffs_ns.max())
 
@@ -1142,7 +1171,10 @@ def compute_quantmind_causal_v15_csr(
         if ev.asset_uid is not None:
             aid = uid_to_slot.get((mkt, ev_itype, int(ev.asset_uid)))
         else:
-            assert ev.ticker is not None
+            if ev.ticker is None:
+                raise RuntimeError(
+                    f"Non-macro event {ev.event_id!r} missing both asset_uid and ticker"
+                )
             cand_slots = key_to_slots.get((mkt, ev_itype, ev.ticker.strip().upper()))
             if cand_slots is None:
                 aid = None
@@ -1284,7 +1316,7 @@ def compute_quantmind_causal_v15_csr(
                 att_21d = lam_21 * att_21d + (1.0 - lam_21) * cnt_log
 
                 novelty = float(novel_hits / max(total_toks, 1)) if total_toks > 0 else 0.0
-                disp = float(np.std(pols)) if len(pols) >= 2 else 0.0
+                disp = _safe_std_fp64(pols, ddof=0) if len(pols) >= 2 else 0.0
 
                 for c_i in range(n_cats):
                     vec[c_i] = _asinh_bound(float(signed_sum[c_i]))

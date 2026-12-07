@@ -775,7 +775,7 @@ def _verify_rsa_pkcs1_v15_sha256(message: bytes, signature: bytes, cert_der: byt
         ps_len = k - len(t) - 3
         expected_em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + t
         return hmac.compare_digest(em, expected_em)
-    except Exception:
+    except (ValueError, OverflowError, TypeError):
         return False
 
 
@@ -1600,6 +1600,20 @@ class WWZ26AuditState:
     absorbing_inf: bool = False
 
     def __post_init__(self) -> None:
+        for bname, bval in (
+            ("rejected", self.rejected),
+            ("absorbing_zero", self.absorbing_zero),
+            ("absorbing_inf", self.absorbing_inf),
+        ):
+            if type(bval) is not bool:
+                raise TypeError(
+                    f"WWZ26AuditState.{bname} must be strict bool, got {type(bval).__name__}"
+                )
+        if type(self.n_active_bets) is not int:
+            raise TypeError(
+                "WWZ26AuditState.n_active_bets must be strict int, "
+                f"got {type(self.n_active_bets).__name__}"
+            )
         w = assert_finite_fp64(self.wealth, "wealth")
         assert_finite_fp64(self.log_wealth, "log_wealth")
         d = assert_finite_fp64(self.delta, "delta")
@@ -2218,7 +2232,8 @@ def _encode_commit_payload_tlv(
         struct.pack("<B", int(h)) + _enc_f64(payload.horizon_predictions[h], f"h[{h.name}]")
         for h in CANONICAL_12_HORIZONS
     )
-    assert payload.horizon_matured_ts_ns is not None
+    if payload.horizon_matured_ts_ns is None:
+        raise ValueError("payload.horizon_matured_ts_ns must not be None")
     hmat_bytes = b"".join(
         struct.pack(
             "<Bq",
@@ -2829,7 +2844,8 @@ class PreOpenCryptographicAuditLedger:
                     f"{self._active_wwz26_epoch} or {self._active_wwz26_epoch + 1}"
                 )
 
-        assert payload.horizon_matured_ts_ns is not None
+        if payload.horizon_matured_ts_ns is None:
+            raise ValueError("payload.horizon_matured_ts_ns must not be None")
         sc_mat = payload.horizon_matured_ts_ns[payload.portfolio_scoring_horizon]
         if sc_mat is None:
             raise LedgerClockError(
@@ -3241,7 +3257,9 @@ class PreOpenCryptographicAuditLedger:
                 "ots_proof_b64": base64.b64encode(ots_bytes).decode("ascii"),
             },
         }
-        canonical_json = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical_json = json.dumps(
+            body, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         body["envelope_sha256"] = hashlib.sha256(canonical_json).hexdigest()
         return body
 
@@ -3498,7 +3516,11 @@ class PreOpenCryptographicAuditLedger:
         if not raw:
             return GENESIS_CHAIN_HASH
         last_line = raw.splitlines()[-1]
-        obj = json.loads(last_line)
+
+        def _reject_json_nonfinite(tok: str) -> Any:
+            raise ValueError(f"Non-RFC-8259 JSON constant rejected in ledger: {tok!r}")
+
+        obj = json.loads(last_line, parse_constant=_reject_json_nonfinite)
         return str(obj["chain_hash"])
 
     def write_jsonl(
@@ -3558,7 +3580,7 @@ class PreOpenCryptographicAuditLedger:
                     }
                 ),
             }
-            lines.append(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+            lines.append(json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False))
         content = "\n".join(lines) + ("\n" if lines else "")
         dst = Path(path).resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -3690,8 +3712,11 @@ class PreOpenCryptographicAuditLedger:
                 )
             return val
 
+        def _reject_json_nonfinite(tok: str) -> Any:
+            raise ValueError(f"Non-RFC-8259 JSON constant rejected in ledger: {tok!r}")
+
         for line in text.splitlines():
-            obj = json.loads(line)
+            obj = json.loads(line, parse_constant=_reject_json_nonfinite)
             if not isinstance(obj, dict):
                 raise ValueError("JSONL_TYPE_ERROR: ledger record line must be a JSON object")
             wwz_raw = obj["wwz26_state"]
@@ -3755,7 +3780,10 @@ class PreOpenCryptographicAuditLedger:
                 c_epoch = int(meta["wwz26_restart_epoch"])
                 sc_h: HorizonId = meta["portfolio_scoring_horizon"]
                 sc_mat = meta["horizon_matured_ts_ns"][sc_h]
-                assert sc_mat is not None
+                if sc_mat is None:
+                    raise RuntimeError(
+                        f"Missing horizon_matured_ts_ns for scoring horizon {sc_h!r}"
+                    )
                 ledger._commits_by_hash[rec.chain_hash] = (rec, meta)
                 ledger._revealed_horizons[rec.chain_hash] = set()
                 if c_epoch not in ledger._epoch_wwz26_state:
@@ -3825,7 +3853,9 @@ def verify_timestamp_envelope(
         if claimed_sha is None:
             return False, "ENVELOPE_SHA256_MISMATCH"
         body_copy = {k: v for k, v in envelope.items() if k != "envelope_sha256"}
-        canonical = json.dumps(body_copy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = json.dumps(
+            body_copy, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         if hashlib.sha256(canonical).hexdigest() != claimed_sha:
             return False, "ENVELOPE_SHA256_MISMATCH"
 
@@ -4011,19 +4041,35 @@ def _max_drawdown_from_returns(returns: np.ndarray) -> float:
 
 def _validate_int64_clock_array(raw: np.ndarray, name: str) -> np.ndarray:
     """Validate raw clock representation & signed int64 bounds BEFORE narrowing (P1-B4-14)."""
+    if isinstance(raw, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a MaskedArray")
+    if isinstance(raw, np.ndarray) and type(raw) is not np.ndarray:
+        raise TypeError(f"{name} must be exact numpy.ndarray, got {type(raw).__name__}")
+    if isinstance(raw, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must be 1-D integer sequence/ndarray, got {type(raw).__name__}")
     arr = np.asarray(raw)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be 1-D, got shape {arr.shape}")
-    if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.floating):
+    if arr.dtype.kind in ("m", "M", "b", "f", "c", "U", "S", "V"):
         raise ValueError(f"{name} must be integer UTC ns array, got dtype {arr.dtype}")
+    if arr.dtype.kind == "u":
+        raise ValueError(
+            f"{name} must be signed integer UTC ns array: unsigned dtype {arr.dtype} "
+            f"out of valid signed int64 UTC ns range"
+        )
     i64_min = -(1 << 63)
     i64_max = (1 << 63) - 1
     out = np.empty(arr.size, dtype=np.int64)
     for idx, elem in enumerate(arr.tolist()):
-        if isinstance(elem, bool) or not isinstance(elem, int):
+        if isinstance(elem, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+            elem, int
+        ):
             raise ValueError(f"{name}[{idx}] must be int, got {type(elem).__name__}")
         if elem <= i64_min or elem > i64_max:
-            raise ValueError(f"{name}[{idx}]={elem} out of valid signed int64 UTC ns range")
+            e_repr = (
+                f"<int bit_length={elem.bit_length()}>" if elem.bit_length() > 128 else str(elem)
+            )
+            raise ValueError(f"{name}[{idx}]={e_repr} out of valid signed int64 UTC ns range")
         out[idx] = elem
     return out
 

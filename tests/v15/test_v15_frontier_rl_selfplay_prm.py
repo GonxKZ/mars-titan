@@ -2870,22 +2870,41 @@ def test_pass3_p2_1_to_p2_4_edge_cases_zero_warnings() -> None:
 
 
 def test_pass4_p1_1_fresh_import_clean_and_divergent_cudnn_subprocesses() -> None:
-    """P1-1: Fresh import passes assert_strict_ieee_fp32_runtime() & preserves divergent cudnn."""
+    """P1-1 / #2657 Option A: Fresh import is knob-pure; explicit enforce satisfies all 9 knobs."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["CUDA_VISIBLE_DEVICES"] = ""
     env["OMP_NUM_THREADS"] = "1"
-    # 1. Untouched fresh import + pre-import cuda.matmul='ieee' both pass with 0 warnings!
-    for setup in ("", "import torch; torch.backends.cuda.matmul.fp32_precision = 'ieee'; "):
+    # 1. Fresh import + pre-import cuda.matmul='ieee' leave all 9 knobs unmutated (0 warnings),
+    #    then explicit enforce_strict_ieee_fp32() locks full 9-knob strict IEEE compliance!
+    for setup in ("", "torch.backends.cuda.matmul.fp32_precision = 'ieee'; "):
         script = (
-            "import sys, warnings; warnings.simplefilter('error'); sys.path.insert(0, 'src'); "
+            "import sys, warnings, torch; warnings.simplefilter('error'); "
+            "sys.path.insert(0, 'src'); "
             f"{setup}"
-            "import torch, mars_titan.v15.tier_b.frontier_rl_selfplay_prm as m; "
+            "_snap = lambda: ("
+            "torch.backends.fp32_precision, "
+            "torch.backends.cuda.matmul.fp32_precision, "
+            "torch.backends.cudnn.fp32_precision, "
+            "torch.backends.cudnn.conv.fp32_precision, "
+            "torch.backends.cudnn.rnn.fp32_precision, "
+            "torch.backends.mkldnn.fp32_precision, "
+            "torch.backends.mkldnn.matmul.fp32_precision, "
+            "torch.backends.mkldnn.conv.fp32_precision, "
+            "torch.backends.mkldnn.rnn.fp32_precision); "
+            "pre = _snap(); "
+            "import mars_titan.v15.tier_b.frontier_rl_selfplay_prm as m; "
+            "assert _snap() == pre, f'Import mutated fp32_precision knobs: {pre} -> {_snap()}'; "
+            "m.enforce_strict_ieee_fp32(); "
             "m.assert_strict_ieee_fp32_runtime(); "
-            "assert not bool(torch.backends.cudnn.allow_tf32); "
+            "assert _snap() == ('ieee',) * 9, f'Expected all 9 ieee knobs, got {_snap()}'; "
             "print('FRESH_IMPORT_OK')"
         )
         cp = subprocess.run(
-            [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False
+            [sys.executable, "-B", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         assert cp.returncode == 0, f"setup={setup!r} failed: {cp.stderr!r}"
         assert "FRESH_IMPORT_OK" in cp.stdout

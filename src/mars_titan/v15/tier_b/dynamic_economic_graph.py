@@ -47,6 +47,10 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from mars_titan.ops.blackwell_async_concurrency import (
+    assert_strict_ieee_fp32_runtime_policy,
+    attach_strict_ieee_fp32_backward_guard,
+)
 from mars_titan.v15.contracts.asset_uid import ASSET_UID_MASK_62
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
@@ -227,14 +231,32 @@ def _resolve_instrument_type(
     )
 
 
+def _safe_int_repr_deg(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
 def _validate_active_uid(uid: Any, name: str = "asset_uid") -> int:
-    if isinstance(uid, bool) or not isinstance(uid, int):
+    if type(uid) is int:
+        iv = uid
+    elif (
+        isinstance(uid, np.signedinteger)
+        and not isinstance(uid, (np.timedelta64, np.datetime64, np.bool_))
+        and uid.dtype.kind == "i"
+    ):
+        iv = int(uid)
+    else:
         raise TypeError(f"{name} must be int, got {type(uid).__name__}")
-    if uid == PADDING_ASSET_UID:
+    if iv == PADDING_ASSET_UID:
         raise ValueError(f"{name} cannot be PADDING_ASSET_UID (-1) on active graph node/edge")
-    if not (0 <= uid <= ASSET_UID_MASK_62):
-        raise ValueError(f"{name}={uid} out of canonical 62-bit range [0, {ASSET_UID_MASK_62}]")
-    return int(uid)
+    if not (0 <= iv <= ASSET_UID_MASK_62):
+        raise ValueError(
+            f"{name}={_safe_int_repr_deg(iv)} out of canonical 62-bit range "
+            f"[0, {ASSET_UID_MASK_62}]"
+        )
+    return iv
 
 
 def _validate_market_instrument_pair(mkt: MarketId, inst: InstrumentType) -> None:
@@ -1009,6 +1031,17 @@ class DynamicEconomicGraphConfig:
     edge_ranking_mode: str = "gross_layer_strength"
 
     def __post_init__(self) -> None:
+        for _bname in (
+            "layer2_strip_market_mode",
+            "layer2_use_skew_symmetric_lead_lag",
+            "allow_cross_market_strict_utc",
+        ):
+            _bval = getattr(self, _bname)
+            if type(_bval) is not bool:
+                raise TypeError(
+                    f"DynamicEconomicGraphConfig.{_bname} must be strict bool, "
+                    f"got {type(_bval).__name__}"
+                )
         mode = resolve_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         rank_mode = str(self.edge_ranking_mode).strip().lower()
@@ -1900,6 +1933,11 @@ class SupplyChainMessagePasserConfig:
     init_seed: int | None = 15032
 
     def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError(
+                f"SupplyChainMessagePasserConfig.enabled must be strict bool, "
+                f"got {type(self.enabled).__name__}"
+            )
         mode = resolve_data_mode(self.data_mode)
         object.__setattr__(self, "data_mode", mode)
         for name in ("d_model", "n_heads", "edge_feat_dim", "max_neighbors"):
@@ -2044,7 +2082,14 @@ class CausalSupplyChainMessagePasser(nn.Module):
             )
         query_states = node_states if dest_node_states is None else dest_node_states
 
-        is_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        if type(return_diagnostics) is not bool:
+            raise TypeError(
+                f"return_diagnostics must be strict bool, got {type(return_diagnostics).__name__}"
+            )
+        assert_strict_ieee_fp32_runtime_policy(device=node_states.device)
+        is_enabled = self.enabled if enabled is None else enabled
         mode = self.data_mode if data_mode is None else resolve_data_mode(data_mode)
         _assert_ieee_float_tensor(node_states, "node_states")
         if node_states.ndim != 2 or node_states.shape[1] != self.d_model:
@@ -2353,6 +2398,7 @@ class CausalSupplyChainMessagePasser(nn.Module):
 
         # Scatter active canonical outputs onto a clean zero tensor (padded rows = exact 0.0!)
         out = torch.zeros_like(query_states).index_put((canon_orig_idx,), out_c)
+        out = attach_strict_ieee_fp32_backward_guard(out)
 
         if return_diagnostics:
             return out, MessagePasserDiagnostics(

@@ -29,6 +29,19 @@ from scipy import stats
 
 from mars_titan.v15.kernels.exact_numerics import neumaier_sum_fp64
 
+
+def _as_unmasked_f64(val: object, name: str) -> np.ndarray:
+    """Coerce ``val`` to float64 ndarray rejecting MaskedArray and timedelta64/datetime64."""
+    if isinstance(val, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray (masked entries forbidden)")
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be real numeric, got {type(val).__name__}")
+    raw = np.asarray(val)
+    if raw.dtype.kind in ("m", "M", "c", "U", "S", "V"):
+        raise TypeError(f"{name} requires real numeric dtype, got {raw.dtype}")
+    return np.asarray(raw, dtype=np.float64)
+
+
 INT64_MIN_SENTINEL: int = -(1 << 63)
 INT64_MAX_SENTINEL: int = (1 << 63) - 1
 
@@ -91,6 +104,8 @@ def embargoed_block_slices(
 
 def _as_checked_signed_int64_1d(arr: np.ndarray, name: str) -> np.ndarray:
     """Convert to 1-D signed ``int64`` strictly rejecting unsigned/bool/float/timedelta dtypes."""
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray (masked entries forbidden)")
     raw = np.asarray(arr)
     if raw.ndim != 1 or raw.size < 1:
         raise ValueError(f"{name} must be a non-empty 1-D array, got shape {raw.shape}")
@@ -139,7 +154,7 @@ def embargoed_session_block_indices(
 
 def _block_lagk_autocorr(block_vals: np.ndarray, lag: int) -> float:
     """Diagnostic lag-``k`` autocorrelation across embargoed blocks."""
-    v = np.asarray(block_vals, dtype=np.float64)
+    v = _as_unmasked_f64(block_vals, "block_vals")
     k = int(lag)
     if k < 1 or v.size <= k + 1 or not np.isfinite(v).all():
         return 0.0
@@ -159,7 +174,7 @@ def _block_lag1_autocorr(block_vals: np.ndarray) -> float:
 
 def _block_runs_zscore(block_vals: np.ndarray) -> float:
     """Two-sided Wald-Wolfowitz runs test z-score around the block mean (catches alternation)."""
-    v = np.asarray(block_vals, dtype=np.float64)
+    v = _as_unmasked_f64(block_vals, "block_vals")
     n = v.size
     if n < 20 or not np.isfinite(v).all():
         return 0.0
@@ -179,22 +194,47 @@ def _block_runs_zscore(block_vals: np.ndarray) -> float:
 
 
 def _block_split_shift_zscore(block_vals: np.ndarray) -> float:
-    """Welch two-half block-split mean-shift z-score (catches structural regime shifts)."""
-    v = np.asarray(block_vals, dtype=np.float64)
+    """Welch two-half block-split mean-shift z-score (catches structural regime shifts).
+
+    Uses exact 0-ULP dyadic ``frexp``/``ldexp`` prescaling, common-anchor shifted means,
+    compensated per-half variance, ``math.hypot``, and a scale-free zero check (S1-P1-06).
+    """
+    v = _as_unmasked_f64(block_vals, "block_vals")
     n = v.size
     if n < 20 or not np.isfinite(v).all():
         return 0.0
-    half = n // 2
-    h1 = v[:half]
-    h2 = v[half:]
-    m1 = float(neumaier_sum_fp64(h1)) / float(h1.size)
-    m2 = float(neumaier_sum_fp64(h2)) / float(h2.size)
-    v1 = float(np.var(h1, ddof=1))
-    v2 = float(np.var(h2, ddof=1))
-    se = math.sqrt(max(v1 / float(h1.size) + v2 / float(h2.size), 0.0))
-    if se <= 1e-12:
+    mag = float(np.max(np.abs(v)))
+    if mag == 0.0:
         return 0.0
-    return abs(m1 - m2) / se
+    _, exp2 = math.frexp(mag)
+    vs = np.ldexp(v, -exp2)
+    half = n // 2
+    h1 = vs[:half]
+    h2 = vs[half:]
+    n1 = float(h1.size)
+    n2 = float(h2.size)
+    a0 = float(vs[0])
+    dm1 = math.fsum((h1 - a0).tolist()) / n1
+    dm2 = math.fsum((h2 - a0).tolist()) / n2
+    diff_mean = abs(dm1 - dm2)
+
+    def _half_se(h: np.ndarray, n_f: float) -> float:
+        ah = float(h[0])
+        sh = h - ah
+        dm = math.fsum(sh.tolist()) / n_f
+        dev = sh - dm
+        d_mag = float(np.max(np.abs(dev)))
+        if d_mag == 0.0:
+            return 0.0
+        _, d_exp = math.frexp(d_mag)
+        u = np.ldexp(dev, -d_exp)
+        var_u = math.fsum((u * u).tolist()) / (n_f - 1.0)
+        return math.ldexp(math.sqrt(max(var_u, 0.0) / n_f), d_exp)
+
+    se = math.hypot(_half_se(h1, n1), _half_se(h2, n2))
+    if se == 0.0:
+        return float("inf") if diff_mean > 0.0 else 0.0
+    return diff_mean / se
 
 
 def _audit_block_dependence(
@@ -273,7 +313,7 @@ def embargoed_block_means(
     allow_zero_embargo_ablation: bool = False,
 ) -> np.ndarray:
     """Compute compensated FP64 means over disjoint embargo-separated chronological blocks."""
-    arr = np.asarray(losses, dtype=np.float64)
+    arr = _as_unmasked_f64(losses, "losses")
     if arr.ndim != 1:
         raise ValueError(f"losses must be 1-D, got shape {arr.shape}")
     if not np.isfinite(arr).all():
@@ -392,7 +432,7 @@ def _empirical_bernstein_ucb_decimal(
         raise ValueError(f"log_delta must be < 0, got {log_delta_dec}")
     if upper_bound <= 0.0 or not math.isfinite(upper_bound):
         raise ValueError(f"upper_bound must be positive and finite, got {upper_bound}")
-    vals = np.asarray(block_means, dtype=np.float64)
+    vals = _as_unmasked_f64(block_means, "block_means")
     if vals.ndim != 1 or vals.size < 2:
         raise ValueError(f"Empirical-Bernstein requires >= 2 blocks, got shape {vals.shape}")
     if not np.isfinite(vals).all():
@@ -498,7 +538,7 @@ def _empirical_bernstein_pvalue_decimal(
         raise ValueError(f"upper_bound must be positive and finite, got {upper_bound}")
     if not math.isfinite(alpha):
         return Decimal(1)
-    vals = np.asarray(block_means, dtype=np.float64)
+    vals = _as_unmasked_f64(block_means, "block_means")
     if vals.ndim != 1 or vals.size < 2:
         return Decimal(1)
     if not np.isfinite(vals).all():
@@ -588,7 +628,7 @@ def _hoeffding_ucb_decimal(
         raise ValueError(f"log_delta must be < 0, got {log_delta_dec}")
     if upper_bound <= 0.0 or not math.isfinite(upper_bound):
         raise ValueError(f"upper_bound must be positive and finite, got {upper_bound}")
-    vals = np.asarray(block_means, dtype=np.float64)
+    vals = _as_unmasked_f64(block_means, "block_means")
     if vals.ndim != 1 or vals.size < 1:
         raise ValueError("block_means must be a non-empty 1-D array")
     if not np.isfinite(vals).all():
@@ -677,7 +717,7 @@ def _hoeffding_pvalue_decimal(
         raise ValueError(f"upper_bound must be positive and finite, got {upper_bound}")
     if not math.isfinite(alpha):
         return Decimal(1)
-    vals = np.asarray(block_means, dtype=np.float64)
+    vals = _as_unmasked_f64(block_means, "block_means")
     if vals.ndim != 1 or vals.size < 1:
         return Decimal(1)
     if not np.isfinite(vals).all():
@@ -1246,8 +1286,8 @@ class RCPSCalibrator:
         independence_assumption_attestation: str | None = None,
     ) -> RCPSResult:
         """Calibrate ``lambda_hat`` for monotone marginal loss ``1[score >= lam] * error``."""
-        sc = np.asarray(scores, dtype=np.float64)
-        err = np.asarray(errors, dtype=np.float64)
+        sc = _as_unmasked_f64(scores, "scores")
+        err = _as_unmasked_f64(errors, "errors")
         if sc.ndim != 1 or sc.shape != err.shape or sc.size == 0:
             raise ValueError("scores and errors must be non-empty 1-D arrays of equal length")
         if not np.isfinite(sc).all():
@@ -1257,7 +1297,7 @@ class RCPSCalibrator:
         if np.any(err < 0.0) or np.any(err > self.upper_bound):
             raise ValueError(f"errors must lie in [0, {self.upper_bound}]")
 
-        grid = np.sort(np.asarray(candidate_thresholds, dtype=np.float64))
+        grid = np.sort(_as_unmasked_f64(candidate_thresholds, "candidate_thresholds"))
         if grid.ndim != 1 or grid.size < 1:
             raise ValueError("candidate_thresholds must be non-empty 1-D")
         if not np.isfinite(grid).all():
@@ -1463,7 +1503,7 @@ class RCPSCalibrator:
 
 def _holm_bonferroni_adjust(raw_p: np.ndarray) -> np.ndarray:
     """Exact Holm-Bonferroni FWER-controlling step-down adjusted p-values."""
-    p = np.asarray(raw_p, dtype=np.float64)
+    p = _as_unmasked_f64(raw_p, "raw_p")
     m = p.size
     if m == 0:
         return np.empty(0, dtype=np.float64)
@@ -1572,7 +1612,7 @@ def _apply_fwer_log(
     delta: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply grid-wide FWER control in 80-digit Decimal probability space (Pass 9B #11)."""
-    lp = np.asarray(raw_log_p, dtype=np.float64)
+    lp = _as_unmasked_f64(raw_log_p, "raw_log_p")
     raw_dec = [_decimal_exp_from_log(float(v)) for v in lp]
     return _apply_fwer_decimal(raw_dec, grid, fwer_method=fwer_method, delta=delta)
 
@@ -1777,8 +1817,8 @@ class LTTCalibrator:
         independence_assumption_attestation: str | None = None,
     ) -> LTTResult:
         """Select the highest-coverage FWER-certified threshold over session-embargoed blocks."""
-        sc = np.asarray(scores, dtype=np.float64)
-        err = np.asarray(errors, dtype=np.float64)
+        sc = _as_unmasked_f64(scores, "scores")
+        err = _as_unmasked_f64(errors, "errors")
         if sc.ndim != 1 or sc.shape != err.shape or sc.size == 0:
             raise ValueError("scores and errors must be non-empty 1-D arrays of equal length")
         if not np.isfinite(sc).all():
@@ -1788,7 +1828,7 @@ class LTTCalibrator:
         if np.any(err < 0.0) or np.any(err > self.upper_bound):
             raise ValueError(f"errors must lie in [0, {self.upper_bound}]")
 
-        grid = np.asarray(candidate_thresholds, dtype=np.float64)
+        grid = _as_unmasked_f64(candidate_thresholds, "candidate_thresholds")
         if grid.ndim != 1 or grid.size < 1:
             raise ValueError("candidate_thresholds must be non-empty 1-D")
         if not np.isfinite(grid).all():
@@ -2471,7 +2511,9 @@ def evaluate_selective_regime(
     payoff_loss: float = 1.0,
 ) -> SelectiveRegimeMetrics:
     """Evaluate selective precision, coverage, and symmetric payoff-ratio economics."""
-    sc = np.asarray(scores, dtype=np.float64)
+    sc = _as_unmasked_f64(scores, "scores")
+    if isinstance(correct, np.ma.MaskedArray):
+        raise TypeError("correct must not be a numpy.ma.MaskedArray (masked entries forbidden)")
     ok = np.asarray(correct, dtype=np.bool_)
     if sc.ndim != 1 or sc.shape != ok.shape or sc.size == 0:
         raise ValueError("scores and correct must be non-empty 1-D arrays of equal length")

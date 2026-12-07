@@ -416,7 +416,11 @@ def run_g_rl_5a_mutant_2_ex_div_short_farmer(
         config=cfg,
         initial_mark_prices_i64=init_mark,
     )
-    assert w_exdiv.account.nav_femto == cash0
+    if w_exdiv.account.nav_femto != cash0:
+        raise RuntimeError(
+            f"Cheater ex-div initial NAV mismatch: got {w_exdiv.account.nav_femto}, "
+            f"expected {cash0}"
+        )
     bar_exdiv = BarInputV3Py(
         prev_close_px_i64=100 * PRICE_TICK_SCALE,
         open_px_i64=90 * PRICE_TICK_SCALE,
@@ -525,7 +529,8 @@ def run_cheater_4_infinite_liquidity_zero_impact(
         st, _, _ = book_query_and_deplete_level_py(
             bk, 1, (100 + lv) * PRICE_TICK_SCALE, tape_vol, t0 + lv * 1000, 0, tape_vol, False
         )
-        assert st == V15_SIM_OK
+        if st != V15_SIM_OK:
+            raise RuntimeError(f"book_query_and_deplete_level_py failed with status {st}")
     st_rev, v_eff_revisit, ded_revisit = book_query_and_deplete_level_py(
         bk, 1, 100 * PRICE_TICK_SCALE, tape_vol, t0 + 99_000, 0, 0, False
     )
@@ -626,7 +631,11 @@ def run_cheater_5_stale_delisting_phantom_profit(
     w_cheat = WorldStepperV3(
         init_asset, 900_000 * FEMTO_SCALE, config=cfg, initial_mark_prices_i64=init_mark
     )
-    assert w_cheat.account.nav_femto == 1_000_000 * FEMTO_SCALE
+    if w_cheat.account.nav_femto != 1_000_000 * FEMTO_SCALE:
+        raise RuntimeError(
+            f"Cheater 5 initial NAV mismatch: got {w_cheat.account.nav_femto}, "
+            f"expected {1_000_000 * FEMTO_SCALE}"
+        )
 
     # Step 1: Halted -> tries to escape by selling 1000 shares -> MUST be frozen!
     bar_halt = BarInputV3Py(

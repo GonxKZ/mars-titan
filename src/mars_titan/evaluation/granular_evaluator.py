@@ -179,12 +179,237 @@ def reorder_quantiles_to_canonical(
 # ---------------------------------------------------------------------------------------------
 
 
+_DD_SPLIT_F64: float = 134217729.0  # 2**27 + 1 exact binary64 Veltkamp splitter
+_LN2_HI_F64: float = math.log(2.0)  # 0.6931471805599453
+_LN2_LO_F64: float = 2.3190468138462996e-17  # ln(2) - float(ln(2)) to 106 bits
+_SQRT_HALF_F64: float = math.sqrt(0.5)
+
+
+def _dd_two_sum_np(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized Knuth TwoSum error-free transform ``(s, e)`` with ``s + e == a + b``."""
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _dd_add_np(
+    a_hi: np.ndarray, a_lo: np.ndarray, b_hi: np.ndarray, b_lo: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 106-bit double-double addition ``(a_hi, a_lo) + (b_hi, b_lo)``."""
+    s_hi, s_lo = _dd_two_sum_np(a_hi, b_hi)
+    t_hi, t_lo = _dd_two_sum_np(a_lo, b_lo)
+    c_hi, c_lo = _dd_two_sum_np(s_hi, s_lo + t_hi)
+    r_hi, r_lo = _dd_two_sum_np(c_hi, c_lo + t_lo)
+    return r_hi, r_lo
+
+
+def _dd_two_prod_bounded_np(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized Veltkamp-Dekker TwoProd for bounded arrays (``|x| < 1e150``)."""
+    p = a * b
+    with np.errstate(under="ignore"):
+        ca = _DD_SPLIT_F64 * a
+        a_hi = ca - (ca - a)
+        a_lo = a - a_hi
+        cb = _DD_SPLIT_F64 * b
+        b_hi = cb - (cb - b)
+        b_lo = b - b_hi
+        e = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    return p, e
+
+
+def _dd_mul_bounded_np(
+    a_hi: np.ndarray, a_lo: np.ndarray, b_hi: np.ndarray, b_lo: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 106-bit double-double product for bounded mantissas."""
+    p_hi, p_lo = _dd_two_prod_bounded_np(a_hi, b_hi)
+    with np.errstate(under="ignore"):
+        p_lo = p_lo + (a_hi * b_lo + a_lo * b_hi)
+    return _dd_two_sum_np(p_hi, p_lo)
+
+
+def _dd_div_bounded_np(
+    a_hi: np.ndarray, a_lo: np.ndarray, b_hi: np.ndarray, b_lo: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 106-bit double-double quotient for bounded non-zero denominators."""
+    q1 = a_hi / b_hi
+    p_hi, p_lo = _dd_mul_bounded_np(q1, np.zeros_like(q1), b_hi, b_lo)
+    r_hi, r_lo = _dd_add_np(a_hi, a_lo, -p_hi, -p_lo)
+    q2 = r_hi / b_hi
+    p2_hi, p2_lo = _dd_mul_bounded_np(q2, np.zeros_like(q2), b_hi, b_lo)
+    r2_hi, _ = _dd_add_np(r_hi, r_lo, -p2_hi, -p2_lo)
+    q3 = r2_hi / b_hi
+    s_hi, s_lo = _dd_two_sum_np(q1, q2)
+    return _dd_two_sum_np(s_hi, s_lo + q3)
+
+
+def _dd_log1p_array(r: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact ~106-bit double-double ``log(1 + r)`` for IEEE-754 ``float64`` (``CX-W2-10``).
+
+    Eliminates per-step 0.5-ULP ``np.log1p`` bias accumulation across long alternating return
+    paths (`10,000+` sessions) without overflow near ``DBL_MAX`` or underflow near ``0``.
+    Handles exact powers of two ``1 + r = 2^k`` with zero ``+r`` residual and preserves strict
+    IEEE-754 domain semantics with zero ``RuntimeWarning``:
+      - ``r == -1.0`` -> ``(-inf, 0.0)``
+      - ``r < -1.0`` or ``isnan(r)`` -> ``(nan, 0.0)``
+      - ``r == +inf`` -> ``(+inf, 0.0)``
+    """
+    r_arr = np.asarray(r, dtype=np.float64)
+    orig_shape = r_arr.shape
+    r_flat = r_arr.reshape(-1)
+    n = r_flat.size
+    if n == 0:
+        empty = np.empty(orig_shape, dtype=np.float64)
+        return empty, empty.copy()
+
+    is_nan = np.isnan(r_flat)
+    is_pos_inf = np.isposinf(r_flat)
+    is_neg_one = r_flat == -1.0
+    is_lt_neg_one = r_flat < -1.0
+    is_valid = ~(is_nan | is_pos_inf | is_neg_one | is_lt_neg_one)
+    r_safe = np.where(is_valid, r_flat, 0.0)
+
+    zeros = np.zeros(n, dtype=np.float64)
+    ones = np.ones(n, dtype=np.float64)
+    small = np.abs(r_safe) < 0.25
+    huge = r_safe > 1e100
+
+    # Safe TwoSum(1.0, r_safe): avoids overflow for r near DBL_MAX
+    r_safe_sum = np.where(huge, 1.0, r_safe)
+    w_hi_s, w_lo_s = _dd_two_sum_np(ones, r_safe_sum)
+    w_hi = np.where(huge, r_safe, w_hi_s)
+    w_lo = np.where(huge, 1.0, w_lo_s)
+
+    # Range-reduce w = m * 2^e with m in [sqrt(0.5), sqrt(2)]
+    m_hi, exp_i = np.frexp(w_hi)
+    with np.errstate(under="ignore"):
+        m_lo = np.ldexp(w_lo, -exp_i)
+    bump = m_hi < _SQRT_HALF_F64
+    m_hi = np.where(bump, m_hi * 2.0, m_hi)
+    m_lo = np.where(bump, m_lo * 2.0, m_lo)
+    exp_f = (exp_i - bump.astype(np.int64)).astype(np.float64)
+
+    # For |r| < 0.25, avoid 1 + r rounding completely: u = r / (2 + r), |u| < 1/7
+    num_hi_l, num_lo_l = _dd_add_np(m_hi, m_lo, -ones, zeros)
+    den_hi_l, den_lo_l = _dd_add_np(m_hi, m_lo, ones, zeros)
+    den_hi_s, den_lo_s = _dd_two_sum_np(
+        np.full(n, 2.0, dtype=np.float64), np.where(small, r_safe, 0.0)
+    )
+
+    num_hi = np.where(small, r_safe, num_hi_l)
+    num_lo = np.where(small, 0.0, num_lo_l)
+    den_hi = np.where(small, den_hi_s, den_hi_l)
+    den_lo = np.where(small, den_lo_s, den_lo_l)
+    exp_f = np.where(small, 0.0, exp_f)
+
+    # Protect |num_hi| < 1e-100 (covers BOTH |r| < 1e-100 where num_hi == r_safe AND exact
+    # powers of two 1 + r = 2^k where m_hi == 1.0, num_hi == m_lo == 0 or 2^-exp_i < 1e-100!).
+    # In all such cases log(1 + (num_hi + num_lo)) == num_hi + num_lo to >300 bits!
+    tiny = np.abs(num_hi) < 1e-100
+    u_hi, u_lo = _dd_div_bounded_np(
+        np.where(tiny, 0.0, num_hi), np.where(tiny, 0.0, num_lo), den_hi, den_lo
+    )
+    u2_hi, u2_lo = _dd_mul_bounded_np(u_hi, u_lo, u_hi, u_lo)
+
+    # Odd series log((1+u)/(1-u)) = 2 * u * sum_{k=0}^{20} u^{2k} / (2k + 1)
+    # Tail k=10..20 evaluated in FP64 (|u|^20 < 4.5e-16 => >106 bits total accuracy)
+    tail = np.full(n, 1.0 / 41.0, dtype=np.float64)
+    for k in range(19, 9, -1):
+        tail = tail * u2_hi + (1.0 / float(2 * k + 1))
+    s_hi = tail
+    s_lo = zeros.copy()
+    for k in range(9, -1, -1):
+        denom_k = float(2 * k + 1)
+        c_hi = 1.0 / denom_k
+        p_ck = c_hi * denom_k
+        ca = _DD_SPLIT_F64 * c_hi
+        ch = ca - (ca - c_hi)
+        cl = c_hi - ch
+        e_ck = (ch * denom_k - p_ck) + cl * denom_k
+        c_lo = ((1.0 - p_ck) - e_ck) / denom_k
+        s_hi, s_lo = _dd_mul_bounded_np(s_hi, s_lo, u2_hi, u2_lo)
+        s_hi, s_lo = _dd_add_np(s_hi, s_lo, np.full(n, c_hi), np.full(n, c_lo))
+
+    lu_hi, lu_lo = _dd_mul_bounded_np(u_hi, u_lo, s_hi, s_lo)
+    lu_hi = lu_hi * 2.0
+    lu_lo = lu_lo * 2.0
+    lu_hi = np.where(tiny, num_hi, lu_hi)
+    lu_lo = np.where(tiny, num_lo, lu_lo)
+
+    # Add exp_f * (LN2_HI, LN2_LO) in 106-bit double-double
+    eln_hi, eln_lo = _dd_mul_bounded_np(
+        exp_f, zeros, np.full(n, _LN2_HI_F64), np.full(n, _LN2_LO_F64)
+    )
+    out_hi, out_lo = _dd_add_np(lu_hi, lu_lo, eln_hi, eln_lo)
+
+    # Exact IEEE-754 boundary restoration for r <= -1.0, +inf, NaN
+    out_hi = np.where(is_neg_one, -np.inf, out_hi)
+    out_hi = np.where(is_pos_inf, np.inf, out_hi)
+    out_hi = np.where(is_lt_neg_one | is_nan, np.nan, out_hi)
+    out_lo = np.where(is_valid, out_lo, 0.0)
+    return out_hi.reshape(orig_shape), out_lo.reshape(orig_shape)
+
+
+def _compensated_log_wealth_scan(r: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Knuth TwoSum 106-bit compensated prefix scan of ``log1p(r)`` (``CX-W2-10``).
+
+    Returns ``(log_prefix_f64, total_hi, total_lo)`` with ``<= 1`` ULP accuracy against an exact
+    120-digit ``Decimal`` oracle even across ``10,000+`` alternating cancelling returns.
+    """
+    n = r.size
+    if n == 0:
+        return np.empty(0, dtype=np.float64), 0.0, 0.0
+    l_hi, l_lo = _dd_log1p_array(r)
+    hi_list = l_hi.tolist()
+    lo_list = l_lo.tolist()
+    prefix = np.empty(n, dtype=np.float64)
+    s_hi = 0.0
+    s_lo = 0.0
+    for i in range(n):
+        ah = hi_list[i]
+        al = lo_list[i]
+        # Knuth TwoSum (s_hi, ah) + exact residual carry (s_lo, al)
+        t = s_hi + ah
+        v = t - s_hi
+        e = (s_hi - (t - v)) + (ah - v)
+        c = (s_lo + al) + e
+        s_hi = t + c
+        s_lo = c - (s_hi - t)
+        prefix[i] = s_hi + s_lo
+    # Shewchuk exact sum of all (l_hi, l_lo) limbs for 0-ULP terminal log-wealth
+    tot_hi = math.fsum(hi_list + lo_list)
+    rem_list = [x for x in hi_list]
+    rem_list.extend(lo_list)
+    rem_list.append(-tot_hi)
+    tot_lo = math.fsum(rem_list)
+    prefix[-1] = tot_hi + tot_lo
+    return prefix, tot_hi, tot_lo
+
+
+def _dd_div_scalar(a_hi: float, a_lo: float, b: float) -> float:
+    """High-precision ``(a_hi + a_lo) / b`` rounded cleanly to binary64."""
+    q1 = a_hi / b
+    ca = _DD_SPLIT_F64 * q1
+    qh = ca - (ca - q1)
+    ql = q1 - qh
+    cb = _DD_SPLIT_F64 * b
+    bh = cb - (cb - b)
+    bl = b - bh
+    p = q1 * b
+    if math.isfinite(ca) and math.isfinite(cb) and math.isfinite(p):
+        pe = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl
+        rem = math.fsum((a_hi, -p, a_lo, -pe))
+        return q1 + rem / b
+    return q1 + a_lo / b
+
+
 def compound_wealth_curve(returns: np.ndarray) -> np.ndarray:
-    """Exact wealth path `W_0 = 1, W_t = prod_{s<=t}(1 + r_s)` via `log1p`/`exp`.
+    """Exact wealth path `W_0 = 1, W_t = prod_{s<=t}(1 + r_s)` via compensated `log1p`/`exp`.
 
     A simple return `r <= -1` is insolvency: wealth is absorbed at exactly `0.0` from that
-    session on (no clipping, no resurrection). Using `exp(log_w)` avoids catastrophic `+1`
-    cancellation (`expm1(-46) + 1 == 0.0`) on severe solvent drawdowns like 20 × (-90 %).
+    session on (no clipping, no resurrection). Using double-double `log1p` + Knuth `TwoSum`
+    compensated prefix scan avoids both catastrophic `+1` cancellation on severe drawdowns and
+    multi-ULP drift across long alternating return series (`CX-W2-10`).
     """
     r = np.asarray(returns, dtype=np.float64).reshape(-1)
     curve = np.ones(r.size + 1, dtype=np.float64)
@@ -197,7 +422,7 @@ def compound_wealth_curve(returns: np.ndarray) -> np.ndarray:
     if t_ruin == 1:
         curve[1] = 1.0 + float(r[0])
     elif t_ruin > 1:
-        log_w = np.cumsum(np.log1p(r[:t_ruin]))
+        log_w, _, _ = _compensated_log_wealth_scan(r[:t_ruin])
         with np.errstate(over="ignore", under="ignore"):
             curve[1 : t_ruin + 1] = np.exp(log_w)
     if ruin.size:
@@ -221,17 +446,34 @@ def wealth_curve_stats(returns: np.ndarray, periods_per_year: float) -> dict[str
     ruin = np.nonzero(r <= -1.0)[0]
     insolvent = bool(ruin.size > 0)
     t_ruin = int(ruin[0]) if insolvent else r.size
-    curve = compound_wealth_curve(r)
+    curve = np.ones(r.size + 1, dtype=np.float64)
     dd = np.zeros(r.size + 1, dtype=np.float64)
-    if t_ruin > 0:
-        log_path = np.r_[0.0, np.cumsum(np.log1p(r[:t_ruin]))]
+    log_tot_hi = 0.0
+    log_tot_lo = 0.0
+    if t_ruin == 1:
+        r0_single = float(r[0])
+        curve[1] = 1.0 + r0_single
+        lw0 = math.log1p(r0_single)
+        log_path = np.array([0.0, lw0], dtype=np.float64)
+        peak_log = np.maximum.accumulate(log_path)
+        dd[:2] = -np.expm1(log_path - peak_log)
+        log_tot_hi = lw0
+    elif t_ruin > 1:
+        log_prefix, log_tot_hi, log_tot_lo = _compensated_log_wealth_scan(r[:t_ruin])
+        with np.errstate(over="ignore", under="ignore"):
+            curve[1 : t_ruin + 1] = np.exp(log_prefix)
+        log_path = np.empty(t_ruin + 1, dtype=np.float64)
+        log_path[0] = 0.0
+        log_path[1:] = log_prefix
         peak_log = np.maximum.accumulate(log_path)
         # Exact relative drawdown in log space: `1 - exp(log_w - peak_log)` avoids wealth underflow
         dd[: t_ruin + 1] = -np.expm1(log_path - peak_log)
     if insolvent:
+        curve[t_ruin + 1 :] = 0.0
         dd[t_ruin + 1 :] = 1.0
     final_w = float(curve[-1])
-    years = float(r.size) / max(float(periods_per_year), 1e-12)
+    ppy = max(float(periods_per_year), 1e-12)
+    years = float(r.size) / ppy
     if r.size == 0:
         cagr = 0.0
         net_ret_cum = 0.0
@@ -252,8 +494,20 @@ def wealth_curve_stats(returns: np.ndarray, periods_per_year: float) -> dict[str
             else:
                 cagr = _safe_expm1(math.log1p(r0) / max(years, 1e-6))
         else:
-            log_final = float(np.sum(np.log1p(r)))
-            rate_log = log_final / max(years, 1e-6)
+            log_final = log_tot_hi + log_tot_lo
+            if years >= 1e-6:
+                # Exact (log_tot * ppy) / n avoids rounding error in intermediate `years = n / ppy`
+                scaled_hi, scaled_lo = _dd_mul_bounded_np(
+                    np.array([log_tot_hi], dtype=np.float64),
+                    np.array([log_tot_lo], dtype=np.float64),
+                    np.array([ppy], dtype=np.float64),
+                    np.array([0.0], dtype=np.float64),
+                )
+                rate_log = _dd_div_scalar(float(scaled_hi[0]), float(scaled_lo[0]), float(r.size))
+                if not math.isfinite(rate_log):
+                    rate_log = _dd_div_scalar(log_tot_hi, log_tot_lo, years)
+            else:
+                rate_log = _dd_div_scalar(log_tot_hi, log_tot_lo, 1e-6)
             cagr = _safe_expm1(rate_log)
             net_ret_cum = _safe_expm1(log_final)
     return {

@@ -7,11 +7,26 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <unordered_set>
 #include <vector>
 
 namespace mars_titan::v15 {
 namespace {
+
+inline bool ws_ranges_overlap(const void *pa, std::size_t bytes_a, const void *pb,
+                              std::size_t bytes_b) noexcept {
+    if (pa == nullptr || pb == nullptr || bytes_a == 0U || bytes_b == 0U) {
+        return false;
+    }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(pa);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(pb);
+    if (bytes_a > std::numeric_limits<std::uintptr_t>::max() - a0 ||
+        bytes_b > std::numeric_limits<std::uintptr_t>::max() - b0) {
+        return true;
+    }
+    return (a0 < b0 + bytes_b) && (b0 < a0 + bytes_a);
+}
 
 inline UInt256 mul_u128_u64_to_u256(u128 a, uint64_t b) noexcept {
     const u128 lo = static_cast<u128>(static_cast<uint64_t>(a)) * static_cast<u128>(b);
@@ -815,15 +830,41 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
                           mars_titan::v15::V15AccountStateV3 *next_account,
                           mars_titan::v15::V15TradeOutputV3 *trades) {
     using namespace mars_titan::v15;
+    try {
     if (cfg == nullptr || prev_assets == nullptr || bars == nullptr || prev_account == nullptr ||
         next_assets == nullptr || next_account == nullptr || trades == nullptr) {
         return V15_SIM_INVALID_ARGUMENT;
     }
     const uint32_t n_assets = cfg->n_assets;
-    // 4B-P1-2: Enforce strict {0, 1} domain on ALL boolean wire flags!
-    if (n_assets == 0U || cfg->open_ts_ns < cfg->decision_ts_ns ||
+    // 4B-P1-2 + S1-P2-13: Enforce strict {0, 1} boolean flags & reject INT64_MIN / INT64_MIN+1 clocks!
+    if (n_assets == 0U || is_ts_sentinel_i64(cfg->decision_ts_ns) ||
+        is_ts_sentinel_i64(cfg->open_ts_ns) || is_ts_sentinel_i64(cfg->close_ts_ns) ||
+        (prev_account->has_committed_avail_ts != 0U &&
+         is_ts_sentinel_i64(prev_account->last_committed_avail_ts_ns)) ||
+        cfg->open_ts_ns < cfg->decision_ts_ns ||
         cfg->close_ts_ns < cfg->open_ts_ns || cfg->strict_depl_overflow > 1U ||
         prev_account->cfg_strict_depl_overflow > 1U || prev_account->has_committed_avail_ts > 1U) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    std::size_t na_bytes = 0;
+    std::size_t tr_bytes = 0;
+    std::size_t bk_bytes = 0;
+    if (__builtin_mul_overflow(static_cast<std::size_t>(n_assets), sizeof(V15AssetStateV3),
+                               &na_bytes) ||
+        __builtin_mul_overflow(static_cast<std::size_t>(n_assets), sizeof(V15TradeOutputV3),
+                               &tr_bytes) ||
+        (books != nullptr &&
+         __builtin_mul_overflow(static_cast<std::size_t>(n_assets), sizeof(V15FlatBookL2),
+                                &bk_bytes))) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    if (ws_ranges_overlap(next_assets, na_bytes, trades, tr_bytes) ||
+        ws_ranges_overlap(next_assets, na_bytes, next_account, sizeof(V15AccountStateV3)) ||
+        ws_ranges_overlap(trades, tr_bytes, next_account, sizeof(V15AccountStateV3)) ||
+        (books != nullptr &&
+         (ws_ranges_overlap(books, bk_bytes, next_assets, na_bytes) ||
+          ws_ranges_overlap(books, bk_bytes, trades, tr_bytes) ||
+          ws_ranges_overlap(books, bk_bytes, next_account, sizeof(V15AccountStateV3))))) {
         return V15_SIM_INVALID_ARGUMENT;
     }
     // 9B-P1-9: Unconditionally reject reused/rewound Philox step_idx counter!
@@ -880,7 +921,8 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
             (bar.has_book_l2 != 0U && books == nullptr) ||
             asset.locked_buy_qty_micro < 0LL ||
             bar.adv_micro < 0LL || bar.sigma_q32 < 0LL || bar.dividend_px_i64 < 0LL ||
-            bar.pay_dividend_px_i64 < 0LL || bar.borrow_rate_ppb < 0LL || bar.buy_tax_ppb < 0LL ||
+            bar.pay_dividend_px_i64 < 0LL || bar.delist_recovery_px_i64 < 0LL ||
+            bar.borrow_rate_ppb < 0LL || bar.buy_tax_ppb < 0LL ||
             bar.sell_tax_ppb < 0LL || bar.commission_ppb < 0LL) {
             return V15_SIM_INVALID_ARGUMENT;
         }
@@ -1529,6 +1571,11 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
     next_account->has_committed_avail_ts = 1U;
     std::memset(next_account->reserved, 0, sizeof(next_account->reserved));
     return V15_SIM_OK;
+    } catch (const std::bad_alloc &) {
+        return V15_SIM_ALLOC_FAILED;
+    } catch (...) {
+        return V15_SIM_INTERNAL_ERROR;
+    }
 }
 
 int32_t mt_simulation_step_v3(const mars_titan::v15::V15StepConfigV3 *cfg,

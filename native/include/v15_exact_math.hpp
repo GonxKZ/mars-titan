@@ -83,7 +83,14 @@ enum V15SimStatus : int32_t {
     V15_SIM_DEPL_TABLE_OVERFLOW = 5,
     V15_SIM_INFEASIBLE = 6,
     V15_SIM_UNVALUED_HOLDING = 7,
+    V15_SIM_ALLOC_FAILED = 8,
+    V15_SIM_INTERNAL_ERROR = 9,
 };
+
+inline constexpr bool is_ts_sentinel_i64(int64_t ts) noexcept {
+    return ts == std::numeric_limits<int64_t>::min() ||
+           ts == (std::numeric_limits<int64_t>::min() + 1LL);
+}
 
 // Execution rejection / block reason codes per asset
 enum V15ExecReason : uint32_t {
@@ -491,6 +498,60 @@ inline V15SimStatus isqrt_muldiv_u256(u128 num, uint32_t shift, u128 den, bool r
         out = 0;
         return V15_SIM_OK;
     }
+    // Exact 0-bit-identical u128 fast path (avoids 256-bit bit-serial divmod & isqrt loops).
+    if (shift <= 64U && num <= static_cast<u128>(std::numeric_limits<uint64_t>::max())) {
+        const u128 x = num << shift;
+        const u128 q = x / den;
+        const u128 r = x % den;
+        u128 root = 0;
+        if (q > 0) {
+            if (q <= static_cast<u128>(std::numeric_limits<uint64_t>::max())) {
+                const uint64_t q64 = static_cast<uint64_t>(q);
+                const uint32_t bits = 64U - static_cast<uint32_t>(__builtin_clzll(q64));
+                uint64_t r64 = uint64_t{1} << ((bits + 1U) >> 1U);
+                while (true) {
+                    const uint64_t nxt = (r64 + q64 / r64) >> 1U;
+                    if (nxt >= r64) {
+                        break;
+                    }
+                    r64 = nxt;
+                }
+                root = static_cast<u128>(r64);
+            } else {
+                const uint64_t hi = static_cast<uint64_t>(q >> 64U);
+                const uint32_t bits = 128U - static_cast<uint32_t>(__builtin_clzll(hi));
+                u128 r128 = u128{1} << ((bits + 1U) >> 1U);
+                while (true) {
+                    const u128 nxt = (r128 + q / r128) >> 1U;
+                    if (nxt >= r128) {
+                        break;
+                    }
+                    r128 = nxt;
+                }
+                root = r128;
+            }
+        }
+        if (!round_nearest) {
+            out = root;
+            return V15_SIM_OK;
+        }
+        const u128 rem_q = q - root * root;
+        bool round_up = false;
+        if (rem_q > root) {
+            round_up = true;
+        } else if (rem_q == root) {
+            if (r > (U128_MAX >> 2U)) {
+                round_up = true;
+            } else {
+                const u128 four_r = r << 2U;
+                if (four_r > den || (four_r == den && ((root & u128{1}) != 0))) {
+                    round_up = true;
+                }
+            }
+        }
+        out = round_up ? (root + u128{1}) : root;
+        return V15_SIM_OK;
+    }
     const UInt256 base = UInt256::from_u128(num);
     if (shift > 255U || base.bit_length() + shift > 256U) {
         return V15_SIM_ARITH_OVERFLOW;
@@ -790,11 +851,10 @@ inline uint64_t decay_arg_q32(uint64_t rho_q32_per_sec, i128 dt_ns) noexcept {
     return static_cast<uint64_t>(x);
 }
 
-inline int64_t decay_i64_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
-    if (val == 0 || x_q32 == 0ULL) {
+inline int64_t decay_i64_with_mult(int64_t val, uint64_t mult) noexcept {
+    if (val == 0 || mult == Q32_ONE) {
         return val;
     }
-    const uint64_t mult = exp_neg_q32(x_q32);
     if (mult == 0ULL) {
         return 0;
     }
@@ -811,6 +871,13 @@ inline int64_t decay_i64_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
         return std::numeric_limits<int64_t>::min();
     }
     return -static_cast<int64_t>(scaled);
+}
+
+inline int64_t decay_i64_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
+    if (val == 0 || x_q32 == 0ULL) {
+        return val;
+    }
+    return decay_i64_with_mult(val, exp_neg_q32(x_q32));
 }
 
 // 4B-P1-1 + 5B-P1-1: Detect fresh uninitialized L2 book (has_committed_ts==0 AND either INT64_MIN
@@ -1374,6 +1441,9 @@ class Sha256 {
     }
 
     void update(const void *data, std::size_t len) noexcept {
+        if (len == 0U || data == nullptr) {
+            return;
+        }
         const auto *bytes = static_cast<const uint8_t *>(data);
         total_bytes_ += static_cast<uint64_t>(len);
         std::size_t offset = 0;

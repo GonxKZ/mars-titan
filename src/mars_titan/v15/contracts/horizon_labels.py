@@ -24,6 +24,7 @@ import datetime as dt
 import functools
 import hashlib
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -47,8 +48,10 @@ from mars_titan.v15.contracts.types import (
     MarketId,
     ReturnKind,
     SealViolationError,
+    _fmt_safe_int,
     assert_finite_fp64,
     assert_utc_ns_int64,
+    is_strict_int,
 )
 
 __all__ = [
@@ -266,7 +269,8 @@ def _compute_19q_weights(taus: tuple[float, ...]) -> tuple[float, ...]:
 
 
 CANONICAL_19Q_WEIGHTS: tuple[float, ...] = _compute_19q_weights(CANONICAL_19Q_TAUS)
-assert abs(math.fsum(CANONICAL_19Q_WEIGHTS) - 1.0) <= 1e-15
+if abs(math.fsum(CANONICAL_19Q_WEIGHTS) - 1.0) > 1e-15:
+    raise RuntimeError("CANONICAL_19Q_WEIGHTS failed unit-sum invariant")
 
 
 class ForbiddenHorizonScalingError(ValueError):
@@ -468,7 +472,8 @@ HORIZON_12_DEFINITIONS: Mapping[str, HorizonDefinition] = {
     code: HORIZON_DEFINITIONS[HORIZON_12_CODE_TO_ID[code]] for code in CANONICAL_12_HORIZON_CODES
 }
 
-assert tuple(CANONICAL_12_HORIZONS[i] for i in HORIZON_12_TO_10_INDICES) == CANONICAL_10_HORIZONS
+if tuple(CANONICAL_12_HORIZONS[i] for i in HORIZON_12_TO_10_INDICES) != CANONICAL_10_HORIZONS:
+    raise RuntimeError("HORIZON_12_TO_10_INDICES mapping diverged from CANONICAL_10_HORIZONS")
 
 
 def resolve_horizon_id(
@@ -1203,9 +1208,7 @@ def build_intraday_horizon_label_spec(
     insufficient_tape = (
         (has_executable_quote is not True)
         or (observed_active_minutes is None)
-        or isinstance(
-            observed_active_minutes, (bool, np.bool_, np.timedelta64, np.datetime64)
-        )
+        or isinstance(observed_active_minutes, (bool, np.bool_, np.timedelta64, np.datetime64))
         or not isinstance(observed_active_minutes, (int, np.integer))
         or (int(observed_active_minutes) < hdef.active_minutes)
     )
@@ -1283,6 +1286,9 @@ def build_intraday_horizon_label_spec(
 # ---------------------------------------------------------------------------
 
 
+_LOG_DBL_MAX: float = math.log(sys.float_info.max)
+
+
 def telescoping_log_returns(
     segment_wealth_factors: Sequence[float],
     *,
@@ -1304,28 +1310,58 @@ def telescoping_log_returns(
       - If `0 < G_total <= eps_ruin` (near-ruin residual recovery): returns
         `(NaN, G_total - 1.0, True, G_total)` — NEVER collapses `0 < G <= eps_ruin` to `-1.0`!
     """
+    if isinstance(segment_wealth_factors, np.ma.MaskedArray):
+        raise TypeError("segment_wealth_factors must not be a numpy.ma.MaskedArray")
+    eps_r = assert_finite_fp64(eps_ruin, "eps_ruin")
+    if eps_r < 0.0:
+        raise ValueError(f"eps_ruin must be >= 0, got {eps_r}")
     if len(segment_wealth_factors) == 0:
         raise ValueError("segment_wealth_factors must be non-empty")
 
     log_terms: list[float] = []
     exact_zero = False
+    _ln2 = math.log(2.0)
     for idx, g_raw in enumerate(segment_wealth_factors):
-        g = assert_finite_fp64(g_raw, f"segment_wealth_factors[{idx}]")
+        if isinstance(g_raw, (bool, np.bool_, np.timedelta64, np.datetime64)):
+            raise TypeError(
+                f"segment_wealth_factors[{idx}] must be finite real, got {type(g_raw).__name__}"
+            )
+        g_val = float(g_raw) if isinstance(g_raw, (np.floating, np.integer)) else g_raw
+        g = assert_finite_fp64(g_val, f"segment_wealth_factors[{idx}]")
         if g < 0.0:
             raise ValueError(f"wealth factor G[{idx}]={g} cannot be negative")
         if g == 0.0:
             exact_zero = True
             break
-        log_terms.append(math.log(g))
+        mant, exp2 = math.frexp(g)
+        log_terms.append(math.log(mant))
+        if exp2 != 0:
+            log_terms.append(exp2 * _ln2)
 
     if exact_zero:
         return (float("nan"), -1.0, True, 0.0)
 
     log_total = math.fsum(log_terms)
-    g_total = math.exp(log_total)
-    if g_total <= eps_ruin:
+    if not math.isfinite(log_total) or log_total > _LOG_DBL_MAX:
+        raise ValueError(
+            f"compounded log_total={log_total!r} exceeds IEEE binary64 exp domain "
+            f"(max {_LOG_DBL_MAX:.6f})"
+        )
+    try:
+        g_total = math.exp(log_total)
+    except OverflowError:
+        raise ValueError(
+            f"compounded log_total={log_total!r} exceeds IEEE binary64 exp domain"
+        ) from None
+    if g_total <= eps_r:
         return (float("nan"), g_total - 1.0, True, g_total)
-    return (log_total, math.expm1(log_total), False, 0.0)
+    try:
+        simple_ret = math.expm1(log_total)
+    except OverflowError:
+        raise ValueError(
+            f"compounded log_total={log_total!r} exceeds IEEE binary64 expm1 domain"
+        ) from None
+    return (log_total, simple_ret, False, 0.0)
 
 
 def expected_simple_from_19q_log(
@@ -1343,6 +1379,8 @@ def expected_simple_from_19q_log(
 
     Raises TypeError if `return_kind != ReturnKind.LOG_INCREMENT` (§12.4 invariant #6).
     """
+    if isinstance(quantiles_19_log, np.ma.MaskedArray):
+        raise TypeError("quantiles_19_log must not be a numpy.ma.MaskedArray")
     if return_kind != ReturnKind.LOG_INCREMENT:
         raise TypeError(
             f"expected_simple_from_19q_log requires ReturnKind.LOG_INCREMENT, "
@@ -1355,10 +1393,17 @@ def expected_simple_from_19q_log(
     if not (0.0 <= g_rec <= eps_ruin):
         raise ValueError(f"ruin_recovery_mean={g_rec} must lie in [0, {eps_ruin}]")
 
-    qs = [
-        assert_finite_fp64(float(x), f"quantiles_19_log[{i}]")
-        for i, x in enumerate(quantiles_19_log)
-    ]
+    qs: list[float] = []
+    for i, x in enumerate(quantiles_19_log):
+        if isinstance(x, (bool, np.bool_, np.timedelta64, np.datetime64)):
+            raise TypeError(f"quantiles_19_log[{i}] must be finite real, got {type(x).__name__}")
+        try:
+            xf = float(x)
+        except OverflowError:
+            raise ValueError(
+                f"quantiles_19_log[{i}] overflows IEEE binary64: {_fmt_safe_int(x)}"
+            ) from None
+        qs.append(assert_finite_fp64(xf, f"quantiles_19_log[{i}]"))
     if len(qs) != 19:
         raise ValueError(f"expected exactly 19 log-quantiles, got {len(qs)}")
     for j in range(18):
@@ -1368,9 +1413,32 @@ def expected_simple_from_19q_log(
                 f"got q[{j}]={qs[j]} > q[{j + 1}]={qs[j + 1]}"
             )
 
-    surv_terms = [w * math.expm1(q) for w, q in zip(CANONICAL_19Q_WEIGHTS, qs, strict=True)]
-    e_surv = math.fsum(surv_terms)
-    return (1.0 - pr) * e_surv + pr * (g_rec - 1.0)
+    surv_terms: list[float] = []
+    for j, (w, q) in enumerate(zip(CANONICAL_19Q_WEIGHTS, qs, strict=True)):
+        if q > _LOG_DBL_MAX:
+            raise ValueError(
+                f"quantiles_19_log[{j}]={q} exceeds IEEE binary64 expm1 domain "
+                f"(max {_LOG_DBL_MAX:.6f})"
+            )
+        try:
+            term = w * math.expm1(q)
+        except OverflowError:
+            raise ValueError(
+                f"quantiles_19_log[{j}]={q} exceeds IEEE binary64 expm1 domain"
+            ) from None
+        if not math.isfinite(term):
+            raise ValueError(f"quantiles_19_log[{j}]={q} produced non-finite quadrature term")
+        surv_terms.append(term)
+    try:
+        e_surv = math.fsum(surv_terms)
+    except OverflowError:
+        raise ValueError(
+            "expected_simple_from_19q_log quadrature sum exceeds IEEE binary64 domain"
+        ) from None
+    out = (1.0 - pr) * e_surv + pr * (g_rec - 1.0)
+    if not math.isfinite(out):
+        raise ValueError(f"expected_simple_from_19q_log produced non-finite result {out!r}")
+    return out
 
 
 def assert_no_sqrt_h_scaling(
@@ -1424,9 +1492,13 @@ def _as_strict_int64_array(arr: Any, name: str) -> np.ndarray:
                 else:
                     iv = int(v)
                     if iv < INT64_MIN_SENTINEL or iv > INT64_MAX:
-                        raise ValueError(f"{prefix}[{idx}]={iv} out of signed int64 range")
+                        raise ValueError(
+                            f"{prefix}[{idx}]={_fmt_safe_int(iv)} out of signed int64 range"
+                        )
 
         _validate_seq(arr, name)
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     raw = np.asarray(arr)
     if raw.dtype.kind == "i":
         return raw.astype(np.int64, copy=False)
@@ -1436,12 +1508,10 @@ def _as_strict_int64_array(arr: Any, name: str) -> np.ndarray:
             if isinstance(
                 v, (bool, np.bool_, np.unsignedinteger, np.timedelta64, np.datetime64)
             ) or not isinstance(v, (int, np.integer)):
-                raise TypeError(
-                    f"{name}[{idx}] must be signed integer, got {type(v).__name__}"
-                )
+                raise TypeError(f"{name}[{idx}] must be signed integer, got {type(v).__name__}")
             iv = int(v)
             if iv < INT64_MIN_SENTINEL or iv > INT64_MAX:
-                raise ValueError(f"{name}[{idx}]={iv} out of signed int64 range")
+                raise ValueError(f"{name}[{idx}]={_fmt_safe_int(iv)} out of signed int64 range")
         return np.array(flat, dtype=np.int64).reshape(raw.shape)
     raise TypeError(
         f"{name} requires strict signed integer dtype (kind=='i'), got dtype={raw.dtype} "
@@ -1507,7 +1577,13 @@ def infer_horizon_maturity_mask_v15(
 
 def epoch_day_to_utc_ns(day_int: int) -> int:
     """Convert days since 1970-01-01 to 00:00:00Z signed int64 UTC nanoseconds."""
-    return int(day_int) * NS_PER_DAY
+    if not is_strict_int(day_int):
+        raise TypeError(f"day_int must be strict integer, got {type(day_int).__name__}")
+    di = int(day_int)
+    ns = di * NS_PER_DAY
+    if ns < INT64_MIN_SENTINEL or ns > INT64_MAX:
+        raise ValueError(f"day_int={_fmt_safe_int(di)} overflows signed int64 UTC nanoseconds")
+    return ns
 
 
 _TZ_NY = ZoneInfo("America/New_York")
@@ -1516,9 +1592,12 @@ _TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 def session_open_ts_ns(market_id: MarketId, day_int: int) -> int:
     """Canonical UTC nanosecond timestamp for a market session's opening auction (exact TZ/DST)."""
+    if not is_strict_int(day_int):
+        raise TypeError(f"day_int must be strict integer, got {type(day_int).__name__}")
+    di = int(day_int)
     if market_id == MarketId.CRYPTO_24X7:
-        return epoch_day_to_utc_ns(day_int)  # 00:00:00 UTC
-    d = _EPOCH_ORIGIN + dt.timedelta(days=int(day_int))
+        return epoch_day_to_utc_ns(di)  # 00:00:00 UTC
+    d = _EPOCH_ORIGIN + dt.timedelta(days=di)
     if market_id == MarketId.CN_A:
         local_dt = dt.datetime(d.year, d.month, d.day, 9, 30, 0, tzinfo=_TZ_SHANGHAI)
     else:
@@ -1536,6 +1615,8 @@ def session_close_ts_ns(market_id: MarketId, day_int: int) -> int:
     early!). Thus `2023-12-31` open (`2023-12-31T00:00:00Z`) is `< 2024-01-01T00:00:00Z` while
     `2023-12-31` completed close (`2024-01-01T00:00:00Z`) is excluded from Mode A!
     """
+    if not is_strict_int(day_int):
+        raise TypeError(f"day_int must be strict integer, got {type(day_int).__name__}")
     if market_id == MarketId.CRYPTO_24X7:
         return epoch_day_to_utc_ns(int(day_int) + 1)
     d = _EPOCH_ORIGIN + dt.timedelta(days=int(day_int))

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 from typing import Any
 
+import numpy as np
+
 __all__ = [
     "AMBIGUOUS_BARE_TOOL_IDS",
     "CASH_FEMTO_SCALE",
@@ -60,6 +62,7 @@ __all__ = [
     "assert_finite_fp64",
     "assert_tradability_bits",
     "assert_utc_ns_int64",
+    "is_strict_int",
 ]
 
 # ---------------------------------------------------------------------------
@@ -360,6 +363,24 @@ _TRADABILITY_RESERVED_MASK: int = 0xF000
 # ---------------------------------------------------------------------------
 
 
+def is_strict_int(x: Any) -> bool:
+    """Return True iff ``x`` is an exact Python/NumPy integer (no bool/timedelta64/datetime64)."""
+    return isinstance(x, (int, np.integer)) and not isinstance(
+        x, (bool, np.bool_, np.timedelta64, np.datetime64)
+    )
+
+
+def _fmt_safe_int(x: Any) -> str:
+    """Format values safely without triggering Python's ``int_max_str_digits`` limit."""
+    if isinstance(x, (bool, np.bool_)):
+        return repr(x)
+    if isinstance(x, int):
+        if x.bit_length() > 128:
+            return f"<int bit_length={x.bit_length()}>"
+        return str(x)
+    return repr(x)
+
+
 def assert_utc_ns_int64(
     ts_ns: Any,
     name: str = "ts_ns",
@@ -379,7 +400,7 @@ def assert_utc_ns_int64(
     if isinstance(ts_ns, bool) or not isinstance(ts_ns, int):
         raise TypeError(f"{name} must be exact int (signed int64 ns), got {type(ts_ns).__name__}")
     if ts_ns < INT64_MIN or ts_ns > INT64_MAX:
-        raise ValueError(f"{name}={ts_ns} overflows signed int64 range")
+        raise ValueError(f"{name}={_fmt_safe_int(ts_ns)} overflows signed int64 range")
     if ts_ns == INT64_MIN or ts_ns == PADDING_TS_NS:
         raise ValueError(
             f"{name}={ts_ns} is a forbidden INT64_MIN/PADDING_TS_NS timestamp sentinel"
@@ -393,7 +414,8 @@ def assert_utc_ns_int64(
         raise ValueError(f"{name}={ts_ns} precedes EARLIEST_VALID_TS_NS ({EARLIEST_VALID_TS_NS})")
     if data_mode is not None and not isinstance(data_mode, DataMode):
         raise TypeError(
-            f"data_mode must be DataMode | None, got {type(data_mode).__name__} ({data_mode!r})"
+            f"data_mode must be DataMode | None, got {type(data_mode).__name__} "
+            f"({_fmt_safe_int(data_mode)})"
         )
     if data_mode == DataMode.MODE_A_PRE2024 and ts_ns >= SEAL_CUTOFF_TS_NS:
         raise SealViolationError(
@@ -406,7 +428,10 @@ def assert_finite_fp64(value: Any, name: str = "value") -> float:
     """Validate that a numeric scalar is a finite IEEE binary64 float (rejects bool/NaN/Inf)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be finite float/int, got {type(value).__name__}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be finite, got {_fmt_safe_int(value)}") from None
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {val!r}")
     return 0.0 if val == 0.0 else val
@@ -417,7 +442,8 @@ def assert_tradability_bits(bits: int) -> int:
     if isinstance(bits, bool) or not isinstance(bits, int):
         raise TypeError(f"tradability_bits must be int, got {type(bits).__name__}")
     if bits < 0 or bits > 0xFFFF:
-        raise ValueError(f"tradability_bits={bits:#x} out of uint16 range")
+        bits_s = f"{bits:#x}" if bits.bit_length() <= 128 else _fmt_safe_int(bits)
+        raise ValueError(f"tradability_bits={bits_s} out of uint16 range")
     if bits & _TRADABILITY_RESERVED_MASK:
         raise ValueError(f"tradability_bits={bits:#06x} sets reserved bits 12..15 (must be 0)")
     return int(bits)
@@ -437,7 +463,9 @@ class ToolProvenance:
     code_sha256_prefix: str
 
     def __post_init__(self) -> None:
-        tid = str(self.tool_impl_id).strip()
+        if not isinstance(self.tool_impl_id, str):
+            raise TypeError(f"tool_impl_id must be str, got {type(self.tool_impl_id).__name__}")
+        tid = self.tool_impl_id.strip()
         if not tid:
             raise ValueError("tool_impl_id must be non-empty")
         if tid.upper() in AMBIGUOUS_BARE_TOOL_IDS:
@@ -446,10 +474,16 @@ class ToolProvenance:
                 "use qualified ID (e.g. 'carbon_T11_woodbury_eigen_v1' or "
                 "'arsenal32_T11_turnover_sr2x_v1')"
             )
-        ver = str(self.tool_version).strip()
+        if not isinstance(self.tool_version, str):
+            raise TypeError(f"tool_version must be str, got {type(self.tool_version).__name__}")
+        ver = self.tool_version.strip()
         if not ver:
             raise ValueError("tool_version must be non-empty")
-        sha = str(self.code_sha256_prefix).strip().lower()
+        if not isinstance(self.code_sha256_prefix, str):
+            raise TypeError(
+                f"code_sha256_prefix must be str, got {type(self.code_sha256_prefix).__name__}"
+            )
+        sha = self.code_sha256_prefix.strip().lower()
         if len(sha) < 8 or any(c not in "0123456789abcdef" for c in sha):
             raise ValueError(
                 "code_sha256_prefix must be >= 8 lowercase hex chars, "
@@ -475,7 +509,11 @@ class ToolRegistryV15:
         self._entries: dict[str, ToolProvenance] = {}
 
     def register(self, provenance: ToolProvenance) -> None:
-        tid = provenance.tool_impl_id
+        if not isinstance(provenance, ToolProvenance):
+            raise TypeError(f"provenance must be ToolProvenance, got {type(provenance).__name__}")
+        tid = provenance.tool_impl_id.strip()
+        if not tid:
+            raise ValueError("tool_impl_id must be non-empty")
         if tid.upper() in AMBIGUOUS_BARE_TOOL_IDS:
             raise AmbiguousToolIdError(f"cannot register bare collided tool id {tid!r}")
         existing = self._entries.get(tid)
@@ -484,7 +522,11 @@ class ToolRegistryV15:
         self._entries[tid] = provenance
 
     def resolve(self, tool_impl_id: str) -> ToolProvenance:
-        tid = str(tool_impl_id).strip()
+        if not isinstance(tool_impl_id, str):
+            raise TypeError(f"tool_impl_id must be str, got {type(tool_impl_id).__name__}")
+        tid = tool_impl_id.strip()
+        if not tid:
+            raise ValueError("tool_impl_id must be non-empty")
         if tid.upper() in AMBIGUOUS_BARE_TOOL_IDS:
             raise AmbiguousToolIdError(
                 f"bare tool_impl_id {tid!r} is forbidden; disambiguate explicitly"
@@ -524,12 +566,12 @@ class DataVintage:
         if not isinstance(self.data_mode, DataMode):
             raise TypeError(
                 f"data_mode must be DataMode enum, got {type(self.data_mode).__name__} "
-                f"({self.data_mode!r})"
+                f"({_fmt_safe_int(self.data_mode)})"
             )
         if not isinstance(self.ts_precision, TimestampPrecision):
             raise TypeError(
                 f"ts_precision must be TimestampPrecision enum, got "
-                f"{type(self.ts_precision).__name__} ({self.ts_precision!r})"
+                f"{type(self.ts_precision).__name__} ({_fmt_safe_int(self.ts_precision)})"
             )
         # In Mode A, period_end, public_available, historical_arrival, and decision_cutoff
         # MUST all be strictly < SEAL_CUTOFF_TS_NS, whereas retrieved_at_ts_ns records the
@@ -585,12 +627,18 @@ class DataVintage:
             or not isinstance(self.revision_seq, int)
             or self.revision_seq < 0
         ):
-            raise ValueError(f"revision_seq must be non-negative int, got {self.revision_seq!r}")
+            raise ValueError(
+                f"revision_seq must be non-negative int, got {_fmt_safe_int(self.revision_seq)}"
+            )
         for h_name, h_val in (
             ("edition_sha256", self.edition_sha256),
             ("source_ledger_sha256", self.source_ledger_sha256),
         ):
-            s = str(h_val).strip().lower()
+            if not isinstance(h_val, str):
+                raise ValueError(
+                    f"{h_name} must be 64-char hex SHA-256 str, got {type(h_val).__name__}"
+                )
+            s = h_val.strip().lower()
             if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
                 raise ValueError(f"{h_name} must be 64-char hex SHA-256, got {h_val!r}")
 
@@ -669,7 +717,9 @@ class TypedScalarField:
         if isinstance(self.asset_uid, bool) or not isinstance(self.asset_uid, int):
             raise TypeError("asset_uid must be int")
         if self.asset_uid != PADDING_ASSET_UID and not (0 <= self.asset_uid <= 0x3FFFFFFFFFFFFFFF):
-            raise ValueError(f"asset_uid={self.asset_uid} out of [0, 2^62-1] (or -1 padding)")
+            raise ValueError(
+                f"asset_uid={_fmt_safe_int(self.asset_uid)} out of [0, 2^62-1] (or -1 padding)"
+            )
 
         # (2)-(6) closed enums
         if not isinstance(self.market_id, MarketId):
@@ -699,7 +749,7 @@ class TypedScalarField:
         if self.quantile_level_ppm != -1 and not (1 <= self.quantile_level_ppm <= 999_999):
             raise ValueError(
                 f"quantile_level_ppm must be -1 (point) or in [1, 999999], "
-                f"got {self.quantile_level_ppm}"
+                f"got {_fmt_safe_int(self.quantile_level_ppm)}"
             )
 
         # (8) decision_ts_ns
@@ -745,9 +795,15 @@ class TypedScalarField:
                 "(label_start_ts_ns, label_end_ts_ns, expected_matured_at_ts_ns)"
             )
         l_start, l_end, l_mat = (
-            assert_utc_ns_int64(self.label_window_ns[0], "label_start_ts_ns"),
-            assert_utc_ns_int64(self.label_window_ns[1], "label_end_ts_ns"),
-            assert_utc_ns_int64(self.label_window_ns[2], "expected_matured_at_ts_ns"),
+            assert_utc_ns_int64(
+                self.label_window_ns[0], "label_start_ts_ns", data_mode=self.data_mode
+            ),
+            assert_utc_ns_int64(
+                self.label_window_ns[1], "label_end_ts_ns", data_mode=self.data_mode
+            ),
+            assert_utc_ns_int64(
+                self.label_window_ns[2], "expected_matured_at_ts_ns", data_mode=self.data_mode
+            ),
         )
         if not (dec <= l_start < l_end <= l_mat):
             raise SemanticMismatchError(
@@ -787,7 +843,12 @@ class TypedScalarField:
         # Value finiteness: active fields MUST reject NaN / ±Inf!
         if isinstance(self.value_fp64, bool) or not isinstance(self.value_fp64, (int, float)):
             raise TypeError(f"value_fp64 must be float, got {type(self.value_fp64).__name__}")
-        val = float(self.value_fp64)
+        try:
+            val = float(self.value_fp64)
+        except OverflowError:
+            raise SemanticMismatchError(
+                f"TypedScalarField rejects overflowing value_fp64={_fmt_safe_int(self.value_fp64)}"
+            ) from None
         if reason == LabelAbsentReason.OK and presence != EraTag.ERA_ABSENT:
             if not math.isfinite(val):
                 raise SemanticMismatchError(
@@ -848,10 +909,17 @@ class TypedScalarField:
         now_ts_ns: int | None = None,
     ) -> None:
         """Fail-closed 13-attribute semantic slot verification (§12.7 #3)."""
-        if expected_asset_uid is not None and self.asset_uid != expected_asset_uid:
-            raise SemanticMismatchError(
-                f"asset_uid mismatch: got {self.asset_uid}, expected {expected_asset_uid}"
-            )
+        if expected_asset_uid is not None:
+            if not is_strict_int(expected_asset_uid):
+                raise TypeError(
+                    "expected_asset_uid must be strict int, "
+                    f"got {type(expected_asset_uid).__name__}"
+                )
+            if self.asset_uid != int(expected_asset_uid):
+                raise SemanticMismatchError(
+                    f"asset_uid mismatch: got {self.asset_uid}, "
+                    f"expected {_fmt_safe_int(expected_asset_uid)}"
+                )
         if self.market_id != expected.market_id:
             raise SemanticMismatchError(
                 f"market_id mismatch: got {self.market_id.name}, expected {expected.market_id.name}"
@@ -876,10 +944,15 @@ class TypedScalarField:
                 f"execution_clock mismatch: got {self.execution_clock.name}, "
                 f"expected {expected.execution_clock.name}"
             )
-        if self.quantile_level_ppm != expected.quantile_level_ppm:
+        if not is_strict_int(expected.quantile_level_ppm):
+            raise TypeError(
+                "expected.quantile_level_ppm must be strict int, "
+                f"got {type(expected.quantile_level_ppm).__name__}"
+            )
+        if self.quantile_level_ppm != int(expected.quantile_level_ppm):
             raise SemanticMismatchError(
                 f"quantile_level_ppm mismatch: got {self.quantile_level_ppm}, "
-                f"expected {expected.quantile_level_ppm}"
+                f"expected {_fmt_safe_int(expected.quantile_level_ppm)}"
             )
         if expected.allowed_tool_ids is not None and (
             self.tool_provenance.tool_impl_id not in expected.allowed_tool_ids
@@ -907,7 +980,9 @@ class TypedScalarRegistry:
         self._slots: dict[str, TypedScalarSlotSpec] = {}
 
     def register_slot(self, slot_name: str, spec: TypedScalarSlotSpec) -> None:
-        key = str(slot_name).strip()
+        if not isinstance(slot_name, str):
+            raise TypeError(f"slot_name must be str, got {type(slot_name).__name__}")
+        key = slot_name.strip()
         if not key:
             raise ValueError("slot_name must be non-empty")
         existing = self._slots.get(key)
@@ -916,7 +991,10 @@ class TypedScalarRegistry:
         self._slots[key] = spec
 
     def get_slot(self, slot_name: str) -> TypedScalarSlotSpec:
-        return self._slots[slot_name]
+        if not isinstance(slot_name, str):
+            raise TypeError(f"slot_name must be str, got {type(slot_name).__name__}")
+        key = slot_name.strip()
+        return self._slots[key]
 
     def validate(
         self,

@@ -245,15 +245,97 @@ static_assert(alignof(V15MaAbiLayout) == 8);
 static_assert(std::is_standard_layout_v<V15MaAbiLayout>);
 static_assert(std::is_trivially_copyable_v<V15MaAbiLayout>);
 
+inline constexpr uint32_t V15_MA_OBS_FEATURES = 16U;
+inline constexpr uint32_t V15_MA_ROLLOUT_MAX_THREADS = 4096U;
+
+// Zero-copy contiguous SoA batched multi-agent rollout descriptor (0 hidden padding, LP64 align 8).
+struct V15MaRolloutSoATape {
+    uint32_t n_worlds;            // B >= 1
+    uint32_t n_steps;             // T >= 1
+    uint32_t n_assets;            // N >= 1
+    uint32_t num_threads;         // 0 => OpenMP runtime default; >0 => explicit (<= 4096)
+    uint8_t shared_clocks;        // 1 => clocks [T]; 0 => [B, T]
+    uint8_t shared_bars;          // 1 => market bars [T, N]; 0 => [B, T, N]
+    uint8_t per_world_actions;    // when shared_bars==1: 1 => qty [B, T, N], 0 => [T, N]
+    uint8_t digest_mode;          // 0 => terminal step T-1 SHA-256; 1 => chained trajectory SHA-256
+    uint8_t emit_obs_fp32;        // 1 => materialize [B, T, N, 16] strict IEEE FP32 causal obs
+    uint8_t shared_config;        // 1 => base_configs[1] shared across B; 0 => base_configs[B]
+    uint8_t reserved[2];          // Explicit zero padding (non-zero rejected fail-closed)
+
+    const V15MaStepConfig *base_configs;       // [1] if shared_config==1 else [B] (REQUIRED)
+    // Clocks: [T] if shared_clocks==1 else [B, T] (REQUIRED)
+    const int64_t *step_ts_ns;
+    const int64_t *bar_open_ts_ns;
+    const int64_t *bar_close_ts_ns;
+    // Required bar arrays: [T, N] if shared_bars==1 else [B, T, N]
+    const int64_t *prev_close_px_i64;
+    const int64_t *open_px_i64;
+    const int64_t *close_px_i64;
+    const int64_t *adv_micro;
+    const int64_t *sigma_q32;
+    const int64_t *base_half_spread_ppb;
+    const int64_t *commission_ppb;
+    // Required explicit availability clocks (P0-B4-2: zero silent timestamp fabrication!)
+    const int64_t *prev_close_avail_ts_ns;
+    const int64_t *adv_avail_ts_ns;
+    const int64_t *sigma_avail_ts_ns;
+    // Required action array: [T, N] if (shared_bars==1 && per_world_actions==0) else [B, T, N]
+    const int64_t *agent_order_qty_micro;
+    // Optional bar arrays (nullable -> 0 / default open flags / explicit clock_presence_flags)
+    const int64_t *tape_ofi_micro;
+    const int64_t *tape_avail_ts_ns;
+    const int64_t *max_part_qty_micro;
+    const uint32_t *clock_presence_flags;
+    const uint16_t *bar_tradability_bits;
+    // In-place mutable initial/terminal state [B, N] and [B] (committed atomically per world on OK)
+    V15MaAssetState *io_asset_state;
+    V15MaAccountState *io_account_state;
+    // Optional pre-allocated outputs (every pointer individually nullable; out_obs_fp32 req iff emit_obs_fp32==1)
+    double *out_nav_fp64;               // [B, T]
+    double *out_net_pnl_fp64;           // [B, T]
+    int64_t *out_exec_qty_micro;        // [B, T, N]
+    int64_t *out_exec_px_i64;           // [B, T, N]
+    float *out_obs_fp32;                // [B, T, N, 16] strict IEEE FP32
+    V15MaStepOutput *out_last_outputs;  // [B, N]
+    uint8_t *out_sha256_per_world;      // [B, 32]
+    int32_t *out_world_status;          // [B]
+};
+static_assert(sizeof(V15MaRolloutSoATape) == 24U + 30U * sizeof(void *));
+static_assert(alignof(V15MaRolloutSoATape) == alignof(void *));
+static_assert(offsetof(V15MaRolloutSoATape, base_configs) == 24U);
+static_assert(std::is_standard_layout_v<V15MaRolloutSoATape>);
+static_assert(std::is_trivially_copyable_v<V15MaRolloutSoATape>);
+
+struct V15MaSoaAbiLayout {
+    uint64_t sizeof_tape;
+    uint64_t alignof_tape;
+    uint64_t offsetof_base_configs;
+    uint64_t offsetof_io_asset_state;
+    uint64_t offsetof_out_obs_fp32;
+    uint64_t offsetof_out_sha256;
+    uint32_t obs_features;
+    uint32_t openmp_enabled;
+};
+static_assert(sizeof(V15MaSoaAbiLayout) == 56U);
+static_assert(alignof(V15MaSoaAbiLayout) == 8U);
+static_assert(std::is_standard_layout_v<V15MaSoaAbiLayout>);
+static_assert(std::is_trivially_copyable_v<V15MaSoaAbiLayout>);
+
 } // namespace mars_titan::v15::ma
 
 extern "C" {
 
 void v15_ma_get_abi_layout(mars_titan::v15::ma::V15MaAbiLayout *out_layout);
 
+void v15_ma_get_soa_abi_layout(mars_titan::v15::ma::V15MaSoaAbiLayout *out_layout);
+
 int32_t v15_ma_philox4x32_10(uint32_t world_seed, uint32_t episode_id, uint32_t step_idx,
                              int64_t asset_uid, uint8_t pop_id, uint32_t draw_ordinal,
                              uint32_t out[4]);
+
+int32_t v15_ma_philox_symmetric_jitter(uint32_t world_seed, uint32_t episode_id, uint32_t step_idx,
+                                       int64_t asset_uid, uint8_t pop_id, int64_t max_jitter_ppb,
+                                       int64_t *out_jitter);
 
 int32_t v15_ma_step_multiagent(const mars_titan::v15::ma::V15MaStepConfig *cfg,
                                const mars_titan::v15::ma::V15MaAssetState *prev_assets,
@@ -262,6 +344,8 @@ int32_t v15_ma_step_multiagent(const mars_titan::v15::ma::V15MaStepConfig *cfg,
                                mars_titan::v15::ma::V15MaAssetState *next_assets,
                                mars_titan::v15::ma::V15MaAccountState *next_account,
                                mars_titan::v15::ma::V15MaStepOutput *outputs);
+
+int32_t v15_ma_rollout_soa_execute(const mars_titan::v15::ma::V15MaRolloutSoATape *tape);
 
 void v15_ma_sha256_state_digest(uint32_t n_assets,
                                 const mars_titan::v15::ma::V15MaAssetState *assets,

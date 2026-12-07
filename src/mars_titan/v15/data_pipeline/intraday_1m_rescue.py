@@ -43,6 +43,7 @@ import math
 import os
 import re
 import shutil
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag
@@ -475,6 +476,23 @@ def sha256_file(path: Path, chunk_bytes: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def write_parquet_zstd_atomic(
     table: pa.Table | pd.DataFrame,
     dst: Path,
@@ -496,7 +514,8 @@ def write_parquet_zstd_atomic(
     pa_tbl = (
         table if isinstance(table, pa.Table) else pa.Table.from_pandas(table, preserve_index=False)
     )
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         if use_byte_stream_split:
             float_cols = [f.name for f in pa_tbl.schema if pa.types.is_floating(f.type)]
@@ -506,22 +525,26 @@ def write_parquet_zstd_atomic(
         else:
             bss_arg = False
             dict_arg = True
-        pq.write_table(
-            pa_tbl,
-            tmp,
-            compression="zstd",
-            compression_level=compression_level,
-            use_dictionary=dict_arg,
-            use_byte_stream_split=bss_arg,
-            data_page_size=256 * 1024,
-        )
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            pq.write_table(
+                pa_tbl,
+                fh,
+                compression="zstd",
+                compression_level=compression_level,
+                use_dictionary=dict_arg,
+                use_byte_stream_split=bss_arg,
+                data_page_size=256 * 1024,
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
         sz = int(tmp.stat().st_size)
         if out_root is not None:
             # Verify final committed size accurately (tmp is already inside out_root if dst is!)
             existing_sz = int(dst.stat().st_size) if dst.exists() else 0
             try:
                 tmp_in_root = tmp.resolve().is_relative_to(out_root.resolve())
-            except Exception:
+            except OSError:
                 tmp_in_root = False
             free_b = int(shutil.disk_usage("/").free)
             if free_b < min_free_bytes:
@@ -545,23 +568,49 @@ def write_parquet_zstd_atomic(
                     f"Rescued layer size cap exceeded: committed={committed_b / (1024**2):.2f} "
                     f"MiB >= limit {max_written_bytes / (1024**2):.2f} MiB"
                 )
+        digest = sha256_file(tmp)
         os.replace(tmp, dst)
-    except Exception:
-        if tmp.exists():
+    except BaseException:
+        try:
             tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
-    return sha256_file(dst), int(dst.stat().st_size)
+    _fsync_dir_best_effort(dst.parent)
+    return digest, sz
 
 
 def write_json_atomic(path: Path, payload: Any) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(tmp, path)
-    return sha256_file(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    data = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+            default=str,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_best_effort(path.parent)
+    return digest
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +805,8 @@ def get_utc_offset_minutes(market: str, epoch_days: np.ndarray) -> np.ndarray:
         if days.size == 0 or int(days.min()) >= _CN_POST_DST_EPOCH_DAY:
             return np.full(days.shape, 480, dtype=np.int32)
         _ensure_calendar_luts()
-        assert _CN_UTC_OFFSET_LUT is not None
+        if _CN_UTC_OFFSET_LUT is None:
+            raise RuntimeError("CN UTC offset calendar LUT failed to initialize")
         idx = days - _LUT_BASE_DAY
         if np.any((idx < 0) | (idx >= _LUT_LEN)):
             out = np.empty(days.shape, dtype=np.int32)
@@ -788,7 +838,8 @@ def is_exchange_open_day(market: str, epoch_days: np.ndarray) -> np.ndarray:
         return np.ones(days.shape, dtype=np.bool_)
     _ensure_calendar_luts()
     lut = _US_OPEN_DAY_LUT if mkt == "US" else _CN_OPEN_DAY_LUT
-    assert lut is not None
+    if lut is None:
+        raise RuntimeError(f"{mkt} open-day calendar LUT failed to initialize")
     idx = days - _LUT_BASE_DAY
     in_b = (idx >= 0) & (idx < _LUT_LEN)
     out = np.zeros(days.shape, dtype=np.bool_)
@@ -809,7 +860,8 @@ def us_session_close_local_min(epoch_days: np.ndarray) -> np.ndarray:
     """Return exact US NYSE close minute-of-day (960=16:00, 840=14:00, 780=13:00, 0=closed)."""
     days = np.asarray(epoch_days, dtype=np.int64)
     _ensure_calendar_luts()
-    assert _US_CLOSE_MIN_LUT is not None
+    if _US_CLOSE_MIN_LUT is None:
+        raise RuntimeError("US close-minute calendar LUT failed to initialize")
     idx = days - _LUT_BASE_DAY
     in_b = (idx >= 0) & (idx < _LUT_LEN)
     out = np.zeros(days.shape, dtype=np.int32)
@@ -2569,7 +2621,8 @@ def extract_causal_1m_session_features(
 
     gap_fill_ratio = np.zeros(m_len, dtype=np.float64)
     if has_gap_anchor:
-        assert prev_session_close is not None
+        if prev_session_close is None:
+            raise RuntimeError("has_gap_anchor is True but prev_session_close is None")
         gap = o0 - float(prev_session_close)
         if abs(gap) > 1e-8 * float(prev_session_close):
             if gap > 0.0:
@@ -2665,7 +2718,11 @@ def extract_causal_1m_session_features(
             rough_vol_h_1m,
         ]
     )
-    assert feats.dtype == np.float64 and feats.shape == (m_len, n_feat)
+    if feats.dtype != np.float64 or feats.shape != (m_len, n_feat):
+        raise RuntimeError(
+            f"Unexpected causal 1m features array: dtype={feats.dtype}, shape={feats.shape}, "
+            f"expected float64 ({m_len}, {n_feat})"
+        )
 
     # Final EOD session & close-window finalization clock (P0-1, Pass 2C):
     # An early end is only knowable at the scheduled exchange close, so the session-level
@@ -2759,6 +2816,60 @@ def extract_causal_1m_session_features(
     )
 
 
+def _is_lexicographically_orderable_date_stat(val: Any) -> bool:
+    """Return True iff Parquet min/max statistic preserves chronological order (S1-P2-08).
+
+    Native dates/datetimes/integers preserve order, as do ISO/numeric year-first strings
+    (``YYYY...``). Month-name strings (e.g. ``"Apr 01, 2024"``) compare alphabetically in
+    Parquet footers and MUST trigger a full column scan instead of trusting footer bounds.
+    """
+    if isinstance(val, (bytes, bytearray)):
+        try:
+            val = val.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False
+        if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-" and s[:4].isdigit():
+            try:
+                dt.date.fromisoformat(s[:10])
+            except ValueError:
+                return False
+            return True
+        if len(s) == 8 and s.isdigit():
+            try:
+                dt.date.fromisoformat(f"{s[:4]}-{s[4:6]}-{s[6:8]}")
+            except ValueError:
+                return False
+            return True
+        if len(s) == 7 and s[4:5] == "-" and s[:4].isdigit() and s[5:7].isdigit():
+            return 1 <= int(s[5:7]) <= 12
+        if len(s) == 6 and s.isdigit():
+            return 1 <= int(s[4:6]) <= 12
+        return len(s) == 4 and s.isdigit() and 1800 <= int(s) <= 2100
+    return isinstance(val, (dt.date, dt.datetime))
+
+
+def _normalize_orderable_session_date_stat(val: Any) -> str | None:
+    """Decode an orderable Parquet session_date min/max stat to ``YYYY-MM-DD`` or ``None``."""
+    if not _is_lexicographically_orderable_date_stat(val):
+        return None
+    if isinstance(val, (bytes, bytearray)):
+        val = val.decode("utf-8")
+    if isinstance(val, dt.datetime):
+        return val.date().isoformat()
+    if isinstance(val, dt.date):
+        return val.isoformat()
+    s = str(val).strip()
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        return s[:10]
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return None
+
+
 def _parquet_session_date_bounds(path: Path) -> tuple[str | None, str | None]:
     """Return ``(min_session_date, max_session_date)`` from parquet row-group stats in O(RGs)."""
     try:
@@ -2773,14 +2884,16 @@ def _parquet_session_date_bounds(path: Path) -> tuple[str | None, str | None]:
             st = pf.metadata.row_group(rg_i).column(di).statistics
             if st is None or not st.has_min_max:
                 return None, None
-            lo = str(st.min)[:10]
-            hi = str(st.max)[:10]
+            lo = _normalize_orderable_session_date_stat(st.min)
+            hi = _normalize_orderable_session_date_stat(st.max)
+            if lo is None or hi is None:
+                return None, None
             if mn_s is None or lo < mn_s:
                 mn_s = lo
             if mx_s is None or hi > mx_s:
                 mx_s = hi
         return mn_s, mx_s
-    except Exception:
+    except (OSError, pa.ArrowException, ValueError, TypeError, KeyError, UnicodeError):
         return None, None
 
 
@@ -3308,7 +3421,7 @@ def build_pre1992_era_absent_bridge(
     def _extract_manifest_dates(man_path: Path | None, lo_iso: str, hi_excl_iso: str) -> set[str]:
         if man_path is None or not man_path.is_file():
             return set()
-        raw = json.loads(man_path.read_text(encoding="utf-8"))
+        raw = json.loads(man_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         sessions = raw.get("sessions", [])
         lo_d = iso_to_epoch_day(lo_iso)
         hi_d = iso_to_epoch_day(hi_excl_iso)
@@ -7178,7 +7291,10 @@ class V15Intraday1mPretrainFeeder:
                 if master_mp.is_symlink():
                     raise ValueError(f"Refusing symlink master manifest: {master_mp}")
                 if master_mp.is_file():
-                    m_data = json.loads(master_mp.read_text(encoding="utf-8"))
+                    m_data = json.loads(
+                        master_mp.read_text(encoding="utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
                     if isinstance(m_data, dict):
                         all_h = m_data.get("all_artifact_hashes")
                         if isinstance(all_h, dict) and rel_cat in all_h:
@@ -7192,7 +7308,10 @@ class V15Intraday1mPretrainFeeder:
                 if sub_mp.is_symlink():
                     raise ValueError(f"Refusing symlink sub-manifest: {sub_mp}")
                 if sub_mp.is_file():
-                    s_data = json.loads(sub_mp.read_text(encoding="utf-8"))
+                    s_data = json.loads(
+                        sub_mp.read_text(encoding="utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
                     if isinstance(s_data, dict) and isinstance(s_data.get("archive_catalog"), dict):
                         expected_shas.append(str(s_data["archive_catalog"]["sha256"]))
                 if expected_shas:
@@ -7204,7 +7323,9 @@ class V15Intraday1mPretrainFeeder:
                                 f"got {actual_sha}, expected {exp_sha}"
                             )
 
-                cat_data = json.loads(cat_p.read_text(encoding="utf-8"))
+                cat_data = json.loads(
+                    cat_p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+                )
                 if not isinstance(cat_data, dict):
                     raise ValueError(f"Malformed archive catalog (non-dict): {cat_p}")
                 if str(cat_data.get("mode", "")) != expected_mode:

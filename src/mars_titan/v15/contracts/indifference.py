@@ -364,8 +364,7 @@ class IndifferenceBoundsInput:
             ccy_v = getattr(self, ccy_nm)
             if isinstance(ccy_v, bool) or not isinstance(ccy_v, int) or not (0 <= ccy_v <= 65535):
                 raise TypeError(
-                    f"{ccy_nm} must be non-bool uint16 int, got "
-                    f"{type(ccy_v).__name__} ({ccy_v!r})"
+                    f"{ccy_nm} must be non-bool uint16 int, got {type(ccy_v).__name__} ({ccy_v!r})"
                 )
         if assert_finite_fp64(self.p_mid_primary, "p_mid_primary") <= 0.0:
             raise ValueError("p_mid_primary must be > 0")
@@ -580,7 +579,10 @@ def compute_indifference_bounds(inp: IndifferenceBoundsInput) -> IndifferenceBou
         exp_ret_short_base = rho_fx_i * (1.0 + inp.r_hat_cons_short) - 1.0
 
         if not long_carry_missing:
-            assert carry_prim_long is not None
+            if carry_prim_long is None:
+                raise RuntimeError(
+                    "carry_prim_long unexpectedly None when long_carry_missing is False"
+                )
             c_post_long = c_base_prim + carry_prim_long + inp.delta_hurdle
             if 1.0 + c_post_long <= 0.0:
                 raise ValueError(f"invalid 1 + c_post_long = {1.0 + c_post_long} <= 0")
@@ -610,7 +612,10 @@ def compute_indifference_bounds(inp: IndifferenceBoundsInput) -> IndifferenceBou
             slack_long = 0.0
 
         if not short_carry_missing:
-            assert carry_prim_short is not None
+            if carry_prim_short is None:
+                raise RuntimeError(
+                    "carry_prim_short unexpectedly None when short_carry_missing is False"
+                )
             c_post_short = c_base_prim + carry_prim_short + inp.delta_hurdle
             if c_post_short >= 1.0:
                 raise ValueError(f"c_post_short ({c_post_short}) must be < 1.0")
@@ -643,7 +648,8 @@ def compute_indifference_bounds(inp: IndifferenceBoundsInput) -> IndifferenceBou
         hedged_equiv_short = None
         price_tag = "RAW_ENTRY_LIMIT"
     else:
-        assert inp.hedge_leg is not None
+        if inp.hedge_leg is None:
+            raise RuntimeError("inp.hedge_leg unexpectedly None when is_hedged is True")
         h_leg = inp.hedge_leg
         abs_beta = abs(inp.beta_t)
 
@@ -691,7 +697,8 @@ def compute_indifference_bounds(inp: IndifferenceBoundsInput) -> IndifferenceBou
         fx_ratio_prim_eff = fx_out_prim / inp.fx_in_primary
 
         if not long_carry_missing:
-            assert carry_prim_long is not None and carry_hedge_long is not None
+            if carry_prim_long is None or carry_hedge_long is None:
+                raise RuntimeError("hedged long carry rate unexpectedly None")
             c_post_long = (
                 c_base_prim
                 + carry_prim_long
@@ -741,7 +748,8 @@ def compute_indifference_bounds(inp: IndifferenceBoundsInput) -> IndifferenceBou
             slack_long = 0.0
 
         if not short_carry_missing:
-            assert carry_prim_short is not None and carry_hedge_short is not None
+            if carry_prim_short is None or carry_hedge_short is None:
+                raise RuntimeError("hedged short carry rate unexpectedly None")
             c_post_short = (
                 c_base_prim
                 + carry_prim_short

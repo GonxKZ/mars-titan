@@ -1,3 +1,4 @@
+#include "mars_titan/simulation.h"
 #include "v15_exact_math.hpp"
 
 #include <array>
@@ -2684,6 +2685,77 @@ void test_pass11b_rl_counterexamples() {
     ++g_tests_passed;
 }
 
+void test_w2_sim_obs_and_world_sentinels() {
+    // 1. W2 S1-P1-17: mt_simulation_observation_v1 dyadic prescale 1e200 * 2e108 / 1e308 == 2.0f
+    {
+        const double prices[5] = {2e108, 2e108, 2e108, 2e108, 100.0};
+        const double prev_prices[5] = {2e108, 2e108, 2e108, 2e108, 100.0};
+        const double scores[1] = {0.5};
+        const uint8_t retired[1] = {0U};
+        mt_position_v1 pos[1]{};
+        pos[0].quantity = 1e200;
+        pos[0].target = std::numeric_limits<double>::quiet_NaN();
+        pos[0].capacity = 1e200;
+        float obs[8]{};
+        char err[128]{};
+        const int rc = mt_simulation_observation_v1(1U, prices, prev_prices, scores, retired, pos,
+                                                    1e308, 0.0, 1.0, obs, err, sizeof(err));
+        require(rc == MT_SIM_OK && obs[1] == 2.0f,
+                "W2 S1-P1-17: dyadic prescale yields exact obs[1] == 2.0f");
+
+        // Reject nav == 0, nav < 0, nav == NaN, non-finite score
+        require(mt_simulation_observation_v1(1U, prices, prev_prices, scores, retired, pos, 0.0,
+                                             0.0, 1.0, obs, err, sizeof(err)) != MT_SIM_OK,
+                "W2 S1-P1-17: nav == 0 rejected");
+        require(mt_simulation_observation_v1(1U, prices, prev_prices, scores, retired, pos, -1.0,
+                                             0.0, 1.0, obs, err, sizeof(err)) != MT_SIM_OK,
+                "W2 S1-P1-17: nav < 0 rejected");
+        require(mt_simulation_observation_v1(1U, prices, prev_prices, scores, retired, pos,
+                                             std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0,
+                                             obs, err, sizeof(err)) != MT_SIM_OK,
+                "W2 S1-P1-17: nav == NaN rejected");
+        const double nan_score[1] = {std::numeric_limits<double>::quiet_NaN()};
+        require(mt_simulation_observation_v1(1U, prices, prev_prices, nan_score, retired, pos,
+                                             1e308, 0.0, 1.0, obs, err, sizeof(err)) != MT_SIM_OK,
+                "W2 S1-P1-17: NaN score rejected");
+    }
+
+    // 2. W2 S1-P2-13: INT64_MIN+1 clock sentinel & negative delist_recovery_px_i64 rejected
+    {
+        V15AssetStateV3 a{};
+        a.asset_uid = 42LL;
+        a.market_id = V15_MARKET_US_EQ;
+        a.lot_size_micro = QTY_MICRO_SCALE;
+        a.tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        V15AccountStateV3 acc{};
+        acc.cash_femto =
+            V15I128Wire::from_i128(static_cast<i128>(10'000LL) * static_cast<i128>(1'000'000'000'000'000LL));
+        V15StepConfigV3 cfg{};
+        cfg.n_assets = 1U;
+        cfg.decision_ts_ns = std::numeric_limits<int64_t>::min() + 1LL;
+        cfg.open_ts_ns = 100LL;
+        cfg.close_ts_ns = 200LL;
+        V15BarInputV3 b{};
+        b.open_px_i64 = 100LL * PRICE_TICK_SCALE;
+        b.close_px_i64 = 100LL * PRICE_TICK_SCALE;
+        b.bar_tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        V15AssetStateV3 na{};
+        V15AccountStateV3 nacc{};
+        V15TradeOutputV3 tr{};
+        require(v15_step_world_v3(&cfg, &a, &b, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "W2 S1-P2-13: INT64_MIN+1 decision_ts_ns rejected in v15_step_world_v3");
+        cfg.decision_ts_ns = 50LL;
+        b.delist_recovery_px_i64 = -1LL;
+        require(v15_step_world_v3(&cfg, &a, &b, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "W2 S1-P2-13: negative delist_recovery_px_i64 rejected");
+    }
+
+    std::cout << "[PASS] W2 S1-P1-17 simulation observation & S1-P2-13 world sentinels\n";
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -2706,6 +2778,7 @@ int main() {
     test_pass9b_rl_counterexamples();
     test_pass10b_rl_counterexamples();
     test_pass11b_rl_counterexamples();
+    test_w2_sim_obs_and_world_sentinels();
     std::cout << "ALL " << g_tests_passed << " C++20 V15 BARE-METAL SUITES PASSED!\n";
     return 0;
 }

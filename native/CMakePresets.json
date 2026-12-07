@@ -142,6 +142,14 @@
       }
     },
     {
+      "name": "native-gcc-asan-ubsan",
+      "displayName": "GCC Debug con ASan y UBSan",
+      "inherits": "native-gcc-debug",
+      "cacheVariables": {
+        "MARS_TITAN_SANITIZER": "address-undefined"
+      }
+    },
+    {
       "name": "native-gcc-analysis",
       "displayName": "Análisis de rutas con GCC",
       "inherits": "native-gcc-debug",
@@ -334,6 +342,7 @@
     {"name":"native-profile","inherits":"native-build","configurePreset":"native-profile"},
     {"name":"native-gcc-debug","inherits":"native-build","configurePreset":"native-gcc-debug"},
     {"name":"native-gcc-release","inherits":"native-build","configurePreset":"native-gcc-release"},
+    {"name":"native-gcc-asan-ubsan","inherits":"native-build","configurePreset":"native-gcc-asan-ubsan"},
     {"name":"native-gcc-analysis","inherits":"native-build","configurePreset":"native-gcc-analysis","targets":["all","static-analysis"]},
     {"name":"native-msvc-debug","inherits":"native-build","configurePreset":"native-msvc-debug"},
     {"name":"native-msvc-release","inherits":"native-build","configurePreset":"native-msvc-release"},
@@ -372,6 +381,7 @@
     {"name":"native-profile","inherits":"native-test","configurePreset":"native-profile"},
     {"name":"native-gcc-debug","inherits":"native-test","configurePreset":"native-gcc-debug"},
     {"name":"native-gcc-release","inherits":"native-test","configurePreset":"native-gcc-release"},
+    {"name":"native-gcc-asan-ubsan","inherits":"native-test","configurePreset":"native-gcc-asan-ubsan"},
     {"name":"native-gcc-analysis","inherits":"native-test","configurePreset":"native-gcc-analysis"},
     {"name":"native-msvc-debug","inherits":"native-test","configurePreset":"native-msvc-debug"},
     {"name":"native-msvc-release","inherits":"native-test","configurePreset":"native-msvc-release"},

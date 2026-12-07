@@ -87,50 +87,8 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-# Initialize PyTorch's default cuDNN TF32 knob to False strictly when the process is still
-# at clean default FP32 settings (never masking an explicit caller TF32/fp32_precision mutation,
-# and never crashing on PyTorch 2.14+ mixed legacy/new fp32_precision APIs!).
-with contextlib.suppress(RuntimeError):
-    _init_backends = torch.backends
-    _init_mm = getattr(getattr(_init_backends, "cuda", None), "matmul", None)
-    _init_mk = getattr(_init_backends, "mkldnn", None)
-    _init_cd = getattr(_init_backends, "cudnn", None)
-    _init_cd_conv = getattr(_init_cd, "conv", None) if _init_cd is not None else None
-    _init_cd_rnn = getattr(_init_cd, "rnn", None) if _init_cd is not None else None
-    _init_clean_new_api = all(
-        str(getattr(obj, "fp32_precision", "none")).lower() in ("none", "ieee")
-        for obj in (
-            _init_backends,
-            _init_mm,
-            _init_cd,
-            _init_mk,
-            getattr(_init_mk, "matmul", None),
-            getattr(_init_mk, "conv", None),
-            getattr(_init_mk, "rnn", None),
-        )
-        if obj is not None
-    )
-    _init_cd_sym = True
-    if _init_cd_conv is not None and _init_cd_rnn is not None:
-        _init_cd_sym = (
-            str(getattr(_init_cd_conv, "fp32_precision", "none")).lower()
-            == str(getattr(_init_cd_rnn, "fp32_precision", "none")).lower()
-        )
-    if (
-        _init_clean_new_api
-        and _init_cd_sym
-        and not torch.is_autocast_enabled("cpu")
-        and not torch.is_autocast_enabled("cuda")
-        and _init_cd is not None
-        and bool(getattr(_init_cd, "allow_tf32", False))
-        and _init_mm is not None
-        and not bool(getattr(_init_mm, "allow_tf32", False))
-        and (_init_mk is None or getattr(_init_mk, "allow_tf32", None) is not True)
-        and torch.get_float32_matmul_precision() == "highest"
-        and torch.get_default_dtype() == torch.float32
-    ):
-        _init_cd.allow_tf32 = False
-
+# P0-5: Do NOT mutate torch.backends.cudnn.allow_tf32 at module import time; callers invoke
+# enforce_strict_ieee_fp32() explicitly at runtime entrypoints.
 from mars_titan.v15.contracts.horizon_labels import (
     CANONICAL_10_HORIZONS,
     CANONICAL_12_HORIZON_CODES,
@@ -604,6 +562,19 @@ def _require_strict_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _safe_int_repr(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
+def _safe_val_repr(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return _safe_int_repr(val)
+    return repr(val)
+
+
 def _require_strict_int(
     value: Any,
     name: str,
@@ -611,13 +582,27 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be exact integer, got {type(value).__name__} ({value!r})")
-    iv = int(value)
+    if type(value) is int:
+        iv = value
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
+    ):
+        iv = int(value)
+    else:
+        raise TypeError(
+            f"{name} must be exact integer (signed), got {type(value).__name__} "
+            f"({_safe_val_repr(value)})"
+        )
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr(iv)}")
     return iv
 
 
@@ -773,19 +758,47 @@ def _require_strict_float(
     min_value: float | None = None,
     max_value: float | None = None,
 ) -> float:
-    if isinstance(value, np.float16):
+    if isinstance(value, np.floating) and value.dtype not in (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+    ):
         raise PrecisionBreach1934Error(
-            f"V15 #1934 violation on {name!r}: numpy.float16 scalar is forbidden"
+            f"V15 #1934 violation on {name!r}: numpy.{value.dtype} scalar is forbidden"
         )
     if isinstance(value, (complex, np.complexfloating)):
         raise PrecisionBreach1934Error(
             f"V15 #1934 violation on {name!r}: complex scalar is forbidden"
         )
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
+    if type(value) is float:
+        fv = value
+    elif type(value) is int:
+        if value.bit_length() > 1024:
+            if allow_nonfinite:
+                fv = float("inf") if value >= 0 else float("-inf")
+            else:
+                raise ValueError(f"{name} overflows IEEE FP64 ({_safe_int_repr(value)})")
+        else:
+            try:
+                fv = float(value)
+            except OverflowError as exc:
+                if allow_nonfinite:
+                    fv = float("inf") if value >= 0 else float("-inf")
+                else:
+                    raise ValueError(
+                        f"{name} overflows IEEE FP64 ({_safe_int_repr(value)})"
+                    ) from exc
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
     ):
-        raise TypeError(f"{name} must be real scalar, got {type(value).__name__} ({value!r})")
-    fv = float(value)
+        fv = float(value)
+    elif isinstance(value, np.floating):
+        fv = float(value)
+    else:
+        raise TypeError(
+            f"{name} must be real scalar, got {type(value).__name__} ({_safe_val_repr(value)})"
+        )
     if not allow_nonfinite and not math.isfinite(fv):
         raise ValueError(f"{name} must be finite, got {fv!r}")
     if math.isfinite(fv):
@@ -2178,15 +2191,42 @@ class OnlineWelfordFP64:
         )
 
     def _validate_scalar(self, x: Any) -> float:
-        if isinstance(x, np.float16):
-            raise PrecisionBreach1934Error("OnlineWelfordFP64 rejects numpy.float16 (#1934)")
+        if isinstance(x, np.floating) and x.dtype not in (
+            np.dtype(np.float32),
+            np.dtype(np.float64),
+        ):
+            raise PrecisionBreach1934Error(f"OnlineWelfordFP64 rejects numpy.{x.dtype} (#1934)")
         if isinstance(x, (complex, np.complexfloating)):
             raise PrecisionBreach1934Error("OnlineWelfordFP64 rejects complex scalar (#1934)")
-        if isinstance(x, (bool, np.bool_)):
-            raise TypeError(f"Expected real numeric scalar, got {type(x).__name__} ({x!r})")
-        if not isinstance(x, (int, float, np.integer, np.floating)):
-            raise TypeError(f"Expected real numeric scalar, got {type(x).__name__} ({x!r})")
-        v = float(x)
+        if type(x) is float:
+            v = x
+        elif type(x) is int:
+            if x.bit_length() > 1024:
+                if self.strict_finite:
+                    raise ValueError(
+                        f"OnlineWelfordFP64 integer overflows IEEE FP64 ({_safe_int_repr(x)})"
+                    )
+                return float("inf") if x >= 0 else float("-inf")
+            try:
+                v = float(x)
+            except OverflowError as exc:
+                if self.strict_finite:
+                    raise ValueError(
+                        f"OnlineWelfordFP64 integer overflows IEEE FP64 ({_safe_int_repr(x)})"
+                    ) from exc
+                return float("inf") if x >= 0 else float("-inf")
+        elif (
+            isinstance(x, np.signedinteger)
+            and not isinstance(x, (np.timedelta64, np.datetime64, np.bool_))
+            and x.dtype.kind == "i"
+        ):
+            v = float(x)
+        elif isinstance(x, np.floating):
+            v = float(x)
+        else:
+            raise TypeError(
+                f"Expected real numeric scalar, got {type(x).__name__} ({_safe_val_repr(x)})"
+            )
         if not math.isfinite(v) and self.strict_finite:
             raise ValueError(f"OnlineWelfordFP64 received non-finite value: {v!r}")
         return v
@@ -2360,7 +2400,8 @@ class OnlineWelfordFP64:
         if merged_exp is not None:
             self._sum_exp = merged_exp
             m_dd = _expansion_mean_dd(merged_exp, n_tot)
-            assert m_dd is not None
+            if m_dd is None:
+                raise RuntimeError("_expansion_mean_dd returned None for non-empty expansion")
             self._ov_mean = m_dd[0] + m_dd[1]
         else:
             self._sum_exp = None
@@ -2670,13 +2711,18 @@ class HashChainedTraceLedger:
         self._closed: bool = False
 
         if config.path is not None:
-            assert isinstance(config.path, Path)
+            if not isinstance(config.path, Path):
+                raise TypeError(f"config.path must be Path, got {type(config.path).__name__}")
             root = config.allowed_root if isinstance(config.allowed_root, Path) else None
             _ensure_safe_dir(config.path.parent, allowed_root=root)
             if config.resume and os.path.lexists(config.path):
                 sibs = _discover_rotated_siblings(config.path, root)
                 if config.resume_expected_prev_hash is not None:
-                    assert config.resume_expected_start_seq is not None
+                    if config.resume_expected_start_seq is None:
+                        raise ValueError(
+                            "resume_expected_start_seq must be set when "
+                            "resume_expected_prev_hash is set"
+                        )
                     ver = verify_trace_ledger(
                         config.path,
                         expected_prev_hash=config.resume_expected_prev_hash,
@@ -2817,7 +2863,10 @@ class HashChainedTraceLedger:
         with self._lock:
             if self.config.path is None:
                 return ()
-            assert isinstance(self.config.path, Path)
+            if not isinstance(self.config.path, Path):
+                raise TypeError(
+                    f"self.config.path must be Path, got {type(self.config.path).__name__}"
+                )
             return (*self._rotated_paths, self.config.path)
 
     def ring_snapshot(self, last_n: int | None = None) -> list[dict[str, Any]]:
@@ -2924,7 +2973,8 @@ class HashChainedTraceLedger:
         )
 
     def _rotate_locked(self) -> None:
-        assert isinstance(self.config.path, Path)
+        if not isinstance(self.config.path, Path):
+            raise TypeError(f"self.config.path must be Path, got {type(self.config.path).__name__}")
         root = self.config.allowed_root if isinstance(self.config.allowed_root, Path) else None
         next_idx = self._rotation_index + 1
         stem = self.config.path.stem
@@ -3006,7 +3056,8 @@ class HashChainedTraceLedger:
             )
 
     def _write_line_locked(self, line_bytes: bytes) -> None:
-        assert isinstance(self.config.path, Path)
+        if not isinstance(self.config.path, Path):
+            raise TypeError(f"self.config.path must be Path, got {type(self.config.path).__name__}")
         root = self.config.allowed_root if isinstance(self.config.allowed_root, Path) else None
         if self._needs_rotation_locked(len(line_bytes)):
             self._rotate_locked()
@@ -3844,7 +3895,10 @@ class AnomalyCircuitBreaker:
 
         snap_path_str: str | None = None
         if self.config.snapshot_dir is not None:
-            assert isinstance(self.config.snapshot_dir, Path)
+            if not isinstance(self.config.snapshot_dir, Path):
+                raise TypeError(
+                    f"snapshot_dir must be Path, got {type(self.config.snapshot_dir).__name__}"
+                )
             root = self.config.allowed_root if isinstance(self.config.allowed_root, Path) else None
             fname = (
                 f"forensic_{code.value}_step{step_i:08d}"
@@ -4745,7 +4799,8 @@ class MoERouterObserver:
                 exp_x = torch.exp(shifted)
                 p64 = exp_x / exp_x.sum(dim=-1, keepdim=True)
             else:
-                assert probs is not None
+                if probs is None:
+                    raise ValueError("probs unexpectedly None")
                 assert_tensor_fp32(probs, "probs", allow_fp64=True)
                 p64 = probs.detach().to(device="cpu", dtype=torch.float64)
                 if p64.shape[-1] != self.num_experts:
@@ -5167,11 +5222,46 @@ class AttentionStabilityObserver:
                         nonfinite_found = True
                         scale_stats[s_name] = {"finite": False}
                         continue
-                    g_mean = float(g64.mean().item())
-                    g_std = float(g64.std(unbiased=False).item())
-                    g_min = float(g64.min().item())
-                    g_max = float(g64.max().item())
-                    g_l2 = float(torch.linalg.vector_norm(g64).item())
+                    g_np = g64.numpy().reshape(-1)
+                    g_min = float(np.min(g_np))
+                    g_max = float(np.max(g_np))
+                    g_mx = max(abs(g_min), abs(g_max))
+                    if g_mx == 0.0:
+                        g_mean, g_std, g_l2 = 0.0, 0.0, 0.0
+                    else:
+                        _, g_exp = math.frexp(g_mx)
+                        g_sc = np.ldexp(g_np, -g_exp)
+                        n_g = float(g_sc.size)
+                        mu_sc = math.fsum(g_sc.tolist()) / n_g
+                        d0 = g_sc - float(g_sc[0])
+                        dev = d0 - math.fsum(d0.tolist()) / n_g
+                        dev_mx = float(np.max(np.abs(dev)))
+                        if dev_mx == 0.0:
+                            g_std = 0.0
+                        else:
+                            _, d_exp = math.frexp(dev_mx)
+                            dev_s = np.ldexp(dev, -d_exp)
+                            g_std = math.ldexp(
+                                math.sqrt(math.fsum((dev_s * dev_s).tolist()) / n_g),
+                                g_exp + d_exp,
+                            )
+                        g_mean = math.ldexp(mu_sc, g_exp)
+                        l2_sc = math.sqrt(math.fsum((g_sc * g_sc).tolist()))
+                        try:
+                            g_l2 = math.ldexp(l2_sc, g_exp)
+                        except OverflowError:
+                            g_l2 = float("inf")
+                    if not (math.isfinite(g_mean) and math.isfinite(g_std) and math.isfinite(g_l2)):
+                        nonfinite_found = True
+                        scale_stats[s_name] = {
+                            "finite": False,
+                            "mean": g_mean,
+                            "std": g_std,
+                            "min": g_min,
+                            "max": g_max,
+                            "l2_norm": g_l2,
+                        }
+                        continue
                     traj = self._scale_trajectories.setdefault(
                         s_name, OnlineWelfordFP64(strict_finite=True)
                     )
@@ -5999,13 +6089,35 @@ class PostTrainRLObserver:
             if not bool(np.isfinite(prm_arr).all()):
                 nonfinite_fields.append("prm_scores")
             elif prm_arr.size > 0:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    prm_summary = {
-                        "mean": float(np.mean(prm_arr)),
-                        "std": float(np.std(prm_arr, ddof=0)),
-                        "min": float(np.min(prm_arr)),
-                        "max": float(np.max(prm_arr)),
-                    }
+                p_flat = prm_arr.reshape(-1)
+                p_min = float(np.min(p_flat))
+                p_max = float(np.max(p_flat))
+                p_mx = max(abs(p_min), abs(p_max))
+                if p_mx == 0.0:
+                    p_mean, p_std = 0.0, 0.0
+                else:
+                    _, p_exp = math.frexp(p_mx)
+                    p_sc = np.ldexp(p_flat, -p_exp)
+                    n_p = float(p_sc.size)
+                    p_mean = math.ldexp(math.fsum(p_sc.tolist()) / n_p, p_exp)
+                    d0 = p_sc - float(p_sc[0])
+                    dev = d0 - math.fsum(d0.tolist()) / n_p
+                    dev_mx = float(np.max(np.abs(dev)))
+                    if dev_mx == 0.0:
+                        p_std = 0.0
+                    else:
+                        _, d_exp = math.frexp(dev_mx)
+                        dev_s = np.ldexp(dev, -d_exp)
+                        p_std = math.ldexp(
+                            math.sqrt(math.fsum((dev_s * dev_s).tolist()) / n_p),
+                            p_exp + d_exp,
+                        )
+                prm_summary = {
+                    "mean": p_mean,
+                    "std": p_std,
+                    "min": p_min,
+                    "max": p_max,
+                }
 
         # All validations passed — commit running stats atomically
         if total_reward is not None and math.isfinite(total_reward):

@@ -462,9 +462,9 @@ def as_checked_int64_nd(
             checked_vals.append(iv)
         arr_i64 = np.asarray(checked_vals, dtype=np.int64).reshape(arr.shape)
     else:
-        if not np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype.kind not in ("i", "u"):
             raise TypeError(f"{name} must have integer dtype (int64), got {arr.dtype}")
-        if np.issubdtype(arr.dtype, np.unsignedinteger) and arr.size > 0:
+        if arr.dtype.kind == "u" and arr.size > 0:
             max_u = int(np.max(arr))
             if max_u > INT64_MAX:
                 raise ValueError(
@@ -518,7 +518,7 @@ def as_checked_tristate_i8(values: Any, name: str) -> np.ndarray:
     """
     _check_nested_sequence_elems(values, name, None)
     arr = np.asarray(values)
-    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+    if arr.dtype == np.bool_ or arr.dtype.kind not in ("i", "u"):
         raise TypeError(f"{name} must have integer dtype, got {arr.dtype}")
     if arr.ndim not in (1, 2):
         raise ValueError(f"{name} must be 1D or 2D, got shape {arr.shape}")
@@ -839,7 +839,7 @@ def _as_checked_bool_mask_1d(mask: Any, name: str, expected_len: int) -> np.ndar
     arr = np.asarray(mask)
     if arr.ndim != 1 or arr.shape[0] != expected_len:
         raise ValueError(f"{name} shape {arr.shape} != ({expected_len},)")
-    if arr.dtype != np.bool_ and not np.issubdtype(arr.dtype, np.integer):
+    if arr.dtype != np.bool_ and arr.dtype.kind not in ("i", "u"):
         raise TypeError(
             f"{name} must have bool or integer dtype (float/NaN rejected), got {arr.dtype}"
         )
@@ -1088,7 +1088,8 @@ def compute_fm8_cross_sectional_ranks(
             continue
         denom = float(k - 1)
         if tie_method == "asset_uid":
-            assert uids is not None
+            if uids is None:
+                raise RuntimeError("uids unexpectedly None for tie_method='asset_uid'")
             order = sorted(idxs, key=lambda i: (float(vals[i]), int(uids[i])))
             for rank_pos, row_idx in enumerate(order):
                 out[row_idx] = 2.0 * (float(rank_pos) / denom) - 1.0
@@ -1251,7 +1252,8 @@ def apply_consistent_robust_stats_to_prescaled_scaler(
     prescaled_channels = [c for c in range(n_feat) if float(prescale[c]) != 1.0]
     if not prescaled_channels:
         return
-    assert scaler.center_ is not None and scaler.scale_ is not None
+    if scaler.center_ is None or scaler.scale_ is None:
+        raise RuntimeError("scaler must be fitted with center_ and scale_")
     centers = scaler.center_.copy()
     scales = scaler.scale_.copy()
     statuses = list(scaler.channel_status_ or [""] * n_feat)
@@ -1314,6 +1316,8 @@ def _is_valid_non_sentinel_ts_array(vals: np.ndarray, *, allow_pre_1926: bool = 
 
 def _valid_non_sentinel_ts_mask(vals: np.ndarray, *, allow_pre_1926: bool = False) -> np.ndarray:
     """Boolean mask of valid canonical non-sentinel UTC ns entries."""
+    if vals.dtype != np.dtype(np.int64):
+        raise TypeError(f"vals must have dtype int64, got {vals.dtype}")
     lo = EARLIEST_PRE_1926_TS_NS if allow_pre_1926 else EARLIEST_VALID_TS_NS
     return (vals != INT64_MIN) & (vals != PADDING_TS_NS) & (vals >= lo) & (vals < MAX_VALID_TS_NS)
 
@@ -2030,7 +2034,8 @@ class FM8PartitionedScalerBank:
         for key, idxs in partitions.items():
             mkt_enum, _inst_enum = key
             v_sess = self._resolve_partition_int(val_start_session, key, "val_start_session")
-            assert v_sess is not None
+            if v_sess is None:
+                raise RuntimeError(f"val_start_session resolved to None for partition {key!r}")
             caller_v = self._resolve_partition_int(val_start_ts_ns, key, "val_start_ts_ns")
             caller_cut = self._resolve_partition_int(train_cutoff_ts_ns, key, "train_cutoff_ts_ns")
             a_ts = self._resolve_partition_int(
@@ -2116,8 +2121,12 @@ class FM8PartitionedScalerBank:
                 train_cutoff_ts_ns=t_ts,
                 allow_pre_1926=allow_pre_1926,
             )
-            assert scaler.center_ is not None and scaler.scale_ is not None
-            assert scaler.retained_train_sessions_ is not None
+            if (
+                scaler.center_ is None
+                or scaler.scale_ is None
+                or scaler.retained_train_sessions_ is None
+            ):
+                raise RuntimeError("scaler fitted attributes unexpectedly None")
 
             # P0-B1-New-2 (Pass 5A): atomically downgrade BOTH top-level scaler flag AND receipt!
             if not boundary.exchange_sessions_verified:
@@ -3077,7 +3086,8 @@ class CrossMarketUTCContextBridge:
             lm_list = self._landmarks[src_mkt]
             latest = lm_list[n_causal - 1]
             age_ns = q_ts - latest.source_avail_ts_ns
-            assert age_ns >= 0
+            if age_ns < 0:
+                raise RuntimeError(f"Causality invariant violated: age_ns={age_ns} < 0")
             latest_ts_map[src_mkt] = latest.source_avail_ts_ns
 
             cutoff_age_ns = int(round(40.0 * self.ewma_half_life_sec * 1e9))
@@ -3605,7 +3615,8 @@ class Unified2DatasetTape:
                     "CONFLICTING MATURITY CLOCKS: simultaneous label_avail_ts_ns and "
                     "matured_at_ts_ns disagree (cannot validate one clock while certifying another)"
                 )
-            assert incomp_lbl is not None and incomp_mat is not None
+            if incomp_lbl is None or incomp_mat is None:
+                raise RuntimeError("incomp_lbl / incomp_mat unexpectedly None")
             return lbl, mat_1d, (incomp_lbl | incomp_mat)
         if derived_1d is not None:
             return lbl, derived_1d, incomp_lbl

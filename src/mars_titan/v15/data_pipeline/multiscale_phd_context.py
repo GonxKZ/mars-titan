@@ -321,6 +321,7 @@ _BAND_GROUP_WEIGHTS: Mapping[str, Mapping[str, float]] = {
     "macro_factor": {"micro": 0.15, "sync": 0.75, "overnight": 0.65, "macro": 1.0},
 }
 
+
 def _utc_ts_ns(year: int, month: int, day: int) -> int:
     """Exact signed int64 UTC midnight nanosecond timestamp (1926..2262)."""
     delta = dt.datetime(year, month, day, tzinfo=dt.UTC) - _EPOCH_1970
@@ -547,6 +548,7 @@ def _as_float64_masked_to_nan(values: Any) -> np.ndarray:
         out[mask] = np.nan
         return out
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes, bytearray)):
+
         def _clean_seq(seq: Any) -> Any:
             if seq is np.ma.masked:
                 return math.nan
@@ -944,8 +946,7 @@ def _mul_normal_tail_fp64(vol: float, z: float, *, upper: bool) -> float:
             return 0.0
         inv_x2 = 1.0 / (x * x)
         series = 1.0 + inv_x2 * (
-            -1.0
-            + inv_x2 * (3.0 + inv_x2 * (-15.0 + inv_x2 * (105.0 - 945.0 * inv_x2)))
+            -1.0 + inv_x2 * (3.0 + inv_x2 * (-15.0 + inv_x2 * (105.0 - 945.0 * inv_x2)))
         )
         coeff = (vol / (math.sqrt(2.0 * math.pi) * x)) * series
         return _mul_exp_neg_fp64(coeff, 0.5 * x * x)
@@ -1075,9 +1076,7 @@ def _validate_nested_signed_int_seq(seq: Any, name: str) -> None:
         )
     if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
         if hasattr(seq, "typecode") and seq.typecode not in ("b", "h", "i", "l", "q"):
-            raise TypeError(
-                f"{name} array typecode {seq.typecode!r} is not a signed integer type"
-            )
+            raise TypeError(f"{name} array typecode {seq.typecode!r} is not a signed integer type")
         for item in seq:
             if isinstance(item, (Sequence, np.ndarray, memoryview)) and not isinstance(
                 item, (str, bytes, bytearray)
@@ -1186,7 +1185,20 @@ def _utc_datetime_from_ns(ts_ns: int) -> dt.datetime:
 
 def _real_scalar_to_exact_fraction(elem: Any, idx: int) -> Fraction:
     """Convert a strict real numeric scalar to exact Fraction (rejecting str/bool/complex)."""
-    if isinstance(elem, (bool, np.bool_, np.ma.MaskedArray, str, bytes, bytearray, complex)):
+    if isinstance(
+        elem,
+        (
+            bool,
+            np.bool_,
+            np.timedelta64,
+            np.datetime64,
+            np.ma.MaskedArray,
+            str,
+            bytes,
+            bytearray,
+            complex,
+        ),
+    ):
         raise TypeError(f"event_times_sec[{idx}] has invalid type {type(elem).__name__}")
     if isinstance(elem, np.complexfloating):
         raise TypeError(f"event_times_sec[{idx}] has invalid complex type {type(elem).__name__}")
@@ -1196,7 +1208,9 @@ def _real_scalar_to_exact_fraction(elem: Any, idx: int) -> Fraction:
         if not elem.is_finite():
             raise ValueError("event_times_sec must contain only finite timestamps")
         return Fraction(elem)
-    if isinstance(elem, (int, np.integer)):
+    if isinstance(elem, (int, np.integer)) and not isinstance(
+        elem, (bool, np.bool_, np.timedelta64, np.datetime64)
+    ):
         return Fraction(int(elem))
     if isinstance(elem, np.longdouble) and np.finfo(np.longdouble).nmant > 52:
         if not np.isfinite(elem):
@@ -1229,9 +1243,7 @@ def _parse_hawkes_exact_times(event_times_sec: Any) -> list[Fraction]:
         if event_times_sec.ndim != 1:
             raise ValueError(f"event_times_sec must be 1D, got shape {event_times_sec.shape}")
         if event_times_sec.dtype.kind not in ("i", "u", "f", "O"):
-            raise TypeError(
-                f"event_times_sec has unsupported dtype {event_times_sec.dtype}"
-            )
+            raise TypeError(f"event_times_sec has unsupported dtype {event_times_sec.dtype}")
         raw_seq: Any = event_times_sec
     else:
         raw_seq = list(event_times_sec)
@@ -1288,8 +1300,10 @@ def hawkes_causal_intensity_fp64(
         alpha_arr = np.ones(n_scales, dtype=np.float64)
     else:
         alpha_arr = _as_float64_masked_to_nan(alphas)
-        if alpha_arr.shape != (n_scales,) or np.any(~np.isfinite(alpha_arr)) or np.any(
-            alpha_arr < 0.0
+        if (
+            alpha_arr.shape != (n_scales,)
+            or np.any(~np.isfinite(alpha_arr))
+            or np.any(alpha_arr < 0.0)
         ):
             raise ValueError("alphas must match taus_sec length with finite non-negative weights")
 
@@ -1496,9 +1510,7 @@ def hawkes_causal_intensity_fp64(
         pos_post = [(m, e) for m, e in w_post_me if m > 0.0]
         if pos_post:
             e_max_post = max(e for _, e in pos_post)
-            sum_post = math.fsum(
-                _ldexp_power_of_two_scalar(m, e - e_max_post) for m, e in pos_post
-            )
+            sum_post = math.fsum(_ldexp_power_of_two_scalar(m, e - e_max_post) for m, e in pos_post)
             exc_post = _ldexp_power_of_two_scalar(sum_post, e_max_post)
         else:
             exc_post = 0.0
@@ -1533,15 +1545,9 @@ def hawkes_naive_reference_fp64(
         raise ValueError(f"taus_sec must be non-empty positive finite floats, got {taus_sec!r}")
     n_scales = int(taus.shape[0])
     alpha_arr = (
-        np.ones(n_scales, dtype=np.float64)
-        if alphas is None
-        else _as_float64_masked_to_nan(alphas)
+        np.ones(n_scales, dtype=np.float64) if alphas is None else _as_float64_masked_to_nan(alphas)
     )
-    if (
-        alpha_arr.shape != (n_scales,)
-        or np.any(~np.isfinite(alpha_arr))
-        or np.any(alpha_arr < 0.0)
-    ):
+    if alpha_arr.shape != (n_scales,) or np.any(~np.isfinite(alpha_arr)) or np.any(alpha_arr < 0.0):
         raise ValueError("alphas must match taus_sec length with finite non-negative weights")
     if times_are_ns:
         t_ns = _to_strict_int64_ts_array(event_times_sec, "event_times_sec")
@@ -1556,11 +1562,7 @@ def hawkes_naive_reference_fp64(
         t_len = len(t_q_list)
         t_ns = np.empty(0, dtype=np.int64)
 
-    m_arr = (
-        np.ones(t_len, dtype=np.float64)
-        if marks is None
-        else _as_float64_masked_to_nan(marks)
-    )
+    m_arr = np.ones(t_len, dtype=np.float64) if marks is None else _as_float64_masked_to_nan(marks)
     if m_arr.shape != (t_len,):
         raise ValueError(f"marks shape {m_arr.shape} != ({t_len},)")
     if not np.isfinite(m_arr).all() or np.any(m_arr < 0.0):
@@ -1599,7 +1601,11 @@ def hawkes_naive_reference_fp64(
                     if times_are_ns:
                         u_q = Fraction(int(t_ns[k]) - int(tj), NS_PER_SEC) / tau_q[s]
                     else:
-                        assert isinstance(tj, Fraction)
+                        if not isinstance(tj, Fraction):
+                            raise TypeError(
+                                "Expected Fraction timestamp when times_are_ns=False, "
+                                f"got {type(tj).__name__}"
+                            )
                         u_q = (t_q_list[k] - tj) / tau_q[s]
                     u_j = _fraction_to_fp64_safe(u_q)
                     md, ed = _decay_scaled_fp64(mg, eg, u_j, u_exact_q=u_q)
@@ -2386,7 +2392,7 @@ def cross_asset_causal_lead_lag_fp64(
     n_tgt = int(tgt_idx.shape[0])
 
     if max_staleness_ns is not None and (
-        isinstance(max_staleness_ns, bool)
+        isinstance(max_staleness_ns, (bool, np.bool_, np.timedelta64, np.datetime64))
         or not isinstance(max_staleness_ns, (int, np.integer))
         or int(max_staleness_ns) < 0
     ):
@@ -2611,9 +2617,7 @@ def known_event_calendar_encoder_fp64(
             f"pre_event_window_hours must be finite and >= 0, got {pre_event_window_hours!r}"
         )
     if not (math.isfinite(max_countdown_hours) and max_countdown_hours > 0.0):
-        raise ValueError(
-            f"max_countdown_hours must be finite and > 0, got {max_countdown_hours!r}"
-        )
+        raise ValueError(f"max_countdown_hours must be finite and > 0, got {max_countdown_hours!r}")
 
     t_len = int(dec_ts.shape[0])
     e_types = tuple(str(et).strip().upper() for et in event_types)
@@ -2755,9 +2759,7 @@ def known_event_calendar_encoder_fp64(
                 hours_to_next[k, e_idx] = min(max_countdown_hours, raw_hrs)
                 proximity_decay[k, e_idx] = _proximity_from_ns(best_diff_ns)
                 # Exact integer-ns membership check (200d + 1ns stays outside 4800h window!)
-                in_pre_window[k, e_idx] = (
-                    1.0 if Fraction(best_diff_ns) <= pre_window_ns_q else 0.0
-                )
+                in_pre_window[k, e_idx] = 1.0 if Fraction(best_diff_ns) <= pre_window_ns_q else 0.0
                 countdown_presence[k, e_idx] = ERA_FRESH
                 presence[k, e_idx] = ERA_FRESH
 
@@ -3012,9 +3014,7 @@ def vol_term_structure_and_carry_fp64(
                         * (_safe_log_ratio_fp64(v_i, v9_i) + _safe_log_ratio_fp64(v_i, v3_i))
                     )
                 else:
-                    c_i = 0.5 * (
-                        _safe_log_ratio_fp64(v_i, v9_i) + _safe_log_ratio_fp64(v_i, v3_i)
-                    )
+                    c_i = 0.5 * (_safe_log_ratio_fp64(v_i, v9_i) + _safe_log_ratio_fp64(v_i, v3_i))
             if math.isfinite(c_i):
                 curvature[i] = c_i
                 m_curv[i] = ERA_FRESH
@@ -3707,9 +3707,7 @@ class MultiScaleContextRouter:
 
                 # Open-clock view for H_O2O: strictly blind C_t unless explicit
                 # daily_close_avail_ts_ns proves C_t <= dec_ns AND daily_is_open_decision is False
-                o2o_has_explicit_close = (
-                    explicit_close_ts_arr is not None and last_close_avail
-                )
+                o2o_has_explicit_close = explicit_close_ts_arr is not None and last_close_avail
                 d_c_open = d_c_raw.copy()
                 if streams.daily_is_open_decision or not o2o_has_explicit_close:
                     d_c_open[-1] = np.nan

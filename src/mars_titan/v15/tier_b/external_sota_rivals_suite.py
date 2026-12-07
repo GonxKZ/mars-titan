@@ -143,39 +143,8 @@ def _iter_fp32_precision_knobs() -> tuple[tuple[str, Any], ...]:
     return tuple(knobs)
 
 
-def _init_default_cudnn_fp32_safe() -> None:
-    """Set PyTorch's default cuDNN TF32 knob to False ONLY on untouched default FP32 startup.
-
-    Never crashes on import if the caller already configured PyTorch 2.14's new
-    ``fp32_precision`` API, and never masks an explicit caller TF32/BF16 mutation.
-    """
-    try:
-        if torch.get_default_dtype() not in (torch.float32, torch.float64):
-            return
-        for kname, obj in _iter_fp32_precision_knobs():
-            if kname in ("cudnn.conv", "cudnn.rnn"):
-                continue  # PyTorch CUDA builds default conv/rnn to 'tf32' before first toggle
-            val = getattr(obj, "fp32_precision", None)
-            if val is not None and str(val).lower() not in ("none", "ieee"):
-                return
-        cuda_be = getattr(torch.backends, "cuda", None)
-        matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-        cudnn_be = getattr(torch.backends, "cudnn", None)
-        if (
-            cudnn_be is not None
-            and matmul_be is not None
-            and not bool(matmul_be.allow_tf32)
-            and torch.get_float32_matmul_precision() == "highest"
-        ):
-            # If user explicitly flipped only one of conv/rnn via new API, cudnn.allow_tf32
-            # raises RuntimeError, caught safely below without overwriting caller intent.
-            if bool(cudnn_be.allow_tf32):
-                cudnn_be.allow_tf32 = False
-    except RuntimeError:
-        return
-
-
-_init_default_cudnn_fp32_safe()
+# P0-5: Do NOT mutate torch.backends.cudnn.allow_tf32 at module import time; callers invoke
+# enforce_strict_ieee_fp32() explicitly at runtime entrypoints.
 
 __all__ = [
     "CANONICAL_19Q_TAUS",
@@ -270,7 +239,11 @@ KRONOS_OFFICIAL_COMMIT: str = "67b630e67f6a18c9e9be918d9b4337c960db1e9a"
 
 NUM_CANONICAL_QUANTILES: int = len(CANONICAL_19Q_TAUS)  # 19
 _MEDIAN_Q_IDX: int = 9  # CANONICAL_19Q_TAUS[9] == 0.50
-assert NUM_CANONICAL_QUANTILES == 19 and CANONICAL_19Q_TAUS[_MEDIAN_Q_IDX] == 0.50
+if not (NUM_CANONICAL_QUANTILES == 19 and CANONICAL_19Q_TAUS[_MEDIAN_Q_IDX] == 0.50):
+    raise RuntimeError(
+        "Canonical 19-quantile invariant violated: "
+        f"NUM_CANONICAL_QUANTILES={NUM_CANONICAL_QUANTILES}"
+    )
 
 H_O2O_HORIZON_SLOT: int = int(HorizonSlot12.H_O2O)  # 7
 _MAX_VALID_TS_NS_EXCLUSIVE: int = 1 << 62
@@ -615,6 +588,19 @@ def _require_strict_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _safe_int_repr_esr(val: int) -> str:
+    if val.bit_length() > 128:
+        sign = "-" if val < 0 else "+"
+        return f"<int sign={sign} bit_length={val.bit_length()}>"
+    return str(val)
+
+
+def _safe_val_repr_esr(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return _safe_int_repr_esr(val)
+    return repr(val)
+
+
 def _require_strict_int(
     value: Any,
     name: str,
@@ -622,13 +608,26 @@ def _require_strict_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    if isinstance(value, (bool, np.bool_, Enum)) or not isinstance(value, (int, np.signedinteger)):
-        raise TypeError(f"{name} must be strict int, got {type(value).__name__} ({value!r})")
-    iv = int(value)
+    if type(value) is int:
+        iv = value
+    elif (
+        isinstance(value, np.signedinteger)
+        and not isinstance(value, (np.timedelta64, np.datetime64, np.bool_))
+        and value.dtype.kind == "i"
+    ):
+        iv = int(value)
+    else:
+        raise TypeError(
+            f"{name} must be strict int, got {type(value).__name__} ({_safe_val_repr_esr(value)})"
+        )
+    if iv.bit_length() > 2048:
+        raise ValueError(
+            f"INTEGER_MAGNITUDE_EXCEEDED: {name} exceeds 2048-bit limit ({_safe_int_repr_esr(iv)})"
+        )
     if min_value is not None and iv < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+        raise ValueError(f"{name} must be >= {min_value}, got {_safe_int_repr_esr(iv)}")
     if max_value is not None and iv > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {iv}")
+        raise ValueError(f"{name} must be <= {max_value}, got {_safe_int_repr_esr(iv)}")
     return iv
 
 
@@ -651,21 +650,34 @@ def _require_finite_float(
     max_value: float | None = None,
     strictly_positive: bool = False,
 ) -> float:
-    if isinstance(value, (bool, np.bool_, Enum)):
-        raise TypeError(f"{name} must be finite float, got {type(value).__name__} ({value!r})")
+    if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64, Enum)):
+        raise TypeError(
+            f"{name} must be finite float, got {type(value).__name__} ({_safe_val_repr_esr(value)})"
+        )
     if isinstance(value, np.floating) and not isinstance(value, (np.float32, np.float64)):
         raise PrecisionPolicyViolationError(
             f"V15 #1934 precision violation: {name} must be IEEE float32/float64, "
             f"got {type(value).__name__}."
         )
-    if not isinstance(value, (int, float, np.integer, np.float32, np.float64)):
-        raise TypeError(f"{name} must be finite float, got {type(value).__name__} ({value!r})")
+    if type(value) is int:
+        if value.bit_length() > 1024:
+            raise ValueError(f"{name} overflows IEEE float64 range ({_safe_int_repr_esr(value)})")
+    elif type(value) is float:
+        pass
+    elif isinstance(value, (np.float32, np.float64)):
+        pass
+    elif isinstance(value, np.signedinteger) and value.dtype.kind == "i":
+        pass
+    else:
+        raise TypeError(
+            f"{name} must be finite float, got {type(value).__name__} ({_safe_val_repr_esr(value)})"
+        )
     try:
         fv = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} overflows IEEE float64 range") from exc
     if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got {fv!r}")
     if strictly_positive and fv <= 0.0:
         raise ValueError(f"{name} must be > 0, got {fv}")
     if min_value is not None and fv < min_value:
@@ -697,7 +709,14 @@ def _validate_ieee_float_ndarray(
                 f"got torch.{values.dtype}."
             )
         arr = values.detach().cpu().numpy()
+    elif isinstance(values, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     elif isinstance(values, np.ndarray):
+        if type(values) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(values).__name__}"
+            )
         if values.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
             raise PrecisionPolicyViolationError(
                 f"V15 #1934 precision violation: {name} must have dtype float32 or float64, "
@@ -729,8 +748,15 @@ def _as_checked_signed_int64_tensor_or_array(values: Any, name: str) -> np.ndarr
                 f"(int8/int16/int32/int64), got {values.dtype}"
             )
         arr = values.detach().cpu().numpy()
+    elif isinstance(values, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     elif isinstance(values, np.ndarray):
-        if values.dtype == np.dtype(np.bool_) or not np.issubdtype(values.dtype, np.signedinteger):
+        if type(values) is not np.ndarray:
+            raise TypeError(
+                f"{name} must be exact numpy.ndarray (subclasses rejected), "
+                f"got {type(values).__name__}"
+            )
+        if values.dtype.kind != "i":
             raise TypeError(f"{name} must be signed integer ndarray, got {values.dtype}")
         arr = values
     else:
@@ -968,12 +994,41 @@ def _sinusoidal_positions_fp32(
     return torch.cat(parts, dim=-1).to(dtype=torch.float32)
 
 
+def causal_scale_only_revin_fe2_fp32(
+    x: Tensor,
+    *,
+    window: int = 20,
+    scale_mode: Literal["welford", "mad", "rms"] = "rms",
+    valid_mask: Tensor | None = None,
+    era_tag: Tensor | None = None,
+    time_dim: int = 2,
+    eps_floor: float = 1e-6,
+    return_scale: bool = True,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Wire certified ``FE-2`` ``scale_only_causal_revin_fp32`` (ZERO ``+mu_w`` mean re-add)."""
+    from mars_titan.v15.kernels.triton_v15_fe_and_targets import scale_only_causal_revin_fp32
+
+    is_capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    return scale_only_causal_revin_fp32(
+        x,
+        window=window,
+        scale_mode=scale_mode,
+        valid_mask=valid_mask,
+        era_tag=era_tag,
+        time_dim=time_dim,
+        eps_floor=eps_floor,
+        return_scale=return_scale,
+        check_finite=not is_capturing,
+    )
+
+
 def causal_scale_only_rms_normalize(
     x_safe: Tensor,
     active_mask: Tensor,
     *,
     window: int | None = None,
     prior_var: float = 1e-4,
+    use_fused_fe2: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Strictly causal scale-only RMS normalization in upward IEEE ``FP64`` (NO mean re-addition).
 
@@ -1000,8 +1055,21 @@ def causal_scale_only_rms_normalize(
             f"active_mask shape {tuple(active_mask.shape)} != x_safe shape {tuple(x_safe.shape)}"
         )
     pv = _require_finite_float(prior_var, "prior_var", strictly_positive=True)
+    if type(use_fused_fe2) is not bool:
+        raise TypeError(f"use_fused_fe2 must be strict bool, got {type(use_fused_fe2).__name__}")
     win: int | None = None if window is None else _require_strict_int(window, "window", min_value=1)
     bsz, n_assets, t_len, n_feat = x_safe.shape
+    if use_fused_fe2 and win is not None and bsz > 0 and n_assets > 0 and t_len > 0 and n_feat > 0:
+        xn_fe2, sc_fe2 = causal_scale_only_revin_fe2_fp32(
+            x_safe,
+            window=win,
+            scale_mode="rms",
+            valid_mask=active_mask,
+            time_dim=2,
+            eps_floor=math.sqrt(pv),
+            return_scale=True,
+        )
+        return _guard_backward_fp32(xn_fe2, None), _guard_backward_fp32(sc_fe2, None)
     if bsz == 0 or n_assets == 0 or t_len == 0 or n_feat == 0:
         zero_x = x_safe * 0.0
         fill_s = min(max(math.sqrt(pv), 1e-30), 1e30)
@@ -1031,7 +1099,8 @@ def causal_scale_only_rms_normalize(
     x_norm64 = torch.where(active_mask, x64 / scale64, zero64)
     x_norm32 = x_norm64.to(dtype=torch.float32)
     scale32 = scale64.clamp(min=1e-30, max=1e30).to(dtype=torch.float32)
-    assert x_norm32.shape == (bsz, n_assets, t_len, n_feat)
+    if x_norm32.shape != (bsz, n_assets, t_len, n_feat):
+        raise RuntimeError(f"Unexpected x_norm32 shape {tuple(x_norm32.shape)}")
     return _guard_backward_fp32(x_norm32, None), _guard_backward_fp32(scale32, None)
 
 
@@ -2758,7 +2827,8 @@ class _MasterLayer(nn.Module):
         h_s = self.s_ffn(h_s)
         h_p = h_s.transpose(0, 1).contiguous()  # (N_p, T, D)
         h_p = torch.where(active_p.unsqueeze(-1), h_p, torch.zeros_like(h_p))
-        assert h_p.shape == (n_p, t_len, d_mod)
+        if h_p.shape != (n_p, t_len, d_mod):
+            raise RuntimeError(f"Unexpected h_p shape {tuple(h_p.shape)}")
         return h_p
 
 
@@ -3587,7 +3657,8 @@ class ITransformerExternalRival(_BaseExternalNeuralRival):
             .sum(dim=-1, keepdim=True)
             .to(dtype=torch.float32)
         )
-        assert lookback == self.config.lookback
+        if lookback != self.config.lookback:
+            raise ValueError(f"lookback {lookback} != configured {self.config.lookback}")
         return self.head(pooled, log_scale=log_s, output_mode=req_mode)
 
     def _forward_impl(
@@ -5407,7 +5478,8 @@ class ExternalSotaVictoryGateConfig:
 
     def __post_init__(self) -> None:
         k = _require_strict_int(self.k_total, "k_total", min_value=CANONICAL_K_TOTAL)
-        assert k >= CANONICAL_K_TOTAL
+        if k < CANONICAL_K_TOTAL:
+            raise ValueError(f"Expected k >= {CANONICAL_K_TOTAL}, got {k}")
         _require_finite_float(self.min_dsr, "min_dsr", min_value=0.5, max_value=1.0)
         _require_finite_float(self.max_pbo, "max_pbo", strictly_positive=True, max_value=0.5)
         _require_finite_float(

@@ -338,6 +338,60 @@ def _assert_strict_fp32_parameters(module: nn.Module) -> None:
             )
 
 
+class _StrictFP32BackwardGuardFn(torch.autograd.Function):
+    """Identity forward (``0.000e+00``); enforces ``#1934`` strict FP32 in ``.backward()``."""
+
+    @staticmethod
+    def forward(ctx: object, x: torch.Tensor, caller: str) -> torch.Tensor:
+        ctx.caller = caller  # type: ignore[attr-defined]
+        return x
+
+    @staticmethod
+    def backward(ctx: object, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+        caller = getattr(ctx, "caller", "SSA")
+        if grad_out is not None:
+            if not isinstance(grad_out, torch.Tensor):
+                raise TypeError(
+                    f"{caller}.backward violates strict IEEE FP32/FP64 policy (#1934): "
+                    f"grad_out must be torch.Tensor or None, got {type(grad_out).__name__}"
+                )
+            _assert_ieee_float_tensor(grad_out, f"{caller}.backward.grad_out")
+            _assert_no_mixed_precision_context(grad_out.device)
+        else:
+            _assert_no_mixed_precision_context(None)
+        from mars_titan.v15.families.dataset_era_adapter import _assert_no_autocast_active
+
+        _assert_no_autocast_active(f"{caller}.backward", tensors=(grad_out,))
+        return grad_out, None
+
+
+def _attach_strict_fp32_backward_guard(
+    x: torch.Tensor, caller: str = "TemporalSSA"
+) -> torch.Tensor:
+    """Attach ``#1934`` strict IEEE FP32/FP64 backward guard (``S1-P1-02``)."""
+    if (
+        isinstance(x, torch.Tensor)
+        and x.is_floating_point()
+        and x.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        out = _StrictFP32BackwardGuardFn.apply(x, caller)
+        if not isinstance(out, torch.Tensor):
+            raise RuntimeError(
+                f"_StrictFP32BackwardGuardFn.apply returned unexpected type {type(out).__name__}"
+            )
+        return out
+    return x
+
+
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    return bool(
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def _ensure_strict_fp32_tensor(x: torch.Tensor, name: str = "x") -> torch.Tensor:
     _assert_ieee_float_tensor(x, name)
     if x.dtype != torch.float32:
@@ -957,6 +1011,7 @@ class TemporalSSA(nn.Module):
         regime_dim: int = 0,
         enabled: bool = True,
         max_balance_blocks: int = 2048,
+        use_fused_triton: bool | None = None,
     ) -> None:
         super().__init__()
         if d_model <= 0 or n_heads <= 0 or n_kv_heads <= 0:
@@ -976,7 +1031,13 @@ class TemporalSSA(nn.Module):
         if not (0.5 <= tau_route <= 4.0):
             raise ValueError(f"tau_route must be in [0.5, 4.0], got {tau_route}")
 
+        if use_fused_triton is not None and type(use_fused_triton) is not bool:
+            raise TypeError(
+                "use_fused_triton must be strict bool or None, "
+                f"got {type(use_fused_triton).__name__}"
+            )
         self.d_model = int(d_model)
+        self.use_fused_triton = use_fused_triton
         self.n_heads = int(n_heads)
         self.n_kv_heads = int(n_kv_heads)
         self.group_size = self.n_heads // self.n_kv_heads
@@ -1085,6 +1146,7 @@ class TemporalSSA(nn.Module):
         final_block_complete: bool = False,
         session_ids: torch.Tensor | None = None,
         session_close_avail_ts_ns: torch.Tensor | None = None,
+        block_size_override: int | None = None,
     ) -> dict[str, Any]:
         """Build leaf block summaries & bottom-up radix-4 tree with strict availability bounds.
 
@@ -1105,7 +1167,7 @@ class TemporalSSA(nn.Module):
                 "completed short final leaf with a subsequent session cannot regroup tokens."
             )
         bsz, seq_len, _ = x.shape
-        blk = self.block_size
+        blk = self.block_size if block_size_override is None else int(block_size_override)
         device = x.device
         pos_inf_i64 = 1 << 62
         neg_inf_i64 = -(1 << 62)
@@ -1300,7 +1362,8 @@ class TemporalSSA(nn.Module):
                 exp_raw = torch.gather(session_close_avail_ts_ns, 1, safe_last)
                 exp_ok = has_short_last & (exp_raw > neg_inf_i64) & (exp_raw < pos_inf_i64)
                 exp_ts = torch.where(exp_ok, exp_raw, inf_ts)
-            assert leaf_complete is not None
+            if leaf_complete is None:
+                raise RuntimeError("Internal invariant violation: leaf_complete is None")
             leaf_closed = leaf_valid & (leaf_complete | exp_ok)
             leaf_end_ts = torch.where(leaf_closed, constituent_end, inf_ts)
             leaf_max_pos = torch.where(leaf_closed, last_valid_tok, inf_ts)
@@ -1535,6 +1598,7 @@ class TemporalSSA(nn.Module):
 
         return {
             "n_leaves": n_leaves,
+            "leaf_width": blk,
             "leaf_tok_idx": leaf_tok_idx,
             "levels_k": levels_k,
             "levels_v": levels_v,
@@ -1773,7 +1837,11 @@ class TemporalSSA(nn.Module):
         levels_valid: list[torch.Tensor] = pyramid["levels_valid"]
         # P1-6: Session-partitioned leaves can contain as few as 1 token each regardless of
         # block_size, so use worst-case span=1 for prefix-invariant sealed budget enforcement!
-        eff_blk_span = 1 if pyramid["leaf_tok_idx"] is not None else self.block_size
+        eff_blk_span = (
+            1
+            if pyramid["leaf_tok_idx"] is not None
+            else int(pyramid.get("leaf_width", self.block_size))
+        )
 
         level_offsets_list: list[int] = []
         cur_off = 0
@@ -1873,11 +1941,13 @@ class TemporalSSA(nn.Module):
         sel_blocks: torch.Tensor,
         sel_diff_score: torch.Tensor,
         leaf_tok_idx: torch.Tensor | None = None,
+        leaf_width_override: int | None = None,
     ) -> torch.Tensor:
         """Branch B: GQA-shared Top-K fine block attention with differentiable route bias."""
         bsz, n_g, seq_len, k_sel = sel_blocks.shape
         device = q_h.device
-        leaf_width = self.block_size if leaf_tok_idx is None else int(leaf_tok_idx.shape[-1])
+        default_lw = self.block_size if leaf_width_override is None else int(leaf_width_override)
+        leaf_width = default_lw if leaf_tok_idx is None else int(leaf_tok_idx.shape[-1])
         k_tokens = k_sel * leaf_width
 
         # Expand block indices -> fine token indices [B, G, T, K_sel * leaf_width].
@@ -1953,6 +2023,55 @@ class TemporalSSA(nn.Module):
             )
         return o_out
 
+    def _can_use_fused_k1(
+        self,
+        q_h: torch.Tensor,
+        k_g: torch.Tensor,
+        v_g: torch.Tensor,
+        ts_avail: torch.Tensor,
+        dec_ts: torch.Tensor,
+        t_valid: torch.Tensor,
+        *,
+        clocks_default_monotone: bool,
+        use_fused_override: bool | None = None,
+        window_size: int | None = None,
+    ) -> bool:
+        """Return True iff certified ``K1-TSSA`` (``fused_causal_tssa_fp32``) is exact & safe."""
+        mode = self.use_fused_triton if use_fused_override is None else use_fused_override
+        if mode is False:
+            return False
+        dev = q_h.device
+        if dev.type != "cuda" and mode is not True:
+            return False
+        if self.head_dim <= 0 or self.head_dim > 256 or int(q_h.shape[-2]) == 0:
+            return False
+        capturing = _is_cuda_stream_capturing(dev)
+        if not clocks_default_monotone:
+            if capturing:
+                return False
+            n_p = int(q_h.shape[-2])
+            if window_size is None:
+                pos = torch.arange(n_p, dtype=torch.int64, device=dev)
+                causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
+                eff_key = causal.unsqueeze(0) & t_valid.unsqueeze(1)
+                if bool((eff_key & (ts_avail.unsqueeze(1) > dec_ts.unsqueeze(2))).any().item()):
+                    return False
+            else:
+                # Conservative monotone check: running max of active ts_avail[<=i] <= dec_ts[i]
+                neg_inf = torch.full_like(ts_avail, -(1 << 62))
+                ts_eff = torch.where(t_valid, ts_avail, neg_inf)
+                run_max = torch.cummax(ts_eff, dim=-1).values
+                if bool((run_max > dec_ts).any().item()):
+                    return False
+        if not capturing:
+            # Keep extreme FP32-overflow inputs (e.g. FLT_MAX stress tests) on the exact FP64 path.
+            max_abs = torch.stack(
+                [q_h.detach().abs().amax(), k_g.detach().abs().amax(), v_g.detach().abs().amax()]
+            ).amax()
+            if not bool(torch.isfinite(max_abs).item()) or float(max_abs.item()) > 1e18:
+                return False
+        return True
+
     def _branch_c_swa_attention(
         self,
         q_h: torch.Tensor,
@@ -1961,11 +2080,42 @@ class TemporalSSA(nn.Module):
         ts_avail_ns: torch.Tensor,
         decision_ts_ns: torch.Tensor,
         token_valid: torch.Tensor,
+        *,
+        clocks_default_monotone: bool = False,
+        use_fused_override: bool | None = None,
     ) -> torch.Tensor:
         """Branch C: exact causal sliding-window attention (``w = window_size``)."""
         bsz, _, seq_len, _ = q_h.shape
         device = q_h.device
         win = min(self.window_size, seq_len)
+        if self._can_use_fused_k1(
+            q_h,
+            k_g,
+            v_g,
+            ts_avail_ns,
+            decision_ts_ns,
+            token_valid,
+            clocks_default_monotone=clocks_default_monotone,
+            use_fused_override=use_fused_override,
+            window_size=win,
+        ):
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
+
+            capturing = _is_cuda_stream_capturing(device)
+            o_f32 = fused_causal_tssa_fp32(
+                q_h.to(torch.float32),
+                k_g.to(torch.float32),
+                v_g.to(torch.float32),
+                valid_mask=token_valid,
+                temperature=1.0,
+                softcap=self.softcap,
+                window_size=win,
+                check_finite=not capturing,
+                assume_finite_inputs=capturing,
+            )
+            if isinstance(o_f32, tuple):
+                o_f32 = o_f32[0]
+            return o_f32.to(torch.float64)
         o_out = torch.zeros_like(q_h)
 
         # Chunk along Q to keep peak memory O(q_chunk * win * D).
@@ -2011,10 +2161,41 @@ class TemporalSSA(nn.Module):
         ts_avail: torch.Tensor,
         dec_ts: torch.Tensor,
         t_valid: torch.Tensor,
+        *,
+        clocks_default_monotone: bool = False,
+        use_fused_override: bool | None = None,
     ) -> torch.Tensor:
         """Exact causal dense attention over prefix ``0..n_p-1`` reading ONLY ``0..n_p-1``."""
         bsz, _, n_p, _ = q_h.shape
         device = q_h.device
+        if self._can_use_fused_k1(
+            q_h,
+            k_g,
+            v_g,
+            ts_avail,
+            dec_ts,
+            t_valid,
+            clocks_default_monotone=clocks_default_monotone,
+            use_fused_override=use_fused_override,
+            window_size=None,
+        ):
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
+
+            capturing = _is_cuda_stream_capturing(device)
+            o_f32 = fused_causal_tssa_fp32(
+                q_h.to(torch.float32),
+                k_g.to(torch.float32),
+                v_g.to(torch.float32),
+                valid_mask=t_valid,
+                temperature=1.0,
+                softcap=self.softcap,
+                window_size=None,
+                check_finite=not capturing,
+                assume_finite_inputs=capturing,
+            )
+            if isinstance(o_f32, tuple):
+                o_f32 = o_f32[0]
+            return o_f32.to(torch.float64).transpose(1, 2).contiguous().view(bsz, n_p, self.d_model)
         k_h = self._expand_kv_heads(k_g)
         v_h = self._expand_kv_heads(v_g)
         pos = torch.arange(n_p, dtype=torch.int64, device=device)
@@ -2047,6 +2228,7 @@ class TemporalSSA(nn.Module):
         force_dense: bool = False,
         final_block_complete: bool = False,
         return_trace: bool = False,
+        use_fused_triton: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, TemporalSSATrace]:
         """Forward pass for ``T-SSA`` with per-query prefix-causal auto-dense (3B-P1-3 + P0-9).
 
@@ -2079,9 +2261,10 @@ class TemporalSSA(nn.Module):
 
         is_enabled = self.enabled if enabled is None else bool(enabled)
         if not is_enabled:
+            x_g = _attach_strict_fp32_backward_guard(x, "TemporalSSA.forward")
             if return_trace:
-                return x, TemporalSSATrace("disabled", None, None, None, None)
-            return x
+                return x_g, TemporalSSATrace("disabled", None, None, None, None)
+            return x_g
 
         squeezed = x.ndim == 2
         if squeezed:
@@ -2198,14 +2381,26 @@ class TemporalSSA(nn.Module):
         use_full_dense = bool(force_dense) or (
             (not force_sparse) and (seq_len <= self.dense_threshold)
         )
+        clocks_default_monotone = (ts_avail_ns is None) and (decision_ts_ns is None)
         if use_full_dense:
-            o_cat64 = self._compute_causal_dense_prefix(q_h, k_g, v_g, ts_avail, dec_ts, t_valid)
+            o_cat64 = self._compute_causal_dense_prefix(
+                q_h,
+                k_g,
+                v_g,
+                ts_avail,
+                dec_ts,
+                t_valid,
+                clocks_default_monotone=clocks_default_monotone,
+                use_fused_override=use_fused_triton,
+            )
             delta64 = _apply_seq_chunked_fp64(self.w_out, o_cat64)
             h_out64 = h_res.to(torch.float64) + torch.where(
                 q_avail.unsqueeze(-1), delta64, torch.zeros_like(delta64)
             )
             h_out = h_out64.to(torch.float32)
-            out_final = h_out.squeeze(0) if squeezed else h_out
+            out_final = _attach_strict_fp32_backward_guard(
+                h_out.squeeze(0) if squeezed else h_out, "TemporalSSA.forward"
+            )
             if return_trace:
                 return out_final, TemporalSSATrace("dense", None, None, None, None)
             return out_final
@@ -2213,6 +2408,17 @@ class TemporalSSA(nn.Module):
         n_dense_prefix = 0 if force_sparse else min(seq_len, self.dense_threshold)
 
         # 3-branch sparse T-SSA path (for queries t >= n_dense_prefix).
+        # FIX-11 (#2695 P2-2): When training with force_sparse=True on short windows
+        # 2 <= T < block_size (no session_ids), use eff_blk = max(1, T // 2) so at least one
+        # strictly causal complete leaf closes before later queries, waking w_k_cmp & w_v_cmp
+        # while leaving T >= block_size, .eval(), and session_ids paths 0.000e+00 untouched!
+        short_blk_override = (
+            max(1, seq_len // 2)
+            if (
+                self.training and force_sparse and sess_t is None and 2 <= seq_len < self.block_size
+            )
+            else None
+        )
         pyramid = self._build_radix4_pyramid(
             h_kv_clean,
             ts_avail,
@@ -2222,6 +2428,7 @@ class TemporalSSA(nn.Module):
             final_block_complete=final_block_complete,
             session_ids=sess_t,
             session_close_avail_ts_ns=sess_close_t,
+            block_size_override=short_blk_override,
         )
         q_grp = q_h.view(bsz, self.n_kv_heads, self.group_size, seq_len, self.head_dim).mean(dim=2)
 
@@ -2241,8 +2448,18 @@ class TemporalSSA(nn.Module):
             sel_blocks,
             sel_diff_score,
             leaf_tok_idx=pyramid["leaf_tok_idx"],
+            leaf_width_override=short_blk_override,
         )
-        o_swa_h = self._branch_c_swa_attention(q_h, k_g, v_g, ts_avail, dec_ts, t_valid)
+        o_swa_h = self._branch_c_swa_attention(
+            q_h,
+            k_g,
+            v_g,
+            ts_avail,
+            dec_ts,
+            t_valid,
+            clocks_default_monotone=clocks_default_monotone,
+            use_fused_override=use_fused_triton,
+        )
 
         o_cmp = o_cmp_h.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
         o_slc = o_slc_h.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
@@ -2273,6 +2490,8 @@ class TemporalSSA(nn.Module):
                 ts_avail[:, :n_dense_prefix],
                 dec_ts[:, :n_dense_prefix],
                 t_valid[:, :n_dense_prefix],
+                clocks_default_monotone=clocks_default_monotone,
+                use_fused_override=use_fused_triton,
             )
             o_combined64 = torch.cat([o_dense_prefix, o_fused64[:, n_dense_prefix:, :]], dim=1)
         else:
@@ -2285,7 +2504,9 @@ class TemporalSSA(nn.Module):
             torch.zeros_like(delta64),
         )
         h_out = h_out64.to(torch.float32)
-        out_final = h_out.squeeze(0) if squeezed else h_out
+        out_final = _attach_strict_fp32_backward_guard(
+            h_out.squeeze(0) if squeezed else h_out, "TemporalSSA.forward"
+        )
         if return_trace:
             sel_b_trace = sel_blocks.detach()
             if n_dense_prefix > 0:
@@ -2587,7 +2808,8 @@ def temporal_ssa_fp64_reference(
             exp_raw = torch.gather(sess_close_t, 1, safe_last)
             exp_ok = has_short_last & (exp_raw > neg_inf_i64) & (exp_raw < pos_inf_i64)
             exp_ts = torch.where(exp_ok, exp_raw, inf_ts)
-        assert leaf_complete64 is not None
+        if leaf_complete64 is None:
+            raise RuntimeError("Internal invariant violation: leaf_complete64 is None")
         leaf_closed = leaf_valid & (leaf_complete64 | exp_ok)
         leaf_end = torch.where(leaf_closed, constituent_end, inf_ts)
         leaf_max_pos64 = torch.where(leaf_closed, last_valid_tok, inf_ts)
@@ -2780,7 +3002,8 @@ def temporal_ssa_fp64_reference(
             )
 
     # Branch B in pure FP64 on the exact fixed selected blocks.
-    assert fixed_trace.selected_blocks is not None
+    if fixed_trace.selected_blocks is None:
+        raise ValueError("fixed_trace.selected_blocks must not be None in sparse FP64 reference")
     sel_blocks = fixed_trace.selected_blocks
     n_g = module.n_kv_heads
     k_sel = sel_blocks.shape[-1]

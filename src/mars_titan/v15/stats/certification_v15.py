@@ -33,10 +33,54 @@ from fractions import Fraction
 import numpy as np
 from scipy import integrate, stats
 
-from mars_titan.v15.kernels.exact_numerics import (
-    WelfordOnlineStats,
-    neumaier_sum_fp64,
-)
+from mars_titan.v15.contracts.types import _fmt_safe_int
+from mars_titan.v15.kernels.exact_numerics import neumaier_sum_fp64
+
+
+def _as_unmasked_f64(val: object, name: str) -> np.ndarray:
+    """Coerce ``val`` to float64 ndarray, rejecting MaskedArray and timedelta64/datetime64."""
+    if isinstance(val, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray (masked entries forbidden)")
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be real numeric, got {type(val).__name__}")
+    raw = np.asarray(val)
+    if raw.dtype.kind in ("m", "M", "c", "U", "S", "V"):
+        raise TypeError(f"{name} requires real numeric dtype, got {raw.dtype}")
+    return np.asarray(raw, dtype=np.float64)
+
+
+def _dyadic_col_scale_2d(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 0-ULP per-column power-of-2 prescaling returning ``(col_scale, arr_s)``.
+
+    For each nonzero column, picks ``e = frexp(max_abs)[1] - 1 in [-1074, 1023]`` so
+    ``col_scale = 2**e`` is always finite, ``arr_s = ldexp(arr, -e)`` lies in ``(-2, 2)``
+    with 0 ULP rounding error, and ``arr_s * col_scale == arr`` bit-for-bit.
+    """
+    col_max = np.max(np.abs(arr), axis=0)
+    nz = col_max > 0.0
+    safe_max = np.where(nz, col_max, 1.0)
+    _, raw_exp = np.frexp(safe_max)
+    exp_s = np.where(nz, raw_exp - 1, 0).astype(np.int32)
+    col_scale = np.where(nz, np.ldexp(1.0, exp_s), 0.0)
+    arr_s = np.where(nz[None, :], np.ldexp(arr, -exp_s[None, :]), 0.0)
+    return col_scale, arr_s
+
+
+def _shifted_mean_and_centered_2d(arr_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact anchor-shifted column means & centered matrix via ``math.fsum``."""
+    n_obs, n_cols = arr_s.shape
+    means = np.empty(n_cols, dtype=np.float64)
+    centered = np.empty_like(arr_s, dtype=np.float64)
+    inv_n = float(n_obs)
+    for m_col in range(n_cols):
+        col = arr_s[:, m_col]
+        anchor = float(col[0])
+        sh = col - anchor
+        dm = math.fsum(sh.tolist()) / inv_n
+        means[m_col] = math.fsum([anchor, dm])
+        centered[:, m_col] = sh - dm
+    return means, centered
+
 
 _HIGH_PREC_DEC_DIGITS: int = 160
 _HIGH_PREC_DEC_EMAX: int = 999_999_999
@@ -253,7 +297,7 @@ def lo_2002_eta_from_acf(
         raise ValueError(f"q must be >= 1, got {q}")
     if q == 1:
         return 1.0, 1.0, False
-    rho = np.asarray(acf, dtype=np.float64)
+    rho = _as_unmasked_f64(acf, "acf")
     if rho.ndim != 1 or rho.size < q - 1:
         raise ValueError(f"acf must be 1-D with at least q - 1 = {q - 1} lags, got {rho.shape}")
 
@@ -271,7 +315,7 @@ def sample_autocorrelations_fp64(returns: np.ndarray, max_lag: int) -> np.ndarra
 
     Uses the standard positive-definite divisor ``T`` (matching Lo 2002 & Newey-West).
     """
-    r = np.asarray(returns, dtype=np.float64)
+    r = _as_unmasked_f64(returns, "returns")
     if r.ndim != 1 or r.size < 2:
         raise ValueError("returns must be a 1-D array with at least 2 observations")
     if not np.isfinite(r).all():
@@ -282,19 +326,22 @@ def sample_autocorrelations_fp64(returns: np.ndarray, max_lag: int) -> np.ndarra
     acf = np.zeros(max(0, int(max_lag)), dtype=np.float64)
     if scale_r == 0.0 or k_max == 0:
         return acf
-    # Pass 9B #24: Prescale by max(|r|) & max(|c|) so tiny returns (2^-600) never underflow c*c!
-    r_s = r / scale_r
-    mean = float(neumaier_sum_fp64(r_s)) / float(n)
-    c = r_s - mean
+    # Exact 0-ULP dyadic prescaling + anchor shift keeps shifted (1e15) & tiny (2^-600) exact.
+    _, exp_r = math.frexp(scale_r)
+    r_s = np.ldexp(r, -exp_r)
+    sh = r_s - float(r_s[0])
+    dm = math.fsum(sh.tolist()) / float(n)
+    c = sh - dm
     scale_c = float(np.max(np.abs(c)))
     if scale_c == 0.0:
         return acf
-    u = c / scale_c
-    gamma0 = float(neumaier_sum_fp64(u * u))
+    _, exp_c = math.frexp(scale_c)
+    u = np.ldexp(c, -exp_c)
+    gamma0 = math.fsum((u * u).tolist())
     if gamma0 <= 0.0:
         return acf
     for k in range(1, k_max + 1):
-        acf[k - 1] = float(neumaier_sum_fp64(u[k:] * u[:-k])) / gamma0
+        acf[k - 1] = math.fsum((u[k:] * u[:-k]).tolist()) / gamma0
     return acf
 
 
@@ -312,7 +359,7 @@ def lo_2002_sharpe(
     variant ``L = min(q - 1, floor(4 * (T / 100)^(2/9)))``. Preserves exact Sharpe sign
     and emits ``LO_DENOM_DEGENERATE`` if the denominator is non-positive.
     """
-    r = np.asarray(returns, dtype=np.float64)
+    r = _as_unmasked_f64(returns, "returns")
     if r.ndim != 1 or r.size < 3:
         raise ValueError("returns must be 1-D with at least 3 observations")
     if not np.isfinite(r).all():
@@ -328,14 +375,26 @@ def lo_2002_sharpe(
     if not np.isfinite(excess).all():
         # Pass 11B P2-3: Scale-invariant half-difference prevents overflow on r=1e308, rf=-1e308.
         excess = 0.5 * r - 0.5 * rf
-    # Pass 10B P1-6: Scale-invariant prescaling by max(|excess|) so 2^-600 and 2^+600 match 1.0!
+    # Exact 0-ULP dyadic frexp/ldexp prescaling + anchor shift + compensated math.fsum (S1-P1-05).
     ex_mag = float(np.max(np.abs(excess)))
-    excess_u = (excess / ex_mag) if ex_mag > 0.0 else np.zeros_like(excess)
-    w = WelfordOnlineStats()
-    w.update_batch(excess_u)
-    assert w.mean is not None
-    mu = float(w.mean)
-    sd = float(w.std(ddof=ddof))
+    if ex_mag > 0.0:
+        _, ex_exp = math.frexp(ex_mag)
+        excess_u = np.ldexp(excess, -ex_exp)
+    else:
+        excess_u = np.zeros_like(excess)
+    anchor = float(excess_u[0])
+    shifted = excess_u - anchor
+    mean_shift = math.fsum(shifted.tolist()) / float(excess_u.size)
+    mu = math.fsum([anchor, mean_shift])
+    dev = shifted - mean_shift
+    dev_mag = float(np.max(np.abs(dev)))
+    if dev_mag == 0.0 or excess_u.size <= ddof:
+        sd = 0.0
+    else:
+        _, dev_exp = math.frexp(dev_mag)
+        dev_s = np.ldexp(dev, -dev_exp)
+        ss = math.fsum((dev_s * dev_s).tolist())
+        sd = math.ldexp(math.sqrt(max(ss / float(excess_u.size - ddof), 0.0)), dev_exp)
     if sd <= 0.0:
         return LoSharpeResult(
             sr_per_period=0.0,
@@ -415,7 +474,7 @@ def sharpe_hac_se(
     When ``lags == 0``, this reduces algebraically to Mertens (2002) / Bailey-Lopez de Prado:
     ``sqrt((1 - skew * SR + ((kurt - 1) / 4) * SR^2) / (T - ddof))``.
     """
-    r = np.asarray(returns, dtype=np.float64)
+    r = _as_unmasked_f64(returns, "returns")
     if r.ndim != 1 or r.size < 3:
         raise ValueError("returns must be 1-D with at least 3 observations")
     if not np.isfinite(r).all():
@@ -432,16 +491,21 @@ def sharpe_hac_se(
     scale_ex = float(np.max(np.abs(ex)))
     if scale_ex == 0.0:
         return 0.0
-    # Pass 9B #24: Unit-invariant prescaling so returns scaled by 2^-600 keep exact HAC SE!
-    ex_s = ex / scale_ex
-    mu_s = float(neumaier_sum_fp64(ex_s)) / float(n)
-    c_s = ex_s - mu_s
+    # Exact 0-ULP dyadic prescaling + anchor shift keeps tiny (2^-600) & shifted (1e15) exact.
+    _, exp_ex = math.frexp(scale_ex)
+    ex_s = np.ldexp(ex, -exp_ex)
+    anchor_ex = float(ex_s[0])
+    sh_ex = ex_s - anchor_ex
+    dm_ex = math.fsum(sh_ex.tolist()) / float(n)
+    mu_s = math.fsum([anchor_ex, dm_ex])
+    c_s = sh_ex - dm_ex
     scale_c = float(np.max(np.abs(c_s)))
     if scale_c == 0.0:
         return 0.0
-    c = c_s / scale_c
-    mu_u = mu_s / scale_c
-    var_mle = float(neumaier_sum_fp64(c * c)) / float(n)
+    _, exp_c = math.frexp(scale_c)
+    c = np.ldexp(c_s, -exp_c)
+    mu_u = math.ldexp(mu_s, -exp_c)
+    var_mle = math.fsum((c * c).tolist()) / float(n)
     if var_mle <= 0.0:
         return 0.0
     sd_mle = math.sqrt(var_mle)
@@ -662,7 +726,7 @@ def effective_trials_from_correlation(corr_matrix: np.ndarray) -> float:
     Pass 13B P1-1: Strictly rejects non-finite entries and prescales before eigendecomposition
     and squaring so ``1e200 * I`` never overflows or emits ``RuntimeWarning``.
     """
-    c = np.asarray(corr_matrix, dtype=np.float64)
+    c = _as_unmasked_f64(corr_matrix, "corr_matrix")
     if c.ndim != 2 or c.shape[0] != c.shape[1] or c.shape[0] < 1:
         raise ValueError(f"Expected square correlation matrix, got {c.shape}")
     if not np.isfinite(c).all():
@@ -884,44 +948,41 @@ def politis_romano_variance(d: np.ndarray, block_length: float) -> np.ndarray:
     where ``kappa(T, k) = ((T - k)/T)*(1 - p)^k + (k/T)*(1 - p)^{T - k}`` with ``p = 1/L``.
     Uses shift-by-first-element and scale-safe normalization to avoid overflow/underflow.
     """
-    arr = np.asarray(d, dtype=np.float64)
+    arr = _as_unmasked_f64(d, "d")
     if arr.ndim == 1:
         arr = arr[:, None]
     n_obs, n_cols = arr.shape
     p = min(max(1.0 / float(block_length), 0.0), 1.0)
     q = 1.0 - p
 
-    # Shift by first row and normalize per column; if subtraction overflows (e.g. [M, -M]),
-    # prescale that column by max(|arr|) FIRST so variance reports +inf (NEVER 0.0, Pass 9B #14)!
+    # Exact 0-ULP dyadic prescaling + shift-by-first-row per column (S1-P1-05).
     s_norm = np.zeros_like(arr, dtype=np.float64)
-    scale_1 = np.ones(n_cols, dtype=np.float64)
-    scale_2 = np.zeros(n_cols, dtype=np.float64)
+    exp_tot = np.zeros(n_cols, dtype=np.int64)
     nonzero = np.zeros(n_cols, dtype=np.bool_)
     for m_col in range(n_cols):
         col = arr[:, m_col]
-        with np.errstate(over="ignore", invalid="ignore"):
-            sh = col - col[0]
-        if np.isfinite(sh).all():
-            cs = float(np.max(np.abs(sh)))
-            if cs > 0.0:
-                nonzero[m_col] = True
-                scale_2[m_col] = cs
-                s_norm[:, m_col] = sh / cs
-        else:
-            cm = float(np.max(np.abs(col)))
-            if cm > 0.0:
-                u_col = col / cm
-                sh_u = u_col - u_col[0]
-                cs_u = float(np.max(np.abs(sh_u)))
-                if cs_u > 0.0:
-                    nonzero[m_col] = True
-                    scale_1[m_col] = cm
-                    scale_2[m_col] = cs_u
-                    s_norm[:, m_col] = sh_u / cs_u
+        cm = float(np.max(np.abs(col)))
+        if cm == 0.0:
+            continue
+        _, e1 = math.frexp(cm)
+        u_col = np.ldexp(col, -e1)
+        sh_u = u_col - float(u_col[0])
+        cs_u = float(np.max(np.abs(sh_u)))
+        if cs_u > 0.0:
+            _, e2 = math.frexp(cs_u)
+            nonzero[m_col] = True
+            exp_tot[m_col] = e1 + e2
+            s_norm[:, m_col] = np.ldexp(sh_u, -e2)
 
-    s_mean = np.asarray(neumaier_sum_fp64(s_norm, axis=0), dtype=np.float64) / float(n_obs)
+    s_mean = np.array(
+        [math.fsum(s_norm[:, m_col].tolist()) / float(n_obs) for m_col in range(n_cols)],
+        dtype=np.float64,
+    )
     c = s_norm - s_mean[None, :]
-    omega2_s = np.asarray(neumaier_sum_fp64(c * c, axis=0), dtype=np.float64) / float(n_obs)
+    omega2_s = np.array(
+        [math.fsum((c[:, m_col] * c[:, m_col]).tolist()) / float(n_obs) for m_col in range(n_cols)],
+        dtype=np.float64,
+    )
 
     if q > 0.0 and n_obs > 1:
         k_arr = np.arange(1, n_obs, dtype=np.float64)
@@ -934,15 +995,13 @@ def politis_romano_variance(d: np.ndarray, block_length: float) -> np.ndarray:
             omega2_s = omega2_s + 2.0 * float(kappa[idx_k]) * gamma_k
 
     omega2_s = np.maximum(omega2_s, 0.0)
-    # Overflow-safe 3-way exponent-split scaling ([0, 2^512, 0, 0] -> 3*2^1020; [M, -M] -> +inf)!
+    # Overflow-safe dyadic exponent rescaling ([0, 2^512, 0, 0] -> 3*2^1020; [M, -M] -> +inf)!
     omega2 = np.zeros(n_cols, dtype=np.float64)
     for m_col in range(n_cols):
         if nonzero[m_col] and omega2_s[m_col] > 0.0:
             m_o, e_o = math.frexp(float(omega2_s[m_col]))
-            m_1, e_1 = math.frexp(float(scale_1[m_col]))
-            m_2, e_2 = math.frexp(float(scale_2[m_col]))
             try:
-                omega2[m_col] = math.ldexp(m_o * (m_1 * m_1) * (m_2 * m_2), e_o + 2 * (e_1 + e_2))
+                omega2[m_col] = math.ldexp(m_o, e_o + 2 * int(exp_tot[m_col]))
             except OverflowError:
                 omega2[m_col] = float("inf")
     return omega2.reshape((n_cols,))
@@ -953,18 +1012,14 @@ def _scale_free_omega_and_mean(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(col_scale, arr_s, d_bar_s, omega_s, d_bar, omega)`` completely scale-invariant.
 
-    Scaling each column by ``max(|arr[:, m]|)`` ensures studentized ratios ``d_bar / omega``
-    never hit an arbitrary absolute ``1e-15`` cutoff on tiny scales (e.g. ``+-2**-60``)!
+    Uses exact 0-ULP power-of-2 prescaling (``frexp``/``ldexp``) and anchor-shifted ``math.fsum``
+    so both tiny scales (``+-2**-60``) and large-offset series (``1e15 + [-2..2]``) retain full
+    FP64 precision (S1-P1-05).
     """
-    n_obs = arr.shape[0]
-    col_scale = np.max(np.abs(arr), axis=0)
-    nonzero_mag = col_scale > 0.0
-    safe_mag = np.where(nonzero_mag, col_scale, 1.0)
-    arr_s = np.where(nonzero_mag[None, :], arr / safe_mag[None, :], 0.0)
-    d_bar_s = np.asarray(neumaier_sum_fp64(arr_s, axis=0), dtype=np.float64) / float(n_obs)
+    col_scale, arr_s = _dyadic_col_scale_2d(arr)
+    d_bar_s, _ = _shifted_mean_and_centered_2d(arr_s)
     omega_s = np.sqrt(politis_romano_variance(arr_s, block_length))
-    # A column is constant iff its scaled range is strictly 0 (Pass 11B P2-4: using arr_s in
-    # [-1, 1] avoids RuntimeWarning overflow in np.ptp on [DBL_MAX, -DBL_MAX]!).
+    # A column is constant iff its scaled range is strictly 0 (arr_s in (-2, 2), no ptp overflow).
     non_const = np.ptp(arr_s, axis=0) > 0.0
     omega_s = np.where(non_const, omega_s, 0.0)
     with np.errstate(over="ignore"):
@@ -1010,6 +1065,55 @@ def _me_ge(
     pos_ge = (e1 > e2) | ((e1 == e2) & (m1 >= m2))
     neg_ge = (e1 < e2) | ((e1 == e2) & (m1 >= m2))
     return (s1 > s2) | both_zero | (same_pos & pos_ge) | (same_neg & neg_ge)
+
+
+def _me_near_tie(
+    m1: np.ndarray, e1: np.ndarray, m2: float, e2: int, rel_tol: float = 1e-11
+) -> np.ndarray:
+    """Return boolean mask of ``(m1, e1)`` entries within ``rel_tol`` of canonical ``(m2, e2)``."""
+    if m2 == 0.0:
+        return m1 == 0.0
+    same_sign = (m1 > 0.0) if m2 > 0.0 else (m1 < 0.0)
+    e2_i = np.int64(e2)
+    close_exp = same_sign & (np.abs(e1 - e2_i) <= 1)
+    if not bool(np.any(close_exp)):
+        return close_exp
+    out = np.zeros(m1.shape, dtype=np.bool_)
+    idx = np.flatnonzero(close_exp)
+    em = np.maximum(e1[idx], e2_i)
+    a = np.ldexp(m1[idx], (e1[idx] - em).astype(np.int32))
+    b = np.ldexp(m2, (e2_i - em).astype(np.int32))
+    denom = np.maximum(np.abs(a), np.abs(b))
+    out[idx] = np.abs(a - b) <= rel_tol * denom
+    return out
+
+
+class _LazyExactColCache:
+    """Lazily constructed exact ``Fraction`` cache used ONLY to break near-ties (0 ULP drift)."""
+
+    def __init__(self, arr: np.ndarray) -> None:
+        self._arr = arr
+        self._n_obs = int(arr.shape[0])
+        self._cols: dict[int, list[Fraction]] = {}
+        self._means: dict[int, Fraction] = {}
+
+    def col(self, m: int) -> list[Fraction]:
+        c = self._cols.get(m)
+        if c is None:
+            c = [Fraction(float(v)) for v in self._arr[:, m].tolist()]
+            self._cols[m] = c
+        return c
+
+    def mean(self, m: int) -> Fraction:
+        mu = self._means.get(m)
+        if mu is None:
+            mu = sum(self.col(m), Fraction(0)) / self._n_obs
+            self._means[m] = mu
+        return mu
+
+    def boot_mean(self, m: int, row_idx: np.ndarray) -> Fraction:
+        c = self.col(m)
+        return sum((c[int(i)] for i in row_idx.tolist()), Fraction(0)) / self._n_obs
 
 
 def _me_max_pair(
@@ -1080,7 +1184,7 @@ def _me_to_fp64(m: np.ndarray, e: np.ndarray) -> np.ndarray:
 
 
 def _validate_perf_matrix(d: np.ndarray) -> np.ndarray:
-    arr = np.asarray(d, dtype=np.float64)
+    arr = _as_unmasked_f64(d, "d")
     if arr.ndim == 1:
         arr = arr[:, None]
     if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 1:
@@ -1156,10 +1260,41 @@ def hansen_spa_test(
     exceed_l = 0
     exceed_c = 0
     exceed_u = 0
+    exact_cache = _LazyExactColCache(arr)
+    exact_obs: Fraction | None = None
+    shift_c_active = d_bar_s >= thresh_c_s
+    n_cols = arr.shape[1]
+
+    def _get_exact_obs() -> Fraction:
+        nonlocal exact_obs
+        if exact_obs is None:
+            exact_obs = max(
+                (max(Fraction(0), exact_cache.mean(m)) for m in range(n_cols)),
+                default=Fraction(0),
+            )
+        return exact_obs
+
+    def _exact_spa_ge(row_idx: np.ndarray, mode: str) -> bool:
+        obs_f = _get_exact_obs()
+        if obs_f <= 0:
+            return True
+        for m in range(n_cols):
+            mu_m = exact_cache.mean(m)
+            if mode == "l":
+                sh_m = mu_m if mu_m > 0 else Fraction(0)
+            elif mode == "c":
+                sh_m = mu_m if bool(shift_c_active[m]) else Fraction(0)
+            else:
+                sh_m = mu_m
+            if exact_cache.boot_mean(m, row_idx) - sh_m >= obs_f:
+                return True
+        return False
+
     chunk = 256
     for b0 in range(0, n_bootstrap, chunk):
         b1 = min(b0 + chunk, n_bootstrap)
-        b_means_s = np.mean(arr_s[boot_idx[b0:b1]], axis=1)
+        idx_chunk = boot_idx[b0:b1]
+        b_means_s = np.mean(arr_s[idx_chunk], axis=1)
         z_l_s = b_means_s - shift_l_s[None, :]
         z_c_s = b_means_s - shift_c_s[None, :]
         z_u_s = b_means_s - shift_u_s[None, :]
@@ -1176,9 +1311,19 @@ def hansen_spa_test(
             ml, el = _me_max_zero(*_me_max_axis1(*_me_prod(z_l_s, col_scale, sqrt_t)))
             mc, ec = _me_max_zero(*_me_max_axis1(*_me_prod(z_c_s, col_scale, sqrt_t)))
             mu, eu = _me_max_zero(*_me_max_axis1(*_me_prod(z_u_s, col_scale, sqrt_t)))
-            exceed_l += int(np.sum(_me_ge(ml, el, obs_m_s, obs_e_s)))
-            exceed_c += int(np.sum(_me_ge(mc, ec, obs_m_s, obs_e_s)))
-            exceed_u += int(np.sum(_me_ge(mu, eu, obs_m_s, obs_e_s)))
+            for mode_k, mk, ek in (("l", ml, el), ("c", mc, ec), ("u", mu, eu)):
+                ge_mask = _me_ge(mk, ek, obs_m_s, obs_e_s)
+                near = _me_near_tie(mk, ek, obs_m_s, obs_e_s)
+                if bool(np.any(near)):
+                    for r_pos in np.flatnonzero(near).tolist():
+                        ge_mask[r_pos] = _exact_spa_ge(idx_chunk[r_pos], mode_k)
+                cnt_k = int(np.sum(ge_mask))
+                if mode_k == "l":
+                    exceed_l += cnt_k
+                elif mode_k == "c":
+                    exceed_c += cnt_k
+                else:
+                    exceed_u += cnt_k
 
     # Exact finite-sample Monte Carlo p-values (Phipson & Smyth 2010): (1 + count) / (B + 1).
     p_l = float(1 + exceed_l) / float(n_bootstrap + 1)
@@ -1211,13 +1356,9 @@ def white_rc_test(
     n_obs, _ = arr.shape
     sqrt_t = math.sqrt(float(n_obs))
 
-    # Pass 11B P0-3: Exact (m, e) per-column scaled statistics eliminate both +inf overflow
-    # on [DBL_MAX]*60 + [-DBL_MAX]*40 AND 0.0 underflow on [2**-1074]*51 + [-2**-1074]*49!
-    col_scale = np.max(np.abs(arr), axis=0)
-    nz_col = col_scale > 0.0
-    safe_scale = np.where(nz_col, col_scale, 1.0)
-    arr_s = np.where(nz_col[None, :], arr / safe_scale[None, :], 0.0)
-    d_bar_s = np.asarray(neumaier_sum_fp64(arr_s, axis=0), dtype=np.float64) / float(n_obs)
+    # Exact 0-ULP power-of-2 prescaling + anchor-shifted mean & centered matrix (S1-P1-05).
+    col_scale, arr_s = _dyadic_col_scale_2d(arr)
+    d_bar_s, centered_s = _shifted_mean_and_centered_2d(arr_s)
 
     obs_m_vec, obs_e_vec = _me_prod(d_bar_s, col_scale, sqrt_t)
     best_idx = _me_argmax_1d(obs_m_vec, obs_e_vec)
@@ -1230,12 +1371,27 @@ def white_rc_test(
         n_obs, block_length=block_length, n_bootstrap=n_bootstrap, seed=seed
     )
     exceed = 0
+    exact_cache_rc = _LazyExactColCache(arr)
+    exact_obs_rc: Fraction | None = None
+    n_cols_rc = arr.shape[1]
     chunk = 256
     for b0 in range(0, n_bootstrap, chunk):
         b1 = min(b0 + chunk, n_bootstrap)
-        b_means_s = np.mean(arr_s[boot_idx[b0:b1]], axis=1)
-        bm, be = _me_max_axis1(*_me_prod(b_means_s - d_bar_s[None, :], col_scale, sqrt_t))
-        exceed += int(np.sum(_me_ge(bm, be, v_obs_m, v_obs_e)))
+        idx_chunk = boot_idx[b0:b1]
+        b_centered_means_s = np.mean(centered_s[idx_chunk], axis=1)
+        bm, be = _me_max_axis1(*_me_prod(b_centered_means_s, col_scale, sqrt_t))
+        ge_mask = _me_ge(bm, be, v_obs_m, v_obs_e)
+        near = _me_near_tie(bm, be, v_obs_m, v_obs_e)
+        if bool(np.any(near)):
+            if exact_obs_rc is None:
+                exact_obs_rc = max(exact_cache_rc.mean(m) for m in range(n_cols_rc))
+            for r_pos in np.flatnonzero(near).tolist():
+                row_idx = idx_chunk[r_pos]
+                ge_mask[r_pos] = any(
+                    (exact_cache_rc.boot_mean(m, row_idx) - exact_cache_rc.mean(m)) >= exact_obs_rc
+                    for m in range(n_cols_rc)
+                )
+        exceed += int(np.sum(ge_mask))
 
     p_val = float(1 + exceed) / float(n_bootstrap + 1)
     return RealityCheckResult(
@@ -1319,12 +1475,22 @@ def romano_wolf_stepm(
         suf_m, suf_e = _me_suffix_max_axis1(boot_m[:, order], boot_e[:, order])
         adj_p_sorted = np.empty(n_models, dtype=np.float64)
         running_max_p = 0.0
+        exact_cache_rw = _LazyExactColCache(arr)
         for j in range(n_models):
-            cnt = int(
-                np.sum(
-                    _me_ge(suf_m[:, j], suf_e[:, j], float(sorted_obs_m[j]), int(sorted_obs_e[j]))
-                )
-            )
+            om_j = float(sorted_obs_m[j])
+            oe_j = int(sorted_obs_e[j])
+            ge_mask = _me_ge(suf_m[:, j], suf_e[:, j], om_j, oe_j)
+            near = _me_near_tie(suf_m[:, j], suf_e[:, j], om_j, oe_j)
+            if bool(np.any(near)):
+                obs_f_j = exact_cache_rw.mean(int(order[j]))
+                active_cols_j = [int(order[k]) for k in range(j, n_models)]
+                for r_pos in np.flatnonzero(near).tolist():
+                    row_idx = boot_idx[r_pos]
+                    ge_mask[r_pos] = any(
+                        (exact_cache_rw.boot_mean(mc, row_idx) - exact_cache_rw.mean(mc)) >= obs_f_j
+                        for mc in active_cols_j
+                    )
+            cnt = int(np.sum(ge_mask))
             raw_p = float(1 + cnt) / float(n_bootstrap + 1)
             running_max_p = max(running_max_p, raw_p)
             adj_p_sorted[j] = min(running_max_p, 1.0)
@@ -1375,15 +1541,20 @@ def dsr_dependent_bootstrap(
         )
     arr = _validate_perf_matrix(returns_matrix)
     n_obs, n_models = arr.shape
-    # Scale-invariant normalization per column (handles +-2**-60 cleanly without 1e-15 cutoff).
-    col_scale = np.max(np.abs(arr), axis=0)
-    nonzero_mag = col_scale > 0.0
-    safe_mag = np.where(nonzero_mag, col_scale, 1.0)
-    arr_s = np.where(nonzero_mag[None, :], arr / safe_mag[None, :], 0.0)
-    means_s = np.asarray(neumaier_sum_fp64(arr_s, axis=0), dtype=np.float64) / float(n_obs)
-    centered_s = arr_s - means_s[None, :]
-    sds_s = np.sqrt(np.sum(centered_s * centered_s, axis=0) / float(n_obs - 1))
-    # Pass 11B P2-4: Check constancy on prescaled arr_s in [-1, 1] (zero np.ptp overflow warning!).
+    # Exact 0-ULP dyadic frexp/ldexp prescaling + anchor-shifted compensated mean/std (S1-P1-05).
+    _, arr_s = _dyadic_col_scale_2d(arr)
+    means_s, centered_s = _shifted_mean_and_centered_2d(arr_s)
+    sds_s = np.zeros(n_models, dtype=np.float64)
+    for m_col in range(n_models):
+        c_col = centered_s[:, m_col]
+        c_mag = float(np.max(np.abs(c_col)))
+        if c_mag > 0.0:
+            _, c_exp = math.frexp(c_mag)
+            cu = np.ldexp(c_col, -c_exp)
+            sds_s[m_col] = math.ldexp(
+                math.sqrt(max(math.fsum((cu * cu).tolist()) / float(n_obs - 1), 0.0)), c_exp
+            )
+    # Check constancy on prescaled arr_s in (-2, 2) (zero np.ptp overflow warning).
     non_const = np.ptp(arr_s, axis=0) > 0.0
     valid_sd = non_const & (sds_s > 0.0)
     obs_sr = np.where(valid_sd, means_s / np.where(valid_sd, sds_s, 1.0), 0.0)
@@ -1489,13 +1660,15 @@ def dsr_dependent_bootstrap(
 
 def _as_checked_int64_1d(arr: np.ndarray | Sequence[int], name: str) -> np.ndarray:
     """Convert to 1-D signed ``int64`` rejecting ``bool``, ``timedelta64``, and ``uint64`` wrap."""
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a numpy.ma.MaskedArray")
     raw = np.asarray(arr)
     if raw.dtype == np.bool_ or raw.dtype.kind in ("m", "M"):
         raise TypeError(f"{name} cannot have boolean/timedelta/datetime dtype: {raw.dtype}")
-    if np.issubdtype(raw.dtype, np.unsignedinteger):
+    if raw.dtype.kind == "u":
         if raw.size > 0 and bool(np.any(raw > np.uint64((1 << 63) - 1))):
             raise OverflowError(f"{name} contains unsigned values > INT64_MAX (would wrap to < 0)")
-    elif not np.issubdtype(raw.dtype, np.signedinteger):
+    elif raw.dtype.kind != "i":
         raise TypeError(f"{name} must have integer dtype, got {raw.dtype}")
     return raw.astype(np.int64, copy=False)
 
@@ -1928,9 +2101,9 @@ def wwz26_e_backtest(
     ``gamma_decided_ts_ns <= start_ts_ns`` (failing closed against lookahead betting!).
     For raw unclocked single-step diagnostics, use ``wwz26_e_backtest_raw_diagnostic``.
     """
-    l_arr = np.asarray(losses, dtype=np.float64)
-    v_arr = np.asarray(var_losses, dtype=np.float64)
-    e_arr = np.asarray(es_losses, dtype=np.float64)
+    l_arr = _as_unmasked_f64(losses, "losses")
+    v_arr = _as_unmasked_f64(var_losses, "var_losses")
+    e_arr = _as_unmasked_f64(es_losses, "es_losses")
     if not (l_arr.ndim == 1 and l_arr.shape == v_arr.shape == e_arr.shape):
         raise ValueError("losses, var_losses, and es_losses must be 1-D arrays of equal length")
     if not (0.0 < delta < 1.0):
@@ -1974,8 +2147,15 @@ def wwz26_e_backtest(
         gamma_mode = "internal_causal_grapa"
         if gamma_decided_ts_ns is not None:
             _validate_gamma_clocks(gamma_decided_ts_ns)
-    elif isinstance(gammas, (int, float, np.integer, np.floating)) and not isinstance(gammas, bool):
-        g_val = float(gammas)
+    elif isinstance(gammas, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"gammas must be float or 1-D float array, got {type(gammas).__name__}")
+    elif isinstance(gammas, (int, float, np.integer, np.floating)):
+        try:
+            g_val = float(gammas)
+        except OverflowError:
+            raise ValueError(
+                f"gamma must be finite and in [0, 1], got {_fmt_safe_int(gammas)}"
+            ) from None
         if not math.isfinite(g_val) or not (0.0 <= g_val <= 1.0):
             raise ValueError(f"gamma must be finite and in [0, 1], got {gammas}")
         g_arr = np.full(n, g_val, dtype=np.float64)
@@ -1983,7 +2163,7 @@ def wwz26_e_backtest(
         if gamma_decided_ts_ns is not None:
             _validate_gamma_clocks(gamma_decided_ts_ns)
     else:
-        g_arr = np.asarray(gammas, dtype=np.float64)
+        g_arr = _as_unmasked_f64(gammas, "gammas")
         if g_arr.shape != (n,):
             raise ValueError(f"gammas shape {g_arr.shape} != ({n},)")
         if not np.isfinite(g_arr).all() or bool(np.any((g_arr < 0.0) | (g_arr > 1.0))):
@@ -2030,9 +2210,9 @@ def wwz26_e_backtest_raw_diagnostic(
     Never sets ``rejected=True`` (records threshold crossing in ``diagnostic_threshold_crossed``)
     so unclocked overlapping diagnostics can never masquerade as a certified anytime rejection.
     """
-    l_arr = np.asarray(losses, dtype=np.float64)
-    v_arr = np.asarray(var_losses, dtype=np.float64)
-    e_arr = np.asarray(es_losses, dtype=np.float64)
+    l_arr = _as_unmasked_f64(losses, "losses")
+    v_arr = _as_unmasked_f64(var_losses, "var_losses")
+    e_arr = _as_unmasked_f64(es_losses, "es_losses")
     if not (l_arr.ndim == 1 and l_arr.shape == v_arr.shape == e_arr.shape):
         raise ValueError("losses, var_losses, and es_losses must be 1-D arrays of equal length")
     if not (0.0 < delta < 1.0):
@@ -2042,11 +2222,19 @@ def wwz26_e_backtest_raw_diagnostic(
     if gammas is None:
         g_arr: np.ndarray | None = None
         gamma_mode = "internal_causal_grapa"
-    elif isinstance(gammas, (int, float, np.integer, np.floating)) and not isinstance(gammas, bool):
-        g_arr = np.full(n, float(gammas), dtype=np.float64)
+    elif isinstance(gammas, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"gammas must be float or 1-D float array, got {type(gammas).__name__}")
+    elif isinstance(gammas, (int, float, np.integer, np.floating)):
+        try:
+            g_val = float(gammas)
+        except OverflowError:
+            raise ValueError(
+                f"gamma must be finite and in [0, 1], got {_fmt_safe_int(gammas)}"
+            ) from None
+        g_arr = np.full(n, g_val, dtype=np.float64)
         gamma_mode = "constant_scalar"
     else:
-        g_arr = np.asarray(gammas, dtype=np.float64)
+        g_arr = _as_unmasked_f64(gammas, "gammas")
         if g_arr.shape != (n,):
             raise ValueError(f"gammas shape {g_arr.shape} != ({n},)")
         gamma_mode = "external_unclocked_diagnostic"
@@ -2080,7 +2268,7 @@ def shiryaev_roberts_e_detector(
     never producing ``+inf * 0.0 -> NaN`` — CE-TA-2!) against ``log(A_d) = log(a_min / w_d)``
     (``sum(w_d) == 1``), guaranteeing ``ARL(first alarm) >= a_min`` under ``H_0``.
     """
-    arr = np.asarray(e_values_matrix, dtype=np.float64)
+    arr = _as_unmasked_f64(e_values_matrix, "e_values_matrix")
     if arr.ndim == 1:
         arr = arr[:, None]
     if arr.ndim != 2:
@@ -2094,7 +2282,7 @@ def shiryaev_roberts_e_detector(
         w = np.full(n_d, 1.0 / float(n_d), dtype=np.float64)
         exact_w = [Fraction(1, n_d) for _ in range(n_d)]
     else:
-        w = np.asarray(weights, dtype=np.float64)
+        w = _as_unmasked_f64(weights, "weights")
         if w.shape != (n_d,) or not np.isfinite(w).all() or np.any(w <= 0.0):
             raise ValueError("weights must be finite, positive, and match detector count")
         exact_w = [Fraction(float(wd)) for wd in w.tolist()]
@@ -2225,7 +2413,10 @@ def shiryaev_roberts_e_detector(
                     if er_d is not None:
                         r_dec = Decimal(er_d.numerator) / Decimal(er_d.denominator)
                     else:
-                        assert dec_r[d] is not None
+                        if dec_r[d] is None:
+                            raise RuntimeError(
+                                f"dec_r[{d}] unexpectedly None when exact_r[{d}] is None"
+                            )
                         r_dec = dec_r[d]
                     j_dec += dec_w[d] * r_dec
                 j_cand = _decimal_to_fp64(j_dec)
@@ -2250,7 +2441,10 @@ def shiryaev_roberts_e_detector(
                     elif exact_r[d] is not None:
                         hit_d = (exact_w[d] * exact_r[d]) >= exact_a_min
                     else:
-                        assert dec_r[d] is not None
+                        if dec_r[d] is None:
+                            raise RuntimeError(
+                                f"dec_r[{d}] unexpectedly None when exact_r[{d}] is None"
+                            )
                         prod_d = dec_w[d] * dec_r[d]
                         if abs(prod_d - dec_a_min) <= dec_a_min * dec_tol_rel:
                             hit_d = (exact_w[d] * _replay_detector_exact(d, t)) >= exact_a_min
@@ -2301,9 +2495,9 @@ def fz0_loss(
     if not math.isfinite(l_min):
         raise ValueError(f"l_min must be finite, got {l_min}")
 
-    v = np.asarray(var_loss, dtype=np.float64)
-    e = np.asarray(es_loss, dtype=np.float64)
-    y = np.asarray(loss, dtype=np.float64)
+    v = _as_unmasked_f64(var_loss, "var_loss")
+    e = _as_unmasked_f64(es_loss, "es_loss")
+    y = _as_unmasked_f64(loss, "loss")
     v, e, y = np.broadcast_arrays(v, e, y)
 
     if not (np.isfinite(v).all() and np.isfinite(e).all() and np.isfinite(y).all()):
@@ -2362,7 +2556,7 @@ def fz0_loss(
 
 def quantile_quadrature_weights(tau_grid: Sequence[float] | np.ndarray) -> np.ndarray:
     """Trapezoidal probability mass weights ``omega_j`` summing identically to ``1.0`` (§17.4 B)."""
-    tau = np.asarray(tau_grid, dtype=np.float64)
+    tau = _as_unmasked_f64(tau_grid, "tau_grid")
     if tau.ndim != 1 or tau.size < 2:
         raise ValueError("tau_grid must be 1-D with at least 2 quantile levels")
     if np.any(tau <= 0.0) or np.any(tau >= 1.0) or np.any(np.diff(tau) <= 0.0):
@@ -2395,10 +2589,10 @@ def crps_mix_with_ruin(
     which has ZERO subtraction (eliminating catastrophic rare-ruin cancellation such as
     ``p_ruin = 2**-60 -> exact p_ruin^2 = 2**-120``!).
     """
-    q_in = np.asarray(quantiles, dtype=np.float64)
-    y_in = np.asarray(y, dtype=np.float64)
-    pr_in = np.asarray(p_ruin, dtype=np.float64)
-    grec_in = np.asarray(ruin_recovery_factor, dtype=np.float64)
+    q_in = _as_unmasked_f64(quantiles, "quantiles")
+    y_in = _as_unmasked_f64(y, "y")
+    pr_in = _as_unmasked_f64(p_ruin, "p_ruin")
+    grec_in = _as_unmasked_f64(ruin_recovery_factor, "ruin_recovery_factor")
 
     if q_in.ndim == 1:
         k_q = q_in.shape[0]
@@ -2494,7 +2688,7 @@ def acerbi_tasche_es(
     p_tail: float = 0.05,
 ) -> tuple[float, float]:
     """Exact discrete Acerbi & Tasche (2002) upper-tail ``(VaR, ES)`` in loss space (§13.2 #4)."""
-    arr = np.asarray(losses, dtype=np.float64)
+    arr = _as_unmasked_f64(losses, "losses")
     if arr.ndim != 1 or arr.size < 1:
         raise ValueError("losses must be non-empty 1-D array")
     if not (0.0 < p_tail < 1.0):
@@ -2525,7 +2719,7 @@ def euler_cvar_attribution(
     Pass 10B P1-5: Evaluates portfolio row totals, VaR ordering, tie-splitting, and component
     tail sums strictly in exact ``Fraction`` (ZERO FP64 false ties on cancelling components!).
     """
-    comp = np.asarray(component_losses, dtype=np.float64)
+    comp = _as_unmasked_f64(component_losses, "component_losses")
     if comp.ndim != 2 or comp.shape[0] < 1:
         raise ValueError(f"Expected 2-D [T, K] component losses, got {comp.shape}")
     if not (0.0 < p_tail < 1.0):

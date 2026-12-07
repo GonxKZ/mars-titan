@@ -36,8 +36,10 @@ from mars_titan.v15.contracts.types import (
     PRICE_SCALE,
     QTY_SCALE,
     LabelAbsentReason,
+    _fmt_safe_int,
     assert_finite_fp64,
     assert_utc_ns_int64,
+    is_strict_int,
 )
 
 __all__ = [
@@ -119,24 +121,41 @@ class DlretProvenance(IntEnum):
 
 def checked_add_i128(a: int, b: int) -> int:
     """Exact i128 checked addition raising LedgerOverflowError on overflow."""
+    if not is_strict_int(a) or not is_strict_int(b):
+        raise TypeError(
+            f"checked_add_i128 requires strict integers, got {type(a).__name__}, {type(b).__name__}"
+        )
     res = int(a) + int(b)
     if res < I128_MIN or res > I128_MAX:
-        raise LedgerOverflowError(f"i128 addition overflow: {a} + {b}")
+        raise LedgerOverflowError(
+            f"i128 addition overflow: {_fmt_safe_int(a)} + {_fmt_safe_int(b)}"
+        )
     return res
 
 
 def checked_mul_i128(a: int, b: int) -> int:
     """Exact i128 checked multiplication raising LedgerOverflowError on overflow."""
+    if not is_strict_int(a) or not is_strict_int(b):
+        raise TypeError(
+            f"checked_mul_i128 requires strict integers, got {type(a).__name__}, {type(b).__name__}"
+        )
     res = int(a) * int(b)
     if res < I128_MIN or res > I128_MAX:
-        raise LedgerOverflowError(f"i128 multiplication overflow: {a} * {b}")
+        raise LedgerOverflowError(
+            f"i128 multiplication overflow: {_fmt_safe_int(a)} * {_fmt_safe_int(b)}"
+        )
     return res
 
 
 def round_ties_even_int(num: int, den: int) -> int:
     """Exact integer round-half-to-even of num / den without float intermediates."""
+    if not is_strict_int(num) or not is_strict_int(den):
+        raise TypeError(
+            "round_ties_even_int requires strict integers, "
+            f"got {type(num).__name__}, {type(den).__name__}"
+        )
     if den <= 0:
-        raise ValueError(f"denominator must be > 0, got {den}")
+        raise ValueError(f"denominator must be > 0, got {_fmt_safe_int(den)}")
     sign = -1 if num < 0 else 1
     a = abs(int(num))
     q, r = divmod(a, int(den))
@@ -148,8 +167,8 @@ def round_ties_even_int(num: int, den: int) -> int:
 
 def _exact_decimal_scale_to_int(val: float | Decimal | str, scale: int, name: str) -> int:
     """Single-rounded exact rational quantization (ties-to-even, zero double rounding, 8A-P1-6)."""
-    if isinstance(val, bool):
-        raise TypeError(f"{name} must be float | Decimal | str, got bool")
+    if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be float | Decimal | str, got {type(val).__name__}")
     if isinstance(val, float):
         assert_finite_fp64(val, name)
         d = Decimal(str(val))
@@ -160,7 +179,7 @@ def _exact_decimal_scale_to_int(val: float | Decimal | str, scale: int, name: st
     else:
         d = Decimal(val)
         if not d.is_finite():
-            raise ValueError(f"{name} must be finite, got {val!r}")
+            raise ValueError(f"{name} must be finite, got {_fmt_safe_int(val)}")
     return int(round(Fraction(d) * int(scale)))
 
 
@@ -168,7 +187,7 @@ def price_to_tick_i64(price: float | Decimal | str) -> int:
     """Convert decimal/float price to exact price_tick_i64 (1e-9 scale, round_ties_even)."""
     val = _exact_decimal_scale_to_int(price, PRICE_SCALE, "price")
     if val < 0 or val > (1 << 63) - 1:
-        raise ValueError(f"price_tick_i64 out of non-negative int64 range: {val}")
+        raise ValueError(f"price_tick_i64 out of non-negative int64 range: {_fmt_safe_int(val)}")
     return val
 
 
@@ -178,10 +197,12 @@ I64_MAX: int = (1 << 63) - 1
 
 def checked_qty_micro_i64(val: int) -> int:
     """Validate signed 64-bit integer range for `qty_micro_i64` (P1-5)."""
+    if not is_strict_int(val):
+        raise TypeError(f"qty_micro_i64 requires strict integer, got {type(val).__name__}")
     v = int(val)
     if v < I64_MIN or v > I64_MAX:
         raise LedgerOverflowError(
-            f"qty_micro_i64 overflow: {v} outside [{I64_MIN}, {I64_MAX}]"
+            f"qty_micro_i64 overflow: {_fmt_safe_int(v)} outside [{I64_MIN}, {I64_MAX}]"
         )
     return v
 
@@ -190,13 +211,23 @@ def qty_to_micro_i64(qty: float | Decimal | str) -> int:
     """Convert signed share/contract quantity to exact qty_micro_i64 (1e-6 scale)."""
     val = _exact_decimal_scale_to_int(qty, QTY_SCALE, "qty")
     if val < I64_MIN or val > I64_MAX:
-        raise ValueError(f"qty_micro_i64 out of signed int64 range: {val}")
+        raise ValueError(f"qty_micro_i64 out of signed int64 range: {_fmt_safe_int(val)}")
     return val
 
 
 # ---------------------------------------------------------------------------
 # Exact Corporate-Action Return & Reinvestment Math (§13.2 #1)
 # ---------------------------------------------------------------------------
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
+
+
+def _require_strict_bool(val: object, name: str) -> bool:
+    if type(val) is not bool:
+        raise TypeError(f"{name} must be strict bool, got {type(val).__name__}")
+    return val
 
 
 def exact_holding_return(
@@ -228,6 +259,7 @@ def exact_holding_return(
     p1 = assert_finite_fp64(p_curr, "p_curr")
     k = assert_finite_fp64(split_ratio, "split_ratio")
     d = assert_finite_fp64(dividend_per_new_share, "dividend_per_new_share")
+    dlret_succ = _require_strict_bool(dlret_is_successive, "dlret_is_successive")
     if p0 <= 0.0:
         raise ValueError(f"p_prev must be > 0, got {p0}")
     if p1 < 0.0:
@@ -237,11 +269,26 @@ def exact_holding_return(
     if d < 0.0:
         raise ValueError(f"dividend_per_new_share must be >= 0, got {d}")
 
-    gross = k * (p1 + d) / p0
-    r_hold = gross - 1.0
+    fp0 = Fraction(p0)
+    r_frac = (Fraction(k) * (Fraction(p1) + Fraction(d)) - fp0) / fp0
     if dlret is not None:
-        return combine_ret_and_dlret(r_hold, dlret, is_successive=dlret_is_successive)
-    return 0.0 if r_hold == 0.0 else r_hold
+        dr = assert_finite_fp64(dlret, "dlret")
+        if dr < -1.0:
+            raise ValueError(f"dlret_t cannot be < -1.0, got {dr}")
+        if dlret_succ:
+            # CN-P2-01: Keep exact Fraction through (1 + r_t) * (1 + dlret) - 1 (single rounding;
+            # avoids 20k+ ULP double-rounding, sign flips, and (1e-200, 1e200, dlret=-1) overflow).
+            fdr = Fraction(dr)
+            out_frac = (Fraction(1) + r_frac) * (Fraction(1) + fdr) - Fraction(1)
+        else:
+            out_frac = r_frac
+    else:
+        out_frac = r_frac
+    try:
+        out_val = float(out_frac)
+    except OverflowError:
+        out_val = math.inf if out_frac > 0 else -math.inf
+    return 0.0 if out_val == 0.0 else out_val
 
 
 def exact_dividend_reinvestment_factor(
@@ -271,11 +318,18 @@ def combine_ret_and_dlret(
     """Combine RET and DLRET without double-counting (§13.2 #1, §16.4 B)."""
     r = assert_finite_fp64(ret_t, "ret_t")
     dr = assert_finite_fp64(dlret_t, "dlret_t")
+    succ = _require_strict_bool(is_successive, "is_successive")
     if dr < -1.0:
         raise ValueError(f"dlret_t cannot be < -1.0, got {dr}")
-    if not is_successive:
+    if not succ:
         return r
-    out = (1.0 + r) * (1.0 + dr) - 1.0
+    fr = Fraction(r)
+    fdr = Fraction(dr)
+    out_frac = fr + fdr + fr * fdr
+    try:
+        out = float(out_frac)
+    except OverflowError:
+        out = math.inf if out_frac > 0 else -math.inf
     return 0.0 if out == 0.0 else out
 
 
@@ -983,6 +1037,20 @@ def detect_and_quarantine_stale_closes(
         `dlret_valid_mask[t+1] == True`.
       - Returns `(clean_target_valid_mask, absent_reason_u8, StaleCloseAuditReport)`.
     """
+    for m_name, m_val in (
+        ("traded_mask", traded_mask),
+        ("target_valid_mask", target_valid_mask),
+        ("dlret_valid_mask", dlret_valid_mask),
+        ("target_y", target_y),
+    ):
+        if isinstance(m_val, np.ma.MaskedArray):
+            raise TypeError(
+                f"{m_name} must not be a numpy.ma.MaskedArray (masked entries forbidden)"
+            )
+    if not is_strict_int(exit_margin_sessions):
+        raise TypeError(
+            f"exit_margin_sessions must be strict int, got {type(exit_margin_sessions).__name__}"
+        )
     tr = np.asarray(traded_mask, dtype=bool)
     tv = np.asarray(target_valid_mask, dtype=bool)
     if tr.ndim != 2 or tr.shape != tv.shape:
@@ -995,6 +1063,25 @@ def detect_and_quarantine_stale_closes(
             raise ValueError(f"dlret_valid_mask shape {dl_ok.shape} != {(t_len, n_a)}")
     else:
         dl_ok = np.zeros((t_len, n_a), dtype=bool)
+
+    if t_len == 0 or n_a == 0:
+        clean_tv = np.zeros((t_len, n_a), dtype=bool)
+        absent_reason = np.full((t_len, n_a), int(LabelAbsentReason.DATA_MISSING), dtype=np.uint8)
+        report = StaleCloseAuditReport(
+            n_sessions=t_len,
+            n_equity_assets=n_a,
+            n_ever_traded=0,
+            exit_margin_sessions=int(exit_margin_sessions),
+            n_exited_margin=0,
+            n_stale_fabricated_before=0,
+            n_stale_fabricated_after=0,
+            n_exited_strict_lt_T_minus_1=0,
+            n_stale_fabricated_strict_before=0,
+            n_stale_fabricated_strict_after=0,
+            quarantined_cell_count=0,
+            sample_quarantined_tickers=(),
+        )
+        return clean_tv, absent_reason, report
 
     exit_ok = np.zeros((t_len, n_a), dtype=bool)
     if t_len > 1:
@@ -1061,11 +1148,16 @@ def audit_v14_us_modern_stale_closes_readonly(
     """
     root = Path(dataset_root)
     mod_dir = root / "store" / "US" / "modern"
-    man: dict[str, Any] = json.loads((mod_dir / "manifest.json").read_text("utf-8"))
+    man: dict[str, Any] = json.loads(
+        (mod_dir / "manifest.json").read_text("utf-8"), parse_constant=_reject_json_constant
+    )
     sessions = np.asarray(man["sessions"], dtype=np.int64).reshape(-1, 4)
     t_len = int(sessions.shape[0])
     n_eq = int(man["meta"]["splits_meta"]["n_equity_tickers"])
-    tickers: list[str] = json.loads((root / "grid" / "US" / "tickers.json").read_text("utf-8"))
+    tickers: list[str] = json.loads(
+        (root / "grid" / "US" / "tickers.json").read_text("utf-8"),
+        parse_constant=_reject_json_constant,
+    )
 
     # Scan store chunks read-only to reconstruct last traded session `lt`, `target_valid[lt]`,
     # and any persisted terminal DLRET evidence (`dlret_valid_mask`, 8A-P1-7).
@@ -1206,9 +1298,7 @@ def audit_v14_us_modern_stale_closes_readonly(
                     last_t[a_tr] = si
                     last_tv[a_tr] = tv_eq[tr_eq]
                     last_y[a_tr] = yr_eq[tr_eq]
-                    last_has_dlret[a_tr] = (
-                        obs_dl_eq[tr_eq] if obs_dl_eq is not None else False
-                    )
+                    last_has_dlret[a_tr] = obs_dl_eq[tr_eq] if obs_dl_eq is not None else False
                 else:
                     last_t[a_eq] = si
                     last_tv[a_eq] = tv_eq
@@ -1235,9 +1325,7 @@ def audit_v14_us_modern_stale_closes_readonly(
     tv_2[0] = last_tv
     dl_2 = np.zeros((2, n_eq), dtype=bool)
     dl_2[1] = last_has_dlret
-    clean_tv_2, _, rep_2 = detect_and_quarantine_stale_closes(
-        tr_2, tv_2, dlret_valid_mask=dl_2
-    )
+    clean_tv_2, _, rep_2 = detect_and_quarantine_stale_closes(tr_2, tv_2, dlret_valid_mask=dl_2)
     tv_after_quarantine = clean_tv_2[0]
     stale_m_after = unbacked_exit_m & tv_after_quarantine
     stale_1_after = unbacked_exit_1 & tv_after_quarantine
