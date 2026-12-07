@@ -254,10 +254,22 @@ def configure_dual_blackwell_fidelity(
     Usa `torch.set_float32_matmul_precision('highest')` y `fp32_precision = 'ieee'` en
     PyTorch 2.10+/2.14 garantizando 0 pérdida de precisión en `strict_fp32` / `fp32_ieee_exact`.
     """
+    from mars_titan.ops.blackwell_async_concurrency import (
+        StrictFP32ViolationError,
+        enforce_strict_ieee_fp32_knobs,
+    )
+
     eff_mode = "strict_fp32" if fp32_fidelity == "ieee" else fidelity
     if eff_mode not in FIDELITY_MODES and eff_mode not in _STRICT_FP32_ALIASES:
         raise ValueError(f"fidelity inválida {eff_mode!r}; válidas: {FIDELITY_MODES}")
     is_strict_fp32 = eff_mode in _STRICT_FP32_ALIASES
+    if not is_strict_fp32 or (
+        fp32_fidelity is not None and str(fp32_fidelity).lower() not in ("ieee", "strict_fp32")
+    ):
+        raise StrictFP32ViolationError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): fidelity={eff_mode!r} "
+            f"(fp32_fidelity={fp32_fidelity!r}) is forbidden; pure IEEE 'strict_fp32' is mandatory."
+        )
 
     resolved_profile = detect_carbon_hardware_profile(device, override_profile=profile)
     spec = CARBON_HARDWARE_PROFILES[resolved_profile]
@@ -278,47 +290,35 @@ def configure_dual_blackwell_fidelity(
         if safe_alloc and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").strip():
             os.environ["PYTORCH_CUDA_ALLOC_CONF"] = safe_alloc
 
-    matmul_mode = "ieee" if is_strict_fp32 else "tf32"
-    torch.set_float32_matmul_precision("highest" if is_strict_fp32 else "high")
-    cuda_be = getattr(torch.backends, "cuda", None)
-    matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+    # F-07: Delegate directly to 9-knob helper (zero hasattr on PyTorch 2.14 ContextProps,
+    # pins cudnn.conv + cudnn.rnn + mkldnn.* consistently to 'ieee').
+    knobs = enforce_strict_ieee_fp32_knobs()
+    used_modern_fp32_api = any(v == "ieee" for v in knobs.values())
+
     cudnn_be = getattr(torch.backends, "cudnn", None)
-    cudnn_conv = getattr(cudnn_be, "conv", None) if cudnn_be is not None else None
-
-    used_modern_fp32_api = False
-    if matmul_be is not None and hasattr(matmul_be, "fp32_precision"):
-        matmul_be.fp32_precision = matmul_mode
-        used_modern_fp32_api = True
-    elif matmul_be is not None and hasattr(matmul_be, "allow_tf32"):
-        matmul_be.allow_tf32 = not is_strict_fp32
-
-    if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
-        cudnn_conv.fp32_precision = matmul_mode
-    elif cudnn_be is not None and hasattr(cudnn_be, "allow_tf32") and not used_modern_fp32_api:
-        cudnn_be.allow_tf32 = not is_strict_fp32
-
     if deterministic and cudnn_be is not None:
         cudnn_be.deterministic = True
         cudnn_be.benchmark = False
 
     det_enabled = False
-    if deterministic and is_strict_fp32 and hasattr(torch, "use_deterministic_algorithms"):
+    if deterministic and callable(getattr(torch, "use_deterministic_algorithms", None)):
         torch.use_deterministic_algorithms(True, warn_only=True)
         det_enabled = True
 
     return {
         "profile": resolved_profile,
         "spec": asdict(spec),
-        "fidelity": eff_mode,
-        "fp32_fidelity": matmul_mode,
-        "matmul_fp32_precision": matmul_mode,
-        "dtype": "float32" if eff_mode != "bf16_amp_fp32_master" else "bfloat16",
-        "autocast": eff_mode == "bf16_amp_fp32_master",
-        "allow_tf32": not is_strict_fp32,
+        "fidelity": "strict_fp32",
+        "fp32_fidelity": "ieee",
+        "matmul_fp32_precision": "ieee",
+        "dtype": "float32",
+        "autocast": False,
+        "allow_tf32": False,
         "used_modern_fp32_api": used_modern_fp32_api,
         "allocator_conf": safe_alloc,
         "deterministic": det_enabled,
         "triton_available": _HAS_TRITON,
+        "fp32_knobs": knobs,
     }
 
 
@@ -333,6 +333,8 @@ class DualBlackwellHardwareDispatcher:
         fp32_fidelity: str = "ieee",
         device: torch.device | str | None = None,
     ) -> None:
+        from mars_titan.ops.blackwell_async_concurrency import StrictFP32ViolationError
+
         eff_mode = (
             fidelity
             if fidelity in ("tf32_tensorcore", "bf16_amp_fp32_master")
@@ -342,13 +344,21 @@ class DualBlackwellHardwareDispatcher:
         )
         if eff_mode not in FIDELITY_MODES and eff_mode not in _STRICT_FP32_ALIASES:
             raise ValueError(f"fidelity inválida {fidelity!r}; válidas: {FIDELITY_MODES}")
+        if eff_mode not in _STRICT_FP32_ALIASES or str(fp32_fidelity).lower() not in (
+            "ieee",
+            "strict_fp32",
+        ):
+            raise StrictFP32ViolationError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): fidelity={eff_mode!r} "
+                f"(fp32_fidelity={fp32_fidelity!r}) is forbidden; pure IEEE 'strict_fp32' only."
+            )
         self.profile_name = detect_carbon_hardware_profile(device, override_profile=profile)
         self.spec = CARBON_HARDWARE_PROFILES[self.profile_name]
-        self.fidelity = eff_mode
-        self.fp32_fidelity = "ieee" if eff_mode in _STRICT_FP32_ALIASES else "tf32"
+        self.fidelity = "strict_fp32"
+        self.fp32_fidelity = "ieee"
         self.default_dtype = torch.float32
-        self.autocast_enabled = eff_mode == "bf16_amp_fp32_master"
-        self.allow_tf32 = eff_mode not in _STRICT_FP32_ALIASES
+        self.autocast_enabled = False
+        self.allow_tf32 = False
 
     @property
     def is_gb10(self) -> bool:
@@ -2110,6 +2120,8 @@ def fused_associative_delta_scan(
     compensated: bool = True,
     use_triton: bool = True,
     profile: str | None = None,
+    yaad_delta: float | torch.Tensor | None = None,
+    use_v15_k5: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Recurrencia asociativa fast-weight con regla delta fusionada en SRAM/registros.
 
@@ -2118,6 +2130,8 @@ def fused_associative_delta_scan(
         `o_t = S_t^T q_t`
     con acumulación compensada Neumaier en FP32/FP64 y aislamiento estricto de pasos
     enmascarados (`valid_mask[b, t] == False` -> `S_t = S_{t-1}`, `o_t = 0`).
+    When `use_v15_k5=True` (or `yaad_delta is not None`), routes directly through the certified
+    `K5-DELTANET` entrypoint `fused_gated_deltanet_yaad_fp32` (`#2638` Table 2).
     """
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError(
@@ -2136,6 +2150,66 @@ def fused_associative_delta_scan(
         raise ValueError(f"initial_state {initial_state.shape} inválido")
     if valid_mask is not None and valid_mask.shape != (bsz, seq_len):
         raise ValueError(f"valid_mask {valid_mask.shape} debe tener forma {(bsz, seq_len)}")
+
+    if (use_v15_k5 or yaad_delta is not None) and q.dtype == torch.float32:
+        from mars_titan.v15.kernels.triton_v15_geometry_kernels import (
+            fused_gated_deltanet_yaad_fp32,
+            gated_deltanet_yaad_fp64_reference,
+        )
+
+        # Mask padded steps identically (`S_t = S_{t-1}` => decay=1, write=0; `o_t = 0`)
+        a_dec = 1.0 - alpha
+        b_eff = beta
+        if valid_mask is not None:
+            vm3 = valid_mask.to(device=q.device, dtype=torch.bool).unsqueeze(-1)
+            a_dec = torch.where(vm3, a_dec, torch.ones_like(a_dec))
+            b_eff = torch.where(vm3, b_eff, torch.zeros_like(b_eff))
+        q_h = q.transpose(1, 2).contiguous()
+        k_h = k.transpose(1, 2).contiguous()
+        v_h = v.transpose(1, 2).contiguous()
+        a_h = a_dec.transpose(1, 2).contiguous()
+        b_h = b_eff.transpose(1, 2).contiguous()
+        s0_h = initial_state.transpose(-1, -2).contiguous() if initial_state is not None else None
+        yd_h = (
+            yaad_delta.transpose(1, 2).contiguous()
+            if (isinstance(yaad_delta, torch.Tensor) and yaad_delta.ndim == 3)
+            else yaad_delta
+        )
+        is_cap = q.is_cuda and torch.cuda.is_current_stream_capturing()
+        try:
+            o_h, sf_h = fused_gated_deltanet_yaad_fp32(
+                q_h,
+                k_h,
+                v_h,
+                a_h,
+                b_h,
+                initial_state=s0_h,
+                yaad_delta=yd_h,
+                normalize_k=False,
+                check_finite=not is_cap,
+            )
+        except RuntimeError as exc:
+            if q.is_cuda or not ("cudnn." in str(exc) and "tf32" in str(exc)):
+                raise
+            o64, sf64 = gated_deltanet_yaad_fp64_reference(
+                q_h,
+                k_h,
+                v_h,
+                a_h,
+                b_h,
+                initial_state=s0_h,
+                yaad_delta=yd_h,
+                normalize_k=False,
+            )
+            o_h, sf_h = o64.to(dtype=torch.float32), sf64.to(dtype=torch.float32)
+        out_bt = o_h.transpose(1, 2).contiguous()
+        if valid_mask is not None:
+            out_bt = torch.where(
+                valid_mask.to(device=q.device, dtype=torch.bool).view(bsz, seq_len, 1, 1),
+                out_bt,
+                torch.zeros_like(out_bt),
+            )
+        return out_bt, sf_h.transpose(-1, -2).contiguous()
 
     prof_code = "AUTO" if profile is None else str(profile)
     need_grad = torch.is_grad_enabled() and any(

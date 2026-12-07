@@ -93,8 +93,31 @@ def _inv_softplus(value: float) -> float:
 
 
 def _stable_calc_dtype(dtype: torch.dtype) -> torch.dtype:
-    """Promociona FP16/BF16 a FP32 para álgebra lineal/logsumexp y preserva FP32/FP64."""
-    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    """Rechaza todo dtype fuera de IEEE FP32/FP64 bajo política #1934 (F-20)."""
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in cognitive_core (only float32/float64 allowed)"
+        )
+    return dtype
+
+
+def _check_optional_fp32(*items: object) -> None:
+    """Rechaza cualquier tensor flotante sub-FP32 o complejo en entradas o `state` (#1934)."""
+    stack: list[object] = list(items)
+    while stack:
+        obj = stack.pop()
+        if obj is None:
+            continue
+        if isinstance(obj, torch.Tensor):
+            if obj.is_complex() or (
+                obj.is_floating_point() and obj.dtype not in (torch.float32, torch.float64)
+            ):
+                _stable_calc_dtype(obj.dtype)
+        elif isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(obj)
 
 
 def _make_scalar_tool_mlp(
@@ -310,8 +333,10 @@ class ContextEngineerGPU(nn.Module):
 
         phys = physics_emb.to(device=device, dtype=dtype)
         ctx = high_snr_context.to(device=device, dtype=dtype)
-        ctx_n = self.ctx_norm(ctx)
-        phys_n = self.phys_norm(phys)
+        from .mor_loom_pc import _safe_layernorm_fp64
+
+        ctx_n = _safe_layernorm_fp64(self.ctx_norm, ctx)
+        phys_n = _safe_layernorm_fp64(self.phys_norm, phys)
 
         if modality_age is None:
             age = torch.zeros_like(mask)
@@ -603,6 +628,7 @@ class DifferentiableQuantToolbox(nn.Module):
 
     def estimate_hypothesis(self, h: torch.Tensor) -> dict[str, torch.Tensor]:
         """Construye una hipótesis diferenciable compacta `(ret, alpha, vol, epist)` desde `h`."""
+        _stable_calc_dtype(h.dtype)
         n_assets = h.shape[0]
         raw = self.probe_head(self.probe_norm(h)).view(n_assets, self.n_h, 3)
         ret = raw[..., 0]
@@ -692,7 +718,8 @@ class DifferentiableQuantToolbox(nn.Module):
         exp_c_s: torch.Tensor | None = None
         exp_z: torch.Tensor | None = None
         if has_exp:
-            assert exposures is not None
+            if not (exposures is not None):
+                raise RuntimeError("Invariant violation: exposures is not None")
             exp_s = torch.nan_to_num(
                 exposures.detach().to(device=device, dtype=calc_dtype),
                 nan=0.0,
@@ -716,7 +743,8 @@ class DifferentiableQuantToolbox(nn.Module):
         if exp_z is not None:
             decomp_cols.append(exp_z)
         if has_rmt:
-            assert rmt_loadings is not None
+            if not (rmt_loadings is not None):
+                raise RuntimeError("Invariant violation: rmt_loadings is not None")
             rmt_s = torch.nan_to_num(
                 rmt_loadings.detach().to(device=device, dtype=calc_dtype),
                 nan=0.0,
@@ -760,6 +788,7 @@ class DifferentiableQuantToolbox(nn.Module):
     ) -> torch.Tensor | None:
         """Proyección determinista equivariante de `[exposures, rmt_loadings]` en `R^D` para T1."""
         calc_dtype = _stable_calc_dtype(dtype)
+        _check_optional_fp32(exposures, rmt_loadings)
         b_n: torch.Tensor | None = (
             factor_cache.get("decomp_b_n") if factor_cache is not None else None
         )
@@ -821,6 +850,7 @@ class DifferentiableQuantToolbox(nn.Module):
         factor_cache: dict[str, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 0: proyección ortogonal exacta en GPU con recorte robusto `±6*MAD` pre-OLS."""
+        _check_optional_fp32(h, exposures, rmt_loadings)
         n_assets = h.shape[0]
         device, dtype = h.device, h.dtype
         solve_dtype = _stable_calc_dtype(dtype)
@@ -873,6 +903,13 @@ class DifferentiableQuantToolbox(nn.Module):
         fallback_ood: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 1: delega en `hrr_memory.retrieve` enlazando `regime_key` y `sector_key`."""
+        _stable_calc_dtype(h.dtype)
+        if fallback_ood is not None:
+            _stable_calc_dtype(fallback_ood.dtype)
+        if regime_key is not None:
+            _stable_calc_dtype(regime_key.dtype)
+        if sector_key is not None:
+            _stable_calc_dtype(sector_key.dtype)
         n_assets = h.shape[0]
         device, dtype = h.device, h.dtype
         if hrr_memory is None:
@@ -901,6 +938,7 @@ class DifferentiableQuantToolbox(nn.Module):
         return_peer_disp: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Tool 2: propagación transversal `O(N*K)` + radar de dispersión de pares `peer_disp`."""
+        _check_optional_fp32(h, rmt_loadings)
         hg = hypergraph if hypergraph is not None else self.hypergraph
         out = h
         calc_dtype = _stable_calc_dtype(h.dtype)
@@ -942,11 +980,21 @@ class DifferentiableQuantToolbox(nn.Module):
         ood_energy: torch.Tensor | None = None,
         factor_cache: dict[str, torch.Tensor | None] | None = None,
         horizon_mask: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 3: invariantes financieros estructurales respetando `horizon_mask` (P0-4)."""
         ret = pred_k["pred_return"]
         alpha = pred_k["alpha"]
         vol = pred_k["vol_pred"]
+        _stable_calc_dtype(ret.dtype)
+        _stable_calc_dtype(alpha.dtype)
+        _stable_calc_dtype(vol.dtype)
+        if isinstance(pred_k.get("quantiles"), torch.Tensor):
+            _stable_calc_dtype(pred_k["quantiles"].dtype)
+        if exposures is not None:
+            _stable_calc_dtype(exposures.dtype)
+        if ood_energy is not None:
+            _stable_calc_dtype(ood_energy.dtype)
         n_assets, n_h = ret.shape
         device, dtype = ret.device, ret.dtype
 
@@ -993,27 +1041,73 @@ class DifferentiableQuantToolbox(nn.Module):
 
         # 3) Desviación transversal media-cero + penalización de ortogonalidad factorial
         a0 = alpha[:, 0]
-        cs_mean = a0.mean()
-        cs_dev = a0 - cs_mean
-        mean_pen = cs_mean.pow(2).expand(n_assets)
-        exp_z_cached = factor_cache.get("exp_z") if factor_cache is not None else None
-        if exp_z_cached is not None and n_assets > 1:
-            b_n = exp_z_cached.to(dtype=dtype)
-            fac_proj = (b_n.T @ a0) / float(max(n_assets, 1))
-            fac_pen = (fac_proj**2).mean().expand(n_assets)
-        elif (
-            factor_cache is None
-            and exposures is not None
-            and exposures.shape[-1] > 0
-            and n_assets > 1
-        ):
-            b = exposures.to(device=device, dtype=dtype)
-            b_c = b - b.mean(dim=0, keepdim=True)
-            b_n = b_c / b_c.std(dim=0, unbiased=True, keepdim=True).clamp_min(1e-4)
-            fac_proj = (b_n.T @ a0) / float(max(n_assets, 1))
-            fac_pen = (fac_proj**2).mean().expand(n_assets)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            vp_f = valid_p.to(dtype=torch.float64)
+            a0_64 = torch.where(valid_p, a0.to(dtype=torch.float64), torch.zeros_like(vp_f))
+            cnt_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            cnt_b.scatter_add_(0, p_safe_b, vp_f)
+            asum_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            asum_b.scatter_add_(0, p_safe_b, a0_64)
+            amean_b = asum_b / cnt_b.clamp_min(1.0)
+            cs_mean_i = amean_b.index_select(0, p_safe_b)
+            cs_dev = torch.where(valid_p, a0_64 - cs_mean_i, torch.zeros_like(vp_f)).to(dtype=dtype)
+            mean_pen = torch.where(valid_p, cs_mean_i.pow(2), torch.zeros_like(vp_f)).to(
+                dtype=dtype
+            )
+            if exposures is not None and exposures.shape[-1] > 0:
+                b64 = exposures.to(device=device, dtype=torch.float64)
+                k_f = int(b64.shape[-1])
+                b64_v = torch.where(valid_p.unsqueeze(-1), b64, torch.zeros_like(b64))
+                idx_bk = p_safe_b.unsqueeze(-1).expand(n_assets, k_f)
+                bsum_b = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bsum_b.scatter_add_(0, idx_bk, b64_v)
+                bmean_b = bsum_b / cnt_b.unsqueeze(-1).clamp_min(1.0)
+                bc = torch.where(
+                    valid_p.unsqueeze(-1), b64_v - bmean_b.index_select(0, p_safe_b), 0.0
+                )
+                bss_b = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bss_b.scatter_add_(0, idx_bk, bc.pow(2))
+                bvar_b = bss_b / (cnt_b.unsqueeze(-1) - 1.0).clamp_min(1.0)
+                bstd_b = torch.sqrt(bvar_b.clamp_min(1e-8))
+                bn = bc / bstd_b.index_select(0, p_safe_b)
+                fsum_b = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                fsum_b.scatter_add_(0, idx_bk, bn * a0_64.unsqueeze(-1))
+                fproj_b = fsum_b / cnt_b.unsqueeze(-1).clamp_min(1.0)
+                fpen_b = torch.where(
+                    cnt_b > 1.0,
+                    fproj_b.pow(2).mean(dim=-1),
+                    torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64),
+                )
+                fac_pen = torch.where(
+                    valid_p, fpen_b.index_select(0, p_safe_b), torch.zeros_like(vp_f)
+                ).to(dtype=dtype)
+            else:
+                fac_pen = torch.zeros(n_assets, device=device, dtype=dtype)
         else:
-            fac_pen = torch.zeros(n_assets, device=device, dtype=dtype)
+            cs_mean = a0.mean()
+            cs_dev = a0 - cs_mean
+            mean_pen = cs_mean.pow(2).expand(n_assets)
+            exp_z_cached = factor_cache.get("exp_z") if factor_cache is not None else None
+            if exp_z_cached is not None and n_assets > 1:
+                b_n = exp_z_cached.to(dtype=dtype)
+                fac_proj = (b_n.T @ a0) / float(max(n_assets, 1))
+                fac_pen = (fac_proj**2).mean().expand(n_assets)
+            elif (
+                factor_cache is None
+                and exposures is not None
+                and exposures.shape[-1] > 0
+                and n_assets > 1
+            ):
+                b = exposures.to(device=device, dtype=dtype)
+                b_c = b - b.mean(dim=0, keepdim=True)
+                b_n = b_c / b_c.std(dim=0, unbiased=True, keepdim=True).clamp_min(1e-4)
+                fac_proj = (b_n.T @ a0) / float(max(n_assets, 1))
+                fac_pen = (fac_proj**2).mean().expand(n_assets)
+            else:
+                fac_pen = torch.zeros(n_assets, device=device, dtype=dtype)
         e_cs = mean_pen + fac_pen
 
         # 4) Anclaje epistémico OOD
@@ -1050,6 +1144,7 @@ class DifferentiableQuantToolbox(nn.Module):
         factor_cache: dict[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
         """Tool 4: FISTA `P+` 1.9ms Triton fast path (`aux_req_grad==False` garantizado, P0-5)."""
+        _check_optional_fp32(mu, vol, exposures, w_prev, liq_pct)
         layer = self.portfolio_layer
         n_assets = mu.shape[0]
         device, dtype = mu.device, mu.dtype
@@ -1170,6 +1265,15 @@ class DifferentiableQuantToolbox(nn.Module):
         alpha0 = pred_k["alpha"][:, 0]
         vol0 = pred_k["vol_pred"][:, 0]
         epist0 = pred_k["epistemic_error"][:, 0]
+        _stable_calc_dtype(mu.dtype)
+        _stable_calc_dtype(alpha0.dtype)
+        _stable_calc_dtype(vol0.dtype)
+        _stable_calc_dtype(epist0.dtype)
+        if isinstance(pred_k.get("quantiles"), torch.Tensor):
+            _stable_calc_dtype(pred_k["quantiles"].dtype)
+        for _aux_t in (ood_energy, structural_energy, conflict_score, cf_energy):
+            if _aux_t is not None:
+                _stable_calc_dtype(_aux_t.dtype)
         device, dtype = mu.device, mu.dtype
 
         disagree = (mu - alpha0).abs()
@@ -1250,6 +1354,7 @@ class DifferentiableQuantToolbox(nn.Module):
         fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 6 (`v2_10tools`): rangos gaussianos promediados + MAD/Huber + terciles liquidez."""
+        _check_optional_fp32(alpha0, vol0, liq_pct)
         n_assets = alpha0.shape[0]
         device, dtype = alpha0.device, alpha0.dtype
         if n_assets <= 1:
@@ -1479,10 +1584,14 @@ class DifferentiableQuantToolbox(nn.Module):
         modality_age: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Tool 7 (`v2_10tools`): conflicto cross-modal izado 1 vez por sesión (0 syncs)."""
-        assert self.t7_age_rate_raw is not None
-        assert self.t7_mod_prec is not None
-        assert self.t7_dir_proj is not None
-        assert self.t7_vote_head is not None
+        if not (self.t7_age_rate_raw is not None):
+            raise RuntimeError("Invariant violation: self.t7_age_rate_raw is not None")
+        if not (self.t7_mod_prec is not None):
+            raise RuntimeError("Invariant violation: self.t7_mod_prec is not None")
+        if not (self.t7_dir_proj is not None):
+            raise RuntimeError("Invariant violation: self.t7_dir_proj is not None")
+        if not (self.t7_vote_head is not None):
+            raise RuntimeError("Invariant violation: self.t7_vote_head is not None")
 
         n_assets, n_mod, _ = mod_tokens.shape
         device, dtype = mod_tokens.device, mod_tokens.dtype
@@ -1708,20 +1817,35 @@ class DifferentiableQuantToolbox(nn.Module):
         Opera directamente sobre `cognitive_notes [8, D]` (slots `0..3` persistentes entre sesiones
         con tasa conservadora; slots `4..7` borrador intra-sesión; sin banco duplicado).
         """
-        assert self.t9_h_norm is not None
-        assert self.t9_note_norm is not None
-        assert self.t9_slot_queries is not None
-        assert self.t9_write_q is not None
-        assert self.t9_write_k is not None
-        assert self.t9_write_v is not None
-        assert self.t9_write_norm is not None
-        assert self.t9_nov_gamma is not None
-        assert self.t9_nov_bias is not None
-        assert self.t9_out_norm is not None
-        assert self.t9_read_q is not None
-        assert self.t9_read_k is not None
-        assert self.t9_read_v is not None
-        assert self.tool9_proj is not None
+        _check_optional_fp32(h, notes, urgency)
+        if not (self.t9_h_norm is not None):
+            raise RuntimeError("Invariant violation: self.t9_h_norm is not None")
+        if not (self.t9_note_norm is not None):
+            raise RuntimeError("Invariant violation: self.t9_note_norm is not None")
+        if not (self.t9_slot_queries is not None):
+            raise RuntimeError("Invariant violation: self.t9_slot_queries is not None")
+        if not (self.t9_write_q is not None):
+            raise RuntimeError("Invariant violation: self.t9_write_q is not None")
+        if not (self.t9_write_k is not None):
+            raise RuntimeError("Invariant violation: self.t9_write_k is not None")
+        if not (self.t9_write_v is not None):
+            raise RuntimeError("Invariant violation: self.t9_write_v is not None")
+        if not (self.t9_write_norm is not None):
+            raise RuntimeError("Invariant violation: self.t9_write_norm is not None")
+        if not (self.t9_nov_gamma is not None):
+            raise RuntimeError("Invariant violation: self.t9_nov_gamma is not None")
+        if not (self.t9_nov_bias is not None):
+            raise RuntimeError("Invariant violation: self.t9_nov_bias is not None")
+        if not (self.t9_out_norm is not None):
+            raise RuntimeError("Invariant violation: self.t9_out_norm is not None")
+        if not (self.t9_read_q is not None):
+            raise RuntimeError("Invariant violation: self.t9_read_q is not None")
+        if not (self.t9_read_k is not None):
+            raise RuntimeError("Invariant violation: self.t9_read_k is not None")
+        if not (self.t9_read_v is not None):
+            raise RuntimeError("Invariant violation: self.t9_read_v is not None")
+        if not (self.tool9_proj is not None):
+            raise RuntimeError("Invariant violation: self.tool9_proj is not None")
 
         device, dtype = h.device, h.dtype
         calc_dtype = _stable_calc_dtype(dtype)
@@ -1948,8 +2072,12 @@ class DifferentiableQuantToolbox(nn.Module):
                 hyp, ood_energy=ood_eff, structural_energy=e_struct
             )
             t5 = self.tool5_proj(risk_feats)
+            from .mor_loom_pc import _safe_layernorm_fp64
+
             raw_tools = (t0, t1, t2, t3, t4, t5)
-            normed = [self.tool_norms[i](ti) for i, ti in enumerate(raw_tools)]
+            normed = [
+                _safe_layernorm_fp64(self.tool_norms[i], ti) for i, ti in enumerate(raw_tools)
+            ]
             stacked = torch.stack(normed, dim=1)  # [N, 6, D]
             aux: dict[str, torch.Tensor] = dict(
                 ood_energy=ood_eff,
@@ -1966,10 +2094,14 @@ class DifferentiableQuantToolbox(nn.Module):
             return stacked, aux
 
         # --- Herramientas ortogonales v2 (T6, T7, T8, T9) ---
-        assert self.tool6_proj is not None
-        assert self.tool7_proj is not None
-        assert self.cf_sim is not None
-        assert self.tool8_proj is not None
+        if not (self.tool6_proj is not None):
+            raise RuntimeError("Invariant violation: self.tool6_proj is not None")
+        if not (self.tool7_proj is not None):
+            raise RuntimeError("Invariant violation: self.tool7_proj is not None")
+        if not (self.cf_sim is not None):
+            raise RuntimeError("Invariant violation: self.cf_sim is not None")
+        if not (self.tool8_proj is not None):
+            raise RuntimeError("Invariant violation: self.tool8_proj is not None")
 
         # Tool 6: calibrador de rangos transversales (gaussian_rank_features + MAD/Huber/liquidez)
         rank_feats, outlier_mag = self.calibrate_cross_sectional_ranks(
@@ -2033,8 +2165,12 @@ class DifferentiableQuantToolbox(nn.Module):
             h, notes_in, urgency=urgency
         )
 
+        from .mor_loom_pc import _safe_layernorm_fp64
+
         raw_tools_v2 = (t0, t1, t2, t3, t4, t5, t6, t7, t8, t9)
-        normed_v2 = [self.tool_norms[i](ti) for i, ti in enumerate(raw_tools_v2)]
+        normed_v2 = [
+            _safe_layernorm_fp64(self.tool_norms[i], ti) for i, ti in enumerate(raw_tools_v2)
+        ]
         stacked_v2 = torch.stack(normed_v2, dim=1)  # [N, 10, D]
         aux_v2: dict[str, torch.Tensor] = dict(
             ood_energy=ood_eff,
@@ -2080,6 +2216,7 @@ class ToolRouter(nn.Module):
         use_phase_prior: bool = False,
         anneal_temperature: bool = False,
         anneal_total_steps: int = 2000,
+        use_per_asset_rms_query: bool = False,
     ) -> None:
         super().__init__()
         if mode not in TOOL_ROUTER_MODES:
@@ -2103,6 +2240,7 @@ class ToolRouter(nn.Module):
         self.use_phase_prior = bool(use_phase_prior)
         self.anneal_temperature = bool(anneal_temperature)
         self.anneal_total_steps = max(1, int(anneal_total_steps))
+        self.use_per_asset_rms_query = bool(use_per_asset_rms_query)
 
         if self.anneal_temperature:
             if self.mode == "sparsemax":
@@ -2121,7 +2259,8 @@ class ToolRouter(nn.Module):
         self.step_proj = nn.Linear(self.step_emb_dim, router_dim)
 
         if self.closed_loop:
-            assert hidden_dim is not None
+            if hidden_dim is None:
+                raise ValueError("hidden_dim must be provided when closed_loop=True")
             self.h_summary_proj: nn.Sequential | None = nn.Sequential(
                 nn.LayerNorm(hidden_dim),
                 nn.Linear(hidden_dim, 16),
@@ -2200,6 +2339,11 @@ class ToolRouter(nn.Module):
         """Devuelve pesos de herramientas `[N, n_tools]` y entropía por activo `[N]`."""
         n_assets = high_snr_context.shape[0]
         device, dtype = high_snr_context.device, high_snr_context.dtype
+        calc_dtype = _stable_calc_dtype(dtype)
+        if h_state is not None:
+            _stable_calc_dtype(h_state.dtype)
+        if prev_diagnostics is not None:
+            _stable_calc_dtype(prev_diagnostics.dtype)
 
         if self.mode == "no_tools":
             weights = torch.zeros((n_assets, self.n_tools), device=device, dtype=dtype)
@@ -2207,7 +2351,6 @@ class ToolRouter(nn.Module):
             return weights, ent
 
         if self.mode == "uniform":
-            calc_dtype = _stable_calc_dtype(dtype)
             weights_c = torch.full(
                 (n_assets, self.n_tools),
                 1.0 / float(self.n_tools),
@@ -2217,17 +2360,33 @@ class ToolRouter(nn.Module):
             ent = -(weights_c * torch.log(weights_c.clamp_min(1e-8))).sum(dim=-1)
             return weights_c.to(dtype=dtype), ent.to(dtype=dtype)
 
-        calc_dtype = _stable_calc_dtype(dtype)
         clamped_idx = min(max(int(step_idx), 0), self.max_steps - 1)
         step_e = self.get_step_embedding(clamped_idx, dtype=dtype)
-        h_ctx = self.ctx_proj(self.ctx_norm(high_snr_context))
+        from .mor_loom_pc import _safe_layernorm_fp64
+
+        h_ctx_in = high_snr_context
+        if self.use_per_asset_rms_query:
+            _ctx_c = high_snr_context.to(dtype=torch.float64)
+            _ctx_sc = _ctx_c.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+            _ctx_s = _ctx_c / _ctx_sc
+            _ctx_rms = torch.sqrt(_ctx_s.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+            h_ctx_in = (_ctx_s / _ctx_rms).to(dtype=dtype)
+        h_ctx = self.ctx_proj(_safe_layernorm_fp64(self.ctx_norm, h_ctx_in))
         h_feat = h_ctx + self.step_proj(step_e).unsqueeze(0)
 
         if self.closed_loop and self.h_summary_proj is not None and self.diag_proj is not None:
             if h_state is not None:
-                h_feat = h_feat + self.h_summary_proj(h_state.to(device=device, dtype=dtype))
+                _hs_in = h_state.to(device=device, dtype=dtype)
+                if self.use_per_asset_rms_query:
+                    _hs_c = _hs_in.to(dtype=torch.float64)
+                    _hs_sc = _hs_c.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+                    _hs_s = _hs_c / _hs_sc
+                    _hs_rms = torch.sqrt(_hs_s.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+                    _hs_in = (_hs_s / _hs_rms).to(dtype=dtype)
+                h_feat = h_feat + self.h_summary_proj(_hs_in)
             else:
-                assert self.hidden_dim is not None
+                if self.hidden_dim is None:
+                    raise RuntimeError("ToolRouter.hidden_dim is None while closed_loop=True")
                 h_feat = h_feat + self.h_summary_proj(
                     torch.zeros((n_assets, self.hidden_dim), device=device, dtype=dtype)
                 )
@@ -2304,9 +2463,22 @@ class AdaptiveHaltGate(nn.Module):
         difficulty: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Devuelve la probabilidad condicional de parada `lambda_k in (0, 1)` de forma `[N]`."""
+        for _ht in (
+            h,
+            delta_norm,
+            consistency_energy,
+            worsened_energy,
+            high_snr_context,
+            step_embedding,
+            difficulty,
+        ):
+            if _ht is not None:
+                _stable_calc_dtype(_ht.dtype)
         n_assets = h.shape[0]
         device, dtype = h.device, h.dtype
-        ctx_n = self.ctx_norm(high_snr_context.to(device=device, dtype=dtype))
+        from .mor_loom_pc import _safe_layernorm_fp64
+
+        ctx_n = _safe_layernorm_fp64(self.ctx_norm, high_snr_context.to(device=device, dtype=dtype))
         step_exp = step_embedding.to(device=device, dtype=dtype).unsqueeze(0).expand(n_assets, -1)
         scalars = torch.stack(
             [
@@ -2786,6 +2958,26 @@ class TitansCognitiveCore(nn.Module):
         v15_factor_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, object]]:
         """Ejecuta `1..thinking_steps` iteraciones con parada adaptativa y consistencia monótona."""
+        _check_optional_fp32(
+            x0,
+            high_snr_context,
+            mod_tokens,
+            modality_mask,
+            physics_emb,
+            modality_age,
+            prev_notes,
+            state,
+            pruned_context_ratio,
+            exposures,
+            rmt_loadings,
+            probe_targets,
+            w_prev,
+            regime_key,
+            sector_key,
+            ood_energy,
+            horizon_mask,
+            v15_factors,
+        )
         v15_active = (
             v15_coupling is not None
             and bool(getattr(v15_coupling, "enabled", False))
@@ -3125,7 +3317,8 @@ class TitansCognitiveCore(nn.Module):
                     accept_k = torch.where(frozen, torch.zeros_like(accept_k), accept_k)
 
                 # Reutilizar `pred_cand` (combinado por `accept_k`) -> reduce `head()` a K+1!
-                assert pred_cur is not None
+                if not (pred_cur is not None):
+                    raise RuntimeError("Invariant violation: pred_cur is not None")
                 pred_eff = _blend_head_predictions(pred_cand, pred_cur, accept_k)
                 step_predictions.append(pred_eff)
                 pred_cur = pred_eff
@@ -3180,7 +3373,8 @@ class TitansCognitiveCore(nn.Module):
 
         halting_dist = torch.stack(halt_probs_per_step, dim=-1)  # [N, K]
         hd_c = halting_dist.to(dtype=calc_dtype)
-        assert rho_0 is not None
+        if not (rho_0 is not None):
+            raise RuntimeError("Invariant violation: rho_0 is not None")
 
         if self.is_v2:
             # Prior geométrico adaptado por activo según dificultad desacoplada rho_{i,0}

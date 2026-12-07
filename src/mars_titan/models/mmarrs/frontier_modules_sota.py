@@ -195,7 +195,10 @@ def align_by_asset_ids(
     v_sorted = prev_values[sort_idx]
     pos = torch.searchsorted(p_sorted, c_ids)
     pos_safe = pos.clamp(max=p_sorted.shape[0] - 1)
-    matched = (pos < p_sorted.shape[0]) & (p_sorted[pos_safe] == c_ids)
+    # F-04: Reject negative padding sentinels (e.g. PADDING_ASSET_UID = -1) & >= _ASSET_ID_SENTINEL.
+    _sentinel_id = (1 << 62) - 1
+    c_real = (c_ids >= 0) & (c_ids < _sentinel_id)
+    matched = c_real & (pos < p_sorted.shape[0]) & (p_sorted[pos_safe] == c_ids)
     gathered = v_sorted[pos_safe]
     m_view = matched if gathered.ndim == 1 else matched.unsqueeze(-1)
     aligned = torch.where(m_view, gathered, torch.zeros_like(gathered))
@@ -260,6 +263,7 @@ class PolarAlphaHead(nn.Module):
         asset_mask: torch.Tensor | None = None,
         systemic_bias: torch.Tensor | None = None,
         include_systemic_bias: bool = False,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute `(u, alpha_cal, alpha_cal_for_cal, alpha_cal_for_pplus, gamma, sigma_det)`."""
         if raw_alpha.ndim not in (1, 2):
@@ -285,19 +289,52 @@ class PolarAlphaHead(nn.Module):
                 valid = valid & am[:, :n_h].expand(n_assets, n_h)
 
             zeros = torch.zeros_like(x_c)
-            valid_f = valid.to(dtype=calc_dt)
-            v_cnt = valid_f.sum(dim=0, keepdim=True)
-            v_cnt_safe = v_cnt.clamp_min(1.0)
-
-            # Two-pass cross-sectional unit normalization (exact scale invariance, N=1/const safe)
-            x_clean = torch.where(valid, x_c, zeros)
-            mean = x_clean.sum(dim=0, keepdim=True) / v_cnt_safe
-            centered = torch.where(valid, x_clean - mean, zeros)
-            var = centered.pow(2).sum(dim=0, keepdim=True) / v_cnt_safe
             eps_sq = self.eps * self.eps
-            has_var = (var > eps_sq) & (v_cnt >= 1.5)
-            safe_var = torch.where(has_var, var, torch.ones_like(var))
-            u_c = torch.where(valid & has_var, centered / torch.sqrt(safe_var), zeros)
+            p_safe_b: torch.Tensor | None = None
+            idx_nh_b: torch.Tensor | None = None
+            cnt_bh_safe: torch.Tensor | None = None
+            n_buckets = 128
+
+            if fm8_partition_ids is not None:
+                from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+                n_buckets = _FM8_NUM_BUCKETS
+                _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+                valid = valid & valid_p.unsqueeze(-1)
+                idx_nh_b = p_safe_b.unsqueeze(-1).expand(n_assets, n_h)
+                zeros64 = torch.zeros((n_assets, n_h), device=device, dtype=torch.float64)
+                x64 = torch.where(valid, x_c.to(dtype=torch.float64), zeros64)
+                wf64 = valid.to(dtype=torch.float64)
+                cnt_bh = torch.zeros((n_buckets, n_h), device=device, dtype=torch.float64)
+                sum_bh = torch.zeros((n_buckets, n_h), device=device, dtype=torch.float64)
+                cnt_bh.scatter_add_(0, idx_nh_b, wf64)
+                sum_bh.scatter_add_(0, idx_nh_b, x64)
+                cnt_bh_safe = cnt_bh.clamp_min(1.0)
+                mean_row = (sum_bh / cnt_bh_safe)[p_safe_b]
+                cent64 = torch.where(valid, x64 - mean_row, zeros64)
+                ssq_bh = torch.zeros((n_buckets, n_h), device=device, dtype=torch.float64)
+                ssq_bh.scatter_add_(0, idx_nh_b, cent64 * cent64)
+                var_bh = ssq_bh / cnt_bh_safe
+                has_var_bh = (var_bh > eps_sq) & (cnt_bh >= 1.5)
+                safe_var_bh = torch.where(has_var_bh, var_bh, torch.ones_like(var_bh))
+                std_row = torch.sqrt(safe_var_bh)[p_safe_b]
+                has_var_row = has_var_bh[p_safe_b]
+                u_c = torch.where(valid & has_var_row, (cent64 / std_row).to(dtype=calc_dt), zeros)
+                v_cnt_safe = cnt_bh_safe
+            else:
+                valid_f = valid.to(dtype=calc_dt)
+                v_cnt = valid_f.sum(dim=0, keepdim=True)
+                v_cnt_safe = v_cnt.clamp_min(1.0)
+
+                # Two-pass cross-sectional unit normalization (exact scale invariance, N=1/const
+                # safe)
+                x_clean = torch.where(valid, x_c, zeros)
+                mean = x_clean.sum(dim=0, keepdim=True) / v_cnt_safe
+                centered = torch.where(valid, x_clean - mean, zeros)
+                var = centered.pow(2).sum(dim=0, keepdim=True) / v_cnt_safe
+                has_var = (var > eps_sq) & (v_cnt >= 1.5)
+                safe_var = torch.where(has_var, var, torch.ones_like(var))
+                u_c = torch.where(valid & has_var, centered / torch.sqrt(safe_var), zeros)
 
             # Detached strictly positive volatility scale `sigma_det`
             if vol is None:
@@ -309,11 +346,7 @@ class PolarAlphaHead(nn.Module):
                 if v_raw.ndim == 1:
                     v_raw = v_raw.unsqueeze(-1).expand(n_assets, n_h)
                 elif v_raw.ndim == 2:
-                    v_raw = (
-                        v_raw.expand(n_assets, n_h)
-                        if v_raw.shape[-1] == 1
-                        else v_raw[:, :n_h]
-                    )
+                    v_raw = v_raw.expand(n_assets, n_h) if v_raw.shape[-1] == 1 else v_raw[:, :n_h]
                 else:
                     raise ValueError(f"vol must be 1D [N] or 2D [N, H]; got ndim={v_raw.ndim}")
                 sigma_det = torch.where(
@@ -337,8 +370,19 @@ class PolarAlphaHead(nn.Module):
             def _cal_centered(u_in: torch.Tensor, g_in: torch.Tensor) -> torch.Tensor:
                 raw_cal = sigma_det * g_in * torch.tanh(u_in * inv_tanh_scale)
                 raw_cal = torch.where(valid, raw_cal, zeros)
-                cal_mean = raw_cal.sum(dim=0, keepdim=True) / v_cnt_safe
-                centered_cal = torch.where(valid, raw_cal - cal_mean, zeros)
+                if p_safe_b is not None and idx_nh_b is not None and cnt_bh_safe is not None:
+                    rc64 = torch.where(
+                        valid,
+                        raw_cal.to(dtype=torch.float64),
+                        torch.zeros((n_assets, n_h), device=device, dtype=torch.float64),
+                    )
+                    csum_bh = torch.zeros((n_buckets, n_h), device=device, dtype=torch.float64)
+                    csum_bh.scatter_add_(0, idx_nh_b, rc64)
+                    cal_mean_r = (csum_bh / cnt_bh_safe)[p_safe_b]
+                    centered_cal = torch.where(valid, (rc64 - cal_mean_r).to(dtype=calc_dt), zeros)
+                else:
+                    cal_mean = raw_cal.sum(dim=0, keepdim=True) / v_cnt_safe
+                    centered_cal = torch.where(valid, raw_cal - cal_mean, zeros)
                 if sys_b is not None:
                     centered_cal = centered_cal + sys_b
                 return centered_cal
@@ -376,6 +420,7 @@ def polar_alpha_calibration_loss(
     demean_target: bool = True,
     horizon_mask: torch.Tensor | None = None,
     asset_mask: torch.Tensor | None = None,
+    fm8_partition_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Master-precision Huber calibration loss for `gamma_h` with NaN & crash-day hygiene.
 
@@ -414,6 +459,39 @@ def polar_alpha_calibration_loss(
             hm_b = (horizon_mask.to(device=device).reshape(-1)[:n_h] > 0.5).unsqueeze(0)
             valid = valid & hm_b
 
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            valid = valid & valid_p.unsqueeze(-1)
+            z64 = torch.zeros((n_assets, n_h), device=device, dtype=torch.float64)
+            p64 = torch.where(valid, p_c.to(dtype=torch.float64), z64)
+            y64 = torch.where(valid, y_c.to(dtype=torch.float64), z64)
+            wf64 = valid.to(dtype=torch.float64)
+            idx_nh = p_safe_b.unsqueeze(-1).expand(n_assets, n_h)
+            cnt_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            cnt_bh.scatter_add_(0, idx_nh, wf64)
+            if demean_target:
+                ysum_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                ysum_bh.scatter_add_(0, idx_nh, y64)
+                y_eff64 = torch.where(valid, y64 - (ysum_bh / cnt_bh.clamp_min(1.0))[p_safe_b], z64)
+            else:
+                y_eff64 = y64
+            el64 = torch.where(
+                valid, F.huber_loss(p64, y_eff64, delta=float(delta), reduction="none"), z64
+            )
+            esum_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            esum_bh.scatter_add_(0, idx_nh, el64)
+            h_act = (cnt_bh > 0.5).to(dtype=torch.float64)
+            h_mean = esum_bh / cnt_bh.clamp_min(1.0)
+            act_sum = h_act.sum(dim=-1)
+            part_loss = torch.where(
+                act_sum > 0.5,
+                (h_mean * h_act).sum(dim=-1) / act_sum.clamp_min(1.0),
+                torch.zeros_like(act_sum),
+            )
+            return part_loss.sum().to(dtype=calc_dt)
+
         zeros = torch.zeros_like(p_c)
         # Pre-sanitize BOTH pred and target before Huber so invalid slots have exact 0.0 gradient
         p_safe = torch.where(valid, p_c, zeros)
@@ -449,6 +527,8 @@ def polar_alpha_persistence_loss(
     horizon_mask: torch.Tensor | None = None,
     w_churn: float = 0.1,
     eps: float = 1e-6,
+    fm8_partition_ids: torch.Tensor | None = None,
+    prev_fm8_partition_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Ragged asset-ID-aligned persistence `w_churn * (1 - cos(u_t, sg(u_{t-1})))` (1D & 2D)."""
     if w_churn < 0.0:
@@ -460,8 +540,10 @@ def polar_alpha_persistence_loss(
 
     with _autocast_disabled(device):
         u_t2 = (u_cur.unsqueeze(-1) if u_cur.ndim == 1 else u_cur).to(dtype=calc_dt)
-        u_p2 = (u_prev.unsqueeze(-1) if u_prev.ndim == 1 else u_prev).detach().to(
-            device=device, dtype=calc_dt
+        u_p2 = (
+            (u_prev.unsqueeze(-1) if u_prev.ndim == 1 else u_prev)
+            .detach()
+            .to(device=device, dtype=calc_dt)
         )
         n_h = min(u_t2.shape[-1], u_p2.shape[-1])
         u_t = u_t2[:, :n_h]
@@ -487,6 +569,53 @@ def polar_alpha_persistence_loss(
         if horizon_mask is not None:
             hm_b = (horizon_mask.to(device=device).reshape(-1)[:n_h] > 0.5).unsqueeze(0)
             valid = valid & hm_b
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            n_cur_a = int(u_t.shape[0])
+            _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_cur_a, device)
+            valid = valid & valid_p.unsqueeze(-1)
+            if (
+                prev_fm8_partition_ids is not None
+                and cur_asset_ids is not None
+                and prev_asset_ids is not None
+            ):
+                p_prev_raw, p_prev_m = align_by_asset_ids(
+                    cur_asset_ids,
+                    prev_asset_ids,
+                    prev_fm8_partition_ids.to(device=device, dtype=torch.float64),
+                )
+                same_part = p_prev_m & (p_prev_raw.to(dtype=torch.long) == p_safe_b)
+                valid = valid & same_part.unsqueeze(-1)
+            z64 = torch.zeros((n_cur_a, n_h), device=device, dtype=torch.float64)
+            a64 = torch.where(valid, u_t.to(dtype=torch.float64), z64)
+            b64 = torch.where(valid, u_p_aligned.to(dtype=torch.float64), z64)
+            idx_nh = p_safe_b.unsqueeze(-1).expand(n_cur_a, n_h)
+            cnt_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            asq_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            bsq_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            dot_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+            cnt_bh.scatter_add_(0, idx_nh, valid.to(dtype=torch.float64))
+            asq_bh.scatter_add_(0, idx_nh, a64 * a64)
+            bsq_bh.scatter_add_(0, idx_nh, b64 * b64)
+            dot_bh.scatter_add_(0, idx_nh, a64 * b64)
+            eps_sq = float(eps) * float(eps)
+            ok_bh = (cnt_bh >= 2.0) & (asq_bh > eps_sq) & (bsq_bh > eps_sq)
+            safe_den = torch.sqrt(
+                torch.where(ok_bh, asq_bh, torch.ones_like(asq_bh))
+                * torch.where(ok_bh, bsq_bh, torch.ones_like(bsq_bh))
+            )
+            cos_bh = torch.where(ok_bh, dot_bh / safe_den, torch.ones_like(asq_bh)).clamp(-1.0, 1.0)
+            churn_bh = 1.0 - cos_bh
+            h_act = ok_bh.to(dtype=torch.float64)
+            act_sum = h_act.sum(dim=-1)
+            part_churn = torch.where(
+                act_sum > 0.5,
+                (churn_bh * h_act).sum(dim=-1) / act_sum.clamp_min(1.0),
+                torch.zeros_like(act_sum),
+            )
+            return (float(w_churn) * part_churn.sum()).to(dtype=calc_dt)
 
         zeros = torch.zeros_like(u_t)
         a = torch.where(valid, u_t, zeros)
@@ -531,6 +660,8 @@ def polar_alpha_order_loss(
     prev_asset_ids: torch.Tensor | None = None,
     w_churn: float = 0.0,
     eps: float = 1e-6,
+    fm8_partition_ids: torch.Tensor | None = None,
+    prev_fm8_partition_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scale-invariant composite ranking loss (`#195` P0-1a: neut-IC + `tail_listnet_loss`).
 
@@ -564,6 +695,128 @@ def polar_alpha_order_loss(
         if horizon_mask is not None:
             hm_b = (horizon_mask.to(device=device).reshape(-1)[:n_h] > 0.5).unsqueeze(0)
             valid = valid & hm_b
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import (
+                _FM8_NUM_BUCKETS,
+                _fm8_factor_neutralize_zero_sync,
+                _fm8_tail_listnet_loss_zero_sync,
+                _prepare_fm8_buckets,
+            )
+
+            _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            valid_f8 = valid & valid_p.unsqueeze(-1)
+            z64 = torch.zeros((n_assets, n_h), device=device, dtype=torch.float64)
+            u64 = torch.where(valid_f8, u_c.to(dtype=torch.float64), z64)
+            y64 = torch.where(valid_f8, y_c.to(dtype=torch.float64), z64)
+            total_fm8 = torch.zeros((), device=device, dtype=torch.float64)
+            if w_ic > 0.0:
+                idx_nh = p_safe_b.unsqueeze(-1).expand(n_assets, n_h)
+                cnt_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                cnt_bh.scatter_add_(0, idx_nh, valid_f8.to(dtype=torch.float64))
+                cnt_safe = cnt_bh.clamp_min(1.0)
+                psum = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                psum.scatter_add_(0, idx_nh, u64)
+                p_cent64 = torch.where(valid_f8, u64 - (psum / cnt_safe)[p_safe_b], z64)
+                if use_gaussian_rank_ic:
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        fm8_partitioned_gaussian_rank_features,
+                    )
+
+                    y_tgt64 = fm8_partitioned_gaussian_rank_features(
+                        y64.to(dtype=torch.float32),
+                        fm8_partition_ids=fm8_partition_ids,
+                        mask=valid_f8,
+                    ).to(dtype=torch.float64)
+                else:
+                    ysum = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                    ysum.scatter_add_(0, idx_nh, y64)
+                    y_tgt64 = torch.where(valid_f8, y64 - (ysum / cnt_safe)[p_safe_b], z64)
+                if (
+                    exposures is not None
+                    and exposures.ndim == 2
+                    and int(exposures.shape[0]) == n_assets
+                    and int(exposures.shape[-1]) > 0
+                ):
+                    p_cent64 = torch.where(
+                        valid_f8,
+                        _fm8_factor_neutralize_zero_sync(p_cent64, exposures, fm8_partition_ids),
+                        z64,
+                    )
+                if liquidity_weights is not None:
+                    lw_raw = liquidity_weights.to(device=device, dtype=torch.float64)
+                    if lw_raw.ndim == 1:
+                        lw_raw = lw_raw.unsqueeze(-1)
+                    lw_exp = lw_raw[:, :n_h].expand(n_assets, n_h)
+                    lw_ok = valid_f8 & torch.isfinite(lw_exp) & (lw_exp > 0.0)
+                    lw_pos = torch.where(lw_ok, lw_exp, z64)
+                    lw_cnt = torch.zeros(
+                        (_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64
+                    )
+                    lw_sum = torch.zeros(
+                        (_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64
+                    )
+                    lw_cnt.scatter_add_(0, idx_nh, lw_ok.to(dtype=torch.float64))
+                    lw_sum.scatter_add_(0, idx_nh, lw_pos)
+                    lw_mu = lw_sum / lw_cnt.clamp_min(1.0)
+                    lw_sm = torch.where(lw_mu > 0.0, lw_mu, torch.ones_like(lw_mu))[p_safe_b]
+                    lw_norm = torch.where(
+                        lw_ok & (lw_mu[p_safe_b] > 0.0), (lw_pos / lw_sm).clamp_min(1e-4), z64
+                    )
+                    sw = torch.sqrt(lw_norm)
+                    p_w64 = p_cent64 * sw
+                    y_w64 = y_tgt64 * sw
+                else:
+                    p_w64 = p_cent64
+                    y_w64 = y_tgt64
+                psq_b = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                ysq_b = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                dot_b = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=device, dtype=torch.float64)
+                psq_b.scatter_add_(0, idx_nh, p_w64 * p_w64)
+                ysq_b.scatter_add_(0, idx_nh, y_w64 * y_w64)
+                dot_b.scatter_add_(0, idx_nh, p_w64 * y_w64)
+                eps_sq = float(eps) * float(eps)
+                ok_bh = (cnt_bh >= 2.0) & (psq_b > eps_sq) & (ysq_b > eps_sq)
+                den_b = torch.sqrt(
+                    torch.where(ok_bh, psq_b, torch.ones_like(psq_b))
+                    * torch.where(ok_bh, ysq_b, torch.ones_like(ysq_b))
+                )
+                corr_b = torch.where(ok_bh, dot_b / den_b, torch.ones_like(psq_b))
+                ic_bh = 1.0 - corr_b
+                h_act = ok_bh.to(dtype=torch.float64)
+                a_sum = h_act.sum(dim=-1)
+                part_ic = torch.where(
+                    a_sum > 0.5,
+                    (ic_bh * h_act).sum(dim=-1) / a_sum.clamp_min(1.0),
+                    torch.zeros_like(a_sum),
+                )
+                total_fm8 = total_fm8 + float(w_ic) * part_ic.sum()
+            if w_listnet > 0.0:
+                ln_fm8 = _fm8_tail_listnet_loss_zero_sync(
+                    u64.to(dtype=calc_dt),
+                    y64.to(dtype=calc_dt),
+                    valid_f8,
+                    p_safe_b,
+                    valid_p,
+                    tau=float(tau),
+                    liquidity_weights=liquidity_weights,
+                )
+                total_fm8 = total_fm8 + float(w_listnet) * ln_fm8.to(dtype=torch.float64)
+            if w_churn > 0.0 and u_prev is not None:
+                ch_fm8 = polar_alpha_persistence_loss(
+                    u_c,
+                    u_prev,
+                    cur_asset_ids=cur_asset_ids,
+                    prev_asset_ids=prev_asset_ids,
+                    asset_mask=asset_mask,
+                    horizon_mask=horizon_mask,
+                    w_churn=float(w_churn),
+                    eps=float(eps),
+                    fm8_partition_ids=fm8_partition_ids,
+                    prev_fm8_partition_ids=prev_fm8_partition_ids,
+                )
+                total_fm8 = total_fm8 + ch_fm8.to(dtype=torch.float64)
+            return total_fm8.to(dtype=calc_dt)
 
         zeros = torch.zeros_like(u_c)
         u_clean = torch.where(valid, u_c, zeros)
@@ -771,6 +1024,10 @@ class ObservedSlotEncoder(nn.Module):
                 v_c = x.to(dtype=calc_dt)
                 if obs_mask is None:
                     obs_bool = torch.isfinite(v_c)
+                elif obs_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+                    om_i = obs_mask.to(device=device)
+                    is_tri = (om_i < 0).any()
+                    obs_bool = torch.where(is_tri, om_i >= 0, om_i > 0) & torch.isfinite(v_c)
                 else:
                     om_c = obs_mask.to(device=device, dtype=calc_dt)
                     obs_bool = torch.isfinite(om_c) & (om_c > 0.5) & torch.isfinite(v_c)
@@ -854,9 +1111,7 @@ class MissingnessAwareSetModalityFusion(nn.Module):
         if n_aux_modalities < 1:
             raise ValueError(f"n_aux_modalities must be >= 1; got {n_aux_modalities}")
         if n_heads < 1 or hidden_dim % n_heads != 0:
-            raise ValueError(
-                f"hidden_dim ({hidden_dim}) must be divisible by n_heads ({n_heads})"
-            )
+            raise ValueError(f"hidden_dim ({hidden_dim}) must be divisible by n_heads ({n_heads})")
         if max_staleness_days <= 0.0:
             raise ValueError("max_staleness_days must be > 0")
 
@@ -930,9 +1185,7 @@ class MissingnessAwareSetModalityFusion(nn.Module):
                 f"got {tuple(mod_tokens.shape)}"
             )
         if mod_tokens.shape[2] != self.hidden_dim:
-            raise ValueError(
-                f"mod_tokens hidden_dim ({mod_tokens.shape[2]}) != {self.hidden_dim}"
-            )
+            raise ValueError(f"mod_tokens hidden_dim ({mod_tokens.shape[2]}) != {self.hidden_dim}")
         n_assets = mod_tokens.shape[0]
         device, orig_dtype = mod_tokens.device, mod_tokens.dtype
         calc_dt = _calc_dtype(orig_dtype)
@@ -943,11 +1196,16 @@ class MissingnessAwareSetModalityFusion(nn.Module):
         )
 
         with _autocast_disabled(device):
-            m_raw = mod_mask.to(device=device, dtype=calc_dt)
             tok_c = mod_tokens.to(dtype=calc_dt)
             # Guard present modalities against NaN/Inf tokens (#202 P1-4, #203 P0-2a)
             tok_fin = torch.isfinite(tok_c).all(dim=-1)
-            mask_bool = torch.isfinite(m_raw) & (m_raw > 0.5) & tok_fin  # [N, M]
+            if mod_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+                mm_i = mod_mask.to(device=device)
+                is_tri = (mm_i < 0).any()
+                mask_bool = torch.where(is_tri, mm_i >= 0, mm_i > 0) & tok_fin  # [N, M]
+            else:
+                m_raw = mod_mask.to(device=device, dtype=calc_dt)
+                mask_bool = torch.isfinite(m_raw) & (m_raw > 0.5) & tok_fin  # [N, M]
             core_raw = core_emb.to(device=device, dtype=calc_dt)
             core_c = torch.where(torch.isfinite(core_raw), core_raw, torch.zeros_like(core_raw))
 
@@ -1015,10 +1273,7 @@ class MissingnessAwareSetModalityFusion(nn.Module):
             kv_m4 = kv_mask.view(n_assets, 1, 1, m_plus_1)
             attn = _stable_masked_softmax(logits, kv_m4, dim=-1)  # [N, H, 1, M+1]
             ctx = (
-                torch.matmul(attn, v_h)
-                .transpose(1, 2)
-                .contiguous()
-                .view(n_assets, self.hidden_dim)
+                torch.matmul(attn, v_h).transpose(1, 2).contiguous().view(n_assets, self.hidden_dim)
             )
             delta = F.linear(ctx, self.out_proj.weight.to(device=device, dtype=calc_dt), None)
             fused_c = self.out_norm(q_i + delta)
@@ -1081,9 +1336,7 @@ class _DifferentialCrossAttnOp(nn.Module):
         # Bounded parameterization: lambda = 2.0 * sigmoid(raw_lambda) in (0, 2) (#195 P0-3c)
         p_init = min(max(self.lambda_init / 2.0, 1e-4), 1.0 - 1e-4)
         raw_init = math.log(p_init / (1.0 - p_init))
-        self.raw_lambda = nn.Parameter(
-            torch.full((self.n_heads,), raw_init, dtype=torch.float32)
-        )
+        self.raw_lambda = nn.Parameter(torch.full((self.n_heads,), raw_init, dtype=torch.float32))
 
     def effective_lambda(
         self,
@@ -1301,11 +1554,274 @@ class DiffInducedFactorCrossAttention(nn.Module):
         factor_mat: torch.Tensor | None = None,
         step_emb: torch.Tensor | None = None,
         regime_vec: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run `O(N * R)` differential cross-asset attention with strict mask & FP32 hygiene."""
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, valid_p, p_safe_b = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            if asset_mask is not None:
+                eff_v = valid_p & asset_mask.to(device=device, dtype=torch.bool).reshape(n_assets)
+            else:
+                eff_v = valid_p
+            out_all = torch.zeros_like(h)
+            z0 = torch.zeros((), device=device, dtype=orig_dtype)
+            if n_assets == 0:
+                return out_all, dict(
+                    landmark_attn_entropy=z0,
+                    diff_lambda_mean=z0,
+                    diff_lambda_gather=z0,
+                    diff_lambda_mix=z0,
+                    diff_lambda_broadcast=z0,
+                )
+            # #2700 #10: Pure zero-sync 128-bucket vectorized scatter FM-8 isolation
+            # (ZERO torch.unique / torch.nonzero / host syncs; O(N * R * D) memory & compute!).
+            n_b = _FM8_NUM_BUCKETS
+            r_l = self.n_landmarks
+            n_h = self.n_heads
+            d_h = self.head_dim
+            d_m = self.hidden_dim
+            d_sub = d_h // 2
+
+            h_cl = torch.where(eff_v.unsqueeze(-1), h, torch.zeros_like(h))
+            h_n_b = torch.where(eff_v.unsqueeze(-1), self.in_norm(h_cl), torch.zeros_like(h_cl))
+            cnt_b = torch.zeros((n_b, 1), device=device, dtype=torch.float64)
+            cnt_b.scatter_add_(0, p_safe_b.unsqueeze(-1), eff_v.unsqueeze(-1).to(torch.float64))
+            cnt_c = cnt_b.clamp_min(1.0).to(dtype=calc_dt)  # [B, 1]
+
+            q_land_base = self.landmarks.to(device=device, dtype=orig_dtype)
+            if step_emb is not None:
+                q_land_base = q_land_base + step_emb.to(device=device, dtype=orig_dtype).unsqueeze(
+                    0
+                )
+            q_land_b = q_land_base.unsqueeze(0).expand(n_b, r_l, d_m)
+            if self.regime_to_land is not None and regime_vec is not None:
+                rv = regime_vec.to(device=device, dtype=orig_dtype)
+                if rv.ndim == 2 and int(rv.shape[0]) == n_assets:
+                    c_dim = int(rv.shape[-1])
+                    rv64 = torch.where(
+                        eff_v.unsqueeze(-1),
+                        rv.to(dtype=torch.float64),
+                        torch.zeros((n_assets, c_dim), device=device, dtype=torch.float64),
+                    )
+                    rsum_b = torch.zeros((n_b, c_dim), device=device, dtype=torch.float64)
+                    rsum_b.scatter_add_(0, p_safe_b.unsqueeze(-1).expand(n_assets, c_dim), rv64)
+                    reg_b = (rsum_b / cnt_b.clamp_min(1.0)).to(dtype=orig_dtype)
+                    q_land_b = q_land_b + self.regime_to_land(reg_b).unsqueeze(1)
+                else:
+                    q_land_b = q_land_b + self.regime_to_land(rv.reshape(-1)).view(1, 1, d_m)
+
+            # Phase 0 (per-bucket factor standardization & landmark seeding)
+            if factor_mat is not None:
+                f_mat_b: torch.Tensor | None = factor_mat.to(device=device, dtype=calc_dt)
+            else:
+                f_parts: list[torch.Tensor] = []
+                for raw_f in (exposures, rmt_loadings):
+                    if (
+                        raw_f is not None
+                        and raw_f.ndim == 2
+                        and int(raw_f.shape[0]) == n_assets
+                        and int(raw_f.shape[1]) > 0
+                    ):
+                        kf_c = int(raw_f.shape[1])
+                        rf64 = torch.where(
+                            eff_v.unsqueeze(-1) & torch.isfinite(raw_f.to(device=device)),
+                            raw_f.to(device=device, dtype=torch.float64),
+                            torch.zeros((n_assets, kf_c), device=device, dtype=torch.float64),
+                        )
+                        p_fk = p_safe_b.unsqueeze(-1).expand(n_assets, kf_c)
+                        fsum = torch.zeros((n_b, kf_c), device=device, dtype=torch.float64)
+                        fsum.scatter_add_(0, p_fk, rf64)
+                        fmean = (fsum / cnt_b.clamp_min(1.0))[p_safe_b]
+                        fc = torch.where(eff_v.unsqueeze(-1), rf64 - fmean, torch.zeros_like(rf64))
+                        fssq = torch.zeros((n_b, kf_c), device=device, dtype=torch.float64)
+                        fssq.scatter_add_(0, p_fk, fc * fc)
+                        fstd = torch.sqrt(fssq / cnt_b.clamp_min(1.0) + 1e-6)[p_safe_b]
+                        f_parts.append(
+                            torch.where(eff_v.unsqueeze(-1), fc / fstd, torch.zeros_like(fc)).clamp(
+                                -6.0, 6.0
+                            )
+                        )
+                f_mat_b = torch.cat(f_parts, dim=-1).to(dtype=calc_dt) if len(f_parts) > 0 else None
+
+            with _autocast_disabled(device):
+                hn_c = h_n_b.to(dtype=calc_dt)
+                ql_c = q_land_b.to(dtype=calc_dt)
+                if f_mat_b is not None and int(f_mat_b.shape[-1]) > 0:
+                    m_fac = int(f_mat_b.shape[-1])
+                    fm_clean = torch.where(eff_v.unsqueeze(-1), f_mat_b, torch.zeros_like(f_mat_b))
+                    outer_md = (fm_clean.unsqueeze(-1) * hn_c.unsqueeze(-2)).reshape(
+                        n_assets, m_fac * d_m
+                    )
+                    ftok_flat = torch.zeros((n_b, m_fac * d_m), device=device, dtype=calc_dt)
+                    ftok_flat.scatter_add_(
+                        0, p_safe_b.unsqueeze(-1).expand(n_assets, m_fac * d_m), outer_md
+                    )
+                    f_tok_b = ftok_flat.view(n_b, m_fac, d_m) / cnt_c.unsqueeze(-1)
+                    fk_b = F.linear(f_tok_b, self.f_k.weight.to(device=device, dtype=calc_dt), None)
+                    fv_b = F.linear(f_tok_b, self.f_v.weight.to(device=device, dtype=calc_dt), None)
+                    qf_b = self.qf_norm(ql_c.view(n_b, r_l, n_h, d_h).transpose(1, 2))
+                    kf_b = self.kf_norm(fk_b.view(n_b, m_fac, n_h, d_h).transpose(1, 2))
+                    vf_b = fv_b.view(n_b, m_fac, n_h, d_h).transpose(1, 2)
+                    inv_s0 = 1.0 / math.sqrt(float(d_h))
+                    s0 = self.softcap * torch.tanh(
+                        (torch.matmul(qf_b, kf_b.transpose(-1, -2)) * inv_s0) / self.softcap
+                    )
+                    a0 = torch.softmax(s0, dim=-1)
+                    p0_delta = torch.matmul(a0, vf_b).transpose(1, 2).reshape(n_b, r_l, d_m)
+                    land_seed_b = (ql_c + p0_delta).to(dtype=orig_dtype)
+                else:
+                    land_seed_b = q_land_b
+
+                # Phase 1: Bucketed O(N * R * D) Differential Gather via scatter_reduce/scatter_add
+                ga = self.gather_attn
+                inv_sc1 = 1.0 / math.sqrt(float(d_sub))
+                inv_cap1 = 1.0 / ga.softcap
+                q1_b = self.q1(land_seed_b).to(dtype=calc_dt).view(n_b, r_l, n_h, d_h)
+                k1_i = self.k1(h_n_b).to(dtype=calc_dt).view(n_assets, n_h, d_h)
+                v1_i = self.v1(h_n_b).to(dtype=calc_dt).view(n_assets, n_h, d_h)
+                q1a_b, q1b_b = q1_b.chunk(2, dim=-1)
+                k1a_i, k1b_i = k1_i.chunk(2, dim=-1)
+                q1a_i = ga.q_norm(q1a_b)[p_safe_b]
+                k1a_n = ga.k_norm(k1a_i)
+                s1_i = ga.softcap * torch.tanh(
+                    (q1a_i * k1a_n.unsqueeze(1)).sum(dim=-1) * inv_sc1 * inv_cap1
+                )  # [N, R, H]
+                s1_flat = s1_i.reshape(n_assets, r_l * n_h)
+                p_rh = p_safe_b.unsqueeze(-1).expand(n_assets, r_l * n_h)
+                ev_rh = eff_v.unsqueeze(-1)
+                neg_inf_rh = torch.full(
+                    (n_b, r_l * n_h), float("-inf"), device=device, dtype=calc_dt
+                )
+                m1_b = neg_inf_rh.scatter_reduce(
+                    0,
+                    p_rh,
+                    torch.where(ev_rh, s1_flat, torch.full_like(s1_flat, float("-inf"))),
+                    reduce="amax",
+                    include_self=True,
+                )
+                m1_safe = torch.where(torch.isfinite(m1_b), m1_b, torch.zeros_like(m1_b))[p_safe_b]
+                e1_flat = torch.where(ev_rh, torch.exp((s1_flat - m1_safe).clamp(max=80.0)), 0.0)
+                z1_b = torch.zeros((n_b, r_l * n_h), device=device, dtype=calc_dt)
+                z1_b.scatter_add_(0, p_rh, e1_flat)
+                a1_i = torch.where(
+                    ev_rh, e1_flat / z1_b[p_safe_b].clamp_min(1e-30), torch.zeros_like(e1_flat)
+                ).view(n_assets, r_l, n_h)
+                lam1 = ga.effective_lambda(device=device, dtype=calc_dt)
+                if ga.zero_lambda_control:
+                    ad1_i = a1_i
+                else:
+                    q1b_i = ga.q_norm(q1b_b)[p_safe_b]
+                    k1b_n = ga.k_norm(k1b_i)
+                    s2_i = ga.softcap * torch.tanh(
+                        (q1b_i * k1b_n.unsqueeze(1)).sum(dim=-1) * inv_sc1 * inv_cap1
+                    )
+                    s2_flat = s2_i.reshape(n_assets, r_l * n_h)
+                    m2_b = neg_inf_rh.scatter_reduce(
+                        0,
+                        p_rh,
+                        torch.where(ev_rh, s2_flat, torch.full_like(s2_flat, float("-inf"))),
+                        reduce="amax",
+                        include_self=True,
+                    )
+                    m2_safe = torch.where(torch.isfinite(m2_b), m2_b, torch.zeros_like(m2_b))[
+                        p_safe_b
+                    ]
+                    e2_flat = torch.where(
+                        ev_rh, torch.exp((s2_flat - m2_safe).clamp(max=80.0)), 0.0
+                    )
+                    z2_b = torch.zeros((n_b, r_l * n_h), device=device, dtype=calc_dt)
+                    z2_b.scatter_add_(0, p_rh, e2_flat)
+                    a2_i = torch.where(
+                        ev_rh, e2_flat / z2_b[p_safe_b].clamp_min(1e-30), torch.zeros_like(e2_flat)
+                    ).view(n_assets, r_l, n_h)
+                    ad1_i = a1_i - lam1.view(1, 1, n_h) * a2_i
+                g_contrib = (ad1_i.unsqueeze(-1) * v1_i.unsqueeze(1)).reshape(n_assets, r_l * d_m)
+                g_sum_b = torch.zeros((n_b, r_l * d_m), device=device, dtype=calc_dt)
+                g_sum_b.scatter_add_(
+                    0, p_safe_b.unsqueeze(-1).expand(n_assets, r_l * d_m), g_contrib
+                )
+                g_out_b = g_sum_b.view(n_b, r_l, n_h, d_h).transpose(1, 2)  # [B, H, R, d_h]
+                g_msq = g_out_b.pow(2).mean(dim=-1, keepdim=True)
+                gn_w1 = ga.group_norm_weight.to(device=device, dtype=calc_dt)
+                g_out_b = g_out_b * torch.rsqrt(g_msq + ga.eps) * gn_w1 * (1.0 - ga.lambda_init)
+                land_b = land_seed_b + g_out_b.transpose(1, 2).reshape(n_b, r_l, d_m).to(
+                    dtype=orig_dtype
+                )
+
+                # Phase 2: Batched Landmark <-> Landmark Differential Reasoning (`[B, H, R, R]`)
+                land_m_b = self.norm_m(land_b)
+                qm_b = self.qm(land_m_b).view(n_b, r_l, n_h, d_h).transpose(1, 2)
+                km_b = self.km(land_m_b).view(n_b, r_l, n_h, d_h).transpose(1, 2)
+                vm_b = self.vm(land_m_b).view(n_b, r_l, n_h, d_h).transpose(1, 2)
+                m_out_b, lam2, _ = self.mix_attn(qm_b, km_b, vm_b, key_mask=None)
+                land_tilde_b = land_b + m_out_b.transpose(1, 2).reshape(n_b, r_l, d_m)
+
+                # Phase 3: Per-Asset Differential Broadcast from own partition's landmarks
+                ba = self.broadcast_attn
+                inv_sc3 = 1.0 / math.sqrt(float(d_sub))
+                inv_cap3 = 1.0 / ba.softcap
+                land_b2 = self.norm_b(land_tilde_b)
+                q2_i = self.q2(h_n_b).to(dtype=calc_dt).view(n_assets, n_h, d_h)
+                k2_b = self.k2(land_b2).to(dtype=calc_dt).view(n_b, r_l, n_h, d_h)
+                v2_b = self.v2(land_b2).to(dtype=calc_dt).view(n_b, r_l, n_h, d_h)
+                q2a_i, q2b_i = q2_i.chunk(2, dim=-1)
+                k2a_b, k2b_b = k2_b.chunk(2, dim=-1)
+                q2a_n = ba.q_norm(q2a_i)
+                k2a_i = ba.k_norm(k2a_b)[p_safe_b]
+                sb1 = ba.softcap * torch.tanh(
+                    (q2a_n.unsqueeze(1) * k2a_i).sum(dim=-1) * inv_sc3 * inv_cap3
+                )  # [N, R, H]
+                ab1 = torch.softmax(sb1, dim=1)
+                lam3 = ba.effective_lambda(device=device, dtype=calc_dt)
+                if ba.zero_lambda_control:
+                    adb = ab1
+                else:
+                    q2b_n = ba.q_norm(q2b_i)
+                    k2b_i = ba.k_norm(k2b_b)[p_safe_b]
+                    sb2 = ba.softcap * torch.tanh(
+                        (q2b_n.unsqueeze(1) * k2b_i).sum(dim=-1) * inv_sc3 * inv_cap3
+                    )
+                    ab2 = torch.softmax(sb2, dim=1)
+                    adb = ab1 - lam3.view(1, 1, n_h) * ab2
+                v2_i = v2_b[p_safe_b]  # [N, R, H, d_h]
+                b_out_i = (adb.unsqueeze(-1) * v2_i).sum(dim=1)  # [N, H, d_h]
+                b_msq = b_out_i.pow(2).mean(dim=-1, keepdim=True)
+                gn_w3 = ba.group_norm_weight.to(device=device, dtype=calc_dt).view(1, n_h, d_h)
+                b_out_i = b_out_i * torch.rsqrt(b_msq + ba.eps) * gn_w3 * (1.0 - ba.lambda_init)
+                delta_i = self.out_proj(b_out_i.reshape(n_assets, d_m).to(dtype=orig_dtype))
+
+            with torch.no_grad():
+                with _autocast_disabled(device):
+                    ent_r = -(ab1 * torch.log(ab1.clamp_min(1e-8))).sum(dim=1)  # [N, H]
+                    ev_f = eff_v.to(dtype=calc_dt).unsqueeze(-1)
+                    has_any = eff_v.any()
+                    ent_val = torch.where(
+                        has_any,
+                        (ent_r * ev_f).sum() / (ev_f.sum() * float(n_h)).clamp_min(1.0),
+                        torch.zeros((), device=device, dtype=calc_dt),
+                    )
+                    l1_m = lam1.mean()
+                    l2_m = lam2.mean()
+                    l3_m = lam3.mean()
+                    la_m = (l1_m + l2_m + l3_m) / 3.0
+
+            gate = self.out_gate.to(device=device, dtype=orig_dtype)
+            out_all = torch.where(
+                eff_v.unsqueeze(-1), h_cl + gate * delta_i, torch.zeros_like(h_cl)
+            )
+            return out_all, dict(
+                landmark_attn_entropy=ent_val.to(dtype=orig_dtype),
+                diff_lambda_mean=la_m.to(dtype=orig_dtype),
+                diff_lambda_gather=l1_m.to(dtype=orig_dtype),
+                diff_lambda_mix=l2_m.to(dtype=orig_dtype),
+                diff_lambda_broadcast=l3_m.to(dtype=orig_dtype),
+            )
 
         m_bool: torch.Tensor | None = None
         if asset_mask is not None:
@@ -1322,7 +1838,8 @@ class DiffInducedFactorCrossAttention(nn.Module):
         if step_emb is not None:
             q_land = q_land + step_emb.to(device=device, dtype=orig_dtype).unsqueeze(0)
         if self.regime_to_land is not None and regime_vec is not None:
-            reg = regime_vec.to(device=device, dtype=orig_dtype).reshape(-1)
+            rv = regime_vec.to(device=device, dtype=orig_dtype)
+            reg = rv.mean(dim=0) if rv.ndim == 2 else rv.reshape(-1)
             q_land = q_land + self.regime_to_land(reg).unsqueeze(0)
 
         # Phase 0 (F-invariant): factor tokens `B_n^T @ h_n / valid_count` -> `[M, D]`
@@ -1508,6 +2025,7 @@ def compute_cross_family_disagreement_risk(
     vol_scale: float | None = None,
     min_vol: float = 1e-4,
     eps: float = 1e-8,
+    fm8_partition_ids: torch.Tensor | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute CKA-weighted consensus & epistemic disagreement risk `sigma_eff` for Stage-2 `P+`.
 
@@ -1547,16 +2065,55 @@ def compute_cross_family_disagreement_risk(
             zeros = torch.zeros_like(stacked)
             clean = torch.where(valid, stacked, zeros)
 
-            # Two-pass cross-sectional z-score per family along asset axis dim=1
-            v_cnt = valid.to(dtype=calc_dt).sum(dim=1, keepdim=True)
-            v_cnt_safe = v_cnt.clamp_min(1.0)
-            mean = clean.sum(dim=1, keepdim=True) / v_cnt_safe
-            centered = torch.where(valid, clean - mean, zeros)
-            var = centered.pow(2).sum(dim=1, keepdim=True) / v_cnt_safe
+            # Two-pass cross-sectional z-score per family along asset axis dim=1 (FM-8 isolated if
+            # given)
             eps_sq = float(eps) * float(eps)
-            has_var = (var > eps_sq) & (v_cnt >= 1.5)
-            safe_var = torch.where(has_var, var, torch.ones_like(var))
-            u_fam = torch.where(valid & has_var, centered / torch.sqrt(safe_var), zeros)
+            if fm8_partition_ids is not None:
+                from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+                n_assets_d = int(stacked.shape[1])
+                pid_t = (
+                    fm8_partition_ids
+                    if isinstance(fm8_partition_ids, torch.Tensor)
+                    else torch.as_tensor(fm8_partition_ids, device=device)
+                )
+                _, valid_p, p_safe_b = _prepare_fm8_buckets(pid_t, n_assets_d, device)
+                vp_view = valid_p.view(1, n_assets_d, *([1] * (stacked.ndim - 2)))
+                valid = valid & vp_view
+                clean = torch.where(valid, stacked, zeros)
+                tail_shape = stacked.shape[2:]
+                n_cols = n_fam * (math.prod(tail_shape) if tail_shape else 1)
+                c_nf = clean.movedim(1, 0).reshape(n_assets_d, n_cols).to(dtype=torch.float64)
+                v_nf = valid.movedim(1, 0).reshape(n_assets_d, n_cols)
+                idx_nf = p_safe_b.unsqueeze(-1).expand(n_assets_d, n_cols)
+                cnt_b = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+                sum_b = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+                cnt_b.scatter_add_(0, idx_nf, v_nf.to(dtype=torch.float64))
+                sum_b.scatter_add_(0, idx_nf, torch.where(v_nf, c_nf, torch.zeros_like(c_nf)))
+                cnt_safe_b = cnt_b.clamp_min(1.0)
+                cent_nf = torch.where(
+                    v_nf, c_nf - (sum_b / cnt_safe_b)[p_safe_b], torch.zeros_like(c_nf)
+                )
+                ssq_b = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+                ssq_b.scatter_add_(0, idx_nf, cent_nf * cent_nf)
+                var_b = ssq_b / cnt_safe_b
+                hv_b = (var_b > eps_sq) & (cnt_b >= 1.5)
+                sv_b = torch.where(hv_b, var_b, torch.ones_like(var_b))
+                u_nf = torch.where(
+                    v_nf & hv_b[p_safe_b],
+                    cent_nf / torch.sqrt(sv_b)[p_safe_b],
+                    torch.zeros_like(c_nf),
+                )
+                u_fam = u_nf.reshape(n_assets_d, n_fam, *tail_shape).movedim(0, 1).to(dtype=calc_dt)
+            else:
+                v_cnt = valid.to(dtype=calc_dt).sum(dim=1, keepdim=True)
+                v_cnt_safe = v_cnt.clamp_min(1.0)
+                mean = clean.sum(dim=1, keepdim=True) / v_cnt_safe
+                centered = torch.where(valid, clean - mean, zeros)
+                var = centered.pow(2).sum(dim=1, keepdim=True) / v_cnt_safe
+                has_var = (var > eps_sq) & (v_cnt >= 1.5)
+                safe_var = torch.where(has_var, var, torch.ones_like(var))
+                u_fam = torch.where(valid & has_var, centered / torch.sqrt(safe_var), zeros)
 
             # Build normalized family weights [F] with 0 `torch.tensor(` calls
             if cka_weights is not None:
@@ -1609,9 +2166,7 @@ def compute_cross_family_disagreement_risk(
             w_view = w_fam.view([n_fam] + [1] * (u_fam.ndim - 1))
             w_eff = torch.where(valid, w_view.expand_as(u_fam), zeros)
             w_eff_sum = w_eff.sum(dim=0, keepdim=True)
-            w_norm = torch.where(
-                w_eff_sum > 1e-12, w_eff / w_eff_sum.clamp_min(1e-12), zeros
-            )
+            w_norm = torch.where(w_eff_sum > 1e-12, w_eff / w_eff_sum.clamp_min(1e-12), zeros)
 
             # Two-pass weighted consensus & epistemic disagreement variance across families
             u_bar = (w_norm * u_fam).sum(dim=0)  # [N] or [N, H]
@@ -1663,15 +2218,38 @@ def compute_cross_family_disagreement_risk(
     valid_np = np.isfinite(stacked_np)
     clean_np = np.where(valid_np, stacked_np, 0.0)
 
-    v_cnt_np = valid_np.astype(calc_np_dt).sum(axis=1, keepdims=True)
-    v_cnt_safe_np = np.maximum(v_cnt_np, 1.0)
-    mean_np = clean_np.sum(axis=1, keepdims=True) / v_cnt_safe_np
-    centered_np = np.where(valid_np, clean_np - mean_np, 0.0)
-    var_np = (centered_np * centered_np).sum(axis=1, keepdims=True) / v_cnt_safe_np
     eps_sq = float(eps) * float(eps)
-    has_var_np = (var_np > eps_sq) & (v_cnt_np >= 1.5)
-    safe_var_np = np.where(has_var_np, var_np, 1.0)
-    u_fam_np = np.where(valid_np & has_var_np, centered_np / np.sqrt(safe_var_np), 0.0)
+    if fm8_partition_ids is not None:
+        pids_np = np.asarray(fm8_partition_ids, dtype=np.int64).reshape(-1)
+        if pids_np.shape[0] != stacked_np.shape[1]:
+            raise ValueError(
+                f"fm8_partition_ids len ({pids_np.shape[0]}) != n_assets ({stacked_np.shape[1]})"
+            )
+        u_fam_np = np.zeros_like(stacked_np, dtype=calc_np_dt)
+        for pv in np.unique(pids_np):
+            if pv < 0 or pv >= 128:
+                valid_np[:, pids_np == pv] = False
+                continue
+            pm = pids_np == pv
+            sub_v = valid_np[:, pm]
+            sub_c = np.where(sub_v, stacked_np[:, pm], 0.0).astype(np.float64)
+            vc = sub_v.astype(np.float64).sum(axis=1, keepdims=True)
+            vcs = np.maximum(vc, 1.0)
+            mu = sub_c.sum(axis=1, keepdims=True) / vcs
+            cent = np.where(sub_v, sub_c - mu, 0.0)
+            var = (cent * cent).sum(axis=1, keepdims=True) / vcs
+            hv = (var > eps_sq) & (vc >= 1.5)
+            sv = np.where(hv, var, 1.0)
+            u_fam_np[:, pm] = np.where(sub_v & hv, cent / np.sqrt(sv), 0.0).astype(calc_np_dt)
+    else:
+        v_cnt_np = valid_np.astype(calc_np_dt).sum(axis=1, keepdims=True)
+        v_cnt_safe_np = np.maximum(v_cnt_np, 1.0)
+        mean_np = clean_np.sum(axis=1, keepdims=True) / v_cnt_safe_np
+        centered_np = np.where(valid_np, clean_np - mean_np, 0.0)
+        var_np = (centered_np * centered_np).sum(axis=1, keepdims=True) / v_cnt_safe_np
+        has_var_np = (var_np > eps_sq) & (v_cnt_np >= 1.5)
+        safe_var_np = np.where(has_var_np, var_np, 1.0)
+        u_fam_np = np.where(valid_np & has_var_np, centered_np / np.sqrt(safe_var_np), 0.0)
 
     if cka_weights is not None:
         w_arr = np.asarray(cka_weights, dtype=calc_np_dt).reshape(-1)

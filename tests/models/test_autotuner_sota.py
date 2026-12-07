@@ -22,6 +22,7 @@ import ast
 import copy
 import inspect
 import math
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -56,6 +57,25 @@ from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss
 from mars_titan.models.mmarrs.hardware_blackwell import BlackwellRuntimeConfig
 from mars_titan.models.mmarrs.long_running_harness import SealedTestViolationError
 from mars_titan.models.mmarrs.model import build_variation
+from mars_titan.ops.blackwell_async_concurrency import (
+    _iter_fp32_precision_nodes,
+    enforce_strict_ieee_fp32_knobs,
+)
+
+
+@pytest.fixture(autouse=True)
+def _strict_ieee_fp32_knobs() -> Iterator[None]:
+    """Activa explícitamente los 9 knobs PyTorch IEEE FP32 (#1934, Option A fail-closed)."""
+    for _label, node in _iter_fp32_precision_nodes():
+        if node is None:
+            continue
+        try:
+            node.fp32_precision = "none"
+        except (AttributeError, RuntimeError):
+            continue
+    enforce_strict_ieee_fp32_knobs()
+    yield
+    enforce_strict_ieee_fp32_knobs()
 
 
 def _synthetic_session_batch(
@@ -502,11 +522,37 @@ def test_newton_schulz_orthogonalization_properties_and_bf16_safety() -> None:
     assert torch.isfinite(uz).all()
     assert float(uz.abs().max()) == 0.0
 
-    # Seguridad en bfloat16 (RTX PRO 6000 bf16_amp)
+    # Política #1934: rechaza bfloat16 / float16 y use_bf16=True de forma fail-closed
     g_bf16 = torch.randn((32, 16), dtype=torch.bfloat16)
-    u_bf16 = zeropower_via_newtonschulz5(g_bf16, steps=5)
-    assert u_bf16.dtype == torch.bfloat16
-    assert torch.isfinite(u_bf16).all()
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"forbidden dtype torch\.bfloat16 in zeropower_via_newtonschulz5"
+        ),
+    ):
+        zeropower_via_newtonschulz5(g_bf16, steps=5)
+
+    g_fp16 = torch.randn((32, 16), dtype=torch.float16)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"forbidden dtype torch\.float16 in zeropower_via_newtonschulz5"
+        ),
+    ):
+        zeropower_via_newtonschulz5(g_fp16, steps=5)
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"use_bf16=True is forbidden in zeropower_via_newtonschulz5"
+        ),
+    ):
+        zeropower_via_newtonschulz5(
+            torch.randn((16, 16), dtype=torch.float32), steps=5, use_bf16=True
+        )
 
 
 def test_muon_hybrid_optimizer_on_real_mmarrs_titan_and_sota_factory() -> None:
@@ -883,14 +929,33 @@ def test_p0_7_model_soup_averages_only_named_parameters_not_floating_buffers() -
 
 
 def test_p0_7_muon_ns5_bf16_extreme_3d_moe_batched_and_per_param_step() -> None:
-    """P0-7: NS-5 seguro en BF16 extremo, soporta 3D MoE por bmm y step por parámetro en AdamW."""
-    # 1) BF16 extremo (1e18, 1e-18, rango-1) jamás diverge o produce NaN
+    """P0-7 + #1934: NS-5 rechaza BF16 fail-closed, estable en FP32 extremo y 3D MoE bmm."""
+    # 1) #1934 rechaza BF16/use_bf16=True fail-closed; FP32 extremo (1e18, 1e-18, 1.0) estable
+    g_bf = torch.randn(32, 64, dtype=torch.bfloat16)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"use_bf16=True is forbidden in zeropower_via_newtonschulz5"
+        ),
+    ):
+        zeropower_via_newtonschulz5(g_bf, steps=5, use_bf16=True)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"forbidden dtype torch\.bfloat16 in zeropower_via_newtonschulz5"
+        ),
+    ):
+        zeropower_via_newtonschulz5(g_bf, steps=5, use_bf16=False)
+
+    torch.manual_seed(707)
     for scale in (1e18, 1e-18, 1.0):
-        g = torch.randn(32, 64, dtype=torch.bfloat16) * scale
-        u = zeropower_via_newtonschulz5(g, steps=5, use_bf16=True)
-        assert u.dtype == torch.bfloat16 and torch.isfinite(u).all()
+        g = torch.randn(32, 64, dtype=torch.float32) * scale
+        u = zeropower_via_newtonschulz5(g, steps=5, use_bf16=False)
+        assert u.dtype == torch.float32 and torch.isfinite(u).all()
         if scale == 1.0:
-            svals = torch.linalg.svdvals(u.float())
+            svals = torch.linalg.svdvals(u)
             assert float(svals.max()) < 1.35
 
     # 2) 3D stacked MoE experts [E, D_out, D_in] incluidos en Muon y batcheados vía bmm
@@ -920,17 +985,25 @@ def test_p0_7_muon_ns5_bf16_extreme_3d_moe_batched_and_per_param_step() -> None:
     assert opt.state[m.bias_1d]["step"] == 4
     assert opt.state[m.unused_1d]["step"] == 1
 
-    # 3) CUDA verificación: BF16 NS-5 + foreach Muon & ScheduleFree sin NaN
+    # 3) CUDA verificación (#1934): rechaza BF16 y valida FP32 extremo + rank-1
     if torch.cuda.is_available():
-        g_cuda = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16) * 1e18
-        u_cuda = zeropower_via_newtonschulz5(g_cuda, steps=5, use_bf16=True)
-        assert u_cuda.dtype == torch.bfloat16 and torch.isfinite(u_cuda).all()
-        # Rank-1 matriz en BF16 donde sigma_max sin margen 1.01 podría pasar > 1.0
+        g_cuda_bf = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+                r"use_bf16=True is forbidden in zeropower_via_newtonschulz5"
+            ),
+        ):
+            zeropower_via_newtonschulz5(g_cuda_bf, steps=5, use_bf16=True)
+        g_cuda = torch.randn(64, 128, device="cuda", dtype=torch.float32) * 1e18
+        u_cuda = zeropower_via_newtonschulz5(g_cuda, steps=5, use_bf16=False)
+        assert u_cuda.dtype == torch.float32 and torch.isfinite(u_cuda).all()
         v_r1 = torch.randn(64, 1, device="cuda", dtype=torch.float32)
-        g_r1 = (v_r1 @ v_r1.T).to(torch.bfloat16)
-        u_r1 = zeropower_via_newtonschulz5(g_r1, steps=5, use_bf16=True)
-        assert torch.isfinite(u_r1).all()
-        assert float(torch.linalg.svdvals(u_r1.float()).max()) < 1.35
+        g_r1 = v_r1 @ v_r1.T
+        u_r1 = zeropower_via_newtonschulz5(g_r1, steps=5, use_bf16=False)
+        assert u_r1.dtype == torch.float32 and torch.isfinite(u_r1).all()
+        assert float(torch.linalg.svdvals(u_r1).max()) < 1.35
 
         m_gpu = _StackedMoE().cuda()
         opt_gpu = MuonHybridOptimizer(m_gpu, lr=1e-2, weight_decay=1e-4, use_bf16_ns=True)

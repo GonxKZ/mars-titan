@@ -3743,16 +3743,23 @@ def test_pass3_slice_a_p0_r1_p1_r2_r3_and_p2_r5_r6_r7() -> None:
             f"Pre-import check failed for `{stmt}`: rc={proc.returncode} "
             f"out={proc.stdout!r} err={proc.stderr!r}"
         )
-    # Untouched fresh subprocess accepts IEEE default cleanly
+    # Fresh subprocess is knob-pure on import and passes after explicit runtime enforcement
     proc_clean = subprocess.run(
         [
             sys.executable,
             "-W",
             "error",
             "-c",
-            "import sys; sys.path.insert(0, 'src'); "
+            "import sys, torch; sys.path.insert(0, 'src'); "
+            "b = (torch.backends.cudnn.allow_tf32, torch.backends.cudnn.conv.fp32_precision, "
+            "torch.backends.cudnn.rnn.fp32_precision); "
             "from mars_titan.v15.tier_b.intra_family_deep_coupling import "
-            "assert_v15_strict_fp32_runtime; assert_v15_strict_fp32_runtime(); print('CLEAN')",
+            "assert_v15_strict_fp32_runtime, configure_v15_strict_fp32_runtime; "
+            "a = (torch.backends.cudnn.allow_tf32, torch.backends.cudnn.conv.fp32_precision, "
+            "torch.backends.cudnn.rnn.fp32_precision); "
+            "assert a == b, f'import mutated cudnn: {b!r} -> {a!r}'; "
+            "configure_v15_strict_fp32_runtime(); "
+            "assert_v15_strict_fp32_runtime(); print('CLEAN')",
         ],
         env=env_sub,
         capture_output=True,

@@ -43,6 +43,20 @@ def _domain_catalog_membership_prior(n_modalities: int, n_cortical_areas: int) -
     return logits
 
 
+def _assert_strict_fp32_hrr(*tensors: torch.Tensor | None) -> None:
+    """Enforce strict IEEE FP32/FP64 policy (#1934) across hypergraph_hrr entrypoints."""
+    for t in tensors:
+        if t is None:
+            continue
+        if t.is_complex() or (
+            t.is_floating_point() and t.dtype not in (torch.float32, torch.float64)
+        ):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {t.dtype} "
+                "in hypergraph_hrr (only float32/float64 allowed)"
+            )
+
+
 class RMTSpilloverHypergraph(nn.Module):
     """Hipergrafo transversal lineal `O(N*K)` estrictamente equivariante por permutación."""
 
@@ -75,29 +89,82 @@ class RMTSpilloverHypergraph(nn.Module):
         x: torch.Tensor,
         *,
         rmt_loadings: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Propaga mensajes vértice -> hiperarista -> vértice en `O(N*K*D)` (cero host-syncs)."""
+        _assert_strict_fp32_hrr(x, rmt_loadings)
         h = x
+        n_assets = int(h.shape[0])
         scale = 1.0 / math.sqrt(self.hidden_dim)
-        # Incidencia suave equivariante: logits [N, K]
+        if fm8_partition_ids is None:
+            # Incidencia suave equivariante: logits [N, K]
+            logits = (self.node_norm(h) @ self.edge_queries.T) * scale
+            if rmt_loadings is not None and rmt_loadings.shape[-1] == self.rmt_dim:
+                logits = logits + self.rmt_proj(rmt_loadings.to(device=h.device, dtype=h.dtype))
+            inc = torch.softmax(logits, dim=-1)  # [N, K]
+            # Normalización por grado de hiperarista (evita dominancia de grupos gigantes)
+            edge_deg = inc.sum(dim=0, keepdim=True).clamp_min(1e-6)  # [1, K]
+            inc_norm = inc / edge_deg
+
+            out_s = self.out_scale.to(dtype=h.dtype)
+            for _ in range(self.n_rounds):
+                # Vértice -> Hiperarista: [K, D] = [K, N] @ [N, D]
+                v = F.silu(self.msg_in(self.node_norm(h)))
+                edge_state = inc_norm.T @ v
+                # Hiperarista -> Vértice: [N, K] @ [K, D]
+                node_msg = self.msg_out(inc @ edge_state)
+                h = h + out_s * node_msg
+
+            ent = -(inc * torch.log(inc.clamp_min(1e-8))).sum(dim=-1).mean()
+            return h, dict(incidence_entropy=ent.detach())
+
+        # Pass-5 [P1-4]: Zero-sync 128-bucket FM-8 isolated hypergraph propagation (0 host syncs)
+        from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+        _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, h.device)
+        if n_assets == 0:
+            z0 = torch.zeros((), device=h.device, dtype=h.dtype)
+            return torch.zeros_like(h), dict(incidence_entropy=z0)
+        vp_col = vp.unsqueeze(-1)
+        h = torch.where(vp_col, h, torch.zeros_like(h))
         logits = (self.node_norm(h) @ self.edge_queries.T) * scale
         if rmt_loadings is not None and rmt_loadings.shape[-1] == self.rmt_dim:
-            logits = logits + self.rmt_proj(rmt_loadings.to(device=h.device, dtype=h.dtype))
-        inc = torch.softmax(logits, dim=-1)  # [N, K]
-        # Normalización por grado de hiperarista (evita dominancia de grupos gigantes)
-        edge_deg = inc.sum(dim=0, keepdim=True).clamp_min(1e-6)  # [1, K]
-        inc_norm = inc / edge_deg
+            rmt_clean = torch.where(
+                vp_col,
+                rmt_loadings.to(device=h.device, dtype=h.dtype),
+                torch.zeros((n_assets, self.rmt_dim), device=h.device, dtype=h.dtype),
+            )
+            logits = logits + self.rmt_proj(rmt_clean)
+        inc_raw = torch.softmax(logits, dim=-1)
+        inc = torch.where(vp_col, inc_raw, torch.zeros_like(inc_raw))  # [N, K]
+        k_edges = int(inc.shape[1])
+        d_hid = int(h.shape[1])
+
+        deg_b = torch.zeros(
+            (_FM8_NUM_BUCKETS, k_edges), device=h.device, dtype=torch.float64
+        ).scatter_add(0, p_safe.unsqueeze(-1).expand(n_assets, k_edges), inc.to(torch.float64))
+        inc_norm64 = torch.where(
+            vp_col,
+            inc.to(torch.float64) / deg_b.clamp_min(1e-6)[p_safe],
+            torch.zeros((n_assets, k_edges), device=h.device, dtype=torch.float64),
+        )
 
         out_s = self.out_scale.to(dtype=h.dtype)
+        idx_3d = p_safe.view(n_assets, 1, 1).expand(n_assets, k_edges, d_hid)
         for _ in range(self.n_rounds):
-            # Vértice -> Hiperarista: [K, D] = [K, N] @ [N, D]
-            v = F.silu(self.msg_in(self.node_norm(h)))
-            edge_state = inc_norm.T @ v
-            # Hiperarista -> Vértice: [N, D] = [N, K] @ [K, D]
-            node_msg = self.msg_out(inc @ edge_state)
-            h = h + out_s * node_msg
+            v_raw = F.silu(self.msg_in(self.node_norm(h)))
+            v = torch.where(vp_col, v_raw, torch.zeros_like(v_raw))
+            contrib = inc_norm64.unsqueeze(-1) * v.to(torch.float64).unsqueeze(1)
+            edge_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, k_edges, d_hid), device=h.device, dtype=torch.float64
+            ).scatter_add(0, idx_3d, contrib)
+            msg_in = torch.einsum("nk,nkd->nd", inc.to(torch.float64), edge_b[p_safe]).to(h.dtype)
+            node_msg = self.msg_out(msg_in)
+            h = torch.where(vp_col, h + out_s * node_msg, torch.zeros_like(h))
 
-        ent = -(inc * torch.log(inc.clamp_min(1e-8))).sum(dim=-1).mean()
+        ent_row = -(inc_raw * torch.log(inc_raw.clamp_min(1e-8))).sum(dim=-1)
+        valid_cnt = vp.to(dtype=h.dtype).sum().clamp_min(1.0)
+        ent = torch.where(vp, ent_row, torch.zeros_like(ent_row)).sum() / valid_cnt
         return h, dict(incidence_entropy=ent.detach())
 
 
@@ -142,23 +209,134 @@ class HRRModernHopfieldMemory(nn.Module):
         nn.init.normal_(self.out_proj.weight, std=0.05)
         nn.init.zeros_(self.out_proj.bias)
 
+    class _SO2UnitPairFP64Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: object, re: torch.Tensor, im: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            re64 = re.detach().to(dtype=torch.float64)
+            im64 = im.detach().to(dtype=torch.float64)
+            nonzero = (re64 != 0.0) | (im64 != 0.0)
+            re_s = torch.where(nonzero, re64, torch.ones_like(re64))
+            im_s = torch.where(nonzero, im64, torch.zeros_like(im64))
+            scale = torch.maximum(re_s.abs(), im_s.abs())
+            rn = re_s / scale
+            im_n = im_s / scale
+            rad_n = torch.sqrt(rn * rn + im_n * im_n)
+            u_re = torch.where(nonzero, rn / rad_n, torch.ones_like(re64))
+            u_im = torch.where(nonzero, im_n / rad_n, torch.zeros_like(im64))
+            ctx.re_dtype = re.dtype  # type: ignore[attr-defined]
+            ctx.im_dtype = im.dtype  # type: ignore[attr-defined]
+            ctx.save_for_backward(u_re, u_im, scale, rad_n, nonzero)  # type: ignore[attr-defined]
+            return u_re, u_im
+
+        @staticmethod
+        def backward(
+            ctx: object, g_re: torch.Tensor, g_im: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            u_re, u_im, scale, rad_n, nonzero = ctx.saved_tensors  # type: ignore[attr-defined]
+            gr64 = g_re.to(dtype=torch.float64)
+            gi64 = g_im.to(dtype=torch.float64)
+            dot = u_re * gr64 + u_im * gi64
+            r64 = (scale * rad_n).clamp_min(1e-300)
+            dr = torch.where(nonzero, (gr64 - dot * u_re) / r64, torch.zeros_like(gr64))
+            di = torch.where(nonzero, (gi64 - dot * u_im) / r64, torch.zeros_like(gi64))
+            tan_max = float(2.0**126)
+            if ctx.re_dtype == torch.float32:  # type: ignore[attr-defined]
+                dr = dr.clamp(-tan_max, tan_max)
+            if ctx.im_dtype == torch.float32:  # type: ignore[attr-defined]
+                di = di.clamp(-tan_max, tan_max)
+            return (
+                dr.to(dtype=ctx.re_dtype),  # type: ignore[attr-defined]
+                di.to(dtype=ctx.im_dtype),  # type: ignore[attr-defined]
+            )
+
+    @staticmethod
+    def _so2_unit_pairs(b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overflow/subnormal-safe real-pair `SO(2)` unit phasors `(re, im)` (zero `complex*`).
+
+        Uses double-``where`` input masking, detached ``L_inf`` pre-scaling, and bounded
+        FP32 tangent cotangent clamping (`<= 2^126`, matching `K6`) so gradients stay exact
+        and 100% finite down to subnormal `1.4e-45` and at `(0, 0)`.
+        """
+        if b.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {b.dtype} "
+                "in _so2_unit_pairs (only float32/float64 allowed)"
+            )
+        d = b.shape[-1]
+        n_pairs = d // 2
+        b_even = b[..., : 2 * n_pairs]
+        re = b_even[..., 0::2]
+        im = b_even[..., 1::2]
+        u_re, u_im = HRRModernHopfieldMemory._SO2UnitPairFP64Fn.apply(re, im)  # type: ignore[misc]
+        return u_re, u_im
+
+    @staticmethod
+    def _assert_strict_fp32_or_fp64(x: torch.Tensor, y: torch.Tensor, op_name: str) -> None:
+        if x.dtype not in (torch.float32, torch.float64) or y.dtype not in (
+            torch.float32,
+            torch.float64,
+        ):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype ({x.dtype}, {y.dtype}) "
+                f"in {op_name} (only float32/float64 allowed; complex/fp16/bf16/fp8 rejected)"
+            )
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            raise RuntimeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in {op_name}"
+            )
+
     @staticmethod
     def circular_bind(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Enlace holográfico exacto `a ⊛ b = irfft(rfft(a) * rfft(b))` en O(d log d)."""
+        """Real-pair `SO(2)` unitary FHRR binding in `O(d)` (F-17: zero `complex64`/`rfft`)."""
+        HRRModernHopfieldMemory._assert_strict_fp32_or_fp64(a, b, "circular_bind")
         d = a.shape[-1]
-        fa = torch.fft.rfft(a.float(), n=d, dim=-1)
-        fb = torch.fft.rfft(b.float(), n=d, dim=-1)
-        out = torch.fft.irfft(fa * fb, n=d, dim=-1)
-        return out.to(dtype=a.dtype)
+        n_pairs = d // 2
+        if n_pairs == 0:
+            b64 = b.to(device=a.device, dtype=torch.float64)
+            s_unit = torch.where(b64 != 0.0, torch.sign(b64), torch.ones_like(b64))
+            return (a.to(dtype=torch.float64) * s_unit).to(dtype=a.dtype)
+        a64 = a[..., : 2 * n_pairs].to(dtype=torch.float64)
+        a_re, a_im = a64[..., 0::2], a64[..., 1::2]
+        u_re, u_im = HRRModernHopfieldMemory._so2_unit_pairs(b.to(device=a.device))
+        o_re = a_re * u_re - a_im * u_im
+        o_im = a_re * u_im + a_im * u_re
+        out_even = torch.stack((o_re, o_im), dim=-1).reshape(*a.shape[:-1], 2 * n_pairs)
+        if 2 * n_pairs < d:
+            b_tail = b[..., 2 * n_pairs :].to(device=a.device, dtype=torch.float64)
+            s_tail = torch.where(b_tail != 0.0, torch.sign(b_tail), torch.ones_like(b_tail))
+            tail = a[..., 2 * n_pairs :].to(dtype=torch.float64) * s_tail
+            out64 = torch.cat((out_even, tail), dim=-1)
+        else:
+            out64 = out_even
+        return out64.to(dtype=a.dtype)
 
     @staticmethod
     def circular_unbind(bound: torch.Tensor, role: torch.Tensor) -> torch.Tensor:
-        """Desenlace aproximado (correlación circular) `bound ★ role`."""
+        """Exact inverse real-pair `SO(2)` unitary FHRR unbinding `bound * conj(role)` (F-17)."""
+        HRRModernHopfieldMemory._assert_strict_fp32_or_fp64(bound, role, "circular_unbind")
         d = bound.shape[-1]
-        fc = torch.fft.rfft(bound.float(), n=d, dim=-1)
-        fr = torch.fft.rfft(role.float(), n=d, dim=-1)
-        out = torch.fft.irfft(fc * torch.conj(fr), n=d, dim=-1)
-        return out.to(dtype=bound.dtype)
+        n_pairs = d // 2
+        if n_pairs == 0:
+            r64 = role.to(device=bound.device, dtype=torch.float64)
+            s_unit = torch.where(r64 != 0.0, torch.sign(r64), torch.ones_like(r64))
+            return (bound.to(dtype=torch.float64) * s_unit).to(dtype=bound.dtype)
+        c64 = bound[..., : 2 * n_pairs].to(dtype=torch.float64)
+        c_re, c_im = c64[..., 0::2], c64[..., 1::2]
+        u_re, u_im = HRRModernHopfieldMemory._so2_unit_pairs(role.to(device=bound.device))
+        o_re = c_re * u_re + c_im * u_im
+        o_im = c_im * u_re - c_re * u_im
+        out_even = torch.stack((o_re, o_im), dim=-1).reshape(*bound.shape[:-1], 2 * n_pairs)
+        if 2 * n_pairs < d:
+            r_tail = role[..., 2 * n_pairs :].to(device=bound.device, dtype=torch.float64)
+            s_tail = torch.where(r_tail != 0.0, torch.sign(r_tail), torch.ones_like(r_tail))
+            out64 = torch.cat(
+                (out_even, bound[..., 2 * n_pairs :].to(dtype=torch.float64) * s_tail), dim=-1
+            )
+        else:
+            out64 = out_even
+        return out64.to(dtype=bound.dtype)
 
     def _encode_key(
         self,
@@ -166,6 +344,18 @@ class HRRModernHopfieldMemory(nn.Module):
         regime_key: torch.Tensor | None = None,
         sector_key: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        for _kname, _kt in (
+            ("query", query),
+            ("regime_key", regime_key),
+            ("sector_key", sector_key),
+        ):
+            if _kt is not None and (
+                _kt.is_complex() or _kt.dtype not in (torch.float32, torch.float64)
+            ):
+                raise TypeError(
+                    f"STRICT_FP32_POLICY_VIOLATION (#1934): HRRModernHopfieldMemory._encode_key "
+                    f"rejects forbidden {_kname} dtype {_kt.dtype} (only float32/float64 allowed)"
+                )
         k = F.normalize(query, dim=-1, eps=1e-6)
         if regime_key is not None:
             rk = F.normalize(
@@ -307,6 +497,7 @@ class HRRModernHopfieldMemory(nn.Module):
         return_signal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Almacena `k_proto` prototipos comprimidos por sesión en ranuras Hopfield y trazas HRR."""
+        _assert_strict_fp32_hrr(query, value, regime_key, sector_key, return_signal)
         q_det_raw = query.detach()
         v_det_raw = value.detach()
         q_ok_row = torch.isfinite(q_det_raw).all(dim=-1)
@@ -395,6 +586,7 @@ class HRRModernHopfieldMemory(nn.Module):
         sector_key: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Recuperación Modern Hopfield (Ramsauer) + fusión activa de `self.traces` (cero syncs)."""
+        _assert_strict_fp32_hrr(query, regime_key, sector_key)
         n_assets = query.shape[0]
         device, dtype = query.device, query.dtype
         calc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
@@ -524,10 +716,17 @@ class HolographicBrain3L(nn.Module):
         *,
         regime_vec: torch.Tensor | None = None,
         rmt_loadings: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, object]]:
         """Transforma `[N, M, D]` respetando `modality_mask [N, M]` (aislamiento `NaN` seguro)."""
+        _assert_strict_fp32_hrr(mod_tokens, modality_mask, regime_vec, rmt_loadings)
         n_assets, n_mod, d_model = mod_tokens.shape
         mask_bool = modality_mask.to(device=mod_tokens.device) > 0.5
+        if fm8_partition_ids is not None:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_hb, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, mod_tokens.device)
+            mask_bool = mask_bool & vp_hb.unsqueeze(-1)
         zeros_tok = torch.zeros_like(mod_tokens)
         present_tokens = torch.where(mask_bool.unsqueeze(-1), mod_tokens, zeros_tok)
 
@@ -585,7 +784,9 @@ class HolographicBrain3L(nn.Module):
 
         # --- NIVEL 2: Intercambio transversal entre activos vía Hipergrafo RMT ---
         summary_in = nodes.mean(dim=1)  # [N, D]
-        summary_l2, hg_diag = self.hypergraph_l2(summary_in, rmt_loadings=rmt_loadings)
+        summary_l2, hg_diag = self.hypergraph_l2(
+            summary_in, rmt_loadings=rmt_loadings, fm8_partition_ids=fm8_partition_ids
+        )
         l2_delta = summary_l2 - summary_in
 
         # Lectura de vuelta hacia modalidades presentes (conservando 0 exacto en ausentes)

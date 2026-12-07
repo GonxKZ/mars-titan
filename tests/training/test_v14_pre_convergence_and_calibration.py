@@ -2935,7 +2935,7 @@ def test_w_codex_final_signoff_regressions(tmp_path: Path, monkeypatch: pytest.M
     snap_ema = ema.state_dict()
     with pytest.raises(ValueError, match="Negative"):
         ema.load_state_dict({**snap_ema, "swa_count": -1})
-    with pytest.raises(ValueError, match="Nonfinite FP32"):
+    with pytest.raises(ValueError, match=r"Nonfinite(?: or FP32-overflowing| FP32)"):
         ema.load_state_dict(
             {
                 **snap_ema,

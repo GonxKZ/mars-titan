@@ -292,6 +292,86 @@ def _fm8_tail_listnet_loss_zero_sync(
     return part_kl.sum().to(dtype=pred.dtype)
 
 
+def _fm8_factor_neutralize_zero_sync(
+    alpha: torch.Tensor,
+    exposures: torch.Tensor,
+    fm8_partition_ids: torch.Tensor,
+    *,
+    ridge_scale: float = 1e-3,
+    ridge_floor: float = 1e-4,
+) -> torch.Tensor:
+    """Zero-sync 128-bucket FP64 differentiable cross-sectional factor neutralization (`FIX-03`).
+
+    Supports `alpha [N, C]` (or `[N, K, H]` reshaped internally). Guarantees `0.000e+00`
+    cross-market bleed, zero `.item()` / `.nonzero()` / `torch.unique` host-syncs, and exact
+    zero output/gradient on invalid/padding FM-8 rows.
+    """
+    n_assets = int(alpha.shape[0])
+    device = alpha.device
+    orig_shape = alpha.shape
+    orig_dtype = alpha.dtype
+    if n_assets == 0:
+        return torch.zeros_like(alpha)
+    _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+    a2 = alpha.reshape(n_assets, -1)
+    n_cols = int(a2.shape[1])
+    k_fac = int(exposures.shape[-1])
+    v_col = valid_p.unsqueeze(-1)
+    a64 = torch.where(
+        v_col,
+        a2.to(dtype=torch.float64),
+        torch.zeros((n_assets, n_cols), device=device, dtype=torch.float64),
+    )
+    e_raw = exposures.detach().to(device=device, dtype=torch.float64)
+    e_fin = torch.where(torch.isfinite(e_raw), e_raw, torch.zeros_like(e_raw))
+    b64 = torch.where(
+        v_col, e_fin, torch.zeros((n_assets, k_fac), device=device, dtype=torch.float64)
+    )
+
+    cnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=torch.float64)
+    cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_col.to(dtype=torch.float64))
+    cnt_safe = cnt_b.clamp_min(1.0)
+
+    idx_c = p_safe.unsqueeze(-1).expand(n_assets, n_cols)
+    asum_b = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+    asum_b.scatter_add_(0, idx_c, a64)
+    a_cent = torch.where(v_col, a64 - (asum_b / cnt_safe)[p_safe], torch.zeros_like(a64))
+
+    if k_fac == 0:
+        return a_cent.to(dtype=orig_dtype).reshape(orig_shape)
+
+    idx_k = p_safe.unsqueeze(-1).expand(n_assets, k_fac)
+    bsum_b = torch.zeros((_FM8_NUM_BUCKETS, k_fac), device=device, dtype=torch.float64)
+    bsum_b.scatter_add_(0, idx_k, b64)
+    b_cent = torch.where(v_col, b64 - (bsum_b / cnt_safe)[p_safe], torch.zeros_like(b64))
+
+    gram_flat = torch.zeros((_FM8_NUM_BUCKETS, k_fac * k_fac), device=device, dtype=torch.float64)
+    outer_b = (b_cent.unsqueeze(2) * b_cent.unsqueeze(1)).reshape(n_assets, k_fac * k_fac)
+    gram_flat.scatter_add_(0, p_safe.unsqueeze(-1).expand(n_assets, k_fac * k_fac), outer_b)
+    gram_b = gram_flat.view(_FM8_NUM_BUCKETS, k_fac, k_fac)
+    tr_b = gram_b.diagonal(dim1=-2, dim2=-1).sum(dim=-1).view(_FM8_NUM_BUCKETS, 1, 1)
+    ridge_b = (float(ridge_scale) * tr_b / float(k_fac)).clamp_min(float(ridge_floor))
+    eye_k = torch.eye(k_fac, device=device, dtype=torch.float64).unsqueeze(0)
+    gram_reg = gram_b + ridge_b * eye_k
+
+    rhs_b = torch.zeros((_FM8_NUM_BUCKETS, k_fac, n_cols), device=device, dtype=torch.float64)
+    for ki in range(k_fac):
+        rk = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+        rk.scatter_add_(0, idx_c, b_cent[:, ki : ki + 1] * a_cent)
+        rhs_b[:, ki, :] = rk
+    coef_b, _ = torch.linalg.solve_ex(gram_reg, rhs_b, check_errors=False)
+    coef_b = torch.where(torch.isfinite(coef_b), coef_b, torch.zeros_like(coef_b))
+    fit = torch.zeros_like(a_cent)
+    for ki in range(k_fac):
+        fit = fit + b_cent[:, ki : ki + 1] * coef_b[p_safe, ki, :]
+    has_enough = (cnt_b > 2.5)[p_safe]
+    res = torch.where(v_col & has_enough, a_cent - fit, a_cent)
+    rsum_b = torch.zeros((_FM8_NUM_BUCKETS, n_cols), device=device, dtype=torch.float64)
+    rsum_b.scatter_add_(0, idx_c, res)
+    res_c = torch.where(v_col, res - (rsum_b / cnt_safe)[p_safe], torch.zeros_like(res))
+    return res_c.to(dtype=orig_dtype).reshape(orig_shape)
+
+
 def _fm8_project_neutral_box_zero_sync(
     w_raw: torch.Tensor,
     p_safe: torch.Tensor,
@@ -299,12 +379,71 @@ def _fm8_project_neutral_box_zero_sync(
     *,
     pos_cap: float,
     gross_limit: float,
+    use_k4_kernel: bool = True,
 ) -> torch.Tensor:
-    """Zero-sync 128-bucket dollar-neutral box projection with exact implicit tangent."""
+    """Zero-sync 128-bucket dollar-neutral box projection with `K4-KKT-VAL` Triton fast path.
+
+    Routes FP32/FP64 inputs (outside CUDA Graph capture, when `_FM8_NUM_BUCKETS * N <= 65536`,
+    i.e. `N <= 512`, with strict IEEE-754 knobs active) to certified
+    `fused_box_neutral_kkt_proj_fp32` (`K4`, exact internal FP64 KKT + implicit backward) using
+    fixed 128-bucket out-of-place scatter (`0` `torch.unique`/`.item()`/`.nonzero()` syncs!).
+    Falls back cleanly to exact zero-sync 128-bucket FP64 bisection for `N > 512`, CUDA graph
+    capture, `use_k4_kernel=False`, or virgin-CPU default cuDNN TF32 knobs, always returning
+    `w_raw.dtype`.
+    """
     device = w_raw.device
+    orig_dtype = w_raw.dtype
     cap = float(pos_cap)
+    glim = float(gross_limit)
+    n_assets = int(w_raw.shape[0])
+    is_capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    is_virgin_cpu_tf32 = (device.type == "cpu") and (
+        torch.backends.cudnn.conv.fp32_precision == "tf32"
+        or torch.backends.cudnn.rnn.fp32_precision == "tf32"
+    )
+    if (
+        use_k4_kernel
+        and n_assets > 0
+        and (_FM8_NUM_BUCKETS * n_assets) <= 65536
+        and not is_capturing
+        and not is_virgin_cpu_tf32
+        and orig_dtype in (torch.float32, torch.float64)
+        and not (torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"))
+    ):
+        from mars_titan.v15.kernels.triton_v15_decision_kernels import (
+            fused_box_neutral_kkt_proj_fp32,
+        )
+
+        p_row = p_safe.unsqueeze(0)
+        w32 = w_raw.to(dtype=torch.float32)
+        w_safe = torch.where(active_row, w32, torch.zeros_like(w32))
+        z_pad = torch.zeros(
+            (_FM8_NUM_BUCKETS, n_assets), device=device, dtype=torch.float32
+        ).scatter(0, p_row, w_safe.unsqueeze(0))
+        t_mask = torch.zeros((_FM8_NUM_BUCKETS, n_assets), device=device, dtype=torch.bool).scatter(
+            0, p_row, active_row.unsqueeze(0)
+        )
+        lo_pad = torch.where(t_mask, torch.full_like(z_pad, -cap), torch.zeros_like(z_pad))
+        hi_pad = torch.where(t_mask, torch.full_like(z_pad, cap), torch.zeros_like(z_pad))
+        err_flag = torch.zeros((1,), device=device, dtype=torch.int32)
+        w_pad = fused_box_neutral_kkt_proj_fp32(
+            z_pad,
+            lo_pad,
+            hi_pad,
+            market_neutral=True,
+            target_sum=0.0,
+            gross_cap=glim,
+            tradable_mask=t_mask,
+            check_finite=False,
+            strict_feasibility=False,
+            out_err_flag=err_flag,
+        )
+        w_gathered = w_pad.gather(0, p_row).squeeze(0).to(dtype=orig_dtype)
+        return torch.where(active_row, w_gathered, torch.zeros_like(w_raw))
+
+    w64 = w_raw.to(dtype=torch.float64)
     with torch.no_grad():
-        wd = w_raw.detach()
+        wd = w64.detach()
         pos_inf = torch.full((_FM8_NUM_BUCKETS,), float("inf"), device=device, dtype=torch.float64)
         neg_inf = torch.full((_FM8_NUM_BUCKETS,), float("-inf"), device=device, dtype=torch.float64)
         lo_b = pos_inf.scatter_reduce(
@@ -325,22 +464,21 @@ def _fm8_project_neutral_box_zero_sync(
             hi_b = torch.where(s_buf > 0.0, hi_b, mid)
         lam_b = 0.5 * (lo_b + hi_b)
 
-    free = active_row & ((w_raw.detach() - lam_b[p_safe]).abs() < (cap - 1e-12))
+    free = active_row & ((w64.detach() - lam_b[p_safe]).abs() < (cap - 1e-12))
     f_cnt = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
     f_sum = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
     f_cnt.scatter_add_(0, p_safe, free.to(dtype=torch.float64))
-    f_sum.scatter_add_(0, p_safe, torch.where(free, w_raw - w_raw.detach(), 0.0))
+    f_sum.scatter_add_(0, p_safe, torch.where(free, w64 - w64.detach(), 0.0))
     lam_eff = lam_b[p_safe] + (f_sum / f_cnt.clamp_min(1.0))[p_safe]
     w_box = torch.where(
         active_row,
-        torch.clamp(w_raw - lam_eff, min=-cap, max=cap),
-        torch.zeros_like(w_raw),
+        torch.clamp(w64 - lam_eff, min=-cap, max=cap),
+        torch.zeros_like(w64),
     )
     gross_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
     gross_b.scatter_add_(0, p_safe, w_box.abs())
-    glim = float(gross_limit)
     scale_b = torch.where(gross_b > glim, glim / gross_b.clamp_min(1e-12), torch.ones_like(gross_b))
-    return w_box * scale_b[p_safe]
+    return (w_box * scale_b[p_safe]).to(dtype=orig_dtype)
 
 
 def _fm8_portfolio_and_sharpe_zero_sync(
@@ -469,7 +607,9 @@ def _fm8_portfolio_and_sharpe_zero_sync(
     gross_b.scatter_add_(0, p_safe, w_fin * y1_safe)
     turn_elem = (w - w0).abs() if w_prev is not None else w.abs()
     turn_b.scatter_add_(0, p_safe, torch.where(row_fin, turn_elem, 0.0))
-    pvar_b.scatter_add_(0, p_safe, torch.where(row_fin, (w * vol_raw).pow(2), 0.0))
+    pvar_b.scatter_add_(
+        0, p_safe, torch.where(row_fin, (w * vol_raw.detach().clamp_min(1e-2)).pow(2), 0.0)
+    )
     yfin_cnt_b.scatter_add_(0, p_safe, y1_fin.to(dtype=torch.float64))
     net_b = gross_b - float(l1_cost) * turn_b
     pvol_b = torch.sqrt(pvar_b + 1e-8)
@@ -777,10 +917,16 @@ class MultiHorizonGranularHead(nn.Module):
         exposures_dim: int = 9,
         tabm_k: int = 1,
         norm_kind: str = "layernorm",
+        neutralize_alpha_in_forward: bool = False,
+        pre_head_demean_alpha: float = 0.0,
     ) -> None:
         super().__init__()
         if tabm_k < 1:
             raise ValueError(f"tabm_k debe ser >= 1; recibido {tabm_k}")
+        if not (0.0 <= float(pre_head_demean_alpha) <= 1.0):
+            raise ValueError(
+                f"pre_head_demean_alpha debe estar en [0, 1]; recibido {pre_head_demean_alpha}"
+            )
         self.hidden_dim = hidden_dim
         self.horizons = horizons
         self.quantile_levels = quantile_levels
@@ -789,6 +935,8 @@ class MultiHorizonGranularHead(nn.Module):
         self.exposures_dim = exposures_dim
         self.tabm_k = int(tabm_k)
         self.norm_kind = str(norm_kind)
+        self.neutralize_alpha_in_forward = bool(neutralize_alpha_in_forward)
+        self.pre_head_demean_alpha = float(pre_head_demean_alpha)
 
         self.norm: nn.Module = (
             nn.LayerNorm(hidden_dim)
@@ -863,6 +1011,14 @@ class MultiHorizonGranularHead(nn.Module):
             if exposures is not None:
                 v_e = valid_p_mask.view(n_assets, *([1] * (exposures.ndim - 1)))
                 exposures = torch.where(v_e, exposures, torch.zeros_like(exposures))
+        # FIX-08: Optional FM-8-isolated pre-head cross-sectional demeaning (default 0.0 ->
+        # 0.000e+00 diff)
+        demean_w = float(getattr(self, "pre_head_demean_alpha", 0.0))
+        if demean_w > 0.0 and n_assets > 1:
+            h_cent = _fm8_demean_zero_sync(
+                h, fm8_partition_ids, single_part_legacy_parity=single_part_legacy_parity
+            )
+            h = (1.0 - demean_w) * h + demean_w * h_cent
         hn = self.norm(h)
         if self.tabm_k > 1 and self.tabm_r is not None and self.tabm_s is not None:
             r_k = self.tabm_r.to(device=hn.device, dtype=hn.dtype)
@@ -887,6 +1043,33 @@ class MultiHorizonGranularHead(nn.Module):
                 single_part_legacy_parity=single_part_legacy_parity,
             )
             alpha_members = alpha_c.unsqueeze(1)  # [N, 1, H]
+
+        # FIX-03: Optional differentiable forward factor neutralization (default False for legacy
+        # parity)
+        if (
+            bool(getattr(self, "neutralize_alpha_in_forward", False))
+            and exposures is not None
+            and exposures.ndim == 2
+            and int(exposures.shape[0]) == n_assets
+            and int(exposures.shape[-1]) > 0
+            and n_assets > 2
+        ):
+            from .dfl_net_sharpe_loss_v12_7 import differentiable_factor_neutralize_fp32
+
+            exp_n = torch.where(
+                torch.isfinite(exposures), exposures, torch.zeros_like(exposures)
+            ).to(device=h.device, dtype=torch.float32)
+            k_m = int(alpha_members.shape[1])
+            if fm8_partition_ids is not None and valid_p_mask is not None:
+                alpha_members = _fm8_factor_neutralize_zero_sync(
+                    alpha_members, exp_n, fm8_partition_ids
+                )
+            else:
+                am_flat = differentiable_factor_neutralize_fp32(
+                    alpha_members.reshape(n_assets, -1).float(), exp_n
+                ).to(dtype=alpha_members.dtype)
+                alpha_members = am_flat.reshape(n_assets, k_m, self.n_h)
+            alpha_c = alpha_members.mean(dim=1)
 
         if (
             self.factor_load is not None
@@ -1555,7 +1738,8 @@ class MMARRSMultiTaskLoss(nn.Module):
                 and alpha_members.shape[1] > 1
             )
             if use_tabm:
-                assert alpha_members is not None
+                if not (alpha_members is not None):
+                    raise RuntimeError("Invariant violation: alpha_members is not None")
                 am_h = alpha_members[:, :, :n_h]
                 f_ret = pred.get("factor_return")
                 p_members = (
@@ -1742,9 +1926,28 @@ class MMARRSMultiTaskLoss(nn.Module):
         # 4) Volatilidad y calibración de auto-error epistémico (enmascarado exacto por celda)
         if "vol" in targets and targets["vol"] is not None:
             y_vol_raw = targets["vol"]
-            if y_vol_raw.ndim == 1:
+            was_1d_vol = y_vol_raw.ndim == 1
+            if was_1d_vol:
                 y_vol_raw = y_vol_raw.unsqueeze(-1)
             y_vol_t = y_vol_raw[:, :n_h].to(device=device, dtype=dtype)
+            # FIX-02: Scale 1D daily realized_vol [N] by sqrt(horizons) across multi-horizon targets
+            # (zero runtime torch.tensor allocation via registered `_horizon_sqrt_buf`).
+            if was_1d_vol and n_h > 1:
+                h_buf = getattr(self, "_horizon_sqrt_buf", None)
+                if isinstance(h_buf, torch.Tensor) and int(h_buf.shape[-1]) >= n_h:
+                    h_sqrt = h_buf[:, :n_h].to(device=device, dtype=dtype)
+                else:
+                    h_vals = getattr(self, "horizons", DEFAULT_HORIZONS)[:n_h]
+                    h_sqrt = torch.stack(
+                        [
+                            torch.full(
+                                (), math.sqrt(max(float(hv), 1.0)), device=device, dtype=dtype
+                            )
+                            for hv in h_vals
+                        ],
+                        dim=0,
+                    ).view(1, -1)
+                y_vol_t = y_vol_t * h_sqrt
             vol_fin = torch.isfinite(y_vol_t) & (y_vol_t > 0.0)
             vol_valid = (vol_fin & hm_bool.unsqueeze(0)) if hm_bool is not None else vol_fin
             if fm8_valid_p is not None:
@@ -1891,7 +2094,8 @@ class MMARRSMultiTaskLoss(nn.Module):
             y1_fin = torch.isfinite(y1_c)
             y1_safe = torch.where(y1_fin, y1_c, torch.zeros_like(y1_c))
             w_fin_c = torch.where(y1_fin, w_c, torch.zeros_like(w_c))
-            vol_c = asset_vol.to(dtype=calc_dtype)
+            # FIX-02: Detach & floor vol_c so loss_sharpe cannot Goodhart-hack vol_pred -> exp(-6)
+            vol_c = asset_vol.detach().to(dtype=calc_dtype).clamp_min(1e-2)
             gross = (w_fin_c * y1_safe).sum()
             if w_prev is not None:
                 w_prev_c = torch.nan_to_num(

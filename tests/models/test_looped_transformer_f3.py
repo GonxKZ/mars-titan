@@ -305,9 +305,7 @@ def test_counterfactual_feedback_modifies_z_next_vs_no_cf_and_placebo_and_head_b
     assert not torch.allclose(out_cf["final_hidden"], out_pl["final_hidden"], atol=1e-6)
 
     # Respeto estricto a horizon_mask (solo h=0 activo -> e_horizon == 0)
-    torch.testing.assert_close(
-        out_cf["energy"]["e_horizon"], torch.zeros(()), atol=1e-7, rtol=0.0
-    )
+    torch.testing.assert_close(out_cf["energy"]["e_horizon"], torch.zeros(()), atol=1e-7, rtol=0.0)
 
     # Verificar los 10 diagnósticos 0-D requeridos sin syncs
     diag = out_cf["diagnostics"]
@@ -465,8 +463,7 @@ def test_zero_forward_buffer_mutations_spectral_post_step_hook_and_eval_balance_
     try:
         out_step = loop(x0, ctx, head=head, verifier=verifier, exposures=exposures)
         step_loss = (
-            out_step["final_pred"]["pred_return"].pow(2).mean()
-            + 0.05 * out_step["ponder_kl_loss"]
+            out_step["final_pred"]["pred_return"].pow(2).mean() + 0.05 * out_step["ponder_kl_loss"]
         )
         step_loss.backward()
         opt.step()
@@ -516,10 +513,7 @@ def test_zero_forward_buffer_mutations_spectral_post_step_hook_and_eval_balance_
 
 def test_n2600_bf16_amp_torch_compile_and_zero_host_syncs():
     """`N=2600` BF16 AMP, `torch.compile(default, dynamic=True)` y `audit_zero_host_syncs==0`."""
-    src_path = (
-        Path(__file__).resolve().parents[2]
-        / "src/mars_titan/models/mmarrs/mor_loom_pc.py"
-    )
+    src_path = Path(__file__).resolve().parents[2] / "src/mars_titan/models/mmarrs/mor_loom_pc.py"
     audit = audit_zero_host_syncs(src_path)
     assert audit["clean"] is True
     assert audit["total_findings"] == 0
@@ -541,7 +535,7 @@ def test_n2600_bf16_amp_torch_compile_and_zero_host_syncs():
         use_counterfactual=True,
     )
 
-    # 1) N = 2600 en BF16 AMP
+    # 1) Política #1934: rechaza BF16 autocast fail-closed y ejecuta N = 2600 en IEEE FP32
     n_big = 2600
     x_big = torch.randn(n_big, d_model)
     ctx_big = _make_ctx(n_big, c_dim, vol_pct=0.75, liq_pct=0.25, wass=1.6)
@@ -550,7 +544,28 @@ def test_n2600_bf16_amp_torch_compile_and_zero_host_syncs():
     conf_big = torch.rand(n_big)
 
     loop.eval()
-    with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+    with (
+        torch.no_grad(),
+        pytest.raises(
+            TypeError,
+            match=(
+                r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+                r"sub-FP32 dtype torch\.bfloat16 forbidden in mor_loom_pc"
+            ),
+        ),
+        torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16),
+    ):
+        loop(
+            x_big[:16],
+            ctx_big[:16],
+            head=head,
+            verifier=verifier,
+            exposures=exp_big[:16],
+            rmt_loadings=rmt_big[:16],
+            conflict=conf_big[:16],
+        )
+
+    with torch.no_grad():
         out_big = loop(
             x_big,
             ctx_big,
@@ -560,6 +575,7 @@ def test_n2600_bf16_amp_torch_compile_and_zero_host_syncs():
             rmt_loadings=rmt_big,
             conflict=conf_big,
         )
+    assert out_big["final_hidden"].dtype == torch.float32
     assert out_big["final_hidden"].shape == (n_big, d_model)
     assert torch.isfinite(out_big["final_hidden"]).all()
     assert torch.isfinite(out_big["final_pred"]["alpha"]).all()
@@ -671,11 +687,25 @@ def test_wave3c_f3_diff_induced_factor_cross_attention_and_family3_only_guard():
     for p_name, p in loop_diff.cross_asset_attn.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {p_name}"
 
-    # BF16 autocast + torch.compile(default, dynamic=True)
+    # Política #1934: BF16 autocast bloqueado fail-closed; eval + torch.compile en IEEE FP32
     loop_diff.eval()
-    with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        out_bf16 = loop_diff(x0, ctx, head=head, verifier=verifier, exposures=exp, rmt_loadings=rmt)
-    assert torch.isfinite(out_bf16["final_hidden"]).all()
+    with (
+        torch.no_grad(),
+        pytest.raises(
+            TypeError,
+            match=(
+                r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+                r"sub-FP32 dtype torch\.bfloat16 forbidden in counterfactual_sim"
+            ),
+        ),
+        torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16),
+    ):
+        loop_diff(x0, ctx, head=head, verifier=verifier, exposures=exp, rmt_loadings=rmt)
+
+    with torch.no_grad():
+        out_fp32 = loop_diff(x0, ctx, head=head, verifier=verifier, exposures=exp, rmt_loadings=rmt)
+    assert out_fp32["final_hidden"].dtype == torch.float32
+    assert torch.isfinite(out_fp32["final_hidden"]).all()
 
     class _DiffBundle(nn.Module):
         def __init__(self, core: nn.Module, h_m: nn.Module, v_m: nn.Module) -> None:
@@ -721,4 +751,3 @@ def test_wave3c_f3_diff_induced_factor_cross_attention_and_family3_only_guard():
             use_diff_xasset_attn=True,
             allow_short_synthetic=True,
         )
-

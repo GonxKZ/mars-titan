@@ -895,30 +895,51 @@ class FinanceFAMO:
         gamma: float = 0.01,
         ema_decay: float = 0.90,
         eps: float = 1e-6,
+        min_weight_floor: float = 0.0,
     ) -> None:
         self.n_tasks = int(n_tasks)
         self.xi = torch.zeros(self.n_tasks, device=device, dtype=torch.float32, requires_grad=True)
         self.opt = torch.optim.Adam([self.xi], lr=float(lr), weight_decay=float(gamma))
         self.ema_decay = float(ema_decay)
         self.eps = float(eps)
+        self.min_weight_floor = float(min_weight_floor)
+        if not (0.0 <= self.min_weight_floor <= 1.0 / max(1, self.n_tasks)):
+            raise ValueError(
+                f"min_weight_floor must be in [0, 1/{self.n_tasks}]; got {min_weight_floor}"
+            )
         self.prev_ema_log: torch.Tensor | None = None
         self.min_losses = torch.zeros(self.n_tasks, device=device, dtype=torch.float32)
 
     def task_weights(self) -> torch.Tensor:
-        return F.softmax(self.xi.detach(), dim=0)
+        z = F.softmax(self.xi.detach(), dim=0)
+        if self.min_weight_floor > 0.0:
+            rem = 1.0 - self.min_weight_floor * float(self.n_tasks)
+            z = self.min_weight_floor + rem * z
+        return z
 
     def combine_losses(self, losses: torch.Tensor) -> torch.Tensor:
-        z = F.softmax(self.xi.detach(), dim=0)
-        shifted = (losses.detach() - self.min_losses + self.eps).clamp_min(self.eps)
+        z = self.task_weights()
+        ml = self.min_losses.to(device=losses.device, dtype=losses.dtype)
+        # P2-1: Shift anchor strictly below detached loss when loss <= min_losses
+        # (e.g. 0.0 or negative -IC/-Sharpe) so d(comb)/d(L_i) > 0 (zero-clamp free),
+        # while staying bit-identical to legacy behavior for strictly positive losses.
+        anchor = torch.where(losses.detach() <= ml, losses.detach() - 1.0, ml)
+        shifted = (losses.detach() - anchor + self.eps).clamp_min(self.eps)
         c = 1.0 / (z / shifted).sum().clamp_min(self.eps)
-        log_l = torch.log((losses - self.min_losses + self.eps).clamp_min(self.eps))
+        log_l = torch.log((losses - anchor + self.eps).clamp_min(self.eps))
         return (c * z * log_l).sum()
 
     @torch.no_grad()
     def update_logits(self, curr_losses: torch.Tensor) -> None:
-        curr_log = torch.log(
-            (curr_losses.detach() - self.min_losses + self.eps).clamp_min(self.eps)
-        )
+        ml = self.min_losses.to(device=curr_losses.device, dtype=curr_losses.dtype)
+        need_shift = curr_losses.detach() <= ml
+        new_ml = torch.where(need_shift, curr_losses.detach() - 1.0, ml)
+        if self.prev_ema_log is not None:
+            prev_raw = torch.exp(self.prev_ema_log) + ml - self.eps
+            reanchored = torch.log((prev_raw - new_ml + self.eps).clamp_min(self.eps))
+            self.prev_ema_log = torch.where(need_shift, reanchored, self.prev_ema_log)
+        self.min_losses = new_ml.to(device=self.min_losses.device, dtype=self.min_losses.dtype)
+        curr_log = torch.log((curr_losses.detach() - new_ml + self.eps).clamp_min(self.eps))
         if self.prev_ema_log is None:
             self.prev_ema_log = curr_log.clone()
             return
@@ -930,6 +951,34 @@ class FinanceFAMO:
             z.backward(delta_log)
             self.opt.step()
         self.prev_ema_log = new_ema
+
+
+def pcgrad_h_space_project(
+    g_crps: torch.Tensor,
+    g_dfl: torch.Tensor,
+    *,
+    gamma_dfl: float = 1.0,
+    kappa: float = 0.5,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """2-group `h`-space PCGrad projection ensuring DFL never reverses/overpowers CRPS (`U-06`).
+
+    Computes in exact FP64 (zero host syncs):
+        g_dfl_perp = g_dfl - (min(0, <g_dfl, g_crps>) / (||g_crps||^2 + eps)) * g_crps
+        g_h = g_crps + gamma_dfl * min(1, kappa * ||g_crps|| / (||g_dfl_perp|| + eps)) * g_dfl_perp
+    """
+    if float(gamma_dfl) == 0.0:
+        return g_crps
+    gc = g_crps.to(dtype=torch.float64)
+    gd = g_dfl.to(device=gc.device, dtype=torch.float64)
+    dot = (gd * gc).sum()
+    gc_sq = (gc * gc).sum()
+    gc_norm = torch.sqrt(gc_sq + float(eps))
+    proj_scale = torch.clamp(dot, max=0.0) / (gc_sq + float(eps))
+    gd_perp = gd - proj_scale * gc
+    gd_norm = torch.sqrt((gd_perp * gd_perp).sum() + float(eps))
+    cap_scale = torch.clamp((float(kappa) * gc_norm) / (gd_norm + float(eps)), max=1.0)
+    return (gc + float(gamma_dfl) * cap_scale * gd_perp).to(dtype=g_crps.dtype)
 
 
 _PRE_CAL_PARAM_NAMES: frozenset[str] = frozenset({"g_cal", "a_cal_raw", "b_cal"})

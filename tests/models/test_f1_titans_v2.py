@@ -214,9 +214,7 @@ def test_dual_axis_lyapunov_contraction_and_100x_shock_stability():
     m_a_next, cond_ub = mem_lin._proximal_cohort_step(
         st_a["M_mkt"], k_h, v_h, c_unif, alpha_h, theta_h
     )
-    m_b_next, _ = mem_lin._proximal_cohort_step(
-        st_b["M_mkt"], k_h, v_h, c_unif, alpha_h, theta_h
-    )
+    m_b_next, _ = mem_lin._proximal_cohort_step(st_b["M_mkt"], k_h, v_h, c_unif, alpha_h, theta_h)
     diff_after = (m_a_next - m_b_next).norm(dim=(-2, -1))
     assert float(cond_ub) <= 1.0 + 0.20 + 1e-6
     assert torch.all(diff_after <= (1.0 - 0.15) * diff_before + 1e-5)
@@ -488,15 +486,13 @@ def test_tabm_k8_head_only_diversity_per_member_loss_and_single_fista_crps(monke
     am = out_k8["alpha_members"]
     assert am.shape == (n_assets, 8, len(horizons))
     # Cada miembro está centrado transversalmente y su media coincide con `alpha`
-    torch.testing.assert_close(
-        am.mean(dim=0), torch.zeros(8, len(horizons)), atol=1e-5, rtol=1e-5
-    )
+    torch.testing.assert_close(am.mean(dim=0), torch.zeros(8, len(horizons)), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(am.mean(dim=1), out_k8["alpha"], atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(
         out_k8["pred_return"], out_k8["factor_return"] + out_k8["alpha"], atol=1e-6, rtol=1e-6
     )
     # Diversidad no colapsada entre miembros
-    assert float(am.std(dim=1).mean()) > 1e-5
+    assert float(am.detach().std(dim=1).mean().item()) > 1e-5
 
     # 3) Supervisión por miembro: P+ FISTA y CRPS se ejecutan SOLO 1x (no 8x!),
     #    y los miembros k reciben gradientes distintos (sin colapso BatchEnsemble!)
@@ -573,9 +569,7 @@ def test_gaussian_rank_ic_cn_ties_nans_liqw3_horizon_mask_and_fm7_guard():
     perm = torch.arange(n_assets)
     perm[:6] = torch.tensor([5, 3, 1, 4, 0, 2])  # permuta bloque limit-up empatado
     p_det = pred.detach()
-    l_orig = MMARRSMultiTaskLoss._neutralized_ic_loss(
-        p_det, y_cn, use_gaussian_rank_targets=True
-    )
+    l_orig = MMARRSMultiTaskLoss._neutralized_ic_loss(p_det, y_cn, use_gaussian_rank_targets=True)
     l_perm = MMARRSMultiTaskLoss._neutralized_ic_loss(
         p_det[perm], y_cn[perm], use_gaussian_rank_targets=True
     )
@@ -588,9 +582,7 @@ def test_gaussian_rank_ic_cn_ties_nans_liqw3_horizon_mask_and_fm7_guard():
     l_g_clean = MMARRSMultiTaskLoss._neutralized_ic_loss(
         p_det, y_clean, use_gaussian_rank_targets=True
     )
-    l_g_fat = MMARRSMultiTaskLoss._neutralized_ic_loss(
-        p_det, y_fat, use_gaussian_rank_targets=True
-    )
+    l_g_fat = MMARRSMultiTaskLoss._neutralized_ic_loss(p_det, y_fat, use_gaussian_rank_targets=True)
     torch.testing.assert_close(l_g_clean, l_g_fat, atol=1e-5, rtol=1e-5)
 
     # 4) liqw3 cambia efectivamente el gradiente favoreciendo activos líquidos
@@ -607,9 +599,7 @@ def test_gaussian_rank_ic_cn_ties_nans_liqw3_horizon_mask_and_fm7_guard():
     # 5) Guardia FM-7: Huber / CRPS / Sharpe siguen usando `y_h` crudo, NO rangos gaussianos
     head = MultiHorizonGranularHead(hidden_dim=16, exposures_dim=4)
     out = head(torch.randn(n_assets, 16), exposures=exposures)
-    loss_v2 = MMARRSMultiTaskLoss(
-        use_gaussian_rank_targets=True, use_fused_blackwell_kernels=False
-    )
+    loss_v2 = MMARRSMultiTaskLoss(use_gaussian_rank_targets=True, use_fused_blackwell_kernels=False)
     ld_c = loss_v2(step_outputs=[out], targets=dict(returns=y_clean), exposures=exposures)
     ld_f = loss_v2(step_outputs=[out], targets=dict(returns=y_fat), exposures=exposures)
     assert not torch.allclose(ld_c["crps"], ld_f["crps"], atol=1e-4)
@@ -645,27 +635,27 @@ def test_downside_stab05_zero_penalty_on_upside_spikes_and_noic_twin():
     # Sesión 0 (inicializa EMA causal en torno a rho ~ +0.5): penalidad 0 al arrancar
     p0 = _make_pred_with_corr(0.5)
     ld0 = loss_fn(step_outputs=[p0], targets=dict(returns=y))
-    assert float(ld0["stab_downside"]) == pytest.approx(0.0, abs=1e-7)
-    ema_after_0 = float(loss_fn._ema_ic)
+    assert float(ld0["stab_downside"].detach()) == pytest.approx(0.0, abs=1e-7)
+    ema_after_0 = float(loss_fn._ema_ic.detach())
     assert ema_after_0 > 0.2
 
     # Sesión 1: PICO ALCISTA de IC (rho ~ +0.99 >> ema_after_0) -> penalidad EXACTAMENTE 0.0!
     p_up = _make_pred_with_corr(10.0)
     ld_up = loss_fn(step_outputs=[p_up], targets=dict(returns=y))
-    assert float(ld_up["rho_ic"]) > ema_after_0 + 0.1
-    assert float(ld_up["stab_downside"]) == pytest.approx(0.0, abs=1e-7)
+    assert float(ld_up["rho_ic"].detach()) > ema_after_0 + 0.1
+    assert float(ld_up["stab_downside"].detach()) == pytest.approx(0.0, abs=1e-7)
 
     # Sesión 2: CAÍDA BAJISTA de IC (rho < ema) -> penalidad exacta = 0.5 * (ema - rho)^2
-    ema_before_2 = float(loss_fn._ema_ic)
+    ema_before_2 = float(loss_fn._ema_ic.detach())
     p_dn = _make_pred_with_corr(-10.0)
     ld_dn = loss_fn(step_outputs=[p_dn], targets=dict(returns=y))
-    rho_dn = float(ld_dn["rho_ic"])
+    rho_dn = float(ld_dn["rho_ic"].detach())
     expected_pen = 0.5 * (ema_before_2 - rho_dn) ** 2
-    assert float(ld_dn["stab_downside"]) == pytest.approx(expected_pen, rel=1e-4, abs=1e-6)
-    assert float(ld_dn["stab_downside"]) > 0.1
+    assert float(ld_dn["stab_downside"].detach()) == pytest.approx(expected_pen, rel=1e-4, abs=1e-6)
+    assert float(ld_dn["stab_downside"].detach()) > 0.1
     ld_dn["stab_downside"].backward()
     assert p_dn["alpha"].grad is not None and torch.isfinite(p_dn["alpha"].grad).all()
-    assert float(p_dn["alpha"].grad.abs().sum()) > 0.0
+    assert float(p_dn["alpha"].grad.detach().abs().sum()) > 0.0
 
     # Gemelo FM-7 `noic_pinball_twin=True`: fuerza w_stab_downside == 0.0
     loss_twin = MMARRSMultiTaskLoss(w_stab_downside=0.05, noic_pinball_twin=True)
@@ -725,9 +715,7 @@ def test_f1_v2_bf16_autocast_and_zero_host_syncs_ast_audit():
             assert torch.isfinite(p.grad).all()
 
     # Auditoría estática AST: CERO host-syncs en `neuromod_memory.py` y `granular_heads.py`
-    audit = audit_zero_host_syncs(
-        [Path(neuromod_memory.__file__), Path(granular_heads.__file__)]
-    )
+    audit = audit_zero_host_syncs([Path(neuromod_memory.__file__), Path(granular_heads.__file__)])
     assert audit["files_scanned"] == 2
     assert audit["forward_findings"] == 0, f"Forward host-syncs: {audit['findings']}"
     assert audit["total_findings"] == 0, f"Host-syncs detectados: {audit['findings']}"
@@ -964,8 +952,7 @@ def test_wave3c_granular_loss_sota_terms_and_polar_p0_1_cross_detachment():
     ld["polar_cal"].backward(retain_graph=True)
     assert polar.raw_gamma.grad is not None and float(polar.raw_gamma.grad.abs().sum()) > 0.0
     assert (
-        head.alpha_head.weight.grad is None
-        or float(head.alpha_head.weight.grad.abs().sum()) == 0.0
+        head.alpha_head.weight.grad is None or float(head.alpha_head.weight.grad.abs().sum()) == 0.0
     )
 
     # P0-1c Check 2: sharpe_turnover receives alpha_cal_for_pplus -> 0 grad to polar.raw_gamma!
@@ -983,5 +970,3 @@ def test_wave3c_granular_loss_sota_terms_and_polar_p0_1_cross_detachment():
     assert head.alpha_head.weight.grad is not None
     assert float(head.alpha_head.weight.grad.abs().sum()) > 0.0
     assert polar.raw_gamma.grad is None or float(polar.raw_gamma.grad.abs().sum()) == 0.0
-
-

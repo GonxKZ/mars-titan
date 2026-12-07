@@ -317,7 +317,15 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         cautious_wd: bool = True,
         max_cautious_scale: float = 3.0,
         agc_clip_factor: float = 0.0,
-        exclude_agc_prefixes: Sequence[str] = ("agentic_tools.", "quant_tool_adapter."),
+        exclude_agc_prefixes: Sequence[str] = (
+            "agentic_tools.",
+            "quant_tool_adapter.",
+            "cognitive_core.",
+            "massive_tool_arsenal",
+            "tool_router",
+            "moe.",
+            "polar_alpha_head.",
+        ),
         base_depth: int = 2,
         depth: int = 2,
         depth_alpha: float = 1.0,
@@ -327,6 +335,9 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         scale_eps_mup: bool = False,
         scale_betas_mup: bool = True,
         scale_readout_wd_mup: bool = False,
+        geometry_strict_mup: bool = False,
+        scale_invariant_readout: bool = False,
+        ortho_init_f2_readback: bool = False,
     ) -> ForeachCautiousOrthoAdamW:
         """Build `muP` / Complete(d)P-scaled, WD-clean, OrthoGrad-safe param groups from `model`.
 
@@ -418,6 +429,40 @@ class ForeachCautiousOrthoAdamW(Optimizer):
         else:
             betas_eff = (float(betas[0]), float(betas[1]))
 
+        role_override_by_id: dict[int, str] = {}
+        if (
+            bool(geometry_strict_mup)
+            or bool(scale_invariant_readout)
+            or bool(ortho_init_f2_readback)
+        ):
+            from .dl_training_sota import apply_mup_init_and_param_groups
+
+            mup_ref_groups = apply_mup_init_and_param_groups(
+                model,
+                base_width=int(base_width),
+                width=int(width),
+                base_lr=float(base_lr),
+                weight_decay=float(weight_decay),
+                apply_init=True,
+                reinit_weights=False,
+                base_depth=int(base_depth),
+                depth=int(depth),
+                depth_alpha=float(depth_alpha),
+                batch_ratio=float(batch_ratio),
+                duration_ratio=float(duration_ratio),
+                scale_wd_mup=bool(scale_wd_mup),
+                scale_eps_mup=bool(scale_eps_mup),
+                base_eps=float(eps),
+                geometry_strict_mup=bool(geometry_strict_mup),
+                scale_invariant_readout=bool(scale_invariant_readout),
+                router_lr_scale=float(router_lr_scale),
+                ortho_init_f2_readback=bool(ortho_init_f2_readback),
+            )
+            for mg in mup_ref_groups:
+                m_role = str(mg.get("mup_role", ""))
+                for mp in mg["params"]:
+                    role_override_by_id[id(mp)] = m_role
+
         buckets: dict[tuple[str, float, float, float, bool, float], list[Tensor]] = {}
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -425,14 +470,57 @@ class ForeachCautiousOrthoAdamW(Optimizer):
             low = name.lower()
             exempt_wd = is_weight_decay_exempt(name, p)
             is_hidden_2d = is_orthograd_eligible_strict(name, p)
+            mup_ov = role_override_by_id.get(id(p))
+            if bool(geometry_strict_mup) and mup_ov == "hidden_2d":
+                is_hidden_2d = True
+                exempt_wd = False
             ortho_ok = bool(use_orthograd) and is_hidden_2d
-            agc_eff = (
-                0.0
-                if any(name.startswith(pref) or f".{pref}" in name for pref in exclude_agc_prefixes)
-                else float(agc_clip_factor)
+            # F-12: Exempt router, readout, Single-Zero residual outputs, and configured prefixes
+            # using component/substring matching (so nested `backbone.tool_router` is caught!).
+            _agc_tok_exempt = (
+                any(
+                    name.startswith(pref) or f".{pref}" in name or pref in low
+                    for pref in exclude_agc_prefixes
+                )
+                or "router" in low
+                or "balance_bias" in low
+                or low.endswith((".w_out.weight", ".out_proj.weight", ".cal_w", ".polar_w"))
+                or any(
+                    tok in low
+                    for tok in (
+                        "alpha_head",
+                        "q_median",
+                        "q_deltas",
+                        "vol_head",
+                        "tb_head",
+                        "turn_head",
+                        "epistemic",
+                        "factor_load",
+                        "polar_alpha",
+                        "skew_t",
+                        "readout",
+                    )
+                )
             )
+            agc_eff = 0.0 if _agc_tok_exempt else float(agc_clip_factor)
 
-            if "router" in low or "balance_bias" in low:
+            if bool(geometry_strict_mup) and mup_ov == "hidden_2d":
+                role = "hidden_ortho_2d" if ortho_ok else "hidden_2d"
+                p_lr, p_wd, p_eps, p_ortho = (
+                    hidden_lr,
+                    hidden_wd,
+                    hidden_eps,
+                    ortho_ok,
+                )
+            elif bool(geometry_strict_mup) and mup_ov == "router_width_decay":
+                role, p_lr, p_wd, p_eps, p_ortho = (
+                    "router_width_decay",
+                    hidden_lr * float(router_lr_scale),
+                    0.0,
+                    hidden_eps,
+                    False,
+                )
+            elif "router" in low or "balance_bias" in low:
                 role, p_lr, p_wd, p_eps, p_ortho = "router", router_lr, 0.0, norm_eps, False
             elif any(
                 tok in low
@@ -450,9 +538,14 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                     "readout",
                 )
             ):
+                eff_ro_lr = (
+                    (float(base_lr) / math.sqrt(m_n)) * sde_ratio
+                    if bool(scale_invariant_readout)
+                    else readout_lr
+                )
                 role, p_lr, p_wd, p_eps, p_ortho = (
                     "readout",
-                    readout_lr,
+                    eff_ro_lr,
                     readout_wd,
                     emb_out_eps,
                     False,
@@ -634,19 +727,27 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                     zero_s = torch.zeros((), device=dev, dtype=calc_dt)
                     g_clean = [torch.where(g_ok, g_i, zero_s) for g_i in gs_b]
 
-                    # Optional decoupled AGC strictly BEFORE OrthoGrad projection
+                    # Optional decoupled AGC strictly BEFORE OrthoGrad projection (F-12: skip wn==0
+                    # Single-Zero!)
                     if agc_clip > 0.0:
                         w_norms = torch._foreach_norm(ws_b)
                         g_norms = torch._foreach_norm(g_clean)
+                        one_s = torch.ones((), device=dev, dtype=calc_dt)
                         agc_scales = [
-                            ((agc_clip * wn.clamp_min(agc_eps)) / gn.clamp_min(1e-12)).clamp_max(
-                                1.0
+                            torch.where(
+                                wn > 0.0,
+                                (
+                                    (agc_clip * wn.clamp_min(agc_eps)) / gn.clamp_min(1e-12)
+                                ).clamp_max(1.0),
+                                one_s,
                             )
                             for wn, gn in zip(w_norms, g_norms, strict=True)
                         ]
                         g_clean = torch._foreach_mul(g_clean, agc_scales)
 
-                    # Optional OrthoGrad radial projection (batched foreach norms + dots!)
+                    # Optional OrthoGrad radial projection (F-12: skip wn==0 Single-Zero & pre-scale
+                    # w before norm/dot so ||w|| < 1e-19 or > 1e19 never underflows/overflows
+                    # wn*wn!)
                     if use_ortho:
                         elig_idx = [
                             idx
@@ -656,23 +757,29 @@ class ForeachCautiousOrthoAdamW(Optimizer):
                         if elig_idx:
                             ew = [ws_b[idx] for idx in elig_idx]
                             eg = [g_clean[idx] for idx in elig_idx]
-                            w_norms_o = torch._foreach_norm(ew)
-                            g_norms_o = torch._foreach_norm(eg)
-                            gw_prods = torch._foreach_mul(eg, ew)
-                            proj_coeffs = [
-                                -(gw.sum() / (wn * wn).clamp_min(1e-12))
-                                for gw, wn in zip(gw_prods, w_norms_o, strict=True)
-                            ]
-                            g_orth_raw = torch._foreach_add(eg, torch._foreach_mul(ew, proj_coeffs))
-                            orth_norms_o = torch._foreach_norm(g_orth_raw)
-                            renorm_scales = [
-                                (gn / on.clamp_min(1e-12)).clamp_max(2.0)
-                                for gn, on in zip(g_norms_o, orth_norms_o, strict=True)
-                            ]
-                            g_orth_scaled = torch._foreach_mul(g_orth_raw, renorm_scales)
+                            one_s = torch.ones((), device=dev, dtype=calc_dt)
                             g_ortho_list = list(g_clean)
-                            for pos, idx in enumerate(elig_idx):
-                                g_ortho_list[idx] = g_orth_scaled[pos]
+                            for idx, w_i, g_i in zip(elig_idx, ew, eg, strict=True):
+                                w_max = w_i.abs().amax()
+                                w_live = w_max > 0.0
+                                w_unit_s = torch.where(
+                                    w_live, w_i / torch.where(w_live, w_max, one_s), zero_s
+                                )
+                                wn_s = torch.linalg.vector_norm(w_unit_s)
+                                has_wn = w_live & (wn_s > 0.0)
+                                w_hat = torch.where(
+                                    has_wn, w_unit_s / torch.where(has_wn, wn_s, one_s), zero_s
+                                )
+                                dot_gw = (g_i * w_hat).sum()
+                                g_orth_raw = g_i - dot_gw * w_hat
+                                gn_i = torch.linalg.vector_norm(g_i)
+                                on_i = torch.linalg.vector_norm(g_orth_raw)
+                                renorm = torch.where(
+                                    on_i > 1e-30,
+                                    (gn_i / on_i.clamp_min(1e-30)).clamp_max(2.0),
+                                    one_s,
+                                )
+                                g_ortho_list[idx] = torch.where(has_wn, g_orth_raw * renorm, g_i)
                             g_clean = g_ortho_list
 
                     # Bare-metal single/two-pass Triton K8 path on CUDA FP32 (0 temp VRAM)
@@ -1448,9 +1555,17 @@ class CausalFactorVolTargetResidualizer(nn.Module):
         vol: Tensor | None = None,
         valid_mask: Tensor | None = None,
         embargo_allow: Tensor | bool = True,
+        fm8_partition_ids: Tensor | None = None,
+        use_fe4_kernel: bool = False,
+        matured_at_ts_ns: Tensor | None = None,
+        decision_cutoff_ts_ns: int | Tensor | None = None,
+        is_inference: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Residualize one session `[N]` or `[N, H]` against factors + vol (`0` syncs).
 
+        Supports strict `FM-8` 128-bucket isolation (`F-09`) and certified `FE-4`
+        `causal_factor_residualized_targets_fp64` backend (`use_fe4_kernel=True` or
+        when `fm8_partition_ids` is passed with factor exposures).
         Returns `(y_resid, valid_out)` where masked/embargoed entries are `0.0` (with
         `valid_out == False`) so downstream losses never encounter `NaN` gradients.
         """
@@ -1461,6 +1576,11 @@ class CausalFactorVolTargetResidualizer(nn.Module):
         y2d = targets.unsqueeze(-1) if is_1d else targets
         n_assets, n_h = int(y2d.shape[0]), int(y2d.shape[1])
 
+        if is_inference:
+            raise ValueError(
+                "FE-4 Weapon #6 violation: target residualization is strictly forbidden at "
+                "inference!"
+            )
         if n_assets == 0 or n_h == 0:
             z = torch.zeros_like(targets)
             vm = torch.zeros(targets.shape, device=dev, dtype=torch.bool)
@@ -1481,6 +1601,287 @@ class CausalFactorVolTargetResidualizer(nn.Module):
                 valid = valid & ea
             elif not bool(embargo_allow):
                 valid = torch.zeros_like(valid)
+
+            # Weapon #6 strict label maturity gate enforced unconditionally BEFORE every branch
+            # (covers use_fe4_kernel=False/True, fm8=False/True, exposures=None/Tensor).
+            if matured_at_ts_ns is not None or decision_cutoff_ts_ns is not None:
+                if matured_at_ts_ns is None or decision_cutoff_ts_ns is None:
+                    raise ValueError(
+                        "FE-4 Weapon #6 violation: both matured_at_ts_ns and "
+                        "decision_cutoff_ts_ns must be provided together"
+                    )
+                if not isinstance(matured_at_ts_ns, Tensor):
+                    raise TypeError(
+                        "FE-4 Weapon #6 violation: matured_at_ts_ns must be a signed int Tensor"
+                    )
+                if matured_at_ts_ns.dtype not in (
+                    torch.int8,
+                    torch.int16,
+                    torch.int32,
+                    torch.int64,
+                ):
+                    raise TypeError(
+                        "FE-4 Weapon #6 violation: matured_at_ts_ns must have signed integer "
+                        f"dtype, got {matured_at_ts_ns.dtype}"
+                    )
+                mat_i64 = matured_at_ts_ns.to(device=dev, dtype=torch.int64)
+                if mat_i64.ndim == 2 and tuple(mat_i64.shape) == (n_assets, n_h):
+                    mat_2d = mat_i64
+                elif mat_i64.ndim == 1 and int(mat_i64.shape[0]) == n_assets:
+                    mat_2d = mat_i64.unsqueeze(-1).expand(n_assets, n_h)
+                elif mat_i64.ndim == 1 and int(mat_i64.shape[0]) == n_h:
+                    mat_2d = mat_i64.unsqueeze(0).expand(n_assets, n_h)
+                elif mat_i64.ndim == 0:
+                    mat_2d = mat_i64.view(1, 1).expand(n_assets, n_h)
+                else:
+                    raise ValueError(
+                        f"FE-4 Weapon #6 violation: matured_at_ts_ns shape "
+                        f"{tuple(mat_i64.shape)} incompatible with targets {(n_assets, n_h)}"
+                    )
+                if isinstance(decision_cutoff_ts_ns, Tensor):
+                    if decision_cutoff_ts_ns.dtype not in (
+                        torch.int8,
+                        torch.int16,
+                        torch.int32,
+                        torch.int64,
+                    ):
+                        raise TypeError(
+                            "FE-4 Weapon #6 violation: decision_cutoff_ts_ns must have signed "
+                            f"integer dtype, got {decision_cutoff_ts_ns.dtype}"
+                        )
+                    cut_i64 = decision_cutoff_ts_ns.to(device=dev, dtype=torch.int64)
+                    if cut_i64.ndim == 0:
+                        cut_2d = cut_i64.view(1, 1).expand(n_assets, n_h)
+                    elif cut_i64.ndim == 1 and int(cut_i64.shape[0]) == n_assets:
+                        cut_2d = cut_i64.unsqueeze(-1).expand(n_assets, n_h)
+                    elif cut_i64.ndim == 2 and tuple(cut_i64.shape) == (n_assets, n_h):
+                        cut_2d = cut_i64
+                    else:
+                        raise ValueError(
+                            f"FE-4 Weapon #6 violation: decision_cutoff_ts_ns shape "
+                            f"{tuple(cut_i64.shape)} incompatible with targets {(n_assets, n_h)}"
+                        )
+                else:
+                    if isinstance(decision_cutoff_ts_ns, bool) or not isinstance(
+                        decision_cutoff_ts_ns, int
+                    ):
+                        raise TypeError(
+                            "FE-4 Weapon #6 violation: decision_cutoff_ts_ns must be strict int "
+                            "or signed int Tensor"
+                        )
+                    cut_2d = torch.full(
+                        (n_assets, n_h), int(decision_cutoff_ts_ns), device=dev, dtype=torch.int64
+                    )
+                immature_mask = mat_2d > cut_2d
+                active_for_mat = valid
+                if fm8_partition_ids is not None:
+                    from .granular_heads import _prepare_fm8_buckets
+
+                    _, _vp_mat, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, dev)
+                    active_for_mat = active_for_mat & _vp_mat.unsqueeze(-1)
+                capturing = bool(dev.type == "cuda" and torch.cuda.is_current_stream_capturing())
+                if not capturing and bool((active_for_mat & immature_mask).any()):
+                    raise ValueError(
+                        "FE-4 Weapon #6 violation: active unmatured target detected "
+                        "(matured_at_ts_ns > decision_cutoff_ts_ns)"
+                    )
+                valid = valid & (~immature_mask)
+
+            if fm8_partition_ids is not None:
+                from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+                _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, dev)
+                valid = valid & valid_p.unsqueeze(-1)
+                y_clean = torch.where(valid, y_c, torch.zeros_like(y_c))
+                if vol is not None:
+                    v_raw = vol.to(device=dev, dtype=cd)
+                    if v_raw.ndim == 1:
+                        v_raw = v_raw.unsqueeze(-1)
+                    v_safe = torch.where(
+                        torch.isfinite(v_raw) & (v_raw > 0.0),
+                        v_raw.clamp(self.vol_floor, self.vol_cap),
+                        torch.full_like(v_raw, 0.02),
+                    )
+                    y_scaled = torch.where(valid, y_clean / v_safe, torch.zeros_like(y_clean))
+                else:
+                    y_scaled = y_clean
+
+                y64 = torch.where(
+                    valid,
+                    y_scaled.to(dtype=torch.float64),
+                    torch.zeros((n_assets, n_h), device=dev, dtype=torch.float64),
+                )
+                idx_nh = p_safe.unsqueeze(-1).expand(n_assets, n_h)
+                cnt_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=dev, dtype=torch.float64)
+                sum_bh = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=dev, dtype=torch.float64)
+                cnt_bh.scatter_add_(0, idx_nh, valid.to(dtype=torch.float64))
+                sum_bh.scatter_add_(0, idx_nh, y64)
+                has_multi = (cnt_bh > 1.5)[p_safe]
+                y_cent64 = torch.where(
+                    valid & has_multi,
+                    y64 - (sum_bh / cnt_bh.clamp_min(1.0))[p_safe],
+                    torch.zeros_like(y64),
+                )
+                if (
+                    exposures is not None
+                    and int(exposures.shape[0]) == n_assets
+                    and int(exposures.shape[-1]) > 0
+                ):
+                    f_dim = int(exposures.shape[-1])
+                    f_raw = exposures.to(device=dev, dtype=torch.float64)
+                    f_clean = torch.where(
+                        torch.isfinite(f_raw), f_raw.clamp(-10.0, 10.0), torch.zeros_like(f_raw)
+                    )
+                    row_any = (valid & has_multi).any(dim=-1, keepdim=True)
+                    row_f = row_any.to(dtype=torch.float64)
+                    rcnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=dev, dtype=torch.float64)
+                    rcnt_b.scatter_add_(0, p_safe.unsqueeze(-1), row_f)
+                    rcnt_safe = rcnt_b.clamp_min(1.0)
+                    idx_nf = p_safe.unsqueeze(-1).expand(n_assets, f_dim)
+                    fsum_b = torch.zeros((_FM8_NUM_BUCKETS, f_dim), device=dev, dtype=torch.float64)
+                    fsum_b.scatter_add_(0, idx_nf, f_clean * row_f)
+                    f_c = (f_clean - (fsum_b / rcnt_safe)[p_safe]) * row_f
+                    fssq_b = torch.zeros((_FM8_NUM_BUCKETS, f_dim), device=dev, dtype=torch.float64)
+                    fssq_b.scatter_add_(0, idx_nf, f_c * f_c)
+                    f_sd = torch.sqrt(fssq_b / rcnt_safe + float(self.eps))[p_safe]
+                    f_n = torch.where(row_any, f_c / f_sd, torch.zeros_like(f_c))
+
+                    y_orth64: Tensor | None = None
+                    if use_fe4_kernel:
+                        from mars_titan.v15.kernels.triton_v15_fe_and_targets import (
+                            causal_factor_residualized_targets_fp64,
+                        )
+
+                        f_scaled_fe4 = f_n / torch.sqrt(rcnt_safe[p_safe])
+                        y_orth_fe4 = causal_factor_residualized_targets_fp64(
+                            y_cent64.to(dtype=torch.float32),
+                            f_scaled_fe4.to(dtype=torch.float32),
+                            fm8_partition_id=fm8_partition_ids.to(device=dev),
+                            valid_mask=valid & has_multi,
+                            ridge_lambda=float(self.ridge),
+                            matured_at_ts_ns=matured_at_ts_ns,
+                            decision_cutoff_ts_ns=decision_cutoff_ts_ns,
+                            is_inference=False,
+                            check_finite=False,
+                        )
+                        y_orth64 = torch.where(
+                            valid & has_multi,
+                            y_orth_fe4.to(dtype=torch.float64),
+                            torch.zeros_like(y_cent64),
+                        )
+                    if y_orth64 is None:
+                        gram_b = torch.zeros(
+                            (_FM8_NUM_BUCKETS, f_dim * f_dim), device=dev, dtype=torch.float64
+                        )
+                        outer_f = (f_n.unsqueeze(2) * f_n.unsqueeze(1)).reshape(
+                            n_assets, f_dim * f_dim
+                        )
+                        gram_b.scatter_add_(
+                            0, p_safe.unsqueeze(-1).expand(n_assets, f_dim * f_dim), outer_f
+                        )
+                        gram_3d = gram_b.view(_FM8_NUM_BUCKETS, f_dim, f_dim) / rcnt_safe.unsqueeze(
+                            -1
+                        ) + float(self.ridge) * torch.eye(
+                            f_dim, device=dev, dtype=torch.float64
+                        ).unsqueeze(0)
+                        rhs_b = torch.zeros(
+                            (_FM8_NUM_BUCKETS, f_dim * n_h), device=dev, dtype=torch.float64
+                        )
+                        fy_flat = (f_n.unsqueeze(2) * y_cent64.unsqueeze(1)).reshape(
+                            n_assets, f_dim * n_h
+                        )
+                        rhs_b.scatter_add_(
+                            0, p_safe.unsqueeze(-1).expand(n_assets, f_dim * n_h), fy_flat
+                        )
+                        rhs_3d = rhs_b.view(_FM8_NUM_BUCKETS, f_dim, n_h) / rcnt_safe.unsqueeze(-1)
+                        beta_b, _ = torch.linalg.solve_ex(gram_3d, rhs_3d, check_errors=False)
+                        beta_safe_b = _sanitize(beta_b)
+                        fit64 = torch.zeros_like(y_cent64)
+                        for fi in range(f_dim):
+                            fit64 = fit64 + f_n[:, fi : fi + 1] * beta_safe_b[p_safe, fi, :]
+                        y_orth64 = torch.where(
+                            valid & has_multi, y_cent64 - fit64, torch.zeros_like(y_cent64)
+                        )
+                else:
+                    y_orth64 = y_cent64
+
+                ssq_r = torch.zeros((_FM8_NUM_BUCKETS, n_h), device=dev, dtype=torch.float64)
+                ssq_r.scatter_add_(0, idx_nh, y_orth64 * y_orth64)
+                sd_r64 = torch.sqrt(ssq_r / cnt_bh.clamp_min(1.0) + self.eps * self.eps)[p_safe]
+                z_raw64 = torch.where(
+                    valid & has_multi, y_orth64 / sd_r64, torch.zeros_like(y_orth64)
+                )
+                c_w = float(self.winsor_z)
+                z_win64 = (c_w * z_raw64) / torch.sqrt(c_w * c_w + z_raw64 * z_raw64)
+                y_out = torch.where(
+                    valid & has_multi, (z_win64 * sd_r64).to(dtype=cd), torch.zeros_like(y_c)
+                )
+                valid_out = valid & has_multi
+                if is_1d:
+                    return y_out.squeeze(-1).to(dtype=orig_dt), valid_out.squeeze(-1)
+                return y_out.to(dtype=orig_dt), valid_out
+
+            if (
+                use_fe4_kernel
+                and exposures is not None
+                and int(exposures.shape[0]) == n_assets
+                and int(exposures.shape[-1]) > 0
+            ):
+                from mars_titan.v15.kernels.triton_v15_fe_and_targets import (
+                    causal_factor_residualized_targets_fp64,
+                )
+
+                y_clean = torch.where(valid, y_c, torch.zeros_like(y_c))
+                if vol is not None:
+                    v_raw = vol.to(device=dev, dtype=cd)
+                    if v_raw.ndim == 1:
+                        v_raw = v_raw.unsqueeze(-1)
+                    v_safe = torch.where(
+                        torch.isfinite(v_raw) & (v_raw > 0.0),
+                        v_raw.clamp(self.vol_floor, self.vol_cap),
+                        torch.full_like(v_raw, 0.02),
+                    )
+                    y_scaled = torch.where(valid, y_clean / v_safe, torch.zeros_like(y_clean))
+                else:
+                    y_scaled = y_clean
+                m_f = valid.to(dtype=cd)
+                n_ok = m_f.sum(dim=0, keepdim=True)
+                has_multi = n_ok > 1.5
+                y_cent = torch.where(
+                    valid & has_multi,
+                    y_scaled - y_scaled.sum(dim=0, keepdim=True) / n_ok.clamp_min(1.0),
+                    torch.zeros_like(y_scaled),
+                )
+                f_raw = exposures.to(device=dev, dtype=cd)
+                f_clean = torch.where(
+                    torch.isfinite(f_raw), f_raw.clamp(-10.0, 10.0), torch.zeros_like(f_raw)
+                )
+                row_any = valid.any(dim=-1, keepdim=True).to(dtype=cd)
+                n_row_ok = row_any.sum(dim=0, keepdim=True).clamp_min(1.0)
+                f_c = (f_clean - (f_clean * row_any).sum(dim=0, keepdim=True) / n_row_ok) * row_any
+                f_sd = torch.sqrt((f_c * f_c).sum(dim=0, keepdim=True) / n_row_ok + self.eps)
+                f_n = (f_c / f_sd) / torch.sqrt(n_row_ok)
+                y_orth = causal_factor_residualized_targets_fp64(
+                    y_cent.to(dtype=torch.float32),
+                    f_n.to(dtype=torch.float32),
+                    valid_mask=valid & has_multi,
+                    ridge_lambda=float(self.ridge),
+                    matured_at_ts_ns=matured_at_ts_ns,
+                    decision_cutoff_ts_ns=decision_cutoff_ts_ns,
+                    is_inference=False,
+                    check_finite=False,
+                ).to(dtype=cd)
+                y_orth = torch.where(valid & has_multi, y_orth, torch.zeros_like(y_orth))
+                var_r = (y_orth * y_orth).sum(dim=0, keepdim=True) / n_ok.clamp_min(1.0)
+                sd_r = torch.sqrt(var_r + self.eps * self.eps)
+                z_raw = torch.where(valid & has_multi, y_orth / sd_r, torch.zeros_like(y_orth))
+                c_w = float(self.winsor_z)
+                z_win = (c_w * z_raw) / torch.sqrt(c_w * c_w + z_raw * z_raw)
+                y_out = torch.where(valid & has_multi, z_win * sd_r, torch.zeros_like(z_win))
+                valid_out = valid & has_multi
+                if is_1d:
+                    return y_out.squeeze(-1).to(dtype=orig_dt), valid_out.squeeze(-1)
+                return y_out.to(dtype=orig_dt), valid_out
 
             y_clean = torch.where(valid, y_c, torch.zeros_like(y_c))
 

@@ -48,8 +48,13 @@ CF_TRACE_DIM: int = 10
 
 
 def _stable_calc_dtype(dtype: torch.dtype) -> torch.dtype:
-    """Promociona FP16/BF16 a FP32 para álgebra lineal/logsumexp y preserva FP32/FP64."""
-    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    """Rechaza FP16/BF16 bajo política #1934 (F-20) y preserva FP32/FP64 estrictos."""
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in counterfactual_sim"
+        )
+    return dtype
 
 
 def _standardize_factor_matrix(
@@ -215,9 +220,7 @@ class CounterfactualStressSimulator(nn.Module):
         rhs = (m_n.T @ alpha_c).unsqueeze(-1)
         beta = torch.linalg.solve_ex(gram, rhs, check_errors=False)[0].squeeze(-1)
         sys_sig = m_n @ beta
-        row_n = (
-            m_n.norm(dim=-1) / math.sqrt(float(max(int(k_dim), 1))) if need_row_norm else None
-        )
+        row_n = m_n.norm(dim=-1) / math.sqrt(float(max(int(k_dim), 1))) if need_row_norm else None
         return sys_sig, beta, row_n
 
     def forward(
@@ -392,9 +395,7 @@ class CounterfactualStressSimulator(nn.Module):
 
             worst_pnl = (
                 -(1.0 / self.softmin_beta)
-                * torch.logsumexp(
-                    -self.softmin_beta * signed_pnl / scale_ref.unsqueeze(-1), dim=-1
-                )
+                * torch.logsumexp(-self.softmin_beta * signed_pnl / scale_ref.unsqueeze(-1), dim=-1)
                 * scale_ref
             )
             active_bet = torch.tanh(abs_alpha / (0.25 * vol_d + 1e-4))

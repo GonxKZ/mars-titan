@@ -372,39 +372,74 @@ class RegionalExecution(nn.Module):
         if not is_finite(indicators.amax()):
             raise ValueError("Los bloques, contexto y norma regional deben ser finitos")
         with deferred_checks():
-            programs = (self.config.program,) * len(blocks)
-            if self.config.selection == "context_norm_v1":
-                # La decisión discreta pasa al anfitrión una vez, sin cortar el contexto usado.
-                selected = (norms.detach() > float(self.config.context_threshold)).tolist()
-                programs = tuple(
-                    "summary_interleaved_v1" if chosen else "summary_at_end_v1"
-                    for chosen in selected
+            is_capturing = blocks.is_cuda and torch.cuda.is_current_stream_capturing()
+            if self.config.selection == "context_norm_v1" and is_capturing:
+                # F-14: Zero host-sync predicated execution under CUDA Graph capture.
+                chosen_mask = (norms.detach() > float(self.config.context_threshold)).view(
+                    len(blocks), *([1] * (blocks.ndim - 1))
                 )
-            result = torch.zeros_like(blocks)
-            phases, work = {}, dict(local_node_evaluations=0, summary_evaluations=0)
-            for program in sorted(set(programs)):
-                rows = [index for index, chosen in enumerate(programs) if chosen == program]
-                indices = torch.tensor(rows, dtype=torch.int64, device=blocks.device)
-                phases[program] = []
-                count = len(rows)
+                phases = {}
+                work = dict(local_node_evaluations=0, summary_evaluations=0)
+                outputs_by_prog: dict[str, torch.Tensor] = {}
+                for program in ("summary_at_end_v1", "summary_interleaved_v1"):
+                    phases[program] = []
 
-                def observe(phase, *, selected_program=program, row_count=count):
-                    phases[selected_program].append(phase)
-                    if phase == "local":
-                        work["local_node_evaluations"] += row_count * blocks.shape[1]
-                    else:
-                        work["summary_evaluations"] += row_count
+                    def observe_cap(phase, *, selected_program=program):
+                        phases[selected_program].append(phase)
+                        if phase == "local":
+                            work["local_node_evaluations"] += len(blocks) * blocks.shape[1]
+                        else:
+                            work["summary_evaluations"] += len(blocks)
 
-                cycles, local_steps = PROGRAMS[program]
-                transformed = operator._execute(
-                    blocks.index_select(0, indices),
-                    presence.index_select(0, indices),
-                    cycles=cycles,
-                    local_steps=local_steps,
-                    context_seed=context.index_select(0, indices),
-                    observe=observe,
+                    cycles, local_steps = PROGRAMS[program]
+                    outputs_by_prog[program] = operator._execute(
+                        blocks,
+                        presence,
+                        cycles=cycles,
+                        local_steps=local_steps,
+                        context_seed=context,
+                        observe=observe_cap,
+                    )
+                result = torch.where(
+                    chosen_mask,
+                    outputs_by_prog["summary_interleaved_v1"],
+                    outputs_by_prog["summary_at_end_v1"],
                 )
-                result = result.index_copy(0, indices, transformed)
+                programs = ("cuda_graph_predicated",) * len(blocks)
+            else:
+                programs = (self.config.program,) * len(blocks)
+                if self.config.selection == "context_norm_v1":
+                    # La decisión discreta pasa al anfitrión una vez, sin cortar el contexto usado.
+                    selected = (norms.detach() > float(self.config.context_threshold)).tolist()
+                    programs = tuple(
+                        "summary_interleaved_v1" if chosen else "summary_at_end_v1"
+                        for chosen in selected
+                    )
+                result = torch.zeros_like(blocks)
+                phases, work = {}, dict(local_node_evaluations=0, summary_evaluations=0)
+                for program in sorted(set(programs)):
+                    rows = [index for index, chosen in enumerate(programs) if chosen == program]
+                    indices = torch.tensor(rows, dtype=torch.int64, device=blocks.device)
+                    phases[program] = []
+                    count = len(rows)
+
+                    def observe(phase, *, selected_program=program, row_count=count):
+                        phases[selected_program].append(phase)
+                        if phase == "local":
+                            work["local_node_evaluations"] += row_count * blocks.shape[1]
+                        else:
+                            work["summary_evaluations"] += row_count
+
+                    cycles, local_steps = PROGRAMS[program]
+                    transformed = operator._execute(
+                        blocks.index_select(0, indices),
+                        presence.index_select(0, indices),
+                        cycles=cycles,
+                        local_steps=local_steps,
+                        context_seed=context.index_select(0, indices),
+                        observe=observe,
+                    )
+                    result = result.index_copy(0, indices, transformed)
         return RegionalExecutionResult(
             result,
             dict(

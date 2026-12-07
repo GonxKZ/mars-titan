@@ -980,6 +980,44 @@ class MuPCPrecisionYaadMemory(nn.Module):
                 "yaad_step_count": self.yaad_step_traces.clone(),
             }
 
+    def fused_k5_deltanet_scan(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        alpha_decay: Tensor,
+        beta: Tensor,
+        *,
+        initial_state: Tensor | None = None,
+        yaad_delta: float | Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Wire certified `K5-DELTANET` (`fused_gated_deltanet_yaad_fp32`, `#2638` Table 2)."""
+        from mars_titan.v15.kernels.triton_v15_geometry_kernels import (
+            fused_gated_deltanet_yaad_fp32,
+            gated_deltanet_yaad_fp64_reference,
+        )
+
+        eff_delta = float(self.config.yaad_huber_delta) if yaad_delta is None else yaad_delta
+        is_cap = q.is_cuda and torch.cuda.is_current_stream_capturing()
+        try:
+            return fused_gated_deltanet_yaad_fp32(
+                q,
+                k,
+                v,
+                alpha_decay,
+                beta,
+                initial_state=initial_state,
+                yaad_delta=eff_delta,
+                check_finite=not is_cap,
+            )
+        except RuntimeError as exc:
+            if q.is_cuda or not ("cudnn." in str(exc) and "tf32" in str(exc)):
+                raise
+            o64, s64 = gated_deltanet_yaad_fp64_reference(
+                q, k, v, alpha_decay, beta, initial_state=initial_state, yaad_delta=eff_delta
+            )
+            return o64.to(dtype=torch.float32), s64.to(dtype=torch.float32)
+
 
 # =============================================================================
 # Stage 5a: SCRC + CA-OCRC Delayed-Feedback Conformal Abstention Gate
@@ -1322,10 +1360,9 @@ class LiquidityAmplitudeCalibratedHead(nn.Module):
                 adv_ok = fin_row & torch.isfinite(adv_1d) & (adv_clean > 0.0)
                 has_adv = adv_ok.to(dtype=dt).sum() >= 1.0
                 med_adv = _zero_sync_quantile_1d(adv_clean, 0.50, adv_ok).clamp_min(1.0)
-                rel_adv = (adv_clean / med_adv).clamp_min(1e-8)
-                raw_liq = torch.sqrt(rel_adv).clamp(
-                    min=self.liquidity_damp_floor, max=self.liquidity_damp_ceil
-                )
+                floor_sq = max(float(self.liquidity_damp_floor) ** 2, 1e-12)
+                rel_adv = (adv_clean / med_adv).clamp_min(floor_sq)
+                raw_liq = torch.sqrt(rel_adv).clamp_max(self.liquidity_damp_ceil)
                 s_liq = self.liquidity_damp_strength
                 liq_cand = (1.0 - s_liq) + s_liq * raw_liq
                 # Fail-closed floor on invalid individual adv; safe 1.0 no-op if ALL adv missing

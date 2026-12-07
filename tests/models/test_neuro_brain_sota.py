@@ -620,36 +620,33 @@ def test_neuro_brain_sota_bfloat16_float16_edge_cases_and_ast_zero_host_syncs():
         hrr_max_slots=16,
     )
 
-    # 1) Forward + step_matured + replay + backward completo en bfloat16 (con y sin MoE bridge)
+    # 1) #1934 fail-closed: bfloat16 rechazado estrictamente (con y sin MoE bridge)
     for preset in ("full", "holographic_moe_soft_k3"):
         model_bf16 = build_neuro_brain_ablation(preset, **overrides).to(dtype=torch.bfloat16)
         b_bf16 = _synthetic_brain_batch(rng, n_assets=14, dtype=torch.bfloat16)
-        out0 = model_bf16.forward_session(b_bf16)
-        assert out0["pred_return"].dtype == torch.bfloat16
-        assert torch.isfinite(out0["pred_return"]).all()
-        assert torch.isfinite(out0["quantiles"]).all()
-        y_bf16 = torch.randn(14, 6, dtype=torch.bfloat16) * 0.02
-        st_bf16 = model_bf16.step_matured(
-            out0["state"], matured_targets=y_bf16, matured_preds=out0["pred_return"].detach()
-        )
-        out1 = model_bf16.forward_session(b_bf16, state=st_bf16)
-        rep_bf16 = model_bf16.compute_replay_loss(batch_size=4)
-        assert torch.isfinite(out1["pred_return"]).all()
-        assert torch.isfinite(rep_bf16).all()
-        (out1["pred_return"].float().pow(2).mean() + rep_bf16.float()).backward()
-        assert torch.isfinite(model_bf16.head.alpha_head.weight.grad).all()
+        with pytest.raises(
+            TypeError,
+            match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): sub-FP32 dtype torch\.bfloat16",
+        ):
+            model_bf16.forward_session(b_bf16)
 
-    # 2) Seguridad FP16 en componentes críticos y caso límite N=1
+    # 2) #1934 fail-closed FP16 en componentes críticos y caso límite N=1 en FP32
     lat_fp16 = LateralInhibitionCompetition(hidden_dim=24).to(dtype=torch.float16)
     dend_fp16 = DendriticCompartmentLayer(hidden_dim=24, apical_dim=10, n_branches=4).to(
         dtype=torch.float16
     )
     x_fp16 = torch.randn(10, 24, dtype=torch.float16)
     c_fp16 = torch.randn(10, 10, dtype=torch.float16)
-    o_lat, _ = lat_fp16(x_fp16)
-    o_dend, _ = dend_fp16(x_fp16, c_fp16)
-    assert o_lat.dtype == torch.float16 and torch.isfinite(o_lat).all()
-    assert o_dend.dtype == torch.float16 and torch.isfinite(o_dend).all()
+    with pytest.raises(
+        TypeError,
+        match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): sub-FP32 dtype torch\.float16",
+    ):
+        lat_fp16(x_fp16)
+    with pytest.raises(
+        TypeError,
+        match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): sub-FP32 dtype torch\.float16",
+    ):
+        dend_fp16(x_fp16, c_fp16)
 
     model_fp32 = build_neuro_brain_ablation("full", **overrides)
     b_one = _synthetic_brain_batch(rng, n_assets=1, dtype=torch.float32)
@@ -657,24 +654,31 @@ def test_neuro_brain_sota_bfloat16_float16_edge_cases_and_ast_zero_host_syncs():
         out_one = model_fp32.forward_session(b_one)
     assert out_one["pred_return"].shape == (1, 6) and torch.isfinite(out_one["pred_return"]).all()
 
-    # 2b) torch.amp.autocast(bfloat16) + step_matured fuera de autocast (escenario exacto bf16_amp)
+    # 2b) torch.amp.autocast(bfloat16) rechazado (#1934) + ciclo completo en FP32 estricto
     model_amp = build_neuro_brain_ablation("holographic_moe_soft_k3", **overrides)
     b_amp = _synthetic_brain_batch(rng, n_assets=12, dtype=torch.float32)
-    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        out_amp = model_amp.forward_session(b_amp)
+    with pytest.raises(
+        (TypeError, RuntimeError),
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"(?:sub-FP32 dtype torch\.bfloat16|active autocast) forbidden"
+        ),
+    ):
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            model_amp.forward_session(b_amp)
+    out_amp = model_amp.forward_session(b_amp)
+    assert out_amp["pred_return"].dtype == torch.float32
     assert torch.isfinite(out_amp["pred_return"]).all()
     assert torch.isfinite(out_amp["quantiles"]).all()
     y_amp = torch.randn(12, 6, dtype=torch.float32) * 0.02
-    # step_matured fuera de autocast sobre pesos FP32 con estado BF16 del forward (#95)
     st_amp = model_amp.step_matured(
         out_amp["state"], matured_targets=y_amp, matured_preds=out_amp["pred_return"].detach()
     )
-    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        out_amp1 = model_amp.forward_session(b_amp, state=st_amp)
-        rep_amp = model_amp.compute_replay_loss(batch_size=4)
+    out_amp1 = model_amp.forward_session(b_amp, state=st_amp)
+    rep_amp = model_amp.compute_replay_loss(batch_size=4)
     assert torch.isfinite(out_amp1["pred_return"]).all()
     assert torch.isfinite(rep_amp).all()
-    (out_amp1["pred_return"].float().pow(2).mean() + rep_amp.float()).backward()
+    (out_amp1["pred_return"].pow(2).mean() + rep_amp).backward()
     assert torch.isfinite(model_amp.head.alpha_head.weight.grad).all()
 
     # 3) Auditoría AST estricta: CERO host syncs y CERO imports de CognitiveCore/ToolRouter
@@ -722,9 +726,10 @@ def test_p0_5_a_crisis_swr_replay_stores_nonzero_individual_asset_targets():
     assert float(loss_empty.detach()) == 0.0
     assert loss_empty.requires_grad
     loss_empty.backward()
-    assert head.alpha_head.weight.grad is not None and torch.isfinite(
-        head.alpha_head.weight.grad
-    ).all()
+    assert (
+        head.alpha_head.weight.grad is not None
+        and torch.isfinite(head.alpha_head.weight.grad).all()
+    )
     head.zero_grad()
 
     h_empty_in = torch.randn(8, d_model, requires_grad=True)
@@ -918,9 +923,7 @@ def test_p0_5_c_cross_session_placebo_bijective_and_breaks_market_constant_conte
         hrr_max_slots=16,
     )
     torch.manual_seed(503)
-    m_soft = build_neuro_brain_ablation(
-        "holographic_moe_soft_k3", moe_mode="soft", **overrides
-    )
+    m_soft = build_neuro_brain_ablation("holographic_moe_soft_k3", moe_mode="soft", **overrides)
     torch.manual_seed(503)
     m_shuf = build_neuro_brain_ablation(
         "holographic_moe_soft_k3", moe_mode="shuffled_context", **overrides
@@ -982,9 +985,7 @@ def test_p1_2_and_p2_spectral_hook_gated_lateral_horizon_mask_and_head_reuse(mon
     b0 = _synthetic_brain_batch(rng, n_assets=16)
 
     # 1) P1-2: forward() en train() NO muta buffers u/v de _SpectralLinear
-    u_before = {
-        k: v.clone() for k, v in model.pc_cycle.named_buffers() if k.endswith((".u", ".v"))
-    }
+    u_before = {k: v.clone() for k, v in model.pc_cycle.named_buffers() if k.endswith((".u", ".v"))}
     assert len(u_before) == 10
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     hook = model.register_spectral_post_step_hook(opt)
@@ -1454,9 +1455,10 @@ def test_v2_three_strata_swr_dedup_retention_and_deterministic_gumbel_topk():
     rep_loss = replay.replay_regularization_loss(head, batch_size=8)
     assert torch.isfinite(rep_loss) and float(rep_loss.detach()) > 0.0
     rep_loss.backward()
-    assert head.alpha_head.weight.grad is not None and torch.isfinite(
-        head.alpha_head.weight.grad
-    ).all()
+    assert (
+        head.alpha_head.weight.grad is not None
+        and torch.isfinite(head.alpha_head.weight.grad).all()
+    )
 
 
 def test_v2_presets_gradients_audit_zero_host_syncs_and_bf16_n2600_smoke():
@@ -1523,16 +1525,25 @@ def test_v2_presets_gradients_audit_zero_host_syncs_and_bf16_n2600_smoke():
     assert sync_audit["total_findings"] == 0, f"Host sync findings: {sync_audit['findings']}"
     assert sync_audit["clean"] is True
 
-    # 3) BF16 AMP + N=2600 smoke test (CUDA if available, else CPU)
+    # 3) BF16 AMP fail-closed (#1934) + N=2600 pure IEEE FP32 smoke test
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     m_big = build_neuro_brain_ablation(
         "nb_v2_full", **_v2_test_overrides(hidden_dim=32, replay_capacity=64)
     ).to(dev)
     b_big = {k: v.to(dev) for k, v in _synthetic_brain_batch(rng, n_assets=2600).items()}
     y_big = torch.randn(2600, 6, device=dev, dtype=torch.float32) * 0.02
-    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16):
-        out_big = m_big.forward_session(b_big)
+    with pytest.raises(
+        (TypeError, RuntimeError),
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"(?:sub-FP32 dtype torch\.bfloat16|active autocast) forbidden"
+        ),
+    ):
+        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16):
+            m_big.forward_session(b_big)
+    out_big = m_big.forward_session(b_big)
     assert out_big["pred_return"].shape == (2600, 6)
+    assert out_big["pred_return"].dtype == torch.float32
     assert torch.isfinite(out_big["pred_return"]).all()
     assert torch.isfinite(out_big["quantiles"]).all()
     assert torch.all(out_big["quantiles"][..., 1:] > out_big["quantiles"][..., :-1])
@@ -1541,12 +1552,11 @@ def test_v2_presets_gradients_audit_zero_host_syncs_and_bf16_n2600_smoke():
         matured_targets=y_big,
         matured_preds=out_big["pred_return"].detach(),
     )
-    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16):
-        out_big2 = m_big.forward_session(b_big, state=st_big)
-        rep_big = m_big.compute_replay_loss(batch_size=8)
+    out_big2 = m_big.forward_session(b_big, state=st_big)
+    rep_big = m_big.compute_replay_loss(batch_size=8)
     assert torch.isfinite(out_big2["pred_return"]).all()
     assert torch.isfinite(rep_big).all()
-    (out_big2["pred_return"].float().pow(2).mean() + rep_big.float()).backward()
+    (out_big2["pred_return"].pow(2).mean() + rep_big).backward()
     assert torch.isfinite(m_big.head.alpha_head.weight.grad).all()
 
 
@@ -1712,17 +1722,13 @@ def test_wave3c_neuro_brain_opt_in_polar_alpha_head_and_norm_kind():
         assert key in out, f"Missing PolarAlphaHead key `{key}` in Family 2 output"
         assert torch.isfinite(out[key]).all()
     torch.testing.assert_close(out["alpha"], out["alpha_cal"], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(
-        out["alpha"].mean(dim=0), torch.zeros(6), atol=1e-5, rtol=1e-5
-    )
+    torch.testing.assert_close(out["alpha"].mean(dim=0), torch.zeros(6), atol=1e-5, rtol=1e-5)
     # #233 P0-1: Polar pred_return MUST equal pure zero-mean alpha_cal (no untrained factor_return!)
     torch.testing.assert_close(
         out["factor_return"], torch.zeros_like(out["alpha_cal"]), atol=0.0, rtol=0.0
     )
     torch.testing.assert_close(out["pred_return"], out["alpha_cal"], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(
-        out["pred_return"].mean(dim=0), torch.zeros(6), atol=1e-5, rtol=1e-5
-    )
+    torch.testing.assert_close(out["pred_return"].mean(dim=0), torch.zeros(6), atol=1e-5, rtol=1e-5)
 
     # P0-1c cross-detachment: alpha_cal_for_cal trains ONLY gamma; alpha_cal_for_pplus detaches!
     m_polar.zero_grad()
@@ -1745,13 +1751,10 @@ def test_wave3c_neuro_brain_opt_in_polar_alpha_head_and_norm_kind():
 
     # norm_kind="rmsnorm" and "dyt"
     for nk, cls_exp in (("rmsnorm", RMSNormSOTA), ("dyt", DynamicTanh)):
-        m_nk = build_neuro_brain_ablation(
-            "nb_v2_full", norm_kind=nk, **_v2_test_overrides()
-        )
+        m_nk = build_neuro_brain_ablation("nb_v2_full", norm_kind=nk, **_v2_test_overrides())
         assert isinstance(m_nk.fusion_norm, cls_exp)
         assert isinstance(m_nk.head.norm, cls_exp)
         o_nk = m_nk.forward_session(b0)
         assert torch.isfinite(o_nk["pred_return"]).all()
         o_nk["pred_return"].pow(2).mean().backward()
         assert torch.isfinite(m_nk.head.alpha_head.weight.grad).all()
-

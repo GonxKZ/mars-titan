@@ -222,14 +222,109 @@ class CrossAssetAttention(nn.Module):
     def set_extra_state(self, state):
         require_identity(state, self.get_extra_state())
 
-    def groups(self, markets, prediction_at):
-        """Filas de cada sesión del bloque, en el orden de primera aparición."""
-        sessions = {}
-        for row, key in enumerate(zip(markets, prediction_at, strict=True)):
+    def groups(
+        self,
+        markets,
+        prediction_at,
+        *,
+        instrument_types=None,
+        fm8_partition_ids=None,
+    ):
+        """Filas de cada sesión/partición FM-8 del bloque, en el orden de primera aparición."""
+        if fm8_partition_ids is not None:
+            fm8_seq = (
+                fm8_partition_ids.detach().tolist()
+                if isinstance(fm8_partition_ids, torch.Tensor)
+                else list(fm8_partition_ids)
+            )
+            if len(fm8_seq) != len(markets):
+                raise ValueError("fm8_partition_ids debe tener la misma longitud que markets")
+        else:
+            mkt_seq = (
+                markets.detach().tolist() if isinstance(markets, torch.Tensor) else list(markets)
+            )
+            if instrument_types is not None:
+                inst_seq = (
+                    instrument_types.detach().tolist()
+                    if isinstance(instrument_types, torch.Tensor)
+                    else list(instrument_types)
+                )
+                if len(inst_seq) != len(mkt_seq):
+                    raise ValueError("instrument_types debe tener la misma longitud que markets")
+                fm8_seq = [
+                    (int(m) * 16 + int(it))
+                    if isinstance(m, int)
+                    and not isinstance(m, bool)
+                    and isinstance(it, int)
+                    and not isinstance(it, bool)
+                    else (m, it)
+                    for m, it in zip(mkt_seq, inst_seq, strict=True)
+                ]
+            else:
+                fm8_seq = mkt_seq
+        ts_seq = (
+            prediction_at.detach().tolist()
+            if isinstance(prediction_at, torch.Tensor)
+            else list(prediction_at)
+        )
+        sessions: dict[object, list[int]] = {}
+        for row, key in enumerate(zip(fm8_seq, ts_seq, strict=True)):
             sessions.setdefault(key, []).append(row)
         return list(sessions.values())
 
-    def forward(self, encoded, markets, prediction_at):
+    def _group_indices_device(
+        self,
+        device: torch.device,
+        markets,
+        prediction_at,
+        *,
+        instrument_types=None,
+        fm8_partition_ids=None,
+    ) -> tuple[torch.Tensor, list[int]] | None:
+        """Group integer Tensor metadata strictly on-device via `torch.unique` (F-03)."""
+        _int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64)
+        if not isinstance(prediction_at, torch.Tensor) or prediction_at.dtype not in _int_dtypes:
+            return None
+        if fm8_partition_ids is not None:
+            if (
+                not isinstance(fm8_partition_ids, torch.Tensor)
+                or fm8_partition_ids.dtype not in _int_dtypes
+            ):
+                return None
+            fm8_t = fm8_partition_ids.detach().to(device=device, dtype=torch.int64).reshape(-1)
+        elif isinstance(markets, torch.Tensor) and markets.dtype in _int_dtypes:
+            mkt_t = markets.detach().to(device=device, dtype=torch.int64).reshape(-1)
+            if instrument_types is not None:
+                if (
+                    not isinstance(instrument_types, torch.Tensor)
+                    or instrument_types.dtype not in _int_dtypes
+                ):
+                    return None
+                inst_t = instrument_types.detach().to(device=device, dtype=torch.int64).reshape(-1)
+                if inst_t.shape[0] != mkt_t.shape[0]:
+                    raise ValueError("instrument_types debe tener la misma longitud que markets")
+                fm8_t = mkt_t * 16 + inst_t
+            else:
+                fm8_t = mkt_t
+        else:
+            return None
+        ts_t = prediction_at.detach().to(device=device, dtype=torch.int64).reshape(-1)
+        if fm8_t.shape[0] != ts_t.shape[0]:
+            raise ValueError("C5 necesita longitudes iguales de mercado/FM-8 y prediction_at")
+        keys = torch.stack([fm8_t, ts_t], dim=-1)
+        _, inv, counts = torch.unique(keys, dim=0, return_inverse=True, return_counts=True)
+        order = torch.argsort(inv, stable=True)
+        return order, [int(c) for c in counts.tolist()]
+
+    def forward(
+        self,
+        encoded,
+        markets,
+        prediction_at,
+        *,
+        instrument_types=None,
+        fm8_partition_ids=None,
+    ):
         reference = self.out.weight
         if (
             not isinstance(encoded, torch.Tensor)
@@ -240,6 +335,8 @@ class CrossAssetAttention(nn.Module):
             or encoded.device != reference.device
             or len(markets) != len(encoded)
             or len(prediction_at) != len(encoded)
+            or (instrument_types is not None and len(instrument_types) != len(encoded))
+            or (fm8_partition_ids is not None and len(fm8_partition_ids) != len(encoded))
         ):
             raise ValueError("C5 necesita una representación, un mercado y un instante por fila")
         if torch.is_autocast_enabled(encoded.device.type):
@@ -248,13 +345,27 @@ class CrossAssetAttention(nn.Module):
         heads, width = self.config.heads, self.head_dim
         q, k, v = self.qkv(self.norm(encoded)).view(rows, 3, heads, width).permute(1, 2, 0, 3)
         mixed = torch.zeros_like(encoded)
-        groups = self.groups(markets, prediction_at)
-        # Single coalesced H2D copy for all session-group indices (eliminates per-group syncs).
-        flat_members = [row for members in groups for row in members]
-        all_indices = torch.tensor(flat_members, dtype=torch.int64, device=encoded.device)
+        dev_grouped = self._group_indices_device(
+            encoded.device,
+            markets,
+            prediction_at,
+            instrument_types=instrument_types,
+            fm8_partition_ids=fm8_partition_ids,
+        )
+        if dev_grouped is not None:
+            all_indices, group_sizes = dev_grouped
+        else:
+            groups = self.groups(
+                markets,
+                prediction_at,
+                instrument_types=instrument_types,
+                fm8_partition_ids=fm8_partition_ids,
+            )
+            flat_members = [row for members in groups for row in members]
+            all_indices = torch.tensor(flat_members, dtype=torch.int64, device=encoded.device)
+            group_sizes = [len(members) for members in groups]
         offset = 0
-        for members in groups:
-            size = len(members)
+        for size in group_sizes:
             index = all_indices[offset : offset + size]
             offset += size
             query, key, value = (part.index_select(1, index) for part in (q, k, v))

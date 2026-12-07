@@ -106,8 +106,7 @@ def test_constants_standalone_purity_and_zero_params():
     assert sum(p.numel() for p in sim.parameters()) == 0
 
     src_path = (
-        Path(__file__).resolve().parents[2]
-        / "src/mars_titan/models/mmarrs/counterfactual_sim.py"
+        Path(__file__).resolve().parents[2] / "src/mars_titan/models/mmarrs/counterfactual_sim.py"
     )
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     forbidden = {
@@ -490,17 +489,34 @@ def test_bf16_amp_n2600_and_torch_compile_dynamic():
     quantiles = _make_quantiles(n_assets, left_width=0.04, right_width=0.02)
     conflict = torch.rand(n_assets)
 
-    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        out = sim(
-            alpha.to(torch.bfloat16),
-            vol.to(torch.bfloat16),
-            high_snr_context=ctx.to(torch.bfloat16),
-            exposures=exposures.to(torch.bfloat16),
-            rmt_loadings=rmt.to(torch.bfloat16),
-            quantiles=quantiles.to(torch.bfloat16),
-            conflict=conflict.to(torch.bfloat16),
+    # Política #1934: rechaza bfloat16 fail-closed y ejecuta N=2600 en IEEE FP32 puro
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.bfloat16 forbidden in counterfactual_sim"
+        ),
+    ):
+        sim(
+            alpha[:16].to(torch.bfloat16),
+            vol[:16].to(torch.bfloat16),
+            high_snr_context=ctx[:16].to(torch.bfloat16),
+            exposures=exposures[:16].to(torch.bfloat16),
+            rmt_loadings=rmt[:16].to(torch.bfloat16),
+            quantiles=quantiles[:16].to(torch.bfloat16),
+            conflict=conflict[:16].to(torch.bfloat16),
         )
-    assert out["e_cf"].dtype == torch.bfloat16
+
+    out = sim(
+        alpha,
+        vol,
+        high_snr_context=ctx,
+        exposures=exposures,
+        rmt_loadings=rmt,
+        quantiles=quantiles,
+        conflict=conflict,
+    )
+    assert out["e_cf"].dtype == torch.float32
     assert out["cf_trace"].shape == (n_assets, 10)
     for v in out.values():
         assert torch.isfinite(v).all()

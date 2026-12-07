@@ -154,9 +154,10 @@ def test_mmarrs_config_registry_14_variations_and_sha256_identity():
     assert c_shf.use_moe and c_shf.moe_mode == "shuffled_context" and c_shf.max_loops == 1
 
     # Control denso ancho (v01) debe tener tamaño comparable al MoE (v03) y mayor que v00
-    assert audits["v01_dense_wide_iso_param"]["total_params"] > audits["v00_dense_baseline"][
-        "total_params"
-    ]
+    assert (
+        audits["v01_dense_wide_iso_param"]["total_params"]
+        > audits["v00_dense_baseline"]["total_params"]
+    )
     ratio_iso = (
         audits["v01_dense_wide_iso_param"]["total_params"]
         / audits["v03_moe_only_k1"]["total_params"]
@@ -503,11 +504,7 @@ def test_mmarrs_titan_full_determinism_causality_macro_loop_and_ablation_runner(
     for _ in range(18):
         b = _synthetic_session_batch(rng, n_assets=16)
         # Señal real débil embebida en precios[:, 0] + physics_v4[:, 0]
-        y1 = (
-            0.008 * b["prices"][:, 0]
-            + 0.006 * b["physics_v4"][:, 0]
-            + 0.012 * torch.randn(16)
-        )
+        y1 = 0.008 * b["prices"][:, 0] + 0.006 * b["physics_v4"][:, 0] + 0.012 * torch.randn(16)
         b["target_returns"] = torch.stack(
             [y1 * np.sqrt(h) + 0.005 * torch.randn(16) for h in (1, 2, 5, 10, 21, 63)], dim=-1
         )
@@ -1373,37 +1370,56 @@ def test_all_four_families_full_history_train_fp32_bf16_and_compile_default_dyna
         ("mmarrs_titan", "v13b_mmarrs_multimodal_sota"),
         ("titans_cognitive_core", "cog_soft_tools_k3"),
     )
+    from mars_titan.ops.blackwell_async_concurrency import StrictFP32ViolationError
+
     for fam, var in family_cases:
-        for prec in ("fp32_strict", "bf16_amp"):
-            rt_cfg = BlackwellRuntimeConfig(precision_mode=prec, compile_mode=None)
-            res = train_full_history_variation(
+        rt_cfg_bf16 = BlackwellRuntimeConfig(precision_mode="bf16_amp", compile_mode=None)
+        with pytest.raises(
+            StrictFP32ViolationError,
+            match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): precision_mode='bf16_amp' is forbidden",
+        ):
+            train_full_history_variation(
                 sessions,
                 years,
                 family=fam,
                 variation=var,
                 market="US",
                 split_cfg=split_cfg,
-                runtime_cfg=rt_cfg,
+                runtime_cfg=rt_cfg_bf16,
                 hidden_dim=16,
                 epochs=1,
                 lr=2e-3,
                 bptt_steps=2,
                 device="cpu",
-                checkpoint_dir=tmp_path / f"{fam}_{prec}",
+                checkpoint_dir=tmp_path / f"{fam}_bf16_amp",
             )
-            assert res["family"] == fam
-            assert res["variation"] == var
-            assert res["hardware"]["amp_dtype"] == (
-                "bfloat16" if prec == "bf16_amp" else "float32"
-            )
-            assert all(np.isfinite(x) for x in res["train_losses"])
-            assert np.isfinite(res["val_report"]["dim2_ranking"]["rank_ic_mean"])
-            ckpt = torch.load(res["checkpoint_path"], weights_only=False)
-            assert ckpt["family"] == fam
-            # Pesos maestros siempre FP32 incluso en bf16_amp (cero degradación)
-            for p_val in ckpt["base_state_dict"].values():
-                if isinstance(p_val, torch.Tensor) and p_val.is_floating_point():
-                    assert p_val.dtype == torch.float32
+        rt_cfg = BlackwellRuntimeConfig(precision_mode="fp32_strict", compile_mode=None)
+        res = train_full_history_variation(
+            sessions,
+            years,
+            family=fam,
+            variation=var,
+            market="US",
+            split_cfg=split_cfg,
+            runtime_cfg=rt_cfg,
+            hidden_dim=16,
+            epochs=1,
+            lr=2e-3,
+            bptt_steps=2,
+            device="cpu",
+            checkpoint_dir=tmp_path / f"{fam}_fp32_strict",
+        )
+        assert res["family"] == fam
+        assert res["variation"] == var
+        assert res["hardware"]["amp_dtype"] == "float32"
+        assert all(np.isfinite(x) for x in res["train_losses"])
+        assert np.isfinite(res["val_report"]["dim2_ranking"]["rank_ic_mean"])
+        ckpt = torch.load(res["checkpoint_path"], weights_only=False)
+        assert ckpt["family"] == fam
+        # Pesos maestros siempre FP32 estrictos (#1934)
+        for p_val in ckpt["base_state_dict"].values():
+            if isinstance(p_val, torch.Tensor) and p_val.is_floating_point():
+                assert p_val.dtype == torch.float32
 
     # Verificar compatibilidad `maybe_compile_model(mode='default', dynamic=True)` en paneles N_t
     dims = dict(
@@ -1418,7 +1434,7 @@ def test_all_four_families_full_history_train_fp32_bf16_and_compile_default_dyna
         rmt_dim=4,
         hidden_dim=16,
     )
-    compile_cfg = BlackwellRuntimeConfig(precision_mode="bf16_amp", compile_mode="default")
+    compile_cfg = BlackwellRuntimeConfig(precision_mode="fp32_strict", compile_mode="default")
     m_v00 = build_family_model("v00_dense_baseline", market="US", **dims)
     c_v00 = maybe_compile_model(m_v00, compile_cfg, dynamic=True)
     with torch.no_grad():
@@ -1946,35 +1962,56 @@ def test_wave2_all_four_v2_families_e2e_training_bptt4_controls_and_zero_syncs(t
         ("mmarrs_titan", "v14c_tied_xasset_cf"),
         ("titans_cognitive_core", "cog_v2_10tools_soft_k3"),
     )
+    from mars_titan.ops.blackwell_async_concurrency import StrictFP32ViolationError
+
     for fam, var in v2_flagships:
-        for prec in ("fp32_strict", "bf16_amp"):
-            rt_cfg = BlackwellRuntimeConfig(precision_mode=prec, compile_mode=None)
-            res = train_full_history_variation(
+        rt_cfg_bf16 = BlackwellRuntimeConfig(precision_mode="bf16_amp", compile_mode=None)
+        with pytest.raises(
+            StrictFP32ViolationError,
+            match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): precision_mode='bf16_amp' is forbidden",
+        ):
+            train_full_history_variation(
                 sessions,
                 years,
                 family=fam,
                 variation=var,
                 market="US",
                 split_cfg=split_cfg,
-                runtime_cfg=rt_cfg,
+                runtime_cfg=rt_cfg_bf16,
                 hidden_dim=16,
                 epochs=1,
                 lr=2e-3,
                 bptt_steps=4,
                 device="cpu",
-                checkpoint_dir=tmp_path / f"v2_{fam}_{prec}",
+                checkpoint_dir=tmp_path / f"v2_{fam}_bf16_amp",
             )
-            assert res["family"] == fam
-            assert res["variation"] == var
-            assert all(np.isfinite(x) for x in res["train_losses"])
-            assert np.isfinite(res["val_report"]["dim2_ranking"]["rank_ic_mean"])
-            assert res["telemetry_path"] is not None
-            tel_recs = read_telemetry_jsonl(res["telemetry_path"])
-            assert len(tel_recs) >= 1
-            ckpt = torch.load(res["checkpoint_path"], weights_only=False)
-            for p_val in ckpt["base_state_dict"].values():
-                if isinstance(p_val, torch.Tensor) and p_val.is_floating_point():
-                    assert p_val.dtype == torch.float32
+        rt_cfg = BlackwellRuntimeConfig(precision_mode="fp32_strict", compile_mode=None)
+        res = train_full_history_variation(
+            sessions,
+            years,
+            family=fam,
+            variation=var,
+            market="US",
+            split_cfg=split_cfg,
+            runtime_cfg=rt_cfg,
+            hidden_dim=16,
+            epochs=1,
+            lr=2e-3,
+            bptt_steps=4,
+            device="cpu",
+            checkpoint_dir=tmp_path / f"v2_{fam}_fp32_strict",
+        )
+        assert res["family"] == fam
+        assert res["variation"] == var
+        assert all(np.isfinite(x) for x in res["train_losses"])
+        assert np.isfinite(res["val_report"]["dim2_ranking"]["rank_ic_mean"])
+        assert res["telemetry_path"] is not None
+        tel_recs = read_telemetry_jsonl(res["telemetry_path"])
+        assert len(tel_recs) >= 1
+        ckpt = torch.load(res["checkpoint_path"], weights_only=False)
+        for p_val in ckpt["base_state_dict"].values():
+            if isinstance(p_val, torch.Tensor) and p_val.is_floating_point():
+                assert p_val.dtype == torch.float32
 
     # 7) Verificar hook post-step `update_spectral_buffers()`, `liqw3`/F1 loss y todos los controles
     spec_hits = {"f2": 0, "f3": 0, "f4": 0}
@@ -2204,6 +2241,26 @@ def test_verifier_169_skew_t_h3_1d_horizon_mask_and_ablation_bf16_recursive_stat
                     seen_dtypes.append(v.dtype)
         return orig_step(self, st_arg, *a, **kw)
 
+    from mars_titan.ops.blackwell_async_concurrency import StrictFP32ViolationError
+
+    with pytest.raises(
+        StrictFP32ViolationError,
+        match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\): precision_mode='bf16_amp' is forbidden",
+    ):
+        run_variation_ablation(
+            sess_bf,
+            variations=("nb_v2_full",),
+            train_end=7,
+            epochs=1,
+            hidden_dim=16,
+            bptt_steps=4,
+            seed=42,
+            purge_sessions=1,
+            embargo_sessions=1,
+            allow_short_synthetic=True,
+            runtime_cfg=BlackwellRuntimeConfig(precision_mode="bf16_amp", compile_mode=None),
+        )
+
     StandaloneHolographicBrainModel.step_matured = _spy_step  # type: ignore[method-assign]
     try:
         ab_bf = run_variation_ablation(
@@ -2217,7 +2274,7 @@ def test_verifier_169_skew_t_h3_1d_horizon_mask_and_ablation_bf16_recursive_stat
             purge_sessions=1,
             embargo_sessions=1,
             allow_short_synthetic=True,
-            runtime_cfg=BlackwellRuntimeConfig(precision_mode="bf16_amp", compile_mode=None),
+            runtime_cfg=BlackwellRuntimeConfig(precision_mode="fp32_strict", compile_mode=None),
         )
     finally:
         StandaloneHolographicBrainModel.step_matured = orig_step  # type: ignore[method-assign]
@@ -2229,9 +2286,7 @@ def test_verifier_169_skew_t_h3_1d_horizon_mask_and_ablation_bf16_recursive_stat
     assert all(dt == torch.float32 for dt in seen_dtypes)
 
 
-def test_training_dynamics_162_164_schedule_free_ema_bias_and_epoch_train_ic(
-    tmp_path, monkeypatch
-):
+def test_training_dynamics_162_164_schedule_free_ema_bias_and_epoch_train_ic(tmp_path, monkeypatch):
     """Regresión `#162`/`#164`: SF sin EMA+warmup 5%, EMA bias-correct y `train_ic` por época."""
     import mars_titan.models.mmarrs.full_history_train as fht
     from mars_titan.models.mmarrs.autotuner_sota import (
@@ -2922,12 +2977,3 @@ def test_wave3c_233_p0_p1_regressions_polar_cwd_triplet_mup_f4_f2_guard(monkeypa
             assert r_lr == pytest.approx(1e-3, rel=1e-4), (
                 f"{opt_k}+muP dropped router_lr_scale: got {r_lr}, expected 1e-3"
             )
-
-
-
-
-
-
-
-
-

@@ -58,9 +58,7 @@ from mars_titan.models.mmarrs.blackwell_kernels import (
 from mars_titan.models.mmarrs.cognitive_core import TitansCognitiveCore
 
 
-def _ref_zscore_clip(
-    x: torch.Tensor, clip_val: float = 8.0, eps: float = 1e-6
-) -> torch.Tensor:
+def _ref_zscore_clip(x: torch.Tensor, clip_val: float = 8.0, eps: float = 1e-6) -> torch.Tensor:
     mean = x.mean(dim=0, keepdim=True)
     centered = x - mean
     var = (centered * centered).mean(dim=0, keepdim=True)
@@ -209,9 +207,7 @@ def test_fused_soft_moe_combine_parity_fp32_fp64_and_autograd(
     gate_val = 0.35 if apply_sigmoid else 0.62
     mix_gate = torch.tensor(gate_val, dtype=dtype, requires_grad=True)
     residual = (
-        torch.randn(n_assets, d_model, dtype=dtype, requires_grad=True)
-        if with_residual
-        else None
+        torch.randn(n_assets, d_model, dtype=dtype, requires_grad=True) if with_residual else None
     )
 
     out = fused_soft_moe_combine(
@@ -418,9 +414,7 @@ def test_cuda_graph_session_runner_bucket_padding_and_cpu_eager_parity():
         reg = batch["regime_vec"]
         return dict(alpha=centered + reg.mean(), global_norm=reg.norm())
 
-    dict_runner = CUDAGraphSessionRunner(
-        _dict_step, bucket_multiple=64, pad_mask_key="valid_mask"
-    )
+    dict_runner = CUDAGraphSessionRunner(_dict_step, bucket_multiple=64, pad_mask_key="valid_mask")
     batch = dict(
         prices=torch.randn(37, 10),
         regime_vec=torch.randn(12),
@@ -697,9 +691,7 @@ def test_custom_autograd_functions_gradcheck_fp64_and_fp32_parity():
     s = torch.randn(6, 5, dtype=torch.float64, requires_grad=True)
     m = torch.randn(6, 5, dtype=torch.float64, requires_grad=True)
     # Mantener |e| lejos del kink exacto +-1.0 para derivadas finitas limpias
-    e = torch.tensor(
-        [[0.2, -1.8, 0.4, 2.3, -0.5]] * 6, dtype=torch.float64, requires_grad=True
-    )
+    e = torch.tensor([[0.2, -1.8, 0.4, 2.3, -0.5]] * 6, dtype=torch.float64, requires_grad=True)
     a = torch.full((6, 1), 0.15, dtype=torch.float64, requires_grad=True)
     et = torch.full((1, 5), 0.80, dtype=torch.float64, requires_grad=True)
     th = torch.tensor(0.12, dtype=torch.float64, requires_grad=True)
@@ -707,8 +699,14 @@ def test_custom_autograd_functions_gradcheck_fp64_and_fp32_parity():
     s_new, m_new = fused_neuromod_update(s, m, e, a, et, th, huber_delta=1.0)
     assert s_new.grad_fn is not None
     s_ref, m_ref = fused_pt1_huber_gate_update(
-        s.detach(), m.detach(), e.detach(), a.detach(), et.detach(), th.detach(),
-        huber_delta=1.0, use_triton=False,
+        s.detach(),
+        m.detach(),
+        e.detach(),
+        a.detach(),
+        et.detach(),
+        th.detach(),
+        huber_delta=1.0,
+        use_triton=False,
     )
     torch.testing.assert_close(s_new.detach(), s_ref, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(m_new.detach(), m_ref, atol=1e-12, rtol=1e-12)
@@ -781,13 +779,9 @@ def test_mps_script_canonical_cli_flags_and_fm8_market_validation():
             ["v00_dense_baseline"], "entry.py", "/tmp/out", market="US+CN"
         )
     with pytest.raises(ValueError):
-        generate_rtx_pro_6000_mps_script(
-            ["v00_dense_baseline"], "entry.py", "/tmp/out", epochs=0
-        )
+        generate_rtx_pro_6000_mps_script(["v00_dense_baseline"], "entry.py", "/tmp/out", epochs=0)
     with pytest.raises(ValueError):
-        generate_rtx_pro_6000_mps_script(
-            ["v00_dense_baseline"], "entry.py", "/tmp/out", seed=-1
-        )
+        generate_rtx_pro_6000_mps_script(["v00_dense_baseline"], "entry.py", "/tmp/out", seed=-1)
 
 
 def test_blackwell_roofline_audit_recurrence_multiplier_and_sdpa_flops():
@@ -829,9 +823,7 @@ def test_p0_2_custom_op_zero_graph_breaks_and_neuromod_boundary_parity():
     ):
         s = torch.randn(8, 6, device=dev_b, dtype=torch.float32, requires_grad=True)
         m = torch.randn(8, 6, device=dev_b, dtype=torch.float32, requires_grad=True)
-        e = torch.tensor(
-            [[1.0, -1.0, 0.5, -0.5, 2.0, -2.0]] * 8, device=dev_b, dtype=torch.float32
-        )
+        e = torch.tensor([[1.0, -1.0, 0.5, -0.5, 2.0, -2.0]] * 8, device=dev_b, dtype=torch.float32)
         e.requires_grad_(True)
         a = torch.full((8, 1), 0.15, device=dev_b, dtype=torch.float32, requires_grad=True)
         et = torch.full((1, 6), 0.80, device=dev_b, dtype=torch.float32, requires_grad=True)
@@ -876,9 +868,7 @@ def test_p0_2_custom_op_zero_graph_breaks_and_neuromod_boundary_parity():
         x = torch.randn(n_cur, 16, device=dev, requires_grad=True)
         exp_o = torch.randn(n_cur, 4, 16, device=dev, requires_grad=True)
         probs = (
-            torch.softmax(torch.randn(n_cur, 4, device=dev), dim=-1)
-            .detach()
-            .requires_grad_(True)
+            torch.softmax(torch.randn(n_cur, 4, device=dev), dim=-1).detach().requires_grad_(True)
         )
         shared = torch.randn(n_cur, 16, device=dev, requires_grad=True)
         gate = torch.randn(16, device=dev, requires_grad=True)
@@ -1012,8 +1002,7 @@ def test_p0_1_p0_2_real_cuda_triton_bf16_fp32_fp64_accuracy_and_zscore_speedup()
     )
 
     refs_m = [
-        t.detach().float().clone().requires_grad_(True)
-        for t in (exp_o, probs, shared, gate, res)
+        t.detach().float().clone().requires_grad_(True) for t in (exp_o, probs, shared, gate, res)
     ]
     ref_m = _ref_soft_moe_combine(*refs_m, apply_sigmoid=True)
     same_dtype_drift = float((out_m.float() - ref_m.to(torch.bfloat16).float()).abs().max().item())
@@ -1126,12 +1115,7 @@ def test_118_122_custom_ops_noncontiguous_opcheck_compile_and_neuromod_alias_fre
         gate = torch.randn(d_m, device=dev, requires_grad=True)
         res_nc = torch.randn(d_m, n_a, device=dev).transpose(0, 1).detach().requires_grad_(True)
 
-        q_nc = (
-            torch.randn(9, n_a, 6, device=dev)
-            .permute(1, 2, 0)
-            .detach()
-            .requires_grad_(True)
-        )
+        q_nc = torch.randn(9, n_a, 6, device=dev).permute(1, 2, 0).detach().requires_grad_(True)
         assert not q_nc.is_contiguous()
         y_nc = torch.randn(6, n_a, device=dev).transpose(0, 1).detach().requires_grad_(True)
         taus = torch.tensor(DEFAULT_QUANTILES, device=dev, dtype=torch.float32)
@@ -1180,8 +1164,23 @@ def test_118_122_custom_ops_noncontiguous_opcheck_compile_and_neuromod_alias_fre
 
         # 3) `torch.compile(mode="default", dynamic=True, fullgraph=True)` con entradas no contiguas
         def _run_nc(
-            x_, e_, p_, s_, g_, r_, q_, y_, st_, mo_, er_, al_, et_, th_,
-            *, _use_tr: bool = use_tr, _taus: torch.Tensor = taus,
+            x_,
+            e_,
+            p_,
+            s_,
+            g_,
+            r_,
+            q_,
+            y_,
+            st_,
+            mo_,
+            er_,
+            al_,
+            et_,
+            th_,
+            *,
+            _use_tr: bool = use_tr,
+            _taus: torch.Tensor = taus,
         ):
             z = fused_cross_sectional_zscore_clip(x_, clip_val=6.0, eps=1e-6, use_triton=_use_tr)
             moe = fused_soft_moe_combine(
@@ -1195,39 +1194,74 @@ def test_118_122_custom_ops_noncontiguous_opcheck_compile_and_neuromod_alias_fre
 
         compiled_nc = torch.compile(_run_nc, mode="default", dynamic=True, fullgraph=True)
         loss_nc = compiled_nc(
-            x_nc, exp_nc, probs_nc, shared_nc, gate, res_nc,
-            q_nc, y_nc, st_nc, mo_nc, er_nc, al, et, th,
+            x_nc,
+            exp_nc,
+            probs_nc,
+            shared_nc,
+            gate,
+            res_nc,
+            q_nc,
+            y_nc,
+            st_nc,
+            mo_nc,
+            er_nc,
+            al,
+            et,
+            th,
         )
         assert torch.isfinite(loss_nc).all()
         loss_nc.backward()
         for t_chk in (x_nc, exp_nc, probs_nc, shared_nc, gate, res_nc, q_nc, y_nc, st_nc, er_nc):
             assert t_chk.grad is not None and torch.isfinite(t_chk.grad).all()
 
-        # 4) Regresión `#132`: `opcheck` mixto BF16/FP32 en `soft_moe_combine_bwd` y `neuromod_fwd`
-        exp_bf = torch.randn(n_a, n_e, d_m, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        # 4) Política `#1934`: rechaza BF16 fail-closed y valida `opcheck` en IEEE FP32 puro
+        exp_bf = torch.randn(n_a, n_e, d_m, device=dev, dtype=torch.bfloat16)
+        exp_f32 = torch.randn(n_a, n_e, d_m, device=dev, dtype=torch.float32, requires_grad=True)
         probs_f32 = (
-            torch.softmax(torch.randn(n_a, n_e, device=dev), dim=-1)
-            .detach()
-            .requires_grad_(True)
+            torch.softmax(torch.randn(n_a, n_e, device=dev), dim=-1).detach().requires_grad_(True)
         )
         shared_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32, requires_grad=True)
         gate_f32 = torch.randn(d_m, device=dev, dtype=torch.float32, requires_grad=True)
         routed_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32)
         go_bf = torch.randn(n_a, d_m, device=dev, dtype=torch.bfloat16)
+        go_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32)
+        bf16_msg = (
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.bfloat16 forbidden in blackwell_kernels"
+        )
+        with pytest.raises(TypeError, match=bf16_msg):
+            torch.ops.mars_titan_bw.soft_moe_combine_fwd.default(
+                exp_bf, probs_f32, shared_f32, gate_f32, None, True, use_tr
+            )
+        with pytest.raises(TypeError, match=bf16_msg):
+            torch.ops.mars_titan_bw.soft_moe_combine_bwd.default(
+                exp_bf,
+                probs_f32.detach(),
+                shared_f32.detach(),
+                gate_f32.detach(),
+                routed_f32,
+                go_bf,
+                True,
+                use_tr,
+                True,
+                True,
+                True,
+                True,
+            )
         torch.library.opcheck(
             torch.ops.mars_titan_bw.soft_moe_combine_fwd.default,
-            (exp_bf, probs_f32, shared_f32, gate_f32, None, True, use_tr),
+            (exp_f32, probs_f32, shared_f32, gate_f32, None, True, use_tr),
         )
         for need_s_flag in (True, False):
             torch.library.opcheck(
                 torch.ops.mars_titan_bw.soft_moe_combine_bwd.default,
                 (
-                    exp_bf.detach(),
+                    exp_f32.detach(),
                     probs_f32.detach(),
                     shared_f32.detach(),
                     gate_f32.detach(),
                     routed_f32,
-                    go_bf,
+                    go_f32,
                     True,
                     use_tr,
                     True,
@@ -1236,17 +1270,17 @@ def test_118_122_custom_ops_noncontiguous_opcheck_compile_and_neuromod_alias_fre
                     True,
                 ),
             )
-        st_bf = torch.randn(n_a, d_m, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        st_bf = torch.randn(n_a, d_m, device=dev, dtype=torch.bfloat16)
+        st_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32, requires_grad=True)
         mo_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32, requires_grad=True)
         er_f32 = torch.randn(n_a, d_m, device=dev, dtype=torch.float32, requires_grad=True)
-        torch.library.opcheck(
-            torch.ops.mars_titan_bw.neuromod_update_fwd.default,
-            (st_bf, mo_f32, er_f32, al, et, th, 1.0, use_tr),
-        )
-        torch.library.opcheck(
-            torch.ops.mars_titan_bw.neuromod_update_bwd.default,
-            (
-                st_bf.detach(),
+        with pytest.raises(TypeError, match=bf16_msg):
+            torch.ops.mars_titan_bw.neuromod_update_fwd.default(
+                st_bf, mo_f32, er_f32, al, et, th, 1.0, use_tr
+            )
+        with pytest.raises(TypeError, match=bf16_msg):
+            torch.ops.mars_titan_bw.neuromod_update_bwd.default(
+                st_bf,
                 mo_f32.detach(),
                 er_f32.detach(),
                 al.detach(),
@@ -1262,8 +1296,29 @@ def test_118_122_custom_ops_noncontiguous_opcheck_compile_and_neuromod_alias_fre
                 True,
                 True,
                 True,
+            )
+        torch.library.opcheck(
+            torch.ops.mars_titan_bw.neuromod_update_fwd.default,
+            (st_f32, mo_f32, er_f32, al, et, th, 1.0, use_tr),
+        )
+        torch.library.opcheck(
+            torch.ops.mars_titan_bw.neuromod_update_bwd.default,
+            (
+                st_f32.detach(),
+                mo_f32.detach(),
+                er_f32.detach(),
+                al.detach(),
+                et.detach(),
+                th.detach(),
+                torch.randn_like(st_f32),
+                torch.randn_like(mo_f32),
+                1.0,
+                use_tr,
+                False,
+                False,
+                True,
+                True,
+                True,
+                True,
             ),
         )
-
-
-

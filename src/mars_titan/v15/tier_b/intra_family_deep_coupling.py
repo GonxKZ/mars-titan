@@ -152,41 +152,48 @@ def _init_default_cudnn_ieee() -> None:
 
 
 def configure_v15_strict_fp32_runtime() -> None:
-    """Explicitly configure all PyTorch IEEE FP32 precision knobs without mixed-API crashes."""
+    """Explicitly configure all PyTorch IEEE FP32 precision knobs without mixed-API crashes.
+
+    Avoids ``hasattr(obj, "fp32_precision")`` on PyTorch 2.14+ ``ContextProp`` descriptors
+    (``F-07`` / ``P1-1``), clears any split sub-knob state to ``"none"`` first, and delegates
+    to ``enforce_strict_ieee_fp32_knobs()``.
+    """
     be = getattr(torch, "backends", None)
     if be is not None:
         cuda_be = getattr(be, "cuda", None)
         matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
         cudnn_be = getattr(be, "cudnn", None)
         mkldnn_be = getattr(be, "mkldnn", None)
+        # Step 1: reset all 9 fp32_precision descriptors to "none" (direct try/except, no hasattr)
         for obj in (
-            be,
-            matmul_be,
-            cudnn_be,
             getattr(cudnn_be, "conv", None) if cudnn_be is not None else None,
             getattr(cudnn_be, "rnn", None) if cudnn_be is not None else None,
-            mkldnn_be,
+            cudnn_be,
+            matmul_be,
             getattr(mkldnn_be, "matmul", None) if mkldnn_be is not None else None,
             getattr(mkldnn_be, "conv", None) if mkldnn_be is not None else None,
             getattr(mkldnn_be, "rnn", None) if mkldnn_be is not None else None,
+            mkldnn_be,
+            be,
         ):
-            if obj is not None and hasattr(obj, "fp32_precision"):
+            if obj is not None:
                 try:
-                    obj.fp32_precision = "ieee"
+                    obj.fp32_precision = "none"
                 except (AttributeError, RuntimeError):
                     pass
-    try:
-        torch.set_float32_matmul_precision("highest")
-    except RuntimeError:
-        pass
+    from mars_titan.ops.blackwell_async_concurrency import enforce_strict_ieee_fp32_knobs
+
+    enforce_strict_ieee_fp32_knobs()
     if torch.get_default_dtype() not in (torch.float32, torch.float64):
         torch.set_default_dtype(torch.float32)
 
 
-_init_default_cudnn_ieee()
+# NOTE (F-08 / P0-5): Never mutate global PyTorch precision knobs at import time!
+# Callers configure strict IEEE FP32 explicitly via ``configure_v15_strict_fp32_runtime()``.
 
 __all__ = [
     "CANONICAL_FIVE_FAMILIES",
+    "DyadicRotarySO2PhaseBank",
     "FM8_INSTRUMENT_STRIDE",
     "FM8_MAX_PARTITION_CODE",
     "HOOK_NAMES",
@@ -340,6 +347,8 @@ def _get_enum_lut(device: torch.device, valid_values: frozenset[int]) -> Tensor 
         for v in valid_values:
             lut[int(v)] = True
         hit = lut.to(device=device)
+        if len(_ENUM_LUT_CACHE) >= 256:
+            _ENUM_LUT_CACHE.clear()
         _ENUM_LUT_CACHE[key] = hit
     return hit
 
@@ -493,7 +502,10 @@ def attach_v15_strict_fp32_backward_guard(x: Tensor) -> Tensor:
         and torch.is_grad_enabled()
     ):
         out = _V15StrictFP32AutogradGuardFn.apply(x)
-        assert isinstance(out, Tensor)
+        if not isinstance(out, Tensor):
+            raise RuntimeError(
+                f"_V15StrictFP32AutogradGuardFn.apply returned unexpected type {type(out).__name__}"
+            )
         return out
     return x
 
@@ -761,28 +773,186 @@ def guard_v15_euclidean_soup_not_f2(*models: nn.Module) -> None:
             )
 
 
-def pairwise_phase_sphere_retract_fp64(h: Tensor, delta: Tensor) -> Tensor:
+def pairwise_phase_sphere_retract_fp64(
+    h: Tensor,
+    delta: Tensor,
+    *,
+    use_fused_kernel: bool | None = None,
+) -> Tensor:
     """Pairwise interleaved ``(re, im)`` ``SO(2)`` sphere retraction preserving every ``||z_k||_2``.
 
     For ``h, delta`` with last dim ``D``, reshapes the even prefix ``D_even = 2 * (D // 2)`` into
-    ``(..., D_even // 2, 2)`` complex phasors and applies ``scale_invariant_sphere_retract_fp64``
-    independently to each ``(re_k, im_k)`` pair so BOTH every individual phasor norm ``||z_k||_2``
-    (e.g. ``== 1.0`` on the unit circle) AND total norm ``||h[..., :D_even]||_2`` stay exact!
+    ``(..., D_even // 2, 2)`` complex phasors and applies exact pairwise tangent-sphere retraction
+    preserving every ``||z_k||_2`` AND total norm ``||h[..., :D_even]||_2``.
+    Dispatches to the certified ``K6-F2-SO2`` kernel (``fused_f2_so2_retract_fp32`` with
+    ``preserve_radius=True``) on strict FP32 CUDA tensors (or when ``use_fused_kernel=True``).
     """
     _assert_ieee_float_tensor(h, "h")
     _assert_ieee_float_tensor(delta, "delta")
+    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
+        raise TypeError(
+            f"use_fused_kernel must be strict bool or None, got {type(use_fused_kernel).__name__}"
+        )
     if h.ndim < 1 or tuple(h.shape) != tuple(delta.shape):
         raise ValueError(f"h shape {tuple(h.shape)} != delta shape {tuple(delta.shape)}")
     d_last = int(h.shape[-1])
     d_even = d_last - (d_last % 2)
     if d_even <= 0:
         return h + delta
+    can_fuse_k6 = (
+        use_fused_kernel is not False
+        and (h.device.type == "cuda" or use_fused_kernel is True)
+        and h.dtype == torch.float32
+        and delta.dtype == torch.float32
+        and h.device == delta.device
+    )
+    if can_fuse_k6:
+        from mars_titan.v15.kernels.triton_v15_geometry_kernels import fused_f2_so2_retract_fp32
+
+        capturing = _is_cuda_capturing(h.device)
+        retracted = fused_f2_so2_retract_fp32(
+            h[..., :d_even],
+            delta[..., :d_even],
+            preserve_radius=True,
+            check_finite=not capturing,
+        )
+        if d_even == d_last:
+            return retracted
+        return torch.cat([retracted, h[..., d_even:] + delta[..., d_even:]], dim=-1)
     h_pairs = h[..., :d_even].reshape(*h.shape[:-1], d_even // 2, 2)
     d_pairs = delta[..., :d_even].reshape(*delta.shape[:-1], d_even // 2, 2)
     retracted = scale_invariant_sphere_retract_fp64(h_pairs, d_pairs).reshape(*h.shape[:-1], d_even)
     if d_even == d_last:
         return retracted.to(dtype=h.dtype)
     return torch.cat([retracted.to(dtype=h.dtype), h[..., d_even:] + delta[..., d_even:]], dim=-1)
+
+
+class DyadicRotarySO2PhaseBank(nn.Module):
+    """Opt-in ``U-14`` Nyquist-safe dyadic rotary ``SO(2)`` phase bank for ``F2`` towers.
+
+    - Log-spaced base periods ``[tau_min, tau_max]`` (default ``[2.0, 252.0]`` trading sessions)
+      strictly capped below Nyquist via ``omega = (pi / 2) * tanh(raw_omega)`` (``|omega| < pi/2``).
+    - Exact real ``2x2`` ``SO(2)`` Givens rotations computed in upward ``FP64``
+      (``det(R) = cos^2 + sin^2 == +1``) — zero ``complex*`` tensors (``#1934``).
+    - Single-Zero additive residual projection ``w_out = 0`` retracted pairwise onto each
+      phasor's exact circle via ``pairwise_phase_sphere_retract_fp64`` (exact norm preservation,
+      ``0.000e+00`` init delta, non-zero step-0 gradient on ``w_out``).
+    - Off-switch ``enabled=False => 0.000e+00`` exact bypass with ``#1934`` fwd+bwd guards.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        tau_min: float = 2.0,
+        tau_max: float = 252.0,
+        enabled: bool = True,
+    ) -> None:
+        super().__init__()
+        if type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool, got {type(enabled).__name__}")
+        if type(hidden_dim) is not int or hidden_dim < 2:
+            raise ValueError(f"hidden_dim must be int >= 2, got {hidden_dim!r}")
+        t_min = _assert_positive_finite_float(tau_min, "tau_min")
+        t_max = _assert_positive_finite_float(tau_max, "tau_max")
+        if t_min < 2.0:
+            raise ValueError(f"tau_min must be >= 2.0 (Nyquist), got {t_min!r}")
+        if t_max < t_min:
+            raise ValueError(f"tau_max ({t_max}) must be >= tau_min ({t_min})")
+        self.hidden_dim = hidden_dim
+        self.n_pairs = hidden_dim // 2
+        self.d_even = 2 * self.n_pairs
+        self.enabled = enabled
+        nyquist_cap = 0.5 * math.pi
+        if self.n_pairs == 1:
+            taus = torch.tensor([t_min], dtype=torch.float64)
+        else:
+            taus = torch.exp(
+                torch.linspace(math.log(t_min), math.log(t_max), self.n_pairs, dtype=torch.float64)
+            )
+        # Keep strictly inside (-pi/2, +pi/2) before atanh
+        omega_init = (2.0 * math.pi / taus).clamp(max=0.95 * nyquist_cap)
+        raw_init = torch.atanh(omega_init / nyquist_cap).to(dtype=torch.float32)
+        self.raw_omega = nn.Parameter(raw_init)
+        self.w_out = nn.Linear(self.d_even, self.d_even, bias=False, dtype=torch.float32)
+        nn.init.zeros_(self.w_out.weight)
+
+    def effective_omegas_fp64(self) -> Tensor:
+        """Return Nyquist-capped angular frequencies strictly inside ``(-pi/2, +pi/2)``."""
+        return (0.5 * math.pi) * torch.tanh(self.raw_omega.to(dtype=torch.float64))
+
+    def rotation_matrices_fp64(self, dt: float | Tensor = 1.0) -> Tensor:
+        """Return exact ``(..., n_pairs, 2, 2)`` ``SO(2)`` rotation matrices (``det == +1``)."""
+        omega = self.effective_omegas_fp64()
+        if isinstance(dt, Tensor):
+            _assert_ieee_float_tensor(dt, "dt")
+            dt64 = dt.to(device=omega.device, dtype=torch.float64).unsqueeze(-1)
+        else:
+            dt64 = torch.tensor(
+                _coerce_strict_ieee_float_scalar(dt, "dt"),
+                device=omega.device,
+                dtype=torch.float64,
+            )
+        theta = dt64 * omega
+        c = torch.cos(theta)
+        s = torch.sin(theta)
+        row0 = torch.stack([c, -s], dim=-1)
+        row1 = torch.stack([s, c], dim=-1)
+        return torch.stack([row0, row1], dim=-2)
+
+    def rotate_exact_so2(self, h: Tensor, dt: float | Tensor = 1.0) -> Tensor:
+        """Apply pure pairwise ``SO(2)`` Givens rotation preserving every ``||z_k||_2``."""
+        assert_v15_strict_fp32_runtime(h, module=self)
+        if int(h.shape[-1]) != self.hidden_dim:
+            raise ValueError(f"Expected trailing dim {self.hidden_dim}, got {h.shape[-1]}")
+        orig_dtype = h.dtype
+        omega = self.effective_omegas_fp64().to(device=h.device)
+        if isinstance(dt, Tensor):
+            _assert_ieee_float_tensor(dt, "dt")
+            dt64 = dt.to(device=h.device, dtype=torch.float64).unsqueeze(-1)
+        else:
+            dt64 = torch.tensor(
+                _coerce_strict_ieee_float_scalar(dt, "dt"), device=h.device, dtype=torch.float64
+            )
+        theta = dt64 * omega
+        c = torch.cos(theta)
+        s = torch.sin(theta)
+        h_ev = h[..., : self.d_even].to(dtype=torch.float64)
+        re = h_ev[..., 0::2]
+        im = h_ev[..., 1::2]
+        out_re = c * re - s * im
+        out_im = s * re + c * im
+        rot_ev = torch.stack([out_re, out_im], dim=-1).reshape(*h.shape[:-1], self.d_even)
+        if self.d_even == self.hidden_dim:
+            return attach_v15_strict_fp32_backward_guard(rot_ev.to(dtype=orig_dtype))
+        out = torch.cat([rot_ev.to(dtype=orig_dtype), h[..., self.d_even :]], dim=-1)
+        return attach_v15_strict_fp32_backward_guard(out)
+
+    def forward(
+        self,
+        h: Tensor,
+        *,
+        dt: float | Tensor = 1.0,
+        enabled: bool | None = None,
+        use_fused_kernel: bool | None = None,
+    ) -> Tensor:
+        """Apply Single-Zero ``SO(2)`` phase-rotated tangent retraction (`enabled=False => h`)."""
+        assert_v15_strict_fp32_runtime(h, module=self)
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        is_en = self.enabled if enabled is None else enabled
+        if not is_en:
+            return attach_v15_strict_fp32_backward_guard(h)
+        rot = self.rotate_exact_so2(h, dt=dt)
+        delta_ev = self.w_out(rot[..., : self.d_even].to(dtype=torch.float32)).to(dtype=h.dtype)
+        if self.d_even == self.hidden_dim:
+            out = pairwise_phase_sphere_retract_fp64(h, delta_ev, use_fused_kernel=use_fused_kernel)
+        else:
+            out_ev = pairwise_phase_sphere_retract_fp64(
+                h[..., : self.d_even], delta_ev, use_fused_kernel=use_fused_kernel
+            )
+            out = torch.cat([out_ev, h[..., self.d_even :]], dim=-1)
+        return attach_v15_strict_fp32_backward_guard(out)
 
 
 def apply_v15_optional_factor_bridge(
@@ -969,6 +1139,7 @@ def fm8_partitioned_gaussian_rank_features(
     validate_mask: bool = True,
     event_col_mask: Tensor | None = None,
     already_rank_gauss: bool = False,
+    use_fused_kernel: bool | None = None,
 ) -> Tensor:
     """Zero-host-sync FM-8-partitioned cross-sectional Gaussian ranks (0.000e+00 bleed).
 
@@ -994,8 +1165,12 @@ def fm8_partitioned_gaussian_rank_features(
         raise TypeError(f"include_stale_pit must be bool, got {type(include_stale_pit).__name__}")
     if not isinstance(validate_mask, bool):
         raise TypeError(f"validate_mask must be bool, got {type(validate_mask).__name__}")
-    if not isinstance(already_rank_gauss, bool):
+    if type(already_rank_gauss) is not bool:
         raise TypeError(f"already_rank_gauss must be bool, got {type(already_rank_gauss).__name__}")
+    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
+        raise TypeError(
+            f"use_fused_kernel must be strict bool or None, got {type(use_fused_kernel).__name__}"
+        )
     _assert_positive_finite_float(clip_val, "clip_val")
     squeeze_2d = x.ndim == 2
     x3 = x.unsqueeze(0) if squeeze_2d else x
@@ -1102,6 +1277,37 @@ def fm8_partitioned_gaussian_rank_features(
     else:
         vals_work = vals
         pres_work = present
+
+    # Certified FE-1 kernel wiring: Hazen plotting_alpha=0.5 + nonfinite_policy="quarantine"
+    # (note: kernel's actual NonFinitePolicy enum is ("raise", "quarantine"), where "quarantine"
+    # masks non-finite entries identically to eff_valid & is_fin). Remap arbitrary signed int64
+    # IDs (including negative fuzz IDs) to non-negative dense starts so <= -1 never drops rows.
+    can_fuse_fe1 = (
+        use_fused_kernel is not False
+        and (x3.device.type == "cuda" or use_fused_kernel is True)
+        and x3.dtype == torch.float32
+        and int(vals_work.shape[-1]) > 0
+    )
+    if can_fuse_fe1:
+        from mars_titan.v15.kernels.triton_v15_fe_and_targets import fm8_isolated_rank_gauss_fp32
+
+        p_sorted_fe1 = p_t1n.sort(dim=-1).values
+        part_nonneg_tn = torch.searchsorted(p_sorted_fe1, p_t1n, right=False).squeeze(1)
+        out_work = fm8_isolated_rank_gauss_fp32(
+            vals_work.contiguous(),
+            part_nonneg_tn.contiguous(),
+            decision_ts_ns=None,
+            valid_mask=pres_work.contiguous(),
+            plotting_alpha=0.5,
+            clip_val=float(clip_val),
+            nonfinite_policy="quarantine",
+        )
+        if col_idx is not None:
+            out = torch.zeros_like(x3)
+            out.index_copy_(2, col_idx, out_work)
+        else:
+            out = out_work
+        return out.squeeze(0) if squeeze_2d else out
 
     # Move asset axis N to last dim: [T, F_act, N]
     vals_tfn = vals_work.transpose(1, 2).contiguous()
@@ -1771,8 +1977,18 @@ def fm8_partitioned_factor_decompose(
     exposures: Tensor | None = None,
     rmt_loadings: Tensor | None = None,
     ridge: float = 1e-3,
+    use_128_bucket_fm8: bool = True,
 ) -> tuple[Tensor, Tensor]:
-    """Zero-host-sync FM-8-partitioned ridge OLS factor decomposition (`0.000e+00` bleed)."""
+    """Zero-host-sync FM-8-partitioned ridge OLS factor decomposition (`0.000e+00` bleed).
+
+    When ``use_128_bucket_fm8=True`` (``U-14`` default), accumulates into compact ``M <= 128``
+    partition buckets with a ``k = 0..K-1`` column loop so no ``[N, K, D]`` temporary tensor is
+    allocated (~33x VRAM cut at ``N=4096, K=32, D=4096``).
+    """
+    if type(use_128_bucket_fm8) is not bool:
+        raise TypeError(
+            f"use_128_bucket_fm8 must be strict bool, got {type(use_128_bucket_fm8).__name__}"
+        )
     if h.dtype not in (torch.float32, torch.float64):
         raise TypeError(
             f"STRICT_FP32_POLICY_VIOLATION: fm8_partitioned_factor_decompose got h.dtype={h.dtype}"
@@ -1787,6 +2003,7 @@ def fm8_partitioned_factor_decompose(
             "STRICT_FP32_POLICY_VIOLATION: fm8_partitioned_factor_decompose got "
             f"rmt_loadings.dtype={rmt_loadings.dtype}"
         )
+    ridge_f = _assert_nonneg_finite_float(ridge, "ridge")
     n_assets, d_dim = int(h.shape[0]), int(h.shape[1])
     if n_assets == 0:
         z = torch.zeros_like(h)
@@ -1813,7 +2030,89 @@ def fm8_partitioned_factor_decompose(
     b_raw = torch.where(torch.isfinite(b_raw), b_raw, 0.0)
     k_dim = int(b_raw.shape[-1])
     h64 = torch.where(torch.isfinite(h), h.to(dtype=torch.float64), 0.0)
-    # Center both B and h strictly per FM-8 partition using zero-sync scatter_add
+
+    if use_128_bucket_fm8:
+        # Zero-host-sync dense partition ranking (#2695 P2-3): 0 .item() & 0 torch.unique calls!
+        # Maps arbitrary signed int64 IDs (incl. negative / 64-bit fuzz IDs) into 0..P-1.
+        dev = h.device
+        p64 = fm8_partition_ids.to(device=dev, dtype=torch.int64).reshape(n_assets)
+        perm = torch.argsort(p64, stable=True)
+        p_s = p64.index_select(0, perm)
+        is_new = torch.zeros_like(p_s, dtype=torch.int64)
+        if n_assets > 1:
+            is_new[1:] = (p_s[1:] != p_s[:-1]).to(torch.int64)
+        s_ids = torch.cumsum(is_new, dim=0)
+        inv = torch.empty_like(s_ids)
+        inv.scatter_(0, perm, s_ids)
+
+        def _solve_bucketed(
+            b_idx_in: Tensor, n_b: int, row_mask: Tensor | None = None
+        ) -> tuple[Tensor, Tensor]:
+            if row_mask is None:
+                ones_1 = torch.ones((n_assets, 1), device=dev, dtype=torch.float64)
+                b_in = b_raw
+                h_in = h64
+            else:
+                rf = row_mask.to(dtype=torch.float64).unsqueeze(-1)
+                ones_1 = rf
+                b_in = b_raw * rf
+                h_in = h64 * rf
+            cnt = torch.zeros((n_b, 1), device=dev, dtype=torch.float64).index_add(
+                0, b_idx_in, ones_1
+            )
+            b_mean_p = torch.zeros((n_b, k_dim), device=dev, dtype=torch.float64).index_add(
+                0, b_idx_in, b_in
+            ) / cnt.clamp_min(1.0)
+            h_mean_p = torch.zeros((n_b, d_dim), device=dev, dtype=torch.float64).index_add(
+                0, b_idx_in, h_in
+            ) / cnt.clamp_min(1.0)
+            b_mean_r = b_mean_p.index_select(0, b_idx_in)
+            h_mean_r = h_mean_p.index_select(0, b_idx_in)
+            b_c_r = b_in - b_mean_r if row_mask is None else (b_raw - b_mean_r) * ones_1
+            h_c_r = h_in - h_mean_r if row_mask is None else (h64 - h_mean_r) * ones_1
+            bb_flat = (b_c_r.unsqueeze(-1) * b_c_r.unsqueeze(-2)).reshape(n_assets, k_dim * k_dim)
+            gram_p = (
+                torch.zeros((n_b, k_dim * k_dim), device=dev, dtype=torch.float64)
+                .index_add(0, b_idx_in, bb_flat)
+                .reshape(n_b, k_dim, k_dim)
+            )
+            # Column loop k = 0..K-1 avoids allocating [N, K, D] temp VRAM!
+            rhs_cols: list[Tensor] = []
+            for k_i in range(k_dim):
+                rhs_k = torch.zeros((n_b, d_dim), device=dev, dtype=torch.float64).index_add(
+                    0, b_idx_in, b_c_r[:, k_i : k_i + 1] * h_c_r
+                )
+                rhs_cols.append(rhs_k)
+            rhs_p = torch.stack(rhs_cols, dim=1)  # [n_b, K, D]
+            eye_k = torch.eye(k_dim, device=dev, dtype=torch.float64).unsqueeze(0)
+            coef_p, _ = torch.linalg.solve_ex(gram_p + ridge_f * eye_k, rhs_p, check_errors=False)
+            h_proj = torch.zeros((n_assets, d_dim), device=dev, dtype=torch.float64)
+            for k_i in range(k_dim):
+                h_proj = h_proj + b_c_r[:, k_i : k_i + 1] * coef_p[:, k_i, :].index_select(
+                    0, b_idx_in
+                )
+            h_sys64_r = h_mean_r + h_proj
+            if row_mask is not None:
+                h_sys64_r = torch.where(row_mask.unsqueeze(-1), h_sys64_r, h64)
+            h_sys64_r = torch.where(torch.isfinite(h_sys64_r), h_sys64_r, h_mean_r)
+            h_sys_r = h_sys64_r.to(dtype=h.dtype)
+            return h_sys_r, h - h_sys_r
+
+        if n_assets <= _FM8_LUT_SIZE:
+            return _solve_bucketed(inv, n_assets)
+        if dev.type == "cpu":
+            # Synchronous CPU fast path (0 .item() syncs); falls back cleanly only if P > 128
+            try:
+                return _solve_bucketed(inv, _FM8_LUT_SIZE)
+            except (IndexError, RuntimeError) as exc:
+                if isinstance(exc, RuntimeError) and "out of bounds" not in str(exc):
+                    raise
+                return _solve_bucketed(inv, n_assets)
+        # CUDA zero-host-sync 128-bucket path (overflow rows >= 128 masked out -> 0 bleed, 0 OOB)
+        in_cap = inv < _FM8_LUT_SIZE
+        return _solve_bucketed(inv.clamp(0, _FM8_LUT_SIZE - 1), _FM8_LUT_SIZE, row_mask=in_cap)
+
+    # Legacy [N, K, D] path retained strictly for differential parity testing
     ones_1 = torch.ones((n_assets, 1), device=h.device, dtype=torch.float64)
     idx_1 = part_idx.unsqueeze(-1)
     cnt = torch.zeros((n_assets, 1), device=h.device, dtype=torch.float64).scatter_add(
@@ -1836,7 +2135,6 @@ def fm8_partitioned_factor_decompose(
     )
     b_c = b_raw - b_mean
     h_c = h64 - h_mean
-    # Per-partition Gram (B_p^T B_p) [N, K*K] and RHS (B_p^T h_p) [N, K*D] via scatter_add
     bb_flat = (b_c.unsqueeze(-1) * b_c.unsqueeze(-2)).reshape(n_assets, k_dim * k_dim)
     bh_flat = (b_c.unsqueeze(-1) * h_c.unsqueeze(-2)).reshape(n_assets, k_dim * d_dim)
     idx_kk = idx_1.expand(n_assets, k_dim * k_dim)
@@ -1852,7 +2150,7 @@ def fm8_partitioned_factor_decompose(
         .reshape(n_assets, k_dim, d_dim)
     )
     eye_k = torch.eye(k_dim, device=h.device, dtype=torch.float64).unsqueeze(0)
-    coef_p, _ = torch.linalg.solve_ex(gram_p + float(ridge) * eye_k, rhs_p, check_errors=False)
+    coef_p, _ = torch.linalg.solve_ex(gram_p + ridge_f * eye_k, rhs_p, check_errors=False)
     coef_row = coef_p.index_select(0, part_idx)  # [N, K, D]
     h_sys64 = h_mean + torch.bmm(b_c.unsqueeze(1), coef_row).squeeze(1)
     h_sys64 = torch.where(torch.isfinite(h_sys64), h_sys64, h_mean)
@@ -1892,26 +2190,111 @@ def titans_mac_qknorm_differential(
         sub = attn_mask[-length:]
         sdpa_mask = ~sub if sub.dtype == torch.bool else sub
     out = F.scaled_dot_product_attention(q_n, k_n, v, attn_mask=sdpa_mask, dropout_p=0.0)
-    lam_v = lam.to(device=out.device, dtype=out.dtype).reshape(1, heads, 1, 1)
-    out = (out * lam_v).transpose(1, 2).reshape(batch, length, dim)
+    # Honor U-13 DifferentialMap v2 GroupRMSNorm + exponential lambda (#2695 P1-2, #2756 P1-1)
+    h_rms_w = getattr(differential, "head_rms_weight", None)
+    lq1 = getattr(differential, "lambda_q1", None)
+    lk1 = getattr(differential, "lambda_k1", None)
+    lq2 = getattr(differential, "lambda_q2", None)
+    lk2 = getattr(differential, "lambda_k2", None)
+    v2_gate = getattr(differential, "v2_blend_gate", None)
+    if (
+        bool(getattr(differential, "use_group_rmsnorm", False))
+        and isinstance(h_rms_w, Tensor)
+        and isinstance(lq1, Tensor)
+        and isinstance(lk1, Tensor)
+        and isinstance(lq2, Tensor)
+        and isinstance(lk2, Tensor)
+    ):
+        lam_init = float(getattr(differential, "lambda_init", 0.0))
+        dot1 = (
+            (
+                lq1.to(device=out.device, dtype=torch.float64)
+                * lk1.to(device=out.device, dtype=torch.float64)
+            )
+            .sum(dim=-1)
+            .clamp(-4.0, 4.0)
+        )
+        dot2 = (
+            (
+                lq2.to(device=out.device, dtype=torch.float64)
+                * lk2.to(device=out.device, dtype=torch.float64)
+            )
+            .sum(dim=-1)
+            .clamp(-4.0, 4.0)
+        )
+        lam_h = (
+            torch.exp(dot1)
+            - torch.exp(dot2)
+            + lam_init
+            + lam.to(device=out.device, dtype=torch.float64)
+        )
+        out_u = fp64_safe_rmsnorm(out, unit_w, eps=eps)
+        normed = out_u * h_rms_w.to(device=out.device, dtype=torch.float64).view(
+            1, heads, 1, head_dim
+        )
+        if isinstance(v2_gate, Tensor):
+            _assert_ieee_float_tensor(
+                v2_gate, "v2_blend_gate", require_finite=not _is_cuda_capturing(out.device)
+            )
+            gate_val: Tensor | float = v2_gate.to(device=out.device, dtype=torch.float64)
+        else:
+            gate_val = 1.0
+        scale_h = (1.0 - lam_init) * lam_h * gate_val
+        out = (normed * scale_h.view(1, heads, 1, 1)).to(dtype=out.dtype)
+    else:
+        lam_v = lam.to(device=out.device, dtype=out.dtype).reshape(1, heads, 1, 1)
+        out = out * lam_v
+    out = out.transpose(1, 2).reshape(batch, length, dim)
     return attach_v15_strict_fp32_backward_guard(out_proj(out))
 
 
+def _safe_scalar_repr(val: Any) -> str:
+    """Format scalar safely without tripping CPython's 4300-digit ``int_max_str_digits``."""
+    if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > 128:
+        return f"<int bit_length={val.bit_length()}>"
+    return repr(val)
+
+
+def _coerce_strict_ieee_float_scalar(val: Any, name: str) -> float:
+    """Validate strict IEEE FP32/FP64 or signed-int scalar (``P1-3/P1-4/P1-6/P1-9``)."""
+    if isinstance(val, (bool, np.bool_, Enum, np.timedelta64, np.datetime64)):
+        raise TypeError(f"{name} must be strict IEEE real scalar, got {type(val).__name__}")
+    if isinstance(val, np.unsignedinteger):
+        raise TypeError(
+            f"{name} rejects unsigned integer scalar {type(val).__name__} (use signed int/float)"
+        )
+    if isinstance(val, np.floating):
+        if val.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION: {name} rejects non-IEEE-32/64 float dtype "
+                f"{val.dtype}"
+            )
+    elif isinstance(val, np.signedinteger):
+        pass
+    elif type(val) not in (int, float):
+        raise TypeError(f"{name} must be strict IEEE real scalar, got {type(val).__name__}")
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} overflows IEEE FP64 finite range: {_safe_scalar_repr(val)}"
+        ) from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {_safe_scalar_repr(val)}")
+    return fv
+
+
 def _assert_positive_finite_float(val: Any, name: str) -> float:
-    if isinstance(val, (bool, Enum)) or not isinstance(val, (int, float, np.integer, np.floating)):
-        raise TypeError(f"{name} must be finite float > 0, got {type(val).__name__}")
-    fv = float(val)
-    if not math.isfinite(fv) or fv <= 0.0:
-        raise ValueError(f"{name} must be finite > 0, got {val!r}")
+    fv = _coerce_strict_ieee_float_scalar(val, name)
+    if fv <= 0.0:
+        raise ValueError(f"{name} must be finite > 0, got {_safe_scalar_repr(val)}")
     return fv
 
 
 def _assert_nonneg_finite_float(val: Any, name: str) -> float:
-    if isinstance(val, (bool, Enum)) or not isinstance(val, (int, float, np.integer, np.floating)):
-        raise TypeError(f"{name} must be finite float >= 0, got {type(val).__name__}")
-    fv = float(val)
-    if not math.isfinite(fv) or fv < 0.0:
-        raise ValueError(f"{name} must be finite >= 0, got {val!r}")
+    fv = _coerce_strict_ieee_float_scalar(val, name)
+    if fv < 0.0:
+        raise ValueError(f"{name} must be finite >= 0, got {_safe_scalar_repr(val)}")
     return fv
 
 
@@ -1923,20 +2306,20 @@ def _coerce_data_mode(value: DataMode | Enum | str | int) -> DataMode:
     """Coerce ``DataMode`` fail-closed, rejecting foreign ``Enum`` subclasses & booleans."""
     if type(value) is DataMode:
         return value
-    if isinstance(value, (bool, np.bool_)):
-        raise TypeError(f"data_mode cannot be bool, got {value!r}")
+    if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64, np.unsignedinteger)):
+        raise TypeError(f"data_mode rejects {type(value).__name__}: {_safe_scalar_repr(value)}")
     if isinstance(value, Enum):
         raise TypeError(
             f"Foreign Enum {type(value).__name__}.{value.name} rejected for data_mode; "
             "pass mars_titan.v15.contracts.types.DataMode"
         )
-    if isinstance(value, (int, np.signedinteger)):
+    if type(value) is int or isinstance(value, np.signedinteger):
         iv = int(value)
         if iv == int(DataMode.MODE_A_PRE2024):
             return DataMode.MODE_A_PRE2024
         if iv == int(DataMode.MODE_B_LIVE_T0):
             return DataMode.MODE_B_LIVE_T0
-        raise ValueError(f"Invalid integer data_mode={iv}; expected 0 or 1")
+        raise ValueError(f"Invalid integer data_mode={_safe_scalar_repr(iv)}; expected 0 or 1")
     if type(value) is str:
         norm = value.strip().upper()
         if norm in ("MODE_A_PRE2024", "MODE_A", "RESEARCH_HISTORICAL"):
@@ -4604,6 +4987,9 @@ def project_box_neutral_exact_fp64(
     locked_values: Tensor | None = None,
     n_bisect: int = 80,
     allow_infeasible: bool = False,
+    use_fused_kernel: bool | None = None,
+    out_err_flag: Tensor | None = None,
+    check_finite: bool | None = None,
 ) -> Tensor:
     """Exact FP64 box + neutrality KKT projection with translated-coordinate solve & full adjoint.
 
@@ -4651,6 +5037,57 @@ def project_box_neutral_exact_fp64(
     else:
         lmask = torch.zeros_like(z, dtype=torch.bool)
         lvals = torch.zeros_like(z)
+
+    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
+        raise TypeError(
+            f"use_fused_kernel must be strict bool or None, got {type(use_fused_kernel).__name__}"
+        )
+    if check_finite is not None and type(check_finite) is not bool:
+        raise TypeError(
+            f"check_finite must be strict bool or None, got {type(check_finite).__name__}"
+        )
+    # Certified K4-KKT-VAL kernel wiring (0.0 ULP parity when FP32, non-binding finite gross_cap,
+    # locked_values=None, strict_feasibility=True; supports deferred out_err_flag on CUDA Graph!).
+    can_fuse_k4 = (
+        use_fused_kernel is not False
+        and (z.device.type == "cuda" or use_fused_kernel is True)
+        and z.dtype == torch.float32
+        and lo.dtype == torch.float32
+        and hi.dtype == torch.float32
+        and target_sum.dtype == torch.float32
+        and z.device == lo.device == hi.device == target_sum.device
+        and locked_values is None
+        and not allow_infeasible
+        and int(z.shape[-1]) >= 1
+    )
+    if can_fuse_k4:
+        capturing = _is_cuda_capturing(z.device)
+        gc_64 = (lo.detach().to(torch.float64).abs() + hi.detach().to(torch.float64).abs()).sum(
+            dim=-1
+        ) + 1.0
+        gc_ok = capturing or (
+            bool(torch.isfinite(gc_64).all().item()) and float(gc_64.amax().item()) < 1e35
+        )
+        if gc_ok:
+            from mars_titan.v15.kernels.triton_v15_decision_kernels import (
+                fused_box_neutral_kkt_proj_fp32,
+            )
+
+            eff_cf = (not capturing) if check_finite is None else check_finite
+            tgt_s = target_sum.squeeze(-1) if target_sum.ndim == z.ndim else target_sum
+            trad_m = (~locked_mask) if locked_mask is not None else None
+            return fused_box_neutral_kkt_proj_fp32(
+                z,
+                lo,
+                hi,
+                market_neutral=True,
+                target_sum=tgt_s,
+                gross_cap=gc_64.to(dtype=torch.float32),
+                tradable_mask=trad_m,
+                strict_feasibility=True,
+                check_finite=eff_cf,
+                out_err_flag=out_err_flag,
+            )
 
     return _ExactBoxNeutralKKTFn.apply(
         z, lo, hi, target_sum, lvals, lmask, int(n_bisect), bool(allow_infeasible)
@@ -5874,6 +6311,12 @@ class V15KillSwitchSignal:
     enabled: bool = True
     is_timeless_default: bool = False
 
+    def __post_init__(self) -> None:
+        for bname in ("request_fast_weight_reset", "enabled", "is_timeless_default"):
+            bval = getattr(self, bname)
+            if type(bval) is not bool:
+                raise TypeError(f"{bname} must be strict bool, got {type(bval).__name__}: {bval!r}")
+
     @classmethod
     def timeless_identity(cls) -> V15KillSwitchSignal:
         """Return the ONLY valid timeless neutral identity kill-switch default."""
@@ -5896,15 +6339,9 @@ def _validate_unit_scale(val: float | Tensor, name: str) -> float | Tensor:
         if val.numel() > 0 and bool(((val < 0.0) | (val > 1.0)).any().item()):
             raise ValueError(f"{name} tensor values must lie in [0, 1]")
         return val
-    if isinstance(val, (bool, np.bool_, Enum)) or not isinstance(
-        val, (int, float, np.floating, np.integer)
-    ):
-        raise TypeError(
-            f"{name} must be finite float or Tensor in [0, 1], got {type(val).__name__}"
-        )
-    fv = float(val)
-    if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
-        raise ValueError(f"{name} must lie in [0, 1], got {val!r}")
+    fv = _coerce_strict_ieee_float_scalar(val, name)
+    if not (0.0 <= fv <= 1.0):
+        raise ValueError(f"{name} must lie in [0, 1], got {_safe_scalar_repr(val)}")
     return fv
 
 
@@ -6231,6 +6668,12 @@ class V15CouplingContext:
     partition_gross_budgets: Mapping[int, float] | None = None
     enabled: bool | None = None
 
+    def __post_init__(self) -> None:
+        if self.enabled is not None and type(self.enabled) is not bool:
+            raise TypeError(
+                f"enabled must be strict bool or None, got {type(self.enabled).__name__}"
+            )
+
 
 @dataclass(frozen=True, slots=True)
 class V15DeepCouplingConfig:
@@ -6285,8 +6728,14 @@ class V15DeepCouplingConfig:
     # Isolated deterministic init seed
     init_seed: int = 150601
     isolate_init_rng: bool = True
+    # U-14 opt-in dyadic rotary SO(2) phase bank for F2 towers (False => 0.000e+00)
+    use_dyadic_phase_bank: bool = False
 
     def __post_init__(self) -> None:
+        for bname in ("enabled", "dfl_market_neutral", "isolate_init_rng", "use_dyadic_phase_bank"):
+            bval = getattr(self, bname)
+            if type(bval) is not bool:
+                raise TypeError(f"{bname} must be strict bool, got {type(bval).__name__}: {bval!r}")
         fid = assert_canonical_family_id(self.family_id)
         object.__setattr__(self, "family_id", fid)
         mode = _coerce_data_mode(self.data_mode)
@@ -6303,7 +6752,11 @@ class V15DeepCouplingConfig:
             ("n_attn_heads", self.n_attn_heads, 1),
             ("adv_ctx_dim", self.adv_ctx_dim, 1),
         ):
-            if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            if isinstance(val, bool):
+                raise ValueError(f"{name} must be int >= {lo}, got {val!r}")
+            if type(val) is not int:
+                raise TypeError(f"{name} must be exact int (no subclass), got {type(val).__name__}")
+            if val < lo:
                 raise ValueError(f"{name} must be int >= {lo}, got {val!r}")
 
         if self.hidden_dim % self.n_attn_heads != 0:
@@ -6311,20 +6764,30 @@ class V15DeepCouplingConfig:
                 f"hidden_dim ({self.hidden_dim}) must be divisible by n_attn_heads "
                 f"({self.n_attn_heads})"
             )
+        if type(self.n_moe_experts) is not int:
+            raise TypeError(
+                "n_moe_experts must be exact int (no subclass), "
+                f"got {type(self.n_moe_experts).__name__}"
+            )
         if self.n_moe_experts != NUM_MACRO_VOL_REGIMES:
             raise ValueError(
                 f"n_moe_experts must equal {NUM_MACRO_VOL_REGIMES} canonical macro-vol regimes, "
                 f"got {self.n_moe_experts}"
             )
         if self.moe_top_k is not None:
-            if isinstance(self.moe_top_k, bool) or not isinstance(self.moe_top_k, int):
+            if type(self.moe_top_k) is not int:
                 raise TypeError(
-                    f"moe_top_k must be int or None, got {type(self.moe_top_k).__name__}"
+                    f"moe_top_k must be exact int or None, got {type(self.moe_top_k).__name__}"
                 )
             if not (1 <= self.moe_top_k <= self.n_moe_experts):
                 raise ValueError(
                     f"moe_top_k must lie in [1, {self.n_moe_experts}], got {self.moe_top_k}"
                 )
+        if type(self.n_quantiles) is not int:
+            raise TypeError(
+                "n_quantiles must be exact int (no subclass), "
+                f"got {type(self.n_quantiles).__name__}"
+            )
         if self.n_quantiles != len(CANONICAL_19Q_TAUS):
             raise ValueError(
                 f"n_quantiles must equal {len(CANONICAL_19Q_TAUS)} canonical V15 quantiles, "
@@ -6334,10 +6797,15 @@ class V15DeepCouplingConfig:
             ("graph_msg_dim", self.graph_msg_dim),
             ("narrative_surprise_dim", self.narrative_surprise_dim),
         ):
-            if opt_val is not None and (
-                isinstance(opt_val, bool) or not isinstance(opt_val, int) or opt_val < 1
-            ):
-                raise ValueError(f"{opt_name} must be int >= 1 or None, got {opt_val!r}")
+            if opt_val is not None:
+                if isinstance(opt_val, bool):
+                    raise ValueError(f"{opt_name} must be int >= 1 or None, got {opt_val!r}")
+                if type(opt_val) is not int:
+                    raise TypeError(
+                        f"{opt_name} must be exact int or None, got {type(opt_val).__name__}"
+                    )
+                if opt_val < 1:
+                    raise ValueError(f"{opt_name} must be int >= 1 or None, got {opt_val!r}")
 
         for fname, fval in (
             ("attn_softcap", self.attn_softcap),
@@ -6409,18 +6877,13 @@ class V15DeepCouplingConfig:
         ):
             _assert_nonneg_finite_float(fval, fname)
 
-        if isinstance(self.dfl_cvar_p_tail, (bool, np.bool_, Enum)) or not isinstance(
-            self.dfl_cvar_p_tail, (int, float, np.integer, np.floating)
-        ):
-            raise TypeError(
-                "dfl_cvar_p_tail must be float in (0, 1), got "
-                f"{type(self.dfl_cvar_p_tail).__name__}"
+        p_tail_f = _coerce_strict_ieee_float_scalar(self.dfl_cvar_p_tail, "dfl_cvar_p_tail")
+        if not (0.0 < p_tail_f < 1.0):
+            raise ValueError(
+                f"dfl_cvar_p_tail must lie in (0, 1), got {_safe_scalar_repr(self.dfl_cvar_p_tail)}"
             )
-        p_tail_f = float(self.dfl_cvar_p_tail)
-        if not math.isfinite(p_tail_f) or not (0.0 < p_tail_f < 1.0):
-            raise ValueError(f"dfl_cvar_p_tail must lie in (0, 1), got {self.dfl_cvar_p_tail!r}")
-        if isinstance(self.init_seed, bool) or not isinstance(self.init_seed, int):
-            raise TypeError(f"init_seed must be int, got {type(self.init_seed).__name__}")
+        if type(self.init_seed) is not int:
+            raise TypeError(f"init_seed must be exact int, got {type(self.init_seed).__name__}")
         if self.preserve_phase_norm is not None and type(self.preserve_phase_norm) is not bool:
             raise TypeError(
                 "preserve_phase_norm must be bool or None, got "
@@ -7342,8 +7805,12 @@ class V15IntraFamilyCoupling(nn.Module):
         p_norm = fp64_safe_rmsnorm(p_safe64, self.jepa_p_norm_w).to(dtype=param_dtype)
         fused = F.silu(self.jepa_fuse_proj(torch.cat([h_norm, p_norm], dim=-1)))
         film = torch.sigmoid(self.jepa_film_gate(p_norm))
-        feat = (fused * film) * fresh_scale
-        feat_norm = fp64_safe_rmsnorm(feat, self.jepa_out_norm_w).to(dtype=param_dtype)
+        # F-10 fix: apply fresh_scale AFTER fp64_safe_rmsnorm so RMSNorm invariance never erases
+        # STALE_PIT (0.5) attenuation back to ~1.0!
+        feat = fused * film
+        feat_norm = (
+            fp64_safe_rmsnorm(feat, self.jepa_out_norm_w).to(dtype=param_dtype) * fresh_scale
+        )
         delta = self.jepa_w_out(feat_norm).to(dtype=orig_dtype)
 
         # Exact zero delta on ERA_ABSENT entries

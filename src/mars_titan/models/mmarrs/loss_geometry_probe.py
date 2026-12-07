@@ -313,15 +313,11 @@ class HessianSpectrumAnalyzer:
                 loss = loss_closure()
                 if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
                     loss = loss.mean()
-                grads = torch.autograd.grad(
-                    loss, params, create_graph=True, allow_unused=True
-                )
+                grads = torch.autograd.grad(loss, params, create_graph=True, allow_unused=True)
         except RuntimeError as exc:
             return None, f"first_order_create_graph_failed: {exc}"
 
-        active_idx = [
-            i for i, g in enumerate(grads) if g is not None and bool(g.requires_grad)
-        ]
+        active_idx = [i for i, g in enumerate(grads) if g is not None and bool(g.requires_grad)]
         if not active_idx:
             return None, "no_double_differentiable_grad_graph"
 
@@ -390,9 +386,7 @@ class HessianSpectrumAnalyzer:
                 loss = loss_closure()
                 if loss.ndim != 0:
                     loss = loss.mean()
-                grads = torch.autograd.grad(
-                    loss, params, create_graph=False, allow_unused=True
-                )
+                grads = torch.autograd.grad(loss, params, create_graph=False, allow_unused=True)
             return _flatten_tensors(grads, params, device, calc_dtype)
 
         def _fd_hvp_flat(v_flat: torch.Tensor) -> torch.Tensor:
@@ -447,9 +441,7 @@ class HessianSpectrumAnalyzer:
                     loss_closure, param_list, device, cdtype, self.config.fd_eps
                 )
             else:
-                raise RuntimeError(
-                    f"Exact HVP unavailable ({reason}) and fallback_mode='skip'"
-                )
+                raise RuntimeError(f"Exact HVP unavailable ({reason}) and fallback_mode='skip'")
         hv_flat = hvp_fn(v_flat)
         return _unflatten_like(hv_flat, param_list)
 
@@ -483,9 +475,7 @@ class HessianSpectrumAnalyzer:
                 loss_0 = loss_closure()
                 if loss_0.ndim != 0:
                     loss_0 = loss_0.mean()
-                grads = torch.autograd.grad(
-                    loss_0, params, create_graph=False, allow_unused=True
-                )
+                grads = torch.autograd.grad(loss_0, params, create_graph=False, allow_unused=True)
 
             with torch.no_grad():
                 sq_sum = torch.zeros((), device=device, dtype=torch.float64)
@@ -724,9 +714,7 @@ class HessianSpectrumAnalyzer:
         if hvp_fn is not None:
             hvp_method = "exact_autograd"
         elif cfg.fallback_mode == "finite_difference":
-            hvp_fn = self._build_central_fd_hvp_fn(
-                loss_closure, params, device, cdtype, cfg.fd_eps
-            )
+            hvp_fn = self._build_central_fd_hvp_fn(loss_closure, params, device, cdtype, cfg.fd_eps)
             hvp_method = "central_fd_fallback"
         else:
             return HessianSpectrumResult(
@@ -929,7 +917,7 @@ def compute_linear_cka(
             hsic_xy = cross.pow(2).sum()
             hsic_xx = xx.pow(2).sum()
             hsic_yy = yy.pow(2).sum()
-            denom = torch.sqrt((hsic_xx * hsic_yy).clamp_min(0.0))
+            denom = torch.sqrt((hsic_xx * hsic_yy).clamp_min(1e-30))
             if float(denom.item()) < 1e-15:
                 return 0.0
             val = float((hsic_xy / denom).item())
@@ -951,7 +939,7 @@ def compute_linear_cka(
         h_xy = _unbiased_hsic(k_mat, l_mat)
         h_xx = _unbiased_hsic(k_mat, k_mat)
         h_yy = _unbiased_hsic(l_mat, l_mat)
-        denom_u = torch.sqrt((h_xx * h_yy).clamp_min(0.0))
+        denom_u = torch.sqrt((h_xx * h_yy).clamp_min(1e-30))
         if float(denom_u.item()) < 1e-15:
             return 0.0
         val_u = float((h_xy / denom_u).item())
@@ -1162,9 +1150,7 @@ class RepresentationGeometryAnalyzer:
             norm_gm = torch.linalg.matrix_norm(gram_m, ord="fro")
             eye_q = torch.eye(q_eff, device=device, dtype=torch.float64)
             ones_q = torch.ones((q_eff, q_eff), device=device, dtype=torch.float64)
-            g_etf = (float(q_eff) / float(q_eff - 1)) * eye_q - (
-                1.0 / float(q_eff - 1)
-            ) * ones_q
+            g_etf = (float(q_eff) / float(q_eff - 1)) * eye_q - (1.0 / float(q_eff - 1)) * ones_q
             g_etf_norm = g_etf / torch.linalg.matrix_norm(g_etf, ord="fro").clamp_min(1e-12)
             if float(norm_gm.item()) <= 1e-12:
                 nc2_etf = float(math.sqrt(2.0))
@@ -1178,9 +1164,7 @@ class RepresentationGeometryAnalyzer:
             if mean_norm_avg <= 1e-12:
                 equinorm_cv = 0.0
             else:
-                equinorm_cv = float(
-                    (mean_norms.std(unbiased=False).item()) / mean_norm_avg
-                )
+                equinorm_cv = float((mean_norms.std(unbiased=False).item()) / mean_norm_avg)
 
             # Ordinal monotonicity along empirical top-minus-bottom axis (mu_top - mu_bot)
             delta_mu = means[-1] - means[0]
@@ -1508,9 +1492,7 @@ class InformationBottleneckProbe:
         if len(history) < 2:
             return "insufficient_history"
 
-        def _get(
-            rec: InformationBottleneckResult | Mapping[str, Any], key: str
-        ) -> float | None:
+        def _get(rec: InformationBottleneckResult | Mapping[str, Any], key: str) -> float | None:
             raw = (
                 getattr(rec, key, None)
                 if isinstance(rec, InformationBottleneckResult)
@@ -1532,9 +1514,7 @@ class InformationBottleneckProbe:
 
         d_ixz = ixz_curr - ixz_prev
         d_izy = izy_curr - izy_prev
-        val_worsening = (
-            vl_prev is not None and vl_curr is not None and (vl_curr - vl_prev) > 1e-4
-        )
+        val_worsening = vl_prev is not None and vl_curr is not None and (vl_curr - vl_prev) > 1e-4
 
         if ixz_curr < 1e-3 and izy_curr < 1e-3:
             return "collapse"
@@ -1568,9 +1548,7 @@ class InformationBottleneckProbe:
             zf = z2.to(device=device, dtype=torch.float64)
             yf = y1.to(device=device, dtype=torch.float64)
             valid = (
-                torch.isfinite(xf).all(dim=-1)
-                & torch.isfinite(zf).all(dim=-1)
-                & torch.isfinite(yf)
+                torch.isfinite(xf).all(dim=-1) & torch.isfinite(zf).all(dim=-1) & torch.isfinite(yf)
             )
             xf, zf, yf = xf[valid], zf[valid], yf[valid]
 
@@ -1734,12 +1712,20 @@ class GradientDynamicsTracker:
                 self._nonfinite_grad_count = (~is_fin).to(dtype=torch.float64)
                 self._step_count = 1
             else:
-                assert self._mean_g is not None
-                assert self._prev_g is not None
-                assert self._m2_sum is not None
-                assert self._grad_norm_sum is not None
-                assert self._cos_sum is not None
-                assert self._nonfinite_grad_count is not None
+                if not (self._mean_g is not None):
+                    raise RuntimeError("Invariant violation: self._mean_g is not None")
+                if not (self._prev_g is not None):
+                    raise RuntimeError("Invariant violation: self._prev_g is not None")
+                if not (self._m2_sum is not None):
+                    raise RuntimeError("Invariant violation: self._m2_sum is not None")
+                if not (self._grad_norm_sum is not None):
+                    raise RuntimeError("Invariant violation: self._grad_norm_sum is not None")
+                if not (self._cos_sum is not None):
+                    raise RuntimeError("Invariant violation: self._cos_sum is not None")
+                if not (self._nonfinite_grad_count is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self._nonfinite_grad_count is not None"
+                    )
                 self._step_count += 1
                 delta = g_safe - self._mean_g
                 self._mean_g.add_(delta, alpha=1.0 / float(self._step_count))
@@ -1762,13 +1748,9 @@ class GradientDynamicsTracker:
                 self._prev_g.copy_(g_safe)
 
             if track_weight_snapshot:
-                w_flat = _flatten_tensors(
-                    [p.detach() for p in params], params, device, vec_dtype
-                )
+                w_flat = _flatten_tensors([p.detach() for p in params], params, device, vec_dtype)
                 self._pre_step_w = w_flat
-                self._weight_norm_last = torch.linalg.vector_norm(w_flat).to(
-                    dtype=torch.float64
-                )
+                self._weight_norm_last = torch.linalg.vector_norm(w_flat).to(dtype=torch.float64)
 
     @torch.no_grad()
     def record_post_step(
@@ -1782,9 +1764,7 @@ class GradientDynamicsTracker:
         device = params[0].device
         vec_dtype = self._resolve_vec_dtype(device)
         with _autocast_disabled(device):
-            w_after = _flatten_tensors(
-                [p.detach() for p in params], params, device, vec_dtype
-            )
+            w_after = _flatten_tensors([p.detach() for p in params], params, device, vec_dtype)
             w_norm = torch.linalg.vector_norm(w_after).to(dtype=torch.float64)
             self._weight_norm_last = w_norm
             if self._pre_step_w is not None and self._pre_step_w.shape == w_after.shape:
@@ -1848,9 +1828,12 @@ class GradientDynamicsTracker:
         rel_gap = None if gen_gap is None else (gen_gap / max(abs(tr_l), 1e-8))
 
         if self._step_count > 0 and self._mean_g is not None and self._m2_sum is not None:
-            assert self._grad_norm_sum is not None
-            assert self._cos_sum is not None
-            assert self._nonfinite_grad_count is not None
+            if not (self._grad_norm_sum is not None):
+                raise RuntimeError("Invariant violation: self._grad_norm_sum is not None")
+            if not (self._cos_sum is not None):
+                raise RuntimeError("Invariant violation: self._cos_sum is not None")
+            if not (self._nonfinite_grad_count is not None):
+                raise RuntimeError("Invariant violation: self._nonfinite_grad_count is not None")
             device = self._mean_g.device
             mean_norm_sq = self._mean_g.to(dtype=torch.float64).pow(2).sum()
             grad_var_t = (self._m2_sum / float(self._step_count)).clamp_min(0.0)
@@ -1994,15 +1977,12 @@ def diagnose_training_health(
             evidence["grad_norm"] = dynamics.grad_norm
             evidence["update_to_weight_ratio"] = dynamics.update_to_weight_ratio
             evidence["convergence_rate"] = dynamics.convergence_rate
-            recs.append(
-                "Lower learning rate, tighten gradient clipping, and extend warmup."
-            )
+            recs.append("Lower learning rate, tighten gradient clipping, and extend warmup.")
 
     # 2) Representation collapse (require n_samples >= 2 so degenerate N<=1 never false-fires)
     if representation is not None and representation.dim > 0 and representation.n_samples >= 2:
-        low_erank = (
-            representation.effective_rank_ratio < thr.min_erank_ratio
-            or (representation.dim >= 8 and representation.effective_rank < thr.min_erank_abs)
+        low_erank = representation.effective_rank_ratio < thr.min_erank_ratio or (
+            representation.dim >= 8 and representation.effective_rank < thr.min_erank_abs
         )
         high_dead = representation.dead_unit_fraction > thr.max_dead_unit_fraction
         if low_erank or high_dead:
@@ -2086,10 +2066,7 @@ def diagnose_training_health(
     if loop_cka is not None and loop_cka.stagnant_loop_detected:
         evidence["stagnant_loop_mean_cka"] = loop_cka.mean_adjacent_cka
         recs.append("Recursive loop is stagnant (CKA > 0.995): inspect contractive step / FiLM.")
-    if (
-        information_bottleneck is not None
-        and information_bottleneck.nonlinear_linear_gap_r2 > 0.15
-    ):
+    if information_bottleneck is not None and information_bottleneck.nonlinear_linear_gap_r2 > 0.15:
         evidence["nonlinear_linear_gap_r2"] = information_bottleneck.nonlinear_linear_gap_r2
         recs.append(
             "Large nonlinear-vs-linear sufficiency gap: latent carries signal not yet linearized "
@@ -2196,9 +2173,7 @@ def write_geometry_trace_gz(
             gz_fh.write(payload)
         return out_path
 
-    tmp = out_path.with_name(
-        f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    )
+    tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         with (
             tmp.open("wb") as raw_fh,
@@ -2518,9 +2493,7 @@ class DeepLearningGeometryProbe:
                         history=self._ib_history,
                     )
                 else:
-                    ib_res = self.ib_probe.probe(
-                        x_tr, z_tr, y_tr, history=self._ib_history
-                    )
+                    ib_res = self.ib_probe.probe(x_tr, z_tr, y_tr, history=self._ib_history)
                 self._ib_history.append(ib_res)
 
             # 4) Hessian Spectrum & SAM Neighborhood Sharpness

@@ -519,18 +519,49 @@ class NeuralMemory(nn.Module):
                 alpha = alpha * v15_lr_b
                 theta = theta * v15_lr_b
                 eta = eta * mom_b
-                yaad_delta = getattr(sig, "yaad_delta", None)
+                yaad_delta = getattr(sig, "miras_yaad_delta", None)
+                if yaad_delta is None:
+                    yaad_delta = getattr(sig, "yaad_delta", None)
                 if yaad_delta is None:
                     yaad_delta = float(
                         getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
                     )
-                if yaad_delta is not None and float(yaad_delta) > 0.0:
+                if isinstance(yaad_delta, Tensor):
+                    if yaad_delta.dtype not in (torch.float32, torch.float64):
+                        raise TypeError(
+                            "STRICT_FP32_POLICY_VIOLATION (#1934): miras_yaad_delta rejects "
+                            f"forbidden dtype {yaad_delta.dtype} (only float32/float64 allowed)"
+                        )
+                    yd64 = yaad_delta.to(dtype=torch.float64)
+                    yd_pos = yd64 > 0.0
+                    yd_safe = torch.where(yd64 == 0.0, torch.ones_like(yd64), yd64)
+                    clipped_grads: list[Tensor] = []
+                    for g_i in gradients:
+                        if yd_pos.ndim == 1 and g_i.ndim > 1:
+                            b_shape = (-1,) + (1,) * (g_i.ndim - 1)
+                            pos_g = yd_pos.view(b_shape).to(device=g_i.device)
+                            safe_g = yd_safe.view(b_shape).to(device=g_i.device)
+                        else:
+                            pos_g = yd_pos.to(device=g_i.device)
+                            safe_g = yd_safe.to(device=g_i.device)
+                        g_clip = miras_yaad_clip_tensor_fp64(g_i, delta=safe_g).to(dtype=g_i.dtype)
+                        clipped_grads.append(torch.where(pos_g, g_clip, g_i))
+                    gradients = tuple(clipped_grads)
+                elif yaad_delta is not None and float(yaad_delta) > 0.0:
                     gradients = tuple(
                         miras_yaad_clip_tensor_fp64(g_i, delta=float(yaad_delta)).to(
                             dtype=g_i.dtype
                         )
                         for g_i in gradients
                     )
+                yaad_damping = getattr(sig, "miras_yaad_damping_scale", None)
+                if yaad_damping is not None:
+                    if isinstance(yaad_damping, Tensor):
+                        dmp_t = yaad_damping.to(device=theta.device, dtype=theta.dtype)
+                        dmp_b = dmp_t.view(-1, 1, 1) if dmp_t.ndim == 1 else dmp_t
+                        theta = theta * dmp_b
+                    else:
+                        theta = theta * float(yaad_damping)
         if self.config.momentum_copies == 3:
             nw, nm, nl, nmod = self._write_banks(
                 weights,

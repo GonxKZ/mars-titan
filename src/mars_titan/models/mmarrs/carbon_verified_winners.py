@@ -156,8 +156,42 @@ _MOE_MODES: tuple[str, ...] = ("soft", "sparsemax", "uniform", "shuffled_context
 
 
 def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
-    """Promote BF16/FP16 to FP32 master precision while preserving FP64 references."""
-    return torch.float64 if dtype == torch.float64 else torch.float32
+    """Enforce strict IEEE FP32/FP64 master precision under policy #1934."""
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {dtype} "
+            "in carbon_verified_winners (only float32/float64 allowed)"
+        )
+    return dtype
+
+
+def _check_opt_fp32(*tensors: Tensor | None) -> None:
+    """Reject sub-FP32 floating or complex optional tensor inputs under #1934."""
+    for t in tensors:
+        if not isinstance(t, Tensor):
+            continue
+        if t.is_complex() or (
+            t.is_floating_point() and t.dtype not in (torch.float32, torch.float64)
+        ):
+            _calc_dtype(t.dtype)
+
+
+def _check_mapping_fp32(state: Any) -> None:
+    """Recursively reject sub-FP32 floating or complex tensors nested in containers."""
+    if isinstance(state, Tensor):
+        _check_opt_fp32(state)
+    elif isinstance(state, Mapping):
+        for val in state.values():
+            _check_mapping_fp32(val)
+    elif isinstance(state, (list, tuple)):
+        for item in state:
+            _check_mapping_fp32(item)
+
+
+def _unbind_cw_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, bool]:
+    if getattr(bound_or_fn, "__self__", None) is owner:
+        return bound_or_fn.__func__, True
+    return bound_or_fn, False
 
 
 def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[Any]:
@@ -414,6 +448,7 @@ class WhitenedOrthoAlphaHead(nn.Module):
         self.ns_iters = max(1, int(ns_iters))
         self.norm_kind = str(norm_kind)
         self.vol_equivariant_quantiles = bool(vol_equivariant_quantiles)
+        self.neutralize_alpha_in_forward = False
 
         # 1) Strictly intra-session O(N*R*D) whitened orthogonal landmark projector
         self.whiten_norm = RMSNormSOTA(self.hidden_dim)
@@ -476,10 +511,20 @@ class WhitenedOrthoAlphaHead(nn.Module):
             self.register_parameter("ortho_s", None)
 
     def _whiten_project(
-        self, h_safe: Tensor, calc_dt: torch.dtype
+        self,
+        h_safe: Tensor,
+        calc_dt: torch.dtype,
+        *,
+        fm8_partition_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Apply intra-session permutation-equivariant `O(N*R*D)` whitened landmark projection."""
+        """Apply intra-session permutation-equivariant `O(N*R*D)` whitened landmark projection.
+
+        When `fm8_partition_ids` is provided (`F-02`), isolates the `R`-landmark pooling,
+        trace whitening, and Newton-Schulz orthogonalization via zero-sync 128-bucket
+        `scatter_add_` (`0.000e+00` cross-market bleed, `audit_zero_host_syncs == 0`).
+        """
         device = h_safe.device
+        n_assets = int(h_safe.shape[0])
         h_in_norm = self.whiten_norm(h_safe.to(dtype=self.whiten_v_in.weight.dtype)).to(
             dtype=calc_dt
         )
@@ -487,17 +532,80 @@ class WhitenedOrthoAlphaHead(nn.Module):
         logits = (h_in_norm @ q_l.T) / math.sqrt(float(self.hidden_dim))  # [N, R]
         log_assign_nr = F.log_softmax(logits, dim=-1)  # [N, R]
         assign_nr = torch.exp(log_assign_nr)  # [N, R]
-        col_mass = assign_nr.sum(dim=0, keepdim=True).clamp_min(1e-6)  # [1, R]
-        pool_rn = (assign_nr / col_mass).T  # [R, N]
-
         v_n = F.linear(
             h_in_norm, self.whiten_v_in.weight.to(device=device, dtype=calc_dt), None
         )  # [N, D]
+        w_gain = 0.85 * torch.sigmoid(self.whiten_logit.to(device=device, dtype=calc_dt))
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            vp_col = valid_p.unsqueeze(-1)
+            a_valid = torch.where(vp_col, assign_nr.to(dtype=torch.float64), 0.0)
+            v_valid = torch.where(vp_col, v_n.to(dtype=torch.float64), 0.0)
+            idx_r = p_safe.unsqueeze(-1).expand(n_assets, self.n_landmarks)
+            col_mass_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, self.n_landmarks), device=device, dtype=torch.float64
+            )
+            col_mass_b.scatter_add_(0, idx_r, a_valid)
+            pool_w = torch.where(vp_col, a_valid / col_mass_b[p_safe].clamp_min(1e-6), 0.0)
+            idx_d = p_safe.unsqueeze(-1).expand(n_assets, self.hidden_dim)
+            lm_list: list[Tensor] = []
+            for ri in range(self.n_landmarks):
+                lm_r = torch.zeros(
+                    (_FM8_NUM_BUCKETS, self.hidden_dim), device=device, dtype=torch.float64
+                )
+                lm_r.scatter_add_(0, idx_d, pool_w[:, ri : ri + 1] * v_valid)
+                lm_list.append(lm_r)
+            lm_b = torch.stack(lm_list, dim=1)  # [128, R, D]
+            gram_brr = torch.bmm(lm_b, lm_b.transpose(-1, -2))  # [128, R, R]
+            tr_b = gram_brr.diagonal(dim1=-2, dim2=-1).mean(dim=-1).clamp_min(1e-5)  # [128]
+            wg64 = w_gain.to(dtype=torch.float64)
+            lm_w = lm_b - (wg64 / (tr_b * float(self.n_landmarks))).view(
+                _FM8_NUM_BUCKETS, 1, 1
+            ) * torch.bmm(gram_brr, lm_b)
+            if self.use_ns_whitening and self.n_landmarks <= self.hidden_dim:
+                # Batched Newton-Schulz polar orthogonalization across all 128 buckets (0 syncs!)
+                x_ns = lm_w.transpose(-1, -2)  # [128, D, R]
+                frob_b = torch.sqrt(x_ns.pow(2).sum(dim=(-2, -1), keepdim=True).clamp_min(1e-12))
+                has_b = frob_b > 1e-6
+                x_ns = torch.where(has_b, x_ns / frob_b, torch.zeros_like(x_ns))
+                eye_r = torch.eye(self.n_landmarks, device=device, dtype=torch.float64).unsqueeze(0)
+                for _ in range(self.ns_iters):
+                    xtx = torch.bmm(x_ns.transpose(-1, -2), x_ns)
+                    x_ns = 0.5 * torch.bmm(x_ns, 3.0 * eye_r - xtx)
+                lm_ns = x_ns.transpose(-1, -2) * torch.sqrt(tr_b * float(self.n_landmarks)).view(
+                    _FM8_NUM_BUCKETS, 1, 1
+                )
+                ns_a = 0.5 * torch.sigmoid(
+                    self.ns_blend_logit.to(device=device, dtype=torch.float64)
+                )
+                lm_eff = (1.0 - ns_a) * lm_w + ns_a * lm_ns
+            else:
+                lm_eff = lm_w
+            agg_d = torch.zeros((n_assets, self.hidden_dim), device=device, dtype=torch.float64)
+            for ri in range(self.n_landmarks):
+                agg_d = agg_d + a_valid[:, ri : ri + 1] * lm_eff[p_safe, ri, :]
+            msg = F.linear(
+                agg_d.to(dtype=calc_dt),
+                self.whiten_v_out.weight.to(device=device, dtype=calc_dt),
+                None,
+            )
+            gamma = self.whiten_layer_scale.gamma.to(device=device, dtype=calc_dt)
+            h_out = torch.where(vp_col, h_safe + msg * gamma.unsqueeze(0), torch.zeros_like(h_safe))
+            p_det = assign_nr.detach()
+            lp_det = log_assign_nr.detach()
+            row_ent = -torch.where(p_det > 0.0, p_det * lp_det, torch.zeros_like(p_det)).sum(dim=-1)
+            vf = valid_p.to(dtype=calc_dt)
+            ent = (row_ent * vf).sum() / vf.sum().clamp_min(1.0)
+            return h_out, w_gain.detach(), ent
+
+        col_mass = assign_nr.sum(dim=0, keepdim=True).clamp_min(1e-6)  # [1, R]
+        pool_rn = (assign_nr / col_mass).T  # [R, N]
         landmarks = pool_rn @ v_n  # [R, D]
 
         gram_rr = landmarks @ landmarks.T  # [R, R], independent of N!
         tr_scale = gram_rr.diagonal().mean().clamp_min(1e-5)
-        w_gain = 0.85 * torch.sigmoid(self.whiten_logit.to(device=device, dtype=calc_dt))
         landmarks_w = landmarks - (w_gain / (tr_scale * float(self.n_landmarks))) * (
             gram_rr @ landmarks
         )
@@ -527,11 +635,19 @@ class WhitenedOrthoAlphaHead(nn.Module):
         h: Tensor,
         *,
         exposures: Tensor | None = None,
+        fm8_partition_ids: Tensor | None = None,
+        single_part_legacy_parity: bool = False,
     ) -> dict[str, Tensor]:
+        if not isinstance(single_part_legacy_parity, bool):
+            raise TypeError(
+                "single_part_legacy_parity must be bool, "
+                f"got {type(single_part_legacy_parity).__name__}"
+            )
         n_assets = h.shape[0]
         orig_dtype = h.dtype
         device = h.device
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(exposures)
 
         if n_assets == 0:
             z0 = torch.zeros((), device=device, dtype=orig_dtype)
@@ -556,9 +672,29 @@ class WhitenedOrthoAlphaHead(nn.Module):
             )
 
         with _autocast_disabled(device):
-            h_safe = _sanitize_tensor(h.to(dtype=calc_dt))
-            h_white, w_gain, lm_ent = self._whiten_project(h_safe, calc_dt)
+            from .granular_heads import _fm8_demean_zero_sync, _prepare_fm8_buckets
+
+            valid_p_mask: Tensor | None = None
+            h_in_c = h.to(dtype=calc_dt)
+            if fm8_partition_ids is not None:
+                _, valid_p_mask, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+                v_h = valid_p_mask.unsqueeze(-1)
+                h_in_c = torch.where(v_h, h_in_c, torch.zeros_like(h_in_c))
+                if exposures is not None:
+                    v_e = valid_p_mask.view(n_assets, *([1] * (exposures.ndim - 1)))
+                    exposures = torch.where(v_e, exposures, torch.zeros_like(exposures))
+
+            h_safe = _sanitize_tensor(h_in_c)
+            h_white, w_gain, lm_ent = self._whiten_project(
+                h_safe, calc_dt, fm8_partition_ids=fm8_partition_ids
+            )
+            if valid_p_mask is not None:
+                h_white = torch.where(
+                    valid_p_mask.unsqueeze(-1), h_white, torch.zeros_like(h_white)
+                )
             hn = self.norm(h_white.to(dtype=self.alpha_head.weight.dtype)).to(dtype=calc_dt)
+            if valid_p_mask is not None:
+                hn = torch.where(valid_p_mask.unsqueeze(-1), hn, torch.zeros_like(hn))
 
             w_a = self.alpha_head.weight.to(device=device, dtype=calc_dt)
             b_a = self.alpha_head.bias.to(device=device, dtype=calc_dt)
@@ -570,17 +706,58 @@ class WhitenedOrthoAlphaHead(nn.Module):
                 s_eff = 1.0 + (s_raw - s_raw.mean(dim=0, keepdim=True))
                 hn_k = hn.unsqueeze(1) * r_eff.unsqueeze(0)  # [N, K, D]
                 raw_k = F.linear(hn_k, w_a, None) * s_eff.unsqueeze(0) + b_a.view(1, 1, -1)
-                if n_assets > 1:
+                if fm8_partition_ids is not None:
+                    alpha_members = _fm8_demean_zero_sync(
+                        raw_k,
+                        fm8_partition_ids,
+                        single_part_legacy_parity=single_part_legacy_parity,
+                    )
+                elif n_assets > 1:
                     alpha_members = raw_k - raw_k.mean(dim=0, keepdim=True)
                 else:
                     alpha_members = raw_k
                 alpha_c = alpha_members.mean(dim=1)
             else:
                 alpha_raw = F.linear(hn, w_a, b_a)
-                alpha_c = (
-                    alpha_raw - alpha_raw.mean(dim=0, keepdim=True) if n_assets > 1 else alpha_raw
-                )
+                if fm8_partition_ids is not None:
+                    alpha_c = _fm8_demean_zero_sync(
+                        alpha_raw,
+                        fm8_partition_ids,
+                        single_part_legacy_parity=single_part_legacy_parity,
+                    )
+                else:
+                    alpha_c = (
+                        alpha_raw - alpha_raw.mean(dim=0, keepdim=True)
+                        if n_assets > 1
+                        else alpha_raw
+                    )
                 alpha_members = alpha_c.unsqueeze(1)
+
+            if (
+                bool(getattr(self, "neutralize_alpha_in_forward", False))
+                and exposures is not None
+                and exposures.ndim == 2
+                and exposures.shape[0] == n_assets
+                and exposures.shape[-1] > 0
+                and n_assets > 2
+            ):
+                from .dfl_net_sharpe_loss_v12_7 import differentiable_factor_neutralize_fp32
+
+                exp_n = _sanitize_tensor(exposures.to(device=device, dtype=calc_dt))
+                if fm8_partition_ids is not None and valid_p_mask is not None:
+                    from .granular_heads import _fm8_factor_neutralize_zero_sync
+
+                    alpha_members = _fm8_factor_neutralize_zero_sync(
+                        alpha_members, exp_n, fm8_partition_ids
+                    )
+                    alpha_c = alpha_members.mean(dim=1)
+                else:
+                    k_m = int(alpha_members.shape[1])
+                    am_flat = differentiable_factor_neutralize_fp32(
+                        alpha_members.reshape(n_assets, -1).float(), exp_n.float()
+                    ).to(dtype=calc_dt)
+                    alpha_members = am_flat.reshape(n_assets, k_m, self.n_h)
+                    alpha_c = alpha_members.mean(dim=1)
 
             if (
                 self.factor_load is not None
@@ -808,6 +985,7 @@ def apply_orthograd_(
         if g is None:
             continue
         calc_dt = _calc_dtype(p.dtype)
+        _check_opt_fp32(g)
         with _autocast_disabled(p.device):
             w_f = p.detach().to(dtype=calc_dt).reshape(-1)
             g_f = g.detach().to(dtype=calc_dt).reshape(-1)
@@ -1060,6 +1238,9 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         use_orthograd: bool = True,
         apply_init: bool = True,
         reinit_weights: bool = False,
+        geometry_strict_mup: bool = False,
+        scale_invariant_readout: bool = False,
+        ortho_init_f2_readback: bool = False,
         **kwargs: Any,
     ) -> CautiousOrthoGradOptimizerWrapper:
         """Build standalone `CautiousOrthoGradOptimizerWrapper` preserving `muP` scaling."""
@@ -1071,6 +1252,9 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
             weight_decay=weight_decay,
             apply_init=apply_init,
             reinit_weights=reinit_weights,
+            geometry_strict_mup=bool(geometry_strict_mup),
+            scale_invariant_readout=bool(scale_invariant_readout),
+            ortho_init_f2_readback=bool(ortho_init_f2_readback),
         )
         name_by_id = {id(p): n for n, p in model.named_parameters()}
         enriched_groups: list[dict[str, Any]] = []
@@ -1246,7 +1430,8 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
         *,
         found_inf: Tensor | None = None,
     ) -> Tensor | None:
-        assert self._base_optimizer is not None
+        if not (self._base_optimizer is not None):
+            raise RuntimeError("Invariant violation: self._base_optimizer is not None")
         loss: Tensor | None = None
         if closure is not None:
             with torch.enable_grad():
@@ -1313,7 +1498,8 @@ class CautiousOrthoGradOptimizerWrapper(torch.optim.Optimizer):
                 pre_group_keys[g_idx] = g_tkeys
 
         for p in active_params:
-            assert p.grad is not None
+            if not (p.grad is not None):
+                raise RuntimeError("Invariant violation: p.grad is not None")
             pid = id(p)
             p_prev_map[pid] = p.detach().clone()
             if not native_fi:
@@ -2018,6 +2204,9 @@ class FisherWeightedModelSoup:
         val_score: float | Tensor = 0.0,
     ) -> None:
         """Record a checkpoint snapshot and its normalized diagonal Fisher curvature."""
+        if isinstance(val_score, Tensor):
+            _check_opt_fp32(val_score)
+        _check_mapping_fp32(fisher_diag)
         first_p = next(model.parameters(), None)
         ref_dev = first_p.device if first_p is not None else torch.device("cpu")
         if isinstance(val_score, Tensor):
@@ -2375,6 +2564,55 @@ class FisherWeightedModelSoup:
 # ===========================================================================
 
 
+_FP32_TAN_GRAD_MAX: float = float(2.0**126)  # 8.507059173023462e+37 (matches K6)
+
+
+class _UnitQuatFP64Fn(torch.autograd.Function):
+    """Scale-invariant FP64 quaternion normalization with bounded FP32 tangent backward."""
+
+    @staticmethod
+    def forward(ctx: Any, v: Tensor) -> Tensor:
+        v64 = v.detach().to(dtype=torch.float64)
+        v_scale = v64.abs().amax(dim=-1, keepdim=True)
+        v_has = v_scale > 0.0
+        v_safe_s = torch.where(v_has, v_scale, torch.ones_like(v_scale))
+        v_scaled = torch.where(v_has, v64 / v_safe_s, torch.zeros_like(v64))
+        v_norm = torch.sqrt(v_scaled.pow(2).sum(dim=-1, keepdim=True).clamp_min(1e-300))
+        ident = torch.zeros_like(v64)
+        ident[..., 0] = 1.0
+        u64 = torch.where(v_has, v_scaled / v_norm, ident)
+        ctx.orig_dtype = v.dtype
+        ctx.save_for_backward(u64, v_safe_s, v_norm, v_has)
+        return u64.to(dtype=v.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> Tensor:
+        u64, v_safe_s, v_norm, v_has = ctx.saved_tensors
+        g64 = grad_out.to(dtype=torch.float64)
+        dot = (u64 * g64).sum(dim=-1, keepdim=True)
+        tang = g64 - dot * u64
+        r64 = v_safe_s * v_norm
+        gv = torch.where(v_has, tang / r64.clamp_min(1e-300), torch.zeros_like(tang))
+        if ctx.orig_dtype == torch.float32:
+            gv = gv.clamp(-_FP32_TAN_GRAD_MAX, _FP32_TAN_GRAD_MAX)
+        return gv.to(dtype=ctx.orig_dtype)
+
+
+def _assert_strict_fp32_algebra(fn_name: str, *tensors: Tensor) -> None:
+    """Reject sub-FP32 / FP8 / complex dtypes & active autocast under #1934."""
+    for t in tensors:
+        dev_type = t.device.type if t.device.type in ("cuda", "cpu") else "cpu"
+        if torch.is_autocast_enabled(dev_type):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in {fn_name}"
+            )
+        if t.is_complex() or t.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {t.dtype} in "
+                f"{fn_name} (only float32/float64 allowed)"
+            )
+
+
 def ghrr_block_bind(role_raw: Tensor, filler: Tensor) -> Tensor:
     """Non-commutative `U(2)` block-unitary binding in closed form (`0` FFTs, exact isometry).
 
@@ -2382,8 +2620,9 @@ def ghrr_block_bind(role_raw: Tensor, filler: Tensor) -> Tensor:
     `U_b = exp(i * phi_b) * U_SU2(q_hat_b) in U(2)` acting on `filler [..., D]`:
       - Non-commutative (`bind(A, bind(B, x)) != bind(B, bind(A, x))`),
       - Exact isometry `||ghrr_block_bind(role, filler)||_2 == ||filler||_2`,
-      - Pure PyTorch master FP32/FP64 autograd (passes FP64 `gradcheck` & FP32/BF16 parity).
+      - Pure PyTorch master FP32/FP64 autograd (passes FP64 `gradcheck`).
     """
+    _assert_strict_fp32_algebra("ghrr_block_bind", role_raw, filler)
     orig_dtype = filler.dtype
     device = filler.device
     calc_dt = _calc_dtype(orig_dtype)
@@ -2402,11 +2641,8 @@ def ghrr_block_bind(role_raw: Tensor, filler: Tensor) -> Tensor:
         f_blk = f_c[..., : 4 * n_blocks].reshape(*lead, n_blocks, 4)
         r_blk = r_c[..., : 4 * n_blocks].reshape(*lead, n_blocks, 4)
 
-        q_sq = r_blk.pow(2).sum(dim=-1, keepdim=True)
-        q_norm = torch.sqrt(q_sq.clamp_min(1e-12))
-        ident_q = torch.zeros_like(r_blk)
-        ident_q[..., 0] = 1.0
-        q = torch.where(q_sq > 1e-12, r_blk / q_norm, ident_q)
+        # F-06: Scale-invariant FP64 quaternion normalization (overflow/subnormal/grad safe)
+        q = _UnitQuatFP64Fn.apply(r_blk).to(dtype=calc_dt)  # type: ignore[union-attr]
 
         phi = 0.5 * r_blk.sum(dim=-1)
         c_phi, s_phi = torch.cos(phi), torch.sin(phi)
@@ -2435,6 +2671,7 @@ def ghrr_block_bind(role_raw: Tensor, filler: Tensor) -> Tensor:
 
 def ghrr_block_unbind(role_raw: Tensor, bound: Tensor) -> Tensor:
     """Exact conjugate-transpose `U(2)^dagger` unbinding (`unbind(R, bind(R, x)) == x`)."""
+    _assert_strict_fp32_algebra("ghrr_block_unbind", role_raw, bound)
     orig_dtype = bound.dtype
     device = bound.device
     calc_dt = _calc_dtype(orig_dtype)
@@ -2453,11 +2690,8 @@ def ghrr_block_unbind(role_raw: Tensor, bound: Tensor) -> Tensor:
         b_blk = b_c[..., : 4 * n_blocks].reshape(*lead, n_blocks, 4)
         r_blk = r_c[..., : 4 * n_blocks].reshape(*lead, n_blocks, 4)
 
-        q_sq = r_blk.pow(2).sum(dim=-1, keepdim=True)
-        q_norm = torch.sqrt(q_sq.clamp_min(1e-12))
-        ident_q = torch.zeros_like(r_blk)
-        ident_q[..., 0] = 1.0
-        q = torch.where(q_sq > 1e-12, r_blk / q_norm, ident_q)
+        # F-06: Scale-invariant FP64 quaternion normalization (overflow/subnormal/grad safe)
+        q = _UnitQuatFP64Fn.apply(r_blk).to(dtype=calc_dt)  # type: ignore[union-attr]
 
         phi = 0.5 * r_blk.sum(dim=-1)
         c_phi, s_phi = torch.cos(phi), torch.sin(phi)
@@ -2485,6 +2719,7 @@ def ghrr_block_unbind(role_raw: Tensor, bound: Tensor) -> Tensor:
 
 def spin4_isoclinic_rotate(x: Tensor, pq_params: Tensor) -> Tensor:
     """Exact `Spin(4) ~= SU(2)_L x SU(2)_R -> SO(4)` 4D orthogonal rotor (`||Rx||_2 == ||x||_2`)."""
+    _assert_strict_fp32_algebra("spin4_isoclinic_rotate", x, pq_params)
     orig_dtype = x.dtype
     device = x.device
     calc_dt = _calc_dtype(orig_dtype)
@@ -2498,13 +2733,22 @@ def spin4_isoclinic_rotate(x: Tensor, pq_params: Tensor) -> Tensor:
         lead = x_c.shape[:-1]
         x_b = x_c[..., : 4 * n_blocks].reshape(*lead, n_blocks, 4)
         pq_c = _sanitize_tensor(pq_params.to(device=device, dtype=calc_dt))
+        if pq_c.ndim < 1 or int(pq_c.shape[-1]) != 8:
+            raise ValueError(
+                "spin4_isoclinic_rotate requires pq_params[..., 8], "
+                f"got shape {tuple(pq_params.shape)}"
+            )
+        # F-06: Broadcast [N, 8] (or [*lead, 8]) cleanly against x_b [*lead, n_blocks, 4]
+        if pq_c.ndim == x_b.ndim - 1 and tuple(pq_c.shape[:-1]) == tuple(lead):
+            pq_c = pq_c.unsqueeze(-2)
+        elif pq_c.ndim == 1:
+            pq_c = pq_c.view(*([1] * (len(lead) + 1)), 8)
+        elif pq_c.ndim == 2 and len(lead) >= 1 and int(pq_c.shape[0]) == int(lead[0]):
+            pq_c = pq_c.view(int(lead[0]), *([1] * len(lead)), 8)
         p_raw, q_raw = pq_c[..., :4], pq_c[..., 4:]
 
         def _unit_quat(v: Tensor) -> Tensor:
-            sq = v.pow(2).sum(dim=-1, keepdim=True)
-            ident = torch.zeros_like(v)
-            ident[..., 0] = 1.0
-            return torch.where(sq > 1e-12, v / torch.sqrt(sq.clamp_min(1e-12)), ident)
+            return _UnitQuatFP64Fn.apply(v)  # type: ignore[return-value]
 
         p = _unit_quat(p_raw)
         q = _unit_quat(q_raw)
@@ -2658,6 +2902,7 @@ class GHRRSpectralMixAdapter(nn.Module):
         orig_dtype = h.dtype
         device = h.device
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(ctx)
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
             return h, dict(phase_locking_coherence=z, spectral_amp_cv=z, ghrr_delta_norm=z)
@@ -2802,13 +3047,15 @@ class CliffordRotorMoEAdapter(nn.Module):
     @torch.no_grad()
     def update_balance_bias(self, expert_loads: Tensor, *, lr: float = 0.04) -> None:
         """DeepSeek-V3 Aux-Loss-Free bias step (strict no-op in `eval()`, `0` syncs)."""
+        _check_opt_fp32(expert_loads)
         if not self.training or self.mode not in ("soft", "sparsemax"):
             return
         loads = _sanitize_tensor(
             expert_loads.detach().to(device=self.router_balance_bias.device, dtype=torch.float32)
         )
         target = 1.0 / float(self.n_routed)
-        self.router_balance_bias.add_(float(lr) * torch.sign(target - loads)).clamp_(-2.0, 2.0)
+        self.router_balance_bias.add_(float(lr) * torch.sign(target - loads))
+        self.router_balance_bias.sub_(self.router_balance_bias.mean()).clamp_(-2.0, 2.0)
 
     def forward(
         self,
@@ -2821,6 +3068,7 @@ class CliffordRotorMoEAdapter(nn.Module):
         orig_dtype = x.dtype
         device = x.device
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(ctx, placebo_ctx)
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
             zl = torch.zeros((self.n_routed,), device=device, dtype=orig_dtype)
@@ -3032,6 +3280,8 @@ def attach_f2_algebraic_adapter(
 
     orig_fwd_session = model.forward_session  # type: ignore[attr-defined]
     orig_step_matured = getattr(model, "step_matured", None)
+    orig_fs_fn, orig_fs_bound = _unbind_cw_method(model, orig_fwd_session)
+    orig_sm_fn, orig_sm_bound = _unbind_cw_method(model, orig_step_matured)
 
     def _wrapped_forward_session(
         self_m: nn.Module,
@@ -3039,40 +3289,58 @@ def attach_f2_algebraic_adapter(
         state: dict[str, object] | None = None,
         **kwargs: Any,
     ) -> dict[str, object]:
+        _check_mapping_fp32(batch)
+        _check_mapping_fp32(state)
+        wrapper_m = self_m.pc_cycle
         ctx_raw = batch.get("high_snr_context")
-        wrapper._active_ctx = ctx_raw if isinstance(ctx_raw, Tensor) else None
-        wrapper._last_diag = {}
+        wrapper_m._active_ctx = ctx_raw if isinstance(ctx_raw, Tensor) else None  # type: ignore[union-attr]
+        wrapper_m._last_diag = {}  # type: ignore[union-attr]
+        last_diag: dict[str, Tensor] = {}
         try:
-            out = orig_fwd_session(batch, state=state, **kwargs)
+            out = (
+                orig_fs_fn(self_m, batch, state=state, **kwargs)
+                if orig_fs_bound
+                else orig_fs_fn(batch, state=state, **kwargs)
+            )
+            last_diag = dict(wrapper_m._last_diag)  # type: ignore[union-attr]
         finally:
-            wrapper._active_ctx = None
+            wrapper_m._active_ctx = None  # type: ignore[union-attr]
+            wrapper_m._last_diag = {}  # type: ignore[union-attr]
         if isinstance(out, dict):
             diag = out.get("diagnostics")
-            if isinstance(diag, dict) and wrapper._last_diag:
-                diag["carbon_f2_algebraic"] = dict(wrapper._last_diag)
+            if isinstance(diag, dict) and last_diag:
+                diag["carbon_f2_algebraic"] = last_diag
             st_out = out.get("state")
-            if isinstance(st_out, dict) and "clifford_loads" in wrapper._last_diag:
-                st_out["carbon_f2_clifford_loads"] = wrapper._last_diag["clifford_loads"].detach()
+            if isinstance(st_out, dict) and "clifford_loads" in last_diag:
+                st_out["carbon_f2_clifford_loads"] = last_diag["clifford_loads"].detach()
         return out
 
     model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
 
-    if orig_step_matured is not None and clifford is not None:
+    if orig_step_matured is not None:
 
-        def _wrapped_step_matured(
+        def _wrapped_f2_step_matured(
             self_m: nn.Module,
             state: dict[str, object] | None,
             *args: Any,
             **kwargs: Any,
         ) -> dict[str, object]:
-            st_new = orig_step_matured(state, *args, **kwargs)
-            if self_m.training and isinstance(state, dict):
+            _check_mapping_fp32(state)
+            _check_mapping_fp32(args)
+            _check_mapping_fp32(kwargs)
+            st_new = (
+                orig_sm_fn(self_m, state, *args, **kwargs)
+                if orig_sm_bound
+                else orig_sm_fn(state, *args, **kwargs)
+            )
+            clif_m = getattr(self_m.pc_cycle, "clifford", None)
+            if self_m.training and clif_m is not None and isinstance(state, dict):
                 loads = state.get("carbon_f2_clifford_loads")
                 if isinstance(loads, Tensor):
-                    clifford.update_balance_bias(loads, lr=0.04)
+                    clif_m.update_balance_bias(loads, lr=0.04)
             return st_new
 
-        model.step_matured = types.MethodType(_wrapped_step_matured, model)  # type: ignore[method-assign]
+        model.step_matured = types.MethodType(_wrapped_f2_step_matured, model)  # type: ignore[method-assign]
 
     after_params = sum(p.numel() for p in model.parameters())
     extra_params = after_params - base_params
@@ -3080,7 +3348,7 @@ def attach_f2_algebraic_adapter(
     def _detach() -> None:
         model.pc_cycle = orig_pc  # type: ignore[assignment]
         model.forward_session = orig_fwd_session  # type: ignore[method-assign]
-        if orig_step_matured is not None and clifford is not None:
+        if orig_step_matured is not None:
             model.step_matured = orig_step_matured  # type: ignore[method-assign]
         reg["f2_algebraic_adapter"] = False
 
@@ -3216,12 +3484,14 @@ class SigmoidLossFreeFactorMoE(nn.Module):
         temperature: float = 1.0,
         init_routed_scale: float = 0.5,
         use_sparse_dispatch: bool | None = None,
+        sigmoid_centered_zloss: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 4:
             raise ValueError(f"hidden_dim must be >= 4; got {hidden_dim}")
         if n_routed_experts < 2 or not (1 <= top_k <= n_routed_experts):
             raise ValueError(f"Invalid n_routed_experts={n_routed_experts}, top_k={top_k}")
+        self.sigmoid_centered_zloss = bool(sigmoid_centered_zloss)
         if n_shared_experts < 1:
             raise ValueError(f"n_shared_experts must be >= 1; got {n_shared_experts}")
 
@@ -3280,13 +3550,15 @@ class SigmoidLossFreeFactorMoE(nn.Module):
     @torch.no_grad()
     def update_balance_bias(self, expert_loads: Tensor, *, lr: float = 0.05) -> None:
         """DeepSeek-V3 Aux-Loss-Free bias step (strict no-op in `eval()`, `0` syncs)."""
+        _check_opt_fp32(expert_loads)
         if not self.training:
             return
         loads = _sanitize_tensor(
             expert_loads.detach().to(device=self.router_balance_bias.device, dtype=torch.float32)
         )
         target = 1.0 / float(self.n_routed)
-        self.router_balance_bias.add_(float(lr) * torch.sign(target - loads)).clamp_(-2.0, 2.0)
+        self.router_balance_bias.add_(float(lr) * torch.sign(target - loads))
+        self.router_balance_bias.sub_(self.router_balance_bias.mean()).clamp_(-2.0, 2.0)
 
     def forward(
         self,
@@ -3302,6 +3574,7 @@ class SigmoidLossFreeFactorMoE(nn.Module):
         n_assets = u.shape[0]
         device, orig_dtype = u.device, u.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(context, exposures, rmt_loadings, critic_features, factor_summary_cache)
 
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
@@ -3371,7 +3644,10 @@ class SigmoidLossFreeFactorMoE(nn.Module):
                 F.linear(r_in, self.router_gate.weight.to(device=device, dtype=calc_dt), None)
                 / self.temperature
             )
-            router_z_loss = 1e-3 * torch.logsumexp(logits_c, dim=-1).square().mean()
+            if bool(getattr(self, "sigmoid_centered_zloss", False)):
+                router_z_loss = 1e-3 * logits_c.square().mean()
+            else:
+                router_z_loss = 1e-3 * torch.logsumexp(logits_c, dim=-1).square().mean()
 
             affinities = torch.sigmoid(logits_c)  # clean unbiased sigmoid affinities [N, E]
             bias_c = self.router_balance_bias.detach().clone().to(device=device, dtype=calc_dt)
@@ -3457,8 +3733,27 @@ class _F3SigmoidMoEBridge(nn.Module):
         router_override: nn.Module | None = None,
         ctx_norm_override: nn.Module | None = None,
         balance_bias_override: Tensor | None = None,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        **extra_kwargs: Any,
     ) -> tuple[Tensor, dict[str, object]]:
         _ = (placebo_context, router_override, ctx_norm_override, balance_bias_override)
+        _check_opt_fp32(x, context, placebo_context)
+        _check_mapping_fp32(extra_kwargs)
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            assert_v15_strict_fp32_runtime(
+                x, context, placebo_context, self._active_exposures, self._active_rmt, module=self
+            )
         out, diag = self.moe(
             x,
             context,
@@ -3466,6 +3761,8 @@ class _F3SigmoidMoEBridge(nn.Module):
             rmt_loadings=self._active_rmt,
             residual=True,
         )
+        if v15_active:
+            out = attach_v15_strict_fp32_backward_guard(out)
         z_l = diag.get("router_z_loss")
         if isinstance(z_l, Tensor):
             self._accum_z_losses.append(z_l)
@@ -3507,25 +3804,42 @@ def attach_sigmoid_factor_moe_to_f3(
     ).to(device=ref_p.device, dtype=ref_p.dtype)
     bridge = _F3SigmoidMoEBridge(sig_moe)
     rc.shared_moe = bridge  # type: ignore[assignment]
+    # FIX-07: Freeze bypassed recursive_core.step_routers so F3 carries 0 dead trainable router
+    # params
+    _saved_sr_rg: list[tuple[nn.Parameter, bool]] = []
+    _sr_mod = getattr(rc, "step_routers", None)
+    if isinstance(_sr_mod, nn.Module):
+        for _sr_p in _sr_mod.parameters():
+            _saved_sr_rg.append((_sr_p, bool(_sr_p.requires_grad)))
+            _sr_p.requires_grad_(False)
 
     orig_rc_forward = rc.forward
     orig_rc_update_biases = getattr(rc, "update_balance_biases", None)
     orig_model_forward = model.forward
+    orig_rcf_fn, orig_rcf_bound = _unbind_cw_method(rc, orig_rc_forward)
+    orig_mf_fn, orig_mf_bound = _unbind_cw_method(model, orig_model_forward)
 
     def _wrapped_rc_forward(
         self_rc: nn.Module,
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        _check_mapping_fp32(args)
+        _check_mapping_fp32(kwargs)
+        bridge_m = self_rc.shared_moe
         exp = kwargs.get("exposures")
         rmt = kwargs.get("rmt_loadings")
-        bridge._active_exposures = exp if isinstance(exp, Tensor) else None
-        bridge._active_rmt = rmt if isinstance(rmt, Tensor) else None
+        bridge_m._active_exposures = exp if isinstance(exp, Tensor) else None  # type: ignore[union-attr]
+        bridge_m._active_rmt = rmt if isinstance(rmt, Tensor) else None  # type: ignore[union-attr]
         try:
-            return orig_rc_forward(*args, **kwargs)
+            return (
+                orig_rcf_fn(self_rc, *args, **kwargs)
+                if orig_rcf_bound
+                else orig_rcf_fn(*args, **kwargs)
+            )
         finally:
-            bridge._active_exposures = None
-            bridge._active_rmt = None
+            bridge_m._active_exposures = None  # type: ignore[union-attr]
+            bridge_m._active_rmt = None  # type: ignore[union-attr]
 
     rc.forward = types.MethodType(_wrapped_rc_forward, rc)  # type: ignore[method-assign]
 
@@ -3534,16 +3848,79 @@ def attach_sigmoid_factor_moe_to_f3(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        bridge.clear_router_z_losses()
+        _check_mapping_fp32(args)
+        _check_mapping_fp32(kwargs)
+        bridge_m = self_m.recursive_core.shared_moe  # type: ignore[union-attr]
+        bridge_m.clear_router_z_losses()  # type: ignore[union-attr]
         try:
-            out = orig_model_forward(*args, **kwargs)
+            out = (
+                orig_mf_fn(self_m, *args, **kwargs)
+                if orig_mf_bound
+                else orig_mf_fn(*args, **kwargs)
+            )
         finally:
-            z_mean = bridge.pop_mean_router_z_loss()
+            z_mean = bridge_m.pop_mean_router_z_loss()  # type: ignore[union-attr]
         if isinstance(out, dict) and isinstance(z_mean, Tensor):
             out["router_z_loss"] = z_mean
         return out
 
     model.forward = types.MethodType(_wrapped_model_forward, model)  # type: ignore[method-assign]
+
+    # Pass-5 [P0-1]: `forward_session` is the canonical trainer entrypoint; consume and clear
+    # `_accum_z_losses` per session so no `<MulBackward0>` graph survives across steps.
+    orig_model_fs = getattr(model, "forward_session", None)
+    orig_mfs_fn, orig_mfs_bound = _unbind_cw_method(model, orig_model_fs)
+    orig_model_sm = getattr(model, "step_matured", None)
+    orig_msm_fn, orig_msm_bound = _unbind_cw_method(model, orig_model_sm)
+
+    def _wrapped_model_forward_session(
+        self_m: nn.Module,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        _check_mapping_fp32(args)
+        _check_mapping_fp32(kwargs)
+        bridge_m = self_m.recursive_core.shared_moe  # type: ignore[union-attr]
+        bridge_m.clear_router_z_losses()  # type: ignore[union-attr]
+        z_mean: Tensor | None = None
+        try:
+            out = (
+                orig_mfs_fn(self_m, *args, **kwargs)
+                if orig_mfs_bound
+                else orig_mfs_fn(*args, **kwargs)
+            )
+            z_mean = bridge_m.pop_mean_router_z_loss()  # type: ignore[union-attr]
+        finally:
+            bridge_m.clear_router_z_losses()  # type: ignore[union-attr]
+        if isinstance(out, dict) and isinstance(z_mean, Tensor):
+            out["router_z_loss"] = z_mean
+        return out
+
+    if orig_model_fs is not None:
+        model.forward_session = types.MethodType(  # type: ignore[method-assign]
+            _wrapped_model_forward_session, model
+        )
+
+    if orig_model_sm is not None:
+
+        def _wrapped_model_step_matured(
+            self_m: nn.Module,
+            state: dict[str, object] | None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            _check_mapping_fp32(state)
+            _check_mapping_fp32(args)
+            _check_mapping_fp32(kwargs)
+            return (
+                orig_msm_fn(self_m, state, *args, **kwargs)
+                if orig_msm_bound
+                else orig_msm_fn(state, *args, **kwargs)
+            )
+
+        model.step_matured = types.MethodType(  # type: ignore[method-assign]
+            _wrapped_model_step_matured, model
+        )
 
     if orig_rc_update_biases is not None:
 
@@ -3554,11 +3931,17 @@ def attach_sigmoid_factor_moe_to_f3(
             *,
             lr: float = 0.05,
         ) -> None:
+            for _lk in expert_loads_list:
+                if isinstance(_lk, Tensor):
+                    _check_opt_fp32(_lk)
             if not self_rc.training:
+                return
+            sig_m = getattr(self_rc.shared_moe, "moe", None)
+            if not isinstance(sig_m, SigmoidLossFreeFactorMoE):
                 return
             for loads_k in expert_loads_list:
                 if isinstance(loads_k, Tensor) and loads_k.shape == (eff_routed,):
-                    sig_moe.update_balance_bias(loads_k, lr=lr)
+                    sig_m.update_balance_bias(loads_k, lr=lr)
 
         rc.update_balance_biases = types.MethodType(_wrapped_rc_update_biases, rc)  # type: ignore[method-assign]
 
@@ -3569,8 +3952,14 @@ def attach_sigmoid_factor_moe_to_f3(
         rc.shared_moe = orig_moe  # type: ignore[assignment]
         rc.forward = orig_rc_forward  # type: ignore[method-assign]
         model.forward = orig_model_forward  # type: ignore[method-assign]
+        if orig_model_fs is not None:
+            model.forward_session = orig_model_fs  # type: ignore[method-assign]
+        if orig_model_sm is not None:
+            model.step_matured = orig_model_sm  # type: ignore[method-assign]
         if orig_rc_update_biases is not None:
             rc.update_balance_biases = orig_rc_update_biases  # type: ignore[method-assign]
+        for _sr_p, _was_rg in _saved_sr_rg:
+            _sr_p.requires_grad_(_was_rg)
         reg["f3_sigmoid_factor_moe"] = False
 
     return CarbonAttachmentHandle(
@@ -3628,6 +4017,7 @@ class WoodburyEigenAlphaProjector(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(exposures, rmt_loadings)
         if n_assets < 3:
             zeros = torch.zeros_like(h)
             z1 = torch.zeros((n_assets,), device=device, dtype=orig_dtype)
@@ -3706,7 +4096,10 @@ class WoodburyEigenAlphaProjector(nn.Module):
                 dim=-1,
             )
             l0, l2 = self.out_proj[0], self.out_proj[2]
-            assert isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)
+            if not (isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)):
+                raise RuntimeError(
+                    "Invariant violation: isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)"
+                )
             hid = F.silu(
                 F.linear(
                     feats,
@@ -3760,6 +4153,8 @@ class MultiScaleHurstRoughSigFilter(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(prices, context)
+        _check_mapping_fp32(hurst_state)
         c_s = self.sig_channels
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
@@ -3836,13 +4231,17 @@ class MultiScaleHurstRoughSigFilter(nn.Module):
                 prev_vp = vol_stream
                 prev_levy = torch.zeros(n_assets, device=device, dtype=calc_dt)
             else:
-                assert (
+                if not (
                     prev_v1 is not None
                     and prev_v4 is not None
                     and prev_rp is not None
                     and prev_vp is not None
                     and prev_levy is not None
-                )
+                ):
+                    raise RuntimeError(
+                        "Invariant violation: prev_v1 is not None and prev_v4 is not None and "
+                        "prev_rp is not None and prev_vp is not None and prev_levy is not None"
+                    )
                 prev_lags = torch.where(
                     matched_f.unsqueeze(-1) > 0.5,
                     prev_lags,
@@ -3917,7 +4316,10 @@ class MultiScaleHurstRoughSigFilter(nn.Module):
             )
             mlp_in = torch.cat([fdiff_25, fdiff_45, regime_signed, scalars], dim=-1)
             l0, l2 = self.out_proj[0], self.out_proj[2]
-            assert isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)
+            if not (isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)):
+                raise RuntimeError(
+                    "Invariant violation: isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)"
+                )
             hid = F.silu(
                 F.linear(
                     mlp_in,
@@ -3973,6 +4375,8 @@ class LeadLagSVDSpilloverOperator(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(prices, context, exposures, rmt_loadings)
+        _check_mapping_fp32(lead_lag_state)
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
             return torch.zeros_like(h), dict(
@@ -4029,7 +4433,8 @@ class LeadLagSVDSpilloverOperator(nn.Module):
                 self.hidden_dim,
             )
             if has_prev:
-                assert isinstance(prev_bank, Tensor)
+                if not (isinstance(prev_bank, Tensor)):
+                    raise RuntimeError("Invariant violation: isinstance(prev_bank, Tensor)")
                 bank_lt = _sanitize_tensor(prev_bank.to(device=device, dtype=calc_dt))
                 eff_bank = 0.7 * bank_lt + 0.3 * cur_leader_bank
                 has_lt_flag = torch.ones(n_assets, device=device, dtype=calc_dt)
@@ -4062,7 +4467,10 @@ class LeadLagSVDSpilloverOperator(nn.Module):
                 dim=-1,
             )
             l0, l2 = self.out_proj[0], self.out_proj[2]
-            assert isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)
+            if not (isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)):
+                raise RuntimeError(
+                    "Invariant violation: isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)"
+                )
             hid = F.silu(
                 F.linear(
                     feats,
@@ -4120,6 +4528,7 @@ class HuberKalmanKinematicFilter(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_mapping_fp32(kalman_state)
         kd = self.k_dim
         if n_assets == 0:
             z = torch.ones((), device=device, dtype=orig_dtype)
@@ -4169,13 +4578,17 @@ class HuberKalmanKinematicFilter(nn.Module):
                 p11_prev = torch.full_like(zc, 0.10)
                 p22_prev = torch.full_like(zc, 0.05)
             else:
-                assert (
+                if not (
                     v_prev is not None
                     and a_prev is not None
                     and p00_prev is not None
                     and p11_prev is not None
                     and p22_prev is not None
-                )
+                ):
+                    raise RuntimeError(
+                        "Invariant violation: v_prev is not None and a_prev is not None and "
+                        "p00_prev is not None and p11_prev is not None and p22_prev is not None"
+                    )
                 has_m = matched_m > 0.5
                 x_prev = torch.where(has_m, x_prev, zc.detach())
                 v_prev = torch.where(has_m, v_prev, torch.zeros_like(zc))
@@ -4239,7 +4652,10 @@ class HuberKalmanKinematicFilter(nn.Module):
             f_rms = torch.rsqrt(feats.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
             feats_n = feats * f_rms * self.out_norm.weight.to(device=device, dtype=calc_dt)
             l0, l2 = self.out_proj[0], self.out_proj[2]
-            assert isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)
+            if not (isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)):
+                raise RuntimeError(
+                    "Invariant violation: isinstance(l0, nn.Linear) and isinstance(l2, nn.Linear)"
+                )
             hid = F.silu(
                 F.linear(
                     feats_n,
@@ -4308,6 +4724,7 @@ class GRPOLOTOToolRouter(nn.Module):
         lr: float = 0.06,
     ) -> None:
         """Update matured advantage prior strictly in `train()` (no-op in `eval()`, `0` syncs)."""
+        _check_opt_fp32(realized_tool_advantages)
         if not self.training:
             return
         adv = _sanitize_tensor(
@@ -4331,6 +4748,7 @@ class GRPOLOTOToolRouter(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(context, factor_summary, prev_diag)
 
         if n_assets == 0:
             return (
@@ -4425,6 +4843,7 @@ def compute_grpo_loto_router_loss(
     eps: float = 1e-6,
 ) -> Tensor:
     """Rao-Blackwellized Continuous GRPO + Leave-One-Tool-Out (LOTO) Router Loss (`0` syncs)."""
+    _check_opt_fp32(targets, exposures, liquidity_weights)
     cache = out.get("grpo_router_cache")
     if not isinstance(cache, Mapping):
         ref = out.get("alpha")
@@ -4438,6 +4857,7 @@ def compute_grpo_loto_router_loss(
 
     device = log_probs.device
     calc_dt = _calc_dtype(log_probs.dtype)
+    _check_opt_fp32(cand_alpha, loto_alpha, mix_alpha)
     _, n_assets, n_tools = log_probs.shape
     if n_tools < 2 or n_assets < 2:
         return torch.zeros((), device=device, dtype=calc_dt)
@@ -4647,6 +5067,8 @@ class CognitiveToolsV3Expansion(nn.Module):
         n_assets = h.shape[0]
         device, orig_dtype = h.device, h.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        _check_opt_fp32(context, prices, exposures, rmt_loadings, prev_diag)
+        _check_mapping_fp32(v3_state)
 
         if n_assets == 0:
             z = torch.zeros((), device=device, dtype=orig_dtype)
@@ -4871,6 +5293,8 @@ def attach_cognitive_tools_v3_to_f4(
 
     orig_fwd_session = model.forward_session  # type: ignore[attr-defined]
     orig_step_matured = getattr(model, "step_matured", None)
+    orig_fs_fn, orig_fs_bound = _unbind_cw_method(model, orig_fwd_session)
+    orig_sm_fn, orig_sm_bound = _unbind_cw_method(model, orig_step_matured)
 
     def _wrapped_forward_session(
         self_m: nn.Module,
@@ -4878,10 +5302,16 @@ def attach_cognitive_tools_v3_to_f4(
         state: dict[str, object] | None = None,
         **kwargs: Any,
     ) -> dict[str, object]:
+        _check_mapping_fp32(batch)
+        _check_mapping_fp32(state)
+        bridge_m = self_m.cognitive_core.core_cell  # type: ignore[union-attr]
         prices = batch.get("prices")
         n_assets = int(prices.shape[0]) if isinstance(prices, Tensor) else 0
-        dev = prices.device if isinstance(prices, Tensor) else ref_p.device
-        dt = prices.dtype if isinstance(prices, Tensor) else ref_p.dtype
+        if isinstance(prices, Tensor):
+            dev, dt = prices.device, prices.dtype
+        else:
+            p_ref = next(self_m.parameters())
+            dev, dt = p_ref.device, p_ref.dtype
         ctx_raw = batch.get("high_snr_context")
         ctx = (
             ctx_raw.to(device=dev, dtype=dt)
@@ -4889,7 +5319,7 @@ def attach_cognitive_tools_v3_to_f4(
             else torch.zeros((n_assets, context_dim), device=dev, dtype=dt)
         )
         v3_st = state.get("carbon_v3_tools_state") if isinstance(state, Mapping) else None
-        bridge._session_ctx = dict(
+        bridge_m._session_ctx = dict(  # type: ignore[union-attr]
             ctx=ctx,
             prices=prices if isinstance(prices, Tensor) else None,
             exposures=batch.get("exposures"),
@@ -4898,42 +5328,52 @@ def attach_cognitive_tools_v3_to_f4(
             v3_state=v3_st if isinstance(v3_st, Mapping) else None,
             head=getattr(self_m, "head", None),
         )
-        bridge._step_counter = 0
-        bridge._step_caches = []
-        bridge._final_next_state = None
-        bridge._last_diag = {}
+        bridge_m._step_counter = 0  # type: ignore[union-attr]
+        bridge_m._step_caches = []  # type: ignore[union-attr]
+        bridge_m._final_next_state = None  # type: ignore[union-attr]
+        bridge_m._last_diag = {}  # type: ignore[union-attr]
         try:
-            out = orig_fwd_session(batch, state=state, **kwargs)
-        finally:
-            bridge._session_ctx = None
-
-        if isinstance(out, dict):
-            cand_stack: Tensor | None = None
-            loto_stack: Tensor | None = None
-            mix_stack: Tensor | None = None
-            if bridge._step_caches:
-                cand_stack = torch.stack([c["cand_alpha"] for c in bridge._step_caches], dim=0)
-                loto_stack = torch.stack([c["loto_alpha"] for c in bridge._step_caches], dim=0)
-                mix_stack = torch.stack([c["mix_alpha"] for c in bridge._step_caches], dim=0)
-                out["grpo_router_cache"] = dict(
-                    log_probs=torch.stack([c["log_probs"] for c in bridge._step_caches], dim=0),
-                    cand_alpha=cand_stack,
-                    loto_alpha=loto_stack,
-                    mix_alpha=mix_stack,
-                )
-            st_out = out.get("state")
-            if isinstance(st_out, dict):
-                if bridge._final_next_state is not None:
-                    st_out["carbon_v3_tools_state"] = bridge._final_next_state
-                if cand_stack is not None and loto_stack is not None and mix_stack is not None:
-                    st_out["carbon_v3_loto_cache"] = dict(
-                        cand_alpha=cand_stack.detach(),
-                        loto_alpha=loto_stack.detach(),
-                        mix_alpha=mix_stack.detach(),
+            out = (
+                orig_fs_fn(self_m, batch, state=state, **kwargs)
+                if orig_fs_bound
+                else orig_fs_fn(batch, state=state, **kwargs)
+            )
+            if isinstance(out, dict):
+                cand_stack: Tensor | None = None
+                loto_stack: Tensor | None = None
+                mix_stack: Tensor | None = None
+                step_caches = bridge_m._step_caches  # type: ignore[union-attr]
+                if step_caches:
+                    cand_stack = torch.stack([c["cand_alpha"] for c in step_caches], dim=0)
+                    loto_stack = torch.stack([c["loto_alpha"] for c in step_caches], dim=0)
+                    mix_stack = torch.stack([c["mix_alpha"] for c in step_caches], dim=0)
+                    out["grpo_router_cache"] = dict(
+                        log_probs=torch.stack([c["log_probs"] for c in step_caches], dim=0),
+                        cand_alpha=cand_stack,
+                        loto_alpha=loto_stack,
+                        mix_alpha=mix_stack,
                     )
-            diag = out.get("diagnostics")
-            if isinstance(diag, dict) and bridge._last_diag:
-                diag["carbon_v3_tools"] = dict(bridge._last_diag)
+                st_out = out.get("state")
+                if isinstance(st_out, dict):
+                    fin_st = bridge_m._final_next_state  # type: ignore[union-attr]
+                    if fin_st is not None:
+                        st_out["carbon_v3_tools_state"] = fin_st
+                    if cand_stack is not None and loto_stack is not None and mix_stack is not None:
+                        st_out["carbon_v3_loto_cache"] = dict(
+                            cand_alpha=cand_stack.detach(),
+                            loto_alpha=loto_stack.detach(),
+                            mix_alpha=mix_stack.detach(),
+                        )
+                diag = out.get("diagnostics")
+                if isinstance(diag, dict) and bridge_m._last_diag:  # type: ignore[union-attr]
+                    diag["carbon_v3_tools"] = dict(bridge_m._last_diag)  # type: ignore[union-attr]
+        finally:
+            # Pass-5 [P0-1]: never retain non-leaf autograd graphs on the bridge module across
+            # sessions (keeps `copy.deepcopy(model)` valid after `train()` + `backward()`).
+            bridge_m._session_ctx = None  # type: ignore[union-attr]
+            bridge_m._step_caches = []  # type: ignore[union-attr]
+            bridge_m._final_next_state = None  # type: ignore[union-attr]
+            bridge_m._last_diag = {}  # type: ignore[union-attr]
         return out
 
     model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
@@ -4946,8 +5386,16 @@ def attach_cognitive_tools_v3_to_f4(
             *args: Any,
             **kwargs: Any,
         ) -> dict[str, object]:
-            st_new = orig_step_matured(state, *args, **kwargs)
-            if self_m.training and isinstance(state, Mapping):
+            _check_mapping_fp32(state)
+            _check_mapping_fp32(kwargs.get("matured_batch"))
+            _check_opt_fp32(kwargs.get("matured_targets"), kwargs.get("matured_preds"))
+            st_new = (
+                orig_sm_fn(self_m, state, *args, **kwargs)
+                if orig_sm_bound
+                else orig_sm_fn(state, *args, **kwargs)
+            )
+            exp_m = getattr(self_m.cognitive_core.core_cell, "expansion", None)  # type: ignore[union-attr]
+            if self_m.training and exp_m is not None and isinstance(state, Mapping):
                 loto_cache = state.get("carbon_v3_loto_cache")
                 matured_targets = kwargs.get("matured_targets")
                 if isinstance(loto_cache, Mapping) and isinstance(matured_targets, Tensor):
@@ -5018,7 +5466,7 @@ def attach_cognitive_tools_v3_to_f4(
                                 realized_adv = torch.where(
                                     has_valid, realized_adv, torch.zeros_like(realized_adv)
                                 )
-                                expansion.tool_router.update_matured_advantage_prior(realized_adv)
+                                exp_m.tool_router.update_matured_advantage_prior(realized_adv)
             return st_new
 
         model.step_matured = types.MethodType(_wrapped_step_matured, model)  # type: ignore[method-assign]

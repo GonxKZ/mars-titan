@@ -29,11 +29,20 @@ class TitansMAC(nn.Module):
         *,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
+        post_sdpa_gate: str = "off",
+        differential_use_group_rmsnorm: bool = False,
+        differential_lambda_init: float = 0.0,
     ) -> None:
         super().__init__()
         if not isinstance(config, MACConfig):
             raise ValueError("Se necesita MACConfig")
+        if post_sdpa_gate not in ("off", "head_scalar", "elementwise"):
+            raise ValueError(
+                f"post_sdpa_gate inválido {post_sdpa_gate!r}; "
+                "válidos: ('off', 'head_scalar', 'elementwise')"
+            )
         self.config = config
+        self.post_sdpa_gate = str(post_sdpa_gate)
         self.memory = NeuralMemory(config.memory, dtype=dtype)
         dim = config.memory.dim
         with torch.device("cpu"), torch.random.fork_rng(devices=[]):
@@ -52,10 +61,28 @@ class TitansMAC(nn.Module):
                 )
         # U1 de #786 sortea sus proyecciones con una semilla derivada, fuera del generador global.
         self.differential = (
-            DifferentialMap(dim, config.heads, seed=config.parameter_seed, dtype=dtype)
+            DifferentialMap(
+                dim,
+                config.heads,
+                seed=config.parameter_seed,
+                dtype=dtype,
+                use_group_rmsnorm=bool(differential_use_group_rmsnorm),
+                lambda_init=float(differential_lambda_init),
+            )
             if config.differential_attention is not None
             else None
         )
+        # U-08: opt-in post-SDPA sigmoid Gated Attention (Single-Zero W_theta=0 => 2*sig(0)==1.0)
+        if self.post_sdpa_gate == "head_scalar":
+            self.sdpa_gate_proj: nn.Linear | None = nn.Linear(
+                dim, config.heads, bias=False, dtype=dtype
+            )
+            nn.init.zeros_(self.sdpa_gate_proj.weight)
+        elif self.post_sdpa_gate == "elementwise":
+            self.sdpa_gate_proj = nn.Linear(dim, dim, bias=False, dtype=dtype)
+            nn.init.zeros_(self.sdpa_gate_proj.weight)
+        else:
+            self.sdpa_gate_proj = None
         self.to(device=device)
 
     def initial_state(
@@ -225,6 +252,17 @@ class TitansMAC(nn.Module):
                     observed = observed - self.differential(
                         packed, values_weight, self.attention.out_proj, mask, length
                     )
+            if self.sdpa_gate_proj is not None:
+                gate_logits = self.sdpa_gate_proj(segment)
+                gate_scale = 2.0 * torch.sigmoid(gate_logits)
+                if self.post_sdpa_gate == "head_scalar":
+                    head_dim = self.config.memory.dim // self.config.heads
+                    observed = (
+                        observed.view(batch, length, self.config.heads, head_dim)
+                        * gate_scale.unsqueeze(-1)
+                    ).view(batch, length, self.config.memory.dim)
+                else:
+                    observed = observed * gate_scale
             check_finite(observed, "La salida de atención")
             if self.config.memory_mode == "online":
                 next_memory = self.memory.update(

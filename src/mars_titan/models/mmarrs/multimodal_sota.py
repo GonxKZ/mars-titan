@@ -127,9 +127,7 @@ def student_t_ppf(p: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
         torch.where(c_mod >= 0.0, torch.full_like(c_mod, 1e-4), torch.full_like(c_mod, -1e-4)),
         c_mod,
     )
-    y1_lin = (
-        ((((0.4 * z2 + 6.3) * z2 + 36.0) * z2 + 94.5) / c_mod_safe - z2 - 3.0) / b + 1.0
-    ) * z
+    y1_lin = (((((0.4 * z2 + 6.3) * z2 + 36.0) * z2 + 94.5) / c_mod_safe - z2 - 3.0) / b + 1.0) * z
     y1_lin = y1_lin.clamp(-1e4, 1e4)
     y1 = a * y1_lin * y1_lin
     y1_clamped = y1.clamp(min=0.0, max=40.0)
@@ -147,12 +145,9 @@ def student_t_ppf(p: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
         torch.where(inner >= 0.0, torch.full_like(inner, 1e-4), torch.full_like(inner, -1e-4)),
         inner,
     )
-    y2 = (
-        ((1.0 / inner_safe + 0.5 / (df32 + 4.0)) * y_safe - 1.0)
-        * (df32 + 1.0)
-        / (df32 + 2.0)
-        + 1.0 / y_safe
-    )
+    y2 = ((1.0 / inner_safe + 0.5 / (df32 + 4.0)) * y_safe - 1.0) * (df32 + 1.0) / (
+        df32 + 2.0
+    ) + 1.0 / y_safe
 
     y_final = torch.where(y > 0.05 + a, y1, y2)
     t_abs = torch.sqrt(y_final.clamp_min(0.0) * df32 + 1e-12)
@@ -425,9 +420,9 @@ class CrossModalConflictFusion(nn.Module):
         freshness = torch.where(mask_bool, torch.exp(-age_decay), zeros_m32)  # [N, M]
         log_fresh = torch.where(mask_bool, -age_decay, zeros_m32)
 
-        base_prec = F.softplus(
-            self.modality_precision_raw.to(device=device, dtype=torch.float32)
-        ) + 1e-3
+        base_prec = (
+            F.softplus(self.modality_precision_raw.to(device=device, dtype=torch.float32)) + 1e-3
+        )
         prec = torch.where(mask_bool, base_prec * freshness, zeros_m32)  # [N, M]
 
         # 3) Conflicto inter-modal explícito (votos direccionales + desacuerdo angular por pares)
@@ -831,8 +826,10 @@ class SelfSupervisedMultimodalAlignmentLoss(nn.Module):
         var_b = zc_b.pow(2).sum(dim=0) / denom_cov
         std_a = torch.sqrt(var_a + 1e-4)
         std_b = torch.sqrt(var_b + 1e-4)
-        var_loss = has_var * 0.5 * (
-            F.relu(self.var_gamma - std_a).mean() + F.relu(self.var_gamma - std_b).mean()
+        var_loss = (
+            has_var
+            * 0.5
+            * (F.relu(self.var_gamma - std_a).mean() + F.relu(self.var_gamma - std_b).mean())
         )
 
         # 3) Regularización de covarianza fuera de diagonal (VICReg)
@@ -977,7 +974,7 @@ class SkewStudentTDistributionHead(nn.Module):
         loc32 = ens_loc.mean(dim=1)  # [N, H]
         ensemble_var32 = (
             ens_loc.var(dim=1, unbiased=False)
-            if self.n_ensemble > 1
+            if (self.n_ensemble > 1 and n_assets > 0)
             else torch.zeros_like(loc32)
         )
 
@@ -1106,9 +1103,7 @@ class SkewStudentTDistributionHead(nn.Module):
         alpha: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Calcula `(VaR_alpha, CVaR_alpha)` analíticos para cualquier nivel `alpha in (0, 1)`."""
-        return skew_student_t_var_cvar(
-            dist["loc"], dist["scale"], dist["df"], dist["skew"], alpha
-        )
+        return skew_student_t_var_cvar(dist["loc"], dist["scale"], dist["df"], dist["skew"], alpha)
 
 
 __all__ = [

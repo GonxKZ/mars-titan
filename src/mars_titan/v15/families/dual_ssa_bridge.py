@@ -25,6 +25,7 @@ Additive-first & numerical guarantees:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +41,9 @@ from mars_titan.v15.families.dataset_era_adapter import (
     _assert_int_tensor,
     _assert_no_autocast_active,
     _broadcast_btn_tensor,
+    _is_cuda_capturing,
+    _record_or_raise_device_flag,
+    attach_strict_fp32_backward_guard,
     columns_have_invariant_identity,
     validate_asset_uid_range,
     validate_original_market_and_instrument,
@@ -49,6 +53,7 @@ from mars_titan.v15.kernels.ssa_cross_sectional import (
     CausalLeadLagRingBuffer,
     CrossSectionalSSA,
     CrossSectionalSSATrace,
+    _canonical_nonneg_fm8_pair_ids,
 )
 from mars_titan.v15.kernels.ssa_temporal import TemporalSSA, TemporalSSATrace
 
@@ -209,27 +214,87 @@ class DualSSABridgeConfig:
     cs_g_land_floor: float = 0.10
     # Family-specific & safety options
     preserve_phase_norm: bool = False
+    pairwise_so2_phase_norm: bool = False
     use_pre_norm: bool = True
     softcap: float = 30.0
     temporal_identity_policy: str = "realign"
     enabled: bool = True
+    # FIX-11: wake sparse / lead-lag SSA branches on short T <= 1024 training windows
+    force_sparse: bool = False
+    train_force_sparse_prob: float = 0.0
+    # Certified Blackwell kernel dispatch controls (K1-TSSA, K2-CSSSA)
+    use_fused_triton_tssa: bool | None = None
+    use_fused_triton_csssa: bool = False
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.hidden_dim, bool)
-            or not isinstance(self.hidden_dim, int)
-            or self.hidden_dim < 4
+        for bname in (
+            "use_temporal_ssa",
+            "use_cross_sectional_ssa",
+            "preserve_phase_norm",
+            "pairwise_so2_phase_norm",
+            "use_pre_norm",
+            "enabled",
+            "force_sparse",
+            "use_fused_triton_csssa",
         ):
-            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
-        if self.n_heads < 1 or self.n_kv_heads < 1:
-            raise ValueError("n_heads and n_kv_heads must be >= 1")
+            bval = getattr(self, bname)
+            if type(bval) is not bool:
+                raise TypeError(
+                    f"{bname} must be a strict bool, got {type(bval).__name__}: {bval!r}"
+                )
+        if self.use_fused_triton_tssa is not None and type(self.use_fused_triton_tssa) is not bool:
+            raise TypeError(
+                "use_fused_triton_tssa must be strict bool or None, "
+                f"got {type(self.use_fused_triton_tssa).__name__}"
+            )
+        for iname, lo_val in (
+            ("hidden_dim", 4),
+            ("n_heads", 1),
+            ("n_kv_heads", 1),
+            ("t_block_size", 2),
+            ("t_top_k_blocks", 1),
+            ("t_window_size", 1),
+            ("t_dense_threshold", 1),
+            ("cs_n_landmarks", 1),
+            ("cs_k_peer", 1),
+            ("cs_k_lead", 1),
+            ("cs_d_idx", 1),
+            ("cs_block_size", 1),
+            ("cs_dense_threshold", 1),
+        ):
+            ival = getattr(self, iname)
+            if isinstance(ival, bool):
+                raise ValueError(f"{iname} must be int >= {lo_val}, got {ival!r}")
+            if type(ival) is not int:
+                raise TypeError(
+                    f"{iname} must be exact int (no subclass), got {type(ival).__name__}"
+                )
+            if ival < lo_val:
+                if iname in ("n_heads", "n_kv_heads"):
+                    raise ValueError("n_heads and n_kv_heads must be >= 1")
+                raise ValueError(f"{iname} must be int >= {lo_val}, got {ival!r}")
         if self.temporal_identity_policy not in ("realign", "reject"):
             raise ValueError(
                 "temporal_identity_policy must be 'realign' or 'reject', "
                 f"got {self.temporal_identity_policy!r}"
             )
-        if not isinstance(self.softcap, (int, float)) or self.softcap <= 0.0:
+        if (
+            isinstance(self.softcap, bool)
+            or not isinstance(self.softcap, (int, float))
+            or not math.isfinite(float(self.softcap))
+            or float(self.softcap) <= 0.0
+        ):
             raise ValueError(f"softcap must be positive, got {self.softcap!r}")
+        if isinstance(self.train_force_sparse_prob, bool) or not isinstance(
+            self.train_force_sparse_prob, (int, float)
+        ):
+            raise TypeError(
+                "train_force_sparse_prob must be float in [0, 1], "
+                f"got {self.train_force_sparse_prob!r}"
+            )
+        p_sp = float(self.train_force_sparse_prob)
+        if not math.isfinite(p_sp) or not (0.0 <= p_sp <= 1.0):
+            raise ValueError(f"train_force_sparse_prob must be finite in [0, 1], got {p_sp!r}")
 
 
 @dataclass
@@ -573,8 +638,19 @@ class DualSSABridge(nn.Module):
         self.use_temporal_ssa = bool(config.use_temporal_ssa)
         self.use_cross_sectional_ssa = bool(config.use_cross_sectional_ssa)
         self.preserve_phase_norm = bool(config.preserve_phase_norm)
+        self.pairwise_so2_phase_norm = bool(config.pairwise_so2_phase_norm)
         self.use_pre_norm = bool(config.use_pre_norm)
         self.temporal_identity_policy = str(config.temporal_identity_policy)
+        self.force_sparse = bool(config.force_sparse)
+        self.train_force_sparse_prob = float(config.train_force_sparse_prob)
+        self.use_fused_triton_tssa = config.use_fused_triton_tssa
+        self.use_fused_triton_csssa = bool(config.use_fused_triton_csssa)
+        # Isolated deterministic step counter for train_force_sparse_prob (zero global RNG use!)
+        self.register_buffer(
+            "_sparse_schedule_step",
+            torch.zeros((), dtype=torch.int64),
+            persistent=False,
+        )
 
         n_heads, n_kv_heads = _resolve_valid_head_counts(
             self.hidden_dim, config.n_heads, config.n_kv_heads
@@ -598,6 +674,7 @@ class DualSSABridge(nn.Module):
                 softcap=config.softcap,
                 g_cmp_floor=config.t_g_cmp_floor,
                 enabled=True,
+                use_fused_triton=config.use_fused_triton_tssa,
             )
             if self.use_temporal_ssa
             else None
@@ -619,6 +696,7 @@ class DualSSABridge(nn.Module):
                 softcap=config.softcap,
                 g_land_floor=config.cs_g_land_floor,
                 enabled=True,
+                use_fused_triton_csssa=config.use_fused_triton_csssa,
             )
             if self.use_cross_sectional_ssa
             else None
@@ -678,7 +756,58 @@ class DualSSABridge(nn.Module):
         """
         if not self.preserve_phase_norm:
             return h_base + delta
+        # K6-F2-SO2 certified pairwise (re, im) retraction (preserve_radius=True):
+        # opt-in via pairwise_so2_phase_norm=True (or exact equivalent D == 2 on FP32 CUDA),
+        # leaving whole-vector D > 2 sphere retraction bit-identical to _SphereRetractFP64Fn.
+        use_k6 = (
+            h_base.dtype == torch.float32
+            and delta.dtype == torch.float32
+            and (int(h_base.shape[-1]) % 2 == 0)
+            and (
+                self.pairwise_so2_phase_norm
+                or (int(h_base.shape[-1]) == 2 and h_base.device.type == "cuda")
+            )
+        )
+        if use_k6:
+            from mars_titan.v15.kernels.triton_v15_geometry_kernels import (
+                fused_f2_so2_retract_fp32,
+            )
+
+            capturing = _is_cuda_capturing(h_base.device)
+            return fused_f2_so2_retract_fp32(
+                h_base,
+                delta,
+                preserve_radius=True,
+                check_finite=not capturing,
+            )
         return _SphereRetractFP64Fn.apply(h_base, delta)
+
+    def _resolve_force_sparse(self, call_force_sparse: bool | None, force_dense: bool) -> bool:
+        """Resolve effective ``force_sparse`` without touching global RNG state (``FIX-11``)."""
+        if call_force_sparse is not None:
+            if type(call_force_sparse) is not bool:
+                raise TypeError(
+                    "force_sparse must be strict bool or None, "
+                    f"got {type(call_force_sparse).__name__}"
+                )
+            eff = call_force_sparse
+        elif self.force_sparse:
+            eff = True
+        elif self.training and (not force_dense) and self.train_force_sparse_prob > 0.0:
+            p = self.train_force_sparse_prob
+            if p >= 1.0:
+                eff = True
+            else:
+                # Deterministic low-discrepancy beat schedule (exact asymptotic rate p, zero RNG!)
+                with torch.no_grad():
+                    step_i = int(self._sparse_schedule_step.item())
+                    self._sparse_schedule_step.add_(1)
+                eff = math.floor((step_i + 1) * p) > math.floor(step_i * p)
+        else:
+            eff = False
+        if eff and force_dense:
+            raise ValueError("Cannot specify both force_sparse=True and force_dense=True")
+        return eff
 
     def _run_temporal_ssa_aligned(
         self,
@@ -700,7 +829,8 @@ class DualSSABridge(nn.Module):
         Never mixes distinct assets, markets, instrument types, or relisted epochs across ``T``
         when panel columns change identity across dates.
         """
-        assert self.temporal_ssa is not None
+        if self.temporal_ssa is None:
+            raise RuntimeError("Internal invariant violation: self.temporal_ssa is None")
         b, t, n, d = h_t_in.shape
         dev = h_t_in.device
 
@@ -903,9 +1033,11 @@ class DualSSABridge(nn.Module):
         lead_ring: CausalLeadLagRingBuffer | None = None,
         base_session_idx: int = 0,
         enabled: bool | None = None,
-        force_sparse: bool = False,
+        force_sparse: bool | None = None,
         force_dense: bool = False,
         return_trace: bool = False,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, DualSSATrace]:
         """Run Dual-Axis SSA residual bridge ``h -> T-SSA -> CS-SSA``.
 
@@ -919,16 +1051,30 @@ class DualSSABridge(nn.Module):
         """
         _assert_no_autocast_active("DualSSABridge.forward")
         _assert_float_ieee_tensor(hidden, "hidden")
+        if type(force_dense) is not bool:
+            raise TypeError(f"force_dense must be a strict bool, got {type(force_dense).__name__}")
         is_enabled = self.enabled if enabled is None else bool(enabled)
         if not is_enabled:
+            h_g = attach_strict_fp32_backward_guard(hidden, "DualSSABridge.forward")
             if return_trace:
-                return hidden, DualSSATrace(enabled=False)
-            return hidden
+                return h_g, DualSSATrace(enabled=False)
+            return h_g
 
-        if not bool(torch.isfinite(hidden).all().item()):
-            raise ValueError("NON-FINITE hidden tensor passed to DualSSABridge")
+        eff_force_sparse = self._resolve_force_sparse(force_sparse, force_dense)
+        _record_or_raise_device_flag(
+            ~torch.isfinite(hidden).all(),
+            "NON-FINITE hidden tensor passed to DualSSABridge",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=check_finite,
+        )
+        hidden_safe = (
+            torch.where(torch.isfinite(hidden), hidden, torch.zeros_like(hidden))
+            if out_err_flag is not None or check_finite is False
+            else hidden
+        )
 
-        h_4d, orig_ndim = self._lift_to_4d(hidden)
+        h_4d, orig_ndim = self._lift_to_4d(hidden_safe)
         b, t, n, d = h_4d.shape
         if d != self.hidden_dim:
             raise ValueError(f"hidden dim {d} != hidden_dim ({self.hidden_dim})")
@@ -1065,25 +1211,25 @@ class DualSSABridge(nn.Module):
             epoch_4d = None
 
         # Fail closed on INT64_MIN / pre-1926 sentinel clocks BEFORE computing effective
-        # availability torch.maximum(pub_ts_4d, dec_ts_4d) so standalone DualSSABridge.forward
-        # NEVER elevates an unknown INT64_MIN publication clock to dec_ts_4d!
-        if bool(v_mask_4d.any().item()):
-            if (
-                dec_ts_4d is not None
-                and int(dec_ts_4d[v_mask_4d].min().item()) < EARLIEST_VALID_TS_NS
-            ):
-                raise ValueError(
-                    "INVALID DECISION TIMESTAMP: active decision_ts_ns precedes 1926-01-01Z "
-                    f"({EARLIEST_VALID_TS_NS}; INT64_MIN/NaT is forbidden on active rows)"
-                )
-            if (
-                pub_ts_4d is not None
-                and int(pub_ts_4d[v_mask_4d].min().item()) < EARLIEST_VALID_TS_NS
-            ):
-                raise ValueError(
-                    "INVALID PUBLIC AVAILABILITY TIMESTAMP: active public_avail_ts_ns precedes "
-                    f"1926-01-01Z ({EARLIEST_VALID_TS_NS}; INT64_MIN/NaT forbidden on active rows)"
-                )
+        # availability torch.maximum(pub_ts_4d, dec_ts_4d) (branchless for CUDA Graph safety, F-14).
+        if dec_ts_4d is not None:
+            _record_or_raise_device_flag(
+                (v_mask_4d & (dec_ts_4d < EARLIEST_VALID_TS_NS)).any(),
+                "INVALID DECISION TIMESTAMP: active decision_ts_ns precedes 1926-01-01Z "
+                f"({EARLIEST_VALID_TS_NS}; INT64_MIN/NaT is forbidden on active rows)",
+                out_err_flag=out_err_flag,
+                bit=2,
+                check_finite=check_finite,
+            )
+        if pub_ts_4d is not None:
+            _record_or_raise_device_flag(
+                (v_mask_4d & (pub_ts_4d < EARLIEST_VALID_TS_NS)).any(),
+                "INVALID PUBLIC AVAILABILITY TIMESTAMP: active public_avail_ts_ns precedes "
+                f"1926-01-01Z ({EARLIEST_VALID_TS_NS}; INT64_MIN/NaT forbidden on active rows)",
+                out_err_flag=out_err_flag,
+                bit=4,
+                check_finite=check_finite,
+            )
         # Effective hidden availability: a backbone hidden state produced at decision_ts_ns may
         # already mix peers published up to decision_ts_ns (e.g. B(dec=10, pub=0) mixing C(dec=10,
         # pub=10)). Requiring avail = max(public_avail_ts_ns, decision_ts_ns) guarantees downstream
@@ -1125,7 +1271,7 @@ class DualSSABridge(nn.Module):
                 v_mask_4d=ssa_valid_4d,
                 dec_ts_4d=dec_ts_4d,
                 pub_ts_4d=eff_avail_4d,
-                force_sparse=force_sparse,
+                force_sparse=eff_force_sparse,
                 force_dense=force_dense,
                 return_trace=return_trace,
             )
@@ -1173,59 +1319,122 @@ class DualSSABridge(nn.Module):
                     name="liquidity_weight",
                     allow_asset_only=True,
                 )
-                if bool(ssa_valid_4d.any().item()) and not bool(
-                    torch.isfinite(liq_4d[ssa_valid_4d]).all().item()
-                ):
-                    raise ValueError(
-                        "NON-FINITE LIQUIDITY WEIGHT: active liquidity_weight contains NaN/Inf"
-                    )
+                _record_or_raise_device_flag(
+                    (ssa_valid_4d & ~torch.isfinite(liq_4d)).any(),
+                    "NON-FINITE LIQUIDITY WEIGHT: active liquidity_weight contains NaN/Inf",
+                    out_err_flag=out_err_flag,
+                    bit=8,
+                    check_finite=check_finite,
+                )
 
-            cs_delta_batches: list[Tensor] = []
-            for b_i in range(b):
-                step_deltas: list[Tensor] = []
-                step_traces: list[CrossSectionalSSATrace] = []
-                for t_i in range(t):
-                    x_slice = h_cs_in[b_i, t_i]  # (N, D)
-                    dec_slice = dec_ts_4d[b_i, t_i] if dec_ts_4d is not None else None
-                    avail_slice = eff_avail_4d[b_i, t_i] if eff_avail_4d is not None else dec_slice
-                    sec_slice = sec_4d[b_i, t_i] if sec_4d is not None else None
-                    liq_slice = liq_4d[b_i, t_i] if liq_4d is not None else None
+            # Opt-in batched K2-CSSSA fast path: folds (B, T) -> B*T in ONE kernel call,
+            # eliminating the B*T Python loop and per-slice .tolist() dict bucketing!
+            cs_mod = self.cross_sectional_ssa
+            can_batch_k2 = (
+                self.use_fused_triton_csssa
+                and lead_ring is None
+                and dec_ts_4d is None
+                and eff_avail_4d is None
+                and not eff_force_sparse
+                and not return_trace
+                and n <= cs_mod.dense_threshold
+                and cs_mod.head_dim <= 256
+            )
+            if can_batch_k2:
+                from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_fm8_csssa_fp32
 
-                    cs_res = self.cross_sectional_ssa(
-                        x_slice,
-                        asset_uid=uid_4d[b_i, t_i],
-                        market_id=mkt_4d[b_i, t_i],
-                        instrument_type=inst_4d[b_i, t_i],
-                        asset_mask=ssa_valid_4d[b_i, t_i],
-                        ts_avail_ns=avail_slice,
-                        decision_ts_ns=dec_slice,
-                        sector_id=sec_slice,
-                        liquidity_weight=liq_slice,
-                        lead_ring=lead_ring,
-                        current_session_idx=int(base_session_idx) + t_i,
-                        enabled=True,
-                        force_sparse=force_sparse,
-                        return_trace=return_trace,
-                    )
+                capturing = _is_cuda_capturing(dev)
+                bt = b * t
+                eff_mask_bt = (ssa_valid_4d & (uid_4d >= 0)).reshape(bt, n)
+                x_bt = torch.where(
+                    eff_mask_bt.unsqueeze(-1),
+                    h_cs_in.reshape(bt, n, d),
+                    torch.zeros((bt, n, d), device=dev, dtype=torch.float32),
+                )
+                h_cnt = cs_mod.n_heads
+                dh = cs_mod.head_dim
+                q_bt = cs_mod.w_q(x_bt).view(bt, n, h_cnt, dh).transpose(1, 2)
+                k_bt = cs_mod.w_k(x_bt).view(bt, n, h_cnt, dh).transpose(1, 2)
+                v_bt = cs_mod.w_v(x_bt).view(bt, n, h_cnt, dh).transpose(1, 2)
+                fm8_bt = _canonical_nonneg_fm8_pair_ids(
+                    mkt_4d.to(torch.int64), inst_4d.to(torch.int64)
+                ).reshape(bt, n)
+                eff_cf = ((not capturing) if check_finite is None else bool(check_finite)) and (
+                    out_err_flag is None
+                )
+                o_bt = fused_fm8_csssa_fp32(
+                    q_bt,
+                    k_bt,
+                    v_bt,
+                    fm8_bt,
+                    valid_mask=eff_mask_bt,
+                    temperature=1.0,
+                    softcap=cs_mod.softcap,
+                    check_finite=eff_cf,
+                    assume_finite_inputs=not eff_cf,
+                )
+                if isinstance(o_bt, tuple):
+                    o_bt = o_bt[0]
+                o_cat_bt = o_bt.transpose(1, 2).contiguous().view(bt, n, d)
+                delta_bt = torch.where(
+                    eff_mask_bt.unsqueeze(-1),
+                    cs_mod.w_out(o_cat_bt),
+                    torch.zeros_like(x_bt),
+                )
+                cs_delta_4d = delta_bt.view(b, t, n, d).to(dtype=orig_dtype)
+            else:
+                cs_delta_batches: list[Tensor] = []
+                for b_i in range(b):
+                    step_deltas: list[Tensor] = []
+                    step_traces: list[CrossSectionalSSATrace] = []
+                    for t_i in range(t):
+                        x_slice = h_cs_in[b_i, t_i]  # (N, D)
+                        dec_slice = dec_ts_4d[b_i, t_i] if dec_ts_4d is not None else None
+                        avail_slice = (
+                            eff_avail_4d[b_i, t_i] if eff_avail_4d is not None else dec_slice
+                        )
+                        sec_slice = sec_4d[b_i, t_i] if sec_4d is not None else None
+                        liq_slice = liq_4d[b_i, t_i] if liq_4d is not None else None
+
+                        cs_res = cs_mod(
+                            x_slice,
+                            asset_uid=uid_4d[b_i, t_i],
+                            market_id=mkt_4d[b_i, t_i],
+                            instrument_type=inst_4d[b_i, t_i],
+                            asset_mask=ssa_valid_4d[b_i, t_i],
+                            ts_avail_ns=avail_slice,
+                            decision_ts_ns=dec_slice,
+                            sector_id=sec_slice,
+                            liquidity_weight=liq_slice,
+                            lead_ring=lead_ring,
+                            current_session_idx=int(base_session_idx) + t_i,
+                            enabled=True,
+                            force_sparse=eff_force_sparse,
+                            return_trace=return_trace,
+                        )
+                        if return_trace:
+                            cs_out_slice, cs_tr = cs_res  # type: ignore[misc]
+                            step_traces.append(cs_tr)
+                        else:
+                            cs_out_slice = cs_res  # type: ignore[assignment]
+
+                        # Pure residual delta = w_out(o_cs); exact 0.0 at Single-Zero init!
+                        step_deltas.append(cs_out_slice - x_slice)
+
+                    cs_delta_batches.append(torch.stack(step_deltas, dim=0))  # (T, N, D)
                     if return_trace:
-                        cs_out_slice, cs_tr = cs_res  # type: ignore[misc]
-                        step_traces.append(cs_tr)
-                    else:
-                        cs_out_slice = cs_res  # type: ignore[assignment]
+                        cs_traces.append(step_traces)
 
-                    # Pure residual delta = w_out(o_cs); exact 0.0 at Single-Zero init!
-                    step_deltas.append(cs_out_slice - x_slice)
-
-                cs_delta_batches.append(torch.stack(step_deltas, dim=0))  # (T, N, D)
-                if return_trace:
-                    cs_traces.append(step_traces)
-
-            cs_delta_4d = torch.stack(cs_delta_batches, dim=0).to(dtype=orig_dtype)  # (B, T, N, D)
+                cs_delta_4d = torch.stack(cs_delta_batches, dim=0).to(
+                    dtype=orig_dtype
+                )  # (B, T, N, D)
             h_cur = self._apply_phase_norm_preservation(h_cur, cs_delta_4d * ssa_valid_f)
 
         h_cur = torch.where(unavail_query_4d.unsqueeze(-1), torch.zeros_like(h_cur), h_cur)
 
-        out = self._restore_rank(h_cur, orig_ndim)
+        out = attach_strict_fp32_backward_guard(
+            self._restore_rank(h_cur, orig_ndim), "DualSSABridge.forward"
+        )
         if return_trace:
             return out, DualSSATrace(
                 enabled=True,

@@ -65,6 +65,8 @@ from mars_titan.v15.families.dataset_era_adapter import (
     _assert_float_ieee_tensor,
     _assert_int_tensor,
     _assert_no_autocast_active,
+    _is_cuda_capturing,
+    _record_or_raise_device_flag,
     columns_have_invariant_identity,
     infer_era_presence_and_reason,
     parse_data_mode,
@@ -1089,7 +1091,9 @@ def _sanitize_mapping_by_era_presence(
             return mask_btn.all(dim=(0, 1)).view(n, *([1] * (val.ndim - 1)))
         return None
 
-    def _sanitize_5slot_tensor(mod_t: Tensor) -> Tensor:
+    capturing = _is_cuda_capturing(avail_8.device)
+
+    def _sanitize_5slot_tensor(mod_t: Tensor, *, is_presence_mask: bool = False) -> Tensor:
         if mod_t.ndim < 2:
             return mod_t
         spatial = tuple(mod_t.shape[:-1])
@@ -1100,12 +1104,44 @@ def _sanitize_mapping_by_era_presence(
             or spatial == (n,)
         ):
             return mod_t
-        mod_new = mod_t.clone()
+        # F-10: Signed-integer tri-state EraTag {-1: ERA_ABSENT, 0: STALE_PIT, +1: FRESH}
+        # MUST map via (mod_t >= 0) so 0 = STALE_PIT remains ACTIVE (1.0), never erased by > 0.5!
+        if is_presence_mask and mod_t.dtype in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            _record_or_raise_device_flag(
+                ((mod_t < -1) | (mod_t > 1)).any(),
+                "INVALID TRI-STATE EraTag modality_mask: "
+                "signed integer entries must be in {-1, 0, +1}",
+                check_finite=not capturing,
+            )
+            mod_new = (mod_t >= 0).to(dtype=torch.float32)
+        elif is_presence_mask and mod_t.dtype == torch.uint8:
+            # #2700 #13: validate binary uint8 modality_mask entries strictly in {0, 1}
+            _record_or_raise_device_flag(
+                (mod_t > 1).any(),
+                "INVALID uint8 modality_mask: entries must be binary in {0, 1}",
+                check_finite=not capturing,
+            )
+            mod_new = mod_t.to(dtype=torch.float32)
+        elif is_presence_mask and mod_t.dtype in tuple(
+            dt
+            for nm in ("uint16", "uint32", "uint64")
+            if (dt := getattr(torch, nm, None)) is not None
+        ):
+            raise TypeError(
+                f"INVALID modality_mask dtype {mod_t.dtype}: unsigned int > uint8 is forbidden"
+            )
+        else:
+            mod_new = mod_t.clone()
         n_slots = int(mod_new.shape[-1])
         for slot_i, stream_idx in _V14_MOD_MASK_SLOT_TO_STREAM_IDX:
             if slot_i < n_slots:
                 row_ok = avail_8[..., stream_idx]
-                if not bool(row_ok.all().item()):
+                if capturing or not bool(row_ok.all().item()):
                     if spatial == (b, t, n):
                         m_slot = row_ok
                     elif b == 1 and spatial == (t, n):
@@ -1123,11 +1159,11 @@ def _sanitize_mapping_by_era_presence(
         return mod_new
 
     sanitized: dict[str, Any] = dict(backbone_input)
-    any_era_absent_for_v14 = False
+    any_era_absent_for_v14 = capturing
 
     for key, stream_idx in _V14_KEY_TO_STREAM_IDX.items():
         row_ok = avail_8[..., stream_idx]
-        if not bool(row_ok.all().item()):
+        if capturing or not bool(row_ok.all().item()):
             any_era_absent_for_v14 = True
             val = sanitized.get(key)
             if isinstance(val, Tensor):
@@ -1141,7 +1177,10 @@ def _sanitize_mapping_by_era_presence(
     for mod_key in ("modality_mask", "modality_present", "modality_age"):
         mod_val = sanitized.get(mod_key)
         if isinstance(mod_val, Tensor):
-            sanitized[mod_key] = _sanitize_5slot_tensor(mod_val)
+            sanitized[mod_key] = _sanitize_5slot_tensor(
+                mod_val,
+                is_presence_mask=(mod_key in ("modality_mask", "modality_present")),
+            )
 
     # Synthesize explicit modality_mask suppression whenever omitted on native V14 modality models
     has_mm = isinstance(sanitized.get("modality_mask"), Tensor)
@@ -1155,9 +1194,10 @@ def _sanitize_mapping_by_era_presence(
         and isinstance(sanitized.get("prices"), Tensor)
     ):
         p_ref = sanitized["prices"]
-        assert isinstance(p_ref, Tensor)
+        if not isinstance(p_ref, Tensor):
+            raise TypeError(f"Expected prices to be torch.Tensor, got {type(p_ref).__name__}")
         mm_synth = torch.ones((*p_ref.shape[:-1], 5), device=p_ref.device, dtype=p_ref.dtype)
-        sanitized["modality_mask"] = _sanitize_5slot_tensor(mm_synth)
+        sanitized["modality_mask"] = _sanitize_5slot_tensor(mm_synth, is_presence_mask=True)
 
     # Bind authoritative 62-bit asset_uid into native V14 F5/3MEM backbones when caller omitted
     # `asset_ids`, preventing positional weight fallback AND stamping exact UIDs into mem_3_state!
@@ -3950,8 +3990,10 @@ class V15FamilyAdapterWrapper(nn.Module):
                 "UNTRACKED NON-INITIAL STATE DICT VIOLATION: wrapper.step_matured requires a "
                 "tracked non-empty state dict emitted by wrapper.forward()"
             )
+        out_err_flag_m: Tensor | None = extra_kwargs.pop("out_err_flag", None)
         rec = self._resolve_dict_state_record(state)
-        assert rec is not None
+        if rec is None:
+            raise RuntimeError("Internal invariant violation: tracked state record is None")
         n_total = len(rec.entity_keys)
         active_cols = [i for i, ek in enumerate(rec.entity_keys) if ek is not None]
         reject_nonfinite = bool(self.config.reject_any_nonfinite)
@@ -3968,8 +4010,12 @@ class V15FamilyAdapterWrapper(nn.Module):
             if not (t_val.is_floating_point() or t_val.is_complex()):
                 return
             if reject_nonfinite:
-                if not bool(torch.isfinite(t_val).all().item()):
-                    raise ValueError(f"NON-FINITE MATURED INPUT: {name} contains NaN/Inf")
+                _record_or_raise_device_flag(
+                    ~torch.isfinite(t_val).all(),
+                    f"NON-FINITE MATURED INPUT: {name} contains NaN/Inf",
+                    out_err_flag=out_err_flag_m,
+                    bit=1,
+                )
                 return
             if not active_cols:
                 return
@@ -3979,8 +4025,12 @@ class V15FamilyAdapterWrapper(nn.Module):
                 )
             else:
                 act_t = t_val
-            if not bool(torch.isfinite(act_t).all().item()):
-                raise ValueError(f"NON-FINITE MATURED INPUT: active rows in {name} contain NaN/Inf")
+            _record_or_raise_device_flag(
+                ~torch.isfinite(act_t).all(),
+                f"NON-FINITE MATURED INPUT: active rows in {name} contain NaN/Inf",
+                out_err_flag=out_err_flag_m,
+                bit=2,
+            )
 
         def _assert_matured_tree_finite(
             val: Any, path_str: str, _seen: set[int] | None = None
@@ -4759,7 +4809,11 @@ class V15FamilyAdapterWrapper(nn.Module):
 
             # --- Path 1A: Asset-first segment Tensor (N, S, F) for single-decision backbones ---
             if is_seg_tensor:
-                assert isinstance(eff_backbone_input, Tensor)
+                if not isinstance(eff_backbone_input, Tensor):
+                    raise TypeError(
+                        "Expected eff_backbone_input Tensor, "
+                        f"got {type(eff_backbone_input).__name__}"
+                    )
                 dev = eff_backbone_input.device
                 h_base_seg: Tensor | None = None
                 part_outputs_seg: dict[tuple[int, int], Any] = {}
@@ -4852,7 +4906,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                                     for s_t in part_surp_local
                                 ]
                             )
-                assert h_base_seg is not None
+                if h_base_seg is None:
+                    raise RuntimeError("Internal invariant violation: h_base_seg is None")
                 if (
                     caller_surprise is not None
                     and len(part_surprises_seg) == len(part_cols_seg)
@@ -4950,7 +5005,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                             part_aux_list.append(aux_p)
                         if st_p is not None:
                             part_states_list.append(st_p)
-                    assert h_base_4d is not None
+                    if h_base_4d is None:
+                        raise RuntimeError("Internal invariant violation: h_base_4d is None")
                     h_base = _restore_tensor_rank(h_base_4d, orig_ndim)
                     merged_out = _stitch_mapping_outputs(
                         part_outputs,
@@ -5198,7 +5254,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                                         )
                                 part_outputs_gen[(b_i, t_i, p, d_cut)] = sub_out
 
-                assert h_base_flat is not None
+                if h_base_flat is None:
+                    raise RuntimeError("Internal invariant violation: h_base_flat is None")
                 h_base = _restore_tensor_rank(h_base_flat.view(b, t, n, self.hidden_dim), orig_ndim)
                 merged_gen: dict[str, Any] = {
                     "final_hidden": h_base,
@@ -5352,7 +5409,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                             cut_outputs_p[c_idx] = sub_out
                         cut_local_cols_p.append(q_local_t)
 
-                    assert h_part_2d is not None
+                    if h_part_2d is None:
+                        raise RuntimeError("Internal invariant violation: h_part_2d is None")
                     if len(cut_outputs_p) == 1:
                         part_out_p = cut_outputs_p[0]
                     else:
@@ -5377,7 +5435,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                     fm8_part_cols_dict[p] = part_col_t
                     fm8_part_cols_list.append(part_col_t)
 
-                assert h_base_2d is not None
+                if h_base_2d is None:
+                    raise RuntimeError("Internal invariant violation: h_base_2d is None")
                 multi_market = len(valid_parts) > 1
                 merged_map = _stitch_mapping_outputs(
                     fm8_part_outputs,
@@ -5446,7 +5505,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                     if isinstance(eff_backbone_input.get("features"), Tensor)
                     else eff_backbone_input["prices"]
                 )
-                assert isinstance(prim_t, Tensor)
+                if not isinstance(prim_t, Tensor):
+                    raise TypeError(f"Expected primary tensor, got {type(prim_t).__name__}")
                 _, orig_ndim = _lift_tensor_to_4d(prim_t)
                 dev = typed_batch.features.device
                 uid_l = uid.detach().cpu().tolist()
@@ -5675,7 +5735,8 @@ class V15FamilyAdapterWrapper(nn.Module):
                                         )
                                 part_outputs_m[(b_i, t_i, p, d_cut)] = sub_out_m
 
-                assert h_base_flat_m is not None
+                if h_base_flat_m is None:
+                    raise RuntimeError("Internal invariant violation: h_base_flat_m is None")
                 h_base_m = _restore_tensor_rank(
                     h_base_flat_m.view(b, t, n, self.hidden_dim), orig_ndim
                 )

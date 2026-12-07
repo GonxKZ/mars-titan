@@ -208,8 +208,13 @@ NEURO_BRAIN_ABLATIONS: dict[str, dict[str, object]] = {
 
 
 def _stable_calc_dtype(dtype: torch.dtype) -> torch.dtype:
-    """Promociona FP16/BF16 a FP32 en reducciones/log/álgebra lineal y preserva FP32/FP64."""
-    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    """Rechaza todo dtype fuera de IEEE FP32/FP64 bajo política #1934 (F-20)."""
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in neuro_brain_sota (only float32/float64 allowed)"
+        )
+    return dtype
 
 
 def _inv_softplus(value: float) -> float:
@@ -235,21 +240,42 @@ def _offdiag_abs_corr(x: torch.Tensor) -> torch.Tensor:
 
 
 def _fhrr_unitary_pair_norm(b: torch.Tensor) -> torch.Tensor:
-    """Normaliza cada par complejo 2D `(re, im)` a módulo unitario (`#133` P0-4, 0 FFTs)."""
+    """Normaliza cada par complejo 2D `(re, im)` vía `K6-F2-SO2` (F-06: exacto en 1.4e-45..1e38)."""
     d = b.shape[-1]
     n_pairs = d // 2
     if n_pairs == 0:
         return torch.ones((*b.shape[:-1], 0, 2), device=b.device, dtype=b.dtype)
-    calc_dtype = _stable_calc_dtype(b.dtype)
-    b_even = b[..., : 2 * n_pairs].to(dtype=calc_dtype)
-    b_p = b_even.reshape(*b.shape[:-1], n_pairs, 2)
-    sq = (b_p * b_p).sum(dim=-1, keepdim=True)
-    norm = torch.sqrt(sq.clamp_min(1e-12))
-    b_div = b_p / norm
-    ident = torch.zeros_like(b_p)
-    ident[..., 0] = 1.0
-    b_u = torch.where(sq > 1e-12, b_div, ident)
-    return b_u.to(dtype=b.dtype)
+    if b.dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {b.dtype} "
+            "in _fhrr_unitary_pair_norm"
+        )
+    if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+        raise RuntimeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in "
+            "_fhrr_unitary_pair_norm"
+        )
+    b_even = b[..., : 2 * n_pairs]
+    re_e, im_e = b_even[..., 0::2], b_even[..., 1::2]
+    use_cpu_virgin = (not b.is_cuda) and (
+        torch.backends.cudnn.conv.fp32_precision == "tf32"
+        or torch.backends.cudnn.rnn.fp32_precision == "tf32"
+    )
+    if b.dtype == torch.float64 or torch.compiler.is_compiling() or use_cpu_virgin:
+        from .hypergraph_hrr import HRRModernHopfieldMemory
+
+        u_re, u_im = HRRModernHopfieldMemory._SO2UnitPairFP64Fn.apply(re_e, im_e)  # type: ignore[misc]
+        return torch.stack((u_re.to(dtype=b.dtype), u_im.to(dtype=b.dtype)), dim=-1)
+    from mars_titan.v15.kernels.triton_v15_geometry_kernels import fused_f2_so2_retract_fp32
+
+    nonzero_f = (re_e != 0.0) | (im_e != 0.0)
+    re_in = torch.where(nonzero_f, re_e, torch.ones_like(re_e))
+    im_in = torch.where(nonzero_f, im_e, torch.zeros_like(im_e))
+    b32_in = torch.stack((re_in, im_in), dim=-1).flatten(-2).to(dtype=torch.float32)
+    unit_even = fused_f2_so2_retract_fp32(b32_in, preserve_radius=False, check_finite=False).to(
+        dtype=b.dtype
+    )
+    return unit_even.reshape(*b.shape[:-1], n_pairs, 2)
 
 
 def _fhrr_bind(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -903,7 +929,28 @@ class ThreeFactorDopaminePlasticity(nn.Module):
         u_n = F.normalize(u, dim=-1, eps=1e-6)
         v_n = F.normalize(v, dim=-1, eps=1e-6)
 
-        n_assets = float(max(u_n.shape[0], 1))
+        # F-04 / #2700 #4: Mask sentinel/padding asset_ids (< 0 or >= 2^62 - 1) out of ALL
+        # eligibility / BCM / w_tag / RMS statistics (zero host syncs!).
+        n_rows = int(u_n.shape[0])
+        _aid_sentinel = (1 << 62) - 1
+        if asset_ids is not None and int(asset_ids.numel()) == n_rows and n_rows > 0:
+            aid_vec = asset_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
+            valid_id = (aid_vec >= 0) & (aid_vec < _aid_sentinel)
+            vm_col = valid_id.unsqueeze(-1)
+            u_m = torch.where(vm_col, u_n, torch.zeros_like(u_n))
+            v_m = torch.where(vm_col, v_n, torch.zeros_like(v_n))
+            v_raw_m = torch.where(vm_col, v, torch.zeros_like(v))
+            has_valid = valid_id.any()
+            n_eff = valid_id.to(dtype=calc_dtype).sum().clamp_min(1.0)
+        else:
+            valid_id = None
+            u_m = u_n
+            v_m = v_n
+            v_raw_m = v
+            has_valid = torch.ones((), device=device, dtype=torch.bool)
+            n_eff = torch.full((), float(max(n_rows, 1)), device=device, dtype=calc_dtype)
+
+        elig_prev = st["eligibility"].to(device=device, dtype=calc_dtype)
         if self.use_homeostatic_bcm:
             r = self.plasticity_rank
             theta_prev = st.get("bcm_theta", torch.zeros((r,), device=device, dtype=calc_dtype)).to(
@@ -918,45 +965,50 @@ class ThreeFactorDopaminePlasticity(nn.Module):
             post_rate_prev = st.get(
                 "post_rate_ema", torch.ones((r,), device=device, dtype=calc_dtype)
             ).to(device=device, dtype=calc_dtype)
+            pend_prev = st.get("pending_post_rate_ema", post_rate_prev).to(
+                device=device, dtype=calc_dtype
+            )
 
             # Umbral deslizante BCM estrictamente causal t-1 (desacoplado, compile-safe!)
             v_eff_post = v_n - theta_prev.unsqueeze(0)
-            hebb_outer = (u_n.T @ v_eff_post) / n_assets
+            v_eff_m = (
+                torch.where(valid_id.unsqueeze(-1), v_eff_post, torch.zeros_like(v_eff_post))
+                if valid_id is not None
+                else v_eff_post
+            )
+            hebb_outer = (u_m.T @ v_eff_m) / n_eff
             hebb_clip = torch.clamp(hebb_outer, min=-self.huber_delta, max=self.huber_delta)
 
             dec = self.eligibility_decay
-            st["eligibility"] = (
-                dec * st["eligibility"].to(device=device, dtype=calc_dtype)
-                + (1.0 - dec) * hebb_clip
-            )
+            elig_cand = dec * elig_prev + (1.0 - dec) * hebb_clip
+            st["eligibility"] = torch.where(has_valid, elig_cand, elig_prev)
             w_tag_new = self.tag_decay * w_tag_prev + (1.0 - self.tag_decay) * hebb_clip
             tag_frob = torch.linalg.matrix_norm(w_tag_new, ord="fro")
             tag_scale = torch.clamp(self.pt1_w_max / tag_frob.clamp_min(1e-6), max=1.0)
-            st["w_tag"] = w_tag_new * tag_scale
+            st["w_tag"] = torch.where(has_valid, w_tag_new * tag_scale, w_tag_prev)
 
-            v_mean_t = v_n.mean(dim=0)
-            theta_next = torch.where(
+            v_mean_t = v_m.sum(dim=0) / n_eff
+            theta_cand = torch.where(
                 bcm_init,
                 self.bcm_decay * theta_prev + (1.0 - self.bcm_decay) * v_mean_t,
                 v_mean_t,
             )
-            st["bcm_theta"] = theta_next.detach()
-            st["bcm_initialized"] = torch.ones((), device=device, dtype=torch.bool)
-            cur_post_rms = torch.sqrt(v.pow(2).mean(dim=0) + 1e-6)
-            st["pending_post_rate_ema"] = (0.98 * post_rate_prev + 0.02 * cur_post_rms).detach()
+            st["bcm_theta"] = torch.where(has_valid, theta_cand, theta_prev).detach()
+            st["bcm_initialized"] = bcm_init | has_valid
+            cur_post_rms = torch.sqrt(v_raw_m.pow(2).sum(dim=0) / n_eff + 1e-6)
+            pend_cand = (0.98 * post_rate_prev + 0.02 * cur_post_rms).detach()
+            st["pending_post_rate_ema"] = torch.where(has_valid, pend_cand, pend_prev).detach()
             st["post_rate_ema"] = post_rate_prev
-            st["last_pre"] = u_n
-            st["last_post"] = v_eff_post
+            st["last_pre"] = u_m
+            st["last_post"] = v_eff_m
         else:
-            hebb_outer = (u_n.T @ v_n) / n_assets  # [R, R], invariante por permutación en N!
+            hebb_outer = (u_m.T @ v_m) / n_eff  # [R, R], invariante por permutación en N!
             hebb_clip = torch.clamp(hebb_outer, min=-self.huber_delta, max=self.huber_delta)
             dec = self.eligibility_decay
-            st["eligibility"] = (
-                dec * st["eligibility"].to(device=device, dtype=calc_dtype)
-                + (1.0 - dec) * hebb_clip
-            )
-            st["last_pre"] = u_n
-            st["last_post"] = v_n
+            elig_cand = dec * elig_prev + (1.0 - dec) * hebb_clip
+            st["eligibility"] = torch.where(has_valid, elig_cand, elig_prev)
+            st["last_pre"] = u_m
+            st["last_post"] = v_m
 
         if asset_ids is not None and asset_ids.numel() == u_n.shape[0]:
             st["last_asset_ids"] = (
@@ -983,23 +1035,56 @@ class ThreeFactorDopaminePlasticity(nn.Module):
         elig = st["eligibility"].to(device=device, dtype=calc_dtype)
         baseline = st["rpe_baseline"].to(device=device, dtype=calc_dtype)
 
-        # 1) Señal dopaminérgica RPE = recompensa madura - expectativa (inmune a NaN/Inf!)
+        # 1) Señal dopaminérgica RPE = recompensa madura - expectativa (inmune a NaN/Inf y pad=-1!)
+        _aid_sent_c = (1 << 62) - 1
+        _eff_ids_c = asset_ids if asset_ids is not None else st.get("last_asset_ids")
+        _has_reward_valid = torch.ones((), device=device, dtype=torch.bool)
         if matured_ic is not None:
             ic_raw = matured_ic.detach().to(device=device, dtype=calc_dtype)
             ic_fin = torch.isfinite(ic_raw)
+            if (
+                isinstance(_eff_ids_c, torch.Tensor)
+                and _eff_ids_c.numel() > 0
+                and ic_raw.ndim >= 1
+                and int(ic_raw.shape[0]) == int(_eff_ids_c.numel())
+            ):
+                _vid = _eff_ids_c.detach().to(device=device, dtype=torch.long).reshape(-1)
+                _vm = (_vid >= 0) & (_vid < _aid_sent_c)
+                while _vm.ndim < ic_fin.ndim:
+                    _vm = _vm.unsqueeze(-1)
+                ic_fin = ic_fin & _vm
+                _has_reward_valid = ic_fin.any()
             ic_safe = torch.where(ic_fin, ic_raw, torch.zeros_like(ic_raw))
             reward_scalar = ic_safe.sum() / ic_fin.to(dtype=calc_dtype).sum().clamp_min(1.0)
         elif matured_rpe is not None:
             rpe_raw = matured_rpe.detach().to(device=device, dtype=calc_dtype)
             rpe_fin = torch.isfinite(rpe_raw)
+            if (
+                isinstance(_eff_ids_c, torch.Tensor)
+                and _eff_ids_c.numel() > 0
+                and rpe_raw.ndim >= 1
+                and int(rpe_raw.shape[0]) == int(_eff_ids_c.numel())
+            ):
+                _vid = _eff_ids_c.detach().to(device=device, dtype=torch.long).reshape(-1)
+                _vm = (_vid >= 0) & (_vid < _aid_sent_c)
+                while _vm.ndim < rpe_fin.ndim:
+                    _vm = _vm.unsqueeze(-1)
+                rpe_fin = rpe_fin & _vm
+                _has_reward_valid = rpe_fin.any()
             rpe_safe = torch.where(rpe_fin, rpe_raw, torch.zeros_like(rpe_raw))
             reward_scalar = rpe_safe.sum() / rpe_fin.to(dtype=calc_dtype).sum().clamp_min(1.0)
         else:
             reward_scalar = torch.zeros((), device=device, dtype=calc_dtype)
 
-        da_scalar = torch.tanh((reward_scalar - baseline) * 5.0)
-        new_baseline = (
-            self.rpe_baseline_decay * baseline + (1.0 - self.rpe_baseline_decay) * reward_scalar
+        da_scalar = torch.where(
+            _has_reward_valid,
+            torch.tanh((reward_scalar - baseline) * 5.0),
+            torch.zeros_like(baseline),
+        )
+        new_baseline = torch.where(
+            _has_reward_valid,
+            self.rpe_baseline_decay * baseline + (1.0 - self.rpe_baseline_decay) * reward_scalar,
+            baseline,
         )
 
         # 2) Término de 3 factores: etiqueta sináptica W_tag (v2) o elegibilidad (v1) + asset_ids
@@ -1019,7 +1104,10 @@ class ThreeFactorDopaminePlasticity(nn.Module):
             and last_ids_raw.numel() > 0
         )
         if use_id_align:
-            assert matured_rpe is not None and asset_ids is not None and last_ids_raw is not None
+            if matured_rpe is None or asset_ids is None or last_ids_raw is None:
+                raise RuntimeError(
+                    "use_id_align requires non-None matured_rpe, asset_ids, last_ids"
+                )
             l_ids = last_ids_raw.to(device=device, dtype=torch.long).reshape(-1)
             order = torch.argsort(l_ids)
             sorted_l_ids = l_ids[order]
@@ -1029,7 +1117,10 @@ class ThreeFactorDopaminePlasticity(nn.Module):
             cur_ids = asset_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
             pos = torch.searchsorted(sorted_l_ids, cur_ids)
             safe_pos = pos.clamp_max(sorted_l_ids.shape[0] - 1)
-            matched = (pos < sorted_l_ids.shape[0]) & (sorted_l_ids[safe_pos] == cur_ids)
+            # F-04: Never match negative padding sentinels (e.g. PADDING_ASSET_UID = -1)!
+            _sentinel_id = (1 << 62) - 1
+            cur_real = (cur_ids >= 0) & (cur_ids < _sentinel_id)
+            matched = cur_real & (pos < sorted_l_ids.shape[0]) & (sorted_l_ids[safe_pos] == cur_ids)
 
             rpe_in = matured_rpe.detach().to(device=device, dtype=calc_dtype).reshape(-1)
             valid_mask = matched & torch.isfinite(rpe_in)
@@ -2568,6 +2659,11 @@ class StandaloneHolographicBrainModel(nn.Module):
         mask = batch.get("modality_mask")
         if mask is None:
             mask_bool = torch.ones((n_assets, 5), device=device, dtype=torch.bool)
+        elif mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            # F-10: Preserve STALE_PIT == 0 for signed-int tri-state EraTag masks {-1, 0, +1}
+            m_i = mask.to(device=device)
+            is_tri = (m_i < 0).any()
+            mask_bool = torch.where(is_tri, m_i >= 0, m_i > 0)
         else:
             mask_bool = mask.to(device=device) > 0.5
         mask_t = mask_bool.to(dtype=dtype)
@@ -2627,6 +2723,7 @@ class StandaloneHolographicBrainModel(nn.Module):
         exposures: torch.Tensor | None = None,
         ood_energy: torch.Tensor | None = None,
         horizon_mask: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Energía estructural verificable en `t` por activo `[N]` respetando `horizon_mask`."""
         ret = pred["pred_return"]
@@ -2684,14 +2781,58 @@ class StandaloneHolographicBrainModel(nn.Module):
             e_cdf = cross_viol + vol_err_h.mean(dim=-1)
 
         a0 = alpha_c[:, 0]
-        mean_pen = a0.mean().pow(2).expand(n_assets)
-        if exposures is not None and exposures.shape[-1] > 0 and n_assets > 1:
-            b = exposures.to(device=device, dtype=calc_dtype)
-            b_c = b - b.mean(dim=0, keepdim=True)
-            b_n = b_c / b_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
-            fac_pen = ((b_n.T @ a0) / float(n_assets)).pow(2).mean().expand(n_assets)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, vp, ps = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            a64 = torch.where(
+                vp,
+                a0.to(dtype=torch.float64),
+                torch.zeros(n_assets, device=device, dtype=torch.float64),
+            )
+            cnt_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            sum_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            cnt_b.scatter_add_(0, ps, vp.to(dtype=torch.float64))
+            sum_b.scatter_add_(0, ps, a64)
+            mean_pen_b = (sum_b / cnt_b.clamp_min(1.0)).pow(2)
+            mean_pen = torch.where(vp, mean_pen_b[ps], torch.zeros_like(a64)).to(dtype=calc_dtype)
+            if exposures is not None and exposures.shape[-1] > 0 and n_assets > 1:
+                k_f = int(exposures.shape[-1])
+                b64 = torch.where(
+                    vp.unsqueeze(-1),
+                    exposures.to(device=device, dtype=torch.float64),
+                    torch.zeros((n_assets, k_f), device=device, dtype=torch.float64),
+                )
+                idx_k = ps.unsqueeze(-1).expand(n_assets, k_f)
+                bsum = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bsum.scatter_add_(0, idx_k, b64)
+                bc = torch.where(
+                    vp.unsqueeze(-1),
+                    b64 - (bsum / cnt_b.clamp_min(1.0).unsqueeze(-1))[ps],
+                    torch.zeros_like(b64),
+                )
+                bssq = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bssq.scatter_add_(0, idx_k, bc * bc)
+                bsd = torch.sqrt(bssq / cnt_b.clamp_min(1.0).unsqueeze(-1) + 1e-8)
+                bn = torch.where(vp.unsqueeze(-1), bc / bsd[ps], torch.zeros_like(bc))
+                proj_b = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                proj_b.scatter_add_(0, idx_k, bn * a64.unsqueeze(-1))
+                proj_b = proj_b / cnt_b.clamp_min(1.0).unsqueeze(-1)
+                fpen_b = torch.where(
+                    cnt_b > 1.5, proj_b.pow(2).mean(dim=-1), torch.zeros_like(cnt_b)
+                )
+                fac_pen = torch.where(vp, fpen_b[ps], torch.zeros_like(a64)).to(dtype=calc_dtype)
+            else:
+                fac_pen = torch.zeros(n_assets, device=device, dtype=calc_dtype)
         else:
-            fac_pen = torch.zeros(n_assets, device=device, dtype=calc_dtype)
+            mean_pen = a0.mean().pow(2).expand(n_assets)
+            if exposures is not None and exposures.shape[-1] > 0 and n_assets > 1:
+                b = exposures.to(device=device, dtype=calc_dtype)
+                b_c = b - b.mean(dim=0, keepdim=True)
+                b_n = b_c / torch.sqrt(b_c.pow(2).mean(dim=0, keepdim=True) + 1e-8)
+                fac_pen = ((b_n.T @ a0) / float(n_assets)).pow(2).mean().expand(n_assets)
+            else:
+                fac_pen = torch.zeros(n_assets, device=device, dtype=calc_dtype)
 
         e_ood = (
             ood_energy.to(device=device, dtype=calc_dtype).clamp_min(0.0) * (a0**2)
@@ -2764,6 +2905,10 @@ class StandaloneHolographicBrainModel(nn.Module):
             v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, batch)
             if v15_active and v15_fm8_ids is not None:
                 v15_context = with_v15_context_fm8(v15_context, v15_fm8_ids)
+        elif isinstance(batch.get("fm8_partition_ids"), torch.Tensor):
+            v15_fm8_ids = batch["fm8_partition_ids"]
+        elif isinstance(batch.get("fm8_partition_id"), torch.Tensor):
+            v15_fm8_ids = batch["fm8_partition_id"]
         st: dict[str, object] = {} if state is None else dict(state)
         if v15_fm8_ids is not None:
             mod_tokens, mod_mask = self._encode_modalities(batch, fm8_partition_ids=v15_fm8_ids)
@@ -2910,10 +3055,20 @@ class StandaloneHolographicBrainModel(nn.Module):
 
         # 7) Codificación Predictiva Contractiva (1..max_cycles) + reutilización exacta de `head`
         cached_pc = self.pc_cycle.compute_spectral_weights(update_buffers=False)
+        if v15_fm8_ids is not None:
+            from .model import _FM8BoundHeadProxy
+
+            head_eff: nn.Module = _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+        else:
+            head_eff = self.head
         h = x0
-        pred_cur = self.head(x0, exposures=exposures)
+        pred_cur = head_eff(x0, exposures=exposures)
         best_energy = self._structural_energy(
-            pred_cur, exposures=exposures, ood_energy=ood_energy, horizon_mask=horizon_mask
+            pred_cur,
+            exposures=exposures,
+            ood_energy=ood_energy,
+            horizon_mask=horizon_mask,
+            fm8_partition_ids=v15_fm8_ids,
         ).detach()
 
         placebo_bank: torch.Tensor | None = None
@@ -2967,9 +3122,13 @@ class StandaloneHolographicBrainModel(nn.Module):
                 raw_err = pc_err.detach().to(dtype=calc_dtype) * pi_inv_det
                 pc_sq_err_list.append(raw_err.pow(2).mean(dim=0))
 
-            pred_cand = self.head(h_cand, exposures=exposures)
+            pred_cand = head_eff(h_cand, exposures=exposures)
             e_cand = self._structural_energy(
-                pred_cand, exposures=exposures, ood_energy=ood_energy, horizon_mask=horizon_mask
+                pred_cand,
+                exposures=exposures,
+                ood_energy=ood_energy,
+                horizon_mask=horizon_mask,
+                fm8_partition_ids=v15_fm8_ids,
             )
             worsened = F.relu(e_cand - best_energy)
             accept_k = torch.exp(-c.monotonic_penalty * worsened)
@@ -2998,17 +3157,51 @@ class StandaloneHolographicBrainModel(nn.Module):
                     if not isinstance(v_cand, torch.Tensor):
                         v_cand = cyc.get("vol_pred")
                     v_step = v_cand.detach() if isinstance(v_cand, torch.Tensor) else None
-                p_out = self.polar_alpha_head(cyc["alpha"], vol=v_step)
+                p_out = self.polar_alpha_head(
+                    cyc["alpha"], vol=v_step, fm8_partition_ids=v15_fm8_ids
+                )
+                a_cal_eff = p_out["alpha_cal"]
+                a_cal_cal = p_out["alpha_cal_for_cal"]
+                a_cal_pp = p_out["alpha_cal_for_pplus"]
+                if (
+                    bool(getattr(self.head, "neutralize_alpha_in_forward", False))
+                    and exposures is not None
+                    and exposures.ndim == 2
+                    and int(exposures.shape[0]) == n_assets
+                    and int(exposures.shape[-1]) > 0
+                    and n_assets > 2
+                ):
+                    from .dfl_net_sharpe_loss_v12_7 import differentiable_factor_neutralize_fp32
+
+                    exp_p = torch.where(
+                        torch.isfinite(exposures), exposures, torch.zeros_like(exposures)
+                    ).to(device=device, dtype=torch.float32)
+                    if v15_fm8_ids is not None:
+                        from .granular_heads import _fm8_factor_neutralize_zero_sync
+
+                        a_cal_eff = _fm8_factor_neutralize_zero_sync(a_cal_eff, exp_p, v15_fm8_ids)
+                        a_cal_cal = _fm8_factor_neutralize_zero_sync(a_cal_cal, exp_p, v15_fm8_ids)
+                        a_cal_pp = _fm8_factor_neutralize_zero_sync(a_cal_pp, exp_p, v15_fm8_ids)
+                    else:
+                        a_cal_eff = differentiable_factor_neutralize_fp32(
+                            a_cal_eff.float(), exp_p
+                        ).to(dtype=a_cal_eff.dtype)
+                        a_cal_cal = differentiable_factor_neutralize_fp32(
+                            a_cal_cal.float(), exp_p
+                        ).to(dtype=a_cal_cal.dtype)
+                        a_cal_pp = differentiable_factor_neutralize_fp32(
+                            a_cal_pp.float(), exp_p
+                        ).to(dtype=a_cal_pp.dtype)
                 cyc_new = dict(cyc)
                 cyc_new["alpha_raw"] = cyc["alpha"]
                 cyc_new["alpha_u"] = p_out["u"]
-                cyc_new["alpha_cal"] = p_out["alpha_cal"]
-                cyc_new["alpha_cal_for_cal"] = p_out["alpha_cal_for_cal"]
-                cyc_new["alpha_cal_for_pplus"] = p_out["alpha_cal_for_pplus"]
-                cyc_new["alpha"] = p_out["alpha_cal"]
+                cyc_new["alpha_cal"] = a_cal_eff
+                cyc_new["alpha_cal_for_cal"] = a_cal_cal
+                cyc_new["alpha_cal_for_pplus"] = a_cal_pp
+                cyc_new["alpha"] = a_cal_eff
                 # #233 P0-1: Pure calibrated zero-mean alpha (no untrained factor_return noise!)
-                cyc_new["factor_return"] = torch.zeros_like(p_out["alpha_cal"])
-                cyc_new["pred_return"] = p_out["alpha_cal"]
+                cyc_new["factor_return"] = torch.zeros_like(a_cal_eff)
+                cyc_new["pred_return"] = a_cal_eff
                 polar_cycles.append(cyc_new)
             cycle_outputs = polar_cycles
 

@@ -30,7 +30,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn.functional as F
@@ -383,6 +383,111 @@ def fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
     return normed * w64
 
 
+def _compute_default_horizon_scales(
+    n_horizons: int,
+    *,
+    ref_sigma: float = 0.015,
+    floor: float = 1e-4,
+) -> tuple[float, ...]:
+    """Deterministic ``F_t``-measurable horizon prior ``max(ref_sigma * sqrt(s_h), floor)``."""
+    sess = (
+        HORIZON_12_SESSION_EQUIVALENTS
+        if int(n_horizons) == NUM_CANONICAL_12_HORIZONS
+        else HORIZON_SESSION_EQUIVALENTS
+    )
+    return tuple(max(float(ref_sigma) * math.sqrt(float(sh)), float(floor)) for sh in sess)
+
+
+def _resolve_horizon_scales_tensor(
+    horizon_scales: Tensor | tuple[float, ...] | None,
+    *,
+    n_horizons: int,
+    device: torch.device,
+    floor: float = 1e-4,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
+) -> Tensor | None:
+    """Validate and convert optional ``F_t``-measurable per-horizon scales to FP64 ``(H,)``."""
+    if horizon_scales is None:
+        return None
+    from mars_titan.v15.families.dataset_era_adapter import (
+        _assert_float_ieee_tensor,
+        _record_or_raise_device_flag,
+    )
+
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)):
+        raise TypeError(f"horizon_scale_floor must be a finite positive float, got {floor!r}")
+    floor_f = float(floor)
+    if not math.isfinite(floor_f) or floor_f <= 0.0:
+        raise ValueError(f"horizon_scale_floor must be finite > 0, got {floor!r}")
+
+    if isinstance(horizon_scales, Tensor):
+        s_t = _assert_float_ieee_tensor(horizon_scales, "horizon_scales").to(
+            device=device, dtype=torch.float64
+        )
+        if s_t.ndim < 1 or int(s_t.shape[-1]) != int(n_horizons):
+            raise ValueError(
+                f"horizon_scales trailing dim {tuple(s_t.shape)} != "
+                f"expected n_horizons={n_horizons}"
+            )
+        _record_or_raise_device_flag(
+            (~torch.isfinite(s_t) | (s_t <= 0.0)).any(),
+            "horizon_scales must be strictly positive and finite",
+            out_err_flag=out_err_flag,
+            bit=4,
+            check_finite=check_finite,
+        )
+        return torch.where(
+            torch.isfinite(s_t) & (s_t > 0.0), s_t, torch.full_like(s_t, floor_f)
+        ).clamp(min=floor_f)
+    vals = tuple(horizon_scales)
+    if len(vals) != int(n_horizons):
+        raise ValueError(f"horizon_scales length {len(vals)} != expected n_horizons={n_horizons}")
+    cleaned: list[float] = []
+    for v in vals:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError(f"horizon_scales entries must be positive finite floats, got {v!r}")
+        vf = float(v)
+        if not math.isfinite(vf) or vf <= 0.0:
+            raise ValueError(
+                f"horizon_scales entries must be strictly positive and finite, got {v!r}"
+            )
+        cleaned.append(max(vf, floor_f))
+    return torch.tensor(cleaned, device=device, dtype=torch.float64)
+
+
+class _SmoothRecoveryClampSTE(torch.autograd.Function):
+    """Exact hard ``[0, 1]`` forward clamp with leaky straight-through backward (``FIX-05``).
+
+    Preserves exact ``0.0`` (total bankruptcy) and ``1.0`` (``eps_ruin``) forward endpoints while
+    eliminating dead-cell zero-gradient saturation outside ``[0, 1]`` during training.
+    """
+
+    @staticmethod
+    def forward(ctx, raw: Tensor, leak: float) -> Tensor:  # type: ignore[override]
+        in_band = (raw >= 0.0) & (raw <= 1.0)
+        ctx.save_for_backward(in_band)
+        ctx.leak = float(leak)
+        return torch.clamp(raw, min=0.0, max=1.0)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor) -> tuple[Tensor, None]:  # type: ignore[override]
+        (in_band,) = ctx.saved_tensors
+        scale = torch.where(
+            in_band,
+            torch.ones((), device=grad_out.device, dtype=grad_out.dtype),
+            torch.full((), ctx.leak, device=grad_out.device, dtype=grad_out.dtype),
+        )
+        return grad_out * scale, None
+
+
+def _branchless_masked_mean(elem: Tensor, mask_f64: Tensor) -> Tensor:
+    """Zero-sync masked mean returning exact ``0.0`` (with ``0.0`` grad) when ``mask`` is empty."""
+    denom = mask_f64.sum()
+    safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
+    return torch.where(denom > 0.0, (elem * mask_f64).sum() / safe_denom, (elem * 0.0).sum())
+
+
 # ---------------------------------------------------------------------------
 # Output Contract & Configuration
 # ---------------------------------------------------------------------------
@@ -403,19 +508,47 @@ class UnifiedHorizonHeadConfig:
     delta_scale: float = 0.02
     min_quantile_step: float = 1e-4
     delta_softcap: float = 20.0
+    # FIX-05 stability defaults (backward-compatible forward endpoints & all-ruin tests)
+    detach_abstain_input: bool = True
+    smooth_recovery_clamp: bool = True
+    smooth_recovery_leak: float = 0.25
+    # U-02 opt-in multi-horizon scale normalization & Gaussian gap init (False => 0.000e+00)
+    horizon_scale_norm: bool = False
+    horizon_scale_ref_sigma: float = 0.015
+    horizon_scale_floor: float = 1e-4
+    horizon_scales: tuple[float, ...] | None = None
+    use_gaussian_gap_init: bool = False
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.hidden_dim, bool)
-            or not isinstance(self.hidden_dim, int)
-            or self.hidden_dim < 4
+        for bname in (
+            "detach_abstain_input",
+            "smooth_recovery_clamp",
+            "horizon_scale_norm",
+            "use_gaussian_gap_init",
         ):
+            bval = getattr(self, bname)
+            if type(bval) is not bool:
+                raise TypeError(
+                    f"{bname} must be a strict bool, got {type(bval).__name__}: {bval!r}"
+                )
+        if isinstance(self.hidden_dim, bool):
             raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
-        if (
-            isinstance(self.n_horizons, bool)
-            or not isinstance(self.n_horizons, int)
-            or self.n_horizons not in SUPPORTED_HORIZON_COUNTS
-        ):
+        if type(self.hidden_dim) is not int:
+            raise TypeError(
+                f"hidden_dim must be exact int (no subclass), got {type(self.hidden_dim).__name__}"
+            )
+        if self.hidden_dim < 4:
+            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
+        if isinstance(self.n_horizons, bool):
+            raise ValueError(
+                f"UnifiedHorizonHead supports {SUPPORTED_HORIZON_COUNTS} canonical horizon slots, "
+                f"got n_horizons={self.n_horizons}"
+            )
+        if type(self.n_horizons) is not int:
+            raise TypeError(
+                f"n_horizons must be exact int (no subclass), got {type(self.n_horizons).__name__}"
+            )
+        if self.n_horizons not in SUPPORTED_HORIZON_COUNTS:
             raise ValueError(
                 f"UnifiedHorizonHead supports {SUPPORTED_HORIZON_COUNTS} canonical horizon slots, "
                 f"got n_horizons={self.n_horizons}"
@@ -427,6 +560,15 @@ class UnifiedHorizonHeadConfig:
             )
         if not math.isfinite(self.eps_ruin) or not (1e-12 <= self.eps_ruin < 0.1):
             raise ValueError(f"eps_ruin must be finite in [1e-12, 0.1), got {self.eps_ruin}")
+        if isinstance(self.smooth_recovery_leak, bool) or not isinstance(
+            self.smooth_recovery_leak, (int, float)
+        ):
+            raise TypeError(
+                f"smooth_recovery_leak must be float in (0, 1], got {self.smooth_recovery_leak!r}"
+            )
+        leak_f = float(self.smooth_recovery_leak)
+        if not math.isfinite(leak_f) or not (0.0 < leak_f <= 1.0):
+            raise ValueError(f"smooth_recovery_leak must be finite in (0, 1], got {leak_f!r}")
         for fname in (
             "log_return_bound",
             "delta_scale",
@@ -435,10 +577,32 @@ class UnifiedHorizonHeadConfig:
             "expm1_log_clamp",
             "vr_min",
             "vr_max",
+            "horizon_scale_ref_sigma",
+            "horizon_scale_floor",
         ):
-            val = float(getattr(self, fname))
+            raw_v = getattr(self, fname)
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                raise TypeError(f"{fname} must be a finite float > 0, got {raw_v!r}")
+            val = float(raw_v)
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{fname} must be finite and > 0, got {val!r}")
+        if self.horizon_scales is not None:
+            if not isinstance(self.horizon_scales, tuple) or len(self.horizon_scales) != int(
+                self.n_horizons
+            ):
+                raise ValueError(
+                    f"horizon_scales must be a tuple of length {self.n_horizons}, "
+                    f"got {self.horizon_scales!r}"
+                )
+            for s_v in self.horizon_scales:
+                if isinstance(s_v, bool) or not isinstance(s_v, (int, float)):
+                    raise TypeError(
+                        f"horizon_scales entries must be finite positive floats, got {s_v!r}"
+                    )
+                if not math.isfinite(float(s_v)) or float(s_v) <= 0.0:
+                    raise ValueError(
+                        f"horizon_scales entries must be finite positive floats, got {s_v!r}"
+                    )
         if float(self.log_return_bound) < 1e-6:
             raise ValueError(
                 f"log_return_bound ({self.log_return_bound}) too small for safe FP64/FP32 "
@@ -495,6 +659,7 @@ class UnifiedHorizonOutput:
     expm1_log_clamp: float = 10.0
     vr_min: float = 0.25
     vr_max: float = 4.0
+    horizon_scales: tuple[float, ...] | None = None
 
     @property
     def n_horizons(self) -> int:
@@ -748,6 +913,84 @@ class UnifiedHorizonHead(nn.Module):
             nn.init.constant_(self.ruin_head.bias, -5.3)
             nn.init.constant_(self.recovery_head.bias, -1.0)
             nn.init.constant_(self.abstain_head.bias, 0.0)
+            if self.config.use_gaussian_gap_init:
+                # U-02 opt-in: calibrate per-horizon initial quantile spacing to Gaussian gaps
+                scales = (
+                    self.config.horizon_scales
+                    if self.config.horizon_scales is not None
+                    else _compute_default_horizon_scales(
+                        self.n_horizons,
+                        ref_sigma=float(self.config.horizon_scale_ref_sigma),
+                        floor=float(self.config.horizon_scale_floor),
+                    )
+                )
+                width_scale = min(1.0, 128.0 / float(self.hidden_dim))
+                self.q_delta_lo_head.weight.mul_(width_scale)
+                self.q_delta_hi_head.weight.mul_(width_scale)
+                taus_t = torch.tensor(self.config.quantile_levels, dtype=torch.float64)
+                z_q = math.sqrt(2.0) * torch.erfinv(2.0 * taus_t - 1.0)
+                lo_gaps = (z_q[1 : self.n_lo + 1] - z_q[: self.n_lo]).flip(dims=[0])
+                hi_gaps = z_q[self.n_lo + 1 :] - z_q[self.n_lo : -1]
+                d_scale = float(self.config.delta_scale)
+                min_step = float(self.config.min_quantile_step)
+                cap = float(self.config.delta_softcap)
+
+                def _gap_to_raw_bias(target_gap: float) -> float:
+                    sp_tgt = max((target_gap - min_step) / d_scale, 1e-6)
+                    if sp_tgt > 20.0:
+                        inv_sp = sp_tgt + math.log(-math.expm1(-sp_tgt))
+                    else:
+                        inv_sp = math.log(max(math.expm1(sp_tgt), 1e-15))
+                    u = max(-0.98, min(0.98, inv_sp / cap))
+                    return cap * math.atanh(u)
+
+                lo_b = torch.empty((self.n_horizons, self.n_lo), dtype=torch.float32)
+                hi_b = torch.empty((self.n_horizons, self.n_hi), dtype=torch.float32)
+                for h_idx, s_h in enumerate(scales):
+                    for j in range(self.n_lo):
+                        lo_b[h_idx, j] = float(
+                            _gap_to_raw_bias(float(s_h) * float(lo_gaps[j].item()))
+                        )
+                    for j in range(self.n_hi):
+                        hi_b[h_idx, j] = float(
+                            _gap_to_raw_bias(float(s_h) * float(hi_gaps[j].item()))
+                        )
+                self.q_delta_lo_head.bias.copy_(
+                    lo_b.reshape(-1).to(self.q_delta_lo_head.bias.device)
+                )
+                self.q_delta_hi_head.bias.copy_(
+                    hi_b.reshape(-1).to(self.q_delta_hi_head.bias.device)
+                )
+
+    @staticmethod
+    def reconstruct_total_19q(
+        idio_quantiles_19: Tensor,
+        factor_loadings: Tensor,
+        factor_cov: Tensor,
+        *,
+        factor_mean: Tensor | None = None,
+        valid_mask: Tensor | None = None,
+        era_tag: Tensor | None = None,
+        fm8_partition_id: Tensor | None = None,
+        method: Literal["exact_convolution", "gaussian_variance_add"] = "exact_convolution",
+        check_finite: bool = True,
+    ) -> Tensor:
+        """Certified ``FE-4`` hook: reconstruct total-return 19Q quantiles from idio 19Q."""
+        from mars_titan.v15.kernels.triton_v15_fe_and_targets import (
+            reconstruct_total_19q_from_idio_fp64,
+        )
+
+        return reconstruct_total_19q_from_idio_fp64(
+            idio_quantiles_19,
+            factor_loadings,
+            factor_cov,
+            factor_mean=factor_mean,
+            valid_mask=valid_mask,
+            era_tag=era_tag,
+            fm8_partition_id=fm8_partition_id,
+            method=method,
+            check_finite=check_finite,
+        )
 
     def _assemble_branch_telescoped_mu(self, branch_inc_64: Tensor) -> Tensor:
         """Assemble additive log-space telescoped means along clock-consistent disjoint branches.
@@ -794,9 +1037,28 @@ class UnifiedHorizonHead(nn.Module):
 
         return torch.stack([s for s in slots if s is not None], dim=-1)
 
-    def forward(self, hidden: Tensor) -> UnifiedHorizonOutput:
-        """Decode all 10 horizons & 19 strictly non-crossing quantiles from ``hidden (..., D)``."""
-        from mars_titan.v15.families.dataset_era_adapter import _assert_no_autocast_active
+    def forward(
+        self,
+        hidden: Tensor,
+        *,
+        factor_loadings: Tensor | None = None,
+        factor_cov: Tensor | None = None,
+        factor_mean: Tensor | None = None,
+        fm8_partition_id: Tensor | None = None,
+        factor_valid_mask: Tensor | None = None,
+        factor_reconstruct_method: Literal[
+            "exact_convolution", "gaussian_variance_add"
+        ] = "exact_convolution",
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> UnifiedHorizonOutput:
+        """Decode 10/12 horizons & 19 strictly non-crossing quantiles from ``hidden (..., D)``."""
+        from mars_titan.v15.families.dataset_era_adapter import (
+            _assert_no_autocast_active,
+            _is_cuda_capturing,
+            _record_or_raise_device_flag,
+            attach_strict_fp32_backward_guard,
+        )
 
         _assert_no_autocast_active("UnifiedHorizonHead.forward")
         if hidden.dtype not in (torch.float32, torch.float64):
@@ -807,14 +1069,24 @@ class UnifiedHorizonHead(nn.Module):
             raise ValueError(
                 f"hidden must have shape (..., {self.hidden_dim}), got {tuple(hidden.shape)}"
             )
-        if not bool(torch.isfinite(hidden).all().item()):
-            raise ValueError("NON-FINITE hidden tensor passed to UnifiedHorizonHead")
+        _record_or_raise_device_flag(
+            ~torch.isfinite(hidden).all(),
+            "NON-FINITE hidden tensor passed to UnifiedHorizonHead",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=check_finite,
+        )
+        hidden_safe = (
+            torch.where(torch.isfinite(hidden), hidden, torch.zeros_like(hidden))
+            if out_err_flag is not None or check_finite is False
+            else hidden
+        )
 
-        orig_dtype = hidden.dtype
-        prefix_shape = hidden.shape[:-1]
+        orig_dtype = hidden_safe.dtype
+        prefix_shape = hidden_safe.shape[:-1]
 
         # Overflow-safe FP64 RMSNorm followed by FP32 linear projections
-        h_norm_32 = fp64_safe_rmsnorm(hidden, self.in_norm_weight).to(dtype=torch.float32)
+        h_norm_32 = fp64_safe_rmsnorm(hidden_safe, self.in_norm_weight).to(dtype=torch.float32)
 
         # Smoothly bounded median & increments in FP64 so extreme tail inputs never overflow
         bound = float(self.config.log_return_bound)
@@ -846,10 +1118,34 @@ class UnifiedHorizonHead(nn.Module):
         hi_cum_64 = torch.cumsum(d_hi_64, dim=-1)
         q_lo_64 = med_64.unsqueeze(-1) - lo_cum_64
         q_hi_64 = med_64.unsqueeze(-1) + hi_cum_64
-        quantiles_64 = torch.cat([q_lo_64, med_64.unsqueeze(-1), q_hi_64], dim=-1)  # (..., 10, 19)
+        quantiles_64 = torch.cat([q_lo_64, med_64.unsqueeze(-1), q_hi_64], dim=-1)  # (..., H, 19)
+
+        # Optional FE-4 idiosyncratic -> total-return 19Q convolution hook (None => 0.000e+00)
+        if (factor_loadings is None) ^ (factor_cov is None):
+            raise ValueError(
+                "factor_loadings and factor_cov must either both be provided or both be None"
+            )
+        if factor_loadings is not None and factor_cov is not None:
+            eff_cf = (
+                (not _is_cuda_capturing(hidden_safe.device))
+                if check_finite is None
+                else bool(check_finite)
+            )
+            if out_err_flag is not None:
+                eff_cf = False
+            quantiles_64 = self.reconstruct_total_19q(
+                quantiles_64,
+                factor_loadings,
+                factor_cov,
+                factor_mean=factor_mean,
+                valid_mask=factor_valid_mask,
+                fm8_partition_id=fm8_partition_id,
+                method=factor_reconstruct_method,
+                check_finite=eff_cf,
+            ).to(dtype=torch.float64)
 
         # Quadrature survival mean in log space
-        w_quad = self.quad_weights_fp64.to(device=hidden.device)
+        w_quad = self.quad_weights_fp64.to(device=hidden_safe.device)
         mu_log_quad_64 = (quantiles_64 * w_quad).sum(dim=-1)
 
         # Direct branch log-increments and additive telescoped log-means
@@ -867,14 +1163,24 @@ class UnifiedHorizonHead(nn.Module):
 
         # Endpoint-capable stretched sigmoid in [0.0, eps_ruin]: reaches EXACT 0.0 for total
         # bankruptcy (rec_logits <= -2.4) and EXACT eps_ruin for max residual recovery (P1-16).
+        # Under FIX-05, training uses a smooth leaky straight-through backward outside [0, 1] so
+        # forward endpoints stay exact while dead-cell gradient starvation drops to 0%.
         rec_logits_64 = logit_cap * torch.tanh(
             self.recovery_head(h_norm_32).to(dtype=torch.float64) / logit_cap
         )
-        rec_unit_64 = torch.clamp(1.2 * torch.sigmoid(rec_logits_64) - 0.1, min=0.0, max=1.0)
+        rec_raw_64 = 1.2 * torch.sigmoid(rec_logits_64) - 0.1
+        if self.training and self.config.smooth_recovery_clamp:
+            rec_unit_64 = _SmoothRecoveryClampSTE.apply(
+                rec_raw_64, float(self.config.smooth_recovery_leak)
+            )
+        else:
+            rec_unit_64 = torch.clamp(rec_raw_64, min=0.0, max=1.0)
         ruin_rec_64 = float(self.config.eps_ruin) * rec_unit_64
 
+        # FIX-05: detach shared trunk h_norm_32 before abstain_head to eliminate trunk grad leak
+        h_abst_32 = h_norm_32.detach() if self.config.detach_abstain_input else h_norm_32
         abstain_logits_64 = logit_cap * torch.tanh(
-            self.abstain_head(h_norm_32).to(dtype=torch.float64) / logit_cap
+            self.abstain_head(h_abst_32).to(dtype=torch.float64) / logit_cap
         )
         p_abstain_64 = torch.sigmoid(abstain_logits_64)
         confidence_64 = 1.0 - p_abstain_64
@@ -888,18 +1194,37 @@ class UnifiedHorizonHead(nn.Module):
         e_surv_simple_64 = (torch.expm1(q_clamped_64) * w_quad).sum(dim=-1)
         expected_simple_64 = (1.0 - p_ruin_64) * e_surv_simple_64 + p_ruin_64 * (ruin_rec_64 - 1.0)
 
+        eff_h_scales: tuple[float, ...] | None = None
+        if self.config.horizon_scale_norm:
+            eff_h_scales = (
+                self.config.horizon_scales
+                if self.config.horizon_scales is not None
+                else _compute_default_horizon_scales(
+                    self.n_horizons,
+                    ref_sigma=float(self.config.horizon_scale_ref_sigma),
+                    floor=float(self.config.horizon_scale_floor),
+                )
+            )
+        elif self.config.horizon_scales is not None:
+            eff_h_scales = self.config.horizon_scales
+
+        def _guard(t: Tensor) -> Tensor:
+            return attach_strict_fp32_backward_guard(
+                t.to(dtype=orig_dtype), "UnifiedHorizonHead.forward"
+            )
+
         return UnifiedHorizonOutput(
-            quantiles_log=quantiles_64.to(dtype=orig_dtype),
-            mu_log_quadrature=mu_log_quad_64.to(dtype=orig_dtype),
-            mu_log_telescoped=mu_log_tele_64.to(dtype=orig_dtype),
-            branch_log_increments=branch_inc_64.to(dtype=orig_dtype),
-            expected_simple_return=expected_simple_64.to(dtype=orig_dtype),
-            p_ruin=p_ruin_64.to(dtype=orig_dtype),
-            ruin_logits=ruin_logits_64.to(dtype=orig_dtype),
-            ruin_recovery_factor=ruin_rec_64.to(dtype=orig_dtype),
-            p_abstain=p_abstain_64.to(dtype=orig_dtype),
-            abstain_logits=abstain_logits_64.to(dtype=orig_dtype),
-            confidence=confidence_64.to(dtype=orig_dtype),
+            quantiles_log=_guard(quantiles_64),
+            mu_log_quadrature=_guard(mu_log_quad_64),
+            mu_log_telescoped=_guard(mu_log_tele_64),
+            branch_log_increments=_guard(branch_inc_64),
+            expected_simple_return=_guard(expected_simple_64),
+            p_ruin=_guard(p_ruin_64),
+            ruin_logits=_guard(ruin_logits_64),
+            ruin_recovery_factor=_guard(ruin_rec_64),
+            p_abstain=_guard(p_abstain_64),
+            abstain_logits=_guard(abstain_logits_64),
+            confidence=_guard(confidence_64),
             horizon_names=self.horizon_names,
             horizon_ids=self.horizon_ids,
             horizon_slots_12=self.horizon_slots_12,
@@ -908,6 +1233,7 @@ class UnifiedHorizonHead(nn.Module):
             expm1_log_clamp=float(self.config.expm1_log_clamp),
             vr_min=float(self.config.vr_min),
             vr_max=float(self.config.vr_max),
+            horizon_scales=eff_h_scales,
         )
 
 
@@ -937,11 +1263,16 @@ def pinball_loss_fp64(
     *,
     mask_log: Tensor | None = None,
     quantile_levels: tuple[float, ...] = CANONICAL_QUANTILE_LEVELS,
+    horizon_scales: Tensor | tuple[float, ...] | None = None,
+    horizon_scale_floor: float = 1e-4,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
 ) -> Tensor:
     """Strictly proper 19-quantile pinball loss computed in FP64 with safe empty-mask guard."""
     from mars_titan.v15.families.dataset_era_adapter import (
         _assert_float_ieee_tensor,
         _assert_no_autocast_active,
+        _record_or_raise_device_flag,
     )
 
     _assert_no_autocast_active("pinball_loss_fp64")
@@ -962,18 +1293,158 @@ def pinball_loss_fp64(
         m64 = torch.ones_like(y64, dtype=torch.bool)
         y_safe = y64
 
-    if bool((m64 & ~torch.isfinite(y_safe)).any().item()):
-        raise ValueError("NON-FINITE active target_log passed to pinball_loss_fp64")
+    bad_y = (m64 & ~torch.isfinite(y_safe)).any()
+    _record_or_raise_device_flag(
+        bad_y,
+        "NON-FINITE active target_log passed to pinball_loss_fp64",
+        out_err_flag=out_err_flag,
+        bit=2,
+        check_finite=check_finite,
+    )
+    if out_err_flag is not None or check_finite is False:
+        y_safe = torch.where(torch.isfinite(y_safe), y_safe, torch.zeros_like(y_safe))
 
     taus = torch.tensor(quantile_levels, device=q64.device, dtype=torch.float64)
-    diff = y_safe.unsqueeze(-1) - q64  # (..., 10, 19)
-    pinball = torch.maximum(taus * diff, (taus - 1.0) * diff).mean(dim=-1)  # (..., 10)
+    diff = y_safe.unsqueeze(-1) - q64  # (..., H, 19)
+    pinball = torch.maximum(taus * diff, (taus - 1.0) * diff).mean(dim=-1)  # (..., H)
+    if horizon_scales is not None and pinball.ndim >= 1:
+        s_h = _resolve_horizon_scales_tensor(
+            horizon_scales,
+            n_horizons=int(pinball.shape[-1]),
+            device=q64.device,
+            floor=horizon_scale_floor,
+            check_finite=check_finite,
+            out_err_flag=out_err_flag,
+        )
+        if s_h is not None:
+            pinball = pinball / s_h
 
-    mf = m64.to(dtype=torch.float64)
-    denom = mf.sum()
-    if float(denom.item()) == 0.0:
-        return (pinball * 0.0).sum()
-    return (pinball * mf).sum() / denom
+    return _branchless_masked_mean(pinball, m64.to(dtype=torch.float64))
+
+
+def _crps_step_cdf_oq_fp64(atoms: Tensor, masses: Tensor, y_safe: Tensor) -> Tensor:
+    """Exact ``O(Q log Q)`` discrete energy score matching ``O(Q^2)`` forward AND subgradients.
+
+    Uses the exact tie-aware strict order-statistic identity:
+        ``0.5 * sum_{k,l} m_k m_l |a_k - a_l| = sum_k m_k * a_k * (F_{<}(a_k) - F_{>}(a_k))``
+    where ``F_{<}(a_k)`` sums masses of atoms strictly less than ``a_k`` and ``F_{>}(a_k)`` sums
+    masses strictly greater than ``a_k``. Both forward values AND backward subgradients w.r.t.
+    ``(atoms, masses, y_safe)`` match the naive ``O(Q^2)`` energy score even when all quantiles
+    collapse to a single point (no ``Q-1`` quantile zero-gradient starvation, ``#2695 P1-4``).
+    """
+    a_sorted, order = torch.sort(atoms, dim=-1)
+    m_sorted = torch.gather(masses, dim=-1, index=order)
+    a_det = a_sorted.detach().contiguous()
+    first_idx = torch.searchsorted(a_det, a_det, right=False)
+    last_idx = torch.searchsorted(a_det, a_det, right=True) - 1
+    c_inc = torch.cumsum(m_sorted, dim=-1)
+    c_exc = c_inc - m_sorted
+    total_m = c_inc[..., -1:]
+    f_strict_lt = torch.gather(c_exc, dim=-1, index=first_idx)
+    f_strict_gt = total_m - torch.gather(c_inc, dim=-1, index=last_idx)
+    term1 = (m_sorted * torch.abs(a_sorted - y_safe.unsqueeze(-1))).sum(dim=-1)
+    term2 = (m_sorted * a_sorted * (f_strict_lt - f_strict_gt)).sum(dim=-1)
+    return torch.clamp(term1 - term2, min=0.0)
+
+
+def _sqf_linear_seg_integral_fp64(
+    al: Tensor,
+    ar: Tensor,
+    fl: Tensor,
+    fr: Tensor,
+    y_exp: Tensor,
+) -> Tensor:
+    """Exact ``integral_{al}^{ar} (F(x) - 1[x >= y])^2 dx`` for linear ``F`` from ``fl`` to ``fr``.
+
+    On collapsed segments (``ar == al``), assigns exact endpoint ``u_y in {0, 0.5, 1}`` from
+    ``y`` vs ``0.5 * (al + ar)`` so every knot retains its exact non-zero linear subgradient.
+    """
+    span = ar - al
+    pos_span = span > 0.0
+    safe_span = torch.where(pos_span, span, torch.ones_like(span))
+    mid = 0.5 * (al + ar)
+    uy_deg = torch.where(
+        y_exp > mid,
+        torch.ones_like(span),
+        torch.where(y_exp < mid, torch.zeros_like(span), torch.full_like(span, 0.5)),
+    )
+    uy = torch.where(pos_span, torch.clamp((y_exp - al) / safe_span, 0.0, 1.0), uy_deg)
+    fm = fl + (fr - fl) * uy
+    int_lo = uy * (fl.pow(2) + fl * fm + fm.pow(2)) / 3.0
+    gm = fm - 1.0
+    gr = fr - 1.0
+    int_hi = (1.0 - uy) * (gm.pow(2) + gm * gr + gr.pow(2)) / 3.0
+    return span * (int_lo + int_hi)
+
+
+def _crps_sqf_linear_fp64(
+    x_ruin: Tensor,
+    x_surv: Tensor,
+    p_ruin: Tensor,
+    quantile_levels: tuple[float, ...],
+    y_safe: Tensor,
+) -> Tensor:
+    """Closed-form ``FP64`` CRPS for piecewise-linear surviving quantile function + ruin atom.
+
+    Splits every surviving segment ``[s_k, s_{k+1}]`` at the ruin atom ``a_0 = g_rec - 1`` so the
+    exact mixture CDF ``F_mix(x) = p_ruin * 1[x >= a_0] + (1 - p_ruin) * F_surv_sqf(x)`` is
+    integrated cleanly even when ``a_0`` crosses inside or above ``[s_0, s_{Q-1}]``, preserving
+    exact non-zero ``d(CRPS)/d(rec)`` AND avoiding collapsed-quantile zero-grad starvation
+    (``#2695 P1-4``).
+    """
+    dev = x_surv.device
+    taus = torch.tensor(quantile_levels, device=dev, dtype=torch.float64)
+    # Sort surviving knots safely without asymmetric torch.maximum zero-grad trapping
+    x_s, _ = torch.sort(x_surv, dim=-1)
+    p_e = p_ruin.unsqueeze(-1)
+    surv_w = 1.0 - p_e
+    a0 = x_ruin.squeeze(-1)
+    a0_e = a0.unsqueeze(-1)
+    s0 = x_s[..., 0]
+    s_last = x_s[..., -1]
+    y_exp = y_safe.unsqueeze(-1)
+
+    # Gap below s_0 when a_0 < s_0: constant CDF = p_ruin on [a_0, s_0]
+    lo_edge = torch.minimum(a0, s0)
+    ruin_lo_span = _sqf_linear_seg_integral_fp64(lo_edge, s0, p_ruin, p_ruin, y_safe)
+    # Gap above s_{Q-1} when a_0 > s_{Q-1}: constant CDF = 1 - p_ruin on [s_{Q-1}, a_0]
+    hi_edge = torch.maximum(a0, s_last)
+    surv_scalar = 1.0 - p_ruin
+    ruin_hi_span = _sqf_linear_seg_integral_fp64(s_last, hi_edge, surv_scalar, surv_scalar, y_safe)
+
+    # Split each surviving linear segment [al, ar] at a0_c = clamp(a0, al, ar):
+    # - left [al, a0_c] has x < a0: F_mix = (1 - p_ruin) * tau(x)
+    # - right [a0_c, ar] has x >= a0: F_mix = p_ruin + (1 - p_ruin) * tau(x)
+    al = x_s[..., :-1]
+    ar = x_s[..., 1:]
+    span = ar - al
+    pos_span = span > 0.0
+    safe_span = torch.where(pos_span, span, torch.ones_like(span))
+    tl = taus[:-1]
+    tr = taus[1:]
+    mid_s = 0.5 * (al + ar)
+    ua_deg = torch.where(
+        a0_e > mid_s,
+        torch.ones_like(span),
+        torch.where(a0_e < mid_s, torch.zeros_like(span), torch.full_like(span, 0.5)),
+    )
+    ua = torch.where(pos_span, torch.clamp((a0_e - al) / safe_span, 0.0, 1.0), ua_deg)
+    a0_c = torch.where(
+        a0_e <= al,
+        al,
+        torch.where(a0_e >= ar, ar, a0_e.expand_as(al)),
+    )
+    t_mid = tl + (tr - tl) * ua
+    left_int = _sqf_linear_seg_integral_fp64(al, a0_c, surv_w * tl, surv_w * t_mid, y_exp)
+    right_int = _sqf_linear_seg_integral_fp64(
+        a0_c, ar, p_e + surv_w * t_mid, p_e + surv_w * tr, y_exp
+    )
+    interior = (left_int + right_int).sum(dim=-1)
+
+    # Smooth symmetric tail distances outside [min(a0, s0), max(a0, s_{Q-1})]
+    tail_lo = torch.relu(lo_edge - y_safe)
+    tail_hi = torch.relu(y_safe - hi_edge)
+    return torch.clamp(tail_lo + ruin_lo_span + interior + ruin_hi_span + tail_hi, min=0.0)
 
 
 def crps_mix_loss_fp64(
@@ -985,6 +1456,12 @@ def crps_mix_loss_fp64(
     mask_valid: Tensor | None = None,
     quantile_levels: tuple[float, ...] = CANONICAL_QUANTILE_LEVELS,
     expm1_log_clamp: float = 10.0,
+    crps_mode: Literal["discrete_q2", "discrete_oq", "sqf_linear"] = "discrete_q2",
+    horizon_scales: Tensor | tuple[float, ...] | None = None,
+    horizon_scale_floor: float = 1e-4,
+    use_fused_kernel: bool | None = None,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
 ) -> Tensor:
     """Exact strictly proper discrete-continuous mixture ``CRPS_mix`` in FP64 (§17.4 B, §17.5.5).
 
@@ -992,78 +1469,167 @@ def crps_mix_loss_fp64(
         ``F_mix(x) = p_ruin*1[x >= g_rec-1] + (1-p_ruin)*sum_j omega_j*1[x >= expm1(q_j)]``
     using the exact closed-form energy score identity:
         ``CRPS(F_mix, y) = sum_k m_k |x_k - y| - 0.5 * sum_k sum_l m_k m_l |x_k - x_l| >= 0``.
+    Dispatches to the certified ``K3-CRPS-FZ0`` kernel (``fused_crps_mix_fz0_loss_fp32``)
+    on strict ``torch.float32`` CUDA inputs (or when ``use_fused_kernel=True``).
     """
     from mars_titan.v15.families.dataset_era_adapter import (
         _assert_float_ieee_tensor,
         _assert_no_autocast_active,
+        _is_cuda_capturing,
+        _record_or_raise_device_flag,
     )
 
     _assert_no_autocast_active("crps_mix_loss_fp64")
-    q64 = _assert_float_ieee_tensor(quantiles_log, "quantiles_log").to(dtype=torch.float64)
-    p64 = (
-        _assert_float_ieee_tensor(p_ruin, "p_ruin")
-        .to(device=q64.device, dtype=torch.float64)
-        .clamp(0.0, 1.0)
-    )
-    rec64 = _assert_float_ieee_tensor(ruin_recovery_factor, "ruin_recovery_factor").to(
-        device=q64.device, dtype=torch.float64
-    )
-    y64 = _assert_float_ieee_tensor(target_simple, "target_simple").to(
-        device=q64.device, dtype=torch.float64
-    )
+    if crps_mode not in ("discrete_q2", "discrete_oq", "sqf_linear"):
+        raise ValueError(
+            f"Unsupported crps_mode={crps_mode!r}; "
+            "expected 'discrete_q2', 'discrete_oq', or 'sqf_linear'"
+        )
+    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
+        raise TypeError(
+            f"use_fused_kernel must be bool or None, got {type(use_fused_kernel).__name__}"
+        )
 
-    expected_prefix = q64.shape[:-1]
+    q_in = _assert_float_ieee_tensor(quantiles_log, "quantiles_log")
+    p_in = _assert_float_ieee_tensor(p_ruin, "p_ruin")
+    rec_in = _assert_float_ieee_tensor(ruin_recovery_factor, "ruin_recovery_factor")
+    y_in = _assert_float_ieee_tensor(target_simple, "target_simple")
+
+    dev = q_in.device
+    expected_prefix = q_in.shape[:-1]
     if (
-        p64.shape != expected_prefix
-        or rec64.shape != expected_prefix
-        or y64.shape != expected_prefix
+        p_in.shape != expected_prefix
+        or rec_in.shape != expected_prefix
+        or y_in.shape != expected_prefix
     ):
         raise ValueError(
             f"Shape mismatch in crps_mix_loss_fp64: quantiles prefix={tuple(expected_prefix)}, "
-            f"p_ruin={tuple(p64.shape)}, rec={tuple(rec64.shape)}, target={tuple(y64.shape)}"
+            f"p_ruin={tuple(p_in.shape)}, rec={tuple(rec_in.shape)}, target={tuple(y_in.shape)}"
         )
 
     if mask_valid is not None:
-        m_bool = _validate_bool_mask(mask_valid, tuple(expected_prefix), "mask_valid", q64.device)
-        y_safe = torch.where(m_bool, y64, torch.zeros_like(y64))
+        m_bool = _validate_bool_mask(mask_valid, tuple(expected_prefix), "mask_valid", dev)
     else:
-        m_bool = torch.ones_like(y64, dtype=torch.bool)
-        y_safe = y64
+        m_bool = torch.ones(expected_prefix, device=dev, dtype=torch.bool)
 
-    if bool((m_bool & ~torch.isfinite(y_safe)).any().item()):
-        raise ValueError("NON-FINITE active target_simple passed to crps_mix_loss_fp64")
-
-    omega = torch.tensor(
-        compute_canonical_quadrature_weights(quantile_levels),
-        device=q64.device,
-        dtype=torch.float64,
+    y_dev = y_in.to(device=dev)
+    y_masked = torch.where(m_bool, y_dev, torch.zeros_like(y_dev))
+    bad_y = (m_bool & ~torch.isfinite(y_masked)).any()
+    _record_or_raise_device_flag(
+        bad_y,
+        "NON-FINITE active target_simple passed to crps_mix_loss_fp64",
+        out_err_flag=out_err_flag,
+        bit=2,
+        check_finite=check_finite,
     )
+    if out_err_flag is not None or check_finite is False:
+        y_masked = torch.where(torch.isfinite(y_masked), y_masked, torch.zeros_like(y_masked))
+
+    # K3-CRPS-FZ0 certified fused kernel wiring (strict FP32, 19Q, discrete_q2)
+    can_fuse = (
+        crps_mode == "discrete_q2"
+        and use_fused_kernel is not False
+        and (dev.type == "cuda" or use_fused_kernel is True)
+        and q_in.dtype == torch.float32
+        and p_in.dtype == torch.float32
+        and rec_in.dtype == torch.float32
+        and y_in.dtype == torch.float32
+        and q_in.ndim >= 1
+        and int(q_in.shape[-1]) == NUM_CANONICAL_QUANTILES
+        and len(quantile_levels) == NUM_CANONICAL_QUANTILES
+    )
+    if can_fuse:
+        from mars_titan.v15.kernels.triton_v15_decision_kernels import (
+            fused_crps_mix_fz0_loss_fp32,
+        )
+
+        eff_cf = (not _is_cuda_capturing(dev)) if check_finite is None else bool(check_finite)
+        if out_err_flag is not None:
+            eff_cf = False
+        p_32 = p_in.to(device=dev).clamp(0.0, 1.0)
+        rec_32 = rec_in.to(device=dev)
+        if horizon_scales is None:
+            return fused_crps_mix_fz0_loss_fp32(
+                q_in,
+                p_32,
+                rec_32,
+                y_masked,
+                mask_valid=m_bool,
+                quantile_levels=quantile_levels,
+                expm1_log_clamp=float(expm1_log_clamp),
+                fz0_weight=0.0,
+                reduction="mean",
+                check_finite=eff_cf,
+            ).to(dtype=torch.float64)
+        crps_elem_64 = fused_crps_mix_fz0_loss_fp32(
+            q_in,
+            p_32,
+            rec_32,
+            y_masked,
+            mask_valid=m_bool,
+            quantile_levels=quantile_levels,
+            expm1_log_clamp=float(expm1_log_clamp),
+            fz0_weight=0.0,
+            reduction="none",
+            check_finite=eff_cf,
+        ).to(dtype=torch.float64)
+        s_h = _resolve_horizon_scales_tensor(
+            horizon_scales,
+            n_horizons=int(crps_elem_64.shape[-1]),
+            device=dev,
+            floor=horizon_scale_floor,
+            check_finite=check_finite,
+            out_err_flag=out_err_flag,
+        )
+        if s_h is not None:
+            crps_elem_64 = crps_elem_64 / s_h
+        return _branchless_masked_mean(crps_elem_64, m_bool.to(dtype=torch.float64))
+
+    q64 = q_in.to(dtype=torch.float64)
+    p64 = p_in.to(device=dev, dtype=torch.float64).clamp(0.0, 1.0)
+    rec64 = rec_in.to(device=dev, dtype=torch.float64)
+    y_safe = y_masked.to(dtype=torch.float64)
 
     # Atom locations (20 atoms): ruin atom x_0 = g_rec - 1, plus 19 surviving simple-return atoms
-    x_ruin = (rec64 - 1.0).unsqueeze(-1)  # (..., 10, 1)
+    x_ruin = (rec64 - 1.0).unsqueeze(-1)  # (..., H, 1)
     x_surv = torch.expm1(
         torch.clamp(q64, min=-expm1_log_clamp, max=expm1_log_clamp)
-    )  # (..., 10, 19)
-    atoms = torch.cat([x_ruin, x_surv], dim=-1)  # (..., 10, 20)
+    )  # (..., H, 19)
 
-    # Atom probability masses summing identically to 1.0
-    m_ruin = p64.unsqueeze(-1)  # (..., 10, 1)
-    m_surv = (1.0 - p64).unsqueeze(-1) * omega  # (..., 10, 19)
-    masses = torch.cat([m_ruin, m_surv], dim=-1)  # (..., 10, 20)
+    if crps_mode == "sqf_linear":
+        crps = _crps_sqf_linear_fp64(x_ruin, x_surv, p64, quantile_levels, y_safe)
+    else:
+        omega = torch.tensor(
+            compute_canonical_quadrature_weights(quantile_levels),
+            device=dev,
+            dtype=torch.float64,
+        )
+        atoms = torch.cat([x_ruin, x_surv], dim=-1)  # (..., H, 20)
+        m_ruin = p64.unsqueeze(-1)  # (..., H, 1)
+        m_surv = (1.0 - p64).unsqueeze(-1) * omega  # (..., H, 19)
+        masses = torch.cat([m_ruin, m_surv], dim=-1)  # (..., H, 20)
+        if crps_mode == "discrete_oq":
+            crps = _crps_step_cdf_oq_fp64(atoms, masses, y_safe)
+        else:
+            term1 = (masses * torch.abs(atoms - y_safe.unsqueeze(-1))).sum(dim=-1)
+            pair_dist = torch.abs(atoms.unsqueeze(-1) - atoms.unsqueeze(-2))  # (..., H, 20, 20)
+            pair_mass = masses.unsqueeze(-1) * masses.unsqueeze(-2)
+            term2 = 0.5 * (pair_mass * pair_dist).sum(dim=(-1, -2))
+            crps = torch.clamp(term1 - term2, min=0.0)
 
-    # Smooth-zero abs via sqrt(d^2 + eps^2) - eps is unnecessary for exact CRPS except at exact 0
-    # where torch.abs subgradient = 0 is clean; clamp >= 0 guards against -1e-17 FP64 rounding.
-    term1 = (masses * torch.abs(atoms - y_safe.unsqueeze(-1))).sum(dim=-1)
-    pair_dist = torch.abs(atoms.unsqueeze(-1) - atoms.unsqueeze(-2))  # (..., 10, 20, 20)
-    pair_mass = masses.unsqueeze(-1) * masses.unsqueeze(-2)
-    term2 = 0.5 * (pair_mass * pair_dist).sum(dim=(-1, -2))
-    crps = torch.clamp(term1 - term2, min=0.0)
+    if horizon_scales is not None and crps.ndim >= 1:
+        s_h = _resolve_horizon_scales_tensor(
+            horizon_scales,
+            n_horizons=int(crps.shape[-1]),
+            device=dev,
+            floor=horizon_scale_floor,
+            check_finite=check_finite,
+            out_err_flag=out_err_flag,
+        )
+        if s_h is not None:
+            crps = crps / s_h
 
-    mf = m_bool.to(dtype=torch.float64)
-    denom = mf.sum()
-    if float(denom.item()) == 0.0:
-        return (crps * 0.0).sum()
-    return (crps * mf).sum() / denom
+    return _branchless_masked_mean(crps, m_bool.to(dtype=torch.float64))
 
 
 def telescoping_consistency_loss_fp64(
@@ -1111,11 +1677,7 @@ def telescoping_consistency_loss_fp64(
 
     if mask_log is not None:
         m_bool = _validate_bool_mask(mask_log, tuple(mu_q.shape), "mask_log", dev)
-        mf = m_bool.to(dtype=torch.float64)
-        denom = mf.sum()
-        reconcile_loss = (
-            (huber * 0.0).sum() if float(denom.item()) == 0.0 else (huber * mf).sum() / denom
-        )
+        reconcile_loss = _branchless_masked_mean(huber, m_bool.to(dtype=torch.float64))
     else:
         m_bool = torch.ones_like(mu_q, dtype=torch.bool)
         reconcile_loss = huber.mean()
@@ -1150,11 +1712,7 @@ def telescoping_consistency_loss_fp64(
             )
             pair_pen = below.pow(2) + above.pow(2)
             pair_mask = (m_bool[..., i_short] & m_bool[..., i_long]).to(dtype=torch.float64)
-            p_denom = pair_mask.sum()
-            if float(p_denom.item()) > 0.0:
-                vr_penalties.append((pair_pen * pair_mask).sum() / p_denom)
-            else:
-                vr_penalties.append((pair_pen * 0.0).sum())
+            vr_penalties.append(_branchless_masked_mean(pair_pen, pair_mask))
 
     vr_loss = torch.stack(vr_penalties).mean() if vr_penalties else (mu_q * 0.0).sum()
     return reconcile_loss + float(w_vr_barrier) * vr_loss
@@ -1563,6 +2121,13 @@ def compute_unified_horizon_loss(
     w_ruin_recovery: float = 0.25,
     w_abstain_cal: float = 0.1,
     abstain_error_threshold: float = 0.05,
+    ruin_recovery_norm_mode: Literal["valid", "ruin_count"] = "valid",
+    horizon_scales: Tensor | tuple[float, ...] | None = None,
+    horizon_scale_floor: float = 1e-4,
+    crps_mode: Literal["discrete_q2", "discrete_oq", "sqf_linear"] = "discrete_q2",
+    use_fused_kernel: bool | None = None,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
 ) -> UnifiedHorizonLossBreakdown:
     """Compute complete pure-PyTorch FP64 loss for ``UnifiedHorizonHead``.
 
@@ -1581,9 +2146,15 @@ def compute_unified_horizon_loss(
     from mars_titan.v15.families.dataset_era_adapter import (
         _assert_float_ieee_tensor,
         _assert_no_autocast_active,
+        _record_or_raise_device_flag,
     )
 
     _assert_no_autocast_active("compute_unified_horizon_loss")
+    if ruin_recovery_norm_mode not in ("valid", "ruin_count"):
+        raise ValueError(
+            f"ruin_recovery_norm_mode must be 'valid' or 'ruin_count', "
+            f"got {ruin_recovery_norm_mode!r}"
+        )
     _assert_float_ieee_tensor(target_simple, "target_simple")
     if target_log is not None:
         _assert_float_ieee_tensor(target_log, "target_log")
@@ -1638,7 +2209,8 @@ def compute_unified_horizon_loss(
     if mask_valid is None and batch_mask is None:
         m_valid = torch.ones(prefix, device=dev, dtype=torch.bool)
     elif mask_valid is None:
-        assert batch_mask is not None
+        if batch_mask is None:
+            raise RuntimeError("Internal invariant violation: batch_mask is None")
         m_valid = batch_mask
     else:
         m_valid = _validate_bool_mask(mask_valid, tuple(prefix), "mask_valid", dev)
@@ -1646,8 +2218,17 @@ def compute_unified_horizon_loss(
             m_valid = m_valid & batch_mask
 
     y_simp_safe = torch.where(m_valid, y_simp, torch.zeros_like(y_simp))
-    if bool((m_valid & ~torch.isfinite(y_simp_safe)).any().item()):
-        raise ValueError("NON-FINITE active target_simple passed to compute_unified_horizon_loss")
+    _record_or_raise_device_flag(
+        (m_valid & ~torch.isfinite(y_simp_safe)).any(),
+        "NON-FINITE active target_simple passed to compute_unified_horizon_loss",
+        out_err_flag=out_err_flag,
+        bit=2,
+        check_finite=check_finite,
+    )
+    if out_err_flag is not None or check_finite is False:
+        y_simp_safe = torch.where(
+            torch.isfinite(y_simp_safe), y_simp_safe, torch.zeros_like(y_simp_safe)
+        )
 
     wealth_factor = 1.0 + y_simp_safe
     near_ruin_bool = m_valid & (wealth_factor <= eff_eps_ruin)
@@ -1683,20 +2264,42 @@ def compute_unified_horizon_loss(
     else:
         y_log = target_log.to(device=dev, dtype=torch.float64)
 
+    eff_scales = output.horizon_scales if horizon_scales is None else horizon_scales
+    y_simp_for_crps = (
+        y_simp_safe.to(dtype=torch.float32)
+        if (
+            output.quantiles_log.dtype == torch.float32
+            and target_simple.dtype == torch.float32
+            and (dev.type == "cuda" or use_fused_kernel is True)
+            and use_fused_kernel is not False
+            and crps_mode == "discrete_q2"
+        )
+        else y_simp_safe
+    )
     loss_crps = crps_mix_loss_fp64(
         output.quantiles_log,
         output.p_ruin,
         output.ruin_recovery_factor,
-        y_simp_safe,
+        y_simp_for_crps,
         mask_valid=m_valid,
         quantile_levels=output.quantile_levels,
         expm1_log_clamp=float(output.expm1_log_clamp),
+        crps_mode=crps_mode,
+        horizon_scales=eff_scales,
+        horizon_scale_floor=horizon_scale_floor,
+        use_fused_kernel=use_fused_kernel,
+        check_finite=check_finite,
+        out_err_flag=out_err_flag,
     )
     loss_pinball = pinball_loss_fp64(
         output.quantiles_log,
         y_log,
         mask_log=m_log,
         quantile_levels=output.quantile_levels,
+        horizon_scales=eff_scales,
+        horizon_scale_floor=horizon_scale_floor,
+        check_finite=check_finite,
+        out_err_flag=out_err_flag,
     )
     loss_tele = telescoping_consistency_loss_fp64(
         output,
@@ -1713,23 +2316,24 @@ def compute_unified_horizon_loss(
     )
     mf_valid = m_valid.to(dtype=torch.float64)
     denom_v = mf_valid.sum()
-    if float(denom_v.item()) == 0.0:
-        loss_ruin = (ruin_bce_elem * 0.0).sum()
-    else:
-        loss_ruin = (ruin_bce_elem * mf_valid).sum() / denom_v
+    loss_ruin = _branchless_masked_mean(ruin_bce_elem, mf_valid)
 
-    # Conditional recovery factor Huber supervision strictly on ruin/near-ruin rows (P1-16)
+    # Conditional recovery factor Huber supervision strictly on ruin/near-ruin rows (P1-16 / FIX-05)
+    # Normalizing by denom_v (default 'valid') prevents a single rare ruin cell from spiking 13-16x
+    # above CRPS_mix while staying bit-identical when all valid cells are ruin events.
     rec_pred_unit = output.ruin_recovery_factor.to(dtype=torch.float64) / eff_eps_ruin
     rec_tgt_unit = wealth_factor.clamp(min=0.0, max=eff_eps_ruin) / eff_eps_ruin
     rec_err = rec_pred_unit - rec_tgt_unit
     rec_abs = torch.abs(rec_err)
     rec_huber = torch.where(rec_abs <= 0.1, 0.5 * rec_err.pow(2) / 0.1, rec_abs - 0.05)
     mf_ruin = ruin_bool.to(dtype=torch.float64)
-    denom_r = mf_ruin.sum()
-    if float(denom_r.item()) == 0.0:
-        loss_rec = (rec_huber * 0.0).sum()
+    if ruin_recovery_norm_mode == "valid":
+        safe_dv = torch.where(denom_v > 0.0, denom_v, torch.ones_like(denom_v))
+        loss_rec = torch.where(
+            denom_v > 0.0, (rec_huber * mf_ruin).sum() / safe_dv, (rec_huber * 0.0).sum()
+        )
     else:
-        loss_rec = (rec_huber * mf_ruin).sum() / denom_r
+        loss_rec = _branchless_masked_mean(rec_huber, mf_ruin)
 
     # Detached selective abstention calibration (ZERO cash-hiding bonus; exact grad at logit==0!)
     abs_err_det = torch.abs(
@@ -1740,10 +2344,7 @@ def compute_unified_horizon_loss(
     abst_bce_elem = F.binary_cross_entropy_with_logits(
         abst_logits_64, should_abstain_tgt, reduction="none"
     )
-    if float(denom_v.item()) == 0.0:
-        loss_abst = (abst_bce_elem * 0.0).sum()
-    else:
-        loss_abst = (abst_bce_elem * mf_valid).sum() / denom_v
+    loss_abst = _branchless_masked_mean(abst_bce_elem, mf_valid)
 
     total = (
         float(w_crps) * loss_crps

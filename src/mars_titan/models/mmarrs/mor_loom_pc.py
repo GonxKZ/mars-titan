@@ -25,6 +25,9 @@ from torch.nn.utils.parametrizations import spectral_norm
 from .blackwell_kernels import fused_soft_moe_combine
 from .counterfactual_sim import (
     CF_TRACE_DIM,
+    CTX_LIQ_PCT,
+    CTX_VOL_PCT,
+    CTX_WASS,
     CounterfactualStressSimulator,
     prepare_cf_factor_cache,
 )
@@ -35,12 +38,18 @@ MAX_LOOP_STEPS: int = 4
 
 
 def _stable_calc_dtype(dtype: torch.dtype) -> torch.dtype:
-    """Promociona FP16/BF16 a FP32 para álgebra lineal/logsumexp y preserva FP32/FP64."""
-    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    """Rechaza todo dtype fuera de IEEE FP32/FP64 bajo política #1934 (F-20)."""
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in mor_loom_pc (only float32/float64 allowed)"
+        )
+    return dtype
 
 
 def _sparsemax(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Proyección euclídea exacta sobre el símplex (Martins & Astudillo, ICML 2016)."""
+    _stable_calc_dtype(logits.dtype)
     z = logits - logits.max(dim=dim, keepdim=True).values
     z_sorted, _ = torch.sort(z, dim=dim, descending=True)
     k = torch.arange(1, z.shape[dim] + 1, device=z.device, dtype=z.dtype)
@@ -69,6 +78,9 @@ class HighSNRMoELayer(nn.Module):
         temperature: float = 1.0,
         use_fused_blackwell_kernels: bool = True,
         build_default_router: bool = True,
+        use_decoupled_v3_balance: bool = False,
+        top_k: int = 2,
+        sigmoid_centered_zloss: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -79,6 +91,10 @@ class HighSNRMoELayer(nn.Module):
         self.mode = mode
         self.temperature = float(temperature)
         self.use_fused_blackwell_kernels = bool(use_fused_blackwell_kernels)
+        self.use_decoupled_v3_balance = bool(use_decoupled_v3_balance)
+        self.top_k = max(1, min(int(top_k), max(1, int(n_routed_experts))))
+        self.sigmoid_centered_zloss = bool(sigmoid_centered_zloss)
+        self.last_router_z_loss: torch.Tensor | None = None
 
         self.in_norm = nn.LayerNorm(hidden_dim)
         if build_default_router:
@@ -210,36 +226,76 @@ class HighSNRMoELayer(nn.Module):
             eff_bb = (
                 balance_bias_override if balance_bias_override is not None else self.balance_bias
             )
-            assert eff_ctx_norm is not None and eff_router is not None
-            logits = eff_router(eff_ctx_norm(ctx)) / self.temperature
-            if eff_bb is not None:
-                bb = eff_bb.to(device=logits.device, dtype=logits.dtype)
-                if torch.is_grad_enabled():
-                    bb = bb.clone()
-                logits = logits + bb.unsqueeze(0)
-            v15_moe_out: object | None = None
-            if v15_active and v15_coupling._hook_active(  # type: ignore[union-attr]
-                "apply_moe_regime_coupling",
-                enabled=True,
-                context_enabled=getattr(v15_context, "enabled", None),
-            ):
-                v15_moe_out = v15_coupling.apply_moe_regime_coupling(  # type: ignore[union-attr]
-                    h,
-                    router_logits=logits,
-                    macro_state=getattr(v15_context, "macro_state", None),
-                    market_ids=getattr(v15_context, "market_ids", None),
-                    instrument_types=getattr(v15_context, "instrument_types", None),
-                    fm8_partition_id=getattr(v15_context, "fm8_partition_id", None),
-                    as_of_ts_ns=getattr(v15_context, "as_of_ts_ns", None),
-                    enabled=True,
+            if eff_ctx_norm is None or eff_router is None:
+                raise RuntimeError(
+                    "HighSNRMoELayer requires ctx_norm and router (default or override)"
                 )
-                if v15_moe_out.router_logits is not None:  # type: ignore[attr-defined]
-                    logits = v15_moe_out.router_logits  # type: ignore[attr-defined]
-            probs = (
-                _sparsemax(logits, dim=-1)
-                if self.mode == "sparsemax"
-                else torch.softmax(logits, dim=-1)
-            )
+            raw_logits = eff_router(_safe_layernorm_fp64(eff_ctx_norm, ctx)) / self.temperature
+            if self.use_decoupled_v3_balance:
+                # U-09: DeepSeek-V3 decoupled bias affects ONLY top-k selection; gating uses
+                # unbiased sigmoid affinities s_{i,e} + optional centered sigmoid z-loss mean(l^2).
+                v15_moe_out = None
+                if v15_active and v15_coupling._hook_active(  # type: ignore[union-attr]
+                    "apply_moe_regime_coupling",
+                    enabled=True,
+                    context_enabled=getattr(v15_context, "enabled", None),
+                ):
+                    v15_moe_out = v15_coupling.apply_moe_regime_coupling(  # type: ignore[union-attr]
+                        h,
+                        router_logits=raw_logits,
+                        macro_state=getattr(v15_context, "macro_state", None),
+                        market_ids=getattr(v15_context, "market_ids", None),
+                        instrument_types=getattr(v15_context, "instrument_types", None),
+                        fm8_partition_id=getattr(v15_context, "fm8_partition_id", None),
+                        as_of_ts_ns=getattr(v15_context, "as_of_ts_ns", None),
+                        enabled=True,
+                    )
+                    if v15_moe_out.router_logits is not None:  # type: ignore[attr-defined]
+                        raw_logits = v15_moe_out.router_logits  # type: ignore[attr-defined]
+                if self.sigmoid_centered_zloss:
+                    self.last_router_z_loss = 1e-3 * raw_logits.float().square().mean()
+                aff = torch.sigmoid(raw_logits)
+                if eff_bb is not None:
+                    bb = eff_bb.detach().to(device=aff.device, dtype=aff.dtype).unsqueeze(0)
+                    sel_score = aff.detach() + bb
+                else:
+                    sel_score = aff.detach()
+                k_sel = min(self.top_k, self.n_routed)
+                _, top_idx = torch.topk(sel_score, k=k_sel, dim=-1)
+                mask_k = torch.zeros_like(aff).scatter_(1, top_idx, 1.0)
+                masked_aff = aff * mask_k
+                probs = masked_aff / masked_aff.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                logits = raw_logits
+            else:
+                logits = raw_logits
+                if eff_bb is not None:
+                    bb = eff_bb.to(device=logits.device, dtype=logits.dtype)
+                    if torch.is_grad_enabled():
+                        bb = bb.clone()
+                    logits = logits + bb.unsqueeze(0)
+                v15_moe_out: object | None = None
+                if v15_active and v15_coupling._hook_active(  # type: ignore[union-attr]
+                    "apply_moe_regime_coupling",
+                    enabled=True,
+                    context_enabled=getattr(v15_context, "enabled", None),
+                ):
+                    v15_moe_out = v15_coupling.apply_moe_regime_coupling(  # type: ignore[union-attr]
+                        h,
+                        router_logits=logits,
+                        macro_state=getattr(v15_context, "macro_state", None),
+                        market_ids=getattr(v15_context, "market_ids", None),
+                        instrument_types=getattr(v15_context, "instrument_types", None),
+                        fm8_partition_id=getattr(v15_context, "fm8_partition_id", None),
+                        as_of_ts_ns=getattr(v15_context, "as_of_ts_ns", None),
+                        enabled=True,
+                    )
+                    if v15_moe_out.router_logits is not None:  # type: ignore[attr-defined]
+                        logits = v15_moe_out.router_logits  # type: ignore[attr-defined]
+                probs = (
+                    _sparsemax(logits, dim=-1)
+                    if self.mode == "sparsemax"
+                    else torch.softmax(logits, dim=-1)
+                )
 
         # 3) Expertos enrutados en 2 einsums fusionados: [N, E, D]
         r_hid = F.silu(torch.einsum("nd,edf->nef", h, self.routed_w1) + self.routed_b1.unsqueeze(0))
@@ -334,6 +390,7 @@ class FinancialEnergyVerifier(nn.Module):
         exposures: torch.Tensor | None = None,
         ood_energy: torch.Tensor | None = None,
         horizon_mask: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Calcula los 4 términos de energía verificables en `t` respetando `horizon_mask`."""
         ret = pred["pred_return"]  # [N, H]
@@ -375,17 +432,56 @@ class FinancialEnergyVerifier(nn.Module):
         e_cdf_asset = cross_viol + vol_match
 
         # 3) Conservación transversal: alfa de media cero + ortogonalidad a factores conocidos B_t
+        # (F-09: 128-bucket FM-8 FP64 isolation when fm8_partition_ids is supplied, 0 syncs)
         a0 = alpha[:, 0]
-        mean_pen = a0.mean().pow(2)
-        if exposures is not None and exposures.shape[-1] > 0:
-            b = exposures.to(device=device, dtype=dtype)
-            b_c = b - b.mean(dim=0, keepdim=True)
-            b_n = b_c / b_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
-            proj = (b_n.T @ a0) / max(float(n_assets), 1.0)
-            fac_pen = (proj**2).mean()
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, vp, ps = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            z64 = torch.zeros((n_assets,), device=device, dtype=torch.float64)
+            a64 = torch.where(vp, a0.to(dtype=torch.float64), z64)
+            cnt_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            sum_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            cnt_b.scatter_add_(0, ps, vp.to(dtype=torch.float64))
+            sum_b.scatter_add_(0, ps, a64)
+            mp_b = (sum_b / cnt_b.clamp_min(1.0)).pow(2)
+            if exposures is not None and exposures.shape[-1] > 0:
+                k_f = int(exposures.shape[-1])
+                b64 = torch.where(
+                    vp.unsqueeze(-1),
+                    exposures.to(device=device, dtype=torch.float64),
+                    torch.zeros((n_assets, k_f), device=device, dtype=torch.float64),
+                )
+                idx_k = ps.unsqueeze(-1).expand(n_assets, k_f)
+                bsum = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bsum.scatter_add_(0, idx_k, b64)
+                bc = torch.where(
+                    vp.unsqueeze(-1),
+                    b64 - (bsum / cnt_b.clamp_min(1.0).unsqueeze(-1))[ps],
+                    torch.zeros_like(b64),
+                )
+                bssq = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                bssq.scatter_add_(0, idx_k, bc * bc)
+                bsd = torch.sqrt(bssq / cnt_b.clamp_min(1.0).unsqueeze(-1) + 1e-8)
+                bn = torch.where(vp.unsqueeze(-1), bc / bsd[ps], torch.zeros_like(bc))
+                proj_b = torch.zeros((_FM8_NUM_BUCKETS, k_f), device=device, dtype=torch.float64)
+                proj_b.scatter_add_(0, idx_k, bn * a64.unsqueeze(-1))
+                proj_b = proj_b / cnt_b.clamp_min(1.0).unsqueeze(-1)
+                fp_b = proj_b.pow(2).mean(dim=-1)
+            else:
+                fp_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+            e_cs_asset = torch.where(vp, (mp_b + fp_b)[ps], z64).to(dtype=dtype)
         else:
-            fac_pen = torch.zeros((), device=device, dtype=dtype)
-        e_cs_asset = torch.zeros(n_assets, device=device, dtype=dtype) + (mean_pen + fac_pen)
+            mean_pen = a0.mean().pow(2)
+            if exposures is not None and exposures.shape[-1] > 0:
+                b = exposures.to(device=device, dtype=dtype)
+                b_c = b - b.mean(dim=0, keepdim=True)
+                b_n = b_c / torch.sqrt(b_c.pow(2).mean(dim=0, keepdim=True) + 1e-8)
+                proj = (b_n.T @ a0) / max(float(n_assets), 1.0)
+                fac_pen = (proj**2).mean()
+            else:
+                fac_pen = torch.zeros((), device=device, dtype=dtype)
+            e_cs_asset = torch.zeros(n_assets, device=device, dtype=dtype) + (mean_pen + fac_pen)
 
         # 4) Anclaje epistémico Hopfield OOD: frena alfas extremos bajo energía OOD alta
         if ood_energy is not None:
@@ -393,6 +489,28 @@ class FinancialEnergyVerifier(nn.Module):
             e_ood_asset = ood * (a0**2)
         else:
             e_ood_asset = torch.zeros(n_assets, device=device, dtype=dtype)
+
+        if fm8_partition_ids is not None and n_assets > 0:
+            z_row = torch.zeros(n_assets, device=device, dtype=dtype)
+            e_hor_safe = torch.where(vp & torch.isfinite(e_hor_asset), e_hor_asset, z_row)
+            e_cdf_safe = torch.where(vp & torch.isfinite(e_cdf_asset), e_cdf_asset, z_row)
+            e_cs_safe = torch.where(vp & torch.isfinite(e_cs_asset), e_cs_asset, z_row)
+            e_ood_safe = torch.where(vp & torch.isfinite(e_ood_asset), e_ood_asset, z_row)
+            per_asset = (
+                self.w_horizon * e_hor_safe
+                + self.w_cdf_vol * e_cdf_safe
+                + self.w_cross_section * e_cs_safe
+                + self.w_ood * e_ood_safe
+            )
+            vp_denom = vp.to(dtype=dtype).sum().clamp_min(1.0)
+            return dict(
+                total=per_asset.sum() / vp_denom,
+                per_asset=per_asset,
+                e_horizon=e_hor_safe.sum() / vp_denom,
+                e_cdf_vol=e_cdf_safe.sum() / vp_denom,
+                e_cross_section=e_cs_safe.sum() / vp_denom,
+                e_ood=e_ood_safe.sum() / vp_denom,
+            )
 
         per_asset = (
             self.w_horizon * e_hor_asset
@@ -408,6 +526,39 @@ class FinancialEnergyVerifier(nn.Module):
             e_cross_section=e_cs_asset.mean(),
             e_ood=e_ood_asset.mean(),
         )
+
+
+def _safe_layernorm_fp64(ln: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Zero-sync overflow-safe norm wrapper (`|x| <= 1e12` bit-exact; `1e20+` FP64 prescaled)."""
+    if x.numel() == 0 or not x.is_floating_point():
+        return ln(x)
+    s64 = x.detach().to(dtype=torch.float64).abs().amax(dim=-1, keepdim=True)
+    big = s64 > 1e12
+    # Double-where keeps backward 0 * finite == 0 (never 0 * NaN) on both branches.
+    x_std = torch.where(big, torch.zeros_like(x), x)
+    out_std = ln(x_std)
+    s_safe = torch.where(big, s64, torch.ones_like(s64))
+    x64 = torch.where(
+        big,
+        x.to(dtype=torch.float64) / s_safe,
+        torch.zeros_like(x, dtype=torch.float64),
+    )
+    if isinstance(ln, nn.LayerNorm):
+        xc = x64 - x64.mean(dim=-1, keepdim=True)
+        y64 = xc * torch.rsqrt(xc.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+        if ln.weight is not None:
+            y64 = y64 * ln.weight.to(device=x.device, dtype=torch.float64)
+        if ln.bias is not None:
+            y64 = y64 + ln.bias.to(device=x.device, dtype=torch.float64)
+    else:
+        y64 = x64 * torch.rsqrt(x64.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+        w = getattr(ln, "weight", None)
+        if isinstance(w, torch.Tensor):
+            y64 = y64 * w.to(device=x.device, dtype=torch.float64)
+        b = getattr(ln, "bias", None)
+        if isinstance(b, torch.Tensor):
+            y64 = y64 + b.to(device=x.device, dtype=torch.float64)
+    return torch.where(big, y64.to(dtype=x.dtype), out_std)
 
 
 class _ContractiveStepBlock(nn.Module):
@@ -516,6 +667,18 @@ class PCTRMRecursiveLoop(nn.Module):
                 _ContractiveStepBlock(hidden_dim, lipschitz_bound=lipschitz_bound)
             )
 
+    def freeze_shadowed_params(self) -> list[str]:
+        """FIX-07: Freeze unreachable feedback/contractive blocks when max_loops <= 1."""
+        frozen: list[str] = []
+        if self.max_loops <= 1:
+            for n, p in self.y_feedback.named_parameters():
+                p.requires_grad_(False)
+                frozen.append(f"y_feedback.{n}")
+            for n, p in self.contractive_steps.named_parameters():
+                p.requires_grad_(False)
+                frozen.append(f"contractive_steps.{n}")
+        return frozen
+
     def _summarize_pred(self, pred: dict[str, torch.Tensor]) -> torch.Tensor:
         """Resumen compacto 4D de la hipótesis `y^(k)` para el bucle de auto-crítica."""
         r0 = pred["pred_return"][:, 0:1]
@@ -596,7 +759,10 @@ class PCTRMRecursiveLoop(nn.Module):
                 accepted_drops = accepted_drops + accept_step.to(dtype)
                 k_used_t = k_used_t + accept_step.to(dtype)
 
-                assert best_pred is not None and best_energy is not None
+                if not (best_pred is not None and best_energy is not None):
+                    raise RuntimeError(
+                        "Invariant violation: best_pred is not None and best_energy is not None"
+                    )
                 best_pred = {
                     key: torch.where(accept_step, pred_k[key], best_pred[key]) for key in pred_k
                 }
@@ -831,6 +997,22 @@ def _select_head_predictions(
     return out
 
 
+def _mask_pred_dict_fm8(
+    pred: dict[str, torch.Tensor],
+    valid_p: torch.Tensor,
+    n_assets: int,
+) -> dict[str, torch.Tensor]:
+    """Enmascara a `0.0` exacto todas las filas `~valid_p` (`PAD=-1` / ilegales) (0 syncs)."""
+    out: dict[str, torch.Tensor] = {}
+    for kp, tp in pred.items():
+        if isinstance(tp, torch.Tensor) and tp.ndim >= 1 and int(tp.shape[0]) == n_assets:
+            vm = valid_p.view(n_assets, *([1] * (tp.ndim - 1)))
+            out[kp] = torch.where(vm, tp, torch.zeros_like(tp))
+        else:
+            out[kp] = tp
+    return out
+
+
 def _standardize_factor_concat(
     *,
     exposures: torch.Tensor | None,
@@ -838,12 +1020,58 @@ def _standardize_factor_concat(
     n_assets: int,
     device: torch.device,
     dtype: torch.dtype,
+    fm8_partition_ids: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Estandariza y concatena `[B_n, R_n]` de forma invariante a `F` y sin `NaN`/syncs."""
     cols: list[torch.Tensor] = []
     calc_dtype = _stable_calc_dtype(dtype)
+    if fm8_partition_ids is not None:
+        from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+        _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+        vp2 = valid_p.unsqueeze(-1)
+        for raw in (exposures, rmt_loadings):
+            if raw is None or raw.ndim != 2 or raw.shape[0] != n_assets or raw.shape[-1] <= 0:
+                continue
+            k_col = int(raw.shape[-1])
+            if n_assets == 0:
+                cols.append(torch.zeros((0, k_col), device=device, dtype=dtype))
+                continue
+            m64 = torch.nan_to_num(
+                raw.detach().to(device=device, dtype=torch.float64),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            z64 = torch.zeros_like(m64)
+            m64 = torch.where(vp2, m64, z64)
+            idx_k = p_safe.unsqueeze(-1).expand(n_assets, k_col)
+            cnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=torch.float64)
+            cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), vp2.to(dtype=torch.float64))
+            denom_b = cnt_b.clamp_min(1.0)
+            sum_b = torch.zeros((_FM8_NUM_BUCKETS, k_col), device=device, dtype=torch.float64)
+            sum_b.scatter_add_(0, idx_k, m64)
+            mean_row = (sum_b / denom_b).index_select(0, p_safe)
+            mc64 = torch.where(vp2, m64 - mean_row, z64)
+            ssq_b = torch.zeros((_FM8_NUM_BUCKETS, k_col), device=device, dtype=torch.float64)
+            ssq_b.scatter_add_(0, idx_k, mc64 * mc64)
+            std_row = torch.sqrt(ssq_b / denom_b).clamp_min(1e-4).index_select(0, p_safe)
+            cols.append(
+                torch.where(
+                    vp2,
+                    (mc64 / std_row).to(dtype=dtype),
+                    torch.zeros((n_assets, k_col), device=device, dtype=dtype),
+                )
+            )
+        if not cols:
+            return None
+        return torch.cat(cols, dim=-1)
+
     for raw in (exposures, rmt_loadings):
         if raw is None or raw.ndim != 2 or raw.shape[0] != n_assets or raw.shape[-1] <= 0:
+            continue
+        if n_assets == 0:
+            cols.append(torch.zeros((0, int(raw.shape[-1])), device=device, dtype=dtype))
             continue
         m = torch.nan_to_num(
             raw.detach().to(device=device, dtype=calc_dtype), nan=0.0, posinf=0.0, neginf=0.0
@@ -854,6 +1082,507 @@ def _standardize_factor_concat(
     if not cols:
         return None
     return torch.cat(cols, dim=-1)
+
+
+def _prep_one_cf_mat_fm8(
+    mat: torch.Tensor | None,
+    *,
+    valid_p: torch.Tensor,
+    p_safe: torch.Tensor,
+    n_rows: int,
+    num_buckets: int,
+    ridge: float,
+    device: torch.device,
+    calc_dtype: torch.dtype,
+    need_row_norm: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Precalcula `(m_n, inv_gram_b, row_n)` por partición FM-8 en 128 cubetas FP64 (0 syncs)."""
+    if (
+        mat is None
+        or mat.ndim != 2
+        or int(mat.shape[0]) != n_rows
+        or int(mat.shape[-1]) <= 0
+        or n_rows < 2
+    ):
+        return None, None, None
+    k_dim = int(mat.shape[-1])
+    vp2 = valid_p.unsqueeze(-1)
+    m64 = torch.nan_to_num(
+        mat.detach().to(device=device, dtype=torch.float64),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    z64 = torch.zeros_like(m64)
+    m64 = torch.where(vp2, m64, z64)
+    cnt_b = torch.zeros((num_buckets, 1), device=device, dtype=torch.float64)
+    cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), vp2.to(dtype=torch.float64))
+    active_b = cnt_b >= 2.0
+    active_row = valid_p & active_b.squeeze(-1).index_select(0, p_safe)
+    ar2 = active_row.unsqueeze(-1)
+    denom_b = cnt_b.clamp_min(1.0)
+    idx_k = p_safe.unsqueeze(-1).expand(n_rows, k_dim)
+    sum_b = torch.zeros((num_buckets, k_dim), device=device, dtype=torch.float64)
+    sum_b.scatter_add_(0, idx_k, m64)
+    mean_row = (sum_b / denom_b).index_select(0, p_safe)
+    mc64 = torch.where(ar2, m64 - mean_row, z64)
+    ssq_b = torch.zeros((num_buckets, k_dim), device=device, dtype=torch.float64)
+    ssq_b.scatter_add_(0, idx_k, mc64 * mc64)
+    std_row = torch.sqrt(ssq_b / denom_b).clamp_min(1e-4).index_select(0, p_safe)
+    m_n64 = torch.where(ar2, mc64 / std_row, z64)
+
+    gram_flat = torch.zeros((num_buckets, k_dim * k_dim), device=device, dtype=torch.float64)
+    outer_m = (m_n64.unsqueeze(-1) * m_n64.unsqueeze(-2)).reshape(n_rows, k_dim * k_dim)
+    gram_flat.scatter_add_(0, p_safe.unsqueeze(-1).expand(n_rows, k_dim * k_dim), outer_m)
+    eye_k = torch.eye(k_dim, device=device, dtype=torch.float64).unsqueeze(0)
+    gram_b = gram_flat.view(num_buckets, k_dim, k_dim) + float(ridge) * eye_k
+    inv_gram_b = torch.linalg.solve_ex(
+        gram_b,
+        eye_k.expand(num_buckets, k_dim, k_dim),
+        check_errors=False,
+    )[0]
+    inv_gram_b = torch.where(
+        active_b.unsqueeze(-1) & torch.isfinite(inv_gram_b),
+        inv_gram_b,
+        torch.zeros_like(inv_gram_b),
+    )
+    m_n = m_n64.to(dtype=calc_dtype)
+    inv_g = inv_gram_b.to(dtype=calc_dtype)
+    row_n = (
+        torch.where(
+            active_row,
+            m_n.norm(dim=-1) / math.sqrt(float(max(k_dim, 1))),
+            torch.zeros((n_rows,), device=device, dtype=calc_dtype),
+        )
+        if need_row_norm
+        else None
+    )
+    return m_n, inv_g, row_n
+
+
+def _prepare_cf_factor_cache_fm8(
+    *,
+    exposures: torch.Tensor | None = None,
+    rmt_loadings: torch.Tensor | None = None,
+    fm8_partition_ids: torch.Tensor | None = None,
+    n_assets: int | None = None,
+    ridge: float = 1e-3,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> dict[str, torch.Tensor | None]:
+    """Iza operadores ridge contrafactuales aislados por partición FM-8 (128 cubetas, 0 syncs)."""
+    if fm8_partition_ids is None:
+        return prepare_cf_factor_cache(
+            exposures=exposures,
+            rmt_loadings=rmt_loadings,
+            ridge=ridge,
+            device=device,
+            dtype=dtype,
+        )
+    from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+    ref_t = exposures if exposures is not None else rmt_loadings
+    dev = (
+        device
+        if device is not None
+        else (
+            ref_t.device
+            if ref_t is not None
+            else (
+                fm8_partition_ids.device
+                if isinstance(fm8_partition_ids, torch.Tensor)
+                else torch.device("cpu")
+            )
+        )
+    )
+    if n_assets is not None:
+        n_rows = int(n_assets)
+    elif ref_t is not None and ref_t.ndim >= 1:
+        n_rows = int(ref_t.shape[0])
+    elif isinstance(fm8_partition_ids, torch.Tensor) and fm8_partition_ids.ndim == 1:
+        n_rows = int(fm8_partition_ids.shape[0])
+    else:
+        n_rows = 0
+
+    _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_rows, dev)
+    calc_dtype = _stable_calc_dtype(dtype)
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        b_n, b_inv_g, _ = _prep_one_cf_mat_fm8(
+            exposures,
+            valid_p=valid_p,
+            p_safe=p_safe,
+            n_rows=n_rows,
+            num_buckets=_FM8_NUM_BUCKETS,
+            ridge=ridge,
+            device=dev,
+            calc_dtype=calc_dtype,
+            need_row_norm=False,
+        )
+        r_n, r_inv_g, r_row = _prep_one_cf_mat_fm8(
+            rmt_loadings,
+            valid_p=valid_p,
+            p_safe=p_safe,
+            n_rows=n_rows,
+            num_buckets=_FM8_NUM_BUCKETS,
+            ridge=ridge,
+            device=dev,
+            calc_dtype=calc_dtype,
+            need_row_norm=True,
+        )
+    return dict(
+        cf_b_n=None,
+        cf_b_proj=None,
+        cf_r_n=None,
+        cf_r_proj=None,
+        cf_r_row=None,
+        cf_fm8_b_n=b_n,
+        cf_fm8_b_inv_gram=b_inv_g,
+        cf_fm8_r_n=r_n,
+        cf_fm8_r_inv_gram=r_inv_g,
+        cf_fm8_r_row=r_row,
+    )
+
+
+def _roll_within_fm8_buckets(
+    x: torch.Tensor,
+    valid_p: torch.Tensor,
+    p_safe: torch.Tensor,
+    num_buckets: int,
+) -> torch.Tensor:
+    """Desplazamiento cíclico `max(1, n_b // 2)` sin puntos fijos por cubeta FM-8 (0 syncs)."""
+    n_rows = int(x.shape[0])
+    if n_rows < 2:
+        return torch.where(
+            valid_p.view(n_rows, *([1] * (x.ndim - 1))),
+            x,
+            torch.zeros_like(x),
+        )
+    device = x.device
+    b_sort = torch.where(valid_p, p_safe, torch.full_like(p_safe, num_buckets))
+    row_idx = torch.arange(n_rows, device=device, dtype=torch.long)
+    perm = torch.argsort(b_sort * (n_rows + 1) + row_idx)
+    b_ord = b_sort.index_select(0, perm)
+    v_ord = valid_p.index_select(0, perm)
+
+    cnt_all = torch.zeros((num_buckets + 1,), device=device, dtype=torch.long)
+    cnt_all.scatter_add_(0, b_ord, torch.ones_like(b_ord))
+    starts = torch.cumsum(cnt_all, dim=0) - cnt_all
+
+    cnt_ord = cnt_all.index_select(0, b_ord).clamp_min(1)
+    start_ord = starts.index_select(0, b_ord)
+    loc = row_idx - start_ord
+    shift_ord = (cnt_ord // 2).clamp_min(1)
+    src_ord_pos = start_ord + torch.remainder(loc - shift_ord, cnt_ord)
+
+    x_ord = x.index_select(0, perm)
+    x_rolled_ord = x_ord.index_select(0, src_ord_pos)
+    use_roll = (v_ord & (cnt_ord >= 2)).view(n_rows, *([1] * (x.ndim - 1)))
+    v_view = v_ord.view(n_rows, *([1] * (x.ndim - 1)))
+    x_eff_ord = torch.where(
+        v_view,
+        torch.where(use_roll, x_rolled_ord, x_ord),
+        torch.zeros_like(x_ord),
+    )
+    out = torch.zeros_like(x)
+    out.scatter_(0, perm.view(n_rows, *([1] * (x.ndim - 1))).expand_as(x), x_eff_ord)
+    return out
+
+
+def _run_cf_sim_fm8(
+    cf_sim: CounterfactualStressSimulator,
+    alpha: torch.Tensor,
+    vol: torch.Tensor,
+    *,
+    high_snr_context: torch.Tensor | None = None,
+    exposures: torch.Tensor | None = None,
+    rmt_loadings: torch.Tensor | None = None,
+    w_opt: torch.Tensor | None = None,
+    quantiles: torch.Tensor | None = None,
+    conflict: torch.Tensor | None = None,
+    factor_cache: dict[str, torch.Tensor | None] | None = None,
+    placebo_mode: bool | None = None,
+    fm8_partition_ids: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Ejecuta `CounterfactualStressSimulator` con aislamiento FM-8 de 128 cubetas (0 syncs)."""
+    if fm8_partition_ids is None:
+        return cf_sim(
+            alpha,
+            vol,
+            high_snr_context=high_snr_context,
+            exposures=exposures,
+            rmt_loadings=rmt_loadings,
+            w_opt=w_opt,
+            quantiles=quantiles,
+            conflict=conflict,
+            factor_cache=factor_cache,
+            placebo_mode=placebo_mode,
+        )
+    from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+    orig_dtype = alpha.dtype
+    device = alpha.device
+    calc_dtype = _stable_calc_dtype(orig_dtype)
+    use_placebo = cf_sim.placebo_mode if placebo_mode is None else bool(placebo_mode)
+
+    alpha_1d = alpha[:, 0] if alpha.ndim == 2 else alpha.reshape(-1)
+    vol_1d = vol[:, 0] if vol.ndim == 2 else vol.reshape(-1)
+    n_assets = int(alpha_1d.shape[0])
+    _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+
+    if n_assets == 0:
+        z1 = torch.zeros((0,), device=device, dtype=orig_dtype)
+        return dict(
+            e_cf=z1,
+            p_flip=z1,
+            worst_pnl=z1,
+            cf_trace=torch.zeros((0, CF_TRACE_DIM), device=device, dtype=orig_dtype),
+            scenario_drawdowns=torch.zeros((0, 5), device=device, dtype=orig_dtype),
+            alpha_sys=z1,
+            r_sys=z1,
+        )
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        z_a = torch.zeros((n_assets,), device=device, dtype=calc_dtype)
+        alpha_c = torch.where(valid_p, alpha_1d.to(dtype=calc_dtype), z_a)
+        alpha_det = alpha_c.detach()
+        abs_alpha = alpha_det.abs()
+        sgn = torch.sign(alpha_det)
+
+        vol_d = torch.nan_to_num(
+            vol_1d.detach().to(device=device, dtype=calc_dtype),
+            nan=0.02,
+            posinf=1.0,
+            neginf=1e-4,
+        ).clamp_min(1e-4)
+
+        if high_snr_context is not None:
+            ctx_raw = torch.nan_to_num(
+                high_snr_context.detach().to(device=device, dtype=calc_dtype),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            if ctx_raw.ndim == 1:
+                ctx_raw = ctx_raw.unsqueeze(0).expand(n_assets, -1)
+            c_dim = int(ctx_raw.shape[-1])
+            vol_pct = (
+                ctx_raw[:, CTX_VOL_PCT].clamp(0.0, 1.0)
+                if c_dim > CTX_VOL_PCT
+                else torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+            )
+            wass = (
+                ctx_raw[:, CTX_WASS]
+                if c_dim > CTX_WASS
+                else torch.zeros(n_assets, device=device, dtype=calc_dtype)
+            )
+            liq_pct = (
+                ctx_raw[:, CTX_LIQ_PCT].clamp(0.0, 1.0)
+                if c_dim > CTX_LIQ_PCT
+                else torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+            )
+        else:
+            vol_pct = torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+            wass = torch.zeros(n_assets, device=device, dtype=calc_dtype)
+            liq_pct = torch.full((n_assets,), 0.5, device=device, dtype=calc_dtype)
+
+        stress = torch.sigmoid(wass - 1.0)
+        mu_0 = alpha_c / (1.0 + 0.5 * vol_pct * (1.0 + stress)) - 0.35 * sgn * vol_d * F.relu(
+            vol_pct - 0.5
+        )
+
+        ill = (1.0 - liq_pct).clamp(0.0, 1.0)
+        if w_opt is not None:
+            w_d = torch.nan_to_num(
+                w_opt.detach().reshape(n_assets).to(device=device, dtype=calc_dtype),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            w_d = torch.where(valid_p, w_d, z_a)
+            pos_util = (w_d.abs() / cf_sim.pos_cap).clamp(0.0, 2.0)
+        else:
+            pos_util = z_a
+        mu_1 = alpha_c - sgn * (0.004 * ill.pow(2) * (1.0 + pos_util))
+
+        cache = factor_cache if factor_cache is not None else {}
+        b_n = cache.get("cf_fm8_b_n")
+        b_inv_g = cache.get("cf_fm8_b_inv_gram")
+        if (b_n is None or b_inv_g is None) and exposures is not None:
+            b_n, b_inv_g, _ = _prep_one_cf_mat_fm8(
+                exposures,
+                valid_p=valid_p,
+                p_safe=p_safe,
+                n_rows=n_assets,
+                num_buckets=_FM8_NUM_BUCKETS,
+                ridge=cf_sim.ridge,
+                device=device,
+                calc_dtype=calc_dtype,
+                need_row_norm=False,
+            )
+        if b_n is not None and b_inv_g is not None and int(b_n.shape[0]) == n_assets:
+            b_nc = b_n.detach().to(device=device, dtype=calc_dtype)
+            b_igc = b_inv_g.detach().to(device=device, dtype=calc_dtype)
+            f_dim = int(b_nc.shape[-1])
+            rhs_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, f_dim), device=device, dtype=calc_dtype
+            ).scatter_add(
+                0,
+                p_safe.unsqueeze(-1).expand(n_assets, f_dim),
+                b_nc * alpha_c.unsqueeze(-1),
+            )
+            beta_b = torch.bmm(b_igc, rhs_b.unsqueeze(-1)).squeeze(-1)
+            alpha_sys = torch.where(
+                valid_p,
+                (b_nc * beta_b.index_select(0, p_safe)).sum(dim=-1),
+                z_a,
+            )
+        else:
+            alpha_sys = z_a
+        mu_2 = alpha_c - 1.5 * alpha_sys
+
+        r_n = cache.get("cf_fm8_r_n")
+        r_inv_g = cache.get("cf_fm8_r_inv_gram")
+        r_row = cache.get("cf_fm8_r_row")
+        if (r_n is None or r_inv_g is None) and rmt_loadings is not None:
+            r_n, r_inv_g, r_row = _prep_one_cf_mat_fm8(
+                rmt_loadings,
+                valid_p=valid_p,
+                p_safe=p_safe,
+                n_rows=n_assets,
+                num_buckets=_FM8_NUM_BUCKETS,
+                ridge=cf_sim.ridge,
+                device=device,
+                calc_dtype=calc_dtype,
+                need_row_norm=True,
+            )
+        if r_n is not None and r_inv_g is not None and int(r_n.shape[0]) == n_assets:
+            r_nc = r_n.detach().to(device=device, dtype=calc_dtype)
+            r_igc = r_inv_g.detach().to(device=device, dtype=calc_dtype)
+            k_dim = int(r_nc.shape[-1])
+            rhs_r = torch.zeros(
+                (_FM8_NUM_BUCKETS, k_dim), device=device, dtype=calc_dtype
+            ).scatter_add(
+                0,
+                p_safe.unsqueeze(-1).expand(n_assets, k_dim),
+                r_nc * alpha_c.unsqueeze(-1),
+            )
+            beta_r = torch.bmm(r_igc, rhs_r.unsqueeze(-1)).squeeze(-1)
+            r_sys = torch.where(
+                valid_p,
+                (r_nc * beta_r.index_select(0, p_safe)).sum(dim=-1),
+                z_a,
+            )
+            if r_row is not None and int(r_row.shape[0]) == n_assets:
+                r_rc = r_row.detach().to(device=device, dtype=calc_dtype)
+            else:
+                r_rc = torch.where(
+                    valid_p,
+                    r_nc.norm(dim=-1) / math.sqrt(float(max(k_dim, 1))),
+                    z_a,
+                )
+            beta_r_norm_b = (torch.sqrt((beta_r * beta_r).sum(dim=-1) + 1e-12) - 1e-6).clamp_min(
+                0.0
+            )
+            beta_r_norm_row = torch.where(valid_p, beta_r_norm_b.index_select(0, p_safe), z_a)
+            mu_3 = alpha_c - r_sys - 0.5 * sgn * r_rc * beta_r_norm_row
+        else:
+            r_sys = z_a
+            mu_3 = alpha_c
+
+        if conflict is not None:
+            conf_d = torch.nan_to_num(
+                conflict.detach().reshape(n_assets).to(device=device, dtype=calc_dtype),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ).clamp(0.0, 1.0)
+            conf_d = torch.where(valid_p, conf_d, z_a)
+        else:
+            conf_d = z_a
+
+        if quantiles is not None and quantiles.shape[-1] >= 3:
+            q_2d = quantiles[:, 0, :] if quantiles.ndim == 3 else quantiles
+            q_d = torch.nan_to_num(
+                q_2d.detach().to(device=device, dtype=calc_dtype),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            n_q = int(q_d.shape[-1])
+            idx_lo = 1 if n_q >= 7 else 0
+            idx_med = n_q // 2
+            idx_hi = n_q - 2 if n_q >= 7 else n_q - 1
+            q_lo = q_d[:, idx_lo]
+            q_med = q_d[:, idx_med]
+            q_hi = q_d[:, idx_hi]
+            adv_tail = F.relu(-sgn * ((q_hi - q_med) - (q_med - q_lo)))
+        else:
+            adv_tail = z_a
+        mu_4 = alpha_c - sgn * (0.30 * conf_d * vol_d + 0.25 * adv_tail)
+
+        mu_s = torch.stack([mu_0, mu_1, mu_2, mu_3, mu_4], dim=-1)
+        if use_placebo:
+            delta_s = mu_s - alpha_c.unsqueeze(-1)
+            delta_pl = _roll_within_fm8_buckets(delta_s.detach(), valid_p, p_safe, _FM8_NUM_BUCKETS)
+            alpha_sys_eff = _roll_within_fm8_buckets(
+                alpha_sys.detach(), valid_p, p_safe, _FM8_NUM_BUCKETS
+            )
+            r_sys_eff = _roll_within_fm8_buckets(r_sys.detach(), valid_p, p_safe, _FM8_NUM_BUCKETS)
+            mu_s = alpha_c.unsqueeze(-1) + delta_pl
+        else:
+            alpha_sys_eff = alpha_sys
+            r_sys_eff = r_sys
+
+        scale_ref = abs_alpha + 0.25 * vol_d + 1e-4
+        denom_dd = abs_alpha + vol_d + 1e-4
+        signed_pnl = sgn.unsqueeze(-1) * mu_s
+
+        worst_pnl = (
+            -(1.0 / cf_sim.softmin_beta)
+            * torch.logsumexp(-cf_sim.softmin_beta * signed_pnl / scale_ref.unsqueeze(-1), dim=-1)
+            * scale_ref
+        )
+        active_bet = torch.tanh(abs_alpha / (0.25 * vol_d + 1e-4))
+        p_flip = active_bet * torch.sigmoid(-cf_sim.flip_tau * worst_pnl / scale_ref)
+        drawdown_frac = F.relu((abs_alpha - worst_pnl) / denom_dd).clamp(0.0, 2.0)
+        e_cf = (p_flip + 0.5 * drawdown_frac).clamp(0.0, 3.0)
+
+        scenario_drawdowns = F.relu(
+            (abs_alpha.unsqueeze(-1) - signed_pnl) / denom_dd.unsqueeze(-1)
+        ).clamp(0.0, 2.0)
+
+        cf_trace = torch.cat(
+            [
+                torch.tanh(scenario_drawdowns),
+                (worst_pnl / scale_ref).clamp(-4.0, 4.0).unsqueeze(-1),
+                p_flip.unsqueeze(-1),
+                e_cf.unsqueeze(-1),
+                (alpha_sys_eff / denom_dd).clamp(-4.0, 4.0).unsqueeze(-1),
+                (r_sys_eff / denom_dd).clamp(-4.0, 4.0).unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+
+        vp2 = valid_p.unsqueeze(-1)
+        e_cf = torch.where(valid_p, e_cf, z_a)
+        p_flip = torch.where(valid_p, p_flip, z_a)
+        worst_pnl = torch.where(valid_p, worst_pnl, z_a)
+        alpha_sys_eff = torch.where(valid_p, alpha_sys_eff, z_a)
+        r_sys_eff = torch.where(valid_p, r_sys_eff, z_a)
+        scenario_drawdowns = torch.where(
+            vp2, scenario_drawdowns, torch.zeros_like(scenario_drawdowns)
+        )
+        cf_trace = torch.where(vp2, cf_trace, torch.zeros_like(cf_trace))
+
+        return dict(
+            e_cf=e_cf.to(dtype=orig_dtype),
+            p_flip=p_flip.to(dtype=orig_dtype),
+            worst_pnl=worst_pnl.to(dtype=orig_dtype),
+            cf_trace=cf_trace.to(dtype=orig_dtype),
+            scenario_drawdowns=scenario_drawdowns.to(dtype=orig_dtype),
+            alpha_sys=alpha_sys_eff.to(dtype=orig_dtype),
+            r_sys=r_sys_eff.to(dtype=orig_dtype),
+        )
 
 
 class InducedFactorCrossAttention(nn.Module):
@@ -867,6 +1596,9 @@ class InducedFactorCrossAttention(nn.Module):
         n_heads: int = 4,
         context_dim: int = 0,
         init_gate: float = 0.05,
+        use_post_sdpa_gate: str = "off",
+        use_loop_value_residual: bool = False,
+        use_peri_ln: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 4:
@@ -877,12 +1609,20 @@ class InducedFactorCrossAttention(nn.Module):
             raise ValueError(
                 f"hidden_dim ({hidden_dim}) debe ser divisible por n_heads ({n_heads})"
             )
+        if use_post_sdpa_gate not in ("off", "head_scalar", "elementwise"):
+            raise ValueError(
+                "use_post_sdpa_gate must be 'off', 'head_scalar', or 'elementwise'; "
+                f"got {use_post_sdpa_gate!r}"
+            )
 
         self.hidden_dim = int(hidden_dim)
         self.n_landmarks = int(n_landmarks)
         self.n_heads = int(n_heads)
         self.head_dim = self.hidden_dim // self.n_heads
         self.context_dim = int(context_dim)
+        self.use_post_sdpa_gate = str(use_post_sdpa_gate)
+        self.use_loop_value_residual = bool(use_loop_value_residual)
+        self.use_peri_ln = bool(use_peri_ln)
 
         self.in_norm = _RMSNorm(self.hidden_dim)
         self.landmarks = nn.Parameter(
@@ -924,6 +1664,27 @@ class InducedFactorCrossAttention(nn.Module):
 
         # Compuerta `single_zero_v1` (`0.05`): casi identidad al nacer con gradiente paso-0 vivo
         self.out_gate = nn.Parameter(torch.full((), float(init_gate), dtype=torch.float32))
+        # U-08: Opt-in post-SDPA Gated Attention (Qiu et al., NeurIPS 2025, arXiv:2505.06708)
+        # Single-Zero W_theta = 0 => 1 + (2*sigmoid(0) - 1) == 1.000000 exact identity at init!
+        if self.use_post_sdpa_gate == "head_scalar":
+            self.post_sdpa_gate_proj: nn.Linear | None = nn.Linear(
+                self.hidden_dim, self.n_heads, bias=False
+            )
+            nn.init.zeros_(self.post_sdpa_gate_proj.weight)
+        elif self.use_post_sdpa_gate == "elementwise":
+            self.post_sdpa_gate_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+            nn.init.zeros_(self.post_sdpa_gate_proj.weight)
+        else:
+            self.post_sdpa_gate_proj = None
+        # U-08: Opt-in ResFormer first-loop value residual (Zhou et al., arXiv:2410.17897)
+        if self.use_loop_value_residual:
+            self.v_res_logit: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.n_heads, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("v_res_logit", None)
+        # U-11: Opt-in Peri-LN post-sublayer RMSNorm (Kim et al., arXiv:2502.02732)
+        self.post_norm: _RMSNorm | None = _RMSNorm(self.hidden_dim) if self.use_peri_ln else None
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         # [L, D] -> [1, H, L, d_h]
@@ -942,6 +1703,9 @@ class InducedFactorCrossAttention(nn.Module):
         factor_mat: torch.Tensor | None = None,
         step_emb: torch.Tensor | None = None,
         regime_vec: torch.Tensor | None = None,
+        v0_cache: torch.Tensor | None = None,
+        return_v_cache: bool = False,
+        compute_entropy: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Ejecuta atención transversal `O(N * R)` invariante a `F` y equivariante en activos."""
         n_assets = h.shape[0]
@@ -953,7 +1717,14 @@ class InducedFactorCrossAttention(nn.Module):
         if step_emb is not None:
             q_land = q_land + step_emb.to(device=device, dtype=dtype).unsqueeze(0)
         if self.regime_to_land is not None and regime_vec is not None:
-            reg = regime_vec.to(device=device, dtype=dtype).reshape(-1)
+            rv = regime_vec.to(device=device, dtype=dtype)
+            if rv.ndim == 2:
+                if rv.shape[0] > 0:
+                    reg = torch.where((rv == rv[0:1]).all(), rv[0], rv.mean(dim=0))
+                else:
+                    reg = rv.mean(dim=0)
+            else:
+                reg = rv.reshape(-1)
             q_land = q_land + self.regime_to_land(reg).unsqueeze(0)
 
         # Fase 0 (F-invariante): tokens factoriales `B_n^T @ h / max(N, 1)` -> `[M, D]`
@@ -994,33 +1765,85 @@ class InducedFactorCrossAttention(nn.Module):
         land_b = self.norm_b(land_tilde)
         q2 = self.q2_norm(self._split_heads(self.q2(h_n)))
         k2 = self.k2_norm(self._split_heads(self.k2(land_b)))
-        v2 = self._split_heads(self.v2(land_b))
-        bcast = self._merge_heads(F.scaled_dot_product_attention(q2, k2, v2))
+        v2_raw = self._split_heads(self.v2(land_b))
+        v2 = v2_raw
+        if self.use_loop_value_residual and self.v_res_logit is not None and v0_cache is not None:
+            lam_v = torch.tanh(self.v_res_logit.to(device=device, dtype=dtype)).view(
+                1, self.n_heads, 1, 1
+            )
+            v2 = (1.0 - lam_v) * v2_raw + lam_v * v0_cache.to(device=device, dtype=dtype)
+        sdpa_scale = (8.0 / float(self.head_dim)) if self.head_dim > 64 else None
+        bcast_h = F.scaled_dot_product_attention(q2, k2, v2, scale=sdpa_scale)
+        if self.post_sdpa_gate_proj is not None:
+            g_raw = self.post_sdpa_gate_proj(h_n)
+            if self.use_post_sdpa_gate == "head_scalar":
+                g_mul = (
+                    (2.0 * torch.sigmoid(g_raw)).transpose(0, 1).view(1, self.n_heads, n_assets, 1)
+                )
+            else:
+                g_mul = 2.0 * torch.sigmoid(self._split_heads(g_raw))
+            bcast_h = bcast_h * g_mul
+        bcast = self._merge_heads(bcast_h)
         delta = self.out_proj(bcast)
+        if self.post_norm is not None:
+            delta = self.post_norm(delta)
 
         # Entropía de atención landmark en dispositivo (O(N * R), 0 host-syncs)
-        with torch.no_grad():
-            inv_s = 1.0 / math.sqrt(float(self.head_dim))
-            logits_b = torch.matmul(q2.float(), k2.float().transpose(-1, -2)) * inv_s
-            p_b = torch.softmax(logits_b, dim=-1)
-            ent = -(p_b * torch.log(p_b.clamp_min(1e-8))).sum(dim=-1).mean().to(dtype=dtype)
+        if compute_entropy:
+            with torch.no_grad():
+                inv_s = (
+                    (8.0 / float(self.head_dim))
+                    if self.head_dim > 64
+                    else (1.0 / math.sqrt(float(self.head_dim)))
+                )
+                logits_b = torch.matmul(q2.float(), k2.float().transpose(-1, -2)) * inv_s
+                p_b = torch.softmax(logits_b, dim=-1)
+                ent = -(p_b * torch.log(p_b.clamp_min(1e-8))).sum(dim=-1).mean().to(dtype=dtype)
+        else:
+            ent = torch.zeros((), device=device, dtype=dtype)
 
         out = h + self.out_gate.to(device=device, dtype=dtype) * delta
-        return out, dict(landmark_attn_entropy=ent)
+        diag_out: dict[str, torch.Tensor] = dict(landmark_attn_entropy=ent)
+        if return_v_cache:
+            diag_out["v2_cache"] = v2_raw
+        return out, diag_out
 
 
 class _WeightTiedContractiveIntegrator(nn.Module):
     """Integrador contractivo weight-tied con `_SpectralLinear` puro (0 mutación en `forward`)."""
 
-    def __init__(self, hidden_dim: int, *, lipschitz_bound: float = 0.90) -> None:
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        lipschitz_bound: float = 0.90,
+        loop_integrator_kind: str = "banach_tanh",
+    ) -> None:
         super().__init__()
+        if loop_integrator_kind not in ("banach_tanh", "symplectic_peri"):
+            raise ValueError(
+                "loop_integrator_kind must be 'banach_tanh' or 'symplectic_peri'; "
+                f"got {loop_integrator_kind!r}"
+            )
         self.hidden_dim = int(hidden_dim)
         self.lipschitz_bound = float(lipschitz_bound)
+        self.loop_integrator_kind = str(loop_integrator_kind)
         self.sn_x0 = _SpectralLinear(self.hidden_dim, self.hidden_dim)
         self.sn_h = _SpectralLinear(self.hidden_dim, self.hidden_dim)
         self.sn_fb = _SpectralLinear(self.hidden_dim, self.hidden_dim)
         self.sn_out = _SpectralLinear(self.hidden_dim, self.hidden_dim)
         self.beta_logit = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        if self.loop_integrator_kind == "symplectic_peri":
+            self.peri_pre: _RMSNorm | None = _RMSNorm(self.hidden_dim)
+            self.peri_post: _RMSNorm | None = _RMSNorm(self.hidden_dim)
+            self.symp_out: nn.Linear | None = nn.Linear(
+                self.hidden_dim, self.hidden_dim, bias=False
+            )
+            nn.init.zeros_(self.symp_out.weight)
+        else:
+            self.peri_pre = None
+            self.peri_post = None
+            self.symp_out = None
 
     @torch.no_grad()
     def update_spectral_buffers(self, *, n_iters: int | None = None) -> None:
@@ -1063,6 +1886,26 @@ class _WeightTiedContractiveIntegrator(nn.Module):
             + self.sn_h(h_moe, cached_weight=w_h)
             + self.sn_fb(fb, cached_weight=w_fb)
         ) * inv_sqrt3
+        if (
+            self.loop_integrator_kind == "symplectic_peri"
+            and self.peri_pre is not None
+            and self.peri_post is not None
+            and self.symp_out is not None
+        ):
+            # U-11: Non-saturating Stormer-Verlet Peri-LN symplectic shear with Single-Zero gate
+            d_half = self.hidden_dim // 2
+            q_s, p_s = z[..., :d_half], z[..., d_half : 2 * d_half]
+            drive = self.peri_post(F.silu(self.peri_pre(pre)))
+            d_q, d_p = drive[..., :d_half], drive[..., d_half : 2 * d_half]
+            p_half = p_s + 0.5 * d_p
+            q_next = q_s + d_q
+            p_next = p_half + 0.5 * d_p
+            z_symp = (
+                torch.cat((q_next, p_next, z[..., 2 * d_half :]), dim=-1)
+                if 2 * d_half < self.hidden_dim
+                else torch.cat((q_next, p_next), dim=-1)
+            )
+            return z + self.symp_out(z_symp - z)
         delta = torch.tanh(self.sn_out(torch.tanh(pre), cached_weight=w_out)) * self.lipschitz_bound
         beta = (0.15 + 0.45 * torch.sigmoid(self.beta_logit)).to(device=z.device, dtype=z.dtype)
         l_b = self.lipschitz_bound
@@ -1112,13 +1955,13 @@ class AdaptiveLoopHaltGate(nn.Module):
         step_exp = step_emb.to(device=device, dtype=dtype).unsqueeze(0).expand(n_assets, -1)
         meta = torch.cat(
             [
-                self.ctx_norm(ctx.to(device=device, dtype=dtype)),
+                _safe_layernorm_fp64(self.ctx_norm, ctx.to(device=device, dtype=dtype)),
                 step_exp,
                 diag_4.detach().to(device=device, dtype=dtype),
             ],
             dim=-1,
         )
-        feat = F.silu(self.h_proj(self.h_norm(z_k)) + self.meta_proj(meta))
+        feat = F.silu(self.h_proj(_safe_layernorm_fp64(self.h_norm, z_k)) + self.meta_proj(meta))
         mlp_logit = self.out_lin(feat).squeeze(-1)
         risk_det = risk_k.detach().to(device=device, dtype=dtype)
         wors_det = worsened.detach().to(device=device, dtype=dtype).clamp_min(0.0)
@@ -1158,6 +2001,11 @@ class LoopedCrossAssetTransformer(nn.Module):
         monotonic_penalty: float = 5.0,
         use_fused_blackwell_kernels: bool = True,
         norm_kind: str = "layernorm",
+        use_post_sdpa_gate: str = "off",
+        use_loop_value_residual: bool = False,
+        use_peri_ln: bool = False,
+        use_decoupled_v3_balance: bool = False,
+        loop_integrator_kind: str = "banach_tanh",
     ) -> None:
         super().__init__()
         if hidden_dim < 8 or context_dim < 1:
@@ -1184,6 +2032,11 @@ class LoopedCrossAssetTransformer(nn.Module):
         self.monotonic_penalty = float(monotonic_penalty)
         self.use_fused_blackwell_kernels = bool(use_fused_blackwell_kernels)
         self.norm_kind = str(norm_kind)
+        self.use_post_sdpa_gate = str(use_post_sdpa_gate)
+        self.use_loop_value_residual = bool(use_loop_value_residual)
+        self.use_peri_ln = bool(use_peri_ln)
+        self.use_decoupled_v3_balance = bool(use_decoupled_v3_balance)
+        self.loop_integrator_kind = str(loop_integrator_kind)
 
         # Compatibilidad de estado con `model.py:step_matured` (`layer_precision <= 1.0`)
         self.register_buffer("layer_precision", torch.ones(self.hidden_dim, dtype=torch.float32))
@@ -1245,6 +2098,9 @@ class LoopedCrossAssetTransformer(nn.Module):
                     n_heads=resolved_heads,
                     context_dim=self.context_dim,
                     init_gate=0.05,
+                    use_post_sdpa_gate=self.use_post_sdpa_gate,
+                    use_loop_value_residual=self.use_loop_value_residual,
+                    use_peri_ln=self.use_peri_ln,
                 )
         else:
             self.cross_asset_attn = None
@@ -1261,6 +2117,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 mode=moe_mode,
                 use_fused_blackwell_kernels=self.use_fused_blackwell_kernels,
                 build_default_router=False,
+                use_decoupled_v3_balance=self.use_decoupled_v3_balance,
             )
             self.step_routers = nn.ModuleList(
                 [_StepLOOMRouter(route_ctx_dim, n_routed_experts) for _ in range(self.max_loops)]
@@ -1284,7 +2141,9 @@ class LoopedCrossAssetTransformer(nn.Module):
 
         # 1 solo integrador contractivo weight-tied con `_SpectralLinear` puro
         self.contractive_integrator = _WeightTiedContractiveIntegrator(
-            self.hidden_dim, lipschitz_bound=self.lipschitz_bound
+            self.hidden_dim,
+            lipschitz_bound=self.lipschitz_bound,
+            loop_integrator_kind=self.loop_integrator_kind,
         )
 
         # Simulador contrafactual compartido (0 parámetros) + compuerta humana de parada por activo
@@ -1346,6 +2205,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         conflict_cur: torch.Tensor,
         w_opt: torch.Tensor | None,
         cf_cache: dict[str, torch.Tensor | None] | None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[
         dict[str, torch.Tensor],
         torch.Tensor,
@@ -1360,16 +2220,30 @@ class LoopedCrossAssetTransformer(nn.Module):
         n_assets = pred["alpha"].shape[0]
         device, dtype = pred["alpha"].device, pred["alpha"].dtype
 
-        en_k = verifier(
-            pred,
-            exposures=exposures,
-            ood_energy=ood_cur,
-            horizon_mask=horizon_mask,
-        )
+        valid_p: torch.Tensor | None = None
+        if fm8_partition_ids is not None:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, valid_p, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            en_k = verifier(
+                pred,
+                exposures=exposures,
+                ood_energy=ood_cur,
+                horizon_mask=horizon_mask,
+                fm8_partition_ids=fm8_partition_ids,
+            )
+        else:
+            en_k = verifier(
+                pred,
+                exposures=exposures,
+                ood_energy=ood_cur,
+                horizon_mask=horizon_mask,
+            )
         e_struct = en_k["per_asset"]
 
         if use_counterfactual:
-            cf_out = cf_sim(
+            cf_out = _run_cf_sim_fm8(
+                cf_sim,
                 pred["alpha"][:, 0],
                 pred["vol_pred"][:, 0],
                 high_snr_context=ctx,
@@ -1380,6 +2254,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 conflict=conflict_cur,
                 factor_cache=cf_cache,
                 placebo_mode=eff_placebo,
+                fm8_partition_ids=fm8_partition_ids,
             )
             e_cf = cf_out["e_cf"]
             cf_trace = cf_out["cf_trace"]
@@ -1399,8 +2274,16 @@ class LoopedCrossAssetTransformer(nn.Module):
         )
 
         e_struct_log = torch.log1p(e_struct.clamp_min(0.0))
-        risk = e_struct_log + e_cf + 0.5 * conflict_cur + 0.5 * e_epist
-        diag_4 = torch.stack([e_struct_log, e_cf, conflict_cur, e_epist], dim=-1)
+        if valid_p is not None:
+            z1 = torch.zeros(n_assets, device=device, dtype=dtype)
+            e_epist = torch.where(valid_p, e_epist, z1)
+            e_struct_log = torch.where(valid_p, e_struct_log, z1)
+            conf_eff = torch.where(valid_p, conflict_cur, z1)
+            risk = e_struct_log + e_cf + 0.5 * conf_eff + 0.5 * e_epist
+            diag_4 = torch.stack([e_struct_log, e_cf, conf_eff, e_epist], dim=-1)
+        else:
+            risk = e_struct_log + e_cf + 0.5 * conflict_cur + 0.5 * e_epist
+            diag_4 = torch.stack([e_struct_log, e_cf, conflict_cur, e_epist], dim=-1)
         return en_k, e_cf, cf_trace, p_flip, scen_dd, e_epist, risk, diag_4
 
     @staticmethod
@@ -1472,14 +2355,36 @@ class LoopedCrossAssetTransformer(nn.Module):
         n_assets = x0.shape[0]
         device, dtype = x0.device, x0.dtype
 
+        fm8_native = getattr(v15_context, "fm8_partition_id", None)
+        eff_v_nat: torch.Tensor | None = None
+        if fm8_native is not None:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, eff_v_nat, _ = _prepare_fm8_buckets(fm8_native, n_assets, device)
+            if isinstance(head, nn.Module):
+                from .model import _FM8BoundHeadProxy
+
+                if not isinstance(head, _FM8BoundHeadProxy):
+                    head = _FM8BoundHeadProxy(head, fm8_native)
+
         ctx = torch.nan_to_num(
             context.to(device=device, dtype=dtype), nan=0.0, posinf=0.0, neginf=0.0
         )
-        reg_vec = (
-            regime_vec.to(device=device, dtype=dtype).reshape(-1)
-            if regime_vec is not None
-            else ctx.mean(dim=0)
-        )
+        if fm8_native is not None:
+            from .deep_cross_attention_sota import _reduce_regime_vec_1d
+
+            reg_vec = _reduce_regime_vec_1d(
+                regime_vec if regime_vec is not None else ctx,
+                device=device,
+                dtype=dtype,
+                fm8_partition_id=fm8_native,
+                n_assets=n_assets,
+            )
+        elif regime_vec is not None:
+            _rv = regime_vec.to(device=device, dtype=dtype)
+            reg_vec = _rv if _rv.ndim == 2 else _rv.reshape(-1)
+        else:
+            reg_vec = ctx.mean(dim=0)
         ood_cur = (
             torch.nan_to_num(
                 ood_energy.detach().to(device=device, dtype=dtype).reshape(n_assets),
@@ -1500,6 +2405,12 @@ class LoopedCrossAssetTransformer(nn.Module):
             if conflict is not None
             else torch.zeros(n_assets, device=device, dtype=dtype)
         )
+        if eff_v_nat is not None:
+            ev2_nat = eff_v_nat.unsqueeze(-1)
+            x0 = torch.where(ev2_nat, x0, torch.zeros_like(x0))
+            ctx = torch.where(ev2_nat, ctx, torch.zeros_like(ctx))
+            ood_cur = torch.where(eff_v_nat, ood_cur, torch.zeros_like(ood_cur))
+            conflict_cur = torch.where(eff_v_nat, conflict_cur, torch.zeros_like(conflict_cur))
 
         # Izado UNA vez por sesión: pesos espectrales, matriz factorial `F_mat` y cache CF FP32
         cached_spec_w = self.contractive_integrator.compute_spectral_weights(update_buffers=False)
@@ -1510,14 +2421,18 @@ class LoopedCrossAssetTransformer(nn.Module):
                 n_assets=n_assets,
                 device=device,
                 dtype=dtype,
+                fm8_partition_ids=fm8_native,
             )
             if self.use_cross_asset_attn
             else None
         )
         cf_cache = (
-            prepare_cf_factor_cache(
+            _prepare_cf_factor_cache_fm8(
                 exposures=exposures,
                 rmt_loadings=rmt_loadings,
+                fm8_partition_ids=fm8_native,
+                n_assets=n_assets,
+                ridge=self.cf_sim.ridge,
                 device=device,
                 dtype=dtype,
             )
@@ -1589,6 +2504,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         e_cf_k0 = torch.zeros(n_assets, device=device, dtype=dtype)
         risk_k0_det = torch.zeros(n_assets, device=device, dtype=dtype)
 
+        v0_attn_cache: torch.Tensor | None = None
         for k in range(self.max_loops):
             step_e_raw = self.step_embed.weight[k].to(device=device, dtype=dtype)
             step_e = self.step_emb_proj(step_e_raw)
@@ -1603,17 +2519,44 @@ class LoopedCrossAssetTransformer(nn.Module):
                 )
 
             # Inyección Huginn + AdaRMSNorm FiLM por paso
-            u_k = self.u_norm(z + x0_inj_vec + fb_vec)
+            u_k = _safe_layernorm_fp64(self.u_norm, z + x0_inj_vec + fb_vec)
             u_k = u_k * (1.0 + film_g.unsqueeze(0)) + film_b.unsqueeze(0) + step_e.unsqueeze(0)
 
             # Atención transversal O(N * R) weight-tied e invariante a `F`
             if self.cross_asset_attn is not None:
-                u_attn, attn_diag = self.cross_asset_attn(
-                    u_k,
-                    factor_mat=hoisted_f_mat,
-                    step_emb=step_e,
-                    regime_vec=reg_vec,
-                )
+                if fm8_native is not None:
+                    from .deep_cross_attention_sota import _run_xasset_attn_qkv
+
+                    u_attn, attn_diag = _run_xasset_attn_qkv(
+                        self.cross_asset_attn,
+                        u_k,
+                        u_k,
+                        u_k,
+                        factor_mat=hoisted_f_mat,
+                        step_emb=step_e,
+                        regime_vec=reg_vec,
+                        fm8_partition_id=fm8_native,
+                    )
+                elif self.use_loop_value_residual and isinstance(
+                    self.cross_asset_attn, InducedFactorCrossAttention
+                ):
+                    u_attn, attn_diag = self.cross_asset_attn(
+                        u_k,
+                        factor_mat=hoisted_f_mat,
+                        step_emb=step_e,
+                        regime_vec=reg_vec,
+                        v0_cache=v0_attn_cache,
+                        return_v_cache=(k == 0),
+                    )
+                    if k == 0 and "v2_cache" in attn_diag:
+                        v0_attn_cache = attn_diag["v2_cache"]
+                else:
+                    u_attn, attn_diag = self.cross_asset_attn(
+                        u_k,
+                        factor_mat=hoisted_f_mat,
+                        step_emb=step_e,
+                        regime_vec=reg_vec,
+                    )
                 landmark_ents.append(attn_diag["landmark_attn_entropy"])
                 if "diff_lambda_mean" in attn_diag:
                     diff_lambdas.append(attn_diag["diff_lambda_mean"])
@@ -1647,14 +2590,19 @@ class LoopedCrossAssetTransformer(nn.Module):
                 router_diags.append(r_diag)
                 router_probs_list.append(r_diag["router_probs"].detach())  # type: ignore[union-attr]
             else:
-                assert self.shared_ffn is not None
+                if not (self.shared_ffn is not None):
+                    raise RuntimeError("Invariant violation: self.shared_ffn is not None")
                 h_moe = u_attn + self.shared_ffn(u_attn)
 
             # Integración contractiva de Banach (cero mutación de buffers en `forward`)
             z_cand = self.contractive_integrator(x0, z, h_moe, fb_vec, cached_weights=cached_spec_w)
+            if eff_v_nat is not None:
+                z_cand = torch.where(eff_v_nat.unsqueeze(-1), z_cand, torch.zeros_like(z_cand))
 
             # Ciclo Verify -> Measure -> Counterfactual Stress-Test
             pred_cand = head(z_cand, exposures=exposures)
+            if eff_v_nat is not None:
+                pred_cand = _mask_pred_dict_fm8(pred_cand, eff_v_nat, n_assets)
             (
                 en_cand,
                 e_cf_cand,
@@ -1678,6 +2626,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 conflict_cur=conflict_cur,
                 w_opt=w_opt,
                 cf_cache=cf_cache,
+                fm8_partition_ids=fm8_native,
             )
 
             if k == 0:
@@ -1698,7 +2647,13 @@ class LoopedCrossAssetTransformer(nn.Module):
                 eff_diag4 = diag4_cand
                 energy_traj.append(best_risk.mean())
             elif early_exit:
-                assert best_risk is not None and best_pred is not None and best_energy is not None
+                if not (
+                    best_risk is not None and best_pred is not None and best_energy is not None
+                ):
+                    raise RuntimeError(
+                        "Invariant violation: best_risk is not None and best_pred is not None and "
+                        "best_energy is not None"
+                    )
                 worsened = F.relu(risk_cand - best_risk)
                 improved = risk_cand.detach() <= best_risk + 1e-6
                 accept_bool = active_mask & improved
@@ -1734,13 +2689,19 @@ class LoopedCrossAssetTransformer(nn.Module):
                 eff_diag4 = torch.where(accept_bool.unsqueeze(-1), diag4_cand, prev_diag4)
                 energy_traj.append(best_risk.mean())
             else:
-                assert best_risk is not None and best_pred is not None
+                if not (best_risk is not None and best_pred is not None):
+                    raise RuntimeError(
+                        "Invariant violation: best_risk is not None and best_pred is not None"
+                    )
                 worsened = F.relu(risk_cand - best_risk)
                 accept_k = torch.exp(-self.monotonic_penalty * worsened)
                 accept_list.append(accept_k)
                 a1 = accept_k.unsqueeze(-1)
                 z_eff = a1 * z_cand + (1.0 - a1) * z
                 pred_eff = _blend_head_predictions(pred_cand, best_pred, accept_k)
+                if eff_v_nat is not None:
+                    z_eff = torch.where(eff_v_nat.unsqueeze(-1), z_eff, torch.zeros_like(z_eff))
+                    pred_eff = _mask_pred_dict_fm8(pred_eff, eff_v_nat, n_assets)
                 best_pred = pred_eff
                 best_z = z_eff
                 best_energy = en_cand
@@ -1759,6 +2720,9 @@ class LoopedCrossAssetTransformer(nn.Module):
                 remaining = remaining * (1.0 - lambda_k)
             else:
                 p_k = remaining
+            if eff_v_nat is not None:
+                p_k = torch.where(eff_v_nat, p_k, torch.zeros_like(p_k))
+                remaining = torch.where(eff_v_nat, remaining, torch.zeros_like(remaining))
 
             h_acc = h_acc + p_k.unsqueeze(-1) * z_eff
             expected_steps = expected_steps + float(k + 1) * p_k
@@ -1774,21 +2738,47 @@ class LoopedCrossAssetTransformer(nn.Module):
             z = z_eff
 
         # Estado y predicción final (reutilizando `pred_eff`: `<= K + 1` llamadas totales a `head`)
-        assert best_pred is not None and best_energy is not None
+        if not (best_pred is not None and best_energy is not None):
+            raise RuntimeError(
+                "Invariant violation: best_pred is not None and best_energy is not None"
+            )
         if early_exit or self.max_loops == 1:
-            final_hidden = best_z
-            final_pred = best_pred
+            final_hidden = (
+                torch.where(eff_v_nat.unsqueeze(-1), best_z, torch.zeros_like(best_z))
+                if eff_v_nat is not None
+                else best_z
+            )
+            final_pred = (
+                _mask_pred_dict_fm8(best_pred, eff_v_nat, n_assets)
+                if eff_v_nat is not None
+                else best_pred
+            )
             final_energy = best_energy
         else:
-            final_hidden = h_acc
-            final_pred = head(h_acc, exposures=exposures)
-            step_outputs[-1] = final_pred
-            final_energy = verifier(
-                final_pred,
-                exposures=exposures,
-                ood_energy=ood_cur,
-                horizon_mask=horizon_mask,
+            final_hidden = (
+                torch.where(eff_v_nat.unsqueeze(-1), h_acc, torch.zeros_like(h_acc))
+                if eff_v_nat is not None
+                else h_acc
             )
+            final_pred = head(final_hidden, exposures=exposures)
+            if eff_v_nat is not None:
+                final_pred = _mask_pred_dict_fm8(final_pred, eff_v_nat, n_assets)
+            step_outputs[-1] = final_pred
+            if fm8_native is not None:
+                final_energy = verifier(
+                    final_pred,
+                    exposures=exposures,
+                    ood_energy=ood_cur,
+                    horizon_mask=horizon_mask,
+                    fm8_partition_ids=fm8_native,
+                )
+            else:
+                final_energy = verifier(
+                    final_pred,
+                    exposures=exposures,
+                    ood_energy=ood_cur,
+                    horizon_mask=horizon_mask,
+                )
 
         # PonderNet KL con prior geométrico guiado por riesgo (calma -> k=1, estrés -> k=2..3)
         halting_dist = torch.stack(halt_probs_list, dim=-1)  # [N, K]

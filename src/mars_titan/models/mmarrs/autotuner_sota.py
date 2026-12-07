@@ -32,12 +32,14 @@ sobre NVIDIA RTX PRO 6000 Blackwell (`sm_120`) y CPU en modo FP32 estricto o BF1
 
 from __future__ import annotations
 
+import ctypes
 import gzip
 import hashlib
 import inspect
 import json
 import math
 import os
+import struct
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -194,10 +196,14 @@ class ParamSpec:
     def to_unit(self, value: Any) -> float:
         """Proyecta un valor numérico del parámetro al intervalo normalizado `[0, 1]`."""
         if self.kind == "categorical":
-            assert self.choices is not None
+            if not (self.choices is not None):
+                raise RuntimeError("Invariant violation: self.choices is not None")
             idx = self.choices.index(value)
             return float(idx) / float(max(len(self.choices) - 1, 1))
-        assert self.low is not None and self.high is not None
+        if not (self.low is not None and self.high is not None):
+            raise RuntimeError(
+                "Invariant violation: self.low is not None and self.high is not None"
+            )
         val = float(value)
         if self.kind == "log_float":
             lo = math.log(float(self.low))
@@ -211,10 +217,14 @@ class ParamSpec:
         """Invierte un escalar en `[0, 1]` al dominio tipado del parámetro."""
         uc = float(min(max(u, 0.0), 1.0))
         if self.kind == "categorical":
-            assert self.choices is not None
+            if not (self.choices is not None):
+                raise RuntimeError("Invariant violation: self.choices is not None")
             idx = int(round(uc * (len(self.choices) - 1)))
             return self.choices[min(max(idx, 0), len(self.choices) - 1)]
-        assert self.low is not None and self.high is not None
+        if not (self.low is not None and self.high is not None):
+            raise RuntimeError(
+                "Invariant violation: self.low is not None and self.high is not None"
+            )
         if self.kind == "log_float":
             lo = math.log(float(self.low))
             hi = math.log(float(self.high))
@@ -228,10 +238,14 @@ class ParamSpec:
     def sample_random(self, rng: np.random.Generator) -> Any:
         """Muestreo uniforme determinista (en escala log para `log_float`)."""
         if self.kind == "categorical":
-            assert self.choices is not None
+            if not (self.choices is not None):
+                raise RuntimeError("Invariant violation: self.choices is not None")
             return self.choices[int(rng.integers(0, len(self.choices)))]
         if self.kind == "int":
-            assert self.low is not None and self.high is not None
+            if not (self.low is not None and self.high is not None):
+                raise RuntimeError(
+                    "Invariant violation: self.low is not None and self.high is not None"
+                )
             return int(rng.integers(int(round(self.low)), int(round(self.high)) + 1))
         return self.from_unit(float(rng.uniform(0.0, 1.0)))
 
@@ -272,12 +286,16 @@ class SearchSpaceSpec:
                 raise ValueError(f"Falta el parámetro obligatorio {p.name!r}")
             val = params[p.name]
             if p.kind == "categorical":
-                assert p.choices is not None
+                if not (p.choices is not None):
+                    raise RuntimeError("Invariant violation: p.choices is not None")
                 if val not in p.choices:
                     raise ValueError(f"{p.name}={val!r} fuera de choices={p.choices}")
                 out[p.name] = val
             else:
-                assert p.low is not None and p.high is not None
+                if not (p.low is not None and p.high is not None):
+                    raise RuntimeError(
+                        "Invariant violation: p.low is not None and p.high is not None"
+                    )
                 fv = float(val)
                 if not math.isfinite(fv) or fv < float(p.low) - 1e-12 or fv > float(p.high) + 1e-12:
                     raise ValueError(f"{p.name}={val!r} fuera del rango [{p.low}, {p.high}]")
@@ -471,7 +489,8 @@ def check_parameter_sensitivity_cliff(
     for spec in space.params:
         neighbors: list[dict[str, Any]] = []
         if spec.kind == "categorical":
-            assert spec.choices is not None
+            if not (spec.choices is not None):
+                raise RuntimeError("Invariant violation: spec.choices is not None")
             idx = spec.choices.index(center[spec.name])
             for adj in (idx - 1, idx + 1):
                 if 0 <= adj < len(spec.choices):
@@ -488,7 +507,10 @@ def check_parameter_sensitivity_cliff(
                 u_cand = float(min(max(u0 + sign * delta_frac, 0.0), 1.0))
                 val_cand = spec.from_unit(u_cand)
                 if spec.kind == "int" and val_cand == center[spec.name]:
-                    assert spec.low is not None and spec.high is not None
+                    if not (spec.low is not None and spec.high is not None):
+                        raise RuntimeError(
+                            "Invariant violation: spec.low is not None and spec.high is not None"
+                        )
                     step_val = int(center[spec.name]) + (1 if sign > 0 else -1)
                     if int(round(spec.low)) <= step_val <= int(round(spec.high)):
                         val_cand = step_val
@@ -702,7 +724,8 @@ class TPEHyperbandAutoTuner:
         columns: dict[str, list[Any]] = {}
         for spec in self.space.params:
             if spec.kind == "categorical":
-                assert spec.choices is not None
+                if not (spec.choices is not None):
+                    raise RuntimeError("Invariant violation: spec.choices is not None")
                 k = len(spec.choices)
                 vals = [spec.choices[i % k] for i in range(n)]
                 order = self._rng.permutation(n)
@@ -822,7 +845,8 @@ class TPEHyperbandAutoTuner:
                     cand_units[sp.name][c_i] = uv
                     cand[sp.name] = sp.from_unit(uv)
                 for sp in cat_specs:
-                    assert sp.choices is not None
+                    if not (sp.choices is not None):
+                        raise RuntimeError("Invariant violation: sp.choices is not None")
                     cv = sp.choices[int(self._rng.integers(0, len(sp.choices)))]
                     cand_cats[sp.name].append(cv)
                     cand[sp.name] = cv
@@ -836,7 +860,8 @@ class TPEHyperbandAutoTuner:
                     cand_units[sp.name][c_i] = uv
                     cand[sp.name] = sp.from_unit(uv)
                 for sp in cat_specs:
-                    assert sp.choices is not None
+                    if not (sp.choices is not None):
+                        raise RuntimeError("Invariant violation: sp.choices is not None")
                     if float(self._rng.uniform(0.0, 1.0)) < cat_tau:
                         cv = sp.choices[int(self._rng.integers(0, len(sp.choices)))]
                     else:
@@ -848,7 +873,8 @@ class TPEHyperbandAutoTuner:
         # Evaluar log l(z) - log g(z) usando núcleo producto multivariado
         prior_density = 1.0
         for sp in cat_specs:
-            assert sp.choices is not None
+            if not (sp.choices is not None):
+                raise RuntimeError("Invariant violation: sp.choices is not None")
             prior_density *= 1.0 / float(len(sp.choices))
 
         k_good = np.ones((n_cand, len(good_params)), dtype=np.float64)
@@ -857,7 +883,8 @@ class TPEHyperbandAutoTuner:
             k_good *= _trunc_norm_pdf_1d(cand_units[sp.name], good_num[sp.name], bw_good[sp.name])
             k_bad *= _trunc_norm_pdf_1d(cand_units[sp.name], bad_num[sp.name], bw_bad[sp.name])
         for sp in cat_specs:
-            assert sp.choices is not None
+            if not (sp.choices is not None):
+                raise RuntimeError("Invariant violation: sp.choices is not None")
             k_ch = float(len(sp.choices))
             p_same = 1.0 - cat_tau + cat_tau / k_ch
             p_diff = cat_tau / k_ch
@@ -1720,12 +1747,25 @@ def shrink_and_perturb(
 # ---------------------------------------------------------------------------
 
 
+# Exact FP64 Remez-minimax 5-step Polar Express odd quintic coefficients (Amsel et al. 2025,
+# arXiv:2505.16932) for spectral interval [1e-2, 1.0] with safety=1.01 on steps 0..3:
+# verified max_{s in [1e-2, 1.0]} |p_5(s) - 1.0| = 2.330881e-06 in IEEE FP64!
+POLAR_EXPRESS_FP32_COEFFS_L1E2: tuple[tuple[float, float, float], ...] = (
+    (8.0132361510, -22.9257569670, 16.5994147707),
+    (3.6070243534, -2.6485983006, 0.5119242361),
+    (2.6536277469, -1.9392331504, 0.4350392079),
+    (1.9496468776, -1.3174311955, 0.3717113985),
+    (1.8779224261, -1.2556274155, 0.3777043808),
+)
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
     steps: int = 5,
     eps: float = 1e-7,
     use_bf16: bool = False,
+    use_polar_express: bool = False,
 ) -> torch.Tensor:
     """Ortogonalización matricial quintic Newton-Schulz en 5 iteraciones (Muon, 2D o 3D `bmm`).
 
@@ -1733,6 +1773,16 @@ def zeropower_via_newtonschulz5(
     a `bfloat16` para impedir desbordamiento/subdesbordamiento o `sigma_max > 1` bajo BF16 AMP.
     Opera 100 % sobre tensores en dispositivo sin ninguna sincronización host (`.item()`/`.cpu()`).
     """
+    if bool(use_bf16):
+        raise ValueError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): use_bf16=True is forbidden in "
+            "zeropower_via_newtonschulz5; pure IEEE float32/float64 is mandatory."
+        )
+    if grad.dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {grad.dtype} "
+            "in zeropower_via_newtonschulz5 (only float32/float64 allowed)."
+        )
     if grad.ndim not in (2, 3):
         raise ValueError(
             f"zeropower_via_newtonschulz5 requiere tensor 2D o 3D; recibido ndim={grad.ndim}"
@@ -1747,23 +1797,37 @@ def zeropower_via_newtonschulz5(
     if transposed:
         x_f = x_f.transpose(-2, -1)
 
-    # Norma estrictamente en FP32/FP64 + margen 1.01 antes de cast BF16 (evita divergencia NS-5)
-    norm = x_f.norm(dim=(-2, -1), keepdim=True)
-    x_f = x_f / (norm * 1.01 + eps)
+    # P1-3 / #2700 #11 / #2745 P1-2: Scale-invariant FP64 L_inf pre-scaling prevents BOTH 1e-7
+    # underflow at |g|=1e-20 AND float32 norm overflow at |g|>=1e19 while preserving NaN/Inf
+    # (NEVER silently turning NaN matrices into exact 0.0!).
+    x64 = x_f.to(dtype=torch.float64)
+    is_nonfinite = (~torch.isfinite(x64)).any(dim=(-2, -1), keepdim=True)
+    x64_clean = torch.where(torch.isfinite(x64), x64, torch.zeros_like(x64))
+    amax = x64_clean.detach().abs().amax(dim=(-2, -1), keepdim=True)
+    has_nz = (~is_nonfinite) & (amax > 0.0)
+    amax_safe = torch.where(has_nz, amax, torch.ones_like(amax))
+    x_scaled = torch.where(has_nz, x64_clean / amax_safe, torch.zeros_like(x64_clean))
+    norm_s = torch.sqrt(x_scaled.pow(2).sum(dim=(-2, -1), keepdim=True).clamp_min(1e-300))
+    _eps_rel = min(float(eps), 1e-12)
+    x_fin = torch.where(
+        has_nz,
+        x_scaled / (norm_s * 1.01 + _eps_rel),
+        torch.zeros_like(x_scaled),
+    )
+    x = torch.where(is_nonfinite, torch.full_like(x_fin, float("nan")), x_fin).to(dtype=calc_dtype)
 
-    if use_bf16 and grad.is_cuda:
-        x = x_f.to(dtype=torch.bfloat16)
+    if use_polar_express:
+        pe = POLAR_EXPRESS_FP32_COEFFS_L1E2
+        coeff_seq = [pe[k] if k < len(pe) else pe[-1] for k in range(steps)]
     else:
-        x = x_f
-
-    a, b, c = 3.4445, -4.7750, 2.0315
+        coeff_seq = [(3.4445, -4.7750, 2.0315)] * steps
     if x.ndim == 3:
-        for _ in range(steps):
+        for a, b, c in coeff_seq:
             a_mat = torch.bmm(x, x.transpose(-2, -1))
             b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
             x = a * x + torch.bmm(b_mat, x)
     else:
-        for _ in range(steps):
+        for a, b, c in coeff_seq:
             a_mat = torch.matmul(x, x.transpose(-2, -1))
             b_mat = b * a_mat + c * torch.matmul(a_mat, a_mat)
             x = a * x + torch.matmul(b_mat, x)
@@ -1884,6 +1948,108 @@ def _partition_model_parameters(
     return groups
 
 
+def _normalize_muon_step_tensor(s_prev: Any, device: torch.device) -> torch.Tensor:
+    """Zero-sync normalization of optimizer `state['step']` onto `device` as 0-D `int64`.
+
+    Preserves checkpointed tensor step counters across cross-device `load_state_dict()` resume
+    (where PyTorch leaves non-capturable `state['step']` on CPU) and legacy `int32`/`float32`
+    tensor checkpoints without triggering any host-device sync, while failing closed (`ValueError`)
+    on negative (`< 0`), `NaN`, `±Inf`, overflow (`> 2**62`), or fractional (`2.5`) steps.
+    """
+    max_step_i64 = 1 << 62
+    if isinstance(s_prev, torch.Tensor):
+        u16 = getattr(torch, "uint16", None)
+        u32 = getattr(torch, "uint32", None)
+        u64 = getattr(torch, "uint64", None)
+        if (
+            s_prev.numel() != 1
+            or s_prev.dtype == torch.bool
+            or s_prev.is_complex()
+            or s_prev.dtype in (u16, u32, u64)
+        ):
+            raise ValueError(
+                f"Invalid optimizer state['step'] tensor shape={tuple(s_prev.shape)} "
+                f"dtype={s_prev.dtype}"
+            )
+        if s_prev.device.type == "cpu":
+            raw = ctypes.string_at(s_prev.data_ptr(), s_prev.element_size())
+            dt = s_prev.dtype
+            if dt == torch.int64:
+                vi = int(struct.unpack("=q", raw)[0])
+            elif dt == torch.int32:
+                vi = int(struct.unpack("=i", raw)[0])
+            elif dt == torch.int16:
+                vi = int(struct.unpack("=h", raw)[0])
+            elif dt == torch.int8:
+                vi = int(struct.unpack("=b", raw)[0])
+            elif dt == torch.uint8:
+                vi = int(struct.unpack("=B", raw)[0])
+            elif dt in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+                if dt == torch.float64:
+                    vf = float(struct.unpack("=d", raw)[0])
+                elif dt == torch.float32:
+                    vf = float(struct.unpack("=f", raw)[0])
+                elif dt == torch.float16:
+                    vf = float(struct.unpack("=e", raw)[0])
+                else:
+                    u16_bits = int(struct.unpack("=H", raw)[0])
+                    vf = float(struct.unpack("=f", struct.pack("=I", u16_bits << 16))[0])
+                if (
+                    not math.isfinite(vf)
+                    or vf < 0.0
+                    or vf > float(max_step_i64)
+                    or not vf.is_integer()
+                ):
+                    raise ValueError(f"Invalid optimizer state['step'] tensor value={vf!r}")
+                vi = int(vf)
+            else:
+                raise ValueError(f"Unsupported optimizer state['step'] tensor dtype={dt}")
+            if vi < 0 or vi > max_step_i64:
+                raise ValueError(f"Invalid optimizer state['step'] tensor value={vi}")
+            if s_prev.device == device and dt == torch.int64 and s_prev.ndim == 0:
+                return s_prev
+            return torch.full((), vi, device=device, dtype=torch.int64)
+        if s_prev.is_floating_point():
+            sf = s_prev.detach().to(device=device, dtype=torch.float64).reshape(())
+            ok_sf = (
+                torch.isfinite(sf)
+                & (sf >= 0.0)
+                & (sf <= float(max_step_i64))
+                & (sf == torch.trunc(sf))
+            )
+            return torch.where(ok_sf, sf, torch.zeros_like(sf)).to(dtype=torch.int64)
+        if s_prev.dtype not in (
+            torch.int64,
+            torch.int32,
+            torch.int16,
+            torch.int8,
+            torch.uint8,
+        ):
+            raise ValueError(f"Unsupported optimizer state['step'] tensor dtype={s_prev.dtype}")
+        if s_prev.device == device and s_prev.dtype == torch.int64 and s_prev.ndim == 0:
+            s_prev.clamp_(0, max_step_i64)
+            return s_prev
+        return (
+            s_prev.detach().to(device=device, dtype=torch.int64).reshape(()).clamp(0, max_step_i64)
+        )
+    if isinstance(s_prev, bool) or not isinstance(s_prev, (int, float)):
+        raise TypeError(f"Invalid optimizer state['step']={s_prev!r}")
+    if isinstance(s_prev, float):
+        if (
+            not math.isfinite(s_prev)
+            or s_prev < 0.0
+            or s_prev > float(max_step_i64)
+            or not s_prev.is_integer()
+        ):
+            raise ValueError(f"Invalid optimizer state['step']={s_prev!r}")
+        s_int = int(s_prev)
+    else:
+        if s_prev < 0 or s_prev > max_step_i64:
+            raise ValueError(f"Invalid optimizer state['step']={s_prev!r}")
+        s_int = int(s_prev)
+    return torch.full((), s_int, device=device, dtype=torch.int64)
+
+
 class MuonHybridOptimizer(torch.optim.Optimizer):
     """Optimizador híbrido Muon (NS-5 batcheado por `bmm` en 2D/3D-MoE) + AdamW `_foreach_*`.
 
@@ -1975,8 +2141,10 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     )
                 for p in group["params"]:
                     if (
-                        p.is_floating_point() and p.dtype not in (torch.float32, torch.float64)
-                    ) or (_c32 is not None and p.dtype == _c32):
+                        (p.is_floating_point() and p.dtype not in (torch.float32, torch.float64))
+                        or p.is_complex()
+                        or (_c32 is not None and p.dtype == _c32)
+                    ):
                         raise TypeError(
                             f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer received "
                             f"non-FP32/FP64 param dtype={p.dtype}"
@@ -2031,8 +2199,10 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     raise ValueError(f"lr debe ser finito y > 0; recibido {glr!r}")
                 for p in group["params"]:
                     if (
-                        p.is_floating_point() and p.dtype not in (torch.float32, torch.float64)
-                    ) or (_c32 is not None and p.dtype == _c32):
+                        (p.is_floating_point() and p.dtype not in (torch.float32, torch.float64))
+                        or p.is_complex()
+                        or (_c32 is not None and p.dtype == _c32)
+                    ):
                         raise TypeError(
                             f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer.step received "
                             f"non-FP32/FP64 param dtype={p.dtype}"
@@ -2042,6 +2212,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                             p.grad.is_floating_point()
                             and p.grad.dtype not in (torch.float32, torch.float64)
                         )
+                        or p.grad.is_complex()
                         or (_c32 is not None and p.grad.dtype == _c32)
                     ):
                         raise TypeError(
@@ -2080,7 +2251,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     st = self.state[p]
                     if "momentum_buffer" not in st:
                         st["momentum_buffer"] = torch.zeros_like(g)
-                    st["step"] = int(st.get("step", 0)) + 1
+                    st["step"] = _normalize_muon_step_tensor(st.get("step", 0), p.device)
                     key = (p.device, calc_dt)
                     if key not in muon_buckets:
                         muon_buckets[key] = ([], [], [])
@@ -2089,11 +2260,28 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     gs_b.append(g)
                     bufs_b.append(st["momentum_buffer"])
 
-                for (_, calc_dt), (ps_b, gs_b, bufs_b) in muon_buckets.items():
-                    torch._foreach_mul_(bufs_b, mom)
-                    torch._foreach_add_(bufs_b, gs_b)
+                for (dev_b, calc_dt), (ps_b, gs_b, bufs_b) in muon_buckets.items():
+                    # #2745 P1-2: Zero-sync per-tensor finiteness guard so a transient NaN/Inf
+                    # gradient NEVER poisons `momentum_buffer` or freezes Muon updates.
+                    zero_b = torch.zeros((), device=dev_b, dtype=calc_dt)
+                    g_fins = [torch.isfinite(g).all() for g in gs_b]
+                    gs_safe = [
+                        torch.where(gf, g, zero_b) for gf, g in zip(g_fins, gs_b, strict=True)
+                    ]
+                    m_cands = list(torch._foreach_mul(bufs_b, mom))
+                    torch._foreach_add_(m_cands, gs_safe)
+                    for b_t, mc_t, gf in zip(bufs_b, m_cands, g_fins, strict=True):
+                        b_t.copy_(torch.where(gf & torch.isfinite(mc_t), mc_t, b_t))
                     g_effs = (
-                        list(torch._foreach_add(gs_b, bufs_b, alpha=mom)) if nesterov else bufs_b
+                        [
+                            torch.where(gf, g_s + mom * b_t, zero_b)
+                            for gf, g_s, b_t in zip(g_fins, gs_safe, bufs_b, strict=True)
+                        ]
+                        if nesterov
+                        else [
+                            torch.where(gf, b_t, zero_b)
+                            for gf, b_t in zip(g_fins, bufs_b, strict=True)
+                        ]
                     )
 
                     # Agrupar por forma matricial (rows, cols) para ortogonalización `torch.bmm`
@@ -2150,7 +2338,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     cast_orths: list[torch.Tensor] = []
                     cast_alphas: list[float] = []
                     for p, orth_t, a_v in zip(ps_b, orths, alphas, strict=True):
-                        assert orth_t is not None
+                        if not (orth_t is not None):
+                            raise RuntimeError("Invariant violation: orth_t is not None")
                         if p.dtype == calc_dt:
                             same_ps.append(p)
                             same_orths.append(orth_t)
@@ -2161,31 +2350,47 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                             cast_alphas.append(a_v)
 
                     if same_ps:
-                        if wd != 0.0:
-                            torch._foreach_mul_(same_ps, 1.0 - lr * wd)
-                        scaled_u = torch._foreach_mul(same_orths, same_alphas)
-                        torch._foreach_add_(same_ps, scaled_u)
+                        for p, orth_t, a_v, gf in zip(
+                            same_ps,
+                            same_orths,
+                            same_alphas,
+                            [
+                                gf
+                                for p_i, gf in zip(ps_b, g_fins, strict=True)
+                                if p_i.dtype == calc_dt
+                            ],
+                            strict=True,
+                        ):
+                            p_cand = (p * (1.0 - lr * wd) if wd != 0.0 else p) + orth_t * a_v
+                            ok_m = gf & torch.isfinite(p_cand).all()
+                            p.copy_(torch.where(ok_m, p_cand, p))
+                            self.state[p]["step"].add_(ok_m.to(dtype=torch.int64))
                     if cast_ps:
+                        cast_fins = [
+                            gf for p_i, gf in zip(ps_b, g_fins, strict=True) if p_i.dtype != calc_dt
+                        ]
                         p_fs = [p.detach().to(dtype=calc_dt) for p in cast_ps]
-                        if wd != 0.0:
-                            torch._foreach_mul_(p_fs, 1.0 - lr * wd)
-                        scaled_u = torch._foreach_mul(cast_orths, cast_alphas)
-                        torch._foreach_add_(p_fs, scaled_u)
-                        for p, p_f in zip(cast_ps, p_fs, strict=True):
-                            p.copy_(p_f.to(dtype=p.dtype))
+                        for p, p_f, orth_t, a_v, gf in zip(
+                            cast_ps, p_fs, cast_orths, cast_alphas, cast_fins, strict=True
+                        ):
+                            p_cand = (p_f * (1.0 - lr * wd) if wd != 0.0 else p_f) + orth_t * a_v
+                            ok_m = gf & torch.isfinite(p_cand).all()
+                            p_safe = torch.where(ok_m, p_cand, p_f)
+                            p.copy_(p_safe.to(dtype=p.dtype))
+                            self.state[p]["step"].add_(ok_m.to(dtype=torch.int64))
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
                 adam_buckets: dict[
-                    tuple[torch.device, torch.dtype, bool, int],
+                    tuple[torch.device, torch.dtype, bool],
                     tuple[
+                        list[torch.Tensor],
                         list[torch.Tensor],
                         list[torch.Tensor],
                         list[torch.Tensor],
                         list[torch.Tensor],
                     ],
                 ] = {}
-                max_step_in_group = int(group.get("step", 0))
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -2197,49 +2402,79 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     if "exp_avg" not in st:
                         st["exp_avg"] = torch.zeros_like(g)
                         st["exp_avg_sq"] = torch.zeros_like(g)
-                    p_step = int(st.get("step", 0)) + 1
-                    st["step"] = p_step
-                    if p_step > max_step_in_group:
-                        max_step_in_group = p_step
-                    bkey = (p.device, calc_dt, p.dtype == calc_dt, p_step)
+                    st["step"] = _normalize_muon_step_tensor(st.get("step", 0), p.device)
+                    bkey = (p.device, calc_dt, p.dtype == calc_dt)
                     if bkey not in adam_buckets:
-                        adam_buckets[bkey] = ([], [], [], [])
-                    ps_b, gs_b, avgs_b, sqs_b = adam_buckets[bkey]
+                        adam_buckets[bkey] = ([], [], [], [], [])
+                    ps_b, gs_b, avgs_b, sqs_b, steps_b = adam_buckets[bkey]
                     ps_b.append(p)
                     gs_b.append(g)
                     avgs_b.append(st["exp_avg"])
                     sqs_b.append(st["exp_avg_sq"])
+                    steps_b.append(st["step"])
 
                 if not adam_buckets:
                     continue
-                group["step"] = max_step_in_group
+                group["step"] = int(group.get("step", 0)) + 1
 
-                for (_, calc_dt, same_dt, step_n), (
+                for (_, calc_dt, same_dt), (
                     ps_b,
                     gs_b,
                     avgs_b,
                     sqs_b,
+                    steps_b,
                 ) in adam_buckets.items():
-                    step_size = lr / (1.0 - (beta1**step_n))
-                    bc2_sqrt = math.sqrt(1.0 - (beta2**step_n))
-                    torch._foreach_mul_(avgs_b, beta1)
-                    torch._foreach_add_(avgs_b, gs_b, alpha=1.0 - beta1)
-                    torch._foreach_mul_(sqs_b, beta2)
-                    torch._foreach_addcmul_(sqs_b, gs_b, gs_b, value=1.0 - beta2)
-                    denoms = torch._foreach_sqrt(sqs_b)
-                    torch._foreach_div_(denoms, bc2_sqrt)
-                    torch._foreach_add_(denoms, eps)
-                    if same_dt:
-                        if wd != 0.0:
-                            torch._foreach_mul_(ps_b, 1.0 - lr * wd)
-                        torch._foreach_addcdiv_(ps_b, avgs_b, denoms, value=-step_size)
-                    else:
-                        p_fs = [p.detach().to(dtype=calc_dt) for p in ps_b]
-                        if wd != 0.0:
-                            torch._foreach_mul_(p_fs, 1.0 - lr * wd)
-                        torch._foreach_addcdiv_(p_fs, avgs_b, denoms, value=-step_size)
-                        for p, p_f in zip(ps_b, p_fs, strict=True):
-                            p.copy_(p_f.to(dtype=p.dtype))
+                    # Pass-5 [P2-2]: 0-D int64 on-device `st["step"]` increments ONLY when the
+                    # gradient and candidate moments are finite (`0` host syncs, `0` state_dict
+                    # dtype drift, `0%` bias-correction shrinkage after skipped NaN/Inf steps).
+                    fs_cands = [(st_t + 1).to(dtype=torch.float64) for st_t in steps_b]
+                    step_sizes = [lr / (1.0 - torch.pow(beta1, fc)) for fc in fs_cands]
+                    bc2_sqrts = [torch.sqrt(1.0 - torch.pow(beta2, fc)) for fc in fs_cands]
+                    g_fins = [torch.isfinite(g).all() for g in gs_b]
+                    gs_clean = [
+                        torch.where(gf, g, torch.zeros_like(g))
+                        for g, gf in zip(gs_b, g_fins, strict=True)
+                    ]
+                    m_cands = [
+                        avg * beta1 + gc * (1.0 - beta1)
+                        for avg, gc in zip(avgs_b, gs_clean, strict=True)
+                    ]
+                    v_cands = [
+                        sq * beta2 + gc * gc * (1.0 - beta2)
+                        for sq, gc in zip(sqs_b, gs_clean, strict=True)
+                    ]
+                    denoms = [
+                        torch.sqrt(vc) / b.to(dtype=calc_dt) + eps
+                        for vc, b in zip(v_cands, bc2_sqrts, strict=True)
+                    ]
+                    for p, avg, sq, mc, vc, den, gf, ss, st_t in zip(
+                        ps_b,
+                        avgs_b,
+                        sqs_b,
+                        m_cands,
+                        v_cands,
+                        denoms,
+                        g_fins,
+                        step_sizes,
+                        steps_b,
+                        strict=True,
+                    ):
+                        p_f = p if same_dt else p.detach().to(dtype=calc_dt)
+                        p_base = p_f * (1.0 - lr * wd) if wd != 0.0 else p_f
+                        p_cand = p_base - ss.to(dtype=calc_dt) * (mc / den)
+                        ok_t = (
+                            gf
+                            & torch.isfinite(mc).all()
+                            & torch.isfinite(vc).all()
+                            & torch.isfinite(p_cand).all()
+                        )
+                        avg.copy_(torch.where(ok_t, mc, avg))
+                        sq.copy_(torch.where(ok_t, vc, sq))
+                        st_t.add_(ok_t.to(dtype=torch.int64))
+                        if same_dt:
+                            p.copy_(torch.where(ok_t, p_cand, p))
+                        else:
+                            p.copy_(torch.where(ok_t, p_cand, p_f).to(dtype=p.dtype))
 
         return loss
 

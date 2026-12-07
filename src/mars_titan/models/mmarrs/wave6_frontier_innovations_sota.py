@@ -266,6 +266,28 @@ class StudentTSpectralSurpriseGate(nn.Module):
         )
 
 
+def _unbind_w6_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, bool]:
+    if getattr(bound_or_fn, "__self__", None) is owner:
+        return bound_or_fn.__func__, True
+    return bound_or_fn, False
+
+
+def _w6_f2_phase_demod_pre_hook(mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    if not inputs or not isinstance(inputs[0], Tensor):
+        return inputs
+    refs = getattr(mod, "_wave6_f2_demod_refs", None)
+    if not isinstance(refs, list) or len(refs) < 2:
+        return inputs
+    demod_m, last_diag_box = refs[0], refs[1]
+    depth_box = refs[2] if len(refs) >= 3 and isinstance(refs[2], list) else None
+    h_in = inputs[0]
+    h_demod, diag = demod_m(h_in)
+    if depth_box is None or (depth_box and int(depth_box[0]) > 0):
+        last_diag_box.clear()
+        last_diag_box.append(diag)
+    return (h_demod, *inputs[1:])
+
+
 def attach_student_t_surprise_gate(
     model: nn.Module,
     *,
@@ -295,9 +317,12 @@ def attach_student_t_surprise_gate(
         ema_decay=ema_decay,
     ).to(device=ref_p.device, dtype=ref_p.dtype)
     model.wave6_surprise_gate = gate  # type: ignore[attr-defined]
+    mem_mod._wave6_surprise_gate_ref = [gate]  # type: ignore[attr-defined]
 
     orig_update = mem_mod.update
     orig_reset_memory = getattr(model, "reset_memory", None)
+    orig_upd_fn, orig_upd_bound = _unbind_w6_method(mem_mod, orig_update)
+    orig_rm_fn, orig_rm_bound = _unbind_w6_method(model, orig_reset_memory)
 
     def _wrapped_update(self_mem: nn.Module, *args: Any, **kwargs: Any) -> Any:
         m_err = kwargs.get("matured_error")
@@ -309,8 +334,10 @@ def attach_student_t_surprise_gate(
         if err_src is None and isinstance(t_hint, Tensor):
             err_src = t_hint
 
-        if err_src is not None and int(err_src.shape[0]) > 0:
-            w_t, gate_diag = gate(err_src, valid_mask=w_mask, update_ema=True)
+        gate_ref = getattr(self_mem, "_wave6_surprise_gate_ref", None)
+        gate_m = gate_ref[0] if isinstance(gate_ref, list) and gate_ref else None
+        if gate_m is not None and err_src is not None and int(err_src.shape[0]) > 0:
+            w_t, gate_diag = gate_m(err_src, valid_mask=w_mask, update_ema=True)
             new_kw = dict(kwargs)
             # Keep `matured_error` unscaled so 3MEM/F1 crisis shock detectors (e_cur / shock_z)
             # are never blinded during 20-sigma market shocks; modulate ONLY write weights & hints!
@@ -326,20 +353,34 @@ def attach_student_t_surprise_gate(
                 new_kw["quality_weights"] = q_w * w_q
             else:
                 new_kw["quality_weights"] = w_t
-            out = orig_update(*args, **new_kw)
+            out = (
+                orig_upd_fn(self_mem, *args, **new_kw)
+                if orig_upd_bound
+                else orig_upd_fn(*args, **new_kw)
+            )
             if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], dict):
                 out[1]["wave6_surprise_gate_mean"] = gate_diag["gate_mean"]
                 out[1]["wave6_surprise_outlier_frac"] = gate_diag["outlier_suppression_frac"]
             return out
-        return orig_update(*args, **kwargs)
+        return (
+            orig_upd_fn(self_mem, *args, **kwargs)
+            if orig_upd_bound
+            else orig_upd_fn(*args, **kwargs)
+        )
 
     mem_mod.update = types.MethodType(_wrapped_update, mem_mod)  # type: ignore[method-assign]
 
     if callable(orig_reset_memory):
 
         def _wrapped_reset_memory(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-            gate.reset_causal_state()
-            return orig_reset_memory(*args, **kwargs)
+            gate_m = getattr(self_m, "wave6_surprise_gate", None)
+            if gate_m is not None:
+                gate_m.reset_causal_state()
+            return (
+                orig_rm_fn(self_m, *args, **kwargs)
+                if orig_rm_bound
+                else orig_rm_fn(*args, **kwargs)
+            )
 
         model.reset_memory = types.MethodType(_wrapped_reset_memory, model)  # type: ignore[method-assign]
 
@@ -348,6 +389,8 @@ def attach_student_t_surprise_gate(
 
     def _detach() -> None:
         mem_mod.update = orig_update  # type: ignore[method-assign]
+        if hasattr(mem_mod, "_wave6_surprise_gate_ref"):
+            delattr(mem_mod, "_wave6_surprise_gate_ref")
         if callable(orig_reset_memory):
             model.reset_memory = orig_reset_memory  # type: ignore[method-assign]
         if hasattr(model, "wave6_surprise_gate"):
@@ -515,40 +558,71 @@ def attach_cross_sectional_phase_demodulator_to_f2(
     )
     model.wave6_phase_demod = demod  # type: ignore[attr-defined]
     last_diag: list[dict[str, Tensor]] = []
+    depth_box: list[int] = [0]
+    model._wave6_f2_last_diag = last_diag  # type: ignore[attr-defined]
+    model._wave6_f2_depth_box = depth_box  # type: ignore[attr-defined]
+    head._wave6_f2_demod_refs = [demod, last_diag, depth_box]  # type: ignore[attr-defined]
 
-    def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-        if not inputs or not isinstance(inputs[0], Tensor):
-            return inputs
-        h_in = inputs[0]
-        h_demod, diag = demod(h_in)
-        last_diag.clear()
-        last_diag.append(diag)
-        return (h_demod, *inputs[1:])
-
-    hook_handle = head.register_forward_pre_hook(_head_pre_hook)
+    hook_handle = head.register_forward_pre_hook(_w6_f2_phase_demod_pre_hook)
     orig_forward = model.forward
+    orig_forward_session = getattr(model, "forward_session", None)
+    orig_fwd_fn, orig_fwd_bound = _unbind_w6_method(model, orig_forward)
+    orig_fs_fn, orig_fs_bound = _unbind_w6_method(model, orig_forward_session)
 
-    def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        last_diag.clear()
+    def _run_w6_f2(
+        self_m: nn.Module,
+        fn: Any,
+        is_bound: bool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        diag_box = self_m._wave6_f2_last_diag  # type: ignore[attr-defined]
+        d_box = self_m._wave6_f2_depth_box  # type: ignore[attr-defined]
+        prev_d = int(d_box[0])
+        is_outer = prev_d == 0
+        d_box[0] = prev_d + 1
+        if is_outer:
+            diag_box.clear()
         try:
-            out = orig_forward(*args, **kwargs)
-            if isinstance(out, dict) and last_diag:
-                out["wave6_phase_coherence"] = last_diag[-1]["phase_coherence_mean"]
-                out["wave6_phase_demod_gate"] = last_diag[-1]["demod_gate_mean"]
+            out = fn(self_m, *args, **kwargs) if is_bound else fn(*args, **kwargs)
+            if is_outer and isinstance(out, dict) and diag_box:
+                out["wave6_phase_coherence"] = diag_box[-1]["phase_coherence_mean"]
+                out["wave6_phase_demod_gate"] = diag_box[-1]["demod_gate_mean"]
             return out
         finally:
-            last_diag.clear()
+            d_box[0] = prev_d
+            if is_outer:
+                diag_box.clear()
+
+    def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        return _run_w6_f2(self_m, orig_fwd_fn, orig_fwd_bound, args, kwargs)
 
     model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
+    if callable(orig_forward_session):
+
+        def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+            return _run_w6_f2(self_m, orig_fs_fn, orig_fs_bound, args, kwargs)
+
+        model.forward_session = types.MethodType(  # type: ignore[method-assign]
+            _wrapped_forward_session, model
+        )
 
     after_params = sum(p.numel() for p in model.parameters())
     extra_params = after_params - base_params
 
     def _detach() -> None:
         hook_handle.remove()
+        if hasattr(head, "_wave6_f2_demod_refs"):
+            delattr(head, "_wave6_f2_demod_refs")
         model.forward = orig_forward  # type: ignore[method-assign]
+        if callable(orig_forward_session):
+            model.forward_session = orig_forward_session  # type: ignore[method-assign]
         if hasattr(model, "wave6_phase_demod"):
             delattr(model, "wave6_phase_demod")
+        if hasattr(model, "_wave6_f2_last_diag"):
+            delattr(model, "_wave6_f2_last_diag")
+        if hasattr(model, "_wave6_f2_depth_box"):
+            delattr(model, "_wave6_f2_depth_box")
         reg["f2_phase_demodulator"] = False
 
     return Wave6AttachmentHandle(
@@ -858,10 +932,12 @@ class _OrthoLandmarksParametrization(nn.Module):
         super().__init__()
         self.adapter = adapter
         self._last_ortho_loss: Tensor | None = None
+        self._capture_ortho_loss: bool = False
 
     def forward(self, raw_landmarks: Tensor) -> Tensor:
         q_eff, diag = self.adapter(raw_landmarks)
-        self._last_ortho_loss = diag["ortho_reg_loss"]
+        if self._capture_ortho_loss:
+            self._last_ortho_loss = diag["ortho_reg_loss"]
         return q_eff
 
 
@@ -897,27 +973,54 @@ def attach_orthogonal_basis_and_loop_simplex_to_f3(
     torch.nn.utils.parametrize.register_parametrization(xattn, "landmarks", param_wrap)
     model.wave6_f3_ortho_basis = ortho_adapter  # type: ignore[attr-defined]
     model.wave6_f3_loop_simplex = loop_simplex  # type: ignore[attr-defined]
+    model._wave6_f3_depth = 0  # type: ignore[attr-defined]
 
     orig_model_forward = model.forward
+    orig_model_fs = getattr(model, "forward_session", None)
+    orig_mf_fn, orig_mf_bound = _unbind_w6_method(model, orig_model_forward)
+    orig_mfs_fn, orig_mfs_bound = _unbind_w6_method(model, orig_model_fs)
 
-    def _wrapped_model_forward(
-        self_m: nn.Module, batch: Mapping[str, Any], *args: Any, **kwargs: Any
+    def _run_w6_f3(
+        self_m: nn.Module,
+        fn: Any,
+        is_bound: bool,
+        batch: Mapping[str, Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
     ) -> Any:
-        param_wrap._last_ortho_loss = None
-        with torch.nn.utils.parametrize.cached():
-            out = orig_model_forward(batch, *args, **kwargs)
+        prev_d = int(getattr(self_m, "_wave6_f3_depth", 0))
+        if prev_d > 0:
+            return fn(self_m, batch, *args, **kwargs) if is_bound else fn(batch, *args, **kwargs)
+        self_m._wave6_f3_depth = prev_d + 1  # type: ignore[attr-defined]
+        xattn_m = self_m.recursive_core.cross_asset_attn  # type: ignore[union-attr]
+        p_wrap_m = xattn_m.parametrizations.landmarks[0]  # type: ignore[union-attr]
+        ortho_m = self_m.wave6_f3_ortho_basis
+        simplex_m = self_m.wave6_f3_loop_simplex
+        p_wrap_m._last_ortho_loss = None
+        p_wrap_m._capture_ortho_loss = True
+        captured_ortho_loss: Tensor | None = None
+        try:
+            with torch.nn.utils.parametrize.cached():
+                out = fn(self_m, batch, *args, **kwargs) if is_bound else fn(batch, *args, **kwargs)
+            captured_ortho_loss = p_wrap_m._last_ortho_loss
+        finally:
+            # Pass-5 [P0-1]: clear `_last_ortho_loss` unconditionally so `copy.deepcopy(model)`
+            # never encounters a retained non-leaf tensor on `_OrthoLandmarksParametrization`.
+            p_wrap_m._capture_ortho_loss = False
+            p_wrap_m._last_ortho_loss = None
+            self_m._wave6_f3_depth = prev_d  # type: ignore[attr-defined]
 
         if isinstance(out, dict):
-            if param_wrap._last_ortho_loss is not None:
-                out["wave6_f3_ortho_loss"] = param_wrap._last_ortho_loss
+            if captured_ortho_loss is not None:
+                out["wave6_f3_ortho_loss"] = captured_ortho_loss
             else:
-                _, o_diag = ortho_adapter(xattn.parametrizations.landmarks.original)
+                _, o_diag = ortho_m(xattn_m.parametrizations.landmarks.original)  # type: ignore[operator,union-attr]
                 out["wave6_f3_ortho_loss"] = o_diag["ortho_reg_loss"]
             loop_outs = out.get("loop_outputs")
             if isinstance(loop_outs, list) and len(loop_outs) >= 1:
                 ctx_t = batch.get("high_snr_context", batch.get("context"))
                 ctx_arg = ctx_t if isinstance(ctx_t, Tensor) else None
-                blended, s_diag = loop_simplex(loop_outs, context=ctx_arg)
+                blended, s_diag = simplex_m(loop_outs, context=ctx_arg)  # type: ignore[operator]
                 out["alpha"] = blended["alpha"]
                 if "pred_return" in blended:
                     out["pred_return"] = blended["pred_return"]
@@ -952,13 +1055,30 @@ def attach_orthogonal_basis_and_loop_simplex_to_f3(
                 out["loop_epistemic_var"] = s_diag["loop_epistemic_var"]
         return out
 
+    def _wrapped_model_forward(
+        self_m: nn.Module, batch: Mapping[str, Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        return _run_w6_f3(self_m, orig_mf_fn, orig_mf_bound, batch, args, kwargs)
+
     model.forward = types.MethodType(_wrapped_model_forward, model)  # type: ignore[method-assign]
+    if callable(orig_model_fs):
+
+        def _wrapped_model_forward_session(
+            self_m: nn.Module, batch: Mapping[str, Any], *args: Any, **kwargs: Any
+        ) -> Any:
+            return _run_w6_f3(self_m, orig_mfs_fn, orig_mfs_bound, batch, args, kwargs)
+
+        model.forward_session = types.MethodType(  # type: ignore[method-assign]
+            _wrapped_model_forward_session, model
+        )
 
     after_params = sum(p.numel() for p in model.parameters())
     extra_params = after_params - base_params
 
     def _detach() -> None:
         model.forward = orig_model_forward  # type: ignore[method-assign]
+        if callable(orig_model_fs):
+            model.forward_session = orig_model_fs  # type: ignore[method-assign]
         if torch.nn.utils.parametrize.is_parametrized(xattn, "landmarks"):
             torch.nn.utils.parametrize.remove_parametrizations(
                 xattn, "landmarks", leave_parametrized=False
@@ -967,6 +1087,8 @@ def attach_orthogonal_basis_and_loop_simplex_to_f3(
             delattr(model, "wave6_f3_ortho_basis")
         if hasattr(model, "wave6_f3_loop_simplex"):
             delattr(model, "wave6_f3_loop_simplex")
+        if hasattr(model, "_wave6_f3_depth"):
+            delattr(model, "_wave6_f3_depth")
         reg["f3_ortho_basis_loop_simplex"] = False
 
     return Wave6AttachmentHandle(
@@ -1154,52 +1276,83 @@ def attach_precision_weighted_tool_consensus_to_f4(
     orig_router_fwd = router.forward
     orig_toolbox_fwd = toolbox.forward
     orig_model_fwd = model.forward
+    orig_model_fs = getattr(model, "forward_session", None)
+    orig_rf_fn, orig_rf_bound = _unbind_w6_method(router, orig_router_fwd)
+    orig_tf_fn, orig_tf_bound = _unbind_w6_method(toolbox, orig_toolbox_fwd)
+    orig_mf_fn, orig_mf_bound = _unbind_w6_method(model, orig_model_fwd)
+    orig_mfs_fn, orig_mfs_bound = _unbind_w6_method(model, orig_model_fs)
 
-    active_weights: list[Tensor] = []
-    step_epist_deltas: list[Tensor] = []
-    step_epist_vars: list[Tensor] = []
-    step_prec_weights: list[Tensor] = []
+    w6_f4_ctx: dict[str, Any] = {
+        "depth": 0,
+        "active_weights": [],
+        "step_epist_deltas": [],
+        "step_epist_vars": [],
+        "step_prec_weights": [],
+    }
+    model._wave6_f4_ctx = w6_f4_ctx  # type: ignore[attr-defined]
+    router._wave6_f4_ctx_ref = [w6_f4_ctx]  # type: ignore[attr-defined]
+    toolbox._wave6_f4_refs = [consensus, w6_f4_ctx]  # type: ignore[attr-defined]
 
     def _wrapped_router_fwd(self_r: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        res = orig_router_fwd(*args, **kwargs)
+        res = orig_rf_fn(self_r, *args, **kwargs) if orig_rf_bound else orig_rf_fn(*args, **kwargs)
         if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], Tensor):
-            active_weights.clear()
-            active_weights.append(res[0])
+            ctx_m = self_r._wave6_f4_ctx_ref[0]  # type: ignore[index]
+            ctx_m["active_weights"].clear()
+            ctx_m["active_weights"].append(res[0])
         return res
 
     def _wrapped_toolbox_fwd(self_tb: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        res = orig_toolbox_fwd(*args, **kwargs)
+        res = orig_tf_fn(self_tb, *args, **kwargs) if orig_tf_bound else orig_tf_fn(*args, **kwargs)
         if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], Tensor):
             tool_outs, aux_d = res
-            w_cur = active_weights[-1] if active_weights else None
+            cons_m, ctx_m = self_tb._wave6_f4_refs  # type: ignore[misc]
+            aw = ctx_m["active_weights"]
+            w_cur = aw.pop() if aw else None
+            aw.clear()
             ctx_cur = kwargs.get("high_snr_context")
             ctx_arg = ctx_cur if isinstance(ctx_cur, Tensor) else None
-            _h_bar, c_diag = consensus(tool_outs, router_weights=w_cur, context=ctx_arg)
+            _h_bar, c_diag = cons_m(tool_outs, router_weights=w_cur, context=ctx_arg)
             ratio = c_diag["precision_ratio"].to(device=tool_outs.device, dtype=tool_outs.dtype)
             # Scaling tool_outputs by `eff_ratio` makes `einsum("nt,ntd->nd", w, tool_outputs)`
             # compute exact precision-weighted consensus!
             tool_outs_weighted = tool_outs * ratio.unsqueeze(-1)
-            step_epist_deltas.append(c_diag["epistemic_logvar_delta"])
-            step_epist_vars.append(c_diag["tool_epistemic_var"])
-            step_prec_weights.append(c_diag["precision_weights"])
+            if int(ctx_m.get("depth", 0)) > 0:
+                ctx_m["step_epist_deltas"].append(c_diag["epistemic_logvar_delta"])
+                ctx_m["step_epist_vars"].append(c_diag["tool_epistemic_var"])
+                ctx_m["step_prec_weights"].append(c_diag["precision_weights"])
             return tool_outs_weighted, aux_d
         return res
 
-    def _wrapped_model_fwd(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        active_weights.clear()
-        step_epist_deltas.clear()
-        step_epist_vars.clear()
-        step_prec_weights.clear()
+    def _run_w6_f4(
+        self_m: nn.Module,
+        fn: Any,
+        is_bound: bool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        ctx_m = self_m._wave6_f4_ctx  # type: ignore[attr-defined]
+        prev_d = int(ctx_m.get("depth", 0))
+        if prev_d > 0:
+            return fn(self_m, *args, **kwargs) if is_bound else fn(*args, **kwargs)
+        ctx_m["depth"] = prev_d + 1
+        ctx_m["active_weights"].clear()
+        ctx_m["step_epist_deltas"].clear()
+        ctx_m["step_epist_vars"].clear()
+        ctx_m["step_prec_weights"].clear()
+        cur_deltas: list[Tensor] = []
+        cur_vars: list[Tensor] = []
+        cur_pw: list[Tensor] = []
         try:
-            out = orig_model_fwd(*args, **kwargs)
+            out = fn(self_m, *args, **kwargs) if is_bound else fn(*args, **kwargs)
+            cur_deltas = list(ctx_m["step_epist_deltas"])
+            cur_vars = list(ctx_m["step_epist_vars"])
+            cur_pw = list(ctx_m["step_prec_weights"])
         finally:
-            cur_deltas = list(step_epist_deltas)
-            cur_vars = list(step_epist_vars)
-            cur_pw = list(step_prec_weights)
-            active_weights.clear()
-            step_epist_deltas.clear()
-            step_epist_vars.clear()
-            step_prec_weights.clear()
+            ctx_m["depth"] = prev_d
+            ctx_m["active_weights"].clear()
+            ctx_m["step_epist_deltas"].clear()
+            ctx_m["step_epist_vars"].clear()
+            ctx_m["step_prec_weights"].clear()
 
         if isinstance(out, dict) and cur_deltas:
             delta_mean = (
@@ -1242,9 +1395,20 @@ def attach_precision_weighted_tool_consensus_to_f4(
             out["tool_precision_weights"] = cur_pw[-1]
         return out
 
+    def _wrapped_model_fwd(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        return _run_w6_f4(self_m, orig_mf_fn, orig_mf_bound, args, kwargs)
+
     router.forward = types.MethodType(_wrapped_router_fwd, router)  # type: ignore[method-assign]
     toolbox.forward = types.MethodType(_wrapped_toolbox_fwd, toolbox)  # type: ignore[method-assign]
     model.forward = types.MethodType(_wrapped_model_fwd, model)  # type: ignore[method-assign]
+    if callable(orig_model_fs):
+
+        def _wrapped_model_fs(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
+            return _run_w6_f4(self_m, orig_mfs_fn, orig_mfs_bound, args, kwargs)
+
+        model.forward_session = types.MethodType(  # type: ignore[method-assign]
+            _wrapped_model_fs, model
+        )
 
     after_params = sum(p.numel() for p in model.parameters())
     extra_params = after_params - base_params
@@ -1253,6 +1417,14 @@ def attach_precision_weighted_tool_consensus_to_f4(
         router.forward = orig_router_fwd  # type: ignore[method-assign]
         toolbox.forward = orig_toolbox_fwd  # type: ignore[method-assign]
         model.forward = orig_model_fwd  # type: ignore[method-assign]
+        if callable(orig_model_fs):
+            model.forward_session = orig_model_fs  # type: ignore[method-assign]
+        if hasattr(router, "_wave6_f4_ctx_ref"):
+            delattr(router, "_wave6_f4_ctx_ref")
+        if hasattr(toolbox, "_wave6_f4_refs"):
+            delattr(toolbox, "_wave6_f4_refs")
+        if hasattr(model, "_wave6_f4_ctx"):
+            delattr(model, "_wave6_f4_ctx")
         if hasattr(model, "wave6_f4_tool_consensus"):
             delattr(model, "wave6_f4_tool_consensus")
         reg["f4_precision_tool_consensus"] = False
@@ -1301,6 +1473,7 @@ class TailMonotonicRankLoss(nn.Module):
         mono_margin: float = 0.15,
         z_clip: float = 4.0,
         eps: float = 1e-6,
+        min_std_gate: float = 0.0,
     ) -> None:
         super().__init__()
         self.w_tail_rank = float(w_tail_rank)
@@ -1308,6 +1481,7 @@ class TailMonotonicRankLoss(nn.Module):
         self.w_epistemic_nll = float(w_epistemic_nll)
         self.w_churn = float(w_churn)
         self.tail_boost = float(tail_boost)
+        self.min_std_gate = max(0.0, float(min_std_gate))
         self.tail_threshold = float(tail_threshold)
         self.tail_temp = float(tail_temp)
         self.quintile_sigma = float(quintile_sigma)
@@ -1350,7 +1524,8 @@ class TailMonotonicRankLoss(nn.Module):
         mu_y = (wn_base * y_c).sum()
         dp = torch.where(valid, p_c - mu_p, torch.zeros_like(p))
         dy = torch.where(valid, y_c - mu_y, torch.zeros_like(y))
-        rstd_p = torch.rsqrt((wn_base * dp * dp).sum() + self.eps)
+        var_p = (wn_base * dp * dp).sum()
+        rstd_p = torch.rsqrt(var_p + self.eps)
         rstd_y = torch.rsqrt((wn_base * dy * dy).sum() + self.eps)
         z_p = dp * rstd_p
         z_y = dy * rstd_y
@@ -1372,6 +1547,10 @@ class TailMonotonicRankLoss(nn.Module):
         sig_p = torch.sqrt((w_tail * zp_w * zp_w).sum() + self.eps)
         sig_y = torch.sqrt((w_tail * zy_w * zy_w).sum() + self.eps)
         loss_tail = torch.where(has_xsec, 1.0 - cov_py / (sig_p * sig_y), torch.zeros_like(cov_py))
+        # FIX-04: Optional detached variance floor gate damping 1/std(alpha) gradient blowup
+        if self.min_std_gate > 0.0:
+            v_gate = (var_p.detach() / (self.min_std_gate * self.min_std_gate)).clamp(0.0, 1.0)
+            loss_tail = loss_tail * v_gate
 
         # (b) Soft Q1..Q5 monotonic quintile-ordering hinge (strictly O(5*N) = O(N))
         anchors = self.quintile_anchors.to(device=p.device, dtype=cd)  # [5]

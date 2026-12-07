@@ -484,7 +484,8 @@ class DeepNormResidual(nn.Module):
                     eps=self.norm.eps,
                     return_residual=False,
                 )
-            assert isinstance(out, torch.Tensor)
+            if not (isinstance(out, torch.Tensor)):
+                raise RuntimeError("Invariant violation: isinstance(out, torch.Tensor)")
             return out
         return deepnorm_residual(x, sublayer_out, alpha=self.alpha, norm=self.norm)
 
@@ -516,6 +517,7 @@ def _classify_mup_parameter(
     first_input_linear_id: int | None,
     last_readout_linear_id: int | None,
     has_named_readout: bool,
+    geometry_strict_mup: bool = False,
 ) -> str:
     """Classify a trainable parameter into its exact muP role (`#164` P0-3 & `#183` P0-1).
 
@@ -539,7 +541,13 @@ def _classify_mup_parameter(
         (nn.LayerNorm, nn.BatchNorm1d, nn.GroupNorm, RMSNormSOTA, DynamicTanh, LayerScale),
     )
     is_norm_name = any(tok in low for tok in _MUP_NORM_TOKENS)
-    is_tabm = ("tabm_r" in low) or ("tabm_s" in low) or leaf in ("r_in", "s_mid")
+    segs = low.split(".")
+    is_tabm = (
+        leaf in ("tabm_r", "tabm_s", "r_in", "s_mid")
+        or ("tabm_r" in segs)
+        or ("tabm_s" in segs)
+        or leaf.startswith(("tabm_r_", "tabm_s_"))
+    )
     is_bias_like = low.endswith(".bias") or leaf in (
         "bias",
         "shared_b1",
@@ -549,6 +557,28 @@ def _classify_mup_parameter(
         "basal_b",
     )
     is_no_decay = param.ndim <= 1 or is_bias_like or is_norm_mod or is_norm_name or is_tabm
+
+    min_hidden_fan_in = max(16, int(width) // 2)
+
+    if geometry_strict_mup and not is_no_decay:
+        # U-01: Geometry-strict classification fixes 32x LR blowup on quadratic O(D^2) matrices
+        # whose ancestor name contains `enc_` or `router` (e.g. `enc_*.net.3.weight`, OMNI
+        # `f4_cognitive_router.spec_w1/w2`, 3MEM/F5 `memory_bank.router_asset_gates.weight`,
+        # MM3 `pair_blocks.*.router_{conf,contra}_gate.weight`) and width-dependent routers.
+        if param.ndim == 2:
+            out_f, in_f = int(param.shape[0]), int(param.shape[1])
+            is_head_pfx = low.startswith("head.") or ".head." in low
+            is_ro_name = is_head_pfx or any(tok in low for tok in _MUP_READOUT_TOKENS)
+            is_router_tok = any(tok in low for tok in _MUP_ROUTER_TOKENS)
+            if in_f >= min_hidden_fan_in and out_f >= min_hidden_fan_in and not is_ro_name:
+                if not isinstance(parent_mod, nn.Embedding):
+                    return "hidden_2d"
+            if is_router_tok and in_f >= min_hidden_fan_in and out_f < min_hidden_fan_in:
+                return "router_width_decay"
+        elif param.ndim == 3:
+            m_in, m_out = int(param.shape[-2]), int(param.shape[-1])
+            if m_in >= min_hidden_fan_in and m_out >= min_hidden_fan_in:
+                return "hidden_2d"
 
     # 1) Routers & gates keep 1.0x LR (checked BEFORE readout so `halt_gate.out_head` stays router)
     if any(tok in low for tok in _MUP_ROUTER_TOKENS):
@@ -565,8 +595,6 @@ def _classify_mup_parameter(
     is_generic_input = first_input_linear_id is not None and id(parent_mod) == first_input_linear_id
     if is_embed_mod or is_enc_name or is_embed_or_in_name or is_generic_input:
         return "input_or_embed_no_decay" if is_embed_mod else "input_or_embed_decay"
-
-    min_hidden_fan_in = max(16, int(width) // 2)
 
     # 4) Linear readout heads & width-scaling 2D hidden matrices
     if param.ndim == 2:
@@ -617,6 +645,10 @@ def apply_mup_init_and_param_groups(
     scale_wd_mup: bool = False,
     scale_eps_mup: bool = False,
     base_eps: float = 1e-10,
+    geometry_strict_mup: bool = False,
+    scale_invariant_readout: bool = False,
+    router_lr_scale: float = 1.0 / 3.0,
+    ortho_init_f2_readback: bool = False,
 ) -> list[dict[str, Any]]:
     """Apply Maximal Update Parameterization (`muP`) / Complete(d)P init & optimizer param groups.
 
@@ -712,11 +744,13 @@ def apply_mup_init_and_param_groups(
         "readout": [],
         "input_or_embed_decay": [],
         "input_or_embed_no_decay": [],
+        "router_width_decay": [],
         "router_decay": [],
         "router_no_decay": [],
         "norm_or_bias_no_decay": [],
         "other_decay": [],
     }
+    sqrt_lr_scale = math.sqrt(max(float(lr_scale), 1e-12))
 
     with torch.no_grad():
         for name, param in model.named_parameters():
@@ -732,35 +766,58 @@ def apply_mup_init_and_param_groups(
                 first_input_linear_id=first_input_linear_id,
                 last_readout_linear_id=last_readout_linear_id,
                 has_named_readout=has_named_readout,
+                geometry_strict_mup=bool(geometry_strict_mup),
             )
             buckets[role].append(param)
             # Tag muP role so V15 AGC readout exemption (Brock et al. 2021 §3) tracks readouts.
             param._mup_role = role  # type: ignore[attr-defined]
 
             if apply_init:
-                if role == "hidden_2d" and reinit_weights:
+                low_nm = name.lower()
+                if (
+                    ortho_init_f2_readback
+                    and param.ndim == 2
+                    and low_nm.endswith("holographic_3l.readback.weight")
+                ):
+                    nn.init.orthogonal_(param, gain=0.5, generator=generator)
+                elif role == "hidden_2d" and reinit_weights:
                     raw_fan = int(param.shape[1]) if param.ndim == 2 else int(param.shape[-2])
                     fan_in = max(1, raw_fan)
                     std = float(hidden_init_gain) / math.sqrt(float(fan_in))
                     nn.init.normal_(param, mean=0.0, std=std, generator=generator)
                 elif role == "readout":
+                    is_zero_hom = scale_invariant_readout and any(
+                        tok in low_nm for tok in ("alpha_head", "polar_dir_proj")
+                    )
                     if reinit_weights:
-                        std = float(readout_init_gain) / float(width)
+                        denom_ro = math.sqrt(float(width)) if is_zero_hom else float(width)
+                        std = float(readout_init_gain) / denom_ro
                         nn.init.normal_(param, mean=0.0, std=std, generator=generator)
                     else:
-                        # Preserve calibrated base_width financial init scales (base_width / width)
-                        param.mul_(lr_scale)
+                        # FIX-04: 0-homogeneous IC/Sharpe/TailRank readouts scale as 1/sqrt(D)
+                        # (preserving std(alpha) = Theta(1) without O(D^{3/2}) grad blowup!)
+                        param.mul_(sqrt_lr_scale if is_zero_hom else lr_scale)
+                elif role == "router_width_decay" and reinit_weights:
+                    nn.init.normal_(param, mean=0.0, std=0.02 / float(width), generator=generator)
 
     if apply_init and reinit_weights:
         upd_spec = getattr(model, "update_spectral_buffers", None)
         if callable(upd_spec):
             upd_spec()
 
+    r_w_lr = readout_lr * float(router_lr_scale)
     group_specs: tuple[tuple[str, float, float, float, float], ...] = (
         ("hidden_2d", hidden_lr, hidden_wd, lr_scale * depth_lr_mult * sde_ratio, hidden_eps),
         ("readout", readout_lr, 0.0, lr_scale * sde_ratio, emb_out_eps),
         ("input_or_embed_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
         ("input_or_embed_no_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
+        (
+            "router_width_decay",
+            r_w_lr,
+            0.0,
+            lr_scale * float(router_lr_scale) * sde_ratio,
+            emb_out_eps,
+        ),
         ("router_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
         ("router_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
         ("norm_or_bias_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
@@ -1714,7 +1771,8 @@ def adaptive_gradient_clip_(
                 device=clipped_units_total.device
             )
 
-    assert clipped_units_total is not None
+    if not (clipped_units_total is not None):
+        raise RuntimeError("Invariant violation: clipped_units_total is not None")
     return clipped_units_total / float(max(units_total, 1))
 
 
@@ -2258,7 +2316,8 @@ class CausalSSLPretrainer(nn.Module):
                     torch.zeros((), device=device, dtype=calc_dt),
                 )
             else:
-                assert target_latent is not None
+                if not (target_latent is not None):
+                    raise RuntimeError("Invariant violation: target_latent is not None")
                 pred_lat = self.latent_predictor(h_norm)
                 tgt_lat = target_latent.to(device=device, dtype=calc_dt)
                 row_has_mask = actually_masked.any(dim=-1) & torch.isfinite(tgt_lat).all(dim=-1)

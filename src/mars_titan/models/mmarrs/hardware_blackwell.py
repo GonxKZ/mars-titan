@@ -114,28 +114,27 @@ def configure_blackwell_runtime(
     os.environ.setdefault("CMAKE_CUDA_ARCHITECTURES", c.cuda_arch_list.replace(".", ""))
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", c.allocator_conf)
 
-    det_algos = False
-    if c.precision_mode == "fp32_strict":
-        torch.set_float32_matmul_precision("highest")
-        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-            torch.backends.cuda.matmul.allow_tf32 = False
-        if hasattr(torch.backends, "cudnn"):
-            torch.backends.cudnn.allow_tf32 = False
-        if c.deterministic and hasattr(torch, "use_deterministic_algorithms"):
-            torch.use_deterministic_algorithms(True, warn_only=True)
-            det_algos = True
-    elif c.precision_mode == "tf32_fast":
-        torch.set_float32_matmul_precision("high")
-        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-            torch.backends.cuda.matmul.allow_tf32 = True
-        if hasattr(torch.backends, "cudnn"):
-            torch.backends.cudnn.allow_tf32 = True
-    else:  # bf16_amp
-        torch.set_float32_matmul_precision("high")
+    from mars_titan.ops.blackwell_async_concurrency import (
+        StrictFP32ViolationError,
+        enforce_strict_ieee_fp32_knobs,
+    )
 
-    if c.deterministic and hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
+    det_algos = False
+    if c.precision_mode not in ("fp32_strict", "strict_fp32"):
+        raise StrictFP32ViolationError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): precision_mode={c.precision_mode!r} is "
+            "forbidden; only pure IEEE 'fp32_strict' / 'strict_fp32' is permitted."
+        )
+    # F-15: Delegate directly to 9-knob helper (zero hasattr on PyTorch 2.14 ContextProps).
+    enforce_strict_ieee_fp32_knobs()
+    if c.deterministic and callable(getattr(torch, "use_deterministic_algorithms", None)):
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        det_algos = True
+
+    cudnn_be = getattr(torch.backends, "cudnn", None)
+    if c.deterministic and cudnn_be is not None:
+        cudnn_be.deterministic = True
+        cudnn_be.benchmark = False
 
     req_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (
         isinstance(device, str) and device.startswith("cuda")
@@ -163,18 +162,23 @@ def configure_blackwell_runtime(
         is_blackwell_sm120=is_blackwell,
         vram_gb=vram_gb,
         triton_available=_HAS_TRITON,
-        amp_dtype="bfloat16" if c.precision_mode == "bf16_amp" else "float32",
-        sdpa_backend="MATH" if c.precision_mode == "fp32_strict" else "AUTO",
+        amp_dtype="float32",
+        sdpa_backend="MATH",
         deterministic_algorithms=det_algos,
         target_specs=BLACKWELL_SPECS,
     )
 
 
 def autocast_context(device: torch.device, cfg: BlackwellRuntimeConfig | None = None):
-    """Context manager de precisión exacto (FP32 estricto o BF16 AMP con pesos maestros FP32)."""
+    """Context manager de precisión estricto IEEE FP32 (rechaza BF16/TF32 bajo #1934)."""
+    from mars_titan.ops.blackwell_async_concurrency import StrictFP32ViolationError
+
     c = cfg or BlackwellRuntimeConfig()
-    if c.precision_mode == "bf16_amp" and device.type in ("cuda", "cpu"):
-        return torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16)
+    if c.precision_mode not in ("fp32_strict", "strict_fp32"):
+        raise StrictFP32ViolationError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): precision_mode={c.precision_mode!r} "
+            "is forbidden in autocast_context; pure IEEE FP32 is mandatory."
+        )
     return torch.amp.autocast(device_type=device.type, enabled=False)
 
 

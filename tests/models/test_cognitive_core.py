@@ -67,9 +67,7 @@ def test_context_engineer_masks_prunes_stale_preserves_causality_and_gradients()
     ctx = torch.randn(n_assets, c_dim, requires_grad=True)
     age_fresh = torch.zeros(n_assets, n_mod)
 
-    compact_x, salience, pruned_ratio, notes = ce(
-        tokens, mask, phys, ctx, modality_age=age_fresh
-    )
+    compact_x, salience, pruned_ratio, notes = ce(tokens, mask, phys, ctx, modality_age=age_fresh)
     assert compact_x.shape == (n_assets, d_model)
     assert salience.shape == (n_assets, n_mod)
     assert pruned_ratio.ndim == 0
@@ -80,12 +78,8 @@ def test_context_engineer_masks_prunes_stale_preserves_causality_and_gradients()
     assert 0.0 <= float(pruned_ratio) <= 1.0
 
     # 1) Modalidades enmascaradas reciben saliencia exactamente 0 y aislamiento bit a bit
-    torch.testing.assert_close(
-        salience[:, 3], torch.zeros(n_assets), atol=1e-7, rtol=0.0
-    )
-    torch.testing.assert_close(
-        salience[0::2, 1], torch.zeros(n_assets // 2), atol=1e-7, rtol=0.0
-    )
+    torch.testing.assert_close(salience[:, 3], torch.zeros(n_assets), atol=1e-7, rtol=0.0)
+    torch.testing.assert_close(salience[0::2, 1], torch.zeros(n_assets // 2), atol=1e-7, rtol=0.0)
     with torch.no_grad():
         tokens_poisoned = tokens.detach().clone()
         tokens_poisoned[:, 3, :] = float("nan")
@@ -253,7 +247,7 @@ def test_differentiable_quant_toolbox_six_tools_parity_and_finite_gradients():
     # Verificar reducción real de exposición factorial frente a señal no penalizada
     b_big_c = exp_big - exp_big.mean(dim=0, keepdim=True)
     b_big_u = b_big_c / b_big_c.norm(dim=0, keepdim=True).clamp_min(1e-4)
-    mu_uncon = (mu_big_scaled.detach() - mu_big_scaled.detach().mean())
+    mu_uncon = mu_big_scaled.detach() - mu_big_scaled.detach().mean()
     mu_uncon = mu_uncon / mu_uncon.abs().sum().clamp_min(1e-6)
     assert float((b_big_u.T @ w_big.detach()).norm()) < float((b_big_u.T @ mu_uncon).norm())
     w_big.pow(2).sum().backward()
@@ -454,9 +448,7 @@ def test_adaptive_halt_gate_monotonic_consistency_and_bounded_steps():
         delta_n = torch.full((n_assets,), 0.2)
         e_base = torch.full((n_assets,), 0.5)
         step_e = core.tool_router.get_step_embedding(0, dtype=h_s.dtype)
-        lam_good = core.halt_gate(
-            h_s, delta_n, e_base, torch.zeros(n_assets), ctx, step_e
-        )
+        lam_good = core.halt_gate(h_s, delta_n, e_base, torch.zeros(n_assets), ctx, step_e)
         lam_worse = core.halt_gate(
             h_s, delta_n, e_base + 2.0, torch.full((n_assets,), 2.0), ctx, step_e
         )
@@ -540,11 +532,11 @@ def test_adaptive_halt_gate_monotonic_consistency_and_bounded_steps():
 
 
 def test_cognitive_core_bfloat16_and_float16_blackwell_amp_safety():
-    """Soporte nativo `bfloat16` (RTX PRO 6000 `bf16_amp`) y `float16` sin crash ni NaN."""
+    """Política #1934: rechaza `bf16`/`fp16` fail-closed y valida ejecución en IEEE `float32`."""
     torch.manual_seed(61)
     n_assets, d_model, c_dim, exp_dim, rmt_dim = 16, 24, 10, 4, 4
 
-    # 1) TitansCognitiveCore completo en bfloat16 (con ContextEngineerGPU + HRR vacía y poblada)
+    # 1) TitansCognitiveCore rechaza sub-FP32 (bfloat16) de forma fail-closed (#1934)
     core_bf16 = TitansCognitiveCore(
         hidden_dim=d_model,
         context_dim=c_dim,
@@ -559,17 +551,76 @@ def test_cognitive_core_bfloat16_and_float16_blackwell_amp_safety():
     hrr_full = HRRModernHopfieldMemory(hidden_dim=d_model, max_slots=12)
     hrr_full.store(torch.randn(6, d_model), torch.randn(6, d_model))
 
-    mod_tokens = torch.randn(n_assets, 5, d_model, dtype=torch.bfloat16, requires_grad=True)
-    mod_mask = torch.ones(n_assets, 5, dtype=torch.bfloat16)
+    mod_bf16 = torch.randn(n_assets, 5, d_model, dtype=torch.bfloat16)
+    mask_bf16 = torch.ones(n_assets, 5, dtype=torch.bfloat16)
+    phys_bf16 = torch.randn(n_assets, d_model, dtype=torch.bfloat16)
+    ctx_bf16 = torch.randn(n_assets, c_dim, dtype=torch.bfloat16)
+    exp_bf16 = torch.randn(n_assets, exp_dim, dtype=torch.bfloat16)
+    rmt_bf16 = torch.randn(n_assets, rmt_dim, dtype=torch.bfloat16)
+    w_prev_bf16 = torch.zeros(n_assets, dtype=torch.bfloat16)
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.bfloat16 forbidden in cognitive_core"
+        ),
+    ):
+        core_bf16(
+            x0=None,
+            high_snr_context=ctx_bf16,
+            mod_tokens=mod_bf16,
+            modality_mask=mask_bf16,
+            physics_emb=phys_bf16,
+            exposures=exp_bf16,
+            rmt_loadings=rmt_bf16,
+            hrr_memory=hrr_empty,
+            w_prev=w_prev_bf16,
+        )
+
+    # 2) FP16 también rechazado fail-closed en decompose_factors y lookup_hrr_memory (#1934)
+    h_fp16 = torch.randn(n_assets, d_model, dtype=torch.float16)
+    exp_fp16 = torch.randn(n_assets, exp_dim, dtype=torch.float16)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.float16 forbidden in cognitive_core"
+        ),
+    ):
+        DifferentiableQuantToolbox.decompose_factors(h_fp16, exposures=exp_fp16)
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.float16 forbidden in cognitive_core"
+        ),
+    ):
+        DifferentiableQuantToolbox.lookup_hrr_memory(h_fp16, hrr_empty)
+
+    # 3) Ruta canónica IEEE FP32 completa (HRR vacía y poblada) con gradientes finitos
+    core_fp32 = TitansCognitiveCore(
+        hidden_dim=d_model,
+        context_dim=c_dim,
+        core_dim=16,
+        thinking_steps=3,
+        tool_mode="soft",
+        rmt_dim=rmt_dim,
+        n_hyperedges=6,
+        use_context_engineer=True,
+    )
+    mod_tokens = torch.randn(n_assets, 5, d_model, dtype=torch.float32, requires_grad=True)
+    mod_mask = torch.ones(n_assets, 5, dtype=torch.float32)
     mod_mask[:, 3] = 0.0
-    phys = torch.randn(n_assets, d_model, dtype=torch.bfloat16)
-    ctx = torch.randn(n_assets, c_dim, dtype=torch.bfloat16)
-    exposures = torch.randn(n_assets, exp_dim, dtype=torch.bfloat16)
-    rmt_loadings = torch.randn(n_assets, rmt_dim, dtype=torch.bfloat16)
-    w_prev = torch.zeros(n_assets, dtype=torch.bfloat16)
+    phys = torch.randn(n_assets, d_model, dtype=torch.float32)
+    ctx = torch.randn(n_assets, c_dim, dtype=torch.float32)
+    exposures = torch.randn(n_assets, exp_dim, dtype=torch.float32)
+    rmt_loadings = torch.randn(n_assets, rmt_dim, dtype=torch.float32)
+    w_prev = torch.zeros(n_assets, dtype=torch.float32)
 
     for hrr_mem in (hrr_empty, hrr_full):
-        ref_h, steps_h, diag = core_bf16(
+        ref_h, steps_h, diag = core_fp32(
             x0=None,
             high_snr_context=ctx,
             mod_tokens=mod_tokens,
@@ -580,27 +631,26 @@ def test_cognitive_core_bfloat16_and_float16_blackwell_amp_safety():
             hrr_memory=hrr_mem,
             w_prev=w_prev,
         )
-        assert ref_h.dtype == torch.bfloat16
+        assert ref_h.dtype == torch.float32
         assert torch.isfinite(ref_h).all()
         assert len(steps_h) == 3 and all(torch.isfinite(s).all() for s in steps_h)
         assert torch.isfinite(diag["halting_distribution"]).all()
         assert torch.isfinite(diag["ponder_kl_loss"]).all()
         assert torch.isfinite(diag["tool_usage_distribution"]).all()
 
-    (ref_h.float().pow(2).mean() + 0.1 * diag["ponder_kl_loss"].float()).backward()
+    (ref_h.pow(2).mean() + 0.1 * diag["ponder_kl_loss"]).backward()
     assert mod_tokens.grad is not None and torch.isfinite(mod_tokens.grad).all()
 
-    # 2) FP16 crítico: decompose_factors y lookup_hrr_memory con buffer vacío sin overflow/NaN
-    h_fp16 = torch.randn(n_assets, d_model, dtype=torch.float16)
-    exp_fp16 = torch.randn(n_assets, exp_dim, dtype=torch.float16)
-    h_sys, h_idio = DifferentiableQuantToolbox.decompose_factors(h_fp16, exposures=exp_fp16)
-    assert h_sys.dtype == torch.float16 and torch.isfinite(h_sys).all()
-    assert h_idio.dtype == torch.float16 and torch.isfinite(h_idio).all()
+    h_fp32 = torch.randn(n_assets, d_model, dtype=torch.float32)
+    exp_fp32 = torch.randn(n_assets, exp_dim, dtype=torch.float32)
+    h_sys, h_idio = DifferentiableQuantToolbox.decompose_factors(h_fp32, exposures=exp_fp32)
+    assert h_sys.dtype == torch.float32 and torch.isfinite(h_sys).all()
+    assert h_idio.dtype == torch.float32 and torch.isfinite(h_idio).all()
 
-    ret_fp16, ood_fp16 = DifferentiableQuantToolbox.lookup_hrr_memory(h_fp16, hrr_empty)
-    assert ret_fp16.dtype == torch.float16 and torch.isfinite(ret_fp16).all()
-    assert ood_fp16.dtype == torch.float16 and torch.isfinite(ood_fp16).all()
-    torch.testing.assert_close(ood_fp16, torch.zeros_like(ood_fp16), atol=0.0, rtol=0.0)
+    ret_fp32, ood_fp32 = DifferentiableQuantToolbox.lookup_hrr_memory(h_fp32, hrr_empty)
+    assert ret_fp32.dtype == torch.float32 and torch.isfinite(ret_fp32).all()
+    assert ood_fp32.dtype == torch.float32 and torch.isfinite(ood_fp32).all()
+    torch.testing.assert_close(ood_fp32, torch.zeros_like(ood_fp32), atol=0.0, rtol=0.0)
 
 
 def test_titans_cognitive_core_modes_determinism_gradients_and_equivariance():
@@ -1013,9 +1063,7 @@ def test_p1_2_hoisted_exposures_no_eigvalsh_head_reuse_and_spectral_post_step_ho
     opt = torch.optim.SGD(core.parameters(), lr=0.1)
     hook = core.register_spectral_post_step_hook(opt)
 
-    ref_h, _, diag = core(
-        x0, ctx, exposures=exposures, rmt_loadings=rmt, head=shared_head
-    )
+    ref_h, _, diag = core(x0, ctx, exposures=exposures, rmt_loadings=rmt, head=shared_head)
     assert solve_sync_calls["n"] == 0, f"linalg.solve sincrono prohibido: {solve_sync_calls['n']}"
     assert solve_ex_calls["n"] == 1, f"Esperado 1 solve_ex hoisted, recibido {solve_ex_calls['n']}"
     assert head_calls["n"] <= core.thinking_steps + 1, (
@@ -1309,7 +1357,7 @@ def test_v2_10tools_t8_counterfactual_placebo_and_t9_merged_scratchpad():
     alpha_orth_raw = torch.randn(n_assets)
     b_c = exposures - exposures.mean(dim=0, keepdim=True)
     proj = b_c @ torch.linalg.lstsq(b_c, alpha_orth_raw.unsqueeze(-1)).solution.squeeze(-1)
-    alpha_idio = (0.02 * (alpha_orth_raw - proj) / (alpha_orth_raw - proj).std().clamp_min(1e-4))
+    alpha_idio = 0.02 * (alpha_orth_raw - proj) / (alpha_orth_raw - proj).std().clamp_min(1e-4)
 
     cf_crowd = core.toolbox.cf_sim(
         alpha_crowded, vol_t, high_snr_context=ctx, exposures=exposures, rmt_loadings=rmt
@@ -1773,7 +1821,7 @@ def test_v2_10tools_zero_host_syncs_audit_n2600_bf16_and_torch_compile_dynamic(m
     assert audit_res["total_findings"] == 0, f"Host syncs detectados: {audit_res['findings']}"
     assert audit_res["clean"] is True
 
-    # 2) N=2600 BF16 AMP verificando ruta rápida _diff_portfolio_fista_fwd_op en Tool 4
+    # 2) N=2600 IEEE FP32 verificando ruta rápida _diff_portfolio_fista_fwd_op en Tool 4 (#1934)
     torch.manual_seed(905)
     n_big, d_model, c_dim, exp_dim, rmt_dim = 2600, 32, 10, 9, 5
     core_big = TitansCognitiveCore(
@@ -1786,7 +1834,7 @@ def test_v2_10tools_zero_host_syncs_audit_n2600_bf16_and_torch_compile_dynamic(m
         rmt_dim=rmt_dim,
         n_hyperedges=8,
         use_context_engineer=True,
-    ).to(dtype=torch.bfloat16)
+    )
 
     fista_hits = {"n": 0}
     orig_fista = ma._diff_portfolio_fista_fwd_op
@@ -1797,14 +1845,14 @@ def test_v2_10tools_zero_host_syncs_audit_n2600_bf16_and_torch_compile_dynamic(m
 
     monkeypatch.setattr(ma, "_diff_portfolio_fista_fwd_op", _count_fista)
 
-    mod_big = torch.randn(n_big, 5, d_model, dtype=torch.bfloat16)
-    mask_big = torch.ones(n_big, 5, dtype=torch.bfloat16)
+    mod_big = torch.randn(n_big, 5, d_model, dtype=torch.float32)
+    mask_big = torch.ones(n_big, 5, dtype=torch.float32)
     mask_big[:, 1] = 0.0
-    phys_big = torch.randn(n_big, d_model, dtype=torch.bfloat16)
-    ctx_big = torch.rand(n_big, c_dim, dtype=torch.bfloat16)
-    exp_big = torch.randn(n_big, exp_dim, dtype=torch.bfloat16)
-    rmt_big = torch.randn(n_big, rmt_dim, dtype=torch.bfloat16)
-    w_prev_big = torch.zeros(n_big, dtype=torch.bfloat16)
+    phys_big = torch.randn(n_big, d_model, dtype=torch.float32)
+    ctx_big = torch.rand(n_big, c_dim, dtype=torch.float32)
+    exp_big = torch.randn(n_big, exp_dim, dtype=torch.float32)
+    rmt_big = torch.randn(n_big, rmt_dim, dtype=torch.float32)
+    w_prev_big = torch.zeros(n_big, dtype=torch.float32)
 
     core_big.train()
     ref_big, _, diag_big = core_big(
@@ -1818,12 +1866,40 @@ def test_v2_10tools_zero_host_syncs_audit_n2600_bf16_and_torch_compile_dynamic(m
         w_prev=w_prev_big,
     )
     assert fista_hits["n"] == 3, f"Esperadas 3 llamadas FISTA, recibidas {fista_hits['n']}"
-    assert ref_big.dtype == torch.bfloat16 and torch.isfinite(ref_big).all()
+    assert ref_big.dtype == torch.float32 and torch.isfinite(ref_big).all()
     (
-        ref_big.float().pow(2).mean()
-        + diag_big["weighted_ponder_loss"].float()
-        + diag_big["tool_aux_loss"].float()
+        ref_big.pow(2).mean() + diag_big["weighted_ponder_loss"] + diag_big["tool_aux_loss"]
     ).backward()
+
+    # Sub-FP32 (bfloat16) también bloqueado fail-closed en v2_10tools (#1934)
+    core_big_bf16 = TitansCognitiveCore(
+        hidden_dim=16,
+        context_dim=c_dim,
+        core_dim=16,
+        thinking_steps=2,
+        tool_mode="soft",
+        toolbox_version="v2_10tools",
+        rmt_dim=rmt_dim,
+        n_hyperedges=4,
+        use_context_engineer=True,
+    ).to(dtype=torch.bfloat16)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"STRICT_FP32_POLICY_VIOLATION \(#1934\): "
+            r"sub-FP32 dtype torch\.bfloat16 forbidden in cognitive_core"
+        ),
+    ):
+        core_big_bf16(
+            x0=None,
+            high_snr_context=ctx_big[:8].to(torch.bfloat16),
+            mod_tokens=torch.randn(8, 5, 16, dtype=torch.bfloat16),
+            modality_mask=mask_big[:8].to(torch.bfloat16),
+            physics_emb=torch.randn(8, 16, dtype=torch.bfloat16),
+            exposures=exp_big[:8].to(torch.bfloat16),
+            rmt_loadings=rmt_big[:8].to(torch.bfloat16),
+            w_prev=w_prev_big[:8].to(torch.bfloat16),
+        )
 
     # 3) torch.compile(mode="default", dynamic=True) limpio en dos tamaños dinámicos N=32 y N=48
     monkeypatch.setattr(ma, "_diff_portfolio_fista_fwd_op", orig_fista)

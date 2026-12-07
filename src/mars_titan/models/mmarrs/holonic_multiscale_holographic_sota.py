@@ -50,6 +50,7 @@ from torch import Tensor, nn
 
 __all__ = [
     "CrossScaleResonanceGate",
+    "DyadicSO2PhaseBank",
     "HolonicAttachmentHandle",
     "HolonicMultiScaleConfig",
     "HolonicScaleConservationLoss",
@@ -79,9 +80,47 @@ def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor
     return y
 
 
+def _so2_retract_fp64_exact(re: Tensor, im: Tensor) -> tuple[Tensor, Tensor]:
+    """Scale-invariant pure-FP64 `SO(2)` unit retraction (`[1.4e-45..1e38]`, bounded FP32 grad)."""
+    from .hypergraph_hrr import HRRModernHopfieldMemory
+
+    u_re, u_im = HRRModernHopfieldMemory._SO2UnitPairFP64Fn.apply(re, im)  # type: ignore[misc]
+    return u_re.to(dtype=re.dtype), u_im.to(dtype=im.dtype)
+
+
 def _unit_phasor(re: Tensor, im: Tensor, eps: float) -> tuple[Tensor, Tensor]:
-    inv = torch.rsqrt(re * re + im * im + float(eps))
-    return re * inv, im * inv
+    """Scale-invariant `SO(2)` unit-circle retraction via certified `K6-F2-SO2` (F-06)."""
+    del eps  # Exact FP64 scaling handles [1.4e-45 .. 1e38] without eps shrinkage
+    if re.dtype not in (torch.float32, torch.float64) or im.dtype not in (
+        torch.float32,
+        torch.float64,
+    ):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype ({re.dtype}, {im.dtype}) "
+            "in _unit_phasor"
+        )
+    if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+        raise RuntimeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in _unit_phasor"
+        )
+    if re.dtype == torch.float64 or torch.compiler.is_compiling():
+        return _so2_retract_fp64_exact(re, im)
+    if not re.is_cuda and (
+        torch.backends.cudnn.conv.fp32_precision == "tf32"
+        or torch.backends.cudnn.rnn.fp32_precision == "tf32"
+    ):
+        return _so2_retract_fp64_exact(re, im)
+    from mars_titan.v15.kernels.triton_v15_geometry_kernels import fused_f2_so2_retract_fp32
+
+    orig_dt = re.dtype
+    nonzero_f = (re != 0.0) | (im != 0.0)
+    re_in = torch.where(nonzero_f, re, torch.ones_like(re))
+    im_in = torch.where(nonzero_f, im, torch.zeros_like(im))
+    s32 = torch.stack((re_in, im_in), dim=-1).flatten(-2).to(dtype=torch.float32)
+    unit = fused_f2_so2_retract_fp32(s32, preserve_radius=False, check_finite=False).to(
+        dtype=orig_dt
+    )
+    return unit[..., 0::2], unit[..., 1::2]
 
 
 def _complex_conj_mul(
@@ -155,6 +194,7 @@ class HolonicMultiScaleConfig:
     use_holonic_apex: bool = False
     preserve_phase_norm: bool = True
     log_amp_bound: float = 0.35
+    use_dyadic_phase_bank: bool = False
 
     def __post_init__(self) -> None:
         if self.hidden_dim < 4:
@@ -285,7 +325,8 @@ class CrossScaleResonanceGate(nn.Module):
             and galaxy_align_im is not None
             and hemi_align_im is not None
         ):
-            assert self.lead_lag_phi_gal is not None and self.lead_lag_phi_hemi is not None
+            if self.lead_lag_phi_gal is None or self.lead_lag_phi_hemi is None:
+                raise RuntimeError("lead_lag_phi_gal/hemi must be initialized for quadrature mode")
             phi_g = self.lead_lag_phi_gal.to(device=dev, dtype=cd).unsqueeze(0)
             phi_h = self.lead_lag_phi_hemi.to(device=dev, dtype=cd).unsqueeze(0)
             # Exact unitary phase lead-lag projection: Re(<z, e^{i*phi} Psi>)
@@ -346,6 +387,7 @@ class HolonicScaleConservationLoss(nn.Module):
         h_im: Tensor,
         energy_in: Tensor,
         energy_recon: Tensor,
+        panic_brake: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Compute conservation losses preventing galaxy/hemisphere collapse (`0` host syncs)."""
         dev, cd = galaxy_assign.device, galaxy_assign.dtype
@@ -388,9 +430,12 @@ class HolonicScaleConservationLoss(nn.Module):
         hemi_ortho = hh_re * hh_re + hh_im * hh_im
         loss_complex_ortho = gal_ortho + 0.5 * hemi_ortho
 
-        # 3. Parseval scale energy conservation (prevents runaway gain or collapse across scales)
+        # 3. Parseval scale energy conservation (FIX-09: gate by g_panic_brake^2 in crash regime)
         rel_e = (energy_recon - energy_in) / (energy_in + 1e-4)
         loss_energy = has_valid * ((rel_e * rel_e * valid_row_w.squeeze(-1)).sum() / w_denom)
+        if panic_brake is not None:
+            brake_w = panic_brake.detach().to(device=dev, dtype=cd).clamp(0.0, 1.0).pow(2).mean()
+            loss_energy = loss_energy * brake_w
 
         total = (
             self.w_entropy * loss_galaxy_entropy
@@ -488,6 +533,11 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             )
         else:
             self.register_parameter("apex_log_amp_gain", None)
+        self.dyadic_phase_bank: DyadicSO2PhaseBank | None = (
+            DyadicSO2PhaseBank(2 * self.n_pairs, enabled=True)
+            if bool(self.config.use_dyadic_phase_bank)
+            else None
+        )
 
         # Wave-7G: Strictly causal `< t` Multi-Timescale Cosmic Phase Persistence & Panic buffers
         # Named with `_traces` suffix so `reset_episodic_buffers` & `_update_ema` auto-recognize!
@@ -675,6 +725,7 @@ class MultiScaleHolonicPhaseTower(nn.Module):
         v15_factor_bridge: Any | None = None,
         v15_factors: Tensor | None = None,
         v15_factor_mask: Tensor | None = None,
+        delta_t: Tensor | float = 1.0,
     ) -> tuple[Tensor, dict[str, Any]]:
         """Execute 4-scale bottom-up renormalization + top-down phase demodulation (`O(N*M*P)`)."""
         v15_active = False
@@ -700,8 +751,16 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 dtype=orig_dt
             )
             if self.use_predictive_coding:
-                assert self.pc_asset_gal_logit is not None and self.pc_gal_hemi_logit is not None
-                assert self.raw_pc_smooth_ag is not None and self.raw_pc_smooth_gh is not None
+                if not (self.pc_asset_gal_logit is not None and self.pc_gal_hemi_logit is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self.pc_asset_gal_logit is not None and "
+                        "self.pc_gal_hemi_logit is not None"
+                    )
+                if not (self.raw_pc_smooth_ag is not None and self.raw_pc_smooth_gh is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self.raw_pc_smooth_ag is not None and "
+                        "self.raw_pc_smooth_gh is not None"
+                    )
                 z0 = (
                     z0
                     + (
@@ -1056,8 +1115,16 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             delta_ag_re, delta_ag_im = _complex_conj_mul(raw_ag_re, raw_ag_im, psi_ga_re, psi_ga_im)
 
             if self.use_predictive_coding:
-                assert self.raw_pc_smooth_ag is not None and self.raw_pc_smooth_gh is not None
-                assert self.pc_asset_gal_logit is not None and self.pc_gal_hemi_logit is not None
+                if not (self.raw_pc_smooth_ag is not None and self.raw_pc_smooth_gh is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self.raw_pc_smooth_ag is not None and "
+                        "self.raw_pc_smooth_gh is not None"
+                    )
+                if not (self.pc_asset_gal_logit is not None and self.pc_gal_hemi_logit is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self.pc_asset_gal_logit is not None and "
+                        "self.pc_gal_hemi_logit is not None"
+                    )
                 # Smooth Wiener residual shrinkage modulated by cross-scale coherence
                 tau_ag = (
                     F.softplus(self.raw_pc_smooth_ag.to(device=dev, dtype=cd)).unsqueeze(0)
@@ -1150,6 +1217,7 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 h_im=h_im,
                 energy_in=e_in,
                 energy_recon=e_recon,
+                panic_brake=gates["g_panic_brake"],
             )
 
             # Residual blend gated by `blend_gamma` and active only for finite cross-sections (N>1)
@@ -1158,7 +1226,10 @@ class MultiScaleHolonicPhaseTower(nn.Module):
             blend_re = re_raw + g_eff * (hol_re - re_raw)
             blend_im = im_raw + g_eff * (hol_im - im_raw)
             if self.use_holonic_apex and self.preserve_phase_norm:
-                assert self.apex_log_amp_gain is not None
+                if self.apex_log_amp_gain is None:
+                    raise RuntimeError(
+                        "apex_log_amp_gain must be initialized when preserve_phase_norm=True"
+                    )
                 u_out_re, u_out_im = _unit_phasor(blend_re, blend_im, self.eps)
                 mag_blend = torch.sqrt(blend_re * blend_re + blend_im * blend_im + self.eps)
                 raw_log_ratio = torch.log((mag_blend + self.eps) / (mag_raw + self.eps))
@@ -1178,6 +1249,8 @@ class MultiScaleHolonicPhaseTower(nn.Module):
                 out_re = blend_re
                 out_im = blend_im
             out_even = torch.stack((out_re, out_im), dim=-1).reshape(n_assets, d_even)
+            if self.dyadic_phase_bank is not None:
+                out_even = self.dyadic_phase_bank(out_even, delta_t=delta_t)
             if self.has_odd_tail:
                 out_full = torch.cat((out_even, h_clean[:, d_even:]), dim=-1)
             else:
@@ -1326,6 +1399,194 @@ class HolonicAttachmentHandle:
             self._detached = True
 
 
+class DyadicSO2PhaseBank(nn.Module):
+    """Opt-in continuous-time dyadic ``SO(2)`` unitary phase bank (U-14, strict FP32).
+
+    Initializes ``n_planes`` log-spaced half-lives across ``[min_half_life, max_half_life]``
+    sessions (default ``[2.0, 252.0]``), bounds angular frequencies strictly to
+    ``|omega_p| <= pi / 2`` via ``(pi / 2) * tanh(raw_omega)``, rotates phase pairs by
+    ``delta_t * omega_p``, applies optional exponential envelope damping
+    ``exp(-ln(2) * delta_t / half_life_p)``, and retracts unit carriers through the
+    certified ``K6-F2-SO2`` kernel (``_unit_phasor``).
+
+    When ``enabled=False`` or at birth (Single-Zero ``out_gate = 0``), returns the exact
+    input ``0.000e+00`` delta.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        min_half_life: float = 2.0,
+        max_half_life: float = 252.0,
+        enabled: bool = True,
+        eps: float = 1e-8,
+    ) -> None:
+        super().__init__()
+        if hidden_dim < 2 or (hidden_dim % 2) != 0:
+            raise ValueError(f"hidden_dim must be an even integer >= 2; got {hidden_dim}")
+        if min_half_life <= 0.0 or max_half_life < min_half_life:
+            raise ValueError(
+                "Require 0 < min_half_life <= max_half_life; "
+                f"got ({min_half_life}, {max_half_life})"
+            )
+        self.hidden_dim = int(hidden_dim)
+        self.n_planes = self.hidden_dim // 2
+        self.enabled = bool(enabled)
+        self.eps = float(eps)
+
+        log_hl = torch.linspace(
+            math.log(float(min_half_life)),
+            math.log(float(max_half_life)),
+            self.n_planes,
+            dtype=torch.float32,
+        )
+        self.register_buffer("half_lives", torch.exp(log_hl))
+        # Natural period proportional to 4 * half_life, bounded strictly below pi / 2
+        init_omega = (2.0 * math.pi / (4.0 * self.half_lives)).clamp(max=0.49 * math.pi)
+        ratio = (init_omega / (0.5 * math.pi)).clamp(-0.99, 0.99)
+        self.raw_omega = nn.Parameter(torch.atanh(ratio))
+        # Single-Zero residual gate for 0.000e+00 birth parity
+        self.out_gate = nn.Parameter(torch.zeros((), dtype=torch.float32))
+
+    def bounded_omega(self) -> Tensor:
+        """Return angular frequencies strictly inside ``(-pi/2, pi/2)``."""
+        return (0.5 * math.pi) * torch.tanh(self.raw_omega)
+
+    def rotate_unit(
+        self,
+        re: Tensor,
+        im: Tensor,
+        *,
+        delta_t: Tensor | float = 1.0,
+    ) -> tuple[Tensor, Tensor]:
+        """Rotate ``(re, im)`` by ``omega * delta_t`` and retract to exact unit ``SO(2)``."""
+        if re.dtype not in (torch.float32, torch.float64) or im.dtype not in (
+            torch.float32,
+            torch.float64,
+        ):
+            raise TypeError(
+                "STRICT_FP32_POLICY_VIOLATION (#1934): DyadicSO2PhaseBank rejects forbidden dtypes "
+                f"({re.dtype}, {im.dtype})"
+            )
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            raise RuntimeError(
+                "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in "
+                "DyadicSO2PhaseBank"
+            )
+        u_re, u_im = _unit_phasor(re, im, self.eps)
+        cd = _calc_dtype(u_re.dtype)
+        with _no_autocast(u_re.device):
+            omega = self.bounded_omega().to(device=u_re.device, dtype=torch.float64)
+            if isinstance(delta_t, Tensor):
+                dt_raw = delta_t.to(device=u_re.device, dtype=torch.float64)
+                dt = torch.where(torch.isfinite(dt_raw), dt_raw, torch.zeros_like(dt_raw)).clamp(
+                    min=0.0, max=365.0
+                )
+                while dt.ndim < u_re.ndim:
+                    dt = dt.unsqueeze(-1)
+            else:
+                dt_f = float(delta_t)
+                dt = max(0.0, min(dt_f, 365.0)) if math.isfinite(dt_f) else 0.0
+            theta = dt * omega
+            c = torch.cos(theta)
+            s = torch.sin(theta)
+            rot_re, rot_im = _complex_mul(
+                u_re.to(dtype=torch.float64), u_im.to(dtype=torch.float64), c, s
+            )
+        return _unit_phasor(
+            rot_re.to(dtype=cd).to(dtype=re.dtype),
+            rot_im.to(dtype=cd).to(dtype=im.dtype),
+            self.eps,
+        )
+
+    def decay_envelope(
+        self, delta_t: Tensor | float = 1.0, *, dtype: torch.dtype | None = None
+    ) -> Tensor:
+        """Return dyadic exponential decay ``exp(-ln(2) * dt / half_life)`` in ``(0, 1]``."""
+        out_dt = self.half_lives.dtype if dtype is None else dtype
+        hl = self.half_lives.to(dtype=torch.float64)
+        if isinstance(delta_t, Tensor):
+            dt_raw = delta_t.to(device=hl.device, dtype=torch.float64)
+            dt = torch.where(torch.isfinite(dt_raw), dt_raw, torch.zeros_like(dt_raw)).clamp(
+                min=0.0, max=365.0
+            )
+            if dt.ndim == 1:
+                dt = dt.unsqueeze(-1)
+        else:
+            dt_f = float(delta_t)
+            dt = max(0.0, min(dt_f, 365.0)) if math.isfinite(dt_f) else 0.0
+        return torch.exp((-math.log(2.0)) * dt / hl).to(dtype=out_dt)
+
+    def forward(self, x: Tensor, *, delta_t: Tensor | float = 1.0) -> Tensor:
+        """Apply exact geodesic Single-Zero ``SO(2)`` rotation preserving carrier radius."""
+        if not self.enabled:
+            return x
+        if x.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): DyadicSO2PhaseBank rejects dtype {x.dtype}"
+            )
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            raise RuntimeError(
+                "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in "
+                "DyadicSO2PhaseBank"
+            )
+        if x.shape[-1] != self.hidden_dim:
+            raise ValueError(f"Expected last dim {self.hidden_dim}; got {x.shape[-1]}")
+        with _no_autocast(x.device):
+            re64 = x[..., 0::2].to(dtype=torch.float64)
+            im64 = x[..., 1::2].to(dtype=torch.float64)
+            omega64 = self.bounded_omega().to(device=x.device, dtype=torch.float64)
+            if isinstance(delta_t, Tensor):
+                dt_raw = delta_t.to(device=x.device, dtype=torch.float64)
+                dt = torch.where(torch.isfinite(dt_raw), dt_raw, torch.zeros_like(dt_raw)).clamp(
+                    min=0.0, max=365.0
+                )
+                while dt.ndim < re64.ndim:
+                    dt = dt.unsqueeze(-1)
+            else:
+                dt_f = float(delta_t)
+                dt = max(0.0, min(dt_f, 365.0)) if math.isfinite(dt_f) else 0.0
+            # P2-2: Geodesic angle scaling `theta = tanh(out_gate) * dt * omega`:
+            #   - exact `0.000e+00` identity when `out_gate == 0` (`cos(0)=1, sin(0)=0`)
+            #   - exact radius preservation `||(rot_re, rot_im)|| == ||(re, im)||` for ALL gates!
+            gate64 = torch.tanh(self.out_gate.to(device=x.device, dtype=torch.float64))
+            theta = gate64 * dt * omega64
+            c = torch.cos(theta)
+            s = torch.sin(theta)
+            rot_re = re64 * c - im64 * s
+            rot_im = re64 * s + im64 * c
+            out_even = torch.stack((rot_re, rot_im), dim=-1).flatten(-2).to(dtype=x.dtype)
+        return out_even
+
+
+def _unbind_holonic_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, bool]:
+    if getattr(bound_or_fn, "__self__", None) is owner:
+        return bound_or_fn.__func__, True
+    return bound_or_fn, False
+
+
+def _holonic_head_pre_hook(mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    if not inputs or not isinstance(inputs[0], Tensor):
+        return inputs
+    refs = getattr(mod, "_holonic_hook_refs", None)
+    if not isinstance(refs, list) or len(refs) < 2:
+        return inputs
+    tower_m, ctx_m = refs[0], refs[1]
+    h_in = inputs[0]
+    mm_box = ctx_m["mod_mask"]
+    mm = mm_box[-1] if mm_box else None
+    in_session = int(ctx_m["session_depth"]) > 0
+    h_hol, diag = tower_m(
+        h_in,
+        modality_mask=mm,
+        update_persistence=(not in_session),
+        return_persistence_state=in_session,
+    )
+    ctx_m["step_diags"].append(diag)
+    return (h_hol, *inputs[1:])
+
+
 def attach_holonic_multiscale_to_f2(
     model: nn.Module,
     *,
@@ -1386,36 +1647,26 @@ def attach_holonic_multiscale_to_f2(
     )
     tower = MultiScaleHolonicPhaseTower(cfg).to(device=ref_p.device, dtype=_calc_dtype(ref_p.dtype))
     model.holonic_phase_tower = tower  # type: ignore[attr-defined]
+    holonic_ctx: dict[str, Any] = {"mod_mask": [], "step_diags": [], "session_depth": 0}
+    model._holonic_ctx = holonic_ctx  # type: ignore[attr-defined]
+    head._holonic_hook_refs = [tower, holonic_ctx]  # type: ignore[attr-defined]
 
-    mod_mask_box: list[Tensor | None] = []
-    step_diags: list[dict[str, Tensor]] = []
-    session_depth: list[int] = [0]
-
-    def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-        if not inputs or not isinstance(inputs[0], Tensor):
-            return inputs
-        h_in = inputs[0]
-        mm = mod_mask_box[-1] if mod_mask_box else None
-        in_session = session_depth[0] > 0
-        h_hol, diag = tower(
-            h_in,
-            modality_mask=mm,
-            update_persistence=(not in_session),
-            return_persistence_state=in_session,
-        )
-        step_diags.append(diag)
-        return (h_hol, *inputs[1:])
-
-    hook_handle = head.register_forward_pre_hook(_head_pre_hook)
+    hook_handle = head.register_forward_pre_hook(_holonic_head_pre_hook)
     orig_forward = model.forward
     orig_forward_session = getattr(model, "forward_session", None)
     had_reset_memory = hasattr(model, "reset_memory")
     orig_reset_memory = getattr(model, "reset_memory", None)
+    orig_fwd_fn, orig_fwd_bound = _unbind_holonic_method(model, orig_forward)
+    orig_fs_fn, orig_fs_bound = _unbind_holonic_method(model, orig_forward_session)
+    orig_rm_fn, orig_rm_bound = _unbind_holonic_method(model, orig_reset_memory)
 
     def _wrapped_reset_memory(self_m: nn.Module) -> None:
-        if callable(orig_reset_memory):
-            orig_reset_memory()
-        tower.reset_memory()
+        if callable(orig_rm_fn):
+            if orig_rm_bound:
+                orig_rm_fn(self_m)
+            else:
+                orig_rm_fn()
+        self_m.holonic_phase_tower.reset_memory()  # type: ignore[union-attr]
 
     model.reset_memory = types.MethodType(_wrapped_reset_memory, model)  # type: ignore[method-assign]
 
@@ -1431,11 +1682,12 @@ def attach_holonic_multiscale_to_f2(
                 return mm
         return None
 
-    def _inject_diags(out: Any, diags: list[dict[str, Tensor]]) -> Any:
+    def _inject_diags(self_m: nn.Module, out: Any, diags: list[dict[str, Tensor]]) -> Any:
+        tower_m = self_m.holonic_phase_tower
         if diags:
             last = diags[-1]
-            if tower.use_phase_persistence:
-                tower.commit_phase_persistence(last)
+            if tower_m.use_phase_persistence:  # type: ignore[union-attr]
+                tower_m.commit_phase_persistence(last)  # type: ignore[union-attr]
             if isinstance(out, dict):
                 out["holonic_loss"] = torch.stack([d["holonic_loss"] for d in diags]).mean()
                 out["holonic_r_scale0"] = last["r_scale0_cell"]
@@ -1451,40 +1703,50 @@ def attach_holonic_multiscale_to_f2(
         return out
 
     def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        is_outer = session_depth[0] == 0
-        session_depth[0] += 1
+        ctx_m = self_m._holonic_ctx  # type: ignore[attr-defined]
+        is_outer = int(ctx_m["session_depth"]) == 0
+        ctx_m["session_depth"] = int(ctx_m["session_depth"]) + 1
         if is_outer:
-            mod_mask_box.clear()
-            step_diags.clear()
-            mod_mask_box.append(_extract_mm(args, kwargs))
+            ctx_m["mod_mask"].clear()
+            ctx_m["step_diags"].clear()
+            ctx_m["mod_mask"].append(_extract_mm(args, kwargs))
         try:
-            out = orig_forward(*args, **kwargs)
-            return _inject_diags(out, step_diags) if is_outer else out
+            out = (
+                orig_fwd_fn(self_m, *args, **kwargs)
+                if orig_fwd_bound
+                else orig_fwd_fn(*args, **kwargs)
+            )
+            return _inject_diags(self_m, out, ctx_m["step_diags"]) if is_outer else out
         finally:
-            session_depth[0] -= 1
+            ctx_m["session_depth"] = int(ctx_m["session_depth"]) - 1
             if is_outer:
-                mod_mask_box.clear()
-                step_diags.clear()
+                ctx_m["mod_mask"].clear()
+                ctx_m["step_diags"].clear()
 
     model.forward = types.MethodType(_wrapped_forward, model)  # type: ignore[method-assign]
 
     if callable(orig_forward_session):
 
         def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-            is_outer = session_depth[0] == 0
-            session_depth[0] += 1
+            ctx_m = self_m._holonic_ctx  # type: ignore[attr-defined]
+            is_outer = int(ctx_m["session_depth"]) == 0
+            ctx_m["session_depth"] = int(ctx_m["session_depth"]) + 1
             if is_outer:
-                mod_mask_box.clear()
-                step_diags.clear()
-                mod_mask_box.append(_extract_mm(args, kwargs))
+                ctx_m["mod_mask"].clear()
+                ctx_m["step_diags"].clear()
+                ctx_m["mod_mask"].append(_extract_mm(args, kwargs))
             try:
-                out = orig_forward_session(*args, **kwargs)
-                return _inject_diags(out, step_diags) if is_outer else out
+                out = (
+                    orig_fs_fn(self_m, *args, **kwargs)
+                    if orig_fs_bound
+                    else orig_fs_fn(*args, **kwargs)
+                )
+                return _inject_diags(self_m, out, ctx_m["step_diags"]) if is_outer else out
             finally:
-                session_depth[0] -= 1
+                ctx_m["session_depth"] = int(ctx_m["session_depth"]) - 1
                 if is_outer:
-                    mod_mask_box.clear()
-                    step_diags.clear()
+                    ctx_m["mod_mask"].clear()
+                    ctx_m["step_diags"].clear()
 
         model.forward_session = types.MethodType(_wrapped_forward_session, model)  # type: ignore[method-assign]
 
@@ -1493,6 +1755,8 @@ def attach_holonic_multiscale_to_f2(
 
     def _detach() -> None:
         hook_handle.remove()
+        if hasattr(head, "_holonic_hook_refs"):
+            delattr(head, "_holonic_hook_refs")
         model.forward = orig_forward  # type: ignore[method-assign]
         if callable(orig_forward_session):
             model.forward_session = orig_forward_session  # type: ignore[method-assign]
@@ -1502,6 +1766,8 @@ def attach_holonic_multiscale_to_f2(
             delattr(model, "reset_memory")
         if hasattr(model, "holonic_phase_tower"):
             delattr(model, "holonic_phase_tower")
+        if hasattr(model, "_holonic_ctx"):
+            delattr(model, "_holonic_ctx")
         reg["holonic_multiscale_f2"] = False
 
     return HolonicAttachmentHandle(

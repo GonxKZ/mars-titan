@@ -241,10 +241,12 @@ def test_dfl_forward_window_zero_sync_and_exact_masked_parity(
         w_prev, aid_prev = w, aids[i][m]
     r_v = torch.stack(ref_rets)
     mu = r_v.mean()
-    sd = torch.sqrt(r_v.var(unbiased=False) + 1e-8)
+    sd = torch.sqrt(r_v.var(unbiased=False) + (2e-3) ** 2)
+    sharpe_r = 10.0 * torch.tanh((mu / sd) / 10.0)
     dn = torch.clamp(-r_v, min=0.0)
-    dn_sd = torch.sqrt((dn * dn).mean() + 1e-8)
-    ref_loss = -(mu / sd) - dfl.sortino_weight * (mu / dn_sd) - dfl.return_weight * mu
+    dn_sd = torch.sqrt((dn * dn).mean() + (2e-3) ** 2)
+    sortino_r = 10.0 * torch.tanh((mu / dn_sd) / 10.0)
+    ref_loss = -sharpe_r - dfl.sortino_weight * sortino_r - dfl.return_weight * mu
     ref_loss.backward()
 
     # Zero-sync masked forward_window
@@ -687,9 +689,11 @@ def test_dfl_masked_aid0_collision_mid_window_skip_and_variable_n_exact_parity(
         w_prev, aid_prev = w_t, aid_v
     r_ref = torch.stack(ref_net)
     mu_r = r_ref.mean()
-    sd_r = torch.sqrt(r_ref.var(unbiased=False) + 1e-8)
-    dd_r = torch.sqrt(torch.clamp(-r_ref, min=0.0).pow(2).mean() + 1e-8)
-    ref_loss = -(mu_r / sd_r) - dfl.sortino_weight * (mu_r / dd_r) - dfl.return_weight * mu_r
+    sd_r = torch.sqrt(r_ref.var(unbiased=False) + (2e-3) ** 2)
+    sharpe_r = 10.0 * torch.tanh((mu_r / sd_r) / 10.0)
+    dd_r = torch.sqrt(torch.clamp(-r_ref, min=0.0).pow(2).mean() + (2e-3) ** 2)
+    sortino_r = 10.0 * torch.tanh((mu_r / dd_r) / 10.0)
+    ref_loss = -sharpe_r - dfl.sortino_weight * sortino_r - dfl.return_weight * mu_r
     ref_mean_to = torch.stack(ref_to).mean()
     ref_loss.backward()
 

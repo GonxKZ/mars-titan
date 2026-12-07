@@ -2268,6 +2268,20 @@ def _freeze_bypassed_objects(objs: Sequence[Any]) -> Callable[[], None]:
     return _restore
 
 
+def _unbind_self_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, bool]:
+    """Unbind a method bound to `owner` so `copy.deepcopy(owner)` dispatches on the copy."""
+    if getattr(bound_or_fn, "__self__", None) is owner:
+        return bound_or_fn.__func__, True
+    return bound_or_fn, False
+
+
+def _f2_capture_readback_hook(mod: nn.Module, _inp: Any, out: torch.Tensor) -> None:
+    """Module-level F2 readback hook resolving the per-instance shim box (deepcopy-safe)."""
+    box = getattr(mod, "_mm_f2_shim_box", None)
+    if isinstance(box, list) and box:
+        box[0]._post3l_readback = out
+
+
 def _attach_mmarrs_family(
     model: nn.Module,
     resolved_fam: str,
@@ -2311,6 +2325,7 @@ def _attach_mmarrs_family(
 
     orig_encode = model._encode_modalities
     orig_forward_session = model.forward_session
+    orig_fs_fn, orig_fs_bound = _unbind_self_method(model, orig_forward_session)
     orig_conflict_fusion = getattr(model, "conflict_fusion", None)
     orig_ssl_alignment = getattr(model, "ssl_alignment", None)
     cog_core = getattr(model, "cognitive_core", None)
@@ -2437,7 +2452,12 @@ def _attach_mmarrs_family(
         tokens = torch.stack([m0, m1, m2, m3, m4], dim=1)
         tokens = torch.where(mask_bool.unsqueeze(-1), tokens, torch.zeros_like(tokens))
         # Stash pre-3L disjoint tokens BEFORE `holographic_3l` mixes modalities!
-        shim._pre3l_tokens = tokens  # type: ignore[attr-defined]
+        shim_m = (
+            self_m.cognitive_core.context_engineer  # type: ignore[union-attr]
+            if uses_f4_ce
+            else self_m.conflict_fusion
+        )
+        shim_m._pre3l_tokens = tokens  # type: ignore[union-attr]
         return tokens, mask, prices_in
 
     def _wrapped_forward_session(
@@ -2455,16 +2475,26 @@ def _attach_mmarrs_family(
                 self_m, device=prices.device, dtype=prices.dtype, state=state
             )
         clean_batch = _sanitize_batch_modalities(batch, max_staleness_days=cfg.max_staleness_days)
-        shim._pre3l_tokens = None  # type: ignore[attr-defined]
-        shim._last_diag = None  # type: ignore[attr-defined]
+        shim_m = (
+            self_m.cognitive_core.context_engineer  # type: ignore[union-attr]
+            if uses_f4_ce
+            else self_m.conflict_fusion
+        )
+        shim_m._pre3l_tokens = None  # type: ignore[union-attr]
+        shim_m._last_diag = None  # type: ignore[union-attr]
         try:
-            out = orig_forward_session(
-                clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
-            )
-            last_d = shim._last_diag  # type: ignore[attr-defined]
+            if orig_fs_bound:
+                out = orig_fs_fn(
+                    self_m, clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
+                )
+            else:
+                out = orig_fs_fn(
+                    clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
+                )
+            last_d = shim_m._last_diag  # type: ignore[union-attr]
         finally:
-            shim._pre3l_tokens = None  # type: ignore[attr-defined]
-            shim._last_diag = None  # type: ignore[attr-defined]
+            shim_m._pre3l_tokens = None  # type: ignore[union-attr]
+            shim_m._last_diag = None  # type: ignore[union-attr]
         return _attach_diag_to_output(
             out, last_d, device=prices.device, dtype=prices.dtype, n_assets=n_assets
         )
@@ -2533,6 +2563,7 @@ def _attach_f2_neuro_brain(
 
     orig_encode = model._encode_modalities
     orig_forward_session = model.forward_session
+    orig_fs_fn, orig_fs_bound = _unbind_self_method(model, orig_forward_session)
     orig_fusion_proj = model.fusion_proj
     orig_fusion_norm = model.fusion_norm
     shim = _F2FusionProjShim(frontier, orig_fusion_proj, orig_fusion_norm)  # type: ignore[arg-type]
@@ -2545,11 +2576,8 @@ def _attach_f2_neuro_brain(
     readback_mod = getattr(holo_3l, "readback", None) if holo_3l is not None else None
     hook_handle: Any = None
     if isinstance(readback_mod, nn.Module):
-
-        def _capture_readback(_mod: nn.Module, _inp: Any, out: torch.Tensor) -> None:
-            shim._post3l_readback = out
-
-        hook_handle = readback_mod.register_forward_hook(_capture_readback)
+        readback_mod._mm_f2_shim_box = [shim]  # type: ignore[attr-defined]
+        hook_handle = readback_mod.register_forward_hook(_f2_capture_readback_hook)
 
     def _wrapped_encode_modalities(
         self_m: nn.Module,
@@ -2644,7 +2672,7 @@ def _attach_f2_neuro_brain(
 
         tokens = torch.stack([m0, m1, m2, m3, m4], dim=1)
         tokens = torch.where(mask_bool.unsqueeze(-1), tokens, torch.zeros_like(tokens))
-        shim._stash = (tokens, mask_t, age_t)
+        self_m.fusion_proj._stash = (tokens, mask_t, age_t)  # type: ignore[union-attr]
         return tokens, mask_t
 
     def _wrapped_forward_session(
@@ -2660,16 +2688,20 @@ def _attach_f2_neuro_brain(
                 self_m, device=prices.device, dtype=prices.dtype, state=state
             )
         clean_batch = _sanitize_batch_modalities(batch, max_staleness_days=cfg.max_staleness_days)
-        shim._stash = None
-        shim._post3l_readback = None
-        shim._last_diag = None
+        shim_m = self_m.fusion_proj
+        shim_m._stash = None  # type: ignore[union-attr]
+        shim_m._post3l_readback = None  # type: ignore[union-attr]
+        shim_m._last_diag = None  # type: ignore[union-attr]
         try:
-            out = orig_forward_session(clean_batch, state=state, **kwargs)
-            last_d = shim._last_diag
+            if orig_fs_bound:
+                out = orig_fs_fn(self_m, clean_batch, state=state, **kwargs)
+            else:
+                out = orig_fs_fn(clean_batch, state=state, **kwargs)
+            last_d = shim_m._last_diag  # type: ignore[union-attr]
         finally:
-            shim._stash = None
-            shim._post3l_readback = None
-            shim._last_diag = None
+            shim_m._stash = None  # type: ignore[union-attr]
+            shim_m._post3l_readback = None  # type: ignore[union-attr]
+            shim_m._last_diag = None  # type: ignore[union-attr]
         return _attach_diag_to_output(
             out, last_d, device=prices.device, dtype=prices.dtype, n_assets=n_assets
         )
@@ -2681,6 +2713,8 @@ def _attach_f2_neuro_brain(
     def _detach() -> None:
         if hook_handle is not None:
             hook_handle.remove()
+        if isinstance(readback_mod, nn.Module) and hasattr(readback_mod, "_mm_f2_shim_box"):
+            delattr(readback_mod, "_mm_f2_shim_box")
         restore_bypassed_f2()
         model._encode_modalities = orig_encode  # type: ignore[method-assign]
         model.forward_session = orig_forward_session  # type: ignore[method-assign]
@@ -2754,7 +2788,8 @@ def _attach_3mem_v3_v4(
     orig_encode = model._encode_modalities
     orig_encode_pre = model._encode_pre_memory
     orig_forward_session = model.forward_session
-    state_box: dict[str, Any] = dict(in_forward=False, last_diag=None)
+    orig_fs_fn, orig_fs_bound = _unbind_self_method(model, orig_forward_session)
+    model._mm_3mem_state_box = dict(in_forward=False, last_diag=None)  # type: ignore[attr-defined]
 
     def _wrapped_encode_modalities(
         self_m: nn.Module,
@@ -2924,16 +2959,17 @@ def _attach_3mem_v3_v4(
         core_anchor = self_m.fusion_norm(  # type: ignore[operator]
             self_m.fusion_proj(torch.cat([mod_tokens[:, PRICE_IDX], phys_emb], dim=-1))  # type: ignore[operator]
         )
-        run_al = bool(self_m.training and state_box["in_forward"])
-        h_raw, f_diag = frontier(
+        sbox = self_m._mm_3mem_state_box  # type: ignore[attr-defined]
+        run_al = bool(self_m.training and sbox["in_forward"])
+        h_raw, f_diag = self_m.mm_frontier_adapter(  # type: ignore[operator]
             mod_tokens,
             mod_mask,
             core_anchor,
             modality_age=mod_age,
             run_aligner=run_al,
         )
-        if state_box["in_forward"]:
-            state_box["last_diag"] = f_diag
+        if sbox["in_forward"]:
+            sbox["last_diag"] = f_diag
 
         if self_m.enc_tabm_skip is not None:
             h_raw = h_raw + self_m.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))  # type: ignore[operator]
@@ -2979,16 +3015,22 @@ def _attach_3mem_v3_v4(
                 self_m, device=prices.device, dtype=prices.dtype, state=state
             )
         clean_batch = _sanitize_batch_modalities(batch, max_staleness_days=cfg.max_staleness_days)
-        state_box["in_forward"] = True
-        state_box["last_diag"] = None
+        sbox = self_m._mm_3mem_state_box  # type: ignore[attr-defined]
+        sbox["in_forward"] = True
+        sbox["last_diag"] = None
         try:
-            out = orig_forward_session(
-                clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
-            )
-            last_d = state_box["last_diag"]
+            if orig_fs_bound:
+                out = orig_fs_fn(
+                    self_m, clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
+                )
+            else:
+                out = orig_fs_fn(
+                    clean_batch, state=state, enable_early_exit=enable_early_exit, **kwargs
+                )
+            last_d = sbox["last_diag"]
         finally:
-            state_box["in_forward"] = False
-            state_box["last_diag"] = None
+            sbox["in_forward"] = False
+            sbox["last_diag"] = None
         return _attach_diag_to_output(
             out, last_d, device=prices.device, dtype=prices.dtype, n_assets=n_assets
         )
@@ -3003,6 +3045,8 @@ def _attach_3mem_v3_v4(
         model._encode_modalities = orig_encode  # type: ignore[method-assign]
         model._encode_pre_memory = orig_encode_pre  # type: ignore[method-assign]
         model.forward_session = orig_forward_session  # type: ignore[method-assign]
+        if hasattr(model, "_mm_3mem_state_box"):
+            delattr(model, "_mm_3mem_state_box")
         if hasattr(model, "mm_frontier_adapter"):
             delattr(model, "mm_frontier_adapter")
         if added_slot_fund and hasattr(model, "mm_frontier_slot_fund"):

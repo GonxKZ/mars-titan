@@ -732,6 +732,7 @@ class MMARRSConfig:
     rmt_dim: int = 5
     # Tronco y cabezas granulares
     hidden_dim: int = 128
+    n_attn_heads: int | None = None
     ffn_mult: float = 2.0
     horizons: tuple[int, ...] = DEFAULT_HORIZONS
     quantile_levels: tuple[float, ...] = DEFAULT_QUANTILES
@@ -784,6 +785,7 @@ class MMARRSConfig:
     use_set_modality_fusion: bool = False
     set_fusion_mnar_placebo: bool = False
     use_diff_xasset_attn: bool = False
+    allow_cross_family_diff_attn: bool = False
     diff_xasset_zero_lambda_control: bool = False
     norm_kind: str = "layernorm"
     # Kernels Blackwell sm_120 y regularización
@@ -810,11 +812,18 @@ class MMARRSConfig:
             )
         if self.family not in MMARRS_FAMILIES:
             raise ValueError(f"family inválida {self.family!r}; válidas: {MMARRS_FAMILIES}")
+        if self.n_attn_heads is not None:
+            if int(self.n_attn_heads) < 1 or int(self.hidden_dim) % int(self.n_attn_heads) != 0:
+                raise ValueError(
+                    f"n_attn_heads ({self.n_attn_heads}) must divide hidden_dim ({self.hidden_dim})"
+                )
         if self.use_diff_xasset_attn and self.family != "mmarrs_titan":
-            raise ValueError(
-                f"use_diff_xasset_attn es exclusivo de Family 3 ('mmarrs_titan'); "
-                f"recibido family={self.family!r}"
-            )
+            allow_xfam = bool(getattr(self, "allow_cross_family_diff_attn", False))
+            if not (allow_xfam and self.family in ("titans_original", "titans_cognitive_core")):
+                raise ValueError(
+                    f"use_diff_xasset_attn es exclusivo de Family 3 ('mmarrs_titan'); "
+                    f"recibido family={self.family!r}"
+                )
         if self.norm_kind not in ("layernorm", "rmsnorm", "dyt"):
             raise ValueError(
                 f"norm_kind inválido {self.norm_kind!r}; válidos: ('layernorm', 'rmsnorm', 'dyt')"

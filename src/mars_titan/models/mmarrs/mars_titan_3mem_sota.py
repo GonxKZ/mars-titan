@@ -737,11 +737,15 @@ class CausalThreeMemoryBank(nn.Module):
         if asset_ids is not None:
             cur_ids = asset_ids.to(device=device, dtype=torch.long).reshape(-1)
             if cur_ids.shape[0] > 0:
-                sort_idx = torch.argsort(cur_ids, stable=True)
-                sorted_ids = cur_ids[sort_idx]
+                valid_init = (cur_ids >= 0) & (cur_ids < _ASSET_ID_SENTINEL)
+                clean_init_ids = torch.where(
+                    valid_init, cur_ids, torch.full_like(cur_ids, _ASSET_ID_SENTINEL)
+                )
+                sort_idx = torch.argsort(clean_init_ids, stable=True)
+                sorted_ids = clean_init_ids[sort_idx]
                 st["asset_ids"] = sorted_ids
                 st["asset_last_seen"] = torch.where(
-                    sorted_ids < _ASSET_ID_SENTINEL,
+                    (sorted_ids >= 0) & (sorted_ids < _ASSET_ID_SENTINEL),
                     torch.ones_like(sorted_ids),
                     torch.zeros_like(sorted_ids),
                 )
@@ -783,7 +787,12 @@ class CausalThreeMemoryBank(nn.Module):
 
         idx = torch.searchsorted(table_ids, cur_ids)
         idx_safe = idx.clamp(max=table_ids.shape[0] - 1)
-        matched = (idx < table_ids.shape[0]) & (table_ids[idx_safe] == cur_ids)
+        matched = (
+            (cur_ids >= 0)
+            & (cur_ids < _ASSET_ID_SENTINEL)
+            & (idx < table_ids.shape[0])
+            & (table_ids[idx_safe] == cur_ids)
+        )
         m_col = matched.unsqueeze(-1)
         gathered: dict[str, torch.Tensor] = {}
         for k in all_keys:
@@ -808,30 +817,72 @@ class CausalThreeMemoryBank(nn.Module):
         *,
         write_mask: torch.Tensor | None = None,
         quality_weights: torch.Tensor | None = None,
+        asset_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute redescending Tukey biweight (`c=4.685`) over MAD-centered surprise norms."""
+        """Compute redescending Tukey biweight (`c=4.685`) over MAD-centered surprise norms.
+
+        Strictly excludes invalid sentinel `asset_ids` (`< 0` or `>= _ASSET_ID_SENTINEL`) and
+        zero `write_mask` rows from ALL median / MAD / `session_err` statistics with zero host
+        syncs (`#2700 #5`).
+        """
         device = raw_res_h.device
         calc_dt = _calc_dtype(raw_res_h.dtype)
         with _autocast_disabled(device):
-            from .blackwell_fp32_kernels_v2 import deterministic_median
-
             r_det = raw_res_h.detach().to(dtype=calc_dt)  # [H, N, d_h]
-            med_coord = deterministic_median(r_det, dim=1, keepdim=True)
-            r_cent = r_det - med_coord
+            n_h, n_rows, d_h = int(r_det.shape[0]), int(r_det.shape[1]), int(r_det.shape[2])
+            if n_rows == 0:
+                z_n = torch.zeros((0,), device=device, dtype=calc_dt)
+                return z_n, z_n, torch.zeros((), device=device, dtype=calc_dt)
+
+            valid_row = torch.isfinite(r_det).all(dim=(0, 2))
+            wm_clean: torch.Tensor | None = None
+            if write_mask is not None:
+                wm = write_mask.detach().to(device=device, dtype=calc_dt).reshape(-1)
+                wm_clean = torch.where(torch.isfinite(wm), wm, torch.zeros_like(wm)).clamp(0.0, 1.0)
+                if int(wm_clean.shape[0]) == n_rows:
+                    valid_row = valid_row & (wm_clean > 0.0)
+            if asset_ids is not None and int(asset_ids.numel()) == n_rows:
+                aid = asset_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
+                valid_row = valid_row & (aid >= 0) & (aid < _ASSET_ID_SENTINEL)
+
+            has_valid = valid_row.any()
+            n_val = valid_row.to(dtype=torch.long).sum()
+            lo_pos = (n_val - 1).clamp_min(0) // 2
+            hi_pos = n_val.clamp_min(1) // 2
+            # Clamp hi_pos to n_val - 1 when n_val >= 1 so odd/even counts never read +inf.
+            hi_pos = torch.minimum(hi_pos, (n_val - 1).clamp_min(0))
+
+            lo_1 = lo_pos.reshape(1)
+            hi_1 = hi_pos.reshape(1)
+
+            def _masked_med_1d(v: torch.Tensor) -> torch.Tensor:
+                v_inf = torch.where(valid_row, v, torch.full_like(v, float("inf")))
+                vs, _ = torch.sort(v_inf, dim=0)
+                m = 0.5 * (vs.gather(0, lo_1).squeeze(0) + vs.gather(0, hi_1).squeeze(0))
+                return torch.where(has_valid, m, torch.zeros_like(m))
+
+            pos_inf_r = torch.full_like(r_det, float("inf"))
+            r_inf = torch.where(valid_row.view(1, n_rows, 1), r_det, pos_inf_r)
+            r_sorted, _ = torch.sort(r_inf, dim=1)
+            lo_idx = lo_pos.view(1, 1, 1).expand(n_h, 1, d_h)
+            hi_idx = hi_pos.view(1, 1, 1).expand(n_h, 1, d_h)
+            med_raw = 0.5 * (r_sorted.gather(1, lo_idx) + r_sorted.gather(1, hi_idx))
+            med_coord = torch.where(has_valid, med_raw, torch.zeros_like(med_raw))
+
+            r_safe = torch.where(valid_row.view(1, n_rows, 1), r_det, med_coord)
+            r_cent = r_safe - med_coord
             err_i = torch.sqrt((r_cent * r_cent).sum(dim=-1) + 1e-12).mean(dim=0)  # [N]
 
-            err_med = deterministic_median(err_i)
-            mad = deterministic_median((err_i - err_med).abs())
+            err_med = _masked_med_1d(err_i)
+            mad = _masked_med_1d((err_i - err_med).abs())
             sigma_mad = (1.4826 * mad).clamp_min(1e-6)
             u = F.relu(err_i - err_med) / (self.tukey_c * sigma_mad)
             u_c = u.clamp(0.0, 1.0)
-            w_tukey = (1.0 - u_c * u_c).pow(2)
+            w_tukey = torch.where(valid_row, (1.0 - u_c * u_c).pow(2), torch.zeros_like(u_c))
 
             w_raw = w_tukey
-            if write_mask is not None:
-                wm = write_mask.detach().to(device=device, dtype=calc_dt).reshape(-1)
-                wm = torch.where(torch.isfinite(wm), wm, torch.zeros_like(wm)).clamp(0.0, 1.0)
-                w_raw = w_raw * wm
+            if wm_clean is not None:
+                w_raw = w_raw * wm_clean
             if quality_weights is not None:
                 qw = quality_weights.detach().to(device=device, dtype=calc_dt).reshape(-1)
                 qw = torch.where(torch.isfinite(qw), qw, torch.zeros_like(qw)).clamp_min(0.0)
@@ -841,9 +892,10 @@ class CausalThreeMemoryBank(nn.Module):
             c_weights = torch.where(
                 w_sum > 1e-8, w_raw / w_sum.clamp_min(1e-8), torch.zeros_like(w_raw)
             )
-            err_raw_i = torch.sqrt((r_det * r_det).sum(dim=-1) + 1e-12).mean(dim=0)
+            r_zero = torch.where(valid_row.view(1, n_rows, 1), r_det, torch.zeros_like(r_det))
+            err_raw_i = torch.sqrt((r_zero * r_zero).sum(dim=-1) + 1e-12).mean(dim=0)
             session_err = torch.where(
-                w_sum > 1e-8, (err_raw_i * c_weights).sum(), deterministic_median(err_raw_i)
+                w_sum > 1e-8, (err_raw_i * c_weights).sum(), _masked_med_1d(err_raw_i)
             )
         return w_tukey, c_weights, session_err
 
@@ -956,12 +1008,33 @@ class CausalThreeMemoryBank(nn.Module):
                 a_c = a_c * v15_lr_cohort
                 t_c = t_c * v15_lr_cohort
                 v15_lr_ratio = v15_lr_cohort
-                yaad_d = getattr(v15_sig_obj, "yaad_delta", None)
+                yaad_d = getattr(v15_sig_obj, "miras_yaad_delta", None)
+                if yaad_d is None:
+                    yaad_d = getattr(v15_sig_obj, "yaad_delta", None)
                 if yaad_d is None:
                     yaad_d = float(
                         getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
                     )
-                if yaad_d is not None and float(yaad_d) > 0.0:
+                if isinstance(yaad_d, torch.Tensor):
+                    if yaad_d.dtype not in (torch.float32, torch.float64):
+                        raise TypeError(
+                            "STRICT_FP32_POLICY_VIOLATION (#1934): miras_yaad_delta rejects "
+                            f"forbidden dtype {yaad_d.dtype} (only float32/float64 allowed)"
+                        )
+                    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                        miras_yaad_clip_tensor_fp64,
+                    )
+
+                    yd_t = yaad_d.to(device=device, dtype=torch.float64)
+                    if yd_t.ndim == 1 and int(yd_t.shape[0]) == int(e_tilde.shape[1]):
+                        yd_t = yd_t.view(1, -1, 1)
+                    yd_pos = yd_t > 0.0
+                    yd_safe = torch.where(yd_t == 0.0, torch.ones_like(yd_t), yd_t)
+                    e_clipped = miras_yaad_clip_tensor_fp64(e_tilde, delta=yd_safe).to(
+                        dtype=calc_dt
+                    )
+                    e_tilde = torch.where(yd_pos, e_clipped, e_tilde)
+                elif yaad_d is not None and float(yaad_d) > 0.0:
                     from mars_titan.v15.tier_b.intra_family_deep_coupling import (
                         miras_yaad_clip_tensor_fp64,
                     )
@@ -969,6 +1042,15 @@ class CausalThreeMemoryBank(nn.Module):
                     e_tilde = miras_yaad_clip_tensor_fp64(e_tilde, delta=float(yaad_d)).to(
                         dtype=calc_dt
                     )
+                yaad_dmp = getattr(v15_sig_obj, "miras_yaad_damping_scale", None)
+                if yaad_dmp is not None:
+                    if isinstance(yaad_dmp, torch.Tensor):
+                        dm_t = yaad_dmp.to(device=device, dtype=calc_dt)
+                        if dm_t.ndim == 1 and int(dm_t.shape[0]) == int(e_tilde.shape[1]):
+                            dm_t = dm_t.view(1, -1, 1)
+                        e_tilde = e_tilde * dm_t
+                    else:
+                        e_tilde = e_tilde * float(yaad_dmp)
 
             # Batched proximal normal equation `(I + theta K^T C K) M^T = ...`
             c_k = k_c * c_col
@@ -994,6 +1076,44 @@ class CausalThreeMemoryBank(nn.Module):
 
             cond_ub = 1.0 + t_c.detach().max()
         return m_next.view(3, self.n_heads, self.head_dim, self.head_dim), cond_ub
+
+    def fused_k5_deltanet_step(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        alpha_decay: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        initial_state: torch.Tensor | None = None,
+        yaad_delta: float | torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Wire certified `K5-DELTANET` (`fused_gated_deltanet_yaad_fp32`, `#2638` Table 2)."""
+        from mars_titan.v15.kernels.triton_v15_geometry_kernels import (
+            fused_gated_deltanet_yaad_fp32,
+            gated_deltanet_yaad_fp64_reference,
+        )
+
+        eff_delta = float(self.huber_delta) if yaad_delta is None else yaad_delta
+        is_cap = q.is_cuda and torch.cuda.is_current_stream_capturing()
+        try:
+            return fused_gated_deltanet_yaad_fp32(
+                q,
+                k,
+                v,
+                alpha_decay,
+                beta,
+                initial_state=initial_state,
+                yaad_delta=eff_delta,
+                check_finite=not is_cap,
+            )
+        except RuntimeError as exc:
+            if q.is_cuda or not ("cudnn." in str(exc) and "tf32" in str(exc)):
+                raise
+            o64, s64 = gated_deltanet_yaad_fp64_reference(
+                q, k, v, alpha_decay, beta, initial_state=initial_state, yaad_delta=eff_delta
+            )
+            return o64.to(dtype=torch.float32), s64.to(dtype=torch.float32)
 
     def read(
         self,
@@ -1343,14 +1463,36 @@ class CausalThreeMemoryBank(nn.Module):
             v_h_f = v_h.to(dtype=calc_dt)
             raw_res_fast = v_h_f - torch.bmm(k_fast_f, m_prev_3[0].transpose(-1, -2))
             w_tukey, c_weights, session_err = self._compute_tukey_weights(
-                raw_res_fast, write_mask=write_mask, quality_weights=quality_weights
+                raw_res_fast,
+                write_mask=write_mask,
+                quality_weights=quality_weights,
+                asset_ids=asset_ids,
             )
 
-            e_cur = (
-                matured_error.detach().to(device=device, dtype=calc_dt).abs().mean()
-                if matured_error is not None
-                else session_err.detach()
-            )
+            if matured_error is not None:
+                me_raw = matured_error.detach().to(device=device, dtype=calc_dt).abs()
+                me_ok = torch.isfinite(me_raw)
+                if me_raw.ndim >= 1 and int(me_raw.shape[0]) == n_assets:
+                    if asset_ids is not None and int(asset_ids.numel()) == n_assets:
+                        _aid_e = asset_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
+                        _vm_e = (_aid_e >= 0) & (_aid_e < _ASSET_ID_SENTINEL)
+                        while _vm_e.ndim < me_ok.ndim:
+                            _vm_e = _vm_e.unsqueeze(-1)
+                        me_ok = me_ok & _vm_e
+                    if write_mask is not None and int(write_mask.numel()) == n_assets:
+                        _wm_e = write_mask.detach().to(device=device, dtype=calc_dt).reshape(-1)
+                        _wm_b = torch.isfinite(_wm_e) & (_wm_e > 0.0)
+                        while _wm_b.ndim < me_ok.ndim:
+                            _wm_b = _wm_b.unsqueeze(-1)
+                        me_ok = me_ok & _wm_b
+                me_safe = torch.where(me_ok, me_raw, torch.zeros_like(me_raw))
+                e_cur = torch.where(
+                    me_ok.any(),
+                    me_safe.sum() / me_ok.to(dtype=calc_dt).sum().clamp_min(1.0),
+                    session_err.detach(),
+                )
+            else:
+                e_cur = session_err.detach()
             prev_steps = (
                 state["err_steps"].detach().to(device=device, dtype=calc_dt)
                 if (state is not None and isinstance(state.get("err_steps"), torch.Tensor))
@@ -1596,12 +1738,33 @@ class CausalThreeMemoryBank(nn.Module):
             alpha_a1 = alpha_a1 * v15_lr_col_o
             theta_a1 = theta_a1 * v15_lr_col_o
             eta_a1 = eta_a1 * v15_mom_col_o
-            yaad_d_a = getattr(v15_sig_obj, "yaad_delta", None)
+            yaad_d_a = getattr(v15_sig_obj, "miras_yaad_delta", None)
+            if yaad_d_a is None:
+                yaad_d_a = getattr(v15_sig_obj, "yaad_delta", None)
             if yaad_d_a is None:
                 yaad_d_a = float(
                     getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
                 )
-            if yaad_d_a is not None and float(yaad_d_a) > 0.0:
+            if isinstance(yaad_d_a, torch.Tensor):
+                if yaad_d_a.dtype not in (torch.float32, torch.float64):
+                    raise TypeError(
+                        "STRICT_FP32_POLICY_VIOLATION (#1934): miras_yaad_delta rejects "
+                        f"forbidden dtype {yaad_d_a.dtype} (only float32/float64 allowed)"
+                    )
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    miras_yaad_clip_tensor_fp64,
+                )
+
+                yd_a = yaad_d_a.to(device=device, dtype=torch.float64)
+                if yd_a.ndim == 1 and int(yd_a.shape[0]) == int(surp_fast.shape[0]):
+                    yd_a = yd_a.view(-1, 1)
+                yd_a_pos = yd_a > 0.0
+                yd_a_safe = torch.where(yd_a == 0.0, torch.ones_like(yd_a), yd_a)
+                surp_clip = miras_yaad_clip_tensor_fp64(surp_fast, delta=yd_a_safe).to(
+                    dtype=orig_dt
+                )
+                surp_fast = torch.where(yd_a_pos, surp_clip, surp_fast)
+            elif yaad_d_a is not None and float(yaad_d_a) > 0.0:
                 from mars_titan.v15.tier_b.intra_family_deep_coupling import (
                     miras_yaad_clip_tensor_fp64,
                 )
@@ -1609,6 +1772,15 @@ class CausalThreeMemoryBank(nn.Module):
                 surp_fast = miras_yaad_clip_tensor_fp64(surp_fast, delta=float(yaad_d_a)).to(
                     dtype=orig_dt
                 )
+            yaad_dmp_a = getattr(v15_sig_obj, "miras_yaad_damping_scale", None)
+            if yaad_dmp_a is not None:
+                if isinstance(yaad_dmp_a, torch.Tensor):
+                    dm_a = yaad_dmp_a.to(device=device, dtype=orig_dt)
+                    if dm_a.ndim == 1 and int(dm_a.shape[0]) == int(surp_fast.shape[0]):
+                        dm_a = dm_a.view(-1, 1)
+                    surp_fast = surp_fast * dm_a
+                else:
+                    surp_fast = surp_fast * float(yaad_dmp_a)
             theta_a2 = theta_a2 * v15_lr_col_o
             theta_a3 = theta_a3 * v15_lr_col_o
 
@@ -1803,7 +1975,8 @@ class CausalThreeMemoryBank(nn.Module):
             }
             if detach_state:
                 det_f = self.detach_state(frozen_state)
-                assert det_f is not None
+                if not (det_f is not None):
+                    raise RuntimeError("Invariant violation: det_f is not None")
                 frozen_state = det_f
             diag_frozen = dict(
                 cond_upper_bound=cond_ub,
@@ -1860,10 +2033,11 @@ class CausalThreeMemoryBank(nn.Module):
                 if c_sorted.shape[0] > 1:
                     c_is_dup[:-1] = c_sorted[:-1] == c_sorted[1:]
                 sentinel_t = torch.full_like(c_sorted, _ASSET_ID_SENTINEL)
-                dedup_ids = torch.where(c_is_dup, sentinel_t, c_sorted)
+                c_invalid = (c_sorted < 0) | (c_sorted >= _ASSET_ID_SENTINEL)
+                dedup_ids = torch.where(c_is_dup | c_invalid, sentinel_t, c_sorted)
                 d_order = torch.argsort(dedup_ids, stable=True)
                 sorted_ids = dedup_ids[d_order]
-                is_real_1d = sorted_ids < _ASSET_ID_SENTINEL
+                is_real_1d = (sorted_ids >= 0) & (sorted_ids < _ASSET_ID_SENTINEL)
                 is_real = is_real_1d.unsqueeze(-1)
                 new_state: dict[str, torch.Tensor] = {}
                 for k in all_bank_keys:
@@ -1889,6 +2063,7 @@ class CausalThreeMemoryBank(nn.Module):
                 in_prev = (
                     (pos < p_len)
                     & (prev_ids[safe_pos] == c_sorted)
+                    & (c_sorted >= 0)
                     & (c_sorted < _ASSET_ID_SENTINEL)
                 )
                 upd_mask = in_prev & (~c_is_dup)
@@ -1896,12 +2071,13 @@ class CausalThreeMemoryBank(nn.Module):
                 scatter_pos_1d = torch.where(upd_mask, safe_pos, dummy_pos)
                 scatter_idx = scatter_pos_1d.unsqueeze(-1).expand(-1, self.hidden_dim)
 
+                prev_real = (prev_ids >= 0) & (prev_ids < _ASSET_ID_SENTINEL)
                 prev_ls_raw = state.get("asset_last_seen")
                 if isinstance(prev_ls_raw, torch.Tensor) and prev_ls_raw.shape[0] == p_len:
                     prev_ls = prev_ls_raw.to(device=device, dtype=torch.long)
                 else:
                     prev_ls = torch.where(
-                        prev_ids < _ASSET_ID_SENTINEL,
+                        prev_real,
                         torch.ones_like(prev_ids),
                         torch.zeros_like(prev_ids),
                     )
@@ -1910,16 +2086,19 @@ class CausalThreeMemoryBank(nn.Module):
                     [prev_ls, torch.zeros((1,), device=device, dtype=torch.long)], dim=0
                 )
                 prev_ls_upd = prev_ls_ext.scatter(0, scatter_pos_1d, cur_step_vec)[:p_len]
-                prev_ls_upd = torch.where(
-                    prev_ids < _ASSET_ID_SENTINEL, prev_ls_upd, torch.zeros_like(prev_ls_upd)
-                )
+                prev_ls_upd = torch.where(prev_real, prev_ls_upd, torch.zeros_like(prev_ls_upd))
 
                 sentinel_t = torch.full_like(c_sorted, _ASSET_ID_SENTINEL)
-                is_new_ipo = (~(in_prev | c_is_dup)) & (c_sorted < _ASSET_ID_SENTINEL)
+                is_new_ipo = (
+                    (~(in_prev | c_is_dup)) & (c_sorted >= 0) & (c_sorted < _ASSET_ID_SENTINEL)
+                )
                 add_ids = torch.where(is_new_ipo, c_sorted, sentinel_t)
                 add_ls = torch.where(is_new_ipo, cur_step_vec, torch.zeros_like(c_sorted))
 
-                merged_ids = torch.cat([prev_ids, add_ids], dim=0)
+                prev_ids_clean = torch.where(
+                    prev_real, prev_ids, torch.full_like(prev_ids, _ASSET_ID_SENTINEL)
+                )
+                merged_ids = torch.cat([prev_ids_clean, add_ids], dim=0)
                 merged_ls = torch.cat([prev_ls_upd, add_ls], dim=0)
 
                 hard_cap = max(int(self.max_asset_table), c_sorted.shape[0])
@@ -1939,7 +2118,7 @@ class CausalThreeMemoryBank(nn.Module):
                     sorted_ids = merged_ids[m_order]
                     sorted_ls = merged_ls[m_order]
 
-                is_real_1d = sorted_ids < _ASSET_ID_SENTINEL
+                is_real_1d = (sorted_ids >= 0) & (sorted_ids < _ASSET_ID_SENTINEL)
                 is_real = is_real_1d.unsqueeze(-1)
                 pad_row = torch.zeros((1, self.hidden_dim), device=device, dtype=orig_dt)
                 add_keep = is_new_ipo.unsqueeze(-1)
@@ -1958,7 +2137,9 @@ class CausalThreeMemoryBank(nn.Module):
                     merged_bank = torch.cat([prev_upd, add_bank], dim=0)
                     gathered_m = merged_bank[m_order]
                     new_state[k] = torch.where(is_real, gathered_m, torch.zeros_like(gathered_m))
-                new_state["asset_ids"] = sorted_ids
+                new_state["asset_ids"] = torch.where(
+                    is_real_1d, sorted_ids, torch.full_like(sorted_ids, _ASSET_ID_SENTINEL)
+                )
                 new_state["asset_last_seen"] = torch.where(
                     is_real_1d, sorted_ls, torch.zeros_like(sorted_ls)
                 )
@@ -1966,7 +2147,7 @@ class CausalThreeMemoryBank(nn.Module):
                 if isinstance(prev_sc_raw, torch.Tensor) and prev_sc_raw.shape[0] == p_len:
                     prev_sc = prev_sc_raw.to(device=device, dtype=calc_dt)
                 else:
-                    prev_sc = (prev_ids < _ASSET_ID_SENTINEL).to(dtype=calc_dt)
+                    prev_sc = ((prev_ids >= 0) & (prev_ids < _ASSET_ID_SENTINEL)).to(dtype=calc_dt)
                 cur_sc_sorted = cur_seen_new[c_order]
                 prev_sc_ext = torch.cat(
                     [prev_sc, torch.zeros((1,), device=device, dtype=calc_dt)], dim=0
@@ -2009,7 +2190,8 @@ class CausalThreeMemoryBank(nn.Module):
 
         if detach_state:
             det = self.detach_state(new_state)
-            assert det is not None
+            if not (det is not None):
+                raise RuntimeError("Invariant violation: det is not None")
             new_state = det
 
         diag = dict(
@@ -3251,10 +3433,16 @@ class MarsTitanThreeMemoryV3(nn.Module):
         raw_mask = batch.get("modality_mask")
         if raw_mask is None:
             mask = torch.ones((n_assets, 5), device=device, dtype=dtype)
+            mask_bool = torch.ones((n_assets, 5), device=device, dtype=torch.bool)
+        elif raw_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            rm_i = raw_mask.to(device=device)
+            is_tri = (rm_i < 0).any()
+            mask_bool = torch.where(is_tri, rm_i >= 0, rm_i > 0)
+            mask = mask_bool.to(dtype=dtype)
         else:
             rm = raw_mask.to(device=device, dtype=dtype)
             mask = torch.where(torch.isfinite(rm), rm.clamp(0.0, 1.0), torch.zeros_like(rm))
-        mask_bool = mask > 0.5
+            mask_bool = mask > 0.5
 
         raw_age = batch.get("modality_age")
         age_clean: torch.Tensor | None = None
@@ -3741,7 +3929,10 @@ class MarsTitanThreeMemoryV3(nn.Module):
                             regime_vec=regime_vec,
                         )
                         u_ffn_in = self.dca_ffn_grn([*_sources, u_dx])
-                        assert isinstance(u_ffn_in, torch.Tensor)
+                        if not (isinstance(u_ffn_in, torch.Tensor)):
+                            raise RuntimeError(
+                                "Invariant violation: isinstance(u_ffn_in, torch.Tensor)"
+                            )
                         u_ffn = self.trunk_ffn(self.trunk_norm(u_ffn_in))
                     else:
                         u_dx, dx_diag = self.diff_xasset_attn(  # type: ignore[misc]
@@ -3763,7 +3954,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
 
                 if k == self.eff_loops - 1 and use_dca_qkv and self.dca_readout_grn is not None:
                     h_ro = self.dca_readout_grn([*sources, h_k])
-                    assert isinstance(h_ro, torch.Tensor)
+                    if not (isinstance(h_ro, torch.Tensor)):
+                        raise RuntimeError("Invariant violation: isinstance(h_ro, torch.Tensor)")
                     h_k = h_ro
 
                 if k == self.eff_loops - 1 and self.quant_tool_adapter is not None:

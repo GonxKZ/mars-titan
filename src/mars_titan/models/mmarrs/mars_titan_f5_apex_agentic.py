@@ -1357,9 +1357,19 @@ class MarsTitanF5ApexAgentic(nn.Module):
         self.neuromod_memory = self.core.memory_bank
 
         # Pillar 5a: Extreme 5-Modality Fusion (`MM3_full_cm_align_drop`)
+        mm3_cfg = None
+        if config.use_mm3_frontier and config.n_heads != 4 and d % config.n_heads == 0:
+            from dataclasses import replace as _dc_replace
+
+            from .multimodal_frontier_sota import MultimodalFrontierConfig
+
+            mm3_cfg = _dc_replace(
+                MultimodalFrontierConfig.from_arm("MM3_full_cm_align_drop", hidden_dim=d),
+                n_heads=int(config.n_heads),
+            )
         self._mm3_handle = (
             attach_multimodal_frontier_to_model(
-                self.core, "mars_titan_3mem", arm="MM3_full_cm_align_drop"
+                self.core, "mars_titan_3mem", arm="MM3_full_cm_align_drop", config=mm3_cfg
             )
             if config.use_mm3_frontier
             else None
@@ -1677,7 +1687,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
             and hasattr(xattn, "landmarks")
         ):
             orig_landmarks = xattn._parameters["landmarks"]
-            assert orig_landmarks is not None
+            if orig_landmarks is None:
+                raise RuntimeError("Invariant violation: xattn._parameters['landmarks'] is None")
             q_eff, o_diag = self.ortho_factor_basis(orig_landmarks)
             f5_ortho_loss = o_diag["ortho_reg_loss"].to(dtype=dtype)
             xattn._parameters["landmarks"] = q_eff  # type: ignore[assignment]
@@ -2190,27 +2201,36 @@ def build_mars_titan_f5_apex_agentic(
     variant: str | MarsTitanF5Config = "F5_apex_agentic",
     *,
     market: Literal["US", "CN", "CRYPTO"] | None = None,
+    seed: int | None = None,
     **overrides: Any,
 ) -> MarsTitanF5ApexAgentic:
     """Factory building Official Family 5 (`F5_mars_titan_apex_agentic`) or its ablations."""
-    if isinstance(variant, MarsTitanF5Config):
-        if market is None and not overrides:
-            return MarsTitanF5ApexAgentic(variant)
-        kw = asdict(variant)
-        if market is not None:
-            kw["market"] = market
-        kw.update(overrides)
-        return MarsTitanF5ApexAgentic(MarsTitanF5Config(**kw))
 
-    v_key = str(variant)
-    if v_key not in F5_VARIANTS:
-        raise ValueError(f"Unknown F5 variant {v_key!r}; valid: {sorted(F5_VARIANTS)}")
-    spec = {k: v for k, v in F5_VARIANTS[v_key].items() if k != "description"}
-    spec["variant"] = v_key
-    if market is not None:
-        spec["market"] = market
-    spec.update(overrides)
-    return MarsTitanF5ApexAgentic(MarsTitanF5Config(**spec))
+    def _construct() -> MarsTitanF5ApexAgentic:
+        if isinstance(variant, MarsTitanF5Config):
+            if market is None and not overrides:
+                return MarsTitanF5ApexAgentic(variant)
+            kw = asdict(variant)
+            if market is not None:
+                kw["market"] = market
+            kw.update(overrides)
+            return MarsTitanF5ApexAgentic(MarsTitanF5Config(**kw))
+
+        v_key = str(variant)
+        if v_key not in F5_VARIANTS:
+            raise ValueError(f"Unknown F5 variant {v_key!r}; valid: {sorted(F5_VARIANTS)}")
+        spec = {k: v for k, v in F5_VARIANTS[v_key].items() if k != "description"}
+        spec["variant"] = v_key
+        if market is not None:
+            spec["market"] = market
+        spec.update(overrides)
+        return MarsTitanF5ApexAgentic(MarsTitanF5Config(**spec))
+
+    if seed is not None:
+        with torch.random.fork_rng(enabled=True):
+            torch.manual_seed(int(seed))
+            return _construct()
+    return _construct()
 
 
 def build_f5_mup_optimizer(

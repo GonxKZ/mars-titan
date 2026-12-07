@@ -1282,7 +1282,12 @@ def _zscore_clip_fwd_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     orig_shape = x.shape
     n_rows = int(orig_shape[0])
-    acc_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+    if x.dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {x.dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = x.dtype
     x_2d = x.reshape(n_rows, -1)
     n_cols = int(x_2d.shape[1])
     if n_rows == 0 or n_cols == 0:
@@ -1381,7 +1386,12 @@ def _zscore_clip_fwd_op(
 def _zscore_clip_fwd_fake(
     x: torch.Tensor, clip_val: float, eps: float, use_triton: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    acc_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+    if x.dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {x.dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = x.dtype
     n_cols = 1
     for s in x.shape[1:]:
         n_cols = n_cols * s
@@ -1550,7 +1560,12 @@ def _soft_moe_combine_fwd_op(
         int(expert_outputs.shape[2]),
     )
     device, dtype = expert_outputs.device, expert_outputs.dtype
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     gate_2d_raw, stride_gn, stride_gd = _normalize_moe_gate_2d(mix_gate, n_assets, d_model)
 
     if use_triton and _HAS_TRITON and expert_outputs.is_cuda:  # pragma: no cover
@@ -1627,7 +1642,12 @@ def _soft_moe_combine_fwd_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n_assets, _, d_model = expert_outputs.shape
     dtype = expert_outputs.dtype
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     return (
         torch.empty((n_assets, d_model), device=expert_outputs.device, dtype=dtype),
         torch.empty((n_assets, d_model), device=expert_outputs.device, dtype=acc_dtype),
@@ -1655,7 +1675,12 @@ def _soft_moe_combine_bwd_op(
         int(expert_outputs.shape[2]),
     )
     device, dtype = expert_outputs.device, expert_outputs.dtype
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     gate_orig_shape = tuple(mix_gate.shape)
     gate_2d_raw, stride_gn, stride_gd = _normalize_moe_gate_2d(mix_gate, n_assets, d_model)
 
@@ -1903,7 +1928,12 @@ def _pinball_crps_fwd_op(
     expected_item_shape = quantiles.shape[:-1]
     n_q = int(quantiles.shape[-1])
     n_rows = int(targets.numel())
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     if n_rows == 0:
         if reduction == "none":
             return torch.empty(expected_item_shape, device=device, dtype=dtype)
@@ -1989,7 +2019,12 @@ def _pinball_crps_bwd_op(
     device, dtype = quantiles.device, quantiles.dtype
     n_q = int(quantiles.shape[-1])
     n_rows = int(targets.numel())
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     scale_over_q = float(crps_scale) / float(n_q)
 
     if n_rows == 0 or not (need_q or need_y):
@@ -2148,7 +2183,12 @@ def _neuromod_update_fwd_op(
     use_triton: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dtype = state.dtype
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     if state.numel() == 0:
         return (
             state.clone(memory_format=torch.contiguous_format),
@@ -2262,7 +2302,12 @@ def _neuromod_update_bwd_op(
     need_th: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     device, dtype = state.device, state.dtype
-    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if dtype in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): sub-FP32 dtype {dtype} "
+            "forbidden in blackwell_kernels"
+        )
+    acc_dtype = dtype
     delta = float(huber_delta)
     alpha_shape = tuple(int(s) for s in alpha.shape)
     eta_shape = tuple(int(s) for s in eta.shape)

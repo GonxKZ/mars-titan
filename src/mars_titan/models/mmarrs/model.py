@@ -328,6 +328,8 @@ class MMARRSTitan(nn.Module):
         self.enc_charts = _ModalityEncoder(config.charts_dim, d, norm_kind=nk)
         self.enc_physics = _ModalityEncoder(config.physics_dim * rank_mult, d, norm_kind=nk)
         self.regime_proj = nn.Linear(config.context_dim, d)
+        # FIX-08: Opt-in per-asset HRR query blend (`0.0` default => 0.000e+00 legacy parity!)
+        self.hrr_per_asset_query_alpha: float = 0.0
 
         # P0-2: codificador aprendido de targets maduros (reemplaza vector rango-1 constante)
         self.target_encoder = nn.Linear(1, d)
@@ -351,7 +353,11 @@ class MMARRSTitan(nn.Module):
             nn.LayerNorm(d) if nk == "layernorm" else build_norm_layer(nk, d)  # type: ignore[arg-type]
         )
         self.fusion_proj = nn.Linear(2 * d, d)
-        n_heads_mm = 4 if d % 4 == 0 else (2 if d % 2 == 0 else 1)
+        n_heads_mm = (
+            int(config.n_attn_heads)
+            if config.n_attn_heads is not None
+            else (4 if d % 4 == 0 else (2 if d % 2 == 0 else 1))
+        )
         self.conflict_fusion = (
             CrossModalConflictFusion(d, n_modalities=5, n_heads=n_heads_mm)
             if config.use_multimodal_sota
@@ -393,7 +399,11 @@ class MMARRSTitan(nn.Module):
         self.neuromod_memory: NeuromodulatedTitansMemory | DualAxisTitansMemory | None
         if config.use_neuromod_memory:
             if config.use_dual_axis_titans:
-                n_heads_mem = 4 if d % 4 == 0 else (2 if d % 2 == 0 else 1)
+                n_heads_mem = (
+                    int(config.n_attn_heads)
+                    if config.n_attn_heads is not None
+                    else (4 if d % 4 == 0 else (2 if d % 2 == 0 else 1))
+                )
                 self.neuromod_memory = DualAxisTitansMemory(
                     d,
                     n_heads=n_heads_mem,
@@ -461,6 +471,19 @@ class MMARRSTitan(nn.Module):
                 cf_placebo_mode=config.cognitive_cf_placebo,
                 norm_kind=nk,
             )
+            # FIX-07: Freeze internal shadowed toolbox modules when outer instances are injected
+            # during forward_session (`hypergraph=self.hypergraph, head=head_eff`), eliminating
+            # permanently unreachable trainable tensors while preserving checkpoint state_dict keys.
+            _tb_inner = getattr(self.cognitive_core, "toolbox", None)
+            if _tb_inner is not None:
+                if self.hypergraph is not None and hasattr(_tb_inner, "hypergraph"):
+                    for _p_sh in _tb_inner.hypergraph.parameters():
+                        _p_sh.requires_grad_(False)
+                for _pn_attr in ("probe_norm", "probe_head"):
+                    _pn_mod = getattr(_tb_inner, _pn_attr, None)
+                    if isinstance(_pn_mod, nn.Module):
+                        for _p_sh in _pn_mod.parameters():
+                            _p_sh.requires_grad_(False)
             # Puente MoE opcional únicamente si se solicita explícitamente (`cog_core_plus_moe_k3`)
             self.recursive_core = (
                 PCTRMRecursiveLoop(
@@ -490,6 +513,7 @@ class MMARRSTitan(nn.Module):
                     use_diff_xasset_attn=config.use_diff_xasset_attn,
                     diff_xasset_zero_lambda_control=config.diff_xasset_zero_lambda_control,
                     n_landmarks=config.loop_n_landmarks,
+                    n_attn_heads=config.n_attn_heads,
                     use_moe=config.use_moe,
                     n_shared_experts=config.n_shared_experts,
                     n_routed_experts=config.n_routed_experts,
@@ -516,6 +540,37 @@ class MMARRSTitan(nn.Module):
                     early_exit_tol=config.early_exit_tol,
                     use_fused_blackwell_kernels=config.use_fused_blackwell_kernels,
                 )
+
+        # U-13 / P1-2: Opt-in cross-family DiffInducedFactorCrossAttention for F1/F4 when
+        # `use_diff_xasset_attn=True` & `allow_cross_family_diff_attn=True` (None by default!).
+        if (
+            config.use_diff_xasset_attn
+            and bool(getattr(config, "allow_cross_family_diff_attn", False))
+            and config.family in ("titans_original", "titans_cognitive_core")
+        ):
+            from .frontier_modules_sota import DiffInducedFactorCrossAttention
+
+            xf_heads = (
+                int(config.n_attn_heads)
+                if (
+                    config.n_attn_heads is not None
+                    and (d // int(config.n_attn_heads)) >= 2
+                    and (d // int(config.n_attn_heads)) % 2 == 0
+                )
+                else (4 if d % 8 == 0 else (2 if d % 4 == 0 else 1))
+            )
+            self.xfam_diff_xasset_attn: DiffInducedFactorCrossAttention | None = (
+                DiffInducedFactorCrossAttention(
+                    d,
+                    n_landmarks=config.loop_n_landmarks,
+                    n_heads=xf_heads,
+                    context_dim=config.context_dim,
+                    init_gate=0.05,
+                    zero_lambda_control=config.diff_xasset_zero_lambda_control,
+                )
+            )
+        else:
+            self.xfam_diff_xasset_attn = None
 
         # 4) Verificador estructural + Cabezas Granulares Multi-Horizonte (compartida con CogCore!)
         self.verifier = FinancialEnergyVerifier(horizons=config.horizons)
@@ -578,6 +633,31 @@ class MMARRSTitan(nn.Module):
                 out[k] = v
         return out
 
+    def freeze_shadowed_params(self) -> list[str]:
+        """FIX-07: Opt-in freeze of unreachable/shadowed parameters (preserves state_dict keys)."""
+        frozen: list[str] = []
+        if not bool(getattr(self.config, "use_hrr_hopfield", True)):
+            for n, p in self.regime_proj.named_parameters():
+                p.requires_grad_(False)
+                frozen.append(f"regime_proj.{n}")
+        if self.cognitive_core is not None:
+            _tb = getattr(self.cognitive_core, "toolbox", None)
+            if _tb is not None:
+                if self.hypergraph is not None and hasattr(_tb, "hypergraph"):
+                    for n, p in _tb.hypergraph.named_parameters():
+                        p.requires_grad_(False)
+                        frozen.append(f"cognitive_core.toolbox.hypergraph.{n}")
+                for attr in ("probe_norm", "probe_head"):
+                    sub = getattr(_tb, attr, None)
+                    if isinstance(sub, nn.Module):
+                        for n, p in sub.named_parameters():
+                            p.requires_grad_(False)
+                            frozen.append(f"cognitive_core.toolbox.{attr}.{n}")
+        rc_fn = getattr(self.recursive_core, "freeze_shadowed_params", None)
+        if callable(rc_fn):
+            frozen.extend(f"recursive_core.{x}" for x in rc_fn())
+        return frozen
+
     @staticmethod
     def _align_vector_by_asset_ids(
         cur_ids: torch.Tensor,
@@ -595,7 +675,12 @@ class MMARRSTitan(nn.Module):
         v_sorted = prev_vec[sort_idx]
         pos = torch.searchsorted(p_sorted, c_ids)
         pos_safe = pos.clamp(max=p_sorted.shape[0] - 1)
-        matched = (pos < p_sorted.shape[0]) & (p_sorted[pos_safe] == c_ids)
+        matched = (
+            (c_ids >= 0)
+            & (c_ids < ((1 << 62) - 1))
+            & (pos < p_sorted.shape[0])
+            & (p_sorted[pos_safe] == c_ids)
+        )
         return torch.where(matched, v_sorted[pos_safe], torch.zeros_like(v_sorted[pos_safe]))
 
     def set_physics_rank_cols(
@@ -711,9 +796,16 @@ class MMARRSTitan(nn.Module):
         mask = batch.get("modality_mask")
         if mask is None:
             mask = torch.ones((n_assets, 5), device=device, dtype=dtype)
+            mask_bool = torch.ones((n_assets, 5), device=device, dtype=torch.bool)
+        elif mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            # F-10: Preserve STALE_PIT == 0 for signed-int tri-state EraTag masks {-1, 0, +1}
+            m_i = mask.to(device=device)
+            is_tri = (m_i < 0).any()
+            mask_bool = torch.where(is_tri, m_i >= 0, m_i > 0)
+            mask = mask_bool.to(dtype=dtype)
         else:
             mask = mask.to(device=device, dtype=dtype)
-        mask_bool = mask > 0.5
+            mask_bool = mask > 0.5
 
         def _get(key: str, dim: int) -> torch.Tensor:
             val = batch.get(key)
@@ -819,6 +911,10 @@ class MMARRSTitan(nn.Module):
             v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context, batch)
             if v15_active and v15_fm8_ids is not None:
                 v15_context = with_v15_context_fm8(v15_context, v15_fm8_ids)
+        elif isinstance(batch.get("fm8_partition_ids"), torch.Tensor):
+            v15_fm8_ids = batch["fm8_partition_ids"]
+        elif isinstance(batch.get("fm8_partition_id"), torch.Tensor):
+            v15_fm8_ids = batch["fm8_partition_id"]
         st: dict[str, object] = {} if state is None else dict(state)
         if v15_fm8_ids is not None:
             mod_tokens, mod_mask, prices_in = self._encode_modalities(
@@ -860,7 +956,36 @@ class MMARRSTitan(nn.Module):
 
         regime_vec = batch.get("regime_vec")
         if regime_vec is None:
-            regime_vec = ctx.mean(dim=0)
+            if v15_fm8_ids is not None and n_assets > 0:
+                # F-09: Zero-sync 128-bucket FM-8 isolated per-row partition regime context [N, C]
+                from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+                _, vp_r, ps_r = _prepare_fm8_buckets(v15_fm8_ids, n_assets, device)
+                c_dim_r = int(ctx.shape[-1])
+                ctx64 = torch.where(
+                    vp_r.unsqueeze(-1),
+                    ctx.to(dtype=torch.float64),
+                    torch.zeros((n_assets, c_dim_r), device=device, dtype=torch.float64),
+                )
+                csum_b = torch.zeros(
+                    (_FM8_NUM_BUCKETS, c_dim_r), device=device, dtype=torch.float64
+                )
+                ccnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=torch.float64)
+                csum_b.scatter_add_(0, ps_r.unsqueeze(-1).expand(n_assets, c_dim_r), ctx64)
+                ccnt_b.scatter_add_(
+                    0, ps_r.unsqueeze(-1), vp_r.unsqueeze(-1).to(dtype=torch.float64)
+                )
+                reg_fm8 = torch.where(
+                    vp_r.unsqueeze(-1),
+                    (csum_b / ccnt_b.clamp_min(1.0))[ps_r].to(dtype=dtype),
+                    torch.zeros_like(ctx),
+                )
+                single_p = ((ccnt_b.squeeze(-1) > 0.5).sum() <= 1) & vp_r.all()
+                regime_vec = torch.where(
+                    single_p, ctx.mean(dim=0).unsqueeze(0).expand_as(ctx), reg_fm8
+                )
+            else:
+                regime_vec = ctx.mean(dim=0)
         else:
             regime_vec = regime_vec.to(device=device, dtype=dtype)
 
@@ -905,7 +1030,11 @@ class MMARRSTitan(nn.Module):
         holo_diag: dict[str, object] = {}
         if self.holographic_3l is not None:
             mod_tokens, holo_diag = self.holographic_3l(
-                mod_tokens, mod_mask, regime_vec=regime_vec, rmt_loadings=rmt_loadings
+                mod_tokens,
+                mod_mask,
+                regime_vec=regime_vec,
+                rmt_loadings=rmt_loadings,
+                fm8_partition_ids=v15_fm8_ids,
             )
 
         # Fusión multimodal: CrossModalConflictFusion (v13b), SetModalityFusion (opt-in) o uniforme
@@ -969,11 +1098,21 @@ class MMARRSTitan(nn.Module):
                 )
 
         x0_pre_mem = x0
+        if self.xfam_diff_xasset_attn is not None and n_assets > 0:
+            x0, _ = self.xfam_diff_xasset_attn(
+                x0,
+                exposures=exposures,
+                rmt_loadings=rmt_loadings,
+                regime_vec=regime_vec,
+                fm8_partition_ids=v15_fm8_ids,
+            )
 
         # 2) Hipergrafo transversal RMT / Lead-Lag O(N*K) (si activo y no exclusivo en CogCore)
         hg_diag: dict[str, torch.Tensor] = {}
         if self.hypergraph is not None and self.cognitive_core is None:
-            x0, hg_diag = self.hypergraph(x0, rmt_loadings=rmt_loadings)
+            x0, hg_diag = self.hypergraph(
+                x0, rmt_loadings=rmt_loadings, fm8_partition_ids=v15_fm8_ids
+            )
 
         # 3) Lectura de Memoria Titans Neuromodulada ACh/NE con alineación `asset_ids` (P0-1)
         mem_diag: dict[str, torch.Tensor] = {}
@@ -989,6 +1128,10 @@ class MMARRSTitan(nn.Module):
         ood_energy = torch.zeros(n_assets, device=device, dtype=dtype)
         if self.hrr_hopfield is not None:
             reg_key = self.regime_proj(regime_vec)
+            pa_a = float(getattr(self, "hrr_per_asset_query_alpha", 0.0))
+            if pa_a > 0.0:
+                rk_exp = reg_key.unsqueeze(0).expand_as(x0) if reg_key.ndim == 1 else reg_key
+                reg_key = (1.0 - pa_a) * rk_exp + pa_a * x0
             hrr_out = self.hrr_hopfield.retrieve(x0, regime_key=reg_key)
             x0 = x0 + hrr_out["retrieved"]
             ood_energy = hrr_out["ood_energy"]
@@ -1091,12 +1234,19 @@ class MMARRSTitan(nn.Module):
                     else [head_eff(hk, exposures=exposures) for hk in step_hiddens]  # type: ignore[operator]
                 )
                 pred = head_eff(h_final, exposures=exposures)  # type: ignore[operator]
+                # P1-1 / FIX-01: With ContextEngineer, `h_final` adds `0.1 * (x0 - x0_pre_mem)`
+                # (live memory read + target_encoder/fusion_proj fast-weight path). Replace final
+                # `step_outputs` entry with `pred` so training supervises the EXACT OOS readout
+                # `out["alpha"]` and eliminates zero-grad starvation on all 13 F4 memory tensors!
+                if c.cognitive_use_context_engineer and len(step_outputs) > 0:
+                    step_outputs[-1] = pred
                 final_hidden = h_final
                 energy = self.verifier(
                     pred,
                     exposures=exposures,
                     ood_energy=ood_energy,
                     horizon_mask=horizon_mask,
+                    fm8_partition_ids=v15_fm8_ids,
                 )
                 z0 = torch.zeros((), device=device, dtype=dtype)
                 one0 = torch.ones((), device=device, dtype=dtype)
@@ -1131,7 +1281,8 @@ class MMARRSTitan(nn.Module):
             if isinstance(cog_state, dict) and "cognitive_notes" in cog_state:
                 st["cognitive_notes"] = cog_state["cognitive_notes"]
         else:
-            assert self.recursive_core is not None
+            if not (self.recursive_core is not None):
+                raise RuntimeError("Invariant violation: self.recursive_core is not None")
             if isinstance(self.recursive_core, LoopedCrossAssetTransformer):
                 cf_conflict = (
                     conflict_score if conflict_score is not None else batch.get("conflict_score")
@@ -1144,17 +1295,15 @@ class MMARRSTitan(nn.Module):
                     v15_loop_kw["v15_factor_bridge"] = v15_factor_bridge
                     v15_loop_kw["v15_factors"] = v15_factors
                     v15_loop_kw["v15_factor_mask"] = v15_factor_mask
-                    if "v15_context" not in v15_loop_kw:
-                        if v15_fm8_ids is not None:
-                            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
-                                with_v15_context_fm8,
-                            )
+                if "v15_context" not in v15_loop_kw:
+                    if v15_fm8_ids is not None:
+                        from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                            with_v15_context_fm8,
+                        )
 
-                            v15_loop_kw["v15_context"] = with_v15_context_fm8(
-                                v15_context, v15_fm8_ids
-                            )
-                        elif v15_context is not None:
-                            v15_loop_kw["v15_context"] = v15_context
+                        v15_loop_kw["v15_context"] = with_v15_context_fm8(v15_context, v15_fm8_ids)
+                    elif v15_bridge_active and v15_context is not None:
+                        v15_loop_kw["v15_context"] = v15_context
                 head_eff_l: object = (
                     _FM8BoundHeadProxy(self.head, v15_fm8_ids)
                     if v15_fm8_ids is not None
@@ -1244,17 +1393,51 @@ class MMARRSTitan(nn.Module):
                     if not isinstance(v_cand, torch.Tensor):
                         v_cand = p_dict.get("vol_pred")
                     v_step = v_cand.detach() if isinstance(v_cand, torch.Tensor) else None
-                p_out = self.polar_alpha_head(p_dict["alpha"], vol=v_step)  # type: ignore[misc]
+                p_out = self.polar_alpha_head(
+                    p_dict["alpha"], vol=v_step, fm8_partition_ids=v15_fm8_ids
+                )  # type: ignore[misc]
+                a_cal_eff = p_out["alpha_cal"]
+                a_cal_cal = p_out["alpha_cal_for_cal"]
+                a_cal_pp = p_out["alpha_cal_for_pplus"]
+                if (
+                    bool(getattr(self.head, "neutralize_alpha_in_forward", False))
+                    and exposures is not None
+                    and exposures.ndim == 2
+                    and int(exposures.shape[0]) == n_assets
+                    and int(exposures.shape[-1]) > 0
+                    and n_assets > 2
+                ):
+                    exp_p = torch.where(
+                        torch.isfinite(exposures), exposures, torch.zeros_like(exposures)
+                    ).to(device=device, dtype=torch.float32)
+                    if v15_fm8_ids is not None:
+                        from .granular_heads import _fm8_factor_neutralize_zero_sync
+
+                        a_cal_eff = _fm8_factor_neutralize_zero_sync(a_cal_eff, exp_p, v15_fm8_ids)
+                        a_cal_cal = _fm8_factor_neutralize_zero_sync(a_cal_cal, exp_p, v15_fm8_ids)
+                        a_cal_pp = _fm8_factor_neutralize_zero_sync(a_cal_pp, exp_p, v15_fm8_ids)
+                    else:
+                        from .dfl_net_sharpe_loss_v12_7 import differentiable_factor_neutralize_fp32
+
+                        a_cal_eff = differentiable_factor_neutralize_fp32(
+                            a_cal_eff.float(), exp_p
+                        ).to(dtype=a_cal_eff.dtype)
+                        a_cal_cal = differentiable_factor_neutralize_fp32(
+                            a_cal_cal.float(), exp_p
+                        ).to(dtype=a_cal_cal.dtype)
+                        a_cal_pp = differentiable_factor_neutralize_fp32(
+                            a_cal_pp.float(), exp_p
+                        ).to(dtype=a_cal_pp.dtype)
                 p_new = dict(p_dict)
                 p_new["alpha_raw"] = p_dict["alpha"]
                 p_new["alpha_u"] = p_out["u"]
-                p_new["alpha_cal"] = p_out["alpha_cal"]
-                p_new["alpha_cal_for_cal"] = p_out["alpha_cal_for_cal"]
-                p_new["alpha_cal_for_pplus"] = p_out["alpha_cal_for_pplus"]
-                p_new["alpha"] = p_out["alpha_cal"]
+                p_new["alpha_cal"] = a_cal_eff
+                p_new["alpha_cal_for_cal"] = a_cal_cal
+                p_new["alpha_cal_for_pplus"] = a_cal_pp
+                p_new["alpha"] = a_cal_eff
                 # #233 P0-1: Pure calibrated zero-mean alpha (no untrained factor_return noise!)
-                p_new["factor_return"] = torch.zeros_like(p_out["alpha_cal"])
-                p_new["pred_return"] = p_out["alpha_cal"]
+                p_new["factor_return"] = torch.zeros_like(a_cal_eff)
+                p_new["pred_return"] = a_cal_eff
                 return p_new
 
             pred_is_last = bool(step_outputs) and (pred is step_outputs[-1])
@@ -1612,6 +1795,12 @@ class MMARRSTitan(nn.Module):
                         prev_diag = st.get("last_titans_diag")
                         titans_diag = prev_diag if isinstance(prev_diag, dict) else {}
                     else:
+                        _dt_raw = matured_batch.get("delta_t")
+                        _dt_kw: dict[str, object] = (
+                            {"delta_t": _dt_raw, "use_continuous_dt_decay": True}
+                            if isinstance(_dt_raw, torch.Tensor) or _dt_raw is not None
+                            else {}
+                        )
                         new_titans, titans_diag = self.neuromod_memory.update(
                             x0_ref,
                             st.get("titans_state"),  # type: ignore[arg-type]
@@ -1622,6 +1811,7 @@ class MMARRSTitan(nn.Module):
                             write_mask=y_fin_mask,
                             quality_weights=matured_batch.get("liquidity_weights"),
                             matured_error=err_vec,
+                            **_dt_kw,  # type: ignore[arg-type]
                         )
                         if isinstance(new_titans.get("last_ne_signal"), torch.Tensor):
                             st["last_ne_signal"] = new_titans["last_ne_signal"].detach()

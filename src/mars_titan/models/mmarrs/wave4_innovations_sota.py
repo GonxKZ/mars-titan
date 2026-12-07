@@ -244,7 +244,7 @@ class ManifoldHyperConnectionLoop(nn.Module):
         angles = math.pi * (s_idx + 1.0) * (d_idx + 0.5) / float(self.hidden_dim)
         raw_basis = torch.cos(angles) + 0.5 * torch.sin(2.0 * angles)
         raw_basis = raw_basis - raw_basis.mean(dim=0, keepdim=True)
-        basis_rms = raw_basis.pow(2).mean().sqrt().clamp_min(1e-6)
+        basis_rms = (raw_basis.pow(2).mean() + 1e-12).sqrt()
         phase_init = (self.expand_phase_scale * (raw_basis / basis_rms)).to(dtype=torch.float32)
         self.expand_norm = _StreamExpandAffine(phase_init, (0.1 * phase_init).clone())
 
@@ -513,7 +513,8 @@ def _normalize_sf_muon_param_groups(
     if isinstance(param_list[0], dict):
         groups: list[dict[str, Any]] = []
         for raw_g in param_list:
-            assert isinstance(raw_g, dict)
+            if not (isinstance(raw_g, dict)):
+                raise RuntimeError("Invariant violation: isinstance(raw_g, dict)")
             g = dict(raw_g)
             g_params = list(g["params"])
             g["params"] = g_params
@@ -614,10 +615,19 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
         ns_steps: int = 5,
         rms_match_adamw: bool = True,
         use_bf16_ns: bool = False,
+        use_polar_express: bool = False,
+        nesterov_muon: bool = False,
         cautious_weight_decay: bool = False,
         allow_auto_train: bool = False,
         auto_classify_tensors: bool = True,
     ) -> None:
+        if bool(use_bf16_ns):
+            raise ValueError(
+                "STRICT_FP32_POLICY_VIOLATION (#1934): use_bf16_ns=True is forbidden; "
+                "pure IEEE FP32 Polar-Express/NS-5 is mandatory."
+            )
+        self._use_polar_express = bool(use_polar_express)
+        self._nesterov_muon = bool(nesterov_muon)
         if lr <= 0.0:
             raise ValueError(f"lr must be > 0; got {lr}")
         if not (0.0 <= betas[0] < 1.0) or not (0.0 <= betas[1] < 1.0):
@@ -1000,21 +1010,33 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     lr_mult_t=raw_lr_m if isinstance(raw_lr_m, torch.Tensor) else None,
                 )
 
-                if valid_b is not None:
-                    # IEEE NaN-safe sanitization: prevents `0.0 * NaN = NaN` in lerp/mul on skip!
-                    zero_s = torch.zeros((), device=dev, dtype=calc_dt)
-                    gs_b = [torch.where(valid_b & torch.isfinite(g), g, zero_s) for g in gs_b]
+                # #2745 P1-2: Zero-sync per-tensor finiteness guard even when `valid_b is None`
+                # so a single transient NaN/Inf gradient NEVER poisons `momentum_buffer` or
+                # freezes primal weights across subsequent healthy steps!
+                zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                g_fins = [
+                    (valid_b & torch.isfinite(g).all())
+                    if valid_b is not None
+                    else torch.isfinite(g).all()
+                    for g in gs_b
+                ]
+                gs_b = [torch.where(gf, g, zero_s) for gf, g in zip(g_fins, gs_b, strict=True)]
 
                 if moms_b is not None:
-                    if valid_b is not None:
-                        m_new = list(torch._foreach_mul(moms_b, muon_mom))
-                        torch._foreach_add_(m_new, gs_b, alpha=1.0 - muon_mom)
-                        for m_t, mn_t in zip(moms_b, m_new, strict=True):
-                            m_t.copy_(torch.where(valid_b & torch.isfinite(mn_t), mn_t, m_t))
+                    m_new = list(torch._foreach_mul(moms_b, muon_mom))
+                    torch._foreach_add_(m_new, gs_b, alpha=1.0 - muon_mom)
+                    for m_t, mn_t, gf in zip(moms_b, m_new, g_fins, strict=True):
+                        m_t.copy_(torch.where(gf & torch.isfinite(mn_t), mn_t, m_t))
+                    if self._nesterov_muon:
+                        g_for_ns = [
+                            torch.where(gf, muon_mom * m_t + (1.0 - muon_mom) * g_t, zero_s)
+                            for gf, m_t, g_t in zip(g_fins, moms_b, gs_b, strict=True)
+                        ]
                     else:
-                        torch._foreach_mul_(moms_b, muon_mom)
-                        torch._foreach_add_(moms_b, gs_b, alpha=1.0 - muon_mom)
-                    g_for_ns = moms_b
+                        g_for_ns = [
+                            torch.where(gf, m_t, zero_s)
+                            for gf, m_t in zip(g_fins, moms_b, strict=True)
+                        ]
                 else:
                     g_for_ns = gs_b
 
@@ -1034,7 +1056,10 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     if len(idxs) == 1 and g_for_ns[idxs[0]].ndim == 2:
                         i0 = idxs[0]
                         u_orth = zeropower_via_newtonschulz5(
-                            g_for_ns[i0], steps=ns_steps, use_bf16=use_bf16_ns
+                            g_for_ns[i0],
+                            steps=ns_steps,
+                            use_bf16=use_bf16_ns,
+                            use_polar_express=self._use_polar_express,
                         )
                         orth_scaled[i0] = u_orth * scale
                     else:
@@ -1050,7 +1075,10 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                                 counts.append(int(t.shape[0]))
                         batched_in = slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
                         batched_out = zeropower_via_newtonschulz5(
-                            batched_in, steps=ns_steps, use_bf16=use_bf16_ns
+                            batched_in,
+                            steps=ns_steps,
+                            use_bf16=use_bf16_ns,
+                            use_polar_express=self._use_polar_express,
                         )
                         split_outs = (
                             [batched_out]
@@ -1068,9 +1096,11 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                             ()
                         ) * float(wd)
                         if cautious_wd:
+                            # P1-3 (Chen et al., arXiv:2510.12402): mask CWD against orthogonalized
+                            # Muon update `u_t` (`upds`), NOT raw gradient `g_t` (`gs_b`).
                             masks = [
-                                cautious_weight_decay_mask(g, y)
-                                for g, y in zip(gs_b, ys_b, strict=True)
+                                cautious_weight_decay_mask(u, y)
+                                for u, y in zip(upds, ys_b, strict=True)
                             ]
                             decays = torch._foreach_mul(torch._foreach_mul(ys_b, masks), wd_eff_t)
                             torch._foreach_add_(upds, decays)
@@ -1078,8 +1108,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                             torch._foreach_add_(upds, torch._foreach_mul(ys_b, wd_eff_t))
                     elif cautious_wd:
                         masks = [
-                            cautious_weight_decay_mask(g, y)
-                            for g, y in zip(gs_b, ys_b, strict=True)
+                            cautious_weight_decay_mask(u, y)
+                            for u, y in zip(upds, ys_b, strict=True)
                         ]
                         decays = torch._foreach_mul(ys_b, masks)
                         torch._foreach_add_(upds, decays, alpha=wd)
@@ -1092,36 +1122,24 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 neg_lr_ts = list((-lr_vec).to(dtype=calc_dt).unbind(0))
                 ckp1_ts = list(ckp1_vec.to(dtype=calc_dt).unbind(0))
                 scaled_upds = torch._foreach_mul(upds, neg_lr_ts)
-                if valid_b is not None:
-                    for z_t, su_t in zip(zs_b, scaled_upds, strict=True):
-                        z_cand = z_t + su_t
-                        z_t.copy_(torch.where(valid_b & torch.isfinite(z_cand), z_cand, z_t))
-                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
-                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
-                        x_t.copy_(torch.where(valid_b & torch.isfinite(x_cand), x_cand, x_t))
-                else:
-                    torch._foreach_add_(zs_b, scaled_upds)
-                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
-                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
-                        x_t.copy_(torch.where(torch.isfinite(x_cand), x_cand, x_t))
+                for z_t, su_t, gf in zip(zs_b, scaled_upds, g_fins, strict=True):
+                    z_cand = z_t + su_t
+                    z_t.copy_(torch.where(gf & torch.isfinite(z_cand), z_cand, z_t))
+                for x_t, z_t, c_t, gf in zip(xs_b, zs_b, ckp1_ts, g_fins, strict=True):
+                    x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                    x_t.copy_(torch.where(gf & torch.isfinite(x_cand), x_cand, x_t))
                 one_m_b1 = 1.0 - beta1
                 y_nexts = [
                     one_m_b1 * z_t + beta1 * x_t for z_t, x_t in zip(zs_b, xs_b, strict=True)
                 ]
 
                 if same_dt:
-                    if valid_b is not None:
-                        for p, y_next in zip(ps_b, y_nexts, strict=True):
-                            p.copy_(torch.where(valid_b & torch.isfinite(y_next), y_next, p))
-                    else:
-                        torch._foreach_copy_(ps_b, y_nexts)
+                    for p, y_next, gf in zip(ps_b, y_nexts, g_fins, strict=True):
+                        p.copy_(torch.where(gf & torch.isfinite(y_next), y_next, p))
                 else:
-                    for p, y_next in zip(ps_b, y_nexts, strict=True):
+                    for p, y_next, gf in zip(ps_b, y_nexts, g_fins, strict=True):
                         yn_p = y_next.to(dtype=p.dtype)
-                        if valid_b is not None:
-                            p.copy_(torch.where(valid_b & torch.isfinite(yn_p), yn_p, p))
-                        else:
-                            p.copy_(yn_p)
+                        p.copy_(torch.where(gf & torch.isfinite(yn_p), yn_p, p))
 
         group["train_mode"] = True
 
@@ -1210,10 +1228,14 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     lr_mult_t=raw_lr_m if isinstance(raw_lr_m, torch.Tensor) else None,
                 )
 
-                if valid_b is not None:
-                    # IEEE NaN-safe sanitization: prevents `0.0 * NaN = NaN` in lerp/mul on skip!
-                    zero_s = torch.zeros((), device=dev, dtype=calc_dt)
-                    gs_b = [torch.where(valid_b & torch.isfinite(g), g, zero_s) for g in gs_b]
+                zero_s = torch.zeros((), device=dev, dtype=calc_dt)
+                g_fins = [
+                    (valid_b & torch.isfinite(g).all())
+                    if valid_b is not None
+                    else torch.isfinite(g).all()
+                    for g in gs_b
+                ]
+                gs_b = [torch.where(gf, g, zero_s) for gf, g in zip(g_fins, gs_b, strict=True)]
 
                 if log_b2 is not None:
                     b2_pow = torch.exp(eff_steps * log_b2)
@@ -1221,14 +1243,10 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 else:
                     bc2_vec = torch.ones_like(eff_steps)
 
-                if valid_b is not None:
-                    v_new = list(torch._foreach_mul(vs_b, beta2))
-                    torch._foreach_addcmul_(v_new, gs_b, gs_b, value=1.0 - beta2)
-                    for v_t, vn_t in zip(vs_b, v_new, strict=True):
-                        v_t.copy_(torch.where(valid_b & torch.isfinite(vn_t), vn_t, v_t))
-                else:
-                    torch._foreach_mul_(vs_b, beta2)
-                    torch._foreach_addcmul_(vs_b, gs_b, gs_b, value=1.0 - beta2)
+                v_new = list(torch._foreach_mul(vs_b, beta2))
+                torch._foreach_addcmul_(v_new, gs_b, gs_b, value=1.0 - beta2)
+                for v_t, vn_t, gf in zip(vs_b, v_new, g_fins, strict=True):
+                    v_t.copy_(torch.where(gf & torch.isfinite(vn_t), vn_t, v_t))
 
                 bc2_ts = list(bc2_vec.to(dtype=calc_dt).unbind(0))
                 denoms = torch._foreach_sqrt(vs_b)
@@ -1241,9 +1259,11 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                             ()
                         ) * float(wd)
                         if cautious_wd:
+                            # P1-3 (Chen et al., arXiv:2510.12402): mask CWD against orthogonalized
+                            # Muon update `u_t` (`upds`), NOT raw gradient `g_t` (`gs_b`).
                             masks = [
-                                cautious_weight_decay_mask(g, y)
-                                for g, y in zip(gs_b, ys_b, strict=True)
+                                cautious_weight_decay_mask(u, y)
+                                for u, y in zip(upds, ys_b, strict=True)
                             ]
                             decays = torch._foreach_mul(torch._foreach_mul(ys_b, masks), wd_eff_t)
                             torch._foreach_add_(upds, decays)
@@ -1251,8 +1271,8 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                             torch._foreach_add_(upds, torch._foreach_mul(ys_b, wd_eff_t))
                     elif cautious_wd:
                         masks = [
-                            cautious_weight_decay_mask(g, y)
-                            for g, y in zip(gs_b, ys_b, strict=True)
+                            cautious_weight_decay_mask(u, y)
+                            for u, y in zip(upds, ys_b, strict=True)
                         ]
                         decays = torch._foreach_mul(ys_b, masks)
                         torch._foreach_add_(upds, decays, alpha=wd)
@@ -1262,36 +1282,24 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                 neg_lr_ts = list((-lr_vec).to(dtype=calc_dt).unbind(0))
                 ckp1_ts = list(ckp1_vec.to(dtype=calc_dt).unbind(0))
                 scaled_upds = torch._foreach_mul(upds, neg_lr_ts)
-                if valid_b is not None:
-                    for z_t, su_t in zip(zs_b, scaled_upds, strict=True):
-                        z_cand = z_t + su_t
-                        z_t.copy_(torch.where(valid_b & torch.isfinite(z_cand), z_cand, z_t))
-                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
-                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
-                        x_t.copy_(torch.where(valid_b & torch.isfinite(x_cand), x_cand, x_t))
-                else:
-                    torch._foreach_add_(zs_b, scaled_upds)
-                    for x_t, z_t, c_t in zip(xs_b, zs_b, ckp1_ts, strict=True):
-                        x_cand = (1.0 - c_t) * x_t + c_t * z_t
-                        x_t.copy_(torch.where(torch.isfinite(x_cand), x_cand, x_t))
+                for z_t, su_t, gf in zip(zs_b, scaled_upds, g_fins, strict=True):
+                    z_cand = z_t + su_t
+                    z_t.copy_(torch.where(gf & torch.isfinite(z_cand), z_cand, z_t))
+                for x_t, z_t, c_t, gf in zip(xs_b, zs_b, ckp1_ts, g_fins, strict=True):
+                    x_cand = (1.0 - c_t) * x_t + c_t * z_t
+                    x_t.copy_(torch.where(gf & torch.isfinite(x_cand), x_cand, x_t))
                 one_m_b1 = 1.0 - beta1
                 y_nexts = [
                     one_m_b1 * z_t + beta1 * x_t for z_t, x_t in zip(zs_b, xs_b, strict=True)
                 ]
 
                 if same_dt:
-                    if valid_b is not None:
-                        for p, y_next in zip(ps_b, y_nexts, strict=True):
-                            p.copy_(torch.where(valid_b & torch.isfinite(y_next), y_next, p))
-                    else:
-                        torch._foreach_copy_(ps_b, y_nexts)
+                    for p, y_next, gf in zip(ps_b, y_nexts, g_fins, strict=True):
+                        p.copy_(torch.where(gf & torch.isfinite(y_next), y_next, p))
                 else:
-                    for p, y_next in zip(ps_b, y_nexts, strict=True):
+                    for p, y_next, gf in zip(ps_b, y_nexts, g_fins, strict=True):
                         yn_p = y_next.to(dtype=p.dtype)
-                        if valid_b is not None:
-                            p.copy_(torch.where(valid_b & torch.isfinite(yn_p), yn_p, p))
-                        else:
-                            p.copy_(yn_p)
+                        p.copy_(torch.where(gf & torch.isfinite(yn_p), yn_p, p))
 
         group["train_mode"] = True
 

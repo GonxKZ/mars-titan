@@ -30,29 +30,34 @@ import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_ORIG_SYS_PATH = list(sys.path)
+try:
+    for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
 
-from run_dgx_10h_full_dataset_large_models_fp32 import (  # noqa: E402
-    _audit_full_metrics,
-    _load_full_unreduced_splits,
-    _run_aligned_posttraining_from_parent_npz,
-    _sha256_file,
-    _snapshot_gpu_vram,
-)
-from run_dgx_500m_1b_all_sessions_fp32 import _extract_session_x  # noqa: E402
-from run_v12_pareto_arena_and_gpu_train_fp32 import (  # noqa: E402
-    MarsTitanV12ParetoApexNet,
-    _eval_v12_split,
-    _extract_macro,
-)
+    from run_dgx_10h_full_dataset_large_models_fp32 import (  # noqa: E402
+        _audit_full_metrics,
+        _load_full_unreduced_splits,
+        _run_aligned_posttraining_from_parent_npz,
+        _sha256_file,
+        _snapshot_gpu_vram,
+    )
+    from run_dgx_500m_1b_all_sessions_fp32 import _extract_session_x  # noqa: E402
+    from run_v12_pareto_arena_and_gpu_train_fp32 import (  # noqa: E402
+        MarsTitanV12ParetoApexNet,
+        _eval_v12_split,
+        _extract_macro,
+    )
 
-from mars_titan.models.mmarrs.dfl_net_sharpe_loss_v12_7 import (  # noqa: E402
-    DecisionFocusedNetSharpeLoss,
-    _pad_portfolio_state,
-    _turnover_with_sorted,
-)
+    from mars_titan.models.mmarrs.dfl_net_sharpe_loss_v12_7 import (  # noqa: E402
+        DecisionFocusedNetSharpeLoss,
+        _pad_portfolio_state,
+        _turnover_with_sorted,
+    )
+finally:
+    sys.path[:] = _ORIG_SYS_PATH
+    del _ORIG_SYS_PATH
 from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (  # noqa: E402
     AdaptiveConvergenceConfig,
     AdaptiveLearningConvergenceController,
@@ -389,7 +394,11 @@ def _forward_dfl_window_with_carry(
             w_prev, aid_prev, aid_prev_s, w_prev_s = w_drift, aid_eff, aid_c_s, w_drift_s
             has_prev = sess_ok
         else:
-            assert aid_prev is not None and aid_prev_s is not None and w_prev_s is not None
+            if not (aid_prev is not None and aid_prev_s is not None and w_prev_s is not None):
+                raise RuntimeError(
+                    "Invariant violation: aid_prev is not None and aid_prev_s is not None and "
+                    "w_prev_s is not None"
+                )
             n_max = max(int(w_drift.shape[0]), int(w_prev.shape[0]))
             wc_p, ac_p, acs_p, wcs_p = _pad_portfolio_state(
                 w_drift, aid_eff, aid_c_s, w_drift_s, n_max
@@ -900,9 +909,23 @@ def _train_dfl_model(
     for d_mk in (ckpt_p.parent, rec_p.parent, tel_p.parent):
         d_mk.mkdir(parents=True, exist_ok=True)
 
-    # Load and seal splits BEFORE checking cached receipt so split + scaler fingerprints match!
+    # F-18: Seal caller-supplied splits first (fast in-memory check), then enforce pre-2024
+    # holdout firewall on any pre-existing NPZ (canonical arm_tag AND raw dataset_arm alias)
+    # BEFORE triggering disk split loading (`load_v13_splits` / `_load_full_unreduced_splits`).
     if splits is not None:
         assert_splits_strictly_pre_2024(splits)
+    for _cand_arm in dict.fromkeys((arm_tag, str(dataset_arm))):
+        _cand_rid = f"v12_7__DFL_SHARPE_{arch}__{market}__{_cand_arm}__s{seed}"
+        for _cand_npz in (
+            out_dir / "npz" / market / f"{_cand_rid}.npz",
+            out_dir / "npz" / market / f"{_cand_rid}__posttrain_aligned.npz",
+        ):
+            if _cand_npz.is_file():
+                assert_npz_strictly_pre_2024(_cand_npz)
+
+    # Load and seal splits BEFORE checking cached receipt so split + scaler fingerprints match!
+    if splits is not None:
+        pass
     elif data_root is not None:
         from mars_titan.data.dataset_v13 import build_block_transforms, load_v13_splits
 

@@ -149,9 +149,7 @@ def _make_full_5mod_batch(
     n_h = len(getattr(cfg, "horizons", DEFAULT_HORIZONS))
 
     aids = (
-        asset_ids
-        if asset_ids is not None
-        else torch.arange(100, 100 + n_assets, dtype=torch.long)
+        asset_ids if asset_ids is not None else torch.arange(100, 100 + n_assets, dtype=torch.long)
     )
     mask = torch.ones((n_assets, 5), dtype=torch.bool)
     if n_assets >= 4:
@@ -583,9 +581,7 @@ def test_ghrr_and_clifford_algebraic_invariants_gradcheck_and_fp32_bf16_parity()
         (mod(x32_req, c32)[0] * w_probe).sum().backward()
         assert x32_req.grad is not None
         _, g_exact_64 = _finite_diff_grad_check(
-            lambda t, m64=mod64_ref, c64=c64_ref, wp64=wp64_ref: (
-                m64(t, c64)[0] * wp64
-            ).sum(),
+            lambda t, m64=mod64_ref, c64=c64_ref, wp64=wp64_ref: (m64(t, c64)[0] * wp64).sum(),
             x32.double(),
             eps=1e-6,
         )
@@ -606,27 +602,12 @@ def test_ghrr_and_clifford_algebraic_invariants_gradcheck_and_fp32_bf16_parity()
             amp_err = float((pr.grad - pa.grad).abs().max().item())
             assert amp_err < 1e-5, f"{name} BF16 AMP grad mismatch on {pn}: {amp_err:.2e}"
 
-        # Direct BF16 input tensors with BF16-quantized upstream grad (isolates internal algebra!)
+        # Direct BF16 input tensors MUST fail closed under strict IEEE FP32 policy (#1934)
         x_bf = x32.to(dtype=torch.bfloat16)
         c_bf = c32.to(dtype=torch.bfloat16)
-        w_bf_q = w_probe.to(dtype=torch.bfloat16)
-        mod_ref = copy.deepcopy(mod)
         mod_bf = copy.deepcopy(mod)
-
-        out_ref, _ = mod_ref(x_bf.float(), c_bf.float())
-        (out_ref * w_bf_q.float()).sum().backward()
-
-        out_bf, _ = mod_bf(x_bf, c_bf)
-        out_bf.backward(w_bf_q)
-
-        fwd_err = float((out_bf.float() - out_ref.to(torch.bfloat16).float()).abs().max().item())
-        assert fwd_err < 1e-4, f"{name} BF16 fwd parity error={fwd_err:.2e}"
-        for (pn, pr), (_, pb) in zip(
-            mod_ref.named_parameters(), mod_bf.named_parameters(), strict=True
-        ):
-            assert pr.grad is not None and pb.grad is not None
-            p_err = float((pr.grad - pb.grad).abs().max().item())
-            assert p_err < 1e-4, f"{name} BF16 master param grad mismatch on {pn}: {p_err:.2e}"
+        with pytest.raises(TypeError, match=r"STRICT_FP32_POLICY_VIOLATION \(#1934\)"):
+            mod_bf(x_bf, c_bf)
 
 
 def test_f2_adapters_edge_cases_bias_update_and_reversible_attach() -> None:
@@ -653,9 +634,7 @@ def test_f2_adapters_edge_cases_bias_update_and_reversible_attach() -> None:
 
     # Reversible attach on real F2 (`nb_v2_fhrr_lgn_pi`) for both 'ghrr' and 'clifford'
     for kind in ("ghrr", "clifford"):
-        model = build_family_model(
-            "nb_v2_fhrr_lgn_pi", family="holographic_brain", hidden_dim=32
-        )
+        model = build_family_model("nb_v2_fhrr_lgn_pi", family="holographic_brain", hidden_dim=32)
         batch = _make_full_5mod_batch(16, seed=19, model=model)
         model.eval()
         with torch.no_grad():
@@ -1066,9 +1045,7 @@ def test_f4_cognitive_tools_v3_edge_cases_and_reversible_attach() -> None:
         if param.requires_grad:
             assert param.grad is not None, f"Dead param (grad=None) in F4 expansion: {pname}"
             assert torch.isfinite(param.grad).all(), f"Non-finite grad in F4 expansion: {pname}"
-            assert float(param.grad.abs().max().item()) > 0.0, (
-                f"Zero grad in F4 expansion: {pname}"
-            )
+            assert float(param.grad.abs().max().item()) > 0.0, f"Zero grad in F4 expansion: {pname}"
     handle_active.detach()
 
 
@@ -1354,9 +1331,7 @@ def test_f4_attach_step_matured_updates_advantage_prior_train_only_zero_syncs() 
     model.eval()
     with torch.no_grad(), _forbid_runtime_host_syncs() as dm_ev:
         out_ev = model(batch1)
-        model.step_matured(
-            out_ev["state"], matured_batch=batch1, matured_targets=batch1["targets"]
-        )
+        model.step_matured(out_ev["state"], matured_batch=batch1, matured_targets=batch1["targets"])
     assert dm_ev.violations == [], f"F4 eval step_matured sync violations: {dm_ev.violations}"
     delta_eval_0 = float((router.advantage_prior_bias.detach() - b0).abs().sum().item())
     assert delta_eval_0 == 0.0, f"advantage_prior_bias mutated during eval: delta_L1={delta_eval_0}"
@@ -1382,9 +1357,7 @@ def test_f4_attach_step_matured_updates_advantage_prior_train_only_zero_syncs() 
             out_ev2["state"], matured_batch=batch2, matured_targets=batch2["targets"]
         )
     assert dm_ev2.violations == []
-    delta_eval_1 = float(
-        (router.advantage_prior_bias.detach() - b_after_train).abs().sum().item()
-    )
+    delta_eval_1 = float((router.advantage_prior_bias.detach() - b_after_train).abs().sum().item())
     assert delta_eval_1 == 0.0, f"advantage_prior_bias mutated in post-train eval: {delta_eval_1}"
 
     handle.detach()

@@ -83,6 +83,8 @@ __all__ = [
     "MarsTitanOmni5FamilyApex",
     "Omni5FamilyConfig",
     "build_omni_5family_apex",
+    "exact_discrete_crps_oq_fp64",
+    "sqf_linear_crps_fp64",
 ]
 
 OMNI_VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
@@ -125,6 +127,13 @@ class Omni5FamilyConfig:
     sv_rank: int = 16
     gauge_rank: int = 12
     birkhoff_sinkhorn_iters: int = 6
+
+    # Opt-in V15 Wave-2 upgrades (default False => exact 0.000e+00 legacy parity!)
+    use_softplus_quantile_cumsum: bool = False
+    use_peri_ln_router: bool = False
+    use_decoupled_router_v3: bool = False
+    router_v3_top_k: int = 2
+    router_v3_bias_lr: float = 1e-3
 
     # F4 Sparse Cognitive Router + InterLoop v2+ (Chapter 14: max_loops <= 3)
     n_specialists: int = 6
@@ -525,7 +534,10 @@ class _OmniContinuumMemoryBank(nn.Module):
                 # Delta-rule write: Delta = K^T (V - K W) / denom (with V15 KillSwitch TTT brake!)
                 is_scalar_ctrl = False
                 if v15_ks_active:
-                    assert lr_t is not None and ks_sig is not None
+                    if not (lr_t is not None and ks_sig is not None):
+                        raise RuntimeError(
+                            "Invariant violation: lr_t is not None and ks_sig is not None"
+                        )
                     is_scalar_ctrl = (
                         lr_t.ndim == 0
                         and not (isinstance(eff_ts, Tensor) and eff_ts.ndim >= 1)
@@ -550,7 +562,10 @@ class _OmniContinuumMemoryBank(nn.Module):
                 )
                 k_d_vec = k_d
                 if v15_ks_active and not is_scalar_ctrl:
-                    assert lr_t is not None and ks_sig is not None
+                    if not (lr_t is not None and ks_sig is not None):
+                        raise RuntimeError(
+                            "Invariant violation: lr_t is not None and ks_sig is not None"
+                        )
                     lr_row = lr_t.reshape(-1, 1) if lr_t.ndim == 1 else lr_t
                     k_d_vec = k_d * lr_row
                     dmp = ks_sig.miras_yaad_damping_scale
@@ -575,9 +590,17 @@ class _OmniContinuumMemoryBank(nn.Module):
                     pred_v = torch.matmul(k_norm.detach().to(dtype=torch.float32), buf)
                     err_v = (v_d - pred_v).clamp(-5.0, 5.0)
                     if v15_ks_active:
-                        assert lr_t is not None and all_frozen is not None and ks_sig is not None
+                        if not (lr_t is not None and all_frozen is not None and ks_sig is not None):
+                            raise RuntimeError(
+                                "Invariant violation: lr_t is not None and all_frozen is not None "
+                                "and ks_sig is not None"
+                            )
                         if is_scalar_ctrl:
-                            assert lr_base_t is not None and mom_zero_t is not None
+                            if not (lr_base_t is not None and mom_zero_t is not None):
+                                raise RuntimeError(
+                                    "Invariant violation: lr_base_t is not None and mom_zero_t is "
+                                    "not None"
+                                )
                             delta = torch.matmul(k_d.transpose(0, 1), err_v) / denom
                             eff_lr, _, eff_delta = v15_coupling.modulate_ttt_write(
                                 lr_base_t,
@@ -634,7 +657,8 @@ class _OmniContinuumMemoryBank(nn.Module):
                         updated = self._clip_frob(decay * buf + self.write_lr * delta)
                     buf.copy_(updated)
                 if v15_ks_active:
-                    assert all_frozen is not None
+                    if not (all_frozen is not None):
+                        raise RuntimeError("Invariant violation: all_frozen is not None")
                     self.mem_step_traces.add_((~all_frozen).to(dtype=self.mem_step_traces.dtype))
                 else:
                     self.mem_step_traces.add_(1.0)
@@ -663,6 +687,10 @@ class _OmniCognitiveSpecialistRouter(nn.Module):
         self.n_specialists = e
         self.bottleneck = b
         self.eps = float(cfg.eps)
+        self.use_peri_ln = bool(getattr(cfg, "use_peri_ln_router", False))
+        self.use_decoupled_v3 = bool(getattr(cfg, "use_decoupled_router_v3", False))
+        self.v3_top_k = max(1, min(int(getattr(cfg, "router_v3_top_k", 2)), e))
+        self.v3_bias_lr = float(getattr(cfg, "router_v3_bias_lr", 1e-3))
 
         self.in_norm = _RMSNormFP32(d, eps=self.eps)
         self.router_gate = nn.Linear(d, e, bias=True)
@@ -670,6 +698,18 @@ class _OmniCognitiveSpecialistRouter(nn.Module):
         self.spec_w1 = nn.Parameter(torch.empty(e, d, b))
         self.spec_w2 = nn.Parameter(torch.empty(e, b, d))
         self.out_norm = _RMSNormFP32(d, eps=self.eps)
+        if self.use_decoupled_v3:
+            # U-09: Always-on shared SwiGLU expert with Single-Zero W_down = 0 + decoupled bias
+            self.shared_w_gate: nn.Linear | None = nn.Linear(d, b, bias=False)
+            self.shared_w_up: nn.Linear | None = nn.Linear(d, b, bias=False)
+            self.shared_w_down: nn.Linear | None = nn.Linear(b, d, bias=False)
+            nn.init.zeros_(self.shared_w_down.weight)
+            self.register_buffer("router_balance_bias", torch.zeros(e, dtype=torch.float32))
+        else:
+            self.shared_w_gate = None
+            self.shared_w_up = None
+            self.shared_w_down = None
+            self.register_buffer("router_balance_bias", None)
         self._reset_parameters()
 
     def _reset_parameters(self) -> None:
@@ -702,17 +742,6 @@ class _OmniCognitiveSpecialistRouter(nn.Module):
             self.router_gate.weight.to(device=dev, dtype=dt),
             self.router_gate.bias.to(device=dev, dtype=dt),
         )
-        # Sharpened soft sparse routing (smooth everywhere for FP64 gradcheck, zero Dynamo breaks!)
-        weights = F.softmax(logits * 1.5, dim=-1)  # [N, E]
-        # Batched specialist evaluation: [N, E, B] -> [N, E, D]
-        w1 = self.spec_w1.to(device=dev, dtype=dt)
-        w2 = self.spec_w2.to(device=dev, dtype=dt)
-        hid = F.silu(torch.einsum("nd,edb->neb", hn, w1))
-        spec_out = torch.einsum("neb,ebd->ned", hid, w2)
-        routed = (spec_out * weights.unsqueeze(-1)).sum(dim=1)  # [N, D]
-        h_cog = self.out_norm(h + routed)
-
-        # Load-balancing penalty encouraging uniform specialist utilization across valid assets
         if valid_mask is None:
             wf = torch.isfinite(h).all(dim=-1).to(dtype=dt).unsqueeze(-1)
         else:
@@ -722,6 +751,57 @@ class _OmniCognitiveSpecialistRouter(nn.Module):
                 if vm.dtype == torch.bool
                 else (torch.isfinite(vm) & (vm > 0.5)).to(dtype=dt)
             ).unsqueeze(-1)
+
+        if self.use_decoupled_v3 and self.router_balance_bias is not None:
+            # U-09: Decoupled DeepSeek-V3 aux-loss-free sigmoid routing + centered sigmoid z-loss
+            aff = torch.sigmoid(logits)
+            sel = aff.detach() + self.router_balance_bias.detach().to(
+                device=dev, dtype=dt
+            ).unsqueeze(0)
+            _, top_idx = torch.topk(sel, k=self.v3_top_k, dim=-1)
+            mask_k = torch.zeros_like(aff).scatter_(1, top_idx, 1.0)
+            weights = (aff * mask_k) / (aff * mask_k).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            w1 = self.spec_w1.to(device=dev, dtype=dt)
+            w2 = self.spec_w2.to(device=dev, dtype=dt)
+            hid = F.silu(torch.einsum("nd,edb->neb", hn, w1))
+            spec_out = torch.einsum("neb,ebd->ned", hid, w2)
+            routed = (spec_out * weights.unsqueeze(-1)).sum(dim=1)
+            if (
+                self.shared_w_gate is not None
+                and self.shared_w_up is not None
+                and self.shared_w_down is not None
+            ):
+                s_h = F.silu(self.shared_w_gate(hn)) * self.shared_w_up(hn)
+                routed = routed + self.shared_w_down(s_h).to(dtype=dt)
+            h_cog = (h + self.out_norm(routed)) if self.use_peri_ln else self.out_norm(h + routed)
+            bal_loss = 1e-3 * logits.square().mean()
+            if self.training and not bool(
+                getattr(torch.utils.checkpoint, "_is_recomputing", False)
+            ):
+                with torch.no_grad():
+                    load_raw = (mask_k * wf).sum(dim=0)
+                    lsum = load_raw.sum()
+                    has_v = (lsum > 0.5).to(dtype=torch.float32)
+                    load_p = (load_raw / lsum.clamp_min(1.0)).to(dtype=torch.float32)
+                    target = 1.0 / float(self.n_specialists)
+                    self.router_balance_bias.add_(
+                        (self.v3_bias_lr * has_v) * torch.sign(target - load_p)
+                    )
+                    self.router_balance_bias.sub_(self.router_balance_bias.mean()).clamp_(-1.5, 1.5)
+            return h_cog, weights, bal_loss
+
+        # Sharpened soft sparse routing (smooth everywhere for FP64 gradcheck, zero Dynamo breaks!)
+        weights = F.softmax(logits * 1.5, dim=-1)  # [N, E]
+        # Batched specialist evaluation: [N, E, B] -> [N, E, D]
+        w1 = self.spec_w1.to(device=dev, dtype=dt)
+        w2 = self.spec_w2.to(device=dev, dtype=dt)
+        hid = F.silu(torch.einsum("nd,edb->neb", hn, w1))
+        spec_out = torch.einsum("neb,ebd->ned", hid, w2)
+        routed = (spec_out * weights.unsqueeze(-1)).sum(dim=1)  # [N, D]
+        # U-11: Opt-in Peri-LN preserves clean identity shortcut h + Norm_post(routed)
+        h_cog = (h + self.out_norm(routed)) if self.use_peri_ln else self.out_norm(h + routed)
+
+        # Load-balancing penalty encouraging uniform specialist utilization across valid assets
         mean_w = (weights * wf).sum(dim=0) / wf.sum().clamp_min(1.0)
         bal_loss = (mean_w - (1.0 / float(self.n_specialists))).square().sum() * float(
             self.n_specialists
@@ -1356,7 +1436,23 @@ class MarsTitanOmni5FamilyApex(nn.Module):
                     self.quantile_head.weight.to(device=dev, dtype=dt),
                     self.quantile_head.bias.to(device=dev, dtype=dt),
                 ).view(n_assets, self.n_horizons, self.n_quantiles)
-                quantiles = torch.cummax(cal_pred.unsqueeze(-1) + 0.25 * q_raw, dim=-1).values
+                if bool(getattr(self.config, "use_softplus_quantile_cumsum", False)):
+                    # U-07: Strictly ordered softplus-cumsum quantiles (0 extra params, live grad on
+                    # all Q!)
+                    n_lo = self.n_quantiles // 2
+                    n_hi = self.n_quantiles - 1 - n_lo
+                    q_med = cal_pred + 0.05 * q_raw[..., 0]
+                    d_lo = F.softplus(q_raw[..., 1 : 1 + n_lo]) * 0.02 + 1e-4
+                    d_hi = F.softplus(q_raw[..., 1 + n_lo : 1 + n_lo + n_hi]) * 0.02 + 1e-4
+                    parts_q: list[Tensor] = []
+                    if n_lo > 0:
+                        parts_q.append(q_med.unsqueeze(-1) - torch.cumsum(d_lo, dim=-1).flip(-1))
+                    parts_q.append(q_med.unsqueeze(-1))
+                    if n_hi > 0:
+                        parts_q.append(q_med.unsqueeze(-1) + torch.cumsum(d_hi, dim=-1))
+                    quantiles = torch.cat(parts_q, dim=-1)
+                else:
+                    quantiles = torch.cummax(cal_pred.unsqueeze(-1) + 0.25 * q_raw, dim=-1).values
             tb_logits = F.linear(
                 h_out_n,
                 self.tb_head.weight.to(device=dev, dtype=dt),
@@ -1618,6 +1714,217 @@ class MarsTitanOmni5FamilyApex(nn.Module):
             v15_factors=_vf,
             v15_factor_mask=kwargs.get("v15_factor_mask"),
         )
+
+
+def _crps_host_validation_allowed(q: Tensor) -> bool:
+    """Pass-5 P2-1: eager host-side ValueError only on plain CPU (no dispatch mode, no compile).
+
+    On CUDA, under ``torch.compile`` or under any ``TorchDispatchMode`` (e.g. the zero-sync
+    guard) the monotonic/NaN check is enforced purely on-device by NaN-poisoning the CRPS output
+    (``0`` host syncs, still fail-closed).
+    """
+    if q.device.type != "cpu" or torch.compiler.is_compiling():
+        return False
+    return int(torch._C._len_torch_dispatch_stack()) == 0
+
+
+def exact_discrete_crps_oq_fp64(
+    quantiles: Tensor,
+    masses: Tensor,
+    target: Tensor,
+    *,
+    sort_quantiles: bool = False,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Exact ``O(Q)`` discrete CRPS in ``FP64`` matching ``O(Q^2)`` Gneiting-Raftery to ``<1e-14``.
+
+    Computes ``integral_{-inf}^{inf} (F(x) - 1[x >= y])^2 dx`` for a discrete law placing
+    non-negative probability masses ``masses`` (normalized to sum to 1 along ``dim=-1``) at
+    non-decreasing knots ``quantiles[..., 0] <= ... <= quantiles[..., Q-1]``.
+
+    Args:
+        quantiles: ``[..., Q]`` ordered quantile support points (strict FP32/FP64).
+        masses: ``[..., Q]`` or ``[Q]`` non-negative probability weights.
+        target: ``[...]`` realized scalar target (same leading shape as ``quantiles[..., 0]``).
+        sort_quantiles: If ``True``, sort ``quantiles`` (and permute ``masses``) along ``dim=-1``.
+        eps: Positive floor for normalizing ``masses``.
+
+    Returns:
+        ``[...]`` per-element exact CRPS tensor in ``FP64`` (differentiable w.r.t.
+        both ``quantiles`` and ``masses``).
+    """
+    if (
+        quantiles.dtype not in (torch.float32, torch.float64)
+        or masses.dtype not in (torch.float32, torch.float64)
+        or target.dtype not in (torch.float32, torch.float64)
+    ):
+        raise TypeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): exact_discrete_crps_oq_fp64 rejects "
+            f"forbidden dtypes ({quantiles.dtype}, {masses.dtype}, {target.dtype})"
+        )
+    if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+        raise RuntimeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in "
+            "exact_discrete_crps_oq_fp64"
+        )
+    if quantiles.ndim < 1 or quantiles.shape[-1] < 1:
+        raise ValueError(f"quantiles must have shape [..., Q>=1]; got {tuple(quantiles.shape)}")
+    with _no_autocast(quantiles.device):
+        q = quantiles.to(dtype=torch.float64)
+        m = masses.to(device=q.device, dtype=torch.float64).expand_as(q).clamp_min(0.0)
+        y = target.to(device=q.device, dtype=torch.float64)
+        if y.shape != q.shape[:-1]:
+            raise ValueError(
+                f"target shape {tuple(y.shape)} must match quantiles[..., 0] {tuple(q.shape[:-1])}"
+            )
+        mono_ok: Tensor | None = None
+        if sort_quantiles and q.shape[-1] > 1:
+            q, order = torch.sort(q, dim=-1)
+            m = torch.gather(m, dim=-1, index=order)
+        elif q.shape[-1] > 1:
+            # `>=` is False on NaN, so NaN-masked inversions can never bypass the check.
+            mono_ok = (q[..., 1:] >= q[..., :-1]).all(dim=-1)
+            if _crps_host_validation_allowed(q) and not bool(mono_ok.all()):
+                raise ValueError(
+                    "exact_discrete_crps_oq_fp64 requires monotonically non-decreasing "
+                    "(non-NaN) quantiles when sort_quantiles=False"
+                )
+        m_sum = m.sum(dim=-1, keepdim=True).clamp_min(float(eps))
+        p = m / m_sum
+        q_cnt = int(q.shape[-1])
+        d_k = q - y.unsqueeze(-1)
+        f_hi = torch.cumsum(p, dim=-1)
+        f_lo = f_hi - p
+        f_mid = f_lo + 0.5 * p
+        if q_cnt > 1:
+            # P1-2 / #2695 P1-4: O(Q) live tie-block midpoint propagation (NO .detach() on
+            # f_lo/f_hi!) so BOTH dCRPS/dq AND dCRPS/dmasses match exact O(Q^2) Gneiting-Raftery
+            # to <=1e-15 even on collapsed quantiles (e.g. q=[0]*5 => dCRPS/dm == [0]*5).
+            q_det = q.detach()
+            fl_cols: list[Tensor] = [f_lo[..., 0]]
+            for k in range(1, q_cnt):
+                fl_cols.append(
+                    torch.where(q_det[..., k] == q_det[..., k - 1], fl_cols[-1], f_lo[..., k])
+                )
+            f_tie_lo = torch.stack(fl_cols, dim=-1)
+            fh_cols: list[Tensor] = [f_hi[..., q_cnt - 1]]
+            for k in range(q_cnt - 2, -1, -1):
+                fh_cols.append(
+                    torch.where(q_det[..., k] == q_det[..., k + 1], fh_cols[-1], f_hi[..., k])
+                )
+            fh_cols.reverse()
+            f_tie_hi = torch.stack(fh_cols, dim=-1)
+            eff_f = 0.5 * (f_tie_lo + f_tie_hi)
+        else:
+            eff_f = f_mid
+        crps_oq = (p * (d_k.abs() - d_k * (2.0 * eff_f - 1.0))).sum(dim=-1)
+        if mono_ok is not None:
+            crps_oq = torch.where(mono_ok, crps_oq, crps_oq.new_full((), float("nan")))
+        return crps_oq
+
+
+def sqf_linear_crps_fp64(
+    quantiles: Tensor,
+    taus: Tensor,
+    target: Tensor,
+    *,
+    sort_quantiles: bool = False,
+) -> Tensor:
+    """Exact ``O(Q)`` piecewise-linear spline quantile CRPS (U-07) in ``FP64``.
+
+    Integrates ``(F(x) - 1[x >= y])^2`` analytically where ``F`` interpolates linearly
+    between ``(quantiles[..., k], taus[..., k])`` on ``[q_0, q_{Q-1}]``, with ``F(x)=0``
+    for ``x < q_0`` and ``F(x)=1`` for ``x > q_{Q-1}]``. Distributes tie-block knot
+    subgradients symmetrically by trapezoidal spline mass so collapsed quantiles never starve.
+    """
+    if (
+        quantiles.dtype not in (torch.float32, torch.float64)
+        or taus.dtype not in (torch.float32, torch.float64)
+        or target.dtype not in (torch.float32, torch.float64)
+    ):
+        raise TypeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): sqf_linear_crps_fp64 rejects "
+            f"forbidden dtypes ({quantiles.dtype}, {taus.dtype}, {target.dtype})"
+        )
+    if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+        raise RuntimeError(
+            "STRICT_FP32_POLICY_VIOLATION (#1934): active autocast forbidden in "
+            "sqf_linear_crps_fp64"
+        )
+    if quantiles.ndim < 1 or quantiles.shape[-1] < 1:
+        raise ValueError(f"quantiles must have shape [..., Q>=1]; got {tuple(quantiles.shape)}")
+    with _no_autocast(quantiles.device):
+        q = quantiles.to(dtype=torch.float64)
+        t = taus.to(device=q.device, dtype=torch.float64).expand_as(q).clamp(0.0, 1.0)
+        y = target.to(device=q.device, dtype=torch.float64)
+        if y.shape != q.shape[:-1]:
+            raise ValueError(
+                f"target shape {tuple(y.shape)} must match quantiles[..., 0] {tuple(q.shape[:-1])}"
+            )
+        sqf_mono_ok: Tensor | None = None
+        if sort_quantiles and q.shape[-1] > 1:
+            q, order = torch.sort(q, dim=-1)
+            t = torch.gather(t, dim=-1, index=order)
+        elif q.shape[-1] > 1:
+            sqf_mono_ok = (q[..., 1:] >= q[..., :-1]).all(dim=-1)
+            if _crps_host_validation_allowed(q) and not bool(sqf_mono_ok.all()):
+                raise ValueError(
+                    "sqf_linear_crps_fp64 requires monotonically non-decreasing "
+                    "(non-NaN) quantiles when sort_quantiles=False"
+                )
+        q_cnt = int(q.shape[-1])
+        if q_cnt == 1:
+            return (q[..., 0] - y).clamp_min(0.0) + (y - q[..., -1]).clamp_min(0.0)
+        # Trapezoidal spline knot weights (strictly positive floor 1e-6/Q, summing to 1)
+        t_det = t.detach()
+        m_cols: list[Tensor] = [t_det[..., 0] + 0.5 * (t_det[..., 1] - t_det[..., 0])]
+        for k in range(1, q_cnt - 1):
+            m_cols.append(0.5 * (t_det[..., k + 1] - t_det[..., k - 1]))
+        m_cols.append((1.0 - t_det[..., -1]) + 0.5 * (t_det[..., -1] - t_det[..., -2]))
+        m_trap = torch.stack(m_cols, dim=-1).clamp_min(1e-6 / float(q_cnt))
+        m_trap = m_trap / m_trap.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        # Pool tied knots in O(Q) using m_trap so collapsed tie-blocks share boundary grads
+        # with exact 0.0 forward diff and exact 0.0 grad diff on strictly increasing knots.
+        q_det = q.detach()
+        mq = m_trap * q
+        sum_mq_l: list[Tensor] = [mq[..., 0]]
+        sum_m_l: list[Tensor] = [m_trap[..., 0]]
+        for k in range(1, q_cnt):
+            same_p = q_det[..., k] == q_det[..., k - 1]
+            sum_mq_l.append(torch.where(same_p, sum_mq_l[-1] + mq[..., k], mq[..., k]))
+            sum_m_l.append(torch.where(same_p, sum_m_l[-1] + m_trap[..., k], m_trap[..., k]))
+        tot_mq_cols: list[Tensor] = [sum_mq_l[-1]]
+        tot_m_cols: list[Tensor] = [sum_m_l[-1]]
+        for k in range(q_cnt - 2, -1, -1):
+            same_n = q_det[..., k] == q_det[..., k + 1]
+            tot_mq_cols.append(torch.where(same_n, tot_mq_cols[-1], sum_mq_l[k]))
+            tot_m_cols.append(torch.where(same_n, tot_m_cols[-1], sum_m_l[k]))
+        tot_mq_cols.reverse()
+        tot_m_cols.reverse()
+        q_eff = torch.stack(tot_mq_cols, dim=-1) / torch.stack(tot_m_cols, dim=-1).clamp_min(1e-30)
+
+        tail_left = (q_eff[..., 0] - y).clamp_min(0.0)
+        tail_right = (y - q_eff[..., -1]).clamp_min(0.0)
+        q0 = q_eff[..., :-1]
+        q1 = q_eff[..., 1:]
+        t0 = t[..., :-1]
+        t1 = t[..., 1:]
+        dq = (q1 - q0).clamp_min(0.0)
+        y_exp = y.unsqueeze(-1)
+        y_c = torch.minimum(torch.maximum(y_exp, q0), q1)
+        l1 = (y_c - q0).clamp_min(0.0)
+        l2 = (q1 - y_c).clamp_min(0.0)
+        pos = dq > 0.0
+        u = torch.where(pos, l1 / dq.clamp_min(1e-30), torch.zeros_like(dq)).clamp(0.0, 1.0)
+        ty = t0 + u * (t1 - t0)
+        gy = ty - 1.0
+        g1 = t1 - 1.0
+        int_left = (l1 / 3.0) * (t0 * t0 + t0 * ty + ty * ty)
+        int_right = (l2 / 3.0) * (gy * gy + gy * g1 + g1 * g1)
+        crps_sqf = tail_left + (int_left + int_right).sum(dim=-1) + tail_right
+        if sqf_mono_ok is not None:
+            crps_sqf = torch.where(sqf_mono_ok, crps_sqf, crps_sqf.new_full((), float("nan")))
+        return crps_sqf
 
 
 def build_omni_5family_apex(

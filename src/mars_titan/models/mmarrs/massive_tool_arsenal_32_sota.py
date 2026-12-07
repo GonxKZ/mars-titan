@@ -45,7 +45,6 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
-import threading
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -749,9 +748,8 @@ class MassiveQuantToolArsenal32(nn.Module):
 
         raw_adv = ic_full - ic_loto
         adv_mean = raw_adv.mean()
-        adv_std = (
-            (raw_adv - adv_mean).square().mean().sqrt().clamp_min(max(float(adv_std_floor), 1e-6))
-        )
+        adv_floor = max(float(adv_std_floor), 1e-6)
+        adv_std = ((raw_adv - adv_mean).square().mean() + adv_floor * adv_floor).sqrt()
         grpo_adv = ((raw_adv - adv_mean) / adv_std).clamp(-3.0, 3.0)
 
         prev_bias = torch.where(
@@ -784,7 +782,9 @@ class MassiveQuantToolArsenal32(nn.Module):
         load_p = load_raw / load_sum.clamp_min(1.0)
         target = 1.0 / float(NUM_ARSENAL_TOOLS)
         step = float(self.config.balance_step) * has_v
-        self.router_balance_bias.add_(step * torch.sign(target - load_p)).clamp_(-2.0, 2.0)
+        # F-11: Zero-center router_balance_bias before clamping to eliminate +2.0 ceiling drift.
+        self.router_balance_bias.add_(step * torch.sign(target - load_p))
+        self.router_balance_bias.sub_(self.router_balance_bias.mean()).clamp_(-2.0, 2.0)
         ema_new = 0.95 * self.tool_usage_ema + 0.05 * load_p
         self.tool_usage_ema.copy_(has_v * ema_new + (1.0 - has_v) * self.tool_usage_ema)
 
@@ -896,7 +896,10 @@ class MassiveQuantToolArsenal32(nn.Module):
 
             inertia_state_out: dict[str, Tensor] | None = None
             if self.use_domain_inertia:
-                assert self.domain_inertia_gate_logit is not None
+                if not (self.domain_inertia_gate_logit is not None):
+                    raise RuntimeError(
+                        "Invariant violation: self.domain_inertia_gate_logit is not None"
+                    )
                 prev_dom_ema_raw = (
                     self.domain_logit_ema_traces.detach().clone().to(device=dev, dtype=cd)
                 )
@@ -946,7 +949,12 @@ class MassiveQuantToolArsenal32(nn.Module):
                 )
                 next_dom_ema = torch.where(upd_dom, ema_cand, prev_dom_ema)
                 next_dom_init = torch.where(upd_dom, torch.ones_like(dom_inited), dom_inited)
-                if update_domain_inertia:
+                # F-11: Skip in-place EMA buffer mutation during checkpoint recomputation
+                _in_ckpt_recompute = (not torch.compiler.is_compiling()) and bool(
+                    torch.is_anomaly_enabled()
+                    or getattr(torch.utils.checkpoint, "_is_recomputing", False)
+                )
+                if update_domain_inertia and not _in_ckpt_recompute:
                     with torch.no_grad():
                         self.domain_logit_ema_traces.copy_(
                             next_dom_ema.to(
@@ -999,7 +1007,11 @@ class MassiveQuantToolArsenal32(nn.Module):
             top_logits = torch.gather(tool_logits, 1, top_idx)  # [N, K]
             w_top = F.softmax(top_logits, dim=-1)  # [N, K]
 
-            if update_balance_bias:
+            _in_ckpt_recompute_b = (not torch.compiler.is_compiling()) and bool(
+                torch.is_anomaly_enabled()
+                or getattr(torch.utils.checkpoint, "_is_recomputing", False)
+            )
+            if update_balance_bias and self.training and not _in_ckpt_recompute_b:
                 self._update_balance_bias(top_idx.detach(), w_row.detach())
 
             # Dense soft weights [N, 32] (for sparse scatter telemetry & tiny step-0 grad bridge)
@@ -1051,8 +1063,10 @@ class MassiveQuantToolArsenal32(nn.Module):
             ep_delta = cons_diag["epistemic_logvar_delta"].to(dtype=cd)
             ep_var = cons_diag["tool_epistemic_var"].to(dtype=cd)
 
-            # Tiny dense bank bridge (0.02 weight) keeps 100% of 32 tool gains live on step 0
-            dense_gain_bridge = 0.02 * (p_dense @ g_bank) * h_n
+            # F-11: Modulate dense bridge through mean(u_all) so unselected (32 - top_k) tools
+            # also receive live input-projection gradients (tool_basis_in/sig_emb/bias_in).
+            u_gate = 1.0 + 0.25 * torch.tanh(u_all.mean(dim=-1))  # [N, 32]
+            dense_gain_bridge = 0.02 * ((p_dense * u_gate) @ g_bank) * h_n
             # Epistemic confidence modulation cleanly couples epistemic calibration to h_arsenal
             ep_damp = 0.5 + 0.5 * torch.sigmoid(-0.25 * ep_delta.unsqueeze(-1))
             h_delta = (h_cons_c + dense_gain_bridge) * ep_damp
@@ -1108,6 +1122,37 @@ class Arsenal32AttachmentHandle:
         if not self._detached:
             self._detach_fn()
             self._detached = True
+
+
+def _unbind_arsenal32_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, bool]:
+    if getattr(bound_or_fn, "__self__", None) is owner:
+        return bound_or_fn.__func__, True
+    return bound_or_fn, False
+
+
+def _arsenal32_head_pre_hook(mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    if not inputs or not isinstance(inputs[0], Tensor):
+        return inputs
+    refs = getattr(mod, "_arsenal32_hook_refs", None)
+    if not isinstance(refs, list) or len(refs) < 2:
+        return inputs
+    arsenal_m, st_l = refs[0], refs[1]
+    h_in = inputs[0]
+    b_cur = st_l["batch"]
+    pa_cur = st_l["prev"]
+    v15_on = bool(st_l["v15"])
+    in_session = int(st_l["depth"]) > 0
+    a_res = arsenal_m(
+        h_in,
+        batch=b_cur,
+        prev_alpha=pa_cur,
+        update_balance_bias=True,
+        update_domain_inertia=(not in_session),
+        return_inertia_state=in_session,
+        v15_coupling_enabled=v15_on,
+    )
+    st_l["outs"].append(a_res)
+    return (a_res["h_arsenal"], *inputs[1:])
 
 
 def attach_massive_tool_arsenal_32_to_f4(
@@ -1167,15 +1212,9 @@ def attach_massive_tool_arsenal_32_to_f4(
         device=ref_p.device, dtype=_calc_dtype(ref_p.dtype)
     )
     model.massive_tool_arsenal_32 = arsenal  # type: ignore[attr-defined]
-
-    tls = threading.local()
-
-    def _tls_state() -> dict[str, Any]:
-        st_l: dict[str, Any] | None = getattr(tls, "state", None)
-        if st_l is None:
-            st_l = {"batch": None, "prev": None, "v15": False, "outs": [], "depth": 0}
-            tls.state = st_l
-        return st_l
+    ars_ctx: dict[str, Any] = {"batch": None, "prev": None, "v15": False, "outs": [], "depth": 0}
+    model._arsenal32_ctx = ars_ctx  # type: ignore[attr-defined]
+    head._arsenal32_hook_refs = [arsenal, ars_ctx]  # type: ignore[attr-defined]
 
     def _resolve_v15_on(kw: Mapping[str, Any]) -> bool:
         _vc = kw.get("v15_coupling")
@@ -1185,38 +1224,24 @@ def attach_massive_tool_arsenal_32_to_f4(
 
         return is_v15_coupling_active(_vc, kw.get("v15_context"))
 
-    def _head_pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-        if not inputs or not isinstance(inputs[0], Tensor):
-            return inputs
-        h_in = inputs[0]
-        st_l = _tls_state()
-        b_cur = st_l["batch"]
-        pa_cur = st_l["prev"]
-        v15_on = bool(st_l["v15"])
-        in_session = int(st_l["depth"]) > 0
-        a_res = arsenal(
-            h_in,
-            batch=b_cur,
-            prev_alpha=pa_cur,
-            update_balance_bias=True,
-            update_domain_inertia=(not in_session),
-            return_inertia_state=in_session,
-            v15_coupling_enabled=v15_on,
-        )
-        st_l["outs"].append(a_res)
-        return (a_res["h_arsenal"], *inputs[1:])
-
-    hook_handle = head.register_forward_pre_hook(_head_pre_hook)
+    hook_handle = head.register_forward_pre_hook(_arsenal32_head_pre_hook)
     orig_forward = model.forward
     orig_forward_session = getattr(model, "forward_session", None)
     orig_step_matured = getattr(model, "step_matured", None)
     had_reset_memory = hasattr(model, "reset_memory")
     orig_reset_memory = getattr(model, "reset_memory", None)
+    orig_fwd_fn, orig_fwd_bound = _unbind_arsenal32_method(model, orig_forward)
+    orig_fs_fn, orig_fs_bound = _unbind_arsenal32_method(model, orig_forward_session)
+    orig_sm_fn, orig_sm_bound = _unbind_arsenal32_method(model, orig_step_matured)
+    orig_rm_fn, orig_rm_bound = _unbind_arsenal32_method(model, orig_reset_memory)
 
     def _wrapped_reset_memory(self_m: nn.Module) -> None:
-        if callable(orig_reset_memory):
-            orig_reset_memory()
-        arsenal.reset_memory()
+        if callable(orig_rm_fn):
+            if orig_rm_bound:
+                orig_rm_fn(self_m)
+            else:
+                orig_rm_fn()
+        self_m.massive_tool_arsenal_32.reset_memory()  # type: ignore[union-attr]
 
     model.reset_memory = types.MethodType(_wrapped_reset_memory, model)  # type: ignore[method-assign]
 
@@ -1233,11 +1258,12 @@ def attach_massive_tool_arsenal_32_to_f4(
             s_obj if isinstance(s_obj, dict) else None
         )
 
-    def _finalize_out(out: Any, outs: list[dict[str, Tensor]]) -> Any:
+    def _finalize_out(self_m: nn.Module, out: Any, outs: list[dict[str, Tensor]]) -> Any:
+        arsenal_m = self_m.massive_tool_arsenal_32
         if outs:
             last = outs[-1]
-            if arsenal.use_domain_inertia:
-                arsenal.commit_domain_inertia(last)
+            if arsenal_m.use_domain_inertia:  # type: ignore[union-attr]
+                arsenal_m.commit_domain_inertia(last)  # type: ignore[union-attr]
         if isinstance(out, dict) and outs:
             last = outs[-1]
             out["arsenal32_router_z_loss"] = torch.stack([o["router_z_loss"] for o in outs]).mean()
@@ -1300,7 +1326,7 @@ def attach_massive_tool_arsenal_32_to_f4(
         return out
 
     def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-        st_l = _tls_state()
+        st_l = self_m._arsenal32_ctx  # type: ignore[attr-defined]
         is_outer = int(st_l["depth"]) == 0
         st_l["depth"] = int(st_l["depth"]) + 1
         if is_outer:
@@ -1318,8 +1344,12 @@ def attach_massive_tool_arsenal_32_to_f4(
             st_l["v15"] = _resolve_v15_on(kwargs)
             st_l["outs"] = []
         try:
-            out = orig_forward(*args, **kwargs)
-            return _finalize_out(out, st_l["outs"]) if is_outer else out
+            out = (
+                orig_fwd_fn(self_m, *args, **kwargs)
+                if orig_fwd_bound
+                else orig_fwd_fn(*args, **kwargs)
+            )
+            return _finalize_out(self_m, out, st_l["outs"]) if is_outer else out
         finally:
             st_l["depth"] = int(st_l["depth"]) - 1
             if is_outer:
@@ -1333,7 +1363,7 @@ def attach_massive_tool_arsenal_32_to_f4(
     if callable(orig_forward_session):
 
         def _wrapped_forward_session(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
-            st_l = _tls_state()
+            st_l = self_m._arsenal32_ctx  # type: ignore[attr-defined]
             is_outer = int(st_l["depth"]) == 0
             st_l["depth"] = int(st_l["depth"]) + 1
             if is_outer:
@@ -1351,8 +1381,12 @@ def attach_massive_tool_arsenal_32_to_f4(
                 st_l["v15"] = _resolve_v15_on(kwargs)
                 st_l["outs"] = []
             try:
-                out = orig_forward_session(*args, **kwargs)
-                return _finalize_out(out, st_l["outs"]) if is_outer else out
+                out = (
+                    orig_fs_fn(self_m, *args, **kwargs)
+                    if orig_fs_bound
+                    else orig_fs_fn(*args, **kwargs)
+                )
+                return _finalize_out(self_m, out, st_l["outs"]) if is_outer else out
             finally:
                 st_l["depth"] = int(st_l["depth"]) - 1
                 if is_outer:
@@ -1401,7 +1435,11 @@ def attach_massive_tool_arsenal_32_to_f4(
                     require_matured=eff_req,
                     adv_std_floor=grpo_kw.get("adv_std_floor", 0.005),
                 )
-            st_next = orig_step_matured(state, *args, **call_kw)
+            st_next = (
+                orig_sm_fn(self_m, state, *args, **call_kw)
+                if orig_sm_bound
+                else orig_sm_fn(state, *args, **call_kw)
+            )
             m_tgt = call_kw.get("matured_targets")
             if (
                 self_m.training
@@ -1412,7 +1450,7 @@ def attach_massive_tool_arsenal_32_to_f4(
                 y_1d = m_tgt[:, 0] if m_tgt.ndim >= 2 else m_tgt.reshape(-1)
                 ars_call_kw = dict(grpo_kw)
                 ars_call_kw["require_matured"] = eff_req
-                arsenal.update_grpo_loto_prior(
+                self_m.massive_tool_arsenal_32.update_grpo_loto_prior(  # type: ignore[union-attr]
                     state["last_arsenal32_spec_alphas"], y_1d, **ars_call_kw
                 )
             return st_next
@@ -1424,6 +1462,8 @@ def attach_massive_tool_arsenal_32_to_f4(
 
     def _detach() -> None:
         hook_handle.remove()
+        if hasattr(head, "_arsenal32_hook_refs"):
+            delattr(head, "_arsenal32_hook_refs")
         model.forward = orig_forward  # type: ignore[method-assign]
         if callable(orig_forward_session):
             model.forward_session = orig_forward_session  # type: ignore[method-assign]
@@ -1435,6 +1475,8 @@ def attach_massive_tool_arsenal_32_to_f4(
             delattr(model, "reset_memory")
         if hasattr(model, "massive_tool_arsenal_32"):
             delattr(model, "massive_tool_arsenal_32")
+        if hasattr(model, "_arsenal32_ctx"):
+            delattr(model, "_arsenal32_ctx")
         reg["f4_arsenal32"] = False
 
     return Arsenal32AttachmentHandle(

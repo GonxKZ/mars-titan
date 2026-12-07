@@ -26,6 +26,7 @@ Defense-in-depth guarantees:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum, StrEnum
@@ -396,7 +397,46 @@ def _init_default_cudnn_ieee() -> None:
         return
 
 
-_init_default_cudnn_ieee()
+# NOTE (F-08 / S1-P1-01 / P0-5): Never mutate global PyTorch precision knobs at import time!
+# Callers configure strict IEEE FP32 explicitly via ``enforce_strict_ieee_fp32_knobs()``.
+
+
+def _is_cuda_capturing(device: torch.device) -> bool:
+    """Return True iff ``device`` is CUDA and the current stream is capturing a CUDA Graph."""
+    return bool(
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _record_or_raise_device_flag(
+    bad_scalar_bool: Tensor,
+    message: str,
+    *,
+    out_err_flag: Tensor | None = None,
+    bit: int = 1,
+    check_finite: bool | None = None,
+) -> None:
+    """Zero-sync deferred CUDA error-flag accumulator (``F-14``); fail-closed on eager calls."""
+    if out_err_flag is not None:
+        if (
+            not isinstance(out_err_flag, Tensor)
+            or out_err_flag.dtype != torch.int32
+            or out_err_flag.numel() != 1
+        ):
+            raise TypeError("out_err_flag must be a 1-element torch.int32 Tensor")
+        flag_val = bad_scalar_bool.to(device=out_err_flag.device, dtype=torch.int32).reshape_as(
+            out_err_flag
+        )
+        out_err_flag.bitwise_or_(flag_val * int(bit))
+        return
+    if check_finite is False:
+        return
+    if check_finite is None and _is_cuda_capturing(bad_scalar_bool.device):
+        return
+    if bool(bad_scalar_bool.item()):
+        raise ValueError(message)
 
 
 def _check_strict_ieee_fp32_tensor_dtype(tensor: Tensor, label: str, caller: str) -> None:
@@ -570,7 +610,10 @@ def attach_strict_fp32_backward_guard(x: Tensor, caller: str = "V15") -> Tensor:
         and torch.is_grad_enabled()
     ):
         out = _StrictFP32BackwardGuardFn.apply(x, caller)
-        assert isinstance(out, Tensor)
+        if not isinstance(out, Tensor):
+            raise RuntimeError(
+                f"_StrictFP32BackwardGuardFn.apply returned unexpected type {type(out).__name__}"
+            )
         return out
     return x
 
@@ -1026,16 +1069,16 @@ def infer_era_presence_and_reason(
     )
 
     # Dataset_1926 explicit reinforcement: pre-1992 intraday & pre-2000 alt streams strictly -1
-    if dataset_era == DatasetEra.DATASET_1926:
-        assert not bool(
-            (
-                valid_mask
-                & (decision_ts_ns < INTRADAY_1992_START_TS_NS)
-                & (presence[..., INTRADAY_STREAM_IDX] != ERA_ABSENT_FLAG)
+    if dataset_era == DatasetEra.DATASET_1926 and not _is_cuda_capturing(dev):
+        bad_pre1992 = (
+            valid_mask
+            & (decision_ts_ns < INTRADAY_1992_START_TS_NS)
+            & (presence[..., INTRADAY_STREAM_IDX] != ERA_ABSENT_FLAG)
+        ).any()
+        if bool(bad_pre1992.item()):
+            raise RuntimeError(
+                "DATASET_1926 invariant violated: pre-1992 intraday stream must be ERA_ABSENT (-1)"
             )
-            .any()
-            .item()
-        )
     return presence, reason
 
 
@@ -1076,7 +1119,9 @@ def map_unified_6stream_to_canonical_8stream(
             f"presence_6 trailing stream count must be {len(UNIFIED_6_MODALITY_STREAMS)}, "
             f"got {int(p6_4d.shape[-1])}"
         )
-    if bool(((p6_4d < ERA_ABSENT_FLAG) | (p6_4d > FRESH_FLAG)).any().item()):
+    if not _is_cuda_capturing(dev) and bool(
+        ((p6_4d < ERA_ABSENT_FLAG) | (p6_4d > FRESH_FLAG)).any().item()
+    ):
         raise ValueError("presence_6 must contain only tri-state values in {-1, 0, +1}")
 
     b, t, n, _ = p6_4d.shape
@@ -1689,9 +1734,10 @@ class DatasetEraAdapter(nn.Module):
                 reason_4d=reason_4d,
             )
 
-        # Finite numeric invariants — ZERO silent NaN/Inf propagation!
+        # Finite numeric invariants — ZERO silent NaN/Inf propagation (zero-sync on graph capture!)
+        capturing = _is_cuda_capturing(feat_4d.device)
         finite_mask = torch.isfinite(feat_4d)
-        if not bool(finite_mask.all().item()):
+        if not capturing and not bool(finite_mask.all().item()):
             if self.config.reject_any_nonfinite:
                 n_bad = int((~finite_mask).sum().item())
                 raise ValueError(
@@ -1705,13 +1751,17 @@ class DatasetEraAdapter(nn.Module):
                 )
             # Replace non-finite values on padded slots BEFORE any differentiable op
             feat_4d = torch.where(finite_mask, feat_4d, torch.zeros_like(feat_4d))
+        elif capturing and not self.config.reject_any_nonfinite:
+            feat_4d = torch.where(finite_mask, feat_4d, torch.zeros_like(feat_4d))
 
         meta: dict[str, Any] = {
             "v15_schema_version": V15_FAMILIES_SCHEMA_VERSION,
             "dataset_era": self.dataset_era.value,
             "data_mode": self.data_mode.value,
-            "num_valid_entries": int(valid_mask.sum().item()),
-            "num_era_absent_slots": int((pres_4d == ERA_ABSENT_FLAG).sum().item()),
+            "num_valid_entries": -1 if capturing else int(valid_mask.sum().item()),
+            "num_era_absent_slots": (
+                -1 if capturing else int((pres_4d == ERA_ABSENT_FLAG).sum().item())
+            ),
         }
         if extra_metadata:
             meta.update(dict(extra_metadata))
@@ -2170,12 +2220,20 @@ class DatasetEraAdapter(nn.Module):
             ):
                 raise ValueError("NON-FINITE FEATURE VIOLATION in prebuilt TypedEraBatch")
 
-    def modulate_hidden(self, hidden: Tensor, batch: TypedEraBatch) -> Tensor:
+    def modulate_hidden(
+        self,
+        hidden: Tensor,
+        batch: TypedEraBatch,
+        *,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> Tensor:
         """Apply additive-first ``[ERA_ABSENT]=-1`` modulation to hidden state ``(B, T, N, D)``.
 
         - ``enabled=False`` returns ``hidden`` unmodified (``0.000e+00`` bit-exact identity).
-        - ``enabled=True`` ALWAYS re-validates ``batch`` (Mode A seal, era, clocks, FM-8) and
-          yields ``0.000e+00`` initial perturbation via Single-Zero ``w_out = 0``.
+        - ``enabled=True`` ALWAYS re-validates ``batch`` (unless CUDA Graph capturing /
+          ``check_finite=False``) and yields ``0.000e+00`` initial perturbation via Single-Zero
+          ``w_out = 0``.
         """
         _assert_no_autocast_active(
             "DatasetEraAdapter.modulate_hidden", tensors=(hidden,), module=self
@@ -2184,10 +2242,21 @@ class DatasetEraAdapter(nn.Module):
         if not self.enabled:
             return attach_strict_fp32_backward_guard(h_checked, "DatasetEraAdapter.modulate_hidden")
 
-        self.validate_batch(batch)
+        defer_sync = (
+            out_err_flag is not None
+            or check_finite is False
+            or (check_finite is None and _is_cuda_capturing(h_checked.device))
+        )
+        if not defer_sync:
+            self.validate_batch(batch)
 
-        if not bool(torch.isfinite(h_checked).all().item()):
-            raise ValueError("NON-FINITE HIDDEN STATE passed to DatasetEraAdapter.modulate_hidden")
+        _record_or_raise_device_flag(
+            ~torch.isfinite(h_checked).all(),
+            "NON-FINITE HIDDEN STATE passed to DatasetEraAdapter.modulate_hidden",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=check_finite,
+        )
 
         h_4d, orig_ndim = _lift_features_to_4d(h_checked)
         b, t, n, d = h_4d.shape
@@ -2243,8 +2312,359 @@ class DatasetEraAdapter(nn.Module):
             return out_4d.squeeze(0)
         return out_4d
 
-    def forward(self, hidden: Tensor, batch: TypedEraBatch) -> Tensor:
-        return self.modulate_hidden(hidden, batch)
+    def forward(
+        self,
+        hidden: Tensor,
+        batch: TypedEraBatch,
+        *,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> Tensor:
+        return self.modulate_hidden(
+            hidden, batch, check_finite=check_finite, out_err_flag=out_err_flag
+        )
+
+
+class ObservedSlotEncoder(nn.Module):
+    """Mask-pure per-feature tri-state ``EraTag`` encoder (``U-10``, pure IEEE FP32 ``#1934``).
+
+    Supports arbitrary feature counts ``n_features >= 1`` (or explicit packed triplet layouts
+    ``packed_triplet_slots`` without hardcoded ``78``/``420`` checks!). Preserves:
+      - ``STALE_PIT (0)`` as ACTIVE valid PIT data (``m_val = (era_tag >= 0)``) with learned
+        continuous ``exp(-log_age / tau_j)`` decay.
+      - Exact ``0.000e+00`` value and gradient sensitivity to ``ERA_ABSENT (-1)`` slots even when
+        raw absent entries hold ``±1e6`` or ``NaN`` (masked BEFORE projection).
+      - Variance-stabilized ``1 / sqrt(sum(m_val) + 1.0)`` scaling preventing pre-1992 vs 2023
+        ``sqrt(F / F_obs)`` LayerNorm gain drift.
+      - Opt-in Single-Zero ``FiLM`` residual ``modulate(h, ...)`` with ``w_out = 0`` at init and
+        ``enabled=False => 0.000e+00`` bit-exact identity.
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        hidden_dim: int,
+        *,
+        enabled: bool = True,
+        packed_triplet_slots: int | None = None,
+        preserve_phase_norm: bool = False,
+        era_dropout_prob: float = 0.0,
+        init_tau: float = 2.0,
+        rms_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if type(n_features) is not int or n_features < 1:
+            raise ValueError(f"n_features must be strict int >= 1, got {n_features!r}")
+        if type(hidden_dim) is not int or hidden_dim < 1:
+            raise ValueError(f"hidden_dim must be strict int >= 1, got {hidden_dim!r}")
+        if type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool, got {type(enabled).__name__}")
+        if type(preserve_phase_norm) is not bool:
+            raise TypeError(
+                f"preserve_phase_norm must be strict bool, got {type(preserve_phase_norm).__name__}"
+            )
+        if packed_triplet_slots is not None:
+            if type(packed_triplet_slots) is not int or packed_triplet_slots < 1:
+                raise ValueError(
+                    "packed_triplet_slots must be strict int >= 1 or None, "
+                    f"got {packed_triplet_slots!r}"
+                )
+            if packed_triplet_slots != n_features:
+                raise ValueError(
+                    f"packed_triplet_slots ({packed_triplet_slots}) "
+                    f"must match n_features ({n_features})"
+                )
+        if (
+            isinstance(era_dropout_prob, bool)
+            or not isinstance(era_dropout_prob, (int, float))
+            or not math.isfinite(float(era_dropout_prob))
+            or not (0.0 <= float(era_dropout_prob) < 1.0)
+        ):
+            raise ValueError(
+                f"era_dropout_prob must be finite float in [0.0, 1.0), got {era_dropout_prob!r}"
+            )
+        if (
+            isinstance(init_tau, bool)
+            or not isinstance(init_tau, (int, float))
+            or not math.isfinite(float(init_tau))
+            or float(init_tau) <= 0.0
+        ):
+            raise ValueError(f"init_tau must be finite float > 0, got {init_tau!r}")
+        if (
+            isinstance(rms_eps, bool)
+            or not isinstance(rms_eps, (int, float))
+            or not math.isfinite(float(rms_eps))
+            or float(rms_eps) <= 0.0
+        ):
+            raise ValueError(f"rms_eps must be finite float > 0, got {rms_eps!r}")
+
+        self.n_features = int(n_features)
+        self.hidden_dim = int(hidden_dim)
+        self.enabled = bool(enabled)
+        self.packed_triplet_slots = packed_triplet_slots
+        self.preserve_phase_norm = bool(preserve_phase_norm)
+        self.era_dropout_prob = float(era_dropout_prob)
+        self.rms_eps = float(rms_eps)
+
+        self.w_val = nn.Linear(self.n_features, self.hidden_dim, bias=False, dtype=torch.float32)
+        self.w_abs = nn.Linear(self.n_features, self.hidden_dim, bias=False, dtype=torch.float32)
+        self.w_stale = nn.Linear(self.n_features, self.hidden_dim, bias=False, dtype=torch.float32)
+        self.w_fresh = nn.Linear(self.n_features, self.hidden_dim, bias=False, dtype=torch.float32)
+        self.log_tau = nn.Parameter(
+            torch.full((self.n_features,), math.log(float(init_tau)), dtype=torch.float32)
+        )
+        self.out_norm_weight = nn.Parameter(torch.ones(self.hidden_dim, dtype=torch.float32))
+
+        # Single-Zero FiLM residual bridge (w_out = 0 => exact 0.000e+00 initial modulation!)
+        self.film_h_norm_weight = nn.Parameter(torch.ones(self.hidden_dim, dtype=torch.float32))
+        self.film_gamma = nn.Linear(self.hidden_dim, self.hidden_dim, dtype=torch.float32)
+        self.film_beta = nn.Linear(self.hidden_dim, self.hidden_dim, dtype=torch.float32)
+        self.w_out = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False, dtype=torch.float32)
+        self.register_buffer("_dropout_step", torch.zeros((), dtype=torch.int64), persistent=False)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        with torch.no_grad():
+            std_f = 1.0 / math.sqrt(float(self.n_features))
+            for lin in (self.w_val, self.w_abs, self.w_stale, self.w_fresh):
+                nn.init.normal_(lin.weight, mean=0.0, std=std_f)
+            nn.init.ones_(self.out_norm_weight)
+            nn.init.ones_(self.film_h_norm_weight)
+            nn.init.normal_(self.film_gamma.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.film_gamma.bias)
+            nn.init.normal_(self.film_beta.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.film_beta.bias)
+            nn.init.zeros_(self.w_out.weight)
+
+    @staticmethod
+    def unpack_triplets(
+        packed: Tensor, *, n_slots: int | None = None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Unpack arbitrary ``(..., 3 * F)`` ``[val, era_tag, log_age]`` triplets."""
+        _assert_float_ieee_tensor(packed, "packed")
+        last_dim = int(packed.shape[-1])
+        if last_dim < 3 or (last_dim % 3) != 0:
+            raise ValueError(
+                f"packed triplet tensor last dim must be a positive multiple of 3, got {last_dim}"
+            )
+        slots = last_dim // 3
+        if n_slots is not None and slots != int(n_slots):
+            raise ValueError(f"Expected {n_slots} packed triplet slots, got {slots}")
+        tri = packed.reshape(*packed.shape[:-1], slots, 3)
+        vals = tri[..., 0]
+        raw_tag = tri[..., 1]
+        era_tag = torch.round(raw_tag.clamp(-1.0, 1.0)).to(dtype=torch.int8)
+        log_age = tri[..., 2].clamp_min(0.0)
+        return vals, era_tag, log_age
+
+    def encode(
+        self,
+        values: Tensor,
+        era_tag: Tensor,
+        *,
+        log_age: Tensor | None = None,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> Tensor:
+        """Encode ``values (..., F)`` with tri-state ``era_tag in {-1, 0, +1}`` to ``(..., D)``."""
+        _assert_no_autocast_active(
+            "ObservedSlotEncoder.encode", tensors=(values, log_age), module=self
+        )
+        v_t = _assert_float_ieee_tensor(values, "values")
+        if v_t.ndim < 1 or int(v_t.shape[-1]) != self.n_features:
+            raise ValueError(
+                f"values must end with n_features={self.n_features}, got {tuple(v_t.shape)}"
+            )
+        if not isinstance(era_tag, Tensor) or era_tag.dtype not in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            got = era_tag.dtype if isinstance(era_tag, Tensor) else type(era_tag).__name__
+            raise TypeError(
+                f"era_tag must be a signed integer torch.Tensor in {{-1, 0, +1}}, got {got}"
+            )
+        if tuple(era_tag.shape) != tuple(v_t.shape):
+            raise ValueError(
+                f"era_tag shape {tuple(era_tag.shape)} != values shape {tuple(v_t.shape)}"
+            )
+        dev = v_t.device
+        orig_dtype = v_t.dtype
+        tag_i8 = era_tag.to(device=dev, dtype=torch.int8)
+        _record_or_raise_device_flag(
+            ((tag_i8 < ERA_ABSENT_FLAG) | (tag_i8 > FRESH_FLAG)).any(),
+            "era_tag must contain only tri-state values in {-1, 0, +1}",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=check_finite,
+        )
+
+        # Deterministic isolated era-slot dropout during training (never mutates global RNG)
+        if self.training and self.era_dropout_prob > 0.0:
+            with torch.no_grad():
+                step_i = int(self._dropout_step.item()) if not _is_cuda_capturing(dev) else 0
+                if not _is_cuda_capturing(dev):
+                    self._dropout_step.add_(1)
+                gen = torch.Generator(device="cpu").manual_seed(151001 + step_i)
+                keep_f = torch.rand((self.n_features,), generator=gen, dtype=torch.float32).to(dev)
+                drop_cols = keep_f < self.era_dropout_prob
+                tag_i8 = torch.where(
+                    drop_cols.view(*([1] * (tag_i8.ndim - 1)), self.n_features),
+                    torch.full_like(tag_i8, ERA_ABSENT_FLAG),
+                    tag_i8,
+                )
+
+        m_val = tag_i8 >= STALE_PIT_FLAG  # Both FRESH (+1) and STALE_PIT (0) are LIVE active!
+        m_fresh = tag_i8 == FRESH_FLAG
+        m_stale = tag_i8 == STALE_PIT_FLAG
+        m_abs = tag_i8 == ERA_ABSENT_FLAG
+
+        v64 = v_t.to(dtype=torch.float64)
+        v_clean64 = torch.where(m_val, v64, torch.zeros_like(v64))
+        _record_or_raise_device_flag(
+            (m_val & (~torch.isfinite(v_clean64))).any(),
+            "NON-FINITE active (era_tag >= 0) feature passed to ObservedSlotEncoder",
+            out_err_flag=out_err_flag,
+            bit=2,
+            check_finite=check_finite,
+        )
+
+        if log_age is not None:
+            age_t = _assert_float_ieee_tensor(log_age, "log_age").to(
+                device=dev, dtype=torch.float64
+            )
+            if tuple(age_t.shape) != tuple(v_t.shape):
+                raise ValueError(
+                    f"log_age shape {tuple(age_t.shape)} != values shape {tuple(v_t.shape)}"
+                )
+            age_clean64 = torch.where(m_stale, age_t.clamp_min(0.0), torch.zeros_like(age_t))
+            _record_or_raise_device_flag(
+                (m_stale & (~torch.isfinite(age_clean64))).any(),
+                "NON-FINITE active log_age passed to ObservedSlotEncoder",
+                out_err_flag=out_err_flag,
+                bit=4,
+                check_finite=check_finite,
+            )
+            tau64 = torch.exp(self.log_tau.to(device=dev, dtype=torch.float64).clamp(-6.0, 6.0))
+            stale_decay64 = torch.exp(-(age_clean64 / tau64).clamp(min=0.0, max=60.0))
+        else:
+            stale_decay64 = torch.full_like(v_clean64, 0.5)
+
+        d_s64 = torch.where(
+            m_fresh,
+            torch.ones_like(v_clean64),
+            torch.where(m_stale, stale_decay64, torch.zeros_like(v_clean64)),
+        )
+        weighted_v32 = (d_s64 * v_clean64).to(dtype=torch.float32)
+        denom_obs = torch.sqrt(m_val.to(dtype=torch.float64).sum(dim=-1, keepdim=True) + 1.0)
+        e_val64 = self.w_val(weighted_v32).to(dtype=torch.float64) / denom_obs
+
+        inv_sqrt_f = 1.0 / math.sqrt(float(self.n_features))
+        e_tag64 = (
+            self.w_abs(m_abs.to(dtype=torch.float32)).to(dtype=torch.float64)
+            + self.w_stale(m_stale.to(dtype=torch.float32)).to(dtype=torch.float64)
+            + self.w_fresh(m_fresh.to(dtype=torch.float32)).to(dtype=torch.float64)
+        ) * inv_sqrt_f
+
+        raw64 = e_val64 + e_tag64
+        rms = torch.sqrt(raw64.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+        enc64 = (raw64 / rms) * self.out_norm_weight.to(device=dev, dtype=torch.float64)
+        return attach_strict_fp32_backward_guard(
+            enc64.to(dtype=orig_dtype), "ObservedSlotEncoder.encode"
+        )
+
+    def modulate(
+        self,
+        hidden: Tensor,
+        values: Tensor,
+        era_tag: Tensor,
+        *,
+        log_age: Tensor | None = None,
+        enabled: bool | None = None,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> Tensor:
+        """Missing-aware Single-Zero FiLM residual ``h' = h + W_out(RMS(h)*tanh(g) + b)``."""
+        _assert_no_autocast_active(
+            "ObservedSlotEncoder.modulate", tensors=(hidden, values, log_age), module=self
+        )
+        h_t = _assert_float_ieee_tensor(hidden, "hidden")
+        if enabled is not None and type(enabled) is not bool:
+            raise TypeError(f"enabled must be strict bool or None, got {type(enabled).__name__}")
+        is_on = self.enabled if enabled is None else enabled
+        if not is_on:
+            return attach_strict_fp32_backward_guard(h_t, "ObservedSlotEncoder.modulate")
+        if int(h_t.shape[-1]) != self.hidden_dim:
+            raise ValueError(
+                f"hidden last dim {int(h_t.shape[-1])} != hidden_dim ({self.hidden_dim})"
+            )
+        if tuple(h_t.shape[:-1]) != tuple(values.shape[:-1]):
+            raise ValueError(
+                f"hidden prefix {tuple(h_t.shape[:-1])} != values prefix {tuple(values.shape[:-1])}"
+            )
+        orig_dtype = h_t.dtype
+        dev = h_t.device
+        _record_or_raise_device_flag(
+            ~torch.isfinite(h_t).all(),
+            "NON-FINITE hidden passed to ObservedSlotEncoder.modulate",
+            out_err_flag=out_err_flag,
+            bit=8,
+            check_finite=check_finite,
+        )
+        emb32 = self.encode(
+            values, era_tag, log_age=log_age, check_finite=check_finite, out_err_flag=out_err_flag
+        ).to(dtype=torch.float32)
+        h64 = h_t.to(dtype=torch.float64)
+        h_rms = torch.sqrt(h64.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+        h_norm32 = ((h64 / h_rms) * self.film_h_norm_weight.to(device=dev, dtype=torch.float64)).to(
+            dtype=torch.float32
+        )
+        gamma = torch.tanh(self.film_gamma(emb32))
+        beta = self.film_beta(emb32)
+        delta = self.w_out(h_norm32 * gamma + beta).to(dtype=orig_dtype)
+        # If every slot in a row is ERA_ABSENT (-1), zero FiLM delta cleanly (0.000e+00 drift)
+        any_obs = (era_tag.to(device=dev) >= STALE_PIT_FLAG).any(dim=-1, keepdim=True)
+        delta = torch.where(any_obs, delta, torch.zeros_like(delta))
+        if self.preserve_phase_norm:
+            if orig_dtype == torch.float32:
+                from mars_titan.v15.kernels.triton_v15_geometry_kernels import (
+                    fused_f2_so2_retract_fp32,
+                )
+
+                out = fused_f2_so2_retract_fp32(
+                    h_t,
+                    delta,
+                    preserve_radius=True,
+                    check_finite=not (out_err_flag is not None or _is_cuda_capturing(dev)),
+                )
+            else:
+                # Exact overflow-safe pairwise (re, im) SO(2) retraction in FP64 (#2700 #9)
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    pairwise_phase_sphere_retract_fp64,
+                )
+
+                out = pairwise_phase_sphere_retract_fp64(h_t, delta, use_fused_kernel=False)
+        else:
+            out = h_t + delta
+        return attach_strict_fp32_backward_guard(out, "ObservedSlotEncoder.modulate")
+
+    def forward(
+        self,
+        values: Tensor,
+        era_tag: Tensor,
+        *,
+        log_age: Tensor | None = None,
+        check_finite: bool | None = None,
+        out_err_flag: Tensor | None = None,
+    ) -> Tensor:
+        return self.encode(
+            values,
+            era_tag,
+            log_age=log_age,
+            check_finite=check_finite,
+            out_err_flag=out_err_flag,
+        )
 
 
 __all__ = [
@@ -2275,6 +2695,7 @@ __all__ = [
     "MODERN_2000_START_TS_NS",
     "MarketId",
     "ModalityPresence",
+    "ObservedSlotEncoder",
     "PADDING_ASSET_UID",
     "PRE2000_ALT_STREAM_INDICES",
     "SEAL_CUTOFF_TS_NS",

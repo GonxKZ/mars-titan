@@ -17,6 +17,8 @@ Innovación propia #1 de `MMARRS-TITAN` (cero host-syncs GPU, BPTT truncado y al
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -146,7 +148,8 @@ def _merge_asset_table_lru(
     pad_row = torch.zeros((1, hidden_dim), device=device, dtype=dtype)
     add_keep = is_new_ipo.unsqueeze(-1)
     new_state = {}
-    assert state is not None
+    if not (state is not None):
+        raise RuntimeError("Invariant violation: state is not None")
     for k in _BANK_KEYS:
         prev_bank = state[k].to(device=device, dtype=dtype)
         cur_sorted_bank = updated_active[k][c_order]
@@ -316,6 +319,9 @@ class NeuromodulatedTitansMemory(nn.Module):
         ne_signal: torch.Tensor | None = None,
         target_hint: torch.Tensor | None = None,
         asset_ids: torch.Tensor | None = None,
+        delta_t: torch.Tensor | float | None = None,
+        use_continuous_dt_decay: bool = False,
+        dt_max: float = 30.0,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Actualiza la cascada 3x de forma causal dentro de la caja PT1 (soporta BPTT y IDs)."""
         n_assets = x.shape[0]
@@ -369,6 +375,31 @@ class NeuromodulatedTitansMemory(nn.Module):
         else:
             alpha = alpha_base
 
+        # U-12: Opt-in continuous-time calendar-gap decay exp(dt * log(1 - alpha)) inside PT1 box.
+        # When use_continuous_dt_decay=False or delta_t is None => exact 0.000e+00 legacy parity!
+        # At delta_t == 1.0 => algebraically identical to discrete 1-step decay.
+        dt_col: torch.Tensor | None = None
+        if use_continuous_dt_decay and delta_t is not None:
+            dt_t = (
+                delta_t.to(device=device, dtype=torch.float64)
+                if isinstance(delta_t, torch.Tensor)
+                else torch.full((), float(delta_t), device=device, dtype=torch.float64)
+            )
+            dt_t = torch.where(torch.isfinite(dt_t), dt_t, torch.ones_like(dt_t)).clamp(
+                min=0.0, max=float(dt_max)
+            )
+            if dt_t.ndim == 1:
+                dt_col = dt_t.view(-1, 1)
+            elif dt_t.ndim == 0:
+                dt_col = dt_t.view(1, 1)
+            else:
+                dt_col = dt_t
+            retain_base = (1.0 - alpha.to(dtype=torch.float64)).clamp(1e-6, 1.0 - 1e-6)
+            retain_dt = torch.exp(dt_col * torch.log(retain_base)).clamp(
+                min=0.02, max=1.0 - float(self.pt1_alpha_lo)
+            )
+            alpha = (1.0 - retain_dt).to(dtype=dtype)
+
         # 4) Sorpresa asociativa (val - proyección de memoria actual) con recorte Huber (Yaad)
         key_unit = F.normalize(key, dim=-1, eps=1e-6)
         read_pred = (cur_banks["fast"] * key_unit).sum(dim=-1, keepdim=True) * key_unit
@@ -405,8 +436,14 @@ class NeuromodulatedTitansMemory(nn.Module):
         mom_new = 5.0 * torch.tanh(mom_new / 5.0)
 
         # 6) Cascada difusiva Benna-Fusi hacia bancos medio (21d) y lento (126d)
-        med_new = 0.90 * cur_banks["medium"] + 0.10 * fast_new
-        slow_new = 0.98 * cur_banks["slow"] + 0.02 * med_new
+        if dt_col is not None:
+            g_med = torch.exp(dt_col * math.log(0.90)).clamp(0.02, 0.99).to(dtype=dtype)
+            g_slow = torch.exp(dt_col * math.log(0.98)).clamp(0.02, 0.999).to(dtype=dtype)
+            med_new = g_med * cur_banks["medium"] + (1.0 - g_med) * fast_new
+            slow_new = g_slow * cur_banks["slow"] + (1.0 - g_slow) * med_new
+        else:
+            med_new = 0.90 * cur_banks["medium"] + 0.10 * fast_new
+            slow_new = 0.98 * cur_banks["slow"] + 0.02 * med_new
         updated_active = dict(fast=fast_new, fast_mom=mom_new, medium=med_new, slow=slow_new)
 
         # 7) Empaquetado en tabla canónica por `asset_id` con LRU real (0 host-syncs!)
@@ -855,6 +892,9 @@ class DualAxisTitansMemory(nn.Module):
         quality_weights: torch.Tensor | None = None,
         matured_error: torch.Tensor | None = None,
         detach_state: bool = False,
+        delta_t: torch.Tensor | float | None = None,
+        use_continuous_dt_decay: bool = False,
+        dt_max: float = 30.0,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Actualiza Axis 1 (matriz proximal FP32 + Tukey + CSOS) y Axis 2 (Benna-Fusi ragged)."""
         n_assets = x.shape[0]
@@ -1026,6 +1066,24 @@ class DualAxisTitansMemory(nn.Module):
                 min=self.pt1_alpha_lo,
                 max=0.98,
             )
+            if use_continuous_dt_decay and delta_t is not None:
+                # U-12 / P2-2: Exact continuous-time calendar gap decay `1 - (1 - alpha_h)^dt`
+                # (exact no-op when `delta_t == 1.0`, NaN-safe, zero host syncs!).
+                _dt_cap = max(float(dt_max), 1.0)
+                if isinstance(delta_t, torch.Tensor):
+                    _dt_t = delta_t.detach().to(device=device, dtype=calc_dtype)
+                    _dt_s = torch.where(torch.isfinite(_dt_t), _dt_t, torch.ones_like(_dt_t))
+                    _dt_eff = _dt_s.clamp(min=0.0, max=_dt_cap).mean()
+                else:
+                    _dt_f = float(delta_t)
+                    _dt_eff = torch.full(
+                        (),
+                        max(0.0, min(_dt_f, _dt_cap)) if math.isfinite(_dt_f) else 1.0,
+                        device=device,
+                        dtype=calc_dtype,
+                    )
+                _ret_h = (1.0 - alpha_h).clamp(min=1e-6, max=1.0)
+                alpha_h = torch.clamp(1.0 - torch.pow(_ret_h, _dt_eff), min=0.0, max=0.995)
 
             # 4) Actualización proximal Axis 1 + cascada lenta 2 escalas + momento acotado
             m_mkt_new, cond_ub = self._proximal_cohort_step(
@@ -1124,7 +1182,8 @@ class DualAxisTitansMemory(nn.Module):
 
         if detach_state:
             detached = self.detach_state(new_state)
-            assert detached is not None
+            if not (detached is not None):
+                raise RuntimeError("Invariant violation: detached is not None")
             new_state = detached
 
         diag = dict(

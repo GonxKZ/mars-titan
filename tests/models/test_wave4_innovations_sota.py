@@ -323,8 +323,8 @@ def test_mhc_loop_k12_composition_stability_vs_unconstrained_and_identity_contro
     out_mhc, _ = mhc(h0, block, n_steps=12)
     out_unc, _ = mhc_unc(h0, block, n_steps=12)
     assert torch.isfinite(out_mhc).all()
-    assert float(out_mhc.norm()) < float(h0.norm()) * 15.0
-    assert float(out_unc.norm()) > float(out_mhc.norm()) * 10.0
+    assert float(out_mhc.detach().norm()) < float(h0.detach().norm()) * 15.0
+    assert float(out_unc.detach().norm()) > float(out_mhc.detach().norm()) * 10.0
 
 
 def test_mhc_loop_breaks_stagnant_cka_below_099_while_bounded() -> None:
@@ -363,14 +363,12 @@ def test_mhc_loop_breaks_stagnant_cka_below_099_while_bounded() -> None:
     traj_mhc = diag["trajectory"]
     assert isinstance(traj_mhc, list) and len(traj_mhc) == 5
 
-    cka_mhc = [
-        compute_linear_cka(traj_mhc[k], traj_mhc[k + 1]) for k in range(len(traj_mhc) - 1)
-    ]
+    cka_mhc = [compute_linear_cka(traj_mhc[k], traj_mhc[k + 1]) for k in range(len(traj_mhc) - 1)]
     mean_cka_mhc = sum(cka_mhc) / len(cka_mhc)
     assert mean_cka_mhc < 0.99, f"Expected mHC mean_adjacent_cka < 0.99, got {mean_cka_mhc:.5f}"
     assert mean_cka_mhc < mean_cka_banach - 0.01
     assert torch.isfinite(h_out).all()
-    assert float(h_out.norm()) < float(h0.norm()) * 8.0
+    assert float(h_out.detach().norm()) < float(h0.detach().norm()) * 8.0
 
 
 def test_mhc_loop_bf16_autocast_compile_dynamic_and_zero_runtime_syncs() -> None:
@@ -476,7 +474,7 @@ def test_sf_muon_eval_train_idempotency_2d_3d_moe_and_eval_guard() -> None:
     x = torch.randn(32, 12)
     y = torch.stack([x[:, 0] - 0.5 * x[:, 1], 0.4 * x[:, 2] + x[:, 3]], dim=-1)
 
-    init_loss = float(torch.nn.functional.mse_loss(model(x), y))
+    init_loss = float(torch.nn.functional.mse_loss(model(x), y).detach())
     with _forbid_runtime_host_syncs():
         for _ in range(15):
             opt.zero_grad(set_to_none=True)
@@ -503,7 +501,7 @@ def test_sf_muon_eval_train_idempotency_2d_3d_moe_and_eval_guard() -> None:
         y_train_snap[list(model.parameters()).index(model.routed_w1)],
         x_eval_snap[list(model.parameters()).index(model.routed_w1)],
     )
-    eval_loss = float(torch.nn.functional.mse_loss(model(x), y))
+    eval_loss = float(torch.nn.functional.mse_loss(model(x), y).detach())
     assert eval_loss < init_loss * 0.5
 
     # Calling step() while in eval() MUST raise RuntimeError
@@ -845,7 +843,7 @@ def test_nonlinear_readout_adapter_near_identity_init_param_budget_and_identity_
     h = torch.randn(128, dim)
     out = adapter(h)
     assert out.shape == h.shape
-    rel_diff = float((out - h).norm() / h.norm().clamp_min(1e-8))
+    rel_diff = float((out.detach() - h).norm() / h.norm().clamp_min(1e-8))
     assert rel_diff < 0.05, f"Expected near-identity rel diff < 0.05, got {rel_diff:.5f}"
 
     # Exact zero-init option: bit-exact identity at step 0, with live non-zero gamma.grad!
@@ -1083,17 +1081,15 @@ def test_p1_1_from_mup_router_lr_scale_and_mhc_non_muon_classification() -> None
         net_mup, base_width=16, width=32, base_lr=1e-3, weight_decay=1e-2, router_lr_scale=0.1
     )
     net_std = _Wave4CompositeNet(width=32)
-    opt_std = ScheduleFreeMuonOptimizer(
-        net_std, lr=1e-3, weight_decay=1e-2, router_lr_scale=0.1
-    )
+    opt_std = ScheduleFreeMuonOptimizer(net_std, lr=1e-3, weight_decay=1e-2, router_lr_scale=0.1)
 
     for label, net, opt in (("from_mup", net_mup, opt_mup), ("direct", net_std, opt_std)):
         p_map = {id(p): g for g in opt.param_groups for p in g["params"]}
 
         # Router LR scale = 0.1 must be respected in BOTH modes!
-        assert math.isclose(
-            p_map[id(net.router_gate.weight)]["lr"], 1e-4, rel_tol=1e-9
-        ), f"{label}: router_gate LR ignored router_lr_scale"
+        assert math.isclose(p_map[id(net.router_gate.weight)]["lr"], 1e-4, rel_tol=1e-9), (
+            f"{label}: router_gate LR ignored router_lr_scale"
+        )
         assert p_map[id(net.router_gate.weight)]["use_muon"] is False
 
         # ALL mHC parameters MUST stay out of Muon NS-5; expand phase & bias must have wd == 0!
