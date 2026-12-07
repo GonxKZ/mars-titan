@@ -53,6 +53,70 @@ DEFAULT_CUDA_ALLOCATOR_CONF: str = "expandable_segments:True,garbage_collection_
 SM120_CUDA_ALLOCATOR_CONF: str = (
     "expandable_segments:True,garbage_collection_threshold:0.6,max_split_size_mb:256"
 )
+SM120_SAFE_MAX_PARALLEL: int = 2
+SM120_SAFE_VRAM_FRACTION_SINGLE: float = 0.875  # 84 GiB / 96 GiB GDDR7
+SM120_SAFE_VRAM_FRACTION_MPS2: float = 0.4375  # 42 GiB / 96 GiB GDDR7 per dual-MPS slot
+
+
+def resolve_allocator_conf(
+    target: str,
+    *,
+    use_sm120_split_cap: bool = True,
+) -> str:
+    """Return canonical `PYTORCH_CUDA_ALLOC_CONF` for `target` (split cap on `sm_120`)."""
+    if not isinstance(target, str):
+        raise TypeError(f"target must be str, got {type(target).__name__}")
+    if not isinstance(use_sm120_split_cap, bool):
+        raise TypeError(
+            f"use_sm120_split_cap must be bool, got {type(use_sm120_split_cap).__name__}"
+        )
+    norm = _HARDWARE_TARGET_ALIASES.get(target.strip().lower())
+    if norm is None:
+        raise ValueError(
+            f"Invalid hardware target {target!r}; valid: {VALID_HARDWARE_TARGETS}, "
+            f"aliases {tuple(_HARDWARE_TARGET_ALIASES)}"
+        )
+    if norm == "cpu":
+        return ""
+    if norm == "sm_120" and use_sm120_split_cap:
+        return SM120_CUDA_ALLOCATOR_CONF
+    return DEFAULT_CUDA_ALLOCATOR_CONF
+
+
+def resolve_sm120_safe_vram_fraction(
+    *,
+    max_parallel: int = 1,
+    mps_enabled: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve safe per-process GDDR7 VRAM cap on `sm_120` (96 GB) for `max_parallel <= 2`.
+
+    Prevents dual-slot MPS workers from over-reserving caching-allocator segments past 96 GB GDDR7:
+      - `max_parallel == 2` or active MPS (`mps_enabled=True` /
+        `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`): `0.4375` (`42 GiB`).
+      - `max_parallel == 1` (single exclusive worker, MPS off): `0.875` (`84 GiB`).
+    Rejects `max_parallel` outside `{1, 2}` fail-closed.
+    """
+    if isinstance(max_parallel, bool) or not isinstance(max_parallel, int):
+        raise TypeError(
+            f"max_parallel must be exact int in {{1, 2}}, got {type(max_parallel).__name__}"
+        )
+    if max_parallel < 1 or max_parallel > SM120_SAFE_MAX_PARALLEL:
+        raise ValueError(
+            f"sm_120 safe V15 concurrency requires 1 <= max_parallel <= {SM120_SAFE_MAX_PARALLEL}, "
+            f"got {max_parallel}"
+        )
+    if mps_enabled is not None and not isinstance(mps_enabled, bool):
+        raise TypeError(f"mps_enabled must be bool or None, got {type(mps_enabled).__name__}")
+    env_map = os.environ if env is None else env
+    mps_env_on = bool(str(env_map.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "")).strip())
+    eff_mps = (
+        (mps_env_on or max_parallel == 2)
+        if mps_enabled is None
+        else (mps_enabled or max_parallel == 2)
+    )
+    return SM120_SAFE_VRAM_FRACTION_MPS2 if eff_mps else SM120_SAFE_VRAM_FRACTION_SINGLE
+
 
 _HARDWARE_TARGET_ALIASES: dict[str, HardwareTarget] = {
     "sm_120": "sm_120",
@@ -475,12 +539,20 @@ def build_blackwell_profile(
     compile_dynamic: bool = True,
     gc_freeze_after_step0: bool | None = None,
     vram_fraction_per_worker: float | None = None,
+    allocator_conf: str | None = None,
+    use_sm120_split_cap: bool = False,
     device_index: int = 0,
     device_name: str | None = None,
     compute_capability: tuple[int, int] | None = None,
     vram_gb: float | None = None,
 ) -> BlackwellProfile:
     """Build a platform-exact `BlackwellProfile` defaulting strictly to IEEE `FP32`."""
+    if not isinstance(target, str):
+        raise TypeError(f"target must be str, got {type(target).__name__}")
+    if not isinstance(use_sm120_split_cap, bool):
+        raise TypeError(
+            f"use_sm120_split_cap must be bool, got {type(use_sm120_split_cap).__name__}"
+        )
     prec = normalize_precision_mode(precision)
     validated_compile = validate_compile_mode(compile_mode, dynamic=compile_dynamic)
 
@@ -515,6 +587,11 @@ def build_blackwell_profile(
         )
 
     if resolved == "sm_120":
+        sm120_alloc = (
+            allocator_conf
+            if allocator_conf is not None
+            else (SM120_CUDA_ALLOCATOR_CONF if use_sm120_split_cap else DEFAULT_CUDA_ALLOCATOR_CONF)
+        )
         return BlackwellProfile(
             target="sm_120",
             precision=prec,
@@ -529,7 +606,7 @@ def build_blackwell_profile(
                 True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
             ),
             session_store_mode="gpu_resident",
-            allocator_conf=DEFAULT_CUDA_ALLOCATOR_CONF,
+            allocator_conf=sm120_alloc,
             cuda_arch_list="12.0",
             cuda_module_loading="LAZY",
             omp_num_threads=4,
@@ -2440,6 +2517,10 @@ __all__ = [
     "PRODUCTION_MODEL_CATALOG",
     "PrecisionMode",
     "ProductionModelSpec",
+    "SM120_CUDA_ALLOCATOR_CONF",
+    "SM120_SAFE_MAX_PARALLEL",
+    "SM120_SAFE_VRAM_FRACTION_MPS2",
+    "SM120_SAFE_VRAM_FRACTION_SINGLE",
     "VALID_HARDWARE_TARGETS",
     "VALID_MARKETS",
     "VALID_PRECISION_MODES",
@@ -2460,8 +2541,10 @@ __all__ = [
     "estimate_strict_fp32_vram_gb",
     "normalize_precision_mode",
     "render_launcher_env_and_plan",
+    "resolve_allocator_conf",
     "resolve_d_bucket",
     "resolve_git_sha_fast",
+    "resolve_sm120_safe_vram_fraction",
     "run_precision_comparison",
     "validate_compile_mode",
     "verify_lossless_fp32_parity",

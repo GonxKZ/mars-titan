@@ -415,7 +415,7 @@ def test_rank_gauss_3d_future_causality_and_alpha_modes(device: str, backend: st
     assert float(out_one.abs().max().item()) == 0.0
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     n=st.integers(min_value=1, max_value=32),
     f=st.integers(min_value=1, max_value=4),
@@ -610,7 +610,7 @@ def test_scale_only_revin_avoids_2242_mean_readdition_ic_crash() -> None:
     assert mean_ic_scale_only - mean_ic_naive > 0.06
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     t_len=st.integers(min_value=2, max_value=24),
     n_f=st.integers(min_value=1, max_value=4),
@@ -873,7 +873,7 @@ def test_qis_heavy_tailed_student_t_3_5_frobenius_reduction_and_speedup() -> Non
     )
 
 
-@settings(max_examples=15, deadline=None, derandomize=True)
+@settings(max_examples=15, deadline=None, derandomize=True, database=None)
 @given(
     t_n=st.integers(min_value=8, max_value=30),
     p_n=st.integers(min_value=4, max_value=24),
@@ -1165,7 +1165,7 @@ def test_reconstruct_total_19q_picp90_calibration_no_double_counting() -> None:
     assert 0.885 <= picp_t <= 0.915, f"Student-t exact_convolution picp_90={picp_t:.4f}"
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     n=st.integers(min_value=1, max_value=12),
     k=st.integers(min_value=1, max_value=4),
@@ -1274,7 +1274,7 @@ def test_reconstruct_19q_scale_equivariance_and_newton_freeze_regression(
             assert rel <= 1e-11, f"method={method} scale={scale}: rel={rel:.3e}"
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     t_len=st.integers(min_value=2, max_value=6),
     n=st.integers(min_value=6, max_value=20),
@@ -1614,7 +1614,7 @@ def test_p1_4_mixed_scale_and_correlated_ridge_vs_100digit_decimal(
         assert float(np.max(np.abs(e_got - e_ex))) <= 1e-12
 
 
-@settings(max_examples=15, deadline=None, derandomize=True)
+@settings(max_examples=15, deadline=None, derandomize=True, database=None)
 @given(
     n_obs=st.integers(min_value=3, max_value=18),
     k_fac=st.integers(min_value=2, max_value=8),
@@ -2392,3 +2392,741 @@ def test_p3_4_extreme_fp64_overflow_guards_and_empty_19q_autograd(
             with pytest.raises(RuntimeError, match="1934"):
                 out0.sum().backward()
         out0.sum().backward()
+
+
+# ---------------------------------------------------------------------------
+# Commit 4 Unit A — FE-2 int64 Compile Bug, Two-Stack O(T) RevIN, FE-3 & FE-4
+# ---------------------------------------------------------------------------
+
+
+def test_c4_fe2_int64_offline_compile_sm120_sm121() -> None:
+    """Kill #2475 L539-540 AssertionError (int64[] vs int32[]) offline on sm_120 & sm_121."""
+    import re
+
+    from mars_titan.v15.kernels import triton_v15_fe_and_targets as tfe
+
+    if not getattr(tfe, "_HAS_TRITON", False):
+        pytest.skip("Triton not available")
+    import triton as _tr
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    forb_re = re.compile(r"\b(?:mma\.sync|wgmma|tcgen05)\b|\.(?:tf32|bf16|f16|e4m3|e5m2|e2m1)\b")
+    specs = [
+        (
+            "FE2_legacy_i64",
+            tfe._causal_revin_welford_rms_fp64_kernel,
+            {
+                "x_ptr": "*fp32",
+                "v_ptr": "*i8",
+                "out_norm_ptr": "*fp32",
+                "out_scale_ptr": "*fp32",
+                "M": "i64",
+                "T": "i64",
+                "WINDOW": "i64",
+                "DDOF_BITS": "i64",
+                "EPS_BITS": "i64",
+                "MODE_IS_RMS": "constexpr",
+                "EXCLUDE_CURRENT": "constexpr",
+                "FALLBACK_RMS": "constexpr",
+                "BLOCK_M": "constexpr",
+            },
+            {"MODE_IS_RMS": False, "EXCLUDE_CURRENT": False, "FALLBACK_RMS": True, "BLOCK_M": 64},
+        ),
+        (
+            "FE2_twostack_presuf_i64",
+            tfe._causal_revin_twostack_presuf_fp64_kernel,
+            {
+                "x_tm_ptr": "*fp32",
+                "v_tm_ptr": "*i8",
+                "pre_cnt_ptr": "*fp64",
+                "pre_mean_ptr": "*fp64",
+                "pre_m2_ptr": "*fp64",
+                "suf_cnt_ptr": "*fp64",
+                "suf_mean_ptr": "*fp64",
+                "suf_m2_ptr": "*fp64",
+                "M": "i64",
+                "T": "i64",
+                "WINDOW": "i64",
+                "GRID_M": "i64",
+                "TOTAL_BLKS": "i64",
+                "NEED_SUFFIX": "constexpr",
+                "BLOCK_M": "constexpr",
+            },
+            {"NEED_SUFFIX": True, "BLOCK_M": 64},
+        ),
+        (
+            "FE2_twostack_merge_i64",
+            tfe._causal_revin_twostack_merge_fp64_kernel,
+            {
+                "x_tm_ptr": "*fp32",
+                "v_tm_ptr": "*i8",
+                "pre_cnt_ptr": "*fp64",
+                "pre_mean_ptr": "*fp64",
+                "pre_m2_ptr": "*fp64",
+                "suf_cnt_ptr": "*fp64",
+                "suf_mean_ptr": "*fp64",
+                "suf_m2_ptr": "*fp64",
+                "out_norm_tm_ptr": "*fp32",
+                "out_scale_tm_ptr": "*fp32",
+                "bwd_scale64_ptr": "*fp64",
+                "bwd_mean64_ptr": "*fp64",
+                "bwd_cnt64_ptr": "*fp64",
+                "bwd_branch_ptr": "*i8",
+                "M": "i64",
+                "T": "i64",
+                "WINDOW": "i64",
+                "GRID_M": "i64",
+                "TOTAL_BLKS": "i64",
+                "DDOF_BITS": "i64",
+                "EPS_BITS": "i64",
+                "MODE_IS_RMS": "constexpr",
+                "EXCLUDE_CURRENT": "constexpr",
+                "FALLBACK_RMS": "constexpr",
+                "SAVE_BWD_STATS": "constexpr",
+                "BLOCK_M": "constexpr",
+            },
+            {
+                "MODE_IS_RMS": False,
+                "EXCLUDE_CURRENT": False,
+                "FALLBACK_RMS": True,
+                "SAVE_BWD_STATS": False,
+                "BLOCK_M": 64,
+            },
+        ),
+        (
+            "FE2_twostack_merge_bwdstats_i64",
+            tfe._causal_revin_twostack_merge_fp64_kernel,
+            {
+                "x_tm_ptr": "*fp32",
+                "v_tm_ptr": "*i8",
+                "pre_cnt_ptr": "*fp64",
+                "pre_mean_ptr": "*fp64",
+                "pre_m2_ptr": "*fp64",
+                "suf_cnt_ptr": "*fp64",
+                "suf_mean_ptr": "*fp64",
+                "suf_m2_ptr": "*fp64",
+                "out_norm_tm_ptr": "*fp32",
+                "out_scale_tm_ptr": "*fp32",
+                "bwd_scale64_ptr": "*fp64",
+                "bwd_mean64_ptr": "*fp64",
+                "bwd_cnt64_ptr": "*fp64",
+                "bwd_branch_ptr": "*i8",
+                "M": "i64",
+                "T": "i64",
+                "WINDOW": "i64",
+                "GRID_M": "i64",
+                "TOTAL_BLKS": "i64",
+                "DDOF_BITS": "i64",
+                "EPS_BITS": "i64",
+                "MODE_IS_RMS": "constexpr",
+                "EXCLUDE_CURRENT": "constexpr",
+                "FALLBACK_RMS": "constexpr",
+                "SAVE_BWD_STATS": "constexpr",
+                "BLOCK_M": "constexpr",
+            },
+            {
+                "MODE_IS_RMS": False,
+                "EXCLUDE_CURRENT": False,
+                "FALLBACK_RMS": True,
+                "SAVE_BWD_STATS": True,
+                "BLOCK_M": 64,
+            },
+        ),
+    ]
+    for cc in (120, 121):
+        tgt = GPUTarget("cuda", cc, 32)
+        for name, fn, sig, const in specs:
+            comp = _tr.compile(
+                ASTSource(fn, sig, const),
+                target=tgt,
+                options={"num_warps": 4, "num_stages": 2},
+            )
+            ptx_c = "\n".join(line.split("//", 1)[0] for line in comp.asm["ptx"].splitlines())
+            assert not forb_re.findall(ptx_c), f"Forbidden #1934 token in sm_{cc} {name}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires live CUDA GPU for Two-Stack")
+@pytest.mark.parametrize("window", [1, 7, 16, 32, 64])
+@pytest.mark.parametrize("exclude_current", [False, True])
+@pytest.mark.parametrize("scale_mode", ["welford", "rms"])
+def test_c4_fe2_twostack_parity_causality_and_large_offset(
+    window: int, exclude_current: bool, scale_mode: str
+) -> None:
+    """Two-Stack O(T) Chan-Welford RevIN: parity, 0.000e+00 future-NaN causality, 1e7 shift."""
+    torch.manual_seed(2026 + window + int(exclude_current))
+    t_len, m_len = 32, 70
+    x = torch.randn(t_len, m_len, device="cuda", dtype=torch.float32) + 1e7
+    out_n, out_s = scale_only_causal_revin_fp32(
+        x,
+        window=window,
+        time_dim=0,
+        scale_mode=scale_mode,
+        exclude_current=exclude_current,
+        return_scale=True,
+        backend="cuda",
+    )
+    ref_n, ref_s = scale_only_causal_revin_fp64_reference(
+        x.cpu(),
+        window=window,
+        time_dim=0,
+        scale_mode=scale_mode,
+        exclude_current=exclude_current,
+        return_scale=True,
+    )
+    torch.testing.assert_close(
+        out_n.cpu(),
+        ref_n.float(),
+        rtol=1e-6,
+        atol=1e-5,
+        msg=f"FE-2 norm mismatch W={window} exc={exclude_current} mode={scale_mode}",
+    )
+    torch.testing.assert_close(
+        out_s.cpu(),
+        ref_s.float(),
+        rtol=1e-6,
+        atol=1e-5,
+        msg=f"FE-2 scale mismatch W={window} exc={exclude_current} mode={scale_mode}",
+    )
+
+    # Suffix future-NaN mutation causality proof (literal 0.000e+00 future peek!)
+    cut = 17
+    x_fut = x.clone()
+    x_fut[cut:, :] = float("nan")
+    out_nf, out_sf = scale_only_causal_revin_fp32(
+        x_fut,
+        window=window,
+        time_dim=0,
+        scale_mode=scale_mode,
+        exclude_current=exclude_current,
+        return_scale=True,
+        backend="cuda",
+        check_finite=False,
+    )
+    assert float((out_nf[:cut] - out_n[:cut]).abs().max().item()) == 0.0, (
+        f"FE-2 future-NaN norm leak at cut={cut}, W={window}"
+    )
+    assert float((out_sf[:cut] - out_s[:cut]).abs().max().item()) == 0.0, (
+        f"FE-2 future-NaN scale leak at cut={cut}, W={window}"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires live CUDA GPU for Two-Stack")
+@settings(derandomize=True, database=None, max_examples=12, deadline=None)
+@given(
+    seed=st.integers(min_value=1, max_value=10_000),
+    t_len=st.integers(min_value=2, max_value=48),
+    m_len=st.integers(min_value=1, max_value=96),
+    window=st.integers(min_value=1, max_value=64),
+    exclude_current=st.booleans(),
+    scale_mode=st.sampled_from(["welford", "rms"]),
+)
+def test_c4_fe2_twostack_hypothesis(
+    seed: int,
+    t_len: int,
+    m_len: int,
+    window: int,
+    exclude_current: bool,
+    scale_mode: str,
+) -> None:
+    """Property: Two-Stack O(T) CUDA RevIN matches FP64 reference with 0.000e+00 future peek."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    x = torch.randn((t_len, m_len), generator=gen, dtype=torch.float32) * 3.0 + 10.0
+    vm = torch.rand((t_len, m_len), generator=gen) > 0.15
+    on_g, os_g = scale_only_causal_revin_fp32(
+        x.cuda(),
+        valid_mask=vm.cuda(),
+        window=window,
+        time_dim=0,
+        scale_mode=scale_mode,
+        exclude_current=exclude_current,
+        return_scale=True,
+        backend="cuda",
+    )
+    on_r, os_r = scale_only_causal_revin_fp64_reference(
+        x,
+        valid_mask=vm,
+        window=window,
+        time_dim=0,
+        scale_mode=scale_mode,
+        exclude_current=exclude_current,
+        return_scale=True,
+    )
+    torch.testing.assert_close(
+        on_g.cpu(), on_r.float(), rtol=1e-6, atol=1e-5, msg="FE-2 Hypothesis norm drift"
+    )
+    torch.testing.assert_close(
+        os_g.cpu(), os_r.float(), rtol=1e-6, atol=1e-5, msg="FE-2 Hypothesis scale drift"
+    )
+
+
+def test_c4_fe3_qis_subnormal_and_div_f64_reduction() -> None:
+    """FE-3: verify subnormal eigenvalue guard parity (<= 1e-12) and reduced div.f64 count."""
+    import re
+
+    from mars_titan.v15.kernels import triton_v15_fe_and_targets as tfe
+
+    if getattr(tfe, "_HAS_TRITON", False):
+        import triton as _tr
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler import ASTSource
+
+        comp = _tr.compile(
+            ASTSource(
+                tfe._qis_hilbert_shrink_fp64_kernel,
+                {
+                    "lam_pos_ptr": "*fp64",
+                    "out_delta_ptr": "*fp64",
+                    "N_POS": "i32",
+                    "C_RATIO_BITS": "i64",
+                    "H_BW_BITS": "i64",
+                    "P_LE_N": "constexpr",
+                    "BLOCK_I": "constexpr",
+                    "BLOCK_J": "constexpr",
+                },
+                {"P_LE_N": True, "BLOCK_I": 16, "BLOCK_J": 64},
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx_c = "\n".join(line.split("//", 1)[0] for line in comp.asm["ptx"].splitlines())
+        n_div64 = len(re.findall(r"\bdiv(?:\.rn)?\.f64\b", ptx_c))
+        assert n_div64 <= 40, f"Expected hoisted FE-3 div.f64 <= 40 (was 67), got {n_div64}"
+
+    if torch.cuda.is_available():
+        lam = torch.cat(
+            [
+                torch.tensor([1e-305, 1e-295, 1e-285], dtype=torch.float64),
+                torch.linspace(0.05, 8.0, 93, dtype=torch.float64),
+            ]
+        )
+        d_tri = tfe._qis_shrink_eigenvalues_tensor_fp64(
+            lam.cuda(), 64, eig_floor=1e-12, use_triton=True
+        ).cpu()
+        d_ref = tfe._qis_shrink_eigenvalues_tensor_fp64(lam, 64, eig_floor=1e-12, use_triton=False)
+        err = float((d_tri - d_ref).abs().max().item())
+        assert err <= 1e-12, f"FE-3 subnormal shrink err {err:.3e} > 1e-12"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires live CUDA GPU for FE-4")
+def test_c4_fe4_19q_warmstart_early_exit_exact_parity() -> None:
+    """FE-4: cached z_grid + monotonic warm-start + early-exit while matches FP64 <= 1e-12."""
+    from mars_titan.v15.kernels import triton_v15_fe_and_targets as tfe
+
+    c1 = tfe._get_19q_constants(torch.device("cuda"))
+    c2 = tfe._get_19q_constants(torch.device("cuda"))
+    assert c1[2].data_ptr() == c2[2].data_ptr(), "FE-4 z_grid cache did not reuse device tensor"
+
+    torch.manual_seed(4019)
+    n_r = 64
+    q = _build_monotonic_19q((n_r,), scale=0.05, seed=4019, dtype=torch.float64)
+    # Include flat/tied rows and zero factor std rows
+    q[0, :] = 0.02
+    q[1, 3:8] = q[1, 3]
+    b = torch.randn(n_r, 3, dtype=torch.float64) * 0.05
+    b[2, :] = 0.0
+    cov = torch.eye(3, dtype=torch.float64) * 0.04
+    out_g = reconstruct_total_19q_from_idio_fp64(
+        q.cuda(), b.cuda(), cov.cuda(), method="exact_convolution", backend="cuda"
+    ).cpu()
+    out_r = reconstruct_total_19q_from_idio_fp64_reference(q, b, cov, method="exact_convolution")
+    err = float((out_g - out_r).abs().max().item())
+    assert err <= 1e-12, f"FE-4 exact_convolution err {err:.3e} > 1e-12"
+
+
+# ---------------------------------------------------------------------------
+# Commit 4 Pass-2 Remediation Regression Tests (#2547 / #2548 / #2549)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires live CUDA GPU for FE-2 gridDim")
+def test_c4_p2_fe2_large_t_65536_linearized_grid() -> None:
+    """Close C4A-P0-1: FE-2 linearized 1D gridDim.x handles T=65,536 (W in {1, 16}) cleanly."""
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    torch.manual_seed(65536)
+    x = torch.randn(65536, 4, device=dev, dtype=torch.float32)
+    for win in (1, 16):
+        out_n, out_s = scale_only_causal_revin_fp32(
+            x, window=win, time_dim=0, return_scale=True, backend="cuda"
+        )
+        assert out_n.shape == (65536, 4) and out_s.shape == (65536, 4), (
+            f"Unexpected shape for W={win}: {out_n.shape}"
+        )
+        assert bool(torch.isfinite(out_n).all().item()) and bool(
+            torch.isfinite(out_s).all().item()
+        ), f"Non-finite output at T=65536 W={win}"
+        # Spot-check boundary tail window against exact FP64 reference
+        tail_ref_n, tail_ref_s = scale_only_causal_revin_fp64_reference(
+            x[-64:].cpu(), window=win, time_dim=0, return_scale=True
+        )
+        err_n = float((out_n[-16:].cpu().double() - tail_ref_n[-16:]).abs().max().item())
+        err_s = float((out_s[-16:].cpu().double() - tail_ref_s[-16:]).abs().max().item())
+        assert err_n <= 1e-5 and err_s <= 1e-5, (
+            f"Tail mismatch at T=65536 W={win}: norm={err_n:.3e}, scale={err_s:.3e}"
+        )
+
+
+def test_c4_p2_fe2_active_nan_inf_propagation_and_eviction() -> None:
+    """Close C4A-P2-3 & CARBON-C4A-P1-1: active NaN/Inf propagates NaN, then evicts cleanly."""
+    enforce_strict_ieee_fp32()
+    targets: list[tuple[str, str]] = [("cpu", "cpu")]
+    if torch.cuda.is_available():
+        targets.append(("cuda", "cuda"))
+    for dev_str, be in targets:
+        dev = torch.device(dev_str)
+        x_clean = torch.linspace(1.0, 5.0, 20, device=dev, dtype=torch.float32).unsqueeze(1)
+        vm = torch.ones((20, 1), device=dev, dtype=torch.bool)
+        vm[7, 0] = False  # invalid bar inside poisoned window must stay 0.0 / eps_floor!
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            x_bad = x_clean.clone()
+            x_bad[5, 0] = bad_val
+            for mode in ("welford", "rms", "mad"):
+                for fb in (True, False):
+                    on_c, os_c = scale_only_causal_revin_fp32(
+                        x_clean,
+                        window=4,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        valid_mask=vm,
+                        time_dim=0,
+                        fallback_rms_on_degenerate=fb,
+                        return_scale=True,
+                        backend=be,  # type: ignore[arg-type]
+                        check_finite=False,
+                    )
+                    on_b, os_b = scale_only_causal_revin_fp32(
+                        x_bad,
+                        window=4,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        valid_mask=vm,
+                        time_dim=0,
+                        fallback_rms_on_degenerate=fb,
+                        return_scale=True,
+                        backend=be,  # type: ignore[arg-type]
+                        check_finite=False,
+                    )
+                    for t_idx in (5, 6, 8):
+                        assert bool(torch.isnan(on_b[t_idx, 0]).item()), (
+                            f"[{be}] {mode} fb={fb} bad={bad_val} t={t_idx} got {on_b[t_idx, 0]}"
+                        )
+                        assert bool(torch.isnan(os_b[t_idx, 0]).item()), (
+                            f"[{be}] {mode} fb={fb} bad={bad_val} t={t_idx} scale={os_b[t_idx, 0]}"
+                        )
+                    assert float(on_b[7, 0].item()) == 0.0, "Invalid cell leaked NaN"
+                    assert bool(torch.equal(on_b[:5, 0], on_c[:5, 0])), "Pre-NaN bar altered"
+                    assert bool(torch.equal(on_b[9:, 0], on_c[9:, 0])), (
+                        f"[{be}] {mode} failed to evict {bad_val} at t >= t_nan + W"
+                    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires live CUDA GPU for O(M*T) grad")
+def test_c4_p2_fe2_differentiable_twostack_omt_parity_and_memory() -> None:
+    """Close CARBON-C4A-P2-3: CUDA requires_grad=True runs exact O(M*T) Two-Stack fwd+bwd."""
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(2548)
+    for mode in ("welford", "rms"):
+        for exc in (False, True):
+            for fb in (True, False):
+                for win in (1, 5, 25):
+                    xb = torch.randn(17, 3, generator=gen, dtype=torch.float32)
+                    vm = torch.rand(17, 3, generator=gen) > 0.15
+                    gn = torch.randn(17, 3, generator=gen, dtype=torch.float32)
+                    gs = torch.randn(17, 3, generator=gen, dtype=torch.float32)
+                    xg = xb.to(dev).requires_grad_(True)
+                    xc = xb.clone().requires_grad_(True)
+                    ong, osg = scale_only_causal_revin_fp32(
+                        xg,
+                        window=win,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        valid_mask=vm.to(dev),
+                        time_dim=0,
+                        exclude_current=exc,
+                        fallback_rms_on_degenerate=fb,
+                        return_scale=True,
+                        backend="cuda",
+                    )
+                    onc, osc = scale_only_causal_revin_fp32(
+                        xc,
+                        window=win,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        valid_mask=vm,
+                        time_dim=0,
+                        exclude_current=exc,
+                        fallback_rms_on_degenerate=fb,
+                        return_scale=True,
+                        backend="cpu",
+                    )
+                    (ong * gn.to(dev) + osg * gs.to(dev)).sum().backward()
+                    (onc * gn + osc * gs).sum().backward()
+                    assert xg.grad is not None and xc.grad is not None, (
+                        f"Missing FE-2 backward grad for {mode} exc={exc} fb={fb} W={win}"
+                    )
+                    err = float((xg.grad.cpu() - xc.grad).abs().max().item())
+                    assert err <= 2e-5, (
+                        f"FE-2 O(M*T) grad drift {mode} exc={exc} fb={fb} W={win}: {err:.3e}"
+                    )
+
+    # Large (T=2048, M=64, W=1024): naive FP64 unfold alone would need 1.07 GiB; O(M*T) < 256 MiB!
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(dev)
+    xl = torch.randn(2048, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    yn, ys = scale_only_causal_revin_fp32(
+        xl, window=1024, time_dim=0, return_scale=True, backend="cuda"
+    )
+    (yn.sum() + ys.sum()).backward()
+    torch.cuda.synchronize()
+    peak_mib = torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0)
+    assert xl.grad is not None and bool(torch.isfinite(xl.grad).all().item()), (
+        "FE-2 large O(M*T) backward produced missing or non-finite gradient"
+    )
+    assert peak_mib < 256.0, f"Expected O(M*T) peak VRAM < 256 MiB, got {peak_mib:.1f} MiB"
+
+
+def test_c4_p2_fe_runtime_device_str_and_cache_normalization() -> None:
+    """Close CARBON-C4A-P2-1 & C4A-P2-4 in triton_v15_fe_and_targets."""
+    from mars_titan.v15.kernels import triton_v15_fe_and_targets as tfe
+
+    enforce_strict_ieee_fp32()
+    tfe.assert_strict_ieee_fp32_runtime("cpu")
+    tfe.assert_strict_ieee_fp32_runtime("cuda")
+
+    class _StrSub(str):
+        pass
+
+    for bad_dev in (_StrSub("cpu"), 42, None.__class__()):
+        if bad_dev is None:
+            continue
+        with pytest.raises(TypeError, match="device must be"):
+            tfe.assert_strict_ieee_fp32_runtime(bad_dev)  # type: ignore[arg-type]
+
+    if torch.cuda.is_available():
+        c_un = tfe._get_19q_constants(torch.device("cuda"))
+        c_ix = tfe._get_19q_constants(torch.device(f"cuda:{torch.cuda.current_device()}"))
+        assert c_un[0].data_ptr() == c_ix[0].data_ptr(), (
+            "cuda vs cuda:0 created duplicate _19Q_CONST_CACHE entry"
+        )
+
+
+def test_c4_p3_fe2_zero_cotangent_nan_causality_and_post_eviction() -> None:
+    """Close CARBON-C4A-R2-P1-1: zero-cotangent (0.0 * NaN) backward bleed on CPU & CUDA."""
+    enforce_strict_ieee_fp32()
+    nan = float("nan")
+    backends: list[tuple[torch.device, str, tuple[str, ...]]] = [
+        (torch.device("cpu"), "cpu", ("welford", "rms", "mad")),
+    ]
+    if torch.cuda.is_available():
+        backends.append((torch.device("cuda"), "cuda", ("welford", "rms")))
+
+    for dev, backend, modes in backends:
+        for mode in modes:
+            for exc in (False, True):
+                # Repro 1: Future NaN at t=3, loss ONLY on y[:, :3] (zero cotangent at t=3)
+                x_nan = torch.tensor(
+                    [[1.0, 2.0, 3.0, nan]], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                x_alt = torch.tensor(
+                    [[1.0, 2.0, 3.0, 999.0]], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                y_nan, s_nan = scale_only_causal_revin_fp32(
+                    x_nan,
+                    window=4,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend=backend,  # type: ignore[arg-type]
+                )
+                y_alt, s_alt = scale_only_causal_revin_fp32(
+                    x_alt,
+                    window=4,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend=backend,  # type: ignore[arg-type]
+                )
+                (y_nan[:, :3].sum() + 0.25 * s_nan[:, :3].sum()).backward()
+                (y_alt[:, :3].sum() + 0.25 * s_alt[:, :3].sum()).backward()
+                assert x_nan.grad is not None and x_alt.grad is not None, "Missing grads repro 1"
+                assert bool(torch.isfinite(x_nan.grad).all().item()), (
+                    f"Future NaN leaked into zero-cotangent grad ({backend}/{mode}/exc={exc}): "
+                    f"{x_nan.grad}"
+                )
+                assert torch.equal(x_nan.grad, x_alt.grad), (
+                    f"Causal grad mismatch vs sentinel ({backend}/{mode}/exc={exc}): "
+                    f"{x_nan.grad} vs {x_alt.grad}"
+                )
+
+                # Repro 2: Past evicted NaN at t=1 (W=3), loss ONLY on y[:, 5:]
+                x2_nan = torch.tensor(
+                    [[1.0, nan, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                x2_alt = torch.tensor(
+                    [[1.0, 999.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                y2_nan, s2_nan = scale_only_causal_revin_fp32(
+                    x2_nan,
+                    window=3,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend=backend,  # type: ignore[arg-type]
+                )
+                y2_alt, s2_alt = scale_only_causal_revin_fp32(
+                    x2_alt,
+                    window=3,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend=backend,  # type: ignore[arg-type]
+                )
+                (y2_nan[:, 5:].sum() + 0.25 * s2_nan[:, 5:].sum()).backward()
+                (y2_alt[:, 5:].sum() + 0.25 * s2_alt[:, 5:].sum()).backward()
+                assert x2_nan.grad is not None and x2_alt.grad is not None, "Missing grads repro 2"
+                assert bool(torch.isfinite(x2_nan.grad).all().item()), (
+                    f"Evicted NaN leaked into post-eviction grad ({backend}/{mode}/exc={exc}): "
+                    f"{x2_nan.grad}"
+                )
+                assert torch.equal(x2_nan.grad, x2_alt.grad), (
+                    f"Post-eviction grad mismatch ({backend}/{mode}/exc={exc}): "
+                    f"{x2_nan.grad} vs {x2_alt.grad}"
+                )
+
+                # Repro 3: Active nonzero cotangent on tainted step MUST still propagate NaN!
+                x3 = torch.tensor(
+                    [[1.0, nan, 2.0, 3.0, 4.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                y3 = scale_only_causal_revin_fp32(
+                    x3,
+                    window=2,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    backend=backend,  # type: ignore[arg-type]
+                )
+                y3[:, 2].sum().backward()
+                assert x3.grad is not None, "Missing grad repro 3"
+                assert bool(torch.isnan(x3.grad[0, 1]).item()), (
+                    f"Active NaN failed to poison window ({backend}/{mode}/exc={exc}): {x3.grad}"
+                )
+                assert bool(torch.isnan(x3.grad[0, 2]).item()), (
+                    f"Active NaN failed to poison t=2 ({backend}/{mode}/exc={exc}): {x3.grad}"
+                )
+                assert float(x3.grad[0, 3].item()) == 0.0 and float(x3.grad[0, 4].item()) == 0.0, (
+                    f"Active NaN leaked to future bars ({backend}/{mode}/exc={exc}): {x3.grad}"
+                )
+
+    # Exact parity on Carbon's two numerical vectors + CUDA == CPU bit parity + scale_out NaN prop
+    if torch.cuda.is_available():
+        for mode in ("welford", "rms"):
+            for exc in (False, True):
+                for raw, win, sl in (
+                    ([1.0, 2.0, 3.0, nan], 4, slice(0, 3)),
+                    ([1.0, nan, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 3, slice(5, None)),
+                ):
+                    xc = torch.tensor([raw], dtype=torch.float32, requires_grad=True)
+                    xg = torch.tensor([raw], device="cuda", dtype=torch.float32, requires_grad=True)
+                    yc = scale_only_causal_revin_fp32(
+                        xc,
+                        window=win,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        time_dim=1,
+                        exclude_current=exc,
+                        check_finite=False,
+                        backend="cpu",
+                    )
+                    yg = scale_only_causal_revin_fp32(
+                        xg,
+                        window=win,
+                        scale_mode=mode,  # type: ignore[arg-type]
+                        time_dim=1,
+                        exclude_current=exc,
+                        check_finite=False,
+                        backend="cuda",
+                    )
+                    yc[:, sl].sum().backward()
+                    yg[:, sl].sum().backward()
+                    assert xc.grad is not None and xg.grad is not None, "Missing parity grads"
+                    assert torch.allclose(xg.grad.cpu(), xc.grad, rtol=1e-6, atol=1e-6), (
+                        f"CUDA vs CPU zero-cotangent mismatch ({mode}/exc={exc}): "
+                        f"{xg.grad.cpu()} vs {xc.grad}"
+                    )
+                # Active nonzero cotangent on x[3]=NaN with exclude_current=exc: CPU==CUDA isnan
+                xc_a = torch.tensor([[1.0, 2.0, 3.0, nan]], dtype=torch.float32, requires_grad=True)
+                xg_a = torch.tensor(
+                    [[1.0, 2.0, 3.0, nan]], device="cuda", dtype=torch.float32, requires_grad=True
+                )
+                yc_a = scale_only_causal_revin_fp32(
+                    xc_a,
+                    window=4,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    backend="cpu",
+                )
+                yg_a = scale_only_causal_revin_fp32(
+                    xg_a,
+                    window=4,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    backend="cuda",
+                )
+                yc_a[:, 3].sum().backward()
+                yg_a[:, 3].sum().backward()
+                assert xc_a.grad is not None and xg_a.grad is not None, "Missing active grads"
+                assert torch.equal(torch.isnan(xg_a.grad.cpu()), torch.isnan(xc_a.grad)), (
+                    f"CUDA vs CPU active NaN mask mismatch ({mode}/exc={exc}): "
+                    f"{xg_a.grad.cpu()} vs {xc_a.grad}"
+                )
+                # Active nonzero grad on scale_out at tainted step propagates NaN on both
+                xc_s = torch.tensor([[1.0, nan, 2.0, 3.0]], dtype=torch.float32, requires_grad=True)
+                xg_s = torch.tensor(
+                    [[1.0, nan, 2.0, 3.0]], device="cuda", dtype=torch.float32, requires_grad=True
+                )
+                _, sc_s = scale_only_causal_revin_fp32(
+                    xc_s,
+                    window=2,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend="cpu",
+                )
+                _, sg_s = scale_only_causal_revin_fp32(
+                    xg_s,
+                    window=2,
+                    scale_mode=mode,  # type: ignore[arg-type]
+                    time_dim=1,
+                    exclude_current=exc,
+                    check_finite=False,
+                    return_scale=True,
+                    backend="cuda",
+                )
+                sc_s[:, 2].sum().backward()
+                sg_s[:, 2].sum().backward()
+                assert xc_s.grad is not None and xg_s.grad is not None, "Missing scale grads"
+                assert torch.equal(torch.isnan(xg_s.grad.cpu()), torch.isnan(xc_s.grad)), (
+                    f"CUDA vs CPU scale NaN mask mismatch ({mode}/exc={exc}): "
+                    f"{xg_s.grad.cpu()} vs {xc_s.grad}"
+                )

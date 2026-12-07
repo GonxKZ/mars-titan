@@ -45,6 +45,7 @@ from mars_titan.v15.kernels.triton_v15_geometry_kernels import (  # noqa: E402
 from mars_titan.v15.kernels.triton_v15_ssa_kernels import (  # noqa: E402
     BLACKWELL_TARGET_SPECS,
     MAX_DYNAMIC_SMEM_BYTES_SM12X,
+    _estimate_attn_bwd_smem_bytes,
     _estimate_attn_smem_bytes,
     assert_strict_ieee_fp32_runtime,
     causal_tssa_fp64_reference,
@@ -450,7 +451,7 @@ def _bench_one_crps(
 
     _triton_fb()
     bytes_f = n_rows * 23 * 4
-    # Strictly monotonic quantile grids execute the O(20) tl.cumsum fast-path (~250 FLOPs/row
+    # Sorted/tied quantile grids execute the O(19) guarded DS sequential fast-path (~250 FLOPs/row
     # CRPS, ~420 FLOPs/row CRPS+FZ0); tied/unsorted rows fall back to O(20^2) (~1200 / ~1550).
     flops_f = n_rows * (250 if fz_w == 0.0 else 420)
     shape_s = "N=4213,H=12,Q=19 (50556x20)"
@@ -826,7 +827,7 @@ def run_all_benchmarks(*, warmup: int = 25, rep: int = 100) -> dict[str, Any]:
     y_s = torch.randn(n_rows_crps, device="cuda", dtype=torch.float32) * 0.10
 
     for fz_w, kid, kname in [
-        (0.0, "K3-CRPS", "20-Atom CRPS_mix (FP64-acc)"),
+        (0.0, "K3-CRPS", "20-Atom CRPS_mix (DS-rn32/FP64)"),
         (0.35, "K3-CRPS-FZ0", "20-Atom CRPS_mix + FZ0"),
     ]:
         rows.extend(
@@ -867,29 +868,33 @@ def run_all_benchmarks(*, warmup: int = 25, rep: int = 100) -> dict[str, Any]:
     }
 
 
-def render_markdown_report(payload: dict[str, Any]) -> str:
+def render_markdown_report(
+    payload: dict[str, Any], *, before_payload: dict[str, Any] | None = None
+) -> str:
     """Render complete forensic Blackwell FP32 roofline Markdown report."""
     gb10 = BLACKWELL_TARGET_SPECS["GB10_SM121"]
     rtx = BLACKWELL_TARGET_SPECS["RTX_PRO_6000_SM120"]
     rows = payload["rows"]
+    before_map: dict[tuple[str, str, str], float] = {}
+    if before_payload is not None:
+        for br in before_payload.get("rows", []):
+            before_map[(br["kernel_id"], br["phase"], br["shape_desc"])] = float(br["triton_ms"])
     cc_tag = payload["compute_capability"].replace(".", "")
     smem_kib = MAX_DYNAMIC_SMEM_BYTES_SM12X // 1024
 
     exec_summary = (
-        "> **Executive Summary:** All 6 Commit-3B pure IEEE-754 `FP32` Blackwell Triton "
+        "> **Executive Summary:** All Commit-4 Unit A pure IEEE-754 `FP32` Blackwell Triton "
         "kernels (`T-SSA`, `FM-8 CS-SSA`, `20-Atom CRPS_mix`, `20-Atom CRPS_mix + FZ0`, "
-        "`Box-Neutral KKT Projection`, `Chunk-32 Gated DeltaNet + MIRAS-Yaad`, and "
-        "`F2 Pairwise SO(2) Retraction`) were compiled, verified against independent `FP64` "
-        "reference oracles (`max_abs_err <= 1e-5` fwd & analytical bwd, `0.000e+00` future "
-        "& FM-8 isolation), and benchmarked LIVE on local **`NVIDIA GB10 (sm_121)`** with "
-        '`allow_tf32=False` and `tl.dot(..., input_precision="ieee")`. Eliminating '
-        "intermediate LPDDR5X materializations delivers real measured speedups while "
-        "strictly respecting the `<= 96 KiB/CTA` Blackwell shared-memory ceiling for both "
-        "`GB10 (sm_121)` and `RTX PRO 6000 Blackwell (sm_120, max_parallel=2)`."
+        "`Box-Neutral KKT Projection`, `Chunked Gated DeltaNet + MIRAS-Yaad`, and "
+        "`F2 Pairwise SO(2) Retraction`) were compiled for `sm_120` & `sm_121`, verified against "
+        "independent `FP64` reference oracles (`0.000e+00` future & FM-8 isolation), and "
+        "benchmarked LIVE on uncontended **`NVIDIA GB10 (sm_121)`** under all 9 `#1934` "
+        '`fp32_precision="ieee"` knobs and `tl.dot(..., input_precision="ieee")`, strictly '
+        "respecting `<= 98,304 B` (`96 KiB`, below `101,376 B` opt-in HW ceiling) per CTA."
     )
 
     lines: list[str] = [
-        "# MARS-TITAN V15 — Commit 3B Pure IEEE `FP32` Blackwell Triton Kernels Roofline Report",
+        "# MARS-TITAN V15 — Commit 4 Pure IEEE `FP32` Blackwell Triton Kernels Roofline Report",
         "",
         exec_summary,
         "",
@@ -899,7 +904,7 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
         "|---|---|---|",
         (
             f"| **Timestamp (UTC) / Git SHA** | `{payload['timestamp_utc']}` / "
-            f"`{payload['git_sha']}` | Same Commit 3B binary/autotune space |"
+            f"`{payload['git_sha']}` | Identical Commit 4 binary/autotune space |"
         ),
         (
             f"| **Device & Arch** | `{payload['device_name']}` (`sm_{cc_tag}`, "
@@ -944,33 +949,65 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
         (
             "> **Methodology notes (`P2-2` / `P2-3`):** `K1-TSSA` and `K2-CSSSA` eager baselines "
             "pre-allocate their boolean masks outside the timed region. `K3-CRPS*` FLOPs reflect "
-            "the active `O(20)` `tl.cumsum` fast-path (`250` / `420` FLOPs/row; tied/unsorted "
-            "rows fall back to `O(20^2) ~= 1200 / 1550`). `K4-KKT` compares zero-host-sync Triton "
+            "the Commit 4 deterministic sequential `O(19)` guarded Double-Single (`.rn.f32` PTX "
+            "EFT) fast-path (`250` / `420` FLOPs/row, incl. sorted-with-ties rows per `#2481`; "
+            "genuinely unsorted / out-of-range / non-exact-clamp boundary rows route to the exact "
+            "`tl.float64` fallback). `K4-KKT` compares zero-host-sync Triton "
             "(`check_finite=False, strict_feasibility=False`) against zero-host-sync eager "
             "`_project_box_neutral_gross_nosync`; `K4-KKT-VAL` compares default validated Triton "
-            "(1 coalesced GPU->CPU sync) against `project_box_neutral_gross_exact`. "
+            "(fused 5-bit `int32` device-side validator + 1 tiny scalar read, or zero-sync via "
+            "`out_err_flag`) against `project_box_neutral_gross_exact`. "
             "Transition-zone `RTX PRO 6000` projections (`75.14 < AI < 113.55 FLOP/B`) use "
             "the exact roofline ratio `Peak_rtx / (BW_gb10 * AI)`."
         ),
         "",
-        (
-            "| Kernel | Phase | Shape | Eager (ms) | Triton FP32 (ms) | Speedup | "
-            "Eager->Triton VRAM (MiB) | AI (FLOP/B) | Achieved GB/s (% GB10) | "
-            "Achieved TFLOPS (% GB10) | Max Err vs FP64 | RTX 6000 Proj Full / Slot-2 (ms) |"
-        ),
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-
-    for r in rows:
-        lines.append(
-            f"| `{r['kernel_id']}` {r['name']} | `{r['phase']}` | `{r['shape_desc']}` | "
-            f"{r['eager_ms']:.3f} | **{r['triton_ms']:.3f}** | **{r['speedup']:.2f}x** | "
-            f"{r['eager_peak_mib']:.1f} -> {r['triton_peak_mib']:.1f} | "
-            f"{r['arith_intensity']:.1f} | {r['achieved_gbs']:.1f} ({r['gb10_bw_pct']:.1f}%) | "
-            f"{r['achieved_tflops']:.2f} ({r['gb10_compute_pct']:.1f}%) | "
-            f"`{r['max_abs_err_vs_fp64']:.2e}` | "
-            f"{r['rtx6000_full_proj_ms']:.3f} / {r['rtx6000_slot2_proj_ms']:.3f} |"
+    if before_map:
+        lines.extend(
+            [
+                (
+                    "| Kernel | Phase | Shape | Eager (ms) | Before Triton (ms) | "
+                    "After Triton (ms) | Delta | vs Eager | AI (FLOP/B) | "
+                    "Achieved GB/s (% GB10) | Max Err vs FP64 | RTX 6000 Full / Slot-2 (ms) |"
+                ),
+                "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
         )
+        for r in rows:
+            key = (r["kernel_id"], r["phase"], r["shape_desc"])
+            b_ms = before_map.get(key)
+            b_s = f"{b_ms:.3f}" if b_ms is not None else "-"
+            d_s = f"**{b_ms / max(r['triton_ms'], 1e-9):.2f}x**" if b_ms is not None else "-"
+            lines.append(
+                f"| `{r['kernel_id']}` {r['name']} | `{r['phase']}` | `{r['shape_desc']}` | "
+                f"{r['eager_ms']:.3f} | {b_s} | **{r['triton_ms']:.3f}** | {d_s} | "
+                f"**{r['speedup']:.2f}x** | {r['arith_intensity']:.1f} | "
+                f"{r['achieved_gbs']:.1f} ({r['gb10_bw_pct']:.1f}%) | "
+                f"`{r['max_abs_err_vs_fp64']:.2e}` | "
+                f"{r['rtx6000_full_proj_ms']:.3f} / {r['rtx6000_slot2_proj_ms']:.3f} |"
+            )
+    else:
+        lines.extend(
+            [
+                (
+                    "| Kernel | Phase | Shape | Eager (ms) | Triton FP32 (ms) | Speedup | "
+                    "Eager->Triton VRAM (MiB) | AI (FLOP/B) | Achieved GB/s (% GB10) | "
+                    "Achieved TFLOPS (% GB10) | Max Err vs FP64 | "
+                    "RTX 6000 Proj Full / Slot-2 (ms) |"
+                ),
+                "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in rows:
+            lines.append(
+                f"| `{r['kernel_id']}` {r['name']} | `{r['phase']}` | `{r['shape_desc']}` | "
+                f"{r['eager_ms']:.3f} | **{r['triton_ms']:.3f}** | **{r['speedup']:.2f}x** | "
+                f"{r['eager_peak_mib']:.1f} -> {r['triton_peak_mib']:.1f} | "
+                f"{r['arith_intensity']:.1f} | {r['achieved_gbs']:.1f} ({r['gb10_bw_pct']:.1f}%) | "
+                f"{r['achieved_tflops']:.2f} ({r['gb10_compute_pct']:.1f}%) | "
+                f"`{r['max_abs_err_vs_fp64']:.2e}` | "
+                f"{r['rtx6000_full_proj_ms']:.3f} / {r['rtx6000_slot2_proj_ms']:.3f} |"
+            )
 
     lines.extend(
         [
@@ -993,30 +1030,43 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
         ]
     )
 
+    eliminated_spill_reasons = {
+        (64, 64, 2, 4): "ELIMINATED (legacy 704-1544 B register spill; replaced by `warps=8`)",
+        (64, 32, 3, 4): "ELIMINATED (legacy 464 B register spill)",
+        (32, 32, 3, 4): "ELIMINATED (legacy 272 B register spill)",
+    }
     candidate_table = [
-        (64, 64, 2, 4),
-        (64, 64, 2, 8),
-        (64, 32, 2, 4),
-        (64, 32, 3, 4),
-        (32, 64, 2, 4),
-        (32, 32, 2, 4),
-        (32, 32, 3, 4),
-        (16, 16, 1, 4),
-        (128, 64, 4, 8),
+        (64, 64, 2, 4, "fwd"),
+        (64, 32, 3, 4, "fwd"),
+        (32, 32, 3, 4, "fwd"),
+        (128, 64, 4, 8, "fwd"),
+        (64, 32, 2, 8, "fwd"),
+        (64, 64, 2, 8, "fwd"),
+        (32, 64, 2, 8, "fwd"),
+        (32, 32, 2, 8, "fwd"),
+        (32, 32, 2, 4, "fwd"),
+        (32, 32, 1, 8, "bwd"),
+        (16, 16, 1, 4, "fwd"),
     ]
-    for bm, bn, stg, wrp in candidate_table:
-        s64 = _estimate_attn_smem_bytes(bm, bn, 64, stg)
-        s128 = _estimate_attn_smem_bytes(bm, bn, 128, stg)
+    for bm, bn, stg, wrp, role in candidate_table:
+        est_fn = _estimate_attn_bwd_smem_bytes if role == "bwd" else _estimate_attn_smem_bytes
+        s64 = est_fn(bm, bn, 64, stg)
+        s128 = est_fn(bm, bn, 128, stg)
         ok64 = s64 <= MAX_DYNAMIC_SMEM_BYTES_SM12X
         ok128 = s128 <= MAX_DYNAMIC_SMEM_BYTES_SM12X
-        if ok64 and ok128:
+        if (bm, bn, stg, wrp) in eliminated_spill_reasons:
+            status = eliminated_spill_reasons[(bm, bn, stg, wrp)]
+        elif role == "bwd" and ok64 and ok128:
+            status = "ADMITTED (`D<=128`, bwd `INV-C4-06`)"
+        elif ok64 and ok128:
             status = "ADMITTED (`D<=128`)"
         elif ok64:
             status = "ADMITTED (`D<=64`), PRUNED at `D=128` (SMEM > 96 KiB)"
         else:
             status = "ELIMINATED (H100 template exceeds 96 KiB Blackwell SMEM ceiling)"
+        suffix = " *(bwd)*" if role == "bwd" else ""
         lines.append(
-            f"| `({bm}, {bn}, stages={stg}, warps={wrp})` | "
+            f"| `({bm}, {bn}, stages={stg}, warps={wrp})`{suffix} | "
             f"{s64 / 1024.0:.1f} KiB | {s128 / 1024.0:.1f} KiB | {status} |"
         )
 
@@ -1032,38 +1082,42 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
             "|---|---|---|---|",
             (
                 "| `T-SSA` & `CS-SSA` | Logit `exp` overflow (`>88.7`), all-masked "
-                '`-inf - (-inf) = NaN`, TF32 truncation | `tl.dot(..., input_precision="ieee")`, '
-                "FP32 `tanh` softcap, max-shifted FP32 `tl.math.exp` online softmax + FP64 "
-                "backward delta reduction, explicit all-masked `0.0` guard | "
+                "`-inf - (-inf) = NaN`, TF32 truncation, `fm8_id` truncation | "
+                '`tl.dot(..., input_precision="ieee")`, FP32 `tanh` softcap, max-shifted FP32 '
+                "`exp2` online softmax + chunked FP64 backward delta reduction (`1D gridDim.x`), "
+                "`int8` `fm8_id` when in `[-128, 127]`, two-phase `cp.async` span + `Split-N` | "
                 "Zero `O(T^2)` HBM write; `<= 4e-6` vs FP64 oracle |"
             ),
             (
-                "| `20-Atom CRPS_mix + FZ0` | Catastrophic cancellation in `CRPS`, `expm1` "
-                "overflow, `log(<=0)` in `FZ0`, `(R,20,20)` HBM thrash | Full `tl.float64` "
-                "register-resident `O(20)` `tl.cumsum` energy score (with automatic tie/unsorted "
-                "fallback) + unique-rank `(VaR, ES)` + `c_0=1-l_min` | "
-                "Eliminates `~1 GB` HBM intermediates; `<= 1e-7` vs FP64 oracle |"
+                "| `20-Atom CRPS_mix + FZ0` | `enable_fp_fusion` Dekker break (`C4-DS-P0-2`), "
+                "catastrophic cancellation, `FZ0` near `e_s=1`, tied `abs(0).grad`, `NaN`/`Inf` "
+                "masking | Hybrid guarded PTX `.rn.f32` Double-Single deterministic sequential "
+                "`O(19)` loop (handles ties directly, `0` `associative_scan`) + Cody-Waite "
+                "`ds_expm1` + exact `#2481` per-row `tl.float64` fallback (bitcast `f64` literals, "
+                "exact `NaN`/`±Inf` propagation) | "
+                "48-bit `hi+lo <= 2e-9` vs FP64 oracle; `0` `.f64` ops on fast path |"
             ),
             (
                 "| `Box-Neutral KKT Proj` | Dual multiplier drift on tight/tiny (`1e-14`) boxes, "
-                "active-set mismatch in backward | Register-resident `tl.float64` early-exit "
-                "safeguarded Newton-bisection (scale-relative `tol_s=1e-14*scale`, "
-                "`gross_tol=1e-15`, exact boundary fast-paths, max 128 iters) + 1-sync "
-                "coalesced validation + exact implicit cotangent bwd | 1 CTA/row vs ~150 "
-                "PyTorch ops; `<= 1e-6` vs "
-                "`sota_decision_models` |"
+                "uninit rows on deferred fault, `CUDAGraph` sync stalls | Exact `tl.float64` "
+                "safeguarded Newton-bisection (`4e-16` bracket preserved, NO DS per `#2481`, "
+                "bitcast `f64` literals, chunked zero-spill `N in (1024, 4096]`) + fused 5-bit "
+                "`int32` validator + zero-sync sentinel-safe `out_err_flag` (incl. `N>4096`, "
+                "`N=0`, `cpu`) | 1 CTA/row; `<= 1e-6` vs `sota_decision_models` |"
             ),
             (
-                "| `Chunk-32 Gated DeltaNet + Yaad` | `10^4 sigma` outlier wipe, `alpha=0` "
-                "singular state inversion, key norm drift | FP64 unit-sphere key norm, FP64 "
-                "`hypot(||e_t||_2, delta)` `C^inf` MIRAS-Yaad brake, chunk-32 ckpts + L2 replay | "
-                "`32x` less state VRAM; exact at `alpha=0`; `<= 1e-5` vs FP64 |"
+                "| `Chunk-32 Gated DeltaNet + Yaad` | `10^4 sigma` outlier wipe, inter-warp "
+                "scratch race, `dalpha` cancellation/overflow | FP64 unit-sphere key norm, FP64 "
+                "`hypot(||e_t||_2, delta)` `C^inf` MIRAS-Yaad brake, exact FP64 `dalpha` dot, "
+                "adaptive L2 chunk (`8/16/32`) + `_cta_global_barrier` (`fence.acq_rel.cta`) | "
+                "Adaptive L2 replay; exact at `alpha=0`; `<= 1e-5` vs FP64 |"
             ),
             (
-                "| `F2 Pairwise SO(2)` | Square overflow (`>1e19`) & underflow (`<1e-19`) across "
-                "`1e-30..1e30` | `tl.float64` `libdevice.hypot` + exact 2D orthogonal tangent "
-                "`h_perp = (-h_ui, h_ur)` | Exact `||z_k||_2 == 1.0` to `<= 1e-6` across "
-                "`1e-30..1e30` |"
+                "| `F2 Pairwise SO(2)` | Square overflow/underflow (`1e-30..1e30`), collinear "
+                "`d || h` `fma.rn.f64` flip, subnormal bwd `+inf` | Aligned `.v2.b32` loads/stores "
+                "+ dyadic `ldexp` FP32 prescaling + guarded `.rn.f32` Kahan 2D det + uncontracted "
+                "`.rn.f64` exact binary64 fallback + subnormal bwd denominator floor (`2^-126`) + "
+                "exact `NaN` propagation | `||z_k||_2 == 1.0` (`<= 1e-6`), `0 deg` collinear |"
             ),
             "",
             "## 5. Verification, `compute-sanitizer` Commands, & Explicit Coverage Gaps",
@@ -1094,8 +1148,10 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
             ),
             (
                 "  2. `fused_box_neutral_kkt_proj_fp32` runs single-CTA register-resident Triton "
-                "for `N <= 4096` and cleanly delegates `N > 4096` to exact FP64 GPU "
-                "`project_box_neutral_gross_exact`."
+                "for `N <= 1024`, zero-spill chunked Triton (`BLOCK_C=1024`) for "
+                "`1024 < N <= 4096`, and delegates `N > 4096` to exact FP64 GPU "
+                "`project_box_neutral_gross_exact` (or zero-sync "
+                "`_project_box_neutral_gross_nosync` when `out_err_flag` is supplied)."
             ),
             (
                 "  3. `fused_gated_deltanet_yaad_fp32` runs register-resident Triton for "
@@ -1121,10 +1177,21 @@ def main() -> None:
         help="Destination path for Markdown roofline report",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON metrics dump")
+    parser.add_argument(
+        "--before-json",
+        type=Path,
+        default=None,
+        help="Optional BEFORE JSON payload to render BEFORE -> AFTER delta columns",
+    )
     args = parser.parse_args()
 
     payload = run_all_benchmarks(warmup=args.warmup, rep=args.rep)
-    md = render_markdown_report(payload)
+    before_payload = (
+        json.loads(args.before_json.read_text(encoding="utf-8"))
+        if args.before_json is not None
+        else None
+    )
+    md = render_markdown_report(payload, before_payload=before_payload)
     args.report_out.parent.mkdir(parents=True, exist_ok=True)
     args.report_out.write_text(md, encoding="utf-8")
     if args.json_out is not None:

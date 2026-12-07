@@ -81,6 +81,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from mars_titan.v15.contracts.horizon_labels import HORIZON_ID_TO_SLOT12
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
     INT64_MIN,
@@ -335,6 +336,21 @@ def _require_i64_timestamp_scalar(
     return ival
 
 
+_HORIZON_ID_12H_CANDIDATES: dict[HorizonId, tuple[str, ...]] = {
+    HorizonId.H_1MIN: ("H_1MIN", "H_1M"),
+    HorizonId.H_1W: ("H_1W", "H_7D"),
+    HorizonId.H_1MTH: ("H_1MTH",),
+    HorizonId.H_3MTH: ("H_3MTH",),
+}
+_HORIZON_ID_10H_CANDIDATES: dict[HorizonId, tuple[str, ...]] = {
+    HorizonId.H_1MIN: ("H_1MIN",),
+    HorizonId.H_30M: ("H_30M",),
+    HorizonId.H_1W: ("H_1W", "H_7D"),
+    HorizonId.H_1MTH: ("H_1MTH", "H_1M"),
+    HorizonId.H_3MTH: ("H_3MTH", "H_3M"),
+}
+
+
 def _resolve_horizon_slot(
     horizon_index: int | str | HorizonId | None,
     horizon_names: tuple[str, ...],
@@ -344,9 +360,11 @@ def _resolve_horizon_slot(
 ) -> int:
     """Resolve canonical horizon slot by name (`HorizonId`/`str`/`None->'H_O2O'`) or exact `int`.
 
-    CRITICAL (`CARBON-XSEAM-P0-1`): `HorizonId` is an `IntEnum` (`int(HorizonId.H_O2O) == 5`),
-    which collides with `'H_4H'` on 12-horizon Stage-2B outputs (where `'H_O2O'` is slot `7`).
-    Always inspect `isinstance(horizon_index, HorizonId)` BEFORE integer checks!
+    CRITICAL (`CARBON-XSEAM-P0-1` & `OPEN-MINOR-P2-A`): `HorizonId` is an `IntEnum`
+    (`int(HorizonId.H_O2O) == 5`, `HorizonId.H_1MTH.name == 'H_1M'`). On 12-horizon outputs
+    (`CANONICAL_12_HORIZON_CODES` where slot 0 is `'H_1M'` = 1-min and slot 9 is `'H_1MTH'` =
+    1-month), resolve via `HORIZON_ID_TO_SLOT12` and unambiguous 12H candidates so
+    `HorizonId.H_1MTH` NEVER aliases slot 0!
     """
     if horizon_index is None:
         try:
@@ -356,12 +374,39 @@ def _resolve_horizon_slot(
                 f"Default horizon {default_name!r} not found in horizon_names={horizon_names!r}"
             ) from exc
     elif isinstance(horizon_index, HorizonId):
-        try:
-            h_idx = horizon_names.index(horizon_index.name)
-        except ValueError as exc:
+        has_ambiguous_h1m = (
+            n_horizons != 12
+            and "H_1M" in horizon_names
+            and "H_1MTH" not in horizon_names
+            and ("H_30M" in horizon_names or "H_1MIN" in horizon_names)
+        )
+        if has_ambiguous_h1m and horizon_index in (HorizonId.H_1MIN, HorizonId.H_1MTH):
             raise ValueError(
-                f"HorizonId.{horizon_index.name} not found in horizon_names={horizon_names!r}"
-            ) from exc
+                "AMBIGUOUS_HORIZON_VOCAB: non-12H horizon_names mixes intraday markers "
+                "('H_30M'/'H_1MIN') with 'H_1M' without 'H_1MTH'; cannot resolve "
+                f"HorizonId.{horizon_index.name} in {horizon_names!r}"
+            )
+        is_12_vocab = n_horizons == 12 or "H_1MTH" in horizon_names or "H_1MIN" in horizon_names
+        cands = (
+            _HORIZON_ID_12H_CANDIDATES.get(horizon_index, (horizon_index.name,))
+            if is_12_vocab
+            else _HORIZON_ID_10H_CANDIDATES.get(horizon_index, (horizon_index.name,))
+        )
+        h_idx = -1
+        if n_horizons == 12 and horizon_index in HORIZON_ID_TO_SLOT12:
+            slot12 = int(HORIZON_ID_TO_SLOT12[horizon_index])
+            if 0 <= slot12 < len(horizon_names) and horizon_names[slot12] in cands:
+                h_idx = slot12
+        if h_idx < 0:
+            for cand in cands:
+                if cand in horizon_names:
+                    h_idx = horizon_names.index(cand)
+                    break
+        if h_idx < 0:
+            raise ValueError(
+                f"HorizonId.{horizon_index.name} (candidates={cands!r}) not found in "
+                f"horizon_names={horizon_names!r}"
+            )
     elif type(horizon_index) is str:
         try:
             h_idx = horizon_names.index(horizon_index)

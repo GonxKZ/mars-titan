@@ -172,8 +172,15 @@ def enforce_strict_ieee_fp32() -> None:
             mkldnn_be.allow_tf32 = False
 
 
-def assert_strict_ieee_fp32_runtime(device: torch.device | None = None) -> None:
+def assert_strict_ieee_fp32_runtime(device: torch.device | str | None = None) -> None:
     """Fail closed under active mixed-precision context or non-IEEE FP32 mode (#1934)."""
+    if device is not None:
+        if type(device) is str:
+            device = torch.device(device)
+        elif not isinstance(device, torch.device):
+            raise TypeError(
+                f"device must be a torch.device, plain str, or None; got {type(device).__name__}"
+            )
     if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
         raise RuntimeError(
             "V15 #1934 precision violation: active mixed-precision context is forbidden; "
@@ -324,11 +331,58 @@ def _resolve_backend(backend: BackendMode, device: torch.device) -> Literal["tri
 
 
 def _estimate_attn_smem_bytes(block_m: int, block_n: int, block_d: int, num_stages: int) -> int:
-    """Estimate Blackwell CTA shared memory footprint for FP32 (4 B/elem) tiled attention."""
-    # Pipelined K and V tiles in SMEM + modest alignment slack; Q remains register-resident.
+    """Estimate Blackwell CTA shared memory footprint for FP32 (4 B/elem) tiled attention.
+
+    Fixed for C4-BW-P1-0 (#2481 / #2475): Triton stages the FULL ``Q`` tile in SMEM for
+    scalar IEEE ``tl.dot(..., input_precision="ieee")`` (previously ``q_bytes // 2``
+    under-estimated ``HD=128 (64x32, s=2)`` by ``+16,512 B`` -> ``98,432 B`` with mask!).
+    Also includes ``2 * block_m * block_n + 1024`` score/mask/reduction staging slack
+    (covering ``D=32`` tiles like ``64x64``) so ``actual <= est <= 98,304 B`` across all ``D``.
+    """
     kv_stage_bytes = 2 * block_n * block_d * 4
     q_bytes = block_m * block_d * 4
-    return int(num_stages * kv_stage_bytes + q_bytes // 2)
+    return int(num_stages * kv_stage_bytes + q_bytes + 2 * block_m * block_n + 1024)
+
+
+def _estimate_attn_bwd_smem_bytes(block_m: int, block_n: int, block_d: int, num_stages: int) -> int:
+    """Conservative Blackwell CTA shared memory estimate for FP32 tiled attention backward."""
+    # Backward pipelines 2 operand tiles (Q, dO or K, V) + stationary pair + score scratch + slack
+    return int(
+        num_stages * 2 * max(block_m, block_n) * block_d * 4
+        + 2 * min(block_m, block_n) * block_d * 4
+        + block_m * block_n * 4
+        + 2048
+    )
+
+
+def _select_csssa_num_splits(
+    device: torch.device,
+    bsz: int,
+    h_q: int,
+    n_assets: int,
+    *,
+    ref_block_m: int = 32,
+    target_sm_count: int | None = None,
+) -> int:
+    """Choose deterministic Split-N factor for K2-CSSSA so small grids saturate sm_120 (188 SMs)."""
+    if n_assets < 256 or bsz <= 0 or h_q <= 0:
+        return 1
+    if target_sm_count is not None:
+        sm_count = int(target_sm_count)
+    elif device.type == "cuda":
+        try:
+            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        except Exception:
+            sm_count = 48
+    else:
+        return 1
+    base_ctas = bsz * h_q * ((n_assets + ref_block_m - 1) // ref_block_m)
+    if base_ctas >= sm_count:
+        return 1
+    for splits in (2, 4):
+        if base_ctas * splits >= sm_count and (n_assets // splits) >= 64:
+            return splits
+    return 4 if (n_assets // 4) >= 64 else 2
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +390,26 @@ def _estimate_attn_smem_bytes(block_m: int, block_n: int, block_d: int, num_stag
 # ---------------------------------------------------------------------------
 
 if _HAS_TRITON:
+    _SSA_LOG2E: Any = tl.constexpr(1.4426950408889634)
+    _SSA_LN2: Any = tl.constexpr(0.6931471805599453)
+    _SSA_GROUP_M: Any = tl.constexpr(8)
+
+    @triton.jit
+    def _bit_or_i32(a, b):
+        return a | b
+
+    @triton.jit
+    def _swizzle_tile_bh(pid_lin, num_tiles, num_bh, GROUP_M: tl.constexpr):
+        """GROUP_SIZE_M=8 L2-cache swizzle sharing K/V tiles across concurrent GQA heads."""
+        group_size = tl.minimum(GROUP_M, num_tiles)
+        num_pid_in_group = group_size * num_bh
+        group_id = pid_lin // num_pid_in_group
+        first_tile = group_id * group_size
+        cur_group = tl.minimum(num_tiles - first_tile, group_size)
+        in_group = pid_lin % num_pid_in_group
+        pid_tile = first_tile + (in_group % cur_group)
+        pid_bh = in_group // cur_group
+        return pid_tile, pid_bh
 
     def _prune_sm12x_attn_configs(
         configs: list[Any], named_args: dict[str, Any], **kwargs: Any
@@ -353,14 +427,17 @@ if _HAS_TRITON:
             return [triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1)]
         return kept
 
+    # Commit 4 zero-spill dual-Blackwell (sm_120/sm_121) forward autotune space:
+    # Eliminated legacy (64,64,w=4,s=2) [704-1544B spill], (64,32,w=4,s=3) [464B spill],
+    # (32,32,w=4,s=3) [272B spill], and H100 (128,64,w=8,s=4) [>144 KiB SMEM].
     _SM12X_ATTN_FWD_CONFIGS: list[Any] = [
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 32}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
     ]
 
@@ -373,21 +450,22 @@ if _HAS_TRITON:
             bm = int(cfg.kwargs["BLOCK_M"])
             bn = int(cfg.kwargs["BLOCK_N"])
             stages = int(cfg.num_stages)
-            # Backward pipelines 2 operand tiles (Q, dO or K, V) + stationary pair + score scratch
-            est = int(stages * 2 * max(bm, bn) * block_d * 4 + 2 * min(bm, bn) * block_d * 4)
-            est += int(bm * bn * 4)
+            est = _estimate_attn_bwd_smem_bytes(bm, bn, block_d, stages)
             if est <= MAX_DYNAMIC_SMEM_BYTES_SM12X:
                 kept.append(cfg)
         if not kept:
             return [triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1)]
         return kept
 
+    # Includes (32, 32, w=8, s=1) (~69 KiB @ HD=128) so HD=128 bwd is NOT starved down to 16x32!
     _SM12X_ATTN_BWD_CONFIGS: list[Any] = [
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 32}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=8, num_stages=1),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
     ]
 
@@ -431,6 +509,7 @@ if _HAS_TRITON:
         stride_lt,
         H_Q: tl.constexpr,
         GQA_GROUP: tl.constexpr,
+        NUM_BH,
         T,
         T_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -440,12 +519,15 @@ if _HAS_TRITON:
         HAS_MASK: tl.constexpr,
         USE_SOFTCAP: tl.constexpr,
         USE_WINDOW: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        num_m = tl.cdiv(T, BLOCK_M)
+        pid_m_raw, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_m, NUM_BH, _SSA_GROUP_M)
+        # Reverse-causal LPT schedule: longest causal tiles (pid_m = num_m - 1) start in wave 1!
+        pid_m = num_m - 1 - pid_m_raw
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
         h_kv = h_q // GQA_GROUP
@@ -479,33 +561,165 @@ if _HAS_TRITON:
         neg_inf_f32 = tl.full([], -float("inf"), dtype=tl.float32)
         nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
 
-        q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-        q_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1) > 0
-        )
-        q_clean = tl.where(q_fin, q_blk, 0.0)
+        if not ASSUME_FINITE:
+            q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+            q_row_bad = (
+                tl.reduce(
+                    (q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32),
+                    axis=1,
+                    combine_fn=_bit_or_i32,
+                )
+                != 0
+            )
+            q_blk = tl.where(q_fin, q_blk, 0.0)
+        else:
+            q_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
 
-        # Online softmax state: max-shifted pure IEEE-754 FP32 (full Blackwell FP32 SFU/FMA rate).
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
         row_poison_lse = tl.zeros([BLOCK_M], dtype=tl.int1)
         row_poison_out = tl.zeros([BLOCK_M], dtype=tl.int1)
 
-        # Strictly causal key loop bounds: j <= max_m_in_tile & j >= min_m_in_tile - W + 1.
         start_m = pid_m * BLOCK_M
         hi_n = tl.minimum(T, start_m + BLOCK_M)
         if USE_WINDOW:
             lo_n_raw = start_m - WINDOW_SIZE + 1
             lo_n = tl.maximum(0, (lo_n_raw // BLOCK_N) * BLOCK_N)
+            int_hi = lo_n
         else:
             lo_n = 0
+            int_hi = (start_m // BLOCK_N) * BLOCK_N
 
         sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
         cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
         inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
+        k_base = k_ptr + b_idx * stride_kb + h_kv * stride_kh
+        v_base = v_ptr + b_idx * stride_vb + h_kv * stride_vh
 
-        for start_n in range(lo_n, hi_n, BLOCK_N):
+        # Phase A: Strictly interior full causal tiles (ZERO triangle mask or n<T bounds check!)
+        if not USE_WINDOW:
+            for start_n in range(0, int_hi, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                if HAS_MASK:
+                    k_valid = tl.load(mask_ptr + b_idx * stride_mb + offs_n * stride_mt) != 0
+                    k_blk = tl.load(
+                        k_base + offs_n[:, None] * stride_kt + offs_d[None, :] * stride_kd,
+                        mask=k_valid[:, None] & d_in_bounds[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    k_valid = tl.full([BLOCK_N], True, dtype=tl.int1)
+                    k_blk = tl.load(
+                        k_base + offs_n[:, None] * stride_kt + offs_d[None, :] * stride_kd,
+                        mask=d_in_bounds[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+
+                if ASSUME_FINITE:
+                    s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    if HAS_MASK:
+                        pv = q_valid[:, None] & k_valid[None, :]
+                        s_m = tl.where(pv, s, neg_inf_f32)
+                        m_new = tl.maximum(m_i, tl.max(s_m, axis=1))
+                        ra = m_new > neg_inf_f32
+                        pa = m_i > neg_inf_f32
+                        mns = tl.where(ra, m_new, 0.0)
+                        alpha = tl.where(pa & ra, tl.math.exp2((m_i - mns) * _SSA_LOG2E), 0.0)
+                        p = tl.where(
+                            pv & ra[:, None], tl.math.exp2((s - mns[:, None]) * _SSA_LOG2E), 0.0
+                        )
+                    else:
+                        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+                        pa = m_i > neg_inf_f32
+                        alpha = tl.where(pa, tl.math.exp2((m_i - m_new) * _SSA_LOG2E), 0.0)
+                        p = tl.math.exp2((s - m_new[:, None]) * _SSA_LOG2E)
+                    v_blk = tl.load(
+                        v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
+                        mask=(k_valid[:, None] & d_in_bounds[None, :])
+                        if HAS_MASK
+                        else d_in_bounds[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = acc * alpha[:, None] + tl.dot(p, v_blk, input_precision="ieee")
+                    m_i = m_new
+                else:
+                    k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                    k_col_bad = (
+                        tl.reduce(
+                            (k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32),
+                            axis=1,
+                            combine_fn=_bit_or_i32,
+                        )
+                        != 0
+                    )
+                    k_blk = tl.where(k_fin, k_blk, 0.0)
+                    s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    v_blk = tl.load(
+                        v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
+                        mask=(k_valid[:, None] & d_in_bounds[None, :])
+                        if HAS_MASK
+                        else d_in_bounds[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                    v_col_bad = (
+                        tl.reduce(
+                            (k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32),
+                            axis=1,
+                            combine_fn=_bit_or_i32,
+                        )
+                        != 0
+                    )
+                    v_blk = tl.where(v_fin, v_blk, 0.0)
+
+                    pair_valid = q_valid[:, None] & k_valid[None, :]
+                    s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                    s_clean = tl.where(s_fin, s, 0.0)
+                    # Single 4-bit OR reduction replaces 4 separate per-tile tl.sum barriers!
+                    p_bits = tl.where(
+                        pair_valid,
+                        1
+                        | tl.where(~s_fin, 2, 0)
+                        | tl.where(k_col_bad[None, :], 4, 0)
+                        | tl.where(v_col_bad[None, :], 8, 0),
+                        0,
+                    )
+                    row_bits = tl.reduce(p_bits, axis=1, combine_fn=_bit_or_i32)
+                    row_poison_lse = (
+                        row_poison_lse | (q_row_bad & ((row_bits & 1) != 0)) | ((row_bits & 6) != 0)
+                    )
+                    row_poison_out = row_poison_out | row_poison_lse | ((row_bits & 8) != 0)
+
+                    s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
+                    m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                    row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
+                    prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
+                    m_new_safe = tl.where(row_active, m_new, 0.0)
+                    alpha = tl.where(
+                        prev_active & row_active,
+                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        0.0,
+                    )
+                    p_valid = pair_valid & s_fin & row_active[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = acc * alpha[:, None] + tl.dot(p, v_blk, input_precision="ieee")
+                    m_i = m_new
+
+        # Phase B: Diagonal / windowed boundary tiles (exact causal & window masks)
+        for start_n in range(int_hi, hi_n, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_in_bounds = offs_n < T
             if HAS_MASK:
@@ -520,86 +734,117 @@ if _HAS_TRITON:
             else:
                 k_valid = n_in_bounds
 
-            k_ptrs = (
-                k_ptr
-                + b_idx * stride_kb
-                + h_kv * stride_kh
-                + offs_n[:, None] * stride_kt
-                + offs_d[None, :] * stride_kd
-            )
-            v_ptrs = (
-                v_ptr
-                + b_idx * stride_vb
-                + h_kv * stride_vh
-                + offs_n[:, None] * stride_vt
-                + offs_d[None, :] * stride_vd
-            )
-            k_blk = tl.load(k_ptrs, mask=k_valid[:, None] & d_in_bounds[None, :], other=0.0).to(
-                tl.float32
-            )
-            v_blk = tl.load(v_ptrs, mask=k_valid[:, None] & d_in_bounds[None, :], other=0.0).to(
-                tl.float32
-            )
-
-            # P0-2: Sanitize non-finite entries BEFORE tl.dot to eliminate 0.0 * NaN bleed
-            k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-            k_col_bad = (
-                tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            k_clean = tl.where(k_fin, k_blk, 0.0)
-
-            v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-            v_col_bad = (
-                tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            v_clean = tl.where(v_fin, v_blk, 0.0)
-
-            # Strict pure IEEE-754 FP32 matmul (ZERO TF32!)
-            qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-            s = qk * sm_scale_f32
-            if USE_SOFTCAP:
-                s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+            k_blk = tl.load(
+                k_base + offs_n[:, None] * stride_kt + offs_d[None, :] * stride_kd,
+                mask=k_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
 
             pair_valid = (offs_n[None, :] <= offs_m[:, None]) & q_valid[:, None] & k_valid[None, :]
             if USE_WINDOW:
                 pair_valid = pair_valid & (offs_n[None, :] >= (offs_m[:, None] - WINDOW_SIZE + 1))
 
-            s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-            s_clean = tl.where(s_fin, s, 0.0)
-            row_has_pair = tl.sum(pair_valid.to(tl.int32), axis=1) > 0
-            bad_s_row = tl.sum((pair_valid & (~s_fin)).to(tl.int32), axis=1) > 0
-            bad_k_row = tl.sum((pair_valid & k_col_bad[None, :]).to(tl.int32), axis=1) > 0
-            bad_v_row = tl.sum((pair_valid & v_col_bad[None, :]).to(tl.int32), axis=1) > 0
-            row_poison_lse = row_poison_lse | (q_row_bad & row_has_pair) | bad_k_row | bad_s_row
-            row_poison_out = row_poison_out | row_poison_lse | bad_v_row
+            if ASSUME_FINITE:
+                s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                if USE_SOFTCAP:
+                    s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                s_masked = tl.where(pair_valid, s, neg_inf_f32)
+                m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                row_active = m_new > neg_inf_f32
+                prev_active = m_i > neg_inf_f32
+                m_new_safe = tl.where(row_active, m_new, 0.0)
+                alpha = tl.where(
+                    prev_active & row_active, tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E), 0.0
+                )
+                p_valid = pair_valid & row_active[:, None]
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    0.0,
+                )
+                v_blk = tl.load(
+                    v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
+                    mask=k_valid[:, None] & d_in_bounds[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p, v_blk, input_precision="ieee")
+                m_i = m_new
+            else:
+                k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                k_col_bad = (
+                    tl.reduce(
+                        (k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    != 0
+                )
+                k_blk = tl.where(k_fin, k_blk, 0.0)
+                s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                if USE_SOFTCAP:
+                    s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                v_blk = tl.load(
+                    v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
+                    mask=k_valid[:, None] & d_in_bounds[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                v_col_bad = (
+                    tl.reduce(
+                        (k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    != 0
+                )
+                v_blk = tl.where(v_fin, v_blk, 0.0)
 
-            s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
-            m_blk = tl.max(s_masked, axis=1)
-            m_new = tl.maximum(m_i, m_blk)
+                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                s_clean = tl.where(s_fin, s, 0.0)
+                p_bits = tl.where(
+                    pair_valid,
+                    1
+                    | tl.where(~s_fin, 2, 0)
+                    | tl.where(k_col_bad[None, :], 4, 0)
+                    | tl.where(v_col_bad[None, :], 8, 0),
+                    0,
+                )
+                row_bits = tl.reduce(p_bits, axis=1, combine_fn=_bit_or_i32)
+                row_poison_lse = (
+                    row_poison_lse | (q_row_bad & ((row_bits & 1) != 0)) | ((row_bits & 6) != 0)
+                )
+                row_poison_out = row_poison_out | row_poison_lse | ((row_bits & 8) != 0)
 
-            # P2-1: Exact IEEE-754 finiteness test (no -1e37 cutoff clipping valid negative logits!)
-            row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
-            prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
-            m_new_safe = tl.where(row_active, m_new, 0.0)
-            alpha_arg = tl.where(prev_active & row_active, m_i - m_new_safe, 0.0)
-            alpha = tl.where(prev_active & row_active, tl.math.exp(alpha_arg), 0.0)
-
-            p_valid = pair_valid & s_fin & row_active[:, None]
-            p_arg = tl.where(p_valid, s_clean - m_new_safe[:, None], -1e9)
-            p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p, v_clean, input_precision="ieee")
-            m_i = m_new
+                s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
+                m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
+                prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
+                m_new_safe = tl.where(row_active, m_new, 0.0)
+                alpha = tl.where(
+                    prev_active & row_active,
+                    tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                    0.0,
+                )
+                p_valid = pair_valid & s_fin & row_active[:, None]
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(
+                        tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                    ),
+                    0.0,
+                )
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p, v_blk, input_precision="ieee")
+                m_i = m_new
 
         valid_row = (l_i > 0.0) & (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
         safe_l = tl.where(valid_row, l_i, 1.0)
         out = tl.where(valid_row[:, None], acc / safe_l[:, None], 0.0)
         lse = tl.where(valid_row, m_i + tl.math.log(safe_l), neg_inf_f32)
-        out = tl.where(row_poison_out[:, None], nan_f32, out)
-        lse = tl.where(row_poison_lse, nan_f32, lse)
+        if not ASSUME_FINITE:
+            out = tl.where(row_poison_out[:, None], nan_f32, out)
+            lse = tl.where(row_poison_lse, nan_f32, lse)
 
         o_ptrs = (
             out_ptr
@@ -639,44 +884,47 @@ if _HAS_TRITON:
         BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        """Zero-spill chunked exact FP64 backward delta preprocess (1D gridDim.x)."""
+        pid = tl.program_id(0).to(tl.int64)
+        num_m = tl.cdiv(tl.zeros([], dtype=tl.int64) + T, BLOCK_M)
+        pid_m = pid % num_m
+        pid_bh = pid // num_m
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_d = tl.arange(0, BLOCK_D)
-        mask_md = (offs_m[:, None] < T) & (offs_d[None, :] < D)
-
-        o_val = tl.load(
-            o_ptr
-            + b_idx * stride_ob
-            + h_q * stride_oh
-            + offs_m[:, None] * stride_ot
-            + offs_d[None, :] * stride_od,
-            mask=mask_md,
-            other=0.0,
-        ).to(tl.float64)
-        do_val = tl.load(
-            do_ptr
-            + b_idx * stride_dob
-            + h_q * stride_doh
-            + offs_m[:, None] * stride_dot
-            + offs_d[None, :] * stride_dod,
-            mask=mask_md,
-            other=0.0,
-        ).to(tl.float64)
-        prod = tl.where(do_val != 0.0, o_val * do_val, 0.0)
-        delta = tl.sum(prod, axis=1).to(tl.float32)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_mask = offs_m < T
+        STEP_D: tl.constexpr = 32 if BLOCK_D > 32 else BLOCK_D
+        acc = tl.zeros([BLOCK_M], dtype=tl.float64)
+        o_base = o_ptr + b_idx * stride_ob + h_q * stride_oh + offs_m[:, None] * stride_ot
+        do_base = do_ptr + b_idx * stride_dob + h_q * stride_doh + offs_m[:, None] * stride_dot
+        for d0 in range(0, D, STEP_D):
+            offs_d = d0 + tl.arange(0, STEP_D)
+            mask_md = m_mask[:, None] & (offs_d[None, :] < D)
+            o_val = tl.load(o_base + offs_d[None, :] * stride_od, mask=mask_md, other=0.0).to(
+                tl.float64
+            )
+            do_val = tl.load(do_base + offs_d[None, :] * stride_dod, mask=mask_md, other=0.0).to(
+                tl.float64
+            )
+            acc += tl.sum(tl.where(do_val != 0.0, o_val * do_val, 0.0), axis=1)
         tl.store(
             delta_ptr + b_idx * stride_db + h_q * stride_dh + offs_m * stride_dt,
-            delta,
-            mask=offs_m < T,
+            acc.to(tl.float32),
+            mask=m_mask,
+            eviction_policy="evict_first",
         )
 
     @triton.autotune(
         configs=_SM12X_ATTN_BWD_CONFIGS,
-        key=["T_BUCKET", "BLOCK_D", "HAS_MASK", "USE_SOFTCAP", "USE_WINDOW", "HAS_GRAD_LSE"],
+        key=[
+            "T_BUCKET",
+            "BLOCK_D",
+            "HAS_MASK",
+            "USE_SOFTCAP",
+            "USE_WINDOW",
+            "HAS_GRAD_LSE",
+        ],
         prune_configs_by={"early_config_prune": _prune_sm12x_attn_bwd_configs},
     )
     @triton.jit
@@ -728,6 +976,7 @@ if _HAS_TRITON:
         stride_dvd,
         H_Q: tl.constexpr,
         GQA_GROUP: tl.constexpr,
+        NUM_BH,
         T,
         T_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -738,13 +987,15 @@ if _HAS_TRITON:
         USE_SOFTCAP: tl.constexpr,
         USE_WINDOW: tl.constexpr,
         HAS_GRAD_LSE: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        # Parallelized over (N_tiles, B * H_Q) -> ZERO atomics, bitwise deterministic!
-        pid_n = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        # Parallel over (N_tiles * B * H_Q) with GROUP_SIZE_M=8 L2 swizzle & LPT (pid_n=0 longest).
+        # ZERO atomics -> bitwise deterministic!
+        num_n = tl.cdiv(T, BLOCK_N)
+        pid_n, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_n, NUM_BH, _SSA_GROUP_M)
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
         h_kv = h_q // GQA_GROUP
@@ -785,16 +1036,22 @@ if _HAS_TRITON:
 
         pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
         nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
-        k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-        k_col_bad = (
-            tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1) > 0
-        )
-        k_clean = tl.where(k_fin, k_blk, 0.0)
-        v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-        v_col_bad = (
-            tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1) > 0
-        )
-        v_clean = tl.where(v_fin, v_blk, 0.0)
+        if not ASSUME_FINITE:
+            k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+            v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+            kd_act = k_valid[:, None] & d_in_bounds[None, :]
+            kv_bad_bits = tl.reduce(
+                (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                axis=1,
+                combine_fn=_bit_or_i32,
+            )
+            k_col_bad = (kv_bad_bits & 1) != 0
+            v_col_bad = (kv_bad_bits & 2) != 0
+            k_blk = tl.where(k_fin, k_blk, 0.0)
+            v_blk = tl.where(v_fin, v_blk, 0.0)
+        else:
+            k_col_bad = tl.zeros([BLOCK_N], dtype=tl.int1)
+            v_col_bad = tl.zeros([BLOCK_N], dtype=tl.int1)
 
         dk_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
         dv_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
@@ -868,96 +1125,142 @@ if _HAS_TRITON:
             if USE_WINDOW:
                 pair_valid = pair_valid & (offs_n[None, :] >= (offs_m[:, None] - WINDOW_SIZE + 1))
 
-            q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-            q_row_bad = (
-                tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            q_clean = tl.where(q_fin, q_blk, 0.0)
-
-            do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
-            do_row_bad = (
-                tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~do_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            do_row_nz = (
-                tl.sum(
-                    (q_valid[:, None] & d_in_bounds[None, :] & (do_blk != 0.0)).to(tl.int32), axis=1
+            if ASSUME_FINITE:
+                qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee")
+                s_raw = qk * sm_scale_f32
+                if USE_SOFTCAP:
+                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    s = cap_f32 * tanh_u
+                else:
+                    s = s_raw
+                row_has_lse = lse_m > -pos_inf_f32
+                lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                p_valid = pair_valid & row_has_lse[:, None]
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    0.0,
                 )
-                > 0
-            )
-            do_clean = tl.where(do_fin, do_blk, 0.0)
-
-            delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
-            delta_row_bad = q_valid & (~delta_fin)
-            delta_clean = tl.where(delta_fin, delta_m, 0.0)
-
-            glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
-            glse_row_bad = q_valid & (~glse_fin)
-            glse_row_nz = q_valid & (glse_m != 0.0)
-            glse_clean = tl.where(glse_fin, glse_m, 0.0)
-
-            qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-            s_raw = qk * sm_scale_f32
-            if USE_SOFTCAP:
-                tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
-                s = cap_f32 * tanh_u
+                dv_acc = tl.dot(tl.trans(p), do_blk, acc=dv_acc, input_precision="ieee")
+                dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
+                ds = p * (dp - delta_m[:, None] + glse_m[:, None])
+                if USE_SOFTCAP:
+                    ds_raw = ds * (1.0 - tanh_u * tanh_u)
+                else:
+                    ds_raw = ds
+                ds_raw = tl.where(p_valid, ds_raw, 0.0)
+                dk_acc = tl.dot(tl.trans(ds_raw), q_blk, acc=dk_acc, input_precision="ieee")
             else:
-                tanh_u = tl.zeros_like(s_raw)
-                s = s_raw
+                q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+                do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
+                qd_act = q_valid[:, None] & d_in_bounds[None, :]
+                qdo_bits = tl.reduce(
+                    (qd_act & (~q_fin)).to(tl.int32)
+                    | ((qd_act & (~do_fin)).to(tl.int32) << 1)
+                    | ((qd_act & (do_blk != 0.0)).to(tl.int32) << 2),
+                    axis=1,
+                    combine_fn=_bit_or_i32,
+                )
+                q_row_bad = (qdo_bits & 1) != 0
+                do_row_bad = (qdo_bits & 2) != 0
+                do_row_nz = (qdo_bits & 4) != 0
+                q_clean = tl.where(q_fin, q_blk, 0.0)
+                do_clean = tl.where(do_fin, do_blk, 0.0)
 
-            s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-            s_clean = tl.where(s_fin, s, 0.0)
-            row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
-            lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
-            lse_safe = tl.where(row_has_lse, lse_m, 0.0)
-            p_valid = pair_valid & row_has_lse[:, None] & s_fin
-            p_arg = tl.where(p_valid, s_clean - lse_safe[:, None], -1e9)
-            p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-            p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
-            p_clean = tl.where(p_fin, p, 0.0)
+                delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
+                delta_row_bad = q_valid & (~delta_fin)
+                delta_clean = tl.where(delta_fin, delta_m, 0.0)
 
-            row_up_o = do_row_nz | do_row_bad
-            row_up_l = glse_row_nz | glse_row_bad
-            bad_qk = (
-                q_row_bad[:, None] | lse_row_bad[:, None] | k_col_bad[None, :] | (~s_fin) | (~p_fin)
-            )
-            dv_pair_bad = pair_valid & row_up_o[:, None] & (bad_qk | do_row_bad[:, None])
-            dv_col_poison = dv_col_poison | (tl.sum(dv_pair_bad.to(tl.int32), axis=0) > 0)
+                glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
+                glse_row_bad = q_valid & (~glse_fin)
+                glse_row_nz = q_valid & (glse_m != 0.0)
+                glse_clean = tl.where(glse_fin, glse_m, 0.0)
 
-            dv_acc += tl.dot(tl.trans(p_clean), do_clean, input_precision="ieee")
-            dp = tl.dot(do_clean, tl.trans(v_clean), input_precision="ieee")
-            dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
-            dp_clean = tl.where(dp_fin, dp, 0.0)
-            ds = tl.where(
-                pair_valid, p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]), 0.0
-            )
-            if USE_SOFTCAP:
-                tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
-                ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
-            else:
-                ds_raw = ds
-            ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
-            ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
-            dk_pair_bad = pair_valid & (
-                (
-                    row_up_o[:, None]
-                    & (
-                        bad_qk
-                        | do_row_bad[:, None]
-                        | delta_row_bad[:, None]
-                        | v_col_bad[None, :]
-                        | (~dp_fin)
+                qk = tl.dot(q_clean, tl.trans(k_blk), input_precision="ieee")
+                s_raw = qk * sm_scale_f32
+                if USE_SOFTCAP:
+                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    s = cap_f32 * tanh_u
+                else:
+                    s = s_raw
+
+                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                s_clean = tl.where(s_fin, s, 0.0)
+                row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
+                lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
+                lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                p_valid = pair_valid & row_has_lse[:, None] & s_fin
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(
+                        tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                    ),
+                    0.0,
+                )
+                p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
+                p_clean = tl.where(p_fin, p, 0.0)
+
+                row_up_o = do_row_nz | do_row_bad
+                row_up_l = glse_row_nz | glse_row_bad
+                bad_qk = (
+                    q_row_bad[:, None]
+                    | lse_row_bad[:, None]
+                    | k_col_bad[None, :]
+                    | (~s_fin)
+                    | (~p_fin)
+                )
+                dv_pair_bad = pair_valid & row_up_o[:, None] & (bad_qk | do_row_bad[:, None])
+
+                dv_acc = tl.dot(tl.trans(p_clean), do_clean, acc=dv_acc, input_precision="ieee")
+                dp = tl.dot(do_clean, tl.trans(v_blk), input_precision="ieee")
+                dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
+                dp_clean = tl.where(dp_fin, dp, 0.0)
+                ds = tl.where(
+                    pair_valid,
+                    p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
+                    0.0,
+                )
+                if USE_SOFTCAP:
+                    tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
+                    ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
+                else:
+                    ds_raw = ds
+                ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
+                ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
+                dk_pair_bad = pair_valid & (
+                    (
+                        row_up_o[:, None]
+                        & (
+                            bad_qk
+                            | do_row_bad[:, None]
+                            | delta_row_bad[:, None]
+                            | v_col_bad[None, :]
+                            | (~dp_fin)
+                        )
                     )
+                    | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
+                    | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
                 )
-                | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
-                | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
-            )
-            dk_col_poison = dk_col_poison | (tl.sum(dk_pair_bad.to(tl.int32), axis=0) > 0)
-            dk_acc += tl.dot(tl.trans(ds_raw_clean), q_clean, input_precision="ieee") * sm_scale_f32
+                col_bad_bits = tl.reduce(
+                    dv_pair_bad.to(tl.int32) | (dk_pair_bad.to(tl.int32) << 1),
+                    axis=0,
+                    combine_fn=_bit_or_i32,
+                )
+                dv_col_poison = dv_col_poison | ((col_bad_bits & 1) != 0)
+                dk_col_poison = dk_col_poison | ((col_bad_bits & 2) != 0)
+                dk_acc = tl.dot(tl.trans(ds_raw_clean), q_clean, acc=dk_acc, input_precision="ieee")
 
-        dk_out = tl.where(k_valid[:, None], tl.where(dk_col_poison[:, None], nan_f32, dk_acc), 0.0)
-        dv_out = tl.where(k_valid[:, None], tl.where(dv_col_poison[:, None], nan_f32, dv_acc), 0.0)
+        dk_scaled = dk_acc * sm_scale_f32
+        if ASSUME_FINITE:
+            dk_out = tl.where(k_valid[:, None], dk_scaled, 0.0)
+            dv_out = tl.where(k_valid[:, None], dv_acc, 0.0)
+        else:
+            dk_out = tl.where(
+                k_valid[:, None], tl.where(dk_col_poison[:, None], nan_f32, dk_scaled), 0.0
+            )
+            dv_out = tl.where(
+                k_valid[:, None], tl.where(dv_col_poison[:, None], nan_f32, dv_acc), 0.0
+            )
         tl.store(
             dk_ptr
             + b_idx * stride_dkb
@@ -966,6 +1269,7 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dkd,
             dk_out,
             mask=n_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
         tl.store(
             dv_ptr
@@ -975,11 +1279,19 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dvd,
             dv_out,
             mask=n_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
 
     @triton.autotune(
         configs=_SM12X_ATTN_BWD_CONFIGS,
-        key=["T_BUCKET", "BLOCK_D", "HAS_MASK", "USE_SOFTCAP", "USE_WINDOW", "HAS_GRAD_LSE"],
+        key=[
+            "T_BUCKET",
+            "BLOCK_D",
+            "HAS_MASK",
+            "USE_SOFTCAP",
+            "USE_WINDOW",
+            "HAS_GRAD_LSE",
+        ],
         prune_configs_by={"early_config_prune": _prune_sm12x_attn_bwd_configs},
     )
     @triton.jit
@@ -1026,6 +1338,7 @@ if _HAS_TRITON:
         stride_dqd,
         H_Q: tl.constexpr,
         GQA_GROUP: tl.constexpr,
+        NUM_BH,
         T,
         T_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -1036,12 +1349,15 @@ if _HAS_TRITON:
         USE_SOFTCAP: tl.constexpr,
         USE_WINDOW: tl.constexpr,
         HAS_GRAD_LSE: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        num_m = tl.cdiv(T, BLOCK_M)
+        pid_m_raw, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_m, NUM_BH, _SSA_GROUP_M)
+        # Reverse-causal LPT schedule: longest query tiles launch first.
+        pid_m = num_m - 1 - pid_m_raw
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
         h_kv = h_q // GQA_GROUP
@@ -1101,36 +1417,50 @@ if _HAS_TRITON:
         pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
         nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
 
-        q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-        q_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1) > 0
-        )
-        q_clean = tl.where(q_fin, q_blk, 0.0)
+        if ASSUME_FINITE:
+            row_has_lse = lse_m > -pos_inf_f32
+            lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+            q_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+            do_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+            delta_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+            glse_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+            lse_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+            row_up_o = tl.zeros([BLOCK_M], dtype=tl.int1)
+            row_up_l = tl.zeros([BLOCK_M], dtype=tl.int1)
+            delta_clean = delta_m
+            glse_clean = glse_m
+        else:
+            q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+            do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
+            qd_act = q_valid[:, None] & d_in_bounds[None, :]
+            qdo_bits = tl.reduce(
+                (qd_act & (~q_fin)).to(tl.int32)
+                | ((qd_act & (~do_fin)).to(tl.int32) << 1)
+                | ((qd_act & (do_blk != 0.0)).to(tl.int32) << 2),
+                axis=1,
+                combine_fn=_bit_or_i32,
+            )
+            q_row_bad = (qdo_bits & 1) != 0
+            do_row_bad = (qdo_bits & 2) != 0
+            do_row_nz = (qdo_bits & 4) != 0
+            q_blk = tl.where(q_fin, q_blk, 0.0)
+            do_blk = tl.where(do_fin, do_blk, 0.0)
 
-        do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
-        do_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~do_fin)).to(tl.int32), axis=1) > 0
-        )
-        do_row_nz = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (do_blk != 0.0)).to(tl.int32), axis=1)
-            > 0
-        )
-        do_clean = tl.where(do_fin, do_blk, 0.0)
+            delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
+            delta_row_bad = q_valid & (~delta_fin)
+            delta_clean = tl.where(delta_fin, delta_m, 0.0)
 
-        delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
-        delta_row_bad = q_valid & (~delta_fin)
-        delta_clean = tl.where(delta_fin, delta_m, 0.0)
+            glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
+            glse_row_bad = q_valid & (~glse_fin)
+            glse_row_nz = q_valid & (glse_m != 0.0)
+            glse_clean = tl.where(glse_fin, glse_m, 0.0)
 
-        glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
-        glse_row_bad = q_valid & (~glse_fin)
-        glse_row_nz = q_valid & (glse_m != 0.0)
-        glse_clean = tl.where(glse_fin, glse_m, 0.0)
+            row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
+            lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
+            lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+            row_up_o = do_row_nz | do_row_bad
+            row_up_l = glse_row_nz | glse_row_bad
 
-        row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
-        lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
-        lse_safe = tl.where(row_has_lse, lse_m, 0.0)
-        row_up_o = do_row_nz | do_row_bad
-        row_up_l = glse_row_nz | glse_row_bad
         dq_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
         dq_row_poison = tl.zeros([BLOCK_M], dtype=tl.int1)
 
@@ -1180,74 +1510,115 @@ if _HAS_TRITON:
                 other=0.0,
             ).to(tl.float32)
 
-            k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-            k_col_bad = (
-                tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            k_clean = tl.where(k_fin, k_blk, 0.0)
-            v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-            v_col_bad = (
-                tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1)
-                > 0
-            )
-            v_clean = tl.where(v_fin, v_blk, 0.0)
-
             pair_valid = (offs_n[None, :] <= offs_m[:, None]) & q_valid[:, None] & k_valid[None, :]
             if USE_WINDOW:
                 pair_valid = pair_valid & (offs_n[None, :] >= (offs_m[:, None] - WINDOW_SIZE + 1))
 
-            qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-            s_raw = qk * sm_scale_f32
-            if USE_SOFTCAP:
-                tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
-                s = cap_f32 * tanh_u
-            else:
-                tanh_u = tl.zeros_like(s_raw)
-                s = s_raw
-
-            s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-            s_clean = tl.where(s_fin, s, 0.0)
-            p_valid = pair_valid & row_has_lse[:, None] & s_fin
-            p_arg = tl.where(p_valid, s_clean - lse_safe[:, None], -1e9)
-            p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-            p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
-            p_clean = tl.where(p_fin, p, 0.0)
-
-            bad_qk = (
-                q_row_bad[:, None] | lse_row_bad[:, None] | k_col_bad[None, :] | (~s_fin) | (~p_fin)
-            )
-            dp = tl.dot(do_clean, tl.trans(v_clean), input_precision="ieee")
-            dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
-            dp_clean = tl.where(dp_fin, dp, 0.0)
-            ds = tl.where(
-                pair_valid, p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]), 0.0
-            )
-            if USE_SOFTCAP:
-                tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
-                ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
-            else:
-                ds_raw = ds
-            ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
-            ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
-            dq_pair_bad = pair_valid & (
-                (
-                    row_up_o[:, None]
-                    & (
-                        bad_qk
-                        | do_row_bad[:, None]
-                        | delta_row_bad[:, None]
-                        | v_col_bad[None, :]
-                        | (~dp_fin)
-                    )
+            if ASSUME_FINITE:
+                qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee")
+                s_raw = qk * sm_scale_f32
+                if USE_SOFTCAP:
+                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    s = cap_f32 * tanh_u
+                else:
+                    s = s_raw
+                p_valid = pair_valid & row_has_lse[:, None]
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    0.0,
                 )
-                | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
-                | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
-            )
-            dq_row_poison = dq_row_poison | (tl.sum(dq_pair_bad.to(tl.int32), axis=1) > 0)
-            dq_acc += tl.dot(ds_raw_clean, k_clean, input_precision="ieee") * sm_scale_f32
+                dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
+                ds = p * (dp - delta_clean[:, None] + glse_clean[:, None])
+                if USE_SOFTCAP:
+                    ds_raw = ds * (1.0 - tanh_u * tanh_u)
+                else:
+                    ds_raw = ds
+                ds_raw = tl.where(p_valid, ds_raw, 0.0)
+                dq_acc = tl.dot(ds_raw, k_blk, acc=dq_acc, input_precision="ieee")
+            else:
+                k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                kd_act = k_valid[:, None] & d_in_bounds[None, :]
+                kv_bad_bits = tl.reduce(
+                    (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                    axis=1,
+                    combine_fn=_bit_or_i32,
+                )
+                k_col_bad = (kv_bad_bits & 1) != 0
+                v_col_bad = (kv_bad_bits & 2) != 0
+                k_clean = tl.where(k_fin, k_blk, 0.0)
+                v_clean = tl.where(v_fin, v_blk, 0.0)
 
-        dq_out = tl.where(q_valid[:, None], tl.where(dq_row_poison[:, None], nan_f32, dq_acc), 0.0)
+                qk = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee")
+                s_raw = qk * sm_scale_f32
+                if USE_SOFTCAP:
+                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    s = cap_f32 * tanh_u
+                else:
+                    s = s_raw
+
+                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                s_clean = tl.where(s_fin, s, 0.0)
+                p_valid = pair_valid & row_has_lse[:, None] & s_fin
+                p = tl.where(
+                    p_valid,
+                    tl.math.exp2(
+                        tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                    ),
+                    0.0,
+                )
+                p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
+                p_clean = tl.where(p_fin, p, 0.0)
+
+                bad_qk = (
+                    q_row_bad[:, None]
+                    | lse_row_bad[:, None]
+                    | k_col_bad[None, :]
+                    | (~s_fin)
+                    | (~p_fin)
+                )
+                dp = tl.dot(do_blk, tl.trans(v_clean), input_precision="ieee")
+                dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
+                dp_clean = tl.where(dp_fin, dp, 0.0)
+                ds = tl.where(
+                    pair_valid,
+                    p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
+                    0.0,
+                )
+                if USE_SOFTCAP:
+                    tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
+                    ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
+                else:
+                    ds_raw = ds
+                ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
+                ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
+                dq_pair_bad = pair_valid & (
+                    (
+                        row_up_o[:, None]
+                        & (
+                            bad_qk
+                            | do_row_bad[:, None]
+                            | delta_row_bad[:, None]
+                            | v_col_bad[None, :]
+                            | (~dp_fin)
+                        )
+                    )
+                    | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
+                    | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
+                )
+                dq_row_poison = dq_row_poison | (
+                    tl.reduce(dq_pair_bad.to(tl.int32), axis=1, combine_fn=_bit_or_i32) != 0
+                )
+                dq_acc = tl.dot(ds_raw_clean, k_clean, acc=dq_acc, input_precision="ieee")
+
+        dq_scaled = dq_acc * sm_scale_f32
+        if ASSUME_FINITE:
+            dq_out = tl.where(q_valid[:, None], dq_scaled, 0.0)
+        else:
+            dq_out = tl.where(
+                q_valid[:, None], tl.where(dq_row_poison[:, None], nan_f32, dq_scaled), 0.0
+            )
         tl.store(
             dq_ptr
             + b_idx * stride_dqb
@@ -1256,10 +1627,13 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dqd,
             dq_out,
             mask=m_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
 
     # -----------------------------------------------------------------------
     # Kernel 1B: Pure IEEE FP32 Hard FM-8 Masked CS-SSA Forward & Backward
+    # Two-phase tight block-span scan activates cp.async software pipelining!
+    # Deterministic Split-N saturates RTX PRO 6000 (sm_120, 188 SMs).
     # -----------------------------------------------------------------------
 
     @triton.autotune(
@@ -1300,6 +1674,7 @@ if _HAS_TRITON:
         stride_lh,
         stride_ln,
         H_Q: tl.constexpr,
+        NUM_BH,
         N,
         N_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -1307,12 +1682,13 @@ if _HAS_TRITON:
         SOFTCAP,
         HAS_MASK: tl.constexpr,
         USE_SOFTCAP: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        num_m = tl.cdiv(N, BLOCK_M)
+        pid_m, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_m, NUM_BH, _SSA_GROUP_M)
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
 
@@ -1334,24 +1710,42 @@ if _HAS_TRITON:
         else:
             q_valid = m_in_bounds
 
-        q_blk = tl.load(
-            q_ptr
-            + b_idx * stride_qb
-            + h_q * stride_qh
-            + offs_m[:, None] * stride_qn
-            + offs_d[None, :] * stride_qd,
-            mask=q_valid[:, None] & d_in_bounds[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        # Phase 1: Lightweight metadata scan for tight active [lo_n, hi_n) FM-8 tile span.
+        # Removing the data-dependent `if` around K/V loads activates Blackwell cp.async pipelining!
+        lo_n = N
+        hi_n = 0
+        for scan_n in range(0, N, BLOCK_N):
+            soffs_n = scan_n + tl.arange(0, BLOCK_N)
+            sn_ib = soffs_n < N
+            sfm8_n = tl.load(
+                fm8_ptr + b_idx * stride_fb + soffs_n * stride_fn, mask=sn_ib, other=-2
+            )
+            if HAS_MASK:
+                sk_valid = sn_ib & (
+                    tl.load(
+                        mask_ptr + b_idx * stride_mb + soffs_n * stride_mn,
+                        mask=sn_ib,
+                        other=0,
+                    )
+                    != 0
+                )
+            else:
+                sk_valid = sn_ib
+            hit = (
+                tl.sum(
+                    ((fm8_m[:, None] == sfm8_n[None, :]) & q_valid[:, None] & sk_valid[None, :]).to(
+                        tl.int32
+                    )
+                )
+                > 0
+            )
+            lo_n = tl.where(hit & (scan_n < lo_n), scan_n, lo_n)
+            hi_n = tl.where(hit, scan_n + BLOCK_N, hi_n)
+        hi_n = tl.minimum(hi_n, N)
 
         pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
         neg_inf_f32 = tl.full([], -float("inf"), dtype=tl.float32)
         nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
-        q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-        q_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1) > 0
-        )
-        q_clean = tl.where(q_fin, q_blk, 0.0)
 
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -1359,31 +1753,53 @@ if _HAS_TRITON:
         row_poison_lse = tl.zeros([BLOCK_M], dtype=tl.int1)
         row_poison_out = tl.zeros([BLOCK_M], dtype=tl.int1)
 
-        sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
-        cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
-        inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
-
-        for start_n in range(0, N, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            n_in_bounds = offs_n < N
-            fm8_n = tl.load(
-                fm8_ptr + b_idx * stride_fb + offs_n * stride_fn, mask=n_in_bounds, other=-2
-            )
-            if HAS_MASK:
-                k_valid = n_in_bounds & (
-                    tl.load(
-                        mask_ptr + b_idx * stride_mb + offs_n * stride_mn,
-                        mask=n_in_bounds,
-                        other=0,
+        if lo_n < hi_n:
+            q_blk = tl.load(
+                q_ptr
+                + b_idx * stride_qb
+                + h_q * stride_qh
+                + offs_m[:, None] * stride_qn
+                + offs_d[None, :] * stride_qd,
+                mask=q_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if not ASSUME_FINITE:
+                q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+                q_row_bad = (
+                    tl.reduce(
+                        (q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
                     )
                     != 0
                 )
+                q_blk = tl.where(q_fin, q_blk, 0.0)
             else:
-                k_valid = n_in_bounds
+                q_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
 
-            # Hard FM-8 partition mask BEFORE any score accumulation (0.000e+00 cross-market bleed!)
-            pair_valid = (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
-            if tl.sum(pair_valid.to(tl.int32)) > 0:
+            sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
+            cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
+            inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
+
+            # Phase 2: Unconditional software-pipelined cp.async loop over active span [lo_n, hi_n).
+            for start_n in range(lo_n, hi_n, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                n_in_bounds = offs_n < N
+                fm8_n = tl.load(
+                    fm8_ptr + b_idx * stride_fb + offs_n * stride_fn, mask=n_in_bounds, other=-2
+                )
+                if HAS_MASK:
+                    k_valid = n_in_bounds & (
+                        tl.load(
+                            mask_ptr + b_idx * stride_mb + offs_n * stride_mn,
+                            mask=n_in_bounds,
+                            other=0,
+                        )
+                        != 0
+                    )
+                else:
+                    k_valid = n_in_bounds
+
                 k_blk = tl.load(
                     k_ptr
                     + b_idx * stride_kb
@@ -1403,63 +1819,102 @@ if _HAS_TRITON:
                     other=0.0,
                 ).to(tl.float32)
 
-                # P0-2: Sanitize non-finite entries BEFORE tl.dot (zero cross-market 0*NaN bleed!)
-                k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-                k_col_bad = (
-                    tl.sum(
-                        (k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1
-                    )
-                    > 0
+                # Hard FM-8 partition mask BEFORE any score accumulation (0.000e+00 bleed!)
+                pair_valid = (
+                    (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
                 )
-                k_clean = tl.where(k_fin, k_blk, 0.0)
-                v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-                v_col_bad = (
-                    tl.sum(
-                        (k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1
+
+                if ASSUME_FINITE:
+                    s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s_masked = tl.where(pair_valid, s, neg_inf_f32)
+                    m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                    row_active = m_new > -pos_inf_f32
+                    prev_active = m_i > -pos_inf_f32
+                    m_new_safe = tl.where(row_active, m_new, 0.0)
+                    alpha = tl.where(
+                        prev_active & row_active,
+                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        0.0,
                     )
-                    > 0
-                )
-                v_clean = tl.where(v_fin, v_blk, 0.0)
+                    p_valid = pair_valid & row_active[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = tl.dot(p, v_blk, acc=acc * alpha[:, None], input_precision="ieee")
+                    m_i = m_new
+                else:
+                    k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                    v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                    kd_act = k_valid[:, None] & d_in_bounds[None, :]
+                    kv_bad_bits = tl.reduce(
+                        (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    k_col_bad = (kv_bad_bits & 1) != 0
+                    v_col_bad = (kv_bad_bits & 2) != 0
+                    k_clean = tl.where(k_fin, k_blk, 0.0)
+                    v_clean = tl.where(v_fin, v_blk, 0.0)
 
-                qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-                s = qk * sm_scale_f32
-                if USE_SOFTCAP:
-                    s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
 
-                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-                s_clean = tl.where(s_fin, s, 0.0)
-                row_has_pair = tl.sum(pair_valid.to(tl.int32), axis=1) > 0
-                bad_s_row = tl.sum((pair_valid & (~s_fin)).to(tl.int32), axis=1) > 0
-                bad_k_row = tl.sum((pair_valid & k_col_bad[None, :]).to(tl.int32), axis=1) > 0
-                bad_v_row = tl.sum((pair_valid & v_col_bad[None, :]).to(tl.int32), axis=1) > 0
-                row_poison_lse = row_poison_lse | (q_row_bad & row_has_pair) | bad_k_row | bad_s_row
-                row_poison_out = row_poison_out | row_poison_lse | bad_v_row
+                    s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                    s_clean = tl.where(s_fin, s, 0.0)
+                    row_bits = tl.reduce(
+                        pair_valid.to(tl.int32)
+                        | ((pair_valid & (~s_fin)).to(tl.int32) << 1)
+                        | ((pair_valid & k_col_bad[None, :]).to(tl.int32) << 2)
+                        | ((pair_valid & v_col_bad[None, :]).to(tl.int32) << 3),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    row_has_pair = (row_bits & 1) != 0
+                    bad_s_row = (row_bits & 2) != 0
+                    bad_k_row = (row_bits & 4) != 0
+                    bad_v_row = (row_bits & 8) != 0
+                    row_poison_lse = (
+                        row_poison_lse | (q_row_bad & row_has_pair) | bad_k_row | bad_s_row
+                    )
+                    row_poison_out = row_poison_out | row_poison_lse | bad_v_row
 
-                s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
-                m_blk = tl.max(s_masked, axis=1)
-                m_new = tl.maximum(m_i, m_blk)
-
-                # P2-1: Exact IEEE-754 finiteness test (no -1e37 cutoff!)
-                row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
-                prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
-                m_new_safe = tl.where(row_active, m_new, 0.0)
-                alpha_arg = tl.where(prev_active & row_active, m_i - m_new_safe, 0.0)
-                alpha = tl.where(prev_active & row_active, tl.math.exp(alpha_arg), 0.0)
-
-                p_valid = pair_valid & s_fin & row_active[:, None]
-                p_arg = tl.where(p_valid, s_clean - m_new_safe[:, None], -1e9)
-                p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-
-                l_i = l_i * alpha + tl.sum(p, axis=1)
-                acc = acc * alpha[:, None] + tl.dot(p, v_clean, input_precision="ieee")
-                m_i = m_new
+                    s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
+                    m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                    row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
+                    prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
+                    m_new_safe = tl.where(row_active, m_new, 0.0)
+                    alpha = tl.where(
+                        prev_active & row_active,
+                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        0.0,
+                    )
+                    p_valid = pair_valid & s_fin & row_active[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = tl.dot(p, v_clean, acc=acc * alpha[:, None], input_precision="ieee")
+                    m_i = m_new
 
         valid_row = (l_i > 0.0) & (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
         safe_l = tl.where(valid_row, l_i, 1.0)
         out = tl.where(valid_row[:, None], acc / safe_l[:, None], 0.0)
         lse = tl.where(valid_row, m_i + tl.math.log(safe_l), neg_inf_f32)
-        out = tl.where(row_poison_out[:, None], nan_f32, out)
-        lse = tl.where(row_poison_lse, nan_f32, lse)
+        if not ASSUME_FINITE:
+            out = tl.where(row_poison_out[:, None], nan_f32, out)
+            lse = tl.where(row_poison_lse, nan_f32, lse)
 
         tl.store(
             out_ptr
@@ -1475,6 +1930,423 @@ if _HAS_TRITON:
             lse_ptr + b_idx * stride_lb + h_q * stride_lh + offs_m * stride_ln,
             lse,
             mask=m_in_bounds,
+            eviction_policy="evict_first",
+        )
+
+    @triton.autotune(
+        configs=_SM12X_ATTN_FWD_CONFIGS,
+        key=["N_BUCKET", "BLOCK_D", "HAS_MASK", "USE_SOFTCAP", "NUM_SPLITS"],
+        prune_configs_by={"early_config_prune": _prune_sm12x_attn_configs},
+    )
+    @triton.jit
+    def _csssa_fm8_fwd_splitn_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        fm8_ptr,
+        mask_ptr,
+        acc_part_ptr,
+        m_part_ptr,
+        l_part_ptr,
+        poison_part_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qn,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_fb,
+        stride_fn,
+        stride_mb,
+        stride_mn,
+        stride_aps,
+        stride_apb,
+        stride_aph,
+        stride_apn,
+        stride_apd,
+        stride_mps,
+        stride_mpb,
+        stride_mph,
+        stride_mpn,
+        H_Q: tl.constexpr,
+        NUM_BH,
+        N,
+        N_BUCKET: tl.constexpr,
+        D: tl.constexpr,
+        SM_SCALE,
+        SOFTCAP,
+        NUM_SPLITS: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        USE_SOFTCAP: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        """Deterministic Split-N forward kernel for K2-CSSSA (saturates sm_120 188 SMs!)."""
+        num_m = tl.cdiv(N, BLOCK_M)
+        pid_m, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_m, NUM_BH, _SSA_GROUP_M)
+        split_id = tl.program_id(1)
+        b_idx = pid_bh // H_Q
+        h_q = pid_bh % H_Q
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        m_in_bounds = offs_m < N
+        d_in_bounds = offs_d < D
+
+        total_n_tiles = tl.cdiv(N, BLOCK_N)
+        tiles_per_split = tl.cdiv(total_n_tiles, NUM_SPLITS)
+        split_lo = split_id * tiles_per_split * BLOCK_N
+        split_hi = tl.minimum(N, (split_id + 1) * tiles_per_split * BLOCK_N)
+
+        fm8_m = tl.load(
+            fm8_ptr + b_idx * stride_fb + offs_m * stride_fn, mask=m_in_bounds, other=-1
+        )
+        if HAS_MASK:
+            q_valid = m_in_bounds & (
+                tl.load(
+                    mask_ptr + b_idx * stride_mb + offs_m * stride_mn, mask=m_in_bounds, other=0
+                )
+                != 0
+            )
+        else:
+            q_valid = m_in_bounds
+
+        lo_n = split_hi
+        hi_n = split_lo
+        for scan_n in range(split_lo, split_hi, BLOCK_N):
+            soffs_n = scan_n + tl.arange(0, BLOCK_N)
+            sn_ib = soffs_n < split_hi
+            sfm8_n = tl.load(
+                fm8_ptr + b_idx * stride_fb + soffs_n * stride_fn, mask=sn_ib, other=-2
+            )
+            if HAS_MASK:
+                sk_valid = sn_ib & (
+                    tl.load(
+                        mask_ptr + b_idx * stride_mb + soffs_n * stride_mn,
+                        mask=sn_ib,
+                        other=0,
+                    )
+                    != 0
+                )
+            else:
+                sk_valid = sn_ib
+            hit = (
+                tl.sum(
+                    ((fm8_m[:, None] == sfm8_n[None, :]) & q_valid[:, None] & sk_valid[None, :]).to(
+                        tl.int32
+                    )
+                )
+                > 0
+            )
+            lo_n = tl.where(hit & (scan_n < lo_n), scan_n, lo_n)
+            hi_n = tl.where(hit, scan_n + BLOCK_N, hi_n)
+        hi_n = tl.minimum(hi_n, split_hi)
+
+        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
+        neg_inf_f32 = tl.full([], -float("inf"), dtype=tl.float32)
+
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+        row_poison_lse = tl.zeros([BLOCK_M], dtype=tl.int1)
+        row_poison_out = tl.zeros([BLOCK_M], dtype=tl.int1)
+
+        if lo_n < hi_n:
+            q_blk = tl.load(
+                q_ptr
+                + b_idx * stride_qb
+                + h_q * stride_qh
+                + offs_m[:, None] * stride_qn
+                + offs_d[None, :] * stride_qd,
+                mask=q_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if not ASSUME_FINITE:
+                q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+                q_row_bad = (
+                    tl.reduce(
+                        (q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    != 0
+                )
+                q_blk = tl.where(q_fin, q_blk, 0.0)
+            else:
+                q_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+
+            sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
+            cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
+            inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
+
+            for start_n in range(lo_n, hi_n, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                n_in_bounds = offs_n < split_hi
+                fm8_n = tl.load(
+                    fm8_ptr + b_idx * stride_fb + offs_n * stride_fn, mask=n_in_bounds, other=-2
+                )
+                if HAS_MASK:
+                    k_valid = n_in_bounds & (
+                        tl.load(
+                            mask_ptr + b_idx * stride_mb + offs_n * stride_mn,
+                            mask=n_in_bounds,
+                            other=0,
+                        )
+                        != 0
+                    )
+                else:
+                    k_valid = n_in_bounds
+
+                k_blk = tl.load(
+                    k_ptr
+                    + b_idx * stride_kb
+                    + h_q * stride_kh
+                    + offs_n[:, None] * stride_kn
+                    + offs_d[None, :] * stride_kd,
+                    mask=k_valid[:, None] & d_in_bounds[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                v_blk = tl.load(
+                    v_ptr
+                    + b_idx * stride_vb
+                    + h_q * stride_vh
+                    + offs_n[:, None] * stride_vn
+                    + offs_d[None, :] * stride_vd,
+                    mask=k_valid[:, None] & d_in_bounds[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                pair_valid = (
+                    (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
+                )
+
+                if ASSUME_FINITE:
+                    s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s_masked = tl.where(pair_valid, s, neg_inf_f32)
+                    m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                    row_active = m_new > -pos_inf_f32
+                    prev_active = m_i > -pos_inf_f32
+                    m_new_safe = tl.where(row_active, m_new, 0.0)
+                    alpha = tl.where(
+                        prev_active & row_active,
+                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        0.0,
+                    )
+                    p_valid = pair_valid & row_active[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = tl.dot(p, v_blk, acc=acc * alpha[:, None], input_precision="ieee")
+                    m_i = m_new
+                else:
+                    k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                    v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                    kd_act = k_valid[:, None] & d_in_bounds[None, :]
+                    kv_bad_bits = tl.reduce(
+                        (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    k_col_bad = (kv_bad_bits & 1) != 0
+                    v_col_bad = (kv_bad_bits & 2) != 0
+                    k_clean = tl.where(k_fin, k_blk, 0.0)
+                    v_clean = tl.where(v_fin, v_blk, 0.0)
+
+                    s = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                    s_clean = tl.where(s_fin, s, 0.0)
+                    row_bits = tl.reduce(
+                        pair_valid.to(tl.int32)
+                        | ((pair_valid & (~s_fin)).to(tl.int32) << 1)
+                        | ((pair_valid & k_col_bad[None, :]).to(tl.int32) << 2)
+                        | ((pair_valid & v_col_bad[None, :]).to(tl.int32) << 3),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
+                    )
+                    row_has_pair = (row_bits & 1) != 0
+                    bad_s_row = (row_bits & 2) != 0
+                    bad_k_row = (row_bits & 4) != 0
+                    bad_v_row = (row_bits & 8) != 0
+                    row_poison_lse = (
+                        row_poison_lse | (q_row_bad & row_has_pair) | bad_k_row | bad_s_row
+                    )
+                    row_poison_out = row_poison_out | row_poison_lse | bad_v_row
+
+                    s_masked = tl.where(pair_valid & s_fin, s_clean, neg_inf_f32)
+                    m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
+                    row_active = (m_new == m_new) & (tl.abs(m_new) < pos_inf_f32)
+                    prev_active = (m_i == m_i) & (tl.abs(m_i) < pos_inf_f32)
+                    m_new_safe = tl.where(row_active, m_new, 0.0)
+                    alpha = tl.where(
+                        prev_active & row_active,
+                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        0.0,
+                    )
+                    p_valid = pair_valid & s_fin & row_active[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = tl.dot(p, v_clean, acc=acc * alpha[:, None], input_precision="ieee")
+                    m_i = m_new
+
+        ap_ptrs = (
+            acc_part_ptr
+            + split_id * stride_aps
+            + b_idx * stride_apb
+            + h_q * stride_aph
+            + offs_m[:, None] * stride_apn
+            + offs_d[None, :] * stride_apd
+        )
+        tl.store(
+            ap_ptrs,
+            acc,
+            mask=m_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
+        )
+        mp_off = split_id * stride_mps + b_idx * stride_mpb + h_q * stride_mph + offs_m * stride_mpn
+        tl.store(m_part_ptr + mp_off, m_i, mask=m_in_bounds, eviction_policy="evict_first")
+        tl.store(l_part_ptr + mp_off, l_i, mask=m_in_bounds, eviction_policy="evict_first")
+        poison_bits = (
+            row_poison_lse.to(tl.int8) | (row_poison_out.to(tl.int8) << 1)
+            if not ASSUME_FINITE
+            else tl.zeros([BLOCK_M], dtype=tl.int8)
+        )
+        tl.store(
+            poison_part_ptr + mp_off, poison_bits, mask=m_in_bounds, eviction_policy="evict_first"
+        )
+
+    @triton.jit
+    def _csssa_fm8_fwd_splitn_reduce_kernel(
+        acc_part_ptr,
+        m_part_ptr,
+        l_part_ptr,
+        poison_part_ptr,
+        out_ptr,
+        lse_ptr,
+        stride_aps,
+        stride_apb,
+        stride_aph,
+        stride_apn,
+        stride_apd,
+        stride_mps,
+        stride_mpb,
+        stride_mph,
+        stride_mpn,
+        stride_ob,
+        stride_oh,
+        stride_on,
+        stride_od,
+        stride_lb,
+        stride_lh,
+        stride_ln,
+        H_Q: tl.constexpr,
+        N,
+        D: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        """Fixed-order zero-atomic deterministic reduction for K2-CSSSA Split-N (1D gridDim.x)."""
+        pid = tl.program_id(0).to(tl.int64)
+        num_m = tl.cdiv(tl.zeros([], dtype=tl.int64) + N, BLOCK_M)
+        pid_m = pid % num_m
+        pid_bh = pid // num_m
+        b_idx = pid_bh // H_Q
+        h_q = pid_bh % H_Q
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_ib = offs_m < N
+
+        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
+        neg_inf_f32 = tl.full([], -float("inf"), dtype=tl.float32)
+        nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
+
+        mp_base = b_idx * stride_mpb + h_q * stride_mph + offs_m * stride_mpn
+        m_glob = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        poison_glob = tl.zeros([BLOCK_M], dtype=tl.int8)
+        for s in tl.static_range(0, NUM_SPLITS):
+            m_s = tl.load(m_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=-float("inf"))
+            l_s = tl.load(l_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=0.0)
+            s_ok = (l_s > 0.0) & (m_s == m_s) & (tl.abs(m_s) < pos_inf_f32)
+            m_glob = tl.where(s_ok, tl.maximum(m_glob, m_s), m_glob)
+            if not ASSUME_FINITE:
+                p_s = tl.load(poison_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=0)
+                poison_glob = poison_glob | p_s
+
+        glob_active = (m_glob == m_glob) & (tl.abs(m_glob) < pos_inf_f32)
+        m_glob_safe = tl.where(glob_active, m_glob, 0.0)
+        l_glob = tl.zeros([BLOCK_M], dtype=tl.float32)
+        for s in tl.static_range(0, NUM_SPLITS):
+            m_s = tl.load(m_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=-float("inf"))
+            l_s = tl.load(l_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=0.0)
+            s_ok = glob_active & (l_s > 0.0) & (m_s == m_s) & (tl.abs(m_s) < pos_inf_f32)
+            w_s = tl.where(s_ok, tl.math.exp2((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
+            l_glob += l_s * w_s
+
+        valid_row = glob_active & (l_glob > 0.0)
+        safe_l = tl.where(valid_row, l_glob, 1.0)
+        inv_l = 1.0 / safe_l
+        poison_lse = (poison_glob & 1) != 0
+        poison_out = (poison_glob & 2) != 0
+
+        STEP_D: tl.constexpr = 32 if BLOCK_D > 32 else BLOCK_D
+        ap_base = b_idx * stride_apb + h_q * stride_aph + offs_m[:, None] * stride_apn
+        o_base = out_ptr + b_idx * stride_ob + h_q * stride_oh + offs_m[:, None] * stride_on
+        for d0 in range(0, D, STEP_D):
+            offs_d = d0 + tl.arange(0, STEP_D)
+            mask_md = m_ib[:, None] & (offs_d[None, :] < D)
+            acc_d = tl.zeros([BLOCK_M, STEP_D], dtype=tl.float32)
+            for sp in range(0, NUM_SPLITS):
+                m_s = tl.load(
+                    m_part_ptr + sp * stride_mps + mp_base, mask=m_ib, other=-float("inf")
+                )
+                l_s = tl.load(l_part_ptr + sp * stride_mps + mp_base, mask=m_ib, other=0.0)
+                s_ok = glob_active & (l_s > 0.0) & (m_s == m_s) & (tl.abs(m_s) < pos_inf_f32)
+                w_s = tl.where(s_ok, tl.math.exp2((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
+                a_s = tl.load(
+                    acc_part_ptr + sp * stride_aps + ap_base + offs_d[None, :] * stride_apd,
+                    mask=mask_md,
+                    other=0.0,
+                )
+                acc_d += a_s * w_s[:, None]
+            out_d = tl.where(valid_row[:, None], acc_d * inv_l[:, None], 0.0)
+            if not ASSUME_FINITE:
+                out_d = tl.where(poison_out[:, None], nan_f32, out_d)
+            tl.store(
+                o_base + offs_d[None, :] * stride_od,
+                out_d,
+                mask=mask_md,
+                eviction_policy="evict_first",
+            )
+
+        lse = tl.where(valid_row, m_glob + tl.math.log(safe_l), neg_inf_f32)
+        if not ASSUME_FINITE:
+            lse = tl.where(poison_lse, nan_f32, lse)
+        tl.store(
+            lse_ptr + b_idx * stride_lb + h_q * stride_lh + offs_m * stride_ln,
+            lse,
+            mask=m_ib,
             eviction_policy="evict_first",
         )
 
@@ -1534,6 +2406,7 @@ if _HAS_TRITON:
         stride_dvn,
         stride_dvd,
         H_Q: tl.constexpr,
+        NUM_BH,
         N,
         N_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -1542,12 +2415,13 @@ if _HAS_TRITON:
         HAS_MASK: tl.constexpr,
         USE_SOFTCAP: tl.constexpr,
         HAS_GRAD_LSE: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_n = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        num_n = tl.cdiv(N, BLOCK_N)
+        pid_n, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_n, NUM_BH, _SSA_GROUP_M)
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
 
@@ -1569,66 +2443,103 @@ if _HAS_TRITON:
         else:
             k_valid = n_in_bounds
 
-        k_blk = tl.load(
-            k_ptr
-            + b_idx * stride_kb
-            + h_q * stride_kh
-            + offs_n[:, None] * stride_kn
-            + offs_d[None, :] * stride_kd,
-            mask=k_valid[:, None] & d_in_bounds[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        v_blk = tl.load(
-            v_ptr
-            + b_idx * stride_vb
-            + h_q * stride_vh
-            + offs_n[:, None] * stride_vn
-            + offs_d[None, :] * stride_vd,
-            mask=k_valid[:, None] & d_in_bounds[None, :],
-            other=0.0,
-        ).to(tl.float32)
-
-        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
-        nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
-        k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-        k_col_bad = (
-            tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1) > 0
-        )
-        k_clean = tl.where(k_fin, k_blk, 0.0)
-        v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-        v_col_bad = (
-            tl.sum((k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1) > 0
-        )
-        v_clean = tl.where(v_fin, v_blk, 0.0)
-
-        dk_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
-        dv_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
-        dk_col_poison = tl.zeros([BLOCK_N], dtype=tl.int1)
-        dv_col_poison = tl.zeros([BLOCK_N], dtype=tl.int1)
-        sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
-        cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
-        inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
-
-        for start_m in range(0, N, BLOCK_M):
-            offs_m = start_m + tl.arange(0, BLOCK_M)
-            m_in_bounds = offs_m < N
-            fm8_m = tl.load(
-                fm8_ptr + b_idx * stride_fb + offs_m * stride_fn, mask=m_in_bounds, other=-1
+        # Phase 1: tight [lo_m, hi_m) FM-8 tile span so Phase 2 pipelines Q/dO via cp.async!
+        lo_m = N
+        hi_m = 0
+        for scan_m in range(0, N, BLOCK_M):
+            soffs_m = scan_m + tl.arange(0, BLOCK_M)
+            sm_ib = soffs_m < N
+            sfm8_m = tl.load(
+                fm8_ptr + b_idx * stride_fb + soffs_m * stride_fn, mask=sm_ib, other=-1
             )
             if HAS_MASK:
-                q_valid = m_in_bounds & (
+                sq_valid = sm_ib & (
                     tl.load(
-                        mask_ptr + b_idx * stride_mb + offs_m * stride_mn,
-                        mask=m_in_bounds,
+                        mask_ptr + b_idx * stride_mb + soffs_m * stride_mn,
+                        mask=sm_ib,
                         other=0,
                     )
                     != 0
                 )
             else:
-                q_valid = m_in_bounds
+                sq_valid = sm_ib
+            hit = (
+                tl.sum(
+                    ((sfm8_m[:, None] == fm8_n[None, :]) & sq_valid[:, None] & k_valid[None, :]).to(
+                        tl.int32
+                    )
+                )
+                > 0
+            )
+            lo_m = tl.where(hit & (scan_m < lo_m), scan_m, lo_m)
+            hi_m = tl.where(hit, scan_m + BLOCK_M, hi_m)
+        hi_m = tl.minimum(hi_m, N)
 
-            pair_valid = (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
-            if tl.sum(pair_valid.to(tl.int32)) > 0:
+        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
+        nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
+        dk_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
+        dv_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
+        dk_col_poison = tl.zeros([BLOCK_N], dtype=tl.int1)
+        dv_col_poison = tl.zeros([BLOCK_N], dtype=tl.int1)
+        sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
+
+        if lo_m < hi_m:
+            k_blk = tl.load(
+                k_ptr
+                + b_idx * stride_kb
+                + h_q * stride_kh
+                + offs_n[:, None] * stride_kn
+                + offs_d[None, :] * stride_kd,
+                mask=k_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            v_blk = tl.load(
+                v_ptr
+                + b_idx * stride_vb
+                + h_q * stride_vh
+                + offs_n[:, None] * stride_vn
+                + offs_d[None, :] * stride_vd,
+                mask=k_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if not ASSUME_FINITE:
+                k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                kd_act = k_valid[:, None] & d_in_bounds[None, :]
+                kv_bad_bits = tl.reduce(
+                    (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                    axis=1,
+                    combine_fn=_bit_or_i32,
+                )
+                k_col_bad = (kv_bad_bits & 1) != 0
+                v_col_bad = (kv_bad_bits & 2) != 0
+                k_blk = tl.where(k_fin, k_blk, 0.0)
+                v_blk = tl.where(v_fin, v_blk, 0.0)
+            else:
+                k_col_bad = tl.zeros([BLOCK_N], dtype=tl.int1)
+                v_col_bad = tl.zeros([BLOCK_N], dtype=tl.int1)
+
+            cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
+            inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
+
+            for start_m in range(lo_m, hi_m, BLOCK_M):
+                offs_m = start_m + tl.arange(0, BLOCK_M)
+                m_in_bounds = offs_m < N
+                fm8_m = tl.load(
+                    fm8_ptr + b_idx * stride_fb + offs_m * stride_fn, mask=m_in_bounds, other=-1
+                )
+                if HAS_MASK:
+                    q_valid = m_in_bounds & (
+                        tl.load(
+                            mask_ptr + b_idx * stride_mb + offs_m * stride_mn,
+                            mask=m_in_bounds,
+                            other=0,
+                        )
+                        != 0
+                    )
+                else:
+                    q_valid = m_in_bounds
+
                 q_blk = tl.load(
                     q_ptr
                     + b_idx * stride_qb
@@ -1669,109 +2580,146 @@ if _HAS_TRITON:
                 else:
                     glse_m = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-                q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-                q_row_bad = (
-                    tl.sum(
-                        (q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1
-                    )
-                    > 0
+                pair_valid = (
+                    (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
                 )
-                q_clean = tl.where(q_fin, q_blk, 0.0)
 
-                do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
-                do_row_bad = (
-                    tl.sum(
-                        (q_valid[:, None] & d_in_bounds[None, :] & (~do_fin)).to(tl.int32), axis=1
+                if ASSUME_FINITE:
+                    s_raw = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        s = cap_f32 * tanh_u
+                    else:
+                        s = s_raw
+                    row_has_lse = lse_m > -pos_inf_f32
+                    lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                    p_valid = pair_valid & row_has_lse[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                        0.0,
                     )
-                    > 0
-                )
-                do_row_nz = (
-                    tl.sum(
-                        (q_valid[:, None] & d_in_bounds[None, :] & (do_blk != 0.0)).to(tl.int32),
+                    dv_acc = tl.dot(tl.trans(p), do_blk, acc=dv_acc, input_precision="ieee")
+                    dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
+                    ds = p * (dp - delta_m[:, None] + glse_m[:, None])
+                    if USE_SOFTCAP:
+                        ds_raw = ds * (1.0 - tanh_u * tanh_u)
+                    else:
+                        ds_raw = ds
+                    ds_raw = tl.where(p_valid, ds_raw, 0.0)
+                    dk_acc = tl.dot(tl.trans(ds_raw), q_blk, acc=dk_acc, input_precision="ieee")
+                else:
+                    q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+                    do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
+                    qd_act = q_valid[:, None] & d_in_bounds[None, :]
+                    qdo_bits = tl.reduce(
+                        (qd_act & (~q_fin)).to(tl.int32)
+                        | ((qd_act & (~do_fin)).to(tl.int32) << 1)
+                        | ((qd_act & (do_blk != 0.0)).to(tl.int32) << 2),
                         axis=1,
+                        combine_fn=_bit_or_i32,
                     )
-                    > 0
-                )
-                do_clean = tl.where(do_fin, do_blk, 0.0)
+                    q_row_bad = (qdo_bits & 1) != 0
+                    do_row_bad = (qdo_bits & 2) != 0
+                    do_row_nz = (qdo_bits & 4) != 0
+                    q_clean = tl.where(q_fin, q_blk, 0.0)
+                    do_clean = tl.where(do_fin, do_blk, 0.0)
 
-                delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
-                delta_row_bad = q_valid & (~delta_fin)
-                delta_clean = tl.where(delta_fin, delta_m, 0.0)
+                    delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
+                    delta_row_bad = q_valid & (~delta_fin)
+                    delta_clean = tl.where(delta_fin, delta_m, 0.0)
 
-                glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
-                glse_row_bad = q_valid & (~glse_fin)
-                glse_row_nz = q_valid & (glse_m != 0.0)
-                glse_clean = tl.where(glse_fin, glse_m, 0.0)
+                    glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
+                    glse_row_bad = q_valid & (~glse_fin)
+                    glse_row_nz = q_valid & (glse_m != 0.0)
+                    glse_clean = tl.where(glse_fin, glse_m, 0.0)
 
-                qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-                s_raw = qk * sm_scale_f32
-                if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
-                    s = cap_f32 * tanh_u
-                else:
-                    tanh_u = tl.zeros_like(s_raw)
-                    s = s_raw
+                    s_raw = tl.dot(q_clean, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        s = cap_f32 * tanh_u
+                    else:
+                        s = s_raw
 
-                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-                s_clean = tl.where(s_fin, s, 0.0)
-                row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
-                lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
-                lse_safe = tl.where(row_has_lse, lse_m, 0.0)
-                p_valid = pair_valid & row_has_lse[:, None] & s_fin
-                p_arg = tl.where(p_valid, s_clean - lse_safe[:, None], -1e9)
-                p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-                p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
-                p_clean = tl.where(p_fin, p, 0.0)
+                    s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                    s_clean = tl.where(s_fin, s, 0.0)
+                    row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
+                    lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
+                    lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                    p_valid = pair_valid & row_has_lse[:, None] & s_fin
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
+                    p_clean = tl.where(p_fin, p, 0.0)
 
-                row_up_o = do_row_nz | do_row_bad
-                row_up_l = glse_row_nz | glse_row_bad
-                bad_qk = (
-                    q_row_bad[:, None]
-                    | lse_row_bad[:, None]
-                    | k_col_bad[None, :]
-                    | (~s_fin)
-                    | (~p_fin)
-                )
-                dv_pair_bad = pair_valid & row_up_o[:, None] & (bad_qk | do_row_bad[:, None])
-                dv_col_poison = dv_col_poison | (tl.sum(dv_pair_bad.to(tl.int32), axis=0) > 0)
+                    row_up_o = do_row_nz | do_row_bad
+                    row_up_l = glse_row_nz | glse_row_bad
+                    bad_qk = (
+                        q_row_bad[:, None]
+                        | lse_row_bad[:, None]
+                        | k_col_bad[None, :]
+                        | (~s_fin)
+                        | (~p_fin)
+                    )
+                    dv_pair_bad = pair_valid & row_up_o[:, None] & (bad_qk | do_row_bad[:, None])
 
-                dv_acc += tl.dot(tl.trans(p_clean), do_clean, input_precision="ieee")
-                dp = tl.dot(do_clean, tl.trans(v_clean), input_precision="ieee")
-                dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
-                dp_clean = tl.where(dp_fin, dp, 0.0)
-                ds = tl.where(
-                    pair_valid,
-                    p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
-                    0.0,
-                )
-                if USE_SOFTCAP:
-                    tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
-                    ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
-                else:
-                    ds_raw = ds
-                ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
-                ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
-                dk_pair_bad = pair_valid & (
-                    (
-                        row_up_o[:, None]
-                        & (
-                            bad_qk
-                            | do_row_bad[:, None]
-                            | delta_row_bad[:, None]
-                            | v_col_bad[None, :]
-                            | (~dp_fin)
+                    dv_acc = tl.dot(tl.trans(p_clean), do_clean, acc=dv_acc, input_precision="ieee")
+                    dp = tl.dot(do_clean, tl.trans(v_blk), input_precision="ieee")
+                    dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
+                    dp_clean = tl.where(dp_fin, dp, 0.0)
+                    ds = tl.where(
+                        pair_valid,
+                        p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
+                        0.0,
+                    )
+                    if USE_SOFTCAP:
+                        tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
+                        ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
+                    else:
+                        ds_raw = ds
+                    ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
+                    ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
+                    dk_pair_bad = pair_valid & (
+                        (
+                            row_up_o[:, None]
+                            & (
+                                bad_qk
+                                | do_row_bad[:, None]
+                                | delta_row_bad[:, None]
+                                | v_col_bad[None, :]
+                                | (~dp_fin)
+                            )
                         )
+                        | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
+                        | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
                     )
-                    | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
-                    | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
-                )
-                dk_col_poison = dk_col_poison | (tl.sum(dk_pair_bad.to(tl.int32), axis=0) > 0)
-                dk_acc += (
-                    tl.dot(tl.trans(ds_raw_clean), q_clean, input_precision="ieee") * sm_scale_f32
-                )
+                    col_bad_bits = tl.reduce(
+                        dv_pair_bad.to(tl.int32) | (dk_pair_bad.to(tl.int32) << 1),
+                        axis=0,
+                        combine_fn=_bit_or_i32,
+                    )
+                    dv_col_poison = dv_col_poison | ((col_bad_bits & 1) != 0)
+                    dk_col_poison = dk_col_poison | ((col_bad_bits & 2) != 0)
+                    dk_acc = tl.dot(
+                        tl.trans(ds_raw_clean), q_clean, acc=dk_acc, input_precision="ieee"
+                    )
 
-        dk_out = tl.where(k_valid[:, None], tl.where(dk_col_poison[:, None], nan_f32, dk_acc), 0.0)
-        dv_out = tl.where(k_valid[:, None], tl.where(dv_col_poison[:, None], nan_f32, dv_acc), 0.0)
+        dk_scaled = dk_acc * sm_scale_f32
+        if ASSUME_FINITE:
+            dk_out = tl.where(k_valid[:, None], dk_scaled, 0.0)
+            dv_out = tl.where(k_valid[:, None], dv_acc, 0.0)
+        else:
+            dk_out = tl.where(
+                k_valid[:, None], tl.where(dk_col_poison[:, None], nan_f32, dk_scaled), 0.0
+            )
+            dv_out = tl.where(
+                k_valid[:, None], tl.where(dv_col_poison[:, None], nan_f32, dv_acc), 0.0
+            )
         tl.store(
             dk_ptr
             + b_idx * stride_dkb
@@ -1780,6 +2728,7 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dkd,
             dk_out,
             mask=n_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
         tl.store(
             dv_ptr
@@ -1789,6 +2738,7 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dvd,
             dv_out,
             mask=n_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
 
     @triton.autotune(
@@ -1842,6 +2792,7 @@ if _HAS_TRITON:
         stride_dqn,
         stride_dqd,
         H_Q: tl.constexpr,
+        NUM_BH,
         N,
         N_BUCKET: tl.constexpr,
         D: tl.constexpr,
@@ -1850,12 +2801,13 @@ if _HAS_TRITON:
         HAS_MASK: tl.constexpr,
         USE_SOFTCAP: tl.constexpr,
         HAS_GRAD_LSE: tl.constexpr,
+        ASSUME_FINITE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        num_m = tl.cdiv(N, BLOCK_M)
+        pid_m, pid_bh = _swizzle_tile_bh(tl.program_id(0), num_m, NUM_BH, _SSA_GROUP_M)
         b_idx = pid_bh // H_Q
         h_q = pid_bh % H_Q
 
@@ -1877,102 +2829,147 @@ if _HAS_TRITON:
         else:
             q_valid = m_in_bounds
 
-        q_blk = tl.load(
-            q_ptr
-            + b_idx * stride_qb
-            + h_q * stride_qh
-            + offs_m[:, None] * stride_qn
-            + offs_d[None, :] * stride_qd,
-            mask=q_valid[:, None] & d_in_bounds[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        do_blk = tl.load(
-            do_ptr
-            + b_idx * stride_dob
-            + h_q * stride_doh
-            + offs_m[:, None] * stride_don
-            + offs_d[None, :] * stride_dod,
-            mask=q_valid[:, None] & d_in_bounds[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        lse_m = tl.load(
-            lse_ptr + b_idx * stride_lb + h_q * stride_lh + offs_m * stride_ln,
-            mask=q_valid,
-            other=-float("inf"),
-        ).to(tl.float32)
-        delta_m = tl.load(
-            delta_ptr + b_idx * stride_deltab + h_q * stride_deltah + offs_m * stride_deltan,
-            mask=q_valid,
-            other=0.0,
-        ).to(tl.float32)
-        if HAS_GRAD_LSE:
-            glse_m = tl.load(
-                glse_ptr + b_idx * stride_glb + h_q * stride_glh + offs_m * stride_gln,
-                mask=q_valid,
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            glse_m = tl.zeros([BLOCK_M], dtype=tl.float32)
-
-        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
-        nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
-
-        q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
-        q_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~q_fin)).to(tl.int32), axis=1) > 0
-        )
-        q_clean = tl.where(q_fin, q_blk, 0.0)
-
-        do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
-        do_row_bad = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (~do_fin)).to(tl.int32), axis=1) > 0
-        )
-        do_row_nz = (
-            tl.sum((q_valid[:, None] & d_in_bounds[None, :] & (do_blk != 0.0)).to(tl.int32), axis=1)
-            > 0
-        )
-        do_clean = tl.where(do_fin, do_blk, 0.0)
-
-        delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
-        delta_row_bad = q_valid & (~delta_fin)
-        delta_clean = tl.where(delta_fin, delta_m, 0.0)
-
-        glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
-        glse_row_bad = q_valid & (~glse_fin)
-        glse_row_nz = q_valid & (glse_m != 0.0)
-        glse_clean = tl.where(glse_fin, glse_m, 0.0)
-
-        row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
-        lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
-        lse_safe = tl.where(row_has_lse, lse_m, 0.0)
-        row_up_o = do_row_nz | do_row_bad
-        row_up_l = glse_row_nz | glse_row_bad
-        dq_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
-        dq_row_poison = tl.zeros([BLOCK_M], dtype=tl.int1)
-        sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
-        cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
-        inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
-
-        for start_n in range(0, N, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            n_in_bounds = offs_n < N
-            fm8_n = tl.load(
-                fm8_ptr + b_idx * stride_fb + offs_n * stride_fn, mask=n_in_bounds, other=-2
+        # Phase 1: tight [lo_n, hi_n) FM-8 tile span so Phase 2 pipelines K/V via cp.async!
+        lo_n = N
+        hi_n = 0
+        for scan_n in range(0, N, BLOCK_N):
+            soffs_n = scan_n + tl.arange(0, BLOCK_N)
+            sn_ib = soffs_n < N
+            sfm8_n = tl.load(
+                fm8_ptr + b_idx * stride_fb + soffs_n * stride_fn, mask=sn_ib, other=-2
             )
             if HAS_MASK:
-                k_valid = n_in_bounds & (
+                sk_valid = sn_ib & (
                     tl.load(
-                        mask_ptr + b_idx * stride_mb + offs_n * stride_mn,
-                        mask=n_in_bounds,
+                        mask_ptr + b_idx * stride_mb + soffs_n * stride_mn,
+                        mask=sn_ib,
                         other=0,
                     )
                     != 0
                 )
             else:
-                k_valid = n_in_bounds
+                sk_valid = sn_ib
+            hit = (
+                tl.sum(
+                    ((fm8_m[:, None] == sfm8_n[None, :]) & q_valid[:, None] & sk_valid[None, :]).to(
+                        tl.int32
+                    )
+                )
+                > 0
+            )
+            lo_n = tl.where(hit & (scan_n < lo_n), scan_n, lo_n)
+            hi_n = tl.where(hit, scan_n + BLOCK_N, hi_n)
+        hi_n = tl.minimum(hi_n, N)
 
-            pair_valid = (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
-            if tl.sum(pair_valid.to(tl.int32)) > 0:
+        pos_inf_f32 = tl.full([], float("inf"), dtype=tl.float32)
+        nan_f32 = tl.full([], float("nan"), dtype=tl.float32)
+        dq_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+        dq_row_poison = tl.zeros([BLOCK_M], dtype=tl.int1)
+        sm_scale_f32 = tl.full([], SM_SCALE, dtype=tl.float32)
+
+        if lo_n < hi_n:
+            q_blk = tl.load(
+                q_ptr
+                + b_idx * stride_qb
+                + h_q * stride_qh
+                + offs_m[:, None] * stride_qn
+                + offs_d[None, :] * stride_qd,
+                mask=q_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            do_blk = tl.load(
+                do_ptr
+                + b_idx * stride_dob
+                + h_q * stride_doh
+                + offs_m[:, None] * stride_don
+                + offs_d[None, :] * stride_dod,
+                mask=q_valid[:, None] & d_in_bounds[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            lse_m = tl.load(
+                lse_ptr + b_idx * stride_lb + h_q * stride_lh + offs_m * stride_ln,
+                mask=q_valid,
+                other=-float("inf"),
+            ).to(tl.float32)
+            delta_m = tl.load(
+                delta_ptr + b_idx * stride_deltab + h_q * stride_deltah + offs_m * stride_deltan,
+                mask=q_valid,
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_GRAD_LSE:
+                glse_m = tl.load(
+                    glse_ptr + b_idx * stride_glb + h_q * stride_glh + offs_m * stride_gln,
+                    mask=q_valid,
+                    other=0.0,
+                ).to(tl.float32)
+            else:
+                glse_m = tl.zeros([BLOCK_M], dtype=tl.float32)
+
+            if ASSUME_FINITE:
+                row_has_lse = lse_m > -pos_inf_f32
+                lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                q_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+                do_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+                delta_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+                glse_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+                lse_row_bad = tl.zeros([BLOCK_M], dtype=tl.int1)
+                row_up_o = tl.zeros([BLOCK_M], dtype=tl.int1)
+                row_up_l = tl.zeros([BLOCK_M], dtype=tl.int1)
+                delta_clean = delta_m
+                glse_clean = glse_m
+            else:
+                q_fin = (q_blk == q_blk) & (tl.abs(q_blk) < pos_inf_f32)
+                do_fin = (do_blk == do_blk) & (tl.abs(do_blk) < pos_inf_f32)
+                qd_act = q_valid[:, None] & d_in_bounds[None, :]
+                qdo_bits = tl.reduce(
+                    (qd_act & (~q_fin)).to(tl.int32)
+                    | ((qd_act & (~do_fin)).to(tl.int32) << 1)
+                    | ((qd_act & (do_blk != 0.0)).to(tl.int32) << 2),
+                    axis=1,
+                    combine_fn=_bit_or_i32,
+                )
+                q_row_bad = (qdo_bits & 1) != 0
+                do_row_bad = (qdo_bits & 2) != 0
+                do_row_nz = (qdo_bits & 4) != 0
+                q_blk = tl.where(q_fin, q_blk, 0.0)
+                do_blk = tl.where(do_fin, do_blk, 0.0)
+
+                delta_fin = (delta_m == delta_m) & (tl.abs(delta_m) < pos_inf_f32)
+                delta_row_bad = q_valid & (~delta_fin)
+                delta_clean = tl.where(delta_fin, delta_m, 0.0)
+
+                glse_fin = (glse_m == glse_m) & (tl.abs(glse_m) < pos_inf_f32)
+                glse_row_bad = q_valid & (~glse_fin)
+                glse_row_nz = q_valid & (glse_m != 0.0)
+                glse_clean = tl.where(glse_fin, glse_m, 0.0)
+
+                row_has_lse = (lse_m == lse_m) & (tl.abs(lse_m) < pos_inf_f32)
+                lse_row_bad = q_valid & ((lse_m != lse_m) | ((~row_has_lse) & (lse_m > 0.0)))
+                lse_safe = tl.where(row_has_lse, lse_m, 0.0)
+                row_up_o = do_row_nz | do_row_bad
+                row_up_l = glse_row_nz | glse_row_bad
+
+            cap_f32 = tl.full([], SOFTCAP, dtype=tl.float32)
+            inv_cap_f32 = tl.where(cap_f32 > 0.0, 1.0 / cap_f32, 0.0)
+
+            for start_n in range(lo_n, hi_n, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                n_in_bounds = offs_n < N
+                fm8_n = tl.load(
+                    fm8_ptr + b_idx * stride_fb + offs_n * stride_fn, mask=n_in_bounds, other=-2
+                )
+                if HAS_MASK:
+                    k_valid = n_in_bounds & (
+                        tl.load(
+                            mask_ptr + b_idx * stride_mb + offs_n * stride_mn,
+                            mask=n_in_bounds,
+                            other=0,
+                        )
+                        != 0
+                    )
+                else:
+                    k_valid = n_in_bounds
+
                 k_blk = tl.load(
                     k_ptr
                     + b_idx * stride_kb
@@ -1992,80 +2989,113 @@ if _HAS_TRITON:
                     other=0.0,
                 ).to(tl.float32)
 
-                k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
-                k_col_bad = (
-                    tl.sum(
-                        (k_valid[:, None] & d_in_bounds[None, :] & (~k_fin)).to(tl.int32), axis=1
+                pair_valid = (
+                    (fm8_m[:, None] == fm8_n[None, :]) & q_valid[:, None] & k_valid[None, :]
+                )
+
+                if ASSUME_FINITE:
+                    s_raw = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        s = cap_f32 * tanh_u
+                    else:
+                        s = s_raw
+                    p_valid = pair_valid & row_has_lse[:, None]
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                        0.0,
                     )
-                    > 0
-                )
-                k_clean = tl.where(k_fin, k_blk, 0.0)
-                v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
-                v_col_bad = (
-                    tl.sum(
-                        (k_valid[:, None] & d_in_bounds[None, :] & (~v_fin)).to(tl.int32), axis=1
+                    dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
+                    ds = p * (dp - delta_clean[:, None] + glse_clean[:, None])
+                    if USE_SOFTCAP:
+                        ds_raw = ds * (1.0 - tanh_u * tanh_u)
+                    else:
+                        ds_raw = ds
+                    ds_raw = tl.where(p_valid, ds_raw, 0.0)
+                    dq_acc = tl.dot(ds_raw, k_blk, acc=dq_acc, input_precision="ieee")
+                else:
+                    k_fin = (k_blk == k_blk) & (tl.abs(k_blk) < pos_inf_f32)
+                    v_fin = (v_blk == v_blk) & (tl.abs(v_blk) < pos_inf_f32)
+                    kd_act = k_valid[:, None] & d_in_bounds[None, :]
+                    kv_bad_bits = tl.reduce(
+                        (kd_act & (~k_fin)).to(tl.int32) | ((kd_act & (~v_fin)).to(tl.int32) << 1),
+                        axis=1,
+                        combine_fn=_bit_or_i32,
                     )
-                    > 0
-                )
-                v_clean = tl.where(v_fin, v_blk, 0.0)
+                    k_col_bad = (kv_bad_bits & 1) != 0
+                    v_col_bad = (kv_bad_bits & 2) != 0
+                    k_clean = tl.where(k_fin, k_blk, 0.0)
+                    v_clean = tl.where(v_fin, v_blk, 0.0)
 
-                qk = tl.dot(q_clean, tl.trans(k_clean), input_precision="ieee")
-                s_raw = qk * sm_scale_f32
-                if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
-                    s = cap_f32 * tanh_u
-                else:
-                    tanh_u = tl.zeros_like(s_raw)
-                    s = s_raw
+                    s_raw = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
+                    if USE_SOFTCAP:
+                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        s = cap_f32 * tanh_u
+                    else:
+                        s = s_raw
 
-                s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
-                s_clean = tl.where(s_fin, s, 0.0)
-                p_valid = pair_valid & row_has_lse[:, None] & s_fin
-                p_arg = tl.where(p_valid, s_clean - lse_safe[:, None], -1e9)
-                p = tl.where(p_valid, tl.math.exp(p_arg), 0.0)
-                p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
-                p_clean = tl.where(p_fin, p, 0.0)
+                    s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
+                    s_clean = tl.where(s_fin, s, 0.0)
+                    p_valid = pair_valid & row_has_lse[:, None] & s_fin
+                    p = tl.where(
+                        p_valid,
+                        tl.math.exp2(
+                            tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
+                        0.0,
+                    )
+                    p_fin = (p == p) & (tl.abs(p) < pos_inf_f32)
+                    p_clean = tl.where(p_fin, p, 0.0)
 
-                bad_qk = (
-                    q_row_bad[:, None]
-                    | lse_row_bad[:, None]
-                    | k_col_bad[None, :]
-                    | (~s_fin)
-                    | (~p_fin)
-                )
-                dp = tl.dot(do_clean, tl.trans(v_clean), input_precision="ieee")
-                dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
-                dp_clean = tl.where(dp_fin, dp, 0.0)
-                ds = tl.where(
-                    pair_valid,
-                    p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
-                    0.0,
-                )
-                if USE_SOFTCAP:
-                    tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
-                    ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
-                else:
-                    ds_raw = ds
-                ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
-                ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
-                dq_pair_bad = pair_valid & (
-                    (
-                        row_up_o[:, None]
-                        & (
-                            bad_qk
-                            | do_row_bad[:, None]
-                            | delta_row_bad[:, None]
-                            | v_col_bad[None, :]
-                            | (~dp_fin)
+                    bad_qk = (
+                        q_row_bad[:, None]
+                        | lse_row_bad[:, None]
+                        | k_col_bad[None, :]
+                        | (~s_fin)
+                        | (~p_fin)
+                    )
+                    dp = tl.dot(do_blk, tl.trans(v_clean), input_precision="ieee")
+                    dp_fin = (dp == dp) & (tl.abs(dp) < pos_inf_f32)
+                    dp_clean = tl.where(dp_fin, dp, 0.0)
+                    ds = tl.where(
+                        pair_valid,
+                        p_clean * (dp_clean - delta_clean[:, None] + glse_clean[:, None]),
+                        0.0,
+                    )
+                    if USE_SOFTCAP:
+                        tanh_u_c = tl.where(s_fin, tanh_u, 0.0)
+                        ds_raw = tl.where(pair_valid, ds * (1.0 - tanh_u_c * tanh_u_c), 0.0)
+                    else:
+                        ds_raw = ds
+                    ds_raw_fin = (ds_raw == ds_raw) & (tl.abs(ds_raw) < pos_inf_f32)
+                    ds_raw_clean = tl.where(ds_raw_fin, ds_raw, 0.0)
+                    dq_pair_bad = pair_valid & (
+                        (
+                            row_up_o[:, None]
+                            & (
+                                bad_qk
+                                | do_row_bad[:, None]
+                                | delta_row_bad[:, None]
+                                | v_col_bad[None, :]
+                                | (~dp_fin)
+                            )
                         )
+                        | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
+                        | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
                     )
-                    | (row_up_l[:, None] & (bad_qk | glse_row_bad[:, None]))
-                    | ((row_up_o[:, None] | row_up_l[:, None]) & (~ds_raw_fin))
-                )
-                dq_row_poison = dq_row_poison | (tl.sum(dq_pair_bad.to(tl.int32), axis=1) > 0)
-                dq_acc += tl.dot(ds_raw_clean, k_clean, input_precision="ieee") * sm_scale_f32
+                    dq_row_poison = dq_row_poison | (
+                        tl.reduce(dq_pair_bad.to(tl.int32), axis=1, combine_fn=_bit_or_i32) != 0
+                    )
+                    dq_acc = tl.dot(ds_raw_clean, k_clean, acc=dq_acc, input_precision="ieee")
 
-        dq_out = tl.where(q_valid[:, None], tl.where(dq_row_poison[:, None], nan_f32, dq_acc), 0.0)
+        dq_scaled = dq_acc * sm_scale_f32
+        if ASSUME_FINITE:
+            dq_out = tl.where(q_valid[:, None], dq_scaled, 0.0)
+        else:
+            dq_out = tl.where(
+                q_valid[:, None], tl.where(dq_row_poison[:, None], nan_f32, dq_scaled), 0.0
+            )
         tl.store(
             dq_ptr
             + b_idx * stride_dqb
@@ -2074,6 +3104,7 @@ if _HAS_TRITON:
             + offs_d[None, :] * stride_dqd,
             dq_out,
             mask=m_in_bounds[:, None] & d_in_bounds[None, :],
+            eviction_policy="evict_first",
         )
 
 
@@ -2390,6 +3421,32 @@ def fm8_csssa_fp64_reference(
 # ---------------------------------------------------------------------------
 
 
+_SSA_DUMMY_CACHE: dict[tuple[str, int, str], Tensor] = {}
+
+
+def _canon_ssa_device_key(device: torch.device) -> tuple[str, int]:
+    """Normalize ``torch.device('cuda')`` and ``torch.device('cuda:0')`` to one cache key."""
+    if device.type == "cuda":
+        idx = torch.cuda.current_device() if device.index is None else int(device.index)
+        return ("cuda", idx)
+    return (device.type, -1 if device.index is None else int(device.index))
+
+
+def _get_ssa_dummy(device: torch.device, kind: Literal["mask", "glse"]) -> Tensor:
+    dev_type, dev_idx = _canon_ssa_device_key(device)
+    key = (dev_type, dev_idx, kind)
+    cached = _SSA_DUMMY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    target_dev = torch.device(f"cuda:{dev_idx}") if dev_type == "cuda" else device
+    if kind == "mask":
+        t = torch.zeros((1, 1), device=target_dev, dtype=torch.int8)
+    else:
+        t = torch.zeros((1, 1, 1), device=target_dev, dtype=torch.float32)
+    _SSA_DUMMY_CACHE[key] = t
+    return t
+
+
 class _FusedCausalTSSAFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2402,6 +3459,8 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
         softcap: float,
         window_size: int | None,
         lse_differentiable: bool,
+        assume_finite_fwd: bool,
+        assume_finite_bwd: bool,
     ) -> tuple[Tensor, Tensor]:
         q_c = q.contiguous()
         k_c = k.contiguous()
@@ -2416,22 +3475,24 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
 
         has_mask = valid_mask is not None
         if has_mask:
-            assert valid_mask is not None
+            if valid_mask is None:
+                raise RuntimeError("Internal error: valid_mask is None when has_mask is True")
             mask_i8 = valid_mask.to(device=q_c.device, dtype=torch.int8).contiguous()
             stride_mb, stride_mt = mask_i8.stride(0), mask_i8.stride(1)
         else:
-            mask_i8 = torch.empty((1, 1), device=q_c.device, dtype=torch.int8)
+            mask_i8 = _get_ssa_dummy(q_c.device, "mask")
             stride_mb, stride_mt = 0, 0
 
         sm_scale = 1.0 / (float(temperature) * math.sqrt(float(head_dim)))
         use_softcap = softcap > 0.0
         use_window = window_size is not None
         win_val = int(window_size) if window_size is not None else seq_len
+        num_bh = bsz * h_q
 
         if bsz > 0 and h_q > 0 and seq_len > 0:
 
-            def _grid(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(seq_len, meta["BLOCK_M"]), bsz * h_q)
+            def _grid(meta: dict[str, Any]) -> tuple[int]:
+                return (triton.cdiv(seq_len, meta["BLOCK_M"]) * num_bh,)
 
             _tssa_causal_fwd_kernel[_grid](
                 q_c,
@@ -2463,6 +3524,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 lse.stride(2),
                 H_Q=h_q,
                 GQA_GROUP=gqa_group,
+                NUM_BH=num_bh,
                 T=seq_len,
                 T_BUCKET=min(4096, int(triton.next_power_of_2(max(64, seq_len)))),
                 D=head_dim,
@@ -2472,6 +3534,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 HAS_MASK=has_mask,
                 USE_SOFTCAP=use_softcap,
                 USE_WINDOW=use_window,
+                ASSUME_FINITE=bool(assume_finite_fwd),
                 BLOCK_D=block_d,
             )
 
@@ -2485,6 +3548,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
         ctx.h_kv = h_kv
         ctx.gqa_group = gqa_group
         ctx.block_d = block_d
+        ctx.assume_finite_bwd = bool(assume_finite_bwd)
         return out, lse
 
     @staticmethod
@@ -2497,7 +3561,8 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
             do_c = _assert_strict_fp32_tensor(grad_out, "grad_out").contiguous()
         has_glse = grad_lse is not None
         if has_glse:
-            assert grad_lse is not None
+            if grad_lse is None:
+                raise RuntimeError("Internal error: grad_lse is None when has_glse is True")
             glse_c = _assert_strict_fp32_tensor(grad_lse, "grad_lse").contiguous()
             stride_glb, stride_glh, stride_glt = (
                 glse_c.stride(0),
@@ -2505,7 +3570,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 glse_c.stride(2),
             )
         else:
-            glse_c = torch.empty((1, 1, 1), device=q_c.device, dtype=torch.float32)
+            glse_c = _get_ssa_dummy(q_c.device, "glse")
             stride_glb, stride_glh, stride_glt = 0, 0, 0
 
         bsz, h_q, seq_len, head_dim = q_c.shape
@@ -2520,11 +3585,14 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
             )
 
+        num_bh = bsz * h_q
         delta = torch.empty((bsz, h_q, seq_len), device=q_c.device, dtype=torch.float32)
-        block_m_pre = 64
-        _attn_bwd_preprocess_delta_kernel[(triton.cdiv(seq_len, block_m_pre), bsz * h_q)](
+        block_m_pre = 32
+        _attn_bwd_preprocess_delta_kernel[(triton.cdiv(seq_len, block_m_pre) * num_bh,)](
             out,
             do_c,
             delta,
@@ -2544,6 +3612,8 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
             D=head_dim,
             BLOCK_M=block_m_pre,
             BLOCK_D=ctx.block_d,
+            num_warps=4,
+            num_stages=2,
         )
 
         stride_mb = mask_i8.stride(0) if ctx.has_mask else 0
@@ -2552,6 +3622,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
         use_softcap = ctx.softcap > 0.0
         use_window = ctx.window_size is not None
         win_val = int(ctx.window_size) if ctx.window_size is not None else seq_len
+        t_bucket = min(4096, int(triton.next_power_of_2(max(64, seq_len))))
 
         dq: Tensor | None = None
         dk: Tensor | None = None
@@ -2565,8 +3636,8 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 (bsz, h_q, seq_len, head_dim), device=q_c.device, dtype=torch.float32
             )
 
-            def _grid_kv(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(seq_len, meta["BLOCK_N"]), bsz * h_q)
+            def _grid_kv(meta: dict[str, Any]) -> tuple[int]:
+                return (triton.cdiv(seq_len, meta["BLOCK_N"]) * num_bh,)
 
             _tssa_causal_bwd_dkdv_kernel[_grid_kv](
                 q_c,
@@ -2616,8 +3687,9 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 dv_exp.stride(3),
                 H_Q=h_q,
                 GQA_GROUP=ctx.gqa_group,
+                NUM_BH=num_bh,
                 T=seq_len,
-                T_BUCKET=min(4096, int(triton.next_power_of_2(max(64, seq_len)))),
+                T_BUCKET=t_bucket,
                 D=head_dim,
                 SM_SCALE=sm_scale,
                 SOFTCAP=ctx.softcap,
@@ -2626,6 +3698,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 USE_SOFTCAP=use_softcap,
                 USE_WINDOW=use_window,
                 HAS_GRAD_LSE=has_glse,
+                ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
             )
             if ctx.gqa_group > 1:
@@ -2646,8 +3719,8 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q_c)
 
-            def _grid_q(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(seq_len, meta["BLOCK_M"]), bsz * h_q)
+            def _grid_q(meta: dict[str, Any]) -> tuple[int]:
+                return (triton.cdiv(seq_len, meta["BLOCK_M"]) * num_bh,)
 
             _tssa_causal_bwd_dq_kernel[_grid_q](
                 q_c,
@@ -2692,8 +3765,9 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 dq.stride(3),
                 H_Q=h_q,
                 GQA_GROUP=ctx.gqa_group,
+                NUM_BH=num_bh,
                 T=seq_len,
-                T_BUCKET=min(4096, int(triton.next_power_of_2(max(64, seq_len)))),
+                T_BUCKET=t_bucket,
                 D=head_dim,
                 SM_SCALE=sm_scale,
                 SOFTCAP=ctx.softcap,
@@ -2702,10 +3776,11 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 USE_SOFTCAP=use_softcap,
                 USE_WINDOW=use_window,
                 HAS_GRAD_LSE=has_glse,
+                ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
             )
 
-        return dq, dk, dv, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None
 
 
 class _FusedFM8CSSSAFn(torch.autograd.Function):
@@ -2720,6 +3795,10 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
         temperature: float,
         softcap: float,
         lse_differentiable: bool,
+        assume_finite_fwd: bool,
+        assume_finite_bwd: bool,
+        fm8_fits_i8: bool,
+        num_splits: int,
     ) -> tuple[Tensor, Tensor]:
         q_c = q.contiguous()
         k_c = k.contiguous()
@@ -2727,68 +3806,182 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
         bsz, h_q, n_assets, head_dim = q_c.shape
         block_d = max(16, int(triton.next_power_of_2(head_dim)))
 
-        fm8_c = fm8_id.to(device=q_c.device, dtype=torch.int64).contiguous()
+        # Keep fm8_id compact (int8 when already int8 or in [-128, 127], never widen to int64!).
+        if fm8_id.dtype == torch.int8:
+            fm8_c = fm8_id.contiguous()
+        elif fm8_fits_i8:
+            fm8_c = fm8_id.to(device=q_c.device, dtype=torch.int8).contiguous()
+        else:
+            fm8_c = fm8_id.contiguous()
         out = torch.empty_like(q_c)
         lse = torch.empty((bsz, h_q, n_assets), device=q_c.device, dtype=torch.float32)
 
         has_mask = valid_mask is not None
         if has_mask:
-            assert valid_mask is not None
+            if valid_mask is None:
+                raise RuntimeError("Internal error: valid_mask is None when has_mask is True")
             mask_i8 = valid_mask.to(device=q_c.device, dtype=torch.int8).contiguous()
             stride_mb, stride_mn = mask_i8.stride(0), mask_i8.stride(1)
         else:
-            mask_i8 = torch.empty((1, 1), device=q_c.device, dtype=torch.int8)
+            mask_i8 = _get_ssa_dummy(q_c.device, "mask")
             stride_mb, stride_mn = 0, 0
 
         sm_scale = 1.0 / (float(temperature) * math.sqrt(float(head_dim)))
         use_softcap = softcap > 0.0
+        num_bh = bsz * h_q
+        n_bucket = min(4096, int(triton.next_power_of_2(max(64, n_assets))))
 
         if bsz > 0 and h_q > 0 and n_assets > 0:
+            eff_splits = int(num_splits) if num_splits > 1 and n_assets >= 2 else 1
+            if eff_splits > 1:
+                acc_part = torch.empty(
+                    (eff_splits, bsz, h_q, n_assets, head_dim),
+                    device=q_c.device,
+                    dtype=torch.float32,
+                )
+                m_part = torch.empty(
+                    (eff_splits, bsz, h_q, n_assets), device=q_c.device, dtype=torch.float32
+                )
+                l_part = torch.empty(
+                    (eff_splits, bsz, h_q, n_assets), device=q_c.device, dtype=torch.float32
+                )
+                poison_part = torch.empty(
+                    (eff_splits, bsz, h_q, n_assets), device=q_c.device, dtype=torch.int8
+                )
 
-            def _grid(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(n_assets, meta["BLOCK_M"]), bsz * h_q)
+                def _grid_split(meta: dict[str, Any]) -> tuple[int, int]:
+                    return (triton.cdiv(n_assets, meta["BLOCK_M"]) * num_bh, eff_splits)
 
-            _csssa_fm8_fwd_kernel[_grid](
-                q_c,
-                k_c,
-                v_c,
-                fm8_c,
-                mask_i8,
-                out,
-                lse,
-                q_c.stride(0),
-                q_c.stride(1),
-                q_c.stride(2),
-                q_c.stride(3),
-                k_c.stride(0),
-                k_c.stride(1),
-                k_c.stride(2),
-                k_c.stride(3),
-                v_c.stride(0),
-                v_c.stride(1),
-                v_c.stride(2),
-                v_c.stride(3),
-                fm8_c.stride(0),
-                fm8_c.stride(1),
-                stride_mb,
-                stride_mn,
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                out.stride(3),
-                lse.stride(0),
-                lse.stride(1),
-                lse.stride(2),
-                H_Q=h_q,
-                N=n_assets,
-                N_BUCKET=min(4096, int(triton.next_power_of_2(max(64, n_assets)))),
-                D=head_dim,
-                SM_SCALE=sm_scale,
-                SOFTCAP=float(softcap),
-                HAS_MASK=has_mask,
-                USE_SOFTCAP=use_softcap,
-                BLOCK_D=block_d,
-            )
+                _csssa_fm8_fwd_splitn_kernel[_grid_split](
+                    q_c,
+                    k_c,
+                    v_c,
+                    fm8_c,
+                    mask_i8,
+                    acc_part,
+                    m_part,
+                    l_part,
+                    poison_part,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    q_c.stride(3),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    k_c.stride(3),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    v_c.stride(3),
+                    fm8_c.stride(0),
+                    fm8_c.stride(1),
+                    stride_mb,
+                    stride_mn,
+                    acc_part.stride(0),
+                    acc_part.stride(1),
+                    acc_part.stride(2),
+                    acc_part.stride(3),
+                    acc_part.stride(4),
+                    m_part.stride(0),
+                    m_part.stride(1),
+                    m_part.stride(2),
+                    m_part.stride(3),
+                    H_Q=h_q,
+                    NUM_BH=num_bh,
+                    N=n_assets,
+                    N_BUCKET=n_bucket,
+                    D=head_dim,
+                    SM_SCALE=sm_scale,
+                    SOFTCAP=float(softcap),
+                    NUM_SPLITS=eff_splits,
+                    HAS_MASK=has_mask,
+                    USE_SOFTCAP=use_softcap,
+                    ASSUME_FINITE=bool(assume_finite_fwd),
+                    BLOCK_D=block_d,
+                )
+                block_m_red = 32
+                _csssa_fm8_fwd_splitn_reduce_kernel[(triton.cdiv(n_assets, block_m_red) * num_bh,)](
+                    acc_part,
+                    m_part,
+                    l_part,
+                    poison_part,
+                    out,
+                    lse,
+                    acc_part.stride(0),
+                    acc_part.stride(1),
+                    acc_part.stride(2),
+                    acc_part.stride(3),
+                    acc_part.stride(4),
+                    m_part.stride(0),
+                    m_part.stride(1),
+                    m_part.stride(2),
+                    m_part.stride(3),
+                    out.stride(0),
+                    out.stride(1),
+                    out.stride(2),
+                    out.stride(3),
+                    lse.stride(0),
+                    lse.stride(1),
+                    lse.stride(2),
+                    H_Q=h_q,
+                    N=n_assets,
+                    D=head_dim,
+                    NUM_SPLITS=eff_splits,
+                    ASSUME_FINITE=bool(assume_finite_fwd),
+                    BLOCK_M=block_m_red,
+                    BLOCK_D=block_d,
+                    num_warps=4,
+                    num_stages=2,
+                )
+            else:
+
+                def _grid(meta: dict[str, Any]) -> tuple[int]:
+                    return (triton.cdiv(n_assets, meta["BLOCK_M"]) * num_bh,)
+
+                _csssa_fm8_fwd_kernel[_grid](
+                    q_c,
+                    k_c,
+                    v_c,
+                    fm8_c,
+                    mask_i8,
+                    out,
+                    lse,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    q_c.stride(3),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    k_c.stride(3),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    v_c.stride(3),
+                    fm8_c.stride(0),
+                    fm8_c.stride(1),
+                    stride_mb,
+                    stride_mn,
+                    out.stride(0),
+                    out.stride(1),
+                    out.stride(2),
+                    out.stride(3),
+                    lse.stride(0),
+                    lse.stride(1),
+                    lse.stride(2),
+                    H_Q=h_q,
+                    NUM_BH=num_bh,
+                    N=n_assets,
+                    N_BUCKET=n_bucket,
+                    D=head_dim,
+                    SM_SCALE=sm_scale,
+                    SOFTCAP=float(softcap),
+                    HAS_MASK=has_mask,
+                    USE_SOFTCAP=use_softcap,
+                    ASSUME_FINITE=bool(assume_finite_fwd),
+                    BLOCK_D=block_d,
+                )
 
         if not lse_differentiable:
             ctx.mark_non_differentiable(lse)
@@ -2797,6 +3990,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
         ctx.temperature = float(temperature)
         ctx.softcap = float(softcap)
         ctx.block_d = block_d
+        ctx.assume_finite_bwd = bool(assume_finite_bwd)
         return out, lse
 
     @staticmethod
@@ -2809,7 +4003,8 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
             do_c = _assert_strict_fp32_tensor(grad_out, "grad_out").contiguous()
         has_glse = grad_lse is not None
         if has_glse:
-            assert grad_lse is not None
+            if grad_lse is None:
+                raise RuntimeError("Internal error: grad_lse is None when has_glse is True")
             glse_c = _assert_strict_fp32_tensor(grad_lse, "grad_lse").contiguous()
             stride_glb, stride_glh, stride_gln = (
                 glse_c.stride(0),
@@ -2817,7 +4012,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 glse_c.stride(2),
             )
         else:
-            glse_c = torch.empty((1, 1, 1), device=q_c.device, dtype=torch.float32)
+            glse_c = _get_ssa_dummy(q_c.device, "glse")
             stride_glb, stride_glh, stride_gln = 0, 0, 0
 
         bsz, h_q, n_assets, head_dim = q_c.shape
@@ -2832,11 +4027,16 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
             )
 
+        num_bh = bsz * h_q
         delta = torch.empty((bsz, h_q, n_assets), device=q_c.device, dtype=torch.float32)
-        block_m_pre = 64
-        _attn_bwd_preprocess_delta_kernel[(triton.cdiv(n_assets, block_m_pre), bsz * h_q)](
+        block_m_pre = 32
+        _attn_bwd_preprocess_delta_kernel[(triton.cdiv(n_assets, block_m_pre) * num_bh,)](
             out,
             do_c,
             delta,
@@ -2856,12 +4056,15 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
             D=head_dim,
             BLOCK_M=block_m_pre,
             BLOCK_D=ctx.block_d,
+            num_warps=4,
+            num_stages=2,
         )
 
         stride_mb = mask_i8.stride(0) if ctx.has_mask else 0
         stride_mn = mask_i8.stride(1) if ctx.has_mask else 0
         sm_scale = 1.0 / (ctx.temperature * math.sqrt(float(head_dim)))
         use_softcap = ctx.softcap > 0.0
+        n_bucket = min(4096, int(triton.next_power_of_2(max(64, n_assets))))
 
         dq: Tensor | None = None
         dk: Tensor | None = None
@@ -2871,8 +4074,8 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
             dk = torch.empty_like(k_c)
             dv = torch.empty_like(v_c)
 
-            def _grid_kv(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(n_assets, meta["BLOCK_N"]), bsz * h_q)
+            def _grid_kv(meta: dict[str, Any]) -> tuple[int]:
+                return (triton.cdiv(n_assets, meta["BLOCK_N"]) * num_bh,)
 
             _csssa_fm8_bwd_dkdv_kernel[_grid_kv](
                 q_c,
@@ -2924,22 +4127,24 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 dv.stride(2),
                 dv.stride(3),
                 H_Q=h_q,
+                NUM_BH=num_bh,
                 N=n_assets,
-                N_BUCKET=min(4096, int(triton.next_power_of_2(max(64, n_assets)))),
+                N_BUCKET=n_bucket,
                 D=head_dim,
                 SM_SCALE=sm_scale,
                 SOFTCAP=ctx.softcap,
                 HAS_MASK=ctx.has_mask,
                 USE_SOFTCAP=use_softcap,
                 HAS_GRAD_LSE=has_glse,
+                ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
             )
 
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q_c)
 
-            def _grid_q(meta: dict[str, Any]) -> tuple[int, int]:
-                return (triton.cdiv(n_assets, meta["BLOCK_M"]), bsz * h_q)
+            def _grid_q(meta: dict[str, Any]) -> tuple[int]:
+                return (triton.cdiv(n_assets, meta["BLOCK_M"]) * num_bh,)
 
             _csssa_fm8_bwd_dq_kernel[_grid_q](
                 q_c,
@@ -2986,18 +4191,20 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 dq.stride(2),
                 dq.stride(3),
                 H_Q=h_q,
+                NUM_BH=num_bh,
                 N=n_assets,
-                N_BUCKET=min(4096, int(triton.next_power_of_2(max(64, n_assets)))),
+                N_BUCKET=n_bucket,
                 D=head_dim,
                 SM_SCALE=sm_scale,
                 SOFTCAP=ctx.softcap,
                 HAS_MASK=ctx.has_mask,
                 USE_SOFTCAP=use_softcap,
                 HAS_GRAD_LSE=has_glse,
+                ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
             )
 
-        return dq, dk, dv, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -3017,6 +4224,7 @@ def fused_causal_tssa_fp32(
     backend: BackendMode = "auto",
     return_lse: bool = False,
     check_finite: bool = True,
+    assume_finite_inputs: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Fused pure IEEE-754 FP32 causal Temporal Selective Softmax Attention (``T-SSA``).
 
@@ -3032,6 +4240,9 @@ def fused_causal_tssa_fp32(
             ``"triton"``, or ``"cpu"``.
         return_lse: If ``True``, returns ``(out, lse)`` both strict ``torch.float32``.
         check_finite: Fail closed with ``ValueError`` if active ``q, k, v`` contain NaN/Inf.
+        assume_finite_inputs: When ``True``, caller certifies active ``q, k, v`` and backward
+            ``grad_out`` are finite with bounded magnitude (no ``NaN``/``Inf`` or logit overflow),
+            skipping per-tile in-kernel IEEE poison reductions in forward and backward.
     """
     q = _assert_strict_fp32_tensor(q, "q")
     k = _assert_strict_fp32_tensor(k, "k")
@@ -3068,36 +4279,56 @@ def fused_causal_tssa_fp32(
         isinstance(window_size, bool) or not isinstance(window_size, int) or window_size <= 0
     ):
         raise ValueError(f"window_size must be positive int or None, got {window_size!r}")
-    if not isinstance(return_lse, bool) or not isinstance(check_finite, bool):
-        raise TypeError("return_lse and check_finite must be strict bool")
+    if (
+        not isinstance(return_lse, bool)
+        or not isinstance(check_finite, bool)
+        or not isinstance(assume_finite_inputs, bool)
+    ):
+        raise TypeError("return_lse, check_finite, and assume_finite_inputs must be strict bool")
     if valid_mask is not None:
         valid_mask = _assert_bool_mask(valid_mask, (bsz, seq_len), "valid_mask")
         if valid_mask.device != q.device:
             raise ValueError(f"valid_mask device {valid_mask.device} != q device {q.device}")
 
-    if check_finite and seq_len > 0:
+    temp_f = float(temperature)
+    assume_finite_fwd = assume_finite_inputs
+    assume_finite_bwd = assume_finite_inputs
+    if check_finite and bsz > 0 and h_q > 0 and seq_len > 0:
+        # Single coalesced D2H sync (replaces 3 sequential .item() calls) while keeping
+        # default check_finite={True,False} bit-exact (same cubin unless assume_finite_inputs=True).
         if valid_mask is not None:
             vm4 = valid_mask[:, None, :, None]
-            if not (
-                bool(torch.where(vm4, torch.isfinite(q), True).all().item())
-                and bool(torch.where(vm4, torch.isfinite(k), True).all().item())
-                and bool(torch.where(vm4, torch.isfinite(v), True).all().item())
-            ):
+            all_fin = bool(
+                (
+                    torch.where(vm4, torch.isfinite(q), True).all()
+                    & torch.where(vm4, torch.isfinite(k), True).all()
+                    & torch.where(vm4, torch.isfinite(v), True).all()
+                ).item()
+            )
+            if not all_fin:
                 raise ValueError(
                     "NON-FINITE active values in q, k, or v passed to fused_causal_tssa_fp32"
                 )
         else:
-            if not (
-                bool(torch.isfinite(q).all().item())
-                and bool(torch.isfinite(k).all().item())
-                and bool(torch.isfinite(v).all().item())
-            ):
+            all_fin = bool(
+                (torch.isfinite(q).all() & torch.isfinite(k).all() & torch.isfinite(v).all()).item()
+            )
+            if not all_fin:
                 raise ValueError("NON-FINITE values in q, k, or v passed to fused_causal_tssa_fp32")
 
     eff_backend = _resolve_backend(backend, q.device)
     if eff_backend == "triton":
         out, lse = _FusedCausalTSSAFn.apply(
-            q, k, v, valid_mask, float(temperature), float(softcap), window_size, bool(return_lse)
+            q,
+            k,
+            v,
+            valid_mask,
+            temp_f,
+            float(softcap),
+            window_size,
+            bool(return_lse),
+            bool(assume_finite_fwd),
+            bool(assume_finite_bwd),
         )
         return (out, lse) if return_lse else out
 
@@ -3107,7 +4338,7 @@ def fused_causal_tssa_fp32(
             k,
             v,
             valid_mask=valid_mask,
-            temperature=float(temperature),
+            temperature=temp_f,
             softcap=float(softcap),
             window_size=window_size,
             return_lse=True,
@@ -3120,7 +4351,7 @@ def fused_causal_tssa_fp32(
         k,
         v,
         valid_mask=valid_mask,
-        temperature=float(temperature),
+        temperature=temp_f,
         softcap=float(softcap),
         window_size=window_size,
         return_lse=False,
@@ -3140,6 +4371,8 @@ def fused_fm8_csssa_fp32(
     backend: BackendMode = "auto",
     return_lse: bool = False,
     check_finite: bool = True,
+    assume_finite_inputs: bool = False,
+    num_splits: int | None = None,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Fused pure IEEE-754 FP32 hard FM-8 masked Cross-Sectional SSA (``CS-SSA``).
 
@@ -3176,36 +4409,80 @@ def fused_fm8_csssa_fp32(
         or not math.isfinite(float(softcap))
     ):
         raise ValueError(f"softcap must be finite float, got {softcap!r}")
-    if not isinstance(return_lse, bool) or not isinstance(check_finite, bool):
-        raise TypeError("return_lse and check_finite must be strict bool")
+    if (
+        not isinstance(return_lse, bool)
+        or not isinstance(check_finite, bool)
+        or not isinstance(assume_finite_inputs, bool)
+    ):
+        raise TypeError("return_lse, check_finite, and assume_finite_inputs must be strict bool")
+    if num_splits is not None and (
+        isinstance(num_splits, bool)
+        or not isinstance(num_splits, int)
+        or num_splits < 1
+        or num_splits > 8
+    ):
+        raise ValueError(f"num_splits must be int in [1, 8] or None, got {num_splits!r}")
     if valid_mask is not None:
         valid_mask = _assert_bool_mask(valid_mask, (bsz, n_assets), "valid_mask")
         if valid_mask.device != q.device:
             raise ValueError(f"valid_mask device {valid_mask.device} != q device {q.device}")
 
-    if check_finite and n_assets > 0:
+    temp_f = float(temperature)
+    assume_finite_fwd = assume_finite_inputs
+    assume_finite_bwd = assume_finite_inputs
+    fm8_fits_i8 = fm8_id.dtype == torch.int8
+    if check_finite and bsz > 0 and _h_q > 0 and n_assets > 0:
+        need_fm8_range = fm8_id.dtype != torch.int8
         if valid_mask is not None:
             vm4 = valid_mask[:, None, :, None]
-            if not (
-                bool(torch.where(vm4, torch.isfinite(q), True).all().item())
-                and bool(torch.where(vm4, torch.isfinite(k), True).all().item())
-                and bool(torch.where(vm4, torch.isfinite(v), True).all().item())
-            ):
+            qkv_ok_t = (
+                torch.where(vm4, torch.isfinite(q), True).all()
+                & torch.where(vm4, torch.isfinite(k), True).all()
+                & torch.where(vm4, torch.isfinite(v), True).all()
+            )
+            if need_fm8_range:
+                fm8_ok_t = ((fm8_id >= -128) & (fm8_id <= 127)).all()
+                flags = int((qkv_ok_t.to(torch.int32) | (fm8_ok_t.to(torch.int32) << 1)).item())
+                all_fin = (flags & 1) != 0
+                fm8_fits_i8 = (flags & 2) != 0
+            else:
+                all_fin = bool(qkv_ok_t.item())
+            if not all_fin:
                 raise ValueError(
                     "NON-FINITE active values in q, k, or v passed to fused_fm8_csssa_fp32"
                 )
         else:
-            if not (
-                bool(torch.isfinite(q).all().item())
-                and bool(torch.isfinite(k).all().item())
-                and bool(torch.isfinite(v).all().item())
-            ):
+            qkv_ok_t = torch.isfinite(q).all() & torch.isfinite(k).all() & torch.isfinite(v).all()
+            if need_fm8_range:
+                fm8_ok_t = ((fm8_id >= -128) & (fm8_id <= 127)).all()
+                flags = int((qkv_ok_t.to(torch.int32) | (fm8_ok_t.to(torch.int32) << 1)).item())
+                all_fin = (flags & 1) != 0
+                fm8_fits_i8 = (flags & 2) != 0
+            else:
+                all_fin = bool(qkv_ok_t.item())
+            if not all_fin:
                 raise ValueError("NON-FINITE values in q, k, or v passed to fused_fm8_csssa_fp32")
 
     eff_backend = _resolve_backend(backend, q.device)
     if eff_backend == "triton":
+        eff_splits = (
+            int(num_splits)
+            if num_splits is not None
+            else _select_csssa_num_splits(q.device, bsz, _h_q, n_assets)
+        )
         out, lse = _FusedFM8CSSSAFn.apply(
-            q, k, v, fm8_id, valid_mask, float(temperature), float(softcap), bool(return_lse)
+            q,
+            k,
+            v,
+            fm8_id,
+            valid_mask,
+            temp_f,
+            float(softcap),
+            bool(return_lse),
+            bool(assume_finite_fwd),
+            bool(assume_finite_bwd),
+            bool(fm8_fits_i8),
+            eff_splits,
         )
         return (out, lse) if return_lse else out
 
@@ -3216,7 +4493,7 @@ def fused_fm8_csssa_fp32(
             v,
             fm8_id,
             valid_mask=valid_mask,
-            temperature=float(temperature),
+            temperature=temp_f,
             softcap=float(softcap),
             return_lse=True,
         )
@@ -3229,7 +4506,7 @@ def fused_fm8_csssa_fp32(
         v,
         fm8_id,
         valid_mask=valid_mask,
-        temperature=float(temperature),
+        temperature=temp_f,
         softcap=float(softcap),
         return_lse=False,
     )

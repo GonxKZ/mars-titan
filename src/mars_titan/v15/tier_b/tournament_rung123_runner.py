@@ -2704,6 +2704,51 @@ class ZeroCopySessionStore:
                 h.update(np.ascontiguousarray(blk).tobytes())
         return h.hexdigest()
 
+    @staticmethod
+    def _should_pin_host_memory(
+        pin_requested: bool,
+        *,
+        cuda_available: bool | None = None,
+        device_capability: tuple[int, int] | None = None,
+    ) -> bool:
+        """Return True iff host page-locking is safe and beneficial (`C4-SYS-P1-5`).
+
+        NEVER pins unified LPDDR5X host RAM on DGX Spark GB10 (`sm_121`, cc `(12, 1)`),
+        while permitting pinned async H2D staging on discrete GPUs (e.g. `sm_120` GDDR7).
+        """
+        if not pin_requested:
+            return False
+        has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+        if not has_cuda:
+            return False
+        cap = (
+            tuple(int(x) for x in torch.cuda.get_device_capability())
+            if device_capability is None
+            else (int(device_capability[0]), int(device_capability[1]))
+        )
+        # sm_121 (GB10) uses unified LPDDR5X shared with OS/mmap slabs: never pin by default!
+        return cap != (12, 1)
+
+    @staticmethod
+    def _materialize_chunk_tensor(
+        slot_view: Tensor,
+        *,
+        copy_out: bool,
+        preserve_pinned: bool,
+    ) -> Tensor:
+        """Clone a staging slice while PRESERVING `pin_memory` when `preserve_pinned=True`.
+
+        PyTorch's `.clone()` silently strips `pin_memory` (`is_pinned() -> False`), degrading
+        discrete-GPU async H2D transfers into synchronous pageable copies (`C4-SYS-P1-5`).
+        """
+        if not copy_out:
+            return slot_view
+        if preserve_pinned and slot_view.is_pinned():
+            out = torch.empty(slot_view.shape, dtype=slot_view.dtype, pin_memory=True)
+            out.copy_(slot_view)
+            return out
+        return slot_view.clone()
+
     def iter_double_buffered_chunks(
         self,
         *,
@@ -2713,17 +2758,25 @@ class ZeroCopySessionStore:
         require_matured_labels: bool = False,
         pin_memory: bool = True,
         copy_out: bool = True,
+        consumer_stream: torch.cuda.Stream | None = None,
     ) -> Iterator[SessionChunkBatch]:
         """Yield pure-``FP32`` chunks via a strict 2-slot double-buffered ring (O(chunk) RAM).
 
         Groups chronologically by ``(decision_ts_ns, session_id)`` run-length boundaries in
         ``O(N)`` time so cross-market slabs sharing ``session_id=0`` across different eras
-        (e.g., 1926 US vs 2020 Crypto) are NEVER mixed into the same chunk!
+        (e.g., 1926 US vs 2020 Crypto) are NEVER mixed into the same chunk! Pass
+        ``consumer_stream`` when staging ``copy_out=False`` views onto a non-default async
+        CUDA H2D stream so slot-reuse events fence the actual DMA stream.
         """
         assert_pure_ieee_fp32_policy(self._precision_policy, check_torch_runtime=True)
         c_sess = _require_strict_int(chunk_sessions, "chunk_sessions", min_value=1)
         pin_b = _require_strict_bool(pin_memory, "pin_memory")
         copy_b = _require_strict_bool(copy_out, "copy_out")
+        if consumer_stream is not None and not isinstance(consumer_stream, torch.cuda.Stream):
+            raise TypeError(
+                "consumer_stream must be a torch.cuda.Stream or None, "
+                f"got {type(consumer_stream).__name__}"
+            )
 
         slab_ids, local_rows, dec_s, sess_s = self._build_sorted_row_index(
             fm8_code=fm8_code,
@@ -2752,16 +2805,19 @@ class ZeroCopySessionStore:
             return
 
         max_rows = max(hi - lo for lo, hi in chunk_bounds)
-        assert self._feature_dim is not None
-        assert self._context_dim is not None
-        assert self._law_dim is not None
+        if self._feature_dim is None or self._context_dim is None or self._law_dim is None:
+            raise RuntimeError(
+                "ZeroCopySessionStore metadata incomplete: "
+                "feature_dim/context_dim/law_dim must be initialized before chunk iteration"
+            )
         n_feat = self._feature_dim
         ctx_dim = self._context_dim
         law_dim = self._law_dim
         has_b9 = bool(self._has_b9)
         b9_dim = 0 if self._b9_dim is None else self._b9_dim
 
-        can_pin = bool(pin_b and torch.cuda.is_available())
+        can_pin = self._should_pin_host_memory(pin_b)
+        slot_events: list[Any] = [None, None]
         # Strict 2-slot pre-allocated double buffer ring (pure IEEE torch.float32!)
         ring_feats = [
             torch.empty((max_rows, n_feat), dtype=torch.float32, pin_memory=can_pin)
@@ -2790,29 +2846,50 @@ class ZeroCopySessionStore:
         for c_idx, (lo, hi) in enumerate(chunk_bounds):
             slot = c_idx % 2
             m = hi - lo
+            # When yielding zero-copy slot views (`copy_out=False`) on CUDA, fence reuse against
+            # the previous yield's stream event so async H2D transfers never race host overwrites.
+            if (not copy_b) and slot_events[slot] is not None:
+                slot_events[slot].synchronize()
+                slot_events[slot] = None
             s_blk = slab_ids[lo:hi]
             r_blk = local_rows[lo:hi]
 
             f_blk = self._gather_field_block("features_fp32", s_blk, r_blk)
             c_blk = self._gather_field_block("context_fp32", s_blk, r_blk)
             l_blk = self._gather_field_block("law_fp32", s_blk, r_blk)
-            assert f_blk is not None and c_blk is not None and l_blk is not None
+            if f_blk is None or c_blk is None or l_blk is None:
+                raise RuntimeError(
+                    "ZeroCopySessionStore missing required core field block "
+                    "(features_fp32/context_fp32/law_fp32)"
+                )
             ring_feats[slot][:m].copy_(torch.from_numpy(f_blk))
             ring_ctx[slot][:m].copy_(torch.from_numpy(c_blk))
             ring_law[slot][:m].copy_(torch.from_numpy(l_blk))
 
-            f_out = ring_feats[slot][:m].clone() if copy_b else ring_feats[slot][:m]
-            c_out = ring_ctx[slot][:m].clone() if copy_b else ring_ctx[slot][:m]
-            l_out = ring_law[slot][:m].clone() if copy_b else ring_law[slot][:m]
+            f_out = self._materialize_chunk_tensor(
+                ring_feats[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+            )
+            c_out = self._materialize_chunk_tensor(
+                ring_ctx[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+            )
+            l_out = self._materialize_chunk_tensor(
+                ring_law[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+            )
 
             b9_out: Tensor | None = None
             b9_p_out: Tensor | None = None
             if ring_b9 is not None:
                 b9_blk = self._gather_field_block("b9_features_fp32", s_blk, r_blk)
                 b9p_blk = self._gather_field_block("b9_presence_i8", s_blk, r_blk)
-                assert b9_blk is not None and b9p_blk is not None
+                if b9_blk is None or b9p_blk is None:
+                    raise RuntimeError(
+                        "ZeroCopySessionStore missing required b9 field block "
+                        "(b9_features_fp32/b9_presence_i8)"
+                    )
                 ring_b9[slot][:m].copy_(torch.from_numpy(b9_blk))
-                b9_out = ring_b9[slot][:m].clone() if copy_b else ring_b9[slot][:m]
+                b9_out = self._materialize_chunk_tensor(
+                    ring_b9[slot][:m], copy_out=copy_b, preserve_pinned=can_pin
+                )
                 b9_p_out = torch.from_numpy(b9p_blk).clone()
 
             tgt_blk = self._gather_field_block("targets_fp32", s_blk, r_blk)
@@ -2823,8 +2900,17 @@ class ZeroCopySessionStore:
             fm8_blk = self._gather_field_block("fm8_partition_id", s_blk, r_blk)
             fpres_blk = self._gather_field_block("feature_presence_i8", s_blk, r_blk)
             act_blk = self._gather_field_block("active_mask", s_blk, r_blk)
-            assert uid_blk is not None and mkt_blk is not None and inst_blk is not None
-            assert fm8_blk is not None and fpres_blk is not None and act_blk is not None
+            if (
+                uid_blk is None
+                or mkt_blk is None
+                or inst_blk is None
+                or fm8_blk is None
+                or fpres_blk is None
+                or act_blk is None
+            ):
+                raise RuntimeError(
+                    "ZeroCopySessionStore missing required identity/mask field block"
+                )
 
             uid_t = torch.from_numpy(uid_blk).clone()
             mkt_t = torch.from_numpy(mkt_blk).clone()
@@ -2854,6 +2940,8 @@ class ZeroCopySessionStore:
             chunk_bytes = int(
                 sum(t.numel() * t.element_size() for t in tensors_for_size if t is not None)
             )
+            core_staged = (f_out, c_out, l_out) + ((b9_out,) if b9_out is not None else ())
+            pinned_actual = bool(all(t.is_pinned() for t in core_staged))
             yield SessionChunkBatch(
                 chunk_index=c_idx,
                 staging_slot_id=slot,
@@ -2875,8 +2963,19 @@ class ZeroCopySessionStore:
                 active_mask=act_t,
                 chunk_bytes=chunk_bytes,
                 double_buffer_ring_bytes=int(ring_bytes),
-                pinned_actual=can_pin,
+                pinned_actual=pinned_actual,
             )
+            if (
+                (not copy_b)
+                and (consumer_stream is not None or can_pin)
+                and torch.cuda.is_available()
+            ):
+                ev = torch.cuda.Event()
+                target_stream = (
+                    consumer_stream if consumer_stream is not None else torch.cuda.current_stream()
+                )
+                ev.record(target_stream)
+                slot_events[slot] = ev
 
     def estimate_slot_memory_budget(
         self,

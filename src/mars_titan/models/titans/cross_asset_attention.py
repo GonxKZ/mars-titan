@@ -248,9 +248,15 @@ class CrossAssetAttention(nn.Module):
         heads, width = self.config.heads, self.head_dim
         q, k, v = self.qkv(self.norm(encoded)).view(rows, 3, heads, width).permute(1, 2, 0, 3)
         mixed = torch.zeros_like(encoded)
-        for members in self.groups(markets, prediction_at):
-            index = torch.tensor(members, dtype=torch.int64, device=encoded.device)
+        groups = self.groups(markets, prediction_at)
+        # Single coalesced H2D copy for all session-group indices (eliminates per-group syncs).
+        flat_members = [row for members in groups for row in members]
+        all_indices = torch.tensor(flat_members, dtype=torch.int64, device=encoded.device)
+        offset = 0
+        for members in groups:
             size = len(members)
+            index = all_indices[offset : offset + size]
+            offset += size
             query, key, value = (part.index_select(1, index) for part in (q, k, v))
             if size <= TILED_ATTENTION_THRESHOLD:
                 # Exact legacy dense path preserved bit-for-bit (0.00e+00 drift) for N <= 2048.

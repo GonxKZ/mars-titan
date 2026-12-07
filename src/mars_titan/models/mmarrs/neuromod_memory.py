@@ -55,9 +55,14 @@ def _merge_asset_table_lru(
         else torch.full((), 2, device=device, dtype=torch.long)
     )
 
+    # C4-LEARN-P1-4: Remap PADDING_ASSET_UID (-1) and any negative/out-of-range ID to
+    # suffix sentinel so padding rows NEVER enter the persistent LRU asset bank as real assets.
+    cur_real_mask = (cur_ids >= 0) & (cur_ids < _ASSET_ID_SENTINEL)
+    cur_ids_safe = torch.where(cur_real_mask, cur_ids, torch.full_like(cur_ids, _ASSET_ID_SENTINEL))
+
     if prev_ids_raw is None or int(prev_ids_raw.numel()) == 0:
-        sort_idx = torch.argsort(cur_ids, stable=True)
-        c_sorted = cur_ids[sort_idx]
+        sort_idx = torch.argsort(cur_ids_safe, stable=True)
+        c_sorted = cur_ids_safe[sort_idx]
         c_is_dup = torch.zeros_like(c_sorted, dtype=torch.bool)
         if c_sorted.shape[0] > 1:
             c_is_dup[:-1] = c_sorted[:-1] == c_sorted[1:]
@@ -65,7 +70,7 @@ def _merge_asset_table_lru(
         dedup_ids = torch.where(c_is_dup, sentinel_t, c_sorted)
         d_order = torch.argsort(dedup_ids, stable=True)
         sorted_ids = dedup_ids[d_order]
-        is_real_1d = sorted_ids < _ASSET_ID_SENTINEL
+        is_real_1d = (sorted_ids >= 0) & (sorted_ids < _ASSET_ID_SENTINEL)
         is_real = is_real_1d.unsqueeze(-1)
         new_state: dict[str, torch.Tensor] = {}
         for k in _BANK_KEYS:
@@ -79,19 +84,17 @@ def _merge_asset_table_lru(
         return new_state
 
     prev_ids = prev_ids_raw.to(device=device, dtype=torch.long).reshape(-1)
+    prev_is_real = (prev_ids >= 0) & (prev_ids < _ASSET_ID_SENTINEL)
     p_len = int(prev_ids.shape[0])
-    c_order = torch.argsort(cur_ids, stable=True)
-    c_sorted = cur_ids[c_order]
+    c_order = torch.argsort(cur_ids_safe, stable=True)
+    c_sorted = cur_ids_safe[c_order]
     c_is_dup = torch.zeros_like(c_sorted, dtype=torch.bool)
     if c_sorted.shape[0] > 1:
         c_is_dup[:-1] = c_sorted[:-1] == c_sorted[1:]
+    c_is_real = (c_sorted >= 0) & (c_sorted < _ASSET_ID_SENTINEL)
     pos = torch.searchsorted(prev_ids, c_sorted)
     safe_pos = pos.clamp(max=p_len - 1)
-    in_prev = (
-        (pos < p_len)
-        & (prev_ids[safe_pos] == c_sorted)
-        & (c_sorted < _ASSET_ID_SENTINEL)
-    )
+    in_prev = (pos < p_len) & (prev_ids[safe_pos] == c_sorted) & prev_is_real[safe_pos] & c_is_real
     upd_mask = in_prev & (~c_is_dup)
     dummy_pos = torch.full_like(safe_pos, p_len)
     scatter_pos_1d = torch.where(upd_mask, safe_pos, dummy_pos)
@@ -102,23 +105,25 @@ def _merge_asset_table_lru(
         prev_ls = prev_ls_raw.to(device=device, dtype=torch.long).reshape(-1)
     else:
         prev_ls = torch.where(
-            prev_ids < _ASSET_ID_SENTINEL,
+            prev_is_real,
             torch.ones_like(prev_ids),
             torch.zeros_like(prev_ids),
         )
     cur_step_vec = cur_step.expand_as(c_sorted)
     prev_ls_ext = torch.cat([prev_ls, torch.zeros((1,), device=device, dtype=torch.long)], dim=0)
     prev_ls_upd = prev_ls_ext.scatter(0, scatter_pos_1d, cur_step_vec)[:p_len]
-    prev_ls_upd = torch.where(
-        prev_ids < _ASSET_ID_SENTINEL, prev_ls_upd, torch.zeros_like(prev_ls_upd)
-    )
+    prev_ls_upd = torch.where(prev_is_real, prev_ls_upd, torch.zeros_like(prev_ls_upd))
 
+    # Scrub any legacy negative rollback/padding IDs in prev_ids into suffix sentinels.
+    prev_ids_clean = torch.where(
+        prev_is_real, prev_ids, torch.full_like(prev_ids, _ASSET_ID_SENTINEL)
+    )
     sentinel_t = torch.full_like(c_sorted, _ASSET_ID_SENTINEL)
-    is_new_ipo = (~(in_prev | c_is_dup)) & (c_sorted < _ASSET_ID_SENTINEL)
+    is_new_ipo = (~(in_prev | c_is_dup)) & c_is_real
     add_ids = torch.where(is_new_ipo, c_sorted, sentinel_t)
     add_ls = torch.where(is_new_ipo, cur_step_vec, torch.zeros_like(c_sorted))
 
-    merged_ids = torch.cat([prev_ids, add_ids], dim=0)
+    merged_ids = torch.cat([prev_ids_clean, add_ids], dim=0)
     merged_ls = torch.cat([prev_ls_upd, add_ls], dim=0)
 
     max_cap = max(p_len, int(max_asset_table), int(c_sorted.shape[0]) * 4)
@@ -136,7 +141,7 @@ def _merge_asset_table_lru(
         sorted_ids = merged_ids[m_order]
         sorted_ls = merged_ls[m_order]
 
-    is_real_1d = sorted_ids < _ASSET_ID_SENTINEL
+    is_real_1d = (sorted_ids >= 0) & (sorted_ids < _ASSET_ID_SENTINEL)
     is_real = is_real_1d.unsqueeze(-1)
     pad_row = torch.zeros((1, hidden_dim), device=device, dtype=dtype)
     add_keep = is_new_ipo.unsqueeze(-1)
@@ -209,7 +214,12 @@ class NeuromodulatedTitansMemory(nn.Module):
         )
         if asset_ids is not None:
             cur_ids = asset_ids.to(device=device, dtype=torch.long).reshape(-1)
-            sort_idx = torch.argsort(cur_ids)
+            cur_ids = torch.where(
+                (cur_ids >= 0) & (cur_ids < _ASSET_ID_SENTINEL),
+                cur_ids,
+                torch.full_like(cur_ids, _ASSET_ID_SENTINEL),
+            )
+            sort_idx = torch.argsort(cur_ids, stable=True)
             st["asset_ids"] = cur_ids[sort_idx]
         return st
 
@@ -238,7 +248,12 @@ class NeuromodulatedTitansMemory(nn.Module):
 
         idx = torch.searchsorted(table_ids, cur_ids)
         idx_safe = idx.clamp(max=table_ids.shape[0] - 1)
-        matched = (idx < table_ids.shape[0]) & (table_ids[idx_safe] == cur_ids)
+        matched = (
+            (idx < table_ids.shape[0])
+            & (table_ids[idx_safe] == cur_ids)
+            & (cur_ids >= 0)
+            & (cur_ids < _ASSET_ID_SENTINEL)
+        )
         m_col = matched.unsqueeze(-1)
         gathered: dict[str, torch.Tensor] = {}
         for k in _BANK_KEYS:
@@ -281,9 +296,9 @@ class NeuromodulatedTitansMemory(nn.Module):
         )
         # Cuando NE sube (shock de régimen), desplaza peso hacia el banco lento de régimen
         ne_gate = torch.sigmoid(ne_scalar)
-        shift = torch.stack(
-            [-0.8 * ne_gate, torch.zeros_like(ne_gate), 0.8 * ne_gate]
-        ).to(dtype=x.dtype)
+        shift = torch.stack([-0.8 * ne_gate, torch.zeros_like(ne_gate), 0.8 * ne_gate]).to(
+            dtype=x.dtype
+        )
         w = torch.softmax(self.scale_logits.to(device=x.device, dtype=x.dtype) + shift, dim=0)
         mem = w[0] * fast_b + w[1] * med_b + w[2] * slow_b
         fused = x + self.out_proj(self.read_norm(mem))
@@ -337,9 +352,7 @@ class NeuromodulatedTitansMemory(nn.Module):
             ach = ach_signal.to(device=device, dtype=dtype)
             if ach.ndim == 1:
                 ach = ach.unsqueeze(-1)
-            ach_damp = torch.exp(
-                -F.softplus(self.ach_gain.to(dtype=dtype)) * F.softplus(ach)
-            )
+            ach_damp = torch.exp(-F.softplus(self.ach_gain.to(dtype=dtype)) * F.softplus(ach))
             theta = torch.clamp(theta_base * ach_damp, min=1e-5, max=self.pt1_theta_max)
         else:
             theta = theta_base
@@ -598,8 +611,13 @@ class DualAxisTitansMemory(nn.Module):
         )
         if asset_ids is not None:
             cur_ids = asset_ids.to(device=device, dtype=torch.long).reshape(-1)
-            sort_idx = torch.argsort(cur_ids, stable=True)
-            st["asset_ids"] = cur_ids[sort_idx]
+            cur_ids_safe = torch.where(
+                (cur_ids >= 0) & (cur_ids < _ASSET_ID_SENTINEL),
+                cur_ids,
+                torch.full_like(cur_ids, _ASSET_ID_SENTINEL),
+            )
+            sort_idx = torch.argsort(cur_ids_safe, stable=True)
+            st["asset_ids"] = cur_ids_safe[sort_idx]
         return st
 
     @staticmethod
@@ -637,9 +655,7 @@ class DualAxisTitansMemory(nn.Module):
         idiosincráticos `20*sigma` (splits/halts/limit-locks) redescinden a peso exacto `0.0`.
         """
         with torch.amp.autocast(device_type=raw_res_h.device.type, enabled=False):
-            calc_dtype = (
-                torch.float64 if raw_res_h.dtype == torch.float64 else torch.float32
-            )
+            calc_dtype = torch.float64 if raw_res_h.dtype == torch.float64 else torch.float32
             from .blackwell_fp32_kernels_v2 import deterministic_median
 
             r_det = raw_res_h.detach().to(dtype=calc_dtype)  # [H, N, d_h]
@@ -807,9 +823,9 @@ class DualAxisTitansMemory(nn.Module):
             zeros_a = torch.zeros((n_assets, self.hidden_dim), device=device, dtype=dtype)
             fast_b = med_b = slow_b = zeros_a
 
-        shift = torch.stack(
-            [-0.8 * ne_gate, torch.zeros_like(ne_gate), 0.8 * ne_gate]
-        ).to(dtype=dtype)
+        shift = torch.stack([-0.8 * ne_gate, torch.zeros_like(ne_gate), 0.8 * ne_gate]).to(
+            dtype=dtype
+        )
         w = torch.softmax(self.scale_logits.to(device=device, dtype=dtype) + shift, dim=0)
         asset_mem = w[0] * fast_b + w[1] * med_b + w[2] * slow_b
 
@@ -959,9 +975,7 @@ class DualAxisTitansMemory(nn.Module):
                 min=-4.0,
                 max=4.0,
             )
-            auto_ne = torch.where(
-                prev_ne_steps > 0.5, raw_auto_ne, torch.zeros_like(raw_auto_ne)
-            )
+            auto_ne = torch.where(prev_ne_steps > 0.5, raw_auto_ne, torch.zeros_like(raw_auto_ne))
             is_first_ne = prev_ne_steps < 0.5
             new_ne_mean = torch.where(is_first_ne, e_cur, 0.95 * prev_ne_mean + 0.05 * e_cur)
             new_ne_var = torch.where(
@@ -993,9 +1007,9 @@ class DualAxisTitansMemory(nn.Module):
                 self.mkt_gate_proj.bias.to(dtype=calc_dtype),
             )
             a_h_raw, t_h_raw = mkt_g.chunk(2, dim=-1)
-            alpha_h_base = self.pt1_alpha_lo + (1.0 - self.pt1_alpha_lo) * torch.sigmoid(
-                a_h_raw
-            ) * 0.5
+            alpha_h_base = (
+                self.pt1_alpha_lo + (1.0 - self.pt1_alpha_lo) * torch.sigmoid(a_h_raw) * 0.5
+            )
             theta_h_base = self.pt1_theta_max * torch.sigmoid(t_h_raw)
 
             ach_damp_h = torch.exp(
@@ -1017,9 +1031,7 @@ class DualAxisTitansMemory(nn.Module):
             m_mkt_new, cond_ub = self._proximal_cohort_step(
                 m_prev, k_h_f, v_h_f, c_weights, alpha_h, theta_h
             )
-            m_slow_new = (
-                self.mkt_slow_decay * m_slow_prev + (1.0 - self.mkt_slow_decay) * m_mkt_new
-            )
+            m_slow_new = self.mkt_slow_decay * m_slow_prev + (1.0 - self.mkt_slow_decay) * m_mkt_new
             m_mom_raw = self.mkt_mom_decay * m_mom_prev + (m_mkt_new - m_prev)
             mom_frob = torch.sqrt((m_mom_raw * m_mom_raw).sum(dim=(-2, -1), keepdim=True) + 1e-12)
             m_mom_new = m_mom_raw * torch.clamp((0.5 * self.m_max) / mom_frob, max=1.0)

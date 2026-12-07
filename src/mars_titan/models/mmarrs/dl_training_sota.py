@@ -734,6 +734,8 @@ def apply_mup_init_and_param_groups(
                 has_named_readout=has_named_readout,
             )
             buckets[role].append(param)
+            # Tag muP role so V15 AGC readout exemption (Brock et al. 2021 §3) tracks readouts.
+            param._mup_role = role  # type: ignore[attr-defined]
 
             if apply_init:
                 if role == "hidden_2d" and reinit_weights:
@@ -1724,25 +1726,43 @@ def v15_adaptive_gradient_clip_(
     clip_factor: float = 0.01,
     eps: float = 1e-3,
     exempt_single_zero_rows: bool = True,
+    exempt_final_readouts: bool = True,
     extra_exclude_param_ids: set[int] | frozenset[int] | None = None,
 ) -> torch.Tensor:
-    """V15-hardened AGC using exact `id(param)` F4/router exclusion + Step-0 `W_out=0` exemption.
+    """V15-hardened AGC with exact `id(param)` F4/router, readout & Step-0 `W_out=0` exemption.
 
     Enforces `#1934` strict IEEE FP32/FP64 runtime checks and protects:
       - ALL F4/cognitive/agentic/arsenal32/V15-coupling router params when `agc_mode="exclude_f4"`;
+      - Terminal linear readout layers (`alpha_head`, `q_median`, `UnifiedHorizonHead`, and
+        `muP`-tagged readouts — per Brock et al., ICML 2021 §3) when `exempt_final_readouts=True`;
       - Step-0 Single-Zero `W_out=0` rows (`||w_i||_2 == 0.0`) from `clip_factor * eps` crushing.
     """
     if agc_mode not in ("all", "exclude_f4", "none"):
         raise ValueError(f"agc_mode must be 'all', 'exclude_f4', or 'none'; got {agc_mode!r}")
+    if not isinstance(exempt_single_zero_rows, bool):
+        raise TypeError(
+            f"exempt_single_zero_rows must be bool, got {type(exempt_single_zero_rows).__name__}"
+        )
+    if not isinstance(exempt_final_readouts, bool):
+        raise TypeError(
+            f"exempt_final_readouts must be bool, got {type(exempt_final_readouts).__name__}"
+        )
 
     from mars_titan.v15.tier_b.intra_family_deep_coupling import (
         collect_v15_agc_excluded_param_ids,
+        collect_v15_readout_param_ids,
         collect_v15_single_zero_param_ids,
     )
 
     excl: set[int] = set(extra_exclude_param_ids) if extra_exclude_param_ids is not None else set()
     if agc_mode in ("exclude_f4", "none"):
-        excl.update(collect_v15_agc_excluded_param_ids(model, agc_mode=agc_mode))
+        excl.update(
+            collect_v15_agc_excluded_param_ids(
+                model, agc_mode=agc_mode, exempt_final_readouts=exempt_final_readouts
+            )
+        )
+    elif exempt_final_readouts:
+        excl.update(collect_v15_readout_param_ids(model))
 
     sz_ids = collect_v15_single_zero_param_ids(model) if exempt_single_zero_rows else frozenset()
     return adaptive_gradient_clip_(

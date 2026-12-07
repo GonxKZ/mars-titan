@@ -3233,11 +3233,13 @@ class TestPillar10PosttrainTritonPurifierObservability:
         seed: int,
         absent_val: float,
     ) -> None:
-        """Gaussian rank excludes BOTH ERA_ABSENT(-1) and STALE_PIT(0) (not bool(-1)==True!)."""
+        """Gaussian rank excludes ERA_ABSENT(-1) & keeps STALE_PIT(0) LIVE (`C4-LEARN-P1-1`)."""
+        from mars_titan.v15.kernels.triton_v15_fe_and_targets import fm8_isolated_rank_gauss_fp32
+
         rng = np.random.Generator(np.random.PCG64(seed))
         x = torch.tensor(rng.normal(0.0, 0.25, size=(5, 3)), dtype=torch.float32)
         x[0, :] = absent_val  # ERA_ABSENT (-1)
-        x[1, :] = -absent_val  # STALE_PIT (0)
+        x[1, :] = -absent_val  # STALE_PIT (0) — LIVE carried-forward state
         # Guarantee strictly distinct FRESH (+1) rows [2, 3, 4] for non-vacuous ranks (kills S6a)
         x[2, :] += 0.0
         x[3, :] += 2.0
@@ -3245,26 +3247,37 @@ class TestPillar10PosttrainTritonPurifierObservability:
         pids = torch.full((5,), FM8_US_STOCK, dtype=torch.int64)
         era_mask = torch.tensor([[-1], [0], [1], [1], [1]], dtype=torch.int8).expand(5, 3)
         y = idc.fm8_partitioned_gaussian_rank_features(x, fm8_partition_ids=pids, mask=era_mask)
-        # Both ERA_ABSENT (-1) and STALE_PIT (0) rows MUST map to exact 0.0
-        assert float(y[0].abs().max().item()) == 0.0
-        assert float(y[1].abs().max().item()) == 0.0
-        # Non-vacuous positive control + exact parity with 3-row active-only call (kills S6a & S6b)
-        assert float(y[2:].abs().max().item()) > 0.3
-        y_act_only = idc.fm8_partitioned_gaussian_rank_features(x[2:], fm8_partition_ids=pids[2:])
-        assert torch.equal(y[2:], y_act_only)
-        # Perturbing row 0 (-1) AND row 1 (0) independently gives literal 0.000e+00 bleed
+        # ERA_ABSENT (-1) row MUST map to exact 0.0
+        assert float(y[0].abs().max().item()) == 0.0, "ERA_ABSENT (-1) row was not zeroed"
+        # STALE_PIT (0) + FRESH (+1) rows [1:] are LIVE and match 3C Rank-Gauss <= 5e-6
+        y_3c = fm8_isolated_rank_gauss_fp32(
+            x, pids, era_tag=era_mask, plotting_alpha=0.5, clip_val=8.0, backend="cpu"
+        )
+        max_3c_diff = float((y - y_3c).abs().max().item())
+        assert max_3c_diff <= 5e-6, (
+            f"B6 vs 3C Rank-Gauss mismatch on STALE_PIT==0: max|diff|={max_3c_diff:.3e}"
+        )
+        assert float(y[1:].abs().max().item()) > 0.3, "Active rows produced vacuous near-zero ranks"
+        y_act_only = idc.fm8_partitioned_gaussian_rank_features(x[1:], fm8_partition_ids=pids[1:])
+        assert torch.equal(y[1:], y_act_only), "Active [STALE_PIT, FRESH] rows diverged from x[1:]"
+        # Perturbing ERA_ABSENT (-1) row 0 gives literal 0.000e+00 bleed into live rows [1:]
         x_mut_abs = x.clone()
         x_mut_abs[0, :] = -absent_val + 999.0
         y_mut_abs = idc.fm8_partitioned_gaussian_rank_features(
             x_mut_abs, fm8_partition_ids=pids, mask=era_mask
         )
-        assert torch.equal(y[2:], y_mut_abs[2:])
-        x_mut_stale = x.clone()
-        x_mut_stale[1, :] = absent_val - 777.0
-        y_mut_stale = idc.fm8_partitioned_gaussian_rank_features(
-            x_mut_stale, fm8_partition_ids=pids, mask=era_mask
+        assert torch.equal(y[1:], y_mut_abs[1:]), "ERA_ABSENT (-1) leaked into live rows"
+        # Explicit include_stale_pit=False (event-only mode) excludes row 1 (STALE_PIT == 0)
+        y_no_stale = idc.fm8_partitioned_gaussian_rank_features(
+            x, fm8_partition_ids=pids, mask=era_mask, include_stale_pit=False
         )
-        assert torch.equal(y[2:], y_mut_stale[2:])
+        assert float(y_no_stale[1].abs().max().item()) == 0.0, (
+            "include_stale_pit=False did not zero STALE_PIT (0) row"
+        )
+        y_fresh_only = idc.fm8_partitioned_gaussian_rank_features(x[2:], fm8_partition_ids=pids[2:])
+        assert torch.equal(y_no_stale[2:], y_fresh_only), (
+            "include_stale_pit=False diverged from fresh-only rows x[2:]"
+        )
 
     @FAST_SETTINGS
     @given(

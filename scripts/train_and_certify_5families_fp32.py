@@ -166,8 +166,8 @@ from mars_titan.models.mmarrs.dl_lifecycle_masterpiece_sota import (  # noqa: E4
     compute_val_composite_score,
 )
 from mars_titan.models.mmarrs.dl_training_sota import (  # noqa: E402
-    adaptive_gradient_clip_,
     apply_mup_init_and_param_groups,
+    v15_adaptive_gradient_clip_,
 )
 from mars_titan.models.mmarrs.holonic_multiscale_holographic_sota import (  # noqa: E402
     attach_holonic_multiscale_to_f2,
@@ -225,6 +225,7 @@ from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
     apply_blackwell_fp32_profile,
     blackwell_precision_context,
     build_blackwell_profile,
+    resolve_sm120_safe_vram_fraction,
 )
 
 # ---------------------------------------------------------------------------
@@ -4212,8 +4213,13 @@ def resolve_cuda_memory_fraction(
     *,
     hardware_target: str,
     market: str,
+    mps_enabled: bool | None = None,
+    max_parallel: int | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> float | None:
-    """Resolve per-process CUDA memory cap (`0.0` = auto: `0.45` US / `0.55` CN on `sm_121`)."""
+    """Resolve per-process CUDA memory cap (``0.0`` = auto: ``sm_121`` / ``sm_120`` MPS cap)."""
+    if mps_enabled is not None and not isinstance(mps_enabled, bool):
+        raise TypeError(f"mps_enabled must be bool or None, got {type(mps_enabled).__name__}")
     if isinstance(cuda_memory_fraction, bool):
         raise ValueError(
             f"--cuda-memory-fraction must be float in [0.0, 1.0], got bool {cuda_memory_fraction!r}"
@@ -4225,12 +4231,22 @@ def resolve_cuda_memory_fraction(
         )
     if frac > 0.0:
         return frac
-    if str(hardware_target).strip().lower() == "sm_121":
+    hw = str(hardware_target).strip().lower()
+    if hw == "sm_121":
         return (
             SM121_DEFAULT_MEMORY_FRACTION_CN
             if str(market).strip().upper() == "CN"
             else SM121_DEFAULT_MEMORY_FRACTION_US
         )
+    if hw == "sm_120":
+        env_map = os.environ if env is None else env
+        mps_env_active = bool(str(env_map.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "")).strip())
+        mps_eff = mps_env_active if mps_enabled is None else mps_enabled
+        if mps_enabled is not None or max_parallel is not None or mps_eff:
+            eff_par = (2 if mps_eff else 1) if max_parallel is None else max_parallel
+            return resolve_sm120_safe_vram_fraction(
+                max_parallel=eff_par, mps_enabled=mps_eff, env=env_map
+            )
     return None
 
 
@@ -4334,6 +4350,36 @@ def _select_agc_params(model: nn.Module, agc_mode: str) -> list[torch.nn.Paramet
     return [p for p in model.parameters() if p.requires_grad]
 
 
+def _apply_train_loop_agc_(
+    model: nn.Module,
+    *,
+    agc_mode: str,
+    agc_params: Sequence[torch.nn.Parameter] | None = None,
+    clip_factor: float = 0.01,
+    eps: float = 1e-3,
+    exempt_single_zero_rows: bool = True,
+    exempt_final_readouts: bool = True,
+) -> torch.Tensor | None:
+    """Apply V15 AGC in the 5-family training loop (preserves ``W_out=0`` & readouts)."""
+    if agc_mode in ("off", "none"):
+        return None
+    extra_excl: frozenset[int] | None = None
+    if agc_params is not None:
+        keep_ids = {id(p) for p in agc_params}
+        extra_excl = frozenset(
+            id(p) for p in model.parameters() if p.requires_grad and id(p) not in keep_ids
+        )
+    return v15_adaptive_gradient_clip_(
+        model,
+        agc_mode=agc_mode,
+        clip_factor=clip_factor,
+        eps=eps,
+        exempt_single_zero_rows=exempt_single_zero_rows,
+        exempt_final_readouts=exempt_final_readouts,
+        extra_exclude_param_ids=extra_excl,
+    )
+
+
 def _stopping_policy_fingerprint(
     *,
     stop_mode: str,
@@ -4369,19 +4415,35 @@ def _is_step_mutable_buffer(buf_name: str) -> bool:
     return any(tok in buf_name for tok in _STEP_MUTABLE_BUFFER_TOKENS)
 
 
+_ASSET_ID_SENTINEL: int = (1 << 62) - 1
+
+
 def _where_tree_step_gated(
     ok_b: torch.Tensor,
     new_obj: Any,
     old_obj: Any,
     *,
     id_sentinel: bool = False,
+    suffix_sentinel: bool = False,
     cold_fill: float | None = None,
+    _seen: set[int] | None = None,
 ) -> Any:
     """Zero-sync recursive `torch.where(ok_b, new_obj, old_obj)` for recurrent carry rollback."""
     if new_obj is None:
         return old_obj if old_obj is not None else None
     if isinstance(new_obj, torch.Tensor):
         cond = ok_b.to(device=new_obj.device, dtype=torch.bool).reshape(())
+        is_int_id = (
+            id_sentinel and (not new_obj.is_floating_point()) and (new_obj.dtype != torch.bool)
+        )
+        if suffix_sentinel and is_int_id:
+            sentinel_id_val: int = (
+                _ASSET_ID_SENTINEL
+                if new_obj.dtype == torch.int64
+                else int(torch.iinfo(new_obj.dtype).max)
+            )
+        else:
+            sentinel_id_val = -1
         if isinstance(old_obj, torch.Tensor):
             old_t = old_obj.to(device=new_obj.device, dtype=new_obj.dtype)
             if old_t.shape == new_obj.shape:
@@ -4390,10 +4452,11 @@ def _where_tree_step_gated(
                 else:
                     safe_new = new_obj
                 return torch.where(cond, safe_new, old_t)
-            # Variable asset-count carry rollback (`N_prev != N_cur`): PREFIX-pad BOTH along dim 0
-            # to `max(N_prev, N_cur)` (`-1` for asset IDs, `cold_fill`/`0` for values) so ascending
-            # sort order (e.g. `[-1, -1, 10, 20]`) is strictly preserved for direct `searchsorted`
-            # lookups (3MEM bank) AND `argsort` lookups (F5 portfolio), with ZERO host syncs!
+            # Variable asset-count carry rollback (`N_prev != N_cur`):
+            # - Suffix-sentinel banks (`NeuromodulatedTitansMemory`, `C4-LEARN-P1-4`): SUFFIX-pad
+            #   with `_ASSET_ID_SENTINEL = (1<<62)-1` for `asset_ids` and `0` at `[n:]` for bank
+            #   rows so ascending real IDs stay strictly `>= 0` and unique (zero phantom `-1`s!).
+            # - Legacy 3MEM (`B_fast`/`B_med`/`B_slow`) and 1D `w_prev_ids`: PREFIX-pad with `-1`.
             if (
                 old_t.ndim == new_obj.ndim
                 and old_t.ndim >= 1
@@ -4402,8 +4465,8 @@ def _where_tree_step_gated(
                 n_old = int(old_t.shape[0])
                 n_new = int(new_obj.shape[0])
                 m_len = max(n_old, n_new)
-                if id_sentinel and not new_obj.is_floating_point():
-                    pad_fill: int | float = -1
+                if is_int_id:
+                    pad_fill: int | float = sentinel_id_val
                 elif cold_fill is not None and new_obj.is_floating_point():
                     pad_fill = float(cold_fill)
                 else:
@@ -4415,7 +4478,10 @@ def _where_tree_step_gated(
                         device=new_obj.device,
                         dtype=new_obj.dtype,
                     )
-                    old_pad[m_len - n_old :] = old_t
+                    if suffix_sentinel:
+                        old_pad[:n_old] = old_t
+                    else:
+                        old_pad[m_len - n_old :] = old_t
                 else:
                     old_pad = old_t
                 if n_new < m_len:
@@ -4425,7 +4491,10 @@ def _where_tree_step_gated(
                         device=new_obj.device,
                         dtype=new_obj.dtype,
                     )
-                    new_pad[m_len - n_new :] = new_obj
+                    if suffix_sentinel:
+                        new_pad[:n_new] = new_obj
+                    else:
+                        new_pad[m_len - n_new :] = new_obj
                 else:
                     new_pad = new_obj
                 if new_obj.is_floating_point():
@@ -4453,45 +4522,77 @@ def _where_tree_step_gated(
             )
             safe_new = torch.where(torch.isfinite(new_obj), new_obj, cold)
             return torch.where(cond, safe_new, cold)
-        if id_sentinel:
-            return torch.where(cond, new_obj, torch.full_like(new_obj, -1))
+        if is_int_id:
+            return torch.where(cond, new_obj, torch.full_like(new_obj, sentinel_id_val))
         return torch.where(cond, new_obj, torch.zeros_like(new_obj))
     if isinstance(new_obj, dict):
-        old_d = old_obj if isinstance(old_obj, Mapping) else {}
-        return {
-            k: _where_tree_step_gated(
-                ok_b,
-                v,
-                old_d.get(k),
-                id_sentinel=(id_sentinel or "asset_ids" in str(k) or str(k).endswith("_ids")),
-                cold_fill=(1e-2 if str(k) == "err_var" else None),
-            )
-            for k, v in new_obj.items()
-        }
+        active_seen = set() if _seen is None else _seen
+        obj_id = id(new_obj)
+        if obj_id in active_seen:
+            raise ValueError("CYCLIC_CONTAINER_FORBIDDEN: cyclic dict in _where_tree_step_gated")
+        active_seen.add(obj_id)
+        try:
+            old_d = old_obj if isinstance(old_obj, Mapping) else {}
+            is_legacy_3mem = ("B_fast" in new_obj) or ("B_med" in new_obj) or ("B_slow" in new_obj)
+            use_suffix = suffix_sentinel or ((not is_legacy_3mem) and ("asset_ids" in new_obj))
+            return {
+                k: _where_tree_step_gated(
+                    ok_b,
+                    v,
+                    old_d.get(k),
+                    id_sentinel=(id_sentinel or "asset_ids" in str(k) or str(k).endswith("_ids")),
+                    suffix_sentinel=(False if isinstance(v, dict) else use_suffix),
+                    cold_fill=(1e-2 if str(k) == "err_var" else None),
+                    _seen=active_seen,
+                )
+                for k, v in new_obj.items()
+            }
+        finally:
+            active_seen.discard(obj_id)
     if isinstance(new_obj, list):
-        old_l = old_obj if isinstance(old_obj, (list, tuple)) else []
-        return [
-            _where_tree_step_gated(
-                ok_b,
-                x,
-                old_l[i] if i < len(old_l) else None,
-                id_sentinel=id_sentinel,
-                cold_fill=cold_fill,
-            )
-            for i, x in enumerate(new_obj)
-        ]
+        active_seen = set() if _seen is None else _seen
+        obj_id = id(new_obj)
+        if obj_id in active_seen:
+            raise ValueError("CYCLIC_CONTAINER_FORBIDDEN: cyclic list in _where_tree_step_gated")
+        active_seen.add(obj_id)
+        try:
+            old_l = old_obj if isinstance(old_obj, (list, tuple)) else []
+            return [
+                _where_tree_step_gated(
+                    ok_b,
+                    x,
+                    old_l[i] if i < len(old_l) else None,
+                    id_sentinel=id_sentinel,
+                    suffix_sentinel=suffix_sentinel,
+                    cold_fill=cold_fill,
+                    _seen=active_seen,
+                )
+                for i, x in enumerate(new_obj)
+            ]
+        finally:
+            active_seen.discard(obj_id)
     if isinstance(new_obj, tuple):
-        old_t = old_obj if isinstance(old_obj, (list, tuple)) else ()
-        return tuple(
-            _where_tree_step_gated(
-                ok_b,
-                x,
-                old_t[i] if i < len(old_t) else None,
-                id_sentinel=id_sentinel,
-                cold_fill=cold_fill,
+        active_seen = set() if _seen is None else _seen
+        obj_id = id(new_obj)
+        if obj_id in active_seen:
+            raise ValueError("CYCLIC_CONTAINER_FORBIDDEN: cyclic tuple in _where_tree_step_gated")
+        active_seen.add(obj_id)
+        try:
+            old_t = old_obj if isinstance(old_obj, (list, tuple)) else ()
+            return tuple(
+                _where_tree_step_gated(
+                    ok_b,
+                    x,
+                    old_t[i] if i < len(old_t) else None,
+                    id_sentinel=id_sentinel,
+                    suffix_sentinel=suffix_sentinel,
+                    cold_fill=cold_fill,
+                    _seen=active_seen,
+                )
+                for i, x in enumerate(new_obj)
             )
-            for i, x in enumerate(new_obj)
-        )
+        finally:
+            active_seen.discard(obj_id)
     # Numeric Python scalars (e.g., `state["matured_steps"]`): roll back zero-sync via 0-D tensor!
     if isinstance(new_obj, (int, float)) and not isinstance(new_obj, bool):
         cond = ok_b.to(dtype=torch.bool).reshape(())
@@ -6013,7 +6114,9 @@ def run_super_champion_trial(
 
                 loss_1.backward()
                 if agc_params is not None:
-                    adaptive_gradient_clip_(agc_params, clip_factor=0.01)
+                    _apply_train_loop_agc_(
+                        model, agc_mode=spec.agc_mode, agc_params=agc_params, clip_factor=0.01
+                    )
                 gn_t = torch.nn.utils.clip_grad_norm_(
                     model.parameters(), max_norm=2.0, error_if_nonfinite=False
                 )
@@ -6059,7 +6162,12 @@ def run_super_champion_trial(
                             )
                             loss_2.backward()
                             if agc_params is not None:
-                                adaptive_gradient_clip_(agc_params, clip_factor=0.01)
+                                _apply_train_loop_agc_(
+                                    model,
+                                    agc_mode=spec.agc_mode,
+                                    agc_params=agc_params,
+                                    clip_factor=0.01,
+                                )
                             gn_2 = torch.nn.utils.clip_grad_norm_(
                                 model.parameters(), max_norm=2.0, error_if_nonfinite=False
                             )
@@ -7714,7 +7822,9 @@ def run_smoke_synthetic(
     """
     t0 = time.perf_counter()
     bw_profile = build_blackwell_profile(
-        "cpu" if device_str == "cpu" else "auto", precision=precision
+        "cpu" if device_str == "cpu" else "auto",
+        precision=precision,
+        use_sm120_split_cap=True,
     )
     with tempfile.TemporaryDirectory(prefix="stage6_super_champ_smoke_") as td:
         tmp_dir = Path(td)
@@ -8014,6 +8124,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
     bw_profile = build_blackwell_profile(
         args.hardware_target,
         precision=args.precision,  # type: ignore[arg-type]
+        use_sm120_split_cap=True,
     )
     resolve_cuda_memory_fraction(
         float(getattr(args, "cuda_memory_fraction", 0.0)),

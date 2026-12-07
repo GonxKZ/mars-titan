@@ -106,6 +106,7 @@ __all__ = [
     "NON_STRICT_PIT_FEATURE_SET",
     "PACK1_FRED_SERIES",
     "PACK1_FRED_SPECS",
+    "PACK1_LOW_COVERAGE_MODE_A_SERIES",
     "PACK2_CFTC_MACRO_CONTRACTS",
     "PACK3_KEN_FRENCH_FILES",
     "PACK4_BINANCE_UM_SYMBOLS",
@@ -209,6 +210,7 @@ class FredSeriesSpec:
     usd_multiplier: float | None  # non-None for USD balance-sheet components
     vintage_provenance: str
     is_strict_pit_eligible: bool
+    coverage_status: str = "FULL_MODE_A"
 
 
 PACK1_FRED_SPECS: Mapping[str, FredSeriesSpec] = {
@@ -241,7 +243,19 @@ PACK1_FRED_SPECS: Mapping[str, FredSeriesSpec] = {
         "STLFSI4", "weekly_stlfsi_fri", "index_z", None, "REVISED_HISTORICAL_PROXY", False
     ),
     "BAMLH0A3HYC": FredSeriesSpec(
-        "BAMLH0A3HYC", "daily", "percent_oas", None, "TRUE_PIT_MARKET_DAILY_T_PLUS_1", True
+        "BAMLH0A3HYC",
+        "daily",
+        "percent_oas",
+        None,
+        "TRUE_PIT_MARKET_DAILY_T_PLUS_1",
+        True,
+        "LOW_COVERAGE_MODE_A",
+    ),
+    "DBAA": FredSeriesSpec(
+        "DBAA", "daily", "percent", None, "TRUE_PIT_MARKET_DAILY_T_PLUS_1", True
+    ),
+    "DAAA": FredSeriesSpec(
+        "DAAA", "daily", "percent", None, "TRUE_PIT_MARKET_DAILY_T_PLUS_1", True
     ),
     "T10YIE": FredSeriesSpec(
         "T10YIE", "daily", "percent", None, "TRUE_PIT_MARKET_DAILY_T_PLUS_1", True
@@ -273,6 +287,27 @@ PACK1_FRED_SPECS: Mapping[str, FredSeriesSpec] = {
 }
 
 PACK1_FRED_SERIES: tuple[str, ...] = tuple(PACK1_FRED_SPECS.keys())
+
+# C4-DATA-P1-2 (CARBON-XSEAM-P1-4): Honest LOW_COVERAGE_MODE_A registry for the 3 ICE BofA OAS
+# series exposed only on a short Dec-2023 window in local Mode A cache (17-18 rows vs 9,536
+# daily rows 1986-2023 for Moody's DBAA - DAAA causal spread `p1_moodys_baa_aaa_spread_pct`).
+PACK1_LOW_COVERAGE_MODE_A_SERIES: Mapping[str, Mapping[str, Any]] = {
+    "BAMLC0A0CM": {
+        "coverage_status": "LOW_COVERAGE_MODE_A",
+        "mode_a_observed_rows": 18,
+        "causal_full_history_proxy": "p1_moodys_baa_aaa_spread_pct",
+    },
+    "BAMLH0A0HYM2": {
+        "coverage_status": "LOW_COVERAGE_MODE_A",
+        "mode_a_observed_rows": 18,
+        "causal_full_history_proxy": "p1_moodys_baa_aaa_spread_pct",
+    },
+    "BAMLH0A3HYC": {
+        "coverage_status": "LOW_COVERAGE_MODE_A",
+        "mode_a_observed_rows": 17,
+        "causal_full_history_proxy": "p1_moodys_baa_aaa_spread_pct",
+    },
+}
 
 # Canonical Pack 2 CFTC macro contracts: key -> priority-ordered CFTC Contract Market Codes
 # (higher-liquidity modern contract preferred when overlapping; dimensionless net_spec_pct_oi is
@@ -333,9 +368,9 @@ PACK4_KNOWN_DELIST_CUTOFF_ISO: Mapping[str, str] = {
     "MATICUSDT": "2024-09-05",
 }
 
-# Canonical 55-feature high-density orthogonal schema aligned to Unified2DatasetTape!
+# Canonical 56-feature high-density orthogonal schema aligned to Unified2DatasetTape!
 HIGH_DENSITY_FEATURE_NAMES: tuple[str, ...] = (
-    # Pack 1: Fed Net Liquidity, Financial Conditions, Credit, FX, Commodities, EPU (18)
+    # Pack 1: Fed Net Liquidity, Financial Conditions, Credit, FX, Commodities, EPU (19)
     "p1_fed_net_liq_bn",
     "p1_fed_net_liq_pct_chg_20d",
     "p1_sofr_minus_dff_bps",
@@ -345,6 +380,7 @@ HIGH_DENSITY_FEATURE_NAMES: tuple[str, ...] = (
     "p1_anfci",
     "p1_stlfsi4",
     "p1_ccc_hy_oas_pct",
+    "p1_moodys_baa_aaa_spread_pct",
     "p1_t10yie_pct",
     "p1_t5yifr_pct",
     "p1_usdcny_log_ret_5d",
@@ -1557,6 +1593,8 @@ def build_cross_market_fx_stress_bridge(
         ("ANFCI", "level"),
         ("STLFSI4", "level"),
         ("BAMLH0A3HYC", "level"),
+        ("DBAA", "level"),
+        ("DAAA", "level"),
         ("T10YIE", "level"),
         ("T5YIFR", "level"),
         ("DEXCHUS", "log_ret_5"),
@@ -1621,6 +1659,8 @@ def build_cross_market_fx_stress_bridge(
     anfci, av_anfci = _align_key("ANFCI:level")
     stlfsi, av_stlfsi = _align_key("STLFSI4:level")
     ccc, av_ccc = _align_key("BAMLH0A3HYC:level")
+    dbaa, av_dbaa = _align_key("DBAA:level")
+    daaa, av_daaa = _align_key("DAAA:level")
     t10yie, av_t10yie = _align_key("T10YIE:level")
     t5yifr, av_t5yifr = _align_key("T5YIFR:level")
     cny_r5, av_cny_r5 = _align_key("DEXCHUS:log_ret_5")
@@ -1641,6 +1681,13 @@ def build_cross_market_fx_stress_bridge(
     wti_brent_spread = np.where(ok_wb, wti - brent, np.nan)
     av_wti_brent = np.where(ok_wb, np.maximum(av_wti, av_brent), INT64_MIN).astype(np.int64)
     oldest_wti_brent = np.where(ok_wb, np.minimum(av_wti, av_brent), INT64_MIN).astype(np.int64)
+
+    ok_moody = (
+        np.isfinite(dbaa) & np.isfinite(daaa) & (av_dbaa != INT64_MIN) & (av_daaa != INT64_MIN)
+    )
+    moody_spread_pct = np.where(ok_moody, dbaa - daaa, np.nan)
+    av_moody = np.where(ok_moody, np.maximum(av_dbaa, av_daaa), INT64_MIN).astype(np.int64)
+    oldest_moody = np.where(ok_moody, np.minimum(av_dbaa, av_daaa), INT64_MIN).astype(np.int64)
 
     # Ensure obs_ts_ns <= avail_ts_ns cleanly even if a component has obs_max unset
     obs_ts = np.minimum(obs_max, grid)
@@ -1672,6 +1719,9 @@ def build_cross_market_fx_stress_bridge(
             "p1_stlfsi4__avail_ts_ns": av_stlfsi,
             "p1_ccc_hy_oas_pct": ccc,
             "p1_ccc_hy_oas_pct__avail_ts_ns": av_ccc,
+            "p1_moodys_baa_aaa_spread_pct": moody_spread_pct,
+            "p1_moodys_baa_aaa_spread_pct__avail_ts_ns": av_moody,
+            "p1_moodys_baa_aaa_spread_pct__oldest_avail_ts_ns": oldest_moody,
             "p1_t10yie_pct": t10yie,
             "p1_t10yie_pct__avail_ts_ns": av_t10yie,
             "p1_t5yifr_pct": t5yifr,
@@ -4014,6 +4064,7 @@ def align_high_density_sources_to_unified_tape(
             "p1_anfci": weekly_ttl_ns,
             "p1_stlfsi4": weekly_ttl_ns,
             "p1_ccc_hy_oas_pct": daily_ttl_ns,
+            "p1_moodys_baa_aaa_spread_pct": daily_ttl_ns,
             "p1_t10yie_pct": daily_ttl_ns,
             "p1_t5yifr_pct": daily_ttl_ns,
             "p1_usdcny_log_ret_5d": daily_ttl_ns,

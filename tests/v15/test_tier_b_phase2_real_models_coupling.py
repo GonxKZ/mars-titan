@@ -3521,16 +3521,21 @@ def test_pass2_carbon_xseam_p0_1_p0_3_and_cx_b6_1a() -> None:
     assert V15IntraFamilyCoupling._resolve_horizon_output_index(ho_10, HorizonId.H_O2O) == (
         tuple(ho_10.horizon_names).index("H_O2O")
     )
-    absent_h = [hid for hid in HorizonId if hid.name not in tuple(ho_10.horizon_names)]
-    if absent_h:
+    _canon_10_aliases = {
+        HorizonId.H_7D: ("H_1W", "H_7D"),
+        HorizonId.H_1M: ("H_1MTH", "H_1M"),
+        HorizonId.H_3M: ("H_3MTH", "H_3M"),
+    }
+    ho_10_names = tuple(ho_10.horizon_names)
+    absent_h = [
+        hid
+        for hid in HorizonId
+        if not any(nm in ho_10_names for nm in _canon_10_aliases.get(hid, (hid.name,)))
+    ]
+    assert absent_h, f"Expected genuinely absent 12H-only horizons on 10H head {ho_10_names!r}"
+    for hid_abs in absent_h:
         with pytest.raises(ValueError, match="not present"):
-            V15IntraFamilyCoupling._resolve_horizon_output_index(ho_10, absent_h[0])
-    else:
-        from types import SimpleNamespace
-
-        ho_stub = SimpleNamespace(quantiles_log=ho_10.quantiles_log, horizon_names=("H_1D",))
-        with pytest.raises(ValueError, match="not present"):
-            V15IntraFamilyCoupling._resolve_horizon_output_index(ho_stub, HorizonId.H_O2O)  # type: ignore[arg-type]
+            V15IntraFamilyCoupling._resolve_horizon_output_index(ho_10, hid_abs)
 
     # 2) CARBON-XSEAM-P0-3: preserve signed tri-state {-1, 0, +1} in optional factor bridge
     seen_masks: list[Tensor] = []

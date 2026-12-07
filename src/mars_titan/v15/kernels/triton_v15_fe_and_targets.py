@@ -63,11 +63,50 @@ import torch
 from torch import Tensor
 
 from mars_titan.v15.contracts.types import ERA_ABSENT
-from mars_titan.v15.families.unified_horizon_head import (
-    CANONICAL_QUANTILE_LEVELS,
-    NUM_CANONICAL_QUANTILES,
-    compute_canonical_quadrature_weights,
+
+# Mirrored directly from ``mars_titan.v15.families.unified_horizon_head`` (verified identical in
+# tests) so importing this kernel module never triggers ``v15.families.__init__`` side effects
+# (specifically import-time mutation of ``torch.backends.cudnn.allow_tf32``).
+CANONICAL_QUANTILE_LEVELS: tuple[float, ...] = (
+    0.01,
+    0.025,
+    0.05,
+    0.10,
+    0.15,
+    0.20,
+    0.25,
+    0.30,
+    0.40,
+    0.50,
+    0.60,
+    0.70,
+    0.75,
+    0.80,
+    0.85,
+    0.90,
+    0.95,
+    0.975,
+    0.99,
 )
+NUM_CANONICAL_QUANTILES: int = len(CANONICAL_QUANTILE_LEVELS)  # 19
+
+
+def compute_canonical_quadrature_weights(
+    taus: tuple[float, ...] = CANONICAL_QUANTILE_LEVELS,
+) -> tuple[float, ...]:
+    """Compute exact trapezoidal quadrature weights ``omega_j`` summing to ``1.0`` (§17.4 B)."""
+    n_q = len(taus)
+    if n_q < 2:
+        raise ValueError("Quadrature requires at least 2 quantile levels")
+    for idx in range(n_q - 1):
+        if not (0.0 < taus[idx] < taus[idx + 1] < 1.0):
+            raise ValueError(f"Quantile levels must be strictly increasing in (0, 1): {taus}")
+    weights: list[float] = [0.5 * (taus[0] + taus[1])]
+    for idx in range(1, n_q - 1):
+        weights.append(0.5 * (taus[idx + 1] - taus[idx - 1]))
+    weights.append(1.0 - 0.5 * (taus[-2] + taus[-1]))
+    return tuple(weights)
+
 
 try:
     import triton
@@ -110,24 +149,48 @@ _SIGNED_INT_DTYPES: tuple[torch.dtype, ...] = (
     torch.int64,
 )
 
-# Per-device cache for constant 19-quantile quadrature tables (zero per-call H2D copies)
-_19Q_CONST_CACHE: dict[torch.device, tuple[Tensor, Tensor, Tensor]] = {}
+# Per-device cache for constant 19-quantile quadrature tables (zero per-call H2D copies).
+# Keyed by canonical ``(device_type, device_index)`` so ``cuda`` and ``cuda:0`` share an entry.
+_19Q_CONST_CACHE: dict[tuple[str, int], tuple[Tensor, Tensor, Tensor]] = {}
+
+
+def _canon_device_key(device: torch.device) -> tuple[str, int]:
+    """Normalize ``torch.device('cuda')`` and ``torch.device('cuda:0')`` to the same key."""
+    if device.type == "cuda":
+        idx = torch.cuda.current_device() if device.index is None else int(device.index)
+        return ("cuda", idx)
+    return (device.type, -1 if device.index is None else int(device.index))
 
 
 def _get_19q_constants(device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
-    cached = _19Q_CONST_CACHE.get(device)
+    key = _canon_device_key(device)
+    cached = _19Q_CONST_CACHE.get(key)
     if cached is None:
-        taus = torch.tensor(_CANONICAL_TAUS_TUPLE, dtype=torch.float64, device=device)
-        omega = torch.tensor(_CANONICAL_OMEGA_TUPLE, dtype=torch.float64, device=device)
+        target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+        taus = torch.tensor(_CANONICAL_TAUS_TUPLE, dtype=torch.float64, device=target_dev)
+        omega = torch.tensor(_CANONICAL_OMEGA_TUPLE, dtype=torch.float64, device=target_dev)
         z_grid = torch.special.ndtri(taus)
         cached = (taus, omega, z_grid)
-        _19Q_CONST_CACHE[device] = cached
+        _19Q_CONST_CACHE[key] = cached
     return cached
 
 
 def _f64_to_i64_bits(val: float) -> int:
     """Pack an IEEE-754 binary64 scalar into exact signed int64 bits for lossless Triton pass."""
     return int(struct.unpack("<q", struct.pack("<d", float(val)))[0])
+
+
+# Exact binary64 bit patterns for Triton kernels (Triton 3.8 truncates bare float literals to f32).
+if _HAS_TRITON:
+    _FE_F64_BITS_NAN = tl.constexpr(_f64_to_i64_bits(float("nan")))
+    _FE_F64_BITS_1E_15 = tl.constexpr(_f64_to_i64_bits(1e-15))
+    _FE_F64_BITS_1M1E_15 = tl.constexpr(_f64_to_i64_bits(1.0 - 1e-15))
+    _FE_F64_BITS_1E_14 = tl.constexpr(_f64_to_i64_bits(1e-14))
+    _FE_F64_BITS_1E_13 = tl.constexpr(_f64_to_i64_bits(1e-13))
+    _FE_F64_BITS_1E_12 = tl.constexpr(_f64_to_i64_bits(1e-12))
+    _FE_F64_BITS_1E_30 = tl.constexpr(_f64_to_i64_bits(1e-30))
+    _FE_F64_BITS_1E_290 = tl.constexpr(_f64_to_i64_bits(1e-290))
+    _FE_F64_BITS_1E_300 = tl.constexpr(_f64_to_i64_bits(1e-300))
 
 
 __all__ = [
@@ -227,8 +290,15 @@ def enforce_strict_ieee_fp32() -> None:
             mkldnn_be.allow_tf32 = False
 
 
-def assert_strict_ieee_fp32_runtime(device: torch.device | None = None) -> None:
+def assert_strict_ieee_fp32_runtime(device: torch.device | str | None = None) -> None:
     """Fail closed under active mixed-precision context or non-IEEE FP32 mode (#1934)."""
+    if device is not None:
+        if type(device) is str:
+            device = torch.device(device)
+        elif not isinstance(device, torch.device):
+            raise TypeError(
+                f"device must be a torch.device, plain str, or None; got {type(device).__name__}"
+            )
     if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
         raise RuntimeError(
             "V15 #1934 precision violation: active mixed-precision context is forbidden; "
@@ -378,14 +448,19 @@ def _attach_strict_ieee_backward_guard(x: Tensor, *, strict_fp32: bool) -> Tenso
         guarded = _StrictFP32BackwardGuardFn.apply(x)
     else:
         guarded = _StrictFP64BackwardGuardFn.apply(x)
-    assert isinstance(guarded, Tensor)
+    if not isinstance(guarded, Tensor):
+        raise RuntimeError(
+            f"Strict IEEE backward guard returned {type(guarded).__name__}, expected Tensor"
+        )
     return guarded
 
 
 def _safe_sqrt_fp64(x: Tensor) -> Tensor:
-    """Autograd-safe ``sqrt(max(x, 0))`` with finite zero derivative at ``x <= 0``."""
+    """Autograd-safe ``sqrt(max(x, 0))`` with zero grad at ``x <= 0`` (propagates NaN)."""
+    is_nan = torch.isnan(x)
     pos = x > 0.0
-    return torch.where(pos, torch.sqrt(torch.where(pos, x, 1.0)), 0.0)
+    res = torch.where(pos, torch.sqrt(torch.where(pos, x, 1.0)), 0.0)
+    return torch.where(is_nan, x, res)
 
 
 def _assert_same_device(tensors: list[tuple[str, Any]], ref_dev: torch.device) -> None:
@@ -499,7 +574,9 @@ if _HAS_TRITON:
         num = 0.5 * r_twice + (1.0 - alpha_f64)
         den = n_val.to(tl.float64) + (1.0 - 2.0 * alpha_f64)
         u = num / tl.where(active, den, 1.0)
-        u_safe = tl.where(active, tl.minimum(tl.maximum(u, 1e-15), 1.0 - 1e-15), 0.5)
+        c_1e_15 = tl.full([], _FE_F64_BITS_1E_15, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1m1e_15 = tl.full([], _FE_F64_BITS_1M1E_15, dtype=tl.int64).to(tl.float64, bitcast=True)
+        u_safe = tl.where(active, tl.minimum(tl.maximum(u, c_1e_15), c_1m1e_15), 0.5)
         z64 = libdevice.normcdfinv(u_safe)
         if HAS_CLIP:
             clip_f64 = tl.full([], CLIP_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
@@ -508,7 +585,7 @@ if _HAS_TRITON:
 
         p_idx = tl.load(perm_ptr + offs, mask=in_bounds, other=0).to(tl.int64)
         orig_row = tl.load(row_order_ptr + p_idx, mask=in_bounds, other=0).to(tl.int64)
-        tl.store(out_ptr + orig_row * F + f_idx, z32, mask=in_bounds)
+        tl.store(out_ptr + orig_row * F + f_idx, z32, mask=in_bounds, eviction_policy="evict_first")
 
     @triton.jit
     def _causal_revin_welford_rms_fp64_kernel(
@@ -526,18 +603,21 @@ if _HAS_TRITON:
         FALLBACK_RMS: tl.constexpr,
         BLOCK_M: tl.constexpr,
     ) -> None:
+        """Exact FP64 causal RevIN kernel (fixed int64 indexing; kept for direct/small-W use)."""
+        m_i64 = tl.zeros([], dtype=tl.int64) + M
+        t_i64 = tl.zeros([], dtype=tl.int64) + T
+        w_i64 = tl.zeros([], dtype=tl.int64) + WINDOW
+        zero_i64 = tl.full([], 0, dtype=tl.int64)
         pid = tl.program_id(0).to(tl.int64)
         offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-        m_mask = offs_m < M
-        base_m = offs_m * T
+        m_mask = offs_m < m_i64
+        base_m = offs_m * t_i64
         eps_f64 = tl.full([], EPS_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         ddof_f64 = tl.full([], DDOF_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
 
-        for t in range(0, T):
+        for t in range(0, t_i64):
             w_end = t if EXCLUDE_CURRENT else (t + 1)
-            w_start = w_end - WINDOW
-            if w_start < 0:
-                w_start = 0
+            w_start = tl.maximum(w_end - w_i64, zero_i64)
 
             cnt = tl.zeros([BLOCK_M], dtype=tl.float64)
             mean = tl.zeros([BLOCK_M], dtype=tl.float64)
@@ -557,6 +637,8 @@ if _HAS_TRITON:
                 m2 = m2_new
 
             has_any = cnt > 0.0
+            win_bad = has_any & (((mean - mean) != 0.0) | ((m2 - m2) != 0.0))
+            nan64 = tl.full([], _FE_F64_BITS_NAN, dtype=tl.int64).to(tl.float64, bitcast=True)
             rms_w = tl.where(
                 has_any,
                 libdevice.sqrt(tl.maximum(mean * mean + m2 / tl.maximum(cnt, 1.0), 0.0)),
@@ -573,7 +655,7 @@ if _HAS_TRITON:
                 else:
                     s_raw = std_w
 
-            scale_f64 = libdevice.hypot(s_raw, eps_f64)
+            scale_f64 = tl.where(win_bad, nan64, libdevice.hypot(s_raw, eps_f64))
 
             ptr_t = base_m + t
             xt = tl.load(x_ptr + ptr_t, mask=m_mask, other=0.0).to(tl.float64)
@@ -581,8 +663,239 @@ if _HAS_TRITON:
 
             x_norm = tl.where(vt, (xt / scale_f64).to(tl.float32), 0.0) + 0.0
             s_out = tl.where(vt, scale_f64.to(tl.float32), eps_f64.to(tl.float32))
-            tl.store(out_norm_ptr + ptr_t, x_norm, mask=m_mask)
-            tl.store(out_scale_ptr + ptr_t, s_out, mask=m_mask)
+            tl.store(out_norm_ptr + ptr_t, x_norm, mask=m_mask, eviction_policy="evict_first")
+            tl.store(out_scale_ptr + ptr_t, s_out, mask=m_mask, eviction_policy="evict_first")
+
+    @triton.jit
+    def _causal_revin_twostack_presuf_fp64_kernel(
+        x_tm_ptr,
+        v_tm_ptr,
+        pre_cnt_ptr,
+        pre_mean_ptr,
+        pre_m2_ptr,
+        suf_cnt_ptr,
+        suf_mean_ptr,
+        suf_m2_ptr,
+        M,
+        T,
+        WINDOW,
+        GRID_M,
+        TOTAL_BLKS,
+        NEED_SUFFIX: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ) -> None:
+        """Van Herk-Gil-Werman O(T) coalesced [T, M] W-tiled prefix/suffix exact FP64 Welford.
+
+        Uses a linearized 1D ``gridDim.x`` launch so ``n_tiles > 65,535`` (e.g. ``T >= 65,536``)
+        never hits CUDA's ``gridDim.y <= 65,535`` hardware limit.
+        """
+        m_i64 = tl.zeros([], dtype=tl.int64) + M
+        t_i64 = tl.zeros([], dtype=tl.int64) + T
+        w_i64 = tl.zeros([], dtype=tl.int64) + WINDOW
+        grid_m_i64 = tl.zeros([], dtype=tl.int64) + GRID_M
+        total_i64 = tl.zeros([], dtype=tl.int64) + TOTAL_BLKS
+        stride_i64 = tl.num_programs(0).to(tl.int64)
+        pid_init = tl.program_id(0).to(tl.int64)
+        lane_m = tl.arange(0, BLOCK_M).to(tl.int64)
+
+        for pid in range(pid_init, total_i64, stride_i64):
+            pid_m = pid % grid_m_i64
+            pid_b = pid // grid_m_i64
+            offs_m = pid_m * BLOCK_M + lane_m
+            m_mask = offs_m < m_i64
+
+            t_lo = pid_b * w_i64
+            t_hi = tl.minimum(t_lo + w_i64, t_i64)
+            t_len_blk = t_hi - t_lo
+
+            # Forward prefix Welford over [t_lo, k] (100% coalesced across offs_m!)
+            cnt = tl.zeros([BLOCK_M], dtype=tl.float64)
+            mean = tl.zeros([BLOCK_M], dtype=tl.float64)
+            m2 = tl.zeros([BLOCK_M], dtype=tl.float64)
+            for s in range(0, t_len_blk):
+                k = t_lo + s
+                ptr_k = k * m_i64 + offs_m
+                xk = tl.load(x_tm_ptr + ptr_k, mask=m_mask, other=0.0).to(tl.float64)
+                vk = (tl.load(v_tm_ptr + ptr_k, mask=m_mask, other=0) != 0) & m_mask
+                cnt_new = cnt + tl.where(vk, 1.0, 0.0)
+                delta = xk - mean
+                mean_new = tl.where(vk, mean + delta / tl.maximum(cnt_new, 1.0), mean)
+                delta2 = xk - mean_new
+                m2 = tl.where(vk, m2 + delta * delta2, m2)
+                cnt = cnt_new
+                mean = mean_new
+                tl.store(pre_cnt_ptr + ptr_k, cnt, mask=m_mask)
+                tl.store(pre_mean_ptr + ptr_k, mean, mask=m_mask)
+                tl.store(pre_m2_ptr + ptr_k, m2, mask=m_mask)
+
+            # Backward suffix Welford over [k, t_hi - 1] (only needed for tiles before the last!)
+            if NEED_SUFFIX:
+                if t_hi < t_i64:
+                    cnt_s = tl.zeros([BLOCK_M], dtype=tl.float64)
+                    mean_s = tl.zeros([BLOCK_M], dtype=tl.float64)
+                    m2_s = tl.zeros([BLOCK_M], dtype=tl.float64)
+                    for s in range(0, t_len_blk):
+                        k = t_hi - 1 - s
+                        ptr_k = k * m_i64 + offs_m
+                        xk = tl.load(x_tm_ptr + ptr_k, mask=m_mask, other=0.0).to(tl.float64)
+                        vk = (tl.load(v_tm_ptr + ptr_k, mask=m_mask, other=0) != 0) & m_mask
+                        cnt_new = cnt_s + tl.where(vk, 1.0, 0.0)
+                        delta = xk - mean_s
+                        mean_new = tl.where(vk, mean_s + delta / tl.maximum(cnt_new, 1.0), mean_s)
+                        delta2 = xk - mean_new
+                        m2_s = tl.where(vk, m2_s + delta * delta2, m2_s)
+                        cnt_s = cnt_new
+                        mean_s = mean_new
+                        tl.store(suf_cnt_ptr + ptr_k, cnt_s, mask=m_mask)
+                        tl.store(suf_mean_ptr + ptr_k, mean_s, mask=m_mask)
+                        tl.store(suf_m2_ptr + ptr_k, m2_s, mask=m_mask)
+
+    @triton.jit
+    def _causal_revin_twostack_merge_fp64_kernel(
+        x_tm_ptr,
+        v_tm_ptr,
+        pre_cnt_ptr,
+        pre_mean_ptr,
+        pre_m2_ptr,
+        suf_cnt_ptr,
+        suf_mean_ptr,
+        suf_m2_ptr,
+        out_norm_tm_ptr,
+        out_scale_tm_ptr,
+        bwd_scale64_ptr,
+        bwd_mean64_ptr,
+        bwd_cnt64_ptr,
+        bwd_branch_ptr,
+        M,
+        T,
+        WINDOW,
+        GRID_M,
+        TOTAL_BLKS,
+        DDOF_BITS: tl.int64,
+        EPS_BITS: tl.int64,
+        MODE_IS_RMS: tl.constexpr,
+        EXCLUDE_CURRENT: tl.constexpr,
+        FALLBACK_RMS: tl.constexpr,
+        SAVE_BWD_STATS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ) -> None:
+        """1D-linearized (M, T) exact Chan-Welford suffix+prefix merge (0.000e+00 future peek!).
+
+        Propagates ``NaN`` across windows containing any active ``NaN``/``±Inf`` entry (never
+        collapsing corrupted windows to ``eps_floor``) and supports arbitrary ``T > 65,535``.
+        """
+        m_i64 = tl.zeros([], dtype=tl.int64) + M
+        w_i64 = tl.zeros([], dtype=tl.int64) + WINDOW
+        zero_i64 = tl.full([], 0, dtype=tl.int64)
+        grid_m_i64 = tl.zeros([], dtype=tl.int64) + GRID_M
+        total_i64 = tl.zeros([], dtype=tl.int64) + TOTAL_BLKS
+        stride_i64 = tl.num_programs(0).to(tl.int64)
+        pid_init = tl.program_id(0).to(tl.int64)
+        lane_m = tl.arange(0, BLOCK_M).to(tl.int64)
+
+        eps_f64 = tl.full([], EPS_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
+        ddof_f64 = tl.full([], DDOF_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
+        nan64 = tl.full([], _FE_F64_BITS_NAN, dtype=tl.int64).to(tl.float64, bitcast=True)
+
+        for pid in range(pid_init, total_i64, stride_i64):
+            pid_m = pid % grid_m_i64
+            t = pid // grid_m_i64
+            offs_m = pid_m * BLOCK_M + lane_m
+            m_mask = offs_m < m_i64
+
+            r_idx = (t - 1) if EXCLUDE_CURRENT else t
+            if r_idx < 0:
+                cnt = tl.zeros([BLOCK_M], dtype=tl.float64)
+                mean = tl.zeros([BLOCK_M], dtype=tl.float64)
+                m2 = tl.zeros([BLOCK_M], dtype=tl.float64)
+            else:
+                l_idx = tl.maximum(r_idx - w_i64 + 1, zero_i64)
+                b_l = l_idx // w_i64
+                b_r = r_idx // w_i64
+                ptr_r = r_idx * m_i64 + offs_m
+                cnt_b = tl.load(pre_cnt_ptr + ptr_r, mask=m_mask, other=0.0)
+                mean_b = tl.load(pre_mean_ptr + ptr_r, mask=m_mask, other=0.0)
+                m2_b = tl.load(pre_m2_ptr + ptr_r, mask=m_mask, other=0.0)
+                if b_l == b_r:
+                    # L == b_r * W (either warmup L==0 or exact tile alignment): prefix[R] is exact!
+                    cnt, mean, m2 = cnt_b, mean_b, m2_b
+                else:
+                    # Strictly b_r == b_l + 1: suffix[L] covers [L, b_r*W - 1] strictly <= R - 1!
+                    ptr_l = l_idx * m_i64 + offs_m
+                    cnt_a = tl.load(suf_cnt_ptr + ptr_l, mask=m_mask, other=0.0)
+                    mean_a = tl.load(suf_mean_ptr + ptr_l, mask=m_mask, other=0.0)
+                    m2_a = tl.load(suf_m2_ptr + ptr_l, mask=m_mask, other=0.0)
+                    cnt = cnt_a + cnt_b
+                    has_a = cnt_a > 0.0
+                    both = has_a & (cnt_b > 0.0)
+                    inv_c = tl.where(both, 1.0 / tl.maximum(cnt, 1.0), 0.0)
+                    delta = mean_b - mean_a
+                    mean = tl.where(
+                        both, mean_a + delta * (cnt_b * inv_c), tl.where(has_a, mean_a, mean_b)
+                    )
+                    m2 = tl.where(
+                        both,
+                        m2_a + m2_b + delta * delta * (cnt_a * cnt_b * inv_c),
+                        tl.where(has_a, m2_a, m2_b),
+                    )
+
+            has_any = cnt > 0.0
+            win_bad = has_any & (((mean - mean) != 0.0) | ((m2 - m2) != 0.0))
+            rms_w = tl.where(
+                has_any,
+                libdevice.sqrt(tl.maximum(mean * mean + m2 / tl.maximum(cnt, 1.0), 0.0)),
+                0.0,
+            )
+            if MODE_IS_RMS:
+                s_raw = rms_w
+                branch = tl.where((~win_bad) & has_any & (rms_w > 0.0), 2, 0).to(tl.int8)
+            else:
+                has_var = cnt > ddof_f64
+                denom = tl.maximum(cnt - ddof_f64, 1.0)
+                std_w = tl.where(has_var, libdevice.sqrt(tl.maximum(m2 / denom, 0.0)), 0.0)
+                use_std = (~win_bad) & has_var & (std_w > 0.0)
+                if FALLBACK_RMS:
+                    s_raw = tl.where(std_w > 0.0, std_w, rms_w)
+                    use_rms = (~win_bad) & (~use_std) & has_any & (rms_w > 0.0)
+                    branch = tl.where(use_std, 1, tl.where(use_rms, 2, 0)).to(tl.int8)
+                else:
+                    s_raw = std_w
+                    branch = tl.where(use_std, 1, 0).to(tl.int8)
+
+            scale_f64 = tl.where(win_bad, nan64, libdevice.hypot(s_raw, eps_f64))
+            ptr_t = t * m_i64 + offs_m
+            xt = tl.load(x_tm_ptr + ptr_t, mask=m_mask, other=0.0).to(tl.float64)
+            vt = (tl.load(v_tm_ptr + ptr_t, mask=m_mask, other=0) != 0) & m_mask
+
+            x_norm = tl.where(vt, (xt / scale_f64).to(tl.float32), 0.0) + 0.0
+            s_out = tl.where(vt, scale_f64.to(tl.float32), eps_f64.to(tl.float32))
+            tl.store(out_norm_tm_ptr + ptr_t, x_norm, mask=m_mask, eviction_policy="evict_first")
+            tl.store(out_scale_tm_ptr + ptr_t, s_out, mask=m_mask, eviction_policy="evict_first")
+            if SAVE_BWD_STATS:
+                tl.store(
+                    bwd_scale64_ptr + ptr_t,
+                    tl.where(vt, scale_f64, eps_f64),
+                    mask=m_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    bwd_mean64_ptr + ptr_t,
+                    mean,
+                    mask=m_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    bwd_cnt64_ptr + ptr_t,
+                    cnt,
+                    mask=m_mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    bwd_branch_ptr + ptr_t,
+                    tl.where(vt, tl.where(win_bad, 3, branch).to(tl.int8), 0).to(tl.int8),
+                    mask=m_mask,
+                    eviction_policy="evict_first",
+                )
 
     @triton.jit
     def _qis_hilbert_shrink_fp64_kernel(
@@ -599,9 +912,13 @@ if _HAS_TRITON:
         offs_i = pid * BLOCK_I + tl.arange(0, BLOCK_I)
         i_mask = offs_i < N_POS
 
-        # Scale-free pairwise ratios alpha_i = min(l_i, l_j) / l_i, alpha_j = min(l_i, l_j) / l_j
-        # equal L_i / max(L_i, L_j) with ZERO overflow/underflow for any eig_floor > 0!
+        # Scale-free pairwise ratios via hoisted 1D reciprocals + shared 1/denom (4x fewer div.f64!)
+        c_1e_290 = tl.full([], _FE_F64_BITS_1E_290, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_300 = tl.full([], _FE_F64_BITS_1E_300, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_30 = tl.full([], _FE_F64_BITS_1E_30, dtype=tl.int64).to(tl.float64, bitcast=True)
         lam_i = tl.load(lam_pos_ptr + offs_i, mask=i_mask, other=1.0).to(tl.float64)
+        i_norm_ok = lam_i >= c_1e_290
+        inv_lam_i = tl.where(i_norm_ok, 1.0 / tl.where(i_norm_ok, lam_i, 1.0), 0.0)
         c_f64 = tl.full([], C_RATIO_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         h_f64 = tl.full([], H_BW_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         n_pos_f64 = tl.full([], N_POS, dtype=tl.int64).to(tl.float64)
@@ -613,31 +930,43 @@ if _HAS_TRITON:
             offs_j = j_start + tl.arange(0, BLOCK_J)
             j_mask = offs_j < N_POS
             lam_j = tl.load(lam_pos_ptr + offs_j, mask=j_mask, other=1.0).to(tl.float64)
+            j_norm_ok = lam_j >= c_1e_290
+            inv_lam_j = tl.where(j_norm_ok, 1.0 / tl.where(j_norm_ok, lam_j, 1.0), 0.0)
 
-            lam_min = tl.minimum(lam_i[:, None], lam_j[None, :])
-            alpha_i = lam_min / lam_i[:, None]
-            alpha_j = lam_min / lam_j[None, :]
+            i_le_j = lam_i[:, None] <= lam_j[None, :]
+            both_norm = i_norm_ok[:, None] & j_norm_ok[None, :]
+            if tl.sum((~both_norm).to(tl.int32)) == 0:
+                alpha_i = tl.where(
+                    i_le_j, 1.0, tl.minimum(lam_j[None, :] * inv_lam_i[:, None], 1.0)
+                )
+                alpha_j = tl.where(
+                    i_le_j, tl.minimum(lam_i[:, None] * inv_lam_j[None, :], 1.0), 1.0
+                )
+            else:
+                lam_min = tl.minimum(lam_i[:, None], lam_j[None, :])
+                alpha_i = lam_min / lam_i[:, None]
+                alpha_j = lam_min / lam_j[None, :]
+
             diff = alpha_j - alpha_i
             h_alpha = h_f64 * alpha_j
-            denom = tl.maximum(diff * diff + h_alpha * h_alpha, 1e-300)
-            valid_j = j_mask[None, :]
+            denom = tl.maximum(diff * diff + h_alpha * h_alpha, c_1e_300)
+            aj_inv_d = tl.where(j_mask[None, :], alpha_j * (1.0 / denom), 0.0)
 
-            theta_acc += tl.sum(tl.where(valid_j, alpha_j * diff / denom, 0.0), axis=1)
-            htheta_acc += tl.sum(tl.where(valid_j, alpha_j * h_alpha / denom, 0.0), axis=1)
+            theta_acc += tl.sum(aj_inv_d * diff, axis=1)
+            htheta_acc += tl.sum(aj_inv_d * h_alpha, axis=1)
 
         theta = theta_acc / n_pos_f64
         h_theta = htheta_acc / n_pos_f64
 
         if P_LE_N:
-            # Sum-of-squares form of (1-c)^2 + 2c(1-c)theta + c^2*(theta^2 + h_theta^2)
             real_part = (1.0 - c_f64) + c_f64 * theta
             imag_part = c_f64 * h_theta
             factor = real_part * real_part + imag_part * imag_part
         else:
             factor = theta * theta + h_theta * h_theta
 
-        delta = lam_i / tl.maximum(factor, 1e-30)
-        tl.store(out_delta_ptr + offs_i, delta, mask=i_mask)
+        delta = lam_i / tl.maximum(factor, c_1e_30)
+        tl.store(out_delta_ptr + offs_i, delta, mask=i_mask, eviction_policy="evict_first")
 
     @triton.jit
     def _reconstruct_19q_exact_conv_fp64_kernel(
@@ -646,6 +975,7 @@ if _HAS_TRITON:
         valid_ptr,
         taus_ptr,
         omega_ptr,
+        z_grid_ptr,
         out_xc_ptr,
         R,
         INV_SQRT2_BITS: tl.int64,
@@ -654,7 +984,7 @@ if _HAS_TRITON:
     ) -> None:
         pid = tl.program_id(0).to(tl.int64)
         offs_r = pid * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
-        r_mask = offs_r < R
+        r_mask = offs_r < (tl.zeros([], dtype=tl.int64) + R)
 
         valid_r = (tl.load(valid_ptr + offs_r, mask=r_mask, other=0) != 0) & r_mask
         f_std = tl.load(f_std_ptr + offs_r, mask=valid_r, other=0.0).to(tl.float64)
@@ -668,7 +998,6 @@ if _HAS_TRITON:
             mask=valid_r[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float64)
-        # Recenter around median atom q[..., 9] so large shifts keep full FP64 spread precision!
         q_ref = tl.load(q_idio_ptr + offs_r * 19 + 9, mask=valid_r, other=0.0).to(tl.float64)
         q_c = tl.where(k_mask[None, :], q_atoms_raw - q_ref[:, None], 0.0)
 
@@ -679,52 +1008,68 @@ if _HAS_TRITON:
         span = tl.maximum(qc_max - qc_min, 0.0)
         mu_c = tl.sum(omega_k[None, :] * q_c, axis=1)
 
-        is_zero_f = f_std <= tl.maximum(0.0, 1e-15 * span)
+        c_1e_15 = tl.full([], _FE_F64_BITS_1E_15, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_14 = tl.full([], _FE_F64_BITS_1E_14, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_13 = tl.full([], _FE_F64_BITS_1E_13, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_12 = tl.full([], _FE_F64_BITS_1E_12, dtype=tl.int64).to(tl.float64, bitcast=True)
+        c_1e_300 = tl.full([], _FE_F64_BITS_1E_300, dtype=tl.int64).to(tl.float64, bitcast=True)
+
+        is_zero_f = f_std <= tl.maximum(0.0, c_1e_15 * span)
         safe_std = tl.where(is_zero_f, 1.0, f_std)
+        inv_std = 1.0 / safe_std
 
         inv_sqrt2 = tl.full([], INV_SQRT2_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
         inv_sqrt2pi = tl.full([], INV_SQRT2PI_BITS, dtype=tl.int64).to(tl.float64, bitcast=True)
+        pdf_scale = inv_sqrt2pi * inv_std
+        lo_base = qc_min - 8.0 * safe_std
+        hi_base = qc_max + 8.0 * safe_std
+        x_prev = lo_base
 
         for j in range(0, 19):
             tau_j = tl.load(taus_ptr + j).to(tl.float64)
+            z_j = tl.load(z_grid_ptr + j).to(tl.float64)
             qj_c = (
                 tl.load(q_idio_ptr + offs_r * 19 + j, mask=valid_r, other=0.0).to(tl.float64)
                 - q_ref
             )
-            z_j = libdevice.normcdfinv(tau_j)
 
-            lo = qc_min - 8.0 * safe_std
-            hi = qc_max + 8.0 * safe_std
+            # Monotonic convolved CDF => warm-start lower bracket at x_prev (minus tiny slack)
+            lo_warm = x_prev - c_1e_13 * tl.maximum(tl.abs(x_prev), safe_std)
+            lo = tl.maximum(lo_base, lo_warm) if j > 0 else lo_base
+            hi = hi_base
             x = mu_c + safe_std * z_j
-            x = tl.minimum(tl.maximum(x, lo + 1e-12 * (hi - lo)), hi - 1e-12 * (hi - lo))
+            bracket = tl.maximum(hi - lo, 0.0)
+            x = tl.minimum(tl.maximum(x, lo + c_1e_12 * bracket), hi - c_1e_12 * bracket)
 
             done = (~valid_r) | is_zero_f
-            for _it in range(0, 56):
-                if tl.sum((~done).to(tl.int32)) > 0:
-                    u = (x[:, None] - q_c) / safe_std[:, None]
-                    cdf_terms = 0.5 * libdevice.erfc(-u * inv_sqrt2)
-                    cdf = tl.sum(
-                        tl.where(k_mask[None, :], omega_k[None, :] * cdf_terms, 0.0), axis=1
-                    )
-                    err = cdf - tau_j
-                    scale_x = tl.maximum(tl.abs(x), safe_std)
-                    done = done | (tl.abs(err) <= 1e-15) | ((hi - lo) <= 1e-14 * scale_x)
+            it = 0
+            while (it < 56) & (tl.sum((~done).to(tl.int32)) > 0):
+                u = (x[:, None] - q_c) * inv_std[:, None]
+                cdf_terms = 0.5 * libdevice.erfc(-u * inv_sqrt2)
+                cdf = tl.sum(tl.where(k_mask[None, :], omega_k[None, :] * cdf_terms, 0.0), axis=1)
+                err = cdf - tau_j
+                scale_x = tl.maximum(tl.abs(x), safe_std)
+                done = done | (tl.abs(err) <= c_1e_15) | ((hi - lo) <= c_1e_14 * scale_x)
 
-                    pdf_terms = inv_sqrt2pi * libdevice.exp(-0.5 * u * u) / safe_std[:, None]
-                    pdf = tl.sum(
-                        tl.where(k_mask[None, :], omega_k[None, :] * pdf_terms, 0.0), axis=1
-                    )
+                pdf_terms = libdevice.exp(-0.5 * u * u)
+                pdf = pdf_scale * tl.sum(
+                    tl.where(k_mask[None, :], omega_k[None, :] * pdf_terms, 0.0), axis=1
+                )
 
-                    lo = tl.where((~done) & (err < 0.0), x, lo)
-                    hi = tl.where((~done) & (err > 0.0), x, hi)
-                    mid = 0.5 * (lo + hi)
-                    x_new = x - err / tl.maximum(pdf, 1e-300)
-                    use_newton = (pdf > 1e-300) & (x_new > lo) & (x_new < hi)
-                    x_step = tl.where(use_newton, x_new, mid)
-                    x = tl.where(done, x, x_step)
+                lo = tl.where((~done) & (err < 0.0), x, lo)
+                hi = tl.where((~done) & (err > 0.0), x, hi)
+                mid = 0.5 * (lo + hi)
+                x_new = x - err / tl.maximum(pdf, c_1e_300)
+                use_newton = (pdf > c_1e_300) & (x_new > lo) & (x_new < hi)
+                x_step = tl.where(use_newton, x_new, mid)
+                x = tl.where(done, x, x_step)
+                it += 1
 
+            x_prev = tl.where(valid_r & (~is_zero_f), x, x_prev)
             xc_out = tl.where(valid_r, tl.where(is_zero_f, qj_c, x), 0.0)
-            tl.store(out_xc_ptr + offs_r * 19 + j, xc_out, mask=r_mask)
+            tl.store(
+                out_xc_ptr + offs_r * 19 + j, xc_out, mask=r_mask, eviction_policy="evict_first"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -830,11 +1175,13 @@ def _prepare_rank_gauss_inputs(
     eff_valid = (fm8_flat > ERA_ABSENT).unsqueeze(1).expand(n_rows, n_feat)
     if valid_mask is not None:
         vm_full = _broadcast_mask_to_shape(valid_mask, orig_shape, "valid_mask", is_era=False)
-        assert vm_full is not None
+        if vm_full is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & vm_full.reshape(n_rows, n_feat)
     if era_tag is not None:
         era_full = _broadcast_mask_to_shape(era_tag, orig_shape, "era_tag", is_era=True)
-        assert era_full is not None
+        if era_full is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & era_full.reshape(n_rows, n_feat)
 
     is_fin = torch.isfinite(x_flat)
@@ -958,6 +1305,8 @@ def _rank_gauss_vectorized_core(
             _f64_to_i64_bits(clip_val) if clip_val is not None else 0,
             HAS_CLIP=clip_val is not None,
             BLOCK=block,
+            num_warps=4,
+            num_stages=2,
         )
         return out
 
@@ -1169,11 +1518,13 @@ def _prepare_revin_inputs(
     eff_valid = torch.ones(orig_shape, dtype=torch.bool, device=dev)
     if valid_mask is not None:
         vm = _broadcast_mask_to_shape(valid_mask, orig_shape, "valid_mask", is_era=False)
-        assert vm is not None
+        if vm is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & vm
     if era_tag is not None:
         em = _broadcast_mask_to_shape(era_tag, orig_shape, "era_tag", is_era=True)
-        assert em is not None
+        if em is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & em
     if fm8_partition_id is not None:
         fm8 = _assert_signed_int_tensor(fm8_partition_id, "fm8_partition_id")
@@ -1216,7 +1567,98 @@ def _prepare_revin_inputs(
     return x_mt.reshape(m_tracks, t_len), v_mt.reshape(m_tracks, t_len), lead_shape, t_dim
 
 
-def _causal_revin_torch_fp64(
+class _ZeroSafeNonFiniteRevInGateFn(torch.autograd.Function):
+    """Gate non-finite RevIN outputs without ``0.0 * NaN`` bleed on zero-cotangent steps."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x_mt: Tensor,
+        norm_clean: Tensor,
+        scale_clean: Tensor,
+        v_mt: Tensor,
+        x_is_bad: Tensor,
+        win_bad: Tensor,
+        scale_has_dep: Tensor,
+        eps_floor: float,
+        eff_win: int,
+        exclude_current: bool,
+    ) -> tuple[Tensor, Tensor]:
+        with torch.no_grad():
+            scale_f64 = torch.where(win_bad, float("nan"), scale_clean)
+            x_orig64 = torch.where(v_mt, x_mt.to(torch.float64), 0.0)
+            norm_f64 = torch.where(win_bad | x_is_bad, x_orig64 / scale_f64, norm_clean)
+            x_norm = torch.where(v_mt, norm_f64.to(torch.float32), 0.0) + 0.0
+            scale_out = torch.where(v_mt, scale_f64.to(torch.float32), float(eps_floor))
+        ctx.save_for_backward(x_mt, scale_clean, v_mt, x_is_bad, win_bad, scale_has_dep)
+        ctx.eff_win = int(eff_win)
+        ctx.exclude_current = bool(exclude_current)
+        return x_norm, scale_out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_norm_mt: Tensor | None,
+        grad_scale_mt: Tensor | None,
+    ) -> tuple[Tensor | None, ...]:
+        x_mt, scale_clean, v_mt, x_is_bad, win_bad, scale_has_dep = ctx.saved_tensors
+        assert_strict_ieee_fp32_runtime(x_mt.device)
+        zero64 = torch.zeros_like(scale_clean)
+        gn = (
+            torch.where(v_mt, grad_norm_mt.to(torch.float64), 0.0)
+            if grad_norm_mt is not None
+            else zero64
+        )
+        gs = (
+            torch.where(v_mt, grad_scale_mt.to(torch.float64), 0.0)
+            if grad_scale_mt is not None
+            else zero64
+        )
+        has_gn = v_mt & (gn != 0.0)
+        has_gs = v_mt & (gs != 0.0)
+        has_g = has_gn | has_gs
+
+        gn_clean = torch.where(has_gn & (~win_bad) & (~x_is_bad), gn, 0.0)
+        bad_x_only = has_gn & x_is_bad & (~win_bad)
+        x_orig64 = torch.where(bad_x_only, x_mt.to(torch.float64), 0.0)
+        inv_sc = torch.where(bad_x_only, 1.0 / scale_clean, 0.0)
+        gs_bad_x = torch.where(bad_x_only & scale_has_dep, -gn * (x_orig64 * inv_sc * inv_sc), 0.0)
+        gs_clean = torch.where(has_gs & (~win_bad), gs, 0.0) + gs_bad_x
+
+        grad_x_extra: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            direct_bad_x = has_gn & win_bad
+            bad_scale_t = has_g & win_bad
+            if x_mt.shape[1] > 0:
+                poison_win_k = (
+                    _twostack_reverse_window_sum_fp64(
+                        bad_scale_t.t().to(torch.float64),
+                        window=ctx.eff_win,
+                        exclude_current=ctx.exclude_current,
+                    ).t()
+                    > 0.0
+                )
+            else:
+                poison_win_k = torch.zeros_like(v_mt)
+            poison_k = v_mt & (direct_bad_x | poison_win_k)
+            direct_val = torch.where(bad_x_only, gn * inv_sc, 0.0)
+            grad_x_extra = torch.where(poison_k, float("nan"), direct_val).to(x_mt.dtype)
+
+        return (
+            grad_x_extra,
+            gn_clean if ctx.needs_input_grad[1] else None,
+            gs_clean if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _causal_revin_torch_fp64_chunk(
     x_mt: Tensor,
     v_mt: Tensor,
     *,
@@ -1227,43 +1669,43 @@ def _causal_revin_torch_fp64(
     exclude_current: bool,
     fallback_rms_on_degenerate: bool,
 ) -> tuple[Tensor, Tensor]:
-    """Vectorized exact FP64 causal rolling Welford/MAD/RMS scale-only normalization."""
+    """Single-chunk exact FP64 causal rolling Welford/MAD/RMS scale-only normalization."""
     m_tracks, t_len = x_mt.shape
     dev = x_mt.device
-    if m_tracks == 0 or t_len == 0:
-        empty = torch.zeros((m_tracks, t_len), dtype=torch.float32, device=dev)
-        return empty, empty.clone()
-
-    x64 = torch.where(v_mt, x_mt.to(torch.float64), 0.0)
-    # Build strictly causal left-padded windows [M, T, W]
-    # For exclude_current=False: window at t is [t - W + 1 .. t] -> left pad by W - 1
-    # For exclude_current=True:  window at t is [t - W .. t - 1] -> left pad by W, drop last
-    pad_left = window if exclude_current else (window - 1)
+    eff_win = min(int(window), t_len)
+    x_is_fin = torch.isfinite(x_mt)
+    x_fin_mask = v_mt & x_is_fin
+    x_is_bad = v_mt & (~x_is_fin)
+    x64_fin = torch.where(x_fin_mask, x_mt.to(torch.float64), 0.0)
+    # Build strictly causal left-padded windows [M, T, eff_win]
+    pad_left = eff_win if exclude_current else (eff_win - 1)
     x_pad = torch.zeros((m_tracks, t_len + pad_left), dtype=torch.float64, device=dev)
     v_pad = torch.zeros((m_tracks, t_len + pad_left), dtype=torch.bool, device=dev)
+    b_pad = torch.zeros((m_tracks, t_len + pad_left), dtype=torch.bool, device=dev)
     if exclude_current:
         if t_len > 1:
-            x_pad[:, pad_left + 1 :] = x64[:, :-1]
+            x_pad[:, pad_left + 1 :] = x64_fin[:, :-1]
             v_pad[:, pad_left + 1 :] = v_mt[:, :-1]
-        # Slice [0 .. T + W - 1] so unfold(1, W, 1) yields T windows ending at t - 1
-        # (t=0 is all padding; t=1 ends at pad_left+1 = x[:, 0]).
-        x_win = x_pad[:, 1:].unfold(1, window, 1)  # [M, T, W]
-        v_win = v_pad[:, 1:].unfold(1, window, 1)  # [M, T, W]
+            b_pad[:, pad_left + 1 :] = x_is_bad[:, :-1]
+        x_win = x_pad[:, 1:].unfold(1, eff_win, 1)  # [M, T, eff_win]
+        v_win = v_pad[:, 1:].unfold(1, eff_win, 1)  # [M, T, eff_win]
+        b_win = b_pad[:, 1:].unfold(1, eff_win, 1)  # [M, T, eff_win]
     else:
-        x_pad[:, pad_left:] = x64
+        x_pad[:, pad_left:] = x64_fin
         v_pad[:, pad_left:] = v_mt
-        x_win = x_pad.unfold(1, window, 1)  # [M, T, W]
-        v_win = v_pad.unfold(1, window, 1)  # [M, T, W]
+        b_pad[:, pad_left:] = x_is_bad
+        x_win = x_pad.unfold(1, eff_win, 1)  # [M, T, eff_win]
+        v_win = v_pad.unfold(1, eff_win, 1)  # [M, T, eff_win]
+        b_win = b_pad.unfold(1, eff_win, 1)  # [M, T, eff_win]
 
     cnt = v_win.sum(dim=-1).to(torch.float64)  # [M, T]
     has_any = cnt > 0.0
+    win_bad = b_win.any(dim=-1)
 
     if scale_mode == "rms":
-        # Non-negative sum of squares in FP64 (zero subtraction -> zero cancellation)
         sum_sq = torch.where(v_win, x_win * x_win, 0.0).sum(dim=-1)
         s_raw = torch.where(has_any, _safe_sqrt_fp64(sum_sq / cnt.clamp(min=1.0)), 0.0)
     else:
-        # Two-pass exact centered variance in FP64 (ZERO E[x^2] - E[x]^2 cancellation!)
         mean = torch.where(v_win, x_win, 0.0).sum(dim=-1) / cnt.clamp(min=1.0)
         diff = torch.where(v_win, x_win - mean.unsqueeze(-1), 0.0)
         m2 = (diff * diff).sum(dim=-1)
@@ -1278,11 +1720,10 @@ def _causal_revin_torch_fp64(
             std_w = torch.where(has_var, _safe_sqrt_fp64(m2 / denom), 0.0)
             s_raw = torch.where(std_w > 0.0, std_w, rms_w) if fallback_rms_on_degenerate else std_w
         else:
-            # Exact masked rolling MAD in FP64: 1.4826022185056018 * median(|x_w - median(x_w)|)
             cnt_i = v_win.sum(dim=-1).to(torch.int64)  # [M, T]
             x_sort = torch.where(v_win, x_win, float("inf")).sort(dim=-1).values
             lo_idx = ((cnt_i - 1).clamp(min=0) // 2).unsqueeze(-1)
-            hi_idx = (cnt_i // 2).clamp(max=window - 1).unsqueeze(-1)
+            hi_idx = (cnt_i // 2).clamp(max=eff_win - 1).unsqueeze(-1)
             med_lo = x_sort.gather(-1, lo_idx).squeeze(-1)
             med_hi = x_sort.gather(-1, hi_idx).squeeze(-1)
             med = torch.where(cnt_i > 0, 0.5 * (med_lo + med_hi), 0.0)
@@ -1301,10 +1742,369 @@ def _causal_revin_torch_fp64(
                 s_raw = mad_w
 
     eps_t = torch.full_like(s_raw, float(eps_floor))
-    scale_f64 = torch.hypot(s_raw, eps_t)
-    x_norm = torch.where(v_mt, (x64 / scale_f64).to(torch.float32), 0.0) + 0.0
-    scale_out = torch.where(v_mt, scale_f64.to(torch.float32), float(eps_floor))
+    scale_clean = torch.hypot(s_raw, eps_t)
+    norm_clean = x64_fin / scale_clean
+    scale_has_dep = s_raw.detach() > 0.0
+    x_norm, scale_out = _ZeroSafeNonFiniteRevInGateFn.apply(
+        x_mt,
+        norm_clean,
+        scale_clean,
+        v_mt,
+        x_is_bad,
+        win_bad,
+        scale_has_dep,
+        float(eps_floor),
+        eff_win,
+        bool(exclude_current),
+    )
     return x_norm, scale_out
+
+
+def _causal_revin_torch_fp64(
+    x_mt: Tensor,
+    v_mt: Tensor,
+    *,
+    window: int,
+    scale_mode: ScaleMode,
+    eps_floor: float,
+    ddof: int,
+    exclude_current: bool,
+    fallback_rms_on_degenerate: bool,
+) -> tuple[Tensor, Tensor]:
+    """Memory-bounded exact FP64 causal rolling Welford/MAD/RMS scale-only normalization."""
+    m_tracks, t_len = x_mt.shape
+    dev = x_mt.device
+    if m_tracks == 0 or t_len == 0:
+        empty = torch.zeros((m_tracks, t_len), dtype=torch.float32, device=dev)
+        return empty, empty.clone()
+
+    eff_win = min(int(window), t_len)
+    bytes_per_track = max(1, t_len * eff_win * (32 if scale_mode == "mad" else 16))
+    m_chunk = max(1, min(m_tracks, (128 * 1024 * 1024) // bytes_per_track))
+    if m_chunk >= m_tracks:
+        return _causal_revin_torch_fp64_chunk(
+            x_mt,
+            v_mt,
+            window=eff_win,
+            scale_mode=scale_mode,
+            eps_floor=eps_floor,
+            ddof=ddof,
+            exclude_current=exclude_current,
+            fallback_rms_on_degenerate=fallback_rms_on_degenerate,
+        )
+    norm_parts: list[Tensor] = []
+    scale_parts: list[Tensor] = []
+    for m0 in range(0, m_tracks, m_chunk):
+        m1 = min(m_tracks, m0 + m_chunk)
+        np_i, sp_i = _causal_revin_torch_fp64_chunk(
+            x_mt[m0:m1],
+            v_mt[m0:m1],
+            window=eff_win,
+            scale_mode=scale_mode,
+            eps_floor=eps_floor,
+            ddof=ddof,
+            exclude_current=exclude_current,
+            fallback_rms_on_degenerate=fallback_rms_on_degenerate,
+        )
+        norm_parts.append(np_i)
+        scale_parts.append(sp_i)
+    return torch.cat(norm_parts, dim=0), torch.cat(scale_parts, dim=0)
+
+
+def _run_revin_twostack_triton(
+    x_tm_all: Tensor,
+    v_tm_all: Tensor,
+    *,
+    window: int,
+    scale_mode: ScaleMode,
+    eps_floor: float,
+    ddof: int,
+    exclude_current: bool,
+    fallback_rms_on_degenerate: bool,
+    save_bwd_stats: bool,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+    """Run O(M*T) coalesced [T, M] Van Herk-Gil-Werman Triton Two-Stack Welford/RMS."""
+    t_len, m_tracks = x_tm_all.shape
+    dev = x_tm_all.device
+    win_i = min(int(window), t_len)
+    block_m = 64
+    max_grid_x = 1 << 30
+    ddof_bits = _f64_to_i64_bits(float(ddof))
+    eps_bits = _f64_to_i64_bits(float(eps_floor))
+    out_norm_tm = torch.empty((t_len, m_tracks), dtype=torch.float32, device=dev)
+    out_scale_tm = torch.empty((t_len, m_tracks), dtype=torch.float32, device=dev)
+    bwd_scale64_all = (
+        torch.empty((t_len, m_tracks), dtype=torch.float64, device=dev) if save_bwd_stats else None
+    )
+    bwd_mean64_all = (
+        torch.empty((t_len, m_tracks), dtype=torch.float64, device=dev) if save_bwd_stats else None
+    )
+    bwd_cnt64_all = (
+        torch.empty((t_len, m_tracks), dtype=torch.float64, device=dev) if save_bwd_stats else None
+    )
+    bwd_branch_all = (
+        torch.empty((t_len, m_tracks), dtype=torch.int8, device=dev) if save_bwd_stats else None
+    )
+    need_suffix = win_i < t_len
+    bytes_per_m = t_len * (48 if need_suffix else 24)
+    m_chunk = max(block_m, min(m_tracks, (192 * 1024 * 1024) // max(1, bytes_per_m)))
+    n_tiles = (t_len + win_i - 1) // win_i
+    for m0 in range(0, m_tracks, m_chunk):
+        m1 = min(m_tracks, m0 + m_chunk)
+        mc = m1 - m0
+        chunked = m_chunk < m_tracks
+        xc = x_tm_all[:, m0:m1].contiguous() if chunked else x_tm_all
+        vc = v_tm_all[:, m0:m1].contiguous() if chunked else v_tm_all
+        pre_cnt = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+        pre_mean = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+        pre_m2 = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+        if need_suffix:
+            suf_cnt = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+            suf_mean = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+            suf_m2 = torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+        else:
+            suf_cnt = pre_cnt
+            suf_mean = pre_mean
+            suf_m2 = pre_m2
+        grid_m = (mc + block_m - 1) // block_m
+        presuf_total = grid_m * n_tiles
+        _causal_revin_twostack_presuf_fp64_kernel[(min(presuf_total, max_grid_x),)](
+            xc,
+            vc,
+            pre_cnt,
+            pre_mean,
+            pre_m2,
+            suf_cnt,
+            suf_mean,
+            suf_m2,
+            mc,
+            t_len,
+            win_i,
+            grid_m,
+            presuf_total,
+            NEED_SUFFIX=need_suffix,
+            BLOCK_M=block_m,
+            num_warps=4,
+            num_stages=2,
+        )
+        onc = torch.empty((t_len, mc), dtype=torch.float32, device=dev) if chunked else out_norm_tm
+        osc = torch.empty((t_len, mc), dtype=torch.float32, device=dev) if chunked else out_scale_tm
+        if save_bwd_stats:
+            bs64 = (
+                torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+                if chunked
+                else bwd_scale64_all
+            )
+            bm64 = (
+                torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+                if chunked
+                else bwd_mean64_all
+            )
+            bc64 = (
+                torch.empty((t_len, mc), dtype=torch.float64, device=dev)
+                if chunked
+                else bwd_cnt64_all
+            )
+            bbr = (
+                torch.empty((t_len, mc), dtype=torch.int8, device=dev)
+                if chunked
+                else bwd_branch_all
+            )
+        else:
+            bs64 = pre_cnt
+            bm64 = pre_mean
+            bc64 = pre_m2
+            bbr = vc
+        merge_total = grid_m * t_len
+        _causal_revin_twostack_merge_fp64_kernel[(min(merge_total, max_grid_x),)](
+            xc,
+            vc,
+            pre_cnt,
+            pre_mean,
+            pre_m2,
+            suf_cnt,
+            suf_mean,
+            suf_m2,
+            onc,
+            osc,
+            bs64,
+            bm64,
+            bc64,
+            bbr,
+            mc,
+            t_len,
+            win_i,
+            grid_m,
+            merge_total,
+            ddof_bits,
+            eps_bits,
+            MODE_IS_RMS=(scale_mode == "rms"),
+            EXCLUDE_CURRENT=exclude_current,
+            FALLBACK_RMS=fallback_rms_on_degenerate,
+            SAVE_BWD_STATS=save_bwd_stats,
+            BLOCK_M=block_m,
+            num_warps=4,
+            num_stages=2,
+        )
+        if chunked:
+            out_norm_tm[:, m0:m1] = onc
+            out_scale_tm[:, m0:m1] = osc
+            if (
+                save_bwd_stats
+                and bwd_scale64_all is not None
+                and bwd_mean64_all is not None
+                and bwd_cnt64_all is not None
+                and bwd_branch_all is not None
+            ):
+                bwd_scale64_all[:, m0:m1] = bs64
+                bwd_mean64_all[:, m0:m1] = bm64
+                bwd_cnt64_all[:, m0:m1] = bc64
+                bwd_branch_all[:, m0:m1] = bbr
+    return out_norm_tm, out_scale_tm, bwd_scale64_all, bwd_mean64_all, bwd_cnt64_all, bwd_branch_all
+
+
+def _twostack_reverse_window_sum_fp64(
+    arr_tm: Tensor, *, window: int, exclude_current: bool
+) -> Tensor:
+    """Exact subtraction-free O(M*T) Van Herk-Gil-Werman forward window sum along dim=0.
+
+    For each index ``k in [0, T-1]``, computes ``sum_{t in T_k} arr_tm[t]`` where
+    ``T_k = [k + 1, min(T - 1, k + W)]`` if ``exclude_current`` else ``[k, min(T - 1, k + W - 1)]``
+    using only non-overlapping suffix + prefix additions (zero cross-tile cancellation and strict
+    NaN isolation inside the affected window).
+    """
+    t_len, m_tracks = arr_tm.shape
+    dev = arr_tm.device
+    eff_w = min(int(window), t_len)
+    n_tiles = (t_len + eff_w - 1) // eff_w
+    pad_t = n_tiles * eff_w - t_len
+    if pad_t > 0:
+        padded = torch.cat(
+            [arr_tm, torch.zeros((pad_t, m_tracks), dtype=torch.float64, device=dev)], dim=0
+        )
+    else:
+        padded = arr_tm
+    tiled = padded.reshape(n_tiles, eff_w, m_tracks)
+    pre = tiled.cumsum(dim=1).reshape(n_tiles * eff_w, m_tracks)
+    suf = tiled.flip(1).cumsum(dim=1).flip(1).reshape(n_tiles * eff_w, m_tracks)
+
+    k_idx = torch.arange(t_len, dtype=torch.int64, device=dev)
+    if exclude_current:
+        l_idx = (k_idx + 1).clamp(max=t_len - 1)
+        r_idx = (k_idx + eff_w).clamp(max=t_len - 1)
+        has_win = k_idx < (t_len - 1)
+    else:
+        l_idx = k_idx
+        r_idx = (k_idx + eff_w - 1).clamp(max=t_len - 1)
+        has_win = None
+    same_blk = (l_idx // eff_w) == (r_idx // eff_w)
+    # When same_blk is True, either l_idx % eff_w == 0 (full tile) or r_idx == t_len - 1
+    # (tail tile whose indices >= t_len are zero-padded), so suf[l_idx] is always exact!
+    s_l = suf.index_select(0, l_idx)
+    p_r = pre.index_select(0, r_idx)
+    res = torch.where(same_blk.unsqueeze(-1), s_l, s_l + p_r)
+    if has_win is not None:
+        res = torch.where(has_win.unsqueeze(-1), res, 0.0)
+    return res
+
+
+class _CausalRevInTwoStackFn(torch.autograd.Function):
+    """Exact O(M*T)-memory differentiable Triton Two-Stack Welford/RMS RevIN (V15 #1934)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x_mt: Tensor,
+        v_mt: Tensor,
+        window: int,
+        scale_mode: ScaleMode,
+        eps_floor: float,
+        ddof: int,
+        exclude_current: bool,
+        fallback_rms_on_degenerate: bool,
+    ) -> tuple[Tensor, Tensor]:
+        x_tm = x_mt.detach().t().contiguous()
+        v_tm = v_mt.to(torch.uint8).t().contiguous()
+        on_tm, os_tm, bs64, bm64, bc64, bbr = _run_revin_twostack_triton(
+            x_tm,
+            v_tm,
+            window=window,
+            scale_mode=scale_mode,
+            eps_floor=eps_floor,
+            ddof=ddof,
+            exclude_current=exclude_current,
+            fallback_rms_on_degenerate=fallback_rms_on_degenerate,
+            save_bwd_stats=True,
+        )
+        if bs64 is None or bm64 is None or bc64 is None or bbr is None:
+            raise RuntimeError("Internal error: missing saved backward stats in RevIN Two-Stack")
+        ctx.save_for_backward(x_tm, v_tm, bs64, bm64, bc64, bbr)
+        ctx.window = int(window)
+        ctx.ddof = float(ddof)
+        ctx.exclude_current = bool(exclude_current)
+        return on_tm.t(), os_tm.t()
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_norm_mt: Tensor | None,
+        grad_scale_mt: Tensor | None,
+    ) -> tuple[Tensor | None, None, None, None, None, None, None, None]:
+        x_tm, v_tm, scale64_tm, mean64_tm, cnt64_tm, branch_tm = ctx.saved_tensors
+        assert_strict_ieee_fp32_runtime(x_tm.device)
+        t_len, m_tracks = x_tm.shape
+        dev = x_tm.device
+        if grad_norm_mt is None and grad_scale_mt is None:
+            return None, None, None, None, None, None, None, None
+        if grad_norm_mt is not None and grad_norm_mt.dtype != torch.float32:
+            raise TypeError(
+                f"V15 #1934 precision violation: grad_norm must be FP32, got {grad_norm_mt.dtype}"
+            )
+        if grad_scale_mt is not None and grad_scale_mt.dtype != torch.float32:
+            raise TypeError(
+                f"V15 #1934 precision violation: grad_scale must be FP32, got {grad_scale_mt.dtype}"
+            )
+        v_bool = v_tm != 0
+        x64 = torch.where(v_bool, x_tm.to(torch.float64), 0.0)
+        gy = (
+            torch.where(v_bool, grad_norm_mt.t().to(torch.float64), 0.0)
+            if grad_norm_mt is not None
+            else torch.zeros((t_len, m_tracks), dtype=torch.float64, device=dev)
+        )
+        gs = (
+            torch.where(v_bool, grad_scale_mt.t().to(torch.float64), 0.0)
+            if grad_scale_mt is not None
+            else torch.zeros((t_len, m_tracks), dtype=torch.float64, device=dev)
+        )
+        has_gy = v_bool & (gy != 0.0)
+        has_gs = v_bool & (gs != 0.0)
+        has_g = has_gy | has_gs
+        inv_sc = torch.where(has_g, 1.0 / scale64_tm, 0.0)
+        gx_direct = torch.where(has_gy, gy * inv_sc, 0.0)
+        g_scale = torch.where(has_gs, gs, 0.0) - torch.where(
+            has_gy, gy * (x64 * inv_sc * inv_sc), 0.0
+        )
+        # d(hypot(s, eps))/d(s^2) = 1 / (2 * scale) for s > 0; * (2/denom) -> 1 / (scale * denom)
+        is_std = has_g & (branch_tm == 1)
+        is_rms = has_g & (branch_tm == 2)
+        is_bad = has_g & (branch_tm == 3)
+        denom_std = (cnt64_tm - ctx.ddof).clamp(min=1.0)
+        denom_rms = cnt64_tm.clamp(min=1.0)
+        a_std = torch.where(is_std, g_scale * inv_sc / denom_std, 0.0)
+        a_rms = torch.where(is_rms, g_scale * inv_sc / denom_rms, 0.0)
+        a_tm = torch.where(is_bad, float("nan"), a_std + a_rms)
+        b_tm = torch.where(is_bad, float("nan"), torch.where(is_std, a_std * mean64_tm, 0.0))
+
+        sum_a = _twostack_reverse_window_sum_fp64(
+            a_tm, window=ctx.window, exclude_current=ctx.exclude_current
+        )
+        sum_b = _twostack_reverse_window_sum_fp64(
+            b_tm, window=ctx.window, exclude_current=ctx.exclude_current
+        )
+        x_sum_a = torch.where(sum_a != 0.0, x64 * sum_a, 0.0)
+        gx64 = torch.where(v_bool, gx_direct + x_sum_a - sum_b, 0.0)
+        gx32 = gx64.to(torch.float32).t().contiguous()
+        return gx32, None, None, None, None, None, None, None
 
 
 def scale_only_causal_revin_fp32(
@@ -1361,32 +2161,43 @@ def scale_only_causal_revin_fp32(
             out_scale = torch.full_like(x, float(eps_floor), dtype=torch.float32)
         return (out_norm, out_scale) if return_scale else out_norm
 
-    if (
-        (not needs_grad)
-        and eff_backend == "cuda"
-        and _HAS_TRITON
-        and scale_mode in ("welford", "rms")
-    ):
-        with torch.no_grad():
-            out_norm_mt = torch.empty((m_tracks, t_len), dtype=torch.float32, device=dev)
-            out_scale_mt = torch.empty((m_tracks, t_len), dtype=torch.float32, device=dev)
-            block_m = 64
-            grid = ((m_tracks + block_m - 1) // block_m,)
-            _causal_revin_welford_rms_fp64_kernel[grid](
-                x_mt.contiguous(),
-                v_mt.to(torch.uint8).contiguous(),
-                out_norm_mt,
-                out_scale_mt,
-                m_tracks,
-                t_len,
+    if eff_backend == "cuda" and _HAS_TRITON and scale_mode in ("welford", "rms"):
+        if needs_grad:
+            out_pair = _CausalRevInTwoStackFn.apply(
+                x_mt,
+                v_mt,
                 int(window),
-                _f64_to_i64_bits(float(ddof)),
-                _f64_to_i64_bits(float(eps_floor)),
-                MODE_IS_RMS=(scale_mode == "rms"),
-                EXCLUDE_CURRENT=exclude_current,
-                FALLBACK_RMS=fallback_rms_on_degenerate,
-                BLOCK_M=block_m,
+                scale_mode,
+                float(eps_floor),
+                int(ddof),
+                bool(exclude_current),
+                bool(fallback_rms_on_degenerate),
             )
+            if not (
+                isinstance(out_pair, tuple)
+                and len(out_pair) == 2
+                and isinstance(out_pair[0], Tensor)
+                and isinstance(out_pair[1], Tensor)
+            ):
+                raise RuntimeError("Internal error: _CausalRevInTwoStackFn returned invalid tuple")
+            out_norm_mt, out_scale_mt = out_pair
+        else:
+            with torch.no_grad():
+                x_tm_all = x_mt.t().contiguous()
+                v_tm_all = v_mt.to(torch.uint8).t().contiguous()
+                out_norm_tm, out_scale_tm, _, _, _, _ = _run_revin_twostack_triton(
+                    x_tm_all,
+                    v_tm_all,
+                    window=int(window),
+                    scale_mode=scale_mode,
+                    eps_floor=float(eps_floor),
+                    ddof=int(ddof),
+                    exclude_current=bool(exclude_current),
+                    fallback_rms_on_degenerate=bool(fallback_rms_on_degenerate),
+                    save_bwd_stats=False,
+                )
+                out_norm_mt = out_norm_tm.t()
+                out_scale_mt = out_scale_tm.t()
     elif eff_backend == "cpu" and dev.type != "cpu":
         with torch.set_grad_enabled(needs_grad):
             out_norm_mt, out_scale_mt = _causal_revin_torch_fp64(
@@ -1415,9 +2226,10 @@ def scale_only_causal_revin_fp32(
             )
 
     if check_finite:
-        if not bool(torch.isfinite(out_norm_mt).all().item()) or not bool(
-            torch.isfinite(out_scale_mt).all().item()
-        ):
+        all_fin = torch.stack(
+            [torch.isfinite(out_norm_mt).all(), torch.isfinite(out_scale_mt).all()]
+        ).all()
+        if not bool(all_fin.item()):
             raise ValueError(
                 "scale_only_causal_revin_fp32 overflowed IEEE FP32 finite range "
                 "(increase eps_floor or rescale inputs)"
@@ -1456,11 +2268,13 @@ def scale_only_revin_denorm_fp32(
     eff_valid = torch.ones(y_norm.shape, dtype=torch.bool, device=dev)
     if valid_mask is not None:
         vm = _broadcast_mask_to_shape(valid_mask, tuple(y_norm.shape), "valid_mask", is_era=False)
-        assert vm is not None
+        if vm is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & vm
     if era_tag is not None:
         em = _broadcast_mask_to_shape(era_tag, tuple(y_norm.shape), "era_tag", is_era=True)
-        assert em is not None
+        if em is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & em
 
     if check_finite:
@@ -1532,6 +2346,10 @@ def scale_only_causal_revin_fp64_reference(
             w_start = max(0, w_end - window)
             vals = [float(x_np[m, k]) for k in range(w_start, w_end) if v_np[m, k]]
             cnt = len(vals)
+            if any(not math.isfinite(val) for val in vals):
+                out_scale[m, t] = float("nan")
+                out_norm[m, t] = float("nan")
+                continue
             mean = 0.0
             m2 = 0.0
             for idx, val in enumerate(vals, start=1):
@@ -1665,7 +2483,7 @@ def _qis_shrink_eigenvalues_tensor_fp64(
 
     if use_triton and _HAS_TRITON and dev.type == "cuda":
         delta_pos = torch.empty(n_pos, dtype=torch.float64, device=dev)
-        block_i = 32
+        block_i = 16
         block_j = 64
         grid = ((n_pos + block_i - 1) // block_i,)
         _qis_hilbert_shrink_fp64_kernel[grid](
@@ -1677,6 +2495,8 @@ def _qis_shrink_eigenvalues_tensor_fp64(
             P_LE_N=(p <= n_eff),
             BLOCK_I=block_i,
             BLOCK_J=block_j,
+            num_warps=4,
+            num_stages=2,
         )
     else:
         # Scale-free pairwise ratios alpha_i = min(l_i, l_j) / l_i, alpha_j = min(l_i, l_j) / l_j
@@ -2584,11 +3404,13 @@ def _prepare_factor_targets_inputs(
         vm = _broadcast_mask_to_shape(
             valid_mask, tuple(raw_returns.shape), "valid_mask", is_era=False
         )
-        assert vm is not None
+        if vm is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & (vm if is_3d else vm.unsqueeze(0))
     if era_tag is not None:
         em = _broadcast_mask_to_shape(era_tag, tuple(raw_returns.shape), "era_tag", is_era=True)
-        assert em is not None
+        if em is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & (em if is_3d else em.unsqueeze(0))
 
     if fm8_partition_id is not None:
@@ -3244,11 +4066,11 @@ class _ExactConv19QFn(torch.autograd.Function):
             is_zero_f = sigma_f <= (1e-15 * span).clamp(min=0.0)
 
             if use_triton_cuda and _HAS_TRITON and dev.type == "cuda":
-                taus, omega, _ = _get_19q_constants(dev)
+                taus, omega, z_grid = _get_19q_constants(dev)
                 x_c = torch.empty(
                     (r_total, NUM_CANONICAL_QUANTILES), dtype=torch.float64, device=dev
                 )
-                block_r = 16
+                block_r = 8
                 grid = ((r_total + block_r - 1) // block_r,)
                 _reconstruct_19q_exact_conv_fp64_kernel[grid](
                     q_clean.contiguous(),
@@ -3256,11 +4078,14 @@ class _ExactConv19QFn(torch.autograd.Function):
                     valid_r.to(torch.uint8).contiguous(),
                     taus,
                     omega,
+                    z_grid,
                     x_c,
                     r_total,
                     _f64_to_i64_bits(_INV_SQRT2_FP64),
                     _f64_to_i64_bits(_INV_SQRT2PI_FP64),
                     BLOCK_R=block_r,
+                    num_warps=4,
+                    num_stages=2,
                 )
             elif run_on_cpu and dev.type != "cpu":
                 x_c_cpu, _, _ = _solve_19q_exact_conv_centered_torch_fp64(
@@ -3411,17 +4236,20 @@ def _prepare_reconstruct_19q_inputs(
     eff_valid = torch.ones(lead_shape, dtype=torch.bool, device=dev)
     if valid_mask is not None:
         vm = _broadcast_mask_to_shape(valid_mask, lead_shape, "valid_mask", is_era=False)
-        assert vm is not None
+        if vm is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & vm
     if era_tag is not None:
         em = _broadcast_mask_to_shape(era_tag, lead_shape, "era_tag", is_era=True)
-        assert em is not None
+        if em is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & em
     if fm8_partition_id is not None:
         fm8_m = _broadcast_mask_to_shape(
             fm8_partition_id, lead_shape, "fm8_partition_id", is_era=True
         )
-        assert fm8_m is not None
+        if fm8_m is None:
+            raise RuntimeError("Internal error: _broadcast_mask_to_shape returned None")
         eff_valid = eff_valid & fm8_m
 
     r_total = 1
@@ -3522,7 +4350,10 @@ def reconstruct_total_19q_from_idio_fp64(
             bool(eff_backend == "cuda" and _HAS_TRITON and dev.type == "cuda"),
             bool(run_on_cpu),
         )
-        assert isinstance(out_raw, Tensor)
+        if not isinstance(out_raw, Tensor):
+            raise RuntimeError(
+                f"Internal error: _ExactConv19QFn returned {type(out_raw).__name__}, need Tensor"
+            )
         out_r19 = torch.cummax(out_raw, dim=-1).values
         out_r19 = torch.where(valid_r.unsqueeze(-1), out_r19, 0.0) + 0.0
     elif run_on_cpu:

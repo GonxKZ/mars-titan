@@ -4795,6 +4795,51 @@ class V15EffectiveInfoAutoSizer:
         vram_gb = round((1.5 + param_opt_gb + act_gb) * frag + buf_gb, 3)
         return params, vram_gb
 
+    @staticmethod
+    def _estimate_fp32_params_and_vram_exact(
+        *,
+        width: int,
+        depth: int,
+        experts: int,
+        phys_dim: int,
+        n_assets: int,
+        grad_ckpt: bool,
+        zero_copy: bool,
+    ) -> tuple[int, Fraction, float]:
+        """Exact rational IEEE FP32 ``(params, exact_vram_gib, ceil_vram_gb)`` (16 B/param)."""
+        ckpt_b = _require_strict_bool(grad_ckpt, "grad_ckpt")
+        zc_b = _require_strict_bool(zero_copy, "zero_copy")
+        p_i = max(1, int(phys_dim))
+        n_i = max(1, int(n_assets))
+        params = (12 * depth + 4 * experts) * (width * width) + 6 * p_i * width + 2_000_000
+        gib = 1024**3
+        # Strict IEEE FP32 (#1934): param + grad + AdamW (m, v) = 16 bytes/param
+        param_opt_gib = Fraction(16 * params, gib)
+        act_bytes = n_i * width * depth * 120 * 4 + n_i * p_i * 16 * 4
+        act_gib = Fraction(act_bytes, gib) * (Fraction(547, 1000) if ckpt_b else Fraction(1, 1))
+        frag = Fraction(6, 5) if width >= 768 else Fraction(21, 20)
+        buf_gib = (
+            Fraction(1, 50) if zc_b else min(Fraction(39, 2), Fraction(n_i * p_i * 1200 * 4, gib))
+        )
+        exact_vram_gib = (Fraction(3, 2) + param_opt_gib + act_gib) * frag + buf_gib
+        try:
+            if exact_vram_gib <= Fraction(10**304, 1):
+                milli = math.ceil(exact_vram_gib * 1000)
+                ceil_vram_gb = milli / 1000.0
+                if math.isfinite(ceil_vram_gb) and Fraction(ceil_vram_gb) < exact_vram_gib:
+                    cand = (milli + 1) / 1000.0
+                    if math.isfinite(cand) and Fraction(cand) >= exact_vram_gib:
+                        ceil_vram_gb = cand
+            else:
+                # Above 1e304 GiB, 1 FP64 ULP >> 0.001; convert directly so [1.8e305, DBL_MAX]
+                # never overflows prematurely on `* 1000`.
+                ceil_vram_gb = float(exact_vram_gib)
+            while math.isfinite(ceil_vram_gb) and Fraction(ceil_vram_gb) < exact_vram_gib:
+                ceil_vram_gb = math.nextafter(ceil_vram_gb, math.inf)
+        except OverflowError:
+            ceil_vram_gb = math.inf
+        return params, exact_vram_gib, ceil_vram_gb
+
     def size_family(
         self,
         family_id: str,
@@ -4804,9 +4849,11 @@ class V15EffectiveInfoAutoSizer:
         n_assets_peak: int = 4213,
         phys_dim: int = 253,
         precision_policy: str = "strict_ieee_fp32",
+        allow_ultra_wide_4096: bool = False,
     ) -> FamilyAutoSizePlan:
         """Size ONE canonical family (`F1`-`F5` ONLY) strictly from `N_eff` & hardware profile."""
         _assert_strict_ieee_fp32_policy(precision_policy)
+        allow_4096 = _require_strict_bool(allow_ultra_wide_4096, "allow_ultra_wide_4096")
         fid = _assert_canonical_family(family_id)
         n_assets_i = _require_strict_int(n_assets_peak, "n_assets_peak", min_value=1)
         phys_dim_i = _require_strict_int(phys_dim, "phys_dim", min_value=1)
@@ -4870,6 +4917,13 @@ class V15EffectiveInfoAutoSizer:
             (1792, d_max),
             (2048, d_max),
         )
+        if allow_4096:
+            capacity_ladder = capacity_ladder + (
+                (2560, d_max),
+                (3072, d_max),
+                (3584, d_max),
+                (4096, d_max),
+            )
         # Deduplicate adjacent identical (width, depth) rungs while preserving strict order
         dedup_ladder: list[tuple[int, int]] = []
         for rung in capacity_ladder:
@@ -4879,7 +4933,23 @@ class V15EffectiveInfoAutoSizer:
         # Pick highest rung whose param_budget fits target_params AND whose FP32 VRAM fits cap
         is_gb10 = hw.arch == "sm_121"
 
-        def _eval_rung(w_try: int, d_try: int) -> tuple[int, float, bool, bool]:
+        usable_cap_frac = Fraction(usable_cap)
+
+        def _eval_rung(w_try: int, d_try: int) -> tuple[int, float, bool, bool, bool]:
+            if w_try > 2048:
+                # Ultra-wide rungs always use selective checkpointing & zero-copy streaming and
+                # enforce an exact upward-rounded Fraction IEEE FP32 (16 B/param) VRAM proof.
+                p_exact, v_exact_frac, v_ceil = self._estimate_fp32_params_and_vram_exact(
+                    width=w_try,
+                    depth=d_try,
+                    experts=experts,
+                    phys_dim=phys_dim_i,
+                    n_assets=n_assets_i,
+                    grad_ckpt=True,
+                    zero_copy=True,
+                )
+                fits_vram = (v_exact_frac <= usable_cap_frac) and (v_ceil <= usable_cap)
+                return p_exact, v_ceil, True, True, fits_vram
             _, raw_v = self._estimate_fp32_params_and_vram(
                 width=w_try,
                 depth=d_try,
@@ -4900,10 +4970,10 @@ class V15EffectiveInfoAutoSizer:
                 grad_ckpt=use_ckpt,
                 zero_copy=use_zc,
             )
-            return p_try, v_try, use_ckpt, use_zc
+            return p_try, v_try, use_ckpt, use_zc, (v_try <= usable_cap)
 
         final_w, depth = dedup_ladder[0]
-        final_params, final_vram, final_ckpt, final_zc = _eval_rung(final_w, depth)
+        final_params, final_vram, final_ckpt, final_zc, _ = _eval_rung(final_w, depth)
         if final_vram > usable_cap:
             # Retry rung 0 with full memory-saving flags before failing closed!
             final_params, final_vram = self._estimate_fp32_params_and_vram(
@@ -4923,8 +4993,8 @@ class V15EffectiveInfoAutoSizer:
                 f"(n_assets_peak={n_assets_i}, phys_dim={phys_dim_i})"
             )
         for w_try, d_try in dedup_ladder[1:]:
-            p_try, v_try, use_ckpt, use_zc = _eval_rung(w_try, d_try)
-            if float(p_try) <= target_params * 1.15 and v_try <= usable_cap:
+            p_try, v_try, use_ckpt, use_zc, fits_vram = _eval_rung(w_try, d_try)
+            if float(p_try) <= target_params * 1.15 and fits_vram:
                 final_w, depth = w_try, d_try
                 final_params, final_vram, final_ckpt, final_zc = p_try, v_try, use_ckpt, use_zc
             else:
@@ -4990,8 +5060,10 @@ class V15EffectiveInfoAutoSizer:
         hardware: str | HardwareProfileRecord = "local",
         n_assets_peak: int = 4213,
         phys_dim: int = 253,
+        allow_ultra_wide_4096: bool = False,
     ) -> dict[str, FamilyAutoSizePlan]:
         """Automatically size ALL 5 canonical families (`F1`-`F5` ONLY)."""
+        allow_4096 = _require_strict_bool(allow_ultra_wide_4096, "allow_ultra_wide_4096")
         return {
             fid: self.size_family(
                 fid,
@@ -4999,6 +5071,7 @@ class V15EffectiveInfoAutoSizer:
                 hardware=hardware,
                 n_assets_peak=n_assets_peak,
                 phys_dim=phys_dim,
+                allow_ultra_wide_4096=allow_4096,
             )
             for fid in CANONICAL_FIVE_FAMILIES
         }

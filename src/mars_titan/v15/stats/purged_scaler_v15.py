@@ -22,7 +22,7 @@ import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import stats
@@ -350,6 +350,108 @@ def build_single_market_purged_split(
     )
 
 
+_PRESENCE_MAX_SEQ_DEPTH: int = 2
+
+
+def _check_presence_seq_elems(root: object) -> None:
+    """Iteratively validate exact `list`/`tuple` `presence_i8` (no subclasses, cycles, >2D)."""
+    seen: set[int] = set()
+    stack: list[tuple[object, int, bool]] = [(root, 0, False)]
+    while stack:
+        obj, depth, is_exit = stack.pop()
+        if is_exit:
+            seen.discard(id(obj))
+            continue
+        if isinstance(obj, np.ma.MaskedArray):
+            raise TypeError("presence_i8 must not be a numpy MaskedArray")
+        obj_t = type(obj)
+        if obj_t in (list, tuple):
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError(
+                    "CYCLIC_CONTAINER_FORBIDDEN: cyclic sequence passed as presence_i8"
+                )
+            if depth >= _PRESENCE_MAX_SEQ_DEPTH:
+                raise ValueError(
+                    "INVALID_ERA_TAG_MASK: presence_i8 sequence nesting exceeds 2D "
+                    f"(depth > {_PRESENCE_MAX_SEQ_DEPTH})"
+                )
+            seen.add(oid)
+            stack.append((obj, depth, True))
+            for elem in reversed(obj):  # type: ignore[arg-type]
+                stack.append((elem, depth + 1, False))
+            continue
+        if isinstance(obj, (list, tuple)):
+            raise TypeError(
+                f"presence_i8 must use exact list/tuple (no subclass), got {obj_t.__name__}"
+            )
+        if obj_t in (np.ndarray, np.memmap):
+            if obj.dtype.kind != "i":  # type: ignore[union-attr]
+                raise TypeError(
+                    f"presence_i8 must have signed integer dtype (kind=='i'), got {obj.dtype}"  # type: ignore[union-attr]
+                )
+            continue
+        if isinstance(obj, np.ndarray):
+            raise TypeError(
+                f"presence_i8 must be plain ndarray/memmap (no subclass), got {obj_t.__name__}"
+            )
+        if isinstance(obj, (bool, np.bool_)):
+            raise TypeError("presence_i8 elements must be signed integers, not bool")
+        if isinstance(obj, np.generic):
+            if obj.dtype.kind != "i":
+                raise TypeError(
+                    f"presence_i8 elements must be signed integers (kind=='i'), got {obj.dtype}"
+                )
+            continue
+        if obj_t is not int:
+            raise TypeError(
+                f"presence_i8 elements must be exact signed integers, got {obj_t.__name__}"
+            )
+
+
+def _validate_presence_i8(presence_i8: object, n_rows: int, n_feat: int) -> np.ndarray:
+    """Strictly validate ``presence_i8`` signed int ``{-1, 0, +1}`` without wraparound cast."""
+    if isinstance(presence_i8, np.ma.MaskedArray):
+        raise TypeError("presence_i8 must not be a numpy MaskedArray")
+    pres_t = type(presence_i8)
+    if pres_t in (np.ndarray, np.memmap):
+        raw = presence_i8  # type: ignore[assignment]
+    elif isinstance(presence_i8, np.ndarray):
+        raise TypeError(
+            f"presence_i8 must be plain ndarray/memmap (no subclass), got {pres_t.__name__}"
+        )
+    elif pres_t in (list, tuple):
+        _check_presence_seq_elems(presence_i8)
+        try:
+            raw = np.asarray(presence_i8)
+        except ValueError as exc:
+            raise ValueError(f"presence_i8 ragged sequence invalid: {exc}") from exc
+    elif isinstance(presence_i8, (list, tuple)):
+        raise TypeError(
+            f"presence_i8 must use exact list/tuple (no subclass), got {pres_t.__name__}"
+        )
+    else:
+        raise TypeError(
+            "presence_i8 must be a signed integer numpy ndarray (or list/tuple of exact ints), "
+            f"got {pres_t.__name__}"
+        )
+    if raw.dtype.kind != "i":
+        raise TypeError(
+            "presence_i8 must have signed integer dtype (kind=='i', no bool/uint/float/timedelta), "
+            f"got {raw.dtype}"
+        )
+    if raw.ndim == 1:
+        if raw.shape[0] != n_rows:
+            raise ValueError(f"presence_i8 length {raw.shape[0]} != {n_rows}")
+    elif raw.shape != (n_rows, n_feat):
+        raise ValueError(f"Invalid presence_i8 shape {raw.shape} for X shape {(n_rows, n_feat)}")
+    if raw.size > 0 and bool(np.any((raw < -1) | (raw > 1))):
+        raise ValueError(
+            "INVALID_ERA_TAG_MASK: presence_i8 must hold strictly tri-state values in {-1, 0, +1}"
+        )
+    return raw.astype(np.int8, copy=False)
+
+
 def _validate_purge_embargo(
     *,
     max_horizon_sessions: int,
@@ -417,6 +519,9 @@ class PurgedScalerV15:
         clip_limit: float = 8.0,
         carry_active_eps: float = 1e-3,
         min_active_samples: int = 32,
+        zero_train_coverage_policy: Literal["gate_era_absent", "legacy_identity"] = (
+            "gate_era_absent"
+        ),
         event_channels: tuple[int, ...] | None = None,
         macro_channels: tuple[int, ...] | None = None,
         carry_channels: tuple[int, ...] | None = None,
@@ -440,6 +545,14 @@ class PurgedScalerV15:
             raise ValueError(f"carry_active_eps must be finite and >= 0, got {carry_active_eps}")
         if min_active_samples < 2:
             raise ValueError(f"min_active_samples must be >= 2, got {min_active_samples}")
+        if type(zero_train_coverage_policy) is not str or zero_train_coverage_policy not in (
+            "gate_era_absent",
+            "legacy_identity",
+        ):
+            raise ValueError(
+                "zero_train_coverage_policy must be 'gate_era_absent' or 'legacy_identity', "
+                f"got {zero_train_coverage_policy!r}"
+            )
 
         self.market_id = int(market_id)
         self.max_horizon_sessions = int(max_horizon_sessions)
@@ -452,6 +565,9 @@ class PurgedScalerV15:
         self.clip_limit = float(clip_limit)
         self.carry_active_eps = float(carry_active_eps)
         self.min_active_samples = int(min_active_samples)
+        self.zero_train_coverage_policy: Literal["gate_era_absent", "legacy_identity"] = (
+            zero_train_coverage_policy
+        )
         self.event_channels = event_channels
         self.macro_channels = macro_channels
         self.carry_channels = carry_channels
@@ -467,6 +583,7 @@ class PurgedScalerV15:
         self.scale_: np.ndarray | None = None
         self.channel_status_: list[str] = []
         self.active_counts_: np.ndarray | None = None
+        self.untrained_channel_mask_: np.ndarray | None = None
         self.retained_train_sessions_: np.ndarray | None = None
         self.retained_train_days_sha256_: str = ""
         self.val_start_session_: int | None = None
@@ -498,15 +615,8 @@ class PurgedScalerV15:
         finite_ok = np.isfinite(x)
 
         if presence_i8 is not None:
-            pres = np.asarray(presence_i8, dtype=np.int8)
-            if pres.ndim == 1:
-                if pres.shape[0] != n_rows:
-                    raise ValueError(f"presence_i8 length {pres.shape[0]} != {n_rows}")
-                pres_ok = (pres >= 0)[:, None]
-            elif pres.shape == (n_rows, n_feat):
-                pres_ok = pres >= 0
-            else:
-                raise ValueError(f"Invalid presence_i8 shape {pres.shape} for X shape {x.shape}")
+            pres = _validate_presence_i8(presence_i8, n_rows, n_feat)
+            pres_ok = (pres >= 0)[:, None] if pres.ndim == 1 else (pres >= 0)
             finite_ok = finite_ok & pres_ok
 
         if mask is None:
@@ -877,6 +987,7 @@ class PurgedScalerV15:
         self.scale_ = scales
         self.channel_status_ = statuses
         self.active_counts_ = counts
+        self.untrained_channel_mask_ = (counts < self.min_active_samples).astype(np.bool_)
         self.retained_train_sessions_ = actual_retained_sessions
         self.retained_train_days_sha256_ = retained_sha
         self.val_start_session_ = int(val_start_session)
@@ -898,6 +1009,15 @@ class PurgedScalerV15:
             raise ValueError(f"Expected [N, {self.n_features}], got {arr.shape}")
 
         active_mat = self._active_matrix_for_mask(arr, mask, presence_i8)
+        # C4-DATA-P1-2 (CARBON-XSEAM-P1-4): Quarantine zero/sub-threshold train-coverage columns
+        # (active_counts_[c] < min_active_samples) to exact 0.0 OOS so untrained weights never
+        # detonate when a truncated series (e.g. BAMLH0A3HYC 17 Dec-2023 rows) activates in D_ev!
+        if (
+            self.zero_train_coverage_policy == "gate_era_absent"
+            and self.untrained_channel_mask_ is not None
+            and bool(np.any(self.untrained_channel_mask_))
+        ):
+            active_mat = active_mat & (~self.untrained_channel_mask_[None, :])
         c_row = self.center_[None, :]
         s_row = self.scale_[None, :]
         safe_x = np.where(active_mat, arr, c_row)
@@ -935,6 +1055,36 @@ class PurgedScalerV15:
         arr = np.asarray(x, dtype=np.float64)
         _, z_clipped, _ = self._transform_raw_and_clipped(arr, mask=mask, presence_i8=presence_i8)
         return z_clipped
+
+    def transform_with_presence(
+        self,
+        x: np.ndarray,
+        *,
+        mask: np.ndarray | None = None,
+        presence_i8: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(z_clipped, out_presence_i8)``; untrained cols -> ``ERA_ABSENT (-1)``."""
+        arr = np.asarray(x, dtype=np.float64)
+        _, z_clipped, active_mat = self._transform_raw_and_clipped(
+            arr, mask=mask, presence_i8=presence_i8
+        )
+        n_rows, n_feat = arr.shape
+        if presence_i8 is not None:
+            pres = _validate_presence_i8(presence_i8, n_rows, n_feat)
+            if pres.ndim == 1:
+                out_pres = np.broadcast_to(pres[:, None], (n_rows, n_feat)).copy()
+            else:
+                out_pres = pres.copy()
+            out_pres = np.where(active_mat, out_pres, np.int8(-1))
+        else:
+            out_pres = np.where(active_mat, np.int8(1), np.int8(-1))
+        if (
+            self.zero_train_coverage_policy == "gate_era_absent"
+            and self.untrained_channel_mask_ is not None
+            and bool(np.any(self.untrained_channel_mask_))
+        ):
+            out_pres[:, self.untrained_channel_mask_] = np.int8(-1)
+        return z_clipped, out_pres
 
     def inverse_transform(self, z: np.ndarray) -> np.ndarray:
         """Exact inverse ``c_0 + s_0 * sinh(z)`` for unclipped active coordinates."""
@@ -1219,6 +1369,12 @@ class PurgedScalerV15:
             "clip_limit": self.clip_limit,
             "carry_active_eps": self.carry_active_eps,
             "min_active_samples": self.min_active_samples,
+            "zero_train_coverage_policy": self.zero_train_coverage_policy,
+            "untrained_channel_mask": (
+                self.untrained_channel_mask_.tolist()
+                if self.untrained_channel_mask_ is not None
+                else [False] * self.n_features
+            ),
             "val_start_session": self.val_start_session_,
             "n_retained_train_sessions": int(self.retained_train_sessions_.size),
             "retained_train_days_sha256": self.retained_train_days_sha256_,

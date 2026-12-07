@@ -2978,8 +2978,18 @@ def test_pass4_carbon_xseam_p0_1_horizon_resolution_10h_and_12h() -> None:
         eng_def.step(x, y_simp, fm8, dec, mat, horizon_index=_SubStr("H_O2O"))
     with pytest.raises(ValueError, match="not found"):
         eng_def.step(x, y_simp, fm8, dec, mat, horizon_index="H_NONEXISTENT")
+    # OPEN-MINOR-P2-A: HorizonId.H_7D (alias H_1W) resolves cleanly to slot 8 ('H_1W') on 12H!
+    r_h7d = eng_def.step(x, y_simp, fm8, dec, mat, horizon_index=HorizonId.H_7D)
+    r_slot8 = eng_def.step(x, y_simp, fm8, dec, mat, horizon_index=8)
+    assert head12.horizon_names[8] == "H_1W", (
+        f"Expected slot 8 == 'H_1W', got {head12.horizon_names[8]!r}"
+    )
+    assert r_h7d.crps_mix_loss == r_slot8.crps_mix_loss, (
+        f"H_7D slot-8 mismatch on 12H: {r_h7d.crps_mix_loss} != {r_slot8.crps_mix_loss}"
+    )
+    # Genuinely absent 12H-only horizon fails closed on 10H reduced head
     with pytest.raises(ValueError, match="not found"):
-        eng_def.step(x, y_simp, fm8, dec, mat, horizon_index=HorizonId.H_7D)
+        eng10.step(x, y_simp, fm8, dec, mat, horizon_index=HorizonId.H_1MIN)
     head_no_o2o = UnifiedHorizonHead(UnifiedHorizonHeadConfig(hidden_dim=16, n_horizons=10))
     head_no_o2o.horizon_names = tuple(
         "H_30M" if nm == "H_O2O" else nm for nm in head_no_o2o.horizon_names

@@ -19,6 +19,7 @@ Soporta:
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import fields
 
@@ -65,6 +66,147 @@ from .neuro_brain_sota import (
 )
 from .neuromod_memory import _ASSET_ID_SENTINEL, DualAxisTitansMemory, NeuromodulatedTitansMemory
 from .tfm_catalog import TFM_VARIANT_ALIASES, TFM_VARIANT_CATALOG
+
+
+class _FM8BoundHeadProxy(nn.Module):
+    """Single-pass zero-sync `nn.Module` wrapper binding `fm8_partition_ids` on head calls.
+
+    Delegates lifecycle, device/dtype (`_apply`), `train`/`eval`, `state_dict`/`load_state_dict`,
+    and parameter/buffer/module traversal to the wrapped head without adding duplicate `_modules`
+    keys when used transiently inside `MMARRSTitan.forward_session`.
+    """
+
+    def __init__(self, head: MultiHorizonGranularHead, fm8_ids: torch.Tensor) -> None:
+        super().__init__()
+        object.__setattr__(self, "_head", head)
+        object.__setattr__(self, "_fm8_ids", fm8_ids)
+        self.training = bool(head.training)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        *,
+        exposures: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        pids = self._fm8_ids if fm8_partition_ids is None else fm8_partition_ids
+        return self._head(
+            h,
+            exposures=exposures,
+            fm8_partition_ids=pids,
+            single_part_legacy_parity=True,
+        )
+
+    def train(self, mode: bool = True) -> _FM8BoundHeadProxy:
+        if not isinstance(mode, bool):
+            raise ValueError("training mode is expected to be boolean")
+        self.training = mode
+        self._head.train(mode)
+        return self
+
+    def _apply(self, fn, recurse: bool = True) -> _FM8BoundHeadProxy:  # type: ignore[override]
+        if recurse:
+            self._head._apply(fn, recurse=True)
+        fm8_ids = object.__getattribute__(self, "_fm8_ids")
+        probe = fn(torch.empty(0, device=fm8_ids.device, dtype=torch.float32))
+        if isinstance(probe, torch.Tensor) and probe.device != fm8_ids.device:
+            object.__setattr__(self, "_fm8_ids", fm8_ids.to(device=probe.device))
+        return self
+
+    def apply(self, fn) -> _FM8BoundHeadProxy:  # type: ignore[override]
+        self._head.apply(fn)
+        fn(self)
+        return self
+
+    def named_children(self):  # type: ignore[override]
+        return self._head.named_children()
+
+    def state_dict(self, *args: object, **kwargs: object) -> dict[str, torch.Tensor]:  # type: ignore[override]
+        return self._head.state_dict(*args, **kwargs)  # type: ignore[no-any-return,arg-type]
+
+    def load_state_dict(  # type: ignore[override]
+        self,
+        state_dict: dict[str, torch.Tensor],
+        strict: bool = True,
+        assign: bool = False,
+    ):
+        return self._head.load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _load_from_state_dict(  # type: ignore[override]
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        sub_sd: dict[str, torch.Tensor] = {}
+        plen = len(prefix)
+        for k in list(state_dict.keys()):
+            if k.startswith(prefix):
+                sub_sd[k[plen:]] = state_dict.pop(k)
+        assign = bool(local_metadata.get("assign_to_params_buffers", False))
+        incompatible = self._head.load_state_dict(sub_sd, strict=False, assign=assign)
+        for mk in incompatible.missing_keys:
+            missing_keys.append(prefix + mk)
+        for uk in incompatible.unexpected_keys:
+            unexpected_keys.append(prefix + uk)
+
+    def parameters(self, recurse: bool = True):  # type: ignore[override]
+        return self._head.parameters(recurse=recurse)
+
+    def named_parameters(  # type: ignore[override]
+        self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True
+    ):
+        return self._head.named_parameters(
+            prefix=prefix, recurse=recurse, remove_duplicate=remove_duplicate
+        )
+
+    def buffers(self, recurse: bool = True):  # type: ignore[override]
+        return self._head.buffers(recurse=recurse)
+
+    def named_buffers(  # type: ignore[override]
+        self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True
+    ):
+        return self._head.named_buffers(
+            prefix=prefix, recurse=recurse, remove_duplicate=remove_duplicate
+        )
+
+    def named_modules(  # type: ignore[override]
+        self,
+        memo: set[nn.Module] | None = None,
+        prefix: str = "",
+        remove_duplicate: bool = True,
+    ):
+        if memo is None:
+            memo = set()
+        if self not in memo:
+            if remove_duplicate:
+                memo.add(self)
+            if self._head not in memo:
+                yield from self._head.named_modules(
+                    memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
+                )
+            else:
+                yield prefix, self
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        try:
+            head = object.__getattribute__(self, "_head")
+        except AttributeError as exc:
+            raise AttributeError(name) from exc
+        return getattr(head, name)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _FM8BoundHeadProxy:
+        return _FM8BoundHeadProxy(copy.deepcopy(self._head, memo), self._fm8_ids.clone())
+
+    def __reduce__(self) -> tuple[object, tuple[object, object]]:
+        return (_FM8BoundHeadProxy, (self._head, self._fm8_ids))
+
 
 # Mapeo de los IDs canónicos de Familia 3 en `tfm_catalog.py` a `VARIATION_REGISTRY`
 _CATALOG_TO_MMARRS_VARIATION: dict[str, str] = {
@@ -877,6 +1019,9 @@ class MMARRSTitan(nn.Module):
                         v15_extra_kw["v15_context"] = with_v15_context_fm8(v15_context, v15_fm8_ids)
                     elif v15_context is not None:
                         v15_extra_kw["v15_context"] = v15_context
+            head_eff: object = (
+                _FM8BoundHeadProxy(self.head, v15_fm8_ids) if v15_fm8_ids is not None else self.head
+            )
             if c.cognitive_use_context_engineer:
                 h_acc, step_hiddens, cog_diag = self.cognitive_core(
                     None,
@@ -890,7 +1035,7 @@ class MMARRSTitan(nn.Module):
                     rmt_loadings=rmt_loadings,
                     hrr_memory=self.hrr_hopfield,
                     hypergraph=self.hypergraph,
-                    head=self.head,
+                    head=head_eff,  # type: ignore[arg-type]
                     w_prev=w_prev_core,
                     regime_key=reg_key_cog,
                     ood_energy=ood_energy,
@@ -908,7 +1053,7 @@ class MMARRSTitan(nn.Module):
                     rmt_loadings=rmt_loadings,
                     hrr_memory=self.hrr_hopfield,
                     hypergraph=self.hypergraph,
-                    head=self.head,
+                    head=head_eff,  # type: ignore[arg-type]
                     w_prev=w_prev_core,
                     regime_key=reg_key_cog,
                     ood_energy=ood_energy,
@@ -925,7 +1070,7 @@ class MMARRSTitan(nn.Module):
                 bridge_out = self.recursive_core(
                     h_final,
                     ctx,
-                    head=self.head,
+                    head=head_eff,  # type: ignore[arg-type]
                     verifier=self.verifier,
                     exposures=exposures,
                     ood_energy=ood_energy,
@@ -943,9 +1088,9 @@ class MMARRSTitan(nn.Module):
                 step_outputs = (
                     list(step_preds)
                     if isinstance(step_preds, list) and len(step_preds) > 0
-                    else [self.head(hk, exposures=exposures) for hk in step_hiddens]
+                    else [head_eff(hk, exposures=exposures) for hk in step_hiddens]  # type: ignore[operator]
                 )
-                pred = self.head(h_final, exposures=exposures)
+                pred = head_eff(h_final, exposures=exposures)  # type: ignore[operator]
                 final_hidden = h_final
                 energy = self.verifier(
                     pred,
@@ -1010,10 +1155,15 @@ class MMARRSTitan(nn.Module):
                             )
                         elif v15_context is not None:
                             v15_loop_kw["v15_context"] = v15_context
+                head_eff_l: object = (
+                    _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+                    if v15_fm8_ids is not None
+                    else self.head
+                )
                 loop_out = self.recursive_core(
                     x0,
                     ctx,
-                    head=self.head,
+                    head=head_eff_l,  # type: ignore[arg-type]
                     verifier=self.verifier,
                     exposures=exposures,
                     rmt_loadings=rmt_loadings,
@@ -1054,10 +1204,15 @@ class MMARRSTitan(nn.Module):
                         preserve_phase_norm=False,
                         strict_fp32=True,
                     )
+                head_eff_r: object = (
+                    _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+                    if v15_fm8_ids is not None
+                    else self.head
+                )
                 loop_out = self.recursive_core(
                     x0_loop,
                     ctx,
-                    head=self.head,
+                    head=head_eff_r,  # type: ignore[arg-type]
                     verifier=self.verifier,
                     exposures=exposures,
                     ood_energy=ood_energy,

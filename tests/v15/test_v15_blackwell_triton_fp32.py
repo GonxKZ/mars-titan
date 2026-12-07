@@ -1170,7 +1170,7 @@ def test_f2_so2_extreme_scales_1e30_origin_fd_and_nan_fail_closed(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=12, derandomize=True, deadline=None)
+@settings(max_examples=12, derandomize=True, database=None, deadline=None)
 @given(
     seq_len=st.integers(min_value=2, max_value=35),
     head_dim=st.integers(min_value=4, max_value=32),
@@ -1198,7 +1198,7 @@ def test_prop_tssa_causality_and_fp64_parity(seq_len: int, head_dim: int, seed: 
         _assert_close_fp64_oracle(o1, ref_cpu, rtol=1e-5, atol=1e-5, label=f"prop.tssa[{be}]")
 
 
-@settings(max_examples=12, derandomize=True, deadline=None)
+@settings(max_examples=12, derandomize=True, database=None, deadline=None)
 @given(
     n_assets=st.integers(min_value=2, max_value=35),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -1225,7 +1225,7 @@ def test_prop_csssa_fm8_isolation(n_assets: int, seed: int) -> None:
         assert float((o1[:, :, m0, :] - o2[:, :, m0, :]).abs().max().item()) == 0.0
 
 
-@settings(max_examples=12, derandomize=True, deadline=None)
+@settings(max_examples=12, derandomize=True, database=None, deadline=None)
 @given(
     n_assets=st.integers(min_value=2, max_value=40),
     gross_cap=st.floats(min_value=0.1, max_value=2.0, allow_nan=False, allow_infinity=False),
@@ -1252,7 +1252,7 @@ def test_prop_kkt_feasibility_and_idempotence(n_assets: int, gross_cap: float, s
         assert float((w2 - w1).abs().max().item()) <= 1e-5
 
 
-@settings(max_examples=12, derandomize=True, deadline=None)
+@settings(max_examples=12, derandomize=True, database=None, deadline=None)
 @given(
     n_rows=st.integers(min_value=1, max_value=32),
     fz0_w=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -1278,7 +1278,7 @@ def test_prop_crps_fz0_nonneg_and_fp64_parity(n_rows: int, fz0_w: float, seed: i
         _assert_close_fp64_oracle(loss, ref_cpu, rtol=1e-5, atol=1e-5, label=f"prop.crps[{be}]")
 
 
-@settings(max_examples=12, derandomize=True, deadline=None)
+@settings(max_examples=12, derandomize=True, database=None, deadline=None)
 @given(
     exp10=st.floats(min_value=-30.0, max_value=30.0, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -1298,7 +1298,7 @@ def test_prop_f2_so2_scale_invariance_and_unit_norm(exp10: float, seed: int) -> 
         assert float((z_scaled - z_base).abs().max().item()) <= 1e-5
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, database=None, deadline=None)
 @given(
     n_pairs=st.integers(min_value=1, max_value=16),
     preserve_radius=st.booleans(),
@@ -2487,3 +2487,1886 @@ def test_reg_new_p3_3_deltanet_zero_dk_or_dv_zero_initialized_output(
     assert float(k2.grad.abs().max().item()) == 0.0
     assert float(a2.grad.abs().max().item()) == 0.0
     assert float(b2.grad.abs().max().item()) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 11. Commit 4 Unit A — Dual-Blackwell (sm_120 & sm_121) Turbo & #2481 EFT Tests
+# ---------------------------------------------------------------------------
+
+
+def _c4_unwrap_jit(fn: Any) -> Any:
+    import triton as _tr
+
+    while not isinstance(fn, _tr.runtime.JITFunction) and hasattr(fn, "fn"):
+        fn = fn.fn
+    return fn
+
+
+_C4_FORBIDDEN_PTX_PATTERN = r"\b(?:mma\.sync|wgmma|tcgen05)\b|\.(?:tf32|bf16|f16|e4m3|e5m2|e2m1)\b"
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for PTX .rn.f32 EFT witnesses",
+)
+def test_c4_eft_rn_f32_guards_and_overflow_witnesses() -> None:
+    """#2481 C4-DS-P0-2: Guarded PTX .rn.f32 TwoSum/TwoProd resist enable_fp_fusion=True."""
+    import re
+
+    import triton as _tr
+    import triton.language as _tl
+
+    from mars_titan.v15.kernels import triton_v15_decision_kernels as tdec
+
+    @_tr.jit
+    def _eft_probe_kernel(a_ptr, b_ptr, sh_ptr, sl_ptr, ph_ptr, pl_ptr, n) -> None:
+        idx = _tl.arange(0, 8)
+        m = idx < n
+        a = _tl.load(a_ptr + idx, mask=m, other=0.0)
+        b = _tl.load(b_ptr + idx, mask=m, other=0.0)
+        sh, sl = tdec._two_sum(a, b)
+        ph, pl = tdec._two_prod(a, b)
+        _tl.store(sh_ptr + idx, sh, mask=m)
+        _tl.store(sl_ptr + idx, sl, mask=m)
+        _tl.store(ph_ptr + idx, ph, mask=m)
+        _tl.store(pl_ptr + idx, pl, mask=m)
+
+    # Row 0: #2481 C4-DS-P0-2 Dekker fusion killer a = b = 1 + 2^-12 (exact product = 1+2^-11+2^-24)
+    # Row 1: TwoProd exact normal boundary a = 2^-52, b = 1 + 2^-23
+    # Row 2: TwoProd subnormal product boundary a = 2^-52, b = 2^-52 (2^-104)
+    # Row 3: TwoSum high-precision cancellation a = 1.0, b = 2^-24 + 2^-40
+    # Row 4: TwoSum(2^127, 2^127) overflow witness (must be non-finite, never silent wrap)
+    a_vals = [1.0 + 2.0**-12, 2.0**-52, 2.0**-52, 1.0, 2.0**127]
+    b_vals = [1.0 + 2.0**-12, 1.0 + 2.0**-23, 2.0**-52, 2.0**-24 + 2.0**-40, 2.0**127]
+    a_t = torch.tensor(a_vals, device="cuda", dtype=torch.float32)
+    b_t = torch.tensor(b_vals, device="cuda", dtype=torch.float32)
+    sh, sl, ph, pl = (torch.empty_like(a_t) for _ in range(4))
+
+    compiled = _eft_probe_kernel[(1,)](
+        a_t, b_t, sh, sl, ph, pl, len(a_vals), num_warps=1, num_stages=2
+    )
+    ptx_code = "\n".join(line.split("//", 1)[0] for line in compiled.asm["ptx"].splitlines())
+    assert "fma.rn.f32" in ptx_code, "Expected guarded fma.rn.f32 in _two_prod PTX"
+    assert "add.rn.f32" in ptx_code and "sub.rn.f32" in ptx_code, (
+        "Expected guarded add.rn.f32/sub.rn.f32 in _two_sum PTX"
+    )
+    assert not re.findall(_C4_FORBIDDEN_PTX_PATTERN, ptx_code), (
+        "Forbidden #1934 low-precision/tensor PTX token detected in EFT probe"
+    )
+
+    for i in range(4):
+        da = float(a_t[i].double().item())
+        db = float(b_t[i].double().item())
+        sum_ds = float(sh[i].double().item()) + float(sl[i].double().item())
+        prod_ds = float(ph[i].double().item()) + float(pl[i].double().item())
+        assert sum_ds == da + db, f"TwoSum row {i} lost exactness: {sum_ds} != {da + db}"
+        assert prod_ds == da * db, f"TwoProd row {i} lost exactness: {prod_ds} != {da * db}"
+    # Row 0 specifically catches unguarded Dekker triple-count error (1.192e-7)
+    assert float(pl[0].double().item()) == 2.0**-24, (
+        f"C4-DS-P0-2 exact TwoProd tail expected 2^-24, got {pl[0].item()}"
+    )
+    # Row 4: TwoSum(2^127, 2^127) overflows FP32 hi -> +inf (never silent finite wrap)
+    assert math.isinf(float(sh[4].item())), f"Expected +inf for TwoSum(2^127, 2^127), got {sh[4]}"
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K3 DS 48-bit & fallback audit",
+)
+def test_c4_k3_crps_fz0_ds_internal_48bit_precision_and_fallback_predicates() -> None:
+    """Verify K3-CRPS/FZ0 DS hi+lo <= 2e-9 vs FP64, tied fb_cnt==0, FZ0 Witness 4B, & fallback."""
+    import re
+
+    import triton as _tr
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from mars_titan.v15.kernels import triton_v15_decision_kernels as tdec
+
+    enforce_strict_ieee_fp32()
+    # 1. Compile check: DS fast-path cubin has ZERO f64 instructions and ZERO #1934 tokens
+    k3_sig = {
+        "q_ptr": "*fp32",
+        "p_ptr": "*fp32",
+        "rec_ptr": "*fp32",
+        "y_ptr": "*fp32",
+        "mask_ptr": "*i8",
+        "omega_hi_ptr": "*fp32",
+        "omega_lo_ptr": "*fp32",
+        "out_ptr": "*fp32",
+        "out_lo_ptr": "*fp32",
+        "fb_idx_ptr": "*i32",
+        "fb_cnt_ptr": "*i32",
+        "R": "i32",
+        "CLAMP_HI": "fp32",
+        "CLAMP_LO": "fp32",
+        "FZ0_W_HI": "fp32",
+        "FZ0_W_LO": "fp32",
+        "FZ0_A_HI": "fp32",
+        "FZ0_A_LO": "fp32",
+        "FZ0_C0_HI": "fp32",
+        "FZ0_C0_LO": "fp32",
+        "HAS_MASK": "constexpr",
+        "USE_FZ0": "constexpr",
+        "WRITE_LO": "constexpr",
+        "BLOCK_R": "constexpr",
+    }
+    for cc in (120, 121):
+        comp = _tr.compile(
+            ASTSource(
+                _c4_unwrap_jit(tdec._crps_mix_fz0_fwd_ds_kernel),
+                k3_sig,
+                {"HAS_MASK": False, "USE_FZ0": True, "WRITE_LO": True, "BLOCK_R": 128},
+            ),
+            target=GPUTarget("cuda", cc, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx_c = "\n".join(line.split("//", 1)[0] for line in comp.asm["ptx"].splitlines())
+        assert not re.findall(r"\.f64\b", ptx_c), f"Unexpected .f64 op in sm_{cc} K3 DS fast path"
+        assert not re.findall(_C4_FORBIDDEN_PTX_PATTERN, ptx_c), (
+            f"Forbidden #1934 PTX token in sm_{cc} K3 DS fast path"
+        )
+
+    # 2. Direct internal 48-bit hi+lo accuracy (<= 2e-9) & fb_cnt checks
+    dev = torch.device("cuda")
+    wh, wl, _ph, _pl, _w64, _th, _tl = tdec._get_crps_omega_tables(
+        dev, tdec.CANONICAL_QUANTILE_LEVELS
+    )
+    dummy_m = torch.ones(1, device=dev, dtype=torch.int8)
+
+    def _run_ds_direct(
+        q: Tensor, p: Tensor, r: Tensor, y: Tensor, *, fz_w: float = 0.35, c0: float = 2.0
+    ) -> tuple[Tensor, int]:
+        n_r = int(y.numel())
+        oh = torch.empty(n_r, device=dev, dtype=torch.float32)
+        ol = torch.empty(n_r, device=dev, dtype=torch.float32)
+        fb_idx = torch.empty(n_r, device=dev, dtype=torch.int32)
+        fb_cnt = torch.zeros(1, device=dev, dtype=torch.int32)
+        ch, cl = tdec._split_f64_to_ds(10.0)
+        fwh, fwl = tdec._split_f64_to_ds(fz_w)
+        fah, fal = tdec._split_f64_to_ds(0.025)
+        c0h, c0l = tdec._split_f64_to_ds(c0)
+        _c4_unwrap_jit(tdec._crps_mix_fz0_fwd_ds_kernel)[((n_r + 127) // 128,)](
+            q.contiguous(),
+            p.contiguous(),
+            r.contiguous(),
+            y.contiguous(),
+            dummy_m,
+            wh,
+            wl,
+            oh,
+            ol,
+            fb_idx,
+            fb_cnt,
+            n_r,
+            ch,
+            cl,
+            fwh,
+            fwl,
+            fah,
+            fal,
+            c0h,
+            c0l,
+            HAS_MASK=False,
+            USE_FZ0=fz_w > 0.0,
+            WRITE_LO=True,
+            BLOCK_R=128,
+            num_warps=4,
+            num_stages=2,
+        )
+        return oh.double() + ol.double(), int(fb_cnt.item())
+
+    torch.manual_seed(2481)
+    n_rows = 500
+    bq = torch.randn(n_rows, 1, device=dev, dtype=torch.float32) * 0.05 - 0.1
+    sq = (
+        torch.nn.functional.softplus(torch.randn(n_rows, 18, device=dev, dtype=torch.float32))
+        * 0.02
+        + 0.002
+    )
+    q_norm = torch.cat([bq, bq + torch.cumsum(sq, dim=-1)], dim=-1)
+    p_norm = torch.rand(n_rows, device=dev, dtype=torch.float32) * 0.1
+    r_norm = torch.rand(n_rows, device=dev, dtype=torch.float32) * 1e-4
+    y_norm = torch.randn(n_rows, device=dev, dtype=torch.float32) * 0.1
+
+    # (a) Normal sorted + 500 tied rows + all-19-tied rows MUST stay 100% on DS fast path!
+    q_tied = q_norm.clone()
+    for j in (1, 2, 5, 6, 7, 12, 13, 18):
+        q_tied[:, j] = q_tied[:, j - 1]
+    q_flat = q_norm[:, :1].expand(n_rows, 19).contiguous()
+
+    for tag, q_in in (("normal", q_norm), ("tied_500", q_tied), ("all_tied_500", q_flat)):
+        ds_val, fb = _run_ds_direct(q_in, p_norm, r_norm, y_norm, fz_w=0.35, c0=2.0)
+        assert fb == 0, f"Expected 0 FP64 fallbacks for {tag}, got {fb}/{n_rows}"
+        ref = crps_mix_fz0_fp64_reference(
+            q_in.double(),
+            p_norm.double(),
+            r_norm.double(),
+            y_norm.double(),
+            fz0_weight=0.35,
+            fz0_alpha=0.025,
+            fz0_l_min=-1.0,
+            reduction="none",
+        )
+        err_48 = float((ds_val - ref).abs().max().item())
+        assert err_48 <= 2e-9, f"{tag} 48-bit DS err {err_48:.3e} > 2e-9"
+        # Full entrypoint fwd+bwd including exact tied-quantile abs(0).grad == 0
+        qt = q_in.clone().requires_grad_(True)
+        pt = p_norm.clone().requires_grad_(True)
+        rt = r_norm.clone().requires_grad_(True)
+        qr = q_in.double().clone().requires_grad_(True)
+        pr = p_norm.double().clone().requires_grad_(True)
+        rr = r_norm.double().clone().requires_grad_(True)
+        lt = fused_crps_mix_fz0_loss_fp32(
+            qt,
+            pt,
+            rt,
+            y_norm,
+            fz0_weight=0.35,
+            fz0_alpha=0.025,
+            fz0_l_min=-1.0,
+            reduction="none",
+            backend="triton",
+        )
+        lr = crps_mix_fz0_fp64_reference(
+            qr,
+            pr,
+            rr,
+            y_norm.double(),
+            fz0_weight=0.35,
+            fz0_alpha=0.025,
+            fz0_l_min=-1.0,
+            reduction="none",
+        )
+        assert float((lt - lr.float()).abs().max().item()) == 0.0, f"{tag} FP32 rounding drift"
+        lt.sum().backward()
+        lr.sum().backward()
+        assert float((qt.grad.double() - qr.grad).abs().max().item()) <= 1e-6, f"{tag} dq drift"
+        assert float((pt.grad.double() - pr.grad).abs().max().item()) <= 1e-6, f"{tag} dp drift"
+        assert float((rt.grad.double() - rr.grad).abs().max().item()) <= 1e-6, f"{tag} dr drift"
+
+    # (b) #2481 Witness 4B: FZ0 near e_s = 1 + 0.6 * 2^-13 (v_s = 1.0, cancellation-free u^2)
+    q_w4b = torch.zeros(8, 19, device=dev, dtype=torch.float32)
+    q_w4b[:, 0] = math.log1p(-(2.0**-13))
+    y_w4b = torch.full((8,), 0.1, device=dev, dtype=torch.float32)  # stay off ls == v_s kink
+    ds_w4b, fb_w4b = _run_ds_direct(
+        q_w4b,
+        torch.zeros(8, device=dev),
+        torch.zeros(8, device=dev),
+        y_w4b,
+        fz_w=1.0,
+        c0=1.0,
+    )
+    assert fb_w4b == 0, f"Witness 4B should run on DS fast path, got fb={fb_w4b}"
+    ref_w4b = crps_mix_fz0_fp64_reference(
+        q_w4b.double(),
+        torch.zeros(8, device=dev, dtype=torch.float64),
+        torch.zeros(8, device=dev, dtype=torch.float64),
+        y_w4b.double(),
+        fz0_weight=1.0,
+        fz0_alpha=0.025,
+        fz0_l_min=0.0,
+        reduction="none",
+    )
+    err_w4b = float((ds_w4b - ref_w4b).abs().max().item())
+    assert err_w4b <= 2e-9, f"Witness 4B err {err_w4b:.3e} > 2e-9"
+
+    # (c) Exact #2481 fallback predicates MUST route out-of-envelope rows to FP64 fallback
+    for tag, q_b, p_b, r_b, y_b, c0_b in (
+        (
+            "subnormal_p",
+            q_norm[:16],
+            torch.full((16,), 2.0**-65, device=dev),
+            r_norm[:16],
+            y_norm[:16],
+            2.0,
+        ),
+        ("big_q_gt8.5", q_norm[:16] + 10.0, p_norm[:16], r_norm[:16], y_norm[:16], 2.0),
+        (
+            "extreme_y",
+            q_norm[:16],
+            p_norm[:16],
+            r_norm[:16],
+            torch.full((16,), 8192.0, device=dev),
+            2.0,
+        ),
+        ("unsorted", q_norm[:16].flip(-1).contiguous(), p_norm[:16], r_norm[:16], y_norm[:16], 2.0),
+        (
+            "tiny_es",
+            torch.full((16, 19), 1.5, device=dev),
+            torch.zeros(16, device=dev),
+            torch.zeros(16, device=dev),
+            torch.zeros(16, device=dev),
+            2.0,
+        ),
+    ):
+        _, fb_b = _run_ds_direct(q_b, p_b, r_b, y_b, fz_w=0.35, c0=c0_b)
+        assert fb_b == 16, f"Predicate {tag} expected 16/16 FP64 fallbacks, got {fb_b}"
+        lt_b = fused_crps_mix_fz0_loss_fp32(
+            q_b,
+            p_b,
+            r_b,
+            y_b,
+            fz0_weight=0.35,
+            fz0_alpha=0.025,
+            fz0_l_min=1.0 - c0_b,
+            reduction="none",
+            backend="triton",
+            check_finite=False,
+        )
+        lr_b = crps_mix_fz0_fp64_reference(
+            q_b.double(),
+            p_b.double(),
+            r_b.double(),
+            y_b.double(),
+            fz0_weight=0.35,
+            fz0_alpha=0.025,
+            fz0_l_min=1.0 - c0_b,
+            reduction="none",
+        )
+        assert float((lt_b - lr_b.float()).abs().max().item()) == 0.0, (
+            f"Fallback predicate {tag} did not match exact FP64 rounded to FP32"
+        )
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton",
+)
+@settings(derandomize=True, database=None, max_examples=12, deadline=None)
+@given(
+    seed=st.integers(min_value=1, max_value=10_000),
+    n_rows=st.integers(min_value=1, max_value=64),
+    tie_stride=st.sampled_from([1, 2, 3, 5, 19]),
+    fz_w=st.sampled_from([0.0, 0.35]),
+)
+def test_c4_k3_crps_fz0_tied_quantiles_hypothesis(
+    seed: int, n_rows: int, tie_stride: int, fz_w: float
+) -> None:
+    """Property: sorted-with-arbitrary-ties rows match FP64 oracle in fwd & bwd."""
+    enforce_strict_ieee_fp32()
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    bq = torch.randn((n_rows, 1), generator=gen, dtype=torch.float32) * 0.2
+    step = torch.rand((n_rows, 18), generator=gen, dtype=torch.float32) * 0.05
+    q = torch.cat([bq, bq + torch.cumsum(step, dim=-1)], dim=-1)
+    if tie_stride == 1:
+        q = q[:, :1].expand(n_rows, 19).contiguous()
+    elif tie_stride < 19:
+        for j in range(1, 19, tie_stride):
+            q[:, j] = q[:, j - 1]
+    p = torch.rand((n_rows,), generator=gen, dtype=torch.float32) * 0.25
+    r = torch.rand((n_rows,), generator=gen, dtype=torch.float32) * 0.1
+    y = torch.randn((n_rows,), generator=gen, dtype=torch.float32) * 0.3
+
+    qt = q.cuda().requires_grad_(True)
+    pt = p.cuda().requires_grad_(True)
+    rt = r.cuda().requires_grad_(True)
+    yt = y.cuda()
+    lt = fused_crps_mix_fz0_loss_fp32(
+        qt, pt, rt, yt, fz0_weight=fz_w, reduction="none", backend="triton"
+    )
+    lt.sum().backward()
+
+    qr = q.double().cuda().requires_grad_(True)
+    pr = p.double().cuda().requires_grad_(True)
+    rr = r.double().cuda().requires_grad_(True)
+    lr = crps_mix_fz0_fp64_reference(qr, pr, rr, yt.double(), fz0_weight=fz_w, reduction="none")
+    lr.sum().backward()
+
+    assert float((lt - lr.float()).abs().max().item()) <= 1e-6, "Fwd CRPS+FZ0 tie mismatch"
+    assert float((qt.grad.double() - qr.grad).abs().max().item()) <= 2e-6, "Bwd dq tie mismatch"
+    assert float((pt.grad.double() - pr.grad).abs().max().item()) <= 2e-6, "Bwd dp tie mismatch"
+    assert float((rt.grad.double() - rr.grad).abs().max().item()) <= 2e-6, "Bwd dr tie mismatch"
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K4 fused 5-bit device validator",
+)
+def test_c4_k4_kkt_val_5bit_fault_mask_precedence_and_deferred_flag() -> None:
+    """Verify all 5 fused KKT device bitmask fault bits, precedence, & deferred out_err_flag."""
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    z = torch.zeros((4, 32), device=dev, dtype=torch.float32)
+    lo = torch.full((4, 32), -0.1, device=dev, dtype=torch.float32)
+    hi = torch.full((4, 32), 0.1, device=dev, dtype=torch.float32)
+
+    # Valid deferred zero-sync flag -> 0
+    flag = torch.zeros((1,), device=dev, dtype=torch.int32)
+    w_ok = fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo,
+        hi,
+        market_neutral=True,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) == 0, f"Expected err_flag==0 on valid box, got {flag.item()}"
+    assert bool(torch.isfinite(w_ok).all().item()), "Expected finite valid projection"
+
+    # Bit 0 (1): NON-FINITE
+    z_nan = z.clone()
+    z_nan[3, 7] = float("nan")
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z_nan,
+        lo,
+        hi,
+        market_neutral=True,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 1 == 1, f"Bit 0 (NON-FINITE) not set: {flag.item()}"
+    with pytest.raises(ValueError, match="NON-FINITE"):
+        fused_box_neutral_kkt_proj_fp32(
+            z_nan,
+            lo,
+            hi,
+            market_neutral=True,
+            gross_cap=1.0,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+    # Bit 1 (2): lo > hi
+    lo_bad = lo.clone()
+    lo_bad[0, 0] = 0.2
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo_bad,
+        hi,
+        market_neutral=True,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 2 == 2, f"Bit 1 (lo > hi) not set: {flag.item()}"
+    with pytest.raises(ValueError, match="lo > hi"):
+        fused_box_neutral_kkt_proj_fp32(
+            z,
+            lo_bad,
+            hi,
+            market_neutral=True,
+            gross_cap=1.0,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+    # Precedence: row 0 lo > hi (bit 1) + row 3 NaN (bit 0) -> MUST raise NON-FINITE!
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z_nan,
+        lo_bad,
+        hi,
+        market_neutral=True,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 3 == 3, f"Expected both bits 0&1 set, got {flag.item()}"
+    with pytest.raises(ValueError, match="NON-FINITE"):
+        fused_box_neutral_kkt_proj_fp32(
+            z_nan,
+            lo_bad,
+            hi,
+            market_neutral=True,
+            gross_cap=1.0,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+    # Bit 2 (4): gross_cap < 0 (tensor path reaches kernel bit 2)
+    gcap_neg = torch.tensor([1.0, -0.5, 1.0, 1.0], device=dev, dtype=torch.float32)
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo,
+        hi,
+        market_neutral=True,
+        gross_cap=gcap_neg,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 4 == 4, f"Bit 2 (gross_cap < 0) not set: {flag.item()}"
+    with pytest.raises(ValueError, match="gross_cap must be >= 0"):
+        fused_box_neutral_kkt_proj_fp32(
+            z,
+            lo,
+            hi,
+            market_neutral=True,
+            gross_cap=gcap_neg,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+    # Bit 3 (8): gross_cap infeasible under box bounds (all lo >= 0.05 -> min gross = 1.6 > 1.0)
+    lo_pos = torch.full((4, 32), 0.05, device=dev, dtype=torch.float32)
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo_pos,
+        hi,
+        market_neutral=False,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 8 == 8, f"Bit 3 (gross infeasible) not set: {flag.item()}"
+    with pytest.raises(ValueError, match="gross_cap cannot satisfy"):
+        fused_box_neutral_kkt_proj_fp32(
+            z,
+            lo_pos,
+            hi,
+            market_neutral=False,
+            gross_cap=1.0,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+    # Bit 4 (16): target_sum infeasible under box + gross_cap (|target_sum|=2.0 > gross_cap=1.0)
+    tgt_bad = torch.tensor([0.0, 0.0, 2.0, 0.0], device=dev, dtype=torch.float32)
+    flag.zero_()
+    fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo,
+        hi,
+        market_neutral=True,
+        target_sum=tgt_bad,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+        out_err_flag=flag,
+    )
+    assert int(flag.item()) & 16 == 16, f"Bit 4 (target_sum infeasible) not set: {flag.item()}"
+    with pytest.raises(ValueError, match="target_sum infeasible"):
+        fused_box_neutral_kkt_proj_fp32(
+            z,
+            lo,
+            hi,
+            market_neutral=True,
+            target_sum=tgt_bad,
+            gross_cap=1.0,
+            strict_feasibility=True,
+            check_finite=True,
+            backend="triton",
+        )
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for chunked KKT N in (1024, 4096]",
+)
+@pytest.mark.parametrize("n_assets", [1537, 2048, 4096])
+@pytest.mark.parametrize("market_neutral", [True, False])
+def test_c4_k4_kkt_chunked_n2048_n4096_parity(n_assets: int, market_neutral: bool) -> None:
+    """Zero-spill chunked KKT solver for N in (1024, 4096] matches FP64 exact oracle fwd & bwd."""
+    enforce_strict_ieee_fp32()
+    torch.manual_seed(4096 + n_assets + int(market_neutral))
+    dev = torch.device("cuda")
+    bsz = 3
+    tmask = torch.rand(bsz, n_assets, device=dev) > 0.1
+    tmask[:, :16] = True
+    z = (torch.randn(bsz, n_assets, device=dev) * 0.4).requires_grad_(True)
+    lo_raw = -torch.rand(bsz, n_assets, device=dev) * 0.01 - 0.002
+    hi_raw = torch.rand(bsz, n_assets, device=dev) * 0.01 + 0.002
+    locked = (torch.rand(bsz, n_assets, device=dev) - 0.5) * 2e-4  # non-zero locked, gross << 1.0
+    lo = torch.where(tmask, lo_raw, locked)
+    hi = torch.where(tmask, hi_raw, locked)
+    gw = torch.randn(bsz, n_assets, device=dev)
+
+    w_t = fused_box_neutral_kkt_proj_fp32(
+        z,
+        lo,
+        hi,
+        tradable_mask=tmask,
+        market_neutral=market_neutral,
+        gross_cap=1.0,
+        strict_feasibility=True,
+        check_finite=True,
+        backend="triton",
+    )
+    w_t.backward(gw)
+
+    zr = z.detach().double().requires_grad_(True)
+    w_ref = project_box_neutral_gross_exact(
+        zr,
+        lo.double(),
+        hi.double(),
+        tradable_mask=tmask,
+        market_neutral=market_neutral,
+        gross_cap=1.0,
+    )
+    w_ref.backward(gw.double())
+
+    err_w = float((w_t.double() - w_ref).abs().max().item())
+    err_g = float((z.grad.double() - zr.grad).abs().max().item())
+    assert err_w <= 2e-6, f"Chunked KKT N={n_assets} fwd err {err_w:.3e}"
+    assert err_g <= 5e-5, f"Chunked KKT N={n_assets} bwd err {err_g:.3e}"
+
+
+@pytest.mark.skipif(
+    not _HAS_TRITON,
+    reason="Requires Triton compiler for offline sm_120/sm_121 SMEM & cp.async audit",
+)
+def test_c4_ssa_smem_estimator_pruner_cp_async_and_1934_dual_blackwell() -> None:
+    """C4-BW-P1-0 & INV-C4-06: Offline sm_120/sm_121 SMEM <= 98,304 < 101,376, cp.async > 0."""
+    import re
+
+    import triton as _tr
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from mars_titan.v15.kernels import triton_v15_ssa_kernels as tssa
+
+    # C4-BW-P1-0: Legacy q_bytes//2 falsely admitted HD=128 (64,32,s=2) -> must now exceed 96 KiB!
+    est_hd128_64x32 = tssa._estimate_attn_smem_bytes(64, 32, 128, 2)
+    assert est_hd128_64x32 > MAX_DYNAMIC_SMEM_BYTES_SM12X, (
+        f"Expected HD=128 (64,32,s=2) est > {MAX_DYNAMIC_SMEM_BYTES_SM12X}, got {est_hd128_64x32}"
+    )
+
+    # INV-C4-06: (32, 32, s=1) MUST be admitted for HD=128 backward pruner
+    bwd_128 = tssa._prune_sm12x_attn_bwd_configs(tssa._SM12X_ATTN_BWD_CONFIGS, {"BLOCK_D": 128})
+    has_32x32_s1 = any(
+        c.kwargs["BLOCK_M"] == 32 and c.kwargs["BLOCK_N"] == 32 and c.num_stages == 1
+        for c in bwd_128
+    )
+    assert has_32x32_s1, "INV-C4-06: (32, 32, stages=1) missing from HD=128 backward configs"
+
+    # Offline sm_120 + sm_121 compile check on representative D=32,64,128,256 & K2 cp.async
+    tssa_sig = {
+        "q_ptr": "*fp32",
+        "k_ptr": "*fp32",
+        "v_ptr": "*fp32",
+        "mask_ptr": "*i8",
+        "out_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        **{
+            s: "i32"
+            for s in (
+                "stride_qb",
+                "stride_qh",
+                "stride_qt",
+                "stride_qd",
+                "stride_kb",
+                "stride_kh",
+                "stride_kt",
+                "stride_kd",
+                "stride_vb",
+                "stride_vh",
+                "stride_vt",
+                "stride_vd",
+                "stride_mb",
+                "stride_mt",
+                "stride_ob",
+                "stride_oh",
+                "stride_ot",
+                "stride_od",
+                "stride_lb",
+                "stride_lh",
+                "stride_lt",
+                "NUM_BH",
+                "T",
+                "WINDOW_SIZE",
+            )
+        },
+        "SM_SCALE": "fp32",
+        "SOFTCAP": "fp32",
+        **{
+            k: "constexpr"
+            for k in (
+                "H_Q",
+                "GQA_GROUP",
+                "T_BUCKET",
+                "D",
+                "HAS_MASK",
+                "USE_SOFTCAP",
+                "USE_WINDOW",
+                "ASSUME_FINITE",
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_D",
+            )
+        },
+    }
+    k2_sig = {
+        "q_ptr": "*fp32",
+        "k_ptr": "*fp32",
+        "v_ptr": "*fp32",
+        "fm8_ptr": "*i8",
+        "mask_ptr": "*i8",
+        "out_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        **{
+            s: "i32"
+            for s in (
+                "stride_qb",
+                "stride_qh",
+                "stride_qn",
+                "stride_qd",
+                "stride_kb",
+                "stride_kh",
+                "stride_kn",
+                "stride_kd",
+                "stride_vb",
+                "stride_vh",
+                "stride_vn",
+                "stride_vd",
+                "stride_fb",
+                "stride_fn",
+                "stride_mb",
+                "stride_mn",
+                "stride_ob",
+                "stride_oh",
+                "stride_on",
+                "stride_od",
+                "stride_lb",
+                "stride_lh",
+                "stride_ln",
+                "NUM_BH",
+                "N",
+            )
+        },
+        "SM_SCALE": "fp32",
+        "SOFTCAP": "fp32",
+        **{
+            k: "constexpr"
+            for k in (
+                "H_Q",
+                "N_BUCKET",
+                "D",
+                "HAS_MASK",
+                "USE_SOFTCAP",
+                "ASSUME_FINITE",
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_D",
+            )
+        },
+    }
+    for cc in (120, 121):
+        tgt = GPUTarget("cuda", cc, 32)
+        for d, bm, bn, nw, ns in (
+            (32, 64, 64, 8, 2),
+            (64, 64, 64, 8, 2),
+            (128, 32, 32, 8, 2),
+            (256, 16, 16, 4, 1),
+        ):
+            est = tssa._estimate_attn_smem_bytes(bm, bn, d, ns)
+            assert est <= MAX_DYNAMIC_SMEM_BYTES_SM12X < 101_376, (
+                f"Est SMEM exceeded cap for D={d} ({bm}x{bn}, s={ns}): {est}"
+            )
+            comp = _tr.compile(
+                ASTSource(
+                    _c4_unwrap_jit(tssa._tssa_causal_fwd_kernel),
+                    tssa_sig,
+                    {
+                        "H_Q": 8,
+                        "GQA_GROUP": 1,
+                        "T_BUCKET": 512,
+                        "D": d,
+                        "HAS_MASK": True,
+                        "USE_SOFTCAP": True,
+                        "USE_WINDOW": False,
+                        "ASSUME_FINITE": False,
+                        "BLOCK_M": bm,
+                        "BLOCK_N": bn,
+                        "BLOCK_D": d,
+                    },
+                ),
+                target=tgt,
+                options={"num_warps": nw, "num_stages": ns},
+            )
+            actual = int(comp.metadata.shared)
+            assert actual <= est <= MAX_DYNAMIC_SMEM_BYTES_SM12X, (
+                f"sm_{cc} K1 D={d} {bm}x{bn}: actual={actual} > est={est}"
+            )
+            ptx_c = "\n".join(line.split("//", 1)[0] for line in comp.asm["ptx"].splitlines())
+            assert not re.findall(_C4_FORBIDDEN_PTX_PATTERN, ptx_c), (
+                f"sm_{cc} K1 D={d} forbidden #1934 PTX token"
+            )
+
+        # K2-CSSSA cp.async MUST be > 0 (two-phase tight span removes data-dependent branch!)
+        c_k2 = _tr.compile(
+            ASTSource(
+                _c4_unwrap_jit(tssa._csssa_fm8_fwd_kernel),
+                k2_sig,
+                {
+                    "H_Q": 4,
+                    "N_BUCKET": 512,
+                    "D": 64,
+                    "HAS_MASK": True,
+                    "USE_SOFTCAP": True,
+                    "ASSUME_FINITE": False,
+                    "BLOCK_M": 32,
+                    "BLOCK_N": 32,
+                    "BLOCK_D": 64,
+                },
+            ),
+            target=tgt,
+            options={"num_warps": 8, "num_stages": 2},
+        )
+        ptx_k2 = "\n".join(line.split("//", 1)[0] for line in c_k2.asm["ptx"].splitlines())
+        assert "cp.async." in ptx_k2, f"sm_{cc} K2-CSSSA failed to emit cp.async pipelining"
+        assert int(c_k2.metadata.shared) <= tssa._estimate_attn_smem_bytes(32, 32, 64, 2), (
+            f"sm_{cc} K2 SMEM exceeded estimate"
+        )
+        assert not re.findall(_C4_FORBIDDEN_PTX_PATTERN, ptx_k2), (
+            f"sm_{cc} K2 forbidden #1934 PTX token"
+        )
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K2 Split-N & assume_finite_inputs",
+)
+def test_c4_k2_csssa_splitn_parity_zero_bleed_and_sm120_grid() -> None:
+    """Verify K2 Split-N (1,2,4), sm_120 188-SM grid saturation, int64 fm8 > 127, & fast path."""
+    from mars_titan.v15.kernels.triton_v15_ssa_kernels import _select_csssa_num_splits
+
+    enforce_strict_ieee_fp32()
+    # sm_120 (188 SMs): B=1, H=4, N=512 (base=64 CTAs) -> splits=4 -> 256 >= 188 CTAs!
+    splits_120 = _select_csssa_num_splits(torch.device("cuda"), 1, 4, 512, target_sm_count=188)
+    assert splits_120 == 4 and 64 * splits_120 >= 188, (
+        f"Expected Split-N=4 saturating 188 SMs, got {splits_120}"
+    )
+
+    torch.manual_seed(120)
+    dev = torch.device("cuda")
+    q = torch.randn(1, 2, 192, 64, device=dev)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    # Include int64 fm8_id > 127 to prove ZERO int8 truncation!
+    fm8 = torch.tensor(
+        [[1000 if (i % 3 == 0) else (2000 if i % 3 == 1 else -300) for i in range(192)]],
+        device=dev,
+        dtype=torch.int64,
+    )
+    ref_o, ref_l = fm8_csssa_fp64_reference(q, k, v, fm8, softcap=30.0, return_lse=True)
+
+    for ns in (1, 2, 4):
+        o, lse = fused_fm8_csssa_fp32(
+            q, k, v, fm8, softcap=30.0, return_lse=True, backend="triton", num_splits=ns
+        )
+        assert float((o.double() - ref_o).abs().max().item()) <= 3e-6, f"Split-N={ns} out drift"
+        assert float((lse.double() - ref_l).abs().max().item()) <= 3e-6, f"Split-N={ns} lse drift"
+
+        # Cross-market NaN isolation across Split-N partitions (literal 0.000e+00 bleed!)
+        q_bad = q.clone()
+        k_bad = k.clone()
+        v_bad = v.clone()
+        m_other = fm8[0] == 2000
+        q_bad[:, :, m_other, :] = float("nan")
+        k_bad[:, :, m_other, :] = float("nan")
+        v_bad[:, :, m_other, :] = float("nan")
+        o_bad, l_bad = fused_fm8_csssa_fp32(
+            q_bad,
+            k_bad,
+            v_bad,
+            fm8,
+            softcap=30.0,
+            return_lse=True,
+            backend="triton",
+            check_finite=False,
+            num_splits=ns,
+        )
+        keep = ~m_other
+        assert float((o_bad[:, :, keep, :] - o[:, :, keep, :]).abs().max().item()) == 0.0, (
+            f"Split-N={ns} non-zero cross-market NaN out bleed"
+        )
+        assert float((l_bad[:, :, keep] - lse[:, :, keep]).abs().max().item()) == 0.0, (
+            f"Split-N={ns} non-zero cross-market NaN lse bleed"
+        )
+
+    # assume_finite_inputs=True parity + strict argument validation
+    o_af = fused_fm8_csssa_fp32(
+        q, k, v, fm8, softcap=30.0, backend="triton", check_finite=False, assume_finite_inputs=True
+    )
+    assert float((o_af.double() - ref_o).abs().max().item()) <= 3e-6, "K2 assume_finite drift"
+    with pytest.raises(ValueError, match="num_splits"):
+        fused_fm8_csssa_fp32(q, k, v, fm8, num_splits=0)
+    with pytest.raises(ValueError, match="num_splits"):
+        fused_fm8_csssa_fp32(q, k, v, fm8, num_splits=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="assume_finite_inputs"):
+        fused_causal_tssa_fp32(q, k, v, assume_finite_inputs=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K6 SO(2) adversarial & .v2.b32 checks",
+)
+def test_c4_k6_so2_adversarial_witnesses_and_v2_vectorization() -> None:
+    """#2481 Witness 2C (h_r=-1e-30), subnormals, collinear d||h, & aligned .v2.b32 loads."""
+    import triton as _tr
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from mars_titan.v15.kernels import triton_v15_geometry_kernels as tgeo
+
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    # Pair 0: Witness 2C h_r = -1e-30, h_i = 0, d = 0 -> exact (-1.0, 0.0)
+    # Pair 1: Subnormal 2^-104 & 1e-38
+    # Pair 2: Collinear d || h with |d| = 1e6 |h| (Kahan FMA 2D det + fallback)
+    # Pair 3: Huge scale 1e30 (dyadic ldexp avoids overflow)
+    h = torch.tensor(
+        [
+            [-1e-30, 0.0, 2.0**-104, 1e-38, 0.6, 0.8, 3e30, -4e30],
+        ],
+        device=dev,
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    d = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 0.0, 6e5, 8e5, 1e29, 2e29],
+        ],
+        device=dev,
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    out = fused_f2_so2_retract_fp32(h, d, preserve_radius=False, backend="triton")
+    ref = f2_so2_retract_fp64_reference(h.double(), d.double(), preserve_radius=False)
+    assert float(out[0, 0].item()) == -1.0 and float(out[0, 1].item()) == 0.0, (
+        f"Witness 2C failed: got ({out[0, 0].item()}, {out[0, 1].item()})"
+    )
+    assert float((out.double() - ref).abs().max().item()) <= 1e-6, (
+        f"K6 adversarial fwd mismatch: {(out.double() - ref).abs().max().item():.3e}"
+    )
+
+    # Verify aligned 64-bit .v2.b32 PTX vectorization on sm_120
+    c6 = _tr.compile(
+        ASTSource(
+            _c4_unwrap_jit(tgeo._f2_so2_retract_fwd_kernel),
+            {
+                "h_ptr": "*fp32",
+                "d_ptr": "*fp32",
+                "out_ptr": "*fp32",
+                "N_PAIRS": "i32",
+                "HAS_DELTA": "constexpr",
+                "PRESERVE_RADIUS": "constexpr",
+                "BLOCK_P": "constexpr",
+            },
+            {"HAS_DELTA": True, "PRESERVE_RADIUS": False, "BLOCK_P": 256},
+            attrs={
+                (0,): [["tt.divisibility", 16]],
+                (1,): [["tt.divisibility", 16]],
+                (2,): [["tt.divisibility", 16]],
+                (3,): [["tt.divisibility", 16]],
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4, "num_stages": 2},
+    )
+    ptx = c6.asm["ptx"]
+    assert "ld.global.v2.b32" in ptx and ".v2.b32" in ptx and "st.global" in ptx, (
+        "Expected aligned 64-bit .v2.b32 global vector load/store in K6 PTX"
+    )
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K5 D=64 parity & determinism",
+)
+def test_c4_k5_deltanet_d64_parity_adaptive_chunk_and_determinism() -> None:
+    """Verify K5-DELTANET D=64 fwd+bwd parity, adaptive L2 chunk, & zero-race determinism."""
+    from mars_titan.v15.kernels.triton_v15_geometry_kernels import _select_adaptive_deltanet_chunk
+
+    enforce_strict_ieee_fp32()
+    c_adapt = _select_adaptive_deltanet_chunk(torch.device("cuda"), 32, 512, 128, 64, 64)
+    assert 1 <= c_adapt <= 16, f"Expected L2-bounded chunk <= 16 on large BH*D^2, got {c_adapt}"
+
+    torch.manual_seed(5064)
+    dev = torch.device("cuda")
+    q = (torch.randn(2, 2, 33, 64, device=dev) * 0.2).requires_grad_(True)
+    k = (torch.randn(2, 2, 33, 64, device=dev) * 0.2).requires_grad_(True)
+    v = (torch.randn(2, 2, 33, 64, device=dev) * 0.2).requires_grad_(True)
+    a = (torch.rand(2, 2, 33, device=dev) * 0.3 + 0.6).requires_grad_(True)
+    be = (torch.rand(2, 2, 33, device=dev) * 0.3 + 0.1).requires_grad_(True)
+    go = torch.randn(2, 2, 33, 64, device=dev)
+
+    o1, s1 = fused_gated_deltanet_yaad_fp32(q, k, v, a, be, yaad_delta=1.0, backend="triton")
+    o1.backward(go)
+    g1 = tuple(t.grad.clone() for t in (q, k, v, a, be))
+
+    # 8 consecutive replays must be bit-exact 0.000e+00 (proves _cta_global_barrier kills races)
+    for rep in range(8):
+        clones = tuple(t.detach().clone().requires_grad_(True) for t in (q, k, v, a, be))
+        o2, s2 = fused_gated_deltanet_yaad_fp32(*clones, yaad_delta=1.0, backend="triton")
+        o2.backward(go)
+        assert float((o2 - o1).abs().max().item()) == 0.0, f"K5 D=64 fwd drift rep={rep}"
+        assert float((s2 - s1).abs().max().item()) == 0.0, f"K5 D=64 state drift rep={rep}"
+        for gi, gj in zip(g1, (c.grad for c in clones), strict=True):
+            assert float((gi - gj).abs().max().item()) == 0.0, f"K5 D=64 bwd race rep={rep}"
+
+    refs = tuple(t.detach().double().requires_grad_(True) for t in (q, k, v, a, be))
+    or_, sr_ = gated_deltanet_yaad_fp64_reference(*refs, yaad_delta=1.0)
+    or_.backward(go.double())
+    assert float((o1.double() - or_).abs().max().item()) <= 2e-6, "K5 D=64 fwd vs FP64 drift"
+    assert float((s1.double() - sr_).abs().max().item()) <= 2e-6, "K5 D=64 state vs FP64 drift"
+    for gt, gr in zip(g1, (r.grad for r in refs), strict=True):
+        assert float((gt.double() - gr).abs().max().item()) <= 5e-6, "K5 D=64 bwd vs FP64 drift"
+
+
+# ---------------------------------------------------------------------------
+# Commit 4 Pass-2 Remediation Regression & Property Suite (#2547 / #2548 / #2549)
+# ---------------------------------------------------------------------------
+
+
+def test_c4_p2_k6_collinear_exact_and_subnormal_nan_contracts() -> None:
+    """Close C4A-P0-2 (collinear d||h fma.rn.f64 flip) & CARBON-C4A-P1-2 (subnormal bwd / NaN)."""
+    enforce_strict_ieee_fp32()
+    # Exact float64 collinearity at 1e200 via Veltkamp-Dekker scaled 2D determinant
+    h64_ext = torch.tensor([[3.0, 4.0]], dtype=torch.float64)
+    d64_ext = torch.tensor([[3.0 * 2.0**600, 4.0 * 2.0**600]], dtype=torch.float64)
+    o64_ext = f2_so2_retract_fp64_reference(h64_ext, d64_ext, preserve_radius=False)
+    exp64 = h64_ext / h64_ext.norm(dim=-1, keepdim=True)
+    assert float((o64_ext - exp64).abs().max().item()) <= 1e-15, (
+        f"FP64 oracle rotated collinear 2^600 pair: {o64_ext.tolist()}"
+    )
+
+    collinear_cases = [
+        ((1.0, 1.0), (1e12, 1e12)),
+        ((1.0, 1.0), (1e20, 1e20)),
+        ((1.0, 1.0), (1e35, 1e35)),
+        ((1.0, 2.0), (1e20, 2e20)),
+        ((1.0, 2.0), (1e35, 2e35)),
+        ((3.0, 4.0), (3.0 * 2.0**40, 4.0 * 2.0**40)),
+        ((3.0, 4.0), (3.0 * 2.0**80, 4.0 * 2.0**80)),
+        ((3.0, 4.0), (3.0 * 2.0**110, 4.0 * 2.0**110)),
+    ]
+    for dev_str, be in BACKEND_TARGETS:
+        dev = torch.device(dev_str)
+        for hv, dv in collinear_cases:
+            for pr in (False, True):
+                h = torch.tensor(
+                    [[hv[0], hv[1]]], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                d = torch.tensor(
+                    [[dv[0], dv[1]]], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                out = fused_f2_so2_retract_fp32(h, d, preserve_radius=pr, backend=be)
+                h64 = h.detach().double()
+                exp_o = h64 if pr else h64 / h64.norm(dim=-1, keepdim=True)
+                oerr = float((out.double() - exp_o).abs().max().item())
+                assert oerr <= 1e-6, f"K6[{be}] rotated collinear {hv}/{dv} pr={pr}: err={oerr:.3e}"
+                # Parallel cotangent g == h must yield exact 0.0 tangent gradient (even at 1e35!)
+                g_par = h.detach().clone()
+                out.backward(g_par)
+                assert h.grad is not None and d.grad is not None, "Missing K6 gradients"
+                exp_gh = g_par if pr else torch.zeros_like(g_par)
+                assert float((h.grad - exp_gh).abs().max().item()) <= 1e-6, (
+                    f"K6[{be}] parallel dh drift {hv}/{dv} pr={pr}: {h.grad.tolist()}"
+                )
+                assert float(d.grad.abs().max().item()) == 0.0, (
+                    f"K6[{be}] parallel dd drift {hv}/{dv} pr={pr}: {d.grad.tolist()}"
+                )
+
+        # Subnormal backward must stay finite on both Triton & CPU while preserving exact -1 phase
+        for sub_val in (1e-40, 1.4e-45):
+            hs = torch.tensor([[sub_val, 0.0]], device=dev, dtype=torch.float32, requires_grad=True)
+            os_ = fused_f2_so2_retract_fp32(hs, preserve_radius=False, backend=be)
+            assert torch.allclose(os_, torch.tensor([[1.0, 0.0]], device=dev)), (
+                f"K6[{be}] subnormal fwd phase wrong for {sub_val}: {os_.tolist()}"
+            )
+            os_.backward(torch.tensor([[0.0, 10.0]], device=dev))
+            assert hs.grad is not None and bool(torch.isfinite(hs.grad).all().item()), (
+                f"K6[{be}] subnormal bwd overflowed for {sub_val}: {hs.grad}"
+            )
+            h_neg = torch.tensor([[-sub_val, 0.0]], device=dev, dtype=torch.float32)
+            o_neg = fused_f2_so2_retract_fp32(h_neg, preserve_radius=False, backend=be)
+            assert torch.allclose(o_neg, torch.tensor([[-1.0, 0.0]], device=dev)), (
+                f"K6[{be}] negative subnormal phase wrong for {-sub_val}: {o_neg.tolist()}"
+            )
+
+        # NaN / +-Inf under check_finite=False must propagate NaN (never silent [0.0, 0.0])
+        for bad_pair in ([float("nan"), 1.0], [float("inf"), 1.0], [float("-inf"), 0.0]):
+            hn = torch.tensor([bad_pair], device=dev, dtype=torch.float32, requires_grad=True)
+            on_ = fused_f2_so2_retract_fp32(
+                hn, preserve_radius=False, backend=be, check_finite=False
+            )
+            on_.sum().backward()
+            assert bool(torch.isnan(on_).all().item()), (
+                f"K6[{be}] swallowed non-finite h={bad_pair} into {on_.tolist()}"
+            )
+            assert hn.grad is not None and bool(torch.isnan(hn.grad).all().item()), (
+                f"K6[{be}] swallowed non-finite bwd for h={bad_pair}: {hn.grad}"
+            )
+
+    if _HAS_TRITON and torch.cuda.is_available():
+        import triton as _tr
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler import ASTSource
+
+        from mars_titan.v15.kernels import triton_v15_geometry_kernels as tgeo
+
+        c_k6 = _tr.compile(
+            ASTSource(
+                _c4_unwrap_jit(tgeo._f2_so2_retract_fwd_kernel),
+                {
+                    "h_ptr": "*fp32",
+                    "d_ptr": "*fp32",
+                    "out_ptr": "*fp32",
+                    "N_PAIRS": "i64",
+                    "HAS_DELTA": "constexpr",
+                    "PRESERVE_RADIUS": "constexpr",
+                    "BLOCK_P": "constexpr",
+                },
+                {"HAS_DELTA": True, "PRESERVE_RADIUS": False, "BLOCK_P": 256},
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx6 = "\n".join(ln.split("//", 1)[0] for ln in c_k6.asm["ptx"].splitlines())
+        assert "mul.rn.f64" in ptx6 and "sub.rn.f64" in ptx6, (
+            "Expected uncontracted mul.rn.f64/sub.rn.f64 in K6 FP64 fallback PTX"
+        )
+
+
+@settings(derandomize=True, database=None, max_examples=12, deadline=None)
+@given(
+    hr=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    hi=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    exp2_k=st.integers(min_value=10, max_value=100),
+    preserve_radius=st.booleans(),
+)
+def test_c4_p2_prop_k6_collinear_dyadic_zero_rotation(
+    hr: float, hi: float, exp2_k: int, preserve_radius: bool
+) -> None:
+    """Exact binary32 collinear d = 2^k * h must incur zero rotation across k in [10, 100]."""
+    from hypothesis import assume
+
+    assume(max(abs(hr), abs(hi)) >= 0.25)
+    enforce_strict_ieee_fp32()
+    h_f32 = torch.tensor([[hr, hi]], dtype=torch.float32)
+    scale = float(2.0**exp2_k)
+    d_f32 = h_f32 * scale
+    assume(bool(torch.isfinite(d_f32).all().item()))
+    h64 = h_f32.double()
+    exp_o = h64 if preserve_radius else h64 / h64.norm(dim=-1, keepdim=True)
+    for dev_str, be in BACKEND_TARGETS:
+        out = fused_f2_so2_retract_fp32(
+            h_f32.to(dev_str), d_f32.to(dev_str), preserve_radius=preserve_radius, backend=be
+        )
+        ref_scale = max(1.0, float(exp_o.abs().max().item()))
+        assert float((out.cpu().double() - exp_o).abs().max().item()) <= 1e-6 * ref_scale, (
+            f"K6[{be}] collinear dyadic rotation drift for h=({hr},{hi}), k={exp2_k}"
+        )
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K5 dalpha cancellation test",
+)
+def test_c4_p2_k5_deltanet_dalpha_cancellation_and_overflow() -> None:
+    """Close C4A-P1-3: K5 backward dalpha exact FP64 dot avoids row cancellation & 1e20^2 NaN."""
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    q = torch.zeros(1, 1, 1, 4, device=dev)
+    k = torch.zeros(1, 1, 1, 4, device=dev)
+    v = torch.zeros(1, 1, 1, 4, device=dev)
+    b = torch.zeros(1, 1, 1, device=dev)
+
+    a1 = torch.tensor([[[0.5]]], device=dev, requires_grad=True)
+    init1 = torch.zeros(1, 1, 4, 4, device=dev)
+    init1[0, 0, 0, :3] = torch.tensor([1e8, 1.0, -1e8], device=dev)
+    df1 = torch.zeros(1, 1, 4, 4, device=dev)
+    df1[0, 0, 0, :3] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+    _, fin1 = fused_gated_deltanet_yaad_fp32(
+        q, k, v, a1, b, initial_state=init1, yaad_delta=None, backend="triton"
+    )
+    fin1.backward(df1)
+    assert a1.grad is not None and float(a1.grad.item()) == 1.0, (
+        f"K5 dalpha row cancellation regression: expected 1.0, got {a1.grad}"
+    )
+
+    a2 = torch.tensor([[[0.5]]], device=dev, requires_grad=True)
+    init2 = torch.zeros(1, 1, 4, 4, device=dev)
+    init2[0, 0, 0, :2] = torch.tensor([1e20, -1e20], device=dev)
+    df2 = torch.zeros(1, 1, 4, 4, device=dev)
+    df2[0, 0, 0, :2] = torch.tensor([1e20, 1e20], device=dev)
+    _, fin2 = fused_gated_deltanet_yaad_fp32(
+        q, k, v, a2, b, initial_state=init2, yaad_delta=None, backend="triton"
+    )
+    fin2.backward(df2)
+    assert a2.grad is not None and bool(torch.isfinite(a2.grad).all().item()), (
+        f"K5 dalpha overflowed on 1e20*1e20: {a2.grad}"
+    )
+    assert float(a2.grad.item()) == 0.0, f"Expected exact 0.0 dalpha, got {a2.grad.item()}"
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K3 Pass-2 verification",
+)
+def test_c4_p2_k3_nonexact_clamp_ptx_f64_literals_and_nan_inf_fallback() -> None:
+    """Close C4A-P1-1, C4A-P1-2, C4A-P1-4, C4A-P2-2, & CARBON-C4A-P0-1."""
+    import triton as _tr
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from mars_titan.v15.kernels import triton_v15_decision_kernels as tdec
+
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    om = tdec._get_crps_omega_tables(dev, tdec.CANONICAL_QUANTILE_LEVELS)
+
+    # 1. C4A-P1-1: non-binary32-exact expm1_log_clamp (fwd 48-bit hi+lo <= 2e-9 & bwd parity)
+    for cl in (8.3, 5.7, 1.3):
+        ch, _ = tdec._split_f64_to_ds(cl)
+        q3 = torch.linspace(-cl - 0.25, cl + 0.25, 19, device=dev).unsqueeze(0).repeat(6, 1)
+        q3[1, -1] = ch
+        q3[2, 0] = -ch
+        q3[3] = torch.linspace(-cl + 0.1, cl - 0.1, 19, device=dev)  # stays on DS fast path
+        p3 = torch.full((6,), 0.05, device=dev)
+        r3 = torch.full((6,), 0.2, device=dev)
+        y3 = torch.full((6,), 0.1, device=dev)
+        oh, ol, fbc = tdec._launch_crps_fwd_hybrid(
+            q3,
+            p3,
+            r3,
+            y3,
+            tdec._get_dummy_i8(dev),
+            om,
+            has_mask=False,
+            expm1_log_clamp=cl,
+            fz0_weight=0.35,
+            fz0_alpha=0.05,
+            fz0_c0=11.0,
+            write_lo=True,
+        )
+        ref = crps_mix_fz0_fp64_reference(
+            q3.double(),
+            p3.double(),
+            r3.double(),
+            y3.double(),
+            expm1_log_clamp=cl,
+            fz0_weight=0.35,
+            fz0_alpha=0.05,
+            fz0_l_min=-10.0,
+            reduction="none",
+        )
+        e48 = float(((oh.double() + ol.double()) - ref).abs().max().item())
+        assert e48 <= 2e-9, f"K3 non-exact clamp={cl} err48={e48:.3e} > 2e-9"
+        assert int(fbc.item()) == 5, f"Expected 5/6 fallback rows for clamp={cl}, got {fbc.item()}"
+
+        qt = q3.clone().requires_grad_(True)
+        pt = p3.clone().requires_grad_(True)
+        rt = r3.clone().requires_grad_(True)
+        lt = fused_crps_mix_fz0_loss_fp32(
+            qt, pt, rt, y3, expm1_log_clamp=cl, fz0_weight=0.35, backend="triton"
+        )
+        lt.backward()
+        qr = q3.double().requires_grad_(True)
+        pr = p3.double().requires_grad_(True)
+        rr = r3.double().requires_grad_(True)
+        lr = crps_mix_fz0_fp64_reference(
+            qr, pr, rr, y3.double(), expm1_log_clamp=cl, fz0_weight=0.35
+        )
+        lr.backward()
+        assert qt.grad is not None and qr.grad is not None, "Missing K3 dq"
+        _assert_close_fp64_oracle(qt.grad, qr.grad, rtol=1e-5, atol=1e-5, label=f"k3.dq[{cl}]")
+
+    # 2. C4A-P1-2: 20,000-row stress across normal, tied, near-(1-1e-12), & near-es=1 regimes
+    gen = torch.Generator(device="cpu").manual_seed(2547)
+    n_stress = 20_000
+    base = torch.randn(n_stress, 1, generator=gen) * 0.4
+    inc = torch.nn.functional.softplus(torch.randn(n_stress, 18, generator=gen)) * 0.04
+    inc[::3, 2::3] = 0.0  # ties
+    qs = torch.cat([base, base + torch.cumsum(inc, dim=-1)], dim=-1).clamp(-10.5, 10.5).to(dev)
+    ps = (torch.rand(n_stress, generator=gen) * 0.25).to(dev)
+    ps[:25] = 0.0
+    ps[25:50] = 1.0
+    rs = (torch.rand(n_stress, generator=gen) * 0.6).to(dev)
+    ys = (torch.randn(n_stress, generator=gen) * 0.5).to(dev)
+    oh_s, ol_s, _ = tdec._launch_crps_fwd_hybrid(
+        qs,
+        ps,
+        rs,
+        ys,
+        tdec._get_dummy_i8(dev),
+        om,
+        has_mask=False,
+        expm1_log_clamp=10.0,
+        fz0_weight=0.35,
+        fz0_alpha=0.05,
+        fz0_c0=11.0,
+        write_lo=True,
+    )
+    ref_s = crps_mix_fz0_fp64_reference(
+        qs.double(),
+        ps.double(),
+        rs.double(),
+        ys.double(),
+        expm1_log_clamp=10.0,
+        fz0_weight=0.35,
+        fz0_alpha=0.05,
+        fz0_l_min=-10.0,
+        reduction="none",
+    )
+    bad_cnt = int((((oh_s.double() + ol_s.double()) - ref_s).abs() > 2e-9).sum().item())
+    assert bad_cnt == 0, f"K3 20k stress had {bad_cnt}/20000 rows with err48 > 2e-9"
+
+    # 3. C4A-P1-2 & C4A-P2-2: exact binary64 literals in K3 & K4 PTX (no f32-truncated 0d...)
+    for cc in (120, 121):
+        ck3 = _tr.compile(
+            ASTSource(
+                _c4_unwrap_jit(tdec._crps_mix_fz0_fwd_fp64_fallback_kernel),
+                {
+                    "q_ptr": "*fp32",
+                    "p_ptr": "*fp32",
+                    "rec_ptr": "*fp32",
+                    "y_ptr": "*fp32",
+                    "omega_ptr": "*fp64",
+                    "out_ptr": "*fp32",
+                    "out_lo_ptr": "*fp32",
+                    "fb_idx_ptr": "*i32",
+                    "fb_cnt_ptr": "*i32",
+                    "CLAMP_BITS": "i64",
+                    "FZ0_W_BITS": "i64",
+                    "FZ0_A_BITS": "i64",
+                    "FZ0_C0_BITS": "i64",
+                    "USE_FZ0": "constexpr",
+                    "WRITE_LO": "constexpr",
+                    "BLOCK_R": "constexpr",
+                },
+                {"USE_FZ0": True, "WRITE_LO": True, "BLOCK_R": 8},
+            ),
+            target=GPUTarget("cuda", cc, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx_k3 = ck3.asm["ptx"].upper()
+        assert "0D3EB0C6F7A0000000" not in ptx_k3, f"f32-truncated 1e-6 found in sm_{cc} K3 PTX"
+        assert "0D3D71979980000000" not in ptx_k3, f"f32-truncated 1e-12 found in sm_{cc} K3 PTX"
+
+        ck4 = _tr.compile(
+            ASTSource(
+                _c4_unwrap_jit(tdec._kkt_box_neutral_fwd_kernel),
+                {
+                    "z_ptr": "*fp32",
+                    "lo_ptr": "*fp32",
+                    "hi_ptr": "*fp32",
+                    "tmask_ptr": "*i8",
+                    "tgt_ptr": "*fp32",
+                    "gcap_ptr": "*fp32",
+                    "w_ptr": "*fp32",
+                    "state_ptr": "*i8",
+                    "need_lam_ptr": "*i8",
+                    "err_flag_ptr": "*i32",
+                    "stride_zb": "i32",
+                    "stride_zn": "i32",
+                    "stride_lob": "i32",
+                    "stride_lon": "i32",
+                    "stride_hib": "i32",
+                    "stride_hin": "i32",
+                    "stride_tb": "i32",
+                    "stride_tn": "i32",
+                    "N": "i32",
+                    "TGT_SCALAR_BITS": "i64",
+                    "GCAP_SCALAR_BITS": "i64",
+                    "TGT_IS_SCALAR": "constexpr",
+                    "GCAP_IS_SCALAR": "constexpr",
+                    "MARKET_NEUTRAL": "constexpr",
+                    "HAS_TMASK": "constexpr",
+                    "CHECK_FINITE": "constexpr",
+                    "STRICT_FEAS": "constexpr",
+                    "BLOCK_N": "constexpr",
+                },
+                {
+                    "TGT_IS_SCALAR": True,
+                    "GCAP_IS_SCALAR": True,
+                    "MARKET_NEUTRAL": True,
+                    "HAS_TMASK": False,
+                    "CHECK_FINITE": True,
+                    "STRICT_FEAS": True,
+                    "BLOCK_N": 64,
+                },
+            ),
+            target=GPUTarget("cuda", cc, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx_k4 = ck4.asm["ptx"].upper()
+        assert "0D3D71979980000000" not in ptx_k4, f"f32-truncated 1e-12 found in sm_{cc} K4 PTX"
+        assert "0D3EB0C6F7A0000000" not in ptx_k4, f"f32-truncated 1e-6 found in sm_{cc} K4 PTX"
+
+    # 4. C4A-P1-4 & CARBON-C4A-P0-1: NaN & +-Inf propagation under check_finite=False
+    bq = torch.linspace(-0.08, 0.08, 19, device=dev).unsqueeze(0).repeat(3, 1)
+    bp, br, by = (torch.full((3,), val, device=dev) for val in (0.05, 0.01, 0.02))
+    mask = torch.tensor([True, True, False], device=dev, dtype=torch.bool)
+    for fw in (0.0, 0.35):
+        for tag in ("q", "p", "r", "y", "r_inf", "y_pinf", "y_ninf"):
+            qt, pt, rt, yt = bq.clone(), bp.clone(), br.clone(), by.clone()
+            qt[2, 3] = float("nan")  # masked row must stay literal 0.0!
+            if tag == "q":
+                qt[0, 5] = float("nan")
+            elif tag == "p":
+                pt[0] = float("nan")
+            elif tag == "r":
+                rt[0] = float("nan")
+            elif tag == "y":
+                yt[0] = float("nan")
+            elif tag == "r_inf":
+                rt[0] = float("inf")
+            elif tag == "y_pinf":
+                yt[0] = float("inf")
+            elif tag == "y_ninf":
+                yt[0] = float("-inf")
+            qt.requires_grad_(True)
+            pt.requires_grad_(True)
+            rt.requires_grad_(True)
+            lt = fused_crps_mix_fz0_loss_fp32(
+                qt,
+                pt,
+                rt,
+                yt,
+                mask_valid=mask,
+                fz0_weight=fw,
+                reduction="none",
+                backend="triton",
+                check_finite=False,
+            )
+            lt.sum().backward()
+            assert float(lt[2].item()) == 0.0, f"Masked row leaked for {tag} fw={fw}: {lt[2]}"
+            assert bool(torch.isfinite(lt[1]).item()), f"Clean row 1 corrupted for {tag} fw={fw}"
+            assert qt.grad is not None and pt.grad is not None and rt.grad is not None, (
+                f"Missing K3 backward grads for {tag} fw={fw}"
+            )
+            assert float(qt.grad[2].abs().max().item()) == 0.0, f"Masked dq leaked for {tag}"
+            assert bool(torch.isfinite(qt.grad[1]).all().item()), f"Clean dq corrupted for {tag}"
+            if tag in ("y_pinf", "y_ninf"):
+                assert bool(torch.isposinf(lt[0]).item()), f"Expected +inf for {tag}, got {lt[0]}"
+            else:
+                assert bool(torch.isnan(lt[0]).item()), f"Expected NaN loss for {tag}, got {lt[0]}"
+                assert bool(torch.isnan(qt.grad[0]).all().item()), f"Expected NaN dq0 for {tag}"
+                assert bool(torch.isnan(pt.grad[0]).item()), f"Expected NaN dp0 for {tag}"
+                assert bool(torch.isnan(rt.grad[0]).item()), f"Expected NaN dr0 for {tag}"
+
+
+@pytest.mark.skipif(
+    not (_HAS_TRITON and torch.cuda.is_available()),
+    reason="Requires live CUDA + Triton for K4 deferred flag & CUDAGraph tests",
+)
+def test_c4_p2_k4_out_err_flag_strict_validation_poison_and_cudagraph() -> None:
+    """Close C4A-P1-5, CARBON-C4A-P0-2, & C4A-P2-1 on K4-KKT-VAL out_err_flag."""
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    z0 = torch.zeros((2, 16), device=dev)
+    lo0 = torch.full((2, 16), -0.2, device=dev)
+    hi0 = torch.full((2, 16), 0.2, device=dev)
+
+    # 1. Strict shape / dtype / aliasing validation
+    bad_flags = [
+        torch.zeros((2, 2), device=dev, dtype=torch.int32),
+        torch.zeros((4,), device=dev, dtype=torch.int32),
+        torch.zeros((), device=dev, dtype=torch.int32),
+        torch.zeros((0,), device=dev, dtype=torch.int32),
+        torch.zeros((4,), device=dev, dtype=torch.int32)[::2],
+        torch.zeros((1,), device=dev, dtype=torch.float32),
+        z0.view(torch.int32)[0, :1],
+        lo0.view(torch.int32)[0, :1],
+    ]
+    for bf in bad_flags:
+        with pytest.raises(ValueError, match="out_err_flag"):
+            fused_box_neutral_kkt_proj_fp32(z0, lo0, hi0, out_err_flag=bf, backend="triton")
+
+    # 2. Allocator poison checks on direct (N=32), chunked (N=2048), & N=4097 fallback
+    for n_a in (32, 2048, 4097):
+        z = torch.zeros((4, n_a), device=dev, requires_grad=True)
+        lo = torch.full((4, n_a), -0.1, device=dev)
+        hi = torch.full((4, n_a), 0.1, device=dev)
+        lo[1, 0] = 0.2  # bit 2 (infeasible box)
+        flag = torch.zeros((1,), device=dev, dtype=torch.int32)
+        _ = fused_box_neutral_kkt_proj_fp32(z.detach(), lo, hi, out_err_flag=flag, backend="triton")
+        flag.zero_()
+        poison = [torch.full((4, n_a), -98765.0, device=dev) for _ in range(4)]
+        del poison
+        w = fused_box_neutral_kkt_proj_fp32(z, lo, hi, out_err_flag=flag, backend="triton")
+        w.sum().backward()
+        assert int(flag.item()) == 2, f"N={n_a}: expected bit 2, got {flag.item()}"
+        assert int((w[1] == -98765.0).sum().item()) == 0, f"N={n_a}: leaked uninit poison bytes!"
+        assert bool((w[1] == 0.0).all().item()), f"N={n_a}: expected 0.0 sentinel on box fault"
+        assert z.grad is not None and bool((z.grad[1] == 0.0).all().item()), (
+            f"N={n_a}: expected 0.0 grad on faulting row"
+        )
+
+    # 3. C4A-P2-1: lo=NaN with check_finite=False, strict_feasibility=True sets bit 1 + NaN sentinel
+    for n_a, be in ((16, "triton"), (2048, "triton"), (16, "cpu")):
+        dd = dev if be == "triton" else torch.device("cpu")
+        zn = torch.zeros((2, n_a), device=dd)
+        lon = torch.full((2, n_a), -0.1, device=dd)
+        hin = torch.full((2, n_a), 0.1, device=dd)
+        lon[0, 0] = float("nan")
+        fn = torch.zeros((1,), device=dd, dtype=torch.int32)
+        wn = fused_box_neutral_kkt_proj_fp32(
+            zn, lon, hin, check_finite=False, strict_feasibility=True, out_err_flag=fn, backend=be
+        )
+        assert (int(fn.item()) & 1) == 1, f"N={n_a} [{be}]: NaN bound missed under strict=True"
+        assert bool(torch.isnan(wn[0]).all().item()), f"N={n_a} [{be}]: expected NaN sentinel"
+        assert bool(torch.isfinite(wn[1]).all().item()), f"N={n_a} [{be}]: clean row corrupted"
+
+    # 4. Live CUDA Graph capture on N=4097 and n_assets=0 (both valid & faulting rows, 0 syncs!)
+    for n_a in (4097, 0):
+        zg = torch.zeros((2, n_a), device=dev)
+        log = torch.full((2, n_a), -0.1, device=dev)
+        hig = torch.full((2, n_a), 0.1, device=dev)
+        gc_t = torch.tensor([1.0, -0.5], device=dev)  # bit 4 fault on row 1
+        fg = torch.zeros((1,), device=dev, dtype=torch.int32)
+        _ = fused_box_neutral_kkt_proj_fp32(
+            zg, log, hig, gross_cap=gc_t, out_err_flag=fg, backend="triton"
+        )
+        torch.cuda.synchronize()
+        fg.zero_()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            wo = fused_box_neutral_kkt_proj_fp32(
+                zg, log, hig, gross_cap=gc_t, out_err_flag=fg, backend="triton"
+            )
+        cg.replay()
+        torch.cuda.synchronize()
+        assert (int(fg.item()) & 4) == 4, f"CUDAGraph N={n_a}: expected bit 4, got {fg.item()}"
+        assert wo.shape == (2, n_a), f"CUDAGraph N={n_a}: unexpected shape {tuple(wo.shape)}"
+
+
+def test_c4_p2_runtime_device_str_import_isolation_caches_and_zero_src_asserts() -> None:
+    """Close CARBON-C4A-P2-1, CARBON-C4A-P2-2, C4A-P2-4, & C4A-P2-5."""
+    import ast
+    import pathlib
+    import subprocess
+    import sys
+
+    from mars_titan.v15.families import unified_horizon_head as uhh
+    from mars_titan.v15.kernels import triton_v15_decision_kernels as tdec
+    from mars_titan.v15.kernels import triton_v15_fe_and_targets as tfe
+    from mars_titan.v15.kernels import triton_v15_ssa_kernels as tssa
+
+    enforce_strict_ieee_fp32()
+    # 1. Plain str device accepted; str subclass and non-str rejected with TypeError
+    tssa.assert_strict_ieee_fp32_runtime("cpu")
+    tssa.assert_strict_ieee_fp32_runtime("cuda")
+
+    class _StrSub(str):
+        pass
+
+    for bad_dev in (_StrSub("cpu"), 123, object()):
+        with pytest.raises(TypeError, match="device must be"):
+            tssa.assert_strict_ieee_fp32_runtime(bad_dev)  # type: ignore[arg-type]
+
+    # 2. Mirrored canonical quantile constants match unified_horizon_head identically
+    assert tdec.CANONICAL_QUANTILE_LEVELS == uhh.CANONICAL_QUANTILE_LEVELS, (
+        "decision CANONICAL_QUANTILE_LEVELS drifted from unified_horizon_head"
+    )
+    assert tfe.CANONICAL_QUANTILE_LEVELS == uhh.CANONICAL_QUANTILE_LEVELS, (
+        "fe CANONICAL_QUANTILE_LEVELS drifted from unified_horizon_head"
+    )
+    assert (
+        tdec.compute_canonical_quadrature_weights() == uhh.compute_canonical_quadrature_weights()
+    ), "decision quadrature weights drifted from unified_horizon_head"
+    assert (
+        tfe.compute_canonical_quadrature_weights() == uhh.compute_canonical_quadrature_weights()
+    ), "fe quadrature weights drifted from unified_horizon_head"
+
+    # 3. Fresh subprocess import of ALL 4 kernel modules leaves cudnn.allow_tf32 untouched
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    src_dir = str(repo_root / "src")
+    for mod in (
+        "mars_titan.v15.kernels.triton_v15_ssa_kernels",
+        "mars_titan.v15.kernels.triton_v15_geometry_kernels",
+        "mars_titan.v15.kernels.triton_v15_decision_kernels",
+        "mars_titan.v15.kernels.triton_v15_fe_and_targets",
+    ):
+        probe = (
+            f"import sys; sys.path.insert(0, {src_dir!r}); import torch; "
+            f"b = (torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32); "
+            f"import {mod}; "
+            f"a = (torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32); "
+            f"assert a == b, f'mutated {{b}} -> {{a}}'"
+        )
+        res = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Import of {mod} mutated TF32 state: {res.stderr}"
+
+    # 4. Canonical cuda vs cuda:0 cache keys + LRU cap on _CRPS_OMEGA_CACHE
+    if torch.cuda.is_available():
+        d_unidx = torch.device("cuda")
+        d_idx0 = torch.device(f"cuda:{torch.cuda.current_device()}")
+        assert (
+            tdec._get_crps_omega_tables(d_unidx, tdec.CANONICAL_QUANTILE_LEVELS)[0].data_ptr()
+            == tdec._get_crps_omega_tables(d_idx0, tdec.CANONICAL_QUANTILE_LEVELS)[0].data_ptr()
+        ), "cuda vs cuda:0 created duplicate _CRPS_OMEGA_CACHE entry"
+        assert tdec._get_dummy_i8(d_unidx).data_ptr() == tdec._get_dummy_i8(d_idx0).data_ptr(), (
+            "cuda vs cuda:0 created duplicate _DUMMY_I8_CACHE entry"
+        )
+        assert (
+            tssa._get_ssa_dummy(d_unidx, "mask").data_ptr()
+            == tssa._get_ssa_dummy(d_idx0, "mask").data_ptr()
+        ), "cuda vs cuda:0 created duplicate _SSA_DUMMY_CACHE entry"
+    for idx in range(80):
+        eps = 1e-4 * (idx + 1)
+        taus = tuple(round(0.05 + eps + 0.04 * j, 8) for j in range(19))
+        tdec._get_crps_omega_tables(torch.device("cpu"), taus)
+    assert len(tdec._CRPS_OMEGA_CACHE) <= tdec._CRPS_OMEGA_CACHE_MAXSIZE, (
+        f"_CRPS_OMEGA_CACHE exceeded cap: {len(tdec._CRPS_OMEGA_CACHE)}"
+    )
+
+    # 5. Zero ast.Assert across all 4 owned src/ kernel modules
+    for name in (
+        "triton_v15_decision_kernels.py",
+        "triton_v15_ssa_kernels.py",
+        "triton_v15_geometry_kernels.py",
+        "triton_v15_fe_and_targets.py",
+    ):
+        fp = repo_root / "src" / "mars_titan" / "v15" / "kernels" / name
+        tree = ast.parse(fp.read_text(encoding="utf-8"), str(fp))
+        hits = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        assert not hits, f"{name} still contains ast.Assert at lines {hits}"
+
+
+def test_c4_p3_k4_out_err_flag_substorage_and_dlpack_alias_rejected() -> None:
+    """Close C4A-P2-R1: reject shifted sub-storage and DLPack out_err_flag aliases."""
+    enforce_strict_ieee_fp32()
+    devices: list[tuple[torch.device, str, tuple[int, ...]]] = [
+        (torch.device("cpu"), "cpu", (16,)),
+    ]
+    if torch.cuda.is_available():
+        devices.append((torch.device("cuda"), "triton", (16, 4097)))
+
+    for dev, backend, sizes in devices:
+        for n_assets in sizes:
+            z = torch.linspace(-0.2, 0.2, 2 * n_assets, device=dev, dtype=torch.float32).reshape(
+                2, n_assets
+            )
+            lo = torch.full_like(z, -0.5)
+            hi = torch.full_like(z, 0.5)
+            z_snap = z.clone()
+            lo_snap = lo.clone()
+
+            # 1. Shifted sub-storage (different storage.data_ptr(), overlapping virtual address!)
+            sub_stor = z.untyped_storage()[16:]
+            flag_sub = torch.empty(0, dtype=torch.int32, device=dev).set_(sub_stor, 0, (1,), (1,))
+            with pytest.raises(ValueError, match="out_err_flag must not alias"):
+                fused_box_neutral_kkt_proj_fp32(
+                    z,
+                    lo,
+                    hi,
+                    target_sum=0.0,
+                    gross_cap=1.0,
+                    out_err_flag=flag_sub,
+                    backend=backend,
+                )
+            assert torch.equal(z, z_snap), f"Shifted sub-storage mutated z on {dev} N={n_assets}"
+
+            # 2. DLPack re-wrapped interior slice of z and lo
+            flag_dl_z = torch.from_dlpack(z[1, :1]).view(torch.int32)
+            with pytest.raises(ValueError, match="out_err_flag must not alias"):
+                fused_box_neutral_kkt_proj_fp32(
+                    z,
+                    lo,
+                    hi,
+                    target_sum=0.0,
+                    gross_cap=1.0,
+                    out_err_flag=flag_dl_z,
+                    backend=backend,
+                )
+            assert torch.equal(z, z_snap), f"DLPack z alias mutated z on {dev} N={n_assets}"
+
+            flag_dl_lo = torch.from_dlpack(lo[1, :1]).view(torch.int32)
+            with pytest.raises(ValueError, match="out_err_flag must not alias"):
+                fused_box_neutral_kkt_proj_fp32(
+                    z,
+                    lo,
+                    hi,
+                    target_sum=0.0,
+                    gross_cap=1.0,
+                    out_err_flag=flag_dl_lo,
+                    backend=backend,
+                )
+            assert torch.equal(lo, lo_snap), f"DLPack lo alias mutated lo on {dev} N={n_assets}"
+
+            # 3. Disjoint slice of an enlarged backing buffer is accepted
+            buf = torch.zeros(2 * n_assets + 4, device=dev, dtype=torch.float32)
+            z_part = buf[: 2 * n_assets].view(2, n_assets).copy_(z_snap)
+            flag_disjoint = torch.from_dlpack(buf[2 * n_assets : 2 * n_assets + 1]).view(
+                torch.int32
+            )
+            flag_disjoint.zero_()
+            w_out = fused_box_neutral_kkt_proj_fp32(
+                z_part,
+                lo,
+                hi,
+                target_sum=0.0,
+                gross_cap=1.0,
+                out_err_flag=flag_disjoint,
+                backend=backend,
+            )
+            assert int(flag_disjoint.item()) == 0, (
+                f"Disjoint out_err_flag reported fault on valid {dev} N={n_assets}: "
+                f"{int(flag_disjoint.item())}"
+            )
+            assert bool(torch.isfinite(w_out).all().item()), (
+                f"Non-finite KKT output on disjoint flag {dev} N={n_assets}"
+            )
+
+
+def test_c4_p3_k6_subnormal_preserve_radius_true_finite_bwd() -> None:
+    """Close C4A-P2-R2: finite subnormal K6 backward with preserve_radius=True on CPU & CUDA."""
+    enforce_strict_ieee_fp32()
+    f32_sub = float(torch.tensor(1.0, dtype=torch.float32).nextafter(torch.tensor(0.0)).item())
+    # Smallest positive binary32 subnormal 2^-149 ~= 1.401298e-45
+    min_sub = float(torch.tensor(0.0, dtype=torch.float32).nextafter(torch.tensor(1.0)).item())
+    assert min_sub > 0.0 and min_sub < f32_sub, "Expected valid binary32 min subnormal"
+    h_cases = [
+        (1e-40, 0.0),
+        (min_sub, 0.0),
+        (-min_sub, 0.0),
+        (0.0, min_sub),
+    ]
+    d_cases = [
+        (0.1, 0.0),
+        (1.0, 0.0),
+        (1.0, 1e-40),
+        (-3.4e38, 0.0),
+    ]
+    h_vals = torch.tensor([hc for hc in h_cases for _ in d_cases], dtype=torch.float32)  # [16, 2]
+    d_vals = torch.tensor([dc for _ in h_cases for dc in d_cases], dtype=torch.float32)  # [16, 2]
+    g_vals = torch.tensor([[0.0, 1.0]] * h_vals.shape[0], dtype=torch.float32)
+
+    hc_in = h_vals.clone().requires_grad_(True)
+    dc_in = d_vals.clone().requires_grad_(True)
+    yc = fused_f2_so2_retract_fp32(
+        hc_in, dc_in, preserve_radius=True, check_finite=True, backend="cpu"
+    )
+    yc.backward(g_vals)
+    assert hc_in.grad is not None and bool(torch.isfinite(hc_in.grad).all().item()), (
+        f"CPU K6 subnormal preserve_radius=True produced non-finite h.grad: {hc_in.grad}"
+    )
+    assert dc_in.grad is not None and bool(torch.isfinite(dc_in.grad).all().item()), (
+        f"CPU K6 subnormal preserve_radius=True produced non-finite d.grad: {dc_in.grad}"
+    )
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda")
+        hg_in = h_vals.to(dev).requires_grad_(True)
+        dg_in = d_vals.to(dev).requires_grad_(True)
+        yg = fused_f2_so2_retract_fp32(
+            hg_in, dg_in, preserve_radius=True, check_finite=True, backend="triton"
+        )
+        yg.backward(g_vals.to(dev))
+        assert hg_in.grad is not None and bool(torch.isfinite(hg_in.grad).all().item()), (
+            f"CUDA K6 subnormal preserve_radius=True produced non-finite h.grad: {hg_in.grad}"
+        )
+        assert dg_in.grad is not None and bool(torch.isfinite(dg_in.grad).all().item()), (
+            f"CUDA K6 subnormal preserve_radius=True produced non-finite d.grad: {dg_in.grad}"
+        )
+        assert torch.equal(yg.cpu(), yc), "CUDA vs CPU K6 subnormal fwd mismatch"
+        assert torch.equal(hg_in.grad.cpu(), hc_in.grad), (
+            f"CUDA vs CPU K6 subnormal h.grad mismatch: "
+            f"max={(hg_in.grad.cpu() - hc_in.grad).abs().max().item():.3e}"
+        )
+        assert torch.equal(dg_in.grad.cpu(), dc_in.grad), (
+            f"CUDA vs CPU K6 subnormal d.grad mismatch: "
+            f"max={(dg_in.grad.cpu() - dc_in.grad).abs().max().item():.3e}"
+        )
+
+
+def test_c4_p3_k5_extreme_k_eps_and_yaad_delta_i64_bitcast() -> None:
+    """Close C4A-P2-R3: exact binary64 K_EPS_BITS / DELTA_SCALAR_BITS outside binary32 range."""
+    if not torch.cuda.is_available():
+        return
+    enforce_strict_ieee_fp32()
+    dev = torch.device("cuda")
+    bsz, n_heads, seq_len, dim = 1, 1, 2, 16
+    min_sub = float(torch.tensor(0.0, dtype=torch.float32).nextafter(torch.tensor(1.0)).item())
+
+    # 1. k=0, k_eps=1e-50 (< FLT_TRUE_MIN ~= 1.4e-45): previously flushed to 0 -> 0/0 = NaN!
+    q = torch.ones((bsz, n_heads, seq_len, dim), device=dev, dtype=torch.float32)
+    k_zero = torch.zeros_like(q, requires_grad=True)
+    v = torch.ones_like(q, requires_grad=True)
+    alpha = torch.full((bsz, n_heads, seq_len), 0.9, device=dev, dtype=torch.float32)
+    beta = torch.full((bsz, n_heads, seq_len), 0.5, device=dev, dtype=torch.float32)
+    o_z, _ = fused_gated_deltanet_yaad_fp32(
+        q, k_zero, v, alpha, beta, k_eps=1e-50, yaad_delta=1.0, backend="triton"
+    )
+    o_z.sum().backward()
+    assert bool(torch.isfinite(o_z).all().item()) and float(o_z.abs().max().item()) == 0.0, (
+        f"Expected exact 0.0 output for k=0, k_eps=1e-50, got {o_z}"
+    )
+    assert k_zero.grad is not None and bool(torch.isfinite(k_zero.grad).all().item()), (
+        f"Expected finite k.grad for k=0, k_eps=1e-50, got {k_zero.grad}"
+    )
+
+    # 2. Subnormal k=min_sub (1.401e-45), k_eps=1e-50: match FP64 reference in fwd & bwd!
+    k_sub_g = torch.full_like(q, min_sub).detach().requires_grad_(True)
+    o_sub_g, _ = fused_gated_deltanet_yaad_fp32(
+        q, k_sub_g, v.detach(), alpha, beta, k_eps=1e-50, yaad_delta=1.0, backend="triton"
+    )
+    o_sub_g.sum().backward()
+    k_sub_r = torch.full_like(q, min_sub).detach().cpu().requires_grad_(True)
+    o_sub_r, _ = gated_deltanet_yaad_fp64_reference(
+        q.cpu(), k_sub_r, v.detach().cpu(), alpha.cpu(), beta.cpu(), k_eps=1e-50, yaad_delta=1.0
+    )
+    o_sub_r.sum().backward()
+    assert bool(torch.isfinite(o_sub_g).all().item()), (
+        "Non-finite K5 fwd for k=min_sub, k_eps=1e-50"
+    )
+    assert torch.allclose(o_sub_g.cpu().double(), o_sub_r, rtol=1e-5, atol=1e-30), (
+        f"K5 subnormal k_eps=1e-50 fwd mismatch: got {o_sub_g.cpu()[0, 0, 0, 0].item():.6e} "
+        f"vs ref {o_sub_r[0, 0, 0, 0].item():.6e}"
+    )
+    assert k_sub_g.grad is not None and k_sub_r.grad is not None, "Missing k.grad"
+    assert torch.allclose(
+        k_sub_g.grad.cpu().double(), k_sub_r.grad.double(), rtol=1e-4, atol=1e-12
+    ), (
+        f"K5 subnormal k_eps=1e-50 dk mismatch: "
+        f"max={(k_sub_g.grad.cpu().double() - k_sub_r.grad.double()).abs().max().item():.3e}"
+    )
+
+    # 3. yaad_delta in {1e40, 1e100} (> FLT_MAX ~= 3.4e38): previously overflowed to +inf -> NaN!
+    for big_delta in (1e40, 1e100):
+        kg = torch.linspace(0.1, 0.5, dim, device=dev, dtype=torch.float32).view(1, 1, 1, dim)
+        kg = kg.expand_as(q).clone().requires_grad_(True)
+        vg = (torch.ones_like(q) * 0.5).requires_grad_(True)
+        og, _ = fused_gated_deltanet_yaad_fp32(
+            q, kg, vg, alpha, beta, k_eps=1e-6, yaad_delta=big_delta, backend="triton"
+        )
+        og.sum().backward()
+        kr = kg.detach().cpu().clone().requires_grad_(True)
+        vr = vg.detach().cpu().clone().requires_grad_(True)
+        or_, _ = gated_deltanet_yaad_fp64_reference(
+            q.cpu(), kr, vr, alpha.cpu(), beta.cpu(), k_eps=1e-6, yaad_delta=big_delta
+        )
+        or_.sum().backward()
+        assert bool(torch.isfinite(og).all().item()), f"Non-finite K5 fwd at delta={big_delta}"
+        assert torch.allclose(og.cpu().double(), or_, rtol=1e-5, atol=1e-6), (
+            f"K5 fwd mismatch at delta={big_delta}: "
+            f"max={(og.cpu().double() - or_).abs().max().item():.3e}"
+        )
+        assert kg.grad is not None and kr.grad is not None and vg.grad is not None, (
+            f"Missing grads at delta={big_delta}"
+        )
+        assert bool(torch.isfinite(kg.grad).all().item()), f"Non-finite dk at delta={big_delta}"
+        assert bool(torch.isfinite(vg.grad).all().item()), f"Non-finite dv at delta={big_delta}"
+        assert torch.allclose(kg.grad.cpu().double(), kr.grad.double(), rtol=1e-5, atol=1e-5), (
+            f"K5 dk mismatch at delta={big_delta}"
+        )
+        assert vr.grad is not None and torch.allclose(
+            vg.grad.cpu().double(), vr.grad.double(), rtol=1e-5, atol=1e-5
+        ), f"K5 dv mismatch at delta={big_delta}"
