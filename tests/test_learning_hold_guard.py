@@ -230,7 +230,11 @@ def test_the_mark_skips_with_a_blocking_hold_and_refuses_an_unknown_key(monkeypa
     blocking = tmp_path / "hold.json"
     blocking.write_text('{"training_allowed": false}', encoding="utf-8")
     monkeypatch.setenv(HOLD_ENV, str(blocking))
-    mark = lowers_learning_hold(next(iter(INVENTORY))).mark
+    key = next(iter(INVENTORY), None)
+    if key is None:
+        key = "tests/test_synth_hold.py::test_synth_allowed"
+        monkeypatch.setitem(INVENTORY, key, "prueba sintética con inventario vacío")
+    mark = lowers_learning_hold(key).mark
     assert mark.args == (True,) and "inventario de #546" in mark.kwargs["reason"]
     with pytest.raises(KeyError, match="no figura en el inventario"):
         lowers_learning_hold("tests/otra.py::test_x")
@@ -343,9 +347,18 @@ def test_the_guard_reports_a_new_use_in_a_declared_file_and_a_native_fake_hold(t
     assert "native/tests/fake_hold.cpp escribe una protección permitida" in problems(tree_copy)
 
 
-def test_an_inventoried_test_may_open_the_hold_only_inside_itself(tree_copy, changed):
-    key = next(iter(INVENTORY))
-    path, _, function = key.partition("::")
-    text = (tree_copy / path).read_text(encoding="utf-8")
+def test_an_inventoried_test_may_open_the_hold_only_inside_itself(monkeypatch, tree_copy, changed):
+    key = next(iter(INVENTORY), None)
+    if key is None:
+        path = "tests/test_synth_hold.py"
+        function = "test_synth_allowed"
+        key = f"{path}::{function}"
+        monkeypatch.setitem(INVENTORY, key, "prueba sintética con inventario vacío")
+        text = f"def {function}(learning_hold):\n    learning_hold(True)\n"
+        changed(path, text)
+        assert problems(tree_copy) == []
+    else:
+        path, _, function = key.partition("::")
+        text = (tree_copy / path).read_text(encoding="utf-8")
     changed(path, text + f"\n\ndef {function}_again(learning_hold):\n    learning_hold(True)\n")
     assert f"{key}_again rebaja la protección fuera del inventario" in problems(tree_copy)

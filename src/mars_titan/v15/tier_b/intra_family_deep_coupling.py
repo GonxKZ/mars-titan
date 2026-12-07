@@ -303,7 +303,6 @@ def _check_v15_tensor_dtype_strict(t: Tensor, label: str) -> None:
         )
 
 
-_IS_AUTOCAST_ENABLED_FN = getattr(torch, "is_autocast_enabled", None)
 _GET_FP32_MATMUL_PREC_FN = getattr(torch, "get_float32_matmul_precision", None)
 _TORCH_BACKENDS_ROOT = getattr(torch, "backends", None)
 _FM8_LUT_SIZE: int = 128
@@ -360,7 +359,7 @@ def assert_v15_strict_fp32_runtime(
       - Any reduced-precision floating or `complex32` input tensor, batch value,
         module parameter, or module buffer (`TypeError`).
     """
-    ac_fn = _IS_AUTOCAST_ENABLED_FN
+    ac_fn = getattr(torch, "is_autocast_enabled", None)
     if callable(ac_fn):
         try:
             if bool(ac_fn("cuda")) or bool(ac_fn("cpu")):
