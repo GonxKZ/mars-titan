@@ -15,7 +15,7 @@ import { renderTraces } from "./view-traces.mjs";
 import { renderPolicies } from "./view-policies.mjs";
 import { renderRecords } from "./view-records.mjs";
 import { openRun } from "./drawer.mjs";
-import { playFlow } from "./view-method.mjs";
+import { playFlow, renderMethod, bindMethodAtlas } from "./view-method.mjs";
 
 const byId = id => document.getElementById(id);
 const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "metodo"];
@@ -182,7 +182,7 @@ function invalidateAll() {
 
 const RENDERERS = {
   campana: renderCampaign, curvas: renderCurves, recursos: renderResources, memoria: renderTraces,
-  rl: renderPolicies, registros: renderRecords, metodo: () => {},
+  rl: renderPolicies, registros: renderRecords, metodo: renderMethod,
 };
 
 function renderView(view) {
@@ -596,6 +596,8 @@ function bindControls() {
     checkIndex();
   });
   byId("flow-play").addEventListener("click", () => playFlow());
+  byId("open-atlas")?.addEventListener("click", () => ctx.set({ vista: "metodo" }, { push: true }));
+  bindMethodAtlas();
   window.addEventListener("hashchange", () => {
     observedHash = location.hash;
     const next = parseHash(observedHash);

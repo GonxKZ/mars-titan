@@ -1,74 +1,45 @@
-# Observatorio de MARS-TITAN
+# `site/` — Observatorio Científico y Atlas Arquitectónico MARS-TITAN V15 (GitHub Pages)
 
-La página sigue las campañas de entrenamiento con los recibos que publica el recolector. Tiene siete vistas: campaña, curvas por época, recursos, trazas de memoria, políticas financieras, registros y método. La misma interfaz funciona en dos modos que comparten código y contrato de datos.
-
-- **Pages.** Datos estáticos de la rama `observatory-data`. El índice se consulta cada 60 segundos con `If-None-Match`. Una respuesta 304 no descarga ni redibuja nada. Las matrices de las campañas por ventanas (`windows/`) se piden solo al elegir la campaña. La barra superior muestra la antigüedad de la recogida con su zona horaria.
-- **Directo en local.** `scripts/serve_observatory.py` sirve el sitio y empuja eventos SSE. Añade telemetría del equipo, el estado en vivo de las campañas por ventanas y trazas de aprendizaje, todo en solo lectura. Escucha en `127.0.0.1` salvo que se pida otra cosa de forma expresa.
-
-## Flujo de datos
+Aplicación web estática, `100 %` autónoma y verificable sin servidor de backend, publicada automáticamente en GitHub Pages mediante [`.github/workflows/pages.yml`](../.github/workflows/pages.yml). Combina el **Observatorio de Telemetría e Integridad Experimental** (`uPlot` local, estado completo en URL y modo de trazas locales) con el **Atlas Interactivo de Arquitectura MARS-TITAN V15** (`5` familias canónicas `F1–F5`, `2` datasets bitemporales `DS1` 1926–2026 y `DS2` 2000–2026, matriz de hardware bare-metal `AMD EPYC G4` / `ARM64 Grace` / `Blackwell sm_120·sm_121` y aviso explícito de honestidad científica: `0` entrenamientos predictivos V15 ejecutados aún y `Mode B` `2024+` sellado).
 
 ```mermaid
 flowchart LR
-  R["Recibos de entrenamiento<br/>run.json, receipt.json"] --> C["Recolector<br/>collect_observatory.py --watch"]
-  K["Campañas por ventanas<br/>summary.json y jobs/"] --> C
-  C --> P["Salida pública<br/>observatory.json, pages/ y windows/"]
-  P --> B["Rama observatory-data"] --> A["Actions: solo Pages"] --> W["Navegador en modo Pages<br/>consulta condicional cada 60 s"]
-  P --> S["serve_observatory.py<br/>127.0.0.1"]
-  K --> S
-  T["Paquetes de trazas<br/>manifiesto y bloque binario"] --> S
-  N["NVML, /proc y statvfs"] --> S
-  S -- "SSE: índice, telemetría, campañas, trazas" --> L["Navegador en directo"]
+    A["Artefactos locales o snapshot estático (site/data/observatory.json)"] --> B["site/sources.mjs y site/model.mjs (Validación, frescura e índices)"]
+    C["site/atlas.mjs (Atlas canónico V15: Familias F1..F5, DS1/DS2 y Hardware 0-ULP)"] --> D["site/view-method.mjs (Esquemas SVG interactivos, ecuaciones e invariantes)"]
+    B --> E["site/app.js + Vistas uPlot (Campaña, Curvas, Recursos, Memoria, RL y Registros)"]
+    D --> E
 ```
 
-El servidor local no escribe en ninguna de sus fuentes ni toma el bloqueo de las campañas. Lee el índice cuando cambia su identidad de archivo y avisa al navegador, que lo descarga con la misma petición condicional que en Pages.
+---
 
-## Modo directo
+## Arquitectura del Frontend y Contratos de Seguridad
+
+- **Cero dependencias externas en tiempo de ejecución (`CSP: default-src 'self'`):** Tipografías autoalojadas en `fonts/` (`Newsreader`, `Atkinson Hyperlegible Next` y `Atkinson Hyperlegible Mono` en `.woff2`) y motor gráfico [`vendor/uplot/`](vendor/uplot/LICENSE) (`uPlot 1.6.32`). Cero etiquetas `<script>` o `<style>` en línea y cero atributos HTML `style="..."`.
+- **Estado reproducible en la URL ([`urlstate.mjs`](urlstate.mjs)):** El fragmento `#vista=...` codifica pestaña activa, mercado, familia, variante, serie, ventana temporal y tema visual sin recargar la página.
+- **Accesibilidad y movimiento reducido:** Navegación completa por teclado (`ArrowLeft`, `ArrowRight`, `Home`, `End` sobre `[role="tablist"]`), contraste WCAG AA en tema claro y oscuro, numerales tabulares y respeto estricto de `@media (prefers-reduced-motion: reduce)`.
+- **Módulos principales:**
+  - [`index.html`](index.html) y [`styles.css`](styles.css) — Estructura semántica, franja de estado científico V15 y sistema de diseño editorial/técnico.
+  - [`atlas.mjs`](atlas.mjs) y [`view-method.mjs`](view-method.mjs) — Datos estructurados puros y renderizador interactivo SVG/DOM del **Atlas Arquitectónico MARS-TITAN V15** (`F1–F5`, `DS1`/`DS2`, hardware multi-arquitectura e invariantes Wave-3).
+  - [`app.js`](app.js), [`state.mjs`](state.mjs), [`model.mjs`](model.mjs), [`sources.mjs`](sources.mjs), [`charts.mjs`](charts.mjs), [`decimate.mjs`](decimate.mjs), [`traces.mjs`](traces.mjs), [`drawer.mjs`](drawer.mjs), [`ui.mjs`](ui.mjs), [`format.mjs`](format.mjs) y [`scheduler.mjs`](scheduler.mjs) — Núcleo reactivo ligero y vistas de telemetría (`view-campaign.mjs`, `view-curves.mjs`, `view-resources.mjs`, `view-traces.mjs`, `view-policies.mjs`, `view-records.mjs`).
+
+---
+
+## Ejecución Local y Suite de Pruebas (`make docs`)
+
+Para abrir la aplicación localmente con las mismas cabeceras de seguridad que GitHub Pages:
 
 ```bash
-uv run --locked python scripts/serve_observatory.py \
-  --public-dir RUTA_DE_LA_SALIDA_PUBLICA_DEL_RECOLECTOR \
-  --config configs/observatory/campaigns.json \
-  --campaign A=RUTA_DE_UNA_CAMPAÑA_POR_VENTANAS \
-  --traces-dir RUTA_DE_LOS_PAQUETES_DE_TRAZAS
+uv run python scripts/serve_observatory.py --port 8765
 ```
 
-Todas las fuentes son opcionales. Sin `--public-dir` solo hay telemetría. La orden imprime la dirección, por defecto `http://127.0.0.1:8765/`, y termina con `Ctrl+C`. Los límites son de cuatro clientes SSE, dos eventos por segundo y cliente, 24 conexiones, 8 MiB por archivo JSON y 256 MiB por paquete de trazas. `--allow-remote` es necesario para escuchar fuera del bucle local.
-
-Los paquetes de trazas se preparan a partir de la carpeta del registrador de aprendizaje, sin modificarla. Con `--root` y `--watch` se mantienen al día todas las carpetas `traces/` de una salida:
+Para ejecutar todas las pruebas unitarias y de contratos de módulos (`site/tests/*.test.mjs`):
 
 ```bash
-uv run --locked python scripts/export_learning_traces.py \
-  --traces RUTA_DEL_REGISTRADOR --output RUTA_DE_LOS_PAQUETES \
-  --name NOMBRE --run-id RUN_ID --attempt-id ATTEMPT_ID --model-id MODEL_ID
-uv run --locked python scripts/export_learning_traces.py \
-  --root SALIDA_DE_LA_CAMPAÑA --output RUTA_DE_LOS_PAQUETES --watch 30
+make docs
 ```
 
-## Código
-
-| Archivo | Responsabilidad |
-| --- | --- |
-| `state.mjs` | Contrato del índice, de las páginas y de las matrices de campañas por ventanas, visibilidad de fases reservadas y CSV. |
-| `model.mjs` | Estructuras derivadas puras: series de campañas, matrices, curvas, medianas, ritmo y estimaciones. |
-| `sources.mjs` | Lectura condicional, páginas inmutables y flujo SSE. |
-| `scheduler.mjs` | Un único fotograma por lote de cambios y pausa con la pestaña oculta. |
-| `decimate.mjs` | Reducción M4 de series largas con índices de la serie original. |
-| `traces.mjs` | Lectura y verificación de paquetes de trazas binarios. |
-| `charts.mjs` | Líneas sobre uPlot, dispersión y mapas de calor en canvas, escalas cividis y divergente. |
-| `view-*.mjs`, `drawer.mjs` | Una vista por archivo y el detalle de una ejecución. |
-| `app.js` | Estado de la página, modos, URL, avisos y planificación. |
-
-uPlot 1.6.32 y las fuentes Atkinson Hyperlegible Next, Atkinson Hyperlegible Mono y Newsreader se sirven desde `vendor/` y `fonts/`, con sus licencias. La política de seguridad no admite scripts ni estilos de otros orígenes.
-
-## Pruebas
-
-```bash
-node --test site/tests/*.test.mjs
-node site/tests/observatory-browser.mjs RUTA/playwright/index.mjs [CARPETA_DE_CAPTURAS]
-OBSERVATORY_PYTHON="uv run --locked python" node site/tests/live-browser.mjs RUTA/playwright/index.mjs
-OBSERVATORY_PYTHON="uv run --locked python" node site/tests/benchmark-browser.mjs RUTA/playwright/index.mjs [CARPETA_PUBLICA] [SEGUNDOS]
-```
-
-Las pruebas unitarias no necesitan navegador. `observatory-browser.mjs` imita Pages con un servidor de Node que responde 304 y recorre consulta condicional, reintento tras un 503, URL, teclado, fase reservada, CSV, texto hostil, importación local, temas, movimiento reducido y anchos de 320 a 1440 píxeles. `observatory-browser.mjs` comprueba también el selector de campañas por ventanas y que su matriz inmutable se descarga una vez. `live-browser.mjs` arranca el servidor de Python real y comprueba SSE, actualización de campañas e índice, límite de clientes y liberación de plazas. `benchmark-browser.mjs` mide un millón de puntos y la CPU en reposo y no aprueba ni suspende. Las tres usan Playwright y Chrome locales y datos ficticios rotulados como prueba. Ninguna se ejecuta en GitHub Actions.
-
-La auditoría previa al rediseño, las decisiones y las medidas están en [docs/engineering/observatory.md](../docs/engineering/observatory.md) y en [docs/engineering/observatory-ux-audit.md](../docs/engineering/observatory-ux-audit.md).
+Referencias científicas vinculadas desde el Atlas:
+- [`../README.md`](../README.md) — Visión general de MARS-TITAN V15.
+- [`../docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md`](../docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md) — Dossier completo de las `35` innovaciones Wave-3 y `32` proposiciones formales.
+- [`../docs/research/v15_master_scientific_defense_and_audit_ledger.md`](../docs/research/v15_master_scientific_defense_and_audit_ledger.md) — Libro mayor de defensa científica y auditoría (§1–§10).
+- [`../reports/v15_observability_telemetry_benchmark.md`](../reports/v15_observability_telemetry_benchmark.md) — Informe de telemetría y rendimiento del observatorio V15.
