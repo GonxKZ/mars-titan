@@ -19,6 +19,7 @@ set_property(CACHE MARS_TITAN_SANITIZER PROPERTY STRINGS none address-undefined 
 option(MARS_TITAN_ENABLE_COVERAGE "Instrumentar cobertura de líneas y ramas" OFF)
 option(MARS_TITAN_PROFILE "Conservar punteros de pila para perfilado" OFF)
 option(MARS_TITAN_ENABLE_IPO "Activar LTO/IPO cuando sea compatible" OFF)
+option(MARS_TITAN_NATIVE_ARCH "Enable bare-metal -march=native -mtune=native (AMD EPYC G4 x86-64 & ARM64 Grace) while preserving strict IEEE -fno-fast-math -ffp-contract=off" OFF)
 
 add_library(mars_titan_native_options INTERFACE)
 add_library(mars_titan::native_options ALIAS mars_titan_native_options)
@@ -26,6 +27,8 @@ target_compile_features(mars_titan_native_options INTERFACE cxx_std_20)
 target_compile_options(mars_titan_native_options INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Wall -Wextra -fno-fast-math -ffp-contract=off>
     $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,AppleClang>>:-Wall -Wextra -fno-fast-math -ffp-contract=off>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>,$<BOOL:${MARS_TITAN_NATIVE_ARCH}>>:-O3 -march=native -mtune=native -fno-fast-math -ffp-contract=off>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,AppleClang>,$<BOOL:${MARS_TITAN_NATIVE_ARCH}>>:-O3 -march=native -mtune=native -fno-fast-math -ffp-contract=off>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4 /fp:strict>
     $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:MSVC>>:/W4 /fp:strict>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>,$<BOOL:${MARS_TITAN_WARNINGS_AS_ERRORS}>>:-Werror>

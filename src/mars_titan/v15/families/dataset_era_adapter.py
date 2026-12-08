@@ -60,6 +60,9 @@ CN_INTRADAY_2006_START_TS_NS: int = 1_136_073_600_000_000_000  # 2006-01-01T00:0
 CRYPTO_DAILY_2014_START_TS_NS: int = 1_388_534_400_000_000_000  # 2014-01-01T00:00:00Z (spot daily)
 CRYPTO_2017_START_TS_NS: int = 1_483_228_800_000_000_000  # 2017-01-01T00:00:00Z (1m & derivs)
 SEAL_CUTOFF_TS_NS: int = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
+MAX_VALID_TS_NS: int = (
+    1 << 62
+)  # Exclusive upper bound preventing int64 subtraction overflow (INV-T1)
 
 PADDING_ASSET_UID: int = -1
 MAX_VALID_ASSET_UID: int = (1 << 62) - 1  # 0x3FFFFFFFFFFFFFFF (§12.2 62-bit canonical UID)
@@ -696,12 +699,40 @@ def enforce_mode_a_seal(
     label_avail_ts_ns: Tensor | None = None,
     public_avail_ts_ns: Tensor | None = None,
 ) -> None:
-    """Hard Mode A boundary guard: raises ``ValueError`` if ANY timestamp is >= 2024-01-01Z."""
+    """Hard Mode A boundary guard (< 2024-01-01Z) and Mode B INV-T1 upper bound (< 2^62)."""
     mode = parse_data_mode(data_mode)
+    dec = _assert_int_tensor(decision_ts_ns, "decision_ts_ns")
+    lbl = (
+        _assert_int_tensor(label_avail_ts_ns, "label_avail_ts_ns")
+        if label_avail_ts_ns is not None
+        else None
+    )
+    pub = (
+        _assert_int_tensor(public_avail_ts_ns, "public_avail_ts_ns")
+        if public_avail_ts_ns is not None
+        else None
+    )
     if mode != DataMode.MODE_A_PRE2024:
+        if dec.numel() > 0 and bool((dec >= MAX_VALID_TS_NS).any().item()):
+            max_ts = int(dec.max().item())
+            raise ValueError(
+                f"TIMESTAMP UPPER BOUND VIOLATION: decision_ts_ns contains timestamp {max_ts} "
+                f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
+            )
+        if lbl is not None and lbl.numel() > 0 and bool((lbl >= MAX_VALID_TS_NS).any().item()):
+            max_lbl = int(lbl.max().item())
+            raise ValueError(
+                f"TIMESTAMP UPPER BOUND VIOLATION: label_avail_ts_ns contains timestamp {max_lbl} "
+                f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
+            )
+        if pub is not None and pub.numel() > 0 and bool((pub >= MAX_VALID_TS_NS).any().item()):
+            max_pub = int(pub.max().item())
+            raise ValueError(
+                f"TIMESTAMP UPPER BOUND VIOLATION: public_avail_ts_ns contains timestamp {max_pub} "
+                f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
+            )
         return
 
-    dec = _assert_int_tensor(decision_ts_ns, "decision_ts_ns")
     if dec.numel() > 0 and bool((dec >= SEAL_CUTOFF_TS_NS).any().item()):
         max_ts = int(dec.max().item())
         raise ValueError(
@@ -709,8 +740,7 @@ def enforce_mode_a_seal(
             f">= SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS}, 2024-01-01T00:00:00Z)"
         )
 
-    if label_avail_ts_ns is not None:
-        lbl = _assert_int_tensor(label_avail_ts_ns, "label_avail_ts_ns")
+    if lbl is not None:
         if lbl.numel() > 0 and bool((lbl >= SEAL_CUTOFF_TS_NS).any().item()):
             max_lbl = int(lbl.max().item())
             raise ValueError(
@@ -718,8 +748,7 @@ def enforce_mode_a_seal(
                 f">= SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS}, 2024-01-01T00:00:00Z)"
             )
 
-    if public_avail_ts_ns is not None:
-        pub = _assert_int_tensor(public_avail_ts_ns, "public_avail_ts_ns")
+    if pub is not None:
         if pub.numel() > 0 and bool((pub >= SEAL_CUTOFF_TS_NS).any().item()):
             max_pub = int(pub.max().item())
             raise ValueError(
@@ -1187,10 +1216,16 @@ def map_unified_6stream_to_canonical_8stream(
                     f"{era.value} (allowed={sorted(allowed_insts)})"
                 )
         min_active_ts = int(dec_4d[vm_4d].min().item())
+        max_active_ts = int(dec_4d[vm_4d].max().item())
         if min_active_ts < EARLIEST_VALID_TS_NS:
             raise ValueError(
                 f"Active decision_ts_ns {min_active_ts} precedes earliest valid era "
                 f"1926-01-01Z ({EARLIEST_VALID_TS_NS})"
+            )
+        if max_active_ts >= MAX_VALID_TS_NS:
+            raise ValueError(
+                f"TIMESTAMP UPPER BOUND VIOLATION: active decision_ts_ns {max_active_ts} "
+                f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
             )
         if era == DatasetEra.DATASET_2000 and min_active_ts < MODERN_2000_START_TS_NS:
             raise ValueError(
@@ -1826,10 +1861,16 @@ class DatasetEraAdapter(nn.Module):
                                 "each active asset in a session must have a unique 64-bit asset_uid"
                             )
             min_active_ts = int(dec_4d[valid_mask].min().item())
+            max_active_ts = int(dec_4d[valid_mask].max().item())
             if min_active_ts < EARLIEST_VALID_TS_NS:
                 raise ValueError(
                     f"Active decision_ts_ns {min_active_ts} precedes earliest valid era "
                     f"1926-01-01Z ({EARLIEST_VALID_TS_NS})"
+                )
+            if max_active_ts >= MAX_VALID_TS_NS:
+                raise ValueError(
+                    f"TIMESTAMP UPPER BOUND VIOLATION: active decision_ts_ns {max_active_ts} "
+                    f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
                 )
             if (
                 self.dataset_era == DatasetEra.DATASET_2000
@@ -2453,8 +2494,20 @@ class ObservedSlotEncoder(nn.Module):
         tri = packed.reshape(*packed.shape[:-1], slots, 3)
         vals = tri[..., 0]
         raw_tag = tri[..., 1]
-        era_tag = torch.round(raw_tag.clamp(-1.0, 1.0)).to(dtype=torch.int8)
-        log_age = tri[..., 2].clamp_min(0.0)
+        raw_age = tri[..., 2]
+        if not bool(torch.isfinite(raw_tag).all()):
+            raise ValueError("unpack_triplets: non-finite era_tag (NaN/Inf) in packed triplet")
+        if bool(((raw_tag != torch.trunc(raw_tag)) | (raw_tag < -1.0) | (raw_tag > 1.0)).any()):
+            raise ValueError(
+                "unpack_triplets: era_tag in packed triplet must be exact {-1.0, 0.0, +1.0}"
+            )
+        era_tag = raw_tag.to(dtype=torch.int8)
+        active = era_tag >= 0
+        if bool(((~torch.isfinite(raw_age) | (raw_age < 0.0)) & active).any()):
+            raise ValueError(
+                "unpack_triplets: active slots require finite non-negative log_age >= 0.0"
+            )
+        log_age = torch.where(active, raw_age, torch.zeros_like(raw_age))
         return vals, era_tag, log_age
 
     def encode(
@@ -2692,6 +2745,7 @@ __all__ = [
     "LEGAL_MARKET_INSTRUMENT_PAIRS",
     "LabelAbsentReason",
     "MAX_VALID_ASSET_UID",
+    "MAX_VALID_TS_NS",
     "MODERN_2000_START_TS_NS",
     "MarketId",
     "ModalityPresence",

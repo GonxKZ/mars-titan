@@ -615,11 +615,17 @@ def test_inverse_noise_weights_precision_ordering_conservation_fm8_and_fp32():
         )
         assert float(np.max(np.abs(rs.weights - res.weights))) < 1e-11
 
-    # Strict 0.000e+00 prefix causality & FM-8 isolation
+    # Strict 0.000e+00 prefix causality & FM-8 isolation (maintaining valid OHLC envelope)
     c_fut = close.copy()
+    o_fut = open_px.copy()
+    h_fut = high_px.copy()
+    l_fut = low_px.copy()
     c_fut[35:, :] *= 100.0
+    o_fut[35:, :] *= 100.0
+    h_fut[35:, :] *= 100.0
+    l_fut[35:, :] *= 100.0
     rf = causal_inverse_noise_weights_fp64(
-        c_fut, parts, open_px=open_px, high_px=high_px, low_px=low_px, adv_usd=adv, window=15
+        c_fut, parts, open_px=o_fut, high_px=h_fut, low_px=l_fut, adv_usd=adv, window=15
     )
     rb = causal_inverse_noise_weights_fp64(
         close, parts, open_px=open_px, high_px=high_px, low_px=low_px, adv_usd=adv, window=15
@@ -627,9 +633,15 @@ def test_inverse_noise_weights_precision_ordering_conservation_fm8_and_fp32():
     assert float(np.max(np.abs(rb.weights[:35] - rf.weights[:35]))) == 0.0
 
     c_bl = close.copy()
-    c_bl[:, 3:] = 99999.0
+    o_bl = open_px.copy()
+    h_bl = high_px.copy()
+    l_bl = low_px.copy()
+    c_bl[:, 3:] *= 1000.0
+    o_bl[:, 3:] *= 1000.0
+    h_bl[:, 3:] *= 1000.0
+    l_bl[:, 3:] *= 1000.0
     rbl = causal_inverse_noise_weights_fp64(
-        c_bl, parts, open_px=open_px, high_px=high_px, low_px=low_px, adv_usd=adv, window=15
+        c_bl, parts, open_px=o_bl, high_px=h_bl, low_px=l_bl, adv_usd=adv, window=15
     )
     assert float(np.max(np.abs(rb.weights[:, :3] - rbl.weights[:, :3]))) == 0.0
 
@@ -2566,7 +2578,7 @@ def test_pass3_modwt_subnormal_divide_and_inverse_noise_hardening():
     assert np.all(np.isfinite(rw_sat.weights))
     assert np.all(np.isfinite(rw_sat.composite_noise_var))
 
-    # Carbon P2-02: reject ALL finite high_px < low_px inversions (including <= 0), allow (0, 0)
+    # Carbon P2-02 & Wave-3 CX-03: reject ALL finite OHLC inversions and non-positive active prices
     for h_val, l_val in ((0.0, 1.0), (-10.0, 98.0), (-2.0, -1.0)):
         with pytest.raises(ValueError, match="OHLC inversion detected"):
             causal_inverse_noise_weights_fp64(
@@ -2575,13 +2587,21 @@ def test_pass3_modwt_subnormal_divide_and_inverse_noise_hardening():
                 high_px=np.full((10, 2), h_val, dtype=np.float64),
                 low_px=np.full((10, 2), l_val, dtype=np.float64),
             )
-    rw_zero = causal_inverse_noise_weights_fp64(
+    with pytest.raises(ValueError, match="OHLC"):
+        causal_inverse_noise_weights_fp64(
+            close,
+            [17, 17],
+            high_px=np.zeros((10, 2), dtype=np.float64),
+            low_px=np.zeros((10, 2), dtype=np.float64),
+        )
+    rw_zero_abs = causal_inverse_noise_weights_fp64(
         close,
         [17, 17],
         high_px=np.zeros((10, 2), dtype=np.float64),
         low_px=np.zeros((10, 2), dtype=np.float64),
+        era_tags=np.full((10, 2), -1, dtype=np.int8),
     )
-    assert np.all(np.isfinite(rw_zero.weights))
+    assert np.all(np.isfinite(rw_zero_abs.weights))
 
 
 @given(

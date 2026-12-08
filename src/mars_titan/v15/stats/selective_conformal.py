@@ -19,6 +19,7 @@ Implements finite-sample, embargoed-block distribution-free risk control (§11.1
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
@@ -2217,6 +2218,7 @@ class _DelayedFeedbackItem:
     selected: bool
     loss: float
     include_prob: float
+    score: float | None = None
 
 
 class CAOCRCController:
@@ -2315,7 +2317,9 @@ class CAOCRCController:
         self._pending: list[_DelayedFeedbackItem] = []
         self._last_clock_ts_ns: int | None = None
         self._next_decision_id: int = 1
-        self._recorded_decisions: dict[int, tuple[int, bool, float]] = {}
+        self._recorded_decisions: dict[int, tuple[int, bool, float, float]] = {}
+        self._unclaimed_scores: dict[tuple[int, bool, float], deque[float]] = {}
+        self._unclaimed_order: deque[tuple[int, bool, float]] = deque()
         self.n_matured_updates: int = 0
         self.n_decisions: int = 0
         self.n_selected: int = 0
@@ -2351,7 +2355,16 @@ class CAOCRCController:
                 weight = 1.0 / item.include_prob
                 self.last_ipw_weight = weight
                 self.ipw_weight_sum += weight
-                grad = weight * (item.loss - self.alpha)
+                # DR-SCRC Horvitz-Thompson target-policy indicator 1[s_t >= lambda]:
+                # E[1[selected_t] * (1[s_t >= lambda] / pi_t) * (loss_t - alpha)]
+                # = 1[s_t >= lambda] * (loss_t - alpha), preventing 1/pi_t threshold explosions
+                # on explored abstentions (s_t < lambda) while staying unbiased under delay D > 0.
+                in_target = (
+                    (item.score >= self.threshold)
+                    if (item.score is not None)
+                    else (item.include_prob >= 1.0 - 1e-12)
+                )
+                grad = (weight * (item.loss - self.alpha)) if in_target else 0.0
                 self.threshold = float(
                     np.clip(
                         self.threshold + self.step_size * grad,
@@ -2374,6 +2387,21 @@ class CAOCRCController:
             self.threshold_history.append(self.threshold)
         return len(matured)
 
+    def _push_unclaimed_score(self, key: tuple[int, bool, float], score_f: float) -> None:
+        dq = self._unclaimed_scores.get(key)
+        if dq is None:
+            dq = deque()
+            self._unclaimed_scores[key] = dq
+        dq.append(score_f)
+        self._unclaimed_order.append(key)
+        while len(self._unclaimed_order) > 65536:
+            old_k = self._unclaimed_order.popleft()
+            old_dq = self._unclaimed_scores.get(old_k)
+            if old_dq:
+                old_dq.popleft()
+                if not old_dq:
+                    self._unclaimed_scores.pop(old_k, None)
+
     def decide(self, score: float, *, current_ts_ns: int) -> tuple[bool, float, float]:
         """Drain matured feedback up to ``current_ts_ns`` and return ``(sel, pi_t, threshold)``."""
         if isinstance(score, bool):
@@ -2387,22 +2415,37 @@ class CAOCRCController:
         self.n_decisions += 1
         if score_f >= lam:
             self.n_selected += 1
+            self._push_unclaimed_score((now, True, 1.0), score_f)
             return True, 1.0, lam
         if self.exploration_prob > 0.0:
             if _sample_exact_bernoulli(self._rng, self.exploration_prob):
                 self.n_selected += 1
                 self.n_explored += 1
+                self._push_unclaimed_score((now, True, self.exploration_prob), score_f)
                 return True, self.exploration_prob, lam
+            self._push_unclaimed_score((now, False, self.exploration_prob), score_f)
             return False, self.exploration_prob, lam
+        self._push_unclaimed_score((now, False, 0.0), score_f)
         return False, 0.0, lam
 
     def decide_with_id(self, score: float, *, current_ts_ns: int) -> tuple[int, bool, float, float]:
         """Like ``decide()``, returning ``(decision_id, sel, pi_t, threshold)`` bound for IPW."""
+        if isinstance(score, bool):
+            raise TypeError(f"score must be a finite real number, got bool {score!r}")
+        score_f = float(score)
         now = _checked_ts_int(current_ts_ns, "current_ts_ns")
         sel, pi_t, lam = self.decide(score, current_ts_ns=now)
+        u_key = (now, sel, pi_t)
+        dq = self._unclaimed_scores.get(u_key)
+        if dq:
+            dq.pop()
+            if not dq:
+                self._unclaimed_scores.pop(u_key, None)
+        if self._unclaimed_order and self._unclaimed_order[-1] == u_key:
+            self._unclaimed_order.pop()
         dec_id = self._next_decision_id
         self._next_decision_id += 1
-        self._recorded_decisions[dec_id] = (now, sel, pi_t)
+        self._recorded_decisions[dec_id] = (now, sel, pi_t, score_f)
         return dec_id, sel, pi_t, lam
 
     def record_outcome(
@@ -2414,6 +2457,7 @@ class CAOCRCController:
         loss: float,
         include_prob: float | None = None,
         decision_id: int | None = None,
+        score: float | None = None,
     ) -> None:
         """Buffer realized outcome until ``matured_ts_ns`` with mandatory propensity binding.
 
@@ -2440,7 +2484,15 @@ class CAOCRCController:
         loss_f = float(loss)
         if not math.isfinite(loss_f) or loss_f < 0.0:
             raise ValueError(f"loss must be finite and non-negative, got {loss}")
+        score_arg: float | None = None
+        if score is not None:
+            if isinstance(score, bool):
+                raise TypeError(f"score must be a finite real number, got bool {score!r}")
+            score_arg = float(score)
+            if not math.isfinite(score_arg):
+                raise ValueError(f"score must be finite (NaN/Inf rejected), got {score!r}")
 
+        bound_score: float | None = score_arg
         if decision_id is not None:
             dec_key = _checked_ts_int(decision_id, "decision_id")
             # P1-9: Read-only lookup BEFORE all validation checks so an invalid submission
@@ -2448,7 +2500,7 @@ class CAOCRCController:
             rec = self._recorded_decisions.get(dec_key)
             if rec is None:
                 raise ValueError(f"Unknown or already-recorded decision_id={decision_id}")
-            rec_ts, rec_sel, rec_pi = rec
+            rec_ts, rec_sel, rec_pi, rec_score = rec
             if emit_i != rec_ts:
                 raise ValueError(f"emit_ts_ns ({emit_i}) != recorded decision timestamp ({rec_ts})")
             if bool(selected) != rec_sel:
@@ -2459,7 +2511,10 @@ class CAOCRCController:
                     raise ValueError(
                         f"include_prob ({include_prob}) contradicts recorded propensity ({rec_pi})"
                     )
+            if score_arg is not None and score_arg != rec_score:
+                raise ValueError(f"score ({score}) contradicts recorded score ({rec_score})")
             pi = rec_pi
+            bound_score = rec_score
         else:
             dec_key = None
             if include_prob is None:
@@ -2483,9 +2538,16 @@ class CAOCRCController:
                     "Selected outcome must have strictly positive include_prob > 0 with "
                     f"finite 1 / include_prob, got {pi}"
                 )
-        # All validation passed: atomically consume decision_id and append feedback item.
+        # All validation passed: atomically consume decision_id / unclaimed score and append item.
         if dec_key is not None:
             self._recorded_decisions.pop(dec_key)
+        elif bound_score is None:
+            u_key = (emit_i, bool(selected), pi)
+            dq = self._unclaimed_scores.get(u_key)
+            if dq:
+                bound_score = dq.popleft()
+                if not dq:
+                    self._unclaimed_scores.pop(u_key, None)
         self._pending.append(
             _DelayedFeedbackItem(
                 emit_ts_ns=emit_i,
@@ -2493,6 +2555,7 @@ class CAOCRCController:
                 selected=bool(selected),
                 loss=loss_f,
                 include_prob=pi,
+                score=bound_score,
             )
         )
 

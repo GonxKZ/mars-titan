@@ -932,8 +932,11 @@ def test_u10_observed_slot_encoder_arbitrary_dim_and_era_honesty() -> None:
         float((enc.modulate(h, vals_a.detach(), tags, enabled=False) - h).abs().max().item()) == 0.0
     )
 
-    # unpack_triplets arbitrary slot count
-    packed = torch.randn(2, 3 * n_feat, dtype=torch.float32)
+    # unpack_triplets arbitrary slot count (valid exact {-1, 0, +1} era_tag & log_age >= 0)
+    ages = torch.rand(2, n_feat, dtype=torch.float32)
+    packed = torch.stack([vals_a.detach(), tags.to(dtype=torch.float32), ages], dim=-1).reshape(
+        2, 3 * n_feat
+    )
     uv, ut, ua = ObservedSlotEncoder.unpack_triplets(packed)
     assert uv.shape == ut.shape == ua.shape == (2, n_feat)
 

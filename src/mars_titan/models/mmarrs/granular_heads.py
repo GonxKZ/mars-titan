@@ -393,6 +393,16 @@ def _fm8_project_neutral_box_zero_sync(
     """
     device = w_raw.device
     orig_dtype = w_raw.dtype
+    if orig_dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): forbidden dtype {orig_dtype} "
+            "in _fm8_project_neutral_box_zero_sync (only float32/float64 allowed)"
+        )
+    from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+        assert_v15_strict_fp32_runtime,
+    )
+
+    assert_v15_strict_fp32_runtime(w_raw)
     cap = float(pos_cap)
     glim = float(gross_limit)
     n_assets = int(w_raw.shape[0])
@@ -401,14 +411,13 @@ def _fm8_project_neutral_box_zero_sync(
         torch.backends.cudnn.conv.fp32_precision == "tf32"
         or torch.backends.cudnn.rnn.fp32_precision == "tf32"
     )
+    k4_size_ok = (_FM8_NUM_BUCKETS * n_assets) <= 65536 if device.type == "cuda" else n_assets <= 64
     if (
         use_k4_kernel
         and n_assets > 0
-        and (_FM8_NUM_BUCKETS * n_assets) <= 65536
+        and k4_size_ok
         and not is_capturing
         and not is_virgin_cpu_tf32
-        and orig_dtype in (torch.float32, torch.float64)
-        and not (torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"))
     ):
         from mars_titan.v15.kernels.triton_v15_decision_kernels import (
             fused_box_neutral_kkt_proj_fp32,
@@ -426,20 +435,33 @@ def _fm8_project_neutral_box_zero_sync(
         lo_pad = torch.where(t_mask, torch.full_like(z_pad, -cap), torch.zeros_like(z_pad))
         hi_pad = torch.where(t_mask, torch.full_like(z_pad, cap), torch.zeros_like(z_pad))
         err_flag = torch.zeros((1,), device=device, dtype=torch.int32)
+        # Solve pure Euclidean box+neutral projection via K4 (unconstrained L1 inside K4),
+        # then apply exact per-bucket radial L1 scaling below so K4 and >512 FP64 bisection
+        # compute the identical mathematical operator and VJP across all n_assets.
+        box_only_gcap = max(2.0 * float(n_assets) * max(cap, 0.0) + 1.0, max(glim, 0.0) + 1.0)
         w_pad = fused_box_neutral_kkt_proj_fp32(
             z_pad,
             lo_pad,
             hi_pad,
             market_neutral=True,
             target_sum=0.0,
-            gross_cap=glim,
+            gross_cap=box_only_gcap,
             tradable_mask=t_mask,
             check_finite=False,
             strict_feasibility=False,
             out_err_flag=err_flag,
         )
-        w_gathered = w_pad.gather(0, p_row).squeeze(0).to(dtype=orig_dtype)
-        return torch.where(active_row, w_gathered, torch.zeros_like(w_raw))
+        w_box_k4 = torch.where(
+            active_row,
+            w_pad.gather(0, p_row).squeeze(0).to(dtype=torch.float64),
+            torch.zeros((n_assets,), device=device, dtype=torch.float64),
+        )
+        gross_k4 = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
+        gross_k4.scatter_add_(0, p_safe, w_box_k4.abs())
+        scale_k4 = torch.where(
+            gross_k4 > glim, glim / gross_k4.clamp_min(1e-12), torch.ones_like(gross_k4)
+        )
+        return (w_box_k4 * scale_k4[p_safe]).to(dtype=orig_dtype)
 
     w64 = w_raw.to(dtype=torch.float64)
     with torch.no_grad():

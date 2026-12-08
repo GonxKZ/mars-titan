@@ -5173,6 +5173,7 @@ def run_super_champion_trial(
     century_pretrain_epochs: int = 2,
     v15_native_mode: bool = False,
     v15_denoise_v2: bool = False,
+    v15_wave3_arch: bool = False,
     optimizer_mode: Literal["legacy", "muon_fp32_cwd"] = "legacy",
     loss_balancer_mode: Literal["static", "famo"] = "static",
     dfl_pcgrad_kappa: float = 0.0,
@@ -5182,6 +5183,8 @@ def run_super_champion_trial(
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if type(v15_denoise_v2) is not bool:
         raise TypeError(f"v15_denoise_v2 must be strict bool, got {type(v15_denoise_v2).__name__}")
+    if type(v15_wave3_arch) is not bool:
+        raise TypeError(f"v15_wave3_arch must be strict bool, got {type(v15_wave3_arch).__name__}")
     if optimizer_mode not in ("legacy", "muon_fp32_cwd"):
         raise ValueError(
             f"Invalid optimizer_mode={optimizer_mode!r}; expected 'legacy' or 'muon_fp32_cwd'"
@@ -5444,6 +5447,7 @@ def run_super_champion_trial(
         tail_clamp_mode=str(tail_clamp_mode),
         fixed_head_dim=int(fixed_head_dim),
         v15_denoise_v2=bool(v15_denoise_v2),
+        v15_wave3_arch=bool(v15_wave3_arch),
     )
     rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
     rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -5517,6 +5521,9 @@ def run_super_champion_trial(
         denoise_v2_applied=False,
         denoise_v2_audit_sha256=None,
         denoise_v2_rms_delta=None,
+        wave3_arch_enabled=bool(v15_wave3_arch),
+        wave3_arch_applied=False,
+        wave3_arch_invoked_steps=0,
     )
     if v15_native_mode:
         model._v15_native_bundle = v15_bundle  # type: ignore[attr-defined]
@@ -5566,6 +5573,16 @@ def run_super_champion_trial(
                         v15_native_telemetry["fe3_qis_cov_trace"] = float(
                             torch.diagonal(_cov_t.detach(), dim1=-2, dim2=-1).sum().item()
                         )
+    if v15_wave3_arch:
+        _install_v15_wave3_arch_hook(
+            model,
+            family_id=_v15_fam_id,
+            hidden_dim=int(hidden_dim),
+            market=market,
+            device=dev,
+            seed=int(seed),
+            telemetry=v15_native_telemetry,
+        )
     if eff_crypto_ckpt:
         _crypto_tel = load_crypto_pretrain_backbone_fm8_isolated(
             model, eff_crypto_ckpt, target_market=market
@@ -8857,6 +8874,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     tail_clamp_mode=str(getattr(args, "tail_clamp_mode", "legacy_050")),
                     fixed_head_dim=int(getattr(args, "fixed_head_dim", 0)),
                     v15_denoise_v2=bool(getattr(args, "v15_denoise_v2", False)),
+                    v15_wave3_arch=bool(getattr(args, "v15_wave3_arch", False)),
                 )
                 rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
                 rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -8939,6 +8957,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     artifact_dir=eff_art_dir,
                     v15_native_mode=bool(getattr(args, "v15_native_mode", False)),
                     v15_denoise_v2=bool(getattr(args, "v15_denoise_v2", False)),
+                    v15_wave3_arch=bool(getattr(args, "v15_wave3_arch", False)),
                     optimizer_mode=str(getattr(args, "optimizer_mode", "legacy")),  # type: ignore[arg-type]
                     loss_balancer_mode=str(getattr(args, "loss_balancer_mode", "static")),  # type: ignore[arg-type]
                     dfl_pcgrad_kappa=float(getattr(args, "dfl_pcgrad_kappa", 0.0)),
@@ -9370,6 +9389,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--v15-wave3-arch",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt-in V15 Wave-3 mathematical architecture organ (V15Wave3ArchitectureSuite): "
+            "lazy Single-Zero residual organ across F1..F5 (default False => 0.000e+00 exact no-op)"
+        ),
+    )
+    ap.add_argument(
         "--optimizer-mode",
         choices=("legacy", "muon_fp32_cwd"),
         default="legacy",
@@ -9764,7 +9792,22 @@ def _validate_session_fm8_tensor(
             f"Malformed {key_name}: expected 1D tensor of shape ({n_assets},), "
             f"got shape={tuple(raw_pids.shape)}"
         )
-    if n_assets > 0 and not (raw_pids.is_cuda and torch.cuda.is_current_stream_capturing()):
+    if n_assets > 0 and raw_pids.device.type == "cpu":
+        p_cpu = raw_pids.detach().to(dtype=torch.int64)
+        lut = _get_session_fm8_lut_cpu()
+        in_bounds = (p_cpu >= -1) & (p_cpu < 128)
+        lut_ok = in_bounds & lut[(p_cpu + 1).clamp(0, 128)]
+        # Zero-sync OOB trap: 0 host syncs on valid batches; materializes bad_codes only on error.
+        trap = torch.zeros((1,), dtype=torch.long, device=p_cpu.device)
+        try:
+            _ = torch.index_select(trap, 0, (~lut_ok).any().to(dtype=torch.long).reshape(1))
+        except (IndexError, RuntimeError) as exc:
+            bad_codes = sorted({int(x) for x in torch.unique(p_cpu[~lut_ok]).tolist()})
+            raise ValueError(
+                f"ILLEGAL_FM8_PARTITION_ID: {key_name} contains codes {bad_codes} not in "
+                f"{{-1}} | canonical 9-code legal allowlist {sorted(_CANONICAL_FM8_LEGAL_PIDS)}"
+            ) from exc
+    elif n_assets > 0 and not (raw_pids.is_cuda and torch.cuda.is_current_stream_capturing()):
         p_cpu = raw_pids.detach().to(device="cpu", dtype=torch.int64)
         lut = _get_session_fm8_lut_cpu()
         in_bounds = (p_cpu >= -1) & (p_cpu < 128)
@@ -10619,6 +10662,182 @@ def _install_v15_native_organs_hook(
     model._w2_v15_native_organs_hooked = True  # type: ignore[attr-defined]
 
 
+def _install_v15_wave3_arch_hook(
+    model: nn.Module,
+    *,
+    family_id: str,
+    hidden_dim: int,
+    market: str,
+    device: torch.device,
+    seed: int,
+    telemetry: dict[str, Any],
+) -> None:
+    """Lazily attach ``V15Wave3ArchitectureSuite`` Single-Zero residual organ across ``F1..F5``.
+
+    Installed ONLY when ``--v15-wave3-arch`` is ``True`` (zero import/RNG/runtime effect when
+    ``False``). Preserves Step-0 ``0.000e+00`` identity on ``final_hidden`` and ``alpha``, live
+    Step-0 gradient flow into ``w_out`` (``FM-5`` deadlock-free), ``FM-8`` & ``PAD=-1`` isolation,
+    and ``copy.deepcopy(model)`` independence.
+    """
+    if getattr(model, "_w3_v15_wave3_arch_hooked", False):
+        return
+    orig_fs = getattr(model, "forward_session", None)
+    if not callable(orig_fs):
+        return
+    orig_fs_is_self_bound = getattr(orig_fs, "__self__", None) is model
+    orig_fs_fn = orig_fs.__func__ if orig_fs_is_self_bound else orig_fs  # type: ignore[union-attr]
+
+    from mars_titan.v15.contracts.types import InstrumentType, MarketId
+    from mars_titan.v15.tier_b.wave3_mathematical_innovations import V15Wave3ArchitectureSuite
+
+    fork_devs = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devs):
+        torch.manual_seed(int(seed) + 3000)
+        w3_suite = V15Wave3ArchitectureSuite(str(family_id), d_model=int(hidden_dim)).to(
+            device=device
+        )
+        w3_alpha_proj = nn.Linear(int(hidden_dim), 6, bias=False, dtype=torch.float32)
+        nn.init.orthogonal_(w3_alpha_proj.weight)
+        w3_alpha_proj = w3_alpha_proj.to(device=device)
+
+    model.v15_wave3_suite = w3_suite  # type: ignore[assignment]
+    model.v15_wave3_alpha_proj = w3_alpha_proj  # type: ignore[assignment]
+    telemetry["wave3_arch_applied"] = True
+
+    mkt_u = str(market).strip().upper()
+    if mkt_u == "CRYPTO":
+        default_mid = int(MarketId.CRYPTO_24X7)
+        default_itype = int(InstrumentType.CRYPTO_SPOT)
+    elif mkt_u == "CN":
+        default_mid = int(MarketId.CN_A)
+        default_itype = int(InstrumentType.SINGLE_STOCK_CN)
+    else:
+        default_mid = int(MarketId.US_EQ)
+        default_itype = int(InstrumentType.SINGLE_STOCK_US)
+    default_pid = default_mid * 16 + default_itype
+
+    def _v15_wave3_forward_session(
+        _self: nn.Module,
+        batch: dict[str, torch.Tensor],
+        state: dict[str, object] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        def _call_orig_fs(
+            b_arg: dict[str, torch.Tensor], st_arg: Any, kw_arg: dict[str, Any]
+        ) -> dict[str, Any]:
+            if orig_fs_is_self_bound:
+                return orig_fs_fn(_self, b_arg, state=st_arg, **kw_arg)
+            return orig_fs_fn(b_arg, state=st_arg, **kw_arg)
+
+        suite_m = getattr(_self, "v15_wave3_suite", None)
+        proj_m = getattr(_self, "v15_wave3_alpha_proj", None)
+        out = _call_orig_fs(batch, state, kwargs)
+        if suite_m is None or not isinstance(out, dict):
+            return out
+        fh = out.get("final_hidden")
+        if not (isinstance(fh, torch.Tensor) and fh.ndim == 2 and int(fh.shape[0]) > 0):
+            return out
+
+        n_assets = int(fh.shape[0])
+        dev_h = fh.device
+        resolved_pids = _resolve_session_fm8_tensor(batch, n_assets)
+        if resolved_pids is not None:
+            fm8_1d = resolved_pids.detach().to(device=dev_h, dtype=torch.int64)
+        else:
+            fm8_1d = torch.full((n_assets,), default_pid, device=dev_h, dtype=torch.int64)
+        valid_1d = fm8_1d >= 0
+        fm8_eff = torch.where(
+            valid_1d,
+            fm8_1d,
+            torch.full((n_assets,), -1, device=dev_h, dtype=torch.int64),
+        )
+        day_raw = batch.get("day_int")
+        if (
+            isinstance(day_raw, torch.Tensor)
+            and day_raw.ndim <= 1
+            and int(day_raw.numel()) == 1
+            and not day_raw.is_floating_point()
+            and not day_raw.is_complex()
+            and day_raw.dtype != torch.bool
+        ):
+            ts_1d = (
+                day_raw.detach().to(device=dev_h, dtype=torch.int64).reshape(1).expand(n_assets)
+                * _NS_PER_DAY_PY
+            )
+        elif (
+            isinstance(day_raw, np.ndarray)
+            and not isinstance(day_raw, np.ma.MaskedArray)
+            and day_raw.ndim == 0
+            and day_raw.dtype != np.bool_
+            and np.issubdtype(day_raw.dtype, np.integer)
+        ):
+            ts_1d = torch.full(
+                (n_assets,), int(day_raw.item()) * _NS_PER_DAY_PY, device=dev_h, dtype=torch.int64
+            )
+        elif isinstance(day_raw, (int, np.integer)) and not isinstance(day_raw, (bool, np.bool_)):
+            ts_1d = torch.full(
+                (n_assets,), int(day_raw) * _NS_PER_DAY_PY, device=dev_h, dtype=torch.int64
+            )
+        else:
+            ts_1d = torch.full(
+                (n_assets,), 1_672_531_200_000_000_000, device=dev_h, dtype=torch.int64
+            )
+
+        # Pure zero-sync path (0 `.item()` calls): V15Wave3ArchitectureSuite already handles
+        # partial and all-PAD=-1 batches with 0 host syncs and exact 0.000e+00 output.
+        h_w3 = suite_m(fh, fm8_partition_ids=fm8_eff, timestamps_ns=ts_1d)
+        vm_2d = valid_1d.unsqueeze(-1)
+        h_w3_clean = torch.where(vm_2d, h_w3, torch.zeros_like(h_w3))
+        delta_h = torch.where(vm_2d, h_w3_clean - fh, torch.zeros_like(fh))
+        out["final_hidden"] = h_w3_clean
+
+        alpha_cur = out.get("alpha")
+        if (
+            proj_m is not None
+            and isinstance(alpha_cur, torch.Tensor)
+            and alpha_cur.ndim == 2
+            and int(alpha_cur.shape[0]) == n_assets
+        ):
+            raw_da = proj_m(delta_h.to(dtype=torch.float32))
+            n_h_a = min(int(alpha_cur.shape[1]), int(raw_da.shape[1]))
+            da_64 = raw_da[:, :n_h_a].to(device=alpha_cur.device, dtype=torch.float64)
+            v_dev = valid_1d.to(device=alpha_cur.device)
+            p_safe = torch.where(
+                v_dev,
+                fm8_eff.to(device=alpha_cur.device, dtype=torch.int64),
+                torch.zeros((n_assets,), device=alpha_cur.device, dtype=torch.int64),
+            )
+            v_f64 = v_dev.to(dtype=torch.float64).unsqueeze(-1)
+            sum_b = torch.zeros((128, n_h_a), device=alpha_cur.device, dtype=torch.float64)
+            cnt_b = torch.zeros((128, 1), device=alpha_cur.device, dtype=torch.float64)
+            sum_b.scatter_add_(0, p_safe.unsqueeze(-1).expand(-1, n_h_a), da_64 * v_f64)
+            cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_f64)
+            mean_b = sum_b / cnt_b.clamp_min(1.0)
+            da_centered = torch.where(
+                v_dev.unsqueeze(-1),
+                da_64 - mean_b.index_select(0, p_safe),
+                torch.zeros_like(da_64),
+            ).to(dtype=alpha_cur.dtype)
+            if n_h_a == int(alpha_cur.shape[1]):
+                alpha_next = alpha_cur + da_centered
+            else:
+                pad_z = torch.zeros(
+                    (n_assets, int(alpha_cur.shape[1]) - n_h_a),
+                    device=alpha_cur.device,
+                    dtype=alpha_cur.dtype,
+                )
+                alpha_next = alpha_cur + torch.cat([da_centered, pad_z], dim=1)
+            out["alpha"] = torch.where(v_dev.unsqueeze(-1), alpha_next, torch.zeros_like(alpha_cur))
+
+        telemetry["wave3_arch_invoked_steps"] = (
+            int(telemetry.get("wave3_arch_invoked_steps", 0)) + 1
+        )
+        return out
+
+    model.forward_session = types.MethodType(_v15_wave3_forward_session, model)  # type: ignore[method-assign]
+    model._w3_v15_wave3_arch_hooked = True  # type: ignore[attr-defined]
+
+
 _FM8_NON_ASSET_1D_KEYS: frozenset[str] = frozenset(
     {
         "regime_vec",
@@ -11210,12 +11429,15 @@ def _update_rid_obj_v15_flags(
     tail_clamp_mode: str,
     fixed_head_dim: int,
     v15_denoise_v2: bool = False,
+    v15_wave3_arch: bool = False,
 ) -> dict[str, Any]:
     """Append non-default V15 CLI flags to `rid_obj` without breaking legacy `rid_hash`."""
     if bool(v15_native_mode):
         rid_obj["v15_native_mode"] = True
     if bool(v15_denoise_v2):
         rid_obj["v15_denoise_v2"] = True
+    if bool(v15_wave3_arch):
+        rid_obj["v15_wave3_arch"] = True
     if str(optimizer_mode) != "legacy":
         rid_obj["optimizer_mode"] = str(optimizer_mode)
     if str(loss_balancer_mode) != "static":

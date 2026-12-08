@@ -125,6 +125,7 @@ class RMTSpilloverHypergraph(nn.Module):
         if n_assets == 0:
             z0 = torch.zeros((), device=h.device, dtype=h.dtype)
             return torch.zeros_like(h), dict(incidence_entropy=z0)
+        single_p = vp.all() & (p_safe == p_safe[:1]).all()
         vp_col = vp.unsqueeze(-1)
         h = torch.where(vp_col, h, torch.zeros_like(h))
         logits = (self.node_norm(h) @ self.edge_queries.T) * scale
@@ -139,6 +140,18 @@ class RMTSpilloverHypergraph(nn.Module):
         inc = torch.where(vp_col, inc_raw, torch.zeros_like(inc_raw))  # [N, K]
         k_edges = int(inc.shape[1])
         d_hid = int(h.shape[1])
+        out_s = self.out_scale.to(dtype=h.dtype)
+
+        # Single-partition clean fast-path (bit-exact with fm8_partition_ids=None, 0 host syncs!)
+        edge_deg_s = inc.sum(dim=0, keepdim=True).clamp_min(1e-6)
+        inc_norm_s = inc / edge_deg_s
+        h_single = h
+        for _ in range(self.n_rounds):
+            v_s = F.silu(self.msg_in(self.node_norm(h_single)))
+            edge_state_s = inc_norm_s.T @ v_s
+            node_msg_s = self.msg_out(inc @ edge_state_s)
+            h_single = h_single + out_s * node_msg_s
+        ent_single = -(inc * torch.log(inc.clamp_min(1e-8))).sum(dim=-1).mean()
 
         deg_b = torch.zeros(
             (_FM8_NUM_BUCKETS, k_edges), device=h.device, dtype=torch.float64
@@ -149,7 +162,6 @@ class RMTSpilloverHypergraph(nn.Module):
             torch.zeros((n_assets, k_edges), device=h.device, dtype=torch.float64),
         )
 
-        out_s = self.out_scale.to(dtype=h.dtype)
         idx_3d = p_safe.view(n_assets, 1, 1).expand(n_assets, k_edges, d_hid)
         for _ in range(self.n_rounds):
             v_raw = F.silu(self.msg_in(self.node_norm(h)))
@@ -165,7 +177,9 @@ class RMTSpilloverHypergraph(nn.Module):
         ent_row = -(inc_raw * torch.log(inc_raw.clamp_min(1e-8))).sum(dim=-1)
         valid_cnt = vp.to(dtype=h.dtype).sum().clamp_min(1.0)
         ent = torch.where(vp, ent_row, torch.zeros_like(ent_row)).sum() / valid_cnt
-        return h, dict(incidence_entropy=ent.detach())
+        h_out = torch.where(single_p, h_single, h)
+        ent_out = torch.where(single_p, ent_single, ent)
+        return h_out, dict(incidence_entropy=ent_out.detach())
 
 
 class HRRModernHopfieldMemory(nn.Module):

@@ -1789,6 +1789,8 @@ def zeropower_via_newtonschulz5(
         )
     if steps < 1:
         raise ValueError("steps debe ser >= 1")
+    if grad.numel() == 0:
+        return grad.clone()
 
     orig_dtype = grad.dtype
     calc_dtype = _stable_calc_dtype(orig_dtype)
@@ -2252,6 +2254,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     if "momentum_buffer" not in st:
                         st["momentum_buffer"] = torch.zeros_like(g)
                     st["step"] = _normalize_muon_step_tensor(st.get("step", 0), p.device)
+                    if p.numel() == 0:
+                        continue
                     key = (p.device, calc_dt)
                     if key not in muon_buckets:
                         muon_buckets[key] = ([], [], [])
@@ -2260,27 +2264,35 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     gs_b.append(g)
                     bufs_b.append(st["momentum_buffer"])
 
+                if not muon_buckets:
+                    continue
+
                 for (dev_b, calc_dt), (ps_b, gs_b, bufs_b) in muon_buckets.items():
-                    # #2745 P1-2: Zero-sync per-tensor finiteness guard so a transient NaN/Inf
-                    # gradient NEVER poisons `momentum_buffer` or freezes Muon updates.
+                    # #2745 P1-2 & Wave-3 CX-08: Zero-sync per-tensor finiteness guard + per-slice
+                    # zero-grad activity gate (`g_nz`) so transient NaN/Inf never poisons state and
+                    # zero-grad matrices / unrouted 3D MoE experts incur 0.000e+00 Frobenius drift.
                     zero_b = torch.zeros((), device=dev_b, dtype=calc_dt)
                     g_fins = [torch.isfinite(g).all() for g in gs_b]
                     gs_safe = [
                         torch.where(gf, g, zero_b) for gf, g in zip(g_fins, gs_b, strict=True)
                     ]
+                    g_nzs = [
+                        gf & (g_s != 0.0).any(dim=(-2, -1), keepdim=True)
+                        for gf, g_s in zip(g_fins, gs_safe, strict=True)
+                    ]
                     m_cands = list(torch._foreach_mul(bufs_b, mom))
                     torch._foreach_add_(m_cands, gs_safe)
-                    for b_t, mc_t, gf in zip(bufs_b, m_cands, g_fins, strict=True):
-                        b_t.copy_(torch.where(gf & torch.isfinite(mc_t), mc_t, b_t))
+                    for b_t, mc_t, g_nz in zip(bufs_b, m_cands, g_nzs, strict=True):
+                        b_t.copy_(torch.where(g_nz & torch.isfinite(mc_t), mc_t, b_t))
                     g_effs = (
                         [
-                            torch.where(gf, g_s + mom * b_t, zero_b)
-                            for gf, g_s, b_t in zip(g_fins, gs_safe, bufs_b, strict=True)
+                            torch.where(g_nz, g_s + mom * b_t, zero_b)
+                            for g_nz, g_s, b_t in zip(g_nzs, gs_safe, bufs_b, strict=True)
                         ]
                         if nesterov
                         else [
-                            torch.where(gf, b_t, zero_b)
-                            for gf, b_t in zip(g_fins, bufs_b, strict=True)
+                            torch.where(g_nz, b_t, zero_b)
+                            for g_nz, b_t in zip(g_nzs, bufs_b, strict=True)
                         ]
                     )
 
@@ -2337,47 +2349,49 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                     cast_ps: list[torch.Tensor] = []
                     cast_orths: list[torch.Tensor] = []
                     cast_alphas: list[float] = []
-                    for p, orth_t, a_v in zip(ps_b, orths, alphas, strict=True):
+                    for p, orth_t, a_v, g_nz in zip(ps_b, orths, alphas, g_nzs, strict=True):
                         if not (orth_t is not None):
                             raise RuntimeError("Invariant violation: orth_t is not None")
+                        orth_eff = torch.where(g_nz, orth_t, zero_b)
                         if p.dtype == calc_dt:
                             same_ps.append(p)
-                            same_orths.append(orth_t)
+                            same_orths.append(orth_eff)
                             same_alphas.append(a_v)
                         else:
                             cast_ps.append(p)
-                            cast_orths.append(orth_t)
+                            cast_orths.append(orth_eff)
                             cast_alphas.append(a_v)
 
                     if same_ps:
-                        for p, orth_t, a_v, gf in zip(
-                            same_ps,
-                            same_orths,
-                            same_alphas,
-                            [
-                                gf
-                                for p_i, gf in zip(ps_b, g_fins, strict=True)
-                                if p_i.dtype == calc_dt
-                            ],
-                            strict=True,
+                        same_fins = [
+                            (gf, g_nz)
+                            for p_i, gf, g_nz in zip(ps_b, g_fins, g_nzs, strict=True)
+                            if p_i.dtype == calc_dt
+                        ]
+                        for p, orth_t, a_v, (gf, g_nz) in zip(
+                            same_ps, same_orths, same_alphas, same_fins, strict=True
                         ):
-                            p_cand = (p * (1.0 - lr * wd) if wd != 0.0 else p) + orth_t * a_v
+                            p_upd = (p * (1.0 - lr * wd) if wd != 0.0 else p) + orth_t * a_v
+                            p_cand = torch.where(g_nz, p_upd, p)
                             ok_m = gf & torch.isfinite(p_cand).all()
                             p.copy_(torch.where(ok_m, p_cand, p))
-                            self.state[p]["step"].add_(ok_m.to(dtype=torch.int64))
+                            self.state[p]["step"].add_((ok_m & g_nz.any()).to(dtype=torch.int64))
                     if cast_ps:
                         cast_fins = [
-                            gf for p_i, gf in zip(ps_b, g_fins, strict=True) if p_i.dtype != calc_dt
+                            (gf, g_nz)
+                            for p_i, gf, g_nz in zip(ps_b, g_fins, g_nzs, strict=True)
+                            if p_i.dtype != calc_dt
                         ]
                         p_fs = [p.detach().to(dtype=calc_dt) for p in cast_ps]
-                        for p, p_f, orth_t, a_v, gf in zip(
+                        for p, p_f, orth_t, a_v, (gf, g_nz) in zip(
                             cast_ps, p_fs, cast_orths, cast_alphas, cast_fins, strict=True
                         ):
-                            p_cand = (p_f * (1.0 - lr * wd) if wd != 0.0 else p_f) + orth_t * a_v
+                            p_upd = (p_f * (1.0 - lr * wd) if wd != 0.0 else p_f) + orth_t * a_v
+                            p_cand = torch.where(g_nz, p_upd, p_f)
                             ok_m = gf & torch.isfinite(p_cand).all()
                             p_safe = torch.where(ok_m, p_cand, p_f)
                             p.copy_(p_safe.to(dtype=p.dtype))
-                            self.state[p]["step"].add_(ok_m.to(dtype=torch.int64))
+                            self.state[p]["step"].add_((ok_m & g_nz.any()).to(dtype=torch.int64))
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
@@ -2403,6 +2417,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         st["exp_avg"] = torch.zeros_like(g)
                         st["exp_avg_sq"] = torch.zeros_like(g)
                     st["step"] = _normalize_muon_step_tensor(st.get("step", 0), p.device)
+                    if p.numel() == 0:
+                        continue
                     bkey = (p.device, calc_dt, p.dtype == calc_dt)
                     if bkey not in adam_buckets:
                         adam_buckets[bkey] = ([], [], [], [], [])
@@ -2435,6 +2451,12 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         torch.where(gf, g, torch.zeros_like(g))
                         for g, gf in zip(gs_b, g_fins, strict=True)
                     ]
+                    # Neon P2-2: Per-parameter zero-grad activity gate (`has_nonzero_grad`) so
+                    # raw-list / `use_muon=False` AdamW params with `grad == 0` incur 0.000e+00
+                    # idle weight-decay drift even when `weight_decay > 0` (`0` host syncs).
+                    g_nzs = [
+                        gf & (gc != 0.0).any() for gf, gc in zip(g_fins, gs_clean, strict=True)
+                    ]
                     m_cands = [
                         avg * beta1 + gc * (1.0 - beta1)
                         for avg, gc in zip(avgs_b, gs_clean, strict=True)
@@ -2447,14 +2469,14 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         torch.sqrt(vc) / b.to(dtype=calc_dt) + eps
                         for vc, b in zip(v_cands, bc2_sqrts, strict=True)
                     ]
-                    for p, avg, sq, mc, vc, den, gf, ss, st_t in zip(
+                    for p, avg, sq, mc, vc, den, g_nz, ss, st_t in zip(
                         ps_b,
                         avgs_b,
                         sqs_b,
                         m_cands,
                         v_cands,
                         denoms,
-                        g_fins,
+                        g_nzs,
                         step_sizes,
                         steps_b,
                         strict=True,
@@ -2463,7 +2485,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         p_base = p_f * (1.0 - lr * wd) if wd != 0.0 else p_f
                         p_cand = p_base - ss.to(dtype=calc_dt) * (mc / den)
                         ok_t = (
-                            gf
+                            g_nz
                             & torch.isfinite(mc).all()
                             & torch.isfinite(vc).all()
                             & torch.isfinite(p_cand).all()
@@ -2608,8 +2630,10 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
             r_pow = float(group["weight_lr_power"])
 
             sf_buckets: dict[
-                tuple[torch.device, torch.dtype, bool, int, float],
+                tuple[torch.device, torch.dtype, bool],
                 tuple[
+                    list[torch.Tensor],
+                    list[torch.Tensor],
                     list[torch.Tensor],
                     list[torch.Tensor],
                     list[torch.Tensor],
@@ -2618,8 +2642,6 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                     list[torch.Tensor],
                 ],
             ] = {}
-            max_step = int(group.get("step", 0))
-            max_wsum = float(group.get("weight_sum", 0.0))
 
             for p in group["params"]:
                 if p.grad is None:
@@ -2634,64 +2656,111 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                     st["z"] = y.clone()
                     st["x"] = y.clone()
                     st["exp_avg_sq"] = torch.zeros_like(y)
-                    st["step"] = 0
-                    st["weight_sum"] = 0.0
-                p_step = int(st.get("step", 0)) + 1
-                st["step"] = p_step
-                sched = min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
-                lr_t = lr * sched
-                weight = (lr_t**r_pow) if lr_t > 0.0 else 0.0
-                w_sum = float(st.get("weight_sum", 0.0)) + weight
-                st["weight_sum"] = w_sum
-                if p_step > max_step:
-                    max_step = p_step
-                    max_wsum = w_sum
-                bkey = (p.device, calc_dt, p.dtype == calc_dt, p_step, w_sum)
+                    st["step"] = torch.zeros((), device=p.device, dtype=torch.int64)
+                    st["weight_sum"] = torch.zeros((), device=p.device, dtype=calc_dt)
+                else:
+                    st["step"] = _normalize_muon_step_tensor(st.get("step", 0), p.device)
+                    ws_prev = st.get("weight_sum", 0.0)
+                    st["weight_sum"] = (
+                        ws_prev.to(device=p.device, dtype=calc_dt)
+                        if isinstance(ws_prev, torch.Tensor)
+                        else torch.tensor(float(ws_prev), device=p.device, dtype=calc_dt)
+                    )
+                if p.numel() == 0:
+                    continue
+                bkey = (p.device, calc_dt, p.dtype == calc_dt)
                 if bkey not in sf_buckets:
-                    sf_buckets[bkey] = ([], [], [], [], [], [])
-                ps_b, gs_b, ys_b, xs_b, zs_b, vs_b = sf_buckets[bkey]
+                    sf_buckets[bkey] = ([], [], [], [], [], [], [], [])
+                ps_b, gs_b, ys_b, xs_b, zs_b, vs_b, steps_b, wsums_b = sf_buckets[bkey]
                 ps_b.append(p)
                 gs_b.append(grad)
                 ys_b.append(y)
                 xs_b.append(st["x"])
                 zs_b.append(st["z"])
                 vs_b.append(st["exp_avg_sq"])
+                steps_b.append(st["step"])
+                wsums_b.append(st["weight_sum"])
 
             if not sf_buckets:
                 continue
-            group["step"] = max_step
-            group["weight_sum"] = max_wsum
+            first_dev = next(iter(sf_buckets.keys()))[0]
+            group_all_finite = torch.ones((), device=first_dev, dtype=torch.bool)
 
-            for (_, _, same_dt, p_step, w_sum), (
+            for (_, calc_dt, same_dt), (
                 ps_b,
                 gs_b,
                 ys_b,
                 xs_b,
                 zs_b,
                 vs_b,
+                steps_b,
+                wsums_b,
             ) in sf_buckets.items():
-                sched = min(1.0, float(p_step) / float(warmup_steps)) if warmup_steps > 0 else 1.0
-                lr_t = lr * sched
-                weight = (lr_t**r_pow) if lr_t > 0.0 else 0.0
-                ckp1 = (weight / w_sum) if w_sum > 0.0 else 0.0
-                bc2_sqrt = math.sqrt(1.0 - (beta2**p_step))
-
-                torch._foreach_mul_(vs_b, beta2)
-                torch._foreach_addcmul_(vs_b, gs_b, gs_b, value=1.0 - beta2)
-                denoms = torch._foreach_sqrt(vs_b)
-                torch._foreach_div_(denoms, bc2_sqrt)
-                torch._foreach_add_(denoms, eps)
-                upds = torch._foreach_div(gs_b, denoms)
-                if wd != 0.0:
-                    torch._foreach_add_(upds, ys_b, alpha=wd)
-                torch._foreach_add_(zs_b, upds, alpha=-lr_t)
-                torch._foreach_lerp_(xs_b, zs_b, ckp1)
-                y_nexts = torch._foreach_lerp(zs_b, xs_b, beta1)
-                if same_dt:
-                    torch._foreach_copy_(ps_b, y_nexts)
-                else:
-                    for p, y_next in zip(ps_b, y_nexts, strict=True):
-                        p.copy_(y_next.to(dtype=p.dtype))
+                # Wave-3 CX-08: Zero-sync per-tensor finiteness guard so transient NaN/Inf
+                # gradients NEVER poison (v, z, x, p, step, weight_sum) and incur 0 host syncs.
+                g_fins = [torch.isfinite(g).all() for g in gs_b]
+                gs_clean = [
+                    torch.where(gf, g, torch.zeros_like(g))
+                    for g, gf in zip(gs_b, g_fins, strict=True)
+                ]
+                for p, gc, y_t, x_t, z_t, v_t, st_t, ws_t, gf in zip(
+                    ps_b,
+                    gs_clean,
+                    ys_b,
+                    xs_b,
+                    zs_b,
+                    vs_b,
+                    steps_b,
+                    wsums_b,
+                    g_fins,
+                    strict=True,
+                ):
+                    fc = (st_t + 1).to(dtype=torch.float64)
+                    sched_t = (
+                        torch.clamp(fc / float(warmup_steps), max=1.0)
+                        if warmup_steps > 0
+                        else torch.ones_like(fc)
+                    )
+                    lr_t = lr * sched_t
+                    weight_t = torch.pow(lr_t, r_pow) if lr > 0.0 else torch.zeros_like(lr_t)
+                    ws_cand = ws_t.to(dtype=torch.float64) + weight_t
+                    ckp1_t = torch.where(
+                        ws_cand > 0.0,
+                        weight_t / ws_cand.clamp_min(1e-300),
+                        torch.zeros_like(ws_cand),
+                    )
+                    bc2_sqrt_t = torch.sqrt(1.0 - torch.pow(beta2, fc))
+                    v_cand = v_t * beta2 + gc * gc * (1.0 - beta2)
+                    denom = torch.sqrt(v_cand) / bc2_sqrt_t.to(dtype=calc_dt) + eps
+                    upd = gc / denom
+                    if wd != 0.0:
+                        upd = upd + y_t * wd
+                    z_cand = z_t - lr_t.to(dtype=calc_dt) * upd
+                    x_cand = torch.lerp(x_t, z_cand, ckp1_t.to(dtype=calc_dt))
+                    y_next = torch.lerp(z_cand, x_cand, beta1)
+                    ws_cand_dt = ws_cand.to(dtype=calc_dt)
+                    ok_t = (
+                        gf
+                        & torch.isfinite(v_cand).all()
+                        & torch.isfinite(z_cand).all()
+                        & torch.isfinite(x_cand).all()
+                        & torch.isfinite(y_next).all()
+                        & torch.isfinite(ws_cand_dt).all()
+                    )
+                    group_all_finite = group_all_finite & ok_t.to(device=first_dev)
+                    v_t.copy_(torch.where(ok_t, v_cand, v_t))
+                    z_t.copy_(torch.where(ok_t, z_cand, z_t))
+                    x_t.copy_(torch.where(ok_t, x_cand, x_t))
+                    st_t.add_(ok_t.to(dtype=torch.int64))
+                    ws_t.copy_(torch.where(ok_t, ws_cand_dt, ws_t))
+                    if same_dt:
+                        p.copy_(torch.where(ok_t, y_next, p))
+                    else:
+                        p.copy_(torch.where(ok_t, y_next, y_t).to(dtype=p.dtype))
+            # Neon P2-2: Gate group["step"] on group_all_finite via 0-sync on-device int64 tensor
+            # so skipped NaN/Inf steps never advance group["step"] and incur 0 host syncs.
+            group["step"] = _normalize_muon_step_tensor(group.get("step", 0), first_dev)
+            group["step"].add_(group_all_finite.to(dtype=torch.int64))
             group["train_mode"] = True
 
         return loss

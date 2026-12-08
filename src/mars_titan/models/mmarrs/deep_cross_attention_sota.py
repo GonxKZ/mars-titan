@@ -1331,7 +1331,16 @@ def _reduce_regime_vec_1d(
             _, valid, p_safe = _prepare_fm8_buckets(fm8_partition_id, n_rows, device)
             if n_rows == 0:
                 return torch.zeros((0, c_dim), device=device, dtype=dtype)
+            single_p = valid.all() & (p_safe == p_safe[:1]).all()
             vp2 = valid.unsqueeze(-1)
+            t_clean = torch.where(
+                vp2,
+                torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0),
+                torch.zeros_like(t),
+            )
+            same_s = (t_clean == t_clean[:1]).all()
+            single_1d = torch.where(same_s, t_clean[0], t_clean.mean(dim=0))
+            single_2d = single_1d.unsqueeze(0).expand_as(t_clean)
             z64 = torch.zeros((n_rows, c_dim), device=device, dtype=torch.float64)
             t64 = torch.where(
                 vp2,
@@ -1344,11 +1353,12 @@ def _reduce_regime_vec_1d(
             sum_b.scatter_add_(0, p_safe.unsqueeze(-1).expand(n_rows, c_dim), t64)
             cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_f)
             mean_b = sum_b / cnt_b.clamp_min(1.0)
-            return torch.where(
+            part_2d = torch.where(
                 vp2,
                 mean_b.index_select(0, p_safe),
                 z64,
             ).to(dtype=dtype)
+            return torch.where(single_p, single_2d, part_2d)
         if t.ndim == 1:
             exp_n = (
                 int(n_assets)
@@ -1849,7 +1859,47 @@ def _run_xasset_attn_qkv(
                 hq_cl + attn.out_gate.to(device=device, dtype=dtype) * delta_i,
                 torch.zeros_like(hq_cl),
             )
-            return out_all, dict(landmark_attn_entropy=ent_val.to(dtype=dtype))
+            single_p = eff_v.all() & (p_safe_b == p_safe_b[:1]).all()
+            fm_s = (
+                torch.where(
+                    eff_v.unsqueeze(-1),
+                    factor_mat,
+                    torch.zeros_like(factor_mat),
+                )
+                if factor_mat is not None
+                else None
+            )
+            rv_s = (
+                torch.where(
+                    eff_v.unsqueeze(-1),
+                    regime_vec,
+                    torch.zeros_like(regime_vec),
+                )
+                if (
+                    regime_vec is not None
+                    and regime_vec.ndim == 2
+                    and int(regime_vec.shape[0]) == n_assets
+                )
+                else regime_vec
+            )
+            out_s, diag_s = _run_xasset_attn_qkv(
+                attn,
+                hq_cl,
+                hk_cl,
+                hv_cl,
+                factor_mat=fm_s,
+                step_emb=step_emb,
+                regime_vec=rv_s,
+                fm8_partition_id=None,
+            )
+            return (
+                torch.where(single_p, out_s, out_all),
+                dict(
+                    landmark_attn_entropy=torch.where(
+                        single_p, diag_s["landmark_attn_entropy"], ent_val.to(dtype=dtype)
+                    )
+                ),
+            )
         hq_n = attn.in_norm(h_q)
         hk_n = attn.in_norm(h_k)
         hv_n = attn.in_norm(h_v)

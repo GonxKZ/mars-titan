@@ -362,25 +362,34 @@ def fp64_safe_softplus(x: Tensor) -> Tensor:
     return F.softplus(x64, beta=1.0, threshold=20.0)
 
 
-def fp64_safe_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
+def fp64_safe_rmsnorm(x: Tensor, weight: Tensor | None = None, eps: float = 1e-6) -> Tensor:
     """FP64-accumulated RMSNorm preventing overflow on extreme 1929/2008/2020 hidden norms.
 
-    Rescales by ``max(|x|)`` before squaring when ``max(|x|) > 1e6`` so ``x^2`` never overflows.
+    Delegates to the upward 106-bit ``EFDD`` custom autograd RMSNorm with detached power-of-2
+    scaling so ``x^2`` never overflows/underflows and radial/transverse VJP gradients suffer zero
+    catastrophic cancellation or ``amax`` gradient-stealing across extreme scales (``CX-07``).
     """
     from mars_titan.v15.families.dataset_era_adapter import (
         _assert_float_ieee_tensor,
         _assert_no_autocast_active,
     )
+    from mars_titan.v15.tier_b.candle_image_denoised_signals import (
+        _fp64_safe_rmsnorm as _cids_fp64_safe_rmsnorm,
+    )
 
     _assert_no_autocast_active("fp64_safe_rmsnorm")
     x64 = _assert_float_ieee_tensor(x, "x").to(dtype=torch.float64)
+    if x64.ndim < 1:
+        raise ValueError(f"fp64_safe_rmsnorm requires x.ndim >= 1, got shape {tuple(x64.shape)}")
+    d_last = int(x64.shape[-1])
+    if weight is None:
+        unit_w = torch.ones((d_last,), device=x.device, dtype=torch.float64)
+        return _cids_fp64_safe_rmsnorm(x64, unit_w, eps=eps)
     w64 = _assert_float_ieee_tensor(weight, "weight").to(device=x.device, dtype=torch.float64)
-    # Overflow-safe scaling when hidden magnitude is extreme
-    scale = x64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
-    x_scaled = x64 / scale
-    rms_scaled = torch.sqrt(x_scaled.pow(2).mean(dim=-1, keepdim=True) + (eps / (scale * scale)))
-    normed = x_scaled / rms_scaled
-    return normed * w64
+    if w64.ndim == 1 and int(w64.shape[0]) == d_last:
+        return _cids_fp64_safe_rmsnorm(x64, w64, eps=eps)
+    unit_w = torch.ones((d_last,), device=x.device, dtype=torch.float64)
+    return _cids_fp64_safe_rmsnorm(x64, unit_w, eps=eps) * w64
 
 
 def _compute_default_horizon_scales(

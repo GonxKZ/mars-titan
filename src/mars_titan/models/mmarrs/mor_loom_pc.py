@@ -438,6 +438,24 @@ class FinancialEnergyVerifier(nn.Module):
             from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
 
             _, vp, ps = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            single_p = vp.all() & (ps == ps[:1]).all()
+            a0_s = torch.where(vp, a0, torch.zeros_like(a0))
+            mean_pen_s = a0_s.mean().pow(2)
+            if exposures is not None and exposures.shape[-1] > 0:
+                b_s = torch.where(
+                    vp.unsqueeze(-1),
+                    exposures.to(device=device, dtype=dtype),
+                    torch.zeros((n_assets, int(exposures.shape[-1])), device=device, dtype=dtype),
+                )
+                b_cs = b_s - b_s.mean(dim=0, keepdim=True)
+                b_ns = b_cs / torch.sqrt(b_cs.pow(2).mean(dim=0, keepdim=True) + 1e-8)
+                proj_s = (b_ns.T @ a0_s) / max(float(n_assets), 1.0)
+                fac_pen_s = (proj_s**2).mean()
+            else:
+                fac_pen_s = torch.zeros((), device=device, dtype=dtype)
+            e_cs_single = torch.zeros(n_assets, device=device, dtype=dtype) + (
+                mean_pen_s + fac_pen_s
+            )
             z64 = torch.zeros((n_assets,), device=device, dtype=torch.float64)
             a64 = torch.where(vp, a0.to(dtype=torch.float64), z64)
             cnt_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
@@ -470,7 +488,8 @@ class FinancialEnergyVerifier(nn.Module):
                 fp_b = proj_b.pow(2).mean(dim=-1)
             else:
                 fp_b = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64)
-            e_cs_asset = torch.where(vp, (mp_b + fp_b)[ps], z64).to(dtype=dtype)
+            e_cs_part = torch.where(vp, (mp_b + fp_b)[ps], z64).to(dtype=dtype)
+            e_cs_asset = torch.where(single_p, e_cs_single, e_cs_part)
         else:
             mean_pen = a0.mean().pow(2)
             if exposures is not None and exposures.shape[-1] > 0:
@@ -1029,6 +1048,7 @@ def _standardize_factor_concat(
         from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
 
         _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+        single_p = (valid_p.all() & (p_safe == p_safe[:1]).all()) if n_assets > 0 else None
         vp2 = valid_p.unsqueeze(-1)
         for raw in (exposures, rmt_loadings):
             if raw is None or raw.ndim != 2 or raw.shape[0] != n_assets or raw.shape[-1] <= 0:
@@ -1037,6 +1057,13 @@ def _standardize_factor_concat(
             if n_assets == 0:
                 cols.append(torch.zeros((0, k_col), device=device, dtype=dtype))
                 continue
+            m_s = torch.nan_to_num(
+                raw.detach().to(device=device, dtype=calc_dtype), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            m_s = torch.where(vp2, m_s, torch.zeros_like(m_s))
+            mc_s = m_s - m_s.mean(dim=0, keepdim=True)
+            std_s = mc_s.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
+            col_single = (mc_s / std_s).to(dtype=dtype)
             m64 = torch.nan_to_num(
                 raw.detach().to(device=device, dtype=torch.float64),
                 nan=0.0,
@@ -1056,12 +1083,13 @@ def _standardize_factor_concat(
             ssq_b = torch.zeros((_FM8_NUM_BUCKETS, k_col), device=device, dtype=torch.float64)
             ssq_b.scatter_add_(0, idx_k, mc64 * mc64)
             std_row = torch.sqrt(ssq_b / denom_b).clamp_min(1e-4).index_select(0, p_safe)
+            col_part = torch.where(
+                vp2,
+                (mc64 / std_row).to(dtype=dtype),
+                torch.zeros((n_assets, k_col), device=device, dtype=dtype),
+            )
             cols.append(
-                torch.where(
-                    vp2,
-                    (mc64 / std_row).to(dtype=dtype),
-                    torch.zeros((n_assets, k_col), device=device, dtype=dtype),
-                )
+                torch.where(single_p, col_single, col_part) if single_p is not None else col_part
             )
         if not cols:
             return None
@@ -1206,6 +1234,27 @@ def _prepare_cf_factor_cache_fm8(
 
     _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_rows, dev)
     calc_dtype = _stable_calc_dtype(dtype)
+    exp_s = (
+        torch.where(valid_p.unsqueeze(-1), exposures, torch.zeros_like(exposures))
+        if (exposures is not None and exposures.ndim == 2 and int(exposures.shape[0]) == n_rows)
+        else exposures
+    )
+    rmt_s = (
+        torch.where(valid_p.unsqueeze(-1), rmt_loadings, torch.zeros_like(rmt_loadings))
+        if (
+            rmt_loadings is not None
+            and rmt_loadings.ndim == 2
+            and int(rmt_loadings.shape[0]) == n_rows
+        )
+        else rmt_loadings
+    )
+    single_cache = prepare_cf_factor_cache(
+        exposures=exp_s,
+        rmt_loadings=rmt_s,
+        ridge=ridge,
+        device=dev,
+        dtype=dtype,
+    )
     with torch.amp.autocast(device_type=dev.type, enabled=False):
         b_n, b_inv_g, _ = _prep_one_cf_mat_fm8(
             exposures,
@@ -1230,11 +1279,11 @@ def _prepare_cf_factor_cache_fm8(
             need_row_norm=True,
         )
     return dict(
-        cf_b_n=None,
-        cf_b_proj=None,
-        cf_r_n=None,
-        cf_r_proj=None,
-        cf_r_row=None,
+        cf_b_n=single_cache.get("cf_b_n"),
+        cf_b_proj=single_cache.get("cf_b_proj"),
+        cf_r_n=single_cache.get("cf_r_n"),
+        cf_r_proj=single_cache.get("cf_r_proj"),
+        cf_r_row=single_cache.get("cf_r_row"),
         cf_fm8_b_n=b_n,
         cf_fm8_b_inv_gram=b_inv_g,
         cf_fm8_r_n=r_n,
@@ -1574,7 +1623,7 @@ def _run_cf_sim_fm8(
         )
         cf_trace = torch.where(vp2, cf_trace, torch.zeros_like(cf_trace))
 
-        return dict(
+        part_out = dict(
             e_cf=e_cf.to(dtype=orig_dtype),
             p_flip=p_flip.to(dtype=orig_dtype),
             worst_pnl=worst_pnl.to(dtype=orig_dtype),
@@ -1583,6 +1632,80 @@ def _run_cf_sim_fm8(
             alpha_sys=alpha_sys_eff.to(dtype=orig_dtype),
             r_sys=r_sys_eff.to(dtype=orig_dtype),
         )
+        single_p = valid_p.all() & (p_safe == p_safe[:1]).all()
+        a_s = torch.where(valid_p, alpha_1d, torch.zeros_like(alpha_1d))
+        v_s = torch.where(valid_p, vol_1d, torch.full_like(vol_1d, 0.02))
+        ctx_s = (
+            torch.where(vp2, high_snr_context, torch.zeros_like(high_snr_context))
+            if (
+                high_snr_context is not None
+                and high_snr_context.ndim == 2
+                and int(high_snr_context.shape[0]) == n_assets
+            )
+            else high_snr_context
+        )
+        exp_s = (
+            torch.where(vp2, exposures, torch.zeros_like(exposures))
+            if (
+                exposures is not None
+                and exposures.ndim == 2
+                and int(exposures.shape[0]) == n_assets
+            )
+            else exposures
+        )
+        rmt_s = (
+            torch.where(vp2, rmt_loadings, torch.zeros_like(rmt_loadings))
+            if (
+                rmt_loadings is not None
+                and rmt_loadings.ndim == 2
+                and int(rmt_loadings.shape[0]) == n_assets
+            )
+            else rmt_loadings
+        )
+        w_s = (
+            torch.where(
+                valid_p,
+                w_opt.reshape(n_assets),
+                torch.zeros((n_assets,), device=device, dtype=w_opt.dtype),
+            )
+            if w_opt is not None
+            else None
+        )
+        q_s = (
+            torch.where(
+                valid_p.view(n_assets, *([1] * (quantiles.ndim - 1))),
+                quantiles,
+                torch.zeros_like(quantiles),
+            )
+            if (
+                quantiles is not None
+                and quantiles.ndim >= 2
+                and int(quantiles.shape[0]) == n_assets
+            )
+            else quantiles
+        )
+        conf_s = (
+            torch.where(
+                valid_p,
+                conflict.reshape(n_assets),
+                torch.zeros((n_assets,), device=device, dtype=conflict.dtype),
+            )
+            if conflict is not None
+            else None
+        )
+        single_out = cf_sim(
+            a_s,
+            v_s,
+            high_snr_context=ctx_s,
+            exposures=exp_s,
+            rmt_loadings=rmt_s,
+            w_opt=w_s,
+            quantiles=q_s,
+            conflict=conf_s,
+            factor_cache=factor_cache,
+            placebo_mode=placebo_mode,
+        )
+        return {k: torch.where(single_p, single_out[k], part_out[k]) for k in part_out}
 
 
 class InducedFactorCrossAttention(nn.Module):

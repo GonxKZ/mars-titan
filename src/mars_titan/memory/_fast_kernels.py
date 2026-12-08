@@ -646,7 +646,7 @@ def load_library() -> ctypes.CDLL | None:
             platform.system(),
             str(compiler),
             comp_ver[0] if comp_ver else "",
-            "-O3 -fno-fast-math -march=native -fopenmp -shared -fPIC",
+            "-O3 -fno-fast-math -ffp-contract=off -march=native -fopenmp -shared -fPIC",
         ]
     )
     key = hashlib.sha256(cache_sig.encode("utf-8")).hexdigest()[:20]
@@ -663,6 +663,7 @@ def load_library() -> ctypes.CDLL | None:
                     compiler,
                     "-O3",
                     "-fno-fast-math",
+                    "-ffp-contract=off",
                     "-march=native",
                     "-fopenmp",
                     "-shared",
@@ -679,6 +680,7 @@ def load_library() -> ctypes.CDLL | None:
                         compiler,
                         "-O3",
                         "-fno-fast-math",
+                        "-ffp-contract=off",
                         "-shared",
                         "-fPIC",
                         str(c_path),

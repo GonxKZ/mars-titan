@@ -2872,8 +2872,9 @@ def _validate_ohlc_and_adv(
     high_px: Any | None,
     low_px: Any | None,
     adv_usd: Any | None,
+    close_px: Any | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-    """Validate optional 2D OHLC/ADV arrays (strict dtype, shape, pairing, inversion, sign)."""
+    """Validate optional 2D OHLC/ADV arrays (strict dtype, shape, pairing, envelope, positivity)."""
 
     def _opt_2d(raw: Any | None, nm: str) -> np.ndarray | None:
         if raw is None:
@@ -2886,6 +2887,7 @@ def _validate_ohlc_and_adv(
     o_arr = _opt_2d(open_px, "open_px")
     h_arr = _opt_2d(high_px, "high_px")
     l_arr = _opt_2d(low_px, "low_px")
+    c_arr = _opt_2d(close_px, "close_px")
     adv_arr = _opt_2d(adv_usd, "adv_usd")
     if (h_arr is None) != (l_arr is None):
         raise ValueError("high_px and low_px must both be supplied or both be None")
@@ -2894,6 +2896,28 @@ def _validate_ohlc_and_adv(
         fin_hl = active & np.isfinite(h_arr) & np.isfinite(l_arr)
         if bool(np.any(fin_hl & (h_arr < l_arr))):
             raise ValueError("OHLC inversion detected: high_px < low_px on active bars")
+        if o_arr is not None:
+            fin_ohl = fin_hl & np.isfinite(o_arr)
+            if bool(np.any(fin_ohl & ((o_arr < l_arr) | (o_arr > h_arr)))):
+                raise ValueError(
+                    "OHLC inversion detected: open_px outside [low_px, high_px] on active bars"
+                )
+        if c_arr is not None:
+            fin_chl = fin_hl & np.isfinite(c_arr)
+            if bool(np.any(fin_chl & ((c_arr < l_arr) | (c_arr > h_arr)))):
+                raise ValueError(
+                    "OHLC inversion detected: close_px outside [low_px, high_px] on active bars"
+                )
+    for px_arr, px_nm in (
+        (c_arr, "close_px"),
+        (o_arr, "open_px"),
+        (h_arr, "high_px"),
+        (l_arr, "low_px"),
+    ):
+        if px_arr is not None and bool(np.any(active & np.isfinite(px_arr) & (px_arr <= 0.0))):
+            raise ValueError(
+                f"OHLC price violation: {px_nm} must be strictly positive (> 0.0) on active bars"
+            )
     if adv_arr is not None:
         if bool(np.any(active & np.isfinite(adv_arr) & (adv_arr < 0.0))):
             raise ValueError("adv_usd must be non-negative (>= 0.0)")
@@ -2990,6 +3014,7 @@ def causal_inverse_noise_weights_fp64(
         high_px=high_px,
         low_px=low_px,
         adv_usd=adv_usd,
+        close_px=c_arr,
     )
 
     valid_close = (tags != AVAIL_ERA_ABSENT) & np.isfinite(c_arr) & (c_arr > 0.0)
@@ -4567,6 +4592,7 @@ class V15CausalDenoisingPipeline(nn.Module):
             high_px=high_px,
             low_px=low_px,
             adv_usd=adv_usd,
+            close_px=c_px,
         )
 
         if (matured_at_ts_ns is None) != (decision_cutoff_ts_ns is None):
