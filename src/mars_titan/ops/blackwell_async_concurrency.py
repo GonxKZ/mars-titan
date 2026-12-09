@@ -1817,6 +1817,19 @@ def enforce_strict_ieee_fp32_knobs(
         det_mod = getattr(torch.utils, "deterministic", None)
         if det_mod is not None and hasattr(det_mod, "fill_uninitialized_memory"):
             det_mod.fill_uninitialized_memory = bool(fill_uninitialized_memory)
+        cuda_be = getattr(torch.backends, "cuda", None)
+        if cuda_be is not None:
+            for fn_name, val in (
+                ("enable_mem_efficient_sdp", False),
+                ("enable_flash_sdp", False),
+                ("enable_math_sdp", True),
+            ):
+                fn = getattr(cuda_be, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn(val)
+                    except RuntimeError:
+                        pass
 
     return read_fp32_precision_knobs()
 

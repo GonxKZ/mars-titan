@@ -163,7 +163,9 @@ __all__ = [
     "verify_bcast_chunks_against_session_store",
 ]
 
-DEFAULT_STATE_ROOT: Path = Path("/home/gpic/.local/state/mars-titan")
+DEFAULT_STATE_ROOT: Path = Path(
+    os.environ.get("MARS_TITAN_STATE_ROOT", str(Path.home() / ".local" / "state" / "mars-titan"))
+)
 DEFAULT_OVERLAY_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
 DEFAULT_OVERLAY_BUDGET_BYTES: int = 300 * 1024 * 1024  # 300 MiB strict ceiling
 

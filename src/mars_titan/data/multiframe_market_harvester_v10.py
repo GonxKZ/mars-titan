@@ -25,6 +25,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -59,16 +60,24 @@ INTRADAY_TIMEFRAMES = ("5m", "15m", "30m", "1h", "4h")
 
 
 def _http_get_bytes(url: str, timeout: int = 60, retries: int = 3) -> bytes | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Only https:// URLs with a valid host are allowed, got: {url!r}")
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_parsed = urllib.parse.urlparse(str(resp.geturl()))
+                if final_parsed.scheme != "https" or not final_parsed.netloc:
+                    raise ValueError(f"Redirected to disallowed non-https URL: {resp.geturl()!r}")
                 return resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 410):
                 return None
             last_err = exc
+        except ValueError:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_err = exc
         if attempt + 1 < retries:

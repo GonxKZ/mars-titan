@@ -3822,11 +3822,28 @@ def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
             for b_name, _buf in sub.named_buffers()
             if any(tok in b_name for tok in _V15_CKPT_MUTABLE_BUFFER_TOKENS)
         )
-        has_active_dropout: bool = any(
-            isinstance(m_d, (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, nn.AlphaDropout))
-            and float(getattr(m_d, "p", 0.0)) > 0.0
-            for m_d in sub.modules()
-        )
+
+        def _module_has_static_stochasticity(m_d: nn.Module) -> bool:
+            if isinstance(
+                m_d,
+                (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, nn.AlphaDropout),
+            ):
+                return float(getattr(m_d, "p", 0.0)) > 0.0
+            for attr_name in (
+                "dropout",
+                "drop_rate",
+                "drop_path_rate",
+                "attn_dropout",
+                "noise_std",
+            ):
+                v_a = getattr(m_d, attr_name, None)
+                if isinstance(v_a, (int, float)) and not isinstance(v_a, bool) and float(v_a) > 0.0:
+                    return True
+            return False
+
+        has_static_rng: bool = any(_module_has_static_stochasticity(m_d) for m_d in sub.modules())
+        uses_rng_state: list[bool] = [has_static_rng]
+        rng_probed: list[bool] = [has_static_rng]
 
         def _ckpt_method(_self: nn.Module, *args: Any, **kwargs: Any) -> Any:
             if not (_self.training and torch.is_grad_enabled()):
@@ -3840,11 +3857,36 @@ def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
                 mut_bufs = []
             pre_buf_snaps: list[torch.Tensor] = [b.detach().clone() for b in mut_bufs]
             call_counter = [0]
+            do_probe = not rng_probed[0]
+            preserve_rng = True if do_probe else uses_rng_state[0]
 
             def _body(*b_args: Any, **b_kwargs: Any) -> Any:
                 idx = call_counter[0]
                 call_counter[0] = idx + 1
                 if idx == 0:
+                    if do_probe:
+                        cpu_rng0 = torch.get_rng_state()
+                        cuda_dev_idx: int | None = None
+                        cuda_rng0: torch.Tensor | None = None
+                        if (
+                            torch.cuda.is_available()
+                            and not torch.cuda.is_current_stream_capturing()
+                        ):
+                            for p_chk in _self.parameters():
+                                if p_chk.is_cuda:
+                                    cuda_dev_idx = int(p_chk.device.index or 0)
+                                    cuda_rng0 = torch.cuda.get_rng_state(cuda_dev_idx)
+                                    break
+                        out_0 = _call_orig(_self, *b_args, **b_kwargs)
+                        touched = not torch.equal(cpu_rng0, torch.get_rng_state())
+                        if not touched and cuda_rng0 is not None and cuda_dev_idx is not None:
+                            touched = not torch.equal(
+                                cuda_rng0, torch.cuda.get_rng_state(cuda_dev_idx)
+                            )
+                        if touched:
+                            uses_rng_state[0] = True
+                        rng_probed[0] = True
+                        return out_0
                     return _call_orig(_self, *b_args, **b_kwargs)
                 cur_buf_snaps = [b.detach().clone() for b in mut_bufs]
                 recomp_hub = get_active_v15_trace_hub()
@@ -3870,7 +3912,7 @@ def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
                 _body,
                 *args,
                 use_reentrant=False,
-                preserve_rng_state=has_active_dropout,
+                preserve_rng_state=preserve_rng,
                 **kwargs,
             )
 
@@ -13547,10 +13589,12 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
 
         mut_buf_refs, _ = _partition_fm8_buffers(_self)
         base_buf_snap = {bn: bv.detach().clone() for bn, bv in mut_buf_refs}
+        base_buf_vers = {bn: int(bv._version) for bn, bv in mut_buf_refs}
 
         prev_part_states: dict[int, Any] = {}
         prev_part_bufs: dict[int, dict[str, torch.Tensor]] = {}
         init_buf_snap: dict[str, torch.Tensor] = base_buf_snap
+        prev_mutated_bufs: set[str] = set()
         if has_fm8_state:
             if isinstance(state.get("_fm8_part_states"), dict):
                 prev_part_states = dict(state["_fm8_part_states"])  # type: ignore[arg-type]
@@ -13561,11 +13605,14 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 }
             if isinstance(state.get("_fm8_init_bufs"), dict):
                 init_buf_snap = dict(state["_fm8_init_bufs"])  # type: ignore[arg-type]
+            if isinstance(state.get("_fm8_mutated_bufs"), (set, list, tuple)):
+                prev_mutated_bufs = {str(x) for x in state["_fm8_mutated_bufs"]}  # type: ignore[union-attr]
 
         if len(valid_parts) == 0:
             return {
                 "_fm8_part_states": prev_part_states,
                 "_fm8_part_bufs": prev_part_bufs,
+                "_fm8_mutated_bufs": set(prev_mutated_bufs),
                 "_fm8_init_bufs": init_buf_snap,
                 "_fm8_last_p_cpu": p_cpu,
                 "_fm8_last_n_assets": n_assets,
@@ -13575,6 +13622,7 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
         next_part_bufs: dict[int, dict[str, torch.Tensor]] = {
             int(k): dict(v) for k, v in prev_part_bufs.items()
         }
+        next_mutated_bufs: set[str] = set(prev_mutated_bufs)
         single_unmasked = all_valid and len(valid_parts) == 1
         try:
             for pid in valid_parts:
@@ -13582,11 +13630,17 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 p_buf_in = prev_part_bufs.get(pid_i, init_buf_snap)
                 with torch.no_grad():
                     for bn, bv in mut_buf_refs:
+                        # Zero-sync + autograd-version-safe skip: never copy untouched immutable
+                        # buffers (avoids GPU->CPU torch.equal syncs & autograd version bumps!).
+                        if bn not in next_mutated_bufs and int(bv._version) == base_buf_vers[bn]:
+                            continue
                         src_b = p_buf_in.get(bn)
                         if src_b is not None and src_b.shape == bv.shape:
-                            src_d = src_b.to(device=bv.device, dtype=bv.dtype)
-                            if not torch.equal(bv, src_d):
-                                bv.copy_(src_d)
+                            if src_b.device != bv.device or src_b.dtype != bv.dtype:
+                                bv.copy_(src_b.to(device=bv.device, dtype=bv.dtype))
+                            else:
+                                bv.copy_(src_b)
+                pre_p_vers = {bn: int(bv._version) for bn, bv in mut_buf_refs}
                 st_p_in = prev_part_states.get(pid_i, None)
                 if single_unmasked:
                     st_p_out = _call_orig_sm_iso(_self, st_p_in, args, kwargs)
@@ -13619,16 +13673,19 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                             sub_kw[kk] = kv
                     st_p_out = _call_orig_sm_iso(_self, st_p_in, sub_args, sub_kw)
                 next_part_states[pid_i] = st_p_out
+                for bn, bv in mut_buf_refs:
+                    if int(bv._version) != pre_p_vers[bn]:
+                        next_mutated_bufs.add(bn)
                 next_part_bufs[pid_i] = {bn: bv.detach().clone() for bn, bv in mut_buf_refs}
         finally:
             with torch.no_grad():
                 for bn, bv in mut_buf_refs:
-                    orig_b = base_buf_snap[bn]
-                    if not torch.equal(bv, orig_b):
-                        bv.copy_(orig_b)
+                    if int(bv._version) != base_buf_vers[bn]:
+                        bv.copy_(base_buf_snap[bn])
         return {
             "_fm8_part_states": next_part_states,
             "_fm8_part_bufs": next_part_bufs,
+            "_fm8_mutated_bufs": next_mutated_bufs,
             "_fm8_init_bufs": init_buf_snap,
             "_fm8_last_p_cpu": p_cpu,
             "_fm8_last_n_assets": n_assets,
@@ -13650,6 +13707,10 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 "_fm8_part_states": out_ps,
                 "_fm8_part_bufs": _detach_fm8_tree(state.get("_fm8_part_bufs", {})),
             }
+            if "_fm8_mutated_bufs" in state and isinstance(
+                state["_fm8_mutated_bufs"], (set, list, tuple)
+            ):
+                out_d["_fm8_mutated_bufs"] = {str(x) for x in state["_fm8_mutated_bufs"]}
             if "_fm8_init_bufs" in state:
                 out_d["_fm8_init_bufs"] = _detach_fm8_tree(state["_fm8_init_bufs"])
             if "_fm8_last_p_cpu" in state:

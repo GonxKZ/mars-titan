@@ -41,16 +41,24 @@ Uso: bash scripts/launch_v15_cloud_and_colab_autosize.sh [opciones]
 EOF
 }
 
+require_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "ERROR: La opción '$2' requiere un valor." >&2
+    usage
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dataset) DATASET="$2"; shift 2 ;;
-    --families) FAMILIES="$2"; shift 2 ;;
-    --hardware) HARDWARE="$2"; shift 2 ;;
-    --sharding) SHARDING="$2"; shift 2 ;;
-    --data-root) DATA_ROOT="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --drive-remote) DRIVE_REMOTE="$2"; shift 2 ;;
-    --epochs) EPOCHS="$2"; shift 2 ;;
+    --dataset) require_arg $# "$1"; DATASET="$2"; shift 2 ;;
+    --families) require_arg $# "$1"; FAMILIES="$2"; shift 2 ;;
+    --hardware) require_arg $# "$1"; HARDWARE="$2"; shift 2 ;;
+    --sharding) require_arg $# "$1"; SHARDING="$2"; shift 2 ;;
+    --data-root) require_arg $# "$1"; DATA_ROOT="$2"; shift 2 ;;
+    --out-dir) require_arg $# "$1"; OUT_DIR="$2"; shift 2 ;;
+    --drive-remote) require_arg $# "$1"; DRIVE_REMOTE="$2"; shift 2 ;;
+    --epochs) require_arg $# "$1"; EPOCHS="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Opción desconocida: $1" >&2; usage; exit 2 ;;
@@ -90,7 +98,7 @@ from mars_titan.v15.tier_b.metrics_45_autosize_audit import (
 )
 
 dataset_id, hw_req, shard_req, out_dir = sys.argv[1:5]
-knobs = enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=True)
+knobs = enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
 assert all(v == "ieee" for v in knobs.values() if v is not None), f"Non-IEEE knob: {knobs}"
 
 if hw_req == "auto":
@@ -123,8 +131,14 @@ if [[ "${DATASET}" == "ds1" ]]; then
 else
   DATASET_VERSION="v10"
 fi
-HW_TARGET="$("${PYTHON_BIN}" -c "import json, pathlib; d=json.loads(pathlib.Path('${OUT_DIR}/v15_preflight_hardware_${DATASET}.json').read_text()); print(d['arch'])")"
-NUM_GPUS="$("${PYTHON_BIN}" -c "import json, pathlib; d=json.loads(pathlib.Path('${OUT_DIR}/v15_preflight_hardware_${DATASET}.json').read_text()); print(d['num_gpus'])")"
+PREFLIGHT_JSON="${OUT_DIR}/v15_preflight_hardware_${DATASET}.json"
+read -r HW_TARGET NUM_GPUS USABLE_VRAM < <(
+  "${PYTHON_BIN}" - "${PREFLIGHT_JSON}" <<'PYEOF'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(d["arch"], d["num_gpus"], d["usable_vram_gb"])
+PYEOF
+)
 
 AUTOSIZE_CMD=(
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/full_dataset_autosize_hpo_fp32.py"
@@ -132,12 +146,14 @@ AUTOSIZE_CMD=(
   --hardware-target "${HW_TARGET}"
   --precision fp32_strict
   --num-gpus "${NUM_GPUS}"
+  --usable-vram-gb "${USABLE_VRAM}"
   --max-unified-mem-gib 117.0
   --epochs "${EPOCHS}"
   --max-assets 0
   --require-full-history
   --v15-scaling
   --materialization-root "${DATA_ROOT}"
+  --output-dir "${OUT_DIR}"
 )
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -145,7 +161,15 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '  %q' "${AUTOSIZE_CMD[@]}"
   printf '\n'
   "${PYTHON_BIN}" -m py_compile "${REPO_ROOT}/scripts/full_dataset_autosize_hpo_fp32.py" "${REPO_ROOT}/scripts/train_and_certify_5families_fp32.py"
-  echo "[DRY-RUN] Compilación y preflight 100 % OK."
+  DRYRUN_CAL_JSON="${OUT_DIR}/v15_dryrun_calibration_${DATASET}.json"
+  "${AUTOSIZE_CMD[@]}" --calibrate-scaling-only > "${DRYRUN_CAL_JSON}"
+  "${PYTHON_BIN}" - "${DRYRUN_CAL_JSON}" <<'PYEOF'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+champs = d.get("champions", {})
+print(f"[DRY-RUN] Calibración guardada en {sys.argv[1]} ({len(champs)} variantes, version={d.get('dataset_version')}, hw={d.get('hardware_target')})")
+PYEOF
+  echo "[DRY-RUN] Compilación, preflight y calibración dinámica DS1/DS2 100 % OK."
   exit 0
 fi
 

@@ -197,8 +197,12 @@ _HALF_PI: float = 0.5 * math.pi  # (E[|Z|])^-2 = pi/2 for Bipower Variation
 _PK_INV_DENOM: float = 1.0 / (4.0 * math.log(2.0))
 _GK_COEFF: float = 2.0 * math.log(2.0) - 1.0
 
-DEFAULT_STATE_ROOT: Path = Path.home() / ".local" / "state" / "mars-titan"
-DEFAULT_WORKSPACE_ROOT: Path = Path("/home/gpic/TITANS-IA")
+DEFAULT_STATE_ROOT: Path = Path(
+    os.environ.get("MARS_TITAN_STATE_ROOT", str(Path.home() / ".local" / "state" / "mars-titan"))
+)
+DEFAULT_WORKSPACE_ROOT: Path = Path(
+    os.environ.get("MARS_TITAN_WORKSPACE_ROOT", str(Path.home() / "TITANS-IA"))
+)
 DEFAULT_RESCUE_OUT_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "intraday_1m_rescued"
 
 # Hard disk-protection invariants (live DGX campaign shares /)
@@ -4801,6 +4805,9 @@ def _rescue_single_1m_parquet_duckdb(
     """
     if _duckdb is None:  # pragma: no cover
         raise RuntimeError("duckdb is not installed")
+    raw_path_s = str(path)
+    if "\x00" in raw_path_s:
+        raise ValueError("Parquet path must not contain NUL bytes")
 
     mkt = market_from_str(market)
     pf = pq.ParquetFile(path)
@@ -4817,7 +4824,7 @@ def _rescue_single_1m_parquet_duckdb(
     con.execute("SET memory_limit = '4.5GB';")
     con.execute("SET temp_directory = '';")  # Never spill temp files onto root /!
 
-    fp_sql = str(path).replace("'", "''")
+    fp_sql = raw_path_s.replace("'", "''")
 
     # Determine exact year bounds in file for compact exchange-calendar SQL predicates (P2-5:
     # fall back to full scan whenever ANY row group lacks session_date min/max statistics!)
@@ -7339,7 +7346,7 @@ class V15Intraday1mPretrainFeeder:
 
                 allowed_roots: list[Path] = [
                     DEFAULT_STATE_ROOT.resolve(),
-                    Path("/home/gpic/TITANS-IA").resolve(),
+                    DEFAULT_WORKSPACE_ROOT.resolve(),
                 ]
                 for anchor in (
                     self.rescued_root.resolve().parent,
