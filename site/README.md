@@ -1,74 +1,51 @@
-# Observatorio de MARS-TITAN
+# `site/` — Observatorio Científico, Memorias I+D y Atlas Arquitectónico MARS-TITAN V15 (GitHub Pages)
 
-La página sigue las campañas de entrenamiento con los recibos que publica el recolector. Tiene siete vistas: campaña, curvas por época, recursos, trazas de memoria, políticas financieras, registros y método. La misma interfaz funciona en dos modos que comparten código y contrato de datos.
+Aplicación web estática, `100 %` autónoma y verificable sin servidor de backend, publicada automáticamente en GitHub Pages mediante [`.github/workflows/pages.yml`](../.github/workflows/pages.yml). Combina:
 
-- **Pages.** Datos estáticos de la rama `observatory-data`. El índice se consulta cada 60 segundos con `If-None-Match`. Una respuesta 304 no descarga ni redibuja nada. Las matrices de las campañas por ventanas (`windows/`) se piden solo al elegir la campaña. La barra superior muestra la antigüedad de la recogida con su zona horaria.
-- **Directo en local.** `scripts/serve_observatory.py` sirve el sitio y empuja eventos SSE. Añade telemetría del equipo, el estado en vivo de las campañas por ventanas y trazas de aprendizaje, todo en solo lectura. Escucha en `127.0.0.1` salvo que se pida otra cosa de forma expresa.
-
-## Flujo de datos
+1. **Observatorio de Telemetría e Integridad Experimental** (`uPlot` local, estado completo en URL y modo de trazas locales en `Campaña`, `Curvas`, `Recursos`, `Memoria`, `RL` y `Registros`).
+2. **Pestaña dedicada `Memorias I+D` (`tab-investigacion`)** que hila las cuatro memorias vivas (`Memoria Día a Día`, `Memoria de Investigación 1`, `Memoria de Investigación 2 V15 Beyond-SOTA` y `Dossier Wave-4`) generadas mediante [`scripts/build_research_memories_site_data.py`](../scripts/build_research_memories_site_data.py) hacia `site/data/research_memories.json`, con scrubber cronológico magnético, búsqueda instantánea multi-documento (`/`), renderizado Markdown seguro (`0` `innerHTML`) y carga progresiva a `60 fps`.
+3. **Atlas Interactivo de Arquitectura V15 y Explorador Blackwell `500M / 1B / 4B`** (`Método y V15`): diagrama SVG clicable de 9 órganos de la pila Wave-1..4 con recibos ANTES -> DESPUÉS (`#3240`), explorador directo de memoria unificada (`DGX GB10 <= 117 GiB` con guardia fail-closed) frente a discreta (`1x/2x RTX PRO 6000`, `H100 80 GiB`), 5 familias canónicas (`F1..F5`), datasets bitemporales (`DS1`/`DS2`), y tablas honestas de certificación controlada Mode A (`0` campañas completas `DS1`/`DS2` ejecutadas aún; `Mode B 2024+` `100 %` sellado).
 
 ```mermaid
 flowchart LR
-  R["Recibos de entrenamiento<br/>run.json, receipt.json"] --> C["Recolector<br/>collect_observatory.py --watch"]
-  K["Campañas por ventanas<br/>summary.json y jobs/"] --> C
-  C --> P["Salida pública<br/>observatory.json, pages/ y windows/"]
-  P --> B["Rama observatory-data"] --> A["Actions: solo Pages"] --> W["Navegador en modo Pages<br/>consulta condicional cada 60 s"]
-  P --> S["serve_observatory.py<br/>127.0.0.1"]
-  K --> S
-  T["Paquetes de trazas<br/>manifiesto y bloque binario"] --> S
-  N["NVML, /proc y statvfs"] --> S
-  S -- "SSE: índice, telemetría, campañas, trazas" --> L["Navegador en directo"]
+    M["docs/research/*.md (4 memorias vivas)"] --> G["scripts/build_research_memories_site_data.py"]
+    G --> R["site/data/research_memories.json"]
+    R --> VR["site/view-research.mjs (Memorias I+D, 0 innerHTML)"]
+    P["site/physics.mjs (Springs, FLIP, Magnetic Scrubber, Gliding Pill)"] --> VR
+    P --> VM["site/view-method.mjs (Pila 9 nodos + Explorador 500M/1B/4B)"]
+    C["site/atlas.mjs (Familias F1..F5, DS1/DS2, Blackwell 4B, Recibos #3240)"] --> VM
+    A["site/data/observatory.json"] --> E["site/app.js + Vistas uPlot"]
+    VR --> E
+    VM --> E
 ```
 
-El servidor local no escribe en ninguna de sus fuentes ni toma el bloqueo de las campañas. Lee el índice cuando cambia su identidad de archivo y avisa al navegador, que lo descarga con la misma petición condicional que en Pages.
+---
 
-## Modo directo
+## Arquitectura del Frontend y Contratos de Seguridad
+
+- **Cero dependencias externas en tiempo de ejecución (`CSP: default-src 'self'`):** Tipografías autoalojadas en `fonts/` (`Newsreader`, `Atkinson Hyperlegible Next` y `Atkinson Hyperlegible Mono` en `.woff2`) y motor gráfico [`vendor/uplot/`](vendor/uplot/LICENSE) (`uPlot 1.6.32`). Cero etiquetas `<script>` o `<style>` en línea, cero atributos HTML `style="..."` y cero `innerHTML`.
+- **Motor de física de interfaz (`physics.mjs`):** Integrador de muelles amortiguados en `requestAnimationFrame` con preservación de velocidad al vuelo, resistencia hiperbólica *rubber-band*, proyección de inercia *flick* y continuidad espacial FLIP (`transform`-only, `CLS = 0`), con salto instantáneo automático bajo `@media (prefers-reduced-motion: reduce)`.
+- **Estado reproducible en la URL ([`urlstate.mjs`](urlstate.mjs)):** El fragmento `#vista=...` codifica pestaña activa (`investigacion`, `metodo`, `campana`, etc.), documento (`doc`), capítulo (`sec`), búsqueda (`q`), filtro de ola (`ola`), mercado, serie y ventana temporal sin recargar la página.
+- **Accesibilidad:** Navegación completa por teclado (`ArrowLeft`, `ArrowRight`, `Home`, `End` en `[role="tablist"]`, `[role="radiogroup"]` y `[role="slider"]`; `/` para buscar y `Esc` para limpiar en `Memorias I+D`), contraste WCAG AA en tema claro y oscuro y soporte `forced-colors`.
+
+---
+
+## Regeneración de Memorias y Suite de Pruebas (`make docs`)
+
+Para regenerar `site/data/research_memories.json` de forma determinista e idempotente cuando cambien las memorias en `docs/research/`:
 
 ```bash
-uv run --locked python scripts/serve_observatory.py \
-  --public-dir RUTA_DE_LA_SALIDA_PUBLICA_DEL_RECOLECTOR \
-  --config configs/observatory/campaigns.json \
-  --campaign A=RUTA_DE_UNA_CAMPAÑA_POR_VENTANAS \
-  --traces-dir RUTA_DE_LOS_PAQUETES_DE_TRAZAS
+python3 scripts/build_research_memories_site_data.py
 ```
 
-Todas las fuentes son opcionales. Sin `--public-dir` solo hay telemetría. La orden imprime la dirección, por defecto `http://127.0.0.1:8765/`, y termina con `Ctrl+C`. Los límites son de cuatro clientes SSE, dos eventos por segundo y cliente, 24 conexiones, 8 MiB por archivo JSON y 256 MiB por paquete de trazas. `--allow-remote` es necesario para escuchar fuera del bucle local.
-
-Los paquetes de trazas se preparan a partir de la carpeta del registrador de aprendizaje, sin modificarla. Con `--root` y `--watch` se mantienen al día todas las carpetas `traces/` de una salida:
+Para abrir la aplicación localmente con las mismas cabeceras de seguridad que GitHub Pages:
 
 ```bash
-uv run --locked python scripts/export_learning_traces.py \
-  --traces RUTA_DEL_REGISTRADOR --output RUTA_DE_LOS_PAQUETES \
-  --name NOMBRE --run-id RUN_ID --attempt-id ATTEMPT_ID --model-id MODEL_ID
-uv run --locked python scripts/export_learning_traces.py \
-  --root SALIDA_DE_LA_CAMPAÑA --output RUTA_DE_LOS_PAQUETES --watch 30
+uv run python scripts/serve_observatory.py --port 8765
 ```
 
-## Código
-
-| Archivo | Responsabilidad |
-| --- | --- |
-| `state.mjs` | Contrato del índice, de las páginas y de las matrices de campañas por ventanas, visibilidad de fases reservadas y CSV. |
-| `model.mjs` | Estructuras derivadas puras: series de campañas, matrices, curvas, medianas, ritmo y estimaciones. |
-| `sources.mjs` | Lectura condicional, páginas inmutables y flujo SSE. |
-| `scheduler.mjs` | Un único fotograma por lote de cambios y pausa con la pestaña oculta. |
-| `decimate.mjs` | Reducción M4 de series largas con índices de la serie original. |
-| `traces.mjs` | Lectura y verificación de paquetes de trazas binarios. |
-| `charts.mjs` | Líneas sobre uPlot, dispersión y mapas de calor en canvas, escalas cividis y divergente. |
-| `view-*.mjs`, `drawer.mjs` | Una vista por archivo y el detalle de una ejecución. |
-| `app.js` | Estado de la página, modos, URL, avisos y planificación. |
-
-uPlot 1.6.32 y las fuentes Atkinson Hyperlegible Next, Atkinson Hyperlegible Mono y Newsreader se sirven desde `vendor/` y `fonts/`, con sus licencias. La política de seguridad no admite scripts ni estilos de otros orígenes.
-
-## Pruebas
+Para ejecutar todas las pruebas unitarias y de contratos de módulos (`site/tests/*.test.mjs`):
 
 ```bash
-node --test site/tests/*.test.mjs
-node site/tests/observatory-browser.mjs RUTA/playwright/index.mjs [CARPETA_DE_CAPTURAS]
-OBSERVATORY_PYTHON="uv run --locked python" node site/tests/live-browser.mjs RUTA/playwright/index.mjs
-OBSERVATORY_PYTHON="uv run --locked python" node site/tests/benchmark-browser.mjs RUTA/playwright/index.mjs [CARPETA_PUBLICA] [SEGUNDOS]
+make docs
 ```
-
-Las pruebas unitarias no necesitan navegador. `observatory-browser.mjs` imita Pages con un servidor de Node que responde 304 y recorre consulta condicional, reintento tras un 503, URL, teclado, fase reservada, CSV, texto hostil, importación local, temas, movimiento reducido y anchos de 320 a 1440 píxeles. `observatory-browser.mjs` comprueba también el selector de campañas por ventanas y que su matriz inmutable se descarga una vez. `live-browser.mjs` arranca el servidor de Python real y comprueba SSE, actualización de campañas e índice, límite de clientes y liberación de plazas. `benchmark-browser.mjs` mide un millón de puntos y la CPU en reposo y no aprueba ni suspende. Las tres usan Playwright y Chrome locales y datos ficticios rotulados como prueba. Ninguna se ejecuta en GitHub Actions.
-
-La auditoría previa al rediseño, las decisiones y las medidas están en [docs/engineering/observatory.md](../docs/engineering/observatory.md) y en [docs/engineering/observatory-ux-audit.md](../docs/engineering/observatory-ux-audit.md).

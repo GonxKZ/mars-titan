@@ -60,6 +60,10 @@ const server = createServer(async (request, response) => {
     else send(404, "", MIME.json);
     return;
   }
+  if (path === "data/research_memories.json") {
+    try { send(200, await readFile(new URL(path, siteRoot)), MIME.json); } catch { send(404, "", MIME.json); }
+    return;
+  }
   if (!SITE.test(path)) { send(404, "", MIME.txt); return; }
   try { send(200, await readFile(new URL(path, siteRoot)), MIME[path.split(".").pop()] ?? "application/octet-stream"); } catch { send(404, "", MIME.txt); }
 });
@@ -350,7 +354,7 @@ try {
   await check("ninguna vista desborda en horizontal entre 320 y 1440 píxeles", async () => {
     for (const width of [320, 390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      for (const view of ["campana", "curvas", "recursos", "memoria", "rl", "registros", "metodo"]) {
+      for (const view of ["campana", "curvas", "recursos", "memoria", "rl", "registros", "investigacion", "metodo"]) {
         await page.evaluate(v => { location.hash = `#vista=${v}`; }, view);
         await settle(page);
         await page.waitForTimeout(50);

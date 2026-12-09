@@ -6,9 +6,17 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .associative_gradient import associative_gradients
 from .bank_readout import BankReadout
 from .causal_convolution import CausalDepthwiseConvolution
-from .config import LAYER_NORM_EPS, MemoryConfig, bounded_integer, require_identity
+from .config import (
+    ANALYTIC_INNER_GRADIENT,
+    FUSED_INNER_GRADIENT,
+    LAYER_NORM_EPS,
+    MemoryConfig,
+    bounded_integer,
+    require_identity,
+)
 from .huber_memory import huber_elements, huber_threshold
 from .key_competition import competitive_normalize
 from .plasticity import _advance_validated as advance_plasticity
@@ -426,10 +434,16 @@ class NeuralMemory(nn.Module):
             for index, weight in enumerate(state.weights)
         )
 
-    def _advance_levels(self, weights, levels, momentum, alpha, capture_gains=None):
+    def _advance_levels(
+        self, weights, levels, momentum, alpha, capture_gains=None, *, lr_scale=None
+    ):
         """Olvido y escritura con PT5: Euler de paso 1 con los valores del token anterior."""
         multiscale = self.config.multiscale
         g12, g23, g34 = multiscale.conductances
+        if lr_scale is not None:
+            g12 = g12 * lr_scale
+            g23 = g23 * lr_scale
+            g34 = g34 * lr_scale
         hidden = self.config.hidden_levels
         new_weights, new_levels = [], []
         for index, (first, surprise) in enumerate(zip(weights, momentum, strict=True)):
@@ -443,9 +457,12 @@ class NeuralMemory(nn.Module):
                 )
                 new_levels.append(third + (g23 * (second - third) - g34 * third) / 4)
             else:
-                decay_second, decay_third = (
-                    (alpha, alpha) if multiscale.form == "replica_bank" else multiscale.bank_decays
-                )
+                if multiscale.form == "replica_bank":
+                    decay_second, decay_third = alpha, alpha
+                else:
+                    d2, d3 = multiscale.bank_decays
+                    decay_second = d2 * lr_scale if lr_scale is not None else d2
+                    decay_third = d3 * lr_scale if lr_scale is not None else d3
                 new_weights.append((1 - alpha) * first + surprise)
                 new_levels.append((1 - decay_second) * second + surprise)
                 new_levels.append((1 - decay_third) * third + surprise)
@@ -463,11 +480,115 @@ class NeuralMemory(nn.Module):
         modulation=(),
         steps=None,
         observation=None,
+        v15_coupling=None,
+        v15_context=None,
     ):
         """Momentum, olvido y escritura de un paso con el gradiente asociativo ya calculado."""
-        if self.config.momentum_copies == 3:
-            return self._write_banks(weights, momentum, levels, gradients, gates, differentiable)
+        prev_weights, prev_momentum, prev_levels, prev_modulation = (
+            weights,
+            momentum,
+            levels,
+            modulation,
+        )
         alpha, eta, theta = gates
+        v15_lr_b: Tensor | None = None
+        v15_frozen_b: Tensor | None = None
+        if (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        ):
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                miras_yaad_clip_tensor_fp64,
+                resolve_v15_ttt_scales,
+            )
+
+            bsz = int(weights[0].shape[0])
+            ks_active, lr_t, mom_t, frozen_t, sig = resolve_v15_ttt_scales(
+                v15_coupling,
+                v15_context,
+                device=alpha.device,
+                dtype=alpha.dtype,
+                n_assets=bsz,
+                require_caller_clock=True,
+            )
+            if ks_active and sig is not None:
+                v15_lr_b = lr_t.view(-1, 1, 1) if lr_t.ndim == 1 else lr_t
+                mom_b = mom_t.view(-1, 1, 1) if mom_t.ndim == 1 else mom_t
+                v15_frozen_b = frozen_t.view(-1, 1, 1) if frozen_t.ndim == 1 else frozen_t
+                alpha = alpha * v15_lr_b
+                theta = theta * v15_lr_b
+                eta = eta * mom_b
+                yaad_delta = getattr(sig, "miras_yaad_delta", None)
+                if yaad_delta is None:
+                    yaad_delta = getattr(sig, "yaad_delta", None)
+                if yaad_delta is None:
+                    yaad_delta = float(
+                        getattr(getattr(v15_coupling, "config", None), "yaad_huber_delta", 0.0)
+                    )
+                if isinstance(yaad_delta, Tensor):
+                    if yaad_delta.dtype not in (torch.float32, torch.float64):
+                        raise TypeError(
+                            "STRICT_FP32_POLICY_VIOLATION (#1934): miras_yaad_delta rejects "
+                            f"forbidden dtype {yaad_delta.dtype} (only float32/float64 allowed)"
+                        )
+                    yd64 = yaad_delta.to(dtype=torch.float64)
+                    yd_pos = yd64 > 0.0
+                    yd_safe = torch.where(yd64 == 0.0, torch.ones_like(yd64), yd64)
+                    clipped_grads: list[Tensor] = []
+                    for g_i in gradients:
+                        if yd_pos.ndim == 1 and g_i.ndim > 1:
+                            b_shape = (-1,) + (1,) * (g_i.ndim - 1)
+                            pos_g = yd_pos.view(b_shape).to(device=g_i.device)
+                            safe_g = yd_safe.view(b_shape).to(device=g_i.device)
+                        else:
+                            pos_g = yd_pos.to(device=g_i.device)
+                            safe_g = yd_safe.to(device=g_i.device)
+                        g_clip = miras_yaad_clip_tensor_fp64(g_i, delta=safe_g).to(dtype=g_i.dtype)
+                        clipped_grads.append(torch.where(pos_g, g_clip, g_i))
+                    gradients = tuple(clipped_grads)
+                elif yaad_delta is not None and float(yaad_delta) > 0.0:
+                    gradients = tuple(
+                        miras_yaad_clip_tensor_fp64(g_i, delta=float(yaad_delta)).to(
+                            dtype=g_i.dtype
+                        )
+                        for g_i in gradients
+                    )
+                yaad_damping = getattr(sig, "miras_yaad_damping_scale", None)
+                if yaad_damping is not None:
+                    if isinstance(yaad_damping, Tensor):
+                        dmp_t = yaad_damping.to(device=theta.device, dtype=theta.dtype)
+                        dmp_b = dmp_t.view(-1, 1, 1) if dmp_t.ndim == 1 else dmp_t
+                        theta = theta * dmp_b
+                    else:
+                        theta = theta * float(yaad_damping)
+        if self.config.momentum_copies == 3:
+            nw, nm, nl, nmod = self._write_banks(
+                weights,
+                momentum,
+                levels,
+                gradients,
+                (alpha, eta, theta),
+                differentiable,
+                lr_scale=v15_lr_b,
+            )
+            if v15_frozen_b is not None:
+                nw = tuple(
+                    torch.where(v15_frozen_b, pw, w) for pw, w in zip(prev_weights, nw, strict=True)
+                )
+                nm = tuple(
+                    torch.where(v15_frozen_b, pm, m)
+                    for pm, m in zip(prev_momentum, nm, strict=True)
+                )
+                nl = tuple(
+                    torch.where(v15_frozen_b, pl, lv)
+                    for pl, lv in zip(prev_levels, nl, strict=True)
+                )
+                if not differentiable:
+                    nw = tuple(w.detach() for w in nw)
+                    nm = tuple(m.detach() for m in nm)
+                    nl = tuple(lv.detach() for lv in nl)
+            return nw, nm, nl, nmod
         stability = self.config.stability
         if stability is not None and stability.gradient_clip is not None:
             # PT1 recorta antes del momentum para que cada escritura quede acotada.
@@ -520,7 +641,32 @@ class NeuralMemory(nn.Module):
                 for weight, surprise in zip(weights, momentum, strict=True)
             )
         else:
-            weights, levels = self._advance_levels(weights, levels, momentum, alpha, capture_gains)
+            weights, levels = self._advance_levels(
+                weights, levels, momentum, alpha, capture_gains, lr_scale=v15_lr_b
+            )
+        if v15_frozen_b is not None:
+            weights = tuple(
+                torch.where(v15_frozen_b, pw, w)
+                for pw, w in zip(prev_weights, weights, strict=True)
+            )
+            momentum = tuple(
+                torch.where(v15_frozen_b, pm, m)
+                for pm, m in zip(prev_momentum, momentum, strict=True)
+            )
+            levels = tuple(
+                torch.where(v15_frozen_b, pl, lv)
+                for pl, lv in zip(prev_levels, levels, strict=True)
+            )
+            if prev_modulation:
+                mod_frozen = []
+                for pmod, nmod in zip(prev_modulation, modulation, strict=True):
+                    fm = (
+                        v15_frozen_b.reshape((-1,) + (1,) * (nmod.ndim - 1))
+                        if v15_frozen_b.ndim > 0 and nmod.ndim >= 1
+                        else v15_frozen_b
+                    )
+                    mod_frozen.append(torch.where(fm, pmod, nmod))
+                modulation = tuple(mod_frozen)
         for value in (*weights, *momentum, *levels, *modulation):
             check_finite(value, "La actualización de memoria")
         if not differentiable:
@@ -530,7 +676,9 @@ class NeuralMemory(nn.Module):
             modulation = tuple(value.detach() for value in modulation)
         return weights, momentum, levels, modulation
 
-    def _write_banks(self, weights, momentum, levels, gradients, gates, differentiable):
+    def _write_banks(
+        self, weights, momentum, levels, gradients, gates, differentiable, *, lr_scale=None
+    ):
         """Parciales de la mezcla, o su proyección media, con un momentum por banco."""
         alpha, eta, theta = gates
         depth = self.config.depth
@@ -543,11 +691,13 @@ class NeuralMemory(nn.Module):
         following_momentum = tuple(
             eta * old - theta * gradient for old, gradient in zip(momentum, gradients, strict=True)
         )
-        decays = (
-            (alpha, alpha, alpha)
-            if self.config.multiscale.form == "replica_bank"
-            else (alpha, *self.config.multiscale.bank_decays)
-        )
+        if self.config.multiscale.form == "replica_bank":
+            decays = (alpha, alpha, alpha)
+        else:
+            d2, d3 = self.config.multiscale.bank_decays
+            decays = (
+                (alpha, d2 * lr_scale, d3 * lr_scale) if lr_scale is not None else (alpha, d2, d3)
+            )
         matrices = weights + tuple(levels[2 * i + r] for r in range(2) for i in range(depth))
         following = tuple(
             (1 - decays[r]) * matrices[r * depth + i] + following_momentum[r * depth + i]
@@ -678,6 +828,8 @@ class NeuralMemory(nn.Module):
         differentiable: bool = False,
         gate_shift: dict | None = None,
         surprise: list | None = None,
+        v15_coupling=None,
+        v15_context=None,
     ) -> NeuralMemoryState:
         """Actualiza por token usando la derivada parcial con la observación fija.
 
@@ -697,7 +849,45 @@ class NeuralMemory(nn.Module):
         weights, momentum, levels = state.weights, state.momentum, state.levels
         modulation = state.modulation
         key_window, value_window = state.convolution or (None, None)
-        with torch.enable_grad():
+        prev_key_window, prev_value_window = key_window, value_window
+        v15_active = (
+            v15_coupling is not None
+            and bool(getattr(v15_coupling, "enabled", False))
+            and (v15_context is None or getattr(v15_context, "enabled", True) is not False)
+        )
+        v15_has_ks = False
+        v15_upd_frozen: Tensor | None = None
+        if v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                assert_v15_strict_fp32_runtime,
+                resolve_v15_ttt_scales,
+            )
+
+            assert_v15_strict_fp32_runtime(observed, module=self)
+            ks_on, _, _, frz_t, _ = resolve_v15_ttt_scales(
+                v15_coupling,
+                v15_context,
+                device=observed.device,
+                dtype=observed.dtype,
+                n_assets=int(observed.shape[0]),
+                require_caller_clock=True,
+            )
+            v15_has_ks = ks_on
+            if ks_on:
+                v15_upd_frozen = frz_t
+        analytic = self.config.inner_gradient == ANALYTIC_INNER_GRADIENT or (
+            self.config.inner_gradient == FUSED_INNER_GRADIENT and v15_has_ks
+        )
+        fused = self.config.inner_gradient == FUSED_INNER_GRADIENT and not v15_has_ks
+        if fused:
+            # Triton solo se importa si la configuración declara la escritura fusionada.
+            from .fused_memory_write import fused_associative_write
+        # La derivada cerrada no necesita autograd interno. Sin grafo exterior, el bucle entero
+        # corre sin registrar operaciones: los valores son los mismos y no se crean grafos que
+        # la escritura descartaría al separar el estado.
+        closed = analytic or fused
+        mode = torch.no_grad() if closed and not differentiable else torch.enable_grad()
+        with mode:
             for index, token in enumerate(observed.unbind(1)):
                 if not differentiable:
                     token = token.detach()
@@ -728,37 +918,80 @@ class NeuralMemory(nn.Module):
                     if "forget" in gate_shift:
                         alpha_logits = alpha_logits + gate_shift["forget"]
                 alpha, eta, theta = self._gates(alpha_logits, eta_logits, theta_logits)
-                # La copia separa la variable de derivación interna de y(M_prev). Con el banco
-                # de PT5 la memoria lee la media de sus niveles, y el gradiente se toma en ella.
-                local, prediction = self._associative_problem(
-                    keys.unsqueeze(1),
-                    replace(state, weights=weights, levels=levels),
-                    differentiable,
-                )
-                residual = prediction.squeeze(1) - values
-                if self.config.huber is None:
-                    elements = residual.square()
-                else:
-                    # R1 cambia r² por 2·H_δ en cada canal. Dentro del umbral sigue siendo r².
-                    threshold = huber_threshold(self.huber_weight, self.huber_bias, token, values)
-                    elements = huber_elements(residual, threshold)
-                loss = elements.sum()
-                check_finite(loss, "La pérdida asociativa")
-                if surprise is not None:
-                    surprise.append(elements.detach().sum(-1))
-                gradients = torch.autograd.grad(loss, local, create_graph=differentiable)
                 observation = {} if self.observer is not None else None
-                weights, momentum, levels, modulation = self._write(
-                    weights,
-                    momentum,
-                    levels,
-                    gradients,
-                    (alpha, eta, theta),
-                    differentiable,
-                    modulation=modulation,
-                    steps=state.steps + index if self.config.plasticity is not None else None,
-                    observation=observation,
-                )
+                if fused:
+                    # Un kernel por flujo calcula las derivadas cerradas y escribe el momentum y
+                    # los pesos del paso. La configuración excluye recorte, plasticidad, bancos y
+                    # multiescala, así que no hay niveles ni modulación que avanzar.
+                    weights, momentum, elements = fused_associative_write(
+                        weights,
+                        momentum,
+                        keys,
+                        values,
+                        (alpha, eta, theta),
+                        residual_layer_norm=self.config.residual_layer_norm,
+                        eps=LAYER_NORM_EPS,
+                    )
+                    loss = elements.sum()
+                    check_finite(loss, "La pérdida asociativa")
+                    if surprise is not None:
+                        surprise.append(elements.detach().sum(-1))
+                    for value in (*weights, *momentum):
+                        check_finite(value, "La actualización de memoria")
+                    if not differentiable:
+                        weights = tuple(w.detach() for w in weights)
+                        momentum = tuple(m.detach() for m in momentum)
+                elif analytic:
+                    # Mismas derivadas en forma cerrada. La configuración excluye bancos,
+                    # multiescala y Huber, así que se derivan los pesos legibles del primer nivel.
+                    gradients, elements = associative_gradients(
+                        weights,
+                        keys,
+                        values,
+                        residual_layer_norm=self.config.residual_layer_norm,
+                        eps=LAYER_NORM_EPS,
+                    )
+                    loss = elements.sum()
+                    check_finite(loss, "La pérdida asociativa")
+                    if surprise is not None:
+                        surprise.append(elements.detach().sum(-1))
+                else:
+                    # La copia separa la variable de derivación interna de y(M_prev). Con el
+                    # banco de PT5 la memoria lee la media de sus niveles, y el gradiente se
+                    # toma en ella.
+                    local, prediction = self._associative_problem(
+                        keys.unsqueeze(1),
+                        replace(state, weights=weights, levels=levels),
+                        differentiable,
+                    )
+                    residual = prediction.squeeze(1) - values
+                    if self.config.huber is None:
+                        elements = residual.square()
+                    else:
+                        # R1 cambia r² por 2·H_δ en cada canal. Dentro del umbral sigue siendo r².
+                        threshold = huber_threshold(
+                            self.huber_weight, self.huber_bias, token, values
+                        )
+                        elements = huber_elements(residual, threshold)
+                    loss = elements.sum()
+                    check_finite(loss, "La pérdida asociativa")
+                    if surprise is not None:
+                        surprise.append(elements.detach().sum(-1))
+                    gradients = torch.autograd.grad(loss, local, create_graph=differentiable)
+                if not fused:
+                    weights, momentum, levels, modulation = self._write(
+                        weights,
+                        momentum,
+                        levels,
+                        gradients,
+                        (alpha, eta, theta),
+                        differentiable,
+                        modulation=modulation,
+                        steps=state.steps + index if self.config.plasticity is not None else None,
+                        observation=observation,
+                        v15_coupling=v15_coupling,
+                        v15_context=v15_context,
+                    )
                 if self.observer is not None:
                     self.observer(
                         alpha=alpha,
@@ -769,13 +1002,33 @@ class NeuralMemory(nn.Module):
                         momentum=momentum,
                         **observation,
                     )
+        if v15_upd_frozen is not None and key_window is not None and prev_key_window is not None:
+            f_w = (
+                v15_upd_frozen.reshape((-1,) + (1,) * (key_window.ndim - 1))
+                if v15_upd_frozen.ndim > 0
+                else v15_upd_frozen
+            )
+            key_window = torch.where(f_w, prev_key_window, key_window)
+            value_window = torch.where(f_w, prev_value_window, value_window)
         windows = () if key_window is None else (key_window, value_window)
         if not differentiable:
             windows = tuple(w.detach() for w in windows)
+        elif v15_active:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                attach_v15_strict_fp32_backward_guard,
+            )
+
+            weights = tuple(attach_v15_strict_fp32_backward_guard(w) for w in weights)
+        next_steps = (
+            state.steps
+            + torch.where(v15_upd_frozen, 0, observed.shape[1]).to(dtype=state.steps.dtype)
+            if v15_upd_frozen is not None
+            else state.steps + observed.shape[1]
+        )
         return NeuralMemoryState(
             weights,
             momentum,
-            state.steps + observed.shape[1],
+            next_steps,
             state.config_id,
             windows,
             levels,

@@ -1,110 +1,52 @@
-# Órdenes de línea de comandos
+# `scripts/` — Puntos de Entrada Operativos, Datasets Bitemporales y Entrenamiento V15
 
-Los guiones son puntos de entrada de línea de comandos y la lógica reutilizable vive en `src/mars_titan/`. Se ejecutan con `uv run --locked python scripts/<guion>.py --help`. Las órdenes que ajustan modelos respetan la protección del aprendizaje descrita en la [guía de pruebas](../tests/README.md#protección-del-aprendizaje).
+Este directorio reúne exclusivamente los puntos de entrada ejecutables (`uv run python scripts/<script>.py`) para construir y auditar los **`2` datasets bitemporales (`DS1` 1926–2026 y `DS2` 2000–2026)**, verificar la higiene estructural del repositorio, entrenar y certificar las **`5` familias canónicas (`F1–F5`)** en **`IEEE-754 FP32` estricto (`#1934`)**, orquestar nodos GPU (`RTX PRO 6000 sm_120` en nodos `G4` y `DGX Spark GB10 sm_121`) y servir el observatorio web estático.
 
-| Guion | Qué hace | Documento |
-| --- | --- | --- |
-| **Repositorio y bibliografía** | | |
-| [`check_repository.py`](check_repository.py) | Enlaces, metadatos, bibliografía, órdenes documentadas y tabla de variables de entorno | [Reproducibilidad](../docs/engineering/reproducibility.md) |
-| [`fetch_references.py`](fetch_references.py) | Descarga el catálogo bibliográfico y deja un manifiesto por referencia. Usa `reference_library.py` | [Referencias](../docs/references/README.md) |
-| [`refresh_public_sources.py`](refresh_public_sources.py) | Instantáneas nuevas de fuentes públicas en `data/external/`. Valida formatos con `public_source_formats.py` | [Actualización de fuentes públicas](../docs/data/public-source-updates.md) |
-| [`list_slow_tests.py`](list_slow_tests.py) | Regenera `tests/slow_tests.txt` a partir de informes JUnit | [Guía de pruebas](../tests/README.md#marcas-de-selección) |
-| **Datos y campañas** | | |
-| [`prepare_corpus_targets.py`](prepare_corpus_targets.py) | Objetivos residuales con un solo proceso por destino | [Esta guía](#objetivos-residuales-con-un-solo-proceso) |
-| [`run_masked_campaign.py`](run_masked_campaign.py) | Campaña con máscaras desde 2000: comprobar, preparar, ejecutar, publicar y medir | [Esta guía](#campaña-con-máscaras-desde-2000) |
-| [`run_titans_walk_forward.py`](run_titans_walk_forward.py) | Una ventana walk-forward de Titans-MAC con predicciones por fila | [Entrenador cronológico de Titans](../docs/engineering/titans-chronological-trainer.md) |
-| [`run_quantile_head_control.py`](run_quantile_head_control.py) | Control de la cabeza de cuantiles | [Cabeza de cuantiles](../docs/engineering/quantile-head.md) |
-| [`simulate_early_stopping.py`](simulate_early_stopping.py) | Reglas de parada sobre historiales de validación ya registrados | [Esta guía](#simulación-de-la-parada-temprana) |
-| [`train_budget_probe.py`](train_budget_probe.py) | Medición supervisada breve de recursos, sin tocar la prueba final | [Presupuesto de la campaña](../reports/resources/campaign-budget.md) |
-| **Simulación y refuerzo** | | |
-| [`run_native_ppo.py`](run_native_ppo.py) | PPO o KLPO nativo con una carga GPU o un diagnóstico CPU explícito | [PPO nativo](../docs/engineering/native-ppo.md) |
-| [`run_financial_comparators.py`](run_financial_comparators.py) | Comparadores financieros con datos confirmados y prueba final cerrada | [Simulación persistente](../docs/engineering/persistent-simulation.md) |
-| [`prepare_financial_scenarios.py`](prepare_financial_scenarios.py) | Escenarios sintéticos con una referencia analítica o un padre verificado | [PPO nativo](../docs/engineering/native-ppo.md) |
-| [`prepare_named_benchmarks.py`](prepare_named_benchmarks.py) | Describe o prepara los benchmarks identificados | [Benchmarks identificados](../docs/engineering/named-benchmarks.md) |
-| [`generate_episode_worlds.py`](generate_episode_worlds.py) | Escenarios separados con semillas de evaluación independientes | [Episodios experimentales](../docs/engineering/experimental-episodes.md) |
-| [`explain_rl_decisions.py`](explain_rl_decisions.py) | Describe decisiones confirmadas a partir de sus trazas | [Adaptación en escenarios sintéticos](../docs/engineering/adaptive-rl.md) |
-| **Evaluación** | | |
-| [`export_campaign_comparison.py`](export_campaign_comparison.py) | Tablas agregadas y figuras de las campañas comparadas | [Análisis de campañas congeladas](../docs/engineering/campaign-comparison.md) |
-| [`run_signal_ceiling.py`](run_signal_ceiling.py) | Techo de señal de Ridge y LightGBM con anomalías conocidas en los orígenes de la criba, en CPU | [Techo de señal](../docs/experiments/signal-ceiling-v1.md) |
-| **Observatorio** | | |
-| [`collect_observatory.py`](collect_observatory.py) | Recoge informes pequeños y publica los cambios | [Observatorio](../docs/engineering/observatory.md) |
-| [`export_observatory.py`](export_observatory.py) | Instantánea pública del observatorio desde estados locales | [Observatorio](../docs/engineering/observatory.md) |
-| [`export_learning_traces.py`](export_learning_traces.py) | Paquete del observatorio con las trazas del registrador de aprendizaje | [Observatorio](../docs/engineering/observatory.md) |
-| [`serve_observatory.py`](serve_observatory.py) | Sirve el observatorio en local con cambios en directo | [Web](../site/README.md) |
-| **Medidas de rendimiento** | | |
-| [`benchmark_anchored_medoids.py`](benchmark_anchored_medoids.py) | Selector de medoids con NumPy o SciPy | [Retención anclada](../docs/experiments/mars_titan_cm_v1/anchored_retention.md) |
-| [`benchmark_campaign_comparison.py`](benchmark_campaign_comparison.py) | Análisis completo de campañas con y sin reutilizar la política inicial | [Análisis de campañas congeladas](../docs/engineering/campaign-comparison.md) |
-| [`benchmark_campaign_observatory.py`](benchmark_campaign_observatory.py) | Lectura incremental y exportación del observatorio con fuentes reales | [Observatorio de campañas](../docs/engineering/campaign-observatory.md) |
-| [`benchmark_cm_mechanisms.py`](benchmark_cm_mechanisms.py) | Mecanismos C y M de CM-v1 con datos sintéticos en CPU | [Resultados de CM-v1](../docs/experiments/mars_titan_cm_v1/results.md) |
-| [`benchmark_evaluation_scale.py`](benchmark_evaluation_scale.py) | Tiempo y memoria de la comparación walk-forward y de la cartera a escala real | [Informe de escala](../reports/engineering/evaluation-scale-20261009/README.md) |
-| [`benchmark_native_batches.py`](benchmark_native_batches.py) | Recorrido contable nativo con 1, 2, 4 y 8 trabajadores | [Rendimiento por lotes](../reports/resources/batched-rl-performance.md) |
-| [`benchmark_native_ppo.py`](benchmark_native_ppo.py) | Procesos PPO de diagnóstico con fuentes sintéticas y sin CUDA | [PPO nativo](../docs/engineering/native-ppo.md) |
-| [`benchmark_observatory.py`](benchmark_observatory.py) | Exportación sintética del observatorio en CPU | [Observatorio](../docs/engineering/observatory.md) |
-| [`summarize_native_quality.py`](summarize_native_quality.py) | Cobertura LCOV y complejidad de las funciones nativas propias | [Verificación nativa](../reports/resources/native-financial-verification.md) |
-| [`summarize_python_quality.py`](summarize_python_quality.py) | Cobertura de coverage.py, complejidad de Radon y CRAP de las funciones Python propias | [Calidad Python](../reports/engineering/python-quality-20261010/README.md) |
-| **Ejemplos sintéticos** | | |
-| [`example_document_index.py`](example_document_index.py) | Preparación documental de control, sin evidencia histórica | [Índice documental](../docs/engineering/document-index.md) |
-| [`example_information_views.py`](example_information_views.py) | Vistas y consumidores sobre `CorpusDataset`, sin entrenar | [Vistas de información](../docs/engineering/information-views.md) |
-| **Ediciones anteriores ([módulos históricos](../src/mars_titan/README.md#módulos-históricos))** | | |
-| [`finish_real_campaign.py`](finish_real_campaign.py) | Cierre del análisis de la edición real ampliada | [Edición real ampliada](../docs/engineering/real-expanded-comparison.md) |
-| [`run_adaptive_campaign.py`](run_adaptive_campaign.py) | Piloto, comparación y auditoría de la campaña RL sintética | [Adaptación en escenarios sintéticos](../docs/engineering/adaptive-rl.md) |
-| [`prepare_adaptation_scenarios.py`](prepare_adaptation_scenarios.py) | Mundos técnicos de esa campaña con su reserva de auditoría | [Adaptación en escenarios sintéticos](../docs/engineering/adaptive-rl.md) |
-| [`benchmark_adaptive_rl.py`](benchmark_adaptive_rl.py) | Medida por pares del RL nativo de esa campaña | [Adaptación en escenarios sintéticos](../docs/engineering/adaptive-rl.md) |
+> **Estado científico actual:** **`0` entrenamientos predictivos de la campaña MARS-TITAN V15 han sido ejecutados aún** y el tramo fuera de muestra `Mode B` (`>= 2024-01-01T00:00:00Z`) permanece `100 %` sellado. Toda la lógica reutilizable reside en [`../src/mars_titan/`](../src/mars_titan/__init__.py) y [`../src/mars_titan/v15/`](../src/mars_titan/v15/__init__.py).
 
-`public_source_formats.py` y `reference_library.py` son módulos auxiliares de `refresh_public_sources.py` y `fetch_references.py`, no órdenes.
+---
 
-## Mantenimiento del repositorio
+## 1. Pipeline Canónico MARS-TITAN V15 (Datos Bitemporales, Auditoría y `5` Familias)
 
-Estas utilidades conservan la biblioteca, revisan el repositorio y capturan fuentes públicas. No implementan preparación de muestras, entrenamiento, modelos ni evaluación financiera.
+| Script | Propósito Técnico | Documentación / Reporte Asociado |
+|---|---|---|
+| [`train_and_certify_5families_fp32.py`](train_and_certify_5families_fp32.py) | Entrenador y certificador canónico V15 para las **`5` familias (`F1–F5`)** bajo guardia estricta IEEE `FP32` (`#1934`), aislamiento `FM-8` por sesión (`128` cubetas, `0.000e+00` fuga) y sello unidireccional `Mode A` / `Mode B`. | [`../docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md`](../docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md) |
+| [`v15_wave2_encyclopedia_builder.py`](v15_wave2_encyclopedia_builder.py) | Constructor enciclopédico Wave-2/Wave-3 (`43,892` reparaciones reversibles `binary64`, alineación causal Vie+Sáb+Dom→Lunes, retardos `PIT` empíricos y `927` features ortogonales `FP64` en `29` Parquets ZSTD). | [`../reports/v15_wave2_encyclopedic_data_audit_and_enrichment.md`](../reports/v15_wave2_encyclopedic_data_audit_and_enrichment.md) |
+| [`v15_complete_2datasets_encyclopedia.py`](v15_complete_2datasets_encyclopedia.py) | Ensamblador y verificador integral de las dos ediciones autónomas sin enlaces simbólicos: `DS1` (*Century* `1926→HOY`) y `DS2` (*Modern Multimodal* `2000→HOY`). | [`../reports/v15_2datasets_encyclopedic_bible.md`](../reports/v15_2datasets_encyclopedic_bible.md) |
+| [`v15_materialize_purified_dataset.py`](v15_materialize_purified_dataset.py) | Materialización purificada con máscaras tri-estado `EraTag ∈ {-1, 0, +1}` (`0` celdas `NaN` activas) y libro contable de reparación bit-exacta. | [`../reports/v15_purified_dataset_repair_ledger.md`](../reports/v15_purified_dataset_repair_ledger.md) |
+| [`v15_full_dataset_census_and_overlay.py`](v15_full_dataset_census_and_overlay.py) | Censo completo en *streaming* de cobertura temporal, activos deslistados y superposiciones causales `1926–2026`. | [`../reports/v15_full_dataset_1926_2026_audit.md`](../reports/v15_full_dataset_1926_2026_audit.md) |
+| [`v15_rescue_1m_intraday_layer.py`](v15_rescue_1m_intraday_layer.py) | Rescate y verificación bit a bit de barras intradía de `1` minuto (`3,932,326,404` barras auditadas con `DIFF=0` y prefijos causales sin fuga de cierre). | [`../reports/v15_intraday_1m_rescue_report.md`](../reports/v15_intraday_1m_rescue_report.md) |
+| [`v15_harvest_clean_real_data.py`](v15_harvest_clean_real_data.py) | Ingesta limpia de fuentes públicas primarias con validación ASCII estricta anti-SSRF RFC 3490 y escritura atómica POSIX con SHA-256. | [`../reports/v15_all_data_sources_precision_audit.md`](../reports/v15_all_data_sources_precision_audit.md) |
+| [`v15_harvest_high_density_sources.py`](v15_harvest_high_density_sources.py) | Cosecha y normalización `PIT` de fuentes públicas macro, factoriales y fundamentales de alta densidad. | [`../reports/v15_high_density_sources_audit.md`](../reports/v15_high_density_sources_audit.md) |
 
-```bash
-uv run python scripts/fetch_references.py
-uv run python scripts/check_repository.py
-uv run python scripts/refresh_public_sources.py --list
-uv run python scripts/refresh_public_sources.py --source fed_monetary_rss
-```
+---
 
-El descargador bibliográfico usa los catálogos de referencias, conserva archivos previos y genera un registro local. El verificador comprueba enlaces locales, metadatos, correspondencia BibTeX, planificación y archivos excluidos.
+## 2. Verificación del Repositorio y Observatorio Web Estático
 
-El actualizador público requiere `curl` y escribe nuevas instantáneas en `data/external/`, fuera de Git. Su selección por defecto incluye ocho fuentes renovables. Usa límites de tiempo, tamaño y disco, valida el contenido y suspende un proveedor tras HTTP 403 o 429. Reutiliza los contenidos idénticos ya confirmados, envía peticiones condicionales cuando hay validadores y regenera `data/manifests/public-snapshots/index.json`. Los PDF fijos requieren selección explícita y `pdfinfo`. La [guía de actualización](../docs/data/public-source-updates.md) explica sus límites y la separación respecto a los datos experimentales.
+| Script | Propósito Técnico | Documentación Asociada |
+|---|---|---|
+| [`check_repository.py`](check_repository.py) | Auditoría rápida de contratos de árbol, higiene de ficheros y políticas del repositorio (`make check`). | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
+| [`serve_observatory.py`](serve_observatory.py) | Servidor HTTP local con cabeceras CSP estrictas `'self'` para inspeccionar [`../site/`](../site/README.md) exactamente igual que en GitHub Pages. | [`../site/README.md`](../site/README.md) |
+| [`reference_library.py`](reference_library.py) | Utilidad de consulta e inventario de referencias bibliográficas y controles registrados del proyecto. | [`../docs/research/library-review.md`](../docs/research/library-review.md) |
 
-## Objetivos residuales con un solo proceso
+---
 
-`prepare_corpus_targets.py` envuelve `mars_titan.training.corpus_targets.prepare_corpus_targets`. Sin `--execute` solo comprueba. Lee el manifiesto materializado, valida su política de entradas, cuenta activos por mercado, recibos ya confirmados y el estado del cerrojo, y no escribe ningún archivo ni calcula etiquetas.
+## 3. Orquestación de Flota GPU (`AMD EPYC G4 + RTX PRO 6000` y `DGX Spark GB10`)
 
-```bash
-uv run --no-sync python scripts/prepare_corpus_targets.py \
-  --manifest <manifiesto materializado> --prepared <preparados> --output <supervisión> \
-  --input-policy historical_masked_2000_v1 --target-factors <revisión de factores>
-```
+| Script | Propósito Técnico | Runbook / Configuración |
+|---|---|---|
+| [`colab_rtx_pro_6000_relay_orchestrator.py`](colab_rtx_pro_6000_relay_orchestrator.py) | Orquestador de sesiones con relevo limpio y checkpoints verificados sobre nodos `RTX PRO 6000 Blackwell (96 GB, sm_120)`. | [`../docs/research/colab_mcp_rtx_pro_6000_runbook.md`](../docs/research/colab_mcp_rtx_pro_6000_runbook.md) |
+| [`launch_colab_rtx_pro_6000_mps.sh`](launch_colab_rtx_pro_6000_mps.sh) | Arranque con particionamiento MPS y perfil hardware estricto `FP32` para `RTX PRO 6000`. | [`../configs/hardware/rtx_pro_6000_96gb_fp32_strict.json`](../configs/hardware/rtx_pro_6000_96gb_fp32_strict.json) |
+| [`colab_g4_relay_watcher_v13.py`](colab_g4_relay_watcher_v13.py) | Vigilante automático de ventanas de adquisición, cupo CCU y restauración de checkpoints en nodos `G4` (`AMD EPYC` + `Blackwell`). | [`../docs/research/colab_g4_v13_runbook.md`](../docs/research/colab_g4_v13_runbook.md) |
+| [`colab_g4_bootstrap_v13.sh`](colab_g4_bootstrap_v13.sh) | Script de aprovisionamiento reproducible de nodo `G4` (`uv`, paquetes zstd verificados por SHA-256 y banderas IEEE `FP32`). | [`../docs/research/colab_g4_v13_runbook.md`](../docs/research/colab_g4_v13_runbook.md) |
+| [`make_colab_g4_notebooks_v13.py`](make_colab_g4_notebooks_v13.py) | Generador determinista de cuadernos lanzadores para sesiones `G4`. | [`../docs/research/colab_g4_v13_runbook.md`](../docs/research/colab_g4_v13_runbook.md) |
+| [`sync_and_classify_v14_drive.py`](sync_and_classify_v14_drive.py) | Sincronización y clasificación *fail-closed* con verificación SHA-256 de artefactos archivados. | [`../docs/research/mmarrs_experiment_memory.md`](../docs/research/mmarrs_experiment_memory.md) |
 
-Con `--execute` toma un cerrojo exclusivo en `.<destino>.lock`, junto al destino y fuera de él, y lo mantiene durante toda la preparación. Un segundo proceso sobre el mismo destino termina con código 3 sin tocar nada. La reanudación por recibos de la función no cambia. Esta utilidad no se ha ejecutado sobre la edición real. Generar los objetivos reales corresponde a la etapa 2 de la [campaña](../docs/research/training-campaign-2000.md) y sigue sujeto a la verificación de la edición.
+---
 
-## Campaña con máscaras desde 2000
+## 4. Constructores y Ejecutores Históricos Conservados por Reproducibilidad (`V8–V14`)
 
-`run_masked_campaign.py` envuelve `mars_titan.training.masked_campaign`, `mars_titan.training.campaign_throughput` y `mars_titan.training.campaign_extensions`. `check` cuenta los trabajos de una variante sin leer datos, `prepare` crea las vistas por ámbito, `run` ejecuta y reanuda los trabajos con recibos, `sources` publica el manifiesto de fuentes de un ámbito, `throughput` mide el caudal de cada familia sin pasos de optimizador y `extensions` comprueba los recuentos de la declaración preparada de la GRU candidata, MARS-TITAN y CM-v1 sin activarla. `run` respeta el bloqueo de aprendizaje antes de empezar y antes de cada trabajo. La [campaña](../docs/research/training-campaign-2000.md#ejecución-y-recuperación) describe sus órdenes. Ninguna orden se ha ejecutado sobre la edición real.
+Conservados en solo lectura para reproducir trazas archivadas en [`../docs/research/traces/`](../docs/research/mmarrs_experiment_memory.md) y contrastes previos al cierre V15:
 
-```bash
-uv run --no-sync python scripts/run_masked_campaign.py check \
-  --campaign configs/baselines/historical-masked-campaign-a.json
-```
-
-## Control de la cabeza de cuantiles
-
-`run_quantile_head_control.py` envuelve `mars_titan.training.quantile_head_control`. `check` cuenta los trabajos del [control declarado](../configs/baselines/quantile-head-control-us.json) sin leer datos, `run` ajusta o reanuda cada par del Transformer compacto con recibos y respeta el bloqueo de aprendizaje, y `decide` aplica la regla de retroceso de [#22](https://github.com/GonxKZ/mars-titan/issues/22) con las predicciones de validación confirmadas. La [guía de la cabeza](../docs/engineering/quantile-head.md#ejecutor-del-control) describe ventanas, contraste y coste estimado. Ninguna orden de ajuste se ha ejecutado.
-
-```bash
-uv run --no-sync python scripts/run_quantile_head_control.py check \
-  --plan configs/baselines/quantile-head-control-us.json
-```
-
-## Simulación de la parada temprana
-
-`simulate_early_stopping.py` aplica la selección de `mars_titan.training.selection` a los historiales de validación de ejecuciones ya confirmadas, sin modificarlas, con varias paciencias, mejoras mínimas y épocas mínimas, en modo individual y conjunto. Agrupa los ajustes por ventana, ámbito, etapa, semilla y caso, cuenta como censurado un ajuste que necesitaría épocas no registradas y escribe en la salida estándar épocas recorridas, pérdida relativa del estado elegido y huella de las fuentes. No entrena ni lee datos. Su resultado sobre las referencias de la edición ampliada anterior está en el [recibo de la simulación](../reports/engineering/early-stopping-history-20261009.json) y se discute en la [parada temprana opcional](../docs/research/walk-forward-2000.md#parada-temprana-opcional).
-
-```bash
-uv run --no-sync python scripts/simulate_early_stopping.py \
-  data/interim/real-expanded-references-20261006 > early-stopping.json
-```
-
-Las pruebas de `tests/tooling/` protegen estos comportamientos de mantenimiento sin realizar peticiones de red.
+- **Construcción de paneles previos (`V8–V14`):** [`build_master_multimodal_dataset_v8.py`](build_master_multimodal_dataset_v8.py), [`build_master_multimodal_dataset_v9.py`](build_master_multimodal_dataset_v9.py), [`build_master_multimodal_dataset_v10.py`](build_master_multimodal_dataset_v10.py), [`build_two_complete_datasets_v10.py`](build_two_complete_datasets_v10.py), [`enrich_full_dataset_d3.py`](enrich_full_dataset_d3.py), [`materialize_intraday_10tf_v13.py`](materialize_intraday_10tf_v13.py), [`pack_dataset_bundles_v13.py`](pack_dataset_bundles_v13.py), [`build_modern_panel_v14.py`](build_modern_panel_v14.py) y [`merge_crypto_into_v14.py`](merge_crypto_into_v14.py).
+- **Campañas experimentales previas en `FP32` (`Waves 6–13` / `DGX`):** [`full_dataset_autosize_hpo_fp32.py`](full_dataset_autosize_hpo_fp32.py), [`run_wave6_f5_sandbox_fp32.py`](run_wave6_f5_sandbox_fp32.py), [`run_wave7_noise_and_variants_gpu_fp32.py`](run_wave7_noise_and_variants_gpu_fp32.py), [`run_wave11_apex_vs_external_sota_gpu_fp32.py`](run_wave11_apex_vs_external_sota_gpu_fp32.py), [`run_v12_pareto_arena_and_gpu_train_fp32.py`](run_v12_pareto_arena_and_gpu_train_fp32.py), [`run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32.py`](run_v12_5_mcjepa_moe_loop_scaling_gpu_fp32.py), [`run_v12_6_dualpath_gpu_cn_us_crypto_fp32.py`](run_v12_6_dualpath_gpu_cn_us_crypto_fp32.py), [`run_v12_7_dfl_sharpe_symplectic_gpu_fp32.py`](run_v12_7_dfl_sharpe_symplectic_gpu_fp32.py), [`run_dgx_500m_1b_all_sessions_fp32.py`](run_dgx_500m_1b_all_sessions_fp32.py), [`run_dgx_10h_full_dataset_large_models_fp32.py`](run_dgx_10h_full_dataset_large_models_fp32.py), [`run_family_campaign_v13_fp32.py`](run_family_campaign_v13_fp32.py), [`run_rivals_v13_fp32.py`](run_rivals_v13_fp32.py) y [`run_master_38metrics_9robustness_v13_fp32.py`](run_master_38metrics_9robustness_v13_fp32.py).

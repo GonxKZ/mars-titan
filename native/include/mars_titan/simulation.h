@@ -92,7 +92,7 @@ MT_SIM_API struct mt_layout_v1 mt_simulation_layout_v1(void);
  * Los arrays se prestan durante la llamada y deben permanecer vivos y sin cambios concurrentes.
  * prices contiene asset_count filas OHLCV contiguas. Los demás arrays de activos tienen esa
  * longitud. Las cuentas tienen account_count filas. Los destinos son buffers separados de todas las
- * entradas. Se admiten hasta 4096 activos y 32 monedas. No se conserva ningún puntero ni hay estado
+ * entradas. Se admiten hasta 1 048 576 activos y 4096 monedas. No se conserva ningún puntero ni hay estado
  * global mutable. Un error conserva las entradas. Los destinos solo son válidos si se devuelve
  * MT_SIM_OK. Las acciones corporativas y los derechos de cobro deben estar conciliados antes de
  * esta operación.

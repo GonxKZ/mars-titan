@@ -1,0 +1,44 @@
+{
+  "device_name": "NVIDIA GB10",
+  "compute_capability": "12.1",
+  "total_vram_gb": 121.63,
+  "allow_tf32": false,
+  "autocast": false,
+  "kernels": {
+    "K7_4213x512_fwdbwd": {
+      "eager_ms": 3.2962,
+      "triton_ms": 2.5092,
+      "speedup": 1.31,
+      "eager_peak_alloc_mb": 163.69,
+      "triton_peak_alloc_mb": 163.69,
+      "eager_peak_reserved_mb": 250.0,
+      "triton_peak_reserved_mb": 250.0,
+      "max_abs_diff": 9.5367431640625e-07
+    },
+    "K6_4213x512_fwd": {
+      "eager_ms": 0.5348,
+      "triton_ms": 0.02,
+      "speedup": 26.74,
+      "eager_peak_alloc_mb": 90.582,
+      "triton_peak_alloc_mb": 57.604,
+      "max_abs_diff": 9.5367431640625e-07
+    },
+    "K3_4213x6_fwd": {
+      "eager_ms": 0.5641,
+      "triton_ms": 0.3344,
+      "speedup": 1.69,
+      "eager_peak_alloc_mb": 52.211,
+      "triton_peak_alloc_mb": 49.957,
+      "max_abs_diff": 0.0
+    },
+    "K8_10M_step": {
+      "eager_ms": 12.9825,
+      "triton_ms": 2.0178,
+      "speedup": 6.43,
+      "eager_peak_alloc_mb": 545.58,
+      "triton_peak_alloc_mb": 202.16
+    }
+  },
+  "k7_fullgraph_compile_ok": true,
+  "k7_fullgraph_max_diff": 9.5367431640625e-07
+}

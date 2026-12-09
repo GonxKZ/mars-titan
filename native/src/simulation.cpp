@@ -9,15 +9,20 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
-constexpr std::size_t max_assets = 4096;
+// V15 dynamic asset sizing ceiling: removes hardcoded 4096/8192 cap (supports N=10,370..65,536+)
+// while still rejecting pathological UINT32_MAX fuzz counts safely before memory access.
+constexpr std::size_t max_assets = 1'048'576;
 constexpr std::size_t max_accounts = 32;
+constexpr std::size_t max_dynamic_accounts = 4096;
 constexpr std::size_t price_width = 5;
 constexpr std::size_t observation_width = 6;
 constexpr std::size_t close_column = 3;
@@ -64,6 +69,50 @@ int failure(int code, std::string_view message, char *error, std::size_t capacit
 
 bool nonnegative(double value) noexcept { return std::isfinite(value) && value >= 0; }
 
+bool spans_overlap(const void *pa, std::size_t bytes_a, const void *pb,
+                   std::size_t bytes_b) noexcept {
+    if (pa == nullptr || pb == nullptr || bytes_a == 0U || bytes_b == 0U) {
+        return false;
+    }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(pa);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(pb);
+    if (bytes_a > std::numeric_limits<std::uintptr_t>::max() - a0 ||
+        bytes_b > std::numeric_limits<std::uintptr_t>::max() - b0) {
+        return true;
+    }
+    return (a0 < b0 + bytes_b) && (b0 < a0 + bytes_a);
+}
+
+double safe_mul_div(double a, double b, double den) noexcept {
+    if (a == 0.0 || b == 0.0) {
+        return 0.0;
+    }
+    int ea = 0;
+    int eb = 0;
+    int ed = 0;
+    const double ma = std::frexp(a, &ea);
+    const double mb = std::frexp(b, &eb);
+    const double md = std::frexp(den, &ed);
+    return std::ldexp((ma * mb) / md, ea + eb - ed);
+}
+
+double safe_rel_change(double close, double before) noexcept {
+    int ec = 0;
+    int eb = 0;
+    std::frexp(close, &ec);
+    std::frexp(before, &eb);
+    if (ec - eb > 60) {
+        return std::numeric_limits<double>::infinity();
+    }
+    if (eb - ec > 60) {
+        return safe_mul_div(close, 1.0, before) - 1.0;
+    }
+    const int shift = std::max(ec, eb);
+    const double cs = std::ldexp(close, -shift);
+    const double bs = std::ldexp(before, -shift);
+    return (cs - bs) / bs;
+}
+
 bool price_or_missing(double value) noexcept {
     return std::isnan(value) || (std::isfinite(value) && value > 0);
 }
@@ -77,20 +126,22 @@ struct Execution {
 };
 
 bool fill(mt_position_v1 &position, mt_account_v1 &account, mt_trade_v1 &trade,
-          CashMovements &movements, Execution execution, double rate) noexcept {
+          CashMovements &movements, AccurateSum &costs_sum, AccurateSum &turnover_sum,
+          Execution execution, double rate) noexcept {
     const auto [quantity, price] = execution;
     const double notional = quantity * price;
-    const double cost = std::abs(notional) * rate;
+    const double abs_notional = std::abs(notional);
+    const double cost = abs_notional * rate;
     if (!std::isfinite(notional) || !std::isfinite(cost) || !movements.add(-notional) ||
-        !movements.add(-cost)) {
+        !movements.add(-cost) || !costs_sum.add(cost) || !turnover_sum.add(abs_notional)) {
         return false;
     }
     position.quantity += quantity;
     if (std::abs(position.quantity) < quantity_tolerance) {
         position.quantity = 0;
     }
-    account.costs += cost;
-    account.turnover += std::abs(notional);
+    account.costs = costs_sum.value();
+    account.turnover = turnover_sum.value();
     trade.quantity = quantity;
     trade.price = price;
     trade.cost = cost;
@@ -107,8 +158,7 @@ bool valid_positions(std::span<const mt_position_v1> positions,
         const bool ordered = !std::isnan(position.target);
         if (currencies[index] >= accounts || !std::isfinite(lots[index]) || lots[index] <= 0 ||
             retired[index] > 1 || !nonnegative(position.quantity) ||
-            (ordered && (!nonnegative(position.target) || position.decision_at < 0 ||
-                         position.decision_at > previous_close)) ||
+            (ordered && (!nonnegative(position.target) || position.decision_at > previous_close)) ||
             (!std::isnan(position.capacity) && !nonnegative(position.capacity)) ||
             (retired[index] != 0 &&
              (position.quantity != 0 || (ordered && position.target != 0)))) {
@@ -343,7 +393,10 @@ double sellable(double wanted, double held, double lot, const mt_rules_v1 &rule)
     if (best < std::max(rule.minimum_order, lot)) {
         best = 0;
     }
-    const double odd = lot > 1 ? std::fmod(held, lot) : 0;
+    double odd = lot > 0 ? std::fmod(held, lot) : 0;
+    if (odd < quantity_tolerance || std::abs(odd - lot) < quantity_tolerance) {
+        odd = 0;
+    }
     if (odd != 0 && wanted >= odd) {
         best = std::max(best, odd + std::floor((wanted - odd) / lot) * lot);
     }
@@ -384,16 +437,46 @@ template<std::size_t AccountCapacity> int step_accounts(
     // Una sola ejecución por sesión, posterior al cierre de decisión, sostiene T+1: lo comprado
     // en esta apertura solo puede venderse en otra apertura posterior al siguiente cierre.
     if (asset_count == 0 || asset_count > max_assets || account_count == 0 ||
-        account_count > AccountCapacity || currencies == nullptr || lots == nullptr ||
+        (AccountCapacity != 0 ? account_count > AccountCapacity
+                              : account_count > max_dynamic_accounts) || currencies == nullptr || lots == nullptr ||
         retired == nullptr || prices == nullptr || previous_positions == nullptr ||
         previous_accounts == nullptr || next_positions == nullptr || next_accounts == nullptr ||
         trades == nullptr || previous_positions == next_positions ||
         previous_accounts == next_accounts || !nonnegative(cost_rate) ||
         cost_rate > maximum_cost_rate || !std::isfinite(participation) || participation <= 0 ||
-        participation > 1 || previous_close < 0 || open_at <= previous_close ||
+        participation > 1 || open_at <= previous_close ||
         close_at <= open_at) {
         return failure(MT_SIM_INVALID_ARGUMENT,
                        "Dimensiones, tiempos o parámetros contables inválidos", error,
+                       error_capacity);
+    }
+    const std::size_t pos_bytes = static_cast<std::size_t>(asset_count) * sizeof(mt_position_v1);
+    const std::size_t acc_bytes = static_cast<std::size_t>(account_count) * sizeof(mt_account_v1);
+    const std::size_t trd_bytes = static_cast<std::size_t>(asset_count) * sizeof(mt_trade_v1);
+    const std::size_t ccy_bytes = static_cast<std::size_t>(asset_count) * sizeof(uint32_t);
+    const std::size_t lot_bytes = static_cast<std::size_t>(asset_count) * sizeof(double);
+    const std::size_t rul_bytes =
+        rules == nullptr ? 0U : static_cast<std::size_t>(asset_count) * sizeof(mt_rules_v1);
+    const std::size_t ret_bytes = static_cast<std::size_t>(asset_count) * sizeof(uint8_t);
+    const std::size_t px_bytes =
+        static_cast<std::size_t>(asset_count) * price_width * sizeof(double);
+    auto out_overlaps_any = [&](const void *out_p, std::size_t out_b) noexcept {
+        return spans_overlap(out_p, out_b, currencies, ccy_bytes) ||
+               spans_overlap(out_p, out_b, lots, lot_bytes) ||
+               spans_overlap(out_p, out_b, rules, rul_bytes) ||
+               spans_overlap(out_p, out_b, retired, ret_bytes) ||
+               spans_overlap(out_p, out_b, prices, px_bytes) ||
+               spans_overlap(out_p, out_b, previous_positions, pos_bytes) ||
+               spans_overlap(out_p, out_b, previous_accounts, acc_bytes);
+    };
+    if (out_overlaps_any(next_positions, pos_bytes) ||
+        out_overlaps_any(next_accounts, acc_bytes) ||
+        out_overlaps_any(trades, trd_bytes) ||
+        spans_overlap(next_positions, pos_bytes, next_accounts, acc_bytes) ||
+        spans_overlap(next_positions, pos_bytes, trades, trd_bytes) ||
+        spans_overlap(next_accounts, acc_bytes, trades, trd_bytes)) {
+        return failure(MT_SIM_INVALID_ARGUMENT,
+                       "Los buffers de salida se solapan con entradas u otras salidas", error,
                        error_capacity);
     }
     const std::span currency_view{currencies, asset_count};
@@ -419,12 +502,33 @@ template<std::size_t AccountCapacity> int step_accounts(
     }
     std::copy(origin_positions.begin(), origin_positions.end(), positions.begin());
     std::copy(origin_accounts.begin(), origin_accounts.end(), accounts.begin());
-    std::array<CashMovements, AccountCapacity> movement_storage{};
-    std::array<AccurateSum, AccountCapacity> request_storage{};
-    const std::span movements{movement_storage};
-    const std::span requested{request_storage};
+    // Dynamic buffer sizing when account_count > max_accounts; zero-alloc stack path for <= 32.
+    std::array<CashMovements, AccountCapacity> movement_stack{};
+    std::array<AccurateSum, AccountCapacity> request_stack{};
+    std::array<AccurateSum, AccountCapacity> costs_stack{};
+    std::array<AccurateSum, AccountCapacity> turnover_stack{};
+    std::vector<CashMovements> movement_heap;
+    std::vector<AccurateSum> request_heap;
+    std::vector<AccurateSum> costs_heap;
+    std::vector<AccurateSum> turnover_heap;
+    if constexpr (AccountCapacity == 0) {
+        movement_heap.resize(account_count);
+        request_heap.resize(account_count);
+        costs_heap.resize(account_count);
+        turnover_heap.resize(account_count);
+    }
+    const std::span<CashMovements> movements =
+        AccountCapacity == 0 ? std::span{movement_heap} : std::span{movement_stack};
+    const std::span<AccurateSum> requested =
+        AccountCapacity == 0 ? std::span{request_heap} : std::span{request_stack};
+    const std::span<AccurateSum> costs_sums =
+        AccountCapacity == 0 ? std::span{costs_heap} : std::span{costs_stack};
+    const std::span<AccurateSum> turnover_sums =
+        AccountCapacity == 0 ? std::span{turnover_heap} : std::span{turnover_stack};
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
-        if (!movements[currency].add(accounts[currency].cash)) {
+        if (!movements[currency].add(accounts[currency].cash) ||
+            !costs_sums[currency].add(accounts[currency].costs) ||
+            !turnover_sums[currency].add(accounts[currency].turnover)) {
             return failure(MT_SIM_NUMERICAL_ERROR, "El efectivo no admite una suma finita", error,
                            error_capacity);
         }
@@ -477,6 +581,7 @@ template<std::size_t AccountCapacity> int step_accounts(
                                                 : sellable(limit, position.quantity, lot, *rule);
             const double rate = rule == nullptr ? cost_rate : cost_rate + rule->sell_tax;
             if (sold != 0 && !fill(position, accounts[currency], trade, movements[currency],
+                                   costs_sums[currency], turnover_sums[currency],
                                    {.quantity = -sold, .price = price}, rate)) {
                 return failure(MT_SIM_NUMERICAL_ERROR, "La venta excede el rango numérico", error,
                                error_capacity);
@@ -494,8 +599,13 @@ template<std::size_t AccountCapacity> int step_accounts(
             }
         }
     }
-    std::array<double, AccountCapacity> scale_storage{};
-    const std::span scales{scale_storage};
+    std::array<double, AccountCapacity> scale_stack{};
+    std::vector<double> scale_heap;
+    if constexpr (AccountCapacity == 0) {
+        scale_heap.resize(account_count, 0.0);
+    }
+    const std::span<double> scales =
+        AccountCapacity == 0 ? std::span{scale_heap} : std::span{scale_stack};
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
         const double required = requested[currency].value();
         const double available = movements[currency].reconciled();
@@ -521,6 +631,7 @@ template<std::size_t AccountCapacity> int step_accounts(
             trade.quantity = 0;
             trade.price = unknown;
             if (quantity != 0 && !fill(position, accounts[currency], trade, movements[currency],
+                                       costs_sums[currency], turnover_sums[currency],
                                        {.quantity = quantity, .price = price}, rate)) {
                 return failure(MT_SIM_NUMERICAL_ERROR, "Las compras no conservan importes finitos",
                                error, error_capacity);
@@ -540,10 +651,18 @@ template<std::size_t AccountCapacity> int step_accounts(
             }
         }
     }
-    std::array<AccurateSum, AccountCapacity> invested_storage{};
-    std::array<bool, AccountCapacity> unvalued_storage{};
-    const std::span invested{invested_storage};
-    const std::span unvalued{unvalued_storage};
+    std::array<AccurateSum, AccountCapacity> invested_stack{};
+    std::array<uint8_t, AccountCapacity> unvalued_stack{};
+    std::vector<AccurateSum> invested_heap;
+    std::vector<uint8_t> unvalued_heap;
+    if constexpr (AccountCapacity == 0) {
+        invested_heap.resize(account_count);
+        unvalued_heap.resize(account_count, 0U);
+    }
+    const std::span<AccurateSum> invested =
+        AccountCapacity == 0 ? std::span{invested_heap} : std::span{invested_stack};
+    const std::span<uint8_t> unvalued =
+        AccountCapacity == 0 ? std::span{unvalued_heap} : std::span{unvalued_stack};
     for (std::size_t index = 0; index < positions.size(); ++index) {
         if (positions[index].quantity == 0) {
             continue;
@@ -551,7 +670,7 @@ template<std::size_t AccountCapacity> int step_accounts(
         const auto currency = currency_view[index];
         const double close = quote_view[index * price_width + close_column];
         if (std::isnan(close)) {
-            unvalued[currency] = true;
+            unvalued[currency] = 1U;
         } else if (!invested[currency].add(positions[index].quantity * close)) {
             return failure(MT_SIM_NUMERICAL_ERROR, "La valoración excede el rango numérico", error,
                            error_capacity);
@@ -560,7 +679,7 @@ template<std::size_t AccountCapacity> int step_accounts(
     for (std::size_t currency = 0; currency < accounts.size(); ++currency) {
         auto &account = accounts[currency];
         account.cash = movements[currency].reconciled();
-        account.nav = unvalued[currency]
+        account.nav = unvalued[currency] != 0U
                           ? unknown
                           : account.cash + invested[currency].value() + account.receivable;
     }
@@ -584,10 +703,23 @@ int step(uint32_t asset_count, uint32_t account_count, const uint32_t *currencie
             previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
             error_capacity);
     }
-    return step_accounts<max_accounts>(asset_count, account_count, currencies, lots, rules,
-        retired, prices, previous_positions, previous_accounts, cost_rate, participation,
-        previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
-        error_capacity);
+    if (account_count <= max_accounts) {
+        return step_accounts<max_accounts>(asset_count, account_count, currencies, lots, rules,
+            retired, prices, previous_positions, previous_accounts, cost_rate, participation,
+            previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
+            error_capacity);
+    }
+    try {
+        return step_accounts<0>(asset_count, account_count, currencies, lots, rules,
+            retired, prices, previous_positions, previous_accounts, cost_rate, participation,
+            previous_close, open_at, close_at, next_positions, next_accounts, trades, error,
+            error_capacity);
+    } catch (const std::bad_alloc &) {
+        return failure(MT_SIM_NUMERICAL_ERROR, "Sin memoria para cuentas dinámicas", error,
+                       error_capacity);
+    } catch (...) {
+        return failure(MT_SIM_INVALID_STATE, "Error interno en simulación", error, error_capacity);
+    }
 }
 } // namespace
 
@@ -623,56 +755,74 @@ extern "C" int mt_simulation_observation_v1(uint32_t asset_count, const double *
     if (asset_count == 0 || asset_count > max_assets || prices == nullptr ||
         previous_prices == nullptr || scores == nullptr || retired == nullptr ||
         positions == nullptr || observation == nullptr || !std::isfinite(score_scale) ||
-        score_scale <= 0 || !nonnegative(cash) || (!std::isnan(nav) && !nonnegative(nav))) {
+        score_scale <= 0 || !nonnegative(cash) || !std::isfinite(nav) || nav <= 0.0) {
         return failure(MT_SIM_INVALID_ARGUMENT, "Observación financiera inválida", error,
                        error_capacity);
     }
     const auto quote_count = static_cast<std::size_t>(asset_count) * price_width;
+    const auto out_count = static_cast<std::size_t>(asset_count) * observation_width + 2;
+    const std::size_t out_bytes = out_count * sizeof(float);
+    if (spans_overlap(observation, out_bytes, prices, quote_count * sizeof(double)) ||
+        spans_overlap(observation, out_bytes, previous_prices, quote_count * sizeof(double)) ||
+        spans_overlap(observation, out_bytes, scores,
+                      static_cast<std::size_t>(asset_count) * sizeof(double)) ||
+        spans_overlap(observation, out_bytes, retired,
+                      static_cast<std::size_t>(asset_count) * sizeof(uint8_t)) ||
+        spans_overlap(observation, out_bytes, positions,
+                      static_cast<std::size_t>(asset_count) * sizeof(mt_position_v1))) {
+        return failure(MT_SIM_INVALID_ARGUMENT, "El buffer de observación se solapa con entradas",
+                       error, error_capacity);
+    }
     const std::span current{prices, quote_count};
     const std::span previous{previous_prices, quote_count};
     const std::span signals{scores, asset_count};
     const std::span excluded{retired, asset_count};
     const std::span holdings{positions, asset_count};
-    const std::span output{observation,
-                           static_cast<std::size_t>(asset_count) * observation_width + 2};
+    const std::span output{observation, out_count};
     if (!valid_prices(current) || !valid_prices(previous)) {
         return failure(MT_SIM_INVALID_STATE, "La observación contiene precios inválidos", error,
                        error_capacity);
     }
-    if (std::isnan(nav) || nav == 0) {
-        std::fill(output.begin(), output.end(), 0);
-        return failure(MT_SIM_OK, {}, error, error_capacity);
-    }
-    double invested = 0;
     for (std::size_t index = 0; index < holdings.size(); ++index) {
         const auto &held = holdings[index];
         if (!nonnegative(held.quantity) ||
-            (!std::isnan(held.target) && !nonnegative(held.target)) || std::isinf(signals[index]) ||
-            excluded[index] > 1) {
+            (!std::isnan(held.target) && !nonnegative(held.target)) ||
+            !std::isfinite(signals[index]) || excluded[index] > 1) {
             return failure(MT_SIM_INVALID_STATE,
                            "La observación contiene posiciones o señales inválidas", error,
                            error_capacity);
         }
+    }
+    AccurateSum invested_sum{};
+    bool invested_overflow = false;
+    for (std::size_t index = 0; index < holdings.size(); ++index) {
+        const auto &held = holdings[index];
         const double close = current[index * price_width + close_column];
         const double before = previous[index * price_width + close_column];
         const double volume = current[index * price_width + volume_column];
         const bool known = !std::isnan(close);
-        const double weight = known ? held.quantity * close / nav : 0;
-        invested += weight;
+        const double weight = known ? safe_mul_div(held.quantity, close, nav) : 0.0;
+        if (!invested_overflow && !invested_sum.add(weight)) {
+            invested_overflow = true;
+        }
         const auto offset = index * observation_width;
-        output[offset] = clipped(std::isnan(signals[index]) ? 0 : signals[index] / score_scale);
+        output[offset] = clipped(signals[index] / score_scale);
         output[offset + 1] = clipped(weight);
-        output[offset + 2] = clipped(known && !std::isnan(before) ? close / before - 1 : 0);
+        output[offset + 2] =
+            clipped(known && !std::isnan(before) ? safe_rel_change(close, before) : 0.0);
         output[offset + 3] =
-            clipped(std::isnan(volume) ? 0 : std::log1p(volume) / volume_log_scale);
+            clipped(std::isnan(volume) ? 0.0 : std::log1p(volume) / volume_log_scale);
         output[offset + 4] = clipped(
-            known && !std::isnan(held.target) ? (held.target - held.quantity) * close / nav : 0);
-        output[offset + presence_column] =
-            known && !std::isnan(signals[index]) && excluded[index] == 0 ? 1 : 0;
+            known && !std::isnan(held.target)
+                ? safe_mul_div(held.target - held.quantity, close, nav)
+                : 0.0);
+        output[offset + presence_column] = (known && excluded[index] == 0) ? 1.0f : 0.0f;
     }
     const auto offset = static_cast<std::size_t>(asset_count) * observation_width;
     const double cash_fraction = cash / nav;
+    const double invested =
+        invested_overflow ? std::numeric_limits<double>::infinity() : invested_sum.value();
     output[offset] = clipped(cash_fraction);
-    output[offset + 1] = clipped(std::max(0.0, 1 - cash_fraction - invested));
+    output[offset + 1] = clipped(std::max(0.0, (1.0 - cash_fraction) - invested));
     return failure(MT_SIM_OK, {}, error, error_capacity);
 }

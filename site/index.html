@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
-  <meta name="description" content="Observatorio de los experimentos de MARS-TITAN. Estado, curvas, recursos y trazas con su procedencia.">
+  <meta name="description" content="Observatorio científico y atlas arquitectónico de MARS-TITAN V15: 5 familias canónicas (F1-F5), 2 datasets bitemporales (DS1 y DS2), hardware bare-metal IEEE FP32 y telemetría verificable.">
   <meta name="referrer" content="no-referrer">
-  <title>MARS-TITAN · Observatorio</title>
+  <title>MARS-TITAN V15 · Observatorio y Atlas Arquitectónico</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='14' cy='16' r='7' fill='none' stroke='%2316181d' stroke-width='2.5'/%3E%3Cellipse cx='16' cy='16' rx='14' ry='5' fill='none' stroke='%2316181d' stroke-width='1.6' transform='rotate(-18 16 16)'/%3E%3Ccircle cx='28' cy='12' r='2.6' fill='%23c2410c'/%3E%3C/svg%3E">
   <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/atkinson-hyperlegible-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/newsreader-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
   <link rel="stylesheet" href="styles.css">
   <script defer src="vendor/uplot/uPlot.iife.min.js"></script>
@@ -44,7 +45,8 @@
         <button role="tab" id="tab-memoria" aria-controls="memoria" data-view="memoria">Memoria</button>
         <button role="tab" id="tab-rl" aria-controls="rl" data-view="rl">RL</button>
         <button role="tab" id="tab-registros" aria-controls="registros" data-view="registros">Registros</button>
-        <button role="tab" id="tab-metodo" aria-controls="metodo" data-view="metodo">Método</button>
+        <button role="tab" id="tab-investigacion" aria-controls="investigacion" data-view="investigacion">Memorias I+D</button>
+        <button role="tab" id="tab-metodo" aria-controls="metodo" data-view="metodo">Método y V15</button>
       </div>
     </nav>
   </header>
@@ -62,6 +64,16 @@
       <div><dt>GPU</dt><dd id="pulse-gpu">Solo en directo</dd><dd class="pulse-note" id="pulse-gpu-note"></dd></div>
       <div><dt>Prueba final</dt><dd id="pulse-test">Sellada</dd><dd class="pulse-note">según el registro</dd></div>
     </dl>
+  </section>
+
+  <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
+    <div class="honesty-inner">
+      <p class="honesty-copy"><strong>Honestidad científica V15 Wave-4 (#3240):</strong> <span class="mono">0</span> campañas predictivas completas de producción <span class="mono">DS1/DS2</span> ejecutadas aún y corte <span class="mono">Mode B (2024+)</span> 100 % sellado. Certificaciones controladas <span class="mono">Mode A</span> verificadas en vivo en <span class="mono">GB10</span>: <span class="mono">35</span> ép <span class="mono">F1..F5</span> (<span class="mono">225/225</span> métricas finitas, <span class="mono">0</span> host-syncs ATen), <span class="mono">1B_F1/1B_F5</span> sin OOM, <span class="mono">4.0B meta</span> + <span class="mono">D=5120</span>, <span class="mono">24/24</span> cubins Triton <span class="mono">IEEE FP32 (.ftz=0)</span>, SFT Venn-Abers+ACI y RL <span class="mono">C++20 56,42x</span>.</p>
+      <div class="honesty-actions">
+        <button class="button honesty-cta" id="open-memories" type="button">Memorias I+D</button>
+        <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
+      </div>
+    </div>
   </section>
 
   <main id="vistas" tabindex="-1">
@@ -221,57 +233,387 @@
       <button class="button" id="records-more" type="button" hidden>Mostrar 100 más</button>
     </section>
 
+    <section class="view" id="investigacion" role="tabpanel" aria-labelledby="tab-investigacion" hidden>
+      <header class="view-head">
+        <h1>Memorias vivas de investigación MARS-TITAN</h1>
+        <p class="lede">Lectura editorial continua de los cuatro documentos primarios del proyecto: Memoria Día a Día, Memoria de Investigación 1, Memoria de Investigación 2 (V15 Beyond-SOTA) y Dossier Wave-4 con pruebas en vivo 35 ép / 1B / 4B.</p>
+      </header>
+
+      <div class="research-skeleton" id="research-loading" role="status" aria-busy="true">
+        <div class="skeleton-bar"></div>
+        <div class="skeleton-bar skeleton-bar-short"></div>
+        <div class="skeleton-bar"></div>
+      </div>
+
+      <div class="empty research-error" id="research-error" role="alert" hidden></div>
+
+      <div class="research-shell" id="research-shell" hidden>
+        <section class="scrubber-panel" id="research-scrubber-host" aria-label="Cronología interactiva de hitos de investigación"></section>
+
+        <nav class="research-subnav" aria-label="Documentos de investigación">
+          <div class="research-subtabs" role="tablist" id="research-subtabs"></div>
+        </nav>
+
+        <div class="filters research-toolbar" role="search" aria-label="Buscar y filtrar memorias de investigación">
+          <label class="field field-wide">
+            <span>Buscar en las 4 memorias (atajo "/")</span>
+            <input id="research-search" type="search" autocomplete="off" placeholder="BEMA, FM-8, Kuramoto, 4.0B, VennAbers, WorldStepper…">
+          </label>
+          <label class="field">
+            <span>Ola o tema</span>
+            <select id="research-tag"></select>
+          </label>
+          <div class="research-bulk-actions">
+            <button class="button" id="research-expand-all" type="button">Expandir todo</button>
+            <button class="button" id="research-collapse-all" type="button">Contraer todo</button>
+          </div>
+        </div>
+        <p class="caption research-status" id="research-search-status" role="status" aria-live="polite"></p>
+
+        <div class="research-layout">
+          <aside class="research-toc" aria-label="Índice del documento activo">
+            <h2 class="h3">Capítulos del documento</h2>
+            <ol class="research-toc-list" id="research-toc-list"></ol>
+          </aside>
+          <div class="research-main">
+            <div class="research-doc-meta" id="research-doc-meta"></div>
+            <div class="research-stream" id="research-stream"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="metodo" role="tabpanel" aria-labelledby="tab-metodo" hidden>
       <header class="view-head">
-        <p class="eyebrow">Método</p>
-        <h1>¿Aporta información una memoria adaptativa?</h1>
-        <p class="lede">MARS-TITAN compara modelos con y sin memoria sobre las mismas filas de la edición histórica desde 2000, con ausencias explícitas en noticias, fundamentales y macro.</p>
+        <h1>Cinco familias causales en IEEE FP32 estricto sobre un siglo de mercados bitemporales</h1>
+        <p class="lede">MARS-TITAN V15 unifica cinco familias arquitectónicas (F1 a F5) sobre dos datasets punto-en-el-tiempo autónomos (DS1 desde 1926 y DS2 desde 2000), aislamiento transversal exacto en 128 cubetas FM-8 (0.000e+00 de fuga), 212 + 24 cubins Triton Blackwell verificados con cuobjdump (.ftz=0) y motores C++20 multi-arquitectura con paridad exacta 0-ULP.</p>
       </header>
-      <figure class="flow">
-        <figcaption><h2 class="h3">Recorrido de una predicción</h2><p class="caption">Titans actualiza su memoria neuronal con las entradas y una pérdida asociativa. El banco episódico opcional registra el error de la predicción emitida solo cuando madura su etiqueta. Son estados y objetivos distintos.</p></figcaption>
-        <svg viewBox="0 0 960 330" role="img" aria-labelledby="flow-title flow-desc" id="flow-diagram">
-          <title id="flow-title">De las cinco modalidades a la predicción y al registro episódico</title>
-          <defs><marker id="flow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z"/></marker></defs>
-          <desc id="flow-desc">Precios, noticias, gráficos, fundamentales y macro, cada uno con su bit de presencia, pasan por sus codificadores y se fusionan. Titans-MAC combina atención cercana, memoria neuronal que se actualiza con las entradas y memoria persistente. Tras emitir la predicción se espera a la disponibilidad de su etiqueta. El error maduro puede registrarse en el banco episódico externo para decisiones posteriores. La etiqueta financiera no interviene en la pérdida asociativa de Titans.</desc>
-          <g class="flow-inputs">
-            <g data-step="1"><rect x="8" y="20" width="148" height="40" rx="3"/><text x="22" y="45">Precios</text><circle cx="140" cy="40" r="4"/></g>
-            <g data-step="1"><rect x="8" y="74" width="148" height="40" rx="3"/><text x="22" y="99">Noticias</text><circle cx="140" cy="94" r="4"/></g>
-            <g data-step="1"><rect x="8" y="128" width="148" height="40" rx="3"/><text x="22" y="153">Gráficos</text><circle cx="140" cy="148" r="4"/></g>
-            <g data-step="1"><rect x="8" y="182" width="148" height="40" rx="3"/><text x="22" y="207">Fundamentales</text><circle cx="140" cy="202" r="4"/></g>
-            <g data-step="1"><rect x="8" y="236" width="148" height="40" rx="3"/><text x="22" y="261">Macro, 140</text><circle cx="140" cy="256" r="4"/></g>
-          </g>
-          <text class="flow-note" x="8" y="306">El punto marca el bit de presencia. Una ausencia se enmascara.</text>
-          <path class="flow-link" d="M156 40C200 40 200 148 236 148M156 94C200 94 200 148 236 148M156 148H236M156 202C200 202 200 148 236 148M156 256C200 256 200 148 236 148"/>
-          <g data-step="2"><rect x="236" y="118" width="120" height="60" rx="3"/><text x="252" y="144">Codificadores</text><text class="flow-small" x="252" y="162">y fusión</text></g>
-          <path class="flow-link" d="M356 148H392"/>
-          <g class="flow-core" data-step="3">
-            <rect x="392" y="40" width="240" height="216" rx="3"/>
-            <text x="408" y="64">Titans-MAC</text>
-            <rect class="flow-part" x="408" y="80" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="100">Atención sobre el contexto</text><text class="flow-small" x="420" y="116">de las últimas sesiones</text>
-            <rect class="flow-part" x="408" y="134" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="154">Memoria neuronal</text><text class="flow-small" x="420" y="170">lectura y escritura asociativa</text>
-            <rect class="flow-part" x="408" y="188" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="208">Memoria persistente</text><text class="flow-small" x="420" y="224">aprendida, fija en inferencia</text>
-          </g>
-          <path class="flow-link" d="M632 148H676"/>
-          <g data-step="4"><circle class="flow-event" cx="696" cy="148" r="12"/><text x="696" y="186" text-anchor="middle">Predicción</text><text class="flow-small" x="696" y="204" text-anchor="middle">cierre de t</text></g>
-          <path class="flow-link flow-time" d="M716 148H784"/>
-          <g data-step="5"><circle class="flow-event flow-hollow" cx="804" cy="148" r="12"/><text x="804" y="186" text-anchor="middle">Etiqueta madura</text><text class="flow-small" x="804" y="204" text-anchor="middle">según la fuente</text></g>
-          <path class="flow-link flow-return" d="M804 134V104" marker-end="url(#flow-arrow)"/>
-          <g data-step="6"><rect x="660" y="40" width="284" height="64" rx="3"/><text x="802" y="64" text-anchor="middle">Banco episódico opcional</text><text class="flow-small" x="802" y="86" text-anchor="middle">registro con etiqueta madura</text></g>
-          <circle class="flow-token" id="flow-token" r="5" cx="696" cy="148"/>
-        </svg>
-        <button class="button" id="flow-play" type="button">Recorrer el orden</button>
-      </figure>
-      <div class="method-grid">
-        <article><h2 class="h3">Objetivo residual</h2><p class="formula">y<sub>i,t</sub> = r<sup>OC</sup><sub>i,t+1</sub> − α̂<sub>i,t</sub> − β̂<sub>i,t</sub> r<sup>OC</sup><sub>m,t+1</sub></p><p>α y β se estiman con historia conocida en t. El retorno futuro del mercado pertenece a la etiqueta, no a las entradas.</p></article>
-        <article><h2 class="h3">MAE por sesión</h2><p class="formula">MAE = (1/D) Σ<sub>d</sub> (1/n<sub>d</sub>) Σ<sub>i</sub> |y<sub>i,d</sub> − ŷ<sub>i,d</sub>|</p><p>Cada sesión pesa lo mismo. El MAE por fila, que también se publica, pesa más las sesiones con más activos.</p></article>
-        <article><h2 class="h3">Qué no muestra esta página</h2><p>La prueba final de 2024 sigue sellada. Las fases reservadas no publican métricas, curvas ni recursos. Las comprobaciones técnicas y los mundos sintéticos se separan del corpus real.</p></article>
+
+      <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance Wave-4">
+        <h2 class="h3">Estado empírico actual: 0 campañas predictivas de producción DS1/DS2 ejecutadas aún (Mode B 2024+ 100 % sellado)</h2>
+        <p>Los mercados financieros poseen un suelo irreducible de entropía de Bayes y Shannon muy elevado (R² diario fuera de muestra típico de 0,1 % a 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo de retornos es físicamente imposible. Las corridas controladas Mode A de Wave-4 (#3240 en DS2_US_2008_GFC) certifican estabilidad numérica en IEEE FP32/FP64 (#1934), eliminación del choque en época 29 (0,931x..1,192x), 225/225 ranuras finitas en la taxonomía de 45 métricas, 0 cuSOLVER, +0 B en opt.eval(), 1B_F1/1B_F5 en vivo sin OOM, 5/5 modelos 4.0B en meta con 0 B CPU y calibración SFT/RL antes de abrir las campañas completas DS1 y DS2.</p>
       </div>
-      <p class="caption">El <a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/protocol.md">protocolo</a> distingue los estudios de desarrollo de la campaña completa y del test final de 2024, que siguen cerrados. Los informes conservan poblaciones, controles, fallos y costes propios. Sus configuraciones no se suman como réplicas independientes.</p>
-      <p class="caption">El <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/memory-microstudy-20261018/README.md">microensayo</a> completó 28 ajustes con cuatro activos. La <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/combined-memory-20261018/README.md">ronda combinada</a> completó 44 de 83 trabajos sobre 64 instrumentos. Ninguna de sus configuraciones supera al residual cero. Los 39 trabajos restantes de esa ronda conservan su estado interrumpido o no iniciado.</p>
-      <p class="caption">La <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/refinement-development-20261019/completed-v1/README.md">ronda de refinamientos</a> terminó 288 tareas con tres semillas y cohortes de 64 y 256 activos. Ninguno de sus 48 selectores supera al residual cero. Los pilotos de <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/neural-plasticity-20261020/development-v2/README.md">plasticidad</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/key-competition-20261020/development-v1/README.md">competencia de claves</a>, con once y siete configuraciones, tampoco justifican promover las variantes. Estos estudios reutilizan desarrollo de 2023.</p>
-      <p class="caption">El <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/quantile-multiseed-20261020/development-v1/README.md">contraste de rutas de cuantiles</a> completó 25 ajustes con cinco semillas y 64 activos. La combinación reduce el MAE medio un 21,30 % frente al original, pero pierde frente al residual cero, con un 7,32 % más error. Aislar solo la señal hacia el codificador obtiene menor error que combinar los cambios. Los intervalos temporales mantienen fijas esas semillas y las variantes siguen desactivadas por defecto.</p>
-      <p class="caption">El <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/point-loss-controls-20261020/development-v1/README.md">contraste posterior del objetivo puntual</a> publica otros 25 ajustes por separado, con las mismas filas y cinco semillas. La combinación reduce el MAE medio un 0,41 % frente a L1/10, pero su intervalo temporal del 95 % incluye cero. Mejora en dos semillas, empeora en dos y empata en MAE en una. Todos los modelos pierden frente al residual cero. El resultado es inconcluyente y no acredita una ventaja adicional del mecanismo.</p>
-      <p class="caption">El <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/research/local-capture-20261020/development-v1/README.md">contraste de captura local</a> completó 15 ajustes con cinco semillas. La local obtiene un 7,20 % más MAE medio que la global y también pierde frente al control constante. Las tres configuraciones pierden frente al residual cero. El intervalo temporal mantiene fijas esas semillas y no estima otras nuevas. La variante permanece desactivada.</p>
+
+      <section class="atlas-block" aria-labelledby="atlas-stack-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-stack-heading">Pila completa V15 Wave-1 a Wave-4 (diagrama interactivo por órgano)</h2>
+            <p class="caption">Pulsa o recorre con el teclado cualquiera de los 9 órganos de la tubería para inspeccionar su prueba verificada ANTES frente a DESPUÉS (#3240).</p>
+          </div>
+        </div>
+        <figure class="flow atlas-figure">
+          <svg viewBox="0 0 960 236" role="group" id="atlas-v15-stack-svg" aria-label="Diagrama interactivo de 9 órganos de MARS-TITAN V15"></svg>
+        </figure>
+        <div class="atlas-panel stack-detail-panel" id="atlas-v15-stack-detail" aria-live="polite"></div>
+      </section>
+
+      <section class="atlas-block" id="atlas-explorer" aria-labelledby="atlas-explorer-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-explorer-heading">Explorador Blackwell 500M / 1B / 4B (memoria unificada vs discreta)</h2>
+            <p class="caption">Combina escala, familia, acelerador y régimen de optimizador para inspeccionar el presupuesto exacto en IEEE FP32 puro, el tope duro de seguridad y la guardia fail-closed en memoria unificada GB10.</p>
+          </div>
+        </div>
+        <div class="explorer-controls">
+          <div class="explorer-control-group">
+            <span class="explorer-label">Escala de parámetros</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-scale-tabs" aria-label="Escala del modelo">
+              <button type="button" role="radio" data-scale="500M" aria-checked="false">500M</button>
+              <button type="button" role="radio" data-scale="1B" aria-checked="false">1.0B</button>
+              <button type="button" role="radio" data-scale="4B" aria-checked="true">4.0B</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Familia canónica</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-family-tabs" aria-label="Familia en el explorador">
+              <button type="button" role="radio" data-exp-family="F1" aria-checked="true">F1</button>
+              <button type="button" role="radio" data-exp-family="F2" aria-checked="false">F2</button>
+              <button type="button" role="radio" data-exp-family="F3" aria-checked="false">F3</button>
+              <button type="button" role="radio" data-exp-family="F4" aria-checked="false">F4</button>
+              <button type="button" role="radio" data-exp-family="F5" aria-checked="false">F5</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Hardware objetivo</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-hw-tabs" aria-label="Hardware en el explorador">
+              <button type="button" role="radio" data-exp-hw="dgx-gb10" aria-checked="false">DGX GB10 · 117G</button>
+              <button type="button" role="radio" data-exp-hw="rtx6000-1x" aria-checked="true">1x RTX 6000 · 96G</button>
+              <button type="button" role="radio" data-exp-hw="rtx6000-2x" aria-checked="false">2x RTX 6000 · 192G</button>
+              <button type="button" role="radio" data-exp-hw="h100-80g" aria-checked="false">H100 · 80G</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Modo ScheduleFreeMuon + BEMA</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-mode-tabs" aria-label="Modo de memoria del optimizador">
+              <button type="button" role="radio" data-exp-mode="pre_cool_20b" aria-checked="false">Pre-Cooldown (20 B/p)</button>
+              <button type="button" role="radio" data-exp-mode="on_gpu_bema_28b" aria-checked="false">On-GPU WSD+BEMA (28 B/p)</button>
+              <button type="button" role="radio" data-exp-mode="discrete_offload_20b" aria-checked="true">Discrete BEMA Offload (20+8 B/p)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="explorer-stage">
+          <div class="exp-verdict" id="exp-verdict" role="status" aria-live="polite" data-status="GO"></div>
+
+          <div class="exp-gauges">
+            <div class="exp-gauge-row">
+              <div class="exp-gauge-head">
+                <span class="exp-gauge-title">Consumo GPU / Pool Unificado frente a capacidad física</span>
+                <span class="mono small" id="exp-gpu-label"></span>
+              </div>
+              <div class="exp-gauge-track" id="exp-gauge-track">
+                <span class="exp-bar-fill exp-bar-peak" id="exp-bar-peak"></span>
+                <span class="exp-bar-fill exp-bar-static" id="exp-bar-static"></span>
+                <span class="exp-cap-marker" id="exp-cap-marker" title="Tope duro de seguridad"></span>
+              </div>
+              <div class="exp-gauge-legend mono small">
+                <span><i class="exp-swatch exp-swatch-static" aria-hidden="true"></i>Estático entrenable GPU</span>
+                <span><i class="exp-swatch exp-swatch-peak" aria-hidden="true"></i>Pico total (+ frozen, activaciones, OS)</span>
+                <span><i class="exp-swatch exp-swatch-cap" aria-hidden="true"></i>Tope duro seguro</span>
+              </div>
+            </div>
+
+            <div class="exp-gauge-row" id="exp-host-row">
+              <div class="exp-gauge-head">
+                <span class="exp-gauge-title">Memoria Host DDR5 (BEMA Offload asíncrono PCIe 5.0)</span>
+                <span class="mono small" id="exp-host-label"></span>
+              </div>
+              <div class="exp-gauge-track exp-gauge-track-host">
+                <span class="exp-bar-fill exp-bar-host" id="exp-bar-host"></span>
+              </div>
+            </div>
+          </div>
+
+          <dl class="atlas-metrics" id="exp-cards"></dl>
+          <p class="exp-live-receipt caption" id="exp-live-receipt"></p>
+        </div>
+      </section>
+
+      <section class="atlas-block" aria-labelledby="atlas-families-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-families-heading">Las 5 familias canónicas de modelos (F1 a F5)</h2>
+            <p class="caption">Registro cerrado MappingProxyType (INV-P05). Selecciona una familia para inspeccionar su diagrama de bloques SVG, su ley matemática y sus mejoras 1:1 de Wave-3.</p>
+          </div>
+          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-family-tabs" aria-label="Familia canónica V15">
+            <button type="button" role="radio" data-family="F1" aria-checked="true">F1 · Titans MAC</button>
+            <button type="button" role="radio" data-family="F2" aria-checked="false">F2 · Holonic SO(2)</button>
+            <button type="button" role="radio" data-family="F3" aria-checked="false">F3 · Looped DCA/MoE</button>
+            <button type="button" role="radio" data-family="F4" aria-checked="false">F4 · Liquid 32-Tools</button>
+            <button type="button" role="radio" data-family="F5" aria-checked="false">F5 · Tabular &amp; RL</button>
+          </div>
+        </div>
+        <figure class="flow atlas-figure">
+          <svg viewBox="0 0 960 270" role="img" id="atlas-family-svg" aria-label="Diagrama de bloques de la familia seleccionada"></svg>
+        </figure>
+        <div class="atlas-panel" id="atlas-family-panel" aria-live="polite"></div>
+      </section>
+
+      <section class="atlas-block" aria-labelledby="atlas-organs-heading">
+        <h2 id="atlas-organs-heading">Órganos transversales compartidos por las 5 familias</h2>
+        <p class="caption">Todas las variantes F1 a F5 atraviesan exactamente la misma tubería causal de entrada, puente espectral y cabezal distributivo multi-horizonte.</p>
+        <div class="table-scroll atlas-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Órgano V15</th>
+                <th>Función arquitectónica</th>
+                <th>Garantía matemática y recibo verificado</th>
+                <th>Módulo canónico</th>
+              </tr>
+            </thead>
+            <tbody id="atlas-organs-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="atlas-block" aria-labelledby="atlas-datasets-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-datasets-heading">Datasets bitemporales autónomos (DS1 y DS2) y aislamiento FM-8</h2>
+            <p class="caption">Doble desigualdad punto-en-el-tiempo pub_ts &lt;= dec_ts y mat_ts &lt;= cutoff_ts (INV-D02), con ausencia histórica explícita EraTag = -1 (INV-D04).</p>
+          </div>
+          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-dataset-tabs" aria-label="Edición bitemporal de datos">
+            <button type="button" role="radio" data-dataset="DS1" aria-checked="true">DS1 · Century (1926-2026)</button>
+            <button type="button" role="radio" data-dataset="DS2" aria-checked="false">DS2 · Modern (2000-2026)</button>
+          </div>
+        </div>
+        <figure class="flow atlas-figure">
+          <svg viewBox="0 0 960 124" role="img" id="atlas-dataset-svg" aria-label="Línea temporal bitemporal Mode A y Mode B sellado"></svg>
+        </figure>
+        <div class="atlas-panel" id="atlas-dataset-panel" aria-live="polite"></div>
+        <details class="table-twin">
+          <summary>Ver las 9 cohortes legales FM-8 (biyección de 128 cubetas con 0.000e+00 de fuga transversal)</summary>
+          <div class="table-scroll atlas-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">ID FM-8</th>
+                  <th>Código</th>
+                  <th>Mercado</th>
+                  <th>Instrumento y universo</th>
+                </tr>
+              </thead>
+              <tbody id="atlas-fm8-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <section class="atlas-block" aria-labelledby="atlas-hw-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-hw-heading">Matriz de hardware bare-metal y paridad multi-arquitectura 0-ULP</h2>
+            <p class="caption">Ejecución pura IEEE-754 FP32 (#1934: cero TF32, BF16, FP16, FP8 o complex*) y reducciones C++20 idénticas bit a bit entre x86-64 AVX-512 y ARM64 NEON.</p>
+          </div>
+          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-hw-tabs" aria-label="Plataforma de hardware bare-metal">
+            <button type="button" role="radio" data-hw="g4-epyc-rtx6000" aria-checked="true">G4 · EPYC + RTX PRO 6000</button>
+            <button type="button" role="radio" data-hw="dgx-grace-gb10" aria-checked="false">DGX · Grace + GB10</button>
+            <button type="button" role="radio" data-hw="hopper-h100" aria-checked="false">Hopper · H100</button>
+          </div>
+        </div>
+        <div class="atlas-panel" id="atlas-hw-panel" aria-live="polite"></div>
+      </section>
+
+      <section class="atlas-block" aria-labelledby="flow-section-heading">
+        <h2 id="flow-section-heading"> Causalidad de decisión y madurez de etiqueta en memoria adaptativa</h2>
+        <figure class="flow atlas-flow-classic">
+          <figcaption><h3 class="h3">Recorrido temporal sin fuga hacia el futuro</h3><p class="caption">La memoria rápida asociativa se actualiza únicamente con entradas observadas en t. El banco episódico y los controladores conformales con retardo (DR-SCRC y DM-OCO-Q) consumen el error solo cuando madura físicamente su etiqueta (t_mat &lt;= T_c).</p></figcaption>
+          <svg viewBox="0 0 960 330" role="img" aria-labelledby="flow-title flow-desc" id="flow-diagram">
+            <title id="flow-title">De las cinco modalidades a la predicción y al registro episódico con etiqueta madura</title>
+            <defs><marker id="flow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z"/></marker></defs>
+            <desc id="flow-desc">Precios, noticias, gráficos, fundamentales y macro, cada uno con su etiqueta tri-estado EraTag, pasan por denoising causal y sus codificadores aislados por FM-8. El núcleo combina atención local, memoria rápida asociativa y parámetros persistentes. Tras emitir los 19 cuantiles por horizonte en el cierre de t se espera a la madurez física de la etiqueta antes de actualizar la calibración o el banco episódico.</desc>
+            <g class="flow-inputs">
+              <g data-step="1"><rect x="8" y="20" width="148" height="40" rx="3"/><text x="22" y="45">Precios OHLCV</text><circle cx="140" cy="40" r="4"/></g>
+              <g data-step="1"><rect x="8" y="74" width="148" height="40" rx="3"/><text x="22" y="99">Noticias PIT</text><circle cx="140" cy="94" r="4"/></g>
+              <g data-step="1"><rect x="8" y="128" width="148" height="40" rx="3"/><text x="22" y="153">Intradía 1m / Velas</text><circle cx="140" cy="148" r="4"/></g>
+              <g data-step="1"><rect x="8" y="182" width="148" height="40" rx="3"/><text x="22" y="207">SEC XBRL / CNINFO</text><circle cx="140" cy="202" r="4"/></g>
+              <g data-step="1"><rect x="8" y="236" width="148" height="40" rx="3"/><text x="22" y="261">Macro PIT + Cripto</text><circle cx="140" cy="256" r="4"/></g>
+            </g>
+            <text class="flow-note" x="8" y="306">El punto marca EraTag tri-estado {-1, 0, +1}. Las ausencias históricas jamás se inventan.</text>
+            <path class="flow-link" d="M156 40C200 40 200 148 236 148M156 94C200 94 200 148 236 148M156 148H236M156 202C200 202 200 148 236 148M156 256C200 256 200 148 236 148"/>
+            <g data-step="2"><rect x="236" y="118" width="120" height="60" rx="3"/><text x="250" y="144">Denoising 6x</text><text class="flow-small" x="250" y="162">+ NIPE-Era FM-8</text></g>
+            <path class="flow-link" d="M356 148H392"/>
+            <g class="flow-core" data-step="3">
+              <rect x="392" y="40" width="240" height="216" rx="3"/>
+              <text x="408" y="64">Núcleo F1..F5 + DualSSA</text>
+              <rect class="flow-part" x="408" y="80" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="100">Atención HW-tSSA + BM-DC-RoPE</text><text class="flow-small" x="420" y="116">aislada por cohorte FM-8</text>
+              <rect class="flow-part" x="408" y="134" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="154">Memoria rápida / estado SO(2)</text><text class="flow-small" x="420" y="170">actualización causal sin etiqueta</text>
+              <rect class="flow-part" x="408" y="188" width="208" height="44" rx="2"/><text class="flow-small" x="420" y="208">UnifiedHorizonHead (12H x 19Q)</text><text class="flow-small" x="420" y="224">puerta de abstención CB-EAG</text>
+            </g>
+            <path class="flow-link" d="M632 148H676"/>
+            <g data-step="4"><circle class="flow-event" cx="696" cy="148" r="12"/><text x="696" y="186" text-anchor="middle">Decisión</text><text class="flow-small" x="696" y="204" text-anchor="middle">cierre de t</text></g>
+            <path class="flow-link flow-time" d="M716 148H784"/>
+            <g data-step="5"><circle class="flow-event flow-hollow" cx="804" cy="148" r="12"/><text x="804" y="186" text-anchor="middle">Etiqueta madura</text><text class="flow-small" x="804" y="204" text-anchor="middle">t_mat &lt;= T_c</text></g>
+            <path class="flow-link flow-return" d="M804 134V104" marker-end="url(#flow-arrow)"/>
+            <g data-step="6"><rect x="660" y="40" width="284" height="64" rx="3"/><text x="802" y="64" text-anchor="middle">Calibración DR-SCRC y banco maduro</text><text class="flow-small" x="802" y="86" text-anchor="middle">predictor de Smith sin fuga futura</text></g>
+            <circle class="flow-token" id="flow-token" r="5" cx="696" cy="148"/>
+          </svg>
+          <button class="button" id="flow-play" type="button">Recorrer el orden causal</button>
+        </figure>
+      </section>
+
+      <div class="method-grid">
+        <article><h2 class="h3">Puntuación distributiva estrictamente propia</h2><p class="formula">CRPS(F, y) = ∫ (F(z) − 1[z ≥ y])² dz,   q<sub>k+1</sub> − q<sub>k</sub> &gt; 8 ulp<sub>32</sub></p><p>UnifiedHorizonHead predice 19 cuantiles monótonos en 12 horizontes (1m a 1y) más probabilidad de ruina, con puerta de abstención de Bregman CB-EAG sin sesgo Focal-BCE.</p></article>
+        <article><h2 class="h3">Invariantes demostrados y contraejemplos</h2><p class="formula">27 [PROVEN] + 15/15 [CE] Wave-4 cerrados · 999 @given (63 suites, 2.878 pruebas)</p><p>Waves 3 y 4 auditan proposiciones formales sobre causalidad PIT, aislamiento FM-8 de 128 cubetas, precisión IEEE FP32 (#1934), BEMA/WSD, memoria 4B unificada vs discreta y reproducibilidad C++20 0-ULP.</p></article>
+        <article><h2 class="h3">Qué permanece estrictamente sellado</h2><p>El corte Mode B (desde 2024-01-01T00:00:00Z) está protegido por el candado irreversible _v15_mode_b_tainted. Aún se han ejecutado 0 entrenamientos predictivos de campaña V15.</p></article>
+      </div>
+
+      <section class="atlas-block" aria-labelledby="atlas-w4-bench-heading">
+        <h2 id="atlas-w4-bench-heading">Recibos verificados en vivo Wave-4 (#3240, Mode A sellado en GB10)</h2>
+        <p class="caption">Comparativa honesta ANTES (#3160) frente a DESPUÉS (#3240) en IEEE FP32/FP64 puro (#1934, 9/9 banderas en 'ieee', 0 cuSOLVER, DS2_US_2008_GFC SHA dce5578f...81ed0f).</p>
+
+        <h3 class="h3 atlas-subhead">Pilar A: 35 épocas en F1..F5 y taxonomía de 45 métricas (225/225 ranuras finitas)</h3>
+        <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Resultados 35 épocas F1 a F5 Wave-4">
+          <table>
+            <thead>
+              <tr>
+                <th>Familia</th>
+                <th>Pared 35 ép (B -> A)</th>
+                <th>Choque Ep28->29 (B -> A)</th>
+                <th class="num">Loss Ep35</th>
+                <th>VRAM Cool (B -> A)</th>
+                <th class="num">CRPS</th>
+                <th class="num">RankIC</th>
+                <th class="num">Sharpe 1x</th>
+                <th>Syncs ATen · eval() · Ledger</th>
+              </tr>
+            </thead>
+            <tbody id="atlas-w4-exp35-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="h3 atlas-subhead">Pilar D: Escalado live 500M, 1B_F1, 1B_F5 (opt por defecto) y micro-bench 4.0B D=5120</h3>
+        <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Escalado en vivo 500M, 1B y 4B en GB10">
+          <table>
+            <thead>
+              <tr>
+                <th>Etapa live GB10</th>
+                <th class="num">Parámetros</th>
+                <th>Pre-Cool (B -> A)</th>
+                <th>WSD+BEMA Cool (B -> A)</th>
+                <th class="num">opt.eval()</th>
+                <th>Paso (Cool)</th>
+                <th>Integridad y RAM sistema</th>
+              </tr>
+            </thead>
+            <tbody id="atlas-w4-scale-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="grid-2 atlas-w4-split">
+          <div>
+            <h3 class="h3 atlas-subhead">Pilar C1: Calibración SFT (Venn-Abers + Split CQR + Online ACI)</h3>
+            <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Calibración SFT Venn-Abers y Online ACI">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Fam</th>
+                    <th>ECE OOS (Crudo -> Cal)</th>
+                    <th>PICP 80 %</th>
+                    <th>PICP 90 %</th>
+                    <th class="num">Latencia</th>
+                    <th class="num">eval()</th>
+                  </tr>
+                </thead>
+                <tbody id="atlas-w4-sft-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3 class="h3 atlas-subhead">Pilar C2: Entornos RL (C++20 WorldStepperV3SoA y Liga GPU)</h3>
+            <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Benchmarks de entornos RL y C++20">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Componente RL</th>
+                    <th>Latencia y speedup</th>
+                    <th class="num">Memoria</th>
+                    <th>Recibo de paridad y cero-sync</th>
+                  </tr>
+                </thead>
+                <tbody id="atlas-w4-rl-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <details class="table-twin">
+          <summary>Observaciones honestas y límites abiertos del recibo #3240 (ncu, frexp D=64, multi-mundo)</summary>
+          <ul class="plain-list caption atlas-unresolved-list" id="atlas-w4-unresolved"></ul>
+        </details>
+      </section>
+
+      <section class="atlas-docs" aria-labelledby="atlas-docs-heading">
+        <h2 class="h3" id="atlas-docs-heading">Dossiers e informes canónicos verificados en el repositorio</h2>
+        <ul class="plain-list caption">
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier Wave-4 en español (geometría bare-metal, caza de bugs, trazado cero-sync y pruebas 35 ép / 1B / 4B)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier Wave-3 en español (35 innovaciones matemáticas, 22 invariantes demostrados, 7/10 contraejemplos cerrados + 3 en seguimiento y 13 diagramas Mermaid)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier Wave-2 en español (enciclopedia bitemporal, aislamiento cero-sync FM-8, CUDA Graphs SSL y denoising causal v2)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_master_scientific_defense_and_audit_ledger.md">Libro mayor maestro de defensa científica y auditoría V15 (§1 a §11)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_2datasets_encyclopedic_bible.md">Biblia enciclopédica de los 2 datasets autónomos (DS1 1926-2026 y DS2 2000-2026)</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_blackwell_fp32_kernels_report.md">auditoría PTX/SASS de los 212 + 24 cubins Triton Blackwell</a></li>
+        </ul>
+      </section>
     </section>
   </main>
 

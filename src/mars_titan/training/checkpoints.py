@@ -19,7 +19,8 @@ import torch
 
 from mars_titan.data.storage import atomic_json, sha256
 
-MAX_STATE_BYTES = 512 * 1024**2
+# Un núcleo de anchura 128 con el universo completo de EE. UU. guarda más de 512 MiB de estado.
+MAX_STATE_BYTES = 2 * 1024**3
 
 
 def _json(path):
@@ -213,7 +214,7 @@ def save_training_state(
         raise ValueError("El estado necesita un contador de pasos confirmado")
     estimated = _tensor_bytes(state) + 1024**2
     if estimated > MAX_STATE_BYTES:
-        raise ValueError("El estado excede el presupuesto de 512 MiB")
+        raise ValueError(f"El estado excede el presupuesto de {MAX_STATE_BYTES // 1024**2} MiB")
     with _locked(directory, identity, create=True) as (directory, canonical):
         index = _index(directory)
         previous = [r for r in index["latest"] if _intact(directory, r)]
@@ -385,6 +386,23 @@ def load_training_state(
                 )
             return state
         raise ValueError("No existe un punto de control confirmado e íntegro")
+
+
+def resumable_run(output: Path) -> bool:
+    """Si `output` guarda una ejecución que se pueda continuar; retira la que murió sin informe.
+
+    El informe `run.json` se escribe después del primer estado guardado. Una carpeta real sin
+    informe es de un intento que murió antes: no tiene nada que continuar y, si se dejara, la
+    ejecución no podría empezar (la carpeta existe) ni continuar (falta el informe), así que
+    ningún reintento saldría adelante. Un enlace o un informe irregular no se tocan: los rechaza
+    la propia ejecución con su mensaje.
+    """
+    if output.is_symlink() or not output.is_dir():
+        return output.exists()
+    if os.path.lexists(output / "run.json"):
+        return True
+    shutil.rmtree(output)
+    return False
 
 
 def capture_rng(device: str) -> dict:

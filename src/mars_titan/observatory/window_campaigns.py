@@ -15,9 +15,15 @@ import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
-from mars_titan.training.campaign_chain import CHAIN_SUFFIX, SELECTION, chain_folder
-
 from .bounded_files import read_json, signature, utc_text
+
+CHAIN_SUFFIX = "__chain"
+SELECTION = "selection.json"
+
+
+def chain_folder(root, scope, window, base_arm, seed):
+    return Path(root) / "windows" / scope / window / f"{base_arm}{CHAIN_SUFFIX}" / f"seed-{seed}"
+
 
 JOB_PART = re.compile(r"[A-Za-z0-9][\w.+-]{0,95}")
 KIND = re.compile(r"[a-z][a-z0-9_]{0,95}")

@@ -1,15 +1,17 @@
 // Estado de la vista en el fragmento de la URL, para que un enlace reproduzca la misma
-// vista, la misma ejecución y el mismo tramo ampliado. El fragmento no se envía al
-// servidor. Un valor desconocido se descarta en lugar de romper la página, porque un
-// enlace puede venir de una versión anterior.
+// vista, la misma ejecución, el mismo capítulo de investigación y el mismo tramo ampliado.
+// El fragmento no se envía al servidor. Un valor desconocido se descarta en lugar de romper
+// la página, porque un enlace puede venir de una versión anterior.
 
-const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "metodo"];
+const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "investigacion", "metodo"];
+const RESEARCH_DOCS = ["dia_a_dia", "memoria_1", "memoria_2", "dossier_wave4"];
 const IDENTIFIER = /^[\w.+:~-]{1,200}$/;
 const RANGE = /^-?\d+(\.\d+)?~-?\d+(\.\d+)?$/;
 
 export const DEFAULTS = Object.freeze({
   vista: "campana", serie: "", matriz: "", celda: "", ejecucion: "", medida: "mae", ventana: "", x: "",
   escala: "lin", marcas: "estado", buscar: "", estado: "", actividad: "", traza: "", rango: "1h", comun: "si",
+  doc: "", sec: "", q: "", ola: "",
 });
 
 const RULES = {
@@ -29,13 +31,24 @@ const RULES = {
   traza: value => IDENTIFIER.test(value),
   rango: value => ["15m", "1h", "6h", "24h"].includes(value),
   comun: value => ["si", "no"].includes(value),
+  doc: value => RESEARCH_DOCS.includes(value),
+  sec: value => /^[a-z0-9-]{1,80}$/.test(value),
+  q: value => value.length <= 120,
+  ola: value => value.length <= 40,
 };
 
 export function parseHash(hash) {
   const state = { ...DEFAULTS };
   const raw = (hash ?? "").replace(/^#/, "");
   // Los enlaces antiguos apuntaban a secciones con #seguimiento o #historial.
-  const legacy = { seguimiento: "campana", comparativa: "curvas", historial: "registros", metodo: "metodo" };
+  const legacy = {
+    seguimiento: "campana",
+    comparativa: "curvas",
+    historial: "registros",
+    investigacion: "investigacion",
+    memorias: "investigacion",
+    metodo: "metodo",
+  };
   if (Object.hasOwn(legacy, raw)) return { ...state, vista: legacy[raw] };
   const params = new URLSearchParams(raw);
   for (const [key, value] of params) {

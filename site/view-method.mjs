@@ -1,10 +1,35 @@
-// Recorrido animado del esquema de método. Un punto sigue el orden de la información
-// una sola vez por pulsación: entradas, codificadores, núcleo, predicción, etiqueta
-// madura y registro episódico. Con movimiento reducido el punto no se
-// desplaza y los pasos se iluminan uno tras otro.
+// Vista de Método, Atlas Arquitectónico V15 Wave-1..4, Explorador Interactivo Blackwell
+// 500M/1B/4B y Recibos Verificados #3240. Conserva intacto el recorrido causal (#flow-diagram)
+// y usa física de muelles + FLIP (physics.mjs) con 0 innerHTML y CSP estricta ('self').
 
-// Recorrido en coordenadas del viewBox del SVG. El número indica el paso que se ilumina
-// al llegar a cada punto.
+import {
+  SCIENTIFIC_STATUS,
+  LEGAL_FM8_PARTITIONS,
+  SHARED_ORGANS,
+  V15_STACK_NODES,
+  BLACKWELL_SCALES,
+  BLACKWELL_MODES,
+  BLACKWELL_HARDWARE,
+  CANONICAL_FAMILIES,
+  BITEMPORAL_DATASETS,
+  HARDWARE_MATRIX,
+  evaluateMemoryConfiguration,
+  WAVE4_BENCHMARKS,
+  getFamily,
+  getDataset,
+  getHardware,
+  getStackNode,
+} from "./atlas.mjs";
+import {
+  captureFlipRects,
+  playFlipSpring,
+  createSpringMeter,
+  SPRING_PRESETS,
+} from "./physics.mjs";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Recorrido en coordenadas del viewBox del SVG clásico de método.
 const ROUTE = [
   [140, 148, 1], [236, 148, 2], [392, 148, 3], [632, 148, 3], [696, 148, 4], [804, 148, 5],
   [804, 104, 6],
@@ -12,39 +37,58 @@ const ROUTE = [
 const SPEED = 140;
 let running = null;
 
+const atlasSelection = {
+  family: "F1",
+  dataset: "DS1",
+  hardware: "g4-epyc-rtx6000",
+  stackNode: "triton-opt",
+  explorer: {
+    scale: "4B",
+    family: "F1",
+    hardware: "rtx6000-1x",
+    mode: "discrete_offload_20b",
+  },
+  bound: false,
+};
+
+let meters = null;
+
 function steps(svg, upTo) {
-  for (const node of svg.querySelectorAll("[data-step]")) node.classList.toggle("lit", Number(node.dataset.step) <= upTo);
+  for (const node of svg.querySelectorAll("[data-step]")) {
+    node.classList.toggle("lit", Number(node.dataset.step) <= upTo);
+  }
 }
 
 export function playFlow() {
   const svg = document.getElementById("flow-diagram");
   const token = document.getElementById("flow-token");
   const button = document.getElementById("flow-play");
-  if (!svg || running) return;
+  if (!svg || !token || !button || running) return;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   button.disabled = true;
   const finish = () => {
     running = null;
     button.disabled = false;
-    token.style.opacity = "0";
+    token.classList.remove("is-visible");
     setTimeout(() => steps(svg, 0), 1600);
   };
   if (reduced) {
     let step = 0;
     running = setInterval(() => {
       steps(svg, ++step);
-      if (step >= 6) { clearInterval(running); finish(); }
+      if (step >= 6) {
+        clearInterval(running);
+        finish();
+      }
     }, 700);
     return;
   }
   const lengths = ROUTE.slice(1).map(([x, y], i) => Math.hypot(x - ROUTE[i][0], y - ROUTE[i][1]));
   const total = lengths.reduce((a, b) => a + b, 0);
   const started = performance.now();
-  token.style.opacity = "1";
+  token.classList.add("is-visible");
   const frame = now => {
-    // Con la pestaña oculta requestAnimationFrame se detiene, así que el recorrido no
-    // consume nada mientras nadie lo ve.
-    let travelled = (now - started) / 1000 * SPEED;
+    let travelled = ((now - started) / 1000) * SPEED;
     if (travelled >= total) {
       const [x, y] = ROUTE.at(-1);
       token.setAttribute("cx", x);
@@ -55,12 +99,751 @@ export function playFlow() {
     }
     let segment = 0;
     while (travelled > lengths[segment]) travelled -= lengths[segment++];
-    const [x0, y0] = ROUTE[segment], [x1, y1, step] = ROUTE[segment + 1];
+    const [x0, y0] = ROUTE[segment];
+    const [x1, y1, step] = ROUTE[segment + 1];
     const t = travelled / lengths[segment];
     token.setAttribute("cx", x0 + (x1 - x0) * t);
     token.setAttribute("cy", y0 + (y1 - y0) * t);
-    steps(svg, t > .9 ? step : ROUTE[segment][2]);
+    steps(svg, t > 0.9 ? step : ROUTE[segment][2]);
     running = requestAnimationFrame(frame);
   };
   running = requestAnimationFrame(frame);
 }
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined) continue;
+    if (key === "className") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else node.setAttribute(key, String(value));
+  }
+  for (const child of children) {
+    if (typeof child === "string") node.appendChild(document.createTextNode(child));
+    else if (child) node.appendChild(child);
+  }
+  return node;
+}
+
+function svgEl(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== null && value !== undefined) node.setAttribute(key, String(value));
+  }
+  for (const child of children) {
+    if (typeof child === "string") node.appendChild(document.createTextNode(child));
+    else if (child) node.appendChild(child);
+  }
+  return node;
+}
+
+function formatGib(val) {
+  return `${val.toFixed(2).replace(".", ",")} GiB`;
+}
+
+function formatParams(n) {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(3).replace(".", ",")}B`;
+  return `${(n / 1e6).toFixed(2).replace(".", ",")}M`;
+}
+
+function syncRadioGroup(containerId, activeValue, attrName) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  for (const btn of container.querySelectorAll('[role="radio"]')) {
+    const selected = btn.getAttribute(attrName) === activeValue;
+    btn.setAttribute("aria-checked", String(selected));
+    btn.tabIndex = selected ? 0 : -1;
+  }
+}
+
+function bindRadioGroup(containerId, attrName, onSelect) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const buttons = [...container.querySelectorAll('[role="radio"]')];
+  for (const btn of buttons) {
+    btn.addEventListener("click", () => onSelect(btn.getAttribute(attrName)));
+    btn.addEventListener("keydown", event => {
+      const idx = buttons.indexOf(btn);
+      const next = {
+        ArrowRight: idx + 1,
+        ArrowDown: idx + 1,
+        ArrowLeft: idx - 1,
+        ArrowUp: idx - 1,
+        Home: 0,
+        End: buttons.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const target = buttons[(next + buttons.length) % buttons.length];
+      target.focus();
+      onSelect(target.getAttribute(attrName));
+    });
+  }
+}
+
+// ============================================================================
+// 1. Diagrama SVG Interactivo de la Pila Completa V15 Wave-1..4 (9 Nodos)
+// ============================================================================
+
+function renderV15StackSvg() {
+  const svg = document.getElementById("atlas-v15-stack-svg");
+  if (!svg) return;
+  svg.replaceChildren();
+
+  svg.appendChild(
+    svgEl("title", {}, [
+      "Pila completa MARS-TITAN V15 (Wave-1 a Wave-4): pulsa cualquier órgano para inspeccionar su prueba verificada ANTES y DESPUÉS",
+    ])
+  );
+  svg.appendChild(
+    svgEl("defs", {}, [
+      svgEl("marker", { id: "stack-arrow", viewBox: "0 0 8 8", refX: "7", refY: "4", markerWidth: "7", markerHeight: "7", orient: "auto" }, [
+        svgEl("path", { d: "M0 0L8 4L0 8z", class: "stack-arrow-head" }),
+      ]),
+    ])
+  );
+
+  // Conectores de fila 1 (izq -> der), bajada a fila 2, y fila 2 (der -> izq)
+  const wires = [
+    "M180 62 H200",
+    "M368 62 H388",
+    "M562 62 H582",
+    "M756 62 H776",
+    "M862 98 V142",
+    "M780 182 H752",
+    "M544 182 H516",
+    "M274 182 H246",
+  ];
+  for (const d of wires) {
+    svg.appendChild(svgEl("path", { class: "stack-wire", d, "marker-end": "url(#stack-arrow)" }));
+  }
+
+  // Etiquetas de dirección sutiles
+  svg.appendChild(svgEl("text", { x: 16, y: 16, class: "stack-lane-label" }, ["Etapa de entrada causal, atención y núcleo representacional"]));
+  svg.appendChild(svgEl("text", { x: 16, y: 134, class: "stack-lane-label" }, ["Post-entrenamiento, optimizador Triton FP32 y trazado Wave-4"]));
+
+  V15_STACK_NODES.forEach((node, index) => {
+    const selected = node.id === atlasSelection.stackNode;
+    const g = svgEl(
+      "g",
+      {
+        class: selected ? "stack-node is-selected" : "stack-node",
+        role: "button",
+        tabindex: selected ? "0" : "-1",
+        "aria-pressed": String(selected),
+        "aria-label": `${node.code}: ${node.title}`,
+        "data-stack-node": node.id,
+      },
+      [
+        svgEl("rect", { x: node.x, y: node.y, width: node.w, height: node.h, rx: 3 }),
+        svgEl("text", { x: node.x + 12, y: node.y + 24, class: "stack-node-code" }, [node.code]),
+        svgEl("text", { x: node.x + 12, y: node.y + 44, class: "stack-node-short" }, [node.short]),
+        svgEl("text", { x: node.x + 12, y: node.y + 60, class: "stack-node-stage" }, [node.stage]),
+      ]
+    );
+    g.addEventListener("click", () => selectStackNode(node.id));
+    g.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectStackNode(node.id);
+        return;
+      }
+      const nextMap = {
+        ArrowRight: index + 1,
+        ArrowDown: index + 1,
+        ArrowLeft: index - 1,
+        ArrowUp: index - 1,
+        Home: 0,
+        End: V15_STACK_NODES.length - 1,
+      };
+      const targetIdx = nextMap[event.key];
+      if (targetIdx === undefined) return;
+      event.preventDefault();
+      const wrapped = (targetIdx + V15_STACK_NODES.length) % V15_STACK_NODES.length;
+      const targetNode = V15_STACK_NODES[wrapped];
+      selectStackNode(targetNode.id);
+      svg.querySelector(`[data-stack-node="${targetNode.id}"]`)?.focus();
+    });
+    svg.appendChild(g);
+  });
+}
+
+function selectStackNode(nodeId) {
+  const detail = document.getElementById("atlas-v15-stack-detail");
+  const before = detail ? captureFlipRects([detail]) : null;
+  atlasSelection.stackNode = getStackNode(nodeId).id;
+  renderV15StackSvg();
+  renderV15StackDetail();
+  if (detail && before) playFlipSpring(before, [detail], { preset: SPRING_PRESETS.snappy });
+}
+
+function renderV15StackDetail() {
+  const panel = document.getElementById("atlas-v15-stack-detail");
+  if (!panel) return;
+  const node = getStackNode(atlasSelection.stackNode);
+
+  panel.replaceChildren(
+    el("div", { className: "stack-detail-head" }, [
+      el("div", {}, [
+        el("h3", { className: "atlas-subtitle", text: node.title }),
+        el("p", { className: "caption mono", text: `${node.stage} · ${node.modulePath}` }),
+      ]),
+    ]),
+    el("div", { className: "stack-compare-grid" }, [
+      el("div", { className: "stack-compare-col is-before" }, [
+        el("h4", { className: "stack-col-label", text: "ANTES (línea base / #3160)" }),
+        el("p", { text: node.before }),
+      ]),
+      el("div", { className: "stack-compare-col is-after" }, [
+        el("h4", { className: "stack-col-label", text: "DESPUÉS (verificado Wave-4 #3240)" }),
+        el("p", { text: node.after }),
+      ]),
+    ]),
+    el(
+      "dl",
+      { className: "atlas-metrics" },
+      node.metrics.map(m =>
+        el("div", { className: "atlas-metric" }, [
+          el("dt", { text: m.label }),
+          el("dd", { className: "atlas-metric-val", text: m.value }),
+        ])
+      )
+    )
+  );
+}
+
+// ============================================================================
+// 2. Explorador Interactivo Blackwell 500M / 1B / 4B con Barras de Muelle
+// ============================================================================
+
+function ensureExplorerMeters() {
+  if (meters) return meters;
+  const staticFill = document.getElementById("exp-bar-static");
+  const peakFill = document.getElementById("exp-bar-peak");
+  const capMarker = document.getElementById("exp-cap-marker");
+  const hostFill = document.getElementById("exp-bar-host");
+  if (!staticFill || !peakFill || !capMarker || !hostFill) return null;
+
+  meters = {
+    staticFill: createSpringMeter(staticFill, { mode: "scaleX", preset: SPRING_PRESETS.meter }),
+    peakFill: createSpringMeter(peakFill, { mode: "scaleX", preset: SPRING_PRESETS.meter }),
+    hostFill: createSpringMeter(hostFill, { mode: "scaleX", preset: SPRING_PRESETS.meter }),
+    capMarker,
+  };
+  return meters;
+}
+
+function renderBlackwellExplorer({ immediate = false } = {}) {
+  const { scale, family, hardware, mode } = atlasSelection.explorer;
+  syncRadioGroup("explorer-scale-tabs", scale, "data-scale");
+  syncRadioGroup("explorer-family-tabs", family, "data-exp-family");
+  syncRadioGroup("explorer-hw-tabs", hardware, "data-exp-hw");
+  syncRadioGroup("explorer-mode-tabs", mode, "data-exp-mode");
+
+  const result = evaluateMemoryConfiguration({ scale, family, hardware, mode });
+  const m = ensureExplorerMeters();
+
+  if (m) {
+    m.staticFill.set(result.staticFillRatio, { immediate });
+    m.peakFill.set(result.primaryFillRatio, { immediate });
+    m.hostFill.set(result.hostFillRatio, { immediate });
+    const barTrack = document.getElementById("exp-gauge-track");
+    if (barTrack) {
+      const width = barTrack.getBoundingClientRect().width || 400;
+      const capPx = Math.max(0, Math.min(width, result.capMarkerRatio * width));
+      m.capMarker.style.transform = `translate3d(${capPx.toFixed(1)}px, 0, 0)`;
+    }
+  }
+
+  const verdictEl = document.getElementById("exp-verdict");
+  if (verdictEl) {
+    verdictEl.dataset.status = result.status;
+    verdictEl.replaceChildren(
+      el("strong", { className: "exp-verdict-title", text: result.statusLabel }),
+      el("p", { className: "exp-verdict-copy", text: result.explanation })
+    );
+  }
+
+  const gpuCaption = document.getElementById("exp-gpu-label");
+  if (gpuCaption) {
+    const usedText = result.hardware.isUnified
+      ? `${formatGib(result.unifiedSystemGib)} unificados (GPU ${formatGib(result.gpuPeakGib)} + OS ${result.hardware.osReserveGib} GiB)`
+      : `${formatGib(result.gpuPeakGib)} pico/GPU (estático ${formatGib(result.gpuStaticGib)} + runtime ${formatGib(result.gpuOverheadGib)})`;
+    gpuCaption.textContent = `${usedText} · Tope seguro ${result.hardware.hardCapGib.toFixed(0)} GiB / Físico ${result.hardware.physicalGib.toFixed(1).replace(".", ",")} GiB`;
+  }
+
+  const hostRow = document.getElementById("exp-host-row");
+  const hostLabel = document.getElementById("exp-host-label");
+  if (hostRow && hostLabel) {
+    if (result.hardware.isUnified) {
+      hostLabel.textContent = "Pool unificado LPDDR5X: CPU y GPU comparten el mismo pool físico (descarga a CPU prohibida fail-closed).";
+    } else if (result.hostRamGib > 0) {
+      hostLabel.textContent = `Host DDR5 BEMA Offload: ${formatGib(result.hostRamGib)} de ${result.hardware.hostRamGib.toFixed(0)} GiB disponibles (DMA PCIe 5.0 ~0,28 s ocultos).`;
+    } else {
+      hostLabel.textContent = `Host DDR5 Offload: 0,00 GiB (BEMA residente en GPU o pre-cooldown; ${result.hardware.hostRamGib.toFixed(0)} GiB DDR5 libres).`;
+    }
+  }
+
+  const cards = document.getElementById("exp-cards");
+  if (cards) {
+    const bp = result.blueprint;
+    const stepText = result.stepWallSec
+      ? `${result.stepWallSec.toFixed(2).replace(".", ",")} s/paso (extrapolación 4B FP32)`
+      : result.scale === "1B"
+        ? "5,98 - 6,20 s/paso medidos en GB10"
+        : "2,85 - 2,93 s/paso medidos en GB10";
+    cards.replaceChildren(
+      el("div", { className: "atlas-metric" }, [
+        el("dt", { text: "Geometría y parámetros" }),
+        el("dd", { className: "atlas-metric-val", text: `${formatParams(bp.params)}` }),
+        el("dd", { className: "atlas-metric-note", text: `(D=${bp.d}, L=${bp.l}, ${bp.heads}x64) · ${formatParams(bp.frozen)} frozen (4 B/p) · ${bp.tensors} tensores` }),
+      ]),
+      el("div", { className: "atlas-metric" }, [
+        el("dt", { text: "Regla muP LR (Muon / AdamW)" }),
+        el("dd", { className: "atlas-metric-val", text: bp.lrMuon }),
+        el("dd", { className: "atlas-metric-note", text: `AdamW hidden/readout ${bp.lrAdamW} · Mayor tensor ${bp.maxTensorMiB.toFixed(1).replace(".", ",")} MiB (${bp.maxTensor})` }),
+      ]),
+      el("div", { className: "atlas-metric" }, [
+        el("dt", { text: "Margen mom=0 y opt.eval()" }),
+        el("dd", { className: "atlas-metric-val", text: formatGib(result.gpuPeakMom0Gib) }),
+        el("dd", { className: "atlas-metric-note", text: `Con muon_momentum=0 (${result.isSharded2x ? "14 B/p FSDP" : "16,15/24,15 B/p"}) · opt.eval() añade +0,0000 B/p` }),
+      ]),
+      el("div", { className: "atlas-metric" }, [
+        el("dt", { text: "Velocidad y ancho de banda" }),
+        el("dd", { className: "atlas-metric-val", text: `${result.hardware.bwGbps} GB/s` }),
+        el("dd", { className: "atlas-metric-note", text: stepText }),
+      ])
+    );
+  }
+
+  const receiptEl = document.getElementById("exp-live-receipt");
+  if (receiptEl) {
+    if (result.blueprint.liveReceipt) {
+      receiptEl.hidden = false;
+      receiptEl.replaceChildren(
+        el("strong", { text: "Recibo medido #3240: " }),
+        document.createTextNode(result.blueprint.liveReceipt)
+      );
+    } else {
+      receiptEl.hidden = false;
+      receiptEl.replaceChildren(
+        el("strong", { text: "Certificación de arquitectura: " }),
+        document.createTextNode(
+          `Parámetros exactos verificados en meta device (0 B CPU) para ${result.family} ${result.scale}. ${result.hardware.shardingLabel}.`
+        )
+      );
+    }
+  }
+}
+
+// ============================================================================
+// 3. Familias F1..F5, Datasets DS1/DS2 y Matriz de Hardware (Existentes + FLIP)
+// ============================================================================
+
+function renderFamilySvg(family) {
+  const svg = document.getElementById("atlas-family-svg");
+  if (!svg) return;
+  svg.replaceChildren();
+
+  svg.appendChild(svgEl("title", {}, [`Esquema arquitectónico V15 para ${family.title}`]));
+  svg.appendChild(
+    svgEl("desc", {}, [
+      `Flujo en IEEE FP32 estricto desde DS1/DS2 y denoising causal de 6 etapas, pasando por DatasetEraAdapter, aislamiento FM-8 de 128 cubetas, los cuatro órganos internos de ${family.id}, DualSSABridge y UnifiedHorizonHead.`,
+    ])
+  );
+
+  const leftBlocks = [
+    { y: 22, h: 66, title: "Denoising Causal (6 etapas)", sub1: "Tukey 50 % + Obs-MODWT", sub2: "Joseph Kalman + MA-RMT" },
+    { y: 102, h: 66, title: "DatasetEraAdapter", sub1: "EraTag {-1, 0, +1} cerrado", sub2: "NIPE-Era cos 1930/2023 = 0,991" },
+    { y: 182, h: 66, title: "Aislamiento FM-8 (#1934)", sub1: "9 cohortes en 128 cubetas", sub2: "0.000e+00 fuga · IEEE FP32" },
+  ];
+  for (const b of leftBlocks) {
+    svg.appendChild(
+      svgEl("g", { class: "atlas-node" }, [
+        svgEl("rect", { x: 10, y: b.y, width: 196, height: b.h, rx: 3 }),
+        svgEl("text", { x: 22, y: b.y + 22, class: "atlas-node-title" }, [b.title]),
+        svgEl("text", { x: 22, y: b.y + 41, class: "atlas-node-sub" }, [b.sub1]),
+        svgEl("text", { x: 22, y: b.y + 57, class: "atlas-node-sub" }, [b.sub2]),
+      ])
+    );
+  }
+
+  svg.appendChild(
+    svgEl("path", {
+      class: "atlas-wire",
+      d: "M206 55 C230 55 230 135 252 135 M206 135 H252 M206 215 C230 215 230 135 252 135",
+    })
+  );
+
+  const coreGroup = svgEl("g", { class: "atlas-core" }, [
+    svgEl("rect", { x: 252, y: 16, width: 426, height: 238, rx: 3, class: "atlas-core-frame" }),
+    svgEl("text", { x: 268, y: 40, class: "atlas-core-heading" }, [
+      `${family.id} · Núcleo Canónico (Single-Zero W_out = 0 en paso 0)`,
+    ]),
+  ]);
+
+  family.organs.forEach((organ, index) => {
+    const col = index % 2;
+    const row = Math.floor(index / 2);
+    const ox = 268 + col * 202;
+    const oy = 56 + row * 94;
+    coreGroup.appendChild(
+      svgEl("g", { class: "atlas-organ" }, [
+        svgEl("rect", { x: ox, y: oy, width: 190, height: 82, rx: 2 }),
+        svgEl("text", { x: ox + 10, y: oy + 21, class: "atlas-organ-code" }, [organ.code]),
+        svgEl("text", { x: ox + 10, y: oy + 40, class: "atlas-node-title" }, [organ.role]),
+        svgEl("text", { x: ox + 10, y: oy + 60, class: "atlas-node-sub" }, [organ.detail.slice(0, 34)]),
+        organ.detail.length > 34
+          ? svgEl("text", { x: ox + 10, y: oy + 74, class: "atlas-node-sub" }, [organ.detail.slice(34, 70)])
+          : null,
+      ])
+    );
+  });
+  svg.appendChild(coreGroup);
+
+  svg.appendChild(
+    svgEl("path", {
+      class: "atlas-wire",
+      d: "M678 135 H714 M832 86 V102 M832 168 V184",
+    })
+  );
+
+  const rightBlocks = [
+    {
+      y: 20,
+      h: 66,
+      cls: "atlas-node",
+      title: "DualSSABridge + Wave-3/4",
+      sub1: "HW-tSSA + BM-DC-RoPE",
+      sub2: "HSR-Norm + IGDLR/TraceHub",
+    },
+    {
+      y: 102,
+      h: 66,
+      cls: "atlas-node",
+      title: "UnifiedHorizonHead",
+      sub1: "12H (1m..1y) x 19Q (>8 ULP)",
+      sub2: "0-sync 5/5 + CB-EAG",
+    },
+    {
+      y: 184,
+      h: 66,
+      cls: family.stage4RlEligible ? "atlas-node atlas-node-rl-open" : "atlas-node atlas-node-rl-gated",
+      title: family.stage4RlEligible ? "Etapa 4 RL: HABILITADA (F5)" : "Etapa 4 RL: Cerrada (INV-P05)",
+      sub1: family.stage4RlEligible ? "TC-LOO-GRPO + CI-KNE-League" : "Entrena Etapas 1-3 + Conformal",
+      sub2: family.stage4RlEligible ? "C++20 WorldStepper 56,42x" : "Solo F5 entra en auto-juego RL",
+    },
+  ];
+
+  for (const b of rightBlocks) {
+    svg.appendChild(
+      svgEl("g", { class: b.cls }, [
+        svgEl("rect", { x: 714, y: b.y, width: 236, height: b.h, rx: 3 }),
+        svgEl("text", { x: 726, y: b.y + 22, class: "atlas-node-title" }, [b.title]),
+        svgEl("text", { x: 726, y: b.y + 41, class: "atlas-node-sub" }, [b.sub1]),
+        svgEl("text", { x: 726, y: b.y + 57, class: "atlas-node-sub" }, [b.sub2]),
+      ])
+    );
+  }
+}
+
+function renderFamilyPanel({ animate = false } = {}) {
+  const family = getFamily(atlasSelection.family);
+  syncRadioGroup("atlas-family-tabs", family.id, "data-family");
+  renderFamilySvg(family);
+
+  const panel = document.getElementById("atlas-family-panel");
+  if (!panel) return;
+  const before = animate ? captureFlipRects([panel]) : null;
+
+  const metricsGrid = el(
+    "dl",
+    { className: "atlas-metrics" },
+    family.metrics.map(m =>
+      el("div", { className: "atlas-metric" }, [
+        el("dt", { text: m.label }),
+        el("dd", { className: "atlas-metric-val", text: m.value }),
+        el("dd", { className: "atlas-metric-note", text: m.detail }),
+      ])
+    )
+  );
+
+  panel.replaceChildren(
+    el("div", { className: "atlas-family-header" }, [
+      el("div", {}, [
+        el("h3", { className: "atlas-subtitle", text: family.title }),
+        el("p", { className: "caption", text: `${family.paradigm} · ${family.stageGateLabel}` }),
+      ]),
+    ]),
+    el("div", { className: "atlas-equation-box" }, [
+      el("p", { className: "eyebrow", text: "Ley matemática gobernante (IEEE FP32 / testigos FP64)" }),
+      el("p", { className: "atlas-equation mono", text: family.equation }),
+      el("p", { className: "caption", text: family.equationNote }),
+    ]),
+    metricsGrid
+  );
+  if (before) playFlipSpring(before, [panel], { preset: SPRING_PRESETS.snappy });
+}
+
+function renderDatasetSvg(dataset) {
+  const svg = document.getElementById("atlas-dataset-svg");
+  if (!svg) return;
+  svg.replaceChildren();
+
+  svg.appendChild(svgEl("title", {}, [`Línea temporal bitemporal de ${dataset.title}`]));
+  svg.appendChild(
+    svgEl("desc", {}, [
+      `${dataset.span}. Separación estricta en 2024-01-01T00:00:00Z entre Mode A de investigación y Mode B sellado.`,
+    ])
+  );
+
+  for (const seg of dataset.segments) {
+    svg.appendChild(
+      svgEl("g", { class: `atlas-era ${seg.tone}` }, [
+        svgEl("rect", { x: seg.x, y: 20, width: seg.w, height: 54, rx: 2 }),
+        svgEl("text", { x: seg.x + 8, y: 42, class: "atlas-node-title" }, [seg.label]),
+        svgEl("text", { x: seg.x + 8, y: 60, class: "atlas-node-sub" }, [seg.note.slice(0, Math.max(18, Math.floor(seg.w / 6.2)))]),
+      ])
+    );
+  }
+
+  svg.appendChild(svgEl("line", { x1: 802, y1: 10, x2: 802, y2: 96, class: "atlas-wall-line" }));
+  svg.appendChild(
+    svgEl("text", { x: 802, y: 112, "text-anchor": "middle", class: "atlas-wall-label" }, [
+      "Muro INV-D01: 2024-01-01T00:00:00Z (Mode B 100 % sellado)",
+    ])
+  );
+  svg.appendChild(
+    svgEl("text", { x: 24, y: 112, class: "atlas-node-sub" }, [
+      "EraTag tri-estado int8: -1 (ERA_ABSENT histórico) · 0 (STALE_PIT conocido) · +1 (FRESH observado en barra)",
+    ])
+  );
+}
+
+function renderDatasetPanel() {
+  const ds = getDataset(atlasSelection.dataset);
+  syncRadioGroup("atlas-dataset-tabs", ds.id, "data-dataset");
+  renderDatasetSvg(ds);
+
+  const panel = document.getElementById("atlas-dataset-panel");
+  if (!panel) return;
+
+  panel.replaceChildren(
+    el("div", { className: "atlas-ds-summary" }, [
+      el("h3", { className: "atlas-subtitle", text: ds.title }),
+      el("p", { className: "caption", text: ds.purpose }),
+      el("dl", { className: "facts atlas-facts" }, [
+        el("div", {}, [el("dt", { text: "Cobertura y corte" }), el("dd", { className: "mono", text: ds.span })]),
+        el("div", {}, [el("dt", { text: "Materialización" }), el("dd", { className: "mono", text: ds.filesCount })]),
+        el("div", {}, [el("dt", { text: "Volumen auditado" }), el("dd", { className: "mono", text: ds.sizeGib })]),
+        el("div", {}, [el("dt", { text: "Raíz SHA-256" }), el("dd", { className: "mono", text: ds.shaPrefix })]),
+      ]),
+    ]),
+    el(
+      "dl",
+      { className: "atlas-metrics" },
+      ds.highlights.map(h =>
+        el("div", { className: "atlas-metric" }, [
+          el("dt", { text: h.label }),
+          el("dd", { className: "atlas-metric-val", text: h.value }),
+          el("dd", { className: "atlas-metric-note", text: h.detail }),
+        ])
+      )
+    )
+  );
+}
+
+function renderHardwarePanel() {
+  const hw = getHardware(atlasSelection.hardware);
+  syncRadioGroup("atlas-hw-tabs", hw.id, "data-hw");
+
+  const panel = document.getElementById("atlas-hw-panel");
+  if (!panel) return;
+
+  panel.replaceChildren(
+    el("div", { className: "atlas-ds-summary" }, [
+      el("h3", { className: "atlas-subtitle", text: hw.title }),
+      el("dl", { className: "facts atlas-facts" }, [
+        el("div", {}, [el("dt", { text: "Arquitectura CPU / SIMD" }), el("dd", { text: hw.cpuArch })]),
+        el("div", {}, [el("dt", { text: "Acelerador GPU" }), el("dd", { text: hw.gpuArch })]),
+        el("div", {}, [el("dt", { text: "Contrato IEEE-754 (#1934)" }), el("dd", { className: "mono", text: hw.precisionContract })]),
+        el("div", {}, [el("dt", { text: "Perfil en repositorio" }), el("dd", { className: "mono", text: hw.configPath })]),
+      ]),
+    ]),
+    el(
+      "dl",
+      { className: "atlas-metrics" },
+      hw.metrics.map(m =>
+        el("div", { className: "atlas-metric" }, [
+          el("dt", { text: m.label }),
+          el("dd", { className: "atlas-metric-val", text: m.value }),
+          el("dd", { className: "atlas-metric-note", text: m.detail }),
+        ])
+      )
+    )
+  );
+}
+
+// ============================================================================
+// 4. Tablas Estáticas: Órganos, FM-8 y Recibos Verificados Wave-4 (#3240)
+// ============================================================================
+
+function renderStaticTablesOnce() {
+  const organsBody = document.getElementById("atlas-organs-tbody");
+  if (organsBody && !organsBody.childElementCount) {
+    for (const organ of SHARED_ORGANS) {
+      organsBody.appendChild(
+        el("tr", {}, [
+          el("td", { className: "mono", text: organ.name }),
+          el("td", { text: organ.role }),
+          el("td", { text: organ.guarantee }),
+          el("td", { className: "mono small", text: organ.modulePath }),
+        ])
+      );
+    }
+  }
+
+  const fm8Body = document.getElementById("atlas-fm8-tbody");
+  if (fm8Body && !fm8Body.childElementCount) {
+    for (const part of LEGAL_FM8_PARTITIONS) {
+      fm8Body.appendChild(
+        el("tr", {}, [
+          el("td", { className: "num", text: String(part.id) }),
+          el("td", { className: "mono", text: part.code }),
+          el("td", { text: part.market }),
+          el("td", { text: part.instrument }),
+        ])
+      );
+    }
+  }
+
+  const exp35Body = document.getElementById("atlas-w4-exp35-tbody");
+  if (exp35Body && !exp35Body.childElementCount) {
+    for (const row of WAVE4_BENCHMARKS.exp35Summary) {
+      exp35Body.appendChild(
+        el("tr", {}, [
+          el("td", { className: "mono", text: row.family }),
+          el("td", { className: "mono", text: `${row.wallBefore} -> ${row.wallAfter}` }),
+          el("td", { className: "mono", text: `${row.shockBefore} -> ${row.shockAfter}` }),
+          el("td", { className: "num", text: row.ep35Loss }),
+          el("td", { className: "mono", text: `${row.vramBefore} -> ${row.vramAfter}` }),
+          el("td", { className: "num", text: row.crps }),
+          el("td", { className: "num", text: row.rankIc }),
+          el("td", { className: "num", text: row.sharpe1x }),
+          el("td", { className: "mono small", text: `${row.atenSyncs} · ${row.evalDelta} · ${row.ledger}` }),
+        ])
+      );
+    }
+  }
+
+  const scaleBody = document.getElementById("atlas-w4-scale-tbody");
+  if (scaleBody && !scaleBody.childElementCount) {
+    for (const row of WAVE4_BENCHMARKS.liveScale) {
+      scaleBody.appendChild(
+        el("tr", {}, [
+          el("td", { className: "mono", text: row.stage }),
+          el("td", { className: "num", text: row.params }),
+          el("td", { className: "mono", text: row.preCool }),
+          el("td", { className: "mono", text: row.wsdBema }),
+          el("td", { className: "num", text: row.evalDelta }),
+          el("td", { className: "mono", text: row.wallCool }),
+          el("td", { className: "small", text: row.integrity }),
+        ])
+      );
+    }
+  }
+
+  const sftBody = document.getElementById("atlas-w4-sft-tbody");
+  if (sftBody && !sftBody.childElementCount) {
+    for (const row of WAVE4_BENCHMARKS.sftCalibration) {
+      sftBody.appendChild(
+        el("tr", {}, [
+          el("td", { className: "mono", text: row.family }),
+          el("td", { className: "mono", text: `${row.eceRaw} -> ${row.eceCal} (${row.eceDelta})` }),
+          el("td", { className: "mono", text: row.picp80 }),
+          el("td", { className: "mono", text: row.picp90 }),
+          el("td", { className: "num", text: row.latency }),
+          el("td", { className: "num", text: row.evalDelta }),
+        ])
+      );
+    }
+  }
+
+  const rlBody = document.getElementById("atlas-w4-rl-tbody");
+  if (rlBody && !rlBody.childElementCount) {
+    for (const row of WAVE4_BENCHMARKS.rlStack) {
+      rlBody.appendChild(
+        el("tr", {}, [
+          el("td", { className: "mono", text: row.component }),
+          el("td", { className: "mono", text: row.latency }),
+          el("td", { className: "num", text: row.memory }),
+          el("td", { text: row.receipt }),
+        ])
+      );
+    }
+  }
+
+  const unresolvedList = document.getElementById("atlas-w4-unresolved");
+  if (unresolvedList && !unresolvedList.childElementCount) {
+    for (const note of WAVE4_BENCHMARKS.unresolvedNotes) {
+      unresolvedList.appendChild(el("li", { text: note }));
+    }
+  }
+}
+
+export function bindMethodAtlas() {
+  if (atlasSelection.bound) return;
+  atlasSelection.bound = true;
+
+  bindRadioGroup("atlas-family-tabs", "data-family", nextId => {
+    atlasSelection.family = getFamily(nextId).id;
+    renderFamilyPanel({ animate: true });
+  });
+  bindRadioGroup("atlas-dataset-tabs", "data-dataset", nextId => {
+    atlasSelection.dataset = getDataset(nextId).id;
+    renderDatasetPanel();
+  });
+  bindRadioGroup("atlas-hw-tabs", "data-hw", nextId => {
+    atlasSelection.hardware = getHardware(nextId).id;
+    renderHardwarePanel();
+  });
+
+  // Controles del Explorador Blackwell 500M / 1B / 4B
+  bindRadioGroup("explorer-scale-tabs", "data-scale", nextScale => {
+    atlasSelection.explorer.scale = BLACKWELL_SCALES.some(s => s.id === nextScale) ? nextScale : "4B";
+    renderBlackwellExplorer();
+  });
+  bindRadioGroup("explorer-family-tabs", "data-exp-family", nextFam => {
+    atlasSelection.explorer.family = getFamily(nextFam).id;
+    renderBlackwellExplorer();
+  });
+  bindRadioGroup("explorer-hw-tabs", "data-exp-hw", nextHw => {
+    atlasSelection.explorer.hardware = BLACKWELL_HARDWARE.some(h => h.id === nextHw) ? nextHw : "rtx6000-1x";
+    renderBlackwellExplorer();
+  });
+  bindRadioGroup("explorer-mode-tabs", "data-exp-mode", nextMode => {
+    atlasSelection.explorer.mode = BLACKWELL_MODES.some(m => m.id === nextMode) ? nextMode : "discrete_offload_20b";
+    renderBlackwellExplorer();
+  });
+
+  renderStaticTablesOnce();
+  renderV15StackSvg();
+  renderV15StackDetail();
+  renderBlackwellExplorer({ immediate: true });
+  renderFamilyPanel();
+  renderDatasetPanel();
+  renderHardwarePanel();
+}
+
+export function renderMethod() {
+  bindMethodAtlas();
+  renderStaticTablesOnce();
+  renderV15StackSvg();
+  renderV15StackDetail();
+  renderBlackwellExplorer({ immediate: true });
+  renderFamilyPanel();
+  renderDatasetPanel();
+  renderHardwarePanel();
+}
+
+export { SCIENTIFIC_STATUS, CANONICAL_FAMILIES, BITEMPORAL_DATASETS, HARDWARE_MATRIX };
