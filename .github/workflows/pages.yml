@@ -71,6 +71,7 @@ jobs:
           else
             cp site/data/observatory.json _site/data/
           fi
+          cp site/data/research_memories.json _site/data/
           jq -n --arg frontend "$GITHUB_SHA" --arg data "${{ steps.data.outputs.sha }}" --arg time "$(date -u +%FT%TZ)" '{frontend_sha: $frontend, data_sha: $data, packaged_at: $time}' > _site/data/deployment.json
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

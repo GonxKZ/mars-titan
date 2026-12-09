@@ -1,9 +1,13 @@
-// Atlas canónico de arquitectura, datasets bitemporales y hardware bare-metal de MARS-TITAN V15.
+// Atlas canónico de arquitectura, datasets bitemporales, explorador Blackwell 500M/1B/4B
+// y recibos empíricos Wave-4 (#3240) de MARS-TITAN V15.
 // Módulo puro sin acceso a red ni mutaciones globales, verificable directamente desde Node.js.
 
+const GIB = 1024 ** 3;
+
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Wave-3",
+  version: "V15 Wave-4 (#3240)",
   predictiveTrainingsExecuted: 0,
+  controlledModeACertifications: 5,
   modeACutoffIso: "2024-01-01T00:00:00Z",
   modeACutoffNs: "1704067200000000000",
   modeBSealed: true,
@@ -17,12 +21,14 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   trackedLegacySeamCounterexamplesCount: 3,
   auditedCounterexamplesTotal: 10,
   blackwellVerifiedCubins: 212,
-  v15TestSuitesCount: 48,
-  v15TestsCount: 2467,
-  v15HypothesisPropertiesCount: 753,
-  honestyHeadline: "0 entrenamientos predictivos V15 ejecutados aún · Mode B (2024+) 100 % sellado",
+  wave4TritonCommitCubins: 24,
+  v15TestSuitesCount: 63,
+  v15TestsCount: 2878,
+  v15HypothesisPropertiesCount: 999,
+  honestyHeadline:
+    "0 campañas predictivas de producción DS1/DS2 ejecutadas aún · Mode B (2024+) 100 % sellado · Certificación controlada Mode A Wave-4 (#3240) verificada en vivo en GB10 (35 ép F1..F5, 1B_F1/1B_F5, 4.0B meta + D=5120)",
   entropyExplanation:
-    "Los mercados financieros presentan un suelo irreducible de entropía de Bayes y Shannon muy alto (R² diario típico entre 0,1 % y 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo fuera de muestra es físicamente imposible. Todos los multiplicadores verificados en V15 (1,64x a 90.397x) miden estabilidad numérica FP64, contracción espectral de Jacobianos, filtrado causal de microestructura y aceleración bare-metal en IEEE FP32 estricto (#1934) y C++20.",
+    "Los mercados financieros presentan un suelo irreducible de entropía de Bayes y Shannon muy elevado (R² diario fuera de muestra típico de 0,1 % a 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo es físicamente imposible. Las corridas controladas Mode A de Wave-4 (#3240 en DS2_US_2008_GFC) certifican estabilidad numérica IEEE FP32/FP64 (#1934), eliminación del choque en época 29, 225/225 ranuras finitas en la taxonomía de 45 métricas, 0 cuSOLVER, 0 B en opt.eval() y escalado 500M / 1B / 4B antes de abrir las campañas completas DS1 y DS2.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -54,21 +60,474 @@ export const SHARED_ORGANS = Object.freeze([
     name: "DualSSABridge",
     modulePath: "src/mars_titan/v15/families/dual_ssa_bridge.py",
     role: "Puente espectral selectivo temporal y transversal",
-    guarantee: "Atención Student-t 50 %-breakdown (HW-tSSA), cuerda bitemporal BM-DC-RoPE (2,22e-16 a 100 años) y softcap=30,0.",
+    guarantee: "Atención Student-t 50 %-breakdown (HW-tSSA), cuerda bitemporal BM-DC-RoPE (2,22e-16 a 100 años) y 0 host-syncs ATen.",
   },
   {
     name: "UnifiedHorizonHead",
     modulePath: "src/mars_titan/v15/families/unified_horizon_head.py",
     role: "Cabezal distributivo de 12 horizontes x 19 cuantiles + ruina",
-    guarantee: "Monotonía estricta > 8 ULP32 (INV-P06), pérdida telescópica SN-TeleLoss (1,000x H_1Y/H_1MIN) y abstención CB-EAG.",
+    guarantee: "Monotonía estricta > 8 ULP32 (INV-P06), uhh_default_zero_sync_pass = True (5/5) y abstención CB-EAG.",
   },
   {
     name: "V15Wave3ArchitectureSuite",
     modulePath: "src/mars_titan/v15/tier_b/wave3_mathematical_innovations.py",
     role: "Contratos matemáticos transversales Wave-3 para F1..F5",
-    guarantee: "HSR-Norm (90.397x), ST-PeriNorm (994,8x), ConicGLU (Lipschitz 1,0998*tau), Single-Zero W_out=0 y guardia #1934.",
+    guarantee: "HSR-Norm (90.397x), ST-PeriNorm (994,8x), ConicGLU (Lipschitz 1,0998*tau), Cayley-Schulz elevado (-93,75 % FP64) y guardia #1934.",
+  },
+  {
+    name: "V15Wave4LossAndTraceSuite",
+    modulePath: "src/mars_titan/v15/tier_b/wave4_geometry_loss_and_traces.py",
+    role: "Geometría Wave-4 (IGDLR, SpecLip, HED) y TraceHub cero-sync",
+    guarantee: "10/10 órganos con gradientes finitos en 35 ép y 1B, TraceMask 0x0000 (175/175), 5/5 ledgers SHA-256 verificados y 0 B CPU en meta 4B.",
   },
 ]);
+
+export const V15_STACK_NODES = Object.freeze([
+  {
+    id: "ds-pit",
+    x: 16,
+    y: 26,
+    w: 164,
+    h: 72,
+    code: "DS1 / DS2 PIT",
+    short: "Bitemporal < 2024Z",
+    title: "Datasets Bitemporales Autónomos DS1 (1926-2026) y DS2 (2000-2026)",
+    stage: "Entrada sellada Mode A",
+    modulePath: "src/mars_titan/v15/data_pipeline/causal_denoising_innovations_v2.py",
+    before: "758.354 celdas NaN crudas, sesgo de supervivencia pre-2000 y riesgo de contaminación 2024+.",
+    after: "DS2_US_2008_GFC SHA-256 bit-idéntico (dce5578f...81ed0f), max_epoch_day 14162 < 19723, Mode B 100 % sellado y 78,08x supresión causal de microestructura.",
+    metrics: [
+      { label: "Sello Mode B (2024+)", value: "100 % sellado" },
+      { label: "Fuga futura (INV-D07)", value: "0.000e+00" },
+      { label: "Supresión ruido DS2", value: "78,08x" },
+    ],
+  },
+  {
+    id: "era-adapter",
+    x: 204,
+    y: 26,
+    w: 164,
+    h: 72,
+    code: "EraAdapter",
+    short: "NIPE-Era + FM-8",
+    title: "DatasetEraAdapter y Aislamiento Transversal FM-8 (128 Cubetas)",
+    stage: "Alineación inter-siglo",
+    modulePath: "src/mars_titan/v15/families/dataset_era_adapter.py",
+    before: "Colapso de varianza por bloques ausentes (coseno 1930 vs 2023 = 0,415) e interferencia cruzada US/CN.",
+    after: "EraTag tri-estado {-1, 0, +1} cerrado, NIPE-Era eleva coseno 1930/2023 a 0,991 y FM-8 aísla 9 cohortes legales en 128 cubetas con 0.000e+00 de fuga.",
+    metrics: [
+      { label: "Coseno 1930 vs 2023", value: "0,415 -> 0,991" },
+      { label: "Fuga transversal FM-8", value: "0.000e+00" },
+      { label: "Gradientes 1B finitos", value: "0 NaN (10/10)" },
+    ],
+  },
+  {
+    id: "dual-ssa",
+    x: 392,
+    y: 26,
+    w: 170,
+    h: 72,
+    code: "DualSSA (0-sync)",
+    short: "HW-tSSA + BM-DC-RoPE",
+    title: "DualSSABridge Espectral (Temporal + Transversal, 0 Host-Sync ATen)",
+    stage: "Atención subcuadrática",
+    modulePath: "src/mars_titan/v15/kernels/ssa_temporal.py",
+    before: "1.282 cudaStreamSynchronize (170,9 ms/paso) y 264-580 despachos ATen host-sync por sesión en #3160.",
+    after: "0 despachos ATen host-sync en 5/5 familias (264..580 -> 0), cuerda bitemporal BM-DC-RoPE a 2,22e-16 en 100 años y split P0-2 de 12 bandas frexp sin fuga.",
+    metrics: [
+      { label: "Host-syncs ATen sesión", value: "264..580 -> 0" },
+      { label: "Error RoPE a 100 años", value: "2,22e-16" },
+      { label: "Strict sync 500M / 1B", value: "PASS (0 sync)" },
+    ],
+  },
+  {
+    id: "families-core",
+    x: 586,
+    y: 26,
+    w: 170,
+    h: 72,
+    code: "F1..F5 Core",
+    short: "5 Familias Canónicas",
+    title: "Cinco Familias Arquitectónicas Canónicas (F1 a F5, 500M / 1B / 4B)",
+    stage: "Núcleo representacional",
+    modulePath: "src/mars_titan/v15/families/adapter_registry.py",
+    before: "En #3160, F5 tardaba 2.917,5 s en 35 épocas (281.692 lanzamientos, 628,1 MiB) y hacía OOM a 1B en 60,91 GiB (79,9 B/p).",
+    after: "F5 cae 3,61x en tiempo (808,6 s) y 5,01x en VRAM (125,4 MiB); 1B_F1 (930,5M) acelera -13,0 % (6,20 s/paso) y 1B_F5 (942,8M) corre sin OOM en 23,51 GiB (26,77 B/p).",
+    metrics: [
+      { label: "F5 35-ép tiempo pared", value: "2.917,5s -> 808,6s" },
+      { label: "F5 35-ép VRAM pico", value: "628,1 -> 125,4 MiB" },
+      { label: "1B_F5 enfriamiento", value: "OOM -> 23,51 GiB" },
+    ],
+  },
+  {
+    id: "wave3-suite",
+    x: 780,
+    y: 26,
+    w: 164,
+    h: 72,
+    code: "Wave-3 (KMFPR)",
+    short: "-93,75 % FP64 GEMM",
+    title: "V15Wave3ArchitectureSuite (35 Innovaciones + Cayley-Schulz Elevado)",
+    stage: "Geometría contractiva",
+    modulePath: "src/mars_titan/v15/tier_b/wave3_mathematical_innovations.py",
+    before: "El bucle interno repetía 24 iteraciones FP64 Cayley-Schulz en cada paso (2.914 d884gemm/paso en F2).",
+    after: "Elevar Q = Cayley(S) fuera del bucle elimina el 93,75 % (15/16) de los GEMM FP64 en csc_loop y 75 % en km_fpr con identidad 0-ULP (0.000e+00), junto a HSR-Norm (90.397x).",
+    metrics: [
+      { label: "Reducción FP64 Cayley", value: "-93,75 % (0-ULP)" },
+      { label: "HSR-Norm estabilidad", value: "90.397x" },
+      { label: "F2 FP64 d884 tiempo", value: "14,57 -> 6,84 ms" },
+    ],
+  },
+  {
+    id: "wave4-suite",
+    x: 780,
+    y: 146,
+    w: 164,
+    h: 72,
+    code: "Wave-4 Suite",
+    short: "IGDLR·SpecLip·HED",
+    title: "Wave-4: IGDLR, SpecLip, HEDProperLoss y V15ZeroSyncTraceHub",
+    stage: "Trazado y geometría W4",
+    modulePath: "src/mars_titan/v15/tier_b/wave4_geometry_loss_and_traces.py",
+    before: "Inicialización meta 4B reservaba matrices FP64 multi-GiB en CPU (MEM-BUG-07) y faltaban ledgers SHA-256 por paso.",
+    after: "5/5 modelos 4.0B en meta verifican 0 B CPU, 10/10 órganos con gradientes finitos (ep28->ep35 y 1B), TraceMask 0x0000 en 175/175 épocas y 5/5 ledgers JSONL SHA-256 (2.100 pasos).",
+    metrics: [
+      { label: "4.0B meta CPU bytes", value: "0 B (5/5 PASS)" },
+      { label: "Ledgers SHA-256", value: "2.100 pasos ok" },
+      { label: "TraceMask 0x0000", value: "175 / 175" },
+    ],
+  },
+  {
+    id: "uhh",
+    x: 544,
+    y: 146,
+    w: 204,
+    h: 72,
+    code: "UHH (12H x 19Q)",
+    short: ">8 ULP · 0-sync 5/5",
+    title: "UnifiedHorizonHead (12 Horizontes x 19 Cuantiles + Abstención CB-EAG)",
+    stage: "Cabezal distributivo",
+    modulePath: "src/mars_titan/v15/families/unified_horizon_head.py",
+    before: "EXP-35EP-BUG-02 disparaba sincronizaciones host dentro del cabezal por defecto y el lr readout 1/D estrangulaba D grande.",
+    after: "uhh_default_zero_sync_pass = True en 5/5 familias, 225/225 ranuras finitas en la taxonomía de 45 métricas (0 NaN/Inf) y monotonía estricta > 8 ULP32.",
+    metrics: [
+      { label: "UHH 0-sync por defecto", value: "5 / 5 PASS" },
+      { label: "Taxonomía 45 métricas", value: "225 / 225 finitas" },
+      { label: "Monotonía cuantiles", value: "> 8 ULP32" },
+    ],
+  },
+  {
+    id: "triton-opt",
+    x: 274,
+    y: 146,
+    w: 238,
+    h: 72,
+    code: "Triton FP32 SF-Muon+BEMA",
+    short: "24/24 cubins · .ftz=0",
+    title: "ScheduleFreeMuon + WSD+BEMA en Triton IEEE FP32 Puro (PTX .ftz=0)",
+    stage: "Optimizador bare-metal",
+    modulePath: "src/mars_titan/models/mmarrs/wave4_innovations_sota.py",
+    before: "Choque 1,74x-4,21x en época 29 (EXP-35EP-BUG-01), fuga +4 B/p en opt.eval() (MEM-BUG-01) y 79,56 GiB de churn temporal a 1B.",
+    after: "Choque ep29 eliminado (0,931x..1,192x), opt.eval() +0 B (+0,0000 B/p), 0 cuSOLVER y 24/24 cubins sm_90/120/121 certificados con 0 B stack, 0 .ftz y 0 MMA sub-FP32.",
+    metrics: [
+      { label: "Choque Ep28 -> Ep29", value: "4,21x -> 0,93-1,19x" },
+      { label: "Delta VRAM opt.eval()", value: "+0 B (+0,00 B/p)" },
+      { label: "Cubins PTX .ftz / stack", value: "24/24 · 0 / 0 B" },
+    ],
+  },
+  {
+    id: "sft-rl",
+    x: 16,
+    y: 146,
+    w: 226,
+    h: 72,
+    code: "SFT Conformal & RL C++20",
+    short: "ECE -87% · C++20 56,4x",
+    title: "Calibración SFT Venn-Abers + ACI y Motor RL C++20 WorldStepperV3SoA",
+    stage: "Post-entrenamiento y RL",
+    modulePath: "native/src/v15_rollout_soa.cpp",
+    before: "ECE OOS crudo en GFC 2008 entre 0,224 y 0,327 con PICP_80 de 21,2 %-46,5 %; simulador Python 1.384,31 ms.",
+    after: "Venn-Abers + Online ACI reduce ECE OOS un -72,7 %..-87,1 % (0,042-0,061) y eleva PICP_80 a 75,0-75,6 %; C++20 WorldStepperV3SoA acelera 56,42x (24,54 ms) y RL GPU pasa 0-sync.",
+    metrics: [
+      { label: "Reducción ECE SFT", value: "-72,7 % a -87,1 %" },
+      { label: "PICP_80 tras Online ACI", value: "75,0 % - 75,6 %" },
+      { label: "C++20 WorldStepperV3", value: "56,42x (24,54 ms)" },
+    ],
+  },
+]);
+
+export const BLACKWELL_SCALES = Object.freeze([
+  { id: "500M", label: "500M", runtimeOverheadGib: 2.4 },
+  { id: "1B", label: "1.0B", runtimeOverheadGib: 3.4 },
+  { id: "4B", label: "4.0B", runtimeOverheadGib: 5.6 },
+]);
+
+export const BLACKWELL_MODES = Object.freeze([
+  {
+    id: "pre_cool_20b",
+    label: "Pre-Cooldown (20 B/p)",
+    gpuBytesPerParam: 20,
+    hostBytesPerParam: 0,
+    ringGib: 0,
+    canonicalMom0Bytes: 16.15,
+    note: "Estado residente pre-enfriamiento (param + grad + x + z + mom/v = 20 B/p; 16,15 B/p con muon_momentum=0).",
+  },
+  {
+    id: "on_gpu_bema_28b",
+    label: "On-GPU WSD+BEMA (28 B/p)",
+    gpuBytesPerParam: 28,
+    hostBytesPerParam: 0,
+    ringGib: 0,
+    canonicalMom0Bytes: 24.15,
+    note: "BEMA residente en GPU (+bema_anchor + bema_ema = 28 B/p). Post-MEM-BUG-01, opt.eval() añade +0,0000 B/p.",
+  },
+  {
+    id: "discrete_offload_20b",
+    label: "Discrete BEMA Offload (20+8 B/p)",
+    gpuBytesPerParam: 20,
+    hostBytesPerParam: 8,
+    ringGib: 0.0625,
+    canonicalMom0Bytes: 16.15,
+    requiresDiscrete: true,
+    note: "Solo GPUs discretas (is_unified_memory=False): descarga bema_anchor + bema_ema (8 B/p) a DDR5 vía anillo DMA 4x16 MiB (0,276 s ocultos tras 18-26 s de cómputo).",
+  },
+]);
+
+export const BLACKWELL_HARDWARE = Object.freeze([
+  {
+    id: "dgx-gb10",
+    label: "DGX GB10 (<= 117 GiB Unified)",
+    shortLabel: "DGX GB10 · sm_121",
+    arch: "sm_121",
+    isUnified: true,
+    gpus: 1,
+    physicalGib: 121.69,
+    hardCapGib: 117.0,
+    osReserveGib: 10.0,
+    effectiveCapGib: 107.0,
+    hostRamGib: 0,
+    bwGbps: 273,
+    step4BSec: 83.0,
+    shardingLabel: "Memoria unificada coherente LPDDR5X (CPU + GPU comparten los mismos 121,69 GiB físicos)",
+  },
+  {
+    id: "rtx6000-1x",
+    label: "1x RTX PRO 6000 (96 GiB)",
+    shortLabel: "1x RTX 6000 · sm_120",
+    arch: "sm_120",
+    isUnified: false,
+    gpus: 1,
+    physicalGib: 96.0,
+    hardCapGib: 84.0,
+    osReserveGib: 0,
+    effectiveCapGib: 84.0,
+    hostRamGib: 176.0,
+    bwGbps: 1597,
+    step4BSec: 20.44,
+    shardingLabel: "96 GiB GDDR7 ECC discretos + 176 GiB Host DDR5 por PCIe 5.0 x16 (~58-63 GB/s DMA)",
+  },
+  {
+    id: "rtx6000-2x",
+    label: "2x RTX PRO 6000 (192 GiB)",
+    shortLabel: "2x RTX 6000 · sm_120",
+    arch: "sm_120",
+    isUnified: false,
+    gpus: 2,
+    physicalGib: 96.0,
+    hardCapGib: 84.0,
+    osReserveGib: 0,
+    effectiveCapGib: 84.0,
+    hostRamGib: 176.0,
+    bwGbps: 3194,
+    step4BSec: 10.92,
+    shardingLabel: "192 GiB totales (96 GiB/GPU, tope seguro 84 GiB/GPU): ZeRO-2 / FSDP divide estado en 2 GPUs; DDP con offload cabe en 80,8 GiB/GPU",
+  },
+  {
+    id: "h100-80g",
+    label: "H100 SXM (80 GiB)",
+    shortLabel: "H100 SXM · sm_90",
+    arch: "sm_90",
+    isUnified: false,
+    gpus: 1,
+    physicalGib: 80.0,
+    hardCapGib: 72.0,
+    osReserveGib: 0,
+    effectiveCapGib: 72.0,
+    hostRamGib: 176.0,
+    bwGbps: 3350,
+    step4BSec: 38.43,
+    shardingLabel: "80 GiB HBM3 (tope seguro 72 GiB) + Host DDR5; a 4B requiere offload con muon_momentum=0 (65,72 GiB <= 72 GiB)",
+  },
+]);
+
+export const BLACKWELL_BLUEPRINTS = Object.freeze({
+  "500M": Object.freeze({
+    F1: { d: 1856, l: 5, heads: 29, params: 511_318_671, frozen: 24_200_411, lrMuon: "1,040e-3", lrAdamW: "2,241e-5", maxTensorMiB: 78.84, maxTensor: "cks_moe.expert_up [6,1856,1856]", tensors: 363, liveReceipt: null },
+    F2: { d: 1792, l: 5, heads: 28, params: 513_424_520, frozen: 6_476_314, lrMuon: "7,700e-4", lrAdamW: "1,964e-5", maxTensorMiB: 73.5, maxTensor: "cks_moe.expert_up [6,1792,1792]", tensors: 441, liveReceipt: null },
+    F3: { d: 1536, l: 6, heads: 24, params: 491_049_348, frozen: 14_208_231, lrMuon: "9,600e-4", lrAdamW: "2,500e-5", maxTensorMiB: 81.0, maxTensor: "shared_moe.routed_w_gate [6,1536,2304]", tensors: 512, liveReceipt: null },
+    F4: { d: 1664, l: 5, heads: 26, params: 495_702_649, frozen: 12_586_637, lrMuon: "8,250e-4", lrAdamW: "2,115e-5", maxTensorMiB: 84.5, maxTensor: "opti_loto.tool_weights [8,1664,1664]", tensors: 553, liveReceipt: null },
+    F5: { d: 1472, l: 5, heads: 23, params: 487_850_035, frozen: 8_691_428, lrMuon: "7,500e-4", lrAdamW: "2,174e-5", maxTensorMiB: 99.19, maxTensor: "trunk_ffn.routed_w_gate [8,1472,2208]", tensors: 641, liveReceipt: "Live GB10 #3240: pre 8,99 GiB (19,78 B/p) -> cool 12,20 GiB (26,86 B/p), 2,93 s/paso, 0 sync, 0 cuSOLVER, opt.eval() +0 B." },
+  }),
+  "1B": Object.freeze({
+    F1: { d: 2464, l: 5, heads: 38, params: 930_472_270, frozen: 45_995_547, lrMuon: "1,040e-3", lrAdamW: "1,625e-5", maxTensorMiB: 150.0, maxTensor: "cks_moe.expert_up [6,2560,2560]", tensors: 363, liveReceipt: "Live GB10 #3240 (opt por defecto): pre 15,43 GiB (17,81 B/p) -> cool 21,07 GiB (24,32 B/p), 6,20 s/paso (-13,0 % vs #3160), 52,16 TFLOP/paso, 0 cuSOLVER." },
+    F2: { d: 2496, l: 5, heads: 39, params: 992_560_080, frozen: 12_534_938, lrMuon: "7,700e-4", lrAdamW: "1,410e-5", maxTensorMiB: 142.59, maxTensor: "cks_moe.expert_up [6,2496,2496]", tensors: 442, liveReceipt: null },
+    F3: { d: 2176, l: 8, heads: 34, params: 1_020_680_338, frozen: 28_484_071, lrMuon: "9,600e-4", lrAdamW: "1,765e-5", maxTensorMiB: 162.56, maxTensor: "shared_moe.routed_w_gate [6,2176,3264]", tensors: 518, liveReceipt: null },
+    F4: { d: 2368, l: 5, heads: 37, params: 1_000_301_041, frozen: 25_413_517, lrMuon: "8,250e-4", lrAdamW: "1,487e-5", maxTensorMiB: 171.13, maxTensor: "opti_loto.tool_weights [8,2368,2368]", tensors: 554, liveReceipt: null },
+    F5: { d: 2048, l: 5, heads: 32, params: 942_770_130, frozen: 16_811_012, lrMuon: "7,500e-4", lrAdamW: "1,563e-5", maxTensorMiB: 192.0, maxTensor: "trunk_ffn.routed_w_gate [8,2048,3072]", tensors: 641, liveReceipt: "Live GB10 #3240 (opt por defecto): pre 17,30 GiB (19,70 B/p, -64,8 %) -> cool 23,51 GiB (26,77 B/p, vs OOM #3160 en 60,91 GiB), 5,98 s/paso, 0 OOM." },
+  }),
+  "4B": Object.freeze({
+    F1: { d: 5120, l: 6, heads: 80, params: 3_978_804_905, frozen: 183_741_467, lrMuon: "1,040e-3", lrAdamW: "8,125e-6", maxTensorMiB: 600.0, maxTensor: "cks_moe.expert_up [6,5120,5120]", tensors: 366, liveReceipt: "Meta 4,162B totales = 0 B CPU (PASS) + micro-bench live D=5120 GB10 (525,7M): 17,67 GiB pico, RAM 68,75 GiB << 117 GiB, 0 NaN, 0 sync." },
+    F2: { d: 4992, l: 6, heads: 78, params: 4_057_882_168, frozen: 49_989_914, lrMuon: "7,700e-4", lrAdamW: "7,051e-6", maxTensorMiB: 570.38, maxTensor: "cks_moe.expert_up [6,4992,4992]", tensors: 444, liveReceipt: "Meta 4,108B totales = 0 B CPU (MEM-BUG-07 cerrado, PASS)." },
+    F3: { d: 4352, l: 8, heads: 68, params: 4_069_701_160, frozen: 113_787_623, lrMuon: "9,600e-4", lrAdamW: "8,824e-6", maxTensorMiB: 650.25, maxTensor: "shared_moe.routed_w_gate [6,4352,6528]", tensors: 518, liveReceipt: "Meta 4,184B totales = 0 B CPU (MEM-BUG-07 cerrado, PASS)." },
+    F4: { d: 4736, l: 6, heads: 74, params: 4_079_364_217, frozen: 101_293_709, lrMuon: "8,250e-4", lrAdamW: "7,432e-6", maxTensorMiB: 684.5, maxTensor: "opti_loto.tool_weights [8,4736,4736]", tensors: 556, liveReceipt: "Meta 4,181B totales = 0 B CPU (MEM-BUG-07 cerrado, PASS)." },
+    F5: { d: 4160, l: 6, heads: 65, params: 3_945_702_745, frozen: 69_291_044, lrMuon: "7,500e-4", lrAdamW: "7,692e-6", maxTensorMiB: 792.19, maxTensor: "trunk_ffn.routed_w_gate [8,4160,6240]", tensors: 644, liveReceipt: "Meta 4,015B totales = 0 B CPU (MEM-BUG-07 cerrado, PASS); 2x RTX 6000 FSDP: 57,19 / 84,00 GiB." },
+  }),
+});
+
+/**
+ * Evaluador determinista de capacidad, seguridad fail-closed en memoria unificada
+ * y margen de VRAM/Host DDR5 para cualquier tupla (scale, family, hardware, mode).
+ */
+export function evaluateMemoryConfiguration({
+  scale = "4B",
+  family = "F1",
+  hardware = "rtx6000-1x",
+  mode = "discrete_offload_20b",
+} = {}) {
+  const scaleObj = BLACKWELL_SCALES.find(s => s.id === scale) ?? BLACKWELL_SCALES[2];
+  const hwObj = BLACKWELL_HARDWARE.find(h => h.id === hardware) ?? BLACKWELL_HARDWARE[1];
+  const modeObj = BLACKWELL_MODES.find(m => m.id === mode) ?? BLACKWELL_MODES[2];
+  const bp = BLACKWELL_BLUEPRINTS[scaleObj.id]?.[family] ?? BLACKWELL_BLUEPRINTS["4B"].F1;
+
+  const frozenGib = (bp.frozen * 4) / GIB;
+  const isSharded2x = hwObj.id === "rtx6000-2x" && modeObj.id === "on_gpu_bema_28b";
+  // En 2x RTX PRO 6000 con On-GPU WSD+BEMA (28 B/p), ZeRO-2 / FSDP reparte estado en 2 GPUs (~16 B/p ZeRO-2, ~14 B/p FSDP).
+  const effectiveGpuBpp = isSharded2x ? 16 : modeObj.gpuBytesPerParam;
+  const gpuStaticGib = (bp.params * effectiveGpuBpp) / GIB;
+  const gpuOverheadGib = frozenGib + scaleObj.runtimeOverheadGib + modeObj.ringGib;
+  const gpuPeakGib = gpuStaticGib + gpuOverheadGib;
+  const hostRamGib = (bp.params * modeObj.hostBytesPerParam) / GIB + (modeObj.hostBytesPerParam > 0 ? modeObj.ringGib : 0);
+
+  // Mom=0 canonical headroom (16.15 / 24.15 B/p)
+  const mom0GpuBpp = isSharded2x ? 14 : modeObj.canonicalMom0Bytes;
+  const gpuPeakMom0Gib = (bp.params * mom0GpuBpp) / GIB + gpuOverheadGib;
+
+  const unifiedSystemGib = hwObj.isUnified ? gpuPeakGib + hostRamGib + hwObj.osReserveGib : gpuPeakGib;
+  const unifiedMom0Gib = hwObj.isUnified ? gpuPeakMom0Gib + hostRamGib + hwObj.osReserveGib : gpuPeakMom0Gib;
+
+  let status = "GO";
+  let statusLabel = "GO · Seguro en presupuesto";
+  let explanation = `Pico por GPU ${gpuPeakGib.toFixed(2)} GiB <= tope seguro ${hwObj.hardCapGib.toFixed(1)} GiB (con muon_momentum=0 baja a ${gpuPeakMom0Gib.toFixed(2)} GiB).`;
+
+  if (hwObj.isUnified && modeObj.requiresDiscrete) {
+    status = "FORBIDDEN";
+    statusLabel = "BLOQUEADO FAIL-CLOSED · Memoria Unificada";
+    explanation =
+      `ValueError(BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY): en DGX GB10 (${hwObj.arch}), CPU y GPU comparten los mismos ${hwObj.physicalGib} GiB LPDDR5X. Descargar ${hostRamGib.toFixed(2)} GiB ahorra 0,00 B físicos, añade +64 MiB de anillo y esquiva set_per_process_memory_fraction (total ${unifiedSystemGib.toFixed(2)} GiB).`;
+  } else if (hwObj.isUnified) {
+    if (unifiedSystemGib > hwObj.hardCapGib) {
+      if (unifiedMom0Gib <= hwObj.hardCapGib) {
+        status = "TIGHT_GO";
+        statusLabel = "TIGHT GO · Solo con muon_momentum=0";
+        explanation = `A 28 B/p completos alcanza ${unifiedSystemGib.toFixed(2)} GiB (> tope duro ${hwObj.hardCapGib.toFixed(1)} GiB con ${hwObj.osReserveGib} GiB OS); con muon_momentum=0 canónico queda en ${unifiedMom0Gib.toFixed(2)} GiB <= ${hwObj.hardCapGib.toFixed(1)} GiB.`;
+      } else {
+        status = "OOM";
+        statusLabel = "OOM · Excede tope duro <= 117 GiB";
+        explanation = `Consumo unificado estimado ${unifiedSystemGib.toFixed(2)} GiB supera el tope duro de ${hwObj.hardCapGib.toFixed(1)} GiB (físico ${hwObj.physicalGib} GiB).`;
+      }
+    } else {
+      const margin = hwObj.hardCapGib - unifiedSystemGib;
+      explanation = `Consumo unificado total ${unifiedSystemGib.toFixed(2)} GiB (incl. ${hwObj.osReserveGib.toFixed(0)} GiB OS) <= tope duro ${hwObj.hardCapGib.toFixed(1)} GiB (margen libre ${margin.toFixed(2)} GiB).`;
+    }
+  } else if (gpuPeakGib > hwObj.physicalGib) {
+    if (gpuPeakMom0Gib <= hwObj.hardCapGib) {
+      status = "TIGHT_GO";
+      statusLabel = "TIGHT GO · Requiere muon_momentum=0";
+      explanation = `Peor caso 20 B/p (${gpuPeakGib.toFixed(2)} GiB) supera los ${hwObj.physicalGib.toFixed(0)} GiB físicos, pero con muon_momentum=0 canónico (${gpuPeakMom0Gib.toFixed(2)} GiB <= ${hwObj.hardCapGib.toFixed(1)} GiB seguros) es factible en ${hwObj.shortLabel}.`;
+    } else {
+      status = "OOM";
+      statusLabel = "HARD OOM · Excede VRAM física";
+      explanation = `Pico estimado ${gpuPeakGib.toFixed(2)} GiB supera la VRAM física (${hwObj.physicalGib.toFixed(1)} GiB). Activa Discrete BEMA Offload (20+8 B/p) o sharding 2x ZeRO-2/FSDP.`;
+    }
+  } else if (gpuPeakGib > hwObj.hardCapGib) {
+    if (gpuPeakMom0Gib <= hwObj.hardCapGib) {
+      status = "TIGHT_GO";
+      statusLabel = "GO con muon_momentum=0";
+      explanation = `Peor caso 20 B/p (${gpuPeakGib.toFixed(2)} GiB) supera el tope seguro de ${hwObj.hardCapGib.toFixed(1)} GiB, pero con muon_momentum=0 canónico (${gpuPeakMom0Gib.toFixed(2)} GiB <= ${hwObj.hardCapGib.toFixed(1)} GiB) pasa holgado.`;
+    } else {
+      status = "OOM";
+      statusLabel = "RIESGO OOM · Supera tope seguro";
+      explanation = `Pico estimado ${gpuPeakGib.toFixed(2)} GiB supera el tope seguro de ${hwObj.hardCapGib.toFixed(1)} GiB en ${hwObj.shortLabel}.`;
+    }
+  } else if (isSharded2x) {
+    explanation = `Con ZeRO-2/FSDP en 2x RTX PRO 6000 cada GPU sostiene ${gpuPeakGib.toFixed(2)} GiB <= ${hwObj.hardCapGib.toFixed(1)} GiB (sin sharding DDP excedería 96 GiB, MEM-BUG-03 cerrado).`;
+  }
+
+  const gaugeDenominator = hwObj.physicalGib;
+  const primaryFillRatio = Math.min(1, (hwObj.isUnified ? unifiedSystemGib : gpuPeakGib) / gaugeDenominator);
+  const staticFillRatio = Math.min(1, gpuStaticGib / gaugeDenominator);
+  const capMarkerRatio = Math.min(1, hwObj.hardCapGib / gaugeDenominator);
+  const hostFillRatio = hwObj.hostRamGib > 0 ? Math.min(1, hostRamGib / hwObj.hostRamGib) : 0;
+
+  return {
+    scale: scaleObj.id,
+    family,
+    hardware: hwObj,
+    mode: modeObj,
+    blueprint: bp,
+    isSharded2x,
+    effectiveGpuBpp,
+    gpuStaticGib,
+    gpuOverheadGib,
+    gpuPeakGib,
+    gpuPeakMom0Gib,
+    hostRamGib,
+    unifiedSystemGib,
+    status,
+    statusLabel,
+    explanation,
+    primaryFillRatio,
+    staticFillRatio,
+    capMarkerRatio,
+    hostFillRatio,
+    stepWallSec: scaleObj.id === "4B" ? hwObj.step4BSec : null,
+  };
+}
+
+export const WAVE4_BENCHMARKS = Object.freeze({
+  exp35Summary: Object.freeze([
+    { family: "F1", wallBefore: "237,7 s", wallAfter: "446,1 s", shockBefore: "2,47x", shockAfter: "0,931x", ep35Loss: "0,02134", vramBefore: "115,8 MiB", vramAfter: "110,0 MiB", evalDelta: "+0 B", atenSyncs: "264 -> 0", ledger: "ok (420 · f6df91ac11)", crps: "0,03115", rankIc: "+0,0704", sharpe1x: "+3,435", eceRaw: "0,3319" },
+    { family: "F2", wallBefore: "416,7 s", wallAfter: "565,5 s", shockBefore: "4,21x", shockAfter: "1,192x", ep35Loss: "0,00676", vramBefore: "124,6 MiB", vramAfter: "121,7 MiB", evalDelta: "+0 B", atenSyncs: "288 -> 0", ledger: "ok (420 · 74d45f2525)", crps: "0,03204", rankIc: "+0,0438", sharpe1x: "+2,332", eceRaw: "0,3490" },
+    { family: "F3", wallBefore: "433,2 s", wallAfter: "572,4 s", shockBefore: "2,42x", shockAfter: "0,956x", ep35Loss: "0,02603", vramBefore: "157,3 MiB", vramAfter: "126,0 MiB", evalDelta: "+0 B", atenSyncs: "276 -> 0", ledger: "ok (420 · 62d86f27b7)", crps: "0,03042", rankIc: "+0,0391", sharpe1x: "+2,222", eceRaw: "0,2997" },
+    { family: "F4", wallBefore: "451,1 s", wallAfter: "601,2 s", shockBefore: "1,74x", shockAfter: "0,999x", ep35Loss: "0,02960", vramBefore: "129,7 MiB", vramAfter: "123,5 MiB", evalDelta: "+0 B", atenSyncs: "276 -> 0", ledger: "ok (420 · 154110d011)", crps: "0,02893", rankIc: "+0,0569", sharpe1x: "+7,061", eceRaw: "0,2579" },
+    { family: "F5", wallBefore: "2.917,5 s", wallAfter: "808,6 s (3,61x)", shockBefore: "2,49x", shockAfter: "1,002x", ep35Loss: "0,01896", vramBefore: "628,1 MiB", vramAfter: "125,4 MiB (5,01x)", evalDelta: "+0 B", atenSyncs: "580 -> 0", ledger: "ok (420 · 8ee3ef4570)", crps: "0,03100", rankIc: "-0,0125", sharpe1x: "-3,730", eceRaw: "0,3077" },
+  ]),
+  liveScale: Object.freeze([
+    { stage: "500M_F5 (D=1472, L=5)", params: "487,85M", preCool: "27,68 -> 8,99 GiB (19,78 B/p)", wsdBema: "39,55 -> 12,20 GiB (26,86 B/p)", evalDelta: "+0 B", wallCool: "2.925,8 ms", integrity: "0 sync · 0 cuSOLVER · RAM 57,5 GiB" },
+    { stage: "1B_F1 (D=2464, L=5, opt default)", params: "930,47M", preCool: "16,34 -> 15,43 GiB (17,81 B/p)", wsdBema: "22,65 -> 21,07 GiB (24,32 B/p)", evalDelta: "+0 B", wallCool: "6.203,9 ms (-13,0 %)", integrity: "0 sync · 0 cuSOLVER · RAM 61,9 GiB" },
+    { stage: "1B_F5 (D=2048, L=5, opt default)", params: "942,77M", preCool: "49,11 -> 17,30 GiB (-64,8 %)", wsdBema: "OOM 60,91 -> 23,51 GiB (26,77 B/p)", evalDelta: "+0 B", wallCool: "5.984,7 ms", integrity: "0 OOM · 0 sync · 0 cuSOLVER · RAM 65,7 GiB" },
+    { stage: "4.0B D=5120 micro-bench live GB10", params: "525,68M bloque", preCool: "13,76 GiB", wsdBema: "17,67 GiB (36,09 B/p)", evalDelta: "+0 B", wallCool: "10,67-11,74 s", integrity: "0 NaN · 0 sync · RAM 68,75 GiB << 117 GiB" },
+  ]),
+  sftCalibration: Object.freeze([
+    { family: "F1", eceRaw: "0,30029", eceCal: "0,05849", eceDelta: "-80,5 %", picp80: "37,0 % -> 75,6 %", picp90: "46,3 % -> 86,9 %", latency: "162,2 ms", evalDelta: "+0 B" },
+    { family: "F2", eceRaw: "0,32738", eceCal: "0,04236", eceDelta: "-87,1 %", picp80: "21,2 % -> 75,0 %", picp90: "27,6 % -> 86,6 %", latency: "156,8 ms", evalDelta: "+0 B" },
+    { family: "F3", eceRaw: "0,26715", eceCal: "0,04783", eceDelta: "-82,1 %", picp80: "41,9 % -> 75,6 %", picp90: "51,4 % -> 86,9 %", latency: "157,4 ms", evalDelta: "+0 B" },
+    { family: "F4", eceRaw: "0,22406", eceCal: "0,06116", eceDelta: "-72,7 %", picp80: "46,5 % -> 75,0 %", picp90: "55,9 % -> 86,8 %", latency: "156,7 ms", evalDelta: "+0 B" },
+    { family: "F5", eceRaw: "0,26601", eceCal: "0,05049", eceDelta: "-81,0 %", picp80: "39,6 % -> 75,2 %", picp90: "50,6 % -> 86,7 %", latency: "156,8 ms", evalDelta: "+0 B" },
+  ]),
+  rlStack: Object.freeze([
+    { component: "C++20 WorldStepperV3SoA (B=16, T=16, A=16)", latency: "24,54 ms vs 1.384,31 ms Py (56,42x)", memory: "168,7 KiB", receipt: "World-0 SHA-256 0-bit exacto (ac197aadfa2fc72b); rollout T=64 en 55,37 ms" },
+    { component: "MinimaxCVaRVerifiedLookahead (T=8, A=8)", latency: "1.216,04 ms", memory: "1.839,0 KiB", receipt: "0 NaN en Mode A" },
+    { component: "TCLOOGRPOAdvantage (N=48, D=64, GPU)", latency: "520,37 ms", memory: "64,36 MiB VRAM", receipt: "strict_zero_sync_pass = True · 0 cuSOLVER · 0 NaN" },
+    { component: "CIKNEKernelNashLeague (4 agentes, 64 iters)", latency: "26,96 ms", memory: "64,31 MiB VRAM", receipt: "strict_zero_sync_pass = True · 0 cuSOLVER · 0 NaN" },
+  ]),
+  unresolvedNotes: Object.freeze([
+    "NVIDIA Nsight Compute (ncu) devolvió ERR_NVGPUCTRPERM en host no-root (RmProfilingAdminOnly=1); la certificación de registros, stack y SASS se completó con cuobjdump sobre los 24/24 cubins sm_90/120/121.",
+    "A escala pequeña D=64, la partición P0-2 de 12 bandas frexp en DualSSABridge añade ~11,9k lanzamientos ligeros/paso (F1: 237,7s -> 446,1s), mientras que a escala 1B el cómputo domina y 1B_F1 corre un 13,0 % más rápido.",
+    "WorldStepperV3SoA iguala World-0 bit a bit (SHA-256) frente a Python; el harness multi-mundo directo de 16 mundos requiere revisión puntual de valores por defecto en bar_tradability_bits.",
+    "Los despachos host-sync de ATen bajaron de 264..580 a 0 en las 5 familias y UHH pasó 0-sync 5/5; checkpoint(preserve_rng_state=True) aún invoca un sync runtime CUDA fuera de ATen en sondas D=64.",
+  ]),
+});
 
 export const CANONICAL_FAMILIES = Object.freeze([
   {
@@ -88,8 +547,8 @@ export const CANONICAL_FAMILIES = Object.freeze([
     ],
     metrics: [
       { label: "Contención de gradiente en flash crash", value: "1.000.000x", detail: "Escala log-RMS causal hat_rho_{t-1} independiente de ||v_t||" },
-      { label: "Separación coseno crash (-100s) vs rally (+100s)", value: "-0,8195", detail: "Corrige inversión cuadrática par previa (+0,9998)" },
-      { label: "Cancelación de ruido común PS-DiffMAC", value: "0.000e+00", detail: "Elimina 487,2x de ruido fantasma en regímenes de baja volatilidad" },
+      { label: "Live GB10 1B_F1 (930,5M, opt default)", value: "21,07 GiB", detail: "24,32 B/p en WSD+BEMA, 6,20 s/paso (-13,0 % vs #3160), 0 cuSOLVER" },
+      { label: "Choque Ep28 -> Ep29 (#3240 35-ép)", value: "0,931x", detail: "Caída monótona (vs 2,47x antes), RankIC +0,0704, Sharpe1x +3,435" },
       { label: "Radio espectral de memoria 3-niveles", value: "0,950000", detail: "Cota de Lyapunov exacta con 0.000e+00 de fuga entre cohortes FM-8" },
     ],
   },
@@ -110,8 +569,8 @@ export const CANONICAL_FAMILIES = Object.freeze([
     ],
     metrics: [
       { label: "Coherencia de Kuramoto bajo rotación sectorial", value: "1,0000", detail: "Sube desde 0,1057 (error de fase reducido de 54,0° a 0,0000°)" },
-      { label: "Conservación energética de Parseval", value: "1,96e-11", detail: "100 % de canales (re, im) activos sin pérdida del 50 % imaginario" },
-      { label: "Recuperación asociativa Hopfield (D = 512)", value: "27,5x", detail: "Precisión elevada de 2,75 % a 75,54 % con máscara FM-8 estricta" },
+      { label: "FP64 d884gemm tras elevar Cayley-Schulz", value: "-53,0 %", detail: "Tiempo FP64 reducido de 14,57 ms a 6,84 ms/paso con paridad 0-ULP" },
+      { label: "Calibración SFT Venn-Abers (#3240)", value: "ECE 0,0424", detail: "Reducción -87,1 % desde 0,3274; Ep35 train loss 0,00676 (vs 0,00763)" },
       { label: "Retracción geodésica en variedad SO(2)", value: "<= 1 ULP", detail: "Determinante .rn.f64 no contraído sin inversiones colineales" },
     ],
   },
@@ -119,7 +578,7 @@ export const CANONICAL_FAMILIES = Object.freeze([
     id: "F3",
     shortLabel: "F3 · Looped DCA/MoE",
     title: "Familia F3: Looped Transformer Contractivo, Deep Cross-Attention y MoE Continuo",
-    paradigm: " Iteración de punto fijo Krasnoselskii-Mann no expansiva + atención en profundidad convexa y grafo disperso cero-sync",
+    paradigm: "Iteración de punto fijo Krasnoselskii-Mann no expansiva + atención en profundidad convexa y grafo disperso cero-sync",
     stage4RlEligible: false,
     stageGateLabel: "Etapas 1-3 y 5 (Razonamiento recurrente acotado rho(J) <= 1 sin explosión por profundidad)",
     equation: "z^{(k+1)} = (1 - alpha_k) z^{(k)} + alpha_k T_cayley(z^{(k)}; x),   g_tilde_l = G_l / sqrt(||G_l||_RMS^2 + tau_ref^2 ||h^{(0)}||_RMS^2 + eps)",
@@ -132,9 +591,9 @@ export const CANONICAL_FAMILIES = Object.freeze([
     ],
     metrics: [
       { label: "Estabilización Jacobiana en convergencia (SAC-DCA)", value: "56.725x", detail: "Norma reducida de 7,888e4 a 1,3906 cuando los deltas G_l -> 0" },
-      { label: "Consistencia de parada MoR entre train y eval", value: "0,00 %", detail: "Elimina el salto de 28,70 % del umbral discreto argmax" },
+      { label: "Choque Ep28 -> Ep29 (#3240 35-ép)", value: "0,956x", detail: "Caída monótona (vs 2,42x antes); VRAM enfriamiento 157,3 -> 126,0 MiB" },
       { label: "Ahorro de memoria RAM FP64 en N = 10.370 activos", value: "20,3x", detail: "Baja de 6,97 GB densos a 343,7 MB dispersos con 0 llamadas .item()" },
-      { label: "Fuga de ruido fuera de distribución en CKS-MoE", value: "0,0000", detail: "Frente a 20,7 % de masa residual en softmax denso bajo choque OOD" },
+      { label: "Calibración SFT Venn-Abers + ACI (#3240)", value: "ECE 0,0478", detail: "Reducción -82,1 % y cobertura PICP_80 elevada de 41,9 % a 75,6 %" },
     ],
   },
   {
@@ -154,7 +613,7 @@ export const CANONICAL_FAMILIES = Object.freeze([
     ],
     metrics: [
       { label: "Separación acumulada especialista real vs ruido", value: "5,10x", detail: "Brecha en 200 sesiones ampliada de +0,044 a +0,223 sin inversión" },
-      { label: "Premio espurio a herramienta de ruido puro", value: "0,000", detail: "Corrige inversión previa de 15,6x (+2,975 a ruido vs +0,191 a alfa)" },
+      { label: "CRPS y Sharpe1x en #3240 (DS2_US_2008_GFC)", value: "0,02893", detail: "Menor CRPS entre F1..F5, Sharpe1x +7,061, choque Ep29 = 0,999x" },
       { label: "Conservación espectral de flujo residual ISO-mHC", value: "1,000000", detail: "Frente a ganancias explosivas de hasta 3.000x en Hyper-Connections libres" },
       { label: "Aislamiento transversal de atribución por mercado", value: "0.000e+00", detail: "Estandarización unitaria ejecutada estrictamente por cohorte FM-8" },
     ],
@@ -175,10 +634,10 @@ export const CANONICAL_FAMILIES = Object.freeze([
       { code: "CI-KNE-League", role: "Equilibrio de Nash con kernel S", detail: "Invarianza a 10x clones (5,21e-13) y 26x-300x menor explotabilidad" },
     ],
     metrics: [
-      { label: "R² fuera de muestra en colas pesadas Student-t3", value: "0,6555", detail: "Mejora frente a 0,4947 del ensemble TabM linealizado previo" },
-      { label: "Estabilidad Jacobiana de calibración Trust-TTC", value: "162,1x", detail: "Iteración matricial polinómica en FP32 puro sin SVD bloqueante" },
-      { label: "Supresión de sesgo de lotería en RL (TC-LOO-GRPO)", value: "582x", detail: "Elimina la penalización inversa por varianza en regímenes calmados" },
-      { label: "Invarianza a clonación 10x en liga multi-agente", value: "5,21e-13", detail: "Frente a +35,39 puntos porcentuales de secuestro en PFSP clásico" },
+      { label: "Aceleración 35-ép F5 (#3240 vs #3160)", value: "3,61x", detail: "Tiempo de pared 2.917,5 s -> 808,6 s y lanzamientos 281,7k -> 79,5k" },
+      { label: "Reducción VRAM 35-ép y 1B_F5 sin OOM", value: "5,01x", detail: "628,1 -> 125,4 MiB en D=64; 1B_F5 (942,8M) en 23,51 GiB (antes OOM)" },
+      { label: "Simulador RL C++20 WorldStepperV3SoA", value: "56,42x", detail: "24,54 ms vs 1.384,31 ms en Python, World-0 0-bit SHA-256 exacto" },
+      { label: "Invarianza a clonación 10x en liga multi-agente", value: "5,21e-13", detail: "TC-LOO-GRPO y CI-KNE verificados en GPU con strict_zero_sync_pass = True" },
     ],
   },
 ]);
@@ -228,7 +687,7 @@ export const BITEMPORAL_DATASETS = Object.freeze([
       { label: "Reparaciones reversibles bit-exactas binary64", value: "43.892", detail: "Libro contable auditado (BRK-A, PetroChina USD, vencimiento TEDRATE)" },
       { label: "Aceleración covarianza robusta Dual-TRIE", value: "433,5x", detail: "Identidad de Woodbury 60x60 en 76,3 ms vs 33.078,7 ms (error 3,55e-15)" },
       { label: "Supresión de ruido causal de 6 etapas", value: "78,08x", detail: "Curtosis reducida de 6,69 a 1,14 con 0.000e+00 de fuga futura" },
-      { label: "Cobertura conformal selectiva DR-SCRC", value: "39,60 %", detail: "Corrige el bloqueo patológico del 4,13 % con 28,93x menor varianza" },
+      { label: "Verificación live Wave-4 en DS2_US_2008_GFC", value: "225 / 225", detail: "SHA dce5578f...81ed0f bit-idéntico, 5 familias x 45 métricas finitas" },
     ],
   },
 ]);
@@ -239,14 +698,14 @@ export const HARDWARE_MATRIX = Object.freeze([
     shortLabel: "G4 · AMD EPYC + RTX PRO 6000",
     title: "Nodo Cloud G4: AMD EPYC Zen4/Zen5 (x86-64) + NVIDIA RTX PRO 6000 Blackwell (sm_120)",
     cpuArch: "x86-64 AMD EPYC Zen4/Zen5 · Registros SIMD AVX-512 (1 x zmm de 512 bits = 8 carriles FP64)",
-    gpuArch: "NVIDIA RTX PRO 6000 Blackwell Server Edition · 96 GB GDDR7 ECC · Compute Capability sm_120",
+    gpuArch: "NVIDIA RTX PRO 6000 Blackwell Server Edition · 96 GB GDDR7 ECC (+ 176 GiB Host DDR5) · Compute Capability sm_120",
     configPath: "configs/hardware/rtx_pro_6000_96gb_fp32_strict.json",
-    precisionContract: "fp32_precision='ieee' (#1934) · 0 instrucciones TF32/BF16/FP16/FP8 · -fno-fast-math -ffp-contract=off + MARS_TITAN_NATIVE_ARCH=ON",
+    precisionContract: "fp32_precision='ieee' (#1934) · 0 instrucciones TF32/BF16/FP16/FP8 · 24/24 cubins Triton .ftz=0 · bema_cpu_offload=True habilitado",
     metrics: [
-      { label: "Paridad cruzada de reducción K-REPRO-EFT vs ARM64", value: "0-ULP", detail: "Superbloques B=256 anclados a índice idénticos a Grace NEON" },
-      { label: "Aceleración K-REPRO-EFT frente a AccurateSum", value: "55,6x", detail: "3,114 ms vs 173,25 ms recuperando el 100 % de bits en kappa = 5,8e17" },
-      { label: "Rollout C++20 SIMD8-EFT-LUT-DynOMP (20 núcleos)", value: "6,21x-7,83x", detail: "LUT FM-8 O(N) sin std::sort y cero llamadas escalares a std::frexp" },
-      { label: "Capacidad máxima en IEEE FP32 estricto sin cuantizar", value: "Hasta 4B", detail: "Escalera verificada hasta ~78 GiB VRAM sin degradar mantisa de 24 bits" },
+      { label: "Paridad cruzada K-REPRO-EFT vs ARM64", value: "0-ULP", detail: "Superbloques B=256 anclados a índice idénticos a Grace NEON" },
+      { label: "4.0B IEEE FP32 con BEMA Offload (1x GPU)", value: "80,55 GiB", detail: "Cabe en 84 GiB seguros (96 GiB GDDR7) + 29,72 GiB DDR5; 20,44 s/paso" },
+      { label: "2x RTX PRO 6000 (192 GiB) 4.0B FSDP/ZeRO-2", value: "10,92 s/paso", detail: "65,66 GiB/GPU (F1 ZeRO-2) o 57,19 GiB/GPU (F5 FSDP) sin offload" },
+      { label: "Cubins sm_120 SF-Muon+BEMA (cuobjdump)", value: "8 / 8 PASS", detail: "0 B stack, 0 .ftz, 0 MMA sub-FP32, 34-60 registros/hilo" },
     ],
   },
   {
@@ -254,14 +713,14 @@ export const HARDWARE_MATRIX = Object.freeze([
     shortLabel: "DGX Spark · ARM64 Grace + GB10",
     title: "Estación Local DGX Spark: ARM64 NVIDIA Grace + GB10 Grace-Blackwell (sm_121)",
     cpuArch: "ARM64 NVIDIA Grace (20 núcleos ARMv9) · 4 x registros NEON de 128 bits + OpenMP dinámico sin bloqueo heterogéneo",
-    gpuArch: "NVIDIA GB10 Grace-Blackwell · 128 GB memoria unificada coherente · Compute Capability sm_121",
+    gpuArch: "NVIDIA GB10 Grace-Blackwell · 121,69 GiB LPDDR5X unificada (tope duro <= 117,0 GiB) · Compute Capability sm_121",
     configPath: "configs/hardware/dgx_gb10_128gb_fp32_strict.json",
-    precisionContract: "212 cubins auditados con cuobjdump (44/44 tl.dot input_precision='ieee', 0 fma contraído no autorizado en C++20/17)",
+    precisionContract: "212 cubins Wave-3 + 24 cubins Wave-4 auditados (.ftz=0, 0 B stack); bema_cpu_offload=True bloqueado fail-closed en unificada",
     metrics: [
+      { label: "Live 1B_F1 & 1B_F5 (opt default, #3240)", value: "21,1 / 23,5 GiB", detail: "24,32 y 26,77 B/p en WSD+BEMA, RAM máx 65,7 GiB << 117 GiB, 0 OOM" },
       { label: "Aceleración PretrainCUDAGraphRunner cero-sync", value: "71,5x-103,6x", detail: "365,46 ms -> 3,527 ms eliminando 1.578 sincronizaciones host/paso" },
-      { label: "Kernel Triton FE-2 Chan-Welford RevIN causal", value: "62,9x-66,4x", detail: "Reduce consumo de VRAM 9,96x con guarda exacta de cotangente cero" },
-      { label: "Simulador C++20 WorldStepperV3SoA (i128 femto-NAV)", value: "994x-2.551x", detail: "0 bits de deriva SHA-256 entre 1 hilo, 16 hilos y referencia Python" },
-      { label: "Kernel Triton K3-CRPS-FZ0 (Dekker Double-Single)", value: "11,0x-22,5x", detail: "Aritmética .rn.f32 compensada con SMEM <= 91.456 B y 0 B stack spill" },
+      { label: "Simulador C++20 WorldStepperV3SoA", value: "56,42x", detail: "24,54 ms vs 1.384,31 ms Py (World-0 0-bit SHA-256) y 994x-2.551x en escala" },
+      { label: "Micro-bench live D=5120 (ancho 4B)", value: "17,67 GiB", detail: "525,7M bloque live, RAM 68,75 GiB << 117 GiB, 0 NaN, 0 cuSOLVER" },
     ],
   },
   {
@@ -269,14 +728,14 @@ export const HARDWARE_MATRIX = Object.freeze([
     shortLabel: "Data-Center · NVIDIA H100 (sm_90)",
     title: "Respaldo Data-Center Hopper: Host IEEE-754 + NVIDIA H100 HBM3 (sm_90)",
     cpuArch: "Host x86-64 / ARM64 bajo el mismo árbol CMake -fno-fast-math -ffp-contract=off",
-    gpuArch: "NVIDIA H100 SXM / PCIe · 80 GB HBM3 · Compute Capability sm_90 con TensorFloat-32 bloqueado por hardware-guard",
+    gpuArch: "NVIDIA H100 SXM / PCIe · 80 GB HBM3 (tope seguro 72 GiB) · Compute Capability sm_90 con TF32 bloqueado",
     configPath: "src/mars_titan/v15/contracts/types.py",
-    precisionContract: "Guardia _StrictIEEEBackwardGuardFn activa en forward y en motor C++ autograd backward (allow_tf32 = False incondicional)",
+    precisionContract: "Guardia _StrictIEEEBackwardGuardFn activa en forward y backward; 8/8 cubins sm_90 Wave-4 PASS (0 B stack, 0 .ftz)",
     metrics: [
-      { label: "Banderas IEEE-754 auditadas en arranque limpio", value: "9 / 9", detail: "Cero mutación global al importar mars_titan.v15 (INV-P01)" },
-      { label: "Aislamiento transversal FM-8 en 128 cubetas", value: "0.000e+00", detail: "Subgrafos disjuntos por mercado e instrumento en forward y backward" },
-      { label: "Cobertura verificada del núcleo V15 (69 módulos)", value: "80,45 %", detail: "82,82 % en lógica Python/PyTorch y 753 propiedades Hypothesis @given (48 suites)" },
-      { label: "Alineador Pareto Native-SoA9 (1M x 9 muestras)", value: "3,26x", detail: "Red de ordenación branchless en 9 registros sin derrames a pila" },
+      { label: "Banderas IEEE-754 auditadas en arranque", value: "9 / 9", detail: "Todas en 'ieee', cero mutación global al importar mars_titan.v15 (INV-P01)" },
+      { label: "4.0B con mom=0 + Discrete BEMA Offload", value: "65,72 GiB", detail: "F1 65,72 GiB / F5 64,73 GiB <= 72 GiB seguros (+ 29,7 GiB Host, 38,43 s/paso)" },
+      { label: "Cubins sm_90 SF-Muon+BEMA (cuobjdump)", value: "8 / 8 PASS", detail: "32-54 registros/hilo, 0 B stack, 0 derrames locales, 0 .ftz" },
+      { label: "Cobertura verificada del núcleo V15", value: "80,45 %", detail: "2.878 pruebas en 63 suites y 999 propiedades Hypothesis @given (Wave-4)" },
     ],
   },
 ]);
@@ -291,4 +750,8 @@ export function getDataset(id) {
 
 export function getHardware(id) {
   return HARDWARE_MATRIX.find(item => item.id === id) ?? HARDWARE_MATRIX[0];
+}
+
+export function getStackNode(id) {
+  return V15_STACK_NODES.find(item => item.id === id) ?? V15_STACK_NODES[0];
 }

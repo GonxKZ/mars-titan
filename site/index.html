@@ -11,6 +11,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='14' cy='16' r='7' fill='none' stroke='%2316181d' stroke-width='2.5'/%3E%3Cellipse cx='16' cy='16' rx='14' ry='5' fill='none' stroke='%2316181d' stroke-width='1.6' transform='rotate(-18 16 16)'/%3E%3Ccircle cx='28' cy='12' r='2.6' fill='%23c2410c'/%3E%3C/svg%3E">
   <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/atkinson-hyperlegible-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/newsreader-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
   <link rel="stylesheet" href="styles.css">
   <script defer src="vendor/uplot/uPlot.iife.min.js"></script>
@@ -44,6 +45,7 @@
         <button role="tab" id="tab-memoria" aria-controls="memoria" data-view="memoria">Memoria</button>
         <button role="tab" id="tab-rl" aria-controls="rl" data-view="rl">RL</button>
         <button role="tab" id="tab-registros" aria-controls="registros" data-view="registros">Registros</button>
+        <button role="tab" id="tab-investigacion" aria-controls="investigacion" data-view="investigacion">Memorias I+D</button>
         <button role="tab" id="tab-metodo" aria-controls="metodo" data-view="metodo">Método y V15</button>
       </div>
     </nav>
@@ -66,8 +68,11 @@
 
   <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
     <div class="honesty-inner">
-      <p class="honesty-copy"><strong>Honestidad científica V15:</strong> <span class="mono">0</span> entrenamientos predictivos de la campaña MARS-TITAN V15 ejecutados aún y corte <span class="mono">Mode B (2024+)</span> 100 % sellado. Las 35 mejoras Wave-3, los 22 invariantes demostrados y la paridad <span class="mono">0-ULP</span> (<span class="mono">AMD EPYC G4</span> + <span class="mono">ARM64 Grace</span> + <span class="mono">Blackwell IEEE FP32</span>) están verificados en pruebas numéricas y motores nativos.</p>
-      <button class="button honesty-cta" id="open-atlas" type="button">Atlas arquitectónico V15</button>
+      <p class="honesty-copy"><strong>Honestidad científica V15 Wave-4 (#3240):</strong> <span class="mono">0</span> campañas predictivas completas de producción <span class="mono">DS1/DS2</span> ejecutadas aún y corte <span class="mono">Mode B (2024+)</span> 100 % sellado. Certificaciones controladas <span class="mono">Mode A</span> verificadas en vivo en <span class="mono">GB10</span>: <span class="mono">35</span> ép <span class="mono">F1..F5</span> (<span class="mono">225/225</span> métricas finitas, <span class="mono">0</span> host-syncs ATen), <span class="mono">1B_F1/1B_F5</span> sin OOM, <span class="mono">4.0B meta</span> + <span class="mono">D=5120</span>, <span class="mono">24/24</span> cubins Triton <span class="mono">IEEE FP32 (.ftz=0)</span>, SFT Venn-Abers+ACI y RL <span class="mono">C++20 56,42x</span>.</p>
+      <div class="honesty-actions">
+        <button class="button honesty-cta" id="open-memories" type="button">Memorias I+D</button>
+        <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
+      </div>
     </div>
   </section>
 
@@ -228,17 +233,161 @@
       <button class="button" id="records-more" type="button" hidden>Mostrar 100 más</button>
     </section>
 
-    <section class="view" id="metodo" role="tabpanel" aria-labelledby="tab-metodo" hidden>
+    <section class="view" id="investigacion" role="tabpanel" aria-labelledby="tab-investigacion" hidden>
       <header class="view-head">
-        <p class="eyebrow">Método y arquitectura canónica MARS-TITAN V15</p>
-        <h1>Cinco familias causales en IEEE FP32 estricto sobre un siglo de mercados bitemporales</h1>
-        <p class="lede">MARS-TITAN V15 unifica cinco familias arquitectónicas (F1 a F5) sobre dos datasets punto-en-el-tiempo autónomos (DS1 desde 1926 y DS2 desde 2000), aislamiento transversal exacto en 128 cubetas FM-8 (0.000e+00 de fuga), 212 cubins Triton Blackwell verificados con cuobjdump y motores C++20 multi-arquitectura con paridad exacta 0-ULP.</p>
+        <h1>Memorias vivas de investigación MARS-TITAN</h1>
+        <p class="lede">Lectura editorial continua de los cuatro documentos primarios del proyecto: Memoria Día a Día, Memoria de Investigación 1, Memoria de Investigación 2 (V15 Beyond-SOTA) y Dossier Wave-4 con pruebas en vivo 35 ép / 1B / 4B.</p>
       </header>
 
-      <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y límite entrópico">
-        <h2 class="h3">Estado empírico actual: 0 entrenamientos predictivos V15 ejecutados aún (Mode B 2024+ 100 % sellado)</h2>
-        <p>Los mercados financieros poseen un suelo irreducible de entropía de Bayes y Shannon muy elevado (R² diario fuera de muestra típico de 0,1 % a 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo de retornos es físicamente imposible. Todos los factores cuantitativos documentados en este atlas (1,64x a 90.397x) corresponden a certificados internos medidos en vivo en FP64, IEEE FP32 estricto (#1934) y C++20: rescate de gradientes ante choques extremos, contracción espectral de Jacobianos, supresión causal de ruido de microestructura y aceleración bare-metal antes de abrir la campaña predictiva.</p>
+      <div class="research-skeleton" id="research-loading" role="status" aria-busy="true">
+        <div class="skeleton-bar"></div>
+        <div class="skeleton-bar skeleton-bar-short"></div>
+        <div class="skeleton-bar"></div>
       </div>
+
+      <div class="empty research-error" id="research-error" role="alert" hidden></div>
+
+      <div class="research-shell" id="research-shell" hidden>
+        <section class="scrubber-panel" id="research-scrubber-host" aria-label="Cronología interactiva de hitos de investigación"></section>
+
+        <nav class="research-subnav" aria-label="Documentos de investigación">
+          <div class="research-subtabs" role="tablist" id="research-subtabs"></div>
+        </nav>
+
+        <div class="filters research-toolbar" role="search" aria-label="Buscar y filtrar memorias de investigación">
+          <label class="field field-wide">
+            <span>Buscar en las 4 memorias (atajo "/")</span>
+            <input id="research-search" type="search" autocomplete="off" placeholder="BEMA, FM-8, Kuramoto, 4.0B, VennAbers, WorldStepper…">
+          </label>
+          <label class="field">
+            <span>Ola o tema</span>
+            <select id="research-tag"></select>
+          </label>
+          <div class="research-bulk-actions">
+            <button class="button" id="research-expand-all" type="button">Expandir todo</button>
+            <button class="button" id="research-collapse-all" type="button">Contraer todo</button>
+          </div>
+        </div>
+        <p class="caption research-status" id="research-search-status" role="status" aria-live="polite"></p>
+
+        <div class="research-layout">
+          <aside class="research-toc" aria-label="Índice del documento activo">
+            <h2 class="h3">Capítulos del documento</h2>
+            <ol class="research-toc-list" id="research-toc-list"></ol>
+          </aside>
+          <div class="research-main">
+            <div class="research-doc-meta" id="research-doc-meta"></div>
+            <div class="research-stream" id="research-stream"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="metodo" role="tabpanel" aria-labelledby="tab-metodo" hidden>
+      <header class="view-head">
+        <h1>Cinco familias causales en IEEE FP32 estricto sobre un siglo de mercados bitemporales</h1>
+        <p class="lede">MARS-TITAN V15 unifica cinco familias arquitectónicas (F1 a F5) sobre dos datasets punto-en-el-tiempo autónomos (DS1 desde 1926 y DS2 desde 2000), aislamiento transversal exacto en 128 cubetas FM-8 (0.000e+00 de fuga), 212 + 24 cubins Triton Blackwell verificados con cuobjdump (.ftz=0) y motores C++20 multi-arquitectura con paridad exacta 0-ULP.</p>
+      </header>
+
+      <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance Wave-4">
+        <h2 class="h3">Estado empírico actual: 0 campañas predictivas de producción DS1/DS2 ejecutadas aún (Mode B 2024+ 100 % sellado)</h2>
+        <p>Los mercados financieros poseen un suelo irreducible de entropía de Bayes y Shannon muy elevado (R² diario fuera de muestra típico de 0,1 % a 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo de retornos es físicamente imposible. Las corridas controladas Mode A de Wave-4 (#3240 en DS2_US_2008_GFC) certifican estabilidad numérica en IEEE FP32/FP64 (#1934), eliminación del choque en época 29 (0,931x..1,192x), 225/225 ranuras finitas en la taxonomía de 45 métricas, 0 cuSOLVER, +0 B en opt.eval(), 1B_F1/1B_F5 en vivo sin OOM, 5/5 modelos 4.0B en meta con 0 B CPU y calibración SFT/RL antes de abrir las campañas completas DS1 y DS2.</p>
+      </div>
+
+      <section class="atlas-block" aria-labelledby="atlas-stack-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-stack-heading">Pila completa V15 Wave-1 a Wave-4 (diagrama interactivo por órgano)</h2>
+            <p class="caption">Pulsa o recorre con el teclado cualquiera de los 9 órganos de la tubería para inspeccionar su prueba verificada ANTES frente a DESPUÉS (#3240).</p>
+          </div>
+        </div>
+        <figure class="flow atlas-figure">
+          <svg viewBox="0 0 960 236" role="group" id="atlas-v15-stack-svg" aria-label="Diagrama interactivo de 9 órganos de MARS-TITAN V15"></svg>
+        </figure>
+        <div class="atlas-panel stack-detail-panel" id="atlas-v15-stack-detail" aria-live="polite"></div>
+      </section>
+
+      <section class="atlas-block" id="atlas-explorer" aria-labelledby="atlas-explorer-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-explorer-heading">Explorador Blackwell 500M / 1B / 4B (memoria unificada vs discreta)</h2>
+            <p class="caption">Combina escala, familia, acelerador y régimen de optimizador para inspeccionar el presupuesto exacto en IEEE FP32 puro, el tope duro de seguridad y la guardia fail-closed en memoria unificada GB10.</p>
+          </div>
+        </div>
+        <div class="explorer-controls">
+          <div class="explorer-control-group">
+            <span class="explorer-label">Escala de parámetros</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-scale-tabs" aria-label="Escala del modelo">
+              <button type="button" role="radio" data-scale="500M" aria-checked="false">500M</button>
+              <button type="button" role="radio" data-scale="1B" aria-checked="false">1.0B</button>
+              <button type="button" role="radio" data-scale="4B" aria-checked="true">4.0B</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Familia canónica</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-family-tabs" aria-label="Familia en el explorador">
+              <button type="button" role="radio" data-exp-family="F1" aria-checked="true">F1</button>
+              <button type="button" role="radio" data-exp-family="F2" aria-checked="false">F2</button>
+              <button type="button" role="radio" data-exp-family="F3" aria-checked="false">F3</button>
+              <button type="button" role="radio" data-exp-family="F4" aria-checked="false">F4</button>
+              <button type="button" role="radio" data-exp-family="F5" aria-checked="false">F5</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Hardware objetivo</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-hw-tabs" aria-label="Hardware en el explorador">
+              <button type="button" role="radio" data-exp-hw="dgx-gb10" aria-checked="false">DGX GB10 · 117G</button>
+              <button type="button" role="radio" data-exp-hw="rtx6000-1x" aria-checked="true">1x RTX 6000 · 96G</button>
+              <button type="button" role="radio" data-exp-hw="rtx6000-2x" aria-checked="false">2x RTX 6000 · 192G</button>
+              <button type="button" role="radio" data-exp-hw="h100-80g" aria-checked="false">H100 · 80G</button>
+            </div>
+          </div>
+          <div class="explorer-control-group">
+            <span class="explorer-label">Modo ScheduleFreeMuon + BEMA</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-mode-tabs" aria-label="Modo de memoria del optimizador">
+              <button type="button" role="radio" data-exp-mode="pre_cool_20b" aria-checked="false">Pre-Cooldown (20 B/p)</button>
+              <button type="button" role="radio" data-exp-mode="on_gpu_bema_28b" aria-checked="false">On-GPU WSD+BEMA (28 B/p)</button>
+              <button type="button" role="radio" data-exp-mode="discrete_offload_20b" aria-checked="true">Discrete BEMA Offload (20+8 B/p)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="explorer-stage">
+          <div class="exp-verdict" id="exp-verdict" role="status" aria-live="polite" data-status="GO"></div>
+
+          <div class="exp-gauges">
+            <div class="exp-gauge-row">
+              <div class="exp-gauge-head">
+                <span class="exp-gauge-title">Consumo GPU / Pool Unificado frente a capacidad física</span>
+                <span class="mono small" id="exp-gpu-label"></span>
+              </div>
+              <div class="exp-gauge-track" id="exp-gauge-track">
+                <span class="exp-bar-fill exp-bar-peak" id="exp-bar-peak"></span>
+                <span class="exp-bar-fill exp-bar-static" id="exp-bar-static"></span>
+                <span class="exp-cap-marker" id="exp-cap-marker" title="Tope duro de seguridad"></span>
+              </div>
+              <div class="exp-gauge-legend mono small">
+                <span><i class="exp-swatch exp-swatch-static" aria-hidden="true"></i>Estático entrenable GPU</span>
+                <span><i class="exp-swatch exp-swatch-peak" aria-hidden="true"></i>Pico total (+ frozen, activaciones, OS)</span>
+                <span><i class="exp-swatch exp-swatch-cap" aria-hidden="true"></i>Tope duro seguro</span>
+              </div>
+            </div>
+
+            <div class="exp-gauge-row" id="exp-host-row">
+              <div class="exp-gauge-head">
+                <span class="exp-gauge-title">Memoria Host DDR5 (BEMA Offload asíncrono PCIe 5.0)</span>
+                <span class="mono small" id="exp-host-label"></span>
+              </div>
+              <div class="exp-gauge-track exp-gauge-track-host">
+                <span class="exp-bar-fill exp-bar-host" id="exp-bar-host"></span>
+              </div>
+            </div>
+          </div>
+
+          <dl class="atlas-metrics" id="exp-cards"></dl>
+          <p class="exp-live-receipt caption" id="exp-live-receipt"></p>
+        </div>
+      </section>
 
       <section class="atlas-block" aria-labelledby="atlas-families-heading">
         <div class="atlas-block-head">
@@ -366,17 +515,103 @@
 
       <div class="method-grid">
         <article><h2 class="h3">Puntuación distributiva estrictamente propia</h2><p class="formula">CRPS(F, y) = ∫ (F(z) − 1[z ≥ y])² dz,   q<sub>k+1</sub> − q<sub>k</sub> &gt; 8 ulp<sub>32</sub></p><p>UnifiedHorizonHead predice 19 cuantiles monótonos en 12 horizontes (1m a 1y) más probabilidad de ruina, con puerta de abstención de Bregman CB-EAG sin sesgo Focal-BCE.</p></article>
-        <article><h2 class="h3">Invariantes demostrados y contraejemplos</h2><p class="formula">22 [PROVEN] + 7/10 [CX] cerrados (3 en seguimiento) · 753 @given</p><p>Wave-3 audita 32 proposiciones formales sobre causalidad PIT, aislamiento FM-8 de 128 cubetas, precisión IEEE FP32 (#1934) y reproducibilidad C++20 0-ULP (7/10 contraejemplos cerrados en código más DR-SCRC; 3 costuras heredadas trazadas).</p></article>
+        <article><h2 class="h3">Invariantes demostrados y contraejemplos</h2><p class="formula">27 [PROVEN] + 15/15 [CE] Wave-4 cerrados · 999 @given (63 suites, 2.878 pruebas)</p><p>Waves 3 y 4 auditan proposiciones formales sobre causalidad PIT, aislamiento FM-8 de 128 cubetas, precisión IEEE FP32 (#1934), BEMA/WSD, memoria 4B unificada vs discreta y reproducibilidad C++20 0-ULP.</p></article>
         <article><h2 class="h3">Qué permanece estrictamente sellado</h2><p>El corte Mode B (desde 2024-01-01T00:00:00Z) está protegido por el candado irreversible _v15_mode_b_tainted. Aún se han ejecutado 0 entrenamientos predictivos de campaña V15.</p></article>
       </div>
+
+      <section class="atlas-block" aria-labelledby="atlas-w4-bench-heading">
+        <h2 id="atlas-w4-bench-heading">Recibos verificados en vivo Wave-4 (#3240, Mode A sellado en GB10)</h2>
+        <p class="caption">Comparativa honesta ANTES (#3160) frente a DESPUÉS (#3240) en IEEE FP32/FP64 puro (#1934, 9/9 banderas en 'ieee', 0 cuSOLVER, DS2_US_2008_GFC SHA dce5578f...81ed0f).</p>
+
+        <h3 class="h3 atlas-subhead">Pilar A: 35 épocas en F1..F5 y taxonomía de 45 métricas (225/225 ranuras finitas)</h3>
+        <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Resultados 35 épocas F1 a F5 Wave-4">
+          <table>
+            <thead>
+              <tr>
+                <th>Familia</th>
+                <th>Pared 35 ép (B -> A)</th>
+                <th>Choque Ep28->29 (B -> A)</th>
+                <th class="num">Loss Ep35</th>
+                <th>VRAM Cool (B -> A)</th>
+                <th class="num">CRPS</th>
+                <th class="num">RankIC</th>
+                <th class="num">Sharpe 1x</th>
+                <th>Syncs ATen · eval() · Ledger</th>
+              </tr>
+            </thead>
+            <tbody id="atlas-w4-exp35-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="h3 atlas-subhead">Pilar D: Escalado live 500M, 1B_F1, 1B_F5 (opt por defecto) y micro-bench 4.0B D=5120</h3>
+        <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Escalado en vivo 500M, 1B y 4B en GB10">
+          <table>
+            <thead>
+              <tr>
+                <th>Etapa live GB10</th>
+                <th class="num">Parámetros</th>
+                <th>Pre-Cool (B -> A)</th>
+                <th>WSD+BEMA Cool (B -> A)</th>
+                <th class="num">opt.eval()</th>
+                <th>Paso (Cool)</th>
+                <th>Integridad y RAM sistema</th>
+              </tr>
+            </thead>
+            <tbody id="atlas-w4-scale-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="grid-2 atlas-w4-split">
+          <div>
+            <h3 class="h3 atlas-subhead">Pilar C1: Calibración SFT (Venn-Abers + Split CQR + Online ACI)</h3>
+            <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Calibración SFT Venn-Abers y Online ACI">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Fam</th>
+                    <th>ECE OOS (Crudo -> Cal)</th>
+                    <th>PICP 80 %</th>
+                    <th>PICP 90 %</th>
+                    <th class="num">Latencia</th>
+                    <th class="num">eval()</th>
+                  </tr>
+                </thead>
+                <tbody id="atlas-w4-sft-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3 class="h3 atlas-subhead">Pilar C2: Entornos RL (C++20 WorldStepperV3SoA y Liga GPU)</h3>
+            <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Benchmarks de entornos RL y C++20">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Componente RL</th>
+                    <th>Latencia y speedup</th>
+                    <th class="num">Memoria</th>
+                    <th>Recibo de paridad y cero-sync</th>
+                  </tr>
+                </thead>
+                <tbody id="atlas-w4-rl-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <details class="table-twin">
+          <summary>Observaciones honestas y límites abiertos del recibo #3240 (ncu, frexp D=64, multi-mundo)</summary>
+          <ul class="plain-list caption atlas-unresolved-list" id="atlas-w4-unresolved"></ul>
+        </details>
+      </section>
 
       <section class="atlas-docs" aria-labelledby="atlas-docs-heading">
         <h2 class="h3" id="atlas-docs-heading">Dossiers e informes canónicos verificados en el repositorio</h2>
         <ul class="plain-list caption">
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/v15-tier-a-foundations/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier Wave-3 en español (35 innovaciones matemáticas, 22 invariantes demostrados, 7/10 contraejemplos cerrados + 3 en seguimiento y 13 diagramas Mermaid)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/v15-tier-a-foundations/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier Wave-2 en español (enciclopedia bitemporal, aislamiento cero-sync FM-8, CUDA Graphs SSL y denoising causal v2)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/v15-tier-a-foundations/docs/research/v15_master_scientific_defense_and_audit_ledger.md">Libro mayor maestro de defensa científica y auditoría V15 (§1 a §10)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/v15-tier-a-foundations/reports/v15_2datasets_encyclopedic_bible.md">Biblia enciclopédica de los 2 datasets autónomos (DS1 1926-2026 y DS2 2000-2026)</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/v15-tier-a-foundations/reports/v15_blackwell_fp32_kernels_report.md">auditoría PTX/SASS de los 212 cubins Triton Blackwell</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier Wave-4 en español (geometría bare-metal, caza de bugs, trazado cero-sync y pruebas 35 ép / 1B / 4B)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier Wave-3 en español (35 innovaciones matemáticas, 22 invariantes demostrados, 7/10 contraejemplos cerrados + 3 en seguimiento y 13 diagramas Mermaid)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier Wave-2 en español (enciclopedia bitemporal, aislamiento cero-sync FM-8, CUDA Graphs SSL y denoising causal v2)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_master_scientific_defense_and_audit_ledger.md">Libro mayor maestro de defensa científica y auditoría V15 (§1 a §11)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_2datasets_encyclopedic_bible.md">Biblia enciclopédica de los 2 datasets autónomos (DS1 1926-2026 y DS2 2000-2026)</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_blackwell_fp32_kernels_report.md">auditoría PTX/SASS de los 212 + 24 cubins Triton Blackwell</a></li>
         </ul>
       </section>
     </section>

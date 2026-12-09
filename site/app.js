@@ -16,9 +16,12 @@ import { renderPolicies } from "./view-policies.mjs";
 import { renderRecords } from "./view-records.mjs";
 import { openRun } from "./drawer.mjs";
 import { playFlow, renderMethod, bindMethodAtlas } from "./view-method.mjs";
+import { renderResearch } from "./view-research.mjs";
+import { createGlidingPill, SPRING_PRESETS } from "./physics.mjs";
 
 const byId = id => document.getElementById(id);
-const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "metodo"];
+const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "investigacion", "metodo"];
+let mainTabPill = null;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const TELEMETRY_CAPACITY = 17_280;
 
@@ -165,6 +168,7 @@ function showView() {
     tab.tabIndex = active ? 0 : -1;
     panel.hidden = !active;
   }
+  mainTabPill?.sync();
   invalidate(state.vista);
 }
 
@@ -182,7 +186,7 @@ function invalidateAll() {
 
 const RENDERERS = {
   campana: renderCampaign, curvas: renderCurves, recursos: renderResources, memoria: renderTraces,
-  rl: renderPolicies, registros: renderRecords, metodo: renderMethod,
+  rl: renderPolicies, registros: renderRecords, investigacion: renderResearch, metodo: renderMethod,
 };
 
 function renderView(view) {
@@ -542,7 +546,13 @@ function storedTheme() {
 }
 
 function bindControls() {
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const tabBar = byId("tabs");
+  const tabs = [...tabBar.querySelectorAll('[role="tab"]')];
+  mainTabPill = createGlidingPill(tabBar, '[role="tab"][aria-selected="true"]', {
+    pillClass: "glide-pill glide-pill-main",
+    insetX: 8,
+    preset: SPRING_PRESETS.snappy,
+  });
   for (const tab of tabs) {
     tab.addEventListener("click", () => ctx.set({ vista: tab.dataset.view }, { push: true }));
     tab.addEventListener("keydown", event => {
@@ -597,6 +607,7 @@ function bindControls() {
   });
   byId("flow-play").addEventListener("click", () => playFlow());
   byId("open-atlas")?.addEventListener("click", () => ctx.set({ vista: "metodo" }, { push: true }));
+  byId("open-memories")?.addEventListener("click", () => ctx.set({ vista: "investigacion" }, { push: true }));
   bindMethodAtlas();
   window.addEventListener("hashchange", () => {
     observedHash = location.hash;
@@ -652,6 +663,7 @@ async function main() {
   bindControls();
   showView();
   await document.fonts?.ready;
+  mainTabPill?.sync({ immediate: true });
   const status = await detectLive();
   if (status) startLive(status);
   await checkIndex();
