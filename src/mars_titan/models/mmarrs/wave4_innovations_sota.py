@@ -80,6 +80,7 @@ from torch.nn import functional as F
 
 from mars_titan.models.mmarrs.autotuner_sota import (
     _partition_model_parameters,
+    clear_ns5_workspace_cache,
     zeropower_via_newtonschulz5,
 )
 from mars_titan.models.mmarrs.dl_training_sota import (
@@ -1699,6 +1700,7 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
             validate_bema_cpu_offload_device_policy(p.device, bema_cpu_offload=True)
             self._validated_offload_devs.add(p.device)
         if "bema_anchor" not in st:
+            clear_ns5_workspace_cache()
             if bema_dev == y_cur.device:
                 st["bema_anchor"] = y_cur.clone()
                 st["bema_ema"] = y_cur.clone()
@@ -4574,6 +4576,7 @@ class ScheduleFreeMuonOptimizer(torch.optim.Optimizer):
                     )
                     del upds, ys_c
 
+        clear_ns5_workspace_cache()
         group["train_mode"] = True
 
     def _step_adamw_group(

@@ -4750,6 +4750,7 @@ def get_hardware_profile(
     host_total_bytes: int | None = None,
     host_available_bytes: int | None = None,
     max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    use_live_meminfo: bool = False,
 ) -> HardwareProfileRecord:
     """Resolve locally verified host profile OR explicitly tagged parameterized target profile.
 
@@ -4824,16 +4825,21 @@ def get_hardware_profile(
                 "Partial unified-memory telemetry: provide BOTH host_total_bytes and "
                 "host_available_bytes"
             )
-        h_tot = (
-            int(round(121.69 * gib_i))
-            if host_total_bytes is None
-            else _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
-        )
-        h_avail = (
-            h_tot - 10 * gib_i
-            if host_available_bytes is None
-            else _require_strict_int(host_available_bytes, "host_available_bytes", min_value=1)
-        )
+        if host_total_bytes is None and bool(use_live_meminfo):
+            from mars_titan.ops.blackwell_fp32_profile import read_linux_proc_meminfo_bytes
+
+            h_tot, h_avail = read_linux_proc_meminfo_bytes("/proc/meminfo")
+        else:
+            h_tot = (
+                int(round(121.69 * gib_i))
+                if host_total_bytes is None
+                else _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
+            )
+            h_avail = (
+                h_tot - 10 * gib_i
+                if host_available_bytes is None
+                else _require_strict_int(host_available_bytes, "host_available_bytes", min_value=1)
+            )
         dyn_gb10 = build_unified_gb10_hardware_profile(
             host_total_bytes=h_tot,
             host_available_bytes=h_avail,

@@ -150,23 +150,18 @@ try {
     assert.deepEqual(dLightProblems, []);
   });
 
-  await check("Memorias I+D: carga 4 memorias, sub-tabs con pill, scrubber drag+teclado, búsqueda '/' y FLIP", async () => {
+  await check("Memoria I+D: carga Memoria Unificada sin jergas, scrubber drag+teclado, búsqueda '/' y FLIP", async () => {
     await dLight.locator("#tab-investigacion").click();
     await dLight.locator("#research-shell").waitFor({ state: "visible" });
     await settle(dLight, 260);
 
-    // Captura Desktop Light — Memorias I+D (Día a Día)
-    await dLight.screenshot({ path: `${shotsDir}/desktop-light-investigacion-dia.png`, fullPage: false });
+    // Captura Desktop Light — Memoria Unificada I+D
+    await dLight.screenshot({ path: `${shotsDir}/desktop-light-investigacion-unificada.png`, fullPage: false });
 
-    // Probar los 4 sub-tabs
-    for (const docId of ["memoria_1", "memoria_2", "dossier_wave4", "dia_a_dia"]) {
-      await dLight.locator(`#subtab-${docId}`).click();
-      await settle(dLight, 180);
-      assert.equal(await dLight.locator(`#subtab-${docId}`).getAttribute("aria-selected"), "true");
-      assert.ok((await dLight.locator(".research-card").count()) >= 4, `${docId} debe mostrar capítulos`);
-    }
+    assert.equal(await dLight.locator("#subtab-memoria_unificada").getAttribute("aria-selected"), "true");
+    assert.ok((await dLight.locator(".research-card").count()) >= 8, "memoria_unificada debe mostrar capítulos");
 
-    // Arrastrar el scrubber magnético con puntero hasta el extremo derecho (35 ép / 1B / 4B)
+    // Arrastrar el scrubber magnético con puntero hasta el extremo derecho
     const trackBox = await dLight.locator("#research-scrubber-track").boundingBox();
     assert.ok(trackBox && trackBox.width > 200);
     await dLight.mouse.move(trackBox.x + 20, trackBox.y + 22);
@@ -174,24 +169,22 @@ try {
     await dLight.mouse.move(trackBox.x + trackBox.width - 8, trackBox.y + 22, { steps: 10 });
     await dLight.mouse.up();
     await settle(dLight, 320);
-    assert.equal(await dLight.locator("#subtab-dossier_wave4").getAttribute("aria-selected"), "true");
-    await dLight.screenshot({ path: `${shotsDir}/desktop-light-investigacion-wave4.png`, fullPage: false });
+    assert.equal(await dLight.locator("#subtab-memoria_unificada").getAttribute("aria-selected"), "true");
+    await dLight.screenshot({ path: `${shotsDir}/desktop-light-investigacion-scrubber.png`, fullPage: false });
 
     // Navegación por teclado en el scrubber
     await dLight.locator("#research-scrubber-thumb").focus();
     await dLight.keyboard.press("Home");
     await settle(dLight, 220);
-    assert.equal(await dLight.locator("#subtab-dia_a_dia").getAttribute("aria-selected"), "true");
+    assert.equal(await dLight.locator("#subtab-memoria_unificada").getAttribute("aria-selected"), "true");
 
     // Búsqueda instantánea con atajo "/" y limpieza con Escape
     await dLight.locator("#research-toc-list").click({ position: { x: 4, y: 4 } });
     await dLight.keyboard.press("/");
-    await dLight.keyboard.type("BEMA");
+    await dLight.keyboard.type("Triton");
     await settle(dLight, 260);
     const statusText = await dLight.locator("#research-search-status").textContent();
     assert.match(statusText ?? "", /coincidentes/);
-    await dLight.locator("#subtab-dossier_wave4").click();
-    await settle(dLight, 200);
     assert.ok((await dLight.locator(".research-mark").count()) >= 1, "debe resaltar coincidencias con <mark>");
     await dLight.locator("#research-search").focus();
     await dLight.keyboard.press("Escape");
@@ -200,7 +193,7 @@ try {
     assert.deepEqual(dLightProblems, []);
   });
 
-  await check("Método y V15: pila SVG 9 nodos clicables, explorador Blackwell 500M/1B/4B y recibos #3240", async () => {
+  await check("Método y V15: pila SVG 9 nodos clicables, explorador Blackwell 500M/1B/4B y tablas DGX", async () => {
     await dLight.locator("#tab-metodo").click();
     await dLight.evaluate(() => window.scrollTo(0, 0));
     await settle(dLight, 260);
@@ -234,7 +227,7 @@ try {
     await dLight.locator('#explorer-scale-tabs [data-scale="1B"]').click();
     await dLight.locator('#explorer-family-tabs [data-exp-family="F5"]').click();
     await settle(dLight, 240);
-    assert.match((await dLight.locator("#exp-live-receipt").textContent()) ?? "", /23,51 GiB/);
+    assert.match((await dLight.locator("#exp-live-receipt").textContent()) ?? "", /23,59 GiB/);
 
     // Bajar a tablas Wave-4 #3240
     await dLight.locator("#atlas-w4-bench-heading").scrollIntoViewIfNeeded();

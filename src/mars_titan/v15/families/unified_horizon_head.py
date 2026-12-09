@@ -1013,8 +1013,16 @@ class UnifiedHorizonHead(nn.Module):
                     )
                 )
                 width_scale = min(1.0, 128.0 / float(self.hidden_dim))
-                self.q_delta_lo_head.weight.mul_(width_scale)
-                self.q_delta_hi_head.weight.mul_(width_scale)
+                for m_head in (
+                    self.q_median_head,
+                    self.q_delta_lo_head,
+                    self.q_delta_hi_head,
+                    self.log_inc_head,
+                    self.ruin_head,
+                    self.recovery_head,
+                    self.abstain_head,
+                ):
+                    m_head.weight.mul_(width_scale)
                 taus_t = torch.tensor(self.config.quantile_levels, dtype=torch.float64)
                 z_q = math.sqrt(2.0) * torch.erfinv(2.0 * taus_t - 1.0)
                 lo_gaps = (z_q[1 : self.n_lo + 1] - z_q[: self.n_lo]).flip(dims=[0])

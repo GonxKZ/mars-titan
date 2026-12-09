@@ -18,6 +18,7 @@ Implements finite-sample, embargoed-block distribution-free risk control (§11.1
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import deque
 from collections.abc import Sequence
@@ -2314,7 +2315,8 @@ class CAOCRCController:
         )
         self._rng = np.random.Generator(np.random.PCG64(int(seed)))
 
-        self._pending: list[_DelayedFeedbackItem] = []
+        self._pending: list[tuple[int, int, int, _DelayedFeedbackItem]] = []
+        self._pending_seq: int = 0
         self._last_clock_ts_ns: int | None = None
         self._next_decision_id: int = 1
         self._recorded_decisions: dict[int, tuple[int, bool, float, float]] = {}
@@ -2346,12 +2348,12 @@ class CAOCRCController:
                 f"last_clock_ts_ns ({self._last_clock_ts_ns})"
             )
         self._last_clock_ts_ns = now
-        matured = [item for item in self._pending if item.matured_ts_ns <= now]
-        if not matured:
+        if not self._pending or self._pending[0][0] > now:
             return 0
-        # Deterministic chronological drain order: (matured_ts_ns ASC, emit_ts_ns ASC).
-        matured.sort(key=lambda x: (x.matured_ts_ns, x.emit_ts_ns))
-        self._pending = [item for item in self._pending if item.matured_ts_ns > now]
+        # Deterministic O(k log |pending|) chronological order: (matured_ts_ns, emit_ts_ns, seq).
+        matured: list[_DelayedFeedbackItem] = []
+        while self._pending and self._pending[0][0] <= now:
+            matured.append(heapq.heappop(self._pending)[3])
 
         for item in matured:
             if item.selected:
@@ -2597,15 +2599,22 @@ class CAOCRCController:
                 bound_score = dq.popleft()
                 if not dq:
                     self._unclaimed_scores.pop(u_key, None)
-        self._pending.append(
-            _DelayedFeedbackItem(
-                emit_ts_ns=emit_i,
-                matured_ts_ns=mat_i,
-                selected=bool(selected),
-                loss=loss_f,
-                include_prob=pi,
-                score=bound_score,
-            )
+        self._pending_seq += 1
+        heapq.heappush(
+            self._pending,
+            (
+                mat_i,
+                emit_i,
+                self._pending_seq,
+                _DelayedFeedbackItem(
+                    emit_ts_ns=emit_i,
+                    matured_ts_ns=mat_i,
+                    selected=bool(selected),
+                    loss=loss_f,
+                    include_prob=pi,
+                    score=bound_score,
+                ),
+            ),
         )
 
 

@@ -244,24 +244,18 @@ class VennAbersCalibrator:
         test_weight: float = 1.0,
     ) -> VennAbersCalibrator:
         """Precalcula `[p0, p1]` exactos para todos los intervalos y empates en O(N log^2 N)."""
-        x = np.asarray(scores, dtype=np.float64)
-        y = np.asarray(outcomes, dtype=np.float64)
+        x = _as_real_f64_1d(scores, name="scores")
+        y = _as_real_f64_1d(outcomes, name="outcomes")
         _require(
-            x.ndim == 1
-            and y.ndim == 1
-            and len(x) == len(y)
-            and len(x) > 0
-            and bool(np.isfinite(x).all())
-            and bool(np.isfinite(y).all())
-            and bool(np.all((y >= 0.0) & (y <= 1.0))),
+            len(x) == len(y) and len(x) > 0 and bool(np.all((y >= 0.0) & (y <= 1.0))),
             "VennAbersCalibrator requiere scores finitos e outcomes en [0, 1]",
         )
         if weights is None:
             w = np.ones(len(x), dtype=np.float64)
         else:
-            w = np.asarray(weights, dtype=np.float64)
+            w = _as_real_f64_1d(weights, name="weights")
             _require(
-                len(w) == len(x) and bool(np.isfinite(w).all()) and bool(np.all(w > 0.0)),
+                len(w) == len(x) and bool(np.all(w > 0.0)),
                 "weights debe tener la misma longitud y ser estrictamente positivo",
             )
         _require(test_weight > 0.0 and math.isfinite(test_weight), "test_weight debe ser > 0")

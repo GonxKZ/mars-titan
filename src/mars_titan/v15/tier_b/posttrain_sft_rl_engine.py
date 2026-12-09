@@ -2613,19 +2613,25 @@ class PostTrainSFTEngine:
 
     @staticmethod
     def _clip_grad_norm_fp64(params: list[nn.Parameter], max_norm: float) -> float:
-        sq_sum = 0.0
-        for p in params:
-            if p.grad is not None:
-                g64 = p.grad.detach().to(dtype=torch.float64)
-                if not bool(torch.isfinite(g64).all().item()):
-                    raise ValueError("Non-finite gradient detected during SFT optimization step")
-                sq_sum += float((g64 * g64).sum().item())
+        grads = [p.grad for p in params if p.grad is not None]
+        if not grads:
+            return 0.0
+        # Wave-5 W5-SFTRL-02 (C1): collapse 2*N_params GPU->CPU syncs into a single reduction!
+        sq_terms: list[Tensor] = []
+        fin_terms: list[Tensor] = []
+        for g in grads:
+            g64 = g.detach().to(dtype=torch.float64)
+            fin_terms.append(torch.isfinite(g64).all())
+            sq_terms.append((g64 * g64).sum())
+        all_fin = bool(torch.stack(fin_terms).all().item())
+        if not all_fin:
+            raise ValueError("Non-finite gradient detected during SFT optimization step")
+        sq_sum = float(torch.stack(sq_terms).sum().item())
         total_norm = math.sqrt(sq_sum)
         if total_norm > max_norm and total_norm > 0.0:
             scale = max_norm / total_norm
-            for p in params:
-                if p.grad is not None:
-                    p.grad.mul_(scale)
+            for g in grads:
+                g.mul_(scale)
         return total_norm
 
     def _flatten_grads_fp64(self, grads: tuple[Tensor | None, ...]) -> Tensor:
@@ -4074,6 +4080,7 @@ def compute_verifiable_episodic_reward_fp64(
     # Single relative open->close MTM drift buffer (physically proportional to eff_ks_caps;
     # strictly 0.0 tolerance on emergency eff_ks_caps == 0.0 halt!).
     eff_tol = eff_ks_caps * drift_buf_f
+    part_ks_excess_sum = np.zeros_like(eff_ks_caps)
     for pid in unique_pids:
         if int(pid) == FM8_PAD_CODE:
             continue
@@ -4090,15 +4097,20 @@ def compute_verifiable_episodic_reward_fp64(
         if not bool(np.isfinite(part_max_b).all()):
             raise ValueError("Non-finite KillSwitch gross excess detected")
         max_ks_excess_per_world = np.maximum(max_ks_excess_per_world, part_max_b)
+        part_ks_excess_sum = part_ks_excess_sum + ks_excess
         ks_breach_acc += np.mean(ks_excess + ks_excess * ks_excess, axis=1)
 
     # Global active portfolio gross cap audit across ALL active FM-8 partitions (CE-01 closure)
+    # Wave-5 W5-SFTRL-02 (C3): incremental global excess only (no 2x single-partition double-count).
     ks_excess_global = np.maximum(0.0, total_gross - (eff_ks_caps + eff_tol))
     glob_max_b = ks_excess_global.max(axis=1)
     if not bool(np.isfinite(glob_max_b).all()):
         raise ValueError("Non-finite global KillSwitch gross excess detected")
     max_ks_excess_per_world = np.maximum(max_ks_excess_per_world, glob_max_b)
-    ks_breach_acc += np.mean(ks_excess_global + ks_excess_global * ks_excess_global, axis=1)
+    ks_excess_global_inc = np.maximum(0.0, ks_excess_global - part_ks_excess_sum)
+    ks_breach_acc += np.mean(
+        ks_excess_global_inc + ks_excess_global_inc * ks_excess_global_inc, axis=1
+    )
     max_ks_excess = float(max_ks_excess_per_world.max())
 
     # CN_A long-only breach check (tracked per-world so world 0/1 checks stay isolated!)

@@ -3500,7 +3500,7 @@ class SigmoidLossFreeFactorMoE(nn.Module):
         temperature: float = 1.0,
         init_routed_scale: float = 0.5,
         use_sparse_dispatch: bool | None = None,
-        sigmoid_centered_zloss: bool = False,
+        sigmoid_centered_zloss: bool = True,
     ) -> None:
         super().__init__()
         if hidden_dim < 4:
@@ -3564,10 +3564,16 @@ class SigmoidLossFreeFactorMoE(nn.Module):
         return (r_nk * topk_weights.unsqueeze(-1)).sum(dim=1)
 
     @torch.no_grad()
-    def update_balance_bias(self, expert_loads: Tensor, *, lr: float = 0.05) -> None:
-        """DeepSeek-V3 Aux-Loss-Free bias step (strict no-op in `eval()`, `0` syncs)."""
+    def update_balance_bias(
+        self,
+        expert_loads: Tensor,
+        *,
+        lr: float = 0.001,
+        in_cooldown: bool = False,
+    ) -> None:
+        """DeepSeek-V3 Aux-Loss-Free bias step (no-op in `eval()` or cooldown, `0` syncs)."""
         _check_opt_fp32(expert_loads)
-        if not self.training:
+        if not self.training or bool(in_cooldown):
             return
         loads = _sanitize_tensor(
             expert_loads.detach().to(device=self.router_balance_bias.device, dtype=torch.float32)

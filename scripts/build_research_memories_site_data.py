@@ -33,60 +33,19 @@ WAVE4_AUDIT_FALLBACK = Path("/home/gpic/.cache/v15_audit/w4_exp35_postfix_gpu_ve
 
 DOC_SPECS: tuple[dict[str, str], ...] = (
     {
-        "id": "dia_a_dia",
-        "short_label": "Día a Día",
-        "title": "Memoria Día a Día (Cuaderno Vivo de Investigación)",
+        "id": "memoria_unificada",
+        "short_label": "Memoria Unificada I+D",
+        "title": "Memoria Unificada de Investigación — MARS-TITAN (Noviembre – Diciembre 2026)",
         "subtitle": (
-            "Registro cronológico diario: hipótesis, mediciones, placebos y "
-            "cierres de campañas Waves 1 a V15 Wave-4."
+            "Relato único en español llano de toda la investigación: estación local "
+            "NVIDIA DGX Spark (GB10) en portada, hipótesis iniciales, descartes honestos "
+            "y evolución completa hasta V15 Ola 5 (55 épocas, núcleo Triton exacto 35-42x, "
+            "escalado dinámico desde DS1/DS2 y respaldo verificado en Google Drive)."
         ),
-        "rel_path": "docs/research/living-research-log.md",
-        "repo_url": (
-            "https://github.com/GonxKZ/mars-titan/blob/main/docs/research/living-research-log.md"
-        ),
-    },
-    {
-        "id": "memoria_1",
-        "short_label": "Memoria 1",
-        "title": "Memoria de Investigación 1 (Evolución Waves 1 -> V15 Wave-4)",
-        "subtitle": (
-            "Libro mayor permanente de experimentos, cementerio de ideas "
-            "rechazadas y evolución hacia V15."
-        ),
-        "rel_path": "docs/research/mmarrs_experiment_memory.md",
+        "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
             "https://github.com/GonxKZ/mars-titan/blob/main/"
-            "docs/research/mmarrs_experiment_memory.md"
-        ),
-    },
-    {
-        "id": "memoria_2",
-        "short_label": "Memoria 2 (V15)",
-        "title": "Memoria de Investigación 2 (MARS-TITAN V15 Beyond-SOTA)",
-        "subtitle": (
-            "Plan maestro §§1-21+: arquitectura Beyond-SOTA, auditoría "
-            "dual-Blackwell y cierre empírico V15."
-        ),
-        "rel_path": "docs/research/memoria_investigacion_2_v15_beyond_sota.md",
-        "repo_url": (
-            "https://github.com/GonxKZ/mars-titan/blob/main/"
-            "docs/research/memoria_investigacion_2_v15_beyond_sota.md"
-        ),
-    },
-    {
-        "id": "dossier_wave4",
-        "short_label": "Dossier Wave-4",
-        "title": "Dossier Wave-4 y Pruebas en Vivo 35 ép / 1B / 4B",
-        "subtitle": (
-            "Innovaciones bare-metal Wave-4, caza de bugs, trazado cero-sync "
-            "y recibos #3240 en IEEE FP32 puro."
-        ),
-        "rel_path": (
-            "docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md"
-        ),
-        "repo_url": (
-            "https://github.com/GonxKZ/mars-titan/blob/main/docs/research/"
-            "v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md"
+            "docs/research/memoria_investigacion_unificada_mars_titan.md"
         ),
     },
 )
@@ -98,60 +57,32 @@ DATE_RE = re.compile(
 
 WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "Wave-4 V15",
-        re.compile(
-            r"\b(?:wave[- ]?4|w4|pillar [a-d]|#3240|#3235|35[- ]?ep|4\.0b|bema)\b",
-            re.I,
-        ),
+        "DGX Spark (GB10)",
+        re.compile(r"\b(?:dgx spark|gb10|sm_121|117,0 gib|memoria unificada)\b", re.I),
     ),
     (
-        "Wave-3 V15",
-        re.compile(
-            r"\b(?:wave[- ]?3|w3|km[- ]?fpr|hsr[- ]?norm|conicglu|35 innovaciones)\b",
-            re.I,
-        ),
+        "Ola 5 V15 (55 ép)",
+        re.compile(r"\b(?:ola 5|55 épocas|3 extremidades|106,48|post-fix)\b", re.I),
     ),
     (
-        "Wave-2 V15",
-        re.compile(r"\b(?:wave[- ]?2|w2|bitemporal|fm[- ]?8|denoising)\b", re.I),
+        "Ola 4 V15",
+        re.compile(r"\b(?:ola 4|35 épocas|59 módulos|época 29|\.ftz)\b", re.I),
     ),
     (
-        "Wave-1 V15",
-        re.compile(r"\b(?:v15|beyond[- ]?sota|tradingview|gtavi|gta vi|ssa)\b", re.I),
+        "Olas 1-3 V15",
+        re.compile(r"\b(?:ola 1|olas 1|ola 3|35 innovaciones|bitemporales|c\+\+20)\b", re.I),
     ),
     (
-        "V14 / 10h DGX",
-        re.compile(r"\b(?:v13|v14|10\.17h|10h|§22\.1[1-3]|astra)\b", re.I),
+        "Semanas 1-2",
+        re.compile(r"\b(?:semanas 1|hipótesis|cementerio|22 nov|v13/v14)\b", re.I),
     ),
     (
-        "Wave-11",
-        re.compile(r"\b(?:wave[- ]?11|ola 11|omni_5fam|503\.7m|1,007m)\b", re.I),
+        "Producción DS1/DS2",
+        re.compile(r"\b(?:google cloud|colab|autosizer|dinámico|gdrive2)\b", re.I),
     ),
     (
-        "Wave-10",
-        re.compile(r"\b(?:wave[- ]?10|ola 10|master v10|1926[–-]2023)\b", re.I),
-    ),
-    ("Wave-9", re.compile(r"\b(?:wave[- ]?9|ola 9|master v9)\b", re.I)),
-    (
-        "Wave-8",
-        re.compile(r"\b(?:wave[- ]?8|ola 8|cgwm|gauge de riemann)\b", re.I),
-    ),
-    ("Wave-7", re.compile(r"\b(?:wave[- ]?7|ola 7|ml4t|dsr/pbo)\b", re.I)),
-    (
-        "Waves 5-6",
-        re.compile(
-            r"\b(?:waves?\s*5|wave[- ]?6|ola 5|ola 6|f5_apex|"
-            r"negative[- ]?aware|arsenal[- ]?32)\b",
-            re.I,
-        ),
-    ),
-    (
-        "Waves 1-4",
-        re.compile(
-            r"\b(?:ola 4|wave[- ]?[1-4]|h1\.|hipótesis|reglas del cuaderno|"
-            r"estado medido|graveyard|leaderboard)\b",
-            re.I,
-        ),
+        "Transparencia",
+        re.compile(r"\b(?:transparencia|pendiente|límites|glosario)\b", re.I),
     ),
 )
 
@@ -690,112 +621,80 @@ def _find_section(
 
 
 def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build magnetic timeline scrubber detents across Waves 1..11, V14, and V15."""
+    """Build magnetic timeline scrubber detents across the unified research memory."""
     docs_by_id = {d["id"]: d for d in docs}
     specs = (
         (
-            "wave-1-4",
-            "Waves 1-4",
+            "glosario",
+            "Glosario",
+            "Guía",
+            "Traducción en español llano de cada concepto técnico y matemático",
+            "memoria_unificada",
+            r"Glosario rápido",
+        ),
+        (
+            "dgx-spark",
+            "DGX Spark",
+            "Portada",
+            "Todos los hitos verificados en directo sobre nuestra NVIDIA GB10 (<= 117 GiB)",
+            "memoria_unificada",
+            r"Capítulo 1",
+        ),
+        (
+            "semanas-1-2",
+            "Hipótesis H1-H5",
             "2026-11-22",
-            "Titans-MAC xrank, memoria madura y 4 familias",
-            "dia_a_dia",
-            r"Estado medido|Hipótesis abiertas",
+            "Cinco hipótesis falsables, primeras campañas DGX y cementerio de descartes",
+            "memoria_unificada",
+            r"Capítulo 2",
         ),
         (
-            "wave-5-6",
-            "Waves 5-6",
-            "2026-11-25",
-            "Multimodalidad 144/144, Familia F5 y NegativeAware",
-            "dia_a_dia",
-            r"Capítulo 15|Waves 5|Ola 5",
-        ),
-        (
-            "wave-7",
-            "Wave-7",
-            "2026-11-26",
-            "148 corridas FP32, Wave-7G v2 y auditoría ML4T DSR/PBO",
-            "dia_a_dia",
-            r"Capítulo 18|Wave-7",
-        ),
-        (
-            "wave-8",
-            "Wave-8",
-            "2026-11-26",
-            "Geometría Gauge de Riemann y Arena RL 10 paradigmas",
-            "dia_a_dia",
-            r"Capítulo 19|Capítulo 20|Wave-8",
-        ),
-        (
-            "wave-9",
-            "Wave-9",
-            "2026-11-27",
-            "Cobertura equitativa US/CN 2000-2023 y Master v9",
-            "dia_a_dia",
-            r"Capítulo 21|Ola 9",
-        ),
-        (
-            "wave-10",
-            "Wave-10",
-            "2026-11-27",
-            "Dual-Era Master v10 (1926-2023 continuo) y QA extrema",
-            "dia_a_dia",
-            r"Capítulo 22|Ola 10",
-        ),
-        (
-            "wave-11",
-            "Wave-11",
-            "2026-11-28",
-            "OMNI_5FAM_APEX, CRYPTO 24/7 y escalado live 500M / 1B",
-            "memoria_1",
-            r"Wave-11",
-        ),
-        (
-            "v14-10h",
-            "V14 · 10h",
-            "2026-11-29",
-            "Auditoría Astra 73 IDs, campaña DGX 10,17h y Dataset v13",
-            "dia_a_dia",
-            r"§22\.12|§22\.11|10\.17h",
-        ),
-        (
-            "v15-w1",
-            "V15 W1",
+            "nacimiento-v15",
+            "Nace V15",
             "2026-12-02",
-            "Blueprint Beyond-SOTA, 9 repos clean-room y SSA dual",
-            "memoria_2",
-            r"1\. Visión|13\. Diseños|18\. Subquadratic",
+            "Investigación profunda internacional 2024-2026 y diseño sin cajas negras",
+            "memoria_unificada",
+            r"Capítulo 3",
         ),
         (
-            "v15-w2",
-            "V15 W2",
-            "2026-12-04",
-            "DS1/DS2 bitemporales, FM-8 128 cubetas y CUDA Graphs",
-            "memoria_2",
-            r"16\. Auditoría Forense|2\. Explotación",
+            "v15-olas-1-3",
+            "Olas 1-3",
+            "2026-12-06",
+            "Purificación bitemporal DS1/DS2, 35 innovaciones matemáticas y motor C++20",
+            "memoria_unificada",
+            r"Capítulo 4",
         ),
         (
-            "v15-w3",
-            "V15 W3",
-            "2026-12-07",
-            "35 innovaciones Wave-3, 22 invariantes y 212 cubins",
-            "dia_a_dia",
-            r"Capítulo 23|Wave-3",
+            "v15-ola-4",
+            "Ola 4 · 35 ép",
+            "2026-12-08",
+            "Poda de 59 módulos muertos, tope 117 GiB, .ftz=0 y pruebas 35 ép / 1B / 4B",
+            "memoria_unificada",
+            r"Capítulo 5",
         ),
         (
-            "v15-w4",
-            "V15 W4",
+            "v15-ola-5",
+            "Ola 5 · 55 ép",
             "2026-12-09",
-            "Wave-4 geometría, Triton FP32 SF-Muon+BEMA (.ftz=0)",
-            "dossier_wave4",
-            r"Parte III|Parte II|Wave-4",
+            "55 épocas en F1..F5, núcleo Triton 35-42x, diagnóstico de pérdida y RL 16/16",
+            "memoria_unificada",
+            r"Capítulo 6",
         ),
         (
-            "v15-35ep-4b",
-            "35 ép · 1B · 4B",
+            "produccion-ds1-ds2",
+            "DS1/DS2 Cloud",
             "2026-12-09",
-            "Recibo #3240: 35-ep F1..F5, 1B_F1/F5 live y 4.0B Blackwell",
-            "dossier_wave4",
-            r"Parte VIII|Parte IV|Recibos GPU|500M",
+            "Dimensionado dinámico desde DS1/DS2 para DGX, Google Cloud y Colab",
+            "memoria_unificada",
+            r"Capítulo 7",
+        ),
+        (
+            "transparencia",
+            "Transparencia",
+            "2026-12-09",
+            "Qué queda pendiente, periodo 2024+ 100 % sellado y límites conocidos",
+            "memoria_unificada",
+            r"Capítulo 8",
         ),
     )
     milestones: list[dict[str, Any]] = []

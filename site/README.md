@@ -1,19 +1,19 @@
-# `site/` — Observatorio Científico, Memorias I+D y Atlas Arquitectónico MARS-TITAN V15 (GitHub Pages)
+# `site/` — Observatorio Científico, Memoria Unificada I+D y Atlas Arquitectónico MARS-TITAN V15 (GitHub Pages)
 
 Aplicación web estática, `100 %` autónoma y verificable sin servidor de backend, publicada automáticamente en GitHub Pages mediante [`.github/workflows/pages.yml`](../.github/workflows/pages.yml). Combina:
 
 1. **Observatorio de Telemetría e Integridad Experimental** (`uPlot` local, estado completo en URL y modo de trazas locales en `Campaña`, `Curvas`, `Recursos`, `Memoria`, `RL` y `Registros`).
-2. **Pestaña dedicada `Memorias I+D` (`tab-investigacion`)** que hila las cuatro memorias vivas (`Memoria Día a Día`, `Memoria de Investigación 1`, `Memoria de Investigación 2 V15 Beyond-SOTA` y `Dossier Wave-4`) generadas mediante [`scripts/build_research_memories_site_data.py`](../scripts/build_research_memories_site_data.py) hacia `site/data/research_memories.json`, con scrubber cronológico magnético, búsqueda instantánea multi-documento (`/`), renderizado Markdown seguro (`0` `innerHTML`) y carga progresiva a `60 fps`.
-3. **Atlas Interactivo de Arquitectura V15 y Explorador Blackwell `500M / 1B / 4B`** (`Método y V15`): diagrama SVG clicable de 9 órganos de la pila Wave-1..4 con recibos ANTES -> DESPUÉS (`#3240`), explorador directo de memoria unificada (`DGX GB10 <= 117 GiB` con guardia fail-closed) frente a discreta (`1x/2x RTX PRO 6000`, `H100 80 GiB`), 5 familias canónicas (`F1..F5`), datasets bitemporales (`DS1`/`DS2`), y tablas honestas de certificación controlada Mode A (`0` campañas completas `DS1`/`DS2` ejecutadas aún; `Mode B 2024+` `100 %` sellado).
+2. **Pestaña dedicada `Memoria I+D` (`tab-investigacion`)** que muestra la **Memoria Unificada de Investigación** (`docs/research/memoria_investigacion_unificada_mars_titan.md`, sin jergas oscuras y con protagonismo a los resultados en nuestra DGX Spark) compilada mediante [`scripts/build_research_memories_site_data.py`](../scripts/build_research_memories_site_data.py) hacia `site/data/research_memories.json`, con línea temporal magnética, búsqueda instantánea (`/`), renderizado Markdown seguro (`0` `innerHTML`) y carga progresiva a `60 fps`.
+3. **Atlas Interactivo de Arquitectura V15 y Explorador de Resistencia Blackwell `500M / 1B / 4B`** (`Método y V15`): diagrama SVG clicable de 9 bloques con mediciones reales en la DGX Spark, explorador de memoria unificada (`DGX GB10 <= 117 GiB`) frente a discreta (`1x/2x RTX PRO 6000`, `H100 80 GiB`) aclarando que en producción el tamaño sale dinámicamente de `DS1/DS2`, 5 familias (`F1..F5`), datasets bitemporales (`DS1`/`DS2`), y tablas honestas de pruebas previas a 2024 (`0` campañas completas `DS1`/`DS2` ejecutadas aún; `2024+` `100 %` sellado).
 
 ```mermaid
 flowchart LR
-    M["docs/research/*.md (4 memorias vivas)"] --> G["scripts/build_research_memories_site_data.py"]
+    M["docs/research/memoria_investigacion_unificada_mars_titan.md"] --> G["scripts/build_research_memories_site_data.py"]
     G --> R["site/data/research_memories.json"]
-    R --> VR["site/view-research.mjs (Memorias I+D, 0 innerHTML)"]
+    R --> VR["site/view-research.mjs (Memoria I+D, 0 innerHTML)"]
     P["site/physics.mjs (Springs, FLIP, Magnetic Scrubber, Gliding Pill)"] --> VR
-    P --> VM["site/view-method.mjs (Pila 9 nodos + Explorador 500M/1B/4B)"]
-    C["site/atlas.mjs (Familias F1..F5, DS1/DS2, Blackwell 4B, Recibos #3240)"] --> VM
+    P --> VM["site/view-method.mjs (Pila 9 bloques + Explorador 500M/1B/4B)"]
+    C["site/atlas.mjs (Familias F1..F5, DS1/DS2, Blackwell, DGX Spark)"] --> VM
     A["site/data/observatory.json"] --> E["site/app.js + Vistas uPlot"]
     VR --> E
     VM --> E

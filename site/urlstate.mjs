@@ -4,7 +4,7 @@
 // la página, porque un enlace puede venir de una versión anterior.
 
 const VIEWS = ["campana", "curvas", "recursos", "memoria", "rl", "registros", "investigacion", "metodo"];
-const RESEARCH_DOCS = ["dia_a_dia", "memoria_1", "memoria_2", "dossier_wave4"];
+const RESEARCH_DOCS = ["memoria_unificada"];
 const IDENTIFIER = /^[\w.+:~-]{1,200}$/;
 const RANGE = /^-?\d+(\.\d+)?~-?\d+(\.\d+)?$/;
 

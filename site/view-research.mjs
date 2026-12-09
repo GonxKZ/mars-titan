@@ -1,7 +1,7 @@
-// Vista «Memorias I+D» del Observatorio MARS-TITAN V15.
-// Hila sin costuras las 4 memorias vivas (Día a Día, Memoria 1, Memoria 2 V15 y Dossier Wave-4)
+// Vista «Memoria I+D» del Observatorio MARS-TITAN V15.
+// Presenta la Memoria Unificada de Investigación (sin jergas, con foco protagonista en la DGX Spark)
 // con scrubber cronológico magnético, pill deslizante físico, continuidad espacial FLIP,
-// búsqueda instantánea multi-documento y renderizado Markdown progresivo 100 % seguro (0 innerHTML).
+// búsqueda instantánea y renderizado Markdown progresivo 100 % seguro (0 innerHTML).
 
 import {
   createGlidingPill,
@@ -12,10 +12,7 @@ import {
 } from "./physics.mjs";
 
 export const RESEARCH_DOC_IDS = Object.freeze([
-  "dia_a_dia",
-  "memoria_1",
-  "memoria_2",
-  "dossier_wave4",
+  "memoria_unificada",
 ]);
 
 const SAFE_URL_RE = /^https?:\/\//i;
@@ -321,7 +318,7 @@ const researchState = {
   status: "idle", // idle | loading | ready | error
   error: "",
   payload: null,
-  activeDoc: "dia_a_dia",
+  activeDoc: "memoria_unificada",
   activeSection: "",
   query: "",
   tag: "",
@@ -458,8 +455,8 @@ function renderScrubber(ctx) {
   host.replaceChildren(
     el("div", { className: "scrubber-head" }, [
       el("div", {}, [
-        el("h2", { className: "h3", text: "Cronología magnética (Waves 1 a V15 Wave-4)" }),
-        el("p", { className: "caption", text: "Arrastra, lanza con inercia, pulsa un hito o usa las flechas izquierda y derecha para saltar al capítulo exacto." }),
+        el("h2", { className: "h3", text: "Cronología magnética de la investigación (Noviembre – Diciembre 2026)" }),
+        el("p", { className: "caption", text: "Arrastra, lanza con inercia, pulsa un hito o usa las flechas izquierda y derecha para saltar directamente al capítulo." }),
       ]),
       readout,
     ]),
@@ -607,10 +604,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
   const hasFilter = Boolean(researchState.query.trim() || researchState.tag);
 
   // Meta editorial del documento activo
-  const sourceNote =
-    doc.source_status === "audit_fallback"
-      ? "Fuente sincronizada desde recibo de verificación Wave-4 (#3240); regenerable desde docs/research/."
-      : `${doc.rel_path} · SHA-256 ${(doc.sha256 ?? "").slice(0, 12)}`;
+  const sourceNote = `${doc.rel_path} · SHA-256 ${(doc.sha256 ?? "").slice(0, 12)}`;
 
   metaEl.replaceChildren(
     el("div", { className: "research-doc-head" }, [
@@ -638,9 +632,9 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
   // Estado de búsqueda
   if (statusEl) {
     if (hasFilter) {
-      statusEl.textContent = `${filtered.sectionCount} secciones coincidentes en ${doc.short_label} (${cross.totalSections} en las 4 memorias, ${cross.totalHits} ocurrencias).`;
+      statusEl.textContent = `${filtered.sectionCount} capítulos coincidentes en la Memoria Unificada (${cross.totalHits} ocurrencias).`;
     } else {
-      statusEl.textContent = `Mostrando ${doc.section_count} capítulos de ${doc.short_label}. Pulsa "/" para buscar en las 4 memorias o arrastra la cronología.`;
+      statusEl.textContent = `Mostrando ${doc.section_count} capítulos de la Memoria Unificada. Pulsa "/" para buscar cualquier tema o arrastra la línea temporal.`;
     }
   }
 
@@ -676,10 +670,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       el("div", { className: "empty research-empty", role: "status" }, [
         el("h3", { className: "h3", text: "Sin coincidencias en este documento" }),
         el("p", {
-          text:
-            cross.totalSections > 0
-              ? `Hay ${cross.totalSections} secciones coincidentes en otras memorias: revisa los contadores en las sub-pestañas superiores o limpia el filtro.`
-              : "Prueba con otro término (por ejemplo: BEMA, FM-8, 4.0B, Kuramoto, VennAbers o WorldStepper).",
+          text: "Prueba con otro término en español llano (por ejemplo: DGX Spark, 55 épocas, Triton, BEMA, memoria unificada, Colab o C++20).",
         }),
         el("button", {
           type: "button",
