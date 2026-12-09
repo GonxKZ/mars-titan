@@ -38,9 +38,9 @@ test("estado científico V15 declara honestamente 0 campañas completas DS1/DS2 
   assert.equal(SCIENTIFIC_STATUS.closedCounterexamplesCount, 7);
   assert.equal(SCIENTIFIC_STATUS.trackedLegacySeamCounterexamplesCount, 3);
   assert.equal(SCIENTIFIC_STATUS.auditedCounterexamplesTotal, 10);
-  assert.equal(SCIENTIFIC_STATUS.v15TestSuitesCount, 63);
-  assert.equal(SCIENTIFIC_STATUS.v15TestsCount, 2878);
-  assert.equal(SCIENTIFIC_STATUS.v15HypothesisPropertiesCount, 999);
+  assert.equal(SCIENTIFIC_STATUS.v15TestSuitesCount, 64);
+  assert.equal(SCIENTIFIC_STATUS.v15TestsCount, 2890);
+  assert.equal(SCIENTIFIC_STATUS.v15HypothesisPropertiesCount, 1005);
 });
 
 test("registro canónico del atlas contiene exactamente F1..F5 y reserva RL Etapa 4 a F5", () => {
@@ -141,7 +141,7 @@ test("explorador Blackwell 500M/1B/4B bloquea fail-closed offload en DGX GB10 y 
   assert.ok(h100.gpuPeakMom0Gib <= 72.0);
 });
 
-test("tablas de recibos Wave-4 (#3240) cubren 5 familias, live 500M/1B/4B, SFT y RL", () => {
+test("tablas de mediciones reales en DGX cubren 5 familias, 500M/1B/4B, SFT y RL", () => {
   assert.equal(WAVE4_BENCHMARKS.exp35Summary.length, 5);
   assert.equal(WAVE4_BENCHMARKS.liveScale.length, 4);
   assert.equal(WAVE4_BENCHMARKS.sftCalibration.length, 5);

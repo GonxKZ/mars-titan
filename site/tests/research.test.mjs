@@ -19,7 +19,7 @@ import {
 const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DATA_PATH = path.join(SITE_DIR, "data", "research_memories.json");
 
-test("research_memories.json existe, valida las 4 memorias y 13 hitos cronológicos", () => {
+test("research_memories.json existe, valida la Memoria Unificada y sus 9 hitos cronológicos", () => {
   assert.ok(fs.existsSync(DATA_PATH), "site/data/research_memories.json debe estar generado");
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
   assert.equal(payload.schema_version, 1);
@@ -28,9 +28,9 @@ test("research_memories.json existe, valida las 4 memorias y 13 hitos cronológi
     payload.documents.map(d => d.id),
     RESEARCH_DOC_IDS
   );
-  assert.ok(payload.summary.total_lines >= 4000, "debe contener > 4.000 líneas reales");
-  assert.ok(payload.summary.total_sections >= 50, "debe extraer las secciones de las 4 memorias");
-  assert.equal(payload.milestones.length, 13, "cronología magnética de 13 hitos (Waves 1..V15 W4)");
+  assert.ok(payload.summary.total_lines >= 150, "debe contener la Memoria Unificada completa");
+  assert.ok(payload.summary.total_sections >= 8, "debe extraer los capítulos de la Memoria Unificada");
+  assert.equal(payload.milestones.length, 9, "cronología magnética de 9 hitos (Glosario..Transparencia)");
 
   const byId = new Map(payload.documents.map(d => [d.id, d]));
   for (const milestone of payload.milestones) {
@@ -43,7 +43,7 @@ test("research_memories.json existe, valida las 4 memorias y 13 hitos cronológi
   }
 });
 
-test("búsqueda instantánea e indexación multi-documento operan sin acentos y con conteos exactos", () => {
+test("búsqueda instantánea e indexación operan sin acentos y con conteos exactos", () => {
   const payload = indexResearchPayload(JSON.parse(fs.readFileSync(DATA_PATH, "utf8")));
   assert.equal(payload._indexed, true);
 
@@ -51,17 +51,17 @@ test("búsqueda instantánea e indexación multi-documento operan sin acentos y 
   assert.ok(bemaMatches.totalSections >= 1);
   assert.ok(bemaMatches.totalHits >= 1);
 
-  const fm8Matches = countMatchesAcrossDocs(payload, { query: "FM-8" });
-  assert.ok(fm8Matches.totalSections >= 5, "FM-8 aparece a través de múltiples memorias");
+  const dgxMatches = countMatchesAcrossDocs(payload, { query: "DGX Spark" });
+  assert.ok(dgxMatches.totalSections >= 3, "DGX Spark es protagonista a través de la Memoria Unificada");
 
   // Multi-término insensible a acentos
   assert.equal(normalizeQuery("Investigación Época"), "investigacion epoca");
-  assert.deepEqual(splitQueryTerms("  FM-8   BEMA  fm-8 "), ["fm-8", "bema"]);
+  assert.deepEqual(splitQueryTerms("  DGX   BEMA  dgx "), ["dgx", "bema"]);
 
-  const doc1 = payload.documents.find(d => d.id === "dia_a_dia");
-  const tagFiltered = filterResearchSections(doc1, { tag: "Wave-7" });
+  const doc1 = payload.documents.find(d => d.id === "memoria_unificada");
+  const tagFiltered = filterResearchSections(doc1, { tag: "DGX Spark (GB10)" });
   assert.ok(tagFiltered.sectionCount >= 1);
-  assert.ok(tagFiltered.items.every(item => item.section.tags.includes("Wave-7")));
+  assert.ok(tagFiltered.items.every(item => item.section.tags.includes("DGX Spark (GB10)")));
 });
 
 test("flattenRuns, extractBlockText y highlightTextParts preservan texto sin HTML crudo", () => {
@@ -90,10 +90,10 @@ test("urlstate preserva vista investigacion, doc, sec, q y ola y rechaza valores
   const state = {
     ...DEFAULTS,
     vista: "investigacion",
-    doc: "dossier_wave4",
-    sec: "pillar-d",
-    q: "BEMA 4.0B",
-    ola: "Wave-4 V15",
+    doc: "memoria_unificada",
+    sec: "capitulo-1",
+    q: "DGX Spark",
+    ola: "Ola 5 V15 (55 ép)",
   };
   assert.deepEqual(parseHash(serializeHash(state)), state);
   assert.equal(parseHash("#memorias").vista, "investigacion");

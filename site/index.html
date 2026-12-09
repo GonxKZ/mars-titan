@@ -45,7 +45,7 @@
         <button role="tab" id="tab-memoria" aria-controls="memoria" data-view="memoria">Memoria</button>
         <button role="tab" id="tab-rl" aria-controls="rl" data-view="rl">RL</button>
         <button role="tab" id="tab-registros" aria-controls="registros" data-view="registros">Registros</button>
-        <button role="tab" id="tab-investigacion" aria-controls="investigacion" data-view="investigacion">Memorias I+D</button>
+        <button role="tab" id="tab-investigacion" aria-controls="investigacion" data-view="investigacion">Memoria I+D</button>
         <button role="tab" id="tab-metodo" aria-controls="metodo" data-view="metodo">Método y V15</button>
       </div>
     </nav>
@@ -68,9 +68,9 @@
 
   <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
     <div class="honesty-inner">
-      <p class="honesty-copy"><strong>Honestidad científica V15 Wave-4 (#3240):</strong> <span class="mono">0</span> campañas predictivas completas de producción <span class="mono">DS1/DS2</span> ejecutadas aún y corte <span class="mono">Mode B (2024+)</span> 100 % sellado. Certificaciones controladas <span class="mono">Mode A</span> verificadas en vivo en <span class="mono">GB10</span>: <span class="mono">35</span> ép <span class="mono">F1..F5</span> (<span class="mono">225/225</span> métricas finitas, <span class="mono">0</span> host-syncs ATen), <span class="mono">1B_F1/1B_F5</span> sin OOM, <span class="mono">4.0B meta</span> + <span class="mono">D=5120</span>, <span class="mono">24/24</span> cubins Triton <span class="mono">IEEE FP32 (.ftz=0)</span>, SFT Venn-Abers+ACI y RL <span class="mono">C++20 56,42x</span>.</p>
+      <p class="honesty-copy"><strong>Estado verificado en DGX Spark (NVIDIA GB10 · V15 Ola 5):</strong> aún hay <span class="mono">0</span> entrenamientos definitivos de producción sobre los archivos completos <span class="mono">DS1/DS2</span> y el periodo <span class="mono">2024+</span> sigue 100 % sellado. En pruebas controladas previas a 2024 en la DGX Spark (<span class="mono">&lt;= 117 GiB</span>, precisión exacta 32/64 bits) se verificaron: <span class="mono">55</span> épocas en <span class="mono">F1..F5</span>, núcleo GPU Triton <span class="mono">35-42x</span> más rápido (<span class="mono">0 .ftz</span>), <span class="mono">1B</span> y <span class="mono">4B</span> sin desbordamiento (como prueba de resistencia; en producción el tamaño sale dinámicamente de <span class="mono">DS1/DS2</span>), calibración SFT y simulador C++20 <span class="mono">106,48x</span> (<span class="mono">16/16</span> mundos bit-exactos).</p>
       <div class="honesty-actions">
-        <button class="button honesty-cta" id="open-memories" type="button">Memorias I+D</button>
+        <button class="button honesty-cta" id="open-memories" type="button">Memoria I+D</button>
         <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
       </div>
     </div>
@@ -235,8 +235,8 @@
 
     <section class="view" id="investigacion" role="tabpanel" aria-labelledby="tab-investigacion" hidden>
       <header class="view-head">
-        <h1>Memorias vivas de investigación MARS-TITAN</h1>
-        <p class="lede">Lectura editorial continua de los cuatro documentos primarios del proyecto: Memoria Día a Día, Memoria de Investigación 1, Memoria de Investigación 2 (V15 Beyond-SOTA) y Dossier Wave-4 con pruebas en vivo 35 ép / 1B / 4B.</p>
+        <h1>Memoria Unificada de Investigación MARS-TITAN (Noviembre – Diciembre 2026)</h1>
+        <p class="lede">Un único relato claro, en español llano y sin jergas oscuras: todo lo investigado, probado y refutado durante casi tres semanas, con protagonismo a los hitos demostrados en directo sobre nuestra estación local NVIDIA DGX Spark (GB10) hasta V15 Ola 5.</p>
       </header>
 
       <div class="research-skeleton" id="research-loading" role="status" aria-busy="true">
@@ -256,8 +256,8 @@
 
         <div class="filters research-toolbar" role="search" aria-label="Buscar y filtrar memorias de investigación">
           <label class="field field-wide">
-            <span>Buscar en las 4 memorias (atajo "/")</span>
-            <input id="research-search" type="search" autocomplete="off" placeholder="BEMA, FM-8, Kuramoto, 4.0B, VennAbers, WorldStepper…">
+            <span>Buscar en la Memoria Unificada (atajo "/")</span>
+            <input id="research-search" type="search" autocomplete="off" placeholder="DGX Spark, 55 épocas, Triton, BEMA, DS1, Colab, C++20…">
           </label>
           <label class="field">
             <span>Ola o tema</span>
@@ -285,20 +285,20 @@
 
     <section class="view" id="metodo" role="tabpanel" aria-labelledby="tab-metodo" hidden>
       <header class="view-head">
-        <h1>Cinco familias causales en IEEE FP32 estricto sobre un siglo de mercados bitemporales</h1>
-        <p class="lede">MARS-TITAN V15 unifica cinco familias arquitectónicas (F1 a F5) sobre dos datasets punto-en-el-tiempo autónomos (DS1 desde 1926 y DS2 desde 2000), aislamiento transversal exacto en 128 cubetas FM-8 (0.000e+00 de fuga), 212 + 24 cubins Triton Blackwell verificados con cuobjdump (.ftz=0) y motores C++20 multi-arquitectura con paridad exacta 0-ULP.</p>
+        <h1>Cinco familias de modelos en precisión exacta de 32/64 bits sobre un siglo de datos financieros</h1>
+        <p class="lede">MARS-TITAN V15 unifica cinco familias complementarias (F1 a F5) sobre dos archivos históricos con doble marca temporal (DS1 desde 1926 y DS2 desde 2000), separación total entre 9 mercados (cero mezcla entre EE. UU., China y cripto), núcleos propios de GPU verificados sin truncado (.ftz=0) y un simulador en C++20 idéntico bit a bit entre servidores x86 y nuestra DGX Spark ARM64.</p>
       </header>
 
-      <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance Wave-4">
-        <h2 class="h3">Estado empírico actual: 0 campañas predictivas de producción DS1/DS2 ejecutadas aún (Mode B 2024+ 100 % sellado)</h2>
-        <p>Los mercados financieros poseen un suelo irreducible de entropía de Bayes y Shannon muy elevado (R² diario fuera de muestra típico de 0,1 % a 0,5 %), por lo que multiplicar por 400x o 500x el acierto predictivo crudo de retornos es físicamente imposible. Las corridas controladas Mode A de Wave-4 (#3240 en DS2_US_2008_GFC) certifican estabilidad numérica en IEEE FP32/FP64 (#1934), eliminación del choque en época 29 (0,931x..1,192x), 225/225 ranuras finitas en la taxonomía de 45 métricas, 0 cuSOLVER, +0 B en opt.eval(), 1B_F1/1B_F5 en vivo sin OOM, 5/5 modelos 4.0B en meta con 0 B CPU y calibración SFT/RL antes de abrir las campañas completas DS1 y DS2.</p>
+      <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance actual">
+        <h2 class="h3">Estado empírico actual: 0 campañas definitivas sobre DS1/DS2 completos (periodo 2024+ 100 % sellado)</h2>
+        <p>Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el 0,1 %–0,5 % de varianza explicada), por lo que multiplicar por cientos de veces el acierto crudo de retornos es físicamente imposible. Todas las pruebas en vivo en nuestra DGX Spark (35 y 55 épocas previas a 2024, núcleo Triton de suma exacta 35-42x más rápido, 225/225 métricas finitas, +0 B al evaluar promedios, calibración SFT y simulador C++20 a 106,48x con 16/16 mundos idénticos) verifican estabilidad matemática, velocidad real y seguridad de memoria antes de lanzar los entrenamientos completos sobre DS1 y DS2, donde el tamaño óptimo y los hiperparámetros se calculan automáticamente a partir de cada dataset.</p>
       </div>
 
       <section class="atlas-block" aria-labelledby="atlas-stack-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-stack-heading">Pila completa V15 Wave-1 a Wave-4 (diagrama interactivo por órgano)</h2>
-            <p class="caption">Pulsa o recorre con el teclado cualquiera de los 9 órganos de la tubería para inspeccionar su prueba verificada ANTES frente a DESPUÉS (#3240).</p>
+            <h2 id="atlas-stack-heading">Pila completa V15 (diagrama interactivo paso a paso)</h2>
+            <p class="caption">Pulsa o recorre con el teclado cualquiera de los 9 bloques del sistema para ver qué fallaba antes y qué está demostrado ahora en nuestra DGX Spark.</p>
           </div>
         </div>
         <figure class="flow atlas-figure">
@@ -310,8 +310,8 @@
       <section class="atlas-block" id="atlas-explorer" aria-labelledby="atlas-explorer-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-explorer-heading">Explorador Blackwell 500M / 1B / 4B (memoria unificada vs discreta)</h2>
-            <p class="caption">Combina escala, familia, acelerador y régimen de optimizador para inspeccionar el presupuesto exacto en IEEE FP32 puro, el tope duro de seguridad y la guardia fail-closed en memoria unificada GB10.</p>
+            <h2 id="atlas-explorer-heading">Explorador de resistencia de memoria Blackwell (500M / 1B / 4B · Unificada vs Discreta)</h2>
+            <p class="caption">Simulador de techo de memoria en precisión exacta de 32 bits (pruebas de estrés 500M/1B/4B; en producción sobre DS1 y DS2 el tamaño óptimo y los hiperparámetros se calculan dinámicamente).</p>
           </div>
         </div>
         <div class="explorer-controls">
@@ -392,8 +392,8 @@
       <section class="atlas-block" aria-labelledby="atlas-families-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-families-heading">Las 5 familias canónicas de modelos (F1 a F5)</h2>
-            <p class="caption">Registro cerrado MappingProxyType (INV-P05). Selecciona una familia para inspeccionar su diagrama de bloques SVG, su ley matemática y sus mejoras 1:1 de Wave-3.</p>
+            <h2 id="atlas-families-heading">Las 5 familias de modelos (F1 a F5)</h2>
+            <p class="caption">Conjunto cerrado e inmutable de cinco paradigmas matemáticos distintos. Selecciona una familia para ver su diagrama de bloques, su fórmula principal y sus mediciones reales.</p>
           </div>
           <div class="segmented atlas-segmented" role="radiogroup" id="atlas-family-tabs" aria-label="Familia canónica V15">
             <button type="button" role="radio" data-family="F1" aria-checked="true">F1 · Titans MAC</button>
@@ -430,8 +430,8 @@
       <section class="atlas-block" aria-labelledby="atlas-datasets-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-datasets-heading">Datasets bitemporales autónomos (DS1 y DS2) y aislamiento FM-8</h2>
-            <p class="caption">Doble desigualdad punto-en-el-tiempo pub_ts &lt;= dec_ts y mat_ts &lt;= cutoff_ts (INV-D02), con ausencia histórica explícita EraTag = -1 (INV-D04).</p>
+            <h2 id="atlas-datasets-heading">Los dos conjuntos de datos con doble fecha (DS1 y DS2) y separación de 9 mercados</h2>
+            <p class="caption">Cada dato registra cuándo ocurrió y cuándo se publicó para impedir cualquier mirada al futuro, marcando de forma honesta qué sensores no existían todavía en cada década.</p>
           </div>
           <div class="segmented atlas-segmented" role="radiogroup" id="atlas-dataset-tabs" aria-label="Edición bitemporal de datos">
             <button type="button" role="radio" data-dataset="DS1" aria-checked="true">DS1 · Century (1926-2026)</button>
@@ -463,8 +463,8 @@
       <section class="atlas-block" aria-labelledby="atlas-hw-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-hw-heading">Matriz de hardware bare-metal y paridad multi-arquitectura 0-ULP</h2>
-            <p class="caption">Ejecución pura IEEE-754 FP32 (#1934: cero TF32, BF16, FP16, FP8 o complex*) y reducciones C++20 idénticas bit a bit entre x86-64 AVX-512 y ARM64 NEON.</p>
+            <h2 id="atlas-hw-heading">Hardware real verificado: DGX Spark local, RTX PRO 6000 y H100</h2>
+            <p class="caption">Cálculo exacto de 32/64 bits sin atajos de baja precisión y resultados idénticos bit a bit entre procesadores x86-64 y la arquitectura ARM64 Grace de nuestra DGX Spark.</p>
           </div>
           <div class="segmented atlas-segmented" role="radiogroup" id="atlas-hw-tabs" aria-label="Plataforma de hardware bare-metal">
             <button type="button" role="radio" data-hw="g4-epyc-rtx6000" aria-checked="true">G4 · EPYC + RTX PRO 6000</button>
@@ -515,13 +515,13 @@
 
       <div class="method-grid">
         <article><h2 class="h3">Puntuación distributiva estrictamente propia</h2><p class="formula">CRPS(F, y) = ∫ (F(z) − 1[z ≥ y])² dz,   q<sub>k+1</sub> − q<sub>k</sub> &gt; 8 ulp<sub>32</sub></p><p>UnifiedHorizonHead predice 19 cuantiles monótonos en 12 horizontes (1m a 1y) más probabilidad de ruina, con puerta de abstención de Bregman CB-EAG sin sesgo Focal-BCE.</p></article>
-        <article><h2 class="h3">Invariantes demostrados y contraejemplos</h2><p class="formula">27 [PROVEN] + 15/15 [CE] Wave-4 cerrados · 999 @given (63 suites, 2.878 pruebas)</p><p>Waves 3 y 4 auditan proposiciones formales sobre causalidad PIT, aislamiento FM-8 de 128 cubetas, precisión IEEE FP32 (#1934), BEMA/WSD, memoria 4B unificada vs discreta y reproducibilidad C++20 0-ULP.</p></article>
+        <article><h2 class="h3">Pruebas automáticas de propiedades e invariantes</h2><p class="formula">Invariantes formales demostrados + suites de propiedades automáticas (64 suites, > 2.880 pruebas)</p><p>Cada error encontrado durante las 5 olas de desarrollo —desde memoria unificada en DGX hasta atención exacta en GPU y paridad 16/16 en RL— se convierte en una prueba automática permanente.</p></article>
         <article><h2 class="h3">Qué permanece estrictamente sellado</h2><p>El corte Mode B (desde 2024-01-01T00:00:00Z) está protegido por el candado irreversible _v15_mode_b_tainted. Aún se han ejecutado 0 entrenamientos predictivos de campaña V15.</p></article>
       </div>
 
       <section class="atlas-block" aria-labelledby="atlas-w4-bench-heading">
-        <h2 id="atlas-w4-bench-heading">Recibos verificados en vivo Wave-4 (#3240, Mode A sellado en GB10)</h2>
-        <p class="caption">Comparativa honesta ANTES (#3160) frente a DESPUÉS (#3240) en IEEE FP32/FP64 puro (#1934, 9/9 banderas en 'ieee', 0 cuSOLVER, DS2_US_2008_GFC SHA dce5578f...81ed0f).</p>
+        <h2 id="atlas-w4-bench-heading">Mediciones reales en vivo sobre nuestra DGX Spark (NVIDIA GB10, datos previos a 2024)</h2>
+        <p class="caption">Comparativa transparente ANTES frente a DESPUÉS ejecutada en directo en la DGX Spark con precisión exacta de 32/64 bits (tope duro &lt;= 117 GiB, 0 errores numéricos).</p>
 
         <h3 class="h3 atlas-subhead">Pilar A: 35 épocas en F1..F5 y taxonomía de 45 métricas (225/225 ranuras finitas)</h3>
         <div class="table-scroll atlas-table-wrap" tabindex="0" role="region" aria-label="Resultados 35 épocas F1 a F5 Wave-4">
@@ -599,19 +599,19 @@
         </div>
 
         <details class="table-twin">
-          <summary>Observaciones honestas y límites abiertos del recibo #3240 (ncu, frexp D=64, multi-mundo)</summary>
+          <summary>Observaciones honestas y límites abiertos conocidos (transparencia total)</summary>
           <ul class="plain-list caption atlas-unresolved-list" id="atlas-w4-unresolved"></ul>
         </details>
       </section>
 
       <section class="atlas-docs" aria-labelledby="atlas-docs-heading">
-        <h2 class="h3" id="atlas-docs-heading">Dossiers e informes canónicos verificados en el repositorio</h2>
+        <h2 class="h3" id="atlas-docs-heading">Memoria unificada y documentos verificados en el repositorio</h2>
         <ul class="plain-list caption">
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier Wave-4 en español (geometría bare-metal, caza de bugs, trazado cero-sync y pruebas 35 ép / 1B / 4B)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier Wave-3 en español (35 innovaciones matemáticas, 22 invariantes demostrados, 7/10 contraejemplos cerrados + 3 en seguimiento y 13 diagramas Mermaid)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier Wave-2 en español (enciclopedia bitemporal, aislamiento cero-sync FM-8, CUDA Graphs SSL y denoising causal v2)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_master_scientific_defense_and_audit_ledger.md">Libro mayor maestro de defensa científica y auditoría V15 (§1 a §11)</a></li>
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_2datasets_encyclopedic_bible.md">Biblia enciclopédica de los 2 datasets autónomos (DS1 1926-2026 y DS2 2000-2026)</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_blackwell_fp32_kernels_report.md">auditoría PTX/SASS de los 212 + 24 cubins Triton Blackwell</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/memoria_investigacion_unificada_mars_titan.md">Memoria Unificada de Investigación (Noviembre – Diciembre 2026, sin jergas, con foco protagonista en la DGX Spark)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier detallado Ola 4 en español (geometría, caza de errores, trazado y pruebas 35 ép / 1B / 4B)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier detallado Ola 3 en español (35 innovaciones matemáticas, invariantes demostrados y 13 diagramas)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier detallado Ola 2 en español (datos bitemporales DS1/DS2, aislamiento de 9 mercados y limpieza causal)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_2datasets_encyclopedic_bible.md">Guía completa de los 2 conjuntos de datos (DS1 1926-2026 y DS2 2000-2026)</a> y <a href="https://github.com/GonxKZ/mars-titan/blob/main/reports/v15_blackwell_fp32_kernels_report.md">auditoría de código máquina de los núcleos Triton Blackwell</a></li>
         </ul>
       </section>
     </section>

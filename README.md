@@ -1,26 +1,44 @@
 # MARS-TITAN V15
 
-**Arquitectura Causal Multimodal en `IEEE-754 FP32` Estricto (`#1934`) — `5` Familias Canónicas (`F1–F5`), `2` Datasets Bitemporales Purificados (`DS1` 1926–2026 y `DS2` 2000–2026), Optimizador Triton Pure-IEEE (`sm_90`/`sm_120`/`sm_121`), Escala Blackwell `500M / 1B / 4B` Unificada vs. Discreta y Motores Bare-Metal C++20/17 (`0-ULP` `AMD EPYC` ↔ `ARM64 Grace`)**
+**Sistema Multimodal de Investigación Financiera en Precisión Exacta de 32 y 64 bits (`IEEE-754`) — `5` Familias de Modelos (`F1–F5`), `2` Conjuntos de Datos con Doble Fecha (`DS1` desde 1926 y `DS2` desde 2000), Núcleos GPU Triton Sin Truncado (`.ftz=0`), Escalado Dinámico para `DGX Spark`, `Google Cloud` y `Google Colab`, y Motor C++20 Idéntico Bit a Bit entre `x86-64` y `ARM64`**
 
-Proyecto de investigación y desarrollo de **Gonzalo García Lama** sobre memoria neuronal adaptativa, eliminación causal de ruido financiero, geometría diferencial y acotación espectral en `FP32` IEEE estricto, calibración conformal selectiva y aprendizaje por refuerzo verificable bajo garantías matemáticas formales.
+Proyecto de investigación y desarrollo de **Gonzalo García Lama** sobre memoria neuronal adaptativa, limpieza causal de ruido financiero, exactitud numérica en 32/64 bits sin atajos, calibración probabilística y aprendizaje por refuerzo verificable.
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [Dossier Wave-4 ES (12 Diagramas Mermaid)](docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md) · [Dossier Wave-3 ES (13 Diagramas)](docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md) · [Dossier Wave-2 ES (8 Diagramas)](docs/research/v15_wave2_innovations_and_architecture_dossier_es.md) · [Libro Mayor Científico (§1–§11)](docs/research/v15_master_scientific_defense_and_audit_ledger.md) · [Contribuir](CONTRIBUTING.md)
+[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**Memoria Unificada de Investigación (Sin Jergas, Foco DGX Spark)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Google Cloud / Colab (DS1/DS2 Dinámico)](scripts/launch_v15_cloud_and_colab_autosize.sh) · [Cuaderno Maestro Colab](notebooks/mars_titan_v15_colab_and_gcp_master.ipynb) · [Contribuir](CONTRIBUTING.md)
 
 ---
 
 > [!IMPORTANT]
-> **Declaración de Honestidad Científica Brutal (Estado Post-Wave-4 · `#3240`):**
-> 1. **`Mode B` (`>= 2024-01-01T00:00:00Z`) permanece `100 %` SELLADO** mediante bloqueo criptográfico unidireccional (`_v15_mode_b_tainted`, `INV-D01`, sonda Mode-B bloqueada con `HPOSealViolationError`).
-> 2. **Qué se ha ejecutado en GPU viva y qué NO todavía:** En Wave-4 se completaron las **primeras campañas reales de pila completa V15 en `NVIDIA GB10` (`sm_121`, `torch 2.14.0+cu130`, `9/9` perillas `fp32_precision="ieee"`)** estrictamente dentro de **`Mode A` (`< 2024`)**: `20`-épocas (`#3035`), cierre de perfilado `1:1` (`#3099`), `35`-épocas + `291` ensayos HPO + `1B` (`#3160`) y verificación final post-fix **`#3240`** (SHA `104b3326…`) sobre ventanas controladas de crisis (`DS2_US_2008_GFC` `max_day=14,162 < 19,723`; `DS1_US_1987_BLACK_MONDAY` `max_day=6,517 < 10,957`) más corridas vivas `500M` / `1B` / `D=5120`. Estas corridas son **certificaciones controladas de ingeniería, geometría, memoria, `nsys`/`cuobjdump` y trazabilidad**, **NO** reclamos de alfa de producción sobre el corpus completo multi-semilla `DS1`/`DS2`.
-> 3. **Física de la información y compromisos abiertos con transparencia:** Los mercados presentan un suelo irreducible de Bayes–Shannon elevado ($R^2_{\text{1d}} \approx 0.1\%\text{–}0.5\%$); los factores elevados reportados (`3.61×` a `90,397×`) son mejoras verificadas de condicionamiento numérico, contracción Jacobiana, supresión causal de ruido, kernels Triton y simuladores C++20. Se declaran dos compromisos reales de `#3240`: (i) las 12 bandas `frexp` (`#3224`) elevan lanzamientos en anchura pequeña `D=64` (`F1 237.7 s → 446.1 s`), pero aceleran **`1B_F1` un `-13.0 %` (`7,133.9 → 6,203.9 ms/paso`)** al saturar SMs; y (ii) `ncu` devolvió `ERR_NVGPUCTRPERM` por política del núcleo host (`RmProfilingAdminOnly=1`), complementado con perfiles `nsys` completos y auditoría binaria `cuobjdump --dump-sass`.
+> **Declaración de Honestidad Científica (Estado Verificado en DGX Spark · V15 Ola 5):**
+> 1. **El periodo de prueba final (`desde el 1 de enero de 2024 en adelante`) sigue `100 %` SELLADO** mediante un candado unidireccional en el código para impedir cualquier mirada al futuro.
+> 2. **Qué está demostrado en vivo en nuestra estación NVIDIA DGX Spark (`GB10`, tope estricto `<= 117,0 GiB`) y qué queda para producción:** Todas las pruebas ejecutadas en GPU (campañas de `35` y `55` épocas en las `5` familias, pruebas de resistencia a `500M`, `1.000M` y anchura `4.000M`, calibración post-entrenamiento SFT y simulador RL C++20) se han corrido estrictamente sobre **ventanas anteriores a 2024** para certificar velocidad real, exactitud matemática, estabilidad de memoria y ausencia de fallos. Los entrenamientos definitivos sobre los archivos completos **`DS1` (1926–2023)** y **`DS2` (2000–2023)** —donde el tamaño óptimo del modelo y sus hiperparámetros se calculan automáticamente a partir de cada dataset, nunca fijados a mano en `500M`/`1B`/`4B`— son el siguiente paso ya preparado para DGX, Google Cloud y Colab.
+> 3. **Realismo financiero y transparencia:** Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el `0,1 %–0,5 %` de varianza explicada). Las aceleraciones y mejoras elevadas que documentamos (`35×–42×` en el núcleo GPU de atención exacta, `106,48×` en el simulador C++20, `-64,8 %` de memoria en `1B_F5`, `-73 %` a `-94 %` de error de calibración) son mediciones directas de ingeniería, precisión numérica, velocidad y calibración.
+
+---
+
+## Protagonista: Todo lo Verificado en Directo en nuestra NVIDIA DGX Spark (`GB10`)
+
+```mermaid
+flowchart LR
+    subgraph DGX["Estación Local NVIDIA DGX Spark (GB10 · sm_121 · 121,69 GiB Unificada)"]
+        SAFE["Seguridad <= 117,0 GiB\nLectura real /proc/meminfo\n0 reinicios y 0 fallos de memoria"]
+        PREC["Exactitud Pura 32/64 bits\n30/30 binarios GPU sin .ftz\n0 B de pila · 0 derrames"]
+        TWOSUM["Núcleo Triton Suma Exacta 3-Partes\n35-42x más rápido en D=64\n18-19x en D=2048 · -94,4% lanzamientos"]
+        MEM1B["Ahorro Memoria 1.000M y 4.000M\n1B_F5: 49,1 -> 17,3 GiB (-64,8%)\n+0 B al evaluar promedios BEMA"]
+        RLCPP["Simulador RL C++20\n106,48x más rápido que Python\n16/16 mundos idénticos bit a bit"]
+        DYN["Producción Dinámica DS1 / DS2\nAutosizer automático según dataset\nListo para DGX, Cloud y Colab"]
+    end
+
+    SAFE --> PREC --> TWOSUM --> MEM1B --> RLCPP --> DYN
+```
 
 ---
 
 ## English Executive Summary
 
-**MARS-TITAN V15** is a bitemporal, strict **`IEEE-754 FP32` (`#1934`)** multimodal quantitative research stack uniting **`5` canonical model families (`F1–F5`)** over **`2` uncapped point-in-time purified datasets (`DS1` Century `1926–2026` and `DS2` Modern Multimodal `2000–2026`)** across `9` strictly isolated `FM-8` cohorts (`0.000e+00` cross-cohort bleed). Across **Waves 1–4**, the entire stack was hardened with **9-knob PyTorch `2.14.0+cu130` `fp32_precision="ieee"` guards** (`0` `BF16`/`FP16`/`FP8`/`TF32`/`complex*`/`autocast`/`cuSOLVER`), **bare-metal Triton `cubins`** (`212` Wave-2 + `144` Wave-4 + `24/24` fused optimizer `sm_90/120/121` cubins with **`PTX .ftz=0`, `STACK=0 B`, `0` spills**), **multi-architecture C++20/17 engines** (`0-ULP` parity between `AMD EPYC` and `ARM64 Grace`; `WorldStepperV3SoA` `56.42×` in `#3240`), **formal proofs across `130` modules** (`22 + 27 [PROVED]`, `10/10 CX`, `15/15 CE-01..CE-15` closed Dual `GO`, **`63` suites / `2,878` tests / `999` `@given`** in `tests/v15/`), and **live post-fix `NVIDIA GB10` verification (`#3240`, SHA `104b3326…`)** covering `35`-epoch `45`-metric `F1..F5` (Epoch-29 shock `1.74–4.21× → 0.931–1.192×`, `F5` `3.61×` faster & `5.01×` less VRAM, `0` ATen syncs), SFT (`VennAbers` ECE `-72.7%..-87.1%`, `Split-CQR+ACI` `PICP_80 -> 75.0–75.6%`), RL (`0`-sync `TC-LOO-GRPO`/`CI-KNE-League`), live DEFAULT `500M_F5`/`1B_F1` (`-13.0%`)/`1B_F5` (`-64.8%` VRAM, `0` OOM, `+0 B/p` `opt.eval()`), and unified vs. discrete **`4.0B` Blackwell certification** (`D=5120` live micro-bench). **Scientific boundary:** `Mode B` (`2024+`) stays **100% SEALED**; Wave-4 GPU runs are controlled Mode-A engineering/profiling certifications, not full-corpus production alpha claims.
+**MARS-TITAN V15** is a bitemporal, strict **`IEEE-754 FP32/FP64`** multimodal quantitative research platform uniting **`5` canonical model families (`F1–F5`)** over **`2` uncapped point-in-time purified datasets (`DS1` Century `1926–2026` and `DS2` Modern Multimodal `2000–2026`)** across `9` strictly isolated market cohorts (`0.000e+00` cross-market bleed). Across **Waves 1–5** on our local **NVIDIA DGX Spark (`GB10`, `sm_121`, hard cap `<= 117.0 GiB`)**, we certified pure IEEE arithmetic (`9/9` knobs `'ieee'`, `0` `BF16`/`FP16`/`FP8`/`TF32`/`complex*`/`cuSOLVER`), **`30/30` custom Triton GPU binaries** (`24` fused optimizer + `6` Wave-5 register-resident `FP64` 3-limb Knuth `TwoSum` attention cubins across `sm_90`/`sm_120`/`sm_121` with **`PTX .ftz=0`, `STACK=0 B`, `0` spills**, delivering **`35–42×` speedup at `D=64`** and **`18–19×` at `D=2048`**, **`-94.4%` launches**, `0.000e+00` cancellation/leakage error), **`55`-epoch (`> 50` ep)** all-family stability (`0` NaN, smooth `0.93–1.14×` cooldown transition, `+0 B` `opt.eval()`), **C++20 RL simulation** (`106.48×` faster than Python with **`16/16` `0`-bit SHA-256 parity** across `x86-64` and `ARM64`), **`64` test suites (`2,889+` tests, `1,004+` Hypothesis properties)**, and **dynamic `DS1`/`DS2` autosizing launchers** for DGX Spark, Google Cloud (`1×/2× RTX PRO 6000`, `H100`), and Google Colab (`500M`/`1B`/`4B` are stress-test envelopes only; production width/depth and hyperparameters are always computed dynamically from `DS1` or `DS2`). **Scientific boundary:** post-2024 evaluation data (`Mode B`) remains **100% SEALED**.
 
 ---
 
@@ -246,21 +264,20 @@ uv run python scripts/serve_observatory.py --port 8765
 
 ---
 
-## 6. Memorias de Investigación, Dossiers de Tribunal y Observatorio Web
+## 6. Memoria Unificada de Investigación, Lanzadores de Producción y Observatorio Web
 
-Toda la trayectoria científica —desde las hipótesis iniciales hasta los recibos GPU post-fix de Wave-4— está trazada de forma abierta y navegable:
+Toda la trayectoria científica —desde las hipótesis iniciales hasta las `55` épocas y el núcleo Triton `35–42×` de la Ola 5 en nuestra DGX Spark— está unificada en un único relato claro sin jergas:
 
-### Las `3` Memorias de Investigación (Actualizadas hasta `2026-12-09`)
-1. **[`docs/research/living-research-log.md`](docs/research/living-research-log.md)** — **Memoria Día a Día** (Capítulos 1–24, bitácora cronológica completa desde noviembre 2026 hasta los recibos GPU `#3240` del `2026-12-09`).
-2. **[`docs/research/mmarrs_experiment_memory.md`](docs/research/mmarrs_experiment_memory.md)** — **Memoria de Investigación 1 (Experimentos y Cementerio de Errores)** (resultados pareados, ablaciones, campañas `20`-ep/`35`-ep/`500M`/`1B`/`4B`, SFT/RL y causas raíz selladas).
-3. **[`docs/research/memoria_investigacion_2_v15_beyond_sota.md`](docs/research/memoria_investigacion_2_v15_beyond_sota.md)** — **Memoria de Investigación 2 (V15 Beyond-SOTA, `§§1–22`)** (especificación *clean-room* `§§1–21`, dictámenes Codex Astra Pass #1–#5 y cierre del bucle `§22` con la implementación verificada Waves 1–4).
+### Memoria Maestra Unificada (Actualizada a `2026-12-09`, Mostrada en GitHub Pages)
+1. **[`docs/research/memoria_investigacion_unificada_mars_titan.md`](docs/research/memoria_investigacion_unificada_mars_titan.md)** — **Memoria Unificada de Investigación (Noviembre – Diciembre 2026)** en español llano con glosario, capítulo protagonista sobre nuestra **NVIDIA DGX Spark (`GB10`)**, crónica completa de exploraciones, hipótesis `H1–H5`, descartes honestos y resultados verificados Olas 1–5.
+2. **[Observatorio Interactivo en GitHub Pages (`https://gonxkz.github.io/mars-titan/`)](https://gonxkz.github.io/mars-titan/)** — Pestaña **`Memoria I+D`** unificada + Atlas interactivo, telemetría y explorador Blackwell servidos estáticamente desde [`site/`](site/README.md).
+3. **Lanzadores de Producción con Dimensionado Dinámico `DS1` / `DS2` (DGX Spark, Google Cloud y Google Colab):**
+   - [`scripts/launch_v15_cloud_and_colab_autosize.sh`](scripts/launch_v15_cloud_and_colab_autosize.sh) — Lanzador unificado (`--dataset ds1|ds2`, `--hardware dgx_gb10|1x_rtx_pro_6000|2x_rtx_pro_6000_192g|h100_80g`) que calcula automáticamente el tamaño e hiperparámetros óptimos a partir del conjunto de datos completo elegido.
+   - [`notebooks/mars_titan_v15_colab_and_gcp_master.ipynb`](notebooks/mars_titan_v15_colab_and_gcp_master.ipynb) — Cuaderno maestro para Google Colab / Workbench que restaura el paquete verificado con `SHA-256` desde Google Drive (`gdrive2:mars-titan-v15/`) y ejecuta la puerta de verificación y el entrenamiento dinámico.
 
-### Dossiers de Tribunal en Español y Libro Mayor de Auditoría
-4. **[`docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md`](docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md)** — **Dossier Maestro Wave-4 en Español (`12` Diagramas Mermaid)** (geometría bare-metal, caza de bugs, `15/15` pruebas formales `CE-01..CE-15`, `35`-épocas `45`-métricas, `500M/1B/4B` Blackwell unificada vs. discreta, Triton pure-IEEE y recibos `#3240`).
-5. **[`docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md`](docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md)** — **Dossier Wave-3 en Español (`13` Diagramas Mermaid)** (`35` innovaciones `arXiv 2024–2026` y `32` proposiciones formales).
-6. **[`docs/research/v15_wave2_innovations_and_architecture_dossier_es.md`](docs/research/v15_wave2_innovations_and_architecture_dossier_es.md)** — **Dossier Wave-2 en Español (`8` Diagramas Mermaid)** (`6` pilares: enciclopedia bitemporal, `FM-8`, C++20/SSRF RFC 3490, `212` cubins, CUDA Graphs `SSL` y denoising causal v2).
-7. **[`docs/research/v15_master_scientific_defense_and_audit_ledger.md`](docs/research/v15_master_scientific_defense_and_audit_ledger.md)** — **Libro Mayor de Defensa Científica y Auditoría (`§1–§11`)** (trazabilidad SHA-256, cierres Waves 1–4 y trampas permanentes de plataforma).
-8. **[Observatorio Interactivo en GitHub Pages (`https://gonxkz.github.io/mars-titan/`)](https://gonxkz.github.io/mars-titan/)** — Atlas visual interactivo, telemetría y memorias servidas estáticamente desde [`site/`](site/README.md).
+### Archivo Histórico y Dossiers Técnicos Detallados
+- Archivo histórico original conservado íntegro: [`docs/research/living-research-log.md`](docs/research/living-research-log.md) · [`docs/research/mmarrs_experiment_memory.md`](docs/research/mmarrs_experiment_memory.md) · [`docs/research/memoria_investigacion_2_v15_beyond_sota.md`](docs/research/memoria_investigacion_2_v15_beyond_sota.md)
+- Dossiers técnicos por ola: [`v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md`](docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md) · [`v15_wave3_architectural_innovations_and_invariants_dossier_es.md`](docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md) · [`v15_wave2_innovations_and_architecture_dossier_es.md`](docs/research/v15_wave2_innovations_and_architecture_dossier_es.md) · [`v15_master_scientific_defense_and_audit_ledger.md`](docs/research/v15_master_scientific_defense_and_audit_ledger.md)
 
 ### Informes Técnicos y Pruebas Formales de Soporte
 - [`docs/research/v15_formal_invariants_and_property_proofs.md`](docs/research/v15_formal_invariants_and_property_proofs.md) · [`reports/v15_commit3_formal_invariants_and_counterexamples.md`](reports/v15_commit3_formal_invariants_and_counterexamples.md)

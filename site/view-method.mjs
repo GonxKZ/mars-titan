@@ -295,7 +295,7 @@ function renderV15StackDetail() {
         el("p", { text: node.before }),
       ]),
       el("div", { className: "stack-compare-col is-after" }, [
-        el("h4", { className: "stack-col-label", text: "DESPUÉS (verificado Wave-4 #3240)" }),
+        el("h4", { className: "stack-col-label", text: "DESPUÉS (verificado en directo en DGX Spark)" }),
         el("p", { text: node.after }),
       ]),
     ]),
@@ -421,7 +421,7 @@ function renderBlackwellExplorer({ immediate = false } = {}) {
     if (result.blueprint.liveReceipt) {
       receiptEl.hidden = false;
       receiptEl.replaceChildren(
-        el("strong", { text: "Recibo medido #3240: " }),
+        el("strong", { text: "Medición real en DGX Spark: " }),
         document.createTextNode(result.blueprint.liveReceipt)
       );
     } else {

@@ -559,12 +559,13 @@ td.missing { color: var(--ink-3); font-style: italic; }
 .research-toc-meta { font-size: 11.5px; color: var(--ink-3); }
 
 .research-main { min-width: 0; display: grid; gap: 18px; }
-.research-doc-meta { border-bottom: 1px solid var(--rule); padding-bottom: 16px; display: grid; gap: 12px; }
-.research-doc-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; }
-.research-doc-head h2 { max-width: 44ch; }
+.research-doc-meta { border-bottom: 1px solid var(--rule); padding-bottom: 16px; display: grid; gap: 12px; min-width: 0; }
+.research-doc-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; min-width: 0; }
+.research-doc-head > div { min-width: 0; max-width: 100%; }
+.research-doc-head h2 { max-width: 44ch; overflow-wrap: anywhere; }
 .research-doc-head .caption { margin-top: 4px; }
-.research-doc-stats { display: grid; gap: 3px; text-align: right; color: var(--ink-3); }
-.research-doc-intro { font-size: 14px; color: var(--ink-2); max-width: 72ch; display: grid; gap: 8px; }
+.research-doc-stats { display: grid; gap: 3px; text-align: right; color: var(--ink-3); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.research-doc-intro { font-size: 14px; color: var(--ink-2); max-width: 72ch; display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .research-doc-intro blockquote { margin: 0; }
 
 .research-stream { display: grid; gap: 14px; min-width: 0; }
@@ -670,8 +671,8 @@ td.missing { color: var(--ink-3); font-style: italic; }
   .scrubber-track { margin-inline: 28px; height: 54px; }
   .scrubber-tick .scrubber-tick-label { display: none; }
   .scrubber-tick[data-milestone-index="0"] .scrubber-tick-label,
-  .scrubber-tick[data-milestone-index="6"] .scrubber-tick-label,
-  .scrubber-tick[data-milestone-index="12"] .scrubber-tick-label { display: block; max-width: 68px; font-size: 10px; }
+  .scrubber-tick[data-milestone-index="4"] .scrubber-tick-label,
+  .scrubber-tick[data-milestone-index="8"] .scrubber-tick-label { display: block; max-width: 68px; font-size: 10px; }
   .research-card-toggle { padding: 12px 14px 6px; }
   .research-card-summary { padding: 0 14px 12px 38px; }
   .research-card-body { padding: 8px 14px 16px 14px; font-size: 14.5px; }
