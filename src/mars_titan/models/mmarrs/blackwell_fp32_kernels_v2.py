@@ -674,8 +674,8 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         BLOCK_V: tl.constexpr,
     ):
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
 
         b_idx = (pid_bh // n_heads).to(tl.int64)
         h_idx = (pid_bh % n_heads).to(tl.int64)
@@ -693,7 +693,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         s_stride_b = (i64 + n_heads) * key_dim * val_dim
         s_stride_h = (i64 + key_dim) * val_dim
         s_base = b_idx * s_stride_b + h_idx * s_stride_h
-        kv_offs = k_offs[:, None] * val_dim + v_offs[None, :]
+        kv_offs = k_offs.to(tl.int64)[:, None] * val_dim + v_offs[None, :]
 
         if HAS_INIT:
             s_val = tl.load(s0_ptr + s_base + kv_offs, mask=mask_kv, other=0.0).to(ACC_DTYPE)
@@ -818,10 +818,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         BLOCK_V: tl.constexpr,
     ):
         ACC_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
 
-        pid_v64 = pid_v.to(tl.int64)
+        pid_v64 = pid_v
         b_idx = (pid_bh // n_heads).to(tl.int64)
         h_idx = (pid_bh % n_heads).to(tl.int64)
 
@@ -838,7 +838,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         s_stride_b = (i64 + n_heads) * key_dim * val_dim
         s_stride_h = (i64 + key_dim) * val_dim
         s_base = b_idx * s_stride_b + h_idx * s_stride_h
-        kv_offs = k_offs[:, None] * val_dim + v_offs[None, :]
+        kv_offs = k_offs.to(tl.int64)[:, None] * val_dim + v_offs[None, :]
 
         if HAS_DS_FINAL:
             g_val = tl.load(ds_final_ptr + s_base + kv_offs, mask=mask_kv, other=0.0).to(ACC_DTYPE)
@@ -9876,7 +9876,7 @@ if _HAS_TRITON:
         SAVE_BWD: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         if row >= n_rows:
             return
         offs = tl.arange(0, BLOCK_D)
@@ -9936,7 +9936,7 @@ if _HAS_TRITON:
         HAS_DH_EXT: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         if row >= n_rows:
             return
         offs = tl.arange(0, BLOCK_D)
@@ -10529,7 +10529,7 @@ if _HAS_TRITON:
         eps,
         BLOCK_N: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
         mask = offs < n_elems
 
@@ -10573,7 +10573,7 @@ if _HAS_TRITON:
         HAS_WD: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
         mask = offs < n_elems
 

@@ -76,6 +76,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum, StrEnum
@@ -223,6 +224,22 @@ finally:
 
 __all__ = [
     "ALLOWED_SLOT_IDS",
+    "BIT_ERATAG_ALL_ABSENT",
+    "BIT_ERATAG_INVALID",
+    "BIT_FAMO_ROLLBACK",
+    "BIT_FM8_ALL_PAD",
+    "BIT_FM8_ILLEGAL",
+    "BIT_GRAD_SPIKE",
+    "BIT_MODE_A_SEAL_OR_OVF",
+    "BIT_NAN_ALPHA",
+    "BIT_NAN_GRAD",
+    "BIT_NAN_LOSS",
+    "BIT_NAN_QUANTILE",
+    "BIT_PRECISION_1934",
+    "BIT_QUANTILE_CROSSING",
+    "BIT_SO2_ORTHO_DRIFT",
+    "BIT_STEP_REJECTED",
+    "BIT_WAVE3_NUMERICAL",
     "CANONICAL_10_HORIZONS",
     "CANONICAL_12_HORIZON_CODES",
     "CANONICAL_19Q_TAUS",
@@ -283,6 +300,8 @@ __all__ = [
     "TraceSummaryAggregator",
     "TriggerCode",
     "UncertaintyCalibrationObserver",
+    "V15TraceHubConfig",
+    "V15ZeroSyncTraceHub",
     "assert_canonical_family_id",
     "assert_module_params_fp32",
     "assert_strict_ieee_fp32_runtime",
@@ -293,13 +312,16 @@ __all__ = [
     "coerce_rung_id",
     "coerce_trace_mode",
     "compute_param_grad_digest",
+    "decode_v15_trace_fault_bits",
     "encode_fm8_partition_id",
     "enforce_strict_ieee_fp32",
+    "get_active_v15_trace_hub",
     "guard_fp32_forward_backward",
     "parse_utc_ts_ns",
     "read_process_memory_bytes",
     "redact_secrets",
     "snapshot_precision_policy_1934",
+    "v15_trace_hub_context",
     "validate_data_source",
     "validate_fm8_bucket",
     "validate_horizon_code",
@@ -507,6 +529,9 @@ class TriggerCode(StrEnum):
     SO2_DRIFT = "SO2_DRIFT"
     CALQL_SAFETY_BREACH = "CALQL_SAFETY_BREACH"
     REWARD_HACK_SENTINEL = "REWARD_HACK_SENTINEL"
+    # StrEnum alias onto sealed 10-code set so len(TriggerCode) == 10 remains invariant while
+    # exposing TriggerCode.FM8_ISOLATION_BREACH for V15ZeroSyncTraceHub fault-bit dispatch.
+    FM8_ISOLATION_BREACH = "MODE_B_LEAK"
 
 
 class SecurityViolationError(ValueError):
@@ -6966,7 +6991,7 @@ class StepTelemetryCollector:
             try:
                 metrics: dict[str, Any] = dict(item.extra_scalars)
                 if item.keys:
-                    vals = item.cpu_buffer.tolist()
+                    vals = item.cpu_buffer.detach().numpy().tolist()
                     for k, v in zip(item.keys, vals, strict=True):
                         metrics[k] = float(v)
 
@@ -7381,3 +7406,653 @@ class TraceSummaryAggregator:
             total_events_emitted=agg._entry_count,
             truncated=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave-4 Opt-In Zero-Host-Sync Observability Tracing Hub (#2904 §2.3)
+# ---------------------------------------------------------------------------
+
+BIT_NAN_LOSS: int = 0x0001
+BIT_NAN_GRAD: int = 0x0002
+BIT_GRAD_SPIKE: int = 0x0004
+BIT_STEP_REJECTED: int = 0x0008
+BIT_NAN_ALPHA: int = 0x0010
+BIT_NAN_QUANTILE: int = 0x0020
+BIT_FM8_ILLEGAL: int = 0x0040
+BIT_FM8_ALL_PAD: int = 0x0080
+BIT_ERATAG_INVALID: int = 0x0100
+BIT_ERATAG_ALL_ABSENT: int = 0x0200
+BIT_MODE_A_SEAL_OR_OVF: int = 0x0400
+BIT_FAMO_ROLLBACK: int = 0x0800
+BIT_WAVE3_NUMERICAL: int = 0x1000
+BIT_QUANTILE_CROSSING: int = 0x2000
+BIT_SO2_ORTHO_DRIFT: int = 0x4000
+BIT_PRECISION_1934: int = 0x8000
+
+_FAULT_BIT_SPECS: tuple[tuple[int, str, TriggerCode | None], ...] = (
+    (BIT_NAN_LOSS, "BIT_NAN_LOSS", TriggerCode.NAN_OR_INF),
+    (BIT_NAN_GRAD, "BIT_NAN_GRAD", TriggerCode.NAN_OR_INF),
+    (BIT_GRAD_SPIKE, "BIT_GRAD_SPIKE", TriggerCode.GRAD_EXPLOSION),
+    (BIT_STEP_REJECTED, "BIT_STEP_REJECTED", None),
+    (BIT_NAN_ALPHA, "BIT_NAN_ALPHA", TriggerCode.NAN_OR_INF),
+    (BIT_NAN_QUANTILE, "BIT_NAN_QUANTILE", TriggerCode.NAN_OR_INF),
+    (BIT_FM8_ILLEGAL, "BIT_FM8_ILLEGAL", TriggerCode.FM8_ISOLATION_BREACH),
+    (BIT_FM8_ALL_PAD, "BIT_FM8_ALL_PAD", None),
+    (BIT_ERATAG_INVALID, "BIT_ERATAG_INVALID", None),
+    (BIT_ERATAG_ALL_ABSENT, "BIT_ERATAG_ALL_ABSENT", None),
+    (BIT_MODE_A_SEAL_OR_OVF, "BIT_MODE_A_SEAL_OR_OVF", TriggerCode.MODE_B_LEAK),
+    (BIT_FAMO_ROLLBACK, "BIT_FAMO_ROLLBACK", None),
+    (BIT_WAVE3_NUMERICAL, "BIT_WAVE3_NUMERICAL", TriggerCode.NAN_OR_INF),
+    (BIT_QUANTILE_CROSSING, "BIT_QUANTILE_CROSSING", TriggerCode.QUANTILE_CROSSING),
+    (BIT_SO2_ORTHO_DRIFT, "BIT_SO2_ORTHO_DRIFT", TriggerCode.SO2_DRIFT),
+    (BIT_PRECISION_1934, "BIT_PRECISION_1934", TriggerCode.PRECISION_BREACH_1934),
+)
+
+_TRACE_HUB_PHASE_ALIASES: dict[str, str] = {
+    "data": "data",
+    "h2d": "data",
+    "fwd": "fwd",
+    "forward": "fwd",
+    "loss": "fwd",
+    "bwd": "bwd",
+    "backward": "bwd",
+    "opt": "opt",
+    "step": "opt",
+    "optimizer": "opt",
+    "telemetry": "telemetry",
+}
+
+
+def decode_v15_trace_fault_bits(bits: int) -> list[str]:
+    """Decode a 16-bit ``V15ZeroSyncTraceHub`` fault bitmask into canonical flag names."""
+    bits_i = _require_strict_int(bits, "bits", min_value=0)
+    return [name for mask, name, _trig in _FAULT_BIT_SPECS if (bits_i & mask) != 0]
+
+
+@dataclass(frozen=True)
+class V15TraceHubConfig:
+    """Opt-in configuration for ``V15ZeroSyncTraceHub`` (``enabled=False`` => 0.000e+00 no-op)."""
+
+    enabled: bool = False
+    run_id: str = "v15_trace_hub"
+    rung: RungId | str = RungId.RUNG1
+    ledger_path: Path | str | None = None
+    allowed_root: Path | str | None = None
+    snapshot_dir: Path | str | None = None
+    family: str = "F1"
+    mode: TraceMode | DataMode | str = TraceMode.MODE_A_DEV
+    slot_id: int = 0
+    max_parallel: int = 1
+    flush_every: int = 16
+    grad_spike_threshold: float = 1e4
+    strict_circuit_breaker: bool = False
+    check_runtime_1934: bool = True
+
+    def __post_init__(self) -> None:
+        _require_strict_bool(self.enabled, "enabled")
+        if type(self.run_id) is not str or not self.run_id.strip():
+            raise ValueError("run_id must be a non-empty str")
+        object.__setattr__(self, "rung", coerce_rung_id(self.rung))
+        object.__setattr__(self, "mode", coerce_trace_mode(self.mode))
+        assert_canonical_family_id(self.family)
+        sid, mp = validate_slot_policy(self.slot_id, self.max_parallel)
+        object.__setattr__(self, "slot_id", sid)
+        object.__setattr__(self, "max_parallel", mp)
+        _require_strict_int(self.flush_every, "flush_every", min_value=1)
+        _require_strict_float(self.grad_spike_threshold, "grad_spike_threshold", min_value=0.0)
+        _require_strict_bool(self.strict_circuit_breaker, "strict_circuit_breaker")
+        _require_strict_bool(self.check_runtime_1934, "check_runtime_1934")
+
+
+class V15ZeroSyncTraceHub:
+    """Zero-host-sync tracing hub bridging trainer, families, and Tier-B into V15 observability.
+
+    Contract (#2904 §2.3):
+      - ``enabled=False``: exact bit-for-bit no-op (``0.000e+00`` drift, ``0`` RNG advances,
+        ``0`` tensor allocations, ``0`` file opens).
+      - ``enabled=True``: accumulates 16-bit on-device ``int64`` fault bitmasks and ``[128]``
+        ``FM-8`` / ``[3]`` ``EraTag`` ``scatter_add_`` counters with ``0`` inner-loop host syncs,
+        draining at ``flush_every`` / epoch boundaries into ``StepTelemetryCollector``,
+        ``HashChainedTraceLedger``, and ``AnomalyCircuitBreaker``.
+    """
+
+    def __init__(
+        self,
+        config: V15TraceHubConfig | None = None,
+        *,
+        ledger: HashChainedTraceLedger | None = None,
+        breaker: AnomalyCircuitBreaker | None = None,
+        device: torch.device | str | None = None,
+    ) -> None:
+        self.config = config if config is not None else V15TraceHubConfig()
+        if not isinstance(self.config, V15TraceHubConfig):
+            raise TypeError(
+                f"config must be V15TraceHubConfig or None, got {type(self.config).__name__}"
+            )
+        self.enabled: bool = self.config.enabled
+        self.device: torch.device | None = torch.device(device) if device is not None else None
+        self.ledger: HashChainedTraceLedger | None = None
+        self.breaker: AnomalyCircuitBreaker | None = None
+        self.collector: StepTelemetryCollector | None = None
+        self._single_zero_monitor: SingleZeroWakeUpMonitor | None = None
+        self._buf_dev: torch.device | None = None
+        self._step_fault_bits_i64: Tensor | None = None
+        self._cum_fault_bits_i64: Tensor | None = None
+        self._rejected_steps_i64: Tensor | None = None
+        self._fm8_counts_i64: Tensor | None = None
+        self._fm8_pad_i64: Tensor | None = None
+        self._fm8_illegal_i64: Tensor | None = None
+        self._era_counts_i64: Tensor | None = None
+        self._era_invalid_i64: Tensor | None = None
+        self._legal_fm8_lut_bool: Tensor | None = None
+        self._last_step_seen: int = 0
+        self._flushed_hub_records: list[dict[str, Any]] = []
+
+        if not self.enabled:
+            return
+
+        if ledger is not None:
+            self.ledger = ledger
+        else:
+            self.ledger = HashChainedTraceLedger(
+                TraceLedgerConfig(
+                    run_id=self.config.run_id,
+                    rung=self.config.rung,
+                    mode=self.config.mode,
+                    slot_id=self.config.slot_id,
+                    max_parallel=self.config.max_parallel,
+                    path=self.config.ledger_path,
+                    allowed_root=self.config.allowed_root,
+                )
+            )
+        if breaker is not None:
+            self.breaker = breaker
+        else:
+            self.breaker = AnomalyCircuitBreaker(
+                CircuitBreakerConfig(
+                    strict_raise=self.config.strict_circuit_breaker,
+                    snapshot_dir=self.config.snapshot_dir,
+                    allowed_root=self.config.allowed_root,
+                    slot_id=self.config.slot_id,
+                    max_parallel=self.config.max_parallel,
+                ),
+                ledger=self.ledger,
+            )
+        # StepTelemetryCollector stages device scalars asynchronously; #1934 check runs once at
+        # hub init + once per flush() (never walking all parameters every inner step).
+        self.collector = StepTelemetryCollector(
+            StepTelemetryConfig(
+                enabled=True,
+                collect_every=1,
+                flush_every=self.config.flush_every,
+                slot_id=self.config.slot_id,
+                max_parallel=self.config.max_parallel,
+                default_family=self.config.family,
+                check_runtime_1934=False,
+                grad_explosion_threshold=1e300,
+                include_hardware_on_flush=True,
+            ),
+            ledger=self.ledger,
+            breaker=None,
+            device=self.device,
+        )
+        if self.device is not None:
+            self._ensure_device_buffers(self.device)
+        if self.config.check_runtime_1934:
+            self._check_1934_policy(step=0)
+
+    def _ensure_device_buffers(self, dev: torch.device) -> None:
+        if self._buf_dev == dev and self._step_fault_bits_i64 is not None:
+            return
+        with torch.no_grad():
+            lut = torch.zeros((128,), dtype=torch.bool, device=dev)
+            for pid in LEGAL_FM8_PARTITION_IDS:
+                lut[int(pid)] = True
+            if self._buf_dev is None or self._step_fault_bits_i64 is None:
+                self._step_fault_bits_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+                self._cum_fault_bits_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+                self._rejected_steps_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+                self._fm8_counts_i64 = torch.zeros((128,), dtype=torch.int64, device=dev)
+                self._fm8_pad_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+                self._fm8_illegal_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+                self._era_counts_i64 = torch.zeros((3,), dtype=torch.int64, device=dev)
+                self._era_invalid_i64 = torch.zeros((), dtype=torch.int64, device=dev)
+            else:
+                if (
+                    self._cum_fault_bits_i64 is None
+                    or self._rejected_steps_i64 is None
+                    or self._fm8_counts_i64 is None
+                    or self._fm8_pad_i64 is None
+                    or self._fm8_illegal_i64 is None
+                    or self._era_counts_i64 is None
+                    or self._era_invalid_i64 is None
+                ):
+                    raise RuntimeError("V15ZeroSyncTraceHub internal buffer invariant violated")
+                self._step_fault_bits_i64 = self._step_fault_bits_i64.to(device=dev)
+                self._cum_fault_bits_i64 = self._cum_fault_bits_i64.to(device=dev)
+                self._rejected_steps_i64 = self._rejected_steps_i64.to(device=dev)
+                self._fm8_counts_i64 = self._fm8_counts_i64.to(device=dev)
+                self._fm8_pad_i64 = self._fm8_pad_i64.to(device=dev)
+                self._fm8_illegal_i64 = self._fm8_illegal_i64.to(device=dev)
+                self._era_counts_i64 = self._era_counts_i64.to(device=dev)
+                self._era_invalid_i64 = self._era_invalid_i64.to(device=dev)
+            self._legal_fm8_lut_bool = lut
+            self._buf_dev = dev
+
+    def _check_1934_policy(self, *, step: int, module: nn.Module | None = None) -> bool:
+        if not self.enabled or not self.config.check_runtime_1934:
+            return True
+        rt_dev = self._buf_dev if self._buf_dev is not None else self.device
+        try:
+            assert_strict_ieee_fp32_runtime(rt_dev)
+            if module is not None:
+                assert_module_params_fp32(module, check_grads=True, check_floating_buffers=True)
+            return True
+        except PrecisionBreach1934Error as exc:
+            if self._cum_fault_bits_i64 is not None:
+                with torch.no_grad():
+                    self._cum_fault_bits_i64.bitwise_or_(BIT_PRECISION_1934)
+            if self.breaker is not None:
+                self.breaker.trip(
+                    trigger_code=TriggerCode.PRECISION_BREACH_1934,
+                    offending_module=(
+                        type(module).__name__
+                        if module is not None
+                        else f"trace_hub.{self.config.family}"
+                    ),
+                    step=step,
+                    reason=str(exc),
+                    family=self.config.family,
+                    module=module,
+                    device=rt_dev,
+                )
+                return False
+            raise
+
+    def phase(
+        self, name: str, *, is_cuda: bool | None = None
+    ) -> _NoOpContextManager | _CpuPhaseTimer | _CudaPhaseTimer:
+        """Time a step phase when enabled; returns singleton ``_NOOP_CTX`` when disabled."""
+        if not self.enabled or self.collector is None:
+            return _NOOP_CTX
+        if type(name) is not str or name not in _TRACE_HUB_PHASE_ALIASES:
+            raise ValueError(
+                f"Unknown phase {name!r}; expected one of {tuple(_TRACE_HUB_PHASE_ALIASES)}"
+            )
+        return self.collector.phase_timer(_TRACE_HUB_PHASE_ALIASES[name], is_cuda=is_cuda)
+
+    def register_single_zero_param(
+        self, name: str, param: Tensor, *, family: str | None = None
+    ) -> None:
+        """Register a ``Single-Zero`` ``W_out = 0`` parameter for epoch wake-up verification."""
+        if not self.enabled:
+            return
+        if self._single_zero_monitor is None:
+            self._single_zero_monitor = SingleZeroWakeUpMonitor(
+                max_silent_steps=3, breaker=self.breaker
+            )
+        fam = self.config.family if family is None else family
+        self._single_zero_monitor.register(name, param, family=fam)
+
+    @torch.no_grad()
+    def record_fault_bit_nosync(self, mask: int, condition_t: Tensor) -> None:
+        """Pure on-device fault-bit latch (``0`` ``.item()`` / host syncs)."""
+        if not self.enabled:
+            return
+        mask_i = _require_strict_int(mask, "mask", min_value=1, max_value=0xFFFF)
+        if not isinstance(condition_t, Tensor):
+            raise TypeError(f"condition_t must be a torch.Tensor, got {type(condition_t).__name__}")
+        self._ensure_device_buffers(condition_t.device)
+        if self._step_fault_bits_i64 is None or self._cum_fault_bits_i64 is None:
+            raise RuntimeError("V15ZeroSyncTraceHub device fault buffers not initialized")
+        cond_b = condition_t.any() if condition_t.dtype == torch.bool else (condition_t != 0).any()
+        bit_v = cond_b.to(dtype=torch.int64) * mask_i
+        self._step_fault_bits_i64.bitwise_or_(bit_v)
+        self._cum_fault_bits_i64.bitwise_or_(bit_v)
+
+    @torch.no_grad()
+    def record_fm8_and_era_nosync(
+        self,
+        fm8_ids: Tensor | None = None,
+        era_tags: Tensor | None = None,
+    ) -> None:
+        """Pure on-device ``scatter_add_`` into ``[128]`` ``FM-8`` & ``[3]`` ``EraTag`` counters."""
+        if not self.enabled:
+            return
+        ref_t = fm8_ids if isinstance(fm8_ids, Tensor) else era_tags
+        if not isinstance(ref_t, Tensor):
+            return
+        self._ensure_device_buffers(ref_t.device)
+        if (
+            self._fm8_counts_i64 is None
+            or self._fm8_pad_i64 is None
+            or self._fm8_illegal_i64 is None
+            or self._era_counts_i64 is None
+            or self._era_invalid_i64 is None
+            or self._legal_fm8_lut_bool is None
+        ):
+            raise RuntimeError("V15ZeroSyncTraceHub counter buffers not initialized")
+
+        if fm8_ids is not None:
+            if not isinstance(fm8_ids, Tensor):
+                raise TypeError(f"fm8_ids must be Tensor or None, got {type(fm8_ids).__name__}")
+            if fm8_ids.is_floating_point() or fm8_ids.is_complex() or fm8_ids.dtype == torch.bool:
+                raise TypeError(f"fm8_ids must be integer Tensor, got {fm8_ids.dtype}")
+            p = fm8_ids.to(device=self._buf_dev, dtype=torch.int64).reshape(-1)
+            if p.numel() > 0:
+                is_pad = p == -1
+                in_128 = (p >= 0) & (p < 128)
+                p_clamped = torch.where(in_128, p, torch.zeros_like(p))
+                is_legal = in_128 & self._legal_fm8_lut_bool[p_clamped]
+                is_illegal = (~is_pad) & (~is_legal)
+                self._fm8_counts_i64.scatter_add_(0, p_clamped, is_legal.to(dtype=torch.int64))
+                self._fm8_pad_i64.add_(is_pad.sum(dtype=torch.int64))
+                self._fm8_illegal_i64.add_(is_illegal.sum(dtype=torch.int64))
+                self.record_fault_bit_nosync(BIT_FM8_ILLEGAL, is_illegal)
+                self.record_fault_bit_nosync(BIT_FM8_ALL_PAD, ~is_legal.any())
+
+        if era_tags is not None:
+            if not isinstance(era_tags, Tensor):
+                raise TypeError(f"era_tags must be Tensor or None, got {type(era_tags).__name__}")
+            if (
+                era_tags.is_floating_point()
+                or era_tags.is_complex()
+                or era_tags.dtype == torch.bool
+            ):
+                raise TypeError(f"era_tags must be integer Tensor, got {era_tags.dtype}")
+            e = era_tags.to(device=self._buf_dev, dtype=torch.int64).reshape(-1)
+            if e.numel() > 0:
+                is_valid = (e >= -1) & (e <= 1)
+                is_invalid = ~is_valid
+                e_idx = torch.where(is_valid, e + 1, torch.zeros_like(e))
+                self._era_counts_i64.scatter_add_(0, e_idx, is_valid.to(dtype=torch.int64))
+                self._era_invalid_i64.add_(is_invalid.sum(dtype=torch.int64))
+                self.record_fault_bit_nosync(BIT_ERATAG_INVALID, is_invalid)
+                self.record_fault_bit_nosync(BIT_ERATAG_ALL_ABSENT, ~((e >= 0) & is_valid).any())
+
+    @torch.no_grad()
+    def commit_step_nosync(
+        self,
+        *,
+        step: int,
+        loss_ok: Tensor,
+        gn_f: Tensor,
+        ok_step_b: Tensor,
+        loss_val: Tensor | None = None,
+        extra_device_scalars: Mapping[str, Tensor] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Stage step metrics + 16-bit fault mask into ``StepTelemetryCollector`` (0 syncs)."""
+        if not self.enabled or self.collector is None:
+            return None
+        step_i = _require_strict_int(step, "step", min_value=0)
+        for nm, t_arg in (("loss_ok", loss_ok), ("gn_f", gn_f), ("ok_step_b", ok_step_b)):
+            if not isinstance(t_arg, Tensor):
+                raise TypeError(f"{nm} must be a torch.Tensor, got {type(t_arg).__name__}")
+        dev = gn_f.device
+        self._ensure_device_buffers(dev)
+        if self._step_fault_bits_i64 is None or self._rejected_steps_i64 is None:
+            raise RuntimeError("V15ZeroSyncTraceHub step buffers not initialized")
+
+        loss_ok_b = (
+            loss_ok.reshape(())
+            if loss_ok.dtype == torch.bool
+            else (loss_ok.to(device=dev) != 0).reshape(())
+        ).to(device=dev)
+        ok_b = (
+            ok_step_b.reshape(())
+            if ok_step_b.dtype == torch.bool
+            else (ok_step_b.to(device=dev) != 0).reshape(())
+        ).to(device=dev)
+        gn_64 = gn_f.detach().reshape(()).to(device=dev, dtype=torch.float64)
+        gn_fin = torch.isfinite(gn_64)
+
+        self.record_fault_bit_nosync(BIT_NAN_LOSS, ~loss_ok_b)
+        self.record_fault_bit_nosync(BIT_NAN_GRAD, ~gn_fin)
+        self.record_fault_bit_nosync(
+            BIT_GRAD_SPIKE, gn_fin & (gn_64 > float(self.config.grad_spike_threshold))
+        )
+        self.record_fault_bit_nosync(BIT_STEP_REJECTED, ~ok_b)
+
+        rej_inc = (~ok_b).to(dtype=torch.int64)
+        self._rejected_steps_i64.add_(rej_inc)
+        self._last_step_seen = step_i
+
+        staged: dict[str, Tensor] = {
+            "fault_bits": self._step_fault_bits_i64.to(dtype=torch.float64),
+            "step_rejected": rej_inc.to(dtype=torch.float64),
+            "rejected_steps_cum": self._rejected_steps_i64.to(dtype=torch.float64),
+            "loss_ok": loss_ok_b.to(dtype=torch.float64),
+            "grad_l2_norm": torch.where(gn_fin, gn_64, torch.zeros_like(gn_64)),
+        }
+        if loss_val is not None:
+            if not isinstance(loss_val, Tensor):
+                raise TypeError(f"loss_val must be Tensor or None, got {type(loss_val).__name__}")
+            lv_64 = loss_val.detach().reshape(()).to(device=dev, dtype=torch.float64)
+            lv_fin = torch.isfinite(lv_64)
+            self.record_fault_bit_nosync(BIT_NAN_LOSS, ~lv_fin)
+            staged["fault_bits"] = self._step_fault_bits_i64.to(dtype=torch.float64)
+            staged["loss"] = torch.where(lv_fin, lv_64, torch.zeros_like(lv_64))
+        if extra_device_scalars is not None:
+            for k, v in extra_device_scalars.items():
+                if not isinstance(v, Tensor):
+                    raise TypeError(
+                        f"extra_device_scalars[{k!r}] must be Tensor, got {type(v).__name__}"
+                    )
+                v64 = v.detach().reshape(()).to(device=dev, dtype=torch.float64)
+                staged[str(k)] = torch.where(torch.isfinite(v64), v64, torch.zeros_like(v64))
+
+        # Stage asynchronously into pinned ring without flushing yet so we reset _step_fault_bits
+        # cleanly on-device and dispatch breaker triggers from exact 16-bit fault codes on flush().
+        _ = self.collector.record_step(
+            step=step_i,
+            tensor_scalars=staged,
+            family=self.config.family,
+            force_collect=True,
+            force_flush=False,
+        )
+        self._step_fault_bits_i64.zero_()
+
+        if self.collector.pending_count >= self.config.flush_every:
+            return self.flush()
+        return None
+
+    def flush(self, *, fsync_ledger: bool = False) -> list[dict[str, Any]]:
+        """Drain pending staged steps, run #1934 check once, and dispatch breaker fault bits."""
+        if not self.enabled or self.collector is None:
+            return []
+        self._check_1934_policy(step=self._last_step_seen)
+        flushed = self.collector.flush(fsync_ledger=fsync_ledger)
+        for rec in flushed:
+            metrics = rec.get("metrics")
+            if not isinstance(metrics, dict):
+                continue
+            bits_i = int(round(float(metrics.get("fault_bits", 0.0))))
+            names = decode_v15_trace_fault_bits(max(0, bits_i))
+            rec["fault_bits"] = bits_i
+            rec["fault_bits_hex"] = f"0x{bits_i:04x}"
+            rec["fault_names"] = names
+            if self.breaker is not None and bits_i != 0:
+                fired_codes: set[TriggerCode] = set()
+                for mask, bit_name, trig in _FAULT_BIT_SPECS:
+                    if trig is None or (bits_i & mask) == 0 or trig in fired_codes:
+                        continue
+                    fired_codes.add(trig)
+                    self.breaker.trip(
+                        trigger_code=trig,
+                        offending_module=f"trace_hub.{self.config.family}.{bit_name}",
+                        step=int(rec.get("step", self._last_step_seen)),
+                        reason=f"On-device fault bit {bit_name} (0x{mask:04x}) latched",
+                        family=self.config.family,
+                        metrics=metrics,
+                    )
+        self._flushed_hub_records.extend(flushed)
+        return flushed
+
+    def flush_epoch_observers(
+        self,
+        *,
+        epoch: int,
+        model: nn.Module | None = None,
+        eval_summary: Mapping[str, Any] | None = None,
+        rl_metrics: RLStepMetrics | None = None,
+        quantiles_19q: Tensor | np.ndarray | None = None,
+        so2_matrices: Tensor | np.ndarray | None = None,
+        router_probs: Tensor | np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Epoch-boundary drain + domain observers + hash-chained ledger summary (off hot path)."""
+        epoch_i = _require_strict_int(epoch, "epoch", min_value=0)
+        if not self.enabled or self.collector is None:
+            return {"enabled": False, "epoch": epoch_i}
+
+        flushed_now = self.flush()
+        self._check_1934_policy(step=self._last_step_seen, module=model)
+
+        cum_bits = 0
+        rejected_total = 0
+        fm8_hist: dict[str, int] = {}
+        fm8_pad = 0
+        fm8_illegal = 0
+        era_counts = {"absent": 0, "stale_pit": 0, "fresh": 0, "invalid": 0}
+        if (
+            self._cum_fault_bits_i64 is not None
+            and self._rejected_steps_i64 is not None
+            and self._fm8_counts_i64 is not None
+            and self._fm8_pad_i64 is not None
+            and self._fm8_illegal_i64 is not None
+            and self._era_counts_i64 is not None
+            and self._era_invalid_i64 is not None
+        ):
+            packed_host = (
+                torch.cat(
+                    [
+                        self._cum_fault_bits_i64.reshape(1),
+                        self._rejected_steps_i64.reshape(1),
+                        self._fm8_pad_i64.reshape(1),
+                        self._fm8_illegal_i64.reshape(1),
+                        self._era_invalid_i64.reshape(1),
+                        self._era_counts_i64.reshape(3),
+                        self._fm8_counts_i64.reshape(128),
+                    ],
+                    dim=0,
+                )
+                .detach()
+                .to(device="cpu")
+                .numpy()
+            )
+            cum_bits = int(packed_host[0])
+            rejected_total = int(packed_host[1])
+            fm8_pad = int(packed_host[2])
+            fm8_illegal = int(packed_host[3])
+            era_counts["invalid"] = int(packed_host[4])
+            era_counts["absent"] = int(packed_host[5])
+            era_counts["stale_pit"] = int(packed_host[6])
+            era_counts["fresh"] = int(packed_host[7])
+            fm8_arr = packed_host[8:]
+            for pid in LEGAL_FM8_PARTITION_IDS:
+                cnt_p = int(fm8_arr[int(pid)])
+                if cnt_p > 0:
+                    fm8_hist[str(int(pid))] = cnt_p
+
+        era_valid_tot = max(era_counts["absent"] + era_counts["stale_pit"] + era_counts["fresh"], 1)
+        era_shares = {
+            "absent": float(era_counts["absent"]) / float(era_valid_tot),
+            "stale_pit": float(era_counts["stale_pit"]) / float(era_valid_tot),
+            "fresh": float(era_counts["fresh"]) / float(era_valid_tot),
+        }
+
+        phase_ms: dict[str, float] = {}
+        for rec in self._flushed_hub_records:
+            bd = rec.get("step_ms_breakdown")
+            if isinstance(bd, Mapping):
+                for pk, pv in bd.items():
+                    if isinstance(pv, (int, float)) and math.isfinite(pv):
+                        phase_ms[str(pk)] = phase_ms.get(str(pk), 0.0) + float(pv)
+
+        observers_out: dict[str, Any] = {}
+        if self._single_zero_monitor is not None:
+            observers_out["single_zero_wakeup"] = self._single_zero_monitor.step(epoch_i)
+        if model is not None:
+            gw_obs = GradientWeightObserver(default_family=self.config.family, breaker=self.breaker)
+            observers_out["grad_weight"] = gw_obs.observe(model, step=epoch_i)
+        if so2_matrices is not None:
+            so2_obs = SymplecticSO2Observer(family=self.config.family, breaker=self.breaker)
+            so2_t = (
+                so2_matrices
+                if isinstance(so2_matrices, Tensor)
+                else torch.as_tensor(so2_matrices, dtype=torch.float64)
+            )
+            observers_out["so2"] = so2_obs.observe_matrices(so2_t, step=epoch_i)
+        if router_probs is not None:
+            rp_t = (
+                router_probs
+                if isinstance(router_probs, Tensor)
+                else torch.as_tensor(router_probs, dtype=torch.float32)
+            )
+            if rp_t.ndim >= 1 and int(rp_t.shape[-1]) >= 1:
+                moe_obs = MoERouterObserver(
+                    num_experts=int(rp_t.shape[-1]),
+                    family=self.config.family,
+                    breaker=self.breaker,
+                )
+                observers_out["moe_router"] = moe_obs.observe(step=epoch_i, probs=rp_t)
+        if quantiles_19q is not None:
+            uc_obs = UncertaintyCalibrationObserver(family=self.config.family, breaker=self.breaker)
+            observers_out["uncertainty_19q"] = uc_obs.observe(
+                step=epoch_i, quantiles_19=quantiles_19q
+            )
+        if rl_metrics is not None:
+            rl_obs = PostTrainRLObserver(breaker=self.breaker)
+            observers_out["posttrain_rl"] = rl_obs.observe(rl_metrics)
+
+        summary: dict[str, Any] = {
+            "enabled": True,
+            "epoch": epoch_i,
+            "family": self.config.family,
+            "flushed_in_call": len(flushed_now),
+            "collected_steps": self.collector.collected_steps,
+            "rejected_steps": rejected_total,
+            "fault_bits": cum_bits,
+            "fault_bits_hex": f"0x{cum_bits:04x}",
+            "fault_names": decode_v15_trace_fault_bits(max(0, cum_bits)),
+            "fm8_histogram": fm8_hist,
+            "fm8_pad_count": fm8_pad,
+            "fm8_illegal_count": fm8_illegal,
+            "era_tag_counts": era_counts,
+            "era_tag_shares": era_shares,
+            "phase_ms": phase_ms,
+            "observers": observers_out,
+        }
+        if eval_summary is not None:
+            summary["eval_summary"] = _sanitize_for_canonical_json(
+                dict(eval_summary), nonfinite_mode="tag"
+            )
+        if self.ledger is not None:
+            self.ledger.append(event_type="epoch_trace_hub_summary", payload=summary)
+            self.ledger.flush(fsync=False)
+        return summary
+
+
+_ACTIVE_V15_TRACE_HUB: ContextVar[V15ZeroSyncTraceHub | None] = ContextVar(
+    "_ACTIVE_V15_TRACE_HUB", default=None
+)
+
+
+def get_active_v15_trace_hub() -> V15ZeroSyncTraceHub | None:
+    """Return the active enabled ``V15ZeroSyncTraceHub`` in the current context, or ``None``."""
+    hub = _ACTIVE_V15_TRACE_HUB.get()
+    if hub is not None and hub.enabled:
+        return hub
+    return None
+
+
+@contextlib.contextmanager
+def v15_trace_hub_context(
+    hub: V15ZeroSyncTraceHub | None,
+) -> Iterator[V15ZeroSyncTraceHub | None]:
+    """Activate ``hub`` via ``ContextVar`` when enabled (exact no-op when ``None``/disabled)."""
+    active = hub if (hub is not None and hub.enabled) else None
+    token = _ACTIVE_V15_TRACE_HUB.set(active)
+    try:
+        yield active
+    finally:
+        _ACTIVE_V15_TRACE_HUB.reset(token)

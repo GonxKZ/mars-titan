@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import logging
 import math
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -56,6 +57,429 @@ SM120_CUDA_ALLOCATOR_CONF: str = (
 SM120_SAFE_MAX_PARALLEL: int = 2
 SM120_SAFE_VRAM_FRACTION_SINGLE: float = 0.875  # 84 GiB / 96 GiB GDDR7
 SM120_SAFE_VRAM_FRACTION_MPS2: float = 0.4375  # 42 GiB / 96 GiB GDDR7 per dual-MPS slot
+
+_GIB_BYTES: float = float(1 << 30)
+DEFAULT_MAX_UNIFIED_SYSTEM_GIB: float = 117.0
+DEFAULT_MIN_OS_HEADROOM_GIB: float = 5.0
+DEFAULT_UNIFIED_SAFETY_MARGIN_GIB: float = 4.0
+MIN_UNIFIED_CUDA_MEMORY_FRACTION: float = 0.05
+MAX_UNIFIED_CUDA_MEMORY_FRACTION: float = 0.90
+
+_UNIFIED_MEMORY_CC_PAIRS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (12, 1),  # NVIDIA GB10 Grace-Blackwell (DGX Spark 128 GB unified LPDDR5X)
+        (8, 7),  # NVIDIA Orin integrated SoC
+        (7, 2),  # NVIDIA Xavier integrated SoC
+        (6, 2),  # NVIDIA TX2 integrated SoC
+        (5, 3),  # NVIDIA TX1 / Nano integrated SoC
+    }
+)
+_UNIFIED_MEMORY_NAME_TOKENS: tuple[str, ...] = (
+    "gb10",
+    "dgx spark",
+    "dgx_spark",
+    "tegra",
+    "jetson",
+)
+_MEMINFO_RELEVANT_KEYS: frozenset[str] = frozenset(
+    {"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"}
+)
+_MEMINFO_UNIT_SCALES: dict[str, int] = {
+    "b": 1,
+    "kb": 1024,
+    "kib": 1024,
+    "mb": 1024 * 1024,
+    "mib": 1024 * 1024,
+    "gb": 1024 * 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+}
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _validate_positive_int_bytes(value: int, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive int, got bool {value!r}")
+    if not isinstance(value, int):
+        raise TypeError(f"{name} must be int, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}")
+    return value
+
+
+def _validate_positive_finite_gib(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be finite float > 0, got bool {value!r}")
+    if not isinstance(value, int | float):
+        raise TypeError(f"{name} must be float, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be finite > 0, got {value!r}")
+    return fval
+
+
+def _validate_optional_cuda_fraction(
+    requested_fraction: float | None,
+    name: str = "requested_fraction",
+) -> float | None:
+    if requested_fraction is None:
+        return None
+    if isinstance(requested_fraction, bool):
+        raise ValueError(f"{name} must be finite float in (0.0, 1.0], got bool")
+    if not isinstance(requested_fraction, int | float):
+        raise TypeError(f"{name} must be float or None, got {type(requested_fraction).__name__}")
+    frac = float(requested_fraction)
+    if not math.isfinite(frac) or frac <= 0.0 or frac > 1.0:
+        raise ValueError(f"{name} must be finite in (0.0, 1.0], got {requested_fraction!r}")
+    return frac
+
+
+def detect_unified_memory_gpu_profile(
+    gpu_name: str,
+    cc_major: int,
+    cc_minor: int,
+    gpu_total_bytes: int,
+    host_total_bytes: int,
+    is_integrated: bool = False,
+) -> bool:
+    """Detect unified CPU+GPU physical memory topology (e.g. DGX Spark `GB10` / `sm_121`).
+
+    Discrete GPUs (`RTX PRO 6000 Blackwell` `sm_120` 96 GiB GDDR7, `H100` `sm_90` 80 GiB HBM3,
+    `A100` `sm_80`) have dedicated device VRAM isolated from host OS RAM and return `False`.
+    """
+    if not isinstance(gpu_name, str):
+        raise TypeError(f"gpu_name must be str, got {type(gpu_name).__name__}")
+    if isinstance(cc_major, bool) or not isinstance(cc_major, int):
+        raise TypeError(f"cc_major must be exact int, got {type(cc_major).__name__}")
+    if isinstance(cc_minor, bool) or not isinstance(cc_minor, int):
+        raise TypeError(f"cc_minor must be exact int, got {type(cc_minor).__name__}")
+    if cc_major < 0 or cc_minor < 0:
+        raise ValueError(
+            f"Invalid compute capability ({cc_major}, {cc_minor}); major and minor must be >= 0"
+        )
+    _validate_positive_int_bytes(gpu_total_bytes, "gpu_total_bytes")
+    _validate_positive_int_bytes(host_total_bytes, "host_total_bytes")
+    if not isinstance(is_integrated, bool):
+        raise TypeError(f"is_integrated must be bool, got {type(is_integrated).__name__}")
+
+    if is_integrated:
+        return True
+    if (cc_major, cc_minor) in _UNIFIED_MEMORY_CC_PAIRS:
+        return True
+    lname = gpu_name.strip().lower()
+    return any(tok in lname for tok in _UNIFIED_MEMORY_NAME_TOKENS)
+
+
+def compute_safe_unified_cuda_memory_fraction(
+    host_total_bytes: int,
+    host_available_bytes: int,
+    gpu_total_bytes: int,
+    *,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    requested_fraction: float | None = None,
+) -> float:
+    """Compute per-process CUDA memory fraction guaranteeing `host_used + cuda_cap <= 117.0 GiB`.
+
+    Enforces BOTH `max_total_system_gib` (`117.0 GiB` hard ceiling on `host_used + cuda_cap`)
+    AND `min_os_headroom_gib` (`>= 5.0 GiB` reserved strictly for Ubuntu/Docker/kernel) with an
+    additional `safety_margin_gib` (`4.0 GiB`) for PyTorch caching-allocator fragmentation.
+    """
+    h_tot = _validate_positive_int_bytes(host_total_bytes, "host_total_bytes")
+    h_avail = _validate_positive_int_bytes(host_available_bytes, "host_available_bytes")
+    if h_avail > h_tot:
+        raise ValueError(
+            f"host_available_bytes ({h_avail}) cannot exceed host_total_bytes ({h_tot})"
+        )
+    g_tot = _validate_positive_int_bytes(gpu_total_bytes, "gpu_total_bytes")
+    max_sys_gib = _validate_positive_finite_gib(max_total_system_gib, "max_total_system_gib")
+    min_os_gib = _validate_positive_finite_gib(min_os_headroom_gib, "min_os_headroom_gib")
+    margin_gib = _validate_positive_finite_gib(safety_margin_gib, "safety_margin_gib")
+    req_frac = _validate_optional_cuda_fraction(requested_fraction, "requested_fraction")
+
+    host_used = h_tot - h_avail
+    total_ceiling_bytes = min(
+        max_sys_gib * _GIB_BYTES,
+        float(h_tot) - min_os_gib * _GIB_BYTES,
+    )
+    hard_ceiling_bytes = total_ceiling_bytes - float(host_used)
+    budget_bytes = hard_ceiling_bytes - margin_gib * _GIB_BYTES
+    if budget_bytes <= 0.0 or hard_ceiling_bytes <= 0.0:
+        raise MemoryError(
+            "Insufficient unified-memory budget on host: "
+            f"host_used={float(host_used) / _GIB_BYTES:.2f} GiB, "
+            f"host_total={float(h_tot) / _GIB_BYTES:.2f} GiB, "
+            f"max_total_system_gib={max_sys_gib:.2f} GiB, "
+            f"min_os_headroom_gib={min_os_gib:.2f} GiB, "
+            f"safety_margin_gib={margin_gib:.2f} GiB "
+            f"(budget={budget_bytes / _GIB_BYTES:.2f} GiB <= 0.0 GiB)"
+        )
+
+    raw_frac = budget_bytes / float(g_tot)
+    hard_max_frac = hard_ceiling_bytes / float(g_tot)
+    if raw_frac < MIN_UNIFIED_CUDA_MEMORY_FRACTION and (req_frac is None or req_frac > raw_frac):
+        raise MemoryError(
+            "Insufficient unified-memory budget for minimum safe CUDA fraction: "
+            f"raw_fraction={raw_frac:.4f} < min_fraction={MIN_UNIFIED_CUDA_MEMORY_FRACTION:.4f} "
+            f"(host_used={float(host_used) / _GIB_BYTES:.2f} GiB, "
+            f"budget={budget_bytes / _GIB_BYTES:.2f} GiB)"
+        )
+
+    safe_frac = min(MAX_UNIFIED_CUDA_MEMORY_FRACTION, raw_frac, hard_max_frac)
+    if req_frac is not None:
+        safe_frac = min(req_frac, safe_frac)
+
+    def _satisfies_exact_ceilings(frac: float) -> bool:
+        cap_b = frac * float(g_tot)
+        committed_b = float(host_used) + cap_b
+        rem_os_b = float(h_tot) - committed_b
+        return (
+            committed_b <= total_ceiling_bytes
+            and committed_b <= max_sys_gib * _GIB_BYTES
+            and (committed_b / _GIB_BYTES) <= max_sys_gib
+            and rem_os_b >= min_os_gib * _GIB_BYTES
+            and (rem_os_b / _GIB_BYTES) >= min_os_gib
+        )
+
+    for _ in range(16):
+        if _satisfies_exact_ceilings(safe_frac):
+            break
+        safe_frac = math.nextafter(safe_frac, 0.0)
+    if safe_frac <= 0.0 or not _satisfies_exact_ceilings(safe_frac):
+        raise MemoryError("Insufficient unified-memory budget after IEEE-754 ceiling guard")
+    return float(safe_frac)
+
+
+def read_linux_proc_meminfo_bytes(
+    meminfo_path: str | Path = "/proc/meminfo",
+) -> tuple[int, int]:
+    """Read `(host_total_bytes, host_available_bytes)` from Linux `/proc/meminfo` fail-closed."""
+    p = Path(meminfo_path)
+    raw = p.read_text(encoding="utf-8")
+    fields_bytes: dict[str, int] = {}
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        key_s = key.strip()
+        if key_s not in _MEMINFO_RELEVANT_KEYS:
+            continue
+        parts = rest.strip().split()
+        if not parts or len(parts) > 2:
+            raise ValueError(f"Malformed {key_s!r} entry in {str(p)!r}: {rest.strip()!r}")
+        try:
+            val_int = int(parts[0])
+        except ValueError as exc:
+            raise ValueError(f"Non-integer {key_s!r} value in {str(p)!r}: {parts[0]!r}") from exc
+        if val_int < 0:
+            raise ValueError(f"Negative {key_s!r} value in {str(p)!r}: {val_int}")
+        raw_unit = parts[1] if len(parts) == 2 else "kB"
+        scale = _MEMINFO_UNIT_SCALES.get(raw_unit.lower())
+        if scale is None:
+            raise ValueError(
+                f"Unsupported unit {raw_unit!r} for {key_s!r} in {str(p)!r}; "
+                f"valid units: {tuple(_MEMINFO_UNIT_SCALES)}"
+            )
+        fields_bytes[key_s] = val_int * scale
+
+    total_b = fields_bytes.get("MemTotal", 0)
+    avail_b = fields_bytes.get("MemAvailable")
+    if avail_b is None:
+        avail_b = (
+            fields_bytes.get("MemFree", 0)
+            + fields_bytes.get("Buffers", 0)
+            + fields_bytes.get("Cached", 0)
+        )
+    if total_b <= 0 or avail_b <= 0:
+        raise ValueError(f"Invalid MemTotal ({total_b}) or MemAvailable ({avail_b}) in {str(p)!r}")
+    if avail_b > total_b:
+        raise ValueError(f"MemAvailable ({avail_b}) exceeds MemTotal ({total_b}) in {str(p)!r}")
+    return int(total_b), int(avail_b)
+
+
+def enforce_unified_memory_hard_cap(
+    device: int = 0,
+    *,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    requested_fraction: float | None = None,
+    meminfo_path: str | Path = "/proc/meminfo",
+    cuda_available: bool | None = None,
+    cuda_device_count: int | None = None,
+    device_properties: Any | None = None,
+    set_fraction_fn: Callable[[float, int], None] | None = None,
+) -> dict[str, Any]:
+    """Enforce `<= 117.0 GiB` unified-memory CUDA cap on DGX Spark `GB10` (`sm_121`).
+
+    - CPU-only / no-CUDA: returns `{"applied": False, "reason": "no_cuda", ...}` with zero
+      CUDA initialization (`torch.cuda.is_initialized()` remains `False`).
+    - Discrete GPUs (`RTX PRO 6000 sm_120`, `H100 sm_90`, `GH200`, `GB200`): applies
+      `requested_fraction` ONLY if explicitly specified by the caller; NEVER reads `/proc/meminfo`
+      or artificially throttles discrete dedicated VRAM.
+    - Unified-memory GPUs (`GB10` / `sm_121`): reads live `/proc/meminfo`, computes
+      `safe_fraction` via `compute_safe_unified_cuda_memory_fraction`, and applies
+      `torch.cuda.set_per_process_memory_fraction(safe_fraction, device)` cleanly.
+    """
+    if isinstance(device, bool) or not isinstance(device, int):
+        raise TypeError(f"device must be exact int >= 0, got {type(device).__name__}")
+    if device < 0:
+        raise ValueError(f"device index must be >= 0, got {device}")
+    max_sys_gib = _validate_positive_finite_gib(max_total_system_gib, "max_total_system_gib")
+    min_os_gib = _validate_positive_finite_gib(min_os_headroom_gib, "min_os_headroom_gib")
+    margin_gib = _validate_positive_finite_gib(safety_margin_gib, "safety_margin_gib")
+    req_frac = _validate_optional_cuda_fraction(requested_fraction, "requested_fraction")
+    if cuda_available is not None and not isinstance(cuda_available, bool):
+        raise TypeError(f"cuda_available must be bool or None, got {type(cuda_available).__name__}")
+    if cuda_device_count is not None and (
+        isinstance(cuda_device_count, bool) or not isinstance(cuda_device_count, int)
+    ):
+        raise TypeError(
+            f"cuda_device_count must be exact int or None, got {type(cuda_device_count).__name__}"
+        )
+
+    has_cuda = bool(torch.cuda.is_available()) if cuda_available is None else cuda_available
+    if not has_cuda:
+        return {
+            "applied": False,
+            "reason": "no_cuda",
+            "unified_memory": False,
+            "device": device,
+            "effective_fraction": None,
+            "requested_fraction": req_frac,
+            "max_total_system_gib": max_sys_gib,
+        }
+
+    if cuda_device_count is not None:
+        dev_count = int(cuda_device_count)
+    elif device_properties is None:
+        dev_count = int(torch.cuda.device_count())
+    else:
+        dev_count = None
+
+    if dev_count is not None:
+        if dev_count <= 0:
+            return {
+                "applied": False,
+                "reason": "no_cuda",
+                "unified_memory": False,
+                "device": device,
+                "effective_fraction": None,
+                "requested_fraction": req_frac,
+                "max_total_system_gib": max_sys_gib,
+            }
+        if device >= dev_count:
+            raise ValueError(
+                f"CUDA device index {device} out of range for device_count={dev_count}"
+            )
+
+    props = (
+        torch.cuda.get_device_properties(device) if device_properties is None else device_properties
+    )
+    gpu_name = str(getattr(props, "name", ""))
+    cc_major = int(getattr(props, "major", 0))
+    cc_minor = int(getattr(props, "minor", 0))
+    gpu_total_bytes = _validate_positive_int_bytes(
+        int(getattr(props, "total_memory", 0)), "gpu_total_bytes"
+    )
+    is_integrated = bool(
+        getattr(props, "is_integrated", False) or bool(getattr(props, "integrated", 0))
+    )
+
+    is_unified = detect_unified_memory_gpu_profile(
+        gpu_name=gpu_name,
+        cc_major=cc_major,
+        cc_minor=cc_minor,
+        gpu_total_bytes=gpu_total_bytes,
+        host_total_bytes=gpu_total_bytes,
+        is_integrated=is_integrated,
+    )
+    apply_fn = (
+        torch.cuda.set_per_process_memory_fraction if set_fraction_fn is None else set_fraction_fn
+    )
+    gpu_total_gib = float(gpu_total_bytes) / _GIB_BYTES
+
+    if not is_unified:
+        if req_frac is None:
+            return {
+                "applied": False,
+                "reason": "discrete_gpu_unthrottled",
+                "unified_memory": False,
+                "device": device,
+                "gpu_name": gpu_name,
+                "compute_capability": (cc_major, cc_minor),
+                "gpu_total_gib": gpu_total_gib,
+                "effective_fraction": None,
+                "requested_fraction": None,
+                "cap_gib": None,
+                "max_total_system_gib": max_sys_gib,
+            }
+        apply_fn(req_frac, device)
+        cap_gib = (req_frac * float(gpu_total_bytes)) / _GIB_BYTES
+        return {
+            "applied": True,
+            "reason": "discrete_gpu_user_fraction",
+            "unified_memory": False,
+            "device": device,
+            "gpu_name": gpu_name,
+            "compute_capability": (cc_major, cc_minor),
+            "gpu_total_gib": gpu_total_gib,
+            "effective_fraction": req_frac,
+            "requested_fraction": req_frac,
+            "cap_gib": cap_gib,
+            "max_total_system_gib": max_sys_gib,
+        }
+
+    host_total_bytes, host_available_bytes = read_linux_proc_meminfo_bytes(meminfo_path)
+    safe_fraction = compute_safe_unified_cuda_memory_fraction(
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_total_system_gib=max_sys_gib,
+        min_os_headroom_gib=min_os_gib,
+        safety_margin_gib=margin_gib,
+        requested_fraction=req_frac,
+    )
+    apply_fn(safe_fraction, device)
+
+    host_total_gib = float(host_total_bytes) / _GIB_BYTES
+    host_avail_gib = float(host_available_bytes) / _GIB_BYTES
+    host_used_gib = float(host_total_bytes - host_available_bytes) / _GIB_BYTES
+    cap_gib = (safe_fraction * float(gpu_total_bytes)) / _GIB_BYTES
+    projected_total_gib = host_used_gib + cap_gib
+    _LOGGER.info(
+        "Enforced DGX unified-memory CUDA hard cap on cuda:%d (%s, sm_%d%d): "
+        "fraction=%.4f (cuda_cap=%.2f GiB, host_used=%.2f GiB, "
+        "projected_total=%.2f GiB <= max_total=%.2f GiB, host_total=%.2f GiB)",
+        device,
+        gpu_name,
+        cc_major,
+        cc_minor,
+        safe_fraction,
+        cap_gib,
+        host_used_gib,
+        projected_total_gib,
+        max_sys_gib,
+        host_total_gib,
+    )
+    return {
+        "applied": True,
+        "reason": "unified_memory_hard_cap",
+        "unified_memory": True,
+        "device": device,
+        "gpu_name": gpu_name,
+        "compute_capability": (cc_major, cc_minor),
+        "host_total_gib": host_total_gib,
+        "host_available_gib": host_avail_gib,
+        "host_used_gib": host_used_gib,
+        "gpu_total_gib": gpu_total_gib,
+        "effective_fraction": safe_fraction,
+        "requested_fraction": req_frac,
+        "cap_gib": cap_gib,
+        "projected_total_gib": projected_total_gib,
+        "max_total_system_gib": max_sys_gib,
+    }
 
 
 def resolve_allocator_conf(
@@ -392,10 +816,18 @@ class BlackwellProfile:
                         f"Invalid allocator_conf entry {tok!r} for {self.target!r}; "
                         "key and value must be non-empty tokens without internal whitespace."
                     )
-        if self.vram_fraction_per_worker is not None and not (
-            0.05 <= float(self.vram_fraction_per_worker) <= 1.0
-        ):
-            raise ValueError("vram_fraction_per_worker must lie in [0.05, 1.0]")
+        if self.vram_fraction_per_worker is not None:
+            if isinstance(self.vram_fraction_per_worker, bool) or not isinstance(
+                self.vram_fraction_per_worker, int | float
+            ):
+                raise TypeError(
+                    "BlackwellProfile.vram_fraction_per_worker must be float or None, "
+                    f"got {type(self.vram_fraction_per_worker).__name__}"
+                )
+            if not math.isfinite(float(self.vram_fraction_per_worker)) or not (
+                0.05 <= float(self.vram_fraction_per_worker) <= 1.0
+            ):
+                raise ValueError("vram_fraction_per_worker must lie in [0.05, 1.0]")
         if self.omp_num_threads < 1 or self.mkl_num_threads < 1:
             raise ValueError("omp_num_threads and mkl_num_threads must be >= 1")
 
@@ -932,8 +1364,15 @@ def apply_blackwell_fp32_profile(
     apply_env: bool = True,
     override_env: bool = False,
     device: str | torch.device | None = None,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    enforce_vram_cap: bool = True,
 ) -> dict[str, Any]:
     """Apply strict FP32 (or opt-in tf32/bf16) PyTorch & Blackwell environment flags."""
+    max_sys_gib = _validate_positive_finite_gib(max_total_system_gib, "max_total_system_gib")
+    if type(enforce_vram_cap) is not bool:
+        raise TypeError(
+            f"enforce_vram_cap must be strict bool, got {type(enforce_vram_cap).__name__}"
+        )
     prof = profile if profile is not None else build_blackwell_profile("auto")
     prev_flags = _snapshot_torch_precision_flags()
 
@@ -969,17 +1408,25 @@ def apply_blackwell_fp32_profile(
         isinstance(device, str) and device.startswith("cuda")
     )
     if (
-        prof.vram_fraction_per_worker is not None
+        enforce_vram_cap
         and prof.target != "cpu"
         and torch.cuda.is_available()
         and (device is None or req_cuda)
     ):
-        idx = (
-            int(device.index or 0)
-            if isinstance(device, torch.device) and device.type == "cuda"
-            else 0
+        if isinstance(device, torch.device) and device.type == "cuda":
+            idx = int(device.index or 0)
+        elif isinstance(device, str) and ":" in device:
+            idx = int(device.split(":", 1)[1].strip() or "0")
+        else:
+            idx = 0
+        req_worker_frac = (
+            None if prof.vram_fraction_per_worker is None else float(prof.vram_fraction_per_worker)
         )
-        torch.cuda.set_per_process_memory_fraction(float(prof.vram_fraction_per_worker), idx)
+        enforce_unified_memory_hard_cap(
+            device=idx,
+            max_total_system_gib=max_sys_gib,
+            requested_fraction=req_worker_frac,
+        )
 
     return dict(
         profile=asdict(prof),
@@ -1087,7 +1534,7 @@ def verify_lossless_fp32_parity(
     with torch.no_grad():
         ref_f = ref.detach().to(device=dev, dtype=torch.float32)
         cand_f = cand.detach().to(device=dev, dtype=torch.float32)
-        zero_f = ref_f.new_zeros(())
+        zero_f = torch.zeros((), device=dev, dtype=torch.float64)
         zero_i = torch.zeros((), device=dev, dtype=torch.int64)
 
         if ref_f.numel() == 0:
@@ -1106,16 +1553,17 @@ def verify_lossless_fp32_parity(
             dtype=torch.int64
         )
         both_fin = torch.isfinite(ref_f) & torch.isfinite(cand_f)
-        inf_fill = torch.full_like(ref_f, float("inf"))
-        diff = torch.where(both_fin, (ref_f - cand_f).abs(), inf_fill)
-        max_abs = diff.amax()
-
-        safe_diff = torch.where(both_fin, ref_f - cand_f, torch.zeros_like(ref_f))
-        safe_ref = torch.where(both_fin, ref_f, torch.zeros_like(ref_f))
-        num_l2 = torch.sqrt((safe_diff * safe_diff).sum())
-        den_l2 = torch.sqrt((safe_ref * safe_ref).sum()).clamp_min(1e-12)
-        inf_scalar = torch.full((), float("inf"), device=dev, dtype=torch.float32)
-        rel_l2 = torch.where(both_fin.all(), num_l2 / den_l2, inf_scalar)
+        ref64 = ref_f.to(dtype=torch.float64)
+        cand64 = cand_f.to(dtype=torch.float64)
+        safe_diff64 = torch.where(both_fin, ref64 - cand64, torch.zeros_like(ref64))
+        safe_ref64 = torch.where(both_fin, ref64, torch.zeros_like(ref64))
+        inf_scalar64 = torch.full((), float("inf"), device=dev, dtype=torch.float64)
+        all_fin = both_fin.all()
+        max_abs = torch.where(all_fin, safe_diff64.abs().amax(), inf_scalar64)
+        num_l2 = torch.linalg.vector_norm(safe_diff64, 2.0, dtype=torch.float64)
+        den_l2_raw = torch.linalg.vector_norm(safe_ref64, 2.0, dtype=torch.float64)
+        den_l2 = torch.where(den_l2_raw > 0.0, den_l2_raw, torch.full_like(den_l2_raw, 1e-12))
+        rel_l2 = torch.where(all_fin, num_l2 / den_l2, inf_scalar64)
 
         passed = (
             (nan_cnt == 0)
@@ -2540,10 +2988,15 @@ class WideModelActivationAndVRAMController:
 __all__ = [
     "BlackwellProfile",
     "DEFAULT_CUDA_ALLOCATOR_CONF",
+    "DEFAULT_MAX_UNIFIED_SYSTEM_GIB",
+    "DEFAULT_MIN_OS_HEADROOM_GIB",
+    "DEFAULT_UNIFIED_SAFETY_MARGIN_GIB",
     "FULL_HISTORY_MARKETS",
     "HARDWARE_SPECS",
     "HardwareSpec",
     "HardwareTarget",
+    "MAX_UNIFIED_CUDA_MEMORY_FRACTION",
+    "MIN_UNIFIED_CUDA_MEMORY_FRACTION",
     "MarketCode",
     "MarketHistorySpec",
     "PRODUCTION_MODEL_CATALOG",
@@ -2568,10 +3021,14 @@ __all__ = [
     "build_full_campaign_budget_report",
     "build_inductor_cache_key",
     "compute_mps_worker_packing",
+    "compute_safe_unified_cuda_memory_fraction",
     "detect_hardware_target",
+    "detect_unified_memory_gpu_profile",
+    "enforce_unified_memory_hard_cap",
     "estimate_scaled_param_count",
     "estimate_strict_fp32_vram_gb",
     "normalize_precision_mode",
+    "read_linux_proc_meminfo_bytes",
     "render_launcher_env_and_plan",
     "resolve_allocator_conf",
     "resolve_d_bucket",

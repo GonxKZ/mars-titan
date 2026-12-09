@@ -64,7 +64,7 @@ import math
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
@@ -85,13 +85,23 @@ from mars_titan.evaluation.granular_evaluator import (
     _normalize_vol_causal,
     christoffersen_conditional_coverage_test,
     christoffersen_independence_test,
+    compute_quantile_quadrature_weights,
     kupiec_pof_test,
     validate_bool_mask,
     validate_probabilities,
     validate_quantile_levels,
     wealth_curve_stats,
 )
-from mars_titan.ops.blackwell_fp32_profile import HARDWARE_SPECS, HardwareSpec
+from mars_titan.ops.blackwell_fp32_profile import (
+    DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    DEFAULT_MIN_OS_HEADROOM_GIB,
+    DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    HARDWARE_SPECS,
+    HardwareSpec,
+    compute_safe_unified_cuda_memory_fraction,
+    detect_unified_memory_gpu_profile,
+    read_linux_proc_meminfo_bytes,
+)
 from mars_titan.training.campaign_data_policy import FORBIDDEN as CAMPAIGN_FORBIDDEN_RE
 from mars_titan.training.campaign_data_policy import REAL_EDITION_ONLY, REAL_SOURCES
 from mars_titan.v15.contracts.horizon_labels import (
@@ -124,12 +134,25 @@ from mars_titan.v15.tier_b.intra_family_deep_coupling import (
 from mars_titan.v15.tier_b.regime_killswitch_ttt import min_zero_loss_certifiable_blocks
 
 __all__ = [
+    "BEMA_OFFLOAD_PINNED_RING_GIB",
     "CANONICAL_45_METRIC_NAMES",
     "CANONICAL_45_METRIC_SPECS",
     "CANONICAL_FIVE_FAMILIES",
     "CANONICAL_HISTORICAL_PERIODS",
     "CN_STAMP_DUTY_CUT_DATE",
     "SCHEMA_VERSION",
+    "V15_ADAMW_WD_MAX_CAP",
+    "V15_CANONICAL_4B_WIDTH_LADDER",
+    "V15_EAGER_BEMA_BYTES_PER_PARAM",
+    "V15_FULL_DATASET_SPECS",
+    "V15_FULLSTACK_FAMILY_COEFFS",
+    "V15_FULLSTACK_TIER_COEFFS",
+    "V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM",
+    "V15_MOM0_BEMA_COOLDOWN_BYTES_PER_PARAM",
+    "V15_MOM0_PRE_COOLDOWN_BYTES_PER_PARAM",
+    "V15_MUON_WD_MAX_CAP",
+    "V15_PRE_COOLDOWN_BYTES_PER_PARAM",
+    "VALID_SHARDING_MODES",
     "AblationArmMetrics",
     "AblationHarnessReport",
     "CrossDatasetObservation",
@@ -165,8 +188,13 @@ __all__ = [
     "V15EffectiveInfoAutoSizer",
     "V15FiveStageCurriculumOrchestrator",
     "V15KnowledgeCutoffAndOverlapAuditor",
+    "build_unified_gb10_hardware_profile",
     "compute_dated_venue_cost_bps",
+    "compute_hardware_memory_headroom",
+    "compute_unified_v15_mup_completep_transfer",
     "detect_local_hardware_profile",
+    "estimate_v15_family_parameter_breakdown",
+    "estimate_v15_fullstack_params_and_vram",
     "get_hardware_profile",
     "invert_20atom_unconditional_simple_quantiles_fp64",
     "newey_west_effective_sample_size",
@@ -3455,7 +3483,12 @@ class V15Canonical45MetricsEngine:
                     resid_flat, exp_qy = res_qy
                     resid_sc = resid_flat.reshape(q_v.shape)
                     pb_sc = np.maximum(tau[None, :] * resid_sc, (tau[None, :] - 1.0) * resid_sc)
-                    pb_m_sc = math.fsum(pb_sc.reshape(-1).tolist()) / float(pb_sc.size)
+                    w_q = compute_quantile_quadrature_weights(q_levels_can)
+                    n_rows_q = float(pb_sc.shape[0])
+                    col_means_sc = [
+                        math.fsum(pb_sc[:, j].tolist()) / n_rows_q for j in range(pb_sc.shape[1])
+                    ]
+                    pb_m_sc = math.fsum(cm * float(w_q[j]) for j, cm in enumerate(col_means_sc))
                     pb_mean_val = _ldexp_scalar(pb_m_sc, exp_qy)
                     crps_val = _ldexp_scalar(2.0 * pb_m_sc, exp_qy)
 
@@ -4390,6 +4423,42 @@ def participation_ratio_effective_rank(
     return float(max(1.0, min(float(n_dim), pr)))
 
 
+VALID_SHARDING_MODES: tuple[Literal["ddp", "zero2", "fsdp"], ...] = ("ddp", "zero2", "fsdp")
+_SHARDING_MODE_ALIASES: Mapping[str, Literal["ddp", "zero2", "fsdp"]] = MappingProxyType(
+    {
+        "ddp": "ddp",
+        "replicated_ddp": "ddp",
+        "zero2": "zero2",
+        "zero_2": "zero2",
+        "fsdp": "fsdp",
+        "fsdp_zero3": "fsdp",
+        "zero3": "fsdp",
+    }
+)
+
+
+def _normalize_sharding_mode(sharding_mode: Any) -> Literal["ddp", "zero2", "fsdp"]:
+    if type(sharding_mode) is not str:
+        raise TypeError(f"sharding_mode must be str, got {type(sharding_mode).__name__}")
+    resolved = _SHARDING_MODE_ALIASES.get(sharding_mode.strip().lower())
+    if resolved is None:
+        raise ValueError(
+            f"sharding_mode must be one of {VALID_SHARDING_MODES}, got {sharding_mode!r}"
+        )
+    return resolved
+
+
+def _normalize_multimodal_tier(multimodal_tier: Any) -> Literal["DS2", "DS1_MM3"]:
+    if type(multimodal_tier) is not str:
+        raise TypeError(f"multimodal_tier must be str, got {type(multimodal_tier).__name__}")
+    norm = multimodal_tier.strip().upper()
+    if norm == "DS2":
+        return "DS2"
+    if norm in ("DS1_MM3", "DS1"):
+        return "DS1_MM3"
+    raise ValueError(f"multimodal_tier must be 'DS2' or 'DS1_MM3', got {multimodal_tier!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class HardwareProfileRecord:
     """Hardware profile explicitly distinguishing verified local host vs parameterized target."""
@@ -4408,6 +4477,208 @@ class HardwareProfileRecord:
     ccu_per_hour: float
     max_workers: int
     evidence_note: str
+    num_gpus: int = 1
+    per_device_vram_gb: float | None = None
+    per_device_usable_vram_gb: float | None = None
+    is_unified_memory: bool = False
+    sharding_mode: Literal["ddp", "zero2", "fsdp"] = "ddp"
+    baseline_host_used_gb: float | None = None
+
+    @property
+    def effective_per_device_vram_gb(self) -> float:
+        if self.per_device_vram_gb is not None:
+            return float(self.per_device_vram_gb)
+        return float(self.vram_gb) / float(max(1, int(self.num_gpus)))
+
+    @property
+    def effective_per_device_usable_vram_gb(self) -> float:
+        if self.per_device_usable_vram_gb is not None:
+            return float(self.per_device_usable_vram_gb)
+        return float(self.usable_vram_gb) / float(max(1, int(self.num_gpus)))
+
+    @property
+    def effective_is_unified_memory(self) -> bool:
+        return bool(self.is_unified_memory) or (str(self.arch).strip().lower() == "sm_121")
+
+
+def _validate_hardware_profile_invariants(
+    hw: HardwareProfileRecord, *, eff_sharding: Literal["ddp", "zero2", "fsdp"]
+) -> None:
+    """Fail-closed guard enforcing single-device unified memory & multi-GPU sharding invariants."""
+    num_gpus_i = _require_strict_int(hw.num_gpus, "hardware.num_gpus", min_value=1)
+    if hw.effective_is_unified_memory:
+        if num_gpus_i != 1:
+            raise ValueError(
+                f"UNIFIED_MEMORY_SINGLE_DEVICE_ONLY: unified-memory hardware {hw.profile_id!r} "
+                f"({hw.arch}) supports num_gpus=1 only, got num_gpus={num_gpus_i}"
+            )
+        if eff_sharding in ("fsdp", "zero2"):
+            raise ValueError(
+                f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={eff_sharding!r} requires "
+                f"num_gpus >= 2 on discrete hardware, got unified-memory {hw.profile_id!r}"
+            )
+    if eff_sharding in ("fsdp", "zero2") and num_gpus_i < 2:
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={eff_sharding!r} requires "
+            f"num_gpus >= 2, got num_gpus={num_gpus_i} on {hw.profile_id!r}"
+        )
+
+
+def _build_local_cuda_hardware_profile(
+    *,
+    device_name: str,
+    cap_major: int,
+    cap_minor: int,
+    per_device_vram_bytes: Sequence[int],
+    sms_per_device: int,
+    is_integrated: bool,
+    cpu_cores: int,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+) -> HardwareProfileRecord:
+    """Build local GPU `HardwareProfileRecord` with dynamic GB10 headroom & multi-GPU support."""
+    if not per_device_vram_bytes:
+        raise ValueError("per_device_vram_bytes must be non-empty")
+    dev_count = len(per_device_vram_bytes)
+    arch = f"sm_{int(cap_major)}{int(cap_minor)}"
+    gib = float(1024**3)
+    gpu0_bytes = _require_strict_int(
+        per_device_vram_bytes[0], "per_device_vram_bytes[0]", min_value=1
+    )
+    total_vram_bytes = sum(
+        _require_strict_int(b, f"per_device_vram_bytes[{i}]", min_value=1)
+        for i, b in enumerate(per_device_vram_bytes)
+    )
+    host_ram_gb = (
+        round(float(host_total_bytes) / gib, 2)
+        if (host_total_bytes is not None and host_total_bytes > 0)
+        else 0.0
+    )
+    spec: HardwareSpec | None = (
+        HARDWARE_SPECS["sm_120"]
+        if arch == "sm_120"
+        else (
+            HARDWARE_SPECS["sm_121"]
+            if arch == "sm_121"
+            else (HARDWARE_SPECS["sm_90"] if arch == "sm_90" else None)
+        )
+    )
+    is_unified = (arch == "sm_121") or detect_unified_memory_gpu_profile(
+        gpu_name=device_name,
+        cc_major=int(cap_major),
+        cc_minor=int(cap_minor),
+        gpu_total_bytes=gpu0_bytes,
+        host_total_bytes=(
+            host_total_bytes
+            if (host_total_bytes is not None and host_total_bytes > 0)
+            else gpu0_bytes
+        ),
+        is_integrated=bool(is_integrated),
+    )
+    if is_unified:
+        vram_gb = round(float(gpu0_bytes) / gib, 3)
+        fp32_tf = spec.fp32_strict_tflops if spec else 31.0
+        bw = spec.bandwidth_gbs if spec else 273.0
+        host_used_baseline: float | None = None
+        if host_total_bytes is not None and host_available_bytes is not None:
+            safe_frac = compute_safe_unified_cuda_memory_fraction(
+                host_total_bytes=host_total_bytes,
+                host_available_bytes=host_available_bytes,
+                gpu_total_bytes=gpu0_bytes,
+                max_total_system_gib=max_total_system_gib,
+            )
+            host_used_gib = float(host_total_bytes - host_available_bytes) / gib
+            host_used_baseline = round(host_used_gib, 3)
+            usable_gb = math.floor(safe_frac * (float(gpu0_bytes) / gib) * 1000.0) / 1000.0
+            if host_used_gib + usable_gb > float(max_total_system_gib):
+                usable_gb = (
+                    math.floor((float(max_total_system_gib) - host_used_gib) * 1000.0) / 1000.0
+                )
+            if usable_gb <= 0.0:
+                raise MemoryError(
+                    f"Insufficient unified-memory budget on local {arch}: "
+                    f"usable_gb={usable_gb:.4f} <= 0.0 (host_used={host_used_gib:.2f} GiB)"
+                )
+            note = (
+                f"Probed live unified GPU ({arch}) via compute_safe_unified_cuda_memory_fraction "
+                f"(host_used={host_used_gib:.2f} GiB, safe_frac={safe_frac:.4f}, "
+                f"usable={usable_gb:.3f} GiB <= {float(max_total_system_gib):.1f} GiB)"
+            )
+        else:
+            usable_gb = min(54.0, round(0.45 * vram_gb, 2))
+            note = (
+                "Probed live unified GPU without /proc/meminfo "
+                "(conservative 45% / <= 54.0 GiB fallback)"
+            )
+        return HardwareProfileRecord(
+            profile_id=f"local_{arch}",
+            device_name=str(device_name),
+            arch=arch,
+            verification_status="LOCALLY_VERIFIED_HOST",
+            vram_gb=vram_gb,
+            usable_vram_gb=usable_gb,
+            fp32_strict_tflops=fp32_tf,
+            bandwidth_gbs=bw,
+            sms=int(sms_per_device),
+            cpu_cores=int(cpu_cores),
+            host_ram_gb=host_ram_gb,
+            ccu_per_hour=0.0,
+            max_workers=1,
+            evidence_note=note,
+            num_gpus=1,
+            per_device_vram_gb=vram_gb,
+            per_device_usable_vram_gb=usable_gb,
+            is_unified_memory=True,
+            sharding_mode="ddp",
+            baseline_host_used_gb=host_used_baseline,
+        )
+
+    vram_gb = round(float(total_vram_bytes) / gib, 2)
+    per_dev_vram_gb = round(float(gpu0_bytes) / gib, 2)
+    if spec is not None:
+        usable_gb = min(
+            round(float(dev_count) * spec.usable_vram_gb, 2),
+            round(0.875 * vram_gb, 2),
+        )
+        per_dev_usable_gb = min(
+            round(float(spec.usable_vram_gb), 2),
+            round(0.875 * per_dev_vram_gb, 2),
+        )
+        fp32_tf = round(float(dev_count) * spec.fp32_strict_tflops, 2)
+        bw = round(float(dev_count) * spec.bandwidth_gbs, 2)
+        max_w = int(dev_count * spec.max_mps_workers)
+    else:
+        usable_gb = round(0.80 * vram_gb, 2)
+        per_dev_usable_gb = round(0.80 * per_dev_vram_gb, 2)
+        fp32_tf = round(30.0 * float(dev_count), 2)
+        bw = round(250.0 * float(dev_count), 2)
+        max_w = int(4 * dev_count)
+    pid = f"local_{dev_count}x_{arch}" if dev_count > 1 else f"local_{arch}"
+    dname = f"{dev_count}x {device_name}" if dev_count > 1 else str(device_name)
+    return HardwareProfileRecord(
+        profile_id=pid,
+        device_name=dname,
+        arch=arch,
+        verification_status="LOCALLY_VERIFIED_HOST",
+        vram_gb=vram_gb,
+        usable_vram_gb=usable_gb,
+        fp32_strict_tflops=fp32_tf,
+        bandwidth_gbs=bw,
+        sms=int(sms_per_device * dev_count),
+        cpu_cores=int(cpu_cores),
+        host_ram_gb=host_ram_gb,
+        ccu_per_hour=0.0,
+        max_workers=max_w,
+        evidence_note=(
+            f"Probed live via torch.cuda.get_device_properties ({dev_count} GPU(s)) & /proc/meminfo"
+        ),
+        num_gpus=dev_count,
+        per_device_vram_gb=per_dev_vram_gb,
+        per_device_usable_vram_gb=per_dev_usable_gb,
+        is_unified_memory=False,
+        sharding_mode="ddp",
+    )
 
 
 def detect_local_hardware_profile() -> HardwareProfileRecord:
@@ -4415,48 +4686,37 @@ def detect_local_hardware_profile() -> HardwareProfileRecord:
     import torch
 
     cpu_cores = int(os.cpu_count() or 1)
+    host_total_bytes: int | None = None
+    host_available_bytes: int | None = None
     host_ram_gb = 0.0
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                kb = int(line.split()[1])
-                host_ram_gb = round(kb / float(1024 * 1024), 2)
-                break
+        try:
+            host_total_bytes, host_available_bytes = read_linux_proc_meminfo_bytes(meminfo)
+            host_ram_gb = round(float(host_total_bytes) / float(1024**3), 2)
+        except OSError:
+            host_total_bytes, host_available_bytes = None, None
 
     if torch.cuda.is_available():
+        dev_count = max(1, int(torch.cuda.device_count()))
         props = torch.cuda.get_device_properties(0)
         cap_maj, cap_min = torch.cuda.get_device_capability(0)
-        arch = f"sm_{cap_maj}{cap_min}"
-        vram_gb = round(float(props.total_memory) / float(1024**3), 2)
-        spec = HARDWARE_SPECS.get(arch)  # type: ignore[arg-type]
-        if arch == "sm_121":
-            usable_gb = min(54.0, round(0.45 * vram_gb, 2))
-            fp32_tf = spec.fp32_strict_tflops if spec else 31.0
-            bw = spec.bandwidth_gbs if spec else 273.0
-        elif spec is not None:
-            usable_gb = min(spec.usable_vram_gb, round(0.875 * vram_gb, 2))
-            fp32_tf = spec.fp32_strict_tflops
-            bw = spec.bandwidth_gbs
-        else:
-            usable_gb = round(0.80 * vram_gb, 2)
-            fp32_tf = 30.0
-            bw = 250.0
-        return HardwareProfileRecord(
-            profile_id=f"local_{arch}",
+        per_dev_vram = [
+            int(torch.cuda.get_device_properties(i).total_memory) for i in range(dev_count)
+        ]
+        is_int = bool(
+            getattr(props, "is_integrated", False) or bool(getattr(props, "integrated", 0))
+        )
+        return _build_local_cuda_hardware_profile(
             device_name=str(props.name),
-            arch=arch,
-            verification_status="LOCALLY_VERIFIED_HOST",
-            vram_gb=vram_gb,
-            usable_vram_gb=usable_gb,
-            fp32_strict_tflops=fp32_tf,
-            bandwidth_gbs=bw,
-            sms=int(props.multi_processor_count),
+            cap_major=int(cap_maj),
+            cap_minor=int(cap_min),
+            per_device_vram_bytes=per_dev_vram,
+            sms_per_device=int(props.multi_processor_count),
+            is_integrated=is_int,
             cpu_cores=cpu_cores,
-            host_ram_gb=host_ram_gb,
-            ccu_per_hour=0.0,
-            max_workers=1 if arch == "sm_121" else 4,
-            evidence_note="Probed live via torch.cuda.get_device_properties(0) & /proc/meminfo",
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
         )
 
     # CPU-only mode (e.g., CUDA_VISIBLE_DEVICES="" during pytest): host CPU/RAM verified live,
@@ -4483,11 +4743,31 @@ def detect_local_hardware_profile() -> HardwareProfileRecord:
     )
 
 
-def get_hardware_profile(profile_id: str) -> HardwareProfileRecord:
-    """Resolve locally verified host profile OR explicitly tagged parameterized target profile."""
+def get_hardware_profile(
+    profile_id: str,
+    *,
+    sharding_mode: str | None = None,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+) -> HardwareProfileRecord:
+    """Resolve locally verified host profile OR explicitly tagged parameterized target profile.
+
+    Explicitly distinguishes the 4 canonical hardware tiers (`MEM-BUG-03` & `MEM-BUG-05`):
+      - `1x_rtx_pro_6000_96g` (`96 GiB` GDDR7 / `84 GiB` usable, discrete, `176 GiB` host DDR5)
+      - `2x_rtx_pro_6000_192g` (`2 x 96 GiB` / `84 GiB/GPU` usable, `ddp` vs `fsdp`/`zero2`)
+      - `dgx_gb10_unified_le117g` (`121.69 GiB` unified LPDDR5X, dynamic cap `<= 117.0 GiB`)
+      - `h100_80g` (`80 GiB` HBM3 / `72 GiB` usable, discrete)
+    """
+    explicit_smode = None if sharding_mode is None else _normalize_sharding_mode(sharding_mode)
+    smode: Literal["ddp", "zero2", "fsdp"] = "ddp" if explicit_smode is None else explicit_smode
     key = str(profile_id).strip().lower()
     if key in ("local", "auto", "host"):
-        return detect_local_hardware_profile()
+        local_hw = detect_local_hardware_profile()
+        _validate_hardware_profile_invariants(local_hw, eff_sharding=smode)
+        if smode == local_hw.sharding_mode:
+            return local_hw
+        return replace(local_hw, sharding_mode=smode)
 
     def _from_spec(
         pid: str,
@@ -4497,7 +4777,19 @@ def get_hardware_profile(profile_id: str) -> HardwareProfileRecord:
         status: Literal["LOCALLY_VERIFIED_HOST", "PARAMETERIZED_TARGET_PROFILE"] = (
             "PARAMETERIZED_TARGET_PROFILE"
         ),
+        host_ram_gb: float | None = None,
     ) -> HardwareProfileRecord:
+        if smode in ("fsdp", "zero2"):
+            raise ValueError(
+                f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+                f"got single-GPU profile {pid!r}"
+            )
+        is_uni = spec.arch == "sm_121"
+        eff_host = (
+            float(host_ram_gb)
+            if host_ram_gb is not None
+            else (121.69 if is_uni else (176.0 if spec.arch == "sm_120" else 160.0))
+        )
         return HardwareProfileRecord(
             profile_id=pid,
             device_name=spec.name,
@@ -4508,41 +4800,378 @@ def get_hardware_profile(profile_id: str) -> HardwareProfileRecord:
             fp32_strict_tflops=spec.fp32_strict_tflops,
             bandwidth_gbs=spec.bandwidth_gbs,
             sms=spec.sms,
-            cpu_cores=20 if spec.arch == "sm_121" else 16,
-            host_ram_gb=121.0 if spec.arch == "sm_121" else 128.0,
+            cpu_cores=20 if is_uni else 16,
+            host_ram_gb=eff_host,
             ccu_per_hour=spec.ccu_per_hour,
             max_workers=spec.max_mps_workers,
             evidence_note=note,
+            num_gpus=1,
+            per_device_vram_gb=spec.vram_gb,
+            per_device_usable_vram_gb=spec.usable_vram_gb,
+            is_unified_memory=is_uni,
+            sharding_mode="ddp",
         )
 
+    if key in ("dgx_gb10_unified_le117g", "gb10_unified_le117g"):
+        if smode in ("fsdp", "zero2"):
+            raise ValueError(
+                f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+                f"got single-GPU unified profile {profile_id!r}"
+            )
+        gib_i = 1024**3
+        if (host_total_bytes is None) != (host_available_bytes is None):
+            raise ValueError(
+                "Partial unified-memory telemetry: provide BOTH host_total_bytes and "
+                "host_available_bytes"
+            )
+        h_tot = (
+            int(round(121.69 * gib_i))
+            if host_total_bytes is None
+            else _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
+        )
+        h_avail = (
+            h_tot - 10 * gib_i
+            if host_available_bytes is None
+            else _require_strict_int(host_available_bytes, "host_available_bytes", min_value=1)
+        )
+        dyn_gb10 = build_unified_gb10_hardware_profile(
+            host_total_bytes=h_tot,
+            host_available_bytes=h_avail,
+            gpu_total_bytes=h_tot,
+            max_total_system_gib=max_total_system_gib,
+        )
+        return HardwareProfileRecord(
+            profile_id="dgx_gb10_unified_le117g",
+            device_name=dyn_gb10.device_name,
+            arch=dyn_gb10.arch,
+            verification_status=dyn_gb10.verification_status,
+            vram_gb=dyn_gb10.vram_gb,
+            usable_vram_gb=dyn_gb10.usable_vram_gb,
+            fp32_strict_tflops=dyn_gb10.fp32_strict_tflops,
+            bandwidth_gbs=dyn_gb10.bandwidth_gbs,
+            sms=dyn_gb10.sms,
+            cpu_cores=dyn_gb10.cpu_cores,
+            host_ram_gb=dyn_gb10.host_ram_gb,
+            ccu_per_hour=dyn_gb10.ccu_per_hour,
+            max_workers=1,
+            evidence_note=dyn_gb10.evidence_note,
+            num_gpus=1,
+            per_device_vram_gb=dyn_gb10.vram_gb,
+            per_device_usable_vram_gb=dyn_gb10.usable_vram_gb,
+            is_unified_memory=True,
+            sharding_mode="ddp",
+            baseline_host_used_gb=dyn_gb10.baseline_host_used_gb,
+        )
     if key in ("gb10", "sm_121", "dgx_gb10", "gb10_sm121"):
         return _from_spec(
             "gb10_sm121",
             HARDWARE_SPECS["sm_121"],
             "Parameterized profile from blackwell_fp32_profile.py:150-171 (matches local DGX GB10)",
+            host_ram_gb=121.0,
+        )
+    if key in ("1x_rtx_pro_6000_96g", "1x_rtx_pro_6000"):
+        return _from_spec(
+            "1x_rtx_pro_6000_96g",
+            HARDWARE_SPECS["sm_120"],
+            "Parameterized 1x RTX PRO 6000 Blackwell 96 GiB GDDR7 (84 GiB safe, 176 GiB Host DDR5)",
+            host_ram_gb=176.0,
         )
     if key in ("rtx_pro_6000", "rtx_pro_6000_blackwell", "rtx_pro_6000_sm120", "sm_120"):
         return _from_spec(
             "rtx_pro_6000_sm120",
             HARDWARE_SPECS["sm_120"],
             "Parameterized target profile from blackwell_fp32_profile.py:128-149 (NOT local host)",
+            host_ram_gb=176.0,
         )
     if key in ("colab_g4", "colab_g4_sm120"):
         return _from_spec(
             "colab_g4_sm120",
             HARDWARE_SPECS["sm_120"],
             "Parameterized Google Colab G4 (RTX PRO 6000 Blackwell, 13.08 CCU/h, NOT local host)",
+            host_ram_gb=176.0,
+        )
+    if key in ("h100_80g", "1x_h100_80g"):
+        return _from_spec(
+            "h100_80g",
+            HARDWARE_SPECS["sm_90"],
+            "Parameterized 1x NVIDIA H100 80 GiB HBM3 (72 GiB safe cap, discrete)",
+            host_ram_gb=160.0,
         )
     if key in ("h100", "sm_90", "h100_sm90", "colab_h100"):
         return _from_spec(
             "h100_sm90",
             HARDWARE_SPECS["sm_90"],
             "Parameterized target profile from blackwell_fp32_profile.py:172-190 (NOT local host)",
+            host_ram_gb=160.0,
+        )
+    if key in (
+        "2x_rtx_pro_6000",
+        "dual_rtx_pro_6000",
+        "2x_rtx_pro_6000_sm120",
+        "2x_rtx_pro_6000_192g",
+        "2x_rtx_pro_6000_192g_ddp",
+        "2x_rtx_pro_6000_192g_fsdp",
+        "2x_rtx_pro_6000_192g_zero2",
+        "2x_colab_g4",
+        "2x_colab_g4_sm120",
+    ):
+        suffix_smode: Literal["ddp", "zero2", "fsdp"] | None = None
+        if key.endswith("_fsdp"):
+            suffix_smode = "fsdp"
+        elif key.endswith("_zero2"):
+            suffix_smode = "zero2"
+        elif key.endswith("_ddp"):
+            suffix_smode = "ddp"
+        if suffix_smode is not None:
+            if explicit_smode is not None and explicit_smode != suffix_smode:
+                raise ValueError(
+                    f"CONFLICTING_SHARDING_MODE: profile {profile_id!r} encodes "
+                    f"sharding_mode={suffix_smode!r}, conflicting with explicit "
+                    f"sharding_mode={explicit_smode!r}"
+                )
+            eff_smode: Literal["ddp", "zero2", "fsdp"] = suffix_smode
+        else:
+            eff_smode = smode
+        spec = HARDWARE_SPECS["sm_120"]
+        pid_out = (
+            "2x_rtx_pro_6000_192g"
+            if key.startswith("2x_rtx_pro_6000_192g")
+            else "2x_rtx_pro_6000_sm120"
+        )
+        return HardwareProfileRecord(
+            profile_id=pid_out,
+            device_name=(
+                f"2x {spec.name} (192 GiB Aggregate / 96 GiB per Card, {eff_smode.upper()})"
+            ),
+            arch=spec.arch,
+            verification_status="PARAMETERIZED_TARGET_PROFILE",
+            vram_gb=round(2.0 * spec.vram_gb, 2),
+            usable_vram_gb=round(2.0 * spec.usable_vram_gb, 2),
+            fp32_strict_tflops=round(2.0 * spec.fp32_strict_tflops, 2),
+            bandwidth_gbs=round(2.0 * spec.bandwidth_gbs, 2),
+            sms=int(2 * spec.sms),
+            cpu_cores=32,
+            host_ram_gb=256.0,
+            ccu_per_hour=round(2.0 * spec.ccu_per_hour, 2),
+            max_workers=int(2 * spec.max_mps_workers),
+            evidence_note=(
+                f"Parameterized 2x RTX PRO 6000 Blackwell profile (2 x 96 GiB raw / "
+                f"84 GiB usable per GPU; sharding_mode={eff_smode}; unsharded DDP strictly capped "
+                "at 84 GiB/GPU; NOT local host)"
+            ),
+            num_gpus=2,
+            per_device_vram_gb=round(float(spec.vram_gb), 2),
+            per_device_usable_vram_gb=round(float(spec.usable_vram_gb), 2),
+            is_unified_memory=False,
+            sharding_mode=eff_smode,
         )
     raise ValueError(
         f"Unknown hardware profile {profile_id!r}; expected local, gb10_sm121, "
-        "rtx_pro_6000_sm120, colab_g4_sm120, or h100_sm90"
+        "dgx_gb10_unified_le117g, 1x_rtx_pro_6000_96g, rtx_pro_6000_sm120, colab_g4_sm120, "
+        "2x_rtx_pro_6000_192g, 2x_rtx_pro_6000_sm120, h100_80g, or h100_sm90"
     )
+
+
+def build_unified_gb10_hardware_profile(
+    *,
+    host_total_bytes: int,
+    host_available_bytes: int,
+    gpu_total_bytes: int,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    requested_fraction: float | None = None,
+) -> HardwareProfileRecord:
+    """Build dynamic DGX GB10 profile via `compute_safe_unified_cuda_memory_fraction`."""
+    safe_frac = compute_safe_unified_cuda_memory_fraction(
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_total_system_gib=max_total_system_gib,
+        min_os_headroom_gib=min_os_headroom_gib,
+        safety_margin_gib=safety_margin_gib,
+        requested_fraction=requested_fraction,
+    )
+    gib = float(1024**3)
+    gpu_gib = float(gpu_total_bytes) / gib
+    host_gib = float(host_total_bytes) / gib
+    host_used_gib = float(host_total_bytes - host_available_bytes) / gib
+    raw_usable = safe_frac * gpu_gib
+    # Floor to 1e-3 GiB so rounding NEVER exceeds max_total_system_gib or breaches OS headroom
+    usable_gib = math.floor(raw_usable * 1000.0) / 1000.0
+    if host_used_gib + usable_gib > float(max_total_system_gib):
+        usable_gib = math.floor((float(max_total_system_gib) - host_used_gib) * 1000.0) / 1000.0
+    if usable_gib <= 0.0:
+        raise MemoryError(
+            f"Insufficient unified-memory budget on GB10 after ceiling floor: "
+            f"usable_gib={usable_gib:.4f} <= 0.0 (host_used={host_used_gib:.2f} GiB)"
+        )
+    spec = HARDWARE_SPECS["sm_121"]
+    return HardwareProfileRecord(
+        profile_id="gb10_sm121_unified_dynamic",
+        device_name=f"{spec.name} (Dynamic Unified Cap <= {float(max_total_system_gib):.1f} GiB)",
+        arch="sm_121",
+        verification_status="PARAMETERIZED_TARGET_PROFILE",
+        vram_gb=round(gpu_gib, 3),
+        usable_vram_gb=usable_gib,
+        fp32_strict_tflops=spec.fp32_strict_tflops,
+        bandwidth_gbs=spec.bandwidth_gbs,
+        sms=spec.sms,
+        cpu_cores=20,
+        host_ram_gb=round(host_gib, 3),
+        ccu_per_hour=spec.ccu_per_hour,
+        max_workers=1,
+        evidence_note=(
+            f"Dynamic DGX GB10 unified budget via compute_safe_unified_cuda_memory_fraction "
+            f"(host_used={host_used_gib:.2f} GiB, safe_frac={safe_frac:.4f}, "
+            f"usable={usable_gib:.3f} GiB, max_total_system={float(max_total_system_gib):.1f} GiB)"
+        ),
+        num_gpus=1,
+        per_device_vram_gb=round(gpu_gib, 3),
+        per_device_usable_vram_gb=usable_gib,
+        is_unified_memory=True,
+        sharding_mode="ddp",
+        baseline_host_used_gb=round(host_used_gib, 3),
+    )
+
+
+def compute_hardware_memory_headroom(
+    hardware: str | HardwareProfileRecord,
+    *,
+    meminfo_path: str | Path | None = None,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    max_total_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    min_discrete_host_os_headroom_gib: float = 16.0,
+    sharding_mode: str | None = None,
+) -> dict[str, Any]:
+    """Compute unified (`<= 117 GiB`) vs discrete (`/proc/meminfo` host) dynamic headroom."""
+    max_uni_gb = _assert_finite_float(max_total_system_gib, "max_total_system_gib")
+    if max_uni_gb <= 0.0:
+        raise ValueError(f"max_total_system_gib must be > 0.0, got {max_uni_gb}")
+    min_os_gb = _assert_finite_float(min_os_headroom_gib, "min_os_headroom_gib")
+    if min_os_gb <= 0.0:
+        raise ValueError(f"min_os_headroom_gib must be > 0.0, got {min_os_gb}")
+    margin_gb = _assert_finite_float(safety_margin_gib, "safety_margin_gib")
+    if margin_gb <= 0.0:
+        raise ValueError(f"safety_margin_gib must be > 0.0, got {margin_gb}")
+    disc_os_gb = _assert_finite_float(
+        min_discrete_host_os_headroom_gib, "min_discrete_host_os_headroom_gib"
+    )
+    if disc_os_gb < 0.0:
+        raise ValueError(f"min_discrete_host_os_headroom_gib must be >= 0.0, got {disc_os_gb}")
+
+    hw = (
+        hardware
+        if isinstance(hardware, HardwareProfileRecord)
+        else get_hardware_profile(
+            hardware,
+            sharding_mode=sharding_mode,
+        )
+    )
+    smode = hw.sharding_mode if sharding_mode is None else _normalize_sharding_mode(sharding_mode)
+    _validate_hardware_profile_invariants(hw, eff_sharding=smode)
+    if (host_total_bytes is None) != (host_available_bytes is None):
+        raise ValueError(
+            "Partial host memory telemetry: provide BOTH host_total_bytes and host_available_bytes"
+        )
+
+    h_tot_b: int | None = None
+    h_avail_b: int | None = None
+    if host_total_bytes is not None and host_available_bytes is not None:
+        h_tot_b = _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
+        h_avail_b = _require_strict_int(host_available_bytes, "host_available_bytes", min_value=1)
+        if h_avail_b > h_tot_b:
+            raise ValueError(
+                f"host_available_bytes ({h_avail_b}) cannot exceed host_total_bytes ({h_tot_b})"
+            )
+    elif meminfo_path is not None:
+        h_tot_b, h_avail_b = read_linux_proc_meminfo_bytes(meminfo_path)
+
+    gib = float(1024**3)
+    if hw.effective_is_unified_memory:
+        if h_tot_b is not None and h_avail_b is not None:
+            dyn_hw = build_unified_gb10_hardware_profile(
+                host_total_bytes=h_tot_b,
+                host_available_bytes=h_avail_b,
+                gpu_total_bytes=h_tot_b,
+                max_total_system_gib=max_uni_gb,
+                min_os_headroom_gib=min_os_gb,
+                safety_margin_gib=margin_gb,
+            )
+            tot_gb = float(h_tot_b) / gib
+            used_gb = float(h_tot_b - h_avail_b) / gib
+            usable_gb = float(dyn_hw.usable_vram_gb)
+        else:
+            tot_gb = float(hw.vram_gb)
+            if hw.baseline_host_used_gb is not None:
+                used_gb = float(hw.baseline_host_used_gb)
+                if (
+                    max_uni_gb == DEFAULT_MAX_UNIFIED_SYSTEM_GIB
+                    and min_os_gb == DEFAULT_MIN_OS_HEADROOM_GIB
+                    and margin_gb == DEFAULT_UNIFIED_SAFETY_MARGIN_GIB
+                ):
+                    usable_gb = float(hw.effective_per_device_usable_vram_gb)
+                else:
+                    h_tot_est = max(2, int(round(tot_gb * gib)))
+                    h_avail_est = max(1, h_tot_est - int(round(used_gb * gib)))
+                    dyn_hw = build_unified_gb10_hardware_profile(
+                        host_total_bytes=h_tot_est,
+                        host_available_bytes=h_avail_est,
+                        gpu_total_bytes=h_tot_est,
+                        max_total_system_gib=max_uni_gb,
+                        min_os_headroom_gib=min_os_gb,
+                        safety_margin_gib=margin_gb,
+                    )
+                    usable_gb = float(dyn_hw.usable_vram_gb)
+            else:
+                usable_gb = float(hw.effective_per_device_usable_vram_gb)
+                used_gb = max(0.0, tot_gb - usable_gb - min_os_gb - margin_gb)
+        return {
+            "profile_id": hw.profile_id,
+            "arch": hw.arch,
+            "is_unified_memory": True,
+            "num_gpus": 1,
+            "sharding_mode": "ddp",
+            "per_device_vram_gb": round(tot_gb, 3),
+            "per_device_usable_vram_gb": round(usable_gb, 3),
+            "aggregate_vram_gb": round(tot_gb, 3),
+            "aggregate_usable_vram_gb": round(usable_gb, 3),
+            "total_host_ram_gb": round(tot_gb, 3),
+            "usable_host_ram_gb": round(usable_gb, 3),
+            "host_used_gb": round(used_gb, 3),
+            "max_unified_system_gib": float(max_uni_gb),
+            "bema_cpu_offload_allowed": False,
+        }
+
+    if h_tot_b is not None and h_avail_b is not None:
+        tot_host_gb = float(h_tot_b) / gib
+        avail_host_gb = float(h_avail_b) / gib
+        used_host_gb = tot_host_gb - avail_host_gb
+        usable_host_gb = max(0.0, avail_host_gb - disc_os_gb)
+    else:
+        tot_host_gb = float(hw.host_ram_gb) if hw.host_ram_gb > 0.0 else 176.0
+        used_host_gb = 0.0
+        usable_host_gb = max(0.0, tot_host_gb - disc_os_gb)
+
+    return {
+        "profile_id": hw.profile_id,
+        "arch": hw.arch,
+        "is_unified_memory": False,
+        "num_gpus": int(hw.num_gpus),
+        "sharding_mode": smode,
+        "per_device_vram_gb": round(hw.effective_per_device_vram_gb, 3),
+        "per_device_usable_vram_gb": round(hw.effective_per_device_usable_vram_gb, 3),
+        "aggregate_vram_gb": round(float(hw.vram_gb), 3),
+        "aggregate_usable_vram_gb": round(float(hw.usable_vram_gb), 3),
+        "total_host_ram_gb": round(tot_host_gb, 3),
+        "usable_host_ram_gb": round(usable_host_gb, 3),
+        "host_used_gb": round(used_host_gb, 3),
+        "max_unified_system_gib": None,
+        "bema_cpu_offload_allowed": (hw.arch != "cpu"),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -4615,6 +5244,679 @@ class FamilyAutoSizePlan:
     autocast_enabled: Literal[False] = False
     matmul_precision: Literal["highest"] = "highest"
     bytes_per_param_optimizer_fp32: int = 16
+    muon_lr: float = 0.0
+    adamw_weight_decay: float = 0.0
+    mup_base_width: int = 64
+    completep_depth_alpha: float = 1.0
+    rho_sde: float = 1.0
+    pre_cooldown_vram_gb: float = 0.0
+    cooldown_vram_gb: float = 0.0
+    sharding_mode: Literal["ddp", "zero2", "fsdp"] = "ddp"
+    bema_cpu_offload: bool = False
+    frozen_shadowed_params: int = 0
+    host_bema_offload_gb: float = 0.0
+    per_device_usable_vram_gb: float = 0.0
+
+
+# Canonical verified Mode-A (< 2024-01-01T00:00:00Z) full-dataset specifications (#3065 Sec 1.1)
+V15_MOM0_PRE_COOLDOWN_BYTES_PER_PARAM: int = 16  # muon_momentum=0.0: param+grad+x+z
+V15_PRE_COOLDOWN_BYTES_PER_PARAM: int = 20  # param(4)+grad(4)+x(4)+z(4)+mom/v(4)
+V15_MOM0_BEMA_COOLDOWN_BYTES_PER_PARAM: int = 24  # muon_momentum=0.0 + bema_anchor + bema_ema
+V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM: int = 28  # 20 + bema_anchor(4) + bema_ema(4)
+V15_EAGER_BEMA_BYTES_PER_PARAM: int = 36  # legacy eager 4x BEMA buffers
+BEMA_OFFLOAD_PINNED_RING_GIB: float = 64.0 / 1024.0  # 4 x 16 MiB = 64 MiB pinned D2H ring
+V15_ADAMW_WD_MAX_CAP: float = 0.10  # prevents 0.480 WD blow-up on AdamW groups at D=2048..4096
+V15_MUON_WD_MAX_CAP: float = 0.10  # prevents >0.10 Muon WD blow-up at large batch_ratio (bs=64)
+V15_CANONICAL_4B_WIDTH_LADDER: tuple[int, ...] = (
+    4160,
+    4352,
+    4608,
+    4736,
+    4992,
+    5120,
+    5632,
+    6144,
+)
+_V15_4B_DEPTH_BY_FAMILY: Mapping[str, int] = MappingProxyType(
+    {
+        "F1": 6,
+        "F2": 6,
+        "F3": 8,
+        "F4": 6,
+        "F5": 6,
+    }
+)
+
+V15_FULL_DATASET_SPECS: Mapping[str, Mapping[str, Any]] = {
+    "DS1": {
+        "date_span": "1926-07-01..2023-12-31",
+        "canonical_unique_instruments": 48_791,
+        "total_sessions": 36_787,
+        "total_rows": 67_847_230,
+        "joint_peak_active_assets": 15_030,
+        "peak_active_assets": {"US": 10_370, "CN": 5_082, "CRYPTO": 375, "JOINT": 15_030},
+        "canonical_instruments_by_market": {
+            "US": 42_045,
+            "CN": 6_241,
+            "CRYPTO": 431,
+            "JOINT": 48_791,
+        },
+        "sessions_by_market": {"US": 25_648, "CN": 7_746, "CRYPTO": 3_393, "JOINT": 36_787},
+        "logical_phys_dim": {"US": 365, "CN": 370, "CRYPTO": 192, "JOINT": 370},
+        "physical_panel_dim": {"US": 253, "CN": 258, "CRYPTO": 80, "JOINT": 258},
+    },
+    "DS2": {
+        "date_span": "2000-01-03..2023-12-31",
+        "canonical_unique_instruments": 21_049,
+        "total_sessions": 15_246,
+        "total_rows": 46_384_738,
+        "joint_peak_active_assets": 15_030,
+        "peak_active_assets": {"US": 9_573, "CN": 5_082, "CRYPTO": 375, "JOINT": 15_030},
+        "canonical_instruments_by_market": {
+            "US": 15_300,
+            "CN": 5_318,
+            "CRYPTO": 431,
+            "JOINT": 21_049,
+        },
+        "sessions_by_market": {"US": 6_037, "CN": 5_816, "CRYPTO": 3_393, "JOINT": 15_246},
+        "logical_phys_dim": {"US": 365, "CN": 370, "CRYPTO": 192, "JOINT": 370},
+        "physical_panel_dim": {"US": 253, "CN": 258, "CRYPTO": 80, "JOINT": 258},
+    },
+}
+
+# Exact meta-device-calibrated full-stack (Backbone + V15 Native Bundle + Wave-3 + Wave-4)
+# quadratic & linear parameter coefficients per canonical family (#3065 Sec 1.4):
+# At D=2048, L=4: F1=683.9M, F2=718.2M, F3=888.4M, F4=800.3M, F5=932.3M;
+# exact per-layer backbone slope = 4*D^2 + D measured across L in {2, 3, 4, 6}.
+V15_FULLSTACK_FAMILY_COEFFS: Mapping[str, Mapping[str, float]] = {
+    "F1": {
+        "backbone_base_d2": 37.3,
+        "per_layer_d2": 4.0,
+        "v15_native_d2": 30.5,
+        "wave3_d2": 62.3,
+        "wave4_d2": 16.0,
+        "linear_d": 2000.0,
+        "phys_d_mult": 4.0,
+        "base_experts": 1.0,
+    },
+    "F2": {
+        "backbone_base_d2": 46.9,
+        "per_layer_d2": 4.0,
+        "v15_native_d2": 30.5,
+        "wave3_d2": 56.75,
+        "wave4_d2": 20.0,
+        "linear_d": 2100.0,
+        "phys_d_mult": 4.0,
+        "base_experts": 1.0,
+    },
+    "F3": {
+        "backbone_base_d2": 90.5,
+        "per_layer_d2": 4.0,
+        "v15_native_d2": 30.5,
+        "wave3_d2": 57.75,
+        "wave4_d2": 16.0,
+        "linear_d": 2100.0,
+        "phys_d_mult": 4.0,
+        "base_experts": 8.0,
+    },
+    "F4": {
+        "backbone_base_d2": 60.5,
+        "per_layer_d2": 4.0,
+        "v15_native_d2": 30.5,
+        "wave3_d2": 62.75,
+        "wave4_d2": 20.0,
+        "linear_d": 2100.0,
+        "phys_d_mult": 4.0,
+        "base_experts": 1.0,
+    },
+    "F5": {
+        "backbone_base_d2": 91.5,
+        "per_layer_d2": 4.0,
+        "v15_native_d2": 30.5,
+        "wave3_d2": 67.3,
+        "wave4_d2": 16.0,
+        "linear_d": 2000.0,
+        "phys_d_mult": 4.0,
+        "base_experts": 8.0,
+    },
+}
+
+
+# Calibrated V15 full-stack tier coefficients distinguishing DS2 (US_2013 canonical) vs
+# DS1_MM3 (US_2015 MM3) trainable parameters AND exact frozen_shadowed_params (+4 B/p static VRAM,
+# 0 B/p optimizer state), matching ALL 24 #3160/#3186 meta-device ground truths within < 0.35%.
+V15_FULLSTACK_TIER_COEFFS: Mapping[str, Mapping[str, float]] = MappingProxyType(
+    {
+        "F1": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": 18.53,
+                "backbone_base_d2_ds1_mm3": 30.35,
+                "per_layer_d2": 4.0,
+                "v15_native_d2": 30.5,
+                "wave3_d2": 62.30,
+                "wave4_d2": 16.0,
+                "linear_d": 2000.0,
+                "phys_d_mult": 4.0,
+                "frozen_d2": 7.0,
+                "frozen_d1": 47.0,
+                "base_experts": 1.0,
+            }
+        ),
+        "F2": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": 31.00,
+                "backbone_base_d2_ds1_mm3": 45.00,
+                "per_layer_d2": 4.0,
+                "v15_native_d2": 30.5,
+                "wave3_d2": 56.75,
+                "wave4_d2": 20.0,
+                "linear_d": 2100.0,
+                "phys_d_mult": 4.0,
+                "frozen_d2": 2.0,
+                "frozen_d1": 30.0,
+                "base_experts": 1.0,
+            }
+        ),
+        "F3": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": 77.93,
+                "backbone_base_d2_ds1_mm3": 80.10,
+                "per_layer_d2": 4.0,
+                "v15_native_d2": 30.5,
+                "wave3_d2": 57.75,
+                "wave4_d2": 16.0,
+                "linear_d": 2100.0,
+                "phys_d_mult": 4.0,
+                "frozen_d2": 6.0,
+                "frozen_d1": 34.0,
+                "base_experts": 6.0,
+            }
+        ),
+        "F4": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": 44.00,
+                "backbone_base_d2_ds1_mm3": 56.05,
+                "per_layer_d2": 4.0,
+                "v15_native_d2": 30.5,
+                "wave3_d2": 62.75,
+                "wave4_d2": 20.0,
+                "linear_d": 2100.0,
+                "phys_d_mult": 4.0,
+                "frozen_d2": 4.5,
+                "frozen_d1": 76.0,
+                "base_experts": 1.0,
+            }
+        ),
+        "F5": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": 89.57,
+                "backbone_base_d2_ds1_mm3": 90.00,
+                "per_layer_d2": 4.0,
+                "v15_native_d2": 30.5,
+                "wave3_d2": 67.30,
+                "wave4_d2": 16.0,
+                "linear_d": 2000.0,
+                "phys_d_mult": 4.0,
+                "frozen_d2": 4.0,
+                "frozen_d1": 17.0,
+                "base_experts": 8.0,
+            }
+        ),
+    }
+)
+
+
+def estimate_v15_family_parameter_breakdown(
+    *,
+    family_id: str,
+    width: int,
+    depth: int,
+    multimodal_tier: Literal["DS2", "DS1_MM3"] = "DS2",
+    phys_dim: int | None = None,
+    num_experts: int | None = None,
+) -> dict[str, Any]:
+    """Calibrated V15 full-stack trainable vs `frozen_shadowed_params` breakdown (`MEM-BUG-06`).
+
+    Parameterizes `multimodal_tier` (`DS2` US_2013 canonical vs `DS1_MM3` US_2015 multimodal MM3)
+    and separates `trainable_params` (`16/20/24/28 B/p`) from `frozen_shadowed_params`
+    (`+4 B/p` static VRAM only, `0 B/p` optimizer state), matching all 24 `#3160`/`#3186`
+    meta-device ground truths (`500M / 1B / 4B`, `F1..F5`) within `< 0.35%`.
+    """
+    fid = _assert_canonical_family(family_id)
+    d_i = _require_strict_int(width, "width", min_value=1, max_value=16384)
+    l_i = _require_strict_int(depth, "depth", min_value=1, max_value=64)
+    tier = _normalize_multimodal_tier(multimodal_tier)
+    p_i = (
+        (253 if tier == "DS1_MM3" else 169)
+        if phys_dim is None
+        else _require_strict_int(phys_dim, "phys_dim", min_value=1)
+    )
+    c = V15_FULLSTACK_TIER_COEFFS[fid]
+    bb_base = c["backbone_base_d2_ds1_mm3"] if tier == "DS1_MM3" else c["backbone_base_d2_ds2"]
+    extra_exp_d2 = 0.0
+    if num_experts is not None:
+        e_i = _require_strict_int(num_experts, "num_experts", min_value=1)
+        if fid in ("F3", "F5"):
+            base_e = int(c["base_experts"])
+            if e_i != base_e:
+                extra_exp_d2 = max(-0.5 * bb_base, 4.0 * float(e_i - base_e))
+
+    d2 = float(d_i * d_i)
+    bb_d2 = bb_base + c["per_layer_d2"] * float(l_i) + extra_exp_d2
+    backbone_params = int(round(bb_d2 * d2 + (c["phys_d_mult"] * float(p_i) + float(l_i)) * d_i))
+    v15_native_params = int(round(c["v15_native_d2"] * d2 + 1806.0 * d_i))
+    wave3_params = int(round(c["wave3_d2"] * d2 + (c["linear_d"] - 1806.0 - 42.0) * d_i))
+    wave4_params = int(round(c["wave4_d2"] * d2 + 42.0 * d_i))
+    trainable_params = backbone_params + v15_native_params + wave3_params + wave4_params
+    frozen_shadowed_params = int(round(c["frozen_d2"] * d2 + c["frozen_d1"] * float(d_i)))
+    gib = float(1024**3)
+    return {
+        "family_id": fid,
+        "width": d_i,
+        "depth": l_i,
+        "multimodal_tier": tier,
+        "phys_dim": p_i,
+        "backbone_params": backbone_params,
+        "v15_native_params": v15_native_params,
+        "wave3_params": wave3_params,
+        "wave4_params": wave4_params,
+        "trainable_params": trainable_params,
+        "frozen_shadowed_params": frozen_shadowed_params,
+        "total_resident_params": trainable_params + frozen_shadowed_params,
+        "frozen_static_vram_gb": round((4.0 * float(frozen_shadowed_params)) / gib, 4),
+    }
+
+
+def estimate_v15_fullstack_params_and_vram(
+    *,
+    family_id: str,
+    width: int,
+    depth: int,
+    n_assets: int,
+    phys_dim: int = 365,
+    batch_size: int = 1,
+    gradient_checkpointing: bool = True,
+    zero_copy: bool = True,
+    bytes_per_param: int = V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM,
+    num_experts: int | None = None,
+    allocator_frag_mult: float = 1.15,
+    multimodal_tier: Literal["DS2", "DS1_MM3"] | None = None,
+    bema_cpu_offload: bool = False,
+    is_unified_memory: bool = False,
+    sharding_mode: str = "ddp",
+    num_gpus: int = 1,
+) -> dict[str, Any]:
+    """Meta-device-calibrated pure-IEEE-FP32 full-stack parameter & VRAM estimator (`F1..F5`).
+
+    Models the complete V15 production stack (`Backbone + V15 Native Bundle + Wave-3 + Wave-4`),
+    real `ScheduleFreeMuonOptimizer` state (`16/20 B/p` pre-cooldown, `24/28 B/p` lazy-BEMA
+    cooldown, discrete-only `bema_cpu_offload=True` moving `8 B/p` to Host DDR5 + `64 MiB` ring
+    while strictly claiming `0 B` saved on `is_unified_memory=True`), multi-GPU `ddp` vs `zero2`
+    vs `fsdp` per-GPU sharding, `frozen_shadowed_params` (`+4 B/p` static VRAM), and real
+    checkpointed vs uncheckpointed activations scaled linearly by `batch_size`.
+    """
+    fid = _assert_canonical_family(family_id)
+    d_i = _require_strict_int(width, "width", min_value=1, max_value=16384)
+    l_i = _require_strict_int(depth, "depth", min_value=1, max_value=64)
+    n_i = _require_strict_int(n_assets, "n_assets", min_value=1)
+    p_i = _require_strict_int(phys_dim, "phys_dim", min_value=1)
+    b_i = _require_strict_int(batch_size, "batch_size", min_value=1)
+    ckpt_b = _require_strict_bool(gradient_checkpointing, "gradient_checkpointing")
+    zc_b = _require_strict_bool(zero_copy, "zero_copy")
+    offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+    unified_b = _require_strict_bool(is_unified_memory, "is_unified_memory")
+    smode = _normalize_sharding_mode(sharding_mode)
+    g_i = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    if smode in ("fsdp", "zero2") and g_i < 2:
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+            f"got num_gpus={g_i}"
+        )
+    bpp_i = _require_strict_int(bytes_per_param, "bytes_per_param", min_value=4)
+    if bpp_i not in (16, 20, 24, 28, 36):
+        raise ValueError(
+            f"bytes_per_param must be one of (16, 20, 24, 28, 36) IEEE FP32 states, got {bpp_i}"
+        )
+    frag_f = _assert_finite_float(allocator_frag_mult, "allocator_frag_mult")
+    if frag_f < 1.0:
+        raise ValueError(f"allocator_frag_mult must be >= 1.0, got {frag_f}")
+
+    tier_norm = None if multimodal_tier is None else _normalize_multimodal_tier(multimodal_tier)
+    gib = float(1024**3)
+
+    if tier_norm is not None:
+        brk = estimate_v15_family_parameter_breakdown(
+            family_id=fid,
+            width=d_i,
+            depth=l_i,
+            multimodal_tier=tier_norm,
+            phys_dim=p_i,
+            num_experts=num_experts,
+        )
+        backbone_params = int(brk["backbone_params"])
+        v15_native_params = int(brk["v15_native_params"])
+        wave3_params = int(brk["wave3_params"])
+        wave4_params = int(brk["wave4_params"])
+        trainable_params = int(brk["trainable_params"])
+        frozen_shadowed_params = int(brk["frozen_shadowed_params"])
+        total_params = trainable_params
+        total_resident_params = int(brk["total_resident_params"])
+        include_frozen_vram = True
+    else:
+        c = V15_FULLSTACK_FAMILY_COEFFS[fid]
+        extra_exp_d2 = 0.0
+        if num_experts is not None:
+            e_i = _require_strict_int(num_experts, "num_experts", min_value=1)
+            if fid in ("F3", "F5"):
+                base_e = int(c["base_experts"])
+                if e_i != base_e:
+                    extra_exp_d2 = max(
+                        -0.5 * c["backbone_base_d2"],
+                        4.0 * float(e_i - base_e),
+                    )
+        d2 = float(d_i * d_i)
+        bb_d2 = c["backbone_base_d2"] + c["per_layer_d2"] * float(l_i) + extra_exp_d2
+        backbone_params = int(
+            round(bb_d2 * d2 + (c["phys_d_mult"] * float(p_i) + float(l_i)) * d_i)
+        )
+        v15_native_params = int(round(c["v15_native_d2"] * d2 + 1806.0 * d_i))
+        wave3_params = int(round(c["wave3_d2"] * d2 + (c["linear_d"] - 1806.0 - 42.0) * d_i))
+        wave4_params = int(round(c["wave4_d2"] * d2 + 42.0 * d_i))
+        total_params = backbone_params + v15_native_params + wave3_params + wave4_params
+        tc_frz = V15_FULLSTACK_TIER_COEFFS[fid]
+        frozen_shadowed_params = int(
+            round(tc_frz["frozen_d2"] * d2 + tc_frz["frozen_d1"] * float(d_i))
+        )
+        trainable_params = max(1, total_params - frozen_shadowed_params)
+        total_resident_params = total_params
+        include_frozen_vram = False
+
+    def _per_gpu_bpp(raw_bpp: int) -> float:
+        if smode == "ddp":
+            return float(raw_bpp)
+        if smode == "zero2":
+            return 4.0 + float(max(0, raw_bpp - 4)) / float(g_i)
+        return float(raw_bpp) / float(g_i)
+
+    # Lazy BEMA CPU offload only applies when BEMA is active (bpp_i in (24, 28), 8 B/p BEMA).
+    # Pre-cooldown (16, 20 B/p) has 0 lazy BEMA allocated; eager 36 B/p is unoffloaded.
+    bema_offload_applicable = offload_b and (bpp_i in (24, 28))
+    eff_offload = bema_offload_applicable and (not unified_b)
+    ring_gb = BEMA_OFFLOAD_PINNED_RING_GIB if bema_offload_applicable else 0.0
+    if eff_offload:
+        sel_gpu_bpp_raw = bpp_i - 8
+        offload_bpp = 8
+    else:
+        sel_gpu_bpp_raw = bpp_i
+        offload_bpp = 0
+
+    frz_div = float(g_i) if smode == "fsdp" else 1.0
+    frozen_vram_gb = (4.0 * float(frozen_shadowed_params) / frz_div) / gib
+    extra_frz_gb = frozen_vram_gb if include_frozen_vram else 0.0
+
+    pre_cool_bpp_eff = (
+        V15_MOM0_PRE_COOLDOWN_BYTES_PER_PARAM
+        if bpp_i in (16, 24)
+        else V15_PRE_COOLDOWN_BYTES_PER_PARAM
+    )
+    cool_bpp_eff = (
+        V15_MOM0_BEMA_COOLDOWN_BYTES_PER_PARAM
+        if bpp_i in (16, 24)
+        else V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM
+    )
+    static_pre_cool_gb = (_per_gpu_bpp(pre_cool_bpp_eff) * float(total_params)) / gib + extra_frz_gb
+    static_cool_gb = (_per_gpu_bpp(cool_bpp_eff) * float(total_params)) / gib + extra_frz_gb
+    static_eager_bema_gb = (
+        _per_gpu_bpp(V15_EAGER_BEMA_BYTES_PER_PARAM) * float(total_params)
+    ) / gib + extra_frz_gb
+    static_sel_gb = (_per_gpu_bpp(sel_gpu_bpp_raw) * float(total_params)) / gib + extra_frz_gb
+
+    if eff_offload:
+        saved_bpp = _per_gpu_bpp(bpp_i) - _per_gpu_bpp(sel_gpu_bpp_raw)
+        bema_offload_vram_saved_gb = (saved_bpp * float(total_params)) / gib
+    else:
+        bema_offload_vram_saved_gb = 0.0
+
+    host_copies = float(g_i) if smode == "ddp" else 1.0
+    host_bema_offload_gb = (
+        (host_copies * (float(offload_bpp) * float(total_params)) / gib + float(g_i) * ring_gb)
+        if eff_offload and offload_bpp > 0
+        else (ring_gb if bema_offload_applicable and unified_b else 0.0)
+    )
+
+    # Calibrated against #3065 Table 1.5 & Blueprint Sec 2.2 (selective checkpointing + chunked HED)
+    per_session_act_ckpt_gb = (
+        float(n_i) * float(d_i) * (16.0 + 4.0 * float(l_i)) * 4.0
+        + float(n_i) * float(p_i) * 16.0 * 4.0
+    ) / gib
+    per_session_act_gb = per_session_act_ckpt_gb if ckpt_b else (12.0 * per_session_act_ckpt_gb)
+    act_vram_gb = float(b_i) * per_session_act_gb
+
+    buf_gb = 0.02 if zc_b else min(27.6, (float(n_i) * float(p_i) * 1200.0 * 4.0) / gib)
+    if tier_norm is not None:
+        if d_i <= 1024:
+            transient_gb = 1.20
+        elif d_i <= 1920:
+            transient_gb = 2.00
+        elif d_i <= 2688:
+            transient_gb = 2.85
+        else:
+            transient_gb = 4.70
+        pre_cool_alloc_gb = static_pre_cool_gb + act_vram_gb + transient_gb
+        cool_alloc_gb = static_cool_gb + act_vram_gb + transient_gb
+        peak_alloc_gb = static_sel_gb + ring_gb + act_vram_gb + transient_gb
+        # Under expandable_segments:True VMM, persistent static slabs are 1.0x contiguous;
+        # allocator_frag_mult applies strictly to dynamic activations & transient workspaces.
+        est_reserved_gb = static_sel_gb + ring_gb + (act_vram_gb + transient_gb) * frag_f
+        est_total_gb = est_reserved_gb + buf_gb
+    else:
+        if d_i <= 1024:
+            transient_gb = 0.85
+        else:
+            n_extra = min(1.0, max(0.0, float(n_i - 10_370) / 4_660.0))
+            transient_gb = 1.10 + 0.30 * n_extra
+        pre_cool_alloc_gb = static_pre_cool_gb + act_vram_gb + transient_gb
+        cool_alloc_gb = static_cool_gb + act_vram_gb + transient_gb
+        peak_alloc_gb = static_sel_gb + ring_gb + act_vram_gb + transient_gb
+        est_reserved_gb = peak_alloc_gb * frag_f
+        est_total_gb = est_reserved_gb + buf_gb
+
+    return {
+        "family_id": fid,
+        "width": d_i,
+        "depth": l_i,
+        "n_assets": n_i,
+        "phys_dim": p_i,
+        "batch_size": b_i,
+        "gradient_checkpointing": ckpt_b,
+        "zero_copy": zc_b,
+        "bytes_per_param": bpp_i,
+        "multimodal_tier": tier_norm if tier_norm is not None else "legacy_mm3",
+        "backbone_params": backbone_params,
+        "v15_native_params": v15_native_params,
+        "wave3_params": wave3_params,
+        "wave4_params": wave4_params,
+        "trainable_params": trainable_params,
+        "frozen_shadowed_params": frozen_shadowed_params,
+        "total_resident_params": total_resident_params,
+        "total_params": total_params,
+        "frozen_vram_gb": round(frozen_vram_gb, 4),
+        "bema_cpu_offload": offload_b,
+        "bema_cpu_offload_effective": eff_offload,
+        "bema_pinned_ring_gb": round(ring_gb, 4),
+        "bema_offload_vram_saved_gb": round(bema_offload_vram_saved_gb, 3),
+        "host_bema_offload_gb": round(host_bema_offload_gb, 3),
+        "is_unified_memory": unified_b,
+        "sharding_mode": smode,
+        "num_gpus": g_i,
+        "static_pre_cooldown_gb": round(static_pre_cool_gb, 3),
+        "static_cooldown_gb": round(static_cool_gb, 3),
+        "static_eager_bema_gb": round(static_eager_bema_gb, 3),
+        "per_gpu_static_vram_gb": round(static_sel_gb, 3),
+        "per_session_act_vram_gb": round(per_session_act_gb, 4),
+        "act_vram_gb": round(act_vram_gb, 3),
+        "transient_overhead_gb": round(transient_gb, 3),
+        "pre_cooldown_alloc_gb": round(pre_cool_alloc_gb, 3),
+        "cooldown_alloc_gb": round(cool_alloc_gb, 3),
+        "peak_alloc_vram_gb": round(peak_alloc_gb, 3),
+        "session_buf_vram_gb": round(buf_gb, 3),
+        "est_reserved_vram_gb": round(est_reserved_gb, 3),
+        "est_total_vram_gb": round(est_total_gb, 3),
+        "per_gpu_est_total_vram_gb": round(est_total_gb, 3),
+        "aggregate_est_total_vram_gb": round(est_total_gb * float(g_i), 3),
+    }
+
+
+def compute_unified_v15_mup_completep_transfer(
+    *,
+    family_id: str,
+    target_width: int,
+    target_depth: int,
+    base_width: int | None = None,
+    base_depth: int | None = None,
+    depth_alpha: float | None = None,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    base_lr_override: float | None = None,
+    weight_decay_override: float | None = None,
+    adamw_wd_cap: float = V15_ADAMW_WD_MAX_CAP,
+    muon_wd_cap: float = V15_MUON_WD_MAX_CAP,
+) -> dict[str, Any]:
+    """Canonical unified `muP` / `Complete(d)P` / Modular Duality transfer (`d_base=64`).
+
+    Delegates directly to `v15_hpo_and_scaling_verifier.py` so `verifier`,
+    `full_dataset_autosize_hpo_fp32.py`, and `metrics_45_autosize_audit.py` have `0.0`
+    LR divergence, exact `rho_sde = sqrt(batch_ratio / duration_ratio)`, exact per-family
+    `gamma_muon` (`1.4..1.6`), and `adamw_hidden_wd <= adamw_wd_cap` (eliminating `0.480` blow-up).
+    """
+    from mars_titan.v15.tier_b.v15_hpo_and_scaling_verifier import (
+        COMPLETEP_ALPHA_DEFAULT,
+        PROXY_BASE_DEPTH_DEFAULT,
+        PROXY_BASE_WIDTH_DEFAULT,
+        compute_mup_completep_param_scales,
+        transfer_v15_preset_to_width,
+    )
+
+    fid = _assert_canonical_family(family_id)
+    d0 = (
+        PROXY_BASE_WIDTH_DEFAULT
+        if base_width is None
+        else _require_strict_int(base_width, "base_width", min_value=1)
+    )
+    l0 = (
+        PROXY_BASE_DEPTH_DEFAULT
+        if base_depth is None
+        else _require_strict_int(base_depth, "base_depth", min_value=1)
+    )
+    d1 = _require_strict_int(target_width, "target_width", min_value=1)
+    l1 = _require_strict_int(target_depth, "target_depth", min_value=1)
+    alpha_f = (
+        COMPLETEP_ALPHA_DEFAULT
+        if depth_alpha is None
+        else _assert_finite_float(depth_alpha, "depth_alpha")
+    )
+    if alpha_f < 0.0:
+        raise ValueError(f"depth_alpha must be >= 0.0, got {alpha_f}")
+    mb_f = _assert_finite_float(batch_ratio, "batch_ratio")
+    md_f = _assert_finite_float(duration_ratio, "duration_ratio")
+    wd_cap_f = _assert_finite_float(adamw_wd_cap, "adamw_wd_cap")
+    muon_wd_cap_f = _assert_finite_float(muon_wd_cap, "muon_wd_cap")
+    if mb_f <= 0.0:
+        raise ValueError(f"batch_ratio must be > 0.0, got {mb_f}")
+    if md_f <= 0.0:
+        raise ValueError(f"duration_ratio must be > 0.0, got {md_f}")
+    if wd_cap_f < 0.0:
+        raise ValueError(f"adamw_wd_cap must be >= 0.0, got {wd_cap_f}")
+    if muon_wd_cap_f < 0.0:
+        raise ValueError(f"muon_wd_cap must be >= 0.0, got {muon_wd_cap_f}")
+
+    fid_lit: Literal["F1", "F2", "F3", "F4", "F5"] = (
+        "F1"
+        if fid == "F1"
+        else ("F2" if fid == "F2" else ("F3" if fid == "F3" else ("F4" if fid == "F4" else "F5")))
+    )
+    preset_t = transfer_v15_preset_to_width(
+        fid_lit,
+        target_width=d1,
+        target_depth=l1,
+        base_width=d0,
+        base_depth=l0,
+        depth_alpha=alpha_f,
+    )
+    scales = compute_mup_completep_param_scales(
+        d_base=d0,
+        d_target=d1,
+        L_base=l0,
+        L_target=l1,
+        alpha=alpha_f,
+        batch_ratio=mb_f,
+        duration_ratio=md_f,
+    )
+    rho_sde = float(scales["rho_sde"])
+    depth_lr_mult = float(scales["m_L"]) ** (alpha_f - 1.0)
+    gamma_muon = float(preset_t.muon_hidden_lr) / max(
+        float(preset_t.adamw_input_lr) * depth_lr_mult, 1e-18
+    )
+
+    if base_lr_override is not None:
+        lr0 = _assert_finite_float(base_lr_override, "base_lr_override")
+        if lr0 <= 0.0:
+            raise ValueError(f"base_lr_override must be > 0.0, got {lr0}")
+        adamw_hidden_lr = lr0 * float(scales["adamw_hidden_lr_mult"])
+        adamw_readout_lr = lr0 * float(scales["adamw_readout_lr_mult"])
+        adamw_embedding_lr = lr0 * float(scales["adamw_embedding_lr_mult"])
+        muon_hidden_lr = lr0 * gamma_muon * float(scales["muon_hidden_lr_mult"])
+    else:
+        lr0 = float(preset_t.adamw_input_lr)
+        adamw_hidden_lr = float(preset_t.adamw_hidden_lr) * rho_sde
+        adamw_readout_lr = float(preset_t.adamw_readout_lr) * rho_sde
+        adamw_embedding_lr = float(preset_t.adamw_input_lr) * rho_sde
+        muon_hidden_lr = float(preset_t.muon_hidden_lr) * rho_sde
+
+    if weight_decay_override is not None:
+        wd0 = _assert_finite_float(weight_decay_override, "weight_decay_override")
+        if wd0 < 0.0:
+            raise ValueError(f"weight_decay_override must be >= 0.0, got {wd0}")
+        muon_hidden_wd_uncapped = wd0 * float(scales["muon_hidden_wd_mult"])
+        adamw_hidden_wd_uncapped = wd0 * float(scales["adamw_hidden_wd_mult"])
+    else:
+        muon_hidden_wd_uncapped = float(preset_t.muon_hidden_wd) * rho_sde
+        adamw_hidden_wd_uncapped = float(preset_t.adamw_hidden_wd) * rho_sde
+        wd0 = float(preset_t.muon_hidden_wd) / max(float(scales["m_L"]) ** (1.0 - alpha_f), 1e-18)
+
+    muon_hidden_wd = min(muon_wd_cap_f, muon_hidden_wd_uncapped)
+    adamw_hidden_wd = min(wd_cap_f, adamw_hidden_wd_uncapped)
+    return {
+        "family_id": fid,
+        "base_width": d0,
+        "base_depth": l0,
+        "target_width": d1,
+        "target_depth": l1,
+        "depth_alpha": alpha_f,
+        "m_N": float(scales["m_N"]),
+        "m_L": float(scales["m_L"]),
+        "batch_ratio": mb_f,
+        "duration_ratio": md_f,
+        "rho_sde": rho_sde,
+        "base_lr_adamw": lr0,
+        "base_weight_decay": wd0,
+        "muon_adamw_lr_ratio": round(gamma_muon, 6),
+        "adamw_hidden_lr": adamw_hidden_lr,
+        "adamw_readout_lr": adamw_readout_lr,
+        "adamw_embedding_lr": adamw_embedding_lr,
+        "muon_hidden_lr": muon_hidden_lr,
+        "muon_hidden_wd": muon_hidden_wd,
+        "muon_hidden_wd_uncapped": muon_hidden_wd_uncapped,
+        "muon_wd_cap": muon_wd_cap_f,
+        "adamw_hidden_wd": adamw_hidden_wd,
+        "adamw_hidden_wd_uncapped": adamw_hidden_wd_uncapped,
+        "adamw_wd_cap": wd_cap_f,
+        "residual_branch_scale": float(scales["residual_branch_scale"]),
+        "n_heads": int(scales["n_heads"]),
+        "head_dim": int(scales["head_dim"]),
+        "padded_d_model": int(scales["padded_d_model"]),
+        "attn_scale": float(scales["attn_scale"]),
+    }
 
 
 # Canonical horizon overlap length L_h (consecutive decision steps over which labels overlap)
@@ -4912,8 +6214,10 @@ class V15EffectiveInfoAutoSizer:
         n_assets: int,
         grad_ckpt: bool,
         zero_copy: bool,
+        batch_size: int = 1,
     ) -> tuple[int, float]:
         """Strict IEEE FP32 param count & peak VRAM (GB) aligned with autosize_hpo_fp32.py:680."""
+        b_i = _require_strict_int(batch_size, "batch_size", min_value=1)
         d = float(width)
         l_val = float(depth)
         e = float(experts)
@@ -4922,7 +6226,7 @@ class V15EffectiveInfoAutoSizer:
         params = int(round((12.0 * l_val + 4.0 * e) * (d * d) + 6.0 * p * d + 2.0e6))
         # Strict FP32: param + grad + AdamW (m, v) = 16 bytes/param
         param_opt_gb = (16.0 * float(params)) / float(1024**3)
-        act_gb = (n * d * l_val * 120.0 * 4.0 + n * p * 16.0 * 4.0) / float(1024**3)
+        act_gb = float(b_i) * (n * d * l_val * 120.0 * 4.0 + n * p * 16.0 * 4.0) / float(1024**3)
         if grad_ckpt:
             act_gb *= 0.547  # Real Wave-7I measured SelectiveCkpt factor
         frag = 1.20 if width >= 768 else 1.05
@@ -4940,17 +6244,19 @@ class V15EffectiveInfoAutoSizer:
         n_assets: int,
         grad_ckpt: bool,
         zero_copy: bool,
+        batch_size: int = 1,
     ) -> tuple[int, Fraction, float]:
         """Exact rational IEEE FP32 ``(params, exact_vram_gib, ceil_vram_gb)`` (16 B/param)."""
         ckpt_b = _require_strict_bool(grad_ckpt, "grad_ckpt")
         zc_b = _require_strict_bool(zero_copy, "zero_copy")
+        b_i = _require_strict_int(batch_size, "batch_size", min_value=1)
         p_i = max(1, int(phys_dim))
         n_i = max(1, int(n_assets))
         params = (12 * depth + 4 * experts) * (width * width) + 6 * p_i * width + 2_000_000
         gib = 1024**3
         # Strict IEEE FP32 (#1934): param + grad + AdamW (m, v) = 16 bytes/param
         param_opt_gib = Fraction(16 * params, gib)
-        act_bytes = n_i * width * depth * 120 * 4 + n_i * p_i * 16 * 4
+        act_bytes = b_i * (n_i * width * depth * 120 * 4 + n_i * p_i * 16 * 4)
         act_gib = Fraction(act_bytes, gib) * (Fraction(547, 1000) if ckpt_b else Fraction(1, 1))
         frag = Fraction(6, 5) if width >= 768 else Fraction(21, 20)
         buf_gib = (
@@ -5136,24 +6442,58 @@ class V15EffectiveInfoAutoSizer:
                 break
 
         log_n = math.log10(max(eff_info.n_eff_total, 10.0))
-
-        # muP / CompleteP width & depth LR scaling (Yang et al. 2022; CompleteP NeurIPS 2025)
-        lr = prior["base_lr"] * (256.0 / float(final_w)) * math.sqrt(2.0 / float(depth))
-        # Regularization scales inversely with effective information richness
-        wd = prior["base_wd"] * max(
-            0.5, min(3.0, 1.0 / math.sqrt(max(eff_info.effective_info_ratio, 0.04)))
-        )
         dropout = min(0.35, max(0.05, prior["base_dropout"] + 0.05 * max(0.0, 5.5 - log_n)))
 
         # Context length bounded by effective temporal memory and VRAM
         ctx_raw = int(round(64.0 * prior["ctx_mult"] * min(4.0, max(1.0, log_n - 2.5))))
         context_len = max(32, min(512, (ctx_raw // 32) * 32))
 
-        # Session batch size respecting memory ceiling
-        headroom = max(0.1, usable_cap - final_vram)
-        batch_size = int(
-            max(1, min(64, int(2 ** min(6, int(math.log2(max(headroom * 1.5, 1.0)))))))
+        # Session batch size ALWAYS re-verified against exact post-batch-size VRAM (0 bs=64 OOM)
+        batch_size = 1
+        verified_vram = final_vram
+        for cand_bs in (64, 32, 16, 8, 4, 2, 1):
+            if final_w > 2048:
+                _, v_bs_frac, v_bs_ceil = self._estimate_fp32_params_and_vram_exact(
+                    width=final_w,
+                    depth=depth,
+                    experts=experts,
+                    phys_dim=phys_dim_i,
+                    n_assets=n_assets_i,
+                    grad_ckpt=final_ckpt,
+                    zero_copy=final_zc,
+                    batch_size=cand_bs,
+                )
+                if v_bs_frac <= usable_cap_frac and v_bs_ceil <= usable_cap:
+                    batch_size = cand_bs
+                    verified_vram = v_bs_ceil
+                    break
+            else:
+                _, v_bs = self._estimate_fp32_params_and_vram(
+                    width=final_w,
+                    depth=depth,
+                    experts=experts,
+                    phys_dim=phys_dim_i,
+                    n_assets=n_assets_i,
+                    grad_ckpt=final_ckpt,
+                    zero_copy=final_zc,
+                    batch_size=cand_bs,
+                )
+                if v_bs <= usable_cap:
+                    batch_size = cand_bs
+                    verified_vram = v_bs
+                    break
+
+        # Canonical unified muP / Complete(d)P / Modular Duality scaling (d_base=64, alpha=1.0)
+        tr_u = compute_unified_v15_mup_completep_transfer(
+            family_id=fid,
+            target_width=final_w,
+            target_depth=depth,
+            batch_ratio=float(batch_size),
+            duration_ratio=1.0,
         )
+        lr = float(tr_u["adamw_hidden_lr"])
+        wd = float(tr_u["muon_hidden_wd"])
+
         if n_eff_v <= 1e200:
             chinchilla_ratio = max(1.0, n_eff_v * 32.0) / float(max(final_params, 1))
         else:
@@ -5170,12 +6510,12 @@ class V15EffectiveInfoAutoSizer:
             depth=int(depth),
             context_len=int(context_len),
             batch_size=int(batch_size),
-            lr=round(float(lr), 8),
+            lr=round(float(lr), 10),
             weight_decay=round(float(wd), 6),
             dropout=round(float(dropout), 4),
             param_budget=int(final_params),
             chinchilla_fin_ratio=round(float(chinchilla_ratio), 4),
-            est_peak_vram_gb=float(final_vram),
+            est_peak_vram_gb=float(verified_vram),
             gradient_checkpointing=bool(final_ckpt),
             zero_copy_streaming=bool(final_zc),
             hardware_target=hw.profile_id,
@@ -5186,7 +6526,379 @@ class V15EffectiveInfoAutoSizer:
             agc_mode=fam_spec.agc_mode,
             preserve_phase_norm=fam_spec.preserve_phase_norm,
             reset_fast_memory_on_transfer=fam_spec.reset_fast_memory_on_transfer,
+            muon_lr=round(float(tr_u["muon_hidden_lr"]), 10),
+            adamw_weight_decay=round(float(tr_u["adamw_hidden_wd"]), 6),
+            mup_base_width=int(tr_u["base_width"]),
+            completep_depth_alpha=float(tr_u["depth_alpha"]),
+            rho_sde=round(float(tr_u["rho_sde"]), 6),
         )
+
+    def size_family_v15_fullstack(
+        self,
+        family_id: str,
+        eff_info: EffectiveInfoBreakdown,
+        *,
+        hardware: str | HardwareProfileRecord = "local",
+        dataset_arm: Literal["DS1", "DS2"] = "DS1",
+        n_assets_peak: int | None = None,
+        phys_dim: int | None = None,
+        bytes_per_param: int = V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM,
+        duration_ratio: float = 1.0,
+        precision_policy: str = "strict_ieee_fp32",
+        allow_ultra_wide_4096: bool = True,
+        sharding_mode: str | None = None,
+        bema_cpu_offload: bool = False,
+        multimodal_tier: Literal["DS2", "DS1_MM3"] | None = None,
+    ) -> FamilyAutoSizePlan:
+        """Full-dataset V15 full-stack autosizer (`F1..F5` meta, `16/20/24/28 B/p`, `d_base=64`).
+
+        Enforces `MEM-BUG-03` (per-card `84 GiB` ceiling on unsharded multi-GPU DDP; `> 84 GiB`
+        requires `sharding_mode in {'fsdp', 'zero2'}` or discrete `bema_cpu_offload=True`),
+        `MEM-BUG-04` (4.0B canonical widths `D=4160..5120..6144` & `F3 L=8`), `MEM-BUG-05`
+        (unified memory forbids `bema_cpu_offload=True` fail-closed), and `MEM-BUG-06`
+        (`DS2` vs `DS1_MM3` + `+4 B/p` `frozen_shadowed_params` static VRAM).
+        """
+        _assert_strict_ieee_fp32_policy(precision_policy)
+        allow_4096 = _require_strict_bool(allow_ultra_wide_4096, "allow_ultra_wide_4096")
+        offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+        explicit_tier = (
+            None if multimodal_tier is None else _normalize_multimodal_tier(multimodal_tier)
+        )
+        fid = _assert_canonical_family(family_id)
+        arm_u = str(dataset_arm).strip().upper()
+        if arm_u not in V15_FULL_DATASET_SPECS:
+            raise ValueError(f"dataset_arm must be 'DS1' or 'DS2', got {dataset_arm!r}")
+        spec_arm = V15_FULL_DATASET_SPECS[arm_u]
+        if isinstance(eff_info.market, str) and eff_info.market.strip().upper() == "JOINT":
+            mkt_short = "JOINT"
+        else:
+            mkt_short = _market_code_short(_coerce_market_id(eff_info.market))
+        n_assets_i = (
+            int(spec_arm["peak_active_assets"][mkt_short])
+            if n_assets_peak is None
+            else _require_strict_int(n_assets_peak, "n_assets_peak", min_value=1)
+        )
+        phys_dim_i = (
+            int(spec_arm["logical_phys_dim"][mkt_short])
+            if phys_dim is None
+            else _require_strict_int(phys_dim, "phys_dim", min_value=1)
+        )
+        bpp_i = _require_strict_int(bytes_per_param, "bytes_per_param", min_value=16)
+        if bpp_i not in (16, 20, 24, 28, 36):
+            raise ValueError(
+                f"V15 full-stack bytes_per_param must be 16 (mom0 pre-cool), 20 (pre-cool), "
+                f"24 (mom0 BEMA cool), 28 (lazy-BEMA cool), or 36 (eager BEMA), got {bpp_i}"
+            )
+        dur_f = _assert_finite_float(duration_ratio, "duration_ratio")
+        if dur_f <= 0.0:
+            raise ValueError(f"duration_ratio must be > 0, got {dur_f}")
+
+        hw = (
+            hardware
+            if isinstance(hardware, HardwareProfileRecord)
+            else get_hardware_profile(hardware, sharding_mode=sharding_mode)
+        )
+        eff_sharding = (
+            hw.sharding_mode if sharding_mode is None else _normalize_sharding_mode(sharding_mode)
+        )
+        _validate_hardware_profile_invariants(hw, eff_sharding=eff_sharding)
+        is_gb10 = hw.effective_is_unified_memory
+        if offload_b and is_gb10:
+            raise ValueError(
+                f"BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY: bema_cpu_offload=True is forbidden "
+                f"on unified-memory hardware {hw.profile_id!r} ({hw.arch}): saved_bytes=0 and "
+                "host allocations bypass CUDA memory fraction caps."
+            )
+        if offload_b and str(hw.arch).strip().lower() == "cpu":
+            raise ValueError(
+                f"BEMA_CPU_OFFLOAD_FORBIDDEN_CPU_TARGET: bema_cpu_offload=True is invalid on "
+                f"CPU-only hardware {hw.profile_id!r} (arch='cpu'): tensors already reside in "
+                "Host RAM (saved_bytes=0)."
+            )
+        if explicit_tier is not None:
+            tier_norm: Literal["DS2", "DS1_MM3"] | None = explicit_tier
+        elif arm_u == "DS2":
+            tier_norm = "DS2"
+        elif offload_b or eff_sharding in ("fsdp", "zero2"):
+            tier_norm = "DS1_MM3"
+        else:
+            tier_norm = None
+        usable_cap = _assert_finite_float(
+            hw.effective_per_device_usable_vram_gb, "hardware.per_device_usable_vram_gb"
+        )
+        if usable_cap <= 0.0:
+            raise ValueError(
+                f"VRAM_BUDGET_INFEASIBLE: hardware.usable_vram_gb must be > 0, got {usable_cap}"
+            )
+        usable_host_cap = (
+            max(0.0, float(hw.host_ram_gb) - 16.0)
+            if (not is_gb10 and hw.host_ram_gb > 0.0)
+            else None
+        )
+        prior = _FAMILY_SIZING_PRIORS[fid]
+        fam_spec = FAMILY_REGISTRY[fid]
+
+        n_eff_v = _assert_finite_float(eff_info.n_eff_total, "eff_info.n_eff_total")
+        eff_ratio_v = _assert_finite_float(
+            eff_info.effective_info_ratio, "eff_info.effective_info_ratio"
+        )
+        if n_eff_v < 0.0:
+            raise ValueError(f"eff_info.n_eff_total must be >= 0, got {n_eff_v}")
+        if not (0.0 <= eff_ratio_v <= 1.0):
+            raise ValueError(f"eff_info.effective_info_ratio must be in [0, 1], got {eff_ratio_v}")
+
+        # Full-stack V15 parameter target scaling with N_eff
+        if n_eff_v <= 1e200:
+            target_params = max(
+                10_000_000.0,
+                (max(1.0, n_eff_v * 32.0) / self.chinchilla_fin_tokens_per_param)
+                * prior["param_mult"]
+                * 3.5,
+            )
+        else:
+            target_params = float("inf")
+
+        d_base = int(prior["depth_base"])
+        d_max = int(prior["depth_max"])
+        d_4b = max(d_max, int(_V15_4B_DEPTH_BY_FAMILY[fid]))
+        d_mid1 = min(d_max, d_base + 1)
+        d_mid2 = min(d_max, d_base + 2)
+        capacity_ladder: tuple[tuple[int, int], ...] = (
+            (128, d_base),
+            (192, d_base),
+            (256, d_base),
+            (384, d_base),
+            (384, d_mid1),
+            (512, d_mid1),
+            (640, d_mid1),
+            (768, d_mid2),
+            (1024, d_mid2),
+            (1280, d_max),
+            (1536, d_max),
+            (1792, d_max),
+            (2048, d_max),
+        )
+        if allow_4096:
+            capacity_ladder = (
+                capacity_ladder
+                + (
+                    (2560, d_max),
+                    (3072, d_max),
+                    (3584, d_max),
+                    (4096, d_max),
+                )
+                + tuple((w_4b, d_4b) for w_4b in V15_CANONICAL_4B_WIDTH_LADDER)
+            )
+        dedup_ladder: list[tuple[int, int]] = []
+        for rung in capacity_ladder:
+            if not dedup_ladder or dedup_ladder[-1] != rung:
+                dedup_ladder.append(rung)
+
+        def _fits_caps(rep_d: dict[str, Any]) -> bool:
+            if float(rep_d["est_total_vram_gb"]) > usable_cap:
+                return False
+            if offload_b and usable_host_cap is not None:
+                if float(rep_d["host_bema_offload_gb"]) > usable_host_cap:
+                    return False
+            return True
+
+        def _eval_fs_rung(w_try: int, d_try: int) -> tuple[dict[str, Any], bool, bool, bool]:
+            raw_r = estimate_v15_fullstack_params_and_vram(
+                family_id=fid,
+                width=w_try,
+                depth=d_try,
+                n_assets=n_assets_i,
+                phys_dim=phys_dim_i,
+                batch_size=1,
+                gradient_checkpointing=False,
+                zero_copy=False,
+                bytes_per_param=bpp_i,
+                multimodal_tier=tier_norm,
+                bema_cpu_offload=offload_b,
+                is_unified_memory=is_gb10,
+                sharding_mode=eff_sharding,
+                num_gpus=hw.num_gpus,
+            )
+            use_ckpt = (
+                (w_try >= 512)
+                or (raw_r["est_total_vram_gb"] > 0.70 * usable_cap)
+                or (is_gb10 and w_try >= 256)
+            )
+            use_zc = is_gb10 or (w_try >= 512) or (raw_r["est_total_vram_gb"] > usable_cap)
+            r_eff = estimate_v15_fullstack_params_and_vram(
+                family_id=fid,
+                width=w_try,
+                depth=d_try,
+                n_assets=n_assets_i,
+                phys_dim=phys_dim_i,
+                batch_size=1,
+                gradient_checkpointing=use_ckpt,
+                zero_copy=use_zc,
+                bytes_per_param=bpp_i,
+                multimodal_tier=tier_norm,
+                bema_cpu_offload=offload_b,
+                is_unified_memory=is_gb10,
+                sharding_mode=eff_sharding,
+                num_gpus=hw.num_gpus,
+            )
+            return r_eff, use_ckpt, use_zc, _fits_caps(r_eff)
+
+        final_w, depth = dedup_ladder[0]
+        final_rep, final_ckpt, final_zc, fits0 = _eval_fs_rung(final_w, depth)
+        if not fits0:
+            final_rep = estimate_v15_fullstack_params_and_vram(
+                family_id=fid,
+                width=final_w,
+                depth=depth,
+                n_assets=n_assets_i,
+                phys_dim=phys_dim_i,
+                batch_size=1,
+                gradient_checkpointing=True,
+                zero_copy=True,
+                bytes_per_param=bpp_i,
+                multimodal_tier=tier_norm,
+                bema_cpu_offload=offload_b,
+                is_unified_memory=is_gb10,
+                sharding_mode=eff_sharding,
+                num_gpus=hw.num_gpus,
+            )
+            final_ckpt, final_zc = True, True
+        if not _fits_caps(final_rep):
+            raise ValueError(
+                f"VRAM_BUDGET_INFEASIBLE: minimum V15 full-stack rung ({final_w}, {depth}) for "
+                f"{fid} requires {final_rep['est_total_vram_gb']:.3f} GB FP32 VRAM > "
+                f"per_device_usable_vram_gb={usable_cap:.3f} GB "
+                f"(n_assets_peak={n_assets_i}, phys_dim={phys_dim_i}, "
+                f"sharding_mode={eff_sharding})"
+            )
+
+        for w_try, d_try in dedup_ladder[1:]:
+            r_try, use_ckpt, use_zc, fits_vram = _eval_fs_rung(w_try, d_try)
+            if float(r_try["total_params"]) <= target_params * 1.15 and fits_vram:
+                final_w, depth = w_try, d_try
+                final_rep, final_ckpt, final_zc = r_try, use_ckpt, use_zc
+            else:
+                break
+
+        # Post-width batch_size selection ALWAYS re-verified against exact full-stack VRAM!
+        batch_size = 1
+        verified_rep = final_rep
+        for cand_bs in (64, 32, 16, 8, 4, 2, 1):
+            r_bs = estimate_v15_fullstack_params_and_vram(
+                family_id=fid,
+                width=final_w,
+                depth=depth,
+                n_assets=n_assets_i,
+                phys_dim=phys_dim_i,
+                batch_size=cand_bs,
+                gradient_checkpointing=final_ckpt,
+                zero_copy=final_zc,
+                bytes_per_param=bpp_i,
+                multimodal_tier=tier_norm,
+                bema_cpu_offload=offload_b,
+                is_unified_memory=is_gb10,
+                sharding_mode=eff_sharding,
+                num_gpus=hw.num_gpus,
+            )
+            if _fits_caps(r_bs):
+                batch_size = cand_bs
+                verified_rep = r_bs
+                break
+
+        tr_u = compute_unified_v15_mup_completep_transfer(
+            family_id=fid,
+            target_width=final_w,
+            target_depth=depth,
+            batch_ratio=float(batch_size),
+            duration_ratio=dur_f,
+        )
+        log_n = math.log10(max(eff_info.n_eff_total, 10.0))
+        dropout = min(0.35, max(0.05, prior["base_dropout"] + 0.05 * max(0.0, 5.5 - log_n)))
+        ctx_raw = int(round(64.0 * prior["ctx_mult"] * min(4.0, max(1.0, log_n - 2.5))))
+        context_len = max(32, min(512, (ctx_raw // 32) * 32))
+
+        final_params = int(verified_rep["total_params"])
+        if n_eff_v <= 1e200:
+            chinchilla_ratio = max(1.0, n_eff_v * 32.0) / float(max(final_params, 1))
+        else:
+            chinchilla_ratio = (n_eff_v / float(max(final_params, 1))) * 32.0
+        if not math.isfinite(chinchilla_ratio):
+            raise ValueError(
+                f"OVERFLOW_CHINCHILLA_RATIO: n_eff_total={n_eff_v} / params={final_params}"
+            )
+
+        return FamilyAutoSizePlan(
+            family_id=fid,
+            market=eff_info.market,
+            width=int(final_w),
+            depth=int(depth),
+            context_len=int(context_len),
+            batch_size=int(batch_size),
+            lr=round(float(tr_u["adamw_hidden_lr"]), 10),
+            weight_decay=round(float(tr_u["muon_hidden_wd"]), 6),
+            dropout=round(float(dropout), 4),
+            param_budget=final_params,
+            chinchilla_fin_ratio=round(float(chinchilla_ratio), 4),
+            est_peak_vram_gb=float(verified_rep["est_total_vram_gb"]),
+            gradient_checkpointing=bool(final_ckpt),
+            zero_copy_streaming=bool(final_zc),
+            hardware_target=hw.profile_id,
+            hardware_verification_status=hw.verification_status,
+            n_eff_observations=float(eff_info.n_eff_total),
+            raw_observations=int(eff_info.raw_total_ds1_plus_ds2),
+            effective_info_ratio=float(eff_info.effective_info_ratio),
+            agc_mode=fam_spec.agc_mode,
+            preserve_phase_norm=fam_spec.preserve_phase_norm,
+            reset_fast_memory_on_transfer=fam_spec.reset_fast_memory_on_transfer,
+            bytes_per_param_optimizer_fp32=bpp_i,
+            muon_lr=round(float(tr_u["muon_hidden_lr"]), 10),
+            adamw_weight_decay=round(float(tr_u["adamw_hidden_wd"]), 6),
+            mup_base_width=int(tr_u["base_width"]),
+            completep_depth_alpha=float(tr_u["depth_alpha"]),
+            rho_sde=round(float(tr_u["rho_sde"]), 6),
+            pre_cooldown_vram_gb=float(verified_rep["pre_cooldown_alloc_gb"]),
+            cooldown_vram_gb=float(verified_rep["peak_alloc_vram_gb"]),
+            sharding_mode=eff_sharding,
+            bema_cpu_offload=bool(verified_rep["bema_cpu_offload_effective"]),
+            frozen_shadowed_params=int(verified_rep["frozen_shadowed_params"]),
+            host_bema_offload_gb=float(verified_rep["host_bema_offload_gb"]),
+            per_device_usable_vram_gb=round(float(usable_cap), 3),
+        )
+
+    def size_all_five_families_v15_fullstack(
+        self,
+        eff_info: EffectiveInfoBreakdown,
+        *,
+        hardware: str | HardwareProfileRecord = "local",
+        dataset_arm: Literal["DS1", "DS2"] = "DS1",
+        n_assets_peak: int | None = None,
+        phys_dim: int | None = None,
+        bytes_per_param: int = V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM,
+        duration_ratio: float = 1.0,
+        allow_ultra_wide_4096: bool = True,
+        sharding_mode: str | None = None,
+        bema_cpu_offload: bool = False,
+        multimodal_tier: Literal["DS2", "DS1_MM3"] | None = None,
+    ) -> dict[str, FamilyAutoSizePlan]:
+        """Size all 5 canonical families (`F1`-`F5`) with calibrated V15 full-stack model."""
+        allow_4096 = _require_strict_bool(allow_ultra_wide_4096, "allow_ultra_wide_4096")
+        return {
+            fid: self.size_family_v15_fullstack(
+                fid,
+                eff_info,
+                hardware=hardware,
+                dataset_arm=dataset_arm,
+                n_assets_peak=n_assets_peak,
+                phys_dim=phys_dim,
+                bytes_per_param=bytes_per_param,
+                duration_ratio=duration_ratio,
+                allow_ultra_wide_4096=allow_4096,
+                sharding_mode=sharding_mode,
+                bema_cpu_offload=bema_cpu_offload,
+                multimodal_tier=multimodal_tier,
+            )
+            for fid in CANONICAL_FIVE_FAMILIES
+        }
 
     def size_all_five_families(
         self,

@@ -210,22 +210,23 @@ def _get_crps_omega_tables(
     q_key = tuple(float(v) for v in quantile_levels)
     key = (d_key, q_key)
     hit = _CRPS_OMEGA_CACHE.get(key)
-    if hit is not None:
+    if hit is not None and not any(isinstance(t, Tensor) and t.is_inference() for t in hit):
         _CRPS_OMEGA_CACHE.move_to_end(key)
         return hit
     target_dev = torch.device(f"cuda:{d_key[1]}") if d_key[0] == "cuda" else device
     w64_tuple = compute_canonical_quadrature_weights(q_key)
-    w64 = torch.tensor(w64_tuple, device=target_dev, dtype=torch.float64)
-    w_hi = w64.to(dtype=torch.float32)
-    w_lo = (w64 - w_hi.to(dtype=torch.float64)).to(dtype=torch.float32)
-    pref64_list = [0.0]
-    acc = 0.0
-    for wv in w64_tuple:
-        acc += float(wv)
-        pref64_list.append(acc)
-    pref64 = torch.tensor(pref64_list, device=target_dev, dtype=torch.float64)
-    pref_hi = pref64.to(dtype=torch.float32)
-    pref_lo = (pref64 - pref_hi.to(dtype=torch.float64)).to(dtype=torch.float32)
+    with torch.inference_mode(False), torch.no_grad():
+        w64 = torch.tensor(w64_tuple, device=target_dev, dtype=torch.float64)
+        w_hi = w64.to(dtype=torch.float32)
+        w_lo = (w64 - w_hi.to(dtype=torch.float64)).to(dtype=torch.float32)
+        pref64_list = [0.0]
+        acc = 0.0
+        for wv in w64_tuple:
+            acc += float(wv)
+            pref64_list.append(acc)
+        pref64 = torch.tensor(pref64_list, device=target_dev, dtype=torch.float64)
+        pref_hi = pref64.to(dtype=torch.float32)
+        pref_lo = (pref64 - pref_hi.to(dtype=torch.float64)).to(dtype=torch.float32)
     tot_hi, tot_lo = _split_f64_to_ds(acc)
     hit = (w_hi, w_lo, pref_hi, pref_lo, w64, tot_hi, tot_lo)
     while len(_CRPS_OMEGA_CACHE) >= _CRPS_OMEGA_CACHE_MAXSIZE:
@@ -237,30 +238,36 @@ def _get_crps_omega_tables(
 def _get_dummy_i8(device: torch.device) -> Tensor:
     key = _canon_device_key(device)
     t = _DUMMY_I8_CACHE.get(key)
-    if t is None:
-        target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    if t is not None and not t.is_inference():
+        return t
+    target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    with torch.inference_mode(False), torch.no_grad():
         t = torch.zeros((1,), device=target_dev, dtype=torch.int8)
-        _DUMMY_I8_CACHE[key] = t
+    _DUMMY_I8_CACHE[key] = t
     return t
 
 
 def _get_dummy_i32(device: torch.device) -> Tensor:
     key = _canon_device_key(device)
     t = _DUMMY_I32_CACHE.get(key)
-    if t is None:
-        target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    if t is not None and not t.is_inference():
+        return t
+    target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    with torch.inference_mode(False), torch.no_grad():
         t = torch.zeros((1,), device=target_dev, dtype=torch.int32)
-        _DUMMY_I32_CACHE[key] = t
+    _DUMMY_I32_CACHE[key] = t
     return t
 
 
 def _get_dummy_f32(device: torch.device) -> Tensor:
     key = _canon_device_key(device)
     t = _DUMMY_F32_CACHE.get(key)
-    if t is None:
-        target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    if t is not None and not t.is_inference():
+        return t
+    target_dev = torch.device(f"cuda:{key[1]}") if key[0] == "cuda" else device
+    with torch.inference_mode(False), torch.no_grad():
         t = torch.zeros((1,), device=target_dev, dtype=torch.float32)
-        _DUMMY_F32_CACHE[key] = t
+    _DUMMY_F32_CACHE[key] = t
     return t
 
 

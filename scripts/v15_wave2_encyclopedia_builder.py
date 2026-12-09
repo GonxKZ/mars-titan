@@ -1563,13 +1563,19 @@ def pit_asof_align_fp64(
     obs_vals: Any,
     *,
     max_staleness_days: int | None = None,
+    fresh_max_age_days: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Strict backward PIT as-of alignment guaranteeing ``obs_avail_ts_ns <= grid_ts_ns``.
 
     Hardening:
       - Ignores ``INT64_MIN`` and ``INT64_MIN + 1`` sentinel timestamps (never leaks bogus age).
-      - Preserves explicit ``NaN`` observations in the sorted timeline so an explicit missing
-        release (e.g. BLS non-collection) masks forward-fill to ``NaN`` / ``era_i8 = -1``.
+      - Coalesces tied ``obs_avail_ts_ns`` timestamps (e.g. weekend releases mapping to Monday
+        ``12:00Z``) by retaining the last finite observation in each equal-timestamp group, while
+        preserving standalone explicit ``NaN`` timestamps so explicit missing releases mask
+        subsequent forward-fill to ``NaN`` / ``era_i8 = -1`` (``CX-04b``).
+      - Enforces non-decreasing non-sentinel ``grid_ts_ns`` and checks initial staleness age
+        against ``fresh_max_age_days`` at the first valid grid slot so pre-existing stale carry
+        (e.g. ``30.375`` days old at ``grid[0]``) is tagged ``STALE_PIT (0)`` (``CX-04c``).
       - Uses Python arbitrary-precision ``int`` subtraction to avoid signed ``int64`` overflow.
     """
     g_ts = require_strict_signed_int_1d(grid_ts_ns, "grid_ts_ns")
@@ -1577,11 +1583,26 @@ def pit_asof_align_fp64(
     o_v = _clean_f64_1d(obs_vals, "obs_vals")
     if o_ts.size != o_v.size:
         raise ValueError(f"obs_avail_ts_ns ({o_ts.size}) != obs_vals ({o_v.size})")
+    if (
+        isinstance(fresh_max_age_days, bool)
+        or not isinstance(fresh_max_age_days, (int, float))
+        or not math.isfinite(float(fresh_max_age_days))
+        or float(fresh_max_age_days) < 0.0
+    ):
+        raise ValueError(
+            f"fresh_max_age_days must be finite and >= 0.0, got {fresh_max_age_days!r}"
+        )
+    fresh_max_age_ns = int(round(float(fresh_max_age_days) * float(NS_PER_DAY)))
     max_age_ns: int | None = None
     if max_staleness_days is not None:
         max_age_ns = (
             require_strict_int(max_staleness_days, "max_staleness_days", min_value=0) * NS_PER_DAY
         )
+
+    valid_g = (g_ts != INT64_MIN) & (g_ts != INT64_MIN_PLUS_1)
+    g_non_sent = g_ts[valid_g]
+    if g_non_sent.size >= 2 and bool(np.any(g_non_sent[1:] < g_non_sent[:-1])):
+        raise ValueError("grid_ts_ns must be monotonically non-decreasing on non-sentinel entries")
 
     n = g_ts.size
     vals = np.full(n, np.nan, dtype=np.float64)
@@ -1596,31 +1617,64 @@ def pit_asof_align_fp64(
     o_ts_v = o_ts[valid_ts]
     o_v_v = o_v[valid_ts]
     order = np.argsort(o_ts_v, kind="mergesort")
-    o_ts_s = o_ts_v[order]
-    o_v_s = o_v_v[order]
+    o_ts_raw = o_ts_v[order]
+    o_v_raw = o_v_v[order]
+
+    # Coalesce duplicate avail_ts_ns groups (keeping last finite value, or NaN if all non-finite)
+    if o_ts_raw.size > 1 and bool(np.any(o_ts_raw[1:] == o_ts_raw[:-1])):
+        c_ts_list: list[int] = []
+        c_v_list: list[float] = []
+        m_raw = int(o_ts_raw.size)
+        k = 0
+        while k < m_raw:
+            t_cur = int(o_ts_raw[k])
+            chosen_v = math.nan
+            while k < m_raw and int(o_ts_raw[k]) == t_cur:
+                vk = float(o_v_raw[k])
+                if math.isfinite(vk):
+                    chosen_v = vk
+                k += 1
+            c_ts_list.append(t_cur)
+            c_v_list.append(chosen_v)
+        o_ts_s = np.array(c_ts_list, dtype=np.int64)
+        o_v_s = np.array(c_v_list, dtype=np.float64)
+    else:
+        o_ts_s = o_ts_raw
+        o_v_s = o_v_raw
 
     idx = np.searchsorted(o_ts_s, g_ts, side="right") - 1
     prev_j = -1
+    prev_gi: int | None = None
     for i in range(n):
         gi = int(g_ts[i])
         if gi == INT64_MIN or gi == INT64_MIN_PLUS_1:
             continue
         j = int(idx[i])
         if j < 0:
+            prev_gi = gi
             continue
         v = float(o_v_s[j])
         if not math.isfinite(v):
             prev_j = j
+            prev_gi = gi
             continue
-        dt_ns = gi - int(o_ts_s[j])
+        obs_t = int(o_ts_s[j])
+        dt_ns = gi - obs_t
         if dt_ns < 0:
+            prev_gi = gi
             continue
         if max_age_ns is not None and dt_ns > max_age_ns:
+            prev_gi = gi
             continue
         vals[i] = v
         age_days[i] = float(dt_ns) / float(NS_PER_DAY)
-        era[i] = PRESENCE_FRESH if j != prev_j else PRESENCE_STALE_PIT
+        if prev_gi is None:
+            is_fresh = dt_ns <= fresh_max_age_ns
+        else:
+            is_fresh = (j != prev_j) and (obs_t > prev_gi or dt_ns <= fresh_max_age_ns)
+        era[i] = PRESENCE_FRESH if is_fresh else PRESENCE_STALE_PIT
         prev_j = j
+        prev_gi = gi
     return vals, era, age_days
 
 
@@ -3515,8 +3569,8 @@ def _parse_bvision_funding_zips(
 
 def _pit_align_dated_series(
     grid_ts_ns: np.ndarray,
-    dates: Sequence[dt.date],
-    vals: np.ndarray,
+    dates: Sequence[dt.date | str],
+    vals: Sequence[float] | np.ndarray,
     *,
     bday_lag: int = 1,
     cal_lag_days: int = 0,
@@ -3526,26 +3580,39 @@ def _pit_align_dated_series(
     to_month_end: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert observation dates to strict UTC ``avail_ts_ns`` and run PIT backward as-of join."""
-    if len(dates) == 0 or vals.size == 0:
-        n = grid_ts_ns.size
+    bday_lag_i = require_strict_int(bday_lag, "bday_lag", min_value=0)
+    cal_lag_i = require_strict_int(cal_lag_days, "cal_lag_days", min_value=0)
+    g_arr = require_strict_signed_int_1d(grid_ts_ns, "grid_ts_ns")
+    v_arr = _clean_f64_1d(vals, "vals")
+    if len(dates) != int(v_arr.size):
+        raise ValueError(f"dates ({len(dates)}) != vals ({v_arr.size})")
+    if len(dates) == 0 or v_arr.size == 0:
+        n = g_arr.size
         return (
             np.full(n, np.nan, dtype=np.float64),
             np.full(n, PRESENCE_ERA_ABSENT, dtype=np.int8),
             np.full(n, np.nan, dtype=np.float64),
         )
     av_list: list[int] = []
-    for d_raw in dates:
+    v_list: list[float] = []
+    for d_item, v_item in zip(dates, v_arr.tolist(), strict=True):
+        d_raw = parse_strict_iso_date(d_item) if isinstance(d_item, str) else d_item
+        vf = float(v_item)
+        # CX-04b: Ignore weekend NaN placeholder rows so a Sunday NaN never wipes Friday/Saturday!
+        if not to_month_end and d_raw.weekday() >= 5 and not math.isfinite(vf):
+            continue
         d_eff = month_end_date(d_raw.year, d_raw.month) if to_month_end else d_raw
-        if cal_lag_days > 0:
-            d_eff = d_eff + dt.timedelta(days=cal_lag_days)
-        if bday_lag > 0:
-            d_eff = add_business_days(d_eff, bday_lag)
+        if cal_lag_i > 0:
+            d_eff = d_eff + dt.timedelta(days=cal_lag_i)
+        if bday_lag_i > 0:
+            d_eff = add_business_days(d_eff, bday_lag_i)
         av_list.append(date_to_utc_ns(d_eff, hour=hour_utc, minute=minute_utc))
+        v_list.append(vf)
     av_arr = np.array(av_list, dtype=np.int64)
     return pit_asof_align_fp64(
-        grid_ts_ns,
+        g_arr,
         av_arr,
-        np.asarray(vals, dtype=np.float64),
+        np.array(v_list, dtype=np.float64),
         max_staleness_days=max_staleness_days,
     )
 
@@ -3612,7 +3679,15 @@ def _compute_crypto_25_ohlcv_mode_a(
                    CAST(taker_buy_quote_volume AS DOUBLE) AS tbqv
             FROM read_parquet(?)
             WHERE CAST(session_date AS VARCHAR) < '2024-01-01'
-              AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
+              AND isfinite(CAST(open AS DOUBLE))
+              AND isfinite(CAST(high AS DOUBLE))
+              AND isfinite(CAST(low AS DOUBLE))
+              AND isfinite(CAST(close AS DOUBLE))
+              AND CAST(low AS DOUBLE) > 0
+              AND CAST(open AS DOUBLE) >= CAST(low AS DOUBLE)
+              AND CAST(close AS DOUBLE) >= CAST(low AS DOUBLE)
+              AND CAST(open AS DOUBLE) <= CAST(high AS DOUBLE)
+              AND CAST(close AS DOUBLE) <= CAST(high AS DOUBLE)
             ORDER BY symbol, d
             """,
             [str(spot_path)],

@@ -38,6 +38,7 @@ Mandatory Invariants Enforced:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -84,6 +85,7 @@ __all__ = [
     "assert_wave3_canonical_family",
     "assert_wave3_strict_ieee_fp32",
     "f2_pairwise_so2_retract_residual",
+    "resolve_safe_head_count",
     "strict_device_check",
     "validate_era_tags_with_fault_mask",
     "validate_era_tags_zero_sync",
@@ -122,7 +124,10 @@ _GH4_SQRT_WEIGHTS_TUPLE: tuple[float, float, float, float] = (
 )
 
 _FM8_CPU_LUT_CACHE: dict[torch.device, tuple[Tensor, Tensor, Tensor]] = {}
+_FM8_SLOT9_LUT_CACHE: dict[torch.device, tuple[Tensor, Tensor]] = {}
 _ERA_CPU_LUT_CACHE: dict[torch.device, Tensor] = {}
+_LEGAL_FM8_CODES_TUPLE: tuple[int, ...] = tuple(sorted(int(c) for c in LEGAL_FM8_PARTITION_IDS))
+_MUP_ATTN_BASE_DIM: float = 64.0
 
 
 # ---------------------------------------------------------------------------
@@ -214,18 +219,85 @@ def _assert_floating_input(x: Tensor, name: str = "x") -> None:
 def _get_fm8_luts(device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
     cached = _FM8_CPU_LUT_CACHE.get(device)
     if cached is None:
-        # shifted_lut[code + 1] maps legal code -> bucket in [0, 127], -1 -> 0, illegal -> 999 (OOB)
-        shifted_lut = torch.full((FM8_NUM_BUCKETS + 1,), 999, dtype=torch.long, device=device)
-        legal_bool = torch.zeros((FM8_NUM_BUCKETS,), dtype=torch.bool, device=device)
+        # Build on CPU once then transfer to avoid per-element CUDA scalar-write syncs.
+        cpu_dev = torch.device("cpu")
+        shifted_lut = torch.full((FM8_NUM_BUCKETS + 1,), 999, dtype=torch.long, device=cpu_dev)
+        legal_bool = torch.zeros((FM8_NUM_BUCKETS,), dtype=torch.bool, device=cpu_dev)
         shifted_lut[0] = 0  # PAD = -1 -> shifted index 0 -> safe bucket 0
         for code in LEGAL_FM8_PARTITION_IDS:
             icode = int(code)
             shifted_lut[icode + 1] = icode
             legal_bool[icode] = True
+        shifted_dev = shifted_lut.to(device=device)
+        legal_dev = legal_bool.to(device=device)
         probe = torch.zeros((FM8_NUM_BUCKETS,), dtype=torch.long, device=device)
-        cached = (shifted_lut, probe, legal_bool)
+        cached = (shifted_dev, probe, legal_dev)
         _FM8_CPU_LUT_CACHE[device] = cached
     return cached
+
+
+def _get_fm8_slot9_luts(device: torch.device) -> tuple[Tensor, Tensor]:
+    """Return `(code_to_slot9 [128], legal_codes_t [9])` LUTs on `device` (`0` host syncs)."""
+    cached = _FM8_SLOT9_LUT_CACHE.get(device)
+    if cached is None:
+        cpu_dev = torch.device("cpu")
+        n_legal = len(_LEGAL_FM8_CODES_TUPLE)
+        code_to_slot9 = torch.zeros((FM8_NUM_BUCKETS,), dtype=torch.long, device=cpu_dev)
+        legal_codes_t = torch.empty((n_legal,), dtype=torch.long, device=cpu_dev)
+        for slot_i, code in enumerate(_LEGAL_FM8_CODES_TUPLE):
+            code_to_slot9[code] = slot_i
+            legal_codes_t[slot_i] = code
+        cached = (code_to_slot9.to(device=device), legal_codes_t.to(device=device))
+        _FM8_SLOT9_LUT_CACHE[device] = cached
+    return cached
+
+
+def _get_triton_wave3_kernels() -> Any:
+    """Lazy accessor for sealed Wave-3 Blackwell IEEE FP32 Triton kernels (cuda_init=False)."""
+    from mars_titan.v15.kernels import triton_v15_wave3_kernels as triton_w3
+
+    return triton_w3
+
+
+def _compute_dtype_for_organ(x: Tensor, *, use_cuda_fp32: bool) -> torch.dtype:
+    """Select strict IEEE FP32 on CUDA when enabled; keep exact FP64 on CPU/FP64/off."""
+    if use_cuda_fp32 and x.is_cuda and x.dtype == torch.float32:
+        return torch.float32
+    return torch.float64
+
+
+def resolve_safe_head_count(
+    d_model: int,
+    *,
+    target_head_dim: int = 64,
+    max_head_dim: int = 128,
+) -> int:
+    """Resolve a prime-safe divisor `n_heads | d_model` keeping `head_dim <= max_head_dim`.
+
+    Preserves canonical `4` / `2` / `1` defaults for `d_model <= 512`, returns `1` for primes
+    and odd widths (`1, 3, 7, 17, 65, 257`), and scales heads cleanly (`16, 32, 64`) for wide
+    widths (`1024, 2048, 4096`) so `head_dim` stays anchored near `64` and `<= 128`.
+    """
+    d = _require_pos_int(d_model, "d_model", min_value=1)
+    t_hd = _require_pos_int(target_head_dim, "target_head_dim", min_value=1)
+    m_hd = _require_pos_int(max_head_dim, "max_head_dim", min_value=1)
+    if d <= 512:
+        if d % 4 == 0 and (d // 4) <= m_hd:
+            return 4
+        if d % 2 == 0 and (d // 2) <= m_hd:
+            return 2
+        if d <= m_hd:
+            return 1
+    divisors = [h for h in range(1, d + 1) if d % h == 0 and (d // h) <= m_hd]
+    if not divisors:
+        return 1
+    return min(divisors, key=lambda h: (abs((d // h) - t_hd), h))
+
+
+def _mup_safe_attn_scale(dim: int, *, base_dim: float = _MUP_ATTN_BASE_DIM) -> float:
+    """Continuous `muP` attention scale: `1/sqrt(d)` for `d <= 64`, `sqrt(64)/d` for `d > 64`."""
+    df = float(dim)
+    return 1.0 / max(math.sqrt(df), df / math.sqrt(base_dim))
 
 
 def strict_device_check(
@@ -472,54 +544,355 @@ def validate_era_tags_zero_sync(
 # ---------------------------------------------------------------------------
 
 
+def _cayley_orthogonal_bmm_init_fp64(skew_batch: Tensor, *, n_iters: int = 10) -> Tensor:
+    """Fast `no_grad` 3D batched `torch.bmm` Cayley map `(I - S)^2 (I + S^T S)^{-1}` (`0` QR).
+
+    Because `I + S^T S >= I` has bounded condition number `kappa <= 5`, 10 cubic Schulz
+    iterations (`r_k -> r_k^3`) converge to `< 1e-15` orthogonality in ONE batched `bmm` pass.
+    """
+    bsz, d_dim, _ = int(skew_batch.shape[0]), int(skew_batch.shape[1]), int(skew_batch.shape[2])
+    if d_dim == 1:
+        return torch.ones((bsz, 1, 1), device=skew_batch.device, dtype=torch.float64)
+    s64 = 0.5 * (skew_batch - skew_batch.transpose(1, 2))
+    eye = torch.eye(d_dim, device=skew_batch.device, dtype=torch.float64).unsqueeze(0)
+    spd = eye + torch.bmm(s64.transpose(1, 2), s64)
+    m_sc = spd.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-300)
+    mat_u = spd / m_sc
+    tr = mat_u.diagonal(dim1=1, dim2=2).sum(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(1e-30)
+    row_l1 = mat_u.abs().sum(dim=-1).amax(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(1e-30)
+    frob = torch.sqrt((mat_u * mat_u).sum(dim=(1, 2), keepdim=True).clamp_min(1e-60))
+    upper_eig = torch.minimum(torch.minimum(tr, row_l1), frob).clamp_min(1e-30)
+    x_k = (1.5 / upper_eig) * eye
+    eye_b = eye.expand(bsz, d_dim, d_dim)
+    for _ in range(n_iters):
+        r_k = eye_b - torch.bmm(mat_u, x_k)
+        x_k = x_k + torch.bmm(x_k, r_k + torch.bmm(r_k, r_k))
+    inv_spd = x_k / m_sc
+    i_minus_s = eye - s64
+    return torch.bmm(torch.bmm(i_minus_s, i_minus_s), inv_spd)
+
+
+def _cayley_ortho_tile_fp64(
+    m_b: int,
+    n_b: int,
+    *,
+    gen: torch.Generator,
+    device: torch.device,
+) -> Tensor:
+    """Build exact semi-orthogonal `[m_b, n_b]` (`m_b <= n_b`, `m_b <= 64`) via Cayley (`0` QR).
+
+    Every square factor `Q = diag(+-1) Cayley((G - G^T) / (2 sqrt(w)))` inverts `I + S^T S >= I`
+    (`kappa <= 5` unconditionally -> `< 1e-14` orthogonality on `100%` of seeds, zero Edelman
+    small-singular-value tail, `0` `cuSOLVER`, `0` host syncs!).
+    """
+    if m_b == 1:
+        raw = torch.randn((1, n_b), generator=gen, device="cpu", dtype=torch.float64).to(
+            device=device
+        )
+        return raw / torch.sqrt((raw * raw).sum()).clamp_min(1e-30)
+
+    k_tiles = max(1, n_b // m_b)
+    inv_sqrt_k = 1.0 / math.sqrt(float(k_tiles))
+    tiles: list[Tensor] = []
+    for t_idx in range(k_tiles):
+        w_j = m_b if t_idx < (k_tiles - 1) else (n_b - (k_tiles - 1) * m_b)
+        g_j = torch.randn((1, w_j, w_j), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=device, dtype=torch.float64
+        )
+        s_j = (g_j - g_j.transpose(1, 2)) / (2.0 * math.sqrt(float(w_j)))
+        q_j = _cayley_orthogonal_bmm_init_fp64(s_j, n_iters=7).squeeze(0)
+        sgn = torch.where(
+            torch.randn((w_j, 1), generator=gen, device="cpu", dtype=torch.float32).to(
+                device=device, dtype=torch.float64
+            )
+            >= 0.0,
+            1.0,
+            -1.0,
+        )
+        q_j = sgn * q_j
+        tiles.append(q_j[:m_b, :] * inv_sqrt_k)
+    return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=1)
+
+
+def _cayley_ortho_batched_fp64(
+    batch_sz: int,
+    m_b: int,
+    n_b: int,
+    *,
+    gen: torch.Generator,
+    device: torch.device,
+) -> Tensor:
+    """Batched exact Cayley semi-orthogonal initializer `[B, m_b, n_b]` (`m_b <= n_b`, `0` QR)."""
+    if m_b == 1:
+        raw = torch.randn((batch_sz, 1, n_b), generator=gen, device="cpu", dtype=torch.float64).to(
+            device=device
+        )
+        return raw / torch.sqrt((raw * raw).sum(dim=-1, keepdim=True)).clamp_min(1e-30)
+    k_tiles = max(1, n_b // m_b)
+    inv_sqrt_k = 1.0 / math.sqrt(float(k_tiles))
+    w_last = n_b - (k_tiles - 1) * m_b
+    if w_last == m_b:
+        # Fuse all `batch_sz * k_tiles` uniform `[m_b, m_b]` tiles into ONE 3D batched `bmm` call!
+        b_tot = batch_sz * k_tiles
+        g_all = torch.randn((b_tot, m_b, m_b), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=device, dtype=torch.float64
+        )
+        s_all = (g_all - g_all.transpose(1, 2)) / (2.0 * math.sqrt(float(m_b)))
+        q_all = _cayley_orthogonal_bmm_init_fp64(s_all, n_iters=6)
+        sgn_all = torch.where(
+            torch.randn((b_tot, m_b, 1), generator=gen, device="cpu", dtype=torch.float32).to(
+                device=device, dtype=torch.float64
+            )
+            >= 0.0,
+            1.0,
+            -1.0,
+        )
+        q_signed = (sgn_all * q_all).reshape(batch_sz, k_tiles, m_b, m_b) * inv_sqrt_k
+        return q_signed.permute(0, 2, 1, 3).reshape(batch_sz, m_b, n_b)
+
+    tiles: list[Tensor] = []
+    if k_tiles > 1:
+        n_sq = k_tiles - 1
+        b_sq = batch_sz * n_sq
+        g_sq = torch.randn((b_sq, m_b, m_b), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=device, dtype=torch.float64
+        )
+        s_sq = (g_sq - g_sq.transpose(1, 2)) / (2.0 * math.sqrt(float(m_b)))
+        q_sq = _cayley_orthogonal_bmm_init_fp64(s_sq, n_iters=6)
+        sgn_sq = torch.where(
+            torch.randn((b_sq, m_b, 1), generator=gen, device="cpu", dtype=torch.float32).to(
+                device=device, dtype=torch.float64
+            )
+            >= 0.0,
+            1.0,
+            -1.0,
+        )
+        q_sq_r = (sgn_sq * q_sq).reshape(batch_sz, n_sq, m_b, m_b) * inv_sqrt_k
+        tiles.append(q_sq_r.permute(0, 2, 1, 3).reshape(batch_sz, m_b, n_sq * m_b))
+
+    g_last = torch.randn(
+        (batch_sz, w_last, w_last), generator=gen, device="cpu", dtype=torch.float32
+    ).to(device=device, dtype=torch.float64)
+    s_last = (g_last - g_last.transpose(1, 2)) / (2.0 * math.sqrt(float(w_last)))
+    q_last = _cayley_orthogonal_bmm_init_fp64(s_last, n_iters=6)
+    sgn_last = torch.where(
+        torch.randn((batch_sz, w_last, 1), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=device, dtype=torch.float64
+        )
+        >= 0.0,
+        1.0,
+        -1.0,
+    )
+    tiles.append((sgn_last * q_last)[:, :m_b, :] * inv_sqrt_k)
+    return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=-1)
+
+
+def _mgs_orthonormal_cols_fp64(raw: Tensor) -> Tensor:
+    """Two-pass Modified Gram-Schmidt orthonormalization for `r <= 4` columns (`0` cuSOLVER)."""
+    cols: list[Tensor] = []
+    for j in range(int(raw.shape[1])):
+        v = raw[:, j]
+        for _ in range(2):
+            for q in cols:
+                v = v - (q * v).sum() * q
+        v = v / torch.sqrt((v * v).sum()).clamp_min(1e-30)
+        cols.append(v)
+    return torch.stack(cols, dim=1)
+
+
 def _init_orthogonal_schulz_no_cusolver(
     weight: Tensor,
     *,
     seed: int = 1729,
     n_iters: int = 8,
 ) -> None:
-    """Initialize `weight` semi-orthogonally via pure-GEMM Coupled Newton-Schulz (0 `qr`/`svd`)."""
+    """Initialize `weight` semi-orthogonally via batched 3D `bmm` Cayley-Schulz (`0` `qr`/`svd`).
+
+    Uses exact Cayley orthogonal blocks (`I + S^T S >= I`, bounded `kappa <= 5`, `< 1e-14`
+    orthogonality on `100%` of seeds) batched in ONE 3D `torch.bmm` call and densely mixed via
+    exact rank-4 orthogonal block-Householder reflections `H_L B H_R` in ONE rank-8 BLAS-3 GEMM.
+    """
+    _ = n_iters
     with torch.no_grad():
         rows, cols = int(weight.shape[0]), int(weight.shape[1])
         gen = torch.Generator(device="cpu")
         gen.manual_seed(int(seed))
-        raw = torch.randn((rows, cols), generator=gen, dtype=torch.float64).to(device=weight.device)
         transposed = rows > cols
-        mat = raw.transpose(0, 1) if transposed else raw
-        m_dim = int(mat.shape[0])
-        gram = mat @ mat.transpose(0, 1) + 1e-6 * torch.eye(
-            m_dim, device=weight.device, dtype=torch.float64
+        m_dim = cols if transposed else rows
+        n_dim = rows if transposed else cols
+
+        if m_dim <= 64:
+            ortho = _cayley_ortho_tile_fp64(m_dim, n_dim, gen=gen, device=weight.device)
+            if transposed:
+                ortho = ortho.transpose(0, 1)
+            weight.copy_(ortho.to(dtype=weight.dtype))
+            return
+
+        block_sz = 8
+        n_blocks = (m_dim + block_sz - 1) // block_sz
+        extra_cols = n_dim - m_dim
+        add_u = (extra_cols * block_sz) // max(1, m_dim)
+        nb_u = block_sz + add_u
+        all_uniform = (m_dim == n_blocks * block_sz) and (n_dim == n_blocks * nb_u)
+        n_uniform = n_blocks if all_uniform else (n_blocks - 1)
+
+        batched_tiles: Tensor | None = None
+        if n_uniform > 0:
+            batched_tiles = _cayley_ortho_batched_fp64(
+                n_uniform, block_sz, nb_u, gen=gen, device=weight.device
+            )
+        tail_tile: Tensor | None = None
+        r_full = n_uniform * block_sz
+        c_full = n_uniform * nb_u
+        if not all_uniform:
+            tail_tile = _cayley_ortho_tile_fp64(
+                m_dim - r_full, n_dim - c_full, gen=gen, device=weight.device
+            )
+
+        # Exact rank-4 block-Householder mixing H_L B H_R with H_L = I - 2 V V^T,
+        # H_R = I - 2 U U^T (V^T V = U^T U = I_4 => Q Q^T == I_m to < 1e-15 in ONE GEMM!)
+        r_mix = min(4, m_dim)
+        u_raw = torch.randn((n_dim, r_mix), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=weight.device, dtype=torch.float64
         )
-        tr = gram.diagonal().sum().clamp_min(1e-12)
-        y_k = gram / tr
-        z_k = torch.eye(m_dim, device=weight.device, dtype=torch.float64)
-        eye = z_k
-        for _ in range(n_iters):
-            t_k = 0.5 * (3.0 * eye - z_k @ y_k)
-            y_k = y_k @ t_k
-            z_k = t_k @ z_k
-        ortho = (z_k / torch.sqrt(tr)) @ mat
-        if transposed:
-            ortho = ortho.transpose(0, 1)
-        weight.copy_(ortho.to(dtype=weight.dtype))
+        v_raw = torch.randn((m_dim, r_mix), generator=gen, device="cpu", dtype=torch.float32).to(
+            device=weight.device, dtype=torch.float64
+        )
+        u_orth = _mgs_orthonormal_cols_fp64(u_raw)  # [n_dim, r_mix]
+        v_orth = _mgs_orthonormal_cols_fp64(v_raw)  # [m_dim, r_mix]
+
+        bu_parts: list[Tensor] = []
+        vtb_parts: list[Tensor] = []
+        if batched_tiles is not None:
+            u_blk = u_orth[:c_full].reshape(n_uniform, nb_u, r_mix)
+            v_blk = v_orth[:r_full].reshape(n_uniform, block_sz, r_mix)
+            bu_parts.append(torch.bmm(batched_tiles, u_blk).reshape(r_full, r_mix))
+            vtb_parts.append(
+                torch.bmm(v_blk.transpose(1, 2), batched_tiles)
+                .transpose(0, 1)
+                .reshape(r_mix, c_full)
+            )
+        if tail_tile is not None:
+            bu_parts.append(tail_tile @ u_orth[c_full:])
+            vtb_parts.append(v_orth[r_full:].transpose(0, 1) @ tail_tile)
+        bu = bu_parts[0] if len(bu_parts) == 1 else torch.cat(bu_parts, dim=0)
+        vtb = vtb_parts[0] if len(vtb_parts) == 1 else torch.cat(vtb_parts, dim=1)
+
+        core = v_orth.transpose(0, 1) @ bu  # [r_mix, r_mix]
+        bu_adj = bu - 2.0 * (v_orth @ core)  # [m_dim, r_mix]
+        w_dt = weight.dtype
+        lhs = torch.cat((-2.0 * v_orth, -2.0 * bu_adj), dim=1).to(dtype=w_dt)
+        rhs = torch.cat((vtb, u_orth.transpose(0, 1)), dim=0).to(dtype=w_dt)
+
+        if not transposed:
+            if weight.is_contiguous():
+                torch.mm(lhs, rhs, out=weight)
+                out_m = weight
+            else:
+                out_m = torch.mm(lhs, rhs)
+            if batched_tiles is not None:
+                tiles_w = batched_tiles.to(dtype=w_dt)
+                if all_uniform:
+                    out_m.view(n_uniform, block_sz, n_uniform, nb_u).diagonal(dim1=0, dim2=2).add_(
+                        tiles_w.permute(1, 2, 0)
+                    )
+                else:
+                    row_off = (torch.arange(n_uniform, device=weight.device) * block_sz).unsqueeze(
+                        1
+                    ) + torch.arange(block_sz, device=weight.device).unsqueeze(0)
+                    col_off = (torch.arange(n_uniform, device=weight.device) * nb_u).unsqueeze(
+                        1
+                    ) + torch.arange(nb_u, device=weight.device).unsqueeze(0)
+                    out_m[row_off.unsqueeze(2), col_off.unsqueeze(1)] += tiles_w
+            if tail_tile is not None:
+                out_m[r_full:m_dim, c_full:n_dim] += tail_tile.to(dtype=w_dt)
+            if not weight.is_contiguous():
+                weight.copy_(out_m)
+        else:
+            if weight.is_contiguous():
+                torch.mm(rhs.transpose(0, 1), lhs.transpose(0, 1), out=weight)
+                out_t = weight
+            else:
+                out_t = torch.mm(rhs.transpose(0, 1), lhs.transpose(0, 1))
+            if batched_tiles is not None:
+                tiles_t = batched_tiles.to(dtype=w_dt).transpose(1, 2)
+                if all_uniform:
+                    out_t.view(n_uniform, nb_u, n_uniform, block_sz).diagonal(dim1=0, dim2=2).add_(
+                        tiles_t.permute(1, 2, 0)
+                    )
+                else:
+                    row_off = (torch.arange(n_uniform, device=weight.device) * nb_u).unsqueeze(
+                        1
+                    ) + torch.arange(nb_u, device=weight.device).unsqueeze(0)
+                    col_off = (torch.arange(n_uniform, device=weight.device) * block_sz).unsqueeze(
+                        1
+                    ) + torch.arange(block_sz, device=weight.device).unsqueeze(0)
+                    out_t[row_off.unsqueeze(2), col_off.unsqueeze(1)] += tiles_t
+            if tail_tile is not None:
+                out_t[c_full:n_dim, r_full:m_dim] += tail_tile.transpose(0, 1).to(dtype=w_dt)
+            if not weight.is_contiguous():
+                weight.copy_(out_t)
+
+
+class _CoupledSchulzInverseFn(torch.autograd.Function):
+    """Pure-GEMM SPD inverse with `O(1)`-tape exact IFT backward `-X^T dX X^T` (`0` `cuSOLVER`).
+
+    Scale-factors `mat_u = mat / amax(mat)` (eliminating `1e-40` underflow & `1e160` overflow),
+    bounds `lambda_max(mat_u)` strictly via certified `min(tr, ||.||_inf, ||.||_F)`, and runs
+    cubic Schulz (`X_{k+1} = X_k + X_k (R_k + R_k^2)`, `n_eff >= 24`, amplifying small modes by
+    `3^{21} > 1e10`) so `mat @ X == I` to `< 1e-13` through `kappa = 1e7` with `O(1)` tape RAM!
+    """
+
+    @staticmethod
+    def forward(ctx: Any, mat: Tensor, n_iters: int) -> Tensor:
+        r_dim = int(mat.shape[-1])
+        dt = mat.dtype
+        is_f32 = dt == torch.float32
+        sc_floor = 1e-30 if is_f32 else 1e-300
+        eig_floor = 1e-12 if is_f32 else 1e-30
+        fr_floor = 1e-24 if is_f32 else 1e-60
+        eye = torch.eye(r_dim, device=mat.device, dtype=dt)
+        m_sc = mat.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(sc_floor)
+        mat_u = mat / m_sc
+        tr = (
+            mat_u.diagonal(dim1=-2, dim2=-1)
+            .sum(dim=-1, keepdim=True)
+            .unsqueeze(-1)
+            .clamp_min(eig_floor)
+        )
+        row_l1_max = (
+            mat_u.abs().sum(dim=-1).amax(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(eig_floor)
+        )
+        frob_ub = torch.sqrt((mat_u * mat_u).sum(dim=(-2, -1), keepdim=True).clamp_min(fr_floor))
+        upper_eig = torch.minimum(torch.minimum(tr, row_l1_max), frob_ub).clamp_min(eig_floor)
+        x_k = (1.5 / upper_eig) * eye
+        n_eff = max(int(n_iters), 12 if is_f32 else 24)
+        for _ in range(n_eff):
+            r_k = eye - mat_u @ x_k
+            x_k = x_k + x_k @ (r_k + r_k @ r_k)
+        x_inv = x_k / m_sc
+        ctx.save_for_backward(x_inv)
+        return x_inv
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None]:
+        (x_inv,) = ctx.saved_tensors
+        x_t = x_inv.transpose(-1, -2)
+        return -(x_t @ grad_out @ x_t), None
 
 
 def _coupled_schulz_inverse_fp64(mat: Tensor, *, n_iters: int = 12) -> Tensor:
-    """Invert batched SPD matrices `[..., R, R]` via trace-scaled Schulz GEMMs (`0` `cuSOLVER`).
+    """Invert batched SPD matrices `[..., R, R]` via spectral-bound cubic Schulz (`0` `cuSOLVER`).
 
-    For `A >= eps * I_R` with `R >= 2`, `X_0 = 1.5 / tr(A) * I_R` places all eigenvalues of
-    `A X_0` inside `(0, 1.5) subset (0, 2)`, guaranteeing quadratic convergence `R_{k+1} = R_k^2`.
+    Uses scale-factored `mat_u = mat / amax(mat)`, exact certified upper bound
+    `upper_eig = min(tr(A_u), ||A_u||_inf, ||A_u||_F) >= lambda_max(A_u)`, cubic Schulz
+    convergence through `kappa <= 1e7`, and `O(1)`-tape implicit differentiation
+    (`d(A^{-1}) = -A^{-1} dA A^{-1}`).
     """
     r_dim = int(mat.shape[-1])
     if r_dim == 1:
-        return 1.0 / mat.clamp_min(1e-12)
-    eye = torch.eye(r_dim, device=mat.device, dtype=torch.float64)
-    tr = mat.diagonal(dim1=-2, dim2=-1).sum(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(1e-12)
-    x_k = (1.5 / tr) * eye
-    two_eye = 2.0 * eye
-    for _ in range(n_iters):
-        x_k = x_k @ (two_eye - mat @ x_k)
-    return x_k
+        return 1.0 / mat.clamp_min(1e-30 if mat.dtype == torch.float32 else 1e-300)
+    return _CoupledSchulzInverseFn.apply(mat, int(n_iters))
 
 
 def _cayley_orthogonal_schulz_fp64(skew_raw: Tensor, *, n_iters: int = 10) -> Tensor:
@@ -531,9 +904,8 @@ def _cayley_orthogonal_schulz_fp64(skew_raw: Tensor, *, n_iters: int = 10) -> Te
     d_dim = int(skew_raw.shape[-1])
     if d_dim == 1:
         return torch.ones_like(skew_raw, dtype=torch.float64)
-    s64 = 0.5 * (
-        skew_raw.to(dtype=torch.float64) - skew_raw.to(dtype=torch.float64).transpose(-1, -2)
-    )
+    raw64 = skew_raw.to(dtype=torch.float64)
+    s64 = 0.5 * (raw64 - raw64.transpose(-1, -2))
     eye = torch.eye(d_dim, device=skew_raw.device, dtype=torch.float64)
     sts = s64.transpose(-1, -2) @ s64
     inv_spd = _coupled_schulz_inverse_fp64(eye + sts, n_iters=n_iters)
@@ -542,11 +914,14 @@ def _cayley_orthogonal_schulz_fp64(skew_raw: Tensor, *, n_iters: int = 10) -> Te
 
 
 def _fp64_rms_norm_no_weight(x64: Tensor, *, eps: float = 1e-8) -> Tensor:
-    """Overflow-safe dyadic/amax-detached FP64 unit RMS normalization."""
-    scale = x64.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-150)
+    """Overflow-safe dyadic/amax-detached FP64/IEEE-FP32 unit RMS normalization."""
+    is_f32 = x64.dtype == torch.float32
+    sc_floor = 1e-30 if is_f32 else 1e-150
+    sq_floor = 1e-30 if is_f32 else 1e-300
+    scale = x64.detach().abs().amax(dim=-1, keepdim=True).clamp_min(sc_floor)
     x_scaled = x64 / scale
     ms = (x_scaled * x_scaled).mean(dim=-1, keepdim=True)
-    eps_scaled = float(eps) / (scale * scale).clamp_min(1e-300)
+    eps_scaled = float(eps) / (scale * scale).clamp_min(sq_floor)
     return x_scaled * torch.rsqrt(ms + eps_scaled)
 
 
@@ -555,14 +930,19 @@ def f2_pairwise_so2_retract_residual(
     delta: Tensor,
     *,
     eps: float = 1e-24,
+    allow_odd_tail: bool = False,
 ) -> Tensor:
     """Pure-real `R^{2P}` pairwise `SO(2)` radius-preserving retraction (`0` `complex*`!).
 
     Preserves each 2D oscillator pair's original radius `r_p = ||base_{2p:2p+2}||_2` while
-    satisfying exact `0.000e+00` identity when `delta == 0`.
+    satisfying exact `0.000e+00` identity when `delta == 0`. When `allow_odd_tail=True`, any
+    trailing scalar coordinate on odd `D = 2P + 1` (including `D = 1 => P = 0`) uses exact `SO(1)`
+    additive residual passthrough.
     """
     assert_wave3_strict_ieee_fp32(base, delta)
-    if base.shape != delta.shape or int(base.shape[-1]) % 2 != 0:
+    _require_strict_bool(allow_odd_tail, "allow_odd_tail")
+    d_dim = int(base.shape[-1]) if base.ndim >= 1 else 0
+    if base.shape != delta.shape or (not allow_odd_tail and d_dim % 2 != 0):
         raise ValueError(
             f"f2_pairwise_so2_retract_residual requires matching even-D shapes, "
             f"got {tuple(base.shape)} vs {tuple(delta.shape)}"
@@ -571,9 +951,12 @@ def f2_pairwise_so2_retract_residual(
     b64 = base.to(dtype=torch.float64)
     d64 = delta.to(dtype=torch.float64)
     lead = b64.shape[:-1]
-    n_pairs = int(b64.shape[-1]) // 2
-    bp = b64.reshape(*lead, n_pairs, 2)
-    dp = d64.reshape(*lead, n_pairs, 2)
+    n_pairs = d_dim // 2
+    even_dim = 2 * n_pairs
+    if n_pairs == 0:
+        return attach_strict_ieee_fp32_backward_guard((b64 + d64).to(dtype=orig_dtype))
+    bp = b64[..., :even_dim].reshape(*lead, n_pairs, 2)
+    dp = d64[..., :even_dim].reshape(*lead, n_pairs, 2)
     up = bp + dp
     scale = torch.maximum(
         bp.detach().abs().amax(dim=-1, keepdim=True),
@@ -589,7 +972,11 @@ def f2_pairwise_so2_retract_residual(
     alpha_minus_1 = -((2.0 * bp_s + dp_s) * dp_s).sum(dim=-1, keepdim=True) / (
         r_upd * (r_base + r_upd)
     )
-    out64 = (bp + (alpha * dp + alpha_minus_1 * bp)).reshape(base.shape)
+    out_even = (bp + (alpha * dp + alpha_minus_1 * bp)).reshape(*lead, even_dim)
+    if even_dim < d_dim:
+        out64 = torch.cat((out_even, b64[..., even_dim:] + d64[..., even_dim:]), dim=-1)
+    else:
+        out64 = out_even
     return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=orig_dtype))
 
 
@@ -598,18 +985,17 @@ def _fm8_bucket_mean_zero_sync(
     valid_p: Tensor,
     p_safe: Tensor,
 ) -> tuple[Tensor, Tensor]:
-    """Compute per-row `FM-8` partition mean `[N, C]` and partition count `[N, 1]` (`0` syncs)."""
-    n_rows, n_cols = int(x64.shape[0]), int(x64.shape[1])
+    """Compute deterministic per-row `FM-8` partition mean `[N, C]` and count `[N, 1]`."""
+    dt = x64.dtype
     v_col = valid_p.unsqueeze(-1)
-    v_f = v_col.to(dtype=torch.float64)
     x_clean = torch.where(v_col, x64, torch.zeros_like(x64))
-    sum_b = torch.zeros((FM8_NUM_BUCKETS, n_cols), device=x64.device, dtype=torch.float64)
-    cnt_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=x64.device, dtype=torch.float64)
-    idx_c = p_safe.unsqueeze(-1).expand(n_rows, n_cols)
-    sum_b.scatter_add_(0, idx_c, x_clean)
-    cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_f)
-    mean_rows = (sum_b / cnt_b.clamp_min(1.0))[p_safe]
-    cnt_rows = cnt_b[p_safe]
+    code_to_slot9, legal_codes_t = _get_fm8_slot9_luts(x64.device)
+    slot_rows = code_to_slot9[p_safe]
+    m_9n = ((p_safe.unsqueeze(0) == legal_codes_t.unsqueeze(1)) & valid_p.unsqueeze(0)).to(dtype=dt)
+    cnt_9 = m_9n.sum(dim=-1, keepdim=True)  # [9, 1]
+    sum_9 = m_9n @ x_clean  # [9, C], deterministic GEMM (0 atomicAdd nondeterminism!)
+    mean_rows = (sum_9 / cnt_9.clamp_min(1.0))[slot_rows]
+    cnt_rows = cnt_9[slot_rows]
     return torch.where(v_col, mean_rows, torch.zeros_like(x64)), cnt_rows
 
 
@@ -623,44 +1009,60 @@ class _ImplicitLogMScaleFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, ell: Tensor, weights: Tensor, n_iters: int) -> Tensor:
-        w_sum = weights.sum(dim=-1, keepdim=True)
+        w_f = weights.to(dtype=ell.dtype)
+        w_sum = w_f.sum(dim=-1, keepdim=True)
         has_obs = w_sum > 0.0
-        pos_w = weights > 0.0
+        pos_w = w_f > 0.0
         lo = torch.where(pos_w, ell, torch.full_like(ell, float("inf"))).amin(dim=-1, keepdim=True)
         hi = torch.where(pos_w, ell, torch.full_like(ell, float("-inf"))).amax(dim=-1, keepdim=True)
         lo = torch.where(has_obs, lo - 1.0, torch.zeros_like(lo))
         hi = torch.where(has_obs, hi + 1.0, torch.zeros_like(hi))
         t_cur = 0.5 * (lo + hi)
-        half_w = 0.5 * w_sum
         for _ in range(int(n_iters)):
-            p_cur = torch.sigmoid(ell - t_cur)
-            h_val = (weights * p_cur).sum(dim=-1, keepdim=True) - half_w
+            z_cur = ell - t_cur
+            # Exact odd-symmetric identity: sigmoid(z) - 0.5 == 0.5 * tanh(z / 2), zeroing
+            # catastrophic cancellation in sum(w * (sigmoid(z) - 0.5)) at large |z|!
+            h_val = 0.5 * (w_f * torch.tanh(0.5 * z_cur)).sum(dim=-1, keepdim=True)
             lo = torch.where(h_val > 0.0, t_cur, lo)
             hi = torch.where(h_val < 0.0, t_cur, hi)
             exact_zero = h_val == 0.0
             lo = torch.where(exact_zero, t_cur, lo)
             hi = torch.where(exact_zero, t_cur, hi)
-            dh = -(weights * p_cur * (1.0 - p_cur)).sum(dim=-1, keepdim=True)
+            az = z_cur.abs()
+            e_neg = torch.exp(-az)
+            dp_cur = e_neg / (1.0 + e_neg).square()
+            dh = -(w_f * dp_cur).sum(dim=-1, keepdim=True)
             t_newt = t_cur - h_val / dh.clamp_max(-1e-30)
             in_b = (t_newt >= lo) & (t_newt <= hi)
             t_cur = torch.where(in_b, t_newt, 0.5 * (lo + hi))
             t_cur = torch.where(has_obs, t_cur, torch.zeros_like(t_cur))
-        ctx.save_for_backward(ell, weights, t_cur, has_obs)
+        ctx.save_for_backward(ell, w_f, t_cur, has_obs)
         return t_cur
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, Tensor | None, None]:
-        ell, weights, t_star, has_obs = ctx.saved_tensors
-        p_star = torch.sigmoid(ell - t_star)
-        a_k = torch.where(has_obs, weights * p_star * (1.0 - p_star), torch.zeros_like(ell))
-        a_sum = a_k.sum(dim=-1, keepdim=True).clamp_min(1e-30)
-        grad_ell = torch.where(has_obs, grad_out * (a_k / a_sum), torch.zeros_like(ell))
+        ell, w_f, t_star, has_obs = ctx.saved_tensors
+        z_star = ell - t_star
+        az = z_star.abs()
+        pos_w = has_obs & (w_f > 0.0)
+        # Cancellation-free log-space derivative: log(sigma'(z)) = -|z| - 2 * log1p(exp(-|z|))
+        # Exact even symmetry to 0 ULP across arbitrary bimodal gaps |z| <= 1e100!
+        log_dp = -az - 2.0 * torch.log1p(torch.exp(-az))
+        log_w = torch.where(
+            pos_w, torch.log(w_f.clamp_min(1e-300)), torch.full_like(ell, float("-inf"))
+        )
+        log_a = torch.where(pos_w, log_w + log_dp, torch.full_like(ell, float("-inf")))
+        log_a_safe = torch.where(has_obs, log_a, torch.zeros_like(log_a))
+        norm_a = torch.where(pos_w, torch.softmax(log_a_safe, dim=-1), torch.zeros_like(ell))
+        grad_ell = torch.where(has_obs, grad_out * norm_a, torch.zeros_like(ell))
         grad_w: Tensor | None = None
         if ctx.needs_input_grad[1]:
+            half_tanh = 0.5 * torch.tanh(0.5 * z_star)
+            a_sum = torch.exp(torch.logsumexp(log_a_safe, dim=-1, keepdim=True)).clamp_min(1e-300)
             grad_w = torch.where(
-                has_obs & (weights > 0.0),
-                grad_out * ((p_star - 0.5) / a_sum),
-                torch.zeros_like(weights),
+                pos_w,
+                grad_out * (half_tanh / a_sum),
+                torch.zeros_like(w_f),
             )
         return grad_ell, grad_w, None
 
@@ -682,27 +1084,65 @@ class HSRNorm(nn.Module):
         eps: float = 1e-12,
         newton_iters: int = 20,
         enabled: bool = True,
+        allow_arbitrary_width: bool = False,
+        allow_odd_tail: bool = False,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        allow_arb = _require_strict_bool(allow_arbitrary_width, "allow_arbitrary_width")
+        allow_tail = _require_strict_bool(allow_odd_tail, "allow_odd_tail")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
+        min_d = 1 if (allow_arb or allow_tail) else 2
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=min_d)
         if block_size not in (1, 2):
             raise ValueError(f"block_size must be 1 or 2, got {block_size!r}")
-        if self.d_model % block_size != 0:
+        if self.d_model % block_size != 0 and not allow_tail:
             raise ValueError(f"d_model={self.d_model} must be divisible by block_size={block_size}")
-        self.block_size = block_size
-        self.n_blocks = self.d_model // block_size
+        self.allow_arbitrary_width = allow_arb
+        self.allow_odd_tail = allow_tail
+        if block_size == 2 and self.d_model == 1:
+            self.block_size = 1
+            self.n_blocks = 1
+            self.even_dim = 1
+            self.has_odd_tail = False
+        elif block_size == 2 and (self.d_model % 2 == 1):
+            self.block_size = 2
+            self.n_blocks = self.d_model // 2
+            self.even_dim = 2 * self.n_blocks
+            self.has_odd_tail = True
+        else:
+            self.block_size = block_size
+            self.n_blocks = self.d_model // block_size
+            self.even_dim = self.d_model
+            self.has_odd_tail = False
         self.kappa_c = _require_pos_float(kappa_c, "kappa_c")
         self.eps = _require_pos_float(eps, "eps")
         self.newton_iters = _require_pos_int(newton_iters, "newton_iters", min_value=4)
         self.enabled = _require_strict_bool(enabled, "enabled")
-        self._consistency_c = 1.635988 if block_size == 1 else 1.280462
+        self._consistency_c = 1.635988 if self.block_size == 1 else 1.280462
 
         self.gamma = nn.Parameter(torch.ones(self.n_blocks, dtype=torch.float32))
+        self.gamma_tail = (
+            nn.Parameter(torch.ones(1, dtype=torch.float32)) if self.has_odd_tail else None
+        )
         self.theta_rad = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         self.w_in = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         self.w_out = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         _init_orthogonal_schulz_no_cusolver(self.w_in.weight, seed=101)
         nn.init.zeros_(self.w_out.weight)
+
+    def _can_use_triton_fp32(self, x: Tensor) -> bool:
+        return (
+            self.use_triton_kernels
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and not self.has_odd_tail
+            and self.d_model >= 2
+            and self.gamma.dtype == torch.float32
+            and self.theta_rad.dtype == torch.float32
+        )
 
     def normalize(
         self,
@@ -718,14 +1158,40 @@ class HSRNorm(nn.Module):
             raise ValueError(
                 f"HSRNorm expected trailing dim {self.d_model}, got shape {tuple(x.shape)}"
             )
+        if self._can_use_triton_fp32(x):
+            triton_w3 = _get_triton_wave3_kernels()
+            e_dev = (
+                era_tags.to(device=x.device)
+                if (era_tags is not None and era_tags.device != x.device)
+                else era_tags
+            )
+            return triton_w3.triton_hsr_norm_fp32(
+                x,
+                self.gamma,
+                self.theta_rad,
+                block_size=self.block_size,
+                kappa_c=self.kappa_c,
+                eps=self.eps,
+                newton_iters=self.newton_iters,
+                era_tags=e_dev,
+                stale_weight=stale_weight,
+                enabled=True,
+                backend="auto",
+            )
         orig_dtype = x.dtype
         lead = x.shape[:-1]
-        xb = x.reshape(*lead, self.n_blocks, self.block_size)
+        x_main = x[..., : self.even_dim] if self.has_odd_tail else x
+        xb = x_main.reshape(*lead, self.n_blocks, self.block_size)
+        tail_tags: Tensor | None = None
 
         if era_tags is not None:
             if tuple(era_tags.shape) == tuple(x.shape) and self.block_size == 2:
                 tags_full = validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device)
-                tags_blk = tags_full.reshape(*lead, self.n_blocks, 2).amin(dim=-1)
+                tags_blk = (
+                    tags_full[..., : self.even_dim].reshape(*lead, self.n_blocks, 2).amin(dim=-1)
+                )
+                if self.has_odd_tail:
+                    tail_tags = tags_full[..., self.even_dim :]
             else:
                 tags_blk = validate_era_tags_zero_sync(era_tags, (*lead, self.n_blocks), x.device)
             sw = _require_pos_float(stale_weight, "stale_weight")
@@ -779,7 +1245,31 @@ class HSRNorm(nn.Module):
         th64 = self.theta_rad.to(dtype=torch.float64)
         g_rad = (1.0 + 0.5 * torch.tanh(th64) * torch.tanh(0.5 * log_s_m)).unsqueeze(-1)
         gam64 = self.gamma.to(dtype=torch.float64).view(*([1] * len(lead)), self.n_blocks, 1)
-        y64 = torch.where(has_obs, gam64 * alpha_era * g_rad * u_blk, torch.zeros_like(u_blk))
+        y_main = torch.where(has_obs, gam64 * alpha_era * g_rad * u_blk, torch.zeros_like(u_blk))
+        y_even = y_main.reshape(*lead, self.even_dim)
+        if self.has_odd_tail and self.gamma_tail is not None:
+            x_t = x[..., self.even_dim :].to(dtype=torch.float64)
+            if tail_tags is not None:
+                t_ok: Tensor | None = tail_tags >= 0
+            elif masked_mode:
+                # Canonical block-shaped era_tags: gate odd tail by whether row has any active block
+                t_ok = has_obs.squeeze(-1)
+            else:
+                t_ok = None
+            if t_ok is not None:
+                x_t = torch.where(t_ok, x_t, torch.zeros_like(x_t))
+            t_sc = x_t.detach().abs().clamp_min(1e-150)
+            x_ts = x_t / t_sc
+            y_t = (
+                self.gamma_tail.to(dtype=torch.float64)
+                * x_ts
+                * torch.rsqrt(x_ts * x_ts + self.eps / (t_sc * t_sc).clamp_min(1e-300))
+            )
+            if t_ok is not None:
+                y_t = torch.where(t_ok, y_t, torch.zeros_like(y_t))
+            y64 = torch.cat((y_even, y_t), dim=-1)
+        else:
+            y64 = y_even
         return attach_strict_ieee_fp32_backward_guard(y64.reshape(x.shape).to(dtype=orig_dtype))
 
     def forward(
@@ -792,6 +1282,34 @@ class HSRNorm(nn.Module):
         _assert_floating_input(x, "x")
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
+        if (
+            self._can_use_triton_fp32(x)
+            and self.w_in.weight.dtype == torch.float32
+            and self.w_out.weight.dtype == torch.float32
+        ):
+            if era_tags is not None:
+                normed = self.normalize(x, era_tags=era_tags)
+                proj = F.linear(normed, self.w_in.weight)
+            else:
+                proj_in = F.linear(x, self.w_in.weight)
+                proj = self.normalize(proj_in)
+            delta = F.linear(proj, self.w_out.weight)
+            if era_tags is not None:
+                if tuple(era_tags.shape) == tuple(x.shape):
+                    valid_slot = (
+                        validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device) >= 0
+                    )
+                else:
+                    lead = x.shape[:-1]
+                    tags_blk = validate_era_tags_zero_sync(
+                        era_tags, (*lead, self.n_blocks), x.device
+                    )
+                    valid_slot = (tags_blk >= 0).repeat_interleave(self.block_size, dim=-1)
+                z_like = torch.zeros_like(delta)
+                out = torch.where(valid_slot, x + delta, z_like)
+            else:
+                out = x + delta
+            return attach_strict_ieee_fp32_backward_guard(out)
         if era_tags is not None:
             normed = self.normalize(x, era_tags=era_tags)
             proj = F.linear(
@@ -801,8 +1319,23 @@ class HSRNorm(nn.Module):
             proj_in = F.linear(x.to(dtype=torch.float64), self.w_in.weight.to(dtype=torch.float64))
             proj = self.normalize(proj_in.to(dtype=x.dtype)).to(dtype=torch.float64)
         delta64 = F.linear(proj, self.w_out.weight.to(dtype=torch.float64))
-        if era_tags is not None and tuple(era_tags.shape) == tuple(x.shape):
-            valid_slot = validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device) >= 0
+        if era_tags is not None:
+            if tuple(era_tags.shape) == tuple(x.shape):
+                valid_slot = validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device) >= 0
+            else:
+                lead = x.shape[:-1]
+                tags_blk = validate_era_tags_zero_sync(era_tags, (*lead, self.n_blocks), x.device)
+                valid_even = (tags_blk >= 0).repeat_interleave(self.block_size, dim=-1)
+                if self.has_odd_tail:
+                    valid_slot = torch.cat(
+                        (
+                            valid_even,
+                            (tags_blk >= 0).any(dim=-1, keepdim=True),
+                        ),
+                        dim=-1,
+                    )
+                else:
+                    valid_slot = valid_even
             base64 = torch.where(valid_slot, x.to(dtype=torch.float64), torch.zeros_like(delta64))
             delta64 = torch.where(valid_slot, delta64, torch.zeros_like(delta64))
             out = (base64 + delta64).to(dtype=x.dtype)
@@ -827,12 +1360,16 @@ class STPeriNorm(nn.Module):
         depth_scale: float = 1.0,
         learnable_rho: bool = True,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         rho_val = _require_pos_float(rho_init, "rho_init")
         self.depth_scale = _require_pos_float(depth_scale, "depth_scale")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
         _require_strict_bool(learnable_rho, "learnable_rho")
 
         inv_sp = math.log(math.expm1(max(rho_val, 1e-4)))
@@ -857,29 +1394,32 @@ class STPeriNorm(nn.Module):
                 f"STPeriNorm expected trailing dim {self.d_model}, got shape {tuple(delta.shape)}"
             )
         orig_dtype = delta.dtype
-        d64 = delta.to(dtype=torch.float64)
-        rho = self.effective_rho()
+        dt = _compute_dtype_for_organ(delta, use_cuda_fp32=self.use_triton_kernels)
+        d_c = delta.to(dtype=dt)
+        rho = (F.softplus(self.raw_rho.to(dtype=dt)) + 1e-4) / self.depth_scale
+        sc_floor = 1e-30 if dt == torch.float32 else 1e-150
         m_scale = torch.maximum(
-            d64.detach().abs().amax(dim=-1, keepdim=True),
-            rho.detach().view(*([1] * (d64.ndim - 1)), 1),
-        ).clamp_min(1e-150)
-        d_s = d64 / m_scale
+            d_c.detach().abs().amax(dim=-1, keepdim=True),
+            rho.detach().view(*([1] * (d_c.ndim - 1)), 1),
+        ).clamp_min(sc_floor)
+        d_s = d_c / m_scale
         rho_s = rho / m_scale
         mean_sq_s = (d_s * d_s).mean(dim=-1, keepdim=True)
         alpha_s = rho_s * torch.rsqrt(rho_s * rho_s + mean_sq_s)
-        out64 = alpha_s * d64
-        return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=orig_dtype))
+        out_c = alpha_s * d_c
+        return attach_strict_ieee_fp32_backward_guard(out_c.to(dtype=orig_dtype))
 
     def forward(self, x: Tensor) -> Tensor:
         assert_wave3_strict_ieee_fp32(x, module=self)
         _assert_floating_input(x, "x")
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
-        x64 = x.to(dtype=torch.float64)
-        sub = F.linear(x64, self.w_in.weight.to(dtype=torch.float64))
-        gated = self.trust_project(sub).to(dtype=torch.float64)
-        delta = F.linear(gated, self.w_out.weight.to(dtype=torch.float64))
-        return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
+        dt = _compute_dtype_for_organ(x, use_cuda_fp32=self.use_triton_kernels)
+        x_c = x.to(dtype=dt)
+        sub = F.linear(x_c, self.w_in.weight.to(dtype=dt))
+        gated = self.trust_project(sub).to(dtype=dt)
+        delta = F.linear(gated, self.w_out.weight.to(dtype=dt))
+        return attach_strict_ieee_fp32_backward_guard((x_c + delta).to(dtype=x.dtype))
 
 
 class ConicGLU(nn.Module):
@@ -898,6 +1438,7 @@ class ConicGLU(nn.Module):
         tau_init: float = 2.0,
         learnable_tau: bool = True,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
@@ -906,6 +1447,9 @@ class ConicGLU(nn.Module):
         )
         tau_val = _require_pos_float(tau_init, "tau_init")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
         _require_strict_bool(learnable_tau, "learnable_tau")
 
         inv_sp = math.log(math.expm1(max(tau_val, 1e-4)))
@@ -924,6 +1468,14 @@ class ConicGLU(nn.Module):
     def effective_tau(self) -> Tensor:
         return F.softplus(self.raw_tau.to(dtype=torch.float64)) + 1e-4
 
+    def _can_use_triton_fp32(self, x: Tensor) -> bool:
+        return (
+            self.use_triton_kernels
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and self.raw_tau.dtype == torch.float32
+        )
+
     def conic_activation(self, g: Tensor, u: Tensor) -> Tensor:
         """Overflow-safe scale-factored `ConicGLU_tau(g, u)` elementwise operator."""
         assert_wave3_strict_ieee_fp32(g, u, module=self)
@@ -931,6 +1483,10 @@ class ConicGLU(nn.Module):
         _assert_floating_input(u, "u")
         if g.shape != u.shape:
             raise ValueError(f"g and u shapes must match, got {tuple(g.shape)} vs {tuple(u.shape)}")
+        if self._can_use_triton_fp32(g) and u.dtype == torch.float32:
+            triton_w3 = _get_triton_wave3_kernels()
+            tau_f32 = F.softplus(self.raw_tau) + 1e-4
+            return triton_w3.triton_conic_glu_fp32(g, u, tau_f32, enabled=True, backend="auto")
         orig_dtype = g.dtype
         g64 = g.to(dtype=torch.float64)
         u64 = u.to(dtype=torch.float64)
@@ -958,6 +1514,17 @@ class ConicGLU(nn.Module):
             )
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
+        if (
+            self._can_use_triton_fp32(x)
+            and self.w_gate.weight.dtype == torch.float32
+            and self.w_up.weight.dtype == torch.float32
+            and self.w_out.weight.dtype == torch.float32
+        ):
+            g = F.linear(x, self.w_gate.weight)
+            u = F.linear(x, self.w_up.weight)
+            act = self.conic_activation(g, u)
+            delta = F.linear(act, self.w_out.weight)
+            return attach_strict_ieee_fp32_backward_guard(x + delta)
         x64 = x.to(dtype=torch.float64)
         g = F.linear(x64, self.w_gate.weight.to(dtype=torch.float64))
         u = F.linear(x64, self.w_up.weight.to(dtype=torch.float64))
@@ -988,9 +1555,10 @@ class CKSMoERouter(nn.Module):
         balance_lr: float = 0.10,
         balance_damping: float = 1e-2,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_experts = _require_pos_int(n_experts, "n_experts", min_value=2)
         self.top_k = _require_pos_int(top_k, "top_k", min_value=1)
         if self.top_k >= self.n_experts:
@@ -1012,6 +1580,9 @@ class CKSMoERouter(nn.Module):
             balance_damping, "balance_damping", allow_zero=True
         )
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.prototypes = nn.Parameter(
             torch.empty((self.n_experts, self.d_model), dtype=torch.float32)
@@ -1064,6 +1635,62 @@ class CKSMoERouter(nn.Module):
             attach_strict_ieee_fp32_backward_guard(p_shared.to(dtype=scores.dtype)),
         )
 
+    def _can_use_triton_fp32(self, x: Tensor) -> bool:
+        return (
+            self.use_triton_kernels
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and x.ndim >= 2
+            and self.n_experts <= 1024
+            and self.prototypes.dtype == torch.float32
+            and self.tau0.dtype == torch.float32
+            and self.raw_kappa.dtype == torch.float32
+            and self.fm8_balance_bias.dtype == torch.float32
+        )
+
+    def _update_fm8_balance_bias_nosync(
+        self,
+        p_routed: Tensor,
+        *,
+        valid_p: Tensor | None,
+        p_safe: Tensor | None,
+    ) -> None:
+        with torch.no_grad():
+            b_max = 0.25 * self.gamma_r
+            pr_det = p_routed.detach().to(dtype=torch.float32)
+            if valid_p is not None and p_safe is not None:
+                n_rows = int(pr_det.shape[0])
+                pr_2d = pr_det.reshape(n_rows, -1, self.n_experts).mean(dim=1)
+                loads_b = torch.zeros(
+                    (FM8_NUM_BUCKETS, self.n_experts), device=pr_det.device, dtype=torch.float32
+                )
+                cnt_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=pr_det.device, dtype=torch.float32)
+                v_f = valid_p.to(dtype=torch.float32).unsqueeze(-1)
+                loads_b.scatter_add_(
+                    0,
+                    p_safe.unsqueeze(-1).expand(n_rows, self.n_experts),
+                    pr_2d * v_f,
+                )
+                cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_f)
+                active_b = cnt_b > 0.0
+                mean_l = loads_b / cnt_b.clamp_min(1.0)
+                bar_l = mean_l.mean(dim=-1, keepdim=True)
+                cur_b = self.fm8_balance_bias.to(dtype=torch.float32)
+                upd_b = (1.0 - self.balance_lr * self.balance_damping) * cur_b + self.balance_lr * (
+                    bar_l - mean_l
+                )
+                upd_b = (upd_b - upd_b.mean(dim=-1, keepdim=True)).clamp(-b_max, b_max)
+                self.fm8_balance_bias.copy_(torch.where(active_b, upd_b, cur_b))
+            else:
+                loads = pr_det.reshape(-1, self.n_experts).mean(dim=0)
+                bar_l0 = loads.mean()
+                cur0 = self.fm8_balance_bias[0].to(dtype=torch.float32)
+                upd0 = (1.0 - self.balance_lr * self.balance_damping) * cur0 + self.balance_lr * (
+                    bar_l0 - loads
+                )
+                upd0 = (upd0 - upd0.mean()).clamp(-b_max, b_max)
+                self.fm8_balance_bias[0].copy_(upd0)
+
     def route_weights(
         self,
         x: Tensor,
@@ -1078,6 +1705,42 @@ class CKSMoERouter(nn.Module):
             raise ValueError(
                 f"CKSMoERouter expected trailing dim {self.d_model}, got shape {tuple(x.shape)}"
             )
+        if self._can_use_triton_fp32(x):
+            triton_w3 = _get_triton_wave3_kernels()
+            fm8_dev = (
+                fm8_partition_ids.to(device=x.device)
+                if (fm8_partition_ids is not None and fm8_partition_ids.device != x.device)
+                else fm8_partition_ids
+            )
+            kappa_f32 = F.softplus(self.raw_kappa) + 1e-4
+            bias_snapshot = self.fm8_balance_bias.detach().clone()
+            p_routed_t, p_shared_t = triton_w3.triton_cks_moe_route_weights_fp32(
+                x,
+                self.prototypes,
+                self.tau0,
+                kappa_f32,
+                top_k=self.top_k,
+                gamma_r=self.gamma_r,
+                tau_r=self.tau_r,
+                fm8_partition_ids=fm8_dev,
+                fm8_balance_bias=bias_snapshot,
+                enabled=True,
+                backend="auto",
+            )
+            do_update_t = (
+                self.training
+                if update_balance is None
+                else _require_strict_bool(update_balance, "update_balance")
+            )
+            if do_update_t and self.balance_lr > 0.0:
+                valid_pt: Tensor | None = None
+                p_safet: Tensor | None = None
+                if fm8_dev is not None:
+                    valid_pt, p_safet = validate_fm8_128_zero_sync(
+                        fm8_dev, int(x.shape[0]), x.device
+                    )
+                self._update_fm8_balance_bias_nosync(p_routed_t, valid_p=valid_pt, p_safe=p_safet)
+            return p_routed_t, p_shared_t
         x64 = x.to(dtype=torch.float64)
         valid_p: Tensor | None = None
         p_safe: Tensor | None = None
@@ -1167,6 +1830,43 @@ class CKSMoERouter(nn.Module):
             return attach_strict_ieee_fp32_backward_guard(x)
 
         p_routed, p_shared = self.route_weights(x, fm8_partition_ids=fm8_partition_ids)
+        if (
+            self._can_use_triton_fp32(x)
+            and self.shared_up.weight.dtype == torch.float32
+            and self.shared_down.weight.dtype == torch.float32
+            and self.expert_up.dtype == torch.float32
+            and self.expert_down.dtype == torch.float32
+            and self.w_out.weight.dtype == torch.float32
+        ):
+            x_c = x
+            valid_p_f: Tensor | None = None
+            if fm8_partition_ids is not None:
+                valid_p_f, _ = validate_fm8_128_zero_sync(
+                    fm8_partition_ids, int(x.shape[0]), x.device
+                )
+                vmask_f = valid_p_f.view(int(x.shape[0]), *([1] * (x.ndim - 1)))
+                x_c = torch.where(vmask_f, x_c, torch.zeros_like(x_c))
+            sh_h = F.silu(F.linear(x_c, self.shared_up.weight))
+            sh_out = F.linear(sh_h, self.shared_down.weight)
+            mix = p_shared * sh_out
+            lead_shape = x_c.shape[:-1]
+            n_flat = int(x_c.numel() // self.d_model)
+            x_flat = x_c.reshape(n_flat, self.d_model)
+            eh_all = F.silu(
+                F.linear(x_flat, self.expert_up.reshape(self.n_experts * self.d_ff, self.d_model))
+            ).reshape(n_flat, self.n_experts, self.d_ff)
+            # Batched [E, N, d_ff] @ [E, d_ff, D] -> [E, N, D] in ONE bmm!
+            eo_all = (
+                torch.bmm(eh_all.transpose(0, 1), self.expert_down.transpose(1, 2))
+                .transpose(0, 1)
+                .reshape(*lead_shape, self.n_experts, self.d_model)
+            )
+            mix = mix + (p_routed.unsqueeze(-1) * eo_all).sum(dim=-2)
+            delta = F.linear(mix, self.w_out.weight)
+            if valid_p_f is not None:
+                vmask = valid_p_f.view(int(x.shape[0]), *([1] * (x.ndim - 1)))
+                delta = torch.where(vmask, delta, torch.zeros_like(delta))
+            return attach_strict_ieee_fp32_backward_guard(x_c + delta)
         x64 = x.to(dtype=torch.float64)
         valid_p_fwd: Tensor | None = None
         if fm8_partition_ids is not None:
@@ -1197,14 +1897,13 @@ class CKSMoERouter(nn.Module):
 
 
 def _build_helmert_complement_fp64(n_streams: int, device: torch.device) -> Tensor:
-    """Build orthonormal Helmert basis `U_perp in R^{S x (S-1)}` (`1^T U_perp = 0`)."""
-    u_perp = torch.zeros((n_streams, n_streams - 1), device=device, dtype=torch.float64)
-    for col in range(n_streams - 1):
-        k = col + 1
-        norm = math.sqrt(float(k * (k + 1)))
-        u_perp[:k, col] = 1.0 / norm
-        u_perp[k, col] = -float(k) / norm
-    return u_perp
+    """Build orthonormal Helmert basis `U_perp in R^{S x (S-1)}` (`1^T U_perp = 0`, 0 syncs)."""
+    rows = torch.arange(n_streams, device=device, dtype=torch.int64).unsqueeze(1)
+    k_col = torch.arange(1, n_streams, device=device, dtype=torch.int64).unsqueeze(0)
+    k_f = k_col.to(dtype=torch.float64)
+    inv_norm = torch.rsqrt(k_f * (k_f + 1.0))
+    z = torch.zeros((n_streams, n_streams - 1), device=device, dtype=torch.float64)
+    return torch.where(rows < k_col, inv_norm, torch.where(rows == k_col, -k_f * inv_norm, z))
 
 
 class ISOmHCResidual(nn.Module):
@@ -1223,40 +1922,19 @@ class ISOmHCResidual(nn.Module):
         rho_init: float = 1.0,
         learnable_rho: bool = False,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_streams = _require_pos_int(n_streams, "n_streams", min_value=2)
         rho_val = _require_pos_float(rho_init, "rho_init")
         if rho_val > 1.0:
             raise ValueError(f"rho_init must be in (0, 1], got {rho_init!r}")
         self.enabled = _require_strict_bool(enabled, "enabled")
-        _require_strict_bool(learnable_rho, "learnable_rho")
-
-        self.register_buffer(
-            "u_perp",
-            _build_helmert_complement_fp64(self.n_streams, torch.device("cpu")).to(torch.float32),
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
         )
-        m_sub = self.n_streams - 1
-        if self.n_streams == 4:
-            self.skew_vec = nn.Parameter(torch.tensor([0.35, -0.25, 0.20], dtype=torch.float32))
-            self.skew_mat = None
-        else:
-            self.skew_vec = None
-            init_m = torch.zeros((m_sub, m_sub), dtype=torch.float32)
-            for idx in range(m_sub - 1):
-                init_m[idx, idx + 1] = 0.25
-                init_m[idx + 1, idx] = -0.25
-            self.skew_mat = nn.Parameter(init_m)
-
-        self._fixed_one_rho = (not learnable_rho) and (rho_val == 1.0)
-        if learnable_rho:
-            clamped = min(max(rho_val, 1e-4), 1.0 - 1e-4)
-            logit_rho = math.log(clamped / (1.0 - clamped))
-            self.raw_rho = nn.Parameter(torch.full((1,), logit_rho, dtype=torch.float32))
-        else:
-            self.register_buffer("raw_rho", torch.full((1,), float(rho_val), dtype=torch.float64))
-        self._learnable_rho = learnable_rho
+        _require_strict_bool(learnable_rho, "learnable_rho")
 
         self.stream_lift = nn.Linear(
             self.d_model, self.n_streams * self.d_model, bias=False, dtype=torch.float32
@@ -1265,9 +1943,50 @@ class ISOmHCResidual(nn.Module):
             self.n_streams * self.d_model, self.d_model, bias=False, dtype=torch.float32
         )
         self.w_out = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
+        init_dev = self.w_out.weight.device
+        self.register_buffer(
+            "u_perp",
+            _build_helmert_complement_fp64(self.n_streams, init_dev),
+        )
+        m_sub = self.n_streams - 1
+        if self.n_streams == 4:
+            self.skew_vec = nn.Parameter(
+                torch.tensor([0.35, -0.25, 0.20], device=init_dev, dtype=torch.float32)
+            )
+            self.skew_mat = None
+        else:
+            self.skew_vec = None
+            off = torch.full((max(0, m_sub - 1),), 0.25, device=init_dev, dtype=torch.float32)
+            init_m = (
+                torch.diag(off, diagonal=1) - torch.diag(off, diagonal=-1)
+                if m_sub >= 2
+                else torch.zeros((m_sub, m_sub), device=init_dev, dtype=torch.float32)
+            )
+            self.skew_mat = nn.Parameter(init_m)
+
+        self._fixed_one_rho = (not learnable_rho) and (rho_val == 1.0)
+        if learnable_rho:
+            clamped = min(max(rho_val, 1e-4), 1.0 - 1e-4)
+            logit_rho = math.log(clamped / (1.0 - clamped))
+            self.raw_rho = nn.Parameter(
+                torch.full((1,), logit_rho, device=init_dev, dtype=torch.float32)
+            )
+        else:
+            self.register_buffer(
+                "raw_rho", torch.full((1,), float(rho_val), device=init_dev, dtype=torch.float64)
+            )
+        self._learnable_rho = learnable_rho
+
         _init_orthogonal_schulz_no_cusolver(self.stream_lift.weight, seed=151)
         _init_orthogonal_schulz_no_cusolver(self.stream_collapse.weight, seed=157)
         nn.init.zeros_(self.w_out.weight)
+
+    def _can_use_triton_fp32(self, x: Tensor) -> bool:
+        if not (self.use_triton_kernels and x.is_cuda and x.dtype == torch.float32):
+            return False
+        if self.n_streams == 4 and self.skew_vec is not None:
+            return self.skew_vec.dtype == torch.float32
+        return self.skew_mat is not None and self.skew_mat.dtype == torch.float32
 
     def effective_rho(self) -> Tensor:
         if self._learnable_rho:
@@ -1279,7 +1998,14 @@ class ISOmHCResidual(nn.Module):
         assert_wave3_strict_ieee_fp32(module=self)
         s_cnt = self.n_streams
         dev = self.w_out.weight.device
-        u_p = _build_helmert_complement_fp64(s_cnt, dev)
+        if (
+            self.u_perp.dtype == torch.float64
+            and self.u_perp.device == dev
+            and tuple(self.u_perp.shape) == (s_cnt, s_cnt - 1)
+        ):
+            u_p = self.u_perp
+        else:
+            u_p = _build_helmert_complement_fp64(s_cnt, dev)
         if s_cnt == 4 and self.skew_vec is not None:
             a = self.skew_vec.to(dtype=torch.float64)
             z = torch.zeros((), device=dev, dtype=torch.float64)
@@ -1308,6 +2034,22 @@ class ISOmHCResidual(nn.Module):
             raise ValueError(
                 f"mix_streams expected shape [..., {self.n_streams}, D], got {tuple(streams.shape)}"
             )
+        if self._can_use_triton_fp32(streams):
+            triton_w3 = _get_triton_wave3_kernels()
+            if self._learnable_rho:
+                rho_arg: Tensor | float = torch.sigmoid(self.raw_rho.to(dtype=torch.float32))
+            elif self._fixed_one_rho:
+                rho_arg = 1.0
+            else:
+                rho_arg = self.raw_rho.to(dtype=torch.float32)
+            return triton_w3.triton_iso_mhc_mix_fp32(
+                streams,
+                skew_vec=self.skew_vec,
+                skew_mat=self.skew_mat,
+                rho=rho_arg,
+                enabled=True,
+                backend="auto",
+            )
         h_res = self.mixing_matrix(dtype=torch.float64)
         mixed64 = torch.einsum("ij,...jd->...id", h_res, streams.to(dtype=torch.float64))
         return attach_strict_ieee_fp32_backward_guard(mixed64.to(dtype=streams.dtype))
@@ -1321,6 +2063,20 @@ class ISOmHCResidual(nn.Module):
             )
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
+        if (
+            self._can_use_triton_fp32(x)
+            and self.stream_lift.weight.dtype == torch.float32
+            and self.stream_collapse.weight.dtype == torch.float32
+            and self.w_out.weight.dtype == torch.float32
+        ):
+            lead = x.shape[:-1]
+            lifted = F.linear(x, self.stream_lift.weight).reshape(
+                *lead, self.n_streams, self.d_model
+            )
+            mixed = self.mix_streams(lifted).reshape(*lead, self.n_streams * self.d_model)
+            collapsed = F.silu(F.linear(mixed, self.stream_collapse.weight))
+            delta = F.linear(collapsed, self.w_out.weight)
+            return attach_strict_ieee_fp32_backward_guard(x + delta)
         x64 = x.to(dtype=torch.float64)
         h_res = self.mixing_matrix(dtype=torch.float64)
         lead = x.shape[:-1]
@@ -1367,7 +2123,7 @@ class KMFPRContractiveLoop(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_steps = _require_pos_int(n_steps, "n_steps", min_value=1)
         if mode not in ("km_fpr", "csc_loop"):
             raise ValueError(f"mode must be 'km_fpr' or 'csc_loop', got {mode!r}")
@@ -1387,13 +2143,49 @@ class KMFPRContractiveLoop(nn.Module):
         self.raw_eta = nn.Parameter(
             torch.full((1,), math.log(frac / (1.0 - frac)), dtype=torch.float32)
         )
-        self.skew_1 = nn.Parameter(torch.zeros((self.d_model, self.d_model), dtype=torch.float32))
-        self.skew_2 = nn.Parameter(torch.zeros((self.d_model, self.d_model), dtype=torch.float32))
-        for idx in range(self.d_model - 1):
-            self.skew_1.data[idx, idx + 1] = 0.20
-            self.skew_1.data[idx + 1, idx] = -0.20
-            self.skew_2.data[idx, idx + 1] = -0.15
-            self.skew_2.data[idx + 1, idx] = 0.15
+        # For d_model > 128, use exact block-diagonal orthogonal Cayley (b=64) to keep O(D b^2)
+        # cost instead of O(D^3) dense FP64 GEMMs while preserving exact Q^T Q = I_D contraction!
+        self._cayley_block_size: int = 64 if self.d_model > 128 else self.d_model
+        self._cayley_n_full: int = self.d_model // self._cayley_block_size
+        self._cayley_rem: int = self.d_model % self._cayley_block_size
+        if self.d_model <= 128:
+            self.skew_1 = nn.Parameter(
+                torch.zeros((self.d_model, self.d_model), dtype=torch.float32)
+            )
+            self.skew_2 = nn.Parameter(
+                torch.zeros((self.d_model, self.d_model), dtype=torch.float32)
+            )
+            for idx in range(self.d_model - 1):
+                self.skew_1.data[idx, idx + 1] = 0.20
+                self.skew_1.data[idx + 1, idx] = -0.20
+                self.skew_2.data[idx, idx + 1] = -0.15
+                self.skew_2.data[idx + 1, idx] = 0.15
+            self.skew_1_tail: nn.Parameter | None = None
+            self.skew_2_tail: nn.Parameter | None = None
+        else:
+            b_sz = self._cayley_block_size
+            s1_blk = torch.zeros((self._cayley_n_full, b_sz, b_sz), dtype=torch.float32)
+            s2_blk = torch.zeros((self._cayley_n_full, b_sz, b_sz), dtype=torch.float32)
+            for idx in range(b_sz - 1):
+                s1_blk[:, idx, idx + 1] = 0.20
+                s1_blk[:, idx + 1, idx] = -0.20
+                s2_blk[:, idx, idx + 1] = -0.15
+                s2_blk[:, idx + 1, idx] = 0.15
+            self.skew_1 = nn.Parameter(s1_blk)
+            self.skew_2 = nn.Parameter(s2_blk)
+            if self._cayley_rem > 0:
+                t1 = torch.zeros((self._cayley_rem, self._cayley_rem), dtype=torch.float32)
+                t2 = torch.zeros((self._cayley_rem, self._cayley_rem), dtype=torch.float32)
+                for idx in range(self._cayley_rem - 1):
+                    t1[idx, idx + 1] = 0.20
+                    t1[idx + 1, idx] = -0.20
+                    t2[idx, idx + 1] = -0.15
+                    t2[idx + 1, idx] = 0.15
+                self.skew_1_tail = nn.Parameter(t1)
+                self.skew_2_tail = nn.Parameter(t2)
+            else:
+                self.skew_1_tail = None
+                self.skew_2_tail = None
 
         self.anchor_q = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         self.anchor_k = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
@@ -1408,19 +2200,119 @@ class KMFPRContractiveLoop(nn.Module):
         nn.init.zeros_(self.anchor_b1.bias)
         nn.init.zeros_(self.anchor_b2.bias)
 
-        d_half = max(1, self.d_model // 2)
+        d_half = self.d_model // 2
         self.d_half = d_half
-        self.csc_skew_u = nn.Parameter(torch.zeros((d_half, d_half), dtype=torch.float32))
-        for idx in range(d_half - 1):
-            self.csc_skew_u.data[idx, idx + 1] = 0.25
-            self.csc_skew_u.data[idx + 1, idx] = -0.25
-        self.csc_theta_w = nn.Parameter(torch.full((d_half,), 0.40, dtype=torch.float32))
-        self.csc_drive = nn.Linear(self.d_model, d_half, bias=True, dtype=torch.float32)
+        self._csc_block_size: int = 64 if d_half > 128 else max(1, d_half)
+        self._csc_n_full: int = d_half // self._csc_block_size if d_half > 0 else 0
+        self._csc_rem: int = d_half % self._csc_block_size if d_half > 0 else 0
+        if d_half == 0:
+            self.csc_skew_u = nn.Parameter(torch.zeros((1, 1), dtype=torch.float32))
+            self.csc_skew_u_tail: nn.Parameter | None = None
+            self.csc_theta_w = nn.Parameter(torch.full((1,), 0.40, dtype=torch.float32))
+            self.csc_drive = nn.Linear(self.d_model, 1, bias=True, dtype=torch.float32)
+        elif d_half <= 128:
+            self.csc_skew_u = nn.Parameter(torch.zeros((d_half, d_half), dtype=torch.float32))
+            for idx in range(d_half - 1):
+                self.csc_skew_u.data[idx, idx + 1] = 0.25
+                self.csc_skew_u.data[idx + 1, idx] = -0.25
+            self.csc_skew_u_tail = None
+            self.csc_theta_w = nn.Parameter(torch.full((d_half,), 0.40, dtype=torch.float32))
+            self.csc_drive = nn.Linear(self.d_model, d_half, bias=True, dtype=torch.float32)
+        else:
+            cb = self._csc_block_size
+            u_blk = torch.zeros((self._csc_n_full, cb, cb), dtype=torch.float32)
+            for idx in range(cb - 1):
+                u_blk[:, idx, idx + 1] = 0.25
+                u_blk[:, idx + 1, idx] = -0.25
+            self.csc_skew_u = nn.Parameter(u_blk)
+            if self._csc_rem > 0:
+                ut = torch.zeros((self._csc_rem, self._csc_rem), dtype=torch.float32)
+                for idx in range(self._csc_rem - 1):
+                    ut[idx, idx + 1] = 0.25
+                    ut[idx + 1, idx] = -0.25
+                self.csc_skew_u_tail = nn.Parameter(ut)
+            else:
+                self.csc_skew_u_tail = None
+            self.csc_theta_w = nn.Parameter(torch.full((d_half,), 0.40, dtype=torch.float32))
+            self.csc_drive = nn.Linear(self.d_model, d_half, bias=True, dtype=torch.float32)
         _init_orthogonal_schulz_no_cusolver(self.csc_drive.weight, seed=191)
         nn.init.zeros_(self.csc_drive.bias)
 
         self.w_out = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         nn.init.zeros_(self.w_out.weight)
+
+    @staticmethod
+    def _precompute_block_cayley_pair(
+        skew_main: Tensor,
+        skew_tail: Tensor | None,
+        *,
+        n_iters: int = 10,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Precompute static `FP64` Cayley factors `(q_main, q_tail)` (`0` `cuSOLVER`)."""
+        q_main = _cayley_orthogonal_schulz_fp64(skew_main, n_iters=n_iters)
+        q_t = (
+            _cayley_orthogonal_schulz_fp64(skew_tail, n_iters=n_iters)
+            if (skew_main.ndim != 2 and skew_tail is not None)
+            else None
+        )
+        return q_main, q_t
+
+    def _precompute_cayley_factors(
+        self,
+        *,
+        n_iters: int = 10,
+    ) -> dict[str, tuple[Tensor, Tensor | None]]:
+        """Hoist loop-invariant `FP64` Cayley-Schulz orthogonalizations outside `n_steps` loop."""
+        if self.mode == "km_fpr":
+            return {
+                "q_1": self._precompute_block_cayley_pair(
+                    self.skew_1, self.skew_1_tail, n_iters=n_iters
+                ),
+                "q_2": self._precompute_block_cayley_pair(
+                    self.skew_2, self.skew_2_tail, n_iters=n_iters
+                ),
+            }
+        if self.d_half == 0:
+            return {}
+        return {
+            "q_csc": self._precompute_block_cayley_pair(
+                self.csc_skew_u, self.csc_skew_u_tail, n_iters=n_iters
+            ),
+        }
+
+    @staticmethod
+    def _apply_block_cayley(
+        v: Tensor,
+        skew_main: Tensor,
+        skew_tail: Tensor | None,
+        *,
+        n_full: int,
+        block_size: int,
+        transpose: bool,
+        n_iters: int = 10,
+        precomputed_q: tuple[Tensor, Tensor | None] | None = None,
+    ) -> Tensor:
+        """Apply dense or block-diagonal Cayley map `v @ Q^T` / `v @ Q` (`0` `cuSOLVER`)."""
+        if precomputed_q is None:
+            q_main, q_t = KMFPRContractiveLoop._precompute_block_cayley_pair(
+                skew_main, skew_tail, n_iters=n_iters
+            )
+        else:
+            q_main, q_t = precomputed_q
+        if skew_main.ndim == 2:
+            return v @ (q_main.transpose(0, 1) if transpose else q_main)
+        lead = v.shape[:-1]
+        full_d = n_full * block_size
+        v_full = v[..., :full_d].reshape(*lead, n_full, block_size)
+        if transpose:
+            out_full = torch.einsum("...kb,kcb->...kc", v_full, q_main).reshape(*lead, full_d)
+        else:
+            out_full = torch.einsum("...kb,kbc->...kc", v_full, q_main).reshape(*lead, full_d)
+        if q_t is not None:
+            v_t = v[..., full_d:]
+            out_t = v_t @ (q_t.transpose(0, 1) if transpose else q_t)
+            return torch.cat((out_full, out_t), dim=-1)
+        return out_full
 
     def effective_eta(self) -> Tensor:
         return self.eta_min + (1.0 - self.eta_min) * torch.sigmoid(
@@ -1446,7 +2338,7 @@ class KMFPRContractiveLoop(nn.Module):
     ) -> Tensor:
         q = _fp64_rms_norm_no_weight(F.linear(x0_2d, self.anchor_q.weight.to(dtype=torch.float64)))
         k = _fp64_rms_norm_no_weight(F.linear(x0_2d, self.anchor_k.weight.to(dtype=torch.float64)))
-        logits = (q @ k.transpose(0, 1)) / math.sqrt(float(self.d_model))
+        logits = (q @ k.transpose(0, 1)) * _mup_safe_attn_scale(self.d_model)
         if valid_p is not None and p_safe is not None:
             same_part = (
                 (p_safe.unsqueeze(1) == p_safe.unsqueeze(0))
@@ -1469,13 +2361,14 @@ class KMFPRContractiveLoop(nn.Module):
         x0: Tensor,
         *,
         a_hat: Tensor | None = None,
+        cayley_factors: Mapping[str, tuple[Tensor, Tensor | None]] | None = None,
     ) -> Tensor:
         """Execute one certified contractive loop step `G_theta(z; x0)` (`FP64`)."""
         z64 = z.to(dtype=torch.float64)
         x64 = x0.to(dtype=torch.float64)
         if self.mode == "km_fpr":
-            q1 = _cayley_orthogonal_schulz_fp64(self.skew_1, n_iters=10)
-            q2 = _cayley_orthogonal_schulz_fp64(self.skew_2, n_iters=10)
+            q_1 = cayley_factors.get("q_1") if cayley_factors is not None else None
+            q_2 = cayley_factors.get("q_2") if cayley_factors is not None else None
             b1 = F.linear(
                 x64,
                 self.anchor_b1.weight.to(dtype=torch.float64),
@@ -1488,16 +2381,42 @@ class KMFPRContractiveLoop(nn.Module):
             )
             psi0 = F.linear(x64, self.anchor_psi.weight.to(dtype=torch.float64))
             az = (a_hat @ z64) if (a_hat is not None and z64.ndim == 2) else z64
-            t_z = torch.tanh(az @ q1.transpose(0, 1) + b1) @ q2.transpose(0, 1) + b2
+            h_mid = torch.tanh(
+                self._apply_block_cayley(
+                    az,
+                    self.skew_1,
+                    self.skew_1_tail,
+                    n_full=self._cayley_n_full,
+                    block_size=self._cayley_block_size,
+                    transpose=True,
+                    precomputed_q=q_1,
+                )
+                + b1
+            )
+            t_z = (
+                self._apply_block_cayley(
+                    h_mid,
+                    self.skew_2,
+                    self.skew_2_tail,
+                    n_full=self._cayley_n_full,
+                    block_size=self._cayley_block_size,
+                    transpose=True,
+                    precomputed_q=q_2,
+                )
+                + b2
+            )
             eta = self.effective_eta()
             half_one_minus = 0.5 * (1.0 - eta)
             return half_one_minus * z64 + half_one_minus * t_z + eta * psi0
 
         # Conformal-Symplectic Bi-Lipschitz Stormer-Verlet step (`csc_loop`)
+        gamma, _, _ = self.csc_bounds()
         d_h = self.d_half
+        if d_h == 0:
+            return gamma * z64 + (1.0 - gamma) * x64
+        q_csc = cayley_factors.get("q_csc") if cayley_factors is not None else None
         q_k = z64[..., :d_h]
         p_k = z64[..., d_h : 2 * d_h]
-        u_orth = _cayley_orthogonal_schulz_fp64(self.csc_skew_u, n_iters=10)
         w_pot = self.potential_eta * torch.tanh(self.csc_theta_w.to(dtype=torch.float64))
         c_x0 = F.linear(
             x64,
@@ -1506,15 +2425,33 @@ class KMFPRContractiveLoop(nn.Module):
         )
 
         def _force(q_in: Tensor) -> Tensor:
-            s_val = q_in @ u_orth.transpose(0, 1) + c_x0
+            s_val = (
+                self._apply_block_cayley(
+                    q_in,
+                    self.csc_skew_u,
+                    self.csc_skew_u_tail,
+                    n_full=self._csc_n_full,
+                    block_size=self._csc_block_size,
+                    transpose=True,
+                    precomputed_q=q_csc,
+                )
+                + c_x0
+            )
             psi = s_val * torch.rsqrt(1.0 + s_val * s_val)
-            return (psi * w_pot) @ u_orth
+            return self._apply_block_cayley(
+                psi * w_pot,
+                self.csc_skew_u,
+                self.csc_skew_u_tail,
+                n_full=self._csc_n_full,
+                block_size=self._csc_block_size,
+                transpose=False,
+                precomputed_q=q_csc,
+            )
 
         h = self.step_h
         p_half = p_k - 0.5 * h * _force(q_k)
         q_next = q_k + h * p_half
         p_next = p_half - 0.5 * h * _force(q_next)
-        gamma, _, _ = self.csc_bounds()
         qp_next = torch.cat((q_next, p_next), dim=-1)
         if 2 * d_h < self.d_model:
             tail_z = z64[..., 2 * d_h :]
@@ -1556,11 +2493,12 @@ class KMFPRContractiveLoop(nn.Module):
             if (self.mode == "km_fpr" and x64.ndim == 2)
             else None
         )
+        cayley_factors = self._precompute_cayley_factors()
         z_cur = x64
         z_prev = x64
         for _ in range(self.n_steps):
             z_prev = z_cur
-            z_cur = self.step_operator(z_cur, x64, a_hat=a_hat)
+            z_cur = self.step_operator(z_cur, x64, a_hat=a_hat, cayley_factors=cayley_factors)
             if valid_p is not None:
                 z_cur = torch.where(valid_p.unsqueeze(-1), z_cur, torch.zeros_like(z_cur))
 
@@ -1590,14 +2528,18 @@ class KMFPRContractiveLoop(nn.Module):
             return attach_strict_ieee_fp32_backward_guard(x)
         z_fin, _ = self.iterate_with_certificate(x, fm8_partition_ids=fm8_partition_ids)
         x64 = x.to(dtype=torch.float64)
-        delta = F.linear(
-            z_fin.to(dtype=torch.float64) - x64, self.w_out.weight.to(dtype=torch.float64)
-        )
         if fm8_partition_ids is not None:
             valid_p, _ = validate_fm8_128_zero_sync(fm8_partition_ids, int(x.shape[0]), x.device)
             vcol = valid_p.unsqueeze(-1)
-            out64 = torch.where(vcol, x64 + delta, torch.zeros_like(x64))
-            return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=x.dtype))
+            x64 = torch.where(vcol, x64, torch.zeros_like(x64))
+            delta = F.linear(
+                z_fin.to(dtype=torch.float64) - x64, self.w_out.weight.to(dtype=torch.float64)
+            )
+            delta = torch.where(vcol, delta, torch.zeros_like(delta))
+            return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
+        delta = F.linear(
+            z_fin.to(dtype=torch.float64) - x64, self.w_out.weight.to(dtype=torch.float64)
+        )
         return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
 
 
@@ -1615,7 +2557,7 @@ class SDHuberMAC(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.ema_decay = _require_pos_float(ema_decay, "ema_decay")
         if self.ema_decay >= 1.0:
             raise ValueError(f"ema_decay must be in (0, 1), got {ema_decay!r}")
@@ -1733,7 +2675,7 @@ class PSDiffMAC(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_heads = _require_pos_int(n_heads, "n_heads", min_value=1)
         if self.d_model % self.n_heads != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
@@ -1826,7 +2768,7 @@ class PSDiffMAC(nn.Module):
         k2 = _proj_heads(self.w_k2, True)
         v_h = _proj_heads(self.w_v, False)
 
-        scale = 1.0 / math.sqrt(float(self.head_dim))
+        scale = _mup_safe_attn_scale(self.head_dim)
         s1 = (q1 @ k1.transpose(-1, -2)) * scale
         s2 = (q2 @ k2.transpose(-1, -2)) * scale
 
@@ -1908,9 +2850,10 @@ class PHDMTTTMemory(nn.Module):
         gamma_min: float = 0.05,
         prox_mode: Literal["smooth_huber", "exact_huber"] = "smooth_huber",
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_heads = _require_pos_int(n_heads, "n_heads", min_value=1)
         if self.d_model % self.n_heads != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
@@ -1926,6 +2869,9 @@ class PHDMTTTMemory(nn.Module):
             )
         self.prox_mode = prox_mode
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.w_q = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         self.w_k = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
@@ -1995,80 +2941,107 @@ class PHDMTTTMemory(nn.Module):
             return attach_strict_ieee_fp32_backward_guard(x)
 
         squeeze_t = x.ndim == 2
-        x64 = x.to(dtype=torch.float64)
-        x3 = x64.unsqueeze(1) if squeeze_t else x64
+        dt = _compute_dtype_for_organ(x, use_cuda_fp32=self.use_triton_kernels)
+        is_f32 = dt == torch.float32
+        sc_floor = 1e-30 if is_f32 else 1e-150
+        eps_k = 1e-12 if is_f32 else 1e-24
+        eps_r = 1e-24 if is_f32 else 1e-30
+        eps_n = 1e-12 if is_f32 else 1e-18
+        x_c = x.to(dtype=dt)
+        x3 = x_c.unsqueeze(1) if squeeze_t else x_c
         bsz, seq_len, _ = int(x3.shape[0]), int(x3.shape[1]), int(x3.shape[2])
 
         if delta_t is not None:
             _assert_floating_input(delta_t, "delta_t")
-            dt64 = delta_t.to(device=x.device, dtype=torch.float64)
-            if squeeze_t and dt64.shape == (bsz,):
-                dt64 = dt64.unsqueeze(1)
-            if dt64.shape != (bsz, seq_len):
+            dt_t = delta_t.to(device=x.device, dtype=dt)
+            if squeeze_t and dt_t.shape == (bsz,):
+                dt_t = dt_t.unsqueeze(1)
+            if dt_t.shape != (bsz, seq_len):
                 raise ValueError(
                     f"delta_t shape {tuple(delta_t.shape)} incompatible with ({bsz}, {seq_len})"
                 )
-            dt64 = F.relu(dt64)
+            dt_t = F.relu(dt_t)
         else:
-            dt64 = torch.ones((bsz, seq_len), device=x.device, dtype=torch.float64)
+            dt_t = torch.ones((bsz, seq_len), device=x.device, dtype=dt)
 
-        q_all = F.linear(x3, self.w_q.weight.to(dtype=torch.float64)).reshape(
+        q_all = F.linear(x3, self.w_q.weight.to(dtype=dt)).reshape(
             bsz, seq_len, self.n_heads, self.head_dim
         )
-        k_raw = F.linear(x3, self.w_k.weight.to(dtype=torch.float64)).reshape(
+        k_raw = F.linear(x3, self.w_k.weight.to(dtype=dt)).reshape(
             bsz, seq_len, self.n_heads, self.head_dim
         )
-        v_all = F.linear(x3, self.w_v.weight.to(dtype=torch.float64)).reshape(
+        v_all = F.linear(x3, self.w_v.weight.to(dtype=dt)).reshape(
             bsz, seq_len, self.n_heads, self.head_dim
         )
         # Unit L2 keys ||k_t||_2 = 1
-        k_sc = k_raw.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-150)
+        k_sc = k_raw.detach().abs().amax(dim=-1, keepdim=True).clamp_min(sc_floor)
         k_s = k_raw / k_sc
-        k_all = k_s * torch.rsqrt((k_s * k_s).sum(dim=-1, keepdim=True) + 1e-24)
+        k_all = k_s * torch.rsqrt((k_s * k_s).sum(dim=-1, keepdim=True) + eps_k)
 
         gates = F.linear(
             x3,
-            self.gate_proj.weight.to(dtype=torch.float64),
-            self.gate_proj.bias.to(dtype=torch.float64),
+            self.gate_proj.weight.to(dtype=dt),
+            self.gate_proj.bias.to(dtype=dt),
         ).reshape(bsz, seq_len, self.n_heads, 3)
         lam_all = F.softplus(gates[..., 0])
         eta_all = F.softplus(gates[..., 1]) + 0.05
         omega_all = torch.sigmoid(gates[..., 2])
-        raw_gamma = torch.exp(-lam_all * dt64.unsqueeze(-1))
+        raw_gamma = torch.exp(-lam_all * dt_t.unsqueeze(-1))
         gamma_all = self.gamma_min + (1.0 - self.alpha_min - self.gamma_min) * raw_gamma
 
-        m_state = torch.zeros(
-            (bsz, self.n_heads, self.head_dim, self.head_dim),
-            device=x.device,
-            dtype=torch.float64,
-        )
-        reads: list[Tensor] = []
-        for t_idx in range(seq_len):
-            q_t = _fp64_rms_norm_no_weight(q_all[:, t_idx])
-            k_t = k_all[:, t_idx]
-            v_t = v_all[:, t_idx]
-            # Strictly causal `< t` read before update; single-step panel reads post-prox state
-            y_mem = torch.einsum("bhij,bhj->bhi", m_state, q_t)
-            m_state = self.reflected_prox_step(
-                m_state,
-                k_t,
-                v_t,
-                gamma_t=gamma_all[:, t_idx],
-                eta_t=eta_all[:, t_idx],
-                omega_t=omega_all[:, t_idx],
-                delta=self.huber_delta,
-                prox_mode=self.prox_mode,
+        if seq_len == 1:
+            # Exact algebraic rank-1 identity from M_0 = 0 (0 [B, H, d_h, d_h] allocation!):
+            #   M_1 = (2 * omega * beta_tilde) * (v_0 outer k_0)
+            #   M_1 @ q_0 = (2 * omega * beta_tilde * <k_0, q_0>) * v_0
+            q_0 = _fp64_rms_norm_no_weight(q_all[:, 0])
+            k_0 = k_all[:, 0]
+            v_0 = v_all[:, 0]
+            e_0 = eta_all[:, 0]
+            w_0 = omega_all[:, 0]
+            r_pre = -v_0
+            sc = r_pre.detach().abs().amax(dim=-1, keepdim=True).clamp_min(sc_floor)
+            r_norm = sc.squeeze(-1) * torch.sqrt(((r_pre / sc) ** 2).sum(dim=-1) + eps_r)
+            quad_gain = e_0 / (1.0 + e_0)
+            if self.prox_mode == "exact_huber":
+                hub_gain = (e_0 * float(self.huber_delta)) / r_norm.clamp_min(eps_n)
+                beta_tilde = torch.minimum(quad_gain, hub_gain)
+            else:
+                ratio = (e_0 * r_norm) / float(self.huber_delta)
+                beta_tilde = e_0 * torch.rsqrt((1.0 + e_0) ** 2 + ratio * ratio)
+            kq_dot = (k_0 * q_0).sum(dim=-1)
+            y_mem = (2.0 * w_0 * beta_tilde * kq_dot).unsqueeze(-1) * v_0
+            read_seq = _fp64_rms_norm_no_weight(y_mem).reshape(bsz, self.d_model)
+            if not squeeze_t:
+                read_seq = read_seq.unsqueeze(1)
+        else:
+            m_state = torch.zeros(
+                (bsz, self.n_heads, self.head_dim, self.head_dim),
+                device=x.device,
+                dtype=torch.float64,
             )
-            if t_idx == 0 and seq_len == 1:
-                # Single-session panel mode: read post-proximal fast association
+            reads: list[Tensor] = []
+            for t_idx in range(seq_len):
+                q_t = _fp64_rms_norm_no_weight(q_all[:, t_idx].to(dtype=torch.float64))
+                k_t = k_all[:, t_idx].to(dtype=torch.float64)
+                v_t = v_all[:, t_idx].to(dtype=torch.float64)
+                # Strictly causal `< t` read before update
                 y_mem = torch.einsum("bhij,bhj->bhi", m_state, q_t)
-            reads.append(_fp64_rms_norm_no_weight(y_mem).reshape(bsz, self.d_model))
-
-        read_seq = torch.stack(reads, dim=1)
-        if squeeze_t:
-            read_seq = read_seq.squeeze(1)
-        delta = F.linear(read_seq, self.w_out.weight.to(dtype=torch.float64))
-        return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
+                m_state = self.reflected_prox_step(
+                    m_state,
+                    k_t,
+                    v_t,
+                    gamma_t=gamma_all[:, t_idx],
+                    eta_t=eta_all[:, t_idx],
+                    omega_t=omega_all[:, t_idx],
+                    delta=self.huber_delta,
+                    prox_mode=self.prox_mode,
+                )
+                reads.append(
+                    _fp64_rms_norm_no_weight(y_mem).reshape(bsz, self.d_model).to(dtype=dt)
+                )
+            read_seq = torch.stack(reads, dim=1)
+        delta = F.linear(read_seq, self.w_out.weight.to(dtype=dt))
+        return attach_strict_ieee_fp32_backward_guard((x_c + delta).to(dtype=x.dtype))
 
 
 class CHHolonicRealHermitian(nn.Module):
@@ -2091,12 +3064,17 @@ class CHHolonicRealHermitian(nn.Module):
         omega_rho: float = 0.80,
         eps: float = 1e-20,
         enabled: bool = True,
+        allow_odd_tail: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=6)
-        if self.d_model % 2 != 0:
+        allow_tail = _require_strict_bool(allow_odd_tail, "allow_odd_tail")
+        self.allow_odd_tail = allow_tail
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1 if allow_tail else 6)
+        if self.d_model % 2 != 0 and not allow_tail:
             raise ValueError(f"CHHolonicRealHermitian requires even d_model=2P, got {self.d_model}")
         self.n_pairs = self.d_model // 2
+        self.even_dim = 2 * self.n_pairs
+        self.has_odd_tail = self.even_dim < self.d_model
         self.ema_rho = _require_pos_float(ema_rho, "ema_rho")
         self.omega_rho = _require_pos_float(omega_rho, "omega_rho")
         if self.ema_rho >= 1.0 or self.omega_rho >= 1.0:
@@ -2163,10 +3141,13 @@ class CHHolonicRealHermitian(nn.Module):
         """Exact 3-way real-Hermitian Gram-Schmidt split `(z_macro, z_gal, z_idio)` in `R^{2P}`."""
         assert_wave3_strict_ieee_fp32(z, psi_u, psi_h, psi_g, module=self)
         lead = z.shape[:-1]
-        zp = z.to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
-        u1 = psi_u.to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
-        h_raw = psi_h.to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
-        g_raw = psi_g.to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
+        if self.n_pairs == 0:
+            zeros_z = torch.zeros_like(z)
+            return zeros_z, zeros_z, z
+        zp = z[..., : self.even_dim].to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
+        u1 = psi_u[..., : self.even_dim].to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
+        h_raw = psi_h[..., : self.even_dim].to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
+        g_raw = psi_g[..., : self.even_dim].to(dtype=torch.float64).reshape(*lead, self.n_pairs, 2)
 
         def _norm_vec(v: Tensor) -> tuple[Tensor, Tensor]:
             n2 = (v * v).sum(dim=(-2, -1), keepdim=True)
@@ -2198,10 +3179,24 @@ class CHHolonicRealHermitian(nn.Module):
         z3_re, z3_im = self._hermitian_inner_real(rem, e3)
         z_gal = w3.unsqueeze(-1) * self._complex_scalar_mul_real(z3_re, z3_im, e3)
         z_idio = rem - z_gal
+        z_m_even = z_macro.reshape(*lead, self.even_dim)
+        z_g_even = z_gal.reshape(*lead, self.even_dim)
+        z_i_even = z_idio.reshape(*lead, self.even_dim)
+        if self.has_odd_tail:
+            z_tail = z[..., self.even_dim :].to(dtype=torch.float64)
+            z_zero_t = torch.zeros_like(z_tail)
+            z_m_full = torch.cat((z_m_even, z_zero_t), dim=-1)
+            z_g_full = torch.cat((z_g_even, z_zero_t), dim=-1)
+            z_i_full = torch.cat((z_i_even, z_tail), dim=-1)
+            return (
+                z_m_full.to(dtype=z.dtype),
+                z_g_full.to(dtype=z.dtype),
+                z_i_full.to(dtype=z.dtype),
+            )
         return (
-            z_macro.reshape(z.shape).to(dtype=z.dtype),
-            z_gal.reshape(z.shape).to(dtype=z.dtype),
-            z_idio.reshape(z.shape).to(dtype=z.dtype),
+            z_m_even.to(dtype=z.dtype),
+            z_g_even.to(dtype=z.dtype),
+            z_i_even.to(dtype=z.dtype),
         )
 
     def step_rotating_kuramoto_ema(
@@ -2220,6 +3215,14 @@ class CHHolonicRealHermitian(nn.Module):
         b_idx = _require_pos_int(bucket_id, "bucket_id", min_value=0)
         if b_idx >= FM8_NUM_BUCKETS:
             raise ValueError(f"bucket_id must be < {FM8_NUM_BUCKETS}, got {b_idx}")
+        if b_idx not in LEGAL_FM8_PARTITION_IDS:
+            raise ValueError(
+                f"bucket_id={b_idx} is not a canonical legal FM-8 partition ID; "
+                f"expected one of {sorted(LEGAL_FM8_PARTITION_IDS)}"
+            )
+        if self.n_pairs == 0:
+            zero_r = torch.zeros((), device=carrier_p2.device, dtype=carrier_p2.dtype)
+            return carrier_p2.clone(), zero_r
 
         with torch.no_grad():
             c64 = carrier_p2.detach().to(dtype=torch.float64)
@@ -2322,11 +3325,15 @@ class CHHolonicRealHermitian(nn.Module):
             vcol = valid_p.view(int(z.shape[0]), *([1] * (z.ndim - 1)))
             base_clean = torch.where(vcol, z64, torch.zeros_like(z64))
             delta_clean = torch.where(vcol, delta, torch.zeros_like(delta))
-            retracted = f2_pairwise_so2_retract_residual(base_clean, delta_clean, eps=self.eps)
+            retracted = f2_pairwise_so2_retract_residual(
+                base_clean, delta_clean, eps=self.eps, allow_odd_tail=self.allow_odd_tail
+            )
             out64 = torch.where(vcol, retracted, torch.zeros_like(z64))
             return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=z.dtype))
 
-        return f2_pairwise_so2_retract_residual(z, delta.to(dtype=z.dtype), eps=self.eps)
+        return f2_pairwise_so2_retract_residual(
+            z, delta.to(dtype=z.dtype), eps=self.eps, allow_odd_tail=self.allow_odd_tail
+        )
 
 
 class SACDCAGate(nn.Module):
@@ -2347,7 +3354,7 @@ class SACDCAGate(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.max_depth = _require_pos_int(max_depth, "max_depth", min_value=2)
         self.tau_ref = _require_pos_float(tau_ref, "tau_ref")
         self.eps = _require_pos_float(eps, "eps")
@@ -2387,7 +3394,7 @@ class SACDCAGate(nn.Module):
         q_tip = F.linear(
             _fp64_rms_norm_no_weight(h_tip, eps=self.eps), self.w_q.weight.to(dtype=torch.float64)
         )
-        dots = (g_tilde * q_tip.unsqueeze(0)).sum(dim=-1) / math.sqrt(float(self.d_model))
+        dots = (g_tilde * q_tip.unsqueeze(0)).sum(dim=-1) * _mup_safe_attn_scale(self.d_model)
         b_l = (
             self.depth_bias[:n_levels]
             .to(dtype=torch.float64)
@@ -2447,15 +3454,19 @@ class OPTILOTORouter(nn.Module):
         ema_decay: float = 0.85,
         eps: float = 1e-10,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_tools = _require_pos_int(n_tools, "n_tools", min_value=2)
         self.ema_decay = _require_pos_float(ema_decay, "ema_decay")
         if self.ema_decay >= 1.0:
             raise ValueError("ema_decay must lie strictly in (0, 1)")
         self.eps = _require_pos_float(eps, "eps")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.tool_weights = nn.Parameter(
             torch.empty((self.n_tools, self.d_model, self.d_model), dtype=torch.float32)
@@ -2576,7 +3587,8 @@ class OPTILOTORouter(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
 
-        x64 = x.to(dtype=torch.float64)
+        dt = _compute_dtype_for_organ(x, use_cuda_fp32=self.use_triton_kernels)
+        x_c = x.to(dtype=dt)
         valid_p: Tensor | None = None
         p_safe: Tensor | None = None
         if fm8_partition_ids is not None:
@@ -2585,7 +3597,7 @@ class OPTILOTORouter(nn.Module):
             valid_p, p_safe = validate_fm8_128_zero_sync(
                 fm8_partition_ids, int(x.shape[0]), x.device
             )
-            x64 = torch.where(valid_p.unsqueeze(-1), x64, torch.zeros_like(x64))
+            x_c = torch.where(valid_p.unsqueeze(-1), x_c, torch.zeros_like(x_c))
 
         if tool_outputs is not None:
             if tuple(tool_outputs.shape) != (*x.shape[:-1], self.n_tools, self.d_model):
@@ -2593,33 +3605,38 @@ class OPTILOTORouter(nn.Module):
                     f"tool_outputs expected shape {(*x.shape[:-1], self.n_tools, self.d_model)}, "
                     f"got {tuple(tool_outputs.shape)}"
                 )
-            h_tools = tool_outputs.to(dtype=torch.float64)
+            h_tools = tool_outputs.to(dtype=dt)
+            if valid_p is not None:
+                h_tools = torch.where(
+                    valid_p.view(int(x.shape[0]), 1, 1), h_tools, torch.zeros_like(h_tools)
+                )
         else:
-            tw = self.tool_weights.to(dtype=torch.float64)
-            outs = [F.silu(F.linear(x64, tw[m_idx])) for m_idx in range(self.n_tools)]
-            h_tools = torch.stack(outs, dim=-2)  # [..., M, D]
+            tw = self.tool_weights.to(dtype=dt)
+            h_tools = F.silu(
+                F.linear(x_c, tw.reshape(self.n_tools * self.d_model, self.d_model))
+            ).reshape(*x_c.shape[:-1], self.n_tools, self.d_model)
 
         h_normed = _fp64_rms_norm_no_weight(h_tools, eps=self.eps)
-        dir_term = F.linear(h_normed, self.var_h_proj.weight.to(dtype=torch.float64)).squeeze(-1)
+        dir_term = F.linear(h_normed, self.var_h_proj.weight.to(dtype=dt)).squeeze(-1)
         log_rad = 0.5 * torch.log((h_tools * h_tools).mean(dim=-1) + self.eps)
-        gam = self.gamma_norm.to(dtype=torch.float64)
-        tb = self.tool_bias.to(dtype=torch.float64)
+        gam = self.gamma_norm.to(dtype=dt)
+        tb = self.tool_bias.to(dtype=dt)
         ell_im = 4.0 * torch.tanh(0.25 * (dir_term + gam * log_rad + tb))
 
         if p_safe is not None:
-            prior_logits = self.fm8_tool_prior_logits.to(dtype=torch.float64)[p_safe]
+            prior_logits = self.fm8_tool_prior_logits.to(dtype=dt)[p_safe]
         else:
-            prior_logits = self.fm8_tool_prior_logits[0].to(dtype=torch.float64)
+            prior_logits = self.fm8_tool_prior_logits[0].to(dtype=dt)
         pi_tilde = torch.softmax(prior_logits - ell_im, dim=-1)
         consensus = (pi_tilde.unsqueeze(-1) * h_tools).sum(dim=-2)
-        delta = F.linear(consensus, self.w_out.weight.to(dtype=torch.float64))
-
         if valid_p is not None:
             vcol = valid_p.unsqueeze(-1)
-            base64 = torch.where(vcol, x.to(dtype=torch.float64), torch.zeros_like(x64))
+            consensus = torch.where(vcol, consensus, torch.zeros_like(consensus))
+            delta = F.linear(consensus, self.w_out.weight.to(dtype=dt))
             delta = torch.where(vcol, delta, torch.zeros_like(delta))
-            return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=x.dtype))
-        return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
+            return attach_strict_ieee_fp32_backward_guard((x_c + delta).to(dtype=x.dtype))
+        delta = F.linear(consensus, self.w_out.weight.to(dtype=dt))
+        return attach_strict_ieee_fp32_backward_guard((x_c + delta).to(dtype=x.dtype))
 
 
 class GWFIACrossAttention(nn.Module):
@@ -2641,15 +3658,19 @@ class GWFIACrossAttention(nn.Module):
         ridge_lambda0: float = 0.05,
         schulz_iters: int = 12,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
-        self.n_factors = _require_pos_int(n_factors, "n_factors", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
+        self.n_factors = _require_pos_int(n_factors, "n_factors", min_value=1)
         self.n_modalities = _require_pos_int(n_modalities, "n_modalities", min_value=1)
         self.huber_delta = _require_pos_float(huber_delta, "huber_delta")
         self.ridge_lambda0 = _require_pos_float(ridge_lambda0, "ridge_lambda0")
         self.schulz_iters = _require_pos_int(schulz_iters, "schulz_iters", min_value=4)
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.factor_proj = nn.Linear(self.d_model, self.n_factors, bias=False, dtype=torch.float32)
         _init_orthogonal_schulz_no_cusolver(self.factor_proj.weight, seed=367)
@@ -2786,14 +3807,15 @@ class GWFIACrossAttention(nn.Module):
             pids = fm8_partition_ids
         valid_p, _ = validate_fm8_128_zero_sync(pids, int(h.shape[0]), h.device)
         v_col = valid_p.unsqueeze(-1)
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
         h_fac = self.reconstruct_factor_field(
             h, fm8_partition_ids=pids, factors=factors, era_tags=era_tags
-        ).to(dtype=torch.float64)
+        ).to(dtype=dt)
         normed = _fp64_rms_norm_no_weight(h_fac)
-        delta = F.linear(normed, self.w_out.weight.to(dtype=torch.float64))
-        base64 = torch.where(v_col, h.to(dtype=torch.float64), torch.zeros_like(h_fac))
+        delta = F.linear(normed, self.w_out.weight.to(dtype=dt))
+        base_c = torch.where(v_col, h.to(dtype=dt), torch.zeros_like(h_fac))
         delta = torch.where(v_col, delta, torch.zeros_like(delta))
-        return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=h.dtype))
+        return attach_strict_ieee_fp32_backward_guard((base_c + delta).to(dtype=h.dtype))
 
 
 # ---------------------------------------------------------------------------
@@ -2818,17 +3840,21 @@ class NIPEEraEncoder(nn.Module):
         latent_rank: int = 16,
         schulz_iters: int = 12,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_features = (
-            _require_pos_int(n_features, "n_features", min_value=2)
+            _require_pos_int(n_features, "n_features", min_value=1)
             if n_features is not None
             else self.d_model
         )
-        self.latent_rank = _require_pos_int(latent_rank, "latent_rank", min_value=2)
+        self.latent_rank = _require_pos_int(latent_rank, "latent_rank", min_value=1)
         self.schulz_iters = _require_pos_int(schulz_iters, "schulz_iters", min_value=6)
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.dictionary_c = nn.Parameter(
             torch.empty((self.n_features, self.latent_rank), dtype=torch.float32)
@@ -2866,11 +3892,12 @@ class NIPEEraEncoder(nn.Module):
         is_fresh = tags == 1
         is_stale = tags == 0
 
+        dt = _compute_dtype_for_organ(feature_values, use_cuda_fp32=self.use_triton_kernels)
         # Mask BEFORE any arithmetic to guarantee 0.000e+00 NaN/1e35 leak in forward & backward!
         v_clean = torch.where(
             is_obs,
-            feature_values.to(dtype=torch.float64),
-            torch.zeros(feature_values.shape, device=feature_values.device, dtype=torch.float64),
+            feature_values.to(dtype=dt),
+            torch.zeros(feature_values.shape, device=feature_values.device, dtype=dt),
         )
         if ages is not None:
             _assert_floating_input(ages, "ages")
@@ -2881,13 +3908,13 @@ class NIPEEraEncoder(nn.Module):
                 )
             age_clean = torch.where(
                 is_stale,
-                F.relu(ages.to(dtype=torch.float64)),
+                F.relu(ages.to(dtype=dt)),
                 torch.zeros_like(v_clean),
             )
         else:
             age_clean = torch.where(is_stale, torch.ones_like(v_clean), torch.zeros_like(v_clean))
 
-        tau_j = torch.exp(self.log_tau.to(dtype=torch.float64).clamp(-6.0, 6.0))
+        tau_j = torch.exp(self.log_tau.to(dtype=dt).clamp(-6.0, 6.0))
         decay_stale = torch.exp(-(age_clean / tau_j).clamp_max(60.0))
         d_s = torch.where(
             is_fresh,
@@ -2895,15 +3922,15 @@ class NIPEEraEncoder(nn.Module):
             torch.where(is_stale, decay_stale, torch.zeros_like(v_clean)),
         )
         # Bounded per-slot precision <= 4.0 keeps tr(Lambda) well-conditioned for Schulz K=12
-        beta_pos = 4.0 * torch.sigmoid(self.raw_beta.to(dtype=torch.float64))
+        beta_pos = 4.0 * torch.sigmoid(self.raw_beta.to(dtype=dt))
         pi_vec = (d_s * d_s) * beta_pos  # [..., F]
 
-        c64 = self.dictionary_c.to(dtype=torch.float64)  # [F, r]
-        eta_vec = (pi_vec * v_clean) @ c64  # [..., r]
-        c_outer = (c64.unsqueeze(-1) * c64.unsqueeze(-2)).reshape(
+        c_mat = self.dictionary_c.to(dtype=dt)  # [F, r]
+        eta_vec = (pi_vec * v_clean) @ c_mat  # [..., r]
+        c_outer = (c_mat.unsqueeze(-1) * c_mat.unsqueeze(-2)).reshape(
             self.n_features, self.latent_rank * self.latent_rank
         )
-        eye_r = torch.eye(self.latent_rank, device=feature_values.device, dtype=torch.float64)
+        eye_r = torch.eye(self.latent_rank, device=feature_values.device, dtype=dt)
         lam_mat = eye_r + (pi_vec @ c_outer).reshape(
             *feature_values.shape[:-1], self.latent_rank, self.latent_rank
         )
@@ -2939,26 +3966,25 @@ class NIPEEraEncoder(nn.Module):
             e_tags = validate_era_tags_zero_sync(era_tags, tuple(f_vals.shape), h.device)
 
         z_hat, u_miss = self.encode_posterior(f_vals, e_tags, ages=ages)
-        z64 = z_hat.to(dtype=torch.float64)
-        u64 = u_miss.to(dtype=torch.float64)
-        obs_frac = (e_tags >= 0).to(dtype=torch.float64).mean(dim=-1, keepdim=True)
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
+        z_c = z_hat.to(dtype=dt)
+        u_c = u_miss.to(dtype=dt)
+        obs_frac = (e_tags >= 0).to(dtype=dt).mean(dim=-1, keepdim=True)
         feat = F.silu(
             F.linear(
-                torch.cat((z64, u64, obs_frac), dim=-1),
-                self.lift_proj.weight.to(dtype=torch.float64),
-                self.lift_proj.bias.to(dtype=torch.float64),
+                torch.cat((z_c, u_c, obs_frac), dim=-1),
+                self.lift_proj.weight.to(dtype=dt),
+                self.lift_proj.bias.to(dtype=dt),
             )
         )
-        delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
+        delta = F.linear(feat, self.w_out.weight.to(dtype=dt))
 
         if feature_values is None and era_tags is not None:
             valid_h = e_tags >= 0
-            base64 = torch.where(valid_h, h.to(dtype=torch.float64), torch.zeros_like(delta))
+            base_c = torch.where(valid_h, h.to(dtype=dt), torch.zeros_like(delta))
             delta = torch.where(valid_h, delta, torch.zeros_like(delta))
-            return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=h.dtype))
-        return attach_strict_ieee_fp32_backward_guard(
-            (h.to(dtype=torch.float64) + delta).to(dtype=h.dtype)
-        )
+            return attach_strict_ieee_fp32_backward_guard((base_c + delta).to(dtype=h.dtype))
+        return attach_strict_ieee_fp32_backward_guard((h.to(dtype=dt) + delta).to(dtype=h.dtype))
 
 
 class BMDCRoPE(nn.Module):
@@ -2979,9 +4005,10 @@ class BMDCRoPE(nn.Module):
         max_span_days: float = 256.0,
         gate_init: float = 1.0,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         default_p = max(1, self.d_model // 8)
         self.n_scales = (
             _require_pos_int(n_scales, "n_scales", min_value=1)
@@ -2996,6 +4023,9 @@ class BMDCRoPE(nn.Module):
         ):
             raise ValueError(f"gate_init must be finite float, got {gate_init!r}")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.register_buffer(
             "gh_nodes",
@@ -3020,6 +4050,16 @@ class BMDCRoPE(nn.Module):
         _init_orthogonal_schulz_no_cusolver(self.read_proj.weight, seed=397)
         nn.init.zeros_(self.w_out.weight)
 
+    def _can_use_triton_fp32(self, x: Tensor) -> bool:
+        return (
+            self.use_triton_kernels
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and self.raw_omega.dtype == torch.float32
+            and self.raw_sigma.dtype == torch.float32
+            and self.theta_gate.dtype == torch.float32
+        )
+
     def rotate_isometric(self, u_pairs: Tensor, tau_days: Tensor) -> Tensor:
         """Isometric map `Phi(tau): [..., P, 2] -> [..., P, 8]` preserving exact L2 norm."""
         assert_wave3_strict_ieee_fp32(u_pairs, tau_days, module=self)
@@ -3028,6 +4068,23 @@ class BMDCRoPE(nn.Module):
         if u_pairs.ndim < 2 or tuple(u_pairs.shape[-2:]) != (self.n_scales, 2):
             raise ValueError(
                 f"u_pairs expected trailing shape ({self.n_scales}, 2), got {tuple(u_pairs.shape)}"
+            )
+        if self._can_use_triton_fp32(u_pairs):
+            triton_w3 = _get_triton_wave3_kernels()
+            tau_dev = (
+                tau_days.to(device=u_pairs.device)
+                if tau_days.device != u_pairs.device
+                else tau_days
+            )
+            return triton_w3.triton_bmdc_rope_fp32(
+                u_pairs,
+                self.raw_omega,
+                self.raw_sigma,
+                self.theta_gate,
+                tau_days=tau_dev,
+                max_span_days=self.max_span_days,
+                enabled=True,
+                backend="auto",
             )
         u64 = u_pairs.to(dtype=torch.float64)
         tau64 = tau_days.to(dtype=torch.float64)
@@ -3129,6 +4186,35 @@ class BMDCRoPE(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(h)
 
+        if (
+            self._can_use_triton_fp32(h)
+            and self.activity_proj.weight.dtype == torch.float32
+            and self.pair_proj.weight.dtype == torch.float32
+            and self.read_proj.weight.dtype == torch.float32
+            and self.w_out.weight.dtype == torch.float32
+        ):
+            lead = h.shape[:-1]
+            act_inc = 4.0 * torch.sigmoid(F.linear(h, self.activity_proj.weight).squeeze(-1))
+            if timestamps_ns is None:
+                tau_act = torch.cumsum(act_inc, dim=-1) if len(lead) >= 2 else act_inc
+                if len(lead) >= 2:
+                    t_civ = torch.arange(
+                        int(lead[-1]), device=h.device, dtype=torch.float32
+                    ).expand(lead)
+                else:
+                    t_civ = torch.zeros(lead, device=h.device, dtype=torch.float32)
+                alpha_p = torch.sigmoid(self.raw_clock_mix)
+                tau_arg: Tensor = (1.0 - alpha_p) * t_civ.unsqueeze(
+                    -1
+                ) + alpha_p * tau_act.unsqueeze(-1)
+            else:
+                tau_arg = self._compute_dual_clock_tau(h.to(dtype=torch.float64), timestamps_ns)
+            u_pairs = F.linear(h, self.pair_proj.weight).reshape(*lead, self.n_scales, 2)
+            rot8 = self.rotate_isometric(u_pairs, tau_arg).reshape(*lead, 8 * self.n_scales)
+            feat = F.silu(F.linear(rot8, self.read_proj.weight))
+            delta = F.linear(feat, self.w_out.weight)
+            return attach_strict_ieee_fp32_backward_guard(h + delta)
+
         h64 = h.to(dtype=torch.float64)
         tau_p = self._compute_dual_clock_tau(h64, timestamps_ns)
         u_pairs = F.linear(h64, self.pair_proj.weight.to(dtype=torch.float64)).reshape(
@@ -3159,15 +4245,19 @@ class HWtSSADenoiser(nn.Module):
         nu_init: float = 3.0,
         c_delta: float = 1.5,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.weiszfeld_iters = _require_pos_int(weiszfeld_iters, "weiszfeld_iters", min_value=1)
         nu_val = _require_pos_float(nu_init, "nu_init")
         if nu_val <= 1.0:
             raise ValueError(f"nu_init must be > 1.0, got {nu_init!r}")
         self.c_delta = _require_pos_float(c_delta, "c_delta")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         inv_nu = math.log(math.expm1(max(nu_val - 1.0, 1e-4)))
         self.raw_nu = nn.Parameter(torch.full((1,), inv_nu, dtype=torch.float32))
@@ -3190,17 +4280,67 @@ class HWtSSADenoiser(nn.Module):
     ) -> Tensor:
         """Select weighted coordinate median `[N, D]` with `torch.argsort` strictly in `no_grad`."""
         n_q, k_c, d_dim = int(vals_nkd.shape[0]), int(vals_nkd.shape[1]), int(vals_nkd.shape[2])
+        if n_q == 0 or k_c == 0 or d_dim == 0:
+            return vals_nkd.sum(dim=1)
         with torch.no_grad():
-            order = torch.argsort(vals_nkd.detach(), dim=1)  # [N, K, D]
-            alpha_exp = alpha_nk.detach().unsqueeze(-1).expand(n_q, k_c, d_dim)
-            w_sorted = torch.gather(alpha_exp, 1, order)
-            csum = torch.cumsum(w_sorted, dim=1)
-            half = 0.5 * csum[:, -1:, :]
-            # First index where cumulative weight >= half
-            reached = (csum >= half).to(dtype=torch.long)
-            first_pos = reached.argmax(dim=1, keepdim=True)  # [N, 1, D]
-            med_idx = torch.gather(order, 1, first_pos)  # [N, 1, D]
+            if vals_nkd.is_cuda and d_dim >= 32:
+                # Coalesced last-dim sort on [N, D, K] avoids strided dim=1 global memory stalls!
+                vals_t = vals_nkd.detach().transpose(1, 2).contiguous()  # [N, D, K]
+                order_t = torch.argsort(vals_t, dim=-1)  # [N, D, K]
+                alpha_exp = alpha_nk.detach().unsqueeze(1).expand(n_q, d_dim, k_c)
+                w_sorted = torch.gather(alpha_exp, -1, order_t)
+                csum = torch.cumsum(w_sorted, dim=-1)
+                half = 0.5 * csum[..., -1:]
+                first_pos = (csum >= half).to(dtype=torch.long).argmax(dim=-1, keepdim=True)
+                med_idx = torch.gather(order_t, -1, first_pos).transpose(1, 2)  # [N, 1, D]
+            else:
+                order = torch.argsort(vals_nkd.detach(), dim=1)  # [N, K, D]
+                alpha_exp = alpha_nk.detach().unsqueeze(-1).expand(n_q, k_c, d_dim)
+                w_sorted = torch.gather(alpha_exp, 1, order)
+                csum = torch.cumsum(w_sorted, dim=1)
+                half = 0.5 * csum[:, -1:, :]
+                reached = (csum >= half).to(dtype=torch.long)
+                first_pos = reached.argmax(dim=1, keepdim=True)  # [N, 1, D]
+                med_idx = torch.gather(order, 1, first_pos)  # [N, 1, D]
         return torch.gather(vals_nkd, 1, med_idx).squeeze(1)
+
+    def _spatial_median_core_fp64(self, a64: Tensor, v_exp: Tensor) -> Tensor:
+        """Inner FP64/IEEE-FP32 Huber-Weiszfeld spatial median over `[B_q, K, D]`."""
+        n_q, k_c = int(a64.shape[0]), int(a64.shape[1])
+        is_f32 = a64.dtype == torch.float32
+        eps_r0 = 1e-12 if is_f32 else 1e-24
+        eps_d = 1e-24 if is_f32 else 1e-30
+        denom_floor = 1e-30 if is_f32 else 1e-300
+        mu_cur = self._weighted_median_gather_no_grad_sort(v_exp, a64)  # [B_q, D]
+        diff0 = v_exp - mu_cur.unsqueeze(1)
+        # Overflow-safe detached positive scaling (immune up to 1e300 with zero LdexpBackward NaNs!)
+        max0 = diff0.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        diff0_s = diff0 / max0
+        max0_sq = max0.squeeze(-1) * max0.squeeze(-1)
+        r0 = max0.squeeze(-1) * torch.sqrt((diff0_s * diff0_s).sum(dim=-1) + eps_r0 / max0_sq)
+        mad_r = self._weighted_median_gather_no_grad_sort(r0.unsqueeze(-1), a64)  # [B_q, 1]
+        delta_i = self.c_delta * torch.sqrt(mad_r * mad_r + 1e-12)  # [B_q, 1]
+
+        for _ in range(self.weiszfeld_iters):
+            diff = v_exp - mu_cur.unsqueeze(1)  # [B_q, K, D]
+            max_mag = torch.maximum(
+                diff.detach().abs().amax(dim=-1),
+                delta_i.detach().expand(n_q, k_c),
+            ).clamp_min(1.0)
+            diff_sc = diff / max_mag.unsqueeze(-1)
+            del_sc = delta_i / max_mag
+            dist_sc = torch.sqrt(del_sc * del_sc + (diff_sc * diff_sc).sum(dim=-1) + eps_d)
+            min_mag = torch.where(a64 > 0.0, max_mag, torch.full_like(max_mag, float("inf"))).amin(
+                dim=-1, keepdim=True
+            )
+            min_mag = torch.where(
+                torch.isfinite(min_mag), min_mag, torch.ones_like(min_mag)
+            ).clamp_min(1.0)
+            rel_mag = max_mag / min_mag
+            w_denom = ((a64 / dist_sc) / rel_mag).sum(dim=-1, keepdim=True).clamp_min(denom_floor)
+            w_num = ((a64 / dist_sc).unsqueeze(-1) * diff_sc).sum(dim=1)
+            mu_cur = mu_cur + min_mag * (w_num / w_denom)
+        return mu_cur
 
     def spatial_median_aggregate(
         self,
@@ -3211,43 +4351,48 @@ class HWtSSADenoiser(nn.Module):
         assert_wave3_strict_ieee_fp32(alpha_nk, v_kd, module=self)
         _assert_floating_input(alpha_nk, "alpha_nk")
         _assert_floating_input(v_kd, "v_kd")
-        a64 = alpha_nk.to(dtype=torch.float64)
-        v64 = v_kd.to(dtype=torch.float64)
-        n_q, k_c = int(a64.shape[0]), int(a64.shape[1])
-        d_dim = int(v64.shape[-1])
-        v_exp = v64.unsqueeze(0).expand(n_q, k_c, d_dim) if v64.ndim == 2 else v64
+        dt = _compute_dtype_for_organ(v_kd, use_cuda_fp32=self.use_triton_kernels)
+        is_f32 = dt == torch.float32
+        a_c = alpha_nk.to(dtype=dt)
+        v_c = v_kd.to(dtype=dt)
+        n_q, k_c = int(a_c.shape[0]), int(a_c.shape[1])
+        d_dim = int(v_c.shape[-1])
+        if n_q * k_c * d_dim <= 2_000_000:
+            v_raw = v_c.unsqueeze(0).expand(n_q, k_c, d_dim) if v_c.ndim == 2 else v_c
+            v_exp = torch.where((a_c > 0.0).unsqueeze(-1), v_raw, torch.zeros_like(v_raw))
+            mu_cur = self._spatial_median_core_fp64(a_c, v_exp)
+            return attach_strict_ieee_fp32_backward_guard(mu_cur.to(dtype=v_kd.dtype))
 
-        mu_cur = self._weighted_median_gather_no_grad_sort(v_exp, a64)  # [N, D]
-        diff0 = v_exp - mu_cur.unsqueeze(1)
-        # Overflow-safe detached positive scaling (immune up to 1e300 with zero LdexpBackward NaNs!)
-        max0 = diff0.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-        diff0_s = diff0 / max0
-        max0_sq = max0.squeeze(-1) * max0.squeeze(-1)
-        r0 = max0.squeeze(-1) * torch.sqrt((diff0_s * diff0_s).sum(dim=-1) + 1e-24 / max0_sq)
-        mad_r = self._weighted_median_gather_no_grad_sort(r0.unsqueeze(-1), a64)  # [N, 1]
-        delta_i = self.c_delta * torch.sqrt(mad_r * mad_r + 1e-12)  # [N, 1]
-
-        for _ in range(self.weiszfeld_iters):
-            diff = v_exp - mu_cur.unsqueeze(1)  # [N, K, D]
-            max_mag = torch.maximum(
-                diff.detach().abs().amax(dim=-1),
-                delta_i.detach().expand(n_q, k_c),
-            ).clamp_min(1.0)
-            diff_sc = diff / max_mag.unsqueeze(-1)
-            del_sc = delta_i / max_mag
-            dist_sc = torch.sqrt(del_sc * del_sc + (diff_sc * diff_sc).sum(dim=-1) + 1e-30)
-            min_mag = torch.where(a64 > 0.0, max_mag, torch.full_like(max_mag, float("inf"))).amin(
-                dim=-1, keepdim=True
-            )
-            min_mag = torch.where(
-                torch.isfinite(min_mag), min_mag, torch.ones_like(min_mag)
-            ).clamp_min(1.0)
-            rel_mag = max_mag / min_mag
-            w_denom = ((a64 / dist_sc) / rel_mag).sum(dim=-1, keepdim=True).clamp_min(1e-300)
-            w_num = ((a64 / dist_sc).unsqueeze(-1) * diff_sc).sum(dim=1)
-            mu_cur = mu_cur + min_mag * (w_num / w_denom)
-
-        return attach_strict_ieee_fp32_backward_guard(mu_cur.to(dtype=v_kd.dtype))
+        # Large-N / Large-D memory-bounded path: top-K neighbors + bounded query chunks
+        k_top = min(k_c, 16 if (is_f32 and n_q * d_dim >= 1_000_000) else 32)
+        elem_budget = 8_000_000 if is_f32 else 2_000_000
+        sum_floor = 1e-30 if is_f32 else 1e-300
+        chunk_q = max(1, elem_budget // max(1, k_top * d_dim))
+        chunks: list[Tensor] = []
+        for q0 in range(0, n_q, chunk_q):
+            q1 = min(q0 + chunk_q, n_q)
+            a_blk = a_c[q0:q1]
+            if k_c > k_top:
+                top_a, top_idx = torch.topk(a_blk, k_top, dim=-1)
+                a_pos = top_a > 0.0
+                a_sub = top_a / top_a.sum(dim=-1, keepdim=True).clamp_min(sum_floor)
+                if v_c.ndim == 2:
+                    v_raw = v_c[top_idx]
+                else:
+                    v_raw = torch.gather(
+                        v_c[q0:q1], 1, top_idx.unsqueeze(-1).expand(q1 - q0, k_top, d_dim)
+                    )
+                # Mask zero-weight neighbor values so cross-bucket / PAD rows have 0.000e+00 bleed!
+                v_sub = torch.where(a_pos.unsqueeze(-1), v_raw, torch.zeros_like(v_raw))
+            else:
+                a_sub = a_blk
+                v_raw = (
+                    v_c.unsqueeze(0).expand(q1 - q0, k_c, d_dim) if v_c.ndim == 2 else v_c[q0:q1]
+                )
+                v_sub = torch.where((a_sub > 0.0).unsqueeze(-1), v_raw, torch.zeros_like(v_raw))
+            chunks.append(self._spatial_median_core_fp64(a_sub, v_sub))
+        mu_all = torch.cat(chunks, dim=0)
+        return attach_strict_ieee_fp32_backward_guard(mu_all.to(dtype=v_kd.dtype))
 
     def denoise_tokens(
         self,
@@ -3309,8 +4454,11 @@ class HWtSSADenoiser(nn.Module):
             tau_sq = torch.exp(u_hat)
             nu = 1.0 + F.softplus(self.raw_nu.to(dtype=torch.float64))
 
-            diff_qk = q.unsqueeze(2) - k.unsqueeze(1)  # [N, T, T, D]
-            d_sq = (diff_qk * diff_qk).sum(dim=-1) / (float(d_dim) * tau_sq.unsqueeze(1))
+            # Exact O(N T^2) squared Euclidean distance (zero [N, T, T, D] OOM allocation!)
+            q_sq = (q * q).sum(dim=-1, keepdim=True)
+            k_sq = (k * k).sum(dim=-1).unsqueeze(1)
+            dist_sq = (q_sq + k_sq - 2.0 * (q @ k.transpose(-1, -2))).clamp_min(0.0)
+            d_sq = dist_sq / (float(d_dim) * tau_sq.unsqueeze(1))
             logits = -0.5 * (nu + float(d_dim)) * torch.log1p(d_sq / nu) - 0.5 * u_hat.unsqueeze(1)
 
             causal_t = torch.tril(
@@ -3324,19 +4472,28 @@ class HWtSSADenoiser(nn.Module):
             row_has = alpha.sum(dim=-1, keepdim=True) > 0.0
             alpha_safe = torch.where(row_has, alpha, eye_t.to(dtype=torch.float64))
 
-            alpha_flat = alpha_safe.reshape(n_assets * t_len, t_len)
-            v_flat = (
-                v.unsqueeze(1)
-                .expand(n_assets, t_len, t_len, d_dim)
-                .reshape(n_assets * t_len, t_len, d_dim)
-            )
-            mu_flat = self.spatial_median_aggregate(alpha_flat, v_flat)
-            mu_agg = mu_flat.reshape(n_assets, t_len, d_dim)
+            if n_assets * t_len * t_len * d_dim <= 2_000_000:
+                alpha_flat = alpha_safe.reshape(n_assets * t_len, t_len)
+                v_flat = (
+                    v.unsqueeze(1)
+                    .expand(n_assets, t_len, t_len, d_dim)
+                    .reshape(n_assets * t_len, t_len, d_dim)
+                )
+                mu_flat = self.spatial_median_aggregate(alpha_flat, v_flat)
+                mu_agg = mu_flat.reshape(n_assets, t_len, d_dim)
+            else:
+                # Zero [N, T, T, D] copy: aggregate each asset's [T, T] causal kernel independently
+                mu_list = [
+                    self.spatial_median_aggregate(alpha_safe[n_i], v[n_i])
+                    for n_i in range(n_assets)
+                ]
+                mu_agg = torch.stack(mu_list, dim=0)
             mu_agg = torch.where(
                 active_nt.unsqueeze(-1) & row_has, mu_agg, torch.zeros_like(mu_agg)
             )
             return mu_agg, active_nt.reshape(n_assets * t_len)
 
+        dt = _compute_dtype_for_organ(x, use_cuda_fp32=self.use_triton_kernels)
         x2 = x.reshape(-1, self.d_model) if x.ndim > 2 else x
         n_tok = int(x2.shape[0])
         active = torch.ones((n_tok,), device=x.device, dtype=torch.bool)
@@ -3357,8 +4514,8 @@ class HWtSSADenoiser(nn.Module):
                 active = active & slot_ok.any(dim=-1)
                 x_clean = torch.where(
                     slot_ok & active.unsqueeze(-1),
-                    x2.to(dtype=torch.float64),
-                    torch.zeros((n_tok, self.d_model), device=x.device, dtype=torch.float64),
+                    x2.to(dtype=dt),
+                    torch.zeros((n_tok, self.d_model), device=x.device, dtype=dt),
                 )
             else:
                 tok_shape = x.shape[:-1]
@@ -3368,34 +4525,37 @@ class HWtSSADenoiser(nn.Module):
                 active = active & (tags_tok >= 0)
                 x_clean = torch.where(
                     active.unsqueeze(-1),
-                    x2.to(dtype=torch.float64),
-                    torch.zeros((n_tok, self.d_model), device=x.device, dtype=torch.float64),
+                    x2.to(dtype=dt),
+                    torch.zeros((n_tok, self.d_model), device=x.device, dtype=dt),
                 )
         else:
             x_clean = torch.where(
                 active.unsqueeze(-1),
-                x2.to(dtype=torch.float64),
-                torch.zeros((n_tok, self.d_model), device=x.device, dtype=torch.float64),
+                x2.to(dtype=dt),
+                torch.zeros((n_tok, self.d_model), device=x.device, dtype=dt),
             )
 
-        q = _fp64_rms_norm_no_weight(F.linear(x_clean, self.w_q.weight.to(dtype=torch.float64)))
-        k = _fp64_rms_norm_no_weight(F.linear(x_clean, self.w_k.weight.to(dtype=torch.float64)))
+        q = _fp64_rms_norm_no_weight(F.linear(x_clean, self.w_q.weight.to(dtype=dt)))
+        k = _fp64_rms_norm_no_weight(F.linear(x_clean, self.w_k.weight.to(dtype=dt)))
         # Direct value pass + orthogonal residual tests 50% outlier breakdown directly
-        v = 0.5 * x_clean + 0.5 * F.linear(x_clean, self.w_v.weight.to(dtype=torch.float64))
+        v = 0.5 * x_clean + 0.5 * F.linear(x_clean, self.w_v.weight.to(dtype=dt))
 
         u_hat = 6.0 * torch.tanh(
             F.linear(
                 _fp64_rms_norm_no_weight(x_clean),
-                self.log_var_proj.weight.to(dtype=torch.float64),
-                self.log_var_proj.bias.to(dtype=torch.float64),
+                self.log_var_proj.weight.to(dtype=dt),
+                self.log_var_proj.bias.to(dtype=dt),
             )
             / 6.0
         ).squeeze(-1)  # [N]
         tau_sq = torch.exp(u_hat)
-        nu = 1.0 + F.softplus(self.raw_nu.to(dtype=torch.float64))
+        nu = 1.0 + F.softplus(self.raw_nu.to(dtype=dt))
 
-        diff_qk = q.unsqueeze(1) - k.unsqueeze(0)  # [N, N, D]
-        d_sq = (diff_qk * diff_qk).sum(dim=-1) / (float(self.d_model) * tau_sq.unsqueeze(0))
+        # Exact O(N^2) squared Euclidean distance (zero [N, N, D] OOM allocation!)
+        q_sq = (q * q).sum(dim=-1, keepdim=True)
+        k_sq = (k * k).sum(dim=-1).unsqueeze(0)
+        dist_sq = (q_sq + k_sq - 2.0 * (q @ k.transpose(0, 1))).clamp_min(0.0)
+        d_sq = dist_sq / (float(self.d_model) * tau_sq.unsqueeze(0))
         logits = -0.5 * (nu + float(self.d_model)) * torch.log1p(d_sq / nu) - 0.5 * u_hat.unsqueeze(
             0
         )
@@ -3408,7 +4568,7 @@ class HWtSSADenoiser(nn.Module):
         alpha = torch.softmax(logits_masked, dim=-1)
         alpha = torch.where(pair_allow, alpha, torch.zeros_like(alpha))
         row_has = alpha.sum(dim=-1, keepdim=True) > 0.0
-        alpha_safe = torch.where(row_has, alpha, eye_b.to(dtype=torch.float64))
+        alpha_safe = torch.where(row_has, alpha, eye_b.to(dtype=dt))
 
         mu_agg = self.spatial_median_aggregate(alpha_safe, v)
         mu_agg = torch.where(active.unsqueeze(-1) & row_has, mu_agg, torch.zeros_like(mu_agg))
@@ -3429,22 +4589,30 @@ class HWtSSADenoiser(nn.Module):
             )
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
+        if x.numel() == 0:
+            if fm8_partition_ids is not None:
+                validate_fm8_128_zero_sync(fm8_partition_ids, int(x.shape[0]), x.device)
+            if era_tags is not None:
+                validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device)
+            param_touch = sum((p.sum() * 0.0 for p in self.parameters()), x.new_zeros(()))
+            return attach_strict_ieee_fp32_backward_guard(x * 1.0 + param_touch.to(dtype=x.dtype))
 
+        dt = _compute_dtype_for_organ(x, use_cuda_fp32=self.use_triton_kernels)
         mu_agg, active = self.denoise_tokens(
             x, era_tags=era_tags, fm8_partition_ids=fm8_partition_ids
         )
-        delta = F.linear(mu_agg.to(dtype=torch.float64), self.w_out.weight.to(dtype=torch.float64))
-
-        if era_tags is not None and tuple(era_tags.shape) == tuple(x.shape):
-            valid_slot = validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device) >= 0
-            base64 = torch.where(valid_slot, x.to(dtype=torch.float64), torch.zeros_like(delta))
-            delta = torch.where(valid_slot, delta, torch.zeros_like(delta))
-            return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=x.dtype))
+        delta = F.linear(mu_agg.to(dtype=dt), self.w_out.weight.to(dtype=dt))
 
         act_view = active.reshape(*x.shape[:-1], 1)
-        base64 = torch.where(act_view, x.to(dtype=torch.float64), torch.zeros_like(delta))
-        delta = torch.where(act_view, delta, torch.zeros_like(delta))
-        return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=x.dtype))
+        if era_tags is not None and tuple(era_tags.shape) == tuple(x.shape):
+            valid_slot = act_view & (
+                validate_era_tags_zero_sync(era_tags, tuple(x.shape), x.device) >= 0
+            )
+        else:
+            valid_slot = act_view
+        base_c = torch.where(valid_slot, x.to(dtype=dt), torch.zeros_like(delta))
+        delta = torch.where(valid_slot, delta, torch.zeros_like(delta))
+        return attach_strict_ieee_fp32_backward_guard((base_c + delta).to(dtype=x.dtype))
 
 
 class CATTabMEncoder(nn.Module):
@@ -3466,9 +4634,10 @@ class CATTabMEncoder(nn.Module):
         d_emb: int = 3,
         n_members: int = 4,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_features = (
             _require_pos_int(n_features, "n_features", min_value=1)
             if n_features is not None
@@ -3478,6 +4647,9 @@ class CATTabMEncoder(nn.Module):
         self.d_emb = _require_pos_int(d_emb, "d_emb", min_value=1)
         self.n_members = _require_pos_int(n_members, "n_members", min_value=1)
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         basis_dim = 1 + 2 * self.n_harmonics
         flat_dim = self.n_features * (1 + self.d_emb)
@@ -3487,17 +4659,32 @@ class CATTabMEncoder(nn.Module):
         self.feat_emb = nn.Parameter(
             torch.empty((self.n_features, basis_dim, self.d_emb), dtype=torch.float32)
         )
-        for f_idx in range(self.n_features):
-            _init_orthogonal_schulz_no_cusolver(self.feat_emb[f_idx], seed=430 + f_idx)
+        if self.n_features <= 32:
+            for f_idx in range(self.n_features):
+                _init_orthogonal_schulz_no_cusolver(self.feat_emb[f_idx], seed=430 + f_idx)
+        else:
+            with torch.no_grad():
+                gen_fe = torch.Generator(device="cpu")
+                gen_fe.manual_seed(430)
+                trans_fe = basis_dim > self.d_emb
+                m_fe = self.d_emb if trans_fe else basis_dim
+                n_fe = basis_dim if trans_fe else self.d_emb
+                orth_fe = _cayley_ortho_batched_fp64(
+                    self.n_features, m_fe, n_fe, gen=gen_fe, device=self.feat_emb.device
+                )
+                if trans_fe:
+                    orth_fe = orth_fe.transpose(-1, -2)
+                self.feat_emb.copy_(orth_fe.to(dtype=torch.float32))
 
         gen = torch.Generator(device="cpu")
         gen.manual_seed(509)
+        init_dev = self.log_sigma.device
         r_init = 1.0 + 0.15 * torch.randn(
-            (self.n_members, flat_dim), generator=gen, dtype=torch.float32
-        )
+            (self.n_members, flat_dim), generator=gen, device="cpu", dtype=torch.float32
+        ).to(device=init_dev)
         s_init = 1.0 + 0.15 * torch.randn(
-            (self.n_members, self.d_model), generator=gen, dtype=torch.float32
-        )
+            (self.n_members, self.d_model), generator=gen, device="cpu", dtype=torch.float32
+        ).to(device=init_dev)
         self.tabm_r = nn.Parameter(r_init)
         self.tabm_s = nn.Parameter(s_init)
         self.w_proj = nn.Linear(flat_dim, self.d_model, bias=False, dtype=torch.float32)
@@ -3522,13 +4709,14 @@ class CATTabMEncoder(nn.Module):
         else:
             obs_bool = torch.ones(x_raw.shape, device=x_raw.device, dtype=torch.bool)
 
-        m_f = obs_bool.to(dtype=torch.float64)
+        dt = _compute_dtype_for_organ(x_raw, use_cuda_fp32=self.use_triton_kernels)
+        m_f = obs_bool.to(dtype=dt)
         x_safe = torch.where(
             obs_bool,
-            x_raw.to(dtype=torch.float64),
-            torch.zeros(x_raw.shape, device=x_raw.device, dtype=torch.float64),
+            x_raw.to(dtype=dt),
+            torch.zeros(x_raw.shape, device=x_raw.device, dtype=dt),
         )
-        sigma = torch.exp(self.log_sigma.to(dtype=torch.float64).clamp(-4.0, 4.0))
+        sigma = torch.exp(self.log_sigma.to(dtype=dt).clamp(-4.0, 4.0))
         # Overflow-safe asinh up to 1e150: asinh(v) = sgn(v) * (log|v| + log 2) for |v| > 1e8
         scaled = x_safe / sigma
         abs_s = scaled.abs()
@@ -3540,23 +4728,23 @@ class CATTabMEncoder(nn.Module):
         z_f = m_f * asinh_val
         u_f = (2.0 / math.pi) * torch.atan(z_f)  # strictly in (-1, 1)
 
-        k_grid = torch.arange(1, self.n_harmonics + 1, device=x_raw.device, dtype=torch.float64)
+        k_grid = torch.arange(1, self.n_harmonics + 1, device=x_raw.device, dtype=dt)
         phases = math.pi * u_f.unsqueeze(-1) * k_grid  # [..., F, B]
-        ones_b = torch.ones((*x_raw.shape, 1), device=x_raw.device, dtype=torch.float64)
+        ones_b = torch.ones((*x_raw.shape, 1), device=x_raw.device, dtype=dt)
         basis = m_f.unsqueeze(-1) * torch.cat(
             (ones_b, torch.cos(phases), torch.sin(phases)), dim=-1
         )
 
-        emb_w = self.feat_emb.to(dtype=torch.float64)  # [F, 1+2B, d_e]
+        emb_w = self.feat_emb.to(dtype=dt)  # [F, 1+2B, d_e]
         harm_emb = m_f.unsqueeze(-1) * F.silu(torch.einsum("...fb,fbe->...fe", basis, emb_w))
         e_flat = torch.cat((z_f.unsqueeze(-1), harm_emb), dim=-1).reshape(
             *x_raw.shape[:-1], self.flat_dim
         )
 
         # TabM intra-member SiLU before averaging across K members
-        r_k = self.tabm_r.to(dtype=torch.float64)  # [K, flat_dim]
-        s_k = self.tabm_s.to(dtype=torch.float64)  # [K, D]
-        wp = self.w_proj.weight.to(dtype=torch.float64)  # [D, flat_dim]
+        r_k = self.tabm_r.to(dtype=dt)  # [K, flat_dim]
+        s_k = self.tabm_s.to(dtype=dt)  # [K, D]
+        wp = self.w_proj.weight.to(dtype=dt)  # [D, flat_dim]
         mod_in = e_flat.unsqueeze(-2) * r_k  # [..., K, flat_dim]
         pre = F.linear(mod_in, wp)  # [..., K, D]
         # Mask member output when all features are absent so all-absent row is exact 0.000e+00!
@@ -3581,17 +4769,16 @@ class CATTabMEncoder(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(h)
 
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
         x_in = h if feature_values is None else feature_values
-        h_cat = self.encode_tabular(x_in, era_tags=era_tags).to(dtype=torch.float64)
-        delta = F.linear(h_cat, self.w_out.weight.to(dtype=torch.float64))
+        h_cat = self.encode_tabular(x_in, era_tags=era_tags).to(dtype=dt)
+        delta = F.linear(h_cat, self.w_out.weight.to(dtype=dt))
         if feature_values is None and era_tags is not None:
             valid_slot = validate_era_tags_zero_sync(era_tags, tuple(h.shape), h.device) >= 0
-            base64 = torch.where(valid_slot, h.to(dtype=torch.float64), torch.zeros_like(delta))
+            base_c = torch.where(valid_slot, h.to(dtype=dt), torch.zeros_like(delta))
             delta = torch.where(valid_slot, delta, torch.zeros_like(delta))
-            return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=h.dtype))
-        return attach_strict_ieee_fp32_backward_guard(
-            (h.to(dtype=torch.float64) + delta).to(dtype=h.dtype)
-        )
+            return attach_strict_ieee_fp32_backward_guard((base_c + delta).to(dtype=h.dtype))
+        return attach_strict_ieee_fp32_backward_guard((h.to(dtype=dt) + delta).to(dtype=h.dtype))
 
 
 class CBEAGAbstentionHead(nn.Module):
@@ -3612,9 +4799,10 @@ class CBEAGAbstentionHead(nn.Module):
         n_atoms: int = 20,
         lambda_mix: float = 0.5,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_members = _require_pos_int(n_members, "n_members", min_value=2)
         self.n_atoms = _require_pos_int(n_atoms, "n_atoms", min_value=4)
         self.lambda_mix = _require_pos_float(lambda_mix, "lambda_mix", allow_zero=True)
@@ -3624,22 +4812,35 @@ class CBEAGAbstentionHead(nn.Module):
                 f"got {lambda_mix!r}"
             )
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
+        self.loc_base = nn.Linear(self.d_model, self.n_atoms, bias=False, dtype=torch.float32)
+        self.mass_base = nn.Linear(self.d_model, self.n_atoms, bias=True, dtype=torch.float32)
+        init_dev = self.loc_base.weight.device
         gen = torch.Generator(device="cpu")
         gen.manual_seed(601)
         self.tabm_r = nn.Parameter(
             1.0
-            + 0.20 * torch.randn((self.n_members, self.d_model), generator=gen, dtype=torch.float32)
+            + 0.20
+            * torch.randn(
+                (self.n_members, self.d_model), generator=gen, device="cpu", dtype=torch.float32
+            ).to(device=init_dev)
         )
         self.tabm_s_loc = nn.Parameter(
             1.0
-            + 0.15 * torch.randn((self.n_members, self.n_atoms), generator=gen, dtype=torch.float32)
+            + 0.15
+            * torch.randn(
+                (self.n_members, self.n_atoms), generator=gen, device="cpu", dtype=torch.float32
+            ).to(device=init_dev)
         )
         self.tabm_b_loc = nn.Parameter(
-            0.05 * torch.randn((self.n_members, self.n_atoms), generator=gen, dtype=torch.float32)
+            0.05
+            * torch.randn(
+                (self.n_members, self.n_atoms), generator=gen, device="cpu", dtype=torch.float32
+            ).to(device=init_dev)
         )
-        self.loc_base = nn.Linear(self.d_model, self.n_atoms, bias=False, dtype=torch.float32)
-        self.mass_base = nn.Linear(self.d_model, self.n_atoms, bias=True, dtype=torch.float32)
         _init_orthogonal_schulz_no_cusolver(self.loc_base.weight, seed=607)
         _init_orthogonal_schulz_no_cusolver(self.mass_base.weight, seed=613)
         nn.init.zeros_(self.mass_base.bias)
@@ -3688,11 +4889,12 @@ class CBEAGAbstentionHead(nn.Module):
             raise ValueError(
                 f"CBEAGAbstentionHead expected trailing dim {self.d_model}, got {tuple(h.shape)}"
             )
-        h64 = h.to(dtype=torch.float64)
-        mod_h = h64.unsqueeze(-2) * self.tabm_r.to(dtype=torch.float64)  # [..., M, D]
-        raw_loc = F.linear(
-            mod_h, self.loc_base.weight.to(dtype=torch.float64)
-        ) * self.tabm_s_loc.to(dtype=torch.float64) + self.tabm_b_loc.to(dtype=torch.float64)
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
+        h_c = h.to(dtype=dt)
+        mod_h = h_c.unsqueeze(-2) * self.tabm_r.to(dtype=dt)  # [..., M, D]
+        raw_loc = F.linear(mod_h, self.loc_base.weight.to(dtype=dt)) * self.tabm_s_loc.to(
+            dtype=dt
+        ) + self.tabm_b_loc.to(dtype=dt)
         # Strictly monotone atom locations per sub-head (anchor + softplus gaps)
         anchor = raw_loc[..., 0:1]
         gaps = F.softplus(raw_loc[..., 1:]) + 1e-3
@@ -3700,8 +4902,8 @@ class CBEAGAbstentionHead(nn.Module):
 
         raw_mass = F.linear(
             mod_h,
-            self.mass_base.weight.to(dtype=torch.float64),
-            self.mass_base.bias.to(dtype=torch.float64),
+            self.mass_base.weight.to(dtype=dt),
+            self.mass_base.bias.to(dtype=dt),
         )
         probs = torch.softmax(raw_mass, dim=-1)  # [..., M, A]
 
@@ -3709,19 +4911,19 @@ class CBEAGAbstentionHead(nn.Module):
         mix_locs = locs.reshape(*lead, self.n_members * self.n_atoms)
         mix_probs = probs.reshape(*lead, self.n_members * self.n_atoms) / float(self.n_members)
 
-        u_tot = self.gini_crps_entropy_fp64(mix_locs, mix_probs)
-        u_sub = self.gini_crps_entropy_fp64(locs, probs)
+        u_tot = self.gini_crps_entropy_fp64(mix_locs, mix_probs).to(dtype=dt)
+        u_sub = self.gini_crps_entropy_fp64(locs, probs).to(dtype=dt)
         u_ale = u_sub.mean(dim=-1)
         u_epi = F.relu(u_tot - u_ale)
 
         risk_feat = F.silu(
             F.linear(
-                torch.cat((h64, u_ale.unsqueeze(-1), u_epi.unsqueeze(-1)), dim=-1),
-                self.risk_in.weight.to(dtype=torch.float64),
-                self.risk_in.bias.to(dtype=torch.float64),
+                torch.cat((h_c, u_ale.unsqueeze(-1), u_epi.unsqueeze(-1)), dim=-1),
+                self.risk_in.weight.to(dtype=dt),
+                self.risk_in.bias.to(dtype=dt),
             )
         )
-        delta_r = F.linear(risk_feat, self.risk_w_out.weight.to(dtype=torch.float64)).squeeze(-1)
+        delta_r = F.linear(risk_feat, self.risk_w_out.weight.to(dtype=dt)).squeeze(-1)
         risk_score = u_tot.detach() + delta_r
 
         out: dict[str, Tensor] = {
@@ -3763,18 +4965,19 @@ class CBEAGAbstentionHead(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(h)
         stats = self.evaluate_distributions(h)
-        h64 = h.to(dtype=torch.float64)
-        u_ale64 = stats["u_ale"].to(dtype=torch.float64).unsqueeze(-1)
-        u_epi64 = stats["u_epi"].to(dtype=torch.float64).unsqueeze(-1)
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
+        h_c = h.to(dtype=dt)
+        u_ale_c = stats["u_ale"].to(dtype=dt).unsqueeze(-1)
+        u_epi_c = stats["u_epi"].to(dtype=dt).unsqueeze(-1)
         feat = F.silu(
             F.linear(
-                torch.cat((h64, u_ale64, u_epi64), dim=-1),
-                self.risk_in.weight.to(dtype=torch.float64),
-                self.risk_in.bias.to(dtype=torch.float64),
+                torch.cat((h_c, u_ale_c, u_epi_c), dim=-1),
+                self.risk_in.weight.to(dtype=dt),
+                self.risk_in.bias.to(dtype=dt),
             )
         )
-        delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
-        return attach_strict_ieee_fp32_backward_guard((h64 + delta).to(dtype=h.dtype))
+        delta = F.linear(feat, self.w_out.weight.to(dtype=dt))
+        return attach_strict_ieee_fp32_backward_guard((h_c + delta).to(dtype=h.dtype))
 
 
 # ---------------------------------------------------------------------------
@@ -3800,16 +5003,22 @@ class TPeRankLoss(nn.Module):
         gamma_init: float = 1.5,
         ns_iters: int = 3,
         min_partition_rows: int = 2,
+        min_rms_floor: float = 0.25,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         gam_val = _require_pos_float(gamma_init, "gamma_init")
         self.ns_iters = _require_pos_int(ns_iters, "ns_iters", min_value=1)
         self.min_partition_rows = _require_pos_int(
             min_partition_rows, "min_partition_rows", min_value=2
         )
+        self.min_rms_floor = _require_pos_float(min_rms_floor, "min_rms_floor")
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         inv_sp = math.log(math.expm1(min(max(gam_val, 1e-4), 4.0)))
         self.theta_gamma = nn.Parameter(torch.full((1,), inv_sp, dtype=torch.float32))
@@ -3819,17 +5028,26 @@ class TPeRankLoss(nn.Module):
     def effective_gamma(self) -> Tensor:
         return F.softplus(self.theta_gamma.to(dtype=torch.float64)).clamp(1e-4, 4.0)
 
-    def disperse(
+    def _disperse_fp64(
         self,
         h: Tensor,
         *,
         fm8_partition_ids: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return `(e_tilde [N, D], h_tilde [N, D], valid_p [N])` via 128-bucket Newton-Schulz."""
+        force_fp64: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Internal 128-bucket Newton-Schulz dispersion (`FP64` default, IEEE `FP32` on CUDA)."""
         assert_wave3_strict_ieee_fp32(h, module=self)
         _assert_floating_input(h, "h")
         if h.ndim != 2 or int(h.shape[1]) != self.d_model:
             raise ValueError(f"TPeRankLoss expected 2D [N, {self.d_model}], got {tuple(h.shape)}")
+        dt = (
+            torch.float64
+            if force_fp64
+            else _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
+        )
+        is_f32 = dt == torch.float32
+        sc_floor = 1e-30 if is_f32 else 1e-150
+        eps_rms = 1e-12 if is_f32 else 1e-24
         n_rows = int(h.shape[0])
         if fm8_partition_ids is None:
             pids = torch.full((n_rows,), 17, device=h.device, dtype=torch.long)
@@ -3837,65 +5055,97 @@ class TPeRankLoss(nn.Module):
             pids = fm8_partition_ids
         valid_p, p_safe = validate_fm8_128_zero_sync(pids, n_rows, h.device)
         v_col = valid_p.unsqueeze(-1)
-        h64 = torch.where(
+        h_c = torch.where(
             v_col,
-            h.to(dtype=torch.float64),
-            torch.zeros((n_rows, self.d_model), device=h.device, dtype=torch.float64),
+            h.to(dtype=dt),
+            torch.zeros((n_rows, self.d_model), device=h.device, dtype=dt),
         )
 
-        mean_rows, _ = _fm8_bucket_mean_zero_sync(h64, valid_p, p_safe)
-        h_tilde = torch.where(v_col, h64 - mean_rows, torch.zeros_like(h64))
+        mean_rows, _ = _fm8_bucket_mean_zero_sync(h_c, valid_p, p_safe)
+        h_tilde = torch.where(v_col, h_c - mean_rows, torch.zeros_like(h_c))
 
-        # Per-bucket dyadic-safe RMS scale s_g
-        cnt_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=h.device, dtype=torch.float64)
-        cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_col.to(dtype=torch.float64))
-        amax_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=h.device, dtype=torch.float64)
+        # Per-bucket deterministic dyadic-safe RMS scale s_g (0 atomicAdd nondeterminism!)
+        code_to_slot9, legal_codes_t = _get_fm8_slot9_luts(h.device)
+        slot_rows = code_to_slot9[p_safe]
+        m_9n = ((p_safe.unsqueeze(0) == legal_codes_t.unsqueeze(1)) & valid_p.unsqueeze(0)).to(
+            dtype=dt
+        )
+        cnt_9 = m_9n.sum(dim=-1, keepdim=True)  # [9, 1]
+        amax_9 = torch.zeros((len(_LEGAL_FM8_CODES_TUPLE), 1), device=h.device, dtype=dt)
         row_amax = h_tilde.detach().abs().amax(dim=-1, keepdim=True)
-        amax_b.scatter_reduce_(0, p_safe.unsqueeze(-1), row_amax, reduce="amax", include_self=True)
-        sc_b = amax_b.clamp_min(1e-150)
-        h_sc = h_tilde / sc_b[p_safe]
-
-        ss_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=h.device, dtype=torch.float64)
-        ss_b.scatter_add_(0, p_safe.unsqueeze(-1), (h_sc * h_sc).sum(dim=-1, keepdim=True))
-        s_g_b = sc_b * torch.sqrt(ss_b / (cnt_b.clamp_min(1.0) * float(self.d_model)) + 1e-24)
-        h_hat = torch.where(v_col, h_tilde / s_g_b[p_safe], torch.zeros_like(h_tilde))
-
-        # Per-bucket covariance Sigma_g = (1 / N_g) H_hat_g^T H_hat_g [128, D, D]
-        cov_flat = torch.zeros(
-            (FM8_NUM_BUCKETS, self.d_model * self.d_model), device=h.device, dtype=torch.float64
+        amax_9.scatter_reduce_(
+            0, slot_rows.unsqueeze(-1), row_amax, reduce="amax", include_self=True
         )
-        outer_h = (h_hat.unsqueeze(-1) * h_hat.unsqueeze(-2)).reshape(
-            n_rows, self.d_model * self.d_model
-        )
-        cov_flat.scatter_add_(
-            0, p_safe.unsqueeze(-1).expand(n_rows, self.d_model * self.d_model), outer_h
-        )
-        sigma_b = cov_flat.reshape(FM8_NUM_BUCKETS, self.d_model, self.d_model) / cnt_b.clamp_min(
-            1.0
-        ).unsqueeze(-1)
+        sc_9 = amax_9.clamp_min(sc_floor)
+        h_sc = h_tilde / sc_9[slot_rows]
 
-        gam = self.effective_gamma()
-        eye_d = torch.eye(self.d_model, device=h.device, dtype=torch.float64).unsqueeze(0)
-        m_b = (eye_d + gam * sigma_b) / (1.0 + gam * float(self.d_model))
+        ss_9 = m_9n @ (h_sc * h_sc).sum(dim=-1, keepdim=True)
+        s_g_9 = sc_9 * torch.sqrt(ss_9 / (cnt_9.clamp_min(1.0) * float(self.d_model)) + eps_rms)
+        h_hat = torch.where(v_col, h_tilde / s_g_9[slot_rows], torch.zeros_like(h_tilde))
 
-        y_k = m_b
-        z_k = eye_d.expand(FM8_NUM_BUCKETS, self.d_model, self.d_model).clone()
-        three_eye = 3.0 * eye_d
-        for _ in range(self.ns_iters):
-            t_k = 0.5 * (three_eye - z_k @ y_k)
-            y_k = y_k @ t_k
-            z_k = t_k @ z_k
+        gam = F.softplus(self.theta_gamma.to(dtype=dt)).clamp(1e-4, 4.0)
+        denom_res = 1.0 + gam * float(self.d_model)
+        if n_rows <= self.d_model:
+            same = (
+                (p_safe.unsqueeze(1) == p_safe.unsqueeze(0))
+                & valid_p.unsqueeze(1)
+                & valid_p.unsqueeze(0)
+            )
+            eye_n = torch.eye(n_rows, device=h.device, dtype=dt)
+            eye_bool = torch.eye(n_rows, device=h.device, dtype=torch.bool)
+            cnt_rows = cnt_9[slot_rows].clamp_min(1.0)
+            gram_all = h_hat @ h_hat.transpose(0, 1)
+            gram_blk = torch.where(same, gram_all / cnt_rows, torch.zeros_like(gram_all))
+            m_n = (eye_n + gam * gram_blk) / denom_res
 
-        e_raw = torch.einsum("nd,ndk->nk", h_hat, z_k[p_safe])
-        e_raw = torch.where(v_col, e_raw, torch.zeros_like(e_raw))
+            y_k = m_n
+            z_k = eye_n.clone()
+            three_eye = 3.0 * eye_n
+            for _ in range(self.ns_iters):
+                t_k = 0.5 * (three_eye - z_k @ y_k)
+                y_k = y_k @ t_k
+                z_k = t_k @ z_k
+            # Zero off-block entries before matmul so backward has 0.000e+00 cross-bucket bleed
+            z_k_blk = torch.where(same | eye_bool, z_k, torch.zeros_like(z_k))
+            e_raw = torch.where(v_col, z_k_blk @ h_hat, torch.zeros_like(h_hat))
+        else:
+            eye_d = torch.eye(self.d_model, device=h.device, dtype=dt)
+            three_eye = 3.0 * eye_d
+            zeros_h = torch.zeros_like(h_hat)
+            e_raw = torch.zeros_like(h_hat)
+            for code in _LEGAL_FM8_CODES_TUPLE:
+                m_c = valid_p & (p_safe == code)
+                m_col = m_c.unsqueeze(-1)
+                h_c_blk = torch.where(m_col, h_hat, zeros_h)
+                cnt_c = m_c.to(dtype=dt).sum().clamp_min(1.0)
+                sigma_c = (h_c_blk.transpose(0, 1) @ h_c_blk) / cnt_c
+                m_c_mat = (eye_d + gam * sigma_c) / denom_res
+                y_k = m_c_mat
+                z_k = eye_d.clone()
+                for _ in range(self.ns_iters):
+                    t_k = 0.5 * (three_eye - z_k @ y_k)
+                    y_k = y_k @ t_k
+                    z_k = t_k @ z_k
+                e_c = h_c_blk @ z_k
+                e_raw = e_raw + torch.where(m_col, e_c, zeros_h)
+            e_raw = torch.where(v_col, e_raw, zeros_h)
 
-        e_ss_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=h.device, dtype=torch.float64)
-        e_ss_b.scatter_add_(0, p_safe.unsqueeze(-1), (e_raw * e_raw).sum(dim=-1, keepdim=True))
-        e_rms_b = torch.sqrt(e_ss_b / (cnt_b.clamp_min(1.0) * float(self.d_model)) + 1e-24)
-        e_scaled = s_g_b[p_safe] * (e_raw / e_rms_b[p_safe])
+        e_ss_9 = m_9n @ (e_raw * e_raw).sum(dim=-1, keepdim=True)
+        e_rms_9 = torch.sqrt(e_ss_9 / (cnt_9.clamp_min(1.0) * float(self.d_model)) + eps_rms)
+        e_scaled = s_g_9[slot_rows] * (e_raw / e_rms_9[slot_rows])
 
-        enough_rows = (cnt_b >= float(self.min_partition_rows))[p_safe] & v_col
+        enough_rows = (cnt_9 >= float(self.min_partition_rows))[slot_rows] & v_col
         e_tilde = torch.where(enough_rows, e_scaled, h_tilde)
+        return e_tilde, h_tilde, valid_p, p_safe
+
+    def disperse(
+        self,
+        h: Tensor,
+        *,
+        fm8_partition_ids: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return `(e_tilde [N, D], h_tilde [N, D], valid_p [N])` via 128-bucket Newton-Schulz."""
+        e_tilde, h_tilde, valid_p, _ = self._disperse_fp64(h, fm8_partition_ids=fm8_partition_ids)
         return (
             attach_strict_ieee_fp32_backward_guard(e_tilde.to(dtype=h.dtype)),
             attach_strict_ieee_fp32_backward_guard(h_tilde.to(dtype=h.dtype)),
@@ -3915,39 +5165,75 @@ class TPeRankLoss(nn.Module):
             return attach_strict_ieee_fp32_backward_guard(
                 torch.zeros((), device=h.device, dtype=h.dtype)
             )
-        e_tilde, _, valid_p = self.disperse(h, fm8_partition_ids=fm8_partition_ids)
+        # Stay strictly in FP64 across dispersion + scaling (0 FP32 subnormal 1e-40 NaN VJP!).
+        e64_raw, _, valid_p, p_safe = self._disperse_fp64(
+            h, fm8_partition_ids=fm8_partition_ids, force_fp64=True
+        )
         n_rows = int(h.shape[0])
-        pids = (
-            torch.full((n_rows,), 17, device=h.device, dtype=torch.long)
-            if fm8_partition_ids is None
-            else fm8_partition_ids
+        e64 = torch.where(valid_p.unsqueeze(-1), e64_raw, torch.zeros_like(e64_raw))
+        e_amax_b = torch.zeros((FM8_NUM_BUCKETS, 1), device=h.device, dtype=torch.float64)
+        e_amax_b.scatter_reduce_(
+            0,
+            p_safe.unsqueeze(-1),
+            e64.detach().abs().amax(dim=-1, keepdim=True),
+            reduce="amax",
+            include_self=True,
         )
-        _, p_safe = validate_fm8_128_zero_sync(pids, n_rows, h.device)
-        e64 = torch.where(valid_p.unsqueeze(-1), e_tilde.to(dtype=torch.float64), 0.0)
+        e_sc_b = e_amax_b.clamp_min(1e-150)
+        e_u = torch.where(valid_p.unsqueeze(-1), e64 / e_sc_b[p_safe], torch.zeros_like(e64))
 
-        cov_flat = torch.zeros(
-            (FM8_NUM_BUCKETS, self.d_model * self.d_model), device=h.device, dtype=torch.float64
-        )
         cnt_b = torch.zeros((FM8_NUM_BUCKETS,), device=h.device, dtype=torch.float64)
-        outer_e = (e64.unsqueeze(-1) * e64.unsqueeze(-2)).reshape(
-            n_rows, self.d_model * self.d_model
-        )
-        cov_flat.scatter_add_(
-            0, p_safe.unsqueeze(-1).expand(n_rows, self.d_model * self.d_model), outer_e
-        )
         cnt_b.scatter_add_(0, p_safe, valid_p.to(dtype=torch.float64))
-        cov_b = cov_flat.reshape(FM8_NUM_BUCKETS, self.d_model, self.d_model)
 
-        tr_b = cov_b.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
-        frob_sq_b = (cov_b * cov_b).sum(dim=(-2, -1))
-        # Participation ratio PR = (tr Sigma)^2 / ||Sigma||_F^2 in [1, D]; barrier = -log(PR/D)
-        pr_b = (tr_b * tr_b + 1e-12) / (frob_sq_b + 1e-12)
-        active_b = (cnt_b >= float(self.min_partition_rows)) & (tr_b > 1e-12)
-        loss_b = torch.where(
-            active_b,
-            -torch.log((pr_b / float(self.d_model)).clamp(1e-8, 1.0)),
-            torch.zeros_like(pr_b),
+        tr_u_b = torch.zeros((FM8_NUM_BUCKETS,), device=h.device, dtype=torch.float64)
+        tr_u_b.scatter_add_(0, p_safe, (e_u * e_u).sum(dim=-1))
+
+        if n_rows <= self.d_model:
+            # Exact identity: ||E_b^T E_b||_F^2 == ||E_b E_b^T||_F^2 in O(N^2) (zero [128, D, D]!)
+            same = (
+                (p_safe.unsqueeze(1) == p_safe.unsqueeze(0))
+                & valid_p.unsqueeze(1)
+                & valid_p.unsqueeze(0)
+            )
+            g_e = e_u @ e_u.transpose(0, 1)
+            g_e_blk = torch.where(same, g_e, torch.zeros_like(g_e))
+            frob_u_sq_b = torch.zeros((FM8_NUM_BUCKETS,), device=h.device, dtype=torch.float64)
+            frob_u_sq_b.scatter_add_(0, p_safe, (g_e_blk * g_e_blk).sum(dim=-1))
+        else:
+            _, legal_codes_t = _get_fm8_slot9_luts(h.device)
+            zeros_e = torch.zeros_like(e_u)
+            frob_vals: list[Tensor] = []
+            for code in _LEGAL_FM8_CODES_TUPLE:
+                m_c = valid_p & (p_safe == code)
+                e_c = torch.where(m_c.unsqueeze(-1), e_u, zeros_e)
+                cov_c = e_c.transpose(0, 1) @ e_c
+                frob_vals.append((cov_c * cov_c).sum())
+            frob_u_sq_b = torch.zeros((FM8_NUM_BUCKETS,), device=h.device, dtype=torch.float64)
+            frob_u_sq_b = frob_u_sq_b.scatter(0, legal_codes_t, torch.stack(frob_vals))
+        # Participation ratio PR = (tr Sigma)^2 / ||Sigma||_F^2 in [1, D];
+        # rank-1 AND rank-0 constant collapse both yield PR = 1 -> maximum rank deficit +log(D).
+        pr_b = (tr_u_b * tr_u_b + 1e-12) / (frob_u_sq_b + 1e-12)
+        log_d = math.log(float(self.d_model))
+        rank_deficit_b = -torch.log((pr_b / float(self.d_model)).clamp(1e-8, 1.0))
+
+        # Smooth C^1 dyadic-safe RMS variance floor + Hermite smoothstep g_rms = 3u^2 - 2u^3:
+        #   - rms_b >= sigma_min -> g_rms == 1, var_floor == 0 (exact unmodified healthy barrier)
+        #   - rms_b -> 0 -> g_rms = O(delta^2) cancels degree-0 O(1/delta) angular Jacobian
+        #     singularity while smoothly driving effective_rank -> +ln(D) + bounded radial grad!
+        rms_b = e_sc_b.squeeze(-1) * torch.sqrt(
+            tr_u_b / (cnt_b.clamp_min(1.0) * float(self.d_model)) + 1e-24
         )
+        sigma_min = self.min_rms_floor
+        u_rms = (rms_b / sigma_min).clamp(0.0, 1.0)
+        g_rms = u_rms * u_rms * (3.0 - 2.0 * u_rms)
+        effective_rank_b = g_rms * rank_deficit_b + (1.0 - g_rms) * log_d
+        shortfall_rel = F.relu(1.0 - rms_b / sigma_min)
+        shortfall_abs = F.relu(sigma_min - rms_b)
+        var_floor_b = log_d * shortfall_rel.square() + shortfall_abs.square()
+
+        # Gate strictly by valid partition membership (cnt_b >= min_partition_rows), NEVER tr_b!
+        active_b = cnt_b >= float(self.min_partition_rows)
+        loss_b = torch.where(active_b, effective_rank_b + var_floor_b, torch.zeros_like(pr_b))
         n_act = active_b.to(dtype=torch.float64).sum().clamp_min(1.0)
         return attach_strict_ieee_fp32_backward_guard((loss_b.sum() / n_act).to(dtype=h.dtype))
 
@@ -3964,13 +5250,14 @@ class TPeRankLoss(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(h)
 
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
         e_tilde, h_tilde, valid_p = self.disperse(h, fm8_partition_ids=fm8_partition_ids)
         v_col = valid_p.unsqueeze(-1)
-        diff64 = e_tilde.to(dtype=torch.float64) - h_tilde.to(dtype=torch.float64)
-        delta = F.linear(diff64, self.w_out.weight.to(dtype=torch.float64))
-        base64 = torch.where(v_col, h.to(dtype=torch.float64), torch.zeros_like(delta))
+        diff_c = e_tilde.to(dtype=dt) - h_tilde.to(dtype=dt)
+        delta = F.linear(diff_c, self.w_out.weight.to(dtype=dt))
+        base_c = torch.where(v_col, h.to(dtype=dt), torch.zeros_like(delta))
         delta = torch.where(v_col, delta, torch.zeros_like(delta))
-        return attach_strict_ieee_fp32_backward_guard((base64 + delta).to(dtype=h.dtype))
+        return attach_strict_ieee_fp32_backward_guard((base_c + delta).to(dtype=h.dtype))
 
 
 class TCLOOGRPOAdvantage(nn.Module):
@@ -4138,13 +5425,17 @@ class TCLOOGRPOAdvantage(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(x)
         x64 = x.to(dtype=torch.float64)
-        feat = F.silu(F.linear(x64, self.w_in.weight.to(dtype=torch.float64)))
-        delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
         if fm8_partition_ids is not None:
             valid_p, _ = validate_fm8_128_zero_sync(fm8_partition_ids, int(x.shape[0]), x.device)
             vcol = valid_p.view(int(x.shape[0]), *([1] * (x.ndim - 1)))
-            out64 = torch.where(vcol, x64 + delta, torch.zeros_like(x64))
-            return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=x.dtype))
+            x64 = torch.where(vcol, x64, torch.zeros_like(x64))
+            feat = F.silu(F.linear(x64, self.w_in.weight.to(dtype=torch.float64)))
+            feat = torch.where(vcol, feat, torch.zeros_like(feat))
+            delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
+            delta = torch.where(vcol, delta, torch.zeros_like(delta))
+            return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
+        feat = F.silu(F.linear(x64, self.w_in.weight.to(dtype=torch.float64)))
+        delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
         return attach_strict_ieee_fp32_backward_guard((x64 + delta).to(dtype=x.dtype))
 
 
@@ -4169,7 +5460,7 @@ class NSSPGRegenerator(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.schulz_iters = _require_pos_int(schulz_iters, "schulz_iters", min_value=4)
         self.eps_ratio = _require_pos_float(eps_ratio, "eps_ratio")
         self.lambda_parseval = _require_pos_float(lambda_parseval, "lambda_parseval")
@@ -4202,7 +5493,7 @@ class NSSPGRegenerator(nn.Module):
         return attach_strict_ieee_fp32_backward_guard(p_null.to(dtype=sigma_cov.dtype))
 
     def parseval_retract_weight(self, weight: Tensor) -> Tensor:
-        """Zero-SVD dynamic-step cubic Parseval-Bjorck anisotropy contraction."""
+        """Zero-SVD width-invariant cubic Parseval-Bjorck anisotropy contraction."""
         assert_wave3_strict_ieee_fp32(weight, module=self)
         _assert_floating_input(weight, "weight")
         if weight.ndim != 2:
@@ -4210,13 +5501,45 @@ class NSSPGRegenerator(nn.Module):
         w64 = weight.to(dtype=torch.float64)
         rows, cols = int(w64.shape[0]), int(w64.shape[1])
         s2 = self.target_scale * self.target_scale
-        eta_p = self.lambda_parseval / ((w64 * w64).sum() + s2)
+        if rows <= cols:
+            g_mat = w64 @ w64.transpose(0, 1)
+            k_dim = rows
+        else:
+            g_mat = w64.transpose(0, 1) @ w64
+            k_dim = cols
+
+        # Rotation-invariant C^inf certified Schatten-32 upper bound >= ||W||_2^2
+        # (<= k_dim^{1/16} ||W||_2^2 <= 1.682x at D=4096; zero blind subspaces or SV expansion!)
+        if k_dim == 1:
+            sigma_sq_hat = 1.10 * g_mat[0, 0]
+        else:
+            s1 = g_mat.detach().abs().amax().clamp_min(1e-150)
+            g1 = g_mat / s1
+            g2_raw = g1 @ g1
+            s2_g = g2_raw.detach().abs().amax().clamp_min(1e-150)
+            g2 = g2_raw / s2_g
+            g4_raw = g2 @ g2
+            s4_g = g4_raw.detach().abs().amax().clamp_min(1e-150)
+            g4 = g4_raw / s4_g
+            g8_raw = g4 @ g4
+            s8_g = g8_raw.detach().abs().amax().clamp_min(1e-150)
+            g8 = g8_raw / s8_g
+            log_scale = (
+                torch.log(s1)
+                + 0.5 * torch.log(s2_g)
+                + 0.25 * torch.log(s4_g)
+                + 0.125 * torch.log(s8_g)
+            )
+            schatten32_ub = torch.exp(log_scale) * ((g8 * g8).sum() + 1e-60).pow(0.0625)
+            sigma_sq_hat = 1.10 * schatten32_ub
+
+        eta_p = self.lambda_parseval / (sigma_sq_hat + s2)
         if rows <= cols:
             eye_r = torch.eye(rows, device=weight.device, dtype=torch.float64)
-            upd = w64 - eta_p * ((w64 @ w64.transpose(0, 1) - s2 * eye_r) @ w64)
+            upd = w64 - eta_p * ((g_mat - s2 * eye_r) @ w64)
         else:
             eye_c = torch.eye(cols, device=weight.device, dtype=torch.float64)
-            upd = w64 - eta_p * (w64 @ (w64.transpose(0, 1) @ w64 - s2 * eye_c))
+            upd = w64 - eta_p * (w64 @ (g_mat - s2 * eye_c))
         return attach_strict_ieee_fp32_backward_guard(upd.to(dtype=weight.dtype))
 
     def regenerate_dormant_rows(
@@ -4254,23 +5577,31 @@ class NSSPGRegenerator(nn.Module):
             assert_wave3_strict_ieee_fp32(g1_raw, g2_raw)
             g1 = g1_raw.to(dtype=torch.float64)
             g2 = g2_raw.to(dtype=torch.float64)
-            n1_sq = (g1 * g1).sum()
-            n1 = torch.sqrt(n1_sq + 1e-30)
-            # Minimize <g_w, g1> + c ||g1|| ||g_w|| over w in [0, 1];
-            # d = g1 + c (||g1|| / ||g_{w*}||) g_{w*} guarantees <d, g1> >= (1-c)||g1||^2!
-            w_grid = torch.linspace(0.0, 1.0, 33, device=g1.device, dtype=torch.float64)
-            gw = w_grid.view(33, *([1] * g1.ndim)) * g1.unsqueeze(0) + (
-                1.0 - w_grid.view(33, *([1] * g1.ndim))
-            ) * g2.unsqueeze(0)
-            gw_flat = gw.reshape(33, -1)
-            g1_flat = g1.reshape(1, -1)
-            ip = (gw_flat * g1_flat).sum(dim=-1)
-            gw_norm = torch.sqrt((gw_flat * gw_flat).sum(dim=-1) + 1e-30)
-            obj = ip + c_val * n1 * gw_norm
-            best_idx = obj.argmin(dim=0, keepdim=True)
-            best_gw = gw_flat.index_select(0, best_idx).reshape(g1.shape)
-            best_norm = torch.sqrt((best_gw * best_gw).sum() + 1e-30)
-            d_layer = g1 + (c_val * n1 / best_norm) * best_gw
+            # O(1)-memory & overflow-immune 3-inner-product 2-task CAGrad (520 B vs 4.43 GiB!):
+            #   <g_w, g1> = w*a11 + (1-w)*a12, ||g_w||^2 = w^2*a11 + 2*w*(1-w)*a12 + (1-w)^2*a22
+            g_sc = torch.maximum(g1.detach().abs().amax(), g2.detach().abs().amax()).clamp_min(
+                1e-150
+            )
+            g1_s = g1 / g_sc
+            g2_s = g2 / g_sc
+            a11 = (g1_s * g1_s).sum()
+            a12 = (g1_s * g2_s).sum()
+            a22 = (g2_s * g2_s).sum()
+            n1_s = torch.sqrt(a11 + 1e-30)
+
+            w_grid = torch.linspace(0.0, 1.0, 65, device=g1.device, dtype=torch.float64)
+            om_w = 1.0 - w_grid
+            ip_s = w_grid * a11 + om_w * a12
+            gw_sq_s = (
+                w_grid * w_grid * a11 + 2.0 * w_grid * om_w * a12 + om_w * om_w * a22
+            ).clamp_min(0.0)
+            gw_norm_s = torch.sqrt(gw_sq_s + 1e-30)
+            obj_s = ip_s + c_val * n1_s * gw_norm_s
+            best_idx = obj_s.argmin(dim=0, keepdim=True)
+            w_star = w_grid.index_select(0, best_idx).squeeze(0)
+            best_norm_s = gw_norm_s.index_select(0, best_idx).squeeze(0)
+            best_gw = w_star * g1 + (1.0 - w_star) * g2
+            d_layer = g1 + (c_val * n1_s / best_norm_s) * best_gw
             out_dirs.append(attach_strict_ieee_fp32_backward_guard(d_layer.to(dtype=g1_raw.dtype)))
         return out_dirs
 
@@ -4385,7 +5716,7 @@ class CIKNEKernelNashLeague(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.n_agents = _require_pos_int(n_agents, "n_agents", min_value=2)
         tau_val = _require_pos_float(tau_init, "tau_init")
         self.extragradient_iters = _require_pos_int(
@@ -4483,15 +5814,19 @@ class DualTRIEWoodburyEstimator(nn.Module):
         tyler_iters: int = 8,
         schulz_iters: int = 14,
         enabled: bool = True,
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.tyler_rho = _require_pos_float(tyler_rho, "tyler_rho")
         if self.tyler_rho >= 1.0:
             raise ValueError(f"tyler_rho must lie strictly in (0, 1), got {tyler_rho!r}")
         self.tyler_iters = _require_pos_int(tyler_iters, "tyler_iters", min_value=1)
         self.schulz_iters = _require_pos_int(schulz_iters, "schulz_iters", min_value=6)
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.use_triton_kernels: bool = _require_strict_bool(
+            use_triton_kernels, "use_triton_kernels"
+        )
 
         self.w_in = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         self.w_out = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
@@ -4505,9 +5840,13 @@ class DualTRIEWoodburyEstimator(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Run `tyler_iters` dual `T_w x T_w` Woodbury steps on batched/single Gram `G = Z Z^T`."""
         t_w = int(gram_tw.shape[-1])
+        dt = gram_tw.dtype
+        is_f32 = dt == torch.float32
+        eps_d = 1e-12 if is_f32 else 1e-24
+        eps_w = 1e-24 if is_f32 else 1e-30
         rho = self.tyler_rho
-        eye_tw = torch.eye(t_w, device=gram_tw.device, dtype=torch.float64)
-        g_diag = gram_tw.diagonal(dim1=-2, dim2=-1).clamp_min(1e-24)  # [..., T_w]
+        eye_tw = torch.eye(t_w, device=gram_tw.device, dtype=dt)
+        g_diag = gram_tw.diagonal(dim1=-2, dim2=-1).clamp_min(eps_d)  # [..., T_w]
         # Scale-normalize each row's initial squared norm so shock invariance holds at step 0 too!
         d_cur = g_diag
         n_col = n_eff.unsqueeze(-1).clamp_min(1.0)
@@ -4515,18 +5854,86 @@ class DualTRIEWoodburyEstimator(nn.Module):
         c_cur = n_col / (rho * n_col + (w_cur * g_diag).sum(dim=-1, keepdim=True))
 
         for _ in range(self.tyler_iters):
-            w_cur = ((1.0 - rho) * (n_col / float(t_w))) / d_cur.clamp_min(1e-30)
+            w_cur = ((1.0 - rho) * (n_col / float(t_w))) / d_cur.clamp_min(eps_w)
             c_cur = n_col / (rho * n_col + (w_cur * g_diag).sum(dim=-1, keepdim=True))
-            sqrt_w = torch.sqrt(w_cur.clamp_min(1e-30))
+            sqrt_w = torch.sqrt(w_cur.clamp_min(eps_w))
             scaled_g = sqrt_w.unsqueeze(-1) * gram_tw * sqrt_w.unsqueeze(-2)
             b_mat = rho * eye_tw + scaled_g
             b_inv = _coupled_schulz_inverse_fp64(b_mat, n_iters=self.schulz_iters)
             b_inv_diag = b_inv.diagonal(dim1=-2, dim2=-1)
-            d_cur = (1.0 - rho * b_inv_diag).clamp_min(1e-24) / (c_cur * w_cur).clamp_min(1e-30)
+            d_cur = (1.0 - rho * b_inv_diag).clamp_min(eps_d) / (c_cur * w_cur).clamp_min(eps_w)
 
-        w_fin = ((1.0 - rho) * (n_col / float(t_w))) / d_cur.clamp_min(1e-30)
+        w_fin = ((1.0 - rho) * (n_col / float(t_w))) / d_cur.clamp_min(eps_w)
         c_fin = n_col / (rho * n_col + (w_fin * g_diag).sum(dim=-1, keepdim=True))
         return w_fin, c_fin.squeeze(-1)
+
+    def _batched_block_tyler_fm8(
+        self,
+        h_blocks: Tensor,
+        valid_p: Tensor,
+        p_safe: Tensor,
+    ) -> Tensor:
+        """Batched block-diagonal FM-8 Tyler scatter on `[N, B_blk, W]` in ONE Schulz call."""
+        n_rows, n_blks, blk_w = (
+            int(h_blocks.shape[0]),
+            int(h_blocks.shape[1]),
+            int(h_blocks.shape[2]),
+        )
+        dt = h_blocks.dtype
+        is_f32 = dt == torch.float32
+        sc_floor = 1e-30 if is_f32 else 1e-150
+        eps_sd = 1e-24 if is_f32 else 1e-30
+        bw_flat = n_blks * blk_w
+        z_flat = h_blocks.reshape(n_rows, bw_flat)
+        z_flat = torch.where(valid_p.unsqueeze(-1), z_flat, torch.zeros_like(z_flat))
+        row_sc_b = torch.zeros((FM8_NUM_BUCKETS, bw_flat), device=h_blocks.device, dtype=dt)
+        row_sc_b.scatter_reduce_(
+            0,
+            p_safe.unsqueeze(-1).expand(n_rows, bw_flat),
+            z_flat.detach().abs(),
+            reduce="amax",
+            include_self=True,
+        )
+        row_sc_b = row_sc_b.clamp_min(sc_floor)
+        z_unit = torch.where(
+            valid_p.unsqueeze(-1), z_flat / row_sc_b[p_safe], torch.zeros_like(z_flat)
+        ).reshape(n_rows, n_blks, blk_w)
+
+        code_to_slot9, legal_codes_t = _get_fm8_slot9_luts(h_blocks.device)
+        slot_rows = code_to_slot9[p_safe]
+        n_legal = len(_LEGAL_FM8_CODES_TUPLE)
+        # Transpose to [B_blk, W, N] and form all [9, B_blk, W, W] Grams in 9 batched bmm calls!
+        z_bnw = z_unit.permute(1, 0, 2)  # [B_blk, N, W]
+        z_zeros = torch.zeros_like(z_bnw)
+        gram_list: list[Tensor] = []
+        cnt_list: list[Tensor] = []
+        for code in _LEGAL_FM8_CODES_TUPLE:
+            m_c = valid_p & (p_safe == code)
+            z_c = torch.where(m_c.view(1, n_rows, 1), z_bnw, z_zeros)
+            gram_list.append(torch.bmm(z_c.transpose(1, 2), z_c))  # [B_blk, W, W]
+            cnt_list.append(m_c.to(dtype=dt).sum())
+        gram_9b = torch.stack(gram_list, dim=0)  # [9, B_blk, W, W]
+        cnt_9b = torch.stack(cnt_list, dim=0).unsqueeze(1).expand(n_legal, n_blks)  # [9, B_blk]
+        row_sc_9b = row_sc_b[legal_codes_t].reshape(n_legal, n_blks, blk_w)
+
+        diag_9b = gram_9b.diagonal(dim1=-2, dim2=-1)  # [9, B_blk, W]
+        inv_sd_9b = torch.rsqrt(diag_9b + eps_sd)
+        gram_sph_9b = inv_sd_9b.unsqueeze(-1) * gram_9b * inv_sd_9b.unsqueeze(-2)
+        w_sph_9b, c_9b = self._dual_tyler_core_fp64(gram_sph_9b, cnt_9b.clamp_min(1.0))
+
+        eye_w = torch.eye(blk_w, device=h_blocks.device, dtype=dt).view(1, 1, blk_w, blk_w)
+        m_sph_9b = c_9b.view(n_legal, n_blks, 1, 1) * (
+            self.tyler_rho * eye_w + w_sph_9b.unsqueeze(-1) * gram_sph_9b
+        )  # [9, B_blk, W, W]
+        z_sph = z_unit * inv_sd_9b[slot_rows]  # [N, B_blk, W]
+        z_filt_sph = torch.einsum("nbw,nbwk->nbk", z_sph, m_sph_9b[slot_rows])
+        row_has_9b = diag_9b > 0.0
+        sd_9b = torch.where(
+            row_has_9b, torch.sqrt(diag_9b.clamp_min(eps_sd)), torch.zeros_like(diag_9b)
+        )
+        r_9bk = row_sc_9b * sd_9b
+        z_filt = z_filt_sph * r_9bk[slot_rows]
+        return torch.where(valid_p.view(n_rows, 1, 1), z_filt, torch.zeros_like(z_filt))
 
     def estimate_tyler_scatter(
         self,
@@ -4581,38 +5988,61 @@ class DualTRIEWoodburyEstimator(nn.Module):
 
         valid_p, p_safe = validate_fm8_128_zero_sync(fm8_partition_ids, n_cols, z_panel.device)
         z_masked = torch.where(valid_p.unsqueeze(0), z_clean, torch.zeros_like(z_clean))
-        # Per-bucket Gram G_b = Z_b Z_b^T [128, T_w, T_w] via scatter_add_ over columns i=0..N-1!
+        # Per-bucket row pre-scaling prevents FP64 overflow at 1e160 AND ensures 0.000e+00
+        # cross-bucket scale coupling between partitions!
         z_col_major = z_masked.transpose(0, 1)  # [N, T_w]
-        outer_tw = (z_col_major.unsqueeze(-1) * z_col_major.unsqueeze(-2)).reshape(
-            n_cols, t_w * t_w
+        row_sc_b = torch.zeros((FM8_NUM_BUCKETS, t_w), device=z_panel.device, dtype=torch.float64)
+        row_sc_b.scatter_reduce_(
+            0,
+            p_safe.unsqueeze(-1).expand(n_cols, t_w),
+            z_col_major.detach().abs(),
+            reduce="amax",
+            include_self=True,
         )
-        gram_flat = torch.zeros(
-            (FM8_NUM_BUCKETS, t_w * t_w), device=z_panel.device, dtype=torch.float64
+        row_sc_b = row_sc_b.clamp_min(1e-150)
+        z_col_unit = torch.where(
+            valid_p.unsqueeze(-1), z_col_major / row_sc_b[p_safe], torch.zeros_like(z_col_major)
         )
-        cnt_b = torch.zeros((FM8_NUM_BUCKETS,), device=z_panel.device, dtype=torch.float64)
-        gram_flat.scatter_add_(0, p_safe.unsqueeze(-1).expand(n_cols, t_w * t_w), outer_tw)
-        cnt_b.scatter_add_(0, p_safe, valid_p.to(dtype=torch.float64))
-        gram_b = gram_flat.reshape(FM8_NUM_BUCKETS, t_w, t_w)
+        # Compute per-bucket Gram strictly over the 9 canonical legal FM-8 codes via BLAS GEMM
+        # (zero [N, T_w*T_w] outer product and 14.2x smaller [9, T_w, T_w] vs [128, T_w, T_w]!).
+        code_to_slot9, legal_codes_t = _get_fm8_slot9_luts(z_panel.device)
+        slot_rows = code_to_slot9[p_safe]
+        n_legal = len(_LEGAL_FM8_CODES_TUPLE)
+        zeros_col = torch.zeros_like(z_col_unit)
+        gram_list: list[Tensor] = []
+        cnt_list: list[Tensor] = []
+        for code in _LEGAL_FM8_CODES_TUPLE:
+            m_c = valid_p & (p_safe == code)
+            z_c = torch.where(m_c.unsqueeze(-1), z_col_unit, zeros_col)
+            gram_list.append(z_c.transpose(0, 1) @ z_c)
+            cnt_list.append(m_c.to(dtype=torch.float64).sum())
+        gram_9 = torch.stack(gram_list, dim=0)  # [9, T_w, T_w]
+        cnt_9 = torch.stack(cnt_list, dim=0)  # [9]
+        row_sc_9 = row_sc_b[legal_codes_t]  # [9, T_w]
 
-        # Row-normalize each bucket's Gram diagonal for 10^12 shock immunity
-        diag_b = gram_b.diagonal(dim1=-2, dim2=-1).clamp_min(1e-30)  # [128, T_w]
-        inv_sd = torch.rsqrt(diag_b)
-        gram_sph_b = inv_sd.unsqueeze(-1) * gram_b * inv_sd.unsqueeze(-2)
-        w_sph_b, c_b = self._dual_tyler_core_fp64(gram_sph_b, cnt_b.clamp_min(1.0))
+        # Sphericalize each legal bucket's Gram for exact elliptical shock invariance (<= 1e-12!)
+        diag_9 = gram_9.diagonal(dim1=-2, dim2=-1)  # [9, T_w]
+        inv_sd_9 = torch.rsqrt(diag_9 + 1e-30)
+        gram_sph_9 = inv_sd_9.unsqueeze(-1) * gram_9 * inv_sd_9.unsqueeze(-2)
+        w_sph_9, c_9 = self._dual_tyler_core_fp64(gram_sph_9, cnt_9.clamp_min(1.0))
 
-        # Dual Tyler operator (Sigma_b Z_b^T)^T = c_b (rho Z_b + W_b G_b Z_b / N_b) per bucket!
-        w_raw_b = w_sph_b / diag_b
-        wg_b = c_b.view(FM8_NUM_BUCKETS, 1, 1) * (
-            self.tyler_rho * torch.eye(t_w, device=z_panel.device, dtype=torch.float64).unsqueeze(0)
-            + (w_raw_b.unsqueeze(-1) * gram_b) / cnt_b.clamp_min(1.0).view(FM8_NUM_BUCKETS, 1, 1)
-        )  # [128, T_w, T_w]
-        z_filt_cols = torch.einsum("nt,ntk->nk", z_col_major, wg_b[p_safe].transpose(-1, -2))
+        # Exact dual Tyler operator matching non-FM-8 (Sigma_dual @ Z^T)^T to machine precision!
+        eye_tw = torch.eye(t_w, device=z_panel.device, dtype=torch.float64).unsqueeze(0)
+        m_sph_9 = c_9.view(n_legal, 1, 1) * (
+            self.tyler_rho * eye_tw + w_sph_9.unsqueeze(-1) * gram_sph_9
+        )  # [9, T_w, T_w]
+        z_col_sph = z_col_unit * inv_sd_9[slot_rows]  # [N, T_w]
+        z_filt_sph_cols = torch.einsum("nt,ntk->nk", z_col_sph, m_sph_9[slot_rows])
+        row_has_9 = diag_9 > 0.0
+        sd_9 = torch.where(row_has_9, torch.sqrt(diag_9.clamp_min(1e-30)), torch.zeros_like(diag_9))
+        r_9k = row_sc_9 * sd_9  # [9, T_w]
+        z_filt_cols = z_filt_sph_cols * r_9k[slot_rows]
         z_filt = torch.where(
             valid_p.unsqueeze(0), z_filt_cols.transpose(0, 1), torch.zeros_like(z_clean)
         )
         w_rows = torch.where(
             valid_p.unsqueeze(-1),
-            w_sph_b[p_safe],
+            w_sph_9[slot_rows],
             torch.zeros((n_cols, t_w), device=z_panel.device, dtype=torch.float64),
         )
         return (
@@ -4636,13 +6066,14 @@ class DualTRIEWoodburyEstimator(nn.Module):
         if not self.enabled:
             return attach_strict_ieee_fp32_backward_guard(h)
 
+        dt = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
         n_rows = int(h.shape[0])
         pids = (
             torch.full((n_rows,), 17, device=h.device, dtype=torch.long)
             if fm8_partition_ids is None
             else fm8_partition_ids
         )
-        valid_p, _ = validate_fm8_128_zero_sync(pids, n_rows, h.device)
+        valid_p, p_safe = validate_fm8_128_zero_sync(pids, n_rows, h.device)
         v_col = valid_p.unsqueeze(-1)
         if era_tags is not None:
             tags_2d = validate_era_tags_zero_sync(era_tags, tuple(h.shape), h.device)
@@ -4653,15 +6084,40 @@ class DualTRIEWoodburyEstimator(nn.Module):
             e_t = None
         h_clean = torch.where(
             mask_out,
-            h.to(dtype=torch.float64),
-            torch.zeros((n_rows, self.d_model), device=h.device, dtype=torch.float64),
+            h.to(dtype=dt),
+            torch.zeros((n_rows, self.d_model), device=h.device, dtype=dt),
         )
-        h_proj = F.linear(h_clean, self.w_in.weight.to(dtype=torch.float64))
-        _, z_filt_dn = self.estimate_tyler_scatter(
-            h_proj.transpose(0, 1), fm8_partition_ids=pids, era_tags=e_t
-        )
-        feat = _fp64_rms_norm_no_weight(z_filt_dn.transpose(0, 1))
-        delta = F.linear(feat, self.w_out.weight.to(dtype=torch.float64))
+        h_proj = F.linear(h_clean, self.w_in.weight.to(dtype=dt))
+        if self.d_model <= 64:
+            if dt == torch.float32:
+                h_masked = torch.where(mask_out, h_proj, torch.zeros_like(h_proj))
+                z_filt_nd = self._batched_block_tyler_fm8(
+                    h_masked.unsqueeze(1), valid_p, p_safe
+                ).squeeze(1)
+            else:
+                _, z_filt_dn = self.estimate_tyler_scatter(
+                    h_proj.transpose(0, 1), fm8_partition_ids=pids, era_tags=e_t
+                )
+                z_filt_nd = z_filt_dn.transpose(0, 1)
+        else:
+            # Batched block-diagonal feature Tyler scatter (width=32): ONE batched Schulz call!
+            blk_w = 32
+            n_full = self.d_model // blk_w
+            rem_d = self.d_model - n_full * blk_w
+            h_masked = torch.where(mask_out, h_proj, torch.zeros_like(h_proj))
+            full_in = h_masked[:, : n_full * blk_w].reshape(n_rows, n_full, blk_w)
+            full_out = self._batched_block_tyler_fm8(full_in, valid_p, p_safe).reshape(
+                n_rows, n_full * blk_w
+            )
+            if rem_d > 0:
+                rem_out = self._batched_block_tyler_fm8(
+                    h_masked[:, n_full * blk_w :].unsqueeze(1), valid_p, p_safe
+                ).squeeze(1)
+                z_filt_nd = torch.cat((full_out, rem_out), dim=-1)
+            else:
+                z_filt_nd = full_out
+        feat = _fp64_rms_norm_no_weight(z_filt_nd)
+        delta = F.linear(feat, self.w_out.weight.to(dtype=dt))
         delta = torch.where(mask_out, delta, torch.zeros_like(delta))
         return attach_strict_ieee_fp32_backward_guard((h_clean + delta).to(dtype=h.dtype))
 
@@ -4694,7 +6150,7 @@ class MPMuonStep(nn.Module):
         enabled: bool = True,
     ) -> None:
         super().__init__()
-        self.d_model = _require_pos_int(d_model, "d_model", min_value=2)
+        self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
         self.beta = _require_pos_float(beta, "beta", allow_zero=True)
         if self.beta >= 1.0:
             raise ValueError(f"beta must lie in [0, 1), got {beta!r}")
@@ -4733,23 +6189,41 @@ class MPMuonStep(nn.Module):
             if isinstance(theta, Tensor)
             else torch.full((), float(theta), device=m64.device, dtype=torch.float64)
         )
-        gram = work @ work.transpose(0, 1)
-        tr_g = gram.diagonal().sum()
-        s_sq = (tr_g + th64 * th64).clamp_min(1e-30)
-        s_t = torch.sqrt(s_sq)
+        # Guard non-finite theta (+inf shrinks all singular values smoothly to 0; never inf/inf=NaN)
+        th_is_inf = torch.isinf(th64)
+        th_safe = torch.where(
+            torch.isfinite(th64), th64.clamp(-1e150, 1e150), torch.zeros_like(th64)
+        )
+        # Scale-factor (work, th_safe) jointly and include full ridge inside s_sq so
+        # lambda_max(Y_0) <= 1 < 3 unconditionally for all scales (0.0, 1e-30 .. 1e6, c_mp=0.0)!
+        c_scale = torch.maximum(work.detach().abs().amax(), th_safe.detach().abs()).clamp_min(
+            1e-150
+        )
+        work_u = work / c_scale
+        th_u = th_safe / c_scale
+        ridge = 1e-18
+        th_sq = th_u * th_u + ridge
 
         eye_m = torch.eye(m_dim, device=m64.device, dtype=torch.float64)
-        y_k = (gram + (th64 * th64 + 1e-18) * eye_m) / s_sq
+        gram_u = work_u @ work_u.transpose(0, 1)
+        a_u = gram_u + th_sq * eye_m
+        tr_a = gram_u.diagonal().sum().clamp_min(0.0) + float(m_dim) * th_sq
+        row_l1_a = a_u.abs().sum(dim=-1).amax()
+        s_sq = torch.minimum(tr_a, row_l1_a).clamp_min(1e-30)
+        s_t = torch.sqrt(s_sq)
+
+        y_k = a_u / s_sq
         z_k = eye_m
         for _ in range(self.ns_iters):
             p_k = 1.875 * eye_m - 1.25 * y_k + 0.375 * (y_k @ y_k)
             z_k = z_k @ p_k
             y_k = p_k @ y_k @ p_k
 
-        u_cur = (z_k / s_t) @ work
+        u_cur = (z_k / s_t) @ work_u
         for _ in range(self.bh_stages):
             a_mat = u_cur @ u_cur.transpose(0, 1)
             u_cur = (2.0 * a_mat - (a_mat @ a_mat)) @ u_cur
+        u_cur = torch.where(th_is_inf, torch.zeros_like(u_cur), u_cur)
 
         if transposed:
             u_cur = u_cur.transpose(0, 1)
@@ -4780,14 +6254,22 @@ class MPMuonStep(nn.Module):
 
         m_next = self.beta * m_prev64 + (1.0 - self.beta) * g64
         innov = g64 - m_prev64
-        innov_sq = (innov * innov).sum()
+        innov_norm = torch.linalg.vector_norm(innov, 2.0, dtype=torch.float64)
+        innov_sq = innov_norm.clamp_max(1e150).square()
         if prev_innov_var is None:
             v_next = innov_sq
         elif isinstance(prev_innov_var, Tensor):
-            v_prev64 = prev_innov_var.to(device=g64.device, dtype=torch.float64)
-            v_next = self.rho_v * v_prev64 + (1.0 - self.rho_v) * innov_sq
+            v_prev_raw = prev_innov_var.to(device=g64.device, dtype=torch.float64)
+            v_prev64 = torch.where(
+                torch.isfinite(v_prev_raw),
+                v_prev_raw.clamp(0.0, 1e300),
+                innov_sq,
+            )
+            v_next = (self.rho_v * v_prev64 + (1.0 - self.rho_v) * innov_sq).clamp(0.0, 1e300)
         else:
-            v_next = self.rho_v * float(prev_innov_var) + (1.0 - self.rho_v) * innov_sq
+            v_f = float(prev_innov_var)
+            v_prev_s = min(max(v_f, 0.0), 1e300) if math.isfinite(v_f) else 0.0
+            v_next = (self.rho_v * v_prev_s + (1.0 - self.rho_v) * innov_sq).clamp(0.0, 1e300)
 
         tau_m_sq = ((1.0 - self.beta) / (2.0 * m_small)) * v_next
         theta_t = self.c_mp * torch.sqrt(tau_m_sq + 1e-30) * (1.0 + math.sqrt(m_small / n_large))
@@ -4795,12 +6277,9 @@ class MPMuonStep(nn.Module):
         u_mp = self.soft_polar_filter(m_next, theta=theta_t).to(dtype=torch.float64)
 
         # AGC-Muon live activity gate: exact 0.000e+00 when ||G_t||_F == 0!
-        g_norm_sq = (g64 * g64).sum()
-        is_nonzero_g = g_norm_sq > 0.0
-        g_norm = torch.where(
-            is_nonzero_g, torch.sqrt(g_norm_sq.clamp_min(1e-300)), torch.zeros_like(g_norm_sq)
-        )
-        m_prev_norm = torch.sqrt((m_prev64 * m_prev64).sum() + 1e-30)
+        g_norm = torch.linalg.vector_norm(g64, 2.0, dtype=torch.float64)
+        is_nonzero_g = g_norm > 0.0
+        m_prev_norm = torch.linalg.vector_norm(m_prev64, 2.0, dtype=torch.float64)
         rho_act = g_norm / (g_norm + (1.0 - self.beta) * m_prev_norm + 1e-12)
         psi_sz = torch.tanh(g_norm / self.tau_sz)
 
@@ -4811,13 +6290,16 @@ class MPMuonStep(nn.Module):
         else:
             u_dir = u_mp
 
-        rms_aspect = math.sqrt(n_large / m_small)
+        # Exact Modular Duality RMS-to-RMS spectral scaling sqrt(d_out / d_in)
+        # (Bernstein & Newhouse 2024 arXiv:2410.21265; cures inverted 512x blowup on [8, 4096]!)
+        rms_aspect = math.sqrt(float(int(g64.shape[0])) / float(int(g64.shape[1])))
         step_raw = -lr_val * rms_aspect * (rho_act * psi_sz) * u_dir
         delta_w = torch.where(is_nonzero_g, step_raw, torch.zeros_like(step_raw))
+        # Keep v_next in FP64 (#1934 compliant) so ||grad||_F >= 1e19 NEVER overflows FP32 to +inf!
         return (
             attach_strict_ieee_fp32_backward_guard(delta_w.to(dtype=grad.dtype)),
             attach_strict_ieee_fp32_backward_guard(m_next.to(dtype=grad.dtype)),
-            attach_strict_ieee_fp32_backward_guard(v_next.to(dtype=grad.dtype)),
+            attach_strict_ieee_fp32_backward_guard(v_next),
         )
 
     def forward(self, x: Tensor) -> Tensor:
@@ -4857,9 +6339,11 @@ class V15Wave3Config:
     latent_rank: int = 8
     loop_steps: int = 2
     enabled: bool = True
+    allow_odd_f2: bool = False
+    use_triton_kernels: bool = True
 
     def __post_init__(self) -> None:
-        _require_pos_int(self.d_model, "d_model", min_value=4)
+        _require_pos_int(self.d_model, "d_model", min_value=1)
         _require_pos_int(self.n_heads, "n_heads", min_value=1)
         _require_pos_int(self.n_streams, "n_streams", min_value=2)
         _require_pos_int(self.n_experts, "n_experts", min_value=2)
@@ -4867,10 +6351,12 @@ class V15Wave3Config:
         if self.top_k >= self.n_experts:
             raise ValueError(f"top_k={self.top_k} must be < n_experts={self.n_experts}")
         _require_pos_int(self.n_tools, "n_tools", min_value=2)
-        _require_pos_int(self.n_factors, "n_factors", min_value=2)
-        _require_pos_int(self.latent_rank, "latent_rank", min_value=2)
+        _require_pos_int(self.n_factors, "n_factors", min_value=1)
+        _require_pos_int(self.latent_rank, "latent_rank", min_value=1)
         _require_pos_int(self.loop_steps, "loop_steps", min_value=1)
         _require_strict_bool(self.enabled, "enabled")
+        _require_strict_bool(self.allow_odd_f2, "allow_odd_f2")
+        _require_strict_bool(self.use_triton_kernels, "use_triton_kernels")
 
 
 class V15Wave3ArchitectureSuite(nn.Module):
@@ -4900,65 +6386,110 @@ class V15Wave3ArchitectureSuite(nn.Module):
         config: V15Wave3Config | None = None,
         *,
         enabled: bool | None = None,
+        allow_odd_f2: bool | None = None,
+        use_triton_kernels: bool | None = None,
     ) -> None:
         super().__init__()
         self.family_id = assert_wave3_canonical_family(family_id)
-        d_eff = _require_pos_int(d_model, "d_model", min_value=4)
-        if self.family_id == "F2" and (d_eff % 2 != 0 or d_eff < 6):
+        d_eff = _require_pos_int(d_model, "d_model", min_value=1)
+        if config is not None and not isinstance(config, V15Wave3Config):
+            raise TypeError(f"config must be V15Wave3Config or None, got {type(config).__name__}")
+        allow_odd_eff = (
+            (config.allow_odd_f2 if config is not None else False)
+            if allow_odd_f2 is None
+            else _require_strict_bool(allow_odd_f2, "allow_odd_f2")
+        )
+        triton_eff = (
+            (config.use_triton_kernels if config is not None else True)
+            if use_triton_kernels is None
+            else _require_strict_bool(use_triton_kernels, "use_triton_kernels")
+        )
+        if self.family_id == "F2" and not allow_odd_eff and (d_eff % 2 != 0 or d_eff < 6):
             raise ValueError(
                 f"F2 requires even d_model >= 6 for pure-real R^{{2P}} Hermitian pairs, got {d_eff}"
             )
         if config is None:
-            n_h = 4 if d_eff % 4 == 0 else (2 if d_eff % 2 == 0 else 1)
+            n_h = resolve_safe_head_count(d_eff)
             cfg = V15Wave3Config(
                 d_model=d_eff,
                 n_heads=n_h,
+                n_factors=min(4, d_eff),
+                latent_rank=min(8, d_eff),
                 enabled=True if enabled is None else _require_strict_bool(enabled, "enabled"),
+                allow_odd_f2=allow_odd_eff,
+                use_triton_kernels=triton_eff,
             )
         else:
-            if not isinstance(config, V15Wave3Config):
-                raise TypeError(
-                    f"config must be V15Wave3Config or None, got {type(config).__name__}"
-                )
             en_eff = config.enabled if enabled is None else _require_strict_bool(enabled, "enabled")
+            n_h_cfg = (
+                config.n_heads if d_eff % config.n_heads == 0 else resolve_safe_head_count(d_eff)
+            )
             cfg = V15Wave3Config(
                 d_model=d_eff,
-                n_heads=config.n_heads if d_eff % config.n_heads == 0 else 1,
+                n_heads=n_h_cfg,
                 n_streams=config.n_streams,
                 n_experts=config.n_experts,
                 top_k=config.top_k,
                 n_tools=config.n_tools,
-                n_factors=config.n_factors,
-                latent_rank=min(config.latent_rank, d_eff),
+                n_factors=max(1, min(config.n_factors, d_eff)),
+                latent_rank=max(1, min(config.latent_rank, d_eff)),
                 loop_steps=config.loop_steps,
                 enabled=en_eff,
+                allow_odd_f2=allow_odd_eff,
+                use_triton_kernels=triton_eff,
             )
         self.config = cfg
         self.d_model = d_eff
         self.enabled: bool = cfg.enabled
+        self.allow_odd_f2: bool = allow_odd_eff
+        self.use_triton_kernels: bool = cfg.use_triton_kernels
 
         # Shared Wave-3 organs across all 5 canonical families
-        hsr_block = 2 if (self.family_id == "F2" and d_eff % 2 == 0) else 1
-        self.nipe_era = NIPEEraEncoder(d_eff, d_eff, latent_rank=min(cfg.latent_rank, d_eff))
-        self.hsr_norm = HSRNorm(d_eff, block_size=hsr_block)
-        self.bmdc_rope = BMDCRoPE(d_eff)
-        self.tp_erank = TPeRankLoss(d_eff)
-        self.gw_fia = GWFIACrossAttention(d_eff, n_factors=min(cfg.n_factors, d_eff))
-        self.hw_tssa = HWtSSADenoiser(d_eff)
-        self.iso_mhc = ISOmHCResidual(d_eff, n_streams=cfg.n_streams)
-        self.conic_glu = ConicGLU(d_eff)
-        self.cks_moe = CKSMoERouter(d_eff, n_experts=cfg.n_experts, top_k=cfg.top_k)
-        self.st_perinorm = STPeriNorm(d_eff)
-        self.cb_eag = CBEAGAbstentionHead(d_eff)
+        hsr_block = 2 if (self.family_id == "F2" and d_eff >= 2 and d_eff % 2 == 0) else 1
+        self.nipe_era = NIPEEraEncoder(
+            d_eff,
+            d_eff,
+            latent_rank=max(1, min(cfg.latent_rank, d_eff)),
+            use_triton_kernels=triton_eff,
+        )
+        self.hsr_norm = HSRNorm(
+            d_eff,
+            block_size=hsr_block,
+            allow_arbitrary_width=(d_eff == 1),
+            allow_odd_tail=allow_odd_eff,
+            use_triton_kernels=triton_eff,
+        )
+        self.bmdc_rope = BMDCRoPE(d_eff, use_triton_kernels=triton_eff)
+        self.tp_erank = TPeRankLoss(d_eff, use_triton_kernels=triton_eff)
+        self.gw_fia = GWFIACrossAttention(
+            d_eff,
+            n_factors=max(1, min(cfg.n_factors, d_eff)),
+            use_triton_kernels=triton_eff,
+        )
+        self.hw_tssa = HWtSSADenoiser(d_eff, use_triton_kernels=triton_eff)
+        self.iso_mhc = ISOmHCResidual(d_eff, n_streams=cfg.n_streams, use_triton_kernels=triton_eff)
+        self.conic_glu = ConicGLU(d_eff, use_triton_kernels=triton_eff)
+        self.cks_moe = CKSMoERouter(
+            d_eff,
+            n_experts=cfg.n_experts,
+            top_k=cfg.top_k,
+            use_triton_kernels=triton_eff,
+        )
+        self.st_perinorm = STPeriNorm(d_eff, use_triton_kernels=triton_eff)
+        self.cb_eag = CBEAGAbstentionHead(d_eff, use_triton_kernels=triton_eff)
 
         # Family-specific 1:1 organs (strictly F1..F5)
         self.family_organs = nn.ModuleDict()
         if self.family_id == "F1":
-            self.family_organs["phdm_ttt"] = PHDMTTTMemory(d_eff, n_heads=cfg.n_heads)
+            self.family_organs["phdm_ttt"] = PHDMTTTMemory(
+                d_eff, n_heads=cfg.n_heads, use_triton_kernels=triton_eff
+            )
             self.family_organs["sd_huber_mac"] = SDHuberMAC(d_eff)
             self.family_organs["ps_diff_mac"] = PSDiffMAC(d_eff, n_heads=cfg.n_heads)
         elif self.family_id == "F2":
-            self.family_organs["ch_holonic"] = CHHolonicRealHermitian(d_eff)
+            self.family_organs["ch_holonic"] = CHHolonicRealHermitian(
+                d_eff, allow_odd_tail=allow_odd_eff
+            )
             self.family_organs["csc_loop"] = KMFPRContractiveLoop(
                 d_eff, n_steps=cfg.loop_steps, mode="csc_loop"
             )
@@ -4968,15 +6499,25 @@ class V15Wave3ArchitectureSuite(nn.Module):
             )
             self.family_organs["sac_dca"] = SACDCAGate(d_eff)
         elif self.family_id == "F4":
-            self.family_organs["opti_loto"] = OPTILOTORouter(d_eff, n_tools=cfg.n_tools)
+            self.family_organs["opti_loto"] = OPTILOTORouter(
+                d_eff, n_tools=cfg.n_tools, use_triton_kernels=triton_eff
+            )
             self.family_organs["km_fpr"] = KMFPRContractiveLoop(
                 d_eff, n_steps=cfg.loop_steps, mode="km_fpr"
             )
         elif self.family_id == "F5":
-            self.family_organs["cat_tabm"] = CATTabMEncoder(d_eff, d_eff)
-            self.family_organs["phdm_ttt"] = PHDMTTTMemory(d_eff, n_heads=cfg.n_heads)
-            self.family_organs["opti_loto"] = OPTILOTORouter(d_eff, n_tools=cfg.n_tools)
-            self.family_organs["dual_trie"] = DualTRIEWoodburyEstimator(d_eff)
+            self.family_organs["cat_tabm"] = CATTabMEncoder(
+                d_eff, d_eff, use_triton_kernels=triton_eff
+            )
+            self.family_organs["phdm_ttt"] = PHDMTTTMemory(
+                d_eff, n_heads=cfg.n_heads, use_triton_kernels=triton_eff
+            )
+            self.family_organs["opti_loto"] = OPTILOTORouter(
+                d_eff, n_tools=cfg.n_tools, use_triton_kernels=triton_eff
+            )
+            self.family_organs["dual_trie"] = DualTRIEWoodburyEstimator(
+                d_eff, use_triton_kernels=triton_eff
+            )
 
         # Top-level Single-Zero trunk parallel to sub-organ bridges => 0 FM-5 deadlock!
         self.suite_in = nn.Linear(d_eff, d_eff, bias=False, dtype=torch.float32)
@@ -5051,8 +6592,13 @@ class V15Wave3ArchitectureSuite(nn.Module):
         self.last_device_fault_mask = (
             combined_fault.detach() if combined_fault is not None else None
         )
+        if h.numel() == 0:
+            param_touch = sum((p.sum() * 0.0 for p in self.parameters()), h.new_zeros(()))
+            out_empty = h * 1.0 + param_touch.to(dtype=orig_dtype)
+            return attach_strict_ieee_fp32_backward_guard(out_empty)
 
-        h_clean = h.to(dtype=torch.float64)
+        dt_suite = _compute_dtype_for_organ(h, use_cuda_fp32=self.use_triton_kernels)
+        h_clean = h.to(dtype=dt_suite)
         if valid_era is not None:
             h_clean = torch.where(valid_era, h_clean, torch.zeros_like(h_clean))
         if valid_p is not None:
@@ -5131,25 +6677,27 @@ class V15Wave3ArchitectureSuite(nn.Module):
 
         # Parallel suite Single-Zero trunk bridge (guarantees live step-0 dL/d(self.w_out)!)
         trunk_feat = self.st_perinorm.trust_project(
-            F.silu(F.linear(h_clean, self.suite_in.weight.to(dtype=torch.float64)))
-        ).to(dtype=torch.float64)
-        suite_delta = F.linear(trunk_feat, self.w_out.weight.to(dtype=torch.float64))
-        total_delta = (cur.to(dtype=torch.float64) - h_clean) + suite_delta
+            F.silu(F.linear(h_clean, self.suite_in.weight.to(dtype=dt_suite)))
+        ).to(dtype=dt_suite)
+        suite_delta = F.linear(trunk_feat, self.w_out.weight.to(dtype=dt_suite))
+        total_delta = (cur.to(dtype=dt_suite) - h_clean) + suite_delta
 
         if self.family_id == "F2":
-            out64 = f2_pairwise_so2_retract_residual(h_clean, total_delta)
+            out_c = f2_pairwise_so2_retract_residual(
+                h_clean, total_delta, allow_odd_tail=self.allow_odd_f2
+            ).to(dtype=dt_suite)
         else:
-            out64 = h_clean + total_delta
+            out_c = h_clean + total_delta
 
         if valid_era is not None:
-            out64 = torch.where(valid_era, out64, torch.zeros_like(out64))
+            out_c = torch.where(valid_era, out_c, torch.zeros_like(out_c))
         if valid_p is not None:
             v_view = valid_p.view(n_lead, *([1] * (h.ndim - 1)))
-            out64 = torch.where(v_view, out64, torch.zeros_like(out64))
+            out_c = torch.where(v_view, out_c, torch.zeros_like(out_c))
         if combined_fault is not None and h.device.type != "cpu":
             # Non-CPU fail-closed poison (0 host syncs): illegal Chimera FM-8 or OOR EraTag
             # can never silently masquerade as PAD=-1 zero or valid active output on GPU/meta.
             any_fault = combined_fault.any()
-            out64 = torch.where(any_fault, torch.full_like(out64, float("nan")), out64)
+            out_c = torch.where(any_fault, torch.full_like(out_c, float("nan")), out_c)
 
-        return attach_strict_ieee_fp32_backward_guard(out64.to(dtype=orig_dtype))
+        return attach_strict_ieee_fp32_backward_guard(out_c.to(dtype=orig_dtype))

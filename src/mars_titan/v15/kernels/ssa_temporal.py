@@ -19,8 +19,8 @@ Implements the dual-clock multi-horizon temporal sparse attention architecture (
 
 from __future__ import annotations
 
-import bisect
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from mars_titan.v15.kernels.exact_numerics import compensated_add_torch, softcap_fp64_torch
+from mars_titan.v15.kernels.exact_numerics import softcap_fp64_torch
 
 
 @dataclass
@@ -44,6 +44,8 @@ class TemporalSSATrace:
     tree_levels: int = 0
     branch_a_max_nodes_per_query: int = 0
     branch_a_total_scored_nodes: int = 0
+    leaf_exists_mask: torch.Tensor | None = None  # [N_leaves] bool (True for real leaves)
+    branch_a_scored_nodes_per_query: torch.Tensor | None = None  # [B, T] int64 (zero-sync exact)
 
 
 def _radix4_causal_frontier_gids(
@@ -97,6 +99,516 @@ def _radix4_causal_frontier_gids(
     return gids
 
 
+def _cpu_ndarray_view_zero_sync(t: torch.Tensor) -> np.ndarray | None:
+    """Return a zero-sync NumPy view of a strided CPU tensor (``0`` ATen host-sync dispatches).
+
+    Returns ``None`` on ``cuda``, ``meta``, ``FakeTensor``, tensor subclasses, or functorch
+    wrappers so callers execute pure device-side zero-sync tensor arithmetic there.
+    """
+    if type(t) is not torch.Tensor or t.device.type != "cpu":
+        return None
+    if (
+        t.layout != torch.strided
+        or t.is_conj()
+        or t.is_neg()
+        or bool(torch._C._functorch.is_functorch_wrapped_tensor(t))
+    ):
+        return None
+    try:
+        t_det = t.detach()
+        t_src = t_det if t_det.is_contiguous() else t_det.contiguous()
+        return np.asarray(t_src)
+    except (RuntimeError, TypeError, ValueError):
+        return None
+
+
+_FRONTIER_LUT_CACHE: OrderedDict[
+    tuple[int, tuple[int, ...], int, str],
+    tuple[torch.Tensor, torch.Tensor, int],
+] = OrderedDict()
+_FRONTIER_LUT_CACHE_MAX: int = 128
+
+
+def _is_fake_tensor(t: torch.Tensor) -> bool:
+    """Return True iff ``t`` is a PyTorch ``FakeTensor`` (never cache or pin)."""
+    try:
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        return isinstance(t, FakeTensor)
+    except Exception:
+        return False
+
+
+def _get_frontier_lut_cached(
+    n_leaves_total: int,
+    level_offsets: tuple[int, ...],
+    eff_blk_span: int,
+    device: torch.device,
+    *,
+    is_fake: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+    """Build or retrieve cached static radix-4 frontier LUT ``(lut [N+1, F], lens [N+1], F)``.
+
+    - On ``meta``: allocates directly on ``meta`` with **0 CPU tensors** materialized.
+    - On ``cuda``: caches per ``(n_leaves_total, level_offsets, eff_blk_span, device)`` using
+      pinned ``non_blocking=True`` H2D transfer on miss (`0` H2D copies on steady-state hit).
+    - Under ``FakeTensorMode``: bypasses the global cache so fake and real tensors never mix.
+    """
+    if device.type == "meta":
+        max_f = 0
+        for h in range(n_leaves_total + 1):
+            g_len = len(_radix4_causal_frontier_gids(h, level_offsets, block_size=eff_blk_span))
+            if g_len > max_f:
+                max_f = g_len
+        if max_f == 0:
+            return None, None, 0
+        lut_meta = torch.empty((n_leaves_total + 1, max_f), dtype=torch.int64, device=device)
+        len_meta = torch.empty((n_leaves_total + 1,), dtype=torch.int64, device=device)
+        return lut_meta, len_meta, max_f
+
+    cache_key = (int(n_leaves_total), level_offsets, int(eff_blk_span), str(device))
+    if not is_fake:
+        cached = _FRONTIER_LUT_CACHE.get(cache_key)
+        if cached is not None:
+            _FRONTIER_LUT_CACHE.move_to_end(cache_key)
+            return cached
+
+    gids_rows = [
+        _radix4_causal_frontier_gids(h, level_offsets, block_size=eff_blk_span)
+        for h in range(n_leaves_total + 1)
+    ]
+    max_f = max((len(g) for g in gids_rows), default=0)
+    if max_f == 0:
+        return None, None, 0
+    lut_np = np.full((n_leaves_total + 1, max_f), -1, dtype=np.int64)
+    len_np = np.zeros((n_leaves_total + 1,), dtype=np.int64)
+    for h, g in enumerate(gids_rows):
+        n_g = len(g)
+        len_np[h] = n_g
+        if n_g:
+            lut_np[h, :n_g] = g
+
+    if device.type == "cuda" and (not is_fake) and (not _is_cuda_stream_capturing(device)):
+        lut_dev = torch.from_numpy(lut_np).pin_memory().to(device=device, non_blocking=True)
+        len_dev = torch.from_numpy(len_np).pin_memory().to(device=device, non_blocking=True)
+    elif device.type == "cuda" and (not is_fake):
+        lut_dev = torch.from_numpy(lut_np).to(device=device, non_blocking=True)
+        len_dev = torch.from_numpy(len_np).to(device=device, non_blocking=True)
+    else:
+        lut_dev = torch.from_numpy(lut_np).to(device=device)
+        len_dev = torch.from_numpy(len_np).to(device=device)
+
+    if not is_fake:
+        _FRONTIER_LUT_CACHE[cache_key] = (lut_dev, len_dev, max_f)
+        while len(_FRONTIER_LUT_CACHE) > _FRONTIER_LUT_CACHE_MAX:
+            _FRONTIER_LUT_CACHE.popitem(last=False)
+    return lut_dev, len_dev, max_f
+
+
+def _two_sum_torch(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Branchless Knuth ``TwoSum`` error-free transformation in ``FP64``."""
+    s = a + b
+    bb = s - a
+    e = (a - (s - bb)) + (b - bb)
+    return s, e
+
+
+def _three_limb_add_safe_torch(
+    hi: torch.Tensor,
+    md: torch.Tensor,
+    lo: torch.Tensor,
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-sync Priest/Shewchuk 3-limb ``FP64`` expansion update (159-bit, non-finite safe)."""
+    both_fin = torch.isfinite(hi) & torch.isfinite(x)
+    z = torch.zeros_like(hi)
+    hi_f = torch.where(both_fin, hi, z)
+    md_f = torch.where(both_fin, md, z)
+    lo_f = torch.where(both_fin, lo, z)
+    x_f = torch.where(both_fin, x, z)
+
+    s1, e1 = _two_sum_torch(hi_f, x_f)
+    s2, e2 = _two_sum_torch(md_f, e1)
+    s3 = lo_f + e2
+    t2, t3 = _two_sum_torch(s2, s3)
+    r1, r2_in = _two_sum_torch(s1, t2)
+    r2, r3 = _two_sum_torch(r2_in, t3)
+
+    hi_new = torch.where(both_fin, r1, hi + x)
+    ok_exp = both_fin & torch.isfinite(hi_new)
+    return hi_new, torch.where(ok_exp, r2, z), torch.where(ok_exp, r3, z)
+
+
+class _ActiveNonFiniteVBridgeFn(torch.autograd.Function):
+    """Route active non-finite ``V`` forward values AND backward gradients without masked bleed."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        pv_blk64: torch.Tensor,
+        v_blk64: torch.Tensor,
+        nonfin_fill: torch.Tensor,
+        q_any_nonfin: torch.Tensor,
+        key_active: torch.Tensor,
+        v_fin_mask: torch.Tensor,
+        is_gathered: bool,
+    ) -> torch.Tensor:
+        return torch.where(q_any_nonfin, nonfin_fill, pv_blk64)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        _, _, _, q_any_nonfin, key_active, v_fin_mask, is_gathered = inputs
+        ctx.save_for_backward(q_any_nonfin, key_active, v_fin_mask)
+        ctx.is_gathered = bool(is_gathered)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None, None]:
+        q_any_nonfin, key_active, v_fin_mask = ctx.saved_tensors
+        grad_pv: torch.Tensor | None = None
+        grad_v: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            grad_pv = torch.where(q_any_nonfin, torch.zeros_like(grad_out), grad_out)
+        if ctx.needs_input_grad[1]:
+            g_hit = q_any_nonfin & ((grad_out != 0.0) | torch.isnan(grad_out))
+            if ctx.is_gathered:
+                v_hit = key_active.unsqueeze(-1) & g_hit.unsqueeze(-2) & (~v_fin_mask)
+            else:
+                v_hit = (
+                    torch.matmul(
+                        key_active.transpose(-1, -2).to(torch.float32),
+                        g_hit.to(torch.float32),
+                    )
+                    > 0.0
+                ) & (~v_fin_mask)
+            nan_v = torch.full(
+                v_fin_mask.shape,
+                float("nan"),
+                dtype=grad_out.dtype,
+                device=grad_out.device,
+            )
+            grad_v = torch.where(v_hit, nan_v, torch.zeros_like(nan_v))
+        return grad_pv, grad_v, None, None, None, None, None
+
+
+_NONCPU_FREXP_N_BANDS: int = 12
+
+
+def _split_v_fixed_frexp_bands(v_blk_clean: torch.Tensor) -> torch.Tensor:
+    """Partition finite ``v_blk_clean`` pointwise into 12 fixed 24-bit IEEE-754 exponent bands.
+
+    Band boundaries on ``exp`` from ``torch.frexp`` descend in exact 24-bit steps from
+    ``exp >= 120`` (band 0) through ``[-120, -96)`` (band 10) to ``exp < -120`` (band 11).
+    Zero cross-key ``amax()`` coupling guarantees literal ``0.000e+00`` masked-key & causal
+    invariance, while ``<= 24``-bit dynamic span per band retains ``>= 29`` exact ``FP64``
+    significand bits under catastrophic intra-tile cancellation in a single packed ``FP64`` matmul.
+    """
+    _, exp_v = torch.frexp(v_blk_clean)
+    band_idx = torch.clamp(
+        torch.div(143 - exp_v, 24, rounding_mode="floor"),
+        min=0,
+        max=_NONCPU_FREXP_N_BANDS - 1,
+    )
+    bands = torch.arange(_NONCPU_FREXP_N_BANDS, dtype=band_idx.dtype, device=v_blk_clean.device)
+    band_mask = band_idx.unsqueeze(-2) == bands.unsqueeze(-1)
+    v_exp = v_blk_clean.unsqueeze(-2)
+    z_exp = torch.zeros_like(v_exp)
+    return torch.where(band_mask, v_exp, z_exp).reshape(
+        *v_blk_clean.shape[:-1], _NONCPU_FREXP_N_BANDS * int(v_blk_clean.shape[-1])
+    )
+
+
+def _dyadic_decompose_f64_qkv_pointwise_for_fp32_k1(
+    q_h: torch.Tensor,
+    k_g: torch.Tensor,
+    v_g: torch.Tensor,
+    w_v_weight: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Zero-sync strictly causal & batch-independent per-token Q/K guard + 2-limb V K1 staging.
+
+    - Never reduces ``amax`` over ``B``, ``H``, or ``T``!
+    - Per-token ``Q``/``K`` overflow guard (strictly ``dim=-1, keepdim=True``): exact ``1.0``
+      wherever ``||q_t||_inf <= 2^50`` or ``||k_s||_inf <= 2^50`` (``0.000e+00`` identity on all
+      normal tokens), and detached power-of-2 ``2^(24 - exp)`` wherever ``> 2^50`` so extreme
+      finite ``FP32`` inputs (e.g. ``x[t]=2e38`` with default non-zero ``W_q, W_k``) never
+      overflow ``q_h.to(fp32)`` or ``tl.dot(q, k^T)`` to ``±inf`` / ``NaN``.
+    - Static weight-only power-of-2 pre-scale derived strictly from ``w_v_weight`` (exact ``1.0``
+      whenever ``||W_v||_inf_row in [2^-20, 2^10)``), followed by a **pointwise per-element**
+      disjoint split of ``v_w`` into ``v_lo`` (``|v_w| < 2^80``) and ``v_hi`` (``|v_w| >= 2^80``,
+      scaled by ``2^-110``). Guarantees literal ``0.000e+00`` future-token & cross-batch
+      invariance while keeping ``Pass-11B`` and ``x=2e38`` exact finite!
+    """
+    dev = q_h.device
+    with torch.no_grad():
+        one_f64 = torch.ones((), dtype=torch.float64, device=dev)
+        if w_v_weight is not None and w_v_weight.numel() > 0:
+            zero_i = torch.zeros((), dtype=torch.int32, device=dev)
+            row_l1 = (
+                w_v_weight.detach().to(device=dev, dtype=torch.float64).abs().sum(dim=-1).amax()
+            )
+            w_fin = torch.isfinite(row_l1) & (row_l1 > 0.0)
+            _, w_exp_raw = torch.frexp(torch.where(w_fin, row_l1, torch.zeros_like(row_l1)))
+            w_exp = torch.where(w_fin, w_exp_raw, zero_i)
+            w_shift_hi = torch.clamp(w_exp - 10, min=0)
+            w_shift_lo = torch.clamp(w_exp + 20, max=0)
+            w_shift = torch.clamp(w_shift_hi + w_shift_lo, min=-1000, max=1000)
+            inv_s_w = torch.ldexp(one_f64, -w_shift)
+            scale_w = torch.ldexp(one_f64, w_shift)
+        else:
+            inv_s_w = one_f64
+            scale_w = one_f64
+
+        q_det = q_h.detach()
+        q_abs_max = torch.amax(
+            torch.where(torch.isfinite(q_det), q_det.abs(), torch.zeros_like(q_det)),
+            dim=-1,
+            keepdim=True,
+        )
+        _, q_exp_raw = torch.frexp(q_abs_max)
+        q_shift = torch.where(
+            q_abs_max > (2.0**50),
+            torch.clamp(24 - q_exp_raw, min=-1020, max=0),
+            torch.zeros_like(q_exp_raw),
+        )
+        inv_sq = torch.ldexp(torch.ones_like(q_abs_max), q_shift)
+
+        k_det = k_g.detach()
+        k_abs_max = torch.amax(
+            torch.where(torch.isfinite(k_det), k_det.abs(), torch.zeros_like(k_det)),
+            dim=-1,
+            keepdim=True,
+        )
+        _, k_exp_raw = torch.frexp(k_abs_max)
+        k_shift = torch.where(
+            k_abs_max > (2.0**50),
+            torch.clamp(24 - k_exp_raw, min=-1020, max=0),
+            torch.zeros_like(k_exp_raw),
+        )
+        inv_sk = torch.ldexp(torch.ones_like(k_abs_max), k_shift)
+
+    q_f32 = (q_h * inv_sq).to(torch.float32)
+    k_f32 = (k_g * inv_sk).to(torch.float32)
+    v_w = v_g * inv_s_w
+    is_hi = torch.isfinite(v_w) & (v_w.abs() >= (2.0**80))
+    z_v = torch.zeros_like(v_w)
+    v_lo32 = torch.where(is_hi, z_v, v_w).to(torch.float32)
+    v_hi32 = (torch.where(is_hi, v_w, z_v) * (2.0**-110)).to(torch.float32)
+    return q_f32, k_f32, v_lo32, v_hi32, inv_sq, inv_sk, scale_w, is_hi
+
+
+class _DyadicFusedK1Fn(torch.autograd.Function):
+    """Strictly causal pointwise 2-limb V + disjoint-limb grad_out FP64<->FP32 K1 bridge.
+
+    - Forward runs ``fused_causal_tssa_fp32`` ONCE on ``[2*B]`` with per-token ``Q``/``K``
+      overflow protection (exact ``1.0`` for ``<= 2^50``) and pointwise 2-limb ``V``.
+    - Backward splits ``grad_out`` strictly pointwise into disjoint power-of-2 limbs covering
+      100% of ``FP32`` (``[2^-170, 2^170)`` with ZERO ``amax()`` across ``B``/``H``/``T``) plus
+      extreme ``FP64`` tails (``< 2^-170`` and ``>= 2^170``), running ``torch.autograd.grad`` on
+      the saved forward graph without recomputing forward and accumulating ``(dq, dk, dv)`` in
+      exact ``FP64`` with ``0`` host syncs.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q_h: torch.Tensor,
+        k_g: torch.Tensor,
+        v_g: torch.Tensor,
+        t_valid: torch.Tensor,
+        w_v_weight_det: torch.Tensor | None,
+        softcap: float,
+        window_size: int | None,
+        capturing: bool,
+    ) -> torch.Tensor:
+        from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
+
+        q_f32, k_f32, v_lo32, v_hi32, inv_sq, inv_sk, scale_w, is_hi = (
+            _dyadic_decompose_f64_qkv_pointwise_for_fp32_k1(
+                q_h, k_g, v_g, w_v_weight=w_v_weight_det
+            )
+        )
+        bsz = int(q_h.shape[0])
+        q_cat = torch.cat([q_f32, q_f32], dim=0).detach()
+        k_cat = torch.cat([k_f32, k_f32], dim=0).detach()
+        v_cat = torch.cat([v_lo32, v_hi32], dim=0).detach()
+        t_valid_cat = torch.cat([t_valid, t_valid], dim=0)
+        need_q, need_k, need_v = (
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            bool(ctx.needs_input_grad[2]),
+        )
+        if need_q or need_k or need_v:
+            q_leaf = q_cat.requires_grad_(need_q)
+            k_leaf = k_cat.requires_grad_(need_k)
+            v_leaf = v_cat.requires_grad_(need_v)
+            with torch.enable_grad():
+                o_cat = fused_causal_tssa_fp32(
+                    q_leaf,
+                    k_leaf,
+                    v_leaf,
+                    valid_mask=t_valid_cat,
+                    temperature=1.0,
+                    softcap=softcap,
+                    window_size=window_size,
+                    check_finite=False,
+                    assume_finite_inputs=capturing,
+                )
+                if isinstance(o_cat, tuple):
+                    o_cat = o_cat[0]
+            ctx.fwd_graph = (o_cat, q_leaf, k_leaf, v_leaf)
+        else:
+            o_cat = fused_causal_tssa_fp32(
+                q_cat,
+                k_cat,
+                v_cat,
+                valid_mask=t_valid_cat,
+                temperature=1.0,
+                softcap=softcap,
+                window_size=window_size,
+                check_finite=False,
+                assume_finite_inputs=capturing,
+            )
+            if isinstance(o_cat, tuple):
+                o_cat = o_cat[0]
+            ctx.fwd_graph = None
+        ctx.save_for_backward(inv_sq, inv_sk, scale_w, is_hi)
+        ctx.bsz = bsz
+        ctx.q_dtype = q_h.dtype
+        ctx.k_dtype = k_g.dtype
+        ctx.v_dtype = v_g.dtype
+        o_det = o_cat.detach()
+        o_lo = o_det[:bsz].to(torch.float64)
+        o_hi = o_det[bsz:].to(torch.float64)
+        return (o_lo + o_hi * (2.0**110)) * scale_w
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_out: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]:
+        fwd_graph = ctx.fwd_graph
+        if fwd_graph is None:
+            return None, None, None, None, None, None, None, None
+        o_cat, q_leaf, k_leaf, v_leaf = fwd_graph
+        inv_sq, inv_sk, scale_w, is_hi = ctx.saved_tensors
+        bsz = ctx.bsz
+        need_q, need_k, need_v = (
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            bool(ctx.needs_input_grad[2]),
+        )
+        active_leaves: list[torch.Tensor] = []
+        if need_q:
+            active_leaves.append(q_leaf)
+        if need_k:
+            active_leaves.append(k_leaf)
+        if need_v:
+            active_leaves.append(v_leaf)
+
+        g64 = grad_out.to(torch.float64)
+        g_fin = torch.isfinite(g64)
+        g_abs = torch.where(g_fin, g64.abs(), torch.zeros_like(g64))
+        z_g = torch.zeros_like(g64)
+
+        # Strictly pointwise disjoint limbs across [2^-170, 2^170) (ZERO cross-B/H/T amax!)
+        # + per-batch isolated FP64 tail limbs for < 2^-170 and >= 2^170 (0 host syncs).
+        m_tiny = g_fin & (g_abs > 0.0) & (g_abs < (2.0**-170))
+        m_b1 = g_fin & (g_abs >= (2.0**-170)) & (g_abs < (2.0**-30))
+        m_b2 = (~g_fin) | ((g_abs >= (2.0**-30)) & (g_abs < (2.0**50)))
+        m_b3 = g_fin & (g_abs >= (2.0**50)) & (g_abs < (2.0**170))
+        m_huge = g_fin & (g_abs >= (2.0**170))
+
+        g_b1_32 = (torch.where(m_b1, g64, z_g) * (2.0**70)).to(torch.float32)
+        g_b2_32 = torch.where(g_fin, torch.where(m_b2, g64, z_g) * (2.0**-10), g64).to(
+            torch.float32
+        )
+        g_b3_32 = (torch.where(m_b3, g64, z_g) * (2.0**-130)).to(torch.float32)
+
+        g_huge = torch.where(m_huge, g64, z_g)
+        h_max = torch.amax(g_huge.abs(), dim=(1, 2, 3), keepdim=True)
+        _, h_exp_raw = torch.frexp(h_max)
+        h_exp = torch.clamp(
+            torch.where(h_max > 0.0, h_exp_raw, torch.zeros_like(h_exp_raw)), min=0, max=1020
+        )
+        one_h = torch.ones_like(h_max)
+        s_huge = torch.ldexp(one_h, h_exp)
+        g_huge_32 = (g_huge * torch.ldexp(one_h, -h_exp)).to(torch.float32)
+
+        g_tiny = torch.where(m_tiny, g64, z_g)
+        t_max = torch.amax(g_tiny.abs(), dim=(1, 2, 3), keepdim=True)
+        _, t_exp_raw = torch.frexp(t_max)
+        t_exp = torch.clamp(
+            torch.where(t_max > 0.0, t_exp_raw, torch.zeros_like(t_exp_raw)), min=-1020, max=0
+        )
+        one_t = torch.ones_like(t_max)
+        s_tiny = torch.ldexp(one_t, t_exp)
+        g_tiny_32 = (g_tiny * torch.ldexp(one_t, -t_exp)).to(torch.float32)
+
+        limbs: tuple[tuple[torch.Tensor, float | torch.Tensor], ...] = (
+            (g_b1_32, 2.0**-70),
+            (g_b2_32, 2.0**10),
+            (g_b3_32, 2.0**130),
+            (g_huge_32, s_huge),
+            (g_tiny_32, s_tiny),
+        )
+        acc_q: torch.Tensor | None = None
+        acc_k: torch.Tensor | None = None
+        acc_v: torch.Tensor | None = None
+
+        for g_limb32, s_limb in limbs:
+            g_cat = torch.cat([g_limb32, g_limb32], dim=0)
+            grads = torch.autograd.grad(
+                o_cat, active_leaves, grad_outputs=g_cat, retain_graph=True, allow_unused=False
+            )
+            idx = 0
+            if need_q:
+                dq_cat = grads[idx]
+                idx += 1
+                dq_lo = dq_cat[:bsz].to(torch.float64)
+                dq_hi = dq_cat[bsz:].to(torch.float64)
+                dq_l = ((dq_lo + dq_hi * (2.0**110)) * scale_w) * s_limb
+                acc_q = dq_l if acc_q is None else (acc_q + dq_l)
+            if need_k:
+                dk_cat = grads[idx]
+                idx += 1
+                dk_lo = dk_cat[:bsz].to(torch.float64)
+                dk_hi = dk_cat[bsz:].to(torch.float64)
+                dk_l = ((dk_lo + dk_hi * (2.0**110)) * scale_w) * s_limb
+                acc_k = dk_l if acc_k is None else (acc_k + dk_l)
+            if need_v:
+                dv_cat = grads[idx]
+                dv_lo = dv_cat[:bsz].to(torch.float64)
+                dv_hi = dv_cat[bsz:].to(torch.float64)
+                # inv_s_w * scale_w == 1.0 and 2^-110 * 2^110 == 1.0 cancel identically!
+                dv_l = torch.where(is_hi, dv_hi, dv_lo) * s_limb
+                acc_v = dv_l if acc_v is None else (acc_v + dv_l)
+
+        grad_q = (acc_q * inv_sq).to(ctx.q_dtype) if acc_q is not None else None
+        grad_k = (acc_k * inv_sk).to(ctx.k_dtype) if acc_k is not None else None
+        grad_v = acc_v.to(ctx.v_dtype) if acc_v is not None else None
+        return grad_q, grad_k, grad_v, None, None, None, None, None
+
+
 def _compute_hi_leaves_nlogn(
     leaf_end_b: torch.Tensor,
     leaf_val_b: torch.Tensor,
@@ -104,19 +616,27 @@ def _compute_hi_leaves_nlogn(
 ) -> torch.Tensor:
     """Compute ``hi[t] = max{j + 1 : leaf_val[j] and leaf_end[j] <= dec_b[t]}`` in ``O(T log N)``.
 
-    Uses sorting + prefix-max over valid leaf end timestamps followed by vectorized
-    ``torch.searchsorted`` — eliminating ``O(T^2 / block_size)`` query-by-leaf comparison while
-    remaining exact even for non-monotonic availability timestamps.
+    Uses zero-sync sorting + prefix-max over valid leaf end timestamps followed by vectorized
+    ``torch.searchsorted`` — eliminating ``O(T^2 / block_size)`` query-by-leaf comparison and
+    ``torch.nonzero`` syncs while remaining exact even for non-monotonic availability timestamps.
     """
-    valid_idx = torch.nonzero(leaf_val_b, as_tuple=False).squeeze(-1)
-    if valid_idx.numel() == 0:
+    n_l = int(leaf_end_b.shape[0])
+    seq_len = int(dec_b.shape[0])
+    if n_l == 0 or seq_len == 0:
         return torch.zeros_like(dec_b, dtype=torch.int64)
-    v_ends = leaf_end_b[valid_idx]
-    order = torch.argsort(v_ends, stable=True)
-    sorted_ends = v_ends[order]
-    sorted_jp1 = valid_idx[order] + 1
+    device = dec_b.device
+    jp1 = torch.where(
+        leaf_val_b,
+        torch.arange(1, n_l + 1, dtype=torch.int64, device=device),
+        torch.zeros_like(leaf_end_b, dtype=torch.int64),
+    )
+    order = torch.argsort(leaf_end_b, stable=True)
+    sorted_ends = leaf_end_b[order]
+    sorted_jp1 = jp1[order]
     pref_max_jp1 = torch.cummax(sorted_jp1, dim=0).values
-    pos = torch.searchsorted(sorted_ends, dec_b, right=True) - 1
+    sorted_ends_c = (sorted_ends + (dec_b[0] * 0)).contiguous()
+    dec_b_c = (dec_b + (sorted_ends[0] * 0)).contiguous()
+    pos = torch.searchsorted(sorted_ends_c, dec_b_c, right=True) - 1
     has_any = pos >= 0
     safe_pos = torch.clamp(pos, min=0)
     return torch.where(has_any, pref_max_jp1[safe_pos], torch.zeros_like(dec_b, dtype=torch.int64))
@@ -130,66 +650,263 @@ def _compute_hi_leaves_joint_nlogn(
 ) -> torch.Tensor:
     """Exact joint frontier ``hi[q] = max({0} U {j+1 : val[j] & end[j]<=dec[q] & max_pos[j]<=q})``.
 
-    Runs in ``O((T + N_leaves) log N_leaves)`` with ZERO dependence on any future leaf
-    ``leaf_max_pos[j] > q`` (Pass 8B #5):
-    - Fast path: when valid ``leaf_end`` and ``leaf_max_pos`` are both non-decreasing, the
-      joint prefix equals ``min(hi_ts, hi_pos)`` via vectorized ``searchsorted``.
-    - General path (non-monotonic availability timestamps): sweeps ``q = 0..T-1`` inserting
-      only leaves with ``leaf_max_pos[j] <= q`` into a coordinate-compressed Fenwick max tree
-      keyed by ``leaf_end[j]``.
+    Runs in ``O((T + N_leaves) log^2 N_leaves)`` pure vectorized tensor arithmetic (`0` host syncs,
+    `0` ``nonzero``, `meta` & ``CUDAGraph`` safe) with ZERO dependence on any future leaf
+    ``leaf_max_pos[j] > q`` via dyadic prefix decomposition over ``max_pos``-sorted leaves and
+    coordinate-compressed 1D ``torch.searchsorted`` queries.
     """
     seq_len = int(dec_b.shape[0])
+    n_l = int(leaf_end_b.shape[0])
     device = dec_b.device
-    valid_idx = torch.nonzero(leaf_val_b, as_tuple=False).squeeze(-1)
-    if valid_idx.numel() == 0:
+    if n_l == 0 or seq_len == 0:
         return torch.zeros(seq_len, dtype=torch.int64, device=device)
 
-    v_ends = leaf_end_b[valid_idx]
-    v_mps = leaf_max_pos_b[valid_idx]
-    is_mono_end = valid_idx.numel() <= 1 or bool((v_ends[1:] >= v_ends[:-1]).all().item())
-    is_mono_mp = valid_idx.numel() <= 1 or bool((v_mps[1:] >= v_mps[:-1]).all().item())
-    if is_mono_end and is_mono_mp:
-        q_pos_all = torch.arange(seq_len, dtype=torch.int64, device=device)
-        hi_ts = _compute_hi_leaves_nlogn(leaf_end_b, leaf_val_b, dec_b)
-        hi_pos = _compute_hi_leaves_nlogn(leaf_max_pos_b, leaf_val_b, q_pos_all)
-        return torch.minimum(hi_ts, hi_pos)
-
-    # Exact O((T + N_leaves) log N_leaves) Fenwick max tree over valid leaves with max_pos <= q.
-    triples = sorted(
-        zip(
-            v_mps.tolist(),
-            v_ends.tolist(),
-            (valid_idx + 1).tolist(),
-            strict=True,
-        ),
-        key=lambda row: row[0],
+    jp1 = torch.where(
+        leaf_val_b,
+        torch.arange(1, n_l + 1, dtype=torch.int64, device=device),
+        torch.zeros(n_l, dtype=torch.int64, device=device),
     )
-    uniq_ends = sorted({row[1] for row in triples})
-    u_len = len(uniq_ends)
-    bit = [0] * (u_len + 1)
-    dec_list = dec_b.tolist()
-    hi_out = [0] * seq_len
-    n_v = len(triples)
-    p = 0
-    for q in range(seq_len):
-        while p < n_v and triples[p][0] <= q:
-            r = bisect.bisect_right(uniq_ends, triples[p][1])
-            val = triples[p][2]
-            idx = r
-            while idx <= u_len:
-                if val > bit[idx]:
-                    bit[idx] = val
-                idx += idx & -idx
-            p += 1
-        r_q = bisect.bisect_right(uniq_ends, dec_list[q])
-        best = 0
-        idx = r_q
-        while idx > 0:
-            if bit[idx] > best:
-                best = bit[idx]
-            idx -= idx & -idx
-        hi_out[q] = best
-    return torch.tensor(hi_out, dtype=torch.int64, device=device)
+    mp_order = torch.argsort(leaf_max_pos_b, stable=True)
+    mp_sorted = leaf_max_pos_b[mp_order]
+    end_by_mp = leaf_end_b[mp_order]
+    jp1_by_mp = jp1[mp_order]
+
+    q_pos = (
+        torch.arange(seq_len, dtype=torch.int64, device=device) + (mp_sorted[0] * 0)
+    ).contiguous()
+    k_q = torch.searchsorted(mp_sorted.contiguous(), q_pos, right=True)
+
+    ends_sorted = torch.sort(end_by_mp).values
+    r_end = torch.searchsorted(ends_sorted.contiguous(), end_by_mp.contiguous(), right=False)
+    ends_sorted_d = (ends_sorted + (dec_b[0] * 0)).contiguous()
+    dec_b_d = (dec_b + (ends_sorted[0] * 0)).contiguous()
+    r_dec = torch.searchsorted(ends_sorted_d, dec_b_d, right=True) - 1
+
+    n_bits = (n_l - 1).bit_length()
+    p_pow2 = 1 << n_bits
+    pad_n = p_pow2 - n_l
+    if pad_n > 0:
+        r_end_pad = torch.cat([r_end, torch.zeros(pad_n, dtype=torch.int64, device=device)], dim=0)
+        jp1_pad = torch.cat(
+            [jp1_by_mp, torch.zeros(pad_n, dtype=torch.int64, device=device)], dim=0
+        )
+    else:
+        r_end_pad = r_end
+        jp1_pad = jp1_by_mp
+
+    stride = p_pow2 + 2
+    hi = torch.zeros(seq_len, dtype=torch.int64, device=device)
+    for ell in range(n_bits + 1):
+        blk_sz = 1 << ell
+        n_blks = p_pow2 // blk_sz
+        r_blk = r_end_pad.view(n_blks, blk_sz)
+        j_blk = jp1_pad.view(n_blks, blk_sz)
+        ord_b = torch.argsort(r_blk, dim=-1, stable=True)
+        s_r = torch.gather(r_blk, -1, ord_b)
+        s_j = torch.gather(j_blk, -1, ord_b)
+        pmax_j = torch.cummax(s_j, dim=-1).values
+
+        b_ids = torch.arange(n_blks, dtype=torch.int64, device=device).unsqueeze(1)
+        key_1d = (b_ids * stride + (s_r + 1)).reshape(-1)
+        pmax_flat = pmax_j.reshape(-1)
+
+        active_q = ((k_q >> ell) & 1) == 1
+        q_blk_idx = torch.where(active_q, (k_q >> ell) - 1, torch.zeros_like(k_q))
+        q_key = q_blk_idx * stride + (r_dec + 1)
+        key_1d_c = (key_1d + (q_key[0] * 0)).contiguous()
+        q_key_c = (q_key + (key_1d[0] * 0)).contiguous()
+        pos = torch.searchsorted(key_1d_c, q_key_c, right=True) - 1
+        blk_start = q_blk_idx * blk_sz
+        hit = active_q & (pos >= blk_start)
+        safe_pos = torch.clamp(pos, min=0, max=p_pow2 - 1)
+        hi = torch.where(hit, torch.maximum(hi, pmax_flat[safe_pos]), hi)
+    return hi
+
+
+def _build_session_leaf_layout_with_tok_map(
+    seq_len: int,
+    block_size: int,
+    session_ids: torch.Tensor,
+    token_valid: torch.Tensor,
+    final_block_complete: bool,
+) -> tuple[
+    int,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Partition **valid** tokens within session boundaries, returning token->(leaf, slot) maps.
+
+    Returns:
+        ``(n_leaves, leaf_tok_idx [B, N_l, blk], leaf_complete [B, N_l], leaf_exists [B, N_l],
+        leaf_next_sess_tok [B, N_l], leaf_last_tok [B, N_l], tok_leaf_id [B, T],
+        tok_slot_id [B, T])`` where unused/invalid entries carry ``-1``.
+    """
+    bsz = int(session_ids.shape[0])
+    device = session_ids.device
+    if seq_len <= 0:
+        return (
+            0,
+            torch.full((bsz, 0, 1), -1, dtype=torch.int64, device=device),
+            torch.zeros((bsz, 0), dtype=torch.bool, device=device),
+            torch.zeros((bsz, 0), dtype=torch.bool, device=device),
+            torch.full((bsz, 0), -1, dtype=torch.int64, device=device),
+            torch.full((bsz, 0), -1, dtype=torch.int64, device=device),
+            torch.full((bsz, 0), -1, dtype=torch.int64, device=device),
+            torch.full((bsz, 0), -1, dtype=torch.int64, device=device),
+        )
+    s_arr = _cpu_ndarray_view_zero_sync(session_ids)
+    v_arr = _cpu_ndarray_view_zero_sync(token_valid)
+    if s_arr is not None and v_arr is not None:
+        all_leaves: list[list[tuple[list[int], bool, int]]] = []
+        max_leaves = 1
+        max_leaf_len = 1
+        for b in range(bsz):
+            s_row = s_arr[b]
+            v_row = v_arr[b]
+            leaves_b: list[list[int]] = []
+            cur: list[int] = []
+            prev_s: int | None = None
+            for t_idx in range(seq_len):
+                if not bool(v_row[t_idx]):
+                    continue
+                s_val = int(s_row[t_idx])
+                if cur and (s_val != prev_s or len(cur) == block_size):
+                    leaves_b.append(cur)
+                    if len(cur) > max_leaf_len:
+                        max_leaf_len = len(cur)
+                    cur = []
+                cur.append(t_idx)
+                prev_s = s_val
+            if cur:
+                leaves_b.append(cur)
+                if len(cur) > max_leaf_len:
+                    max_leaf_len = len(cur)
+            n_lb = len(leaves_b)
+            typed_b: list[tuple[list[int], bool, int]] = []
+            for j, toks in enumerate(leaves_b):
+                is_full = len(toks) == block_size
+                has_next_leaf = j < n_lb - 1
+                is_comp = is_full or has_next_leaf or bool(final_block_complete)
+                next_sess_tok = (
+                    leaves_b[j + 1][0]
+                    if ((not is_full) and has_next_leaf and (not final_block_complete))
+                    else -1
+                )
+                typed_b.append((toks, is_comp, next_sess_tok))
+            all_leaves.append(typed_b)
+            if n_lb > max_leaves:
+                max_leaves = n_lb
+
+        tok_arr = np.full((bsz, max_leaves, max_leaf_len), -1, dtype=np.int64)
+        comp_arr = np.zeros((bsz, max_leaves), dtype=np.bool_)
+        exists_arr = np.zeros((bsz, max_leaves), dtype=np.bool_)
+        next_arr = np.full((bsz, max_leaves), -1, dtype=np.int64)
+        last_arr = np.full((bsz, max_leaves), -1, dtype=np.int64)
+        tok_leaf_arr = np.full((bsz, seq_len), -1, dtype=np.int64)
+        tok_slot_arr = np.full((bsz, seq_len), -1, dtype=np.int64)
+        for b, typed_b in enumerate(all_leaves):
+            for j, (toks, is_comp, next_tok) in enumerate(typed_b):
+                exists_arr[b, j] = True
+                comp_arr[b, j] = is_comp
+                next_arr[b, j] = next_tok
+                last_arr[b, j] = toks[-1]
+                tok_arr[b, j, : len(toks)] = toks
+                for slot_i, t_idx in enumerate(toks):
+                    tok_leaf_arr[b, t_idx] = j
+                    tok_slot_arr[b, t_idx] = slot_i
+
+        return (
+            max_leaves,
+            torch.from_numpy(tok_arr),
+            torch.from_numpy(comp_arr),
+            torch.from_numpy(exists_arr),
+            torch.from_numpy(next_arr),
+            torch.from_numpy(last_arr),
+            torch.from_numpy(tok_leaf_arr),
+            torch.from_numpy(tok_slot_arr),
+        )
+
+    # Pure device-side zero-sync & vmap-safe session packer (`cuda`, `meta`, `FakeTensor`, `vmap`):
+    max_leaves = int(seq_len)
+    max_leaf_len = min(int(block_size), int(seq_len))
+    t_arange = torch.arange(seq_len, dtype=torch.int64, device=device).unsqueeze(0).expand(bsz, -1)
+    pack_key = torch.where(token_valid, t_arange, torch.full_like(t_arange, seq_len))
+    pack_order = torch.argsort(pack_key, dim=1, stable=True)
+    n_val_b = token_valid.to(torch.int64).sum(dim=1, keepdim=True)
+    pos_k = torch.arange(seq_len, dtype=torch.int64, device=device).unsqueeze(0)
+    k_is_valid = pos_k < n_val_b
+    packed_tok = torch.where(k_is_valid, pack_order, torch.full_like(pack_order, -1))
+    packed_sess = torch.gather(session_ids, 1, pack_order)
+
+    if seq_len > 1:
+        is_new_run = torch.cat(
+            [
+                torch.ones((bsz, 1), dtype=torch.bool, device=device),
+                packed_sess[:, 1:] != packed_sess[:, :-1],
+            ],
+            dim=1,
+        )
+    else:
+        is_new_run = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
+    is_new_run = is_new_run & k_is_valid
+    run_start = torch.cummax(
+        torch.where(is_new_run, pos_k.expand(bsz, -1), torch.zeros_like(packed_sess)), dim=1
+    ).values
+    in_run = pos_k - run_start
+    is_new_leaf = k_is_valid & (is_new_run | ((in_run % block_size) == 0))
+    leaf_id = torch.cumsum(is_new_leaf.to(torch.int64), dim=1) - 1
+    slot_id = in_run % block_size
+    n_lb = is_new_leaf.to(torch.int64).sum(dim=1, keepdim=True)
+
+    sentinel_slot = max_leaves * max_leaf_len
+    flat_dest = torch.where(
+        k_is_valid,
+        leaf_id * max_leaf_len + slot_id,
+        torch.full_like(leaf_id, sentinel_slot),
+    )
+    tok_flat = torch.full((bsz, sentinel_slot + 1), -1, dtype=torch.int64, device=device).scatter(
+        1, flat_dest, packed_tok
+    )
+    leaf_tok_idx = tok_flat[:, :-1].view(bsz, max_leaves, max_leaf_len)
+
+    dest_orig = torch.where(k_is_valid, pack_order, torch.full_like(pack_order, seq_len))
+    tok_leaf_id = torch.full((bsz, seq_len + 1), -1, dtype=torch.int64, device=device).scatter(
+        1, dest_orig, leaf_id
+    )[:, :seq_len]
+    tok_slot_id = torch.full((bsz, seq_len + 1), -1, dtype=torch.int64, device=device).scatter(
+        1, dest_orig, slot_id
+    )[:, :seq_len]
+
+    j_grid = torch.arange(max_leaves, dtype=torch.int64, device=device).unsqueeze(0)
+    leaf_exists = j_grid < n_lb
+    leaf_lens = (leaf_tok_idx >= 0).to(torch.int64).sum(dim=-1)
+    is_full = leaf_lens == block_size
+    has_next_leaf = j_grid < (n_lb - 1)
+    leaf_complete = leaf_exists & (is_full | has_next_leaf | bool(final_block_complete))
+    leaf_last_tok = torch.where(
+        leaf_exists, torch.amax(leaf_tok_idx, dim=-1), torch.full_like(leaf_lens, -1)
+    )
+    next_first = torch.cat(
+        [leaf_tok_idx[:, 1:, 0], torch.full((bsz, 1), -1, dtype=torch.int64, device=device)],
+        dim=1,
+    )
+    need_next_sess = leaf_exists & (~is_full) & has_next_leaf & (not bool(final_block_complete))
+    leaf_next_sess_tok = torch.where(need_next_sess, next_first, torch.full_like(next_first, -1))
+    return (
+        max_leaves,
+        leaf_tok_idx,
+        leaf_complete,
+        leaf_exists,
+        leaf_next_sess_tok,
+        leaf_last_tok,
+        tok_leaf_id,
+        tok_slot_id,
+    )
 
 
 def _build_session_leaf_layout(
@@ -209,71 +926,10 @@ def _build_session_leaf_layout(
         ``(n_leaves, leaf_tok_idx [B, N_l, blk], leaf_complete [B, N_l], leaf_exists [B, N_l],
         leaf_next_sess_tok [B, N_l], leaf_last_tok [B, N_l])`` where unused slots carry ``-1``.
     """
-    bsz = int(session_ids.shape[0])
-    device = session_ids.device
-    all_leaves: list[list[tuple[list[int], bool, int]]] = []
-    max_leaves = 1
-    max_leaf_len = 1
-    for b in range(bsz):
-        s_list = session_ids[b].tolist()
-        v_list = token_valid[b].tolist()
-        leaves_b: list[list[int]] = []
-        cur: list[int] = []
-        prev_s: int | None = None
-        for t_idx, (s_val, is_val) in enumerate(zip(s_list, v_list, strict=True)):
-            if not is_val:
-                continue
-            if cur and (s_val != prev_s or len(cur) == block_size):
-                leaves_b.append(cur)
-                if len(cur) > max_leaf_len:
-                    max_leaf_len = len(cur)
-                cur = []
-            cur.append(t_idx)
-            prev_s = s_val
-        if cur:
-            leaves_b.append(cur)
-            if len(cur) > max_leaf_len:
-                max_leaf_len = len(cur)
-        n_lb = len(leaves_b)
-        typed_b: list[tuple[list[int], bool, int]] = []
-        for j, toks in enumerate(leaves_b):
-            # Strict valid-token fullness: only block_size VALID tokens fill a leaf!
-            is_full = len(toks) == block_size
-            has_next_leaf = j < n_lb - 1
-            # Leaf is complete if full (of valid tokens), followed by another valid leaf,
-            # OR final_block_complete=True.
-            is_comp = is_full or has_next_leaf or bool(final_block_complete)
-            # P0-9: A short leaf closed ONLY because a subsequent valid session starts (when
-            # final_block_complete=False) is NOT complete until that next valid token arrives!
-            next_sess_tok = (
-                leaves_b[j + 1][0]
-                if ((not is_full) and has_next_leaf and (not final_block_complete))
-                else -1
-            )
-            typed_b.append((toks, is_comp, next_sess_tok))
-        all_leaves.append(typed_b)
-        if n_lb > max_leaves:
-            max_leaves = n_lb
-
-    tok_arr = np.full((bsz, max_leaves, max_leaf_len), -1, dtype=np.int64)
-    comp_arr = np.zeros((bsz, max_leaves), dtype=np.bool_)
-    exists_arr = np.zeros((bsz, max_leaves), dtype=np.bool_)
-    next_arr = np.full((bsz, max_leaves), -1, dtype=np.int64)
-    last_arr = np.full((bsz, max_leaves), -1, dtype=np.int64)
-    for b, typed_b in enumerate(all_leaves):
-        for j, (toks, is_comp, next_tok) in enumerate(typed_b):
-            exists_arr[b, j] = True
-            comp_arr[b, j] = is_comp
-            next_arr[b, j] = next_tok
-            last_arr[b, j] = toks[-1]
-            tok_arr[b, j, : len(toks)] = toks
-
-    leaf_tok_idx = torch.from_numpy(tok_arr).to(device=device)
-    leaf_complete = torch.from_numpy(comp_arr).to(device=device)
-    leaf_exists = torch.from_numpy(exists_arr).to(device=device)
-    leaf_next_sess_tok = torch.from_numpy(next_arr).to(device=device)
-    leaf_last_tok = torch.from_numpy(last_arr).to(device=device)
-    return max_leaves, leaf_tok_idx, leaf_complete, leaf_exists, leaf_next_sess_tok, leaf_last_tok
+    n_l, tok_idx, comp, exists, next_tok, last_tok, _, _ = _build_session_leaf_layout_with_tok_map(
+        seq_len, block_size, session_ids, token_valid, final_block_complete
+    )
+    return n_l, tok_idx, comp, exists, next_tok, last_tok
 
 
 def sealed_branch_a_node_budget(seq_len: int) -> int:
@@ -320,7 +976,11 @@ def _assert_no_mixed_precision_context(device: torch.device | None = None) -> No
         raise RuntimeError(
             "Active mixed-precision casting context is forbidden by V15 #1934 FP32/FP64 policy."
         )
-    if device is not None and device.type not in ("cpu", "cuda"):
+    if (
+        device is not None
+        and device.type not in ("cpu", "cuda", "meta")
+        and torch.amp.autocast_mode.is_autocast_available(device.type)
+    ):
         if torch.is_autocast_enabled(device.type):
             raise RuntimeError(
                 f"Active mixed-precision casting context on {device.type!r} is forbidden by "
@@ -341,13 +1001,19 @@ def _assert_strict_fp32_parameters(module: nn.Module) -> None:
 class _StrictFP32BackwardGuardFn(torch.autograd.Function):
     """Identity forward (``0.000e+00``); enforces ``#1934`` strict FP32 in ``.backward()``."""
 
-    @staticmethod
-    def forward(ctx: object, x: torch.Tensor, caller: str) -> torch.Tensor:
-        ctx.caller = caller  # type: ignore[attr-defined]
-        return x
+    generate_vmap_rule = True
 
     @staticmethod
-    def backward(ctx: object, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def forward(x: torch.Tensor, caller: str) -> torch.Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        _, caller = inputs
+        ctx.caller = caller
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
         caller = getattr(ctx, "caller", "SSA")
         if grad_out is not None:
             if not isinstance(grad_out, torch.Tensor):
@@ -509,10 +1175,12 @@ def tiled_fp32_fp64_softmax_twosum_attn(
     m_i = torch.full((*lead_q, 1), float("-inf"), dtype=torch.float64, device=q.device)
     l_i = torch.zeros((*lead_q, 1), dtype=torch.float64, device=q.device)
     o_hi64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
+    o_md64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
     o_lo64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
     # Pass 10B P0-2: Per-query active-only term-magnitude tracker (ZERO masked-key leakage!).
     pv_abs_max_seen = torch.zeros((*lead_q, 1), dtype=torch.float64, device=q.device)
     q64 = q if q_is_f64 else q.to(torch.float64)
+    is_cpu_plain = _cpu_ndarray_view_zero_sync(q64) is not None
 
     for start in range(0, k_len, block_n):
         end = min(start + block_n, k_len)
@@ -549,21 +1217,67 @@ def tiled_fp32_fp64_softmax_twosum_attn(
             p_blk_64 = torch.where(elem_active, torch.exp(p_exp_in), torch.zeros_like(s_fp64))
             l_new = l_i * alpha + torch.sum(p_blk_64, dim=-1, keepdim=True)
 
-        # Pass 10B P0-2: Clean non-finite masked keys BEFORE matmul so every finite-active query
-        # executes the EXACT same arithmetic regardless of masked future keys (ZERO 0*inf NaN &
-        # ZERO masked-key drift!). Track pv_abs_max_seen strictly per query over key_active!
+        # Clean non-finite masked keys BEFORE matmul so every finite-active query executes the
+        # exact same arithmetic (0 masked drift) while 1 packed FP32 indicator matmul + autograd
+        # bridge propagates active non-finite values & gradients with 0 extra FP64 GEMMs!
         key_active = elem_active & (p_blk_64 > 0.0)
         v_fin_mask = torch.isfinite(v_blk64)
         v_blk_clean = torch.where(v_fin_mask, v_blk64, torch.zeros_like(v_blk64))
-        pv_blk64 = torch.matmul(p_blk_64, v_blk_clean)
-        key_has_nonfin = ~v_fin_mask.all(dim=-1)
-        q_has_nonfin = (key_active & key_has_nonfin.unsqueeze(-2)).any(dim=-1, keepdim=True)
-        if bool(q_has_nonfin.any().item()):
-            p_pos = key_active.unsqueeze(-1)
-            v_exp = v_blk64.unsqueeze(-3)
-            v_safe = torch.where(p_pos, v_exp, torch.zeros_like(v_exp))
-            pv_nonfin = torch.sum(p_blk_64.unsqueeze(-1) * v_safe, dim=-2)
-            pv_blk64 = torch.where(q_has_nonfin, pv_nonfin, pv_blk64)
+        if is_cpu_plain:
+            pv_blk64 = torch.matmul(p_blk_64, v_blk_clean)
+            pv_det_for_nf = pv_blk64.detach()
+            pv_bands_det: torch.Tensor | None = None
+            pv_list: list[torch.Tensor] = []
+        else:
+            # Strictly pointwise 12 fixed 24-bit IEEE-754 exponent bands (0 masked-key amax
+            # coupling -> 0.000e+00 causal & masked-key invariance; >=29 exact FP64 bits kept!).
+            v_tiers = _split_v_fixed_frexp_bands(v_blk_clean)
+            pv_tiers = torch.matmul(p_blk_64, v_tiers)
+            pv_bands = pv_tiers.reshape(
+                *pv_tiers.shape[:-1], _NONCPU_FREXP_N_BANDS, int(v_blk_clean.shape[-1])
+            )
+            pv_list = list(pv_bands.unbind(dim=-2))
+            pv_bands_det = pv_bands.detach()
+            pv_det_for_nf = pv_bands_det[..., 0, :]
+        with torch.no_grad():
+            p_act32 = key_active.to(torch.float32)
+            v_flags32 = torch.cat(
+                [
+                    torch.isnan(v_blk64),
+                    v_blk64 == float("inf"),
+                    v_blk64 == float("-inf"),
+                ],
+                dim=-1,
+            ).to(torch.float32)
+            q_flags = torch.matmul(p_act32, v_flags32) > 0.0
+            q_nan, q_pinf, q_ninf = q_flags.chunk(3, dim=-1)
+            if pv_bands_det is None:
+                q_pinf_all = q_pinf | (pv_det_for_nf == float("inf"))
+                q_ninf_all = q_ninf | (pv_det_for_nf == float("-inf"))
+            else:
+                q_pinf_all = q_pinf | (pv_bands_det == float("inf")).any(dim=-2)
+                q_ninf_all = q_ninf | (pv_bands_det == float("-inf")).any(dim=-2)
+            q_any_nonfin = q_nan | q_pinf | q_ninf
+            nonfin_fill = torch.where(
+                q_nan | (q_pinf_all & q_ninf_all),
+                torch.full_like(pv_det_for_nf, float("nan")),
+                torch.where(
+                    q_pinf,
+                    torch.full_like(pv_det_for_nf, float("inf")),
+                    torch.full_like(pv_det_for_nf, float("-inf")),
+                ),
+            )
+        if is_cpu_plain:
+            pv_blk64 = _ActiveNonFiniteVBridgeFn.apply(
+                pv_blk64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, False
+            )
+        else:
+            pv_list[0] = _ActiveNonFiniteVBridgeFn.apply(
+                pv_list[0], v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, False
+            )
+            z_pv = torch.zeros_like(pv_list[0])
+            for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
+                pv_list[b_idx] = torch.where(q_any_nonfin, z_pv, pv_list[b_idx])
 
         v_key_max = torch.amax(v_blk_clean.abs(), dim=-1)  # [..., K_blk]
         q_tile_pv_max = torch.amax(
@@ -572,17 +1286,32 @@ def tiled_fp32_fp64_softmax_twosum_attn(
             keepdim=True,
         )
 
-        # Pass 8B #16: FP64 Knuth TwoSum inter-tile accumulation (skip redundant tile-0 TwoSum!).
+        # 3-limb Priest/Shewchuk FP64 inter-tile accumulation (159-bit exact, 0 host syncs!).
         if start == 0:
-            o_hi64 = pv_blk64
+            if is_cpu_plain:
+                o_hi64 = pv_blk64
+            else:
+                o_hi64 = pv_list[0]
+                for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_list[b_idx]
+                    )
             pv_abs_max_seen = q_tile_pv_max
         else:
             alpha_pos = alpha > 0.0
             o_hi_s = torch.where(alpha_pos, o_hi64 * alpha, torch.zeros_like(o_hi64))
+            o_md_s = torch.where(alpha_pos, o_md64 * alpha, torch.zeros_like(o_md64))
             o_lo_s = torch.where(alpha_pos, o_lo64 * alpha, torch.zeros_like(o_lo64))
-            o_hi_new, o_lo_new = compensated_add_torch(o_hi_s, o_lo_s, pv_blk64)
-            o_lo64 = torch.where(torch.isfinite(o_hi_new), o_lo_new, torch.zeros_like(o_lo_new))
-            o_hi64 = o_hi_new
+            if is_cpu_plain:
+                o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                    o_hi_s, o_md_s, o_lo_s, pv_blk64
+                )
+            else:
+                o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
+                for b_idx in range(_NONCPU_FREXP_N_BANDS):
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_list[b_idx]
+                    )
             pv_prev_s = torch.where(
                 alpha_pos, pv_abs_max_seen * alpha, torch.zeros_like(pv_abs_max_seen)
             )
@@ -593,58 +1322,84 @@ def tiled_fp32_fp64_softmax_twosum_attn(
 
     valid_row = (l_i > 0.0) & torch.isfinite(m_i)
     safe_l = torch.where(valid_row, l_i, torch.ones_like(l_i))
-    o_sum = o_hi64 if k_len <= block_n else (o_hi64 + o_lo64)
-    # Pass 10B P0-2 & P2-5: Per-query exact Shewchuk math.fsum fallback strictly on active keys
-    # whenever active opposite-sign terms cancel by >= 1e4x (handles arbitrary 3+ tier sweeps
-    # like [2^110, 2^55, 1, -2^110, -2^55] with ZERO dependence on masked future keys!).
-    cancel_hit = (
-        valid_row
-        & (pv_abs_max_seen > 0.0)
-        & torch.isfinite(o_sum)
-        & (o_sum.abs() <= pv_abs_max_seen * 1e-4)
-    )
-    hit_rows = cancel_hit.any(dim=-1)
-    if k_len > 1 and bool(hit_rows.any().item()):
-        from fractions import Fraction
+    o_sum = o_hi64 if (is_cpu_plain and k_len <= block_n) else (o_hi64 + (o_md64 + o_lo64))
+    # Pass 10B P0-2 & P2-5: On plain CPU, exact Shewchuk math.fsum fallback strictly on active
+    # cancelled rows (0 ATen host syncs); on non-CPU, the 3-tier + 3-limb Priest/Shewchuk
+    # accumulator already achieves exact 159-bit cancellation immunity with 0 false fault trips!
+    if is_cpu_plain and k_len > 1:
+        cancel_hit = (
+            valid_row
+            & (pv_abs_max_seen > 0.0)
+            & torch.isfinite(o_sum)
+            & (o_sum.abs() <= pv_abs_max_seen * 1e-4)
+        )
+        hit_rows = cancel_hit.any(dim=-1)
+        hit_arr = _cpu_ndarray_view_zero_sync(hit_rows)
+        if hit_arr is not None and bool(hit_arr.any()):
+            from fractions import Fraction
 
-        k64_all = k.to(torch.float64)
-        v64_all = v if v_is_f64 else v.to(torch.float64)
-        o_exact = o_sum.detach().clone()
-        hit_coords = torch.nonzero(hit_rows, as_tuple=False).tolist()
-        for coord in hit_coords:
-            lead_idx = tuple(coord[:-1])
-            q_idx = int(coord[-1])
-            m_q = float(m_i[lead_idx][q_idx, 0].item())
-            m_row = valid_mask[lead_idx][q_idx]
-            act_k = torch.nonzero(m_row, as_tuple=False).squeeze(-1)
-            if act_k.numel() == 0:
-                continue
-            q_vec = q64[lead_idx][q_idx : q_idx + 1, :]
-            k_sel = k64_all[lead_idx][act_k, :]
-            s_vec = softcap_fp64_torch(
-                torch.matmul(q_vec, k_sel.transpose(-1, -2)).squeeze(0) * scale, cap=softcap
-            )
-            if route_bias is not None:
-                s_vec = s_vec + route_bias[lead_idx][q_idx, act_k].to(torch.float64)
-            p_vec = torch.exp(s_vec - m_q)
-            pos_sel = p_vec > 0.0
-            if not bool(pos_sel.any().item()):
-                continue
-            p_pos_v = p_vec[pos_sel]
-            v_pos_m = v64_all[lead_idx][act_k[pos_sel], :]
-            terms = (p_pos_v.unsqueeze(-1) * v_pos_m).detach().cpu()
-            for d_i in range(d_h):
-                if not bool(cancel_hit[lead_idx][q_idx, d_i].item()):
-                    continue
-                col_vals = terms[:, d_i].tolist()
-                if not all(math.isfinite(tv) for tv in col_vals):
-                    continue
-                try:
-                    val_f = math.fsum(col_vals)
-                except OverflowError:
-                    val_f = float(sum((Fraction(tv) for tv in col_vals), Fraction(0)))
-                o_exact[lead_idx][q_idx, d_i] = val_f
-        o_sum = o_sum + (o_exact - o_sum.detach()) if o_sum.requires_grad else o_exact
+            k64_all = k if k_is_f64 else k.to(torch.float64)
+            v64_all = v if v_is_f64 else v.to(torch.float64)
+            m_i_arr = _cpu_ndarray_view_zero_sync(m_i)
+            vm_arr = _cpu_ndarray_view_zero_sync(valid_mask)
+            ch_arr = _cpu_ndarray_view_zero_sync(cancel_hit)
+            o_sum_arr = _cpu_ndarray_view_zero_sync(o_sum)
+            if (
+                m_i_arr is not None
+                and vm_arr is not None
+                and ch_arr is not None
+                and o_sum_arr is not None
+            ):
+                o_exact_np = o_sum_arr.copy()
+                for raw_coord in np.argwhere(hit_arr):
+                    coord = [int(c) for c in raw_coord]
+                    lead_idx = tuple(coord[:-1])
+                    q_idx = coord[-1]
+                    m_q = float(m_i_arr[lead_idx][q_idx, 0])
+                    act_k_np = np.flatnonzero(vm_arr[lead_idx][q_idx])
+                    if act_k_np.size == 0:
+                        continue
+                    act_k = torch.from_numpy(act_k_np)
+                    q_vec = q64[lead_idx][q_idx : q_idx + 1, :]
+                    k_sel = k64_all[lead_idx][act_k, :]
+                    s_vec = softcap_fp64_torch(
+                        torch.matmul(q_vec, k_sel.transpose(-1, -2)).squeeze(0) * scale,
+                        cap=softcap,
+                    )
+                    if route_bias is not None:
+                        s_vec = s_vec + route_bias[lead_idx][q_idx, act_k].to(torch.float64)
+                    p_vec = torch.exp(s_vec - m_q)
+                    p_arr = _cpu_ndarray_view_zero_sync(p_vec)
+                    if p_arr is None:
+                        continue
+                    pos_idx_np = np.flatnonzero(p_arr > 0.0)
+                    if pos_idx_np.size == 0:
+                        continue
+                    pos_idx = torch.from_numpy(pos_idx_np)
+                    p_pos_v = p_vec[pos_idx]
+                    v_pos_m = v64_all[lead_idx][act_k[pos_idx], :]
+                    terms_arr = _cpu_ndarray_view_zero_sync(
+                        (p_pos_v.unsqueeze(-1) * v_pos_m).detach()
+                    )
+                    if terms_arr is None:
+                        continue
+                    for d_i in range(d_h):
+                        if not bool(ch_arr[lead_idx][q_idx, d_i]):
+                            continue
+                        col_vals = [float(tv) for tv in terms_arr[:, d_i]]
+                        if not all(math.isfinite(tv) for tv in col_vals):
+                            continue
+                        try:
+                            val_f = math.fsum(col_vals)
+                        except OverflowError:
+                            val_f = float(sum((Fraction(tv) for tv in col_vals), Fraction(0)))
+                        o_exact_np[lead_idx][q_idx, d_i] = val_f
+                o_exact = torch.from_numpy(o_exact_np)
+                o_sum = (
+                    torch.where(cancel_hit, (o_sum - o_sum.detach()) + o_exact, o_sum)
+                    if o_sum.requires_grad
+                    else o_exact
+                )
 
     o_64 = torch.where(valid_row, o_sum / safe_l, torch.zeros_like(o_hi64))
     out_t = o_64 if return_fp64 else o_64.to(torch.float32)
@@ -685,10 +1440,12 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
     m_i = torch.full((*lead_q, 1), float("-inf"), dtype=torch.float64, device=q.device)
     l_i = torch.zeros((*lead_q, 1), dtype=torch.float64, device=q.device)
     o_hi64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
+    o_md64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
     o_lo64 = torch.zeros(out_shape, dtype=torch.float64, device=q.device)
     # Pass 10B P0-2: Per-query active-only term-magnitude tracker (ZERO masked-key leakage!).
     pv_abs_max_seen = torch.zeros((*lead_q, 1), dtype=torch.float64, device=q.device)
     q_uns64 = (q if q_is_f64 else q.to(torch.float64)).unsqueeze(-2)  # [..., Q, 1, D_h]
+    is_cpu_plain = _cpu_ndarray_view_zero_sync(q_uns64) is not None
 
     for start in range(0, k_len, block_n):
         end = min(start + block_n, k_len)
@@ -729,15 +1486,55 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
 
         key_active = elem_active & (p_blk_64 > 0.0)
         v_fin_mask = torch.isfinite(v_blk64)
-        v_blk_clean = torch.where(v_fin_mask, v_blk64, torch.zeros_like(v_blk64))
-        pv_blk64 = torch.matmul(p_blk_64.unsqueeze(-2), v_blk_clean).squeeze(-2)
-        key_has_nonfin = ~v_fin_mask.all(dim=-1)
-        q_has_nonfin = (key_active & key_has_nonfin).any(dim=-1, keepdim=True)
-        if bool(q_has_nonfin.any().item()):
-            p_pos = key_active.unsqueeze(-1)
-            v_safe = torch.where(p_pos, v_blk64, torch.zeros_like(v_blk64))
-            pv_nonfin = torch.sum(p_blk_64.unsqueeze(-1) * v_safe, dim=-2)
-            pv_blk64 = torch.where(q_has_nonfin, pv_nonfin, pv_blk64)
+        v_blk_clean = torch.where(
+            v_fin_mask & key_active.unsqueeze(-1), v_blk64, torch.zeros_like(v_blk64)
+        )
+        if is_cpu_plain:
+            pv_blk64 = torch.matmul(p_blk_64.unsqueeze(-2), v_blk_clean).squeeze(-2)
+            pv_det_for_nf = pv_blk64.detach()
+            pv_bands_det = None
+            pv_list = []
+        else:
+            v_tiers = _split_v_fixed_frexp_bands(v_blk_clean)
+            pv_tiers = torch.matmul(p_blk_64.unsqueeze(-2), v_tiers).squeeze(-2)
+            pv_bands = pv_tiers.reshape(
+                *pv_tiers.shape[:-1], _NONCPU_FREXP_N_BANDS, int(v_blk_clean.shape[-1])
+            )
+            pv_list = list(pv_bands.unbind(dim=-2))
+            pv_bands_det = pv_bands.detach()
+            pv_det_for_nf = pv_bands_det[..., 0, :]
+        with torch.no_grad():
+            ka_u = key_active.unsqueeze(-1)
+            q_nan = (ka_u & torch.isnan(v_blk64)).any(dim=-2)
+            q_pinf = (ka_u & (v_blk64 == float("inf"))).any(dim=-2)
+            q_ninf = (ka_u & (v_blk64 == float("-inf"))).any(dim=-2)
+            if pv_bands_det is None:
+                q_pinf_all = q_pinf | (pv_det_for_nf == float("inf"))
+                q_ninf_all = q_ninf | (pv_det_for_nf == float("-inf"))
+            else:
+                q_pinf_all = q_pinf | (pv_bands_det == float("inf")).any(dim=-2)
+                q_ninf_all = q_ninf | (pv_bands_det == float("-inf")).any(dim=-2)
+            q_any_nonfin = q_nan | q_pinf | q_ninf
+            nonfin_fill = torch.where(
+                q_nan | (q_pinf_all & q_ninf_all),
+                torch.full_like(pv_det_for_nf, float("nan")),
+                torch.where(
+                    q_pinf,
+                    torch.full_like(pv_det_for_nf, float("inf")),
+                    torch.full_like(pv_det_for_nf, float("-inf")),
+                ),
+            )
+        if is_cpu_plain:
+            pv_blk64 = _ActiveNonFiniteVBridgeFn.apply(
+                pv_blk64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, True
+            )
+        else:
+            pv_list[0] = _ActiveNonFiniteVBridgeFn.apply(
+                pv_list[0], v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, True
+            )
+            z_pv = torch.zeros_like(pv_list[0])
+            for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
+                pv_list[b_idx] = torch.where(q_any_nonfin, z_pv, pv_list[b_idx])
 
         v_key_max = torch.amax(v_blk_clean.abs(), dim=-1)  # [..., Q, b]
         q_tile_pv_max = torch.amax(
@@ -747,15 +1544,30 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
         )
 
         if start == 0:
-            o_hi64 = pv_blk64
+            if is_cpu_plain:
+                o_hi64 = pv_blk64
+            else:
+                o_hi64 = pv_list[0]
+                for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_list[b_idx]
+                    )
             pv_abs_max_seen = q_tile_pv_max
         else:
             alpha_pos = alpha > 0.0
             o_hi_s = torch.where(alpha_pos, o_hi64 * alpha, torch.zeros_like(o_hi64))
+            o_md_s = torch.where(alpha_pos, o_md64 * alpha, torch.zeros_like(o_md64))
             o_lo_s = torch.where(alpha_pos, o_lo64 * alpha, torch.zeros_like(o_lo64))
-            o_hi_new, o_lo_new = compensated_add_torch(o_hi_s, o_lo_s, pv_blk64)
-            o_lo64 = torch.where(torch.isfinite(o_hi_new), o_lo_new, torch.zeros_like(o_lo_new))
-            o_hi64 = o_hi_new
+            if is_cpu_plain:
+                o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                    o_hi_s, o_md_s, o_lo_s, pv_blk64
+                )
+            else:
+                o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
+                for b_idx in range(_NONCPU_FREXP_N_BANDS):
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_list[b_idx]
+                    )
             pv_prev_s = torch.where(
                 alpha_pos, pv_abs_max_seen * alpha, torch.zeros_like(pv_abs_max_seen)
             )
@@ -766,54 +1578,79 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
 
     valid_row = (l_i > 0.0) & torch.isfinite(m_i)
     safe_l = torch.where(valid_row, l_i, torch.ones_like(l_i))
-    o_sum = o_hi64 if k_len <= block_n else (o_hi64 + o_lo64)
-    cancel_hit = (
-        valid_row
-        & (pv_abs_max_seen > 0.0)
-        & torch.isfinite(o_sum)
-        & (o_sum.abs() <= pv_abs_max_seen * 1e-4)
-    )
-    hit_rows = cancel_hit.any(dim=-1)
-    if k_len > 1 and bool(hit_rows.any().item()):
-        from fractions import Fraction
+    o_sum = o_hi64 if (is_cpu_plain and k_len <= block_n) else (o_hi64 + (o_md64 + o_lo64))
+    if is_cpu_plain and k_len > 1:
+        cancel_hit = (
+            valid_row
+            & (pv_abs_max_seen > 0.0)
+            & torch.isfinite(o_sum)
+            & (o_sum.abs() <= pv_abs_max_seen * 1e-4)
+        )
+        hit_rows = cancel_hit.any(dim=-1)
+        hit_arr = _cpu_ndarray_view_zero_sync(hit_rows)
+        if hit_arr is not None and bool(hit_arr.any()):
+            from fractions import Fraction
 
-        k64_all = k_g.to(torch.float64)
-        v64_all = v_g if v_is_f64 else v_g.to(torch.float64)
-        o_exact = o_sum.detach().clone()
-        hit_coords = torch.nonzero(hit_rows, as_tuple=False).tolist()
-        for coord in hit_coords:
-            row_idx = tuple(coord)
-            m_q = float(m_i[row_idx][0].item())
-            m_row = valid_mask[row_idx]
-            act_k = torch.nonzero(m_row, as_tuple=False).squeeze(-1)
-            if act_k.numel() == 0:
-                continue
-            q_vec = q_uns64[row_idx]  # [1, D_h]
-            k_sel = k64_all[row_idx][act_k, :]
-            s_vec = softcap_fp64_torch(
-                torch.matmul(q_vec, k_sel.transpose(-1, -2)).squeeze(0) * scale, cap=softcap
-            )
-            if route_bias is not None:
-                s_vec = s_vec + route_bias[row_idx][act_k].to(torch.float64)
-            p_vec = torch.exp(s_vec - m_q)
-            pos_sel = p_vec > 0.0
-            if not bool(pos_sel.any().item()):
-                continue
-            p_pos_v = p_vec[pos_sel]
-            v_pos_m = v64_all[row_idx][act_k[pos_sel], :]
-            terms = (p_pos_v.unsqueeze(-1) * v_pos_m).detach().cpu()
-            for d_i in range(d_h):
-                if not bool(cancel_hit[row_idx][d_i].item()):
-                    continue
-                col_vals = terms[:, d_i].tolist()
-                if not all(math.isfinite(tv) for tv in col_vals):
-                    continue
-                try:
-                    val_f = math.fsum(col_vals)
-                except OverflowError:
-                    val_f = float(sum((Fraction(tv) for tv in col_vals), Fraction(0)))
-                o_exact[row_idx][d_i] = val_f
-        o_sum = o_sum + (o_exact - o_sum.detach()) if o_sum.requires_grad else o_exact
+            k64_all = k_g if k_is_f64 else k_g.to(torch.float64)
+            v64_all = v_g if v_is_f64 else v_g.to(torch.float64)
+            m_i_arr = _cpu_ndarray_view_zero_sync(m_i)
+            vm_arr = _cpu_ndarray_view_zero_sync(valid_mask)
+            ch_arr = _cpu_ndarray_view_zero_sync(cancel_hit)
+            o_sum_arr = _cpu_ndarray_view_zero_sync(o_sum)
+            if (
+                m_i_arr is not None
+                and vm_arr is not None
+                and ch_arr is not None
+                and o_sum_arr is not None
+            ):
+                o_exact_np = o_sum_arr.copy()
+                for raw_coord in np.argwhere(hit_arr):
+                    row_idx = tuple(int(c) for c in raw_coord)
+                    m_q = float(m_i_arr[row_idx][0])
+                    act_k_np = np.flatnonzero(vm_arr[row_idx])
+                    if act_k_np.size == 0:
+                        continue
+                    act_k = torch.from_numpy(act_k_np)
+                    q_vec = q_uns64[row_idx]  # [1, D_h]
+                    k_sel = k64_all[row_idx][act_k, :]
+                    s_vec = softcap_fp64_torch(
+                        torch.matmul(q_vec, k_sel.transpose(-1, -2)).squeeze(0) * scale,
+                        cap=softcap,
+                    )
+                    if route_bias is not None:
+                        s_vec = s_vec + route_bias[row_idx][act_k].to(torch.float64)
+                    p_vec = torch.exp(s_vec - m_q)
+                    p_arr = _cpu_ndarray_view_zero_sync(p_vec)
+                    if p_arr is None:
+                        continue
+                    pos_idx_np = np.flatnonzero(p_arr > 0.0)
+                    if pos_idx_np.size == 0:
+                        continue
+                    pos_idx = torch.from_numpy(pos_idx_np)
+                    p_pos_v = p_vec[pos_idx]
+                    v_pos_m = v64_all[row_idx][act_k[pos_idx], :]
+                    terms_arr = _cpu_ndarray_view_zero_sync(
+                        (p_pos_v.unsqueeze(-1) * v_pos_m).detach()
+                    )
+                    if terms_arr is None:
+                        continue
+                    for d_i in range(d_h):
+                        if not bool(ch_arr[row_idx][d_i]):
+                            continue
+                        col_vals = [float(tv) for tv in terms_arr[:, d_i]]
+                        if not all(math.isfinite(tv) for tv in col_vals):
+                            continue
+                        try:
+                            val_f = math.fsum(col_vals)
+                        except OverflowError:
+                            val_f = float(sum((Fraction(tv) for tv in col_vals), Fraction(0)))
+                        o_exact_np[row_idx][d_i] = val_f
+                o_exact = torch.from_numpy(o_exact_np)
+                o_sum = (
+                    torch.where(cancel_hit, (o_sum - o_sum.detach()) + o_exact, o_sum)
+                    if o_sum.requires_grad
+                    else o_exact
+                )
 
     o_64 = torch.where(valid_row, o_sum / safe_l, torch.zeros_like(o_hi64))
     return o_64 if return_fp64 else o_64.to(torch.float32)
@@ -854,12 +1691,36 @@ def dense_masked_attention_fp64_reference(
     denom = torch.sum(exps, dim=-1, keepdim=True)
     safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
     weights = torch.where((denom > 0.0) & active, exps / safe_denom, torch.zeros_like(exps))
-    if bool(torch.isfinite(v64).all().item()):
-        return torch.matmul(weights, v64)
-    w_pos = (elem & (weights > 0.0)).unsqueeze(-1)
-    v_exp = v64.unsqueeze(-3)
-    v_safe = torch.where(w_pos, v_exp, torch.zeros_like(v_exp))
-    return torch.sum(weights.unsqueeze(-1) * v_safe, dim=-2)
+    v_fin = torch.isfinite(v64)
+    v_clean = torch.where(v_fin, v64, torch.zeros_like(v64))
+    out64 = torch.matmul(weights, v_clean)
+    with torch.no_grad():
+        w_act_bool = elem & (weights > 0.0)
+        w_act32 = w_act_bool.to(torch.float32)
+        v_flags32 = torch.cat(
+            [
+                torch.isnan(v64),
+                v64 == float("inf"),
+                v64 == float("-inf"),
+            ],
+            dim=-1,
+        ).to(torch.float32)
+        q_flags = torch.matmul(w_act32, v_flags32) > 0.0
+        q_nan, q_pinf, q_ninf = q_flags.chunk(3, dim=-1)
+        out_det = out64.detach()
+        q_pinf_all = q_pinf | (out_det == float("inf"))
+        q_ninf_all = q_ninf | (out_det == float("-inf"))
+        q_any = q_nan | q_pinf | q_ninf
+        fill = torch.where(
+            q_nan | (q_pinf_all & q_ninf_all),
+            torch.full_like(out_det, float("nan")),
+            torch.where(
+                q_pinf,
+                torch.full_like(out_det, float("inf")),
+                torch.full_like(out_det, float("-inf")),
+            ),
+        )
+    return _ActiveNonFiniteVBridgeFn.apply(out64, v64, fill, q_any, w_act_bool, v_fin, False)
 
 
 def gathered_attention_fp64_reference(
@@ -897,11 +1758,29 @@ def gathered_attention_fp64_reference(
     denom = torch.sum(exps, dim=-1, keepdim=True)
     safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
     weights = torch.where((denom > 0.0) & active, exps / safe_denom, torch.zeros_like(exps))
-    if bool(torch.isfinite(v64).all().item()):
-        return torch.matmul(weights.unsqueeze(-2), v64).squeeze(-2)
-    w_pos = (elem & (weights > 0.0)).unsqueeze(-1)
-    v_safe = torch.where(w_pos, v64, torch.zeros_like(v64))
-    return torch.sum(weights.unsqueeze(-1) * v_safe, dim=-2)
+    v_fin = torch.isfinite(v64)
+    v_clean = torch.where(v_fin, v64, torch.zeros_like(v64))
+    out64 = torch.matmul(weights.unsqueeze(-2), v_clean).squeeze(-2)
+    with torch.no_grad():
+        w_act_bool = elem & (weights > 0.0)
+        w_pos = w_act_bool.unsqueeze(-1)
+        q_nan = (w_pos & torch.isnan(v64)).any(dim=-2)
+        q_pinf = (w_pos & (v64 == float("inf"))).any(dim=-2)
+        q_ninf = (w_pos & (v64 == float("-inf"))).any(dim=-2)
+        out_det = out64.detach()
+        q_pinf_all = q_pinf | (out_det == float("inf"))
+        q_ninf_all = q_ninf | (out_det == float("-inf"))
+        q_any = q_nan | q_pinf | q_ninf
+        fill = torch.where(
+            q_nan | (q_pinf_all & q_ninf_all),
+            torch.full_like(out_det, float("nan")),
+            torch.where(
+                q_pinf,
+                torch.full_like(out_det, float("inf")),
+                torch.full_like(out_det, float("-inf")),
+            ),
+        )
+    return _ActiveNonFiniteVBridgeFn.apply(out64, v64, fill, q_any, w_act_bool, v_fin, True)
 
 
 def _deterministic_tiered_topk(
@@ -1012,6 +1891,7 @@ class TemporalSSA(nn.Module):
         enabled: bool = True,
         max_balance_blocks: int = 2048,
         use_fused_triton: bool | None = None,
+        assume_monotone_clocks: bool = False,
     ) -> None:
         super().__init__()
         if d_model <= 0 or n_heads <= 0 or n_kv_heads <= 0:
@@ -1036,8 +1916,15 @@ class TemporalSSA(nn.Module):
                 "use_fused_triton must be strict bool or None, "
                 f"got {type(use_fused_triton).__name__}"
             )
+        if type(assume_monotone_clocks) is not bool:
+            raise TypeError(
+                "assume_monotone_clocks must be strict bool, "
+                f"got {type(assume_monotone_clocks).__name__}"
+            )
         self.d_model = int(d_model)
         self.use_fused_triton = use_fused_triton
+        self.assume_monotone_clocks = assume_monotone_clocks
+        self._last_leaf_exists_mask: torch.Tensor | None = None
         self.n_heads = int(n_heads)
         self.n_kv_heads = int(n_kv_heads)
         self.group_size = self.n_heads // self.n_kv_heads
@@ -1107,10 +1994,13 @@ class TemporalSSA(nn.Module):
         *,
         eta: float = 1e-3,
         b_max: float = 2.0,
+        leaf_exists: torch.Tensor | None = None,
     ) -> None:
         """Post-step Auxiliary-Loss-Free load-balance bias update (DeepSeek-V3 style).
 
-        Never enters softmax logits or values; strictly biases non-anchor block ranking.
+        Never enters softmax logits or values; strictly biases non-anchor existing leaf ranking
+        (masking phantom padded slots so ``u_mean`` and ``aux_balance_bias`` stay invariant across
+        CPU and device-side session packing with 0 host syncs!).
         """
         n_b = min(int(block_usage_counts.numel()), int(self.aux_balance_bias.numel()))
         if n_b <= 1:
@@ -1123,8 +2013,29 @@ class TemporalSSA(nn.Module):
         if n_b <= start:
             return
         u_slice = usage[start:n_b]
-        u_mean = torch.mean(u_slice)
-        delta = float(eta) * torch.sign(u_mean - u_slice)
+        exists_src = leaf_exists
+        if (
+            exists_src is None
+            and self._last_leaf_exists_mask is not None
+            and int(self._last_leaf_exists_mask.numel()) == int(block_usage_counts.numel())
+        ):
+            exists_src = self._last_leaf_exists_mask
+        if exists_src is not None:
+            ex_1d = exists_src.any(dim=0) if exists_src.ndim >= 2 else exists_src.reshape(-1)
+            active = ex_1d[:n_b][start:n_b].to(
+                device=self.aux_balance_bias.device, dtype=torch.bool
+            )
+            act_f = active.to(dtype=torch.float32)
+            act_cnt = act_f.sum()
+            u_mean = (u_slice * act_f).sum() / act_cnt.clamp_min(1.0)
+            delta = torch.where(
+                active & (act_cnt > 0.0),
+                float(eta) * torch.sign(u_mean - u_slice),
+                torch.zeros_like(u_slice),
+            )
+        else:
+            u_mean = torch.mean(u_slice)
+            delta = float(eta) * torch.sign(u_mean - u_slice)
         self.aux_balance_bias[start:n_b] = torch.clamp(
             self.aux_balance_bias[start:n_b] + delta, min=-float(b_max), max=float(b_max)
         )
@@ -1172,6 +2083,34 @@ class TemporalSSA(nn.Module):
         pos_inf_i64 = 1 << 62
         neg_inf_i64 = -(1 << 62)
 
+        if seq_len == 0:
+            z_kv0 = torch.zeros(
+                (bsz, self.n_kv_heads, 0, self.head_dim), dtype=torch.float64, device=device
+            )
+            z_i0 = torch.zeros((bsz, 0), dtype=torch.int64, device=device)
+            z_b0 = torch.zeros((bsz, 0), dtype=torch.bool, device=device)
+            z_f0 = torch.zeros((bsz, 0), dtype=torch.float32, device=device)
+            return {
+                "n_leaves": 0,
+                "leaf_width": blk,
+                "leaf_tok_idx": (
+                    torch.full((bsz, 0, 1), -1, dtype=torch.int64, device=device)
+                    if session_ids is not None
+                    else None
+                ),
+                "leaf_exists": z_b0,
+                "levels_k": [z_kv0],
+                "levels_v": [z_kv0],
+                "levels_start": [z_i0],
+                "levels_end": [z_i0],
+                "levels_min_pos": [z_i0],
+                "levels_max_pos": [z_i0],
+                "levels_valid": [z_b0],
+                "levels_valid_count": [z_i0],
+                "leaf_surp": z_f0,
+                "leaf_surp_matured_ts": z_i0,
+            }
+
         # Mask invalid tokens to zero BEFORE compression projections.
         # Pass 11B P0-4 & P1-1: Project BOTH k_cmp_tok and v_cmp_tok uniformly in FP64 with
         # fixed chunking (BLAS prefix-invariant, ZERO future FLT_MAX -> inf backward poison,
@@ -1196,28 +2135,55 @@ class TemporalSSA(nn.Module):
                 leaf_exists,
                 leaf_next_sess_tok,
                 leaf_last_tok,
-            ) = _build_session_leaf_layout(
+                tok_leaf_id,
+                tok_slot_id,
+            ) = _build_session_leaf_layout_with_tok_map(
                 seq_len, blk, session_ids, token_valid, final_block_complete
             )
             leaf_width = int(leaf_tok_idx.shape[-1])
             slot_has_tok = leaf_tok_idx >= 0  # [B, N_leaves, leaf_width]
             safe_tok = torch.where(slot_has_tok, leaf_tok_idx, torch.zeros_like(leaf_tok_idx))
-            flat_tok = safe_tok.view(bsz, -1)  # [B, N_leaves * leaf_width]
+            flat_tok = safe_tok.view(bsz, n_leaves * leaf_width)  # [B, N_leaves * leaf_width]
 
-            idx_kv = flat_tok.view(bsz, n_leaves * leaf_width, 1, 1).expand(
-                -1, -1, self.n_kv_heads, self.head_dim
+            # Direct O(B * T * G * D_h) token-space scatter_add pooling (NEVER materializes
+            # [B, N_leaves, block_size, G, D_h] FP64 -> 64x VRAM reduction on CUDA & vmap-safe!).
+            pos_w = torch.softmax(self.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
+            tok_in_leaf = (tok_leaf_id >= 0) & token_valid
+            safe_lid = torch.where(tok_in_leaf, tok_leaf_id, torch.zeros_like(tok_leaf_id))
+            safe_sid = torch.where(tok_in_leaf, tok_slot_id, torch.zeros_like(tok_slot_id))
+            w_tok = torch.where(
+                tok_in_leaf, pos_w[safe_sid], torch.zeros_like(tok_leaf_id, dtype=torch.float64)
             )
-            k_blks = torch.gather(k_cmp_tok, 1, idx_kv).view(
-                bsz, n_leaves, leaf_width, self.n_kv_heads, self.head_dim
+            w_sum_l = torch.zeros((bsz, n_leaves), dtype=torch.float64, device=device).scatter_add(
+                1, safe_lid, w_tok
             )
-            v_blks = torch.gather(v_cmp_tok, 1, idx_kv).view(
-                bsz, n_leaves, leaf_width, self.n_kv_heads, self.head_dim
+            leaf_valid = w_sum_l > 0.0  # [B, N_leaves]
+            w_sum_tok = torch.gather(
+                torch.where(leaf_valid, w_sum_l, torch.ones_like(w_sum_l)), 1, safe_lid
             )
-            k_blks = torch.where(
-                slot_has_tok.unsqueeze(-1).unsqueeze(-1), k_blks, torch.zeros_like(k_blks)
+            w_tok_norm = torch.where(tok_in_leaf, w_tok / w_sum_tok, torch.zeros_like(w_tok))
+            w_tok_4d = w_tok_norm.view(bsz, seq_len, 1, 1)
+            tok_in_4d = tok_in_leaf.view(bsz, seq_len, 1, 1)
+            kw_tok = torch.where(tok_in_4d, k_cmp_tok * w_tok_4d, torch.zeros_like(k_cmp_tok))
+            vw_tok = torch.where(tok_in_4d, v_cmp_tok * w_tok_4d, torch.zeros_like(v_cmp_tok))
+            idx_l = safe_lid.view(bsz, seq_len, 1, 1).expand(-1, -1, self.n_kv_heads, self.head_dim)
+            k_leaf = (
+                torch.zeros(
+                    (bsz, n_leaves, self.n_kv_heads, self.head_dim),
+                    dtype=torch.float64,
+                    device=device,
+                )
+                .scatter_add(1, idx_l, kw_tok)
+                .transpose(1, 2)
             )
-            v_blks = torch.where(
-                slot_has_tok.unsqueeze(-1).unsqueeze(-1), v_blks, torch.zeros_like(v_blks)
+            v_leaf = (
+                torch.zeros(
+                    (bsz, n_leaves, self.n_kv_heads, self.head_dim),
+                    dtype=torch.float64,
+                    device=device,
+                )
+                .scatter_add(1, idx_l, vw_tok)
+                .transpose(1, 2)
             )
 
             ts_g = torch.gather(ts_avail_ns, 1, flat_tok).view(bsz, n_leaves, leaf_width)
@@ -1324,20 +2290,20 @@ class TemporalSSA(nn.Module):
                 else None
             )
 
-        # Position-weighted masked pooling over valid tokens inside each leaf block (FP64 norm).
-        pos_w = torch.softmax(self.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
-        w_eff = torch.where(
-            val_blks,
-            pos_w.view(1, 1, leaf_width).expand(bsz, n_leaves, leaf_width),
-            torch.zeros_like(val_blks, dtype=torch.float64),
-        )
-        w_sum = torch.sum(w_eff, dim=-1, keepdim=True)
-        leaf_valid = w_sum.squeeze(-1) > 0.0  # [B, N_leaves]
-        safe_w_sum = torch.where(w_sum > 0.0, w_sum, torch.ones_like(w_sum))
-        w_norm64 = w_eff / safe_w_sum  # [B, N_leaves, leaf_width] FP64
+            # Position-weighted masked pooling over valid tokens inside each fixed-stride leaf.
+            pos_w = torch.softmax(self.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
+            w_eff = torch.where(
+                val_blks,
+                pos_w.view(1, 1, leaf_width).expand(bsz, n_leaves, leaf_width),
+                torch.zeros_like(val_blks, dtype=torch.float64),
+            )
+            w_sum = torch.sum(w_eff, dim=-1, keepdim=True)
+            leaf_valid = w_sum.squeeze(-1) > 0.0  # [B, N_leaves]
+            safe_w_sum = torch.where(w_sum > 0.0, w_sum, torch.ones_like(w_sum))
+            w_norm64 = w_eff / safe_w_sum  # [B, N_leaves, leaf_width] FP64
 
-        k_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm64, k_blks)  # [B, G, N_leaves, D_h] FP64
-        v_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm64, v_blks)  # [B, G, N_leaves, D_h] FP64
+            k_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm64, k_blks)  # [B, G, N_leaves, D_h]
+            v_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm64, v_blks)  # [B, G, N_leaves, D_h]
 
         inf_ts = torch.full((bsz, n_leaves), pos_inf_i64, dtype=torch.int64, device=device)
         leaf_start_ts = torch.where(leaf_valid, torch.amin(ts_start_blks, dim=-1), inf_ts)
@@ -1600,6 +2566,7 @@ class TemporalSSA(nn.Module):
             "n_leaves": n_leaves,
             "leaf_width": blk,
             "leaf_tok_idx": leaf_tok_idx,
+            "leaf_exists": leaf_exists,
             "levels_k": levels_k,
             "levels_v": levels_v,
             "levels_start": levels_start,
@@ -1798,14 +2765,15 @@ class TemporalSSA(nn.Module):
             val_sparse = sel_valid[:, :, q_start:, :]
             if q_avail is not None:
                 val_sparse = val_sparse & q_avail[:, None, q_start:, None]
-            flat_used = sel_sparse[val_sparse]
             if self.use_init_anchor:
-                flat_used = flat_used[flat_used != 0]
+                val_sparse = val_sparse & (sel_sparse != 0)
             usage = torch.zeros(n_leaves, dtype=torch.float64, device=device)
-            if flat_used.numel() > 0:
-                usage.scatter_add_(
-                    0, flat_used, torch.ones(flat_used.numel(), dtype=torch.float64, device=device)
-                )
+            if n_leaves > 0 and sel_sparse.numel() > 0:
+                safe_idx_u = torch.where(
+                    val_sparse, sel_sparse, torch.zeros_like(sel_sparse)
+                ).reshape(-1)
+                w_u = val_sparse.to(torch.float64).reshape(-1)
+                usage = usage.scatter_add(0, safe_idx_u, w_u)
 
         return sel_blocks, sel_diff_score, usage
 
@@ -1819,15 +2787,9 @@ class TemporalSSA(nn.Module):
     ) -> tuple[torch.Tensor, int, int]:
         """Branch A: prefix-invariant ``O(T log T)`` bounded causal compressed pyramid attention.
 
-        For every sparse query ``(b, t >= q_start)``, computes ``hi(b, t)`` in
-        ``O((T + N_l) log N_l)`` via ``_compute_hi_leaves_joint_nlogn`` and constructs the exact
-        disjoint radix-4 frontier covering ``[0, hi(b, t))`` strictly within the sealed §18.3.1
-        node budget for EVERY ``block_size >= 1`` and EVERY session density (using
-        ``eff_blk_span = 1`` for session-partitioned pyramids and a single ``O(T * D)``
-        output scatter — P1-6).
-
-        Returns:
-            ``(o_cmp_h [B, H, T, D_h], max_nodes_per_query, total_scored_nodes)``.
+        Populates ``pyramid["branch_a_scored_nodes_per_query"]`` (``[B, T]`` zero-sync exact
+        per-query node count) and returns the canonical 3-tuple
+        ``(o_cmp_h [B, H, T, D_h], max_nodes_per_query, total_scored_nodes)``.
         """
         bsz, _, seq_len, _ = q_h.shape
         device = q_h.device
@@ -1835,13 +2797,8 @@ class TemporalSSA(nn.Module):
         levels_v: list[torch.Tensor] = pyramid["levels_v"]
         levels_end: list[torch.Tensor] = pyramid["levels_end"]
         levels_valid: list[torch.Tensor] = pyramid["levels_valid"]
-        # P1-6: Session-partitioned leaves can contain as few as 1 token each regardless of
-        # block_size, so use worst-case span=1 for prefix-invariant sealed budget enforcement!
-        eff_blk_span = (
-            1
-            if pyramid["leaf_tok_idx"] is not None
-            else int(pyramid.get("leaf_width", self.block_size))
-        )
+        is_session_layout = pyramid["leaf_tok_idx"] is not None
+        eff_blk_span = 1 if is_session_layout else int(pyramid.get("leaf_width", self.block_size))
 
         level_offsets_list: list[int] = []
         cur_off = 0
@@ -1864,6 +2821,13 @@ class TemporalSSA(nn.Module):
         max_nodes_per_query = 0
         total_scored_nodes = 0
         o_batches: list[torch.Tensor] = []
+        scored_batches: list[torch.Tensor] = []
+
+        n_leaves_total = int(leaf_end.shape[1])
+        frontier_lut_dev: torch.Tensor | None = None
+        frontier_len_dev: torch.Tensor | None = None
+        frontier_max_f = 0
+        lut_loaded = False
 
         for b in range(bsz):
             l_end_b = leaf_end[b]  # [N_leaves]
@@ -1871,63 +2835,183 @@ class TemporalSSA(nn.Module):
             l_val_b = leaf_val[b]  # [N_leaves]
             dec_b = decision_ts_ns[b]  # [T]
 
-            # Pass 8B #5: Exact joint O((T+N_l) log N_l) causal & prefix leaf frontier!
+            # Pass 8B #5: Exact joint O((T+N_l) log^2 N_l) causal & prefix leaf frontier!
             hi_b = _compute_hi_leaves_joint_nlogn(l_end_b, l_max_p_b, l_val_b, dec_b)
-            hi_buckets: dict[int, list[int]] = {}
-            for q_idx, hi_val in enumerate(hi_b.tolist()):
-                if q_idx >= q_start and hi_val > 0:
-                    hi_buckets.setdefault(int(hi_val), []).append(q_idx)
+            hi_arr = _cpu_ndarray_view_zero_sync(hi_b)
+            if hi_arr is not None:
+                hi_buckets: dict[int, list[int]] = {}
+                for q_idx in range(q_start, seq_len):
+                    hi_val = int(hi_arr[q_idx])
+                    if hi_val > 0:
+                        hi_buckets.setdefault(hi_val, []).append(q_idx)
 
-            # P1-6: Accumulate active slices in O(T * D) and perform ONE single index_copy!
-            q_parts: list[torch.Tensor] = []
-            o_parts: list[torch.Tensor] = []
-            for hi_val in sorted(hi_buckets.keys()):
-                q_list = hi_buckets[hi_val]
-                gids_t = frontier_cache.get(hi_val)
-                if gids_t is None:
-                    gids = _radix4_causal_frontier_gids(
-                        hi_val, level_offsets, block_size=eff_blk_span
+                q_parts: list[torch.Tensor] = []
+                o_parts: list[torch.Tensor] = []
+                scored_np = np.zeros(seq_len, dtype=np.int64)
+                for hi_val in sorted(hi_buckets.keys()):
+                    q_list = hi_buckets[hi_val]
+                    gids_t = frontier_cache.get(hi_val)
+                    if gids_t is None:
+                        gids = _radix4_causal_frontier_gids(
+                            hi_val, level_offsets, block_size=eff_blk_span
+                        )
+                        gids_t = torch.tensor(gids, dtype=torch.int64, device=device)
+                        frontier_cache[hi_val] = gids_t
+                    n_f = int(gids_t.numel())
+                    if n_f == 0:
+                        continue
+                    if n_f > max_nodes_per_query:
+                        max_nodes_per_query = n_f
+                    total_scored_nodes += len(q_list) * n_f
+                    scored_np[q_list] = n_f
+
+                    q_idx_t = torch.tensor(q_list, dtype=torch.int64, device=device)
+                    q_sub = q_h[b : b + 1, :, q_idx_t, :]  # [1, H, n_q, D_h]
+                    k_sub = self._expand_kv_heads(flat_k[b : b + 1, :, gids_t, :])
+                    v_sub = self._expand_kv_heads(flat_v[b : b + 1, :, gids_t, :])
+
+                    dec_sub = dec_b[q_idx_t].view(1, -1, 1)  # [1, n_q, 1]
+                    q_pos_sub = q_idx_t.view(1, -1, 1)  # [1, n_q, 1]
+                    f_val = flat_val[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
+                    f_end = flat_end[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
+                    f_max_p = flat_max_pos[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
+                    m_sub = (
+                        (f_val & (f_end <= dec_sub) & (f_max_p <= q_pos_sub))
+                        .unsqueeze(1)
+                        .expand(1, self.n_heads, len(q_list), n_f)
                     )
-                    gids_t = torch.tensor(gids, dtype=torch.int64, device=device)
-                    frontier_cache[hi_val] = gids_t
-                n_f = int(gids_t.numel())
-                if n_f == 0:
-                    continue
-                if n_f > max_nodes_per_query:
-                    max_nodes_per_query = n_f
-                total_scored_nodes += len(q_list) * n_f
+                    o_sub = tiled_fp32_fp64_softmax_twosum_attn(
+                        q_sub,
+                        k_sub,
+                        v_sub,
+                        m_sub,
+                        softcap=self.softcap,
+                        block_n=64,
+                        return_fp64=True,
+                    )
+                    q_parts.append(q_idx_t)
+                    o_parts.append(o_sub.squeeze(0))
 
-                q_idx_t = torch.tensor(q_list, dtype=torch.int64, device=device)
-                q_sub = q_h[b : b + 1, :, q_idx_t, :]  # [1, H, n_q, D_h]
-                k_sub = self._expand_kv_heads(flat_k[b : b + 1, :, gids_t, :])
-                v_sub = self._expand_kv_heads(flat_v[b : b + 1, :, gids_t, :])
-
-                dec_sub = dec_b[q_idx_t].view(1, -1, 1)  # [1, n_q, 1]
-                q_pos_sub = q_idx_t.view(1, -1, 1)  # [1, n_q, 1]
-                f_val = flat_val[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
-                f_end = flat_end[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
-                f_max_p = flat_max_pos[b : b + 1, gids_t].unsqueeze(1)  # [1, 1, n_f]
-                m_sub = (
-                    (f_val & (f_end <= dec_sub) & (f_max_p <= q_pos_sub))
-                    .unsqueeze(1)
-                    .expand(1, self.n_heads, len(q_list), n_f)
+                o_b = torch.zeros(
+                    (self.n_heads, seq_len, self.head_dim), dtype=torch.float64, device=device
                 )
-                o_sub = tiled_fp32_fp64_softmax_twosum_attn(
-                    q_sub, k_sub, v_sub, m_sub, softcap=self.softcap, block_n=64, return_fp64=True
+                if q_parts:
+                    all_q = torch.cat(q_parts, dim=0)
+                    all_o = torch.cat(o_parts, dim=1)
+                    o_b = o_b.index_copy(1, all_q, all_o)
+
+                o_batches.append(o_b)
+                scored_batches.append(torch.from_numpy(scored_np))
+                continue
+
+            # Pure zero-sync device path (`cuda`, `meta`, `FakeTensor`, `vmap`): cached static LUT
+            if not lut_loaded:
+                frontier_lut_dev, frontier_len_dev, frontier_max_f = _get_frontier_lut_cached(
+                    n_leaves_total,
+                    level_offsets,
+                    eff_blk_span,
+                    device,
+                    is_fake=_is_fake_tensor(hi_b),
                 )
-                q_parts.append(q_idx_t)
-                o_parts.append(o_sub.squeeze(0))
+                lut_loaded = True
 
-            o_b = torch.zeros(
-                (self.n_heads, seq_len, self.head_dim), dtype=torch.float64, device=device
-            )
-            if q_parts:
-                all_q = torch.cat(q_parts, dim=0)
-                all_o = torch.cat(o_parts, dim=1)
-                o_b = o_b.index_copy(1, all_q, all_o)
+            if (
+                frontier_lut_dev is not None
+                and frontier_len_dev is not None
+                and frontier_max_f > 0
+                and q_start < seq_len
+            ):
+                # Tight positional static upper bound (exact 0 whenever no leaf can close!)
+                for q_i in range(q_start, seq_len):
+                    hi_ub = min(
+                        n_leaves_total,
+                        (q_i + 1) if is_session_layout else ((q_i + 1) // eff_blk_span),
+                    )
+                    nf_ub = (
+                        len(
+                            _radix4_causal_frontier_gids(
+                                hi_ub, level_offsets, block_size=eff_blk_span
+                            )
+                        )
+                        if hi_ub > 0
+                        else 0
+                    )
+                    if nf_ub > max_nodes_per_query:
+                        max_nodes_per_query = nf_ub
+                    total_scored_nodes += nf_ub
 
+                hi_sp = torch.clamp(hi_b[q_start:], min=0, max=n_leaves_total)
+                scored_sp = frontier_len_dev[hi_sp]
+                if q_start > 0:
+                    scored_b = torch.cat(
+                        [torch.zeros(q_start, dtype=torch.int64, device=device), scored_sp],
+                        dim=0,
+                    )
+                else:
+                    scored_b = scored_sp
+                gids_q = frontier_lut_dev[hi_sp]  # [T_sp, max_f]
+                gid_ok = gids_q >= 0
+                safe_gid = torch.where(gid_ok, gids_q, torch.zeros_like(gids_q))
+                n_all_nodes = int(flat_k.shape[2])
+                q_chunk = 256
+                o_chunks: list[torch.Tensor] = []
+                if q_start > 0:
+                    o_chunks.append(
+                        torch.zeros(
+                            (self.n_heads, q_start, self.head_dim),
+                            dtype=torch.float64,
+                            device=device,
+                        )
+                    )
+                for q0 in range(q_start, seq_len, q_chunk):
+                    q1 = min(q0 + q_chunk, seq_len)
+                    tc = q1 - q0
+                    sg_c = torch.clamp(
+                        safe_gid[q0 - q_start : q1 - q_start], min=0, max=max(0, n_all_nodes - 1)
+                    )
+                    ok_c = gid_ok[q0 - q_start : q1 - q_start] & (n_all_nodes > 0)
+                    flat_sg = sg_c.reshape(-1)
+                    kc_g = flat_k[b : b + 1, :, flat_sg, :].view(
+                        1, self.n_kv_heads, tc, frontier_max_f, self.head_dim
+                    )
+                    vc_g = flat_v[b : b + 1, :, flat_sg, :].view(
+                        1, self.n_kv_heads, tc, frontier_max_f, self.head_dim
+                    )
+                    f_val_c = flat_val[b, flat_sg].view(tc, frontier_max_f)
+                    f_end_c = flat_end[b, flat_sg].view(tc, frontier_max_f)
+                    f_mp_c = flat_max_pos[b, flat_sg].view(tc, frontier_max_f)
+                    dec_c = dec_b[q0:q1].unsqueeze(1)
+                    q_pos_c = torch.arange(q0, q1, dtype=torch.int64, device=device).unsqueeze(1)
+                    m_c = (
+                        (ok_c & f_val_c & (f_end_c <= dec_c) & (f_mp_c <= q_pos_c))
+                        .view(1, 1, tc, frontier_max_f)
+                        .expand(1, self.n_heads, tc, frontier_max_f)
+                    )
+                    o_c = tiled_fp32_fp64_softmax_twosum_gathered_attn(
+                        q_h[b : b + 1, :, q0:q1, :],
+                        self._expand_kv_heads(kc_g),
+                        self._expand_kv_heads(vc_g),
+                        m_c,
+                        softcap=self.softcap,
+                        block_n=64,
+                        return_fp64=True,
+                    )
+                    o_chunks.append(o_c.squeeze(0))
+                o_b = torch.cat(o_chunks, dim=1)
+            else:
+                o_b = torch.zeros(
+                    (self.n_heads, seq_len, self.head_dim), dtype=torch.float64, device=device
+                )
+                scored_b = torch.zeros(seq_len, dtype=torch.int64, device=device)
             o_batches.append(o_b)
+            scored_batches.append(scored_b)
 
+        if bsz == 0:
+            pyramid["branch_a_scored_nodes_per_query"] = torch.zeros(
+                (0, seq_len), dtype=torch.int64, device=device
+            )
+            return torch.zeros_like(q_h), 0, 0
+        pyramid["branch_a_scored_nodes_per_query"] = torch.stack(scored_batches, dim=0)
         return torch.stack(o_batches, dim=0), max_nodes_per_query, total_scored_nodes
 
     def _branch_b_selected_block_attention(
@@ -1992,8 +3076,10 @@ class TemporalSSA(nn.Module):
             .reshape(bsz, n_g, seq_len, k_tokens)
         )
 
-        # Gather fine K, V once per GQA group and chunk across query dimension for low RAM.
-        o_out = torch.zeros_like(q_h)
+        # Gather fine K, V once per GQA group and chunk across query dimension (out-of-place/vmap).
+        if seq_len == 0:
+            return torch.zeros_like(q_h)
+        o_chunks: list[torch.Tensor] = []
         q_chunk = 256
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(q0 + q_chunk, seq_len)
@@ -2011,17 +3097,77 @@ class TemporalSSA(nn.Module):
             m_h = self._expand_kv_heads(tok_mask[:, :, q0:q1, :])
             rb_h = self._expand_kv_heads(route_bias_tok[:, :, q0:q1, :])
 
-            o_out[:, :, q0:q1, :] = tiled_fp32_fp64_softmax_twosum_gathered_attn(
-                q_h[:, :, q0:q1, :],
-                k_h,
-                v_h,
-                m_h,
-                softcap=self.softcap,
-                route_bias=rb_h,
-                block_n=leaf_width,
-                return_fp64=True,
+            o_chunks.append(
+                tiled_fp32_fp64_softmax_twosum_gathered_attn(
+                    q_h[:, :, q0:q1, :],
+                    k_h,
+                    v_h,
+                    m_h,
+                    softcap=self.softcap,
+                    route_bias=rb_h,
+                    block_n=leaf_width,
+                    return_fp64=True,
+                )
             )
-        return o_out
+        return torch.cat(o_chunks, dim=2)
+
+    @staticmethod
+    def _check_cpu_clocks_monotone_zero_sync(
+        ts_avail_ns: torch.Tensor | None,
+        decision_ts_ns: torch.Tensor | None,
+        token_valid: torch.Tensor | None,
+        *,
+        squeezed: bool,
+        bsz: int,
+        seq_len: int,
+    ) -> bool:
+        """Zero-sync monotonicity proof when explicit clocks are CPU-resident (before H2D)."""
+        if seq_len <= 1:
+            return True
+        if ts_avail_ns is None and decision_ts_ns is None:
+            return True
+        if ts_avail_ns is not None and _cpu_ndarray_view_zero_sync(ts_avail_ns) is None:
+            return False
+        if decision_ts_ns is not None and _cpu_ndarray_view_zero_sync(decision_ts_ns) is None:
+            return False
+        if token_valid is not None and _cpu_ndarray_view_zero_sync(token_valid) is None:
+            return False
+        if ts_avail_ns is None:
+            ts_np = np.broadcast_to(np.arange(seq_len, dtype=np.int64)[None, :], (bsz, seq_len))
+        else:
+            ts_arr = _cpu_ndarray_view_zero_sync(ts_avail_ns)
+            if ts_arr is None:
+                return False
+            ts_np = np.asarray(ts_arr, dtype=np.int64)
+            if squeezed and ts_np.ndim == 1:
+                ts_np = ts_np[None, :]
+        if decision_ts_ns is None:
+            dec_np = ts_np
+        else:
+            dec_arr = _cpu_ndarray_view_zero_sync(decision_ts_ns)
+            if dec_arr is None:
+                return False
+            dec_np = np.asarray(dec_arr, dtype=np.int64)
+            if squeezed and dec_np.ndim == 1:
+                dec_np = dec_np[None, :]
+        if ts_np.shape != (bsz, seq_len) or dec_np.shape != (bsz, seq_len):
+            return False
+        ts_ok = (ts_np > -(1 << 62)) & (ts_np < (1 << 62))
+        if token_valid is not None:
+            v_arr = _cpu_ndarray_view_zero_sync(token_valid)
+            if v_arr is None:
+                return False
+            v_np = np.asarray(v_arr, dtype=np.bool_)
+            if squeezed and v_np.ndim == 1:
+                v_np = v_np[None, :]
+            if v_np.shape != (bsz, seq_len):
+                return False
+            t_val_np = v_np & ts_ok
+        else:
+            t_val_np = ts_ok
+        ts_eff = np.where(t_val_np, ts_np, -(1 << 62))
+        run_max = np.maximum.accumulate(ts_eff, axis=-1)
+        return not bool(np.any(run_max > dec_np))
 
     def _can_use_fused_k1(
         self,
@@ -2040,37 +3186,105 @@ class TemporalSSA(nn.Module):
         mode = self.use_fused_triton if use_fused_override is None else use_fused_override
         if mode is False:
             return False
+        if (
+            type(q_h) is not torch.Tensor
+            or type(k_g) is not torch.Tensor
+            or type(v_g) is not torch.Tensor
+            or bool(torch._C._functorch.is_functorch_wrapped_tensor(q_h))
+        ):
+            return False
         dev = q_h.device
+        if dev.type == "meta":
+            return False
+        if dev.type == "cuda" and not torch.cuda.is_available():
+            return False
         if dev.type != "cuda" and mode is not True:
             return False
-        if self.head_dim <= 0 or self.head_dim > 256 or int(q_h.shape[-2]) == 0:
+        if (
+            self.head_dim <= 0
+            or self.head_dim > 256
+            or int(q_h.shape[-2]) == 0
+            or q_h.numel() == 0
+            or k_g.numel() == 0
+            or v_g.numel() == 0
+        ):
             return False
-        capturing = _is_cuda_stream_capturing(dev)
+        if dev.type == "cuda":
+            # Zero-sync CUDA contract: dispatch to K1-TSSA with dyadic FP64->FP32 scaling
+            # whenever clocks are verified monotone (implicit, T<=1, CPU-verified pre-H2D, or
+            # explicit assume_monotone_clocks=True); opaque unverified CUDA clocks stay on the
+            # zero-sync dual-clock path to prevent PIT lookahead leakage without host syncs.
+            return bool(clocks_default_monotone)
         if not clocks_default_monotone:
-            if capturing:
-                return False
             n_p = int(q_h.shape[-2])
             if window_size is None:
                 pos = torch.arange(n_p, dtype=torch.int64, device=dev)
                 causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
                 eff_key = causal.unsqueeze(0) & t_valid.unsqueeze(1)
-                if bool((eff_key & (ts_avail.unsqueeze(1) > dec_ts.unsqueeze(2))).any().item()):
+                viol_arr = _cpu_ndarray_view_zero_sync(
+                    eff_key & (ts_avail.unsqueeze(1) > dec_ts.unsqueeze(2))
+                )
+                if viol_arr is None or bool(viol_arr.any()):
                     return False
             else:
-                # Conservative monotone check: running max of active ts_avail[<=i] <= dec_ts[i]
                 neg_inf = torch.full_like(ts_avail, -(1 << 62))
                 ts_eff = torch.where(t_valid, ts_avail, neg_inf)
                 run_max = torch.cummax(ts_eff, dim=-1).values
-                if bool((run_max > dec_ts).any().item()):
+                viol_arr = _cpu_ndarray_view_zero_sync(run_max > dec_ts)
+                if viol_arr is None or bool(viol_arr.any()):
                     return False
-        if not capturing:
-            # Keep extreme FP32-overflow inputs (e.g. FLT_MAX stress tests) on the exact FP64 path.
-            max_abs = torch.stack(
-                [q_h.detach().abs().amax(), k_g.detach().abs().amax(), v_g.detach().abs().amax()]
-            ).amax()
-            if not bool(torch.isfinite(max_abs).item()) or float(max_abs.item()) > 1e18:
-                return False
         return True
+
+    def _call_fused_k1_dyadic_fp64(
+        self,
+        q_h: torch.Tensor,
+        k_g: torch.Tensor,
+        v_g: torch.Tensor,
+        t_valid: torch.Tensor,
+        *,
+        window_size: int | None,
+    ) -> torch.Tensor:
+        """Invoke ``fused_causal_tssa_fp32`` with per-token Q/K guard & pointwise 2-limb V."""
+        from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
+
+        bsz = int(q_h.shape[0])
+        capturing = _is_cuda_stream_capturing(q_h.device)
+        needs_grad = torch.is_grad_enabled() and (
+            q_h.requires_grad or k_g.requires_grad or v_g.requires_grad
+        )
+        if needs_grad:
+            return _DyadicFusedK1Fn.apply(
+                q_h,
+                k_g,
+                v_g,
+                t_valid,
+                self.w_v.weight.detach(),
+                self.softcap,
+                window_size,
+                capturing,
+            )
+
+        q_f32, k_f32, v_lo32, v_hi32, _, _, scale_w, _ = (
+            _dyadic_decompose_f64_qkv_pointwise_for_fp32_k1(
+                q_h, k_g, v_g, w_v_weight=self.w_v.weight
+            )
+        )
+        o_cat = fused_causal_tssa_fp32(
+            torch.cat([q_f32, q_f32], dim=0),
+            torch.cat([k_f32, k_f32], dim=0),
+            torch.cat([v_lo32, v_hi32], dim=0),
+            valid_mask=torch.cat([t_valid, t_valid], dim=0),
+            temperature=1.0,
+            softcap=self.softcap,
+            window_size=window_size,
+            check_finite=False,
+            assume_finite_inputs=capturing,
+        )
+        if isinstance(o_cat, tuple):
+            o_cat = o_cat[0]
+        o_lo = o_cat[:bsz].to(torch.float64)
+        o_hi = o_cat[bsz:].to(torch.float64)
+        return (o_lo + o_hi * (2.0**110)) * scale_w
 
     def _branch_c_swa_attention(
         self,
@@ -2087,6 +3301,8 @@ class TemporalSSA(nn.Module):
         """Branch C: exact causal sliding-window attention (``w = window_size``)."""
         bsz, _, seq_len, _ = q_h.shape
         device = q_h.device
+        if seq_len == 0:
+            return torch.zeros_like(q_h)
         win = min(self.window_size, seq_len)
         if self._can_use_fused_k1(
             q_h,
@@ -2099,26 +3315,10 @@ class TemporalSSA(nn.Module):
             use_fused_override=use_fused_override,
             window_size=win,
         ):
-            from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
+            return self._call_fused_k1_dyadic_fp64(q_h, k_g, v_g, token_valid, window_size=win)
 
-            capturing = _is_cuda_stream_capturing(device)
-            o_f32 = fused_causal_tssa_fp32(
-                q_h.to(torch.float32),
-                k_g.to(torch.float32),
-                v_g.to(torch.float32),
-                valid_mask=token_valid,
-                temperature=1.0,
-                softcap=self.softcap,
-                window_size=win,
-                check_finite=not capturing,
-                assume_finite_inputs=capturing,
-            )
-            if isinstance(o_f32, tuple):
-                o_f32 = o_f32[0]
-            return o_f32.to(torch.float64)
-        o_out = torch.zeros_like(q_h)
-
-        # Chunk along Q to keep peak memory O(q_chunk * win * D).
+        # Chunk along Q to keep peak memory O(q_chunk * win * D) (out-of-place for vmap).
+        o_chunks: list[torch.Tensor] = []
         q_chunk = 256
         offsets = torch.arange(-(win - 1), 1, dtype=torch.int64, device=device)  # [win]
         for q0 in range(0, seq_len, q_chunk):
@@ -2142,16 +3342,18 @@ class TemporalSSA(nn.Module):
             v_h = self._expand_kv_heads(v_c)
             m_h = mask_c.unsqueeze(1).expand(bsz, self.n_heads, t_c, win)
 
-            o_out[:, :, q0:q1, :] = tiled_fp32_fp64_softmax_twosum_gathered_attn(
-                q_h[:, :, q0:q1, :],
-                k_h,
-                v_h,
-                m_h,
-                softcap=self.softcap,
-                block_n=64,
-                return_fp64=True,
+            o_chunks.append(
+                tiled_fp32_fp64_softmax_twosum_gathered_attn(
+                    q_h[:, :, q0:q1, :],
+                    k_h,
+                    v_h,
+                    m_h,
+                    softcap=self.softcap,
+                    block_n=64,
+                    return_fp64=True,
+                )
             )
-        return o_out
+        return torch.cat(o_chunks, dim=2)
 
     def _compute_causal_dense_prefix(
         self,
@@ -2179,23 +3381,8 @@ class TemporalSSA(nn.Module):
             use_fused_override=use_fused_override,
             window_size=None,
         ):
-            from mars_titan.v15.kernels.triton_v15_ssa_kernels import fused_causal_tssa_fp32
-
-            capturing = _is_cuda_stream_capturing(device)
-            o_f32 = fused_causal_tssa_fp32(
-                q_h.to(torch.float32),
-                k_g.to(torch.float32),
-                v_g.to(torch.float32),
-                valid_mask=t_valid,
-                temperature=1.0,
-                softcap=self.softcap,
-                window_size=None,
-                check_finite=not capturing,
-                assume_finite_inputs=capturing,
-            )
-            if isinstance(o_f32, tuple):
-                o_f32 = o_f32[0]
-            return o_f32.to(torch.float64).transpose(1, 2).contiguous().view(bsz, n_p, self.d_model)
+            o_f64 = self._call_fused_k1_dyadic_fp64(q_h, k_g, v_g, t_valid, window_size=None)
+            return o_f64.transpose(1, 2).contiguous().view(bsz, n_p, self.d_model)
         k_h = self._expand_kv_heads(k_g)
         v_h = self._expand_kv_heads(v_g)
         pos = torch.arange(n_p, dtype=torch.int64, device=device)
@@ -2229,6 +3416,7 @@ class TemporalSSA(nn.Module):
         final_block_complete: bool = False,
         return_trace: bool = False,
         use_fused_triton: bool | None = None,
+        assume_monotone_clocks: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, TemporalSSATrace]:
         """Forward pass for ``T-SSA`` with per-query prefix-causal auto-dense (3B-P1-3 + P0-9).
 
@@ -2381,7 +3569,52 @@ class TemporalSSA(nn.Module):
         use_full_dense = bool(force_dense) or (
             (not force_sparse) and (seq_len <= self.dense_threshold)
         )
-        clocks_default_monotone = (ts_avail_ns is None) and (decision_ts_ns is None)
+        if seq_len == 0 or bsz == 0:
+            out_empty = _attach_strict_fp32_backward_guard(
+                h_in.squeeze(0) if squeezed else h_in, "TemporalSSA.forward"
+            )
+            if return_trace:
+                if use_full_dense:
+                    return out_empty, TemporalSSATrace("dense", None, None, None, None)
+                return out_empty, TemporalSSATrace(
+                    mode="sparse",
+                    selected_blocks=torch.empty(
+                        (bsz, self.n_kv_heads, seq_len, 0), dtype=torch.int64, device=device
+                    ),
+                    selected_block_scores=torch.empty(
+                        (bsz, self.n_kv_heads, seq_len, 0), dtype=torch.float64, device=device
+                    ),
+                    branch_gates=torch.empty((bsz, seq_len, 3), dtype=torch.float32, device=device),
+                    block_usage_counts=torch.empty((0,), dtype=torch.float64, device=device),
+                    n_leaves=0,
+                    tree_levels=0,
+                    branch_a_max_nodes_per_query=0,
+                    branch_a_total_scored_nodes=0,
+                    leaf_exists_mask=torch.empty((0,), dtype=torch.bool, device=device),
+                    branch_a_scored_nodes_per_query=torch.empty(
+                        (bsz, seq_len), dtype=torch.int64, device=device
+                    ),
+                )
+            return out_empty
+
+        if assume_monotone_clocks is not None and type(assume_monotone_clocks) is not bool:
+            raise TypeError(
+                "assume_monotone_clocks must be strict bool or None, "
+                f"got {type(assume_monotone_clocks).__name__}"
+            )
+        mono_opt_in = (
+            self.assume_monotone_clocks
+            if assume_monotone_clocks is None
+            else assume_monotone_clocks
+        )
+        clocks_default_monotone = mono_opt_in or self._check_cpu_clocks_monotone_zero_sync(
+            ts_avail_ns,
+            decision_ts_ns,
+            token_valid,
+            squeezed=squeezed,
+            bsz=bsz,
+            seq_len=seq_len,
+        )
         if use_full_dense:
             o_cat64 = self._compute_causal_dense_prefix(
                 q_h,
@@ -2435,6 +3668,7 @@ class TemporalSSA(nn.Module):
         o_cmp_h, ba_max_nodes, ba_total_scored = self._branch_a_pyramid_attention(
             q_h, dec_ts, pyramid, q_start=n_dense_prefix
         )
+        ba_scored_per_q: torch.Tensor = pyramid["branch_a_scored_nodes_per_query"]
         sel_blocks, sel_diff_score, usage = self._top_down_select_leaves(
             q_grp, dec_ts, pyramid, q_start=n_dense_prefix, q_avail=row_q_valid
         )
@@ -2507,11 +3741,24 @@ class TemporalSSA(nn.Module):
         out_final = _attach_strict_fp32_backward_guard(
             h_out.squeeze(0) if squeezed else h_out, "TemporalSSA.forward"
         )
+        slot_exists_mask = pyramid["leaf_exists"].any(dim=0).detach()
+        if (
+            not bool(torch._C._functorch.is_functorch_wrapped_tensor(slot_exists_mask))
+            and not _is_fake_tensor(slot_exists_mask)
+            and not slot_exists_mask.is_meta
+        ):
+            self._last_leaf_exists_mask = slot_exists_mask
+
         if return_trace:
             sel_b_trace = sel_blocks.detach()
             if n_dense_prefix > 0:
-                sel_b_trace = sel_b_trace.clone()
-                sel_b_trace[:, :, :n_dense_prefix, :] = -1
+                sel_b_trace = torch.cat(
+                    [
+                        torch.full_like(sel_b_trace[:, :, :n_dense_prefix, :], -1),
+                        sel_b_trace[:, :, n_dense_prefix:, :],
+                    ],
+                    dim=2,
+                )
             trace = TemporalSSATrace(
                 mode="sparse",
                 selected_blocks=sel_b_trace,
@@ -2522,6 +3769,8 @@ class TemporalSSA(nn.Module):
                 tree_levels=len(pyramid["levels_k"]),
                 branch_a_max_nodes_per_query=ba_max_nodes,
                 branch_a_total_scored_nodes=ba_total_scored,
+                leaf_exists_mask=slot_exists_mask,
+                branch_a_scored_nodes_per_query=ba_scored_per_q.detach(),
             )
             return out_final, trace
         return out_final
@@ -2571,6 +3820,8 @@ def temporal_ssa_fp64_reference(
     h_in = (x.unsqueeze(0) if squeezed else x).to(torch.float64)
     bsz, seq_len, _ = h_in.shape
     device = h_in.device
+    if seq_len == 0 or bsz == 0:
+        return h_in.squeeze(0).clone() if squeezed else h_in.clone()
     pos_inf_i64 = 1 << 62
     neg_inf_i64 = -(1 << 62)
 
@@ -2720,25 +3971,53 @@ def temporal_ssa_fp64_reference(
             leaf_exists,
             leaf_next_sess_tok,
             leaf_last_tok,
-        ) = _build_session_leaf_layout(seq_len, blk, sess_t, t_valid, final_block_complete)
+            tok_leaf_id64,
+            tok_slot_id64,
+        ) = _build_session_leaf_layout_with_tok_map(
+            seq_len, blk, sess_t, t_valid, final_block_complete
+        )
         leaf_width = int(leaf_tok_idx.shape[-1])
         slot_has_tok = leaf_tok_idx >= 0
         safe_tok_l = torch.where(slot_has_tok, leaf_tok_idx, torch.zeros_like(leaf_tok_idx))
-        flat_tok_l = safe_tok_l.view(bsz, -1)
-        idx_kv = flat_tok_l.view(bsz, n_leaves * leaf_width, 1, 1).expand(
+        flat_tok_l = safe_tok_l.view(bsz, n_leaves * leaf_width)
+
+        pos_w = torch.softmax(module.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
+        tok_in_leaf64 = (tok_leaf_id64 >= 0) & t_valid
+        safe_lid64 = torch.where(tok_in_leaf64, tok_leaf_id64, torch.zeros_like(tok_leaf_id64))
+        safe_sid64 = torch.where(tok_in_leaf64, tok_slot_id64, torch.zeros_like(tok_slot_id64))
+        w_tok64 = torch.where(
+            tok_in_leaf64, pos_w[safe_sid64], torch.zeros_like(tok_leaf_id64, dtype=torch.float64)
+        )
+        w_sum64 = torch.zeros((bsz, n_leaves), dtype=torch.float64, device=device).scatter_add(
+            1, safe_lid64, w_tok64
+        )
+        leaf_valid = w_sum64 > 0.0
+        w_sum_tok64 = torch.gather(
+            torch.where(leaf_valid, w_sum64, torch.ones_like(w_sum64)), 1, safe_lid64
+        )
+        w_tok_norm64 = torch.where(tok_in_leaf64, w_tok64 / w_sum_tok64, torch.zeros_like(w_tok64))
+        w4 = w_tok_norm64.view(bsz, seq_len, 1, 1)
+        m4 = tok_in_leaf64.view(bsz, seq_len, 1, 1)
+        idx_l64 = safe_lid64.view(bsz, seq_len, 1, 1).expand(
             -1, -1, module.n_kv_heads, module.head_dim
         )
-        k_blks = torch.gather(k_cmp_tok, 1, idx_kv).view(
-            bsz, n_leaves, leaf_width, module.n_kv_heads, module.head_dim
+        k_leaf = (
+            torch.zeros(
+                (bsz, n_leaves, module.n_kv_heads, module.head_dim),
+                dtype=torch.float64,
+                device=device,
+            )
+            .scatter_add(1, idx_l64, torch.where(m4, k_cmp_tok * w4, torch.zeros_like(k_cmp_tok)))
+            .transpose(1, 2)
         )
-        v_blks = torch.gather(v_cmp_tok, 1, idx_kv).view(
-            bsz, n_leaves, leaf_width, module.n_kv_heads, module.head_dim
-        )
-        k_blks = torch.where(
-            slot_has_tok.unsqueeze(-1).unsqueeze(-1), k_blks, torch.zeros_like(k_blks)
-        )
-        v_blks = torch.where(
-            slot_has_tok.unsqueeze(-1).unsqueeze(-1), v_blks, torch.zeros_like(v_blks)
+        v_leaf = (
+            torch.zeros(
+                (bsz, n_leaves, module.n_kv_heads, module.head_dim),
+                dtype=torch.float64,
+                device=device,
+            )
+            .scatter_add(1, idx_l64, torch.where(m4, v_cmp_tok * w4, torch.zeros_like(v_cmp_tok)))
+            .transpose(1, 2)
         )
         ts_g = torch.gather(ts_avail, 1, flat_tok_l).view(bsz, n_leaves, leaf_width)
         val_g = torch.gather(t_valid, 1, flat_tok_l).view(bsz, n_leaves, leaf_width)
@@ -2779,18 +4058,17 @@ def temporal_ssa_fp64_reference(
             val_blks, ts_raw_blks, torch.full_like(ts_raw_blks, pos_inf_i64)
         )
         ts_end_blks = torch.where(val_blks, ts_raw_blks, torch.full_like(ts_raw_blks, neg_inf_i64))
-
-    pos_w = torch.softmax(module.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
-    w_eff = torch.where(
-        val_blks,
-        pos_w.view(1, 1, leaf_width).expand(bsz, n_leaves, leaf_width),
-        torch.zeros_like(val_blks, dtype=torch.float64),
-    )
-    w_sum = torch.sum(w_eff, dim=-1, keepdim=True)
-    leaf_valid = w_sum.squeeze(-1) > 0.0
-    w_norm = w_eff / torch.where(w_sum > 0.0, w_sum, torch.ones_like(w_sum))
-    k_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm, k_blks)
-    v_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm, v_blks)
+        pos_w = torch.softmax(module.cmp_pos_logits.to(torch.float64), dim=0)[:leaf_width]
+        w_eff = torch.where(
+            val_blks,
+            pos_w.view(1, 1, leaf_width).expand(bsz, n_leaves, leaf_width),
+            torch.zeros_like(val_blks, dtype=torch.float64),
+        )
+        w_sum = torch.sum(w_eff, dim=-1, keepdim=True)
+        leaf_valid = w_sum.squeeze(-1) > 0.0
+        w_norm = w_eff / torch.where(w_sum > 0.0, w_sum, torch.ones_like(w_sum))
+        k_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm, k_blks)
+        v_leaf = torch.einsum("bnl,bnlgd->bgnd", w_norm, v_blks)
     inf_ts = torch.full((bsz, n_leaves), pos_inf_i64, dtype=torch.int64, device=device)
     leaf_start64 = torch.where(leaf_valid, torch.amin(ts_start_blks, dim=-1), inf_ts)
     constituent_end = torch.amax(ts_end_blks, dim=-1)
@@ -2973,33 +4251,88 @@ def temporal_ssa_fp64_reference(
         hi_b = _compute_hi_leaves_joint_nlogn(
             leaf_end[b], leaf_max_pos64[b], leaf_valid[b], dec_ts[b]
         )
-        hi_buckets: dict[int, list[int]] = {}
-        for q_idx, hi_val in enumerate(hi_b.tolist()):
-            if q_idx >= n_dense_prefix and hi_val > 0:
-                hi_buckets.setdefault(int(hi_val), []).append(q_idx)
-        for hi_val, q_list in hi_buckets.items():
-            gids = _radix4_causal_frontier_gids(hi_val, lv_offs_t, block_size=eff_blk_span)
-            if not gids:
-                continue
-            gids_t = torch.tensor(gids, dtype=torch.int64, device=device)
-            q_idx_t = torch.tensor(q_list, dtype=torch.int64, device=device)
-            q_sub = q_h[b : b + 1, :, q_idx_t, :]
-            k_sub = _expand64(flat_k64[b : b + 1, :, gids_t, :])
-            v_sub = _expand64(flat_v64[b : b + 1, :, gids_t, :])
-            dec_sub = dec_ts[b, q_idx_t].view(1, -1, 1)
-            q_pos_sub = q_idx_t.view(1, -1, 1)
-            m_sub = (
-                (
-                    flat_va64[b : b + 1, gids_t].unsqueeze(1)
-                    & (flat_e64[b : b + 1, gids_t].unsqueeze(1) <= dec_sub)
-                    & (flat_mp64[b : b + 1, gids_t].unsqueeze(1) <= q_pos_sub)
+        hi_arr = _cpu_ndarray_view_zero_sync(hi_b)
+        if hi_arr is not None:
+            hi_buckets: dict[int, list[int]] = {}
+            for q_idx in range(n_dense_prefix, seq_len):
+                hi_val = int(hi_arr[q_idx])
+                if hi_val > 0:
+                    hi_buckets.setdefault(hi_val, []).append(q_idx)
+            for hi_val, q_list in hi_buckets.items():
+                gids = _radix4_causal_frontier_gids(hi_val, lv_offs_t, block_size=eff_blk_span)
+                if not gids:
+                    continue
+                gids_t = torch.tensor(gids, dtype=torch.int64, device=device)
+                q_idx_t = torch.tensor(q_list, dtype=torch.int64, device=device)
+                q_sub = q_h[b : b + 1, :, q_idx_t, :]
+                k_sub = _expand64(flat_k64[b : b + 1, :, gids_t, :])
+                v_sub = _expand64(flat_v64[b : b + 1, :, gids_t, :])
+                dec_sub = dec_ts[b, q_idx_t].view(1, -1, 1)
+                q_pos_sub = q_idx_t.view(1, -1, 1)
+                m_sub = (
+                    (
+                        flat_va64[b : b + 1, gids_t].unsqueeze(1)
+                        & (flat_e64[b : b + 1, gids_t].unsqueeze(1) <= dec_sub)
+                        & (flat_mp64[b : b + 1, gids_t].unsqueeze(1) <= q_pos_sub)
+                    )
+                    .unsqueeze(1)
+                    .expand(1, module.n_heads, len(q_list), len(gids))
                 )
-                .unsqueeze(1)
-                .expand(1, module.n_heads, len(q_list), len(gids))
+                o_cmp_h[b : b + 1, :, q_idx_t, :] = dense_masked_attention_fp64_reference(
+                    q_sub, k_sub, v_sub, m_sub, softcap=module.softcap
+                )
+        elif n_dense_prefix < seq_len:
+            n_lv_tot = int(leaf_end.shape[1])
+            lut_dev, _, max_f = _get_frontier_lut_cached(
+                n_lv_tot,
+                lv_offs_t,
+                eff_blk_span,
+                device,
+                is_fake=_is_fake_tensor(hi_b),
             )
-            o_cmp_h[b : b + 1, :, q_idx_t, :] = dense_masked_attention_fp64_reference(
-                q_sub, k_sub, v_sub, m_sub, softcap=module.softcap
-            )
+            if lut_dev is not None and max_f > 0:
+                gids_q = lut_dev[torch.clamp(hi_b[n_dense_prefix:], min=0, max=n_lv_tot)]
+                gid_ok = gids_q >= 0
+                n_all_n = int(flat_k64.shape[2])
+                safe_gid = torch.clamp(
+                    torch.where(gid_ok, gids_q, torch.zeros_like(gids_q)),
+                    min=0,
+                    max=max(0, n_all_n - 1),
+                )
+                tc = seq_len - n_dense_prefix
+                flat_sg = safe_gid.reshape(-1)
+                kc_g = flat_k64[b : b + 1, :, flat_sg, :].view(
+                    1, module.n_kv_heads, tc, max_f, module.head_dim
+                )
+                vc_g = flat_v64[b : b + 1, :, flat_sg, :].view(
+                    1, module.n_kv_heads, tc, max_f, module.head_dim
+                )
+                m_c = (
+                    (
+                        gid_ok
+                        & (n_all_n > 0)
+                        & flat_va64[b, flat_sg].view(tc, max_f)
+                        & (
+                            flat_e64[b, flat_sg].view(tc, max_f)
+                            <= dec_ts[b, n_dense_prefix:].unsqueeze(1)
+                        )
+                        & (
+                            flat_mp64[b, flat_sg].view(tc, max_f)
+                            <= torch.arange(
+                                n_dense_prefix, seq_len, dtype=torch.int64, device=device
+                            ).unsqueeze(1)
+                        )
+                    )
+                    .view(1, 1, tc, max_f)
+                    .expand(1, module.n_heads, tc, max_f)
+                )
+                o_cmp_h[b : b + 1, :, n_dense_prefix:, :] = gathered_attention_fp64_reference(
+                    q_h[b : b + 1, :, n_dense_prefix:, :],
+                    _expand64(kc_g),
+                    _expand64(vc_g),
+                    m_c,
+                    softcap=module.softcap,
+                )
 
     # Branch B in pure FP64 on the exact fixed selected blocks.
     if fixed_trace.selected_blocks is None:
@@ -3165,8 +4498,7 @@ def temporal_ssa_fp64_reference(
     else:
         g_in = h_q_clean
 
-    g_hid = torch.nn.functional.silu(_lin64(module.gate_mlp[0], g_in))  # type: ignore[arg-type]
-    raw_g = torch.sigmoid(_lin64(module.gate_mlp[2], g_hid))  # type: ignore[arg-type]
+    raw_g = torch.sigmoid(_apply_pointwise_fp64(module.gate_mlp, g_in))
     g_cmp = module.g_cmp_floor + (1.0 - module.g_cmp_floor) * raw_g[..., 0:1]
     g_slc = raw_g[..., 1:2]
     g_swa = raw_g[..., 2:3]

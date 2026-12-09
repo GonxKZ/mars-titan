@@ -40,9 +40,11 @@ import math
 import sys
 import threading
 import weakref
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from typing import Any, Literal
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -103,9 +105,212 @@ __all__ = [
     "build_f5_mup_optimizer",
     "build_mars_titan_f5_apex_agentic",
     "compute_f5_composite_loss",
+    "f5_known_active_fm8_codes_context",
 ]
 
 VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
+_FM8_NUM_BUCKETS: int = 128
+_FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
+_FM8_LEGAL_SET: frozenset[int] = frozenset(_FM8_LEGAL_CODES)
+_FM8_LEGAL_CACHE: dict[torch.device, tuple[Tensor, Tensor]] = {}
+_F5_KNOWN_ACTIVE_FM8_CODES: contextvars.ContextVar[tuple[tuple[int, ...], bool] | None] = (
+    contextvars.ContextVar("_F5_KNOWN_ACTIVE_FM8_CODES", default=None)
+)
+
+
+@contextlib.contextmanager
+def f5_known_active_fm8_codes_context(
+    codes: Iterable[int] | None,
+    *,
+    pure_single_unmasked: bool = False,
+) -> Any:
+    """Zero-sync active `FM-8` partition hint from outer isolated forward dispatcher.
+
+    Materializes and fail-closed validates ``codes`` eagerly into an immutable canonical
+    ``tuple[int, ...]`` so single-pass iterators/generators never exhaust across calls and
+    invalid codes/booleans are rejected immediately. ``pure_single_unmasked=True`` is an
+    explicit opt-in contract asserting zero ``-1`` PAD rows and matching ``last_fm8_ids``.
+    """
+    if type(pure_single_unmasked) is not bool:
+        raise TypeError(
+            f"pure_single_unmasked must be strict bool, got {type(pure_single_unmasked).__name__}"
+        )
+    hint_val: tuple[tuple[int, ...], bool] | None
+    if codes is None:
+        if pure_single_unmasked:
+            raise ValueError("pure_single_unmasked=True requires non-None single-code `codes`")
+        hint_val = None
+    else:
+        if isinstance(codes, (str, bytes, Tensor)):
+            raise TypeError(
+                f"codes must be an iterable of int FM-8 partition codes, got {type(codes).__name__}"
+            )
+        try:
+            raw_items = list(codes)
+        except TypeError as exc:
+            raise TypeError(
+                f"codes must be an iterable of int FM-8 partition codes, got {type(codes).__name__}"
+            ) from exc
+        if len(raw_items) == 0:
+            raise ValueError("codes in f5_known_active_fm8_codes_context must be non-empty")
+        seen: set[int] = set()
+        for item in raw_items:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError(
+                    "FM-8 hint code must be strict int (not bool), "
+                    f"got {item!r} ({type(item).__name__})"
+                )
+            c_i = int(item)
+            if c_i not in _FM8_LEGAL_SET:
+                raise ValueError(
+                    f"ILLEGAL_FM8_PARTITION_ID in f5_known_active_fm8_codes_context: got {c_i}, "
+                    f"allowed={_FM8_LEGAL_CODES}"
+                )
+            seen.add(c_i)
+        norm_codes = tuple(c for c in _FM8_LEGAL_CODES if c in seen)
+        if pure_single_unmasked and len(norm_codes) != 1:
+            raise ValueError(
+                f"pure_single_unmasked=True requires exactly 1 legal FM-8 code, got {norm_codes}"
+            )
+        hint_val = (norm_codes, pure_single_unmasked)
+    tok = _F5_KNOWN_ACTIVE_FM8_CODES.set(hint_val)
+    try:
+        yield
+    finally:
+        _F5_KNOWN_ACTIVE_FM8_CODES.reset(tok)
+
+
+def _extract_cpu_int_set_zero_sync(t: Tensor) -> set[int] | None:
+    """Read signed integer codes from a plain CPU tensor via NumPy buffer protocol.
+
+    Returns ``None`` on ``FakeTensor``, tensor subclasses, functorch wrappers, non-CPU devices,
+    or unreadable views so callers fall back safely to ``_FM8_LEGAL_CODES`` with ``0``
+    ``data_ptr()`` accesses, ``0`` warnings under ``-W error``, and ``0`` ATen host-sync ops.
+    """
+    if type(t) is not Tensor or t.device.type != "cpu":
+        return None
+    if (
+        t.layout != torch.strided
+        or t.is_conj()
+        or t.is_neg()
+        or bool(torch._C._functorch.is_functorch_wrapped_tensor(t))
+    ):
+        return None
+    if t.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+        return None
+    if int(t.numel()) == 0:
+        return set()
+    try:
+        arr = np.asarray(t.detach())
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    return {int(v) for v in np.unique(arr)}
+
+
+def _get_fm8_legal_tables(device: torch.device) -> tuple[Tensor, Tensor]:
+    """Return cached `(codes_9 [9], lut_128 [128])` on `device` (0 syncs, 0 `torch.tensor`)."""
+    cached = _FM8_LEGAL_CACHE.get(device)
+    if cached is not None:
+        return cached
+    codes = torch.empty((len(_FM8_LEGAL_CODES),), dtype=torch.int64)
+    lut = torch.zeros((_FM8_NUM_BUCKETS,), dtype=torch.int64)
+    for idx, code in enumerate(_FM8_LEGAL_CODES):
+        codes[idx] = int(code)
+        lut[int(code)] = idx
+    res = (codes.to(device=device), lut.to(device=device))
+    _FM8_LEGAL_CACHE[device] = res
+    return res
+
+
+def _phase_demod_fm8_zero_sync(
+    phase_demod: CrossSectionalPhaseDemodulator,
+    h: Tensor,
+    fm8_partition_ids: Tensor,
+    *,
+    single_part_legacy_parity: bool = False,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Zero-sync 128-bucket `FM-8`-isolated SO(2) cross-sectional phase demodulation."""
+    from .granular_heads import _prepare_fm8_buckets
+
+    orig_dtype = h.dtype
+    device = h.device
+    cd = _calc_dtype(orig_dtype)
+    n_assets = int(h.shape[0])
+    if n_assets == 0:
+        z0 = torch.zeros((), device=device, dtype=orig_dtype)
+        return torch.zeros_like(h), dict(phase_coherence_mean=z0, demod_gate_mean=z0)
+
+    _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+    hc = h.to(dtype=cd)
+    fin_row = torch.isfinite(hc).all(dim=-1) & valid_p
+    h_clean = torch.where(fin_row.unsqueeze(-1), hc, torch.zeros_like(hc))
+
+    n_pairs = int(phase_demod.n_pairs)
+    d_even = 2 * n_pairs
+    z_pairs = h_clean[:, :d_even].view(n_assets, n_pairs, 2)
+    re = z_pairs[:, :, 0]
+    im = z_pairs[:, :, 1]
+
+    mag_inv = torch.rsqrt(re * re + im * im + float(phase_demod.eps))
+    re_hat = torch.where(fin_row.unsqueeze(-1), re * mag_inv, torch.zeros_like(re))
+    im_hat = torch.where(fin_row.unsqueeze(-1), im * mag_inv, torch.zeros_like(im))
+
+    w_row = fin_row.to(dtype=cd).unsqueeze(-1)
+    idx_p = p_safe.unsqueeze(-1).expand(n_assets, n_pairs)
+    sum_re = torch.zeros((_FM8_NUM_BUCKETS, n_pairs), device=device, dtype=cd)
+    sum_im = torch.zeros((_FM8_NUM_BUCKETS, n_pairs), device=device, dtype=cd)
+    cnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=cd)
+    sum_re.scatter_add_(0, idx_p, re_hat)
+    sum_im.scatter_add_(0, idx_p, im_hat)
+    cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), w_row)
+
+    inv_n_b = 1.0 / cnt_b.clamp_min(1.0)
+    c_re_b = sum_re * inv_n_b
+    c_im_b = sum_im * inv_n_b
+    r_sq_b = c_re_b * c_re_b + c_im_b * c_im_b
+    coh_b = torch.sqrt(r_sq_b + float(phase_demod.eps))
+    eps_u = 1e-16 if cd == torch.float64 else 1e-10
+    u_denom = torch.sqrt(r_sq_b + eps_u)
+    r_w = r_sq_b / (r_sq_b + eps_u)
+    u_raw_re = r_w * (c_re_b / u_denom) + (1.0 - r_w)
+    u_raw_im = r_w * (c_im_b / u_denom)
+    u_norm_inv = torch.rsqrt(u_raw_re * u_raw_re + u_raw_im * u_raw_im + eps_u)
+    u_re = (u_raw_re * u_norm_inv)[p_safe]
+    u_im = (u_raw_im * u_norm_inv)[p_safe]
+    coherence = coh_b[p_safe]
+    has_pair_xsec = (cnt_b > 1.0)[p_safe]
+
+    demod_re = re * u_re + im * u_im
+    demod_im = im * u_re - re * u_im
+
+    g_pair = torch.tanh(
+        phase_demod.gamma.to(device=device, dtype=cd).unsqueeze(0)
+        + phase_demod.coherence_scale.to(device=device, dtype=cd).unsqueeze(0) * coherence
+    )
+    g_eff = torch.where(has_pair_xsec, g_pair, torch.zeros_like(g_pair))
+    out_re = re + g_eff * (demod_re - re)
+    out_im = im + g_eff * (demod_im - im)
+    out_even = torch.stack((out_re, out_im), dim=-1).view(n_assets, d_even)
+    if d_even < int(h_clean.shape[1]):
+        h_out = torch.cat((out_even, h_clean[:, d_even:]), dim=-1)
+    else:
+        h_out = out_even
+    h_out = torch.where(valid_p.unsqueeze(-1), h_out, torch.zeros_like(h_out)).to(dtype=orig_dtype)
+    coh_valid = torch.where(fin_row.unsqueeze(-1), coherence, torch.zeros_like(coherence))
+    coh_mean = (coh_valid.mean(dim=-1).sum() / fin_row.to(dtype=cd).sum().clamp_min(1.0)).to(
+        dtype=orig_dtype
+    )
+    gate_mean = (
+        torch.where(fin_row.unsqueeze(-1), g_eff.abs(), torch.zeros_like(g_eff)).mean(dim=-1).sum()
+        / fin_row.to(dtype=cd).sum().clamp_min(1.0)
+    ).to(dtype=orig_dtype)
+    if single_part_legacy_parity:
+        p_single = valid_p.all() & (p_safe == p_safe[:1]).all()
+        h_leg, d_leg = phase_demod(torch.where(p_single, h, torch.zeros_like(h)))
+        h_out = torch.where(p_single, h_leg, h_out)
+        coh_mean = torch.where(p_single, d_leg["phase_coherence_mean"], coh_mean)
+        gate_mean = torch.where(p_single, d_leg["demod_gate_mean"], gate_mean)
+    return h_out, dict(phase_coherence_mean=coh_mean, demod_gate_mean=gate_mean)
 
 
 def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -302,12 +507,16 @@ class _F5MoETrunkWrapper(nn.Module):
         context: Tensor,
         exposures: Tensor | None,
         rmt_loadings: Tensor | None,
+        *,
+        update_buffers: bool = True,
     ):
         payload = (context, exposures, rmt_loadings)
         scope: dict[str, Any] = {
             "ctx": payload,
             "z_losses": [],
             "load_ratios": [],
+            "expert_loads": [],
+            "update_buffers": bool(update_buffers),
             "_ckpt_refs": [],
             "_enter_ckpt_ref": _weak_ckpt_tok_ref(),
         }
@@ -410,13 +619,15 @@ class _F5MoETrunkWrapper(nn.Module):
                         _b.copy_(_post)
         else:
             y, diag = self.moe(u, context=ctx, exposures=exp, rmt_loadings=rmt, residual=False)
+        scope_upd = True if scope is None else bool(scope.get("update_buffers", True))
         if scope is not None and not is_recomp:
             scope["z_losses"].append(diag["router_z_loss"])
             scope["load_ratios"].append(diag["load_max_min_ratio"])
+            scope["expert_loads"].append(diag["expert_loads"].detach())
         elif not is_recomp and self._ctx_box:
             self._z_losses.append(diag["router_z_loss"])
             self._load_ratios.append(diag["load_max_min_ratio"])
-        if self.training and not is_recomp:
+        if self.training and not is_recomp and scope_upd:
             self.moe.update_balance_bias(diag["expert_loads"])
         return y
 
@@ -445,11 +656,12 @@ class _F5PhaseDemodHead(nn.Module):
         self._step_mod_mask: list[Tensor | None] = []
 
     @contextlib.contextmanager
-    def step_scope(self, mod_mask: Tensor | None):
+    def step_scope(self, mod_mask: Tensor | None, *, update_buffers: bool = True):
         scope: dict[str, Any] = {
             "mod_mask": mod_mask,
             "last_coherence": [],
             "holonic_diags": [],
+            "update_buffers": bool(update_buffers),
             "_ckpt_refs": [],
             "_enter_ckpt_ref": _weak_ckpt_tok_ref(),
         }
@@ -486,7 +698,14 @@ class _F5PhaseDemodHead(nn.Module):
         self._step_mod_mask.clear()
         return out
 
-    def forward(self, h: Tensor, exposures: Tensor | None = None) -> dict[str, Tensor]:
+    def forward(
+        self,
+        h: Tensor,
+        exposures: Tensor | None = None,
+        *,
+        fm8_partition_ids: Tensor | None = None,
+        single_part_legacy_parity: bool = False,
+    ) -> dict[str, Tensor]:
         oid = id(self)
         smap = _F5_HEAD_SCOPES.get()
         scope = smap.get(oid) if smap is not None else None
@@ -551,7 +770,10 @@ class _F5PhaseDemodHead(nn.Module):
                         h, modality_mask=mm_val, update_persistence=False
                     )
             else:
-                h_eff, h_diag = self.holonic_tower(h, modality_mask=mm_val)
+                scope_upd = True if scope is None else bool(scope.get("update_buffers", True))
+                h_eff, h_diag = self.holonic_tower(
+                    h, modality_mask=mm_val, update_persistence=bool(self.training and scope_upd)
+                )
             if scope is not None and not is_recomp:
                 scope["holonic_diags"].append(h_diag)
                 scope["last_coherence"] = [h_diag["r_scale3_universe"]]
@@ -560,7 +782,15 @@ class _F5PhaseDemodHead(nn.Module):
                 self._last_coherence.clear()
                 self._last_coherence.append(h_diag["r_scale3_universe"])
         elif self.phase_demod is not None and int(h.shape[0]) > 0:
-            h_eff, diag = self.phase_demod(h)
+            if fm8_partition_ids is not None:
+                h_eff, diag = _phase_demod_fm8_zero_sync(
+                    self.phase_demod,
+                    h,
+                    fm8_partition_ids,
+                    single_part_legacy_parity=single_part_legacy_parity,
+                )
+            else:
+                h_eff, diag = self.phase_demod(h)
             if scope is not None and not is_recomp:
                 scope["last_coherence"] = [diag["phase_coherence_mean"]]
             elif not is_recomp and self._step_mod_mask:
@@ -568,6 +798,13 @@ class _F5PhaseDemodHead(nn.Module):
                 self._last_coherence.append(diag["phase_coherence_mean"])
         else:
             h_eff = h
+        if fm8_partition_ids is not None:
+            return self.whitened_head(
+                h_eff,
+                exposures=exposures,
+                fm8_partition_ids=fm8_partition_ids,
+                single_part_legacy_parity=single_part_legacy_parity,
+            )
         return self.whitened_head(h_eff, exposures=exposures)
 
 
@@ -626,9 +863,11 @@ class AgenticToolConsensusBlock(nn.Module):
             nn.init.zeros_(proj.bias)
 
         self.spec_norm = nn.LayerNorm(d)
-        # GRPO-LOTO router over the 6 specialist branches
+        # GRPO-LOTO router over the 6 specialist branches (width-scaled std for O(1) logits!)
         self.loto_router = nn.Linear(d + self.context_dim, self.NUM_SPECIALISTS)
-        nn.init.normal_(self.loto_router.weight, std=0.02)
+        nn.init.normal_(
+            self.loto_router.weight, std=0.02 / math.sqrt(float(self.loto_router.in_features))
+        )
         nn.init.zeros_(self.loto_router.bias)
         self.register_buffer(
             "grpo_loto_prior_bias", torch.zeros(self.NUM_SPECIALISTS, dtype=torch.float32)
@@ -744,11 +983,16 @@ class AgenticToolConsensusBlock(nn.Module):
         adv_usd: Tensor | None,
         mod_mask: Tensor | None,
         mod_age: Tensor | None,
-        update_tool_buffers: bool = True,
+        update_tool_buffers: bool | None = None,
+        fm8_partition_ids: Tensor | None = None,
+        active_mask: Tensor | None = None,
     ) -> dict[str, Any]:
         """Run Wave-6B T1..T6 tools -> 6 Specialists -> GRPO-LOTO -> Precision Consensus."""
         n_assets = int(h_core.shape[0])
         dev, orig_dt = h_core.device, h_core.dtype
+        do_update = (
+            bool(self.training) if update_tool_buffers is None else bool(update_tool_buffers)
+        )
         if n_assets == 0:
             z0 = torch.zeros((), device=dev, dtype=orig_dt)
             return dict(
@@ -762,95 +1006,259 @@ class AgenticToolConsensusBlock(nn.Module):
                 mean_epistemic_var=z0,
             )
 
-        # Build strictly causal [B=1, N, ...] inputs for MarketAnalysisToolSuite (0 lookahead!)
+        # Build strictly causal inputs for MarketAnalysisToolSuite (0 lookahead, 0 syncs!)
         la = _sanitize(loop_alphas.float())  # [N, K_signals]
         if la.ndim == 1:
             la = la.unsqueeze(-1)
-        fam_scores = la.unsqueeze(0)  # [1, N, K]
         v_1d = vol_pred[:, 0] if vol_pred.ndim >= 2 else vol_pred.reshape(n_assets)
         e_1d = epist_err[:, 0] if epist_err.ndim >= 2 else epist_err.reshape(n_assets)
-        vol = _sanitize(v_1d.float(), fill=0.02).clamp(1e-4, 1.0).unsqueeze(0)
-        mask = torch.ones((1, n_assets), device=dev, dtype=torch.float32)
-        unc = (_sanitize(e_1d.float(), fill=0.02) * 10.0).clamp(0.0, 10.0).unsqueeze(0)
-
-        # Construct causal candidate weights from current draft signal for T2/T6 evaluation
-        a_draft = la.mean(dim=-1)
-        a_c = a_draft - a_draft.mean()
-        w_cand = (a_c / a_c.abs().sum().clamp_min(1e-6)).clamp(-0.08, 0.08).unsqueeze(0)
-        wp = (
-            _sanitize(w_prev.float()).reshape(1, n_assets)
+        vol_1d = _sanitize(v_1d.float(), fill=0.02).clamp(1e-4, 1.0)
+        unc_1d = (_sanitize(e_1d.float(), fill=0.02) * 10.0).clamp(0.0, 10.0)
+        wp_1d = (
+            _sanitize(w_prev.float()).reshape(n_assets)
             if (w_prev is not None and int(w_prev.numel()) == n_assets)
-            else torch.zeros((1, n_assets), device=dev, dtype=torch.float32)
+            else torch.zeros((n_assets,), device=dev, dtype=torch.float32)
         )
-        adv = (
-            _sanitize(adv_usd.float(), fill=1e7).clamp_min(1e4).reshape(1, n_assets)
+        adv_1d = (
+            _sanitize(adv_usd.float(), fill=1e7).clamp_min(1e4).reshape(n_assets)
             if (adv_usd is not None and int(adv_usd.numel()) == n_assets)
-            else torch.full((1, n_assets), 1e7, device=dev, dtype=torch.float32)
+            else torch.full((n_assets,), 1e7, device=dev, dtype=torch.float32)
         )
-
-        # Regime vector from cross-sectional mean of context
         ctx_f = _sanitize(ctx.float(), clip=8.0)
         r_dim = self.market_tools.t3_turbulence.regime_dim
         if int(ctx_f.shape[-1]) >= r_dim:
-            reg_vec = ctx_f[:, :r_dim].mean(dim=0, keepdim=True)
+            ctx_reg = ctx_f[:, :r_dim]
         else:
-            pad_r = torch.zeros((1, r_dim - int(ctx_f.shape[-1])), device=dev, dtype=torch.float32)
-            reg_vec = torch.cat((ctx_f.mean(dim=0, keepdim=True), pad_r), dim=-1)
+            pad_r = torch.zeros(
+                (n_assets, r_dim - int(ctx_f.shape[-1])), device=dev, dtype=torch.float32
+            )
+            ctx_reg = torch.cat((ctx_f, pad_r), dim=-1)
 
-        mm = (
-            _sanitize(mod_mask.float()).clamp(0.0, 1.0).unsqueeze(0)
-            if (mod_mask is not None and mod_mask.shape == (n_assets, 5))
-            else torch.ones((1, n_assets, 5), device=dev, dtype=torch.float32)
-        )
-        ma = (
-            _sanitize(mod_age.float()).clamp(0.0, 600.0).unsqueeze(0)
+        if mod_mask is not None and mod_mask.shape == (n_assets, 5):
+            if mod_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+                mm_i = mod_mask.to(device=dev)
+                mm_2d = ((mm_i >= 0) & (mm_i <= 1)).to(dtype=torch.float32)
+            else:
+                mm_2d = _sanitize(mod_mask.float()).clamp(0.0, 1.0)
+        else:
+            mm_2d = torch.ones((n_assets, 5), device=dev, dtype=torch.float32)
+        ma_2d = (
+            _sanitize(mod_age.float()).clamp(0.0, 600.0)
             if (mod_age is not None and mod_age.shape == (n_assets, 5))
-            else torch.zeros((1, n_assets, 5), device=dev, dtype=torch.float32)
+            else torch.zeros((n_assets, 5), device=dev, dtype=torch.float32)
         )
         # 5-modality signal slices from h_core splits (exact 5 non-empty splits for any D >= 5!)
         mod_chunks = torch.tensor_split(h_core.float(), 5, dim=-1)
-        mod_s = torch.stack([ch.mean(dim=-1) for ch in mod_chunks], dim=-1).unsqueeze(0)
+        mod_s_2d = torch.stack([ch.mean(dim=-1) for ch in mod_chunks], dim=-1)
+        a_draft = la.mean(dim=-1)
 
-        t_out = self.market_tools(
-            family_scores=fam_scores,
-            w_cand=w_cand,
-            w_prev=wp,
-            vol=vol,
-            adv_usd=adv,
-            asset_mask=mask,
-            asset_uncertainty=unc,
-            regime_features=reg_vec,
-            mod_scores=mod_s,
-            mod_mask=mm,
-            mod_age=ma,
-        )
-        if update_tool_buffers:
-            self.market_tools.update_causal_buffers(
-                regime_features=reg_vec,
-                vol=vol,
-                asset_mask=mask,
-                active_mod_frac=t_out["t4"]["active_mod_frac"],
-            )
-
-        # Build the 6 specialist embeddings [N, 6, D]
         w_dt = self.spec_projs[0].weight.dtype
-        hc = _sanitize(h_core.to(dtype=w_dt))
-        g1 = t_out["t1"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
-        a1 = t_out["t1"]["asset_vec"].squeeze(0).to(dtype=w_dt)
-        g2 = t_out["t2"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
-        a2 = t_out["t2"]["asset_vec"].squeeze(0).to(dtype=w_dt)
-        g3 = t_out["t3"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
-        a3 = t_out["t3"]["asset_vec"].squeeze(0).to(dtype=w_dt)
-        g4 = t_out["t4"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
-        a4 = t_out["t4"]["asset_vec"].squeeze(0).to(dtype=w_dt)
-        g56 = (
-            torch.cat((t_out["t5"]["global_vec"], t_out["t6"]["global_vec"]), dim=-1)
-            .to(dtype=w_dt)
-            .expand(n_assets, -1)
-        )
-        a56 = torch.cat(
-            (t_out["t5"]["asset_vec"].squeeze(0), t_out["t6"]["asset_vec"].squeeze(0)), dim=-1
-        ).to(dtype=w_dt)
+        valid_p: Tensor | None = None
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, valid_p, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, dev)
+            codes_9, lut_128 = _get_fm8_legal_tables(dev)
+            b_idx = lut_128[p_safe]  # [N] in 0..8
+            mask_bn = (p_safe.unsqueeze(0) == codes_9.unsqueeze(1)) & valid_p.unsqueeze(0)  # [9, N]
+            mask_bn_f = mask_bn.to(dtype=torch.float32)
+            cnt_b = mask_bn_f.sum(dim=1, keepdim=True).clamp_min(1.0)  # [9, 1]
+
+            # Per-bucket zero-sync masked inputs (0.000e+00 bleed across buckets & PAD!)
+            a_b = a_draft.unsqueeze(0) * mask_bn_f
+            a_mean_b = a_b.sum(dim=1, keepdim=True) / cnt_b
+            a_c_b = (a_b - a_mean_b) * mask_bn_f
+            w_cand_b = (a_c_b / a_c_b.abs().sum(dim=1, keepdim=True).clamp_min(1e-6)).clamp(
+                -0.08, 0.08
+            )
+            reg_vec_b = (ctx_reg.unsqueeze(0) * mask_bn_f.unsqueeze(-1)).sum(dim=1) / cnt_b
+            fam_scores_b = la.unsqueeze(0) * mask_bn_f.unsqueeze(-1)
+            wp_b = wp_1d.unsqueeze(0) * mask_bn_f
+            vol_b = torch.where(mask_bn, vol_1d.unsqueeze(0), vol_1d.new_full((), 0.02))
+            adv_b = torch.where(mask_bn, adv_1d.unsqueeze(0), adv_1d.new_full((), 1e7))
+            unc_b = unc_1d.unsqueeze(0) * mask_bn_f
+            mod_s_b = mod_s_2d.unsqueeze(0) * mask_bn_f.unsqueeze(-1)
+            mm_b = mm_2d.unsqueeze(0) * mask_bn_f.unsqueeze(-1)
+            ma_b = ma_2d.unsqueeze(0) * mask_bn_f.unsqueeze(-1)
+
+            t_out_b = self.market_tools(
+                family_scores=fam_scores_b,
+                w_cand=w_cand_b,
+                w_prev=wp_b,
+                vol=vol_b,
+                adv_usd=adv_b,
+                asset_mask=mask_bn_f,
+                asset_uncertainty=unc_b,
+                regime_features=reg_vec_b,
+                mod_scores=mod_s_b,
+                mod_mask=mm_b,
+                mod_age=ma_b,
+            )
+            if do_update:
+                v_f_all = valid_p.to(dtype=torch.float32)
+                reg_all = (ctx_reg * v_f_all.unsqueeze(-1)).sum(dim=0, keepdim=True) / (
+                    v_f_all.sum().clamp_min(1.0)
+                )
+                act_frac_all = (
+                    (t_out_b["t4"]["active_mod_frac"] * mask_bn_f.sum(dim=1)).sum()
+                    / v_f_all.sum().clamp_min(1.0)
+                ).reshape(1)
+                self.market_tools.update_causal_buffers(
+                    regime_features=reg_all,
+                    vol=vol_1d.unsqueeze(0),
+                    asset_mask=v_f_all.unsqueeze(0),
+                    active_mod_frac=act_frac_all,
+                )
+
+            ar_n = torch.arange(n_assets, device=dev, dtype=torch.int64)
+            g1 = t_out_b["t1"]["global_vec"].to(dtype=w_dt)[b_idx]
+            a1 = t_out_b["t1"]["asset_vec"].to(dtype=w_dt)[b_idx, ar_n]
+            g2 = t_out_b["t2"]["global_vec"].to(dtype=w_dt)[b_idx]
+            a2 = t_out_b["t2"]["asset_vec"].to(dtype=w_dt)[b_idx, ar_n]
+            g3 = t_out_b["t3"]["global_vec"].to(dtype=w_dt)[b_idx]
+            a3 = t_out_b["t3"]["asset_vec"].to(dtype=w_dt)[b_idx, ar_n]
+            g4 = t_out_b["t4"]["global_vec"].to(dtype=w_dt)[b_idx]
+            a4 = t_out_b["t4"]["asset_vec"].to(dtype=w_dt)[b_idx, ar_n]
+            g56 = torch.cat((t_out_b["t5"]["global_vec"], t_out_b["t6"]["global_vec"]), dim=-1).to(
+                dtype=w_dt
+            )[b_idx]
+            a56 = torch.cat(
+                (
+                    t_out_b["t5"]["asset_vec"][b_idx, ar_n],
+                    t_out_b["t6"]["asset_vec"][b_idx, ar_n],
+                ),
+                dim=-1,
+            ).to(dtype=w_dt)
+            rel_n = torch.where(
+                valid_p,
+                t_out_b["t4"]["asset_mod_reliability"][b_idx, ar_n],
+                torch.zeros(
+                    (n_assets,), device=dev, dtype=t_out_b["t4"]["asset_mod_reliability"].dtype
+                ),
+            )
+            t_out: dict[str, Any] = dict(
+                tool_global_vec=t_out_b["tool_global_vec"].mean(dim=0, keepdim=True),
+                t4=dict(asset_mod_reliability=rel_n.unsqueeze(0)),
+            )
+            hc_raw = _sanitize(h_core.to(dtype=w_dt))
+            hc = torch.where(valid_p.unsqueeze(-1), hc_raw, torch.zeros_like(hc_raw))
+            ctx_f = torch.where(valid_p.unsqueeze(-1), ctx_f, torch.zeros_like(ctx_f))
+        elif active_mask is not None:
+            am_b = active_mask.to(device=dev, dtype=torch.bool).reshape(n_assets)
+            am_f = am_b.to(dtype=torch.float32)
+            all_act = am_b.all()
+            cnt_a = am_f.sum().clamp_min(1.0)
+            valid_p = am_b
+
+            a_m = a_draft * am_f
+            a_mean_m = torch.where(all_act, a_draft.mean(), a_m.sum() / cnt_a)
+            a_c = (a_draft - a_mean_m) * am_f
+            w_cand = (a_c / a_c.abs().sum().clamp_min(1e-6)).clamp(-0.08, 0.08).unsqueeze(0)
+            reg_m = (ctx_reg * am_f.unsqueeze(-1)).sum(dim=0, keepdim=True) / cnt_a
+            reg_vec = torch.where(all_act, ctx_reg.mean(dim=0, keepdim=True), reg_m)
+            fam_scores = (la * am_f.unsqueeze(-1)).unsqueeze(0)
+            wp = (wp_1d * am_f).unsqueeze(0)
+            vol = torch.where(am_b, vol_1d, vol_1d.new_full((), 0.02)).unsqueeze(0)
+            adv = torch.where(am_b, adv_1d, adv_1d.new_full((), 1e7)).unsqueeze(0)
+            unc = (unc_1d * am_f).unsqueeze(0)
+            mod_s = (mod_s_2d * am_f.unsqueeze(-1)).unsqueeze(0)
+            mm = (mm_2d * am_f.unsqueeze(-1)).unsqueeze(0)
+            ma = (ma_2d * am_f.unsqueeze(-1)).unsqueeze(0)
+            mask = am_f.unsqueeze(0)
+
+            t_out = self.market_tools(
+                family_scores=fam_scores,
+                w_cand=w_cand,
+                w_prev=wp,
+                vol=vol,
+                adv_usd=adv,
+                asset_mask=mask,
+                asset_uncertainty=unc,
+                regime_features=reg_vec,
+                mod_scores=mod_s,
+                mod_mask=mm,
+                mod_age=ma,
+            )
+            if do_update:
+                self.market_tools.update_causal_buffers(
+                    regime_features=reg_vec,
+                    vol=vol,
+                    asset_mask=mask,
+                    active_mod_frac=t_out["t4"]["active_mod_frac"],
+                )
+            hc_raw = _sanitize(h_core.to(dtype=w_dt))
+            hc = torch.where(am_b.unsqueeze(-1), hc_raw, torch.zeros_like(hc_raw))
+            ctx_f = torch.where(am_b.unsqueeze(-1), ctx_f, torch.zeros_like(ctx_f))
+            g1 = t_out["t1"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a1 = t_out["t1"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g2 = t_out["t2"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a2 = t_out["t2"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g3 = t_out["t3"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a3 = t_out["t3"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g4 = t_out["t4"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a4 = t_out["t4"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g56 = (
+                torch.cat((t_out["t5"]["global_vec"], t_out["t6"]["global_vec"]), dim=-1)
+                .to(dtype=w_dt)
+                .expand(n_assets, -1)
+            )
+            a56 = torch.cat(
+                (t_out["t5"]["asset_vec"].squeeze(0), t_out["t6"]["asset_vec"].squeeze(0)),
+                dim=-1,
+            ).to(dtype=w_dt)
+        else:
+            fam_scores = la.unsqueeze(0)  # [1, N, K]
+            vol = vol_1d.unsqueeze(0)
+            mask = torch.ones((1, n_assets), device=dev, dtype=torch.float32)
+            unc = unc_1d.unsqueeze(0)
+            a_c = a_draft - a_draft.mean()
+            w_cand = (a_c / a_c.abs().sum().clamp_min(1e-6)).clamp(-0.08, 0.08).unsqueeze(0)
+            wp = wp_1d.unsqueeze(0)
+            adv = adv_1d.unsqueeze(0)
+            reg_vec = ctx_reg.mean(dim=0, keepdim=True)
+            mm = mm_2d.unsqueeze(0)
+            ma = ma_2d.unsqueeze(0)
+            mod_s = mod_s_2d.unsqueeze(0)
+
+            t_out = self.market_tools(
+                family_scores=fam_scores,
+                w_cand=w_cand,
+                w_prev=wp,
+                vol=vol,
+                adv_usd=adv,
+                asset_mask=mask,
+                asset_uncertainty=unc,
+                regime_features=reg_vec,
+                mod_scores=mod_s,
+                mod_mask=mm,
+                mod_age=ma,
+            )
+            if do_update:
+                self.market_tools.update_causal_buffers(
+                    regime_features=reg_vec,
+                    vol=vol,
+                    asset_mask=mask,
+                    active_mod_frac=t_out["t4"]["active_mod_frac"],
+                )
+
+            hc = _sanitize(h_core.to(dtype=w_dt))
+            g1 = t_out["t1"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a1 = t_out["t1"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g2 = t_out["t2"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a2 = t_out["t2"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g3 = t_out["t3"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a3 = t_out["t3"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g4 = t_out["t4"]["global_vec"].to(dtype=w_dt).expand(n_assets, -1)
+            a4 = t_out["t4"]["asset_vec"].squeeze(0).to(dtype=w_dt)
+            g56 = (
+                torch.cat((t_out["t5"]["global_vec"], t_out["t6"]["global_vec"]), dim=-1)
+                .to(dtype=w_dt)
+                .expand(n_assets, -1)
+            )
+            a56 = torch.cat(
+                (t_out["t5"]["asset_vec"].squeeze(0), t_out["t6"]["asset_vec"].squeeze(0)), dim=-1
+            ).to(dtype=w_dt)
 
         s0 = self.spec_projs[0](hc)
         s1 = self.spec_projs[1](torch.cat((hc, g1, a1), dim=-1))
@@ -882,16 +1290,29 @@ class AgenticToolConsensusBlock(nn.Module):
         # Include light residual contribution from spec_alphas so probe trains cleanly too!
         probe_blend = (spec_alphas * r_weights).sum(dim=-1, keepdim=True)
         delta_alpha = scale * (self.agentic_alpha_head(h_cons) + 0.05 * probe_blend)
+        h_agentic = hc + 0.25 * h_cons
+        ep_delta = cons_diag["epistemic_logvar_delta"]
+        ep_var = cons_diag["tool_epistemic_var"]
+        mean_ep_var = cons_diag["mean_epistemic_var"]
+        if valid_p is not None:
+            vcol = valid_p.unsqueeze(-1)
+            h_agentic = torch.where(vcol, h_agentic, torch.zeros_like(h_agentic))
+            delta_alpha = torch.where(vcol, delta_alpha, torch.zeros_like(delta_alpha))
+            spec_alphas = torch.where(vcol, spec_alphas, torch.zeros_like(spec_alphas))
+            r_weights = torch.where(vcol, r_weights, torch.zeros_like(r_weights))
+            ep_delta = torch.where(valid_p, ep_delta, torch.zeros_like(ep_delta))
+            ep_var = torch.where(valid_p, ep_var, torch.zeros_like(ep_var))
+            mean_ep_var = ep_var.sum() / valid_p.to(dtype=ep_var.dtype).sum().clamp_min(1.0)
 
         return dict(
-            h_agentic=(hc + 0.25 * h_cons).to(dtype=orig_dt),
+            h_agentic=h_agentic.to(dtype=orig_dt),
             delta_alpha=delta_alpha.to(dtype=orig_dt),
             spec_alphas=spec_alphas.to(dtype=orig_dt),
-            epistemic_logvar_delta=cons_diag["epistemic_logvar_delta"].to(dtype=orig_dt),
-            tool_epistemic_var=cons_diag["tool_epistemic_var"].to(dtype=orig_dt),
+            epistemic_logvar_delta=ep_delta.to(dtype=orig_dt),
+            tool_epistemic_var=ep_var.to(dtype=orig_dt),
             router_weights=r_weights.to(dtype=orig_dt),
             tool_global_vec=t_out["tool_global_vec"].to(dtype=orig_dt),
-            mean_epistemic_var=cons_diag["mean_epistemic_var"].to(dtype=orig_dt),
+            mean_epistemic_var=mean_ep_var.to(dtype=orig_dt),
             t_out=t_out,
         )
 
@@ -943,6 +1364,7 @@ class CausalBestOfSTTCVerifier(nn.Module):
         w_prev: Tensor | None,
         adv_usd: Tensor | None,
         tool_reliability: Tensor | None = None,
+        valid_mask: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Generate & verify `S=5` causal candidates, emitting re-ranked alpha & TTC telemetry."""
         n_assets = int(alpha_base.shape[0])
@@ -966,10 +1388,24 @@ class CausalBestOfSTTCVerifier(nn.Module):
             )
 
         with _autocast_disabled(dev):
+            vm_b: Tensor | None = (
+                valid_mask.to(device=dev, dtype=torch.bool).reshape(n_assets)
+                if valid_mask is not None
+                else None
+            )
+            vm_f = (
+                vm_b.to(dtype=calc_dt)
+                if vm_b is not None
+                else torch.ones((n_assets,), device=dev, dtype=calc_dt)
+            )
+            cnt_v = vm_f.sum().clamp_min(1.0)
+
             a0 = _sanitize(alpha_base.to(dtype=calc_dt))  # [N, H]
             is_1d = a0.ndim == 1
             if is_1d:
                 a0 = a0.unsqueeze(-1)
+            if vm_b is not None:
+                a0 = torch.where(vm_b.unsqueeze(-1), a0, torch.zeros_like(a0))
             v = _sanitize(vol_pred.to(dtype=calc_dt), fill=0.02).clamp(1e-4, 1.0)
             v1 = v[:, 0] if v.ndim == 2 else v
             ep = _sanitize(epist_err.to(dtype=calc_dt), fill=0.02).clamp(1e-4, 2.0)
@@ -980,8 +1416,10 @@ class CausalBestOfSTTCVerifier(nn.Module):
             c0 = a0 * (1.0 + 0.05 * torch.tanh(cs[0] - 0.5))
 
             # Candidate 1: Uncertainty- & volatility-damped defensive candidate
+            ep_mean = (ep1 * vm_f).sum() / cnt_v
+            v_mean = (v1 * vm_f).sum() / cnt_v
             damp = 1.0 / (
-                1.0 + cs[1] * (ep1 / ep1.mean().clamp_min(1e-4) + v1 / v1.mean().clamp_min(1e-4))
+                1.0 + cs[1] * (ep1 / ep_mean.clamp_min(1e-4) + v1 / v_mean.clamp_min(1e-4))
             )
             c1 = a0 * damp.unsqueeze(-1)
 
@@ -992,16 +1430,18 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 and int(exposures.shape[-1]) > 0
             ):
                 f_mat = _sanitize(exposures.to(device=dev, dtype=calc_dt), clip=10.0)  # [N, F]
+                if vm_b is not None:
+                    f_mat = torch.where(vm_b.unsqueeze(-1), f_mat, torch.zeros_like(f_mat))
                 f_dim = int(f_mat.shape[-1])
-                gram = (f_mat.T @ f_mat) / float(max(n_assets, 1))
+                gram = (f_mat.T @ f_mat) / cnt_v
                 eye_f = torch.eye(f_dim, device=dev, dtype=calc_dt)
-                rhs = (f_mat.T @ a0) / float(max(n_assets, 1))
+                rhs = (f_mat.T @ a0) / cnt_v
                 beta_f, _ = torch.linalg.solve_ex(gram + 0.1 * eye_f, rhs, check_errors=False)
                 a_neut = a0 - f_mat @ beta_f
                 mix_n = torch.sigmoid(cs[2])
                 c2 = (1.0 - mix_n) * a0 + mix_n * a_neut
             else:
-                a_med = a0 - a0.mean(dim=0, keepdim=True)
+                a_med = a0 - (a0.sum(dim=0, keepdim=True) / cnt_v)
                 c2 = a0 * (1.0 - 0.15 * torch.sigmoid(cs[2])) + 0.15 * torch.sigmoid(cs[2]) * a_med
 
             # Candidate 3: Low-turnover / previous-holdings inertia candidate
@@ -1010,17 +1450,44 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 if (w_prev is not None and int(w_prev.numel()) == n_assets)
                 else torch.zeros(n_assets, device=dev, dtype=calc_dt)
             )
-            wp_scale = a0.abs().mean().clamp_min(1e-4) * (wp / wp.abs().mean().clamp_min(1e-4))
+            if vm_b is not None:
+                all_vm = vm_b.all()
+                wp = torch.where(vm_b, wp, torch.zeros_like(wp))
+                a0_abs_mean = torch.where(
+                    all_vm, a0.abs().mean(), (a0.abs().mean(dim=-1) * vm_f).sum() / cnt_v
+                )
+                wp_abs_mean = torch.where(all_vm, wp.abs().mean(), (wp.abs() * vm_f).sum() / cnt_v)
+            else:
+                all_vm = None
+                a0_abs_mean = a0.abs().mean()
+                wp_abs_mean = wp.abs().mean()
+            wp_scale = a0_abs_mean.clamp_min(1e-4) * (wp / wp_abs_mean.clamp_min(1e-4))
             mix_to = 0.35 * torch.sigmoid(cs[3])
             c3 = (1.0 - mix_to) * a0 + mix_to * wp_scale.unsqueeze(-1)
 
             # Candidate 4: High-conviction outlier-trimmed & reliability-weighted candidate
-            # Scale-factor before squaring so `alpha = +-1e20` never overflows to `Inf * tanh(0)`!
-            a_cen = a0 - a0.mean(dim=0, keepdim=True)
+            if vm_b is not None and all_vm is not None:
+                a_mean_c4 = torch.where(
+                    all_vm,
+                    a0.mean(dim=0, keepdim=True),
+                    (a0 * vm_f.unsqueeze(-1)).sum(dim=0, keepdim=True) / cnt_v,
+                )
+                a_cen = (a0 - a_mean_c4) * vm_f.unsqueeze(-1)
+            else:
+                a_mean_c4 = a0.mean(dim=0, keepdim=True)
+                a_cen = a0 - a_mean_c4
             a_smax = a_cen.detach().abs().amax(dim=0, keepdim=True).clamp_min(1.0)
             a_u = a_cen / a_smax
             a_eps_u = ((1e-8 / a_smax) / a_smax).clamp_min(1e-30)
-            a_std_u = (a_u.square().mean(dim=0, keepdim=True) + a_eps_u).sqrt()
+            if vm_b is not None and all_vm is not None:
+                a_var_u = torch.where(
+                    all_vm,
+                    a_u.square().mean(dim=0, keepdim=True),
+                    a_u.square().sum(dim=0, keepdim=True) / cnt_v,
+                )
+            else:
+                a_var_u = a_u.square().mean(dim=0, keepdim=True)
+            a_std_u = (a_var_u + a_eps_u).sqrt()
             a_std = a_std_u * a_smax
             rel = (
                 _sanitize(tool_reliability.to(device=dev, dtype=calc_dt), fill=1.0).reshape(
@@ -1033,8 +1500,21 @@ class CausalBestOfSTTCVerifier(nn.Module):
             c4 = a_std.clamp_max(1e6) * torch.tanh(a0_arg) * (0.5 + 0.5 * rel)
 
             cands = torch.stack((c0, c1, c2, c3, c4), dim=0)  # [S=5, N, H]
+            if vm_b is not None:
+                cands = torch.where(vm_b.view(1, n_assets, 1), cands, torch.zeros_like(cands))
             cands_h0 = cands[:, :, 0]  # [5, N]
-            w_cands = self._weights_from_alpha(cands_h0)  # [5, N]
+            if vm_b is not None and all_vm is not None:
+                a_m_s = torch.where(
+                    all_vm,
+                    cands_h0.mean(dim=-1, keepdim=True),
+                    (cands_h0 * vm_f.unsqueeze(0)).sum(dim=-1, keepdim=True) / cnt_v,
+                )
+                a_c_s = (cands_h0 - a_m_s) * vm_f.unsqueeze(0)
+                w_cands = (a_c_s / a_c_s.abs().sum(dim=-1, keepdim=True).clamp_min(1e-6)).clamp(
+                    -0.10, 0.10
+                )
+            else:
+                w_cands = self._weights_from_alpha(cands_h0)  # [5, N]
 
             # Vectorized pre-trade T6 counterfactual stress verification over ALL S=5 candidates!
             s_num = self.NUM_CANDIDATES
@@ -1048,33 +1528,28 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 if (adv_usd is not None and int(adv_usd.numel()) == n_assets)
                 else torch.full((s_num, n_assets), 1e7, device=dev, dtype=calc_dt)
             )
-            m_rep = torch.ones((s_num, n_assets), device=dev, dtype=calc_dt)
+            m_rep = vm_f.unsqueeze(0).expand(s_num, -1)
             t6_res = self.stress_tool(w_cands, wp_rep, cands_h0, v_rep, adv, m_rep)
 
-            # Verifiable strictly causal scoring terms for each candidate s in 0..4:
-            # 1) Signal-to-uncertainty alignment (Sharpe-like causal conviction)
             sig_snr = (w_cands * (a0[:, 0].unsqueeze(0) / (ep1.unsqueeze(0) + 1e-3))).sum(dim=-1)
-            # 2) Pre-trade T6 counterfactual worst-case stress resilience (higher = safer)
             stress_res = t6_res["worst_case_pnl"] * 25.0
-            # 3) Factor exposure leakage penalty (lower = cleaner neutrality)
             if (
                 exposures is not None
                 and int(exposures.shape[0]) == n_assets
                 and int(exposures.shape[-1]) > 0
             ):
                 f_mat = _sanitize(exposures.to(device=dev, dtype=calc_dt), clip=10.0)
+                if vm_b is not None:
+                    f_mat = torch.where(vm_b.unsqueeze(-1), f_mat, torch.zeros_like(f_mat))
                 f_leak = ((w_cands @ f_mat).square().mean(dim=-1) + 1e-12).sqrt()
             else:
                 f_leak = torch.zeros(s_num, device=dev, dtype=calc_dt)
-            # 4) Turnover stability penalty vs w_prev
-            to_pen = (w_cands - wp_rep).abs().sum(dim=-1)
+            to_pen = ((w_cands - wp_rep).abs() * m_rep).sum(dim=-1)
 
             sw = F.softplus(self.score_weights.to(device=dev, dtype=calc_dt))
             cand_scores = (
                 sw[0] * torch.tanh(sig_snr) + sw[1] * stress_res - sw[2] * f_leak - sw[3] * to_pen
             )
-            # Zero-mean unit-std normalization keeps softmax away from clamp saturation
-            # so ttc_temp_raw and all 4 score_weights always receive clean live gradients!
             s_mean = cand_scores.mean()
             s_std = ((cand_scores - s_mean).square().mean() + 1e-6).sqrt()
             norm_scores = (cand_scores - s_mean) / s_std
@@ -1083,8 +1558,6 @@ class CausalBestOfSTTCVerifier(nn.Module):
 
             alpha_ttc = (ttc_w.view(s_num, 1, 1) * cands).sum(dim=0)  # [N, H]
             diff_c = cands - alpha_ttc.unsqueeze(0)
-            # Per-row scale factoring (`[N]`) prevents a high-magnitude asset from leaking
-            # positive epistemic delta onto an unrelated zero/agreed asset!
             diff_s = diff_c.detach().abs().amax(dim=(0, 2)).clamp_min(1.0)  # [N]
             diff_u = diff_c / diff_s.view(1, n_assets, 1)
             ttc_var_u = (ttc_w.view(s_num, 1, 1) * diff_u.square()).sum(dim=0)
@@ -1098,9 +1571,24 @@ class CausalBestOfSTTCVerifier(nn.Module):
                 (ttc_var_u_n / 1e-4 + (1.0 / diff_s.clamp_min(1.0)).square()).clamp_min(1e-30)
             )
             ttc_ep_delta = ep_scale * torch.where(diff_s > 1e6, log_large, log_small)
+            if vm_b is not None:
+                alpha_ttc = torch.where(vm_b.unsqueeze(-1), alpha_ttc, torch.zeros_like(alpha_ttc))
+                ttc_var_n = torch.where(vm_b, ttc_var_n, torch.zeros_like(ttc_var_n))
+                ttc_ep_delta = torch.where(vm_b, ttc_ep_delta, torch.zeros_like(ttc_ep_delta))
 
-            # Counterfactual stress improvement vs unverified base candidate s=0
-            w_final = self._weights_from_alpha(alpha_ttc[:, 0].unsqueeze(0))
+            if vm_b is not None and all_vm is not None:
+                a_f0 = alpha_ttc[:, 0].unsqueeze(0)
+                a_fm = torch.where(
+                    all_vm,
+                    a_f0.mean(dim=-1, keepdim=True),
+                    (a_f0 * vm_f.unsqueeze(0)).sum(dim=-1, keepdim=True) / cnt_v,
+                )
+                a_fc = (a_f0 - a_fm) * vm_f.unsqueeze(0)
+                w_final = (a_fc / a_fc.abs().sum(dim=-1, keepdim=True).clamp_min(1e-6)).clamp(
+                    -0.10, 0.10
+                )
+            else:
+                w_final = self._weights_from_alpha(alpha_ttc[:, 0].unsqueeze(0))
             t6_fin = self.stress_tool(
                 w_final,
                 wp.unsqueeze(0),
@@ -1299,10 +1787,25 @@ class MarsTitanF5Config:
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
             raise ValueError(f"FM-8 invalid market {self.market!r}; must be one of {VALID_MARKETS}")
-        if self.hidden_dim < 16:
-            raise ValueError(f"hidden_dim must be >= 16; got {self.hidden_dim}")
+        if self.hidden_dim < 8:
+            raise ValueError(f"hidden_dim must be >= 8; got {self.hidden_dim}")
         if self.max_loops < 1:
             raise ValueError(f"max_loops must be >= 1; got {self.max_loops}")
+
+
+def _resolve_f5_safe_head_count(hidden_dim: int, requested_heads: int) -> int:
+    """Resolve F5 `n_heads` keeping `2 <= head_dim <= 128` and `hidden_dim % (2*n_heads) == 0`."""
+    d = int(hidden_dim)
+    req = max(1, int(requested_heads))
+    if d % (2 * req) == 0 and 2 <= (d // req) <= 128:
+        return req
+    even_divisors = [h for h in range(1, d + 1) if d % (2 * h) == 0 and 2 <= (d // h) <= 128]
+    if even_divisors:
+        return min(even_divisors, key=lambda h: (abs((d // h) - 64), h))
+    divisors = [h for h in range(1, d + 1) if d % h == 0 and (d // h) <= 128]
+    if divisors:
+        return min(divisors, key=lambda h: (abs((d // h) - 64), h))
+    return 1
 
 
 class MarsTitanF5ApexAgentic(nn.Module):
@@ -1317,6 +1820,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
         super().__init__()
         self.config = config
         d = int(config.hidden_dim)
+        n_heads_eff = _resolve_f5_safe_head_count(d, config.n_heads)
 
         # Pillar 1 + Backbone Core: M7 3-Memory Causal MARS-TITAN v4 (FHRR-PI + mHC + Google DCA)
         core_cfg = MarsTitan3MemConfig(
@@ -1335,7 +1839,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
             horizons=config.horizons,
             quantile_levels=config.quantile_levels,
             hidden_dim=d,
-            n_heads=config.n_heads,
+            n_heads=n_heads_eff,
             n_landmarks=config.n_landmarks,
             max_loops=config.max_loops,
             tabm_k=config.tabm_k,
@@ -1358,14 +1862,14 @@ class MarsTitanF5ApexAgentic(nn.Module):
 
         # Pillar 5a: Extreme 5-Modality Fusion (`MM3_full_cm_align_drop`)
         mm3_cfg = None
-        if config.use_mm3_frontier and config.n_heads != 4 and d % config.n_heads == 0:
+        if config.use_mm3_frontier and n_heads_eff != 4 and d % n_heads_eff == 0:
             from dataclasses import replace as _dc_replace
 
             from .multimodal_frontier_sota import MultimodalFrontierConfig
 
             mm3_cfg = _dc_replace(
                 MultimodalFrontierConfig.from_arm("MM3_full_cm_align_drop", hidden_dim=d),
-                n_heads=int(config.n_heads),
+                n_heads=int(n_heads_eff),
             )
         self._mm3_handle = (
             attach_multimodal_frontier_to_model(
@@ -1564,6 +2068,710 @@ class MarsTitanF5ApexAgentic(nn.Module):
     ) -> dict[str, Any]:
         """Strictly causal single-session forward pass across all 5 pillars (0 syncs)."""
         prices_raw = batch["prices"]
+        n_assets = int(prices_raw.shape[0])
+        raw_fm8 = batch.get("fm8_partition_ids")
+        if not isinstance(raw_fm8, Tensor):
+            raw_fm8 = batch.get("fm8_partition_id")
+        fm8_from_batch = isinstance(raw_fm8, Tensor)
+        if not fm8_from_batch and v15_context is not None and n_assets > 0:
+            if v15_coupling is not None or v15_factor_bridge is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    is_v15_coupling_active,
+                    is_v15_factor_bridge_active,
+                )
+
+                v15_disabled = not (
+                    is_v15_coupling_active(v15_coupling, v15_context)
+                    or is_v15_factor_bridge_active(v15_factor_bridge, v15_factors)
+                )
+            else:
+                v15_disabled = getattr(v15_context, "enabled", True) is False
+            if not v15_disabled and getattr(v15_context, "fm8_partition_id", None) is not None:
+                from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                    extract_v15_fm8_partition_ids,
+                )
+
+                raw_fm8 = extract_v15_fm8_partition_ids(v15_context, batch)
+        if isinstance(raw_fm8, Tensor) and n_assets > 0:
+            return self._forward_session_fm8_isolated(
+                batch,
+                raw_fm8,
+                fm8_from_batch=fm8_from_batch,
+                state=state,
+                enable_early_exit=enable_early_exit,
+                v15_coupling=v15_coupling,
+                v15_context=v15_context,
+                v15_unified_horizon_head=v15_unified_horizon_head,
+                v15_factor_bridge=v15_factor_bridge,
+                v15_factors=v15_factors,
+                v15_factor_mask=v15_factor_mask,
+            )
+        return self._forward_session_single(
+            batch,
+            state=state,
+            enable_early_exit=enable_early_exit,
+            v15_coupling=v15_coupling,
+            v15_context=v15_context,
+            v15_unified_horizon_head=v15_unified_horizon_head,
+            v15_factor_bridge=v15_factor_bridge,
+            v15_factors=v15_factors,
+            v15_factor_mask=v15_factor_mask,
+        )
+
+    def _forward_session_fm8_isolated(
+        self,
+        batch: dict[str, Tensor],
+        fm8_ids: Tensor,
+        *,
+        fm8_from_batch: bool = True,
+        state: dict[str, object] | None = None,
+        enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Exact `0.000e+00` cross-bucket FM-8 isolation across all 5 pillars (`0` host syncs)."""
+        from .granular_heads import _prepare_fm8_buckets
+
+        prices_raw = batch["prices"]
+        n_assets = int(prices_raw.shape[0])
+        device, dtype = prices_raw.device, prices_raw.dtype
+        _, valid_p, p_safe = _prepare_fm8_buckets(fm8_ids, n_assets, device)
+
+        raw_ctx = batch.get("high_snr_context", batch.get("context"))
+        ctx_clean = (
+            _sanitize(raw_ctx.to(device=device, dtype=dtype), clip=8.0)
+            if isinstance(raw_ctx, Tensor) and int(raw_ctx.shape[0]) == n_assets
+            else torch.zeros((n_assets, self.config.context_dim), device=device, dtype=dtype)
+        )
+        neg_one_p = torch.full((n_assets,), -1, device=device, dtype=torch.int64)
+        fm8_raw = fm8_ids.to(device=device, dtype=torch.int64).reshape(-1)
+        signed_ints = (torch.int8, torch.int16, torch.int32, torch.int64)
+        state_id_keys = frozenset(
+            {"last_asset_ids", "last_tool_w_prev_ids", "last_f5_prev_asset_ids", "last_fm8_ids"}
+        )
+        per_session_state_keys = frozenset(
+            {
+                "last_tool_w_prev",
+                "last_tool_w_prev_ids",
+                "last_x0",
+                "last_regime_vec",
+                "last_mod_mask",
+                "last_ctx",
+                "last_epistemic_err",
+                "last_asset_ids",
+                "last_fm8_ids",
+                "last_f5_spec_alphas",
+                "last_f5_prev_asset_ids",
+                "last_f5_arsenal32_prev_alpha",
+                "last_f5_extreme_prev_alpha",
+                "last_f5_arsenal32_spec_alphas",
+            }
+        )
+        non_asset_keys = frozenset(
+            {
+                "ttc_candidate_weights",
+                "ttc_candidate_scores",
+                "f5_tool_global_vec",
+                "tool_global_vec",
+                "last_tool_loads",
+                "tool_loads",
+                "moe_expert_loads",
+                "expert_loads",
+                "arsenal32_domain_loads",
+                "domain_loads",
+                "regime_probs",
+                "macro_regime_probs",
+                "partition_gross_budgets",
+                "partition_gross",
+                "partition_exposures",
+                "active_mod_frac",
+            }
+        )
+        w_tot64 = valid_p.to(dtype=torch.float64).sum()
+        w_tot_denom = w_tot64.clamp_min(1.0)
+        has_any = valid_p.any()
+
+        v15_has_ctx_route = v15_coupling is not None or v15_factor_bridge is not None
+        prev_fm8_state = (
+            state.get("last_fm8_ids")
+            if isinstance(state, dict) and isinstance(state.get("last_fm8_ids"), Tensor)
+            else None
+        )
+        prev_fm8_dev = (
+            prev_fm8_state.detach().to(device=device, dtype=torch.int64).reshape(-1)
+            if prev_fm8_state is not None
+            else None
+        )
+
+        def _mask_view(mask_1d: Tensor, target: Tensor) -> Tensor:
+            return mask_1d.view((int(mask_1d.shape[0]),) + (1,) * (target.ndim - 1))
+
+        def _isolate_input_state(code_val: int, mask_cur: Tensor) -> dict[str, object] | None:
+            if not isinstance(state, dict):
+                return None
+            if prev_fm8_dev is not None and int(prev_fm8_dev.numel()) > 0:
+                p_mask = prev_fm8_dev == code_val
+                p_len = int(prev_fm8_dev.shape[0])
+            else:
+                p_mask = mask_cur
+                p_len = n_assets
+            st_c: dict[str, object] = {}
+            for sk, sv in state.items():
+                if (
+                    sk in per_session_state_keys
+                    and isinstance(sv, Tensor)
+                    and sv.ndim >= 1
+                    and int(sv.shape[0]) == p_len
+                ):
+                    mv_s = _mask_view(p_mask.to(device=sv.device), sv)
+                    if sk in state_id_keys and sv.dtype in signed_ints:
+                        st_c[sk] = torch.where(mv_s, sv, torch.full_like(sv, -1))
+                    else:
+                        st_c[sk] = torch.where(mv_s, sv, torch.zeros_like(sv))
+                else:
+                    st_c[sk] = sv
+            return st_c
+
+        def _merge_tree(
+            acc: Any,
+            cur: Any,
+            mask_1d: Tensor,
+            has_bucket: Tensor,
+            w_bucket64: Tensor,
+            *,
+            in_state: bool = False,
+            key_name: str = "",
+        ) -> Any:
+            if isinstance(cur, Tensor):
+                if (
+                    cur.ndim >= 1
+                    and int(cur.shape[0]) == n_assets
+                    and key_name not in non_asset_keys
+                ):
+                    mv = _mask_view(mask_1d, cur)
+                    if acc is None:
+                        if in_state and key_name in state_id_keys and cur.dtype in signed_ints:
+                            return torch.where(mv, cur, torch.full_like(cur, -1))
+                        return torch.where(mv, cur, torch.zeros_like(cur))
+                    return torch.where(mv, cur, acc)
+                if cur.is_floating_point():
+                    coeff = (w_bucket64 / w_tot_denom).to(dtype=cur.dtype)
+                    term = torch.where(has_bucket, coeff * cur, torch.zeros_like(cur))
+                    if acc is None:
+                        return term
+                    if acc.shape == cur.shape:
+                        return acc + term
+                    return acc
+                if acc is None:
+                    return torch.where(has_bucket, cur, torch.zeros_like(cur))
+                if acc.shape == cur.shape:
+                    return torch.where(has_bucket, cur, acc)
+                return acc
+            if isinstance(cur, dict):
+                if acc is None:
+                    return {
+                        k: _merge_tree(
+                            None,
+                            v,
+                            mask_1d,
+                            has_bucket,
+                            w_bucket64,
+                            in_state=(in_state or k == "state"),
+                            key_name=k,
+                        )
+                        for k, v in cur.items()
+                    }
+                merged: dict[str, Any] = {}
+                for k, v in cur.items():
+                    merged[k] = _merge_tree(
+                        acc.get(k),
+                        v,
+                        mask_1d,
+                        has_bucket,
+                        w_bucket64,
+                        in_state=(in_state or k == "state"),
+                        key_name=k,
+                    )
+                return merged
+            if is_dataclass(cur) and not isinstance(cur, type):
+                if acc is None or type(acc) is not type(cur):
+                    return replace(
+                        cur,
+                        **{
+                            f.name: _merge_tree(
+                                None,
+                                getattr(cur, f.name),
+                                mask_1d,
+                                has_bucket,
+                                w_bucket64,
+                                in_state=in_state,
+                                key_name=f.name,
+                            )
+                            for f in fields(cur)
+                        },
+                    )
+                return replace(
+                    cur,
+                    **{
+                        f.name: _merge_tree(
+                            getattr(acc, f.name),
+                            getattr(cur, f.name),
+                            mask_1d,
+                            has_bucket,
+                            w_bucket64,
+                            in_state=in_state,
+                            key_name=f.name,
+                        )
+                        for f in fields(cur)
+                    },
+                )
+            if isinstance(cur, list):
+                if acc is None:
+                    return [
+                        _merge_tree(None, v, mask_1d, has_bucket, w_bucket64, in_state=in_state)
+                        for v in cur
+                    ]
+                if len(acc) == len(cur):
+                    return [
+                        _merge_tree(a_i, c_i, mask_1d, has_bucket, w_bucket64, in_state=in_state)
+                        for a_i, c_i in zip(acc, cur, strict=True)
+                    ]
+                return cur
+            if isinstance(cur, tuple):
+                if acc is None:
+                    return tuple(
+                        _merge_tree(None, v, mask_1d, has_bucket, w_bucket64, in_state=in_state)
+                        for v in cur
+                    )
+                if isinstance(acc, tuple) and len(acc) == len(cur):
+                    return tuple(
+                        _merge_tree(a_i, c_i, mask_1d, has_bucket, w_bucket64, in_state=in_state)
+                        for a_i, c_i in zip(acc, cur, strict=True)
+                    )
+                return cur
+            return cur if acc is None else acc
+
+        ctx_entry = _F5_KNOWN_ACTIVE_FM8_CODES.get()
+        hint_codes: tuple[int, ...] | None = ctx_entry[0] if ctx_entry is not None else None
+        hint_pure_single: bool = bool(ctx_entry[1]) if ctx_entry is not None else False
+
+        cpu_raw_set: set[int] | None = (
+            _extract_cpu_int_set_zero_sync(fm8_raw) if device.type == "cpu" else None
+        )
+        has_prev_fm8 = prev_fm8_dev is not None and int(prev_fm8_dev.numel()) > 0
+        cpu_prev_set: set[int] | None = (
+            _extract_cpu_int_set_zero_sync(prev_fm8_dev)
+            if (has_prev_fm8 and prev_fm8_dev is not None and prev_fm8_dev.device.type == "cpu")
+            else (set() if not has_prev_fm8 else None)
+        )
+
+        run_bucket_loop = True
+        run_legacy_pass = bool(not fm8_from_batch and v15_has_ctx_route)
+
+        if cpu_raw_set is not None:
+            found_legal = tuple(c for c in _FM8_LEGAL_CODES if c in cpu_raw_set)
+            if hint_codes is not None:
+                if not set(found_legal).issubset(set(hint_codes)):
+                    raise ValueError(
+                        "FM-8 hint mismatch in f5_known_active_fm8_codes_context: active legal "
+                        f"codes {found_legal} exceed hinted codes {hint_codes}"
+                    )
+                if hint_pure_single:
+                    expected_single = {int(hint_codes[0])}
+                    if cpu_raw_set != expected_single or (
+                        cpu_prev_set is not None
+                        and len(cpu_prev_set) > 0
+                        and cpu_prev_set != expected_single
+                    ):
+                        raise ValueError(
+                            "FM-8 pure_single_unmasked contract violated in "
+                            f"f5_known_active_fm8_codes_context: raw_codes={sorted(cpu_raw_set)}, "
+                            f"prev_codes="
+                            f"{sorted(cpu_prev_set) if cpu_prev_set is not None else None}, "
+                            f"expected={hint_codes}"
+                        )
+            active_codes: tuple[int, ...] = (
+                found_legal if len(found_legal) > 0 else (_FM8_LEGAL_CODES[0],)
+            )
+            if run_legacy_pass and cpu_prev_set is not None:
+                is_pure_single_legal = (
+                    n_assets > 0
+                    and len(cpu_raw_set) == 1
+                    and len(found_legal) == 1
+                    and (len(cpu_prev_set) == 0 or cpu_prev_set == cpu_raw_set)
+                )
+                if is_pure_single_legal:
+                    run_bucket_loop = False
+                else:
+                    run_legacy_pass = False
+        elif hint_codes is not None:
+            active_codes = hint_codes
+            if run_legacy_pass and hint_pure_single and len(hint_codes) == 1 and n_assets > 0:
+                run_bucket_loop = False
+        else:
+            active_codes = _FM8_LEGAL_CODES
+
+        merged_out: dict[str, Any] | None = None
+        moe_loads_acc: Tensor | None = None
+        active_mod_frac_acc: Tensor | None = None
+
+        if run_bucket_loop:
+            for code in active_codes:
+                mask_c = valid_p & (p_safe == code)
+                has_c = mask_c.any()
+                w_c64 = mask_c.to(dtype=torch.float64).sum()
+                alt_code = 18 if code != 18 else 17
+                alt_code_t = torch.full((n_assets,), alt_code, device=device, dtype=torch.int64)
+                fm8_v15_c = torch.where(
+                    mask_c,
+                    p_safe,
+                    torch.where(valid_p | (fm8_raw == -1), alt_code_t, fm8_raw),
+                )
+                batch_c: dict[str, Tensor] = {}
+                for k, val in batch.items():
+                    if not isinstance(val, Tensor):
+                        batch_c[k] = val
+                        continue
+                    if k in ("fm8_partition_ids", "fm8_partition_id"):
+                        batch_c[k] = fm8_v15_c
+                    elif val.ndim >= 1 and int(val.shape[0]) == n_assets:
+                        mv = _mask_view(mask_c, val)
+                        if (
+                            k in ("asset_ids", "era_tags", "modality_mask", "modality_present")
+                            and val.dtype in signed_ints
+                        ):
+                            batch_c[k] = torch.where(mv, val, torch.full_like(val, -1))
+                        else:
+                            batch_c[k] = torch.where(mv, val, torch.zeros_like(val))
+                    else:
+                        batch_c[k] = val
+                if not fm8_from_batch:
+                    batch_c["fm8_partition_ids"] = fm8_v15_c
+
+                v15_factors_c = (
+                    torch.where(
+                        _mask_view(mask_c, v15_factors), v15_factors, torch.zeros_like(v15_factors)
+                    )
+                    if isinstance(v15_factors, Tensor)
+                    and v15_factors.ndim >= 1
+                    and int(v15_factors.shape[0]) == n_assets
+                    else v15_factors
+                )
+                v15_fmask_c = (
+                    torch.where(
+                        _mask_view(mask_c, v15_factor_mask),
+                        v15_factor_mask,
+                        torch.zeros_like(v15_factor_mask),
+                    )
+                    if isinstance(v15_factor_mask, Tensor)
+                    and v15_factor_mask.ndim >= 1
+                    and int(v15_factor_mask.shape[0]) == n_assets
+                    else v15_factor_mask
+                )
+
+                state_c = _isolate_input_state(code, mask_c)
+                post_info: dict[str, Any] = {}
+                out_c = self._forward_session_single(
+                    batch_c,
+                    state=state_c,
+                    enable_early_exit=enable_early_exit,
+                    v15_coupling=v15_coupling,
+                    v15_context=v15_context,
+                    v15_unified_horizon_head=v15_unified_horizon_head,
+                    v15_factor_bridge=v15_factor_bridge,
+                    v15_factors=v15_factors_c,
+                    v15_factor_mask=v15_fmask_c,
+                    fm8_active_mask=mask_c,
+                    fm8_ids_for_submodules=None,
+                    fm8_ids_for_v15=fm8_v15_c,
+                    update_persistent_buffers=False,
+                    _post_update_sink=post_info if self.training else None,
+                )
+                if self.training:
+                    loads_c = post_info.get("moe_expert_loads")
+                    if isinstance(loads_c, Tensor):
+                        coeff_l = (w_c64 / w_tot_denom).to(dtype=loads_c.dtype)
+                        term_l = torch.where(has_c, coeff_l * loads_c, torch.zeros_like(loads_c))
+                        moe_loads_acc = (
+                            term_l if moe_loads_acc is None else (moe_loads_acc + term_l)
+                        )
+                    amf_c = post_info.get("active_mod_frac")
+                    if isinstance(amf_c, Tensor):
+                        coeff_m = (w_c64 / w_tot_denom).to(dtype=amf_c.dtype)
+                        term_m = torch.where(has_c, coeff_m * amf_c, torch.zeros_like(amf_c))
+                        active_mod_frac_acc = (
+                            term_m
+                            if active_mod_frac_acc is None
+                            else (active_mod_frac_acc + term_m)
+                        )
+                merged_out = _merge_tree(merged_out, out_c, mask_c, has_c, w_c64)
+
+        if run_legacy_pass:
+            all_in_single = valid_p.all() & (p_safe == p_safe[:1]).all()
+            if prev_fm8_dev is not None and int(prev_fm8_dev.numel()) > 0 and n_assets > 0:
+                all_in_single = all_in_single & (prev_fm8_dev == p_safe[:1]).all()
+            fm8_v15_leg = torch.where(
+                valid_p,
+                p_safe,
+                torch.where(
+                    fm8_raw == -1,
+                    torch.full((n_assets,), 17, device=device, dtype=torch.int64),
+                    fm8_raw,
+                ),
+            )
+            batch_leg: dict[str, Tensor] = {}
+            for k, val in batch.items():
+                if not isinstance(val, Tensor):
+                    batch_leg[k] = val
+                elif (
+                    k in ("asset_ids", "era_tags", "modality_mask", "modality_present")
+                    and val.dtype in signed_ints
+                ):
+                    batch_leg[k] = torch.where(
+                        all_in_single.to(device=val.device), val, torch.full_like(val, -1)
+                    )
+                else:
+                    batch_leg[k] = torch.where(
+                        all_in_single.to(device=val.device), val, torch.zeros_like(val)
+                    )
+            v15_factors_leg = (
+                torch.where(
+                    all_in_single.to(device=v15_factors.device),
+                    v15_factors,
+                    torch.zeros_like(v15_factors),
+                )
+                if isinstance(v15_factors, Tensor)
+                else v15_factors
+            )
+            v15_fmask_leg = (
+                torch.where(
+                    all_in_single.to(device=v15_factor_mask.device),
+                    v15_factor_mask,
+                    torch.zeros_like(v15_factor_mask),
+                )
+                if isinstance(v15_factor_mask, Tensor)
+                else v15_factor_mask
+            )
+            state_leg: dict[str, object] | None = None
+            if isinstance(state, dict):
+                state_leg = {}
+                for sk, sv in state.items():
+                    if isinstance(sv, Tensor):
+                        if sk in state_id_keys and sv.dtype in signed_ints:
+                            state_leg[sk] = torch.where(
+                                all_in_single.to(device=sv.device), sv, torch.full_like(sv, -1)
+                            )
+                        else:
+                            state_leg[sk] = torch.where(
+                                all_in_single.to(device=sv.device), sv, torch.zeros_like(sv)
+                            )
+                    else:
+                        state_leg[sk] = sv
+            post_info_leg: dict[str, Any] = {}
+            out_legacy = self._forward_session_single(
+                batch_leg,
+                state=state_leg,
+                enable_early_exit=enable_early_exit,
+                v15_coupling=v15_coupling,
+                v15_context=v15_context,
+                v15_unified_horizon_head=v15_unified_horizon_head,
+                v15_factor_bridge=v15_factor_bridge,
+                v15_factors=v15_factors_leg,
+                v15_factor_mask=v15_fmask_leg,
+                fm8_active_mask=None,
+                fm8_ids_for_submodules=None,
+                fm8_ids_for_v15=fm8_v15_leg,
+                update_persistent_buffers=False,
+                _post_update_sink=post_info_leg if self.training else None,
+            )
+
+            if merged_out is None:
+                merged_out = out_legacy
+                if self.training:
+                    loads_leg = post_info_leg.get("moe_expert_loads")
+                    if isinstance(loads_leg, Tensor):
+                        moe_loads_acc = loads_leg
+                    amf_leg = post_info_leg.get("active_mod_frac")
+                    if isinstance(amf_leg, Tensor):
+                        active_mod_frac_acc = amf_leg
+            else:
+
+                def _select_tree(cond: Tensor, leg: Any, mrg: Any) -> Any:
+                    if isinstance(leg, Tensor) and isinstance(mrg, Tensor):
+                        if leg.shape == mrg.shape and leg.dtype == mrg.dtype:
+                            return torch.where(cond.to(device=leg.device), leg, mrg)
+                        return mrg
+                    if isinstance(leg, dict) and isinstance(mrg, dict):
+                        return {
+                            k: _select_tree(cond, leg[k], mrg[k]) if k in leg else mrg[k]
+                            for k in mrg
+                        }
+                    if is_dataclass(mrg) and not isinstance(mrg, type) and type(leg) is type(mrg):
+                        return replace(
+                            mrg,
+                            **{
+                                f.name: _select_tree(
+                                    cond, getattr(leg, f.name), getattr(mrg, f.name)
+                                )
+                                for f in fields(mrg)
+                            },
+                        )
+                    if isinstance(leg, list) and isinstance(mrg, list) and len(leg) == len(mrg):
+                        return [
+                            _select_tree(cond, a_i, b_i) for a_i, b_i in zip(leg, mrg, strict=True)
+                        ]
+                    if isinstance(leg, tuple) and isinstance(mrg, tuple) and len(leg) == len(mrg):
+                        return tuple(
+                            _select_tree(cond, a_i, b_i) for a_i, b_i in zip(leg, mrg, strict=True)
+                        )
+                    return mrg
+
+                merged_out = _select_tree(all_in_single, out_legacy, merged_out)
+                if self.training:
+                    loads_leg = post_info_leg.get("moe_expert_loads")
+                    if isinstance(loads_leg, Tensor) and moe_loads_acc is not None:
+                        moe_loads_acc = torch.where(
+                            all_in_single.to(device=loads_leg.device), loads_leg, moe_loads_acc
+                        )
+                    amf_leg = post_info_leg.get("active_mod_frac")
+                    if isinstance(amf_leg, Tensor) and active_mod_frac_acc is not None:
+                        active_mod_frac_acc = torch.where(
+                            all_in_single.to(device=amf_leg.device), amf_leg, active_mod_frac_acc
+                        )
+
+        if merged_out is None:
+            raise RuntimeError("Invariant violation: merged_out is None")
+
+        # Finalize canonical merged state keys cleanly (zero empty-bucket wipe!)
+        st_merged = merged_out.get("state")
+        if isinstance(st_merged, dict):
+            st_merged["last_fm8_ids"] = torch.where(valid_p, p_safe, neg_one_p).detach()
+            st_merged["last_batch_prices_id"] = id(prices_raw)
+
+        # Commit detached causal persistent buffer updates ONCE after all 9 buckets complete
+        # (NEVER touches t5_conformal.cal_quantile_90 or any buffer saved in autograd; +1 step!)
+        if self.training:
+            with torch.no_grad():
+                if moe_loads_acc is not None:
+                    pre_rb = self.moe_trunk.moe.router_balance_bias.detach().clone()
+                    self.moe_trunk.moe.update_balance_bias(moe_loads_acc)
+                    self.moe_trunk.moe.router_balance_bias.copy_(
+                        torch.where(has_any, self.moe_trunk.moe.router_balance_bias, pre_rb)
+                    )
+                if self.agentic_tools is not None:
+                    mt = self.agentic_tools.market_tools
+                    upd_bufs = [
+                        (b, b.detach().clone())
+                        for name, b in mt.named_buffers()
+                        if name.startswith("t3_turbulence.") or name.startswith("t4_modality.")
+                    ]
+                    r_dim = mt.t3_turbulence.regime_dim
+                    ctx_f = ctx_clean.detach().float()
+                    if int(ctx_f.shape[-1]) >= r_dim:
+                        ctx_reg = ctx_f[:, :r_dim]
+                    else:
+                        ctx_reg = torch.cat(
+                            (
+                                ctx_f,
+                                torch.zeros(
+                                    (n_assets, r_dim - int(ctx_f.shape[-1])),
+                                    device=device,
+                                    dtype=torch.float32,
+                                ),
+                            ),
+                            dim=-1,
+                        )
+                    vf = valid_p.to(dtype=torch.float32)
+                    reg_all = (ctx_reg * vf.unsqueeze(-1)).sum(dim=0, keepdim=True) / (
+                        vf.sum().clamp_min(1.0)
+                    )
+                    vp_m = merged_out["vol_pred"].detach().float()
+                    v1 = vp_m[:, 0] if vp_m.ndim >= 2 else vp_m.reshape(n_assets)
+                    v1 = _sanitize(v1, fill=0.02).clamp(1e-4, 1.0)
+                    amf = (
+                        active_mod_frac_acc.reshape(1)
+                        if active_mod_frac_acc is not None
+                        else torch.ones((1,), device=device, dtype=torch.float32)
+                    )
+                    mt.update_causal_buffers(
+                        regime_features=reg_all,
+                        vol=v1.unsqueeze(0),
+                        asset_mask=vf.unsqueeze(0),
+                        active_mod_frac=amf,
+                    )
+                    for b_ref, b_pre in upd_bufs:
+                        b_ref.copy_(torch.where(has_any, b_ref, b_pre))
+                if self.f5_head.holonic_tower is not None:
+                    ht_snaps = [
+                        (b, b.detach().clone())
+                        for _, b in self.f5_head.holonic_tower.named_buffers()
+                    ]
+                    raw_mm_p = batch.get("modality_mask")
+                    if not isinstance(raw_mm_p, Tensor):
+                        raw_mm_p = batch.get("modality_present")
+                    self.f5_head.holonic_tower(
+                        merged_out["final_hidden"].detach(),
+                        modality_mask=raw_mm_p if isinstance(raw_mm_p, Tensor) else None,
+                        update_persistence=True,
+                    )
+                    for b_ref, b_pre in ht_snaps:
+                        b_ref.copy_(torch.where(has_any, b_ref, b_pre))
+                if self.arsenal32 is not None:
+                    a32_snaps = [(b, b.detach().clone()) for _, b in self.arsenal32.named_buffers()]
+                    self.arsenal32(
+                        merged_out["final_hidden"].detach(),
+                        batch=batch,
+                        context=ctx_clean.detach(),
+                        update_balance_bias=True,
+                        update_domain_inertia=True,
+                    )
+                    for b_ref, b_pre in a32_snaps:
+                        b_ref.copy_(torch.where(has_any, b_ref, b_pre))
+                if self.regime_ttc_gate is not None:
+                    rg_snaps = [
+                        (b, b.detach().clone()) for _, b in self.regime_ttc_gate.named_buffers()
+                    ]
+                    vp_g = merged_out["vol_pred"].detach()
+                    ep_g = merged_out["epistemic_error"].detach()
+                    a_g = merged_out["alpha"].detach()
+                    self.regime_ttc_gate(
+                        alpha_base=a_g,
+                        alpha_ttc=a_g,
+                        epist_err=ep_g,
+                        vol_pred=vp_g,
+                        ttc_epistemic_delta=torch.zeros((n_assets, 1), device=device, dtype=dtype),
+                        ttc_epistemic_var=torch.zeros((n_assets,), device=device, dtype=dtype),
+                        update_ema=True,
+                    )
+                    for b_ref, b_pre in rg_snaps:
+                        b_ref.copy_(torch.where(has_any, b_ref, b_pre))
+
+        return merged_out
+
+    def _forward_session_single(
+        self,
+        batch: dict[str, Tensor],
+        state: dict[str, object] | None = None,
+        *,
+        enable_early_exit: bool | None = None,
+        v15_coupling: Any | None = None,
+        v15_context: Any | None = None,
+        v15_unified_horizon_head: nn.Module | None = None,
+        v15_factor_bridge: Any | None = None,
+        v15_factors: Tensor | None = None,
+        v15_factor_mask: Tensor | None = None,
+        fm8_active_mask: Tensor | None = None,
+        fm8_ids_for_submodules: Tensor | None = None,
+        fm8_ids_for_v15: Tensor | None = None,
+        update_persistent_buffers: bool = True,
+        _post_update_sink: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Strictly causal single-session forward pass across all 5 pillars (0 syncs)."""
+        prices_raw = batch["prices"]
         v15_active = False
         v15_bridge_active = False
         v15_ctx_eff = v15_context
@@ -1585,9 +2793,19 @@ class MarsTitanF5ApexAgentic(nn.Module):
             if v15_active or v15_bridge_active or v15_unified_horizon_head is not None:
                 assert_v15_strict_fp32_runtime(prices_raw, v15_factors, module=self, batch=batch)
             if v15_active or v15_bridge_active:
-                _fm8 = extract_v15_fm8_partition_ids(v15_context, batch)
-                if _fm8 is not None:
-                    v15_ctx_eff = with_v15_context_fm8(v15_context, _fm8)
+                if fm8_ids_for_v15 is not None:
+                    if (
+                        v15_context is not None
+                        and is_dataclass(v15_context)
+                        and not isinstance(v15_context, type)
+                    ):
+                        v15_ctx_eff = replace(v15_context, fm8_partition_id=fm8_ids_for_v15)
+                    else:
+                        v15_ctx_eff = with_v15_context_fm8(v15_context, fm8_ids_for_v15)
+                else:
+                    _fm8 = extract_v15_fm8_partition_ids(v15_context, batch)
+                    if _fm8 is not None:
+                        v15_ctx_eff = with_v15_context_fm8(v15_context, _fm8)
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
 
@@ -1710,8 +2928,10 @@ class MarsTitanF5ApexAgentic(nn.Module):
             raw_mm = batch.get("modality_present")
         mm_arg = raw_mm if isinstance(raw_mm, Tensor) else None
         with (
-            self.moe_trunk.step_scope(ctx_t, exp_t, rmt_t) as moe_scope,
-            self.f5_head.step_scope(mm_arg) as head_scope,
+            self.moe_trunk.step_scope(
+                ctx_t, exp_t, rmt_t, update_buffers=update_persistent_buffers
+            ) as moe_scope,
+            self.f5_head.step_scope(mm_arg, update_buffers=update_persistent_buffers) as head_scope,
         ):
             try:
                 if v15_active or v15_bridge_active:
@@ -1734,8 +2954,11 @@ class MarsTitanF5ApexAgentic(nn.Module):
                     xattn._parameters["landmarks"] = orig_landmarks
                 z_losses = list(moe_scope["z_losses"])
                 load_ratios = list(moe_scope["load_ratios"])
+                expert_loads = list(moe_scope["expert_loads"])
                 hol_diags = list(head_scope["holonic_diags"])
                 coh = head_scope["last_coherence"][-1] if head_scope["last_coherence"] else None
+        if _post_update_sink is not None and expert_loads:
+            _post_update_sink["moe_expert_loads"] = torch.stack(expert_loads).mean(dim=0)
 
         router_z_loss = (
             torch.stack(z_losses).mean().to(dtype=dtype)
@@ -1836,8 +3059,14 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
                 mod_mask=batch.get("modality_mask"),
                 mod_age=batch.get("modality_age"),
-                update_tool_buffers=True,
+                update_tool_buffers=bool(self.training and update_persistent_buffers),
+                fm8_partition_ids=fm8_ids_for_submodules,
+                active_mask=fm8_active_mask if fm8_ids_for_submodules is None else None,
             )
+            if _post_update_sink is not None:
+                t4_d = ag_out.get("t_out", {}).get("t4", {})
+                if isinstance(t4_d, dict) and isinstance(t4_d.get("active_mod_frac"), Tensor):
+                    _post_update_sink["active_mod_frac"] = t4_d["active_mod_frac"].detach()
             # Enrich final loop output with agentic residual refinement BEFORE simplex fusion
             last_l = dict(loop_outs[-1])
             last_l["alpha"] = last_l["alpha"] + ag_out["delta_alpha"]
@@ -1862,7 +3091,8 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 batch=batch,
                 context=ctx_t,
                 prev_alpha=pa_prev if isinstance(pa_prev, Tensor) else None,
-                update_balance_bias=True,
+                update_balance_bias=bool(self.training and update_persistent_buffers),
+                update_domain_inertia=bool(self.training and update_persistent_buffers),
                 **ars_kw,
             )
             last_l = dict(loop_outs[-1])
@@ -1939,6 +3169,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 w_prev=w_prev_in if isinstance(w_prev_in, Tensor) else None,
                 adv_usd=adv_in if isinstance(adv_in, Tensor) else None,
                 tool_reliability=tool_rel,
+                valid_mask=fm8_active_mask,
             )
             d_ttc = (
                 ttc_out["ttc_epistemic_delta"]
@@ -1958,7 +3189,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
                     p_noise=out.get("p_noise"),
                     modality_mask=raw_mm if isinstance(raw_mm, Tensor) else None,
                     modality_age=batch.get("modality_age"),
-                    update_ema=True,
+                    update_ema=bool(self.training and update_persistent_buffers),
                 )
                 alpha_cur = gate_out["alpha_gated"]
                 d_ttc = gate_out["ttc_epistemic_delta_gated"]

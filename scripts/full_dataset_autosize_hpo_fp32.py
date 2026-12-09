@@ -47,6 +47,7 @@ import argparse
 import datetime
 import gzip
 import hashlib
+import importlib
 import inspect
 import json
 import math
@@ -76,17 +77,32 @@ for _p in (str(SRC_DIR), str(SCRIPTS_DIR)):
 import train_and_certify_5families_fp32 as tc  # noqa: E402
 
 from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
+    DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    DEFAULT_MIN_OS_HEADROOM_GIB,
+    DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
     VALID_HARDWARE_TARGETS,
     VALID_PRECISION_MODES,
     apply_blackwell_fp32_profile,
     build_blackwell_profile,
+    compute_safe_unified_cuda_memory_fraction,
+    read_linux_proc_meminfo_bytes,
 )
+
+_M45_AUDIT = importlib.import_module("mars_titan.v15.tier_b.metrics_45_autosize_audit")
+V15_ADAMW_WD_MAX_CAP: float = float(_M45_AUDIT.V15_ADAMW_WD_MAX_CAP)
+V15_MUON_WD_MAX_CAP: float = float(_M45_AUDIT.V15_MUON_WD_MAX_CAP)
+V15_FULL_DATASET_SPECS: Mapping[str, Mapping[str, Any]] = _M45_AUDIT.V15_FULL_DATASET_SPECS
+V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM: int = int(_M45_AUDIT.V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM)
+compute_unified_v15_mup_completep_transfer = _M45_AUDIT.compute_unified_v15_mup_completep_transfer
+estimate_v15_fullstack_params_and_vram = _M45_AUDIT.estimate_v15_fullstack_params_and_vram
 
 PRE_2024_EPOCH_DAY_LIMIT: int = 19723
 VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 HARD_GROSS_FLOOR_MIN: float = 0.65
 SM120_TOTAL_VRAM_GB: float = 96.0
 SM120_SAFE_VRAM_CEILING_GB: float = 84.0
+SM120_DUAL_TOTAL_VRAM_GB: float = 192.0
+SM120_DUAL_SAFE_VRAM_CEILING_GB: float = 168.0
 SM90_TOTAL_VRAM_GB: float = 80.0
 SM90_SAFE_VRAM_CEILING_GB: float = 72.0  # <= 90% of 80 GiB H100 HBM3 (Colab fallback)
 SM121_TOTAL_UNIFIED_RAM_GB: float = 121.0
@@ -110,7 +126,19 @@ UNBIASED_SCALING_WIDTH_GRID: tuple[int, ...] = (
     1536,
     1792,
     2048,
+    2560,
+    3072,
+    3584,
+    4096,
+    4160,
+    4352,
+    4608,
+    4736,
+    4992,
+    5120,
+    6144,
 )
+DEFAULT_SCALING_DEPTH_GRID: tuple[int, ...] = (2, 3, 4, 5, 6, 8)
 VALID_MASTER_DATASET_VERSIONS: tuple[str, ...] = ("v8", "v9", "v10", "v10_continuo")
 MASTER_DATASET_SCHEMA_BY_VERSION: dict[str, str] = {
     "v8": "master_multimodal_v8_sota_v1",
@@ -118,11 +146,24 @@ MASTER_DATASET_SCHEMA_BY_VERSION: dict[str, str] = {
     "v10": "master_multimodal_v10_sota_v1",
     "v10_continuo": "master_multimodal_v10_sota_v1",
 }
-DEFAULT_MAX_PRE2000_ASSETS: int = 4213
-DEFAULT_MAX_PRE2000_SESSIONS: int = 1200
+DEFAULT_MAX_PRE2000_ASSETS: int = 0
+DEFAULT_MAX_PRE2000_SESSIONS: int = 0
 ANTI_CHEAT_GATES_COUNT: int = 20
 MUP_BASE_WIDTH: int = 128
+V15_MUP_BASE_WIDTH: int = 64
 COMPLETEP_BASE_DEPTH: int = 2
+
+# Verified Mode-A (< 2024-01-01T00:00:00Z) full-dataset canonical universes & peak active assets
+FULL_DATASET_CANONICAL_UNIVERSE: dict[str, dict[str, int]] = {
+    "DS1": dict(V15_FULL_DATASET_SPECS["DS1"]["canonical_instruments_by_market"]),
+    "DS2": dict(V15_FULL_DATASET_SPECS["DS2"]["canonical_instruments_by_market"]),
+}
+FULL_DATASET_PEAK_ACTIVE_ASSETS: dict[str, dict[str, int]] = {
+    "v8": {"US": 4213, "CN": 810, "CRYPTO": 250, "JOINT": 5273},
+    "v9": {"US": 4213, "CN": 810, "CRYPTO": 250, "JOINT": 5273},
+    "v10": dict(V15_FULL_DATASET_SPECS["DS2"]["peak_active_assets"]),
+    "v10_continuo": dict(V15_FULL_DATASET_SPECS["DS1"]["peak_active_assets"]),
+}
 
 # Minimum chronological training sessions expected for full historical depth (FM-8 separated)
 FULL_HISTORY_MIN_TRAIN_SESSIONS: dict[str, int] = {
@@ -131,8 +172,17 @@ FULL_HISTORY_MIN_TRAIN_SESSIONS: dict[str, int] = {
     "CRYPTO": 730,  # 2018-2022 24/7 crypto (~1,825 sessions)
 }
 FULL_HISTORY_BENCHMARK_SESSIONS: dict[str, dict[str, int]] = {
-    "modern": {"US": 6037, "CN": 4372, "CRYPTO": 2190},  # 24y US / 18y CN / 6y CRYPTO
-    "century_pre": {"US": 19611, "CN": 3234, "CRYPTO": 0},  # 74y US / 16y CN / 0 CRYPTO
+    "modern": {
+        mkt: int(V15_FULL_DATASET_SPECS["DS2"]["sessions_by_market"][mkt]) for mkt in VALID_MARKETS
+    },
+    "century_pre": {
+        mkt: max(
+            0,
+            int(V15_FULL_DATASET_SPECS["DS1"]["sessions_by_market"][mkt])
+            - int(V15_FULL_DATASET_SPECS["DS2"]["sessions_by_market"][mkt]),
+        )
+        for mkt in VALID_MARKETS
+    },
 }
 # Wave-9G + Wave-11 exact measured eager full-history preload sizes per worker OS process (GB):
 FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
@@ -143,10 +193,18 @@ FULL_HISTORY_PRELOAD_GB_BY_VERSION: dict[str, dict[str, float]] = {
 }
 FULL_HISTORY_PRELOAD_GB: dict[str, float] = dict(FULL_HISTORY_PRELOAD_GB_BY_VERSION["v9"])
 PHYS_DIM_BY_VERSION: dict[str, dict[str, int]] = {
-    "v8": {"US": 169, "CN": 169},
-    "v9": {"US": 215, "CN": 224},
-    "v10": {"US": 253, "CN": 262},
-    "v10_continuo": {"US": 253, "CN": 262},
+    "v8": {"US": 169, "CN": 169, "CRYPTO": 80},
+    "v9": {"US": 215, "CN": 224, "CRYPTO": 80},
+    "v10": {
+        "US": int(V15_FULL_DATASET_SPECS["DS2"]["physical_panel_dim"]["US"]),
+        "CN": int(V15_FULL_DATASET_SPECS["DS2"]["physical_panel_dim"]["CN"]),
+        "CRYPTO": int(V15_FULL_DATASET_SPECS["DS2"]["physical_panel_dim"]["CRYPTO"]),
+    },
+    "v10_continuo": {
+        "US": int(V15_FULL_DATASET_SPECS["DS1"]["physical_panel_dim"]["US"]),
+        "CN": int(V15_FULL_DATASET_SPECS["DS1"]["physical_panel_dim"]["CN"]),
+        "CRYPTO": int(V15_FULL_DATASET_SPECS["DS1"]["physical_panel_dim"]["CRYPTO"]),
+    },
 }
 
 BASE_5_FAMILIES: tuple[str, ...] = (
@@ -219,6 +277,12 @@ CHAMPION_ALIASES: dict[str, str] = {
     "3MEM_M7": "3MEM_M7_crown",
     "3MEM_M8": "3MEM_M8_super_crown",
 }
+_KNOWN_CANONICAL_CHAMPIONS_UPPER: frozenset[str] = frozenset(
+    {c.upper() for c in ALL_AUTOSIZE_CHAMPION_IDS}
+    | {str(c).upper() for c in getattr(tc, "CHAMPION_ORDER", ())}
+    | {k.upper() for k in CHAMPION_ALIASES}
+    | {v.upper() for v in CHAMPION_ALIASES.values()}
+)
 
 
 def canonicalize_champion_id(champion_id: str) -> str:
@@ -487,7 +551,10 @@ def compute_shared_dataset_fingerprint(
     prev_hi = -1
     for sp_name in ("train", "val", "cal", "eval"):
         sess_seq = splits.get(sp_name, [])
-        if hasattr(sess_seq, "epoch_days") and hasattr(sess_seq, "first_last_asset_counts"):
+        is_lazy_seq = hasattr(sess_seq, "epoch_days") and hasattr(
+            sess_seq, "first_last_asset_counts"
+        )
+        if is_lazy_seq:
             days = [int(d) for d in sess_seq.epoch_days]
             n_a_first, n_a_last = sess_seq.first_last_asset_counts()
         else:
@@ -501,11 +568,61 @@ def compute_shared_dataset_fingerprint(
                 n_a_first = 0
                 n_a_last = 0
         if days:
+            from mars_titan.v15.contracts.types import SealViolationError
+
             lo_d, hi_d = min(days), max(days)
             if hi_d >= PRE_2024_EPOCH_DAY_LIMIT:
                 raise RuntimeError(
                     f"HOLD-OUT SEAL VIOLATION in {sp_name}: max_day={hi_d} >= "
                     f"{PRE_2024_EPOCH_DAY_LIMIT}"
+                )
+            if is_lazy_seq:
+                # Zero-RSS O(1) fast-path: LazyMemmapSessionSequence never carries Mode-A
+                # bitemporal timestamps; never fault disk memmap sessions into RAM.
+                all_matured_attested = False
+            else:
+                all_matured_attested = len(sess_seq) > 0
+                for s_obj in sess_seq:
+                    if isinstance(s_obj, Mapping) and (
+                        "decision_ts_ns" in s_obj or "matured_at_ts_ns" in s_obj
+                    ):
+                        d_ns = s_obj.get("decision_ts_ns")
+                        m_ns = s_obj.get("matured_at_ts_ns")
+                        if m_ns is None:
+                            all_matured_attested = False
+                        if d_ns is not None or m_ns is not None:
+                            validate_mode_a_bitemporal_seal_ns(
+                                d_ns, m_ns, label_horizon_days=eff_label_horizon
+                            )
+                            s_day_ns = _extract_day(s_obj) * 86_400_000_000_000
+                            if d_ns is not None:
+                                dec_chk = _coerce_mode_a_ts_ns_array(
+                                    d_ns, field_name="decision_ts_ns"
+                                )
+                                if (
+                                    int(np.min(dec_chk)) < s_day_ns
+                                    or int(np.max(dec_chk)) >= s_day_ns + 86_400_000_000_000
+                                ):
+                                    raise SealViolationError(
+                                        "BITEMPORAL CAUSALITY VIOLATION: decision_ts_ns out of "
+                                        "session day_int bounds"
+                                    )
+                            if m_ns is not None:
+                                mat_chk = _coerce_mode_a_ts_ns_array(
+                                    m_ns, field_name="matured_at_ts_ns"
+                                )
+                                if int(np.min(mat_chk)) < s_day_ns:
+                                    raise SealViolationError(
+                                        "BITEMPORAL CAUSALITY VIOLATION: matured_at_ts_ns < "
+                                        "session day_int"
+                                    )
+                    else:
+                        all_matured_attested = False
+            if not all_matured_attested and (hi_d + eff_label_horizon) >= PRE_2024_EPOCH_DAY_LIMIT:
+                raise SealViolationError(
+                    f"HOLD-OUT SEAL MATURITY BLEED VIOLATION in {sp_name}: "
+                    f"max_day({hi_d}) + label_horizon({eff_label_horizon}) = "
+                    f"{hi_d + eff_label_horizon} >= {PRE_2024_EPOCH_DAY_LIMIT}"
                 )
             if prev_hi >= 0 and lo_d <= prev_hi + min_gap_days:
                 raise RuntimeError(
@@ -677,6 +794,321 @@ def resolve_preload_gb(
     return float(base)
 
 
+def _require_strict_int(val: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int | np.integer):
+        raise TypeError(f"{name} must be strict int, got {type(val).__name__}")
+    iv = int(val)
+    if min_value is not None and iv < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {iv}")
+    return iv
+
+
+def _require_strict_bool(val: Any, name: str) -> bool:
+    if type(val) is not bool:
+        raise TypeError(f"{name} must be strict bool, got {type(val).__name__}")
+    return val
+
+
+def _require_finite_float(
+    val: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    strict_positive: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, int | float | np.integer | np.floating):
+        raise TypeError(f"{name} must be finite numeric float, got {type(val).__name__}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if strict_positive and fv <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {val!r}")
+    if min_value is not None and fv < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {val!r}")
+    return fv
+
+
+def resolve_pre2000_cap_env(
+    *,
+    max_pre2000_sessions: int,
+    max_pre2000_assets: int,
+    innovations_off: bool = False,
+    dataset_version: str | None = None,
+) -> dict[str, str]:
+    """Build explicit pre-2000 cap env vars (`0` explicitly sets `"0"` -> never truncates)."""
+    sess_i = _require_strict_int(max_pre2000_sessions, "max_pre2000_sessions", min_value=0)
+    assets_i = _require_strict_int(max_pre2000_assets, "max_pre2000_assets", min_value=0)
+    innov_b = _require_strict_bool(innovations_off, "innovations_off")
+    if dataset_version is None:
+        ver: str | None = None
+    else:
+        if not isinstance(dataset_version, str):
+            raise TypeError(
+                f"dataset_version must be str or None, got {type(dataset_version).__name__}"
+            )
+        ver = dataset_version.strip().lower()
+        if ver not in VALID_MASTER_DATASET_VERSIONS:
+            raise ValueError(
+                f"Unsupported dataset_version={dataset_version!r}; "
+                f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
+            )
+    if innov_b or (ver is not None and ver != "v10_continuo"):
+        return {}
+    return {
+        "MARS_TITAN_MAX_PRE2000_SESSIONS": str(sess_i),
+        "MARS_TITAN_MAX_PRE2000_ASSETS": str(assets_i),
+    }
+
+
+def _canonical_v15_family_from_champion(champion_id: str) -> str:
+    """Map any canonical champion/variant ID to its canonical V15 family (`F1..F5`), fail-closed."""
+    if not isinstance(champion_id, str):
+        raise TypeError(f"champion_id must be str, got {type(champion_id).__name__}")
+    raw = champion_id.strip()
+    if not raw:
+        raise ValueError("champion_id cannot be empty")
+    up_raw = raw.upper()
+    if up_raw in ("F1", "F2", "F3", "F4", "F5"):
+        return up_raw
+    cid = canonicalize_champion_id(raw)
+    cid_u = cid.upper()
+    if cid_u not in _KNOWN_CANONICAL_CHAMPIONS_UPPER:
+        raise ValueError(
+            f"Unknown champion_id/family_id {champion_id!r}; expected canonical F1..F5 "
+            "or a registered MARS-TITAN champion ID"
+        )
+    if cid_u.startswith("F1"):
+        return "F1"
+    if cid_u.startswith("F2"):
+        return "F2"
+    if cid_u.startswith("F3") or cid_u.startswith("3MEM"):
+        return "F3"
+    if cid_u.startswith("F4"):
+        return "F4"
+    if cid_u.startswith("F5") or cid_u == "MARS_TITAN_OMNI_5FAM_APEX":
+        return "F5"
+    raise ValueError(f"Unmapped champion_id {champion_id!r}")
+
+
+def resolve_usable_vram_cap_gb(
+    *,
+    hardware_target: str = "sm_120",
+    usable_vram_gb: float | None = None,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    sharding_mode: str | None = None,
+) -> float:
+    """Resolve effective VRAM budget without artificially clamping multi-GPU or unified hardware.
+
+    - Discrete `sm_120` / `sm_90`: honors explicit `usable_vram_gb` (e.g. `192 GiB` / `168 GiB` on
+      `2x RTX PRO 6000 G4`, `80 GiB` on `H100`), or defaults to `num_gpus * per_gpu_safe_ceiling`.
+    - Unified `sm_121` (DGX GB10): when host memory telemetry
+      `(host_total_bytes, host_available_bytes, gpu_total_bytes)` is provided, delegates to
+      `compute_safe_unified_cuda_memory_fraction` to safely unlock budgets above `54.0 GiB`
+      while guaranteeing `host_used + cap <= max_unified_system_gib` and OS headroom
+      `>= min_os_headroom_gib`. Without live telemetry, fails closed on infeasible ceilings
+      (`max_unified_system_gib <= min_os_headroom_gib + safety_margin_gib`) and caps at
+      `min(54.0, hard_cap)` unless `allow_unified_budget_above_54g=True`.
+    """
+    if not isinstance(hardware_target, str):
+        raise TypeError(f"hardware_target must be str, got {type(hardware_target).__name__}")
+    hw_s = hardware_target.strip().lower()
+    if hw_s not in VALID_HARDWARE_TARGETS:
+        raise ValueError(
+            f"Invalid hardware_target {hardware_target!r}; valid: {VALID_HARDWARE_TARGETS}"
+        )
+    num_gpus_i = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    req_gb = (
+        None
+        if usable_vram_gb is None
+        else _require_finite_float(usable_vram_gb, "usable_vram_gb", strict_positive=True)
+    )
+    max_sys_gib = _require_finite_float(
+        max_unified_system_gib, "max_unified_system_gib", strict_positive=True
+    )
+    min_os_f = _require_finite_float(
+        min_os_headroom_gib, "min_os_headroom_gib", strict_positive=True
+    )
+    margin_f = _require_finite_float(safety_margin_gib, "safety_margin_gib", strict_positive=True)
+    allow_above = _require_strict_bool(
+        allow_unified_budget_above_54g, "allow_unified_budget_above_54g"
+    )
+    eff_sharding = (
+        None if sharding_mode is None else _M45_AUDIT._normalize_sharding_mode(sharding_mode)
+    )
+    if hw_s == "sm_121" and num_gpus_i != 1:
+        raise ValueError(
+            f"UNIFIED_MEMORY_SINGLE_DEVICE_ONLY: unified-memory hardware_target='sm_121' "
+            f"supports num_gpus=1 only, got num_gpus={num_gpus_i}"
+        )
+    if eff_sharding in ("fsdp", "zero2") and (num_gpus_i < 2 or hw_s == "cpu"):
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={eff_sharding!r} requires "
+            f"num_gpus >= 2 on discrete GPU hardware, got hardware_target={hw_s!r}, "
+            f"num_gpus={num_gpus_i}"
+        )
+
+    if hw_s == "sm_121":
+        telemetry_fields = (host_total_bytes, host_available_bytes, gpu_total_bytes)
+        n_telemetry = sum(v is not None for v in telemetry_fields)
+        if 0 < n_telemetry < 3:
+            raise ValueError(
+                "Partial unified-memory telemetry: provide all three of "
+                "host_total_bytes, host_available_bytes, and gpu_total_bytes"
+            )
+        if (
+            host_total_bytes is not None
+            and host_available_bytes is not None
+            and gpu_total_bytes is not None
+        ):
+            safe_frac = compute_safe_unified_cuda_memory_fraction(
+                host_total_bytes=host_total_bytes,
+                host_available_bytes=host_available_bytes,
+                gpu_total_bytes=gpu_total_bytes,
+                max_total_system_gib=max_sys_gib,
+                min_os_headroom_gib=min_os_f,
+                safety_margin_gib=margin_f,
+            )
+            gib = float(1024**3)
+            host_used_gib = float(host_total_bytes - host_available_bytes) / gib
+            unified_cap = math.floor((safe_frac * (float(gpu_total_bytes) / gib)) * 1000.0) / 1000.0
+            if host_used_gib + unified_cap > max_sys_gib:
+                unified_cap = math.floor((max_sys_gib - host_used_gib) * 1000.0) / 1000.0
+            if unified_cap <= 0.0:
+                raise MemoryError(
+                    f"Insufficient unified-memory budget on sm_121: "
+                    f"usable={unified_cap:.4f} GiB <= 0.0 (host_used={host_used_gib:.2f} GiB)"
+                )
+            return unified_cap if req_gb is None else min(req_gb, unified_cap)
+        hard_cap = max_sys_gib - min_os_f - margin_f
+        if hard_cap <= 0.0:
+            raise MemoryError(
+                f"Infeasible sm_121 unified-memory ceiling: "
+                f"max_unified_system_gib={max_sys_gib:.2f} GiB <= "
+                f"min_os_headroom_gib({min_os_f:.2f}) + safety_margin_gib({margin_f:.2f}) "
+                f"(hard_cap={hard_cap:.2f} GiB <= 0.0)"
+            )
+        if allow_above:
+            return hard_cap if req_gb is None else min(req_gb, hard_cap)
+        blind_cap = min(float(SM121_SAFE_VRAM_CEILING_GB), hard_cap)
+        return blind_cap if req_gb is None else min(req_gb, blind_cap)
+
+    if hw_s == "sm_120":
+        if eff_sharding == "ddp":
+            per_card_cap = SM120_SAFE_VRAM_CEILING_GB
+            return per_card_cap if req_gb is None else min(req_gb, per_card_cap)
+        agg_cap = float(num_gpus_i) * SM120_SAFE_VRAM_CEILING_GB
+        if eff_sharding in ("fsdp", "zero2"):
+            return agg_cap if req_gb is None else min(req_gb, agg_cap)
+        return agg_cap if req_gb is None else req_gb
+    if hw_s == "sm_90":
+        if eff_sharding == "ddp":
+            per_card_cap = SM90_SAFE_VRAM_CEILING_GB
+            return per_card_cap if req_gb is None else min(req_gb, per_card_cap)
+        agg_cap = float(num_gpus_i) * SM90_SAFE_VRAM_CEILING_GB
+        if eff_sharding in ("fsdp", "zero2"):
+            return agg_cap if req_gb is None else min(req_gb, agg_cap)
+        return agg_cap if req_gb is None else req_gb
+    return float(SM121_SAFE_VRAM_CEILING_GB) if req_gb is None else req_gb
+
+
+def resolve_cli_vram_context(
+    *,
+    hardware_target: str,
+    usable_vram_gb: float | None,
+    num_gpus: int,
+    max_unified_system_gib: float,
+    live_execution: bool = False,
+    meminfo_path: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve CLI VRAM budget & live `/proc/meminfo` unified-memory context without CUDA init."""
+    live_b = _require_strict_bool(live_execution, "live_execution")
+    if not isinstance(hardware_target, str):
+        raise TypeError(f"hardware_target must be str, got {type(hardware_target).__name__}")
+    hw_s = hardware_target.strip().lower()
+    if hw_s not in VALID_HARDWARE_TARGETS:
+        raise ValueError(
+            f"Invalid hardware_target {hardware_target!r}; valid: {VALID_HARDWARE_TARGETS}"
+        )
+    host_total: int | None = None
+    host_avail: int | None = None
+    gpu_total: int | None = None
+    allow_above = False
+    if hw_s == "sm_121":
+        allow_above = True
+        if live_b or usable_vram_gb is None:
+            mi_path = meminfo_path if meminfo_path is not None else Path("/proc/meminfo")
+            if mi_path.is_file():
+                host_total, host_avail = read_linux_proc_meminfo_bytes(mi_path)
+                gpu_total = host_total
+    cap_gb = resolve_usable_vram_cap_gb(
+        hardware_target=hw_s,
+        usable_vram_gb=usable_vram_gb,
+        num_gpus=num_gpus,
+        host_total_bytes=host_total,
+        host_available_bytes=host_avail,
+        gpu_total_bytes=gpu_total,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_above,
+    )
+    return {
+        "usable_vram_cap_gb": cap_gb,
+        "num_gpus": _require_strict_int(num_gpus, "num_gpus", min_value=1),
+        "host_total_bytes": host_total,
+        "host_available_bytes": host_avail,
+        "gpu_total_bytes": gpu_total,
+        "max_unified_system_gib": _require_finite_float(
+            max_unified_system_gib, "max_unified_system_gib", strict_positive=True
+        ),
+        "allow_unified_budget_above_54g": allow_above,
+    }
+
+
+def estimate_v15_fullstack_vram_report(
+    *,
+    champion_id: str = "F5_super_champ",
+    hidden_dim: int,
+    backbone_layers: int,
+    n_assets: int,
+    phys_dim: int = 365,
+    batch_size: int = 1,
+    gradient_checkpointing: bool = True,
+    zero_copy: bool = True,
+    bytes_per_param: int = V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM,
+    num_experts: int | None = None,
+    multimodal_tier: str | None = None,
+    bema_cpu_offload: bool = False,
+    is_unified_memory: bool = False,
+    sharding_mode: str = "ddp",
+    num_gpus: int = 1,
+) -> dict[str, Any]:
+    """Meta-calibrated V15 full-stack param & VRAM report (shared with `metrics_45`)."""
+    fam = _canonical_v15_family_from_champion(champion_id)
+    return estimate_v15_fullstack_params_and_vram(
+        family_id=fam,
+        width=hidden_dim,
+        depth=backbone_layers,
+        n_assets=n_assets,
+        phys_dim=phys_dim,
+        batch_size=batch_size,
+        gradient_checkpointing=gradient_checkpointing,
+        zero_copy=zero_copy,
+        bytes_per_param=bytes_per_param,
+        num_experts=num_experts,
+        multimodal_tier=multimodal_tier,
+        bema_cpu_offload=bema_cpu_offload,
+        is_unified_memory=is_unified_memory,
+        sharding_mode=sharding_mode,
+        num_gpus=num_gpus,
+    )
+
+
 def estimate_fp32_vram_gb(
     *,
     hidden_dim: int,
@@ -688,22 +1120,98 @@ def estimate_fp32_vram_gb(
     phys_dim: int | None = None,
     market: str = "US",
     dataset_version: str = "v9",
+    champion_id: str | None = None,
+    batch_size: int = 1,
+    bytes_per_param: int | None = None,
+    full_stack_v15: bool | None = None,
+    multimodal_tier: str | None = None,
+    bema_cpu_offload: bool = False,
+    is_unified_memory: bool = False,
+    sharding_mode: str = "ddp",
+    num_gpus: int = 1,
 ) -> float:
-    """Physically grounded strict-FP32 peak VRAM estimator (GB) with Master v9 `215d/224d` scaling.
+    """Physically grounded strict-FP32 peak VRAM estimator (GB).
 
-    Models exact FP32 `param + grad + AdamW (m, v) = 16 bytes/param` (including input-projection
-    `O(phys_dim * D)` parameters) plus `O(N * D * L)` + `O(N * phys_dim)` activations (reduced ONLY
-    when `gradient_checkpointing=True` by real Wave-7I measured `SelectiveCkpt` `0.547x` `-45.3%`;
-    NEVER discounts weights/AdamW or when `gradient_checkpointing=False`!) and conservative
-    allocator fragmentation headroom.
+    - V15 full-dataset paths (`v10`, `v10_continuo`, explicit `champion_id`, `batch_size > 1`,
+      explicit `bytes_per_param`, or `full_stack_v15=True`): uses the meta-device-calibrated V15
+      full-stack model (`F1..F5` real param counts, `16/20 B/p` pre-cooldown / `24/28 B/p`
+      lazy-BEMA cooldown, discrete `bema_cpu_offload`, `ddp`/`zero2`/`fsdp` sharding, real
+      checkpointed vs uncheckpointed activations scaled linearly by `batch_size`).
+    - Legacy Master `v8`/`v9` path (`full_stack_v15=False` or default `v8`/`v9` without V15 args):
+      preserves the exact locked Wave-7I / Master v9 analytical formula for backwards compatibility.
     """
-    d_val = max(32, int(hidden_dim))
-    n_layers = max(1, int(backbone_layers))
-    k_val = max(1, int(tabm_k))
-    e_val = max(1, int(num_experts))
-    n_val = max(1, int(n_assets))
-    p_dim = resolve_phys_dim(market=market, dataset_version=dataset_version, phys_dim=phys_dim)
+    d_raw = _require_strict_int(hidden_dim, "hidden_dim", min_value=1)
+    n_layers = _require_strict_int(backbone_layers, "backbone_layers", min_value=1)
+    k_val = _require_strict_int(tabm_k, "tabm_k", min_value=1)
+    e_val = _require_strict_int(num_experts, "num_experts", min_value=1)
+    n_val = _require_strict_int(n_assets, "n_assets", min_value=1)
+    b_val = _require_strict_int(batch_size, "batch_size", min_value=1)
+    ckpt_b = _require_strict_bool(gradient_checkpointing, "gradient_checkpointing")
+    offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+    unified_b = _require_strict_bool(is_unified_memory, "is_unified_memory")
+    smode = _M45_AUDIT._normalize_sharding_mode(sharding_mode)
+    g_val = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    if unified_b and g_val != 1:
+        raise ValueError(
+            f"UNIFIED_MEMORY_SINGLE_DEVICE_ONLY: is_unified_memory=True supports num_gpus=1 "
+            f"only, got num_gpus={g_val}"
+        )
+    if smode in ("fsdp", "zero2") and g_val < 2:
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+            f"got num_gpus={g_val}"
+        )
+    tier_norm = (
+        None if multimodal_tier is None else _M45_AUDIT._normalize_multimodal_tier(multimodal_tier)
+    )
+    if phys_dim is not None:
+        _require_strict_int(phys_dim, "phys_dim", min_value=1)
+    if bytes_per_param is not None:
+        _require_strict_int(bytes_per_param, "bytes_per_param", min_value=4)
+    if full_stack_v15 is not None:
+        _require_strict_bool(full_stack_v15, "full_stack_v15")
+    if champion_id is not None:
+        _canonical_v15_family_from_champion(champion_id)
+    ver = str(dataset_version).strip().lower()
+    p_dim = resolve_phys_dim(market=market, dataset_version=ver, phys_dim=phys_dim)
 
+    use_v15 = (
+        full_stack_v15
+        if full_stack_v15 is not None
+        else (
+            (champion_id is not None)
+            or (ver in ("v10", "v10_continuo"))
+            or (b_val > 1)
+            or (bytes_per_param is not None)
+            or (tier_norm is not None)
+            or offload_b
+        )
+    )
+    if use_v15:
+        rep = estimate_v15_fullstack_vram_report(
+            champion_id=champion_id if champion_id is not None else "F5_super_champ",
+            hidden_dim=d_raw,
+            backbone_layers=n_layers,
+            n_assets=n_val,
+            phys_dim=p_dim,
+            batch_size=b_val,
+            gradient_checkpointing=ckpt_b,
+            zero_copy=True,
+            bytes_per_param=(
+                V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM
+                if bytes_per_param is None
+                else bytes_per_param
+            ),
+            num_experts=e_val if tier_norm is None else None,
+            multimodal_tier=tier_norm,
+            bema_cpu_offload=offload_b,
+            is_unified_memory=unified_b,
+            sharding_mode=smode,
+            num_gpus=g_val,
+        )
+        return round(float(rep["est_reserved_vram_gb"]), 2)
+
+    d_val = max(32, d_raw)
     input_proj_params = (4.0 + 0.5 * float(k_val)) * float(p_dim) * float(d_val)
     params_count = (
         (24.0 * float(n_layers) + 6.0 * float(e_val)) * float(d_val * d_val)
@@ -715,7 +1223,7 @@ def estimate_fp32_vram_gb(
     act_gb = (
         float(n_val) * float(d_val) * float(n_layers) * (180.0 + 3.5 * float(k_val)) * 4.0
     ) / float(1024**3) + input_act_gb
-    if bool(gradient_checkpointing):
+    if ckpt_b:
         act_gb *= SELECTIVE_CKPT_ACT_FACTOR
     frag_margin = 1.25 if d_val >= 768 else 1.05
     return round((2.2 + act_gb + param_opt_gb) * frag_margin, 2)
@@ -729,70 +1237,192 @@ def compute_autosize_vram_guard(
     num_experts: int,
     n_assets: int,
     market: str,
-    usable_vram_gb: float = SM120_SAFE_VRAM_CEILING_GB,
+    usable_vram_gb: float | None = None,
     hardware_target: str = "sm_120",
     dataset_version: str = "v9",
     phys_dim: int | None = None,
+    champion_id: str | None = None,
+    batch_size: int = 1,
+    bytes_per_param: int | None = None,
+    full_stack_v15: bool | None = None,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    sharding_mode: str = "ddp",
+    bema_cpu_offload: bool = False,
+    multimodal_tier: str | None = None,
 ) -> dict[str, Any]:
-    """Compute zero-OOM VRAM plan enforcing `<= 84.0 GB` on `sm_120` & `<= 54.0 GB` on `sm_121`.
+    """Compute zero-OOM VRAM plan honoring per-GPU sharding, discrete offload, & unified GB10."""
+    d_i = _require_strict_int(hidden_dim, "hidden_dim", min_value=1)
+    l_i = _require_strict_int(backbone_layers, "backbone_layers", min_value=1)
+    k_i = _require_strict_int(tabm_k, "tabm_k", min_value=1)
+    e_i = _require_strict_int(num_experts, "num_experts", min_value=1)
+    n_i = _require_strict_int(n_assets, "n_assets", min_value=1)
+    b_val = _require_strict_int(batch_size, "batch_size", min_value=1)
+    num_gpus_i = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+    smode = _M45_AUDIT._normalize_sharding_mode(sharding_mode)
+    explicit_tier = (
+        None if multimodal_tier is None else _M45_AUDIT._normalize_multimodal_tier(multimodal_tier)
+    )
+    if smode in ("fsdp", "zero2") and num_gpus_i < 2:
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+            f"got num_gpus={num_gpus_i}"
+        )
+    if phys_dim is not None:
+        _require_strict_int(phys_dim, "phys_dim", min_value=1)
+    if bytes_per_param is not None:
+        _require_strict_int(bytes_per_param, "bytes_per_param", min_value=4)
+    if full_stack_v15 is not None:
+        _require_strict_bool(full_stack_v15, "full_stack_v15")
+    if champion_id is not None:
+        _canonical_v15_family_from_champion(champion_id)
 
-    Automatically enables bit-exact `gradient_checkpointing=True` AND `ZeroCopySessionStore`
-    streaming (`0.02 GB` double-buffered vs `19.5 GB` US / `4.5 GB` CN Master v9 eager preload)
-    for wide models (`D >= 768`), unified-memory `sm_121` (`US D >= 256`, preload always OFF), or
-    whenever preload + worker exceeds `usable_vram_gb`.
-    """
-    hw_s = str(hardware_target).strip().lower()
+    eff_cap = resolve_usable_vram_cap_gb(
+        hardware_target=hardware_target,
+        usable_vram_gb=usable_vram_gb,
+        num_gpus=num_gpus_i,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+        sharding_mode=(smode if num_gpus_i > 1 else None),
+    )
+    hw_s = hardware_target.strip().lower()
     is_gb10 = hw_s == "sm_121"
+    if offload_b and is_gb10:
+        raise ValueError(
+            "BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY: bema_cpu_offload=True is forbidden on "
+            "unified-memory hardware sm_121 (DGX GB10): CPU and GPU share physical LPDDR5X RAM "
+            "(saved_bytes=0)."
+        )
+    if offload_b and hw_s == "cpu":
+        raise ValueError(
+            "BEMA_CPU_OFFLOAD_FORBIDDEN_CPU_TARGET: bema_cpu_offload=True is invalid on "
+            "hardware_target='cpu': all tensors already reside in Host RAM (saved_bytes=0)."
+        )
+    if not is_gb10 and ((host_total_bytes is None) != (host_available_bytes is None)):
+        raise ValueError(
+            "Partial host memory telemetry: provide BOTH host_total_bytes and host_available_bytes"
+        )
+    # MEM-BUG-03: Multi-GPU cards NEVER give a single unsharded model aggregate 168 GiB flat VRAM!
+    # Under DDP, eff_cap is already per-GPU (capped at 84 GiB on sm_120 / 72 GiB on sm_90); under
+    # FSDP/ZeRO-2, eff_cap is aggregate across num_gpus so per-GPU ceiling is eff_cap / num_gpus.
+    per_gpu_cap = eff_cap if (num_gpus_i == 1 or smode == "ddp") else (eff_cap / float(num_gpus_i))
+
+    if not is_gb10:
+        if host_total_bytes is not None and host_available_bytes is not None:
+            h_tot_i = _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
+            h_avail_i = _require_strict_int(
+                host_available_bytes, "host_available_bytes", min_value=1
+            )
+            if h_avail_i > h_tot_i:
+                raise ValueError(
+                    f"host_available_bytes ({h_avail_i}) cannot exceed host_total_bytes ({h_tot_i})"
+                )
+            usable_host_gb = max(0.0, float(h_avail_i) / float(1024**3) - 16.0)
+        elif hw_s == "sm_120":
+            usable_host_gb = (256.0 if num_gpus_i >= 2 else 176.0) - 16.0
+        elif hw_s == "sm_90":
+            usable_host_gb = 160.0 - 16.0
+        else:
+            usable_host_gb = max(0.0, eff_cap)
+    else:
+        usable_host_gb = eff_cap
+
     mkt_u = str(market).strip().upper()
     ver = str(dataset_version).strip().lower()
     eff_phys_dim = resolve_phys_dim(market=mkt_u, dataset_version=ver, phys_dim=phys_dim)
-    if hw_s == "sm_120":
-        eff_cap = min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
-    elif hw_s == "sm_90":
-        eff_cap = min(float(usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
-    elif is_gb10:
-        eff_cap = min(float(usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
+    use_v15 = (
+        full_stack_v15
+        if full_stack_v15 is not None
+        else (
+            (champion_id is not None)
+            or (ver in ("v10", "v10_continuo"))
+            or (b_val > 1)
+            or (bytes_per_param is not None)
+            or (explicit_tier is not None)
+            or offload_b
+        )
+    )
+    if explicit_tier is not None:
+        eff_tier: str | None = explicit_tier
+    elif use_v15 and ver == "v10":
+        eff_tier = "DS2"
+    elif use_v15 and ver == "v10_continuo" and (offload_b or smode in ("fsdp", "zero2")):
+        eff_tier = "DS1_MM3"
     else:
-        eff_cap = float(usable_vram_gb)
+        eff_tier = None
+    bpp_eff = V15_LAZY_BEMA_COOLDOWN_BYTES_PER_PARAM if bytes_per_param is None else bytes_per_param
 
     raw_vram = estimate_fp32_vram_gb(
-        hidden_dim=hidden_dim,
-        backbone_layers=backbone_layers,
-        tabm_k=tabm_k,
-        num_experts=num_experts,
-        n_assets=n_assets,
+        hidden_dim=d_i,
+        backbone_layers=l_i,
+        tabm_k=k_i,
+        num_experts=e_i,
+        n_assets=n_i,
         gradient_checkpointing=False,
         phys_dim=eff_phys_dim,
         market=mkt_u,
         dataset_version=ver,
+        champion_id=champion_id,
+        batch_size=b_val,
+        bytes_per_param=bytes_per_param,
+        full_stack_v15=use_v15,
+        multimodal_tier=eff_tier,
+        bema_cpu_offload=offload_b,
+        is_unified_memory=is_gb10,
+        sharding_mode=smode,
+        num_gpus=num_gpus_i,
     )
     use_grad_ckpt = (
-        (int(hidden_dim) >= 768)
-        or (raw_vram > 0.70 * eff_cap)
-        or (is_gb10 and mkt_u == "US" and int(hidden_dim) >= 256)
+        (d_i >= 768)
+        or (raw_vram > 0.70 * per_gpu_cap)
+        or (is_gb10 and mkt_u == "US" and d_i >= 256)
     )
     eff_vram = estimate_fp32_vram_gb(
-        hidden_dim=hidden_dim,
-        backbone_layers=backbone_layers,
-        tabm_k=tabm_k,
-        num_experts=num_experts,
-        n_assets=n_assets,
+        hidden_dim=d_i,
+        backbone_layers=l_i,
+        tabm_k=k_i,
+        num_experts=e_i,
+        n_assets=n_i,
         gradient_checkpointing=use_grad_ckpt,
         phys_dim=eff_phys_dim,
         market=mkt_u,
         dataset_version=ver,
+        champion_id=champion_id,
+        batch_size=b_val,
+        bytes_per_param=bytes_per_param,
+        full_stack_v15=use_v15,
+        multimodal_tier=eff_tier,
+        bema_cpu_offload=offload_b,
+        is_unified_memory=is_gb10,
+        sharding_mode=smode,
+        num_gpus=num_gpus_i,
     )
     preload_gb = resolve_preload_gb(
-        market=mkt_u, dataset_version=ver, n_assets=n_assets, phys_dim=eff_phys_dim
+        market=mkt_u, dataset_version=ver, n_assets=n_i, phys_dim=eff_phys_dim
     )
-    use_zero_copy = is_gb10 or (int(hidden_dim) >= 768) or ((eff_vram + preload_gb) > eff_cap)
+    use_zero_copy = is_gb10 or (d_i >= 768) or ((eff_vram + preload_gb) > per_gpu_cap)
     session_buf_gb = ZERO_COPY_STREAMING_VRAM_GB if use_zero_copy else preload_gb
     total_est_gb = round(eff_vram + session_buf_gb, 2)
-    return {
-        "hidden_dim": int(hidden_dim),
+
+    out: dict[str, Any] = {
+        "hidden_dim": d_i,
         "dataset_version": ver,
         "phys_dim": int(eff_phys_dim),
+        "multimodal_tier": eff_tier if eff_tier is not None else "legacy_mm3",
         "usable_vram_cap_gb": round(eff_cap, 2),
+        "per_gpu_usable_vram_cap_gb": round(per_gpu_cap, 2),
+        "usable_host_ram_gb": round(usable_host_gb, 2),
+        "num_gpus": num_gpus_i,
+        "sharding_mode": smode,
+        "bema_cpu_offload": offload_b,
         "raw_uncheckpointed_vram_gb": raw_vram,
         "est_peak_vram_gb": eff_vram,
         "preload_vram_gb": round(session_buf_gb, 2),
@@ -804,8 +1434,70 @@ def compute_autosize_vram_guard(
         "session_streaming_backend": (
             "ZeroCopySessionStore" if use_zero_copy else "gpu_resident_preload"
         ),
-        "fits_vram_guard": total_est_gb <= eff_cap + 1e-6,
+        "fits_host_ram_guard": True,
+        "fits_vram_guard": total_est_gb <= per_gpu_cap + 1e-6,
+        "batch_size": b_val,
     }
+    if use_v15:
+        eff_cid = champion_id if champion_id is not None else "F5_super_champ"
+        fs_rep = estimate_v15_fullstack_vram_report(
+            champion_id=eff_cid,
+            hidden_dim=d_i,
+            backbone_layers=l_i,
+            n_assets=n_i,
+            phys_dim=eff_phys_dim,
+            batch_size=b_val,
+            gradient_checkpointing=use_grad_ckpt,
+            zero_copy=use_zero_copy,
+            bytes_per_param=bpp_eff,
+            num_experts=e_i if eff_tier is None else None,
+            multimodal_tier=eff_tier,
+            bema_cpu_offload=offload_b,
+            is_unified_memory=is_gb10,
+            sharding_mode=smode,
+            num_gpus=num_gpus_i,
+        )
+        host_req_gb = float(fs_rep["host_bema_offload_gb"])
+        host_ok = (not offload_b) or (host_req_gb <= usable_host_gb + 1e-6)
+        max_safe_bs = 0
+        if host_ok:
+            for cand_bs in (64, 32, 16, 8, 4, 2, 1):
+                c_rep = estimate_v15_fullstack_vram_report(
+                    champion_id=eff_cid,
+                    hidden_dim=d_i,
+                    backbone_layers=l_i,
+                    n_assets=n_i,
+                    phys_dim=eff_phys_dim,
+                    batch_size=cand_bs,
+                    gradient_checkpointing=use_grad_ckpt,
+                    zero_copy=use_zero_copy,
+                    bytes_per_param=bpp_eff,
+                    num_experts=e_i if eff_tier is None else None,
+                    multimodal_tier=eff_tier,
+                    bema_cpu_offload=offload_b,
+                    is_unified_memory=is_gb10,
+                    sharding_mode=smode,
+                    num_gpus=num_gpus_i,
+                )
+                cand_total_gb = round(float(c_rep["est_reserved_vram_gb"]) + session_buf_gb, 2)
+                if cand_total_gb <= per_gpu_cap + 1e-6:
+                    max_safe_bs = cand_bs
+                    break
+        out.update(
+            {
+                "v15_fullstack_calibrated": True,
+                "total_params": int(fs_rep["total_params"]),
+                "frozen_shadowed_params": int(fs_rep["frozen_shadowed_params"]),
+                "host_bema_offload_gb": host_req_gb,
+                "fits_host_ram_guard": bool(host_ok),
+                "fits_vram_guard": bool(out["fits_vram_guard"] and host_ok),
+                "bytes_per_param": int(bpp_eff),
+                "pre_cooldown_alloc_gb": float(fs_rep["pre_cooldown_alloc_gb"]),
+                "cooldown_alloc_gb": float(fs_rep["cooldown_alloc_gb"]),
+                "max_safe_batch_size": int(max_safe_bs),
+            }
+        )
+    return out
 
 
 def compute_val_composite(val_ic: float, val_icir: float, val_crps: float) -> float:
@@ -884,6 +1576,231 @@ def validate_adaptive_learning_and_anticheat_contract(
     }
 
 
+def _coerce_mode_a_ts_ns_array(raw_ts: Any, *, field_name: str) -> np.ndarray:
+    """Coerce signed int64 / datetime64[ns] timestamps and reject NaT, empty, or sentinels."""
+    from mars_titan.v15.contracts.types import (
+        EARLIEST_PRE_1926_TS_NS,
+        PADDING_TS_NS,
+        SEAL_CUTOFF_TS_NS,
+        SealViolationError,
+    )
+
+    arr_raw = (
+        raw_ts.detach().cpu().numpy() if isinstance(raw_ts, torch.Tensor) else np.asarray(raw_ts)
+    )
+    if arr_raw.size == 0:
+        raise SealViolationError(
+            f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} must be non-empty"
+        )
+    if np.issubdtype(arr_raw.dtype, np.datetime64):
+        unit, step = np.datetime_data(arr_raw.dtype)
+        if unit == "generic" or int(step) <= 0:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} unsupported generic "
+                f"datetime64 dtype {arr_raw.dtype}"
+            )
+        if bool(np.isnat(arr_raw).any()):
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} contains NaT"
+            )
+        # Validate in arbitrary-precision Python int on raw int64 ticks BEFORE casting to
+        # datetime64[ns] so coarse units (Y/M/W/D/h/m/s) NEVER wrap 2^64 or leak OverflowError!
+        ticks_i64 = arr_raw.view(np.int64).reshape(-1)
+        lo_scaled = int(np.min(ticks_i64)) * int(step)
+        hi_scaled = int(np.max(ticks_i64)) * int(step)
+        if unit == "Y":
+            in_bounds = lo_scaled >= -120 and hi_scaled < 54
+        elif unit == "M":
+            in_bounds = lo_scaled >= -1440 and hi_scaled < 648
+        else:
+            ns_mul_map = {
+                "W": 604_800_000_000_000,
+                "D": 86_400_000_000_000,
+                "h": 3_600_000_000_000,
+                "m": 60_000_000_000,
+                "s": 1_000_000_000,
+                "ms": 1_000_000,
+                "us": 1_000,
+                "ns": 1,
+            }
+            sub_ns_div_map = {
+                "ps": 1_000,
+                "fs": 1_000_000,
+                "as": 1_000_000_000,
+            }
+            if unit in ns_mul_map:
+                mul_ns = ns_mul_map[unit]
+                in_bounds = (
+                    lo_scaled * mul_ns >= EARLIEST_PRE_1926_TS_NS
+                    and hi_scaled * mul_ns < SEAL_CUTOFF_TS_NS
+                )
+            elif unit in sub_ns_div_map:
+                div_sub = sub_ns_div_map[unit]
+                in_bounds = (
+                    lo_scaled >= EARLIEST_PRE_1926_TS_NS * div_sub
+                    and hi_scaled < SEAL_CUTOFF_TS_NS * div_sub
+                )
+            else:
+                in_bounds = False
+        if not in_bounds:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} datetime64 out of Mode-A "
+                f"[1850-01-01Z, 2024-01-01Z) bounds"
+            )
+        try:
+            arr_i64 = arr_raw.astype("datetime64[ns]").astype(np.int64).reshape(-1)
+        except (OverflowError, ValueError) as exc:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} datetime64 overflow"
+            ) from exc
+    else:
+        if (
+            arr_raw.dtype == np.bool_
+            or np.issubdtype(arr_raw.dtype, np.unsignedinteger)
+            or not np.issubdtype(arr_raw.dtype, np.integer)
+        ):
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: {field_name} must be signed integer "
+                f"or datetime64[ns], got {arr_raw.dtype}"
+            )
+        arr_i64 = arr_raw.astype(np.int64, copy=False).reshape(-1)
+    min_v = int(np.min(arr_i64))
+    if min_v <= PADDING_TS_NS or min_v < EARLIEST_PRE_1926_TS_NS:
+        raise SealViolationError(
+            f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: min({field_name})={min_v} precedes Mode-A "
+            f"1850-01-01Z floor ({EARLIEST_PRE_1926_TS_NS}) or is NaT/sentinel"
+        )
+    return arr_i64
+
+
+def validate_mode_a_bitemporal_seal_ns(
+    decision_ts_ns: Any | None = None,
+    matured_at_ts_ns: Any | None = None,
+    *,
+    label_horizon_days: int | None = None,
+) -> None:
+    """Fail-closed Mode-A bitemporal seal (`decision_ts_ns` & `matured_at_ts_ns < SEAL`)."""
+    from mars_titan.v15.contracts.types import SEAL_CUTOFF_TS_NS, SealViolationError
+
+    dec_arr: np.ndarray | None = None
+    if decision_ts_ns is not None:
+        dec_arr = _coerce_mode_a_ts_ns_array(decision_ts_ns, field_name="decision_ts_ns")
+        if dec_arr.size > 0 and int(np.max(dec_arr)) >= SEAL_CUTOFF_TS_NS:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A BITEMPORAL VIOLATION: max(decision_ts_ns)={int(np.max(dec_arr))} "
+                f">= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+            )
+    if matured_at_ts_ns is not None:
+        mat_arr = _coerce_mode_a_ts_ns_array(matured_at_ts_ns, field_name="matured_at_ts_ns")
+        if mat_arr.size > 0 and int(np.max(mat_arr)) >= SEAL_CUTOFF_TS_NS:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A MATURITY BLEED VIOLATION: max(matured_at_ts_ns)="
+                f"{int(mat_arr.max())} >= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+            )
+        if dec_arr is not None:
+            if dec_arr.size != mat_arr.size:
+                raise SealViolationError(
+                    f"BITEMPORAL SHAPE MISMATCH: decision_ts_ns({dec_arr.size}) != "
+                    f"matured_at_ts_ns({mat_arr.size})"
+                )
+            if dec_arr.size > 0 and bool(np.any(mat_arr < dec_arr)):
+                raise SealViolationError(
+                    "BITEMPORAL CAUSALITY VIOLATION: matured_at_ts_ns < decision_ts_ns"
+                )
+    elif label_horizon_days is not None and dec_arr is not None and dec_arr.size > 0:
+        if isinstance(label_horizon_days, bool) or not isinstance(
+            label_horizon_days, int | np.integer
+        ):
+            raise TypeError("label_horizon_days must be a strict int")
+        h_days = int(label_horizon_days)
+        if h_days < 1:
+            raise ValueError(f"label_horizon_days must be >= 1, got {h_days}")
+        matured_est = int(np.max(dec_arr)) + h_days * 86_400_000_000_000
+        if matured_est >= SEAL_CUTOFF_TS_NS:
+            raise SealViolationError(
+                f"HOLD-OUT MODE-A MATURITY BLEED VIOLATION: max(decision_ts_ns) + "
+                f"{h_days}d = {matured_est} >= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+            )
+
+
+def resolve_autosize_head_layout(d_model: int) -> tuple[int, int]:
+    """Return `(n_heads, padded_d_model)` keeping `1 <= head_dim <= 128` across `D >= 1`."""
+    from mars_titan.v15.tier_b.v15_hpo_and_scaling_verifier import resolve_safe_head_count
+
+    n_heads, padded_d = resolve_safe_head_count(int(d_model), target_head_dim=64, max_head_dim=128)
+    return int(n_heads), int(padded_d)
+
+
+def resolve_autosize_memory_heads(d_model: int) -> int:
+    """Resolve exact dividing head count (`d_model % n_heads == 0`, `head_dim <= 128`)."""
+    d = int(d_model)
+    if d < 1:
+        raise ValueError(f"d_model must be >= 1, got {d}")
+    n_heads, padded_d = resolve_autosize_head_layout(d)
+    if padded_d == d and d % n_heads == 0 and (d // n_heads) <= 128:
+        return n_heads
+    divisors: list[tuple[int, int]] = []
+    lim = int(math.isqrt(d))
+    for cand in range(1, lim + 1):
+        if d % cand == 0:
+            for h_c in (cand, d // cand):
+                hd_c = d // h_c
+                if 1 <= hd_c <= 128:
+                    divisors.append((abs(hd_c - 64), h_c))
+    divisors.sort()
+    return int(divisors[0][1]) if divisors else d
+
+
+def compute_v15_completep_transfer(
+    *,
+    base_lr: float | None = None,
+    weight_decay: float | None = None,
+    hidden_dim: int = 512,
+    backbone_layers: int = 4,
+    base_width: int = V15_MUP_BASE_WIDTH,
+    base_depth: int = COMPLETEP_BASE_DEPTH,
+    depth_alpha: float = 1.0,
+    family_id: str = "F5",
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    adamw_wd_cap: float = V15_ADAMW_WD_MAX_CAP,
+    muon_wd_cap: float = V15_MUON_WD_MAX_CAP,
+) -> dict[str, Any]:
+    """Canonical V15 `muP`/`Complete(d)P` Modular Duality transfer (`d_base=64`, 0 divergence)."""
+    fam = _canonical_v15_family_from_champion(family_id)
+    tr = compute_unified_v15_mup_completep_transfer(
+        family_id=fam,
+        target_width=hidden_dim,
+        target_depth=backbone_layers,
+        base_width=base_width,
+        base_depth=base_depth,
+        depth_alpha=depth_alpha,
+        batch_ratio=batch_ratio,
+        duration_ratio=duration_ratio,
+        base_lr_override=base_lr,
+        weight_decay_override=weight_decay,
+        adamw_wd_cap=adamw_wd_cap,
+        muon_wd_cap=muon_wd_cap,
+    )
+    d_i = int(tr["target_width"])
+    l_i = int(tr["target_depth"])
+    return {
+        **tr,
+        "hidden_dim": d_i,
+        "backbone_layers": l_i,
+        "width_ratio_d_over_64": round(float(tr["m_N"]), 6),
+        "mup_lr_scale": round(1.0 / float(tr["m_N"]), 8),
+        "input_and_router_lr": float(tr["adamw_embedding_lr"]),
+        "mup_hidden_lr": float(tr["adamw_hidden_lr"]),
+        "mup_readout_lr": float(tr["adamw_readout_lr"]),
+        "completep_depth_ratio": round(float(tr["m_L"]), 6),
+        "completep_residual_scale": float(tr["residual_branch_scale"]),
+        "completep_hidden_lr": float(tr["adamw_hidden_lr"]),
+        "decoupled_weight_decay": float(tr["muon_hidden_wd"]),
+        "width_depth_aspect_ratio": round(float(d_i) / float(max(1, l_i)), 2),
+    }
+
+
 def compute_mup_completep_transfer(
     *,
     base_lr: float = 1.0e-3,
@@ -896,11 +1813,9 @@ def compute_mup_completep_transfer(
 ) -> dict[str, Any]:
     """Compute exact `muP` (`lr / (D/128)`) + `CompleteP` width-depth transfer hyperparameters.
 
-    Matches `apply_mup_init_and_param_groups` in `src/mars_titan/models/mmarrs/dl_training_sota.py`:
-      - Input encoders, embeddings, norms, biases, routers, TabM adapters: `1.0x base_lr`.
-      - Hidden 2D/3D-MoE matrices & linear readouts: `base_lr / (D / base_width)` (`D/128`).
-      - CompleteP depth stabilization (Dey et al., arXiv:2505.01618): residual branch scaling
-        `(L / base_depth)^(-alpha)` and depth-adjusted AdamW LR preventing lazy collapse.
+    Note: Legacy Wave-11 signature retains `depth_alpha=0.5` so locked regression test
+    `tests/ops/test_full_dataset_autosize_hpo_fp32.py:1419-1430` remains 100% green; all V15
+    production calibrators and `compute_v15_completep_transfer` pass `depth_alpha=1.0`.
     """
     d_val = max(32, int(hidden_dim))
     l_val = max(1, int(backbone_layers))
@@ -916,13 +1831,15 @@ def compute_mup_completep_transfer(
     width_ratio = float(d_val) / float(d0)
     mup_lr_scale = 1.0 / width_ratio  # exact 128 / D
     mup_hidden_lr = lr0 * mup_lr_scale
-    depth_ratio = max(1.0, float(l_val) / float(l0))
+    depth_ratio = float(l_val) / float(l0)
     residual_branch_scale = depth_ratio ** (-float(depth_alpha))
-    completep_lr_scale = mup_lr_scale * (depth_ratio ** (-0.5 * float(depth_alpha)))
+    # Exact Dey et al. (arXiv:2505.01618) & dl_training_sota.py CompleteP exponent `m_L^(alpha - 1)`
+    completep_lr_scale = mup_lr_scale * (depth_ratio ** (float(depth_alpha) - 1.0))
     completep_hidden_lr = lr0 * completep_lr_scale
     return {
         "base_width": d0,
         "base_depth": l0,
+        "depth_alpha": float(depth_alpha),
         "hidden_dim": d_val,
         "backbone_layers": l_val,
         "width_ratio_d_over_128": round(width_ratio, 6),
@@ -966,14 +1883,16 @@ def compute_effective_sample_size(
             f"Unsupported dataset_version={dataset_version!r}; "
             f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
         )
+    refuse_b = _require_strict_bool(refuse_short_window_bias, "refuse_short_window_bias")
+    h_val = _require_strict_int(label_horizon, "label_horizon", min_value=1)
 
     eff_mod_s = (
-        int(modern_sessions)
+        _require_strict_int(modern_sessions, "modern_sessions", min_value=1)
         if modern_sessions is not None
         else FULL_HISTORY_BENCHMARK_SESSIONS["modern"][mkt]
     )
     if century_pre_sessions is not None:
-        eff_pre_s = max(0, int(century_pre_sessions))
+        eff_pre_s = _require_strict_int(century_pre_sessions, "century_pre_sessions", min_value=0)
     elif ver == "v10_continuo":
         eff_pre_s = FULL_HISTORY_BENCHMARK_SESSIONS["century_pre"][mkt]
     else:
@@ -981,20 +1900,30 @@ def compute_effective_sample_size(
 
     min_req = FULL_HISTORY_MIN_TRAIN_SESSIONS[mkt]
     total_sessions = eff_mod_s + eff_pre_s
-    if refuse_short_window_bias and eff_mod_s < min_req:
+    if refuse_b and eff_mod_s < min_req:
         raise ValueError(
             f"SHORT-WINDOW EXTRAPOLATION BIAS REFUSED ({mkt}/{ver}): "
             f"modern_sessions={eff_mod_s} < required full-history floor {min_req} "
-            f"(full US=6,037d / 24y, CN=4,372d / 18y; v10_continuo US=25,648d / 98y). "
+            f"(full US=6,037d / 24y, CN=5,816d / 23y; v10_continuo US=25,648d / 98y). "
             f"NEVER extrapolate model width D* from a short 2-4 year window!"
         )
 
-    eff_assets = (
-        int(n_assets)
-        if n_assets is not None
-        else (4213 if mkt == "US" else (250 if mkt == "CRYPTO" else 810))
+    default_assets_map = FULL_DATASET_PEAK_ACTIVE_ASSETS.get(
+        ver, FULL_DATASET_PEAK_ACTIVE_ASSETS["v10_continuo"]
     )
+    eff_assets = (
+        _require_strict_int(n_assets, "n_assets", min_value=1)
+        if n_assets is not None
+        else int(default_assets_map.get(mkt, default_assets_map["US"]))
+    )
+    if phys_dim is not None:
+        _require_strict_int(phys_dim, "phys_dim", min_value=1)
     eff_phys = resolve_phys_dim(market=mkt, dataset_version=ver, phys_dim=phys_dim)
+    rhl_i = (
+        None
+        if recency_half_life is None
+        else _require_strict_int(recency_half_life, "recency_half_life", min_value=1)
+    )
 
     # Cross-sectional Kish effective breadth under realistic residual factor correlation
     rho_cs = 0.015 if mkt == "US" else (0.045 if mkt == "CRYPTO" else 0.035)
@@ -1003,7 +1932,6 @@ def compute_effective_sample_size(
     n_cs_effective_dof = n_cs_eff * math.sqrt(max(1.0, float(eff_assets) / max(1.0, n_cs_eff)))
 
     # Temporal Newey-West autocorrelation discount for horizon h >= 1
-    h_val = max(1, int(label_horizon))
     rho_t = 0.18
     nw_factor = 1.0 + 2.0 * sum(
         (1.0 - k / float(h_val + 1)) * (rho_t**k) for k in range(1, h_val + 1)
@@ -1013,8 +1941,8 @@ def compute_effective_sample_size(
     # Century pre-2000/pre-2006 honest partial-modality weight (prices + macro/policy active,
     # fundamentals/news/charts masked) + optional recency exponential decay weighting
     w_century_mod = 0.45 if mkt == "US" else 0.50
-    if eff_pre_s > 0 and recency_half_life is not None and int(recency_half_life) > 0:
-        lam = math.log(2.0) / float(recency_half_life)
+    if eff_pre_s > 0 and rhl_i is not None:
+        lam = math.log(2.0) / float(rhl_i)
         # Integral of exp(-lam * age) over pre-era shifted behind modern era
         pre_decay_equiv = (1.0 - math.exp(-lam * float(eff_pre_s))) / lam
         t_pre_eff = min(float(eff_pre_s), pre_decay_equiv) / nw_factor
@@ -1095,6 +2023,15 @@ class UnbiasedFullDatasetScalingCalibrator:
         gross_floor: float = HARD_GROSS_FLOOR_MIN,
         stop_mode: str = "adaptive_learning",
         max_epochs_safety: int = 500,
+        num_gpus: int = 1,
+        host_total_bytes: int | None = None,
+        host_available_bytes: int | None = None,
+        gpu_total_bytes: int | None = None,
+        max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+        allow_unified_budget_above_54g: bool = False,
+        sharding_mode: str = "ddp",
+        bema_cpu_offload: bool = False,
+        multimodal_tier: str | None = None,
     ) -> None:
         self.market = str(market).strip().upper()
         if self.market not in VALID_MARKETS:
@@ -1105,19 +2042,49 @@ class UnbiasedFullDatasetScalingCalibrator:
                 f"Unsupported dataset_version={dataset_version!r}; "
                 f"expected one of {VALID_MASTER_DATASET_VERSIONS}"
             )
-        self.hardware_target = str(hardware_target).strip().lower()
-        default_cap = (
-            SM121_SAFE_VRAM_CEILING_GB
-            if self.hardware_target == "sm_121"
-            else (
-                SM90_SAFE_VRAM_CEILING_GB
-                if self.hardware_target == "sm_90"
-                else SM120_SAFE_VRAM_CEILING_GB
-            )
+        self.num_gpus = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+        self.sharding_mode = _M45_AUDIT._normalize_sharding_mode(sharding_mode)
+        self.bema_cpu_offload = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+        self.multimodal_tier = (
+            None
+            if multimodal_tier is None
+            else _M45_AUDIT._normalize_multimodal_tier(multimodal_tier)
         )
-        self.usable_vram_gb = min(
-            default_cap,
-            float(default_cap if usable_vram_gb is None else usable_vram_gb),
+        self.usable_vram_gb = resolve_usable_vram_cap_gb(
+            hardware_target=hardware_target,
+            usable_vram_gb=usable_vram_gb,
+            num_gpus=self.num_gpus,
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
+            gpu_total_bytes=gpu_total_bytes,
+            max_unified_system_gib=max_unified_system_gib,
+            allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+            sharding_mode=(self.sharding_mode if self.num_gpus > 1 else None),
+        )
+        self.hardware_target = hardware_target.strip().lower()
+        if self.sharding_mode in ("fsdp", "zero2") and self.num_gpus < 2:
+            raise ValueError(
+                f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={self.sharding_mode!r} requires "
+                f"num_gpus >= 2, got num_gpus={self.num_gpus}"
+            )
+        if self.bema_cpu_offload and self.hardware_target == "sm_121":
+            raise ValueError(
+                "BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY: bema_cpu_offload=True is forbidden "
+                "on unified-memory hardware sm_121 (DGX GB10)."
+            )
+        if self.bema_cpu_offload and self.hardware_target == "cpu":
+            raise ValueError(
+                "BEMA_CPU_OFFLOAD_FORBIDDEN_CPU_TARGET: bema_cpu_offload=True is invalid on "
+                "hardware_target='cpu'."
+            )
+        self.host_total_bytes = host_total_bytes
+        self.host_available_bytes = host_available_bytes
+        self.gpu_total_bytes = gpu_total_bytes
+        self.max_unified_system_gib = _require_finite_float(
+            max_unified_system_gib, "max_unified_system_gib", strict_positive=True
+        )
+        self.allow_unified_budget_above_54g = _require_strict_bool(
+            allow_unified_budget_above_54g, "allow_unified_budget_above_54g"
         )
         self.contract = validate_adaptive_learning_and_anticheat_contract(
             stop_mode=stop_mode,
@@ -1132,11 +2099,11 @@ class UnbiasedFullDatasetScalingCalibrator:
         *,
         champion_id: str = "F5_apex_ultimate_sota",
         widths: Sequence[int] = UNBIASED_SCALING_WIDTH_GRID,
-        depths: Sequence[int] = (2, 3, 4),
+        depths: Sequence[int] = DEFAULT_SCALING_DEPTH_GRID,
         tabm_k: int = 16,
         num_experts: int = 8,
-        base_lr: float = 1.0e-3,
-        weight_decay: float = 1.0e-2,
+        base_lr: float | None = None,
+        weight_decay: float | None = None,
         modern_sessions: int | None = None,
         century_pre_sessions: int | None = None,
         n_assets: int | None = None,
@@ -1144,8 +2111,47 @@ class UnbiasedFullDatasetScalingCalibrator:
         recency_half_life: int | None = None,
         refuse_short_window_bias: bool = True,
         observed_val_rungs: Sequence[Mapping[str, Any]] | None = None,
+        v15_scaling: bool | None = None,
+        batch_size: int = 1,
+        bytes_per_param: int | None = None,
+        duration_ratio: float = 1.0,
     ) -> dict[str, Any]:
+        fam_id = _canonical_v15_family_from_champion(champion_id)
         cid = canonicalize_champion_id(champion_id)
+        k_i = _require_strict_int(tabm_k, "tabm_k", min_value=1)
+        e_i = _require_strict_int(num_experts, "num_experts", min_value=1)
+        bs_i = _require_strict_int(batch_size, "batch_size", min_value=1)
+        dur_f = _require_finite_float(duration_ratio, "duration_ratio", strict_positive=True)
+        if v15_scaling is not None:
+            eff_v15_scaling = _require_strict_bool(v15_scaling, "v15_scaling")
+        else:
+            # Default to canonical V15 d_base=64 scaling on v10/v10_continuo whenever
+            # caller did not pass an explicit legacy base_lr override.
+            eff_v15_scaling = (self.dataset_version in ("v10", "v10_continuo")) and (
+                base_lr is None
+            )
+        eff_legacy_lr = (
+            1.0e-3
+            if base_lr is None
+            else _require_finite_float(base_lr, "base_lr", strict_positive=True)
+        )
+        eff_legacy_wd = (
+            1.0e-2
+            if weight_decay is None
+            else _require_finite_float(weight_decay, "weight_decay", min_value=0.0)
+        )
+        clean_widths = sorted(
+            {
+                _require_strict_int(w, "widths[]", min_value=1)
+                for w in widths
+                if _require_strict_int(w, "widths[]", min_value=1) >= 128
+            }
+        )
+        clean_depths = sorted({_require_strict_int(lv, "depths[]", min_value=1) for lv in depths})
+        if not clean_widths:
+            raise ValueError("widths must contain at least one integer >= 128")
+        if not clean_depths:
+            raise ValueError("depths must contain at least one integer >= 1")
         n_eff_info = compute_effective_sample_size(
             market=self.market,
             dataset_version=self.dataset_version,
@@ -1179,8 +2185,8 @@ class UnbiasedFullDatasetScalingCalibrator:
             fam_var_mult = 1.00
 
         # Intrinsic multi-era effective-rank ceiling r_task grows with:
-        #   - feature richness (169 -> 215/224 -> 253/262),
-        #   - cross-sectional effective breadth (US 4213 vs CN 810),
+        #   - feature richness (169 -> 215/224 -> 253/262 -> 365/370),
+        #   - cross-sectional effective breadth (full Mode-A US 10,370 / CN 5,082 / CRYPTO 375),
         #   - distinct historical macro-crisis regimes (24y modern vs 98y continuous!)
         intrinsic_erank_ceiling = (
             1.45
@@ -1201,40 +2207,78 @@ class UnbiasedFullDatasetScalingCalibrator:
                     obs_val_by_dl[(d_r, l_r)] = v_r
 
         max_hw_workers = (
-            1 if self.hardware_target == "sm_121" else (6 if self.hardware_target == "sm_90" else 8)
+            1
+            if self.hardware_target == "sm_121"
+            else (6 * self.num_gpus if self.hardware_target == "sm_90" else 8 * self.num_gpus)
         )
+        use_v15_fs = self.dataset_version in ("v10", "v10_continuo") or eff_v15_scaling
         grid_table: list[dict[str, Any]] = []
-        for d_raw in sorted({int(w) for w in widths if int(w) >= 128}):
-            for l_raw in sorted({max(1, int(lv)) for lv in depths}):
+        for d_raw in clean_widths:
+            for l_raw in clean_depths:
                 vg = compute_autosize_vram_guard(
                     hidden_dim=d_raw,
                     backbone_layers=l_raw,
-                    tabm_k=tabm_k,
-                    num_experts=num_experts,
+                    tabm_k=k_i,
+                    num_experts=e_i,
                     n_assets=eff_assets,
                     market=self.market,
                     usable_vram_gb=self.usable_vram_gb,
                     hardware_target=self.hardware_target,
                     dataset_version=self.dataset_version,
                     phys_dim=eff_phys,
+                    champion_id=cid if use_v15_fs else None,
+                    batch_size=bs_i,
+                    bytes_per_param=bytes_per_param,
+                    full_stack_v15=use_v15_fs,
+                    num_gpus=self.num_gpus,
+                    host_total_bytes=self.host_total_bytes,
+                    host_available_bytes=self.host_available_bytes,
+                    gpu_total_bytes=self.gpu_total_bytes,
+                    max_unified_system_gib=self.max_unified_system_gib,
+                    allow_unified_budget_above_54g=self.allow_unified_budget_above_54g,
+                    sharding_mode=self.sharding_mode,
+                    bema_cpu_offload=self.bema_cpu_offload,
+                    multimodal_tier=self.multimodal_tier,
                 )
-                mup = compute_mup_completep_transfer(
-                    base_lr=base_lr,
-                    weight_decay=weight_decay,
+                v15_mup = compute_v15_completep_transfer(
+                    family_id=fam_id,
                     hidden_dim=d_raw,
                     backbone_layers=l_raw,
+                    base_lr=base_lr if eff_v15_scaling else None,
+                    weight_decay=weight_decay if eff_v15_scaling else None,
+                    batch_ratio=float(bs_i),
+                    duration_ratio=dur_f,
                 )
+                if eff_v15_scaling:
+                    mup = v15_mup
+                else:
+                    mup = compute_mup_completep_transfer(
+                        base_lr=eff_legacy_lr,
+                        weight_decay=eff_legacy_wd,
+                        hidden_dim=d_raw,
+                        backbone_layers=l_raw,
+                        depth_alpha=1.0,
+                    )
                 per_w_gb = max(0.5, float(vg["est_total_vram_gb"]))
+                per_gpu_cap = float(vg["per_gpu_usable_vram_cap_gb"])
                 if not vg["fits_vram_guard"]:
                     max_safe_w = 0
+                elif self.sharding_mode in ("fsdp", "zero2"):
+                    max_safe_w = 1
                 else:
-                    max_safe_w = max(1, min(max_hw_workers, int(self.usable_vram_gb // per_w_gb)))
+                    max_safe_w = max(
+                        1,
+                        min(max_hw_workers, int(per_gpu_cap // per_w_gb) * self.num_gpus),
+                    )
                     if self.hardware_target in ("sm_120", "sm_90") and self.market == "US":
                         if d_raw >= 1536:
-                            max_safe_w = min(max_safe_w, 2 if eff_assets <= 4500 else 1)
+                            max_safe_w = min(
+                                max_safe_w, (2 if eff_assets <= 4500 else 1) * self.num_gpus
+                            )
                         elif d_raw >= 1280:
                             max_safe_w = min(
-                                max_safe_w, 3 if self.hardware_target == "sm_120" else 2
+                                max_safe_w,
+                                (3 if self.hardware_target == "sm_120" else 2) * self.num_gpus,
                             )
 
                 # Multi-era effective-rank saturation curve
@@ -1246,10 +2290,13 @@ class UnbiasedFullDatasetScalingCalibrator:
                 erank_utilization_ratio = predicted_erank / float(d_raw)
 
                 # Effective statistical complexity vs full-dataset N_eff (bias-variance trade-off)
-                eff_params = (24.0 * float(l_raw) + 6.0 * float(num_experts)) * float(
-                    d_raw * d_raw
-                ) + (4.0 + 0.5 * float(tabm_k)) * float(eff_phys) * float(d_raw)
-                # Regularized effective DOF under AdamW + weight decay + OrthoGrad grows ~ P^0.42
+                if use_v15_fs and "total_params" in vg:
+                    eff_params = float(vg["total_params"])
+                else:
+                    eff_params = (24.0 * float(l_raw) + 6.0 * float(num_experts)) * float(
+                        d_raw * d_raw
+                    ) + (4.0 + 0.5 * float(tabm_k)) * float(eff_phys) * float(d_raw)
+                # Regularized effective DOF under Muon/AdamW + weight decay grows ~ P^0.42
                 variance_penalty = (
                     0.065 * fam_var_mult * ((eff_params**0.42) / math.sqrt(max(1.0, n_eff_total)))
                 )
@@ -1271,12 +2318,18 @@ class UnbiasedFullDatasetScalingCalibrator:
                         "fits_vram_guard": bool(vg["fits_vram_guard"]),
                         "est_peak_vram_gb": float(vg["est_peak_vram_gb"]),
                         "est_total_vram_gb": float(vg["est_total_vram_gb"]),
+                        "total_params": int(round(eff_params)),
+                        "max_safe_batch_size": int(vg.get("max_safe_batch_size", batch_size)),
                         "gradient_checkpointing": bool(vg["gradient_checkpointing"]),
                         "session_streaming_backend": str(vg["session_streaming_backend"]),
                         "max_safe_mps_workers": int(max_safe_w),
                         "mup_hidden_lr": float(mup["mup_hidden_lr"]),
                         "completep_hidden_lr": float(mup["completep_hidden_lr"]),
                         "completep_residual_scale": float(mup["completep_residual_scale"]),
+                        "v15_adamw_hidden_lr": float(v15_mup["adamw_hidden_lr"]),
+                        "v15_muon_hidden_lr": float(v15_mup["muon_hidden_lr"]),
+                        "v15_muon_hidden_wd": float(v15_mup["muon_hidden_wd"]),
+                        "v15_adamw_hidden_wd": float(v15_mup["adamw_hidden_wd"]),
                         "predicted_erank": round(predicted_erank, 2),
                         "erank_saturation_ratio": round(erank_saturation_ratio, 4),
                         "erank_utilization_ratio": round(erank_utilization_ratio, 4),
@@ -1296,20 +2349,47 @@ class UnbiasedFullDatasetScalingCalibrator:
         best_vram = compute_autosize_vram_guard(
             hidden_dim=int(best["hidden_dim"]),
             backbone_layers=int(best["backbone_layers"]),
-            tabm_k=tabm_k,
-            num_experts=num_experts,
+            tabm_k=k_i,
+            num_experts=e_i,
             n_assets=eff_assets,
             market=self.market,
             usable_vram_gb=self.usable_vram_gb,
             hardware_target=self.hardware_target,
             dataset_version=self.dataset_version,
             phys_dim=eff_phys,
+            champion_id=cid if use_v15_fs else None,
+            batch_size=bs_i,
+            bytes_per_param=bytes_per_param,
+            full_stack_v15=use_v15_fs,
+            num_gpus=self.num_gpus,
+            host_total_bytes=self.host_total_bytes,
+            host_available_bytes=self.host_available_bytes,
+            gpu_total_bytes=self.gpu_total_bytes,
+            max_unified_system_gib=self.max_unified_system_gib,
+            allow_unified_budget_above_54g=self.allow_unified_budget_above_54g,
+            sharding_mode=self.sharding_mode,
+            bema_cpu_offload=self.bema_cpu_offload,
+            multimodal_tier=self.multimodal_tier,
         )
-        best_mup = compute_mup_completep_transfer(
-            base_lr=base_lr,
-            weight_decay=weight_decay,
+        best_v15_mup = compute_v15_completep_transfer(
+            family_id=fam_id,
             hidden_dim=int(best["hidden_dim"]),
             backbone_layers=int(best["backbone_layers"]),
+            base_lr=base_lr if eff_v15_scaling else None,
+            weight_decay=weight_decay if eff_v15_scaling else None,
+            batch_ratio=float(bs_i),
+            duration_ratio=dur_f,
+        )
+        best_mup = (
+            best_v15_mup
+            if eff_v15_scaling
+            else compute_mup_completep_transfer(
+                base_lr=eff_legacy_lr,
+                weight_decay=eff_legacy_wd,
+                hidden_dim=int(best["hidden_dim"]),
+                backbone_layers=int(best["backbone_layers"]),
+                depth_alpha=1.0,
+            )
         )
         # Build unbiased recommended width ladder centered cleanly around recommended_width
         rec_d = int(best["hidden_dim"])
@@ -1321,24 +2401,37 @@ class UnbiasedFullDatasetScalingCalibrator:
             }
         )
         return {
-            "calibrator_version": "unbiased_full_dataset_scaling_v11",
+            "calibrator_version": "unbiased_full_dataset_scaling_v15",
+            "v15_scaling_active": bool(eff_v15_scaling),
             "champion_id": cid,
+            "canonical_family": fam_id,
             "market": self.market,
             "dataset_version": self.dataset_version,
             "schema_version": MASTER_DATASET_SCHEMA_BY_VERSION[self.dataset_version],
             "hardware_target": self.hardware_target,
+            "num_gpus": self.num_gpus,
+            "sharding_mode": self.sharding_mode,
+            "bema_cpu_offload": self.bema_cpu_offload,
             "usable_vram_cap_gb": round(self.usable_vram_gb, 2),
+            "per_gpu_usable_vram_cap_gb": round(float(best_vram["per_gpu_usable_vram_cap_gb"]), 2),
             "intrinsic_erank_ceiling": round(intrinsic_erank_ceiling, 2),
             "effective_sample_size": n_eff_info,
             "convergence_and_anticheat_contract": dict(self.contract),
             "recommended_width": rec_d,
             "recommended_depth": int(best["backbone_layers"]),
+            "recommended_total_params": int(best["total_params"]),
+            "recommended_max_safe_batch_size": int(best["max_safe_batch_size"]),
             "recommended_mup_lr": float(best["mup_hidden_lr"]),
             "recommended_completep_lr": float(best["completep_hidden_lr"]),
             "recommended_mps_workers": int(best["max_safe_mps_workers"]),
             "recommended_erank": float(best["predicted_erank"]),
             "recommended_erank_saturation_ratio": float(best["erank_saturation_ratio"]),
             "recommended_mup_transfer": best_mup,
+            "recommended_v15_mup_transfer": best_v15_mup,
+            "v15_adamw_hidden_lr": float(best_v15_mup["adamw_hidden_lr"]),
+            "v15_muon_hidden_lr": float(best_v15_mup["muon_hidden_lr"]),
+            "v15_muon_hidden_wd": float(best_v15_mup["muon_hidden_wd"]),
+            "v15_adamw_hidden_wd": float(best_v15_mup["adamw_hidden_wd"]),
             "recommended_vram_guard": best_vram,
             "recommended_widths_ladder": recommended_widths,
             "max_feasible_width_tested": max(int(r["hidden_dim"]) for r in feasible),
@@ -1354,11 +2447,11 @@ def calibrate_unbiased_full_dataset_scaling(
     hardware_target: str = "sm_120",
     usable_vram_gb: float | None = None,
     widths: Sequence[int] = UNBIASED_SCALING_WIDTH_GRID,
-    depths: Sequence[int] = (2, 3, 4),
+    depths: Sequence[int] = DEFAULT_SCALING_DEPTH_GRID,
     tabm_k: int = 16,
     num_experts: int = 8,
-    base_lr: float = 1.0e-3,
-    weight_decay: float = 1.0e-2,
+    base_lr: float | None = None,
+    weight_decay: float | None = None,
     modern_sessions: int | None = None,
     century_pre_sessions: int | None = None,
     n_assets: int | None = None,
@@ -1370,8 +2463,21 @@ def calibrate_unbiased_full_dataset_scaling(
     gross_floor: float = HARD_GROSS_FLOOR_MIN,
     precision: str = "fp32_strict",
     observed_val_rungs: Sequence[Mapping[str, Any]] | None = None,
+    v15_scaling: bool | None = None,
+    batch_size: int = 1,
+    bytes_per_param: int | None = None,
+    duration_ratio: float = 1.0,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    sharding_mode: str = "ddp",
+    bema_cpu_offload: bool = False,
+    multimodal_tier: str | None = None,
 ) -> dict[str, Any]:
-    """Convenience entrypoint for `UnbiasedFullDatasetScalingCalibrator` (`D=256..2048+`)."""
+    """Convenience entrypoint for `UnbiasedFullDatasetScalingCalibrator` (`D=256..6144`)."""
     cal = UnbiasedFullDatasetScalingCalibrator(
         market=market,
         dataset_version=dataset_version,
@@ -1381,6 +2487,15 @@ def calibrate_unbiased_full_dataset_scaling(
         gross_floor=gross_floor,
         stop_mode=stop_mode,
         max_epochs_safety=max_epochs_safety,
+        num_gpus=num_gpus,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+        sharding_mode=sharding_mode,
+        bema_cpu_offload=bema_cpu_offload,
+        multimodal_tier=multimodal_tier,
     )
     return cal.calibrate(
         champion_id=champion_id,
@@ -1397,6 +2512,10 @@ def calibrate_unbiased_full_dataset_scaling(
         recency_half_life=recency_half_life,
         refuse_short_window_bias=refuse_short_window_bias,
         observed_val_rungs=observed_val_rungs,
+        v15_scaling=v15_scaling,
+        batch_size=batch_size,
+        bytes_per_param=bytes_per_param,
+        duration_ratio=duration_ratio,
     )
 
 
@@ -1491,6 +2610,16 @@ def _eval_candidate_val_only(
     node_id: str = "",
     innovations_off: bool = False,
     candidate_eval_fn: CandidateEvalHook | None = None,
+    n_trials_dsr: int | None = None,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    sharding_mode: str = "ddp",
+    bema_cpu_offload: bool = False,
+    multimodal_tier: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate ONE candidate strictly on `train+val` (`0%` eval tensors ever exposed!)."""
     _validate_gross_floor(gross_floor)
@@ -1510,6 +2639,16 @@ def _eval_candidate_val_only(
         usable_vram_gb=usable_vram_gb,
         hardware_target=hardware_target,
         dataset_version=dataset_version,
+        champion_id=cid,
+        num_gpus=num_gpus,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+        sharding_mode=sharding_mode,
+        bema_cpu_offload=bema_cpu_offload,
+        multimodal_tier=multimodal_tier,
     )
     eff_neg = False if innovations_off else bool(enable_negative_aware)
     eff_w7 = False if innovations_off else bool(enable_wave7_noise_rejection)
@@ -1637,7 +2776,9 @@ def _eval_candidate_val_only(
                 hidden_dim=int(hidden_dim),
                 epochs=int(epochs),
                 seed=int(seed),
-                n_trials_dsr=1,
+                n_trials_dsr=max(
+                    1, int(n_trials_dsr) if n_trials_dsr is not None else (len(done_map) + 1)
+                ),
                 jsonl_path=scratch_dir / f"inner_{rid}.jsonl.gz",
                 npz_dir=scratch_dir / "npz",
                 tabm_k=int(tabm_k),
@@ -1769,6 +2910,16 @@ def audit_partial_vs_full_history_size_shift(
     node_id: str = "",
     innovations_off: bool = False,
     candidate_eval_fn: CandidateEvalHook | None = None,
+    n_trials_dsr: int | None = None,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    sharding_mode: str = "ddp",
+    bema_cpu_offload: bool = False,
+    multimodal_tier: str | None = None,
 ) -> dict[str, Any]:
     """Compare optimal `D*` on short partial-history window vs full-history depth (`0%` eval leak).
 
@@ -1825,6 +2976,16 @@ def audit_partial_vs_full_history_size_shift(
             node_id=node_id,
             innovations_off=innovations_off,
             candidate_eval_fn=candidate_eval_fn,
+            n_trials_dsr=n_trials_dsr,
+            num_gpus=num_gpus,
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
+            gpu_total_bytes=gpu_total_bytes,
+            max_unified_system_gib=max_unified_system_gib,
+            allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+            sharding_mode=sharding_mode,
+            bema_cpu_offload=bema_cpu_offload,
+            multimodal_tier=multimodal_tier,
         )
         partial_rows.append(p_row)
 
@@ -1908,6 +3069,16 @@ def run_autosize_and_micro_hpo_for_champion(
     run_partial_transfer_audit: bool = True,
     partial_train_sessions: int | None = None,
     candidate_eval_fn: CandidateEvalHook | None = None,
+    num_gpus: int = 1,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    gpu_total_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    allow_unified_budget_above_54g: bool = False,
+    v15_scaling: bool | None = None,
+    sharding_mode: str = "ddp",
+    bema_cpu_offload: bool = False,
+    multimodal_tier: str | None = None,
 ) -> dict[str, Any]:
     """Run Phase A (Uncapped Full-History `muP` Expansion + Transfer Audit) + Phase B Micro-HPO."""
     _validate_gross_floor(gross_floor)
@@ -1917,15 +3088,23 @@ def run_autosize_and_micro_hpo_for_champion(
         cid, regime, fingerprint.market, innovations_off=innovations_off
     )
     lad = DEFAULT_FAMILY_LADDERS.get(cid, DEFAULT_FAMILY_LADDERS["F1_super_champ"])
+    num_gpus_i = _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    smode = _M45_AUDIT._normalize_sharding_mode(sharding_mode)
+    offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+    tier_opt = (
+        None if multimodal_tier is None else _M45_AUDIT._normalize_multimodal_tier(multimodal_tier)
+    )
 
-    eff_cap_vram = (
-        min(float(usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
-        if str(hardware_target) == "sm_120"
-        else (
-            min(float(usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
-            if str(hardware_target) == "sm_90"
-            else float(usable_vram_gb)
-        )
+    eff_cap_vram = resolve_usable_vram_cap_gb(
+        hardware_target=hardware_target,
+        usable_vram_gb=usable_vram_gb,
+        num_gpus=num_gpus_i,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+        sharding_mode=(smode if num_gpus_i > 1 else None),
     )
     eff_k_grid = tuple(int(x) for x in (tabm_k_grid or lad["tabm_k"])) or (int(tabm_k),)
     eff_e_grid = tuple(int(x) for x in (num_experts_grid or lad["num_experts"])) or (
@@ -1972,6 +3151,15 @@ def run_autosize_and_micro_hpo_for_champion(
         node_id=str(node_id),
         innovations_off=bool(innovations_off),
         candidate_eval_fn=candidate_eval_fn,
+        num_gpus=num_gpus_i,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        gpu_total_bytes=gpu_total_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+        allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+        sharding_mode=smode,
+        bema_cpu_offload=offload_b,
+        multimodal_tier=tier_opt,
     )
     d_ladder = [int(w) for w in widths]
     base_l = int(layers_grid[0])
@@ -1995,6 +3183,16 @@ def run_autosize_and_micro_hpo_for_champion(
             usable_vram_gb=eff_cap_vram,
             hardware_target=hardware_target,
             dataset_version=dataset_version,
+            champion_id=cid,
+            num_gpus=num_gpus_i,
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
+            gpu_total_bytes=gpu_total_bytes,
+            max_unified_system_gib=max_unified_system_gib,
+            allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+            sharding_mode=smode,
+            bema_cpu_offload=offload_b,
+            multimodal_tier=tier_opt,
         )
         if not vg["fits_vram_guard"]:
             break
@@ -2050,6 +3248,16 @@ def run_autosize_and_micro_hpo_for_champion(
                     usable_vram_gb=eff_cap_vram,
                     hardware_target=hardware_target,
                     dataset_version=dataset_version,
+                    champion_id=cid,
+                    num_gpus=num_gpus_i,
+                    host_total_bytes=host_total_bytes,
+                    host_available_bytes=host_available_bytes,
+                    gpu_total_bytes=gpu_total_bytes,
+                    max_unified_system_gib=max_unified_system_gib,
+                    allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+                    sharding_mode=smode,
+                    bema_cpu_offload=offload_b,
+                    multimodal_tier=tier_opt,
                 )
                 if next_vg["fits_vram_guard"]:
                     d_ladder.append(d_next)
@@ -2107,6 +3315,16 @@ def run_autosize_and_micro_hpo_for_champion(
             node_id=node_id,
             innovations_off=innovations_off,
             candidate_eval_fn=candidate_eval_fn,
+            n_trials_dsr=max(1, len(done_map) + 1),
+            num_gpus=num_gpus_i,
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
+            gpu_total_bytes=gpu_total_bytes,
+            max_unified_system_gib=max_unified_system_gib,
+            allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+            sharding_mode=smode,
+            bema_cpu_offload=offload_b,
+            multimodal_tier=tier_opt,
         )
 
     # Depth comparison strictly at winning full-dataset width D*
@@ -2122,6 +3340,16 @@ def run_autosize_and_micro_hpo_for_champion(
             usable_vram_gb=eff_cap_vram,
             hardware_target=hardware_target,
             dataset_version=dataset_version,
+            champion_id=cid,
+            num_gpus=num_gpus_i,
+            host_total_bytes=host_total_bytes,
+            host_available_bytes=host_available_bytes,
+            gpu_total_bytes=gpu_total_bytes,
+            max_unified_system_gib=max_unified_system_gib,
+            allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+            sharding_mode=smode,
+            bema_cpu_offload=offload_b,
+            multimodal_tier=tier_opt,
         )
         if not vg_l["fits_vram_guard"]:
             continue
@@ -2211,6 +3439,16 @@ def run_autosize_and_micro_hpo_for_champion(
                     usable_vram_gb=eff_cap_vram,
                     hardware_target=hardware_target,
                     dataset_version=dataset_version,
+                    champion_id=cid,
+                    num_gpus=num_gpus_i,
+                    host_total_bytes=host_total_bytes,
+                    host_available_bytes=host_available_bytes,
+                    gpu_total_bytes=gpu_total_bytes,
+                    max_unified_system_gib=max_unified_system_gib,
+                    allow_unified_budget_above_54g=allow_unified_budget_above_54g,
+                    sharding_mode=smode,
+                    bema_cpu_offload=offload_b,
+                    multimodal_tier=tier_opt,
                 )
                 if not vg_c["fits_vram_guard"]:
                     l_c, k_c, e_c = l_star, int(tabm_k), int(num_experts)
@@ -2403,12 +3641,30 @@ def run_autosize_and_micro_hpo_for_champion(
         int(c["nan_count"]) == 0 for c in cliff_probes
     )
 
-    mup_transfer = compute_mup_completep_transfer(
-        base_lr=lr_star,
-        weight_decay=wd_star,
+    eff_alpha_star = float(best_b.get("completedp_depth_alpha", completedp_depth_alpha))
+    eff_v15_scaling = (
+        str(dataset_version).strip().lower() in ("v10", "v10_continuo")
+        if v15_scaling is None
+        else _require_strict_bool(v15_scaling, "v15_scaling")
+    )
+    v15_mup_transfer = compute_v15_completep_transfer(
+        family_id=cid,
         hidden_dim=d_star,
         backbone_layers=l_star,
+        depth_alpha=eff_alpha_star,
     )
+    mup_transfer = (
+        v15_mup_transfer
+        if eff_v15_scaling
+        else compute_mup_completep_transfer(
+            base_lr=lr_star,
+            weight_decay=wd_star,
+            hidden_dim=d_star,
+            backbone_layers=l_star,
+            depth_alpha=eff_alpha_star,
+        )
+    )
+    total_trials_evaluated = max(1, len(done_map))
     return dict(
         champion_id=cid,
         market=fingerprint.market,
@@ -2418,11 +3674,19 @@ def run_autosize_and_micro_hpo_for_champion(
         tabm_k=k_star,
         num_experts=e_star,
         interloop_k=il_k_star,
-        memory_heads=4,
+        memory_heads=resolve_autosize_memory_heads(d_star),
+        padded_hidden_dim=resolve_autosize_head_layout(d_star)[1],
+        n_trials_dsr=total_trials_evaluated,
         base_lr=round(lr_star, 7),
+        mup_base_width=int(mup_transfer["base_width"]),
         mup_hidden_lr=float(mup_transfer["mup_hidden_lr"]),
         completep_hidden_lr=float(mup_transfer["completep_hidden_lr"]),
         completep_residual_scale=float(mup_transfer["completep_residual_scale"]),
+        v15_scaling_active=bool(eff_v15_scaling),
+        v15_adamw_hidden_lr=float(v15_mup_transfer["adamw_hidden_lr"]),
+        v15_muon_hidden_lr=float(v15_mup_transfer["muon_hidden_lr"]),
+        v15_muon_hidden_wd=float(v15_mup_transfer["muon_hidden_wd"]),
+        v15_adamw_hidden_wd=float(v15_mup_transfer["adamw_hidden_wd"]),
         weight_decay=round(wd_star, 7),
         recency_half_life=rhl_star,
         noise_deadzone_w=round(ndw_star, 5),
@@ -2677,7 +3941,13 @@ def run_smoke_synthetic(
         purge_days=DEFAULT_LABEL_HORIZON_DAYS,
         embargo_days=DEFAULT_EMBARGO_DAYS,
     )
-    assert fp.pre_2024_sealed and fp.max_epoch_day < PRE_2024_EPOCH_DAY_LIMIT
+    if not (fp.pre_2024_sealed and fp.max_epoch_day < PRE_2024_EPOCH_DAY_LIMIT):
+        from mars_titan.v15.contracts.types import SealViolationError
+
+        raise SealViolationError(
+            f"HOLD-OUT SEAL VIOLATION in synthetic smoke: pre_2024_sealed={fp.pre_2024_sealed}, "
+            f"max_epoch_day={fp.max_epoch_day}"
+        )
 
     with tempfile.TemporaryDirectory(prefix="autosize_smoke_") as td:
         td_p = Path(td)
@@ -2719,19 +3989,34 @@ def run_smoke_synthetic(
                 done_map=done_map,
                 run_partial_transfer_audit=True,
             )
-            assert res["dataset_sha256"] == fp.dataset_sha256
-            assert res["auto_expansions_triggered"] == 1
-            assert 32 in res["widths_tested"]
-            assert res["scaling_transfer_audit"] is not None
+            if res["dataset_sha256"] != fp.dataset_sha256:
+                raise RuntimeError(
+                    f"Smoke dataset_sha256 mismatch: {res['dataset_sha256']} != {fp.dataset_sha256}"
+                )
+            if res["auto_expansions_triggered"] != 1:
+                raise RuntimeError(
+                    f"Expected 1 auto-expansion in smoke, got {res['auto_expansions_triggered']}"
+                )
+            if 32 not in res["widths_tested"]:
+                raise RuntimeError(
+                    f"Expected width 32 in widths_tested, got {res['widths_tested']}"
+                )
+            if res["scaling_transfer_audit"] is None:
+                raise RuntimeError("Expected non-None scaling_transfer_audit in smoke")
             results[cid] = res
 
         # P1-3 paired-ablation invariant: base F1_super_champ MUST NOT be wrapped into interloop!
-        assert results["F1_super_champ"]["enable_interloop"] is False
-        assert results["F1_interloop"]["enable_interloop"] is True
-        assert (
+        if results["F1_super_champ"]["enable_interloop"] is not False:
+            raise RuntimeError("F1_super_champ unexpectedly enabled interloop")
+        if results["F1_interloop"]["enable_interloop"] is not True:
+            raise RuntimeError("F1_interloop failed to enable interloop")
+        if (
             results["F1_super_champ"]["val_composite_best"]
-            != results["F1_interloop"]["val_composite_best"]
-        ), "P1-3 regression: F1_super_champ and F1_interloop collapsed to identical metrics!"
+            == results["F1_interloop"]["val_composite_best"]
+        ):
+            raise RuntimeError(
+                "P1-3 regression: F1_super_champ and F1_interloop collapsed to identical metrics!"
+            )
 
         locked_p = td_p / "locked_full_dataset_manifest_US.json"
         manifest = build_locked_manifest(
@@ -2744,10 +4029,19 @@ def run_smoke_synthetic(
         )
         _write_json_atomic(locked_p, manifest)
         reloaded = json.loads(locked_p.read_text(encoding="utf-8"))
-        assert reloaded["dataset_sha256"] == fp.dataset_sha256
-        assert reloaded["max_epoch_day"] < PRE_2024_EPOCH_DAY_LIMIT
-        assert set(reloaded["US"]["families"].keys()) == set(results.keys())
-        assert journal.is_file() and journal.stat().st_size > 0
+        if reloaded["dataset_sha256"] != fp.dataset_sha256:
+            raise RuntimeError("Reloaded manifest dataset_sha256 mismatch")
+        if reloaded["max_epoch_day"] >= PRE_2024_EPOCH_DAY_LIMIT:
+            from mars_titan.v15.contracts.types import SealViolationError
+
+            raise SealViolationError(
+                f"HOLD-OUT SEAL VIOLATION in reloaded manifest: "
+                f"max_epoch_day={reloaded['max_epoch_day']} >= {PRE_2024_EPOCH_DAY_LIMIT}"
+            )
+        if set(reloaded["US"]["families"].keys()) != set(results.keys()):
+            raise RuntimeError("Reloaded manifest families keys mismatch")
+        if not (journal.is_file() and journal.stat().st_size > 0):
+            raise RuntimeError(f"Optuna journal file missing or empty: {journal}")
 
     return dict(
         smoke_passed=True,
@@ -2774,7 +4068,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hardware-target", choices=VALID_HARDWARE_TARGETS, default="sm_120")
     p.add_argument("--precision", choices=VALID_PRECISION_MODES, default="fp32_strict")
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--usable-vram-gb", type=float, default=SM120_SAFE_VRAM_CEILING_GB)
+    p.add_argument("--usable-vram-gb", type=float, default=None)
+    p.add_argument("--num-gpus", type=int, default=1)
+    p.add_argument(
+        "--max-unified-mem-gib",
+        type=float,
+        default=DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+        help="Hard total system RAM+VRAM ceiling in GiB for unified-memory sm_121 (default: 117.0)",
+    )
     p.add_argument("--expand-step", type=int, default=256)
     p.add_argument("--expand-rel-gain", type=float, default=0.01)
     p.add_argument(
@@ -2897,21 +4198,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--max-pre2000-assets",
         type=int,
         default=DEFAULT_MAX_PRE2000_ASSETS,
-        help="Deterministic VRAM-safe asset cap for v10_continuo pre-2000 sessions (default: 4213)",
+        help=(
+            "Asset cap for v10_continuo pre-2000 sessions "
+            "(0 = uncapped ALL canonical instruments; default: 0)"
+        ),
     )
     p.add_argument(
         "--max-pre2000-sessions",
         type=int,
         default=DEFAULT_MAX_PRE2000_SESSIONS,
-        help="Pre-2000 session cap for v10_continuo (0 = full 1926-1999 US / 1990-2005 CN)",
+        help=(
+            "Pre-2000 session cap for v10_continuo "
+            "(0 = uncapped full 1926-1999 US / 1990-2005 CN; default: 0)"
+        ),
     )
     p.add_argument(
         "--calibrate-scaling-only",
         action="store_true",
         default=False,
         help=(
-            "Run CPU-only Unbiased Full-Dataset Width/Depth Scaling Calibrator (D=256..2048+) "
+            "Run CPU-only Unbiased Full-Dataset Width/Depth Scaling Calibrator (D=256..6144) "
             "and print JSON calibration report without training"
+        ),
+    )
+    p.add_argument(
+        "--v15-scaling",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable canonical V15 muP/Complete(d)P transfer (d_base=64, 0 divergence); "
+            "defaults to auto-ON for v10/v10_continuo"
         ),
     )
     p.add_argument(
@@ -3014,6 +4330,60 @@ def _load_and_verify_external_multimodal_meta(
 
         load_external_multimodal_bundle(base, market=mkt)
     return dict(data)
+
+
+def _assert_pre2024_session_epoch_bounds(
+    epochs_arr: np.ndarray,
+    *,
+    source_label: str,
+    seal_error_cls: type[Exception] = RuntimeError,
+) -> None:
+    """Enforce signed pre-2024 `session_epochs` bounds `[-25567, 19723)`."""
+    n_ep = len(epochs_arr)
+    if (
+        n_ep == 0
+        or int(np.min(epochs_arr)) < -25567
+        or int(np.max(epochs_arr)) >= PRE_2024_EPOCH_DAY_LIMIT
+    ):
+        raise seal_error_cls(
+            f"HOLD-OUT SEAL VIOLATION in {source_label}: "
+            f"epoch_day_range=({int(np.min(epochs_arr)) if n_ep else 'empty'}, "
+            f"{int(np.max(epochs_arr)) if n_ep else 'empty'})"
+        )
+
+
+def _validate_signed_pre2024_session_epochs(
+    raw_ep_input: Any,
+    *,
+    source_label: str,
+    seal_error_cls: type[Exception] = RuntimeError,
+    require_non_empty_value_error: bool = True,
+    expected_len: int | None = None,
+    expected_len_label: str = "expected length",
+    check_bounds: bool = True,
+) -> np.ndarray:
+    """Shared signed-integer `[-25567, 19723)` validator for `universe_index` `session_epochs`."""
+    raw_ep = np.asarray(raw_ep_input)
+    if raw_ep.ndim != 1 or (require_non_empty_value_error and len(raw_ep) <= 0):
+        raise ValueError(f"{source_label} empty/malformed session_epochs: shape={raw_ep.shape}")
+    if (
+        raw_ep.dtype == np.bool_
+        or np.issubdtype(raw_ep.dtype, np.unsignedinteger)
+        or not np.issubdtype(raw_ep.dtype, np.integer)
+    ):
+        raise ValueError(
+            f"{source_label} session_epochs must have signed integer dtype, got {raw_ep.dtype}"
+        )
+    epochs_arr = raw_ep.astype(np.int64, copy=False)
+    if expected_len is not None and len(epochs_arr) != expected_len:
+        raise ValueError(
+            f"{source_label} session count {len(epochs_arr)} != {expected_len_label}={expected_len}"
+        )
+    if check_bounds:
+        _assert_pre2024_session_epoch_bounds(
+            epochs_arr, source_label=source_label, seal_error_cls=seal_error_cls
+        )
+    return epochs_arr
 
 
 def _load_and_verify_master_v8_meta(
@@ -3124,30 +4494,24 @@ def _load_and_verify_master_v8_meta(
         with np.load(idx_path, allow_pickle=False) as iz:
             if "session_epochs" not in iz:
                 raise ValueError(f"Master v8/v9 universe_index missing session_epochs: {idx_path}")
-            raw_ep = np.asarray(iz["session_epochs"])
-            if raw_ep.ndim != 1 or len(raw_ep) <= 0:
-                raise ValueError(
-                    f"Master v8/v9 universe_index empty/malformed session_epochs in {idx_path}: "
-                    f"shape={raw_ep.shape}"
-                )
-            if raw_ep.dtype == np.bool_ or not np.issubdtype(raw_ep.dtype, np.integer):
-                raise ValueError(
-                    f"Master v8/v9 universe_index session_epochs must have integer dtype in "
-                    f"{idx_path}, got {raw_ep.dtype}"
-                )
             raw_n_sess = data.get("n_sessions")
+            exp_n_sess: int | None = None
             if raw_n_sess is not None:
-                if isinstance(raw_n_sess, bool) or int(raw_n_sess) != len(raw_ep):
+                if isinstance(raw_n_sess, bool):
                     raise ValueError(
-                        f"Master v8/v9 session_epochs length {len(raw_ep)} != "
-                        f"manifest n_sessions={raw_n_sess!r} in {idx_path}"
+                        f"Master v8/v9 manifest n_sessions must be int in {idx_path}, "
+                        f"got {raw_n_sess!r}"
                     )
-            max_idx_ep = int(np.max(raw_ep))
-            if max_idx_ep >= PRE_2024_EPOCH_DAY_LIMIT:
-                raise SealedHoldoutViolationError(
-                    f"HOLD-OUT SEAL VIOLATION in {idx_path}: "
-                    f"max(session_epochs)={max_idx_ep} >= {PRE_2024_EPOCH_DAY_LIMIT}"
-                )
+                exp_n_sess = int(raw_n_sess)
+            _validate_signed_pre2024_session_epochs(
+                iz["session_epochs"],
+                source_label=f"Master v8/v9 universe_index in {idx_path}",
+                seal_error_cls=SealedHoldoutViolationError,
+                require_non_empty_value_error=True,
+                expected_len=exp_n_sess,
+                expected_len_label="manifest n_sessions",
+                check_bounds=True,
+            )
     if isinstance(files_map, Mapping):
         present_flags = [
             bool(files_map.get(k) and (base / str(files_map[k])).is_file()) for k in req_keys
@@ -3676,7 +5040,8 @@ def load_full_history_splits_from_d3_manifest(
 
     eff_expect_np = False if innovations_off else bool(expect_noise_purity)
     d3_meta = _load_and_verify_d3_manifest(man_p, market=mkt, expect_noise_purity=eff_expect_np)
-    assert d3_meta is not None
+    if d3_meta is None:
+        raise RuntimeError(f"D3 manifest metadata unexpectedly None: {man_p}")
     if "gates_passed" in d3_meta and d3_meta["gates_passed"] is not True:
         raise RuntimeError(f"D3 manifest failed prefit gates: {man_p}")
 
@@ -3715,19 +5080,23 @@ def load_full_history_splits_from_d3_manifest(
             idx_mkt = str(raw_m).upper()
             if idx_mkt != mkt:
                 raise ValueError(f"FM-8 universe index mismatch: {idx_mkt!r} != {mkt!r}")
-        epochs_arr = np.asarray(iz["session_epochs"], dtype=np.int64)
+        epochs_arr = _validate_signed_pre2024_session_epochs(
+            iz["session_epochs"],
+            source_label="D3 universe index",
+            seal_error_cls=RuntimeError,
+            require_non_empty_value_error=False,
+            expected_len=t_total,
+            expected_len_label="memmap T",
+            check_bounds=False,
+        )
         tickers = [str(t) for t in iz["tickers"].tolist()]
-    if len(epochs_arr) != t_total:
-        raise ValueError(f"D3 universe index session count {len(epochs_arr)} != memmap T={t_total}")
     if len(tickers) != n_assets_total:
         raise ValueError(
             f"D3 universe index ticker count {len(tickers)} != memmap N={n_assets_total}"
         )
-    if t_total == 0 or int(np.max(epochs_arr)) >= PRE_2024_EPOCH_DAY_LIMIT:
-        raise RuntimeError(
-            f"HOLD-OUT SEAL VIOLATION in D3 universe index: "
-            f"max_epoch_day={int(np.max(epochs_arr)) if t_total else 'empty'}"
-        )
+    _assert_pre2024_session_epoch_bounds(
+        epochs_arr, source_label="D3 universe index", seal_error_cls=RuntimeError
+    )
     if t_total > 1 and not bool(np.all(np.diff(epochs_arr) > 0)):
         raise RuntimeError("D3 session_epochs must be strictly ascending chronologically")
 
@@ -3941,8 +5310,16 @@ def load_full_history_splits_from_d3_manifest(
     if master_v8_dir is not None and not innovations_off and cont_ext_path_d3:
         from mars_titan.data.dual_complete_datasets_v10 import prepend_continuous_century_to_splits
 
-        max_pre = int(os.environ.get("MARS_TITAN_MAX_PRE2000_SESSIONS", "1200"))
-        max_pre_assets = int(os.environ.get("MARS_TITAN_MAX_PRE2000_ASSETS", "4213"))
+        raw_pre = os.environ.get("MARS_TITAN_MAX_PRE2000_SESSIONS", "0").strip()
+        raw_pre_a = os.environ.get("MARS_TITAN_MAX_PRE2000_ASSETS", "0").strip()
+        max_pre = int(raw_pre) if raw_pre else 0
+        max_pre_assets = int(raw_pre_a) if raw_pre_a else 0
+        resolve_pre2000_cap_env(
+            max_pre2000_sessions=max_pre,
+            max_pre2000_assets=max_pre_assets,
+            innovations_off=False,
+            dataset_version="v10_continuo",
+        )
         splits = prepend_continuous_century_to_splits(
             splits,
             cont_ext_path_d3,
@@ -3956,6 +5333,12 @@ def load_full_history_splits_from_d3_manifest(
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     _validate_gross_floor(args.gross_floor, label="--gross-floor")
+    resolve_pre2000_cap_env(
+        max_pre2000_sessions=int(args.max_pre2000_sessions),
+        max_pre2000_assets=int(args.max_pre2000_assets),
+        innovations_off=False,
+        dataset_version="v10_continuo",
+    )
     if args.require_adaptive_learning:
         validate_adaptive_learning_and_anticheat_contract(
             stop_mode=str(args.stop_mode),
@@ -3971,18 +5354,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             else str(args.master_dataset_version).lower()
         )
         champions_cal = resolve_champion_list(args.champions)
+        vram_ctx_cal = resolve_cli_vram_context(
+            hardware_target=str(args.hardware_target),
+            usable_vram_gb=args.usable_vram_gb,
+            num_gpus=int(args.num_gpus),
+            max_unified_system_gib=float(args.max_unified_mem_gib),
+            live_execution=False,
+        )
         cal_map = {
             cid: calibrate_unbiased_full_dataset_scaling(
                 market=args.market,
                 dataset_version=cal_ver,
                 champion_id=cid,
                 hardware_target=str(args.hardware_target),
-                usable_vram_gb=float(args.usable_vram_gb),
+                usable_vram_gb=vram_ctx_cal["usable_vram_cap_gb"],
+                num_gpus=vram_ctx_cal["num_gpus"],
+                host_total_bytes=vram_ctx_cal["host_total_bytes"],
+                host_available_bytes=vram_ctx_cal["host_available_bytes"],
+                gpu_total_bytes=vram_ctx_cal["gpu_total_bytes"],
+                max_unified_system_gib=vram_ctx_cal["max_unified_system_gib"],
+                allow_unified_budget_above_54g=vram_ctx_cal["allow_unified_budget_above_54g"],
+                v15_scaling=args.v15_scaling,
                 century_pre_sessions=(
                     None
                     if cal_ver != "v10_continuo" or int(args.max_pre2000_sessions) <= 0
                     else int(args.max_pre2000_sessions)
                 ),
+                n_assets=(None if int(args.max_assets) <= 0 else int(args.max_assets)),
                 stop_mode=str(args.stop_mode),
                 max_epochs_safety=int(args.max_epochs_safety),
                 gross_floor=float(args.gross_floor),
@@ -4038,10 +5436,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if str(args.master_dataset_version).lower() == "auto"
         else str(args.master_dataset_version).lower()
     )
-    if not eff_innov_off and req_dataset_ver == "v10_continuo":
-        os.environ["MARS_TITAN_MAX_PRE2000_ASSETS"] = str(int(args.max_pre2000_assets))
-        if int(args.max_pre2000_sessions) > 0:
-            os.environ["MARS_TITAN_MAX_PRE2000_SESSIONS"] = str(int(args.max_pre2000_sessions))
+    pre2000_env = resolve_pre2000_cap_env(
+        max_pre2000_sessions=int(args.max_pre2000_sessions),
+        max_pre2000_assets=int(args.max_pre2000_assets),
+        innovations_off=eff_innov_off,
+        dataset_version=req_dataset_ver,
+    )
+    for env_k, env_v in pre2000_env.items():
+        os.environ[env_k] = env_v
 
     env_v8 = os.environ.get("MARS_TITAN_MASTER_V8_DIR", "").strip()
     raw_master_v8: Path | None = (
@@ -4057,7 +5459,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     bw = build_blackwell_profile(args.hardware_target, precision=args.precision)
     use_cuda = args.device.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(args.device if use_cuda else "cpu")
-    apply_blackwell_fp32_profile(bw, apply_env=True, device=dev)
+    apply_blackwell_fp32_profile(
+        bw,
+        apply_env=True,
+        device=dev,
+        max_total_system_gib=float(args.max_unified_mem_gib),
+    )
 
     master_v8_meta: dict[str, Any] | None = None
     if args.d3_manifest is not None:
@@ -4165,20 +5572,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     journal_dir = Path(args.journal_dir) if args.journal_dir else (out_dir / "optuna_journal")
     journal_path = journal_dir / f"optuna_autosize_{args.market}.log"
     done_map = _load_done_ids(ledger_gz)
-    n_assets_ref = int(splits.get("n_assets") or (4213 if args.market == "US" else 810))
-    eff_vram_cap = (
-        min(float(args.usable_vram_gb), SM120_SAFE_VRAM_CEILING_GB)
-        if str(args.hardware_target) == "sm_120"
-        else (
-            min(float(args.usable_vram_gb), SM90_SAFE_VRAM_CEILING_GB)
-            if str(args.hardware_target) == "sm_90"
-            else (
-                min(float(args.usable_vram_gb), SM121_SAFE_VRAM_CEILING_GB)
-                if str(args.hardware_target) == "sm_121"
-                else float(args.usable_vram_gb)
-            )
-        )
+    default_assets_for_ver = FULL_DATASET_PEAK_ACTIVE_ASSETS.get(
+        eff_dataset_ver, FULL_DATASET_PEAK_ACTIVE_ASSETS["v10_continuo"]
     )
+    n_assets_ref = max(
+        int(
+            splits.get("n_assets")
+            or default_assets_for_ver.get(args.market, default_assets_for_ver["US"])
+        ),
+        int(splits.get("continuous_century_max_active_assets") or 0),
+    )
+    vram_ctx_live = resolve_cli_vram_context(
+        hardware_target=str(args.hardware_target),
+        usable_vram_gb=args.usable_vram_gb,
+        num_gpus=int(args.num_gpus),
+        max_unified_system_gib=float(args.max_unified_mem_gib),
+        live_execution=True,
+    )
+    eff_vram_cap = vram_ctx_live["usable_vram_cap_gb"]
 
     results: dict[str, Any] = {}
     for cid in champions:
@@ -4223,8 +5634,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             node_id=str(args.node_id),
             innovations_off=eff_innov_off,
             run_partial_transfer_audit=bool(args.audit_partial_transfer),
+            num_gpus=vram_ctx_live["num_gpus"],
+            host_total_bytes=vram_ctx_live["host_total_bytes"],
+            host_available_bytes=vram_ctx_live["host_available_bytes"],
+            gpu_total_bytes=vram_ctx_live["gpu_total_bytes"],
+            max_unified_system_gib=vram_ctx_live["max_unified_system_gib"],
+            allow_unified_budget_above_54g=vram_ctx_live["allow_unified_budget_above_54g"],
+            v15_scaling=args.v15_scaling,
         )
 
+    loaded_dims = splits.get("dims") if isinstance(splits.get("dims"), Mapping) else {}
+    loaded_phys_dim = (
+        int(loaded_dims["physics_dim"])
+        if isinstance(loaded_dims, Mapping) and int(loaded_dims.get("physics_dim", 0) or 0) > 0
+        else None
+    )
+    loaded_pre_sessions = int(splits.get("continuous_century_prepended", 0) or 0)
+    loaded_total_sessions = int(
+        len(splits.get("train", []))
+        + len(splits.get("val", []))
+        + len(splits.get("cal", []))
+        + len(splits.get("eval", []))
+    )
+    loaded_modern_sessions = max(1, loaded_total_sessions - loaded_pre_sessions)
     unbiased_cal_summary = (
         calibrate_unbiased_full_dataset_scaling(
             market=args.market,
@@ -4232,6 +5664,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             champion_id=champions[0] if champions else "F5_apex_ultimate_sota",
             hardware_target=str(args.hardware_target),
             usable_vram_gb=eff_vram_cap,
+            num_gpus=vram_ctx_live["num_gpus"],
+            host_total_bytes=vram_ctx_live["host_total_bytes"],
+            host_available_bytes=vram_ctx_live["host_available_bytes"],
+            gpu_total_bytes=vram_ctx_live["gpu_total_bytes"],
+            max_unified_system_gib=vram_ctx_live["max_unified_system_gib"],
+            allow_unified_budget_above_54g=vram_ctx_live["allow_unified_budget_above_54g"],
+            v15_scaling=args.v15_scaling,
+            n_assets=n_assets_ref,
+            phys_dim=loaded_phys_dim,
+            modern_sessions=loaded_modern_sessions,
+            century_pre_sessions=(loaded_pre_sessions if eff_dataset_ver == "v10_continuo" else 0),
             stop_mode="adaptive_learning",
             max_epochs_safety=int(args.max_epochs_safety),
             gross_floor=float(args.gross_floor),

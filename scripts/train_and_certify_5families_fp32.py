@@ -54,7 +54,7 @@ import sys
 import tempfile
 import time
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -240,6 +240,7 @@ from mars_titan.models.mmarrs.mars_titan_3mem_sota import (  # noqa: E402
 from mars_titan.models.mmarrs.mars_titan_f5_apex_agentic import (  # noqa: E402
     MarsTitanF5ApexAgentic,
     build_mars_titan_f5_apex_agentic,
+    f5_known_active_fm8_codes_context,
 )
 from mars_titan.models.mmarrs.massive_tool_arsenal_32_sota import (  # noqa: E402
     attach_massive_tool_arsenal_32_to_f4,
@@ -280,12 +281,14 @@ from mars_titan.models.mmarrs.wave6_rl_innovations_sota import (  # noqa: E402
     run_sandbox_rollout,
 )
 from mars_titan.ops.blackwell_fp32_profile import (  # noqa: E402
+    DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
     VALID_HARDWARE_TARGETS,
     VALID_PRECISION_MODES,
     BlackwellProfile,
     apply_blackwell_fp32_profile,
     blackwell_precision_context,
     build_blackwell_profile,
+    enforce_unified_memory_hard_cap,
     resolve_sm120_safe_vram_fraction,
 )
 
@@ -958,15 +961,19 @@ def append_record_gz(path: Path, rec: Mapping[str, Any]) -> None:
         gz_fh.flush()
 
 
+_MIN_VALID_EPOCH_DAY: int = -25_567  # 1900-01-01 floor (rejects INT64_MIN / NaT wrap)
+
+
 def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str) -> int:
     """Validate one strictly integral, finite, uniform pre-2024 session day."""
     if isinstance(raw_d, bool):
         raise RuntimeError(f"SEAL VIOLATION in {split_name}: boolean {key_name}={raw_d!r}")
     if isinstance(raw_d, (int, np.integer)):
         dv = int(raw_d)
-        if dv >= PRE_2024_DAY_LIMIT:
+        if dv < _MIN_VALID_EPOCH_DAY or dv >= PRE_2024_DAY_LIMIT:
             raise RuntimeError(
-                f"SEAL VIOLATION in {split_name}: {key_name}={dv} >= {PRE_2024_DAY_LIMIT}"
+                f"SEAL VIOLATION in {split_name}: {key_name}={dv} outside "
+                f"[{_MIN_VALID_EPOCH_DAY}, {PRE_2024_DAY_LIMIT})"
             )
         return dv
     if isinstance(raw_d, torch.Tensor):
@@ -980,7 +987,7 @@ def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str)
         flat = raw_d.detach().reshape(-1)
         dv_max = int(flat.max().item())
         dv_min = int(flat.min().item())
-        if dv_max >= PRE_2024_DAY_LIMIT:
+        if dv_min < _MIN_VALID_EPOCH_DAY or dv_max >= PRE_2024_DAY_LIMIT:
             raise RuntimeError(
                 f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
             )
@@ -999,7 +1006,7 @@ def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str)
             )
         dv_max = int(np.max(raw_d))
         dv_min = int(np.min(raw_d))
-        if dv_max >= PRE_2024_DAY_LIMIT:
+        if dv_min < _MIN_VALID_EPOCH_DAY or dv_max >= PRE_2024_DAY_LIMIT:
             raise RuntimeError(
                 f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
             )
@@ -1020,7 +1027,7 @@ def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str)
             vals.append(int(elem))
         dv_max = max(vals)
         dv_min = min(vals)
-        if dv_max >= PRE_2024_DAY_LIMIT:
+        if dv_min < _MIN_VALID_EPOCH_DAY or dv_max >= PRE_2024_DAY_LIMIT:
             raise RuntimeError(
                 f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
             )
@@ -1034,13 +1041,326 @@ def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str)
     )
 
 
-def _assert_pre2024_and_fm8(splits: Mapping[str, Any], expected_market: str) -> int:
+def validate_mode_a_bitemporal_seal_ns(
+    decision_ts_ns: Any | None = None,
+    matured_at_ts_ns: Any | None = None,
+    *,
+    label_horizon_days: int = 0,
+) -> None:
+    """Fail-closed Mode-A bitemporal seal rejecting `NaT`/`INT64_MIN` & `>= 2024-01-01Z`."""
+    from mars_titan.v15.contracts.types import (
+        EARLIEST_PRE_1926_TS_NS,
+        INT64_MAX,
+        PADDING_TS_NS,
+        SEAL_CUTOFF_TS_NS,
+        SealViolationError,
+    )
+
+    if (
+        isinstance(label_horizon_days, bool)
+        or not isinstance(label_horizon_days, int | np.integer)
+        or int(label_horizon_days) < 0
+    ):
+        raise ValueError(f"label_horizon_days must be int >= 0; got {label_horizon_days!r}")
+    eff_h_days = int(label_horizon_days)
+
+    def _coerce_ns_1d(raw_ts: Any, field_name: str) -> np.ndarray:
+        if isinstance(raw_ts, bool | np.bool_):
+            raise SealViolationError(
+                f"MODE-A SEAL VIOLATION: boolean {field_name}={raw_ts!r} forbidden"
+            )
+        if isinstance(raw_ts, torch.Tensor):
+            if raw_ts.dtype == torch.bool or raw_ts.is_floating_point() or raw_ts.is_complex():
+                raise SealViolationError(
+                    f"MODE-A SEAL VIOLATION: non-integral tensor {field_name} dtype={raw_ts.dtype}"
+                )
+            arr = raw_ts.detach().cpu().numpy()
+        else:
+            arr = np.asarray(raw_ts)
+        if np.issubdtype(arr.dtype, np.datetime64):
+            if bool(np.isnat(arr).any()):
+                raise SealViolationError(f"MODE-A SEAL VIOLATION: NaT detected in {field_name}")
+            arr_i64 = arr.astype("datetime64[ns]").astype(np.int64)
+        else:
+            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+                raise SealViolationError(
+                    f"MODE-A SEAL VIOLATION: {field_name} requires int64/datetime64, "
+                    f"got dtype={arr.dtype}"
+                )
+            if arr.dtype == np.uint64 and arr.size > 0 and bool(np.any(arr > np.uint64(INT64_MAX))):
+                raise SealViolationError(f"MODE-A SEAL VIOLATION: uint64 overflow in {field_name}")
+            arr_i64 = arr.astype(np.int64, copy=False)
+        flat = arr_i64.reshape(-1)
+        if flat.size > 0:
+            min_ts = int(np.min(flat))
+            if min_ts <= int(PADDING_TS_NS) or min_ts < int(EARLIEST_PRE_1926_TS_NS):
+                raise SealViolationError(
+                    f"MODE-A SEAL VIOLATION: NaT / sentinel / pre-1850 timestamp "
+                    f"min({field_name})={min_ts}"
+                )
+        return flat
+
+    dec_arr: np.ndarray | None = None
+    if decision_ts_ns is not None:
+        dec_arr = _coerce_ns_1d(decision_ts_ns, "decision_ts_ns")
+        if dec_arr.size > 0:
+            max_dec = int(np.max(dec_arr))
+            if max_dec >= int(SEAL_CUTOFF_TS_NS):
+                raise SealViolationError(
+                    f"HOLD-OUT MODE-A BITEMPORAL SEAL VIOLATION: max(decision_ts_ns)={max_dec} "
+                    f">= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+                )
+            if eff_h_days > 0 and matured_at_ts_ns is None:
+                implied_mat = max_dec + eff_h_days * 86_400_000_000_000
+                if implied_mat >= int(SEAL_CUTOFF_TS_NS):
+                    raise SealViolationError(
+                        "HOLD-OUT MODE-A MATURITY SEAL VIOLATION: "
+                        f"max(decision_ts_ns)+{eff_h_days}d={implied_mat} "
+                        f">= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+                    )
+    if matured_at_ts_ns is not None:
+        mat_arr = _coerce_ns_1d(matured_at_ts_ns, "matured_at_ts_ns")
+        if mat_arr.size > 0 and int(np.max(mat_arr)) >= int(SEAL_CUTOFF_TS_NS):
+            raise SealViolationError(
+                "HOLD-OUT MODE-A MATURITY SEAL VIOLATION: "
+                f"max(matured_at_ts_ns)={int(np.max(mat_arr))} "
+                f">= SEAL_CUTOFF_TS_NS={SEAL_CUTOFF_TS_NS}"
+            )
+        if dec_arr is not None:
+            if dec_arr.size != mat_arr.size:
+                raise SealViolationError(
+                    f"MODE-A BITEMPORAL SEAL SHAPE MISMATCH: decision_ts_ns({dec_arr.size}) != "
+                    f"matured_at_ts_ns({mat_arr.size})"
+                )
+            if dec_arr.size > 0 and bool(np.any(mat_arr < dec_arr)):
+                raise SealViolationError(
+                    "MODE-A BITEMPORAL SEAL CAUSALITY VIOLATION: matured_at_ts_ns < decision_ts_ns"
+                )
+
+
+def _validate_pre2024_session_epochs_i64(
+    raw_epochs: Any,
+    *,
+    source_label: str,
+) -> np.ndarray:
+    """Validate 1D `session_epochs` in full `np.int64` BEFORE any narrowing (`CE-03`)."""
+    arr_raw = np.asarray(raw_epochs)
+    if arr_raw.ndim != 1 or arr_raw.size == 0:
+        raise RuntimeError(
+            f"SEAL VIOLATION in {source_label}: invalid session_epochs "
+            f"(shape={arr_raw.shape}, dtype={arr_raw.dtype})"
+        )
+    if np.issubdtype(arr_raw.dtype, np.datetime64):
+        if bool(np.isnat(arr_raw).any()):
+            raise RuntimeError(f"SEAL VIOLATION in {source_label}: NaT in session_epochs")
+        dt_unit = np.datetime_data(arr_raw.dtype)[0]
+        if dt_unit in ("Y", "M", "W", "D") and bool(
+            (arr_raw >= np.datetime64("2024-01-01", dt_unit)).any()
+        ):
+            raise RuntimeError(f"SEAL VIOLATION in {source_label}: session_epochs >= 2024-01-01")
+        arr_i64 = arr_raw.astype("datetime64[D]").astype(np.int64)
+    else:
+        if arr_raw.dtype == np.bool_ or not np.issubdtype(arr_raw.dtype, np.integer):
+            raise RuntimeError(
+                f"SEAL VIOLATION in {source_label}: non-integral session_epochs "
+                f"dtype={arr_raw.dtype}"
+            )
+        if arr_raw.dtype == np.uint64 and bool(np.any(arr_raw > np.uint64((1 << 63) - 1))):
+            raise RuntimeError(
+                f"SEAL VIOLATION in {source_label}: uint64 overflow in session_epochs"
+            )
+        arr_i64 = np.asarray(arr_raw, dtype=np.int64)
+    min_ep = int(np.min(arr_i64))
+    max_ep = int(np.max(arr_i64))
+    if min_ep < _MIN_VALID_EPOCH_DAY or max_ep >= PRE_2024_DAY_LIMIT:
+        raise RuntimeError(
+            f"SEAL VIOLATION in {source_label}: session_epochs range [{min_ep}, {max_ep}] "
+            f"outside [{_MIN_VALID_EPOCH_DAY}, {PRE_2024_DAY_LIMIT})"
+        )
+    return arr_i64
+
+
+@dataclass(frozen=True)
+class TrainerDatasetFingerprint:
+    """Immutable Mode-A dataset fingerprint enforcing `< 2024-01-01Z` decision & maturity seals."""
+
+    market: str
+    regime: str
+    dataset_sha256: str
+    max_epoch_day: int
+    pre_2024_sealed: bool
+    n_train: int
+    n_val: int
+    n_cal: int
+    n_eval: int
+    split_day_ranges: dict[str, tuple[int, int]]
+    dims: dict[str, int]
+    label_horizon: int
+    purge_days: int
+    embargo_days: int
+
+
+def compute_shared_dataset_fingerprint(
+    splits: Mapping[str, Any],
+    *,
+    market: str,
+    regime: str,
+    external_multimodal_sha256: str | None = None,
+    master_v8_sha256: str | None = None,
+    label_horizon: int = 1,
+    purge_days: int | None = None,
+    embargo_days: int = 5,
+) -> TrainerDatasetFingerprint:
+    """Compute Mode-A `dataset_sha256` enforcing `day_int + label_horizon < 19723` (`CE-03`)."""
+    from mars_titan.v15.contracts.types import SealViolationError
+
+    if market not in VALID_MARKETS:
+        raise ValueError(f"FM-8 invalid market {market!r}; valid: {VALID_MARKETS}")
+    if isinstance(label_horizon, bool) or not isinstance(label_horizon, int) or label_horizon < 1:
+        raise ValueError(f"label_horizon must be int >= 1, got {label_horizon!r}")
+    eff_label_horizon = int(label_horizon)
+    if purge_days is not None and (isinstance(purge_days, bool) or not isinstance(purge_days, int)):
+        raise ValueError(f"purge_days must be int or None, got {purge_days!r}")
+    eff_purge = eff_label_horizon if purge_days is None else int(purge_days)
+    if isinstance(embargo_days, bool) or not isinstance(embargo_days, int) or embargo_days < 0:
+        raise ValueError(f"embargo_days must be int >= 0, got {embargo_days!r}")
+    eff_embargo = int(embargo_days)
+    if eff_purge < eff_label_horizon:
+        raise ValueError(f"purge_days ({eff_purge}) must be >= label_horizon ({eff_label_horizon})")
+    min_gap_days = eff_purge + eff_embargo
+
+    h = hashlib.sha256()
+    h.update(
+        f"MARS_TITAN_SHARED_DATASET_V1|{market}|{regime}|"
+        f"H{eff_label_horizon}|P{eff_purge}|E{eff_embargo}|".encode()
+    )
+    ranges: dict[str, tuple[int, int]] = {}
+    max_day = -1
+    max_matured_day = -1
+    prev_hi = -1
+    for sp_name in ("train", "val", "cal", "eval"):
+        sess_seq = splits.get(sp_name, [])
+        days: list[int] = []
+        for s_obj in sess_seq:
+            if not isinstance(s_obj, Mapping):
+                raise SealViolationError(
+                    f"HOLD-OUT SEAL VIOLATION in {sp_name}: "
+                    f"non-mapping session {type(s_obj).__name__}"
+                )
+            raw_d = s_obj.get("day_int", s_obj.get("session_day"))
+            if raw_d is None:
+                raise SealViolationError(
+                    f"HOLD-OUT SEAL VIOLATION in {sp_name}: missing day_int/session_day"
+                )
+            try:
+                d_val = _extract_verified_session_day(raw_d, split_name=sp_name, key_name="day_int")
+            except RuntimeError as exc:
+                raise SealViolationError(str(exc)) from exc
+            d_ns = s_obj.get("decision_ts_ns")
+            m_ns = s_obj.get("matured_at_ts_ns")
+            if d_ns is not None or m_ns is not None:
+                validate_mode_a_bitemporal_seal_ns(
+                    d_ns,
+                    m_ns,
+                    label_horizon_days=(0 if m_ns is not None else eff_label_horizon),
+                )
+            if m_ns is None:
+                mat_day = d_val + eff_label_horizon
+                if mat_day >= PRE_2024_DAY_LIMIT:
+                    raise SealViolationError(
+                        f"HOLD-OUT MODE-A MATURITY SEAL VIOLATION in {sp_name}: "
+                        f"day_int({d_val}) + label_horizon({eff_label_horizon}) = {mat_day} "
+                        f">= {PRE_2024_DAY_LIMIT}"
+                    )
+                max_matured_day = max(max_matured_day, mat_day)
+            else:
+                max_matured_day = max(max_matured_day, d_val)
+            days.append(d_val)
+        if days:
+            first_s = sess_seq[0]
+            last_s = sess_seq[-1]
+            n_a_first = (
+                int(first_s["prices"].shape[0])
+                if isinstance(first_s.get("prices"), torch.Tensor | np.ndarray)
+                else 0
+            )
+            n_a_last = (
+                int(last_s["prices"].shape[0])
+                if isinstance(last_s.get("prices"), torch.Tensor | np.ndarray)
+                else 0
+            )
+            lo_d, hi_d = min(days), max(days)
+            if hi_d >= PRE_2024_DAY_LIMIT:
+                raise SealViolationError(
+                    f"HOLD-OUT SEAL VIOLATION in {sp_name}: max_day={hi_d} >= {PRE_2024_DAY_LIMIT}"
+                )
+            if prev_hi >= 0 and lo_d <= prev_hi + min_gap_days:
+                raise SealViolationError(
+                    f"PURGE/EMBARGO SEAL GAP VIOLATION in {sp_name}: "
+                    f"lo_day={lo_d} <= prev_hi({prev_hi}) + {min_gap_days}"
+                )
+            prev_hi = hi_d
+            max_day = max(max_day, hi_d)
+            ranges[sp_name] = (lo_d, hi_d)
+            h.update(f"{sp_name}:{len(days)}:{lo_d}:{hi_d}:{n_a_first}:{n_a_last}|".encode())
+            h.update(json.dumps(days, separators=(",", ":")).encode("utf-8"))
+        else:
+            ranges[sp_name] = (0, 0)
+            h.update(f"{sp_name}:0|".encode())
+
+    dims = {str(k): int(v) for k, v in sorted(dict(splits.get("dims", {})).items())}
+    h.update(json.dumps(dims, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if external_multimodal_sha256:
+        h.update(f"|ext_mm:{str(external_multimodal_sha256).strip()}".encode())
+    eff_v8_sha = (
+        str(master_v8_sha256).strip()
+        if master_v8_sha256
+        else (str(splits.get("master_v8_sha256")).strip() if splits.get("master_v8_sha256") else "")
+    )
+    if eff_v8_sha:
+        h.update(f"|master_v8:{eff_v8_sha}".encode())
+    return TrainerDatasetFingerprint(
+        market=market,
+        regime=regime,
+        dataset_sha256=h.hexdigest(),
+        max_epoch_day=max_day,
+        pre_2024_sealed=(max_day < PRE_2024_DAY_LIMIT and max_matured_day < PRE_2024_DAY_LIMIT),
+        n_train=len(splits.get("train", [])),
+        n_val=len(splits.get("val", [])),
+        n_cal=len(splits.get("cal", [])),
+        n_eval=len(splits.get("eval", [])),
+        split_day_ranges=ranges,
+        dims=dims,
+        label_horizon=eff_label_horizon,
+        purge_days=eff_purge,
+        embargo_days=eff_embargo,
+    )
+
+
+def _assert_pre2024_and_fm8(
+    splits: Mapping[str, Any],
+    expected_market: str,
+    *,
+    label_horizon_days: int = 0,
+) -> int:
     if expected_market not in VALID_MARKETS:
         raise ValueError(f"FM-8 violation: invalid market {expected_market!r}")
     if str(splits.get("market", "")).upper() != expected_market:
         raise ValueError(
             f"FM-8 violation: splits market={splits.get('market')!r} != {expected_market!r}"
         )
+    if (
+        isinstance(label_horizon_days, bool)
+        or not isinstance(label_horizon_days, int)
+        or label_horizon_days < 0
+    ):
+        raise ValueError(f"label_horizon_days must be int >= 0, got {label_horizon_days!r}")
+    raw_sp_h = splits.get("label_horizon_days", 0)
+    eff_sp_h = (
+        int(label_horizon_days)
+        if label_horizon_days > 0
+        else (int(raw_sp_h) if isinstance(raw_sp_h, int) and not isinstance(raw_sp_h, bool) else 0)
+    )
     max_day = 0
     for split_name in ("train", "val", "cal", "eval"):
         for sess in splits.get(split_name, []):
@@ -1062,12 +1382,34 @@ def _assert_pre2024_and_fm8(splits: Mapping[str, Any], expected_market: str) -> 
                 raise RuntimeError(
                     f"SEAL VIOLATION in {split_name}: missing required day_int/session_day"
                 )
+            d_ns = sess.get("decision_ts_ns")
+            m_ns = sess.get("matured_at_ts_ns")
+            raw_sess_h = sess.get("label_horizon_days")
+            sess_h = (
+                int(raw_sess_h)
+                if isinstance(raw_sess_h, int) and not isinstance(raw_sess_h, bool)
+                else eff_sp_h
+            )
+            if d_ns is not None or m_ns is not None:
+                try:
+                    validate_mode_a_bitemporal_seal_ns(
+                        d_ns,
+                        m_ns,
+                        label_horizon_days=(0 if m_ns is not None else max(0, sess_h)),
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(f"SEAL VIOLATION in {split_name}: {exc}") from exc
+            elif sess_h > 0 and (sess_day + sess_h) >= PRE_2024_DAY_LIMIT:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in {split_name}: day_int={sess_day} + "
+                    f"label_horizon_days={sess_h} >= {PRE_2024_DAY_LIMIT}"
+                )
             max_day = max(max_day, sess_day)
     return max_day
 
 
 def _validate_cached_npz_pre2024(npz_path: Path) -> int:
-    """Validate strictly integral pre-2024 dates & prediction-day alignment on a cached NPZ."""
+    """Validate strictly integral pre-2024 dates, epochs & UTC ns timestamps on a cached NPZ."""
     with np.load(npz_path, allow_pickle=False) as z:
         files = set(z.files)
         for req_k in ("cal_day", "ev_day"):
@@ -1109,10 +1451,12 @@ def _validate_cached_npz_pre2024(npz_path: Path) -> int:
                 "val_day",
                 "train_day",
                 "session_dates",
+                "session_epochs",
+                "epoch_days",
                 "day_int",
                 "session_day",
             )
-            or k.endswith(("_day", "_days", "_date", "_dates"))
+            or k.endswith(("_day", "_days", "_date", "_dates", "_epochs"))
         ]
         max_day = 0
         for key_name in day_keys:
@@ -1140,13 +1484,56 @@ def _validate_cached_npz_pre2024(npz_path: Path) -> int:
                     f"SEAL VIOLATION in cached NPZ {npz_path}: invalid {key_name} "
                     f"(shape={arr.shape}, dtype={arr.dtype})"
                 )
-            dv = int(np.max(arr))
-            if dv >= PRE_2024_DAY_LIMIT:
+            if arr.dtype == np.uint64 and bool(np.any(arr > np.uint64((1 << 63) - 1))):
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: uint64 overflow in {key_name}"
+                )
+            arr_i64 = np.asarray(arr, dtype=np.int64)
+            min_dv = int(np.min(arr_i64))
+            dv = int(np.max(arr_i64))
+            if min_dv < _MIN_VALID_EPOCH_DAY or dv >= PRE_2024_DAY_LIMIT:
                 raise RuntimeError(
                     f"SEAL VIOLATION in cached NPZ {npz_path}: "
-                    f"{key_name}={dv} >= {PRE_2024_DAY_LIMIT}"
+                    f"{key_name}=[{min_dv}, {dv}] outside "
+                    f"[{_MIN_VALID_EPOCH_DAY}, {PRE_2024_DAY_LIMIT})"
                 )
             max_day = max(max_day, dv)
+
+        ns_keys = [
+            k
+            for k in sorted(files)
+            if k
+            in (
+                "decision_ts_ns",
+                "matured_at_ts_ns",
+                "timestamps_ns",
+                "label_avail_ts_ns",
+                "public_avail_ts_ns",
+            )
+            or k.endswith("_ts_ns")
+        ]
+        for ns_k in ns_keys:
+            ns_arr = np.asarray(z[ns_k])
+            if ns_arr.size == 0:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path}: empty {ns_k} timestamp array"
+                )
+            try:
+                validate_mode_a_bitemporal_seal_ns(ns_arr)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path} ({ns_k}): {exc}"
+                ) from exc
+        if "decision_ts_ns" in files and "matured_at_ts_ns" in files:
+            try:
+                validate_mode_a_bitemporal_seal_ns(
+                    np.asarray(z["decision_ts_ns"]),
+                    np.asarray(z["matured_at_ts_ns"]),
+                )
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"SEAL VIOLATION in cached NPZ {npz_path} (bitemporal): {exc}"
+                ) from exc
     return max_day
 
 
@@ -1215,7 +1602,9 @@ def attach_external_multimodal_to_splits(
     bundle = load_external_multimodal_bundle(ext_path, market=market)
     reg_mm = bundle["regime_features"]  # [T, 28]
     ass_mm = bundle["asset_features"]  # [T, N_u, 12]
-    ext_epochs = np.asarray(bundle["session_epochs"], dtype=np.int32)
+    ext_epochs = _validate_pre2024_session_epochs_i64(
+        bundle["session_epochs"], source_label=str(ext_path)
+    )
     ext_tickers = [str(t) for t in bundle["tickers"]]
     day_to_row = {int(d): i for i, d in enumerate(ext_epochs.tolist())}
     r_dim = int(reg_mm.shape[-1])
@@ -1291,7 +1680,9 @@ def attach_master_v8_to_splits(
     obs_mm = bundle["modality_observed_masks"]  # [T, N_u, 5]
     d9_reg_mm = bundle.get("daily_v9_regime")  # optional [T, R_v9]
     d9_ass_mm = bundle.get("daily_v9_asset")  # optional [T, N_u, A_v9]
-    v8_epochs = np.asarray(bundle["session_epochs"], dtype=np.int32)
+    v8_epochs = _validate_pre2024_session_epochs_i64(
+        bundle["session_epochs"], source_label=str(v8_path)
+    )
     v8_tickers = [str(t) for t in bundle["tickers"]]
     day_to_row = {int(d): i for i, d in enumerate(v8_epochs.tolist())}
     c_dim = int(charts_mm.shape[-1])
@@ -1451,14 +1842,12 @@ def attach_master_v8_to_splits(
     if cont_ext_path:
         from mars_titan.data.dual_complete_datasets_v10 import prepend_continuous_century_to_splits
 
-        max_pre = int(os.environ.get("MARS_TITAN_MAX_PRE2000_SESSIONS", "1200"))
-        max_pre_assets = int(os.environ.get("MARS_TITAN_MAX_PRE2000_ASSETS", "4213"))
         splits = prepend_continuous_century_to_splits(
             splits,
             cont_ext_path,
             market=market,
-            max_pre_sessions=max_pre,
-            max_assets_per_session=max_pre_assets,
+            max_pre_sessions=None,
+            max_assets_per_session=None,
         )
     return splits
 
@@ -1500,14 +1889,18 @@ def load_full_history_splits_from_d3_manifest(
             f"SEAL VIOLATION in {man_p}: max_epoch_day={manifest.get('max_epoch_day')}"
         )
 
-    idx_p = d3_dir / f"universe_index_{mkt}.npz"
-    d3_npy_p = d3_dir / str(manifest.get("enriched_memmap_file", "enriched_v2_full.npy"))
+    idx_p = d3_dir / str(manifest.get("universe_index_file", f"universe_index_{mkt}.npz"))
+    d3_npy_p = d3_dir / str(
+        manifest.get("enriched_memmap_file")
+        or manifest.get("memmap_file")
+        or "enriched_v2_full.npy"
+    )
     np_npy_p = d3_dir / str(manifest.get("noise_purity_memmap_file", "noise_purity_features.npy"))
     with np.load(str(idx_p), allow_pickle=False) as iz:
-        epochs_arr = np.asarray(iz["session_epochs"], dtype=np.int32)
+        epochs_arr = _validate_pre2024_session_epochs_i64(
+            iz["session_epochs"], source_label=str(idx_p)
+        )
         tickers = [str(t) for t in iz["tickers"]]
-    if int(np.max(epochs_arr)) >= PRE_2024_DAY_LIMIT:
-        raise RuntimeError(f"SEAL VIOLATION in {idx_p}: max_day={int(np.max(epochs_arr))}")
 
     d3_mm = np.load(str(d3_npy_p), mmap_mode="r")
     np_mm = (
@@ -1537,13 +1930,34 @@ def load_full_history_splits_from_d3_manifest(
         raise RuntimeError("Invariant violation: e_spec is not None and e_spec.loader is not None")
     e_mod = importlib.util.module_from_spec(e_spec)
     e_spec.loader.exec_module(e_mod)
-    panel = e_mod.load_full_history_panel(
-        materialization_root=mat_root,
-        market=mkt,
-        tickers=tickers,
-        session_epochs=epochs_arr,
-        strict_fail_on_2024=False,
-    )
+    raw_sub_dir = (mat_root / mkt) if (mat_root / mkt / "close_adj.npy").is_file() else mat_root
+    if callable(getattr(e_mod, "load_full_history_panel", None)):
+        panel = e_mod.load_full_history_panel(
+            materialization_root=mat_root,
+            market=mkt,
+            tickers=tickers,
+            session_epochs=epochs_arr,
+            strict_fail_on_2024=False,
+        )
+    elif (raw_sub_dir / "close_adj.npy").is_file():
+        panel = {
+            "close": np.load(str(raw_sub_dir / "close_adj.npy"), mmap_mode="r"),
+            "open": np.load(str(raw_sub_dir / "open_adj.npy"), mmap_mode="r"),
+            "high": np.load(str(raw_sub_dir / "high_adj.npy"), mmap_mode="r"),
+            "low": np.load(str(raw_sub_dir / "low_adj.npy"), mmap_mode="r"),
+            "volume": np.load(str(raw_sub_dir / "volume_adj.npy"), mmap_mode="r"),
+            "target": np.load(str(raw_sub_dir / "target_fwd_ret_1d.npy"), mmap_mode="r"),
+            "fundamentals": np.load(str(raw_sub_dir / "fund_panel.npy"), mmap_mode="r"),
+            "fundamentals_mask": np.load(str(raw_sub_dir / "fund_present.npy"), mmap_mode="r"),
+            "news": np.load(str(raw_sub_dir / "news_panel.npy"), mmap_mode="r"),
+            "news_mask": np.load(str(raw_sub_dir / "news_present.npy"), mmap_mode="r"),
+            "charts": np.load(str(raw_sub_dir / "chart_panel.npy"), mmap_mode="r"),
+            "charts_mask": np.load(str(raw_sub_dir / "chart_present.npy"), mmap_mode="r"),
+        }
+    else:
+        raise FileNotFoundError(
+            f"Raw .npy panels not found under {raw_sub_dir} (expected close_adj.npy, ...)"
+        )
 
     close_p = np.asarray(panel["close"], dtype=np.float32)
     open_p = np.asarray(panel["open"], dtype=np.float32)
@@ -1669,10 +2083,27 @@ def load_full_history_splits_from_d3_manifest(
             ).astype(np.float32)
             ctx = np.concatenate((mc, exp_s), axis=-1).astype(np.float32)
             rmt_s = np.zeros((n_a, 5), dtype=np.float32)
-            y1 = np.nan_to_num(y_row[idx_a], nan=0.0).astype(np.float32)
-            y6 = np.stack(
-                [y1 * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1
-            ).astype(np.float32)
+            # CE-5b: Realized forward multi-horizon simple returns strictly inside split [i0, i1)
+            # (never fabricate rank-1 y1 * sqrt(h), never nan_to_num targets to 0.0, and never
+            # leak across split boundary i1 into val/cal/eval!).
+            y1_raw = np.asarray(y_row[idx_a], dtype=np.float64)
+            c_t64 = np.asarray(c_t, dtype=np.float64)
+            yh_cols: list[np.ndarray] = [y1_raw]
+            for h_step in (5, 10, 21, 42, 63):
+                t_fut = ti + h_step
+                if t_fut < i1:
+                    c_fut = np.asarray(safe_c[t_fut, idx_a], dtype=np.float64)
+                    ok_h = np.isfinite(c_fut) & np.isfinite(c_t64) & (c_t64 > 1e-8) & (c_fut > 0.0)
+                    yh = np.where(
+                        ok_h,
+                        (c_fut / np.maximum(c_t64, 1e-8)) - 1.0,
+                        np.nan,
+                    )
+                else:
+                    yh = np.full(n_a, np.nan, dtype=np.float64)
+                yh_cols.append(yh)
+            y6 = np.stack(yh_cols, axis=-1).astype(np.float32)
+            hm6 = np.isfinite(y6).astype(np.float32)
             out_s.append(
                 {
                     "day_int": torch.tensor(int(epochs_arr[ti]), dtype=torch.int64),
@@ -1689,6 +2120,7 @@ def load_full_history_splits_from_d3_manifest(
                     "exposures": torch.from_numpy(exp_s),
                     "rmt_loadings": torch.from_numpy(rmt_s),
                     "target_returns": torch.from_numpy(y6),
+                    "horizon_mask": torch.from_numpy(hm6),
                     "realized_vol": torch.from_numpy(r_vol),
                     "adv_usd": torch.from_numpy(dvol_all[ti, idx_a]),
                 }
@@ -1885,6 +2317,269 @@ class _Stage6DepthResidualAdapter(nn.Module):
         return out
 
 
+def resolve_trainer_safe_head_count(
+    d_model: int,
+    *,
+    target_head_dim: int = 64,
+    max_head_dim: int = 128,
+    require_even_head_dim: bool = False,
+) -> int:
+    """Resolve an exact divisor `n_heads | d_model` safe for odd, prime, and ultrawide `d_model`.
+
+    Closes `#2941 F-10`:
+    - Returns `1` for odd and prime widths (`1, 3, 7, 17, 65, 257`), eliminating `% 2` crashes.
+    - Preserves canonical `4 / 2 / 1` defaults for `d_model <= 512` (honoring
+      `require_even_head_dim` for `F5` DiffAttn paired heads so `(d_model // n_heads) % 2 == 0`
+      when `d_model` is even).
+    - Scales `n_heads` cleanly (`16, 32, 64, 128`) for wide `d_model >= 1024` so `head_dim` stays
+      anchored near `target_head_dim=64` and `<= max_head_dim` (preventing `head_dim > 256` SSA
+      crashes at `d_model in {2048, 4096, 8192}`).
+    """
+    if isinstance(d_model, bool) or not isinstance(d_model, (int, np.integer)):
+        raise TypeError(f"d_model must be int >= 1, got {type(d_model).__name__}")
+    if isinstance(target_head_dim, bool) or isinstance(max_head_dim, bool):
+        raise TypeError("target_head_dim and max_head_dim must be strict ints")
+    d = int(d_model)
+    t_hd = int(target_head_dim)
+    m_hd = int(max_head_dim)
+    if d < 1:
+        raise ValueError(f"TRAINER_SAFE_HEAD_INVALID_DIM: d_model must be >= 1, got {d}")
+    if t_hd < 1 or m_hd < 1 or m_hd < t_hd:
+        raise ValueError(
+            f"TRAINER_SAFE_HEAD_INVALID_BOUNDS: require 1 <= target_head_dim ({t_hd}) "
+            f"<= max_head_dim ({m_hd})"
+        )
+    need_even_hd = bool(require_even_head_dim) and (d % 2 == 0)
+    if d <= 512:
+        if need_even_hd:
+            if d % 8 == 0 and (d // 4) <= m_hd:
+                return 4
+            if d % 4 == 0 and (d // 2) <= m_hd:
+                return 2
+            if d <= m_hd:
+                return 1
+        else:
+            if d % 4 == 0 and (d // 4) <= m_hd:
+                return 4
+            if d % 2 == 0 and (d // 2) <= m_hd:
+                return 2
+            if d <= m_hd:
+                return 1
+    min_hd = 2 if need_even_hd else (1 if d < 8 else min(8, t_hd))
+    divisors = [
+        h
+        for h in range(1, d + 1)
+        if d % h == 0 and min_hd <= (d // h) <= m_hd and (not need_even_hd or ((d // h) % 2 == 0))
+    ]
+    if not divisors:
+        return 1
+    return min(divisors, key=lambda h: (abs((d // h) - t_hd), h))
+
+
+V15_CANONICAL_MUP_BASE_WIDTH: int = 64
+
+
+def compute_trainer_v15_mup_transfer(
+    family_id: str,
+    *,
+    target_width: int,
+    target_depth: int = 2,
+    base_width: int = V15_CANONICAL_MUP_BASE_WIDTH,
+    base_depth: int = 2,
+    depth_alpha: float = 1.0,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+) -> dict[str, Any]:
+    """Unified `d_base=64` `muP / Complete(d)P / Modular Duality` transfer matching verifier."""
+    from mars_titan.v15.tier_b.v15_hpo_and_scaling_verifier import transfer_v15_preset_to_width
+
+    if (
+        isinstance(batch_ratio, bool)
+        or not isinstance(batch_ratio, int | float)
+        or not math.isfinite(float(batch_ratio))
+        or float(batch_ratio) <= 0.0
+    ):
+        raise ValueError(f"batch_ratio must be finite > 0.0; got {batch_ratio!r}")
+    if (
+        isinstance(duration_ratio, bool)
+        or not isinstance(duration_ratio, int | float)
+        or not math.isfinite(float(duration_ratio))
+        or float(duration_ratio) <= 0.0
+    ):
+        raise ValueError(f"duration_ratio must be finite > 0.0; got {duration_ratio!r}")
+    fam_map: dict[str, Literal["F1", "F2", "F3", "F4", "F5"]] = {
+        "F1": "F1",
+        "F2": "F2",
+        "F3": "F3",
+        "F4": "F4",
+        "F5": "F5",
+    }
+    fam_norm = str(family_id).strip().upper()
+    fam_lit = fam_map.get(fam_norm)
+    if fam_lit is None:
+        raise ValueError(f"Unsupported canonical V15 family_id={family_id!r}; expected F1..F5")
+    tr = transfer_v15_preset_to_width(
+        fam_lit,
+        target_width=target_width,
+        target_depth=target_depth,
+        base_width=base_width,
+        base_depth=base_depth,
+        depth_alpha=depth_alpha,
+    )
+    sde_ratio = math.sqrt(float(batch_ratio) / float(duration_ratio))
+    return {
+        "family_id": tr.family_id,
+        "base_width": int(base_width),
+        "target_width": int(tr.target_width),
+        "base_depth": int(base_depth),
+        "target_depth": int(tr.target_depth),
+        "depth_alpha": float(depth_alpha),
+        "sde_ratio": sde_ratio,
+        "adamw_hidden_lr": float(tr.adamw_hidden_lr) * sde_ratio,
+        "adamw_readout_lr": float(tr.adamw_readout_lr) * sde_ratio,
+        "adamw_input_lr": float(tr.adamw_input_lr) * sde_ratio,
+        "adamw_norm_bias_lr": float(tr.adamw_norm_bias_lr) * sde_ratio,
+        "adamw_router_width_lr": float(tr.adamw_router_width_lr) * sde_ratio,
+        "muon_hidden_lr": float(tr.muon_hidden_lr) * sde_ratio,
+        "adamw_hidden_wd": float(tr.adamw_hidden_wd) * sde_ratio,
+        "muon_hidden_wd": float(tr.muon_hidden_wd) * sde_ratio,
+        "transferred": tr,
+    }
+
+
+def build_mup_modular_duality_muon_optimizer(
+    model: nn.Module,
+    *,
+    base_width: int = V15_CANONICAL_MUP_BASE_WIDTH,
+    width: int,
+    base_lr: float,
+    weight_decay: float,
+    warmup_steps: int,
+    v15_native_mode: bool = False,
+    family: str = "",
+    base_depth: int = 2,
+    depth: int = 2,
+    depth_alpha: float = 1.0,
+    batch_ratio: float = 1.0,
+    duration_ratio: float = 1.0,
+    use_wsd_bema_tail: bool = False,
+    bema_rho: float = 1.0,
+    bema_kappa: float = 0.5,
+    bema_eta: float = 0.5,
+    bema_lag_scale: float = 1.0,
+    wsd_total_steps: int | None = None,
+    wsd_warmup_frac: float = 0.05,
+    wsd_cooldown_frac: float = 0.20,
+    wsd_decay_shape: str = "1-sqrt",
+    wsd_min_lr_ratio: float = 0.05,
+) -> ScheduleFreeMuonOptimizer:
+    """Build `ScheduleFreeMuonOptimizer` with Modular Duality + width-invariant Muon LR (`F-05`).
+
+    Closes `#2941 F-05` and `#3065 Bug 5` (`d_base=64` canonical V15 alignment + WSD+BEMA tail):
+    - Uses `apply_mup_init_and_param_groups` for proper `muP` weight initialization and AdamW
+      `1 / m_N` readout (`UnifiedHorizonHead`, heads) & `1.0x` input/norm/router LRs.
+    - Routes `hidden_2d` matrices (`ndim in {2, 3}`, `min(rows, cols) >= 2`) to `use_muon=True`,
+      `modular_duality=True` (`scale = sqrt(d_out / d_in)`), `rms_match_adamw=False`, with
+      **width-independent** Complete(d)P Muon LR `base_lr * m_L^(alpha - 1) * sqrt(m_B / m_D)`
+      (eliminating `1/m_N` + `0.2*sqrt(max(r,c))` $O(D^{-1/2})$ collapse and `4x` aspect error).
+    """
+    no_wd_roles = ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
+    raw_groups = apply_mup_init_and_param_groups(
+        model,
+        base_width=int(base_width),
+        width=int(width),
+        base_lr=float(base_lr),
+        weight_decay=float(weight_decay),
+        base_depth=int(base_depth),
+        depth=int(depth),
+        depth_alpha=float(depth_alpha),
+        batch_ratio=float(batch_ratio),
+        duration_ratio=float(duration_ratio),
+        apply_init=True,
+        reinit_weights=False,
+        geometry_strict_mup=bool(v15_native_mode),
+        scale_invariant_readout=bool(v15_native_mode),
+        ortho_init_f2_readback=bool(v15_native_mode and str(family) == "holographic_brain"),
+    )
+    m_l = float(depth) / float(base_depth)
+    sde_ratio = math.sqrt(float(batch_ratio) / float(duration_ratio))
+    depth_lr_mult = m_l ** (float(depth_alpha) - 1.0)
+    eta_muon = float(base_lr) * depth_lr_mult * sde_ratio
+    muon_lr_scale_meta = depth_lr_mult * sde_ratio
+    eff_wsd_total = wsd_total_steps if bool(use_wsd_bema_tail) else None
+    eff_warmup_steps = (
+        0 if (bool(use_wsd_bema_tail) and eff_wsd_total is not None) else int(warmup_steps)
+    )
+
+    muon_groups: list[dict[str, Any]] = []
+    for raw_g in raw_groups:
+        g = dict(raw_g)
+        if eff_warmup_steps == 0 and eff_wsd_total is not None and "warmup_steps" in g:
+            g["warmup_steps"] = 0
+        role = str(g.get("mup_role", ""))
+        if role in ("router_decay", "router_no_decay"):
+            g["lr"] = float(g["lr"]) / 3.0
+        if role in no_wd_roles:
+            g["weight_decay"] = 0.0
+        if role == "hidden_2d":
+            p_list = list(g["params"])
+            muon_ps = [
+                p
+                for p in p_list
+                if p.ndim in (2, 3) and min(int(p.shape[-2]), int(p.shape[-1])) >= 2
+            ]
+            adam_ps = [
+                p
+                for p in p_list
+                if not (p.ndim in (2, 3) and min(int(p.shape[-2]), int(p.shape[-1])) >= 2)
+            ]
+            if muon_ps:
+                g_m = dict(
+                    g,
+                    params=muon_ps,
+                    lr=eta_muon,
+                    mup_lr_scale=muon_lr_scale_meta,
+                    mup_width_lr_scale=1.0,
+                    _mup_width_undone=True,
+                    use_muon=True,
+                    modular_duality=True,
+                    rms_match_adamw=False,
+                )
+                muon_groups.append(g_m)
+            if adam_ps:
+                muon_groups.append(dict(g, params=adam_ps, use_muon=False))
+        else:
+            muon_groups.append(dict(g, use_muon=False))
+
+    return ScheduleFreeMuonOptimizer(
+        muon_groups,
+        lr=float(base_lr),
+        betas=(0.9, 0.95),
+        eps=1e-10,
+        weight_decay=float(weight_decay),
+        warmup_steps=eff_warmup_steps,
+        router_lr_scale=None,
+        auto_classify_tensors=False,
+        muon_momentum=0.95,
+        rms_match_adamw=False,
+        modular_duality=True,
+        use_polar_express=True,
+        nesterov_muon=True,
+        cautious_weight_decay=True,
+        use_bf16_ns=False,
+        use_wsd_bema_tail=bool(use_wsd_bema_tail),
+        bema_rho=float(bema_rho),
+        bema_kappa=float(bema_kappa),
+        bema_eta=float(bema_eta),
+        bema_lag_scale=float(bema_lag_scale),
+        wsd_total_steps=eff_wsd_total,
+        wsd_warmup_frac=float(wsd_warmup_frac),
+        wsd_cooldown_frac=float(wsd_cooldown_frac),
+        wsd_decay_shape=str(wsd_decay_shape),
+        wsd_min_lr_ratio=float(wsd_min_lr_ratio),
+    )
+
+
 class _MultiScale10TFModelWrapper(nn.Module):
     """Opt-in Wave-11 10-TF + Intra-Session Trajectory + QuantMind Fusion wrapper.
 
@@ -1912,14 +2607,10 @@ class _MultiScale10TFModelWrapper(nn.Module):
         )
 
         d = int(hidden_dim)
-        if int(n_heads) > 0 and d % int(n_heads) == 0:
+        if int(n_heads) > 0 and d % int(n_heads) == 0 and (d // int(n_heads)) <= 256:
             eff_heads = int(n_heads)
-        elif d % 4 == 0:
-            eff_heads = 4
-        elif d % 2 == 0:
-            eff_heads = 2
         else:
-            eff_heads = 1
+            eff_heads = resolve_trainer_safe_head_count(d, max_head_dim=128)
 
         self.base_model = base_model
         self.hidden_dim = d
@@ -2396,7 +3087,11 @@ def build_super_champion_model(
     elif int(memory_heads) > 0 and d % int(memory_heads) == 0:
         n_heads = int(memory_heads)
     else:
-        n_heads = 4 if (d % 4 == 0) else 2
+        n_heads = resolve_trainer_safe_head_count(
+            d,
+            max_head_dim=128,
+            require_even_head_dim=(spec.kind == "f5"),
+        )
     eff_tabm_k = int(tabm_k) if int(tabm_k) > 0 else 8
     dims_d = dict(dims)
 
@@ -2589,7 +3284,7 @@ def build_super_champion_model(
                     mkw["n_routed_experts"] = max(2, int(num_experts) - 2)
             if spec.use_polar_head:
                 mkw["use_polar_alpha_head"] = True
-            if int(fixed_head_dim) > 0 or int(memory_heads) > 0:
+            if int(fixed_head_dim) > 0 or int(memory_heads) > 0 or d > 512:
                 mkw["n_attn_heads"] = n_heads
         model = build_family_model(spec.variant, market=base_mkt, family=spec.family, **mkw)
 
@@ -2645,7 +3340,7 @@ def build_super_champion_model(
             handles.append(model.register_forward_hook(_stage6_depth_post_hook))
 
     mm_cfg_ov = None
-    if int(fixed_head_dim) > 0 or int(memory_heads) > 0:
+    if int(fixed_head_dim) > 0 or int(memory_heads) > 0 or d > 512:
         from mars_titan.models.mmarrs.multimodal_frontier_sota import MultimodalFrontierConfig
 
         mm_cfg_ov = replace(
@@ -2959,12 +3654,14 @@ _PURE_CHECKPOINTABLE_CLASS_NAMES: frozenset[str] = frozenset(
         "_TabMSkipBranch",
         "SwiGLUFFN",
         "DiffInducedFactorCrossAttention",
+        "InducedFactorCrossAttention",
         "MultiHorizonGranularHead",
         "DendriticCompartmentLayer",
         "EvidentialPrecisionMultimodalFusion",
         "MissingnessAwareSetModalityFusion",
         "UnitaryFHRRPhaseBinder",
         "RMTSpilloverHypergraph",
+        "_Stage6DepthResidualAdapter",
     }
 )
 
@@ -3027,6 +3724,154 @@ def _enable_selective_submodule_checkpointing(model: nn.Module) -> int:
     return wrapped
 
 
+V15_HEAVY_CHECKPOINTABLE_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "V15Wave3ArchitectureSuite",
+        "V15Wave4LossAndTraceSuite",
+        "DualSSABridge",
+        "UnifiedHorizonHead",
+        "DatasetEraAdapter",
+        "V15IntraFamilyCoupling",
+        "SigmoidLossFreeFactorMoE",
+        "WhitenedOrthoAlphaHead",
+        "MultiScaleHolonicPhaseTower",
+        "MassiveQuantToolArsenal32",
+        "CausalSignalNoiseVIB",
+        "PrecisionWeightedToolConsensus",
+        "_Stage6DepthResidualAdapter",
+    }
+)
+
+_V15_CKPT_MUTABLE_BUFFER_TOKENS: tuple[str, ...] = (
+    "balance_bias",
+    "tool_prior_logits",
+    "_sparse_schedule_step",
+    "fault_bitmask",
+    "pebay_",
+    "consecutive_rollbacks",
+    "total_rollbacks",
+    "lr_backoff_scale",
+    "_trace",
+    "prior_bias",
+    "loto_updates",
+    "usage_ema",
+)
+
+
+def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
+    """Wrap heavy V15 organs & stateless leaf blocks with `0`-ULP non-reentrant checkpointing.
+
+    - Supports `V15Wave3ArchitectureSuite`, `V15Wave4LossAndTraceSuite`, `DualSSABridge`,
+      `UnifiedHorizonHead`, `DatasetEraAdapter`, `V15IntraFamilyCoupling`, and stateless V12/V13
+      blocks (`_PURE_CHECKPOINTABLE_CLASS_NAMES`) with kwargs/dataclass arguments.
+    - Preserves `0.000e+00` (`0`-ULP) forward, gradient, multi-step BPTT mutable buffer
+      (`fm8_balance_bias`, `fm8_tool_prior_logits`, `_sparse_schedule_step`, `trace_breaker.*`),
+      and `V15ZeroSyncTraceHub` counter parity while cutting saved-for-backward RAM by `> 50x`.
+    - Instance-bound via `types.MethodType` so `copy.deepcopy(model)` isolates cloned buffers.
+    """
+    from mars_titan.v15.tier_b.v15_observability_traces import (
+        get_active_v15_trace_hub,
+        v15_trace_hub_context,
+    )
+
+    wrapped = 0
+    _containers = (nn.ModuleList, nn.ModuleDict, nn.ParameterList, nn.ParameterDict)
+
+    def _wrap_v15_module(sub: nn.Module) -> None:
+        orig_inst_fwd = sub.__dict__.get("forward")
+        orig_cls_fwd = type(sub).forward
+        orig_unbound = (
+            getattr(orig_inst_fwd, "__func__", None) if orig_inst_fwd is not None else None
+        )
+
+        def _call_orig(target_self: nn.Module, *c_args: Any, **c_kwargs: Any) -> Any:
+            if orig_inst_fwd is None:
+                return orig_cls_fwd(target_self, *c_args, **c_kwargs)
+            if orig_unbound is not None:
+                return orig_unbound(target_self, *c_args, **c_kwargs)
+            return orig_inst_fwd(*c_args, **c_kwargs)
+
+        def _ckpt_method(_self: nn.Module, *args: Any, **kwargs: Any) -> Any:
+            if not (_self.training and torch.is_grad_enabled()):
+                return _call_orig(_self, *args, **kwargs)
+            mut_bufs: list[torch.Tensor] = [
+                buf
+                for b_name, buf in _self.named_buffers()
+                if any(tok in b_name for tok in _V15_CKPT_MUTABLE_BUFFER_TOKENS)
+            ]
+            pre_buf_snaps: list[torch.Tensor] = [b.detach().clone() for b in mut_bufs]
+            call_counter = [0]
+
+            def _body(*b_args: Any, **b_kwargs: Any) -> Any:
+                idx = call_counter[0]
+                call_counter[0] = idx + 1
+                if idx == 0:
+                    return _call_orig(_self, *b_args, **b_kwargs)
+                cur_buf_snaps = [b.detach().clone() for b in mut_bufs]
+                recomp_hub = get_active_v15_trace_hub()
+                cur_hub_snaps: list[tuple[torch.Tensor, torch.Tensor]] = []
+                if recomp_hub is not None:
+                    for h_key, h_val in vars(recomp_hub).items():
+                        if isinstance(h_val, torch.Tensor) and h_key != "_legal_fm8_lut_bool":
+                            cur_hub_snaps.append((h_val, h_val.detach().clone()))
+                with torch.no_grad():
+                    for b_ref, pre_snap in zip(mut_bufs, pre_buf_snaps, strict=True):
+                        b_ref.copy_(pre_snap)
+                try:
+                    with v15_trace_hub_context(None):
+                        return _call_orig(_self, *b_args, **b_kwargs)
+                finally:
+                    with torch.no_grad():
+                        for b_ref, cur_snap in zip(mut_bufs, cur_buf_snaps, strict=True):
+                            b_ref.copy_(cur_snap)
+                        for h_ref, h_snap in cur_hub_snaps:
+                            h_ref.copy_(h_snap)
+
+            return torch.utils.checkpoint.checkpoint(
+                _body,
+                *args,
+                use_reentrant=False,
+                preserve_rng_state=True,
+                **kwargs,
+            )
+
+        sub.__dict__["forward"] = types.MethodType(_ckpt_method, sub)
+        sub.__dict__["_v15_sel_act_ckpt_wrapped"] = True
+
+    def _visit(mod: nn.Module) -> None:
+        nonlocal wrapped
+        if isinstance(mod, _containers):
+            for child in mod.children():
+                _visit(child)
+            return
+        if bool(getattr(mod, "_v15_sel_act_ckpt_wrapped", False)):
+            return
+        cls_name = type(mod).__name__
+        if cls_name in V15_HEAVY_CHECKPOINTABLE_CLASS_NAMES:
+            _wrap_v15_module(mod)
+            wrapped += 1
+            return
+        n_buf = sum(1 for _ in mod.buffers(recurse=True))
+        n_hooks = len(mod._forward_hooks) + len(mod._forward_pre_hooks)
+        has_kids = any(True for _ in mod.children())
+        n_par = sum(p.numel() for p in mod.parameters(recurse=True))
+        if (
+            cls_name in _PURE_CHECKPOINTABLE_CLASS_NAMES
+            and n_buf == 0
+            and n_hooks == 0
+            and has_kids
+            and n_par >= 256
+        ):
+            _wrap_v15_module(mod)
+            wrapped += 1
+            return
+        for child in mod.children():
+            _visit(child)
+
+    _visit(model)
+    return wrapped
+
+
 def _forward_model(model: nn.Module, batch: dict[str, torch.Tensor], state: Any) -> dict[str, Any]:
     inner = _unwrap_base_model(model)
     if isinstance(inner, (MMARRSTitan, MarsTitanThreeMemoryV3, MarsTitanF5ApexAgentic)):
@@ -3077,6 +3922,64 @@ def _compute_liqw3(batch: Mapping[str, torch.Tensor]) -> torch.Tensor | None:
     return None
 
 
+def _fit_causal_platt_1d_fp64(
+    cal_pred: np.ndarray,
+    cal_y: np.ndarray,
+    *,
+    ridge_b: float = 1.0,
+) -> tuple[float, float, float, float]:
+    """Fit 1-D causal Platt calibration `P(Y > 0 | pred) = sigmoid(a + b * z)` on past data.
+
+    Eliminates EXP-BUG-04:
+      1. Zero future-session lookahead (standardization `(mu_c, sd_c)` and logistic map `(a, b)` are
+         fitted strictly on historical calibration/prefix rows).
+      2. Zero artificial `ECE ~ 0.19` miscalibration floor when `pred` has low/zero directional IC
+         (`b -> 0`, `a -> logit(P(Y > 0))` under L2-regularized damped Newton updates in FP64).
+    """
+    cp_raw = np.asarray(cal_pred, dtype=np.float64).reshape(-1)
+    cy_raw = np.asarray(cal_y, dtype=np.float64).reshape(-1)
+    n_m = min(cp_raw.size, cy_raw.size)
+    if n_m < 8:
+        return 0.0, 1.0, 0.0, 0.0
+    cp_sub = cp_raw[:n_m]
+    cy_sub = cy_raw[:n_m]
+    fin = np.isfinite(cp_sub) & np.isfinite(cy_sub)
+    if int(np.sum(fin)) < 8:
+        return 0.0, 1.0, 0.0, 0.0
+    cp = cp_sub[fin]
+    yu = (cy_sub[fin] > 0.0).astype(np.float64)
+    mu_c = float(np.mean(cp))
+    sd_raw = float(np.std(cp))
+    pi = float(np.clip(np.mean(yu), 1e-4, 1.0 - 1e-4))
+    a_val = math.log(pi / (1.0 - pi))
+    if sd_raw <= 1e-10:
+        return mu_c, 1.0, a_val, 0.0
+    z = np.clip((cp - mu_c) / sd_raw, -8.0, 8.0)
+    b_val = 0.0
+    n_f = float(z.size)
+    lam = max(float(ridge_b), 1e-6) / n_f
+    for _ in range(12):
+        logits = np.clip(a_val + b_val * z, -20.0, 20.0)
+        pr = 1.0 / (1.0 + np.exp(-logits))
+        diff = pr - yu
+        g_a = float(np.mean(diff))
+        g_b = float(np.mean(diff * z)) + lam * b_val
+        w = np.maximum(pr * (1.0 - pr), 1e-6)
+        h_aa = float(np.mean(w)) + 1e-8
+        h_ab = float(np.mean(w * z))
+        h_bb = float(np.mean(w * z * z)) + lam + 1e-8
+        det = h_aa * h_bb - h_ab * h_ab
+        if det <= 1e-14:
+            break
+        da = (h_bb * g_a - h_ab * g_b) / det
+        db = (-h_ab * g_a + h_aa * g_b) / det
+        a_val = float(np.clip(a_val - da, -8.0, 8.0))
+        b_val = float(np.clip(b_val - db, -8.0, 8.0))
+        if abs(da) + abs(db) < 1e-8:
+            break
+    return mu_c, sd_raw, a_val, b_val
+
+
 def _compute_phd_observability(
     *,
     y_all: np.ndarray,
@@ -3086,8 +3989,12 @@ def _compute_phd_observability(
     ics: Sequence[float],
     rep_six_dim: Mapping[str, Any] | None = None,
     periods_per_year: float = 252.0,
+    cal_pred_all: np.ndarray | None = None,
+    cal_y_all: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute PhD Maximum-Observability error, calibration, precision & Q1..Q5 metrics (#482)."""
+    from mars_titan.evaluation.granular_evaluator import compute_quantile_quadrature_weights
+
     y = np.asarray(y_all, dtype=np.float64)
     p = np.asarray(pred_all, dtype=np.float64)
     fin = np.isfinite(y) & np.isfinite(p)
@@ -3115,10 +4022,40 @@ def _compute_phd_observability(
     else:
         mz_alpha, mz_beta, pearson_ic, mz_r2 = 0.0, 0.0, 0.0, 0.0
 
-    # Directional probability calibration (sigmoid(z_pred) vs y > 0): Brier, NLL, ECE, MCE
-    p_sd = max(float(np.std(pf)), 1e-6)
-    z_p = np.clip((pf - float(np.mean(pf))) / p_sd, -8.0, 8.0)
-    prob_up = 1.0 / (1.0 + np.exp(-z_p))
+    # EXP-BUG-04: Strictly causal directional probability calibration (0.000e+00 future lookahead!):
+    # fit standardization & 1-D Platt map strictly on historical calibration split when provided,
+    # otherwise strictly on matured prior sessions [:lo] before each session [lo:hi].
+    if cal_pred_all is not None and cal_y_all is not None:
+        mu_c, sd_c, a_pl, b_pl = _fit_causal_platt_1d_fp64(cal_pred_all, cal_y_all)
+        z_p = np.clip((pf - mu_c) / max(sd_c, 1e-6), -8.0, 8.0)
+        prob_up = 1.0 / (1.0 + np.exp(-np.clip(a_pl + b_pl * z_p, -20.0, 20.0)))
+    else:
+        prob_full = np.full(len(p), 0.5, dtype=np.float64)
+        covered = np.zeros(len(p), dtype=bool)
+        for lo_raw, hi_raw in bounds_l:
+            lo_i = max(0, min(int(lo_raw), len(p)))
+            hi_i = max(lo_i, min(int(hi_raw), len(p)))
+            if hi_i <= lo_i:
+                continue
+            covered[lo_i:hi_i] = True
+            if lo_i >= 8:
+                mu_c, sd_c, a_pl, b_pl = _fit_causal_platt_1d_fp64(p[:lo_i], y[:lo_i])
+                p_seg = np.where(np.isfinite(p[lo_i:hi_i]), p[lo_i:hi_i], mu_c)
+                z_seg = np.clip((p_seg - mu_c) / max(sd_c, 1e-6), -8.0, 8.0)
+                prob_full[lo_i:hi_i] = 1.0 / (
+                    1.0 + np.exp(-np.clip(a_pl + b_pl * z_seg, -20.0, 20.0))
+                )
+        if not bool(np.all(covered)):
+            # Fallback for any uncovered rows using strictly preceding row prefix
+            for r_i in range(len(p)):
+                if not covered[r_i] and r_i >= 8:
+                    mu_c, sd_c, a_pl, b_pl = _fit_causal_platt_1d_fp64(p[:r_i], y[:r_i])
+                    pr_v = p[r_i] if math.isfinite(float(p[r_i])) else mu_c
+                    z_one = float(np.clip((pr_v - mu_c) / max(sd_c, 1e-6), -8.0, 8.0))
+                    prob_full[r_i] = 1.0 / (
+                        1.0 + math.exp(-max(-20.0, min(20.0, a_pl + b_pl * z_one)))
+                    )
+        prob_up = prob_full[fin]
     y_up = (yf > 0.0).astype(np.float64)
     brier_dir = float(np.mean((prob_up - y_up) ** 2))
     nll_dir = float(
@@ -3140,7 +4077,7 @@ def _compute_phd_observability(
             ece_acc += (float(cnt) / n_tot) * gap
             mce_val = max(mce_val, gap)
 
-    # Quantile pinball, coverage 80%/90% & sharpness
+    # Quantile pinball (EXP-BUG-03 quadrature & W4-BUG-10b raw finiteness), coverage & sharpness
     pinball_mean = float("nan")
     cov_80, cov_90, sharp_80, sharp_90 = (
         float("nan"),
@@ -3149,15 +4086,22 @@ def _compute_phd_observability(
         float("nan"),
     )
     if q_all is not None and q_all.ndim == 2 and q_all.shape[0] == len(y) and q_all.shape[1] == 9:
-        qf = np.asarray(q_all[fin], dtype=np.float64)
-        taus = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99], dtype=np.float64)
-        diff_q = yf[:, None] - qf
-        pb = np.maximum(taus[None, :] * diff_q, (taus[None, :] - 1.0) * diff_q)
-        pinball_mean = float(np.mean(pb))
-        cov_80 = float(np.mean((yf >= qf[:, 2]) & (yf <= qf[:, 6])))
-        cov_90 = float(np.mean((yf >= qf[:, 1]) & (yf <= qf[:, 7])))
-        sharp_80 = float(np.mean(np.maximum(qf[:, 6] - qf[:, 2], 0.0)) * 1e4)
-        sharp_90 = float(np.mean(np.maximum(qf[:, 7] - qf[:, 1], 0.0)) * 1e4)
+        qf_raw = np.asarray(q_all[fin], dtype=np.float64)
+        q_row_ok = np.isfinite(qf_raw).all(axis=-1)
+        if bool(np.any(q_row_ok)):
+            qf = qf_raw[q_row_ok]
+            yf_q = yf[q_row_ok]
+            taus = np.array(
+                [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99], dtype=np.float64
+            )
+            w_q = compute_quantile_quadrature_weights(taus)
+            diff_q = yf_q[:, None] - qf
+            pb = np.maximum(taus[None, :] * diff_q, (taus[None, :] - 1.0) * diff_q)
+            pinball_mean = float(np.mean(pb @ w_q))
+            cov_80 = float(np.mean((yf_q >= qf[:, 2]) & (yf_q <= qf[:, 6])))
+            cov_90 = float(np.mean((yf_q >= qf[:, 1]) & (yf_q <= qf[:, 7])))
+            sharp_80 = float(np.mean(np.maximum(qf[:, 6] - qf[:, 2], 0.0)) * 1e4)
+            sharp_90 = float(np.mean(np.maximum(qf[:, 7] - qf[:, 1], 0.0)) * 1e4)
 
     # Session-averaged Q1..Q5 quintile returns, D10-D1, directional hit-rate, Top/Bot Q precision
     q_buckets: list[list[float]] = [[] for _ in range(5)]
@@ -3292,8 +4236,13 @@ def _eval_split_and_collect_arrays(
     collect_arrays: bool,
     preloaded_dev: Sequence[dict[str, torch.Tensor]] | None = None,
     wave7_dz_mod: nn.Module | None = None,
+    cal_pred_for_phd: np.ndarray | None = None,
+    cal_y_for_phd: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    from mars_titan.evaluation.granular_evaluator import evaluate_granular_six_dimensions
+    from mars_titan.evaluation.granular_evaluator import (
+        compute_quantile_quadrature_weights,
+        evaluate_granular_six_dimensions,
+    )
     from mars_titan.models.mmarrs.full_history_train import (
         _safe_session_rank_ic,
         reset_episodic_buffers,
@@ -3333,9 +4282,11 @@ def _eval_split_and_collect_arrays(
     bounds_l: list[tuple[int, int]] = []
     offset = 0
     nan_count_t = torch.zeros((), device=dev, dtype=torch.int64)
-    q_pinball_sum = 0.0
-    q_pinball_cnt = 0
+    q_nonfinite_rows_t = torch.zeros((), device=dev, dtype=torch.int64)
+    q_crps_row_sum = 0.0
+    q_crps_row_cnt = 0
     taus_9 = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99], dtype=np.float64)
+    w_q_9 = compute_quantile_quadrature_weights(taus_9)
     z9_fallback = np.array(
         [-2.33, -1.64, -1.28, -0.67, 0.0, 0.67, 1.28, 1.64, 2.33],
         dtype=np.float32,
@@ -3428,19 +4379,38 @@ def _eval_split_and_collect_arrays(
             q_t_raw = out.get("quantiles")
             q_np_cached: np.ndarray | None = None
             if isinstance(q_t_raw, torch.Tensor):
-                qf_val = torch.nan_to_num(q_t_raw.detach().float(), nan=0.0)
-                q_h0_val = qf_val[:, 0, :] if qf_val.ndim == 3 else qf_val
-                if int(q_h0_val.shape[-1]) == 9:
-                    q_np_cached = q_h0_val.cpu().numpy().astype(np.float32)
-                    q_np_v = q_np_cached.astype(np.float64)
+                # W4-BUG-10b: inspect raw quantiles BEFORE any nan_to_num so +inf/-inf/NaN
+                # never turn into +3.4028e38 or 0.0 and corrupt validation/eval CRPS!
+                qf_raw = q_t_raw.detach().float()
+                q_h0_raw = qf_raw[:, 0, :] if qf_raw.ndim == 3 else qf_raw
+                if (
+                    q_h0_raw.ndim == 2
+                    and int(q_h0_raw.shape[0]) == n_i
+                    and int(q_h0_raw.shape[-1]) == 9
+                ):
+                    tv_dev_q = torch.as_tensor(tv_np, device=q_h0_raw.device, dtype=torch.bool)
+                    q_nf_mask = (~torch.isfinite(q_h0_raw)) & tv_dev_q.unsqueeze(-1)
+                    nan_count_t = nan_count_t + q_nf_mask.sum()
+                    q_nonfinite_rows_t = q_nonfinite_rows_t + q_nf_mask.any(dim=-1).sum()
+                    q_np_raw32 = q_h0_raw.cpu().numpy().astype(np.float32)
+                    q_np_v = q_np_raw32.astype(np.float64)
                     fin_q = tv_np & np.isfinite(y_np) & np.isfinite(q_np_v).all(axis=-1)
                     if np.any(fin_q):
                         diff_q = y_np[fin_q].astype(np.float64)[:, None] - q_np_v[fin_q]
                         pb_v = np.maximum(
                             taus_9[None, :] * diff_q, (taus_9[None, :] - 1.0) * diff_q
                         )
-                        q_pinball_sum += float(2.0 * np.mean(pb_v))
-                        q_pinball_cnt += 1
+                        # EXP-BUG-03: exact non-uniform trapezoidal quadrature + row-weighted sum
+                        row_crps_v = 2.0 * (pb_v @ w_q_9)
+                        q_crps_row_sum += float(np.sum(row_crps_v))
+                        q_crps_row_cnt += int(row_crps_v.size)
+                    # Keep active target_valid rows raw (fail-closed on non-finite .npz export)
+                    # while zero-cleaning inactive PAD/unmatured rows.
+                    q_np_cached = np.where(
+                        tv_np[:, None],
+                        q_np_raw32,
+                        np.nan_to_num(q_np_raw32, nan=0.0, posinf=0.0, neginf=0.0),
+                    ).astype(np.float32)
 
             if full_six_dim or collect_arrays:
                 vol_np = s_cpu["realized_vol"].numpy().astype(np.float32)
@@ -3576,6 +4546,7 @@ def _eval_split_and_collect_arrays(
         return float(np.mean(fin)) if fin.size > 0 else None
 
     nan_count = int(nan_count_t.item())
+    q_nonfinite_rows = int(q_nonfinite_rows_t.item())
     pred_all = np.concatenate(preds_l) if preds_l else np.zeros(0, dtype=np.float32)
     y_all = np.concatenate(y_l) if y_l else np.zeros(0, dtype=np.float32)
     tv_all = np.concatenate(tv_l) if tv_l else np.zeros(0, dtype=bool)
@@ -3596,8 +4567,9 @@ def _eval_split_and_collect_arrays(
     result: dict[str, Any] = dict(
         rank_ic=ic_m,
         icir=ic_m / max(ic_sd, 1e-8),
-        crps=(q_pinball_sum / float(q_pinball_cnt)) if q_pinball_cnt > 0 else float("nan"),
+        crps=(q_crps_row_sum / float(q_crps_row_cnt)) if q_crps_row_cnt > 0 else float("nan"),
         nan_count=nan_count,
+        quantile_nonfinite_rows=q_nonfinite_rows,
         mean_gross_exposure=mean_gross,
         min_gross_exposure=min_gross,
         interloop_mean_depth=_drain_finite_mean(il_depth_t),
@@ -3733,6 +4705,8 @@ def _eval_split_and_collect_arrays(
                     ics=ics,
                     rep_six_dim=rep,
                     periods_per_year=eff_ppy,
+                    cal_pred_all=cal_pred_for_phd,
+                    cal_y_all=cal_y_for_phd,
                 ),
             )
     return result
@@ -4132,7 +5106,7 @@ def _run_causal_jepa_pretraining(
         )
 
     d = int(hidden_dim)
-    n_heads = 4 if (d % 4 == 0) else 2
+    n_heads = resolve_trainer_safe_head_count(d, max_head_dim=128)
     n_landmarks = min(16, max(4, d // 4))
     jepa = CrossSectionalJEPAPretrainer(
         modality_dims=mod_dims,
@@ -4320,6 +5294,36 @@ def resolve_cuda_memory_fraction(
     return None
 
 
+def _parse_cuda_device_index(device_str: str) -> int | None:
+    """Parse CUDA device index (`'cuda'` -> `0`, `'cuda:2'` -> `2`, `'cpu'` -> `None`)."""
+    if not isinstance(device_str, str):
+        raise TypeError(f"device must be str, got {type(device_str).__name__}")
+    dev_norm = device_str.strip().lower()
+    if not dev_norm.startswith("cuda"):
+        return None
+    if ":" not in dev_norm:
+        return 0
+    suffix = dev_norm.split(":", 1)[1].strip()
+    if not suffix:
+        return 0
+    idx = int(suffix)
+    if idx < 0:
+        raise ValueError(f"CUDA device index must be >= 0, got {device_str!r}")
+    return idx
+
+
+def _validate_max_unified_mem_gib(value: float) -> float:
+    """Validate `--max-unified-mem-gib` fail-closed (`> 0.0`, finite, non-bool)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise ValueError(f"max_unified_mem_gib must be finite > 0.0; got {value!r}")
+    return float(value)
+
+
 def resolve_gradient_checkpointing(
     gradient_checkpointing: bool | None,
     *,
@@ -4344,6 +5348,164 @@ def resolve_gradient_checkpointing(
         and str(market).strip().upper() == "US"
         and int(hidden_dim) >= 256
     )
+
+
+def resolve_selective_activation_checkpointing(
+    mode: str | bool | None = "auto",
+    *,
+    hardware_target: str = "cpu",
+    market: str = "US",
+    hidden_dim: int = 128,
+    n_assets_peak: int = 0,
+    gradient_checkpointing: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve V15 selective activation checkpointing (`'auto'`, `'on'`, `'off'`).
+
+    - `'on'` / `True`: unconditionally enabled.
+    - `'off'` / `False`: unconditionally disabled.
+    - `'auto'` / `None`: respects explicit `gradient_checkpointing=False` opt-out; otherwise
+      enables on large widths (`hidden_dim >= 512`), large universes (`n_assets_peak >= 2048`),
+      explicit `gradient_checkpointing=True`, or `sm_121` US `D >= 256`.
+    """
+    if isinstance(mode, bool):
+        return mode
+    env_map = os.environ if env is None else env
+    if mode is None:
+        tok = "auto"
+    elif isinstance(mode, str):
+        tok = mode.strip().lower()
+    else:
+        raise ValueError(
+            f"Invalid selective_activation_checkpointing={mode!r}; expected 'auto', 'on', or 'off'"
+        )
+    if tok in ("on", "true", "1", "yes"):
+        return True
+    if tok in ("off", "false", "0", "no"):
+        return False
+    if tok != "auto":
+        raise ValueError(
+            f"Invalid selective_activation_checkpointing={mode!r}; expected 'auto', 'on', or 'off'"
+        )
+    raw_env_orig = str(env_map.get("MARS_TITAN_SELECTIVE_ACTIVATION_CHECKPOINTING", "")).strip()
+    raw_env = raw_env_orig.lower()
+    if raw_env:
+        if raw_env in ("on", "true", "1", "yes"):
+            return True
+        if raw_env in ("off", "false", "0", "no"):
+            return False
+        if raw_env != "auto":
+            raise ValueError(
+                "Invalid MARS_TITAN_SELECTIVE_ACTIVATION_CHECKPOINTING="
+                f"{raw_env_orig!r}; expected 'auto', 'on', or 'off'"
+            )
+    if gradient_checkpointing is False:
+        return False
+    if gradient_checkpointing is True:
+        return True
+    if int(hidden_dim) >= 512 or int(n_assets_peak) >= 2048:
+        return True
+    return resolve_gradient_checkpointing(
+        None,
+        hardware_target=hardware_target,
+        market=market,
+        hidden_dim=int(hidden_dim),
+        env=env_map,
+    )
+
+
+def _is_selective_activation_checkpointing_explicit_off(
+    mode: str | bool | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when selective checkpointing is explicitly opted out via arg or env."""
+    if isinstance(mode, bool):
+        return not mode
+    if isinstance(mode, str):
+        tok = mode.strip().lower()
+        if tok in ("off", "false", "0", "no"):
+            return True
+        if tok in ("on", "true", "1", "yes"):
+            return False
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get("MARS_TITAN_SELECTIVE_ACTIVATION_CHECKPOINTING", "")).strip().lower()
+    return raw_env in ("off", "false", "0", "no")
+
+
+def _validate_trainer_wsd_bema_args(
+    *,
+    use_wsd_bema_tail: bool,
+    bema_rho: float,
+    bema_kappa: float,
+    bema_eta: float,
+    bema_lag_scale: float,
+    wsd_warmup_frac: float,
+    wsd_cooldown_frac: float,
+    mup_base_width: int = 0,
+) -> None:
+    """Fail-closed validation of WSD + Cooldown-Reset Lazy BEMA & `mup_base_width` trainer args."""
+    if type(use_wsd_bema_tail) is not bool:
+        raise TypeError(
+            f"use_wsd_bema_tail must be strict bool, got {type(use_wsd_bema_tail).__name__}"
+        )
+    if (
+        isinstance(bema_rho, bool)
+        or not isinstance(bema_rho, int | float)
+        or not math.isfinite(float(bema_rho))
+        or float(bema_rho) <= 0.0
+    ):
+        raise ValueError(f"bema_rho must be a finite float > 0.0; got {bema_rho!r}")
+    if (
+        isinstance(bema_kappa, bool)
+        or not isinstance(bema_kappa, int | float)
+        or not math.isfinite(float(bema_kappa))
+        or not (0.0 < float(bema_kappa) <= 1.0)
+    ):
+        raise ValueError(f"bema_kappa must be a finite float in (0.0, 1.0]; got {bema_kappa!r}")
+    if (
+        isinstance(bema_eta, bool)
+        or not isinstance(bema_eta, int | float)
+        or not math.isfinite(float(bema_eta))
+        or not (0.0 < float(bema_eta) <= 1.0)
+    ):
+        raise ValueError(f"bema_eta must be a finite float in (0.0, 1.0]; got {bema_eta!r}")
+    if (
+        isinstance(bema_lag_scale, bool)
+        or not isinstance(bema_lag_scale, int | float)
+        or not math.isfinite(float(bema_lag_scale))
+        or float(bema_lag_scale) < 0.0
+    ):
+        raise ValueError(f"bema_lag_scale must be a finite float >= 0.0; got {bema_lag_scale!r}")
+    if (
+        isinstance(wsd_warmup_frac, bool)
+        or not isinstance(wsd_warmup_frac, int | float)
+        or not math.isfinite(float(wsd_warmup_frac))
+        or not (0.0 <= float(wsd_warmup_frac) < 1.0)
+    ):
+        raise ValueError(
+            f"wsd_warmup_frac must be a finite float in [0.0, 1.0); got {wsd_warmup_frac!r}"
+        )
+    if (
+        isinstance(wsd_cooldown_frac, bool)
+        or not isinstance(wsd_cooldown_frac, int | float)
+        or not math.isfinite(float(wsd_cooldown_frac))
+        or not (0.0 <= float(wsd_cooldown_frac) <= 1.0)
+    ):
+        raise ValueError(
+            f"wsd_cooldown_frac must be a finite float in [0.0, 1.0]; got {wsd_cooldown_frac!r}"
+        )
+    if float(wsd_warmup_frac) + float(wsd_cooldown_frac) > 1.0:
+        raise ValueError(
+            "warmup_frac + cooldown_frac must be <= 1.0; "
+            f"got {float(wsd_warmup_frac)} + {float(wsd_cooldown_frac)}"
+        )
+    if (
+        isinstance(mup_base_width, bool)
+        or not isinstance(mup_base_width, int)
+        or mup_base_width < 0
+    ):
+        raise ValueError(f"mup_base_width must be exact int >= 0; got {mup_base_width!r}")
 
 
 _F4_AGC_EXCLUDE_ATTRS: tuple[str, ...] = (
@@ -4383,6 +5545,13 @@ _STEP_MUTABLE_BUFFER_TOKENS: tuple[str, ...] = (
     "running_mean",
     "running_var",
     "num_batches_tracked",
+    "tool_prior_logits",
+    "_sparse_schedule_step",
+    "fault_bitmask",
+    "pebay_",
+    "consecutive_rollbacks",
+    "total_rollbacks",
+    "lr_backoff_scale",
 )
 
 
@@ -4485,7 +5654,8 @@ def _is_step_mutable_buffer(buf_name: str) -> bool:
     return any(tok in buf_name for tok in _STEP_MUTABLE_BUFFER_TOKENS)
 
 
-_ASSET_ID_SENTINEL: int = (1 << 62) - 1
+# CX-06: Separate sentinel (1 << 62) strictly above MAX_VALID_ASSET_UID = (1 << 62) - 1
+_ASSET_ID_SENTINEL: int = 1 << 62
 
 
 def _where_tree_step_gated(
@@ -4524,7 +5694,7 @@ def _where_tree_step_gated(
                 return torch.where(cond, safe_new, old_t)
             # Variable asset-count carry rollback (`N_prev != N_cur`):
             # - Suffix-sentinel banks (`NeuromodulatedTitansMemory`, `C4-LEARN-P1-4`): SUFFIX-pad
-            #   with `_ASSET_ID_SENTINEL = (1<<62)-1` for `asset_ids` and `0` at `[n:]` for bank
+            #   with `_ASSET_ID_SENTINEL = 1<<62` for `asset_ids` and `0` at `[n:]` for bank
             #   rows so ascending real IDs stay strictly `>= 0` and unique (zero phantom `-1`s!).
             # - Legacy 3MEM (`B_fast`/`B_med`/`B_slow`) and 1D `w_prev_ids`: PREFIX-pad with `-1`.
             if (
@@ -5160,6 +6330,7 @@ def run_super_champion_trial(
     completedp_depth_alpha: float = 1.0,
     gradient_checkpointing: bool | None = None,
     cuda_memory_fraction: float = 0.0,
+    max_unified_mem_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
     interloop_k: int | None = None,
     noise_deadzone_w: float | None = None,
     w_crps: float | None = None,
@@ -5174,17 +6345,33 @@ def run_super_champion_trial(
     v15_native_mode: bool = False,
     v15_denoise_v2: bool = False,
     v15_wave3_arch: bool = False,
+    v15_trace_observability: bool = False,
+    v15_trace_flush_every: int = 16,
     optimizer_mode: Literal["legacy", "muon_fp32_cwd"] = "legacy",
     loss_balancer_mode: Literal["static", "famo"] = "static",
     dfl_pcgrad_kappa: float = 0.0,
     tail_clamp_mode: Literal["legacy_050", "horizon_aware"] = "legacy_050",
     fixed_head_dim: int = 0,
+    selective_activation_checkpointing: str | bool | None = "auto",
+    use_wsd_bema_tail: bool = False,
+    bema_rho: float = 1.0,
+    bema_kappa: float = 0.5,
+    bema_eta: float = 0.5,
+    bema_lag_scale: float = 1.0,
+    wsd_warmup_frac: float = 0.05,
+    wsd_cooldown_frac: float = 0.20,
+    mup_base_width: int = 0,
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if type(v15_denoise_v2) is not bool:
         raise TypeError(f"v15_denoise_v2 must be strict bool, got {type(v15_denoise_v2).__name__}")
     if type(v15_wave3_arch) is not bool:
         raise TypeError(f"v15_wave3_arch must be strict bool, got {type(v15_wave3_arch).__name__}")
+    if type(v15_trace_observability) is not bool:
+        raise TypeError(
+            f"v15_trace_observability must be strict bool, "
+            f"got {type(v15_trace_observability).__name__}"
+        )
     if optimizer_mode not in ("legacy", "muon_fp32_cwd"):
         raise ValueError(
             f"Invalid optimizer_mode={optimizer_mode!r}; expected 'legacy' or 'muon_fp32_cwd'"
@@ -5203,6 +6390,23 @@ def run_super_champion_trial(
         or float(dfl_pcgrad_kappa) < 0.0
     ):
         raise ValueError(f"dfl_pcgrad_kappa must be finite >= 0.0; got {dfl_pcgrad_kappa!r}")
+    if (
+        isinstance(max_unified_mem_gib, bool)
+        or not isinstance(max_unified_mem_gib, int | float)
+        or not math.isfinite(float(max_unified_mem_gib))
+        or float(max_unified_mem_gib) <= 0.0
+    ):
+        raise ValueError(f"max_unified_mem_gib must be finite > 0.0; got {max_unified_mem_gib!r}")
+    _validate_trainer_wsd_bema_args(
+        use_wsd_bema_tail=use_wsd_bema_tail,
+        bema_rho=bema_rho,
+        bema_kappa=bema_kappa,
+        bema_eta=bema_eta,
+        bema_lag_scale=bema_lag_scale,
+        wsd_warmup_frac=wsd_warmup_frac,
+        wsd_cooldown_frac=wsd_cooldown_frac,
+        mup_base_width=mup_base_width,
+    )
     if not (HARD_GROSS_FLOOR_MIN <= float(gross_floor) <= 1.0):
         raise ValueError(
             f"Anti-cash-hiding violation: gross_floor={gross_floor} must be in "
@@ -5255,6 +6459,21 @@ def run_super_champion_trial(
         hardware_target=bw_profile.target,
         market=market,
         hidden_dim=int(hidden_dim),
+    )
+    _peak_asset_candidates = [
+        int(splits.get("n_assets", 0) or 0),
+        int(splits.get("continuous_century_max_active_assets", 0) or 0),
+    ]
+    for _s_probe in tuple(splits.get("train", ()) or ())[:8]:
+        if isinstance(_s_probe, Mapping) and isinstance(_s_probe.get("prices"), torch.Tensor):
+            _peak_asset_candidates.append(int(_s_probe["prices"].shape[0]))
+    eff_sel_act_ckpt = resolve_selective_activation_checkpointing(
+        selective_activation_checkpointing,
+        hardware_target=bw_profile.target,
+        market=market,
+        hidden_dim=int(hidden_dim),
+        n_assets_peak=max(_peak_asset_candidates),
+        gradient_checkpointing=gradient_checkpointing,
     )
     eff_cuda_mem_frac = resolve_cuda_memory_fraction(
         cuda_memory_fraction,
@@ -5318,10 +6537,22 @@ def run_super_champion_trial(
     dev = torch.device(device_str if use_cuda else "cpu")
     is_cuda = dev.type == "cuda"
 
-    bw_applied = apply_blackwell_fp32_profile(bw_profile, apply_env=True, device=dev)
-    if is_cuda and eff_cuda_mem_frac is not None:
+    bw_applied = apply_blackwell_fp32_profile(
+        bw_profile,
+        apply_env=True,
+        device=dev,
+        max_total_system_gib=float(max_unified_mem_gib),
+        enforce_vram_cap=False,
+    )
+    if is_cuda:
         dev_idx = 0 if dev.index is None else int(dev.index)
-        torch.cuda.set_per_process_memory_fraction(eff_cuda_mem_frac, dev_idx)
+        unified_cap_rep = enforce_unified_memory_hard_cap(
+            device=dev_idx,
+            max_total_system_gib=float(max_unified_mem_gib),
+            requested_fraction=eff_cuda_mem_frac,
+        )
+        if unified_cap_rep.get("effective_fraction") is not None:
+            eff_cuda_mem_frac = float(unified_cap_rep["effective_fraction"])
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
 
@@ -5369,6 +6600,17 @@ def run_super_champion_trial(
         else str(crypto_pretrain_checkpoint).strip()
     )
     run_completedp = False if eff_innov_off else bool(enable_completedp)
+    if (
+        bool(use_wsd_bema_tail)
+        and optimizer_mode != "muon_fp32_cwd"
+        and (run_completedp or bool(spec.use_cautious_ortho))
+    ):
+        raise ValueError(
+            "use_wsd_bema_tail=True requires ScheduleFreeMuonOptimizer "
+            f"(got optimizer_mode={optimizer_mode!r}, run_completedp={run_completedp}, "
+            f"use_cautious_ortho={bool(spec.use_cautious_ortho)} on champion_id={champion_id!r}); "
+            "set optimizer_mode='muon_fp32_cwd' or disable enable_completedp/use_cautious_ortho"
+        )
 
     rid_obj: dict[str, Any] = dict(
         champion_id=champion_id,
@@ -5448,6 +6690,14 @@ def run_super_champion_trial(
         fixed_head_dim=int(fixed_head_dim),
         v15_denoise_v2=bool(v15_denoise_v2),
         v15_wave3_arch=bool(v15_wave3_arch),
+        use_wsd_bema_tail=bool(use_wsd_bema_tail),
+        bema_rho=float(bema_rho),
+        bema_kappa=float(bema_kappa),
+        bema_eta=float(bema_eta),
+        bema_lag_scale=float(bema_lag_scale),
+        wsd_warmup_frac=float(wsd_warmup_frac),
+        wsd_cooldown_frac=float(wsd_cooldown_frac),
+        mup_base_width=int(mup_base_width),
     )
     rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
     rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -5524,6 +6774,10 @@ def run_super_champion_trial(
         wave3_arch_enabled=bool(v15_wave3_arch),
         wave3_arch_applied=False,
         wave3_arch_invoked_steps=0,
+        uhh_proper_loss_steps=0,
+        raw_total_loss_fp64=None,
+        trace_observability_enabled=bool(v15_trace_observability),
+        trace_hub_summary=None,
     )
     if v15_native_mode:
         model._v15_native_bundle = v15_bundle  # type: ignore[attr-defined]
@@ -5593,12 +6847,18 @@ def run_super_champion_trial(
             f"isolated_heads={_crypto_tel['skipped_head_or_scaler_keys']}",
             flush=True,
         )
+    _sel_explicit_off = _is_selective_activation_checkpointing_explicit_off(
+        selective_activation_checkpointing
+    )
+    run_any_ckpt = (
+        bool(gradient_checkpointing) if _sel_explicit_off else (eff_sel_act_ckpt or eff_grad_ckpt)
+    )
     grad_ckpt_blocks = 0
-    if eff_grad_ckpt:
+    if run_any_ckpt:
         for _mod_c in model.modules():
             if hasattr(_mod_c, "use_gradient_checkpointing"):
                 _mod_c.use_gradient_checkpointing = True
-        grad_ckpt_blocks = _enable_selective_submodule_checkpointing(model)
+        grad_ckpt_blocks = enable_v15_selective_activation_checkpointing(model)
     neg_aux = None
     if run_neg_aware:
         from mars_titan.models.mmarrs.negative_aware_learning_sota import (
@@ -5672,41 +6932,54 @@ def run_super_champion_trial(
         total_steps = max(1, int(epochs) * steps_per_epoch)
         sf_wu = max(1, int(round(0.05 * total_steps)))
 
+    eff_mup_base_width = (
+        int(mup_base_width)
+        if int(mup_base_width) > 0
+        else (
+            V15_CANONICAL_MUP_BASE_WIDTH
+            if (v15_native_mode or optimizer_mode == "muon_fp32_cwd")
+            else 128
+        )
+    )
+    eff_wsd_total_steps: int | None = (
+        max(1, int(epochs) * steps_per_epoch)
+        if (bool(use_wsd_bema_tail) and not use_adaptive)
+        else None
+    )
+    eff_sf_wu_wsd = 0 if (bool(use_wsd_bema_tail) and eff_wsd_total_steps is not None) else sf_wu
+
     no_wd_roles = ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
     opt: torch.optim.Optimizer
     if optimizer_mode == "muon_fp32_cwd":
-        raw_groups = apply_mup_init_and_param_groups(
+        eff_depth_mu = (
+            max(2, int(backbone_layers))
+            if (run_completedp and int(backbone_layers) > 0)
+            else (max(2, int(spec.max_loops)) if run_completedp else 2)
+        )
+        dur_ratio_mu = max(1.0, float(len(train_s)) / 500.0) if run_completedp else 1.0
+        alpha_mu = float(completedp_depth_alpha) if run_completedp else 1.0
+        opt = build_mup_modular_duality_muon_optimizer(
             model,
-            base_width=128,
+            base_width=eff_mup_base_width,
             width=int(hidden_dim),
             base_lr=float(spec.base_lr),
             weight_decay=float(spec.weight_decay),
-            apply_init=True,
-            reinit_weights=False,
-            geometry_strict_mup=bool(v15_native_mode),
-            scale_invariant_readout=bool(v15_native_mode),
-            ortho_init_f2_readback=bool(v15_native_mode and spec.family == "holographic_brain"),
-        )
-        for g in raw_groups:
-            if g.get("mup_role") in ("router_decay", "router_no_decay"):
-                g["lr"] = float(g["lr"]) / 3.0
-            if g.get("mup_role") in no_wd_roles:
-                g["weight_decay"] = 0.0
-        muon_groups = [dict(g, use_muon=(g.get("mup_role") == "hidden_2d")) for g in raw_groups]
-        opt = ScheduleFreeMuonOptimizer(
-            muon_groups,
-            lr=float(spec.base_lr),
-            betas=(0.9, 0.95),
-            eps=1e-10,
-            weight_decay=float(spec.weight_decay),
             warmup_steps=sf_wu,
-            router_lr_scale=None,
-            auto_classify_tensors=False,
-            muon_momentum=0.95,
-            use_polar_express=True,
-            nesterov_muon=True,
-            cautious_weight_decay=True,
-            use_bf16_ns=False,
+            v15_native_mode=bool(v15_native_mode),
+            family=str(spec.family),
+            base_depth=2,
+            depth=eff_depth_mu,
+            depth_alpha=alpha_mu,
+            batch_ratio=1.0,
+            duration_ratio=dur_ratio_mu,
+            use_wsd_bema_tail=bool(use_wsd_bema_tail),
+            bema_rho=float(bema_rho),
+            bema_kappa=float(bema_kappa),
+            bema_eta=float(bema_eta),
+            bema_lag_scale=float(bema_lag_scale),
+            wsd_total_steps=eff_wsd_total_steps,
+            wsd_warmup_frac=float(wsd_warmup_frac),
+            wsd_cooldown_frac=float(wsd_cooldown_frac),
         )
     elif run_completedp:
         from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (
@@ -5721,7 +6994,7 @@ def run_super_champion_trial(
         dur_ratio = max(1.0, float(len(train_s)) / 500.0)
         opt = ForeachCautiousOrthoAdamW.from_mup(
             model,
-            base_width=128,
+            base_width=eff_mup_base_width,
             width=int(hidden_dim),
             base_lr=float(spec.base_lr),
             weight_decay=float(spec.weight_decay),
@@ -5749,7 +7022,7 @@ def run_super_champion_trial(
         # out readout/router/embedding 2D tensors (fixes 20/40 mis-projected params!)
         opt = CautiousOrthoGradOptimizerWrapper.from_mup(
             model,
-            base_width=128,
+            base_width=eff_mup_base_width,
             width=int(hidden_dim),
             base_lr=float(spec.base_lr),
             weight_decay=float(spec.weight_decay),
@@ -5772,7 +7045,7 @@ def run_super_champion_trial(
     else:
         raw_groups = apply_mup_init_and_param_groups(
             model,
-            base_width=128,
+            base_width=eff_mup_base_width,
             width=int(hidden_dim),
             base_lr=float(spec.base_lr),
             weight_decay=float(spec.weight_decay),
@@ -5783,6 +7056,8 @@ def run_super_champion_trial(
             ortho_init_f2_readback=bool(v15_native_mode and spec.family == "holographic_brain"),
         )
         for g in raw_groups:
+            if eff_sf_wu_wsd == 0 and eff_wsd_total_steps is not None and "warmup_steps" in g:
+                g["warmup_steps"] = 0
             if g.get("mup_role") in ("router_decay", "router_no_decay"):
                 g["lr"] = float(g["lr"]) / 3.0
             if g.get("mup_role") in no_wd_roles:
@@ -5794,9 +7069,17 @@ def run_super_champion_trial(
             betas=(0.9, 0.95),
             eps=1e-10,
             weight_decay=float(spec.weight_decay),
-            warmup_steps=sf_wu,
+            warmup_steps=eff_sf_wu_wsd,
             router_lr_scale=None,
             auto_classify_tensors=False,
+            use_wsd_bema_tail=bool(use_wsd_bema_tail),
+            bema_rho=float(bema_rho),
+            bema_kappa=float(bema_kappa),
+            bema_eta=float(bema_eta),
+            bema_lag_scale=float(bema_lag_scale),
+            wsd_total_steps=eff_wsd_total_steps,
+            wsd_warmup_frac=float(wsd_warmup_frac),
+            wsd_cooldown_frac=float(wsd_cooldown_frac),
         )
 
     asam = (
@@ -5844,6 +7127,14 @@ def run_super_champion_trial(
 
             pcgrad_project_fn = pcgrad_h_space_project
     chunk_famo_holder: list[torch.Tensor | None] = [None]
+    chunk_raw_loss_holder: list[torch.Tensor | None] = [None]
+    uhh_loss_fn: Any | None = None
+    uhh_err_flag_buf: torch.Tensor | None = None
+    if v15_native_mode:
+        from mars_titan.v15.families.unified_horizon_head import compute_unified_horizon_loss
+
+        uhh_loss_fn = compute_unified_horizon_loss
+        uhh_err_flag_buf = torch.zeros((), device=dev, dtype=torch.int32)
     use_tail_mono = ("W6_tail_mono_loss" in w6a_sorted) or (spec.kind == "f5")
     tail_mono_fn = (
         TailMonotonicRankLoss(min_std_gate=1e-3 if v15_native_mode else 0.0).to(dev)
@@ -5988,6 +7279,7 @@ def run_super_champion_trial(
         pa_u_cur = pa_u_init
         pa_ids_cur = pa_ids_init
         tot_loss: torch.Tensor | None = None
+        raw_tot_loss_f64 = torch.zeros((), device=dev, dtype=torch.float64)
         ic_sum_t = torch.zeros((), device=dev, dtype=torch.float32)
         ic_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
         er_sum_t = torch.zeros((), device=dev, dtype=torch.float32)
@@ -6033,6 +7325,92 @@ def run_super_champion_trial(
 
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 aux = _collect_aux_losses(o_step, mod, y_train, horizon_mask=b_step["horizon_mask"])
+                # CE-5a: Wire strictly proper UnifiedHorizonHead loss (CRPS_mix + Pinball +
+                # Telescoping + RuinBCE + RuinRecovery + AbstainBCE) into training step so
+                # UnifiedHorizonHead (including ruin_head & abstain_head) receives live gradient!
+                uhh_step_out = o_step.get("v15_unified_horizon_out")
+                if (
+                    uhh_loss_fn is not None
+                    and uhh_step_out is not None
+                    and hasattr(uhh_step_out, "quantiles_log")
+                    and isinstance(uhh_step_out.quantiles_log, torch.Tensor)
+                    and uhh_step_out.quantiles_log.ndim == 3
+                ):
+                    n_u = int(uhh_step_out.quantiles_log.shape[0])
+                    h_u = int(uhh_step_out.quantiles_log.shape[1])
+                    if y_train.ndim == 2 and int(y_train.shape[0]) == n_u:
+                        uhh_tgt = torch.zeros((n_u, h_u), device=dev, dtype=torch.float32)
+                        uhh_m = torch.zeros((n_u, h_u), device=dev, dtype=torch.bool)
+                        hm_st = b_step["horizon_mask"]
+                        hm_2d = (
+                            (hm_st > 0.5).unsqueeze(0).expand(n_u, -1)
+                            if hm_st.ndim == 1
+                            else (hm_st > 0.5)
+                        )
+                        if h_u == 10 and int(y_train.shape[1]) >= 6:
+                            _u_pairs: tuple[tuple[int, int], ...] = ((0, 4), (1, 6), (3, 7), (5, 8))
+                        elif h_u == 12 and int(y_train.shape[1]) >= 6:
+                            _u_pairs = ((0, 6), (1, 8), (3, 9), (5, 10))
+                        else:
+                            _u_pairs = tuple(
+                                (ci, ci) for ci in range(min(h_u, int(y_train.shape[1])))
+                            )
+                        for src_c, dst_c in _u_pairs:
+                            if src_c < int(hm_2d.shape[1]) and dst_c < h_u:
+                                m_col = hm_2d[:, src_c] & torch.isfinite(y_train[:, src_c])
+                                uhh_m[:, dst_c] = m_col
+                                uhh_tgt[:, dst_c] = torch.where(
+                                    m_col,
+                                    y_train[:, src_c],
+                                    torch.zeros_like(y_train[:, src_c]),
+                                )
+                        if uhh_err_flag_buf is not None:
+                            uhh_err_flag_buf.zero_()
+                        uhh_brk = uhh_loss_fn(
+                            uhh_step_out,
+                            target_simple=uhh_tgt,
+                            mask_valid=uhh_m,
+                            w_telescoping=0.25 if len(_u_pairs) == h_u else 0.0,
+                            use_fused_kernel=False,
+                            check_finite=False,
+                            out_err_flag=uhh_err_flag_buf,
+                        )
+                        aux["v15_uhh_proper_loss"] = 0.25 * uhh_brk.total_loss.to(
+                            dtype=torch.float32
+                        )
+                        v15_native_telemetry["uhh_proper_loss_steps"] = (
+                            int(v15_native_telemetry.get("uhh_proper_loss_steps", 0)) + 1
+                        )
+                if trace_hub is not None and trace_hub.enabled:
+                    from mars_titan.v15.tier_b.v15_observability_traces import (
+                        BIT_NAN_ALPHA,
+                        BIT_NAN_QUANTILE,
+                        BIT_QUANTILE_CROSSING,
+                    )
+
+                    a_tr = o_step.get("alpha")
+                    if isinstance(a_tr, torch.Tensor):
+                        nf_a = (~torch.isfinite(a_tr.detach())) & tv_row.unsqueeze(-1)
+                        trace_hub.record_fault_bit_nosync(BIT_NAN_ALPHA, nf_a)
+                    q_tr = o_step.get("quantiles")
+                    if isinstance(q_tr, torch.Tensor) and q_tr.ndim >= 2:
+                        nf_q = ~torch.isfinite(q_tr.detach())
+                        trace_hub.record_fault_bit_nosync(BIT_NAN_QUANTILE, nf_q)
+                        if int(q_tr.shape[-1]) >= 2:
+                            qc_q = q_tr.detach()[..., 1:] < q_tr.detach()[..., :-1]
+                            trace_hub.record_fault_bit_nosync(BIT_QUANTILE_CROSSING, qc_q)
+                    fm8_tr = _resolve_session_fm8_tensor(b_step, int(y_ret.shape[0]))
+                    mm_tr = b_step.get("modality_mask")
+                    era_tr = (
+                        mm_tr.detach().reshape(-1)
+                        if isinstance(mm_tr, torch.Tensor)
+                        and mm_tr.dtype in _SIGNED_TORCH_INT_DTYPES
+                        else None
+                    )
+                    trace_hub.record_fm8_and_era_nosync(
+                        fm8_ids=fm8_tr,
+                        era_tags=era_tr,
+                    )
                 cm_l = o_step.get("cm_align_loss")
                 if isinstance(cm_l, torch.Tensor):
                     aux["cm_align"] = cm_l.float()
@@ -6210,9 +7588,12 @@ def run_super_champion_trial(
                     v15_native_telemetry["pcgrad_steps"] = (
                         int(v15_native_telemetry["pcgrad_steps"]) + 1
                     )
+            raw_step_f64 = ld["total"].detach().to(dtype=torch.float64)
             if chunk_weights is not None:
                 s_loss = s_loss * float(chunk_weights[idx_c])
+                raw_step_f64 = raw_step_f64 * float(chunk_weights[idx_c])
             tot_loss = s_loss if tot_loss is None else (tot_loss + s_loss)
+            raw_tot_loss_f64 = raw_tot_loss_f64 + raw_step_f64
             if collect_metrics:
                 with torch.no_grad():
                     a_det_m = o_step.get("alpha")
@@ -6254,6 +7635,7 @@ def run_super_champion_trial(
             raise RuntimeError("Invariant violation: tot_loss is not None")
         if famo_balancer is not None and chunk_famo_holder[0] is not None:
             chunk_famo_holder[0] = chunk_famo_holder[0] / float(max(n_c, 1))
+        chunk_raw_loss_holder[0] = raw_tot_loss_f64 / float(max(n_c, 1))
         return (
             tot_loss / float(max(n_c, 1)),
             st_cur,
@@ -6338,6 +7720,36 @@ def run_super_champion_trial(
 
     opt_steps_done_t = torch.full((), int(opt_steps_done), device=dev, dtype=torch.int64)
     wd_step_cur_t = torch.full((), int(wd_step_cur), device=dev, dtype=torch.int64)
+    famo_accepted_t = torch.zeros((), device=dev, dtype=torch.int64)
+    last_raw_train_loss_fp64: float | None = None
+    last_trace_hub_summary: dict[str, Any] | None = None
+    trace_step_seq = 0
+    trace_hub: Any | None = None
+    trace_ctx_mgr: Any = contextlib.nullcontext()
+    if v15_trace_observability:
+        from mars_titan.v15.tier_b.v15_observability_traces import (
+            V15TraceHubConfig,
+            V15ZeroSyncTraceHub,
+            v15_trace_hub_context,
+        )
+
+        _trace_ledger_p = (
+            (run_art_dir / "v15_trace_ledger.jsonl") if run_art_dir is not None else None
+        )
+        trace_hub = V15ZeroSyncTraceHub(
+            V15TraceHubConfig(
+                enabled=True,
+                run_id=record_id,
+                family=_v15_fam_id,
+                flush_every=max(1, int(v15_trace_flush_every)),
+                ledger_path=_trace_ledger_p,
+                allowed_root=run_art_dir,
+                strict_circuit_breaker=False,
+                check_runtime_1934=True,
+            ),
+            device=dev,
+        )
+        trace_ctx_mgr = v15_trace_hub_context(trace_hub)
     step_buf_refs: list[tuple[str, torch.Tensor]] = [
         (bn, bv) for bn, bv in model.named_buffers() if _is_step_mutable_buffer(bn)
     ]
@@ -6348,7 +7760,10 @@ def run_super_champion_trial(
                 spec_buf_refs.append((f"{_sn}.{_bn}" if _sn else _bn, _bv))
     loss_buf_refs: list[tuple[str, torch.Tensor]] = list(loss_fn.named_buffers())
 
+    trace_ctx_entered = False
     try:
+        trace_ctx_mgr.__enter__()
+        trace_ctx_entered = True
         for _ep in range(start_epoch_idx, eff_max_epochs):
             epochs_run += 1
             model.train()
@@ -6368,6 +7783,8 @@ def run_super_champion_trial(
 
             ep_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
             ep_loss_valid_cnt = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_raw_loss_sum_f64 = torch.zeros((), device=dev, dtype=torch.float64)
+            ep_raw_loss_cnt_f64 = torch.zeros((), device=dev, dtype=torch.float64)
             ep_accepted_steps = torch.zeros((), device=dev, dtype=torch.float32)
             ep_ic_sum = torch.zeros((), device=dev, dtype=torch.float32)
             ep_ic_cnt = torch.zeros((), device=dev, dtype=torch.float32)
@@ -6470,6 +7887,7 @@ def run_super_champion_trial(
                 loss_1_ok = torch.isfinite(loss_1_f)
 
                 loss_1.backward()
+                loss_1 = loss_1.detach()
                 if agc_params is not None:
                     _apply_train_loop_agc_(
                         model, agc_mode=spec.agc_mode, agc_params=agc_params, clip_factor=0.01
@@ -6518,6 +7936,7 @@ def run_super_champion_trial(
                                 collect_metrics=False,
                             )
                             loss_2.backward()
+                            loss_2 = loss_2.detach()
                             if agc_params is not None:
                                 _apply_train_loop_agc_(
                                     model,
@@ -6557,30 +7976,23 @@ def run_super_champion_trial(
                 ep_accepted_steps = ep_accepted_steps + ok_step_b.to(dtype=torch.float32)
                 if famo_balancer is not None and chunk_famo_holder[0] is not None:
                     _fv = chunk_famo_holder[0]
-                    _fv_ok = ok_step_b & torch.isfinite(_fv).all()
-                    _xi_snap = famo_balancer.xi.detach().clone()
-                    _ml_snap = famo_balancer.min_losses.detach().clone()
-                    _pe_snap = (
-                        famo_balancer.prev_ema_log.detach().clone()
-                        if famo_balancer.prev_ema_log is not None
-                        else None
+                    _fv_accepted_b = _famo_update_logits_zero_sync_guarded(
+                        famo_balancer,
+                        _fv,
+                        valid_step_b=ok_step_b,
                     )
-                    famo_balancer.update_logits(
-                        torch.where(torch.isfinite(_fv), _fv, torch.zeros_like(_fv))
-                    )
-                    with torch.no_grad():
-                        famo_balancer.xi.copy_(torch.where(_fv_ok, famo_balancer.xi, _xi_snap))
-                        famo_balancer.min_losses.copy_(
-                            torch.where(_fv_ok, famo_balancer.min_losses, _ml_snap)
-                        )
-                        if _pe_snap is not None and famo_balancer.prev_ema_log is not None:
-                            famo_balancer.prev_ema_log.copy_(
-                                torch.where(_fv_ok, famo_balancer.prev_ema_log, _pe_snap)
-                            )
-                    v15_native_telemetry["famo_updates"] = (
-                        int(v15_native_telemetry["famo_updates"]) + 1
-                    )
+                    famo_accepted_t = famo_accepted_t + _fv_accepted_b.to(dtype=torch.int64)
                     chunk_famo_holder[0] = None
+
+                if trace_hub is not None and trace_hub.enabled:
+                    trace_hub.commit_step_nosync(
+                        step=trace_step_seq,
+                        loss_ok=loss_1_ok,
+                        gn_f=gn_f,
+                        ok_step_b=ok_step_b,
+                        loss_val=loss_1_f,
+                    )
+                    trace_step_seq += 1
 
                 # Commit epoch telemetry ONLY for accepted optimizer steps so a rejected rank-0
                 # chunk can NEVER pollute epoch eRank or falsely trigger `erank_collapse_guard`!
@@ -6590,6 +8002,16 @@ def run_super_champion_trial(
                 ep_loss_valid_cnt = ep_loss_valid_cnt + (ok_step_b & loss_1_ok).to(
                     dtype=torch.float32
                 )
+                if chunk_raw_loss_holder[0] is not None:
+                    _raw_c64 = chunk_raw_loss_holder[0]
+                    _raw_ok = torch.isfinite(_raw_c64)
+                    ep_raw_loss_sum_f64 = ep_raw_loss_sum_f64 + torch.where(
+                        ok_step_b & _raw_ok, _raw_c64, torch.zeros_like(_raw_c64)
+                    )
+                    ep_raw_loss_cnt_f64 = ep_raw_loss_cnt_f64 + (ok_step_b & _raw_ok).to(
+                        dtype=torch.float64
+                    )
+                    chunk_raw_loss_holder[0] = None
                 ep_ic_sum = ep_ic_sum + torch.where(ok_step_b, c_ic_s, torch.zeros_like(c_ic_s))
                 ep_ic_cnt = ep_ic_cnt + torch.where(ok_step_b, c_ic_n, torch.zeros_like(c_ic_n))
                 ep_er_sum = ep_er_sum + torch.where(ok_step_b, c_er_s, torch.zeros_like(c_er_s))
@@ -6659,6 +8081,19 @@ def run_super_champion_trial(
             ep_train_loss = (
                 float(ep_loss_sum.item()) / loss_n_val if loss_n_val > 0.0 else float("nan")
             )
+            raw_n_val = float(ep_raw_loss_cnt_f64.item())
+            ep_raw_train_loss_fp64 = (
+                float(ep_raw_loss_sum_f64.item()) / raw_n_val if raw_n_val > 0.0 else float("nan")
+            )
+            if math.isfinite(ep_raw_train_loss_fp64):
+                last_raw_train_loss_fp64 = ep_raw_train_loss_fp64
+            if famo_balancer is not None:
+                v15_native_telemetry["famo_updates"] = int(famo_accepted_t.item())
+            if trace_hub is not None and trace_hub.enabled:
+                last_trace_hub_summary = trace_hub.flush_epoch_observers(
+                    epoch=epochs_run,
+                    model=model,
+                )
             ep_accepted_cnt = int(round(float(ep_accepted_steps.item())))
             ic_n_val = float(ep_ic_cnt.item())
             ep_train_ic = float(ep_ic_sum.item()) / ic_n_val if ic_n_val > 0.0 else None
@@ -6715,6 +8150,10 @@ def run_super_champion_trial(
                     best_val_epoch = int(ctrl_out["best_val_epoch"])
                     best_sd = _tree_to_cpu_clone(model.state_dict())
                 if ctrl_out["warmdown_just_started"]:
+                    if use_wsd_bema_tail and hasattr(opt, "enter_wsd_cooldown"):
+                        opt.enter_wsd_cooldown()
+                        if hasattr(opt, "eval"):
+                            opt.eval()
                     if weight_ema is not None:
                         weight_ema.swa_start_step = opt_steps_done
                     wd_total_steps = max(1, max(1, int(warmdown_epochs)) * steps_per_epoch)
@@ -6751,6 +8190,11 @@ def run_super_champion_trial(
                         record_id=record_id,
                         epoch=epochs_run,
                         train_loss=round(ep_train_loss, 6),
+                        raw_total_loss_fp64=(
+                            round(ep_raw_train_loss_fp64, 8)
+                            if math.isfinite(ep_raw_train_loss_fp64)
+                            else None
+                        ),
                         train_rank_ic=round(ep_train_ic, 5) if ep_train_ic is not None else None,
                         val_rank_ic=round(v_ic, 5),
                         train_val_gap=_gap_ep,
@@ -6816,6 +8260,8 @@ def run_super_champion_trial(
             if should_stop_now:
                 break
     finally:
+        if trace_ctx_entered:
+            trace_ctx_mgr.__exit__(None, None, None)
         if gc_frozen:
             if hasattr(gc, "unfreeze"):
                 gc.unfreeze()
@@ -6926,6 +8372,21 @@ def run_super_champion_trial(
         preloaded_dev=pre_ca,
         wave7_dz_mod=wave7_dz_mod,
     )
+    _cal_sa = cal_final.get("split_arrays")
+    _cal_pred_phd: np.ndarray | None = None
+    _cal_y_phd: np.ndarray | None = None
+    if isinstance(_cal_sa, Mapping) and "pred" in _cal_sa and "y" in _cal_sa:
+        _cal_tv_m = _cal_sa.get("target_valid")
+        if (
+            isinstance(_cal_tv_m, np.ndarray)
+            and _cal_tv_m.dtype == bool
+            and bool(np.any(_cal_tv_m))
+        ):
+            _cal_pred_phd = np.asarray(_cal_sa["pred"])[_cal_tv_m]
+            _cal_y_phd = np.asarray(_cal_sa["y"])[_cal_tv_m]
+        else:
+            _cal_pred_phd = np.asarray(_cal_sa["pred"])
+            _cal_y_phd = np.asarray(_cal_sa["y"])
     ev_final = _eval_split_and_collect_arrays(
         model,
         eval_s,
@@ -6938,6 +8399,8 @@ def run_super_champion_trial(
         collect_arrays=True,
         preloaded_dev=pre_ev,
         wave7_dz_mod=wave7_dz_mod,
+        cal_pred_for_phd=_cal_pred_phd,
+        cal_y_for_phd=_cal_y_phd,
     )
 
     if run_art_dir is not None:
@@ -7136,9 +8599,13 @@ def run_super_champion_trial(
             else None
         ),
         master_v8_sha256=splits.get("master_v8_sha256"),
-        gradient_checkpointing_enabled=bool(eff_grad_ckpt),
+        gradient_checkpointing_enabled=bool(run_any_ckpt),
+        selective_activation_checkpointing_enabled=bool(run_any_ckpt),
         gradient_checkpointing_blocks=grad_ckpt_blocks,
+        use_wsd_bema_tail=bool(use_wsd_bema_tail),
+        mup_base_width=int(eff_mup_base_width),
         cuda_memory_fraction=eff_cuda_mem_frac,
+        max_unified_mem_gib=float(max_unified_mem_gib),
         pytorch_cuda_alloc_conf=os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
         node_id=str(node_id),
         gpu_preload_sessions=bool(gpu_preload_sessions and is_cuda),
@@ -7217,8 +8684,11 @@ def run_super_champion_trial(
             ),
         ),
         phd_observability=ev_final.get("phd_observability", {}),
+        raw_total_loss_fp64=last_raw_train_loss_fp64,
         v15_native_telemetry=dict(
             v15_native_telemetry,
+            raw_total_loss_fp64=last_raw_train_loss_fp64,
+            trace_hub_summary=last_trace_hub_summary,
             famo_weights=(
                 [float(x) for x in famo_balancer.task_weights().detach().cpu().tolist()]
                 if famo_balancer is not None
@@ -7474,11 +8944,32 @@ def run_stage6_safe_rl_suite(
     device_str: str = "cpu",
     n_train_steps: int = 128,
     seed: int = 42,
+    cuda_memory_fraction: float = 0.0,
+    max_unified_mem_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
 ) -> dict[str, Any]:
     """Run Wave-5 Safe RL (`iql`, `grpo_std`, `grpo_gross_floor=0.65`, `tdmpc2`) on Stage-6."""
+    eff_max_unified_gib = _validate_max_unified_mem_gib(max_unified_mem_gib)
+    eff_rl_mem_frac = resolve_cuda_memory_fraction(
+        cuda_memory_fraction,
+        hardware_target=bw_profile.target,
+        market=market,
+    )
     use_cuda = device_str.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device_str if use_cuda else "cpu")
-    apply_blackwell_fp32_profile(bw_profile, apply_env=True, device=dev)
+    apply_blackwell_fp32_profile(
+        bw_profile,
+        apply_env=True,
+        device=dev,
+        max_total_system_gib=eff_max_unified_gib,
+        enforce_vram_cap=False,
+    )
+    if dev.type == "cuda":
+        rl_dev_idx = 0 if dev.index is None else int(dev.index)
+        enforce_unified_memory_hard_cap(
+            device=rl_dev_idx,
+            max_total_system_gib=eff_max_unified_gib,
+            requested_fraction=eff_rl_mem_frac,
+        )
 
     tr_pack = _pack_from_stage6_npzs(fam_npzs, "cal", market, device=str(dev))
     ev_pack = _pack_from_stage6_npzs(fam_npzs, "ev", market, device=str(dev))
@@ -7640,11 +9131,32 @@ def run_stage6_wave6b_rl_router(
     n_train_steps: int = 32,
     seed: int = 42,
     ood_eval_npzs: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+    cuda_memory_fraction: float = 0.0,
+    max_unified_mem_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
 ) -> dict[str, Any]:
     """Train & audit Wave-6B `EpistemicConformalRLMetaRouter` (Rectified Flow + OGP + T1..T6)."""
+    eff_max_unified_gib = _validate_max_unified_mem_gib(max_unified_mem_gib)
+    eff_rl_mem_frac = resolve_cuda_memory_fraction(
+        cuda_memory_fraction,
+        hardware_target=bw_profile.target,
+        market=market,
+    )
     use_cuda = device_str.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device_str if use_cuda else "cpu")
-    apply_blackwell_fp32_profile(bw_profile, apply_env=True, device=dev)
+    apply_blackwell_fp32_profile(
+        bw_profile,
+        apply_env=True,
+        device=dev,
+        max_total_system_gib=eff_max_unified_gib,
+        enforce_vram_cap=False,
+    )
+    if dev.type == "cuda":
+        rl_dev_idx = 0 if dev.index is None else int(dev.index)
+        enforce_unified_memory_hard_cap(
+            device=rl_dev_idx,
+            max_total_system_gib=eff_max_unified_gib,
+            requested_fraction=eff_rl_mem_frac,
+        )
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
 
@@ -8206,16 +9718,32 @@ def run_smoke_synthetic(
     *,
     device_str: str = "cpu",
     precision: str = "fp32_strict",
+    cuda_memory_fraction: float = 0.0,
+    max_unified_mem_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
 ) -> dict[str, Any]:
     """End-to-end synthetic self-test verifying ALL 7 Super-Champions, canonical 20-key `.npz`,
     RFC-1952 resume safety, Real Stage-2, Wave-5 Safe RL (incl. GRPO gross_floor=0.65), and
     14-gate certification via `sota_certification_harness` (ZERO pollution of real logs).
     """
     t0 = time.perf_counter()
+    eff_smoke_max_gib = _validate_max_unified_mem_gib(max_unified_mem_gib)
+    smoke_dev_idx = _parse_cuda_device_index(device_str)
     bw_profile = build_blackwell_profile(
-        "cpu" if device_str == "cpu" else "auto",
+        "cpu" if smoke_dev_idx is None else "auto",
         precision=precision,
         use_sm120_split_cap=True,
+        device_index=0 if smoke_dev_idx is None else smoke_dev_idx,
+    )
+    smoke_req_frac = resolve_cuda_memory_fraction(
+        cuda_memory_fraction,
+        hardware_target=bw_profile.target,
+        market="US",
+    )
+    enforce_unified_memory_hard_cap(
+        device=0 if smoke_dev_idx is None else smoke_dev_idx,
+        max_total_system_gib=eff_smoke_max_gib,
+        requested_fraction=smoke_req_frac,
+        cuda_available=(False if smoke_dev_idx is None else None),
     )
     with tempfile.TemporaryDirectory(prefix="stage6_super_champ_smoke_") as td:
         tmp_dir = Path(td)
@@ -8246,6 +9774,8 @@ def run_smoke_synthetic(
                 n_trials_dsr=len(CHAMPION_ORDER),
                 jsonl_path=gz_path,
                 npz_dir=npz_dir,
+                cuda_memory_fraction=float(cuda_memory_fraction),
+                max_unified_mem_gib=float(max_unified_mem_gib),
             )
             if not (rec["oos_nan_count"] == 0):
                 raise RuntimeError(f"NaN in {cid}")
@@ -8285,6 +9815,8 @@ def run_smoke_synthetic(
                 n_trials_dsr=3,
                 jsonl_path=gz_path,
                 npz_dir=npz_dir,
+                cuda_memory_fraction=float(cuda_memory_fraction),
+                max_unified_mem_gib=float(max_unified_mem_gib),
             )
             if not (rec_cn["oos_nan_count"] == 0):
                 raise RuntimeError('Invariant violation: rec_cn["oos_nan_count"] == 0')
@@ -8324,6 +9856,8 @@ def run_smoke_synthetic(
             device_str=device_str,
             n_train_steps=32,
             seed=42,
+            cuda_memory_fraction=float(cuda_memory_fraction),
+            max_unified_mem_gib=eff_smoke_max_gib,
         )
         for k_rl in ("static_stage2_prior", "iql", "grpo_std", "grpo_gross_floor_065", "tdmpc2"):
             if k_rl not in rl_res:
@@ -8344,6 +9878,8 @@ def run_smoke_synthetic(
             device_str=device_str,
             n_train_steps=8,
             seed=42,
+            cuda_memory_fraction=float(cuda_memory_fraction),
+            max_unified_mem_gib=eff_smoke_max_gib,
         )
         if not (w6b_res["in_regime_eval"]["max_constraint_violation"] <= 1e-4):
             raise RuntimeError(
@@ -8612,6 +10148,73 @@ def run_smoke_synthetic(
     return summary
 
 
+def _configure_campaign_hardware_and_memory_guard(
+    args: argparse.Namespace,
+    *,
+    cuda_available: bool | None = None,
+    cuda_device_count: int | None = None,
+    device_properties_fn: Callable[[int], Any] | None = None,
+    set_fraction_fn: Callable[[float, int], None] | None = None,
+    meminfo_path: str | Path = "/proc/meminfo",
+) -> tuple[BlackwellProfile, float, float | None, dict[str, Any]]:
+    """Resolve campaign `BlackwellProfile` & enforce unified-memory guard with pure DI support."""
+    max_unified_mem_gib = _validate_max_unified_mem_gib(
+        getattr(args, "max_unified_mem_gib", DEFAULT_MAX_UNIFIED_SYSTEM_GIB)
+    )
+    startup_dev_idx = _parse_cuda_device_index(str(getattr(args, "device", "cuda:0")))
+    eff_cuda_available: bool | None = False if startup_dev_idx is None else cuda_available
+    has_cuda = (
+        bool(torch.cuda.is_available()) if eff_cuda_available is None else bool(eff_cuda_available)
+    )
+    raw_hw_target = str(args.hardware_target)
+    eff_hw_target = (
+        "cpu"
+        if ((startup_dev_idx is None or not has_cuda) and raw_hw_target.strip().lower() == "auto")
+        else raw_hw_target
+    )
+    dev_idx = 0 if startup_dev_idx is None else startup_dev_idx
+    sim_props: Any | None = None
+    sim_name: str | None = None
+    sim_cc: tuple[int, int] | None = None
+    sim_vram_gb: float | None = None
+    if (
+        startup_dev_idx is not None
+        and has_cuda
+        and device_properties_fn is not None
+        and (cuda_device_count is None or (cuda_device_count > 0 and dev_idx < cuda_device_count))
+    ):
+        sim_props = device_properties_fn(dev_idx)
+        sim_name = str(getattr(sim_props, "name", ""))
+        sim_cc = (int(getattr(sim_props, "major", 0)), int(getattr(sim_props, "minor", 0)))
+        sim_vram_gb = float(getattr(sim_props, "total_memory", 0)) / float(1 << 30)
+    bw_profile = build_blackwell_profile(
+        eff_hw_target,  # type: ignore[arg-type]
+        precision=str(args.precision),
+        use_sm120_split_cap=True,
+        device_index=dev_idx,
+        device_name=sim_name,
+        compute_capability=sim_cc,
+        vram_gb=sim_vram_gb,
+    )
+    raw_cuda_mem_frac = getattr(args, "cuda_memory_fraction", 0.0)
+    startup_cuda_mem_frac = resolve_cuda_memory_fraction(
+        raw_cuda_mem_frac,
+        hardware_target=bw_profile.target,
+        market="US",
+    )
+    cap_report = enforce_unified_memory_hard_cap(
+        device=dev_idx,
+        max_total_system_gib=max_unified_mem_gib,
+        requested_fraction=startup_cuda_mem_frac,
+        meminfo_path=meminfo_path,
+        cuda_available=eff_cuda_available,
+        cuda_device_count=cuda_device_count,
+        device_properties=sim_props,
+        set_fraction_fn=set_fraction_fn,
+    )
+    return bw_profile, max_unified_mem_gib, startup_cuda_mem_frac, cap_report
+
+
 def run_production_campaign(args: argparse.Namespace) -> None:
     """Run full 3-seed strict-FP32 Stage-6 Super-Champion campaign + Stage-2 + RL + 14-Gate Cert."""
     regimes = (
@@ -8633,15 +10236,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
     out_gz = Path(args.out_gz)
     npz_dir = Path(args.npz_dir)
     cert_dir = Path(args.cert_dir)
-    bw_profile = build_blackwell_profile(
-        args.hardware_target,
-        precision=args.precision,  # type: ignore[arg-type]
-        use_sm120_split_cap=True,
-    )
-    resolve_cuda_memory_fraction(
-        float(getattr(args, "cuda_memory_fraction", 0.0)),
-        hardware_target=bw_profile.target,
-        market="US",
+    bw_profile, max_unified_mem_gib, _startup_cuda_mem_frac, _cap_report = (
+        _configure_campaign_hardware_and_memory_guard(args)
     )
     global ENRICH_DIR
     if getattr(args, "enrich_dir", "").strip():
@@ -8865,6 +10461,16 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     rid_obj["mm_arm"] = eff_mm
                 if rhl_ov is not None:
                     rid_obj["recency_half_life"] = rhl_ov
+                if (
+                    bool(getattr(args, "use_wsd_bema_tail", False))
+                    and str(getattr(args, "optimizer_mode", "legacy")) != "muon_fp32_cwd"
+                    and (eff_completedp or bool(base_spec.use_cautious_ortho))
+                ):
+                    raise ValueError(
+                        "use_wsd_bema_tail=True requires ScheduleFreeMuonOptimizer "
+                        f"(got optimizer_mode={getattr(args, 'optimizer_mode', 'legacy')!r} "
+                        f"on champion_id={cid!r}); set --optimizer-mode muon_fp32_cwd"
+                    )
                 _update_rid_obj_v15_flags(
                     rid_obj,
                     v15_native_mode=bool(getattr(args, "v15_native_mode", False)),
@@ -8875,6 +10481,14 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     fixed_head_dim=int(getattr(args, "fixed_head_dim", 0)),
                     v15_denoise_v2=bool(getattr(args, "v15_denoise_v2", False)),
                     v15_wave3_arch=bool(getattr(args, "v15_wave3_arch", False)),
+                    use_wsd_bema_tail=bool(getattr(args, "use_wsd_bema_tail", False)),
+                    bema_rho=float(getattr(args, "bema_rho", 1.0)),
+                    bema_kappa=float(getattr(args, "bema_kappa", 0.5)),
+                    bema_eta=float(getattr(args, "bema_eta", 0.5)),
+                    bema_lag_scale=float(getattr(args, "bema_lag_scale", 1.0)),
+                    wsd_warmup_frac=float(getattr(args, "wsd_warmup_frac", 0.05)),
+                    wsd_cooldown_frac=float(getattr(args, "wsd_cooldown_frac", 0.20)),
+                    mup_base_width=int(getattr(args, "mup_base_width", 0)),
                 )
                 rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
                 rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -8946,6 +10560,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     completedp_depth_alpha=eff_completedp_alpha,
                     gradient_checkpointing=getattr(args, "gradient_checkpointing", None),
                     cuda_memory_fraction=float(getattr(args, "cuda_memory_fraction", 0.0)),
+                    max_unified_mem_gib=max_unified_mem_gib,
                     interloop_k=getattr(args, "interloop_k", None),
                     noise_deadzone_w=getattr(args, "noise_deadzone_w", None),
                     w_crps=getattr(args, "w_crps", None),
@@ -8958,11 +10573,24 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     v15_native_mode=bool(getattr(args, "v15_native_mode", False)),
                     v15_denoise_v2=bool(getattr(args, "v15_denoise_v2", False)),
                     v15_wave3_arch=bool(getattr(args, "v15_wave3_arch", False)),
+                    v15_trace_observability=bool(getattr(args, "v15_trace_observability", False)),
+                    v15_trace_flush_every=int(getattr(args, "v15_trace_flush_every", 16)),
                     optimizer_mode=str(getattr(args, "optimizer_mode", "legacy")),  # type: ignore[arg-type]
                     loss_balancer_mode=str(getattr(args, "loss_balancer_mode", "static")),  # type: ignore[arg-type]
                     dfl_pcgrad_kappa=float(getattr(args, "dfl_pcgrad_kappa", 0.0)),
                     tail_clamp_mode=str(getattr(args, "tail_clamp_mode", "legacy_050")),  # type: ignore[arg-type]
                     fixed_head_dim=int(getattr(args, "fixed_head_dim", 0)),
+                    selective_activation_checkpointing=getattr(
+                        args, "selective_activation_checkpointing", "auto"
+                    ),
+                    use_wsd_bema_tail=bool(getattr(args, "use_wsd_bema_tail", False)),
+                    bema_rho=float(getattr(args, "bema_rho", 1.0)),
+                    bema_kappa=float(getattr(args, "bema_kappa", 0.5)),
+                    bema_eta=float(getattr(args, "bema_eta", 0.5)),
+                    bema_lag_scale=float(getattr(args, "bema_lag_scale", 1.0)),
+                    wsd_warmup_frac=float(getattr(args, "wsd_warmup_frac", 0.05)),
+                    wsd_cooldown_frac=float(getattr(args, "wsd_cooldown_frac", 0.20)),
+                    mup_base_width=int(getattr(args, "mup_base_width", 0)),
                 )
                 done_map[rec["record_id"]] = rec
                 if rec.get("npz_path"):
@@ -9010,6 +10638,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     device_str=args.device,
                     n_train_steps=int(args.rl_updates),
                     seed=seeds[0],
+                    cuda_memory_fraction=float(getattr(args, "cuda_memory_fraction", 0.0)),
+                    max_unified_mem_gib=max_unified_mem_gib,
                 )
             if args.enable_wave6b_rl:
                 stage6_summary["wave6b_rl_router"] = run_stage6_wave6b_rl_router(
@@ -9019,6 +10649,8 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     device_str=args.device,
                     n_train_steps=max(16, int(args.rl_updates) // 4),
                     seed=seeds[0],
+                    cuda_memory_fraction=float(getattr(args, "cuda_memory_fraction", 0.0)),
+                    max_unified_mem_gib=max_unified_mem_gib,
                 )
 
         if getattr(args, "enable_wave6c_post", False) and ens_npzs:
@@ -9350,12 +10982,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--selective-activation-checkpointing",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help=(
+            "V15 0-ULP selective activation checkpointing across Wave-3/Wave-4/DualSSA/UHH/Era/"
+            "Coupling & stateless leaf blocks: 'auto' (default: ON at D >= 512, N >= 2048, or "
+            "sm_121 US D >= 256), 'on', or 'off'"
+        ),
+    )
+    ap.add_argument(
         "--cuda-memory-fraction",
         type=float,
         default=0.0,
         help=(
             "Per-process CUDA memory fraction in (0, 1]; 0.0 = auto "
             "(on sm_121 DGX GB10 unified memory: 0.45 US / 0.55 CN to prevent OS swap)"
+        ),
+    )
+    ap.add_argument(
+        "--max-unified-mem-gib",
+        type=float,
+        default=DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+        help=(
+            "Hard unified-memory ceiling in GiB on NVIDIA DGX Spark GB10 / sm_121 "
+            "(default 117.0 GiB: host_used + cuda_cap <= 117.0 GiB with >= 5.0 GiB OS headroom; "
+            "no-op on discrete RTX PRO 6000 sm_120 and H100 sm_90)"
         ),
     )
     ap.add_argument("--interloop-k", type=int, default=None, help="Bounded loop depth in [1, 3]")
@@ -9398,6 +11050,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--v15-trace-observability",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt-in Wave-4 V15ZeroSyncTraceHub zero-sync 16-bit device fault mask & FM-8/EraTag "
+            "observability ledger (default False => 0.000e+00 overhead, 0 RNG/alloc)"
+        ),
+    )
+    ap.add_argument(
+        "--v15-trace-flush-every",
+        type=int,
+        default=16,
+        help="Flush cadence in steps for V15ZeroSyncTraceHub ring buffer (default 16)",
+    )
+    ap.add_argument(
         "--optimizer-mode",
         choices=("legacy", "muon_fp32_cwd"),
         default="legacy",
@@ -9430,12 +11097,88 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Opt-in fixed head dimension d_head for width-scaling n_heads = D // d_head (U-01)",
     )
+    ap.add_argument(
+        "--mup-base-width",
+        type=int,
+        default=0,
+        help=(
+            "Override muP base_width (0 = canonical 64 in V15 native / muon_fp32_cwd modes, "
+            "128 in non-V15 legacy trials)"
+        ),
+    )
+    ap.add_argument(
+        "--use-wsd-bema-tail",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable Warmup-Stable-Decay (WSD) + Cooldown-Reset Lazy BEMA tail evaluation "
+            "in ScheduleFreeMuonOptimizer (default False => 0.000e+00 legacy parity)"
+        ),
+    )
+    ap.add_argument(
+        "--bema-rho",
+        type=float,
+        default=1.0,
+        help="BEMA time-offset rho > 0 controlling short-cooldown bias cancellation (default 1.0)",
+    )
+    ap.add_argument(
+        "--bema-kappa",
+        type=float,
+        default=0.5,
+        help="BEMA Polyak decay exponent kappa in (0, 1] (default 0.5)",
+    )
+    ap.add_argument(
+        "--bema-eta",
+        type=float,
+        default=0.5,
+        help="BEMA Richardson lead decay exponent eta in (0, 1] (default 0.5)",
+    )
+    ap.add_argument(
+        "--bema-lag-scale",
+        type=float,
+        default=1.0,
+        help="BEMA Richardson extrapolation lead scale alpha_0 >= 0 (default 1.0)",
+    )
+    ap.add_argument(
+        "--wsd-warmup-frac",
+        type=float,
+        default=0.05,
+        help="WSD linear warmup fraction in [0, 1) (default 0.05)",
+    )
+    ap.add_argument(
+        "--wsd-cooldown-frac",
+        type=float,
+        default=0.20,
+        help="WSD 1-sqrt cooldown fraction in [0, 1] (default 0.20)",
+    )
     ap.add_argument("--w-tail-mono", type=float, default=0.35)
     ap.add_argument("--run-cert", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--out-gz", default=str(DEFAULT_OUT_GZ))
     ap.add_argument("--npz-dir", default=str(DEFAULT_NPZ_DIR))
     ap.add_argument("--cert-dir", default=str(DEFAULT_CERT_DIR))
-    return ap.parse_args(argv)
+    ns = ap.parse_args(argv)
+    _validate_max_unified_mem_gib(ns.max_unified_mem_gib)
+    _validate_trainer_wsd_bema_args(
+        use_wsd_bema_tail=bool(ns.use_wsd_bema_tail),
+        bema_rho=ns.bema_rho,
+        bema_kappa=ns.bema_kappa,
+        bema_eta=ns.bema_eta,
+        bema_lag_scale=ns.bema_lag_scale,
+        wsd_warmup_frac=ns.wsd_warmup_frac,
+        wsd_cooldown_frac=ns.wsd_cooldown_frac,
+        mup_base_width=ns.mup_base_width,
+    )
+    if (
+        bool(ns.use_wsd_bema_tail)
+        and str(ns.optimizer_mode) != "muon_fp32_cwd"
+        and bool(getattr(ns, "enable_completedp", False))
+        and not bool(getattr(ns, "innovations_off", False))
+    ):
+        raise ValueError(
+            "use_wsd_bema_tail=True with --enable-completedp requires ScheduleFreeMuonOptimizer "
+            "(pass --optimizer-mode muon_fp32_cwd)"
+        )
+    return ns
 
 
 def apply_fe2_scale_only_causal_revin(
@@ -10032,7 +11775,7 @@ def _apply_denoise_v2_to_splits(
         )
 
     _mkt_pid = 52 if market == "CRYPTO" else (35 if market == "CN" else 17)
-    _sentinel_hi = (1 << 62) - 1
+    _max_valid_aid = (1 << 62) - 1
     aid_to_pid: dict[int, int] = {}
     sess_row_maps: list[list[tuple[int, int]]] = []  # per session: list of (row_idx, aid)
 
@@ -10045,9 +11788,9 @@ def _apply_denoise_v2_to_splits(
             aids_np = _validate_1d_signed_int_seq_np(
                 _aid_raw, n_rows, field_name="asset_ids", ctx_label=_ctx_lbl
             )
-            if bool(np.any((aids_np < -1) | (aids_np > _sentinel_hi))):
+            if bool(np.any((aids_np < -1) | (aids_np > _max_valid_aid))):
                 raise ValueError(
-                    f"Malformed asset_ids at {_ctx_lbl}: values must lie in [-1, {_sentinel_hi}]"
+                    f"Malformed asset_ids at {_ctx_lbl}: values must lie in [-1, {_max_valid_aid}]"
                 )
         else:
             aids_np = np.arange(n_rows, dtype=np.int64)
@@ -10059,7 +11802,7 @@ def _apply_denoise_v2_to_splits(
         for r in range(n_rows):
             aid_i = int(aids_np[r])
             pid_i = int(pids_np[r])
-            if aid_i < 0 or aid_i >= _sentinel_hi or pid_i == -1:
+            if aid_i < 0 or aid_i > _max_valid_aid or pid_i == -1:
                 continue
             prev_pid = aid_to_pid.get(aid_i)
             if prev_pid is not None and prev_pid != pid_i:
@@ -10187,7 +11930,7 @@ def _apply_fe2_revin_to_splits(
         cal_out = list(cal_s) if cal_distinct and cal_s is not None else list(val_s)
         return list(train_s), list(val_s), cal_out, list(eval_s), {}
 
-    _sentinel_hi = (1 << 62) - 1
+    _max_valid_aid = (1 << 62) - 1
     row_aids_list: list[list[int]] = []
     aid_set: set[int] = set()
     for _sname, _sidx, _sess in all_meta:
@@ -10212,9 +11955,9 @@ def _apply_fe2_revin_to_splits(
             aids_np = _validate_1d_signed_int_seq_np(
                 ar, n_r, field_name="asset_ids", ctx_label=_ctx_lbl
             )
-            if bool(np.any((aids_np < -1) | (aids_np > _sentinel_hi))):
+            if bool(np.any((aids_np < -1) | (aids_np > _max_valid_aid))):
                 raise ValueError(
-                    f"Malformed asset_ids at {_ctx_lbl}: values must lie in [-1, {_sentinel_hi}]"
+                    f"Malformed asset_ids at {_ctx_lbl}: values must lie in [-1, {_max_valid_aid}]"
                 )
             aids = [int(v) for v in aids_np.tolist()]
         else:
@@ -10224,7 +11967,7 @@ def _apply_fe2_revin_to_splits(
             aids = [(-1 if int(pids_opt[r_i]) == -1 else a_v) for r_i, a_v in enumerate(aids)]
         row_aids_list.append(aids)
         for a in aids:
-            if 0 <= a < _sentinel_hi:
+            if 0 <= a <= _max_valid_aid:
                 aid_set.add(a)
 
     if len(all_meta) < 2:
@@ -10324,6 +12067,343 @@ def _stage6_depth_post_hook(mod: nn.Module, _inputs: tuple[Any, ...], out: Any) 
     return out
 
 
+def _famo_update_logits_zero_sync_guarded(
+    famo_balancer: Any,
+    task_losses: torch.Tensor,
+    *,
+    valid_step_b: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync rejected-step guard for ``FinanceFAMO`` (`W4-BUG-10a`, `0` host syncs).
+
+    Rolls back ``xi``, ``min_losses``, ``prev_ema_log`` (including Step-0 ``None`` semantics!),
+    AND ``famo.opt.state[famo.xi]`` (``step``, ``exp_avg``, ``exp_avg_sq``) whenever
+    ``valid_step_b & isfinite(task_losses).all()`` is ``False``. Returns 0-D bool acceptance mask.
+    """
+    dev_f = famo_balancer.xi.device
+    fv_ok = valid_step_b.to(device=dev_f, dtype=torch.bool).reshape(()) & torch.isfinite(
+        task_losses
+    ).all().to(device=dev_f)
+    safe_l = torch.where(
+        torch.isfinite(task_losses),
+        task_losses.detach(),
+        torch.zeros_like(task_losses.detach()),
+    )
+
+    has_ema_attr = getattr(famo_balancer, "_w4_has_ema_init_b", None)
+    if famo_balancer.prev_ema_log is None:
+        had_ema_b = torch.zeros((), device=dev_f, dtype=torch.bool)
+    elif isinstance(has_ema_attr, torch.Tensor):
+        had_ema_b = has_ema_attr.to(device=dev_f, dtype=torch.bool).reshape(()).clone()
+    else:
+        had_ema_b = torch.ones((), device=dev_f, dtype=torch.bool)
+
+    xi_snap = famo_balancer.xi.detach().clone()
+    ml_snap = famo_balancer.min_losses.detach().clone()
+    pe_snap = (
+        famo_balancer.prev_ema_log.detach().clone()
+        if isinstance(famo_balancer.prev_ema_log, torch.Tensor)
+        else torch.zeros_like(xi_snap)
+    )
+
+    # Precompute exact Step-0 initialization & Step-t>=1 Adam update in pure device tensors
+    # (0 `step_t.item()` host syncs and 0 CPU `capturable=True` errors across CPU & CUDA!).
+    ml_cast = ml_snap.to(device=safe_l.device, dtype=safe_l.dtype)
+    need_shift = safe_l <= ml_cast
+    new_ml_cast = torch.where(need_shift, safe_l - 1.0, ml_cast)
+    new_ml = new_ml_cast.to(device=ml_snap.device, dtype=ml_snap.dtype)
+    eps_f = float(getattr(famo_balancer, "eps", 1e-6))
+    curr_log = torch.log((safe_l - new_ml_cast + eps_f).clamp_min(eps_f)).to(
+        device=xi_snap.device, dtype=xi_snap.dtype
+    )
+
+    prev_raw = torch.exp(pe_snap) + ml_snap.to(device=pe_snap.device, dtype=pe_snap.dtype) - eps_f
+    reanchored = torch.log(
+        (prev_raw - new_ml.to(device=pe_snap.device, dtype=pe_snap.dtype) + eps_f).clamp_min(eps_f)
+    )
+    pe_re = torch.where(need_shift.to(device=pe_snap.device), reanchored, pe_snap)
+    ema_d = float(getattr(famo_balancer, "ema_decay", 0.90))
+    new_ema = ema_d * pe_re + (1.0 - ema_d) * curr_log
+    delta_log = pe_re - new_ema
+
+    with torch.enable_grad():
+        xi_req = xi_snap.detach().requires_grad_(True)
+        z_sm = torch.softmax(xi_req, dim=0)
+        grad_xi = torch.autograd.grad(z_sm, xi_req, grad_outputs=delta_log)[0]
+
+    had_opt_state = famo_balancer.xi in famo_balancer.opt.state and bool(
+        famo_balancer.opt.state[famo_balancer.xi]
+    )
+    if not had_opt_state:
+        famo_balancer.opt.state[famo_balancer.xi] = {
+            "step": torch.zeros((), device=dev_f, dtype=torch.float32),
+            "exp_avg": torch.zeros_like(xi_snap),
+            "exp_avg_sq": torch.zeros_like(xi_snap),
+        }
+    else:
+        _st_init = famo_balancer.opt.state[famo_balancer.xi]
+        _step_v = _st_init.get("step")
+        if not isinstance(_step_v, torch.Tensor):
+            _st_init["step"] = torch.full(
+                (), float(_step_v or 0.0), device=dev_f, dtype=torch.float32
+            )
+        elif _step_v.device != dev_f or not _step_v.is_floating_point():
+            _st_init["step"] = _step_v.to(device=dev_f, dtype=torch.float32)
+
+    st_cur = famo_balancer.opt.state[famo_balancer.xi]
+    step_old = st_cur["step"].detach().clone()
+    ea_old = st_cur["exp_avg"].detach().clone()
+    easq_old = st_cur["exp_avg_sq"].detach().clone()
+
+    pg0 = famo_balancer.opt.param_groups[0]
+    lr_f = float(pg0["lr"])
+    b1_f, b2_f = float(pg0["betas"][0]), float(pg0["betas"][1])
+    eps_opt = float(pg0["eps"])
+    wd_f = float(pg0.get("weight_decay", 0.0))
+    g_wd = grad_xi + wd_f * xi_snap if wd_f != 0.0 else grad_xi
+    step_cand = step_old + 1.0
+    ea_cand = ea_old * b1_f + (1.0 - b1_f) * g_wd
+    easq_cand = easq_old * b2_f + (1.0 - b2_f) * (g_wd * g_wd)
+    bc1 = 1.0 - torch.pow(torch.full_like(step_cand, b1_f), step_cand)
+    bc2 = 1.0 - torch.pow(torch.full_like(step_cand, b2_f), step_cand)
+    denom = (easq_cand.sqrt() / bc2.sqrt()) + eps_opt
+    xi_cand = xi_snap - (lr_f / bc1) * (ea_cand / denom)
+
+    do_full = fv_ok & had_ema_b
+    do_init = fv_ok & (~had_ema_b)
+    next_has_ema_b = had_ema_b | fv_ok
+    with torch.no_grad():
+        famo_balancer.xi.copy_(torch.where(do_full, xi_cand, xi_snap))
+        famo_balancer.min_losses.copy_(torch.where(fv_ok, new_ml, ml_snap))
+        pe_merged = torch.where(do_full, new_ema, torch.where(do_init, curr_log, pe_snap))
+        famo_balancer.prev_ema_log = pe_merged
+        famo_balancer._w4_has_ema_init_b = next_has_ema_b
+        st_cur["step"].copy_(torch.where(do_full, step_cand, step_old))
+        st_cur["exp_avg"].copy_(torch.where(do_full, ea_cand, ea_old))
+        st_cur["exp_avg_sq"].copy_(torch.where(do_full, easq_cand, easq_old))
+        # On CPU, direct C-buffer numpy inspection causes 0 __torch_dispatch__ syncs and
+        # preserves exact `prev_ema_log is None` when Step 0 is rejected.
+        if next_has_ema_b.device.type == "cpu" and not bool(next_has_ema_b.detach().numpy()):
+            famo_balancer.prev_ema_log = None
+            if not had_opt_state:
+                famo_balancer.opt.state.pop(famo_balancer.xi, None)
+    return fv_ok
+
+
+def _resolve_mode_a_day_ts_ns_zero_sync(
+    day_raw: Any,
+    *,
+    n_assets: int,
+    device: torch.device,
+) -> tuple[int, torch.Tensor, torch.Tensor | None]:
+    """Resolve Mode-A `day_int -> ts_ns` with int64 overflow & `< 2024-01-01Z` checks (`0` syncs).
+
+    - For Python ints, NumPy scalars, and CPU integer tensors (inspected via `.detach().numpy()`,
+      triggering `0` `__torch_dispatch__` syncs!), raises fail-closed `OverflowError` when
+      `abs(day_int) > 106_751_991` and `SealViolationError` when `day_int * 86_400_000_000_000 >=
+      1_704_067_200_000_000_000` (`day_int >= 19723`, `2024-01-01T00:00:00Z`).
+    - For CUDA tensors, performs pure on-device checking (`0` host syncs), latches fault bits on
+      any active `V15ZeroSyncTraceHub`, and returns `bad_ts_b` to poison step outputs fail-closed.
+    """
+    from mars_titan.v15.contracts.types import SEAL_CUTOFF_TS_NS, SealViolationError
+    from mars_titan.v15.tier_b.v15_observability_traces import (
+        BIT_MODE_A_SEAL_OR_OVF,
+        get_active_v15_trace_hub,
+    )
+
+    _default_ts = 1_672_531_200_000_000_000  # 2023-01-01T00:00:00Z (strictly Mode-A)
+    _max_day_i64 = 106_751_991
+    hub = get_active_v15_trace_hub()
+
+    day_py: int | None = None
+    if (
+        isinstance(day_raw, torch.Tensor)
+        and day_raw.ndim <= 1
+        and int(day_raw.numel()) == 1
+        and not day_raw.is_floating_point()
+        and not day_raw.is_complex()
+        and day_raw.dtype != torch.bool
+    ):
+        if day_raw.device.type == "cpu":
+            day_py = int(day_raw.detach().numpy().reshape(-1)[0])
+        else:
+            d64 = day_raw.detach().to(device=device, dtype=torch.int64).reshape(())
+            ovf_b = d64.abs() > _max_day_i64
+            d_clamped = d64.clamp(-_max_day_i64, _max_day_i64)
+            ts_0d = d_clamped * _NS_PER_DAY_PY
+            seal_b = ts_0d >= int(SEAL_CUTOFF_TS_NS)
+            if hub is not None and hub.enabled:
+                hub.record_fault_bit_nosync(BIT_MODE_A_SEAL_OR_OVF, ovf_b | seal_b)
+            ts_safe_0d = torch.where(
+                ovf_b | seal_b,
+                torch.full_like(ts_0d, _default_ts),
+                ts_0d,
+            )
+            return _default_ts, ts_safe_0d.reshape(1).expand(n_assets), (ovf_b | seal_b)
+    elif (
+        isinstance(day_raw, np.ndarray)
+        and not isinstance(day_raw, np.ma.MaskedArray)
+        and day_raw.ndim <= 1
+        and int(day_raw.size) == 1
+        and day_raw.dtype != np.bool_
+        and np.issubdtype(day_raw.dtype, np.integer)
+    ):
+        day_py = int(day_raw.reshape(-1)[0])
+    elif isinstance(day_raw, (int, np.integer)) and not isinstance(day_raw, (bool, np.bool_)):
+        day_py = int(day_raw)
+
+    if day_py is None:
+        return (
+            _default_ts,
+            torch.full((n_assets,), _default_ts, device=device, dtype=torch.int64),
+            None,
+        )
+
+    if abs(day_py) > _max_day_i64:
+        if hub is not None and hub.enabled:
+            hub.record_fault_bit_nosync(
+                BIT_MODE_A_SEAL_OR_OVF,
+                torch.ones((), device=device, dtype=torch.bool),
+            )
+        raise OverflowError(
+            f"INT64_TIMESTAMP_OVERFLOW: day_int={day_py} exceeds +-{_max_day_i64} int64 ns bound"
+        )
+    ts_val = day_py * _NS_PER_DAY_PY
+    if ts_val >= int(SEAL_CUTOFF_TS_NS):
+        if hub is not None and hub.enabled:
+            hub.record_fault_bit_nosync(
+                BIT_MODE_A_SEAL_OR_OVF,
+                torch.ones((), device=device, dtype=torch.bool),
+            )
+        raise SealViolationError(
+            f"MODE_A_SEAL_VIOLATION: day_int={day_py} (ts_ns={ts_val}) >= 2024-01-01T00:00:00Z"
+        )
+    return ts_val, torch.full((n_assets,), ts_val, device=device, dtype=torch.int64), None
+
+
+def _apply_residual_delta_to_prediction_outputs(
+    out: dict[str, Any],
+    delta_2d: torch.Tensor,
+    valid_1d: torch.Tensor,
+) -> None:
+    """Propagate residual forecast delta across top-level `out` AND `loop_outputs`/`cycle_outputs`.
+
+    Fixes `EXP-BUG-01`: `MMARRSMultiTaskLoss` scores `step_outputs[-1]` (`pred_return`, `alpha`,
+    `quantiles`), while `_eval_split_and_collect_arrays` scores top-level `out["alpha"]` and
+    `out["quantiles"]`. Updating all aligned prediction surfaces consistently (without double-
+    applying when `step_outputs[-1] is out`) gives strictly non-zero supervised gradient to
+    residual organs across ALL 5 families (`F1..F5`) and keeps OOS scale calibrated.
+    """
+    n_assets = int(delta_2d.shape[0])
+    n_dh = int(delta_2d.shape[1])
+
+    def _patch_dict(d_tgt: dict[str, Any]) -> None:
+        for k_2d in ("alpha", "pred_return", "alpha_u", "alpha_cal_1x", "alpha_cal_2x"):
+            t_cur = d_tgt.get(k_2d)
+            if isinstance(t_cur, torch.Tensor) and int(t_cur.shape[0]) == n_assets:
+                v_m = valid_1d.to(device=t_cur.device)
+                d_c = delta_2d.to(device=t_cur.device, dtype=t_cur.dtype)
+                if t_cur.ndim == 2:
+                    nh = min(int(t_cur.shape[1]), n_dh)
+                    if nh == int(t_cur.shape[1]):
+                        d_add = d_c[:, :nh]
+                    else:
+                        d_add = torch.cat(
+                            [
+                                d_c[:, :nh],
+                                torch.zeros(
+                                    (n_assets, int(t_cur.shape[1]) - nh),
+                                    device=t_cur.device,
+                                    dtype=t_cur.dtype,
+                                ),
+                            ],
+                            dim=1,
+                        )
+                    d_tgt[k_2d] = torch.where(
+                        v_m.unsqueeze(-1), t_cur + d_add, torch.zeros_like(t_cur)
+                    )
+                elif t_cur.ndim == 1 and n_dh >= 1:
+                    d_tgt[k_2d] = torch.where(v_m, t_cur + d_c[:, 0], torch.zeros_like(t_cur))
+
+        am_cur = d_tgt.get("alpha_members")
+        if (
+            isinstance(am_cur, torch.Tensor)
+            and am_cur.ndim == 3
+            and int(am_cur.shape[0]) == n_assets
+        ):
+            v_m = valid_1d.to(device=am_cur.device)
+            d_c = delta_2d.to(device=am_cur.device, dtype=am_cur.dtype)
+            nh = min(int(am_cur.shape[2]), n_dh)
+            if nh == int(am_cur.shape[2]):
+                d_add3 = d_c[:, :nh].unsqueeze(1)
+            else:
+                d_pad = torch.cat(
+                    [
+                        d_c[:, :nh],
+                        torch.zeros(
+                            (n_assets, int(am_cur.shape[2]) - nh),
+                            device=am_cur.device,
+                            dtype=am_cur.dtype,
+                        ),
+                    ],
+                    dim=1,
+                )
+                d_add3 = d_pad.unsqueeze(1)
+            d_tgt["alpha_members"] = torch.where(
+                v_m.view(n_assets, 1, 1), am_cur + d_add3, torch.zeros_like(am_cur)
+            )
+
+        q_cur = d_tgt.get("quantiles")
+        if isinstance(q_cur, torch.Tensor) and int(q_cur.shape[0]) == n_assets:
+            v_m = valid_1d.to(device=q_cur.device)
+            d_c = delta_2d.to(device=q_cur.device, dtype=q_cur.dtype)
+            if q_cur.ndim == 3:
+                nh = min(int(q_cur.shape[1]), n_dh)
+                if nh == int(q_cur.shape[1]):
+                    dq = d_c[:, :nh].unsqueeze(-1)
+                else:
+                    d_pad = torch.cat(
+                        [
+                            d_c[:, :nh],
+                            torch.zeros(
+                                (n_assets, int(q_cur.shape[1]) - nh),
+                                device=q_cur.device,
+                                dtype=q_cur.dtype,
+                            ),
+                        ],
+                        dim=1,
+                    )
+                    dq = d_pad.unsqueeze(-1)
+                d_tgt["quantiles"] = torch.where(
+                    v_m.view(n_assets, 1, 1), q_cur + dq, torch.zeros_like(q_cur)
+                )
+            elif q_cur.ndim == 2 and n_dh >= 1:
+                d_tgt["quantiles"] = torch.where(
+                    v_m.unsqueeze(-1), q_cur + d_c[:, 0:1], torch.zeros_like(q_cur)
+                )
+
+    # Snapshot non-aliased last step dicts BEFORE patching `out` so aliased `[out]` lists are
+    # never patched twice.
+    seq_copies: dict[str, tuple[list[Any], dict[str, Any] | None]] = {}
+    for seq_k in ("loop_outputs", "cycle_outputs"):
+        seq_v = out.get(seq_k)
+        if isinstance(seq_v, list) and len(seq_v) > 0 and isinstance(seq_v[-1], dict):
+            new_seq = list(seq_v)
+            last_copy = None if (seq_v[-1] is out) else dict(seq_v[-1])
+            seq_copies[seq_k] = (new_seq, last_copy)
+
+    _patch_dict(out)
+    fh_now = out.get("final_hidden")
+    for seq_k, (new_seq, last_copy) in seq_copies.items():
+        if last_copy is not None:
+            _patch_dict(last_copy)
+            if isinstance(fh_now, torch.Tensor) and "final_hidden" in last_copy:
+                last_copy["final_hidden"] = fh_now
+            new_seq[-1] = last_copy
+        else:
+            new_seq[-1] = out
+        out[seq_k] = new_seq
+
+
 def _install_v15_native_organs_hook(
     model: nn.Module,
     *,
@@ -10373,7 +12453,7 @@ def _install_v15_native_organs_hook(
         default_itype = int(InstrumentType.SINGLE_STOCK_US)
     default_pid = default_mid * 16 + default_itype
     invoked_set: set[str] = set()
-    _sentinel_hi = (1 << 62) - 1
+    _sentinel_hi = _ASSET_ID_SENTINEL
 
     def _v15_native_forward_session(
         _self: nn.Module,
@@ -10442,27 +12522,9 @@ def _install_v15_native_organs_hook(
             torch.full((n_assets,), -1, device=dev, dtype=torch.int64),
         )
         day_raw = batch.get("day_int")
-        if (
-            isinstance(day_raw, torch.Tensor)
-            and day_raw.ndim <= 1
-            and int(day_raw.numel()) == 1
-            and not day_raw.is_floating_point()
-            and not day_raw.is_complex()
-            and day_raw.dtype != torch.bool
-        ):
-            ts_val = int(day_raw.detach().item()) * _NS_PER_DAY_PY
-        elif (
-            isinstance(day_raw, np.ndarray)
-            and not isinstance(day_raw, np.ma.MaskedArray)
-            and day_raw.ndim == 0
-            and day_raw.dtype != np.bool_
-            and np.issubdtype(day_raw.dtype, np.integer)
-        ):
-            ts_val = int(day_raw.item()) * _NS_PER_DAY_PY
-        elif isinstance(day_raw, (int, np.integer)) and not isinstance(day_raw, (bool, np.bool_)):
-            ts_val = int(day_raw) * _NS_PER_DAY_PY
-        else:
-            ts_val = 1_672_531_200_000_000_000  # 2023-01-01 strictly pre-2024
+        ts_val, ts_1d_dev, bad_ts_b = _resolve_mode_a_day_ts_ns_zero_sync(
+            day_raw, n_assets=n_assets, device=dev
+        )
 
         b_call = batch
         call_kw = dict(kwargs)
@@ -10495,7 +12557,7 @@ def _install_v15_native_organs_hook(
 
         m_id_1d = torch.where(valid_1d, fm8_eff // 16, torch.zeros_like(fm8_eff))
         i_tp_1d = torch.where(valid_1d, fm8_eff % 16, torch.zeros_like(fm8_eff))
-        dec_4d = torch.full((1, 1, n_assets), ts_val, device=dev, dtype=torch.int64)
+        dec_4d = ts_1d_dev.view(1, 1, n_assets)
         m_id_4d = m_id_1d.view(1, 1, n_assets)
         i_tp_4d = i_tp_1d.view(1, 1, n_assets)
         valid_4d = valid_1d.view(1, 1, n_assets)
@@ -10519,29 +12581,69 @@ def _install_v15_native_organs_hook(
         ):
             # Map legacy 5 modalities (prices, fundamentals, macro, news, charts) onto canonical
             # 8 streams (0:prices_daily, 4:fundamentals_pit, 3:macro_pit, 5:news_events, 2:intraday)
+            # W4-BUG-09a: preserve tri-state EraTag.STALE_PIT == 0 as active PIT data (`pres = 0`)
+            # instead of wiping `<= 0` into `ERA_ABSENT = -1`!
             _legacy_to_canon = ((0, 0), (1, 4), (2, 3), (3, 5), (4, 2))
             n_mm_cols = int(mm_raw.shape[1])
+            raw_mm_mode = batch.get("modality_mask_mode", "auto")
+            mm_mode_s = str(raw_mm_mode) if isinstance(raw_mm_mode, str) else "auto"
+            mm_float_era_mode = mm_mode_s in ("era_tag", "era_tristate")
             mm_dev = mm_raw.to(device=dev)
+            mm_is_signed_int = mm_dev.dtype in _SIGNED_TORCH_INT_DTYPES
+            mm_is_bool = mm_dev.dtype == torch.bool
             for b_col, c_idx in _legacy_to_canon:
                 if b_col < n_mm_cols and c_idx < m_streams:
-                    b_abs = ((~torch.isfinite(mm_dev[:, b_col])) | (mm_dev[:, b_col] <= 0)).view(
-                        1, 1, n_assets
-                    )
+                    col_v = mm_dev[:, b_col]
+                    if mm_is_bool:
+                        b_abs = (~col_v).view(1, 1, n_assets)
+                        b_stale = torch.zeros((1, 1, n_assets), device=dev, dtype=torch.bool)
+                    elif mm_is_signed_int:
+                        if mm_mode_s == "binary":
+                            b_abs = (col_v <= 0).view(1, 1, n_assets)
+                            b_stale = torch.zeros((1, 1, n_assets), device=dev, dtype=torch.bool)
+                        else:
+                            b_abs = (col_v < 0).view(1, 1, n_assets)
+                            b_stale = (col_v == 0).view(1, 1, n_assets) & (pres[..., c_idx] >= 0)
+                    elif mm_dev.is_floating_point():
+                        nf_c = ~torch.isfinite(col_v)
+                        if mm_float_era_mode:
+                            b_abs = (nf_c | (col_v < -0.5)).view(1, 1, n_assets)
+                            b_stale = ((~nf_c) & (col_v >= -0.5) & (col_v <= 0.5)).view(
+                                1, 1, n_assets
+                            ) & (pres[..., c_idx] >= 0)
+                        else:
+                            b_abs = (nf_c | (col_v <= 0.5)).view(1, 1, n_assets)
+                            b_stale = torch.zeros((1, 1, n_assets), device=dev, dtype=torch.bool)
+                    else:
+                        b_abs = (col_v <= 0).view(1, 1, n_assets)
+                        b_stale = torch.zeros((1, 1, n_assets), device=dev, dtype=torch.bool)
+                    b_abs = b_abs | (~valid_4d)
+                    b_stale = b_stale & valid_4d
                     pres[..., c_idx] = torch.where(
                         b_abs,
                         torch.full_like(pres[..., c_idx], -1),
-                        pres[..., c_idx],
+                        torch.where(
+                            b_stale,
+                            torch.zeros_like(pres[..., c_idx]),
+                            pres[..., c_idx],
+                        ),
                     )
                     abs_r[..., c_idx] = torch.where(
                         b_abs,
                         torch.full_like(abs_r[..., c_idx], int(LabelAbsentReason.ERA_ABSENT)),
-                        abs_r[..., c_idx],
+                        torch.where(
+                            b_stale,
+                            torch.full_like(abs_r[..., c_idx], int(LabelAbsentReason.OK)),
+                            abs_r[..., c_idx],
+                        ),
                     )
 
+        px_clean = torch.nan_to_num(
+            px.detach().to(device=dev, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        px_clean = torch.where(valid_1d.unsqueeze(-1), px_clean, torch.zeros_like(px_clean))
         typed_b = TypedEraBatch(
-            features=torch.nan_to_num(
-                px.detach().to(device=dev, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
-            ).view(1, 1, n_assets, -1),
+            features=px_clean.view(1, 1, n_assets, -1),
             presence_flags=pres,
             absent_reason=abs_r,
             asset_uid=aids_1d.view(1, 1, n_assets),
@@ -10556,29 +12658,55 @@ def _install_v15_native_organs_hook(
             data_mode=DataMode.MODE_A_PRE2024,
             original_ndim=2,
         )
-        all_pad_native = not (
-            valid_1d.is_cuda and torch.cuda.is_current_stream_capturing()
-        ) and not bool(valid_1d.any().item())
+        # Zero-sync all-PAD handling (`0` `__torch_dispatch__` host syncs!):
+        # - On CPU, `.detach().numpy().any()` reads C memory directly (`0` dispatch syncs) and skips
+        #   organ execution/buffer snapshots completely unless the batch is genuinely all-PAD.
+        # - On CUDA, `any_valid_b = valid_1d.any()` restores only `_is_step_mutable_buffer` buffers
+        #   via `torch.where`, never bumping autograd versions on constant buffers (`19Q` grids).
+        is_all_pad_cpu = (valid_1d.device.type == "cpu") and (
+            not bool(valid_1d.detach().numpy().any())
+        )
+        any_valid_b = valid_1d.any()
         organ_buf_snap: list[tuple[torch.Tensor, torch.Tensor]] = []
-        if all_pad_native and isinstance(organs_m, nn.Module):
-            organ_buf_snap = [
-                (bv_o, bv_o.detach().clone())
-                for _, bv_o in organs_m.named_buffers()
-                if isinstance(bv_o, torch.Tensor)
-            ]
-        ctx_mgr: Any = torch.no_grad() if all_pad_native else contextlib.nullcontext()
+        if isinstance(organs_m, nn.Module):
+            if is_all_pad_cpu:
+                organ_buf_snap = [
+                    (bv_o, bv_o.detach().clone())
+                    for _, bv_o in organs_m.named_buffers()
+                    if isinstance(bv_o, torch.Tensor)
+                ]
+            elif valid_1d.device.type != "cpu":
+                organ_buf_snap = [
+                    (bv_o, bv_o.detach().clone())
+                    for bn_o, bv_o in organs_m.named_buffers()
+                    if isinstance(bv_o, torch.Tensor) and _is_step_mutable_buffer(bn_o)
+                ]
+        pad_ctx: Any = torch.no_grad() if is_all_pad_cpu else contextlib.nullcontext()
         try:
-            with ctx_mgr:
-                h_4d = fh.view(1, 1, n_assets, -1)
+            with pad_ctx:
+                h_4d = torch.where(valid_1d.unsqueeze(-1), fh, torch.zeros_like(fh.detach())).view(
+                    1, 1, n_assets, -1
+                )
                 if era_mod is not None:
                     h_4d = era_mod(h_4d, typed_b)
                     invoked_set.add("era_adapter")
                 if dsa_mod is not None:
                     h_4d = dsa_mod(h_4d, typed_b)
                     invoked_set.add("dual_ssa_bridge")
-                h_v15 = h_4d.view(n_assets, -1)
-                if all_pad_native:
-                    h_v15 = torch.zeros_like(h_v15.detach())
+                if is_all_pad_cpu:
+                    h_v15 = torch.zeros_like(fh.detach())
+                else:
+                    h_v15 = torch.where(
+                        valid_1d.unsqueeze(-1),
+                        h_4d.view(n_assets, -1),
+                        torch.zeros_like(fh.detach()),
+                    )
+                if bad_ts_b is not None:
+                    h_v15 = torch.where(
+                        bad_ts_b.to(device=h_v15.device),
+                        torch.full_like(h_v15, float("nan")),
+                        h_v15,
+                    )
                 out["final_hidden"] = h_v15
                 if uhh_mod is not None:
                     uhh_out = uhh_mod(h_v15, fm8_partition_id=fm8_eff)
@@ -10592,7 +12720,7 @@ def _install_v15_native_organs_hook(
                                 and _uv.ndim >= 1
                                 and int(_uv.shape[0]) == n_assets
                             ):
-                                if all_pad_native:
+                                if is_all_pad_cpu:
                                     _uhh_upd[_uf.name] = torch.zeros_like(_uv.detach())
                                 else:
                                     _vm = valid_1d.to(device=_uv.device).view(
@@ -10610,16 +12738,44 @@ def _install_v15_native_organs_hook(
                         and alpha_cur.ndim == 2
                         and int(alpha_cur.shape[0]) == n_assets
                     ):
-                        if all_pad_native:
-                            out["alpha"] = torch.zeros_like(alpha_cur.detach())
+                        if is_all_pad_cpu:
+                            _apply_residual_delta_to_prediction_outputs(
+                                out, torch.zeros_like(alpha_cur.detach()), valid_1d
+                            )
                         else:
-                            n_h_a = min(
-                                int(alpha_cur.shape[1]),
-                                int(uhh_out.expected_simple_return.shape[1]),
-                            )
-                            u_sig_raw = uhh_out.expected_simple_return[:, :n_h_a].to(
-                                device=alpha_cur.device, dtype=torch.float64
-                            )
+                            esr = uhh_out.expected_simple_return
+                            n_uhh_h = int(esr.shape[1])
+                            n_alpha_h = int(alpha_cur.shape[1])
+                            # Align 10/12-slot UnifiedHorizonHead daily forecasts onto 6 daily
+                            # horizons (1d, 5d, 10d, 21d, 42d, 63d) instead of intraday 5m..1d_oc!
+                            if n_uhh_h == 10 and n_alpha_h == 6:
+                                u_aligned = torch.stack(
+                                    [
+                                        esr[:, 4],
+                                        esr[:, 6],
+                                        0.5 * (esr[:, 6] + esr[:, 7]),
+                                        esr[:, 7],
+                                        0.5 * (esr[:, 7] + esr[:, 8]),
+                                        esr[:, 8],
+                                    ],
+                                    dim=1,
+                                )
+                            elif n_uhh_h == 12 and n_alpha_h == 6:
+                                u_aligned = torch.stack(
+                                    [
+                                        esr[:, 6],
+                                        esr[:, 8],
+                                        0.5 * (esr[:, 8] + esr[:, 9]),
+                                        esr[:, 9],
+                                        0.5 * (esr[:, 9] + esr[:, 10]),
+                                        esr[:, 10],
+                                    ],
+                                    dim=1,
+                                )
+                            else:
+                                u_aligned = esr[:, : min(n_alpha_h, n_uhh_h)]
+                            n_h_a = int(u_aligned.shape[1])
+                            u_sig_raw = u_aligned.to(device=alpha_cur.device, dtype=torch.float64)
                             v_dev = valid_1d.to(device=alpha_cur.device)
                             p_safe = torch.where(
                                 v_dev,
@@ -10640,18 +12796,31 @@ def _install_v15_native_organs_hook(
                             )
                             cnt_b.scatter_add_(0, p_safe.unsqueeze(-1), v_f64)
                             mean_b = sum_b / cnt_b.clamp_min(1.0)
-                            u_sig_c = torch.where(
-                                v_dev.unsqueeze(-1),
-                                u_sig_raw - mean_b.index_select(0, p_safe),
-                                torch.zeros_like(u_sig_raw),
+                            u_sig_c = (
+                                0.02
+                                * torch.where(
+                                    v_dev.unsqueeze(-1),
+                                    u_sig_raw - mean_b.index_select(0, p_safe),
+                                    torch.zeros_like(u_sig_raw),
+                                )
                             ).to(dtype=alpha_cur.dtype)
-                            out["alpha"] = alpha_cur + 0.02 * u_sig_c
+                            if bad_ts_b is not None:
+                                u_sig_c = torch.where(
+                                    bad_ts_b.to(device=u_sig_c.device),
+                                    torch.full_like(u_sig_c, float("nan")),
+                                    u_sig_c,
+                                )
+                            _apply_residual_delta_to_prediction_outputs(out, u_sig_c, valid_1d)
         finally:
             if organ_buf_snap:
                 with torch.no_grad():
-                    for bv_o, orig_o in organ_buf_snap:
-                        if not torch.equal(bv_o, orig_o):
+                    if is_all_pad_cpu:
+                        for bv_o, orig_o in organ_buf_snap:
                             bv_o.copy_(orig_o)
+                    else:
+                        for bv_o, orig_o in organ_buf_snap:
+                            _av_b = any_valid_b.to(device=bv_o.device)
+                            bv_o.copy_(torch.where(_av_b, bv_o, orig_o))
         telemetry["v15_organs_invoked_steps"] = (
             int(telemetry.get("v15_organs_invoked_steps", 0)) + 1
         )
@@ -10697,7 +12866,9 @@ def _install_v15_wave3_arch_hook(
             device=device
         )
         w3_alpha_proj = nn.Linear(int(hidden_dim), 6, bias=False, dtype=torch.float32)
-        nn.init.orthogonal_(w3_alpha_proj.weight)
+        # EXP-BUG-01: calibrate readout scale to daily return units (0.02 vs 1.0) while keeping
+        # Single-Zero W_out=0 active (Step-0 0.000e+00 output identity + Step-0 w_out grad > 0).
+        nn.init.orthogonal_(w3_alpha_proj.weight, gain=0.02)
         w3_alpha_proj = w3_alpha_proj.to(device=device)
 
     model.v15_wave3_suite = w3_suite  # type: ignore[assignment]
@@ -10752,42 +12923,21 @@ def _install_v15_wave3_arch_hook(
             torch.full((n_assets,), -1, device=dev_h, dtype=torch.int64),
         )
         day_raw = batch.get("day_int")
-        if (
-            isinstance(day_raw, torch.Tensor)
-            and day_raw.ndim <= 1
-            and int(day_raw.numel()) == 1
-            and not day_raw.is_floating_point()
-            and not day_raw.is_complex()
-            and day_raw.dtype != torch.bool
-        ):
-            ts_1d = (
-                day_raw.detach().to(device=dev_h, dtype=torch.int64).reshape(1).expand(n_assets)
-                * _NS_PER_DAY_PY
-            )
-        elif (
-            isinstance(day_raw, np.ndarray)
-            and not isinstance(day_raw, np.ma.MaskedArray)
-            and day_raw.ndim == 0
-            and day_raw.dtype != np.bool_
-            and np.issubdtype(day_raw.dtype, np.integer)
-        ):
-            ts_1d = torch.full(
-                (n_assets,), int(day_raw.item()) * _NS_PER_DAY_PY, device=dev_h, dtype=torch.int64
-            )
-        elif isinstance(day_raw, (int, np.integer)) and not isinstance(day_raw, (bool, np.bool_)):
-            ts_1d = torch.full(
-                (n_assets,), int(day_raw) * _NS_PER_DAY_PY, device=dev_h, dtype=torch.int64
-            )
-        else:
-            ts_1d = torch.full(
-                (n_assets,), 1_672_531_200_000_000_000, device=dev_h, dtype=torch.int64
-            )
+        _, ts_1d, bad_ts_b = _resolve_mode_a_day_ts_ns_zero_sync(
+            day_raw, n_assets=n_assets, device=dev_h
+        )
 
         # Pure zero-sync path (0 `.item()` calls): V15Wave3ArchitectureSuite already handles
         # partial and all-PAD=-1 batches with 0 host syncs and exact 0.000e+00 output.
         h_w3 = suite_m(fh, fm8_partition_ids=fm8_eff, timestamps_ns=ts_1d)
         vm_2d = valid_1d.unsqueeze(-1)
         h_w3_clean = torch.where(vm_2d, h_w3, torch.zeros_like(h_w3))
+        if bad_ts_b is not None:
+            h_w3_clean = torch.where(
+                bad_ts_b.to(device=h_w3_clean.device),
+                torch.full_like(h_w3_clean, float("nan")),
+                h_w3_clean,
+            )
         delta_h = torch.where(vm_2d, h_w3_clean - fh, torch.zeros_like(fh))
         out["final_hidden"] = h_w3_clean
 
@@ -10818,16 +12968,13 @@ def _install_v15_wave3_arch_hook(
                 da_64 - mean_b.index_select(0, p_safe),
                 torch.zeros_like(da_64),
             ).to(dtype=alpha_cur.dtype)
-            if n_h_a == int(alpha_cur.shape[1]):
-                alpha_next = alpha_cur + da_centered
-            else:
-                pad_z = torch.zeros(
-                    (n_assets, int(alpha_cur.shape[1]) - n_h_a),
-                    device=alpha_cur.device,
-                    dtype=alpha_cur.dtype,
+            if bad_ts_b is not None:
+                da_centered = torch.where(
+                    bad_ts_b.to(device=da_centered.device),
+                    torch.full_like(da_centered, float("nan")),
+                    da_centered,
                 )
-                alpha_next = alpha_cur + torch.cat([da_centered, pad_z], dim=1)
-            out["alpha"] = torch.where(v_dev.unsqueeze(-1), alpha_next, torch.zeros_like(alpha_cur))
+            _apply_residual_delta_to_prediction_outputs(out, da_centered, valid_1d)
 
         telemetry["wave3_arch_invoked_steps"] = (
             int(telemetry.get("wave3_arch_invoked_steps", 0)) + 1
@@ -10859,6 +13006,8 @@ _FM8_NON_ASSET_OUT_KEYS: frozenset[str] = frozenset(
         "last_tool_loads",
         "energy_trajectory",
         "structural_energy_trajectory",
+        "horizon_scales",
+        "quantile_levels",
     }
 )
 
@@ -10952,6 +13101,39 @@ def _merge_fm8_output_tree(
                 )
                 for j in range(len(first))
             ]
+        return first
+    if isinstance(first, tuple):
+        if len(first) > 0 and all(
+            isinstance(v_i, tuple) and len(v_i) == len(first) for _, _, v_i in part_outputs
+        ):
+            return tuple(
+                _merge_fm8_output_tree(
+                    [(idx_i, np_i, v_i[j]) for idx_i, np_i, v_i in part_outputs],
+                    n_assets,
+                    total_valid,
+                    key_name=key_name,
+                )
+                for j in range(len(first))
+            )
+        return first
+    if dataclasses.is_dataclass(first) and not isinstance(first, type):
+        if all(type(v_i) is type(first) for _, _, v_i in part_outputs):
+            dc_updates: dict[str, Any] = {}
+            for dc_f in dataclasses.fields(first):
+                f_val0 = getattr(first, dc_f.name)
+                if isinstance(f_val0, (torch.Tensor, dict, list, tuple)) or (
+                    dataclasses.is_dataclass(f_val0) and not isinstance(f_val0, type)
+                ):
+                    dc_updates[dc_f.name] = _merge_fm8_output_tree(
+                        [
+                            (idx_i, np_i, getattr(v_i, dc_f.name))
+                            for idx_i, np_i, v_i in part_outputs
+                        ],
+                        n_assets,
+                        total_valid,
+                        key_name=dc_f.name,
+                    )
+            return dataclasses.replace(first, **dc_updates) if dc_updates else first
         return first
     return first
 
@@ -11126,7 +13308,7 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 )
             }
             try:
-                with torch.no_grad():
+                with torch.no_grad(), f5_known_active_fm8_codes_context((17,)):
                     dummy_out = _call_orig_fs_iso(_self, zero_batch, None, zero_kw)
             finally:
                 with torch.no_grad():
@@ -11179,8 +13361,20 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                             if not torch.equal(bv_s, orig_s):
                                 bv_s.copy_(orig_s)
                 st_p_in = prev_part_states.get(pid_i, None)
+                is_legal_pid = pid_i in (17, 18, 22, 23, 35, 38, 39, 52, 53)
+                prev_matches_pid = st_p_in is None or (
+                    isinstance(st_p_in, dict) and st_p_in.get("_fm8_verified_pure_pid") == pid_i
+                )
+                hint_ctx = (
+                    f5_known_active_fm8_codes_context(
+                        (pid_i,), pure_single_unmasked=bool(prev_matches_pid)
+                    )
+                    if is_legal_pid
+                    else contextlib.nullcontext()
+                )
                 if single_unmasked:
-                    out_p = _call_orig_fs_iso(_self, batch, st_p_in, kwargs)
+                    with hint_ctx:
+                        out_p = _call_orig_fs_iso(_self, batch, st_p_in, kwargs)
                     single_out = out_p
                     total_valid = n_assets
                 else:
@@ -11200,9 +13394,12 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                             and int(fv.shape[0]) == n_assets
                         ):
                             sub_kw[fk] = fv.index_select(0, idx_dev.to(device=fv.device))
-                    out_p = _call_orig_fs_iso(_self, sub_b, st_p_in, sub_kw)
+                    with hint_ctx:
+                        out_p = _call_orig_fs_iso(_self, sub_b, st_p_in, sub_kw)
                     part_outputs.append((idx_dev, n_p, out_p))
                 if isinstance(out_p, dict) and "state" in out_p:
+                    if is_legal_pid and isinstance(out_p["state"], dict):
+                        out_p["state"]["_fm8_verified_pure_pid"] = pid_i
                     next_part_states[pid_i] = out_p["state"]
                 next_part_bufs[pid_i] = {bn: bv.detach().clone() for bn, bv in mut_buf_refs}
             fwd_completed = True
@@ -11430,6 +13627,14 @@ def _update_rid_obj_v15_flags(
     fixed_head_dim: int,
     v15_denoise_v2: bool = False,
     v15_wave3_arch: bool = False,
+    use_wsd_bema_tail: bool = False,
+    bema_rho: float = 1.0,
+    bema_kappa: float = 0.5,
+    bema_eta: float = 0.5,
+    bema_lag_scale: float = 1.0,
+    wsd_warmup_frac: float = 0.05,
+    wsd_cooldown_frac: float = 0.20,
+    mup_base_width: int = 0,
 ) -> dict[str, Any]:
     """Append non-default V15 CLI flags to `rid_obj` without breaking legacy `rid_hash`."""
     if bool(v15_native_mode):
@@ -11448,6 +13653,16 @@ def _update_rid_obj_v15_flags(
         rid_obj["tail_clamp_mode"] = str(tail_clamp_mode)
     if int(fixed_head_dim) > 0:
         rid_obj["fixed_head_dim"] = int(fixed_head_dim)
+    if int(mup_base_width) > 0:
+        rid_obj["mup_base_width"] = int(mup_base_width)
+    if bool(use_wsd_bema_tail):
+        rid_obj["use_wsd_bema_tail"] = True
+        rid_obj["bema_rho"] = float(bema_rho)
+        rid_obj["bema_kappa"] = float(bema_kappa)
+        rid_obj["bema_eta"] = float(bema_eta)
+        rid_obj["bema_lag_scale"] = float(bema_lag_scale)
+        rid_obj["wsd_warmup_frac"] = float(wsd_warmup_frac)
+        rid_obj["wsd_cooldown_frac"] = float(wsd_cooldown_frac)
     return rid_obj
 
 
@@ -11533,9 +13748,13 @@ def build_v15_native_bundle(
 
     dev = torch.device("cpu") if device is None else torch.device(device)
     if int(fixed_head_dim) > 0:
+        if d_eff < int(fixed_head_dim) or (d_eff % int(fixed_head_dim) != 0):
+            raise ValueError(
+                f"fixed_head_dim={fixed_head_dim} must evenly divide hidden_dim={d_eff}"
+            )
         n_heads_eff = max(1, d_eff // int(fixed_head_dim))
     else:
-        n_heads_eff = 4 if (d_eff % 4 == 0 and d_eff >= 16) else (2 if d_eff % 2 == 0 else 1)
+        n_heads_eff = resolve_trainer_safe_head_count(d_eff, max_head_dim=128)
     n_kv_eff = 2 if (n_heads_eff % 2 == 0 and n_heads_eff >= 2) else 1
     uhh_horizons = int(n_horizons) if int(n_horizons) in (10, 12) else 10
     v15_organs: dict[str, nn.Module] = {
@@ -11583,7 +13802,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     _configure_cli_runtime(cpu_threads=2)
     ns = parse_args(argv)
     if ns.smoke_synthetic:
-        run_smoke_synthetic(device_str=ns.device, precision=ns.precision)
+        run_smoke_synthetic(
+            device_str=ns.device,
+            precision=ns.precision,
+            cuda_memory_fraction=float(ns.cuda_memory_fraction),
+            max_unified_mem_gib=float(ns.max_unified_mem_gib),
+        )
     else:
         run_production_campaign(ns)
 

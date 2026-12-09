@@ -43,6 +43,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fractions import Fraction
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -52,12 +53,19 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from mars_titan.ops.blackwell_fp32_profile import (
     DEFAULT_CUDA_ALLOCATOR_CONF,
+    DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    DEFAULT_MIN_OS_HEADROOM_GIB,
+    DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
     HARDWARE_SPECS,
     SM120_CUDA_ALLOCATOR_CONF,
     HardwareTarget,
+    compute_safe_unified_cuda_memory_fraction,
+    read_linux_proc_meminfo_bytes,
 )
 
 __all__ = [
+    "BEMA_OFFLOAD_OPTIMIZER_MODES",
+    "BEMA_OFFLOAD_PINNED_RING_BYTES",
     "CANONICAL_FAMILY_EFFECTIVE_DEPTH",
     "CANONICAL_FAMILY_PARAM_POLYNOMIALS",
     "CANONICAL_WIDTH_LADDER",
@@ -69,7 +77,10 @@ __all__ = [
     "SM121_MIN_SAFETY_MULT",
     "SM121_TOTAL_UNIFIED_GIB",
     "SM121_USABLE_UNIFIED_GIB",
+    "V15_CANONICAL_DEFAULT_DEPTH",
+    "V15_FULLSTACK_FAMILY_PARAM_SPECS",
     "VALID_CONCURRENCY_POLICIES",
+    "VALID_SHARDING_MODES",
     "AsyncTelemetryHandle",
     "BackoffStage",
     "BlackwellAsyncPrefetchPipeline",
@@ -78,17 +89,21 @@ __all__ = [
     "ConcurrencyJobSpec",
     "ConcurrencyPlan",
     "ConcurrencyPolicy",
+    "DynamicHardwareMemoryPool",
     "MPSWaveScheduler",
     "OOMBudgetInfeasibleError",
     "OOMProofCertificate",
     "OOMProofSlotGuard",
     "PlannedWave",
     "PureFP32CUDAGraphRunner",
+    "ShardingMode",
     "SlotGuardDecision",
     "SlotPausedFailClosedError",
     "StrictFP32ViolationError",
     "TensorStaticSpec",
     "UltraWideFeasibilityVerdict",
+    "V15FullStackFeasibilityVerdict",
+    "V15FullStackParamEstimate",
     "WaveSchedulePlan",
     "WorkerSlotAssignment",
     "assert_strict_ieee_fp32_knobs",
@@ -97,22 +112,39 @@ __all__ = [
     "compute_oom_proof_concurrency_plan",
     "enforce_strict_ieee_fp32_knobs",
     "evaluate_ultrawide_family_feasibility",
+    "evaluate_v15_fullstack_feasibility",
     "exact_family_param_count",
+    "exact_v15_fullstack_param_count",
     "get_memory_pool_spec",
     "normalize_hardware_target",
     "pack_oom_proof_waves",
     "read_fp32_precision_knobs",
+    "resolve_dynamic_memory_pool_spec",
     "strict_ieee_fp32_guard",
+    "validate_bema_cpu_offload_policy",
     "validate_strict_fp32_tensor",
 ]
 
 _logger = logging.getLogger(__name__)
 
 ConcurrencyPolicy = Literal["rung3_strict_cap2", "dynamic_mps_oom_proof"]
+ShardingMode = Literal["ddp", "zero2", "fsdp"]
 
 VALID_CONCURRENCY_POLICIES: tuple[ConcurrencyPolicy, ...] = (
     "rung3_strict_cap2",
     "dynamic_mps_oom_proof",
+)
+VALID_SHARDING_MODES: tuple[ShardingMode, ...] = ("ddp", "zero2", "fsdp")
+_SHARDING_MODE_ALIASES: Mapping[str, ShardingMode] = MappingProxyType(
+    {
+        "ddp": "ddp",
+        "replicated_ddp": "ddp",
+        "zero2": "zero2",
+        "zero_2": "zero2",
+        "fsdp": "fsdp",
+        "fsdp_zero3": "fsdp",
+        "zero3": "fsdp",
+    }
 )
 
 PYTORCH_FP32_PRECISION_KNOB_NAMES: tuple[str, ...] = (
@@ -174,6 +206,114 @@ CANONICAL_FAMILY_EFFECTIVE_DEPTH: Mapping[str, int] = MappingProxyType(
     }
 )
 
+# Calibrated V15 full-stack (Backbone + V15Coupling/Era + DualSSA + UHH + Wave-3 + Wave-4 +
+# HEDLoss) exact rational parameter specs per canonical family F1..F5 matching #3160/#3186
+# exact meta-device counts within <0.35% across 500M, 1B, and 4B for BOTH DS2 and DS1_MM3,
+# plus exact frozen_shadowed_params (+4 B/p static VRAM only, 0 B/p optimizer state).
+V15_FULLSTACK_FAMILY_PARAM_SPECS: Mapping[str, Mapping[str, Fraction]] = MappingProxyType(
+    {
+        "F1": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": Fraction(1853, 100),
+                "backbone_base_d2_ds1_mm3": Fraction(3035, 100),
+                "per_layer_d2": Fraction(4, 1),
+                "v15_native_d2": Fraction(61, 2),
+                "wave3_d2": Fraction(623, 10),
+                "wave4_d2": Fraction(16, 1),
+                "linear_d": Fraction(2000, 1),
+                "phys_d_mult": Fraction(4, 1),
+                "frozen_d2": Fraction(7, 1),
+                "frozen_d1": Fraction(47, 1),
+            }
+        ),
+        "F2": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": Fraction(31, 1),
+                "backbone_base_d2_ds1_mm3": Fraction(45, 1),
+                "per_layer_d2": Fraction(4, 1),
+                "v15_native_d2": Fraction(61, 2),
+                "wave3_d2": Fraction(227, 4),
+                "wave4_d2": Fraction(20, 1),
+                "linear_d": Fraction(2100, 1),
+                "phys_d_mult": Fraction(4, 1),
+                "frozen_d2": Fraction(2, 1),
+                "frozen_d1": Fraction(30, 1),
+            }
+        ),
+        "F3": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": Fraction(7793, 100),
+                "backbone_base_d2_ds1_mm3": Fraction(801, 10),
+                "per_layer_d2": Fraction(4, 1),
+                "v15_native_d2": Fraction(61, 2),
+                "wave3_d2": Fraction(231, 4),
+                "wave4_d2": Fraction(16, 1),
+                "linear_d": Fraction(2100, 1),
+                "phys_d_mult": Fraction(4, 1),
+                "frozen_d2": Fraction(6, 1),
+                "frozen_d1": Fraction(34, 1),
+            }
+        ),
+        "F4": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": Fraction(44, 1),
+                "backbone_base_d2_ds1_mm3": Fraction(5605, 100),
+                "per_layer_d2": Fraction(4, 1),
+                "v15_native_d2": Fraction(61, 2),
+                "wave3_d2": Fraction(251, 4),
+                "wave4_d2": Fraction(20, 1),
+                "linear_d": Fraction(2100, 1),
+                "phys_d_mult": Fraction(4, 1),
+                "frozen_d2": Fraction(9, 2),
+                "frozen_d1": Fraction(76, 1),
+            }
+        ),
+        "F5": MappingProxyType(
+            {
+                "backbone_base_d2_ds2": Fraction(8957, 100),
+                "backbone_base_d2_ds1_mm3": Fraction(90, 1),
+                "per_layer_d2": Fraction(4, 1),
+                "v15_native_d2": Fraction(61, 2),
+                "wave3_d2": Fraction(673, 10),
+                "wave4_d2": Fraction(16, 1),
+                "linear_d": Fraction(2000, 1),
+                "phys_d_mult": Fraction(4, 1),
+                "frozen_d2": Fraction(4, 1),
+                "frozen_d1": Fraction(17, 1),
+            }
+        ),
+    }
+)
+
+V15_CANONICAL_DEFAULT_DEPTH: Mapping[str, int] = MappingProxyType(
+    {
+        "F1": 5,
+        "F2": 5,
+        "F3": 8,
+        "F4": 5,
+        "F5": 5,
+    }
+)
+
+_V15_CANONICAL_4B_DEPTH: Mapping[str, int] = MappingProxyType(
+    {
+        "F1": 6,
+        "F2": 6,
+        "F3": 8,
+        "F4": 6,
+        "F5": 6,
+    }
+)
+
+# 4 x 16 MiB pinned D2H/H2D staging ring for discrete ScheduleFreeMuon BEMA CPU offload.
+BEMA_OFFLOAD_PINNED_RING_BYTES: int = 64 * 1024 * 1024
+BEMA_OFFLOAD_OPTIMIZER_MODES: frozenset[str] = frozenset(
+    {
+        "sf_muon_bema_cpu_offload",
+        "sf_muon_mom0_bema_cpu_offload",
+    }
+)
+
 # Pure-IEEE-FP32 (vram_bytes_per_param, host_offload_bytes_per_param) optimizer layouts.
 OPTIMIZER_STATE_BYTES_PER_PARAM: Mapping[str, tuple[int, int]] = MappingProxyType(
     {
@@ -181,6 +321,14 @@ OPTIMIZER_STATE_BYTES_PER_PARAM: Mapping[str, tuple[int, int]] = MappingProxyTyp
         "adamw_cpu_offload_8b": (8, 8),
         "muon_12b": (12, 0),
         "muon_cpu_offload_8b": (8, 4),
+        # V15 ScheduleFreeMuonOptimizer pure IEEE FP32 (#1934) layouts:
+        "sf_muon_pre_cooldown_20b": (20, 0),
+        "sf_muon_20b": (20, 0),
+        "sf_muon_wsd_bema_28b": (28, 0),
+        "sf_muon_bema_cpu_offload": (20, 8),
+        "sf_muon_mom0_16b": (16, 0),
+        "sf_muon_mom0_wsd_bema_24b": (24, 0),
+        "sf_muon_mom0_bema_cpu_offload": (16, 8),
     }
 )
 
@@ -233,25 +381,46 @@ _ALLOWED_AUX_TORCH_DTYPES: frozenset[torch.dtype] = frozenset(
 _TARGET_ALIASES: Mapping[str, HardwareTarget] = MappingProxyType(
     {
         "sm_120": "sm_120",
+        "1x_rtx_pro_6000": "sm_120",
+        "1x_rtx_pro_6000_96g": "sm_120",
         "rtx_pro_6000": "sm_120",
+        "rtx_pro_6000_sm120": "sm_120",
         "rtx_pro_6000_blackwell": "sm_120",
+        "2x_rtx_pro_6000": "sm_120",
+        "2x_rtx_pro_6000_192g": "sm_120",
+        "2x_rtx_pro_6000_sm120": "sm_120",
+        "2x_sm_120": "sm_120",
+        "dual_rtx_pro_6000": "sm_120",
         "colab_g4": "sm_120",
         "colab_g4_sm120": "sm_120",
         "colab_g4_rtx_pro_6000": "sm_120",
         "gb202": "sm_120",
         "sm_121": "sm_121",
         "dgx_gb10": "sm_121",
+        "dgx_gb10_unified_le117g": "sm_121",
         "gb10": "sm_121",
         "gb10_sm121": "sm_121",
         "dgx_spark": "sm_121",
         "sm_90": "sm_90",
         "sm_90a": "sm_90",
         "h100": "sm_90",
+        "h100_80g": "sm_90",
         "h100_80gb": "sm_90",
+        "h100_sm90": "sm_90",
         "h100_sxm5": "sm_90",
         "colab_h100": "sm_90",
         "gh100": "sm_90",
         "cpu": "cpu",
+    }
+)
+
+_MULTI_GPU_TARGET_COUNTS: Mapping[str, int] = MappingProxyType(
+    {
+        "2x_rtx_pro_6000": 2,
+        "2x_rtx_pro_6000_192g": 2,
+        "2x_rtx_pro_6000_sm120": 2,
+        "2x_sm_120": 2,
+        "dual_rtx_pro_6000": 2,
     }
 )
 
@@ -762,16 +931,6 @@ def evaluate_ultrawide_family_feasibility(
     act_bytes = Fraction(9, 2) * d_eff * rows_i * d_int * 4 * ckpt_factor + Fraction(
         rows_i * (12 * 20 * 8 + 286 * 4), 1
     )
-    model_vram_bytes = Fraction(p_cnt * (vram_bpp + extra_bpp), 1)
-    host_offload_bytes = Fraction(p_cnt * host_bpp, 1)
-    total_vram_bytes = model_vram_bytes + act_bytes
-
-    extra_host_f = _require_rational(
-        extra_worker_host_ram_gib, "extra_worker_host_ram_gib", allow_zero=True
-    )
-    vram_gib_f = total_vram_bytes / _BYTES_PER_GIB
-    host_priv_gib_f = host_offload_bytes / _BYTES_PER_GIB + extra_host_f
-
     params = _resolve_budget_params(
         target=target,
         policy=policy,
@@ -784,6 +943,24 @@ def evaluate_ultrawide_family_feasibility(
         max_workers=None,
     )
     spec = params.spec
+
+    model_vram_bytes = Fraction(p_cnt * (vram_bpp + extra_bpp), 1)
+    host_offload_bytes = Fraction(p_cnt * host_bpp, 1)
+    ring_bytes = (
+        Fraction(BEMA_OFFLOAD_PINNED_RING_BYTES, 1)
+        if opt_key in BEMA_OFFLOAD_OPTIMIZER_MODES
+        else Fraction(0, 1)
+    )
+    total_vram_bytes = model_vram_bytes + act_bytes + ring_bytes
+
+    extra_host_f = _require_rational(
+        extra_worker_host_ram_gib, "extra_worker_host_ram_gib", allow_zero=True
+    )
+    vram_gib_f = total_vram_bytes / _BYTES_PER_GIB
+    # On unified sm_121, peak_vram_gib + worker_private_ram_gib share one physical pool, so add
+    # ring_bytes once (in total_vram_bytes) rather than double-counting it on host_priv_gib_f.
+    host_ring_bytes = Fraction(0, 1) if spec.is_unified_memory else ring_bytes
+    host_priv_gib_f = (host_offload_bytes + host_ring_bytes) / _BYTES_PER_GIB + extra_host_f
     saved_bytes = Fraction(0, 1) if spec.is_unified_memory else host_offload_bytes
     job_tmpl = ConcurrencyJobSpec(
         job_id=f"{family_id}_d{d_int}",
@@ -897,6 +1074,644 @@ def evaluate_ultrawide_family_feasibility(
         cpu_offload_vram_saved_bytes_exact=saved_bytes,
         bottleneck_resource=plan.bottleneck_resource,
         remediations=(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# V15 Full-Stack 500M / 1B / 4B Unified vs Discrete Memory & Sharding Engine
+# (MEM-BUG-02, MEM-BUG-03, MEM-BUG-05, MEM-BUG-06)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicHardwareMemoryPool:
+    """Dynamic /proc/meminfo-aware unified vs discrete hardware pool in exact ``Fraction`` GiB."""
+
+    tier_id: str
+    target: HardwareTarget
+    is_unified_memory: bool
+    num_gpus: int
+    per_device_vram_gib: Fraction
+    per_device_usable_vram_gib: Fraction
+    aggregate_vram_gib: Fraction
+    aggregate_usable_vram_gib: Fraction
+    total_host_ram_gib: Fraction
+    usable_host_ram_gib: Fraction
+    host_used_gib: Fraction
+    max_unified_system_gib: Fraction | None
+    bema_cpu_offload_allowed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class V15FullStackParamEstimate:
+    """Calibrated V15 full-stack trainable & frozen_shadowed parameter breakdown (F1..F5)."""
+
+    family_id: str
+    width: int
+    depth: int
+    multimodal_tier: Literal["DS2", "DS1_MM3"]
+    phys_dim: int
+    backbone_params: int
+    v15_native_params: int
+    wave3_params: int
+    wave4_params: int
+    trainable_params: int
+    frozen_shadowed_params: int
+    total_resident_params: int
+
+
+@dataclass(frozen=True, slots=True)
+class V15FullStackFeasibilityVerdict:
+    """Exact-``Fraction`` V15 500M/1B/4B feasibility verdict across unified & discrete tiers."""
+
+    family_id: str
+    width: int
+    depth: int
+    multimodal_tier: Literal["DS2", "DS1_MM3"]
+    target: HardwareTarget
+    tier_id: str
+    num_gpus: int
+    sharding_mode: ShardingMode
+    optimizer_mode: str
+    bema_cpu_offload_requested: bool
+    bema_cpu_offload_effective: bool
+    is_unified_memory: bool
+    trainable_params: int
+    frozen_shadowed_params: int
+    total_resident_params: int
+    feasible: bool
+    per_gpu_static_vram_bytes_exact: Fraction
+    frozen_static_vram_bytes_exact: Fraction
+    bema_pinned_ring_bytes_exact: Fraction
+    host_offload_bytes_exact: Fraction
+    cpu_offload_vram_saved_bytes_exact: Fraction
+    per_gpu_vram_req_gib_exact: Fraction
+    per_gpu_vram_limit_gib_exact: Fraction
+    host_req_gib_exact: Fraction
+    host_limit_gib_exact: Fraction
+    unified_req_gib_exact: Fraction | None
+    unified_limit_gib_exact: Fraction | None
+    bottleneck_resource: Literal["vram", "host_ram", "unified_memory", "none"]
+    remediations: tuple[str, ...]
+
+
+def _normalize_sharding_mode(sharding_mode: Any) -> ShardingMode:
+    if type(sharding_mode) is not str:
+        raise TypeError(f"sharding_mode must be str, got {type(sharding_mode).__name__}")
+    resolved = _SHARDING_MODE_ALIASES.get(sharding_mode.strip().lower())
+    if resolved is None:
+        raise ValueError(
+            f"sharding_mode must be one of {VALID_SHARDING_MODES}, got {sharding_mode!r}"
+        )
+    return resolved
+
+
+def _normalize_multimodal_tier(multimodal_tier: Any) -> Literal["DS2", "DS1_MM3"]:
+    if type(multimodal_tier) is not str:
+        raise TypeError(f"multimodal_tier must be str, got {type(multimodal_tier).__name__}")
+    norm = multimodal_tier.strip().upper()
+    if norm == "DS2":
+        return "DS2"
+    if norm in ("DS1_MM3", "DS1"):
+        return "DS1_MM3"
+    raise ValueError(f"multimodal_tier must be 'DS2' or 'DS1_MM3', got {multimodal_tier!r}")
+
+
+def resolve_dynamic_memory_pool_spec(
+    target: str,
+    *,
+    num_gpus: int | None = None,
+    meminfo_path: str | Path | None = None,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    min_os_headroom_gib: float = DEFAULT_MIN_OS_HEADROOM_GIB,
+    safety_margin_gib: float = DEFAULT_UNIFIED_SAFETY_MARGIN_GIB,
+    min_discrete_host_os_headroom_gib: float = 16.0,
+) -> DynamicHardwareMemoryPool:
+    """Resolve dynamic unified (``<= 117 GiB``) vs discrete (``/proc/meminfo`` host) pool."""
+    raw_key = _require_nonempty_id(target, "target").lower()
+    hw_target = normalize_hardware_target(target)
+    base_spec = MEMORY_POOL_SPECS[hw_target]
+
+    inferred_gpus = _MULTI_GPU_TARGET_COUNTS.get(raw_key, 1)
+    gpu_count = (
+        inferred_gpus
+        if num_gpus is None
+        else _require_strict_int(num_gpus, "num_gpus", min_value=1)
+    )
+    if base_spec.is_unified_memory and gpu_count != 1:
+        raise ValueError(
+            f"Unified-memory target {target!r} ({hw_target}) supports num_gpus=1 only, "
+            f"got num_gpus={gpu_count}"
+        )
+
+    max_uni_f = _require_rational(max_unified_system_gib, "max_unified_system_gib")
+    min_os_f = _require_rational(min_os_headroom_gib, "min_os_headroom_gib")
+    margin_f = _require_rational(safety_margin_gib, "safety_margin_gib")
+    disc_os_f = _require_rational(
+        min_discrete_host_os_headroom_gib, "min_discrete_host_os_headroom_gib", allow_zero=True
+    )
+
+    if (host_total_bytes is None) != (host_available_bytes is None):
+        raise ValueError(
+            "Partial host memory telemetry: provide BOTH host_total_bytes and host_available_bytes"
+        )
+
+    h_tot_b: int | None = None
+    h_avail_b: int | None = None
+    if host_total_bytes is not None and host_available_bytes is not None:
+        h_tot_b = _require_strict_int(host_total_bytes, "host_total_bytes", min_value=1)
+        h_avail_b = _require_strict_int(host_available_bytes, "host_available_bytes", min_value=1)
+        if h_avail_b > h_tot_b:
+            raise ValueError(
+                f"host_available_bytes ({h_avail_b}) cannot exceed host_total_bytes ({h_tot_b})"
+            )
+    elif meminfo_path is not None:
+        h_tot_b, h_avail_b = read_linux_proc_meminfo_bytes(meminfo_path)
+
+    if base_spec.is_unified_memory:
+        if h_tot_b is None or h_avail_b is None:
+            proc_mi = Path("/proc/meminfo")
+            if proc_mi.is_file():
+                try:
+                    probe_tot, probe_avail = read_linux_proc_meminfo_bytes(proc_mi)
+                    probe_gib = float(probe_tot) / float(_BYTES_PER_GIB)
+                    if 100.0 <= probe_gib <= 140.0:
+                        h_tot_b, h_avail_b = probe_tot, probe_avail
+                except (OSError, ValueError):
+                    h_tot_b, h_avail_b = None, None
+        if h_tot_b is None or h_avail_b is None:
+            # Canonical headless DGX GB10 baseline: 121.69 GiB total, 10.0 GiB OS baseline
+            h_tot_b = int(round(float(SM121_TOTAL_UNIFIED_GIB) * _BYTES_PER_GIB))
+            h_avail_b = h_tot_b - 10 * _BYTES_PER_GIB
+
+        safe_frac = compute_safe_unified_cuda_memory_fraction(
+            host_total_bytes=h_tot_b,
+            host_available_bytes=h_avail_b,
+            gpu_total_bytes=h_tot_b,
+            max_total_system_gib=float(max_uni_f),
+            min_os_headroom_gib=float(min_os_f),
+            safety_margin_gib=float(margin_f),
+        )
+        tot_gib = Fraction(h_tot_b, _BYTES_PER_GIB)
+        used_gib = Fraction(h_tot_b - h_avail_b, _BYTES_PER_GIB)
+        usable_gib = Fraction(safe_frac) * tot_gib
+        hard_rem = max_uni_f - used_gib
+        if usable_gib > hard_rem:
+            usable_gib = hard_rem
+        if usable_gib <= 0:
+            raise MemoryError(
+                f"Insufficient unified-memory headroom on {target!r}: "
+                f"host_used={_ceil_fp64(used_gib):.2f} GiB, cap={float(max_uni_f):.1f} GiB"
+            )
+        return DynamicHardwareMemoryPool(
+            tier_id="dgx_gb10_unified_le117g",
+            target="sm_121",
+            is_unified_memory=True,
+            num_gpus=1,
+            per_device_vram_gib=tot_gib,
+            per_device_usable_vram_gib=usable_gib,
+            aggregate_vram_gib=tot_gib,
+            aggregate_usable_vram_gib=usable_gib,
+            total_host_ram_gib=tot_gib,
+            usable_host_ram_gib=usable_gib,
+            host_used_gib=used_gib,
+            max_unified_system_gib=max_uni_f,
+            bema_cpu_offload_allowed=False,
+        )
+
+    # Discrete GPU or CPU target: read live /proc/meminfo host DDR5 when available!
+    if h_tot_b is None or h_avail_b is None:
+        proc_mi = Path("/proc/meminfo")
+        if proc_mi.is_file():
+            try:
+                h_tot_b, h_avail_b = read_linux_proc_meminfo_bytes(proc_mi)
+            except (OSError, ValueError):
+                h_tot_b, h_avail_b = None, None
+
+    if h_tot_b is not None and h_avail_b is not None:
+        tot_host_gib = Fraction(h_tot_b, _BYTES_PER_GIB)
+        avail_host_gib = Fraction(h_avail_b, _BYTES_PER_GIB)
+        used_host_gib = tot_host_gib - avail_host_gib
+        usable_host_gib = max(Fraction(0, 1), avail_host_gib - disc_os_f)
+    else:
+        if hw_target == "sm_120":
+            tot_host_gib = Fraction(256, 1) if gpu_count >= 2 else Fraction(176, 1)
+            usable_host_gib = max(Fraction(0, 1), tot_host_gib - disc_os_f)
+            used_host_gib = Fraction(0, 1)
+        else:
+            tot_host_gib = base_spec.total_host_ram_gib
+            usable_host_gib = base_spec.usable_host_ram_gib
+            used_host_gib = tot_host_gib - usable_host_gib
+
+    if hw_target == "sm_120":
+        tier_id = (
+            "2x_rtx_pro_6000_192g"
+            if gpu_count == 2
+            else (
+                "1x_rtx_pro_6000_96g"
+                if gpu_count == 1
+                else f"{gpu_count}x_rtx_pro_6000_{gpu_count * 96}g"
+            )
+        )
+    elif hw_target == "sm_90":
+        tier_id = "h100_80g" if gpu_count == 1 else f"{gpu_count}x_h100_{gpu_count * 80}g"
+    else:
+        tier_id = "cpu"
+
+    return DynamicHardwareMemoryPool(
+        tier_id=tier_id,
+        target=hw_target,
+        is_unified_memory=False,
+        num_gpus=gpu_count,
+        per_device_vram_gib=base_spec.total_vram_gib,
+        per_device_usable_vram_gib=base_spec.usable_vram_gib,
+        aggregate_vram_gib=base_spec.total_vram_gib * gpu_count,
+        aggregate_usable_vram_gib=base_spec.usable_vram_gib * gpu_count,
+        total_host_ram_gib=tot_host_gib,
+        usable_host_ram_gib=usable_host_gib,
+        host_used_gib=used_host_gib,
+        max_unified_system_gib=None,
+        bema_cpu_offload_allowed=(hw_target != "cpu"),
+    )
+
+
+def validate_bema_cpu_offload_policy(
+    target_or_pool: str | BlackwellMemoryPoolSpec | DynamicHardwareMemoryPool,
+    *,
+    bema_cpu_offload: bool,
+) -> bool:
+    """Fail-closed guard forbidding ``bema_cpu_offload=True`` on unified-memory GPUs & CPU."""
+    offload_b = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+    if isinstance(target_or_pool, str):
+        spec = get_memory_pool_spec(target_or_pool)
+        is_unified = spec.is_unified_memory
+        target_name = spec.target
+        label = f"{target_or_pool!r} ({spec.target})"
+    elif isinstance(target_or_pool, BlackwellMemoryPoolSpec | DynamicHardwareMemoryPool):
+        is_unified = target_or_pool.is_unified_memory
+        target_name = target_or_pool.target
+        label = target_or_pool.target
+    else:
+        raise TypeError(
+            "target_or_pool must be str, BlackwellMemoryPoolSpec, or DynamicHardwareMemoryPool, "
+            f"got {type(target_or_pool).__name__}"
+        )
+    if offload_b and is_unified:
+        raise ValueError(
+            f"BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY: bema_cpu_offload=True is forbidden on "
+            f"unified-memory architecture {label}: CPU and GPU share physical LPDDR5X RAM "
+            "(saved_bytes=0, +64 MiB ring overhead, and host allocations bypass "
+            "set_per_process_memory_fraction)."
+        )
+    if offload_b and target_name == "cpu":
+        raise ValueError(
+            f"BEMA_CPU_OFFLOAD_FORBIDDEN_CPU_TARGET: bema_cpu_offload=True is invalid on "
+            f"CPU-only target {label}: all tensors already reside in Host RAM (saved_bytes=0)."
+        )
+    return offload_b
+
+
+def exact_v15_fullstack_param_count(
+    family_id: str,
+    width: int,
+    *,
+    depth: int | None = None,
+    multimodal_tier: Literal["DS2", "DS1_MM3"] = "DS2",
+    phys_dim: int | None = None,
+) -> V15FullStackParamEstimate:
+    """Return calibrated V15 full-stack trainable & frozen_shadowed counts for ``F1..F5``."""
+    fid = _require_nonempty_id(family_id, "family_id")
+    if fid not in V15_FULLSTACK_FAMILY_PARAM_SPECS:
+        raise ValueError(
+            f"family_id must be one of {tuple(V15_FULLSTACK_FAMILY_PARAM_SPECS)}, got {fid!r}"
+        )
+    d_int = _require_strict_int(width, "width", min_value=64, max_value=8192)
+    if d_int % 4 != 0:
+        raise ValueError(f"width must be divisible by 4, got {d_int}")
+    tier = _normalize_multimodal_tier(multimodal_tier)
+    if depth is None:
+        l_int = _V15_CANONICAL_4B_DEPTH[fid] if d_int >= 4160 else V15_CANONICAL_DEFAULT_DEPTH[fid]
+    else:
+        l_int = _require_strict_int(depth, "depth", min_value=1, max_value=64)
+    p_dim = (
+        (253 if tier == "DS1_MM3" else 169)
+        if phys_dim is None
+        else _require_strict_int(phys_dim, "phys_dim", min_value=1)
+    )
+
+    spec = V15_FULLSTACK_FAMILY_PARAM_SPECS[fid]
+    d_sq = Fraction(d_int * d_int, 1)
+    d_lin = Fraction(d_int, 1)
+    bb_base = (
+        spec["backbone_base_d2_ds1_mm3"] if tier == "DS1_MM3" else spec["backbone_base_d2_ds2"]
+    )
+    bb_frac = (bb_base + spec["per_layer_d2"] * l_int) * d_sq + (
+        spec["phys_d_mult"] * p_dim + l_int
+    ) * d_lin
+    nat_frac = spec["v15_native_d2"] * d_sq + Fraction(1806, 1) * d_lin
+    w3_frac = spec["wave3_d2"] * d_sq + (spec["linear_d"] - Fraction(1848, 1)) * d_lin
+    w4_frac = spec["wave4_d2"] * d_sq + Fraction(42, 1) * d_lin
+    frz_frac = spec["frozen_d2"] * d_sq + spec["frozen_d1"] * d_lin
+
+    bb_i = int(round(bb_frac))
+    nat_i = int(round(nat_frac))
+    w3_i = int(round(w3_frac))
+    w4_i = int(round(w4_frac))
+    trainable_i = bb_i + nat_i + w3_i + w4_i
+    frozen_i = int(round(frz_frac))
+    return V15FullStackParamEstimate(
+        family_id=fid,
+        width=d_int,
+        depth=l_int,
+        multimodal_tier=tier,
+        phys_dim=p_dim,
+        backbone_params=bb_i,
+        v15_native_params=nat_i,
+        wave3_params=w3_i,
+        wave4_params=w4_i,
+        trainable_params=trainable_i,
+        frozen_shadowed_params=frozen_i,
+        total_resident_params=trainable_i + frozen_i,
+    )
+
+
+def evaluate_v15_fullstack_feasibility(
+    family_id: str,
+    width: int,
+    *,
+    depth: int | None = None,
+    target: str = "1x_rtx_pro_6000_96g",
+    optimizer_mode: str = "sf_muon_wsd_bema_28b",
+    multimodal_tier: Literal["DS2", "DS1_MM3"] = "DS2",
+    sharding_mode: ShardingMode = "ddp",
+    bema_cpu_offload: bool | None = None,
+    num_gpus: int | None = None,
+    batch_rows: int = 256,
+    grad_ckpt: bool = True,
+    phys_dim: int | None = None,
+    usable_vram_gib: float | int | Fraction | None = None,
+    usable_host_ram_gib: float | int | Fraction | None = None,
+    meminfo_path: str | Path | None = None,
+    host_total_bytes: int | None = None,
+    host_available_bytes: int | None = None,
+    max_unified_system_gib: float = DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
+    forbid_unified_bema_offload: bool = False,
+) -> V15FullStackFeasibilityVerdict:
+    """Exact-``Fraction`` V15 500M/1B/4B feasibility across unified GB10 vs discrete GPUs.
+
+    Enforces:
+      - ``MEM-BUG-02``: calibrated V15 full-stack params + ScheduleFreeMuon 16/20/24/28 B/p
+        and discrete ``bema_cpu_offload`` (``20 B/p`` GPU + ``8 B/p`` Host + ``64 MiB`` ring;
+        strictly ``0 B`` saved and ``+64 MiB`` net loss on unified ``sm_121``).
+      - ``MEM-BUG-03``: ``2x_rtx_pro_6000_192g`` unsharded ``ddp`` strictly caps per-GPU VRAM
+        at ``84.0 GiB`` (NEVER ``168 GiB`` flat); ``> 84 GiB`` requires ``fsdp`` / ``zero2`` or
+        discrete ``bema_cpu_offload=True``.
+      - ``MEM-BUG-05`` / ``MEM-BUG-06``: dynamic ``/proc/meminfo`` headroom & ``+4 B/p``
+        ``frozen_shadowed_params`` static VRAM accounting.
+    """
+    grad_ckpt_b = _require_strict_bool(grad_ckpt, "grad_ckpt")
+    forbid_uni_b = _require_strict_bool(forbid_unified_bema_offload, "forbid_unified_bema_offload")
+    opt_key = _require_nonempty_id(optimizer_mode, "optimizer_mode")
+    if opt_key not in OPTIMIZER_STATE_BYTES_PER_PARAM:
+        raise ValueError(
+            f"optimizer_mode must be one of {tuple(OPTIMIZER_STATE_BYTES_PER_PARAM)}, "
+            f"got {opt_key!r}"
+        )
+    smode = _normalize_sharding_mode(sharding_mode)
+    rows_i = _require_strict_int(batch_rows, "batch_rows", min_value=1)
+
+    pool = resolve_dynamic_memory_pool_spec(
+        target,
+        num_gpus=num_gpus,
+        meminfo_path=meminfo_path,
+        host_total_bytes=host_total_bytes,
+        host_available_bytes=host_available_bytes,
+        max_unified_system_gib=max_unified_system_gib,
+    )
+    if smode in ("fsdp", "zero2") and pool.num_gpus < 2:
+        raise ValueError(
+            f"SHARDING_REQUIRES_MULTI_GPU: sharding_mode={smode!r} requires num_gpus >= 2, "
+            f"got num_gpus={pool.num_gpus} on target={target!r}"
+        )
+
+    vram_bpp_raw, host_bpp_raw = OPTIMIZER_STATE_BYTES_PER_PARAM[opt_key]
+    offload_from_mode = opt_key in BEMA_OFFLOAD_OPTIMIZER_MODES
+    if bema_cpu_offload is None:
+        offload_req = offload_from_mode
+    else:
+        offload_req = _require_strict_bool(bema_cpu_offload, "bema_cpu_offload")
+        if offload_req and not offload_from_mode:
+            if vram_bpp_raw in (24, 28):
+                # Active WSD+BEMA cooldown (8 B/p BEMA allocated): move 8 B/p BEMA to Host DDR5.
+                vram_bpp_raw -= 8
+                host_bpp_raw += 8
+            # Pre-cooldown (sf_muon_20b, sf_muon_pre_cooldown_20b, sf_muon_mom0_16b) and non-BEMA
+            # modes (adamw_16b, muon_12b) allocate 0 BEMA bytes: never fabricate +8 B/p host state.
+        elif (not offload_req) and offload_from_mode:
+            vram_bpp_raw += 8
+            host_bpp_raw -= 8
+
+    if offload_req and forbid_uni_b and (pool.is_unified_memory or pool.target == "cpu"):
+        validate_bema_cpu_offload_policy(pool, bema_cpu_offload=True)
+
+    est = exact_v15_fullstack_param_count(
+        family_id,
+        width,
+        depth=depth,
+        multimodal_tier=multimodal_tier,
+        phys_dim=phys_dim,
+    )
+    n_tr = est.trainable_params
+    n_frz = est.frozen_shadowed_params
+    g_cnt = pool.num_gpus
+
+    bema_capable = opt_key in (
+        "sf_muon_wsd_bema_28b",
+        "sf_muon_bema_cpu_offload",
+        "sf_muon_mom0_wsd_bema_24b",
+        "sf_muon_mom0_bema_cpu_offload",
+    )
+    bema_offload_active = offload_req and bema_capable and (host_bpp_raw > 0)
+    ring_bytes = (
+        Fraction(BEMA_OFFLOAD_PINNED_RING_BYTES, 1)
+        if (bema_offload_active and pool.target != "cpu")
+        else Fraction(0, 1)
+    )
+
+    if pool.is_unified_memory:
+        # Unified LPDDR5X: CPU offload saves strictly 0 B (both GPU & host share 1 pool!).
+        eff_offload = False
+        gpu_bpp_eff = Fraction(vram_bpp_raw + host_bpp_raw, 1)
+        saved_bytes = Fraction(0, 1)
+        host_offload_bytes = Fraction(0, 1)
+        frz_bytes = Fraction(4 * n_frz, 1)
+    elif pool.target == "cpu":
+        # CPU-only host: all model + optimizer + frozen + activation bytes reside in Host RAM.
+        eff_offload = False
+        gpu_bpp_eff = Fraction(vram_bpp_raw + host_bpp_raw, 1)
+        saved_bytes = Fraction(0, 1)
+        host_offload_bytes = Fraction(0, 1)
+        frz_bytes = Fraction(4 * n_frz, 1)
+    else:
+        eff_offload = bema_offload_active
+        has_host_offload = host_bpp_raw > 0
+        if smode == "ddp":
+            gpu_bpp_eff = Fraction(vram_bpp_raw, 1)
+            frz_bytes = Fraction(4 * n_frz, 1)
+            saved_bytes = Fraction(host_bpp_raw * n_tr, 1) if has_host_offload else Fraction(0, 1)
+        elif smode == "zero2":
+            # Weights (4 B/p + frozen) replicated; grads + GPU optimizer state sharded by 1/G.
+            gpu_bpp_eff = Fraction(4, 1) + Fraction(max(0, vram_bpp_raw - 4), g_cnt)
+            frz_bytes = Fraction(4 * n_frz, 1)
+            saved_bytes = (
+                Fraction(host_bpp_raw * n_tr, g_cnt) if has_host_offload else Fraction(0, 1)
+            )
+        else:
+            # FSDP / ZeRO-3: weights, frozen, grads, and optimizer states sharded by 1/G.
+            gpu_bpp_eff = Fraction(vram_bpp_raw, g_cnt)
+            frz_bytes = Fraction(4 * n_frz, g_cnt)
+            saved_bytes = (
+                Fraction(host_bpp_raw * n_tr, g_cnt) if has_host_offload else Fraction(0, 1)
+            )
+        if has_host_offload:
+            # Replicated DDP holds G independent copies on host; sharded FSDP/ZeRO-2 holds 1x
+            # total across G ranks (+ G pinned staging rings when BEMA offload is active).
+            host_copies = g_cnt if smode == "ddp" else 1
+            host_offload_bytes = Fraction(host_copies * host_bpp_raw * n_tr, 1) + g_cnt * ring_bytes
+        else:
+            host_offload_bytes = Fraction(0, 1)
+
+    static_trainable_bytes = gpu_bpp_eff * n_tr
+    per_gpu_static_bytes = static_trainable_bytes + frz_bytes
+
+    # Calibrated Blueprint Sec 2.2 runtime overhead (CUDA ctx + NS-5 workspace + ckpt acts + VMM):
+    # 500M (D<=1920): ~2.40 GiB; 1B (D<=2688): ~3.40 GiB; 4B (D>2688): ~5.65 GiB at N=256 ckpt=True.
+    act_base_bytes = Fraction(
+        rows_i * est.width * (16 + 4 * est.depth) * 4 + rows_i * est.phys_dim * 16 * 4, 1
+    )
+    act_bytes = act_base_bytes if grad_ckpt_b else act_base_bytes * 12
+    if est.width <= 1024:
+        ws_gib = Fraction(6, 5)  # 1.20 GiB
+    elif est.width <= 1920:
+        ws_gib = Fraction(2, 1)  # 2.00 GiB
+    elif est.width <= 2688:
+        ws_gib = Fraction(57, 20)  # 2.85 GiB
+    else:
+        ws_gib = Fraction(47, 10)  # 4.70 GiB
+    dyn_gib = (act_bytes / _BYTES_PER_GIB + ws_gib) * Fraction(23, 20) + Fraction(1, 50)
+
+    per_gpu_vram_req_gib = (per_gpu_static_bytes + ring_bytes) / _BYTES_PER_GIB + dyn_gib
+    per_gpu_vram_limit_gib = (
+        pool.per_device_usable_vram_gib
+        if usable_vram_gib is None
+        else _require_rational(usable_vram_gib, "usable_vram_gib")
+    )
+    host_limit_gib = (
+        pool.usable_host_ram_gib
+        if usable_host_ram_gib is None
+        else _require_rational(usable_host_ram_gib, "usable_host_ram_gib")
+    )
+    host_req_gib = (
+        per_gpu_vram_req_gib if pool.target == "cpu" else (host_offload_bytes / _BYTES_PER_GIB)
+    )
+
+    recs: list[str] = []
+    if pool.is_unified_memory:
+        unified_req_gib: Fraction | None = per_gpu_vram_req_gib
+        unified_limit_gib: Fraction | None = per_gpu_vram_limit_gib
+        if offload_req:
+            feasible = False
+            bottleneck: Literal["vram", "host_ram", "unified_memory", "none"] = "unified_memory"
+            recs.append(
+                "BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY: disable bema_cpu_offload on unified "
+                "sm_121 (saved_bytes=0; host allocations bypass set_per_process_memory_fraction)"
+            )
+            if unified_req_gib > unified_limit_gib:
+                recs.append(
+                    "unified_memory_cap_exceeded (use muon_momentum=0.0 [24 B/p] or reduce width)"
+                )
+        elif unified_req_gib <= unified_limit_gib:
+            feasible = True
+            bottleneck = "none"
+        else:
+            feasible = False
+            bottleneck = "unified_memory"
+            recs.append(
+                "unified_memory_cap_exceeded (CPU offload saves 0 B on sm_121; use "
+                "muon_momentum=0.0 [24 B/p] or reduce width/depth)"
+            )
+    elif pool.target == "cpu":
+        unified_req_gib = None
+        unified_limit_gib = None
+        if offload_req:
+            feasible = False
+            bottleneck = "host_ram"
+            recs.append(
+                "BEMA_CPU_OFFLOAD_FORBIDDEN_CPU_TARGET: bema_cpu_offload=True is invalid on "
+                "CPU-only target (all tensors reside in Host RAM, saved_bytes=0)"
+            )
+            if host_req_gib > host_limit_gib:
+                recs.append(
+                    "insufficient_host_ram_for_cpu_execution (reduce width/depth or use GPU)"
+                )
+        elif host_req_gib > host_limit_gib:
+            feasible = False
+            bottleneck = "host_ram"
+            recs.append("insufficient_host_ram_for_cpu_execution (reduce width/depth or use GPU)")
+        else:
+            feasible = True
+            bottleneck = "none"
+    else:
+        unified_req_gib = None
+        unified_limit_gib = None
+        if per_gpu_vram_req_gib > per_gpu_vram_limit_gib:
+            feasible = False
+            bottleneck = "vram"
+            if not eff_offload:
+                recs.append("enable_bema_cpu_offload (discrete GPU only: saves 8 B/p VRAM)")
+            if smode == "ddp" and pool.num_gpus >= 2:
+                recs.append("enable_sharding (set sharding_mode='fsdp' or 'zero2' across 2 GPUs)")
+            recs.append("downgrade_width_or_use_muon_momentum_zero")
+        elif host_req_gib > host_limit_gib:
+            feasible = False
+            bottleneck = "host_ram"
+            recs.append("insufficient_host_ram_for_bema_offload (increase host DDR5 or use FSDP)")
+        else:
+            feasible = True
+            bottleneck = "none"
+
+    return V15FullStackFeasibilityVerdict(
+        family_id=est.family_id,
+        width=est.width,
+        depth=est.depth,
+        multimodal_tier=est.multimodal_tier,
+        target=pool.target,
+        tier_id=pool.tier_id,
+        num_gpus=pool.num_gpus,
+        sharding_mode=smode,
+        optimizer_mode=opt_key,
+        bema_cpu_offload_requested=offload_req,
+        bema_cpu_offload_effective=eff_offload,
+        is_unified_memory=pool.is_unified_memory,
+        trainable_params=n_tr,
+        frozen_shadowed_params=n_frz,
+        total_resident_params=est.total_resident_params,
+        feasible=feasible,
+        per_gpu_static_vram_bytes_exact=per_gpu_static_bytes,
+        frozen_static_vram_bytes_exact=frz_bytes,
+        bema_pinned_ring_bytes_exact=ring_bytes,
+        host_offload_bytes_exact=host_offload_bytes,
+        cpu_offload_vram_saved_bytes_exact=saved_bytes,
+        per_gpu_vram_req_gib_exact=per_gpu_vram_req_gib,
+        per_gpu_vram_limit_gib_exact=per_gpu_vram_limit_gib,
+        host_req_gib_exact=host_req_gib,
+        host_limit_gib_exact=host_limit_gib,
+        unified_req_gib_exact=unified_req_gib,
+        unified_limit_gib_exact=unified_limit_gib,
+        bottleneck_resource=bottleneck,
+        remediations=tuple(recs),
     )
 
 
