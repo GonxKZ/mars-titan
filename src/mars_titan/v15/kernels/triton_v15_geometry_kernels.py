@@ -1050,9 +1050,9 @@ if _HAS_TRITON:
         inv_sh = _pow2_f32(-e_h)
         hs_r = tl.where(has_h, h_r * inv_sh, 0.0)
         hs_i = tl.where(has_h, h_i * inv_sh, 0.0)
-        rs_h = tl.math.sqrt(_geo_fma_rn(hs_r, hs_r, _geo_mul_rn(hs_i, hs_i)))
+        rs_h = tl.sqrt_rn(_geo_fma_rn(hs_r, hs_r, _geo_mul_rn(hs_i, hs_i)))
         safe_rsh = tl.where(has_h & (rs_h > 0.0), rs_h, 1.0)
-        inv_rsh = 1.0 / safe_rsh
+        inv_rsh = tl.div_rn(1.0, safe_rsh)
         h_ur = tl.where(has_h, hs_r * inv_rsh, 0.0)
         h_ui = tl.where(has_h, hs_i * inv_rsh, 0.0)
 
@@ -1078,9 +1078,9 @@ if _HAS_TRITON:
             e_c = tl.where(has_d, tl.maximum(e_h, e_d), e_h)
             rh_c = rs_h * _pow2_f32(e_h - e_c)
             tp_c = tl.where(has_d, tp_s * _pow2_f32(e_d - e_c), 0.0)
-            rc_c = tl.math.sqrt(_geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c)))
+            rc_c = tl.sqrt_rn(_geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c)))
             safe_rcc = tl.where(has_h & (rc_c > 0.0), rc_c, 1.0)
-            inv_rcc = 1.0 / safe_rcc
+            inv_rcc = tl.div_rn(1.0, safe_rcc)
             ratio_h = tl.where(has_h, rh_c * inv_rcc, 0.0)
             ratio_t = tl.where(has_h, tp_c * inv_rcc, 0.0)
             y_ur = _kahan_det2_f32(ratio_h, h_ur, ratio_t, h_ui)
@@ -1200,9 +1200,9 @@ if _HAS_TRITON:
         gs_r = tl.where(has_g, g_r * inv_sg, 0.0)
         gs_i = tl.where(has_g, g_i * inv_sg, 0.0)
 
-        rs_h = tl.math.sqrt(_geo_fma_rn(hs_r, hs_r, _geo_mul_rn(hs_i, hs_i)))
+        rs_h = tl.sqrt_rn(_geo_fma_rn(hs_r, hs_r, _geo_mul_rn(hs_i, hs_i)))
         safe_rsh = tl.where(has_h & (rs_h > 0.0), rs_h, 1.0)
-        inv_rsh = 1.0 / safe_rsh
+        inv_rsh = tl.div_rn(1.0, safe_rsh)
         h_ur = tl.where(has_h, hs_r * inv_rsh, 0.0)
         h_ui = tl.where(has_h, hs_i * inv_rsh, 0.0)
 
@@ -1229,9 +1229,9 @@ if _HAS_TRITON:
             rh_c = rs_h * _pow2_f32(e_h - e_c)
             tp_c = tl.where(has_d, tp_s * _pow2_f32(e_d - e_c), 0.0)
             qd_c = tl.where(has_d, qd_s * _pow2_f32(e_d - e_c), 0.0)
-            rc_c = tl.math.sqrt(_geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c)))
+            rc_c = tl.sqrt_rn(_geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c)))
             safe_rcc = tl.where(has_h & (rc_c > 0.0), rc_c, 1.0)
-            inv_rcc = 1.0 / safe_rcc
+            inv_rcc = tl.div_rn(1.0, safe_rcc)
             ratio_h = tl.where(has_h, rh_c * inv_rcc, 0.0)
             ratio_t = tl.where(has_h, tp_c * inv_rcc, 0.0)
             q_over_rc = tl.where(has_h, qd_c * inv_rcc, 0.0)
@@ -1914,6 +1914,7 @@ class _FusedGatedDeltaNetYaadFn(torch.autograd.Function):
                 BLOCK_DV=block_dv,
                 num_warps=num_warps,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         elif bh > 0:
             out_c.zero_()
@@ -2061,6 +2062,7 @@ class _FusedGatedDeltaNetYaadFn(torch.autograd.Function):
                     BLOCK_DV=32,
                     num_warps=4,
                     num_stages=1,
+                    enable_reflect_ftz=False,
                 )
                 dq_c = dq_part[0] + dq_part[1]
                 dk_hat_tot = dkhat_part[0] + dkhat_part[1]
@@ -2153,6 +2155,7 @@ class _FusedGatedDeltaNetYaadFn(torch.autograd.Function):
                     BLOCK_DV=ctx.block_dv,
                     num_warps=ctx.num_warps,
                     num_stages=2,
+                    enable_reflect_ftz=False,
                 )
         elif bh > 0:
             dq_c.zero_()
@@ -2214,6 +2217,7 @@ class _FusedF2SO2RetractFn(torch.autograd.Function):
                 N_PAIRS=n_pairs,
                 HAS_DELTA=has_delta,
                 PRESERVE_RADIUS=bool(preserve_radius),
+                enable_reflect_ftz=False,
             )
 
         ctx.save_for_backward(h_c, d_c)
@@ -2251,6 +2255,7 @@ class _FusedF2SO2RetractFn(torch.autograd.Function):
                 HAS_DELTA=ctx.has_delta,
                 PRESERVE_RADIUS=ctx.preserve_radius,
                 NEED_GD=need_gd,
+                enable_reflect_ftz=False,
             )
 
         return (

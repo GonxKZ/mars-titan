@@ -2321,18 +2321,32 @@ def test_regression_p1_b2_5_6_conformal_ipw_binding_and_selective_risk() -> None
             conformal_matured_ts_ns=ts_cur + NS_PER_DAY,
         )
 
-    # Recording explored decision (pi=0.05, loss=1.0) moves threshold 0.5 -> 1.0 exact!
+    # DR-SCRC Horvitz-Thompson (CE-4): recording explored abstention (score=0.1 < threshold=0.5,
+    # pi=0.05, loss=1.0) binds exact 1/pi=20.0 IPW weight without exploding threshold 0.5 -> 1.0!
     d_ipw = ks.step(
         decision_ts_ns=ts_cur + NS_PER_DAY,
         conformal_decision_id=explored_id,
         conformal_loss=1.0,
         conformal_matured_ts_ns=ts_cur + NS_PER_DAY,
     )
-    assert math.isclose(d_ipw.conformal_online_threshold, 1.0, abs_tol=1e-12)
+    assert math.isclose(float(ks._ca_ocrc.last_ipw_weight), 20.0, abs_tol=1e-12)
+    assert math.isclose(d_ipw.conformal_online_threshold, 0.5, abs_tol=1e-12)
+    # Direct target-policy selection (score=0.8 >= threshold=0.5, pi=1.0, loss=1.0) updates
+    # threshold by exact step_size * (1.0 - alpha) = 0.05 * 0.95 = +0.0475 -> 0.5475!
+    d_sel = ks.step(decision_ts_ns=ts_cur + 2 * NS_PER_DAY, conformal_score=0.8)
+    assert d_sel.conformal_decision_selected is True
+    assert d_sel.conformal_decision_id is not None
+    d_upd = ks.step(
+        decision_ts_ns=ts_cur + 3 * NS_PER_DAY,
+        conformal_decision_id=d_sel.conformal_decision_id,
+        conformal_loss=1.0,
+        conformal_matured_ts_ns=ts_cur + 3 * NS_PER_DAY,
+    )
+    assert math.isclose(d_upd.conformal_online_threshold, 0.5475, abs_tol=1e-12)
 
     # External outcome omitting conformal_include_prob or conformal_selected MUST fail closed!
     with pytest.raises(ValueError, match="explicit conformal_selected and conformal_include_prob"):
-        ks.step(decision_ts_ns=ts_cur + 2 * NS_PER_DAY, conformal_loss=0.2)
+        ks.step(decision_ts_ns=ts_cur + 4 * NS_PER_DAY, conformal_loss=0.2)
 
     # P1-B2-6 (Part A): 25 same-session records MUST NOT create 2 blocks!
     ks_same = RegimeShiftKillSwitch()

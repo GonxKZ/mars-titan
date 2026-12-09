@@ -575,13 +575,15 @@ class _DyadicFusedK1Fn(torch.autograd.Function):
         acc_k: torch.Tensor | None = None
         acc_v: torch.Tensor | None = None
 
-        for limb_idx, (g_limb32, s_limb) in enumerate(limbs):
+        for _limb_idx, (g_limb32, s_limb) in enumerate(limbs):
             g_cat = torch.cat([g_limb32, g_limb32], dim=0)
+            # Keep inner graph alive across outer `retain_graph=True` multi-backward calls;
+            # PyTorch frees `ctx.fwd_graph` automatically once the outer autograd node finishes.
             grads = torch.autograd.grad(
                 o_cat,
                 active_leaves,
                 grad_outputs=g_cat,
-                retain_graph=(limb_idx < len(limbs) - 1),
+                retain_graph=True,
                 allow_unused=False,
             )
             idx = 0

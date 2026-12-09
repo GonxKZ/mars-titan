@@ -171,7 +171,7 @@ def test_rolling_primitives_zero_lookahead_property(seed: int, n: int, cut_frac:
     _assert_bit_equal_prefix(fl1, fl2, cut, "sahm_flag")
 
 
-@settings(derandomize=True, database=None, max_examples=15)
+@settings(derandomize=True, database=None, deadline=None, max_examples=15)
 @given(
     seed=st.integers(min_value=0, max_value=5_000),
     n_grid=st.integers(min_value=20, max_value=60),

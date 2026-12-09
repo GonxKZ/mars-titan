@@ -536,3 +536,255 @@ def test_w5_fm8_isolation_preserves_immutable_buffer_autograd_version(seed: int)
     assert mod.w.grad is not None and torch.isfinite(mod.w.grad).all()
     # Mutable buffer must have been cleanly restored to 0.0 on exit
     assert float(mod.running_counter.item()) == 0.0
+
+
+def test_audit_fm8_step_matured_and_detach_preserve_mutated_bufs_bptt2() -> None:
+    """AUDIT-BUG-01 + AUDIT-PERF-01: FM-8 step_matured & detach_state preserve `_fm8_mutated_bufs`
+    with 0 `torch.equal` syncs and 0 inplace autograd version errors across BPTT-2."""
+    import sys
+
+    scripts_dir = str(pathlib.Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from train_and_certify_5families_fp32 import _install_fm8_session_isolation
+
+    enforce_strict_ieee_fp32_knobs()
+
+    class _BPTT2FM8Module(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(4, 6, dtype=torch.float32))
+            self.register_buffer("horizon_scales", torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+            self.register_buffer("running_counter", torch.zeros(1, dtype=torch.float32))
+
+        def forward_session(
+            self, batch: dict[str, torch.Tensor], state: object = None, **_kw: object
+        ) -> dict[str, object]:
+            x = batch["prices"]
+            with torch.no_grad():
+                self.running_counter.add_(float(x.shape[0]))
+            base = (x @ self.w) / self.horizon_scales.unsqueeze(0)
+            prev = state if isinstance(state, torch.Tensor) else torch.zeros_like(base)
+            out_y = base + 0.1 * prev
+            return {"preds": out_y, "state": out_y}
+
+        def step_matured(self, state: object, **_kw: object) -> object:
+            return state
+
+    mod = _install_fm8_session_isolation(_BPTT2FM8Module())
+    v0 = int(mod.horizon_scales._version)
+    b0 = {
+        "prices": torch.randn(4, 4, dtype=torch.float32),
+        "fm8_partition_ids": torch.tensor([17, 17, 35, 35], dtype=torch.int64),
+    }
+    b1 = {
+        "prices": torch.randn(4, 4, dtype=torch.float32),
+        "fm8_partition_ids": torch.tensor([17, 17, 35, 35], dtype=torch.int64),
+    }
+    o0 = mod.forward_session(b0, state=None)
+    st0 = mod.step_matured(o0["state"], matured_batch=b0)
+    assert isinstance(st0, dict) and "_fm8_mutated_bufs" in st0
+    assert "running_counter" in st0["_fm8_mutated_bufs"]
+    assert "horizon_scales" not in st0["_fm8_mutated_bufs"]
+    st0_det = mod.detach_state(st0)
+    assert isinstance(st0_det, dict) and "_fm8_mutated_bufs" in st0_det
+    assert "horizon_scales" not in st0_det["_fm8_mutated_bufs"]
+    o1 = mod.forward_session(b1, state=st0)
+    assert int(mod.horizon_scales._version) == v0
+    loss = o1["preds"].pow(2).sum()  # type: ignore[union-attr]
+    loss.backward()
+    assert mod.w.grad is not None and torch.isfinite(mod.w.grad).all()
+    assert float(mod.running_counter.item()) == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SO(2) PTX audit")
+@settings(derandomize=True, database=None, max_examples=8, deadline=None)
+@given(seed=st.integers(min_value=1, max_value=10_000))
+def test_audit_so2_geometry_triton_pure_ieee_rn_zero_f32_approx_ftz(seed: int) -> None:
+    """AUDIT-PREC-01: Wave-2 SO(2) geometry kernels use IEEE `sqrt.rn.f32`/`div.rn.f32`,
+    emit 0 `sqrt.approx.ftz.f32` / `.ftz.f32` instructions, and match FP64 reference."""
+    from mars_titan.v15.kernels import triton_v15_geometry_kernels as gk
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    h = torch.randn((32, 2), device="cuda", dtype=torch.float32, generator=gen).requires_grad_(True)
+    d = torch.randn((32, 2), device="cuda", dtype=torch.float32, generator=gen).requires_grad_(True)
+    y = gk.fused_f2_so2_retract_fp32(h, d, preserve_radius=True)
+    y.sum().backward()
+    assert torch.isfinite(y).all()
+    assert h.grad is not None and torch.isfinite(h.grad).all()
+    assert d.grad is not None and torch.isfinite(d.grad).all()
+
+    for kern in (gk._f2_so2_retract_fwd_kernel, gk._f2_so2_retract_bwd_kernel):
+        inner = getattr(kern, "fn", kern)
+        dc = getattr(inner, "device_caches", {})
+        checked = False
+        for entry in dc.values():
+            cdict = entry[0] if isinstance(entry, tuple) else entry
+            for compiled in cdict.values():
+                ptx = compiled.asm.get("ptx", "")
+                if not ptx:
+                    continue
+                f32_ftz = [ln.strip() for ln in ptx.splitlines() if ".ftz.f32" in ln]
+                sqrt_approx_f32 = [
+                    ln.strip()
+                    for ln in ptx.splitlines()
+                    if "sqrt.approx" in ln and "rsqrt.approx.ftz.f64" not in ln
+                ]
+                assert f32_ftz == [], f"Forbidden .ftz.f32 in SO(2) PTX: {f32_ftz[:4]}"
+                assert sqrt_approx_f32 == [], f"Forbidden sqrt.approx in PTX: {sqrt_approx_f32[:4]}"
+                assert "sqrt.rn.f32" in ptx and "div.rn.f32" in ptx
+                checked = True
+                break
+        assert checked
+
+
+def test_audit_deterministic_sdpa_knobs_and_zero_warning() -> None:
+    """AUDIT-DET-01 + AUDIT-PERF-02: `enforce_strict_ieee_fp32_knobs(enforce_deterministic=True,
+    fill_uninitialized_memory=False)` sets all 9 knobs IEEE, disables non-deterministic CUDA SDPA,
+    and cleanly sets `fill_uninitialized_memory=False` with zero warnings under `-W error`."""
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_fill = bool(torch.utils.deterministic.fill_uninitialized_memory)
+    try:
+        knobs = enforce_strict_ieee_fp32_knobs(
+            enforce_deterministic=True, fill_uninitialized_memory=False
+        )
+        assert all(v == "ieee" for v in knobs.values() if v is not None)
+        assert torch.are_deterministic_algorithms_enabled()
+        assert bool(torch.utils.deterministic.fill_uninitialized_memory) is False
+        cuda_be = getattr(torch.backends, "cuda", None)
+        if cuda_be is not None and hasattr(cuda_be, "mem_efficient_sdp_enabled"):
+            assert cuda_be.mem_efficient_sdp_enabled() is False
+            assert cuda_be.flash_sdp_enabled() is False
+            assert cuda_be.math_sdp_enabled() is True
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+
+
+def test_audit_security_https_guard_and_duckdb_nul_guard_and_portable_roots() -> None:
+    """AUDIT-SEC-01, AUDIT-SEC-02, AUDIT-PORT-01: enforce strict https:// scheme in harvester,
+    reject NUL bytes in DuckDB parquet path, and avoid hardcoded `/home/gpic` defaults."""
+    from mars_titan.data.multiframe_market_harvester_v10 import _http_get_bytes
+    from mars_titan.v15.data_pipeline import (
+        full_dataset_streaming_auditor as fdsa,
+    )
+    from mars_titan.v15.data_pipeline import (
+        intraday_1m_rescue as i1m,
+    )
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://example.com/data.zip",
+        "ftp://example.com/a.zip",
+        "https:///missing-host",
+    ):
+        with pytest.raises(ValueError, match="Only https:// URLs"):
+            _http_get_bytes(bad_url)
+
+    with pytest.raises(ValueError, match="NUL bytes"):
+        i1m._rescue_single_1m_parquet_duckdb(
+            pathlib.Path("/tmp/bad\x00file.parquet"),
+            market="US",
+            era_bucket="modern",
+            enforce_mode_a_seal=True,
+        )
+
+    src_fdsa = pathlib.Path(fdsa.__file__).read_text(encoding="utf-8")
+    src_i1m = pathlib.Path(i1m.__file__).read_text(encoding="utf-8")
+    assert 'Path("/home/gpic/' not in src_fdsa
+    assert 'Path("/home/gpic/' not in src_i1m
+
+
+def test_audit_cloud_launcher_cli_validation() -> None:
+    """AUDIT-OPS-01: production launcher fails closed on missing option values & bad datasets."""
+    launcher = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "launch_v15_cloud_and_colab_autosize.sh"
+    )
+    res_missing = subprocess.run(
+        ["bash", str(launcher), "--dataset"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_missing.returncode == 2
+    assert "requiere un valor" in res_missing.stderr
+
+    res_bad = subprocess.run(
+        ["bash", str(launcher), "--dataset", "ds99"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_bad.returncode == 2
+    assert "debe ser 'ds1' o 'ds2'" in res_bad.stderr
+
+
+def test_audit_selective_checkpointing_functional_rng_bit_exact() -> None:
+    """AUDIT-BUG-03: `enable_v15_selective_activation_checkpointing` detects functional
+    `F.dropout` / RNG consumption (without `nn.Dropout` submodule) via first-call RNG probe
+    so checkpoint recomputation stays 0.000e+00 bit-exact."""
+    import copy
+    import sys
+
+    scripts_dir = str(pathlib.Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from train_and_certify_5families_fp32 import (
+        V15_HEAVY_CHECKPOINTABLE_CLASS_NAMES,
+        enable_v15_selective_activation_checkpointing,
+    )
+
+    enforce_strict_ieee_fp32_knobs()
+
+    class _FuncDropoutBase(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+            self.scale = nn.Parameter(torch.tensor(0.75, dtype=torch.float32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Functional dropout WITHOUT any nn.Dropout submodule or `dropout` attribute!
+            return (
+                torch.nn.functional.dropout(self.proj(x), p=0.25, training=self.training)
+                * self.scale
+            )
+
+    _FuncDropoutBlock = type(
+        sorted(V15_HEAVY_CHECKPOINTABLE_CLASS_NAMES)[0],
+        (_FuncDropoutBase,),
+        {},
+    )
+
+    class _Container(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([_FuncDropoutBlock()])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.blocks[0](x)
+
+    torch.manual_seed(123)
+    m_ref = _Container().train()
+    m_ck = copy.deepcopy(m_ref).train()
+    wrapped = enable_v15_selective_activation_checkpointing(m_ck)
+    assert wrapped >= 1
+
+    x = torch.randn(6, 8, dtype=torch.float32)
+    for step in range(2):
+        m_ref.zero_grad(set_to_none=True)
+        m_ck.zero_grad(set_to_none=True)
+        torch.manual_seed(900 + step)
+        m_ref(x).pow(2).sum().backward()
+        torch.manual_seed(900 + step)
+        m_ck(x).pow(2).sum().backward()
+        for (n_r, p_r), (_n_c, p_c) in zip(
+            m_ref.named_parameters(), m_ck.named_parameters(), strict=True
+        ):
+            assert p_r.grad is not None and p_c.grad is not None
+            assert torch.equal(p_r.grad, p_c.grad), f"Checkpoint RNG drift on {n_r} step {step}"
