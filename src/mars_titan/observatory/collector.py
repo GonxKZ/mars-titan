@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from mars_titan.data.storage import atomic_json
-from mars_titan.training.reference_design import candidate_indices
 
 from .activities import (
     ADAPTIVE_VARIANTS,
@@ -245,6 +244,23 @@ def utc(value):
     if parsed.tzinfo is None:
         raise ValueError("La fecha observada necesita zona horaria")
     return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def candidate_indices(config):
+    if config.get("schema_version", 1) == 1:
+        return list(range(12))
+    indices = config.get("case_indices")
+    if (
+        config.get("schema_version") not in {2, 3, 4}
+        or not isinstance(indices, list)
+        or not 1 <= len(indices) <= 3
+        or any(type(i) is not int or not 0 <= i < 12 for i in indices)
+        or len(set(indices)) != len(indices)
+        or indices != sorted(indices)
+        or len(indices) * len(config["models"]) > 10
+    ):
+        raise ValueError("Los candidatos deben ser índices distintos y acotados antes de comparar")
+    return indices
 
 
 def planned_runs(kind, config, *, parents=1):

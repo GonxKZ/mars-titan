@@ -20,6 +20,8 @@ option(MARS_TITAN_ENABLE_COVERAGE "Instrumentar cobertura de líneas y ramas" OF
 option(MARS_TITAN_PROFILE "Conservar punteros de pila para perfilado" OFF)
 option(MARS_TITAN_ENABLE_IPO "Activar LTO/IPO cuando sea compatible" OFF)
 option(MARS_TITAN_NATIVE_ARCH "Enable bare-metal -march=native -mtune=native (AMD EPYC G4 x86-64 & ARM64 Grace) while preserving strict IEEE -fno-fast-math -ffp-contract=off" OFF)
+set(MARS_TITAN_ARCH_PROFILE "NONE" CACHE STRING "Optional explicit ISA profile preserving strict IEEE -fno-fast-math -ffp-contract=off: NONE, PORTABLE_X86_64_V4, ZNVER4, ZNVER5, ARM64_GRACE")
+set_property(CACHE MARS_TITAN_ARCH_PROFILE PROPERTY STRINGS NONE PORTABLE_X86_64_V4 ZNVER4 ZNVER5 ARM64_GRACE)
 
 add_library(mars_titan_native_options INTERFACE)
 add_library(mars_titan::native_options ALIAS mars_titan_native_options)
@@ -34,6 +36,30 @@ target_compile_options(mars_titan_native_options INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>,$<BOOL:${MARS_TITAN_WARNINGS_AS_ERRORS}>>:-Werror>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>,$<BOOL:${MARS_TITAN_WARNINGS_AS_ERRORS}>>:/WX>
 )
+
+if(NOT MARS_TITAN_NATIVE_ARCH AND NOT MARS_TITAN_ARCH_PROFILE STREQUAL "NONE")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        if(MARS_TITAN_ARCH_PROFILE STREQUAL "PORTABLE_X86_64_V4")
+            target_compile_options(mars_titan_native_options INTERFACE
+                $<$<COMPILE_LANGUAGE:C,CXX>:-march=x86-64-v4 -mfma -fno-fast-math -ffp-contract=off>
+            )
+        elseif(MARS_TITAN_ARCH_PROFILE STREQUAL "ZNVER4")
+            target_compile_options(mars_titan_native_options INTERFACE
+                $<$<COMPILE_LANGUAGE:C,CXX>:-march=znver4 -fno-fast-math -ffp-contract=off>
+            )
+        elseif(MARS_TITAN_ARCH_PROFILE STREQUAL "ZNVER5")
+            target_compile_options(mars_titan_native_options INTERFACE
+                $<$<COMPILE_LANGUAGE:C,CXX>:-march=znver5 -fno-fast-math -ffp-contract=off>
+            )
+        elseif(MARS_TITAN_ARCH_PROFILE STREQUAL "ARM64_GRACE")
+            target_compile_options(mars_titan_native_options INTERFACE
+                $<$<COMPILE_LANGUAGE:C,CXX>:-mcpu=neoverse-v2 -fno-fast-math -ffp-contract=off>
+            )
+        else()
+            message(FATAL_ERROR "Valor no reconocido para MARS_TITAN_ARCH_PROFILE: ${MARS_TITAN_ARCH_PROFILE}")
+        endif()
+    endif()
+endif()
 
 if(MARS_TITAN_SANITIZER STREQUAL "address-undefined")
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -147,6 +173,7 @@ if(MARS_TITAN_BUILD_V15_ENGINES)
 
     add_library(v15_rollout_soa SHARED src/v15_rollout_soa.cpp)
     target_include_directories(v15_rollout_soa PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(v15_rollout_soa PRIVATE v15_world_sim_core)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(v15_rollout_soa PUBLIC OpenMP::OpenMP_CXX)
     endif()
@@ -170,5 +197,15 @@ if(MARS_TITAN_BUILD_V15_ENGINES)
         mars_titan_configure_target(test_v15_rollout_soa)
         add_test(NAME v15_rollout_soa COMMAND test_v15_rollout_soa)
         set_tests_properties(v15_rollout_soa PROPERTIES TIMEOUT 120 LABELS "unit;v15")
+
+        add_executable(test_v15_baremetal_w3b tests/test_v15_baremetal_w3b.cpp)
+        target_include_directories(test_v15_baremetal_w3b PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_v15_baremetal_w3b PRIVATE v15_rollout_soa v15_world_sim_core)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(test_v15_baremetal_w3b PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        mars_titan_configure_target(test_v15_baremetal_w3b)
+        add_test(NAME v15_baremetal_w3b COMMAND test_v15_baremetal_w3b)
+        set_tests_properties(v15_baremetal_w3b PROPERTIES TIMEOUT 120 LABELS "unit;v15")
     endif()
 endif()

@@ -213,6 +213,23 @@ int32_t v15_rollout_soa_execute(
     const mars_titan::v15::rollout::V15RolloutPolicyViews *policy,
     mars_titan::v15::rollout::V15RolloutSoAOutputs *outputs);
 
+// Wave-3B Bare-Metal Multi-Arch 0-ULP C ABI Kernels (SIMD8-EFT, K-REPRO-EFT, FM-8 LUT64, Native-SoA9)
+int32_t v15_simd8_eft_dot_checked_f64(double bias, const double *feat, const double *weights,
+                                      uint32_t n_feat, uint8_t force_portable, double *out_val);
+
+int32_t v15_krepro_eft_sum_f64(const double *values, size_t count, int32_t num_threads,
+                               uint8_t force_portable, double *out_hi, double *out_lo);
+
+int32_t v15_krepro_eft_dot_f64(const double *a, const double *b, size_t count, int32_t num_threads,
+                               uint8_t force_portable, double *out_hi, double *out_lo);
+
+int32_t v15_fm8_lut64_center_f64(const double *values, const int32_t *partition_ids,
+                                 uint32_t n_assets, uint8_t force_sort_ref, double *out_centered);
+
+int32_t v15_native_soa9_clean_and_sort_f64(int64_t n_rows, const double *q_in_soa9,
+                                           double *q_out_soa9, int32_t fixed_q50,
+                                           int32_t num_threads, uint8_t force_portable);
+
 } // extern "C"
 
 #endif // MARS_TITAN_V15_ROLLOUT_SOA_HPP

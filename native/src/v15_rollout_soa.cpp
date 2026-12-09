@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -26,49 +27,47 @@ struct PartAssetEntry {
     uint32_t idx;
 };
 
-// Compensated double-double accumulator (Knuth TwoSum + exact std::fma TwoProd).
-// Requires `-fno-fast-math -ffp-contract=off` for cross-ISA IEEE-754 determinism.
-struct DD64 {
-    double hi = 0.0;
-    double lo = 0.0;
-
-    inline void add(double b) noexcept {
-        const double s = hi + b;
-        const double bb = s - hi;
-        const double err = (hi - (s - bb)) + (b - bb);
-        const double t = lo + err;
-        const double nh = s + t;
-        lo = t - (nh - s);
-        hi = nh;
-    }
-
-    inline void add_prod(double a, double b) noexcept {
-        const double p = a * b;
-        const double e = std::fma(a, b, -p);
-        add(p);
-        add(e);
-    }
-
-    inline double to_double() const noexcept { return hi + lo; }
-};
-
+// SIMD8-EFT checked dot product: zero-libm IEEE-754 bit-mask exponent/finiteness check
+// + fixed 8-leaf binary-tree EFT (TwoProd + TwoSum) with 0-ULP cross-ISA determinism,
+// plus exact dyadic prescaling fallback when any operand is subnormal or product exp
+// falls outside [-900, +900].
 inline bool dd64_dot_checked(double bias, const double *feat, const double *pw, uint32_t n_feat,
-                             double &out) noexcept {
-    if (!std::isfinite(bias)) {
+                             double &out, bool force_portable = false) noexcept {
+    if (!mars_titan::v15::is_finite_f64_bits(bias)) {
         return false;
     }
+    uint32_t nonfinite = 0U;
+    uint32_t extreme = static_cast<uint32_t>(!mars_titan::v15::is_safe_unscaled_f64_bits(bias));
+    for (uint32_t f = 0U; f < n_feat; ++f) {
+        mars_titan::v15::check_prod_pair_f64_bits(feat[f], pw[f], nonfinite, extreme);
+    }
+    if (nonfinite != 0U) {
+        return false;
+    }
+    if (extreme == 0U) {
+        mars_titan::v15::DD64 dot =
+            force_portable ? mars_titan::v15::simd8_eft_dot_block_portable(feat, pw, n_feat)
+                           : mars_titan::v15::simd8_eft_dot_block_simd(feat, pw, n_feat);
+        if (!mars_titan::v15::is_zero_f64_bits(bias)) {
+            dot = mars_titan::v15::DD64::merge_robust(mars_titan::v15::DD64{bias, 0.0}, dot);
+        }
+        const double val = dot.to_double();
+        if (!mars_titan::v15::is_finite_f64_bits(val)) {
+            return false;
+        }
+        out = val;
+        return true;
+    }
+    // Exact dyadic prescale fallback for subnormals or extreme products outside [-900, +900].
     int max_exp = 0;
-    bool have_nz = (bias != 0.0);
+    bool have_nz = !mars_titan::v15::is_zero_f64_bits(bias);
     if (have_nz) {
         std::frexp(bias, &max_exp);
     }
     for (uint32_t f = 0U; f < n_feat; ++f) {
         const double xf = feat[f];
         const double wf = pw[f];
-        if (!std::isfinite(xf) || !std::isfinite(wf)) {
-            return false;
-        }
-        if (xf != 0.0 && wf != 0.0) {
+        if (!mars_titan::v15::is_zero_f64_bits(xf) && !mars_titan::v15::is_zero_f64_bits(wf)) {
             int ex = 0;
             int ew = 0;
             std::frexp(xf, &ex);
@@ -84,28 +83,14 @@ inline bool dd64_dot_checked(double bias, const double *feat, const double *pw, 
         out = 0.0;
         return true;
     }
-    // Dyadic prescale only when products approach overflow/underflow boundaries.
-    if (max_exp <= 900 && max_exp >= -900) {
-        DD64 acc{};
-        acc.add(bias);
-        for (uint32_t f = 0U; f < n_feat; ++f) {
-            acc.add_prod(feat[f], pw[f]);
-        }
-        const double val = acc.to_double();
-        if (!std::isfinite(val)) {
-            return false;
-        }
-        out = val;
-        return true;
-    }
     const int half_shift = max_exp / 2;
     const int total_shift = 2 * half_shift;
-    DD64 acc{};
-    acc.add(std::ldexp(bias, -total_shift));
+    double hi[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double lo[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     for (uint32_t f = 0U; f < n_feat; ++f) {
         const double xf = feat[f];
         const double wf = pw[f];
-        if (xf == 0.0 || wf == 0.0) {
+        if (mars_titan::v15::is_zero_f64_bits(xf) || mars_titan::v15::is_zero_f64_bits(wf)) {
             continue;
         }
         int ex = 0;
@@ -115,10 +100,24 @@ inline bool dd64_dot_checked(double bias, const double *feat, const double *pw, 
         const int rel_exp = (ex + ew) - total_shift;
         const int sx = rel_exp / 2;
         const int sw = rel_exp - sx;
-        acc.add_prod(std::ldexp(mx, sx), std::ldexp(mw, sw));
+        const double ax = std::ldexp(mx, sx);
+        const double bw = std::ldexp(mw, sw);
+        const uint32_t r = f & 7U;
+        const double p = ax * bw;
+        const double ep = std::fma(ax, bw, -p);
+        const double s = hi[r] + p;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (p - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + (es + ep);
+    }
+    mars_titan::v15::DD64 acc = mars_titan::v15::dd64_merge_8lanes(hi, lo);
+    const double sb = std::ldexp(bias, -total_shift);
+    if (!mars_titan::v15::is_zero_f64_bits(sb)) {
+        acc = mars_titan::v15::DD64::merge_robust(mars_titan::v15::DD64{sb, 0.0}, acc);
     }
     const double val = std::ldexp(acc.to_double(), total_shift);
-    if (!std::isfinite(val)) {
+    if (!mars_titan::v15::is_finite_f64_bits(val)) {
         return false;
     }
     out = val;
@@ -215,15 +214,17 @@ inline int32_t compute_causal_nav_i128(const std::vector<V15AssetStateV3> &cur_a
     return V15_SIM_OK;
 }
 
-// P0-1 + P0-2 + S1-P0-06 + S1-P1-16: Strictly causal weight/linear policy sizing & FM-8 isolation.
-// Zero heap allocations inside noexcept (caller pre-sizes work_weights, work_orig_weights, work_parts to N).
+// P0-1 + P0-2 + S1-P0-06 + S1-P1-16 + W3B SIMD8-EFT & 64-slot O(N) FM-8 LUT:
+// Strictly causal weight/linear policy sizing & FM-8 isolation.
+// Zero heap allocations inside noexcept (caller pre-sizes work_* buffers to N).
 inline int32_t apply_causal_policy_actions(
     uint32_t world_idx, uint32_t step_t, uint32_t n_steps, uint32_t n_assets,
     int64_t decision_ts_ns, int64_t open_ts_ns, const V15RolloutWorldConfig &wcfg,
     const V15RolloutPolicyViews &pol, const std::vector<V15AssetStateV3> &cur_assets,
     const V15AccountStateV3 &cur_acc, std::vector<V15BarInputV3> &step_bars,
     std::vector<double> &work_weights, std::vector<double> &work_orig_weights,
-    std::vector<PartAssetEntry> &work_parts) noexcept {
+    std::vector<PartAssetEntry> &work_parts, std::vector<uint32_t> &work_next_idx) noexcept {
+    using mars_titan::v15::DD64;
     const double max_w = wcfg.max_abs_weight_f64;
     const double gross_cap = wcfg.gross_leverage_cap_f64;
     const bool open_avail = (open_ts_ns <= decision_ts_ns);
@@ -235,7 +236,7 @@ inline int32_t apply_causal_policy_actions(
             static_cast<std::size_t>(n_assets);
         for (uint32_t i = 0U; i < n_assets; ++i) {
             double w = pol.target_weights_f64[base + i];
-            if (!std::isfinite(w)) {
+            if (!mars_titan::v15::is_finite_f64_bits(w)) {
                 return V15_ROLLOUT_NONFINITE_INPUT;
             }
             if (w > max_w) {
@@ -246,7 +247,7 @@ inline int32_t apply_causal_policy_actions(
             work_weights[i] = w;
         }
     } else {
-        // V15_ROLLOUT_ACTION_LINEAR_POLICY: portable deterministic sequential IEEE-754 dot product
+        // V15_ROLLOUT_ACTION_LINEAR_POLICY: cross-ISA bit-exact SIMD8-EFT dot product
         const uint32_t n_feat = pol.n_features;
         const std::size_t f_stride = static_cast<std::size_t>(n_feat);
         const std::size_t feat_world = (pol.shared_features != 0U) ? 0U : world_idx;
@@ -256,7 +257,7 @@ inline int32_t apply_causal_policy_actions(
         const double *pw = pol.policy_weights_f64 + static_cast<std::size_t>(world_idx) * f_stride;
         const double bias =
             (pol.policy_bias_f64 != nullptr) ? pol.policy_bias_f64[world_idx] : 0.0;
-        if (!std::isfinite(bias)) {
+        if (!mars_titan::v15::is_finite_f64_bits(bias)) {
             return V15_ROLLOUT_NONFINITE_INPUT;
         }
         for (uint32_t i = 0U; i < n_assets; ++i) {
@@ -278,65 +279,70 @@ inline int32_t apply_causal_policy_actions(
         }
     }
 
-    // P0-2 + S1-P0-06 + S1-P1-16: Strict FM-8 per-(market_id, partition_id) L1 gross leverage cap.
-    // Supports arbitrarily many partitions (all 9+ canonical FM-8 IDs) in O(N log N) with zero allocs.
+    // P0-2 + S1-P0-06 + S1-P1-16 + W3B LUT64: Strict FM-8 per-(market_id, partition_id) L1 cap.
+    // Fast O(N) 64-slot direct bucket LUT (0.000e+00 bit-exact vs std::sort on all canonical FM-8
+    // partition IDs in [0, 63]), falling back cleanly to O(N log N) std::sort for exotic IDs >= 64.
     if (gross_cap > 0.0) {
         const std::size_t part_base =
             static_cast<std::size_t>(world_idx) * static_cast<std::size_t>(n_assets);
-        bool all_same = true;
-        uint64_t first_key = 0ULL;
+        constexpr uint32_t INVALID_IDX = 0xFFFFFFFFU;
+        uint64_t active_mask = 0ULL;
+        uint32_t b_head[64];
+        uint32_t b_tail[64];
+        double b_max_abs[64];
+        DD64 b_gross_dd[64];
+        bool use_sort_fallback = false;
+
         for (uint32_t i = 0U; i < n_assets; ++i) {
-            const int32_t pid = (pol.fm8_partition_ids != nullptr)
-                                    ? pol.fm8_partition_ids[part_base + i]
-                                    : static_cast<int32_t>(cur_assets[i].market_id);
-            const uint64_t pkey = (static_cast<uint64_t>(cur_assets[i].market_id) << 32U) |
-                                  static_cast<uint64_t>(static_cast<uint32_t>(pid));
-            work_parts[i] = PartAssetEntry{pkey, i};
-            if (i == 0U) {
-                first_key = pkey;
-            } else if (pkey != first_key) {
-                all_same = false;
+            const int32_t pid_i32 = (pol.fm8_partition_ids != nullptr)
+                                        ? pol.fm8_partition_ids[part_base + i]
+                                        : static_cast<int32_t>(cur_assets[i].market_id);
+            const uint32_t pid = static_cast<uint32_t>(pid_i32);
+            if (pid >= 64U) {
+                use_sort_fallback = true;
+                break;
             }
-        }
-        if (!all_same) {
-            std::sort(work_parts.begin(), work_parts.begin() + static_cast<std::ptrdiff_t>(n_assets),
-                      [](const PartAssetEntry &a, const PartAssetEntry &b) noexcept {
-                          if (a.key != b.key) {
-                              return a.key < b.key;
-                          }
-                          return a.idx < b.idx;
-                      });
-        }
-        uint32_t run_lo = 0U;
-        while (run_lo < n_assets) {
-            const uint64_t pkey = work_parts[run_lo].key;
-            uint32_t run_hi = run_lo + 1U;
-            while (run_hi < n_assets && work_parts[run_hi].key == pkey) {
-                ++run_hi;
+            const double aw = std::fabs(work_weights[i]);
+            if (!mars_titan::v15::is_finite_f64_bits(aw)) {
+                return V15_ROLLOUT_NONFINITE_INPUT;
             }
-            double max_abs_w = 0.0;
-            for (uint32_t r = run_lo; r < run_hi; ++r) {
-                const double aw = std::fabs(work_weights[work_parts[r].idx]);
-                if (!std::isfinite(aw)) {
-                    return V15_ROLLOUT_NONFINITE_INPUT;
+            const uint64_t bit = 1ULL << pid;
+            if ((active_mask & bit) == 0ULL) {
+                active_mask |= bit;
+                b_head[pid] = i;
+                b_tail[pid] = i;
+                b_max_abs[pid] = aw;
+                b_gross_dd[pid] = DD64{aw, 0.0};
+            } else {
+                work_next_idx[b_tail[pid]] = i;
+                b_tail[pid] = i;
+                if (aw > b_max_abs[pid]) {
+                    b_max_abs[pid] = aw;
                 }
-                if (aw > max_abs_w) {
-                    max_abs_w = aw;
-                }
+                b_gross_dd[pid] = DD64::add_f64(b_gross_dd[pid], aw);
             }
-            if (max_abs_w > 0.0) {
-                int w_exp = 0;
-                std::frexp(max_abs_w, &w_exp);
-                if (w_exp > 900 || w_exp < -900) {
-                    // CN-P2-06: Exact 0-ULP dyadic prescaling prevents gross_dd overflow/underflow
-                    // (e.g. w = [1e308, 1e308], max_w = 1e308, gross_cap = 1.0 -> [0.5, 0.5]).
+            work_next_idx[i] = INVALID_IDX;
+        }
+
+        if (!use_sort_fallback) {
+            while (active_mask != 0ULL) {
+                const uint32_t pid = static_cast<uint32_t>(std::countr_zero(active_mask));
+                active_mask &= (active_mask - 1ULL);
+                const double max_abs_w = b_max_abs[pid];
+                if (max_abs_w <= 0.0) {
+                    continue;
+                }
+                if (!mars_titan::v15::is_safe_unscaled_f64_bits(max_abs_w)) {
+                    int w_exp = 0;
+                    std::frexp(max_abs_w, &w_exp);
                     DD64 gross_s_dd{};
-                    for (uint32_t r = run_lo; r < run_hi; ++r) {
-                        const uint32_t idx = work_parts[r].idx;
-                        gross_s_dd.add(std::ldexp(std::fabs(work_weights[idx]), -w_exp));
+                    for (uint32_t idx = b_head[pid]; idx != INVALID_IDX;
+                         idx = work_next_idx[idx]) {
+                        gross_s_dd = DD64::add_f64(
+                            gross_s_dd, std::ldexp(std::fabs(work_weights[idx]), -w_exp));
                     }
                     const double gross_s = gross_s_dd.to_double();
-                    if (!std::isfinite(gross_s) || gross_s <= 0.0) {
+                    if (!mars_titan::v15::is_finite_f64_bits(gross_s) || gross_s <= 0.0) {
                         return V15_ROLLOUT_NONFINITE_INPUT;
                     }
                     int gs_exp = 0;
@@ -344,15 +350,123 @@ inline int32_t apply_causal_policy_actions(
                     int cap_exp = 0;
                     const double cap_m = std::frexp(gross_cap, &cap_exp);
                     const int gross_tot_exp = gs_exp + w_exp;
-                    const bool exceeds =
-                        (gross_cap <= 0.0) || (gross_tot_exp > cap_exp) ||
-                        (gross_tot_exp == cap_exp && gs_m > cap_m);
+                    const bool exceeds = (gross_tot_exp > cap_exp) ||
+                                         (gross_tot_exp == cap_exp && gs_m > cap_m);
                     if (exceeds) {
-                        if (gross_cap <= 0.0) {
-                            for (uint32_t r = run_lo; r < run_hi; ++r) {
-                                work_weights[work_parts[r].idx] = 0.0;
+                        for (uint32_t idx = b_head[pid]; idx != INVALID_IDX;
+                             idx = work_next_idx[idx]) {
+                            work_orig_weights[idx] = std::ldexp(work_weights[idx], -w_exp);
+                        }
+                        double sw_m = cap_m / gs_m;
+                        const int sw_exp = cap_exp - gs_exp;
+                        for (int adj = 0; adj < 8; ++adj) {
+                            DD64 scaled_s_dd{};
+                            for (uint32_t idx = b_head[pid]; idx != INVALID_IDX;
+                                 idx = work_next_idx[idx]) {
+                                const double sw =
+                                    std::ldexp(work_orig_weights[idx] * sw_m, sw_exp);
+                                work_weights[idx] = sw;
+                                scaled_s_dd = DD64::add_f64(
+                                    scaled_s_dd, std::ldexp(std::fabs(sw), -cap_exp));
                             }
-                        } else {
+                            if (scaled_s_dd.to_double() <= cap_m || sw_m <= 0.0) {
+                                break;
+                            }
+                            sw_m = std::nextafter(sw_m, 0.0);
+                        }
+                    }
+                } else {
+                    const double gross = b_gross_dd[pid].to_double();
+                    if (!mars_titan::v15::is_finite_f64_bits(gross)) {
+                        return V15_ROLLOUT_NONFINITE_INPUT;
+                    }
+                    if (gross > gross_cap) {
+                        for (uint32_t idx = b_head[pid]; idx != INVALID_IDX;
+                             idx = work_next_idx[idx]) {
+                            work_orig_weights[idx] = work_weights[idx];
+                        }
+                        double scale = gross_cap / gross;
+                        for (int adj = 0; adj < 8; ++adj) {
+                            DD64 scaled_dd{};
+                            for (uint32_t idx = b_head[pid]; idx != INVALID_IDX;
+                                 idx = work_next_idx[idx]) {
+                                const double sw = work_orig_weights[idx] * scale;
+                                work_weights[idx] = sw;
+                                scaled_dd = DD64::add_f64(scaled_dd, std::fabs(sw));
+                            }
+                            if (scaled_dd.to_double() <= gross_cap || scale <= 0.0) {
+                                break;
+                            }
+                            scale = std::nextafter(scale, 0.0);
+                        }
+                    }
+                }
+            }
+        } else {
+            bool all_same = true;
+            uint64_t first_key = 0ULL;
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                const int32_t pid = (pol.fm8_partition_ids != nullptr)
+                                        ? pol.fm8_partition_ids[part_base + i]
+                                        : static_cast<int32_t>(cur_assets[i].market_id);
+                const uint64_t pkey = (static_cast<uint64_t>(cur_assets[i].market_id) << 32U) |
+                                      static_cast<uint64_t>(static_cast<uint32_t>(pid));
+                work_parts[i] = PartAssetEntry{pkey, i};
+                if (i == 0U) {
+                    first_key = pkey;
+                } else if (pkey != first_key) {
+                    all_same = false;
+                }
+            }
+            if (!all_same) {
+                std::sort(work_parts.begin(),
+                          work_parts.begin() + static_cast<std::ptrdiff_t>(n_assets),
+                          [](const PartAssetEntry &a, const PartAssetEntry &b) noexcept {
+                              if (a.key != b.key) {
+                                  return a.key < b.key;
+                              }
+                              return a.idx < b.idx;
+                          });
+            }
+            uint32_t run_lo = 0U;
+            while (run_lo < n_assets) {
+                const uint64_t pkey = work_parts[run_lo].key;
+                uint32_t run_hi = run_lo + 1U;
+                while (run_hi < n_assets && work_parts[run_hi].key == pkey) {
+                    ++run_hi;
+                }
+                double max_abs_w = 0.0;
+                for (uint32_t r = run_lo; r < run_hi; ++r) {
+                    const double aw = std::fabs(work_weights[work_parts[r].idx]);
+                    if (!mars_titan::v15::is_finite_f64_bits(aw)) {
+                        return V15_ROLLOUT_NONFINITE_INPUT;
+                    }
+                    if (aw > max_abs_w) {
+                        max_abs_w = aw;
+                    }
+                }
+                if (max_abs_w > 0.0) {
+                    if (!mars_titan::v15::is_safe_unscaled_f64_bits(max_abs_w)) {
+                        int w_exp = 0;
+                        std::frexp(max_abs_w, &w_exp);
+                        DD64 gross_s_dd{};
+                        for (uint32_t r = run_lo; r < run_hi; ++r) {
+                            const uint32_t idx = work_parts[r].idx;
+                            gross_s_dd = DD64::add_f64(
+                                gross_s_dd, std::ldexp(std::fabs(work_weights[idx]), -w_exp));
+                        }
+                        const double gross_s = gross_s_dd.to_double();
+                        if (!mars_titan::v15::is_finite_f64_bits(gross_s) || gross_s <= 0.0) {
+                            return V15_ROLLOUT_NONFINITE_INPUT;
+                        }
+                        int gs_exp = 0;
+                        const double gs_m = std::frexp(gross_s, &gs_exp);
+                        int cap_exp = 0;
+                        const double cap_m = std::frexp(gross_cap, &cap_exp);
+                        const int gross_tot_exp = gs_exp + w_exp;
+                        const bool exceeds = (gross_tot_exp > cap_exp) ||
+                                             (gross_tot_exp == cap_exp && gs_m > cap_m);
+                        if (exceeds) {
                             for (uint32_t r = run_lo; r < run_hi; ++r) {
                                 const uint32_t idx = work_parts[r].idx;
                                 work_orig_weights[idx] = std::ldexp(work_weights[idx], -w_exp);
@@ -366,7 +480,8 @@ inline int32_t apply_causal_policy_actions(
                                     const double sw =
                                         std::ldexp(work_orig_weights[idx] * sw_m, sw_exp);
                                     work_weights[idx] = sw;
-                                    scaled_s_dd.add(std::ldexp(std::fabs(sw), -cap_exp));
+                                    scaled_s_dd = DD64::add_f64(
+                                        scaled_s_dd, std::ldexp(std::fabs(sw), -cap_exp));
                                 }
                                 if (scaled_s_dd.to_double() <= cap_m || sw_m <= 0.0) {
                                     break;
@@ -374,40 +489,40 @@ inline int32_t apply_causal_policy_actions(
                                 sw_m = std::nextafter(sw_m, 0.0);
                             }
                         }
-                    }
-                } else {
-                    DD64 gross_dd{};
-                    for (uint32_t r = run_lo; r < run_hi; ++r) {
-                        const uint32_t idx = work_parts[r].idx;
-                        gross_dd.add(std::fabs(work_weights[idx]));
-                    }
-                    const double gross = gross_dd.to_double();
-                    if (!std::isfinite(gross)) {
-                        return V15_ROLLOUT_NONFINITE_INPUT;
-                    }
-                    if (gross > gross_cap) {
+                    } else {
+                        DD64 gross_dd{};
                         for (uint32_t r = run_lo; r < run_hi; ++r) {
                             const uint32_t idx = work_parts[r].idx;
-                            work_orig_weights[idx] = work_weights[idx];
+                            gross_dd = DD64::add_f64(gross_dd, std::fabs(work_weights[idx]));
                         }
-                        double scale = gross_cap / gross;
-                        for (int adj = 0; adj < 8; ++adj) {
-                            DD64 scaled_dd{};
+                        const double gross = gross_dd.to_double();
+                        if (!mars_titan::v15::is_finite_f64_bits(gross)) {
+                            return V15_ROLLOUT_NONFINITE_INPUT;
+                        }
+                        if (gross > gross_cap) {
                             for (uint32_t r = run_lo; r < run_hi; ++r) {
                                 const uint32_t idx = work_parts[r].idx;
-                                const double sw = work_orig_weights[idx] * scale;
-                                work_weights[idx] = sw;
-                                scaled_dd.add(std::fabs(sw));
+                                work_orig_weights[idx] = work_weights[idx];
                             }
-                            if (scaled_dd.to_double() <= gross_cap || scale <= 0.0) {
-                                break;
+                            double scale = gross_cap / gross;
+                            for (int adj = 0; adj < 8; ++adj) {
+                                DD64 scaled_dd{};
+                                for (uint32_t r = run_lo; r < run_hi; ++r) {
+                                    const uint32_t idx = work_parts[r].idx;
+                                    const double sw = work_orig_weights[idx] * scale;
+                                    work_weights[idx] = sw;
+                                    scaled_dd = DD64::add_f64(scaled_dd, std::fabs(sw));
+                                }
+                                if (scaled_dd.to_double() <= gross_cap || scale <= 0.0) {
+                                    break;
+                                }
+                                scale = std::nextafter(scale, 0.0);
                             }
-                            scale = std::nextafter(scale, 0.0);
                         }
                     }
                 }
+                run_lo = run_hi;
             }
-            run_lo = run_hi;
         }
     }
 
@@ -463,7 +578,10 @@ inline int32_t apply_causal_policy_actions(
     return V15_SIM_OK;
 }
 
-struct WorldStagedOutputs {
+// Cache-line isolated (128B: covers both 64B AMD EPYC Zen4/5 and 128B ARM64 Grace L2 lines)
+// per-world staging container preventing cross-core false sharing under dynamic OpenMP scheduling.
+struct alignas(128) WorldStagedOutputs {
+    int32_t status = V15_SIM_OK;
     std::vector<double> nav;
     std::vector<double> cash;
     std::vector<int64_t> positions;
@@ -859,25 +977,48 @@ int32_t v15_rollout_soa_execute(
                 }
             }
         }
-        // P0-2: Regardless of enforce_fm8_single_market, distinct markets may NEVER share an FM-8 ID!
+        // P0-2 + W3B LUT64: Regardless of enforce_fm8_single_market, distinct markets may NEVER share an FM-8 ID!
+        // O(N) 64-slot fast path for canonical FM-8 IDs in [0, 63], falling back to std::sort for exotic IDs.
         if (w_st == V15_SIM_OK && policy != nullptr && policy->fm8_partition_ids != nullptr) {
-            fm8_check_scratch.clear();
+            uint8_t seen_mkt[64]{};
+            bool need_sort = false;
             for (uint32_t i = 0U; i < N; ++i) {
                 const uint8_t mi = initial_assets[asset_base + i].market_id;
                 if (mi < V15_MARKET_US_EQ || mi > V15_MARKET_CRYPTO_24X7) {
                     w_st = V15_SIM_INVALID_ARGUMENT;
                     break;
                 }
-                fm8_check_scratch.emplace_back(policy->fm8_partition_ids[asset_base + i], mi);
+                const uint32_t pid = static_cast<uint32_t>(policy->fm8_partition_ids[asset_base + i]);
+                if (pid >= 64U) {
+                    need_sort = true;
+                    break;
+                }
+                if (seen_mkt[pid] == 0U) {
+                    seen_mkt[pid] = mi;
+                } else if (seen_mkt[pid] != mi) {
+                    w_st = V15_ROLLOUT_FM8_VIOLATION;
+                    break;
+                }
             }
-            if (w_st == V15_SIM_OK) {
-                std::sort(fm8_check_scratch.begin(), fm8_check_scratch.end(),
-                          [](const auto &a, const auto &b) { return a.first < b.first; });
-                for (uint32_t i = 1U; i < N; ++i) {
-                    if (fm8_check_scratch[i].first == fm8_check_scratch[i - 1U].first &&
-                        fm8_check_scratch[i].second != fm8_check_scratch[i - 1U].second) {
-                        w_st = V15_ROLLOUT_FM8_VIOLATION;
+            if (w_st == V15_SIM_OK && need_sort) {
+                fm8_check_scratch.clear();
+                for (uint32_t i = 0U; i < N; ++i) {
+                    const uint8_t mi = initial_assets[asset_base + i].market_id;
+                    if (mi < V15_MARKET_US_EQ || mi > V15_MARKET_CRYPTO_24X7) {
+                        w_st = V15_SIM_INVALID_ARGUMENT;
                         break;
+                    }
+                    fm8_check_scratch.emplace_back(policy->fm8_partition_ids[asset_base + i], mi);
+                }
+                if (w_st == V15_SIM_OK) {
+                    std::sort(fm8_check_scratch.begin(), fm8_check_scratch.end(),
+                              [](const auto &a, const auto &b) { return a.first < b.first; });
+                    for (uint32_t i = 1U; i < N; ++i) {
+                        if (fm8_check_scratch[i].first == fm8_check_scratch[i - 1U].first &&
+                            fm8_check_scratch[i].second != fm8_check_scratch[i - 1U].second) {
+                            w_st = V15_ROLLOUT_FM8_VIOLATION;
+                            break;
+                        }
                     }
                 }
             }
@@ -1025,13 +1166,14 @@ int32_t v15_rollout_soa_execute(
     if (eff_threads > max_useful) {
         eff_threads = max_useful;
     }
-    #pragma omp parallel for schedule(static) if (eff_threads > 1 && B > 1U) num_threads(eff_threads)
+    #pragma omp parallel for schedule(dynamic, 1) if (eff_threads > 1 && B > 1U) num_threads(eff_threads)
 #endif
     for (int64_t wi = 0; wi < static_cast<int64_t>(B); ++wi) {
         const uint32_t w = static_cast<uint32_t>(wi);
         try {
             const auto &wcfg = world_configs[w];
             auto &st_out = staged[w];
+            st_out.status = V15_SIM_OK;
 
             if (want_nav) {
                 st_out.nav.resize(T);
@@ -1075,10 +1217,12 @@ int32_t v15_rollout_soa_execute(
             std::vector<double> work_weights;
             std::vector<double> work_orig_weights;
             std::vector<PartAssetEntry> work_parts;
+            std::vector<uint32_t> work_next_idx;
             if (wcfg.action_mode != V15_ROLLOUT_ACTION_DIRECT_QTY_MICRO) {
                 work_weights.resize(N);
                 work_orig_weights.resize(N);
                 work_parts.resize(N);
+                work_next_idx.resize(N);
             }
 
             V15AccountStateV3 cur_acc = initial_accounts[w];
@@ -1169,7 +1313,8 @@ int32_t v15_rollout_soa_execute(
                 if (wcfg.action_mode != V15_ROLLOUT_ACTION_DIRECT_QTY_MICRO) {
                     const int32_t pol_st = apply_causal_policy_actions(
                         w, t, T, N, cfg.decision_ts_ns, cfg.open_ts_ns, wcfg, *policy, cur_assets,
-                        cur_acc, step_bars, work_weights, work_orig_weights, work_parts);
+                        cur_acc, step_bars, work_weights, work_orig_weights, work_parts,
+                        work_next_idx);
                     if (pol_st != V15_SIM_OK) {
                         w_status = pol_st;
                         break;
@@ -1272,7 +1417,7 @@ int32_t v15_rollout_soa_execute(
                 cur_acc = next_acc;
             }
 
-            world_statuses[w] = w_status;
+            st_out.status = w_status;
             if (w_status == V15_SIM_OK) {
                 if (want_sha) {
                     st_out.digest = traj_hash.finalize();
@@ -1288,9 +1433,9 @@ int32_t v15_rollout_soa_execute(
                 }
             }
         } catch (const std::bad_alloc &) {
-            world_statuses[w] = V15_ROLLOUT_ALLOC_FAILED;
+            staged[w].status = V15_ROLLOUT_ALLOC_FAILED;
         } catch (...) {
-            world_statuses[w] = V15_SIM_INVALID_ARGUMENT;
+            staged[w].status = V15_SIM_INVALID_ARGUMENT;
         }
     }
 
@@ -1299,11 +1444,12 @@ int32_t v15_rollout_soa_execute(
     // -----------------------------------------------------------------------
     int32_t final_status = V15_SIM_OK;
     for (uint32_t w = 0U; w < B; ++w) {
+        const int32_t ws = staged[w].status;
         if (outputs->out_world_status != nullptr) {
-            outputs->out_world_status[w] = world_statuses[w];
+            outputs->out_world_status[w] = ws;
         }
-        if (final_status == V15_SIM_OK && world_statuses[w] != V15_SIM_OK) {
-            final_status = world_statuses[w];
+        if (final_status == V15_SIM_OK && ws != V15_SIM_OK) {
+            final_status = ws;
         }
     }
     if (final_status != V15_SIM_OK) {
@@ -1369,6 +1515,225 @@ int32_t v15_rollout_soa_execute(
         }
     }
 
+    return V15_SIM_OK;
+}
+
+int32_t v15_simd8_eft_dot_checked_f64(double bias, const double *feat, const double *weights,
+                                      uint32_t n_feat, uint8_t force_portable, double *out_val) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::rollout;
+    if (out_val == nullptr || (n_feat > 0U && (feat == nullptr || weights == nullptr))) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_ptr(feat, alignof(double)) || !is_aligned_ptr(weights, alignof(double)) ||
+        !is_aligned_ptr(out_val, alignof(double))) {
+        return V15_ROLLOUT_MISALIGNED_POINTER;
+    }
+    double val = 0.0;
+    if (!dd64_dot_checked(bias, feat, weights, n_feat, val, force_portable != 0U)) {
+        return V15_ROLLOUT_NONFINITE_INPUT;
+    }
+    *out_val = val;
+    return V15_SIM_OK;
+}
+
+int32_t v15_krepro_eft_sum_f64(const double *values, size_t count, int32_t num_threads,
+                               uint8_t force_portable, double *out_hi, double *out_lo) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::rollout;
+    if (out_hi == nullptr || out_lo == nullptr || (count > 0U && values == nullptr) ||
+        num_threads < 0 || static_cast<uint32_t>(num_threads) > V15_ROLLOUT_MAX_THREADS) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_ptr(values, alignof(double)) || !is_aligned_ptr(out_hi, alignof(double)) ||
+        !is_aligned_ptr(out_lo, alignof(double))) {
+        return V15_ROLLOUT_MISALIGNED_POINTER;
+    }
+    const DD64 res = krepro_eft_sum_dd64(values, count, num_threads, force_portable != 0U);
+    if (!is_finite_f64_bits(res.hi) || !is_finite_f64_bits(res.lo) ||
+        !is_finite_f64_bits(res.to_double())) {
+        return V15_ROLLOUT_NONFINITE_INPUT;
+    }
+    *out_hi = res.hi;
+    *out_lo = res.lo;
+    return V15_SIM_OK;
+}
+
+int32_t v15_krepro_eft_dot_f64(const double *a, const double *b, size_t count, int32_t num_threads,
+                               uint8_t force_portable, double *out_hi, double *out_lo) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::rollout;
+    if (out_hi == nullptr || out_lo == nullptr ||
+        (count > 0U && (a == nullptr || b == nullptr)) || num_threads < 0 ||
+        static_cast<uint32_t>(num_threads) > V15_ROLLOUT_MAX_THREADS) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_ptr(a, alignof(double)) || !is_aligned_ptr(b, alignof(double)) ||
+        !is_aligned_ptr(out_hi, alignof(double)) || !is_aligned_ptr(out_lo, alignof(double))) {
+        return V15_ROLLOUT_MISALIGNED_POINTER;
+    }
+    const DD64 res = krepro_eft_dot_dd64(a, b, count, num_threads, force_portable != 0U);
+    if (!is_finite_f64_bits(res.hi) || !is_finite_f64_bits(res.lo) ||
+        !is_finite_f64_bits(res.to_double())) {
+        return V15_ROLLOUT_NONFINITE_INPUT;
+    }
+    *out_hi = res.hi;
+    *out_lo = res.lo;
+    return V15_SIM_OK;
+}
+
+int32_t v15_fm8_lut64_center_f64(const double *values, const int32_t *partition_ids,
+                                 uint32_t n_assets, uint8_t force_sort_ref, double *out_centered) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::rollout;
+    if (n_assets == 0U) {
+        return V15_SIM_OK;
+    }
+    if (values == nullptr || partition_ids == nullptr || out_centered == nullptr) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_ptr(values, alignof(double)) ||
+        !is_aligned_ptr(partition_ids, alignof(int32_t)) ||
+        !is_aligned_ptr(out_centered, alignof(double))) {
+        return V15_ROLLOUT_MISALIGNED_POINTER;
+    }
+    const std::size_t val_bytes = static_cast<std::size_t>(n_assets) * sizeof(double);
+    const std::size_t pid_bytes = static_cast<std::size_t>(n_assets) * sizeof(int32_t);
+    if ((out_centered != values && ranges_overlap(out_centered, val_bytes, values, val_bytes)) ||
+        ranges_overlap(out_centered, val_bytes, partition_ids, pid_bytes)) {
+        return V15_ROLLOUT_BUFFER_ALIASING;
+    }
+
+    if (force_sort_ref == 0U) {
+        uint64_t active_mask = 0ULL;
+        DD64 b_sum[64];
+        uint32_t b_cnt[64];
+        bool use_fallback = false;
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            const uint32_t pid = static_cast<uint32_t>(partition_ids[i]);
+            if (pid >= 64U) {
+                use_fallback = true;
+                break;
+            }
+            const double v = values[i];
+            if (!is_finite_f64_bits(v)) {
+                return V15_ROLLOUT_NONFINITE_INPUT;
+            }
+            const uint64_t bit = 1ULL << pid;
+            if ((active_mask & bit) == 0ULL) {
+                active_mask |= bit;
+                b_sum[pid] = DD64{v, 0.0};
+                b_cnt[pid] = 1U;
+            } else {
+                b_sum[pid] = DD64::add_f64(b_sum[pid], v);
+                ++b_cnt[pid];
+            }
+        }
+        if (!use_fallback) {
+            double b_mean[64];
+            uint64_t m = active_mask;
+            while (m != 0ULL) {
+                const uint32_t pid = static_cast<uint32_t>(std::countr_zero(m));
+                m &= (m - 1ULL);
+                const double mean_v = b_sum[pid].to_double() / static_cast<double>(b_cnt[pid]);
+                if (!is_finite_f64_bits(mean_v)) {
+                    return V15_ROLLOUT_NONFINITE_INPUT;
+                }
+                b_mean[pid] = mean_v;
+            }
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                const uint32_t pid = static_cast<uint32_t>(partition_ids[i]);
+                if (!is_finite_f64_bits(values[i] - b_mean[pid])) {
+                    return V15_ROLLOUT_NONFINITE_INPUT;
+                }
+            }
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                const uint32_t pid = static_cast<uint32_t>(partition_ids[i]);
+                out_centered[i] = values[i] - b_mean[pid];
+            }
+            return V15_SIM_OK;
+        }
+    }
+
+    // Exact O(N log N) std::sort reference (also fallback for exotic pid < 0 or pid >= 64).
+    // Stage into temporary buffer so out_centered is 100% untouched on any overflow error!
+    try {
+        std::vector<std::pair<int32_t, uint32_t>> order(n_assets);
+        std::vector<double> staged(n_assets);
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            if (!is_finite_f64_bits(values[i])) {
+                return V15_ROLLOUT_NONFINITE_INPUT;
+            }
+            order[i] = {partition_ids[i], i};
+        }
+        std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) noexcept {
+            if (a.first != b.first) {
+                return a.first < b.first;
+            }
+            return a.second < b.second;
+        });
+        uint32_t lo = 0U;
+        while (lo < n_assets) {
+            const int32_t pid = order[lo].first;
+            uint32_t hi = lo + 1U;
+            while (hi < n_assets && order[hi].first == pid) {
+                ++hi;
+            }
+            DD64 sum_dd{values[order[lo].second], 0.0};
+            for (uint32_t r = lo + 1U; r < hi; ++r) {
+                sum_dd = DD64::add_f64(sum_dd, values[order[r].second]);
+            }
+            const double mean_v = sum_dd.to_double() / static_cast<double>(hi - lo);
+            if (!is_finite_f64_bits(mean_v)) {
+                return V15_ROLLOUT_NONFINITE_INPUT;
+            }
+            for (uint32_t r = lo; r < hi; ++r) {
+                const uint32_t idx = order[r].second;
+                const double centered = values[idx] - mean_v;
+                if (!is_finite_f64_bits(centered)) {
+                    return V15_ROLLOUT_NONFINITE_INPUT;
+                }
+                staged[idx] = centered;
+            }
+            lo = hi;
+        }
+        std::memcpy(out_centered, staged.data(), val_bytes);
+        return V15_SIM_OK;
+    } catch (const std::bad_alloc &) {
+        return V15_ROLLOUT_ALLOC_FAILED;
+    }
+}
+
+int32_t v15_native_soa9_clean_and_sort_f64(int64_t n_rows, const double *q_in_soa9,
+                                           double *q_out_soa9, int32_t fixed_q50,
+                                           int32_t num_threads, uint8_t force_portable) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::rollout;
+    if (n_rows < 0LL || num_threads < 0 ||
+        static_cast<uint32_t>(num_threads) > V15_ROLLOUT_MAX_THREADS) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (n_rows == 0LL) {
+        return V15_SIM_OK;
+    }
+    if (q_in_soa9 == nullptr || q_out_soa9 == nullptr) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (!is_aligned_ptr(q_in_soa9, alignof(double)) ||
+        !is_aligned_ptr(q_out_soa9, alignof(double))) {
+        return V15_ROLLOUT_MISALIGNED_POINTER;
+    }
+    std::size_t elems = 0U;
+    std::size_t bytes = 0U;
+    if (!checked_mul_size(static_cast<std::size_t>(n_rows), 9U, elems) ||
+        !checked_mul_size(elems, sizeof(double), bytes)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    if (q_out_soa9 != q_in_soa9 && ranges_overlap(q_out_soa9, bytes, q_in_soa9, bytes)) {
+        return V15_ROLLOUT_BUFFER_ALIASING;
+    }
+    native_soa9_clean_and_sort(static_cast<std::size_t>(n_rows), q_in_soa9, q_out_soa9,
+                               fixed_q50 != 0, num_threads, force_portable != 0U);
     return V15_SIM_OK;
 }
 

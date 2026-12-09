@@ -3,12 +3,25 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <type_traits>
+#include <vector>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace mars_titan::v15 {
 
@@ -753,6 +766,15 @@ struct DD64 {
         return quick_two_sum(c.hi, c.lo + t.lo);
     }
 
+    // Unconditionally exact double-double merge using Knuth TwoSum throughout
+    // (safe even under total hi cancellation where |s.hi| < |s.lo + t.hi|).
+    static inline DD64 merge_robust(DD64 a, DD64 b) noexcept {
+        const DD64 s = two_sum(a.hi, b.hi);
+        const DD64 t = two_sum(a.lo, b.lo);
+        const DD64 c = two_sum(s.hi, s.lo + t.hi);
+        return two_sum(c.hi, c.lo + t.lo);
+    }
+
     static inline DD64 add_f64(DD64 a, double b) noexcept {
         const DD64 s = two_sum(a.hi, b);
         return quick_two_sum(s.hi, s.lo + a.lo);
@@ -773,6 +795,1098 @@ inline DD64 dd64_sum_span(const double *values, std::size_t n) noexcept {
         acc = DD64::add_f64(acc, values[i]);
     }
     return acc;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-libm IEEE-754 Bit-Mask Finiteness & Safe-Exponent Primitives (#1934)
+// ---------------------------------------------------------------------------
+static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8U);
+
+inline constexpr uint64_t IEEE754_F64_EXP_MASK = 0x7FF0000000000000ULL;
+inline constexpr uint64_t IEEE754_F64_ABS_MASK = 0x7FFFFFFFFFFFFFFFULL;
+inline constexpr uint32_t IEEE754_F64_EXP_INF_NAN = 0x7FFU;
+// frexp(x) exponent e in [-900, +900] <=> normal biased exponent in [122, 1922]
+// because for normal doubles, frexp_exp == biased_exp - 1022.
+inline constexpr uint32_t IEEE754_F64_SAFE_EXP_LO = 122U;
+inline constexpr uint32_t IEEE754_F64_SAFE_EXP_SPAN = 1800U; // 1922 - 122
+inline constexpr uint32_t IEEE754_F64_SAFE_PROD_SUM_LO = 1144U; // 2044 - 900
+
+inline bool is_finite_f64_bits(double x) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(x);
+    return (bits & IEEE754_F64_EXP_MASK) != IEEE754_F64_EXP_MASK;
+}
+
+inline bool is_zero_f64_bits(double x) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(x);
+    return (bits & IEEE754_F64_ABS_MASK) == 0ULL;
+}
+
+inline uint32_t f64_biased_exp(double x) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(x);
+    return static_cast<uint32_t>((bits >> 52U) & 0x7FFULL);
+}
+
+inline bool is_safe_unscaled_f64_bits(double x) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(x);
+    const uint64_t mag = bits & IEEE754_F64_ABS_MASK;
+    if (mag == 0ULL) {
+        return true;
+    }
+    const uint32_t bexp = static_cast<uint32_t>(mag >> 52U);
+    return (bexp - IEEE754_F64_SAFE_EXP_LO) <= IEEE754_F64_SAFE_EXP_SPAN;
+}
+
+// Branchless zero-libm check of a pair (x, w): sets nonfinite_flag != 0 if either is NaN/Inf,
+// and sets extreme_flag != 0 if both are non-zero and product exponent is outside [-900, +900]
+// or either operand is subnormal (requiring exact dyadic prescaling).
+inline void check_prod_pair_f64_bits(double x, double w, uint32_t &nonfinite_flag,
+                                     uint32_t &extreme_flag) noexcept {
+    const uint64_t mx = std::bit_cast<uint64_t>(x) & IEEE754_F64_ABS_MASK;
+    const uint64_t mw = std::bit_cast<uint64_t>(w) & IEEE754_F64_ABS_MASK;
+    const uint32_t bx = static_cast<uint32_t>(mx >> 52U);
+    const uint32_t bw = static_cast<uint32_t>(mw >> 52U);
+    const uint32_t nf =
+        static_cast<uint32_t>(bx == IEEE754_F64_EXP_INF_NAN || bw == IEEE754_F64_EXP_INF_NAN);
+    nonfinite_flag |= nf;
+    if (mx != 0ULL && mw != 0ULL) {
+        const uint32_t sub = static_cast<uint32_t>(bx == 0U || bw == 0U);
+        const uint32_t oor = static_cast<uint32_t>(
+            ((bx + bw) - IEEE754_F64_SAFE_PROD_SUM_LO) > IEEE754_F64_SAFE_EXP_SPAN);
+        extreme_flag |= (sub | oor);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-ISA Bit-Exact (0-ULP) W=8 SIMD8-EFT & B=256 K-REPRO-EFT Primitives
+// ---------------------------------------------------------------------------
+// Requires `-fno-fast-math -ffp-contract=off` (#1934).
+// Every backend (Portable scalar, ARM64 NEON, x86-64 AVX2+FMA, x86-64 AVX-512)
+// evaluates the exact same IEEE-754 DAG:
+//   - Index-anchored superblocks of B=256 elements (32 groups of fixed stride W=8)
+//   - Knuth TwoSum + explicit FMA TwoProd per lane
+//   - Fixed 8-leaf canonical binary DD64::merge_robust tree
+//   - Canonical pairwise binary tree reduction across superblocks
+// Guarantee: 0 ULP across T=1, 4, 8, 16 threads AND across portable vs SIMD ISAs!
+inline constexpr std::size_t KREPRO_BLOCK_SIZE = 256U;
+inline constexpr std::size_t KREPRO_LANES = 8U;
+
+inline DD64 dd64_merge_8lanes(const double hi[8], const double lo[8]) noexcept {
+    const DD64 l0 = DD64::two_sum(hi[0], lo[0]);
+    const DD64 l1 = DD64::two_sum(hi[1], lo[1]);
+    const DD64 l2 = DD64::two_sum(hi[2], lo[2]);
+    const DD64 l3 = DD64::two_sum(hi[3], lo[3]);
+    const DD64 l4 = DD64::two_sum(hi[4], lo[4]);
+    const DD64 l5 = DD64::two_sum(hi[5], lo[5]);
+    const DD64 l6 = DD64::two_sum(hi[6], lo[6]);
+    const DD64 l7 = DD64::two_sum(hi[7], lo[7]);
+    const DD64 m01 = DD64::merge_robust(l0, l1);
+    const DD64 m23 = DD64::merge_robust(l2, l3);
+    const DD64 m45 = DD64::merge_robust(l4, l5);
+    const DD64 m67 = DD64::merge_robust(l6, l7);
+    const DD64 m03 = DD64::merge_robust(m01, m23);
+    const DD64 m47 = DD64::merge_robust(m45, m67);
+    return DD64::merge_robust(m03, m47);
+}
+
+inline DD64 simd8_eft_sum_block_portable(const double *x, std::size_t len) noexcept {
+    double hi[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double lo[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        for (std::size_t r = 0U; r < 8U; ++r) {
+            const double v = x[i + r];
+            const double s = hi[r] + v;
+            const double bb = s - hi[r];
+            const double es = (hi[r] - (s - bb)) + (v - bb);
+            hi[r] = s;
+            lo[r] = lo[r] + es;
+        }
+    }
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double v = x[i + r];
+        const double s = hi[r] + v;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (v - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + es;
+    }
+    return dd64_merge_8lanes(hi, lo);
+}
+
+inline DD64 simd8_eft_sum_block_simd(const double *x, std::size_t len) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float64x2_t h0 = vdupq_n_f64(0.0), h1 = vdupq_n_f64(0.0);
+    float64x2_t h2 = vdupq_n_f64(0.0), h3 = vdupq_n_f64(0.0);
+    float64x2_t l0 = vdupq_n_f64(0.0), l1 = vdupq_n_f64(0.0);
+    float64x2_t l2 = vdupq_n_f64(0.0), l3 = vdupq_n_f64(0.0);
+    auto step2 = [](float64x2_t &h, float64x2_t &l, float64x2_t v) noexcept {
+        const float64x2_t s = vaddq_f64(h, v);
+        const float64x2_t bb = vsubq_f64(s, h);
+        const float64x2_t es = vaddq_f64(vsubq_f64(h, vsubq_f64(s, bb)), vsubq_f64(v, bb));
+        h = s;
+        l = vaddq_f64(l, es);
+    };
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        step2(h0, l0, vld1q_f64(x + i + 0U));
+        step2(h1, l1, vld1q_f64(x + i + 2U));
+        step2(h2, l2, vld1q_f64(x + i + 4U));
+        step2(h3, l3, vld1q_f64(x + i + 6U));
+    }
+    double hi[8], lo[8];
+    vst1q_f64(hi + 0U, h0);
+    vst1q_f64(hi + 2U, h1);
+    vst1q_f64(hi + 4U, h2);
+    vst1q_f64(hi + 6U, h3);
+    vst1q_f64(lo + 0U, l0);
+    vst1q_f64(lo + 2U, l1);
+    vst1q_f64(lo + 4U, l2);
+    vst1q_f64(lo + 6U, l3);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double v = x[i + r];
+        const double s = hi[r] + v;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (v - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + es;
+    }
+    return dd64_merge_8lanes(hi, lo);
+#elif defined(__AVX512F__)
+    __m512d h = _mm512_setzero_pd();
+    __m512d l = _mm512_setzero_pd();
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        const __m512d v = _mm512_loadu_pd(x + i);
+        const __m512d s = _mm512_add_pd(h, v);
+        const __m512d bb = _mm512_sub_pd(s, h);
+        const __m512d es = _mm512_add_pd(_mm512_sub_pd(h, _mm512_sub_pd(s, bb)), _mm512_sub_pd(v, bb));
+        h = s;
+        l = _mm512_add_pd(l, es);
+    }
+    double hi[8], lo[8];
+    _mm512_storeu_pd(hi, h);
+    _mm512_storeu_pd(lo, l);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double v = x[i + r];
+        const double s = hi[r] + v;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (v - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + es;
+    }
+    return dd64_merge_8lanes(hi, lo);
+#elif defined(__AVX2__)
+    __m256d h0 = _mm256_setzero_pd(), h1 = _mm256_setzero_pd();
+    __m256d l0 = _mm256_setzero_pd(), l1 = _mm256_setzero_pd();
+    auto step4 = [](__m256d &h, __m256d &l, __m256d v) noexcept {
+        const __m256d s = _mm256_add_pd(h, v);
+        const __m256d bb = _mm256_sub_pd(s, h);
+        const __m256d es = _mm256_add_pd(_mm256_sub_pd(h, _mm256_sub_pd(s, bb)), _mm256_sub_pd(v, bb));
+        h = s;
+        l = _mm256_add_pd(l, es);
+    };
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        step4(h0, l0, _mm256_loadu_pd(x + i + 0U));
+        step4(h1, l1, _mm256_loadu_pd(x + i + 4U));
+    }
+    double hi[8], lo[8];
+    _mm256_storeu_pd(hi + 0U, h0);
+    _mm256_storeu_pd(hi + 4U, h1);
+    _mm256_storeu_pd(lo + 0U, l0);
+    _mm256_storeu_pd(lo + 4U, l1);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double v = x[i + r];
+        const double s = hi[r] + v;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (v - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + es;
+    }
+    return dd64_merge_8lanes(hi, lo);
+#else
+    return simd8_eft_sum_block_portable(x, len);
+#endif
+}
+
+inline DD64 simd8_eft_dot_block_portable(const double *a, const double *b,
+                                         std::size_t len) noexcept {
+    double hi[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double lo[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        for (std::size_t r = 0U; r < 8U; ++r) {
+            const double ar = a[i + r];
+            const double br = b[i + r];
+            const double p = ar * br;
+            const double ep = std::fma(ar, br, -p);
+            const double s = hi[r] + p;
+            const double bb = s - hi[r];
+            const double es = (hi[r] - (s - bb)) + (p - bb);
+            hi[r] = s;
+            lo[r] = lo[r] + (es + ep);
+        }
+    }
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double ar = a[i + r];
+        const double br = b[i + r];
+        const double p = ar * br;
+        const double ep = std::fma(ar, br, -p);
+        const double s = hi[r] + p;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (p - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + (es + ep);
+    }
+    return dd64_merge_8lanes(hi, lo);
+}
+
+inline DD64 simd8_eft_dot_block_simd(const double *a, const double *b, std::size_t len) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float64x2_t h0 = vdupq_n_f64(0.0), h1 = vdupq_n_f64(0.0);
+    float64x2_t h2 = vdupq_n_f64(0.0), h3 = vdupq_n_f64(0.0);
+    float64x2_t l0 = vdupq_n_f64(0.0), l1 = vdupq_n_f64(0.0);
+    float64x2_t l2 = vdupq_n_f64(0.0), l3 = vdupq_n_f64(0.0);
+    auto step2 = [](float64x2_t &h, float64x2_t &l, float64x2_t av, float64x2_t bv) noexcept {
+        const float64x2_t p = vmulq_f64(av, bv);
+        const float64x2_t ep = vfmaq_f64(vnegq_f64(p), av, bv);
+        const float64x2_t s = vaddq_f64(h, p);
+        const float64x2_t bb = vsubq_f64(s, h);
+        const float64x2_t es = vaddq_f64(vsubq_f64(h, vsubq_f64(s, bb)), vsubq_f64(p, bb));
+        h = s;
+        l = vaddq_f64(l, vaddq_f64(es, ep));
+    };
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        step2(h0, l0, vld1q_f64(a + i + 0U), vld1q_f64(b + i + 0U));
+        step2(h1, l1, vld1q_f64(a + i + 2U), vld1q_f64(b + i + 2U));
+        step2(h2, l2, vld1q_f64(a + i + 4U), vld1q_f64(b + i + 4U));
+        step2(h3, l3, vld1q_f64(a + i + 6U), vld1q_f64(b + i + 6U));
+    }
+    double hi[8], lo[8];
+    vst1q_f64(hi + 0U, h0);
+    vst1q_f64(hi + 2U, h1);
+    vst1q_f64(hi + 4U, h2);
+    vst1q_f64(hi + 6U, h3);
+    vst1q_f64(lo + 0U, l0);
+    vst1q_f64(lo + 2U, l1);
+    vst1q_f64(lo + 4U, l2);
+    vst1q_f64(lo + 6U, l3);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double ar = a[i + r];
+        const double br = b[i + r];
+        const double p = ar * br;
+        const double ep = std::fma(ar, br, -p);
+        const double s = hi[r] + p;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (p - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + (es + ep);
+    }
+    return dd64_merge_8lanes(hi, lo);
+#elif defined(__AVX512F__)
+    __m512d h = _mm512_setzero_pd();
+    __m512d l = _mm512_setzero_pd();
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        const __m512d av = _mm512_loadu_pd(a + i);
+        const __m512d bv = _mm512_loadu_pd(b + i);
+        const __m512d p = _mm512_mul_pd(av, bv);
+        const __m512d ep = _mm512_fmsub_pd(av, bv, p);
+        const __m512d s = _mm512_add_pd(h, p);
+        const __m512d bb = _mm512_sub_pd(s, h);
+        const __m512d es = _mm512_add_pd(_mm512_sub_pd(h, _mm512_sub_pd(s, bb)), _mm512_sub_pd(p, bb));
+        h = s;
+        l = _mm512_add_pd(l, _mm512_add_pd(es, ep));
+    }
+    double hi[8], lo[8];
+    _mm512_storeu_pd(hi, h);
+    _mm512_storeu_pd(lo, l);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double ar = a[i + r];
+        const double br = b[i + r];
+        const double p = ar * br;
+        const double ep = std::fma(ar, br, -p);
+        const double s = hi[r] + p;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (p - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + (es + ep);
+    }
+    return dd64_merge_8lanes(hi, lo);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d h0 = _mm256_setzero_pd(), h1 = _mm256_setzero_pd();
+    __m256d l0 = _mm256_setzero_pd(), l1 = _mm256_setzero_pd();
+    auto step4 = [](__m256d &h, __m256d &l, __m256d av, __m256d bv) noexcept {
+        const __m256d p = _mm256_mul_pd(av, bv);
+        const __m256d ep = _mm256_fmsub_pd(av, bv, p);
+        const __m256d s = _mm256_add_pd(h, p);
+        const __m256d bb = _mm256_sub_pd(s, h);
+        const __m256d es = _mm256_add_pd(_mm256_sub_pd(h, _mm256_sub_pd(s, bb)), _mm256_sub_pd(p, bb));
+        h = s;
+        l = _mm256_add_pd(l, _mm256_add_pd(es, ep));
+    };
+    std::size_t i = 0U;
+    for (; i + 8U <= len; i += 8U) {
+        step4(h0, l0, _mm256_loadu_pd(a + i + 0U), _mm256_loadu_pd(b + i + 0U));
+        step4(h1, l1, _mm256_loadu_pd(a + i + 4U), _mm256_loadu_pd(b + i + 4U));
+    }
+    double hi[8], lo[8];
+    _mm256_storeu_pd(hi + 0U, h0);
+    _mm256_storeu_pd(hi + 4U, h1);
+    _mm256_storeu_pd(lo + 0U, l0);
+    _mm256_storeu_pd(lo + 4U, l1);
+    for (std::size_t r = 0U; i + r < len; ++r) {
+        const double ar = a[i + r];
+        const double br = b[i + r];
+        const double p = ar * br;
+        const double ep = std::fma(ar, br, -p);
+        const double s = hi[r] + p;
+        const double bb = s - hi[r];
+        const double es = (hi[r] - (s - bb)) + (p - bb);
+        hi[r] = s;
+        lo[r] = lo[r] + (es + ep);
+    }
+    return dd64_merge_8lanes(hi, lo);
+#else
+    return simd8_eft_dot_block_portable(a, b, len);
+#endif
+}
+
+// Canonical pairwise binary-tree reduction in-place over blk[0..n_blocks-1].
+inline DD64 dd64_pairwise_tree_reduce(DD64 *blk, std::size_t n_blocks) noexcept {
+    if (n_blocks == 0U) {
+        return DD64{0.0, 0.0};
+    }
+    for (std::size_t stride = 1U; stride < n_blocks; stride <<= 1U) {
+        const std::size_t step = stride << 1U;
+        for (std::size_t b = 0U; b + stride < n_blocks; b += step) {
+            blk[b] = DD64::merge_robust(blk[b], blk[b + stride]);
+        }
+    }
+    return blk[0];
+}
+
+// Streaming O(1)-stack carry tree producing the EXACT 0-ULP identical reduction DAG
+// to dd64_pairwise_tree_reduce(blk, n_blocks) with zero heap allocation!
+struct DD64CanonicalTreeStack {
+    DD64 carry[64]{};
+    uint64_t mask = 0ULL;
+
+    inline void push(DD64 cur) noexcept {
+        uint32_t level = 0U;
+        while ((mask & (1ULL << level)) != 0ULL) {
+            cur = DD64::merge_robust(carry[level], cur);
+            mask &= ~(1ULL << level);
+            ++level;
+        }
+        carry[level] = cur;
+        mask |= (1ULL << level);
+    }
+
+    inline DD64 finalize() const noexcept {
+        if (mask == 0ULL) {
+            return DD64{0.0, 0.0};
+        }
+        uint64_t m = mask;
+        const uint32_t first = static_cast<uint32_t>(std::countr_zero(m));
+        DD64 acc = carry[first];
+        m &= (m - 1ULL);
+        while (m != 0ULL) {
+            const uint32_t lvl = static_cast<uint32_t>(std::countr_zero(m));
+            acc = DD64::merge_robust(carry[lvl], acc);
+            m &= (m - 1ULL);
+        }
+        return acc;
+    }
+};
+
+inline DD64 krepro_eft_sum_cold_ieee(const double *x, std::size_t n,
+                                     bool force_portable) noexcept {
+    bool has_nan = false;
+    bool has_pos_inf = false;
+    bool has_neg_inf = false;
+    double max_abs = 0.0;
+    for (std::size_t i = 0U; i < n; ++i) {
+        const double v = x[i];
+        const uint64_t bits = std::bit_cast<uint64_t>(v);
+        const uint64_t mag = bits & IEEE754_F64_ABS_MASK;
+        if (mag >= IEEE754_F64_EXP_MASK) {
+            if (mag > IEEE754_F64_EXP_MASK) {
+                has_nan = true;
+            } else if ((bits >> 63U) != 0ULL) {
+                has_neg_inf = true;
+            } else {
+                has_pos_inf = true;
+            }
+        } else {
+            const double av = std::bit_cast<double>(mag);
+            if (av > max_abs) {
+                max_abs = av;
+            }
+        }
+    }
+    if (has_nan || (has_pos_inf && has_neg_inf)) {
+        return DD64{std::numeric_limits<double>::quiet_NaN(), 0.0};
+    }
+    if (has_pos_inf) {
+        return DD64{std::numeric_limits<double>::infinity(), 0.0};
+    }
+    if (has_neg_inf) {
+        return DD64{-std::numeric_limits<double>::infinity(), 0.0};
+    }
+    if (max_abs == 0.0) {
+        return DD64{0.0, 0.0};
+    }
+    int max_exp = 0;
+    (void)std::frexp(max_abs, &max_exp);
+    const int shift = -max_exp - 2;
+    const std::size_t n_blocks =
+        (n / KREPRO_BLOCK_SIZE) + static_cast<std::size_t>((n % KREPRO_BLOCK_SIZE) != 0U);
+    DD64CanonicalTreeStack stack{};
+    double sx[KREPRO_BLOCK_SIZE];
+    for (std::size_t b = 0U; b < n_blocks; ++b) {
+        const std::size_t lo = b * KREPRO_BLOCK_SIZE;
+        const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+        for (std::size_t j = 0U; j < len; ++j) {
+            sx[j] = std::ldexp(x[lo + j], shift);
+        }
+        stack.push(force_portable ? simd8_eft_sum_block_portable(sx, len)
+                                  : simd8_eft_sum_block_simd(sx, len));
+    }
+    const DD64 scaled = stack.finalize();
+    if (scaled.hi == 0.0 && scaled.lo == 0.0) {
+        return DD64{0.0, 0.0};
+    }
+    const double r_hi = std::ldexp(scaled.hi, -shift);
+    if (!is_finite_f64_bits(r_hi)) {
+        return DD64{r_hi, 0.0};
+    }
+    const double r_lo = std::ldexp(scaled.lo, -shift);
+    const double r_sum = r_hi + r_lo;
+    if (!is_finite_f64_bits(r_lo) || !is_finite_f64_bits(r_sum)) {
+        return DD64{r_sum, 0.0};
+    }
+    return DD64::quick_two_sum(r_hi, r_lo);
+}
+
+inline DD64 krepro_eft_dot_cold_ieee(const double *a, const double *b, std::size_t n,
+                                     bool force_portable) noexcept {
+    bool has_nan = false;
+    bool has_pos_inf = false;
+    bool has_neg_inf = false;
+    double max_abs_a = 0.0;
+    double max_abs_b = 0.0;
+    for (std::size_t i = 0U; i < n; ++i) {
+        const double ai = a[i];
+        const double bi = b[i];
+        if (!is_finite_f64_bits(ai) || !is_finite_f64_bits(bi)) {
+            const double p = ai * bi;
+            const uint64_t bits = std::bit_cast<uint64_t>(p);
+            const uint64_t mag = bits & IEEE754_F64_ABS_MASK;
+            if (mag > IEEE754_F64_EXP_MASK) {
+                has_nan = true;
+            } else if (mag == IEEE754_F64_EXP_MASK) {
+                if ((bits >> 63U) != 0ULL) {
+                    has_neg_inf = true;
+                } else {
+                    has_pos_inf = true;
+                }
+            }
+        } else {
+            const double aa = std::bit_cast<double>(std::bit_cast<uint64_t>(ai) & IEEE754_F64_ABS_MASK);
+            const double ab = std::bit_cast<double>(std::bit_cast<uint64_t>(bi) & IEEE754_F64_ABS_MASK);
+            if (aa > max_abs_a) {
+                max_abs_a = aa;
+            }
+            if (ab > max_abs_b) {
+                max_abs_b = ab;
+            }
+        }
+    }
+    if (has_nan || (has_pos_inf && has_neg_inf)) {
+        return DD64{std::numeric_limits<double>::quiet_NaN(), 0.0};
+    }
+    if (has_pos_inf) {
+        return DD64{std::numeric_limits<double>::infinity(), 0.0};
+    }
+    if (has_neg_inf) {
+        return DD64{-std::numeric_limits<double>::infinity(), 0.0};
+    }
+    if (max_abs_a == 0.0 || max_abs_b == 0.0) {
+        return DD64{0.0, 0.0};
+    }
+    int exp_a = 0;
+    int exp_b = 0;
+    (void)std::frexp(max_abs_a, &exp_a);
+    (void)std::frexp(max_abs_b, &exp_b);
+    const int shift_a = -exp_a - 2;
+    const int shift_b = -exp_b - 2;
+    const int total_unshift = -(shift_a + shift_b);
+    const std::size_t n_blocks =
+        (n / KREPRO_BLOCK_SIZE) + static_cast<std::size_t>((n % KREPRO_BLOCK_SIZE) != 0U);
+    DD64CanonicalTreeStack stack{};
+    double sa[KREPRO_BLOCK_SIZE];
+    double sb[KREPRO_BLOCK_SIZE];
+    for (std::size_t blk_i = 0U; blk_i < n_blocks; ++blk_i) {
+        const std::size_t lo = blk_i * KREPRO_BLOCK_SIZE;
+        const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+        for (std::size_t j = 0U; j < len; ++j) {
+            sa[j] = std::ldexp(a[lo + j], shift_a);
+            sb[j] = std::ldexp(b[lo + j], shift_b);
+        }
+        stack.push(force_portable ? simd8_eft_dot_block_portable(sa, sb, len)
+                                  : simd8_eft_dot_block_simd(sa, sb, len));
+    }
+    const DD64 scaled = stack.finalize();
+    if (scaled.hi == 0.0 && scaled.lo == 0.0) {
+        return DD64{0.0, 0.0};
+    }
+    const double r_hi = std::ldexp(scaled.hi, total_unshift);
+    if (!is_finite_f64_bits(r_hi)) {
+        return DD64{r_hi, 0.0};
+    }
+    const double r_lo = std::ldexp(scaled.lo, total_unshift);
+    const double r_sum = r_hi + r_lo;
+    if (!is_finite_f64_bits(r_lo) || !is_finite_f64_bits(r_sum)) {
+        return DD64{r_sum, 0.0};
+    }
+    return DD64::quick_two_sum(r_hi, r_lo);
+}
+
+inline DD64 krepro_eft_sum_dd64(const double *x, std::size_t n, int num_threads = 0,
+                                bool force_portable = false) noexcept {
+    if (x == nullptr || n == 0U) {
+        return DD64{0.0, 0.0};
+    }
+    const std::size_t n_blocks =
+        (n / KREPRO_BLOCK_SIZE) + static_cast<std::size_t>((n % KREPRO_BLOCK_SIZE) != 0U);
+    DD64 res{0.0, 0.0};
+    if (n_blocks == 1U) {
+        res = force_portable ? simd8_eft_sum_block_portable(x, n) : simd8_eft_sum_block_simd(x, n);
+    } else {
+        bool computed = false;
+#if defined(_OPENMP)
+        int eff_t = (num_threads > 0) ? num_threads : omp_get_max_threads();
+        const int hw = std::max(1, omp_get_num_procs());
+        if (eff_t < 1) {
+            eff_t = 1;
+        } else if (eff_t > hw) {
+            eff_t = hw;
+        }
+        if (eff_t > 1 && n_blocks >= 64U) {
+            try {
+                std::vector<DD64> blk(n_blocks);
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(eff_t)
+                for (int64_t bi = 0; bi < static_cast<int64_t>(n_blocks); ++bi) {
+                    const std::size_t b = static_cast<std::size_t>(bi);
+                    const std::size_t lo = b * KREPRO_BLOCK_SIZE;
+                    const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+                    blk[b] = force_portable ? simd8_eft_sum_block_portable(x + lo, len)
+                                            : simd8_eft_sum_block_simd(x + lo, len);
+                }
+                res = dd64_pairwise_tree_reduce(blk.data(), n_blocks);
+                computed = true;
+            } catch (...) {
+                // OOM fallback: exact 0-ULP identical O(1)-stack carry tree!
+            }
+        }
+#else
+        (void)num_threads;
+#endif
+        if (!computed) {
+            DD64CanonicalTreeStack stack{};
+            for (std::size_t b = 0U; b < n_blocks; ++b) {
+                const std::size_t lo = b * KREPRO_BLOCK_SIZE;
+                const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+                stack.push(force_portable ? simd8_eft_sum_block_portable(x + lo, len)
+                                          : simd8_eft_sum_block_simd(x + lo, len));
+            }
+            res = stack.finalize();
+        }
+    }
+    if (!is_finite_f64_bits(res.hi) || !is_finite_f64_bits(res.lo) ||
+        !is_finite_f64_bits(res.to_double())) {
+        return krepro_eft_sum_cold_ieee(x, n, force_portable);
+    }
+    return res;
+}
+
+inline DD64 krepro_eft_dot_dd64(const double *a, const double *b, std::size_t n,
+                                int num_threads = 0, bool force_portable = false) noexcept {
+    if (a == nullptr || b == nullptr || n == 0U) {
+        return DD64{0.0, 0.0};
+    }
+    const std::size_t n_blocks =
+        (n / KREPRO_BLOCK_SIZE) + static_cast<std::size_t>((n % KREPRO_BLOCK_SIZE) != 0U);
+    DD64 res{0.0, 0.0};
+    if (n_blocks == 1U) {
+        res = force_portable ? simd8_eft_dot_block_portable(a, b, n)
+                             : simd8_eft_dot_block_simd(a, b, n);
+    } else {
+        bool computed = false;
+#if defined(_OPENMP)
+        int eff_t = (num_threads > 0) ? num_threads : omp_get_max_threads();
+        const int hw = std::max(1, omp_get_num_procs());
+        if (eff_t < 1) {
+            eff_t = 1;
+        } else if (eff_t > hw) {
+            eff_t = hw;
+        }
+        if (eff_t > 1 && n_blocks >= 64U) {
+            try {
+                std::vector<DD64> blk(n_blocks);
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(eff_t)
+                for (int64_t bi = 0; bi < static_cast<int64_t>(n_blocks); ++bi) {
+                    const std::size_t blk_i = static_cast<std::size_t>(bi);
+                    const std::size_t lo = blk_i * KREPRO_BLOCK_SIZE;
+                    const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+                    blk[blk_i] = force_portable ? simd8_eft_dot_block_portable(a + lo, b + lo, len)
+                                                : simd8_eft_dot_block_simd(a + lo, b + lo, len);
+                }
+                res = dd64_pairwise_tree_reduce(blk.data(), n_blocks);
+                computed = true;
+            } catch (...) {
+                // OOM fallback: exact 0-ULP identical O(1)-stack carry tree!
+            }
+        }
+#else
+        (void)num_threads;
+#endif
+        if (!computed) {
+            DD64CanonicalTreeStack stack{};
+            for (std::size_t blk_i = 0U; blk_i < n_blocks; ++blk_i) {
+                const std::size_t lo = blk_i * KREPRO_BLOCK_SIZE;
+                const std::size_t len = std::min(KREPRO_BLOCK_SIZE, n - lo);
+                stack.push(force_portable ? simd8_eft_dot_block_portable(a + lo, b + lo, len)
+                                          : simd8_eft_dot_block_simd(a + lo, b + lo, len));
+            }
+            res = stack.finalize();
+        }
+    }
+    if (!is_finite_f64_bits(res.hi) || !is_finite_f64_bits(res.lo) ||
+        !is_finite_f64_bits(res.to_double())) {
+        return krepro_eft_dot_cold_ieee(a, b, n, force_portable);
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Native-SoA9 ([9, N]) Zero-Spill Branchless 9-Register SIMD Sorting Engine
+// ---------------------------------------------------------------------------
+// Sanitizes non-finites once on ingest (NaN -> +0.0, +Inf -> +0.25, -Inf -> -0.25,
+// -0.0 -> +0.0) so branchless min/max sorting networks produce 0-bit identical
+// IEEE-754 output across ARM64 NEON, x86-64 AVX2/AVX-512, and Portable scalar!
+inline double sanitize_q9_f64_scalar(double v) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(v);
+    const uint64_t mag = bits & IEEE754_F64_ABS_MASK;
+    if (mag >= IEEE754_F64_EXP_MASK) {
+        if (mag == IEEE754_F64_EXP_MASK) {
+            return (bits >> 63U) != 0ULL ? -0.25 : 0.25;
+        }
+        return 0.0;
+    }
+    return v + 0.0; // Canonicalizes -0.0 -> +0.0 in IEEE-754 round-to-nearest-even
+}
+
+inline void sort9_clean_scalar_row(double q[9], bool fixed_q50) noexcept {
+    auto cswap = [](double &a, double &b) noexcept {
+        const double mn = (a < b) ? a : b;
+        const double mx = (a < b) ? b : a;
+        a = mn;
+        b = mx;
+    };
+    if (fixed_q50) {
+        const double q50 = q[4];
+        for (int k = 0; k < 4; ++k) {
+            q[k] = (q[k] < q50) ? q[k] : q50;
+        }
+        for (int k = 5; k < 9; ++k) {
+            q[k] = (q[k] > q50) ? q[k] : q50;
+        }
+        cswap(q[0], q[1]);
+        cswap(q[2], q[3]);
+        cswap(q[0], q[2]);
+        cswap(q[1], q[3]);
+        cswap(q[1], q[2]);
+
+        cswap(q[5], q[6]);
+        cswap(q[7], q[8]);
+        cswap(q[5], q[7]);
+        cswap(q[6], q[8]);
+        cswap(q[6], q[7]);
+    } else {
+        cswap(q[0], q[1]);
+        cswap(q[3], q[4]);
+        cswap(q[6], q[7]);
+        cswap(q[1], q[2]);
+        cswap(q[4], q[5]);
+        cswap(q[7], q[8]);
+        cswap(q[0], q[1]);
+        cswap(q[3], q[4]);
+        cswap(q[6], q[7]);
+        cswap(q[0], q[3]);
+        cswap(q[3], q[6]);
+        cswap(q[0], q[3]);
+        cswap(q[1], q[4]);
+        cswap(q[4], q[7]);
+        cswap(q[1], q[4]);
+        cswap(q[2], q[5]);
+        cswap(q[5], q[8]);
+        cswap(q[2], q[5]);
+        cswap(q[1], q[3]);
+        cswap(q[5], q[7]);
+        cswap(q[2], q[6]);
+        cswap(q[4], q[6]);
+        cswap(q[2], q[4]);
+        cswap(q[2], q[3]);
+        cswap(q[5], q[6]);
+    }
+}
+
+inline void native_soa9_tile_scalar(std::size_t lo, std::size_t hi, std::size_t stride,
+                                    const double *q_in, double *q_out, bool fixed_q50) noexcept {
+    for (std::size_t i = lo; i < hi; ++i) {
+        double q[9];
+        for (std::size_t k = 0U; k < 9U; ++k) {
+            q[k] = sanitize_q9_f64_scalar(q_in[k * stride + i]);
+        }
+        sort9_clean_scalar_row(q, fixed_q50);
+        for (std::size_t k = 0U; k < 9U; ++k) {
+            q_out[k * stride + i] = q[k];
+        }
+    }
+}
+
+inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t stride,
+                                  const double *q_in, double *q_out, bool fixed_q50) noexcept {
+    const double *in0 = q_in + 0U * stride;
+    const double *in1 = q_in + 1U * stride;
+    const double *in2 = q_in + 2U * stride;
+    const double *in3 = q_in + 3U * stride;
+    const double *in4 = q_in + 4U * stride;
+    const double *in5 = q_in + 5U * stride;
+    const double *in6 = q_in + 6U * stride;
+    const double *in7 = q_in + 7U * stride;
+    const double *in8 = q_in + 8U * stride;
+
+    double *out0 = q_out + 0U * stride;
+    double *out1 = q_out + 1U * stride;
+    double *out2 = q_out + 2U * stride;
+    double *out3 = q_out + 3U * stride;
+    double *out4 = q_out + 4U * stride;
+    double *out5 = q_out + 5U * stride;
+    double *out6 = q_out + 6U * stride;
+    double *out7 = q_out + 7U * stride;
+    double *out8 = q_out + 8U * stride;
+
+    std::size_t i = lo;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float64x2_t v_zero = vdupq_n_f64(0.0);
+    const float64x2_t v_pinf = vdupq_n_f64(std::numeric_limits<double>::infinity());
+    const float64x2_t v_ninf = vdupq_n_f64(-std::numeric_limits<double>::infinity());
+    const float64x2_t v_p025 = vdupq_n_f64(0.25);
+    const float64x2_t v_n025 = vdupq_n_f64(-0.25);
+    auto sanitize2 = [&](float64x2_t v) noexcept -> float64x2_t {
+        const uint64x2_t not_nan = vceqq_f64(v, v);
+        const uint64x2_t is_pinf = vceqq_f64(v, v_pinf);
+        const uint64x2_t is_ninf = vceqq_f64(v, v_ninf);
+        v = vbslq_f64(not_nan, v, v_zero);
+        v = vbslq_f64(is_pinf, v_p025, v);
+        v = vbslq_f64(is_ninf, v_n025, v);
+        return vaddq_f64(v, v_zero);
+    };
+    auto cswap2 = [](float64x2_t &a, float64x2_t &b) noexcept {
+        const float64x2_t mn = vminnmq_f64(a, b);
+        const float64x2_t mx = vmaxnmq_f64(a, b);
+        a = mn;
+        b = mx;
+    };
+    for (; i + 2U <= hi; i += 2U) {
+        float64x2_t q0 = sanitize2(vld1q_f64(in0 + i));
+        float64x2_t q1 = sanitize2(vld1q_f64(in1 + i));
+        float64x2_t q2 = sanitize2(vld1q_f64(in2 + i));
+        float64x2_t q3 = sanitize2(vld1q_f64(in3 + i));
+        float64x2_t q4 = sanitize2(vld1q_f64(in4 + i));
+        float64x2_t q5 = sanitize2(vld1q_f64(in5 + i));
+        float64x2_t q6 = sanitize2(vld1q_f64(in6 + i));
+        float64x2_t q7 = sanitize2(vld1q_f64(in7 + i));
+        float64x2_t q8 = sanitize2(vld1q_f64(in8 + i));
+        if (fixed_q50) {
+            q0 = vminnmq_f64(q0, q4);
+            q1 = vminnmq_f64(q1, q4);
+            q2 = vminnmq_f64(q2, q4);
+            q3 = vminnmq_f64(q3, q4);
+            q5 = vmaxnmq_f64(q5, q4);
+            q6 = vmaxnmq_f64(q6, q4);
+            q7 = vmaxnmq_f64(q7, q4);
+            q8 = vmaxnmq_f64(q8, q4);
+            cswap2(q0, q1);
+            cswap2(q2, q3);
+            cswap2(q0, q2);
+            cswap2(q1, q3);
+            cswap2(q1, q2);
+            cswap2(q5, q6);
+            cswap2(q7, q8);
+            cswap2(q5, q7);
+            cswap2(q6, q8);
+            cswap2(q6, q7);
+        } else {
+            cswap2(q0, q1);
+            cswap2(q3, q4);
+            cswap2(q6, q7);
+            cswap2(q1, q2);
+            cswap2(q4, q5);
+            cswap2(q7, q8);
+            cswap2(q0, q1);
+            cswap2(q3, q4);
+            cswap2(q6, q7);
+            cswap2(q0, q3);
+            cswap2(q3, q6);
+            cswap2(q0, q3);
+            cswap2(q1, q4);
+            cswap2(q4, q7);
+            cswap2(q1, q4);
+            cswap2(q2, q5);
+            cswap2(q5, q8);
+            cswap2(q2, q5);
+            cswap2(q1, q3);
+            cswap2(q5, q7);
+            cswap2(q2, q6);
+            cswap2(q4, q6);
+            cswap2(q2, q4);
+            cswap2(q2, q3);
+            cswap2(q5, q6);
+        }
+        vst1q_f64(out0 + i, q0);
+        vst1q_f64(out1 + i, q1);
+        vst1q_f64(out2 + i, q2);
+        vst1q_f64(out3 + i, q3);
+        vst1q_f64(out4 + i, q4);
+        vst1q_f64(out5 + i, q5);
+        vst1q_f64(out6 + i, q6);
+        vst1q_f64(out7 + i, q7);
+        vst1q_f64(out8 + i, q8);
+    }
+#elif defined(__AVX512F__)
+    const __m512d v_zero = _mm512_setzero_pd();
+    const __m512d v_pinf = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+    const __m512d v_ninf = _mm512_set1_pd(-std::numeric_limits<double>::infinity());
+    const __m512d v_p025 = _mm512_set1_pd(0.25);
+    const __m512d v_n025 = _mm512_set1_pd(-0.25);
+    auto sanitize8 = [&](__m512d v) noexcept -> __m512d {
+        const __mmask8 is_nan = _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
+        const __mmask8 is_pinf = _mm512_cmp_pd_mask(v, v_pinf, _CMP_EQ_OQ);
+        const __mmask8 is_ninf = _mm512_cmp_pd_mask(v, v_ninf, _CMP_EQ_OQ);
+        v = _mm512_mask_mov_pd(v, is_nan, v_zero);
+        v = _mm512_mask_mov_pd(v, is_pinf, v_p025);
+        v = _mm512_mask_mov_pd(v, is_ninf, v_n025);
+        return _mm512_add_pd(v, v_zero);
+    };
+    auto cswap8 = [](__m512d &a, __m512d &b) noexcept {
+        const __m512d mn = _mm512_min_pd(a, b);
+        const __m512d mx = _mm512_max_pd(a, b);
+        a = mn;
+        b = mx;
+    };
+    for (; i + 8U <= hi; i += 8U) {
+        __m512d q0 = sanitize8(_mm512_loadu_pd(in0 + i));
+        __m512d q1 = sanitize8(_mm512_loadu_pd(in1 + i));
+        __m512d q2 = sanitize8(_mm512_loadu_pd(in2 + i));
+        __m512d q3 = sanitize8(_mm512_loadu_pd(in3 + i));
+        __m512d q4 = sanitize8(_mm512_loadu_pd(in4 + i));
+        __m512d q5 = sanitize8(_mm512_loadu_pd(in5 + i));
+        __m512d q6 = sanitize8(_mm512_loadu_pd(in6 + i));
+        __m512d q7 = sanitize8(_mm512_loadu_pd(in7 + i));
+        __m512d q8 = sanitize8(_mm512_loadu_pd(in8 + i));
+        if (fixed_q50) {
+            q0 = _mm512_min_pd(q0, q4);
+            q1 = _mm512_min_pd(q1, q4);
+            q2 = _mm512_min_pd(q2, q4);
+            q3 = _mm512_min_pd(q3, q4);
+            q5 = _mm512_max_pd(q5, q4);
+            q6 = _mm512_max_pd(q6, q4);
+            q7 = _mm512_max_pd(q7, q4);
+            q8 = _mm512_max_pd(q8, q4);
+            cswap8(q0, q1);
+            cswap8(q2, q3);
+            cswap8(q0, q2);
+            cswap8(q1, q3);
+            cswap8(q1, q2);
+            cswap8(q5, q6);
+            cswap8(q7, q8);
+            cswap8(q5, q7);
+            cswap8(q6, q8);
+            cswap8(q6, q7);
+        } else {
+            cswap8(q0, q1);
+            cswap8(q3, q4);
+            cswap8(q6, q7);
+            cswap8(q1, q2);
+            cswap8(q4, q5);
+            cswap8(q7, q8);
+            cswap8(q0, q1);
+            cswap8(q3, q4);
+            cswap8(q6, q7);
+            cswap8(q0, q3);
+            cswap8(q3, q6);
+            cswap8(q0, q3);
+            cswap8(q1, q4);
+            cswap8(q4, q7);
+            cswap8(q1, q4);
+            cswap8(q2, q5);
+            cswap8(q5, q8);
+            cswap8(q2, q5);
+            cswap8(q1, q3);
+            cswap8(q5, q7);
+            cswap8(q2, q6);
+            cswap8(q4, q6);
+            cswap8(q2, q4);
+            cswap8(q2, q3);
+            cswap8(q5, q6);
+        }
+        _mm512_storeu_pd(out0 + i, q0);
+        _mm512_storeu_pd(out1 + i, q1);
+        _mm512_storeu_pd(out2 + i, q2);
+        _mm512_storeu_pd(out3 + i, q3);
+        _mm512_storeu_pd(out4 + i, q4);
+        _mm512_storeu_pd(out5 + i, q5);
+        _mm512_storeu_pd(out6 + i, q6);
+        _mm512_storeu_pd(out7 + i, q7);
+        _mm512_storeu_pd(out8 + i, q8);
+    }
+#elif defined(__AVX2__)
+    const __m256d v_zero = _mm256_setzero_pd();
+    const __m256d v_pinf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+    const __m256d v_ninf = _mm256_set1_pd(-std::numeric_limits<double>::infinity());
+    const __m256d v_p025 = _mm256_set1_pd(0.25);
+    const __m256d v_n025 = _mm256_set1_pd(-0.25);
+    auto sanitize4 = [&](__m256d v) noexcept -> __m256d {
+        const __m256d is_nan = _mm256_cmp_pd(v, v, _CMP_UNORD_Q);
+        const __m256d is_pinf = _mm256_cmp_pd(v, v_pinf, _CMP_EQ_OQ);
+        const __m256d is_ninf = _mm256_cmp_pd(v, v_ninf, _CMP_EQ_OQ);
+        v = _mm256_blendv_pd(v, v_zero, is_nan);
+        v = _mm256_blendv_pd(v, v_p025, is_pinf);
+        v = _mm256_blendv_pd(v, v_n025, is_ninf);
+        return _mm256_add_pd(v, v_zero);
+    };
+    auto cswap4 = [](__m256d &a, __m256d &b) noexcept {
+        const __m256d mn = _mm256_min_pd(a, b);
+        const __m256d mx = _mm256_max_pd(a, b);
+        a = mn;
+        b = mx;
+    };
+    for (; i + 4U <= hi; i += 4U) {
+        __m256d q0 = sanitize4(_mm256_loadu_pd(in0 + i));
+        __m256d q1 = sanitize4(_mm256_loadu_pd(in1 + i));
+        __m256d q2 = sanitize4(_mm256_loadu_pd(in2 + i));
+        __m256d q3 = sanitize4(_mm256_loadu_pd(in3 + i));
+        __m256d q4 = sanitize4(_mm256_loadu_pd(in4 + i));
+        __m256d q5 = sanitize4(_mm256_loadu_pd(in5 + i));
+        __m256d q6 = sanitize4(_mm256_loadu_pd(in6 + i));
+        __m256d q7 = sanitize4(_mm256_loadu_pd(in7 + i));
+        __m256d q8 = sanitize4(_mm256_loadu_pd(in8 + i));
+        if (fixed_q50) {
+            q0 = _mm256_min_pd(q0, q4);
+            q1 = _mm256_min_pd(q1, q4);
+            q2 = _mm256_min_pd(q2, q4);
+            q3 = _mm256_min_pd(q3, q4);
+            q5 = _mm256_max_pd(q5, q4);
+            q6 = _mm256_max_pd(q6, q4);
+            q7 = _mm256_max_pd(q7, q4);
+            q8 = _mm256_max_pd(q8, q4);
+            cswap4(q0, q1);
+            cswap4(q2, q3);
+            cswap4(q0, q2);
+            cswap4(q1, q3);
+            cswap4(q1, q2);
+            cswap4(q5, q6);
+            cswap4(q7, q8);
+            cswap4(q5, q7);
+            cswap4(q6, q8);
+            cswap4(q6, q7);
+        } else {
+            cswap4(q0, q1);
+            cswap4(q3, q4);
+            cswap4(q6, q7);
+            cswap4(q1, q2);
+            cswap4(q4, q5);
+            cswap4(q7, q8);
+            cswap4(q0, q1);
+            cswap4(q3, q4);
+            cswap4(q6, q7);
+            cswap4(q0, q3);
+            cswap4(q3, q6);
+            cswap4(q0, q3);
+            cswap4(q1, q4);
+            cswap4(q4, q7);
+            cswap4(q1, q4);
+            cswap4(q2, q5);
+            cswap4(q5, q8);
+            cswap4(q2, q5);
+            cswap4(q1, q3);
+            cswap4(q5, q7);
+            cswap4(q2, q6);
+            cswap4(q4, q6);
+            cswap4(q2, q4);
+            cswap4(q2, q3);
+            cswap4(q5, q6);
+        }
+        _mm256_storeu_pd(out0 + i, q0);
+        _mm256_storeu_pd(out1 + i, q1);
+        _mm256_storeu_pd(out2 + i, q2);
+        _mm256_storeu_pd(out3 + i, q3);
+        _mm256_storeu_pd(out4 + i, q4);
+        _mm256_storeu_pd(out5 + i, q5);
+        _mm256_storeu_pd(out6 + i, q6);
+        _mm256_storeu_pd(out7 + i, q7);
+        _mm256_storeu_pd(out8 + i, q8);
+    }
+#endif
+    if (i < hi) {
+        native_soa9_tile_scalar(i, hi, stride, q_in, q_out, fixed_q50);
+    }
+}
+
+inline void native_soa9_clean_and_sort(std::size_t n_rows, const double *q_in_soa9,
+                                       double *q_out_soa9, bool fixed_q50, int num_threads = 0,
+                                       bool force_portable = false) noexcept {
+    if (n_rows == 0U || q_in_soa9 == nullptr || q_out_soa9 == nullptr) {
+        return;
+    }
+    constexpr std::size_t TILE = 64U; // 512 bytes = 4 x 128B L2 cache lines (0 false sharing!)
+    const std::size_t n_tiles = (n_rows + TILE - 1U) / TILE;
+
+#if defined(_OPENMP)
+    int eff_t = (num_threads > 0) ? num_threads : omp_get_max_threads();
+    const int hw = std::max(1, omp_get_num_procs());
+    if (eff_t < 1) {
+        eff_t = 1;
+    } else if (eff_t > hw) {
+        eff_t = hw;
+    }
+    #pragma omp parallel for schedule(dynamic, 16) num_threads(eff_t) if (eff_t > 1 && n_tiles >= 16U)
+    for (int64_t ti = 0; ti < static_cast<int64_t>(n_tiles); ++ti) {
+        const std::size_t lo = static_cast<std::size_t>(ti) * TILE;
+        const std::size_t hi = std::min(lo + TILE, n_rows);
+        if (force_portable) {
+            native_soa9_tile_scalar(lo, hi, n_rows, q_in_soa9, q_out_soa9, fixed_q50);
+        } else {
+            native_soa9_tile_simd(lo, hi, n_rows, q_in_soa9, q_out_soa9, fixed_q50);
+        }
+    }
+#else
+    (void)num_threads;
+    for (std::size_t ti = 0U; ti < n_tiles; ++ti) {
+        const std::size_t lo = ti * TILE;
+        const std::size_t hi = std::min(lo + TILE, n_rows);
+        if (force_portable) {
+            native_soa9_tile_scalar(lo, hi, n_rows, q_in_soa9, q_out_soa9, fixed_q50);
+        } else {
+            native_soa9_tile_simd(lo, hi, n_rows, q_in_soa9, q_out_soa9, fixed_q50);
+        }
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
