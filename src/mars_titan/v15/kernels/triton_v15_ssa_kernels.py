@@ -4514,6 +4514,370 @@ def fused_fm8_csssa_fp32(
     return _attach_strict_fp32_backward_guard(out64.to(dtype=torch.float32))
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _w5_add_rn_f64(a, b):
+        return tl.inline_asm_elementwise(
+            asm="add.rn.f64 $0, $1, $2;",
+            constraints="=d,d,d",
+            args=[a, b],
+            dtype=tl.float64,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _w5_sub_rn_f64(a, b):
+        return tl.inline_asm_elementwise(
+            asm="sub.rn.f64 $0, $1, $2;",
+            constraints="=d,d,d",
+            args=[a, b],
+            dtype=tl.float64,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _w5_mul_rn_f64(a, b):
+        return tl.inline_asm_elementwise(
+            asm="mul.rn.f64 $0, $1, $2;",
+            constraints="=d,d,d",
+            args=[a, b],
+            dtype=tl.float64,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _w5_fma_rn_f64(a, b, c):
+        return tl.inline_asm_elementwise(
+            asm="fma.rn.f64 $0, $1, $2, $3;",
+            constraints="=d,d,d,d",
+            args=[a, b, c],
+            dtype=tl.float64,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _w5_two_sum_f64(a, b):
+        s = _w5_add_rn_f64(a, b)
+        bb = _w5_sub_rn_f64(s, a)
+        e = _w5_add_rn_f64(_w5_sub_rn_f64(a, _w5_sub_rn_f64(s, bb)), _w5_sub_rn_f64(b, bb))
+        return s, e
+
+    @triton.jit
+    def _w5_two_prod_f64(a, b):
+        p = _w5_mul_rn_f64(a, b)
+        e = _w5_fma_rn_f64(a, b, -p)
+        return p, e
+
+    @triton.jit
+    def _w5_three_limb_add_f64(s0, s1, s2, x):
+        t0, e0 = _w5_two_sum_f64(s0, x)
+        t1, e1 = _w5_two_sum_f64(s1, e0)
+        t2 = _w5_add_rn_f64(s2, e1)
+        r0, u0 = _w5_two_sum_f64(t0, t1)
+        r1, u1 = _w5_two_sum_f64(u0, t2)
+        return r0, r1, u1
+
+    @triton.jit
+    def _w5_fp64_pv_twosum_3limb_dense_kernel(
+        P_ptr,
+        V_ptr,
+        O_HI_ptr,
+        O_MD_ptr,
+        O_LO_ptr,
+        stride_p_b,
+        stride_p_m,
+        stride_p_k,
+        stride_v_b,
+        stride_v_k,
+        stride_v_d,
+        stride_o_b,
+        stride_o_m,
+        stride_o_d,
+        Q_len,
+        K_len,
+        D_len,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Pure-IEEE FP64 3-limb Knuth TwoSum register-resident PV matmul (0 .ftz, 0 stack)."""
+        pid_m = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        m_valid = offs_m < Q_len
+        d_valid = offs_d < D_len
+
+        s0 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+        s1 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+        s2 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+
+        p_base = P_ptr + pid_b * stride_p_b + offs_m * stride_p_m
+        v_base = V_ptr + pid_b * stride_v_b + offs_d * stride_v_d
+
+        for k_idx in range(0, K_len):
+            p_k = tl.load(p_base + k_idx * stride_p_k, mask=m_valid, other=0.0)
+            v_k = tl.load(v_base + k_idx * stride_v_k, mask=d_valid, other=0.0)
+            # Bitwise masked-key invariance: p_k == 0.0 zeroes v BEFORE TwoProd!
+            p_act = p_k != 0.0
+            p_mat = tl.where(p_act[:, None], p_k[:, None], 0.0)
+            v_mat = tl.where(p_act[:, None], v_k[None, :], 0.0)
+            prod_hi, prod_lo = _w5_two_prod_f64(p_mat, v_mat)
+            s0, s1, s2 = _w5_three_limb_add_f64(s0, s1, s2, prod_hi)
+            s0, s1, s2 = _w5_three_limb_add_f64(s0, s1, s2, prod_lo)
+
+        o_offs = pid_b * stride_o_b + offs_m[:, None] * stride_o_m + offs_d[None, :] * stride_o_d
+        o_mask = m_valid[:, None] & d_valid[None, :]
+        tl.store(O_HI_ptr + o_offs, s0, mask=o_mask)
+        tl.store(O_MD_ptr + o_offs, s1, mask=o_mask)
+        tl.store(O_LO_ptr + o_offs, s2, mask=o_mask)
+
+    @triton.jit
+    def _w5_fp64_pv_twosum_3limb_gathered_kernel(
+        P_ptr,
+        V_ptr,
+        O_HI_ptr,
+        O_MD_ptr,
+        O_LO_ptr,
+        stride_p_b,
+        stride_p_m,
+        stride_p_k,
+        stride_v_b,
+        stride_v_m,
+        stride_v_k,
+        stride_v_d,
+        stride_o_b,
+        stride_o_m,
+        stride_o_d,
+        Q_len,
+        K_len,
+        D_len,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Pure-IEEE FP64 3-limb Knuth TwoSum gathered PV contraction (0 .ftz, 0 stack)."""
+        pid_m = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        m_valid = offs_m < Q_len
+        d_valid = offs_d < D_len
+        md_valid = m_valid[:, None] & d_valid[None, :]
+
+        s0 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+        s1 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+        s2 = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float64)
+
+        p_base = P_ptr + pid_b * stride_p_b + offs_m * stride_p_m
+        v_base = (
+            V_ptr + pid_b * stride_v_b + offs_m[:, None] * stride_v_m + offs_d[None, :] * stride_v_d
+        )
+
+        for k_idx in range(0, K_len):
+            p_k = tl.load(p_base + k_idx * stride_p_k, mask=m_valid, other=0.0)
+            v_k = tl.load(v_base + k_idx * stride_v_k, mask=md_valid, other=0.0)
+            p_act = p_k != 0.0
+            p_mat = tl.where(p_act[:, None], p_k[:, None], 0.0)
+            v_mat = tl.where(p_act[:, None], v_k, 0.0)
+            prod_hi, prod_lo = _w5_two_prod_f64(p_mat, v_mat)
+            s0, s1, s2 = _w5_three_limb_add_f64(s0, s1, s2, prod_hi)
+            s0, s1, s2 = _w5_three_limb_add_f64(s0, s1, s2, prod_lo)
+
+        o_offs = pid_b * stride_o_b + offs_m[:, None] * stride_o_m + offs_d[None, :] * stride_o_d
+        tl.store(O_HI_ptr + o_offs, s0, mask=md_valid)
+        tl.store(O_MD_ptr + o_offs, s1, mask=md_valid)
+        tl.store(O_LO_ptr + o_offs, s2, mask=md_valid)
+
+
+def _unbroadcast_to_shape(grad: Tensor, target_shape: tuple[int, ...]) -> Tensor:
+    while grad.ndim > len(target_shape):
+        grad = grad.sum(dim=0)
+    for ax, (g_dim, t_dim) in enumerate(zip(grad.shape, target_shape, strict=True)):
+        if t_dim == 1 and g_dim != 1:
+            grad = grad.sum(dim=ax, keepdim=True)
+    return grad
+
+
+class _W5FP64PVTwoSum3LimbDenseFn(torch.autograd.Function):
+    """Fused 3-limb Knuth TwoSum FP64 dense PV (replaces 1,355-launch 12-band frexp loop)."""
+
+    @staticmethod
+    def forward(p_blk_64: Tensor, v_blk_clean: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        lead_shape = torch.broadcast_shapes(p_blk_64.shape[:-2], v_blk_clean.shape[:-2])
+        q_len = int(p_blk_64.shape[-2])
+        k_len = int(p_blk_64.shape[-1])
+        d_len = int(v_blk_clean.shape[-1])
+        b_tot = math.prod(lead_shape) if lead_shape else 1
+
+        p_3d = p_blk_64.expand(*lead_shape, q_len, k_len).reshape(b_tot, q_len, k_len)
+        v_3d = v_blk_clean.expand(*lead_shape, k_len, d_len).reshape(b_tot, k_len, d_len)
+
+        o_hi = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        o_md = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        o_lo = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        if b_tot > 0 and q_len > 0 and d_len > 0:
+            block_m = 16
+            block_d = 16 if d_len <= 32 else 32
+            grid = (triton.cdiv(q_len, block_m), triton.cdiv(d_len, block_d), b_tot)
+            _w5_fp64_pv_twosum_3limb_dense_kernel[grid](
+                p_3d,
+                v_3d,
+                o_hi,
+                o_md,
+                o_lo,
+                p_3d.stride(0),
+                p_3d.stride(1),
+                p_3d.stride(2),
+                v_3d.stride(0),
+                v_3d.stride(1),
+                v_3d.stride(2),
+                o_hi.stride(0),
+                o_hi.stride(1),
+                o_hi.stride(2),
+                q_len,
+                k_len,
+                d_len,
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=4,
+                num_stages=2,
+                enable_reflect_ftz=False,
+            )
+        out_shape = (*lead_shape, q_len, d_len)
+        return o_hi.reshape(out_shape), o_md.reshape(out_shape), o_lo.reshape(out_shape)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        p_blk_64, v_blk_clean = inputs
+        ctx.save_for_backward(p_blk_64, v_blk_clean)
+        ctx.p_shape = tuple(int(s) for s in p_blk_64.shape)
+        ctx.v_shape = tuple(int(s) for s in v_blk_clean.shape)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_hi: Tensor | None, grad_md: Tensor | None, grad_lo: Tensor | None
+    ) -> tuple[Tensor | None, Tensor | None]:
+        p_blk_64, v_blk_clean = ctx.saved_tensors
+        # Downstream computes o_sum = o_hi + (o_md + o_lo) -> grad_hi carries exact dL/d(PV)!
+        g_out = grad_hi if grad_hi is not None else (grad_md if grad_md is not None else grad_lo)
+        if g_out is None:
+            return None, None
+        g64 = g_out.to(dtype=torch.float64)
+        grad_p: Tensor | None = None
+        grad_v: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            gp = torch.matmul(g64, v_blk_clean.transpose(-1, -2))
+            grad_p = _unbroadcast_to_shape(gp, ctx.p_shape)
+        if ctx.needs_input_grad[1]:
+            gv = torch.matmul(p_blk_64.transpose(-1, -2), g64)
+            grad_v = _unbroadcast_to_shape(gv, ctx.v_shape)
+        return grad_p, grad_v
+
+
+class _W5FP64PVTwoSum3LimbGatheredFn(torch.autograd.Function):
+    """Fused 3-limb Knuth TwoSum FP64 gathered PV (replaces 1,355-launch 12-band frexp loop)."""
+
+    @staticmethod
+    def forward(p_blk_64: Tensor, v_blk_clean: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        lead_shape = torch.broadcast_shapes(p_blk_64.shape[:-2], v_blk_clean.shape[:-3])
+        q_len = int(p_blk_64.shape[-2])
+        k_len = int(p_blk_64.shape[-1])
+        d_len = int(v_blk_clean.shape[-1])
+        b_tot = math.prod(lead_shape) if lead_shape else 1
+
+        p_3d = p_blk_64.expand(*lead_shape, q_len, k_len).reshape(b_tot, q_len, k_len)
+        v_4d = v_blk_clean.expand(*lead_shape, q_len, k_len, d_len).reshape(
+            b_tot, q_len, k_len, d_len
+        )
+
+        o_hi = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        o_md = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        o_lo = torch.empty((b_tot, q_len, d_len), device=p_blk_64.device, dtype=torch.float64)
+        if b_tot > 0 and q_len > 0 and d_len > 0:
+            block_m = 8
+            block_d = 16 if d_len <= 32 else 32
+            grid = (triton.cdiv(q_len, block_m), triton.cdiv(d_len, block_d), b_tot)
+            _w5_fp64_pv_twosum_3limb_gathered_kernel[grid](
+                p_3d,
+                v_4d,
+                o_hi,
+                o_md,
+                o_lo,
+                p_3d.stride(0),
+                p_3d.stride(1),
+                p_3d.stride(2),
+                v_4d.stride(0),
+                v_4d.stride(1),
+                v_4d.stride(2),
+                v_4d.stride(3),
+                o_hi.stride(0),
+                o_hi.stride(1),
+                o_hi.stride(2),
+                q_len,
+                k_len,
+                d_len,
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=4,
+                num_stages=2,
+                enable_reflect_ftz=False,
+            )
+        out_shape = (*lead_shape, q_len, d_len)
+        return o_hi.reshape(out_shape), o_md.reshape(out_shape), o_lo.reshape(out_shape)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        p_blk_64, v_blk_clean = inputs
+        ctx.save_for_backward(p_blk_64, v_blk_clean)
+        ctx.p_shape = tuple(int(s) for s in p_blk_64.shape)
+        ctx.v_shape = tuple(int(s) for s in v_blk_clean.shape)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_hi: Tensor | None, grad_md: Tensor | None, grad_lo: Tensor | None
+    ) -> tuple[Tensor | None, Tensor | None]:
+        p_blk_64, v_blk_clean = ctx.saved_tensors
+        g_out = grad_hi if grad_hi is not None else (grad_md if grad_md is not None else grad_lo)
+        if g_out is None:
+            return None, None
+        g64 = g_out.to(dtype=torch.float64)
+        grad_p: Tensor | None = None
+        grad_v: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            gp = torch.matmul(v_blk_clean, g64.unsqueeze(-1)).squeeze(-1)
+            grad_p = _unbroadcast_to_shape(gp, ctx.p_shape)
+        if ctx.needs_input_grad[1]:
+            gv = p_blk_64.unsqueeze(-1) * g64.unsqueeze(-2)
+            grad_v = _unbroadcast_to_shape(gv, ctx.v_shape)
+        return grad_p, grad_v
+
+
+def fused_fp64_pv_twosum_3limb_dense(
+    p_blk_64: Tensor, v_blk_clean: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Pure-IEEE FP64 3-limb Knuth TwoSum dense PV (`enable_reflect_ftz=False`, 0 syncs)."""
+    if not _HAS_TRITON or not p_blk_64.is_cuda:
+        raise RuntimeError("fused_fp64_pv_twosum_3limb_dense requires CUDA + Triton")
+    return _W5FP64PVTwoSum3LimbDenseFn.apply(p_blk_64, v_blk_clean)
+
+
+def fused_fp64_pv_twosum_3limb_gathered(
+    p_blk_64: Tensor, v_blk_clean: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Pure-IEEE FP64 3-limb Knuth TwoSum gathered PV (`enable_reflect_ftz=False`, 0 syncs)."""
+    if not _HAS_TRITON or not p_blk_64.is_cuda:
+        raise RuntimeError("fused_fp64_pv_twosum_3limb_gathered requires CUDA + Triton")
+    return _W5FP64PVTwoSum3LimbGatheredFn.apply(p_blk_64, v_blk_clean)
+
+
 __all__ = [
     "BLACKWELL_TARGET_SPECS",
     "MAX_DYNAMIC_SMEM_BYTES_SM12X",
@@ -4525,4 +4889,6 @@ __all__ = [
     "fm8_csssa_fp64_reference",
     "fused_causal_tssa_fp32",
     "fused_fm8_csssa_fp32",
+    "fused_fp64_pv_twosum_3limb_dense",
+    "fused_fp64_pv_twosum_3limb_gathered",
 ]

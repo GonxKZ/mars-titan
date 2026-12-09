@@ -1893,6 +1893,49 @@ def _resolve_newtonschulz5_coeffs(
     ]
 
 
+_NS5_SCRATCH_CACHE: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
+
+
+def clear_ns5_workspace_cache() -> None:
+    """Release temporary NS-5 scratch slabs so persistent VRAM after `opt.step()` is `+0 B`."""
+    _NS5_SCRATCH_CACHE.clear()
+
+
+def _borrow_ns5_workspace(
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    k_buf: int,
+    m_dim: int,
+    n_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Wave-5 W5-PERF-04 (M4): single reusable 3-slot ping-pong NS-5 scratch slab per device."""
+    elems_a = k_buf * m_dim * m_dim
+    elems_b = elems_a
+    elems_alt = k_buf * m_dim * n_dim
+    need = elems_a + elems_b + elems_alt
+    # Cache reusable 3-slot ping-pong slab on CUDA only (glibc already pools CPU), bounded to
+    # <= 4 Mi elems (16 MiB FP32) so giant tensors never add persistent peak overhead (> 28.5 B/p).
+    if (
+        device.type != "cuda"
+        or need > 4_194_304
+        or torch.cuda.is_current_stream_capturing()
+        or (getattr(torch, "compiler", None) is not None and torch.compiler.is_compiling())
+    ):
+        slab = torch.empty((need,), device=device, dtype=dtype)
+    else:
+        key = (device.type, -1 if device.index is None else int(device.index), dtype)
+        slab = _NS5_SCRATCH_CACHE.get(key)
+        # Re-use cached slab when large enough & not overly bloated (<= 4x needed)
+        if slab is None or int(slab.numel()) < need or int(slab.numel()) > max(need * 4, 1_048_576):
+            slab = torch.empty((need,), device=device, dtype=dtype)
+            _NS5_SCRATCH_CACHE[key] = slab
+    a_full = slab[:elems_a].view(k_buf, m_dim, m_dim)
+    b_full = slab[elems_a : elems_a + elems_b].view(k_buf, m_dim, m_dim)
+    x_alt_full = slab[elems_a + elems_b : need].view(k_buf, m_dim, n_dim)
+    return a_full, b_full, x_alt_full
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
@@ -1986,9 +2029,13 @@ def zeropower_via_newtonschulz5(
         dev = x_3d.device
 
         out_3d = torch.empty((k_tot, m_dim, n_dim), device=dev, dtype=calc_dtype)
-        a_full = torch.empty((k_buf, m_dim, m_dim), device=dev, dtype=calc_dtype)
-        b_full = torch.empty((k_buf, m_dim, m_dim), device=dev, dtype=calc_dtype)
-        x_alt_full = torch.empty((k_buf, m_dim, n_dim), device=dev, dtype=calc_dtype)
+        a_full, b_full, x_alt_full = _borrow_ns5_workspace(
+            device=dev,
+            dtype=calc_dtype,
+            k_buf=k_buf,
+            m_dim=m_dim,
+            n_dim=n_dim,
+        )
 
         zero_s = torch.zeros((), device=dev, dtype=calc_dtype)
         one_s = torch.ones((), device=dev, dtype=calc_dtype)

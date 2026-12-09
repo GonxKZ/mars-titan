@@ -36,6 +36,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import warnings
 import weakref
 from collections import deque
@@ -1755,13 +1756,17 @@ def read_fp32_precision_knobs() -> dict[str, str | None]:
     return result
 
 
-def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
+def enforce_strict_ieee_fp32_knobs(
+    *, enforce_deterministic: bool = False, fill_uninitialized_memory: bool = True
+) -> dict[str, str | None]:
     """Set legacy CUDA/cuDNN TF32 flags off and all 9 ``fp32_precision`` knobs to ``'ieee'``.
 
     Follows the 3-step PyTorch 2.14+ transition (``'none'`` -> legacy ``allow_tf32=False`` /
     ``'highest'`` -> ``'ieee'``) so subsequent legacy reads never hit mixed-API ``RuntimeError``.
     Never calls ``hasattr`` on ``ContextProp`` and never writes ``mkldnn.allow_tf32`` (avoiding
     Intel-XPU ``UserWarning`` under ``pytest -W error``).
+    Optional ``enforce_deterministic=True`` closes Wave-5 ``W5-BUG-03`` (CUDA backward drift at
+    ``D >= 512``) while preserving explicit control over ``fill_uninitialized_memory``.
     """
     if torch.get_default_dtype() not in (torch.float32, torch.float64):
         torch.set_default_dtype(torch.float32)
@@ -1803,6 +1808,15 @@ def enforce_strict_ieee_fp32_knobs() -> dict[str, str | None]:
             node.fp32_precision = "ieee"
         except (AttributeError, RuntimeError):
             pass
+
+    if bool(enforce_deterministic):
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        use_det = getattr(torch, "use_deterministic_algorithms", None)
+        if callable(use_det):
+            use_det(True, warn_only=True)
+        det_mod = getattr(torch.utils, "deterministic", None)
+        if det_mod is not None and hasattr(det_mod, "fill_uninitialized_memory"):
+            det_mod.fill_uninitialized_memory = bool(fill_uninitialized_memory)
 
     return read_fp32_precision_knobs()
 

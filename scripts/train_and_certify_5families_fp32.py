@@ -2472,6 +2472,10 @@ def build_mup_modular_duality_muon_optimizer(
     wsd_cooldown_frac: float = 0.20,
     wsd_decay_shape: str = "1-sqrt",
     wsd_min_lr_ratio: float = 0.05,
+    readout_lr_floor: float | None = None,
+    readout_weight_decay: float = 0.0,
+    muon_momentum: float = 0.95,
+    bema_cpu_offload: bool = False,
 ) -> ScheduleFreeMuonOptimizer:
     """Build `ScheduleFreeMuonOptimizer` with Modular Duality + width-invariant Muon LR (`F-05`).
 
@@ -2483,6 +2487,25 @@ def build_mup_modular_duality_muon_optimizer(
       **width-independent** Complete(d)P Muon LR `base_lr * m_L^(alpha - 1) * sqrt(m_B / m_D)`
       (eliminating `1/m_N` + `0.2*sqrt(max(r,c))` $O(D^{-1/2})$ collapse and `4x` aspect error).
     """
+    if readout_lr_floor is not None:
+        if (
+            type(readout_lr_floor) is bool
+            or not isinstance(readout_lr_floor, (int, float))
+            or not math.isfinite(float(readout_lr_floor))
+            or float(readout_lr_floor) <= 0.0
+        ):
+            raise ValueError(
+                f"readout_lr_floor must be a finite float > 0; got {readout_lr_floor!r}"
+            )
+    if (
+        type(readout_weight_decay) is bool
+        or not isinstance(readout_weight_decay, (int, float))
+        or not math.isfinite(float(readout_weight_decay))
+        or float(readout_weight_decay) < 0.0
+    ):
+        raise ValueError(
+            f"readout_weight_decay must be a finite float >= 0; got {readout_weight_decay!r}"
+        )
     no_wd_roles = ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
     raw_groups = apply_mup_init_and_param_groups(
         model,
@@ -2519,8 +2542,10 @@ def build_mup_modular_duality_muon_optimizer(
         role = str(g.get("mup_role", ""))
         if role in ("router_decay", "router_no_decay"):
             g["lr"] = float(g["lr"]) / 3.0
+        if role == "readout" and readout_lr_floor is not None:
+            g["lr"] = max(float(g["lr"]), float(readout_lr_floor))
         if role in no_wd_roles:
-            g["weight_decay"] = 0.0
+            g["weight_decay"] = float(readout_weight_decay) if role == "readout" else 0.0
         if role == "hidden_2d":
             p_list = list(g["params"])
             muon_ps = [
@@ -2560,7 +2585,7 @@ def build_mup_modular_duality_muon_optimizer(
         warmup_steps=eff_warmup_steps,
         router_lr_scale=None,
         auto_classify_tensors=False,
-        muon_momentum=0.95,
+        muon_momentum=float(muon_momentum),
         rms_match_adamw=False,
         modular_duality=True,
         use_polar_express=True,
@@ -2572,6 +2597,7 @@ def build_mup_modular_duality_muon_optimizer(
         bema_kappa=float(bema_kappa),
         bema_eta=float(bema_eta),
         bema_lag_scale=float(bema_lag_scale),
+        bema_cpu_offload=bool(bema_cpu_offload),
         wsd_total_steps=eff_wsd_total,
         wsd_warmup_frac=float(wsd_warmup_frac),
         wsd_cooldown_frac=float(wsd_cooldown_frac),
@@ -3791,14 +3817,27 @@ def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
                 return orig_unbound(target_self, *c_args, **c_kwargs)
             return orig_inst_fwd(*c_args, **c_kwargs)
 
+        cached_mut_buf_names: tuple[str, ...] = tuple(
+            b_name
+            for b_name, _buf in sub.named_buffers()
+            if any(tok in b_name for tok in _V15_CKPT_MUTABLE_BUFFER_TOKENS)
+        )
+        has_active_dropout: bool = any(
+            isinstance(m_d, (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, nn.AlphaDropout))
+            and float(getattr(m_d, "p", 0.0)) > 0.0
+            for m_d in sub.modules()
+        )
+
         def _ckpt_method(_self: nn.Module, *args: Any, **kwargs: Any) -> Any:
             if not (_self.training and torch.is_grad_enabled()):
                 return _call_orig(_self, *args, **kwargs)
-            mut_bufs: list[torch.Tensor] = [
-                buf
-                for b_name, buf in _self.named_buffers()
-                if any(tok in b_name for tok in _V15_CKPT_MUTABLE_BUFFER_TOKENS)
-            ]
+            if cached_mut_buf_names:
+                buf_map = dict(_self.named_buffers())
+                mut_bufs: list[torch.Tensor] = [
+                    buf_map[bn] for bn in cached_mut_buf_names if bn in buf_map
+                ]
+            else:
+                mut_bufs = []
             pre_buf_snaps: list[torch.Tensor] = [b.detach().clone() for b in mut_bufs]
             call_counter = [0]
 
@@ -3831,7 +3870,7 @@ def enable_v15_selective_activation_checkpointing(model: nn.Module) -> int:
                 _body,
                 *args,
                 use_reentrant=False,
-                preserve_rng_state=True,
+                preserve_rng_state=has_active_dropout,
                 **kwargs,
             )
 
@@ -13270,11 +13309,14 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
         dev = prices_t.device if isinstance(prices_t, torch.Tensor) else fm8_ids.device
         mut_buf_refs, spec_buf_refs = _partition_fm8_buffers(_self)
         base_buf_snap = {bn: bv.detach().clone() for bn, bv in mut_buf_refs}
+        base_buf_vers = {bn: int(bv._version) for bn, bv in mut_buf_refs}
         spec_entry_snap = {bn: bv.detach().clone() for bn, bv in spec_buf_refs}
+        spec_entry_vers = {bn: int(bv._version) for bn, bv in spec_buf_refs}
 
         prev_part_states: dict[int, Any] = {}
         prev_part_bufs: dict[int, dict[str, torch.Tensor]] = {}
         init_buf_snap: dict[str, torch.Tensor] = base_buf_snap
+        prev_mutated_bufs: set[str] = set()
         if isinstance(state, dict):
             if isinstance(state.get("_fm8_part_states"), dict):
                 prev_part_states = dict(state["_fm8_part_states"])  # type: ignore[arg-type]
@@ -13285,6 +13327,10 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 }
             if isinstance(state.get("_fm8_init_bufs"), dict):
                 init_buf_snap = dict(state["_fm8_init_bufs"])  # type: ignore[arg-type]
+            if isinstance(state.get("_fm8_mutated_bufs"), (set, list, tuple)):
+                prev_mutated_bufs = {str(x) for x in state["_fm8_mutated_bufs"]}  # type: ignore[union-attr]
+            elif prev_part_bufs:
+                prev_mutated_bufs = {bn for d in prev_part_bufs.values() for bn in d}
 
         if len(valid_parts) == 0:
             zero_batch: dict[str, torch.Tensor] = {}
@@ -13313,18 +13359,17 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
             finally:
                 with torch.no_grad():
                     for bn, bv in mut_buf_refs:
-                        orig_b = base_buf_snap[bn]
-                        if not torch.equal(bv, orig_b):
-                            bv.copy_(orig_b)
+                        if int(bv._version) != base_buf_vers[bn]:
+                            bv.copy_(base_buf_snap[bn])
                     for bn_s, bv_s in spec_buf_refs:
-                        orig_s = spec_entry_snap[bn_s]
-                        if not torch.equal(bv_s, orig_s):
-                            bv_s.copy_(orig_s)
+                        if int(bv_s._version) != spec_entry_vers[bn_s]:
+                            bv_s.copy_(spec_entry_snap[bn_s])
             z_out = _zero_fm8_output_tree(dummy_out, n_assets)
             z_st: dict[str, object] = {
                 "_fm8_part_states": prev_part_states,
                 "_fm8_part_bufs": prev_part_bufs,
                 "_fm8_init_bufs": init_buf_snap,
+                "_fm8_mutated_bufs": set(prev_mutated_bufs),
                 "_fm8_last_p_cpu": p_cpu,
                 "_fm8_last_n_assets": n_assets,
             }
@@ -13340,6 +13385,7 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
         next_part_bufs: dict[int, dict[str, torch.Tensor]] = {
             int(k): dict(v) for k, v in prev_part_bufs.items()
         }
+        next_mutated_bufs: set[str] = set(prev_mutated_bufs)
         total_valid = 0
         single_unmasked = all_valid and len(valid_parts) == 1
         single_out: dict[str, Any] | None = None
@@ -13350,16 +13396,21 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                 p_buf_in = prev_part_bufs.get(pid_i, init_buf_snap)
                 with torch.no_grad():
                     for bn, bv in mut_buf_refs:
+                        # Zero-sync + autograd-version-safe skip: immutable buffers never mutated
+                        # since entry (nor in prior partitions) keep exact values & _version!
+                        if bn not in next_mutated_bufs and int(bv._version) == base_buf_vers[bn]:
+                            continue
                         src_b = p_buf_in.get(bn)
                         if src_b is not None and src_b.shape == bv.shape:
-                            src_d = src_b.to(device=bv.device, dtype=bv.dtype)
-                            if not torch.equal(bv, src_d):
-                                bv.copy_(src_d)
+                            if src_b.device != bv.device or src_b.dtype != bv.dtype:
+                                bv.copy_(src_b.to(device=bv.device, dtype=bv.dtype))
+                            else:
+                                bv.copy_(src_b)
                     if p_ord > 0 and spec_buf_refs:
                         for bn_s, bv_s in spec_buf_refs:
-                            orig_s = spec_entry_snap[bn_s]
-                            if not torch.equal(bv_s, orig_s):
-                                bv_s.copy_(orig_s)
+                            if int(bv_s._version) != spec_entry_vers[bn_s]:
+                                bv_s.copy_(spec_entry_snap[bn_s])
+                pre_p_vers = {bn: int(bv._version) for bn, bv in mut_buf_refs}
                 st_p_in = prev_part_states.get(pid_i, None)
                 is_legal_pid = pid_i in (17, 18, 22, 23, 35, 38, 39, 52, 53)
                 prev_matches_pid = st_p_in is None or (
@@ -13401,19 +13452,20 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
                     if is_legal_pid and isinstance(out_p["state"], dict):
                         out_p["state"]["_fm8_verified_pure_pid"] = pid_i
                     next_part_states[pid_i] = out_p["state"]
+                for bn, bv in mut_buf_refs:
+                    if int(bv._version) != pre_p_vers[bn]:
+                        next_mutated_bufs.add(bn)
                 next_part_bufs[pid_i] = {bn: bv.detach().clone() for bn, bv in mut_buf_refs}
             fwd_completed = True
         finally:
             with torch.no_grad():
                 for bn, bv in mut_buf_refs:
-                    orig_b = base_buf_snap[bn]
-                    if not torch.equal(bv, orig_b):
-                        bv.copy_(orig_b)
+                    if int(bv._version) != base_buf_vers[bn]:
+                        bv.copy_(base_buf_snap[bn])
                 if not fwd_completed and spec_buf_refs:
                     for bn_s, bv_s in spec_buf_refs:
-                        orig_s = spec_entry_snap[bn_s]
-                        if not torch.equal(bv_s, orig_s):
-                            bv_s.copy_(orig_s)
+                        if int(bv_s._version) != spec_entry_vers[bn_s]:
+                            bv_s.copy_(spec_entry_snap[bn_s])
 
         merged: dict[str, Any] = (
             dict(single_out)
@@ -13423,6 +13475,7 @@ def _install_fm8_session_isolation(m_cur: nn.Module) -> nn.Module:
         merged_state: dict[str, object] = {
             "_fm8_part_states": next_part_states,
             "_fm8_part_bufs": next_part_bufs,
+            "_fm8_mutated_bufs": next_mutated_bufs,
             "_fm8_init_bufs": init_buf_snap,
             "_fm8_last_p_cpu": p_cpu,
             "_fm8_last_n_assets": n_assets,

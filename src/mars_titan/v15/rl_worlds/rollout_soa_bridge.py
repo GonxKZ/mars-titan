@@ -1269,6 +1269,35 @@ class WorldStepperV3SoA:
             else V15RolloutSoABridge.get_default(sanitize_ubsan=sanitize_ubsan)
         )
 
+    def make_matching_python_refs(self) -> list[WorldStepperV3]:
+        """Build `B` Python `WorldStepperV3` references with exact per-world `env_id` parity."""
+        refs: list[WorldStepperV3] = []
+        for w_idx in range(self.n_worlds):
+            cfg_w = self.configs[w_idx]
+            py_cfg = WorldStepperConfig(
+                world_seed=int(cfg_w.world_seed),
+                env_id=int(cfg_w.env_id),
+                rho_ow_step_q32=int(cfg_w.rho_ow_step_q32),
+                rho_refill_q32=int(cfg_w.rho_refill_q32),
+                ow_lambda_trans_q32=int(cfg_w.ow_lambda_trans_q32),
+                ow_lambda_perm_q32=int(cfg_w.ow_lambda_perm_q32),
+                strict_depl_overflow=bool(cfg_w.strict_depl_overflow),
+                backend="python",
+                pnl_horizons=tuple(cfg_w.pnl_horizons),
+            )
+            acc_w = self.initial_accounts[w_idx]
+            bks = self.initial_books[w_idx] if self.initial_books is not None else None
+            refs.append(
+                WorldStepperV3(
+                    list(self.initial_assets[w_idx]),
+                    int(acc_w.cash_femto),
+                    config=py_cfg,
+                    initial_books=list(bks) if bks is not None else None,
+                    initial_account=acc_w,
+                )
+            )
+        return refs
+
     @staticmethod
     def _reconcile_opening_account(
         assets: list[AssetStateV3Py],

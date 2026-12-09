@@ -575,10 +575,14 @@ class _DyadicFusedK1Fn(torch.autograd.Function):
         acc_k: torch.Tensor | None = None
         acc_v: torch.Tensor | None = None
 
-        for g_limb32, s_limb in limbs:
+        for limb_idx, (g_limb32, s_limb) in enumerate(limbs):
             g_cat = torch.cat([g_limb32, g_limb32], dim=0)
             grads = torch.autograd.grad(
-                o_cat, active_leaves, grad_outputs=g_cat, retain_graph=True, allow_unused=False
+                o_cat,
+                active_leaves,
+                grad_outputs=g_cat,
+                retain_graph=(limb_idx < len(limbs) - 1),
+                allow_unused=False,
             )
             idx = 0
             if need_q:
@@ -1223,12 +1227,38 @@ def tiled_fp32_fp64_softmax_twosum_attn(
         key_active = elem_active & (p_blk_64 > 0.0)
         v_fin_mask = torch.isfinite(v_blk64)
         v_blk_clean = torch.where(v_fin_mask, v_blk64, torch.zeros_like(v_blk64))
+        use_triton_3limb = (
+            (not is_cpu_plain)
+            and p_blk_64.is_cuda
+            and not _is_fake_tensor(p_blk_64)
+            and not torch._C._functorch.is_functorch_wrapped_tensor(p_blk_64)
+            and not torch._C._functorch.is_functorch_wrapped_tensor(v_blk_clean)
+        )
+        pv_triton_limbs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if is_cpu_plain:
             pv_blk64 = torch.matmul(p_blk_64, v_blk_clean)
             pv_det_for_nf = pv_blk64.detach()
             pv_bands_det: torch.Tensor | None = None
             pv_list: list[torch.Tensor] = []
-        else:
+        elif use_triton_3limb:
+            # Wave-5 W5-PERF-01: single pure-IEEE FP64 3-limb Knuth TwoSum Triton kernel
+            # (PTX .ftz==0, STACK==0 B, 0 HBM 12x v_tiers bloat, 0.000e+00 masked invariance!).
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import (
+                _HAS_TRITON as _HAS_SSA_TRITON,
+            )
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import (
+                fused_fp64_pv_twosum_3limb_dense,
+            )
+
+            if _HAS_SSA_TRITON:
+                pv_hi64, pv_md64, pv_lo64 = fused_fp64_pv_twosum_3limb_dense(p_blk_64, v_blk_clean)
+                pv_triton_limbs = (pv_hi64, pv_md64, pv_lo64)
+                pv_det_for_nf = pv_hi64.detach()
+                pv_bands_det = None
+                pv_list = []
+            else:
+                use_triton_3limb = False
+        if (not is_cpu_plain) and (not use_triton_3limb):
             # Strictly pointwise 12 fixed 24-bit IEEE-754 exponent bands (0 masked-key amax
             # coupling -> 0.000e+00 causal & masked-key invariance; >=29 exact FP64 bits kept!).
             v_tiers = _split_v_fixed_frexp_bands(v_blk_clean)
@@ -1271,6 +1301,15 @@ def tiled_fp32_fp64_softmax_twosum_attn(
             pv_blk64 = _ActiveNonFiniteVBridgeFn.apply(
                 pv_blk64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, False
             )
+        elif pv_triton_limbs is not None:
+            pv_hi64, pv_md64, pv_lo64 = pv_triton_limbs
+            pv_hi64 = _ActiveNonFiniteVBridgeFn.apply(
+                pv_hi64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, False
+            )
+            z_pv = torch.zeros_like(pv_hi64)
+            pv_md64 = torch.where(q_any_nonfin, z_pv, pv_md64)
+            pv_lo64 = torch.where(q_any_nonfin, z_pv, pv_lo64)
+            pv_triton_limbs = (pv_hi64, pv_md64, pv_lo64)
         else:
             pv_list[0] = _ActiveNonFiniteVBridgeFn.apply(
                 pv_list[0], v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, False
@@ -1290,6 +1329,8 @@ def tiled_fp32_fp64_softmax_twosum_attn(
         if start == 0:
             if is_cpu_plain:
                 o_hi64 = pv_blk64
+            elif pv_triton_limbs is not None:
+                o_hi64, o_md64, o_lo64 = pv_triton_limbs
             else:
                 o_hi64 = pv_list[0]
                 for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
@@ -1306,6 +1347,12 @@ def tiled_fp32_fp64_softmax_twosum_attn(
                 o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
                     o_hi_s, o_md_s, o_lo_s, pv_blk64
                 )
+            elif pv_triton_limbs is not None:
+                o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
+                for pv_limb in pv_triton_limbs:
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_limb
+                    )
             else:
                 o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
                 for b_idx in range(_NONCPU_FREXP_N_BANDS):
@@ -1489,12 +1536,38 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
         v_blk_clean = torch.where(
             v_fin_mask & key_active.unsqueeze(-1), v_blk64, torch.zeros_like(v_blk64)
         )
+        use_triton_3limb_g = (
+            (not is_cpu_plain)
+            and p_blk_64.is_cuda
+            and not _is_fake_tensor(p_blk_64)
+            and not torch._C._functorch.is_functorch_wrapped_tensor(p_blk_64)
+            and not torch._C._functorch.is_functorch_wrapped_tensor(v_blk_clean)
+        )
+        pv_triton_limbs_g: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if is_cpu_plain:
             pv_blk64 = torch.matmul(p_blk_64.unsqueeze(-2), v_blk_clean).squeeze(-2)
             pv_det_for_nf = pv_blk64.detach()
             pv_bands_det = None
             pv_list = []
-        else:
+        elif use_triton_3limb_g:
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import (
+                _HAS_TRITON as _HAS_SSA_TRITON_G,
+            )
+            from mars_titan.v15.kernels.triton_v15_ssa_kernels import (
+                fused_fp64_pv_twosum_3limb_gathered,
+            )
+
+            if _HAS_SSA_TRITON_G:
+                pv_hi64, pv_md64, pv_lo64 = fused_fp64_pv_twosum_3limb_gathered(
+                    p_blk_64, v_blk_clean
+                )
+                pv_triton_limbs_g = (pv_hi64, pv_md64, pv_lo64)
+                pv_det_for_nf = pv_hi64.detach()
+                pv_bands_det = None
+                pv_list = []
+            else:
+                use_triton_3limb_g = False
+        if (not is_cpu_plain) and (not use_triton_3limb_g):
             v_tiers = _split_v_fixed_frexp_bands(v_blk_clean)
             pv_tiers = torch.matmul(p_blk_64.unsqueeze(-2), v_tiers).squeeze(-2)
             pv_bands = pv_tiers.reshape(
@@ -1528,6 +1601,15 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
             pv_blk64 = _ActiveNonFiniteVBridgeFn.apply(
                 pv_blk64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, True
             )
+        elif pv_triton_limbs_g is not None:
+            pv_hi64, pv_md64, pv_lo64 = pv_triton_limbs_g
+            pv_hi64 = _ActiveNonFiniteVBridgeFn.apply(
+                pv_hi64, v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, True
+            )
+            z_pv = torch.zeros_like(pv_hi64)
+            pv_md64 = torch.where(q_any_nonfin, z_pv, pv_md64)
+            pv_lo64 = torch.where(q_any_nonfin, z_pv, pv_lo64)
+            pv_triton_limbs_g = (pv_hi64, pv_md64, pv_lo64)
         else:
             pv_list[0] = _ActiveNonFiniteVBridgeFn.apply(
                 pv_list[0], v_blk64, nonfin_fill, q_any_nonfin, key_active, v_fin_mask, True
@@ -1546,6 +1628,8 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
         if start == 0:
             if is_cpu_plain:
                 o_hi64 = pv_blk64
+            elif pv_triton_limbs_g is not None:
+                o_hi64, o_md64, o_lo64 = pv_triton_limbs_g
             else:
                 o_hi64 = pv_list[0]
                 for b_idx in range(1, _NONCPU_FREXP_N_BANDS):
@@ -1562,6 +1646,12 @@ def tiled_fp32_fp64_softmax_twosum_gathered_attn(
                 o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
                     o_hi_s, o_md_s, o_lo_s, pv_blk64
                 )
+            elif pv_triton_limbs_g is not None:
+                o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
+                for pv_limb in pv_triton_limbs_g:
+                    o_hi64, o_md64, o_lo64 = _three_limb_add_safe_torch(
+                        o_hi64, o_md64, o_lo64, pv_limb
+                    )
             else:
                 o_hi64, o_md64, o_lo64 = o_hi_s, o_md_s, o_lo_s
                 for b_idx in range(_NONCPU_FREXP_N_BANDS):

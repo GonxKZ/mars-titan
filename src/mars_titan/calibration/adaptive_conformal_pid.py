@@ -547,6 +547,11 @@ class NormalizedConformalPID:
             )
         mat_us: int | None = None
         y_arr: np.ndarray | None = None
+        if (target is None) != (matures_at is None):
+            raise ValueError(
+                "emit_cohort requiere especificar BOTH `target` y `matures_at` "
+                "juntos (o ambos None)"
+            )
         if matures_at is not None:
             mat_us = int(matures_at)
             _require(mat_us < FINAL_TEST_START_US, "Violación del sello de 2024 en matures_at")

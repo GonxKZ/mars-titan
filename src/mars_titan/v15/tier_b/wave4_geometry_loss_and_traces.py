@@ -2510,6 +2510,7 @@ class HEDProperLoss(nn.Module):
         expm1_log_clamp: float = 10.0,
         row_chunk_size: int | None = 512,
         enabled: bool = True,
+        init_break_symmetry_std: float = 0.0,
     ) -> None:
         super().__init__()
         self.d_model = _require_pos_int(d_model, "d_model", min_value=1)
@@ -2539,7 +2540,31 @@ class HEDProperLoss(nn.Module):
         self.copula_in = nn.Linear(self.d_model, self.d_model, bias=False, dtype=torch.float32)
         self.w_out = nn.Linear(self.d_model, copula_out_dim, bias=False, dtype=torch.float32)
         _init_orthogonal_schulz_no_cusolver(self.copula_in.weight, seed=4301)
-        nn.init.zeros_(self.w_out.weight)
+        if type(init_break_symmetry_std) is bool or not isinstance(
+            init_break_symmetry_std, (int, float)
+        ):
+            raise TypeError(
+                "init_break_symmetry_std must be a finite float >= 0, "
+                f"got {init_break_symmetry_std!r}"
+            )
+        break_std = float(init_break_symmetry_std)
+        if not math.isfinite(break_std) or break_std < 0.0:
+            raise ValueError(
+                "init_break_symmetry_std must be a finite float >= 0, "
+                f"got {init_break_symmetry_std!r}"
+            )
+        self.init_break_symmetry_std = break_std
+        if break_std == 0.0:
+            nn.init.zeros_(self.w_out.weight)
+        else:
+            # Wave-5 W5-LEARN-03: deterministic non-zero break escapes the exact b=0 QMC saddle!
+            gen_w = torch.Generator(device="cpu").manual_seed(4302)
+            with torch.no_grad():
+                w_init = (
+                    torch.randn(self.w_out.weight.shape, generator=gen_w, dtype=torch.float32)
+                    * break_std
+                )
+                self.w_out.weight.copy_(w_init.to(device=self.w_out.weight.device))
 
         z_mkt_t = _make_stratified_qmc_cols(
             self.n_particles, self.r_mkt, seed_base=43100
